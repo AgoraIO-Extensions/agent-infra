@@ -123,7 +123,7 @@ function jsonObject(text: string, message: string): Record<string, unknown> {
 }
 
 function matchesSource(source: Record<string, unknown>, slot: PreviewSlot, mainSha: string, sourceSha: string, browserDeclarationSha256?: string) {
-	return source.browserDeclarationSha256 === browserDeclarationSha256 && source.slot === slot && source.previewSlot === (slot === "p1" ? slot : undefined) && source.mainSha === mainSha && source.sourceSha === sourceSha &&
+	return source.browserDeclarationSha256 === browserDeclarationSha256 && source.slot === slot && source.previewSlot === slot && source.mainSha === mainSha && source.sourceSha === sourceSha &&
 		typeof source.branchTipSha === "string" && sha40.test(source.branchTipSha);
 }
 
@@ -132,7 +132,7 @@ async function preparePlan(actions: Actions, run: Run, listed: Artifact[], slot:
 		const text = readReceipt(actions, run, listed, name, file);
 		const row = jsonObject(text, "PREVIEW_ARTIFACT_INVALID");
 		if (file === "preview-source.json") assert(matchesSource(row, slot, run.head_sha, sourceSha, browserDeclarationSha256), "PREVIEW_PLAN_INVALID");
-		else assert(file === "preview-image.json" && typeof row.digest === "string", "PREVIEW_PLAN_INVALID");
+		else if (file !== "preview-registry-target.json") assert(file === "preview-image.json" && typeof row.digest === "string", "PREVIEW_PLAN_INVALID");
 		return text;
 	});
 	assert(plan.status === "planned" && plan.images.length === 10 && plan.sourceSha === sourceSha, "PREVIEW_PLAN_INVALID");
@@ -216,7 +216,7 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 	const branchSha256 = createHash("sha256").update(branch).digest("hex");
 	const slot = previewSlot(inputs.slot);
 	const browserDeclarationSha256 = previewBrowserBinding(inputs.browser_declaration, slot);
-	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, binding: { slot, ...(browserDeclarationSha256 ? { browserDeclarationSha256 } : {}), ...(slot === "p1" ? { previewSlot: slot } : {}), mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
+	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, binding: { slot, ...(browserDeclarationSha256 ? { browserDeclarationSha256 } : {}), previewSlot: slot, mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
 }
 type ParentRequest = ReturnType<typeof parentRequest>;
 
@@ -485,7 +485,7 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 	const { source, manifests } = value;
 	const scoped = source && typeof source === "object" && Object.hasOwn(source, "previewSlot");
 	fields(source, ["repository", "sha", "branchSha256", "releaseRun", "attempt", ...(scoped ? ["previewSlot"] : [])]);
-	assert(!scoped || (slot === "p1" && source.previewSlot === slot), "PREVIEW_INSTALLED_RELEASE_INVALID");
+	assert(scoped ? source.previewSlot === slot : slot === "p1", "PREVIEW_INSTALLED_RELEASE_INVALID");
 	assert(source.repository === repository && source.sha === state.sourceSha && source.branchSha256 === state.branchSha256 &&
 		positive(source.releaseRun) && positive(source.attempt), "PREVIEW_INSTALLED_RELEASE_INVALID");
 	installedManifestImages(manifests, state.sourceSha);

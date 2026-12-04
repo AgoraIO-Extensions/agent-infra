@@ -224,7 +224,7 @@ describe("reply protection and external send", () => {
 			).send({ scope, replyHandle: handle, text: "reply" }),
 		).toBe("unknown");
 	});
-	// #2982：HTTP 回调 markdown 在真实验证渲染前、自建应用文本始终只发答案，不出现 `<think>`。
+	// HTTP 回调和自建应用传输只发送接收到的终态正文。
 	it.each([
 		["the bot HTTP callback markdown", route, scope],
 		["the application text", applicationRoute, applicationScope],
@@ -241,7 +241,6 @@ describe("reply protection and external send", () => {
 					scope: replyScope,
 					replyHandle: await protect(replyRoute),
 					text: "最终答案",
-					textWithThinking: "<think>私密思考</think>\n\n最终答案",
 				}),
 			).toBe("sent");
 			expect(bodies).toHaveLength(1);

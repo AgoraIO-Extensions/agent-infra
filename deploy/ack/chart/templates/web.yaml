@@ -60,7 +60,7 @@ spec:
               valueFrom: {secretKeyRef: {name: {{ .Values.secrets.apiProxyToken }}, key: token}}
             - {name: PLATFORM_PROXY_TOKEN_REQUIRED, value: "true"}
             - {name: PLATFORM_PROXY_SCHEME, value: https}
-          {{- if .Values.publicationAdminIngress }}
+          {{- if or .Values.publicationAdminIngress .Values.isolatedPublicationAdminId }}
           volumeMounts:
             - {name: tmp, mountPath: /tmp}
             - {name: nginx-config, mountPath: /tmp/nginx-conf}

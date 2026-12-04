@@ -13,6 +13,11 @@ type CapacityIdentity = {
 	computeInstanceId?: unknown;
 };
 
+export function assertTemplateCapacityComputeInstance(value: unknown, compute: "eci" | "acs", code: string) {
+	const instance = compute === "acs" ? /^acs-[a-z0-9]{1,64}$/u : /^eci-[a-z0-9]{1,64}$/u;
+	assert(typeof value === "string" && instance.test(value), code);
+}
+
 /** Bind a measured SDK or retained capacity result to its selected source and compute policy. */
 export function assertTemplateCapacityIdentity(measured: CapacityIdentity, expected: {
 	sourceSha?: string;
@@ -24,11 +29,8 @@ export function assertTemplateCapacityIdentity(measured: CapacityIdentity, expec
 		assert(measured.scope === "ack-runtime-capacity" && typeof expected.sourceSha === "string" &&
 			/^[a-f0-9]{40}$/u.test(expected.sourceSha) && measured.sourceCommit === expected.sourceSha, computeDrift);
 	assert.deepEqual(measured.sessionRuntimePlacement, expected.sessionRuntimePlacement, computeDrift);
-	if (expected.sessionCompute !== undefined) {
-		const instance = expected.sessionCompute === "acs" ? /^acs-[a-z0-9]{1,64}$/u : /^eci-[a-z0-9]{1,64}$/u;
-		assert(typeof measured.computeInstanceId === "string" &&
-			instance.test(measured.computeInstanceId), computeDrift);
-	}
+	if (expected.sessionCompute !== undefined)
+		assertTemplateCapacityComputeInstance(measured.computeInstanceId, expected.sessionCompute, computeDrift);
 	assert.equal(measured.resourceConfigurationHash, expected.resourceConfigurationHash, "CAPACITY_RESOURCE_HASH_MISMATCH");
 }
 

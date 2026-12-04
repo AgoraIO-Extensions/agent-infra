@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
-import { assertSdkCapacityContainers, assertTemplateCapacityIdentity, assertTemplateCapacityResources, assertTemplateCapacityStorage } from "./template-capacity-policy.ts";
-import { renderedCodexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
+import { assertSdkCapacityContainers, assertTemplateCapacityComputeInstance, assertTemplateCapacityIdentity, assertTemplateCapacityResources, assertTemplateCapacityStorage } from "./template-capacity-policy.ts";
 import { paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -240,14 +239,21 @@ export async function readTemplateValidationAdoptionInputs(input, expectedContex
 		readTargetedTemplateReceipts(expected, expectations.sourceSha, context)));
 }
 
-/** Bind the cloud instance measured in the capacity receipt to this SDK execution's result. */
-export function assertTemplateCapacityReceipt(measured, preflight, expected, sourceSha, sessionCompute, policy) {
+/** Bind the source receipt to the SDK execution that produced it. */
+export function assertTemplateCapacityExecution(measured, preflight, expected, sourceSha, sessionCompute) {
 	if (measured.scope !== "ack-runtime-capacity" || measured.sourceCommit !== sourceSha ||
 		measured.transport !== expected.transport || preflight.transport !== expected.transport ||
 		measured.imageDigest !== expected.imageDigest || measured.completedAt !== preflight.validatedAt ||
 		measured.modelOperationCount !== preflight.modelOperationCount ||
 		measured.terminalStatus !== "completed" || measured.replyMatched !== true)
 		fail("RUNTIME_INPUT_CAPACITY_TUPLE_INVALID");
+	if (sessionCompute !== undefined)
+		assertTemplateCapacityComputeInstance(measured.computeInstanceId, sessionCompute, "RUNTIME_INPUT_COMPUTE_DRIFT");
+}
+
+/** Bind the source execution and capacity to the selected deployment policy. */
+export function assertTemplateCapacityReceipt(measured, preflight, expected, sourceSha, sessionCompute, policy) {
+	assertTemplateCapacityExecution(measured, preflight, expected, sourceSha);
 	if ((expected.templateId === "codex" && expected.transport === "paseo-sdk-pod") || sessionCompute !== undefined) {
 		if (typeof policy?.resourceProfileRef !== "string" || !policy.resourceProfileRef)
 			fail("RUNTIME_INPUT_CAPACITY_TUPLE_INVALID");
@@ -372,7 +378,7 @@ if (process.argv[1] && import.meta.url === new URL(process.argv[1], "file:").hre
 		if (!file) fail("EXPECTATIONS_REQUIRED");
 		const rendered = process.env.ACK_RENDERED_MANIFEST_FILE;
 		const namespace = process.env.ACK_NAMESPACE;
-		const placement = rendered && renderedCodexAcsPlacementV1(await readFile(rendered, "utf8"), namespace);
+		const placement = rendered && (await import("./networkpolicy-enforcement.mjs")).renderedCodexAcsPlacementV1(await readFile(rendered, "utf8"), namespace);
 		if (scope === "--single-agent") {
 			if (extra.length !== 2) fail("INVALID_SCOPE");
 			const target = await privateJson(extra[1], "TARGET");

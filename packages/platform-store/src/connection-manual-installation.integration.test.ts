@@ -205,6 +205,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
 	await client`delete from platform.connection_historical_revocation_receipts`;
+	await client`delete from platform.connection_historical_revocation_trust`;
 	await client`delete from platform.connection_manual_install_permits`;
 	await client`delete from platform.connection_principal_pin_receipts`;
 	await client`delete from platform.connection_principal_pins`;
@@ -5369,8 +5370,16 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 			traceId: "trace-archive",
 			beforeCommit: async () => {},
 			receipt: {
-				sourceReference: randomUUID(),
-				sourceContract: "lifecycle-v1",
+				schemaVersion: 1 as const,
+				sourceReference: `chr-${randomUUID()}`,
+				sourceContract: "connection-historical-revocation-v1" as const,
+				publisherId: "test-publisher",
+				sourceEnvironment: "connection-test",
+				audience: "platform-test",
+				kid: "key-a",
+				approvalRevision: "approval-1",
+				keyThumbprint: "ab".repeat(32),
+				jwsDigest: "ba".repeat(32),
 				observedAt: new Date().toISOString(),
 				connectionAgentId: target.connectionAgentId,
 				registrationKeyHash: target.registrationKeyHash,
@@ -5653,6 +5662,60 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 		});
 	});
 
+	it("keeps Worker registration unknown when its association's only Consumer evidence is distrusted", async () => {
+		const lost = await prepareDelivered();
+		await manual.settleRegistration({
+			commandId: lost.prepare.item.commandId,
+			attemptId: lost.prepare.attemptId,
+			attemptOwner: "worker-a",
+			authorizationId: lost.authorizationId,
+			command: "prepare",
+		});
+		await client`update platform.connection_installation_commands set attempt_expires_at=now()-interval '1 second'
+			where id=${lost.prepare.item.commandId}`;
+		await client`update platform.connection_installation_authorizations set status='revoked' where id=${lost.authorizationId}`;
+		const target = await admin.readRevocationTarget(lost.authorizationId);
+		if (!target) throw new Error("missing lost registration");
+		expect(target.consumerId).toBeNull();
+		const first = await archiveRequest(target);
+		expect(await admin.archiveRevocation(first)).toMatchObject({
+			outcome: "recorded",
+		});
+		const {
+			publisherId,
+			sourceEnvironment,
+			audience,
+			sourceReference,
+			consumerId,
+		} = first.receipt;
+		await admin.recordHistoricalRevocationDistrust({
+			...first,
+			scope: { publisherId, sourceEnvironment, audience },
+			distrust: { schemaVersion: 1, kind: "reference", sourceReference },
+		});
+		const other = await prepareDelivered("bob", "bob", "worker-b");
+		expect(
+			await settlePrepared(other, { consumerId: "different-consumer" }),
+		).toBe("unknown");
+		expect(
+			await client`select registration_state, consumer_id from platform.connection_manual_installations
+			where authorization_id=${other.authorizationId}`,
+		).toEqual([{ registration_state: "unknown", consumer_id: null }]);
+		expect(
+			await client`select status from platform.connection_installation_commands
+			where id=${other.prepare.item.commandId}`,
+		).toEqual([{ status: "unknown" }]);
+
+		const replacement = await archiveRequest(target);
+		expect(replacement.receipt.consumerId).toBe(consumerId);
+		expect(await admin.archiveRevocation(replacement)).toMatchObject({
+			outcome: "recorded",
+		});
+		// The original signed relation can now govern other installations again.
+		const next = await prepareDelivered();
+		expect(await settlePrepared(next, { consumerId })).toBe("registered");
+	});
+
 	it("archives an Owner-disconnected registered installation against its completed prepare without sending a revoke", async () => {
 		const first = await pinned();
 		const second = await pinned("alice", "b");
@@ -5705,7 +5768,7 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 		await revoke(aliceA, false);
 		await revoke(aliceB, false);
 		await client`update platform.connection_installation_commands set attempt_expires_at=clock_timestamp()-interval '1 second' where command='revoke'`;
-		const firstSource = randomUUID();
+		const firstSource = `chr-${randomUUID()}`;
 		for (const installed of [aliceA, aliceB]) {
 			const target = await admin.readRevocationTarget(
 				installed.flow.run.authorizationId,
@@ -5740,6 +5803,147 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 			expect((await pinOf("alice"))?.released).toBe(installed === aliceB);
 		}
 	}, 60_000);
+
+	it.each(["kid", "reference"] as const)(
+		"serializes unlock with distrust by %s and preserves the original records",
+		async (kind) => {
+			const aliceA = await pinned();
+			const aliceB = await pinned("alice", "b");
+			await finish(aliceA);
+			await finish(aliceB);
+			const pin = await pinOf("alice");
+			await client`update platform.connection_principal_pins set verification_deadline=clock_timestamp()-interval '1 second' where id=${pin?.id as string}`;
+			await admin.sweep();
+			expect(await revoke(aliceA, false)).toBe("unknown");
+			await client`update platform.connection_installation_commands set attempt_expires_at=clock_timestamp()-interval '1 second' where command='revoke' and authorization_id=${aliceA.flow.run.authorizationId}`;
+			const original = await admin.readRevocationTarget(
+				aliceA.flow.run.authorizationId,
+			);
+			if (!original) throw new Error("missing original target");
+			const request = await archiveRequest(original);
+			const a = await admin.archiveRevocation(request);
+			if (a.outcome !== "recorded")
+				throw new Error(`initial archive: ${a.outcome}`);
+			const currentPin = await pinOf("alice");
+			const release = record(currentPin?.id, currentPin?.rule_revision);
+			expect(await admin.requestRelease(release)).toMatchObject({
+				outcome: "recorded",
+			});
+			await admin.sweep();
+			expect((await pinOf("alice"))?.released).toBe(false);
+			expect(await revoke(aliceB)).toBe("revoked");
+
+			// The sweep sees A as trusted in its initial snapshot, then waits for the
+			// writer and re-reads the denial before it can complete the release.
+			const sweeps: Promise<unknown>[] = [];
+			await admin.recordHistoricalRevocationDistrust({
+				...request,
+				scope: {
+					publisherId: "test-publisher",
+					sourceEnvironment: "connection-test",
+					audience: "platform-test",
+				},
+				distrust:
+					kind === "kid"
+						? { schemaVersion: 1, kind, kid: request.receipt.kid }
+						: {
+								schemaVersion: 1,
+								kind,
+								sourceReference: request.receipt.sourceReference,
+							},
+				beforeCommit: async () => {
+					sweeps.push(admin.sweep(), manual.listPending(1, []));
+					await vi.waitFor(async () => {
+						const [row] =
+							await client`select count(*)::int as waiting from pg_locks
+							where locktype='advisory' and not granted and mode='ShareLock'`;
+						expect(row?.waiting).toBeGreaterThan(0);
+					});
+				},
+			});
+			await Promise.all(sweeps);
+			expect(await admin.archiveRevocation(request)).toEqual({
+				outcome: "stale",
+			});
+			expect(await admin.requestRelease(release)).toEqual({ outcome: "stale" });
+			expect(await pinOf("alice")).toMatchObject({
+				releasing: true,
+				released: false,
+			});
+
+			const current = await admin.readRevocationTarget(
+				original.authorizationId,
+			);
+			if (!current) throw new Error("missing recovery target");
+			const replacement = await archiveRequest(current);
+			replacement.receipt = {
+				...replacement.receipt,
+				kid: "key-b",
+				keyThumbprint: "cd".repeat(32),
+				jwsDigest: "dc".repeat(32),
+			};
+			const b = await admin.archiveRevocation(replacement);
+			if (b.outcome !== "recorded")
+				throw new Error(`recovery archive: ${b.outcome}`);
+			await Promise.all([admin.sweep(), manual.listPending(1, [])]);
+			expect((await pinOf("alice"))?.released).toBe(true);
+			expect(
+				await client`select id, supersedes_id from platform.connection_historical_revocation_receipts
+				where authorization_id=${original.authorizationId} order by created_at`,
+			).toEqual([
+				{ id: a.receiptId, supersedes_id: null },
+				{ id: b.receiptId, supersedes_id: a.receiptId },
+			]);
+			expect(
+				await client`select kind, value from platform.connection_historical_revocation_trust where kind=${kind}`,
+			).toEqual([
+				{
+					kind,
+					value:
+						kind === "kid"
+							? request.receipt.kid
+							: request.receipt.sourceReference,
+				},
+			]);
+			expect(
+				await client`select status from platform.connection_installation_commands where id=${original.commandId}`,
+			).toEqual([{ status: "unknown" }]);
+		},
+		60_000,
+	);
+
+	it.each(["missing source", "unknown trust"])(
+		"preserves a requested pin with %s",
+		async (mode) => {
+			const flow = await pinned();
+			await finish(flow);
+			const pin = await pinOf("alice");
+			await admin.requestRelease(record(pin?.id, 1));
+			await revoke(flow, false);
+			await client`update platform.connection_installation_commands set attempt_expires_at=clock_timestamp()-interval '1 second' where command='revoke'`;
+			const target = await admin.readRevocationTarget(
+				flow.flow.run.authorizationId,
+			);
+			if (!target) throw new Error("missing target");
+			const request = await archiveRequest(target);
+			const archived = await admin.archiveRevocation(request);
+			if (archived.outcome !== "recorded")
+				throw new Error(`archive: ${archived.outcome}`);
+			if (mode === "missing source")
+				await client`update platform.connection_historical_revocation_receipts
+				set evidence=evidence-'publisherId' where id=${archived.receiptId}`;
+			else
+				await client`delete from platform.connection_historical_revocation_trust where kind='approved_key'`;
+			await admin.sweep();
+			expect(await pinOf("alice")).toMatchObject({
+				releasing: true,
+				released: false,
+			});
+			expect(await admin.archiveRevocation(request)).toEqual({
+				outcome: "stale",
+			});
+		},
+	);
 
 	it("suspends the holder on a uniqueness conflict and resumes it on a consistent record (item 4)", async () => {
 		const alice = await pinned();

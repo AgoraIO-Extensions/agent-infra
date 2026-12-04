@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import {
 	mkdir,
 	mkdtemp,
 	readdir,
 	readFile,
+	realpath,
 	rm,
 	writeFile,
 } from "node:fs/promises";
@@ -15,14 +16,29 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { prepareBootstrapInputs } from "../deploy/ack/bootstrap-inputs.ts";
 import { bootstrapLogin } from "../deploy/ack/bootstrap-login.ts";
+import { configurationMount } from "../deploy/ack/configuration-source-preflight.ts";
+import { assertMaintenanceSource } from "../deploy/ack/isolated-maintenance.ts";
+import {
+	originalCodexRecoveryStatus,
+	recoverOriginalCodex,
+} from "../deploy/ack/isolated-recovery-adoption.ts";
+import {
+	candidateReceiptName,
+	recoveryAdoptionAttemptKey,
+	recoveryPublication,
+} from "../deploy/ack/isolated-recovery-candidate.ts";
 import { publishRuntimeInputs } from "../deploy/ack/runtime-inputs.ts";
 import { prepareReserveInput } from "../deploy/ack/session-reserve-inputs.ts";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
 import { checkWorkloadCapacity } from "../deploy/ack/workload-capacity.ts";
-import { standardTemplateReadinessV1 } from "../packages/model-catalog/dist/index.mjs";
+import {
+	adoptTemplateValidationV2,
+	standardTemplateReadinessV1,
+} from "../packages/model-catalog/dist/index.mjs";
 import {
 	sessionSandboxResourceCostsV1,
 	workloadResourceConfigurationHashV1,
@@ -52,7 +68,9 @@ async function fixture(
 	apiReplicas = 1,
 	codexTrial = false,
 	namespace = codexTrial ? "ack-community-m1-4403" : validationTarget.namespace,
+	pinnedSource = source,
 ) {
+	const source = pinnedSource;
 	const directory = await mkdtemp(join(tmpdir(), "ack-runtime-inputs-"));
 	t.after(() => rm(directory, { recursive: true, force: true }));
 	const save = async (path, value) => {
@@ -73,7 +91,7 @@ async function fixture(
 	if (codexTrial)
 		files.trustedTrialTarget = await save(
 			join(directory, "operator-target.json"),
-			{ ...validationTarget, namespace },
+			{ ...validationTarget, namespace, sourceCommit: source },
 		);
 	const definitions = codexTrial
 		? [["codex", "codex"]]
@@ -104,7 +122,11 @@ async function fixture(
 		};
 		const measured = {
 			...validation,
-			validationTarget: { ...validationTarget, namespace },
+			validationTarget: {
+				...validationTarget,
+				namespace,
+				sourceCommit: source,
+			},
 			scope: "isolated-template-real-model",
 			terminalStatus: "completed",
 			modelFactSource: "protected-driver-journal",
@@ -4853,6 +4875,1033 @@ test("4405 publication adopts only measured Codex SDK evidence for the operator 
 	);
 	assert.equal(record.candidate.imageDigest, entry.imageDigest);
 });
+
+async function recoveryFixture(t) {
+	const namespace = "ack-community-m1-4405";
+	const source = recoveryPublication.source;
+	const f = await fixture(t, 1, true, namespace, source);
+	f.capacity.storageSize = "20Gi";
+	f.capacity.storageClassName = "disk";
+	await f.save(f.files.capacity, f.capacity);
+	const entry = f.templates[0];
+	entry.transport = "paseo-sdk-pod";
+	const list = JSON.parse(await readFile(f.files.templates));
+	await f.save(f.files.templates, { ...list, templates: [entry] });
+	const trusted = JSON.parse(await readFile(f.files.trustedTrialTarget));
+	const preflight = JSON.parse(await readFile(entry.preflightFile));
+	await f.save(entry.preflightFile, {
+		...preflight,
+		schemaVersion: 3,
+		executionId: "execution-codex",
+		transport: entry.transport,
+		transportEvidence: "original-codex-driver-session",
+		validationTarget: trusted,
+	});
+	const capacity = join(
+		dirname(entry.validationFile),
+		"runtime-capacity.receipt.json",
+	);
+	const measured = JSON.parse(await readFile(capacity));
+	const half = {
+		requests: { cpu: "50m", memory: "64Mi" },
+		limits: { cpu: "500m", memory: "1Gi" },
+	};
+	await f.save(capacity, {
+		...measured,
+		transport: entry.transport,
+		computeInstanceId: "eci-recoverytest",
+		resourceConfigurationHash: workloadResourceConfigurationHashV1(f.capacity),
+		storageSize: f.capacity.storageSize,
+		storageClassName: f.capacity.storageClassName,
+		observedContainerResources: [
+			{ name: "runtime", resources: half },
+			{ name: "pi-paseo", resources: half },
+		],
+	});
+	const sourceBytes = await Promise.all(
+		[entry.validationFile, entry.preflightFile, capacity].map((file) =>
+			readFile(file),
+		),
+	);
+	const validUntil = JSON.parse(sourceBytes[0]).validUntil;
+	const operation = { run: "987", attempt: "1" };
+	const imageReference = `${codexRepository}@${entry.imageDigest}`;
+	const activeImage = `${codexRepository}@sha256:${"e".repeat(64)}`;
+	const envelope = {
+		schemaVersion: 1,
+		status: "passed",
+		architecture: "linux/amd64",
+		binding: {
+			target: trusted,
+			operation,
+			imageDigest: entry.imageDigest,
+			imageReference,
+			activeImage,
+		},
+		configurationRevision: entry.configurationRevision,
+		modelId: entry.modelId,
+		validUntil,
+		files: sourceBytes.map((bytes) => ({
+			bytes: bytes.toString("base64"),
+			sha256: createHash("sha256").update(bytes).digest("hex"),
+		})),
+	};
+	f.cluster.set(`secret/${candidateReceiptName}`, {
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			namespace,
+			name: candidateReceiptName,
+			uid: "candidate-receipt",
+			resourceVersion: "1",
+			labels: { [ownerLabel]: owner },
+		},
+		data: {
+			"receipt.json": Buffer.from(JSON.stringify(envelope)).toString("base64"),
+		},
+	});
+	return { f, namespace, source, trusted, entry, activeImage, sourceBytes };
+}
+
+test("4405 recovery adoption retains private capacity evidence after the producer scratch is removed", async (t) => {
+	const { f, source, entry, sourceBytes } = await recoveryFixture(t);
+	const images = await f.save(
+		join(dirname(f.files.templates), "recovery-images.json"),
+		{
+			schemaVersion: 1,
+			commitSha: source,
+			platform: "linux/amd64",
+			images: {
+				codex: { repository: codexRepository, digest: entry.imageDigest },
+			},
+		},
+	);
+	for (const component of ["api", "worker"]) {
+		const deployment = f.cluster.get(`deployment/agent-infra-${component}`);
+		const digest = `sha256:${"5".repeat(64)}`;
+		deployment.spec.template.spec.containers.find(
+			(c) => c.name === `platform-${component}`,
+		).image = `registry.example.test/platform-${component}@${digest}`;
+	}
+	const renderedDocuments = parseAllDocuments(f.rendered).map((d) =>
+		d.toJSON(),
+	);
+	for (const deployment of renderedDocuments.filter(
+		(d) => d.kind === "Deployment",
+	)) {
+		deployment.spec.template.spec.containers = f.cluster.get(
+			`deployment/${deployment.metadata.name}`,
+		).spec.template.spec.containers;
+	}
+	const files = {
+		...f.files,
+		codexTrial: true,
+		recoveryOperation: "987/1",
+		templateImages: images,
+	};
+	const rendered = renderedDocuments
+		.map((document) => JSON.stringify(document))
+		.join("\n---\n");
+	let candidateReads = 0;
+	f.beforeCall((args) => {
+		if (
+			args.includes("get") &&
+			args.includes(candidateReceiptName) &&
+			++candidateReads === 2
+		)
+			f.cluster.get(`secret/${candidateReceiptName}`).metadata.resourceVersion =
+				"2";
+	});
+	await assert.rejects(
+		publishRuntimeInputs(files, rendered, source, f.kubectl, true),
+		/RUNTIME_INPUT_RECOVERY_CANDIDATE_INVALID/,
+	);
+	assert.deepEqual(f.mutations, []);
+	f.beforeCall(() => {});
+	const receipt = await publishRuntimeInputs(
+		files,
+		rendered,
+		source,
+		f.kubectl,
+		true,
+	);
+	assert.equal(receipt.status, "passed");
+	const publishedCapacity = JSON.parse(await readFile(files.capacity));
+	assert.equal(
+		dirname(publishedCapacity.evidence[0].file),
+		await realpath(dirname(files.capacity)),
+	);
+	assert.deepEqual(
+		await readFile(publishedCapacity.evidence[0].file),
+		sourceBytes[2],
+	);
+	const observedDigest = execFileSync(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			`
+		import { readFile } from "node:fs/promises";
+		import { currentCapacityEvidence } from "./deploy/ack/workload-capacity.ts";
+		const capacity = JSON.parse(await readFile(process.argv[1]));
+		const { profiles } = JSON.parse(await readFile(capacity.profilesFile));
+		const evidence = await currentCapacityEvidence(capacity.evidence, profiles, capacity);
+		process.stdout.write([...evidence.keys()].join());
+	`,
+			files.capacity,
+		],
+		{ cwd: join(import.meta.dirname, ".."), encoding: "utf8" },
+	);
+	assert.equal(observedDigest, entry.imageDigest);
+});
+
+for (const outcome of [
+	"adopted-empty",
+	"adopted-old",
+	"adopted-original-api",
+	"receipt-drift",
+	"stale-mount",
+	"activation-unknown",
+	"validation-ref-mismatch",
+	"expired-plan",
+	"wrong-plan-target",
+	"tampered-plan-source",
+	"web-drift",
+	"web-reread-drift",
+]) {
+	test(`4405 first adoption uses the assembled Chart and real readiness getter: ${outcome}`, {
+		skip:
+			outcome === "adopted-original-api" &&
+			!process.env.PLATFORM_LOCAL_DOCKER_CONTEXT,
+	}, async (t) => {
+		const { f, namespace, trusted, entry, activeImage, sourceBytes } =
+			await recoveryFixture(t);
+		let database;
+		if (outcome === "adopted-original-api") {
+			const { openPostgresTestClient, startPostgresTestDatabase } =
+				await import("../packages/platform-store/src/postgres-test.ts");
+			database = await startPostgresTestDatabase("4405-adoption");
+			t.after(() => database.stop());
+			const sql = openPostgresTestClient(database, 1);
+			const migrations = join(import.meta.dirname, "../migrations/platform");
+			const { entries } = JSON.parse(
+				await readFile(join(migrations, "meta/_journal.json")),
+			);
+			try {
+				// Apply the repository schema in this isolated fixture to exercise the App and its real store.
+				await sql.begin(async (transaction) => {
+					await transaction`create schema platform_migrations`;
+					await transaction`create table platform_migrations.history
+						(id serial primary key, hash text not null, created_at bigint)`;
+					for (const { tag, when } of entries) {
+						const migration = await readFile(
+							join(migrations, `${tag}.sql`),
+							"utf8",
+						);
+						for (const statement of migration
+							.split("--> statement-breakpoint")
+							.filter((value) => value.trim()))
+							await transaction.unsafe(statement);
+						await transaction`insert into platform_migrations.history (hash, created_at)
+							values (${createHash("sha256").update(migration).digest("hex")}, ${when})`;
+					}
+				});
+			} finally {
+				await sql.end();
+			}
+		}
+		const directory = await mkdtemp(join(tmpdir(), "ack-4405-first-adoption-"));
+		t.after(() => rm(directory, { recursive: true, force: true }));
+		const repositoryRoot = join(import.meta.dirname, "..");
+		const chart = join(repositoryRoot, "deploy/ack/chart");
+		const release = "ack4519-d215";
+		const publicationId = "prepared-codex-recovery";
+		const validationKey = "template-validation-codex.json";
+		const capacityKey = "execution-capacity-profiles.json";
+		const b64 = (value) => Buffer.from(value).toString("base64");
+		const mounted = (manifest) =>
+			parseAllDocuments(manifest)
+				.map((item) => {
+					assert.deepEqual(item.errors, []);
+					return item.toJSON();
+				})
+				.filter(Boolean);
+		const helm = (values) =>
+			execFileSync(
+				"helm",
+				[
+					"template",
+					release,
+					chart,
+					"--namespace",
+					namespace,
+					"--kube-version",
+					"1.36.1",
+					"-f",
+					"-",
+				],
+				{
+					encoding: "utf8",
+					input: JSON.stringify(values),
+					stdio: ["pipe", "pipe", "pipe"],
+				},
+			);
+		const previousDigest = activeImage.split("@")[1];
+		const previousSource = "a".repeat(40);
+		const previousContext = { ...trusted, sourceCommit: previousSource };
+		const previousRecord =
+			outcome === "adopted-old"
+				? adoptTemplateValidationV2({
+						candidate: {
+							...JSON.parse(sourceBytes[0]),
+							sourceCommit: previousSource,
+							imageDigest: previousDigest,
+							configurationRevision: "original-catalog",
+						},
+						context: previousContext,
+						adoptedAt: Date.now(),
+						candidateFileSha256: "e".repeat(64),
+						preflightFileSha256: "f".repeat(64),
+					})
+				: {};
+		const binding = {
+			templateId: "codex",
+			driver: "codex",
+			protocol: "openai-responses-v1",
+			transport: "paseo-sdk-pod",
+			imageDigest: previousDigest,
+			imageRepository: codexRepository,
+		};
+		const literal = (name, value) => `const ${name}=${JSON.stringify(value)};`;
+		const preface = `import {readFileSync} from "node:fs";
+const json=name=>JSON.parse(readFileSync(new URL(name,import.meta.url),"utf8"));
+const publishedTemplates=Object.freeze([${JSON.stringify(binding)}]);
+`;
+		const apiModule = `${preface}${literal("sourceSha", previousSource)}
+const codex=publishedTemplates[0];
+const validationContext=Object.freeze({sourceCommit:sourceSha,clusterUid:${JSON.stringify(trusted.clusterUid)},namespace:${JSON.stringify(namespace)},namespaceUid:${JSON.stringify(trusted.namespaceUid)},installationId:${JSON.stringify(trusted.installationId)}});
+export const apiInput=Object.freeze({templates:[{templateId:codex.templateId,imageDigest:codex.imageDigest,
+imageReference:codex.imageRepository+"@"+codex.imageDigest,modelBinding:codex,configurationRevision:"original-catalog",
+validationContext,loadValidation:async()=>json("${validationKey}")}]});
+`;
+		const policy = {
+			namespace,
+			resourceProfileRef: f.capacity.resourceProfileRef,
+			resources,
+			storageSize: f.capacity.storageSize,
+			storageClassName: f.capacity.storageClassName,
+		};
+		const workerModule = `${preface}
+import {createRequire} from "node:module";
+import {join} from "node:path";
+const require=createRequire(import.meta.url);
+const packageFile=name=>join(process.env.AGENT_INFRA_WORKER_PACKAGE_ROOT ?? "/app/node_modules/@agent-infra",name,"dist/index.mjs");
+const models=()=>require(packageFile("model-catalog"));
+function codexBinding() {
+  const record=json("${validationKey}");
+  if (!Object.keys(record).length) return [];
+  const context=${JSON.stringify(previousContext)};
+  const binding=publishedTemplates[0];
+  if (models().standardTemplateReadinessV1({templateId:binding.templateId,imageDigest:binding.imageDigest,binding,configurationRevision:"original-catalog",validationContext:context,validation:record,now:Date.now()}).state!=="ready") throw Error("WORKER_TEMPLATE_UNREADY");
+  return [binding];
+}
+export const workloadInput={
+  policy:${JSON.stringify(policy)},
+  get templateModelBindings(){return codexBinding();},
+  get executionCapacityProfiles(){return json("${capacityKey}").profiles;},
+};
+`;
+		const values = {
+			publicOrigin: "https://localhost:18451",
+			workloadNamespace: namespace,
+			ingress: { enabled: false },
+			replicas: { api: 2 },
+			images: {
+				api: `registry.example/platform-api@sha256:${"a".repeat(64)}`,
+				worker: `registry.example/platform-worker@sha256:${"b".repeat(64)}`,
+			},
+			sigCorePilot: "new",
+			sigCoreSdkTrialImage: activeImage,
+			agentWorkloadScheduling: { enabled: true },
+			sessionRuntimeScheduling: { enabled: true },
+			isolatedPublicationAdminId: publicationId,
+			automaticTemplatePublication: {
+				enabled: true,
+				publicationIds: {},
+				origin: `https://agent-infra-template-publication.${namespace}.svc`,
+				secretRef: {
+					name: "ack4405-publication-authority",
+					key: "publications.json",
+				},
+				clusterTLS: {
+					serverSecretName: "ack4405-publication-tls",
+					caConfigMapName: "ack4405-publication-ca",
+				},
+			},
+			configuration: {
+				enabled: true,
+				api: {
+					"configuration.mjs": b64(apiModule),
+					[validationKey]: b64(JSON.stringify(previousRecord)),
+				},
+				worker: {
+					"configuration.mjs": b64(workerModule),
+					[validationKey]: b64(JSON.stringify(previousRecord)),
+					[capacityKey]: b64(
+						JSON.stringify({
+							schemaVersion: 1,
+							sourceSha: previousSource,
+							profiles:
+								outcome === "adopted-old"
+									? [
+											{
+												schemaVersion: 1,
+												imageDigest: previousDigest,
+												resourceProfileRef: f.capacity.resourceProfileRef,
+												resourceConfigurationHash: "a".repeat(64),
+												maximumConcurrentExecutions: 1,
+												conformanceEvidenceHash: "b".repeat(64),
+											},
+										]
+									: [],
+						}),
+					),
+				},
+			},
+		};
+		const previous = {
+			record: {
+				version: 30,
+				info: { status: "deployed" },
+				config: values,
+				manifest: helm(values),
+			},
+		};
+		const premature = structuredClone(values);
+		premature.automaticTemplatePublication.publicationIds = {
+			codex: publicationId,
+		};
+		premature.configuration.worker["template-publication.mjs"] = b64(
+			await readFile(join(chart, "files/template-publication.mjs")),
+		);
+		premature.sigCoreSdkTrialImage = `${codexRepository}@${entry.imageDigest}`;
+		if (outcome === "adopted-old") {
+			const prematureWorker = mounted(helm(premature)).find(
+				(item) =>
+					item.kind === "Secret" &&
+					item.metadata.labels["app.kubernetes.io/component"] ===
+						"platform-worker",
+			);
+			const renderedConfig = Buffer.from(
+				prematureWorker.data["configuration.mjs"],
+				"base64",
+			).toString("utf8");
+			assert(
+				renderedConfig.includes(`"targetImageDigest":"${previousDigest}"`),
+			);
+		} else {
+			assert.throws(
+				() => helm(premature),
+				/does not match the adopted catalog/u,
+			);
+		}
+		const originalPvc = {
+			metadata: { name: "c1-original", uid: "original-pvc" },
+			status: { phase: "Bound" },
+		};
+		f.cluster.set("pvc/c1-original", originalPvc);
+		const helmAnnotations = {
+			"meta.helm.sh/release-name": release,
+			"meta.helm.sh/release-namespace": namespace,
+		};
+		const applyManifest = (manifest, version) => {
+			for (const resource of mounted(manifest)) {
+				resource.metadata = {
+					...resource.metadata,
+					...(/(?:Mutating|Validating)AdmissionPolicy/u.test(resource.kind)
+						? {}
+						: { namespace }),
+					uid: `${resource.metadata.name}-uid`,
+					resourceVersion: String(version),
+					generation: version,
+					annotations: { ...resource.metadata.annotations, ...helmAnnotations },
+				};
+				if (resource.kind === "Deployment")
+					resource.status = {
+						observedGeneration: version,
+						replicas: resource.spec.replicas,
+						updatedReplicas: resource.spec.replicas,
+						availableReplicas: resource.spec.replicas,
+						readyReplicas: resource.spec.replicas,
+					};
+				f.cluster.set(
+					`${resource.kind.toLowerCase()}/${resource.metadata.name}`,
+					resource,
+				);
+			}
+		};
+		applyManifest(previous.record.manifest, 30);
+
+		const get = (kind, name) => {
+			const resource = f.cluster.get(`${kind}/${name}`);
+			assert(resource, `fixture missing ${kind}/${name}`);
+			return structuredClone(resource);
+		};
+		const pods = new Map();
+		const order = [];
+		const publications = [];
+		let preparedRef;
+		let referenceReads = 0;
+		const expose = (component, dir, stale = false) => {
+			const deployment = get("deployment", `agent-infra-${component}`);
+			const config = get(
+				"secret",
+				configurationMount(deployment.spec.template.spec, component).name,
+			);
+			mkdirSync(dir, { recursive: true });
+			symlinkSync(
+				join(repositoryRoot, "apps/platform-worker/node_modules"),
+				join(dir, "node_modules"),
+				"dir",
+			);
+			for (const [key, encoded] of Object.entries(config.data))
+				writeFileSync(
+					join(dir, key),
+					stale && key === validationKey
+						? "{}"
+						: Buffer.from(encoded, "base64"),
+				);
+		};
+		const nodeEnv = (dir, component) => ({
+			...process.env,
+			...Object.fromEntries(
+				get("deployment", `agent-infra-${component}`)
+					.spec.template.spec.containers.find(
+						(item) => item.name === `platform-${component}`,
+					)
+					.env.filter((entry) => typeof entry.value === "string")
+					.map((entry) => [entry.name, entry.value]),
+			),
+			AGENT_INFRA_WORKER_PACKAGE_ROOT: join(repositoryRoot, "packages"),
+			AGENT_INFRA_CACHE_PLAN_COLLECTOR: "true",
+			PLATFORM_WORKER_NAMESPACE: namespace,
+			PLATFORM_API_CONFIGURATION_MODULE: pathToFileURL(
+				join(dir, "configuration.mjs"),
+			).href,
+			PLATFORM_WORKER_DEPLOYMENT_MODULE: pathToFileURL(
+				join(dir, "deployment.mjs"),
+			).href,
+		});
+		const baselineDir = join(directory, "baseline-pod");
+		expose("worker", baselineDir);
+		assert.equal(
+			execFileSync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					"console.log((await import(process.env.PLATFORM_API_CONFIGURATION_MODULE)).workloadInput.templateModelBindings.length)",
+				],
+				{
+					cwd: join(repositoryRoot, "apps/platform-worker"),
+					env: nodeEnv(baselineDir, "worker"),
+					encoding: "utf8",
+				},
+			).trim(),
+			outcome === "adopted-old" ? "1" : "0",
+		);
+		const kubectl = (args, input) => {
+			if (args.includes("exec")) {
+				const component = args.at(-2);
+				const expected = JSON.parse(args.at(-1));
+				if (["check", "activate", "status"].includes(component)) {
+					const item = expected[0];
+					assert.equal(item.publicationId, publicationId);
+					assert.equal(item.imageDigest, entry.imageDigest);
+					assert.equal(item.catalogRevision, entry.configurationRevision);
+					publications.push(item);
+					order.push(component);
+					execFileSync(
+						process.execPath,
+						["--input-type=module", "-", JSON.stringify(item), preparedRef],
+						{
+							input: `const [raw, validationRef] = process.argv.slice(2);
+process.argv[1] = "./package.json";
+const { publicationPhaseRequest } = await import("./deploy/ack/template-publication-deploy.ts");
+const item = JSON.parse(raw);
+const request = publicationPhaseRequest({
+  config: { loadBinding: async () => ({ publicationId: item.publicationId, templateId: item.templateId,
+    catalogRevision: item.catalogRevision, targetImageDigest: item.imageDigest, deploymentRef: item.deploymentRef, validationRef, expectedPreviousPublicationId: null }) },
+  createTransport: () => ({ request: async () => { throw new Error("fixture reached transport"); } }),
+  parseStatus: () => { throw Error("unexpected response"); },
+});
+try { await request("prepared-status", item); }
+catch (error) { if(error.message !== "fixture reached transport") throw error; }
+`,
+							cwd: repositoryRoot,
+							stdio: ["pipe", "pipe", "pipe"],
+						},
+					);
+					if (component === "activate" && outcome === "activation-unknown")
+						throw new Error("activation response lost");
+					if (component === "activate" && database) {
+						const dir = join(directory, "activation-api");
+						expose("api", dir);
+						execFileSync(
+							process.execPath,
+							[
+								join(
+									repositoryRoot,
+									"tests/fixtures/ack-codex-recovery-activation.mjs",
+								),
+							],
+							{
+								env: nodeEnv(dir, "api"),
+								stdio: ["pipe", "pipe", "pipe"],
+								input: JSON.stringify({
+									databaseUrl: database.databaseUrl,
+									binding: {
+										schemaVersion: 1,
+										publicationId: item.publicationId,
+										templateId: item.templateId,
+										targetImageDigest: item.imageDigest,
+										catalogRevision: item.catalogRevision,
+										deploymentRef: item.deploymentRef,
+										validationRef: preparedRef,
+										servicePrincipalRef: "publisher-fixture",
+										authorizationRevision: "authority-fixture",
+										expiresAt: new Date(Date.now() + 60_000).toISOString(),
+										expectedPreviousPublicationId: null,
+										operatorIds: ["admin-fixture"],
+									},
+								}),
+							},
+						);
+					}
+					return JSON.stringify([
+						{
+							...item,
+							status:
+								component === "activate" || order.includes("activate")
+									? "active"
+									: "prepared",
+						},
+					]);
+				}
+				if (component === "candidate-reference") {
+					const dir = join(directory, "reference", String(++referenceReads));
+					expose("api", dir);
+					return execFileSync(
+						process.execPath,
+						["--input-type=module", "-", component, JSON.stringify(expected)],
+						{
+							input,
+							encoding: "utf8",
+							cwd: join(repositoryRoot, "apps/platform-worker"),
+							env: nodeEnv(dir, "api"),
+							stdio: ["pipe", "pipe", "pipe"],
+						},
+					);
+				}
+				const dir = join(directory, args[args.indexOf("exec") + 2]);
+				expose(
+					component,
+					dir,
+					outcome === "stale-mount" && component === "worker",
+				);
+				expected.recordFile = join(dir, validationKey);
+				const output = execFileSync(
+					process.execPath,
+					["--input-type=module", "-", component, JSON.stringify(expected)],
+					{
+						input,
+						encoding: "utf8",
+						cwd: join(repositoryRoot, "apps/platform-worker"),
+						env: nodeEnv(dir, component),
+						stdio: ["pipe", "pipe", "pipe"],
+					},
+				);
+				order.push(component);
+				return output;
+			}
+			const at = args.indexOf("get");
+			assert(at >= 0);
+			const [kind, name] = args.slice(at + 1);
+			if (kind.includes("/"))
+				return JSON.stringify({
+					items: args.slice(at + 1, args.indexOf("-o")).map((key) => {
+						const [type, name] = key.split("/");
+						return get(type.toLowerCase(), name);
+					}),
+				});
+			if (kind === "pods") {
+				const component = args.some((arg) =>
+					arg.includes("component=platform-api"),
+				)
+					? "api"
+					: "worker";
+				const deployment = get("deployment", `agent-infra-${component}`);
+				const spec = deployment.spec.template.spec;
+				const image = spec.containers.find(
+					(item) => item.name === `platform-${component}`,
+				).image;
+				const items = Array.from(
+					{ length: deployment.spec.replicas ?? 1 },
+					(_, index) => {
+						const podName = `pod-${component}-${index}`;
+						const pod = {
+							metadata: {
+								name: podName,
+								namespace,
+								uid: podName,
+								ownerReferences: [
+									{
+										kind: "ReplicaSet",
+										controller: true,
+										name: component,
+										uid: component,
+									},
+								],
+							},
+							spec,
+							status: {
+								containerStatuses: [
+									{
+										name: `platform-${component}`,
+										ready: true,
+										imageID: image,
+									},
+								],
+							},
+						};
+						pods.set(podName, pod);
+						return pod;
+					},
+				);
+				return JSON.stringify({ items });
+			}
+			if (kind === "replicaset")
+				return JSON.stringify({
+					metadata: {
+						uid: name,
+						ownerReferences: [
+							{
+								kind: "Deployment",
+								controller: true,
+								uid: get("deployment", `agent-infra-${name}`).metadata.uid,
+							},
+						],
+					},
+				});
+			if (kind === "pod") return JSON.stringify(pods.get(name));
+			return JSON.stringify(get(kind, name));
+		};
+		let successor;
+		const request = {
+			schemaVersion: 1,
+			executorSource: "b".repeat(40),
+			candidateOperation: "987/1",
+			publicationId,
+			capacity: {
+				schemaVersion: 1,
+				resourceProfileRef: f.capacity.resourceProfileRef,
+				resources,
+				storageSize: f.capacity.storageSize,
+				storageClassName: f.capacity.storageClassName,
+			},
+			pvc: { name: "c1-original", uid: "original-pvc" },
+		};
+		const protectedExecution = (sha, command) => {
+			const env = {
+				GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+				GITHUB_EVENT_NAME: "workflow_dispatch",
+				GITHUB_REF: "refs/heads/main",
+				GITHUB_REF_PROTECTED: "true",
+				GITHUB_WORKFLOW_REF:
+					"AgoraIO-Extensions/agent-infra/.github/workflows/maintain-ack-4405.yml@refs/heads/main",
+				GITHUB_SHA: sha,
+				ACK_4405_COMMAND: command,
+			};
+			assertMaintenanceSource(env);
+			return env.GITHUB_SHA;
+		};
+		const planExecutorSource = protectedExecution(
+			request.executorSource,
+			"plan-codex-recovery",
+		);
+		const adoptionExecutorSource = protectedExecution(
+			"d".repeat(40),
+			"adopt-codex-recovery",
+		);
+		const statusExecutorSource = protectedExecution(
+			"e".repeat(40),
+			"codex-recovery-status",
+		);
+		let planning = true;
+		let frozenValidation;
+		const adoption = {
+			operation: "adopt",
+			executorSource: adoptionExecutorSource,
+			request,
+			directory: join(directory, "adopt"),
+			target: trusted,
+			imageDigest: entry.imageDigest,
+			activeImage,
+			previous,
+			get,
+			kubectl,
+			verifyTransition: (_manifest, image) =>
+				assert.equal(image, `${codexRepository}@${entry.imageDigest}`),
+			beforeWrite() {
+				if (!planning && outcome === "web-reread-drift")
+					f.cluster.get("deployment/agent-infra-web").spec.replicas += 1;
+				if (!planning && outcome === "receipt-drift")
+					f.cluster.get(
+						`secret/${candidateReceiptName}`,
+					).metadata.resourceVersion = "new-version";
+				assert.equal(successor, undefined);
+			},
+			claim(current, bytes) {
+				const slot = f.cluster.get(`secret/${candidateReceiptName}`);
+				assert.equal(
+					current.metadata.resourceVersion,
+					slot.metadata.resourceVersion,
+				);
+				slot.data[recoveryAdoptionAttemptKey] = bytes;
+				slot.metadata.resourceVersion = `${slot.metadata.resourceVersion}x`;
+				order.push("claim");
+			},
+			helm(dry, encoded) {
+				const config = JSON.parse(encoded);
+				const rendered = {
+					name: release,
+					namespace,
+					version: 31,
+					info: { status: "deployed" },
+					config,
+					manifest: helm(config),
+				};
+				const mountedAdoptions = mounted(rendered.manifest).filter(
+					(item) => item.kind === "Secret" && item.data?.[validationKey],
+				);
+				assert.equal(mountedAdoptions.length, 2);
+				assert.equal(
+					mountedAdoptions[0].data[validationKey],
+					mountedAdoptions[1].data[validationKey],
+				);
+				if (!planning)
+					assert.equal(
+						mountedAdoptions[0].data[validationKey],
+						frozenValidation,
+					);
+				assert.equal(
+					JSON.parse(
+						Buffer.from(mountedAdoptions[0].data[validationKey], "base64"),
+					).schemaVersion,
+					2,
+				);
+				if (!dry) {
+					order.push("helm");
+					successor = { record: rendered };
+					applyManifest(rendered.manifest, 31);
+				}
+				return rendered;
+			},
+			readRelease: (revision) => {
+				assert.equal(revision, 31);
+				return successor;
+			},
+			afterWrite: () => {},
+		};
+		const planDir = join(directory, "plan");
+		await mkdir(planDir, { mode: 0o700 });
+		await mkdir(adoption.directory, { mode: 0o700 });
+		await assert.rejects(
+			recoverOriginalCodex({
+				...adoption,
+				operation: "plan",
+				directory: planDir,
+			}),
+			/ACK_4405_ADOPTION_EXECUTOR_SOURCE_INVALID/u,
+		);
+		const plan = await recoverOriginalCodex({
+			...adoption,
+			operation: "plan",
+			executorSource: planExecutorSource,
+			directory: planDir,
+		});
+		assert.equal(plan.status, "planned");
+		assert.equal(plan.planExecutorSource, planExecutorSource);
+		assert.match(plan.validationRef, /^template-[a-f0-9]{64}$/u);
+		assert.deepEqual(order.splice(0), ["claim"]);
+		await assert.rejects(
+			recoverOriginalCodex({
+				...adoption,
+				operation: "plan",
+				executorSource: planExecutorSource,
+				directory: planDir,
+			}),
+			/ACK_4405_ADOPTION_ALREADY_PLANNED/u,
+		);
+		await rm(planDir, { recursive: true });
+		const slot = get("secret", candidateReceiptName);
+		frozenValidation = JSON.parse(
+			Buffer.from(slot.data[recoveryAdoptionAttemptKey], "base64"),
+		).validation;
+		if (database) {
+			const snapshot = await f.save(join(directory, "named-slot.json"), {
+				slot,
+				request,
+				executorSource: statusExecutorSource,
+				target: trusted,
+			});
+			const recovered = execFileSync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`
+import { readFileSync } from "node:fs";
+import { originalCodexRecoveryStatus } from "./deploy/ack/isolated-recovery-adoption.ts";
+const { slot, request, executorSource, target } = JSON.parse(readFileSync(process.argv[1]));
+const result = await originalCodexRecoveryStatus({ request, executorSource, target, get: () => slot, successorState: "not-found" });
+process.stdout.write(JSON.stringify(result));
+`,
+					snapshot,
+				],
+				{ cwd: repositoryRoot, encoding: "utf8" },
+			);
+			assert.equal(JSON.parse(recovered).validationRef, plan.validationRef);
+			assert.equal(
+				JSON.parse(recovered).planExecutorSource,
+				planExecutorSource,
+			);
+			assert.equal(
+				JSON.parse(recovered).statusExecutorSource,
+				statusExecutorSource,
+			);
+		}
+		planning = false;
+		if (outcome === "expired-plan") {
+			const expiredAt = JSON.parse(sourceBytes[0]).validUntil + 1;
+			t.mock.method(Date, "now", () => expiredAt);
+		}
+		preparedRef =
+			outcome === "validation-ref-mismatch"
+				? `template-${"c".repeat(64)}`
+				: plan.validationRef;
+		if (outcome === "web-drift")
+			f.cluster.get("deployment/agent-infra-web").spec.replicas += 1;
+		if (outcome === "tampered-plan-source") {
+			const candidateSlot = f.cluster.get(`secret/${candidateReceiptName}`);
+			const marker = JSON.parse(
+				Buffer.from(candidateSlot.data[recoveryAdoptionAttemptKey], "base64"),
+			);
+			candidateSlot.data[recoveryAdoptionAttemptKey] = Buffer.from(
+				JSON.stringify({
+					...marker,
+					executorSource: adoptionExecutorSource,
+				}),
+			).toString("base64");
+		}
+		const result = recoverOriginalCodex(
+			outcome === "wrong-plan-target"
+				? {
+						...adoption,
+						target: { ...trusted, namespaceUid: "different-namespace-uid" },
+					}
+				: adoption,
+		);
+		if (outcome.startsWith("adopted") || outcome === "activation-unknown") {
+			if (outcome === "activation-unknown")
+				await assert.rejects(
+					result,
+					/RUNTIME_INPUT_RECOVERY_CATALOG_UNCONFIRMED/u,
+				);
+			else {
+				const receipt = await result;
+				assert.equal(receipt.status, "active");
+				assert.equal(receipt.observedRevision, 31);
+				assert.equal(receipt.planExecutorSource, planExecutorSource);
+				assert.equal(receipt.adoptionExecutorSource, adoptionExecutorSource);
+			}
+			assert.deepEqual(order, [
+				"check",
+				"claim",
+				"check",
+				"helm",
+				"api",
+				"api",
+				"worker",
+				"activate",
+			]);
+			assert.deepEqual(publications, [
+				publications[0],
+				publications[0],
+				publications[0],
+			]);
+		} else {
+			const failures = {
+				"receipt-drift": [
+					/Expected values to be strictly deep-equal/u,
+					["check"],
+				],
+				"stale-mount": [
+					/RUNTIME_INPUT_TRIAL_CONSUMER_INVALID/u,
+					["check", "claim", "check", "helm", "api", "api"],
+				],
+				"validation-ref-mismatch": [
+					/RUNTIME_INPUT_RECOVERY_CATALOG_NOT_PREPARED/u,
+					["check"],
+				],
+				"expired-plan": [/ACK_4405_CANDIDATE_BINDING_INVALID/u, []],
+				"wrong-plan-target": [/ACK_4405_ADOPTION_PLAN_DRIFT/u, []],
+				"tampered-plan-source": [/ACK_4405_ADOPTION_PLAN_DRIFT/u, []],
+				"web-drift": [/ACK_4405_BASELINE_OBJECT_DRIFT/u, []],
+				"web-reread-drift": [/ACK_4405_BASELINE_OBJECT_DRIFT/u, ["check"]],
+			};
+			const [error, steps] = failures[outcome];
+			await assert.rejects(result, error);
+			assert.deepEqual(order, steps);
+		}
+		if (successor)
+			await assert.rejects(
+				recoverOriginalCodex(adoption),
+				/ACK_4405_ADOPTION_ALREADY_ATTEMPTED/u,
+			);
+		const statusInput = {
+			request,
+			executorSource: statusExecutorSource,
+			target: trusted,
+			directory,
+			successorState: successor ? "present" : "not-found",
+			installed: successor,
+			get,
+			kubectl,
+		};
+		if (outcome === "tampered-plan-source") {
+			await assert.rejects(originalCodexRecoveryStatus(statusInput));
+			return;
+		}
+		const status = await originalCodexRecoveryStatus(statusInput);
+		assert.equal(status.planExecutorSource, planExecutorSource);
+		assert.equal(status.statusExecutorSource, statusExecutorSource);
+		if (successor)
+			assert.equal(status.adoptionExecutorSource, adoptionExecutorSource);
+		assert.equal(
+			status.status,
+			outcome.startsWith("adopted") || outcome === "activation-unknown"
+				? "active"
+				: successor
+					? "prepared"
+					: outcome === "expired-plan"
+						? "expired"
+						: "planned",
+		);
+		assert.deepEqual(get("pvc", "c1-original"), originalPvc);
+		assert.deepEqual(f.mutations, []);
+	});
+}
 
 test("product publication binds the Codex SDK receipt to the rendered and live ACS placement", async (t) => {
 	const namespace = "ack-community-m1-4405";

@@ -185,6 +185,47 @@ test("cleanup preserves untagged artifacts, old tags and aliases on an installed
 	}
 });
 
+test("cleanup only reaches the selected slot and preserves foreign prefixes", async () => {
+	const selected = "p5";
+	const selectedHash = createHash("sha256")
+		.update(registryEnv.MIRROR_REPOSITORY_PREFIX + "/preview/p5")
+		.digest("hex");
+	const otherHashes = [
+		prefixSha256,
+		createHash("sha256")
+			.update(registryEnv.MIRROR_REPOSITORY_PREFIX + "/preview/p2")
+			.digest("hex"),
+		createHash("sha256")
+			.update(registryEnv.MIRROR_REPOSITORY_PREFIX)
+			.digest("hex"),
+	];
+	const all = [selectedHash, ...otherHashes].flatMap((hash) =>
+		installed.map((image) => ({ ...image, prefixSha256: hash })),
+	);
+	const requests = [];
+	const selectedEnv = {
+		...env,
+		PREVIEW_SLOT: selected,
+		PREVIEW_CLEANUP_IMAGES: encode(all),
+	};
+	const result = await cleanPreviewImages(selectedEnv, async (target) => {
+		requests.push(target);
+		assert.match(
+			decodeURIComponent(decodeURIComponent(target)),
+			/\/preview\/p5\//u,
+		);
+		return reply(404);
+	});
+	assert.deepEqual(result, { deleted: [], preserved: 30 });
+	assert.equal(requests.length, 10);
+	await assert.rejects(
+		cleanPreviewImages({ ...selectedEnv, PREVIEW_SLOT: "prod" }, () => {
+			assert.fail("production must be rejected before registry access");
+		}),
+		/PREVIEW_SLOT_INVALID/u,
+	);
+});
+
 test("an explicitly empty installed image list performs no registry requests", async () => {
 	const { fetch, calls } = harbor();
 	assert.deepEqual(

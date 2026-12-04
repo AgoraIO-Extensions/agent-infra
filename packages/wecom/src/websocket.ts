@@ -7,6 +7,7 @@ import {
 	type WecomScopeV1,
 	type WecomSendPortV1,
 	wecomBusyTextV1,
+	wecomNativeWaitingTextV1,
 	wecomProgressMaximumBytesV1,
 } from "@agent-infra/platform-core";
 import {
@@ -287,8 +288,7 @@ export function createWecomWebSocketV1(options: {
 			conversation.release(reserved.instant);
 		}
 	}
-	// #3077：处理中提示仍在等待 ACK 的请求。最终回复先等它结束（SDK 回复队列长度为 1），
-	// 已开始最终回复的请求不再发处理中提示，避免它落在已结束的 stream 之后。只保留最近的请求。
+	// 终帧有界等待原生流在途的 ACK。终帧开始后禁止继续提交中间帧。
 	const acknowledging = new Map<string, Promise<unknown>>();
 	const replied = new Map<string, number>();
 	function markReplied(requestId: string, expiresAt: number) {
@@ -299,7 +299,7 @@ export function createWecomWebSocketV1(options: {
 		return true;
 	}
 	/**
-	 * #3377：每个 stream 只有一个发送者（工程 Spec §14.2.4，参照 Magic 的流式驱动）。处理中提示、
+	 * #3377：每个 stream 只有一个发送者（工程 Spec §14.2.4，参照 Magic 的流式驱动）。控制提示、
 	 * 进度帧与排队提示都经它覆盖式发送最新全量内容：上一帧收到 ACK 之后才发下一帧，相邻两帧至少
 	 * 间隔 1 秒，等待期间的新内容只保留最新的一帧。最终回复开始后不再发送。
 	 */
@@ -307,8 +307,10 @@ export function createWecomWebSocketV1(options: {
 		readonly text: string;
 		/** 实际发送前复核当前回执的投递资格。 */
 		readonly prepare?: () => Promise<boolean>;
-		/** 固定处理中提示不占用进度帧预算。 */
+		/** 固定控制提示可保留独立额度。 */
 		readonly countsAgainstBudget?: boolean;
+		readonly requiresNativeWaiting?: true;
+		readonly onWaitingUnaccepted?: () => void;
 		readonly settle?: (outcome: "sent" | "failed" | "unknown") => void;
 	};
 	const streams = new Map<
@@ -319,6 +321,7 @@ export function createWecomWebSocketV1(options: {
 			sentAt: number;
 			intermediateFrames: number;
 			lastAcceptedText: string | null;
+			nativeWaitingAccepted: boolean;
 			acknowledgementUnknown: boolean;
 			readonly expiresAt: number;
 			readonly scope: WecomScopeV1;
@@ -343,33 +346,54 @@ export function createWecomWebSocketV1(options: {
 			!streams.get(ws.requestId)?.acknowledgementUnknown
 		);
 	}
-	function enqueueFrame(
+	function matchesOriginalStream(
+		ws: NonNullable<WecomReplyRouteV1["websocket"]>,
+		scope: WecomScopeV1,
+	): boolean {
+		const stream = streams.get(ws.requestId);
+		return (
+			!stream ||
+			(stream.ws.connectionId === ws.connectionId &&
+				stream.ws.streamId === ws.streamId &&
+				wecomScopeKeyV1(stream.scope) === wecomScopeKeyV1(scope))
+		);
+	}
+	function streamFor(
 		route: WecomReplyRouteV1,
 		ws: NonNullable<WecomReplyRouteV1["websocket"]>,
-		frame: StreamFrame,
-	): boolean {
-		const expiresAt = Date.parse(route.expiresAt);
-		if (!streamUsable(ws, expiresAt)) return false;
+	) {
 		for (const [id, entry] of streams)
 			if (entry.expiresAt <= now().getTime() && !entry.running)
 				streams.delete(id);
+		if (!matchesOriginalStream(ws, route.scope)) return undefined;
 		let stream = streams.get(ws.requestId);
 		if (!stream) {
 			// Never discard a live route's frame budget or ambiguous ACK fence.
-			if (streams.size >= 256) return false;
+			if (streams.size >= 256) return undefined;
 			stream = {
 				latest: null,
 				running: false,
 				sentAt: 0,
 				intermediateFrames: 0,
 				lastAcceptedText: null,
+				nativeWaitingAccepted: false,
 				acknowledgementUnknown: false,
-				expiresAt,
+				expiresAt: Date.parse(route.expiresAt),
 				scope: route.scope,
 				ws,
 			};
 			streams.set(ws.requestId, stream);
 		}
+		return stream;
+	}
+	function enqueueFrame(
+		route: WecomReplyRouteV1,
+		ws: NonNullable<WecomReplyRouteV1["websocket"]>,
+		frame: StreamFrame,
+	): boolean {
+		if (!streamUsable(ws, Date.parse(route.expiresAt))) return false;
+		const stream = streamFor(route, ws);
+		if (!stream) return false;
 		stream.latest?.settle?.("failed");
 		stream.latest = frame;
 		if (!stream.running) {
@@ -442,6 +466,11 @@ export function createWecomWebSocketV1(options: {
 				// 保留同正文 final 的零宽字符预算；可见进度未变时无需预留持久帧序号。
 				const content = truncateUtf8V1(frame.text, wecomProgressMaximumBytesV1);
 				if (
+					(frame.requiresNativeWaiting && !stream.nativeWaitingAccepted) ||
+					(frame.onWaitingUnaccepted && stream.nativeWaitingAccepted)
+				)
+					continue;
+				if (
 					!frame.settle &&
 					frame.prepare &&
 					content === stream.lastAcceptedText
@@ -474,14 +503,23 @@ export function createWecomWebSocketV1(options: {
 					);
 				} catch {
 					frame.settle?.("failed");
+					frame.onWaitingUnaccepted?.();
 					continue;
 				}
 				acknowledging.set(requestId, pending);
 				stream.sentAt = now().getTime();
 				try {
 					const ack = await pending;
-					frame.settle?.(ack.errcode === 0 ? "sent" : "unknown");
+					if (ack.errcode !== 0) {
+						frame.settle?.("unknown");
+						stream.acknowledgementUnknown = true;
+						drop();
+						return;
+					}
+					frame.settle?.("sent");
 					stream.lastAcceptedText = content;
+					if (content === wecomNativeWaitingTextV1)
+						stream.nativeWaitingAccepted = true;
 					if (frameCountsAgainstBudget(frame)) {
 						stream.intermediateFrames++;
 					}
@@ -494,6 +532,7 @@ export function createWecomWebSocketV1(options: {
 						drop();
 						return;
 					}
+					frame.onWaitingUnaccepted?.();
 					if (frameCountsAgainstBudget(frame)) {
 						stream.intermediateFrames++;
 					}
@@ -582,7 +621,7 @@ export function createWecomWebSocketV1(options: {
 		client.disconnect();
 		observe("disconnected");
 	}
-	async function current() {
+	async function current(retryOnLookupFailure = false) {
 		try {
 			if (
 				!closed &&
@@ -590,8 +629,13 @@ export function createWecomWebSocketV1(options: {
 				(await options.isCurrent())
 			)
 				return !closed && options.isLocallyCurrent?.() !== false;
-		} catch {
-			/* Fail closed on lease lookup failure. */
+		} catch (error) {
+			if (
+				retryOnLookupFailure &&
+				!closed &&
+				options.isLocallyCurrent?.() !== false
+			)
+				throw error;
 		}
 		close("ownership_lost");
 		return false;
@@ -765,8 +809,7 @@ export function createWecomWebSocketV1(options: {
 				conversationType: body.chattype,
 				threadId: null,
 			};
-			// #3077：官方 stream 从首次发送起 10 分钟内必须结束；处理中提示在受理后立即发送，
-			// 回复有效期取 9 分钟，留出余量。
+			// 供应商回复路由从入站时间计算上一版的 9 分钟保守有效期。
 			const expiresAt = new Date(receivedAt + 540_000).toISOString();
 			const replyHandle = await options.protectReply({
 				bindingReference: config.bindingReference,
@@ -840,23 +883,24 @@ export function createWecomWebSocketV1(options: {
 	async function sendText(
 		input: Parameters<WecomSendPortV1["send"]>[0],
 	): ReturnType<WecomSendPortV1["send"]> {
-		// #2982：stream 回复按企微思考过程样式渲染 `<think>`；带思考的文本不合规时退回只发答案，
-		// 思考过程不会让答案发送失败。
-		const content =
-			input.textWithThinking && text(input.textWithThinking, 20480)
-				? input.textWithThinking
-				: input.text;
+		const content = input.text;
 		let route: WecomReplyRouteV1;
 		let ws: NonNullable<WecomReplyRouteV1["websocket"]>;
 		try {
 			const resolved = await currentRoute(input, content, true);
-			if (!resolved || sending.has(resolved.ws.requestId) || !(await current()))
-				return "failed";
+			if (!resolved || sending.has(resolved.ws.requestId)) return "failed";
+			if (!(await current(Boolean(input.authorizeNativeFrame))))
+				return input.authorizeNativeFrame ? "cancelled" : "failed";
 			({ route, ws } = resolved);
 		} catch {
-			return "failed";
+			return input.authorizeNativeFrame ? "revalidation_unavailable" : "failed";
 		}
-		if (!authenticated || ws.connectionId !== connectionId || closed)
+		if (
+			!authenticated ||
+			ws.connectionId !== connectionId ||
+			closed ||
+			!matchesOriginalStream(ws, route.scope)
+		)
 			return "failed";
 		if (replied.has(ws.requestId)) return "failed";
 		if (Date.parse(route.expiresAt) <= now().getTime())
@@ -865,28 +909,89 @@ export function createWecomWebSocketV1(options: {
 			return "failed";
 		sending.add(ws.requestId);
 		try {
-			// 标记之后不会再开始新的处理中提示；已经在途的先等它结束。
+			// 标记之后不会再开始新的中间帧；已经在途的先等它结束。
 			await settleAcknowledgement(ws.requestId);
-			const stream = streams.get(ws.requestId);
+			const stream = input.authorizeNativeFrame
+				? streamFor(route, ws)
+				: streams.get(ws.requestId);
 			if (stream?.acknowledgementUnknown || acknowledging.has(ws.requestId)) {
 				if (stream) stream.acknowledgementUnknown = true;
-				// No final frame has been submitted; only the progress ACK is unknown.
-				return "failed";
+				return input.authorizeNativeFrame ? "stream_ack_unknown" : "failed";
 			}
-			let authorized = false;
-			try {
-				authorized =
-					(await current()) &&
-					(!input.revalidate || (await input.revalidate())) &&
-					authenticated &&
-					!closed &&
-					ws.connectionId === connectionId;
-			} catch {
-				return "failed";
+			const routeCurrent = () =>
+				authenticated &&
+				!closed &&
+				ws.connectionId === connectionId &&
+				options.isLocallyCurrent?.() !== false;
+			const retryUnsubmitted = (
+				status: "retry_unsubmitted" | "revalidation_unavailable",
+			) => {
+				replied.delete(ws.requestId);
+				return status;
+			};
+			const authorizeFrame = async (frame: "waiting" | "final") => {
+				try {
+					if (!(await current(Boolean(input.authorizeNativeFrame))))
+						return "denied";
+					if (input.authorizeNativeFrame) {
+						const decision = await input.authorizeNativeFrame(frame);
+						return routeCurrent() ? decision : "denied";
+					}
+					return (!input.revalidate || (await input.revalidate())) &&
+						routeCurrent()
+						? "allowed"
+						: "denied";
+				} catch {
+					return input.authorizeNativeFrame && routeCurrent()
+						? "unavailable"
+						: "denied";
+				}
+			};
+			const expiresAt = Date.parse(route.expiresAt);
+			if (input.authorizeNativeFrame && !stream?.nativeWaitingAccepted) {
+				if (!stream) return retryUnsubmitted("retry_unsubmitted");
+				if (stream.intermediateFrames >= maximumIntermediateFrames)
+					return "failed";
+				const waiting = await authorizeFrame("waiting");
+				if (waiting === "unavailable")
+					return retryUnsubmitted("revalidation_unavailable");
+				if (waiting === "denied") return "cancelled";
+				if (expiresAt <= now().getTime()) return "expired_unaccepted";
+				if (!routeCurrent()) return "cancelled";
+				let seed: ReturnType<typeof client.replyStream>;
+				try {
+					seed = client.replyStream(
+						{ headers: { req_id: ws.requestId } },
+						ws.streamId,
+						wecomNativeWaitingTextV1,
+						false,
+					);
+				} catch {
+					return retryUnsubmitted("retry_unsubmitted");
+				}
+				try {
+					stream.sentAt = now().getTime();
+					stream.intermediateFrames++;
+					const seedAck = await seed;
+					if (seedAck.errcode !== 0) {
+						stream.acknowledgementUnknown = true;
+						return "stream_ack_unknown";
+					}
+					stream.nativeWaitingAccepted = true;
+					stream.lastAcceptedText = wecomNativeWaitingTextV1;
+				} catch (error) {
+					if (providerRejected(error))
+						return retryUnsubmitted("retry_unsubmitted");
+					stream.acknowledgementUnknown = true;
+					return "stream_ack_unknown";
+				}
 			}
-			if (!authorized) return "failed";
-			if (Date.parse(route.expiresAt) <= now().getTime())
-				return "expired_unaccepted";
+			const final = await authorizeFrame("final");
+			if (final === "unavailable")
+				return retryUnsubmitted("revalidation_unavailable");
+			if (final === "denied" || !routeCurrent())
+				return input.authorizeNativeFrame ? "cancelled" : "failed";
+			if (expiresAt <= now().getTime()) return "expired_unaccepted";
 			conversationWindow(route.scope).take(now().getTime());
 			const ack = await client.replyStream(
 				{ headers: { req_id: ws.requestId } },
@@ -1148,9 +1253,7 @@ export function createWecomWebSocketV1(options: {
 		},
 	};
 	/**
-	 * #3077：受理后立即在该消息的 stream 上发送 `finish=false` 的固定处理中提示。它不是业务回复：
-	 * 不经回执状态机、不重发；之后的进度帧（#3377）与最终回复在同一 stream 上覆盖它。它是该
-	 * stream 的第一帧；后续排队提示复用该 stream 和发送节流。
+	 * 发送单条控制提示。终态和普通正文仍由该 stream 的单一发送者处理。
 	 */
 	async function sendNotice(
 		input: {
@@ -1188,12 +1291,9 @@ export function createWecomWebSocketV1(options: {
 	 * 一帧节流并合并为最新全量。`prepare` 在每帧实际发送前调用（复核授权、持久化帧序号）。路由不属于
 	 * 当前连接、绑定或会话，内容不合规，或最终回复已开始时返回 failed。
 	 */
-	async function update(input: {
-		readonly scope: WecomScopeV1;
-		readonly replyHandle: string;
-		readonly text: string;
-		readonly prepare: () => Promise<boolean>;
-	}): Promise<"queued" | "failed"> {
+	async function update(
+		input: Parameters<NonNullable<WecomSendPortV1["update"]>>[0],
+	): Promise<"queued" | "failed"> {
 		let resolved: Awaited<ReturnType<typeof currentRoute>>;
 		try {
 			resolved = await currentRoute(input, input.text);
@@ -1204,6 +1304,8 @@ export function createWecomWebSocketV1(options: {
 		return enqueueFrame(resolved.route, resolved.ws, {
 			text: input.text,
 			prepare: input.prepare,
+			requiresNativeWaiting: input.requiresNativeWaiting,
+			onWaitingUnaccepted: input.onWaitingUnaccepted,
 		})
 			? "queued"
 			: "failed";

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isPreviewSlot } from "../ack/preview-slot.ts";
 import { previewArtifactReader } from "./preview-artifact.ts";
 import { github, inspectPull } from "./pr-gate-receipt.mjs";
 
@@ -11,9 +12,10 @@ const digest = /^sha256:[a-f0-9]{64}$/;
 const dailyFile = ".github/workflows/daily-gate.yml";
 
 export function releaseInputs(release, target, repo) {
-	assert(/^(production|p[1-5])$/.test(target), "Unknown release target");
+	assert(target === "production" || isPreviewSlot(target), "Unknown release target");
 	const sha = release?.source?.sha;
 	assert(sha40.test(sha) && release.source.repository === repo, "Invalid release source");
+	assert(release.source.previewSlot === (target === "production" ? undefined : target), "Release slot differs from candidate");
 	const images = {};
 	for (const manifest of Object.values(release.manifests ?? {})) {
 		assert(manifest.commitSha === sha, "Image manifest differs from candidate");

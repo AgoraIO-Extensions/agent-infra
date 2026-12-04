@@ -245,6 +245,26 @@ describe("RuntimeHost durable Session", () => {
 					type: "reasoning",
 					payload: { kind: "raw", delta: "synthetic-thought" },
 				},
+				{
+					...base,
+					schemaVersion: 2,
+					adapterEventKey: "event-interim",
+					cursor: "cursor-interim",
+					type: "text",
+					payload: {
+						delta: "still original text",
+						phase: "pending",
+						itemRef: "item-one",
+					},
+				},
+				{
+					...base,
+					schemaVersion: 2,
+					adapterEventKey: "event-phase",
+					cursor: "cursor-phase",
+					type: "text",
+					payload: { delta: "", phase: "commentary", itemRef: "item-one" },
+				},
 			];
 			const operation = events[1];
 			if (operation?.type !== "operation")
@@ -281,7 +301,15 @@ describe("RuntimeHost durable Session", () => {
 			if (scenario === "mixed") {
 				await expect(runtimeHost.replay(request)).resolves.toEqual({
 					schemaVersion: 1,
-					events: [events[0], events[2]],
+					events: [
+						events[0],
+						events[2],
+						{
+							...events[4],
+							schemaVersion: 1,
+							payload: { delta: "still original text" },
+						},
+					],
 				});
 			} else {
 				await expect(runtimeHost.replay(request)).rejects.toMatchObject({
@@ -308,6 +336,12 @@ describe("RuntimeHost durable Session", () => {
 					done: false,
 					value: events[3],
 				});
+				for (const event of events.slice(4)) {
+					await expect(iterator.next()).resolves.toEqual({
+						done: false,
+						value: event,
+					});
+				}
 				await expect(iterator.next()).resolves.toEqual({
 					done: true,
 					value: undefined,

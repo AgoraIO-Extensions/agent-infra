@@ -54,6 +54,18 @@ test("preview builds require main admission, verified SHA, and isolated permissi
   }
 });
 
+test("preview image builds serialize on source and image and retain pending slots", async () => {
+  const workflows = await actualWorkflows();
+  const concurrency = workflows["prepare-preview-images.yml"].jobs.build.concurrency;
+  assert.deepEqual(concurrency, {
+    group: "preview-image-${{ needs.plan.outputs.source_sha }}-${{ matrix.image }}",
+    queue: "max",
+    "cancel-in-progress": false,
+  });
+  delete concurrency.queue;
+  assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("Preview ")));
+});
+
 test("native gates reject dispatch, extra jobs, and expanded permissions", async () => {
   for (const mutate of [
     (workflow) => { workflow.on.repository_dispatch = { types: ["pr-gates"] }; },
@@ -83,7 +95,7 @@ test("publishes repository validation through the CI workflow and check", async 
 test("requires safe machine-parseable run names for every workflow", async () => {
   const workflows = await actualWorkflows();
   assert.ok(Object.hasOwn(workflows, "deploy-preview.yml"));
-  assert.equal(Object.keys(workflows).length, 22);
+  assert.deepEqual(validateWorkflowDocuments(workflows), []);
   assert.ok(
     Object.values(workflows).every(
       (workflow) =>
@@ -568,6 +580,21 @@ test("image mirror requires the pinned tool installer before copying", async () 
   assert(validateWorkflowDocuments(workflows).some(error => error.includes("verified main archive")));
 });
 
+test("preview Registry authorization is produced by protected Prepare rather than the Mirror workflow", async () => {
+  const original = await actualWorkflows();
+  for (const mutate of [
+    w => { w["mirror-images.yml"].jobs.registry_target = w["prepare-preview-images.yml"].jobs.registry_target; },
+    w => { delete w["prepare-preview-images.yml"].jobs.registry_target.permissions["id-token"]; },
+    w => { w["prepare-preview-images.yml"].jobs.registry_target.if += " || true"; },
+    w => { w["prepare-preview-images.yml"].jobs.registry_target.steps[2].env.PREVIEW_SHA = "${{ inputs.source_sha }}"; },
+    w => { w["prepare-preview-images.yml"].jobs.build.needs = ["plan"]; },
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows);
+    assert(validateWorkflowDocuments(workflows).some(error => /Preview (Registry|image builds)|Mirror images must/.test(error)));
+  }
+});
+
 test("image mirror keeps registry credentials in the fixed copy step of trusted runs", async () => {
   const copy = w => w.jobs.mirror.steps.find(step => step.name === "Copy manifests to the internal registry");
   for (const mutate of [
@@ -699,7 +726,7 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
   ]) {
     const workflows = await actualWorkflows();
     mutate(workflows["ci.yml"]);
-    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only the protected production, p1 and isolated maintenance jobs") ||
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only the protected production, p1 and isolated 4405 jobs") ||
       error.includes("only the deploy-production plan and apply jobs may use the production Environment")), name);
   }
 });
@@ -712,6 +739,8 @@ test("keeps isolated maintenance on protected main and the original 4405 queue",
     workflow => { workflow.jobs.maintain.env = { NODE_OPTIONS: "--inspect" }; },
     workflow => { workflow.jobs.maintain.steps.push({ run: "env" }); },
     workflow => { workflow.on.workflow_dispatch.inputs.namespace = { type: "string" }; },
+    workflow => { workflow.on.workflow_dispatch.inputs.command.options.push("adopt-any-target"); },
+    workflow => { workflow.on.workflow_dispatch.inputs.command.options = workflow.on.workflow_dispatch.inputs.command.options.filter(command => command !== "plan-codex-recovery"); },
     workflow => { workflow.concurrency.group = "deploy-production"; },
   ]) {
     const workflows = await actualWorkflows();

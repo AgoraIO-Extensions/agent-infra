@@ -514,6 +514,9 @@ export function registerV2ConfigurationRoutes(
 					schemaVersion: 1,
 					actorId: identity.userId,
 					rawRequestDigest,
+					...(keyReplacement?.kind === "saved"
+						? { identityRevision: identity.authorizationRevision }
+						: {}),
 				},
 				preparedSecrets.attachment,
 			);

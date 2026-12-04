@@ -2179,7 +2179,10 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		// The policy compiler imports this source directly in the published verifier.
 		// Keep the dependency in the historical source snapshot for offline replay.
 		"packages/contracts/src/workload/public-network-ranges.ts",
+		// The mirror planner runs from this committed tree with its runtime imports.
 		"deploy/release/image-mirror.ts",
+		"deploy/release/preview-artifact.ts",
+		"deploy/ack/preview-slot.ts",
 		"deploy/ack/source-checkout.ts",
 	];
 	for (const file of real) {
@@ -2418,7 +2421,7 @@ const output=v=>console.log(JSON.stringify(v));
 if(a[0]==="api"&&a.at(-1).includes("/attempts/"))output({id:Number(process.env.PUBLISH_RUN_ID),workflow_id:17,run_attempt:1,status:"completed",conclusion:"success",repository:{full_name:repo},head_repository:{full_name:repo},path:".github/workflows/publish-images.yml",event:"workflow_dispatch",head_branch:"main",display_title:"workflow_dispatch | publish-images | main | "+sha});
 else if(a[0]==="api"&&a.at(-1).endsWith("/actions/workflows/publish-images.yml"))output({id:17,path:".github/workflows/publish-images.yml"});
 else if(a[0]==="api"&&a.at(-1).endsWith("/git/ref/heads/main"))output({ref:"refs/heads/main",object:{type:"commit",sha:${JSON.stringify(current)}}});
-else if(a[0]==="api"&&a.at(-1).includes("compare/"))output({status:"ahead"});
+else if(a[0]==="api"&&a[1]?.includes("/compare/")&&a[1].endsWith("?per_page=1")&&a[2]==="--jq"&&a[3]==="{status}")output({status:"ahead"});
 else if(a[0]==="api"&&a.at(-1).includes("/artifacts"))output([{artifacts:stem.map(s=>({name:s+"-"+sha+"-1",expired:false,size_in_bytes:300}))}]);
 else if(a[0]==="run"&&a[1]==="download"){const s=stem.find(s=>a[a.indexOf("--name")+1]===s+"-"+sha+"-1"),dir=a[a.indexOf("--dir")+1];fs.mkdirSync(dir,{recursive:true});
 const digest=process.env.TEST_WRONG_DIGEST?"sha256:"+"0".repeat(64):${JSON.stringify(digests)}[sha];
@@ -3252,6 +3255,36 @@ test("fresh Core SDK deployment scopes the unmeasured network capability to the 
 	});
 	assert.equal(mirroredReceipt.workerImage, mirror);
 	assert.deepEqual(mirroredReceipt.workerPublication, workerPublication);
+
+	// The qualified incoming digest belongs only to the prospective spec.
+	const transition = structuredClone(input);
+	const oldImage = `${repository}@sha256:${"9".repeat(64)}`;
+	const oldSpec = structuredClone(
+		transition.rendered.worker.spec.template.spec,
+	);
+	oldSpec.containers[0].env.find(
+		(e) => e.name === "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE",
+	).value = oldImage;
+	transition.observed.workers = [oldSpec];
+	assert.throws(() => gate.validateCodexTrialNetworkScope(transition), {
+		code: "CODEX_TRIAL_SCOPE_UNPROVEN",
+	});
+	assert.equal(
+		gate.validateCodexTrialNetworkScope({
+			...transition,
+			liveTrialImage: oldImage,
+		}).liveTrialImage,
+		oldImage,
+	);
+	assert.throws(
+		() =>
+			gate.validateCodexTrialNetworkScope({
+				...transition,
+				liveTrialImage: oldImage,
+				observed: { ...transition.observed, workers: [] },
+			}),
+		{ code: "CODEX_TRIAL_SCOPE_UNPROVEN" },
+	);
 
 	for (const change of [
 		{ namespace: "another" },
