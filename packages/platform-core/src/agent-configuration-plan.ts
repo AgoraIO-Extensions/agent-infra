@@ -267,6 +267,7 @@ export function snapshotAgentConfigurationWritePlanV1(
 				"automaticPublication",
 				"releaseExpiresAtMs",
 				"manualRelease",
+				"expectedDefaultRelayKeyVersion",
 			],
 		);
 		if (!isText(values.agentId, idMaxBytes)) throw new Error();
@@ -290,6 +291,7 @@ export function snapshotAgentConfigurationWritePlanV1(
 			};
 		}
 		const releaseExpiresAtMs = values.releaseExpiresAtMs;
+		const expectedKeyVersion = values.expectedDefaultRelayKeyVersion;
 		if (
 			Object.hasOwn(values, "releaseExpiresAtMs") &&
 			(typeof releaseExpiresAtMs !== "number" ||
@@ -360,6 +362,13 @@ export function snapshotAgentConfigurationWritePlanV1(
 			// 其基线必须同为 V3，由提交边界核对（#2401）。
 			(result.changedFields.includes("defaultRelayKey") &&
 				configuration.schemaVersion !== 3) ||
+			(Object.hasOwn(values, "expectedDefaultRelayKeyVersion") &&
+				(typeof expectedKeyVersion !== "number" ||
+					!Number.isSafeInteger(expectedKeyVersion) ||
+					expectedKeyVersion < 1 ||
+					configuration.schemaVersion !== 3 ||
+					!result.changedFields.includes("modelConfiguration") ||
+					result.changedFields.includes("defaultRelayKey"))) ||
 			!Number.isSafeInteger(values.baseRevision) ||
 			(values.baseRevision as number) < 1 ||
 			!Number.isSafeInteger(values.nextRevision) ||
@@ -459,6 +468,9 @@ export function snapshotAgentConfigurationWritePlanV1(
 				| null,
 			expectedAuthorizationRevision: values.expectedAuthorizationRevision,
 			nextAuthorizationRevision: values.nextAuthorizationRevision,
+			...(typeof expectedKeyVersion === "number"
+				? { expectedDefaultRelayKeyVersion: expectedKeyVersion }
+				: {}),
 			configuration,
 			accessUpdate,
 			result,

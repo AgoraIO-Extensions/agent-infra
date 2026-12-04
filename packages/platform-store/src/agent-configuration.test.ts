@@ -521,20 +521,29 @@ describe("PostgreSQL Agent configuration transaction", () => {
 			};
 		}
 
+		const savedActor = { ...actor, identityRevision: "authorization_9" };
+		const savedModelCommand = (idempotencyKey = "saved-model-update") => ({
+			schemaVersion: 4 as const,
+			agentId: "agent_01",
+			idempotencyKey,
+			requestId: "request_saved_model",
+			traceId: "trace_saved_model",
+			expectedConfigurationRevision: 7,
+			expectedKeyVersion: 1,
+			changes: { modelConfiguration: requested },
+		});
+
 		it("saves changed models with the existing Key only once (#2941)", async () => {
 			await seedKeyed();
-			const input = {
-				schemaVersion: 4 as const,
-				agentId: "agent_01",
-				idempotencyKey: "saved-model-update",
-				requestId: "request_saved_model",
-				traceId: "trace_saved_model",
-				expectedConfigurationRevision: 7,
-				expectedKeyVersion: 1,
-				changes: { modelConfiguration: requested },
-			};
+			const readKeyMaterial = () => adminClient`
+				select key_id, ciphertext from platform.relay_key_versions
+				where purpose = 'agent-default' and subject_id = 'agent_01' and key_version = 1
+			`;
+			const keyMaterial = await readKeyMaterial();
+			expect(keyMaterial).toHaveLength(1);
+			const input = savedModelCommand();
 			const configuration = keyedUseCase(openTransaction());
-			const result = await configuration.update(input, actor);
+			const result = await configuration.update(input, savedActor);
 			expect(result).toEqual({
 				schemaVersion: 1,
 				agentId: "agent_01",
@@ -552,14 +561,72 @@ describe("PostgreSQL Agent configuration transaction", () => {
 				},
 			});
 			expect(await keyState()).toEqual({ versions: [1], current: 1 });
+			expect(await readKeyMaterial()).toEqual(keyMaterial);
 			expect(encrypted).toHaveLength(0);
-			await expect(configuration.update(input, actor)).resolves.toEqual(result);
+			await expect(configuration.update(input, savedActor)).resolves.toEqual(
+				result,
+			);
 			expect(await versionedSnapshot()).toMatchObject({
 				configurationCount: 2,
 				idempotencyCount: 1,
 				outboxCount: 1,
 			});
 		});
+
+		it.each([
+			["Key version", "key_version_conflict"],
+			["configuration revision", "stale_revision"],
+			["Agent authorization revision", "stale_revision"],
+		] as const)(
+			"rejects a saved-model commit when %s changes after admission",
+			async (change, code) => {
+				await seedKeyed();
+				const transaction = openTransaction();
+				let competitorSnapshot:
+					| Awaited<ReturnType<typeof versionedSnapshot>>
+					| undefined;
+				const configuration = keyedUseCase({
+					read: transaction.read.bind(transaction),
+					async commit(...args) {
+						if (change === "Key version") {
+							await adminClient.begin(async (sql) => {
+								await sql`select id from platform.agents where id = 'agent_01' for update`;
+								const replacement = await replaceRelayKeyVersionInTransaction(
+									sql,
+									{
+										purpose: "agent-default",
+										subjectId: "agent_01",
+										expectedCurrentVersion: 1,
+										encrypt: ciphertext,
+									},
+								);
+								expect(replacement.outcome).toBe("replaced");
+							});
+						} else if (change === "configuration revision") {
+							await keyedUseCase(transaction).update(
+								savedModelCommand("competing-saved-model-update"),
+								savedActor,
+							);
+						} else {
+							await adminClient`update platform.agents set authorization_revision = 'authorization_10' where id = 'agent_01'`;
+						}
+						competitorSnapshot = await versionedSnapshot();
+						return transaction.commit(...args);
+					},
+				});
+				await expect(
+					configuration.update(savedModelCommand(), savedActor),
+				).rejects.toMatchObject({ code });
+				expect(competitorSnapshot).toBeDefined();
+				expect(await versionedSnapshot()).toEqual(competitorSnapshot);
+				expect(await keyState()).toEqual(
+					change === "Key version"
+						? { versions: [1, 2], current: 2 }
+						: { versions: [1], current: 1 },
+				);
+				expect(encrypted).toHaveLength(0);
+			},
+		);
 
 		it("advances the revision, the model set and the Key version in one transaction", async () => {
 			await seedKeyed();
