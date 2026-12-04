@@ -477,6 +477,9 @@ async function fixture(
 						driver: "codex",
 						protocol: "openai-responses-v1",
 						imageDigest,
+						...(httpState.consumerFailure === "retained-transport" && {
+							transport: "paseo-sdk-pod",
+						}),
 					})),
 				);
 			const validations = {};
@@ -4998,6 +5001,82 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 	assert.equal(worker()["template-validation-codex.json"], record);
 	assert.deepEqual(otherRecords(api()), priorApi);
 	assert.deepEqual(otherRecords(worker()), priorWorker);
+	const eciHash = workloadResourceConfigurationHashV1(f.capacity);
+	const native = await retainedMeasurement(f, {
+		receipt: {
+			transport: undefined,
+			sessionRuntimePlacement: undefined,
+			observedContainerResources: undefined,
+			observedResources: f.capacity.resources,
+			computeInstanceId: "eci-sample",
+			resourceConfigurationHash: eciHash,
+		},
+		target: { namespace },
+		owned: {
+			namespace,
+			resources: retainedLedger(
+				`ack-preflight-codex-${retainedOwner.slice(0, 8)}`,
+			),
+		},
+	});
+	f.httpState.retainedWorkerDigests = [retainedDigest];
+	const mixedCapacity = {
+		...(await loadJson(f.files.capacity)),
+		sessionRuntimePlacement,
+		evidence: [
+			...(await loadJson(f.files.capacity)).evidence,
+			{ imageDigest: entry.imageDigest, file: measuredFile },
+		],
+	};
+	await f.save(f.files.capacity, mixedCapacity);
+	await publish();
+	const mixedProfiles = JSON.parse(
+		Buffer.from(worker()["capacity.json"], "base64"),
+	).profiles;
+	assert.equal(
+		mixedProfiles.find(({ imageDigest }) => imageDigest === retainedDigest)
+			?.resourceConfigurationHash,
+		eciHash,
+	);
+	assert.equal(
+		mixedProfiles.find(({ imageDigest }) => imageDigest === entry.imageDigest)
+			?.resourceConfigurationHash,
+		workloadResourceConfigurationHashV1(mixedCapacity),
+	);
+	const check = () =>
+		checkWorkloadCapacity(
+			f.files.capacity,
+			f.files.requests,
+			f.files.templates,
+			source,
+			(secretRef) => ({
+				...mixedCapacity,
+				templateModelBindings: [
+					{ ...entry, driver: "codex", protocol: "openai-responses-v1" },
+					{ templateId: "codex", imageDigest: retainedDigest },
+				],
+				bytes: Buffer.from(worker()["capacity.json"], "base64"),
+				profiles: mixedProfiles,
+				secretRef,
+			}),
+		);
+	assert.equal((await check()).retainedImageCount, 1);
+	const beforeDrift = f.mutations.length;
+	await f.save(native.receiptFile, {
+		...native.receipt,
+		computeInstanceId: "acs-wrong",
+	});
+	await assert.rejects(
+		publish(),
+		(error) =>
+			error.receipt?.phase === "preflight" &&
+			error.receipt.mutationStatus === "not-applied",
+	);
+	await f.save(native.receiptFile, native.receipt);
+	f.httpState.consumerFailure = "retained-transport";
+	await assert.rejects(publish(), /RUNTIME_INPUT_CODEX_CONSUMER_INVALID/u);
+	f.httpState.consumerFailure = undefined;
+	assert.equal(f.mutations.length, beforeDrift);
 	const mutations = f.mutations.length;
 	assert.equal((await publish()).templateCount, 1);
 	assert.equal(api()["template-validation-codex.json"], record);

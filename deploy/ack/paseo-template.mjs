@@ -21,3 +21,10 @@ export function validCompanionCpuLimit(templateId, transport, percent) {
 export function paseoTemplateEvidence(template, transport) {
 	return paseoTemplateBinding(template, transport).evidence;
 }
+
+/** A distinct Native Codex digest retained alongside the published SDK binding. */
+export function isRetainedNativeCodexBinding(binding, releaseBinding) {
+	return binding.templateId === "codex" && binding.transport === undefined &&
+		releaseBinding?.templateId === "codex" && releaseBinding.transport === "paseo-sdk-pod" &&
+		binding.imageDigest !== releaseBinding.imageDigest;
+}

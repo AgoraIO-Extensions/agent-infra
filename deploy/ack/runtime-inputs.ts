@@ -13,7 +13,7 @@ import { privateBytes, privateJson } from "./private-input.ts";
 import { assertTemplateCapacityReceipt, readSingleAgentTemplateValidationInput, readTemplateValidationAdoptionInputs, validateTemplateValidationExpectations } from "./template-validation.mjs";
 import { readSingleAgentSessionCompute, runSingleAgentTemplatePreflight } from "./template-model-preflight.mjs";
 import { adoptTemplateValidationV2, parseAdoptedTemplateValidationV2, templateValidationContextV1Schema } from "../../packages/model-catalog/dist/index.mjs";
-import { assertWorkerCapacityPolicy, currentCapacityEvidence, parseRetainedTemplateMeasurements, validateCapacityBindings, validateRetainedTemplateCapacity } from "./workload-capacity.ts";
+import { assertWorkerCapacityPolicy, currentCapacityEvidence, parseRetainedTemplateMeasurements, retainedTemplateCapacityPolicies, validateCapacityBindings, validateRetainedTemplateCapacity } from "./workload-capacity.ts";
 import { ApiRolloutObservationError, apiReplicaTarget, apiRolloutTools, observeApiRollout } from "./api-rollout-observation.ts";
 import { prepareReserveInput, readReserveApi, readReserveWorker } from "./session-reserve-inputs.ts";
 import { sessionSandboxReserveDigestV1 } from "../../packages/platform-core/src/session-sandbox-reserves.ts";
@@ -299,6 +299,8 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 		assert(templates.templates?.length === 1 && templates.templates[0]?.transport === "paseo-sdk-pod" &&
 			capacity.codexSessionExecutor === undefined, "RUNTIME_INPUT_TRIAL_TARGET_INVALID");
 	const acs = renderedCodexAcsPlacementV1(rendered, bootstrap.namespace);
+	if (capacity.sessionRuntimePlacement !== undefined)
+		assert(acs?.session === "acs", "RUNTIME_INPUT_COMPUTE_DRIFT");
 	let acsRepository: string | undefined;
 	if (acs) {
 		assert(!files.codexTrial && !files.externalServiceTrial && capacity.codexSessionExecutor === undefined &&
@@ -400,17 +402,22 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 	});
 	assert(Array.isArray(capacity.evidence) && capacity.evidence.length <= 64);
 	const evidenceFiles: { imageDigest: string; file: string }[] = [...capacity.evidence];
-	const evidence = await currentCapacityEvidence(evidenceFiles, profiles, capacity);
+	const retained = parseRetainedTemplateMeasurements(capacity.retainedTemplateMeasurements, templates.templates, Boolean(acs));
+	if (files.codexTrial) assert(retained.every((entry) => entry.templateId === "codex"), "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
+	const retainedPolicies = retainedTemplateCapacityPolicies(retained, templates.templates, capacity);
+	const evidence = await currentCapacityEvidence(evidenceFiles, profiles, capacity, retainedPolicies);
 	// One measured receipt either becomes the first full-key approval or re-verifies the existing one.
 	// Returns the new approval, if any.
 	const adoptMeasuredProfile = async (request: any, template: { templateId: string; imageDigest: string; companionCpuLimitPercent?: 80 }, file: string, measuredBytes: Buffer) => {
+		const policy = retainedPolicies.get(template.imageDigest) ?? capacity;
+		const selectedHash = policy === capacity ? resourceConfigurationHash : workloadResourceConfigurationHashV1(policy);
 		const freshProfile = {
 			schemaVersion: 1, imageDigest: template.imageDigest,
 			resourceProfileRef: template.companionCpuLimitPercent === 80 ? openCodeCompanionResourceProfileRefV1(capacity.resourceProfileRef) : capacity.resourceProfileRef,
-			resourceConfigurationHash, maximumConcurrentExecutions: 1, conformanceEvidenceHash: hash(measuredBytes),
+			resourceConfigurationHash: selectedHash, maximumConcurrentExecutions: 1, conformanceEvidenceHash: hash(measuredBytes),
 		};
-		validateCapacityBindings([request], [template], capacity, [freshProfile], new Map([[template.imageDigest, measuredBytes]]));
-		const matches = (p: any) => p.imageDigest === template.imageDigest && (p.resourceProfileRef === capacity.resourceProfileRef || p.resourceProfileRef === openCodeCompanionResourceProfileRefV1(capacity.resourceProfileRef)) && p.resourceConfigurationHash === resourceConfigurationHash;
+		validateCapacityBindings([request], [template], policy, [freshProfile], new Map([[template.imageDigest, measuredBytes]]));
+		const matches = (p: any) => p.imageDigest === template.imageDigest && (p.resourceProfileRef === capacity.resourceProfileRef || p.resourceProfileRef === openCodeCompanionResourceProfileRefV1(capacity.resourceProfileRef)) && p.resourceConfigurationHash === selectedHash;
 		const approved = profiles.filter(matches);
 		if (files.codexTrial && !files.externalServiceTrial && profiles.length) {
 			assert(profiles.length === 1 && approved.length === 1, "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
@@ -438,7 +445,7 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 			assert(previousBytes, "RUNTIME_INPUT_CAPACITY_TUPLE_INVALID");
 			const previous = JSON.parse(previousBytes.toString("utf8"));
 			assert(previous.scope === "ack-runtime-capacity" && previous.sourceCommit === sourceSha, "RUNTIME_INPUT_CAPACITY_TUPLE_INVALID");
-			validateCapacityBindings([request], [template], capacity, approved, new Map([[template.imageDigest, previousBytes]]));
+			validateCapacityBindings([request], [template], policy, approved, new Map([[template.imageDigest, previousBytes]]));
 		}
 		return undefined;
 	};
@@ -457,8 +464,6 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 		await adoptMeasuredProfile(request, expected, file, measuredBytes);
 	}
 	// Active standard Agents may stay on a retained image; their capacity needs that image's own measurement.
-	const retained = parseRetainedTemplateMeasurements(capacity.retainedTemplateMeasurements, templates.templates, Boolean(acs));
-	if (files.codexTrial) assert(retained.every((entry) => entry.templateId === "codex"), "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
 	const retainedTargets: unknown[] = [];
 	for (const entry of retained) {
 		const file = join(entry.measurementDirectory, "runtime-capacity.receipt.json");
@@ -510,7 +515,7 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 	}
 	assert(evidenceFiles.length <= 64 && profiles.length <= 64);
 	validateCapacityBindings(bodies, templates.templates, capacity, profiles, evidence);
-	validateRetainedTemplateCapacity(retained, capacity, profiles, evidence);
+	validateRetainedTemplateCapacity(retained, capacity, profiles, evidence, retainedPolicies);
 	const worker = consumers.find((c) => c.component === "worker")!;
 	assert(capacity.workerSecretRef?.name === worker.secretName);
 	const workerSecret = secrets.find((s) => s.desired.metadata.name === worker.secretName)!;
@@ -808,7 +813,7 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 				profile.resourceProfileRef === plan.capacity.resourceProfileRef && profile.resourceConfigurationHash === plan.resourceConfigurationHash);
 			assert.equal(activeProfiles.length, 1, "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
 			const expected = { record, profile: activeProfiles[0], profiles: plan.profiles,
-				retainedPairs: plan.retained.map(({ templateId, imageDigest }) => ({ templateId, imageDigest })),
+				retainedPairs: plan.retained.map(({ templateId, imageDigest, transport }) => ({ templateId, imageDigest, transport })),
 				bindingOnly, acsRepository: plan.acsRepository, acsPlacement: plan.acs, externalServiceTrial: files.externalServiceTrial === true };
 			const probe = await readFile(new URL("./trial-consumer-readback.mjs", import.meta.url), "utf8");
 			for (const pod of pods) {

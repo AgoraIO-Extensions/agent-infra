@@ -13823,7 +13823,7 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 				if (resumed.decision.outcome !== "claimed")
 					throw new Error("Expected the waiting Turn to resume");
 				await expect(
-					resumed.store.prepareRuntimeDispatch({
+					store.prepareRuntimeDispatch({
 						claim: resumed.decision.claim,
 						leaseDurationMs: 30_000,
 					}),

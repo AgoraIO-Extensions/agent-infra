@@ -1,4 +1,4 @@
-import { paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
+import { isRetainedNativeCodexBinding, paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -86,6 +86,11 @@ if (policy.sessionRuntimePlacement) {
   assert.deepEqual(value.sessionRuntimePlacement, policy.sessionRuntimePlacement, "CAPACITY_COMPUTE_DRIFT");
   assert(/^acs-[a-z0-9]{1,64}$/.test(value.computeInstanceId ?? ""), "CAPACITY_COMPUTE_DRIFT");
  }
+	if (policy.retainedNativeEci === true) {
+		assert(value.sourceCommit === policy.sourceSha && value.sessionRuntimePlacement === undefined &&
+			/^eci-[a-z0-9]{1,64}$/.test(value.computeInstanceId ?? ""), "CAPACITY_COMPUTE_DRIFT");
+		assert.equal(value.resourceConfigurationHash, resourceHash(policy), "CAPACITY_RESOURCE_HASH_MISMATCH");
+	}
 	assert.equal(value.transport, transport, "CAPACITY_TRANSPORT_DRIFT");
 	if (transport === "paseo-sdk-pod") {
 		const binding = paseoTemplateBinding(templateId, transport);
@@ -180,10 +185,22 @@ export function parseRetainedTemplateMeasurements(value: unknown, templates: any
 	}).filter(entry => !codexOnly || entry.templateId === "codex");
 }
 
+/** Retained Native measurements in an ACS Session rollout still prove the ECI tuple. */
+export function retainedTemplateCapacityPolicies(retained: readonly RetainedTemplateMeasurement[], templates: any[], policy: any) {
+	const policies = new Map<string, typeof policy>();
+	if (policy.sessionRuntimePlacement === undefined) return policies;
+	const current = templates.find(template => template.templateId === "codex");
+	for (const binding of retained) {
+		if (isRetainedNativeCodexBinding(binding, current) && policy.codexSessionExecutor === undefined)
+			policies.set(binding.imageDigest, { ...policy, sessionRuntimePlacement: undefined, retainedNativeEci: true });
+	}
+	return policies;
+}
+
 /** Each retained image needs exactly one full-key profile backed by its measured receipt bytes. */
-export function validateRetainedTemplateCapacity(retained: readonly RetainedTemplateMeasurement[], policy: any, profiles: any[], evidence: Map<string, Uint8Array>) {
+export function validateRetainedTemplateCapacity(retained: readonly RetainedTemplateMeasurement[], policy: any, profiles: any[], evidence: Map<string, Uint8Array>, retainedPolicies: ReadonlyMap<string, any>) {
 	for (const binding of retained)
-		validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }], [binding], policy, profiles, evidence);
+		validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }], [binding], retainedPolicies.get(binding.imageDigest) ?? policy, profiles, evidence);
 	return retained.length;
 }
 
@@ -217,12 +234,13 @@ export function assertWorkerCapacityPolicy(actual: Omit<WorkerInput, "secretRef"
 }
 
 /** An image can retain different measured approvals on ECI and ACS. Select its receipt by the approved hash. */
-export async function currentCapacityEvidence(entries: {imageDigest: string; file: string}[], profiles: any[], policy: any) {
+export async function currentCapacityEvidence(entries: {imageDigest: string; file: string}[], profiles: any[], policy: any, retainedPolicies?: ReadonlyMap<string, any>) {
 	assert(Array.isArray(entries) && entries.length <= 64);
 	const selected = new Map<string, Buffer>();
 	const currentHash = resourceHash(policy);
 	const currentRefs = new Set([policy.resourceProfileRef, openCodeCompanionResourceProfileRefV1(policy.resourceProfileRef)]);
-	const isCurrent = (profile: any) => profile.resourceConfigurationHash === currentHash && currentRefs.has(profile.resourceProfileRef);
+	const retainedHashes = new Map(Array.from(retainedPolicies ?? [], ([imageDigest, original]) => [imageDigest, resourceHash(original)]));
+	const isCurrent = (profile: any) => profile.resourceConfigurationHash === (retainedHashes.get(profile.imageDigest) ?? currentHash) && currentRefs.has(profile.resourceProfileRef);
 	const seen = new Set<string>();
 	const indexed = new Set<string>();
 	for (const entry of entries) {
@@ -255,15 +273,16 @@ export async function checkWorkloadCapacity(configFile: string, requestsFile: st
 	const bytes = await privateBytes(input.profilesFile);
 	const profiles = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 	assert(profiles.schemaVersion === 1);
-	const evidence = await currentCapacityEvidence(input.evidence, profiles.profiles, input);
-	const bodies = await Promise.all(requests.requests.map((request: { bodyFile: string }) => privateJson(request.bodyFile)));
-	const receipt = validateCapacityBindings(bodies, templates.templates, input, profiles.profiles, evidence);
 	const codexOnly = templates.templates.length === 1 && templates.templates[0].templateId === "codex" && templates.templates[0].transport === "paseo-sdk-pod";
 	const hasOtherRetained = Array.isArray(input.retainedTemplateMeasurements) && input.retainedTemplateMeasurements.some((entry: any) => entry?.templateId !== "codex");
 	const needsAgentPlacement = codexOnly && hasOtherRetained && !input.sessionRuntimePlacement;
 	const retained = parseRetainedTemplateMeasurements(input.retainedTemplateMeasurements, templates.templates,
 		codexOnly && (input.sessionRuntimePlacement?.compute === "acs" || needsAgentPlacement));
-	const retainedImageCount = validateRetainedTemplateCapacity(retained, input, profiles.profiles, evidence);
+	const retainedPolicies = retainedTemplateCapacityPolicies(retained, templates.templates, input);
+	const evidence = await currentCapacityEvidence(input.evidence, profiles.profiles, input, retainedPolicies);
+	const bodies = await Promise.all(requests.requests.map((request: { bodyFile: string }) => privateJson(request.bodyFile)));
+	const receipt = validateCapacityBindings(bodies, templates.templates, input, profiles.profiles, evidence);
+	const retainedImageCount = validateRetainedTemplateCapacity(retained, input, profiles.profiles, evidence, retainedPolicies);
 	const ref = input.workerSecretRef;
 	assert(ref && /^[a-z0-9][a-z0-9.-]{0,252}$/u.test(ref.name) && /^[A-Za-z0-9._-]{1,253}$/u.test(ref.key));
 	const actual = await readWorker(ref, profiles.profiles.some((profile: {resourceProfileRef: string}) => profile.resourceProfileRef === openCodeCompanionResourceProfileRefV1(input.resourceProfileRef)));

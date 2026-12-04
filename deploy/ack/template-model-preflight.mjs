@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
+import { isRetainedNativeCodexBinding, paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import { targetReference } from "../release/image-mirror.ts";
 import { privateBytes } from "./private-input.ts";
 import { activeCodexTrialImage, activeWorkerSpecs } from "./active-codex-trial.ts";
@@ -303,9 +303,8 @@ export function selectDeployedTemplatePreflightPolicy({ templateId, imageDigest,
 	assert((policy.sessionRuntimePlacement?.compute ?? "eci") === (compute?.session ?? "eci"), "PREFLIGHT_ACS_JOB_INVALID");
 
 	// The release's SDK binding and the Worker catalog jointly identify a distinct retained Native digest.
-	const retainedNativeEci = compute !== undefined && binding.templateId === "codex" &&
-		binding.imageDigest !== current.imageDigest && current.transport === "paseo-sdk-pod" &&
-		binding.transport === undefined && policy.codexSessionExecutor === undefined;
+	const retainedNativeEci = compute !== undefined &&
+		isRetainedNativeCodexBinding(binding, current) && policy.codexSessionExecutor === undefined;
 	if (compute && !retainedNativeEci)
 		assert(templateId === "codex" && binding.transport === "paseo-sdk-pod" &&
 			policy.codexSessionExecutor === undefined, "PREFLIGHT_ACS_JOB_INVALID");
