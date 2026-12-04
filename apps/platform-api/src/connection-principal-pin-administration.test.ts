@@ -112,6 +112,7 @@ const receiptReference = "chr-aabbccdd-eeff-4444-8999-abcdef012345";
 let account: EmployeeAccount | null;
 let disabled: boolean;
 let sessionLive: boolean;
+let sessionUid: string;
 const currentByUserId = vi.fn(
 	async (_id: string): Promise<EmployeeAccount | null> => account,
 );
@@ -228,6 +229,7 @@ beforeEach(async () => {
 	account = admin;
 	disabled = false;
 	sessionLive = true;
+	sessionUid = admin.uid;
 	currentByUserId.mockReset().mockImplementation(async () => account);
 	await sql`delete from platform.connection_historical_revocation_receipts`;
 	await sql`delete from platform.connection_historical_revocation_trust`;
@@ -245,7 +247,8 @@ beforeEach(async () => {
 	const browser = createBrowserSessionAdapter({
 		publicOrigin: origin,
 		directory: {
-			userIdForUid: async () => admin.userId,
+			userIdForUid: async (uid: string) =>
+				uid === admin.uid ? admin.userId : "alice",
 			current: async () => account,
 			currentByUserId,
 		} as unknown as EmployeeIdentityDirectory,
@@ -253,7 +256,7 @@ beforeEach(async () => {
 			find: async () =>
 				sessionLive
 					? {
-							uid: admin.uid,
+							uid: sessionUid,
 							expiresAt: Number.MAX_SAFE_INTEGER,
 							absoluteExpiresAt: Number.MAX_SAFE_INTEGER,
 						}
@@ -577,15 +580,22 @@ describe("exception pin operations entry (§13.5.1 items 4 and 6)", () => {
 			expect(
 				(await distrust({ Authorization: "Bearer personal-fixture" })).status,
 			).toBe(401);
-			account = { ...admin, roles: ["employee"] };
+			sessionUid = "stable-alice";
+			account = {
+				...admin,
+				uid: sessionUid,
+				userId: "alice",
+				roles: ["employee"],
+			};
 			expect((await selector()).status).toBe(403);
 			expect((await distrust()).status).toBe(403);
 			account = admin;
+			sessionUid = admin.uid;
 			currentByUserId.mockImplementation(async () => ({
 				...admin,
 				userId: "another-subject",
 			}));
-			expect((await selector()).status).toBe(401);
+			expect((await selector()).status).toBe(503);
 			currentByUserId
 				.mockReset()
 				.mockResolvedValueOnce(admin)

@@ -25,6 +25,21 @@ const header = z.strictObject({
 	alg: z.literal("Ed25519"),
 	kid: identifier,
 });
+function receiptObject(value: unknown): value is Record<string, unknown> {
+	return (
+		value !== null &&
+		typeof value === "object" &&
+		Object.getPrototypeOf(value) === Object.prototype &&
+		!Object.hasOwn(value, "__proto__")
+	);
+}
+const publicJwk = z.custom(receiptObject).pipe(
+	z.strictObject({
+		kty: z.literal("OKP"),
+		crv: z.literal("Ed25519"),
+		x: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+	}),
+);
 const configuration = ConnectionHistoricalRevocationScopeV1Schema.extend({
 	schemaVersion: z.literal(1),
 	sourceContract: z.literal("connection-historical-revocation-v1"),
@@ -45,11 +60,7 @@ const configuration = ConnectionHistoricalRevocationScopeV1Schema.extend({
 		.array(
 			z.strictObject({
 				kid: identifier,
-				jwk: z.strictObject({
-					kty: z.literal("OKP"),
-					crv: z.literal("Ed25519"),
-					x: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
-				}),
+				jwk: publicJwk,
 			}),
 		)
 		.min(1),
@@ -136,13 +147,7 @@ function strictJson(bytes: Uint8Array): unknown {
 	}).decode(bytes);
 	const value = parseSessionInstanceJsonV1(text);
 	// Zod skips __proto__ even in strict objects. It is an unknown wire key here.
-	if (
-		value === null ||
-		typeof value !== "object" ||
-		Array.isArray(value) ||
-		Object.hasOwn(value, "__proto__")
-	)
-		throw new Error("Invalid receipt JSON object");
+	if (!receiptObject(value)) throw new Error("Invalid receipt JSON object");
 	return value;
 }
 

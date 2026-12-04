@@ -5750,89 +5750,146 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 		}
 	}, 60_000);
 
-	it("serializes a release sweep with loss of trust and recovers only after every original revoke is settled", async () => {
-		const aliceA = await pinned();
-		const aliceB = await pinned("alice", "b");
-		await finish(aliceA);
-		await finish(aliceB);
-		const pin = await pinOf("alice");
-		await admin.requestRelease(record(pin?.id, 1));
-		await revoke(aliceA, false);
-		await revoke(aliceB, false);
-		await client`update platform.connection_installation_commands set attempt_expires_at=clock_timestamp()-interval '1 second' where command='revoke'`;
-		const original = await admin.readRevocationTarget(
-			aliceA.flow.run.authorizationId,
-		);
-		const other = await admin.readRevocationTarget(
-			aliceB.flow.run.authorizationId,
-		);
-		if (!original || !other) throw new Error("missing retirement targets");
-		const request = await archiveRequest(original);
-		const a = await admin.archiveRevocation(request);
-		expect(a.outcome).toBe("recorded");
-		await admin.recordHistoricalRevocationDistrust({
-			...request,
-			scope: {
-				publisherId: "test-publisher",
-				sourceEnvironment: "connection-test",
-				audience: "platform-test",
-			},
-			distrust: { schemaVersion: 1, kind: "kid", kid: "key-a" },
-		});
-		expect(await admin.archiveRevocation(request)).toEqual({
-			outcome: "stale",
-		});
-		expect(await admin.requestRelease(record(pin?.id, 1))).toEqual({
-			outcome: "stale",
-		});
-		await Promise.all([admin.sweep(), admin.sweep()]);
-		expect(await pinOf("alice")).toMatchObject({
-			releasing: true,
-			released: false,
-		});
+	it.each(["kid", "reference"] as const)(
+		"serializes unlock with distrust by %s and preserves the original records",
+		async (kind) => {
+			const aliceA = await pinned();
+			const aliceB = await pinned("alice", "b");
+			await finish(aliceA);
+			await finish(aliceB);
+			const pin = await pinOf("alice");
+			await client`update platform.connection_principal_pins set verification_deadline=clock_timestamp()-interval '1 second' where id=${pin?.id as string}`;
+			await admin.sweep();
+			expect(await revoke(aliceA, false)).toBe("unknown");
+			await client`update platform.connection_installation_commands set attempt_expires_at=clock_timestamp()-interval '1 second' where command='revoke' and authorization_id=${aliceA.flow.run.authorizationId}`;
+			const original = await admin.readRevocationTarget(
+				aliceA.flow.run.authorizationId,
+			);
+			if (!original) throw new Error("missing original target");
+			const request = await archiveRequest(original);
+			const a = await admin.archiveRevocation(request);
+			if (a.outcome !== "recorded")
+				throw new Error(`initial archive: ${a.outcome}`);
+			const currentPin = await pinOf("alice");
+			const release = record(currentPin?.id, currentPin?.rule_revision);
+			expect(await admin.requestRelease(release)).toMatchObject({
+				outcome: "recorded",
+			});
+			await admin.sweep();
+			expect((await pinOf("alice"))?.released).toBe(false);
+			expect(await revoke(aliceB)).toBe("revoked");
 
-		const current = await admin.readRevocationTarget(original.authorizationId);
-		if (!current) throw new Error("missing recovery target");
-		const replacement = await archiveRequest(current);
-		replacement.receipt = {
-			...replacement.receipt,
-			kid: "key-b",
-			keyThumbprint: "cd".repeat(32),
-			jwsDigest: "dc".repeat(32),
-		};
-		const b = await admin.archiveRevocation(replacement);
-		expect(b.outcome).toBe("recorded");
-		await admin.sweep();
-		expect((await pinOf("alice"))?.released).toBe(false);
-		await admin.archiveRevocation({
-			...replacement,
-			target: other,
-			receipt: {
+			// The sweep sees A as trusted in its initial snapshot, then waits for the
+			// writer and re-reads the denial before it can complete the release.
+			const sweeps: Promise<unknown>[] = [];
+			await admin.recordHistoricalRevocationDistrust({
+				...request,
+				scope: {
+					publisherId: "test-publisher",
+					sourceEnvironment: "connection-test",
+					audience: "platform-test",
+				},
+				distrust:
+					kind === "kid"
+						? { schemaVersion: 1, kind, kid: request.receipt.kid }
+						: {
+								schemaVersion: 1,
+								kind,
+								sourceReference: request.receipt.sourceReference,
+							},
+				beforeCommit: async () => {
+					sweeps.push(admin.sweep(), manual.listPending(1, []));
+					await vi.waitFor(async () => {
+						const [row] =
+							await client`select count(*)::int as waiting from pg_locks
+							where locktype='advisory' and not granted and mode='ShareLock'`;
+						expect(row?.waiting).toBeGreaterThan(0);
+					});
+				},
+			});
+			await Promise.all(sweeps);
+			expect(await admin.archiveRevocation(request)).toEqual({
+				outcome: "stale",
+			});
+			expect(await admin.requestRelease(release)).toEqual({ outcome: "stale" });
+			expect(await pinOf("alice")).toMatchObject({
+				releasing: true,
+				released: false,
+			});
+
+			const current = await admin.readRevocationTarget(
+				original.authorizationId,
+			);
+			if (!current) throw new Error("missing recovery target");
+			const replacement = await archiveRequest(current);
+			replacement.receipt = {
 				...replacement.receipt,
-				...(await archiveRequest(other)).receipt,
 				kid: "key-b",
 				keyThumbprint: "cd".repeat(32),
-			},
-		});
-		await admin.sweep();
-		expect((await pinOf("alice"))?.released).toBe(true);
-		expect(
-			await client`select id, supersedes_id from platform.connection_historical_revocation_receipts
-			where authorization_id=${original.authorizationId} order by created_at`,
-		).toEqual([
-			{ id: a.outcome === "recorded" ? a.receiptId : "", supersedes_id: null },
-			{
-				id: b.outcome === "recorded" ? b.receiptId : "",
-				supersedes_id: a.outcome === "recorded" ? a.receiptId : "",
-			},
-		]);
-		expect(
-			await client`select kind, value from platform.connection_historical_revocation_trust where kind = 'kid'`,
-		).toEqual([{ kind: "kid", value: "key-a" }]);
-		expect(await installation(aliceA)).toMatchObject({
-			revoke_state: "unknown",
-		});
-	}, 60_000);
+				jwsDigest: "dc".repeat(32),
+			};
+			const b = await admin.archiveRevocation(replacement);
+			if (b.outcome !== "recorded")
+				throw new Error(`recovery archive: ${b.outcome}`);
+			await Promise.all([admin.sweep(), manual.listPending(1, [])]);
+			expect((await pinOf("alice"))?.released).toBe(true);
+			expect(
+				await client`select id, supersedes_id from platform.connection_historical_revocation_receipts
+				where authorization_id=${original.authorizationId} order by created_at`,
+			).toEqual([
+				{ id: a.receiptId, supersedes_id: null },
+				{ id: b.receiptId, supersedes_id: a.receiptId },
+			]);
+			expect(
+				await client`select kind, value from platform.connection_historical_revocation_trust where kind=${kind}`,
+			).toEqual([
+				{
+					kind,
+					value:
+						kind === "kid"
+							? request.receipt.kid
+							: request.receipt.sourceReference,
+				},
+			]);
+			expect(
+				await client`select status from platform.connection_installation_commands where id=${original.commandId}`,
+			).toEqual([{ status: "unknown" }]);
+		},
+		60_000,
+	);
+
+	it.each(["missing source", "unknown trust"])(
+		"preserves a requested pin with %s",
+		async (mode) => {
+			const flow = await pinned();
+			await finish(flow);
+			const pin = await pinOf("alice");
+			await admin.requestRelease(record(pin?.id, 1));
+			await revoke(flow, false);
+			await client`update platform.connection_installation_commands set attempt_expires_at=clock_timestamp()-interval '1 second' where command='revoke'`;
+			const target = await admin.readRevocationTarget(
+				flow.flow.run.authorizationId,
+			);
+			if (!target) throw new Error("missing target");
+			const request = await archiveRequest(target);
+			const archived = await admin.archiveRevocation(request);
+			if (archived.outcome !== "recorded")
+				throw new Error(`archive: ${archived.outcome}`);
+			if (mode === "missing source")
+				await client`update platform.connection_historical_revocation_receipts
+				set evidence=evidence-'publisherId' where id=${archived.receiptId}`;
+			else
+				await client`delete from platform.connection_historical_revocation_trust where kind='approved_key'`;
+			await admin.sweep();
+			expect(await pinOf("alice")).toMatchObject({
+				releasing: true,
+				released: false,
+			});
+			expect(await admin.archiveRevocation(request)).toEqual({
+				outcome: "stale",
+			});
+		},
+	);
 
 	it("suspends the holder on a uniqueness conflict and resumes it on a consistent record (item 4)", async () => {
 		const alice = await pinned();

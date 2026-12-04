@@ -43,7 +43,11 @@ export const ConnectionHistoricalRevocationPayloadV1Schema = z.strictObject({
 		.regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
 		.refine((value) => {
 			const time = Date.parse(value);
-			return Number.isFinite(time) && new Date(time).toISOString() === value;
+			return (
+				!value.startsWith("0000") &&
+				Number.isFinite(time) &&
+				new Date(time).toISOString() === value
+			);
 		}),
 	...original,
 	consumerId: identifier,

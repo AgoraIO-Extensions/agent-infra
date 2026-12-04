@@ -933,9 +933,15 @@ jobs:
               history_base=/internal/platform/v1/connection-manual-installations
               probe_pin GET "$history_base/fixture-installation"
               probe_pin POST "$history_base/fixture-installation/revocation-receipt" --post-data '{}'
+              probe_pin GET "$history_base/fixture-installation/revocation-selector"
+              distrust_base=/internal/platform/v1/connection-historical-revocation
+              probe_pin POST "$distrust_base/distrust" --post-data '{}'
               for path in "$pin_base/fixture-pin/release/extra" "$history_base" \
                 "$history_base/fixture-installation/unknown" \
                 "$history_base/fixture-installation/revocation-receipt/extra" \
+                "$history_base/fixture-installation/revocation-selector/extra" \
+                "$history_base/fixture-installation/revocation-selectors" \
+                "$distrust_base" "$distrust_base/distrust/extra" \
                 /internal/platform/v1/fixture-other; do
                 wget -q -O /tmp/internal "http://127.0.0.1:8080$path"
                 cmp /tmp/internal /usr/share/nginx/html/index.html
