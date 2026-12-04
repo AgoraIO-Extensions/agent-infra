@@ -145,7 +145,11 @@ aa4439、生产 Sub2API 或其他 Agent 的资源。
    ```
 
    此时 `status` 校验真实专用 OIDC、准入和具名目标，提交合法与越界服务端 dry-run。
-   它保留实际运行及拒绝回执。安装者收齐旧生产及其他无权路径的真实回执前，恢复与
+   它保留实际运行及拒绝回执。安装者从现有受保护 ACK 审计路径核对该次成功
+   dry-run 的 ConfigMap 和 Certificate 元数据事件。按 `preflight.fieldManager`
+   和实际专用身份匹配，确认 `ack-4438-receivers-<kind>/created-object` 留存的
+   名称及服务端 UID 与 `preflight.auditProbes` 一致，并将结果纳入权限回执。
+   安装者收齐旧生产及其他无权路径的真实回执前，恢复与
    清理入口保持停用。旧生产授权由原生产权限负责人按
    [#4630](https://github.com/AgoraIO-Extensions/agent-infra/issues/4630) 的 AC-1 与 AC-2
    收窄。该负责人交付专用身份和已撤旧授权的回执，经旧生产主体与现用生产身份
@@ -215,11 +219,14 @@ node deploy/ack/external-service-acceptance/materials.ts verify \
 以及已签发 TLS Secret UID 与原 Certificate UID 的关系，独立保留材料归属证据。
 未完成的恢复记录当时实际就绪和签发情况。
 
-若原恢复回执保留写前记录但 API 创建响应丢失，安装者从原保护路径取得该次
-成功创建的 API 审计事件，核对其响应对象、专用 OIDC 和运行标识。用下列命令
-提取脱敏核对结果，并将结果对象登记为 `cleanup.auditedCreation`。清理执行器
-核对该对象与原待写目标、现场 UID 和状态摘要后，以该 UID 为前置条件删除。
-审计事件与原回执留在受保护路径。
+若原恢复回执保留写前记录但 API 创建响应丢失，安装者从原受保护路径取得
+该次实际创建成功的 ACK 审计事件。Metadata 级别的事件保留专用准入策略写入
+的 `ack-4438-receivers-<kind>/created-object`，值为对象名称及服务端分配的 UID。
+用下列命令核对原运行、真实专用身份、201 结果和准入审计注释，再通过安装者
+身份具名回读同一 UID 并绑定其当前状态摘要。将脱敏结果登记为
+`cleanup.auditedCreation`。执行器再次核对原待写目标、现场 UID 和状态摘要，
+以该 UID 为前置条件删除。缺少可信事件或 UID 不匹配时停止，dry-run 事件不能
+用于清理。审计事件与原回执留在受保护路径。
 
 ```bash
 node deploy/ack/external-service-acceptance/materials.ts audit-create \

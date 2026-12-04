@@ -454,8 +454,34 @@ function kubernetes(
 		readBoundary,
 		get,
 		verifyDryRun() {
-			const args = ["create", "--dry-run=server", "-f", "-", "-o", "json"];
-			for (const object of objects) call(args, object);
+			const fieldManager = createFieldManager(run);
+			const args = [
+				"create",
+				"--dry-run=server",
+				`--field-manager=${fieldManager}`,
+				"-f",
+				"-",
+				"-o",
+				"json",
+			];
+			const auditProbes = [];
+			for (const object of objects) {
+				const result = call<LiveObject>(args, object);
+				if (object.kind !== "ConfigMap" && object.kind !== "Certificate")
+					continue;
+				ensure(
+					result?.kind === object.kind &&
+						result.metadata?.name === object.metadata.name &&
+						result.metadata.namespace === namespace &&
+						namespaceUidPattern.test(result.metadata.uid),
+					"ACK_4438_AUDIT_PROBE_INVALID",
+				);
+				auditProbes.push({
+					kind: result.kind,
+					name: result.metadata.name,
+					uid: result.metadata.uid,
+				});
+			}
 			const map = objects.find((object) => object.kind === "ConfigMap");
 			const deployment = objects.find((object) => object.kind === "Deployment");
 			const route = objects.find((object) => object.kind === "Ingress");
@@ -506,6 +532,8 @@ function kubernetes(
 				positive: objects.length,
 				rejected: denied.length,
 				identity: writer,
+				fieldManager,
+				auditProbes,
 			};
 		},
 		create(object: Declaration) {

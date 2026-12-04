@@ -1,6 +1,12 @@
 import {
+	createdObjectAuditKey,
+	namespaceUidPattern,
+	positiveInteger,
+} from "./bootstrap.ts";
+import {
 	type Declaration,
 	type Descriptor,
+	declaredObjects,
 	digest,
 	image,
 	namespace,
@@ -169,6 +175,7 @@ function observe(
 
 export function auditedCreationFromEvent(
 	event: {
+		level?: string;
 		verb?: string;
 		stage?: string;
 		requestURI?: string;
@@ -176,42 +183,65 @@ export function auditedCreationFromEvent(
 		user?: { username?: string };
 		impersonatedUser?: unknown;
 		responseStatus?: { code?: number };
-		responseObject?: LiveObject;
+		annotations?: Record<string, unknown>;
 	},
 	original: RestoreReceipt,
 	writer: string,
+	readLive: (target: Descriptor) => LiveObject | null,
 ): AuditedCreation {
 	const target = original.pendingCreate;
 	requireValue(
 		target &&
 			original.operation === "restore" &&
 			!original.complete &&
+			declaredObjects().objects.some(
+				({ kind, metadata }) =>
+					kind === target.kind && metadata.name === target.name,
+			) &&
+			positiveInteger.test(original.run.runId) &&
+			positiveInteger.test(original.run.attempt) &&
+			["Metadata", "Request", "RequestResponse"].includes(event.level ?? "") &&
 			event.verb === "create" &&
 			event.stage === "ResponseComplete" &&
 			event.user?.username === writer &&
 			!event.impersonatedUser &&
 			event.responseStatus?.code === 201 &&
 			typeof event.auditID === "string" &&
-			/^[a-f0-9-]{36}$/u.test(event.auditID) &&
-			event.responseObject?.metadata?.namespace === namespace &&
-			typeof event.requestURI === "string" &&
-			event.requestURI.startsWith("/"),
+			namespaceUidPattern.test(event.auditID) &&
+			typeof event.requestURI === "string",
 		"ACK_4438_AUDIT_EVENT_MISMATCH",
 	);
-	const request = new URL(event.requestURI, "https://kubernetes.default.svc");
+	const api = "https://kubernetes.default.svc";
+	const request = new URL(event.requestURI, api);
 	const path = restPath(target);
+	const [manager, ...extraManagers] =
+		request.searchParams.getAll("fieldManager");
+	const created = event.annotations?.[createdObjectAuditKey(target.kind)];
+	const prefix = `${target.name}:`;
+	const uid =
+		typeof created === "string" && created.startsWith(prefix)
+			? created.slice(prefix.length)
+			: "";
 	requireValue(
-		request.pathname === path.slice(0, path.lastIndexOf("/")) &&
-			request.searchParams.get("fieldManager") ===
-				createFieldManager(original.run) &&
-			!request.searchParams.has("dryRun"),
+		event.requestURI.startsWith("/") &&
+			request.origin === api &&
+			request.pathname === path.slice(0, path.lastIndexOf("/")) &&
+			manager === createFieldManager(original.run) &&
+			extraManagers.length === 0 &&
+			!request.searchParams.has("dryRun") &&
+			namespaceUidPattern.test(uid),
 		"ACK_4438_AUDIT_EVENT_MISMATCH",
 	);
-	const observed = observe(event.responseObject, target);
-	requireValue(observed, "ACK_4438_AUDIT_EVENT_MISMATCH");
+	const current = readLive(target);
+	requireValue(
+		current?.metadata.namespace === namespace && current.metadata.uid === uid,
+		"ACK_4438_AUDIT_OWNERSHIP_MISMATCH",
+	);
+	const observed = observe(current, target);
+	requireValue(observed, "ACK_4438_AUDIT_OWNERSHIP_MISMATCH");
 	return {
 		...target,
-		uid: observed.uid,
+		uid,
 		stateDigest: observed.stateDigest,
 		auditId: event.auditID,
 	};

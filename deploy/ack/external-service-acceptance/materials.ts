@@ -9,6 +9,7 @@ import {
 	ingressControllerDigest,
 	materialName,
 	namespace,
+	qualified,
 	receiverName,
 } from "./objects.ts";
 import {
@@ -353,12 +354,19 @@ if (
 					eventPath && receiptPath && ownerId && repositoryId,
 					"ACK_4438_AUDIT_INPUT_REQUIRED",
 				);
+				const original = JSON.parse(readFileSync(receiptPath, "utf8"));
 				console.log(
 					JSON.stringify(
 						auditedCreationFromEvent(
 							JSON.parse(readFileSync(eventPath, "utf8")),
-							JSON.parse(readFileSync(receiptPath, "utf8")),
+							original,
 							writerIdentity(ownerId, repositoryId),
+							(target) => {
+								verifyNamespace(original.namespaceUid);
+								return JSON.parse(
+									kubectl(["get", qualified(target), "-o", "json"]),
+								);
+							},
 						),
 					),
 				);

@@ -49,7 +49,7 @@ function fixture() {
 				metadata: {
 					...object.metadata,
 					resourceVersion: String(++version),
-					uid: `uid-${version}`,
+					uid: `a2345678-1234-1234-1234-${String(version).padStart(12, "0")}`,
 				},
 			};
 			live.set(key, value);
@@ -212,7 +212,7 @@ test("writes refuse installation and shared-route drift across restore runs", ()
 	}
 });
 
-test("audit-confirmed lost creation can be cleaned up only as the pending target with the original UID", () => {
+test("metadata audit binds the server UID and permits cleanup only for the pending creation", () => {
 	const { execute, kube, live, receipts, writes } = fixture();
 	const create = kube.create;
 	kube.create = (object) => {
@@ -229,14 +229,18 @@ test("audit-confirmed lost creation can be cleaned up only as the pending target
 	const path = restPath(target);
 	const writer = "dedicated-test-writer";
 	const event = {
+		level: "Metadata",
 		verb: "create",
 		stage: "ResponseComplete",
 		user: { username: writer },
 		responseStatus: { code: 201 },
 		auditID: "12345678-1234-1234-1234-123456789abc",
 		requestURI: `${path.slice(0, path.lastIndexOf("/"))}?fieldManager=${createFieldManager(original.run)}`,
-		responseObject: created,
+		annotations: {
+			"ack-4438-receivers-configmap/created-object": `${target.name}:${created.metadata.uid}`,
+		},
 	};
+	const read = () => created;
 	for (const changed of [
 		{ requestURI: `${event.requestURI}&dryRun=All` },
 		{
@@ -247,13 +251,40 @@ test("audit-confirmed lost creation can be cleaned up only as the pending target
 		},
 		{ user: { username: "other-identity" } },
 		{ impersonatedUser: { username: "unexpected-identity" } },
+		{ annotations: {}, responseObject: created },
+		{
+			annotations: {
+				"ack-4438-receivers-configmap/created-object": `wrong-name:${created.metadata.uid}`,
+			},
+		},
+		{
+			annotations: {
+				"other-policy/created-object": `${target.name}:${created.metadata.uid}`,
+			},
+		},
 	])
 		assert.throws(
 			() =>
-				auditedCreationFromEvent({ ...event, ...changed }, original, writer),
+				auditedCreationFromEvent(
+					{ ...event, ...changed },
+					original,
+					writer,
+					read,
+				),
 			/AUDIT_EVENT_MISMATCH/,
 		);
-	const audit = auditedCreationFromEvent(event, original, writer);
+	assert.throws(
+		() =>
+			auditedCreationFromEvent(event, original, writer, () => ({
+				...created,
+				metadata: {
+					...created.metadata,
+					uid: "12345678-1234-1234-1234-123456789abc",
+				},
+			})),
+		/AUDIT_OWNERSHIP_MISMATCH/,
+	);
+	const audit = auditedCreationFromEvent(event, original, writer, read);
 	for (const change of [
 		{ name: "other" },
 		{ uid: "wrong" },

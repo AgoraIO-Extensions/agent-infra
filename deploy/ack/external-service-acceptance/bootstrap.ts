@@ -21,6 +21,10 @@ export const positiveInteger = /^[1-9][0-9]{0,19}$/u;
 export const policyName = (kind: ObjectKind) =>
 	`${bootstrapName}-${kind.toLowerCase()}`;
 
+const createdObjectAuditAnnotation = "created-object";
+export const createdObjectAuditKey = (kind: ObjectKind) =>
+	`${policyName(kind)}/${createdObjectAuditAnnotation}`;
+
 export function writerIdentity(ownerId: string, repositoryId: string) {
 	if (!positiveInteger.test(ownerId) || !positiveInteger.test(repositoryId))
 		throw new Error("ACK_4438_GITHUB_IDS_INVALID");
@@ -233,6 +237,14 @@ export function admissionObjects(
 						{
 							name: "dedicated-oidc",
 							expression: equal("request.userInfo.username", writer),
+						},
+					],
+					// Validating admission sees the UUID assigned by the API Server before storage.
+					auditAnnotations: [
+						{
+							key: createdObjectAuditAnnotation,
+							valueExpression:
+								'request.operation == "CREATE" ? object.metadata.name + ":" + string(object.metadata.uid) : ""',
 						},
 					],
 					validations: [
