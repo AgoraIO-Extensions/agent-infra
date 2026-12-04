@@ -81,6 +81,24 @@ it("loads a bounded local receipt with an approved signature and original select
 	);
 });
 
+it.each([
+	[0xf8, "-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+	[0xfc, "_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+] as const)(
+	"verifies the fixed EP-1060 native client vector %i",
+	async (firstByte, clientId) => {
+		const { file, payload, sign, source, sourceReference, target } =
+			await setup();
+		const bytes = Buffer.alloc(32);
+		bytes[0] = firstByte;
+		expect(bytes.toString("base64url")).toBe(clientId);
+		await writeFile(file, await sign(JSON.stringify({ ...payload, clientId })));
+		await expect(
+			source.read({ sourceReference, target: { ...target, clientId } }),
+		).resolves.toMatchObject({ clientId });
+	},
+);
+
 it("fails closed without an approved strict configuration", () => {
 	expect(createConnectionHistoricalRevocationV1(undefined)).toBeUndefined();
 	expect(createConnectionHistoricalRevocationV1({ directory })).toBeUndefined();
@@ -93,6 +111,11 @@ it.each([
 	["wrong original Agent", { connectionAgentId: "another-agent" }],
 	["wrong original registration", { registrationKeyHash: "cd".repeat(32) }],
 	["wrong original Consumer", { consumerId: "another-consumer" }],
+	["an invalid Consumer prefix", { consumerId: "_original-consumer" }],
+	["an invalid instance prefix", { instanceId: "-original-instance" }],
+	["an empty client ID", { clientId: "" }],
+	["an overlong client ID", { clientId: `_${"a".repeat(128)}` }],
+	["an illegal client ID character", { clientId: "_client%2F" }],
 	["unknown original instance", { instanceState: "unknown" }],
 	["active original client", { clientState: "active" }],
 	["non-revoked original registration", { registrationState: "active" }],

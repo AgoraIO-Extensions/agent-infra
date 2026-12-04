@@ -6567,7 +6567,7 @@ function isConnectionHistoricalRevocationAdministrationOpenApiAddition(
 	);
 	if (
 		createHash("sha256").update(JSON.stringify(operations)).digest("hex") !==
-		"09a72bc77cc63d10477d62977e4e9d025921fb75a71b183ad7f66713d5b5d5e0"
+		"9815c0526d1e0ab11b8d3b9ca0c8d7b360dedce16cfa9fc922e48401d64aa273"
 	)
 		return false;
 	const normalized = structuredClone(current);

@@ -175,7 +175,8 @@ export function parseConnectionHistoricalRevocationReceiptV1(
 			facts.registrationKeyHash !== target.registrationKeyHash ||
 			!sha256(facts.registrationKeyHash) ||
 			!identifier(facts.consumerId) ||
-			!identifier(facts.clientId) ||
+			typeof facts.clientId !== "string" ||
+			!/^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/.test(facts.clientId) ||
 			!identifier(facts.instanceId) ||
 			(target.consumerId !== null && facts.consumerId !== target.consumerId) ||
 			(target.clientId !== null && facts.clientId !== target.clientId) ||

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ConnectionOAuthClientIdV1Schema } from "./common.ts";
 
 export const ConnectionHistoricalRevocationIdentifierV1Schema = z
 	.string()
@@ -28,7 +29,7 @@ const original = {
 export const ConnectionHistoricalRevocationSelectorV1Schema = z.strictObject({
 	...original,
 	consumerId: identifier.nullable(),
-	clientId: identifier.nullable(),
+	clientId: ConnectionOAuthClientIdV1Schema.nullable(),
 	instanceId: identifier.nullable(),
 	sourceEnvironment: source.sourceEnvironment,
 	audience: source.audience,

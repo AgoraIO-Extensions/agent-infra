@@ -726,7 +726,16 @@ describe("exception pin operations entry (§13.5.1 items 4 and 6)", () => {
 			await close();
 		}
 	});
-	it("records a first release as outstanding after distrust and completes it after a newly signed receipt", async () => {
+	it.each([
+		[
+			"-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+			"_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		],
+		[
+			"_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+			"-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		],
+	] as const)("archives native client %s", async (clientId, wrongClientId) => {
 		const directory = await mkdtemp(
 			join(await realpath(tmpdir()), "pin-history-"),
 		);
@@ -752,6 +761,9 @@ describe("exception pin operations entry (§13.5.1 items 4 and 6)", () => {
 		if (!deployment) throw new Error("missing signed test source");
 		const trusted = assemble(policy, deployment);
 		try {
+			await sql`update platform.connection_manual_installations set client_id=${clientId},
+				receipt=jsonb_set(receipt,'{clientId}',to_jsonb(${clientId}::text))
+				where authorization_id='alice-on-a'`;
 			// The overdue sweep closes the installations before any release is requested.
 			await sql`update platform.connection_principal_pins
 				set verification_deadline=clock_timestamp()-interval '1 second' where id='pin-alice'`;
@@ -777,13 +789,15 @@ describe("exception pin operations entry (§13.5.1 items 4 and 6)", () => {
 			const { selector } = (await selected.json()) as {
 				selector: Record<string, unknown>;
 			};
-			const sign = async (key: typeof firstKey) => {
+			expect(selector.clientId).toBe(clientId);
+			const sign = async (key: typeof firstKey, signedClientId = clientId) => {
 				const sourceReference = `chr-${randomUUID()}`;
 				const compact = await new CompactSign(
 					Buffer.from(
 						JSON.stringify({
 							...selector,
 							...historicalScope,
+							clientId: signedClientId,
 							schemaVersion: 1,
 							sourceContract: "connection-historical-revocation-v1",
 							sourceReference,
@@ -804,10 +818,20 @@ describe("exception pin operations entry (§13.5.1 items 4 and 6)", () => {
 				await writeFile(join(directory, `${sourceReference}.jws`), compact);
 				return { schemaVersion: 1, sourceReference };
 			};
+			const wrong = await sign(firstKey, wrongClientId);
+			expect(
+				(await invoke(`${installation}/revocation-receipt`, wrong)).status,
+			).toBe(503);
+			expect(
+				await sql`select id from platform.connection_historical_revocation_receipts`,
+			).toEqual([]);
+
 			const a = await sign(firstKey);
 			const old = await invoke(`${installation}/revocation-receipt`, a);
 			expect(old.status).toBe(200);
-			const { receiptId: oldId } = (await old.json()) as { receiptId: string };
+			const { receiptId: oldId } = (await old.json()) as {
+				receiptId: string;
+			};
 			const distrust = await invoke(
 				"/internal/platform/v1/connection-historical-revocation/distrust",
 				{ schemaVersion: 1, kind: "kid", kid: "key-a" },
