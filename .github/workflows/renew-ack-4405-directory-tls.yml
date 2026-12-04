@@ -16,6 +16,7 @@ jobs:
       id-token: write
     steps:
       - name: Download trusted executor code
+        timeout-minutes: 3
         env:
           EXECUTOR_SOURCE_SHA: ${{ github.sha }}
         run: |
@@ -43,9 +44,11 @@ jobs:
           runner_node=/home/runner/externals/node24/bin
           "$runner_node/node" -e 'if(process.versions.node.split(".")[0]!=="24")process.exit(1)'
           echo "$runner_node" >> "$GITHUB_PATH"
-      - name: Install deploy tools
-        run: bash deploy/ack/install-deploy-tools.sh
+      - name: Install Directory TLS tools
+        timeout-minutes: 3
+        run: bash deploy/ack/install-deploy-tools.sh directory-tls
       - name: Install executor dependencies
+        timeout-minutes: 3
         run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Renew the original Directory leaf and verify adoption
         env:
