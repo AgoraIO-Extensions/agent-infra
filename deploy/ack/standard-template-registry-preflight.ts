@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import ts from "typescript";
+import { assertConfigurationBindingsReadOnly } from "./configuration-binding-guard.ts";
 import { standardTemplateRegistryFromDeploymentV1 } from "../../packages/image-registry/src/deployment.ts";
 import { createOciImageRegistryAdapterV1 } from "../../packages/image-registry/src/oci-image-registry.ts";
 
@@ -125,68 +126,10 @@ function moduleBindings(
 		pullWrites(file);
 		assert(selected === imagePullSecretName);
 	}
-	const pathBinding = (node: ts.Node): boolean | undefined => {
-		const properties: (string | undefined)[] = [];
-		while (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isParenthesizedExpression(node)) {
-			if (ts.isParenthesizedExpression(node)) { node = node.expression; continue; }
-			properties.unshift(ts.isPropertyAccessExpression(node) ? node.name.text : node.argumentExpression && ts.isStringLiteral(node.argumentExpression) ? node.argumentExpression.text : undefined);
-			node = node.expression;
-		}
-		if (!ts.isIdentifier(node)) return undefined;
-		const kind = protectedNames.get(node.text);
-		if (!kind) return undefined;
-		return kind === "value" || properties.length === 0 || properties[0] === undefined || ["policy", "registry", "templates", "templateModelBindings"].includes(properties[0]);
-	};
-	const touches = (node: ts.Node): boolean => {
-		if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-			const protectedPath = pathBinding(node);
-			if (protectedPath !== undefined) return protectedPath;
-		}
-		if (ts.isIdentifier(node) && protectedNames.has(node.text)) {
-			const parent = node.parent;
-			if (ts.isPropertyAccessExpression(parent) && parent.name === node ||
-				ts.isPropertyAssignment(parent) && parent.name === node ||
-				ts.isVariableDeclaration(parent) && parent.name === node) return false;
-			return true;
-		}
-		return ts.forEachChild(node, (child) => touches(child) || undefined) === true;
-	};
-	// Aliases may otherwise hide a later assignment or a call that mutates the selected bindings.
-	for (let previous = -1; previous !== protectedNames.size;) {
-		previous = protectedNames.size;
-		for (const [name, initializer] of declarations) if (!protectedNames.has(name) && touches(initializer)) protectedNames.set(name, ts.isIdentifier(initializer) && protectedNames.get(initializer.text) === "root" ? "root" : "value");
-	}
-	const mutates = (node: ts.Node) =>
-		ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment ||
-		ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node) && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator) || ts.isDeleteExpression(node);
-	const readOnlyMethods = new Set(["every", "filter", "find", "findIndex", "includes", "indexOf", "join", "lastIndexOf", "map", "slice", "some"]);
-	const pure = (node: ts.Node): boolean => {
-		if (mutates(node) || ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node)) return false;
-		if (ts.isCallExpression(node)) {
-			if (!ts.isPropertyAccessExpression(node.expression) || !readOnlyMethods.has(node.expression.name.text)) return false;
-			return pure(node.expression.expression) && node.arguments.every(pure);
-		}
-		return ts.forEachChild(node, (child) => !pure(child) || undefined) !== true;
-	};
-	const check = (node: ts.Node) => {
-		if (pullAssignments.has(node)) return;
-		if (mutates(node)) assert(!touches(node));
-		if (ts.isVariableDeclaration(node) && !ts.isIdentifier(node.name) && node.initializer) assert(!touches(node.initializer));
-		if (ts.isPropertyDeclaration(node) && node.initializer) assert(!touches(node.initializer));
-		if (ts.isForOfStatement(node) || ts.isForInStatement(node)) assert(!touches(node.expression));
-		if (ts.isReturnStatement(node) && node.expression) assert(!touches(node.expression));
-		if (ts.isTaggedTemplateExpression(node)) assert(!touches(node));
-		if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-			assert(!(ts.isIdentifier(node.expression) && ["eval", "Function"].includes(node.expression.text)));
-			assert(!(node.arguments ?? []).some(touches));
-			if (touches(node.expression)) {
-				assert(ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && readOnlyMethods.has(node.expression.name.text));
-				assert(node.arguments.every((argument) => !touches(argument) && pure(argument)));
-			}
-		}
-		ts.forEachChild(node, check);
-	};
-	check(file);
+	assertConfigurationBindingsReadOnly({
+		file, declarations, protectedNames, verifiedAssignments: pullAssignments,
+		rootProperties: new Set(["policy", "registry", "templates", "templateModelBindings"]),
+	});
 	return { bindings: result, imageReferencePrefix };
 }
 

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
 	ConnectionInstallationErrorV1,
 	type ConnectionManualInstallationViewV1,
@@ -9,6 +10,7 @@ import {
 	archiveHistoricalRevocation,
 	readHistoricalRevocationTarget,
 } from "./connection-historical-revocation.js";
+import { recordHistoricalRevocationDistrust } from "./connection-historical-revocation-trust.js";
 import {
 	type ConnectionManualInstallationPolicyInputV1,
 	type ConnectionManualInstallationPolicyV1,
@@ -17,6 +19,7 @@ import {
 import {
 	type ConnectionPrincipalPinTransactionV1,
 	closeConnectionExceptionInstallationsV1,
+	connectionPinHasOutstandingRevocations,
 	insertConnectionPrincipalPinAuditV1,
 	sweepConnectionPrincipalPinRulesV1,
 } from "./connection-principal-pin-rules.js";
@@ -151,12 +154,44 @@ export class PostgresConnectionPrincipalPinAdministrationV1 {
 		}
 	}
 
-	async readRevocationTarget(authorizationId: string) {
+	async readRevocationTarget(
+		authorizationId: string,
+		operation?: Parameters<
+			ConnectionPrincipalPinAdministrationStoreV1["readRevocationTarget"]
+		>[1],
+	) {
 		if (!text(authorizationId))
 			throw new ConnectionInstallationErrorV1("invalid_input");
-		return this.#transaction((tx) =>
-			readHistoricalRevocationTarget(tx, authorizationId),
-		);
+		return this.#transaction(async (tx) => {
+			const target = await readHistoricalRevocationTarget(tx, authorizationId);
+			if (!target || !operation) return target;
+			await tx.execute(sql`insert into platform.audit_events
+				(id, trace_id, actor_type, actor_id, action, target_type, target_id, outcome, request_id)
+				values (${randomUUID()}, ${operation.traceId}, 'user', ${operation.administratorId},
+					'connection.installation.historical_revocation_selector_read',
+					'connection_installation', ${authorizationId}, 'succeeded', ${operation.requestId})`);
+			await this.#beforeCommit(operation);
+			return target;
+		});
+	}
+
+	async recordHistoricalRevocationDistrust(
+		input: Parameters<
+			ConnectionPrincipalPinAdministrationStoreV1["recordHistoricalRevocationDistrust"]
+		>[0],
+	) {
+		if (
+			!text(input?.administratorId) ||
+			!text(input.requestId) ||
+			!text(input.traceId) ||
+			typeof input.beforeCommit !== "function"
+		)
+			throw new ConnectionInstallationErrorV1("invalid_input");
+		return this.#transaction(async (tx) => {
+			const result = await recordHistoricalRevocationDistrust(tx, input);
+			await this.#beforeCommit(input);
+			return result;
+		});
 	}
 
 	async readInstallation(
@@ -284,6 +319,12 @@ export class PostgresConnectionPrincipalPinAdministrationV1 {
 				userId: pin.user_id as string,
 				reason: "principal-pin-release",
 			});
+			const outstandingRevocations =
+				await connectionPinHasOutstandingRevocations(
+					tx,
+					request.pinId,
+					pin.user_id as string,
+				);
 			await insertConnectionPrincipalPinAuditV1(tx, {
 				action: "release_requested",
 				pinId: request.pinId,
@@ -295,6 +336,7 @@ export class PostgresConnectionPrincipalPinAdministrationV1 {
 					userId: pin.user_id,
 					reference: request.reference,
 					closedInstallations: closed,
+					outstandingRevocations,
 				},
 			});
 			await this.#beforeCommit(input);

@@ -38,9 +38,12 @@ async function fixture(t, versioned = false) {
 		.join(",");
 	const worker = await save(
 		"worker.mjs",
-		`const runtimeDigest=process.env.AGENT_INFRA_RUNTIME_IMAGE_DIGEST;if(runtimeDigest!=="${`sha256:${"9".repeat(64)}`}")throw Error();const templateModelBindings:[${templateBindings}],`,
+		`const runtimeDigest=process.env.AGENT_INFRA_RUNTIME_IMAGE_DIGEST;if(runtimeDigest!=="${`sha256:${"9".repeat(64)}`}")throw Error();export const workloadInput={templateModelBindings:[${templateBindings}]};`,
 	);
-	const api = await save("api.mjs", `const templates: [${templateBindings}],`);
+	const api = await save(
+		"api.mjs",
+		`export const apiInput = { templates: [${templateBindings}] };`,
+	);
 	const secretNames = Object.fromEntries(
 		["api", "worker"].map((component) => [
 			component,
@@ -363,3 +366,72 @@ for (const [component, entry] of [
 		assert.equal(receipt.failureCode, "CONFIG_SOURCE_INPUT_INVALID");
 	});
 }
+
+test("recovery checks separate RuntimeHost, active Codex and candidate sources", async (t) => {
+	const f = await fixture(t);
+	const candidateSource = "b".repeat(40);
+	const candidateDigest = `sha256:${"5".repeat(64)}`;
+	const repository =
+		"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex";
+	const live = {
+		api: await readFile(f.api, "utf8"),
+		worker: await readFile(f.worker, "utf8"),
+	};
+	await writeFile(f.api, live.api.replace(digests.codex, candidateDigest));
+	await writeFile(
+		f.worker,
+		live.worker.replace(digests.codex, candidateDigest),
+	);
+	await writeFile(
+		f.templates,
+		JSON.stringify({
+			schemaVersion: 1,
+			commitSha: candidateSource,
+			platform: "linux/amd64",
+			images: { codex: { repository, digest: candidateDigest } },
+		}),
+	);
+	const transition = {
+		sourceCommit: candidateSource,
+		imageDigest: candidateDigest,
+		activeImage: `${repository}@${digests.codex}`,
+		live,
+	};
+	const check = (binding) =>
+		validateConfigurationSourceBindings(
+			f.bootstrap,
+			f.runtime,
+			f.templates,
+			sourceSha,
+			f.render(),
+			binding,
+		);
+	assert.equal((await check()).status, "failed");
+	assert.equal((await check(transition)).status, "passed");
+	assert.equal(
+		(await check({ ...transition, sourceCommit: sourceSha })).status,
+		"failed",
+	);
+	assert.equal(
+		(
+			await check({
+				...transition,
+				live: {
+					...live,
+					worker: live.worker.replace(digests.codex, candidateDigest),
+				},
+			})
+		).status,
+		"failed",
+	);
+	for (const api of [
+		`const unrelated={templateId:"codex",imageDigest:"${candidateDigest}"};export const apiInput={templates:[{templateId:"codex"}]};`,
+		`export const apiInput={templates:[{templateId:"codex",imageDigest:"${candidateDigest}",imageDigest:"${digests.codex}"}]};`,
+	]) {
+		await writeFile(f.api, api);
+		assert.equal(
+			(await check(transition)).failureCode,
+			"CONFIG_TEMPLATE_DIGEST_MISMATCH",
+		);
+	}
+});

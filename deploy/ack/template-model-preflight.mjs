@@ -682,15 +682,23 @@ export async function runSingleAgentTemplatePreflight(jobFile, expected, attempt
 	return { ...input, expectations, outputDirectory, sessionCompute };
 }
 
-async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication) {
-	const trialImage = activeCodexTrialImage(job.namespace, job.kubeconfig);
-	if (trialRequested) assert(trialImage, "PREFLIGHT_TRIAL_WORKER_INVALID");
+export function assertCodexPreflightPurpose(job, trialImage, recoveryActiveImage) {
+	if (recoveryActiveImage !== undefined)
+		assert(job.namespace === "ack-community-m1-4405" && trialImage &&
+			trialImage === recoveryActiveImage && job.imageReference !== trialImage &&
+			job.placement?.nodeSelector?.["kubernetes.io/arch"] === "amd64", "PREFLIGHT_TRIAL_WORKER_INVALID");
 	if (trialImage)
-		assert(job.imageReference === trialImage && job.templateId === "codex" && job.driver === "codex" && job.protocol === "openai-responses-v1" &&
+		assert((recoveryActiveImage !== undefined || job.imageReference === trialImage) && job.templateId === "codex" && job.driver === "codex" && job.protocol === "openai-responses-v1" &&
 			job.transport === "paseo-sdk-pod" && job.codexSessionExecutor === undefined && !job.sessionRuntimePlacement &&
 			job.imageReference === `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@${job.imageDigest}` &&
 			job.resourceProfileRef && job.validationContext && job.placement?.nodeSelector?.type === "virtual-kubelet",
 			"PREFLIGHT_TRIAL_JOB_INVALID");
+}
+
+async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, recoveryActiveImage) {
+	const trialImage = activeCodexTrialImage(job.namespace, job.kubeconfig);
+	if (trialRequested) assert(trialImage, "PREFLIGHT_TRIAL_WORKER_INVALID");
+	assertCodexPreflightPurpose(job, trialImage, recoveryActiveImage);
 	if (trialImage) {
 		const trusted = JSON.parse(await privateFile(process.env.ACK_TRUSTED_TRIAL_TARGET_FILE, "TRIAL_TARGET"));
 		const manifest = JSON.parse(await privateFile(process.env.ACK_TEMPLATE_IMAGE_MANIFEST, "TRIAL_MANIFEST"));
@@ -836,6 +844,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				throw error;
 			}
 		};
+		if (recoveryActiveImage !== undefined)
+			assertCodexPreflightPurpose(job, activeCodexTrialImage(job.namespace, job.kubeconfig), recoveryActiveImage);
 		const runnerJob = {
 			schemaVersion: 1, scope: job.scope, kubeconfig: job.kubeconfig, namespace: job.namespace,
 			templateId: job.templateId, driver: job.driver, protocol: job.protocol,
@@ -975,9 +985,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	const path = process.argv[2];
 	if (!path) throw new Error("JOB_REQUIRED");
 	const scope = process.argv[3];
-	assert(process.argv.length <= 4 && (scope === undefined || scope === "--codex-trial"), "PREFLIGHT_TRIAL_JOB_INVALID");
+	const recovery = scope === "--codex-recovery-candidate";
+	assert(process.argv.length <= 4 && (scope === undefined || scope === "--codex-trial" || recovery), "PREFLIGHT_TRIAL_JOB_INVALID");
+	if (recovery) {
+		const { assertMaintenanceSource } = await import("./isolated-maintenance.ts");
+		assertMaintenanceSource(process.env);
+		assert(process.env.ACK_4405_COMMAND === "qualify-codex-recovery" && process.env.ACK_4405_ACTIVE_CODEX_IMAGE,
+			"PREFLIGHT_TRIAL_JOB_INVALID");
+	}
 	const job = validateTemplatePreflightJob(JSON.parse(await privateFile(path, "JOB")));
-	await runTemplatePreflight(job, scope === "--codex-trial");
+	await runTemplatePreflight(job, scope !== undefined, false, undefined,
+		recovery ? process.env.ACK_4405_ACTIVE_CODEX_IMAGE : undefined);
 	process.stdout.write(JSON.stringify({ schemaVersion: 1, kind: "ack-template-preflight", templateId: job.templateId, status: "passed" }) + "\n");
 } catch (error) {
 	process.stderr.write(`${error instanceof Error && /^[A-Z0-9_]+$/u.test(error.message) ? error.message : "ACK_TEMPLATE_PREFLIGHT_FAILED"}\n`);

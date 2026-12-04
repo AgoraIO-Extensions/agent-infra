@@ -114,7 +114,7 @@ export function requiredInputs(rendered: string) {
 	return [...requirements.values()];
 }
 
-export async function prepareBootstrapInputs(config: any, rendered: string) {
+export async function prepareBootstrapInputs(config: any, rendered: string, mountedConfigurations?: ReadonlySet<string>) {
 	assert(
 		config &&
 			Object.keys(config).every((key) =>
@@ -147,6 +147,9 @@ export async function prepareBootstrapInputs(config: any, rendered: string) {
 			config.objects.length > 0 &&
 			config.objects.length <= 64,
 	);
+	if (mountedConfigurations)
+		assert(!config.initializeDatabase && config.objects.length === mountedConfigurations.size &&
+			config.objects.every((entry: any) => entry.kind === "Secret" && mountedConfigurations.has(entry.name)));
 	const seen = new Set();
 	const objects: ObjectRecord[] = [];
 	let bytes = 0;
@@ -245,6 +248,7 @@ export async function prepareBootstrapInputs(config: any, rendered: string) {
 		});
 	}
 	for (const required of requiredInputs(rendered)) {
+		if (mountedConfigurations && (required.kind !== "Secret" || !mountedConfigurations.has(required.name))) continue;
 		const supplied = objects.find(
 			(object) =>
 				object.kind === required.kind && object.metadata.name === required.name,
