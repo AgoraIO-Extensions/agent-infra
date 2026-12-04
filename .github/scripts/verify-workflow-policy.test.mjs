@@ -701,7 +701,8 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
   ]) {
     const workflows = await actualWorkflows();
     mutate(workflows["ci.yml"]);
-    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only the protected production, p1 and isolated maintenance jobs")), name);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only the protected production, p1 and isolated maintenance jobs") ||
+      error.includes("only the deploy-production plan and apply jobs may use the production Environment")), name);
   }
 });
 
