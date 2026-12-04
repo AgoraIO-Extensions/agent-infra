@@ -46,6 +46,16 @@ export interface SessionSandboxStopReceiptV1 {
 	}[];
 	/** 来源从未记录 PVC（准备中断、只建出了部分资源）时为 null（#2918）。 */
 	readonly retainedPVC: SessionSandboxResourceIdentityV1 | null;
+	readonly checkpoint?: SessionSandboxCheckpointDeletionV1;
+}
+
+export interface SessionSandboxCheckpointDeletionV1 {
+	readonly podUid: string | null;
+	readonly outcome: "saved" | "over_limit" | "pod_lost";
+	readonly sequence: number;
+	readonly operationId?: string;
+	readonly intentId?: string;
+	readonly expiredAt?: string;
 }
 
 /** Carried by the original durable resource outbox, never a business grant. */
@@ -70,11 +80,7 @@ export interface SessionSandboxLifecycleV1 {
 	readonly resumeRequested?: boolean;
 	/** Per-resource cleanup intent/progress survives a lost response or restart. */
 	readonly deletionProgress?: readonly SessionSandboxDeletionProgressV1[];
-	readonly checkpointDeletion?: {
-		readonly podUid: string | null;
-		readonly outcome: "saved" | "over_limit" | "pod_lost";
-		readonly sequence?: number;
-	};
+	readonly checkpointDeletion?: SessionSandboxCheckpointDeletionV1;
 	/** Set atomically before any replacement mutation can be authorized. */
 	readonly preparation?: {
 		readonly generation: number;
@@ -289,11 +295,26 @@ export function decideSessionSandboxDrainObservationV1(input: {
 	)
 		return unknown();
 	const prior = source.observation.resources;
+	const deletion = lifecycle.checkpointDeletion;
+	const checkpoint = receipt.checkpoint;
 	if (
 		source.policy.workspaceCheckpoint &&
-		(!lifecycle.checkpointDeletion ||
-			lifecycle.checkpointDeletion.podUid !==
-				(prior.find((resource) => resource.kind === "Pod")?.uid ?? null))
+		(!deletion ||
+			!checkpoint ||
+			deletion.podUid !==
+				(prior.find((resource) => resource.kind === "Pod")?.uid ?? null) ||
+			!Number.isSafeInteger(deletion.sequence) ||
+			deletion.sequence < 0 ||
+			!["saved", "over_limit", "pod_lost"].includes(deletion.outcome) ||
+			(deletion.outcome !== "pod_lost" &&
+				(!deletion.intentId || !deletion.operationId)) ||
+			(deletion.outcome === "over_limit" && !deletion.expiredAt) ||
+			checkpoint.podUid !== deletion.podUid ||
+			checkpoint.outcome !== deletion.outcome ||
+			checkpoint.sequence !== deletion.sequence ||
+			checkpoint.intentId !== deletion.intentId ||
+			checkpoint.operationId !== deletion.operationId ||
+			checkpoint.expiredAt !== deletion.expiredAt)
 	)
 		return unknown();
 	const sameIdentity = (
@@ -639,7 +660,8 @@ export function planSessionSandboxLostPodRecoveryTransitionV1(input: {
 	)
 		return null;
 	return {
-		resourceFence: current.resourceFence + 1,
+		resourceFence:
+			current.resourceFence + (current.policy.workspaceCheckpoint ? 0 : 1),
 		status: "unavailable" as const,
 		desiredState: "stopped" as const,
 		lifecycle: {
@@ -656,15 +678,6 @@ export function planSessionSandboxLostPodRecoveryTransitionV1(input: {
 			source: current,
 			stopReceipt: null,
 			resumeRequested: true,
-			...(current.policy.workspaceCheckpoint && {
-				checkpointDeletion: {
-					podUid:
-						current.observation.resources.find(
-							(resource) => resource.kind === "Pod",
-						)?.uid ?? null,
-					outcome: "pod_lost" as const,
-				},
-			}),
 		} satisfies SessionSandboxLifecycleV1,
 	};
 }

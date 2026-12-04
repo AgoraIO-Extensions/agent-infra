@@ -3,6 +3,9 @@ import { isDeepStrictEqual } from "node:util";
 import {
 	type WorkspaceCheckpointControlActionV1,
 	WorkspaceCheckpointControlActionV1Schema,
+	WorkspaceCheckpointHostRequestV1Schema,
+	WorkspaceCheckpointHostResponseV1Schema,
+	workspaceCheckpointHostControlPathV1,
 } from "@agent-infra/contracts/files";
 import type { SessionSandboxReconciliationClaimV1 } from "@agent-infra/platform-core";
 import type { V1Endpoints, V1Pod } from "@kubernetes/client-node";
@@ -98,14 +101,16 @@ export async function requestWorkspaceCheckpointControlV1(input: {
 	const grant = `${signed}.${sign(null, Buffer.from(signed, "ascii"), signing.privateKey).toString("base64url")}`;
 	const origin = `http://${allocation.serviceName}.${allocation.namespace}.svc:${allocation.containerPort}`;
 	const response = await input.fetch(
-		`${origin}/internal/runtime/v1/workspace-checkpoints/control`,
+		`${origin}${workspaceCheckpointHostControlPathV1}`,
 		{
 			method: "POST",
 			headers: {
 				authorization: `Bearer ${allocation.runtime.serviceToken}`,
 				"content-type": "application/json",
 			},
-			body: JSON.stringify({ ...request, grant }),
+			body: JSON.stringify(
+				WorkspaceCheckpointHostRequestV1Schema.parse({ ...request, grant }),
+			),
 			redirect: "error",
 			signal: AbortSignal.any([
 				input.signal,
@@ -128,12 +133,11 @@ export async function requestWorkspaceCheckpointControlV1(input: {
 			if (length > 4096) return undefined;
 			chunks.push(value);
 		}
-		const { result, ...binding } = JSON.parse(
-			Buffer.concat(chunks, length).toString("utf8"),
-		);
-		return isDeepStrictEqual(binding, request)
-			? (result as unknown)
-			: undefined;
+		const { result, ...binding } =
+			WorkspaceCheckpointHostResponseV1Schema.parse(
+				JSON.parse(Buffer.concat(chunks, length).toString("utf8")),
+			);
+		return isDeepStrictEqual(binding, request) ? result : undefined;
 	} catch {
 		return undefined;
 	} finally {

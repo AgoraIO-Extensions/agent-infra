@@ -252,6 +252,22 @@ async function currentLifecycleLease(
 	return lease?.lease_expires_at.getTime();
 }
 
+/** The persisted read-only prepare survives release and reacquisition of its delivery lease. */
+async function currentRestoreIntent(
+	transaction: Transaction,
+	sessionId: string,
+	admission: NonNullable<State["restore"]>,
+) {
+	const [item] = await transaction`
+		select 1 from platform.outbox_items
+		where id=${admission.itemId} and scope_type='conversation' and scope_id=${sessionId}
+		and operation='conversation.sandbox.reconcile.v1'
+		and status in ('processing','retry_scheduled')
+		and payload->>'sessionGeneration'=${String(admission.generation)}
+	`;
+	return item !== undefined;
+}
+
 type ControlLease = {
 	agentId: string;
 	sessionId: string;
@@ -364,21 +380,28 @@ async function commitCheckpointDeletion(
 	},
 ) {
 	const { request, context, podUid, outcome } = input;
+	const expiredAt =
+		outcome === "over_limit" ? new Date(context.now).toISOString() : undefined;
 	const lifecycle = {
 		...context.lifecycle,
 		checkpointDeletion: {
 			podUid,
 			outcome,
+			sequence: context.state.current?.sequence ?? 0,
 			...(outcome !== "pod_lost" && {
-				sequence: context.state.current?.sequence ?? 0,
+				operationId: context.state.lifecycle?.operationId,
+				intentId: context.state.control?.intentId,
 			}),
+			...(expiredAt && { expiredAt }),
 		},
 	};
-	if (outcome === "over_limit")
+	if (expiredAt) {
+		const { overLimitSince: _expired, ...state } = context.state;
 		await writeState(transaction, request.sandboxId, {
-			...context.state,
-			overLimitExpiredAt: new Date(context.now).toISOString(),
+			...state,
+			overLimitExpiredAt: expiredAt,
 		});
+	}
 	await transaction`update platform.session_sandbox_allocations set resource_fence=resource_fence+1,
 		updated_at=clock_timestamp() where sandbox_id=${request.sandboxId} and resource_fence=${request.resourceFence}`;
 	await transaction`update platform.outbox_items set payload=jsonb_set(payload,'{lifecycle}',${transaction.json(lifecycle as unknown as JSONValue)}::jsonb),
@@ -452,7 +475,9 @@ async function operation(
 		admission.operationId !== request.operationId ||
 		admission.generation !== generation ||
 		admission.resourceFence !== resourceFence ||
-		!(await currentLifecycleLease(transaction, request.sessionId, admission))
+		!(request.purpose === "restore"
+			? await currentRestoreIntent(transaction, request.sessionId, admission)
+			: await currentLifecycleLease(transaction, request.sessionId, admission))
 	)
 		return undefined;
 	if (request.purpose === "restore") {
@@ -890,12 +915,16 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 			)
 				return { outcome: "conflict" } as const;
 			if (upload.kind === "over_limit") {
+				const [clock] = await transaction<
+					{ now: Date }[]
+				>`select clock_timestamp() as now`;
+				if (!clock) throw new Error("Checkpoint clock unavailable");
 				await writeResult(
 					transaction,
 					context,
 					{
 						...cleared,
-						overLimitSince: state.overLimitSince ?? new Date().toISOString(),
+						overLimitSince: state.overLimitSince ?? clock.now.toISOString(),
 					},
 					{
 						outcome: "over_limit",

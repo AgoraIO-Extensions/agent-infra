@@ -28,8 +28,10 @@ export function approvedWorkspaceCheckpointProfile(
 	const profile = WorkspaceCheckpointPodProfileV1Schema.parse(
 		JSON.parse(configured),
 	);
-	return profile.templateImage === deployment.imageDigest &&
-		template.imageDigest === profile.templateImage
+	return template.imageRepository &&
+		template.imageDigest === deployment.imageDigest &&
+		profile.templateImage ===
+			`${template.imageRepository}@${template.imageDigest}`
 		? profile
 		: undefined;
 }

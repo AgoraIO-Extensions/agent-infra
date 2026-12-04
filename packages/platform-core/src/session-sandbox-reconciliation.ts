@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { WorkspaceCheckpointRestoreEvidenceV1Schema } from "@agent-infra/contracts/files";
 import type { ExecutorInstanceStateV2 } from "./executor-instance-types.js";
 import type { SessionSandboxBindingV1 } from "./session-sandbox.js";
 import type {
@@ -365,13 +364,18 @@ export function isSessionSandboxObservationValidV1(
 		return false;
 	if (!isSessionSandboxDeletionProgressValidV1(observation.deletionProgress))
 		return false;
+	const restore = observation.workspaceCheckpointRestore;
 	if (
-		observation.workspaceCheckpointRestore !== undefined &&
+		restore !== undefined &&
 		(!claim.policy.workspaceCheckpoint ||
 			observation.status !== "ready" ||
-			!WorkspaceCheckpointRestoreEvidenceV1Schema.safeParse(
-				observation.workspaceCheckpointRestore,
-			).success)
+			restore?.schemaVersion !== 1 ||
+			!restore.podUid ||
+			!Number.isSafeInteger(restore.sequence) ||
+			restore.sequence < 0 ||
+			("chainSha256" in restore
+				? restore.sequence === 0 || !/^[a-f0-9]{64}$/.test(restore.chainSha256)
+				: restore.sequence !== 0))
 	)
 		return false;
 	const required = new Set([

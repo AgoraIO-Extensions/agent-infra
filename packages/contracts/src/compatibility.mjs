@@ -8187,17 +8187,28 @@ function normalizeMaterialDelivery4264(document) {
 
 // #4991 adds the protected permit endpoint under the existing WorkspaceCheckpointBearer scheme.
 function normalizeWorkspaceCheckpointAdmission(document) {
-	const path = "/internal/v1/runtime/workspace-checkpoints/admissions";
+	const paths = [
+		[
+			"/internal/v1/runtime/workspace-checkpoints/admissions",
+			"71c22d4b06249245db4d2e1b788ccb13e92c1e3ef5bf3e7997ac57d019420aa2",
+		],
+		[
+			"/internal/runtime/v1/workspace-checkpoints/control",
+			"3aea01036db052237df5ed561b9a6b8acecd5bda145d5e8e34e403a3ee6f28cb",
+		],
+	];
+	const binding = paths.find(([path]) => document.paths?.[path] !== undefined);
+	if (!binding) return { document, found: false };
+	const [path, digest] = binding;
 	const operation = document.paths?.[path];
-	if (operation === undefined) return { document, found: false };
 	if (
 		createHash("sha256").update(JSON.stringify(operation)).digest("hex") !==
-		"71c22d4b06249245db4d2e1b788ccb13e92c1e3ef5bf3e7997ac57d019420aa2"
+		digest
 	)
 		return { document, found: true, invalid: true };
 	const copy = structuredClone(document);
 	delete copy.paths[path];
-	return { document: copy, found: true };
+	return { document: copy, found: path };
 }
 
 // #4989 and #4991 allow exact checkpoint facts on Conversation reads gated by the V2 opt-in.
@@ -8694,7 +8705,7 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 	if (
 		beforeAdmission.invalid ||
 		afterAdmission.invalid ||
-		(beforeAdmission.found && !afterAdmission.found)
+		(beforeAdmission.found && beforeAdmission.found !== afterAdmission.found)
 	)
 		return ["removed or changed workspace checkpoint admission contract"];
 	const beforeCheckpoint = normalizeWorkspaceCheckpointFact(

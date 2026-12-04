@@ -35,6 +35,7 @@ import {
 } from "./postgres-test.js";
 import {
 	claimSandboxReconciliation,
+	prepareSandboxReconciliation,
 	recordSandboxExecutorRetirement,
 	recordSandboxExecutorStartup,
 	recordSandboxObservation,
@@ -44,6 +45,7 @@ import {
 	releaseSessionSandboxComputeBudgetV1,
 	reserveSessionSandboxPreparationBudgetV1,
 } from "./session-sandbox-reserves.js";
+import { PostgresWorkspaceCheckpointStoreV1 } from "./workspace-checkpoint-store.js";
 
 const imageDigest = `sha256:${"a".repeat(64)}`;
 const resourceHash = "b".repeat(64);
@@ -221,6 +223,7 @@ async function seedReserveAgent(
 	template: "codex" | "claude" | "pi" | "opencode" = "codex",
 	paseoPod = template !== "codex",
 	withBrowser = false,
+	imageRepository?: string,
 ) {
 	await sql`truncate platform.agents, platform.conversations, platform.platform_applications, platform.platform_api_credentials, platform.relay_key_subjects cascade`;
 	await sql`truncate platform.outbox_items, platform.idempotency_records, platform.audit_events, platform.session_sandbox_reserves, platform.session_sandbox_budgets, platform.session_sandbox_resource_charges, platform.platform_user_disables`;
@@ -273,6 +276,7 @@ async function seedReserveAgent(
 		standardTemplateBinding: {
 			templateId: template,
 			imageDigest,
+			...(imageRepository && { imageRepository }),
 			driver: template === "opencode" ? "acp" : template,
 			protocol:
 				template !== "codex" ? "anthropic-messages-v1" : "openai-responses-v1",
@@ -420,6 +424,115 @@ async function seedReserveAgent(
 beforeEach(() => seedReserveAgent());
 
 describe("real PostgreSQL reserve/Conversation transactions", () => {
+	it.each([false, true])(
+		"admits a nonempty Pi restore and commits its observation (ready: %s)",
+		async (ready) => {
+			const repository = "registry.example.test/runtime/pi";
+			await seedReserveAgent("pi", true, false, repository);
+			const before = process.env.PLATFORM_PI_WORKSPACE_CHECKPOINT_PROFILE_JSON;
+			const profile = {
+				namespace: config.namespace,
+				templateImage: `${repository}@${imageDigest}`,
+				initImage: `registry.example.test/worker@${imageDigest}`,
+				volumeBytes: 16 * 1024 ** 3,
+				ephemeralStorageBytes: 20 * 1024 ** 3,
+			};
+			process.env.PLATFORM_PI_WORKSPACE_CHECKPOINT_PROFILE_JSON =
+				JSON.stringify(profile);
+			const checkpoints = new PostgresWorkspaceCheckpointStoreV1(
+				database.databaseUrl,
+			);
+			stores.push(checkpoints);
+			try {
+				const created = await create(execution(null));
+				if (created.outcome !== "accepted")
+					throw new Error("Expected created Session");
+				const id = created.result.conversationId;
+				const [allocation] =
+					await sql`select workspace_storage,checkpoint_state from platform.session_sandbox_allocations where conversation_id=${id}`;
+				expect(allocation).toMatchObject({
+					workspace_storage: "checkpoint",
+					checkpoint_state: { profile },
+				});
+				await sql`update platform.session_sandbox_allocations set checkpoint_state=checkpoint_state || '{"current":{"sequence":1,"chain":[{"sequence":1,"kind":"full","workspaceBytes":1,"parts":[{"sizeBytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]}}'::jsonb where conversation_id=${id}`;
+				const [item] =
+					await sql`select id from platform.outbox_items where scope_id=${id} and operation='conversation.sandbox.reconcile.v1'`;
+				if (!item) throw new Error("Expected reconcile item");
+				const policy = {
+					namespace: config.namespace,
+					resourceConfigurationHash: resourceHash,
+				};
+				const claim = await sql.begin((tx) =>
+					claimSandboxReconciliation(
+						tx,
+						{
+							itemId: item.id,
+							workerId: "pi-worker",
+							leaseDurationMs: 30000,
+						},
+						policy,
+						directory,
+					),
+				);
+				if (!claim) throw new Error("Expected prepare claim");
+				const restore = await checkpoints.authorizeRestore(claim);
+				if (!restore || !("chainSha256" in restore))
+					throw new Error("Expected nonempty restore");
+				expect(
+					await sql.begin((tx) =>
+						prepareSandboxReconciliation(tx, claim, 30000, policy, directory),
+					),
+				).toBe(true);
+				const resources = sessionSandboxReserveResourceKindsV1
+					.filter((kind) => kind !== "PersistentVolumeClaim")
+					.map((kind) => ({
+						kind,
+						name: claim.sandbox.resourceName,
+						namespace: config.namespace,
+						uid: `uid-${kind}`,
+						resourceVersion: "1",
+					}));
+				expect(
+					await sql.begin((tx) =>
+						recordSandboxObservation(
+							tx,
+							claim,
+							ready
+								? {
+										status: "ready",
+										resources,
+										workspaceCheckpointRestore: {
+											schemaVersion: 1,
+											podUid: "uid-Pod",
+											sequence: restore.sequence,
+											chainSha256: restore.chainSha256,
+										},
+									}
+								: {
+										status: "observed",
+										resources,
+										failureCode: "workspace.checkpoint_restore",
+									},
+							policy,
+							directory,
+						),
+					),
+				).toBe("committed");
+				const [observed] =
+					await sql`select status,resource_observation from platform.session_sandbox_allocations where conversation_id=${id}`;
+				expect(observed?.status).toBe(ready ? "ready" : "observed");
+				if (!ready)
+					expect(observed?.resource_observation).toMatchObject({
+						failureCode: "workspace.checkpoint_restore",
+					});
+			} finally {
+				if (before === undefined)
+					delete process.env.PLATFORM_PI_WORKSPACE_CHECKPOINT_PROFILE_JSON;
+				else process.env.PLATFORM_PI_WORKSPACE_CHECKPOINT_PROFILE_JSON = before;
+			}
+		},
+	);
+
 	it("creates a cold Pi browser Session even when its Agent has an approved reserve profile", async () => {
 		await seedReserveAgent("pi", true, true);
 		const configuration = {

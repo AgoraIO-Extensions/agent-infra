@@ -763,6 +763,9 @@ async function ownedContext(
 				{ ...context.lifecycle, resumeRequested: undefined },
 				{ ...claim.lifecycle, resumeRequested: undefined },
 			));
+	const persistedPolicy = context?.allocation.resource_policy;
+	const { workspaceCheckpointRestore: _restore, ...persistedBasePolicy } =
+		persistedPolicy ?? {};
 	if (
 		context?.outbox.status !== "processing" ||
 		context.outbox.lease_owner !== claim.leaseOwner ||
@@ -784,7 +787,12 @@ async function ownedContext(
 		!isDeepStrictEqual(context.policy, claim.policy) ||
 		!isDeepStrictEqual(context.deployment, claim.deployment) ||
 		!isDeepStrictEqual(context.modelProjection, claim.modelProjection) ||
-		!isDeepStrictEqual(context.allocation.resource_policy, claim.policy)
+		!isDeepStrictEqual(
+			claim.purpose === "prepare" && claim.policy.workspaceCheckpoint
+				? persistedBasePolicy
+				: persistedPolicy,
+			claim.policy,
+		)
 	)
 		return null;
 	// Authority may require an external directory lookup after the outbox lock.
@@ -1512,7 +1520,8 @@ export async function recordSandboxObservation(
 			claim.desiredState === "running" &&
 			decision.status === "observed" &&
 			isSessionSandboxNormalStartupV1(observation) &&
-			observation.resources.length === 6 &&
+			observation.resources.length ===
+				(claim.policy.workspaceCheckpoint ? 5 : 6) &&
 			lastChange?.status === "observed" &&
 			Number.isFinite(auditAgeMs) &&
 			auditAgeMs >= 0

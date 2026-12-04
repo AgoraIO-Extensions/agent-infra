@@ -458,7 +458,9 @@ function assembleReserveAdapter(
 			input.egress.nativeEgress &&
 			hasAdditionalEgressPolicyV1(
 				await client.list<V1NetworkPolicy>("NetworkPolicy", ""),
-				resources[2] as V1NetworkPolicy,
+				resources.find(
+					(resource) => resource.kind === "NetworkPolicy",
+				) as V1NetworkPolicy,
 			)
 		)
 			throw new WorkloadKubernetesError("policy");
@@ -606,12 +608,7 @@ function assembleReserveAdapter(
 			signal?.throwIfAborted();
 			const unavailable = { bootstrapReady: false, businessStateAbsent: false };
 			identityClaim(claim);
-			if (
-				!["preparing", "ready"].includes(claim.status) ||
-				resources.length !== 6 ||
-				new Set(resources.map((r) => r.kind)).size !== 6
-			)
-				return unavailable;
+			if (!["preparing", "ready"].includes(claim.status)) return unavailable;
 			const input = inputFor(claim);
 			// A reserve that would hand an old Consumer to a business Session is never ready.
 			try {
@@ -620,6 +617,13 @@ function assembleReserveAdapter(
 				return unavailable;
 			}
 			const expected = await render(claim);
+			if (
+				resources.length !== expected.length ||
+				expected.some(
+					(item) => !resources.some((resource) => resource.kind === item.kind),
+				)
+			)
+				return unavailable;
 			const observed: KubernetesObject[] = [];
 			for (const resource of expected) {
 				const kind = resource.kind as SessionSandboxReserveResourceKindV1;

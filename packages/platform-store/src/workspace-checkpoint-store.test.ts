@@ -240,7 +240,49 @@ it.each(["resume", "expire", "saved", "revoked"] as const)(
 				outcome: "over_limit",
 				podUid,
 				sequence: 0,
+				operationId: save.operationId,
+				intentId: plan.intentId,
+				expiredAt: expect.any(String),
 			});
+			const [expired] =
+				await sql`select checkpoint_state->>'overLimitSince' as since, checkpoint_state->>'overLimitExpiredAt' as expired from platform.session_sandbox_allocations where sandbox_id=${sandbox.sandboxId}`;
+			expect(expired).toEqual({
+				since: null,
+				expired: result?.deletion.expiredAt,
+			});
+			await sql`update platform.session_sandbox_allocations set desired_state='running',status='applying' where sandbox_id=${sandbox.sandboxId}`;
+			await sql`update platform.outbox_items set status='processing', payload=payload-'lifecycle',lease_owner='replacement',delivery_fence=3,lease_expires_at=now()+interval '30 seconds' where id=${itemId}`;
+			await expect(
+				store.authorizeRestore({
+					...successor,
+					purpose: "prepare",
+					leaseOwner: "replacement",
+					deliveryFence: 3,
+					resourceFence: 2,
+				}),
+			).resolves.toMatchObject({ sequence: 0 });
+			await sql`update platform.session_sandbox_allocations set status='ready', resource_observation=jsonb_set(resource_observation,'{status}','"ready"') where sandbox_id=${sandbox.sandboxId}`;
+			const next = await seedNextWorkspaceCheckpointExecution(sql, fixture, 3);
+			await sql`update platform.conversation_executions set checkpoint_admission=checkpoint_admission || '{"resourceFence":2,"baseSequence":0}'::jsonb where checkpoint_admission->>'operationId'=${next}`;
+			await expect(
+				store.reserve(
+					{
+						sessionId: fixture.sessionId,
+						purpose: "round",
+						operationId: next,
+						authorize: () => true,
+					},
+					{
+						kind: "over_limit",
+						baseSequence: 0,
+						workspaceBytes: workspaceCheckpointLimitBytesV1 + 1,
+					},
+					limits,
+				),
+			).resolves.toMatchObject({ outcome: "over_limit" });
+			const [active] =
+				await sql`select (checkpoint_state->>'overLimitSince') >= (checkpoint_state->>'overLimitExpiredAt') as restarting from platform.session_sandbox_allocations where sandbox_id=${sandbox.sandboxId}`;
+			expect(active?.restarting).toBe(true);
 		} else {
 			await expect(
 				store.planLifecycleCheckpoint(successor, source),

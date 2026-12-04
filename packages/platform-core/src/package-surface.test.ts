@@ -521,6 +521,7 @@ describe("platform-core package surface", () => {
 			"sessionSandboxReserveTargetV1",
 			"sessionSandboxResourceCostsV1",
 			"sessionSandboxRetryDelayMsV1",
+			"sessionSandboxTransportTokenV1",
 			"shouldContinueSessionSandboxPreparationV1",
 			"skillHubInstallationStatesV1",
 			"skillHubOperationCodesV1",

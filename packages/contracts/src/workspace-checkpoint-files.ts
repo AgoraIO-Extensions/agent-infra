@@ -150,6 +150,35 @@ export const WorkspaceCheckpointControlGrantV1Schema = z
 	.max(16384)
 	.regex(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
 
+export const workspaceCheckpointHostControlPathV1 =
+	"/internal/runtime/v1/workspace-checkpoints/control";
+const [readRestore, freeze, save, resume] =
+	WorkspaceCheckpointControlActionV1Schema.options;
+const grant = WorkspaceCheckpointControlGrantV1Schema;
+export const WorkspaceCheckpointHostRequestV1Schema = z.discriminatedUnion(
+	"action",
+	[
+		readRestore.extend({ grant }),
+		freeze.extend({ grant }),
+		save.extend({ grant }),
+		resume.extend({ grant }),
+	],
+);
+export const WorkspaceCheckpointHostResponseV1Schema = z.discriminatedUnion(
+	"action",
+	[
+		readRestore.extend({ result: WorkspaceCheckpointRestoreEvidenceV1Schema }),
+		freeze.extend({ result: z.strictObject({ proofId: OpaqueIdV1Schema }) }),
+		save.extend({ result: z.strictObject({ outcome: z.literal("accepted") }) }),
+		resume.extend({
+			result: z.strictObject({
+				outcome: z.literal("resumed"),
+				proofId: OpaqueIdV1Schema,
+			}),
+		}),
+	],
+);
+
 export const workspaceCheckpointControlAdmissionPathV1 =
 	"/internal/v1/runtime/workspace-checkpoints/admissions";
 export const WorkspaceCheckpointControlAdmissionV1Schema = z.strictObject({

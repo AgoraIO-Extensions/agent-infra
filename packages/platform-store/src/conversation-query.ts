@@ -860,7 +860,7 @@ const conversationSelection = (additionalFilter = "") => `
    ${sessionSandboxResumableSql} as sandbox_resumable,
    case when s.workspace_storage = 'checkpoint' then case
      when s.resource_observation->>'failureCode' = 'workspace.checkpoint_restore' then 'restore_failed'
-     when (s.checkpoint_state->>'overLimitSince') > coalesce(s.checkpoint_state->>'overLimitExpiredAt', '') then 'over_limit'
+     when s.checkpoint_state ? 'overLimitSince' then 'over_limit'
      when s.checkpoint_state ? 'overLimitExpiredAt' then 'discarded'
    end end as workspace_checkpoint_status
    from platform.conversations c left join platform.session_sandbox_allocations s

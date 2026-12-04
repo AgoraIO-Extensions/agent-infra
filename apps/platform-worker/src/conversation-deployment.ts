@@ -2064,6 +2064,10 @@ export function createProductionSessionSandboxReceiverV1(
 			const source = lifecycle?.source;
 			if (!lifecycle || !source?.policy || !source.deployment)
 				throw new Error("Sandbox drain source is unavailable");
+			const checkpointReceipt = (receipt: SessionSandboxStopReceiptV1) =>
+				lifecycle.checkpointDeletion
+					? { ...receipt, checkpoint: lifecycle.checkpointDeletion }
+					: receipt;
 			const sourceDeployment = validateAgentWorkloadDesiredV1(
 				source.deployment,
 			);
@@ -2371,7 +2375,7 @@ export function createProductionSessionSandboxReceiverV1(
 				signal.throwIfAborted();
 				return {
 					status: "stopped" as const,
-					sourceStop: stopReceipt,
+					sourceStop: checkpointReceipt(stopReceipt),
 					resources: retainedResources(stopReceipt),
 				};
 			}
@@ -2467,7 +2471,7 @@ export function createProductionSessionSandboxReceiverV1(
 						signal.throwIfAborted();
 						return {
 							status: "stopped" as const,
-							sourceStop: stopReceipt,
+							sourceStop: checkpointReceipt(stopReceipt),
 							resources: retainedResources(stopReceipt),
 						};
 					}
@@ -2601,7 +2605,7 @@ export function createProductionSessionSandboxReceiverV1(
 			signal.throwIfAborted();
 			return {
 				status: "stopped" as const,
-				sourceStop: stopReceipt,
+				sourceStop: checkpointReceipt(stopReceipt),
 				resources: retainedResources(stopReceipt),
 			};
 		}

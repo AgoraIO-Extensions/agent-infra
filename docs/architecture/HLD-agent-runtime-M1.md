@@ -559,6 +559,8 @@ V1 请求包含 `schemaVersion`、`requestId`、`action`、`agentId`、`sessionI
 和签名授权。授权覆盖该动作的全部输入与有效期。`intentId` 标识一次持久准备或一次删除前保存；Worker
 换手后保留原 `intentId`、`proofId` 和文件操作 `operationId`，以新租约重新签发请求。
 响应回传请求标识、动作、原会话及 Pod 绑定和对应动作结果。动作或输入不匹配时拒绝，失败仅返回固定代码。
+请求与回执见 [RuntimeHost OpenAPI](../../packages/contracts/artifacts/openapi/runtime-host.v6.openapi.json)
+的检查点控制操作。保存回复 `accepted` 表示请求已受理，保存确认由 Store 提供。
 
 | 动作 | 输入与结果 |
 | --- | --- |
