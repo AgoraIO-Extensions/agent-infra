@@ -54,7 +54,8 @@ const unsupportedConstraintKeywords = [
 	"unevaluatedProperties",
 	"unevaluatedItems",
 ];
-const usage = "Usage: compatibility.mjs [--previous path --current path]";
+const usage =
+	"Usage: compatibility.mjs [--prepare-merge-base | --previous path --current path]";
 
 function parseArguments(arguments_) {
 	const values = {};
@@ -9280,61 +9281,155 @@ async function readJson(path) {
 	return JSON.parse(await readFile(path, "utf8"));
 }
 
-function readMergeBaseArtifact(artifactRelativePath) {
+const gitOptions = { cwd: repositoryRoot, encoding: "utf8" };
+
+function resolveMergeBase() {
 	const baseRef = process.env.GITHUB_BASE_REF
 		? `origin/${process.env.GITHUB_BASE_REF}`
 		: "origin/main";
-	const mergeBase = execFileSync("git", ["merge-base", "HEAD", baseRef], {
-		cwd: repositoryRoot,
-		encoding: "utf8",
-	}).trim();
-	const matchingPath = execFileSync(
+	return execFileSync(
 		"git",
-		["ls-tree", "-r", "--name-only", mergeBase, "--", artifactRelativePath],
-		{ cwd: repositoryRoot, encoding: "utf8" },
+		["merge-base", "HEAD", baseRef],
+		gitOptions,
 	).trim();
-	if (!matchingPath) return undefined;
-	return JSON.parse(
-		execFileSync("git", ["show", `${mergeBase}:${artifactRelativePath}`], {
-			cwd: repositoryRoot,
-			encoding: "utf8",
-			maxBuffer: gitArtifactMaxBufferBytes,
-		}),
+}
+
+function listMergeBaseArtifacts(mergeBase) {
+	const tree = execFileSync(
+		"git",
+		[
+			"ls-tree",
+			"--full-tree",
+			"-rz",
+			mergeBase,
+			"--",
+			...artifactRelativePaths,
+		],
+		gitOptions,
+	);
+	return new Map(
+		tree
+			.split("\0")
+			.filter(Boolean)
+			.map((entry) => {
+				const [metadata, path] = entry.split("\t");
+				const [, type, objectId] = metadata.split(" ");
+				if (type !== "blob" || !objectId || !path)
+					throw new Error(`Invalid merge-base contract artifact: ${entry}`);
+				return [path, objectId];
+			}),
 	);
 }
 
-const arguments_ = parseArguments(process.argv.slice(2));
-if (
-	(arguments_.previous === undefined) !==
-	(arguments_.current === undefined)
-) {
-	throw new Error(usage);
+function missingContractBlobs(objects) {
+	if (objects.length === 0) return [];
+	const checked = execFileSync(
+		"git",
+		["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+		{
+			...gitOptions,
+			env: { ...process.env, GIT_NO_LAZY_FETCH: "1" },
+			input: `${objects.join("\n")}\n`,
+		},
+	)
+		.trimEnd()
+		.split("\n");
+	return objects.filter((objectId, index) => {
+		if (checked[index] === `${objectId} missing`) return true;
+		if (checked[index] !== `${objectId} blob`)
+			throw new Error(`Unexpected merge-base contract object: ${objectId}`);
+		return false;
+	});
 }
-const comparisons = arguments_.previous
-	? [
-			{
-				label: "fixture",
-				previous: await readJson(resolve(arguments_.previous)),
-				current: await readJson(resolve(arguments_.current)),
-			},
-		]
-	: await Promise.all(
-			artifactRelativePaths.map(async (artifactRelativePath) => ({
-				label: artifactRelativePath,
-				previous: readMergeBaseArtifact(artifactRelativePath),
-				current: await readJson(resolve(repositoryRoot, artifactRelativePath)),
-			})),
+
+function prepareMergeBaseArtifacts() {
+	const mergeBase = resolveMergeBase();
+	const objects = [...new Set(listMergeBaseArtifacts(mergeBase).values())];
+	const missing = missingContractBlobs(objects);
+	if (missing.length > 0) {
+		// Fetch only the baseline blobs needed by the same comparison below.
+		execFileSync(
+			"git",
+			[
+				"fetch",
+				"--quiet",
+				"--no-tags",
+				"--no-write-fetch-head",
+				"--no-recurse-submodules",
+				"--filter=blob:none",
+				"--stdin",
+				"origin",
+			],
+			{ ...gitOptions, input: `${missing.join("\n")}\n` },
 		);
-const failures = comparisons.flatMap(({ label, previous, current }) =>
-	previous
-		? findBreakingChanges(previous, current).map(
-				(change) => `${label}: ${change}`,
-			)
-		: [],
-);
-if (failures.length > 0) {
-	process.stderr.write(
-		`Contract compatibility check failed:\n${failures.map((change) => `- ${change}`).join("\n")}\n`,
+		if (missingContractBlobs(missing).length > 0)
+			throw new Error(
+				`Merge-base contract artifacts remain missing: ${mergeBase}`,
+			);
+	}
+	process.stdout.write(
+		`Prepared merge-base contract artifacts at ${mergeBase} (${missing.length} missing blobs fetched)\n`,
 	);
-	process.exitCode = 1;
 }
+
+async function readPublishedComparisons() {
+	const mergeBase = resolveMergeBase();
+	const published = listMergeBaseArtifacts(mergeBase);
+	return Promise.all(
+		artifactRelativePaths.map(async (artifactRelativePath) => ({
+			label: artifactRelativePath,
+			previous: published.has(artifactRelativePath)
+				? JSON.parse(
+						execFileSync(
+							"git",
+							["show", `${mergeBase}:${artifactRelativePath}`],
+							{
+								...gitOptions,
+								maxBuffer: gitArtifactMaxBufferBytes,
+							},
+						),
+					)
+				: undefined,
+			current: await readJson(resolve(repositoryRoot, artifactRelativePath)),
+		})),
+	);
+}
+
+async function main(rawArguments) {
+	if (rawArguments.length === 1 && rawArguments[0] === "--prepare-merge-base") {
+		prepareMergeBaseArtifacts();
+		return;
+	}
+
+	const arguments_ = parseArguments(rawArguments);
+	if (
+		(arguments_.previous === undefined) !==
+		(arguments_.current === undefined)
+	) {
+		throw new Error(usage);
+	}
+	const comparisons = arguments_.previous
+		? [
+				{
+					label: "fixture",
+					previous: await readJson(resolve(arguments_.previous)),
+					current: await readJson(resolve(arguments_.current)),
+				},
+			]
+		: await readPublishedComparisons();
+	const failures = comparisons.flatMap(({ label, previous, current }) =>
+		previous
+			? findBreakingChanges(previous, current).map(
+					(change) => `${label}: ${change}`,
+				)
+			: [],
+	);
+	if (failures.length > 0) {
+		process.stderr.write(
+			`Contract compatibility check failed:\n${failures.map((change) => `- ${change}`).join("\n")}\n`,
+		);
+		process.exitCode = 1;
+	}
+}
+
+await main(process.argv.slice(2));
