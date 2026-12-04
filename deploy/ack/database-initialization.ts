@@ -34,7 +34,7 @@ function account(text: string, hosts: string[]): Account {
 	return { role, database, password };
 }
 
-function verifier(password: string, installationId: string, role: string) {
+export function postgresScramVerifier(password: string, installationId: string, role: string) {
 	// The fixed per-installation salt makes re-running input preparation byte-for-byte deterministic.
 	const salt = createHash("sha256")
 		.update(`ack-db-v1:${installationId}:${role}`)
@@ -82,7 +82,7 @@ export function databaseInitialization(input: {
 	const checks: string[] = [];
 	const statements = ["\\set ON_ERROR_STOP on"];
 	for (const item of accounts) {
-		const stored = verifier(item.password, input.installationId, item.role);
+		const stored = postgresScramVerifier(item.password, input.installationId, item.role);
 		statements.push(
 			`CREATE ROLE ${name(item.role)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD ${quote(stored)};`,
 		);

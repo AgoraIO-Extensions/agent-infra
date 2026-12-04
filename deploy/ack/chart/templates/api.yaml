@@ -20,11 +20,14 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-api
-  {{- /* p1 needs evidence of the effective policy even when publication is disabled. */}}
-  {{- $p1 := and (eq .Release.Namespace "agent-infra-preview-p1") (eq (include "ack.workloadNamespace" .) .Release.Namespace) }}
-  {{- if or .Values.automaticTemplatePublication.enabled $p1 }}
+  {{- /* Preview upgrades bind the effective policy to the namespace rendered by Helm. */}}
+  {{- $preview := and (regexMatch "^agent-infra-preview-p[1-5]$" .Release.Namespace) (eq (include "ack.workloadNamespace" .) .Release.Namespace) }}
+  {{- if or .Values.automaticTemplatePublication.enabled $preview }}
   annotations:
     agent-infra.agora.io/template-publication-config: {{ toJson .Values.automaticTemplatePublication | b64enc | quote }}
+    {{- if $preview }}
+    agent-infra.agora.io/template-publication-slot: {{ trimPrefix "agent-infra-preview-" .Release.Namespace | quote }}
+    {{- end }}
   {{- end }}
   labels: {{- include "ack.labels" . | nindent 4 }}
     app.kubernetes.io/component: platform-api
@@ -172,6 +175,9 @@ spec:
             {{- end }}
             {{- if .Values.files.enabled }}
             - {name: PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE, value: {{ .Values.files.configurationFile | quote }} }
+            {{- if .Values.postgres.bootstrapInstallationId }}
+            - {name: PLATFORM_API_VERIFY_FILE_SDK_CREDENTIALS, value: "true"}
+            {{- end }}
             {{- end }}
             {{- if .Values.operations.enabled }}
             - {name: AGENT_INFRA_OPERATIONS_CONFIG_FILE, value: /var/run/agent-infra/operations/configuration.json}

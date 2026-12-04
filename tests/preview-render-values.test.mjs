@@ -1,0 +1,320 @@
+import assert from "node:assert/strict";
+import {
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
+import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
+
+const chart = fileURLToPath(new URL("../deploy/ack/chart/", import.meta.url));
+const sha = "b".repeat(40);
+const digest = "sha256:" + "a".repeat(64);
+const uid = "12345678-abcd-1234-abcd-123456abcdef";
+const installationId = "abcd1234-abcd-1234-abcd-123456abcdef";
+const templateIds = ["codex", "claude", "opencode", "pi"];
+function fixture(t, id) {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "preview-render-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const namespace = "agent-infra-preview-" + id;
+	const base = "registry.example/preview-project/agent-infra";
+	const target = base + "/preview/" + id;
+	const config = (path, value) => {
+		const file = join(root, path);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(
+			file,
+			typeof value === "string" ? value : JSON.stringify(value),
+			{ mode: 0o600 },
+		);
+		return file;
+	};
+	const material = (path, value) =>
+		config(".secrets/" + id + "/" + path, value);
+	const lane = {
+		environment: id,
+		namespace,
+		release: "agent-infra",
+		cluster: { kubeSystemUid: uid },
+		images: {
+			pullPrefix: base,
+			releasePullPrefix: target,
+			pullSecret: "registry-creds",
+			retainedTemplateReleases: [],
+		},
+		standardTemplateRegistry: {
+			repositories: templateIds.map(
+				(template) => "preview-project/agent-infra/agent-runtime-" + template,
+			),
+		},
+	};
+	const setLane = (value) => config("environments/" + id + "/lane.json", value);
+	setLane(lane);
+	const installation = {
+		schemaVersion: 1,
+		environment: id,
+		namespace,
+		namespaceUid: uid,
+		installationId,
+	};
+	const release = {
+		source: {
+			repository: "AgoraIO-Extensions/agent-infra",
+			sha,
+			previewSlot: id,
+		},
+		manifests: Object.fromEntries(
+			Object.entries({
+				"platform-amd64": {
+					web: "web",
+					platformApi: "platform-api",
+					platformWorker: "platform-worker",
+					enterpriseDirectorySync: "enterprise-directory-sync",
+				},
+				"runtime-host": {
+					runtimeHost: "agent-runtime-host",
+					customBase: "custom-agent-base",
+				},
+				"templates-amd64": Object.fromEntries(
+					templateIds.map((name) => [name, "agent-runtime-" + name]),
+				),
+			}).map(([family, images]) => [
+				family,
+				{
+					schemaVersion: 1,
+					commitSha: sha,
+					platform: "linux/amd64",
+					images: Object.fromEntries(
+						Object.entries(images).map(([role, name]) => [
+							role,
+							{
+								repository: "ghcr.io/agoraio-extensions/agent-infra/" + name,
+								digest,
+							},
+						]),
+					),
+				},
+			]),
+		),
+	};
+	material("material/installation.json", installation);
+	material("secrets.json", {
+		items: { "slot-marker": { keys: { value: "material/marker" } } },
+	});
+	material("material/marker", id);
+	for (const role of ["api", "worker"]) {
+		material("config/" + role + "/oidc.json", {
+			corporationId: "fixture-corporation",
+		});
+		const configured = templateIds
+			.map(
+				(template) =>
+					"const " +
+					template +
+					' = "@@IMAGE_' +
+					template.toUpperCase() +
+					'_DIGEST@@";',
+			)
+			.join("\n");
+		const worker =
+			role === "worker"
+				? "\nconst templateModelBindings=" +
+					JSON.stringify(
+						templateIds.map((templateId) => ({
+							templateId,
+							imageRepository:
+								base + "@@IMAGE_PREVIEW_PATH@@/agent-runtime-" + templateId,
+							imageDigest: "@@IMAGE_" + templateId.toUpperCase() + "_DIGEST@@",
+						})),
+					) +
+					';\nconst runtime = "@@IMAGE_RUNTIME_HOST_DIGEST@@";\nconst worker = {skillDeliveryImage:"' +
+					base +
+					'@@IMAGE_PREVIEW_PATH@@/platform-worker@@@IMAGE_WORKER_DIGEST@@"};'
+				: "";
+		material(
+			"config/" + role + "/configuration.mjs",
+			configured + worker + '\nconst id = "@@AGENT_INFRA_NAMESPACE_UID@@";\n',
+		);
+	}
+	const slot = { laneRoot: root, id, kubeconfig: join(root, "kubeconfig") };
+	return {
+		config,
+		installation,
+		lane,
+		material,
+		namespace,
+		release,
+		root,
+		setLane,
+		slot,
+		target,
+	};
+}
+
+test("render keeps the selected preview's images, validation and installation material together for every slot", async (t) => {
+	for (const id of ["p1", "p2", "p3", "p4", "p5"]) {
+		const f = fixture(t, id);
+		const result = await renderPreviewValues(f.slot, f.release, chart);
+		assert.equal(result.prefix, f.target);
+		assert.equal(result.values.images.web, f.target + "/web@" + digest);
+		assert.equal(
+			result.values.postgres.bootstrapInstallationId,
+			installationId,
+		);
+		assert.equal(result.values.directory.corpId, "fixture-corporation");
+		assert.equal(
+			Buffer.from(
+				result.values.chartSecrets.items["slot-marker"].data.value,
+				"base64",
+			).toString(),
+			id,
+		);
+		assert.equal(result.values.imageCaches.groups.length, 4);
+		assert.ok(
+			result.values.standardTemplateRegistry.repositories.every((value) =>
+				value.includes("/preview/" + id + "/"),
+			),
+		);
+		assert.match(
+			Buffer.from(
+				result.values.configuration.worker["configuration.mjs"],
+				"base64",
+			).toString(),
+			new RegExp(uid, "u"),
+		);
+	}
+});
+
+test("render refuses other slots' release, UID material, Registry path and manifest file", async (t) => {
+	const f = fixture(t, "p2");
+	await assert.rejects(
+		renderPreviewValues(
+			f.slot,
+			{ ...f.release, source: { ...f.release.source, previewSlot: "p3" } },
+			chart,
+		),
+		/PREVIEW_RENDER_SOURCE_INVALID/,
+	);
+	f.setLane({
+		...f.lane,
+		images: {
+			...f.lane.images,
+			releasePullPrefix: f.lane.images.pullPrefix + "/preview/p3",
+		},
+	});
+	await assert.rejects(
+		renderPreviewValues(f.slot, f.release, chart),
+		/PREVIEW_RENDER_REGISTRY_INVALID/,
+	);
+	f.setLane(f.lane);
+	f.material("material/installation.json", {
+		...f.installation,
+		namespace: "agent-infra",
+	});
+	await assert.rejects(
+		renderPreviewValues(f.slot, f.release, chart),
+		/PREVIEW_RENDER_INSTALLATION_INVALID/,
+	);
+	f.material("material/installation.json", f.installation);
+	f.material("secrets.json", {
+		items: { value: { keys: { value: "material/foreign" } } },
+	});
+	const foreign = f.config(".secrets/p3/material/marker", "do not import");
+	symlinkSync(foreign, join(f.root, ".secrets/p2/material/foreign"));
+	await assert.rejects(
+		renderPreviewValues(f.slot, f.release, chart),
+		/PREVIEW_RENDER_PATH_INVALID/,
+	);
+});
+
+test("render keeps an unscoped p1 installation on the original shared pull prefix", async (t) => {
+	const f = fixture(t, "p1");
+	delete f.release.source.previewSlot;
+	const result = await renderPreviewValues(f.slot, f.release, chart, {
+		expectedUid: uid,
+	});
+	assert.equal(result.prefix, f.lane.images.pullPrefix);
+	assert.ok(
+		result.releaseReferences.every((ref) => !ref.includes("/preview/p1/")),
+	);
+	await assert.rejects(
+		renderPreviewValues(f.slot, f.release, chart, {
+			expectedUid: installationId,
+		}),
+		/PREVIEW_RENDER_INSTALLATION_INVALID/,
+	);
+});
+
+test("the p2 Helm render uses its protected overlays and blocks production and cross-slot objects", async (t) => {
+	const f = fixture(t, "p2");
+	const host = "preview-p2.example.test";
+	const tlsSecret = "preview-p2-tls";
+	const ingress = {
+		apiVersion: "networking.k8s.io/v1",
+		kind: "Ingress",
+		metadata: { name: "agent-infra-web", namespace: f.namespace },
+		spec: {
+			ingressClassName: "new-magic-nginx",
+			rules: [{ host }],
+			tls: [{ secretName: tlsSecret, hosts: [host] }],
+		},
+	};
+	f.setLane({ ...f.lane, productionHosts: ["prod.example.test"] });
+	const values = f.config(
+		"values-p2.yaml",
+		"publicOrigin: https://" + host + "\n",
+	);
+	const generic = f.config(
+		"values-generic-chart-p2.yaml",
+		"ingress: {enabled: true}\n",
+	);
+	const overlay = f.config("environments/p2/certificate.json", {
+		publicOrigin: "https://" + host,
+		ingress: { host, tlsSecret },
+		certificates: [{ dnsNames: [host], secretName: tlsSecret }],
+	});
+	const helmCalls = [];
+	const render = () =>
+		renderPreviewChart({
+			slot: f.slot,
+			release: f.release,
+			chart,
+			work: f.root,
+			options: { expectedUid: uid, pending: true },
+			helm: (args) => {
+				helmCalls.push(args);
+				return args[0] === "template" ? JSON.stringify(ingress) : "";
+			},
+			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+		});
+	const result = await render();
+	assert.equal(result.values.prefix, f.target);
+	assert.deepEqual(
+		helmCalls.map(([action]) => action),
+		["lint", "template"],
+	);
+	assert.ok(
+		helmCalls.every((args) =>
+			[values, generic, overlay, f.namespace, "v1.36.0"].every((path) =>
+				args.includes(path),
+			),
+		),
+	);
+	assert.ok(
+		helmCalls.every((args) =>
+			args.includes('automaticTemplatePublication={"enabled":false}'),
+		),
+	);
+	ingress.metadata.namespace = "agent-infra-preview-p3";
+	await assert.rejects(render(), /PREVIEW_CHART_MANIFEST_INVALID/);
+	ingress.metadata.namespace = f.namespace;
+	ingress.spec.rules[0].host = "prod.example.test";
+	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
+});

@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createPrivateKey, X509Certificate } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import { isPreviewSlot, previewNamespace } from "./preview-slot.ts";
 
 type Fields = Record<string, string>;
 type Secret = {
@@ -21,18 +22,18 @@ const marker = "agent-infra.agora.io/certificate-backup";
 class CertificateError extends Error {}
 
 /** Raw Kubernetes errors can contain submitted Secret data. Only static errors leave this process. */
-function kubectl(args: string[], input?: Secret): string {
-	const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG;
+function kubectl(env: NodeJS.ProcessEnv, args: string[], input?: Secret): string {
+	const kubeconfig = env.AGENT_INFRA_KUBECONFIG;
 	if (!kubeconfig) throw Error("missing kubeconfig");
 	const command = spawnSync("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=20s", ...args], {
-		input: input && JSON.stringify(input), encoding: "utf8", timeout: 25_000, maxBuffer: 4 * 1024 * 1024,
+		env, input: input && JSON.stringify(input), encoding: "utf8", timeout: 25_000, maxBuffer: 4 * 1024 * 1024,
 	});
 	if (command.status !== 0) throw new CertificateError("KUBERNETES_REQUEST_FAILED");
 	return command.stdout.trim();
 }
 
-function getSecret(namespace: string, name: string, optional = false): Secret | undefined {
-	const output = kubectl(["-n", namespace, "get", "secret", name, ...(optional ? ["--ignore-not-found"] : []), "-o", "json"]);
+function getSecret(env: NodeJS.ProcessEnv, namespace: string, name: string, optional = false): Secret | undefined {
+	const output = kubectl(env, ["-n", namespace, "get", "secret", name, ...(optional ? ["--ignore-not-found"] : []), "-o", "json"]);
 	if (!output && optional) return undefined;
 	const object = JSON.parse(output) as Secret;
 	if (object.kind !== "Secret" || object.metadata.name !== name || object.metadata.namespace !== namespace ||
@@ -78,9 +79,9 @@ function materialOf(secret: Secret, target: Target): Material {
 	return validateMaterial({ data: secret.data, annotations }, target);
 }
 
-function main() {
-	const [action, slot, namespace, file, sourceNamespaceUid] = process.argv.slice(2);
-	if (!["check", "save", "save-fresh", "resume", "restore"].includes(action) || slot !== "p1" || namespace !== "agent-infra-preview-" + slot || !file ||
+export function runPreviewCertificate(args: string[], env: NodeJS.ProcessEnv) {
+	const [action = "", slot, namespace, file, sourceNamespaceUid] = args;
+	if (!["check", "save", "save-fresh", "resume", "restore"].includes(action) || !isPreviewSlot(slot) || namespace !== previewNamespace(slot) || !file ||
 		(!["check", "restore"].includes(action) && !sourceNamespaceUid))
 		throw Error("invalid preview target");
 	const values = JSON.parse(readFileSync(file, "utf8"));
@@ -91,28 +92,28 @@ function main() {
 		!isDeepStrictEqual(cert?.dnsNames, [ingress?.host]) ||
 		![cert.name, cert.clusterIssuer, ingress.host].every(v => typeof v === "string" && dnsName.test(v))) throw Error("invalid certificate values");
 	const target: Target = { name: cert.name, host: ingress.host, issuer: cert.clusterIssuer };
-	const { name: backupName, namespace: controlNamespace } = values.previewCertificateBackup;
-	if (![backupName, controlNamespace].every(v => typeof v === "string" && dnsName.test(v)) || controlNamespace === namespace)
+	const { name: backupName, namespace: controlNamespace } = values.previewCertificateBackup ?? {};
+	if (backupName !== slot + "-certificate-backup" || controlNamespace !== "agent-infra-preview-control")
 		throw new CertificateError("INVALID_BACKUP_SLOT");
-	const backup = getSecret(controlNamespace, backupName, true);
+	const backup = getSecret(env, controlNamespace, backupName, true);
 	if (!backup || backup.type !== "Opaque" || backup.metadata.annotations?.[marker] !== slot)
 		throw new CertificateError("MISSING_BACKUP_SLOT");
 	const receipt = (object: Secret, state: "saved" | "never-issued") => {
-		const path = process.env.AGENT_INFRA_PREVIEW_CERTIFICATE_RECEIPT;
+		const path = env.AGENT_INFRA_PREVIEW_CERTIFICATE_RECEIPT;
 		if (path) writeFileSync(path, JSON.stringify({ uid: object.metadata.uid, resourceVersion: object.metadata.resourceVersion, sourceNamespaceUid, state }), { mode: 0o600 });
 	};
 	if (Object.keys(backup.data ?? {}).some(key => key !== backupKey)) throw Error("foreign backup data");
 	if (action === "check") return;
-	const secret = getSecret(namespace, target.name, true);
+	const secret = getSecret(env, namespace, target.name, true);
 	if (action === "save" || (["resume", "save-fresh"].includes(action) && secret)) {
 		if (!secret) throw new CertificateError("MISSING_SOURCE");
 		const material = materialOf(secret, target);
 		const encoded = Buffer.from(JSON.stringify({ ...material, sourceNamespaceUid })).toString("base64");
 		if (backup.data?.[backupKey] !== encoded) {
-			kubectl(["replace", "-f", "-", "-o", "name"], { ...backup, data: { [backupKey]: encoded } });
+			kubectl(env, ["replace", "-f", "-", "-o", "name"], { ...backup, data: { [backupKey]: encoded } });
 		}
-		const stored = getSecret(controlNamespace, backupName);
-		const current = getSecret(namespace, target.name);
+		const stored = getSecret(env, controlNamespace, backupName);
+		const current = getSecret(env, namespace, target.name);
 		if (stored?.metadata.uid !== backup.metadata.uid || stored?.data?.[backupKey] !== encoded ||
 			current?.metadata.uid !== secret.metadata.uid || current?.metadata.resourceVersion !== secret.metadata.resourceVersion)
 			throw new CertificateError("SAVE_READBACK_FAILED");
@@ -141,17 +142,19 @@ function main() {
 		if (archived.sourceNamespaceUid !== sourceNamespaceUid) throw new CertificateError("SOURCE_NAMESPACE_CHANGED");
 		return receipt(backup, "saved");
 	}
-	kubectl(["create", "-f", "-", "-o", "name"], {
+	kubectl(env, ["create", "-f", "-", "-o", "name"], {
 		apiVersion: "v1", kind: "Secret", type: tlsType, data: material.data,
 		metadata: { namespace, name: target.name, annotations: material.annotations },
 	});
-	const restored = getSecret(namespace, target.name);
+	const restored = getSecret(env, namespace, target.name);
 	if (!restored || !isDeepStrictEqual(materialOf(restored, target), material)) throw new CertificateError("RESTORE_READBACK_FAILED");
 }
 
-try {
-	main();
-} catch (error) {
-	console.error("PREVIEW_CERTIFICATE_" + (error instanceof CertificateError ? error.message : "FAILED"));
-	process.exitCode = 1;
+if (import.meta.main) {
+	try {
+		runPreviewCertificate(process.argv.slice(2), process.env);
+	} catch (error) {
+		console.error("PREVIEW_CERTIFICATE_" + (error instanceof CertificateError ? error.message : "FAILED"));
+		process.exitCode = 1;
+	}
 }

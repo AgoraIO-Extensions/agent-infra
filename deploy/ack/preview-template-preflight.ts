@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
+import { activeArchive, type PreviewInstallationSlot } from "./preview-installation.ts";
+import { pack, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
+import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
+import { previewTemplateBindings } from "./preview-template-inputs.ts";
+import type { renderPreviewChart } from "./preview-chart.ts";
+
+const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const json = (bytes: Buffer) => JSON.parse(bytes.toString("utf8"));
+const encodedJson = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + "\n");
+const save = (file: string, bytes: Buffer | string) => {
+	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+	writeFileSync(file, bytes, { flag: "wx", mode: 0o600 });
+	return file;
+};
+
+type Client = (args: string[], input?: string) => string;
+type Measurement = { job: any; directory: string };
+type Input = {
+	slot: PreviewInstallationSlot;
+	release: Parameters<typeof previewImagePullContext>[1];
+	chart: Awaited<ReturnType<typeof renderPreviewChart>>;
+	work: string;
+	env: NodeJS.ProcessEnv;
+	kube: Client;
+	log?: number;
+};
+
+function verifyPreflightCaches(namespace: string, images: string[], documents: Record<string, any>[], kube: Client, strict: boolean) {
+	const name = namespace + "-session-image-cache";
+	const raw = kube(["get", "validatingadmissionpolicy", name, "--ignore-not-found", "-o", "json"]);
+	const policies = [
+		...(raw ? [JSON.parse(raw)] : []),
+		...documents.filter(doc => doc.kind === "ValidatingAdmissionPolicy" && doc.metadata?.name === name),
+	];
+	assert(policies.length || !strict, "PREVIEW_PREFLIGHT_CACHE_POLICY_MISSING");
+	if (!policies.length) return;
+	const caches = JSON.parse(kube(["get", "imagecaches.eci.alibabacloud.com", "-o", "json"])).items;
+	const invalid = "PREVIEW_PREFLIGHT_CACHE_NOT_READY";
+	const groups = policies.map(policy => {
+		assert(policy.kind === "ValidatingAdmissionPolicy" && policy.metadata?.name === name && !policy.metadata.deletionTimestamp &&
+			policy.metadata.labels?.["app.kubernetes.io/name"] === "agent-infra" &&
+			policy.spec?.matchConstraints?.namespaceSelector?.matchLabels?.["kubernetes.io/metadata.name"] === namespace, invalid);
+		const entries = JSON.parse(policy.spec.variables.find((variable: any) => variable.name === "caches")?.expression);
+		assert(entries && typeof entries === "object" && !Array.isArray(entries) && Object.keys(entries).length, invalid);
+		const seen = new Set<string>();
+		for (const [id, group] of Object.entries(entries)) {
+			assert(/^imc-[a-z0-9]+$/u.test(id) && Array.isArray(group) && group.length && new Set(group).size === group.length &&
+				group.every(image => typeof image === "string"), invalid);
+			const key = JSON.stringify([...group].sort());
+			assert(!seen.has(key), invalid);
+			seen.add(key);
+			const matches = caches.filter((cache: any) => cache.status?.imageCacheId === id);
+			const [cache] = matches;
+			const labels = cache?.metadata?.labels;
+			const owner = labels?.["agent-infra.agora.io/cache-owner"];
+			assert(matches.length === 1 && (owner === "agent-infra-release-cache-v1" ||
+				(owner === namespace && labels["app.kubernetes.io/name"] === "agent-infra")) &&
+				!cache.metadata.deletionTimestamp && cache.status.phase === "Ready" &&
+				(!cache.status.expireDateTime || Date.parse(cache.status.expireDateTime) > Date.now() + 300_000) &&
+				Array.isArray(cache.spec?.images) && cache.spec.images.length === group.length &&
+				group.every(image => cache.spec.images.includes(image)), invalid);
+		}
+		return Object.values(entries) as string[][];
+	});
+	assert(images.every(image => groups.at(-1)!.some(group => group.length === 1 && group[0] === image)), invalid);
+}
+
+export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log }: Input) {
+	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
+	const { root, selected, sourceSha, lane, prefix, environment, digests } = await previewImagePullContext(slot, release);
+	const { namespace, cluster } = lane;
+	const secrets = join(root, ".secrets", selected);
+	const setting = json(await readPreviewInput(environment, "template-preflight.json"));
+	const installed = json(await readPreviewInput(secrets, "material/installation.json"));
+	const capacityBytes = await readPreviewInput(secrets, "config/worker/session-capacity.json");
+	const capacity = json(capacityBytes);
+	const context = { sourceCommit: sourceSha, clusterUid: cluster.kubeSystemUid, namespace,
+		namespaceUid: installed.namespaceUid, installationId: installed.installationId };
+	const check = () => {
+		assert(kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === context.clusterUid, failure);
+		const current = JSON.parse(kube(["get", "namespace", namespace, "-o", "json"])).metadata;
+		assert(current.name === namespace && current.uid === context.namespaceUid && !current.deletionTimestamp &&
+			current.labels?.["agent-infra.agora.io/environment"] === selected &&
+			current.labels["agent-infra.agora.io/bootstrap-id"] === context.installationId, failure);
+	};
+	check();
+	const workspace = env.GITHUB_WORKSPACE;
+	assert(workspace, failure);
+	const [
+		{ renderedCodexAcsPlacementV1 },
+		{ prepareTemplatePreflight },
+		{ assertTemplateCapacityReceipt, readTemplateValidationAdoptionInputs, validateTemplateValidationExpectations },
+		{ validateCapacityBindings },
+		{ adoptTemplateValidationV2 },
+	] = await Promise.all([
+		import("./networkpolicy-enforcement.mjs"),
+		import("./prepare-template-preflight.ts"),
+		import("./template-validation.mjs"),
+		import("./workload-capacity.ts"),
+		import(pathToFileURL(join(workspace, "packages/model-catalog/dist/index.mjs")).href),
+	]);
+	const compute = renderedCodexAcsPlacementV1(chart.manifest, namespace);
+	const sessionRuntimePlacement = compute?.session === "acs" ? { compute: "acs" as const, architecture: "amd64" as const } : undefined;
+	const policy = { ...capacity, ...(sessionRuntimePlacement ? { sessionRuntimePlacement } : {}) };
+	const resourceHash = workloadResourceConfigurationHashV1(policy);
+	const inputHash = preflightCapacityInputSha256(capacityBytes, compute);
+	const all = ["codex", "claude", "opencode", "pi"] as const;
+	const images = Object.fromEntries(all.map(id => [id, {
+		repository: prefix + "/agent-runtime-" + id, digest: digests.get("agent-runtime-" + id)!,
+	}])) as Parameters<typeof previewTemplateBindings>[0]["images"];
+	const config = chart.values.values.configuration;
+	const decode = (value: string) => Buffer.from(value, "base64").toString("utf8");
+	const binding = previewTemplateBindings({
+		api: decode(config.api!["configuration.mjs"]!), worker: decode(config.worker!["configuration.mjs"]!),
+		images, settings: setting, compute, capacity,
+	});
+	const jobImages: Record<string, { repository: string; digest: string }> = Object.fromEntries(binding.map(row => {
+		const publishedCodex = row.id === "codex" && capacity.codexSessionExecutor !== undefined;
+		return [row.id, publishedCodex ? { ...row.image, repository: "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex" } : row.image];
+	}));
+	verifyPreflightCaches(namespace, Object.values(jobImages).map(image => image.repository + "@" + image.digest),
+		chart.documents, kube, env.ACK_IMAGE_CACHE_REQUIRED === "true");
+	const stage = mkdtempSync(join(work, "preview-template-preflight-"));
+	const evidence = join(stage, "evidence");
+	mkdirSync(evidence, { mode: 0o700 });
+	const prior = activeArchive(slot);
+	const expected = (id: string, directory: string) => {
+		const record = binding.find(row => row.id === id)!;
+		return {
+			templateId: id, driver: record.driver, imageDigest: record.image.digest,
+			...(record.transport && { transport: record.transport }),
+			configurationRevision: record.settings.configurationRevision, modelId: record.settings.modelId,
+			validationFile: join(directory, "template-validation-" + id + ".candidate.json"),
+			preflightFile: join(directory, "template-model-validation.receipt.json"),
+		};
+	};
+	const approval = (templates: ReturnType<typeof expected>[]) => ({ schemaVersion: 1, sourceSha, minValidityMs: 300_000, templates });
+	function profileFor(record: ReturnType<typeof expected>, bytes: Buffer) {
+		return {
+			schemaVersion: 1, imageDigest: record.imageDigest, resourceProfileRef: policy.resourceProfileRef,
+			resourceConfigurationHash: resourceHash, maximumConcurrentExecutions: 1, conformanceEvidenceHash: hash(bytes),
+		};
+	}
+	function checkCapacity(id: string, profile: ReturnType<typeof profileFor>, bytes: Buffer) {
+		const record = binding.find(row => row.id === id)!;
+		validateCapacityBindings([{ source: { kind: "standard", templateId: id } }],
+			[{ templateId: id, imageDigest: record.image.digest, ...(record.transport && { transport: record.transport }) }],
+			policy, [profile], new Map([[record.image.digest, bytes]]));
+	}
+	function archive(snapshot: ResultSnapshot) {
+		check();
+		restore(secrets, sourceSha, true, snapshot);
+		return save(join(stage, "preflight-results"), pack(snapshot, []));
+	}
+	if (prior?.snapshot.source === sourceSha && prior.snapshot.capacity === inputHash && Boolean(prior.snapshot.codexOnly) === Boolean(compute)) {
+		try {
+			const snapshot = prior.snapshot;
+			const read = (file: string) => Buffer.from(snapshot.files[file] ?? "", "base64");
+			const expectations = approval(binding.map(row => {
+				const record = expected(row.id, join(stage, "cached", row.id));
+				const folder = "evidence/template-validation/" + row.id;
+				save(record.validationFile, read(folder + "/candidate.json"));
+				save(record.preflightFile, read(folder + "/preflight.json"));
+				return record;
+			}));
+			assert((await validateTemplateValidationExpectations(expectations, { acs: Boolean(compute) })).pass, failure);
+			const adopted = await readTemplateValidationAdoptionInputs(expectations, context, false, Boolean(compute));
+			const profiles = json(read("worker/execution-capacity-profiles.json")).profiles;
+			for (const input of adopted) {
+				const applied = json(read("api/template-validation-" + input.templateId + ".json"));
+				const record = expected(input.templateId, stage);
+				const priorAdoptedAt = applied.adoption?.adoptedAt;
+				assert(Number.isFinite(priorAdoptedAt) && JSON.stringify(adoptTemplateValidationV2({ ...input, context, adoptedAt: priorAdoptedAt })) === JSON.stringify(applied), failure);
+				const matches = profiles.filter((profile: any) => profile.imageDigest === record.imageDigest && profile.resourceConfigurationHash === resourceHash &&
+					profile.resourceProfileRef === policy.resourceProfileRef);
+				assert(matches.length === 1 && /^[0-9a-f]{64}$/u.test(matches[0].conformanceEvidenceHash), failure);
+				const profile = matches[0];
+				const bytes = read("evidence/capacity/" + profile.conformanceEvidenceHash + ".json");
+				if (compute) assertTemplateCapacityReceipt(json(bytes), json(read("evidence/template-validation/" + input.templateId + "/preflight.json")), record, sourceSha, compute.session);
+				checkCapacity(input.templateId, profile, bytes);
+			}
+			return archive(snapshot);
+		} catch {
+			// Expired, incomplete or stale evidence requires a fresh measurement for this exact installation.
+		}
+	}
+
+	const grantFile = save(join(stage, "grant.pem"), generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }));
+	const serviceFile = save(join(stage, "service-token"), randomBytes(32).toString("base64url"));
+	try {
+		const jobs = binding.map(row => {
+			const { id, driver, protocol, transport, settings } = row;
+			const image = jobImages[id]!;
+			return save(join(stage, id + ".job.json"), encodedJson({
+				schemaVersion: 1, scope: "isolated-template-real-model", kubeconfig: slot.kubeconfig, namespace, sourceCommit: sourceSha,
+				templateId: id, driver, protocol, operatorApprovalRef: "agent-infra-" + selected + "-template-preflight-" + Date.now(),
+				worktree: workspace, outputDirectory: join(stage, id + "-measure"),
+				imageReference: image.repository + "@" + image.digest, imageDigest: image.digest, ...(transport && { transport }),
+				...(sessionRuntimePlacement && { sessionRuntimePlacement }),
+				modelId: settings.modelId, modelOptionId: settings.modelOptionId, reasoningLevel: settings.reasoningLevel,
+				configurationRevision: settings.configurationRevision, runtimeConfigVersion: settings.runtimeConfigVersion,
+				approvedRelayOrigin: setting.approvedRelayOrigin, grantPrivateKeyFile: grantFile, runtimeServiceTokenFile: serviceFile,
+				relayKeyFile: join(secrets, "material/relay-key"), expectedResourceLimits: capacity.resources.limits,
+				expectedNodePrefix: setting.expectedNodePrefix, expectedReply: setting.expectedReply, placement: setting.placement,
+				imagePullSecret: image.repository.startsWith("ghcr.io/") ? undefined : lane.images.pullSecret,
+				podReadyTimeoutSeconds: setting.podReadyTimeoutSeconds, resourceProfileRef: capacity.resourceProfileRef, resources: capacity.resources,
+				storageSize: capacity.storageSize, storageClassName: capacity.storageClassName, modelEgress: capacity.modelEgress,
+				dnsEgress: capacity.dnsEgress, allowedPodTopologyLabelValues: capacity.allowedPodTopologyLabelValues,
+				codexSessionExecutor: capacity.codexSessionExecutor, workspaceSnapshotEgress: capacity.workspaceSnapshotEgress, validationContext: context,
+			}));
+		});
+		const list = save(join(stage, "jobs.json"), encodedJson({ schemaVersion: 1, jobs }));
+		const manifest = save(join(stage, "templates.json"), encodedJson({ schemaVersion: 1, commitSha: sourceSha, platform: "linux/amd64", images: jobImages }));
+		const target = save(join(stage, "target.json"), encodedJson({ namespace, clusterUid: context.clusterUid, installationId: context.installationId }));
+		const prepared = await prepareTemplatePreflight(list, manifest, evidence, workspace, sourceSha, slot.kubeconfig, namespace, target, undefined, chart.manifest);
+		const measurements: Measurement[] = [];
+		for (const file of prepared) {
+			const job = json(readFileSync(file));
+			for (let attempt = 1; attempt <= (setting.attempts ?? 1); attempt++) {
+				check();
+				const directory = job.outputDirectory + "-r" + attempt;
+				const run = save(join(stage, job.templateId + "-r" + attempt + ".json"), encodedJson({ ...job, outputDirectory: directory }));
+				const result = spawnSync(process.execPath, [join(workspace, "deploy/ack/template-model-preflight.mjs"), run], {
+					cwd: workspace, env, timeout: 20 * 60_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
+				});
+				if (log !== undefined) writeFileSync(log, "model preflight " + job.templateId + " attempt " + attempt + " " + (result.status === 0 ? "passed" : "failed") + "\n");
+				if (result.status === 0) {
+					measurements.push({ job, directory });
+					break;
+				}
+				// An interrupted runner or incomplete cleanup can leave owned objects. Do not start another mutation.
+				assert(result.status !== null && !result.error && !result.stderr.toString().includes("PREFLIGHT_CLEANUP_FAILED") &&
+					!result.stdout.toString().includes("PREFLIGHT_CLEANUP_FAILED") && attempt < (setting.attempts ?? 1), failure);
+			}
+		}
+		assert(measurements.length === binding.length, failure);
+		const expectations = approval(measurements.map(item => expected(item.job.templateId, item.directory)));
+		assert((await validateTemplateValidationExpectations(expectations, { acs: Boolean(compute) })).pass, failure);
+		const adopted = await readTemplateValidationAdoptionInputs(expectations, context, false, Boolean(compute));
+		const current: ResultSnapshot = { source: sourceSha, capacity: inputHash, files: {}, ...(compute && { codexOnly: true }) };
+		const evidenceFile = (name: string, bytes: Buffer) => { current.files[name] = bytes.toString("base64"); };
+		const adoptedAt = Date.now();
+		const profiles = adopted.map(input => {
+			assert(input.candidate.validatedAt <= adoptedAt && input.candidate.validUntil > adoptedAt + 60_000, failure);
+			const id = input.templateId;
+			const measurement = measurements.find(item => item.job.templateId === id)!;
+			const bytes = readFileSync(join(measurement.directory, "runtime-capacity.receipt.json"));
+			const record = expected(id, measurement.directory);
+			assertTemplateCapacityReceipt(json(bytes), json(readFileSync(record.preflightFile)), record, sourceSha, compute?.session);
+			const profile = profileFor(record, bytes);
+			checkCapacity(id, profile, bytes);
+			evidenceFile("api/template-validation-" + id + ".json", encodedJson(adoptTemplateValidationV2({ ...input, context, adoptedAt })));
+			evidenceFile("evidence/template-validation/" + id + "/candidate.json", input.candidateBytes);
+			evidenceFile("evidence/template-validation/" + id + "/preflight.json", input.preflightBytes);
+			evidenceFile("evidence/capacity/" + profile.conformanceEvidenceHash + ".json", bytes);
+			return profile;
+		});
+		evidenceFile("worker/execution-capacity-profiles.json", encodedJson({ schemaVersion: 1, profiles }));
+		return archive(current);
+	} finally {
+		rmSync(grantFile, { force: true });
+		rmSync(serviceFile, { force: true });
+	}
+}
