@@ -4,6 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { prefixPattern } from "../release/image-mirror.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
@@ -70,10 +71,10 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 		check(size <= maxBytes / 2);
 		files[path] = bytes.toString("base64");
 	}
-	if (slot === "p1" && acceptance) {
+	if (acceptance) {
 		for (const [key, path] of Object.entries({
-			"oidc-acceptance.json": "environments/p1/oidc-acceptance.json",
-			"task-acceptance.json": ".secrets/p1/material/task-acceptance.json",
+			"oidc-acceptance.json": `environments/${slot}/oidc-acceptance.json`,
+			"task-acceptance.json": `.secrets/${slot}/material/task-acceptance.json`,
 		})) {
 			if (!Object.hasOwn(acceptance, key)) continue;
 			check(!Object.keys(files).some(file => file.startsWith(path + "/") || path.startsWith(file + "/")));
@@ -130,6 +131,57 @@ function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
 	return object;
 }
 
+function checkoutPreviewData(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv) {
+	const source = getSecret(config, slot + "-input-source", env).data;
+	const remote = decode(source?.["helm-repository"]).toString("utf8").trim();
+	check(/^ssh:\/\/[a-zA-Z0-9._@:/-]+$/u.test(remote));
+	const key = join(work, "id"), hosts = join(work, "known_hosts");
+	writeFileSync(key, decode(source?.["helm-deploy-key"]), {mode:0o600});
+	writeFileSync(hosts, decode(source?.["known-hosts"]), {mode:0o600});
+	const quote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'";
+	const gitEnv = { PATH: env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM:"1", GIT_TERMINAL_PROMPT:"0",
+		GIT_SSH_COMMAND: "ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + quote(hosts) + " -i " + quote(key) };
+	const remoteHead = () => {
+		const row = run("git", ["ls-remote", "--exit-code", remote, "refs/heads/main"], gitEnv).toString("utf8").trim();
+		const match = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(row);
+		check(match);
+		return match[1]!;
+	};
+	const commit = remoteHead();
+	const repo = join(work, "repo");
+	run("git", ["clone", "--quiet", "--bare", "--depth=1", "--single-branch", "--branch", "main", "--no-tags", remote, repo], gitEnv);
+	check(run("git", ["-C", repo, "rev-parse", "refs/heads/main"], gitEnv).toString().trim() === commit);
+	return { repo, commit, source, remoteHead, gitEnv };
+}
+
+function configuredRegistryBinding(data: ReturnType<typeof checkoutPreviewData>, slot: PreviewSlot, id: { run: string; attempt: string }) {
+	const error = "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED";
+	try {
+		const path = `${data.commit}:agent-infra/environments/${slot}/lane.json`;
+		const lane = JSON.parse(run("git", ["-C", data.repo, "show", path], data.gitEnv).toString("utf8"));
+		const base = lane.images?.pullPrefix;
+		const prefix = lane.images?.releasePullPrefix;
+		if (lane.environment !== slot || lane.namespace !== "agent-infra-preview-" + slot ||
+			typeof base !== "string" || !prefixPattern.test(base) || prefix !== base + "/preview/" + slot) throw new Error(error);
+		return { ...id, slot, prefixSha256: sha(Buffer.from(prefix)) };
+	} catch {
+		throw new Error(error);
+	}
+}
+
+export function readPreviewRegistryBinding(slot: PreviewSlot, env: NodeJS.ProcessEnv, id: { run: string; attempt: string }) {
+	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-registry-target-"));
+	try {
+		const config = slotKubeconfig(work, env);
+		const data = checkoutPreviewData(work, config, slot, env);
+		const binding = configuredRegistryBinding(data, slot, id);
+		check(data.remoteHead() === data.commit);
+		return binding;
+	} finally {
+		rmSync(work, {recursive:true,force:true});
+	}
+}
+
 export function publishInputs(env: NodeJS.ProcessEnv) {
 	const id = runIdentity(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
@@ -140,25 +192,9 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-"));
 	try {
 		const config = slotKubeconfig(work, env);
-		const source = getSecret(config, slot + "-input-source", env).data;
-		const remote = decode(source?.["helm-repository"]).toString("utf8").trim();
-		check(/^ssh:\/\/[a-zA-Z0-9._@:/-]+$/u.test(remote));
-		const key = join(work, "id"), hosts = join(work, "known_hosts");
-		writeFileSync(key, decode(source?.["helm-deploy-key"]), {mode:0o600});
-		writeFileSync(hosts, decode(source?.["known-hosts"]), {mode:0o600});
-		const quote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'";
-		const gitEnv = { PATH: env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM:"1", GIT_TERMINAL_PROMPT:"0",
-			GIT_SSH_COMMAND: "ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + quote(hosts) + " -i " + quote(key) };
-		const remoteHead = () => {
-			const row = run("git", ["ls-remote", "--exit-code", remote, "refs/heads/main"], gitEnv).toString("utf8").trim();
-			const match = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(row);
-			check(match);
-			return match[1]!;
-		};
-		const commit = remoteHead();
-		const repo = join(work, "repo");
-		run("git", ["clone", "--quiet", "--bare", "--depth=1", "--single-branch", "--branch", "main", "--no-tags", remote, repo], gitEnv);
-		check(run("git", ["-C", repo, "rev-parse", "refs/heads/main"], gitEnv).toString().trim() === commit);
+		const data = checkoutPreviewData(work, config, slot, env);
+		const { repo, commit, source, remoteHead } = data;
+		const registryBinding = inputs.command === "deploy" ? configuredRegistryBinding(data, slot, id) : undefined;
 		const bytes = packInputs(repo, commit, slot, inputs.command === "accept" ? source : undefined);
 		const target = getSecret(config, name, env);
 		check(remoteHead() === commit);
@@ -178,7 +214,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		client(config, ["patch", "secret", name, "--type=merge", "--patch-file", patch, "-o", "name"], env);
 		const live = getSecret(config, name, env);
 		check(decode(live.data["inputs.gz"]).equals(bytes) && decode(live.data["binding.json"]).toString() === JSON.stringify(bind));
-		return commit;
+		return { commit, registryBinding };
 	} finally {
 		rmSync(work, {recursive:true,force:true});
 	}
@@ -213,12 +249,13 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	try {
-		const commit = publishInputs(process.env);
+		const { commit, registryBinding } = publishInputs(process.env);
 		check(process.env.GITHUB_OUTPUT);
-		writeFileSync(process.env.GITHUB_OUTPUT, "private_sha=" + commit + "\n", { flag:"a" });
+		writeFileSync(process.env.GITHUB_OUTPUT, "private_sha=" + commit + "\n" +
+			(registryBinding ? "registry_binding=" + JSON.stringify(registryBinding) + "\n" : ""), { flag:"a" });
 	} catch (error) {
-		console.error(error instanceof Error && error.message === "PREVIEW_DESTROY_CONFIRMATION_REQUIRED"
-			? "PREVIEW_DESTROY_CONFIRMATION_REQUIRED" : "PREVIEW_INPUT_PUBLICATION_FAILED");
+		console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED"].includes(error.message)
+			? error.message : "PREVIEW_INPUT_PUBLICATION_FAILED");
 		process.exitCode = 1;
 	}
 }
