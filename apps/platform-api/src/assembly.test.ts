@@ -791,6 +791,44 @@ describe("Platform API production assembly", () => {
 		}
 	});
 
+	it("its own preview readiness evidence is only reported on the health response", async () => {
+		const module = new URL(
+			"../../../tests/fixtures/platform-api-deployment.mjs",
+			import.meta.url,
+		).href;
+		for (const verified of [false, true]) {
+			const moduleSpecifier =
+				"data:text/javascript," +
+				encodeURIComponent(
+					`export * from ${JSON.stringify(module)}; export const previewFileSdkCredentialsVerified = ${verified};`,
+				);
+			const running = await startPlatformApiFromDeployment({
+				log: () => {},
+				moduleSpecifier,
+				port: 0,
+			});
+			try {
+				const address = running.server.address();
+				if (!address || typeof address === "string")
+					throw new Error("Missing test port");
+				const origin = `http://127.0.0.1:${address.port}`;
+				const health = await fetch(origin + "/healthz");
+				expect(health.status).toBe(200);
+				expect(health.headers.get("x-agent-infra-file-sdk-credentials")).toBe(
+					verified ? "verified" : null,
+				);
+				await health.body?.cancel();
+				const other = await fetch(origin + "/auth/oidc/login");
+				expect(
+					other.headers.get("x-agent-infra-file-sdk-credentials"),
+				).toBeNull();
+				await other.body?.cancel();
+			} finally {
+				await createPlatformApiShutdown(running)();
+			}
+		}
+	});
+
 	it("owns observability for the deployed API process", async () => {
 		const readSnapshot = vi.spyOn(
 			PostgresConversationQueryV1.prototype,

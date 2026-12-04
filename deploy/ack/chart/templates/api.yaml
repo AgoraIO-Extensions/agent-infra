@@ -61,6 +61,7 @@ spec:
       {{- $callbackHostCa := and $callbackAuth $manualInstall.enabled $manualInstall.hostCaSecretRef }}
       {{- $oidcClient := $platformApi.oidcClientSecretRef }}
       {{- $nativeMetadata := .Values.worker.nativeMetadataGateway | default dict }}
+      {{- $previewFiles := and .Values.files.enabled .Values.postgres.bootstrapInstallationId (regexMatch "^agent-infra-preview-p[1-5]$" .Release.Namespace) }}
       {{- if or $skillHub.enabled $callbackAuth }}
       initContainers:
         {{- if $callbackAuth }}
@@ -121,7 +122,33 @@ spec:
           imagePullPolicy: IfNotPresent
           ports: [{name: http, containerPort: 3000}]
           livenessProbe: {httpGet: {path: /healthz, port: http}, initialDelaySeconds: 20, periodSeconds: 15}
+          {{- if $previewFiles }}
+          readinessProbe:
+            exec:
+              command:
+                - node
+                - --input-type=module
+                - -e
+                - |
+                  import { readFileSync } from "node:fs";
+                  try {
+                    const configuration = JSON.parse(readFileSync(process.env.PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE, "utf8"));
+                    const needsSDK = configuration.storage.credentialsFile === undefined ||
+                      (configuration.checkpoints && configuration.checkpoints.credentialsFile === undefined);
+                    const origin = "http://127.0.0.1:" + (process.env.PORT ?? "3000");
+                    const response = await fetch(new URL("/healthz", origin), { redirect: "error", signal: AbortSignal.timeout(2000) });
+                    await response.body?.cancel();
+                    if (!response.ok || (needsSDK && response.headers.get("x-agent-infra-file-sdk-credentials") !== "verified")) throw new Error();
+                  } catch {
+                    console.error("PREVIEW_FILE_STORAGE_NOT_READY");
+                    process.exitCode = 1;
+                  }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+          {{- else }}
           readinessProbe: {httpGet: {path: /healthz, port: http}, initialDelaySeconds: 10, periodSeconds: 10}
+          {{- end }}
           resources: {{ toYaml .Values.resources.api | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -175,7 +202,7 @@ spec:
             {{- end }}
             {{- if .Values.files.enabled }}
             - {name: PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE, value: {{ .Values.files.configurationFile | quote }} }
-            {{- if .Values.postgres.bootstrapInstallationId }}
+            {{- if $previewFiles }}
             - {name: PLATFORM_API_VERIFY_FILE_SDK_CREDENTIALS, value: "true"}
             {{- end }}
             {{- end }}

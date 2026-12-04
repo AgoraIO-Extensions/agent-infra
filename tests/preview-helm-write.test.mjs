@@ -14,6 +14,7 @@ import { test } from "node:test";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import { main as previewStatus } from "../deploy/ack/preview-status.ts";
+import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
 
 function fixture(t, id, failure = "") {
 	const work = mkdtempSync(join(tmpdir(), "preview-helm-write-"));
@@ -396,3 +397,55 @@ test("a material rotation during Helm test prevents publication and reconciles i
 	assert.equal(f.phase.at(-1), "reconcile");
 	assert.deepEqual(f.status(), { slot: "p5", state: "incomplete" });
 });
+
+for (const firstExit of [0, 1]) {
+	test(`material rotation prevents a ${firstExit ? "retry" : "second template"} from being spawned`, (t) => {
+		const work = mkdtempSync(join(tmpdir(), "preview-template-material-"));
+		t.after(() => rmSync(work, { recursive: true, force: true }));
+		const record = join(work, "started.jsonl");
+		const version = join(work, "source-version");
+		writeFileSync(version, "original");
+		mkdirSync(join(work, "deploy/ack"), { recursive: true });
+		writeFileSync(
+			join(work, "deploy/ack/template-model-preflight.mjs"),
+			[
+				'import { appendFileSync, readFileSync, writeFileSync } from "node:fs";',
+				"const task = JSON.parse(readFileSync(process.argv[2]));",
+				`appendFileSync(${JSON.stringify(record)}, JSON.stringify(task) + "\\n");`,
+				`writeFileSync(${JSON.stringify(version)}, "rotated");`,
+				`process.exitCode = ${firstExit};`,
+			].join("\n"),
+		);
+		const prepared = ["claude", "opencode"].map((templateId) => {
+			const file = join(work, templateId + ".json");
+			writeFileSync(
+				file,
+				JSON.stringify({ templateId, outputDirectory: join(work, templateId) }),
+			);
+			return file;
+		});
+		assert.throws(
+			() =>
+				measurePreparedPreviewJobs({
+					prepared,
+					stage: work,
+					workspace: work,
+					env: process.env,
+					attempts: 2,
+					check() {},
+					assertMaterialsCurrent() {
+						assert.equal(
+							readFileSync(version, "utf8"),
+							"original",
+							"material rotated",
+						);
+					},
+				}),
+			/material rotated/,
+		);
+		assert.deepEqual(
+			readFileSync(record, "utf8").trim().split("\n").map(JSON.parse),
+			[{ templateId: "claude", outputDirectory: join(work, "claude-r1") }],
+		);
+	});
+}
