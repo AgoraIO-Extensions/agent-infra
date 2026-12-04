@@ -24,6 +24,7 @@ import {
 	supersededBy,
 	wake,
 	wakeups,
+	withResolutions,
 } from "../scripts/dev-agents/patrol.mjs";
 import {
 	addNotice,
@@ -512,6 +513,29 @@ test("a resolved blocker wakes the sessions that waited on it once", () =>
 		);
 		assert.deepEqual(plan(), []);
 		assert.equal(calls.length, 3);
+
+		// A dry run shows the wake-up a resolution in this round would cause.
+		const preview2 = wakeups(
+			withResolutions(
+				listBlockers({ dir }),
+				[{ key: "pr-61", conclusion: "巡检：PR 已 MERGED" }],
+				now,
+			),
+			{
+				owners: { 103: { session: IDLE } },
+				sessionStatus: (id) => sessionStatus(id, snapshot().sessions, now),
+				woken: woken(),
+				now,
+			},
+		);
+		assert.deepEqual(
+			preview2.map((item) => item.key),
+			["pr-61"],
+		);
+		assert.equal(
+			listBlockers({ dir }).find((item) => item.key === "pr-61").status,
+			"investigating",
+		);
 	}));
 
 test("wake-ups are queued through codex on the Desktop control socket", () =>

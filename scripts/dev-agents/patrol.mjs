@@ -602,6 +602,24 @@ export function wakeups(blockers, { owners, sessionStatus, woken = {}, now }) {
 	return due;
 }
 
+// withResolutions() shows blockers as a round's resolutions would leave them,
+// for a dry run that does not write them.
+export function withResolutions(blockers, resolutions, now) {
+	const resolved = new Map(
+		resolutions.map((item) => [item.key, item.conclusion]),
+	);
+	return blockers.map((record) =>
+		resolved.has(record.key)
+			? {
+					...record,
+					status: "resolved",
+					conclusion: resolved.get(record.key),
+					updatedAt: utcNow(now),
+				}
+			: record,
+	);
+}
+
 // wake() sends each due wake-up through `run` and records it in local state,
 // so a failed send is retried next round and a sent one is not repeated.
 export function wake(
@@ -816,10 +834,14 @@ export async function patrol({
 				});
 		const delivery = deliver(outcome, { dir, now, notify, dryRun });
 		// Blockers are re-read so resolutions made in this round, and those a
-		// session recorded since the last round, both wake their waiters.
+		// session recorded since the last round, both wake their waiters. A dry
+		// run did not write this round's resolutions, so they are overlaid.
+		const blockers = dryRun
+			? withResolutions(listBlockers({ dir }), outcome.resolutions, now)
+			: listBlockers({ dir });
 		const wakes = send
 			? wake(
-					wakeups(listBlockers({ dir }), {
+					wakeups(blockers, {
 						owners: snapshot.owners,
 						sessionStatus: (id) => sessionStatus(id, snapshot.sessions, now),
 						woken: readJson(join(dir, "patrol", "woken.json"), {}),

@@ -32,7 +32,8 @@
 - **B. hooks**：推荐按开发 Harness 的四个入口登记，合并进已有 `hooks.json`，保留其他条目。
 - **C. 巡检**：推荐 heartbeat，每 15 分钟一次，目标为本对话。
 - **D. 通知**：推荐使用探查到的发送命令；没有就不配，需要人处理的事项只写本地。
-- **E. 旧任务**：推荐在首次 heartbeat 巡检成功后卸载探查到的旧巡检和唤醒任务。
+- **E. 旧任务**：推荐在首次 heartbeat 巡检成功后卸载并停用（`launchctl disable`，登录后也不再加载，plist 原样保留）探查到的
+  旧巡检和唤醒任务。
 
 完成条件：每节都有用户确认的答案。
 
@@ -49,7 +50,8 @@
    ```text
    运行 node <checkout>/scripts/dev-agents/patrol.mjs --refresh --wake --notify '<发送命令>'，把输出的第一行原样汇报一句。
    若 <状态目录>/patrol/retire-launchd.txt 存在且本次巡检退出码为 0，对其中每行的 label 执行
-   launchctl bootout gui/$(id -u)/<label>，再删除该文件。然后结束本轮；输出里的发现已按负责关系通知到各会话，不在本对话处理。
+   launchctl bootout gui/$(id -u)/<label> 和 launchctl disable gui/$(id -u)/<label>，再删除该文件。
+   然后结束本轮；输出里的发现已按负责关系通知到各会话，不在本对话处理。
    ```
 
 4. E：确认卸载且探查到旧任务时，把它们的 label 逐行写入 `<状态目录>/patrol/retire-launchd.txt`。
