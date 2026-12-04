@@ -57,11 +57,49 @@ test("prepare refuses the wrong cluster namespace or different existing material
 	assert.equal(writes.length, 2);
 });
 
+test("Kubernetes 1.16 can canonicalize the approved PVC capacity on readback", async () => {
+	const { transport, writes } = clusterFixture();
+	const approved = { ...spec, storage: { ...spec.storage, size: "1024Mi" } };
+	const prepared = await prepareMaterials(transport, approved, data);
+	assert.deepEqual(await verifyMaterials(transport, approved, data), prepared);
+	assert.deepEqual(writes, ["secrets", "persistentvolumeclaims"]);
+});
+
+test("named PVC readback rejects changes to volume binding, data source or identity", async () => {
+	const path = `/api/v1/namespaces/${target.namespace}/persistentvolumeclaims/agents-anywhere-adapter-operations`;
+	for (const binding of [
+		{ selector: { matchLabels: { volume: "other" } } },
+		{ dataSource: { kind: "VolumeSnapshot", name: "other" } },
+		{ dataSourceRef: { kind: "PersistentVolumeClaim", name: "other" } },
+	]) {
+		const { transport, writes, objects } = clusterFixture();
+		await prepareMaterials(transport, spec, data);
+		const claim = objects.get(path);
+		assert(claim);
+		claim.spec = { ...(claim.spec as object), ...binding };
+		await assert.rejects(verifyMaterials(transport, spec, data), {
+			message: "MATERIAL_PVC_MISMATCH",
+		});
+		assert.equal(writes.length, 2);
+	}
+
+	const { transport, writes, objects } = clusterFixture();
+	await prepareMaterials(transport, spec, data);
+	const claim = objects.get(path);
+	assert(claim);
+	claim.metadata = { ...(claim.metadata as object), namespace: "other" };
+	await assert.rejects(prepareMaterials(transport, spec, data), {
+		message: "HCI_MATERIAL_IDENTITY_MISMATCH",
+	});
+	assert.equal(writes.length, 2);
+});
+
 function clusterFixture() {
 	const writes: string[] = [];
 	const objects = new Map<string, Record<string, unknown>>();
 	return {
 		writes,
+		objects,
 		async transport(path: string, request: RequestInit) {
 			if (path === "/version") return Response.json({ gitVersion: "v1.16.14" });
 			const ns = `/api/v1/namespaces/${target.namespace}`;
@@ -91,7 +129,11 @@ function clusterFixture() {
 			body.metadata.uid =
 				resource === "secrets" ? "fixture-secret" : "fixture-pvc";
 			body.metadata.resourceVersion = "1";
-			if (resource !== "secrets") body.status = { phase: "Pending" };
+			if (resource !== "secrets") {
+				body.status = { phase: "Pending" };
+				if (body.spec.resources.requests.storage === "1024Mi")
+					body.spec.resources.requests.storage = "1Gi";
+			}
 			objects.set(`${path}/${body.metadata.name}`, body);
 			return Response.json(body, { status: 201 });
 		},

@@ -9,6 +9,18 @@ const image =
 	"sha256:c5df85a90ba4e84110e7e444c127126e9807cd30a459ad0cefd2d8091dada6ab";
 const sha = /^[0-9a-f]{40}$/u;
 const sha256 = /^[0-9a-f]{64}$/u;
+// A non-nil Go Release round-trips its zero time values and fields without omitempty.
+const emptyReleaseOverrides = [
+	digest({}),
+	digest({
+		created_at: "0001-01-01T00:00:00Z",
+		updated_at: "0001-01-01T00:00:00Z",
+		deleted_at: "0001-01-01T00:00:00Z",
+		disabled_change_default_service_artifacts: false,
+		remark: "",
+		archive: false,
+	}),
+];
 const states = [
 	"created",
 	"modified",
@@ -23,6 +35,7 @@ const states = [
 	"canceled",
 ] as const;
 type PortalStatus = (typeof states)[number];
+type ObservedStatus = PortalStatus | "unknown";
 
 export type Candidate = Readonly<{
 	privateCommit: string;
@@ -60,25 +73,53 @@ type Phase =
 	| "dryrunning"
 	| "ready"
 	| "committing";
+type CommitResult = Readonly<{
+	portalStatus: ObservedStatus;
+	observedRevision?: number;
+}>;
 export type PlanRecord = Readonly<{
 	candidate: string;
 	executor: string;
 	taskId: string;
 	siteDigest: string;
+	namespaceUid: string;
 	baseRevision: number;
 	phase: Phase;
+	creationStatus?: ObservedStatus;
+	dryrunStatus?: ObservedStatus;
+	commitResult?: CommitResult;
 }>;
 export type JournalRecord = Readonly<{ version: string; plan: PlanRecord }>;
+
+export type ClosedFailure = Readonly<{
+	taskId: string;
+	status: "dryrun-failed" | "committed-failed" | "deployed-failed";
+	projectId: number;
+	envId: number;
+	releaseId: number;
+	cluster: string;
+	namespaceUid: string;
+	reservation: string;
+	revision: number;
+	proofDigest: string;
+}>;
 
 export type PublisherRuntime = Readonly<{
 	portal: PortalClient;
 	// The protected provider must verify approvals and evidence before returning candidate data.
 	approvedCandidate(privateCommit: string): Promise<Candidate>;
-	// Must read the external reservation, HCI release, namespace and material objects for this candidate.
+	// Confirms this candidate owns the sole supplier write window and reads its live HCI inputs.
 	readSite(candidate: Candidate): Promise<Site>;
+	// Reads the actual Helm release in the fixed namespace even after the original write window ends.
+	readRelease(
+		candidate: Candidate,
+	): Promise<Pick<Site, "namespaceUid" | "revision">>;
+	// Loads a verified supplier-owner record of the reconciled release and closed write window.
+	readClosedFailure(taskId: string): Promise<ClosedFailure | null>;
 	verifyDeployed(candidate: Candidate, taskId: string): Promise<number>;
 	journal: {
-		read(): Promise<JournalRecord | null>;
+		read(candidateDigest: string): Promise<JournalRecord | null>;
+		// Updates the record identified by next.candidate.
 		compareAndSet(
 			previousVersion: string | null,
 			next: PlanRecord,
@@ -141,6 +182,7 @@ function portalStatus(task: Record<string, unknown>) {
 
 function checkTask(value: unknown, id: string, candidate: Candidate) {
 	const task = object(value);
+	const status = portalStatus(task);
 	const configuration = object(task.latest_commit_configuration);
 	rejectUnless(
 		task.task_id === id &&
@@ -149,10 +191,12 @@ function checkTask(value: unknown, id: string, candidate: Candidate) {
 			task.release_id === candidate.releaseId &&
 			task.creator === candidate.subject &&
 			task.modifier === candidate.subject &&
-			(task.operator === undefined || task.operator === candidate.subject) &&
+			task.operator === (status === "created" ? undefined : candidate.subject) &&
 			digest(task.clusters) === digest([target.cluster]) &&
 			(configuration.release_override === undefined ||
-				digest(configuration.release_override) === digest({})) &&
+				emptyReleaseOverrides.includes(
+					digest(configuration.release_override),
+				)) &&
 			digest(object(task.task_info).created_params) === digest(configuration) &&
 			configuration.env === target.env &&
 			configuration.release === target.release &&
@@ -163,7 +207,7 @@ function checkTask(value: unknown, id: string, candidate: Candidate) {
 			object(object(task.task_info).release).commit === chartCommit,
 		"PORTAL_TASK_BINDING_MISMATCH",
 	);
-	return { status: portalStatus(task), task };
+	return { status, task };
 }
 
 function dryrunDigest(value: unknown) {
@@ -180,10 +224,12 @@ function dryrunDigest(value: unknown) {
 }
 
 async function assertUnoccupied(
-	portal: PortalClient,
+	runtime: PublisherRuntime,
 	candidate: Candidate,
 	ownId: string,
+	site: Site,
 ) {
+	const { portal } = runtime;
 	let seen = 0;
 	let count: number | undefined;
 	for (let page = 1; ; page++) {
@@ -222,10 +268,29 @@ async function assertUnoccupied(
 			if (task.task_id === ownId || !task.clusters.includes(target.cluster))
 				continue;
 			const status = portalStatus(task);
+			if (status === "canceled" || status === "deployed-successful") continue;
 			rejectUnless(
-				status === "canceled" ||
-					status === "deployed-successful" ||
-					status === "dryrun-failed",
+				typeof task.task_id === "string" &&
+					(status === "dryrun-failed" ||
+						status === "committed-failed" ||
+						status === "deployed-failed"),
+				"SUPPLIER_RELEASE_OCCUPIED",
+			);
+			const closed = await runtime.readClosedFailure(task.task_id);
+			rejectUnless(
+				closed &&
+					closed.taskId === task.task_id &&
+					closed.status === status &&
+					closed.projectId === candidate.projectId &&
+					closed.envId === candidate.envId &&
+					closed.releaseId === candidate.releaseId &&
+					closed.cluster === target.cluster &&
+					closed.namespaceUid === site.namespaceUid &&
+					!!closed.reservation &&
+					closed.reservation !== site.reservation &&
+					positiveInteger(closed.revision) &&
+					closed.revision <= site.revision &&
+					sha256.test(closed.proofDigest),
 				"SUPPLIER_RELEASE_OCCUPIED",
 			);
 		}
@@ -318,14 +383,15 @@ export async function publish(
 	const { portal, journal } = supplier;
 	const candidate = await runtime.approvedCandidate(input.privateCommit);
 	checkCandidate(candidate, input);
-	let entry = await journal.read();
+	const readOnly = command === "status" || command === "verify";
+	let entry = await journal.read(input.candidateDigest);
 
 	async function persist(next: PlanRecord) {
 		rejectUnless(
 			await journal.compareAndSet(entry?.version ?? null, next),
 			"SUPPLIER_JOURNAL_CHANGED",
 		);
-		entry = await journal.read();
+		entry = await journal.read(input.candidateDigest);
 		rejectUnless(
 			entry && digest(entry.plan) === digest(next),
 			"SUPPLIER_JOURNAL_CHANGED",
@@ -335,7 +401,8 @@ export async function publish(
 	if (entry) {
 		rejectUnless(
 			entry.plan.candidate === input.candidateDigest &&
-				entry.plan.executor === input.executor,
+				sha.test(entry.plan.executor) &&
+				(readOnly || entry.plan.executor === input.executor),
 			"PLAN_DRIFT",
 		);
 	}
@@ -351,29 +418,30 @@ export async function publish(
 		);
 		await readPortal(portal, candidate);
 		const taskId = randomUUID();
-		await assertUnoccupied(portal, candidate, taskId);
+		await assertUnoccupied(supplier, candidate, taskId, site);
 		await persist({
 			phase: "reserved",
 			taskId,
 			candidate: input.candidateDigest,
 			executor: input.executor,
 			siteDigest: digest(site),
+			namespaceUid: site.namespaceUid,
 			baseRevision: site.revision,
 		});
 	}
-	rejectUnless(
-		entry &&
-			entry.plan.candidate === input.candidateDigest &&
-			entry.plan.executor === input.executor,
-		"PLAN_MISSING_OR_DRIFTED",
-	);
+	rejectUnless(entry, "PLAN_MISSING_OR_DRIFTED");
 	let plan = entry.plan;
-	async function phase(next: Phase) {
-		await persist({ ...plan, phase: next });
-		plan = { ...plan, phase: next };
+	async function update(fields: Partial<PlanRecord>) {
+		const next = { ...plan, ...fields };
+		if (digest(next) === digest(plan)) return;
+		await persist(next);
+		plan = next;
 	}
-	async function inspect() {
-		const response = await portal.task(plan.taskId);
+	async function inspect(allowUnavailable = false) {
+		const response = await portal.task(plan.taskId).catch((error: unknown) => {
+			if (!allowUnavailable) throw error;
+			return null;
+		});
 		return response === null
 			? null
 			: checkTask(response, plan.taskId, candidate);
@@ -382,65 +450,97 @@ export async function publish(
 		const site = await supplier.readSite(candidate);
 		rejectUnless(digest(site) === plan.siteDigest, "SITE_DRIFT");
 		const lockedArtifacts = await readPortal(portal, candidate);
-		await assertUnoccupied(portal, candidate, plan.taskId);
+		await assertUnoccupied(supplier, candidate, plan.taskId, site);
 		return lockedArtifacts;
 	}
-	function receipt(status: PortalStatus | "unknown", revision?: number) {
+	function receipt(
+		status: ObservedStatus,
+		observedRevision?: number,
+		verifiedRevision?: number,
+	) {
 		return {
 			candidate: plan.candidate,
 			phase: plan.phase,
 			portalStatus: status,
-			...(revision ? { verifiedRevision: revision } : {}),
+			...(observedRevision === undefined ? {} : { observedRevision }),
+			...(verifiedRevision === undefined ? {} : { verifiedRevision }),
 		};
 	}
 
-	let task = await inspect();
-	if (command === "status") return receipt(task?.status ?? "unknown");
-	if (command === "verify") {
+	async function reconcileCommit() {
+		const [task, live] = await Promise.all([
+			inspect(true),
+			supplier.readRelease(candidate).catch(() => null),
+		]);
 		rejectUnless(
-			task?.status === "deployed-successful" && plan.phase === "committing",
+			live === null ||
+				(live.namespaceUid === plan.namespaceUid &&
+					positiveInteger(live.revision)),
+			"SITE_DRIFT",
+		);
+		if (!readOnly) {
+			const observedRevision =
+				live?.revision ?? plan.commitResult?.observedRevision;
+			await update({
+				commitResult: {
+					portalStatus:
+						task?.status ?? plan.commitResult?.portalStatus ?? "unknown",
+					...(observedRevision === undefined ? {} : { observedRevision }),
+				},
+			});
+		}
+		if (command !== "verify")
+			return receipt(task?.status ?? "unknown", live?.revision);
+		rejectUnless(
+			task?.status === "deployed-successful" &&
+				live &&
+				live.revision > plan.baseRevision,
 			"DEPLOYMENT_UNCONFIRMED",
 		);
-		const revision = await runtime.verifyDeployed(candidate, plan.taskId);
-		rejectUnless(
-			positiveInteger(revision) && revision > plan.baseRevision,
-			"DEPLOYMENT_UNCONFIRMED",
-		);
-		return receipt(task.status, revision);
+		const revision = await supplier.verifyDeployed(candidate, plan.taskId);
+		rejectUnless(revision === live.revision, "DEPLOYMENT_UNCONFIRMED");
+		return receipt(task.status, live.revision, revision);
 	}
-	if (plan.phase === "committing") return receipt(task?.status ?? "unknown");
+
+	if (plan.phase === "committing") return reconcileCommit();
+	let task = await inspect(
+		plan.phase === "creating" || plan.phase === "dryrunning",
+	);
+	if (command === "status") return receipt(task?.status ?? "unknown");
+	if (command === "verify") throw new Error("DEPLOYMENT_UNCONFIRMED");
 
 	if (command === "plan") {
 		if (plan.phase === "reserved") {
 			rejectUnless(task === null, "PORTAL_TASK_ALREADY_EXISTS");
 			const lockedArtifacts = await checkSite();
-			await phase("creating");
-			try {
-				await portal.create(plan.taskId, lockedArtifacts);
-			} catch {
-				return receipt((await inspect())?.status ?? "unknown");
-			}
-			task = await inspect();
+			await update({ phase: "creating", creationStatus: "unknown" });
+			await portal.create(plan.taskId, lockedArtifacts).catch(() => {});
+			task = await inspect(true);
 		}
-		if (plan.phase === "creating" && task?.status === "created")
-			await phase("created");
+		if (plan.phase === "creating") {
+			await update({
+				creationStatus: task?.status ?? plan.creationStatus ?? "unknown",
+				...(task?.status === "created" ? { phase: "created" } : {}),
+			});
+		}
 		if (plan.phase === "created" && task?.status === "created") {
 			await checkSite();
-			await phase("dryrunning");
-			try {
-				await portal.dryrun(plan.taskId);
-			} catch {
-				return receipt((await inspect())?.status ?? "unknown");
-			}
-			task = await inspect();
+			await update({ phase: "dryrunning", dryrunStatus: "unknown" });
+			await portal.dryrun(plan.taskId).catch(() => {});
+			task = await inspect(true);
 		}
-		if (plan.phase === "dryrunning" && task?.status === "dryrun-successful") {
-			rejectUnless(
-				dryrunDigest(task.task.dryrun_status) === candidate.dryrunDigest,
-				"PORTAL_DRYRUN_DIFF_MISMATCH",
-			);
-			await checkSite();
-			await phase("ready");
+		if (plan.phase === "dryrunning") {
+			await update({
+				dryrunStatus: task?.status ?? plan.dryrunStatus ?? "unknown",
+			});
+			if (task?.status === "dryrun-successful") {
+				rejectUnless(
+					dryrunDigest(task.task.dryrun_status) === candidate.dryrunDigest,
+					"PORTAL_DRYRUN_DIFF_MISMATCH",
+				);
+				await checkSite();
+				await update({ phase: "ready" });
+			}
 		}
 		return receipt(task?.status ?? "unknown");
 	}
@@ -456,11 +556,7 @@ export async function publish(
 			dryrunDigest(task.task.dryrun_status) === candidate.dryrunDigest,
 		"PORTAL_DRYRUN_DIFF_MISMATCH",
 	);
-	await phase("committing");
-	try {
-		await portal.commit(plan.taskId);
-	} catch {
-		return receipt((await inspect())?.status ?? "unknown");
-	}
-	return receipt((await inspect())?.status ?? "unknown");
+	await update({ phase: "committing", commitResult: { portalStatus: "unknown" } });
+	await portal.commit(plan.taskId).catch(() => {});
+	return reconcileCommit();
 }

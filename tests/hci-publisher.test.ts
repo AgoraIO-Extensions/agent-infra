@@ -3,6 +3,7 @@ import test from "node:test";
 import { createPortalClient, digest, target } from "../deploy/hci/portal.ts";
 import {
 	type Candidate,
+	type ClosedFailure,
 	chartCommit,
 	type JournalRecord,
 	type PublisherRuntime,
@@ -43,26 +44,116 @@ test("the publisher rejects missing protected access before any write", async ()
 	});
 });
 
-test("an unknown commit is queried through the recorded task and never submitted twice", async () => {
-	const { input, runtime, requests, setStatus } = publicationFixture();
+test("a locked Portal task accepts the Go empty override and refuses real overrides", async () => {
+	const { input, runtime, requests, changeOverride } = publicationFixture({
+		lockedArtifacts: true,
+	});
 	assert.equal(
 		(await publish("plan", input, runtime)).portalStatus,
 		"dryrun-successful",
 	);
+	changeOverride({ custom_values: "fixture: changed" });
+	await assert.rejects(publish("apply", input, runtime), {
+		message: "PORTAL_TASK_BINDING_MISMATCH",
+	});
+	assert.equal(requests.filter((path) => path.endsWith("/commit")).length, 0);
+});
+
+test("a task must report the approved operator once dryrun starts", async () => {
+	const { input, runtime, requests, setOperator } = publicationFixture();
+	await publish("plan", input, runtime);
+	for (const operator of [undefined, "another-operator"]) {
+		setOperator(operator);
+		await assert.rejects(publish("apply", input, runtime), {
+			message: "PORTAL_TASK_BINDING_MISMATCH",
+		});
+	}
+	assert.equal(requests.filter((path) => path.endsWith("/commit")).length, 0);
+});
+
+test("commit recovery reads the original task and live release and persists outcomes without repeating commit", async () => {
+	const {
+		input,
+		runtime,
+		requests,
+		taskReads,
+		releaseReads,
+		setTaskUnavailable,
+		setStatus,
+		setRevision,
+	} = publicationFixture({ loseCommitReadback: true });
 	assert.equal(
-		(await publish("apply", input, runtime)).portalStatus,
-		"committing",
+		(await publish("plan", input, runtime)).portalStatus,
+		"dryrun-successful",
 	);
-	assert.equal(
-		(await publish("apply", input, runtime)).portalStatus,
-		"committing",
+	const recorded = await runtime.journal.read(input.candidateDigest);
+	assert(recorded);
+	assert.equal(recorded.plan.creationStatus, "created");
+	assert.equal(recorded.plan.dryrunStatus, "dryrun-successful");
+	assert.deepEqual(await publish("apply", input, runtime), {
+		candidate: input.candidateDigest,
+		phase: "committing",
+		portalStatus: "unknown",
+		observedRevision: 23,
+	});
+	assert.deepEqual(
+		(await runtime.journal.read(input.candidateDigest))?.plan.commitResult,
+		{
+			portalStatus: "unknown",
+			observedRevision: 23,
+		},
 	);
+	setTaskUnavailable(false);
+	setRevision(24);
+	const recovered = await publish("apply", input, { ...runtime });
+	assert.equal(recovered.portalStatus, "committing");
+	assert.equal(recovered.observedRevision, 24);
+	assert.deepEqual(
+		(await runtime.journal.read(input.candidateDigest))?.plan.commitResult,
+		{
+			portalStatus: "committing",
+			observedRevision: 24,
+		},
+	);
+	assert.deepEqual(releaseReads, [23, 24]);
+	assert(taskReads.every((taskId) => taskId === recorded.plan.taskId));
 	assert.equal(requests.filter((path) => path.endsWith("/commit")).length, 1);
 	await assert.rejects(publish("verify", input, runtime), {
 		message: "DEPLOYMENT_UNCONFIRMED",
 	});
 	setStatus("deployed-successful");
 	assert.equal((await publish("verify", input, runtime)).verifiedRevision, 24);
+});
+
+test("a newer main can recover status and verify while writes stay bound to the original executor", async () => {
+	const { input, runtime, setStatus, setRevision, setSite } =
+		publicationFixture();
+	await publish("plan", input, runtime);
+	await publish("apply", input, runtime);
+	const written = await runtime.journal.read(input.candidateDigest);
+	const later = { ...input, executor: "e".repeat(40) };
+	await assert.rejects(publish("apply", later, runtime), {
+		message: "PLAN_DRIFT",
+	});
+	await assert.rejects(publish("plan", later, runtime), {
+		message: "PLAN_DRIFT",
+	});
+	setStatus("deployed-successful");
+	assert.equal((await publish("status", later, runtime)).observedRevision, 23);
+	await assert.rejects(publish("verify", later, runtime), {
+		message: "DEPLOYMENT_UNCONFIRMED",
+	});
+	setRevision(24);
+	const live = await runtime.readSite(
+		await runtime.approvedCandidate(input.privateCommit),
+	);
+	setSite({ ...live, namespaceUid: "other" });
+	await assert.rejects(publish("verify", later, runtime), {
+		message: "SITE_DRIFT",
+	});
+	setSite(live);
+	assert.equal((await publish("verify", later, runtime)).verifiedRevision, 24);
+	assert.deepEqual(await runtime.journal.read(input.candidateDigest), written);
 });
 
 test("unknown creation leaves its recorded task pending and never recreates it", async () => {
@@ -124,6 +215,79 @@ test("Portal occupancy on a later page rejects before task creation", async () =
 	assert.equal(requests.length, 0);
 });
 
+test("a failed Portal task blocks the next candidate until its prior window is authoritatively closed", async () => {
+	for (const status of ["committed-failed", "deployed-failed"] as const) {
+		const {
+			input,
+			runtime,
+			requests,
+			setStatus,
+			setSite,
+			replaceCandidate,
+			setClosedFailure,
+		} = publicationFixture();
+		await publish("plan", input, runtime);
+		await publish("apply", input, runtime);
+		setStatus(status);
+		await publish("apply", input, runtime);
+		const previous = await runtime.journal.read(input.candidateDigest);
+		assert(previous);
+		assert.equal(previous.plan.commitResult?.portalStatus, status);
+
+		const privateCommit = "f".repeat(40);
+		const reviewed = replaceCandidate({ privateCommit });
+		const later = {
+			...input,
+			privateCommit,
+			candidateDigest: digest(reviewed),
+		};
+		setSite({
+			namespaceUid: "fixture-ns",
+			nativeConfig: "d".repeat(64),
+			revision: 24,
+			reservation: "later-window",
+			materials: "a".repeat(64),
+		});
+		await assert.rejects(publish("plan", later, runtime), {
+			message: "SUPPLIER_RELEASE_OCCUPIED",
+		});
+		const closed = {
+			taskId: previous.plan.taskId,
+			status,
+			projectId: 11,
+			envId: 22,
+			releaseId: 33,
+			cluster: target.cluster,
+			namespaceUid: "fixture-ns",
+			reservation: "fixture-window",
+			revision: 24,
+			proofDigest: "b".repeat(64),
+		};
+		for (const proof of [
+			{ ...closed, taskId: "another" },
+			{ ...closed, namespaceUid: "other" },
+			{ ...closed, revision: 25 },
+			{ ...closed, reservation: "later-window" },
+		]) {
+			setClosedFailure(proof);
+			await assert.rejects(publish("plan", later, runtime), {
+				message: "SUPPLIER_RELEASE_OCCUPIED",
+			});
+		}
+		assert.equal(requests.filter((path) => path.endsWith("/task")).length, 1);
+		setClosedFailure(closed);
+		assert.equal(
+			(await publish("plan", later, runtime)).portalStatus,
+			"dryrun-successful",
+		);
+		assert.equal(requests.filter((path) => path.endsWith("/task")).length, 2);
+		assert.deepEqual(
+			await runtime.journal.read(input.candidateDigest),
+			previous,
+		);
+	}
+});
+
 test("a refused dryrun or an unexpected diff cannot reach commit", async () => {
 	const refused = publicationFixture({ dryrunStatus: "dryrun-failed" });
 	assert.equal(
@@ -148,14 +312,21 @@ const dispatch = {
 function publicationFixture(
 	options: {
 		occupied?: boolean;
+		lockedArtifacts?: boolean;
+		loseCommitReadback?: boolean;
 		createUnknown?: boolean;
 		dryrunStatus?: string;
 		diff?: string;
 	} = {},
 ) {
 	const requests: string[] = [];
+	const taskReads: string[] = [];
+	const releaseReads: number[] = [];
+	let taskUnavailable = false;
+	let closedFailure: ClosedFailure | null = null;
 	let task: Record<string, unknown> | null = null;
-	let entry: JournalRecord | null = null;
+	const tasks = new Map<string, Record<string, unknown>>();
+	const entries = new Map<string, JournalRecord>();
 	let version = 0;
 	let site: Site = {
 		namespaceUid: "fixture-ns",
@@ -170,6 +341,8 @@ function publicationFixture(
 		name: target.release,
 		commit: chartCommit,
 		chart_path: "agents-anywhere",
+		always_use_default_service_artifacts: options.lockedArtifacts,
+		disabled_change_default_service_artifacts: options.lockedArtifacts,
 	};
 	const settings = { release: target.release, settings: { fixture: 1 } };
 	const workflow = [
@@ -223,6 +396,17 @@ function publicationFixture(
 			const body = JSON.parse(String(request.body));
 			if (path.endsWith("/task")) {
 				if (options.createUnknown) throw new Error("fixture dropped creation");
+				if (options.lockedArtifacts) {
+					assert.deepEqual(body.release_override, {});
+					body.release_override = {
+						created_at: "0001-01-01T00:00:00Z",
+						updated_at: "0001-01-01T00:00:00Z",
+						deleted_at: "0001-01-01T00:00:00Z",
+						disabled_change_default_service_artifacts: false,
+						remark: "",
+						archive: false,
+					};
+				}
 				task = {
 					task_id: body.task_id,
 					status: "created",
@@ -236,11 +420,14 @@ function publicationFixture(
 					task_info: { release, created_params: body },
 					deployment_dryrun_params: settings,
 				};
+				tasks.set(body.task_id, task);
 			} else {
 				assert(task);
 				assert.equal(body.task_id, task.task_id);
+				task.operator = candidate.subject;
 				if (path.endsWith("/commit")) {
 					task.status = "committing";
+					taskUnavailable = options.loseCommitReadback ?? false;
 					throw new Error("fixture dropped response");
 				}
 				task.status = options.dryrunStatus ?? "dryrun-successful";
@@ -286,22 +473,31 @@ function publicationFixture(
 			return ok({
 				page_number: page,
 				page_size: 50,
-				count: Number(!!task),
-				data_set: task ? [task] : [],
+				count: tasks.size,
+				data_set: [...tasks.values()],
 			});
 		}
-		return ok(task);
+		const taskId = path.slice(path.lastIndexOf("/") + 1);
+		taskReads.push(taskId);
+		if (taskUnavailable) throw new Error("fixture task query unavailable");
+		return ok(tasks.get(taskId) ?? null);
 	});
 	const runtime: PublisherRuntime = {
 		portal,
 		approvedCandidate: async () => candidate,
 		readSite: async () => site,
+		readRelease: async () => {
+			releaseReads.push(site.revision);
+			return { namespaceUid: site.namespaceUid, revision: site.revision };
+		},
+		readClosedFailure: async () => closedFailure,
 		verifyDeployed: async () => 24,
 		journal: {
-			read: async () => entry,
+			read: async (candidateDigest) => entries.get(candidateDigest) ?? null,
 			compareAndSet: async (previous, plan) => {
-				if ((entry?.version ?? null) !== previous) return false;
-				entry = { version: String(++version), plan };
+				if ((entries.get(plan.candidate)?.version ?? null) !== previous)
+					return false;
+				entries.set(plan.candidate, { version: String(++version), plan });
 				return true;
 			},
 		},
@@ -310,6 +506,17 @@ function publicationFixture(
 		input: { ...dispatch, candidateDigest: digest(candidate) },
 		runtime,
 		requests,
+		taskReads,
+		releaseReads,
+		setTaskUnavailable: (unavailable: boolean) => {
+			taskUnavailable = unavailable;
+		},
+		setClosedFailure: (proof: ClosedFailure) => {
+			closedFailure = proof;
+		},
+		setRevision: (revision: number) => {
+			site = { ...site, revision };
+		},
 		setStatus: (status: string) => {
 			assert(task);
 			task.status = status;
@@ -317,6 +524,17 @@ function publicationFixture(
 		setTaskEnv: (env: number) => {
 			assert(task);
 			task.env_id = env;
+		},
+		setOperator: (operator: string | undefined) => {
+			assert(task);
+			task.operator = operator;
+		},
+		changeOverride: (overrides: Record<string, unknown>) => {
+			assert(task);
+			const configuration = task.latest_commit_configuration as {
+				release_override: Record<string, unknown>;
+			};
+			Object.assign(configuration.release_override, overrides);
 		},
 		setIdentity: (id: number) => {
 			identity.id = id;

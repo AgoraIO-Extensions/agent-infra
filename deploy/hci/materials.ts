@@ -9,6 +9,15 @@ const materialKeys = [
 const secretName = "agents-anywhere-adapter-accounts";
 const claimName = "agents-anywhere-adapter-operations";
 const namespacePath = `/api/v1/namespaces/${target.namespace}`;
+const storageUnits = ["", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei"];
+
+function storageBytes(value: unknown) {
+	if (typeof value !== "string") return;
+	const [, quantity, unit = ""] =
+		/^([1-9]\d{0,18})([KMGTPE]i)?$/u.exec(value) ?? [];
+	if (!quantity) return;
+	return BigInt(quantity) << BigInt(10 * storageUnits.indexOf(unit));
+}
 
 export type MaterialData = Readonly<
 	Record<(typeof materialKeys)[number], Uint8Array>
@@ -76,6 +85,7 @@ async function materialReadback(
 		}
 	}
 	const storage = spec.storage;
+	const approvedBytes = storageBytes(storage.size);
 	if (
 		!spec.namespaceUid ||
 		!/^[0-9a-f]{64}$/u.test(spec.versionRef) ||
@@ -83,6 +93,8 @@ async function materialReadback(
 			storage.storageClassName,
 		) ||
 		!/^[1-9]\d*(?:Mi|Gi|Ti)$/u.test(storage.size) ||
+		approvedBytes === undefined ||
+		approvedBytes > (1n << 63n) - 1n ||
 		!["ReadWriteOnce", "ReadWriteMany"].includes(storage.accessMode) ||
 		storage.volumeMode !== "Filesystem" ||
 		digest(Object.keys(files).sort()) !== digest([...materialKeys].sort()) ||
@@ -147,6 +159,7 @@ async function materialReadback(
 			deletionTimestamp,
 		} = object(value.metadata);
 		if (
+			value.apiVersion !== "v1" ||
 			value.kind !== kind ||
 			actualName !== name ||
 			namespace !== target.namespace ||
@@ -183,10 +196,23 @@ async function materialReadback(
 	function checkClaim(value: Record<string, unknown>) {
 		identity(value, claimName, "PersistentVolumeClaim");
 		const current = object(value.spec);
-		const { storageClassName, accessModes, volumeMode, resources } = current;
+		const { storageClassName, accessModes, volumeMode } = current;
+		const resources = object(current.resources);
+		const requests = object(resources.requests);
 		if (
-			digest({ storageClassName, accessModes, volumeMode, resources }) !==
-			digest(claimSpec)
+			current.selector != null ||
+			current.dataSource != null ||
+			current.dataSourceRef != null ||
+			storageBytes(requests.storage) !== approvedBytes ||
+			digest({
+				storageClassName,
+				accessModes,
+				volumeMode,
+				resources: {
+					...resources,
+					requests: { ...requests, storage: storage.size },
+				},
+			}) !== digest(claimSpec)
 		) {
 			throw new Error("MATERIAL_PVC_MISMATCH");
 		}
