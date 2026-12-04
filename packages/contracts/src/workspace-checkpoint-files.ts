@@ -61,6 +61,14 @@ export type WorkspaceCheckpointPodProfileV1 = z.infer<
 	typeof WorkspaceCheckpointPodProfileV1Schema
 >;
 
+export const WorkspaceCheckpointDeploymentApprovalV1Schema = z.strictObject({
+	revision: z.number().int().positive(),
+	profile: WorkspaceCheckpointPodProfileV1Schema.nullable(),
+});
+export type WorkspaceCheckpointDeploymentApprovalV1 = z.infer<
+	typeof WorkspaceCheckpointDeploymentApprovalV1Schema
+>;
+
 export const WorkspaceCheckpointRestoreAdmissionV1Schema = z.union([
 	z.strictObject({
 		operationId: WorkspaceCheckpointOperationIdV1Schema,
@@ -116,6 +124,12 @@ export const WorkspaceCheckpointControlBindingV1Schema = z.strictObject({
 	deliveryFence: z.number().int().positive(),
 });
 
+export const WorkspaceCheckpointProofIdV1Schema = z
+	.string()
+	.min(1)
+	.max(256)
+	.regex(/^[A-Za-z0-9._~:-]+$/);
+
 export const WorkspaceCheckpointControlActionV1Schema = z.discriminatedUnion(
 	"action",
 	[
@@ -130,14 +144,14 @@ export const WorkspaceCheckpointControlActionV1Schema = z.discriminatedUnion(
 		WorkspaceCheckpointControlBindingV1Schema.extend({
 			action: z.literal("save"),
 			expectedPhase: z.literal("saving"),
-			proofId: OpaqueIdV1Schema,
+			proofId: WorkspaceCheckpointProofIdV1Schema,
 			operationId: WorkspaceCheckpointOperationIdV1Schema,
 			sequence: z.number().int().positive(),
 		}),
 		WorkspaceCheckpointControlBindingV1Schema.extend({
 			action: z.literal("resume"),
 			expectedPhase: z.literal("resuming"),
-			proofId: OpaqueIdV1Schema,
+			proofId: WorkspaceCheckpointProofIdV1Schema,
 		}),
 	],
 );
@@ -168,12 +182,14 @@ export const WorkspaceCheckpointHostResponseV1Schema = z.discriminatedUnion(
 	"action",
 	[
 		readRestore.extend({ result: WorkspaceCheckpointRestoreEvidenceV1Schema }),
-		freeze.extend({ result: z.strictObject({ proofId: OpaqueIdV1Schema }) }),
+		freeze.extend({
+			result: z.strictObject({ proofId: WorkspaceCheckpointProofIdV1Schema }),
+		}),
 		save.extend({ result: z.strictObject({ outcome: z.literal("accepted") }) }),
 		resume.extend({
 			result: z.strictObject({
 				outcome: z.literal("resumed"),
-				proofId: OpaqueIdV1Schema,
+				proofId: WorkspaceCheckpointProofIdV1Schema,
 			}),
 		}),
 	],

@@ -1,11 +1,15 @@
 import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { WorkspaceCheckpointHostRequestV1Schema } from "@agent-infra/contracts/files";
+import {
+	WorkspaceCheckpointHostRequestV1Schema,
+	WorkspaceCheckpointHostResponseV1Schema,
+} from "@agent-infra/contracts/files";
 import { expect, it } from "vitest";
 import { fakeKubernetesApi } from "./kubernetes.fixture.js";
 import type { SessionSandboxAllocationV1 } from "./session-workload-adapter.js";
 import { requestWorkspaceCheckpointControlV1 } from "./workspace-checkpoint-control.js";
 
-it("round-trips an opaque proof across freeze, save, and resume", async () => {
+const proofs = ["_proof", "_".repeat(256)];
+it.each(proofs)("round-trips opaque proof (%s)", async (proofId) => {
 	const cluster = fakeKubernetesApi();
 	const { namespace } = cluster.client;
 	const name = "sandbox-opaque-proof";
@@ -28,7 +32,6 @@ it("round-trips an opaque proof across freeze, save, and resume", async () => {
 			],
 		},
 	});
-	const proofId = "_proof";
 	const options = {
 		allocation: {
 			namespace,
@@ -44,7 +47,7 @@ it("round-trips an opaque proof across freeze, save, and resume", async () => {
 		} as SessionSandboxAllocationV1,
 		claim: {
 			itemId: "reconcile-item",
-			leaseOwner: "worker",
+			leaseOwner: proofId.length === 256 ? "w".repeat(4096) : "worker",
 			deliveryFence: 1,
 		} as Parameters<typeof requestWorkspaceCheckpointControlV1>[0]["claim"],
 		intentId: randomUUID(),
@@ -65,7 +68,7 @@ it("round-trips an opaque proof across freeze, save, and resume", async () => {
 			expect(grant).toBeTruthy();
 			if (action.action !== "freeze" && action.action !== "read_restore")
 				expect(action.proofId).toBe(proofId);
-			return Response.json({
+			const result = {
 				...action,
 				result:
 					action.action === "freeze"
@@ -73,7 +76,15 @@ it("round-trips an opaque proof across freeze, save, and resume", async () => {
 						: action.action === "save"
 							? { outcome: "accepted" }
 							: { outcome: "resumed", proofId },
-			});
+			};
+			if (action.action === "freeze")
+				expect(
+					WorkspaceCheckpointHostResponseV1Schema.safeParse({
+						...result,
+						result: { proofId: "x".repeat(257) },
+					}).success,
+				).toBe(false);
+			return Response.json(result);
 		}) satisfies typeof fetch,
 	};
 	await expect(

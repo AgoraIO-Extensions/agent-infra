@@ -59,7 +59,7 @@ import {
 } from "./workload-reconciliation.js";
 import {
 	approvedWorkspaceCheckpointProfile,
-	readWorkspaceCheckpointDeploymentProfile,
+	readWorkspaceCheckpointDeploymentApproval,
 } from "./workspace-checkpoint-profile.js";
 
 type Json = Parameters<Transaction["json"]>[0];
@@ -369,10 +369,12 @@ export async function readCurrentSessionSandboxReserveProfileV1(
 			projection.standardTemplateBinding.imageDigest !== approved.imageDigest
 		)
 			return null;
-		const checkpoint = approvedWorkspaceCheckpointProfile(
+		const checkpointApproval =
 			approved.templateId === "pi"
-				? await readWorkspaceCheckpointDeploymentProfile(tx)
-				: undefined,
+				? await readWorkspaceCheckpointDeploymentApproval(tx)
+				: undefined;
+		const checkpoint = approvedWorkspaceCheckpointProfile(
+			checkpointApproval?.profile ?? undefined,
 			deployment,
 			projection.standardTemplateBinding,
 		);
@@ -417,6 +419,9 @@ export async function readCurrentSessionSandboxReserveProfileV1(
 			storageConfigurationVersion: approved.storageConfigurationVersion,
 			digest: sessionSandboxReserveDigestV1({
 				...mount,
+				...(checkpoint && {
+					workspaceCheckpointApprovalRevision: checkpointApproval?.revision,
+				}),
 				policy,
 				approved,
 				deploymentDigest,

@@ -123,6 +123,12 @@ export async function requestWorkspaceCheckpointControlV1(input: {
 		return undefined;
 	}
 	const reader = response.body.getReader();
+	// The reply echoes the request and adds one bounded result, including the
+	// Pod UID again in restore evidence.
+	const responseLimit =
+		Buffer.byteLength(JSON.stringify(request)) +
+		Buffer.byteLength(JSON.stringify(podUid)) +
+		512;
 	const chunks: Uint8Array[] = [];
 	let length = 0;
 	try {
@@ -130,7 +136,7 @@ export async function requestWorkspaceCheckpointControlV1(input: {
 			const { value, done } = await reader.read();
 			if (done) break;
 			length += value.byteLength;
-			if (length > 4096) return undefined;
+			if (length > responseLimit) return undefined;
 			chunks.push(value);
 		}
 		const { result, ...binding } =

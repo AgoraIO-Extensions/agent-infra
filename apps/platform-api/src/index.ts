@@ -1,5 +1,5 @@
 import { pathToFileURL } from "node:url";
-import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
+import type { WorkspaceCheckpointDeploymentApprovalV1 } from "@agent-infra/contracts/files";
 import {
 	type ObservabilityOptions,
 	startObservability,
@@ -92,7 +92,7 @@ interface PlatformApiDeploymentModule {
 	createPlatformApiAssemblyInput():
 		| PlatformApiAssemblyInput
 		| Promise<PlatformApiAssemblyInput>;
-	readonly workspaceCheckpointDeploymentProfile?: WorkspaceCheckpointPodProfileV1 | null;
+	readonly workspaceCheckpointDeploymentApproval?: WorkspaceCheckpointDeploymentApprovalV1;
 	browserAuth?: BrowserAuthHandler;
 	standardTemplateReleaseApp?:
 		| StandardTemplateReleaseApp
@@ -293,14 +293,14 @@ export async function loadPlatformApiAssembly(
 			throw diagnostic ? withDeploymentDiagnosticV1(error, diagnostic) : error;
 		}
 		assembly = assemblePlatformApi(input);
-		const profile = deployment.workspaceCheckpointDeploymentProfile;
-		if (profile !== undefined) {
+		const approval = deployment.workspaceCheckpointDeploymentApproval;
+		if (approval !== undefined) {
 			const checkpoints = new PostgresWorkspaceCheckpointStoreV1(
 				input.databaseUrl,
 			);
 			try {
 				try {
-					await checkpoints.publishDeploymentProfile(profile);
+					await checkpoints.publishDeploymentProfile(approval);
 				} finally {
 					await checkpoints.close();
 				}

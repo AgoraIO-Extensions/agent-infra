@@ -561,6 +561,8 @@ V1 请求包含 `schemaVersion`、`requestId`、`action`、`agentId`、`sessionI
 响应回传请求标识、动作、原会话及 Pod 绑定和对应动作结果。动作或输入不匹配时拒绝，失败仅返回固定代码。
 请求与回执见 [RuntimeHost OpenAPI](../../packages/contracts/artifacts/openapi/runtime-host.v6.openapi.json)
 的检查点控制操作。保存回复 `accepted` 表示请求已受理，保存确认由 Store 提供。
+冻结、保存和恢复共用同一个不透明 `proofId`，长度为 1 至 256 个 ASCII 字符，字符集为
+字母、数字和 `._~:-`。Worker 原样保留该值，按同一租约与意图匹配。
 
 | 动作 | 输入与结果 |
 | --- | --- |

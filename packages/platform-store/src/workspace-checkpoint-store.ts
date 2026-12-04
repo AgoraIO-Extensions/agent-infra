@@ -3,8 +3,9 @@ import { isDeepStrictEqual } from "node:util";
 import {
 	canonicalWorkspaceCheckpointChainV1,
 	type WorkspaceCheckpointControlActionV1,
-	type WorkspaceCheckpointPodProfileV1,
-	WorkspaceCheckpointPodProfileV1Schema,
+	type WorkspaceCheckpointDeploymentApprovalV1,
+	WorkspaceCheckpointDeploymentApprovalV1Schema,
+	WorkspaceCheckpointProofIdV1Schema,
 	type WorkspaceCheckpointRestoreAdmissionV1,
 	workspaceCheckpointLimitBytesV1,
 } from "@agent-infra/contracts/files";
@@ -644,20 +645,27 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 	}
 
 	async publishDeploymentProfile(
-		profile: WorkspaceCheckpointPodProfileV1 | null,
+		approval: WorkspaceCheckpointDeploymentApprovalV1,
 	) {
-		const value =
-			profile === null
-				? null
-				: this.#client.json(
-						WorkspaceCheckpointPodProfileV1Schema.parse(profile),
-					);
-		await this.#client`
-			insert into platform.workspace_checkpoint_deployment_profiles(template_id, profile)
-			values ('pi', ${value})
-			on conflict (template_id) do update set profile = excluded.profile
-			where workspace_checkpoint_deployment_profiles.profile is distinct from excluded.profile
-		`;
+		const { revision, profile } =
+			WorkspaceCheckpointDeploymentApprovalV1Schema.parse(approval);
+		await this.#client.begin(async (tx) => {
+			const value = profile === null ? null : tx.json(profile);
+			const changed = await tx`
+				insert into platform.workspace_checkpoint_deployment_profiles(template_id, revision, profile)
+				values ('pi', ${revision}, ${value})
+				on conflict (template_id) do update set revision = excluded.revision, profile = excluded.profile
+				where workspace_checkpoint_deployment_profiles.revision < excluded.revision
+				returning revision
+			`;
+			if (changed.length) return;
+			const [current] = await tx<{ conflicts: boolean }[]>`
+				select revision=${revision} and profile is distinct from ${value}::jsonb as conflicts
+				from platform.workspace_checkpoint_deployment_profiles where template_id='pi'
+			`;
+			if (current?.conflicts)
+				throw new Error("Workspace checkpoint approval revision conflicts");
+		});
 	}
 
 	async readControlLease(claim: SessionSandboxReconciliationClaimV1) {
@@ -855,6 +863,8 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 		result: { action: "freeze" | "resume"; proofId: string };
 	}) {
 		const { claim, intentId, podUid, result } = input;
+		if (!WorkspaceCheckpointProofIdV1Schema.safeParse(result.proofId).success)
+			return false;
 		const request = controlLease(claim);
 		return this.#client.begin(async (transaction) => {
 			const context = await lockControl(transaction, request);

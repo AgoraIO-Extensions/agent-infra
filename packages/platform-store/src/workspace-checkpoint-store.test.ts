@@ -140,7 +140,15 @@ it.each(["resume", "expire", "saved", "revoked", "lost"] as const)(
 			deliveryFence: 2,
 		};
 		await expect(admit(current)).resolves.toEqual({ outcome: "verify" });
-		const proofId = "_proof";
+		const proofId = disposition === "saved" ? "_".repeat(256) : "_proof";
+		await expect(
+			store.recordLifecycleControlResult({
+				claim: successor,
+				intentId: plan.intentId,
+				podUid,
+				result: { action: "freeze", proofId: "_".repeat(257) },
+			}),
+		).resolves.toBe(false);
 		await expect(
 			store.recordLifecycleControlResult({
 				claim: successor,

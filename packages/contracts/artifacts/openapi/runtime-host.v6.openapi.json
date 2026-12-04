@@ -1903,7 +1903,9 @@
                         "type": "string"
                       },
                       "proofId": {
+                        "maxLength": 256,
                         "minLength": 1,
+                        "pattern": "^[A-Za-z0-9._~:-]+$",
                         "type": "string"
                       },
                       "requestId": {
@@ -2003,7 +2005,9 @@
                         "type": "string"
                       },
                       "proofId": {
+                        "maxLength": 256,
                         "minLength": 1,
+                        "pattern": "^[A-Za-z0-9._~:-]+$",
                         "type": "string"
                       },
                       "requestId": {
@@ -2255,7 +2259,9 @@
                           "additionalProperties": false,
                           "properties": {
                             "proofId": {
+                              "maxLength": 256,
                               "minLength": 1,
+                              "pattern": "^[A-Za-z0-9._~:-]+$",
                               "type": "string"
                             }
                           },
@@ -2344,7 +2350,9 @@
                           "type": "string"
                         },
                         "proofId": {
+                          "maxLength": 256,
                           "minLength": 1,
+                          "pattern": "^[A-Za-z0-9._~:-]+$",
                           "type": "string"
                         },
                         "requestId": {
@@ -2452,7 +2460,9 @@
                           "type": "string"
                         },
                         "proofId": {
+                          "maxLength": 256,
                           "minLength": 1,
+                          "pattern": "^[A-Za-z0-9._~:-]+$",
                           "type": "string"
                         },
                         "requestId": {
@@ -2472,7 +2482,9 @@
                               "type": "string"
                             },
                             "proofId": {
+                              "maxLength": 256,
                               "minLength": 1,
+                              "pattern": "^[A-Za-z0-9._~:-]+$",
                               "type": "string"
                             }
                           },

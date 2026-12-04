@@ -130,6 +130,7 @@ function authority(
 let database: PostgresTestDatabase;
 let sql: ReturnType<typeof postgres>;
 const stores: { close(): Promise<void> }[] = [];
+let checkpointApprovalRevision = 0;
 function reserves(configuration = config) {
 	const store = new PostgresSessionSandboxReserveStoreV1({
 		databaseUrl: database.databaseUrl,
@@ -481,7 +482,11 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 		};
 		const configuration = {
 			...config,
-			totalBudget: cost,
+			totalBudget: {
+				cpuMillis: cost.cpuMillis * 2,
+				memoryBytes: cost.memoryBytes * 2,
+				storageBytes: cost.storageBytes * 2,
+			},
 			resourceCosts: [{ resourceConfigurationHash: hash, resources: cost }],
 			profiles: config.profiles.map((item) => ({
 				...item,
@@ -502,7 +507,10 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			volumeBytes: 16 * 1024 ** 3,
 			ephemeralStorageBytes: cost.storageBytes,
 		};
-		await checkpoints.publishDeploymentProfile(profile);
+		await checkpoints.publishDeploymentProfile({
+			revision: ++checkpointApprovalRevision,
+			profile,
+		});
 		const client = {
 			...cluster.client,
 			namespace: policy.namespace,
@@ -615,9 +623,31 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					checkpoint_state: { profile },
 				},
 			]);
+			await worker.reconcile();
+			await worker.reconcile();
+			const [stale] =
+				await sql`select session_id from platform.session_sandbox_reserves where status='ready'`;
+			if (!stale) throw new Error("Expected a second ready reserve");
+			await checkpoints.publishDeploymentProfile({
+				revision: ++checkpointApprovalRevision,
+				profile,
+			});
+			const replacement = await create(
+				execution(configuration),
+				"user-b",
+				"web",
+				"approval-changed",
+			);
+			expect(replacement.outcome).toBe("accepted");
+			expect(replacement).not.toMatchObject({
+				result: { conversationId: stale.session_id },
+			});
 		} finally {
 			await worker.stop();
-			await checkpoints.publishDeploymentProfile(null);
+			await checkpoints.publishDeploymentProfile({
+				revision: ++checkpointApprovalRevision,
+				profile: null,
+			});
 		}
 	});
 
@@ -637,7 +667,10 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				database.databaseUrl,
 			);
 			stores.push(checkpoints);
-			await checkpoints.publishDeploymentProfile(profile);
+			await checkpoints.publishDeploymentProfile({
+				revision: ++checkpointApprovalRevision,
+				profile,
+			});
 			try {
 				const created = await create(execution(null));
 				if (created.outcome !== "accepted")
@@ -918,7 +951,10 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					expect(state).toEqual({ since: null, discarded: true });
 				}
 			} finally {
-				await checkpoints.publishDeploymentProfile(null);
+				await checkpoints.publishDeploymentProfile({
+					revision: ++checkpointApprovalRevision,
+					profile: null,
+				});
 			}
 		},
 	);

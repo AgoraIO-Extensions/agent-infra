@@ -1,5 +1,5 @@
 {
-  "id": "90817901-2bd9-46d1-9a45-dc044b5d1cb5",
+  "id": "83366b5b-968f-40c2-a034-04908f8aeacf",
   "prevId": "907fa2f4-fcac-4e63-96b0-f7861640ebaf",
   "version": "7",
   "dialect": "postgresql",
@@ -11182,6 +11182,12 @@
           "primaryKey": true,
           "notNull": true
         },
+        "revision": {
+          "name": "revision",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
         "profile": {
           "name": "profile",
           "type": "jsonb",
@@ -11198,6 +11204,10 @@
         "workspace_checkpoint_deployment_profile_pi": {
           "name": "workspace_checkpoint_deployment_profile_pi",
           "value": "\"platform\".\"workspace_checkpoint_deployment_profiles\".\"template_id\" = 'pi'"
+        },
+        "workspace_checkpoint_deployment_revision_safe": {
+          "name": "workspace_checkpoint_deployment_revision_safe",
+          "value": "\"platform\".\"workspace_checkpoint_deployment_profiles\".\"revision\" between 1 and 9007199254740991"
         }
       },
       "isRLSEnabled": false

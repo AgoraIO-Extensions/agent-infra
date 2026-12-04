@@ -8190,11 +8190,11 @@ function normalizeWorkspaceCheckpointAdmission(document) {
 	const paths = [
 		[
 			"/internal/v1/runtime/workspace-checkpoints/admissions",
-			"71c22d4b06249245db4d2e1b788ccb13e92c1e3ef5bf3e7997ac57d019420aa2",
+			"22a6395541c2584fe8e10d8d2c0d0210d91823beec056fa66465d84b80c00222",
 		],
 		[
 			"/internal/runtime/v1/workspace-checkpoints/control",
-			"3aea01036db052237df5ed561b9a6b8acecd5bda145d5e8e34e403a3ee6f28cb",
+			"3425e885735e7f7997f38032c9f755d3bc431b2c0c6f3ec4add8689edcc3bc87",
 		],
 	];
 	const binding = paths.find(([path]) => document.paths?.[path] !== undefined);

@@ -1,6 +1,6 @@
 import {
+	WorkspaceCheckpointDeploymentApprovalV1Schema,
 	type WorkspaceCheckpointPodProfileV1,
-	WorkspaceCheckpointPodProfileV1Schema,
 } from "@agent-infra/contracts/files";
 import {
 	type RuntimeModelProjectionV4,
@@ -36,15 +36,15 @@ export function approvedWorkspaceCheckpointProfile(
 		: undefined;
 }
 
-export async function readWorkspaceCheckpointDeploymentProfile(
+export async function readWorkspaceCheckpointDeploymentApproval(
 	tx: Transaction,
 ) {
-	const [row] = await tx<{ profile: unknown }[]>`
-		select profile from platform.workspace_checkpoint_deployment_profiles where template_id='pi' for share
+	const [row] = await tx<{ profile: unknown; revision: number }[]>`
+		select profile, revision::float8 as revision from platform.workspace_checkpoint_deployment_profiles where template_id='pi' for share
 	`;
-	return row?.profile == null
-		? undefined
-		: WorkspaceCheckpointPodProfileV1Schema.parse(row.profile);
+	return row
+		? WorkspaceCheckpointDeploymentApprovalV1Schema.parse(row)
+		: undefined;
 }
 
 /** The caller is admitting a new allocation in the Conversation transaction. */
@@ -52,7 +52,8 @@ export async function readApprovedWorkspaceCheckpointProfile(
 	tx: Transaction,
 	agentId: string,
 ) {
-	const profile = await readWorkspaceCheckpointDeploymentProfile(tx);
+	const profile = (await readWorkspaceCheckpointDeploymentApproval(tx))
+		?.profile;
 	if (!profile) return undefined;
 	const agent = await lockAgentConfiguration(tx, agentId);
 	if (
