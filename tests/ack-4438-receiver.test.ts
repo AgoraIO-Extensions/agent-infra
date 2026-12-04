@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, rmdirSync, symlinkSync, unlinkSync } from "node:fs";
 import { request } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { createReceiver } from "../deploy/ack/external-service-acceptance/receiver.ts";
 
 test("original v1 endpoints bind side, host, service credential and approved subject", async (t) => {
@@ -203,4 +208,28 @@ test("receiver configuration rejects a material file for the wrong side and toke
 			}),
 		/RECEIVER_MATERIAL_INVALID/,
 	);
+});
+
+test("the receiver entry point executes when mounted as a projected ConfigMap symlink", (t) => {
+	const path = mkdtempSync(join(tmpdir(), "ack-4438-receiver-"));
+	const mounted = join(path, "receiver.ts");
+	symlinkSync(
+		fileURLToPath(
+			new URL(
+				"../deploy/ack/external-service-acceptance/receiver.ts",
+				import.meta.url,
+			),
+		),
+		mounted,
+	);
+	t.after(() => {
+		unlinkSync(mounted);
+		rmdirSync(path);
+	});
+
+	const result = spawnSync(process.execPath, [mounted, "wrong-side"], {
+		encoding: "utf8",
+	});
+	assert.equal(result.status, 1);
+	assert.equal(result.stderr.trim(), "RECEIVER_STARTUP_FAILED");
 });

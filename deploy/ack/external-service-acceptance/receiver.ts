@@ -1,7 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
-import { pathToFileURL } from "node:url";
 
 export const sides = ["a", "b"] as const;
 export type Side = (typeof sides)[number];
@@ -198,10 +197,7 @@ export function createReceiver(
 	);
 }
 
-if (
-	process.argv[1] &&
-	import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (import.meta.main) {
 	try {
 		const side = process.argv[2];
 		if (side !== "a" && side !== "b") throw new Error("RECEIVER_SIDE_INVALID");
