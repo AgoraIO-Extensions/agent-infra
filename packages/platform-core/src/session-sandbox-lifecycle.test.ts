@@ -126,6 +126,63 @@ function fixture() {
 }
 
 describe("original source stop proof", () => {
+	it("binds a Pi stop receipt to the original checkpoint deletion evidence", () => {
+		const input = fixture();
+		const source = input.lifecycle.source;
+		if (!source.policy || !source.observation || !input.observation.sourceStop)
+			throw new Error("Expected fixture stop evidence");
+		const checkpoint = {
+			outcome: "saved" as const,
+			sequence: 4,
+			podUid: "uid-Pod",
+			intentId: "original-freeze",
+			operationId: "original-save",
+		};
+		const lifecycle = {
+			...input.lifecycle,
+			checkpointDeletion: checkpoint,
+			source: {
+				...source,
+				policy: {
+					...source.policy,
+					workspaceCheckpoint: {
+						namespace: source.policy.namespace,
+						templateImage: "fixture",
+						initImage: "fixture",
+						volumeBytes: 1,
+						ephemeralStorageBytes: 2,
+					},
+				},
+				observation: {
+					...source.observation,
+					resources: source.observation.resources.filter(
+						({ kind }) => kind !== "PersistentVolumeClaim",
+					),
+					workspaceCheckpointRestore: {
+						schemaVersion: 1 as const,
+						podUid: "uid-Pod",
+						sequence: 0 as const,
+					},
+				},
+			},
+		};
+		const receipt = { ...input.observation.sourceStop, retainedPVC: null };
+		const check = (proof?: typeof checkpoint) =>
+			decideSessionSandboxDrainObservationV1({
+				...input,
+				lifecycle,
+				observation: {
+					status: "stopped",
+					resources: [],
+					sourceStop: { ...receipt, checkpoint: proof },
+				},
+			}).finished;
+		expect(check()).toBe(false);
+		expect(check({ ...checkpoint, sequence: 3 })).toBe(false);
+		expect(check({ ...checkpoint, operationId: "other-save" })).toBe(false);
+		expect(check(checkpoint)).toBe(true);
+	});
+
 	it("requires an explicit never-prepared witness and consumes it before any authorized creation", () => {
 		const input = fixture();
 		const lifecycle: SessionSandboxLifecycleV1 = {

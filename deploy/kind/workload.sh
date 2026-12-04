@@ -48,6 +48,11 @@ docker build --target runner --build-arg "SOURCE_COMMIT=$WORKLOAD_SOURCE_COMMIT"
   --tag "$WORKLOAD_KIND_REPOSITORY:host" "$state_dir/source"
 docker push "$WORKLOAD_KIND_REPOSITORY:host"
 WORKLOAD_KIND_HOST_IMAGE=$(docker inspect "$WORKLOAD_KIND_REPOSITORY:host" --format '{{index .RepoDigests 0}}' | awk -F@ '{print $2}')
+export WORKLOAD_KIND_CHECKPOINT_INIT_IMAGE
+docker build --target runner --file "$state_dir/source/apps/platform-worker/Dockerfile" \
+  --tag "$WORKLOAD_KIND_REPOSITORY:checkpoint-init" "$state_dir/source"
+docker push "$WORKLOAD_KIND_REPOSITORY:checkpoint-init"
+WORKLOAD_KIND_CHECKPOINT_INIT_IMAGE=$(docker inspect "$WORKLOAD_KIND_REPOSITORY:checkpoint-init" --format '{{index .RepoDigests 0}}')
 curl --fail --silent --show-error --max-time 30 \
   -H 'Accept: application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json' \
   "http://127.0.0.1:$registry_port/v2/workload/manifests/$WORKLOAD_KIND_HOST_IMAGE" \
@@ -87,6 +92,7 @@ for node in $("$kind_bin" get nodes --name "$cluster_name"); do
   docker exec "$node" crictl pull "$WORKLOAD_KIND_REPOSITORY@$WORKLOAD_KIND_IMAGE_A"
   docker exec "$node" crictl pull "$WORKLOAD_KIND_REPOSITORY@$WORKLOAD_KIND_IMAGE_B"
   docker exec "$node" crictl pull "$WORKLOAD_KIND_REPOSITORY@$WORKLOAD_KIND_HOST_IMAGE"
+  docker exec "$node" crictl pull "$WORKLOAD_KIND_CHECKPOINT_INIT_IMAGE"
 done
 curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
   https://raw.githubusercontent.com/projectcalico/calico/3302e8bfd48e6375013d1d79ccb2c693306400a9/manifests/calico.yaml \

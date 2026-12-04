@@ -93,6 +93,7 @@ const {
 	applicationCredentialDelivery,
 	applicationCredentialMaterialDelivery,
 	apiInput: apiInputFromModule,
+	workspaceCheckpointProfile,
 	customAgentGateway,
 	modelSelection,
 	modelDirectory,
@@ -155,7 +156,6 @@ const sessionReserveDeployment =
 		apiInput?.sessionSandboxReserves,
 		process.env.PLATFORM_API_SESSION_RESERVES_FILE,
 	);
-
 /** Private deployment readback; never registered as an HTTP route. */
 export function readPlatformSessionReserveDeploymentV1() {
 	return structuredClone(sessionReserveDeployment);
@@ -589,6 +589,7 @@ export function createPlatformApiAssemblyInput() {
 	});
 	const productionInput: ProductionPlatformApiInputV1 = {
 		...configuredApiInput,
+		workspaceCheckpointProfile,
 		committedModelBinding:
 			manualStandardTemplateRelease?.readCommittedModelBinding ??
 			(async (agentId, source) => {

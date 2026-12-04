@@ -322,6 +322,8 @@ configuration:
   enabled: false
   api: {}
   worker: {}
+# Optional non-secret Pi profile projected to both configuration modules.
+workspaceCheckpointProfile: null
 # Chart-owned directory source ConfigMap: file name -> plain text.
 directorySource:
   files: {}

@@ -1,3 +1,4 @@
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import type { SessionSandboxReserveConfigurationV1 } from "@agent-infra/platform-core";
 import {
 	createWecomAuthorizationV1,
@@ -26,6 +27,7 @@ export interface WecomApiDeploymentV1 {
 	/** Current target receipts mounted by the deployment, shared with the Worker. */
 	readonly activeResultEvidenceFile?: string;
 	readonly maximumWaitingTasksPerAgent?: number;
+	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 	readonly identity: WecomIdentityPortV1;
 	readonly connectionAuthorization?: WecomConnectionAuthorizationPortV1;
@@ -96,6 +98,7 @@ export function assembleWecomApiV1(
 		deployment.sessionSandboxReserves,
 		deployment.maximumWaitingTasksPerAgent,
 		deployment.confirmSavedPersonalRelayKey,
+		deployment.workspaceCheckpointProfile,
 	);
 	const { store, authorization } = receipts;
 	// #3375：与 Web 读取同一 Runtime 展示投影中的补充指令能力。
@@ -144,9 +147,11 @@ export function assembleWecomReceiptApiV1(
 	sessionSandboxReserves?: SessionSandboxReserveConfigurationV1,
 	maximumWaitingTasksPerAgent?: number,
 	confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1,
+	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
 ) {
 	const store = new PostgresWecomChannelV1({
 		sessionSandboxReserves,
+		workspaceCheckpointProfile,
 		databaseUrl,
 		userDirectory,
 		identity,

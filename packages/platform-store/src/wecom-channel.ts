@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import {
 	executionProgressPhaseV1,
 	executionToolDisplayNameV1,
@@ -344,6 +345,9 @@ export class PostgresWecomChannelV1
 	readonly #relayDirectory: ExternalServiceStore;
 	readonly #sql: ReturnType<typeof postgres>;
 	readonly #databaseUrl: string;
+	readonly #workspaceCheckpointProfile:
+		| WorkspaceCheckpointPodProfileV1
+		| undefined;
 	readonly #sessionSandboxReserves:
 		| SessionSandboxReserveConfigurationV1
 		| undefined;
@@ -359,6 +363,7 @@ export class PostgresWecomChannelV1
 		| undefined;
 	readonly #observe: (status: WecomDeliveryStatusV1) => void;
 	constructor(options: {
+		readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 		readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 		readonly databaseUrl: string;
 		readonly userDirectory?: TaskUserDirectoryV1;
@@ -371,6 +376,7 @@ export class PostgresWecomChannelV1
 	}) {
 		if (!options.identity) throw new Error("WeCom identity is required");
 		this.#sessionSandboxReserves = options.sessionSandboxReserves;
+		this.#workspaceCheckpointProfile = options.workspaceCheckpointProfile;
 		this.#connectionHolderId = options.connectionHolderId ?? null;
 		this.#userDirectory = options.userDirectory;
 		this.#identity = options.identity;
@@ -780,6 +786,7 @@ export class PostgresWecomChannelV1
 							relayDirectory: this.#relayDirectory,
 							confirmSavedPersonalRelayKey: this.#confirmSavedPersonalRelayKey,
 							sessionSandboxReserves: this.#sessionSandboxReserves,
+							workspaceCheckpointProfile: this.#workspaceCheckpointProfile,
 							userDirectory: this.#userDirectory,
 							signal,
 						}),

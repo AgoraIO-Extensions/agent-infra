@@ -46,6 +46,16 @@ export interface SessionSandboxStopReceiptV1 {
 	}[];
 	/** 来源从未记录 PVC（准备中断、只建出了部分资源）时为 null（#2918）。 */
 	readonly retainedPVC: SessionSandboxResourceIdentityV1 | null;
+	readonly checkpoint?: SessionSandboxCheckpointDeletionV1;
+}
+
+export interface SessionSandboxCheckpointDeletionV1 {
+	readonly podUid: string | null;
+	readonly outcome: "saved" | "over_limit" | "pod_lost";
+	readonly sequence: number;
+	readonly operationId?: string;
+	readonly intentId?: string;
+	readonly expiredAt?: string;
 }
 
 /** Carried by the original durable resource outbox, never a business grant. */
@@ -70,6 +80,7 @@ export interface SessionSandboxLifecycleV1 {
 	readonly resumeRequested?: boolean;
 	/** Per-resource cleanup intent/progress survives a lost response or restart. */
 	readonly deletionProgress?: readonly SessionSandboxDeletionProgressV1[];
+	readonly checkpointDeletion?: SessionSandboxCheckpointDeletionV1;
 	/** Set atomically before any replacement mutation can be authorized. */
 	readonly preparation?: {
 		readonly generation: number;
@@ -134,7 +145,12 @@ export function planSessionSandboxManagementTransitionV1(input: {
 	const settled = neverPrepared && plan.state.desiredState === "stopped";
 
 	return {
-		resourceFence: current.resourceFence + 1,
+		resourceFence:
+			current.resourceFence +
+			(source.policy?.workspaceCheckpoint &&
+			current.resourceFence === source.resourceFence
+				? 0
+				: 1),
 		status: settled
 			? "stopped"
 			: input.status === "unknown"
@@ -156,6 +172,9 @@ export function planSessionSandboxManagementTransitionV1(input: {
 			...(neverPrepared ? { sourceState: "never-prepared" as const } : {}),
 			stopReceipt: retained ? previous.stopReceipt : null,
 			...(retained ? { deletionProgress: previous.deletionProgress } : {}),
+			...(retained && previous.checkpointDeletion
+				? { checkpointDeletion: previous.checkpointDeletion }
+				: {}),
 		} satisfies SessionSandboxLifecycleV1,
 	};
 }
@@ -276,6 +295,28 @@ export function decideSessionSandboxDrainObservationV1(input: {
 	)
 		return unknown();
 	const prior = source.observation.resources;
+	const deletion = lifecycle.checkpointDeletion;
+	const checkpoint = receipt.checkpoint;
+	if (
+		source.policy.workspaceCheckpoint &&
+		(!deletion ||
+			!checkpoint ||
+			deletion.podUid !==
+				(prior.find((resource) => resource.kind === "Pod")?.uid ?? null) ||
+			!Number.isSafeInteger(deletion.sequence) ||
+			deletion.sequence < 0 ||
+			!["saved", "over_limit", "pod_lost"].includes(deletion.outcome) ||
+			(deletion.outcome !== "pod_lost" &&
+				(!deletion.intentId || !deletion.operationId)) ||
+			(deletion.outcome === "over_limit" && !deletion.expiredAt) ||
+			checkpoint.podUid !== deletion.podUid ||
+			checkpoint.outcome !== deletion.outcome ||
+			checkpoint.sequence !== deletion.sequence ||
+			checkpoint.intentId !== deletion.intentId ||
+			checkpoint.operationId !== deletion.operationId ||
+			checkpoint.expiredAt !== deletion.expiredAt)
+	)
+		return unknown();
 	const sameIdentity = (
 		old: SessionSandboxResourceIdentityV1,
 		current: SessionSandboxResourceIdentityV1 | undefined,
@@ -292,9 +333,18 @@ export function decideSessionSandboxDrainObservationV1(input: {
 	// 资源；停止证明只需证明保留的仍是来源记录的同一 PVC。
 	if (source.observation.status === "stopped") {
 		const [stoppedPVC] = prior;
+		const validRetained = source.policy.workspaceCheckpoint
+			? prior.length === 0 &&
+				receipt.retainedPVC === null &&
+				observation.resources.length === 0
+			: prior.length === 1 &&
+				stoppedPVC?.kind === "PersistentVolumeClaim" &&
+				!!receipt.retainedPVC &&
+				sameIdentity(stoppedPVC, receipt.retainedPVC) &&
+				observation.resources.length === 1 &&
+				sameIdentity(receipt.retainedPVC, observation.resources[0]);
 		if (
-			prior.length !== 1 ||
-			stoppedPVC?.kind !== "PersistentVolumeClaim" ||
+			!validRetained ||
 			!isSessionSandboxObservationValidV1(
 				{
 					sandbox: source.sandbox,
@@ -303,11 +353,7 @@ export function decideSessionSandboxDrainObservationV1(input: {
 				},
 				source.observation,
 			) ||
-			receipt.removed.length !== 0 ||
-			!receipt.retainedPVC ||
-			!sameIdentity(stoppedPVC, receipt.retainedPVC) ||
-			observation.resources.length !== 1 ||
-			!sameIdentity(receipt.retainedPVC, observation.resources[0])
+			receipt.removed.length !== 0
 		)
 			return unknown();
 		return {
@@ -352,7 +398,7 @@ export function decideSessionSandboxDrainObservationV1(input: {
 		)
 			return unknown();
 	} else if (
-		!partial ||
+		(!partial && !source.policy.workspaceCheckpoint) ||
 		receipt.retainedPVC !== null ||
 		observation.resources.length !== 0
 	)
@@ -479,7 +525,8 @@ export function planSessionSandboxUpgradeTransitionV1(input: {
 	)
 		return null;
 	return {
-		resourceFence: current.resourceFence + 1,
+		resourceFence:
+			current.resourceFence + (current.policy.workspaceCheckpoint ? 0 : 1),
 		status: "unavailable" as const,
 		desiredState: "stopped" as const,
 		lifecycle: {
@@ -549,7 +596,8 @@ export function planSessionSandboxIdleReclaimTransitionV1(input: {
 	)
 		return null;
 	return {
-		resourceFence: current.resourceFence + 1,
+		resourceFence:
+			current.resourceFence + (current.policy.workspaceCheckpoint ? 0 : 1),
 		status: "unavailable" as const,
 		desiredState: "stopped" as const,
 		lifecycle: {
@@ -612,7 +660,8 @@ export function planSessionSandboxLostPodRecoveryTransitionV1(input: {
 	)
 		return null;
 	return {
-		resourceFence: current.resourceFence + 1,
+		resourceFence:
+			current.resourceFence + (current.policy.workspaceCheckpoint ? 0 : 1),
 		status: "unavailable" as const,
 		desiredState: "stopped" as const,
 		lifecycle: {

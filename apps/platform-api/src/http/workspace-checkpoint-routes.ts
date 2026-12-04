@@ -1,13 +1,25 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import {
+	createHash,
+	type KeyObject,
+	timingSafeEqual,
+	verify,
+} from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import {
+	WorkspaceCheckpointControlAdmissionV1Schema,
+	WorkspaceCheckpointControlGrantClaimsV1Schema,
 	WorkspaceCheckpointOperationIdV1Schema,
 	WorkspaceCheckpointUploadV1Schema,
+	workspaceCheckpointControlAdmissionPathV1,
 } from "@agent-infra/contracts/files";
 import {
 	type ObjectStorageDataV1,
 	ObjectStorageError,
 } from "@agent-infra/object-storage";
-import { sessionSandboxFileExchangeTokenV1 } from "@agent-infra/platform-core";
+import {
+	sessionSandboxFileExchangeTokenV1,
+	sessionSandboxTransportTokenV1,
+} from "@agent-infra/platform-core";
 import type {
 	PostgresWorkspaceCheckpointStoreV1,
 	WorkspaceCheckpointAccessV1,
@@ -33,6 +45,10 @@ export interface WorkspaceCheckpointRoutesV1
 		readonly token: string;
 		readonly agentIds: readonly string[];
 	}[];
+	readonly controlGrant?: {
+		readonly issuer: string;
+		readonly publicKeys: ReadonlyMap<string, KeyObject>;
+	};
 }
 
 export function registerWorkspaceCheckpointRoutesV1(
@@ -148,6 +164,88 @@ export function registerWorkspaceCheckpointRoutesV1(
 			active--;
 		};
 	}
+	app.post(
+		workspaceCheckpointControlAdmissionPathV1,
+		scope(async (context) => {
+			const trust = dependencies.controlGrant;
+			const authorization = context.req.header("Authorization");
+			if (
+				!trust ||
+				!authorization?.startsWith("Bearer ") ||
+				authorization.length > 4096
+			)
+				return fail(context);
+			const { value } = await parseJson(
+				context.req.raw,
+				WorkspaceCheckpointControlAdmissionV1Schema,
+				requestMetadata(context.req.raw).traceId,
+			);
+			const [headerPart, claimsPart, signature] = value.grant.split(".");
+			if (!headerPart || !claimsPart || !signature) return fail(context);
+			let expiresAt: number;
+			try {
+				const header = JSON.parse(
+					Buffer.from(headerPart, "base64url").toString("utf8"),
+				);
+				const key =
+					typeof header.kid === "string"
+						? trust.publicKeys.get(header.kid)
+						: undefined;
+				if (
+					header.alg !== "EdDSA" ||
+					key?.asymmetricKeyType !== "ed25519" ||
+					!verify(
+						null,
+						Buffer.from(`${headerPart}.${claimsPart}`, "ascii"),
+						key,
+						Buffer.from(signature, "base64url"),
+					)
+				)
+					return fail(context);
+				const claims = WorkspaceCheckpointControlGrantClaimsV1Schema.parse(
+					JSON.parse(Buffer.from(claimsPart, "base64url").toString("utf8")),
+				);
+				if (
+					claims.issuer !== trust.issuer ||
+					!isDeepStrictEqual(claims.request, value.request) ||
+					claims.issuedAt > Date.now() + 1_000 ||
+					claims.expiresAt <= Date.now() ||
+					claims.expiresAt <= claims.issuedAt ||
+					claims.expiresAt - claims.issuedAt > 30_000
+				)
+					return fail(context);
+				expiresAt = claims.expiresAt;
+			} catch {
+				return fail(context);
+			}
+			const presented = createHash("sha256")
+				.update(authorization.slice(7))
+				.digest();
+			const admitted = await store.admitLifecycleControl({
+				request: value.request,
+				expiresAt,
+				retryUnstarted: value.retryUnstarted === true,
+				authorize: (scope) =>
+					dependencies.services.some(
+						(service) =>
+							service.agentIds.includes(scope.agentId) &&
+							timingSafeEqual(
+								presented,
+								createHash("sha256")
+									.update(
+										sessionSandboxTransportTokenV1(
+											service.token,
+											scope.namespace,
+											scope.sandboxId,
+										),
+									)
+									.digest(),
+							),
+					),
+			});
+			return admitted ? context.json(admitted) : fail(context);
+		}),
+	);
 	async function transfer<T>(
 		context: Context,
 		signal: AbortSignal,

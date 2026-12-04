@@ -17,8 +17,12 @@ import {
 	fileOpenApiPathsV1,
 	fileSchemasV1,
 	runtimeFileExchangeOpenApiPathsV1,
+	WorkspaceCheckpointHostRequestV1Schema,
+	WorkspaceCheckpointHostResponseV1Schema,
 	workspaceCheckpointFilePathsV1,
 	workspaceCheckpointFileSecurityV1,
+	workspaceCheckpointHostControlPathV1,
+	workspaceCheckpointHostResponseLimitBytesV1,
 } from "./files.ts";
 import {
 	IdempotencyKeyV1Schema,
@@ -961,6 +965,17 @@ function buildArtifacts() {
 		info: { title: "Agent Infra RuntimeHost Contract", version: "6.0.0" },
 		security: [{ RuntimeServiceBearer: [] }],
 		paths: {
+			[workspaceCheckpointHostControlPathV1]: {
+				post: {
+					...postOperation(
+						"controlWorkspaceCheckpoint",
+						WorkspaceCheckpointHostRequestV1Schema,
+						WorkspaceCheckpointHostResponseV1Schema,
+						"application/json",
+					),
+					description: `The decoded HTTP success response body is UTF-8 JSON and is at most ${workspaceCheckpointHostResponseLimitBytesV1} bytes before JSON parsing.`,
+				},
+			},
 			"/internal/runtime/v6/native-capability": {
 				post: postOperation(
 					"invokeNativeCapabilityV6",

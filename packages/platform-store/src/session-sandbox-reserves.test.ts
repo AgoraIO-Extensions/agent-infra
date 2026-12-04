@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
+import { ConversationProjectionV1Schema } from "@agent-infra/contracts/pilot";
 import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import {
 	createFakeModelCatalogAdapterV1,
@@ -9,6 +11,7 @@ import {
 	createConversationExecutionUseCaseV1,
 	createConversationTaskAdmissionUseCaseV1,
 	decodeAgentConfigurationRecordV3,
+	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxReserveConfigurationV1,
 	type SessionSandboxReserveOperationInputV1,
 	sessionSandboxReserveResourceKindsV1,
@@ -23,8 +26,21 @@ import {
 	describe,
 	expect,
 	it,
+	vi,
 } from "vitest";
+import { createPlatformApp } from "../../../apps/platform-api/src/app.js";
+import { loadPlatformApiAssembly } from "../../../apps/platform-api/src/index.js";
+import {
+	fakeKubernetesApi,
+	workloadTestPolicy,
+} from "../../../apps/platform-worker/src/kubernetes.fixture.js";
+import { createSessionSandboxReserveAdapterV1 } from "../../../apps/platform-worker/src/session-reserve-adapter.js";
 import { createPlatformSessionReserveWorkerV1 } from "../../../apps/platform-worker/src/session-reserve-worker.js";
+import {
+	sessionSandboxDeploymentTokenFixture,
+	sessionSandboxRuntimeAuthFixture,
+} from "../../../apps/platform-worker/src/test-support/session-sandbox-v4.js";
+import { workloadResourceConfigurationHashV1 } from "../../../apps/platform-worker/src/workload-runtime.js";
 import { catalogFixture } from "../../model-catalog/src/catalog.fixture.js";
 import { PostgresAgentConfigurationQueryV1 } from "./agent-configuration.query.js";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
@@ -33,8 +49,11 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
+import { requestSessionSandboxResume } from "./session-sandbox.js";
 import {
 	claimSandboxReconciliation,
+	prepareSandboxReconciliation,
+	recordSandboxDeletionProgress,
 	recordSandboxExecutorRetirement,
 	recordSandboxExecutorStartup,
 	recordSandboxObservation,
@@ -44,6 +63,8 @@ import {
 	releaseSessionSandboxComputeBudgetV1,
 	reserveSessionSandboxPreparationBudgetV1,
 } from "./session-sandbox-reserves.js";
+import { persistSessionSandboxUpgradeIntents } from "./session-sandbox-upgrade.js";
+import { PostgresWorkspaceCheckpointStoreV1 } from "./workspace-checkpoint-store.js";
 
 const imageDigest = `sha256:${"a".repeat(64)}`;
 const resourceHash = "b".repeat(64);
@@ -123,11 +144,13 @@ function reserves(configuration = config) {
 }
 function execution(
 	configuration: SessionSandboxReserveConfigurationV1 | null = config,
+	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
 ) {
 	const store = new PostgresConversationExecutionTransactionV1({
 		databaseUrl: database.databaseUrl,
 		userDirectory: directory,
 		sessionSandboxReserves: configuration ?? undefined,
+		workspaceCheckpointProfile,
 	});
 	stores.push(store);
 	return store;
@@ -221,6 +244,8 @@ async function seedReserveAgent(
 	template: "codex" | "claude" | "pi" | "opencode" = "codex",
 	paseoPod = template !== "codex",
 	withBrowser = false,
+	imageRepository?: string,
+	resourceConfigurationHash = resourceHash,
 ) {
 	await sql`truncate platform.agents, platform.conversations, platform.platform_applications, platform.platform_api_credentials, platform.relay_key_subjects cascade`;
 	await sql`truncate platform.outbox_items, platform.idempotency_records, platform.audit_events, platform.session_sandbox_reserves, platform.session_sandbox_budgets, platform.session_sandbox_resource_charges, platform.platform_user_disables`;
@@ -273,6 +298,7 @@ async function seedReserveAgent(
 		standardTemplateBinding: {
 			templateId: template,
 			imageDigest,
+			...(imageRepository && { imageRepository }),
 			driver: template === "opencode" ? "acp" : template,
 			protocol:
 				template !== "codex" ? "anthropic-messages-v1" : "openai-responses-v1",
@@ -389,7 +415,7 @@ async function seedReserveAgent(
 			schemaVersion: 1,
 			imageDigest,
 			resourceProfileRef: "standard",
-			resourceConfigurationHash: resourceHash,
+			resourceConfigurationHash,
 			maximumConcurrentExecutions: 8,
 			conformanceEvidenceHash: "c".repeat(64),
 		},
@@ -416,10 +442,581 @@ async function seedReserveAgent(
 	for (const user of ["user-a", "user-b"])
 		await sql`insert into platform.agent_owners(agent_id,owner_id,created_at) values('agent',${user},now())`;
 	await sql`insert into platform.workload_reconciliations(agent_id,revision,state,next_attempt_at) values('agent',1,${sql.json(state as unknown as postgres.JSONValue)},now())`;
+	return projection;
 }
 beforeEach(() => seedReserveAgent());
 
 describe("real PostgreSQL reserve/Conversation transactions", () => {
+	it("prepares and claims a five-resource Pi reserve from the shared deployment profile", async () => {
+		const repository = "registry.example.test/runtime/pi";
+		const cluster = fakeKubernetesApi();
+		const policy = {
+			...workloadTestPolicy,
+			namespace: config.namespace,
+			imageRepository: repository,
+			piSessionPlacement: {
+				architecture: "amd64",
+				legacyUnplaced: "reject",
+			} as const,
+			runtimeAuth: {
+				...sessionSandboxRuntimeAuthFixture,
+				fileExchangeOrigin: `http://platform-api.${config.namespace}.svc:3000`,
+			},
+			fileExchangeEgress: [
+				{
+					destination: {
+						namespace: config.namespace,
+						podLabels: { component: "platform-api" },
+					},
+					port: 3000,
+				},
+			],
+		};
+		const hash = workloadResourceConfigurationHashV1(policy);
+		const projection = await seedReserveAgent(
+			"pi",
+			true,
+			false,
+			repository,
+			hash,
+		);
+		// Publish the managed target through the existing readiness-triggered registration.
+		await sql`update platform.workload_reconciliations set registered_pod_uid='fixture-agent-pod' where agent_id='agent'`;
+		const cost = {
+			cpuMillis: 1000,
+			memoryBytes: 128 * 1024 ** 2,
+			storageBytes: 20 * 1024 ** 3,
+		};
+		const configuration = {
+			...config,
+			totalBudget: {
+				cpuMillis: cost.cpuMillis * 2,
+				memoryBytes: cost.memoryBytes * 2,
+				storageBytes: cost.storageBytes * 2,
+			},
+			resourceCosts: [{ resourceConfigurationHash: hash, resources: cost }],
+			profiles: config.profiles.map((item) => ({
+				...item,
+				templateId: "pi",
+				resourceConfigurationHash: hash,
+				resources: cost,
+				maximum: 1,
+			})),
+		};
+		const profile = {
+			namespace: policy.namespace,
+			templateImage: `${repository}@${imageDigest}`,
+			initImage: `registry.example.test/worker@${imageDigest}`,
+			volumeBytes: 16 * 1024 ** 3,
+			ephemeralStorageBytes: cost.storageBytes,
+		};
+		const client = {
+			...cluster.client,
+			namespace: policy.namespace,
+			async create<T extends (typeof cluster.writes)[number]>(object: T) {
+				const created = await cluster.client.create(object);
+				if (created.kind !== "Pod") return created;
+				const { name, uid } = created.metadata ?? {};
+				if (!name || !uid) throw new Error("Expected assigned Pod");
+				const pod = cluster.resources.get(`Pod/${name}`);
+				if (!pod) throw new Error("Expected persisted Pod");
+				const podIP = "10.0.0.3";
+				Object.assign(pod, {
+					status: {
+						phase: "Running",
+						podIP,
+						conditions: [{ type: "Ready", status: "True" }],
+						containerStatuses: [
+							{
+								name: "runtime",
+								ready: true,
+								restartCount: 0,
+								image: profile.templateImage,
+								imageID: profile.templateImage,
+							},
+						],
+						initContainerStatuses: [
+							{
+								name: "workspace-checkpoint-restore",
+								ready: true,
+								restartCount: 0,
+								image: profile.initImage,
+								imageID: profile.initImage,
+								state: {
+									terminated: {
+										exitCode: 0,
+										message: JSON.stringify({
+											schemaVersion: 1,
+											podUid: uid,
+											sequence: 0,
+										}),
+									},
+								},
+							},
+						],
+					},
+				});
+				const endpoints = {
+					apiVersion: "v1",
+					kind: "Endpoints",
+					metadata: { name, namespace: policy.namespace },
+					subsets: [
+						{
+							addresses: [
+								{
+									ip: podIP,
+									targetRef: {
+										kind: "Pod",
+										name,
+										uid,
+										namespace: policy.namespace,
+									},
+								},
+							],
+							ports: [{ port: 8080 }],
+						},
+					],
+				};
+				cluster.resources.set(`Endpoints/${name}`, endpoints);
+				return created;
+			},
+		};
+		const adapter = createSessionSandboxReserveAdapterV1({
+			workload: {
+				client,
+				policy,
+				templateModelBindings: [projection.standardTemplateBinding],
+			},
+			serviceToken: sessionSandboxDeploymentTokenFixture,
+			fetch: async () => new Response(null, { status: 200 }),
+		});
+		const worker = createPlatformSessionReserveWorkerV1({
+			databaseUrl: database.databaseUrl,
+			configuration,
+			workspaceCheckpointProfile: profile,
+			adapter,
+		});
+		const createThroughApi = async (
+			key: string,
+			workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
+		) => {
+			const fixture = new URL(
+				"../../../tests/fixtures/platform-api-deployment.mjs",
+				import.meta.url,
+			).href;
+			const module = `
+				import { createPlatformApiAssemblyInput as fixture } from ${JSON.stringify(fixture)};
+				export function createPlatformApiAssemblyInput() {
+					const input = fixture();
+					return {
+						...input,
+						databaseUrl: ${JSON.stringify(database.databaseUrl)},
+						identity: {
+							...input.identity,
+							async resolve() {
+								return { ...await input.identity.resolve(), userId: 'user-a' };
+							},
+							async resolveUser(userId) {
+								return {
+									schemaVersion: 1,
+									userId,
+									accountStatus: 'active',
+									organizationIds: [],
+									authorizationRevision: 'user-1',
+								};
+							},
+						},
+						sessionSandboxReserves: ${JSON.stringify(configuration)},
+						workspaceCheckpointProfile: ${JSON.stringify(workspaceCheckpointProfile)},
+					};
+				}
+			`;
+			const assembly = await loadPlatformApiAssembly(
+				`data:text/javascript,${encodeURIComponent(module)}`,
+			);
+			try {
+				const response = await createPlatformApp(assembly.dependencies).request(
+					"/api/v1/agents/agent/conversations",
+					{
+						method: "POST",
+						headers: {
+							"Idempotency-Key": key,
+							"Content-Type": "application/json",
+						},
+						body: JSON.stringify({ schemaVersion: 1 }),
+					},
+				);
+				expect(response.status).toBe(201);
+				return ConversationProjectionV1Schema.parse(await response.json())
+					.conversationId;
+			} finally {
+				await assembly.close();
+			}
+		};
+		try {
+			const before = await createThroughApi("previous-deployment");
+			await worker.reconcile();
+			expect(await worker.reconcile()).toMatchObject({ unavailable: 0 });
+			const [ready] =
+				await sql`select sandbox_id,session_id,status from platform.session_sandbox_reserves`;
+			expect(ready?.status).toBe("ready");
+			expect(cluster.writes.map(({ kind }) => kind).sort()).toEqual([
+				"NetworkPolicy",
+				"Pod",
+				"Secret",
+				"Service",
+				"ServiceAccount",
+			]);
+			const candidate = await createThroughApi("candidate-deployment", profile);
+			expect(candidate).toBe(ready?.session_id);
+			expect(
+				await sql`select sandbox_id,workspace_storage,checkpoint_state from platform.session_sandbox_allocations where conversation_id=${candidate}`,
+			).toMatchObject([
+				{
+					sandbox_id: ready?.sandbox_id,
+					workspace_storage: "checkpoint",
+					checkpoint_state: { profile },
+				},
+			]);
+			await worker.reconcile();
+			await worker.reconcile();
+			const [stale] =
+				await sql`select session_id from platform.session_sandbox_reserves where status='ready'`;
+			if (!stale) throw new Error("Expected a second ready reserve");
+			const restored = await createThroughApi("restored-deployment");
+			expect(restored).not.toBe(stale.session_id);
+			const after =
+				await sql`select conversation_id, workspace_storage, checkpoint_state
+				from platform.session_sandbox_allocations where conversation_id in (${before}, ${candidate}, ${restored})`;
+			expect(after).toHaveLength(3);
+			expect(after).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						conversation_id: before,
+						workspace_storage: "pvc",
+						checkpoint_state: null,
+					}),
+					expect.objectContaining({
+						conversation_id: candidate,
+						workspace_storage: "checkpoint",
+						checkpoint_state: { profile },
+					}),
+					expect.objectContaining({
+						conversation_id: restored,
+						workspace_storage: "pvc",
+						checkpoint_state: null,
+					}),
+				]),
+			);
+			expect(
+				await sql`select status from platform.session_sandbox_reserves where session_id=${stale.session_id}`,
+			).toEqual([{ status: "ready" }]);
+		} finally {
+			await worker.stop();
+		}
+	});
+
+	it.each([false, true])(
+		"admits a nonempty Pi restore and commits its observation (ready: %s)",
+		async (ready) => {
+			const repository = "registry.example.test/runtime/pi";
+			await seedReserveAgent("pi", true, false, repository);
+			const profile = {
+				namespace: config.namespace,
+				templateImage: `${repository}@${imageDigest}`,
+				initImage: `registry.example.test/worker@${imageDigest}`,
+				volumeBytes: 16 * 1024 ** 3,
+				ephemeralStorageBytes: 20 * 1024 ** 3,
+			};
+			const checkpoints = new PostgresWorkspaceCheckpointStoreV1(
+				database.databaseUrl,
+			);
+			try {
+				const created = await create(execution(null, profile));
+				if (created.outcome !== "accepted")
+					throw new Error("Expected created Session");
+				const id = created.result.conversationId;
+				const [allocation] =
+					await sql`select workspace_storage,checkpoint_state from platform.session_sandbox_allocations where conversation_id=${id}`;
+				expect(allocation).toMatchObject({
+					workspace_storage: "checkpoint",
+					checkpoint_state: { profile },
+				});
+				await sql`update platform.session_sandbox_allocations set checkpoint_state=checkpoint_state || '{"current":{"sequence":1,"chain":[{"sequence":1,"kind":"full","workspaceBytes":1,"parts":[{"sizeBytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]}}'::jsonb where conversation_id=${id}`;
+				const [item] =
+					await sql`select id from platform.outbox_items where scope_id=${id} and operation='conversation.sandbox.reconcile.v1'`;
+				if (!item) throw new Error("Expected reconcile item");
+				const policy = {
+					namespace: config.namespace,
+					resourceConfigurationHash: resourceHash,
+				};
+				const claimAs = (workerId: string) =>
+					sql.begin((tx) =>
+						claimSandboxReconciliation(
+							tx,
+							{
+								itemId: item.id,
+								workerId,
+								leaseDurationMs: 30000,
+							},
+							policy,
+							directory,
+						),
+					);
+				const claim = await claimAs("pi-worker");
+				if (!claim) throw new Error("Expected prepare claim");
+				const restore = await checkpoints.authorizeRestore(claim);
+				if (!restore || !("chainSha256" in restore))
+					throw new Error("Expected nonempty restore");
+				expect(
+					await sql.begin((tx) =>
+						prepareSandboxReconciliation(tx, claim, 30000, policy, directory),
+					),
+				).toBe(true);
+				const resources = sessionSandboxReserveResourceKindsV1
+					.filter((kind) => kind !== "PersistentVolumeClaim")
+					.map((kind) => ({
+						kind,
+						name: claim.sandbox.resourceName,
+						namespace: config.namespace,
+						uid: `uid-${kind}`,
+						resourceVersion: "1",
+					}));
+				expect(
+					await sql.begin((tx) =>
+						recordSandboxObservation(
+							tx,
+							claim,
+							{
+								status: "observed",
+								resources,
+								waitingReason: "PodInitializing",
+							},
+							policy,
+							directory,
+						),
+					),
+				).toBe("committed");
+				await expect(
+					checkpoints.authorizeRestore(claim),
+				).resolves.toBeUndefined();
+				const next = await vi.waitFor(
+					async () => {
+						const successor = await claimAs("pi-worker-successor");
+						if (!successor) throw new Error("Waiting for the prepare retry");
+						return successor;
+					},
+					{ timeout: 5000, interval: 100 },
+				);
+				expect(next).toMatchObject({
+					itemId: claim.itemId,
+					resourceFence: claim.resourceFence,
+					deliveryFence: claim.deliveryFence + 1,
+					leaseOwner: "pi-worker-successor",
+				});
+				await expect(checkpoints.authorizeRestore(next)).resolves.toEqual(
+					restore,
+				);
+				expect(
+					await sql.begin((tx) =>
+						prepareSandboxReconciliation(tx, next, 30000, policy, directory),
+					),
+				).toBe(true);
+				expect(
+					await sql.begin((tx) =>
+						recordSandboxObservation(
+							tx,
+							next,
+							ready
+								? {
+										status: "ready",
+										resources,
+										workspaceCheckpointRestore: {
+											schemaVersion: 1,
+											podUid: "uid-Pod",
+											sequence: restore.sequence,
+											chainSha256: restore.chainSha256,
+										},
+									}
+								: {
+										status: "observed",
+										resources,
+										failureCode: "workspace.checkpoint_restore",
+									},
+							policy,
+							directory,
+						),
+					),
+				).toBe("committed");
+				const [observed] =
+					await sql`select status,resource_observation from platform.session_sandbox_allocations where conversation_id=${id}`;
+				expect(observed?.status).toBe(ready ? "ready" : "observed");
+				if (!ready)
+					expect(observed?.resource_observation).toMatchObject({
+						failureCode: "workspace.checkpoint_restore",
+					});
+				else {
+					await sql`update platform.conversations set updated_at=now()-interval '31 minutes' where id=${id}`;
+					await sql`update platform.session_sandbox_allocations
+							set checkpoint_state=checkpoint_state || jsonb_build_object('overLimitSince',now()-interval '2 days')
+							where conversation_id=${id}`;
+					const reclaim = await sql.begin(async (tx) => {
+						await tx`select id from platform.agents where id='agent' for update`;
+						return persistSessionSandboxUpgradeIntents(tx, {
+							agentId: "agent",
+							workerId: "reclaimer",
+							traceId: "trace",
+							requestId: "request",
+							idleSandboxReclaimAfterMs: 30 * 60 * 1000,
+						});
+					});
+					expect(reclaim).toBe(1);
+					const drain = await claimAs("loss-drain");
+					if (!drain) throw new Error("Expected original drain");
+					expect(drain).toMatchObject({
+						purpose: "drain",
+						resourceFence: next.resourceFence,
+					});
+					await checkpoints.planLifecycleCheckpoint(drain, {
+						podUid: "uid-Pod",
+						absent: true,
+					});
+					expect(
+						await sql.begin((tx) =>
+							requestSessionSandboxResume(tx, id, new Date()),
+						),
+					).toBe(true);
+					let cleanup: SessionSandboxReconciliationClaimV1 = await vi.waitFor(
+						async () => {
+							const fresh = await claimAs("loss-delete");
+							if (!fresh?.lifecycle?.checkpointDeletion)
+								throw new Error("Waiting for deletion authority");
+							return fresh;
+						},
+						{ timeout: 5000, interval: 100 },
+					);
+					const deletion = cleanup.lifecycle?.checkpointDeletion;
+					const managementFence = cleanup.lifecycle?.authority.managementFence;
+					if (!deletion || managementFence === undefined)
+						throw new Error("Expected bound checkpoint evidence");
+					expect(deletion).toEqual({
+						podUid: "uid-Pod",
+						outcome: "pod_lost",
+						sequence: restore.sequence,
+					});
+					const removed = resources.map((resource) => ({
+						resource,
+						preconditions: {
+							uid: resource.uid,
+							resourceVersion: resource.resourceVersion,
+						},
+						absence: {
+							kind: resource.kind,
+							name: resource.name,
+							namespace: resource.namespace,
+						},
+					}));
+					for (const proof of removed) {
+						const { absence, ...evidence } = proof;
+						const attempt = {
+							...evidence,
+							schemaVersion: 1 as const,
+							deleteAttemptId: `delete-${proof.resource.kind}`,
+							sourceGeneration: next.sandbox.generation,
+							resourceFence: next.resourceFence,
+							managementFence,
+						};
+						const before = await sql.begin((tx) =>
+							recordSandboxDeletionProgress(
+								tx,
+								cleanup,
+								{
+									...attempt,
+									state: "delete-requested",
+									deleteAttempted: false,
+									deleteCallResult: "not-attempted",
+								},
+								30000,
+								policy,
+								directory,
+							),
+						);
+						if (before.status !== "committed")
+							throw new Error("Expected durable delete intent");
+						const after = await sql.begin((tx) =>
+							recordSandboxDeletionProgress(
+								tx,
+								before.claim,
+								{
+									...attempt,
+									absence,
+									state: "absent",
+									deleteAttempted: true,
+									deleteCallResult: "unknown",
+								},
+								30000,
+								policy,
+								directory,
+							),
+						);
+						if (after.status !== "committed")
+							throw new Error("Expected durable resource absence");
+						cleanup = after.claim;
+					}
+					expect(
+						await sql.begin((tx) =>
+							recordSandboxObservation(
+								tx,
+								cleanup,
+								{
+									status: "stopped",
+									resources: [],
+									sourceStop: {
+										schemaVersion: 1,
+										sandboxId: cleanup.sandbox.sandboxId,
+										sessionId: id,
+										sourceGeneration: next.sandbox.generation,
+										sourceResourceFence: next.resourceFence,
+										targetGeneration: cleanup.sandbox.generation,
+										targetResourceFence: cleanup.resourceFence,
+										removed,
+										retainedPVC: null,
+										checkpoint: deletion,
+									},
+								},
+								policy,
+								directory,
+							),
+						),
+					).toBe("committed");
+					const replacement = await vi.waitFor(
+						async () => {
+							const fresh = await claimAs("loss-replacement");
+							if (!fresh) throw new Error("Waiting for replacement");
+							return fresh;
+						},
+						{ timeout: 5000, interval: 100 },
+					);
+					expect(replacement).toMatchObject({
+						purpose: "prepare",
+						resourceFence: next.resourceFence + 1,
+					});
+					await expect(
+						checkpoints.authorizeRestore(replacement),
+					).resolves.toMatchObject({ sequence: restore.sequence });
+					const [state] =
+						await sql`select checkpoint_state->>'overLimitSince' as since,
+							checkpoint_state ? 'overLimitDiscardedAt' as discarded
+							from platform.session_sandbox_allocations where conversation_id=${id}`;
+					expect(state).toEqual({ since: null, discarded: true });
+				}
+			} finally {
+				await checkpoints.close();
+			}
+		},
+		15_000,
+	);
+
 	it("creates a cold Pi browser Session even when its Agent has an approved reserve profile", async () => {
 		await seedReserveAgent("pi", true, true);
 		const configuration = {

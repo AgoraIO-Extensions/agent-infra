@@ -22,6 +22,11 @@ import {
 	sessionSandboxResourceMatchesV1,
 	sessionSandboxResourcesV1,
 } from "./session-workload-adapter.js";
+
+type PvcSessionSandboxAllocation = SessionSandboxAllocationV1 & {
+	checkpoint?: undefined;
+};
+
 import { sessionSandboxRuntimeInputFixture } from "./test-support/session-sandbox-v4.js";
 import { workloadResourceConfigurationHashV1 } from "./workload-runtime.js";
 import { projectWorkspaceSnapshotMaterializerV1 } from "./workspace-snapshot-materializer.js";
@@ -34,7 +39,7 @@ const executorPolicy: CodexSessionExecutorPolicyV1 = {
 	tmpSizeLimit: "64Mi",
 };
 
-function allocation(enabled = true): SessionSandboxAllocationV1 {
+function allocation(enabled = true): PvcSessionSandboxAllocation {
 	const runtime = sessionSandboxRuntimeInputFixture({
 		agentId: "agent-a",
 		namespace: "workload-test",

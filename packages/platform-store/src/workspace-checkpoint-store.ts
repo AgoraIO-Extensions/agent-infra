@@ -1,16 +1,25 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import {
+	canonicalWorkspaceCheckpointChainV1,
+	type WorkspaceCheckpointControlActionV1,
+	WorkspaceCheckpointProofIdV1Schema,
+	type WorkspaceCheckpointRestoreAdmissionV1,
+	workspaceCheckpointLimitBytesV1,
+} from "@agent-infra/contracts/files";
 import type {
 	FileReconciliationStorageV1,
 	SessionSandboxFileExchangeBindingV1,
+	SessionSandboxLifecycleV1,
 	SessionSandboxReconciliationClaimV1,
 	StoredFileObjectV1,
 } from "@agent-infra/platform-core";
+import { canDrainSessionSandboxComputeV1 } from "@agent-infra/platform-core";
 import type { JSONValue } from "postgres";
 import type { Transaction } from "./conversation-dispatch-common.js";
 import postgres from "./observed-postgres.js";
 
-const workspaceLimit = 10 * 1024 ** 3;
+const workspaceLimit = workspaceCheckpointLimitBytesV1;
 
 export interface WorkspaceCheckpointScopeV1
 	extends SessionSandboxFileExchangeBindingV1 {
@@ -94,16 +103,34 @@ type LifecycleAdmission = {
 	readonly proofId: string;
 	readonly result?: Result;
 };
+type LifecycleControl = {
+	readonly intentId: string;
+	readonly itemId: string;
+	readonly podUid: string;
+	readonly generation: number;
+	readonly resourceFence: number;
+	readonly phase: "freezing" | "saving" | "resuming";
+	readonly proofId?: string;
+	readonly effect?: {
+		readonly action: string;
+		readonly digest: string;
+		readonly requestId: string;
+		readonly deliveryFence: number;
+	};
+};
 type State = {
+	readonly profile?: unknown;
 	readonly current?: Checkpoint;
 	readonly previous?: Checkpoint;
 	readonly pending?: Pending;
 	readonly restore?: Omit<
 		LifecycleAdmission,
 		"sequence" | "podUid" | "frozen" | "proofId" | "result"
-	>;
+	> & { readonly expected?: WorkspaceCheckpointRestoreAdmissionV1 };
 	readonly lifecycle?: LifecycleAdmission;
+	readonly control?: LifecycleControl;
 	readonly overLimitSince?: string;
+	readonly overLimitDiscardedAt?: string;
 	readonly cleanup?: readonly RetiredPart[];
 	readonly cleanupAttemptedAt?: string;
 };
@@ -210,17 +237,177 @@ async function allocation(
 async function currentLifecycleLease(
 	transaction: Transaction,
 	sessionId: string,
-	admission: NonNullable<State["restore"]>,
+	admission: Pick<
+		NonNullable<State["restore"]>,
+		"generation" | "itemId" | "leaseOwner" | "deliveryFence"
+	>,
 ) {
-	const [lease] = await transaction`
-		select id from platform.outbox_items
+	const [lease] = await transaction<{ lease_expires_at: Date }[]>`
+		select lease_expires_at from platform.outbox_items
 		where id=${admission.itemId} and scope_type='conversation' and scope_id=${sessionId}
 			and operation='conversation.sandbox.reconcile.v1' and status='processing'
 			and payload->>'sessionGeneration'=${String(admission.generation)}
 			and lease_owner=${admission.leaseOwner} and delivery_fence=${admission.deliveryFence}
 			and lease_expires_at > clock_timestamp()
 	`;
-	return Boolean(lease);
+	return lease?.lease_expires_at.getTime();
+}
+
+/** The persisted read-only prepare survives release and reacquisition of its delivery lease. */
+async function currentRestoreIntent(
+	transaction: Transaction,
+	sessionId: string,
+	admission: NonNullable<State["restore"]>,
+) {
+	const [item] = await transaction`
+		select 1 from platform.outbox_items
+		where id=${admission.itemId} and scope_type='conversation' and scope_id=${sessionId}
+		and operation='conversation.sandbox.reconcile.v1'
+		and status in ('processing','retry_scheduled')
+		and payload->>'sessionGeneration'=${String(admission.generation)}
+	`;
+	return item !== undefined;
+}
+
+type ControlLease = {
+	agentId: string;
+	sessionId: string;
+	sandboxId: string;
+	itemId: string;
+	leaseOwner: string;
+	deliveryFence: number;
+	sessionGeneration: number;
+	resourceFence: number;
+};
+
+function controlLease(
+	claim: SessionSandboxReconciliationClaimV1,
+): ControlLease {
+	return {
+		...claim.sandbox,
+		sessionGeneration: claim.sandbox.generation,
+		itemId: claim.itemId,
+		leaseOwner: claim.leaseOwner,
+		deliveryFence: claim.deliveryFence,
+		resourceFence: claim.resourceFence,
+	};
+}
+
+/** The outbox row serializes takeovers and this action's admission. */
+async function lockControl(transaction: Transaction, request: ControlLease) {
+	const [management] = await transaction<
+		{
+			fence: number;
+			status: string;
+			desired_state: string;
+			authorization_revision: string;
+		}[]
+	>`
+		select a.fence,a.status,a.desired_state,g.authorization_revision from platform.agent_applications a
+		join platform.agents g on g.id=a.agent_id where a.agent_id=${request.agentId} for share of a,g`;
+	if (!management) return undefined;
+	const [conversation] =
+		await transaction`select id from platform.conversations where id=${request.sessionId} for update skip locked`;
+	if (!conversation) return undefined;
+	const [item] = await transaction<
+		{ lease_expires_at: Date; lifecycle: SessionSandboxLifecycleV1 | null }[]
+	>`
+		select lease_expires_at, payload->'lifecycle' as lifecycle from platform.outbox_items
+		where id=${request.itemId} and scope_type='conversation' and scope_id=${request.sessionId}
+		and operation='conversation.sandbox.reconcile.v1' and status='processing'
+		and payload->>'sessionGeneration'=${String(request.sessionGeneration)}
+		and lease_owner=${request.leaseOwner} and delivery_fence=${request.deliveryFence}
+		and lease_expires_at > clock_timestamp() for update skip locked`;
+	const lifecycle = item?.lifecycle;
+	if (
+		!item ||
+		!lifecycle ||
+		lifecycle.stopReceipt ||
+		lifecycle.preparation ||
+		lifecycle.checkpointDeletion ||
+		lifecycle.authority.managementFence !== Number(management.fence) ||
+		lifecycle.source.resourceFence !== request.resourceFence ||
+		lifecycle.source.sandbox.generation !== request.sessionGeneration ||
+		lifecycle.source.sandbox.sandboxId !== request.sandboxId
+	)
+		return undefined;
+	const row = await allocation(transaction, request.sessionId);
+	if (
+		!row?.namespace ||
+		!row.state?.profile ||
+		row.agent_id !== request.agentId ||
+		row.sandbox_id !== request.sandboxId ||
+		Number(row.resource_fence) !== request.resourceFence ||
+		Number(row.session_generation) !== request.sessionGeneration ||
+		row.desired_state !== "stopped"
+	)
+		return undefined;
+	const executions = await transaction<
+		{ status: string }[]
+	>`select status from platform.conversation_executions where conversation_id=${request.sessionId}`;
+	if (!canDrainSessionSandboxComputeV1(executions.map(({ status }) => status)))
+		return undefined;
+	const [clock] = await transaction<
+		{ now: Date }[]
+	>`select clock_timestamp() as now`;
+	const now = clock?.now.getTime() ?? Number.POSITIVE_INFINITY;
+	if (item.lease_expires_at.getTime() <= now) return undefined;
+	const canResume =
+		lifecycle.reason === "idle_reclaim" &&
+		lifecycle.resumeRequested === true &&
+		management.status === "available" &&
+		management.desired_state === "running" &&
+		management.authorization_revision === row.authorization_revision &&
+		!(
+			await transaction`select 1 from platform.platform_user_disables where user_id=${row.actor_id}`
+		).length;
+	return {
+		row,
+		state: row.state,
+		lifecycle,
+		now,
+		canResume,
+		leaseExpiresAt: item.lease_expires_at.getTime(),
+	};
+}
+
+async function commitCheckpointDeletion(
+	transaction: Transaction,
+	input: {
+		request: ControlLease;
+		context: NonNullable<Awaited<ReturnType<typeof lockControl>>>;
+		podUid: string | null;
+		outcome: "saved" | "over_limit" | "pod_lost";
+	},
+) {
+	const { request, context, podUid, outcome } = input;
+	const expiredAt =
+		outcome === "over_limit" ? new Date(context.now).toISOString() : undefined;
+	const lifecycle = {
+		...context.lifecycle,
+		checkpointDeletion: {
+			podUid,
+			outcome,
+			sequence: context.state.current?.sequence ?? 0,
+			...(outcome !== "pod_lost" && {
+				operationId: context.state.lifecycle?.operationId,
+				intentId: context.state.control?.intentId,
+			}),
+			...(expiredAt && { expiredAt }),
+		},
+	};
+	if (expiredAt || (outcome === "pod_lost" && context.state.overLimitSince)) {
+		const { overLimitSince: _expired, ...state } = context.state;
+		await writeState(transaction, request.sandboxId, {
+			...state,
+			overLimitDiscardedAt: expiredAt ?? new Date(context.now).toISOString(),
+		});
+	}
+	await transaction`update platform.session_sandbox_allocations set resource_fence=resource_fence+1,
+		updated_at=clock_timestamp() where sandbox_id=${request.sandboxId} and resource_fence=${request.resourceFence}`;
+	await transaction`update platform.outbox_items set payload=jsonb_set(payload,'{lifecycle}',${transaction.json(lifecycle as unknown as JSONValue)}::jsonb),
+		status='retry_scheduled', lease_owner=null, lease_expires_at=null, available_at=clock_timestamp(), updated_at=clock_timestamp()
+		where id=${request.itemId}`;
 }
 
 async function operation(
@@ -289,16 +476,30 @@ async function operation(
 		admission.operationId !== request.operationId ||
 		admission.generation !== generation ||
 		admission.resourceFence !== resourceFence ||
-		!(await currentLifecycleLease(transaction, request.sessionId, admission))
+		!(request.purpose === "restore"
+			? await currentRestoreIntent(transaction, request.sessionId, admission)
+			: await currentLifecycleLease(transaction, request.sessionId, admission))
 	)
 		return undefined;
 	if (request.purpose === "restore") {
 		if (row.desired_state !== "running" || row.status === "ready")
 			return undefined;
+		if (
+			state.restore?.expected &&
+			state.restore.expected.sequence !== (state.current?.sequence ?? 0)
+		)
+			return undefined;
 		return { allocation: row, state, sequence: state.current?.sequence ?? 0 };
 	}
 	const lifecycle = state.lifecycle;
 	if (!lifecycle?.frozen || lifecycle.podUid !== row.pod_uid) return undefined;
+	if (
+		state.profile &&
+		(state.control?.phase !== "saving" ||
+			state.control.proofId !== lifecycle.proofId ||
+			state.control.effect?.action !== "save")
+	)
+		return undefined;
 	return {
 		allocation: row,
 		state,
@@ -441,6 +642,248 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 		await this.#client.end();
 	}
 
+	async readControlLease(claim: SessionSandboxReconciliationClaimV1) {
+		return this.#client.begin(async (transaction) => {
+			const row = await allocation(transaction, claim.sandbox.sessionId);
+			if (
+				!row ||
+				row.sandbox_id !== claim.sandbox.sandboxId ||
+				Number(row.session_generation) !== claim.sandbox.generation ||
+				Number(row.resource_fence) !== claim.resourceFence ||
+				row.desired_state !==
+					(claim.purpose === "prepare" ? "running" : "stopped")
+			)
+				return undefined;
+			return currentLifecycleLease(transaction, claim.sandbox.sessionId, {
+				generation: claim.sandbox.generation,
+				itemId: claim.itemId,
+				leaseOwner: claim.leaseOwner,
+				deliveryFence: claim.deliveryFence,
+			});
+		});
+	}
+
+	async planLifecycleCheckpoint(
+		claim: SessionSandboxReconciliationClaimV1,
+		source: { podUid: string | null; absent: boolean },
+	) {
+		if (!claim.drainComputeAllowed || claim.purpose !== "drain")
+			return undefined;
+		const request = controlLease(claim);
+		return this.#client.begin(async (transaction) => {
+			const context = await lockControl(transaction, request);
+			if (!context || context.row.pod_uid !== source.podUid) return undefined;
+			const { state } = context;
+			if (source.absent) {
+				await commitCheckpointDeletion(transaction, {
+					request,
+					context,
+					podUid: source.podUid,
+					outcome: "pod_lost",
+				});
+				return undefined;
+			}
+			if (!source.podUid) return undefined;
+			let control = state.control;
+			if (!control || control.resourceFence !== request.resourceFence) {
+				control = {
+					intentId: randomUUID(),
+					itemId: request.itemId,
+					podUid: source.podUid,
+					generation: request.sessionGeneration,
+					resourceFence: request.resourceFence,
+					phase: "freezing",
+				};
+				await writeState(transaction, request.sandboxId, { ...state, control });
+			}
+			if (
+				control.itemId !== request.itemId ||
+				control.podUid !== source.podUid ||
+				control.generation !== request.sessionGeneration
+			)
+				return undefined;
+			const save = state.lifecycle;
+			const outcome =
+				save &&
+				save.podUid === control.podUid &&
+				save.proofId === control.proofId &&
+				save.generation === control.generation &&
+				save.resourceFence === control.resourceFence &&
+				save.itemId === control.itemId
+					? save.result?.outcome
+					: undefined;
+			const frozen =
+				(control.phase === "saving" && control.effect?.action === "save") ||
+				(control.phase === "resuming" && !control.effect && !context.canResume);
+			if (frozen && outcome) {
+				const expire =
+					outcome === "over_limit" &&
+					state.overLimitSince &&
+					context.now - Date.parse(state.overLimitSince) >= 86_400_000;
+				if (outcome === "saved" || expire) {
+					await commitCheckpointDeletion(transaction, {
+						request,
+						context,
+						podUid: source.podUid,
+						outcome,
+					});
+					return undefined;
+				}
+				if (!context.canResume) return undefined;
+				control = { ...control, phase: "resuming", effect: undefined };
+				await writeState(transaction, request.sandboxId, { ...state, control });
+			}
+			return {
+				intentId: control.intentId,
+				phase: control.phase,
+				proofId: control.proofId,
+			};
+		});
+	}
+
+	/** Called by the original Host under its local serial guard. A duplicate asks the Host to resolve the same durable effect. */
+	async admitLifecycleControl(input: {
+		request: WorkspaceCheckpointControlActionV1;
+		expiresAt: number;
+		retryUnstarted: boolean;
+		authorize(scope: WorkspaceCheckpointScopeV1): boolean;
+	}) {
+		const { request, expiresAt } = input;
+		if (request.action === "read_restore") return undefined;
+		return this.#client.begin(async (transaction) => {
+			const context = await lockControl(transaction, request);
+			const control = context?.state.control;
+			if (
+				!context ||
+				!control ||
+				!context.row.namespace ||
+				context.row.pod_uid !== request.podUid ||
+				control.intentId !== request.intentId ||
+				control.podUid !== request.podUid ||
+				control.phase !== request.expectedPhase ||
+				control.itemId !== request.itemId ||
+				control.generation !== request.sessionGeneration ||
+				control.resourceFence !== request.resourceFence ||
+				expiresAt <= context.now ||
+				expiresAt > context.leaseExpiresAt ||
+				!input.authorize({
+					agentId: request.agentId,
+					actorId: context.row.actor_id,
+					sandboxId: request.sandboxId,
+					namespace: context.row.namespace,
+					generation: request.sessionGeneration,
+					resourceFence: request.resourceFence,
+				}) ||
+				(request.action !== "freeze" && control.proofId !== request.proofId) ||
+				(request.action === "save" &&
+					(context.state.lifecycle?.operationId !== request.operationId ||
+						context.state.lifecycle.sequence !== request.sequence))
+			)
+				return undefined;
+			const digest = createHash("sha256")
+				.update(
+					JSON.stringify(
+						request.action === "save"
+							? [
+									request.intentId,
+									request.action,
+									request.proofId,
+									request.operationId,
+									request.sequence,
+								]
+							: [
+									request.intentId,
+									request.action,
+									"proofId" in request ? request.proofId : null,
+								],
+					),
+				)
+				.digest("hex");
+			const mayExecute = request.action !== "resume" || context.canResume;
+			if (control.effect) {
+				if (
+					control.effect.digest !== digest ||
+					request.deliveryFence < control.effect.deliveryFence
+				)
+					return undefined;
+				if (
+					!mayExecute ||
+					!input.retryUnstarted ||
+					control.effect.requestId === request.requestId
+				)
+					return { outcome: "verify" } as const;
+			}
+			if (!mayExecute) return undefined;
+			await writeState(transaction, request.sandboxId, {
+				...context.state,
+				control: {
+					...control,
+					effect: {
+						action: request.action,
+						digest,
+						requestId: request.requestId,
+						deliveryFence: request.deliveryFence,
+					},
+				},
+			});
+			return { outcome: "execute" } as const;
+		});
+	}
+
+	async recordLifecycleControlResult(input: {
+		claim: SessionSandboxReconciliationClaimV1;
+		intentId: string;
+		podUid: string;
+		result: { action: "freeze" | "resume"; proofId: string };
+	}) {
+		const { claim, intentId, podUid, result } = input;
+		if (!WorkspaceCheckpointProofIdV1Schema.safeParse(result.proofId).success)
+			return false;
+		const request = controlLease(claim);
+		return this.#client.begin(async (transaction) => {
+			const context = await lockControl(transaction, request);
+			const state = context?.state;
+			const control = state?.control;
+			if (
+				!context ||
+				!state ||
+				!control ||
+				control.intentId !== intentId ||
+				control.podUid !== podUid ||
+				context.row.pod_uid !== podUid ||
+				control.effect?.action !== result.action
+			)
+				return false;
+			if (result.action === "freeze") {
+				if (control.phase !== "freezing") return false;
+				await writeState(transaction, request.sandboxId, {
+					...state,
+					control: {
+						...control,
+						proofId: result.proofId,
+						phase: "saving",
+						effect: undefined,
+					},
+				});
+				return true;
+			}
+			if (control.phase !== "resuming" || control.proofId !== result.proofId)
+				return false;
+			const next =
+				state.pending?.operationId === state.lifecycle?.operationId
+					? retirePending(state)
+					: state;
+			const { lifecycle: _lifecycle, control: _control, ...resumed } = next;
+			await writeState(transaction, request.sandboxId, resumed);
+			if (!context.canResume) return true;
+			await transaction`update platform.session_sandbox_allocations set desired_state='running', status='ready',
+				updated_at=clock_timestamp() where sandbox_id=${request.sandboxId} and resource_fence=${request.resourceFence}`;
+			await transaction`update platform.outbox_items set payload=payload-'lifecycle', status='succeeded',
+				lease_owner=null, lease_expires_at=null, updated_at=clock_timestamp() where id=${request.itemId}`;
+			return true;
+		});
+	}
+
 	async reserve(
 		request: WorkspaceCheckpointAccessV1,
 		upload: WorkspaceCheckpointUploadV1,
@@ -475,12 +918,16 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 			)
 				return { outcome: "conflict" } as const;
 			if (upload.kind === "over_limit") {
+				const [clock] = await transaction<
+					{ now: Date }[]
+				>`select clock_timestamp() as now`;
+				if (!clock) throw new Error("Checkpoint clock unavailable");
 				await writeResult(
 					transaction,
 					context,
 					{
 						...cleared,
-						overLimitSince: state.overLimitSince ?? new Date().toISOString(),
+						overLimitSince: state.overLimitSince ?? clock.now.toISOString(),
 					},
 					{
 						outcome: "over_limit",
@@ -521,7 +968,9 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 	}
 
 	// Worker callers supply their owned reconciliation claim on the protected control plane.
-	async authorizeRestore(claim: SessionSandboxReconciliationClaimV1) {
+	async authorizeRestore(
+		claim: SessionSandboxReconciliationClaimV1,
+	): Promise<WorkspaceCheckpointRestoreAdmissionV1 | undefined> {
 		if (claim.purpose !== "prepare") return undefined;
 		const sessionId = claim.sandbox.sessionId;
 		return this.#client.begin(async (transaction) => {
@@ -536,12 +985,13 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 			)
 				return undefined;
 			const state = row.state ?? {};
+			const prior =
+				state.restore?.generation === claim.sandbox.generation &&
+				state.restore.resourceFence === claim.resourceFence
+					? state.restore
+					: undefined;
 			const admission = {
-				operationId:
-					state.restore?.generation === claim.sandbox.generation &&
-					state.restore.resourceFence === claim.resourceFence
-						? state.restore.operationId
-						: randomUUID(),
+				operationId: prior?.operationId ?? randomUUID(),
 				generation: claim.sandbox.generation,
 				resourceFence: claim.resourceFence,
 				itemId: claim.itemId,
@@ -556,14 +1006,39 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 					? retirePending(state)
 					: await retireStalePending(transaction, sessionId, row, state);
 			const { lifecycle: _lifecycle, ...restorable } = cleared;
+			const current = state.current;
+			const expected =
+				prior?.expected ??
+				(current
+					? {
+							operationId: admission.operationId,
+							sequence: current.sequence,
+							chainSha256: createHash("sha256")
+								.update(
+									canonicalWorkspaceCheckpointChainV1({
+										sequence: current.sequence,
+										chain: current.chain.map(
+											({ sequence, kind, workspaceBytes, parts }) => ({
+												sequence,
+												kind,
+												workspaceBytes,
+												parts: [...parts],
+											}),
+										),
+									}),
+								)
+								.digest("hex"),
+						}
+					: { operationId: admission.operationId, sequence: 0 as const });
 			await writeState(transaction, row.sandbox_id, {
 				...restorable,
-				restore: admission,
+				restore: { ...admission, expected },
 			});
-			return {
-				operationId: admission.operationId,
-				sequence: state.current?.sequence ?? 0,
-			};
+			if (state.profile && expected.sequence > 0)
+				await transaction`update platform.session_sandbox_allocations
+					set resource_policy = resource_policy || ${transaction.json({ workspaceCheckpointRestore: expected })}
+					where sandbox_id = ${row.sandbox_id}`;
+			return expected;
 		});
 	}
 
@@ -599,6 +1074,13 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 				row,
 				row.state ?? {},
 			);
+			if (
+				state.profile &&
+				(state.control?.phase !== "saving" ||
+					state.control.podUid !== podUid ||
+					state.control.proofId !== proofId)
+			)
+				return undefined;
 			const original = state.lifecycle;
 			const existing =
 				original?.generation === claim.sandbox.generation &&

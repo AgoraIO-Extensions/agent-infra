@@ -490,6 +490,10 @@ it.each(["fake", "s3"] as const)(
 		if (!restore) throw new Error("Expected an active prepare");
 		const restorePath = round.replace("/round", "/restore");
 		const restoreAuth = headers(sandboxId, restore.operationId, 2);
+		await sql`update platform.outbox_items set status='retry_scheduled',lease_owner=null,lease_expires_at=null where id=${itemId}`;
+		expect(
+			(await app.request(restorePath, { headers: restoreAuth })).status,
+		).toBe(200);
 		expect(
 			(
 				await app.request(restorePath, {
@@ -516,6 +520,15 @@ it.each(["fake", "s3"] as const)(
 		});
 		expect(download.status).toBe(200);
 		expect(Buffer.from(await download.arrayBuffer()).equals(bytes)).toBe(true);
+		await sql`update platform.outbox_items set status='processing', lease_owner='successor',delivery_fence=2,lease_expires_at=now()+interval '30s' where id=${itemId}`;
+		await expect(store.authorizeRestore(prepare)).resolves.toBeUndefined();
+		await expect(
+			store.authorizeRestore({
+				...prepare,
+				leaseOwner: "successor",
+				deliveryFence: 2,
+			}),
+		).resolves.toEqual(restore);
 		if (backend === "fake") {
 			const single = appFor(storage, maxPartBytes, {
 				maxConcurrentTransfers: 1,

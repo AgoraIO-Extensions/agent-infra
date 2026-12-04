@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import { ExecutorInstanceStateV2Schema } from "@agent-infra/contracts/runtime";
 import { AgentWorkloadDesiredV1Schema } from "@agent-infra/contracts/workload";
 import {
@@ -529,6 +530,7 @@ export async function insertSessionSandboxBinding(
 		readonly requestId: string;
 		readonly traceId: string;
 		readonly occurredAt: Date;
+		readonly checkpointProfile?: WorkspaceCheckpointPodProfileV1;
 	},
 ): Promise<void> {
 	const binding = parseSessionSandboxBindingV1(input);
@@ -536,17 +538,20 @@ export async function insertSessionSandboxBinding(
 		transaction,
 		binding.agentId,
 	);
+	const { checkpointProfile } = audit;
 	const pilot =
 		audit.cold &&
+		!checkpointProfile &&
 		process.env.PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE ===
 			"ack-community-m1-4405";
 	await transaction`
 		insert into platform.session_sandbox_allocations
 			(sandbox_id, conversation_id, agent_id, actor_id, principal_type, channel_id,
-			 session_generation, resource_name, workspace_scope, status, created_at, updated_at, maintenance_directory_id, maintenance_view_enabled)
+			 session_generation, resource_name, workspace_scope, status, created_at, updated_at, maintenance_directory_id, maintenance_view_enabled, workspace_storage, checkpoint_state)
 		values (${binding.sandboxId}, ${binding.sessionId}, ${binding.agentId}, ${binding.principal.id},
 			${binding.principal.kind}, ${binding.channelId}, ${binding.generation},
-			${binding.resourceName}, ${binding.workspaceScope}, 'allocated', ${audit.occurredAt}, ${audit.occurredAt}, ${maintenance?.active ? maintenance.directory : null}, ${Boolean(maintenance)})
+			${binding.resourceName}, ${binding.workspaceScope}, 'allocated', ${audit.occurredAt}, ${audit.occurredAt}, ${maintenance?.active ? maintenance.directory : null}, ${Boolean(maintenance)}, ${checkpointProfile ? "checkpoint" : "pvc"},
+			${checkpointProfile ? transaction.json({ profile: checkpointProfile }) : null})
 	`;
 	await transaction`
 		insert into platform.conversation_audit_events

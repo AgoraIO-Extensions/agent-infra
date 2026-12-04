@@ -365,6 +365,10 @@ export function assemblePlatformFilesV1(input: {
 					...deployment.checkpoints,
 					store: checkpointStore,
 					services: serviceMappings,
+					controlGrant: {
+						issuer: deployment.runtimeIssuer,
+						publicKeys: deployment.runtimePublicKeys,
+					},
 				},
 			}),
 		service,

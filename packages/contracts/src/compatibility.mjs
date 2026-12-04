@@ -8185,10 +8185,38 @@ function normalizeMaterialDelivery4264(document) {
 	return invalid ? document : copy;
 }
 
-// #4989 allows the exact fact on Conversation reads gated by the V2 opt-in.
+// #4991 adds the protected permit endpoint under the existing WorkspaceCheckpointBearer scheme.
+function normalizeWorkspaceCheckpointAdmission(document) {
+	const paths = [
+		[
+			"/internal/v1/runtime/workspace-checkpoints/admissions",
+			"22a6395541c2584fe8e10d8d2c0d0210d91823beec056fa66465d84b80c00222",
+		],
+		[
+			"/internal/runtime/v1/workspace-checkpoints/control",
+			"e4f8649977d0a13aed699995aa3a9305763363dc1d59b808c1aa4021d3d4feb9",
+		],
+	];
+	const binding = paths.find(([path]) => document.paths?.[path] !== undefined);
+	if (!binding) return { document, found: false };
+	const [path, digest] = binding;
+	const operation = document.paths?.[path];
+	if (
+		createHash("sha256").update(JSON.stringify(operation)).digest("hex") !==
+		digest
+	)
+		return { document, found: true, invalid: true };
+	const copy = structuredClone(document);
+	delete copy.paths[path];
+	return { document: copy, found: path };
+}
+
+// #4989 and #4991 allow exact checkpoint facts on Conversation reads gated by the V2 opt-in.
 function normalizeWorkspaceCheckpointFact(document) {
 	const copy = structuredClone(document);
 	const schema = copy.components?.schemas ?? copy.$defs;
+	const detail = schema?.ConversationDetailProjectionV2;
+	const status = detail?.properties?.workspaceCheckpointStatus;
 	const slots = [
 		schema?.ConversationSseMessageV2?.anyOf,
 		schema?.ConversationDetailProjectionV2?.properties?.events?.items?.anyOf,
@@ -8210,7 +8238,11 @@ function normalizeWorkspaceCheckpointFact(document) {
 			operation?.parameters?.filter((parameter) => parameter.name === name) ??
 			[],
 	);
-	if (additions.length === 0 && headers.every((values) => values.length === 0))
+	if (
+		status === undefined &&
+		additions.length === 0 &&
+		headers.every((values) => values.length === 0)
+	)
 		return { document, found: false, invalid: false };
 	if (
 		additions.length !== (copy.$defs ? 1 : 4) ||
@@ -8242,7 +8274,24 @@ function normalizeWorkspaceCheckpointFact(document) {
 				(parameter) => parameter.name !== name,
 			);
 	}
-	return { document: copy, found: true, invalid: false };
+	if (status !== undefined) {
+		if (
+			!copy.openapi ||
+			detail.required?.includes("workspaceCheckpointStatus") ||
+			!isDeepStrictEqual(status, {
+				type: "string",
+				enum: ["over_limit", "discarded", "restore_failed"],
+			})
+		)
+			return { document, found: true, invalid: true };
+		delete detail.properties.workspaceCheckpointStatus;
+	}
+	return {
+		document: copy,
+		found: true,
+		invalid: false,
+		statusPublished: status !== undefined,
+	};
 }
 
 // #4266: only the explicitly negotiated archive projection/control addition.
@@ -8650,12 +8699,26 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 	)
 		return ["removed published application material audit action"];
 
-	const beforeCheckpoint = normalizeWorkspaceCheckpointFact(originalPrevious);
-	const afterCheckpoint = normalizeWorkspaceCheckpointFact(originalCurrent);
+	const beforeAdmission =
+		normalizeWorkspaceCheckpointAdmission(originalPrevious);
+	const afterAdmission = normalizeWorkspaceCheckpointAdmission(originalCurrent);
+	if (
+		beforeAdmission.invalid ||
+		afterAdmission.invalid ||
+		(beforeAdmission.found && beforeAdmission.found !== afterAdmission.found)
+	)
+		return ["removed or changed workspace checkpoint admission contract"];
+	const beforeCheckpoint = normalizeWorkspaceCheckpointFact(
+		beforeAdmission.document,
+	);
+	const afterCheckpoint = normalizeWorkspaceCheckpointFact(
+		afterAdmission.document,
+	);
 	if (
 		beforeCheckpoint.invalid ||
 		afterCheckpoint.invalid ||
-		(beforeCheckpoint.found && !afterCheckpoint.found)
+		(beforeCheckpoint.found && !afterCheckpoint.found) ||
+		(beforeCheckpoint.statusPublished && !afterCheckpoint.statusPublished)
 	)
 		return [
 			"removed or changed negotiated workspace checkpoint event contract",
