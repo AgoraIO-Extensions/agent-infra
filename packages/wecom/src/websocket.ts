@@ -287,8 +287,7 @@ export function createWecomWebSocketV1(options: {
 			conversation.release(reserved.instant);
 		}
 	}
-	// #3077：处理中提示仍在等待 ACK 的请求。最终回复先等它结束（SDK 回复队列长度为 1），
-	// 已开始最终回复的请求不再发处理中提示，避免它落在已结束的 stream 之后。只保留最近的请求。
+	// 终帧有界等待原生流在途的 ACK。终帧开始后禁止继续提交中间帧。
 	const acknowledging = new Map<string, Promise<unknown>>();
 	const replied = new Map<string, number>();
 	function markReplied(requestId: string, expiresAt: number) {
@@ -299,7 +298,7 @@ export function createWecomWebSocketV1(options: {
 		return true;
 	}
 	/**
-	 * #3377：每个 stream 只有一个发送者（工程 Spec §14.2.4，参照 Magic 的流式驱动）。处理中提示、
+	 * #3377：每个 stream 只有一个发送者（工程 Spec §14.2.4，参照 Magic 的流式驱动）。控制提示、
 	 * 进度帧与排队提示都经它覆盖式发送最新全量内容：上一帧收到 ACK 之后才发下一帧，相邻两帧至少
 	 * 间隔 1 秒，等待期间的新内容只保留最新的一帧。最终回复开始后不再发送。
 	 */
@@ -307,7 +306,7 @@ export function createWecomWebSocketV1(options: {
 		readonly text: string;
 		/** 实际发送前复核当前回执的投递资格。 */
 		readonly prepare?: () => Promise<boolean>;
-		/** 固定处理中提示不占用进度帧预算。 */
+		/** 固定控制提示可保留独立额度。 */
 		readonly countsAgainstBudget?: boolean;
 		readonly settle?: (outcome: "sent" | "failed" | "unknown") => void;
 	};
@@ -530,10 +529,14 @@ export function createWecomWebSocketV1(options: {
 	) {
 		const route = await options.revealReply(input.replyHandle);
 		const ws = route.websocket;
+		const stream = ws && streams.get(ws.requestId);
 		if (
 			!authenticated ||
 			closed ||
 			!ws ||
+			(stream &&
+				(stream.ws.streamId !== ws.streamId ||
+					wecomScopeKeyV1(stream.scope) !== wecomScopeKeyV1(route.scope))) ||
 			(!active && ws.connectionId !== connectionId) ||
 			!text(ws.requestId) ||
 			!text(ws.streamId) ||
@@ -765,8 +768,7 @@ export function createWecomWebSocketV1(options: {
 				conversationType: body.chattype,
 				threadId: null,
 			};
-			// #3077：官方 stream 从首次发送起 10 分钟内必须结束；处理中提示在受理后立即发送，
-			// 回复有效期取 9 分钟，留出余量。
+			// 供应商回复路由从入站时间计算上一版的 9 分钟保守有效期。
 			const expiresAt = new Date(receivedAt + 540_000).toISOString();
 			const replyHandle = await options.protectReply({
 				bindingReference: config.bindingReference,
@@ -840,12 +842,7 @@ export function createWecomWebSocketV1(options: {
 	async function sendText(
 		input: Parameters<WecomSendPortV1["send"]>[0],
 	): ReturnType<WecomSendPortV1["send"]> {
-		// #2982：stream 回复按企微思考过程样式渲染 `<think>`；带思考的文本不合规时退回只发答案，
-		// 思考过程不会让答案发送失败。
-		const content =
-			input.textWithThinking && text(input.textWithThinking, 20480)
-				? input.textWithThinking
-				: input.text;
+		const content = input.text;
 		let route: WecomReplyRouteV1;
 		let ws: NonNullable<WecomReplyRouteV1["websocket"]>;
 		try {
@@ -865,7 +862,7 @@ export function createWecomWebSocketV1(options: {
 			return "failed";
 		sending.add(ws.requestId);
 		try {
-			// 标记之后不会再开始新的处理中提示；已经在途的先等它结束。
+			// 标记之后不会再开始新的中间帧；已经在途的先等它结束。
 			await settleAcknowledgement(ws.requestId);
 			const stream = streams.get(ws.requestId);
 			if (stream?.acknowledgementUnknown || acknowledging.has(ws.requestId)) {
@@ -1148,9 +1145,7 @@ export function createWecomWebSocketV1(options: {
 		},
 	};
 	/**
-	 * #3077：受理后立即在该消息的 stream 上发送 `finish=false` 的固定处理中提示。它不是业务回复：
-	 * 不经回执状态机、不重发；之后的进度帧（#3377）与最终回复在同一 stream 上覆盖它。它是该
-	 * stream 的第一帧；后续排队提示复用该 stream 和发送节流。
+	 * 发送单条控制提示。终态和普通正文仍由该 stream 的单一发送者处理。
 	 */
 	async function sendNotice(
 		input: {

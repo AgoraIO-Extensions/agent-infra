@@ -6,7 +6,6 @@ import {
 	type WecomScopeV1,
 	type WecomStreamUpdatePortV1,
 	wecomInterruptProcessingTextV1,
-	wecomProcessingTextV1,
 	wecomQueuedTextV1,
 	wecomSupplementProcessingTextV1,
 } from "@agent-infra/platform-core";
@@ -164,7 +163,7 @@ export function createPlatformWecomConnectionsV1(
 					const result = await options
 						.receive(message, claim, deadline)
 						.catch(() => ({ outcome: "unavailable" as const }));
-					// #3374：受理结束即释放该会话键的串行槽位；处理中提示与拒绝回复在槽位之外发送，
+					// #3374：受理结束即释放该会话键的串行槽位；控制提示与拒绝回复在槽位之外发送，
 					// 等待 ACK 不推迟同一会话的下一条消息（工程 Spec §14.2.4）。
 					const reply = replyAfterAdmission(message, result).catch(() => {
 						options.observeIngress?.("unavailable");
@@ -202,7 +201,7 @@ export function createPlatformWecomConnectionsV1(
 				connection,
 				credentialVersion: configuration.credentialVersion,
 			});
-			/** 受理之后的回复：新受理并已开始执行的消息立即回处理中提示（#3077）；繁忙、重投不发。 */
+			/** 受理后的控制提示与拒绝回复。普通消息的等待帧由持久正文流的发送者负责。 */
 			const replyAfterAdmission = async (
 				message: WecomMessageV1,
 				result: WecomAcceptanceV1,
@@ -217,18 +216,20 @@ export function createPlatformWecomConnectionsV1(
 					const position = result.receipt.queuePosition;
 					if (position !== undefined)
 						options.onQueued?.(result.receipt.receiptId, position);
-					await connection.acknowledge({
-						prepare: () => leases.current(claim, result.receipt.receiptId),
-						scope: message,
-						replyHandle: message.replyHandle,
-						text: result.receipt.interrupt
-							? wecomInterruptProcessingTextV1
-							: position !== undefined
-								? wecomQueuedTextV1(position)
-								: result.receipt.supplement
-									? wecomSupplementProcessingTextV1
-									: wecomProcessingTextV1,
-					});
+					const text = result.receipt.interrupt
+						? wecomInterruptProcessingTextV1
+						: position !== undefined
+							? wecomQueuedTextV1(position)
+							: result.receipt.supplement
+								? wecomSupplementProcessingTextV1
+								: undefined;
+					if (text)
+						await connection.acknowledge({
+							prepare: () => leases.current(claim, result.receipt.receiptId),
+							scope: message,
+							replyHandle: message.replyHandle,
+							text,
+						});
 					return;
 				}
 				if (result.outcome === "denied" || result.outcome === "unavailable") {

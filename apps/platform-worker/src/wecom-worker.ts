@@ -262,8 +262,8 @@ export function createPlatformWecomWorkerV1(
 			},
 		},
 	});
-	// #3377：长连接流式进度（工程 Spec §14.2.4）。只有长连接回复路由能覆盖更新已发送的回复；
-	// 自建应用与显式机器人回调只发送终态回复。
+	// Hermes 展示默认值（ADR-0057）：长连接启用原生流，low 档只发累计正文，
+	// 不投影 reasoning 或 thinking_progress，不发可见保活。回调和自建应用只发送终态。
 	const progress = connections
 		? createWecomProgressV1({
 				store,
@@ -306,8 +306,7 @@ export function createPlatformWecomWorkerV1(
 			);
 		},
 		/**
-		 * #3377：刷新长连接回执的进度帧，返回交给发送者的帧数。由独立的轮询驱动，较慢的终态回复或
-		 * 媒体发送不会让进度停下；进度帧尽力而为，失败在下一轮重试，不影响终态回复。
+		 * 独立轮询长连接的原生等待与新增可见正文，避免终态和媒体发送拖住其他流。
 		 */
 		async progress() {
 			return (await progress?.tick()) ?? 0;

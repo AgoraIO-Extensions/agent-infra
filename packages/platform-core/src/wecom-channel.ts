@@ -38,13 +38,17 @@ import {
 } from "./wecom-reply-media.js";
 import {
 	composeWecomBoundedTextV1,
-	composeWecomThinkingReplyV1,
 	partialWecomAnswerV1,
 	wecomConversationUnavailableTextV1,
 	wecomExecutionFailureTextV1,
 	wecomReplyMaximumBytesV1,
 	wecomReplyTimeoutTextV1,
 } from "./wecom-reply-text.js";
+
+import {
+	cleanWecomFinalAnswer,
+	projectWecomVisibleDeltas,
+} from "./wecom-visible-answer.js";
 
 const wecomInputMaxBytes = 32_768;
 
@@ -222,7 +226,7 @@ export interface WecomReceiptV1 {
 	readonly executionId: string | null;
 	/**
 	 * 受理为排队消息时的入队位次（工程 Spec §12.5）。只在本次受理的响应中出现、不持久化；
-	 * 之后的位次从持久等待顺序派生。长连接据此发送排队提示而不是处理中提示。
+	 * 之后的位次从持久等待顺序派生。长连接据此选择相应的控制提示。
 	 */
 	readonly queuePosition?: number;
 	readonly interrupt?: true;
@@ -983,8 +987,7 @@ export interface WecomDeliveryClaimV1 {
 	readonly mediaRejection?: WecomMediaRejectionV1;
 	readonly textDeltas: readonly string[];
 	/**
-	 * #3229：回答正文超过企微单条回复上限（约 20480 字节或 10000 条增量），Store 没有读取 `textDeltas`。
-	 * 此时回复按原规则明确失败，不能只发结果文件而丢掉答案。
+	 * 原始正文超过 Store 的有界读取。未完成时可展示已读前缀；完成时不把截断内容当成权威答案。
 	 */
 	readonly answerTooLong?: boolean;
 	/** Result files already confirmed by File Authority for this execution. */
@@ -992,17 +995,8 @@ export interface WecomDeliveryClaimV1 {
 	/** #3229：回执所属的会话与执行；Worker 据此读取已确认结果文件的固定版本。 */
 	readonly conversationId?: string | null;
 	readonly executionId?: string | null;
-	/**
-	 * #2982：执行完成时按顺序读取的思考过程有界前缀；`complete` 为 false 表示还有没读到的思考内容。
-	 * 只有完成的回答会带上它，回答正文仍只来自 `textDeltas`。
-	 */
-	readonly thinking?: {
-		readonly parts: readonly {
-			readonly kind: "raw" | "summary";
-			readonly text: string;
-		}[];
-		readonly complete: boolean;
-	};
+	/** 原始回复上下文来自长连接。 */
+	readonly nativeStream?: true;
 	/**
 	 * #3377：失败执行已持久的受限原因（任务原因、Dispatch 失败码、Runtime error 码、模型调用
 	 * failureCode），Core 据此给出工程 Spec §16.1.1 的分类说明。不含错误正文或供应商消息。
@@ -1074,11 +1068,6 @@ export interface WecomSendPortV1 {
 		readonly scope: WecomScopeV1;
 		readonly replyHandle: string;
 		readonly text: string;
-		/**
-		 * #2982：`<think>思考过程</think>`、空行加答案的完整回复，不超过 20480 字节。只有能按企微
-		 * 思考过程样式渲染的回复方式（智能机器人长连接 stream）使用它；其他方式只发送 `text`。
-		 */
-		readonly textWithThinking?: string;
 		/** Rechecks the original actor, channel revision and task boundary before an external effect. */
 		readonly revalidate?: () => Promise<boolean>;
 	}): Promise<"sent" | "failed" | "unknown" | "expired_unaccepted">;
@@ -1127,8 +1116,6 @@ export interface WecomSendPortV1 {
 		readonly revalidate: () => Promise<boolean>;
 	}): Promise<"sent" | "failed" | "unknown">;
 }
-/** #3077：长连接受理后立即发送的固定处理中提示，最终回复在同一 stream 上覆盖它。 */
-export const wecomProcessingTextV1 = "已收到，正在处理…";
 export const wecomInterruptProcessingTextV1 =
 	"已收到，正在停止上一轮；确认结束后处理本条消息";
 export const wecomInterruptUnknownTextV1 = "上一轮停止待核实，本条消息仍在等待";
@@ -1257,7 +1244,7 @@ export interface WecomStreamUpdatePortV1 {
 
 /**
  * 排队提示：入队时由受理方发送首帧并记录（{@link noted}），之后位次变化时更新同一条回复，
- * 出队时改为“开始处理”。提示帧与处理中提示一样不经回执状态机、发送失败不重发，由后续帧
+ * 出队时改为“开始处理”。提示帧不经业务结果回执状态机、发送失败不重发，由后续帧
  * 覆盖；回执已进入最终回复后由传输拒绝。已提示开始处理的回执不再回到排队提示（例如未提交的
  * 执行退回等待时保留原顺序，#3393）。企微流式进度（#3377）接管开始处理之后的更新。
  */
@@ -1391,13 +1378,18 @@ export function createWecomDeliveryV1(dependencies: {
 		if (windowNotice)
 			return composeWecomBoundedTextV1({
 				answer: partialWecomAnswerV1(
-					claim.textDeltas.join(""),
+					claim.nativeStream
+						? projectWecomVisibleDeltas(claim.textDeltas)
+						: claim.textDeltas.join(""),
 					dependencies.answerReferences,
 				),
 				answerComplete: !claim.answerTooLong,
 				tail: windowNotice,
 			});
-		if (claim.executionStatus === "completed") return claim.textDeltas.join("");
+		if (claim.executionStatus === "completed") {
+			const answer = claim.textDeltas.join("");
+			return claim.nativeStream ? cleanWecomFinalAnswer(answer) : answer;
+		}
 		if (claim.executionStatus === "cancelled") return "本次任务已停止";
 		// #3377：失败说明按已持久的受限原因归入 §16.1.1 的分类。
 		return wecomExecutionFailureTextV1(
@@ -1559,12 +1551,12 @@ export function createWecomDeliveryV1(dependencies: {
 			// #3229：只有完成的回答带结果文件。先规划哪些文件会发送（文本先于媒体），再把回答中的
 			// `sandbox:` 引用改写为文件名与说明；不支持媒体的回复方式去掉结果文件，文本照常发送。
 			let media: readonly WecomOutboundMediaV1[] = [];
-			let rewriteThinking:
-				| ((content: string) => string | undefined)
-				| undefined;
 			if (answered) {
 				// 答案本身超过单条回复上限时按原规则明确失败，不能只发结果文件。
-				if (claim.answerTooLong) {
+				if (
+					claim.answerTooLong ||
+					Buffer.byteLength(text) > wecomReplyMaximumBytesV1
+				) {
 					await dependencies.store.finish(claim, "failed");
 					return true;
 				}
@@ -1576,22 +1568,11 @@ export function createWecomDeliveryV1(dependencies: {
 				}
 				text = planned.text;
 				media = planned.media;
-				rewriteThinking = planned.rewriteThinking;
 			}
 			if (!text || Buffer.byteLength(text) > wecomReplyMaximumBytesV1) {
 				await dependencies.store.finish(claim, "failed");
 				return true;
 			}
-			// #2982：只有完成且有答案的回复组合思考过程；固定文案与只有文件的回复不附带。
-			const textWithThinking =
-				answered && claim.textDeltas.join("") && claim.thinking
-					? composeWecomThinkingReplyV1(
-							text,
-							claim.thinking,
-							wecomReplyMaximumBytesV1,
-							rewriteThinking,
-						)
-					: undefined;
 			const intent = active ? "active" : timedOut ? "window_notice" : undefined;
 			const prepared = intent
 				? await dependencies.store.prepare(
@@ -1612,7 +1593,6 @@ export function createWecomDeliveryV1(dependencies: {
 					replyHandle: claim.replyHandle,
 					text,
 					...(active ? { activeChannelRevision: claim.channelRevision } : {}),
-					...(textWithThinking ? { textWithThinking } : {}),
 					revalidate,
 				});
 			} catch {
@@ -1641,8 +1621,6 @@ export function createWecomDeliveryV1(dependencies: {
 		| {
 				readonly text: string;
 				readonly media: readonly WecomOutboundMediaV1[];
-				/** 思考过程中的 `sandbox:` 引用按同样的规划改写；无法确认时返回 undefined，不附带思考过程。 */
-				readonly rewriteThinking: (content: string) => string | undefined;
 		  }
 		| "retry"
 		| "invalid"
@@ -1658,21 +1636,8 @@ export function createWecomDeliveryV1(dependencies: {
 		}
 		const ordered = orderWecomResultFilesV1(files, references);
 		const skipped = new Map<string, WecomOutboundMediaSkipReasonV1>();
-		const rewriteThinking = (content: string) => {
-			try {
-				return rewriteWecomAnswerV1({
-					answer: content,
-					references: parse(content),
-					files: ordered,
-					skipped,
-					appendUnreferenced: false,
-				});
-			} catch {
-				return undefined;
-			}
-		};
 		if (files.length === 0 && references.length === 0)
-			return { text: answer, media: [], rewriteThinking };
+			return { text: answer, media: [] };
 		const candidates: WecomOutboundMediaV1[] = [];
 		for (const file of ordered) {
 			const kind = wecomOutboundMediaKindV1(file);
@@ -1730,7 +1695,6 @@ export function createWecomDeliveryV1(dependencies: {
 				maxBytes: wecomReplyMaximumBytesV1,
 			}),
 			media,
-			rewriteThinking,
 		};
 	}
 

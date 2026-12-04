@@ -331,7 +331,7 @@ function transport(
 	let calls = 0;
 	const sender: WecomSendPortV1 = {
 		async send(input) {
-			texts.push(input.textWithThinking ?? input.text);
+			texts.push(input.text);
 			return "sent";
 		},
 		async planMedia(input) {
@@ -588,7 +588,7 @@ describe("WeCom long-connection outbound media (#3229)", {
 	});
 });
 
-it("delivers persisted progress and final replies on the original group streams across a reconnect (#4586)", async ({
+it("opens native waiting and delivers only cumulative answers on the original streams across a reconnect", async ({
 	onTestFinished,
 }) => {
 	const binding = (agentId: string) => ({
@@ -643,11 +643,15 @@ it("delivers persisted progress and final replies on the original group streams 
 	async function admit(botId: string, sender: string, request: string) {
 		const socket = provider.push(botId, sender, request, `msg-${request}`);
 		await expect
-			.poll(
-				() => provider.replies.some((frame) => frame.requestId === request),
-				poll,
-			)
-			.toBe(true);
+			.poll(async () => {
+				await worker.progress();
+				return provider.replies
+					.filter((frame) => frame.requestId === request)
+					.map((frame) => frame.stream);
+			}, poll)
+			.toEqual([
+				expect.objectContaining({ finish: false, content: "<think></think>" }),
+			]);
 		const [receipt] =
 			await sql`select r.id,r.reply_handle,e.execution_id,e.conversation_id,e.session_generation::int,e.delivery_fence::int
 			from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
@@ -697,13 +701,22 @@ it("delivers persisted progress and final replies on the original group streams 
 			kind: "summary",
 			text: `思考[${request}]`,
 		});
-		await persist({ type: "text.delta", text: `回答[${request}]` });
+		await worker.progress();
+		expect(
+			provider.replies.filter((frame) => frame.requestId === request),
+		).toHaveLength(1);
 		return {
 			request,
 			socket,
 			stream: route.streamId,
 			connection: route.connectionId,
 			receiptId: receipt.id,
+			hidden: async () => {
+				await persist({ type: "text.delta", text: "<Th" });
+				await persist({ type: "text.delta", text: "Ink>不展示</th" });
+			},
+			answer: () =>
+				persist({ type: "text.delta", text: `ink>回答[${request}]🙂` }),
 			finish: () => persist({ type: "execution.status", status: "completed" }),
 		};
 	}
@@ -712,9 +725,7 @@ it("delivers persisted progress and final replies on the original group streams 
 			(f) =>
 				f.requestId === request &&
 				!f.stream.finish &&
-				f.stream.content.includes("调用工具：打开页面") &&
-				f.stream.content.includes(`思考[${request}]`) &&
-				f.stream.content.includes(`回答[${request}]`),
+				f.stream.content === `回答[${request}]🙂`,
 		);
 	await worker.reconcile();
 	await expect.poll(() => connected, poll).toBe(2);
@@ -722,6 +733,9 @@ it("delivers persisted progress and final replies on the original group streams 
 		admit(first.botId, alice, "old"),
 		admit(second.botId, bob, "other"),
 	]);
+	await Promise.all([stale.hidden(), other.hidden()]);
+	expect(await worker.progress()).toBe(0);
+	await Promise.all([stale.answer(), other.answer()]);
 	await worker.progress();
 	await expect
 		.poll(() => hasProgress(stale.request) && hasProgress(other.request), poll)
@@ -730,6 +744,8 @@ it("delivers persisted progress and final replies on the original group streams 
 	await expect.poll(() => connected, poll).toBe(3);
 	const fresh = await admit(first.botId, bob, "fresh");
 	expect(fresh.connection).not.toBe(stale.connection);
+	await fresh.hidden();
+	await fresh.answer();
 	await worker.progress();
 	await expect.poll(() => hasProgress(fresh.request), poll).toBe(true);
 	const routes = [stale, other, fresh];
@@ -752,12 +768,12 @@ it("delivers persisted progress and final replies on the original group streams 
 				expect(frame.stream.content).not.toContain(`[${otherRoute.request}]`);
 		}
 		if (route !== stale)
-			expect(finals[0]?.stream.content).toContain(`回答[${route.request}]`);
+			expect(finals[0]?.stream.content).toBe(`回答[${route.request}]🙂\u200b`);
 		const [saved] =
 			await sql`select delivery_status,stream_frame_seq from platform.wecom_receipts where id=${route.receiptId}`;
 		expect(saved).toMatchObject({
 			delivery_status: route === stale ? "failed" : "sent",
-			stream_frame_seq: 1,
+			stream_frame_seq: 2,
 		});
 	}
 }, 60_000);

@@ -1,8 +1,4 @@
 import { randomUUID } from "node:crypto";
-import {
-	executionProgressPhaseV1,
-	executionToolDisplayNameV1,
-} from "@agent-infra/contracts/pilot";
 import type { SessionSandboxReserveConfigurationV1 } from "@agent-infra/platform-core";
 import {
 	ConversationExecutionError,
@@ -31,7 +27,6 @@ import {
 	type WecomMediaRejectionV1,
 	type WecomOutboundMediaV1,
 	type WecomProgressCandidateV1,
-	type WecomProgressPhaseV1,
 	type WecomProgressSnapshotV1,
 	type WecomProgressStorePortV1,
 	type WecomQueueNoticeStorePortV1,
@@ -277,20 +272,31 @@ function progressReceiptEligible(sql: postgres.ISql, holderId: string) {
       and ${wecomContentOpen(sql)}
       and r.id=(select id from ${answerReceipt(sql)} owner)
       and w.fence=r.connection_fence
+      and w.agent_id=r.scope->>'agentId' and w.binding_reference=r.scope->>'bindingReference'
+      and w.status='connected'
+      and (e.status<>'submitted' or not exists (select 1 from platform.outbox_items o
+        where o.id='conversation:turn:' || r.execution_id and o.status='pending'
+          and o.attempt_count=0 and o.delivery_fence=0 and o.available_at>clock_timestamp()))
+      and exists (select 1 from platform.agents a join platform.agent_configuration_revisions c
+        on c.agent_id=a.id and c.revision=a.current_configuration_revision
+        where a.id=r.scope->>'agentId' and a.authorization_revision=r.authorization_revision
+        and c.configuration->>'channelRevision'=r.channel_revision)
       and w.holder_id=${holderId} and w.lease_until>clock_timestamp()`;
 }
 
 /**
- * #3377：按顺序只读到累计约 20480 字节（最多 10000 条）的回答正文前缀；`complete` 表示读完了全部
- * 正文。尚未就绪的回复与进度帧只展示前缀，读取量有界。
+ * 读取有界的正文。长连接留出原始标签和隐藏块的预算，企微正文上限应用于清洗后可见的文字。
+ * `complete` 表示已经读完正文；原始截断前缀不能当作完整终态。
  */
 async function readTextPrefix(
 	sql: postgres.Sql | postgres.TransactionSql,
 	executionId: string,
+	nativeStream: boolean,
 ): Promise<{ readonly rows: string[]; readonly complete: boolean }> {
+	const sourceBytes = nativeStream ? 1024 * 1024 : 20_480;
 	const rows = await sql<
 		{ text: string | null; total: string }[]
-	>`select text,total from (
+	>`select left(text,${sourceBytes + 1}) as text,total from (
 			select e.event_payload->>'text' as text,
 				e.sequence,
 				coalesce(sum(octet_length(e.event_payload->>'text')) over (order by e.sequence rows between unbounded preceding and 1 preceding),0) as before_bytes,
@@ -298,35 +304,14 @@ async function readTextPrefix(
 			from platform.conversation_events e
 			where e.execution_id=${executionId}
 				and e.event_type='text.delta'
-		) answer where before_bytes<20480 order by sequence limit 10000`;
+		) answer where before_bytes<${sourceBytes} order by sequence limit 10000`;
 	const texts = rows.map((row) => row.text ?? "");
 	return {
 		rows: texts,
 		complete:
 			rows.length === Number(rows[0]?.total ?? 0) &&
-			Buffer.byteLength(texts.join("")) <= 20480,
+			Buffer.byteLength(texts.join("")) <= sourceBytes,
 	};
-}
-/** #2982：把有界读取的思考过程行转成 claim 字段；少读或不认识的行都按「没有读完」处理。 */
-function thinkingClaim(
-	rows: readonly { kind: string | null; text: string | null; total: string }[],
-): Pick<WecomDeliveryClaimV1, "thinking"> {
-	const parts = rows.flatMap(
-		(row): { kind: "raw" | "summary"; text: string }[] => {
-			const kind = row.kind;
-			return (kind === "raw" || kind === "summary") && row.text
-				? [{ kind, text: row.text }]
-				: [];
-		},
-	);
-	return parts.length
-		? {
-				thinking: {
-					parts,
-					complete: parts.length === Number(rows[0]?.total),
-				},
-			}
-		: {};
 }
 
 import { ExternalServiceStore } from "./external-services.js";
@@ -1508,32 +1493,14 @@ export class PostgresWecomChannelV1
                     else connection_fence end
                 where id=${row.id} and ${receiptConnectionCurrent(sql, this.#connectionHolderId, true)} returning stream_status`;
 			if (!leased) return null;
-			// 已合并的回执只发固定说明，不读取答案、结果文件或思考过程。
+			// 合并和补充回执不承担原任务答案。
 			const answerExecutionId =
 				row.merged || row.supplement_state ? null : row.execution_id;
-			const [size] = answerExecutionId
-				? await sql<
-						{ bytes: string; count: string }[]
-					>`select coalesce(sum(octet_length(event_payload->>'text')),0) as bytes,count(*) as count from platform.conversation_events where execution_id=${answerExecutionId} and event_type='text.delta'`
-				: [];
-			// #3229：正文超限时不读取，并明确告诉 Core，回复按原规则失败而不是只发结果文件。
-			const answerTooLong = Boolean(
-				answerExecutionId &&
-					size &&
-					(Number(size.bytes) > 20480 || Number(size.count) > 10000),
-			);
-			// #3377：尚未就绪就到期定稿的回复保留已有回答；正文超限时只读有界前缀，由 Core 截短。
+			const nativeStream = row.connection_bot_id !== null;
+			const deltas = answerExecutionId
+				? await readTextPrefix(sql, answerExecutionId, nativeStream)
+				: { rows: [], complete: true };
 			const unready = row.acceptance_status === "accepted" && !row.answer_ready;
-			const deltas =
-				answerExecutionId && size && (!answerTooLong || unready)
-					? answerTooLong
-						? (await readTextPrefix(sql, answerExecutionId)).rows.map(
-								(text) => ({ event_payload: { text } }),
-							)
-						: await sql<
-								{ event_payload: { text?: string } }[]
-							>`select event_payload from platform.conversation_events where execution_id=${answerExecutionId} and event_type='text.delta' order by sequence`
-					: [];
 			const resultFiles =
 				answerExecutionId && row.execution_status === "completed"
 					? await sql<
@@ -1570,26 +1537,6 @@ export class PostgresWecomChannelV1
 								and e.event_type='result.file'
 							order by e.event_payload->>'fileId',e.sequence
 						) confirmed order by sequence::bigint`
-					: [];
-			// #2982：只有完成的回答读取思考过程。按顺序只取到累计约 20480 字节（最多 10000 条）的前缀，
-			// 读取量有界；没有读完时 Core 截短并附提示，答案照常发送。
-			const thinking =
-				answerExecutionId &&
-				row.acceptance_status === "accepted" &&
-				row.execution_status === "completed"
-					? await sql<
-							{ kind: string | null; text: string | null; total: string }[]
-						>`select kind,text,total from (
-							select e.event_payload->>'kind' as kind,
-								e.event_payload->>'text' as text,
-								e.sequence,
-								coalesce(sum(octet_length(e.event_payload->>'text')) over (order by e.sequence rows between unbounded preceding and 1 preceding),0) as before_bytes,
-								count(*) over () as total
-							from platform.conversation_events e
-							where e.execution_id=${row.execution_id}
-								and e.event_type='reasoning.delta'
-								and e.source='runtime'
-						) reasoning where before_bytes<20480 order by sequence limit 10000`
 					: [];
 			return {
 				receiptId: row.id,
@@ -1642,8 +1589,9 @@ export class PostgresWecomChannelV1
 				row.conversation_isolation_pending
 					? { conversationUnavailable: true }
 					: {}),
-				textDeltas: deltas.map((d) => d.event_payload.text ?? ""),
-				...(answerTooLong ? { answerTooLong: true } : {}),
+				textDeltas: deltas.complete || unready ? deltas.rows : [],
+				...(!deltas.complete ? { answerTooLong: true } : {}),
+				...(nativeStream ? { nativeStream: true as const } : {}),
 				conversationId: row.conversation_id,
 				executionId: row.execution_id,
 				media: resultFiles.flatMap((file) => {
@@ -1660,7 +1608,6 @@ export class PostgresWecomChannelV1
 							]
 						: [];
 				}),
-				...thinkingClaim(thinking),
 				// #3377：失败说明按已持久的受限原因分类；内部错误附执行的追踪编号。
 				...(row.execution_status === "failed"
 					? { failure: executionFailureFactsV1(row) }
@@ -1726,11 +1673,10 @@ export class PostgresWecomChannelV1
 				task_boundary: TaskAuthorizationBoundaryV1;
 				connection_authorization_fact: WecomConnectionAuthorizationFactV1 | null;
 				reply_handle: string;
-				created_at: Date;
-				execution_status: string;
+				stream_frame_seq: number;
 				last_sequence: string | null;
 			}[]
-		>`select r.id,r.execution_id,r.scope,r.actor_id,r.channel_revision,r.task_boundary,r.connection_authorization_fact,r.reply_handle,r.created_at,e.status as execution_status,(select max(t.sequence) from platform.conversation_events t where t.execution_id=e.execution_id)::text as last_sequence
+		>`select r.id,r.execution_id,r.scope,r.actor_id,r.channel_revision,r.task_boundary,r.connection_authorization_fact,r.reply_handle,r.stream_frame_seq,(select max(t.sequence) from platform.conversation_events t where t.execution_id=e.execution_id and t.event_type='text.delta')::text as last_sequence
     from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
     join platform.wecom_connections w on w.bot_id=r.connection_bot_id
     where ${progressReceiptEligible(this.#sql, this.#connectionHolderId)}
@@ -1746,60 +1692,25 @@ export class PostgresWecomChannelV1
 				? { connectionAuthorizationFact: row.connection_authorization_fact }
 				: {}),
 			replyHandle: row.reply_handle,
-			acceptedAt: row.created_at.toISOString(),
-			revision: JSON.stringify([row.execution_status, row.last_sequence]),
+			streamFrameSeq: row.stream_frame_seq,
+			revision: row.last_sequence ?? "",
 		}));
 	}
-	/**
-	 * #3377：一帧需要的已持久内容。阶段按 Contract 的推导从状态事件与最近 200 条调用事实得出
-	 * （与 Web 相同），正文与思考过程只读有界前缀。
-	 */
+	/** 只读取该轮的正文增量，不查询阶段、工具或推理事件。 */
 	async progressSnapshot(
 		candidate: WecomProgressCandidateV1,
 	): Promise<WecomProgressSnapshotV1 | null> {
-		const executionId = candidate.executionId;
-		const [execution] = await this.#sql<
-			{ status: string }[]
-		>`select e.status from platform.conversation_executions e join platform.wecom_receipts r on r.execution_id=e.execution_id where r.id=${candidate.receiptId} and e.execution_id=${executionId} and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
+		const [execution] = await this.#sql`
+			select r.id from platform.wecom_receipts r
+			where r.id=${candidate.receiptId} and r.execution_id=${candidate.executionId}
+			and r.reply_handle=${candidate.replyHandle} and r.actor_id=${candidate.actorId}
+			and r.channel_revision=${candidate.channelRevision}
+			and r.scope=${this.#sql.json({ ...candidate.scope })}
+			and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
 			and ${wecomContentOpen(this.#sql)}`;
 		if (!execution) return null;
-		const facts = await this.#sql<
-			{ event_type: string; event_payload: Record<string, unknown> }[]
-		>`select event_type,event_payload from platform.conversation_events where execution_id=${executionId} and event_type in ('execution.status','task.status','execution.operation') order by sequence desc limit 200`;
-		const phase = executionProgressPhaseV1(
-			facts.toReversed().map((row) => ({
-				type: row.event_type,
-				payload:
-					row.event_type === "execution.operation"
-						? row.event_payload.fact
-						: row.event_payload,
-			})),
-			execution.status,
-		);
-		const text = await readTextPrefix(this.#sql, executionId);
-		const thinking = await this.#sql<
-			{ kind: string | null; text: string | null; total: string }[]
-		>`select kind,text,total from (
-				select e.event_payload->>'kind' as kind,
-					e.event_payload->>'text' as text,
-					e.sequence,
-					coalesce(sum(octet_length(e.event_payload->>'text')) over (order by e.sequence rows between unbounded preceding and 1 preceding),0) as before_bytes,
-					count(*) over () as total
-				from platform.conversation_events e
-				where e.execution_id=${executionId}
-					and e.event_type='reasoning.delta'
-					and e.source='runtime'
-			) reasoning where before_bytes<20480 order by sequence limit 10000`;
-		const progressPhase: WecomProgressPhaseV1 | null =
-			phase?.kind === "tool"
-				? { kind: "tool", toolName: executionToolDisplayNameV1(phase.toolId) }
-				: phase;
-		return {
-			phase: progressPhase,
-			textDeltas: text.rows,
-			answerComplete: text.complete,
-			...thinkingClaim(thinking),
-		};
+		const text = await readTextPrefix(this.#sql, candidate.executionId, true);
+		return { textDeltas: text.rows, answerComplete: text.complete };
 	}
 	/** 预留进度帧时复核原执行仍在处理、终态回复窗口尚未开始，以及回执路由和连接租约仍有效。 */
 	async reserveStreamFrame(
@@ -1821,7 +1732,10 @@ export class PostgresWecomChannelV1
 				from platform.conversation_executions e, platform.wecom_connections w
 				where r.id=${candidate.receiptId} and r.reply_handle=${candidate.replyHandle}
 					and r.actor_id=${candidate.actorId} and r.scope=${sql.json({ ...candidate.scope })}
+					and r.channel_revision=${candidate.channelRevision}
+					and e.execution_id=${candidate.executionId}
 					and e.execution_id=r.execution_id and w.bot_id=r.connection_bot_id
+					and (r.stream_frame_seq=0) = ${candidate.streamFrameSeq === 0}
 					and ${progressReceiptEligible(sql, holderId)}
 				returning r.stream_frame_seq`;
 			return row ? row.stream_frame_seq : null;
