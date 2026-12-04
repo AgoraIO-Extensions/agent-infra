@@ -747,6 +747,30 @@ it.each([
 		["前文<think>外层\n<thought>内层", "</think>隐藏尾段", "</thought >后文"],
 		"前文后文",
 	],
+	[
+		["前文<think>思考开头", '</think mode="sample">隐藏尾段', "</think>后文"],
+		"前文后文",
+	],
+	[["前文<think>思考开头", "</think/>隐藏尾段", "</think>后文"], "前文后文"],
+	[
+		['前文 <thought note="字面说明 ', "<think>隐藏样本</think>后文"],
+		'前文 <thought note="字面说明 后文',
+	],
+	[
+		["前文 <thought note='字面说明 ", "<think>隐藏样本</think>后文"],
+		"前文 <thought note='字面说明 后文",
+	],
+	[
+		['前文示例 <think note="a>\n<thought>">', "普通后文</thought>后文"],
+		"前文示例 普通后文后文",
+	],
+	[["前文示例 <think note='a>\n<thought>'>", "普通后文"], "前文示例 普通后文"],
+	[
+		['前文 </think mode="sample"> </think/> 后文'],
+		'前文 </think mode="sample"> </think/> 后文',
+	],
+	[['前文\n<think note="x>隐藏', "</think>后文"], "前文"],
+	[["前文\n  <think note='x>隐藏"], "前文"],
 	[["前文<think>隔离样本", "</think>正文"], "前文正文"],
 	[["请使用 <think> 标签", "说明规则"], "请使用 标签说明规则"],
 	[["请使用 <th", "reshold> 参数"], "请使用 <threshold> 参数"],

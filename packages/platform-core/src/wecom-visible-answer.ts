@@ -36,10 +36,15 @@ const reasoningNames = [
 	"mm:think",
 ];
 const reasoningTag = reasoningNames.join("|");
-const reasoningTagAlternatives = reasoningNames.map((name) => `(${name})`);
+const reasoningTagAlternatives = reasoningNames
+	.map((name) => `(${name})`)
+	.join("|");
 const attributeAtom = `(?:[^"'<>]|"[^"]*"|'[^']*')`;
-const attributes = `(?:\\s${attributeAtom}*)?`;
-const tagEnd = `${attributes}/?>`;
+const openingTagEnd = `(?:\\s${attributeAtom}*)?/?>`;
+const findReasoningTag = new RegExp(
+	`</(?:${reasoningTagAlternatives})\\s*>|<(?:${reasoningTagAlternatives})${openingTagEnd}`,
+	"giu",
+);
 const reasoningNamePrefixes = new Set(
 	reasoningNames.flatMap((name) =>
 		[`<${name}`, `</${name}`].flatMap((start) =>
@@ -49,44 +54,69 @@ const reasoningNamePrefixes = new Set(
 		),
 	),
 );
-const incompleteTag = `(?:${[...reasoningNamePrefixes].join("|")}|</?(?:${reasoningTag})(?:\\s${attributeAtom}*(?:"[^"]*|'[^']*)?|/))$`;
-const findReasoningTag = new RegExp(
-	`<(/?)(?:${reasoningTagAlternatives.join("|")})${tagEnd}|${incompleteTag}`,
-	"giu",
-);
+const incompleteTag = `(?:${[...reasoningNamePrefixes].join("|")}|</(?:${reasoningTag})\\s*|<(?:${reasoningTag})(?:(\\s${attributeAtom}*(?:"[^"]*|'[^']*)?)|/))$`;
 
 const boundary = "(?![\\p{L}\\p{N}_])";
-const lineReasoningOpening = `(?:^|\\n)[ \\t]*<(?:${reasoningTag})${attributes}(?<!/)>`;
 const lineTagBoundary = /(?:^|\n)[ \t]*(?=<)/gu;
 
 type ReasoningRange = { start: number; end: number };
+type ReasoningToken = ReasoningRange & {
+	nameIndex: number;
+	kind: "open" | "close" | "selfClosing";
+};
 type ReasoningOpening = { start: number; end?: number; firstClose?: number };
 
-function parseReasoningTags(text: string) {
+function scanReasoningTags(text: string): ReasoningToken[] {
+	const tokens: ReasoningToken[] = [];
+	for (const tag of text.matchAll(findReasoningTag)) {
+		// Each spelling, including its Unicode case equivalents, matches one alternative.
+		const alternative =
+			tag.findIndex((value, index) => index > 0 && value !== undefined) - 1;
+		const closing = alternative < reasoningNames.length;
+		tokens.push({
+			nameIndex: alternative % reasoningNames.length,
+			kind: closing ? "close" : tag[0].endsWith("/>") ? "selfClosing" : "open",
+			start: tag.index,
+			end: tag.index + tag[0].length,
+		});
+	}
+	return tokens;
+}
+
+function scanIncompleteReasoningTag(
+	text: string,
+	tokens: readonly ReasoningToken[],
+) {
+	// An incomplete quote can hide later tokens provisionally, but cannot consume them.
+	const matcher = new RegExp(incompleteTag, "giu");
+	let match = matcher.exec(text);
+	for (const token of tokens) {
+		if (!match || match.index < token.start) break;
+		if (match.index >= token.end) continue;
+		matcher.lastIndex = token.end;
+		match = matcher.exec(text);
+	}
+	if (match)
+		return {
+			start: match.index,
+			hasAttributeAngle: match[1]?.includes(">") === true,
+		};
+}
+
+function parseReasoningTags(tokens: readonly ReasoningToken[]) {
 	const openings: ReasoningOpening[] = [];
 	const pending = new Map<number, ReasoningRange[]>();
 	const firstCloseByName = new Map<number, number>();
-	let incompleteStart: number | undefined;
-	for (const tag of Array.from(text.matchAll(findReasoningTag)).reverse()) {
-		const slash = tag[1];
-		if (slash === undefined) {
-			incompleteStart = tag.index;
-			continue;
-		}
-		// The matched alternative is the same even for Unicode-equivalent spellings.
-		const nameIndex = tag.findIndex(
-			(value, index) => index >= 2 && value !== undefined,
-		);
+	for (const { kind, nameIndex, start, end } of tokens.toReversed()) {
 		const closers = pending.get(nameIndex) ?? [];
-		const end = tag.index + tag[0].length;
-		if (slash) {
-			closers.push({ start: tag.index, end });
+		if (kind === "close") {
+			closers.push({ start, end });
 			pending.set(nameIndex, closers);
 			firstCloseByName.set(nameIndex, end);
 		} else {
 			openings.push({
-				start: tag.index,
-				end: tag[0].endsWith("/>") ? end : closers.pop()?.end,
+				start,
+				end: kind === "selfClosing" ? end : closers.pop()?.end,
 				firstClose: firstCloseByName.get(nameIndex),
 			});
 		}
@@ -96,7 +126,6 @@ function parseReasoningTags(text: string) {
 		orphanClosers: [...pending.values()]
 			.flat()
 			.sort((left, right) => left.start - right.start),
-		incompleteStart,
 	};
 }
 
@@ -140,11 +169,13 @@ function removeReasoningRanges(
 /** Project the available prefix, withholding text after a possible reasoning opener. */
 export function projectWecomVisibleDeltas(deltas: readonly string[]): string {
 	const text = deltas.join("");
-	const { openings, orphanClosers, incompleteStart } = parseReasoningTags(text);
+	const tokens = scanReasoningTags(text);
+	const { openings, orphanClosers } = parseReasoningTags(tokens);
+	const incomplete = scanIncompleteReasoningTag(text, tokens);
 	const ranges = reasoningRanges(openings, text.length);
 	const extraRanges: ReasoningRange[] = [];
-	if (incompleteStart !== undefined)
-		extraRanges.push({ start: incompleteStart, end: text.length });
+	if (incomplete)
+		extraRanges.push({ start: incomplete.start, end: text.length });
 
 	let nextRange = 0;
 	let nextCloser = 0;
@@ -196,9 +227,7 @@ const completedToolPatterns = [
 	),
 	/(?<![^\n\r.!?:])[ \t]*<function\b[^>]*\bname\s*=[^>]*>.*?<\/function>/gisu,
 ];
-const finalPatterns = [
-	new RegExp(`${lineReasoningOpening}.*$`, "gisu"),
-	new RegExp(`</?(?:${reasoningTag})${tagEnd}\\s*`, "giu"),
+const finalToolPatterns = [
 	new RegExp(
 		`</${namespace}(?:${[...toolNames, "function"].join("|")})>\\s*`,
 		"giu",
@@ -282,16 +311,43 @@ function stripCompletedTools(
 	return { text, boundaries };
 }
 
+function stripRemainingReasoningTags(text: string): string {
+	const tokens = scanReasoningTags(text);
+	const incomplete = scanIncompleteReasoningTag(text, tokens);
+	if (tokens.length === 0 && !incomplete?.hasAttributeAngle) return text;
+	const lineStarts = new Map<number, number>();
+	for (const prefix of text.matchAll(lineTagBoundary))
+		lineStarts.set(prefix.index + prefix[0].length, prefix.index);
+
+	const incompleteBoundary = incomplete?.hasAttributeAngle
+		? lineStarts.get(incomplete.start)
+		: undefined;
+	const removed: ReasoningRange[] = [];
+	for (const { kind, start, end } of tokens) {
+		if (incompleteBoundary !== undefined && start >= incompleteBoundary) break;
+		const lineStart = lineStarts.get(start);
+		if (kind === "open" && lineStart !== undefined)
+			return removeReasoningRanges(text.slice(0, lineStart), removed);
+
+		const whitespace = /^\s*/u.exec(text.slice(end))?.[0].length ?? 0;
+		removed.push({ start, end: end + whitespace });
+	}
+	return removeReasoningRanges(text.slice(0, incompleteBoundary), removed);
+}
+
 /** Hide matched reasoning and keep the remaining Hermes completion stages in order. */
 export function cleanWecomFinalAnswer(text: string): string {
-	const { openings } = parseReasoningTags(text);
+	const { openings } = parseReasoningTags(scanReasoningTags(text));
 	const ranges = reasoningRanges(openings);
 	const boundaries = coveredLineBoundaries(text, openings, ranges);
 	const cleaned = stripCompletedTools(
 		removeReasoningRanges(text, ranges),
 		boundaries,
 	);
-	let visible = cleaned.text.slice(0, cleaned.boundaries[0]);
-	for (const pattern of finalPatterns) visible = visible.replace(pattern, "");
+	let visible = stripRemainingReasoningTags(
+		cleaned.text.slice(0, cleaned.boundaries[0]),
+	);
+	for (const pattern of finalToolPatterns)
+		visible = visible.replace(pattern, "");
 	return visible.trim();
 }

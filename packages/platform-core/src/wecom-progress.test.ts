@@ -143,6 +143,10 @@ describe("normal WeCom stream", () => {
 			"",
 		],
 		["<think>隐藏<THINK source='a>b'>内层</think >仍隐藏", ""],
+		['<think>隐藏</think mode="sample">仍隐藏</think>正文', "正文"],
+		["<think>隐藏</think/>仍隐藏</think>正文", "正文"],
+		['<thought note="残缺引号 <think>隐藏</think>正文', ""],
+		['<think note="a>\n<thought>">隐藏</think>正文', "正文"],
 		['<thought source="a>b"/>正常后文', "正常后文"],
 		['<threshold source="a>b">普通标记', '<threshold source="a>b">普通标记'],
 	])("preserves visibility for every split of %s", (body, visibleBody) => {
@@ -268,6 +272,38 @@ describe("normal WeCom stream", () => {
 				"</thought >后文",
 			],
 			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "an attributed closing lookalike",
+			deltas: [
+				"前文<think>思考开头",
+				'</think mode="sample">隐藏尾段',
+				"</think>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "a self-closing closing lookalike",
+			deltas: ["前文<think>思考开头", "</think/>隐藏尾段", "</think>后文"],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "a dangling attribute quote followed by a complete reasoning block",
+			deltas: ['前文 <thought note="字面说明 ', "<think>隐藏样本</think>后文"],
+			updates: ["前文 ", null],
+		},
+		{
+			name: "an unfinished line-start attribute with a later closing tag",
+			deltas: ['前文\n<think note="x>隐藏', "</think>后文"],
+			updates: ["前文\n", null],
+		},
+		{
+			name: "a quoted line that looks like a reasoning tag",
+			deltas: [
+				'前文示例 <think note="a>\n<thought>">',
+				"普通后文</thought>后文",
+			],
+			updates: ["前文示例 ", null],
 		},
 		{
 			name: "a bare literal opening tag stays ambiguous until completion",
