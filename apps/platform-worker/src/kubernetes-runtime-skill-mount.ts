@@ -52,16 +52,13 @@ export function skillHubVolumeMountV1(
 	};
 }
 
-export function skillHubRuntimeBindingV1(
-	value: Pick<
-		AgentWorkloadDesiredV1,
-		| "agentId"
-		| "configRevision"
-		| "skillGenerationId"
-		| "skills"
-		| "skillAppliedBindings"
-	>,
-) {
+export function skillHubRuntimeBindingV1(value: {
+	readonly agentId: string;
+	readonly configRevision: number;
+	readonly skillGenerationId?: string;
+	readonly skills?: readonly unknown[];
+	readonly skillAppliedBindings?: string;
+}) {
 	if (
 		value.skillGenerationId === undefined &&
 		value.skills === undefined &&
@@ -79,6 +76,8 @@ export function skillHubRuntimeBindingV1(
 		const first = value.skills[0];
 		if (
 			!first ||
+			typeof first !== "object" ||
+			!("agentVersion" in first) ||
 			value.skillAppliedBindings === undefined ||
 			typeof value.skillAppliedBindings !== "string"
 		)
