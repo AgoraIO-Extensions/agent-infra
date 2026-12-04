@@ -310,7 +310,7 @@ it("renders a verified Pi checkpoint Sandbox without provisioning or mounting a 
 	});
 	expect(receipt.retainedPVC).toBeNull();
 	expect(receipt.removed.map(({ resource }) => resource)).toEqual(
-		expect.arrayContaining(failed.resources),
+		expect.arrayContaining([...failed.resources]),
 	);
 	expect(client.resources.size).toBe(0);
 	await expect(

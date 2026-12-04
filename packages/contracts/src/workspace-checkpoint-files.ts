@@ -157,6 +157,11 @@ export const WorkspaceCheckpointControlAdmissionV1Schema = z.strictObject({
 	grant: WorkspaceCheckpointControlGrantV1Schema,
 	retryUnstarted: z.boolean().optional(),
 });
+export const WorkspaceCheckpointControlAdmissionResultV1Schema = z.strictObject(
+	{
+		outcome: z.enum(["execute", "verify"]),
+	},
+);
 
 export const WorkspaceCheckpointControlGrantClaimsV1Schema = z.strictObject({
 	issuer: z.string().min(1).max(512),
@@ -213,6 +218,26 @@ const unavailable = {
 };
 
 export const workspaceCheckpointFilePathsV1 = {
+	[workspaceCheckpointControlAdmissionPathV1]: {
+		post: {
+			operationId: "admitWorkspaceCheckpointControl",
+			description:
+				"Admit an original Pod's checkpoint side effect under the live Worker lease",
+			security,
+			requestBody: {
+				required: true,
+				content: {
+					"application/json": {
+						schema: WorkspaceCheckpointControlAdmissionV1Schema,
+					},
+				},
+			},
+			responses: {
+				"200": jsonResponse(WorkspaceCheckpointControlAdmissionResultV1Schema),
+				"404": unavailable,
+			},
+		},
+	},
 	[root]: {
 		post: {
 			operationId: "reserveWorkspaceCheckpoint",

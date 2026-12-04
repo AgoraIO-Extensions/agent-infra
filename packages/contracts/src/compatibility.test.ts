@@ -625,6 +625,42 @@ function restorePreAgentApiManagementContract(value: {
 }
 
 describe("contract compatibility command", () => {
+	it("admits only the optional negotiated workspace checkpoint status", async () => {
+		const current = JSON.parse(
+			await readFile(
+				new URL(
+					"../artifacts/openapi/pilot-browser.v2.openapi.json",
+					import.meta.url,
+				),
+				"utf8",
+			),
+		);
+		const detail = (document: typeof current) =>
+			document.components.schemas.ConversationDetailProjectionV2;
+		const previous = structuredClone(current);
+		delete detail(previous).properties.workspaceCheckpointStatus;
+		const directory = await mkdtemp(
+			resolve(tmpdir(), "checkpoint-status-compat-"),
+		);
+		const previousPath = resolve(directory, "previous.json");
+		const currentPath = resolve(directory, "current.json");
+		try {
+			await writeFile(previousPath, JSON.stringify(previous));
+			await writeFile(currentPath, JSON.stringify(current));
+			expect(comparePaths(currentPath, previousPath).status).toBe(0);
+			expect(comparePaths(previousPath, currentPath).status).toBe(1);
+			detail(current).required.push("workspaceCheckpointStatus");
+			await writeFile(currentPath, JSON.stringify(current));
+			expect(comparePaths(currentPath, previousPath).status).toBe(1);
+			detail(current).required.pop();
+			detail(current).properties.workspaceCheckpointStatus.enum.push("other");
+			await writeFile(currentPath, JSON.stringify(current));
+			expect(comparePaths(currentPath, previousPath).status).toBe(1);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
 	it("checks the rest of the OpenAPI contract after the external-service paths are added", async () => {
 		const previousPath = fixturePath("openapi-base");
 		const current = JSON.parse(await readFile(previousPath, "utf8"));
@@ -4391,6 +4427,11 @@ describe("contract compatibility command", () => {
 				) as Document;
 				if (item.artifact === "pilot-browser.v2") {
 					// This historical fixture predates the negotiated checkpoint event.
+					const detail = current.components.schemas
+						.ConversationDetailProjectionV2 as {
+						properties: Record<string, unknown>;
+					};
+					delete detail.properties.workspaceCheckpointStatus;
 					removeConversationReadOption(
 						current.components.schemas,
 						(option) =>
