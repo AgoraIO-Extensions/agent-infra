@@ -2,7 +2,7 @@
 // Read-only NetworkPolicy enforcement gate (Engineering Spec §10.1, ADR-0049, #4351).
 // It never creates probes or writes to the cluster; it only checks approved evidence.
 import { networkEvidenceMaxAgeMsV1 as maxEvidenceAgeMs, verifiedMaintenanceAcsSampleV1 } from "../../packages/platform-core/src/maintenance-network-evidence.ts";
-import { activeWorkerSpecs } from "./active-codex-trial.ts";
+import { activeWorkerSpecs, isolatedAckMirrorPrefix } from "./active-codex-trial.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -18,7 +18,6 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { privateJson } from "./private-input.ts";
-import { isolatedAckMirrorPrefix, targetReference } from "../release/image-mirror.ts";
 import { configurationMount, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { workerNetworkFields } from "./chart/files/worker-network-fields.mjs";
 import {
@@ -1660,7 +1659,7 @@ export function validateCodexTrialNetworkScope({
 			/^sha256:[a-f0-9]{64}$/u.test(workerPublication.digest) &&
 			workerPublication.source === officialWorker + "@" + workerPublication.digest &&
 			(workerImage === workerPublication.source ||
-				workerImage === targetReference(isolatedAckMirrorPrefix, { name: "platform-worker", digest: workerPublication.digest }).pinned);
+				workerImage === `${isolatedAckMirrorPrefix}/platform-worker@${workerPublication.digest}`);
 	if (namespace !== "ack-community-m1-4405" || !/^[a-f0-9]{40}$/u.test(source) ||
 		target?.sourceCommit !== source || target.namespace !== namespace || bootstrap?.namespace !== namespace ||
 		!uidPattern.test(target.clusterUid) || !uidPattern.test(target.namespaceUid) || !uidPattern.test(target.installationId) ||
