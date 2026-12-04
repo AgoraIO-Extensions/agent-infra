@@ -325,13 +325,14 @@ const failureClasses: [RegExp, string][] = [
 ];
 
 /** Turns crane output into a fixed code that names the failing side and kind, never the host or the raw message. */
-export function copyFailureReason(output: string, targetHost: string, sourceHosts: string[] = ["ghcr.io"]) {
-	if (/\bDIGEST_INVALID\b/u.test(output)) return "MIRROR_DIGEST_MISMATCH";
+export function copyFailureReason(output: string, targetHost: string, sourceHosts: string[] = ["ghcr.io"], timedOut = false) {
 	const side = output.includes(targetHost)
 		? "TARGET"
 		: sourceHosts.some((host) => output.includes(host)) || /githubusercontent\.com/u.test(output)
 			? "SOURCE"
 			: "REGISTRY";
+	if (timedOut) return `MIRROR_${side}_TIMEOUT`;
+	if (/\bDIGEST_INVALID\b/u.test(output)) return "MIRROR_DIGEST_MISMATCH";
 	const kind = failureClasses.find(([pattern]) => pattern.test(output))?.[1];
 	return kind ? `MIRROR_${side}_${kind}` : "MIRROR_COPY_FAILED";
 }
@@ -468,8 +469,8 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				try {
 					command(crane, ["copy", source, tag], { env });
 				} catch (error) {
-					const stderr = (error as { stderr?: Buffer }).stderr?.toString("utf8") ?? "";
-					throw new Error(copyFailureReason(stderr, prefix.split("/")[0] as string, sourceHosts));
+					const { code, stderr } = error as NodeJS.ErrnoException & { stderr?: Buffer };
+					throw new Error(copyFailureReason(stderr?.toString("utf8") ?? "", prefix.split("/")[0] as string, sourceHosts, code === "ETIMEDOUT"));
 				}
 			},
 		}, Date.now, sources);
