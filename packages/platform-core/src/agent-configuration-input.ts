@@ -1102,16 +1102,19 @@ export function parseInitialCommand(
 export function parseActorContext(
 	actorContext: unknown,
 ): AgentConfigurationActorContextV1 {
-	const values = exactObject(actorContext, [
-		"schemaVersion",
-		"actorId",
-		"rawRequestDigest",
-	]);
+	const values = exactObject(
+		actorContext,
+		["schemaVersion", "actorId", "rawRequestDigest"],
+		["identityRevision"],
+	);
+	const identityRevision = values.identityRevision;
 	if (
 		values.schemaVersion !== 1 ||
 		!isText(values.actorId, idMaxBytes) ||
 		typeof values.rawRequestDigest !== "string" ||
-		!/^[a-f0-9]{64}$/.test(values.rawRequestDigest)
+		!/^[a-f0-9]{64}$/.test(values.rawRequestDigest) ||
+		(Object.hasOwn(values, "identityRevision") &&
+			!isText(identityRevision, idMaxBytes))
 	) {
 		invalidCommand();
 	}
@@ -1119,5 +1122,6 @@ export function parseActorContext(
 		schemaVersion: 1,
 		actorId: values.actorId,
 		rawRequestDigest: values.rawRequestDigest,
+		...(typeof identityRevision === "string" ? { identityRevision } : {}),
 	};
 }

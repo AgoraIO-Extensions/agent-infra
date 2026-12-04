@@ -2,10 +2,21 @@ import {
 	AgentProjectionV2Schema,
 	PilotProtocolErrorV1Schema,
 } from "@agent-infra/contracts/pilot";
-import { AgentConfigurationError } from "@agent-infra/platform-core";
+import {
+	AgentConfigurationError,
+	type AgentConfigurationRecord,
+	type AgentManagementStateV1,
+	createAgentConfigurationUseCaseV1,
+} from "@agent-infra/platform-core";
+import {
+	FakeAgentConfigurationAdmissionsV1,
+	FakeAgentConfigurationTransactionV1,
+} from "@agent-infra/platform-core/testing";
 import { describe, expect, it, vi } from "vitest";
 
 import { createPlatformHealthApp } from "../app.js";
+import { createDeploymentAuthorizationAdmission } from "../deployment-authorization.js";
+import { createDeploymentIdentityScope } from "../deployment-identity.js";
 import { registerV2ConfigurationRoutes } from "./v2-configuration-routes.js";
 
 const identity = {
@@ -122,6 +133,232 @@ describe("V2 configuration routes", () => {
 		);
 		expect(update).not.toHaveBeenCalled();
 	});
+});
+
+describe("saving models with a persisted Key and current Owner authorization", () => {
+	it.each([
+		{ scenario: "stable Owner identity", status: 200 },
+		{
+			scenario: "changed identity revision",
+			status: 409,
+			code: "INVALID_REQUEST",
+		},
+		{ scenario: "disabled Owner", status: 503, code: "DEPENDENCY_UNAVAILABLE" },
+		{
+			scenario: "expired Owner session",
+			status: 503,
+			code: "DEPENDENCY_UNAVAILABLE",
+		},
+		{ scenario: "Owner removed", status: 404, code: "RESOURCE_UNAVAILABLE" },
+	])(
+		"returns $status after verification with $scenario",
+		async ({ scenario, status, code }) => {
+			const shared = {
+				optionId: "shared:gpt-5",
+				endpointId: "shared",
+				modelId: "gpt-5",
+				reasoningLevels: ["medium"],
+			};
+			const added = { ...shared, optionId: "trial:gpt-5", endpointId: "trial" };
+			const modelConfiguration = {
+				options: [shared, added],
+				defaultOptionId: shared.optionId,
+				defaultReasoningLevel: "medium",
+			};
+			const record: AgentConfigurationRecord = {
+				schemaVersion: 3,
+				agentId: "agent-1",
+				revision: 4,
+				source: {
+					kind: "standard",
+					templateId: "template-1",
+					imageDigest: `sha256:${"a".repeat(64)}`,
+					admissionRevision: "template-r1",
+					allowedEnvironmentKeys: [],
+					allowedSecretKeys: [],
+					platformManagedKeys: [],
+					connectionEnabled: false,
+				},
+				modelConfiguration: {
+					...modelConfiguration,
+					options: [shared],
+					catalogRevision: "catalog-r1",
+				},
+				environment: [],
+				secrets: [],
+				channels: [],
+				channelRevision: "channels-r1",
+			};
+			const management: AgentManagementStateV1 = {
+				schemaVersion: 1,
+				applicationId: "application-1",
+				agentId: record.agentId,
+				applicantId: identity.userId,
+				status: "available",
+				revision: 7,
+				approvalRevision: 1,
+				decisionReason: null,
+				serviceAvailability: "ready",
+				desiredState: "running",
+				workloadRevision: 1,
+				fence: 1,
+				ownerIds: [identity.userId],
+				availability: [],
+				failureCode: null,
+			};
+			const agentAuthorizationRevision = "stored-agent-authorization";
+			const transaction = new FakeAgentConfigurationTransactionV1(record, {
+				managementState: management,
+				authorizationRevision: agentAuthorizationRevision,
+				keyVersion: 1,
+			});
+			const identityAdapter = {
+				resolve: vi.fn().mockResolvedValue(identity),
+				hydrateUsers: vi.fn().mockResolvedValue([]),
+			};
+			const scope = createDeploymentIdentityScope(identityAdapter);
+			const readVersionedAuthority = vi.fn().mockResolvedValue({
+				outcome: "found",
+				configuration: record,
+				management,
+				authorizationRevision: agentAuthorizationRevision,
+			});
+			const authorizationAdmission = createDeploymentAuthorizationAdmission({
+				identityScope: scope,
+				configurationQuery: { readVersionedAuthority },
+				loadAuthorityContext: async () => ({
+					schemaVersion: 1,
+					users: [{ userId: identity.userId, accountStatus: "active" }],
+					organizationIds: identity.organizationIds,
+				}),
+			});
+			const unusedAdmissions = new FakeAgentConfigurationAdmissionsV1({
+				authorizations: [],
+				models: [],
+				modelCredentials: [],
+			});
+			const encrypt = vi.fn();
+			const configuration = createAgentConfigurationUseCaseV1({
+				transaction,
+				authorizationAdmission,
+				imageAdmission: unusedAdmissions,
+				modelAdmission: unusedAdmissions,
+				secretAdmission: unusedAdmissions,
+				channelAdmission: unusedAdmissions,
+				keylessModelAdmission: {
+					admitModels: async ({ requested }) => ({
+						...requested,
+						catalogRevision: "catalog-r1",
+					}),
+				},
+				defaultRelayKey: {
+					confirmUsage: async () => "authorized",
+					current: async () => transaction.snapshot().keyVersion,
+					currentIdentity: (traceId) => scope.currentIdentity(traceId),
+					candidates: vi.fn(),
+					verify: vi.fn(),
+					encrypt,
+				},
+			});
+			const workerRead = vi.fn().mockImplementation(async () => {
+				switch (scenario) {
+					case "changed identity revision":
+						identityAdapter.resolve.mockResolvedValue({
+							...identity,
+							authorizationRevision: agentAuthorizationRevision,
+						});
+						break;
+					case "disabled Owner":
+						identityAdapter.resolve.mockResolvedValue({
+							...identity,
+							accountStatus: "disabled",
+						});
+						break;
+					case "expired Owner session":
+						identityAdapter.resolve.mockResolvedValue(null);
+						break;
+					case "Owner removed":
+						readVersionedAuthority.mockResolvedValue({
+							outcome: "unavailable",
+						});
+						break;
+				}
+				return {
+					schemaVersion: 1,
+					agentId: record.agentId,
+					configurationRevision: record.revision,
+					keyVersion: 1,
+					candidates: [shared, added].map(
+						({ optionId: _, ...candidate }) => candidate,
+					),
+					verification: "verified",
+				};
+			});
+			const app = createPlatformHealthApp();
+			app.use("*", async (context, next) => {
+				await scope.requestScope(context.req.raw, next);
+			});
+			registerV2ConfigurationRoutes(app, {
+				identity: identityAdapter,
+				configuration,
+				configurationQuery: {
+					read: vi.fn().mockResolvedValue({
+						outcome: "found",
+						configuration: {
+							revision: record.revision,
+							modelOptions: [shared],
+						},
+					}),
+				},
+				readAgentProjection: vi.fn().mockResolvedValue(agentProjection),
+				prepareSecretReplacements: vi.fn(),
+				savedKeyCandidates: { read: workerRead },
+			});
+			const response = await app.request(
+				"/api/v2/agents/agent-1/configuration/saved-model",
+				{
+					method: "PUT",
+					headers: {
+						"content-type": "application/json",
+						"Idempotency-Key": "saved-model-5125",
+					},
+					body: JSON.stringify({
+						schemaVersion: 4,
+						expectedConfigurationRevision: record.revision,
+						expectedKeyVersion: 1,
+						coOwnerIds: [identity.userId],
+						availability: [],
+						modelConfiguration,
+					}),
+				},
+			);
+			expect(workerRead).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					verify: [
+						{
+							endpointId: added.endpointId,
+							modelId: added.modelId,
+							reasoningLevel: "medium",
+						},
+					],
+				}),
+			);
+			expect(response.status).toBe(status);
+			if (code) expect(await response.json()).toMatchObject({ code });
+			const commits = status === 200 ? 1 : 0;
+			expect(transaction.snapshot()).toMatchObject({
+				commitCount: commits,
+				keyVersion: 1,
+				authorizationRevision: agentAuthorizationRevision,
+				configuration: {
+					revision: record.revision + commits,
+					modelConfiguration:
+						status === 200 ? modelConfiguration : record.modelConfiguration,
+				},
+			});
+			expect(encrypt).not.toHaveBeenCalled();
+		},
+	);
 });
 
 describe("V2 configuration routes with a re-submitted default Relay Key (#2421)", () => {

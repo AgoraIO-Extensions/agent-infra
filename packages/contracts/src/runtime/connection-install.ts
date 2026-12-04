@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { OpaqueIdV1Schema } from "../index.ts";
+import {
+	ConnectionOAuthClientIdV1Schema,
+	OpaqueIdV1Schema,
+} from "../common.ts";
 import {
 	RuntimeOAuthAuthorizedRequestV1Schema,
 	RuntimeOAuthConfigurationV1Schema,
@@ -169,7 +172,7 @@ export type ConnectionRegistrationTemplateV1 = z.infer<
 /** Exact EP-1060 registration DTO (15 fields); first registration has no principal. */
 export const ConnectionRegistrationReceiptV1Schema = z.strictObject({
 	registrationKey: ConnectionRegistrationKeyV1Schema,
-	clientId: installIdentifier,
+	clientId: ConnectionOAuthClientIdV1Schema,
 	clientName: z.string().min(1).max(100),
 	clientStatus: z.string().min(1).max(64),
 	configFingerprint: hex64,
@@ -259,7 +262,7 @@ export const ConnectionManualInstallDescriptorV1Schema = z.strictObject({
 	readbackContract: reference,
 	registrationKey: ConnectionRegistrationKeyV1Schema,
 	consumerId: installIdentifier,
-	clientId: installIdentifier,
+	clientId: ConnectionOAuthClientIdV1Schema,
 	instanceId: installIdentifier,
 	configuration: z.strictObject({
 		ref: OpaqueIdV1Schema.max(512),
@@ -323,7 +326,7 @@ export const ConnectionManualConfirmCandidateV1Schema = z.strictObject({
 		issuer: httpsUrl({ origin: false }),
 		registrationKey: ConnectionRegistrationKeyV1Schema,
 		principalId: installIdentifier,
-		clientId: installIdentifier,
+		clientId: ConnectionOAuthClientIdV1Schema,
 		consumerId: installIdentifier,
 		instanceId: installIdentifier,
 		redirectUri: httpsUrl({ origin: false }),
@@ -413,7 +416,7 @@ export const ConnectionInstallCommandRequestV1Schema = z.strictObject({
 	expected: z
 		.strictObject({
 			consumerId: installIdentifier,
-			clientId: installIdentifier,
+			clientId: ConnectionOAuthClientIdV1Schema,
 			instanceId: installIdentifier,
 		})
 		.optional(),

@@ -974,3 +974,14 @@ test("qualification rechecks the successor after preparation before invoking the
 		2,
 	);
 });
+
+test("the protected maintenance entry distinguishes a recovery candidate from the active Codex template", async (t) => {
+	const fixture = maintenanceFixture(t, {
+		action: "qualify-codex-recovery",
+		liveDigest: newDigest,
+	});
+	assert.equal(await fixture.start(), 1);
+	assert.deepEqual(fixture.stderr, ["ACK_4405_RECOVERY_INPUT_INVALID"]);
+	assert.deepEqual(fixture.qualificationRuns, []);
+	assert.deepEqual(fixture.writes, []);
+});

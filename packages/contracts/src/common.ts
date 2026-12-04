@@ -13,6 +13,10 @@ const rfc3339Timestamp = new RegExp(
 
 export const SchemaVersionV1Schema = z.literal(1);
 export const OpaqueIdV1Schema = nonEmptyString();
+/** Original client identifier returned by Connection's EP-1060. */
+export const ConnectionOAuthClientIdV1Schema = z
+	.string()
+	.regex(/^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/);
 export const Rfc3339TimestampV1Schema = z
 	.string()
 	.regex(rfc3339Timestamp)
