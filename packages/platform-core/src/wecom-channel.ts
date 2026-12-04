@@ -45,10 +45,7 @@ import {
 	wecomReplyTimeoutTextV1,
 } from "./wecom-reply-text.js";
 
-import {
-	cleanWecomFinalAnswer,
-	projectWecomVisibleDeltas,
-} from "./wecom-visible-answer.js";
+import { cleanWecomFinalAnswer } from "./wecom-visible-answer.js";
 
 const wecomInputMaxBytes = 32_768;
 
@@ -260,6 +257,7 @@ export interface WecomConnectionFenceV1 {
 }
 export interface WecomAcceptancePlanV1 {
 	readonly connectionFence?: WecomConnectionFenceV1;
+	readonly limitQueueToReplyWindow?: true;
 	readonly message: WecomMessageV1;
 	readonly authority: WecomAuthorityV1;
 	readonly eventKey: string;
@@ -631,7 +629,14 @@ export function createWecomChannelV1(dependencies: {
 				eventKey,
 				conversationKey,
 				requestDigest,
-				...(connectionFence ? { connectionFence } : {}),
+				...(connectionFence
+					? {
+							connectionFence,
+							...(!activeText
+								? { limitQueueToReplyWindow: true as const }
+								: {}),
+						}
+					: {}),
 			};
 			const replyOpen = () => {
 				if (Date.parse(message.replyExpiresAt) <= now().getTime())
@@ -1084,6 +1089,8 @@ export interface WecomSendPortV1 {
 	send(input: {
 		/** Set only for a durably selected active result. */
 		readonly activeChannelRevision?: string;
+		/** Durable cutoff for a managed native passive attempt. */
+		readonly streamExpiresAt?: string;
 		readonly scope: WecomScopeV1;
 		readonly replyHandle: string;
 		readonly text: string;
@@ -1178,6 +1185,8 @@ export const wecomAttachmentMergedTextV1 =
 export { wecomReplyTimeoutTextV1 } from "./wecom-reply-text.js";
 /** 回复有效期结束前多久领取仍未就绪的回执，用来发送超时提示（#3077）。 */
 export const wecomReplyTimeoutNoticeLeadMsV1 = 30_000;
+/** Fixed Hermes native-stream safety policy with reply keepalive disabled. */
+export const wecomNativeStreamSafeDurationMsV1 = 330_000;
 /**
  * #3377：投递前复核遇到依赖暂时不可用时的有界指数退避（工程 Spec §14.2.4）：首次 1 秒、上限
  * 15 秒。回执每次领取都会推进 fence，因此按 fence 计算，进程重启也不会重新从头密集重试。
@@ -1432,9 +1441,7 @@ export function createWecomDeliveryV1(dependencies: {
 		if (windowNotice)
 			return composeWecomBoundedTextV1({
 				answer: partialWecomAnswerV1(
-					claim.nativeStream
-						? projectWecomVisibleDeltas(claim.textDeltas)
-						: claim.textDeltas.join(""),
+					claim.textDeltas.join(""),
 					dependencies.answerReferences,
 				),
 				answerComplete: !claim.answerTooLong,
@@ -1471,7 +1478,7 @@ export function createWecomDeliveryV1(dependencies: {
 	) {
 		const prepared = await dependencies.store.prepareNotice(
 			claim,
-			activeTarget ? "window_notice" : undefined,
+			claim.nativeStream || activeTarget ? "window_notice" : undefined,
 			unsubmitted,
 		);
 		if (prepared === "changed") {
@@ -1487,6 +1494,9 @@ export function createWecomDeliveryV1(dependencies: {
 			status = await dependencies.sender.send({
 				scope: claim.scope,
 				replyHandle: claim.replyHandle,
+				...(claim.nativeStream
+					? { streamExpiresAt: claim.replyExpiresAt }
+					: {}),
 				text: wecomExecutionFailureTextV1(
 					"internal_error",
 					claim.traceId ?? claim.receiptId,
@@ -1671,7 +1681,11 @@ export function createWecomDeliveryV1(dependencies: {
 					? claim.mergedIntoAttachment
 						? "已合并处理，回复见本批最后一条附件消息"
 						: wecomAttachmentMergedTextV1
-					: (queueOutcome ?? stoppingNotice ?? replyText(claim, windowNotice)));
+					: (queueOutcome ??
+						stoppingNotice ??
+						(claim.nativeStream && windowNotice
+							? windowNotice
+							: replyText(claim, windowNotice))));
 			// #3229：只有完成的回答带结果文件。先规划哪些文件会发送（文本先于媒体），再把回答中的
 			// `sandbox:` 引用改写为文件名与说明；不支持媒体的回复方式去掉结果文件，文本照常发送。
 			let media: readonly WecomOutboundMediaV1[] = [];
@@ -1721,8 +1735,11 @@ export function createWecomDeliveryV1(dependencies: {
 					text,
 					...(active ? { activeChannelRevision: claim.channelRevision } : {}),
 					...(emptyNativeAnswer ? { closeEmptyStream: true as const } : {}),
-					...(stoppingNotice && !active
-						? { appendToAcceptedStream: true as const }
+					...(claim.nativeStream && !active
+						? {
+								streamExpiresAt: claim.replyExpiresAt,
+								...(timedOut ? { appendToAcceptedStream: true as const } : {}),
+							}
 						: {}),
 					...(steer && reserveBusyNotice
 						? { reserveNativeControl: () => reserveBusyNotice(steer) }
@@ -1762,7 +1779,9 @@ export function createWecomDeliveryV1(dependencies: {
 				return true;
 			}
 			if (status === "stream_ack_unknown") {
-				await dependencies.store.defer(claim, 0, "stream_ack_unknown");
+				if (intent === "window_notice")
+					await dependencies.store.finish(claim, "failed");
+				else await dependencies.store.defer(claim, 0, "stream_ack_unknown");
 				return true;
 			}
 			if (status === "retry_unsubmitted") {

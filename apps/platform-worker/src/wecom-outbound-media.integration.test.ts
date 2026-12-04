@@ -1224,7 +1224,7 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		const [saved] =
 			await sql`select delivery_status,stream_frame_seq from platform.wecom_receipts where id=${route.receiptId}`;
 		expect(saved).toMatchObject({
-			delivery_status: route === stale ? "failed" : "sent",
+			delivery_status: route === stale ? "expired" : "sent",
 			stream_frame_seq: route === other ? 4 : 2,
 		});
 	}
@@ -1255,7 +1255,7 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	await sql`update platform.conversation_stops set confirmation_timed_out_at=clock_timestamp()
 		where execution_id=${stopCutoff.executionId}`;
 	await stopCutoff.appendText("停止后尚未发送的正文");
-	await sql`update platform.wecom_receipts set expires_at=clock_timestamp()+interval '20 seconds'
+	await sql`update platform.wecom_receipts set stream_started_at=clock_timestamp()-interval '310 seconds'
 		where id=${stopCutoff.receiptId}`;
 	await worker.progress();
 	await disposition(
@@ -1413,12 +1413,14 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 	);
 	await original.dispatch();
 	const [blocked] =
-		await sql`select delivery_status, final_route, lease_until=expires_at as waits_for_expiry
+		await sql`select delivery_status, final_route, lease_until=least(expires_at, stream_started_at+interval '330 seconds') as waits_for_expiry,
+		stream_started_at is not null as stream_started
 		from platform.wecom_receipts where id=${receipt.id}`;
 	expect(blocked).toEqual({
 		delivery_status: "claimed",
 		final_route: null,
 		waits_for_expiry: true,
+		stream_started: true,
 	});
 	expect(await receiptMedia(receipt.id)).toEqual([]);
 	const [waiting] = provider.replies.filter(
@@ -1437,10 +1439,16 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 		provider.replies.filter((frame) => frame.requestId === "request-handoff"),
 	).toHaveLength(1);
 
+	await original.close();
+	current = worker();
+	await current.reconcile();
+	await expect.poll(async () => (await claims())[0]?.status).toBe("connected");
+	await current.dispatch();
+	expect(active).toEqual([]);
 	await sql`update platform.wecom_receipts set
-		expires_at=now()-interval '1 second', lease_until=now()-interval '1 second'
+		stream_started_at=now()-interval '331 seconds', lease_until=now()-interval '1 second'
 		where id=${receipt.id}`;
-	const dispatch = original.dispatch();
+	const dispatch = current.dispatch();
 	await expect
 		.poll(() => active.map((frame) => frame.type))
 		.toEqual(["markdown", "image", "file"]);
@@ -1469,7 +1477,7 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 			final_route: "active",
 		},
 	]);
-	await original.close();
+	await current.close();
 	current = worker();
 	await current.reconcile();
 	await expect.poll(async () => (await claims())[0]?.status).toBe("connected");

@@ -1257,71 +1257,80 @@ describe("WeCom fixed final route (#4587)", () => {
 			}
 		},
 	);
-	it("takes over a closed stream only on the original socket binding and fences subsequent content", async () => {
-		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
-		const botId = "fixed-route-provider";
-		const event = {
-			...message,
-			senderId: "socket_takeover",
-			eventId: "socket_takeover",
-			providerId: botId,
-		};
-		await sql`insert into platform.wecom_connections (bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+	it.each(["protocol", "local", "legacy"] as const)(
+		"recovers after the %s cutoff only on the original socket binding",
+		async (cutoff) => {
+			await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
+			const botId = `fixed-route-${cutoff}`;
+			const event = {
+				...message,
+				senderId: `socket_takeover_${cutoff}`,
+				eventId: `socket_takeover_${cutoff}`,
+				providerId: botId,
+			};
+			await sql`insert into platform.wecom_connections (bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
             values (${botId},${message.agentId},${message.bindingReference},'old-holder',1,now()+interval '1 minute','connected')`;
-		const database = {
-			...db,
-			userDirectory: fixtureUserDirectory,
-			identity: fixtureIdentity,
-		};
-		const previous = new PostgresWecomChannelV1({
-			confirmSavedPersonalRelayKey: async () => true,
-			...database,
-			connectionHolderId: "old-holder",
-		});
-		const successor = new PostgresWecomChannelV1({
-			confirmSavedPersonalRelayKey: async () => true,
-			...database,
-			connectionHolderId: "new-holder",
-		});
-		try {
-			const accepted = await channel(previous).receive(event, {
-				botId,
-				holderId: "old-holder",
-				fence: 1,
+			const database = {
+				...db,
+				userDirectory: fixtureUserDirectory,
+				identity: fixtureIdentity,
+			};
+			const previous = new PostgresWecomChannelV1({
+				confirmSavedPersonalRelayKey: async () => true,
+				...database,
+				connectionHolderId: "old-holder",
 			});
-			if (accepted.outcome !== "accepted" || !accepted.receipt.executionId)
-				throw new Error("Expected execution");
-			await completeWecomExecutionFixture(sql, accepted.receipt.executionId);
-			await sql`update platform.wecom_connections set holder_id='new-holder',fence=2 where bot_id=${botId}`;
-			expect(await successor.claim()).toBeNull();
-			await sql`update platform.wecom_receipts set expires_at=now()-interval '1 second' where id=${accepted.receipt.receiptId}`;
-			await sql`update platform.wecom_connections set binding_reference='other_binding' where bot_id=${botId}`;
-			expect(await successor.claim()).toBeNull();
-			await sql`update platform.wecom_connections set binding_reference=${message.bindingReference} where bot_id=${botId}`;
-			const final = await successor.claim();
-			if (!final) throw new Error("Expected successor claim");
-			expect(final).toMatchObject({
-				receiptId: accepted.receipt.receiptId,
-				streamClosed: true,
-				replyHandle: event.replyHandle,
+			const successor = new PostgresWecomChannelV1({
+				confirmSavedPersonalRelayKey: async () => true,
+				...database,
+				connectionHolderId: "new-holder",
 			});
-			const authority = outboundAuthority(event.senderId, final);
-			expect(await previous.prepare(final, authority, [], "active")).toBe(
-				false,
-			);
-			expect(await successor.prepare(final, authority, [], "active")).toBe(
-				true,
-			);
-			expect(await successor.maySendContent(final)).toBe(true);
-			await sql`update platform.wecom_connections set fence=3 where bot_id=${botId}`;
-			expect(await successor.maySendContent(final)).toBe(false);
-			await successor.finish(final, "unknown");
-			expect(await successor.claim()).toBeNull();
-		} finally {
-			await previous.close();
-			await successor.close();
-		}
-	});
+			try {
+				const accepted = await channel(previous).receive(event, {
+					botId,
+					holderId: "old-holder",
+					fence: 1,
+				});
+				if (accepted.outcome !== "accepted" || !accepted.receipt.executionId)
+					throw new Error("Expected execution");
+				await completeWecomExecutionFixture(sql, accepted.receipt.executionId);
+				await sql`update platform.wecom_connections set holder_id='new-holder',fence=2 where bot_id=${botId}`;
+				expect(await successor.claim()).toBeNull();
+				const receiptId = accepted.receipt.receiptId;
+				if (cutoff === "protocol")
+					await sql`update platform.wecom_receipts set expires_at=now()-interval '1 second' where id=${receiptId}`;
+				else if (cutoff === "local")
+					await sql`update platform.wecom_receipts set stream_started_at=now()-interval '331 seconds' where id=${receiptId}`;
+				else
+					await sql`update platform.wecom_receipts set stream_frame_seq=1,created_at=now()-interval '331 seconds' where id=${receiptId}`;
+				await sql`update platform.wecom_connections set binding_reference='other_binding' where bot_id=${botId}`;
+				expect(await successor.claim()).toBeNull();
+				await sql`update platform.wecom_connections set binding_reference=${message.bindingReference} where bot_id=${botId}`;
+				const final = await successor.claim();
+				if (!final) throw new Error("Expected successor claim");
+				expect(final).toMatchObject({
+					receiptId: accepted.receipt.receiptId,
+					streamClosed: true,
+					replyHandle: event.replyHandle,
+				});
+				const authority = outboundAuthority(event.senderId, final);
+				expect(await previous.prepare(final, authority, [], "active")).toBe(
+					false,
+				);
+				expect(await successor.prepare(final, authority, [], "active")).toBe(
+					true,
+				);
+				expect(await successor.maySendContent(final)).toBe(true);
+				await sql`update platform.wecom_connections set fence=3 where bot_id=${botId}`;
+				expect(await successor.maySendContent(final)).toBe(false);
+				await successor.finish(final, "unknown");
+				expect(await successor.claim()).toBeNull();
+			} finally {
+				await previous.close();
+				await successor.close();
+			}
+		},
+	);
 	it("records natural expiry once and will not reclaim an unfinished result until it is ready", async () => {
 		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
 		const senderId = "natural_expiry";
@@ -5700,7 +5709,11 @@ describe("WeCom bounded queue receipts (#3376)", () => {
 				fence,
 			);
 			const replacement = await channel(owner).receive(
-				{ ...event("interrupt_notice_next"), senderId: "interrupt_notice" },
+				{
+					...event("interrupt_notice_next"),
+					senderId: "interrupt_notice",
+					replyExpiresAt: new Date(Date.now() + 500_000).toISOString(),
+				},
 				fence,
 			);
 			if (
@@ -5724,12 +5737,20 @@ describe("WeCom bounded queue receipts (#3376)", () => {
 			if (!stopping) throw new Error("Expected stop control");
 			expect(await other.reserveBusyNotice(stopping)).toBe("stale");
 			expect(await owner.reserveBusyNotice(stopping)).toBe("send");
+			const queueClock =
+				() => sql`select r.stream_started_at, r.stream_started_at is not null
+					and e.task_wait_deadline=r.stream_started_at+interval '300 seconds' as bounded
+				from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
+				where r.id=${replacement.receipt.receiptId}`;
+			const reserved = await queueClock();
+			expect(reserved).toMatchObject([{ bounded: true }]);
 			expect(await owner.reserveBusyNotice(stopping)).toBe("stale");
 			await sql`update platform.conversation_stops set confirmation_timed_out_at=now() where execution_id=${predecessor.receipt.executionId}`;
 			const unknown = await findNotice();
 			expect(unknown).toMatchObject({ kind: "stop_unknown" });
 			if (!unknown) throw new Error("Expected stop confirmation pending");
 			expect(await owner.reserveBusyNotice(unknown)).toBe("send");
+			expect(await queueClock()).toEqual(reserved);
 			expect(await findNotice()).toBeUndefined();
 			await completeWecomExecutionFixture(sql, predecessor.receipt.executionId);
 			await sql`update platform.conversation_executions set status='processing' where execution_id=${replacement.receipt.executionId}`;

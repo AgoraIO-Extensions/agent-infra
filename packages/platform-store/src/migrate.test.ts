@@ -2371,6 +2371,7 @@ describe("published Relay authority migration", () => {
 			117,
 			118,
 			119,
+			120,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2592,9 +2593,13 @@ describe("published Relay authority migration", () => {
 			idx: 118,
 			tag: "0118_connection_historical_revocation_trust",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 119)).toMatchObject({
 			idx: 119,
 			tag: "0119_wecom_control_notices",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 120,
+			tag: "0120_wecom_native_stream_window",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2613,6 +2618,7 @@ describe("published Relay authority migration", () => {
 			"0117_snapshot.json",
 			"0118_snapshot.json",
 			"0119_snapshot.json",
+			"0120_snapshot.json",
 		]) {
 			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
 				await readFile(resolve(sourceFolder, "meta", name)),
@@ -3695,6 +3701,10 @@ describe("published Relay authority migration", () => {
 			);
 			expectedDelta.checks.push("wecom_receipts:wecom_control_frame_count");
 			expectedDelta.indexes.push("wecom_receipts:wecom_busy_notice_started");
+			expectedDelta.columns.push(
+				"wecom_receipts:stream_started_at",
+				"wecom_receipts:queue_reply_limited",
+			);
 			expect(schemaDelta(catalog, afterCatalog)).toEqual({
 				...expectedDelta,
 				columns: [

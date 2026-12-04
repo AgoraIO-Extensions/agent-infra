@@ -16,6 +16,7 @@ afterEach(async () => {
 async function setup(
 	options: {
 		readonly instance?: string;
+		readonly protocolWindowMs?: number;
 		readonly readActiveResultEvidence?: WecomActiveResultEvidenceReaderV1;
 		readonly receive?: (message: WecomMessageV1) => Promise<void>;
 		readonly now?: () => Date;
@@ -41,6 +42,7 @@ async function setup(
 		},
 		endpoint: `ws://127.0.0.1:${address.port}`,
 		readActiveResultEvidence: options.readActiveResultEvidence,
+		protocolWindowMs: options.protocolWindowMs,
 		isCurrent: options.isCurrent ?? (async () => current),
 		receive: async (message) => {
 			messages.push(message);
@@ -1018,6 +1020,94 @@ it.each([1, 2, 3])(
 		]);
 	},
 );
+
+it.each([
+	{ age: 329_999, outcome: "sent" },
+	{ age: 330_000, outcome: "expired_unaccepted" },
+	{ age: 270_999, outcome: "sent", protocolWindowMs: 331_000 },
+	{ age: 271_000, outcome: "expired_unaccepted", protocolWindowMs: 331_000 },
+])(
+	"uses the earlier safe or protocol deadline at stream age $age ms",
+	async ({ age, outcome, protocolWindowMs }) => {
+		let instant = Date.parse("2026-01-01");
+		const s = await setup({
+			now: () => new Date(instant),
+			protocolWindowMs,
+		});
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const [message] = s.messages;
+		if (!message) throw new Error("Missing admitted message");
+		const frames = provider(s.socket);
+		const input = { scope: message, replyHandle: message.replyHandle };
+		// The native stream starts with the first frame, after the provider receipt.
+		instant += 60_000;
+		expect(
+			await s.adapter.acknowledge({ ...input, text: "<think></think>" }),
+		).toBe("sent");
+		instant += age;
+		expect(await s.adapter.sender.send({ ...input, text: "final" })).toBe(
+			outcome,
+		);
+		expect(frames.map((frame) => frame.body.stream)).toMatchObject(
+			outcome === "sent"
+				? [{ finish: false }, { finish: true }]
+				: [{ finish: false }],
+		);
+	},
+);
+
+it.each([
+	[846604, "expired_unaccepted"],
+	[846608, "expired_unaccepted"],
+	[6000, "unknown"],
+] as const)(
+	"classifies passive SDK final ACK %s",
+	async (errcode, expected) => {
+		const s = await admitted();
+		const frames = provider(s.socket, () => ({ errcode }));
+		const input = {
+			scope: s.message,
+			replyHandle: s.message.replyHandle,
+			text: "final",
+		};
+		expect(await s.adapter.sender.send(input)).toBe(expected);
+		expect(await s.adapter.sender.send(input)).toBe("failed");
+		expect(frames.map((frame) => frame.body.stream)).toEqual([
+			expect.objectContaining({ finish: true }),
+		]);
+	},
+);
+
+it("closes with the acknowledged cumulative answer and a result location", async () => {
+	const s = await admitted();
+	const frames = provider(s.socket);
+	const input = { scope: s.message, replyHandle: s.message.replyHandle };
+	expect(
+		await s.adapter.acknowledge({ ...input, text: "<think></think>" }),
+	).toBe("sent");
+	expect(
+		await s.adapter.sender.update({
+			...input,
+			text: "已显示的回答",
+			requiresNativeWaiting: true,
+			prepare: async () => true,
+		}),
+	).toBe("queued");
+	await expect.poll(() => frames.length, { timeout: 2_000 }).toBe(2);
+	expect(
+		await s.adapter.sender.send({
+			...input,
+			text: "请到平台查看结果",
+			appendToAcceptedStream: true,
+		}),
+	).toBe("sent");
+	expect(frames.at(-1)?.body.stream).toMatchObject({
+		content: "已显示的回答\n\n请到平台查看结果",
+		finish: true,
+	});
+});
 
 it("does not submit the reserved waiting frame after the local lease has expired", async () => {
 	let leaseCurrent = true;

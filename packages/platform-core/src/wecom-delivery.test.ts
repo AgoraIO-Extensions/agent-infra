@@ -499,7 +499,7 @@ it("closes with a fixed notice when only native frame revalidation remains unava
 	expect(f.store.defer).toHaveBeenCalledTimes(1);
 	expect(f.store.prepareNotice).toHaveBeenCalledWith(
 		{ ...native, fence: 10 },
-		undefined,
+		"window_notice",
 		"unsubmitted",
 	);
 	expect(f.sender.send).toHaveBeenNthCalledWith(
@@ -1169,7 +1169,7 @@ it.each([
 	["前文<think>外层样本<thought>相交样本", "</think>仍待闭合"],
 	['前文<think>外层\n<thought type="sample">内层', "</think>隐藏尾段"],
 ])(
-	"keeps an unfinished reasoning block out of the native stream window notice",
+	"uses only the acknowledged native stream text when closing the window",
 	async (initial, continuation) => {
 		const { input } = await sentFor({
 			answerReady: false,
@@ -1177,7 +1177,10 @@ it.each([
 			nativeStream: true,
 			textDeltas: [initial, continuation],
 		});
-		expect(input?.text).toBe(`前文\n\n${wecomReplyTimeoutTextV1}`);
+		expect(input).toMatchObject({
+			text: wecomReplyTimeoutTextV1,
+			appendToAcceptedStream: true,
+		});
 	},
 );
 it("sends only the timeout notice when nothing has been answered yet (#3077)", async () => {

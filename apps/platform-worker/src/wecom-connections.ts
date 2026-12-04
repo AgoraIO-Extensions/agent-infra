@@ -25,6 +25,7 @@ export interface WecomConnectionsDeploymentV1 {
 	readonly protectReply: (route: WecomReplyRouteV1) => Promise<string>;
 	readonly revealReply: (handle: string) => Promise<WecomReplyRouteV1>;
 	readonly endpoint?: string;
+	readonly protocolWindowMs?: number;
 	readonly observeConnection?: (
 		status: "verifying" | "connected" | "disconnected" | "auth_failed",
 	) => void;
@@ -144,6 +145,7 @@ export function createPlatformWecomConnectionsV1(
 			const connection = createWecomWebSocketV1({
 				configuration,
 				readActiveResultEvidence,
+				protocolWindowMs: options.protocolWindowMs,
 				...(options.endpoint ? { endpoint: options.endpoint } : {}),
 				isLocallyCurrent: () =>
 					!closed && Date.now() < claim.leaseUntil.getTime() - 1000,
@@ -238,11 +240,11 @@ export function createPlatformWecomConnectionsV1(
 		},
 		async send(input) {
 			const entry = await entryFor(input.scope).catch((error: unknown) => {
-				if (!input.authorizeNativeFrame) throw error;
+				if (!input.streamExpiresAt) throw error;
 				return null;
 			});
 			if (entry === null) return "retry_unsubmitted";
-			if (!entry) return "failed";
+			if (!entry) return input.streamExpiresAt ? "retry_unsubmitted" : "failed";
 			return entry.connection.sender.send(input);
 		},
 		// #3377：进度帧只经本 Worker 持有当前租约的连接发送；每帧发送前另由 prepare 复核。
