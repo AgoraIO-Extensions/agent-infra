@@ -1183,10 +1183,15 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
 - **恢复和保存的 Host 接口。** Worker 以当前非业务操作租约向准备中的 Pod 或待保存的原 Pod 发出请求，专用
   `POST /internal/runtime/v1/workspace-checkpoints/control` 承载恢复证据读取和生命周期控制。
   该接口使用 Sandbox 服务认证和独立用途的签名授权，绑定实际路由与 Pod UID、Session、Sandbox、
-  代次、`resourceFence`、当前操作及请求有效期。签发 `read_restore` 只需当前 prepare 授权；
-  `freeze`、`save` 和 `resume` 分别绑定当前封闭投递、保存或恢复写入的持久记录。Worker 在每次
-  发送前重读租约和对应持久记录，验收响应后交 Store 再核对原绑定。接口与 Agent 级签名 readiness、
-  Turn 控制、文件数据面分别授权；部署级 token、附件 token 或旧 Pod 的回执均不能授权控制。
+  代次、`resourceFence`、持久意图和阶段，以及当前 outbox 条目、租约所有者和 `deliveryFence`；授权
+  不得晚于该次租约到期。Worker 在发送前重读租约与意图，Store 在接收回执时重新核对原绑定。
+  Host 执行 `freeze`、`save` 或 `resume` 前须在原 Pod 的串行守卫内，通过 Platform API 的受保护
+  内部控制入口核对当前租约、意图阶段与绑定。入口复用已准入的 Platform API origin，校验原 Sandbox
+  的服务认证和原请求的签名授权。Store 在既有 Conversation 锁与 outbox 条件更新边界内，在同一事务中
+  核验并登记本次动作，才授权 Host 开始副作用。失去租约或授权、当前阶段不匹配、无法核实均拒绝。
+  接管或请求撤销可以登记新决定；已获准的旧动作结果未核实之前，Store 不授予冲突动作、不开放投递、
+  不提交删除资格。原 Pod 已丢失时仍按实际 UID 核实 absence。接口与 Agent 级签名 readiness、Turn
+  控制、文件数据面分别授权；部署级 token、附件 token 或旧 Pod 的回执均不能授权控制。
   消息及归档格式见 [Runtime HLD §7.3.1](HLD-agent-runtime-M1.md#731-pi-检查点恢复与生命周期接口)。
 
 **受控删除前保存。** 空闲回收、升级或回滚、关闭会话、停止或停用 Agent、受控重启和凭据轮换

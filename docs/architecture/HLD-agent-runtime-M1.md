@@ -555,8 +555,9 @@ Host 将该视图中的 Agent 自有 Skill 作为独立只读来源加入当前�
 
 控制授权与删除顺序遵循[工程 Spec §10.1.1](SPEC-agent-infra-M1-engineering-architecture.md#会话工作区检查点)。
 V1 请求包含 `schemaVersion`、`requestId`、`action`、`agentId`、`sessionId`、`sandboxId`、`podUid`、
-`sessionGeneration`、`resourceFence`、`intentId` 和签名授权。授权覆盖该动作的全部输入及其有效期。
-`intentId` 标识一次持久准备或一次删除前保存。Worker 换手后仍用原意图和当前租约，重新签发请求。
+`sessionGeneration`、`resourceFence`、`intentId`、`expectedPhase`、`itemId`、`leaseOwner`、`deliveryFence`
+和签名授权。授权覆盖该动作的全部输入与有效期。`intentId` 标识一次持久准备或一次删除前保存；Worker
+换手后保留原 `intentId`、`proofId` 和文件操作 `operationId`，以新租约重新签发请求。
 响应回传请求标识、动作、原会话及 Pod 绑定和对应动作结果。动作或输入不匹配时拒绝，失败仅返回固定代码。
 
 | 动作 | 输入与结果 |
@@ -566,7 +567,22 @@ V1 请求包含 `schemaVersion`、`requestId`、`action`、`agentId`、`sessionI
 | `save` | 携带 Store 已授权的 `proofId`、文件操作 `operationId` 和目标 `sequence`，对冻结工作区启动一次保存。重复请求核实同一操作。Worker 从 Store 读取最终结果。 |
 | `resume` | 携带 `proofId`。Host 只解除匹配的冻结，Worker 核对回执和当前恢复意图后再开放业务投递。新保存意图的冻结不受旧请求影响。 |
 
+`freeze` 只在当前意图已封闭投递且停止与排空屏障均满足时获准。`save` 只在同一意图的冻结证明仍有效、
+且当前阶段允许原文件操作时获准。`resume` 只在同一冻结已持久进入恢复写入阶段、删除尚未获准且仍具备
+业务准入资格时获准。Host 在同一 Pod 内串行处理生命周期动作，持有守卫时才向 Platform API 申请该次动作；
+在开始副作用前再次检查授权期限。Host 按原 Pod 和 outbox 条目持久记录已接受的最高 `deliveryFence` 及
+原动作结果，该 Pod 的控制记录不进入检查点。同一 `intentId` 和动作以原绑定及动作输入去重，租约与重签字段
+更新不改变动作身份。
+
+动作登记后的响应丢失、进程重启或 Worker 换手均核实原动作。已登记但尚未启动的动作在租约失效后不得
+启动；当前租约须在串行守卫内证明原动作未启动，才可按仍有效的原阶段接续。结果不明时保持原记录，
+按原动作核实其状态，阻止冲突动作先行。有效的新租约可回读已完成动作的原结果；已完成、已撤销或已恢复
+写入的意图不再授权迟到的原动作，以免在 `resume` 完成后重做旧 `freeze`。低 fence、过期请求或动作输入不一致均拒绝。
+
 恢复证据由 init 用原子替换写入同 Pod 的独立临时卷，Host 以只读方式取得，业务子进程无权写入。
+证据为 UTF-8 JSON，字段为 `schemaVersion: 1`、`podUid`、`sequence` 和适用的 `chainSha256`。
+init 成功退出前也将同一证据写入 Kubernetes 终止消息文件。Worker 读取当前 Pod 的恢复 init 容器
+`state.terminated`，同时核对成功退出码、消息格式和实际 UID，再与 Host 回报比对。
 `sequence: 0` 表示空基线，无 `chainSha256`。序号大于 0 时，`chainSha256` 为下列值按此顺序转换
 成紧凑 UTF-8 JSON 数组后计算的 SHA-256 小写十六进制值。每一层序号和字节数均用十进制非负整数。
 
@@ -575,7 +591,7 @@ V1 请求包含 `schemaVersion`、`requestId`、`action`、`agentId`、`sessionI
 ```
 
 各数组顺序与授权的文件数据面恢复响应一致。init 在验证完整链、恢复数据并写入恢复证据后才成功退出。
-未领取的预留由 Worker 以空基线初始化，领取前无文件数据面操作；领取后仍核对同 Pod 的空基线证据。
+领取[新会话预留实例](SPEC-agent-infra-M1-engineering-architecture.md#新会话预留实例)后仍核对同 Pod 的空基线证据。
 就绪回执保留本次准备时的恢复证据。后续正常轮次使平台确认序号前进时，本次启动的恢复证据仍对应原版本。
 
 归档 V1 使用 gzip 压缩的 tar。解压流首项是 `manifest.json`，UTF-8 JSON 对象包含
