@@ -262,6 +262,7 @@ export type {
 	WecomOutboundMediaV1,
 } from "./wecom-reply-media.js";
 export {
+	composeWecomBoundedTextV1,
 	truncateUtf8V1,
 	wecomProgressMaximumBytesV1,
 } from "./wecom-reply-text.js";
