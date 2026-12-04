@@ -212,6 +212,16 @@ describe("normal WeCom stream", () => {
 			updates: ["前文", null, "前文后文"],
 		},
 		{
+			name: "Unicode-equivalent reasoning tag names",
+			deltas: ["前文<reaſoning>合成样本", "</reasoning>后文"],
+			updates: ["前文", "前文后文"],
+		},
+		{
+			name: "a split Unicode-equivalent reasoning tag name",
+			deltas: ["前文<reaſ", "oning>合成样本", "</reasoning>后文"],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
 			name: "a bare literal opening tag stays ambiguous until completion",
 			deltas: ["请使用 <think> 标签", "说明规则"],
 			updates: ["请使用 ", null],
