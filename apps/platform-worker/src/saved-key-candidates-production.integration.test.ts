@@ -267,14 +267,18 @@ it("confirms only the exact current manual personal ciphertext through the authe
 	const groupId = 41;
 	let supplierKey = keyValue;
 	let supplierStatus = "active";
+	let delaySupplier = true;
 	const confirmUsage = vi.fn(
 		createSub2ApiManualRelayKeyConfirmationV1({
 			origin: "https://relay.example.test",
 			relayReadKey: "synthetic-metadata-read-capability",
 			accounts: { [subjectId]: accountId },
 			agentGroupIds: [groupId],
-			fetch: async (url) =>
-				Response.json({
+			fetch: async (url) => {
+				// Each read fits the admission budget, while serial reads exceed it.
+				if (delaySupplier)
+					await new Promise((resolve) => setTimeout(resolve, 1_100));
+				return Response.json({
 					code: 0,
 					data: new URL(String(url)).pathname.endsWith("/api-keys")
 						? {
@@ -293,7 +297,8 @@ it("confirms only the exact current manual personal ciphertext through the authe
 								total: 1,
 							}
 						: { id: accountId, status: "active" },
-				}),
+				});
+			},
 		}),
 	);
 	const verifier = createSavedPersonalKeyConfirmationV1({
@@ -344,10 +349,16 @@ it("confirms only the exact current manual personal ciphertext through the authe
 			confirmed: false,
 		});
 		expect(confirmUsage).not.toHaveBeenCalled();
-		expect(await (await worker.fetch(request())).json()).toEqual({
+		const admissionDeadline = AbortSignal.timeout(2_000);
+		expect(
+			await (
+				await worker.fetch(request({}, serviceToken, admissionDeadline))
+			).json(),
+		).toEqual({
 			schemaVersion: 1,
 			confirmed: true,
 		});
+		delaySupplier = false;
 		expect(confirmUsage).toHaveBeenCalledExactlyOnceWith(
 			{
 				subjectId,
