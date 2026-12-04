@@ -90,7 +90,7 @@ function checkpointFixtureAllocation(
 		ephemeralStorageBytes: 20 * 1024 ** 3,
 		initImage,
 	};
-	const allocation: SessionSandboxAllocationV1 = {
+	const allocation = {
 		...identity,
 		...scope,
 		checkpoint,
@@ -158,7 +158,7 @@ function checkpointFixtureAllocation(
 				],
 			}),
 		},
-	};
+	} satisfies SessionSandboxAllocationV1;
 	return { allocation, origin, fileToken, serviceToken, checkpoint };
 }
 
@@ -173,18 +173,17 @@ it("renders the Pi checkpoint Pod used for both kind loss scenarios", () => {
 	RuntimeModelConfigurationV4Schema.parse(
 		JSON.parse(allocation.runtime.modelConfiguration),
 	);
-	const pod = sessionSandboxResourcesV1(allocation).find(
-		(resource): resource is V1Pod => resource.kind === "Pod",
-	);
-	expect(pod?.spec?.containers.map(({ name }) => name)).toEqual([
+	const [, , , , pod] = sessionSandboxResourcesV1(allocation);
+	expect(pod.kind).toBe("Pod");
+	expect(pod.spec?.containers.map(({ name }) => name)).toEqual([
 		"runtime",
 		"pi-paseo",
 	]);
-	expect(pod?.spec?.initContainers?.map(({ name }) => name)).toContain(
+	expect(pod.spec?.initContainers?.map(({ name }) => name)).toContain(
 		"workspace-checkpoint-restore",
 	);
 	expect(
-		pod?.spec?.volumes?.find(({ name }) => name === "workspace")?.emptyDir,
+		pod.spec?.volumes?.find(({ name }) => name === "workspace")?.emptyDir,
 	).toBeDefined();
 });
 
