@@ -5,9 +5,6 @@ import {
 	type WecomMessageV1,
 	type WecomScopeV1,
 	type WecomStreamUpdatePortV1,
-	wecomInterruptProcessingTextV1,
-	wecomQueuedTextV1,
-	wecomSupplementProcessingTextV1,
 } from "@agent-infra/platform-core";
 import {
 	PostgresWecomConnectionsV1,
@@ -57,8 +54,6 @@ export function createPlatformWecomConnectionsV1(
 			fence: WecomConnectionFenceV1,
 			signal?: AbortSignal,
 		) => Promise<WecomAcceptanceV1>;
-		/** 受理为排队消息、即将发送首帧排队提示时通知排队提示循环（#3376）。 */
-		readonly onQueued?: (receiptId: string, position: number) => void;
 	},
 ) {
 	const leases = new PostgresWecomConnectionsV1(options);
@@ -206,32 +201,6 @@ export function createPlatformWecomConnectionsV1(
 				message: WecomMessageV1,
 				result: WecomAcceptanceV1,
 			) => {
-				if (
-					result.outcome === "accepted" &&
-					result.receipt.status === "accepted"
-				) {
-					if (!(await leases.current(claim))) return;
-					// #3376：排队消息的首帧是排队提示（位次与前面的条数），之后由排队提示循环更新。
-					// #3437：补充指令的首帧说明正在补充到当前回复。
-					const position = result.receipt.queuePosition;
-					if (position !== undefined)
-						options.onQueued?.(result.receipt.receiptId, position);
-					const text = result.receipt.interrupt
-						? wecomInterruptProcessingTextV1
-						: position !== undefined
-							? wecomQueuedTextV1(position)
-							: result.receipt.supplement
-								? wecomSupplementProcessingTextV1
-								: undefined;
-					if (text)
-						await connection.acknowledge({
-							prepare: () => leases.current(claim, result.receipt.receiptId),
-							scope: message,
-							replyHandle: message.replyHandle,
-							text,
-						});
-					return;
-				}
 				if (result.outcome === "denied" || result.outcome === "unavailable") {
 					if (!(await leases.current(claim))) return;
 					const status = await connection.sender.send({
@@ -303,7 +272,9 @@ export function createPlatformWecomConnectionsV1(
 			if (!entry) return "failed";
 			return entry.connection.updateNotice({
 				...input,
-				prepare: () => leases.current(entry.claim, input.receiptId),
+				prepare: async () =>
+					(await leases.current(entry.claim, input.receiptId)) &&
+					(await input.prepare()),
 			});
 		},
 	};

@@ -681,8 +681,11 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		sender: string,
 		request: string,
 		waitForSeed = true,
+		chatId = "group",
 	) {
-		const socket = provider.push(botId, sender, request, `msg-${request}`);
+		const socket = provider.push(botId, sender, request, `msg-${request}`, {
+			chatid: chatId,
+		});
 		if (waitForSeed)
 			await expect
 				.poll(async () => {
@@ -787,7 +790,9 @@ it("opens native waiting and delivers only cumulative answers on the original st
 				});
 			},
 			appendText: (text: string) => persist({ type: "text.delta", text }),
-			finish: () => persist({ type: "execution.status", status: "completed" }),
+			executionId: receipt.execution_id,
+			finish: (status: "completed" | "failed" | "cancelled" = "completed") =>
+				persist({ type: "execution.status", status }),
 		};
 	}
 	const hasProgress = (request: string, content = `回答[${request}]🙂`) =>
@@ -927,6 +932,219 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		{ id: retried.stream, finish: false, content: "回答[seed-retry]🙂" },
 		{ id: retried.stream, finish: true, content: "回答[seed-retry]🙂\u200b" },
 	]);
+	const emptySender = "stream_empty";
+	await seedSender(emptySender);
+	const empty = await admit(second.botId, emptySender, "empty");
+	await empty.appendText("<think>仅内部思考</think>");
+	await empty.finish();
+	await worker.dispatch();
+	await worker.dispatch();
+	expect(
+		provider.replies
+			.filter((frame) => frame.requestId === empty.request)
+			.map((frame) => frame.stream),
+	).toEqual([
+		{ id: empty.stream, finish: false, content: "<think></think>" },
+		{ id: empty.stream, finish: true, content: "✅" },
+	]);
+	const unusedStreamSender = "empty_before_seed";
+	await seedSender(unusedStreamSender);
+	const unusedStream = await admit(
+		second.botId,
+		unusedStreamSender,
+		"empty-before-seed",
+		false,
+	);
+	await unusedStream.finish();
+	await worker.dispatch();
+	await worker.progress();
+	expect(
+		provider.replies.some((frame) => frame.requestId === unusedStream.request),
+	).toBe(false);
+	expect(await deliveryStatus(unusedStream.receiptId)).toBe("cancelled");
+	const queueSender = "stream_queue";
+	await seedSender(queueSender);
+	const active = await admit(
+		second.botId,
+		queueSender,
+		"queue-active",
+		true,
+		queueSender,
+	);
+	provider.push(second.botId, queueSender, "queue-mode", "msg-queue-mode", {
+		chatid: queueSender,
+		text: { content: "/busy queue" },
+	});
+	await expect
+		.poll(async () => {
+			await worker.dispatch();
+			return provider.replies.some((frame) => frame.requestId === "queue-mode");
+		}, poll)
+		.toBe(true);
+	provider.push(second.botId, queueSender, "queue-next", "msg-queue-next", {
+		chatid: queueSender,
+	});
+	for (const request of ["queue-voice", "queue-voice-later"]) {
+		provider.push(second.botId, queueSender, request, `msg-${request}`, {
+			chatid: queueSender,
+			msgtype: "voice",
+			voice: { content: `转写 ${request}` },
+		});
+	}
+	await expect
+		.poll(async () => {
+			const rows = await sql<{ status: string }[]>`select e.status
+			from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
+			where r.actor_id=${queueSender} order by r.created_at`;
+			return rows.map((row) => row.status);
+		}, poll)
+		.toEqual(["processing", "waiting", "waiting", "waiting"]);
+	await worker.dispatch();
+	await worker.dispatch();
+	await worker.progress();
+	const queuedFrames = provider.replies.filter(
+		(frame) =>
+			frame.requestId.startsWith("queue-") &&
+			!["queue-active", "queue-mode"].includes(frame.requestId),
+	);
+	expect(queuedFrames).toHaveLength(1);
+	expect(queuedFrames[0]).toMatchObject({
+		requestId: "queue-voice",
+		stream: {
+			content: "⏳ 已排队至下一回合。当前任务完成后我会回复。",
+			finish: false,
+		},
+	});
+	await active.finish();
+	await worker.dispatch();
+	const framesFor = (request: string) =>
+		provider.replies
+			.filter((frame) => frame.requestId === request)
+			.map((frame) => frame.stream);
+	const pushText = (sender: string, request: string, content: string) =>
+		provider.push(second.botId, sender, request, `msg-${request}`, {
+			chatid: sender,
+			text: { content },
+		});
+	const disposition = async (
+		request: string,
+		content: string,
+		finish: boolean,
+	) => {
+		await expect
+			.poll(async () => {
+				await worker.dispatch();
+				return framesFor(request).at(-1);
+			}, poll)
+			.toEqual(expect.objectContaining({ content, finish }));
+	};
+
+	const failureSender = "stream_failure";
+	await seedSender(failureSender);
+	const failure = await admit(second.botId, failureSender, "failure");
+	await failure.finish("failed");
+	await worker.dispatch();
+	await worker.dispatch();
+	expect(framesFor(failure.request)).toEqual([
+		{ id: failure.stream, finish: false, content: "<think></think>" },
+		{
+			id: failure.stream,
+			finish: true,
+			content: expect.stringMatching(/^本次任务执行失败，平台内部错误/u),
+		},
+	]);
+
+	const interruptSender = "stream_interrupt";
+	await seedSender(interruptSender);
+	const interrupted = await admit(
+		second.botId,
+		interruptSender,
+		"interrupted",
+		true,
+		interruptSender,
+	);
+	pushText(interruptSender, "interrupt-next", "请先处理这一条");
+	await disposition(
+		"interrupt-next",
+		"已收到，正在停止上一轮；确认结束后处理本条消息",
+		false,
+	);
+	await sql`update platform.conversation_stops set confirmation_timed_out_at=clock_timestamp()
+		where execution_id=${interrupted.executionId}`;
+	await disposition(
+		"interrupt-next",
+		"上一轮停止待核实，本条消息仍在等待",
+		false,
+	);
+	await interrupted.appendText("停止确认前的晚到业务正文");
+	await worker.progress();
+	expect(framesFor(interrupted.request)).toEqual([
+		{ id: interrupted.stream, finish: false, content: "<think></think>" },
+	]);
+	await interrupted.finish("cancelled");
+	await disposition(interrupted.request, "⚡ 已停止。你可以继续此会话。", true);
+	await worker.dispatch();
+	expect(
+		framesFor(interrupted.request).filter((frame) => frame.finish),
+	).toHaveLength(1);
+
+	const completionRaceSender = "stream_stop_race";
+	await seedSender(completionRaceSender);
+	const completionRace = await admit(
+		second.botId,
+		completionRaceSender,
+		"stop-race",
+		true,
+		completionRaceSender,
+	);
+	pushText(completionRaceSender, "stop-race-next", "下一条");
+	await disposition(
+		"stop-race-next",
+		"已收到，正在停止上一轮；确认结束后处理本条消息",
+		false,
+	);
+	await completionRace.appendText("先完成的真实答案");
+	await completionRace.finish();
+	await disposition(completionRace.request, "先完成的真实答案", true);
+
+	const resetSender = "stream_reset";
+	await seedSender(resetSender);
+	const oldRound = await admit(
+		second.botId,
+		resetSender,
+		"reset-old",
+		true,
+		resetSender,
+	);
+	pushText(resetSender, "reset-first", "/new");
+	await disposition(
+		"reset-first",
+		"已开始新会话，正在停止上一轮；新消息将等待停止确认",
+		true,
+	);
+	await sql`update platform.conversation_stops set confirmation_timed_out_at=clock_timestamp()
+		where execution_id=${oldRound.executionId}`;
+	pushText(resetSender, "reset-second", "/new");
+	await disposition(
+		"reset-second",
+		"已开始新会话，上一轮停止待核实；新消息将继续等待",
+		true,
+	);
+	pushText(resetSender, "reset-followup", "新会话第一条");
+	await disposition(
+		"reset-followup",
+		"上一轮停止待核实，本条消息仍在等待",
+		false,
+	);
+	await worker.progress();
+	expect(framesFor("reset-followup")).toHaveLength(1);
+	await oldRound.appendText("上一轮不应再投递");
+	await oldRound.finish();
+	await worker.dispatch();
+	expect(framesFor(oldRound.request)).toEqual([
+		{ id: oldRound.stream, finish: false, content: "<think></think>" },
+	]);
+
 	const cutoffSender = "stream_cutoff";
 	await seedSender(cutoffSender);
 	const cutoff = await admit(second.botId, cutoffSender, "cutoff", false);
@@ -958,9 +1176,28 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	await worker.dispatch();
 	expect(new Set(provider.replies.map((frame) => frame.requestId))).toEqual(
 		new Set(
-			[...routes, quickest, racing, retried, cutoff].map(
-				(route) => route.request,
-			),
+			[
+				...routes,
+				quickest,
+				racing,
+				retried,
+				empty,
+				active,
+				cutoff,
+				failure,
+				interrupted,
+				completionRace,
+				oldRound,
+				...[
+					"queue-mode",
+					"queue-voice",
+					"interrupt-next",
+					"stop-race-next",
+					"reset-first",
+					"reset-second",
+					"reset-followup",
+				].map((request) => ({ request })),
+			].map((route) => route.request),
 		),
 	);
 	for (const route of routes) {
@@ -991,6 +1228,51 @@ it("opens native waiting and delivers only cumulative answers on the original st
 			stream_frame_seq: route === other ? 4 : 2,
 		});
 	}
+
+	const stopCutoffSender = "stream_interrupt_cutoff";
+	await seedSender(stopCutoffSender);
+	const stopCutoff = await admit(
+		second.botId,
+		stopCutoffSender,
+		"interrupt-cutoff",
+		true,
+		stopCutoffSender,
+	);
+	const displayed = "停止前企微已受理的正文";
+	await stopCutoff.appendText(displayed);
+	await expect
+		.poll(async () => {
+			await worker.progress();
+			return hasProgress(stopCutoff.request, displayed);
+		}, poll)
+		.toBe(true);
+	pushText(stopCutoffSender, "interrupt-cutoff-next", "下一条");
+	await disposition(
+		"interrupt-cutoff-next",
+		"已收到，正在停止上一轮；确认结束后处理本条消息",
+		false,
+	);
+	await sql`update platform.conversation_stops set confirmation_timed_out_at=clock_timestamp()
+		where execution_id=${stopCutoff.executionId}`;
+	await stopCutoff.appendText("停止后尚未发送的正文");
+	await sql`update platform.wecom_receipts set expires_at=clock_timestamp()+interval '20 seconds'
+		where id=${stopCutoff.receiptId}`;
+	await worker.progress();
+	await disposition(
+		stopCutoff.request,
+		`${displayed}\n\n本次任务停止待核实。当前回复窗口已结束，请到平台查看任务状态或结果`,
+		true,
+	);
+	expect(framesFor(stopCutoff.request)).toEqual([
+		{ id: stopCutoff.stream, finish: false, content: "<think></think>" },
+		{ id: stopCutoff.stream, finish: false, content: displayed },
+		{
+			id: stopCutoff.stream,
+			finish: true,
+			content: `${displayed}\n\n本次任务停止待核实。当前回复窗口已结束，请到平台查看任务状态或结果`,
+		},
+	]);
+	await stopCutoff.finish("cancelled");
 }, 60_000);
 
 it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACKs across a Worker handoff (#4588)", async ({
