@@ -450,13 +450,17 @@ function harness(t, { source, revision = 47, overlay } = {}) {
 	const quota = live.get("ResourceQuota/agent-infra-ack-quota");
 	const report = [];
 	const deleted = [];
+	let pendingDeletion;
 	const options = {
 		nodeUidChanged: false,
 		unknown: false,
 		driftAfterPreflight: false,
 		driftAfterClaim: false,
+		delayProbeDeletion: false,
+		adoptionDriftAfterClaim: undefined,
 		lostProbeUid: false,
 		probeSample: undefined,
+		probeTargetChange: undefined,
 	};
 	const snapshot = join(dir, "cluster.json");
 	const bin = join(dir, "kubectl");
@@ -464,7 +468,7 @@ function harness(t, { source, revision = 47, overlay } = {}) {
 	writeFileSync(
 		bin,
 		`#!${process.execPath}
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { cluster } from ${JSON.stringify(new URL("./support/networkpolicy-probe-cluster.mjs", import.meta.url).href)};
 const state = JSON.parse(readFileSync(${JSON.stringify(snapshot)}, "utf8"));
 const world = cluster();
@@ -480,6 +484,20 @@ try {
 	} else if (call[0] === "exec") {
 		process.stdout.write(state.probeSample ? JSON.stringify({ outcome: state.probeSample }) :
 			await world.exec({ pod: call[1], host: call[8] }));
+		if (state.probeTargetChange) {
+			const index = state.probes.findIndex(([, object]) => object.status?.podIP === call[8]);
+			if (index < 0) throw new Error("fixture target missing");
+			const target = state.probes[index][1];
+			if (state.probeTargetChange === "restart")
+				target.status.containerStatuses[0].restartCount = 1;
+			else if (state.probeTargetChange === "restart-count-unavailable")
+				delete target.status.containerStatuses[0].restartCount;
+			else if (state.probeTargetChange === "replacement")
+				target.metadata.uid = "replacement-uid";
+			else
+				state.probes.splice(index, 1);
+			writeFileSync(${JSON.stringify(snapshot)}, JSON.stringify(state));
+		}
 	} else {
 		process.stdout.write(world.kubectl(call));
 	}
@@ -510,12 +528,31 @@ try {
 				web.spec.replicas += 1;
 				web.metadata.resourceVersion += "1";
 			}
+			if (record.state === "attempted" && options.adoptionDriftAfterClaim) {
+				const key = "secret/ack4405-codex-candidate-receipt";
+				if (options.adoptionDriftAfterClaim === "remove") live.delete(key);
+				else live.get(key).data["receipt.json"] = b64('{"changed":true}');
+			}
 			return name;
 		}
 		if (verb === "create") {
 			const object = parse(input);
 			assert.match(object.metadata.name, /^np-probe-[a-f0-9]{12}-n0-/u);
 			assert.equal(object.metadata.namespace, namespace);
+			const { probeRun } = JSON.parse(
+				Buffer.from(slot().data["operation.json"], "base64"),
+			);
+			assert.equal(object.metadata.labels[probeLabelKeysV1.run], probeRun);
+			const podSpec =
+				object.kind === "Deployment"
+					? object.spec.template.spec
+					: object.kind === "Pod"
+						? object.spec
+						: undefined;
+			if (podSpec) {
+				assert.equal(podSpec.automountServiceAccountToken, false);
+				assert.equal(podSpec.volumes, undefined);
+			}
 			const created = world.apply(object);
 			created.metadata.resourceVersion = "1";
 			quota.metadata.resourceVersion = String(
@@ -549,9 +586,38 @@ try {
 				Number(quota.metadata.resourceVersion) + 1,
 			);
 			quota.status = { used: { pods: "8" } };
+			if (options.delayProbeDeletion) {
+				options.delayProbeDeletion = false;
+				pendingDeletion = `${resource}/${nameOfObject}`;
+				return "";
+			}
 			return world.kubectl(["delete", resource, nameOfObject]);
 		}
-		if (verb === "rollout" || verb === "wait") return "";
+		if (verb === "rollout") {
+			assert.deepEqual(args.slice(0, 2), ["rollout", "status"]);
+			assert.match(name, /^deployment\/np-probe-[a-f0-9]{12}-n0-target$/u);
+			assert(world.objects.has(name));
+			return "";
+		}
+		if (verb === "wait") {
+			if (noun === "--for=delete") {
+				assert.equal(name, pendingDeletion);
+				assert.match(name, /^networkpolicy\/np-probe-[a-f0-9]{12}-n0-allow$/u);
+				pendingDeletion = undefined;
+				return world.kubectl(["delete", ...name.split("/")]);
+			}
+			assert.equal(noun, "--for=condition=Ready");
+			const sources = args.slice(2, -1);
+			assert.equal(sources.length, 2);
+			for (const source of sources) {
+				assert.match(
+					source,
+					/^pod\/np-probe-[a-f0-9]{12}-n0-src-(?:worker|other)$/u,
+				);
+				assert(world.objects.has(source));
+			}
+			return "";
+		}
 		assert.equal(verb, "get");
 		if (noun.includes("/")) {
 			const requested = args.slice(
@@ -579,6 +645,7 @@ try {
 				JSON.stringify({
 					world: world.state,
 					probeSample: options.probeSample,
+					probeTargetChange: options.probeTargetChange,
 					live: Object.fromEntries(live),
 					probes: [...world.objects],
 					nodes: [
@@ -667,6 +734,23 @@ try {
 			readRelease: (version) => structuredClone(stored.get(version)),
 			successorState: (version) =>
 				stored.has(version + 1) ? "present" : "not-found",
+			readAdoptionReceipt: () => ({
+				kind: "Secret",
+				type: "Opaque",
+				metadata: {
+					name: "ack4405-codex-candidate-receipt",
+					namespace,
+					uid: "candidate-receipt-uid",
+					resourceVersion: "1",
+					labels: {
+						"agent-infra.agora.io/bootstrap-id": target.installationId,
+					},
+				},
+				data: {
+					"receipt.json": b64("{}"),
+					"recovery-adoption.json": b64("{}"),
+				},
+			}),
 			adoption: async () => ({ sdkImage, probeImage, appSource, pvc }),
 			report: (receipt) => report.push(receipt),
 		});
@@ -707,6 +791,7 @@ test("the original release plans using the real probe and ordinary preflight, th
 	assert.equal(h.report.at(-1).networkPolicy, "unknown");
 	await h.execute("core-drain-status");
 	assert.equal(h.report.at(-1).status, "not-planned");
+	h.options.delayProbeDeletion = true;
 	await h.execute("plan-core-drain");
 	assert.equal(h.report.at(-1).status, "planned");
 	assert.equal(h.report.at(-1).networkPolicy, "passed");
@@ -811,15 +896,20 @@ test("an interrupted probe leaves unconfirmed ownership for read-only status", a
 });
 
 test("the original operation preserves distinct observed rejection and unavailable samples", async (t) => {
-	for (const [sample, verdict] of [
-		["error", "unknown"],
-		["timeout", "failed"],
+	for (const [sample, change, verdict] of [
+		["error", undefined, "unknown"],
+		["timeout", undefined, "failed"],
+		["timeout", "restart", "unknown"],
+		["timeout", "restart-count-unavailable", "unknown"],
+		["timeout", "replacement", "unknown"],
+		["timeout", "missing", "unknown"],
 	]) {
 		const h = harness(t);
 		h.options.probeSample = sample;
+		h.options.probeTargetChange = change;
 		await assert.rejects(h.execute("plan-core-drain"), /PROBE_UNCONFIRMED/u);
 		await h.execute("core-drain-status", "d");
-		assert.equal(h.report.at(-1).networkPolicy, verdict);
+		assert.equal(h.report.at(-1).networkPolicy, verdict, change ?? sample);
 		assert.equal(h.report.at(-1).cleanup, "confirmed");
 		assert.equal(h.report.at(-1).sampleCount, 1);
 		assert.equal(h.report.at(-1).remainingProbeObjects, 0);
@@ -1218,4 +1308,43 @@ test("the maintenance entry reads the adopted catalog using only the supplied Re
 	assert.deepEqual(attempts, [`pod/${podName}`, `pod/${podName}`]);
 	assert.equal(h.report.at(-1).status, "planned");
 	assert.equal(h.writes(), 0);
+	h.approve();
+	const approvedSlot = structuredClone(h.slot());
+	const approvedReceipt = structuredClone(candidate);
+	const plan = JSON.parse(
+		Buffer.from(approvedSlot.data["operation.json"], "base64"),
+	).plan;
+	assert.deepEqual(plan.adoptionReceipt, {
+		uid: approvedReceipt.metadata.uid,
+		resourceVersion: approvedReceipt.metadata.resourceVersion,
+		sha256:
+			"sha256:" +
+			digest(JSON.stringify(Object.entries(approvedReceipt.data).sort())),
+	});
+	candidate.metadata.resourceVersion = "2";
+	const apply = (id) =>
+		runMaintenance(
+			{ ...env, ACK_4405_COMMAND: "drain-core", GITHUB_RUN_ID: String(id) },
+			report,
+			{ caExists: () => true, run },
+		);
+	assert.equal(await apply(1235), 1);
+	assert.equal(errors.at(-1), "ACK_4405_DRAIN_ADOPTION_RECEIPT_DRIFT");
+	assert.equal(h.writes(), 0);
+	assert.deepEqual(h.slot(), approvedSlot);
+	for (const [index, drift] of ["change", "remove"].entries()) {
+		Object.assign(h.slot(), structuredClone(approvedSlot));
+		h.live.set(
+			managedName(candidate.metadata.name),
+			structuredClone(approvedReceipt),
+		);
+		h.options.adoptionDriftAfterClaim = drift;
+		assert.equal(await apply(1236 + index), 1, drift);
+		assert.equal(h.writes(), 0);
+		assert.equal(errors.at(-1), "ACK_4405_DRAIN_ADOPTION_RECEIPT_DRIFT");
+		assert.equal(
+			JSON.parse(Buffer.from(h.slot().data["operation.json"], "base64")).state,
+			"attempted",
+		);
+	}
 });

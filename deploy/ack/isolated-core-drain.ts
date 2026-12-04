@@ -9,6 +9,7 @@ import { requiredInputs } from "./bootstrap-inputs.ts";
 import { configurationMount } from "./configuration-source-preflight.ts";
 import { renderedHash } from "./isolated-publication-assembly.ts";
 import { verifyManagedReleaseObjects } from "./isolated-publication-drift.ts";
+import { candidateReceiptName, recoveryAdoptionAttemptKey } from "./isolated-recovery-candidate.ts";
 import { admittedSessionComputes, observedSessionComputes } from "./networkpolicy-enforcement.mjs";
 import { blockedOutcomes, cleanup, loadRun, probeLabelKeysV1, probeOutcomes, probeSteps } from "./networkpolicy-probe.mjs";
 
@@ -259,7 +260,8 @@ function probeFailure(dir: string, code: string, node?: { index: number; step: s
 			const observedFailure = (outcome: string) => code === "PROBE_NOT_CONNECTED"
 				? blockedOutcomes.has(outcome)
 				: outcome === "connected";
-			return { networkPolicy: samples.some(sample => observedFailure(sample.outcome)) ? "failed" : "unknown",
+			const observed = failed.targetVerified === true && samples.some(sample => observedFailure(sample.outcome));
+			return { networkPolicy: observed ? "failed" : "unknown",
 				code, step: node.step, nodeIndex: node.index, samples };
 		}
 	} catch {
@@ -413,9 +415,23 @@ type DrainServices = {
 	command: string; environment: NodeJS.ProcessEnv; executorTree: string; directory: string; kubeconfig: string;
 	kube: Kubernetes; run: Command; readAuthority: () => Authority; readRelease: ReadRelease;
 	successorState: (revision: number) => string;
-	adoption: (baseline: ReturnType<ReadRelease>) => Promise<Adoption>;
+	readAdoptionReceipt: () => Resource;
+	adoption: (baseline: ReturnType<ReadRelease>, receipt: Resource) => Promise<Adoption>;
 	report: (facts: Resource) => void;
 };
+
+function adoptionReceiptStamp(receipt: Resource, target: Target) {
+	const meta = receipt?.metadata;
+	requireDrain(receipt?.kind === "Secret" && receipt.type === "Opaque" &&
+		meta?.name === candidateReceiptName && meta.namespace === target.namespace &&
+		meta.labels?.[ownerLabel] === target.installationId &&
+		typeof meta.uid === "string" && meta.uid && typeof meta.resourceVersion === "string" && meta.resourceVersion &&
+		!meta.deletionTimestamp &&
+		typeof receipt.data?.["receipt.json"] === "string" &&
+		typeof receipt.data?.[recoveryAdoptionAttemptKey] === "string", "ADOPTION_RECEIPT_DRIFT");
+	return { uid: meta.uid, resourceVersion: meta.resourceVersion,
+		sha256: digestOf(Object.entries(receipt.data).sort(([left], [right]) => left.localeCompare(right))) };
+}
 
 function readManaged(manifest: string, kube: Kubernetes) {
 	return verifyManagedReleaseObjects(objects(manifest), names => {
@@ -459,7 +475,8 @@ function readPvc(kube: Kubernetes, requested: Adoption["pvc"]) {
 }
 
 export async function runCoreDrain({
-	command, environment, executorTree, directory, kubeconfig, kube, run, readAuthority, readRelease, successorState, adoption, report,
+	command, environment, executorTree, directory, kubeconfig, kube, run, readAuthority, readRelease, successorState,
+	readAdoptionReceipt, adoption, report,
 }: DrainServices) {
 	const nowSource = sourceIdentity(environment.GITHUB_SHA ?? "", executorTree);
 	const executor = { ...nowSource, operation: `${environment.GITHUB_RUN_ID}/${environment.GITHUB_RUN_ATTEMPT}` };
@@ -577,7 +594,19 @@ export async function runCoreDrain({
 			observedState() === "not-found", "RELEASE_BASELINE_DRIFT");
 	};
 	assertBase(initial);
-	const binding = await adoption(initial);
+	const readReceipt = () => {
+		try {
+			return readAdoptionReceipt();
+		} catch {
+			throw new CoreDrainError("ACK_4405_DRAIN_ADOPTION_RECEIPT_DRIFT");
+		}
+	};
+	const receipt = readReceipt();
+	const adoptionReceipt = adoptionReceiptStamp(receipt, target);
+	const assertAdoptionReceipt = () => requireDrain(
+		isDeepStrictEqual(adoptionReceiptStamp(readReceipt(), target), adoptionReceipt), "ADOPTION_RECEIPT_DRIFT");
+	if (!planning) requireDrain(isDeepStrictEqual(plan.adoptionReceipt, adoptionReceipt), "ADOPTION_RECEIPT_DRIFT");
+	const binding = await adoption(initial, receipt);
 	const { sdkImage, probeImage, probePullSecret, appSource, pvc } = binding;
 	requireDrain(initial.record.config?.sigCorePilot === "new" && initial.record.config.sigCoreSdkTrialImage === sdkImage &&
 		typeof sdkImage === "string" && digestPattern.test(sdkImage.split("@").at(-1) ?? "") &&
@@ -613,7 +642,7 @@ export async function runCoreDrain({
 	};
 	const baseline = current();
 	const material = {
-		target, supply, appSource, sdkImage, probeImage, probePullSecret, pvc, slotUid: slot.metadata.uid, objectUids: baseline.objectUids,
+		target, supply, adoptionReceipt, appSource, sdkImage, probeImage, probePullSecret, pvc, slotUid: slot.metadata.uid, objectUids: baseline.objectUids,
 		dependenciesSha256: baseline.dependencies, chartSha256, baselineContentSha256: releaseContentDigest(initial.record),
 		manifestSha256: renderedHash(prepared.manifest), valuesSha256: hash(values),
 	};
@@ -641,6 +670,7 @@ export async function runCoreDrain({
 		const evidence = probeEvidence({ kube, run, directory, env, executor, image: probeImage, pullSecret: probePullSecret, report: emit, start: probeRun => {
 			requireDrain(isDeepStrictEqual(stamp(readSlot(kube, target)), stamp(slot)) &&
 				isDeepStrictEqual(current(), baseline), "BASELINE_DRIFT");
+			assertAdoptionReceipt();
 			probing = { schemaVersion: 1, state: "probing", target, supply, executor, probeRun, slotUid: slot.metadata.uid };
 			probeSlot = updateSlot(kube, directory, target, slot, probing);
 		}, finish: probeResult => {
@@ -653,6 +683,7 @@ export async function runCoreDrain({
 		preflight();
 		const afterProbe = current();
 		requireDrain(afterProbe.probeStamp === baseline.probeStamp && afterProbe.dependencies === baseline.dependencies, "BASELINE_DRIFT");
+		assertAdoptionReceipt();
 		const approvedMaterial = { ...material, executor, expiresAt: evidence.expiresAt,
 			evidenceSha256: hash(evidence.bytes) };
 		const planSha256 = digestOf(approvedMaterial);
@@ -668,12 +699,14 @@ export async function runCoreDrain({
 	preflight();
 	requireDrain(Date.parse(plan.expiresAt) > Date.now() && isDeepStrictEqual(current(), baseline) &&
 		isDeepStrictEqual(stamp(readSlot(kube, target)), stamp(slot)), "PREWRITE_DRIFT");
+	assertAdoptionReceipt();
 	const confirmed = updateSlot(kube, directory, target, slot, { ...original, state: "attempted", attempt: executor });
 	preflight();
 	const beforeHelm = current();
 	requireDrain(isDeepStrictEqual(beforeHelm, baseline) &&
-		isDeepStrictEqual(stamp(readSlot(kube, target)), stamp(confirmed)) &&
-		Date.parse(plan.expiresAt) > Date.now(), "POST_CLAIM_DRIFT");
+		isDeepStrictEqual(stamp(readSlot(kube, target)), stamp(confirmed)), "POST_CLAIM_DRIFT");
+	assertAdoptionReceipt();
+	requireDrain(Date.parse(plan.expiresAt) > Date.now(), "POST_CLAIM_DRIFT");
 	try {
 		run("helm", [...helmArgs, "--wait", "--timeout", "10m", "--post-renderer", process.execPath,
 			"--post-renderer-args", fileURLToPath(new URL("./isolated-publication-assembly.ts", import.meta.url)),

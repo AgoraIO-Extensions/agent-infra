@@ -220,6 +220,7 @@ test("Helm drain uses the previous admission pair and release history within the
 	const live = new Map();
 	const writes = [];
 	const readsHistory = [];
+	let phase = "plan-without-history";
 	const patches = new Set([
 		...["api", "worker"].map((name) =>
 			resourcePath({
@@ -240,7 +241,8 @@ test("Helm drain uses the previous admission pair and release history within the
 		const path = url.pathname;
 		if (method === "GET") {
 			if (path === secrets) {
-				readsHistory.push(url.searchParams.get("labelSelector"));
+				readsHistory.push([phase, url.searchParams.get("labelSelector")]);
+				if (phase === "plan-without-history") return failure(403);
 				return [
 					200,
 					{
@@ -254,6 +256,10 @@ test("Helm drain uses the previous admission pair and release history within the
 				];
 			}
 			return live.has(path) ? [200, live.get(path)] : failure(404);
+		}
+		if (phase !== "apply") {
+			writes.push([method, path]);
+			return failure(403);
 		}
 		if (Buffer.isBuffer(body)) {
 			const expected = [31, 32].find((revision) =>
@@ -392,8 +398,25 @@ test("Helm drain uses the previous admission pair and release history within the
 		"-o",
 		"json",
 	];
-	await fixture.run("helm", [...args, "--dry-run=server"]);
+	const plan = [...args, "--dry-run=server"];
+	await assert.rejects(
+		fixture.run("helm", plan),
+		/failed to query with labels/u,
+	);
+	assert(readsHistory.some(([stage]) => stage === "plan-without-history"));
 	assert.deepEqual(writes, []);
+	phase = "plan";
+	await fixture.run("helm", plan);
+	assert.deepEqual(writes, []);
+	assert(
+		readsHistory.some(
+			([stage, selector]) =>
+				stage === "plan" &&
+				selector?.includes(`name=${release}`) &&
+				selector.includes("owner=helm"),
+		),
+	);
+	phase = "apply";
 	await fixture.run("helm", args);
 	const observed = (method) =>
 		[
@@ -413,7 +436,8 @@ test("Helm drain uses the previous admission pair and release history within the
 	assert.deepEqual(observed("DELETE"), []);
 	assert(
 		readsHistory.some(
-			(selector) =>
+			([stage, selector]) =>
+				stage === "apply" &&
 				selector?.includes(`name=${release}`) &&
 				selector.includes("owner=helm"),
 		),

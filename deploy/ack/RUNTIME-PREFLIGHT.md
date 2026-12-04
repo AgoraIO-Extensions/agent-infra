@@ -222,7 +222,7 @@ Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kub
 通过私有渠道读取证据与供给，公开回执只保留结果和绑定摘要。
 
 1. **`plan-core-drain`** 从当前 Helm 记录的 chart、values 和 manifest 渲染候选并检查所有已管理对象。
-   按原 Worker 发布回执和 Pod 装配选定单一不可变探针镜像。
+   按原 Worker 发布回执和 Pod 装配选定单一不可变探针镜像，锁定原采用回执的 UID、资源版本及数据摘要。
    同一保护窗口内，为探针计划内的每个可落节点创建具名目标、Worker 来源、非 Worker 来源和原策略。
    三个 Pod Ready 后依次记录 `allow`、`nonWorker`，以临时 deny-all 替换该组原策略记录 `deny`，
    复建原策略、撤回该组 deny-all 后记录 `recovery`。
@@ -230,12 +230,14 @@ Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kub
    只保存通过的计划，由部署 owner 和非实现 lane 复核原节点、配置、证据、期限及计划摘要。
 2. **`drain-core`** 核对已批准计划，重读原 release、现行目录采用、全量 Helm 对象和依赖，
    再以原证据运行普通 ACK preflight。按具名操作槽的 UID/资源版本登记尝试并回读，
-   实际 Helm 写前再次运行普通 preflight，核对前驱、后继缺席、所有原对象与依赖、操作槽及证据时效。
+   实际 Helm 写前再次运行普通 preflight，核对前驱、后继缺席、所有原对象与依赖、操作槽及证据时效，
+   最后复读原采用回执。回执缺失或 UID、资源版本、数据摘要有变时停止 Helm 写入，保留原尝试供查询。
    Helm 值只切换 `sigCorePilot=drain`，保留获准 SDK 镜像、配置和原来源。
    写后核对原对象 UID、后继记录、API/Worker rollout、普通调度策略与原 PVC。
 3. **`core-drain-status`** 只读查询同一计划、探针清理状态、原尝试与后继 release。
    发生超时、断线或不完整回读时先查原操作。已登记的 Helm 尝试禁止重新提交。
-   探针状态分别保留原样本观察结论和清理确认。只有真实相反观测记为失败，只有测量错误记为待核实。
+   探针状态分别保留原样本观察结论和清理确认。相反观测须经采样后复读确认目标 UID
+   和未重启才记为失败；测量错误、目标不可读或漂移记为待核实。
    探针创建响应未确认时，状态记录剩余对象数量，由原发布者核对本 run 的归属和 UID 后清理。
    尚未登记 Helm 尝试的过期或中断计划，在原探针全部消失后可显式重新派发 `plan-core-drain`。
    新计划须重新测量并复核其摘要。
@@ -245,14 +247,25 @@ Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kub
 计划和执行读取具名 `ack4405-codex-candidate-receipt`。目录通道只授予上述具名 Pod、
 所属具名 ReplicaSet 的 get 和该 Pod 的 `pods/exec` get/create，供 kubectl 的 WebSocket 和 SPDY 传输。
 Pod 更换时先复核新 Pod 的归属，轮换具名权限和 UID 供给后再执行。完成后撤回新增目录权限，
-`core-drain-status` 不依赖目录 exec。临时探针的 Pod exec 仅限本次探针来源 Pod，
-另外按原 namespace 中本次计划授予所需的 Deployment、Pod、NetworkPolicy 及 ReplicaSet 读取权限。
-探针没有 API service account token 或 PVC。
+`core-drain-status` 不依赖目录 exec。
 
-审批后的 Helm 写手按原首次装配方式使用独立、短时权限和既有准入限制，窗口结束撤回。
-Helm 在原 namespace 按 release 标签 list 历史 Secret，创建预期后继并更新具名前驱和后继，
-保留历史。Kubernetes RBAC 的 list 和 create 不能按标签或对象名限制，沿用原发布窗口的
-准入约束，把创建限定为本 release 的预期历史及对应准入 pair。
+计划和执行的服务端 Helm dry-run 在渲染前都需要在原 namespace list Helm 历史 Secret。
+Helm 以 release 名和 owner 标签过滤查询；这一 namespace 级 list 无法用 RBAC 缩成标签权限，
+按原首次装配方式短时授予，在相应阶段结束后撤回。计划不需要 Helm 历史或受管对象的写权限。
+状态查询的 Helm 历史读取只涉及具名前驱和后继 Secret。
+
+临时探针在计划窗口内使用原 namespace，授予本次 Deployment、来源 Pod 和 NetworkPolicy 的
+create、具名 get/delete。目标 Deployment 和来源 Pod 就绪等待及三种资源的删除等待
+使用具名 get 与带 `metadata.name` selector 的 list/watch。仅本次具名来源 Pod 使用
+`pods/exec` get/create。计划和探针状态查询按本 run 标签 list Deployment、ReplicaSet、Pod
+和 NetworkPolicy。采样按本 run 和节点选择器定位目标 Pod。
+Kubernetes RBAC 的 create 和按标签 list 无法按名称限定。发布者在短时窗口通过准入约束限制创建，
+要求 `np-probe-<runId>-n<index>-` 名称前缀、对应的 run 标签及渲染对象范围，禁止 PVC 和 API token。
+清理按 UID 与资源版本条件删除已确认创建的对象，回读确认全数移除。临时写权限和探针 exec 随计划窗口撤回。
+
+审批后的 Helm 写手按原首次装配方式补充独立、短时写权限和既有准入限制，窗口结束撤回。
+Helm 创建预期后继并更新具名前驱和后继，保留历史。准入约束把创建限定为本 release 的
+预期历史及对应准入 pair。
 Deployment patch 仅限 `agent-infra-api` 和 `agent-infra-worker`。
 Helm 3.18.5 会对原具名 `ack-community-m1-4405-session-eci` 的 MutatingAdmissionPolicy
 和 Binding 重送原 release ownership metadata，需在窗口内授权这两个原对象的具名 patch。

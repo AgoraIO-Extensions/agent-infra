@@ -390,12 +390,14 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 				},
 				readRelease: revision => readStoredRevision(get, revision),
 				successorState: revision => readHelmSuccessor(kube, revision),
-				adoption: async (baseline) => {
+				readAdoptionReceipt: () => get("secret", candidateReceiptName),
+				adoption: async (baseline, receipt) => {
 					const { originalCodexRecoveryStatus, readRecoveryAdoptionRequest } = await import("./isolated-recovery-adoption.ts");
 					const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"));
 					const adopted = await originalCodexRecoveryStatus({
 						request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
-						successorState: "present", installed: baseline, get,
+						successorState: "present", installed: baseline,
+						get: (...args) => args[0] === "secret" && args[1] === candidateReceiptName ? receipt : get(...args),
 						kubectl: coreDrainCatalogReader(secretBytes(secret, "core-drain-catalog-pod.json"), get, scope),
 					}).catch(error => {
 						if (error instanceof Error && error.message === "RUNTIME_INPUT_RECOVERY_CATALOG_UNCONFIRMED")
