@@ -819,6 +819,39 @@ it.each([
 	[[`前文\n<thought a="a>b" note='x>隐藏`], "前文"],
 	[['前文<tool_call>工具</tool_call>\n<thought note="x>隐藏'], "前文"],
 	[['前文<think>隐藏</think>\n<thought note="x>隐藏'], "前文"],
+	[
+		[
+			"前文 <thought isn't a tag ",
+			"<think>隐藏样本</think>",
+			" user's 正常后文",
+		],
+		"前文 <thought isn't a tag  user's 正常后文",
+	],
+	[
+		[
+			"前文<think>隐藏开头",
+			"</thought isn't a tag ",
+			"</think>",
+			" user's 正常后文",
+		],
+		"前文 user's 正常后文",
+	],
+	[
+		["前文 </think note=示例", "，接下来是第二段清楚的正文。"],
+		"前文 </think note=示例，接下来是第二段清楚的正文。",
+	],
+	[
+		['前文 </think source = "样本"', "普通后文，明天温度继续上升。"],
+		'前文 </think source = "样本"普通后文，明天温度继续上升。',
+	],
+	[
+		[
+			"前文<think>隐藏",
+			"</thought data-note = '示例</think>’'>隐藏尾段",
+			"</think>后文",
+		],
+		"前文后文",
+	],
 	[["前文<think>隔离样本", "</think>正文"], "前文正文"],
 	[["请使用 <think> 标签", "说明规则"], "请使用 标签说明规则"],
 	[["请使用 <th", "reshold> 参数"], "请使用 <threshold> 参数"],

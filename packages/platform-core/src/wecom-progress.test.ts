@@ -153,6 +153,16 @@ describe("normal WeCom stream", () => {
 			'</think note="<think>字面</think>"> 后文',
 			'</think note="<think>字面</think>"> 后文',
 		],
+		[
+			"<thought isn't a tag <think>隐藏</think> user's 正常后文",
+			"<thought isn't a tag  user's 正常后文",
+		],
+		["<think>隐藏</thought isn't a tag </think> user's 后文", " user's 后文"],
+		['</think note="样本"普通后文', '</think note="样本"普通后文'],
+		[
+			"<think>隐藏</thought data-note = '示例</think>’'>仍隐藏</think>正文",
+			"正文",
+		],
 		['<thought source="a>b"/>正常后文', "正常后文"],
 		['<threshold source="a>b">普通标记', '<threshold source="a>b">普通标记'],
 	])("preserves visibility for every split of %s", (body, visibleBody) => {
@@ -297,6 +307,54 @@ describe("normal WeCom stream", () => {
 				"</think>后文",
 			],
 			updates: ["前文", null, null, "前文后文"],
+		},
+		{
+			name: "plain text after an unquoted closing lookalike",
+			deltas: ["前文 </think note=示例", "，接下来是第二段清楚的正文。"],
+			updates: [
+				"前文 </think note=示例",
+				"前文 </think note=示例，接下来是第二段清楚的正文。",
+			],
+		},
+		{
+			name: "plain text after a quoted closing lookalike",
+			deltas: ['前文 </think note="样本"', "普通后文，明天温度继续上升。"],
+			updates: [
+				'前文 </think note="样本"',
+				'前文 </think note="样本"普通后文，明天温度继续上升。',
+			],
+		},
+		{
+			name: "English apostrophes around a complete reasoning block",
+			deltas: [
+				"前文 <thought isn't a tag ",
+				"<think>隐藏样本</think>",
+				" user's 正常后文",
+			],
+			updates: [
+				"前文 <thought isn't a tag ",
+				null,
+				"前文 <thought isn't a tag  user's 正常后文",
+			],
+		},
+		{
+			name: "English apostrophes around an authentic reasoning close",
+			deltas: [
+				"前文<think>隐藏开头",
+				"</thought isn't a tag ",
+				"</think>",
+				" user's 正常后文",
+			],
+			updates: ["前文", null, null, "前文 user's 正常后文"],
+		},
+		{
+			name: "visible text before an unresolved angle in a closing lookalike",
+			deltas: ['前文 </think note="字面', "<th", 'ink>示例</think>"> 后文'],
+			updates: [
+				'前文 </think note="字面',
+				null,
+				'前文 </think note="字面<think>示例</think>"> 后文',
+			],
 		},
 		{
 			name: "a self-closing closing lookalike",
