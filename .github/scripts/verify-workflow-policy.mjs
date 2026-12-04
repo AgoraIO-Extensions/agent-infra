@@ -4,7 +4,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import YAML from "yaml";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -76,6 +76,10 @@ const PREVIEW_CLEANUP_STEP = {
 function sameObject(actual, expected) {
   return JSON.stringify(Object.entries(actual ?? {}).sort()) ===
     JSON.stringify(Object.entries(expected).sort());
+}
+
+function sameObjectKeys(value, keys) {
+  return isDeepStrictEqual(Object.keys(value ?? {}).sort(), [...keys].sort());
 }
 
 function referencedSecrets(value) {
@@ -302,19 +306,43 @@ function validateDeployProduction(errors, workflows) {
       const previewWorkflow = name === "deploy-preview.yml";
       const writer = name === "preview-writer.yml";
       const previewJob = (previewWorkflow && jobName === "status") || (writer && ["publish_inputs", "apply"].includes(jobName));
+
+      const maintenanceJob = name === "maintain-ack-4405.yml" && jobName === "maintain";
       const environment = job.environment?.name ?? job.environment;
+      if (environment === "ack-4405-maintenance" && !maintenanceJob)
+        errors.push(`${name}/${jobName}: only isolated maintenance may use the 4405 Environment`);
       if (environment === "preview" && !((previewWorkflow && jobName === "status") || (writer && jobName === "apply")))
         errors.push(`${name}/${jobName}: only p1 status and apply may use the preview Environment`);
       if (environment === "preview-inputs" && !(writer && jobName === "publish_inputs"))
         errors.push(`${name}/${jobName}: only the p1 inputs publisher may use the preview-inputs Environment`);
       if (typeof environment === "string" && environment.includes("${{"))
         errors.push(`${name}/${jobName}: protected deployment Environments require static names`);
-      if (onDeployRunner && !deployJob && !previewJob)
-        errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs and the three protected p1 jobs may use the ${DEPLOY_RUNNER} runner`);
+      if (onDeployRunner && !deployJob && !previewJob && !maintenanceJob)
+        errors.push(`${name}/${jobName}: only the protected production, p1 and isolated maintenance jobs may use the ${DEPLOY_RUNNER} runner`);
       if (environment === "production" && !deployJob)
         errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs may use the production Environment`);
     }
   }
+  const maintenance = workflows["maintain-ack-4405.yml"];
+  const maintenanceInputs = maintenance?.on?.workflow_dispatch?.inputs;
+  const maintenanceJob = maintenance?.jobs?.maintain;
+  if (!sameObjectKeys(maintenance?.on, ["workflow_dispatch"]) || !sameObjectKeys(maintenanceInputs, ["command"]) ||
+      !isDeepStrictEqual(maintenanceInputs?.command?.options, ["status", "repair-runtime-host", "qualify-codex"]) ||
+      maintenanceInputs?.command?.type !== "choice" || maintenanceInputs?.command?.required !== true ||
+      maintenanceInputs?.command?.default !== "status" || !sameObjectKeys(maintenance?.jobs, ["maintain"]) ||
+      !sameObject(maintenance?.permissions, {}) || !sameObject(maintenance?.concurrency, {group: "maintain-ack-4405", "cancel-in-progress": false}) ||
+      maintenanceJob?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/maintain-ack-4405.yml@refs/heads/main'" ||
+      maintenanceJob?.["runs-on"] !== DEPLOY_RUNNER || maintenanceJob?.environment !== "ack-4405-maintenance" ||
+      !sameObject(maintenanceJob?.permissions, DEPLOY_JOB_PERMISSIONS) || !isDeepStrictEqual(maintenanceJob?.steps, [
+        ...deploySetupSteps,
+        {name: "Install executor dependencies", run: "pnpm install --frozen-lockfile --ignore-scripts"},
+        {name: "Build qualification dependencies", run: "pnpm build"},
+        {name: "Maintain original ACK installation", env: {
+          GH_TOKEN: "${{ github.token }}",
+          KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
+          ACK_4405_COMMAND: "${{ inputs.command }}",
+        }, run: "exec node deploy/ack/isolated-maintenance.ts"},
+      ])) errors.push("Isolated ACK maintenance requires the fixed 4405 queue, protected identity and bounded command");
   validatePreviewDeployment(errors, workflows["deploy-preview.yml"], workflows["preview-writer.yml"]);
   const deploy = workflows["deploy-production.yml"];
   const jobs = deploy?.jobs ?? {};

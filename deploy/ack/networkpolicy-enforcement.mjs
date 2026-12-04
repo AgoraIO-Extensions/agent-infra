@@ -1692,7 +1692,14 @@ async function readCodexTrialScope(namespace, renderedManifest, kubectl) {
 		return entry.repository + "@" + entry.digest;
 	};
 	record(target, ["namespace", "sourceCommit", "installationId", "clusterUid", "namespaceUid"], "CODEX_TRIAL_SCOPE_UNPROVEN");
-	const get = (...args) => JSON.parse(kubectl(["get", ...args, "-o", "json"]));
+	return assertCodexTrialNetworkScope({
+		namespace, source, target, bootstrap, image: imageRef(templates, "codex"),
+		workerImage: imageRef(platform, "platformWorker"), renderedManifest,
+		get: (...args) => JSON.parse(kubectl(["get", ...args, "-o", "json"])),
+	});
+}
+
+export function assertCodexTrialNetworkScope({ namespace, source, target, bootstrap, image, workerImage, renderedManifest, get }) {
 	const list = (resources, selector) => {
 		const {items} = get(resources, ...(selector ? ["-l",selector] : []));
 		if (!Array.isArray(items)) fail("READ_FAILED");
@@ -1713,8 +1720,7 @@ async function readCodexTrialScope(namespace, renderedManifest, kubectl) {
 	if (api.length !== 1 || pilot?.length !== 1 || pilot[0].value !== namespace || pilot[0].valueFrom)
 		fail("CODEX_TRIAL_SCOPE_UNPROVEN");
 	return validateCodexTrialNetworkScope({
-		namespace, source, target, bootstrap, image: imageRef(templates, "codex"),
-		workerImage: imageRef(platform, "platformWorker"), rendered,
+		namespace, source, target, bootstrap, image, workerImage, rendered,
 		observed: { namespace: get("namespace", namespace), clusterUid: get("namespace", "kube-system").metadata?.uid, workers, workloads },
 	});
 }

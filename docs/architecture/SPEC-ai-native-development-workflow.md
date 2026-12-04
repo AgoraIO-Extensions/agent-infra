@@ -471,6 +471,15 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
 预热沿用 [§10.1](#101-ack-镜像缓存部署) 的规则；未启用严格缓存准入时，执行器创建缓存但不等待
 Ready。现场 AC 签收与回归冒烟仍按 [§10.2](#102-现场-ac-签收与版本回归)。
 
+#### 10.3.1 原 SIG Core 隔离安装维护
+
+发布 Agent 可从受保护 `main` 触发原 #4405 安装的具名维护 workflow。该 workflow 复用
+集群内执行器和 exact source 验证，使用独立的 OIDC Environment、固定 namespace 和
+独立队列。它核对原安装身份、发布镜像、当前 Helm revision 和挂载配置，在原安装执行
+RuntimeHost digest 单字段修复或既有 Codex 单模板资格验证。凭据和原安装材料经集群内
+具名供给进入执行器。入口、操作权限和现场启用步骤见
+[原 SIG Core 隔离安装维护](../../deploy/ack/ACK-REDEPLOY-WORKFLOW.md#原-sig-core-隔离安装维护)。
+
 ### 10.4 标准镜像同步
 
 正式 `Publish images` 成功后，独立的镜像同步 workflow 把同 attempt 发布回执中的 `linux/amd64`

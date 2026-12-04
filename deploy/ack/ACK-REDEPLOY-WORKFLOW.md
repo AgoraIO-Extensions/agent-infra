@@ -1287,3 +1287,61 @@ Session 准备或供应商首 token 耗时，也不能与服务端或 Runtime �
 命名为 native init 或 Provider TTFT，嵌套 prepare/route/host-read/persist 不能相加。
 Driver duration 与 PostgreSQL、Worker、浏览器时钟分别记录；缺少独立计时仍标未知。
 报告完成不等于 ≤3 秒、生产 p95 或两次干净重建通过，也不代签 #3779 的隔离、耗尽和清理。
+
+### 原 SIG Core 隔离安装维护
+
+发布 Agent 从受保护的 `main` 手动运行 `Maintain isolated ACK Codex trial`。三个命令共用
+`maintain-ack-4405` 队列，固定 ACK namespace `ack-community-m1-4405` 和 Helm release
+`ack4519-d215`。本入口绑定原 namespace UID、`kube-system` UID 和 namespace 的
+`agent-infra.agora.io/bootstrap-id`，可用 `status` 读取脱敏回执。
+
+`repair-runtime-host` 使用当前已部署 Helm revision 的值，只覆盖
+`images.runtimeHost.digest`。来自受保护供给的预期旧 revision、release 指纹和旧 digest
+必须与现场相符。执行器核对正式 App 发布的 linux/amd64 回执、实际 App 镜像、Worker
+挂载配置的字节摘要和 RuntimeHost digest 断言。原 chart 取自同一具名 Helm history。Helm server dry-run 与实际 upgrade 的
+post-renderer 均回读部署、安装、输入和挂载配置的资源版本，核对解码后的完整 manifest
+仅有 Worker 的 RuntimeHost digest 环境值发生变化。发布窗口内同一安装的操作均从本队列
+发起。Helm hooks、CRD 安装和历史清理停用。若结果不明，先运行 `status` 回读当前
+revision、Worker 和镜像绑定，再根据实际状态安排后续操作。
+
+`qualify-codex` 复用单模板准备、隔离范围核对和真实模型资格工具。App 与 Codex 可以引用
+不同的官方发布，资格输入中的 Codex digest 必须匹配已部署和活动 Worker 的原试验绑定。
+资格使用独立 ECI Pod、用途凭据和临时工作区。NetworkPolicy 声明按原试验校验，回执记录
+`networkDataplaneVerified: false`。结果表示本次单模板实测，后续模板采用和业务验收沿既有入口。
+
+#### 受保护供给
+
+`ack-4405-maintenance` GitHub Environment 只允许受保护 `main`，复用
+`agent-infra-deploy` 临时执行器及其集群 CA。Environment variable
+`KUBERNETES_OIDC_AUDIENCE` 使用现行 ACK API Server 的固定 audience。安装者应回读本仓库
+不可变 ID 对应的 OIDC 主体
+`repo:AgoraIO-Extensions@<组织 ID>/agent-infra@<仓库 ID>:environment:ack-4405-maintenance`，
+核对 issuer、audience、Environment 和 main 限制后，绑定下列集群与 namespaced 权限。仓库
+内没有凭据值，工作流从该主体可见的原安装具名 Secret `ack4405-maintenance` 读取私有材料；
+供给需在原安装的私有配置渠道内投递和复核。
+
+- `maintenance.json` 使用 `schemaVersion: 1` 和固定 `release`。 `target` 含
+  `namespace`、`namespaceUid`、`clusterUid` 和 `installationId`。
+- `app` 与 `codex` 各包含发布 `run`、`attempt`（正整数字符串）及 exact `source`。
+  App 需含 Platform 和 RuntimeHost 的完整正式发布。Codex 需含实际被试验 Worker 选用的
+  镜像；资格未知的其他候选保留原状态。
+- `workerConfiguration` 的 `name` 是当前 Worker 挂载的原 Secret 名，`sha256` 是该
+  Secret 内 `configuration.mjs` 原字节的 `sha256:<hex>` 摘要。
+- `repair` 含已核实的 `revision`（正整数）、`releaseSha256`、`previousDigest`
+  和 `runtimeHostDigest`。`releaseSha256` 是同一 revision 具名 Helm history Secret 的
+  `data.release` 原始编码字符串的 SHA-256，可从 `status` 回执取得。
+- 资格操作还读取 `codex-job.json`、`grant-key`、`service-token` 和 `relay-key`。
+  沿用原模板资格 job 合同及已核实的原用途材料。执行器生成本次 kubeconfig、工作目录及
+  凭据文件路径，覆盖输入中的对应路径。部署的原 Secret 引用继续由已部署 Helm 值提供。
+
+最小权限按用途核对。集群读取仅包括两个具名 Namespace、原 release manifest
+声明的具名集群对象，以及既有资格测量所需的 Node 读取。原 namespace 中允许读取
+四个部署、两个具名供给与配置 Secret，以及现有隔离范围检查需要的 Pod、Deployment、
+ReplicaSet、StatefulSet、Job 和 Sandbox 列表。Helm Secret 存储需要在该 namespace
+读取 release history，原生 Helm 会按 label 列表查询 Secret。应只给该隔离 namespace
+权限。允许 Helm 创建新 history Secret、更新两个参与 revision 的状态，以及 patch 具名
+Worker Deployment。Helm 读取其他 manifest 对象以核对已存在资源，其余对象不授予写权限。
+资格需要创建、读取和清理其自有临时 Pod、Secret、PVC、ServiceAccount 和 NetworkPolicy，
+以及对该测量 Pod 发起既有 `pods/exec` 和 `pods/portforward`，由现有资格工具核对 ownership。
+首次启用须在现场核实所列权限、chart 可重现性及原供给，现有 production 和 p1 身份保持各自作用域。
+回执仅输出固定字段，私有文件和子进程输出留在该次执行器的私有临时目录。
