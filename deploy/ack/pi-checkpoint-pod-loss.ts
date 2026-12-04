@@ -1,5 +1,4 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
@@ -34,6 +33,11 @@ type Round = {
 	currentSequence: number;
 	outcome: string;
 	modelStarted: boolean;
+	agentCreationChannel: string;
+	agentCreatorType: string | null;
+	agentCreatorId: string | null;
+	sessionPrincipalType: string;
+	sessionPrincipalId: string;
 };
 
 type Deletion = Binding & {
@@ -130,12 +134,24 @@ if (action === "midturn" || action === "after-confirm") {
 const slotFields =
 	'{{.data.state | base64decode}}{{" "}}{{.data.sourceSha | base64decode}}{{" "}}{{.data.revision | base64decode}}';
 
-export async function runPiCheckpointPodLoss(input: unknown, io: IO) {
+export async function runPiCheckpointPodLoss(
+	input: unknown,
+	io: IO,
+	applicationId: string,
+	approvedUntil = Number.POSITIVE_INFINITY,
+) {
 	const b = parseBinding(input);
+	requireFact(
+		typeof applicationId === "string" &&
+			id.test(applicationId) &&
+			b.actorId === applicationId,
+		"ACCEPTANCE_PROVENANCE_MISMATCH",
+	);
 	const name = `sandbox-${b.sandboxId}`;
 	const now = io.now ?? Date.now;
 	const wait = io.wait ?? sleep;
-	const deadline = now() + maximumWaitMs;
+	const deadline = Math.min(now() + maximumWaitMs, approvedUntil);
+	requireFact(now() < deadline, "ACCEPTANCE_EXPIRED");
 	const maximumTick = performance.now() + maximumWaitMs;
 	const stillOpen = () => performance.now() < maximumTick && now() < deadline;
 	const holdBinding = {
@@ -268,6 +284,14 @@ export async function runPiCheckpointPodLoss(input: unknown, io: IO) {
 			round && (round.status === "unknown" || round.status === "processing"),
 			"ROUND_NOT_OPEN",
 		);
+		requireFact(
+			round.agentCreationChannel === "api" &&
+				round.agentCreatorType === "application" &&
+				round.agentCreatorId === applicationId &&
+				round.sessionPrincipalType === "application" &&
+				round.sessionPrincipalId === applicationId,
+			"ACCEPTANCE_PROVENANCE_MISMATCH",
+		);
 		return round;
 	}
 	function checkBoundary(round: Round) {
@@ -319,8 +343,6 @@ export async function runPiCheckpointPodLoss(input: unknown, io: IO) {
 		}
 		await wait(250);
 	}
-	readNamespace();
-	readSlot();
 	const current = readOriginalPod();
 	requireFact(current.restartCount === original.restartCount, "POD_RESTARTED");
 	const round = readOpenRound();
@@ -338,6 +360,15 @@ export async function runPiCheckpointPodLoss(input: unknown, io: IO) {
 		...(heldUntil !== undefined ? { terminalHeldUntil: heldUntil } : {}),
 	};
 	io.beforeDelete(requested);
+	readNamespace();
+	readSlot();
+	const finalPod = readOriginalPod();
+	requireFact(isDeepStrictEqual(finalPod, current), "POD_CHANGED");
+	const finalRound = readOpenRound();
+	requireFact(
+		checkBoundary(finalRound) && isDeepStrictEqual(finalRound, round),
+		"BOUNDARY_CHANGED",
+	);
 	requireFact(
 		stillOpen() &&
 			(heldUntil === undefined || heldUntil - now() > deleteTimeoutMs + 1000),
@@ -369,6 +400,11 @@ select json_build_object(
 	'status', e.status,
 	'currentSequence', coalesce((a.checkpoint_state->'current'->>'sequence')::bigint, 0),
 	'outcome', coalesce(e.checkpoint_result->>'outcome', ''),
+	'agentCreationChannel', m.creation_channel,
+	'agentCreatorType', m.creator_principal_type,
+	'agentCreatorId', m.creator_principal_id,
+	'sessionPrincipalType', c.principal_type,
+	'sessionPrincipalId', c.actor_id,
 	'modelStarted', exists (
 		select 1 from platform.conversation_events v
 		where v.execution_id = e.execution_id and v.conversation_id = e.conversation_id
@@ -378,6 +414,11 @@ select json_build_object(
 from platform.conversation_executions e join platform.session_sandbox_allocations a
 	on a.conversation_id = e.conversation_id and a.sandbox_id = e.sandbox_id
 	and a.agent_id = e.agent_id and a.actor_id = e.actor_id and a.session_generation = e.session_generation
+	and a.principal_type = e.principal_type and a.channel_id = e.channel_id
+join platform.conversations c on c.id = e.conversation_id and c.agent_id = e.agent_id
+	and c.actor_id = e.actor_id and c.principal_type = e.principal_type and c.channel_id = e.channel_id
+	and c.session_generation = e.session_generation
+join platform.agent_applications m on m.agent_id = c.agent_id
 where e.execution_id = :'execution' and e.conversation_id = :'session'
 	and e.agent_id = :'agent' and e.actor_id = :'actor' and e.terminal_observed_at is null
 	and e.session_generation = :'generation'::bigint and e.original_operation_digest is not null
@@ -394,17 +435,25 @@ where e.execution_id = :'execution' and e.conversation_id = :'session'
 		and not (rolsuper or rolcreaterole or rolcreatedb or rolbypassrls))
 	and not exists (
 		select 1 from (values ('platform.conversation_executions'), ('platform.conversation_events'),
-			('platform.session_sandbox_allocations')) resources(relation)
+			('platform.session_sandbox_allocations'), ('platform.conversations'),
+			('platform.agent_applications')) resources(relation)
 		where has_table_privilege(relation, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
 	);
 rollback;
 `;
 
-function execute(tool: string, args: string[], input?: string, timeout = 7000) {
+function execute(
+	tool: string,
+	args: string[],
+	env: NodeJS.ProcessEnv,
+	input?: string,
+	timeout = 7000,
+) {
 	const result = spawnSync(tool, args, {
 		encoding: "utf8",
 		input,
 		timeout,
+		env,
 		maxBuffer: 512 * 1024,
 	});
 	requireFact(
@@ -414,35 +463,83 @@ function execute(tool: string, args: string[], input?: string, timeout = 7000) {
 	return result.stdout.trim();
 }
 
-async function main() {
-	const [, , bindingPath, outputDirectory] = process.argv;
-	const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG;
-	const serviceFile = process.env.PGSERVICEFILE;
+type PreviewSample = {
+	applicationId: string;
+	expiresAt: number;
+	binding: Binding;
+};
+
+// Input comes from the existing attempt-bound task acceptance material, never dispatch inputs.
+export function previewPiCheckpointSample(
+	material: unknown,
+	now = Date.now(),
+): PreviewSample | undefined {
 	requireFact(
-		process.argv.length === 4 &&
-			isAbsolute(bindingPath ?? "") &&
-			isAbsolute(outputDirectory ?? "") &&
-			kubeconfig &&
-			isAbsolute(kubeconfig) &&
-			serviceFile &&
-			isAbsolute(serviceFile) &&
-			process.env.PGSERVICE &&
-			id.test(process.env.PGSERVICE),
-		"PROTECTED_CONFIGURATION_REQUIRED",
+		material && typeof material === "object" && !Array.isArray(material),
+		"ACCEPTANCE_INPUT_INVALID",
 	);
-	const file = lstatSync(bindingPath);
-	const directory = lstatSync(outputDirectory);
+	if (!Object.hasOwn(material, "piCheckpointPodLoss")) return undefined;
+	const sample = (material as { piCheckpointPodLoss: PreviewSample })
+		.piCheckpointPodLoss;
 	requireFact(
-		file.isFile() &&
-			file.nlink === 1 &&
-			file.size <= 4096 &&
-			(file.mode & 0o077) === 0 &&
-			directory.isDirectory() &&
-			(directory.mode & 0o077) === 0,
-		"PRIVATE_PATH_REQUIRED",
+		sample &&
+			typeof sample === "object" &&
+			Object.keys(sample).length === 3 &&
+			typeof sample.applicationId === "string" &&
+			id.test(sample.applicationId) &&
+			Number.isSafeInteger(sample.expiresAt) &&
+			sample.expiresAt > now &&
+			sample.expiresAt <= now + 30 * 60_000,
+		"ACCEPTANCE_INPUT_INVALID",
 	);
+	const binding = parseBinding(sample.binding);
+	requireFact(
+		binding.actorId === sample.applicationId,
+		"ACCEPTANCE_PROVENANCE_MISMATCH",
+	);
+	return { ...sample, binding };
+}
+
+type PreviewExecution = {
+	env: NodeJS.ProcessEnv;
+	kubeconfig: string;
+	deployed: { namespaceUid: string; sourceSha: string; revision: number };
+	journal: (entry: string) => void;
+};
+
+export async function acceptPreviewPiCheckpointPodLoss(
+	sample: PreviewSample,
+	{ env, kubeconfig, deployed, journal }: PreviewExecution,
+) {
+	const { binding } = sample;
+	requireFact(
+		env.GITHUB_REPOSITORY === "AgoraIO-Extensions/agent-infra" &&
+			env.GITHUB_REF === "refs/heads/main" &&
+			env.GITHUB_REF_PROTECTED === "true" &&
+			env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
+			env.GITHUB_WORKFLOW_REF ===
+				"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main" &&
+			isAbsolute(kubeconfig),
+		"UNTRUSTED_PREVIEW_EXECUTOR",
+	);
+	requireFact(
+		binding.namespaceUid === deployed.namespaceUid &&
+			binding.sourceSha === deployed.sourceSha &&
+			binding.revision === deployed.revision,
+		"DEPLOYMENT_MISMATCH",
+	);
+	const { PATH, PGSERVICE, PGSERVICEFILE, PGPASSFILE } = env;
+	requireFact(
+		PGSERVICE &&
+			id.test(PGSERVICE) &&
+			PGSERVICEFILE &&
+			isAbsolute(PGSERVICEFILE) &&
+			(PGPASSFILE === undefined || isAbsolute(PGPASSFILE)),
+		"READ_ONLY_SERVICE_REQUIRED",
+	);
+	const postgresEnv = { PATH, PGSERVICE, PGSERVICEFILE, PGPASSFILE };
 	const receipt = await runPiCheckpointPodLoss(
-		JSON.parse(readFileSync(bindingPath, "utf8")),
+		binding,
 		{
 			kube: (args, data, timeout) =>
 				execute(
@@ -453,6 +550,7 @@ async function main() {
 						`--request-timeout=${timeout ?? 6000}ms`,
 						...args,
 					],
+					env,
 					data,
 					timeout,
 				),
@@ -482,35 +580,17 @@ async function main() {
 							`${key}=${value}`,
 						]),
 					],
+					postgresEnv,
 					query,
 				);
 				return result ? JSON.parse(result) : null;
 			},
 			beforeDelete: (value) =>
-				writeFileSync(
-					`${outputDirectory}/delete-attempt.json`,
-					JSON.stringify(value) + "\n",
-					{ flag: "wx", mode: 0o600 },
-				),
+				journal(JSON.stringify({ phase: "delete-attempt", ...value })),
 		},
+		sample.applicationId,
+		sample.expiresAt,
 	);
-	writeFileSync(
-		`${outputDirectory}/delete-accepted.json`,
-		JSON.stringify(receipt) + "\n",
-		{ flag: "wx", mode: 0o600 },
-	);
-}
-
-if (import.meta.main) {
-	try {
-		await main();
-	} catch (error) {
-		const code =
-			error instanceof Error &&
-			/^PI_CHECKPOINT_POD_LOSS_[A-Z_]+$/u.test(error.message)
-				? error.message
-				: "PI_CHECKPOINT_POD_LOSS_UNCONFIRMED";
-		process.stderr.write(code + "\n");
-		process.exitCode = 1;
-	}
+	journal(JSON.stringify({ phase: "delete-accepted", ...receipt }));
+	return { boundary: binding.boundary, deletion: "accepted" as const };
 }

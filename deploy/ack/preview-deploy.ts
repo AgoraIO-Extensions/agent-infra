@@ -8,6 +8,7 @@ import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { installedPreviewImages, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
 import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
+import { acceptPreviewPiCheckpointIfSelected } from "./preview-pi-checkpoint-accept.ts";
 import { previewSlot } from "./preview-slot.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
@@ -147,14 +148,14 @@ export function confirmDestroyTarget(target: DestroyTarget, live: DestroyObserva
 	return uid;
 }
 
-export function deployPreview(original: NodeJS.ProcessEnv) {
+export async function deployPreview(original: NodeJS.ProcessEnv) {
 	const inputs = previewCommand(original);
 	const work = mkdtempSync(join(original.RUNNER_TEMP!, "preview-deployment-"));
 	const log = join(work, "command.log");
 	const fd = openPreviewLog(log);
 	let config: string | undefined;
 	let logsReady = false;
-	const result: { slot: "p1"; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; state?: "destroyed" | "empty" } = {
+	const result: { slot: "p1"; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" } = {
 		slot: "p1", command: inputs.command, passed: false,
 	};
 	const kube = (args: string[], input?: string) => execFileSync("kubectl",
@@ -189,11 +190,22 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 			finally { delete env.CONFIRM_DESTROY; }
 		};
 		if (inputs.command === "accept") {
-			const receipt = acceptPreview({ slot, env, releaseFile, work, kube, command });
-			result.revision = receipt.revision;
-			result.sourceSha = receipt.sourceSha;
-			result.accept = receipt.outcome;
-			assert(receipt.outcome.passed, "PREVIEW_ACCEPT_FAILED");
+			const checkpoint = await acceptPreviewPiCheckpointIfSelected({
+				slot, env, releaseFile, kube,
+				journal: entry => appendFileSync(fd, entry + "\n"),
+			});
+			if (checkpoint) {
+				result.command = "pi-checkpoint-pod-loss";
+				result.revision = checkpoint.revision;
+				result.sourceSha = checkpoint.sourceSha;
+				result.piCheckpointPodLoss = checkpoint.outcome;
+			} else {
+				const receipt = acceptPreview({ slot, env, releaseFile, work, kube, command });
+				result.revision = receipt.revision;
+				result.sourceSha = receipt.sourceSha;
+				result.accept = receipt.outcome;
+				assert(receipt.outcome.passed, "PREVIEW_ACCEPT_FAILED");
+			}
 		} else if (inputs.command === "destroy") {
 			const target: DestroyTarget = readDestroyTarget(original);
 			const observation = observeDestroyTarget(slot, original.GITHUB_RUN_ID!);
@@ -255,7 +267,7 @@ if (import.meta.main) {
 		if (process.argv[2] === "plan-destroy") captureDestroyTarget(process.env);
 		else {
 			assert(process.argv.length === 2, "PREVIEW_COMMAND_INVALID");
-			deployPreview(process.env);
+			await deployPreview(process.env);
 		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : "";

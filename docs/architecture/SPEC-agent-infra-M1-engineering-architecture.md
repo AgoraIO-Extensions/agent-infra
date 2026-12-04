@@ -1188,8 +1188,10 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
   启用受保护的本地意图，Pi companion 无法挂载该 Host 临时卷。Worker 兼容未投影 namespace 的旧 Pod，
   并拒绝已有投影的偏差。验收入口只接受当前可信投影。Host 在对应轮次的 Platform `saved` 确认后，
   严格核对原 Agent、Session、Sandbox、代次、fence、执行、序号和 UID，最多等待一个短期时窗。
-  等待结束仍走原运行时响应与授权。原方执行器只在精确绑定的前置证据齐备后发出一次无宽限、
-  带旧 UID 和 resourceVersion 条件的 Pod 删除请求，恢复仍由生产 Worker 完成。
+  等待结束仍走原运行时响应与授权。原方从 [正式预览验收队列](SPEC-ai-native-development-workflow.md#10-安全与验证)
+  读取受保护配置登记的验收应用与单次样本。Platform 持久保存的 Agent API 创建主体及 Session 主体须匹配
+  该应用类型和稳定 ID。执行器在记录删除意图后再次核对原执行、检查点边界、有效时间和旧 Pod 绑定，
+  然后发出一次带旧 UID 和 resourceVersion 条件的无宽限 Pod 删除请求。恢复仍由生产 Worker 完成。
 - **归档与保留。** 已确认基线之后的轮次只上传变化文件和删除清单；达到部署规定的增量个数或
   累计体积阈值时合并为完整包。逻辑上只保留当前和上一个可恢复检查点。切换引用前须确认新链完整，
   只按固定版本条件清理两条恢复链都不再引用的对象。合并、清理或回写中断时，保留原引用并按
