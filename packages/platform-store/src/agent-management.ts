@@ -2135,7 +2135,9 @@ export function managedRegistrationPending(
 		| typeof agents.id
 		| typeof workloadReconciliations.agentId,
 ) {
-	return sql<boolean>`exists (select 1 from platform.workload_reconciliations w where w.agent_id=${agentId}
+	// Drizzle removes column qualifiers in single-table SELECTs, so name the outer table explicitly.
+	const outerAgentId = sql`${agentId.table}.${sql.identifier(agentId.name)}`;
+	return sql<boolean>`exists (select 1 from platform.workload_reconciliations w where w.agent_id=${outerAgentId}
 		and w.state#>>'{verified,deployment,runtimeManifest,interactionMode}'='platform-adapter'
 		and not exists (select 1 from platform.agent_personal_runtime_bindings b where b.agent_id=w.agent_id and b.target is not null)
 		and not exists (select 1 from platform.runtime_target_registrations r where r.agent_id=w.agent_id and r.source='managed'))`;
