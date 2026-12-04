@@ -113,18 +113,89 @@ describe("normal WeCom stream", () => {
 			["甲\n  <思考>隐藏</思考>乙\n", "<mm:think>隐藏</mm:think>丙"],
 			"甲\n  乙\n丙",
 		],
+		[
+			["前文<Th", "InK>隔离样本</think>正文🙂<thought>隐藏</THOUGHT>尾段"],
+			"前文正文🙂尾段",
+		],
+		[
+			["前文<think>隔离样本</think>正文\n<reasoning>未闭合", "仍应隐藏"],
+			"前文正文\n",
+		],
 		[["甲\n<thought>未闭合", "继续隐藏"], "甲\n"],
-		[["请使用 <think> 标签"], "请使用 <think> 标签"],
+		[["请使用 <think> 标签"], "请使用 "],
 		[["</thinking> \n答案"], "答案"],
 		[["前缀", "</THINK>正文"], "前缀正文"],
 		[["<THINKING>只有隐藏文本"], ""],
-	])("projects the pinned Hermes preview for %j", (textDeltas, expected) => {
+	])("projects the visible WeCom preview for %j", (textDeltas, expected) => {
 		expect(
 			composeWecomProgressTextV1({
 				snapshot: { textDeltas, answerComplete: true },
 				answerReferences,
 			}),
 		).toBe(expected);
+	});
+
+	it.each<[body: string, visibleBody: string]>([
+		['<THINK source="a>b">隐藏<reaſoning/>仍隐藏</thinK >', ""],
+		["<think>隐藏<THINK source='a>b'>内层</think >仍隐藏</think>", ""],
+		[
+			'<think>隐藏<thought source="a>b\n<think>">内层</think>仍隐藏</thought >',
+			"",
+		],
+		["<think>隐藏<THINK source='a>b'>内层</think >仍隐藏", ""],
+		['<think>隐藏</think mode="sample">仍隐藏</think>正文', "正文"],
+		["<think>隐藏</think/>仍隐藏</think>正文", "正文"],
+		['<thought note="残缺引号 <think>隐藏</think>正文', ""],
+		['<think note="a>\n<thought>">隐藏</think>正文', "正文"],
+		['<think>开头</think note="</think>隐藏">继续隐藏</think>正文', "正文"],
+		['<think>开头</think note="</think>"继续隐藏</think>正文', "正文"],
+		[
+			'</think note="<think>字面</think>"> 后文',
+			'</think note="<think>字面</think>"> 后文',
+		],
+		[
+			"<thought isn't a tag <think>隐藏</think> user's 正常后文",
+			"<thought isn't a tag  user's 正常后文",
+		],
+		["<think>隐藏</thought isn't a tag </think> user's 后文", " user's 后文"],
+		['</think note="样本"普通后文', '</think note="样本"普通后文'],
+		[
+			"<think>隐藏</thought data-note = '示例</think>’'>仍隐藏</think>正文",
+			"正文",
+		],
+		...[
+			"a·b",
+			"a‿b",
+			"a⁀b",
+			"a\u0300",
+			"\u200C",
+			"a\u{10000}",
+			"\u{EFFFF}",
+		].map<[string, string]>((attribute) => [
+			`<think ${attribute}="sample">隐藏</think>正文`,
+			"正文",
+		]),
+		['<think data-note="first" a\u{EFFFF}="sample">隐藏</think>正文', "正文"],
+		['<thought source="a>b"/>正常后文', "正常后文"],
+		['<threshold source="a>b">普通标记', '<threshold source="a>b">普通标记'],
+	])("preserves visibility for every split of %s", (body, visibleBody) => {
+		const prefix = "İstanbul🙂前文";
+		const text = prefix + body;
+		const expected = prefix + visibleBody;
+		for (let offset = 1; offset < text.length; offset++) {
+			const textDeltas = [text.slice(0, offset), text.slice(offset)];
+			const prefixPreview = composeWecomProgressTextV1({
+				snapshot: { textDeltas: textDeltas.slice(0, 1), answerComplete: true },
+				answerReferences,
+			});
+			expect(expected.startsWith(prefixPreview)).toBe(true);
+			expect(
+				composeWecomProgressTextV1({
+					snapshot: { textDeltas, answerComplete: true },
+					answerReferences,
+				}),
+			).toBe(expected);
+		}
 	});
 
 	it("hides split reasoning tags after indentation from an earlier delta", () => {
@@ -137,6 +208,281 @@ describe("normal WeCom stream", () => {
 				answerReferences,
 			}),
 		).toBe("前文\n  正文");
+	});
+
+	it.each([
+		{
+			name: "closed inline think blocks",
+			deltas: ["前文", "<ThInK>隔离样本</think>", "正文🙂"],
+			updates: ["前文", null, "前文正文🙂"],
+		},
+		{
+			name: "a split opening tag after Unicode text",
+			deltas: ["İstanbul<Th", "InK>隔离样本</think>正文"],
+			updates: ["İstanbul", "İstanbul正文"],
+		},
+		{
+			name: "a split orphan closing tag before an inline block",
+			deltas: ["前文</th", "ink> <think>隔离样本</think>后文"],
+			updates: ["前文", "前文后文"],
+		},
+		{
+			name: "an orphan closing tag before a partial opening tag",
+			deltas: ["前文</think> <Th", "InK>隔离样本</think>正文"],
+			updates: ["前文", "前文正文"],
+		},
+		{
+			name: "an inline opening tag that closes in a later delta",
+			deltas: ["前文<think>隔离样本", "</think>正文"],
+			updates: ["前文", "前文正文"],
+		},
+		{
+			name: "alternating inline blocks with split closing tags",
+			deltas: [
+				"前文<THINK>样本甲",
+				"继续隐藏</th",
+				"ink>正文<思考>样本乙",
+				"</思",
+				"考>尾段🙂",
+			],
+			updates: ["前文", null, "前文正文", null, "前文正文尾段🙂"],
+		},
+		{
+			name: "same-name nested reasoning tags",
+			deltas: [
+				"前文<think>外层样本甲<think>内层样本乙",
+				"</think>外层样本丙",
+				"</think>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "different-name nested reasoning tags",
+			deltas: [
+				"前文<think>外层样本甲<thought>内层样本乙",
+				"</thought>外层样本丙",
+				"</think>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "crossed reasoning tags",
+			deltas: [
+				"前文<think>外层样本甲<thought>内层样本乙",
+				"</think>相交样本丙",
+				"</thought>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "Unicode-equivalent reasoning tag names",
+			deltas: ["前文<reaſoning>合成样本", "</reasoning>后文"],
+			updates: ["前文", "前文后文"],
+		},
+		{
+			name: "a split Unicode-equivalent reasoning tag name",
+			deltas: ["前文<reaſ", "oning>合成样本", "</reasoning>后文"],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "an attributed opening crossed with a bare opening",
+			deltas: [
+				'前文<think>外层\n<thought type="sample">内层',
+				"</think>隐藏尾段",
+				"</thought>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "a closing tag with whitespace crossed with a bare closing tag",
+			deltas: [
+				"前文<think>外层\n<thought>内层",
+				"</think>隐藏尾段",
+				"</thought >后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "an attributed closing lookalike",
+			deltas: [
+				"前文<think>思考开头",
+				'</think mode="sample">隐藏尾段',
+				"</think>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "an attributed closing lookalike containing a quoted close",
+			deltas: [
+				"前文<think>思考开头",
+				'</think note="</think>隐藏',
+				'">隐藏尾段',
+				"</think>后文",
+			],
+			updates: ["前文", null, null, "前文后文"],
+		},
+		{
+			name: "plain text after an unquoted closing lookalike",
+			deltas: ["前文 </think note=示例", "，接下来是第二段清楚的正文。"],
+			updates: [
+				"前文 </think note=示例",
+				"前文 </think note=示例，接下来是第二段清楚的正文。",
+			],
+		},
+		{
+			name: "plain text after a quoted closing lookalike",
+			deltas: ['前文 </think note="样本"', "普通后文，明天温度继续上升。"],
+			updates: [
+				'前文 </think note="样本"',
+				'前文 </think note="样本"普通后文，明天温度继续上升。',
+			],
+		},
+		{
+			name: "English apostrophes around a complete reasoning block",
+			deltas: [
+				"前文 <thought isn't a tag ",
+				"<think>隐藏样本</think>",
+				" user's 正常后文",
+			],
+			updates: [
+				"前文 <thought isn't a tag ",
+				null,
+				"前文 <thought isn't a tag  user's 正常后文",
+			],
+		},
+		{
+			name: "English apostrophes around an authentic reasoning close",
+			deltas: [
+				"前文<think>隐藏开头",
+				"</thought isn't a tag ",
+				"</think>",
+				" user's 正常后文",
+			],
+			updates: ["前文", null, null, "前文 user's 正常后文"],
+		},
+		{
+			name: "visible text before an unresolved angle in a closing lookalike",
+			deltas: ['前文 </think note="字面', "<th", 'ink>示例</think>"> 后文'],
+			updates: [
+				'前文 </think note="字面',
+				null,
+				'前文 </think note="字面<think>示例</think>"> 后文',
+			],
+		},
+		...["a·b", "a‿b"].flatMap((attribute) => [
+			{
+				name: `an opening with XML attribute ${attribute}`,
+				deltas: [`前文<think ${attribute}="sample">思考样本`, "</think>后文"],
+				updates: ["前文", "前文后文"],
+			},
+			{
+				name: `a closing lookalike quoting a close in attribute ${attribute}`,
+				deltas: [
+					"前文<think>隐藏",
+					`</thought ${attribute}="示例</think>">隐藏尾段`,
+					"</think>后文",
+				],
+				updates: ["前文", null, "前文后文"],
+			},
+		]),
+		{
+			name: "a supplementary attribute initial split between UTF-16 code units",
+			deltas: ["前文<think \uD801", '\uDC00="sample">隐藏', "</think>后文"],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "a supplementary attribute continuation split between UTF-16 code units",
+			deltas: ["前文<think attr\uD801", '\uDC00="sample">隐藏', "</think>后文"],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "XML name characters that can also separate attributes",
+			deltas: [
+				'前文<think a\u16801="sample" \u1680',
+				'="second" data=\uFEFF"third">隐藏',
+				"</think>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "an actual assignment after a name and whitespace",
+			deltas: [
+				"前文<think>隐藏",
+				'</thought \u1680="示例</think>">隐藏尾段',
+				"</think>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		...[16, 64, 256].map((count) => ({
+			name: `a tag with ${count} assigned attributes`,
+			deltas: [
+				"前文<think",
+				Array.from(
+					{ length: count },
+					(_, index) => ` note-${index}="示例"`,
+				).join(""),
+				">隐藏</think>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		})),
+		{
+			name: "a self-closing closing lookalike",
+			deltas: ["前文<think>思考开头", "</think/>隐藏尾段", "</think>后文"],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "a dangling attribute quote followed by a complete reasoning block",
+			deltas: ['前文 <thought note="字面说明 ', "<think>隐藏样本</think>后文"],
+			updates: ["前文 ", null],
+		},
+		{
+			name: "an unfinished line-start attribute with a later closing tag",
+			deltas: ['前文\n<think note="x>隐藏', "</think>后文"],
+			updates: ["前文\n", null],
+		},
+		{
+			name: "a quoted line that looks like a reasoning tag",
+			deltas: [
+				'前文示例 <think note="a>\n<thought>">',
+				"普通后文</thought>后文",
+			],
+			updates: ["前文示例 ", null],
+		},
+		{
+			name: "a bare literal opening tag stays ambiguous until completion",
+			deltas: ["请使用 <think> 标签", "说明规则"],
+			updates: ["请使用 ", null],
+		},
+		{
+			name: "a tag prefix that resolves to ordinary text",
+			deltas: ["请使用 <th", "reshold> 参数"],
+			updates: ["请使用 ", "请使用 <threshold> 参数"],
+		},
+		{
+			name: "the approved split-indentation exception",
+			deltas: ["前文\n  ", "<Th", "ink>隔离样本", "</think>正文"],
+			updates: ["前文\n  ", null, null, "前文\n  正文"],
+		},
+	])("sends only new visible text for $name", async ({ deltas, updates }) => {
+		const f = fixture();
+		for (const [index, expected] of updates.entries()) {
+			f.store.progressCandidates.mockResolvedValue([
+				{ ...candidate, revision: `processing:${index}` },
+			]);
+			f.store.progressSnapshot.mockResolvedValue({
+				textDeltas: deltas.slice(0, index + 1),
+				answerComplete: true,
+			});
+			const previous = f.update.mock.calls.length;
+			expect(await f.progress.tick()).toBe(expected === null ? 0 : 1);
+			if (expected === null) {
+				expect(f.update).toHaveBeenCalledTimes(previous);
+			} else {
+				const [frame] = f.update.mock.calls[previous] ?? [];
+				expect(frame?.text).toBe(expected);
+				expect(await frame?.prepare()).toBe(true);
+			}
+		}
 	});
 
 	it("rewrites staged file references and preserves the UTF-8 final marker budget", () => {
