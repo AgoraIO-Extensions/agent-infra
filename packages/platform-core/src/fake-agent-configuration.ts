@@ -157,7 +157,12 @@ export class FakeAgentConfigurationTransactionV1
 			throw new Error("Access update cannot change the runtime configuration");
 		}
 		// 配置修订冲突已在上面返回；Key 版本冲突单独表达，不落任何数据。
-		if (defaultRelayKey && defaultRelayKey.expectedVersion !== this.#keyVersion)
+		if (
+			(defaultRelayKey &&
+				defaultRelayKey.expectedVersion !== this.#keyVersion) ||
+			(plan.expectedDefaultRelayKeyVersion !== undefined &&
+				plan.expectedDefaultRelayKeyVersion !== this.#keyVersion)
+		)
 			return { outcome: "key_stale" };
 		if (defaultRelayKey) {
 			const next = (this.#keyVersion ?? 0) + 1;

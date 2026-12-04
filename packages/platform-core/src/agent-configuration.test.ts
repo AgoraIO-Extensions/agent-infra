@@ -3534,7 +3534,9 @@ describe("Agent configuration replaces the model set together with the default K
 	});
 
 	it("saves changed models with the existing Key only once (#2941)", async () => {
-		const { transaction, useCase, encrypted } = create();
+		const identityRevision = "current-owner-revision";
+		const savedActor = { ...actor, identityRevision };
+		const { transaction, useCase, encrypted } = create({ identityRevision });
 		const savedCommand = {
 			...command,
 			schemaVersion: 4 as const,
@@ -3543,12 +3545,13 @@ describe("Agent configuration replaces the model set together with the default K
 			expectedKeyVersion: 1,
 			changes: { modelConfiguration: requested },
 		};
-		const result = await useCase.update(savedCommand, actor);
+		const result = await useCase.update(savedCommand, savedActor);
 		expect(result.changedFields).toEqual(["modelConfiguration"]);
 		const stored = transaction.snapshot();
 		expect(stored).toMatchObject({
 			commitCount: 1,
 			keyVersion: 1,
+			authorizationRevision: "authorization_9",
 			configuration: {
 				revision: 8,
 				modelConfiguration: { defaultOptionId: "model_second" },
@@ -3565,7 +3568,9 @@ describe("Agent configuration replaces the model set together with the default K
 			},
 		};
 		expect(() => snapshotAgentConfigurationWritePlanV1(duplicate)).toThrow();
-		await expect(useCase.update(savedCommand, actor)).resolves.toEqual(result);
+		await expect(useCase.update(savedCommand, savedActor)).resolves.toEqual(
+			result,
+		);
 		expect(transaction.snapshot().commitCount).toBe(1);
 	});
 
