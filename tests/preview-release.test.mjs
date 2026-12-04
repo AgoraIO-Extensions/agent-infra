@@ -723,6 +723,40 @@ test("a partial prepare rerun and an inherited mirror upload use their actual pr
 	assert.equal(JSON.parse(readFileSync(f.output, "utf8")).source.attempt, 2);
 });
 
+test("keeps the producing mirror attempt when a newer attempt's job appears during the wait", async (t) => {
+	const f = fixture(t);
+	rerun(f);
+	f.prior.push(f.replies.get("actions/runs/71"));
+	const laterJobsPath = "actions/runs/81/attempts/2/jobs?per_page=100";
+	f.replies.set(laterJobsPath, f.jobs([]));
+	const [upload] = f.mirrorJob.steps;
+	f.mirrorJob.steps = [{ ...upload, status: "pending", conclusion: null }];
+	f.artifacts(f.mirror, [
+		["mirror-receipt-1", "mirror-receipt.json", f.receipt],
+		["mirror-receipt-2", "mirror-receipt.json", f.receipt],
+	]);
+	const read = f.actions.read;
+	const readMirrors = [];
+	f.actions.read = (artifact, file) => {
+		if (file === "mirror-receipt.json") readMirrors.push(artifact.name);
+		return read(artifact, file);
+	};
+	let waits = 0;
+
+	await f.execute(() => {
+		assert.equal(++waits, 1);
+		f.mirrorJob.steps = [upload];
+		const later = f.mirrors[0];
+		const newJob = f.job(later, f.mirrorJob.name, 1, 5, [upload]);
+		f.replies.set(laterJobsPath, f.jobs([newJob]));
+	});
+
+	assert.equal(waits, 1);
+	assert.deepEqual(readMirrors, ["mirror-receipt-1"]);
+	assert.deepEqual(f.mirrorDispatches, []);
+	assert.equal(JSON.parse(readFileSync(f.output, "utf8")).source.attempt, 2);
+});
+
 test("a delayed mirror of the previous prepare attempt cannot shadow the current attempt's mirror", async (t) => {
 	const f = fixture(t);
 	rerun(f);
@@ -863,6 +897,34 @@ test("a parent retry spends the existing budget on a historical manual mirror wi
 	);
 
 	assert.equal(waits, 199);
+	assert.deepEqual(f.mirrorDispatches, []);
+	assert.equal(existsSync(f.output), false);
+});
+
+test("rejects a replacement job in the selected historical mirror attempt", async (t) => {
+	const f = fixture(t);
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	f.prior.push(f.prepare);
+	f.mirrors.length = 0;
+	const manual = addManualMirror(f, 82, 5, f.receipt);
+	const jobsPath = `actions/runs/${manual.id}/attempts/1/jobs?per_page=100`;
+	const job = f.replies.get(jobsPath)[0].jobs[0];
+	const [upload] = job.steps;
+	job.steps = [{ ...upload, status: "pending", conclusion: null }];
+	let waits = 0;
+
+	await assert.rejects(
+		f.execute(() => {
+			assert.equal(++waits, 1);
+			f.replies.set(
+				jobsPath,
+				f.jobs([{ ...job, id: job.id + 1, steps: [upload] }]),
+			);
+		}),
+		/PREVIEW_MIRROR_JOB_INVALID/,
+	);
+
+	assert.equal(waits, 1);
 	assert.deepEqual(f.mirrorDispatches, []);
 	assert.equal(existsSync(f.output), false);
 });
