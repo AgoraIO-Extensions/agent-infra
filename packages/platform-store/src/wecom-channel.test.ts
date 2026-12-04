@@ -5312,6 +5312,74 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			expect(stop?.status).toBe("submitted");
 		});
 
+		it.each(["cancelled", "unknown"] as const)(
+			"settles a competing steer reservation after the first attempt is %s",
+			async (outcome) => {
+				await settleReceipts();
+				const sender = `steer_competing_${outcome}`;
+				const { original, supplement: first } = await supplementFixture(sender);
+				const second = await supplementChannel().receive(
+					event(sender, `${sender}_second`, { text: "再补充一句", images: 0 }),
+				);
+				const holderId = `${sender}_worker`;
+				const botId = `${sender}_bot`;
+				await sql`insert into platform.wecom_connections
+					(bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+					values (${botId},${message.agentId},${message.bindingReference},${holderId},1,now()+interval '5 minutes','connected')`;
+				const receipts = [first.receiptId, second.receiptId];
+				await sql`update platform.wecom_receipts set connection_bot_id=${botId},connection_fence=1
+					where id in ${sql(receipts)}`;
+				await sql`update platform.outbox_items set status='succeeded' where request_id in ${sql(receipts)}
+					and operation='conversation.turn.supplement.v1'`;
+				const owner = new PostgresWecomChannelV1({
+					...db,
+					userDirectory: fixtureUserDirectory,
+					identity: fixtureIdentity,
+					connectionHolderId: holderId,
+				});
+				try {
+					const executionId = original.executionId;
+					if (!executionId) throw new Error("Missing original execution");
+					const prepare = async (receiptId: string) => {
+						const claim = await owner.claim();
+						expect(claim).toMatchObject({
+							receiptId,
+							supplement: { status: "accepted" },
+						});
+						if (!claim) throw new Error("Missing supplement delivery claim");
+						expect(
+							await owner.prepare(claim, outboundAuthority(sender, claim), []),
+						).toBe(true);
+						return claim;
+					};
+					const reserve = (claim: WecomDeliveryClaimV1) =>
+						owner.reserveBusyNotice({
+							receiptId: claim.receiptId,
+							executionId,
+							kind: "steered",
+							fence: claim.fence,
+						});
+					const firstClaim = await prepare(first.receiptId);
+					expect(await reserve(firstClaim)).toBe("send");
+					const secondClaim = await prepare(second.receiptId);
+					expect(await reserve(secondClaim)).toBe("pending");
+					await owner.defer(secondClaim, 0, "unsubmitted");
+					await owner.finish(firstClaim, outcome);
+					const retry = await prepare(second.receiptId);
+					expect(await reserve(retry)).toBe(
+						outcome === "cancelled" ? "send" : "suppressed",
+					);
+					await owner.finish(
+						retry,
+						outcome === "cancelled" ? "sent" : "cancelled",
+					);
+					expect(await owner.claim()).toBeNull();
+				} finally {
+					await owner.close();
+				}
+			},
+		);
+
 		it("shows the queue receipt when the original execution finishes before a supplement", async () => {
 			await settleReceipts();
 			const { original, supplement, messageId } = await supplementFixture(

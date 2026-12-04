@@ -475,6 +475,59 @@ it("an unauthorized steer leaves the first authorized control reply available", 
 	]);
 });
 
+it("can send the competing steer after the first reservation expires before submission", async () => {
+	let time = Date.now();
+	const s = await setup({ now: () => new Date(time) });
+	await s.authenticate();
+	s.push({}, "steer-expiring");
+	await expect.poll(() => s.messages.length).toBe(1);
+	time += 60_000;
+	s.push({}, "steer-eligible");
+	await expect.poll(() => s.messages.length).toBe(2);
+	const frames = provider(s.socket);
+	const [first, second] = s.messages;
+	if (!first || !second) throw new Error("Missing competing replies");
+
+	const reserved = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<"send">();
+	const input = (scope: WecomMessageV1) => ({
+		scope,
+		replyHandle: scope.replyHandle,
+		text: "已接受补充",
+		revalidate: async () => true,
+	});
+	const expiring = s.adapter.sender.send({
+		...input(first),
+		reserveNativeControl: () => {
+			reserved.resolve();
+			return release.promise;
+		},
+	});
+	try {
+		await reserved.promise;
+		expect(
+			await s.adapter.sender.send({
+				...input(second),
+				reserveNativeControl: async () => "pending",
+			}),
+		).toBe("retry_unsubmitted");
+	} finally {
+		time = Date.parse(JSON.parse(first.replyHandle).expiresAt) + 1;
+		release.resolve("send");
+		await expiring;
+	}
+	expect(await expiring).toBe("not_sent");
+	expect(
+		await s.adapter.sender.send({
+			...input(second),
+			reserveNativeControl: async () => "send",
+		}),
+	).toBe("sent");
+	expect(frames.map((frame) => frame.headers.req_id)).toEqual([
+		"steer-eligible",
+	]);
+});
+
 it("does not acknowledge a stream whose final reply has started", async () => {
 	const s = await setup();
 	await s.authenticate();

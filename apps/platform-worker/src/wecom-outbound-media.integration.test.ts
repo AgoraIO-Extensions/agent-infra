@@ -1088,6 +1088,51 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		framesFor(interrupted.request).filter((frame) => frame.finish),
 	).toHaveLength(1);
 
+	const stopCutoffSender = "stream_interrupt_cutoff";
+	await seedSender(stopCutoffSender);
+	const stopCutoff = await admit(
+		second.botId,
+		stopCutoffSender,
+		"interrupt-cutoff",
+		true,
+		stopCutoffSender,
+	);
+	const displayed = "停止前企微已受理的正文";
+	await stopCutoff.appendText(displayed);
+	await expect
+		.poll(async () => {
+			await worker.progress();
+			return hasProgress(stopCutoff.request, displayed);
+		}, poll)
+		.toBe(true);
+	pushText(stopCutoffSender, "interrupt-cutoff-next", "下一条");
+	await disposition(
+		"interrupt-cutoff-next",
+		"已收到，正在停止上一轮；确认结束后处理本条消息",
+		false,
+	);
+	await sql`update platform.conversation_stops set confirmation_timed_out_at=clock_timestamp()
+		where execution_id=${stopCutoff.executionId}`;
+	await stopCutoff.appendText("停止后尚未发送的正文");
+	await sql`update platform.wecom_receipts set expires_at=clock_timestamp()+interval '20 seconds'
+		where id=${stopCutoff.receiptId}`;
+	await worker.progress();
+	await disposition(
+		stopCutoff.request,
+		`${displayed}\n\n本次任务停止待核实。当前回复窗口已结束，请到平台查看任务状态或结果`,
+		true,
+	);
+	expect(framesFor(stopCutoff.request)).toEqual([
+		{ id: stopCutoff.stream, finish: false, content: "<think></think>" },
+		{ id: stopCutoff.stream, finish: false, content: displayed },
+		{
+			id: stopCutoff.stream,
+			finish: true,
+			content: `${displayed}\n\n本次任务停止待核实。当前回复窗口已结束，请到平台查看任务状态或结果`,
+		},
+	]);
+	await stopCutoff.finish("cancelled");
+
 	const completionRaceSender = "stream_stop_race";
 	await seedSender(completionRaceSender);
 	const completionRace = await admit(

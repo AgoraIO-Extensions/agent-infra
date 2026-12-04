@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+	composeWecomBoundedTextV1,
 	truncateUtf8V1,
 	type WecomMediaDownloadV1,
 	type WecomMediaReferenceV1,
@@ -321,6 +322,7 @@ export function createWecomWebSocketV1(options: {
 			sentAt: number;
 			intermediateFrames: number;
 			lastAcceptedText: string | null;
+			lastAcceptedAnswer: string;
 			nativeWaitingAccepted: boolean;
 			acknowledgementUnknown: boolean;
 			readonly expiresAt: number;
@@ -376,6 +378,7 @@ export function createWecomWebSocketV1(options: {
 				sentAt: 0,
 				intermediateFrames: 0,
 				lastAcceptedText: null,
+				lastAcceptedAnswer: "",
 				nativeWaitingAccepted: false,
 				acknowledgementUnknown: false,
 				expiresAt: Date.parse(route.expiresAt),
@@ -518,6 +521,7 @@ export function createWecomWebSocketV1(options: {
 					}
 					frame.settle?.("sent");
 					stream.lastAcceptedText = content;
+					if (frame.requiresNativeWaiting) stream.lastAcceptedAnswer = content;
 					if (content === wecomNativeWaitingTextV1)
 						stream.nativeWaitingAccepted = true;
 					if (frameCountsAgainstBudget(frame)) {
@@ -1005,20 +1009,29 @@ export function createWecomWebSocketV1(options: {
 				const decision = await input
 					.reserveNativeControl()
 					.catch(() => "stale");
-				if (decision !== "send" || !routeCurrent()) return "not_sent";
-				if (expiresAt <= now().getTime()) return "not_sent";
+				if (!routeCurrent() || expiresAt <= now().getTime()) return "not_sent";
+				if (decision === "pending")
+					return retryUnsubmitted("retry_unsubmitted");
+				if (decision !== "send") return "not_sent";
 			}
 			conversationWindow(route.scope).take(now().getTime());
 			let submitted: ReturnType<typeof client.replyStream>;
 			try {
-				const last = streams.get(ws.requestId)?.lastAcceptedText;
+				const last = stream?.lastAcceptedText;
+				const finalText = input.appendToAcceptedStream
+					? composeWecomBoundedTextV1({
+							answer: stream?.lastAcceptedAnswer ?? "",
+							answerComplete: true,
+							tail: content,
+						})
+					: content;
 				submitted = client.replyStream(
 					{ headers: { req_id: ws.requestId } },
 					ws.streamId,
-					last === content &&
-						Buffer.byteLength(content) <= wecomProgressMaximumBytesV1
-						? `${content}\u200b`
-						: content,
+					last === finalText &&
+						Buffer.byteLength(finalText) <= wecomProgressMaximumBytesV1
+						? `${finalText}\u200b`
+						: finalText,
 					true,
 				);
 			} catch (error) {

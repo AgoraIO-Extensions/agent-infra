@@ -1022,7 +1022,7 @@ export interface WecomDeliveryStorePortV1 {
 	claim(): Promise<WecomDeliveryClaimV1 | null>;
 	reserveBusyNotice?(
 		notice: WecomBusyNoticeV1,
-	): Promise<"send" | "suppressed" | "stale">;
+	): Promise<WecomBusyNoticeReservationV1>;
 	/**
 	 * 领取后、外部发送前把回执推进到 `sending`。#3229：同一事务按发送顺序记录本次回复要发送的
 	 * 媒体（进度为待发送），之后的进度经 {@link progressMedia} 逐个记录。
@@ -1089,10 +1089,10 @@ export interface WecomSendPortV1 {
 		readonly text: string;
 		/** Close an existing native stream for an empty result, without opening a new stream. */
 		readonly closeEmptyStream?: true;
+		/** Append a window notice to the last provider-accepted answer on this stream. */
+		readonly appendToAcceptedStream?: true;
 		/** Reserves a successful steer acknowledgement after the final route and authorization checks. */
-		readonly reserveNativeControl?: () => Promise<
-			"send" | "suppressed" | "stale"
-		>;
+		readonly reserveNativeControl?: () => Promise<WecomBusyNoticeReservationV1>;
 		/** Rechecks the original actor, channel revision and task boundary before an external effect. */
 		readonly revalidate?: () => Promise<boolean>;
 		/** Revalidates each native frame and reserves the waiting frame when final wins the race. */
@@ -1271,6 +1271,12 @@ type WecomReplyAuthorityV1 = Pick<
 	| "connectionAuthorizationFact"
 >;
 
+export type WecomBusyNoticeReservationV1 =
+	| "send"
+	| "pending"
+	| "suppressed"
+	| "stale";
+
 export interface WecomBusyNoticeV1 {
 	readonly receiptId: string;
 	readonly executionId: string;
@@ -1289,7 +1295,7 @@ export interface WecomQueueNoticeStorePortV1 {
 	listQueueNotices(): Promise<readonly WecomQueueNoticeV1[]>;
 	reserveBusyNotice(
 		notice: WecomBusyNoticeV1,
-	): Promise<"send" | "suppressed" | "stale">;
+	): Promise<WecomBusyNoticeReservationV1>;
 }
 
 export interface WecomStreamUpdatePortV1 {
@@ -1715,6 +1721,9 @@ export function createWecomDeliveryV1(dependencies: {
 					text,
 					...(active ? { activeChannelRevision: claim.channelRevision } : {}),
 					...(emptyNativeAnswer ? { closeEmptyStream: true as const } : {}),
+					...(stoppingNotice && !active
+						? { appendToAcceptedStream: true as const }
+						: {}),
 					...(steer && reserveBusyNotice
 						? { reserveNativeControl: () => reserveBusyNotice(steer) }
 						: {}),

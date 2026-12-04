@@ -16,6 +16,7 @@ import {
 	type WecomAcceptanceV1,
 	type WecomAuthorityStateV1,
 	type WecomAuthorityV1,
+	type WecomBusyNoticeReservationV1,
 	type WecomBusyNoticeV1,
 	type WecomChannelStorePortV1,
 	type WecomConnectionAuthorizationFactV1,
@@ -2096,7 +2097,7 @@ export class PostgresWecomChannelV1
 
 	async reserveBusyNotice(
 		notice: WecomBusyNoticeV1,
-	): Promise<"send" | "suppressed" | "stale"> {
+	): Promise<WecomBusyNoticeReservationV1> {
 		if (!this.#connectionHolderId) return "stale";
 		return this.#sql.begin(async (sql) => {
 			// Competing receipts share one cooldown per original Execution.
@@ -2123,13 +2124,16 @@ export class PostgresWecomChannelV1
 					where id=${notice.receiptId}`;
 				return "send";
 			}
-			const [previous] = await sql`
-				select 1 from platform.wecom_receipts previous
+			const [previous] = await sql<{ delivery_status: string }[]>`
+				select previous.delivery_status from platform.wecom_receipts previous
 				join platform.conversation_executions busy on busy.execution_id=previous.busy_notice_execution_id
 				where previous.busy_notice_execution_id=${notice.executionId}
 					and busy.status in ('submitted','processing','unknown')
 					and previous.busy_notice_started_at>clock_timestamp()-interval '30 seconds'
 				limit 1`;
+			// A steer is reserved before SDK submission. Keep this receipt eligible
+			// until the earlier attempt settles or its lease is recovered as unknown.
+			if (previous?.delivery_status === "sending") return "pending";
 			const frames = !previous && notice.kind !== "steered" ? 1 : 0;
 			await sql`update platform.wecom_receipts set busy_notice_execution_id=${notice.executionId},
 				busy_notice_started_at=case when ${!previous} then clock_timestamp() end,
