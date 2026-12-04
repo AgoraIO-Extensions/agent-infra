@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { privateJson } from "./private-input.ts";
-import { configurationMount, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
+import { configurationMount, validateConfigurationSourceBindings, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { workerNetworkFields } from "./chart/files/worker-network-fields.mjs";
 import {
 	agentNetworkPolicyOwnerLabelV1,
@@ -1714,12 +1714,14 @@ async function readCodexTrialScope(namespace, renderedManifest, kubectl) {
 }
 
 async function readCodexRecoveryTransition(namespace, renderedManifest, kubectl) {
-	const { runRecoveryCatalogPhase } = await import("./isolated-recovery-release.ts");
+	const { assertRecoveryExecutorSource, runRecoveryCatalogPhase } = await import("./isolated-recovery-release.ts");
 	const { readRecoveryCandidate, candidateReceiptName } = await import("./isolated-recovery-candidate.ts");
 	const files = process.env;
 	const [target, bootstrap, platform, images, approval] = await Promise.all([
 		files.ACK_TRUSTED_TRIAL_TARGET_FILE, files.ACK_BOOTSTRAP_INPUTS_FILE, files.ACK_IMAGE_MANIFEST, files.ACK_TEMPLATE_IMAGE_MANIFEST, files.ACK_4405_RECOVERY_CATALOG_FILE,
 	].map(file => privateJson(file)));
+	try { assertRecoveryExecutorSource(approval.executorSource, files); }
+	catch { fail("CODEX_TRIAL_EXECUTOR_SOURCE_MISMATCH"); }
 	const worker = platform.images?.platformWorker;
 	const image = images.images?.codex;
 	if (platform.schemaVersion !== 1 || platform.platform !== "linux/amd64" ||
@@ -1746,13 +1748,24 @@ async function readCodexRecoveryTransition(namespace, renderedManifest, kubectl)
 			["enterprise-directory-sync", "agent-infra-directory", "directory"],
 		];
 		const component = (resource, name) => resource?.spec?.template?.spec?.containers?.find(container => container.name === name);
+		const liveModules = {};
 		for (const [publishedName, name, container] of components) {
 			const proposed = component(declarations.find(d => d?.kind === "Deployment" && d.metadata.name === name), container);
-			const live = component(get("deployment", name), container);
+			const installed = get("deployment", name);
+			const live = component(installed, container);
 			const official = app.get(publishedName);
 			if (!official || live?.image !== proposed?.image ||
 				![official.source, `${isolatedAckMirrorPrefix}/${publishedName}@${official.digest}`].includes(live?.image))
 				fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+			if (container === "platform-api" || container === "platform-worker") {
+				const componentName = container === "platform-api" ? "api" : "worker";
+				const mount = configurationMount(installed.spec.template.spec, componentName);
+				const config = get("secret", mount.name);
+				if (config.kind !== "Secret" || config.metadata?.name !== mount.name || config.metadata.namespace !== namespace ||
+					config.metadata.deletionTimestamp || config.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] !== target.installationId)
+					fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+				liveModules[componentName] = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(config.data["configuration.mjs"], "base64"));
+			}
 			if (publishedName === "platform-worker") {
 				const runtime = app.get("agent-runtime-host");
 				const expected = name => [{ name, value: name.endsWith("REPOSITORY") ? runtime.source.split("@")[0] : runtime.digest }];
@@ -1763,6 +1776,14 @@ async function readCodexRecoveryTransition(namespace, renderedManifest, kubectl)
 			}
 		}
 		if (worker.digest !== app.get("platform-worker")?.digest) fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+		const config = await validateConfigurationSourceBindings(
+			files.ACK_BOOTSTRAP_INPUTS_FILE, files.ACK_RUNTIME_IMAGE_MANIFEST, files.ACK_TEMPLATE_IMAGE_MANIFEST,
+			platform.commitSha, renderedManifest, {
+				sourceCommit: target.sourceCommit, imageDigest: image.digest, activeImage: candidate.binding.activeImage, live: liveModules,
+			},
+		);
+		if (config.status !== "passed" || config.runtimeDigest !== app.get("agent-runtime-host")?.digest)
+			fail("CODEX_TRIAL_CONFIGURATION_BINDING_MISMATCH");
 		const checked = assertCodexTrialNetworkScope({
 			namespace, source: target.sourceCommit, target, bootstrap,
 			image: candidate.binding.imageReference, liveTrialImage: candidate.binding.activeImage,

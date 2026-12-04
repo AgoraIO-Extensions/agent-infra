@@ -1392,15 +1392,20 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 `ACK_4405_RECOVERY_CATALOG_FILE`（原私有发布供给内的 JSON）。后者固定 `schemaVersion: 1`、
 `operation`、`installationId`、`namespaceUid`、`sourceCommit`、`targetImageDigest`、
 `publicationId`、`catalogRevision` 和有前序时的 `previousPublicationId`。
-用于部署前网络过渡核对的 `app` 含原 App 正式发布的 `source`、`run`、`attempt`。
+`executorSource` 固定在受保护 main 合入的执行器完整 SHA。发布进程同时用
+`ACK_4405_EXECUTOR_SOURCE` 指定该 SHA，开发入口核对干净 checkout 和已 fetch 的
+`origin/main` 包含该提交。用于部署前网络过渡核对的 `app` 含原 App 正式发布的
+`source`、`run`、`attempt`。
 
 1. 通过当前已评审代码执行原安装的 `deploy --codex-trial`，沿原私有 Helm 值渲染目标。
    `ACK_SOURCE_SHA`、App 与 RuntimeHost 清单仍绑定原 App 发布，模板清单及已核实的试验
    目标文件绑定候选源码。切换前现有网络门禁查验已成功交付的回执、原活动 Worker、
-   目标 Codex 绑定和 prepared 记录。先前修复的 RuntimeHost digest 继续按原供给写入目标。
+   目标 Codex 绑定和 prepared 记录。当前 API 与 Worker 配置对应原活动模板，目标配置
+   对应候选模板并保持其他模板绑定。先前修复的 RuntimeHost digest 继续按原供给写入目标。
 2. 用当前已评审代码运行 `runtime-inputs.ts apply` 并保留 `--codex-trial`。
    此阶段的 `ACK_SOURCE_SHA` 对应候选；使用原安装批准的启动、登录、容量及模板期望输入。
-   模板期望保留原格式，采用器从具名回执读取候选、模型预检和容量原始字节。
+   模板期望保留原格式，采用器从具名回执读取候选、模型预检和容量原始字节。容量回执按内容
+   摘要持久写入现有容量输入所在的私有目录，供清理测量临时目录后的进程重新核验。
    原 Secret 版本检查和 API/Worker 实际回读通过后，沿同一 prepared 记录激活目录。
 3. 中断或激活结果不明时用同一输入运行 `runtime-inputs.ts catalog-status`，只核对原发布
    状态。停止态原会话须从原授权入口恢复，后续业务验收继续核对原分配和原 PVC。
@@ -1408,7 +1413,8 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 #### 候选回执交付合同
 
 原安装供给维护者通过原私有渠道预置 `ack-community-m1-4405` 内的具名 Secret
-`ack4405-codex-candidate-receipt`。受保护 main 上的 `ack-4405-maintenance` OIDC 主体
+`ack4405-codex-candidate-receipt`，使用可变 `Opaque` 类型及与本安装一致的
+`agent-infra.agora.io/bootstrap-id` 标签。受保护 main 上的 `ack-4405-maintenance` OIDC 主体
 负责向该目标交付，使用该命名空间内对该 Secret 的 `get`、`patch`，以
 `resourceNames` 限定。原正式发布执行身份仅需该目标的具名 `get`，把读取的原始字节
 写入发布进程私有临时文件供 `runtime-inputs` 消费。两端无需为交付取得 Secret 的
@@ -1423,4 +1429,4 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 各文件的原始字节摘要，匹配后才能报告交付成功。失败、错绑定、已过期或交付无法确认时
 保持不可采用。异常退出后依原规则清理临时凭据；若写入结果不明，以原操作引用回读具名
 目标核实原提交，禁止以新测量重发。发布侧读取时复核同一组绑定、摘要与有效期，再进入
-原正式采用检查。
+原正式采用检查。已确认交付但后来过期的回执保留原操作和字节供核查，采用器拒绝过期证据。

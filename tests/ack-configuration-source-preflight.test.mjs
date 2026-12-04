@@ -363,3 +363,62 @@ for (const [component, entry] of [
 		assert.equal(receipt.failureCode, "CONFIG_SOURCE_INPUT_INVALID");
 	});
 }
+
+test("recovery checks separate RuntimeHost, active Codex and candidate sources", async (t) => {
+	const f = await fixture(t);
+	const candidateSource = "b".repeat(40);
+	const candidateDigest = `sha256:${"5".repeat(64)}`;
+	const repository =
+		"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex";
+	const live = {
+		api: await readFile(f.api, "utf8"),
+		worker: await readFile(f.worker, "utf8"),
+	};
+	await writeFile(f.api, live.api.replace(digests.codex, candidateDigest));
+	await writeFile(
+		f.worker,
+		live.worker.replace(digests.codex, candidateDigest),
+	);
+	await writeFile(
+		f.templates,
+		JSON.stringify({
+			schemaVersion: 1,
+			commitSha: candidateSource,
+			platform: "linux/amd64",
+			images: { codex: { repository, digest: candidateDigest } },
+		}),
+	);
+	const transition = {
+		sourceCommit: candidateSource,
+		imageDigest: candidateDigest,
+		activeImage: `${repository}@${digests.codex}`,
+		live,
+	};
+	const check = (binding) =>
+		validateConfigurationSourceBindings(
+			f.bootstrap,
+			f.runtime,
+			f.templates,
+			sourceSha,
+			f.render(),
+			binding,
+		);
+	assert.equal((await check()).status, "failed");
+	assert.equal((await check(transition)).status, "passed");
+	assert.equal(
+		(await check({ ...transition, sourceCommit: sourceSha })).status,
+		"failed",
+	);
+	assert.equal(
+		(
+			await check({
+				...transition,
+				live: {
+					...live,
+					worker: live.worker.replace(digests.codex, candidateDigest),
+				},
+			})
+		).status,
+		"failed",
+	);
+});

@@ -27,7 +27,7 @@ function stageManifests(dockerfile) {
 		const json = value.startsWith("'")
 			? value.slice(1, -1)
 			: JSON.parse(value).replace(
-					"${STANDARD_BROWSER_FRAGMENT}",
+					/\$\{STANDARD_BROWSER_FRAGMENT\}/u,
 					() => fragment,
 				);
 		current.manifest = JSON.parse(json);

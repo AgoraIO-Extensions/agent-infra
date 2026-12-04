@@ -88,12 +88,13 @@ require_source_tuple() {
 	[[ -d "$chart_dir" ]] || die "chart directory does not exist: $chart_dir"
 	local actual
 	actual=$(git -C "$repo_root" rev-parse HEAD)
-	if [[ "$actual" != "$source_sha" ]]; then
-		[[ "$command" == deploy && "$trial_scope" == --codex-trial && "$namespace" == ack-community-m1-4405 &&
-			"$release" == ack4519-d215 && -n "${ACK_4405_CANDIDATE_OPERATION:-}" && -n "${ACK_4405_RECOVERY_CATALOG_FILE:-}" ]] ||
-			die "worktree HEAD $actual does not match ACK_SOURCE_SHA $source_sha"
-		# The preflight verifies the original App image publication separately from
-		# the explicitly selected, already-qualified template publication.
+	if [[ -n "${ACK_4405_CANDIDATE_OPERATION:-}" ]]; then
+		[[ "${ACK_4405_EXECUTOR_SOURCE:-}" =~ ^[a-f0-9]{40}$ && "$actual" == "$ACK_4405_EXECUTOR_SOURCE" ]] ||
+			die "worktree HEAD does not match the approved isolated recovery executor"
+		git -C "$repo_root" --no-replace-objects merge-base --is-ancestor "$actual" refs/remotes/origin/main ||
+			die "isolated recovery executor must be present in origin/main"
+	else
+		[[ "$actual" == "$source_sha" ]] || die "worktree HEAD $actual does not match ACK_SOURCE_SHA $source_sha"
 	fi
 	local worktree_status
 	worktree_status=$(git -C "$repo_root" status --porcelain --untracked-files=all) || die "cannot verify worktree cleanliness"
@@ -450,7 +451,9 @@ deploy() {
 	rendered_manifest=$(mktemp)
 	trap 'unlink "$rendered_manifest"' EXIT
 	render_manifest "$rendered_manifest" "${upgrade_values[@]}"
-	configuration_source_preflight "$rendered_manifest"
+	if [[ -z "${ACK_4405_CANDIDATE_OPERATION:-}" ]]; then
+		configuration_source_preflight "$rendered_manifest"
+	fi
 	ack_release_preflight "$rendered_manifest" "$trial_scope" "${upgrade_values[@]}"
 	export KUBECONFIG="$ACK_KUBECONFIG"
 	node "$repo_root/deploy/ack/api-rollout-observation.ts" "$namespace" "$rendered_manifest" \
@@ -789,7 +792,7 @@ trial_scope=${2:-}
 if [[ -n "${ACK_4405_CANDIDATE_OPERATION:-}" || -n "${ACK_4405_RECOVERY_CATALOG_FILE:-}" ]]; then
 	[[ "$command" == deploy && "$trial_scope" == --codex-trial &&
 		"$namespace" == ack-community-m1-4405 && "$release" == ack4519-d215 &&
-		-n "${ACK_4405_CANDIDATE_OPERATION:-}" && -n "${ACK_4405_RECOVERY_CATALOG_FILE:-}" ]] ||
+		-n "${ACK_4405_CANDIDATE_OPERATION:-}" && -n "${ACK_4405_RECOVERY_CATALOG_FILE:-}" && -n "${ACK_4405_EXECUTOR_SOURCE:-}" ]] ||
 		die "invalid isolated Codex recovery transition target"
 fi
 if [[ -n "$trial_scope" ]]; then

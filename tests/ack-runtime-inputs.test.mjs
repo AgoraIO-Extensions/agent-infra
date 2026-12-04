@@ -8,6 +8,7 @@ import {
 	mkdtemp,
 	readdir,
 	readFile,
+	realpath,
 	rm,
 	writeFile,
 } from "node:fs/promises";
@@ -18,6 +19,10 @@ import test from "node:test";
 import { parseAllDocuments } from "yaml";
 import { prepareBootstrapInputs } from "../deploy/ack/bootstrap-inputs.ts";
 import { bootstrapLogin } from "../deploy/ack/bootstrap-login.ts";
+import {
+	candidateReceiptName,
+	recoveryPublication,
+} from "../deploy/ack/isolated-recovery-candidate.ts";
 import { publishRuntimeInputs } from "../deploy/ack/runtime-inputs.ts";
 import { prepareReserveInput } from "../deploy/ack/session-reserve-inputs.ts";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
@@ -52,7 +57,9 @@ async function fixture(
 	apiReplicas = 1,
 	codexTrial = false,
 	namespace = codexTrial ? "ack-community-m1-4403" : validationTarget.namespace,
+	pinnedSource = source,
 ) {
+	const source = pinnedSource;
 	const directory = await mkdtemp(join(tmpdir(), "ack-runtime-inputs-"));
 	t.after(() => rm(directory, { recursive: true, force: true }));
 	const save = async (path, value) => {
@@ -73,7 +80,7 @@ async function fixture(
 	if (codexTrial)
 		files.trustedTrialTarget = await save(
 			join(directory, "operator-target.json"),
-			{ ...validationTarget, namespace },
+			{ ...validationTarget, namespace, sourceCommit: source },
 		);
 	const definitions = codexTrial
 		? [["codex", "codex"]]
@@ -104,7 +111,11 @@ async function fixture(
 		};
 		const measured = {
 			...validation,
-			validationTarget: { ...validationTarget, namespace },
+			validationTarget: {
+				...validationTarget,
+				namespace,
+				sourceCommit: source,
+			},
 			scope: "isolated-template-real-model",
 			terminalStatus: "completed",
 			modelFactSource: "protected-driver-journal",
@@ -4823,6 +4834,174 @@ test("4405 publication adopts only measured Codex SDK evidence for the operator 
 		JSON.parse(await readFile(f.files.trustedTrialTarget)),
 	);
 	assert.equal(record.candidate.imageDigest, entry.imageDigest);
+});
+
+test("4405 recovery adoption retains private capacity evidence after the producer scratch is removed", async (t) => {
+	const namespace = "ack-community-m1-4405";
+	const source = recoveryPublication.source;
+	const f = await fixture(t, 1, true, namespace, source);
+	const entry = f.templates[0];
+	entry.transport = "paseo-sdk-pod";
+	const list = JSON.parse(await readFile(f.files.templates));
+	await f.save(f.files.templates, { ...list, templates: [entry] });
+	const trusted = JSON.parse(await readFile(f.files.trustedTrialTarget));
+	const preflight = JSON.parse(await readFile(entry.preflightFile));
+	await f.save(entry.preflightFile, {
+		...preflight,
+		schemaVersion: 3,
+		executionId: "execution-codex",
+		transport: entry.transport,
+		transportEvidence: "original-codex-driver-session",
+		validationTarget: trusted,
+	});
+	const capacity = join(
+		dirname(entry.validationFile),
+		"runtime-capacity.receipt.json",
+	);
+	const measured = JSON.parse(await readFile(capacity));
+	const half = {
+		requests: { cpu: "50m", memory: "64Mi" },
+		limits: { cpu: "500m", memory: "1Gi" },
+	};
+	await f.save(capacity, {
+		...measured,
+		transport: entry.transport,
+		computeInstanceId: "eci-recoverytest",
+		observedContainerResources: [
+			{ name: "runtime", resources: half },
+			{ name: "pi-paseo", resources: half },
+		],
+	});
+	const sourceBytes = await Promise.all(
+		[entry.validationFile, entry.preflightFile, capacity].map((file) =>
+			readFile(file),
+		),
+	);
+	const validUntil = JSON.parse(sourceBytes[0]).validUntil;
+	const operation = { run: "987", attempt: "1" };
+	const imageReference = `${codexRepository}@${entry.imageDigest}`;
+	const activeImage = `${codexRepository}@sha256:${"e".repeat(64)}`;
+	const envelope = {
+		schemaVersion: 1,
+		status: "passed",
+		architecture: "linux/amd64",
+		binding: {
+			target: trusted,
+			operation,
+			imageDigest: entry.imageDigest,
+			imageReference,
+			activeImage,
+		},
+		configurationRevision: entry.configurationRevision,
+		modelId: entry.modelId,
+		validUntil,
+		files: sourceBytes.map((bytes) => ({
+			bytes: bytes.toString("base64"),
+			sha256: createHash("sha256").update(bytes).digest("hex"),
+		})),
+	};
+	f.cluster.set(`secret/${candidateReceiptName}`, {
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			namespace,
+			name: candidateReceiptName,
+			uid: "candidate-receipt",
+			resourceVersion: "1",
+			labels: { [ownerLabel]: owner },
+		},
+		data: {
+			"receipt.json": Buffer.from(JSON.stringify(envelope)).toString("base64"),
+		},
+	});
+	const images = await f.save(
+		join(dirname(f.files.templates), "recovery-images.json"),
+		{
+			schemaVersion: 1,
+			commitSha: source,
+			platform: "linux/amd64",
+			images: {
+				codex: { repository: codexRepository, digest: entry.imageDigest },
+			},
+		},
+	);
+	for (const component of ["api", "worker"]) {
+		const deployment = f.cluster.get(`deployment/agent-infra-${component}`);
+		const digest = `sha256:${"5".repeat(64)}`;
+		deployment.spec.template.spec.containers.find(
+			(c) => c.name === `platform-${component}`,
+		).image = `registry.example.test/platform-${component}@${digest}`;
+	}
+	const renderedDocuments = parseAllDocuments(f.rendered).map((d) =>
+		d.toJSON(),
+	);
+	for (const deployment of renderedDocuments.filter(
+		(d) => d.kind === "Deployment",
+	)) {
+		deployment.spec.template.spec.containers = f.cluster.get(
+			`deployment/${deployment.metadata.name}`,
+		).spec.template.spec.containers;
+	}
+	const files = {
+		...f.files,
+		codexTrial: true,
+		recoveryOperation: "987/1",
+		templateImages: images,
+	};
+	const rendered = renderedDocuments
+		.map((document) => JSON.stringify(document))
+		.join("\n---\n");
+	let candidateReads = 0;
+	f.beforeCall((args) => {
+		if (
+			args.includes("get") &&
+			args.includes(candidateReceiptName) &&
+			++candidateReads === 2
+		)
+			f.cluster.get(`secret/${candidateReceiptName}`).metadata.resourceVersion =
+				"2";
+	});
+	await assert.rejects(
+		publishRuntimeInputs(files, rendered, source, f.kubectl, true),
+		/RUNTIME_INPUT_RECOVERY_CANDIDATE_INVALID/,
+	);
+	assert.deepEqual(f.mutations, []);
+	f.beforeCall(() => {});
+	const receipt = await publishRuntimeInputs(
+		files,
+		rendered,
+		source,
+		f.kubectl,
+		true,
+	);
+	assert.equal(receipt.status, "passed");
+	const publishedCapacity = JSON.parse(await readFile(files.capacity));
+	assert.equal(
+		dirname(publishedCapacity.evidence[0].file),
+		await realpath(dirname(files.capacity)),
+	);
+	assert.deepEqual(
+		await readFile(publishedCapacity.evidence[0].file),
+		sourceBytes[2],
+	);
+	const observedDigest = execFileSync(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			`
+		import { readFile } from "node:fs/promises";
+		import { currentCapacityEvidence } from "./deploy/ack/workload-capacity.ts";
+		const capacity = JSON.parse(await readFile(process.argv[1]));
+		const { profiles } = JSON.parse(await readFile(capacity.profilesFile));
+		const evidence = await currentCapacityEvidence(capacity.evidence, profiles, capacity);
+		process.stdout.write([...evidence.keys()].join());
+	`,
+			files.capacity,
+		],
+		{ cwd: join(import.meta.dirname, ".."), encoding: "utf8" },
+	);
+	assert.equal(observedDigest, entry.imageDigest);
 });
 
 test("product publication binds the Codex SDK receipt to the rendered and live ACS placement", async (t) => {

@@ -77,12 +77,33 @@ export async function workerConfigurationSource(bootstrapFile: string, documents
 	};
 }
 
+type RecoveryConfiguration = {
+	sourceCommit: string;
+	imageDigest: string;
+	activeImage: string;
+	live: { api: string; worker: string };
+};
+const templateIds = ["codex", "claude", "opencode", "pi"] as const;
+const codexRepository = "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex";
+const immutableDigest = /^sha256:[a-f0-9]{64}$/u;
+
+function templateDigests(configuration: string, templateId: typeof templateIds[number]) {
+	const binding = new RegExp(`["']?templateId["']?\\s*[:=]\\s*["']${templateId}["'][\\s\\S]{0,300}?["']?imageDigest["']?\\s*[:=]\\s*["'](sha256:[a-f0-9]{64})["']`, "gu");
+	return [...new Set([...configuration.matchAll(binding)].map(match => match[1]))].sort();
+}
+
+function matchesRuntime(worker: string, api: string, digest: string) {
+	const apiHasRuntimeBinding = /(?:runtimeDigest|AGENT_INFRA_RUNTIME_IMAGE_DIGEST|agent-runtime-host@sha256:|runtimeHost[^\n]*sha256:)/u.test(api);
+	return worker.includes(`runtimeDigest!=="${digest}"`) && (!apiHasRuntimeBinding || api.includes(digest));
+}
+
 export async function validateConfigurationSourceBindings(
 	bootstrapFile: string,
 	runtimeManifestFile: string,
 	templateManifestFile: string,
 	sourceSha: string,
 	rendered: string,
+	recovery?: RecoveryConfiguration,
 ) {
 	try {
 		assert(/^[a-f0-9]{40}$/u.test(sourceSha));
@@ -92,19 +113,36 @@ export async function validateConfigurationSourceBindings(
 			privateJson(templateManifestFile),
 		]);
 		const documents = renderedDocuments(rendered);
-		assert(bootstrap.schemaVersion === 1 && runtime.commitSha === sourceSha && templates.commitSha === sourceSha);
+		assert(bootstrap.schemaVersion === 1 && runtime.commitSha === sourceSha && templates.commitSha === (recovery?.sourceCommit ?? sourceSha));
 		const runtimeDigest = runtime.images?.runtimeHost?.digest ?? runtime.digest;
 		assert(typeof runtimeDigest === "string" && /^sha256:[a-f0-9]{64}$/u.test(runtimeDigest));
 		const expectedTemplates: Record<string, string> = Object.fromEntries(
 			Object.entries(templates.images ?? {}).map(([templateId, image]: [string, any]) => [templateId, image.digest]),
 		);
-		for (const templateId of ["codex", "claude", "opencode", "pi"])
-			assert(/^sha256:[a-f0-9]{64}$/u.test(expectedTemplates[templateId] ?? ""));
 		const worker = new TextDecoder("utf-8", { fatal: true }).decode(await privateBytes(configurationFiles(bootstrap, documents, "worker")["configuration.mjs"]!));
 		const api = new TextDecoder("utf-8", { fatal: true }).decode(await privateBytes(configurationFiles(bootstrap, documents, "api")["configuration.mjs"]!));
-		if (!worker.includes(`runtimeDigest!=="${runtimeDigest}"`)) return failure("CONFIG_RUNTIME_DIGEST_MISMATCH", "worker runtime binding differs from the published RuntimeHost digest");
-		const apiRuntimeBinding = /(?:runtimeDigest|AGENT_INFRA_RUNTIME_IMAGE_DIGEST|agent-runtime-host@sha256:|runtimeHost[^\n]*sha256:)/u.test(api);
-		if (apiRuntimeBinding && !api.includes(runtimeDigest)) return failure("CONFIG_RUNTIME_DIGEST_MISMATCH", "API runtime binding differs from the published RuntimeHost digest");
+		if (!matchesRuntime(worker, api, runtimeDigest))
+			return failure("CONFIG_RUNTIME_DIGEST_MISMATCH", "worker or API runtime binding differs from the published RuntimeHost digest");
+		if (recovery) {
+			const activeDigest = recovery.activeImage.split("@").at(-1)!;
+			assert(runtime.platform === "linux/amd64" && templates.schemaVersion === 1 && templates.platform === "linux/amd64" &&
+				/^[a-f0-9]{40}$/u.test(recovery.sourceCommit) && immutableDigest.test(recovery.imageDigest) &&
+				immutableDigest.test(activeDigest) && activeDigest !== recovery.imageDigest &&
+				recovery.activeImage === `${codexRepository}@${activeDigest}` &&
+				templates.images?.codex?.repository === codexRepository && expectedTemplates.codex === recovery.imageDigest);
+			if (!matchesRuntime(recovery.live.worker, recovery.live.api, runtimeDigest))
+				return failure("CONFIG_RUNTIME_DIGEST_MISMATCH", "installed runtime binding differs from the published RuntimeHost digest");
+			for (const [proposed, active] of [[worker, recovery.live.worker], [api, recovery.live.api]]) {
+				if (templateDigests(proposed!, "codex").join() !== recovery.imageDigest ||
+					templateDigests(active!, "codex").join() !== activeDigest ||
+					templateIds.slice(1).some(id => templateDigests(proposed!, id).join() !== templateDigests(active!, id).join()))
+					return failure("CONFIG_TEMPLATE_DIGEST_MISMATCH", "installed or proposed template binding differs from the approved recovery transition");
+			}
+			return { schemaVersion: 1, kind: "ack-configuration-source-preflight", status: "passed", sourceSha,
+				templateSource: recovery.sourceCommit, runtimeDigest, templateCount: 1, businessVerified: false };
+		}
+		for (const templateId of templateIds)
+			assert(immutableDigest.test(expectedTemplates[templateId] ?? ""));
 		for (const [templateId, digest] of Object.entries(expectedTemplates)) {
 			const escapedTemplate = templateId.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 			const escapedDigest = digest.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");

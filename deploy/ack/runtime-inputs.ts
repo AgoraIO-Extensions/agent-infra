@@ -2,7 +2,7 @@ import { paseoTemplateEvidence } from "./paseo-template.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -43,7 +43,7 @@ type PublicationProgress = {
 	objects?: Array<{kind: string; name: string; uid: string; resourceVersion: string; state: "attempted" | "verified"}>;
 };
 const failureCodes = new Set([
-	"RUNTIME_INPUT_RECOVERY_CANDIDATE_INVALID", "RUNTIME_INPUT_RECOVERY_CATALOG_UNCONFIRMED", "RUNTIME_INPUT_RECOVERY_CATALOG_CHANNEL_UNAVAILABLE", "RUNTIME_INPUT_RECOVERY_CATALOG_NOT_PREPARED", "RUNTIME_INPUTS_INVALID", "RUNTIME_INPUT_COMPUTE_DRIFT", "RUNTIME_INPUT_CODEX_CONSUMER_INVALID", "RUNTIME_INPUT_LOGIN_REQUIRED", "RUNTIME_INPUT_CLUSTER_DRIFT",
+	"RUNTIME_INPUT_RECOVERY_CANDIDATE_INVALID", "RUNTIME_INPUT_RECOVERY_CATALOG_UNCONFIRMED", "RUNTIME_INPUT_RECOVERY_EXECUTOR_SOURCE_INVALID", "RUNTIME_INPUT_RECOVERY_CATALOG_CHANNEL_UNAVAILABLE", "RUNTIME_INPUT_RECOVERY_CATALOG_NOT_PREPARED", "RUNTIME_INPUTS_INVALID", "RUNTIME_INPUT_COMPUTE_DRIFT", "RUNTIME_INPUT_CODEX_CONSUMER_INVALID", "RUNTIME_INPUT_LOGIN_REQUIRED", "RUNTIME_INPUT_CLUSTER_DRIFT",
 	"RUNTIME_INPUT_TRIAL_TARGET_INVALID", "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID", "RUNTIME_INPUT_TRIAL_TEMPLATE_CONFLICT", "RUNTIME_INPUT_RESERVE_CONSUMER_MISMATCH", "RUNTIME_INPUT_TRIAL_CONSUMER_INVALID",
 	"RUNTIME_INPUT_NAMESPACE_OWNER_INVALID", "RUNTIME_INPUT_NAMESPACE_DRIFT",
 	"RUNTIME_INPUT_SECRET_MISSING", "RUNTIME_INPUT_SECRET_UNAVAILABLE", "RUNTIME_INPUT_SECRET_OWNER_INVALID",
@@ -293,7 +293,7 @@ function containsRenderedSpec(actual: any, expected: any): boolean {
 	return actual === expected;
 }
 
-async function prepare(files: Files, rendered: string, sourceSha: string, kubectl: Kubectl, loginTrialTarget?: unknown, recoveryTemplates?: unknown) {
+async function prepare(files: Files, rendered: string, sourceSha: string, kubectl: Kubectl, loginTrialTarget?: unknown, recoveryTemplates?: unknown, recoveryCapacityFile?: string) {
 	const bootstrap = await privateJson(files.bootstrap);
 	const templates = recoveryTemplates ?? await privateJson(files.templates);
 	const capacity = await privateJson(files.capacity);
@@ -458,7 +458,7 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 		const preflight = await privateJson(expected.preflightFile);
 		assertTemplateCapacityReceipt(measured, preflight, expected, sourceSha, acs?.session);
 		const request = bodies.find((b: any) => b.source?.kind === "standard" && b.source.templateId === expected.templateId);
-		await adoptMeasuredProfile(request, expected, file, measuredBytes);
+		await adoptMeasuredProfile(request, expected, recoveryCapacityFile ?? file, measuredBytes);
 	}
 	// Active standard Agents may stay on a retained image; their capacity needs that image's own measurement.
 	const retained = parseRetainedTemplateMeasurements(capacity.retainedTemplateMeasurements, templates.templates, Boolean(acs));
@@ -573,6 +573,28 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 	return { acs, acsRepository, admissions, capacity, profiles, resourceConfigurationHash, retained, bootstrap, consumers, secrets, writes, loginCandidate, origin: requests.origin, templates, stageFile, validationGate, retainedTargets, reserveTargets, reserveModules, capacityAppend };
 }
 
+async function recoveryCapacityEvidence(capacityFile: string, bytes: Buffer, apply: boolean) {
+	const directory = await realpath(dirname(capacityFile));
+	const stat = await lstat(directory);
+	assert(stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0, "RUNTIME_INPUT_CAPACITY_TARGET_INVALID");
+	let insideGit = false;
+	try { insideGit = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: directory, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim() === "true"; }
+	catch { /* The private supply is outside Git. */ }
+	assert(!insideGit, "RUNTIME_INPUT_FILE_INSIDE_WORKTREE");
+	const destination = join(directory, `codex-recovery-capacity-${hash(bytes)}.json`);
+	if (!apply) return destination;
+	const temporary = join(directory, `.codex-capacity-${randomUUID()}`);
+	try {
+		await writeFile(temporary, bytes, { mode: 0o600, flag: "wx" });
+		try { await link(temporary, destination); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+	} finally {
+		await unlink(temporary).catch(() => {});
+	}
+	assert.deepEqual(await privateBytes(destination), bytes, "RUNTIME_INPUT_LOCAL_DRIFT");
+	return destination;
+}
+
 // A successor plan targets mounted immutable configuration Secrets. It adopts and validates the same final
 // bytes as apply, but writes no Secret or Deployment; the Helm-owned publisher must create new Secrets and rebind.
 export type PublicationOptions = { successor?: boolean };
@@ -636,7 +658,13 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 		try { recovery?.assertCurrent(); }
 		catch { throw new Error("RUNTIME_INPUT_RECOVERY_CANDIDATE_INVALID"); }
 	};
-	const plan = await prepare(files, rendered, sourceSha, kubectl, loginTrialTarget, recovery?.expected);
+	const recoveryCapacityBytes = recoveryDirectory
+		? await privateBytes(join(recoveryDirectory, "runtime-capacity.receipt.json"))
+		: undefined;
+	const recoveryCapacityFile = recoveryCapacityBytes
+		? await recoveryCapacityEvidence(files.capacity, recoveryCapacityBytes, apply)
+		: undefined;
+	const plan = await prepare(files, rendered, sourceSha, kubectl, loginTrialTarget, recovery?.expected, recoveryCapacityFile);
 	const { namespace, clusterUid, installationId } = plan.bootstrap;
 	const read = (kind: string, name: string, scoped = true) => JSON.parse(kubectl([
 		...(scoped ? ["-n", namespace] : []), "get", kind, name, "-o", "json",
@@ -669,6 +697,8 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 	const adoptionInputs = await readTemplateValidationAdoptionInputs(plan.templates, validationContext, files.codexTrial, Boolean(plan.acs));
 	const assertCandidateFiles = async () => {
 		assertRecoveryReceipt();
+		if (apply && recoveryCapacityFile)
+			assert.deepEqual(await privateBytes(recoveryCapacityFile), recoveryCapacityBytes, "RUNTIME_INPUT_LOCAL_DRIFT");
 		for (const input of adoptionInputs) {
 			assert.deepEqual(await privateBytes(input.validationFile), input.candidateBytes, "RUNTIME_INPUT_LOCAL_DRIFT");
 			assert.deepEqual(await privateBytes(input.preflightFile), input.preflightBytes, "RUNTIME_INPUT_LOCAL_DRIFT");

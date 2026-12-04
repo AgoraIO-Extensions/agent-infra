@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,18 @@ import { renderedPolicy, type PublicationPlanItem } from "./template-publication
 import { templateValidationContextV1Schema } from "../../packages/model-catalog/dist/index.mjs";
 
 type Kubectl = (args: string[], input?: string) => string;
+
+/** The reviewed operator supply binds the executable separately from either image publication. */
+export function assertRecoveryExecutorSource(approved: string, env = process.env) {
+	const git = (...args: string[]) => execFileSync("git", ["--no-replace-objects", ...args],
+		{ cwd: import.meta.dirname, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+	const observed = git("rev-parse", "HEAD");
+	assert(/^[a-f0-9]{40}$/u.test(approved) && approved === observed &&
+		env.ACK_4405_EXECUTOR_SOURCE === approved && git("status", "--porcelain", "--untracked-files=all") === "",
+		"RUNTIME_INPUT_RECOVERY_EXECUTOR_SOURCE_INVALID");
+	try { git("merge-base", "--is-ancestor", observed, "refs/remotes/origin/main"); }
+	catch { throw new Error("RUNTIME_INPUT_RECOVERY_EXECUTOR_SOURCE_INVALID"); }
+}
 
 /** Use the catalog controller's mounted, deployment-bound publication identity. */
 export async function runRecoveryCatalogPhase({
@@ -37,6 +50,7 @@ export async function runRecoveryCatalogPhase({
 		installed.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === target.installationId &&
 		get("namespace", "kube-system").metadata.uid === target.clusterUid);
 	const approval = await privateJson(publicationFile);
+	assertRecoveryExecutorSource(approval.executorSource);
 	const images = await privateJson(templateImages);
 	const image = images.images?.codex;
 	assert(images.schemaVersion === 1 && images.commitSha === candidateSource && images.platform === "linux/amd64" &&

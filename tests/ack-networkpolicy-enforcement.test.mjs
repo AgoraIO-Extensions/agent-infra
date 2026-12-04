@@ -3256,14 +3256,32 @@ test("fresh Core SDK deployment scopes the unmeasured network capability to the 
 	// The qualified incoming digest belongs only to the prospective spec.
 	const transition = structuredClone(input);
 	const oldImage = `${repository}@sha256:${"9".repeat(64)}`;
-	const oldSpec = structuredClone(transition.rendered.worker.spec.template.spec);
-	oldSpec.containers[0].env.find(e => e.name === "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE").value = oldImage;
+	const oldSpec = structuredClone(
+		transition.rendered.worker.spec.template.spec,
+	);
+	oldSpec.containers[0].env.find(
+		(e) => e.name === "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE",
+	).value = oldImage;
 	transition.observed.workers = [oldSpec];
-	assert.throws(() => gate.validateCodexTrialNetworkScope(transition), { code: "CODEX_TRIAL_SCOPE_UNPROVEN" });
-	assert.equal(gate.validateCodexTrialNetworkScope({ ...transition, liveTrialImage: oldImage }).liveTrialImage, oldImage);
-	assert.throws(() => gate.validateCodexTrialNetworkScope({
-		...transition, liveTrialImage: oldImage, observed: { ...transition.observed, workers: [] },
-	}), { code: "CODEX_TRIAL_SCOPE_UNPROVEN" });
+	assert.throws(() => gate.validateCodexTrialNetworkScope(transition), {
+		code: "CODEX_TRIAL_SCOPE_UNPROVEN",
+	});
+	assert.equal(
+		gate.validateCodexTrialNetworkScope({
+			...transition,
+			liveTrialImage: oldImage,
+		}).liveTrialImage,
+		oldImage,
+	);
+	assert.throws(
+		() =>
+			gate.validateCodexTrialNetworkScope({
+				...transition,
+				liveTrialImage: oldImage,
+				observed: { ...transition.observed, workers: [] },
+			}),
+		{ code: "CODEX_TRIAL_SCOPE_UNPROVEN" },
+	);
 
 	for (const change of [
 		{ namespace: "another" },

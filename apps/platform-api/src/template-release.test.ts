@@ -1608,15 +1608,25 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			[original.agentId],
 		);
 		await seedPriorHistory();
+		const sandboxId = "5d4b4c4a-afb1-4014-9662-a4fb1062405c";
 		await db.unsafe(
 			`insert into platform.session_sandbox_allocations
 				(sandbox_id, conversation_id, agent_id, actor_id, principal_type, channel_id,
 				 session_generation, resource_name, workspace_scope, status, desired_state,
-				 resource_fence, resource_observation, created_at, updated_at)
-			 values ('prior-sandbox', 'prior-session', $1, 'owner_01', 'user', 'web',
-			         1, 'prior-sandbox', 'prior-sandbox', 'stopped', 'stopped', 7,
-			         '{"status":"stopped","resources":[{"kind":"PersistentVolumeClaim","name":"prior-workspace","uid":"prior-pvc"}]}'::jsonb, now(), now())`,
-			[original.agentId],
+				 resource_fence, resource_policy, resource_observation, created_at, updated_at)
+			 select $1, id, agent_id, actor_id, principal_type, channel_id, session_generation,
+			         'sandbox-' || $1, $1, 'stopped', 'stopped', 7, $2::jsonb,
+			         '{"status":"stopped","resources":[{"kind":"PersistentVolumeClaim","name":"prior-workspace","uid":"prior-pvc"}]}'::jsonb, now(), now()
+			 from platform.conversations where id='prior-session' and agent_id=$3`,
+			[
+				sandboxId,
+				JSON.stringify({ imageDigest: original.source.imageDigest }),
+				original.agentId,
+			],
+		);
+		await db.unsafe(
+			"update platform.conversation_executions set sandbox_id=$1 where execution_id='prior-execution'",
+			[sandboxId],
 		);
 		const readAllocations = () =>
 			db.unsafe(
