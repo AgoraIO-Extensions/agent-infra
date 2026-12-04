@@ -3352,3 +3352,471 @@ test("retained native Codex capacity binds its original ECI instance and rejects
 			/PREFLIGHT_RETAINED_ECI_JOB_INVALID/,
 		);
 });
+
+test("deployed preflight constructs ACS SDK and original ECI Native jobs from trusted bindings", () => {
+	const imageReference = (digest) =>
+		`ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@${digest}`;
+	const native = {
+		templateId: "codex",
+		driver: "codex",
+		protocol: "openai-responses-v1",
+		imageDigest: baseJob.imageDigest,
+	};
+	const sdk = {
+		...native,
+		imageDigest: `sha256:${"d".repeat(64)}`,
+		transport: "paseo-sdk-pod",
+	};
+	const make = (compute, target, { jobInput = {}, ...overrides } = {}) => {
+		const job = {
+			...executorJob,
+			codexSessionExecutor: undefined,
+			imageDigest: target.imageDigest,
+			imageReference: imageReference(target.imageDigest),
+			sessionRuntimePlacement:
+				compute?.session === "acs"
+					? { compute: "acs", architecture: "amd64" }
+					: undefined,
+			validationContext: {
+				sourceCommit: baseJob.sourceCommit,
+				clusterUid: "cluster-a",
+				namespace: baseJob.namespace,
+				namespaceUid: "namespace-a",
+				installationId: "installation-a",
+			},
+			...jobInput,
+		};
+		return preflight.prepareDeployedTemplatePreflightJob({
+			job,
+			compute,
+			releaseBinding: sdk,
+			workerBindings: [sdk, native],
+			trustedPolicy: preflight.projectTemplatePreflightWorkerPolicy(job),
+			...overrides,
+		});
+	};
+	const mixed = { agent: "eci", session: "acs" };
+	assert.throws(
+		() => make(mixed, native, { trustedPolicy: undefined }),
+		/PREFLIGHT_RESOURCE_POLICY_DRIFT/,
+	);
+	for (const change of [
+		{ driver: "claude" },
+		{ protocol: "anthropic-messages-v1" },
+		{ driver: undefined },
+	]) {
+		assert.throws(
+			() =>
+				make(mixed, native, {
+					workerBindings: [sdk, { ...native, ...change }],
+				}),
+			/PREFLIGHT_TEMPLATE_BINDING_INVALID/,
+		);
+		assert.throws(
+			() => make(mixed, sdk, { releaseBinding: { ...sdk, ...change } }),
+			/PREFLIGHT_TEMPLATE_BINDING_INVALID/,
+		);
+	}
+	const selectedSdk = make(mixed, sdk);
+	const selectedNative = make(mixed, native);
+	const cachedNative = preflight.selectDeployedTemplatePreflightPolicy({
+		templateId: native.templateId,
+		imageDigest: native.imageDigest,
+		compute: mixed,
+		releaseBinding: sdk,
+		workerBindings: [native, sdk],
+		policy: selectedSdk.job,
+	});
+	assert.equal(
+		cachedNative.resourceConfigurationHash,
+		selectedNative.resourceConfigurationHash,
+	);
+	assert.equal(selectedSdk.job.transport, "paseo-sdk-pod");
+	assert.equal(selectedSdk.job.sessionRuntimePlacement.compute, "acs");
+	assert.equal(selectedNative.job.retainedNativeEci, true);
+	assert.equal(selectedNative.job.transport, undefined);
+	assert.equal(selectedNative.job.sessionRuntimePlacement, undefined);
+	const render = (job) =>
+		renderTemplatePreflightPod({
+			job,
+			owner: "mixed-compute-test",
+			publicKey: "synthetic",
+			modelConfig: "{}",
+			serviceToken: "synthetic-private-probe-token",
+		}).pod;
+	const sdkPod = render(selectedSdk.job);
+	const nativePod = render(selectedNative.job);
+	assert.equal(sdkPod.metadata.labels["alibabacloud.com/acs"], "true");
+	assert.equal(nativePod.metadata.labels["alibabacloud.com/acs"], undefined);
+	assert.deepEqual(
+		sdkPod.spec.containers.map(({ name }) => name),
+		["runtime", "pi-paseo"],
+	);
+	assert.deepEqual(
+		nativePod.spec.containers.map(({ name }) => name),
+		["runtime"],
+	);
+	assert.throws(
+		() =>
+			preflight.assertAcsTemplatePreflightJob(
+				{
+					...selectedNative.job,
+					sessionRuntimePlacement: selectedSdk.job.sessionRuntimePlacement,
+				},
+				"acs",
+			),
+		/PREFLIGHT_ACS_JOB_INVALID/,
+	);
+	assert.notEqual(
+		selectedNative.resourceConfigurationHash,
+		selectedSdk.resourceConfigurationHash,
+	);
+	assert.equal(
+		selectedNative.resourceConfigurationHash,
+		make(undefined, native).resourceConfigurationHash,
+	);
+	assert.equal(
+		selectedNative.resourceConfigurationHash,
+		make({ agent: "acs", session: "eci" }, native).resourceConfigurationHash,
+	);
+	assert.equal(
+		make({ agent: "acs", session: "eci" }, sdk).job.sessionRuntimePlacement,
+		undefined,
+	);
+	assert.throws(
+		() => make(mixed, native, { releaseBinding: native }),
+		/PREFLIGHT_ACS_JOB_INVALID/,
+	);
+	for (const jobInput of [
+		{ retainedNativeEci: true },
+		{ transport: "paseo-sdk-pod" },
+	])
+		assert.throws(
+			() => make(mixed, native, { jobInput }),
+			/PREFLIGHT_TEMPLATE_BINDING_INVALID/,
+		);
+	assert.throws(
+		() => make(mixed, sdk, { jobInput: { sourceCommit: "c".repeat(40) } }),
+		/PREFLIGHT_TARGET_INVALID/,
+	);
+	const claude = {
+		...native,
+		templateId: "claude",
+		driver: "claude",
+		protocol: "anthropic-messages-v1",
+		transport: "paseo-sdk-pod",
+	};
+	assert.throws(
+		() =>
+			make(mixed, claude, {
+				jobInput: {
+					templateId: "claude",
+					driver: "claude",
+					protocol: "anthropic-messages-v1",
+				},
+				releaseBinding: claude,
+				workerBindings: [claude],
+			}),
+		/PREFLIGHT_ACS_JOB_INVALID/,
+	);
+	assert.throws(
+		() => make(mixed, native, { workerBindings: [sdk] }),
+		/PREFLIGHT_TEMPLATE_BINDING_INVALID/,
+	);
+	assert.throws(
+		() =>
+			make(mixed, sdk, { releaseBinding: { ...sdk, transport: undefined } }),
+		/PREFLIGHT_TEMPLATE_TRANSPORT_MISMATCH/,
+	);
+});
+
+test("standalone preflight refuses a job that claims retained Native identity by itself", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "ack-retained-cli-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const path = join(dir, "job.json");
+	const job = {
+		...executorJob,
+		namespace: baseJob.namespace,
+		outputDirectory: join(dir, "must-stay-absent"),
+		codexSessionExecutor: undefined,
+		retainedNativeEci: true,
+		validationContext: {
+			sourceCommit: baseJob.sourceCommit,
+			clusterUid: "cluster-a",
+			namespace: baseJob.namespace,
+			namespaceUid: "namespace-a",
+			installationId: "installation-a",
+		},
+	};
+	await writeFile(path, JSON.stringify(job), { mode: 0o600 });
+	const result = spawnSync(process.execPath, [script, path], {
+		encoding: "utf8",
+		env: { ...process.env, PATH: dir },
+	});
+	assert.equal(result.status, 1);
+	assert.equal(result.stderr, "PREFLIGHT_TEMPLATE_BINDING_INVALID\n");
+	assert.deepEqual(await readdir(dir), ["job.json"]);
+});
+
+test("standalone retained preflight binds the installed API release and Worker template before measuring", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "ack-retained-installed-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const placement = { compute: "acs", architecture: "amd64" };
+	const target = {
+		sourceCommit: baseJob.sourceCommit,
+		clusterUid: "cluster-a",
+		namespace: baseJob.namespace,
+		namespaceUid: "namespace-a",
+		installationId: "installation-a",
+	};
+	const native = {
+		templateId: "codex",
+		driver: "codex",
+		protocol: "openai-responses-v1",
+		imageDigest: baseJob.imageDigest,
+	};
+	const sdk = {
+		...native,
+		imageDigest: `sha256:${"d".repeat(64)}`,
+		transport: "paseo-sdk-pod",
+	};
+	const path = join(dir, "job.json");
+	const grantPrivateKeyFile = join(dir, "wrong-key-permissions");
+	const outputDirectory = join(dir, "output");
+	const job = {
+		...executorJob,
+		resources: {
+			...executorJob.resources,
+			requests: {
+				...executorJob.resources.requests,
+				"ephemeral-storage": "1Gi",
+			},
+		},
+		codexSessionExecutor: undefined,
+		validationContext: target,
+		outputDirectory,
+		grantPrivateKeyFile,
+	};
+	await writeFile(path, JSON.stringify(job), { mode: 0o600 });
+	await writeFile(grantPrivateKeyFile, "synthetic", { mode: 0o644 });
+	const revision = "agent-infra.agora.io/runtime-inputs-hash";
+	const data = {
+		"configuration.mjs": Buffer.from("synthetic configuration").toString(
+			"base64",
+		),
+	};
+	const adoptedRevision = createHash("sha256")
+		.update(JSON.stringify(Object.entries(data)))
+		.digest("hex");
+	const configurationHash = createHash("sha256")
+		.update(Buffer.from(data["configuration.mjs"], "base64"))
+		.digest("hex");
+	const pods = Object.fromEntries(
+		["api", "worker"].map((component) => {
+			const api = component === "api";
+			const mounts = [
+				{
+					name: "config",
+					...(api
+						? { mountPath: "/app/dist" }
+						: {
+								mountPath: "/app/dist/configuration.mjs",
+								subPath: "configuration.mjs",
+							}),
+					readOnly: true,
+				},
+			];
+			const name = `platform-${component}`;
+			const env = api
+				? [
+						{
+							name: "PLATFORM_API_CONFIGURATION_MODULE",
+							value: "file:///app/dist/configuration.mjs",
+						},
+					]
+				: [
+						{
+							name: "PLATFORM_WORKER_DEPLOYMENT_MODULE",
+							value: "file:///app/dist/deployment.mjs",
+						},
+						{
+							name: "AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT",
+							value: JSON.stringify({
+								architecture: "amd64",
+								legacyUnplaced: "retain-until-lifecycle",
+							}),
+						},
+						{
+							name: "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT",
+							value: JSON.stringify(placement),
+						},
+					];
+			return [
+				component,
+				{
+					metadata: {
+						name,
+						uid: name,
+						namespace: job.namespace,
+						resourceVersion: "1",
+						annotations: { [revision]: adoptedRevision },
+						ownerReferences: [
+							{ kind: "ReplicaSet", controller: true, name, uid: `${name}-rs` },
+						],
+					},
+					status: {
+						startTime: "2026-01-02T00:00:00Z",
+						containerStatuses: [{ name, ready: true }],
+					},
+					spec: {
+						containers: [{ name, env, volumeMounts: mounts }],
+						volumes: [{ name: "config", secret: { secretName: name } }],
+					},
+				},
+			];
+		}),
+	);
+	await writeFile(
+		join(dir, "kubectl"),
+		`#!${process.execPath}
+const state = JSON.parse(process.env.MOCK_INPUTS);
+const args = process.argv.slice(6);
+const requestTimeout = args[0] === "--request-timeout=15s";
+if (requestTimeout) args.shift();
+const [operation, kind, name, selector] = args;
+const component = (operation === "exec" ? kind : name ?? kind).includes("worker") ? "worker" : "api";
+const pod = state.pods[component];
+let value;
+if (operation === "exec") {
+	const separator = args.indexOf("--");
+	if (!requestTimeout || separator < 0 || args.slice(separator + 1).some(arg => arg.startsWith("--request-timeout"))) process.exit(92);
+	value = { configurationHash: state.staleProjection && component === "api" ? state.updatedHash : state.configurationHash,
+		input: component === "api" ? state.api : state.worker };
+} else if (operation === "get") {
+	if (kind === "namespace") value = { metadata: name === "kube-system" ? { uid: state.target.clusterUid } : {
+		name, uid: state.target.namespaceUid, labels: { "agent-infra.agora.io/bootstrap-id": state.target.installationId },
+	} };
+	else if (kind === "deployment") value = { metadata: { uid: component, generation: 1, resourceVersion: "1" }, status: {
+		observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1,
+	}, spec: { template: { metadata: { annotations: pod.metadata.annotations }, spec: pod.spec } } };
+	else if (kind === "pods") value = { items: [state.pods[selector.endsWith("worker") ? "worker" : "api"]] };
+	else if (kind === "replicaset") value = { metadata: { uid: pod.metadata.uid + "-rs",
+		ownerReferences: [{ kind: "Deployment", controller: true, uid: component }] },
+		spec: { template: { metadata: { annotations: pod.metadata.annotations } } } };
+	else if (kind === "secret") value = { metadata: { name, uid: name + "-secret", resourceVersion: "1", namespace: pod.metadata.namespace,
+		creationTimestamp: "2026-01-01T00:00:00Z", managedFields: [{ time: "2026-01-01T00:00:00Z" }],
+		labels: { "agent-infra.agora.io/bootstrap-id": state.target.installationId } },
+		immutable: state.immutable, type: "Opaque", data: state.staleProjection && component === "api" ? { "configuration.mjs": "bmV3" } : state.data };
+	else if (kind === "pod") value = pod;
+}
+if (!value) process.exit(91);
+console.log(JSON.stringify(value));`,
+		{ mode: 0o700 },
+	);
+
+	const run = (
+		release,
+		workerBindings,
+		{
+			staleProjection = false,
+			policyOverride = {},
+			immutable = false,
+			apiStartPinned = true,
+		} = {},
+	) => {
+		const mountedPods = structuredClone(pods);
+		if (apiStartPinned)
+			mountedPods.api.spec.containers[0].volumeMounts[0] = {
+				name: "config",
+				mountPath: "/app/dist/configuration.mjs",
+				subPath: "configuration.mjs",
+				readOnly: true,
+			};
+		if (immutable) {
+			const suffix = createHash("sha256")
+				.update(JSON.stringify(data))
+				.digest("hex")
+				.slice(0, 10);
+			for (const pod of Object.values(mountedPods)) {
+				pod.spec.volumes[0].secret.secretName += `-${suffix}`;
+				delete pod.metadata.annotations;
+			}
+		}
+		return spawnSync(
+			process.execPath,
+			[script, path, "--retained-native-eci"],
+			{
+				encoding: "utf8",
+				env: {
+					...process.env,
+					PATH: dir,
+					MOCK_INPUTS: JSON.stringify({
+						target,
+						pods: mountedPods,
+						data,
+						configurationHash,
+						updatedHash: createHash("sha256").update("new").digest("hex"),
+						staleProjection,
+						immutable,
+						api: [
+							{
+								imageDigest: release.imageDigest,
+								modelBinding: release,
+								validationContext: target,
+							},
+						],
+						worker: {
+							workerBindings,
+							policy: {
+								...job,
+								sessionRuntimePlacement: placement,
+								...policyOverride,
+							},
+						},
+					}),
+				},
+			},
+		);
+	};
+	for (const [release, bindings, expected] of [
+		[sdk, [sdk], "PREFLIGHT_TEMPLATE_BINDING_INVALID"],
+		[
+			sdk,
+			[sdk, { ...native, driver: "claude" }],
+			"PREFLIGHT_TEMPLATE_BINDING_INVALID",
+		],
+		[native, [sdk, native], "PREFLIGHT_ACS_JOB_INVALID"],
+		[sdk, [sdk, native], "GRANT_KEY_FILE_INVALID"],
+	]) {
+		const result = run(release, bindings);
+		assert.equal(result.status, 1);
+		assert.equal(result.stderr, `${expected}\n`);
+	}
+	assert.equal(
+		run(sdk, [sdk, native], { immutable: true }).stderr,
+		"GRANT_KEY_FILE_INVALID\n",
+	);
+	assert.equal(
+		run(sdk, [sdk, native], { staleProjection: true }).stderr,
+		"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE\n",
+	);
+	assert.equal(
+		run(sdk, [sdk, native], { apiStartPinned: false }).stderr,
+		"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE\n",
+	);
+	for (const policyOverride of [
+		{
+			resources: {
+				...job.resources,
+				requests: { ...job.resources.requests, "ephemeral-storage": "2Gi" },
+			},
+		},
+		{ storageSize: "2Gi" },
+		{ storageClassName: "other-disk" },
+	]) {
+		assert.equal(
+			run(sdk, [sdk, native], { policyOverride }).stderr,
+			"PREFLIGHT_RESOURCE_POLICY_DRIFT\n",
+		);
+	}
+});

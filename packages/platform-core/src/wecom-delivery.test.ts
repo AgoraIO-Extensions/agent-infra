@@ -676,8 +676,237 @@ async function sentFor(changes: Partial<WecomDeliveryClaimV1>) {
 	return { f, input: f.sender.send.mock.calls[0]?.[0] };
 }
 
-it.each([
+it.each<[textDeltas: string[], expected: string]>([
 	[["<Th", "ink>私有</th", "ink>答案🙂"], "答案🙂"],
+	[
+		["前文<Th", "InK>隔离样本</think>正文🙂<thought>隐藏</THOUGHT>尾段"],
+		"前文正文🙂尾段",
+	],
+	[["前文\n  ", "<Th", "ink>隔离样本", "</think>正文"], "前文\n  正文"],
+	[["İstanbul<Th", "InK>隔离样本</think>正文"], "İstanbul正文"],
+	[["前文</th", "ink> <think>隔离样本</think>后文"], "前文后文"],
+	[["前文</think> <Th", "InK>隔离样本</think>正文"], "前文正文"],
+	[
+		[
+			"前文<think>外层样本甲<think>内层样本乙",
+			"</think>外层样本丙",
+			"</think>后文",
+		],
+		"前文后文",
+	],
+	[
+		[
+			"前文<think>外层样本甲<thought>内层样本乙",
+			"</thought>外层样本丙",
+			"</think>后文",
+		],
+		"前文后文",
+	],
+	[
+		[
+			"前文<think>外层样本甲<thought>内层样本乙",
+			"</think>相交样本丙",
+			"</thought>后文",
+		],
+		"前文后文",
+	],
+	[["前文<think>外层样本<think>内层样本", "</think>仍待闭合"], "前文仍待闭合"],
+	[["前文<think>外层\n<thought>内层", "</think>相交样本丙"], "前文"],
+	[
+		[
+			"前文<tool_call>工具样本<think>外层\n<thought>内层",
+			"</think></tool_call>后文",
+		],
+		"前文后文",
+	],
+	[
+		['前文<think>外层\n<thought type="sample">内层</thought>', "</think>后文"],
+		"前文后文",
+	],
+	[["前文<think>外层\n<thought/>内层", "</think>后文"], "前文后文"],
+	[['前文<THINK source="a>b">隐藏<reaſoning/>仍隐藏</thinK >后文'], "前文后文"],
+	[
+		["前文<think>隐藏<THINK source='a>b'>内层</think >仍隐藏</think>后文"],
+		"前文后文",
+	],
+	[
+		["前文<think>隐藏<THINK source='a>b'>内层</think >已知普通尾段"],
+		"前文已知普通尾段",
+	],
+	[['前文\n<thought source="a>b"/>后文'], "前文\n后文"],
+	[["前文<reaſoning>合成样本</reasoning>后文"], "前文后文"],
+	[
+		[
+			'前文<think>外层\n<thought type="sample">内层',
+			"</think>隐藏尾段",
+			"</thought>后文",
+		],
+		"前文后文",
+	],
+	[
+		["前文<think>外层\n<thought>内层", "</think>隐藏尾段", "</thought >后文"],
+		"前文后文",
+	],
+	[
+		["前文<think>思考开头", '</think mode="sample">隐藏尾段', "</think>后文"],
+		"前文后文",
+	],
+	[["前文<think>思考开头", "</think/>隐藏尾段", "</think>后文"], "前文后文"],
+	[
+		['前文 <thought note="字面说明 ', "<think>隐藏样本</think>后文"],
+		'前文 <thought note="字面说明 后文',
+	],
+	[
+		["前文 <thought note='字面说明 ", "<think>隐藏样本</think>后文"],
+		"前文 <thought note='字面说明 后文",
+	],
+	[
+		['前文示例 <think note="a>\n<thought>">', "普通后文</thought>后文"],
+		"前文示例 普通后文后文",
+	],
+	[["前文示例 <think note='a>\n<thought>'>", "普通后文"], "前文示例 普通后文"],
+	[
+		['前文 </think mode="sample"> </think/> 后文'],
+		'前文 </think mode="sample"> </think/> 后文',
+	],
+	[['前文\n<think note="x>隐藏', "</think>后文"], "前文"],
+	[["前文\n  <think note='x>隐藏"], "前文"],
+	[
+		['前文\n<thought note="a>b" 字面后文'],
+		'前文\n<thought note="a>b" 字面后文',
+	],
+	[
+		["前文\n<thought note='a>b' suffix=\"字面后文"],
+		"前文\n<thought note='a>b' suffix=\"字面后文",
+	],
+	[
+		["前文\n<think>思考样本</think>", '<thought note="x>字面后文'],
+		'前文\n<thought note="x>字面后文',
+	],
+	[
+		["前文\n<tool_call>工具</tool_call>", '<thought note="x>字面后文'],
+		'前文\n<thought note="x>字面后文',
+	],
+	[["前文\n<think>思考样本</think>", "<thought>普通后文"], "前文\n普通后文"],
+	[
+		["前文\n<tool_call>工具</tool_call>", "<thought>普通后文"],
+		"前文\n普通后文",
+	],
+	[['前文<think>外层\n<thought note="x>内层', "</think>隐藏尾段"], "前文"],
+	[
+		[
+			'前文<tool_call>工具<think>外层\n<thought note="x>内层',
+			"</think></tool_call>后文",
+		],
+		"前文后文",
+	],
+	[
+		["前文<think>思考开头", '</think note="</think>">隐藏尾段', "</think>后文"],
+		"前文后文",
+	],
+	[
+		['前文 </think note="<think>字面</think>"> 后文'],
+		'前文 </think note="<think>字面</think>"> 后文',
+	],
+	[
+		['前文\n<thought note="<think>字面</think>" 普通后文'],
+		'前文\n<thought note="<think>字面</think>" 普通后文',
+	],
+	[
+		["前文<think>思考开头", '</think note="</think>"隐藏尾段', "</think>后文"],
+		"前文后文",
+	],
+	[[`前文\n<thought a="a>b" note='x>隐藏`], "前文"],
+	[['前文<tool_call>工具</tool_call>\n<thought note="x>隐藏'], "前文"],
+	[['前文<think>隐藏</think>\n<thought note="x>隐藏'], "前文"],
+	[
+		[
+			"前文 <thought isn't a tag ",
+			"<think>隐藏样本</think>",
+			" user's 正常后文",
+		],
+		"前文 <thought isn't a tag  user's 正常后文",
+	],
+	[
+		[
+			"前文<think>隐藏开头",
+			"</thought isn't a tag ",
+			"</think>",
+			" user's 正常后文",
+		],
+		"前文 user's 正常后文",
+	],
+	[
+		["前文 </think note=示例", "，接下来是第二段清楚的正文。"],
+		"前文 </think note=示例，接下来是第二段清楚的正文。",
+	],
+	[
+		['前文 </think source = "样本"', "普通后文，明天温度继续上升。"],
+		'前文 </think source = "样本"普通后文，明天温度继续上升。',
+	],
+	[
+		[
+			"前文<think>隐藏",
+			"</thought data-note = '示例</think>’'>隐藏尾段",
+			"</think>后文",
+		],
+		"前文后文",
+	],
+	[['前文<think a·b="sample">思考样本', "</think>后文"], "前文后文"],
+	[["前文<think a‿b='sample'>思考样本", "</think>后文"], "前文后文"],
+	[
+		[
+			"前文<think>隐藏",
+			'</thought a·b="示例</think>">隐藏尾段',
+			"</think>后文",
+		],
+		"前文后文",
+	],
+	[
+		[
+			"前文<think>隐藏",
+			"</thought a‿b='示例</think>'>隐藏尾段",
+			"</think>后文",
+		],
+		"前文后文",
+	],
+	[["前文<think \uD801", '\uDC00="sample">隐藏', "</think>后文"], "前文后文"],
+	[['前文<think a\u{EFFFF}="sample">隐藏</think>后文'], "前文后文"],
+	[
+		['前文<think \u{F0000}="sample">字面后文'],
+		'前文<think \u{F0000}="sample">字面后文',
+	],
+	[
+		['前文<think \u0345a="sample">字面后文'],
+		'前文<think \u0345a="sample">字面后文',
+	],
+	[
+		[
+			'前文<think a\u16801="sample" \u1680="second" data=\uFEFF"third">隐藏</think>后文',
+		],
+		"前文后文",
+	],
+	[
+		[
+			"前文<think>隐藏",
+			'</thought \u1680="示例</think>">隐藏尾段',
+			"</think>后文",
+		],
+		"前文后文",
+	],
+	...[16, 64, 256].map<[string[], string]>((count) => [
+		[
+			"前文<think",
+			Array.from({ length: count }, (_, index) => ` note-${index}="示例"`).join(
+				"",
+			),
+			">隐藏</think>后文",
+		],
+		"前文后文",
+	]),
+	[["前文<think>隔离样本", "</think>正文"], "前文正文"],
+	[["请使用 <think> 标签", "说明规则"], "请使用 标签说明规则"],
+	[["请使用 <th", "reshold> 参数"], "请使用 <threshold> 参数"],
 	[["请使用 <think> 标签"], "请使用 标签"],
 	[["甲\n<思考>隐藏</思考>乙\n<thought>未结束"], "甲\n乙"],
 	[["甲 <TOOL_CALL>隐藏</tool_call>乙"], "甲 乙"],
@@ -691,9 +920,110 @@ it.each([
 	[["甲\nprocess_manage<arg_key>私有\n乙"], "甲\n乙"],
 	[[`<think>${"长".repeat(7_000)}</think>答案`], "答案"],
 ])(
-	"sends the pinned Hermes completed answer for a native stream",
+	"sends the cleaned authoritative answer for a native stream",
 	async (textDeltas, expected) => {
 		const { f, input } = await sentFor({ textDeltas, nativeStream: true });
+		expect(input?.text).toBe(expected);
+		expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "sent");
+	},
+);
+
+const crossingReasoning = "<think>外层\n<thought>内层</think>";
+
+it.each([
+	...[
+		"tool_call",
+		"tool_calls",
+		"tool_result",
+		"function_call",
+		"function_calls",
+		"toolcall",
+	].map(
+		(tag) =>
+			[
+				`completed ${tag}`,
+				`前文<ns:${tag} role="sample">工具样本${crossingReasoning}</ns:${tag}>后文`,
+				"前文后文",
+			] as const,
+	),
+	[
+		"completed named function",
+		`前文. <function name="sample">工具样本${crossingReasoning}</function>后文`,
+		"前文.后文",
+	],
+	[
+		"attributed inner pair",
+		'前文<think>外层\n<thought type="sample">内层</thought></think>后文',
+		"前文后文",
+	],
+	[
+		"attributed inner pair with a quoted angle",
+		'前文<think>外层\n<thought type="a>b">内层</thought></think>后文',
+		"前文后文",
+	],
+	[
+		"a quoted attribute containing a line that looks like a tag",
+		'前文<think>外层\n<thought type="a>b\n<thought>">内层</thought></think>后文',
+		"前文后文",
+	],
+	[
+		"self-closing inner marker",
+		"前文<think>外层\n<thought/>内层</think>后文",
+		"前文后文",
+	],
+	[
+		"attributed unclosed line marker",
+		'前文<think>外层\n<thought type="sample">内层</think>隐藏尾段',
+		"前文",
+	],
+	[
+		"visible unclosed reasoning line",
+		"前文<think>隐藏</think>后文\n<thought>隐藏尾段",
+		"前文后文",
+	],
+	[
+		"orphan reasoning tags",
+		"前文<think>隐藏</think> 请使用 <thought> 标签</reasoning> 后文",
+		"前文 请使用 标签后文",
+	],
+	["orphan tool close", "前文<think>隐藏</think></tool_call> 后文", "前文后文"],
+	[
+		"unclosed tool block",
+		"前文<think>隐藏</think>后文\n<tool_calls>工具样本",
+		"前文后文",
+	],
+	[
+		"tool argument opener",
+		"前文<think>隐藏</think>\nprocess_manage<arg_key>工具样本\n后文",
+		"前文\n后文",
+	],
+	[
+		"tool argument closer",
+		"前文<think>隐藏</think>\n工具样本</arg_value>\n后文",
+		"前文\n后文",
+	],
+	[
+		"unmasked crossing after completed tool",
+		`前文<tool_call>工具样本</tool_call>${crossingReasoning}隐藏尾段`,
+		"前文",
+	],
+	[
+		"a covered boundary followed by a tool",
+		`前文${crossingReasoning}<tool_call>工具样本</tool_call>隐藏尾段`,
+		"前文",
+	],
+	[
+		"a tool-covered boundary followed by an unclosed boundary",
+		`前文<tool_call>${crossingReasoning}</tool_call>中段${crossingReasoning}隐藏尾段`,
+		"前文中段",
+	],
+] as const)(
+	"preserves completion cleaning with %s and reasoning ranges",
+	async (_name, text, expected) => {
+		const { f, input } = await sentFor({
+			textDeltas: [text],
+			nativeStream: true,
+		});
 		expect(input?.text).toBe(expected);
 		expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "sent");
 	},
@@ -732,6 +1062,23 @@ it("finalizes an unready reply with the answer so far and the timeout notice (#3
 	});
 	expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "sent");
 });
+it.each([
+	["前文<think>隔离样本", "仍待闭合"],
+	["前文<think>外层样本<think>内层样本", "</think>仍待闭合"],
+	["前文<think>外层样本<thought>相交样本", "</think>仍待闭合"],
+	['前文<think>外层\n<thought type="sample">内层', "</think>隐藏尾段"],
+])(
+	"keeps an unfinished reasoning block out of the native stream window notice",
+	async (initial, continuation) => {
+		const { input } = await sentFor({
+			answerReady: false,
+			executionStatus: "processing",
+			nativeStream: true,
+			textDeltas: [initial, continuation],
+		});
+		expect(input?.text).toBe(`前文\n\n${wecomReplyTimeoutTextV1}`);
+	},
+);
 it("sends only the timeout notice when nothing has been answered yet (#3077)", async () => {
 	const { input } = await sentFor({
 		answerReady: false,
