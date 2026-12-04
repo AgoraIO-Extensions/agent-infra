@@ -1341,6 +1341,11 @@ Core 资源身份用于 Pod/原卷归属和生命周期，普通 SDK 请求不�
 试验的模板资格 Pod 和 Agent 候选修订验证 Workload 各自使用临时工作区。
 Worker 只将属于该业务 Session 的资源绑定交给 RuntimeHost 建立会话，具体准入范围见上述工程 Spec。
 
+恢复修复的独立模板测量沿上述工程 Spec 的候选用途执行。模板验证 Host 使用该用途的签名
+凭据、测量专用 Pod 和临时卷。已采用的业务 Session 仍由 Worker 以原会话绑定、独立凭据和原卷
+装配。模板实测结果进入正式模板发布合同；停止态 Session 的原归属和已受理 Execution 状态
+继续由 Platform DB 保存，之后由原授权的恢复操作核实。
+
 ### 10.3 Codex Session 独立 executor 提案
 
 适用范围与完整边界以工程 Spec
