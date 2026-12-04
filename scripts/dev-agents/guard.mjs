@@ -51,7 +51,10 @@ export function deployCommandAllowed(workflow, command, actor) {
 		.split("@")[0]
 		.split("/")
 		.at(-1);
-	if (file === "maintain-ack-4405.yml" || file === "maintain isolated ack codex trial")
+	if (
+		file === "maintain-ack-4405.yml" ||
+		file === "maintain isolated ack codex trial"
+	)
 		return command === "status";
 	if (
 		![

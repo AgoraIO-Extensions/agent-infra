@@ -3436,7 +3436,10 @@ if (!result) process.exit(1); process.stdout.write(JSON.stringify(result));`,
 test("isolated Codex permits a pending network dataplane but rejects ACS maintenance configuration", () => {
 	assert.doesNotThrow(() => assertCodexTrialNetworkConfiguration({}));
 	assert.throws(
-		() => assertCodexTrialNetworkConfiguration({ maintenanceAcsNetworkEvidence: {} }),
+		() =>
+			assertCodexTrialNetworkConfiguration({
+				maintenanceAcsNetworkEvidence: {},
+			}),
 		{ code: "MAINTENANCE_ISOLATION_UNPROVEN" },
 	);
 });
