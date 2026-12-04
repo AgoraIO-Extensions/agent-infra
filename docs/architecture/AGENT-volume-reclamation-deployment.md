@@ -19,6 +19,7 @@
    如果结果不明，沿原目标查询并保留仍在场的卷。重复执行已完成的原目标只回读回执。
 
 Kubernetes 预演和执行读取目标 PVC，列出同 namespace 的 Pod、StatefulSet、Deployment、
-ReplicaSet、DaemonSet、Job 和 CronJob。执行另需在精确获准的 PVC 名称上有 `delete`。
+ReplicaSet、DaemonSet、Job 和 CronJob。若 API discovery 列出 `agents.x-k8s.io`，亦须读取
+同 namespace 的 `Sandbox` 声明。无法确认已注册 API 或完整模板时保留目标。执行另需在精确获准的 PVC 名称上有 `delete`。
 预演使用只读数据库事务。执行需能锁定 Agent 和应用管理行、读取资格所需证据及追加审计。
 给临时身份的权限限于本次窗口，按仓库正式发布流程提供并收回。

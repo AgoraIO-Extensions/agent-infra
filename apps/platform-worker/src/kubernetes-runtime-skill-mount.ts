@@ -52,7 +52,16 @@ export function skillHubVolumeMountV1(
 	};
 }
 
-export function skillHubRuntimeBindingV1(value: AgentWorkloadDesiredV1) {
+export function skillHubRuntimeBindingV1(
+	value: Pick<
+		AgentWorkloadDesiredV1,
+		| "agentId"
+		| "configRevision"
+		| "skillGenerationId"
+		| "skills"
+		| "skillAppliedBindings"
+	>,
+) {
 	if (
 		value.skillGenerationId === undefined &&
 		value.skills === undefined &&

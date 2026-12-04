@@ -3385,6 +3385,55 @@ describe("production SessionSandbox resource receiver", () => {
 		).rejects.toThrow();
 	});
 
+	it("prepares a resumed Session from its frozen Skill PVC after the Agent adopts emptyDir", async () => {
+		const f = await skillFixture();
+		const {
+			agentId,
+			configRevision,
+			persistentVolume,
+			skills,
+			skillGenerationId,
+			skillAppliedBindings,
+		} = f.claim.deployment;
+		const claim = {
+			...f.claim,
+			deployment: {
+				...f.claim.deployment,
+				persistentVolume: null,
+				skillDeliveryImage: `registry.example.test/worker@sha256:${"f".repeat(64)}`,
+			},
+			policy: {
+				...f.claim.policy,
+				frozenSkillSource: {
+					agentId,
+					configRevision,
+					persistentVolume,
+					skills,
+					skillGenerationId,
+					skillAppliedBindings,
+				},
+			},
+		};
+		const observed = await f.receive(claim, new AbortController().signal);
+		expect(observed.status).toBe("observed");
+		const pod = await f.client.read<V1Pod>("Pod", claim.sandbox.resourceName);
+		expect(pod?.spec?.volumes).toContainEqual({
+			name: "skill-hub",
+			persistentVolumeClaim: { claimName: f.sourceName, readOnly: true },
+		});
+		expect(pod?.spec?.containers[0]?.volumeMounts).toContainEqual({
+			name: "skill-hub",
+			mountPath: "/opt/agent-infra-skill-hub/.agents",
+			subPath: `generations/${f.binding.generationId}/.agents`,
+			readOnly: true,
+		});
+		expect(
+			pod?.spec?.initContainers?.some(
+				({ name }) => name === "skill-materializer",
+			),
+		).toBeFalsy();
+	});
+
 	it("keeps the approved Skill projection read-only in the executor without Connection mounts", async () => {
 		const f = await skillFixture();
 		const policy = {

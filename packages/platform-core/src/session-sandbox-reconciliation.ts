@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { AgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import type { ExecutorInstanceStateV2 } from "./executor-instance-types.js";
 import type { SessionSandboxBindingV1 } from "./session-sandbox.js";
 import type {
@@ -18,6 +19,17 @@ export interface SessionSandboxVerifiedPolicyV1 extends SessionSandboxPolicyV1 {
 	readonly workspaceCheckpointRestore?: import("@agent-infra/contracts/files").WorkspaceCheckpointRestoreAdmissionV1;
 	/** Persisted only for an allocation admitted to the isolated SIG Core pilot. */
 	readonly podController?: "sig-core-v1.0.12";
+	/** Skill source bound to this Session generation before an Agent lifecycle change. */
+	readonly frozenSkillSource?: Pick<
+		AgentWorkloadDesiredV1,
+		| "agentId"
+		| "configRevision"
+		| "persistentVolume"
+		| "skillGenerationId"
+		| "skills"
+		| "skillAppliedBindings"
+		| "skillDeliveryImage"
+	>;
 	/**
 	 * Runtime revision the Sandbox was prepared from (ADR-0028). The field keeps
 	 * its name; a configuration revision that only changes channels does not

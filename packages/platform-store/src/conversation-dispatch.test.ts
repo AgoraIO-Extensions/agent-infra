@@ -37,6 +37,7 @@ import {
 } from "../../../apps/platform-worker/src/kubernetes.fixture.ts";
 import { createPersonalRuntimeDispatch } from "../../../apps/platform-worker/src/personal-runtime-dispatch.ts";
 import { workloadResourceConfigurationHashV1 } from "../../../apps/platform-worker/src/workload-runtime.ts";
+import { workloadSkillFixtureV1 } from "../../../tests/fixtures/workload-skill.js";
 import { issueExecutorStartIdentityV1 } from "../../agent-runtime/src/codex-executor-bootstrap.js";
 import {
 	type ConversationDispatchAuthorizationPortV1,
@@ -1673,48 +1674,13 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 	it("waits for bounded Skill delivery before preparing a new Session while resuming a frozen PVC claim", async () => {
 		const { itemId, work, store } =
 			await seedSandboxPrepareIntent("skill-delivery");
-		const sha = "a".repeat(64);
-		const skill = {
-			schemaVersion: 1,
-			agentId: "agent-dispatch",
-			agentVersion: "version-1",
-			skillVersion: {
-				schemaVersion: 1,
-				skillId: "skill",
-				skillVersionId: "version",
-				provider: "system",
-				version: "1.0.0",
-				packageObjectVersion: "bytes",
-				packageDigest: sha,
-				manifestDigest: sha,
-				signatureDigest: sha,
-			},
-			manifest: {
-				schemaVersion: 1,
-				name: "test-skill",
-				version: "1.0.0",
-				entryPath: "SKILL.md",
-				files: [{ path: "SKILL.md", sizeBytes: 1, sha256: sha }],
-				packageDigest: sha,
-			},
-			targetPath: ".agents/skills/test-skill",
-			readOnly: true,
-			grant: {
-				schemaVersion: 1,
-				tools: [],
-				connections: [],
-				fileRoots: [],
-				networkOrigins: [],
-				scripts: false,
-			},
-		};
+		const skill = workloadSkillFixtureV1("agent-dispatch", 4);
 		try {
 			const [row] =
 				await client`select state from platform.workload_reconciliations where agent_id = 'agent-dispatch'`;
 			const legacy = {
 				...row?.state.verified.deployment,
-				skillGenerationId: sha,
-				skills: [skill],
+				...skill,
 			};
 			await client`update platform.workload_reconciliations set state=jsonb_set(state,'{verified,deployment}',${client.json(legacy)}) where agent_id='agent-dispatch'`;
 			await client`update platform.outbox_items set payload=payload-'deployment'-'modelProjection' where id=${itemId}`;
@@ -1732,7 +1698,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			await expect(
 				store.claimSandboxReconciliation(request),
 			).resolves.toMatchObject({
-				deployment: { skillGenerationId: sha, skills: [skill] },
+				deployment: skill,
 			});
 		} finally {
 			await store.close();
@@ -3469,6 +3435,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 
 	it.each([
 		"recover",
+		"restart-with-frozen-skill",
 		"stop-during-prepare",
 		"lost-observation",
 		"restart-then-stop",
@@ -3481,6 +3448,12 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			const [workload] =
 				await client`select state from platform.workload_reconciliations where agent_id = 'agent-dispatch'`;
 			const verified = workload!.state;
+			const skill = workloadSkillFixtureV1("agent-dispatch", 4);
+			if (mode === "restart-with-frozen-skill") {
+				for (const current of [verified.candidate, verified.verified])
+					Object.assign(current.deployment, skill);
+				await client`update platform.workload_reconciliations set state=${client.json(verified)} where agent_id='agent-dispatch'`;
+			}
 			await client`insert into platform.agent_owners (agent_id,owner_id,created_at) values ('agent-dispatch','owner-a',now()),('agent-dispatch','actor-dispatch',now())`;
 			const policy = {
 				namespace: workloadTestPolicy.namespace,
@@ -3542,6 +3515,18 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				workerId: "replacement-worker",
 				leaseDurationMs: 30_000,
 			};
+			if (mode === "restart-with-frozen-skill") {
+				const payload = {
+					schemaVersion: 1,
+					conversationId: work.conversationId,
+					sessionGeneration: 1,
+					deployment: verified.verified.deployment,
+					modelProjection: verified.verified.modelProjection ?? null,
+				};
+				await client`insert into platform.outbox_items (id,scope_type,scope_id,operation,payload,status,trace_id,request_id)
+					values (${request.itemId},'conversation',${work.conversationId},'conversation.sandbox.reconcile.v1',${client.json(payload)},'succeeded','trace-test','request-test')
+					on conflict(id) do update set payload=excluded.payload`;
+			}
 			try {
 				expect(
 					await management.executeManagementCommand(
@@ -4204,6 +4189,13 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				target.candidate.deployment.fence = 6;
 				target.verified.deployment.workloadRevision = 6;
 				target.verified.deployment.fence = 6;
+				if (mode === "restart-with-frozen-skill") {
+					for (const current of [target.candidate, target.verified])
+						Object.assign(current.deployment, {
+							persistentVolume: null,
+							skillDeliveryImage: `registry.example.test/worker@sha256:${"c".repeat(64)}`,
+						});
+				}
 				await client`update platform.workload_reconciliations set revision = 6, state = ${client.json(target)} where agent_id = 'agent-dispatch'`;
 				expect(
 					await management.recordWorkloadObservation({
@@ -4236,6 +4228,26 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					lifecycle: { source: drain.lifecycle.source, stopReceipt: receipt },
 				});
 				expect(replacement.authorization).not.toBeNull();
+				if (mode === "restart-with-frozen-skill") {
+					const expectedSkillSource = {
+						...skill,
+						agentId: "agent-dispatch",
+						configRevision: 4,
+						persistentVolume: verified.verified.deployment.persistentVolume,
+					};
+					expect(replacement.deployment).toMatchObject({
+						persistentVolume: null,
+						workloadRevision: 6,
+					});
+					expect(replacement.policy.frozenSkillSource).toEqual(
+						expectedSkillSource,
+					);
+					const [resumed] =
+						await client`select resource_policy from platform.session_sandbox_allocations where conversation_id=${work.conversationId}`;
+					expect(resumed?.resource_policy?.frozenSkillSource).toEqual(
+						expectedSkillSource,
+					);
+				}
 				if (mode === "stop-during-prepare") {
 					expect(
 						await management.executeManagementCommand(

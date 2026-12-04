@@ -68,7 +68,11 @@ export class PostgresAgentVolumeReclamationStoreV1
 				or w.state #> '{verified,deployment,persistentVolume}' = 'null'::jsonb)
 			and not exists (
 				select 1 from platform.conversations c where c.agent_id = a.id and c.status <> 'unavailable'
-				and (w.state #>> '{verified,deployment,skillGenerationId}' is not null
+				and (exists (select 1 from platform.session_sandbox_allocations sa where sa.conversation_id = c.id
+					and sa.session_generation = c.session_generation
+					and sa.resource_policy #>> '{frozenSkillSource,skillGenerationId}' is not null
+					and sa.resource_policy #>> '{frozenSkillSource,skillDeliveryImage}' is null)
+					or w.state #>> '{verified,deployment,skillGenerationId}' is not null
 					and w.state #>> '{verified,deployment,skillDeliveryImage}' is null
 					or exists (select 1 from platform.outbox_items o where o.scope_id = c.id and o.scope_type = 'conversation'
 						and o.operation = 'conversation.sandbox.reconcile.v1'

@@ -8,7 +8,10 @@ import {
 	executorInstanceFactBytesV2,
 	executorInstanceStartV2,
 } from "@agent-infra/contracts/runtime";
-import type { AgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
+import {
+	type AgentWorkloadDesiredV1,
+	validateAgentWorkloadDesiredV1,
+} from "@agent-infra/contracts/workload";
 import {
 	type AgentManagementStateV1,
 	canAdvanceSessionSandboxDeletionProgressV1,
@@ -360,17 +363,6 @@ async function lockedContext(
 	const verified = state.verified;
 	if (!verified) return waiting("workload_not_ready");
 	const deployment = verifiedSessionDeploymentV1(verified);
-	// A lease that already froze this source may finish against the original
-	// generation. A newly queued Session cannot acquire a legacy Agent PVC.
-	if (
-		deployment.skills?.length &&
-		!deployment.skillDeliveryImage &&
-		!isDeepStrictEqual(
-			(payload as { deployment?: unknown }).deployment,
-			deployment,
-		)
-	)
-		return waiting("configuration_pending");
 	if (
 		state.phase !== "ready" ||
 		state.verifiedRevision === null ||
@@ -392,6 +384,56 @@ async function lockedContext(
 		return waiting("configuration_pending");
 	let resourceConfigurationHash = policy.resourceConfigurationHash;
 	const retainedPolicy = allocation.resource_policy;
+	const source = lifecycle?.source;
+	const sameGeneration =
+		!source || source.sandbox.generation === sandbox.generation;
+	let frozenSkillSource = sameGeneration
+		? (retainedPolicy?.frozenSkillSource ?? source?.policy?.frozenSkillSource)
+		: undefined;
+	const originalDeployment = sameGeneration
+		? (source?.deployment ?? (payload as { deployment?: unknown }).deployment)
+		: null;
+	if (!frozenSkillSource && originalDeployment) {
+		let original: AgentWorkloadDesiredV1;
+		try {
+			original = validateAgentWorkloadDesiredV1(originalDeployment);
+		} catch {
+			return waiting("intent_mismatch");
+		}
+		if (original.agentId !== sandbox.agentId) return waiting("intent_mismatch");
+		if (original.skills?.length) {
+			const projectSkill = ({
+				agentId,
+				configRevision,
+				persistentVolume,
+				skillGenerationId,
+				skills,
+				skillAppliedBindings,
+				skillDeliveryImage,
+			}: AgentWorkloadDesiredV1) => ({
+				agentId,
+				configRevision,
+				persistentVolume,
+				skillGenerationId,
+				skills,
+				skillAppliedBindings,
+				...(skillDeliveryImage ? { skillDeliveryImage } : {}),
+			});
+			const originalSkill = projectSkill(original);
+			if (!isDeepStrictEqual(originalSkill, projectSkill(deployment)))
+				frozenSkillSource = originalSkill;
+		}
+	}
+	// A new generation cannot claim a legacy Agent PVC. An older lease can
+	// continue its exact Skill source with the current runtime and policy fence.
+	if (
+		deployment.skills?.length &&
+		!deployment.skillDeliveryImage &&
+		!frozenSkillSource &&
+		!isDeepStrictEqual(originalDeployment, deployment)
+	)
+		return waiting("configuration_pending");
+
 	const capacity = verified.executionCapacity;
 	if (!capacity) return waiting("capacity_mismatch");
 	if (retainedPolicy && !preparationAllowed) {
@@ -473,6 +515,7 @@ async function lockedContext(
 	)
 		return waiting("policy_changed");
 	const currentPolicy: SessionSandboxVerifiedPolicyV1 = {
+		...(frozenSkillSource ? { frozenSkillSource } : {}),
 		...(controller === "sig-core-v1.0.12" ? { podController: controller } : {}),
 		...(allocation.workspace_storage === "checkpoint" &&
 			allocation.checkpoint_profile && {

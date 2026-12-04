@@ -13,6 +13,7 @@ import {
 	type V1PodSpec,
 	type V1StatefulSet,
 } from "@kubernetes/client-node";
+import { agentVolumeHasSandboxDeclarationV1 } from "./agent-volume-sandbox-declarations.js";
 import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import {
 	agentAnnotation,
@@ -98,6 +99,7 @@ async function main() {
 						jobs,
 						cronJobs,
 						pvc,
+						sandboxReference,
 					] = await Promise.all([
 						client.list<V1Pod>("Pod", ""),
 						client.list<V1StatefulSet>("StatefulSet", ""),
@@ -110,6 +112,7 @@ async function main() {
 							"PersistentVolumeClaim",
 							binding.name,
 						),
+						agentVolumeHasSandboxDeclarationV1(config, namespace, binding.name),
 					]);
 					if (
 						!pvc?.metadata?.uid ||
@@ -136,6 +139,7 @@ async function main() {
 						controller.status.observedGeneration ===
 							controller.metadata.generation;
 					return (
+						!sandboxReference &&
 						controllers.some(isStoppedAgent) &&
 						!pods.some(({ spec }) => referencesClaim(spec)) &&
 						!controllers.some(
