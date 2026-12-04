@@ -147,6 +147,12 @@ describe("normal WeCom stream", () => {
 		["<think>隐藏</think/>仍隐藏</think>正文", "正文"],
 		['<thought note="残缺引号 <think>隐藏</think>正文', ""],
 		['<think note="a>\n<thought>">隐藏</think>正文', "正文"],
+		['<think>开头</think note="</think>隐藏">继续隐藏</think>正文', "正文"],
+		['<think>开头</think note="</think>"继续隐藏</think>正文', "正文"],
+		[
+			'</think note="<think>字面</think>"> 后文',
+			'</think note="<think>字面</think>"> 后文',
+		],
 		['<thought source="a>b"/>正常后文', "正常后文"],
 		['<threshold source="a>b">普通标记', '<threshold source="a>b">普通标记'],
 	])("preserves visibility for every split of %s", (body, visibleBody) => {
@@ -281,6 +287,16 @@ describe("normal WeCom stream", () => {
 				"</think>后文",
 			],
 			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "an attributed closing lookalike containing a quoted close",
+			deltas: [
+				"前文<think>思考开头",
+				'</think note="</think>隐藏',
+				'">隐藏尾段',
+				"</think>后文",
+			],
+			updates: ["前文", null, null, "前文后文"],
 		},
 		{
 			name: "a self-closing closing lookalike",

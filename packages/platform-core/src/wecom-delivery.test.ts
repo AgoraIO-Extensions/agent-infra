@@ -771,6 +771,54 @@ it.each([
 	],
 	[['前文\n<think note="x>隐藏', "</think>后文"], "前文"],
 	[["前文\n  <think note='x>隐藏"], "前文"],
+	[
+		['前文\n<thought note="a>b" 字面后文'],
+		'前文\n<thought note="a>b" 字面后文',
+	],
+	[
+		["前文\n<thought note='a>b' suffix=\"字面后文"],
+		"前文\n<thought note='a>b' suffix=\"字面后文",
+	],
+	[
+		["前文\n<think>思考样本</think>", '<thought note="x>字面后文'],
+		'前文\n<thought note="x>字面后文',
+	],
+	[
+		["前文\n<tool_call>工具</tool_call>", '<thought note="x>字面后文'],
+		'前文\n<thought note="x>字面后文',
+	],
+	[["前文\n<think>思考样本</think>", "<thought>普通后文"], "前文\n普通后文"],
+	[
+		["前文\n<tool_call>工具</tool_call>", "<thought>普通后文"],
+		"前文\n普通后文",
+	],
+	[['前文<think>外层\n<thought note="x>内层', "</think>隐藏尾段"], "前文"],
+	[
+		[
+			'前文<tool_call>工具<think>外层\n<thought note="x>内层',
+			"</think></tool_call>后文",
+		],
+		"前文后文",
+	],
+	[
+		["前文<think>思考开头", '</think note="</think>">隐藏尾段', "</think>后文"],
+		"前文后文",
+	],
+	[
+		['前文 </think note="<think>字面</think>"> 后文'],
+		'前文 </think note="<think>字面</think>"> 后文',
+	],
+	[
+		['前文\n<thought note="<think>字面</think>" 普通后文'],
+		'前文\n<thought note="<think>字面</think>" 普通后文',
+	],
+	[
+		["前文<think>思考开头", '</think note="</think>"隐藏尾段', "</think>后文"],
+		"前文后文",
+	],
+	[[`前文\n<thought a="a>b" note='x>隐藏`], "前文"],
+	[['前文<tool_call>工具</tool_call>\n<thought note="x>隐藏'], "前文"],
+	[['前文<think>隐藏</think>\n<thought note="x>隐藏'], "前文"],
 	[["前文<think>隔离样本", "</think>正文"], "前文正文"],
 	[["请使用 <think> 标签", "说明规则"], "请使用 标签说明规则"],
 	[["请使用 <th", "reshold> 参数"], "请使用 <threshold> 参数"],

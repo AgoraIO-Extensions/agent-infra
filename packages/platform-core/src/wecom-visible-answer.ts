@@ -39,10 +39,12 @@ const reasoningTag = reasoningNames.join("|");
 const reasoningTagAlternatives = reasoningNames
 	.map((name) => `(${name})`)
 	.join("|");
-const attributeAtom = `(?:[^"'<>]|"[^"]*"|'[^']*')`;
+const quotedAttribute = `(?:"[^"]*"|'[^']*')`;
+const attributeAtom = `(?:[^"'<>]|${quotedAttribute})`;
 const openingTagEnd = `(?:\\s${attributeAtom}*)?/?>`;
 const findReasoningTag = new RegExp(
-	`</(?:${reasoningTagAlternatives})\\s*>|<(?:${reasoningTagAlternatives})${openingTagEnd}`,
+	`</(?:${reasoningTagAlternatives})\\s*>|<(?:${reasoningTagAlternatives})${openingTagEnd}` +
+		`|</(?:${reasoningTag})${openingTagEnd}|</?(?:${reasoningTag})\\s${attributeAtom}*${quotedAttribute}`,
 	"giu",
 );
 const reasoningNamePrefixes = new Set(
@@ -54,7 +56,7 @@ const reasoningNamePrefixes = new Set(
 		),
 	),
 );
-const incompleteTag = `(?:${[...reasoningNamePrefixes].join("|")}|</(?:${reasoningTag})\\s*|<(?:${reasoningTag})(?:(\\s${attributeAtom}*(?:"[^"]*|'[^']*)?)|/))$`;
+const incompleteTag = `(?:${[...reasoningNamePrefixes].join("|")}|</?(?:${reasoningTag})(?:\\s${attributeAtom}*(?:"([^"]*)|'([^']*))?|/))$`;
 
 const boundary = "(?![\\p{L}\\p{N}_])";
 const lineTagBoundary = /(?:^|\n)[ \t]*(?=<)/gu;
@@ -62,7 +64,7 @@ const lineTagBoundary = /(?:^|\n)[ \t]*(?=<)/gu;
 type ReasoningRange = { start: number; end: number };
 type ReasoningToken = ReasoningRange & {
 	nameIndex: number;
-	kind: "open" | "close" | "selfClosing";
+	kind: "open" | "close" | "selfClosing" | "literal";
 };
 type ReasoningOpening = { start: number; end?: number; firstClose?: number };
 
@@ -72,10 +74,14 @@ function scanReasoningTags(text: string): ReasoningToken[] {
 		// Each spelling, including its Unicode case equivalents, matches one alternative.
 		const alternative =
 			tag.findIndex((value, index) => index > 0 && value !== undefined) - 1;
-		const closing = alternative < reasoningNames.length;
+		let kind: ReasoningToken["kind"] = "literal";
+		if (alternative >= 0) {
+			if (alternative < reasoningNames.length) kind = "close";
+			else kind = tag[0].endsWith("/>") ? "selfClosing" : "open";
+		}
 		tokens.push({
 			nameIndex: alternative % reasoningNames.length,
-			kind: closing ? "close" : tag[0].endsWith("/>") ? "selfClosing" : "open",
+			kind,
 			start: tag.index,
 			end: tag.index + tag[0].length,
 		});
@@ -93,13 +99,15 @@ function scanIncompleteReasoningTag(
 	for (const token of tokens) {
 		if (!match || match.index < token.start) break;
 		if (match.index >= token.end) continue;
+		if (match.index === token.start && token.kind === "literal") break;
 		matcher.lastIndex = token.end;
 		match = matcher.exec(text);
 	}
 	if (match)
 		return {
 			start: match.index,
-			hasAttributeAngle: match[1]?.includes(">") === true,
+			unterminatedOpeningValue:
+				text[match.index + 1] === "/" ? undefined : (match[1] ?? match[2]),
 		};
 }
 
@@ -108,6 +116,7 @@ function parseReasoningTags(tokens: readonly ReasoningToken[]) {
 	const pending = new Map<number, ReasoningRange[]>();
 	const firstCloseByName = new Map<number, number>();
 	for (const { kind, nameIndex, start, end } of tokens.toReversed()) {
+		if (kind === "literal") continue;
 		const closers = pending.get(nameIndex) ?? [];
 		if (kind === "close") {
 			closers.push({ start, end });
@@ -240,112 +249,135 @@ const finalToolPatterns = [
 	),
 ];
 
-// Store the offsets of unfinished original line openings covered by removed reasoning.
-function coveredLineBoundaries(
+type FinalReasoningMarker = ReasoningRange & { lineStart?: number };
+type FinalProjection = {
+	text: string;
+	markers: readonly FinalReasoningMarker[];
+};
+
+function originalReasoningMarkers(
 	text: string,
+	tokens: readonly ReasoningToken[],
 	openings: readonly ReasoningOpening[],
-	ranges: readonly ReasoningRange[],
-): number[] {
-	if (ranges.length === 0) return [];
-	const unfinished = new Set(
-		openings
-			.filter(
-				(opening) =>
-					opening.end === undefined && opening.firstClose === undefined,
-			)
-			.map((opening) => opening.start),
-	);
-
-	const boundaries: number[] = [];
-	let nextRange = 0;
-	let removed = 0;
-	for (const linePrefix of text.matchAll(lineTagBoundary)) {
-		const start = linePrefix.index + linePrefix[0].length;
-		if (!unfinished.has(start)) continue;
-		let range = ranges[nextRange];
-		while (range && range.end <= start) {
-			removed += range.end - range.start;
-			range = ranges[++nextRange];
-		}
-		if (!range) break;
-		if (range.start <= start) {
-			const offset = range.start - removed;
-			if (boundaries.at(-1) !== offset) boundaries.push(offset);
-		}
-	}
-	return boundaries;
-}
-
-function stripCompletedTools(
-	initialText: string,
-	initialBoundaries: readonly number[],
-): { text: string; boundaries: readonly number[] } {
-	let text = initialText;
-	let boundaries = initialBoundaries;
-	for (const pattern of completedToolPatterns) {
-		if (boundaries.length === 0) {
-			text = text.replace(pattern, "");
-			continue;
-		}
-		let cursor = 0;
-		let nextBoundary = 0;
-		let removed = 0;
-		let visible = "";
-		const carried: number[] = [];
-		for (const match of text.matchAll(pattern)) {
-			const end = match.index + match[0].length;
-			visible += text.slice(cursor, match.index);
-			let offset = boundaries[nextBoundary];
-			while (offset !== undefined && offset < end) {
-				if (offset <= match.index) carried.push(offset - removed);
-				offset = boundaries[++nextBoundary];
-			}
-			removed += match[0].length;
-			cursor = end;
-		}
-		for (const offset of boundaries.slice(nextBoundary))
-			carried.push(offset - removed);
-		text = visible + text.slice(cursor);
-		boundaries = carried;
-	}
-	return { text, boundaries };
-}
-
-function stripRemainingReasoningTags(text: string): string {
-	const tokens = scanReasoningTags(text);
-	const incomplete = scanIncompleteReasoningTag(text, tokens);
-	if (tokens.length === 0 && !incomplete?.hasAttributeAngle) return text;
+): FinalReasoningMarker[] {
 	const lineStarts = new Map<number, number>();
 	for (const prefix of text.matchAll(lineTagBoundary))
 		lineStarts.set(prefix.index + prefix[0].length, prefix.index);
 
-	const incompleteBoundary = incomplete?.hasAttributeAngle
-		? lineStarts.get(incomplete.start)
-		: undefined;
-	const removed: ReasoningRange[] = [];
-	for (const { kind, start, end } of tokens) {
-		if (incompleteBoundary !== undefined && start >= incompleteBoundary) break;
+	const unfinished = new Set(
+		openings
+			.filter(
+				({ end, firstClose }) => end === undefined && firstClose === undefined,
+			)
+			.map(({ start }) => start),
+	);
+	const markers: FinalReasoningMarker[] = tokens
+		.filter(({ kind }) => kind !== "literal")
+		.map(({ start, end }) => ({
+			start,
+			end,
+			lineStart: unfinished.has(start) ? lineStarts.get(start) : undefined,
+		}));
+	const incomplete = scanIncompleteReasoningTag(text, tokens);
+	if (incomplete?.unterminatedOpeningValue?.includes(">")) {
+		const { start } = incomplete;
 		const lineStart = lineStarts.get(start);
-		if (kind === "open" && lineStart !== undefined)
-			return removeReasoningRanges(text.slice(0, lineStart), removed);
+		if (lineStart !== undefined) markers.push({ start, end: start, lineStart });
+	}
+	return markers.sort((left, right) => left.start - right.start);
+}
 
-		const whitespace = /^\s*/u.exec(text.slice(end))?.[0].length ?? 0;
+// Each offset stream is in source order. Points inside a deletion collapse to its start.
+function projectOffsets(ranges: readonly ReasoningRange[]) {
+	let next = 0;
+	let removed = 0;
+	return (offset: number) => {
+		let range = ranges[next];
+		while (range && range.end <= offset) {
+			removed += range.end - range.start;
+			range = ranges[++next];
+		}
+		const covered = range && range.start <= offset ? range : undefined;
+		return { offset: (covered?.start ?? offset) - removed, covered };
+	};
+}
+
+function omitFinalRanges(
+	projection: FinalProjection,
+	ranges: readonly ReasoningRange[],
+	preserveCoveredLineStarts: boolean,
+): FinalProjection {
+	if (ranges.length === 0) return projection;
+	const projectStart = projectOffsets(ranges);
+	const projectEnd = projectOffsets(ranges);
+	const projectLine = projectOffsets(ranges);
+	const markers: FinalReasoningMarker[] = [];
+	for (const marker of projection.markers) {
+		const { offset: start, covered } = projectStart(marker.start);
+		const end = projectEnd(marker.end).offset;
+		const lineStart =
+			marker.lineStart === undefined
+				? undefined
+				: projectLine(marker.lineStart).offset;
+
+		if (!covered) {
+			markers.push({ start, end, lineStart });
+		} else if (lineStart !== undefined && preserveCoveredLineStarts) {
+			markers.push({ start, end: start, lineStart: start });
+		} else if (
+			lineStart !== undefined &&
+			marker.start === marker.end &&
+			marker.start === covered.start
+		) {
+			// The collapsed boundary precedes the tool starting at the same output offset.
+			markers.push({ start, end: start, lineStart });
+		}
+	}
+	return { text: removeReasoningRanges(projection.text, ranges), markers };
+}
+
+function stripCompletedTools(initial: FinalProjection): FinalProjection {
+	let projection = initial;
+	for (const pattern of completedToolPatterns) {
+		const ranges = Array.from(projection.text.matchAll(pattern), (match) => ({
+			start: match.index,
+			end: match.index + match[0].length,
+		}));
+		projection = omitFinalRanges(projection, ranges, false);
+	}
+	return projection;
+}
+
+function stripRemainingReasoningTags({
+	text,
+	markers,
+}: FinalProjection): string {
+	let cutoff = text.length;
+	for (const { lineStart } of markers)
+		if (lineStart !== undefined) cutoff = Math.min(cutoff, lineStart);
+	const prefix = text.slice(0, cutoff);
+	const removed: ReasoningRange[] = [];
+	for (const { start, end } of markers) {
+		if (start >= cutoff) break;
+		if (start === end) continue;
+		const whitespace = /^\s*/u.exec(prefix.slice(end))?.[0].length ?? 0;
 		removed.push({ start, end: end + whitespace });
 	}
-	return removeReasoningRanges(text.slice(0, incompleteBoundary), removed);
+	return removeReasoningRanges(prefix, removed);
 }
 
 /** Hide matched reasoning and keep the remaining Hermes completion stages in order. */
 export function cleanWecomFinalAnswer(text: string): string {
-	const { openings } = parseReasoningTags(scanReasoningTags(text));
-	const ranges = reasoningRanges(openings);
-	const boundaries = coveredLineBoundaries(text, openings, ranges);
-	const cleaned = stripCompletedTools(
-		removeReasoningRanges(text, ranges),
-		boundaries,
+	const tokens = scanReasoningTags(text);
+	const { openings } = parseReasoningTags(tokens);
+	const markers = originalReasoningMarkers(text, tokens, openings);
+	const withoutReasoning = omitFinalRanges(
+		{ text, markers },
+		reasoningRanges(openings),
+		true,
 	);
 	let visible = stripRemainingReasoningTags(
-		cleaned.text.slice(0, cleaned.boundaries[0]),
+		stripCompletedTools(withoutReasoning),
 	);
 	for (const pattern of finalToolPatterns)
 		visible = visible.replace(pattern, "");
