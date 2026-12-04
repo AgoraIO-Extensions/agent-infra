@@ -2,7 +2,7 @@
 
 ## 状态
 
-部分修订：企微默认模式、输入合并、`/new`、流式收口和主动最终结果由 [ADR-0057](0057-hermes-aligned-message-channels.md) 修订。下文这些数值、否决项和取舍保留为原决策背景，不能覆盖当前平台 PRD、工程 Spec 与 Runtime HLD；Web 原默认、持久等待与 supplementary 幂等责任继续适用。
+企微默认模式、输入合并、`/new`、流式收口和主动最终结果由 [ADR-0057](0057-hermes-aligned-message-channels.md) 修订。企微阶段、耗时、思考展示及排队过程回执已由[长连接回复生命周期契约](0057-hermes-aligned-message-channels.md#企微长连接回复生命周期)取代。下文记录原决策。Web 默认、持久等待与 supplementary 幂等责任继续适用。
 
 原决策已采纳。本文随 [#3372](https://github.com/AgoraIO-Extensions/agent-infra/issues/3372) 的文档评审合入，决策来源见 [#3371](https://github.com/AgoraIO-Extensions/agent-infra/issues/3371) 的方案 D1–D4，以及 Owner 已确认的产品决策 Q1、Q2 和“排队在 Web 与企微都要提示”。实现归属如下：
 
@@ -31,7 +31,7 @@
 - **长时间只有“已收到，正在处理”。** 企微只发受理提示和最终回复两次，中间没有进度。失败提示的投递前复核遇到偶发不可用会一直重领，直到回复有效期过去变为 `expired`，用户收不到失败原因。
 - **错误提示笼统。** 只有“Agent 当前不可用”“本次任务执行失败，请稍后重试”，用户无法判断该等待、重发还是换种说法。
 
-## 决策
+## 原决策
 
 1. **执行中消息：补充指令优先，其次有界排队，满了才繁忙，不默认打断。**
    - 同一会话被占用时，同一发送者的新消息先作为补充指令注入当前回复；Runtime 不支持或明确拒绝时进入该会话的持久 FIFO 排队；排队已满才返回繁忙。
