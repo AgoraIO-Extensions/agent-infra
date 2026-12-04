@@ -878,6 +878,8 @@ async function createPreparedOwning(
 			throw new Error("WORKER_EXECUTION_KEY_CONFIGURATION_INVALID");
 		}
 	}
+	const conversationRelayKeyDecryptor =
+		workloadInput.runtimeModelVersion === 4 ? relayKeyDecryptor : undefined;
 	let scoring: Omit<WorkloadScoringOptions, "directory"> | undefined;
 	if (configuredEvaluationScoring !== undefined) {
 		try {
@@ -1240,10 +1242,10 @@ async function createPreparedOwning(
 		...(automaticRegistrationPolicy ? { connectionManualCurrent } : {}),
 	};
 	const savedPersonalKeyConfirmation =
-		relayKeyDecryptor && confirmPersonalRelayKeyUsage
+		conversationRelayKeyDecryptor && confirmPersonalRelayKeyUsage
 			? createSavedPersonalKeyConfirmationV1({
 					databaseUrl: workload.databaseUrl,
-					decryptor: relayKeyDecryptor,
+					decryptor: conversationRelayKeyDecryptor,
 					confirmUsage: confirmPersonalRelayKeyUsage,
 				})
 			: undefined;
@@ -1492,7 +1494,7 @@ async function createPreparedOwning(
 				await sessionOwnerSecrets.close();
 				await checkpoints.close();
 			},
-			relayKeyDecryptor,
+			relayKeyDecryptor: conversationRelayKeyDecryptor,
 			evaluationPolicy,
 			channelAuthorizationCurrent: (
 				record: Parameters<

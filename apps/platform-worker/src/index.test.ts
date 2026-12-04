@@ -281,6 +281,115 @@ describe("platform worker lifecycle", () => {
 		]);
 	});
 
+	it.each(["gateway", "maintenance"] as const)(
+		"awaits both primary closures before shared deployment cleanup when %s fails",
+		async (failed) => {
+			const pending = Promise.withResolvers<void>();
+			const fail = new Error("synthetic close failure");
+			const close = (side: typeof failed) =>
+				vi.fn(() => (side === failed ? Promise.reject(fail) : pending.promise));
+			const gatewayClose = close("gateway");
+			const maintenanceClose = close("maintenance");
+			const closeDeployment = vi.fn(async () => {});
+			const primary = startPlatformWorker({
+				log: () => undefined,
+				nativeMetadataGateway: {
+					port: 0,
+					hostname: "127.0.0.1",
+					app: { fetch: async () => new Response(null, { status: 404 }) },
+					close: gatewayClose,
+				},
+				maintenanceTerminal: {
+					serviceToken: "fixture-maintenance-transport-credential",
+					attach: async () => {
+						throw new Error("unexpected attach");
+					},
+					close: maintenanceClose,
+				},
+			});
+			const worker = await startPlatformWorkerFromDeploymentV2({
+				startPrimary: () => primary,
+				startWorkload: async () => ({ stop: async () => {} }),
+				startConversation: async () => ({
+					status: () => "running",
+					stop: async () => {},
+				}),
+				closeDeployment,
+			});
+			const signalStop = primary.stop();
+			const processStop = worker.stop();
+			const results = Promise.allSettled([signalStop, processStop]);
+			try {
+				await vi.waitFor(() => {
+					expect(gatewayClose).toHaveBeenCalledOnce();
+					expect(maintenanceClose).toHaveBeenCalledOnce();
+				});
+				expect(closeDeployment).not.toHaveBeenCalled();
+			} finally {
+				pending.resolve();
+				await results;
+			}
+			const [signalResult, processResult] = await results;
+			expect(signalResult?.status).toBe("rejected");
+			expect(processResult).toEqual(signalResult);
+			expect(closeDeployment).toHaveBeenCalledOnce();
+		},
+	);
+
+	it("releases the prepared deployment if CLI maintenance assembly fails", async () => {
+		const originalArgv = process.argv[1];
+		const events: string[] = [];
+		const info = vi.spyOn(console, "info").mockImplementation((event) => {
+			events.push(String(event));
+		});
+		const module = `data:text/javascript,${encodeURIComponent(`
+			export async function createMaintenanceTerminalOptions() {
+				throw new Error("synthetic maintenance configuration failure");
+			}
+			export async function closePlatformWorkerSharedDeploymentV1() {
+				console.info("shared directory closed");
+			}
+		`)}`;
+		try {
+			vi.resetModules();
+			vi.stubEnv("PLATFORM_MAINTENANCE_IMAGE", "fixture-image");
+			vi.stubEnv("PLATFORM_WORKER_DEPLOYMENT_MODULE", module);
+			vi.doMock("./native-metadata-deployment.js", () => ({
+				createPlatformNativeMetadataGatewayOptionsV1: async () => {
+					events.push("shared directory open");
+					return {
+						close: async () => {
+							events.push("gateway released");
+						},
+					};
+				},
+			}));
+			vi.doMock("./runtime-model-directory-deployment.js", () => ({
+				createPlatformRuntimeModelDirectoryOptionsV1: async () => undefined,
+			}));
+			vi.doMock("./saved-key-candidates-deployment.js", () => ({
+				createPlatformSavedKeyCandidatesOptionsV1: async () => undefined,
+			}));
+			process.argv[1] = fileURLToPath(new URL("./index.ts", import.meta.url));
+			await expect(import("./index.js")).rejects.toThrow(
+				"synthetic maintenance configuration failure",
+			);
+			expect(events).toEqual([
+				"shared directory open",
+				"gateway released",
+				"shared directory closed",
+			]);
+		} finally {
+			if (originalArgv === undefined) process.argv.splice(1, 1);
+			else process.argv[1] = originalArgv;
+			vi.doUnmock("./native-metadata-deployment.js");
+			vi.doUnmock("./runtime-model-directory-deployment.js");
+			vi.doUnmock("./saved-key-candidates-deployment.js");
+			vi.unstubAllEnvs();
+			info.mockRestore();
+		}
+	});
+
 	it("starts and stops the existing and workload loops together", async () => {
 		const primary = { stop: vi.fn() };
 		const workload = { stop: vi.fn(async () => undefined) };

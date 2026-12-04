@@ -662,7 +662,7 @@ export const createProductionSessionSandboxReceiverV1 = (workload, options) => {
 	await writeFile(
 		join(directory, "wecom-deployment.js"),
 		`
-export const createWecomDeploymentCoordinatorV1 = (input) => { globalThis.calls.push('wecom'); globalThis.wecomDatabase = input.databaseUrl; return {}; };
+export const createWecomDeploymentCoordinatorV1 = (input) => { globalThis.calls.push('wecom'); globalThis.wecomDatabase = input.databaseUrl; globalThis.confirmPersonalKey = input.confirmSavedPersonalRelayKey; return {}; };
 `,
 	);
 	// #4199 C2: the real Worker assembly of the exception route.
@@ -810,6 +810,20 @@ try {
    const conversation = await entry.createPlatformConversationWorkerOptionsV2(signal);
    console.log(JSON.stringify({ scoring: workload.evaluationScoring !== undefined, cleanup: workload.evaluation !== undefined }));
    await conversation.closeDeployment();
+   process.exit(0);
+ }
+ if (process.env.RUN_EVALUATION === 'legacy') {
+   const conversation = await entry.createPlatformConversationWorkerOptionsV2(signal);
+   let candidates;
+   try { await entry.createPlatformSavedKeyCandidatesOptionsV1(signal); }
+   catch (error) { candidates = error.message; }
+   await conversation.closeDeployment();
+   await entry.closePlatformWorkerSharedDeploymentV1();
+   console.log(JSON.stringify({
+     scoring: typeof workload.evaluationScoring?.decryptor.decrypt === 'function',
+     conversation: conversation.relayKeyDecryptor !== undefined,
+     confirmation: globalThis.confirmPersonalKey !== undefined, candidates,
+   }));
    process.exit(0);
  }
  if (process.env.RUN_EVALUATION === 'enabled') {
@@ -2865,6 +2879,11 @@ const evaluationStorage=createEvaluationObjectStorageV1({region:'fixture',bucket
 const keys = generateKeyPairSync('rsa', {modulusLength:3072});
 const keyVersion = 'fixture-wrap';
 export const relayKeyDecryptionKeys = [{keyVersion,privateKeyPkcs8DerBase64:keys.privateKey.export({type:'pkcs8',format:'der'}).toString('base64')}];
+if (process.env.RUN_EVALUATION !== 'legacy') workloadInput.runtimeModelVersion = 4;
+export const confirmPersonalRelayKeyUsage = async () => { throw new Error('Unexpected personal Key confirmation'); };
+export const savedKeyCandidatesPolicy = process.env.RUN_EVALUATION === 'legacy'
+  ? {relayEndpointId:'fixture',relayBaseUrl:'https://adapter.example.test',catalogRevision:'fixture-catalog'}
+  : undefined;
 export const oidcEmployees = {
   verifiedWecomMember: async () => null,
   snapshot: {loadCurrent: async () => { throw new Error('No snapshot is required for an unknown user'); }},
@@ -2936,6 +2955,17 @@ if (process.env.OMIT_EVAL_STORAGE === 'true') delete workloadInput.evaluation.st
 			storageCloses: 1,
 			policyReads: [1, 1],
 			finalPolicyReads: [2, 2],
+		});
+		const legacy = run({
+			RUN_EVALUATION: "legacy",
+			PLATFORM_DATABASE_URL: database.databaseUrl,
+		});
+		expect(legacy.status, legacy.stderr + legacy.stdout).toBe(0);
+		expect(JSON.parse(legacy.stdout)).toEqual({
+			scoring: true,
+			conversation: false,
+			confirmation: false,
+			candidates: "WORKER_EXECUTION_KEY_CONFIGURATION_INVALID",
 		});
 		for (const missing of ["OMIT_EVAL_POLICY", "OMIT_EVAL_STORAGE"]) {
 			const rejected = run({ RUN_EVALUATION: "enabled", [missing]: "true" });

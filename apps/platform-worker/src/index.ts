@@ -232,7 +232,7 @@ interface StartOptions {
 export function startPlatformWorker(options: StartOptions = {}) {
 	const log = options.log ?? console.info;
 	const heartbeat = setInterval(() => undefined, options.heartbeatMs ?? 60_000);
-	let stopped = false;
+	let closing: Promise<void> | undefined;
 	let closeMaintenance: (() => void) | undefined;
 	let gateway:
 		| ReturnType<typeof startPlatformWorkerInternalGatewayServerV1>
@@ -272,18 +272,20 @@ export function startPlatformWorker(options: StartOptions = {}) {
 		nativeMetadataGatewayServer: gateway?.server,
 		modelDirectoryGatewayServer: gateway?.server,
 		stop() {
-			if (stopped) return;
-			stopped = true;
+			if (closing) return closing;
 			clearInterval(heartbeat);
-			closeMaintenance?.();
-			const closing = Promise.all([
-				gateway?.stop(),
-				options.maintenanceTerminal?.close?.(),
-			]);
+			closing = Promise.allSettled([
+				Promise.resolve().then(closeMaintenance),
+				Promise.resolve().then(() => gateway?.stop()),
+				Promise.resolve().then(() => options.maintenanceTerminal?.close?.()),
+			]).then((results) => {
+				const failed = results.find((result) => result.status === "rejected");
+				if (failed?.status === "rejected") throw failed.reason;
+			});
 			log(
 				JSON.stringify({ service: platformWorkerService, status: "stopped" }),
 			);
-			return closing.then(() => undefined);
+			return closing;
 		},
 	};
 }
@@ -499,37 +501,49 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 	if (wecomSetting !== undefined && !["true", "false"].includes(wecomSetting))
 		throw new Error("PLATFORM_WORKER_WECOM_ENABLED must be true or false");
 	const wecomEnabled = wecomSetting === "true";
-	const nativeMetadataGateway =
-		await createPlatformNativeMetadataGatewayOptionsV1(termination.signal);
-	const modelDirectoryGateway =
-		await createPlatformRuntimeModelDirectoryOptionsV1(termination.signal);
-	const savedKeyCandidatesGateway =
-		await createPlatformSavedKeyCandidatesOptionsV1(termination.signal);
 	const deploymentModule = process.env.PLATFORM_WORKER_DEPLOYMENT_MODULE;
-	if (process.env.PLATFORM_MAINTENANCE_IMAGE && !deploymentModule)
-		throw new Error("Maintenance Worker deployment module required");
-	const maintenanceTerminal =
-		process.env.PLATFORM_MAINTENANCE_IMAGE && deploymentModule
-			? await (
-					await import(deploymentModule)
-				).createMaintenanceTerminalOptions()
-			: undefined;
+	const closeDeployment = async () => {
+		if (!deploymentModule) return;
+		const deployment = (await import(deploymentModule)) as {
+			closePlatformWorkerSharedDeploymentV1?: () => Promise<void>;
+		};
+		await deployment.closePlatformWorkerSharedDeploymentV1?.();
+	};
+	const primaryOptions: StartOptions = {};
+	try {
+		primaryOptions.nativeMetadataGateway =
+			await createPlatformNativeMetadataGatewayOptionsV1(termination.signal);
+		primaryOptions.modelDirectoryGateway =
+			await createPlatformRuntimeModelDirectoryOptionsV1(termination.signal);
+		primaryOptions.savedKeyCandidatesGateway =
+			await createPlatformSavedKeyCandidatesOptionsV1(termination.signal);
+		if (process.env.PLATFORM_MAINTENANCE_IMAGE) {
+			if (!deploymentModule)
+				throw new Error("Maintenance Worker deployment module required");
+			const deployment = await import(deploymentModule);
+			primaryOptions.maintenanceTerminal =
+				await deployment.createMaintenanceTerminalOptions();
+		}
+	} catch (error) {
+		await Promise.allSettled([
+			Promise.resolve().then(() =>
+				primaryOptions.nativeMetadataGateway?.close?.(),
+			),
+			Promise.resolve().then(() =>
+				primaryOptions.modelDirectoryGateway?.close?.(),
+			),
+			Promise.resolve().then(() =>
+				primaryOptions.savedKeyCandidatesGateway?.close?.(),
+			),
+		]);
+		await closeDeployment().catch(() => undefined);
+		throw error;
+	}
 	let primary: ReturnType<typeof startPlatformWorker> | undefined;
 	const workerPromise = startPlatformWorkerFromDeploymentV2({
-		closeDeployment: async () => {
-			if (!deploymentModule) return;
-			const deployment = (await import(deploymentModule)) as {
-				closePlatformWorkerSharedDeploymentV1?: () => Promise<void>;
-			};
-			await deployment.closePlatformWorkerSharedDeploymentV1?.();
-		},
+		closeDeployment,
 		startPrimary: () => {
-			primary = startPlatformWorker({
-				maintenanceTerminal,
-				nativeMetadataGateway,
-				modelDirectoryGateway,
-				savedKeyCandidatesGateway,
-			});
+			primary = startPlatformWorker(primaryOptions);
 			return primary;
 		},
 		startReserves: () =>
