@@ -198,9 +198,9 @@ export function retainedTemplateCapacityPolicies(retained: readonly RetainedTemp
 }
 
 /** Each retained image needs exactly one full-key profile backed by its measured receipt bytes. */
-export function validateRetainedTemplateCapacity(retained: readonly RetainedTemplateMeasurement[], policy: any, profiles: any[], evidence: Map<string, Uint8Array>, retainedPolicies: ReadonlyMap<string, any>) {
+export function validateRetainedTemplateCapacity(retained: readonly RetainedTemplateMeasurement[], policy: any, profiles: any[], evidence: Map<string, Uint8Array>, retainedPolicies?: ReadonlyMap<string, any>) {
 	for (const binding of retained)
-		validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }], [binding], retainedPolicies.get(binding.imageDigest) ?? policy, profiles, evidence);
+		validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }], [binding], retainedPolicies?.get(binding.imageDigest) ?? policy, profiles, evidence);
 	return retained.length;
 }
 
