@@ -2683,6 +2683,9 @@ for (const scenario of [
 			file,
 			JSON.stringify({
 				...executorJob,
+				...(scenario === "ready-failed"
+					? { podReadyTimeoutSeconds: 2_700 }
+					: {}),
 				outputDirectory: output,
 				grantPrivateKeyFile: grant,
 				runtimeServiceTokenFile: token,
@@ -2772,6 +2775,22 @@ require("node:module").syncBuiltinESMExports();
 			).length,
 			5,
 		);
+		if (scenario === "ready-failed") {
+			assert.ok(
+				calls.some(
+					(args) =>
+						Array.isArray(args) &&
+						args.includes("--for=condition=Ready") &&
+						args.includes("--timeout=2700s"),
+				),
+			);
+			const readiness = JSON.parse(
+				await readFile(join(output, "pod-readiness-failure.json"), "utf8"),
+			);
+			assert.equal(readiness.podReadyTimeoutSeconds, 2_700);
+			assert.equal(readiness.modelCallAttempted, false);
+		}
+
 		const deleted = calls
 			.filter((entry) => !Array.isArray(entry))
 			.map((entry) => entry.deleteUid);

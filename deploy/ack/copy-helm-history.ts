@@ -53,6 +53,29 @@ const digest = (value: string) =>
 const helmType = "helm.sh/release.v1";
 const ownership = "meta.helm.sh/release-namespace";
 
+export function decodeHelmRelease(encoded: string) {
+	const packed = Buffer.from(
+		Buffer.from(encoded, "base64").toString("ascii"),
+		"base64",
+	);
+	const json =
+		packed[0] === 0x1f && packed[1] === 0x8b ? gunzipSync(packed) : packed;
+	// Node 24 provides the original token. Preserve numeric values outside JS precision
+	// in stored chart values and other opaque release fields.
+	return JSON.parse(
+		json.toString("utf8"),
+		(_key, value, context?: { source: string }) => {
+			if (typeof value !== "number") return value;
+			requireValue(context, "NODE_24_REQUIRED");
+			if (Number.isSafeInteger(value) && String(value) === context.source)
+				return value;
+			return (JSON as JSON & { rawJSON(source: string): object }).rawJSON(
+				context.source,
+			);
+		},
+	);
+}
+
 function labels(metadata: Secret["metadata"]) {
 	return Object.entries(metadata.labels ?? {}).sort(([a], [b]) =>
 		a.localeCompare(b),
@@ -318,26 +341,7 @@ function targetRecord(
 			["deployed", "failed", "superseded", "uninstalled"].includes(status),
 		"SOURCE_REVISION_NOT_SETTLED",
 	);
-	const packed = Buffer.from(
-		Buffer.from(source.data.release, "base64").toString("ascii"),
-		"base64",
-	);
-	const json =
-		packed[0] === 0x1f && packed[1] === 0x8b ? gunzipSync(packed) : packed;
-	// Node 24 provides the original token. Preserve numeric values outside JS precision
-	// in stored chart values and other opaque release fields.
-	const release = JSON.parse(
-		json.toString("utf8"),
-		(_key, value, context?: { source: string }) => {
-			if (typeof value !== "number") return value;
-			requireValue(context, "NODE_24_REQUIRED");
-			if (Number.isSafeInteger(value) && String(value) === context.source)
-				return value;
-			return (JSON as JSON & { rawJSON(source: string): object }).rawJSON(
-				context.source,
-			);
-		},
-	);
+	const release = decodeHelmRelease(source.data.release);
 	requireValue(
 		release.name === target.release &&
 			release.version === revision &&

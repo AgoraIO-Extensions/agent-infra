@@ -4380,8 +4380,10 @@ Connection 负责人可核对该安装在 Connection 的生命周期记录。Pla
 归档核对结果，保留原命令的状态和投递历史。此操作归属 §13.5.1 第 6 项的受审计运维路径。
 
 - 原对象由 Platform 从已保存的安装、关联修订、Consumer、原登记键及原命令解析。
-  运维回执须由部署批准的 Connection 记录来源认证，并绑定该目标、核对时间以及
-  Connection 确定的 client、实例与撤销事实。来源的发布合同、验证方式和责任人须在启用前复核。
+  Connection 从自身权威历史记录发布签名回执；Platform 使用部署批准的公钥离线验签。
+  发布、验真、受控交付和启用前复核统一遵循
+  [Connection 逐安装撤销历史回执合同](SPEC-connection-historical-revocation-receipt.md)。
+  该路径遵守 §13.5.3，Platform 不持查询凭据，不访问 Connection DB。
   普通员工请求、管理员手填状态、无来源的附件或一个 HTTP 状态码均不能证明远端结果。
 - 只有登记、client 和实例均已确定撤销、且与原对象相符的结果才可结清。若登记响应曾丢失，
   只有 Connection 能将同一 Consumer、原登记键唯一绑定到 client 和实例时才可采纳。
@@ -4390,9 +4392,10 @@ Connection 负责人可核对该安装在 Connection 的生命周期记录。Pla
 - Platform 系统管理员通过既有服务端身份及角色校验提交来源引用。应用在同一事务锁定原安装，
   复核原投递授权、关联与安装修订，确认没有可领取命令或在途投递。对于仍停在准备中的旧安装，
   同一事务须封闭原投递资格；原命令及其原键继续计入未决检查，单独封闭本地状态不能解除固定。
-  以原命令追加核对事实与操作者审计，只有匹配的确定撤销回执才可让该笔退出未决检查。
-  同一回执重复提交返回原结果，修订冲突或相互矛盾的回执拒绝。历史命令保留原 `unknown`。
-  解除固定时，逐个安装检查已确定的撤销事实；仍有一笔可能持有有效远端 client 即继续等待。
+  以原命令追加核对事实与操作者审计，只有匹配且可信的确定撤销回执才可让该笔退出未决检查。
+  同一可信回执重复提交返回原结果，修订冲突或相互矛盾的回执拒绝。历史命令保留原 `unknown`。
+  解除固定时，逐个安装检查已确定的撤销事实，并按上述回执合同处理签名证据失信。
+  仍有一笔可能持有有效远端 client 即继续等待。
   管理员沿原解除固定入口操作，核对回执本身只归档历史操作，不恢复旧安装或签发 MCP 许可。
 
 **Consumer 停用。** 只有管理员 `disable_agent` 的已接受事务写入停用意图；停止、重启、创建失败、
@@ -5637,15 +5640,11 @@ CI 仍验证构建出的镜像、不可变 image ID、Runtime probe、Web smoke�
 #### 21.2.1 正式 lane 发布流程
 
 正式生产 lane 的 namespace/release、chart Secret 归属和迁移顺序遵循[§4.1.1 正式 Helm-native 部署单元](#411-正式-helm-native-部署单元)。
-部署 owner 从干净、source-bound 的 chart checkout 生成非敏感 values 与私有 Secret 文件，先完成目标 cluster、namespace
-标签、release/CAS、镜像 Digest、迁移历史和 hooks 的离线检查，再执行：
-
-```bash
-helm upgrade --install agent-infra ./agent-infra \
-  --namespace agent-infra --create-namespace \
-  -f agent-infra/values.yaml -f agent-infra/values-prod.yaml \
-  --atomic --wait --timeout 15m
-```
+生产发布由[生产部署执行器](SPEC-ai-native-development-workflow.md#103-生产部署执行器)执行：chart 取执行器所在受保护
+main 提交的 `deploy/ack/chart`，values 来自部署仓库的环境数据与渲染输出，分工见
+[ADR-0061](../adr/0061-keep-deploy-logic-in-this-repository.md)。执行器先完成目标 cluster、namespace
+标签、release/CAS、镜像 Digest、迁移历史和 hooks 的检查，再按 [§4.1.1](#411-正式-helm-native-部署单元) 的 Helm 参数与 hooks 约束升级
+`agent-infra` release；具体用法见[生产部署执行器说明](../../deploy/ack/PRODUCTION-DEPLOY.md)。
 
 生产迁移 hooks 必须保持启用；Platform 与 Directory 的迁移在应用 rollout 前按 chart 声明执行。升级失败由 Helm 的
 `--atomic` 恢复该 release 的上一版；owner 仍须回读 release、Pod、镜像、配置 Secret UID/RV 和迁移状态，不能把
@@ -5655,8 +5654,8 @@ rollback 当作旧 lane 数据恢复。当前 lane 的 A1 数据不进入新 rel
 如果旧 Worker 无法安全接管新版持久状态，部署 owner 先发布可读取并处理该状态、但默认不写入该状态的兼容版本。
 兼容版本通过健康检查后，下一次 Helm 升级才能启用写入，且 `--atomic` 的回退目标仍须能处理已经提交的新版状态。
 证书调谐及不兼容路由的保留状态采用这一顺序。手动回退到兼容版本之前的版本时，由 owner 先停用受影响的 Agent，
-回读其停用与 fence 收敛后再回退。具体步骤见
-私有 Helm 部署手册的升级与回滚章节。
+回读其停用与 fence 收敛后再回退。具体步骤见部署手册的升级与回滚章节；该章节迁入本仓库 `deploy/ack/` 之前
+位于私有 Helm 部署手册。
 
 ### 21.3 本地开发
 
