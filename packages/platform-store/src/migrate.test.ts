@@ -1036,6 +1036,7 @@ describe("Platform PostgreSQL migration foundation", () => {
 				"connection_consumer_registrations",
 				// §13.5.7 archives authenticated revocation facts for the original installation.
 				"connection_historical_revocation_receipts",
+				"connection_historical_revocation_trust",
 				"connection_host_supplies",
 				"connection_installation_authorizations",
 				"connection_installation_commands",
@@ -2368,6 +2369,7 @@ describe("published Relay authority migration", () => {
 			115,
 			116,
 			117,
+			118,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2581,9 +2583,13 @@ describe("published Relay authority migration", () => {
 			idx: 116,
 			tag: "0116_web_conversation_title",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 117)).toMatchObject({
 			idx: 117,
 			tag: "0117_workspace_checkpoints",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 118,
+			tag: "0118_connection_historical_revocation_trust",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2600,6 +2606,7 @@ describe("published Relay authority migration", () => {
 			"0030_snapshot.json",
 			"0116_snapshot.json",
 			"0117_snapshot.json",
+			"0118_snapshot.json",
 		]) {
 			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
 				await readFile(resolve(sourceFolder, "meta", name)),
@@ -3374,6 +3381,7 @@ describe("published Relay authority migration", () => {
 				"runtime_target_registrations:runtime_target_registrations_agent_id_source_pk",
 			);
 			const historicalReceipts = "connection_historical_revocation_receipts";
+			const historicalTrust = "connection_historical_revocation_trust";
 			expectedDelta.columns.push(
 				...[
 					"id",
@@ -3383,14 +3391,24 @@ describe("published Relay authority migration", () => {
 					"evidence",
 					"administrator_id",
 					"created_at",
+					"closed_during_archive",
+					"supersedes_id",
 				].map((name) => `${historicalReceipts}:${name}`),
+				...["id", "scope", "kind", "value", "key_thumbprint", "created_at"].map(
+					(name) => `${historicalTrust}:${name}`,
+				),
 			);
 			expectedDelta.checks.push(
 				`${historicalReceipts}:connection_historical_revocation_binding`,
+				`${historicalTrust}:connection_historical_revocation_trust_kind`,
 			);
 			expectedDelta.indexes.push(
 				`${historicalReceipts}:${historicalReceipts}_pkey`,
-				`${historicalReceipts}:connection_historical_revocation_install_unique`,
+				`${historicalReceipts}:connection_historical_revocation_install_idx`,
+				`${historicalReceipts}:connection_historical_revocation_supersedes_unique`,
+				`${historicalTrust}:connection_historical_revocation_trust_pkey`,
+				`${historicalTrust}:connection_historical_revocation_trust_scope_unique`,
+				`${historicalTrust}:connection_historical_revocation_trust_key_unique`,
 				`${historicalReceipts}:connection_historical_revocation_source_unique`,
 			);
 			// 0101: provider configuration, discovery outbox and admission binding.

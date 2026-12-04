@@ -10,7 +10,7 @@ import { configurationMount } from "./configuration-source-preflight.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { assertTarget } from "./isolated-maintenance.ts";
-import { matchesManagedResource } from "./isolated-publication-drift.ts";
+import { matchesManagedResource, verifyManagedReleaseObjects } from "./isolated-publication-drift.ts";
 import { renderedPolicy } from "./template-publication-deploy.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -88,7 +88,7 @@ function keyOf(resource: Resource) {
 	return [resource.apiVersion, resource.kind, resource.metadata.namespace ?? "", resource.metadata.name].join("/");
 }
 
-function renderedHash(manifest: string) {
+export function renderedHash(manifest: string) {
 	return hash(JSON.stringify(lines(manifest).sort((a, b) => keyOf(a).localeCompare(keyOf(b)))));
 }
 
@@ -264,13 +264,11 @@ export function verifyBaselineResources(manifest: string, read: (names: string[]
 	requireAssembly(declared.length > 0, "MANIFEST_INVALID");
 	const worker = workloadContainer(byName(declared, "Deployment", "agent-infra-worker"), "platform-worker");
 	worker.env.find((entry: Resource) => entry.name === "AGENT_INFRA_RUNTIME_IMAGE_DIGEST").value = runtimeDigest;
-	const observed = read(declared.map((resource) => resource.kind + "/" + resource.metadata.name));
-	requireAssembly(observed.length === declared.length, "BASELINE_OBJECT_MISSING");
-	return declared.map((resource) => {
-		const matches = observed.filter((item) => item.kind === resource.kind && item.metadata?.name === resource.metadata.name);
-		requireAssembly(matches.length === 1 && matchesManagedResource(matches[0]!, resource), "BASELINE_OBJECT_DRIFT");
-		return matches[0]!;
-	});
+	try { return verifyManagedReleaseObjects(declared, read); }
+	catch (error) {
+		requireAssembly(false, error instanceof Error && error.message === "ACK_4405_BASELINE_OBJECT_MISSING"
+			? "BASELINE_OBJECT_MISSING" : "BASELINE_OBJECT_DRIFT");
+	}
 }
 
 export function applyApprovedPlan(approved: string, plan: string, original: string, reread: () => string, upgrade: () => void) {
