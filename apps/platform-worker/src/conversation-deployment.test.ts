@@ -3292,10 +3292,13 @@ describe("production SessionSandbox resource receiver", () => {
 	it("delivers a sealed Skill generation to Session nodes without mounting the Agent RWO volume", async () => {
 		const f = await skillFixture();
 		const image = `registry.example.test/worker@sha256:${"f".repeat(64)}`;
-		f.claim.deployment = {
-			...f.claim.deployment,
-			persistentVolume: null,
-			skillDeliveryImage: image,
+		const claim = {
+			...f.claim,
+			deployment: {
+				...f.claim.deployment,
+				persistentVolume: null,
+				skillDeliveryImage: image,
+			},
 		};
 		const receive = createProductionSessionSandboxReceiverV1(
 			{
@@ -3339,7 +3342,7 @@ describe("production SessionSandbox resource receiver", () => {
 			},
 		});
 		f.resources.delete(`PersistentVolumeClaim/${f.sourceName}`);
-		const observed = await receive(f.claim, new AbortController().signal);
+		const observed = await receive(claim, new AbortController().signal);
 		expect(observed.status).toBe("observed");
 		const pod = f.resources.get("Pod/sandbox-allocation-a") as V1Pod;
 		expect(pod.spec?.initContainers?.[0]?.image).toBe(image);
@@ -3366,7 +3369,7 @@ describe("production SessionSandbox resource receiver", () => {
 		expect(
 			(
 				await receive(
-					{ ...f.claim, previousObservation: observed },
+					{ ...claim, previousObservation: observed },
 					new AbortController().signal,
 				)
 			).status,
@@ -3376,7 +3379,7 @@ describe("production SessionSandbox resource receiver", () => {
 		init.args = ["0".repeat(64)];
 		await expect(
 			receive(
-				{ ...f.claim, previousObservation: observed },
+				{ ...claim, previousObservation: observed },
 				new AbortController().signal,
 			),
 		).rejects.toThrow();

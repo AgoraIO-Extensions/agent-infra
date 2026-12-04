@@ -148,7 +148,7 @@ async function main() {
 							...replicaSets.items,
 							...daemonSets.items,
 							...jobs.items,
-						].some(({ spec }) => referencesClaim(spec?.template.spec)) &&
+						].some(({ spec }) => referencesClaim(spec?.template?.spec)) &&
 						!cronJobs.items.some(({ spec }) =>
 							referencesClaim(spec?.jobTemplate.spec?.template.spec),
 						)
