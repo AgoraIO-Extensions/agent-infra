@@ -82,12 +82,25 @@ Agent 与 Channel 声明通过 `/api/v2/agents/{agentId}/file-limits`、`/api/v2
 
 ### 会话工作区检查点
 
-Pi 试点给 Platform API 文件数据面增加工作区检查点用途，沿用 S3 Adapter 边界接入阿里云 OSS。
+正式 Pi 试点给 Platform API 文件数据面增加工作区检查点用途，沿用 S3 Adapter 边界接入阿里云 OSS。
 由部署指定 bucket 和独占前缀，并在启用前核实 versioning、条件创建、按固定版本读取及 Adapter
 所需的版本列举和删除。差异与证据由 [OSS 后端验证](https://github.com/AgoraIO-Extensions/agent-infra/issues/4988)
 记录；不满足现有 Adapter 合同的部署不可启用。配置并验证非当前版本生命周期规则，保留所有
 当前和上一个检查点恢复链仍引用的版本。应用对账负责按引用清理过期链，生命周期规则清理
 不再需要的非当前版本，两者的效果都纳入试点存储费用验证。
+
+[#4992 的隔离 ACK 功能验证](https://github.com/AgoraIO-Extensions/agent-infra/issues/4992)
+可使用部署方指定的独占、启用版本控制的 MinIO 测试存储。启用前须实测通过上述 S3 Adapter 契约，
+沿用两条恢复链的保留保护和本节的最小凭据、可信存储 profile、恢复 init、精确 origin 及出站规则。
+使用实际部署的 Platform API、Store、Worker、RuntimeHost、恢复 init、模型调用和文件数据面，
+分别在轮中尚未确认本轮检查点时，以及轮末检查点已确认、终态尚未报告时删除真实 Pod。
+回执记录实际存储后端、部署源码提交与镜像摘要、原 Pod 和替换 Pod 的 UID、恢复文件摘要、
+确认与恢复序号、原轮次终态或证据缺失，以及未重投且无重复副作用的证据。
+ACK 回执只采信现场运行，内存 Adapter 或本机 fixture 不计入。
+
+该回执仅用于 #4992 的功能验收。正式 Pi 试点按 [#4981](https://github.com/AgoraIO-Extensions/agent-infra/issues/4981)
+使用 OSS，并按 #4988 完成后端契约、生命周期和清理验证。
+[#4993 的试点门槛](https://github.com/AgoraIO-Extensions/agent-infra/issues/4993)及存储费用继续按其原依赖和范围单独取证。
 
 配置文件数据面的精确 origin 和出站规则后才可启用试点。签名地址和对象存储凭据留在平台
 Adapter，RuntimeHost 与恢复 init 只能经 Platform API 传输。检查点操作使用会话专属
