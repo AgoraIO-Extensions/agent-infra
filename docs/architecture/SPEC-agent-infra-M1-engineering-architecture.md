@@ -684,6 +684,21 @@ Connection 的外部账号凭证、独立 Grant 与撤权仍由 Connection 管�
 [Connection PRD](../prd/PRD-connection-M1.md) 和 [Connection HLD §6](HLD-connection-M1.md#6-catalog-与授权)。
 供应方登记、模型授权和平台 Execution Grant 均不授予 Connection 调用权限。
 
+原外部服务管理验收的两个专用 Adapter 使用同一登记实例
+`aa4438-mock-20261127`，由各自的 HTTPS origin 和服务凭据区分。只声明
+`model-authorization`，实现 Worker 查询用的
+`GET /.well-known/agent-infra-adapter` 和 `POST /v1/model-authorizations`。
+两个接口均验证当前侧的服务凭据。授权查询接受严格的 v1 请求，只能返回该侧已批准的
+测试主体及授权引用。逐侧装配凭据、主体及授权版本，拒绝跨侧凭据、未获准的主体
+和不支持的协议。Worker 仍逐次核对 manifest 的实例与所需能力，并核对授权结果的
+实例和主体。接收记录只保留时间、侧别、查询类别、脱敏结论、随机收件标识和适用的
+测试授权版本。该接收端仅用于管理验收，实际模型调用沿受信目录及原 Execution
+的授权冻结。专用 Pod 只能放置在经实际数据面验证会执行 NetworkPolicy 的 ACK 算力上。
+[§10.1](#101-workload-形态) 所述 flannel ECS 节点不满足该条件。策略仅允许原 Ingress
+Controller 从固定 namespace 和 Pod selector 访问声明的接收端 TCP 端口，出站默认拒绝。
+仅在确有需要时按固定集群 DNS 目标和端口放行。放置、真实入口连通及拒绝证据按
+[专用接收端恢复](SPEC-ai-native-development-workflow.md#1032-外部服务管理验收接收端恢复)核对。
+
 ### 9.3 服务端授权上下文
 
 Web 和企微仍按可信用户、当前 Agent 可用范围及渠道权限校验；API 按[§9.2](#92-权限顺序)的范围与授权规则校验。每次 Turn 或补充指令实际投递前，平台重验当前主体和 Agent 使用权，再生成短期、不可篡改且版本化的 Runtime Execution Grant；Web/渠道排队消息出队时同样在首次 Runtime 准备前重验（[§12.5](#125-执行中消息的补充指令与排队)）。Grant 绑定签发方、RuntimeHost audience、签发/过期时间、唯一 `grantId`、Execution、Agent、提交主体及类型、渠道、Conversation/Turn、允许命令和附件操作；标准模板业务 Grant 还绑定该 Execution 已固化的 Relay Key 用途、引用与版本，但不含原值。执行范围受原受理授权边界约束，不能因后台 Worker 的服务权限而扩张；Platform API 凭证的后续失效按 9.2 处理，Relay Key 的执行期规则按 10.7 处理。
