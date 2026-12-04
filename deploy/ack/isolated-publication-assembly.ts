@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash, createPrivateKey, X509Certificate } from "node:crypto";
+import { request as httpsRequest } from "node:https";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
@@ -9,6 +10,8 @@ import { configurationMount } from "./configuration-source-preflight.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { assertTarget } from "./isolated-maintenance.ts";
+import { matchesManagedResource } from "./isolated-publication-drift.ts";
+import { renderedPolicy } from "./template-publication-deploy.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const namespace = "ack-community-m1-4405";
@@ -103,6 +106,57 @@ function configurationResource(resource: Resource) {
 		resource.immutable === true;
 }
 
+function deploymentOutsidePublication(resource: Resource) {
+	const copy = structuredClone(resource);
+	const pod = copy.spec.template.spec;
+	const deploymentName = copy.metadata.name;
+	const api = deploymentName === "agent-infra-api";
+	const worker = deploymentName === "agent-infra-worker";
+	const configVolume = api ? "api-configuration" : "worker-configuration";
+	const publicationNames = api
+		? ["publication-ca", "template-publication", "publication-server", "publication-proxy", "publication-tmp"]
+		: worker ? ["publication-ca", "template-publication"] : ["nginx-config", "publication-admin"];
+	if (api) {
+		const sidecar = pod.containers.find((entry: Resource) => entry.name === "publication-tls");
+		if (sidecar) {
+			requireAssembly(sidecar.image === imageMirror + "web@sha256:" + workloads[2][2] &&
+				isDeepStrictEqual(sidecar.ports, [{ name: "publication-tls", containerPort: 8443 }]), "MANIFEST_DRIFT");
+			pod.containers = pod.containers.filter((entry: Resource) => entry !== sidecar);
+		}
+		delete copy.metadata.annotations?.["agent-infra.agora.io/template-publication-config"];
+		if (copy.metadata.annotations && !Object.keys(copy.metadata.annotations).length) delete copy.metadata.annotations;
+	}
+	if (pod.volumes) {
+		pod.volumes = pod.volumes.filter((entry: Resource) => !publicationNames.includes(entry.name));
+		if (api || worker) {
+			const config = pod.volumes.find((entry: Resource) => entry.name === configVolume)?.secret;
+			if (config) {
+				requireAssembly(/^ack4519-(api|worker)-configuration-[a-z0-9-]+-[a-f0-9]{10}$/u.test(config.secretName), "MANIFEST_DRIFT");
+				delete config.secretName;
+				if (worker && config.items)
+					config.items = config.items.filter((item: Resource) =>
+						!isDeepStrictEqual(item, { key: "template-publication.mjs", path: "template-publication.mjs" }));
+			}
+		}
+	}
+	for (const container of pod.containers) {
+		const isTarget = container.name === (api ? "platform-api" : worker ? "platform-worker" : "web");
+		if (!isTarget) continue;
+		if ((api || worker) && container.env) {
+			container.env = container.env.filter((entry: Resource) =>
+				!isDeepStrictEqual(entry, { name: "PLATFORM_PUBLICATION_CA_FILE", value: "/var/run/agent-infra/publication-ca/ca.crt" }));
+			if (worker) {
+				const runtime = container.env.find((entry: Resource) => entry.name === "AGENT_INFRA_RUNTIME_IMAGE_DIGEST");
+				if (runtime) runtime.value = runtimeDigest;
+			}
+		}
+		if (container.volumeMounts) container.volumeMounts = container.volumeMounts.filter((entry: Resource) =>
+			!publicationNames.includes(entry.name) && !(worker && entry.name === configVolume &&
+				entry.subPath === "template-publication.mjs" && entry.mountPath === "/app/dist/template-publication.mjs" && entry.readOnly === true));
+	}
+	return copy;
+}
+
 export function validateAssemblyDelta(previous: string, desired: string) {
 	const index = (manifest: string) => {
 		const resources = lines(manifest);
@@ -119,7 +173,9 @@ export function validateAssemblyDelta(previous: string, desired: string) {
 		const workload = replacement && replacement.kind === "Deployment" &&
 			[undefined, namespace].includes(replacement.metadata.namespace) &&
 			workloads.slice(0, 3).some(([name]) => name === replacement.metadata.name);
-		requireAssembly(workload || configurationResource(resource), "MANIFEST_DRIFT");
+		requireAssembly(workload
+			? isDeepStrictEqual(deploymentOutsidePublication(resource), deploymentOutsidePublication(replacement))
+			: !replacement && configurationResource(resource), "MANIFEST_DRIFT");
 		changed.add(key);
 	}
 	for (const [key, resource] of after) {
@@ -155,12 +211,17 @@ export function assertPublicationSupply(material: Resource | undefined, installa
 	return binding;
 }
 
+function singleCa(ca: Resource) {
+	const pem = ca.data?.["ca.crt"];
+	requireAssembly(typeof pem === "string" &&
+		/^-----BEGIN CERTIFICATE-----\r?\n(?:[A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----$/u.test(pem.trim()), "TLS_INVALID");
+	return pem as string;
+}
+
 function assertCertificate(server: Resource, ca: Resource) {
 	try {
 		const cert = new X509Certificate(secretField(server, "tls.crt"));
-		const caPem: string = ca.data["ca.crt"];
-		requireAssembly(caPem.trim().match(/^-----BEGIN CERTIFICATE-----\r?\n(?:[A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----$/u), "TLS_INVALID");
-		const signer = new X509Certificate(caPem);
+		const signer = new X509Certificate(singleCa(ca));
 		const key = createPrivateKey(secretField(server, "tls.key"));
 		const valid = (item: X509Certificate) => Date.parse(item.validFrom) < Date.now() && Date.parse(item.validTo) > Date.now();
 		requireAssembly(server.type === "kubernetes.io/tls" && !cert.ca && signer.ca &&
@@ -170,15 +231,6 @@ function assertCertificate(server: Resource, ca: Resource) {
 	} catch {
 		throw new AssemblyError("ACK_4405_PUBLICATION_TLS_INVALID");
 	}
-}
-
-function includesExpected(actual: unknown, expected: unknown): boolean {
-	if (Array.isArray(expected)) return Array.isArray(actual) && actual.length === expected.length &&
-		expected.every((value, index) => includesExpected(actual[index], value));
-	if (expected !== null && typeof expected === "object")
-		return actual !== null && typeof actual === "object" && Object.entries(expected).every(([key, value]) =>
-			includesExpected((actual as Resource)[key], value));
-	return isDeepStrictEqual(actual, expected);
 }
 
 function byName(resources: Resource[], kind: string, name: string) {
@@ -207,6 +259,26 @@ function assertWorkloadImages(resources: Resource[], corrected: boolean) {
 	}
 }
 
+export function verifyBaselineResources(manifest: string, read: (names: string[]) => Resource[]) {
+	const declared = lines(manifest);
+	requireAssembly(declared.length > 0, "MANIFEST_INVALID");
+	const worker = workloadContainer(byName(declared, "Deployment", "agent-infra-worker"), "platform-worker");
+	worker.env.find((entry: Resource) => entry.name === "AGENT_INFRA_RUNTIME_IMAGE_DIGEST").value = runtimeDigest;
+	const observed = read(declared.map((resource) => resource.kind + "/" + resource.metadata.name));
+	requireAssembly(observed.length === declared.length, "BASELINE_OBJECT_MISSING");
+	return declared.map((resource) => {
+		const matches = observed.filter((item) => item.kind === resource.kind && item.metadata?.name === resource.metadata.name);
+		requireAssembly(matches.length === 1 && matchesManagedResource(matches[0]!, resource), "BASELINE_OBJECT_DRIFT");
+		return matches[0]!;
+	});
+}
+
+export function applyApprovedPlan(approved: string, plan: string, original: string, reread: () => string, upgrade: () => void) {
+	requireAssembly(approved === plan, "PLAN_NOT_APPROVED");
+	requireAssembly(original === reread(), "PLAN_DRIFT");
+	upgrade();
+}
+
 function execute(binary: string, args: string[], input?: string, timeout = 50_000) {
 	const result = spawnSync(binary, args, {
 		input, encoding: "utf8", timeout, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
@@ -219,12 +291,109 @@ function output(result: ReturnType<typeof execute>, code: string) {
 	return result.stdout;
 }
 
+function namedReader(kube: (args: string[]) => ReturnType<typeof execute>) {
+	return (kind: string, name: string, namespaced = true, missingCode?: string) => {
+		const result = kube(["get", kind, name, "-o", "json"]);
+		if (missingCode && result.status === 1 && result.stderr.startsWith("Error from server (NotFound):"))
+			throw new AssemblyError("ACK_4405_PUBLICATION_" + missingCode);
+		const object: Resource = JSON.parse(output(result, "READ_UNAVAILABLE"));
+		requireAssembly(object.metadata?.name === name && (!namespaced || object.metadata.namespace === namespace) &&
+			object.metadata.uid && object.metadata.resourceVersion && !object.metadata.deletionTimestamp, "TARGET_DRIFT");
+		return object;
+	};
+}
+
+function readAuthority(get: ReturnType<typeof namedReader>) {
+	const settingsSecret = get("secret", assemblySecret, true, "SUPPLY_MISSING");
+	const settings = JSON.parse(secretField(settingsSecret, "assembly.json").toString("utf8"));
+	requireAssembly(settings.schemaVersion === 1 && settings.release === release && settings.appSource === appSource &&
+		settings.baselineRevision === revision && settings.releaseSha256 === originalReleaseHash, "BASELINE_INPUT");
+	const cluster = get("namespace", "kube-system", false);
+	const installed = get("namespace", namespace, false);
+	try {
+		assertTarget(settings.target, appSource, cluster, installed);
+	} catch {
+		throw new AssemblyError("ACK_4405_PUBLICATION_TARGET_MISMATCH");
+	}
+	const authority = get("secret", authoritySecret, true, "SUPPLY_MISSING");
+	const ca = get("configmap", caMap, true, "TLS_MISSING");
+	const bytes = secretField(authority, authorityKey);
+	const binding = assertPublicationSupply(JSON.parse(bytes.toString("utf8")), settings.target.installationId);
+	return { settings, binding, bytes, ca, objects: [settingsSecret, authority, ca] };
+}
+
+export function statusOverPortForward(publicationId: string, ca: string, port: number, request: Request): Promise<Response> {
+	const path = "/internal/ops/standard-template-releases/" + publicationId + "/status-automatic";
+	requireAssembly(publicationIdPattern.test(publicationId) && request.url === controlOrigin + path &&
+		request.method === "GET" && typeof ca === "string" && ca.length > 0, "STATUS_ROUTE_MISMATCH");
+	return new Promise((resolve, reject) => {
+		const signature = request.headers.get("x-platform-template-publication");
+		requireAssembly(signature, "STATUS_FORBIDDEN");
+		const call = httpsRequest({
+			hostname: "127.0.0.1", port, servername: controlHost, ca, path,
+			method: "GET", signal: request.signal, agent: false,
+			headers: { Host: controlHost, "x-platform-template-publication": signature },
+		}, (incoming) => {
+			const chunks: Buffer[] = [];
+			let size = 0;
+			incoming.on("data", (chunk: Buffer) => {
+				size += chunk.length;
+				if (size > 1_048_576) {
+					call.destroy(new AssemblyError("ACK_4405_PUBLICATION_STATUS_UNKNOWN"));
+					return;
+				}
+				chunks.push(chunk);
+			});
+			incoming.on("error", reject);
+			incoming.on("end", () => {
+				const code = incoming.statusCode ?? 502;
+				resolve(new Response(code === 200 ? Buffer.concat(chunks) : null, { status: code < 200 ? 502 : code }));
+			});
+		});
+		call.on("error", reject);
+		call.end();
+	});
+}
+
+async function localStatus(kubeconfig: string) {
+	requireAssembly(isAbsolute(kubeconfig) && process.argv.length === 4, "COMMAND_INVALID");
+	const get = namedReader((args) => execute("kubectl", [
+		"--kubeconfig", kubeconfig, "-n", namespace, "--request-timeout=30s", ...args,
+	]));
+	const supply = readAuthority(get);
+	const [{ createApiPublicationConfiguration }, { createTemplatePublicationServiceTransportV1 }, { TemplatePublicationStatusV1Schema }] =
+		await Promise.all([
+			import("./chart/files/template-publication.mjs"),
+			import("@agent-infra/platform-core"),
+			import("@agent-infra/contracts/pilot"),
+		]);
+	const config = createApiPublicationConfiguration(undefined, async () => supply.bytes);
+	const id = supply.binding.publicationId;
+	const ca = singleCa(supply.ca);
+	const material = await config.serviceAuthentication.currentKey(id).catch(() => {
+		throw new AssemblyError("ACK_4405_PUBLICATION_SUPPLY_INVALID");
+	});
+	const transport = createTemplatePublicationServiceTransportV1({
+		currentKey: async () => material,
+		fetch: (request: Request) => statusOverPortForward(id, ca, 18453, request),
+	});
+	const response = await transport.request(new Request(
+		controlOrigin + "/internal/ops/standard-template-releases/" + id + "/status-automatic",
+		{ method: "GET", redirect: "error", signal: AbortSignal.timeout(30_000) },
+	)).catch(() => { throw new AssemblyError("ACK_4405_PUBLICATION_STATUS_UNKNOWN"); });
+	requireAssembly(response.status === 200,
+		response.status === 403 ? "STATUS_FORBIDDEN" : response.status === 404 ? "STATUS_NOT_FOUND" : "STATUS_UNKNOWN");
+	const status = TemplatePublicationStatusV1Schema.safeParse(await response.json().catch(() => null));
+	requireAssembly(status.success && status.data.publicationId === id, "STATUS_UNKNOWN");
+	console.log(JSON.stringify({ publicationId: id, status: status.data.status, counts: status.data.counts }));
+}
+
 async function run(env: NodeJS.ProcessEnv) {
 	assertAssemblySource(env);
 	const operation = env.ACK_4405_PUBLICATION_COMMAND;
 	const approved = env.ACK_4405_PUBLICATION_PLAN ?? "";
 	requireAssembly((operation === "apply" ? digestPattern.test(approved) :
-		["plan", "status"].includes(operation ?? "") && approved === "") &&
+		operation === "plan" && approved === "") &&
 		/^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE ?? "") && env.RUNNER_TEMP, "COMMAND_INVALID");
 	const directory = mkdtempSync(join(env.RUNNER_TEMP, "ack-4405-publication-"));
 	try {
@@ -233,62 +402,19 @@ async function run(env: NodeJS.ProcessEnv) {
 			fileURLToPath(new URL("github-oidc-credential.ts", import.meta.url)), clusterCa), { mode: 0o600 });
 		const scope = ["--kubeconfig", kubeconfig, "-n", namespace];
 		const kube = (args: string[]) => execute("kubectl", [...scope, "--request-timeout=30s", ...args]);
-		const get = (kind: string, name: string, namespaced = true, missingCode?: string) => {
-			const result = kube(["get", kind, name, "-o", "json"]);
-			if (missingCode && result.status === 1 && result.stderr.startsWith("Error from server (NotFound):"))
-				throw new AssemblyError("ACK_4405_PUBLICATION_" + missingCode);
-			const object: Resource = JSON.parse(output(result, "READ_UNAVAILABLE"));
-			requireAssembly(object.metadata?.name === name && (!namespaced || object.metadata.namespace === namespace) &&
-				object.metadata.uid && object.metadata.resourceVersion && !object.metadata.deletionTimestamp, "TARGET_DRIFT");
-			return object;
-		};
+		const get = namedReader(kube);
 		const readSupply = () => {
-			const settingsSecret = get("secret", assemblySecret, true, "SUPPLY_MISSING");
-			const settings = JSON.parse(secretField(settingsSecret, "assembly.json").toString("utf8"));
-			requireAssembly(settings.schemaVersion === 1 && settings.release === release && settings.appSource === appSource &&
-				settings.baselineRevision === revision && settings.releaseSha256 === originalReleaseHash, "BASELINE_INPUT");
-			const cluster = get("namespace", "kube-system", false);
-			const installed = get("namespace", namespace, false);
-			try {
-				assertTarget(settings.target, appSource, cluster, installed);
-			} catch {
-				throw new AssemblyError("ACK_4405_PUBLICATION_TARGET_MISMATCH");
-			}
-			const authority = get("secret", authoritySecret, true, "SUPPLY_MISSING");
+			const authority = readAuthority(get);
 			const tls = get("secret", tlsSecret, true, "TLS_MISSING");
-			const ca = get("configmap", caMap, true, "TLS_MISSING");
-			const bytes = secretField(authority, authorityKey);
-			const binding = assertPublicationSupply(JSON.parse(bytes.toString("utf8")), settings.target.installationId);
-			assertCertificate(tls, ca);
-			return { settings, binding, bytes, ca: ca.data["ca.crt"] as string, objects: [settingsSecret, authority, tls, ca] };
+			assertCertificate(tls, authority.ca);
+			return { ...authority, objects: [...authority.objects, tls] };
 		};
 		const supply = readSupply();
-		const [{ createApiPublicationConfiguration, publicationFetchWithCa }, { createTemplatePublicationServiceTransportV1 }, { TemplatePublicationStatusV1Schema }] =
-			await Promise.all([
-				import("./chart/files/template-publication.mjs"),
-				import("@agent-infra/platform-core"),
-				import("@agent-infra/contracts/pilot"),
-			]);
+		const { createApiPublicationConfiguration } = await import("./chart/files/template-publication.mjs");
 		const config = createApiPublicationConfiguration(undefined, async () => supply.bytes);
 		await config.serviceAuthentication.currentKey(supply.binding.publicationId).catch(() => {
 			throw new AssemblyError("ACK_4405_PUBLICATION_SUPPLY_INVALID");
 		});
-		if (operation === "status") {
-			const send = await publicationFetchWithCa(controlOrigin, supply.ca);
-			const transport = createTemplatePublicationServiceTransportV1({
-				currentKey: () => config.serviceAuthentication.currentKey(supply.binding.publicationId), fetch: send,
-			});
-			const response = await transport.request(new Request(
-				controlOrigin + "/internal/ops/standard-template-releases/" + supply.binding.publicationId + "/status-automatic",
-				{ method: "GET", redirect: "error", signal: AbortSignal.timeout(30_000) },
-			)).catch(() => { throw new AssemblyError("ACK_4405_PUBLICATION_STATUS_UNKNOWN"); });
-			requireAssembly(response.status === 200,
-				response.status === 403 ? "STATUS_FORBIDDEN" : response.status === 404 ? "STATUS_NOT_FOUND" : "STATUS_UNKNOWN");
-			const status = TemplatePublicationStatusV1Schema.parse(await response.json());
-			requireAssembly(status.publicationId === supply.binding.publicationId, "STATUS_UNKNOWN");
-			console.log(JSON.stringify({ publicationId: status.publicationId, status: status.status, counts: status.counts }));
-			return;
-		}
 
 		const readBaseline = () => {
 			const source = get("secret", historyName(revision));
@@ -303,38 +429,28 @@ async function run(env: NodeJS.ProcessEnv) {
 			const successor = kube(["get", "secret", next, "-o", "name"]);
 			requireAssembly(successor.status === 1 &&
 				successor.stderr.trim() === `Error from server (NotFound): secrets "${next}" not found`, "SUCCESSOR_NOT_CONFIRMED_ABSENT");
-			const expected = lines(record.manifest);
-			assertWorkloadImages(expected, false);
-			const worker = workloadContainer(byName(expected, "Deployment", "agent-infra-worker"), "platform-worker");
-			worker.env.find((variable: Resource) => variable.name === "AGENT_INFRA_RUNTIME_IMAGE_DIGEST").value = runtimeDigest;
-			const live = workloads.map(([name]) => get("deployment", name));
-			assertWorkloadImages(live, true);
-			for (const current of live) {
-				const declared = byName(expected, "Deployment", current.metadata.name);
-				requireAssembly(current.metadata.annotations?.["meta.helm.sh/release-name"] === release &&
-					current.metadata.annotations?.["meta.helm.sh/release-namespace"] === namespace &&
-					includesExpected(current.spec, declared.spec), "WORKLOAD_DRIFT");
-			}
-			const configurations = expected.filter(configurationResource).map((declared) => {
-				const current = get("secret", declared.metadata.name);
-				requireAssembly(current.immutable === true && isDeepStrictEqual(current.data, declared.data), "CONFIGURATION_DRIFT");
-				return current;
+			assertWorkloadImages(lines(record.manifest), false);
+			const installed = verifyBaselineResources(record.manifest, (names) => {
+				const batch = JSON.parse(output(kube(["get", ...names, "-o", "json"]), "BASELINE_OBJECT_UNAVAILABLE"));
+				return batch.items;
 			});
-			requireAssembly(configurations.length === 2, "CONFIGURATION_DRIFT");
+			assertWorkloadImages(installed, true);
 			const pvcName = supply.settings.pvc?.name;
 			requireAssembly(typeof pvcName === "string" && /^[a-z0-9][-a-z0-9.]{0,252}$/u.test(pvcName), "PVC_DRIFT");
 			const pvc = get("pvc", pvcName);
 			requireAssembly(pvc.metadata.uid === supply.settings.pvc?.uid && pvc.status?.phase === "Bound", "PVC_DRIFT");
-			return { record, pvc, objects: [source, ...live, ...configurations, pvc] };
+			return { record, pvc, objects: [source, ...installed, pvc] };
 		};
 
 		const baseline = readBaseline();
-		const values = JSON.stringify(assemblyValues(baseline.record.config, supply.binding.publicationId));
+		const desired = assemblyValues(baseline.record.config, supply.binding.publicationId);
+		const values = JSON.stringify(desired);
 		const chart = fileURLToPath(new URL("chart", import.meta.url));
 		const upgrade = ["upgrade", release, chart, ...scope, "--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json"];
 		const prepared = JSON.parse(output(execute("helm", [...upgrade, "--dry-run=server"], values), "PLAN_REJECTED"));
 		requireAssembly(prepared.name === release && prepared.namespace === namespace && prepared.version === revision + 1, "BASELINE_RELEASE");
 		const changes = validateAssemblyDelta(baseline.record.manifest, prepared.manifest);
+		requireAssembly(isDeepStrictEqual(renderedPolicy(prepared.manifest), desired.automaticTemplatePublication), "MANIFEST_POLICY_DRIFT");
 		assertWorkloadImages(lines(prepared.manifest), true);
 		const stamps = (objects: Resource[]) => objects.map(({ metadata }) => [metadata.name, metadata.uid, metadata.resourceVersion]);
 		const before = JSON.stringify([env.GITHUB_SHA, hash(values), renderedHash(prepared.manifest), stamps(supply.objects), stamps(baseline.objects)]);
@@ -345,18 +461,18 @@ async function run(env: NodeJS.ProcessEnv) {
 			console.log(JSON.stringify({ ...summary, status: "planned" }));
 			return;
 		}
-		requireAssembly(approved === plan, "PLAN_NOT_APPROVED");
-		requireAssembly(isDeepStrictEqual(stamps(readSupply().objects), stamps(supply.objects)) &&
-			isDeepStrictEqual(stamps(readBaseline().objects), stamps(baseline.objects)), "PLAN_DRIFT");
-
-		// No retry or automatic rollback after an uncertain Helm response.
-		output(execute("helm", [
-			...upgrade,
-			"--post-renderer", process.execPath,
-			"--post-renderer-args", fileURLToPath(import.meta.url),
-			"--post-renderer-args", "assert-rendered",
-			"--post-renderer-args", renderedHash(prepared.manifest),
-		], values, 130_000), "APPLY_UNKNOWN");
+		const snapshot = (material: typeof supply, source: typeof baseline) =>
+			JSON.stringify([stamps(material.objects), stamps(source.objects)]);
+		applyApprovedPlan(approved, plan, snapshot(supply, baseline), () => snapshot(readSupply(), readBaseline()), () => {
+			// No retry or automatic rollback after an uncertain Helm response.
+			output(execute("helm", [
+				...upgrade,
+				"--post-renderer", process.execPath,
+				"--post-renderer-args", fileURLToPath(import.meta.url),
+				"--post-renderer-args", "assert-rendered",
+				"--post-renderer-args", renderedHash(prepared.manifest),
+			], values, 130_000), "APPLY_UNKNOWN");
+		});
 		const history = get("secret", historyName(revision + 1));
 		const current = decodeHelmRelease(history.data.release);
 		requireAssembly(history.metadata.labels?.status === "deployed" &&
@@ -368,7 +484,7 @@ async function run(env: NodeJS.ProcessEnv) {
 			output(execute("kubectl", [...scope, "rollout", "status", "deployment/" + name, "--timeout=4m"],
 				undefined, 250_000), "ROLLOUT_UNCONFIRMED");
 			const live = get("deployment", name);
-			requireAssembly(includesExpected(live.spec, byName(installed, "Deployment", name).spec), "ROLLOUT_UNCONFIRMED");
+			requireAssembly(matchesManagedResource(live, byName(installed, "Deployment", name)), "ROLLOUT_UNCONFIRMED");
 			if (name === "agent-infra-api" || name === "agent-infra-worker") {
 				const component = name === "agent-infra-worker" ? "worker" : "api";
 				const mount = configurationMount(live.spec.template.spec, component);
@@ -398,6 +514,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 			const candidate = readFileSync(0, "utf8");
 			requireAssembly(renderedHash(candidate) === process.argv[3], "MANIFEST_DRIFT");
 			process.stdout.write(candidate);
+		} else if (process.argv[2] === "status") {
+			await localStatus(process.argv[3] ?? "");
 		} else {
 			await run(process.env);
 		}

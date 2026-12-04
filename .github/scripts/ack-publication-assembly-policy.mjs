@@ -9,10 +9,10 @@ export function validAssemblyWorkflow(workflow, deploySetupSteps) {
 		"run-name": "ack-4405-publication | ${{ inputs.command }}",
 		on: { workflow_dispatch: { inputs: {
 			command: {
-				description: "Plan assembly, apply the approved plan, or read one bound publication",
+				description: "Plan assembly or apply the approved plan",
 				required: true,
 				type: "choice",
-				options: ["plan", "apply", "status"],
+				options: ["plan", "apply"],
 				default: "plan",
 			},
 			plan_sha256: {

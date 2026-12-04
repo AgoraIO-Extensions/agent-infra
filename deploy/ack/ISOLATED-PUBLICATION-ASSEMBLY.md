@@ -42,7 +42,7 @@ deployed 的 r29 开始，在同一 release 写入 r30。应用镜像沿正式
 持续核对无 r30 后继直到获准 apply。原维护身份继续执行自己的入口。
 
 为该 Environment 的专用 ACK 主体限定权限。集群范围只读取 `kube-system`、
-原 namespace、API discovery 和原试验已在 Helm 中的两个 admission 对象。
+原 namespace、API discovery 和原试验已在 Helm 中的 admission policy 及其 binding。
 原 namespace 范围授权具名读取基线、私有供给、TLS、原 C1 PVC 和原 release 清单对象。
 Helm Secret driver 在原 namespace 需要查询本 release 历史并创建后继。Kubernetes
 RBAC 的 list 和 create 权限无法按标签或对象名限制，发布窗口应在原 namespace 使用
@@ -58,7 +58,7 @@ gh workflow run assemble-ack-4405-publication.yml --ref main -f command=apply \
 ```
 
 计划回执公开字段包含原发布、已采用 Codex、RuntimeHost digest、批准候选的 publication ID、
-变化的对象名及计划指纹。计划固定 executor commit、渲染结果、原配置和私有供给对象的资源版本。
+变化的对象名及计划指纹。计划固定 executor commit、渲染结果、原清单内全部现场对象和私有供给的资源版本。校验只折叠明确的 Kubernetes 默认与控制器元数据。
 发布者核准后使用同一源指纹执行 apply。漂移在写入前拒绝。写后核对 r30、API/Worker/Web
 就绪、原活动 Codex、空 publicationIds、原 C1 停止及原 PVC UID。计划和部署回执不签现场
 prepared、资格或采用。写入响应无法确认时，先按原 r30 和原 Deployment UID 检查实际结果，
@@ -109,11 +109,20 @@ if (result.status === 202) {
 
 撤销使用同一 ID、请求体和管理员身份，操作名为 `revoke-automatic`。仅两个具名 POST
 配置到管理员代理，精确路径、同源 Origin 和请求大小都受限。API 以实际会话授权并持久化
-原记录。发布服务身份通过专用 TLS、现有 HMAC 协议及同一个 publication ID 查询：
+原记录。发布者用现有原安装 kubeconfig，在两个本机终端先接通具名 Service 的回环转发，再从已合入代码
+查询同一个 publication ID：
 
 ```bash
-gh workflow run assemble-ack-4405-publication.yml --ref main -f command=status
+kubectl --kubeconfig "$ACK_4405_ADMIN_KUBECONFIG" -n ack-community-m1-4405 \
+  port-forward --address 127.0.0.1 service/agent-infra-template-publication 18453:443
 ```
+
+```bash
+node deploy/ack/isolated-publication-assembly.ts status "$ACK_4405_ADMIN_KUBECONFIG"
+```
+
+本地查询使用 Node 24、冻结依赖和仓库已构建的包。查询将已签名的 GET 发往本机回环转发，使用私有 CA 验证原控制 Service DNS 与 TLS。
+发布者权限只需原安装的具名资源读取及该 Service 的端口转发。查询完成后关闭本机转发。
 
 状态仅在合法响应和原 ID 匹配时确认。缺供给、权限拒绝、通道 NotFound 或传输待核实
 分别记录。prepare 响应丢失时，先走发布者 status 回读原 ID。确认撤销用真实管理员的

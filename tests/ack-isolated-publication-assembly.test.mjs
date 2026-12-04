@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+	applyApprovedPlan,
 	assemblyValues,
 	assertAssemblySource,
 	assertPublicationSupply,
 	validateAssemblyDelta,
+	verifyBaselineResources,
 } from "../deploy/ack/isolated-publication-assembly.ts";
 
 const release = "ack4519-d215";
@@ -152,4 +154,167 @@ test("private supply admits exactly one unexpired Codex binding for this install
 		() => assertPublicationSupply(expired, binding.deploymentRef),
 		/SUPPLY_EXPIRED/,
 	);
+});
+
+test("a proposed rollout cannot pause the original Worker or change its replicas or identity", () => {
+	const before = {
+		apiVersion: "apps/v1",
+		kind: "Deployment",
+		metadata: { name: "agent-infra-worker" },
+		spec: {
+			replicas: 1,
+			template: {
+				spec: {
+					serviceAccountName: "agent-infra-worker",
+					containers: [{ name: "platform-worker", image: "original" }],
+				},
+			},
+		},
+	};
+	for (const mutate of [
+		(resource) => {
+			resource.spec.paused = true;
+		},
+		(resource) => {
+			resource.spec.replicas = 2;
+		},
+		(resource) => {
+			resource.spec.template.spec.serviceAccountName = "other";
+		},
+	]) {
+		const after = structuredClone(before);
+		mutate(after);
+		assert.throws(
+			() =>
+				validateAssemblyDelta(JSON.stringify(before), JSON.stringify(after)),
+			/MANIFEST_DRIFT/,
+		);
+	}
+});
+
+const runtimeDigest =
+	"sha256:b9a23f5d9fc8c386f399da598f55183e867d4a4df39a68f3bc747674063a6183";
+const namespace = "ack-community-m1-4405";
+const fixtureManifest = [
+	{
+		apiVersion: "apps/v1",
+		kind: "Deployment",
+		metadata: { name: "agent-infra-worker" },
+		spec: {
+			replicas: 1,
+			template: {
+				spec: {
+					containers: [
+						{
+							name: "platform-worker",
+							image: "fixture",
+							env: [
+								{
+									name: "AGENT_INFRA_RUNTIME_IMAGE_DIGEST",
+									value: "r29-original",
+								},
+							],
+						},
+					],
+				},
+			},
+		},
+	},
+	{
+		apiVersion: "v1",
+		kind: "Service",
+		metadata: { name: "agent-infra-web" },
+		spec: {
+			ports: [{ name: "http", port: 8080, targetPort: "http" }],
+			selector: { app: "web" },
+		},
+	},
+];
+const manifest = fixtureManifest
+	.map((doc) => JSON.stringify(doc))
+	.join("\n---\n");
+function installedFixture() {
+	const objects = structuredClone(fixtureManifest);
+	for (const [index, object] of objects.entries()) {
+		Object.assign(object.metadata, {
+			namespace,
+			uid: "fixture-" + index,
+			resourceVersion: "3",
+			annotations: {
+				"meta.helm.sh/release-name": release,
+				"meta.helm.sh/release-namespace": namespace,
+			},
+		});
+	}
+	objects[0].spec.template.spec.containers[0].env[0].value = runtimeDigest;
+	objects[0].spec.strategy = {
+		type: "RollingUpdate",
+		rollingUpdate: { maxSurge: "25%", maxUnavailable: "25%" },
+	};
+	Object.assign(objects[1].spec, {
+		clusterIP: "10.0.1.4",
+		clusterIPs: ["10.0.1.4"],
+		type: "ClusterIP",
+		ipFamilies: ["IPv4"],
+		ipFamilyPolicy: "SingleStack",
+		sessionAffinity: "None",
+		internalTrafficPolicy: "Cluster",
+	});
+	objects[1].spec.ports[0].protocol = "TCP";
+	return objects;
+}
+
+test("the assembly apply gate stops before Helm if a live baseline object goes missing, pauses or drifts", () => {
+	const snapshot = (objects) =>
+		JSON.stringify(
+			verifyBaselineResources(manifest, (names) => {
+				assert.deepEqual(names, [
+					"Deployment/agent-infra-worker",
+					"Service/agent-infra-web",
+				]);
+				return objects;
+			}).map(({ metadata }) => [metadata.uid, metadata.resourceVersion]),
+		);
+	const before = snapshot(installedFixture());
+	let upgrades = 0;
+	const write = () => {
+		upgrades++;
+	};
+	for (const mutate of [
+		(objects) => {
+			objects[0].spec.paused = true;
+		},
+		(objects) => {
+			objects[0].spec.template.spec.hostNetwork = true;
+		},
+		(objects) => {
+			objects.pop();
+		},
+		(objects) => {
+			objects[1].metadata.deletionTimestamp = "2026-12-04T00:00:00Z";
+		},
+		(objects) => {
+			objects[1].spec.selector.app = "other";
+		},
+		(objects) => {
+			objects[1].metadata.resourceVersion = "4";
+		},
+	]) {
+		const live = installedFixture();
+		mutate(live);
+		assert.throws(
+			() =>
+				applyApprovedPlan("plan", "plan", before, () => snapshot(live), write),
+			/BASELINE_OBJECT_(MISSING|DRIFT)|PLAN_DRIFT/,
+		);
+	}
+	assert.equal(upgrades, 0);
+	applyApprovedPlan(
+		"plan",
+		"plan",
+		before,
+		() => snapshot(installedFixture()),
+		write,
+	);
+	assert.equal(upgrades, 1);
 });
