@@ -85,6 +85,7 @@ export {
 export * from "./connection-consumer-disable.js";
 export * from "./connection-consumer-registration.js";
 export {
+	type ConnectionHistoricalRevocationDeploymentV1,
 	type ConnectionHistoricalRevocationReceiptV1,
 	type ConnectionHistoricalRevocationSourceV1,
 	parseConnectionHistoricalRevocationReceiptV1,

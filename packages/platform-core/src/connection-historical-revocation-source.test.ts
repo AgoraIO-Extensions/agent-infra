@@ -25,9 +25,20 @@ const target: ConnectionHistoricalRevocationTargetV1 = {
 	clientId: null,
 	instanceId: null,
 };
-const sourceReference = "receipt-784";
+const sourceReference = "chr-aabbccdd-eeff-4444-8999-abcdef012345";
+const scope = {
+	publisherId: "publisher",
+	sourceEnvironment: "source-test",
+	audience: "platform-test",
+};
 const receipt = {
-	sourceContract: "test-lifecycle-v1",
+	schemaVersion: 1,
+	sourceContract: "connection-historical-revocation-v1",
+	...scope,
+	kid: "key-a",
+	approvalRevision: "approval-r1",
+	keyThumbprint: "ab".repeat(32),
+	jwsDigest: "ba".repeat(32),
 	sourceReference,
 	observedAt: "2026-01-02T03:04:05.000Z",
 	connectionAgentId: target.connectionAgentId,
@@ -46,7 +57,7 @@ describe("historical Connection revocation evidence", () => {
 		const source = vi.fn().mockResolvedValue(receipt);
 		await expect(
 			resolveConnectionHistoricalRevocationReceiptV1({
-				source,
+				deployment: { scope, read: source },
 				sourceReference,
 				target,
 			}),
@@ -111,7 +122,7 @@ describe("historical Connection revocation evidence", () => {
 			resolveConnectionHistoricalRevocationReceiptV1({
 				sourceReference: "https://example.invalid/r",
 				target,
-				source,
+				deployment: { scope, read: source },
 			}),
 		).resolves.toBeNull();
 		expect(source).not.toHaveBeenCalled();
@@ -119,7 +130,7 @@ describe("historical Connection revocation evidence", () => {
 			resolveConnectionHistoricalRevocationReceiptV1({
 				sourceReference,
 				target,
-				source,
+				deployment: { scope, read: source },
 			}),
 		).resolves.toBeNull();
 		expect(source).toHaveBeenCalledOnce();

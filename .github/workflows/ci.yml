@@ -447,8 +447,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          # The compatibility check reads a few merge-base files with git show; Git fetches
-          # those contents on demand instead of every file of the history.
+          # Materialize just the merge-base contract artifacts before the tests.
           filter: blob:none
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -468,6 +467,8 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
+      - name: Prepare merge-base contract artifacts
+        run: node packages/contracts/src/compatibility.mjs --prepare-merge-base
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Run backend contract tests
@@ -933,9 +934,15 @@ jobs:
               history_base=/internal/platform/v1/connection-manual-installations
               probe_pin GET "$history_base/fixture-installation"
               probe_pin POST "$history_base/fixture-installation/revocation-receipt" --post-data '{}'
+              probe_pin GET "$history_base/fixture-installation/revocation-selector"
+              distrust_base=/internal/platform/v1/connection-historical-revocation
+              probe_pin POST "$distrust_base/distrust" --post-data '{}'
               for path in "$pin_base/fixture-pin/release/extra" "$history_base" \
                 "$history_base/fixture-installation/unknown" \
                 "$history_base/fixture-installation/revocation-receipt/extra" \
+                "$history_base/fixture-installation/revocation-selector/extra" \
+                "$history_base/fixture-installation/revocation-selectors" \
+                "$distrust_base" "$distrust_base/distrust/extra" \
                 /internal/platform/v1/fixture-other; do
                 wget -q -O /tmp/internal "http://127.0.0.1:8080$path"
                 cmp /tmp/internal /usr/share/nginx/html/index.html

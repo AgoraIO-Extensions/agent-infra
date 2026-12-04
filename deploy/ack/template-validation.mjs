@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-import { renderedCodexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
 import { paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -348,7 +347,7 @@ if (process.argv[1] && import.meta.url === new URL(process.argv[1], "file:").hre
 		if (!file) fail("EXPECTATIONS_REQUIRED");
 		const rendered = process.env.ACK_RENDERED_MANIFEST_FILE;
 		const namespace = process.env.ACK_NAMESPACE;
-		const placement = rendered && renderedCodexAcsPlacementV1(await readFile(rendered, "utf8"), namespace);
+		const placement = rendered && (await import("./networkpolicy-enforcement.mjs")).renderedCodexAcsPlacementV1(await readFile(rendered, "utf8"), namespace);
 		if (scope === "--single-agent") {
 			if (extra.length !== 2) fail("INVALID_SCOPE");
 			const target = await privateJson(extra[1], "TARGET");

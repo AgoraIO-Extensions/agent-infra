@@ -1,4 +1,8 @@
 import { z } from "zod";
+import {
+	ConnectionHistoricalRevocationDistrustV1Schema,
+	ConnectionHistoricalRevocationSelectorV1Schema,
+} from "../connection-historical-revocation.ts";
 import { IdempotencyKeyV1Schema, OpaqueIdV1Schema } from "../index.ts";
 import { PilotProtocolErrorV1Schema } from "../pilot/errors.ts";
 import {
@@ -50,6 +54,36 @@ export const ConnectionManualInstallationReadResponseV1Schema = z.strictObject({
 	}),
 });
 
+export const ConnectionManualInstallationAuthorizationPathV1Schema =
+	z.strictObject({
+		authorizationId: OpaqueIdV1Schema,
+	});
+export const ConnectionHistoricalRevocationSelectorResponseV1Schema =
+	z.strictObject({
+		schemaVersion: z.literal(1),
+		selector: ConnectionHistoricalRevocationSelectorV1Schema,
+	});
+export const ConnectionHistoricalRevocationDistrustResponseV1Schema =
+	z.strictObject({
+		schemaVersion: z.literal(1),
+		distrustId: OpaqueIdV1Schema,
+	});
+
+const administratorErrors = {
+	400: { description: "Invalid request" },
+	401: {
+		description:
+			"Current Platform browser session required; bearer authentication rejected",
+	},
+	403: { description: "Current configured system administrator required" },
+	503: {
+		description: "Current authority or approved historical source unavailable",
+	},
+};
+const noStore = {
+	"Cache-Control": { schema: { type: "string" as const, const: "no-store" } },
+};
+
 export const connectionInstallationAdministrationOpenApiPathsV1 = {
 	"/internal/platform/v1/connection-manual-installations/{authorizationId}": {
 		get: {
@@ -81,6 +115,66 @@ export const connectionInstallationAdministrationOpenApiPathsV1 = {
 				},
 				404: { description: "Installation unavailable" },
 				503: { description: "Current authority unavailable" },
+			},
+		},
+	},
+	"/internal/platform/v1/connection-manual-installations/{authorizationId}/revocation-selector":
+		{
+			get: {
+				operationId: "readConnectionHistoricalRevocationSelectorV1",
+				summary:
+					"Read the original registration selector as a current system administrator",
+				security: [{ PlatformSession: [] }],
+				requestParams: {
+					path: ConnectionManualInstallationAuthorizationPathV1Schema,
+					query: z.strictObject({}),
+				},
+				responses: {
+					...administratorErrors,
+					404: { description: "Historical registration target unavailable" },
+					200: {
+						description:
+							"Non-secret selector with original identifiers where known",
+						headers: noStore,
+						content: {
+							"application/json": {
+								schema: ConnectionHistoricalRevocationSelectorResponseV1Schema,
+							},
+						},
+					},
+				},
+			},
+		},
+	"/internal/platform/v1/connection-historical-revocation/distrust": {
+		post: {
+			operationId: "recordConnectionHistoricalRevocationDistrustV1",
+			summary:
+				"Record distrust of a key or receipt in the approved source as a current system administrator",
+			security: [{ PlatformSession: [] }],
+			requestParams: {
+				header: z.object({
+					Origin: z.url().describe("Exact configured Platform browser origin"),
+				}),
+			},
+			requestBody: {
+				required: true,
+				content: {
+					"application/json": {
+						schema: ConnectionHistoricalRevocationDistrustV1Schema,
+					},
+				},
+			},
+			responses: {
+				...administratorErrors,
+				200: {
+					description: "Identifier of the stored source-scoped distrust record",
+					headers: noStore,
+					content: {
+						"application/json": {
+							schema: ConnectionHistoricalRevocationDistrustResponseV1Schema,
+						},
+					},
+				},
 			},
 		},
 	},

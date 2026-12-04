@@ -333,6 +333,8 @@ test("plan consumes the original RuntimeHost artifact and rejects invalid input 
 			"redeploy.sh",
 			"redeploy-evidence.ts",
 			"configuration-source-preflight.ts",
+			"active-codex-trial.ts",
+			"configuration-binding-guard.ts",
 			"private-input.ts",
 		])
 			await copyFile(
@@ -527,6 +529,10 @@ esac
 			ACK_TEMPLATE_IMAGE_MANIFEST: templatesFile,
 		});
 		assert.notEqual(invalidConfiguration.status, 0);
+		assert.match(
+			invalidConfiguration.stderr,
+			/source-bound configuration preflight failed; no Helm write was attempted/,
+		);
 		assert.equal(
 			JSON.parse(
 				await readFile(join(evidence, "configuration-source-preflight.json")),

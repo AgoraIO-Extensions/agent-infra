@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { isIP } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 
@@ -111,4 +112,16 @@ export function matchesManagedResource(observed: Resource, declared: Resource) {
 	}
 	removeDefaults(actual, expected, observed);
 	return isDeepStrictEqual(actual, expected);
+}
+
+/** Compare the complete Helm inventory after folding only known Kubernetes defaults. */
+export function verifyManagedReleaseObjects(declared: Resource[], read: (names: string[]) => Resource[]) {
+	assert(declared.length > 0, "ACK_4405_BASELINE_OBJECT_MISSING");
+	const observed = read(declared.map(resource => `${resource.kind}/${resource.metadata.name}`));
+	assert.equal(observed.length, declared.length, "ACK_4405_BASELINE_OBJECT_MISSING");
+	return declared.map(resource => {
+		const matches = observed.filter(item => item.kind === resource.kind && item.metadata?.name === resource.metadata.name);
+		assert(matches.length === 1 && matchesManagedResource(matches[0]!, resource), "ACK_4405_BASELINE_OBJECT_DRIFT");
+		return matches[0]!;
+	});
 }

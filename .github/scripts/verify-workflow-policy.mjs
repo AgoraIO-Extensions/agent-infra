@@ -343,7 +343,7 @@ function validateDeployProduction(errors, workflows) {
     "cancel-in-progress": false,
   };
   if (!sameObjectKeys(maintenance?.on, ["workflow_dispatch"]) || !sameObjectKeys(maintenanceInputs, ["command"]) ||
-      !isDeepStrictEqual(maintenanceInputs?.command?.options, ["status", "repair-runtime-host", "qualify-codex"]) ||
+      !isDeepStrictEqual(maintenanceInputs?.command?.options, ["status", "repair-runtime-host", "qualify-codex", "qualify-codex-recovery", "plan-codex-recovery", "adopt-codex-recovery", "codex-recovery-status"]) ||
       maintenanceInputs?.command?.type !== "choice" || maintenanceInputs?.command?.required !== true ||
       maintenanceInputs?.command?.default !== "status" || !sameObjectKeys(maintenance?.jobs, ["maintain"]) ||
       !sameObject(maintenance?.permissions, {}) || !sameObject(maintenance?.concurrency, maintenanceConcurrency) ||
