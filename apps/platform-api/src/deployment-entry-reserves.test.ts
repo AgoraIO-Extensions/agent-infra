@@ -325,38 +325,52 @@ it.each([
 	},
 );
 
-it("binds the historical revocation source exported by the mounted deployment module", async () => {
+const historicalConfiguration = `{
+	schemaVersion: 1, sourceContract: "connection-historical-revocation-v1", algorithm: "Ed25519",
+	publisherId: "publisher-fixture", sourceEnvironment: "connection-fixture", audience: "platform-fixture",
+	approvalRevision: "approval-1", directory: "/mnt/example",
+	keys: [{ kid: "fixture-key", jwk: { kty: "OKP", crv: "Ed25519", x: "A".repeat(43) } }],
+}`;
+
+it("binds the approved configuration exported by the mounted deployment module", async () => {
 	const entry = await load(
 		undefined,
 		undefined,
-		`export async function connectionHistoricalRevocationSource() {}
-apiInput.connectionHistoricalRevocationSource = async function nestedSource() {};`,
-	);
-	const mounted = await import(
-		String(process.env.PLATFORM_API_CONFIGURATION_MODULE)
+		`export const connectionHistoricalRevocation = ${historicalConfiguration};
+apiInput.connectionHistoricalRevocation = { ...connectionHistoricalRevocation, publisherId: "nested" };`,
 	);
 	expect(
-		entry.createPlatformApiAssemblyInput().connectionHistoricalRevocationSource,
-	).toBe(mounted.connectionHistoricalRevocationSource);
+		entry.createPlatformApiAssemblyInput().connectionHistoricalRevocation,
+	).toMatchObject({
+		scope: {
+			publisherId: "publisher-fixture",
+			sourceEnvironment: "connection-fixture",
+			audience: "platform-fixture",
+		},
+		read: expect.any(Function),
+	});
 });
 
 it.each([
 	["missing", ""],
 	[
 		"provided only in apiInput",
-		"apiInput.connectionHistoricalRevocationSource = async () => null;",
+		`apiInput.connectionHistoricalRevocation = ${historicalConfiguration};`,
 	],
 	[
 		"a static record",
-		'export const connectionHistoricalRevocationSource = { registrationStatus: "revoked" };',
+		'export const connectionHistoricalRevocation = { registrationStatus: "revoked" };',
+	],
+	[
+		"an injected reader",
+		"export const connectionHistoricalRevocation = async () => null;",
 	],
 ])(
-	"keeps historical revocation disabled when its deployment source is %s",
+	"keeps historical revocation disabled when its deployment configuration is %s",
 	async (_case, configuration) => {
 		const entry = await load(undefined, undefined, configuration);
 		expect(
-			entry.createPlatformApiAssemblyInput()
-				.connectionHistoricalRevocationSource,
+			entry.createPlatformApiAssemblyInput().connectionHistoricalRevocation,
 		).toBeUndefined();
 	},
 );

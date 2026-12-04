@@ -9,6 +9,7 @@ import {
 	connectionManualInstallDescriptorDigestV1,
 	connectionManualInstallDescriptorMatchesV1,
 	connectionManualInstallDescriptorV1,
+	matchConnectionRegistrationReceiptV1,
 	resolveConnectionManualDynamicApprovalV1,
 } from "./connection-install-node.ts";
 
@@ -176,6 +177,54 @@ describe("§13.5.6 dynamic manual descriptor", () => {
 	const resolvedApproval = resolveConnectionManualDynamicApprovalV1(
 		approval(),
 		access,
+	);
+
+	it.each([
+		[
+			"-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+			"_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		],
+		[
+			"_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+			"-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		],
+	] as const)(
+		"keeps native client %s bound to its active installation",
+		(clientId, wrongClientId) => {
+			const native = { ...receipt, clientId };
+			const verified = matchConnectionRegistrationReceiptV1(
+				native,
+				template,
+				receipt.registrationKey,
+			);
+			expect(verified).toEqual(native);
+			const configuration = connectionManualInstallConfigurationV1({
+				access,
+				template,
+				receipt: native,
+			});
+			const descriptor = connectionManualInstallDescriptorV1({
+				approval: resolvedApproval,
+				template,
+				receipt: native,
+				configuration,
+				pinnedPrincipalId: null,
+			});
+			expect(descriptor.clientId).toBe(clientId);
+			expect(
+				connectionManualInstallDescriptorMatchesV1(descriptor, {
+					template,
+					receipt: native,
+					configuration,
+				}),
+			).toBe(true);
+			expect(
+				connectionManualInstallDescriptorMatchesV1(
+					{ ...descriptor, clientId: wrongClientId },
+					{ template, receipt: native, configuration },
+				),
+			).toBe(false);
+		},
 	);
 
 	it("names this receipt, configuration, supply and the exception policy", () => {
