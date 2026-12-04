@@ -86,6 +86,9 @@ Platform 会话授权入口及授权后可用时机遵循 [Platform PRD §9.1](.
 安装命令的会话级受信投递、期限和隔离遵循[工程 Spec §13.5.6–§13.5.7](SPEC-agent-infra-M1-engineering-architecture.md#1356-标准-oauth-安装供应)。
 Connection 仍独立负责主体、Consumer、Instance、Grant、凭据保管和撤销，平台不把授权入口或
 安装投递路径变成 Connection 代理。
+原 Host 退役后，Connection 在自身可信域读取原登记生命周期并签名发布非秘密历史回执，
+供 Platform 离线验签和运维归档。发布器、授权和签名密钥边界见
+[Connection 逐安装撤销历史回执合同](SPEC-connection-historical-revocation-receipt.md)。
 换码前首次固定经 Platform Worker 处理两阶段 confirm 的结果提交，不赋予 Host 写 Platform Store 的
 入口；命令、提交回执与未知结果的唯一合同见
 [工程 Spec §13.5.6](SPEC-agent-infra-M1-engineering-architecture.md#1356-标准-oauth-安装供应)。

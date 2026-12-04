@@ -4379,8 +4379,10 @@ Connection 负责人可核对该安装在 Connection 的生命周期记录。Pla
 归档核对结果，保留原命令的状态和投递历史。此操作归属 §13.5.1 第 6 项的受审计运维路径。
 
 - 原对象由 Platform 从已保存的安装、关联修订、Consumer、原登记键及原命令解析。
-  运维回执须由部署批准的 Connection 记录来源认证，并绑定该目标、核对时间以及
-  Connection 确定的 client、实例与撤销事实。来源的发布合同、验证方式和责任人须在启用前复核。
+  Connection 从自身权威历史记录发布签名回执；Platform 使用部署批准的公钥离线验签。
+  发布、验真、受控交付和启用前复核统一遵循
+  [Connection 逐安装撤销历史回执合同](SPEC-connection-historical-revocation-receipt.md)。
+  该路径遵守 §13.5.3，Platform 不持查询凭据，不访问 Connection DB。
   普通员工请求、管理员手填状态、无来源的附件或一个 HTTP 状态码均不能证明远端结果。
 - 只有登记、client 和实例均已确定撤销、且与原对象相符的结果才可结清。若登记响应曾丢失，
   只有 Connection 能将同一 Consumer、原登记键唯一绑定到 client 和实例时才可采纳。
