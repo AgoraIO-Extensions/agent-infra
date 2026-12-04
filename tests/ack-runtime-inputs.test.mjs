@@ -5570,6 +5570,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			pvc: { name: "c1-original", uid: "original-pvc" },
 		};
 		let planning = true;
+		let frozenValidation;
 		const adoption = {
 			operation: "adopt",
 			request,
@@ -5619,6 +5620,11 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					mountedAdoptions[0].data[validationKey],
 					mountedAdoptions[1].data[validationKey],
 				);
+				if (!planning)
+					assert.equal(
+						mountedAdoptions[0].data[validationKey],
+						frozenValidation,
+					);
 				assert.equal(
 					JSON.parse(
 						Buffer.from(mountedAdoptions[0].data[validationKey], "base64"),
@@ -5657,6 +5663,35 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			}),
 			/ACK_4405_ADOPTION_ALREADY_PLANNED/u,
 		);
+		await rm(planDir, { recursive: true });
+		const slot = get("secret", candidateReceiptName);
+		frozenValidation = JSON.parse(
+			Buffer.from(slot.data[recoveryAdoptionAttemptKey], "base64"),
+		).validation;
+		if (database) {
+			const snapshot = await f.save(join(directory, "named-slot.json"), {
+				slot,
+				request,
+				target: trusted,
+			});
+			const recovered = execFileSync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`
+import { readFileSync } from "node:fs";
+import { originalCodexRecoveryStatus } from "./deploy/ack/isolated-recovery-adoption.ts";
+const { slot, request, target } = JSON.parse(readFileSync(process.argv[1]));
+const result = await originalCodexRecoveryStatus({ request, target, get: () => slot, successorState: "not-found" });
+process.stdout.write(result.validationRef);
+`,
+					snapshot,
+				],
+				{ cwd: repositoryRoot, encoding: "utf8" },
+			);
+			assert.equal(recovered, plan.validationRef);
+		}
 		planning = false;
 		if (outcome === "expired-plan") {
 			const expiredAt = JSON.parse(sourceBytes[0]).validUntil + 1;
