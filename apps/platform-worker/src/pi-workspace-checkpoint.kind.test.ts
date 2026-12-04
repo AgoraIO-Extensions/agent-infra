@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { registeredSessionPodToken } from "@agent-infra/agent-runtime";
 import {
 	canonicalWorkspaceCheckpointChainV1,
 	WorkspaceCheckpointRestoreV1Schema,
@@ -27,6 +28,7 @@ import {
 import { expect, it } from "vitest";
 import { requestDigest } from "../../../packages/agent-runtime/src/file-runtime-store.js";
 import { createConversationDispatchUseCaseV1 } from "../../../packages/platform-core/src/conversation-dispatch.js";
+import { runtimeServiceVerifier } from "../../agent-runtime-host/src/app.js";
 import { sessionScopeAttestationV1 } from "./container-boundary-attestation.js";
 import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import {
@@ -187,6 +189,43 @@ it("renders the Pi checkpoint Pod used for both kind loss scenarios", () => {
 	).toBeDefined();
 });
 
+function workerTargetForPod(
+	serviceToken: string,
+	target: { address: string; podUid: string },
+) {
+	return {
+		baseUrl: target.address,
+		serviceToken: registeredSessionPodToken(serviceToken, target.podUid),
+		workerId: signing.workerId,
+	};
+}
+
+it("authenticates the Pi checkpoint Worker against the current Pod UID", () => {
+	const image = `localhost:5000/workload@sha256:${"1".repeat(64)}`;
+	const { serviceToken } = checkpointFixtureAllocation(
+		"pi-checkpoint-local",
+		image,
+		image,
+	);
+	const address = "http://127.0.0.1:8080";
+	const original = { address, podUid: "original-pod" };
+	const replacement = { address, podUid: "replacement-pod" };
+	const originalAccepts = runtimeServiceVerifier({
+		serviceToken,
+		registeredPodUid: original.podUid,
+	});
+	const replacementAccepts = runtimeServiceVerifier({
+		serviceToken,
+		registeredPodUid: replacement.podUid,
+	});
+	const originalBearer = `Bearer ${workerTargetForPod(serviceToken, original).serviceToken}`;
+	const replacementBearer = `Bearer ${workerTargetForPod(serviceToken, replacement).serviceToken}`;
+
+	expect(originalAccepts(originalBearer)).toBe(true);
+	expect(replacementAccepts(originalBearer)).toBe(false);
+	expect(replacementAccepts(replacementBearer)).toBe(true);
+});
+
 async function until<T>(
 	read: () => Promise<T>,
 	accepted: (value: T) => boolean,
@@ -338,7 +377,9 @@ it
 				initImage,
 			);
 		const harnesses: ReturnType<typeof runtimeV4Harness>[] = [];
-		let runtimeForward: Awaited<ReturnType<typeof forward>> | undefined;
+		let runtimeForward:
+			| (Awaited<ReturnType<typeof forward>> & { podUid: string })
+			| undefined;
 		let fixtureForward: Awaited<ReturnType<typeof forward>> | undefined;
 		await execFile("kubectl", [...baseArgs, "create", "namespace", namespace]);
 		try {
@@ -438,7 +479,10 @@ it
 				);
 				const pod = await client.read<V1Pod>("Pod", name);
 				assert(pod?.metadata?.uid);
-				runtimeForward = await forward(kubeArgs, name, 8080);
+				runtimeForward = {
+					...(await forward(kubeArgs, name, 8080)),
+					podUid: pod.metadata.uid,
+				};
 				const health = await fetch(`${runtimeForward.address}/healthz`);
 				expect(health.ok).toBe(true);
 				return pod;
@@ -484,11 +528,7 @@ it
 				});
 				h.resolveRuntimeHost.mockImplementation(async () => {
 					assert(runtimeForward);
-					return {
-						baseUrl: runtimeForward.address,
-						serviceToken,
-						workerId: signing.workerId,
-					};
+					return workerTargetForPod(serviceToken, runtimeForward);
 				});
 				h.fetcher.mockImplementation(async (url, init) => {
 					const path = String(url);
