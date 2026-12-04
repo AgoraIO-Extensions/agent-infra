@@ -249,7 +249,9 @@ AC 等待对应 run。
   新增、改名或删除使用这些事件的 workflow 时，同步更新该策略，并用 hosted 运行验证。
 - Actions 固定完整 commit SHA，Docker Action 固定 image digest；凭证只传给必要步骤。
 - Secret 不写入日志、Summary、评论或 Artifact；产品和生产凭证不进入开发自动化。例外只有
-  [§10.3](#103-生产部署执行器) 的集群内部署执行器、[§10.4](#104-标准镜像同步) 的镜像同步推送凭据，
+  [§10.3](#103-生产部署执行器) 的集群内部署执行器、
+  [§10.3.2](#1032-外部服务管理验收接收端恢复) 的集群内专用验收材料、
+  [§10.4](#104-标准镜像同步) 的镜像同步推送凭据，
   以及[§10.5](#105-agents-anywhere-hci-供应方发布) 的供应方受保护执行器，边界以各节为准。
 - 修改 workflow、凭证或 required-check 来源后，必须在默认分支生效后验证真实 GitHub 行为。
   本地 fixture 与实现 PR 的静态检查不能替代 hosted 验证。
@@ -505,6 +507,34 @@ RuntimeHost digest 单字段修复或既有 Codex 单模板资格验证。修复
 资源版本和旧值作写入条件。回执分别记录 Helm 历史与现场值，正式部署或回退前核对原供给的
 单字段 overlay。凭据和原安装材料经集群内具名供给进入执行器。入口、操作权限和现场启用步骤见
 [原 SIG Core 隔离安装维护](../../deploy/ack/ACK-REDEPLOY-WORKFLOW.md#原-sig-core-隔离安装维护)。
+
+#### 10.3.2 外部服务管理验收接收端恢复
+
+发布 Agent 从受保护 `main` 派发具名 `restore-ack-4438-receivers.yml`，目标为原
+`agent-infra-ext4425` 中的两个专用 Adapter。复用 [§10.3](#103-生产部署执行器)
+的 ACK 临时执行器、精确源码校验和 OIDC，使用独立的 `ack-4438-receivers` Environment、
+专用 Kubernetes 身份和单一写队列。`main` 的已评审代码和具名声明是候选的唯一来源。
+从安装绑定核对原 namespace UID 后才能计划。执行器只接受该对接收端的固定操作，
+不会取得部署仓库、产品账号或其他环境的凭据。工作流策略限制这个 Environment
+和执行器标签的使用位置。
+
+发布 Agent 是恢复与清理的操作 owner。集群安装者沿现有 runner 安装路径装配专用
+Environment、准入、RBAC 和集群内专用合成材料。保护边界由受保护分支、经 API
+核对的 OIDC 主体、有效授权和拒绝式准入共同提供。旧 `production` OIDC 仍有
+直接集群管理员授权时，本入口保持停用。启用前由原生产权限负责人或集群安装者
+收窄旧身份在此验收范围的有效授权，并取得真实身份对具名对象写入及认证材料
+读取的拒绝回执。普通 runner、PR、fork、其他 Environment 和生产专用受托身份
+同样不得取得该写权或材料。Secret 的 `GET`、`LIST` 和 `WATCH` 由授权层限制，
+这三类请求绕过 Kubernetes 准入。接收端通过只读 Secret 卷接收各自认证，恢复执行器
+不读 Secret。上述现场条件约束入口启用，合同可先行评审合入。
+
+具名 workflow 提供恢复、状态查询和按原恢复回执清理。恢复和清理共用同一写队列。
+计划冻结原 namespace UID、公开源码、运行制品、具名对象和已存在对象的写入条件。
+写入前重新核对，存在漂移或归属不明时停止。恢复中断后先回读固定目标与原运行
+记录的资源，再续做缺失步骤。现场回执绑定实际的 workflow run、attempt 和资源写后
+回读。清理以原创建 UID 为限，再回读原共享路由。执行器没有 namespace、配额、
+PVC 或数据库写权限。
+固定对象、装配门禁和交接见[专用接收端恢复清单](../../deploy/ack/external-service-acceptance/README.md)。
 
 ### 10.4 标准镜像同步
 
