@@ -1796,13 +1796,14 @@ UID 或不匹配的 fence 不能授权删除。停止、停用或更高管理 fe
 ### 10.7 标准模板模型配置
 
 - 部署通过既有 ModelCatalogAdapter 提供固定、获准的 Relay endpoint、protocol profile 和流式/tool/reasoning 能力政策；Owner 不能输入 Base URL、认证 header 或目录外 endpoint。目录快照继续使用 `schemaVersion: 1`、精确 `revision`、`validUntil`、TLS/禁止重定向和可用状态，过期、移除或不兼容时拒绝新配置。Responses 与 Messages 仍分别按目录 profile 和标准模板 Driver 绑定，不能按 URL 或模型名猜协议。
-- 当前按[平台 PRD §8](../prd/PRD-agent-platform-M1.md#8-标准模板的模型配置)使用手动 Relay Key。供应方或受信 Adapter 核验当前付费主体有权使用提交的 Key。Secret 按用户或 Agent 的用途及 AAD 加密、版本化且只写。Key 缺失、失效或撤销时返回对应主体可处理的错误。候选目录、浏览器响应、模型上下文、普通查询与审计均不得返回凭据原值。
+- 当前按[平台 PRD §8](../prd/PRD-agent-platform-M1.md#8-标准模板的模型配置)手动录入、替换或清除个人与 Agent 默认 Relay Key。清除移除生效引用，旧密文按下文留存。供应方或受信 Adapter 核验当前付费主体有权使用提交的 Key。Secret 按用户或 Agent 的用途及 AAD 加密、版本化且只写。Key 缺失、失效或撤销时返回对应主体可处理的错误。候选目录、浏览器响应、模型上下文、普通查询与审计均不得返回凭据原值。
 - `model-authorization` 保留为可选的供应方接缝。自动候选和自动获取 Key 不属于当前标准模板交付或验收。接入此能力须验证可信付费主体和用途，保存受限授权引用，并能按原供应方实例及配置版本、付费主体和授权版本取得执行材料，包括恢复时所需的原版本。Sub2API 的用户和 Key metadata 不能作为执行材料或材料版本的证明。
 - Web 标准模板创建时，用手动提交的 Key 预览模型候选，预览和创建提交共用 `Idempotency-Key`。服务端分别用当前可信用户及该幂等键推导同一个 Agent ID。预览及提交都须先由受信供应方确认该 Agent 对所交 Key 的默认付费用途，然后才执行 billing、模型候选或探测。提交独立重验使用权，预览不创建 Agent 或登记 Key。既有 Agent 从已核准的 Agent 配置取主体，API 新建从创建权限事务分配主体；确认不可用时拒绝操作。
 - Owner 允许模型与默认模型从 Agent 默认 Key 的 Relay `/v1/models` 可见结果中选取；Relay 负责发布 Key 可见的模型和执行模型访问限制。reasoning 档位为平台固定的 `low`、`medium`、`high`、`xhigh`、`max`，不按模型、端点或模板登记。`/v1/models` 仅用于候选展示，不证明真实模型请求必然成功：保存时用默认 Key 对新增的（模型，档位）组合各发起一次按模板协议的极小真实请求，失败即拒绝保存，并返回稳定、可操作的原因；已保存且未变化的组合不重复验证。Web/企微只展示 Owner 允许清单，不按个人 Key 预过滤；API 使用同一 Owner 清单。候选、默认值或 capability 无效时拒绝保存或提交，不静默切换模型。实际认证、模型和额度错误由 Relay 返回后映射为稳定、脱敏、可操作的错误。来源与验证的取舍见 [ADR-0030](../adr/0030-source-standard-template-models-from-relay.md)。
 - 模型显示名由 API 的受信部署输入提供，按精确的 `endpointId`、`modelId` 关联，并由 ModelCatalog 模块校验名称表及其当前目录关联。名称只用于展示，不参与允许集合、协议、Key、版本或执行绑定；不能从浏览器输入、模型自报名称或解析 `optionId` 推导。名称非空、有界且不含控制字符，重复关联、未知端点或目录政策不允许的模型拒绝；缺少名称时保留真实 `modelId`，不杜撰名称或缩小候选集合。已授权配置查询为内部展示保留端点关联，对外明确选取既有 `ModelOptionProjectionV1` 字段，不透传端点或部署输入。
 - Agent 默认 Key 的带显示名模型候选使用独立的 `GET` / `POST /api/v2/agents/{agentId}/default-relay-key/display-candidates`，响应 envelope 与候选项组成独立的 strict `schemaVersion: 2` 投影；新 Key 和已存 Key 两条路径沿用原授权、候选交集、配置修订及 Key 版本检查后，由 API 装配名称。旧 `/candidates` 路径精确保留原 V1 响应，政策 Catalog V1、部署目录 V2 与 Worker 私有 saved-Key V1 不增加字段。Web 显式消费新入口，选择、比较和保存仍使用原稳定 ID；同名不合并，不把旧响应推断为已支持显示名。契约继续按 §6.4 从 Zod 生成并验证精确兼容边界。
-- 每次受理标准模板 Execution 时，按 PRD §8 的费用归属在同一持久事务内冻结 `modelOptionId`、`reasoningLevel`、供应方实例及生效配置版本、付费主体、Key 用途、授权引用和版本。Eval 模型评分绑定其工作项开始时的 Agent 默认 Key。首次投递、恢复和重试均按原绑定解密对应版本的 Secret。Key 不可用、无法核实原绑定或 Relay 拒绝调用时如实报告失败。停止、恢复和重试均不得改绑版本；旧密文在所有引用它的执行到达终态前不能回收。
+- 每次受理标准模板 Execution 时，按 PRD §8 的费用归属在同一持久事务内冻结 `modelOptionId`、`reasoningLevel`、供应方实例及生效配置版本、付费主体、Key 用途、授权引用和版本。Eval 模型评分绑定其工作项首次开始时的 Agent 默认 Key。首次投递、恢复和重试均凭各自当前授权按原绑定解密对应版本的 Secret。Key 不可用、无法核实原绑定或 Relay 拒绝调用时如实报告失败。停止、恢复和重试均不得改绑版本。
+- 替换或清除 Key 后，旧密文仅保留至引用它的业务 Execution 均已到达终态，且没有仍可按原绑定继续执行或有限重试的模型评分工作项。解密评分所用的 Key 须按[§18.4](#184-eval-数据与执行)核对工作项自身的当前授权、期限和原绑定。
 - 标准模板 Workload 候选仅预检目录/Driver/profile/模型选项结构及固定 Relay 路由；四个模板的真实镜像与模型链路须逐项独立验证。模型选项集合以 `RuntimeModelConfigurationV4` 保存并校验；该配置仅包含 endpoint、protocol、authentication、模型、reasoning 和能力绑定，**不包含 Key 原值或引用**。它可以沿用现有 immutable 配置 Secret、candidate/verified 投影、指纹、fence 和回滚机制，但不再生成 `AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_*`。调谐、回滚和 Pod 重启不能从 Kubernetes Secret、env 或旧 active 配置取得任何用户或 Agent 默认 Relay Key。
 - Worker 在当前业务 Grant、Execution、选择与 Key 引用/版本一致后，才通过既有受认证且具传输保密的 Worker–Host 私有接口交付本次 Key；原值只在 Worker 受保护的执行期缓冲区和 Host/Driver 的本次执行内存存在，不进入 Grant、公共 RuntimeSelection、配置、Pod env、PVC、journal、日志、事件或普通错误。Host 在模型请求前核对 Agent、Conversation、Execution、渠道/用途、版本及 operation/fence；同 Agent 的不同用户和相邻 Execution 不能复用传输能力。补充指令继续绑定原 Execution。Worker/Host 重启时只为仍获准的原执行重交同一版本；无法确认旧版本或授权时拒绝恢复，不用当前 Key 替代。执行结束排空在途请求后清除内存中的 Key。
 - `RuntimeHostV4` 的 `existing-accepted-only` Key 恢复输入仅允许原 Submit 或原 native Skill 请求。Skill 保留原能力、目录修订、来源版本和参数摘要，不虚构普通 Turn 的 input/selection，不重新发现同名 Skill。Host 必须以原 journal 的 accepted/running 回执、操作摘要、Key scope、模型配置绑定和当前授权/fence 核实；缺少原记录或冻结绑定、unknown/终态、stop/control 均不安装 Key，command/supplement 不能冒充恢复原操作。恢复只重交原版本到受保护内存，不重新 invoke，也不改变既有控制绑定和元数据只读边界。
@@ -4949,7 +4950,7 @@ Web 与托管渠道的执行失败按下表归入渠道无关的用户可见分�
 - 自定义镜像必须通过 ImageRegistryAdapter 准入，并使用不可变 Digest。
 - 自定义 ACP 容量测量窗口内，RuntimeHost 通过已有服务身份认证的内部接口报告本次启动的实例标识和已加载 V3 模型配置的 SHA-256。摘要基于部署契约解析后的配置计算，凭据只以变量名参与。验收工具在模型执行前后分别核对实例和摘要，并校验 Pod UID、配置文件、Runtime 模块与终态模型事实。
 - 容器以非 root 用户运行，根文件系统默认只读；需要写入的数据挂载到明确卷。
-- 个人与 Agent 默认 Relay Key、Owner Secret 和企微凭证按各自用途加密保存、不回显，只能替换。旧 Key 密文只在仍有已受理 Execution 引用时保留。
+- 个人与 Agent 默认 Relay Key 的管理、加密和版本留存按[§10.7](#107-标准模板模型配置)执行。Owner Secret 和企微凭证按各自用途加密保存、不回显，只能替换。
 - 审计和日志不记录聊天正文（含思考过程）、Web 会话标题和原始凭证。按 [PRD §12.2](../prd/PRD-agent-platform-M1.md#122-会话历史)，Platform DB 在首条用户消息写入时同步保存标题；存量回填按消息创建时间和 ID 取首条，保留已有标题。标题经当前主体、Web 渠道与会话归属校验后才投影给所有者。重命名与无标题内容的管理员可查审计事实原子写入。相同幂等键和标题重放原结果，异载荷冲突，遥测和错误信息省略标题。已授权的会话列表分页前根据 Agent 管理状态、会话绑定和 Runtime 准入事实筛选只读历史。
 - 所有跨主体（用户或应用）资源访问测试按“资源不存在”返回，避免枚举。
 - 任务、会话、附件、执行详情和自身审计查询始终匹配提交主体；Owner/应用责任人不因此获得他人内容或使用记录。Eval 按独立用途和对象授权，不能成为会话访问旁路。
