@@ -10,6 +10,7 @@ import {
 import { installedPreviewRelease } from "./preview-release.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { main as previewStatus, previewRun } from "./preview-status.ts";
+import { parsePreviewTaskInput } from "./preview-task-evidence.ts";
 type Context = {
 	slot: PreviewInstallationSlot;
 	work: string;
@@ -147,15 +148,17 @@ export function acceptPreview(context: Context, io = services) {
 		const selected = JSON.parse(
 			Buffer.from(saved.data?.selection ?? "", "base64").toString("utf8"),
 		);
+		assert(selected && typeof selected === "object", "PREVIEW_ACCEPT_CLAIM_INVALID");
 		previewRun(selected.run, selected.attempt);
 		inputs.recheck = selected;
-	} else {
-		const selected = inputs.recheck ?? { run, attempt };
-		previewRun(selected.run, selected.attempt);
+	}
+	const { recheck } = parsePreviewTaskInput(inputs, "PREVIEW_ACCEPT_INPUT_REQUIRED");
+	if (!claim) {
+		const { runId, attempt: originalAttempt } = previewRun(recheck?.run ?? run, recheck?.attempt ?? attempt);
 		create(
 			secret(claimName, {
 				selection: Buffer.from(
-					JSON.stringify({ run: selected.run, attempt: selected.attempt }),
+					JSON.stringify({ run: runId, attempt: originalAttempt }),
 				).toString("base64"),
 			}),
 		);
@@ -177,7 +180,7 @@ export function acceptPreview(context: Context, io = services) {
 	);
 	const name = "preview-accept-" + run + "-" + attempt;
 	let evidenceUid: string | undefined;
-	if (!inputs.recheck) {
+	if (!recheck) {
 		const pending = JSON.stringify({
 			apiVersion: "v1",
 			kind: "Secret",
@@ -221,7 +224,7 @@ export function acceptPreview(context: Context, io = services) {
 			installed.uid,
 		"PREVIEW_ACCEPT_INSTALLATION_CHANGED",
 	);
-	if (!inputs.recheck) {
+	if (!recheck) {
 		assert(
 			receipt.kind === "agent-infra-hosted-task-accept" &&
 				receipt.sourceSha === expected.sourceSha &&
