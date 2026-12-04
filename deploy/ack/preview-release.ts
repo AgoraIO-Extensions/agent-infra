@@ -296,14 +296,16 @@ async function poll<T>(read: () => T | undefined | Promise<T | undefined>, wait:
 	throw new Error("PREVIEW_CHILD_TIMEOUT");
 }
 
-function mirrorUploadPending(job: ReturnType<typeof previewAttemptJobs>[number]) {
+function mirrorUploadStatus(job: ReturnType<typeof previewAttemptJobs>[number]) {
 	const uploads = job.steps?.filter((step) => step.name === "Upload mirror receipt") ?? [];
 	const upload = uploads[0];
 	assert(uploads.length <= 1, "PREVIEW_MIRROR_JOB_INVALID");
-	if (!upload) return true;
-	if (upload.status === "completed" && upload.conclusion === "success") return false;
+	if (!upload) return "pending";
+	if (upload.status === "completed" && typeof upload.conclusion === "string" && upload.conclusion) {
+		return upload.conclusion === "success" ? "success" : "failed";
+	}
 	assert(["queued", "pending", "in_progress"].includes(upload.status) && upload.conclusion == null, "PREVIEW_MIRROR_JOB_INVALID");
-	return true;
+	return "pending";
 }
 
 type MirrorProducerIdentity = { attempt: number; jobIdsByAttempt: Map<number, number> };
@@ -311,7 +313,7 @@ type MirrorProducerIdentity = { attempt: number; jobIdsByAttempt: Map<number, nu
 function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepare: Run, selected?: MirrorProducerIdentity) {
 	const manual = definition.event === "workflow_dispatch";
 	let inherited: { started_at: string; completed_at: string | null } | undefined;
-	let uploadPending = false;
+	let uploadStatus: ReturnType<typeof mirrorUploadStatus> = "success";
 	const oldestAttempt = selected?.attempt ?? 1;
 	const jobIdsByAttempt = selected?.jobIdsByAttempt ?? new Map<number, number>();
 	for (let attempt = run.run_attempt; attempt >= oldestAttempt; attempt--) {
@@ -343,15 +345,16 @@ function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepar
 		completed(run);
 		assert(job.status === "completed" && job.conclusion === "success", "PREVIEW_MIRROR_JOB_INVALID");
 		if (!selected) jobIdsByAttempt.set(attempt, job.id);
-		if (manual) return { attempt, jobIdsByAttempt, uploadPending: mirrorUploadPending(job) };
+		const jobUpload = mirrorUploadStatus(job);
+		if (jobUpload === "failed" || uploadStatus === "success") uploadStatus = jobUpload;
+		if (manual) return { attempt, jobIdsByAttempt, uploadStatus };
 		const start = Date.parse(job.started_at);
 		const end = Date.parse(job.completed_at ?? "");
 		assert(start <= end &&
 			(!inherited || (job.started_at === inherited.started_at && job.completed_at === inherited.completed_at)), "PREVIEW_MIRROR_JOB_INVALID");
-		uploadPending = mirrorUploadPending(job) || uploadPending;
 		if (start >= attemptStart) {
 			assert(!selected || selected.attempt === attempt, "PREVIEW_MIRROR_JOB_INVALID");
-			return { attempt, jobIdsByAttempt, uploadPending };
+			return { attempt, jobIdsByAttempt, uploadStatus };
 		}
 		assert(end <= attemptStart, "PREVIEW_MIRROR_JOB_INVALID");
 		inherited = job;
@@ -549,19 +552,20 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 			stale.add(run.id);
 			return;
 		}
-		const { attempt, jobIdsByAttempt, uploadPending } = producer;
-		if (uploadPending) {
+		const { attempt, jobIdsByAttempt, uploadStatus } = producer;
+		if (uploadStatus === "pending") {
 			pendingMirror ??= { run, definition, historical, producer: { attempt, jobIdsByAttempt } };
 			return;
 		}
 		try {
+			assert(uploadStatus === "success", "PREVIEW_MIRROR_JOB_INVALID");
 			const text = readReceipt(actions, run, artifacts(actions, run), `mirror-receipt-${attempt}`, "mirror-receipt.json");
 			const receipt = jsonObject(text, "PREVIEW_MIRROR_RECEIPT_INVALID") as MirrorReceipt;
 			return { release: deploymentRelease(binding.branchSha256, sourceSha, prepare, plan, receipt), mirrorRun: run.id, mirrorAttempt: attempt };
 		} catch (error) {
 			if (!historical || !(error instanceof Error) || ![
 				"PREVIEW_ARTIFACT_MISSING", "PREVIEW_ARTIFACT_INVALID", "PREVIEW_ARTIFACT_DIGEST_INVALID",
-				"PREVIEW_MIRROR_IMAGE_MISMATCH", "PREVIEW_MIRROR_RECEIPT_INVALID",
+				"PREVIEW_MIRROR_IMAGE_MISMATCH", "PREVIEW_MIRROR_RECEIPT_INVALID", "PREVIEW_MIRROR_JOB_INVALID",
 			].includes(error.message)) throw error;
 			pendingMirror = undefined;
 		}

@@ -991,6 +991,73 @@ test("a parent retry skips a bound historical mirror whose completed upload has 
 	);
 });
 
+for (const [evidence, conclusion, alterReceipt, expectedReads] of [
+	["failed upload", "failure", null, [82]],
+	["skipped upload", "skipped", null, [82]],
+	[
+		"wrong digest",
+		"success",
+		(receipt) => {
+			receipt.images[0].digest = digestOf("wrong image");
+		},
+		[83, 82],
+	],
+	[
+		"wrong receipt",
+		"success",
+		(receipt) => {
+			receipt.previewSlot = "p2";
+		},
+		[83, 82],
+	],
+	["valid receipt", "success", null, [83]],
+]) {
+	for (const waitsForUpload of [false, true]) {
+		test(`historical mirror handles ${evidence} ${waitsForUpload ? "after pending" : "on first read"}`, async (t) => {
+			const f = fixture(t);
+			f.env.GITHUB_RUN_ATTEMPT = "2";
+			f.prior.push(f.prepare);
+			f.mirrors.length = 0;
+			const receipt = structuredClone(f.receipt);
+			alterReceipt?.(receipt);
+			addManualMirror(f, 83, 6, receipt);
+			addManualMirror(f, 82, 5, f.receipt);
+			const job = f.replies.get(
+				"actions/runs/83/attempts/1/jobs?per_page=100",
+			)[0].jobs[0];
+			const [upload] = job.steps;
+			const completedUpload = { ...upload, conclusion };
+			job.steps = [
+				waitsForUpload
+					? { ...upload, status: "pending", conclusion: null }
+					: completedUpload,
+			];
+			const reads = [];
+			const read = f.actions.read;
+			f.actions.read = (artifact, file) => {
+				if (file === "mirror-receipt.json")
+					reads.push(artifact.workflow_run.id);
+				return read(artifact, file);
+			};
+			let waits = 0;
+
+			await f.execute(() => {
+				assert.equal(++waits, Number(waitsForUpload));
+				assert.deepEqual(reads, []);
+				job.steps = [completedUpload];
+			});
+
+			assert.equal(waits, Number(waitsForUpload));
+			assert.deepEqual(reads, expectedReads);
+			assert.deepEqual(f.mirrorDispatches, []);
+			assert.equal(
+				JSON.parse(readFileSync(f.output, "utf8")).source.releaseRun,
+				71,
+			);
+		});
+	}
+}
+
 test("a parent retry consumes a manual mirror that finished after the parent timed out", async (t) => {
 	const f = fixture(t);
 	f.mirrors.length = 0;
