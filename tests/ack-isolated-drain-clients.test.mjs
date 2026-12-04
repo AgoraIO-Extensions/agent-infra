@@ -220,18 +220,37 @@ test("Helm drain uses the previous admission pair and release history within the
 	const live = new Map();
 	const writes = [];
 	const readsHistory = [];
+	const readOriginalAdmission = new Set();
 	let phase = "plan-without-history";
-	const patches = new Set([
-		...["api", "worker"].map((name) =>
-			resourcePath({
-				kind: "Deployment",
-				metadata: { name: `agent-infra-${name}` },
-			}),
-		),
-		...["MutatingAdmissionPolicy", "MutatingAdmissionPolicyBinding"].map(
-			(kind) => allowedAdmission(kind, "eci"),
-		),
-	]);
+	const deployments = ["api", "worker"].map((name) =>
+		resourcePath({
+			kind: "Deployment",
+			metadata: { name: `agent-infra-${name}` },
+		}),
+	);
+	const originalAdmission = [
+		"MutatingAdmissionPolicy",
+		"MutatingAdmissionPolicyBinding",
+	].map((kind) => allowedAdmission(kind, "eci"));
+	const patches = new Set([...deployments, ...originalAdmission]);
+	const helmVersion = execFileSync(
+		"helm",
+		["version", "--template", "{{.Version}}"],
+		{
+			encoding: "utf8",
+		},
+	).trim();
+	// Helm 3.18.5 merges these unstructured objects against the stored manifest and
+	// resends ownership. Helm 3.22.1 recognizes the native v1 types and includes live
+	// ownership in its three-way merge, so the unchanged pair needs no PATCH.
+	const expectedPatches = {
+		"v3.18.5": [...deployments, ...originalAdmission],
+		"v3.22.1": deployments,
+	}[helmVersion];
+	assert(
+		expectedPatches,
+		`Drain write set is unverified for Helm ${helmVersion}`,
+	);
 	const creates = new Set(
 		["ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"].map(
 			(kind) => allowedAdmission(kind, "network-compute"),
@@ -240,6 +259,8 @@ test("Helm drain uses the previous admission pair and release history within the
 	const fixture = await clientFixture(t, (method, url, body) => {
 		const path = url.pathname;
 		if (method === "GET") {
+			if (phase === "apply" && originalAdmission.includes(path))
+				readOriginalAdmission.add(path);
 			if (path === secrets) {
 				readsHistory.push([phase, url.searchParams.get("labelSelector")]);
 				if (phase === "plan-without-history") return failure(403);
@@ -329,6 +350,14 @@ test("Helm drain uses the previous admission pair and release history within the
 		objects.map((obj) => JSON.stringify(obj)).join("\n---\n");
 	const original = render("new");
 	const desired = render("drain");
+	for (const path of originalAdmission) {
+		const before = original.find((item) => resourcePath(item) === path);
+		assert(before, `Original admission object missing at ${path}`);
+		assert.deepEqual(
+			desired.find((item) => resourcePath(item) === path),
+			before,
+		);
+	}
 	const previous = {
 		name: release,
 		namespace,
@@ -424,7 +453,11 @@ test("Helm drain uses the previous admission pair and release history within the
 				writes.filter(([verb]) => verb === method).map(([, path]) => path),
 			),
 		].sort();
-	assert.deepEqual(observed("PATCH"), [...patches].sort());
+	assert.deepEqual(
+		[...readOriginalAdmission].sort(),
+		[...originalAdmission].sort(),
+	);
+	assert.deepEqual(observed("PATCH"), [...expectedPatches].sort());
 	assert.deepEqual(
 		observed("POST"),
 		[...creates, `${secrets}/${history(32)}`].sort(),
