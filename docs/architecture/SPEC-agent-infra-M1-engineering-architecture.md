@@ -5682,9 +5682,11 @@ release 并列部署独立 Adapter，保留原生 API、OIDC、PostgreSQL、Redi
   首次候选固定使用供应方已发布 Chart 0.2.7 对应的 Git commit `5c3f22d1d4b7d264290a6a1a6105544b08bfbb61`
   及 `agents-anywhere` Chart 路径。对照发布回执的 OCI manifest
   `sha256:04c050c521d660eba172c74f73a2a06d7e4684368d672172e98b5b62e715c80c` 和 Chart 包
-  `sha256:64efb5ab420beed10ff2f1f1f337e02745f1f4ba5efba3b23b9e7221366f3dc8`，比较 Git 来源与包内的
-  Chart 元数据、values 和模板文件。比较 `Chart.yaml` 的解析值，其他文件逐字节比较。
-  Portal 实际采用 Git Chart，发布包只作来源证明。私有仓只保存环境配置和受保护材料引用，不新增部署逻辑或 chart。
+  `sha256:64efb5ab420beed10ff2f1f1f337e02745f1f4ba5efba3b23b9e7221366f3dc8` 核对实际加载的完整 Chart
+  文件清单和内容。比较 `Chart.yaml` 的解析值，其余文件逐字节比较。已比对的 16 个文件只覆盖发布包文件。
+  该 Git Chart 目录包含受保护材料目录，且没有 `.helmignore`。启用前由供应方验证实际 Portal/Demeter 加载
+  边界，确认完整清单与发布包一致，且材料未进入加载、归档或渲染。无法证明排除材料时暂停 Portal 候选。
+  Portal 实际采用 Git Chart，发布包只作来源证明。私有仓只保存环境配置和受保护材料引用。
 - **镜像。** 使用已发布的 Adapter，source `17da63a6f600c844d5365290c1e754ae2554a6b2`。固定引用如下，发布时核对实际 Pod 的镜像 digest。
 
   ```text
@@ -5695,11 +5697,13 @@ release 并列部署独立 Adapter，保留原生 API、OIDC、PostgreSQL、Redi
   `worker-token` 和独立操作 PVC `agents-anywhere-adapter-operations`，两者由受保护材料入口预先供应。
   Secret 只读挂载到 `/run/agents-anywhere`，PVC 挂载到 `/var/lib/agents-anywhere-adapter`。
   Adapter 使用单副本 Recreate 并禁用 ServiceAccount Token 自动挂载。员工与设备、Runtime、项目的映射
-  及认证复用原获准材料。原生应用 Secret 仍由 Chart 渲染。Portal 的 Git values file 标记为非秘密，
-  须先核实原生机密可沿已批准的供应渠道进入 Demeter 渲染，且现有 Secret 语义和生效值保持一致。
-  该核对是 Portal 路径的启用条件，覆盖 Chart 中必须提供的服务器、数据库与 Redis 凭据。
-  优先复用已有私有配置和受保护渲染。缺少当前支持的秘密供应方式时暂停启用 Portal。
-  明文不得作为 Git values、Portal task override 或普通配置进入发布。
+  及认证复用原获准材料。原生 Chart 把服务器、数据库与 Redis 等凭据渲染为 Secret 的 `stringData`，
+  Portal 的 Git values file 标记为非秘密。优先复用原受保护渲染，核对现有 Secret 语义和生效值。
+  在启用 Portal 前，供应方须证明秘密沿获准私有渠道供给，明文不会进入 Portal 请求载荷、Git values、
+  release/cluster custom values、task override 或 Portal/Demeter 服务端日志、错误和审计记录。
+  Portal 会保存 Demeter 返回的 Diff、Manifests 和 Updates，并可经任务详情查询。须验证预检和提交产物在
+  进入 Portal 持久化、日志和详情响应之前已移除凭据，包含 Secret 与 diff 中的历史值。CI 侧脱敏不能替代
+  上游保护。任何一段缺少获准路径的证据即暂停 Portal 候选。
 - **兼容与写入范围。** 对 Kubernetes 1.16.14 检查渲染清单及实际 discovery/准入，包括旧版 Ingress、
   PodDisruptionBudget 与现有 Kong CRD。预检核对原生对象、服务配置和已有卷的保留，确认候选差异仅包含
   获准的 Adapter Workload、Service、路由及具名材料。共享 namespace 中，顶层 create 不能由

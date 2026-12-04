@@ -568,18 +568,23 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
   执行器、私有配置或发布记录来源无法核实即拒绝。入口无 URL、selector、`release_override` 或 values 输入。
 - 受保护 job 使用仅允许 `main` 的 GitHub Environment `agents-anywhere-hci-production`，写入沿用供应方
   原有发布审批。job 在公司受控网络的单次 self-hosted runner 上运行，固定标签为 `agents-anywhere-hci-publish`。
-  优先复用原批准的执行基础设施。实际 runner、网络和 Environment
-  规则须在写入前验证。复用已有受保护材料入口及其访问控制，将取材授权绑定到本仓库、上述 workflow、
-  受保护 main、Environment 和已批准的具体操作。若原入口基于 GitHub OIDC，取材端核对 issuer、专用 audience、
-  仓库身份、`ref`、`workflow_ref`、事件、Environment 和有效期。runner 标签及 job 里的分支判断不能代替
-  取材端授权。普通 PR、fork、其他 workflow 和 Environment 均不得取得材料。材料仅在批准的执行过程中，经
-  受保护入口按具名文件只读交付或在进程内读取。runner 基础镜像与注册环境不携带这些材料。
+  优先复用原批准的执行基础设施。装配时回读 runner 调度范围和 Environment 规则。仓库级 runner 可能被
+  其他 job 调度，标签和 job 分支判断不构成隔离。若不能在调度端隔离不受信任的 job，须验证这些 job
+  到敏感内网服务的访问受隔离，受保护端点独立鉴权。复用已有受保护材料入口，将取材授权绑定到
+  本仓库、上述 workflow、受保护 main、Environment 和已批准的具体操作。若原入口基于 GitHub OIDC，
+  取材端核对 issuer、专用 audience、仓库身份、`ref`、`workflow_ref`、事件、Environment 和有效期。
+  普通 PR、fork、其他 workflow 和 Environment 均不得取得材料。材料仅在批准的执行过程中，经受保护入口
+  按具名文件只读交付或在进程内读取。runner 基础镜像与注册环境不携带这些材料。
 - Portal 调用优先复用原获准的服务机器人。执行器从受保护入口读取该身份的认证材料，仅在进程内用于经 TLS
   验证的固定 Portal origin，请求不跟随跳转。用 `userinfo` 回读实际主体与 project/env 权限，对照私有配置
-  中登记的稳定主体及 ID。该源码的任务路由要求 project 写角色，创建和 dryrun 核对 env 的 `dryrun`，
-  commit 核对 `commit`。普通 project developer 按实际 `prod` env ID 授权两项，避免 project admin、
-  全环境授权或 scale 权限。Portal 由服务端以调用者身份发起 Demeter 操作。授权实际覆盖项目环境，
-  单 release 限制由执行器和供应方写入控制实施。若授权方要求凭据自身严格限定单 release，须先验证服务端限制。
+  中登记的稳定主体及 ID。启用前由 Portal 与 Demeter 负责人分别确认下列实际获准范围：
+  - 任务使用 project 写角色。创建和 dryrun 核对实际 env ID 的 `dryrun`，commit 核对 `commit`。
+    以该 env 的普通 project developer 授权为基准，任务权限没有单 release 粒度。
+  - 配置登记与 cluster custom values 使用各自的 project 角色和 env 检查。发布负责人核对部署主体的实际配置
+    权限，并沿既有获准配置通道管理登记。发布入口只回读配置，不调用配置写端点。
+  - Portal 服务端以调用者身份建立 Demeter session。部分操作仅经 Portal project 写检查即委派下游。
+    核对 Demeter 对实际主体的 AppSuite、cluster、release 和操作授权。执行器的固定目标检查约束本入口。
+    若授权方要求凭据本身具备单 release 隔离，须先取得服务端限权证据。
 - `prepare` 由同一 workflow 通过获准的供应方材料执行器供应两件具名对象。优先复用既有受保护写入入口。
   材料执行器以获准的机器身份使用 HCI Kubernetes API，校验 cluster 身份、namespace UID 和待发布候选，
   只接受固定 Secret/PVC 的具体操作，回读保存 UID、resourceVersion、材料版本引用与存储规格。
@@ -601,8 +606,8 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 | 操作 | 方法和路径 | 输入与校验 |
 | --- | --- | --- |
 | 身份 | `GET /api/rest/oauth/userinfo` | 核对返回主体、project/env 授权 |
-| 集群和 release | `GET /api/rest/projects/{project}/envs/{env}/clusters`、`GET /api/rest/projects/{project}/envs/{env}/releases/{release}` | 核对集群映射、release ID、Chart 和生效配置来源 |
-| 创建 | `POST /task` | 固定 `env`、`release`、单元素 `selector`，加已持久化的 `task_id`，`skip_dry_run: false` |
+| 集群和 release | `GET /api/rest/projects/{project}/envs/{env}/clusters`、`GET /api/rest/projects/{project}/envs/{env}/releases/{release}` | 核对集群映射、release ID、Chart 和 release 配置。追加 `/setting/clusters/custom_values` 回读目标 cluster 的配置 |
+| 创建 | `POST /task` | 固定 `env`、`release`、单元素 `selector`，加已持久化的 `task_id`，`skip_dry_run: false`。默认制品锁定时附空 `release_override: {}` |
 | 预检 | `POST /dryrun` | 同一 `task_id`，随后查询至 `dryrun-successful` |
 | 提交 | `POST /commit` | 同一 `task_id` 与 `skip_dry_run: false`，已经成功预检且候选未漂移 |
 | 查询 | `GET /task/{task_id}`、`GET /task` | 详情用于原任务恢复，列表用于核对供应方占用 |
@@ -614,22 +619,40 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 `latest_commit_configuration`、`task_info.release`、`deployment_dryrun_params`、`dryrun_status`、
 `deployment_status` 和 `status`。同 ID 的创建可合并、修改既有任务，任务详情也必须由客户端重新核对归属。
 
+#### Portal 候选登记
+
+创建使用 Portal 当前登记的 release。Portal 从 Chart 同一 repo、同一 commit 取 `values_files`，
+并叠加 release、目标 cluster 的 custom values 和登记的制品。发布负责人在同一排他窗口内通过原获准
+配置通道准备登记。执行器在创建前回读，核对 release ID、Chart repo/path/branch/exact commit、values
+文件及有效配置与经评审候选一致，且实际 Chart 加载和秘密保护通过
+[工程 Spec §21.2.2](SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
+私有候选 commit 只用于核对。登记使用 `latest`、来源或配置不匹配、无法证明有效配置已采用时拒绝创建。
+创建沿用回读的登记，省略 `app_version`。登记同时启用「始终用默认制品」和「禁止修改默认制品」时，
+固定源码会访问 `release_override.service_artifacts`，执行器按该分支生成空对象 `release_override: {}`。
+其他情况省略该字段。任何调用方均不能提供覆盖内容。
+
 #### 计划、提交与恢复
 
 1. `prepare`、`plan`、`apply` 共用 `agents-anywhere-hci-publish` Actions concurrency，运行中不取消。
    供应方发布负责人还须从原 Portal、原流水线与直接运维通道核对排队、运行、未决任务，取得涵盖这些写入者的
-   排他窗口。执行器回读窗口归属并记录候选，窗口持续到现场确认完成或未知写入已对账。
-   Actions 只串行本仓入口。无法验证外部占用、排他窗口或未决任务时停止写入。
-2. 从源和现场生成不可变计划，绑定执行器 SHA、已评审的私有配置 commit、Chart Git repo/path/commit、
-   Chart 0.2.7 发布包摘要、Adapter 镜像 digest、Portal 主体和完整目标、现行 Helm revision、具名材料版本
-   与对象身份、允许的差异和候选摘要。首次核对时的现场基线为 Chart 0.2.5 / revision 23，每次计划以
-   实时回读为准。先持久保存计划、排他窗口和分配的 task ID，再调用 Portal。
+   排他窗口。Portal 任务列表须读完所有匹配页，并核对未决任务。执行器回读窗口归属并记录候选，
+   窗口持续到现场确认完成或未知写入已对账。Actions 只串行本仓入口。无法验证外部占用、排他窗口
+   或未决任务时停止写入。
+2. 按[本章 Release Candidate 合同](#10-安全与验证)和 [Daily Gate](#722-daily-gate-与回归样本)，
+   把 Adapter 作为本次发布的 App，绑定其 exact source SHA、镜像 digest 和发布回执、合入 PR 的 head
+   和检查回执，以及同一 App SHA 的成功 Daily 回执。复用现行同源验证，缺回执时等待该 SHA 验证通过。
+   计划同时绑定执行器 SHA、已评审的私有配置 commit、Chart Git repo/path/commit 与发布包摘要、Portal
+   主体和完整目标、现行 Helm revision、具名材料版本与对象身份、允许的差异和候选摘要。
+   首次核对时的现场基线为 Chart 0.2.5 / revision 23，每次计划以实时回读为准。先持久保存计划、
+   排他窗口和分配的 task ID。在窗口内首次 POST 前查原 ID，只有按现场确认的查询合同取得明确不存在的
+   结果才可创建。ID 已存在或无法确认时按当前候选持久记录对账，不覆盖旧任务。
    计划、阶段、每次写入意图与结果存入受保护执行端的持久记录，以版本条件更新。恢复按候选查询同一记录，
    不依赖 runner 磁盘、GitHub Artifact 或仅有的 Portal ID。摘要使用固定字段的规范编码。敏感字段以内部
    版本引用绑定。记录任务的创建者、目标和有效候选摘要，状态推进与配置漂移分别校验。
-3. 创建后回读原任务绑定与有效配置，再发送 dryrun。预检会写 Portal 的任务状态和产生供应方预检记录。
-   确认 `dryrun-successful` 及具体差异符合计划后才允许 `apply`。apply 在同一排他窗口重验身份、目标、
-   私有候选、原生配置和发布 revision、Chart/镜像、材料及任务内容和预检结果。任务变为 `modified`、
+3. 创建后回读 `created` 状态下的任务绑定与有效配置，再发送 dryrun。预检会产生状态 `dryrun-running`
+   和供应方预检记录。Portal 的 commit 遇到 `dryrun-successful` 会复用已有预检。客户端必须先读到该状态，
+   核实预检结果及差异符合计划，再提交。apply 在同一排他窗口重验身份、目标、Portal 登记、私有候选、
+   原生配置、Helm revision、Chart/镜像、同源发布回执、材料及任务和预检结果。任务变为 `modified`、
    作者/配置/目标变动、候选漂移、预检失败，或无法取得相同证据时拒绝提交。
 4. 提交前持久记录对原 task 的提交意图。响应断开、超时、runner 重启或结果不明时，查询原 task 和现场
    release。执行器不得新建 task 或再次发送 commit。创建和 dryrun 的未决结果也先沿原 task 对账，
@@ -644,9 +667,9 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 
 | 责任方 | 写入前需要补齐的现场输入 |
 | --- | --- |
-| 供应方发布负责人、Portal Project Admin | 确认目标登记、现有可复用主体的 project/实际 env 权限和供应方其他写入通道的占用控制。经核实缺失才补最小登记或角色。 |
-| 仓库管理员、执行设施负责人 | 配置上述 workflow 的 Environment、runner 和受保护持久记录，核实原取材门禁。确认实际连通性、精确授权和拒绝非受信任 job。 |
-| 供应方材料与基础设施负责人 | 提供可执行的受保护材料入口和原材料引用，发出具名对象回执，核实原生秘密的原保护方式。实际缺少授权时，由 HCI/Demeter 管理员补齐相应权限。 |
+| 供应方发布负责人、Portal Project Admin | 确认目标及候选登记、实际 task 与配置授权和其他发布通道的占用控制。经核实缺失才补最小登记或角色。 |
+| 仓库管理员、执行设施负责人 | 配置 Environment、runner 和受保护持久记录，核实取材门禁、调度边界与敏感内网访问隔离。 |
+| 供应方材料与基础设施负责人 | 验证 Demeter 的实际授权、Chart 完整加载清单及秘密保护。提供受保护材料入口、原材料引用及具名回执。实际缺少授权时，由 HCI/Demeter 管理员补齐相应权限。 |
 
 这些是启用条件。源码合同已确认接口形状。实际 Portal 登记、主体、执行位置与取材授权、其他通道的排他窗口、
 Portal 渲染沿用原秘密供应方式的证明和材料回读仍待装配。缺任一前置时，在创建 Portal task 前拒绝，
