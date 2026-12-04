@@ -1379,6 +1379,32 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 若既有授权无法限制临时 Secret 的读写范围，保留资格启用缺口用于现场核对。
 私有文件和子进程输出留在该次执行器的私有临时目录，候选采用回执按以下合同交付。
 
+#### 固定恢复候选的发布顺序
+
+发布 Agent 为原安装具名回执目标授予下述最小权限，向原维护供给加入
+`codex-recovery-job.json`，再从受保护 main 执行 `qualify-codex-recovery`。
+该 job 继续引用原资格用途凭据，镜像绑定来自固定恢复修复的官方发布
+`46897568586/1`。App 与原活动 Codex 继续沿 `maintenance.json` 独立核对。
+具名回执先登记本次测量操作；已有登记时应沿原操作核实，不能重新发起测量。
+
+采用沿原安装受保护发布窗口执行。对候选取得原目录发布运维身份的批准和 prepared 记录后，
+提供 `ACK_4405_CANDIDATE_OPERATION`（资格 workflow 的 `run/attempt`）及
+`ACK_4405_RECOVERY_CATALOG_FILE`（原私有发布供给内的 JSON）。后者固定 `schemaVersion: 1`、
+`operation`、`installationId`、`namespaceUid`、`sourceCommit`、`targetImageDigest`、
+`publicationId`、`catalogRevision` 和有前序时的 `previousPublicationId`。
+用于部署前网络过渡核对的 `app` 含原 App 正式发布的 `source`、`run`、`attempt`。
+
+1. 通过当前已评审代码执行原安装的 `deploy --codex-trial`，沿原私有 Helm 值渲染目标。
+   `ACK_SOURCE_SHA`、App 与 RuntimeHost 清单仍绑定原 App 发布，模板清单及已核实的试验
+   目标文件绑定候选源码。切换前现有网络门禁查验已成功交付的回执、原活动 Worker、
+   目标 Codex 绑定和 prepared 记录。先前修复的 RuntimeHost digest 继续按原供给写入目标。
+2. 用当前已评审代码运行 `runtime-inputs.ts apply` 并保留 `--codex-trial`。
+   此阶段的 `ACK_SOURCE_SHA` 对应候选；使用原安装批准的启动、登录、容量及模板期望输入。
+   模板期望保留原格式，采用器从具名回执读取候选、模型预检和容量原始字节。
+   原 Secret 版本检查和 API/Worker 实际回读通过后，沿同一 prepared 记录激活目录。
+3. 中断或激活结果不明时用同一输入运行 `runtime-inputs.ts catalog-status`，只核对原发布
+   状态。停止态原会话须从原授权入口恢复，后续业务验收继续核对原分配和原 PVC。
+
 #### 候选回执交付合同
 
 原安装供给维护者通过原私有渠道预置 `ack-community-m1-4405` 内的具名 Secret

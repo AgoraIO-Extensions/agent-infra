@@ -2,17 +2,20 @@ import { paseoTemplateEvidence } from "./paseo-template.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
 import { prepareBootstrapInputs } from "./bootstrap-inputs.ts";
 import { codexAcsPlacementV1, renderedCodexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
+import { candidateReceiptName, readRecoveryCandidate, recoveryNamespace } from "./isolated-recovery-candidate.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 import { assertTemplateCapacityReceipt, readSingleAgentTemplateValidationInput, readTemplateValidationAdoptionInputs, validateTemplateValidationExpectations } from "./template-validation.mjs";
 import { readSingleAgentSessionCompute, runSingleAgentTemplatePreflight } from "./template-model-preflight.mjs";
 import { adoptTemplateValidationV2, parseAdoptedTemplateValidationV2, templateValidationContextV1Schema } from "../../packages/model-catalog/dist/index.mjs";
+import { runRecoveryCatalogPhase } from "./isolated-recovery-release.ts";
 import { assertWorkerCapacityPolicy, currentCapacityEvidence, parseRetainedTemplateMeasurements, validateCapacityBindings, validateRetainedTemplateCapacity } from "./workload-capacity.ts";
 import { ApiRolloutObservationError, apiReplicaTarget, apiRolloutTools, observeApiRollout } from "./api-rollout-observation.ts";
 import { prepareReserveInput, readReserveApi, readReserveWorker } from "./session-reserve-inputs.ts";
@@ -28,6 +31,7 @@ type Files = {
 	bootstrap: string;
 	templates: string;
 	templateImages?: string;
+	recoveryOperation?: string;
 	capacity: string;
 	requests: string;
 	login?: string;
@@ -39,7 +43,7 @@ type PublicationProgress = {
 	objects?: Array<{kind: string; name: string; uid: string; resourceVersion: string; state: "attempted" | "verified"}>;
 };
 const failureCodes = new Set([
-	"RUNTIME_INPUTS_INVALID", "RUNTIME_INPUT_COMPUTE_DRIFT", "RUNTIME_INPUT_CODEX_CONSUMER_INVALID", "RUNTIME_INPUT_LOGIN_REQUIRED", "RUNTIME_INPUT_CLUSTER_DRIFT",
+	"RUNTIME_INPUT_RECOVERY_CANDIDATE_INVALID", "RUNTIME_INPUT_RECOVERY_CATALOG_UNCONFIRMED", "RUNTIME_INPUTS_INVALID", "RUNTIME_INPUT_COMPUTE_DRIFT", "RUNTIME_INPUT_CODEX_CONSUMER_INVALID", "RUNTIME_INPUT_LOGIN_REQUIRED", "RUNTIME_INPUT_CLUSTER_DRIFT",
 	"RUNTIME_INPUT_TRIAL_TARGET_INVALID", "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID", "RUNTIME_INPUT_TRIAL_TEMPLATE_CONFLICT", "RUNTIME_INPUT_RESERVE_CONSUMER_MISMATCH", "RUNTIME_INPUT_TRIAL_CONSUMER_INVALID",
 	"RUNTIME_INPUT_NAMESPACE_OWNER_INVALID", "RUNTIME_INPUT_NAMESPACE_DRIFT",
 	"RUNTIME_INPUT_SECRET_MISSING", "RUNTIME_INPUT_SECRET_UNAVAILABLE", "RUNTIME_INPUT_SECRET_OWNER_INVALID",
@@ -289,9 +293,9 @@ function containsRenderedSpec(actual: any, expected: any): boolean {
 	return actual === expected;
 }
 
-async function prepare(files: Files, rendered: string, sourceSha: string, kubectl: Kubectl, loginTrialTarget?: unknown) {
+async function prepare(files: Files, rendered: string, sourceSha: string, kubectl: Kubectl, loginTrialTarget?: unknown, recoveryTemplates?: unknown) {
 	const bootstrap = await privateJson(files.bootstrap);
-	const templates = await privateJson(files.templates);
+	const templates = recoveryTemplates ?? await privateJson(files.templates);
 	const capacity = await privateJson(files.capacity);
 	const requests = await privateJson(files.requests);
 	assert(/^[a-f0-9]{40}$/u.test(sourceSha) && templates.sourceSha === sourceSha && capacity.sourceSha === sourceSha);
@@ -575,20 +579,24 @@ export type PublicationOptions = { successor?: boolean };
 
 export async function publishRuntimeInputs(files: Files, rendered: string, sourceSha: string, kubectl: Kubectl, apply = false, timeout = "300s", options: PublicationOptions = {}) {
 	const progress: PublicationProgress = { phase: "preflight", mutationStatus: "not-applied" };
+	let recoveryDirectory: string | undefined;
 	try {
 		assert(!apply || files.login, "RUNTIME_INPUT_LOGIN_REQUIRED");
 		assert(!apply || !options.successor, "RUNTIME_INPUTS_INVALID");
 		assert(!(files.codexTrial && files.externalServiceTrial), "RUNTIME_INPUT_TRIAL_TARGET_INVALID");
 		// Both isolated scopes use the same Codex-only gates, with distinct fixed targets.
 		const scoped = files.externalServiceTrial ? { ...files, codexTrial: true } : files;
-		const result = await publishRuntimeInputsWithProgress(scoped, rendered, sourceSha, kubectl, apply, timeout, progress, options.successor === true);
+		if (files.recoveryOperation) recoveryDirectory = await mkdtemp(join(tmpdir(), "ack-4405-adoption-"));
+		const result = await publishRuntimeInputsWithProgress(scoped, rendered, sourceSha, kubectl, apply, timeout, progress, options.successor === true, recoveryDirectory);
 		return { ...result, mutationStatus: progress.mutationStatus };
 	} catch (error) {
 		throw new RuntimeInputPublicationError(error, progress);
+	} finally {
+		if (recoveryDirectory) await rm(recoveryDirectory, { recursive: true, force: true });
 	}
 }
 
-async function publishRuntimeInputsWithProgress(files: Files, rendered: string, sourceSha: string, kubectl: Kubectl, apply: boolean, timeout: string, progress: PublicationProgress, successor = false) {
+async function publishRuntimeInputsWithProgress(files: Files, rendered: string, sourceSha: string, kubectl: Kubectl, apply: boolean, timeout: string, progress: PublicationProgress, successor = false, recoveryDirectory?: string) {
 	// Operator-provided authority, independent of the bootstrap and measurement files.
 	const trusted = files.codexTrial && files.trustedTrialTarget
 		? templateValidationContextV1Schema.parse(await privateJson(files.trustedTrialTarget)) : undefined;
@@ -602,7 +610,33 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 			ns.metadata.labels?.[ownerLabel] === trusted.installationId && !ns.metadata.deletionTimestamp, "RUNTIME_INPUT_TRIAL_TARGET_INVALID");
 	}
 	const loginTrialTarget = files.externalServiceTrial ? trusted : undefined;
-	const plan = await prepare(files, rendered, sourceSha, kubectl, loginTrialTarget);
+	let recovery: Awaited<ReturnType<typeof readRecoveryCandidate>> | undefined;
+	if (files.recoveryOperation) {
+		try {
+			assert(trusted?.namespace === recoveryNamespace && recoveryDirectory && files.templateImages && !successor);
+			const images = await privateJson(files.templateImages);
+			const declared = await privateJson(files.templates);
+			const image = images.images?.codex;
+			assert(images.schemaVersion === 1 && images.platform === "linux/amd64" && images.commitSha === sourceSha &&
+				image?.repository === "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex" &&
+				declared.sourceSha === sourceSha && declared.templates?.length === 1);
+			recovery = await readRecoveryCandidate(
+				() => JSON.parse(kubectl(["-n", recoveryNamespace, "get", "secret", candidateReceiptName, "-o", "json"])),
+				trusted, files.recoveryOperation, image.digest, recoveryDirectory,
+			);
+			const { validationFile, preflightFile, ...expected } = recovery.expected.templates[0]!;
+			const { validationFile: _validation, preflightFile: _preflight, ...configured } = declared.templates[0];
+			assert(isDeepStrictEqual(configured, expected) && typeof validationFile === "string" && typeof preflightFile === "string");
+			recovery.expected.minValidityMs = Math.max(declared.minValidityMs, recovery.expected.minValidityMs);
+		} catch {
+			throw new Error("RUNTIME_INPUT_RECOVERY_CANDIDATE_INVALID");
+		}
+	}
+	const assertRecoveryReceipt = () => {
+		try { recovery?.assertCurrent(); }
+		catch { throw new Error("RUNTIME_INPUT_RECOVERY_CANDIDATE_INVALID"); }
+	};
+	const plan = await prepare(files, rendered, sourceSha, kubectl, loginTrialTarget, recovery?.expected);
 	const { namespace, clusterUid, installationId } = plan.bootstrap;
 	const read = (kind: string, name: string, scoped = true) => JSON.parse(kubectl([
 		...(scoped ? ["-n", namespace] : []), "get", kind, name, "-o", "json",
@@ -634,6 +668,7 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 		assert(isDeepStrictEqual(templateValidationContextV1Schema.safeParse(target).data, validationContext), "RUNTIME_INPUT_CAPACITY_TARGET_INVALID");
 	const adoptionInputs = await readTemplateValidationAdoptionInputs(plan.templates, validationContext, files.codexTrial, Boolean(plan.acs));
 	const assertCandidateFiles = async () => {
+		assertRecoveryReceipt();
 		for (const input of adoptionInputs) {
 			assert.deepEqual(await privateBytes(input.validationFile), input.candidateBytes, "RUNTIME_INPUT_LOCAL_DRIFT");
 			assert.deepEqual(await privateBytes(input.preflightFile), input.preflightBytes, "RUNTIME_INPUT_LOCAL_DRIFT");
@@ -812,8 +847,8 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 				bindingOnly, acsRepository: plan.acsRepository, acsPlacement: plan.acs, externalServiceTrial: files.externalServiceTrial === true };
 			const probe = await readFile(new URL("./trial-consumer-readback.mjs", import.meta.url), "utf8");
 			for (const pod of pods) {
-				if (plan.acs) {
-					if (component === "worker") assert.deepEqual(codexAcsPlacementV1({metadata:pod.metadata,spec:{template:{spec:pod.spec}}}, namespace), plan.acs);
+				if (plan.acs || recovery) {
+					if (plan.acs && component === "worker") assert.deepEqual(codexAcsPlacementV1({metadata:pod.metadata,spec:{template:{spec:pod.spec}}}, namespace), plan.acs);
 					for (const spec of [current.spec.template.spec, pod.spec]) assert.equal(spec.containers.find((c: any) => c.name === containerName)?.image, consumer.image);
 					const runningId = pod.status?.containerStatuses?.find((c: any) => c.name === containerName)?.imageID;
 					assert(typeof runningId === "string" && runningId.split("@").at(-1) === consumer.image.split("@")[1]);
@@ -966,7 +1001,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const codexTrial = scope === "--codex-trial";
 		const externalServiceTrial = scope === "--external-service-trial";
 		const { ACK_SOURCE_SHA: source, ACK_KUBECONFIG: kubeconfig, ACK_NAMESPACE: namespace } = process.env;
-		assert(["plan", "apply", "successor-plan"].includes(mode) && source && kubeconfig && namespace);
+		assert(["plan", "apply", "successor-plan", "catalog-check", "catalog-status"].includes(mode) && source && kubeconfig && namespace);
 		const successorFile = process.env.ACK_RUNTIME_INPUT_SUCCESSOR_FILE;
 		if (mode === "successor-plan") {
 			assert(successorFile, "RUNTIME_INPUTS_INVALID");
@@ -976,44 +1011,69 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		}
 		assert((await privateJson(bootstrap)).namespace === namespace);
 		const run: Kubectl = (args, input) => execFileSync("kubectl", ["--kubeconfig", kubeconfig, ...args], {
-			input, encoding: "utf8", timeout: args.includes("rollout") ? 310_000 : args.includes("exec") ? 60_000 : 30_000,
+			input, encoding: "utf8", timeout: args.includes("rollout") || args.includes("--input-type=module-typescript") ? 310_000 : args.includes("exec") ? 60_000 : 30_000,
 			maxBuffer: 16 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 		});
 		const manifest = await readFile(rendered, "utf8");
 		const files = { codexTrial, externalServiceTrial, trustedTrialTarget: process.env.ACK_TRUSTED_TRIAL_TARGET_FILE,
-			templateImages: process.env.ACK_TEMPLATE_IMAGE_MANIFEST, bootstrap, templates, capacity, requests,
+			templateImages: process.env.ACK_TEMPLATE_IMAGE_MANIFEST, recoveryOperation: process.env.ACK_4405_CANDIDATE_OPERATION, bootstrap, templates, capacity, requests,
 			login: process.env.ACK_LOGIN_BOOTSTRAP_FILE || undefined, reserves: process.env.ACK_SESSION_RESERVES_FILE || undefined };
-		const publish = async () => {
-			operationStarted = true;
-			return appliedResult = await publishRuntimeInputs(files, manifest, source, run, mode === "apply", undefined, { successor: mode === "successor-plan" });
-		};
-		if (mode === "apply") {
-			assert(process.env.ACK_LOGIN_BOOTSTRAP_FILE, "RUNTIME_INPUT_LOGIN_REQUIRED");
-			await publishRuntimeInputs(files, manifest, source, run, false);
-		}
-		const observed = mode === "apply" ? await observeApiRollout({ ...apiRolloutTools(kubeconfig, namespace, 600_000), sourceSha: source, desiredReplicas: apiReplicaTarget(manifest), timeoutMs: 600_000 }, publish) : null;
-		let result: any = observed ? { ...observed.value, apiRollout: observed.receipt } : await publish();
-		if (mode === "successor-plan") {
-			const { successor: candidate, ...summary } = result;
-			assert(candidate, "RUNTIME_INPUTS_INVALID");
-			await writeFile(successorFile!, jsonBytes(candidate), { mode: 0o600, flag: "wx" });
-			result = { ...summary, successorSha256: hash(jsonBytes(candidate)),
-				successorSecrets: candidate.secrets.map(({ data: _data, ...entry }: any) => entry) };
-		}
-		let reserveConsumersVerified = false;
-		if (mode === "apply" && process.env.ACK_SESSION_RESERVES_FILE) {
-			const input = await privateJson(bootstrap);
-			const expected = await privateJson(process.env.ACK_SESSION_RESERVES_FILE);
-			const documents = parseAllDocuments(manifest).map((doc) => doc.toJSON());
-			for (const component of ["api", "worker"] as const) {
-				const deployment = documents.find((doc) => doc?.kind === "Deployment" && doc.metadata?.name === `agent-infra-${component}`);
-				const readConsumer = component === "api" ? readReserveApi : readReserveWorker;
-				const actual: ReturnType<typeof readReserveWorker> | ReturnType<typeof readReserveApi> = readConsumer({ ACK_SOURCE_SHA: source, ACK_NAMESPACE: namespace, ACK_KUBECONFIG: kubeconfig }, input, configurationSecret(deployment, component), run);
-				assert(actual?.sourceSha === source && actual.configurationHash === sessionSandboxReserveDigestV1(expected) && actual.configuration?.revision === expected.revision && actual.configuration?.enabled === expected.enabled, "RUNTIME_INPUT_RESERVE_CONSUMER_MISMATCH");
+		const publicationFile = process.env.ACK_4405_RECOVERY_CATALOG_FILE;
+		const recovery = files.recoveryOperation !== undefined || publicationFile !== undefined;
+		if (recovery || mode.startsWith("catalog-"))
+			assert(codexTrial && namespace === "ack-community-m1-4405" && files.recoveryOperation && publicationFile &&
+				mode !== "successor-plan", "RUNTIME_INPUT_RECOVERY_CANDIDATE_INVALID");
+		const catalog = (phase: "check" | "activate" | "status") => runRecoveryCatalogPhase({
+			phase, run, manifest, candidateSource: source,
+			operation: files.recoveryOperation!, publicationFile: publicationFile!,
+			targetFile: files.trustedTrialTarget!, templateImages: files.templateImages!,
+		});
+		if (mode === "catalog-check" || mode === "catalog-status") {
+			const result = await catalog(mode === "catalog-check" ? "check" : "status");
+			process.stdout.write(`${JSON.stringify(result)}\n`);
+		} else {
+			const publish = async () => {
+				operationStarted = true;
+				return appliedResult = await publishRuntimeInputs(files, manifest, source, run, mode === "apply", undefined, { successor: mode === "successor-plan" });
+			};
+			if (mode === "apply") {
+				if (recovery) await catalog("check");
+				assert(process.env.ACK_LOGIN_BOOTSTRAP_FILE, "RUNTIME_INPUT_LOGIN_REQUIRED");
+				await publishRuntimeInputs(files, manifest, source, run, false);
 			}
-			reserveConsumersVerified = true;
+			const observed = mode === "apply" ? await observeApiRollout({ ...apiRolloutTools(kubeconfig, namespace, 600_000), sourceSha: source, desiredReplicas: apiReplicaTarget(manifest), timeoutMs: 600_000 }, publish) : null;
+			let result: any = observed ? { ...observed.value, apiRollout: observed.receipt } : await publish();
+			if (mode === "successor-plan") {
+				const { successor: candidate, ...summary } = result;
+				assert(candidate, "RUNTIME_INPUTS_INVALID");
+				await writeFile(successorFile!, jsonBytes(candidate), { mode: 0o600, flag: "wx" });
+				result = { ...summary, successorSha256: hash(jsonBytes(candidate)),
+					successorSecrets: candidate.secrets.map(({ data: _data, ...entry }: any) => entry) };
+			}
+			let reserveConsumersVerified = false;
+			if (mode === "apply" && process.env.ACK_SESSION_RESERVES_FILE) {
+				const input = await privateJson(bootstrap);
+				const expected = await privateJson(process.env.ACK_SESSION_RESERVES_FILE);
+				const documents = parseAllDocuments(manifest).map((doc) => doc.toJSON());
+				for (const component of ["api", "worker"] as const) {
+					const deployment = documents.find((doc) => doc?.kind === "Deployment" && doc.metadata?.name === `agent-infra-${component}`);
+					const readConsumer = component === "api" ? readReserveApi : readReserveWorker;
+					const actual: ReturnType<typeof readReserveWorker> | ReturnType<typeof readReserveApi> = readConsumer({ ACK_SOURCE_SHA: source, ACK_NAMESPACE: namespace, ACK_KUBECONFIG: kubeconfig }, input, configurationSecret(deployment, component), run);
+					assert(actual?.sourceSha === source && actual.configurationHash === sessionSandboxReserveDigestV1(expected) && actual.configuration?.revision === expected.revision && actual.configuration?.enabled === expected.enabled, "RUNTIME_INPUT_RESERVE_CONSUMER_MISMATCH");
+				}
+				reserveConsumersVerified = true;
+			}
+			if (mode === "apply" && recovery) {
+				try {
+					result = { ...result, catalog: await catalog("activate") };
+				} catch {
+					throw new RuntimeInputPublicationError(new Error("RUNTIME_INPUT_RECOVERY_CATALOG_UNCONFIRMED"), {
+						phase: "verification", mutationStatus: "applied",
+					});
+				}
+			}
+			process.stdout.write(`${JSON.stringify({ ...result, reserveConsumersVerified })}\n`);
 		}
-		process.stdout.write(`${JSON.stringify({ ...result, reserveConsumersVerified })}\n`);
 	} catch (error) {
 		const operationError = error instanceof ApiRolloutObservationError ? error.operationError : error;
 		const failure = operationError instanceof RuntimeInputPublicationError ? operationError :

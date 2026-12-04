@@ -1607,6 +1607,24 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			"update platform.agent_applications set status='stopped',desired_state='stopped',service_availability=null where agent_id=$1",
 			[original.agentId],
 		);
+		await seedPriorHistory();
+		await db.unsafe(
+			`insert into platform.session_sandbox_allocations
+				(sandbox_id, conversation_id, agent_id, actor_id, principal_type, channel_id,
+				 session_generation, resource_name, workspace_scope, status, desired_state,
+				 resource_fence, resource_observation, created_at, updated_at)
+			 values ('prior-sandbox', 'prior-session', $1, 'owner_01', 'user', 'web',
+			         1, 'prior-sandbox', 'prior-sandbox', 'stopped', 'stopped', 7,
+			         '{"status":"stopped","resources":[{"kind":"PersistentVolumeClaim","name":"prior-workspace","uid":"prior-pvc"}]}'::jsonb, now(), now())`,
+			[original.agentId],
+		);
+		const readAllocations = () =>
+			db.unsafe(
+				"select to_jsonb(s) as allocation from platform.session_sandbox_allocations s where s.agent_id=$1",
+				[original.agentId],
+			);
+		const priorAllocation = await readAllocations();
+		const priorHistory = await readPriorHistory();
 		const app = automaticApp();
 		const outbox = createPostgresOutboxStore({
 			databaseUrl: testDatabase.databaseUrl,
@@ -1644,6 +1662,20 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			expect(await response.json()).toMatchObject({
 				counts: { applied: 1, rejected: 0 },
 			});
+			expect(await readAllocations()).toEqual(priorAllocation);
+			expect(await readPriorHistory()).toEqual(priorHistory);
+			expect(
+				await db.unsafe(
+					"select count(*)::int as count from platform.conversations where agent_id=$1",
+					[original.agentId],
+				),
+			).toEqual([{ count: 1 }]);
+			expect(
+				await db.unsafe(
+					"select count(*)::int as count from platform.conversation_executions where agent_id=$1",
+					[original.agentId],
+				),
+			).toEqual([{ count: 1 }]);
 			const result = await snapshot();
 			expect(result.agent?.current_configuration_revision).toBe("8");
 			const committed = result.revisions.at(-1)?.configuration as
