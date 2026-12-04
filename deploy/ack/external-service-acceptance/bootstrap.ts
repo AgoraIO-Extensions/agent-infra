@@ -208,6 +208,8 @@ export function admissionObjects(
 					failurePolicy: "Fail",
 					matchConstraints: {
 						matchPolicy: "Equivalent",
+						namespaceSelector: {},
+						objectSelector: {},
 						resourceRules: [
 							{
 								apiGroups: [group],
