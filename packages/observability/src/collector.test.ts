@@ -9,6 +9,47 @@ afterEach(async () => {
 	await Promise.all(active.splice(0).map((item) => item.close()));
 });
 
+it("preserves generated Agent IDs only in volume sample logs", () => {
+	const logs: string[] = [];
+	const telemetry = startObservability({
+		service: "platform-worker",
+		output: new Writable({
+			write(chunk, _encoding, done) {
+				logs.push(String(chunk));
+				done();
+			},
+		}),
+	});
+	active.push(telemetry);
+	const webAgentId = `agent_${"a".repeat(64)}`;
+	const apiAgentId = `agent_api_${"b".repeat(64)}`;
+	for (const agentId of [webAgentId, apiAgentId, `${webAgentId}/private.txt`]) {
+		telemetry.record({
+			stage: "workload",
+			outcome: "failed",
+			agentId,
+			operationRef: "workspace.volume.sample",
+			volumeUsage: {
+				source: "statfs",
+				namespace: "agent-infra",
+				stopReason: "idle_reclaim",
+				sampledAt: 1_800_000_000_000,
+			},
+		});
+	}
+	telemetry.record({
+		stage: "workload",
+		outcome: "completed",
+		agentId: webAgentId,
+	});
+	expect(logs.map((line) => JSON.parse(line).agentId)).toEqual([
+		webAgentId,
+		apiAgentId,
+		undefined,
+		undefined,
+	]);
+});
+
 it("exports correlated traces and bounded metrics to a local OTLP collector", async () => {
 	const requests: Array<{ path: string; body: Buffer }> = [];
 	const logs: string[] = [];

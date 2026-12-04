@@ -389,6 +389,7 @@ const metricOperations = new Set<string>(operationalMetricOperations);
 const knownResourceKinds = new Set<string>(resourceKinds);
 const identifier =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const generatedAgentIdentifier = /^agent_(?:api_)?[0-9a-f]{64}$/;
 const operationIdentifier = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const protocolCodePattern = /^[A-Z][A-Z0-9_]{2,63}$/;
 // #4377: a format check alone must not admit exception text as a persistence reason.
@@ -455,6 +456,10 @@ function projectVolumeUsage(event: OperationalEvent) {
 		namespace,
 		stopReason,
 		sampledAt,
+		...(typeof event.agentId === "string" &&
+		generatedAgentIdentifier.test(event.agentId)
+			? { agentId: event.agentId }
+			: {}),
 		...(sessionAgeMs === undefined ? {} : { sessionAgeMs }),
 		...(safeOperationRef(templateId) ? { templateId } : {}),
 		...counts,
