@@ -1865,6 +1865,8 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				Number(row.association_revision),
 				row.id as string,
 			);
+			// A new registration cannot establish the original Consumer after its only proof was distrusted.
+			if (verifiedConsumers === null) return unknown();
 			const authorization = this.#authorization(row);
 			const current = row.associationLocked
 				? await this.#facts(

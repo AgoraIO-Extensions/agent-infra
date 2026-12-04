@@ -27,6 +27,7 @@ import {
 	createConnectionCapability,
 	createConnectionSystemAccessCapability,
 } from "./connection-consumer-profile.js";
+import { createConnectionHistoricalRevocationV1 } from "./connection-historical-revocation.js";
 import {
 	createDeploymentAdmissionsV1,
 	createDeploymentConfigurationProjectionV2,
@@ -121,7 +122,7 @@ export interface ProductionPlatformApiInputV1
 	readonly connectionSystemAccessApproval?: unknown;
 	readonly connectionConsumerRegistration?: PlatformApiAssemblyInput["connectionConsumerRegistration"];
 	readonly connectionRegistrationOwnerRead?: PlatformApiAssemblyInput["connectionRegistrationOwnerRead"];
-	readonly connectionHistoricalRevocationSource?: PlatformApiAssemblyInput["connectionHistoricalRevocationSource"];
+	readonly connectionHistoricalRevocation?: unknown;
 	/** Server-resolved Connection Web console path; separate from the MCP endpoint. */
 	readonly connectionWebPath?: unknown;
 	readonly connectionInstallation?: Omit<
@@ -674,6 +675,9 @@ export function createProductionPlatformApiAssemblyInputV1(
 					}
 				: null;
 		});
+	const connectionHistoricalRevocation = createConnectionHistoricalRevocationV1(
+		input.connectionHistoricalRevocation,
+	);
 	const loadAuthorityContext = async () => {
 		const authority = await input.loadAuthorityContext();
 		const users = await Promise.all(
@@ -704,11 +708,8 @@ export function createProductionPlatformApiAssemblyInputV1(
 						input.connectionRegistrationOwnerRead,
 				}
 			: {}),
-		...(typeof input.connectionHistoricalRevocationSource === "function"
-			? {
-					connectionHistoricalRevocationSource:
-						input.connectionHistoricalRevocationSource,
-				}
+		...(connectionHistoricalRevocation
+			? { connectionHistoricalRevocation }
 			: {}),
 		...(input.sessionSandboxReserves
 			? { sessionSandboxReserves: input.sessionSandboxReserves }

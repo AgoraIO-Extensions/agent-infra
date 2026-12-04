@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -2458,12 +2458,132 @@ describe("contract compatibility command", () => {
 			await rm(directory, { recursive: true });
 		}
 	});
+	it("prepares missing merge-base contract blobs so a partial checkout can check compatibility offline", async () => {
+		const directory = await mkdtemp(resolve(tmpdir(), "contract-partial-"));
+		try {
+			const server = resolve(directory, "server");
+			const checkout = resolve(directory, "checkout");
+			const run = (cwd: string, program: string, args: string[]) =>
+				spawnSync(program, args, {
+					cwd,
+					encoding: "utf8",
+					env: { ...process.env, GITHUB_BASE_REF: "main" },
+				});
+			const git = (cwd: string, ...args: string[]) => {
+				const result = run(cwd, "git", args);
+				expect(result.status, result.stderr).toBe(0);
+				return result.stdout.trim();
+			};
+
+			await mkdir(server);
+			git(server, "init", "--initial-branch=main", "--quiet");
+			git(server, "config", "uploadpack.allowFilter", "true");
+			git(server, "config", "user.name", "Contract fixture");
+			git(server, "config", "user.email", "contract-fixture@example.test");
+			git(server, "config", "commit.gpgsign", "false");
+			const artifact =
+				"packages/contracts/artifacts/openapi/connection-installation-administration.v1.openapi.json";
+			const contents = await readFile(
+				resolve(repositoryRoot, artifact),
+				"utf8",
+			);
+			const baseline = JSON.parse(contents);
+			delete baseline.paths[
+				"/internal/platform/v1/connection-manual-installations/{authorizationId}/revocation-selector"
+			];
+			delete baseline.paths[
+				"/internal/platform/v1/connection-historical-revocation/distrust"
+			];
+			await cp(
+				resolve(repositoryRoot, "packages/contracts/artifacts"),
+				resolve(server, "packages/contracts/artifacts"),
+				{ recursive: true },
+			);
+			await writeFile(resolve(server, artifact), JSON.stringify(baseline));
+			await writeFile(
+				resolve(server, "unrelated.txt"),
+				"baseline outside contract artifacts",
+			);
+			git(server, "add", "packages/contracts/artifacts", "unrelated.txt");
+			git(server, "commit", "--quiet", "-m", "Publish the baseline");
+			const baselineBlob = git(server, "rev-parse", `HEAD:${artifact}`);
+			const outsideBlob = git(server, "rev-parse", "HEAD:unrelated.txt");
+			git(server, "switch", "--quiet", "--create", "candidate");
+			await writeFile(resolve(server, artifact), contents);
+			await writeFile(
+				resolve(server, "unrelated.txt"),
+				"candidate outside contract artifacts",
+			);
+			git(server, "commit", "--quiet", "-am", "Add the reviewed operations");
+
+			git(
+				directory,
+				"clone",
+				"--quiet",
+				"--no-checkout",
+				"--filter=blob:none",
+				pathToFileURL(server).href,
+				checkout,
+			);
+			git(checkout, "checkout", "--quiet", "--detach", "origin/candidate");
+			const checkedCli = resolve(
+				checkout,
+				"packages/contracts/src/compatibility.mjs",
+			);
+			await mkdir(dirname(checkedCli), { recursive: true });
+			await writeFile(checkedCli, await readFile(cliPath));
+			const unavailable = pathToFileURL(resolve(directory, "unavailable")).href;
+			git(checkout, "remote", "set-url", "origin", unavailable);
+			const cold = run(checkout, process.execPath, [checkedCli]);
+			expect(cold.status).toBe(1);
+			expect(cold.stderr).toContain(baselineBlob);
+			const unavailablePreparation = run(checkout, process.execPath, [
+				checkedCli,
+				"--prepare-merge-base",
+			]);
+			expect(unavailablePreparation.status).toBe(1);
+			expect(unavailablePreparation.stderr).toContain("git fetch");
+
+			git(checkout, "remote", "set-url", "origin", pathToFileURL(server).href);
+			const prepared = run(checkout, process.execPath, [
+				checkedCli,
+				"--prepare-merge-base",
+			]);
+			expect(prepared.status, prepared.stderr).toBe(0);
+			git(checkout, "remote", "set-url", "origin", unavailable);
+			const offline = run(checkout, process.execPath, [checkedCli]);
+			expect(offline.status, offline.stderr).toBe(0);
+			expect(offline.stderr).toBe("");
+			const outside = spawnSync("git", ["cat-file", "-t", outsideBlob], {
+				cwd: checkout,
+				encoding: "utf8",
+				env: { ...process.env, GIT_NO_LAZY_FETCH: "1" },
+			});
+			expect(outside.status).not.toBe(0);
+
+			const incompatibleArtifact = resolve(
+				checkout,
+				"packages/contracts/artifacts/json-schema/common.v1.schema.json",
+			);
+			const incompatible = JSON.parse(
+				await readFile(incompatibleArtifact, "utf8"),
+			);
+			delete incompatible.$defs.ProtocolErrorV1;
+			await writeFile(incompatibleArtifact, JSON.stringify(incompatible));
+			const changed = run(checkout, process.execPath, [checkedCli]);
+			expect(changed.status, changed.stderr).toBe(1);
+			expect(changed.stderr).toContain("removed schema $defs.ProtocolErrorV1");
+		} finally {
+			await rm(directory, { recursive: true });
+		}
+	});
+
 	it("reads the current merge-base artifacts without child-process buffer failure", () => {
 		const result = spawnSync(process.execPath, [cliPath], {
 			cwd: repositoryRoot,
 			encoding: "utf8",
 		});
-		expect(result.status).toBe(0);
+		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
 		expect(result.stderr).toBe("");
 	});
 	it("admits the runtime exchange path after its schema is already published", async () => {
@@ -4063,7 +4183,7 @@ describe("contract compatibility command", () => {
 
 	it("accepts additive schemas and disjoint oneOf literals", () => {
 		const result = compare("additive");
-		expect(result.status).toBe(0);
+		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
 		expect(result.stderr).toBe("");
 	});
 
@@ -4072,7 +4192,7 @@ describe("contract compatibility command", () => {
 			"openapi-component-ref-additive",
 			"openapi-component-ref-base",
 		);
-		expect(result.status).toBe(0);
+		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
 		expect(result.stderr).toBe("");
 	});
 
@@ -4808,7 +4928,7 @@ describe("contract compatibility command", () => {
 			await writeFile(previousPath, JSON.stringify(previous));
 			await writeFile(currentPath, JSON.stringify(current));
 			const result = comparePaths(currentPath, previousPath);
-			expect(result.status).toBe(0);
+			expect(result.status, result.error?.message ?? result.stderr).toBe(0);
 			expect(result.stderr).toBe("");
 		} finally {
 			await rm(directory, { recursive: true, force: true });
@@ -6503,7 +6623,7 @@ describe("contract compatibility command", () => {
 
 	it("accepts removed constraints and proven one-to-many schema widening", () => {
 		const result = compare("advanced-widened", "advanced-base");
-		expect(result.status).toBe(0);
+		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
 		expect(result.stderr).toBe("");
 	});
 });

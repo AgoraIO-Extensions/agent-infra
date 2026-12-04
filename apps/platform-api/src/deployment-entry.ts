@@ -88,7 +88,7 @@ const {
 	connectionInstallationsByAgent,
 	connectionInstallationsByAgentAndPrincipal,
 	connectionInstallationCallback,
-	connectionHistoricalRevocationSource,
+	connectionHistoricalRevocation,
 	connectionRegistrationOwnerRead,
 	applicationCredentialDelivery,
 	applicationCredentialMaterialDelivery,
@@ -114,8 +114,8 @@ const {
 
 const apiInput = {
 	...apiInputFromModule,
-	// §13.5.7: only the deployment's named record source can authenticate history.
-	connectionHistoricalRevocationSource,
+	// §13.5.7: the approved deployment configuration selects the offline source.
+	connectionHistoricalRevocation,
 	readDeploymentBrowsers: createDeploymentBrowserReader(
 		configurationModule,
 		apiInputFromModule.templates ?? [],
