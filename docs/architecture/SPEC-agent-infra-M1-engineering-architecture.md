@@ -1180,6 +1180,15 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
   不启动 Host，不回落到更早版本、PVC 或新会话。就绪回执绑定当前 Pod UID、初始化恢复的
   序号/摘要（空基线单独记录）及 Host 报告的同一序号。原执行的证据和副作用确认仍按
   [Runtime HLD §7.3](HLD-agent-runtime-M1.md#73-重启恢复) 收敛。
+- **恢复和保存的 Host 接口。** Worker 以当前非业务操作租约向准备中的 Pod 或待保存的原 Pod 发出请求，专用
+  `POST /internal/runtime/v1/workspace-checkpoints/control` 承载恢复证据读取和生命周期控制。
+  该接口使用 Sandbox 服务认证和独立用途的签名授权，绑定实际路由与 Pod UID、Session、Sandbox、
+  代次、`resourceFence`、当前操作及请求有效期。签发 `read_restore` 只需当前 prepare 授权；
+  `freeze`、`save` 和 `resume` 分别绑定当前封闭投递、保存或恢复写入的持久记录。Worker 在每次
+  发送前重读租约和对应持久记录，验收响应后交 Store 再核对原绑定。接口与 Agent 级签名 readiness、
+  Turn 控制、文件数据面分别授权；部署级 token、附件 token 或旧 Pod 的回执均不能授权控制。
+  消息及归档格式见 [Runtime HLD §7.3.1](HLD-agent-runtime-M1.md#731-pi-检查点恢复与生命周期接口)。
+
 **受控删除前保存。** 空闲回收、升级或回滚、关闭会话、停止或停用 Agent、受控重启和凭据轮换
 在删除承载工作区的 Pod 前均遵循以下顺序。原 Pod 已丢失时，按上文核实原 UID 的 absence，
 沿丢失恢复处理。
@@ -1206,6 +1215,9 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
    请求删除时须重新冻结并核实。管理停止、撤权或 policy 已阻止业务时，继续封闭投递。到期仍确认本次冻结的工作区超限，且本次生命周期所需执行与停止
    屏障均已满足时，才可在步骤 3 的事务中记录超限到期及未保存改动丢失，保留最后确认的检查点并推进
    删除。此例外不适用于普通保存失败，也不释放仍待核实的执行占用。
+
+Worker 负责按原分配启动恢复 init、回读实际资源、发送控制请求和执行删除联锁。RuntimeHost 负责归档、
+执行侧序号、冻结和保存处理、恢复证据回报，以及原执行核实。
 
 ##### 新会话预留实例
 

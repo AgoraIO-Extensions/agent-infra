@@ -551,6 +551,45 @@ Host 将该视图中的 Agent 自有 Skill 作为独立只读来源加入当前�
   只能使用本节真实恢复失败与已确认 generation tombstone 产生的原引用。普通重启、
   `RUNTIME_SESSION_BLOCKED` 与单次 unknown 都不提升 generation，不构成该样本。
 
+#### 7.3.1 Pi 检查点恢复与生命周期接口
+
+控制授权与删除顺序遵循[工程 Spec §10.1.1](SPEC-agent-infra-M1-engineering-architecture.md#会话工作区检查点)。
+V1 请求包含 `schemaVersion`、`requestId`、`action`、`agentId`、`sessionId`、`sandboxId`、`podUid`、
+`sessionGeneration`、`resourceFence`、`intentId` 和签名授权。授权覆盖该动作的全部输入及其有效期。
+`intentId` 标识一次持久准备或一次删除前保存。Worker 换手后仍用原意图和当前租约，重新签发请求。
+响应回传请求标识、动作、原会话及 Pod 绑定和对应动作结果。动作或输入不匹配时拒绝，失败仅返回固定代码。
+
+| 动作 | 输入与结果 |
+| --- | --- |
+| `read_restore` | 返回 Host 在启动时实际读取的恢复证据 `sequence` 和适用的 `chainSha256`。Worker 将其与同 Pod 的 init 退出回执及平台权威元数据比对。 |
+| `freeze` | 在原 Host 核对本次保存意图和 Pod 绑定。待所有工作区写入方停止后返回 `proofId`，重试沿用同一冻结证明。 |
+| `save` | 携带 Store 已授权的 `proofId`、文件操作 `operationId` 和目标 `sequence`，对冻结工作区启动一次保存。重复请求核实同一操作。Worker 从 Store 读取最终结果。 |
+| `resume` | 携带 `proofId`。Host 只解除匹配的冻结，Worker 核对回执和当前恢复意图后再开放业务投递。新保存意图的冻结不受旧请求影响。 |
+
+恢复证据由 init 用原子替换写入同 Pod 的独立临时卷，Host 以只读方式取得，业务子进程无权写入。
+`sequence: 0` 表示空基线，无 `chainSha256`。序号大于 0 时，`chainSha256` 为下列值按此顺序转换
+成紧凑 UTF-8 JSON 数组后计算的 SHA-256 小写十六进制值。每一层序号和字节数均用十进制非负整数。
+
+```text
+[sequence, [[archiveSequence, kind, workspaceBytes, [[sizeBytes, sha256], ...]], ...]]
+```
+
+各数组顺序与授权的文件数据面恢复响应一致。init 在验证完整链、恢复数据并写入恢复证据后才成功退出。
+未领取的预留由 Worker 以空基线初始化，领取前无文件数据面操作；领取后仍核对同 Pod 的空基线证据。
+就绪回执保留本次准备时的恢复证据。后续正常轮次使平台确认序号前进时，本次启动的恢复证据仍对应原版本。
+
+归档 V1 使用 gzip 压缩的 tar。解压流首项是 `manifest.json`，UTF-8 JSON 对象包含
+`schemaVersion: 1`、`kind`、`sequence`、`baseSequence` 和 `deletePaths`。后续项以 `files/` 为前缀，
+保存 §6 允许恢复的数据。完整包包含完整数据并使用空删除列表，增量包包含变更项和相对工作区的删除路径。
+应用完整包后按链顺序应用增量。每个增量的 `baseSequence` 必须等于刚恢复的序号；恢复该链使用链首完整包
+作为独立起点。先应用该增量的删除，再写入变更项。更新类型或整目录时也须按该顺序处理。
+
+归档与解包共享 §6 的数据范围及受保护路径检查。仅保存目录、普通文件及范围内的相对符号链接，
+文件执行位按原工作区保留。解包拒绝绝对路径、目录穿越、重复项、跨根链接及特殊文件；不经符号链接
+遍历、写入或删除，不应用归档内的属主及特权权限。按文件数据面逐段校验实际字节数和摘要，按每个包的
+完整逻辑工作区校验 `workspaceBytes` 与产品配额。在无业务进程的本地暂存区验证并应用，失败的中间状态
+不可作为启动或重试的基线。格式与范围的检查均不得把归档文件名、内容或凭据写入诊断。
+
 ## 8. 消息、事件与 SSE 可靠性
 
 ### 8.1 消息与命令幂等
