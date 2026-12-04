@@ -388,81 +388,64 @@ it("revalidates the lease immediately before sending a reply", async () => {
 	}
 });
 
-// #3077：新受理的消息立即在原 stream 上回处理中提示；繁忙、重投与拒绝的消息不发。
 it.each([
-	[
-		"a newly accepted message",
-		{ outcome: "accepted", status: "accepted" },
-		true,
-	],
-	["a busy acceptance", { outcome: "accepted", status: "busy" }, false],
-	["a replayed message", { outcome: "replayed", status: "accepted" }, false],
-] as const)(
-	"acknowledges %s only when it started an execution",
-	async (_name, decision, acknowledged) => {
-		const worker = createPlatformWecomConnectionsV1({
-			databaseUrl: "postgres://fixture",
-			holderId: "worker",
-			bindings: async () => [
-				{
-					botId: "bot",
-					agentId: "agent",
-					bindingReference: "binding",
-					credentialVersion: "v1",
-					secret: "fixture",
-				},
-			],
-			protectReply: async () => "fixture",
-			revealReply: async () => {
-				throw new Error("unused");
-			},
-			receive: async () => ({
-				outcome: decision.outcome,
-				receipt: {
-					receiptId: "receipt",
-					status: decision.status,
-					conversationId: "conversation",
-					executionId: decision.status === "accepted" ? "execution" : null,
-				},
-			}),
-		});
-		try {
-			await worker.tick();
-			const message: WecomMessageV1 = {
+	["a newly accepted message", { outcome: "accepted", status: "accepted" }],
+	["a busy acceptance", { outcome: "accepted", status: "busy" }],
+	["a replayed message", { outcome: "replayed", status: "accepted" }],
+] as const)("leaves %s to the durable reply path", async (_name, decision) => {
+	const worker = createPlatformWecomConnectionsV1({
+		databaseUrl: "postgres://fixture",
+		holderId: "worker",
+		bindings: async () => [
+			{
+				botId: "bot",
 				agentId: "agent",
 				bindingReference: "binding",
-				kind: "wecom_bot",
-				senderId: "sender",
-				peerId: "peer",
-				conversationType: "single",
-				threadId: null,
-				providerId: "bot",
-				eventId: "event",
-				text: "fixture",
-				replyHandle: "reply",
-				replyExpiresAt: new Date(Date.now() + 60000).toISOString(),
-			};
-			await mocks.receive?.(message);
-			if (acknowledged)
-				await vi.waitFor(() =>
-					expect(mocks.socketAcknowledge).toHaveBeenCalledWith({
-						prepare: expect.any(Function),
-						scope: message,
-						replyHandle: "reply",
-						text: "已收到，正在处理…",
-					}),
-				);
-		} finally {
-			// 关闭等待受理之后在槽位外发送的回复结束。
-			await worker.close();
-		}
-		if (!acknowledged) expect(mocks.socketAcknowledge).not.toHaveBeenCalled();
-		expect(mocks.socketSend).not.toHaveBeenCalled();
-	},
-);
+				credentialVersion: "v1",
+				secret: "fixture",
+			},
+		],
+		protectReply: async () => "fixture",
+		revealReply: async () => {
+			throw new Error("unused");
+		},
+		receive: async () => ({
+			outcome: decision.outcome,
+			receipt: {
+				receiptId: "receipt",
+				status: decision.status,
+				conversationId: "conversation",
+				executionId: decision.status === "accepted" ? "execution" : null,
+			},
+		}),
+	});
+	try {
+		await worker.tick();
+		const message: WecomMessageV1 = {
+			agentId: "agent",
+			bindingReference: "binding",
+			kind: "wecom_bot",
+			senderId: "sender",
+			peerId: "peer",
+			conversationType: "single",
+			threadId: null,
+			providerId: "bot",
+			eventId: "event",
+			text: "fixture",
+			replyHandle: "reply",
+			replyExpiresAt: new Date(Date.now() + 60000).toISOString(),
+		};
+		await mocks.receive?.(message);
+	} finally {
+		// 关闭等待受理之后在槽位外发送的回复结束。
+		await worker.close();
+	}
+	expect(mocks.socketAcknowledge).not.toHaveBeenCalled();
+	expect(mocks.socketSend).not.toHaveBeenCalled();
+});
 
-// #3374：处理中提示在会话键的串行槽位之外发送，等待 ACK 不推迟同一会话的下一条消息。
-it("returns from admission before the processing notice is acknowledged", async () => {
+// #3374：控制提示在会话键的串行槽位之外发送，等待 ACK 不推迟同一会话的下一条消息。
+it("returns from admission before the stop notice is acknowledged", async () => {
 	let acknowledge: (status: string) => void = () => {};
 	mocks.socketAcknowledge.mockImplementationOnce(
 		() =>
@@ -493,6 +476,7 @@ it("returns from admission before the processing notice is acknowledged", async 
 				status: "accepted",
 				conversationId: "conversation",
 				executionId: "execution",
+				interrupt: true,
 			},
 		}),
 	});
@@ -512,7 +496,7 @@ it("returns from admission before the processing notice is acknowledged", async 
 			replyHandle: "reply",
 			replyExpiresAt: new Date(Date.now() + 60000).toISOString(),
 		});
-		// 受理已返回，处理中提示仍在等待 ACK。
+		// 受理已返回，停止提示仍在等待 ACK。
 		await vi.waitFor(() => expect(mocks.socketAcknowledge).toHaveBeenCalled());
 	} finally {
 		acknowledge("sent");

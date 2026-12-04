@@ -155,7 +155,7 @@ export function rewriteWecomAnswerV1(input: {
 	readonly references: readonly WecomAnswerReferenceV1[];
 	readonly files: readonly WecomResultFileReferenceV1[];
 	readonly skipped: ReadonlyMap<string, WecomOutboundMediaSkipReasonV1>;
-	/** 没有出现在回答中的文件是否附在末尾；改写思考过程时为 false。 */
+	/** 没有出现在回答中的文件是否附在末尾；累积正文尚未确认结果文件时为 false。 */
 	readonly appendUnreferenced?: boolean;
 	/** 附加的逐行说明会让回复超过该字节数时，改为一行数量汇总。 */
 	readonly maxBytes?: number;

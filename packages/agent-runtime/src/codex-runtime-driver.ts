@@ -847,7 +847,7 @@ interface CodexJournalTextEvent {
 	occurredAt: string;
 	nativeItemId: string;
 	type: "text";
-	payload: { delta: string };
+	payload: { delta: string; phase?: "commentary" | "pending" | "final_answer" };
 }
 
 /** #2980：模型以明文流式返回的思考过程，原始推理或推理摘要。 */
@@ -1227,7 +1227,9 @@ type CodexNotificationHandler = (frame: CodexAppServerFrame) => Promise<void>;
 
 /** 等待随批次写入 journal 的原生流式增量。 */
 type CodexStreamedDelta =
-	| NonNullable<ReturnType<typeof agentMessageDeltaNotification>>
+	| (NonNullable<ReturnType<typeof agentMessageDeltaNotification>> & {
+			readonly phase?: "commentary" | "pending";
+	  })
 	| NonNullable<ReturnType<typeof reasoningDeltaNotification>>;
 
 /**
@@ -1237,6 +1239,7 @@ type CodexStreamedDelta =
  * #2980：思考过程增量与正文增量共用同一批次与到达顺序。
  */
 interface CodexTextDeltaBatch {
+	readonly assistantPhases: Map<string, Map<string, "commentary" | "pending">>;
 	readonly pending: {
 		readonly conversationKey: string | undefined;
 		readonly delta: CodexStreamedDelta;
@@ -2192,8 +2195,14 @@ function isCodexJournalEvent(value: unknown): value is CodexJournalEvent {
 		nonEmptyString(value.nativeItemId) &&
 		value.type === "text" &&
 		isPlainRecord(value.payload) &&
-		hasOnlyKeys(value.payload, ["delta"]) &&
-		nonEmptyString(value.payload.delta)
+		hasOnlyKeys(value.payload, ["delta", "phase"]) &&
+		((nonEmptyString(value.payload.delta) &&
+			(value.payload.phase === undefined ||
+				value.payload.phase === "commentary" ||
+				value.payload.phase === "pending")) ||
+			(value.payload.delta === "" &&
+				(value.payload.phase === "commentary" ||
+					value.payload.phase === "final_answer")))
 	) {
 		return true;
 	}
@@ -4415,8 +4424,9 @@ function isReasoningSummaryPartAddedNotification(frame: CodexAppServerFrame) {
 	return true;
 }
 
-function agentMessageCompletedNotification(frame: CodexAppServerFrame) {
-	if (frame.method !== "item/completed") return undefined;
+function agentMessageItemNotification(frame: CodexAppServerFrame) {
+	if (frame.method !== "item/started" && frame.method !== "item/completed")
+		return undefined;
 	const params = frame.params;
 	if (
 		!isPlainRecord(params) ||
@@ -4438,6 +4448,10 @@ function agentMessageCompletedNotification(frame: CodexAppServerFrame) {
 		nativeTurnId: params.turnId,
 		nativeItemId: params.item.id,
 		text: params.item.text,
+		phase:
+			params.item.phase === "commentary" || params.item.phase === "final_answer"
+				? (params.item.phase as "commentary" | "final_answer")
+				: undefined,
 	};
 }
 
@@ -6409,6 +6423,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			}
 		}
 		const textDeltas: CodexTextDeltaBatch = {
+			assistantPhases: new Map(),
 			pending: [],
 			flushing: undefined,
 			lastCommitStartedAt: undefined,
@@ -14616,8 +14631,22 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		const delta =
 			agentMessageDeltaNotification(frame) ?? reasoningDeltaNotification(frame);
 		if (delta) {
-			if (delta.delta.length > 0)
-				await this.bufferTextDelta(textDeltas, conversationKey, delta);
+			if (delta.delta.length > 0) {
+				const key = this.nativeTurnKey(
+					conversationKey,
+					delta.threadId,
+					delta.nativeTurnId,
+				);
+				const phase =
+					delta.type === "text"
+						? textDeltas.assistantPhases.get(key)?.get(delta.nativeItemId)
+						: undefined;
+				await this.bufferTextDelta(
+					textDeltas,
+					conversationKey,
+					delta.type === "text" && phase ? { ...delta, phase } : delta,
+				);
+			}
 			return;
 		}
 		// #2980：摘要分段边界不产生事件，因此不必等待此前的增量提交。
@@ -14696,6 +14725,13 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 
 		const completed = turnCompletedNotification(frame);
 		if (completed) {
+			textDeltas.assistantPhases.delete(
+				this.nativeTurnKey(
+					conversationKey,
+					completed.threadId,
+					completed.nativeTurnId,
+				),
+			);
 			if (this.recordContextCompactionTurn(completed, conversationKey)) return;
 			// Every native terminal must join the actual provider handler and its
 			// durable outcome before publishing the original terminal event. Ordinary
@@ -14802,8 +14838,30 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		fileChangeCompletedNotification(frame);
 		if (nativeTool) return;
 
-		const message = agentMessageCompletedNotification(frame);
+		const message = agentMessageItemNotification(frame);
 		if (message) {
+			const key = this.nativeTurnKey(
+				conversationKey,
+				message.threadId,
+				message.nativeTurnId,
+			);
+			let phases = textDeltas.assistantPhases.get(key);
+			if (frame.method === "item/started") {
+				if (message.phase !== "final_answer") {
+					if (!phases) {
+						phases = new Map();
+						textDeltas.assistantPhases.set(key, phases);
+					}
+					phases.set(message.nativeItemId, message.phase ?? "pending");
+				}
+				return;
+			}
+			const phase =
+				message.phase ??
+				(phases?.get(message.nativeItemId) === "commentary"
+					? "commentary"
+					: undefined);
+			phases?.delete(message.nativeItemId);
 			// The pinned native release only streams agent message deltas on some
 			// transports, so the completed item is the canonical replay source.
 			const messageStreamKey = await this.update((state) => {
@@ -14816,23 +14874,16 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 				if (!resolved) return;
 				if (resolved.journal.events.some((event) => event.type === "completed"))
 					return;
-				const emitted = resolved.journal.events
-					.filter(
-						(event): event is CodexJournalTextEvent =>
-							event.type === "text" &&
-							event.nativeItemId === message.nativeItemId,
+				if (
+					!this.appendCompletedText(
+						resolved.session,
+						resolved.journal,
+						message.nativeItemId,
+						message.text,
+						phase,
 					)
-					.map((event) => event.payload.delta)
-					.join("");
-				if (!message.text.startsWith(emitted)) protocolInvalid();
-				const delta = message.text.slice(emitted.length);
-				if (delta.length === 0) return;
-				this.appendTextEvent(
-					resolved.session,
-					resolved.journal,
-					message.nativeItemId,
-					delta,
-				);
+				)
+					return;
 				return resolved.execution
 					? this.eventStreamKey(
 							resolved.nativeSessionRef,
@@ -14999,6 +15050,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 						delta.nativeItemId,
 						delta.delta,
 						receivedAt,
+						delta.phase,
 					);
 				if (resolved.execution)
 					streamKeys.add(
@@ -15237,6 +15289,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		nativeItemId: string,
 		delta: string,
 		occurredAt = new Date().toISOString(),
+		phase?: "commentary" | "pending" | "final_answer",
 	) {
 		this.assertJournalOpen(journal);
 		const { cursor, adapterEventKey } = this.nextEventIdentity(session);
@@ -15246,9 +15299,48 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			occurredAt,
 			nativeItemId,
 			type: "text",
-			payload: { delta },
+			payload: { delta, ...(phase ? { phase } : {}) },
 		};
 		journal.events.push(event);
+	}
+
+	private appendCompletedText(
+		session: CodexSession,
+		journal: CodexEventJournal,
+		nativeItemId: string,
+		text: string,
+		phase: "commentary" | "final_answer" | undefined,
+	): boolean {
+		const events = journal.events.filter(
+			(event): event is CodexJournalTextEvent =>
+				event.type === "text" && event.nativeItemId === nativeItemId,
+		);
+		const emitted = events.map((event) => event.payload.delta).join("");
+		if (!text.startsWith(emitted)) protocolInvalid();
+		const resolvePhase =
+			events.some((event) => event.payload.phase === "pending") &&
+			!events.some((event) => event.payload.delta === "") &&
+			!journal.events.some((event) => event.type === "completed");
+		if (resolvePhase)
+			this.appendTextEvent(
+				session,
+				journal,
+				nativeItemId,
+				"",
+				undefined,
+				phase ?? "final_answer",
+			);
+		const tail = text.slice(emitted.length);
+		if (tail)
+			this.appendTextEvent(
+				session,
+				journal,
+				nativeItemId,
+				tail,
+				undefined,
+				phase === "commentary" ? phase : undefined,
+			);
+		return resolvePhase || Boolean(tail);
 	}
 
 	/**
@@ -15597,7 +15689,30 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			return { ...base, type: "status" as const, payload: event.payload };
 		}
 		if (event.type === "text") {
-			return { ...base, type: "text" as const, payload: event.payload };
+			const { delta, phase } = event.payload;
+			const wire = { ...base, type: "text" as const };
+			const itemRef = createHash("sha256")
+				.update(event.nativeItemId)
+				.digest("hex");
+			if (phase === "pending")
+				return {
+					...wire,
+					schemaVersion: 2 as const,
+					payload: { delta, phase, itemRef },
+				};
+			if (delta === "" && phase)
+				return {
+					...wire,
+					schemaVersion: 2 as const,
+					payload: { delta: "" as const, phase, itemRef },
+				};
+			if (phase === "commentary")
+				return {
+					...wire,
+					schemaVersion: 2 as const,
+					payload: { delta, phase },
+				};
+			return { ...wire, payload: { delta } };
 		}
 		if (event.type === "reasoning") {
 			return {
@@ -15860,7 +15975,11 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		threadId: string,
 		nativeTurnId: string,
 	) {
-		const items: { nativeItemId: string; text: string }[] = [];
+		const items: {
+			nativeItemId: string;
+			text: string;
+			phase?: "commentary" | "final_answer";
+		}[] = [];
 		let cursor: string | undefined;
 		const seenCursors = new Set<string>();
 		for (let page = 0; page < maximumItemsListPages; page += 1) {
@@ -15886,7 +16005,11 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 
 	private agentMessageItemsFromList(value: unknown, nativeTurnId: string) {
 		if (!isPlainRecord(value) || !Array.isArray(value.data)) protocolInvalid();
-		const items: { nativeItemId: string; text: string }[] = [];
+		const items: {
+			nativeItemId: string;
+			text: string;
+			phase?: "commentary" | "final_answer";
+		}[] = [];
 		for (const entry of value.data) {
 			if (
 				!isPlainRecord(entry) ||
@@ -15900,7 +16023,14 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			}
 			if (entry.item.type !== "agentMessage") continue;
 			if (typeof entry.item.text !== "string") protocolInvalid();
-			items.push({ nativeItemId: entry.item.id, text: entry.item.text });
+			items.push({
+				nativeItemId: entry.item.id,
+				text: entry.item.text,
+				...(entry.item.phase === "commentary" ||
+				entry.item.phase === "final_answer"
+					? { phase: entry.item.phase }
+					: {}),
+			});
 		}
 		if (value.nextCursor === undefined || value.nextCursor === null) {
 			return { items, nextCursor: undefined };
@@ -15913,7 +16043,11 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		nativeSessionRef: string,
 		executionId: string,
 		nativeTurnId: string,
-		items: { nativeItemId: string; text: string }[],
+		items: {
+			nativeItemId: string;
+			text: string;
+			phase?: "commentary" | "final_answer";
+		}[],
 	) {
 		const streamKey = await this.update((state) => {
 			const session = ownRecordValue(state.sessions, nativeSessionRef);
@@ -15926,18 +16060,16 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			const journal = this.ensureJournal(session, nativeTurnId);
 			let appended = false;
 			for (const item of items) {
-				const emittedText = journal.events
-					.filter(
-						(event): event is CodexJournalTextEvent =>
-							event.type === "text" && event.nativeItemId === item.nativeItemId,
+				if (
+					this.appendCompletedText(
+						session,
+						journal,
+						item.nativeItemId,
+						item.text,
+						item.phase,
 					)
-					.map((event) => event.payload.delta)
-					.join("");
-				if (!item.text.startsWith(emittedText)) protocolInvalid();
-				const delta = item.text.slice(emittedText.length);
-				if (delta.length === 0) continue;
-				this.appendTextEvent(session, journal, item.nativeItemId, delta);
-				appended = true;
+				)
+					appended = true;
 			}
 			return appended
 				? this.eventStreamKey(nativeSessionRef, execution.executionId)

@@ -1143,7 +1143,7 @@ async function readEventPage(
 		), counted as (
 			select r.execution_id
 			from recent r
-			where r.event_type <> 'reasoning.delta'
+			where r.event_type not in ('reasoning.delta', 'text.phase')
 			order by r.conversation_cursor desc
 			offset ${Math.max(0, options.limit - 1)}
 			limit 1
