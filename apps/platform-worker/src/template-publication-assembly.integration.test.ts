@@ -41,7 +41,8 @@ it("the assembly configuration leaves the original C1 assignment stopped with no
 				await sql`select id,status from platform.template_publications order by id`,
 		});
 		const before = await snapshot();
-		const assemblyFile: string = "../../../deploy/ack/isolated-publication-assembly.ts";
+		const assemblyFile: string =
+			"../../../deploy/ack/isolated-publication-assembly.ts";
 		const { assemblyValues } = await import(assemblyFile);
 		const values = assemblyValues(
 			{

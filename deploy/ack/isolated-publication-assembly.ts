@@ -330,7 +330,7 @@ export function statusOverPortForward(publicationId: string, ca: string, port: n
 		const signature = request.headers.get("x-platform-template-publication");
 		requireAssembly(signature, "STATUS_FORBIDDEN");
 		const call = httpsRequest({
-			hostname: "127.0.0.1", port, servername: controlHost, ca, path,
+			hostname: "127.0.0.1", port, servername: controlHost, ca, path, rejectUnauthorized: true,
 			method: "GET", signal: request.signal, agent: false,
 			headers: { Host: controlHost, "x-platform-template-publication": signature },
 		}, (incoming) => {

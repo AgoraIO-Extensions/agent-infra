@@ -14,7 +14,7 @@ const rollingUpdate = { type: "RollingUpdate", rollingUpdate: { maxSurge: "25%",
 function serverDefault(path: string, value: unknown, resource: Resource) {
 	if (resource.kind === "Service") {
 		const address = resource.spec.clusterIP;
-		if (path === "spec.clusterIP") return address === "None" || (typeof address === "string" && isIP(address) === 4);
+		if (path === "spec.clusterIP") return typeof address === "string" && isIP(address) === 4;
 		if (path === "spec.clusterIPs") return typeof address === "string" && isDeepStrictEqual(value, [address]);
 		if (path === "spec.ipFamilies") return isDeepStrictEqual(value, ["IPv4"]);
 		const defaults: Record<string, string> = {

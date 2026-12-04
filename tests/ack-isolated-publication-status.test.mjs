@@ -132,15 +132,25 @@ test("the releaser reads the same signed record over the fixed service TLS ident
 			),
 		/STATUS_ROUTE_MISMATCH/,
 	);
-	await assert.rejects(
-		statusOverPortForward(
-			publicationId,
-			"wrong-ca",
-			port,
-			new Request("https://" + host + path, {
-				headers: { "x-platform-template-publication": "fixture" },
-			}),
-		),
-	);
+	const previousDefault = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+	process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+	try {
+		await assert.rejects(
+			statusOverPortForward(
+				publicationId,
+				"wrong-ca",
+				port,
+				new Request("https://" + host + path, {
+					headers: { "x-platform-template-publication": "fixture" },
+				}),
+			),
+			{ code: "DEPTH_ZERO_SELF_SIGNED_CERT" },
+		);
+	} finally {
+		if (previousDefault === undefined)
+			delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+		else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previousDefault;
+	}
+
 	assert.equal(received.length, 1);
 });

@@ -297,6 +297,12 @@ test("the assembly apply gate stops before Helm if a live baseline object goes m
 			objects[1].spec.selector.app = "other";
 		},
 		(objects) => {
+			Object.assign(objects[1].spec, {
+				clusterIP: "None",
+				clusterIPs: ["None"],
+			});
+		},
+		(objects) => {
 			objects[1].metadata.resourceVersion = "4";
 		},
 	]) {
@@ -317,4 +323,21 @@ test("the assembly apply gate stops before Helm if a live baseline object goes m
 		write,
 	);
 	assert.equal(upgrades, 1);
+});
+
+test("a Service declared headless preserves its explicit ClusterIP binding", () => {
+	const declared = structuredClone(fixtureManifest);
+	const live = installedFixture();
+	declared[1].spec.clusterIP = "None";
+	Object.assign(live[1].spec, { clusterIP: "None", clusterIPs: ["None"] });
+	const headlessManifest = declared
+		.map((doc) => JSON.stringify(doc))
+		.join("\n---\n");
+	assert.doesNotThrow(() =>
+		verifyBaselineResources(headlessManifest, () => live),
+	);
+	assert.throws(
+		() => verifyBaselineResources(headlessManifest, installedFixture),
+		/BASELINE_OBJECT_DRIFT/,
+	);
 });
