@@ -1643,6 +1643,10 @@ export function validateNetworkPolicyEnforcementV1({
 	};
 }
 
+export function assertCodexTrialNetworkConfiguration(projected) {
+	if (projected.maintenanceAcsNetworkEvidence !== undefined) fail("MAINTENANCE_ISOLATION_UNPROVEN");
+}
+
 /** Scope of a first-message trial before any candidate or Session workload is running. */
 export function validateCodexTrialNetworkScope({
 	namespace, source, target, bootstrap, image, workerImage, rendered, observed,
@@ -2080,7 +2084,7 @@ async function runGate() {
 		});
 
 	const scope = trial && !evidenceFile ? await readCodexTrialScope(namespace, renderedManifest, kubectl) : undefined;
-	if (scope && projected.maintenanceAcsNetworkEvidence !== undefined) fail("MAINTENANCE_ISOLATION_UNPROVEN");
+	if (scope) assertCodexTrialNetworkConfiguration(projected);
 	const target = !scope && renderedWorkloadPlacementV1(workloadManifest, namespace, platformSessionAdmission);
 	const candidate = target && target.worker.spec.template.spec.containers.find(container => container.name === "platform-worker");
 	const targetMatchesSource = !rollout || targetWorkerReleaseMatches(candidate.image);

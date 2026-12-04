@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 
 test("the maintenance CLI rejects unprotected sources before it needs any private inputs", () => {
 	const repository = "AgoraIO-Extensions/agent-infra";
@@ -32,12 +34,9 @@ const oldDigest = "sha256:" + "1".repeat(64);
 const newDigest = "sha256:" + "2".repeat(64);
 const codeDigest = "sha256:" + "3".repeat(64);
 const source = "a".repeat(40);
-const {
-	assertMaintenanceImages,
-	assertSingleFieldRender,
-	assertTarget,
-	writeStoredChart,
-} = await import("../deploy/ack/isolated-maintenance.ts");
+const { assertMaintenanceImages, assertTarget, runMaintenance } = await import(
+	"../deploy/ack/isolated-maintenance.ts"
+);
 
 test("the isolated namespace UID and bootstrap installation are mandatory", () => {
 	const target = {
@@ -173,78 +172,379 @@ test("the repair digest, live Platform images and independent Codex binding matc
 	);
 });
 
-test("private values cannot escape through render or stale-repair errors", () => {
-	const secret = {
-		kind: "Secret",
-		metadata: { name: "private" },
-		data: { key: "synthetic-private-marker" },
-	};
-	const render = (objects) =>
-		objects.map((object) => JSON.stringify(object)).join("\n---\n");
-	const original = render([...releaseObjects(), secret]);
-	const changed = releaseObjects(newDigest);
-	assert.doesNotThrow(() =>
-		assertSingleFieldRender(
-			original,
-			render([...changed, secret]),
-			oldDigest,
-			newDigest,
-		),
-	);
-	assert.throws(
-		() =>
-			assertSingleFieldRender(
-				original,
-				render([...changed, { ...secret, data: {} }]),
-				oldDigest,
-				newDigest,
-			),
-		{
-			message: "ACK_4405_RENDER_DRIFT",
-		},
-	);
-	assert.throws(
-		() =>
-			assertSingleFieldRender(
-				original,
-				render([...changed, secret]),
-				codeDigest,
-				newDigest,
-			),
-		{
-			message: "ACK_4405_STALE_REPAIR",
-		},
-	);
-});
+const repository = "AgoraIO-Extensions/agent-infra";
+const release = "ack4519-d215";
+const configSecret = "worker-config";
+const privateMarker = "synthetic-private-marker";
+const digestEnv = "AGENT_INFRA_RUNTIME_IMAGE_DIGEST";
 
-test("the original Helm history supplies the chart and private files stay in its temporary directory", (t) => {
-	const directory = mkdtempSync(join(tmpdir(), "ack-4405-chart-test-"));
+function maintenanceFixture(
+	t,
+	{
+		action = "repair-runtime-host",
+		publishedSource = source,
+		latestStatus,
+		childError = false,
+		changeAtWrite,
+		changeInDryRun = false,
+		liveDigest = oldDigest,
+	} = {},
+) {
+	const directory = mkdtempSync(join(tmpdir(), "ack-4405-entry-test-"));
 	t.after(() => rmSync(directory, { force: true, recursive: true }));
-	const chart = {
-		metadata: { name: "agent-infra-ack", apiVersion: "v2", version: "0.1.0" },
-		values: { enabled: true },
-		templates: [
+	const target = {
+		namespace,
+		namespaceUid: "original-uid",
+		installationId: "original-install",
+		clusterUid: "original-cluster",
+	};
+	const stamp = { uid: "fixture", resourceVersion: "1" };
+	const workerConfiguration = `if(runtimeDigest!=="${newDigest}")throw Error("wrong digest");\n// ${privateMarker}`;
+	const hash = (value) =>
+		`sha256:${createHash("sha256").update(value).digest("hex")}`;
+	const seal = (values) =>
+		Object.fromEntries(
+			Object.entries(values).map(([key, value]) => [
+				key,
+				Buffer.from(value).toString("base64"),
+			]),
+		);
+	const declared = releaseObjects();
+	const workerSpec = declared[2].spec.template.spec;
+	workerSpec.containers[0].env.push({
+		name: "PLATFORM_WORKER_DEPLOYMENT_MODULE",
+		value: "file:///app/dist/deployment.mjs",
+	});
+	workerSpec.containers[0].volumeMounts = [
+		{
+			name: "worker-config",
+			mountPath: "/app/dist/configuration.mjs",
+			readOnly: true,
+			subPath: "configuration.mjs",
+		},
+	];
+	workerSpec.volumes = [
+		{ name: "worker-config", secret: { secretName: configSecret } },
+	];
+	const chart = { metadata: { name: "agent-infra-ack" }, files: null };
+	const encoded = Buffer.from(
+		gzipSync(
+			JSON.stringify({
+				name: release,
+				namespace,
+				version: 29,
+				info: { status: "deployed" },
+				chart,
+				config: { images: { runtimeHost: { digest: oldDigest } } },
+				manifest: declared
+					.map((object) => JSON.stringify(object))
+					.join("\n---\n"),
+			}),
+		).toString("base64"),
+	).toString("base64");
+	const live = new Map(
+		declared.map((object) => [object.metadata.name, structuredClone(object)]),
+	);
+	for (const [name, item] of live)
+		Object.assign(item.metadata, stamp, {
+			uid: name,
+			namespace,
+			annotations: {
+				"meta.helm.sh/release-name": release,
+				"meta.helm.sh/release-namespace": namespace,
+			},
+		});
+	const worker = live.get("agent-infra-worker");
+	// Existing scale and unrelated Secret references are legitimate live drift to preserve.
+	worker.spec.replicas = 4;
+	worker.spec.template.spec.containers[0].env.push({
+		name: "EXTRA",
+		valueFrom: { secretKeyRef: { name: "existing-reference", key: "value" } },
+	});
+	worker.spec.template.spec.containers[0].env.find(
+		(entry) => entry.name === digestEnv,
+	).value = liveDigest;
+	const publication = { run: "10", attempt: "1", source };
+	const supply = {
+		schemaVersion: 1,
+		release,
+		target,
+		app: publication,
+		codex: publication,
+		workerConfiguration: {
+			name: configSecret,
+			sha256: hash(workerConfiguration),
+		},
+		repair: {
+			revision: 29,
+			releaseSha256: hash(encoded),
+			previousDigest: oldDigest,
+			runtimeHostDigest: newDigest,
+		},
+	};
+	const status = [
+		{ revision: 29, status: "deployed" },
+		...(latestStatus ? [{ revision: 30, status: latestStatus }] : []),
+	];
+	const marker = "published-indexes";
+	const platformMarker = "published-platform-indexes";
+	const artifact = (name) => `${name}-${source}-1`;
+	const rows = (names) =>
+		names
+			.map((name) =>
+				JSON.stringify({
+					commitSha: source,
+					reference: `${ghcr}/${name}:release-${source}`,
+					digest: newDigest,
+					indexDigest: newDigest,
+					platformDigests: {
+						"linux/amd64":
+							name === "agent-runtime-codex" ? codeDigest : newDigest,
+					},
+				}),
+			)
+			.join("\n");
+	const path = ".github/workflows/publish-images.yml";
+	const responses = {
+		"actions/runs/10/attempts/1": {
+			id: 10,
+			run_attempt: 1,
+			workflow_id: 20,
+			conclusion: "success",
+			status: "completed",
+			repository: { full_name: repository },
+			head_repository: { full_name: repository },
+			path,
+			event: "workflow_dispatch",
+			head_branch: "main",
+			display_title: `workflow_dispatch | publish-images | main | ${publishedSource}`,
+		},
+		"actions/workflows/publish-images.yml": { id: 20, path },
+		"git/ref/heads/main": {
+			ref: "refs/heads/main",
+			object: { type: "commit", sha: source },
+		},
+		[`compare/${source}...${source}`]: { status: "identical" },
+		"actions/runs/10/artifacts?per_page=100": [
 			{
-				name: "templates/original.yaml",
-				data: Buffer.from("original Helm template").toString("base64"),
+				artifacts: [marker, platformMarker].map((name) => ({
+					name: artifact(name),
+					size_in_bytes: 50,
+				})),
 			},
 		],
-		files: [],
 	};
-	writeStoredChart(chart, directory);
-	assert.equal(
-		readFileSync(join(directory, "templates/original.yaml"), "utf8"),
-		"original Helm template",
-	);
-	assert.throws(
-		() =>
-			writeStoredChart(
-				{
-					...chart,
-					templates: [{ name: "templates/../../escape.yaml", data: "" }],
+	const stdout = [];
+	const stderr = [];
+	const writes = [];
+	const run = (file, args, options = {}) => {
+		if (file === "gh") {
+			if (args[0] === "api")
+				return JSON.stringify(
+					responses[args.at(-1).slice(`repos/${repository}/`.length)],
+				);
+			const platform =
+				args[args.indexOf("--name") + 1] === artifact(platformMarker);
+			const destination = args[args.indexOf("--dir") + 1];
+			mkdirSync(destination);
+			const names = platform
+				? [...app.keys()].filter((name) => name !== "agent-runtime-host")
+				: [
+						"agent-runtime-host",
+						"agent-runtime-codex",
+						"agent-runtime-claude",
+						"agent-runtime-opencode",
+						"agent-runtime-pi",
+						"custom-agent-base",
+					];
+			writeFileSync(
+				join(destination, `${platform ? platformMarker : marker}.jsonl`),
+				rows(names),
+			);
+			return "";
+		}
+		if (file === "helm") {
+			assert.equal(args[4], "history");
+			return JSON.stringify(status);
+		}
+		const [verb, kind, name] = args.slice(5);
+		assert.equal(file, "kubectl");
+		if (verb === "rollout") return "";
+		if (verb === "patch") {
+			assert.equal(kind, "deployment");
+			assert.equal(name, "agent-infra-worker");
+			const dry = args.includes("--dry-run=server");
+			if (!dry && changeAtWrite)
+				worker.metadata[changeAtWrite] = "changed-at-write";
+			const response = structuredClone(worker);
+			for (const { op, path, value } of JSON.parse(options.input)) {
+				const parts = path.slice(1).split("/");
+				const key = parts.pop();
+				const parent = parts.reduce((object, part) => object[part], response);
+				if (op === "replace") parent[key] = value;
+				else assert.equal(parent[key], value);
+			}
+			if (dry && changeInDryRun) response.spec.replicas = 2;
+			if (!dry) {
+				live.set(name, response);
+				writes.push({ kind, name, patch: JSON.parse(options.input) });
+			}
+			return JSON.stringify(response);
+		}
+		assert.equal(verb, "get");
+		if (kind === "namespace")
+			return JSON.stringify({
+				metadata:
+					name === "kube-system"
+						? { ...stamp, uid: target.clusterUid }
+						: {
+								...stamp,
+								name: namespace,
+								uid: target.namespaceUid,
+								labels: {
+									"agent-infra.agora.io/bootstrap-id": target.installationId,
+								},
+							},
+			});
+		if (kind === "deployment") return JSON.stringify(live.get(name));
+		assert.equal(kind, "secret");
+		if (childError)
+			throw Object.assign(new Error(privateMarker), {
+				stdout: privateMarker,
+				stderr: privateMarker,
+			});
+		const secrets = {
+			"ack4405-maintenance": {
+				data: seal({ "maintenance.json": JSON.stringify(supply) }),
+			},
+			[configSecret]: {
+				data: seal({ "configuration.mjs": workerConfiguration }),
+			},
+			[`sh.helm.release.v1.${release}.v29`]: {
+				type: "helm.sh/release.v1",
+				data: { release: encoded },
+				metadata: {
+					labels: {
+						name: release,
+						status: "deployed",
+						version: "29",
+						owner: "helm",
+					},
 				},
-				join(directory, "invalid"),
+			},
+		};
+		const secret = secrets[name];
+		return JSON.stringify({
+			...secret,
+			metadata: { ...stamp, namespace, name, ...secret.metadata },
+		});
+	};
+	return {
+		stdout,
+		stderr,
+		writes,
+		live,
+		start: () =>
+			runMaintenance(
+				{
+					GITHUB_REPOSITORY: repository,
+					GITHUB_EVENT_NAME: "workflow_dispatch",
+					GITHUB_REF: "refs/heads/main",
+					GITHUB_REF_PROTECTED: "true",
+					GITHUB_SHA: source,
+					GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/maintain-ack-4405.yml@refs/heads/main`,
+					ACK_4405_COMMAND: action,
+					KUBERNETES_OIDC_AUDIENCE: "fixture",
+					RUNNER_TEMP: directory,
+				},
+				{
+					stdout: (value) => stdout.push(value),
+					stderr: (value) => stderr.push(value),
+				},
+				{ run, caExists: () => true },
 			),
-		{ message: "ACK_4405_ORIGINAL_CHART_INVALID" },
+	};
+}
+
+test("an official run with a source different from the protected input is rejected before any write", async (t) => {
+	const fixture = maintenanceFixture(t, { publishedSource: "b".repeat(40) });
+	assert.equal(await fixture.start(), 1);
+	assert.deepEqual(fixture.stderr, ["ACK_4405_PUBLICATION_MISMATCH"]);
+	assert.deepEqual(fixture.stdout, []);
+	assert.deepEqual(fixture.writes, []);
+});
+
+test("private child output is suppressed at the command entry point", async (t) => {
+	const fixture = maintenanceFixture(t, { childError: true });
+	assert.equal(await fixture.start(), 1);
+	assert.deepEqual(fixture.stdout, []);
+	assert.deepEqual(fixture.stderr, ["ACK_4405_MAINTENANCE_FAILED"]);
+});
+
+test("the repair writes a guarded Worker digest patch and reports the original Helm revision separately", async (t) => {
+	const fixture = maintenanceFixture(t);
+	assert.equal(await fixture.start(), 0, fixture.stderr.join("\n"));
+	assert.deepEqual(
+		fixture.writes.map(({ kind, name }) => [kind, name]),
+		[["deployment", "agent-infra-worker"]],
 	);
+	assert.deepEqual(
+		fixture.writes[0].patch.map(({ op }) => op),
+		["test", "test", "test", "replace"],
+	);
+	const spec = fixture.live.get("agent-infra-worker").spec;
+	assert.equal(spec.replicas, 4);
+	assert.equal(
+		spec.template.spec.containers[0].env.find((entry) => entry.name === "EXTRA")
+			.valueFrom.secretKeyRef.name,
+		"existing-reference",
+	);
+	const receipt = JSON.parse(fixture.stdout[0]);
+	assert.equal(receipt.deployedRevision, 29);
+	assert.equal(receipt.runtimeHostDigest, oldDigest);
+	assert.equal(receipt.liveRuntimeHostDigest, newDigest);
+	assert.equal(receipt.liveDiffersFromHelm, true);
+	assert.equal(await fixture.start(), 0, fixture.stderr.join("\n"));
+	assert.equal(fixture.writes.length, 1);
+});
+
+test("admission drift and a resource version change at patch time produce no writes", async (t) => {
+	for (const [options, code] of [
+		[{ changeInDryRun: true }, "ACK_4405_WORKER_PATCH_DRIFT"],
+		[{ changeAtWrite: "resourceVersion" }, "ACK_4405_WORKER_PATCH_REJECTED"],
+		[{ changeAtWrite: "uid" }, "ACK_4405_WORKER_PATCH_REJECTED"],
+	]) {
+		const fixture = maintenanceFixture(t, options);
+		assert.equal(await fixture.start(), 1);
+		assert.deepEqual(fixture.stderr, [code]);
+		assert.deepEqual(fixture.writes, []);
+		assert.equal(
+			fixture.live
+				.get("agent-infra-worker")
+				.spec.template.spec.containers[0].env.find(
+					(entry) => entry.name === digestEnv,
+				).value,
+			oldDigest,
+		);
+	}
+});
+
+test("status distinguishes pending or failed history from the installed revision and live digest", async (t) => {
+	for (const latest of ["pending-upgrade", "failed"]) {
+		const fixture = maintenanceFixture(t, {
+			action: "status",
+			latestStatus: latest,
+			liveDigest: newDigest,
+		});
+		assert.equal(await fixture.start(), 0, fixture.stderr.join("\n"));
+		const receipt = JSON.parse(fixture.stdout[0]);
+		assert.equal(receipt.latestRevision, 30);
+		assert.equal(receipt.latestReleaseStatus, latest);
+		assert.equal(receipt.deployedRevision, 29);
+		assert.equal(receipt.liveRuntimeHostDigest, newDigest);
+		const repair = maintenanceFixture(t, { latestStatus: latest });
+		assert.equal(await repair.start(), 1);
+		assert.deepEqual(repair.stderr, ["ACK_4405_STALE_REPAIR"]);
+		assert.deepEqual(repair.writes, []);
+	}
 });

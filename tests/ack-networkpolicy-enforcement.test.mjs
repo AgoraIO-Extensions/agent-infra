@@ -20,6 +20,7 @@ import { pathToFileURL } from "node:url";
 import { parseAllDocuments, stringify } from "yaml";
 import {
 	acsRolloutBackends,
+	assertCodexTrialNetworkConfiguration,
 	assertSessionEciAdmissionRenderedV1,
 	deriveNetworkPolicyDeploymentConfigV1,
 	eciPlacementFieldsV1,
@@ -3430,4 +3431,12 @@ if (!result) process.exit(1); process.stdout.write(JSON.stringify(result));`,
 			0,
 		);
 	}
+});
+
+test("isolated Codex permits a pending network dataplane but rejects ACS maintenance configuration", () => {
+	assert.doesNotThrow(() => assertCodexTrialNetworkConfiguration({}));
+	assert.throws(
+		() => assertCodexTrialNetworkConfiguration({ maintenanceAcsNetworkEvidence: {} }),
+		{ code: "MAINTENANCE_ISOLATION_UNPROVEN" },
+	);
 });

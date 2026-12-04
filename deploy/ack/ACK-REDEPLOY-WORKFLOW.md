@@ -1295,19 +1295,24 @@ Driver duration 与 PostgreSQL、Worker、浏览器时钟分别记录；缺少�
 `ack4519-d215`。本入口绑定原 namespace UID、`kube-system` UID 和 namespace 的
 `agent-infra.agora.io/bootstrap-id`，可用 `status` 读取脱敏回执。
 
-`repair-runtime-host` 使用当前已部署 Helm revision 的值，只覆盖
-`images.runtimeHost.digest`。来自受保护供给的预期旧 revision、release 指纹和旧 digest
-必须与现场相符。执行器核对正式 App 发布的 linux/amd64 回执、实际 App 镜像、Worker
-挂载配置的字节摘要和 RuntimeHost digest 断言。原 chart 取自同一具名 Helm history。Helm server dry-run 与实际 upgrade 的
-post-renderer 均回读部署、安装、输入和挂载配置的资源版本，核对解码后的完整 manifest
-仅有 Worker 的 RuntimeHost digest 环境值发生变化。发布窗口内同一安装的操作均从本队列
-发起。Helm hooks、CRD 安装和历史清理停用。若结果不明，先运行 `status` 回读当前
-revision、Worker 和镜像绑定，再根据实际状态安排后续操作。
+`repair-runtime-host` 将原受保护供给内已核实的 RuntimeHost overlay 应用到具名 Worker
+Deployment 的 digest 环境值。执行器核对已部署 Helm revision、release 指纹、旧 digest、
+正式 App 发布的 linux/amd64 回执，以及原挂载配置的字节摘要和 digest 断言。服务端 dry-run
+须确认现场 Worker 的 spec 只有该字段发生变化。真实 patch 通过 Kubernetes JSON Patch 测试
+Worker UID、resourceVersion 和原字段值，保留现场副本数、凭据引用和其他字段。安装身份、
+原 Helm 记录和供给在 patch 前再次回读。已应用相同 overlay 的重试只回读。
+
+Helm revision 与历史保留原值。回执同时报告 `runtimeHostDigest`、`liveRuntimeHostDigest`、
+`liveDiffersFromHelm`、`deployedRevision`、`latestRevision` 和 `latestReleaseStatus`。如果最新
+revision 为 failed 或 pending，先用 `status` 核对仍部署的记录和 Worker，再按原发布流程
+处理未完成的 Helm 操作。下一次正式部署或回退前，发布 Agent 须读取原受保护供给，把该
+overlay 带入仍使用这一 App 与 RuntimeHost 组合的正式 Helm 输入。切换到其他组合时，
+须明确核对其官方镜像、配置断言与渲染值。正式操作完成后回读 revision、Worker digest 与原引用。
 
 `qualify-codex` 复用单模板准备、隔离范围核对和真实模型资格工具。App 与 Codex 可以引用
 不同的官方发布，资格输入中的 Codex digest 必须匹配已部署和活动 Worker 的原试验绑定。
-资格使用独立 ECI Pod、用途凭据和临时工作区。NetworkPolicy 声明按原试验校验，回执记录
-`networkDataplaneVerified: false`。结果表示本次单模板实测。当前 Worker 绑定之外的恢复候选及其既有 unknown 资格沿原
+资格使用独立 ECI Pod、用途凭据和临时工作区。沿原门禁从当前挂载 Worker 配置推导和验证
+NetworkPolicy 声明，并拒绝 ACS 维护网络证据。回执记录 `networkDataplaneVerified: false`。结果表示本次单模板实测。当前 Worker 绑定之外的恢复候选及其既有 unknown 资格沿原
 候选资格和采用流程处理，后续业务验收在原恢复 Issue 取证。
 
 #### 受保护供给
@@ -1335,14 +1340,13 @@ revision、Worker 和镜像绑定，再根据实际状态安排后续操作。
   沿用原模板资格 job 合同及已核实的原用途材料。执行器生成本次 kubeconfig、工作目录及
   凭据文件路径，覆盖输入中的对应路径。部署的原 Secret 引用继续由已部署 Helm 值提供。
 
-最小权限按用途核对。集群读取仅包括两个具名 Namespace、原 release manifest
-声明的具名集群对象，以及既有资格测量所需的 Node 读取。原 namespace 中允许读取
-四个部署、两个具名供给与配置 Secret，以及现有隔离范围检查需要的 Pod、Deployment、
-ReplicaSet、StatefulSet、Job 和 Sandbox 列表。Helm Secret 存储需要在该 namespace
-读取 release history，原生 Helm 会按 label 列表查询 Secret。应只给该隔离 namespace
-权限。允许 Helm 创建新 history Secret、更新两个参与 revision 的状态，以及 patch 具名
-Worker Deployment。Helm 读取其他 manifest 对象以核对已存在资源，其余对象不授予写权限。
-资格需要创建、读取和清理其自有临时 Pod、Secret、PVC、ServiceAccount 和 NetworkPolicy，
-以及对该测量 Pod 发起既有 `pods/exec` 和 `pods/portforward`，由现有资格工具核对 ownership。
-首次启用须在现场核实所列权限、chart 可重现性及原供给，现有 production 和 p1 身份保持各自作用域。
+最小权限按用途核对。集群读取包括两个具名 Namespace 和既有资格测量所需的 Node。
+原 namespace 中允许读取四个部署、具名供给和 Worker 配置 Secret，以及隔离范围检查需要的
+Pod、Deployment、ReplicaSet、StatefulSet、Job 和 Sandbox 列表。Helm 只读历史时会在该
+namespace 以标签列举 Secret，并按 revision 具名读取。唯一持久资源写权限为具名 Worker
+Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/list/watch`。
+
+测量还需要创建、读取和清理其自有临时 Pod、Secret、PVC、ServiceAccount 和 NetworkPolicy，
+执行 Pod/相关资源的 `wait` 所需的 `get/list/watch`，以及测量 Pod 的 `pods/exec` 和
+`pods/portforward`。现有测量工具核对 ownership。首次启用须验证所列权限和原供给。
 回执仅输出固定字段，私有文件和子进程输出留在该次执行器的私有临时目录。
