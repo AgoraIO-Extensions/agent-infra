@@ -1002,14 +1002,20 @@ export function createWecomWebSocketV1(options: {
 			const authorizeFrame = async (frame: "waiting" | "final") => {
 				try {
 					const retryLookup = Boolean(input.authorizeNativeFrame);
-					if (!managed && !(await current(retryLookup))) return "denied";
+					if (!(await current(retryLookup))) return "denied";
 					const decision = input.authorizeNativeFrame
 						? await input.authorizeNativeFrame(frame)
 						: !input.revalidate || (await input.revalidate())
 							? "allowed"
 							: "denied";
-					// A declined receipt can mean its socket fence changed during authorization.
-					if (managed && !(await current(retryLookup))) return "denied";
+					// Managed authorization checks both the receipt and its lease. Only a
+					// non-allowed decision needs another lease lookup to classify a handoff.
+					if (
+						managed &&
+						decision !== "allowed" &&
+						!(await current(retryLookup))
+					)
+						return "denied";
 					return routeCurrent() ? decision : "denied";
 				} catch {
 					return input.authorizeNativeFrame && routeCurrent()
@@ -1120,7 +1126,10 @@ export function createWecomWebSocketV1(options: {
 		channelRevision: string,
 	): ReturnType<WecomSendPortV1["send"]> {
 		const generation = connectionId;
-		const available = () => transportReady() && generation === connectionId;
+		const available = () =>
+			transportReady() &&
+			generation === connectionId &&
+			options.isLocallyCurrent?.() !== false;
 		const interrupted = () =>
 			terminalReason === "auth_failed" ? "failed" : "retry_unsubmitted";
 		if (!available()) return interrupted();
@@ -1137,13 +1146,14 @@ export function createWecomWebSocketV1(options: {
 				!input.revalidate
 			)
 				return "failed";
-			const allowed = await input.revalidate();
-			const holdsLease = await current();
+			if (!(await current()) || !available()) return interrupted();
+			if (!(await input.revalidate())) {
+				await current();
+				return available() ? "failed" : interrupted();
+			}
 			if (!available()) return interrupted();
 			const window = conversationWindow(input.scope);
 			if (
-				!allowed ||
-				!holdsLease ||
 				!window.available(now().getTime(), limits.perMinute, limits.perHour) ||
 				!window.available(now().getTime())
 			)

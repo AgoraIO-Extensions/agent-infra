@@ -17,6 +17,7 @@ import {
 import {
 	PostgresConversationEventTransactionV1,
 	PostgresWecomChannelV1,
+	PostgresWecomConnectionsV1,
 } from "@agent-infra/platform-store";
 import { createWecomReplyEncryptorV1 } from "@agent-infra/wecom";
 import {
@@ -1286,6 +1287,58 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		},
 	]);
 	await stopCutoff.finish("cancelled");
+	await worker.dispatch();
+
+	const rotatingSender = "stream_reset_during_final";
+	await seedSender(rotatingSender);
+	const rotating = await admit(
+		second.botId,
+		rotatingSender,
+		"rotating-final",
+		true,
+		rotatingSender,
+	);
+	await rotating.appendText("已关闭旧轮的结果");
+	const originalCurrent = PostgresWecomConnectionsV1.prototype.current;
+	let sendingLookups = 0;
+	const leaseCheck = vi
+		.spyOn(PostgresWecomConnectionsV1.prototype, "current")
+		.mockImplementation(async function (
+			this: PostgresWecomConnectionsV1,
+			claim,
+			pendingReceiptId,
+		) {
+			if (
+				claim.botId === second.botId &&
+				pendingReceiptId === undefined &&
+				sendingLookups < 3 &&
+				(await deliveryStatus(rotating.receiptId)) === "sending" &&
+				++sendingLookups === 3
+			) {
+				// Worker checks this lease on entry, at SDK route validation, and again at the final.
+				pushText(rotatingSender, "rotate-while-checking-final", "/new");
+				await expect
+					.poll(async () => {
+						const [row] = await sql`select c.wecom_content_closed
+						from platform.conversations c join platform.wecom_receipts r on r.conversation_id=c.id
+						where r.id=${rotating.receiptId}`;
+						return row?.wecom_content_closed;
+					}, poll)
+					.toBe(true);
+			}
+			return originalCurrent.call(this, claim, pendingReceiptId);
+		});
+	try {
+		await rotating.finish();
+		await worker.dispatch();
+		expect(sendingLookups).toBe(3);
+		expect(await deliveryStatus(rotating.receiptId)).toBe("cancelled");
+		expect(framesFor(rotating.request)).toEqual([
+			{ id: rotating.stream, finish: false, content: "<think></think>" },
+		]);
+	} finally {
+		leaseCheck.mockRestore();
+	}
 }, 60_000);
 
 it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACKs across a Worker handoff (#4588)", async ({

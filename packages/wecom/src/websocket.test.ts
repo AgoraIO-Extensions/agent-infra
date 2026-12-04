@@ -1201,6 +1201,66 @@ it.each(["capability lookup", "waiting frame", "active submit"] as const)(
 	15_000,
 );
 
+it.each(["passive", "active"] as const)(
+	"checks the closing conversation after the last lease-only lookup for a %s final",
+	async (route) => {
+		let sending = false;
+		let lookups = 0;
+		let contentOpen = true;
+		const s = await setup({
+			isCurrent: async () => {
+				if (sending && ++lookups === 2) contentOpen = false;
+				return true;
+			},
+			readActiveResultEvidence: async (target) => ({
+				...target,
+				status: "available",
+				evidenceReference: "fixture-record",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				maxBytes: 1024,
+				perMinute: 30,
+				perHour: 1000,
+			}),
+		});
+		await s.authenticate();
+		s.push({ chattype: "single" });
+		await expect.poll(() => s.messages.length).toBe(1);
+		const [message] = s.messages;
+		if (!message) throw new Error("Missing admitted message");
+		const original = { scope: message, replyHandle: message.replyHandle };
+		const frames = provider(s.socket);
+		if (route === "passive")
+			expect(
+				await s.adapter.acknowledge({ ...original, text: "<think></think>" }),
+			).toBe("sent");
+		sending = true;
+		expect(
+			await s.adapter.sender.send({
+				...original,
+				text: "closed conversation result",
+				...(route === "active"
+					? { activeChannelRevision: "c1", revalidate: async () => contentOpen }
+					: {
+							streamExpiresAt: message.replyExpiresAt,
+							authorizeNativeFrame: async () =>
+								contentOpen ? ("allowed" as const) : ("denied" as const),
+						}),
+			}),
+		).toBe(route === "active" ? "failed" : "cancelled");
+		expect(contentOpen).toBe(false);
+		expect(frames.map((frame) => frame.body)).toEqual(
+			route === "passive"
+				? [
+						expect.objectContaining({
+							stream: expect.objectContaining({ finish: false }),
+						}),
+					]
+				: [],
+		);
+	},
+);
+
 it("retires a managed passive path when the local lease expires during waiting-frame authorization", async () => {
 	let leaseCurrent = true;
 	const s = await setup({ isLocallyCurrent: () => leaseCurrent });
@@ -2483,7 +2543,7 @@ it("sends the active final and authorized media to the original group after its 
 			activeChannelRevision: "rev1",
 			revalidate: async () => {
 				s.revoke();
-				return true;
+				return false;
 			},
 		}),
 	).toBe("retry_unsubmitted");

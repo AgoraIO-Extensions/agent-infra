@@ -1101,9 +1101,9 @@ export interface WecomSendPortV1 {
 		readonly appendToAcceptedStream?: true;
 		/** Reserves a successful steer acknowledgement after the final route and authorization checks. */
 		readonly reserveNativeControl?: () => Promise<WecomBusyNoticeReservationV1>;
-		/** Rechecks the original actor, channel revision and task boundary before an external effect. */
+		/** Checks original authority and, for managed delivery, the receipt's content eligibility and lease before sending. */
 		readonly revalidate?: () => Promise<boolean>;
-		/** Revalidates each native frame and reserves the waiting frame when final wins the race. */
+		/** Checks authority, content eligibility and lease for each managed frame, and reserves the waiting frame if needed. */
 		readonly authorizeNativeFrame?: (
 			frame: "waiting" | "final",
 		) => Promise<"allowed" | "denied" | "unavailable">;
