@@ -96,7 +96,7 @@ const authority: WecomAuthorityV1 = {
 function fixture() {
 	const store = {
 		maySendContent: vi.fn(async () => true),
-		claim: vi.fn(async () => claim),
+		claim: vi.fn<WecomDeliveryStorePortV1["claim"]>(async () => claim),
 		prepare: vi.fn<WecomDeliveryStorePortV1["prepare"]>(async () => true),
 		progressMedia: vi.fn<WecomDeliveryStorePortV1["progressMedia"]>(
 			async () => true,
@@ -227,6 +227,7 @@ it.each([true, false])(
 		expect(f.store.prepareNotice).toHaveBeenCalledWith(
 			nearExpiry,
 			"window_notice",
+			undefined,
 		);
 		expect(f.sender.send.mock.calls[0]?.[0].text).not.toContain("final reply");
 
@@ -349,9 +350,118 @@ it("defers a prepared but unsubmitted native final with the receipt backoff", as
 		return "retry_unsubmitted";
 	});
 	await f.useCase.dispatch();
-	expect(f.store.defer).toHaveBeenCalledWith(native, expect.any(Number), true);
+	expect(f.store.defer).toHaveBeenCalledWith(
+		native,
+		expect.any(Number),
+		"unsubmitted",
+	);
 	expect(f.store.finish).not.toHaveBeenCalled();
 });
+
+it("closes with a fixed notice when only native frame revalidation remains unavailable", async () => {
+	const f = fixture();
+	let instant = Date.parse("2030-01-01T00:00:00Z");
+	const useCase = createWecomDeliveryV1({
+		...f,
+		answerReferences,
+		now: () => new Date(instant),
+	});
+	const native = {
+		...claim,
+		fence: 9,
+		nativeStream: true as const,
+		replyExpiresAt: "2030-01-01T00:00:32Z",
+		traceId: "trace-9",
+	};
+	f.store.claim
+		.mockResolvedValueOnce(native)
+		.mockResolvedValueOnce({ ...native, fence: 10 });
+	const unavailableFrame = async (
+		input: Parameters<WecomSendPortV1["send"]>[0],
+	) => {
+		f.authorization.authorize.mockResolvedValueOnce({ outcome: "unavailable" });
+		expect(await input.authorizeNativeFrame?.("final")).toBe("unavailable");
+		return "revalidation_unavailable" as const;
+	};
+	f.sender.send
+		.mockImplementationOnce(unavailableFrame)
+		.mockImplementationOnce(unavailableFrame);
+	f.sender.send.mockImplementationOnce(async (input) => {
+		f.authorization.authorize.mockResolvedValueOnce({ outcome: "unavailable" });
+		expect(await input.revalidate?.()).toBe(true);
+		return "sent";
+	});
+	await useCase.dispatch();
+	expect(f.store.defer).toHaveBeenCalledWith(native, 2_000, "unsubmitted");
+	instant += 2_000;
+	await useCase.dispatch();
+	expect(f.store.defer).toHaveBeenCalledTimes(1);
+	expect(f.store.prepareNotice).toHaveBeenCalledWith(
+		{ ...native, fence: 10 },
+		undefined,
+		"unsubmitted",
+	);
+	expect(f.sender.send).toHaveBeenNthCalledWith(
+		3,
+		expect.objectContaining({
+			text: "本次任务执行失败，平台内部错误，反馈时请提供追踪编号 trace-9",
+		}),
+	);
+	expect(f.store.finish).toHaveBeenCalledWith({ ...native, fence: 10 }, "sent");
+});
+
+it.each(["verified", "unverified", "revoked"] as const)(
+	"checks the original %s active route after an uncertain waiting ACK",
+	async (route) => {
+		const f = fixture();
+		const native = { ...claim, nativeStream: true as const };
+		const closed = { ...native, streamClosed: true };
+		const capability = vi.fn(async () => route !== "unverified");
+		const useCase = createWecomDeliveryV1({
+			...f,
+			sender: { ...f.sender, resolveActiveCapability: capability },
+			answerReferences,
+		});
+		f.store.claim
+			.mockResolvedValueOnce(native)
+			.mockResolvedValueOnce(closed)
+			.mockResolvedValueOnce(null);
+		f.sender.send.mockResolvedValueOnce("stream_ack_unknown");
+		await useCase.dispatch();
+		expect(f.store.defer).toHaveBeenCalledWith(native, 0, "stream_ack_unknown");
+		expect(f.store.finish).not.toHaveBeenCalled();
+		expect(capability).not.toHaveBeenCalled();
+
+		if (route === "revoked")
+			f.authorization.authorize.mockResolvedValueOnce({ outcome: "denied" });
+		await useCase.dispatch();
+		expect(await useCase.dispatch()).toBe(false);
+		expect(capability).toHaveBeenCalledWith({
+			scope: native.scope,
+			replyHandle: native.replyHandle,
+			channelRevision: native.channelRevision,
+			kind: "text",
+		});
+		if (route === "verified") {
+			expect(f.sender.send).toHaveBeenCalledTimes(2);
+			expect(f.sender.send).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					scope: native.scope,
+					replyHandle: native.replyHandle,
+					activeChannelRevision: native.channelRevision,
+					text: "final reply",
+				}),
+			);
+			expect(f.store.finish).toHaveBeenCalledWith(closed, "sent");
+		} else {
+			expect(f.sender.send).toHaveBeenCalledTimes(1);
+			expect(f.store.finish).toHaveBeenCalledWith(
+				closed,
+				route === "revoked" ? "cancelled" : "expired",
+			);
+		}
+	},
+);
 
 it("retries revalidation with bounded backoff while a dependency is temporarily unavailable (#3377)", async () => {
 	const f = fixture();

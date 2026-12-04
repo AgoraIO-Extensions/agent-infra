@@ -893,7 +893,7 @@ export function createWecomWebSocketV1(options: {
 				return input.authorizeNativeFrame ? "cancelled" : "failed";
 			({ route, ws } = resolved);
 		} catch {
-			return input.authorizeNativeFrame ? "retry_unsubmitted" : "failed";
+			return input.authorizeNativeFrame ? "revalidation_unavailable" : "failed";
 		}
 		if (
 			!authenticated ||
@@ -916,16 +916,18 @@ export function createWecomWebSocketV1(options: {
 				: streams.get(ws.requestId);
 			if (stream?.acknowledgementUnknown || acknowledging.has(ws.requestId)) {
 				if (stream) stream.acknowledgementUnknown = true;
-				return "failed";
+				return input.authorizeNativeFrame ? "stream_ack_unknown" : "failed";
 			}
 			const routeCurrent = () =>
 				authenticated &&
 				!closed &&
 				ws.connectionId === connectionId &&
 				options.isLocallyCurrent?.() !== false;
-			const retryUnsubmitted = () => {
+			const retryUnsubmitted = (
+				status: "retry_unsubmitted" | "revalidation_unavailable",
+			) => {
 				replied.delete(ws.requestId);
-				return "retry_unsubmitted" as const;
+				return status;
 			};
 			const authorizeFrame = async (frame: "waiting" | "final") => {
 				try {
@@ -947,11 +949,12 @@ export function createWecomWebSocketV1(options: {
 			};
 			const expiresAt = Date.parse(route.expiresAt);
 			if (input.authorizeNativeFrame && !stream?.nativeWaitingAccepted) {
-				if (!stream) return retryUnsubmitted();
+				if (!stream) return retryUnsubmitted("retry_unsubmitted");
 				if (stream.intermediateFrames >= maximumIntermediateFrames)
 					return "failed";
 				const waiting = await authorizeFrame("waiting");
-				if (waiting === "unavailable") return retryUnsubmitted();
+				if (waiting === "unavailable")
+					return retryUnsubmitted("revalidation_unavailable");
 				if (waiting === "denied") return "cancelled";
 				if (expiresAt <= now().getTime()) return "expired_unaccepted";
 				if (!routeCurrent()) return "cancelled";
@@ -964,7 +967,7 @@ export function createWecomWebSocketV1(options: {
 						false,
 					);
 				} catch {
-					return retryUnsubmitted();
+					return retryUnsubmitted("retry_unsubmitted");
 				}
 				try {
 					stream.sentAt = now().getTime();
@@ -972,18 +975,20 @@ export function createWecomWebSocketV1(options: {
 					const seedAck = await seed;
 					if (seedAck.errcode !== 0) {
 						stream.acknowledgementUnknown = true;
-						return "unknown";
+						return "stream_ack_unknown";
 					}
 					stream.nativeWaitingAccepted = true;
 					stream.lastAcceptedText = wecomNativeWaitingTextV1;
 				} catch (error) {
-					if (providerRejected(error)) return retryUnsubmitted();
+					if (providerRejected(error))
+						return retryUnsubmitted("retry_unsubmitted");
 					stream.acknowledgementUnknown = true;
-					return "unknown";
+					return "stream_ack_unknown";
 				}
 			}
 			const final = await authorizeFrame("final");
-			if (final === "unavailable") return retryUnsubmitted();
+			if (final === "unavailable")
+				return retryUnsubmitted("revalidation_unavailable");
 			if (final === "denied" || !routeCurrent())
 				return input.authorizeNativeFrame ? "cancelled" : "failed";
 			if (expiresAt <= now().getTime()) return "expired_unaccepted";

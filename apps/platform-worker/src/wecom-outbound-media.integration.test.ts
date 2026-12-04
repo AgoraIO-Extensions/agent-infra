@@ -626,7 +626,9 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	let connected = 0;
 	let pauseProgressFor: string | undefined;
 	let unavailableFor: string | undefined;
+	let unavailableAtCutoff: string | undefined;
 	let authorizationChecks = 0;
+	let cutoffAuthorizationChecks = 0;
 	const progressAuthorizing = Promise.withResolvers<void>();
 	const releaseProgress = Promise.withResolvers<void>();
 	onTestFinished(() => releaseProgress.resolve());
@@ -638,6 +640,11 @@ it("opens native waiting and delivers only cumulative answers on the original st
 			async resolveSender(scope) {
 				if (scope.senderId === unavailableFor && ++authorizationChecks === 2)
 					throw new Error("Fixture directory temporarily unavailable");
+				if (
+					scope.senderId === unavailableAtCutoff &&
+					++cutoffAuthorizationChecks > 2
+				)
+					throw new Error("Fixture directory unavailable for final and notice");
 				if (scope.senderId === pauseProgressFor) {
 					pauseProgressFor = undefined;
 					progressAuthorizing.resolve();
@@ -882,13 +889,40 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		{ id: retried.stream, finish: false, content: "回答[seed-retry]🙂" },
 		{ id: retried.stream, finish: true, content: "回答[seed-retry]🙂\u200b" },
 	]);
+	const cutoffSender = "stream_cutoff";
+	await seedSender(cutoffSender);
+	const cutoff = await admit(second.botId, cutoffSender, "cutoff", false);
+	await cutoff.hidden();
+	await cutoff.answer();
+	await cutoff.finish();
+	await sql`update platform.wecom_receipts set expires_at=clock_timestamp()+interval '20 seconds'
+		where id=${cutoff.receiptId}`;
+	unavailableAtCutoff = cutoffSender;
+	await worker.dispatch();
+	expect(cutoffAuthorizationChecks).toBe(4);
+	const cutoffFrames = provider.replies.filter(
+		(frame) => frame.requestId === cutoff.request,
+	);
+	expect(cutoffFrames.map((frame) => frame.stream)).toEqual([
+		{ id: cutoff.stream, finish: false, content: "<think></think>" },
+		{
+			id: cutoff.stream,
+			finish: true,
+			content: expect.stringMatching(
+				/^本次任务执行失败，平台内部错误，反馈时请提供追踪编号 .+$/,
+			),
+		},
+	]);
+
 	const routes = [stale, other, fresh];
 	expect(new Set(routes.map((route) => route.stream)).size).toBe(routes.length);
 	await Promise.all(routes.map((route) => route.finish()));
 	await worker.dispatch();
 	expect(new Set(provider.replies.map((frame) => frame.requestId))).toEqual(
 		new Set(
-			[...routes, quickest, racing, retried].map((route) => route.request),
+			[...routes, quickest, racing, retried, cutoff].map(
+				(route) => route.request,
+			),
 		),
 	);
 	for (const route of routes) {
@@ -914,7 +948,7 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	}
 }, 60_000);
 
-it("retains the active final and per-file ACKs across a Worker handoff (#4588)", async ({
+it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACKs across a Worker handoff (#4588)", async ({
 	onTestFinished,
 }) => {
 	const senderId = "active_media_handoff";
@@ -961,6 +995,11 @@ it("retains the active final and per-file ACKs across a Worker handoff (#4588)",
 	const uploadCommands: string[] = [];
 	const uploads: unknown[] = [];
 	const provider = await startWecomLoopback((frame) => {
+		if (
+			frame.cmd === "aibot_respond_msg" &&
+			frame.headers.req_id === "request-handoff"
+		)
+			return null;
 		if (frame.cmd.startsWith("aibot_upload_media_"))
 			uploadCommands.push(frame.cmd);
 		if (frame.cmd === "aibot_upload_media_init") {
@@ -1011,9 +1050,15 @@ it("retains the active final and per-file ACKs across a Worker handoff (#4588)",
 	await expect.poll(async () => (await claims())[0]?.status).toBe("connected");
 	const [old] = await claims();
 	if (!old) throw new Error("Expected connected holder");
-	provider.push(binding.botId, senderId, "request-handoff", "message-handoff", {
-		chattype: "single",
-	});
+	const socket = provider.push(
+		binding.botId,
+		senderId,
+		"request-handoff",
+		"message-handoff",
+		{
+			chattype: "single",
+		},
+	);
 	const receipts = () =>
 		sql`select id, execution_id, conversation_id, delivery_status, final_route from platform.wecom_receipts where connection_bot_id=${binding.botId} and actor_id=${senderId}`;
 	await expect.poll(async () => (await receipts()).length).toBe(1);
@@ -1039,7 +1084,35 @@ it("retains the active final and per-file ACKs across a Worker handoff (#4588)",
 		receipt.execution_id,
 		receipt.conversation_id,
 	);
-	await sql`update platform.wecom_receipts set expires_at=clock_timestamp()-interval '1 second' where id=${receipt.id}`;
+	await original.dispatch();
+	const [blocked] =
+		await sql`select delivery_status, final_route, lease_until=expires_at as waits_for_expiry
+		from platform.wecom_receipts where id=${receipt.id}`;
+	expect(blocked).toEqual({
+		delivery_status: "claimed",
+		final_route: null,
+		waits_for_expiry: true,
+	});
+	expect(await receiptMedia(receipt.id)).toEqual([]);
+	const [waiting] = provider.replies.filter(
+		(frame) => frame.requestId === "request-handoff",
+	);
+	expect(waiting?.stream).toMatchObject({
+		finish: false,
+		content: "<think></think>",
+	});
+	socket.send(
+		JSON.stringify({ headers: { req_id: "request-handoff" }, errcode: 0 }),
+	);
+	await original.dispatch();
+	expect(active).toEqual([]);
+	expect(
+		provider.replies.filter((frame) => frame.requestId === "request-handoff"),
+	).toHaveLength(1);
+
+	await sql`update platform.wecom_receipts set
+		expires_at=now()-interval '1 second', lease_until=now()-interval '1 second'
+		where id=${receipt.id}`;
 	const dispatch = original.dispatch();
 	await expect
 		.poll(() => active.map((frame) => frame.type))

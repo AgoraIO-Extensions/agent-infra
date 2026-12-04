@@ -804,7 +804,9 @@ it.each(["late ACK", "revoked authorization"] as const)(
 		const acknowledge = () =>
 			s.socket.send(JSON.stringify({ headers: seed?.headers, errcode: 0 }));
 		if (failure === "revoked authorization") acknowledge();
-		expect(await result).toBe(failure === "late ACK" ? "unknown" : "cancelled");
+		expect(await result).toBe(
+			failure === "late ACK" ? "stream_ack_unknown" : "cancelled",
+		);
 		if (failure === "late ACK") acknowledge();
 		expect(authorizeNativeFrame.mock.calls.map(([frame]) => frame)).toEqual(
 			failure === "revoked authorization" ? ["waiting", "final"] : ["waiting"],
@@ -874,7 +876,7 @@ it.each(["waiting", "final"] as const)(
 				authorizeNativeFrame: async (frame) =>
 					frame === unavailableFrame ? "unavailable" : "allowed",
 			}),
-		).toBe("retry_unsubmitted");
+		).toBe("revalidation_unavailable");
 		expect(
 			await s.adapter.sender.send({
 				...request,
@@ -911,7 +913,9 @@ it.each([1, 2, 3])(
 			authorizeNativeFrame: async () => "allowed" as const,
 		};
 		lookupsUntilFailure = failingLookup;
-		expect(await s.adapter.sender.send(request)).toBe("retry_unsubmitted");
+		expect(await s.adapter.sender.send(request)).toBe(
+			"revalidation_unavailable",
+		);
 		expect(await s.adapter.sender.send(request)).toBe("sent");
 		expect(frames.map((frame) => frame.body.stream)).toEqual([
 			expect.objectContaining({ content: "<think></think>", finish: false }),

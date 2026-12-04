@@ -2110,7 +2110,10 @@ export function registerConversationRoutes(
 												return;
 											}
 											for (const persisted of batch.events) {
-												if (persisted.eventType === "text.phase") continue;
+												if (persisted.eventType === "text.phase") {
+													cursor = persisted.conversationCursor;
+													continue;
+												}
 												if (v2)
 													await writeSseMessageV2(
 														output,

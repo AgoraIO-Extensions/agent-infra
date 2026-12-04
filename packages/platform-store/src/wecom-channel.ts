@@ -265,6 +265,13 @@ function receiptSendCurrent(
         where a.id=r.scope->>'agentId' and a.authorization_revision=r.authorization_revision
         and c.configuration->>'channelRevision'=r.channel_revision)`;
 }
+/** Applies only when the sender has confirmed the business final was never submitted. */
+function unsubmittedPassiveReceipt(sql: postgres.ISql) {
+	return sql`r.final_route='passive' and r.delivery_status='sending' and r.stream_status='open'
+		and not exists (select 1 from platform.wecom_receipt_media m
+			where m.receipt_id=r.id and m.status<>'pending')`;
+}
+
 function progressReceiptEligible(sql: postgres.ISql, holderId: string) {
 	// A merge window postpones availability past creation. Immediate submissions use one application timestamp.
 	return sql`r.delivery_status='pending' and r.stream_status='open' and r.acceptance_status='accepted'
@@ -1638,25 +1645,26 @@ export class PostgresWecomChannelV1
 	/**
 	 * #3377：把仍由本次领取持有的回执延迟到 `delayMs` 之后再领取。
 	 * 已进入发送状态时，只有确认未提交终帧才撤销发送意图和待发送的媒体计划。
+	 * ACK 待核实的原流保留到期时间，后续领取仅可重新判定主动结果路径。
 	 */
 	async defer(
 		claim: WecomDeliveryClaimV1,
 		delayMs: number,
-		unsubmitted?: true,
+		mode?: "unsubmitted" | "stream_ack_unknown",
 	): Promise<void> {
 		if (!Number.isSafeInteger(delayMs) || delayMs < 0 || delayMs > 60_000)
 			throw new TaskAuthorizationStoreError();
-		if (unsubmitted) {
+		if (mode) {
+			const blockedByStreamAck = mode === "stream_ack_unknown";
 			await this.#sql.begin(async (sql) => {
 				const [receipt] = await sql`
 					update platform.wecom_receipts r
 					set delivery_status='claimed',final_route=null,
-						lease_until=now()+(${delayMs}::bigint*interval '1 millisecond'),updated_at=now()
+						lease_until=case when ${blockedByStreamAck} then greatest(r.expires_at,now())
+							else now()+(${delayMs}::bigint*interval '1 millisecond') end, updated_at=now()
 					where r.id=${claim.receiptId} and r.fence=${claim.fence}
 						and r.actor_id=${claim.actorId} and r.scope=${sql.json({ ...claim.scope })}
-						and r.final_route='passive' and r.delivery_status='sending' and r.stream_status='open'
-						and not exists (select 1 from platform.wecom_receipt_media m
-							where m.receipt_id=r.id and m.status<>'pending')
+						and ${unsubmittedPassiveReceipt(sql)}
 					returning r.id`;
 				if (receipt)
 					await sql`delete from platform.wecom_receipt_media where receipt_id=${claim.receiptId} and status='pending'`;
@@ -1674,17 +1682,22 @@ export class PostgresWecomChannelV1
 	async prepareNotice(
 		claim: WecomDeliveryClaimV1,
 		intent?: "window_notice",
+		unsubmitted?: "unsubmitted",
 	): Promise<"prepared" | "changed" | "stale"> {
 		return this.#sql.begin(async (sql) => {
 			const [row] = await sql<{ current: boolean }[]>`select exists (
     select 1 from platform.agents a join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision
     where a.id=r.scope->>'agentId' and a.authorization_revision=r.authorization_revision and c.configuration->>'channelRevision'=${claim.channelRevision} and r.channel_revision=${claim.channelRevision}
-   ) as current from platform.wecom_receipts r where r.id=${claim.receiptId} and r.fence=${claim.fence} and r.delivery_status='claimed' and ${wecomContentOpen(sql)} and r.lease_until>now() and r.stream_status='open' and r.expires_at>now() and (r.connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update of r`;
+   ) as current from platform.wecom_receipts r where r.id=${claim.receiptId} and r.fence=${claim.fence} and r.actor_id=${claim.actorId} and r.scope=${sql.json({ ...claim.scope })}
+     and ${unsubmitted ? unsubmittedPassiveReceipt(sql) : sql`r.delivery_status='claimed'`}
+     and ${wecomContentOpen(sql)} and r.lease_until>now() and r.stream_status='open' and r.expires_at>now() and (r.connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update of r`;
 			if (!row) return "stale";
 			if (!row.current) return "changed";
-			await sql`update platform.wecom_receipts set delivery_status='sending',
+			if (unsubmitted)
+				await sql`delete from platform.wecom_receipt_media where receipt_id=${claim.receiptId} and status='pending'`;
+			await sql`update platform.wecom_receipts set delivery_status='sending',final_route=null,
 				stream_status=case when ${intent === "window_notice"} then 'notice_sending' else stream_status end,
-				lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='claimed'`;
+				lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence}`;
 			await audit(
 				sql,
 				claim.receiptId,
