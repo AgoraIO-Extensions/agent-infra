@@ -300,7 +300,8 @@ export function createKubernetesWorkloadCleanupV1(
 			client.read<V1Service>("Service", `${name}-probe`),
 			client.read("ServiceAccount", name),
 			client.read("NetworkPolicy", name),
-			client.read("PersistentVolumeClaim", value.persistentVolume.name),
+			value.persistentVolume &&
+				client.read("PersistentVolumeClaim", value.persistentVolume.name),
 			client.read(
 				"PersistentVolumeClaim",
 				workspaceSnapshotCacheNameV1(value.agentId),

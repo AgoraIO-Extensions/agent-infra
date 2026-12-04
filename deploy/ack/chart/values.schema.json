@@ -397,6 +397,7 @@
       "required": ["enabled", "architecture", "legacyUnplaced"],
       "properties": {
         "enabled": {"type": "boolean"},
+        "manageAdmissionPolicy": {"type": "boolean"},
         "compute": {"type": "string", "enum": ["eci", "acs"]},
         "architecture": {"type": "string", "enum": ["amd64", "arm64"]},
         "legacyUnplaced": {"type": "string", "enum": ["retain-until-lifecycle", "reject"]}

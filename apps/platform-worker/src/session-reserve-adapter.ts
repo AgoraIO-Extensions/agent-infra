@@ -42,6 +42,7 @@ import {
 	// manufactures a principal or channel for an unclaimed reserve.
 } from "./session-workload-adapter.js";
 import { workerTemplateBindingsForAgentV1 } from "./single-agent-template-binding.js";
+import { readSkillHubDeliveryV1 } from "./skill-hub-delivery.js";
 import {
 	hasAdditionalEgressPolicyV1,
 	type WorkloadEgressPolicyV1,
@@ -437,7 +438,7 @@ function assembleReserveAdapter(
 		identityClaim(claim);
 		const input = inputFor(claim);
 		const resources = resourcesFor(claim, input);
-		if (input.skillHub) {
+		if (input.skillHub && !input.skillDeliveryImage) {
 			const owner = workloadResourceNameV1(claim.agentId);
 			const source = await client.read(
 				"PersistentVolumeClaim",
@@ -453,6 +454,11 @@ function assembleReserveAdapter(
 				source.metadata.annotations?.[agentAnnotation] !== claim.agentId
 			)
 				throw new WorkloadKubernetesError("conflict");
+		} else if (
+			input.skillHub &&
+			!(await readSkillHubDeliveryV1(client, input.skillHub))
+		) {
+			throw new WorkloadKubernetesError("unavailable");
 		}
 		if (
 			input.egress.nativeEgress &&

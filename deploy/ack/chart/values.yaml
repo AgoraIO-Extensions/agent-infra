@@ -219,10 +219,12 @@ sigCoreSdkTrialImage: ""
 # AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT and injects it at each Agent's next formal
 # lifecycle; publishing it does not rebuild running Hosts. Keep
 # retain-until-lifecycle while pre-placement Hosts remain, then switch to reject.
-# Enabling also renders Agent-level ECI admission. The deployment owner must
-# verify provider NetworkPolicy enforcement before enabling this placement.
+# The deployment owner must verify provider NetworkPolicy enforcement before
+# enabling this placement.
 agentWorkloadScheduling:
   enabled: false
+  # Set false when the platform provisions the namespace's Agent admission pair.
+  manageAdmissionPolicy: true
   compute: eci
   architecture: amd64
   legacyUnplaced: retain-until-lifecycle

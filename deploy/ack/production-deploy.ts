@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -410,10 +410,10 @@ type Context = {
 };
 
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
-function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string; secret?: boolean } = {}): string {
+function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string; secret?: boolean; maxBuffer?: number } = {}): string {
 	appendFileSync(context.log, `\n$ ${command} ${args[0] ?? ""}\n`);
 	const result = spawnSync(command, args, {
-		env: options.env ?? context.env, cwd: options.cwd, input: options.input, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+		env: options.env ?? context.env, cwd: options.cwd, input: options.input, encoding: "utf8", maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
 		stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 	});
 	if (!options.secret) appendFileSync(context.log, result.stderr ?? "");
@@ -769,8 +769,28 @@ function connect(context: Context): void {
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
 	context.initialLogNamespace = resolveLogNamespace(context);
 
-	const secret = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, "get", "secret", secretName, "-o", "json"])) as { data?: Record<string, string> };
-	const value = (key: string) => (secret.data?.[key] ? Buffer.from(secret.data[key], "base64").toString("utf8") : undefined);
+	const readsNetworkEvidence = writes(context.inputs.command) || context.inputs.command === "diff";
+	const readsAcceptance = context.inputs.command === "accept" ||
+		(context.inputs.command === "deploy" && context.phase === "apply");
+	const keys = [
+		"helm-repository", "helm-deploy-key", "known-hosts",
+		...(readsNetworkEvidence ? Object.values(networkEvidenceFiles) : []),
+		...(readsAcceptance ? ["acceptance.json"] : []),
+	];
+	// Keep fields unrelated to this command outside the executor. Secret GET
+	// authorization remains at the Kubernetes object boundary.
+	const projection = keys.map(key => `{.data.${key.replaceAll(".", "\\.")}}`).join('{"\\n"}');
+	const values = capture(context, "kubectl", [
+		"--request-timeout=30s", "-n", secretNamespace, "get", "secret", secretName,
+		"-o", `jsonpath=${projection}`,
+	], { secret: true }).split("\n");
+	if (values.length !== keys.length)
+		throw new DeployError("DEPLOY_SECRET_MISSING", "cannot read the fixed deployment credential fields");
+	const material = new Map(keys.map((key, index) => [key, values[index]]));
+	const value = (key: string) => {
+		const encoded = material.get(key);
+		return encoded ? Buffer.from(encoded, "base64").toString("utf8") : undefined;
+	};
 	const deployKey = value("helm-deploy-key");
 	const knownHosts = value("known-hosts");
 	const helmRepository = value("helm-repository")?.trim();
@@ -782,7 +802,7 @@ function connect(context: Context): void {
 	writeFileSync(knownHostsFile, knownHosts, { mode: 0o600 });
 	delete context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE;
 	for (const name of Object.keys(networkEvidenceFiles)) delete context.env[name];
-	if (writes(context.inputs.command) || context.inputs.command === "diff")
+	if (readsNetworkEvidence)
 		context.networkEvidence = Object.fromEntries(Object.values(networkEvidenceFiles).map(key => [key, value(key)]));
 	if (writes(context.inputs.command)) prepareNetworkPolicyVerifier(context);
 	if (writes(context.inputs.command)) {
@@ -795,7 +815,7 @@ function connect(context: Context): void {
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE;
-	if (context.inputs.command === "accept" || (context.inputs.command === "deploy" && context.phase === "apply")) {
+	if (readsAcceptance) {
 		const acceptance = value("acceptance.json");
 		if (acceptance) {
 			let taskApi: unknown;
@@ -956,6 +976,7 @@ function preparation(context: Context) {
 	context.receipt.preflight = current && retained ? (selected ? "reuse" : "import") : "required";
 	return {
 		ready: current && retained,
+		manifest,
 		releaseScoped: checked.releaseScoped,
 		finish(admitMeasurement: () => void) {
 			if (!current || !retained) {
@@ -1084,6 +1105,106 @@ function publicationRollback(context: Context): string[] {
 	return [];
 }
 
+function invalidHistoryReceipt() {
+	return new DeployError("DEPLOY_HISTORY_RECEIPT_INVALID", "historical receipt reference, material, or deployment inputs could not be verified");
+}
+
+async function historyReceiptVerifier(context: Context, pendingPath: string) {
+	try {
+		const pending = readFileSync(pendingPath, "utf8");
+		const planned = context.phase === "apply" ? context.env.PLANNED_HISTORY_RECEIPT ?? "" : undefined;
+		// Keep deployments without the dedicated API projection on their existing path.
+		if (!pending.includes("connection-historical-receipt-") && !planned) return;
+		const { prepareProductionHistoricalReceiptDeployment } = await import("./production-historical-receipt-deploy.ts");
+		const verify = (rendered: string, expected?: string) => {
+			try {
+				return prepareProductionHistoricalReceiptDeployment(
+					rendered,
+					context.lane!.namespace,
+					expected,
+					(args, input, maxBuffer) => capture(
+						context, "kubectl", ["--request-timeout=30s", ...args],
+						{ input, maxBuffer, secret: true },
+					),
+				);
+			} catch {
+				throw invalidHistoryReceipt();
+			}
+		};
+		const history = verify(pending, planned);
+		if (!history) return;
+		return {
+			binding: history.binding,
+			verify(rendered: string) {
+				const current = verify(rendered, history.binding);
+				if (!current) throw invalidHistoryReceipt();
+				return current;
+			},
+		};
+	} catch {
+		throw invalidHistoryReceipt();
+	}
+}
+
+/** Observe the one common deploy/diff Helm template invocation using the existing values and identity. */
+function captureProductionDiff(context: Context) {
+	const directory = mkdtempSync(join(context.work, "formal-render-"));
+	try {
+		const helm = capture(context, "/bin/sh", ["-c", "command -v helm"], { secret: true }).trim();
+		const chart = context.env.AGENT_INFRA_CHART_DIR;
+		const lane = context.lane!;
+		if (!isAbsolute(helm) || !chart) throw invalidHistoryReceipt();
+		const launcher = join(directory, "capture.cjs");
+		const manifest = join(directory, "manifest");
+		writeFileSync(launcher, `
+const { spawnSync } = require("node:child_process");
+const { closeSync, existsSync, openSync, readFileSync, writeFileSync } = require("node:fs");
+const { AGENT_INFRA_FORMAL_HELM: helm, AGENT_INFRA_FORMAL_MANIFEST: manifest } = process.env;
+if (existsSync(manifest)) {
+	writeFileSync(manifest + ".duplicate", "", { mode: 0o600 });
+	process.exit(1);
+}
+const fd = openSync(manifest, "wx", 0o600);
+try {
+	const result = spawnSync(helm, process.argv.slice(2), { stdio: [0, fd, 2] });
+	process.exitCode = result.status ?? 1;
+	if (result.signal) writeFileSync(manifest + ".signal", result.signal.slice(3) + "\\n", { mode: 0o600 });
+	if (result.status === 0) process.stdout.write(readFileSync(manifest));
+} finally {
+	closeSync(fd);
+}
+`, { mode: 0o600 });
+		writeFileSync(join(directory, "helm"), `#!/bin/sh
+if [ "$1" = template ] && [ "$2" = "$AGENT_INFRA_FORMAL_RELEASE" ] && [ "$3" = "$AGENT_INFRA_CHART_DIR" ] &&
+   [ "$4" = -n ] && [ "$5" = "$AGENT_INFRA_FORMAL_NAMESPACE" ]; then
+	"$AGENT_INFRA_FORMAL_NODE" "$AGENT_INFRA_FORMAL_LAUNCHER" "$@"
+	status=$?
+	if [ -f "$AGENT_INFRA_FORMAL_MANIFEST.signal" ]; then
+		IFS= read -r signal < "$AGENT_INFRA_FORMAL_MANIFEST.signal"
+		kill -s "$signal" "$$"
+	fi
+	exit "$status"
+fi
+exec "$AGENT_INFRA_FORMAL_HELM" "$@"
+`, { mode: 0o700 });
+		const env = {
+			...context.env,
+			PATH: `${directory}:${context.env.PATH ?? ""}`,
+			AGENT_INFRA_FORMAL_HELM: helm,
+			AGENT_INFRA_FORMAL_NODE: process.execPath,
+			AGENT_INFRA_FORMAL_LAUNCHER: launcher,
+			AGENT_INFRA_FORMAL_MANIFEST: manifest,
+			AGENT_INFRA_FORMAL_RELEASE: lane.release,
+			AGENT_INFRA_FORMAL_NAMESPACE: lane.helmHistoryNamespace,
+		};
+		const output = required({ ...context, env }, "diff", ["diff"]);
+		if (!existsSync(manifest) || existsSync(`${manifest}.duplicate`)) throw invalidHistoryReceipt();
+		return { output, rendered: readFileSync(manifest, "utf8") };
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
 async function plan(context: Context): Promise<void> {
 	const { command } = context.inputs;
 	context.receipt.revisionBefore = currentRevision(context);
@@ -1112,8 +1233,18 @@ async function plan(context: Context): Promise<void> {
 	}
 	if (command === "accept") await accept(context);
 	if (command === "deploy") {
+		const history = await historyReceiptVerifier(context, preflight!.manifest);
 		reasons = gate(context,!preflight?.ready);
-		if (preflight?.ready) context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+		if (preflight?.ready) {
+			if (history) {
+				const full = captureProductionDiff(context);
+				history.verify(full.rendered);
+				context.receipt.changes = diffChanges(full.output);
+			} else {
+				context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+			}
+		}
+		if (history) output(context, "history_receipt_plan", history.binding);
 	}
 	if (command === "rollback") {
 		required(context, "rollback check", ["rollback", String(context.inputs.revision), "--check"]);
@@ -1189,7 +1320,18 @@ async function apply(context: Context): Promise<void> {
 			}), { mode: 0o400, flag: "wx" });
 			context.env.AGENT_INFRA_DEPLOY_APPROVAL_FILE = approvalFile;
 			const preflight = preparation(context);
-			const diff = () => { context.receipt.changes = diffChanges(required(context, "diff", ["diff"])); };
+			const history = await historyReceiptVerifier(context, preflight.manifest);
+			let fullManifest: string | undefined;
+			const diff = () => {
+				if (history) {
+					const full = captureProductionDiff(context);
+					history.verify(full.rendered);
+					fullManifest = full.rendered;
+					context.receipt.changes = diffChanges(full.output);
+				} else {
+					context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+				}
+			};
 			const baseline = syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
 				baselineKubectl(context), () => retainedBaselineHashes(context),
 				() => {
@@ -1205,7 +1347,18 @@ async function apply(context: Context): Promise<void> {
 			const measured = context.receipt.preflight === "measured";
 			// Fresh measurements supply evidence for preparing the publication checked by the full gate.
 			const resultPublished = preflight.publish(diff, () => beforeWrite(measured));
-			if (measured || resultPublished) beforeWrite();
+			if (history) {
+				if (!fullManifest) throw invalidHistoryReceipt();
+				const current = history.verify(fullManifest);
+				beforeWrite();
+				try {
+					current.create?.();
+				} catch {
+					throw new DeployError("DEPLOY_HISTORY_RECEIPT_WRITE_FAILED", "immutable historical receipt ConfigMap was not confirmed");
+				}
+			} else if (measured || resultPublished) {
+				beforeWrite();
+			}
 			const releaseFile = context.env.AGENT_INFRA_RELEASE_FILE!;
 			const release = JSON.parse(readFileSync(releaseFile, "utf8"));
 			writeFileSync(releaseFile, JSON.stringify({ ...release, secretBaselineSha256: baseline.sha256, secretBaselineReleaseScoped: preflight.releaseScoped, environmentCommit: context.receipt.helmCommit }), { mode: 0o600 });

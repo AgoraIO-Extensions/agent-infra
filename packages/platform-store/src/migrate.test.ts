@@ -2370,6 +2370,7 @@ describe("published Relay authority migration", () => {
 			116,
 			117,
 			118,
+			119,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2587,9 +2588,13 @@ describe("published Relay authority migration", () => {
 			idx: 117,
 			tag: "0117_workspace_checkpoints",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 118)).toMatchObject({
 			idx: 118,
 			tag: "0118_connection_historical_revocation_trust",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 119,
+			tag: "0119_wecom_control_notices",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2607,6 +2612,7 @@ describe("published Relay authority migration", () => {
 			"0116_snapshot.json",
 			"0117_snapshot.json",
 			"0118_snapshot.json",
+			"0119_snapshot.json",
 		]) {
 			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
 				await readFile(resolve(sourceFolder, "meta", name)),
@@ -3679,6 +3685,16 @@ describe("published Relay authority migration", () => {
 				"session_sandbox_allocations:session_sandbox_checkpoint_sequence_safe",
 				"session_sandbox_allocations:session_sandbox_workspace_storage_valid",
 			);
+			// 0119: durable WeCom control receipts and their native frame reservations.
+			expectedDelta.columns.push(
+				"wecom_receipts:control_execution_id",
+				"wecom_receipts:busy_notice_execution_id",
+				"wecom_receipts:busy_notice_started_at",
+				"wecom_receipts:stop_unknown_notice_handled",
+				"wecom_receipts:control_frame_count",
+			);
+			expectedDelta.checks.push("wecom_receipts:wecom_control_frame_count");
+			expectedDelta.indexes.push("wecom_receipts:wecom_busy_notice_started");
 			expect(schemaDelta(catalog, afterCatalog)).toEqual({
 				...expectedDelta,
 				columns: [

@@ -2551,7 +2551,7 @@ describe("PostgreSQL Workload steps", () => {
 				expect(
 					await api.client.read(
 						"PersistentVolumeClaim",
-						candidateDesired.persistentVolume.name,
+						`${candidateDesired.service.name}-data`,
 					),
 				).not.toBeNull();
 			} else {

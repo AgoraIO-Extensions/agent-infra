@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+	composeWecomBoundedTextV1,
 	truncateUtf8V1,
 	type WecomMediaDownloadV1,
 	type WecomMediaReferenceV1,
@@ -321,6 +322,7 @@ export function createWecomWebSocketV1(options: {
 			sentAt: number;
 			intermediateFrames: number;
 			lastAcceptedText: string | null;
+			lastAcceptedAnswer: string;
 			nativeWaitingAccepted: boolean;
 			acknowledgementUnknown: boolean;
 			readonly expiresAt: number;
@@ -376,6 +378,7 @@ export function createWecomWebSocketV1(options: {
 				sentAt: 0,
 				intermediateFrames: 0,
 				lastAcceptedText: null,
+				lastAcceptedAnswer: "",
 				nativeWaitingAccepted: false,
 				acknowledgementUnknown: false,
 				expiresAt: Date.parse(route.expiresAt),
@@ -518,6 +521,7 @@ export function createWecomWebSocketV1(options: {
 					}
 					frame.settle?.("sent");
 					stream.lastAcceptedText = content;
+					if (frame.requiresNativeWaiting) stream.lastAcceptedAnswer = content;
 					if (content === wecomNativeWaitingTextV1)
 						stream.nativeWaitingAccepted = true;
 					if (frameCountsAgainstBudget(frame)) {
@@ -834,6 +838,9 @@ export function createWecomWebSocketV1(options: {
 				providerId: config.botId,
 				eventId: body.msgid,
 				text: content as string,
+				...(body.msgtype !== "text" && !media
+					? { nativeNonText: true as const }
+					: {}),
 				...(media ? { media } : {}),
 				replyHandle,
 				replyExpiresAt: expiresAt,
@@ -948,7 +955,11 @@ export function createWecomWebSocketV1(options: {
 				}
 			};
 			const expiresAt = Date.parse(route.expiresAt);
-			if (input.authorizeNativeFrame && !stream?.nativeWaitingAccepted) {
+			if (
+				input.authorizeNativeFrame &&
+				!input.closeEmptyStream &&
+				!stream?.nativeWaitingAccepted
+			) {
 				if (!stream) return retryUnsubmitted("retry_unsubmitted");
 				if (stream.intermediateFrames >= maximumIntermediateFrames)
 					return "failed";
@@ -992,21 +1003,42 @@ export function createWecomWebSocketV1(options: {
 			if (final === "denied" || !routeCurrent())
 				return input.authorizeNativeFrame ? "cancelled" : "failed";
 			if (expiresAt <= now().getTime()) return "expired_unaccepted";
+			if (input.closeEmptyStream && !stream?.lastAcceptedText)
+				return "not_sent";
+			if (input.reserveNativeControl) {
+				const decision = await input
+					.reserveNativeControl()
+					.catch(() => "stale");
+				if (!routeCurrent() || expiresAt <= now().getTime()) return "not_sent";
+				if (decision === "pending")
+					return retryUnsubmitted("retry_unsubmitted");
+				if (decision !== "send") return "not_sent";
+			}
 			conversationWindow(route.scope).take(now().getTime());
-			const ack = await client.replyStream(
-				{ headers: { req_id: ws.requestId } },
-				ws.streamId,
-				(() => {
-					const stream = streams.get(ws.requestId);
-					if (
-						stream?.lastAcceptedText === content &&
-						Buffer.byteLength(content) <= wecomProgressMaximumBytesV1
-					)
-						return `${content}\u200b`;
-					return content;
-				})(),
-				true,
-			);
+			let submitted: ReturnType<typeof client.replyStream>;
+			try {
+				const last = stream?.lastAcceptedText;
+				const finalText = input.appendToAcceptedStream
+					? composeWecomBoundedTextV1({
+							answer: stream?.lastAcceptedAnswer ?? "",
+							answerComplete: true,
+							tail: content,
+						})
+					: content;
+				submitted = client.replyStream(
+					{ headers: { req_id: ws.requestId } },
+					ws.streamId,
+					last === finalText &&
+						Buffer.byteLength(finalText) <= wecomProgressMaximumBytesV1
+						? `${finalText}\u200b`
+						: finalText,
+					true,
+				);
+			} catch (error) {
+				if (input.reserveNativeControl) return "not_sent";
+				throw error;
+			}
+			const ack = await submitted;
 			return ack.errcode === 0 ? "sent" : "unknown";
 		} catch (error) {
 			return providerRejected(error) ? "failed" : "unknown";
@@ -1278,7 +1310,7 @@ export function createWecomWebSocketV1(options: {
 			if (
 				!enqueueFrame(route, ws, {
 					text: input.text,
-					countsAgainstBudget: !first,
+					countsAgainstBudget: false,
 					prepare: input.prepare,
 					settle: resolve,
 				})

@@ -258,6 +258,7 @@ export function decodePersistedWorkloadStateV1(
 	const optional = [
 		"fence",
 		"cleanupInterrupted",
+		"restartWorkspaceAdoption",
 		"capabilities",
 		"lastFailure",
 	];
@@ -355,7 +356,9 @@ export function decodePersistedWorkloadStateV1(
 		!Number.isSafeInteger(value.revision) ||
 		(value.revision as number) < 1 ||
 		(Object.hasOwn(value, "cleanupInterrupted") &&
-			value.cleanupInterrupted !== true)
+			value.cleanupInterrupted !== true) ||
+		(Object.hasOwn(value, "restartWorkspaceAdoption") &&
+			value.restartWorkspaceAdoption !== true)
 	)
 		throw new Error();
 	if (!Object.hasOwn(value, "fence"))

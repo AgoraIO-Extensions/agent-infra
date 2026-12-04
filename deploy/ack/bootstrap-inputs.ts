@@ -110,6 +110,14 @@ function inputRequirements(
 				value.secret.secretName,
 				(value.secret.items ?? []).map((item: any) => item.key),
 			);
+		for (const projection of value.projected?.sources ?? []) {
+			if (projection.secret?.name)
+				add(
+					"Secret",
+					projection.secret.name,
+					(projection.secret.items ?? []).map((item: any) => item.key),
+				);
+		}
 		if (value.configMap?.name)
 			add(
 				"ConfigMap",
@@ -368,32 +376,44 @@ function sameData(current: ObjectRecord, desired: ObjectRecord) {
 	if (desired.kind === "Secret") assert.equal(current.type, desired.type);
 }
 
+export function deploymentInputRequirements(rendered: string, namespace: string) {
+	const { dependencies, historySources } = inputRequirements(rendered, namespace);
+	const [history] = historySources.values();
+	return { dependencies, history };
+}
+
+export function verifyHistoricalReceiptConfigMap(
+	observed: ObjectRecord,
+	history: HistoricalReceiptReference & { namespace: string },
+) {
+	assert(
+		observed?.kind === "ConfigMap" &&
+			observed.metadata?.name === history.name &&
+			observed.metadata?.namespace === history.namespace &&
+			observed.immutable === true &&
+			observed.binaryData === undefined &&
+			observed.data !== null &&
+			typeof observed.data === "object" &&
+			!Array.isArray(observed.data),
+	);
+	assert(
+		validateHistoricalReceiptBundle(Object.entries(observed.data)).digest ===
+			history.digest,
+	);
+}
+
 export function checkExistingInputs(
 	rendered: string,
 	kubectl: Kubectl,
 	namespace: string,
 ) {
-	const { dependencies, historySources } = inputRequirements(rendered, namespace);
-	const [history] = historySources.values();
+	const { dependencies, history } = deploymentInputRequirements(rendered, namespace);
 	if (history) {
 		const workloadNamespace = history.namespace ?? namespace;
 		const observed = JSON.parse(
 			kubectl(["-n", workloadNamespace, "get", "ConfigMap", history.name, "-o", "json"]),
 		);
-		assert(
-			observed?.kind === "ConfigMap" &&
-				observed.metadata?.name === history.name &&
-				observed.metadata?.namespace === workloadNamespace &&
-				observed.immutable === true &&
-				observed.binaryData === undefined &&
-				observed.data !== null &&
-				typeof observed.data === "object" &&
-				!Array.isArray(observed.data),
-		);
-		assert(
-			validateHistoricalReceiptBundle(Object.entries(observed.data)).digest ===
-				history.digest,
-		);
+		verifyHistoricalReceiptConfigMap(observed, { ...history, namespace: workloadNamespace });
 	}
 	for (const required of dependencies) {
 		const dependencyNamespace = required.namespace ?? namespace;
