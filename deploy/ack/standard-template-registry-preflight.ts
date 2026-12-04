@@ -87,10 +87,11 @@ function moduleBindings(
 	const registry = property(root, "registry");
 	assert(ts.isObjectLiteralExpression(registry) && !registry.properties.some((entry) => entry.name &&
 		(ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name)) && entry.name.text === "standardTemplates"));
+	const imageReferencePrefix = text(property(registry, "imageReferencePrefix"));
 	// Validate the custom Registry without making requests or passing standard credentials.
 	createOciImageRegistryAdapterV1({
 		endpoint: text(property(registry, "endpoint")),
-		imageReferencePrefix: text(property(registry, "imageReferencePrefix")),
+		imageReferencePrefix,
 		policy: { authorize: async () => ({ status: "rejected" }) },
 	});
 	const templates = property(root, role === "api" ? "templates" : "templateModelBindings");
@@ -186,7 +187,7 @@ function moduleBindings(
 		ts.forEachChild(node, check);
 	};
 	check(file);
-	return result;
+	return { bindings: result, imageReferencePrefix };
 }
 
 function configurationSource(documents: any[], pod: any, container: any, role: "api" | "worker") {
@@ -244,6 +245,7 @@ export function validateStandardTemplateRegistryDeploymentV1(input: {
 		assert(requiredRetainedKeys.size === requiredRetainedTemplates.length);
 		for (const entry of requiredRetainedTemplates) assert(approved.has(key(entry)));
 		let templateBindings = 0;
+		let apiImageReferencePrefix: string | undefined;
 		for (const role of ["api", "worker"] as const) {
 			consumer = role;
 			const deployments = documents.filter((entry) => entry.kind === "Deployment" && entry.metadata.name === `agent-infra-${role}`);
@@ -264,7 +266,7 @@ export function validateStandardTemplateRegistryDeploymentV1(input: {
 			assert(isDeepStrictEqual(volume.secret.items, [{ key: credentialsSecretRef.key, path: "credentials.json" }]));
 			const mounts = container.volumeMounts?.filter((entry: any) => entry.name === volume.name);
 			assert(mounts?.length === 1 && mounts[0].readOnly === true && !mounts[0].subPath && !mounts[0].subPathExpr && mounts[0].mountPath === "/var/run/agent-infra/standard-template-registry");
-			const bindings = moduleBindings(
+			const { bindings, imageReferencePrefix } = moduleBindings(
 				configurationSource(documents, pod, container, role),
 				role,
 				imagePullSecretName,
@@ -272,8 +274,13 @@ export function validateStandardTemplateRegistryDeploymentV1(input: {
 			assert(bindings.length > 0 && bindings.every((entry) => approved.has(key(entry))));
 			for (const entry of current) assert(bindings.some((binding) => key(entry) === key(binding)));
 			if (role === "worker") for (const entry of requiredRetainedTemplates) assert(bindings.some((binding) => key(entry) === key(binding)));
-			if (role === "api") assert(bindings.length === 4);
-			else templateBindings = new Set(bindings.map(key)).size;
+			if (role === "api") {
+				assert(bindings.length === 4);
+				apiImageReferencePrefix = imageReferencePrefix;
+			} else {
+				assert(imageReferencePrefix === apiImageReferencePrefix);
+				templateBindings = new Set(bindings.map(key)).size;
+			}
 		}
 		consumer = "secret-isolation";
 		for (const document of documents) {

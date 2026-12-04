@@ -118,6 +118,7 @@ function deploymentFixture(
 		endpoint: registry.endpoint,
 		imageReferencePrefix: registry.imageReferencePrefix,
 	},
+	workerCustom = custom,
 ) {
 	const b64 = (text) => Buffer.from(text).toString("base64");
 	const bindings = Object.entries(currentTemplates).map(
@@ -132,7 +133,7 @@ function deploymentFixture(
 		imageReference: `${binding.imageRepository}@${binding.imageDigest}`,
 	}));
 	const api = `export const apiInput={registry:${JSON.stringify(custom)},templates:${JSON.stringify(apiTemplates)}};`;
-	const worker = `const templateModelBindings=${JSON.stringify([...bindings, retainedTemplate])};\nconst base={registry:${JSON.stringify(custom)},templateModelBindings,policy:{imagePullSecretName:"node-pull"}};export const workloadInput=base;`;
+	const worker = `const templateModelBindings=${JSON.stringify([...bindings, retainedTemplate])};\nconst base={registry:${JSON.stringify(workerCustom)},templateModelBindings,policy:{imagePullSecretName:"node-pull"}};export const workloadInput=base;`;
 	const documents = render({
 		standardTemplateRegistry: registry,
 		configuration: {
@@ -176,6 +177,24 @@ test("formal deployment preflight accepts an independent custom Registry with th
 	);
 	assert.equal(receipt.status, "passed", JSON.stringify(receipt));
 	assert.equal(receipt.templateBindings, 5);
+});
+
+test("formal deployment preflight rejects a different valid Worker custom image prefix", () => {
+	const receipt = validateStandardTemplateRegistryDeploymentV1(
+		deploymentFixture(
+			{ endpoint: "https://ghcr.io", imageReferencePrefix: "ghcr.io" },
+			{
+				endpoint: "https://other.example.test",
+				imageReferencePrefix: "other.example.test",
+			},
+		),
+	);
+	assert.deepEqual(receipt, {
+		status: "failed",
+		failureCode: "STANDARD_TEMPLATE_REGISTRY_BINDING_INVALID",
+		consumer: "worker",
+		businessVerified: false,
+	});
 });
 
 for (const [name, endpoint, imageReferencePrefix] of [
