@@ -20,6 +20,7 @@ binaryData:
   handler: {{ .files.handler | quote }}
   upload: {{ .files.upload | quote }}
 data:
+  package.json: '{"type":"module"}'
   config.json: {{ toJson $config | quote }}
 ---
 apiVersion: v1
@@ -69,6 +70,7 @@ spec:
             name: {{ $projection }}
             defaultMode: 292
             items:
+              - {key: package.json, path: package.json}
               - {key: config.json, path: config.json}
               - {key: runtime, path: deploy/ack/preview-browser-acceptance-runtime.ts}
               - {key: handler, path: tests/local-real-e2e/browser-acceptance-test-site.ts}

@@ -216,6 +216,25 @@ for (const id of ["p2", "p5"])
 			),
 		);
 		assert.equal(config.immutable, true);
+		const mount = join(f.slot.laneRoot, "mount");
+		for (const { key, path } of sts.volumes[0].configMap.items) {
+			const destination = join(mount, path);
+			mkdirSync(join(destination, ".."), { recursive: true });
+			const content =
+				config.data[key] ?? Buffer.from(config.binaryData[key], "base64");
+			writeFileSync(destination, content);
+		}
+		const boot = spawnSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`await import(${JSON.stringify(join(mount, "deploy/ack/preview-browser-acceptance-runtime.ts"))})`,
+			],
+			{ encoding: "utf8" },
+		);
+		assert.equal(boot.status, 0, boot.stderr);
+		assert.equal(boot.stderr, "");
 		assert.throws(
 			() => projectBrowserSite(f.site, { ...f.options, image: image("p3") }),
 			/PREVIEW_BROWSER_SITE_INVALID/,

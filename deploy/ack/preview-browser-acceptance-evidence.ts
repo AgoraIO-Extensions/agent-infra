@@ -44,6 +44,7 @@ function installedPod(binding: Binding, kube: Kube) {
 		pod.spec.volumes?.length === 1 && pod.spec.volumes[0].name === "program" && pod.spec.volumes[0].configMap?.name &&
 		pod.spec.volumes[0].configMap.defaultMode === 292 && !pod.spec.volumes[0].configMap.optional &&
 		isDeepStrictEqual(pod.spec.volumes[0].configMap.items, [
+			{ key: "package.json", path: "package.json" },
 			{ key: "config.json", path: "config.json" },
 			{ key: "runtime", path: "deploy/ack/preview-browser-acceptance-runtime.ts" },
 			{ key: "handler", path: "tests/local-real-e2e/browser-acceptance-test-site.ts" },
@@ -137,7 +138,8 @@ export async function verifyPreviewBrowserSite(site: BrowserSiteProjection, revi
 		subset.ports?.length === 1 && subset.ports[0].port === 8080 && subset.ports[0].protocol === "TCP", invalid);
 	const program = read("configmap", installed.pod.projection);
 	assert(program.metadata?.name === installed.pod.projection && program.metadata.namespace === binding.namespace && program.immutable === true &&
-		isDeepStrictEqual(program.binaryData, site.files) && isDeepStrictEqual(JSON.parse(program.data?.["config.json"]), evidence), invalid);
+		isDeepStrictEqual(program.binaryData, site.files) && program.data?.["package.json"] === '{"type":"module"}' &&
+		isDeepStrictEqual(JSON.parse(program.data["config.json"]), evidence), invalid);
 	for (let attempts = 0; attempts < 12; attempts++) {
 		const cert = read("certificate", browserSiteName);
 		assert(cert.metadata?.namespace === binding.namespace && cert.metadata.name === browserSiteName && !cert.metadata.deletionTimestamp &&

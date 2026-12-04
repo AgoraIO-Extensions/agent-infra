@@ -65,7 +65,7 @@ export function createPreviewBrowserAcceptanceRuntime(config: Config, podUid: st
 if (import.meta.main) {
 	try {
 		assert(process.argv.length === 2);
-		const config: Config = JSON.parse(readFileSync("/fixture/config.json", "utf8"));
+		const config: Config = JSON.parse(readFileSync(new URL("../../config.json", import.meta.url), "utf8"));
 		const server = createPreviewBrowserAcceptanceRuntime(config, process.env.BROWSER_FIXTURE_POD_UID ?? "", row =>
 			process.stdout.write(JSON.stringify(row) + "\n"));
 		const close = () => { server.close(); server.closeAllConnections(); };
