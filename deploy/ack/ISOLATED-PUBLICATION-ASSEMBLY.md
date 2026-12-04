@@ -99,7 +99,12 @@ const result = await fetch(
   { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ schemaVersion: 1 }) },
 );
-console.log(result.status);
+if (result.status === 202) {
+  const { publicationId, status } = await result.json();
+  console.log({ publicationId, status });
+} else {
+  console.log(result.status);
+}
 ```
 
 撤销使用同一 ID、请求体和管理员身份，操作名为 `revoke-automatic`。仅两个具名 POST
@@ -111,7 +116,9 @@ gh workflow run assemble-ack-4405-publication.yml --ref main -f command=status
 ```
 
 状态仅在合法响应和原 ID 匹配时确认。缺供给、权限拒绝、通道 NotFound 或传输待核实
-分别记录。prepare/revoke 响应丢失时，先走发布者 status 回读原 ID。
+分别记录。prepare 响应丢失时，先走发布者 status 回读原 ID。确认撤销用真实管理员的
+`202` 回执与原 ID。撤销会收回服务身份的读取资格，所以撤销响应丢失时，服务身份的
+`403` 只说明当前拒绝；沿原安装获准的审计读取核对这个 ID，结果待核实期间保留供给。
 发布者将原具名 prepared 和有效候选回执交给
 [原安装候选采用流程](./ACK-REDEPLOY-WORKFLOW.md#候选回执交付合同)。
 正式 check 校验原记录，apply 沿原配置采用门禁，activate 等 API/Worker 对新绑定的回读。
@@ -120,7 +127,7 @@ gh workflow run assemble-ack-4405-publication.yml --ref main -f command=status
 ## 回退到原发布基线
 
 先读回 Helm 当前 revision、原 prepared 的确切状态、原 C1 停止态及原 PVC UID。
-若已 prepared，由当前真实管理员撤销并由发布者读回撤销结论。结果不明时保留供给和原记录，
+若已 prepared，由当前真实管理员撤销并记录原操作结果。结果不明时保留供给和原记录，
 等该操作核验收口。目录若已激活则按正式目录回退合同重新发布。
 
 装配未激活时，发布者用 r29 的原 Helm values 作来源，沿应用原 release 的受保护发布路径
