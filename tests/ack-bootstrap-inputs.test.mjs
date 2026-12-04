@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { stringify } from "yaml";
 import {
@@ -213,6 +213,54 @@ test("wrong cluster, foreign namespace and missing file keys fail before any wri
 			bootstrapInputs(f.config, f.rendered, f.kubectl, true),
 		);
 		assert.equal(f.writes.length, 0);
+	}
+});
+
+test("bootstrap validates ordinary dependencies across workload namespaces before writing", async (t) => {
+	const rendered = stringify({
+		kind: "Deployment",
+		metadata: { name: "ordinary-workload", namespace: "workload-test" },
+		spec: {
+			template: {
+				spec: {
+					volumes: [
+						{
+							name: "settings",
+							configMap: {
+								name: "required-config",
+								items: [{ key: "settings", path: "settings" }],
+							},
+						},
+					],
+				},
+			},
+		},
+	});
+	for (const includeWrongKey of [false, true]) {
+		const f = await fixture();
+		t.after(() => rm(dirname(f.token), { recursive: true, force: true }));
+		f.config.namespace = "release-test";
+		f.config.objects = f.config.objects.slice(0, 1);
+		if (includeWrongKey) {
+			f.config.objects.push({
+				kind: "ConfigMap",
+				name: "required-config",
+				files: { unrelated: f.token },
+			});
+		}
+		f.objects.set("namespace/release-test", {
+			metadata: { uid: "owned", labels: { [ownerLabel]: installationId } },
+		});
+		const [result] = await Promise.allSettled([
+			bootstrapInputs(f.config, rendered, f.kubectl, true),
+		]);
+		assert.deepEqual(
+			{ outcome: result.status, writes: f.writes },
+			{ outcome: "rejected", writes: [] },
+			includeWrongKey
+				? "required key is missing"
+				: "required ConfigMap is missing",
+		);
 	}
 });
 
