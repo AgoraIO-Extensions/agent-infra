@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 
+// Fixed mirror for the original isolated ACK installation.
+export const isolatedAckMirrorPrefix = "hub.agoralab.co/server/eep/agent-infra";
+
 type WorkerPodSpec = {
 	containers: {
 		name: string;

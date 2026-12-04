@@ -14,6 +14,7 @@ export const AGENTS = new Set([
 const DEPLOY_WORKFLOW_FILES = new Set([
 	"deploy-production.yml",
 	"deploy-preview.yml",
+	"maintain-ack-4405.yml",
 	"publish-images.yml",
 	"mirror-images.yml",
 	"prepare-preview-images.yml",
@@ -22,6 +23,7 @@ const DEPLOY_WORKFLOW_FILES = new Set([
 const DEPLOY_WORKFLOW_NAMES = new Set([
 	"deploy production",
 	"deploy preview",
+	"maintain isolated ack codex trial",
 	"publish images",
 	"mirror images",
 	"prepare preview images",
@@ -49,6 +51,11 @@ export function deployCommandAllowed(workflow, command, actor) {
 		.split("@")[0]
 		.split("/")
 		.at(-1);
+	if (
+		file === "maintain-ack-4405.yml" ||
+		file === "maintain isolated ack codex trial"
+	)
+		return command === "status";
 	if (
 		![
 			"deploy-production.yml",

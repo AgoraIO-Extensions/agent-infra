@@ -1,0 +1,509 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { parseAllDocuments } from "yaml";
+import { planFromRun, targetReference, validatePublicationRun } from "../release/image-mirror.ts";
+import { isolatedAckMirrorPrefix } from "./active-codex-trial.ts";
+import { configurationMount, workerNetworkFiles } from "./configuration-source-preflight.ts";
+import { oidcKubeconfig } from "./github-oidc-credential.ts";
+import { decodeHelmRelease } from "./copy-helm-history.ts";
+
+const repository = "AgoraIO-Extensions/agent-infra";
+const namespace = "ack-community-m1-4405";
+const release = "ack4519-d215";
+const inputSecret = "ack4405-maintenance";
+const workerName = "agent-infra-worker";
+const workflowRef = repository + "/.github/workflows/maintain-ack-4405.yml@refs/heads/main";
+const ca = "/etc/agent-infra/kube-ca/ca.crt";
+const ghcr = "ghcr.io/agoraio-extensions/agent-infra";
+const sourcePattern = /^[a-f0-9]{40}$/u;
+const digestPattern = /^sha256:[a-f0-9]{64}$/u;
+const numberPattern = /^[1-9][0-9]*$/u;
+const runtimeDigestEnv = "AGENT_INFRA_RUNTIME_IMAGE_DIGEST";
+const runtimeRepositoryEnv = "AGENT_INFRA_RUNTIME_IMAGE_REPOSITORY";
+const codexImageEnv = "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE";
+const script = fileURLToPath(import.meta.url);
+const root = fileURLToPath(new URL("../..", import.meta.url));
+const deployments = {
+	web: ["agent-infra-web", "web"],
+	"platform-api": ["agent-infra-api", "platform-api"],
+	"platform-worker": ["agent-infra-worker", "platform-worker"],
+	"enterprise-directory-sync": ["agent-infra-directory", "directory"],
+} as const;
+
+type Publication = { run: string; attempt: string; source: string };
+type Target = { namespace: string; namespaceUid: string; clusterUid: string; installationId: string };
+type Inputs = {
+	schemaVersion: 1;
+	release: string;
+	target: Target;
+	app: Publication;
+	codex: Publication;
+	workerConfiguration: { name: string; sha256: string };
+	repair: {
+		revision: number;
+		helmHistoryRetained?: boolean;
+		releaseSha256: string;
+		previousDigest: string;
+		runtimeHostDigest: string;
+	};
+};
+type Image = { name: string; digest: string; source: string };
+type RecordValue = Record<string, any>;
+type ReadKubernetes = (...args: string[]) => RecordValue;
+
+class MaintenanceError extends Error {}
+function requireValue(value: unknown, code: string): asserts value {
+	if (!value) throw new MaintenanceError("ACK_4405_" + code);
+}
+
+export function assertMaintenanceSource(env: NodeJS.ProcessEnv) {
+	requireValue(
+		env.GITHUB_REPOSITORY === repository && env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
+		env.GITHUB_REF === "refs/heads/main" && env.GITHUB_REF_PROTECTED === "true" &&
+		env.GITHUB_WORKFLOW_REF === workflowRef && sourcePattern.test(env.GITHUB_SHA ?? ""),
+		"UNTRUSTED_SOURCE",
+	);
+}
+
+function sha256(bytes: string | Buffer) {
+	return "sha256:" + createHash("sha256").update(bytes).digest("hex");
+}
+
+function command(file: string, args: string[], options: {
+	env?: NodeJS.ProcessEnv; timeout?: number; cwd?: string;
+} = {}) {
+	// Child stderr and exceptions can include Helm values, credential paths or response bodies.
+	return execFileSync(file, args, {
+		encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 32 * 1024 * 1024,
+		...options, timeout: options.timeout ?? 90_000,
+	});
+}
+
+function documents(manifest: string): RecordValue[] {
+	return parseAllDocuments(manifest).map((document) => {
+		requireValue(document.errors.length === 0, "MANIFEST_INVALID");
+		return document.toJSON();
+	}).filter(Boolean);
+}
+
+function deployment(manifest: RecordValue[], name: string) {
+	const matches = manifest.filter((entry) => entry.kind === "Deployment" && entry.metadata?.name === name);
+	requireValue(matches.length === 1, "MANIFEST_INVALID");
+	return matches[0]!;
+}
+
+function container(resource: RecordValue, name: string) {
+	const containers = resource.spec?.template?.spec?.containers?.filter((item: RecordValue) => item.name === name);
+	requireValue(containers?.length === 1, "DEPLOYMENT_BINDING");
+	return containers[0] as RecordValue;
+}
+
+function variable(worker: RecordValue, name: string) {
+	const values = worker.env?.filter((item: RecordValue) => item.name === name);
+	requireValue(!worker.envFrom?.length && values?.length === 1 && typeof values[0].value === "string" && !values[0].valueFrom, "DEPLOYMENT_BINDING");
+	return values[0] as { value: string };
+}
+
+function parseInputs(bytes: Buffer): Inputs {
+	const value = JSON.parse(bytes.toString("utf8"));
+	const validPublication = (publication: Publication) => publication &&
+		numberPattern.test(publication.run) && numberPattern.test(publication.attempt) && sourcePattern.test(publication.source);
+	requireValue(value?.schemaVersion === 1 && value.release === release && value.target?.namespace === namespace &&
+		validPublication(value.app) && validPublication(value.codex) &&
+		/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/u.test(value.workerConfiguration?.name) &&
+		digestPattern.test(value.workerConfiguration?.sha256) &&
+		Number.isSafeInteger(value.repair?.revision) && value.repair.revision > 0 && value.repair.revision < Number.MAX_SAFE_INTEGER &&
+		[value.repair?.releaseSha256, value.repair?.previousDigest, value.repair?.runtimeHostDigest].every((v) => digestPattern.test(v)) &&
+		value.repair.previousDigest !== value.repair.runtimeHostDigest, "INPUT_INVALID");
+	return value;
+}
+
+async function officialPublication(reference: Publication, directory: string, runCommand: typeof command) {
+	try {
+		const api = (path: string, paginate = false) => JSON.parse(runCommand("gh", [
+			"api", ...(paginate ? ["--paginate", "--slurp"] : []), "repos/" + repository + "/" + path,
+		]));
+		const run = api(`actions/runs/${reference.run}/attempts/${reference.attempt}`);
+		requireValue(validatePublicationRun(run, reference.run, reference.attempt) === reference.source, "PUBLICATION_MISMATCH");
+		const plan = await planFromRun(reference.run, reference.attempt, api, async (name, file) => {
+			const destination = join(directory, name);
+			runCommand("gh", ["run", "download", reference.run, "--repo", repository, "--name", name, "--dir", destination]);
+			return readFileSync(join(destination, file), "utf8");
+		});
+		requireValue(plan.status === "planned" && plan.sourceSha === reference.source, "PUBLICATION_MISMATCH");
+		return new Map(plan.images.map((image) => [image.name, image]));
+	} catch {
+		throw new MaintenanceError("ACK_4405_PUBLICATION_MISMATCH");
+	}
+}
+
+export function assertMaintenanceImages(inputs: Inputs, app: Map<string, Image>, codex: Map<string, Image>, manifest: RecordValue[], live: RecordValue[]) {
+	for (const [imageName, [deploymentName, containerName]] of Object.entries(deployments)) {
+		const image = app.get(imageName);
+		const declared = container(deployment(manifest, deploymentName), containerName).image;
+		requireValue(image && (declared === image.source || declared === targetReference(isolatedAckMirrorPrefix, image).pinned) &&
+			container(deployment(live, deploymentName), containerName).image === declared, "APP_IMAGE_MISMATCH");
+	}
+	const worker = container(deployment(manifest, "agent-infra-worker"), "platform-worker");
+	const running = container(deployment(live, "agent-infra-worker"), "platform-worker");
+	const runtime = app.get("agent-runtime-host");
+	const runtimeDigest = variable(worker, runtimeDigestEnv).value;
+	const runtimeRepository = variable(worker, runtimeRepositoryEnv).value;
+	const codexImage = codex.get("agent-runtime-codex");
+	const liveRuntimeDigest = variable(running, runtimeDigestEnv).value;
+	requireValue(digestPattern.test(runtimeDigest) && digestPattern.test(liveRuntimeDigest) &&
+		runtime?.digest === inputs.repair.runtimeHostDigest &&
+		runtime.source === `${runtimeRepository}@${runtime.digest}` &&
+		variable(running, runtimeRepositoryEnv).value === runtimeRepository, "RUNTIME_IMAGE_MISMATCH");
+	requireValue(codexImage && variable(worker, codexImageEnv).value === codexImage.source &&
+		variable(running, codexImageEnv).value === codexImage.source, "CODEX_IMAGE_MISMATCH");
+	const publishedWorker = app.get("platform-worker")!;
+	return {
+		workerImage: running.image,
+		workerPublication: { commitSha: inputs.app.source, source: publishedWorker.source, digest: publishedWorker.digest },
+		runtimeDigest, liveRuntimeDigest, codexImage,
+	};
+}
+
+function runtimeDigestPath(resource: RecordValue) {
+	const containers = resource.spec?.template?.spec?.containers;
+	const worker = container(resource, "platform-worker");
+	const entry = variable(worker, runtimeDigestEnv);
+	return ["spec", "template", "spec", "containers", containers.indexOf(worker), "env", worker.env.indexOf(entry), "value"] as const;
+}
+
+function workerDigestPatch(worker: RecordValue, previous: string, corrected: string) {
+	const [uid, version] = resourceStamp(worker);
+	const path = runtimeDigestPath(worker);
+	requireValue(variable(container(worker, "platform-worker"), runtimeDigestEnv).value === previous, "STALE_REPAIR");
+	const location = "/" + path.join("/");
+	return [
+		{ op: "test", path: "/metadata/uid", value: uid },
+		{ op: "test", path: "/metadata/resourceVersion", value: version },
+		{ op: "test", path: location, value: previous },
+		{ op: "replace", path: location, value: corrected },
+	];
+}
+
+function assertOnlyWorkerDigestChanged(previous: RecordValue, observed: RecordValue, corrected: string, afterRollout = false) {
+	const expected = structuredClone(previous.spec);
+	variable(container({ spec: expected }, "platform-worker"), runtimeDigestEnv).value = corrected;
+	const identity = ({ metadata }: RecordValue) => {
+		const { generation, resourceVersion, managedFields, ...fields } = metadata;
+		if (afterRollout && fields.annotations) {
+			const { ["deployment.kubernetes.io/revision"]: revision, ...annotations } = fields.annotations;
+			fields.annotations = annotations;
+		}
+		return fields;
+	};
+	requireValue(isDeepStrictEqual(identity(previous), identity(observed)) &&
+		isDeepStrictEqual(expected, observed.spec), "WORKER_PATCH_DRIFT");
+}
+
+function resourceStamp(resource: RecordValue) {
+	const meta = resource.metadata;
+	requireValue(meta?.uid && meta.resourceVersion && !meta.deletionTimestamp, "RESOURCE_IDENTITY");
+	return [meta.uid, meta.resourceVersion];
+}
+
+export function assertTarget(target: Target, sourceCommit: string, cluster: RecordValue, installed: RecordValue) {
+	const labels = installed.metadata?.labels;
+	requireValue(target.namespace === namespace && installed.metadata?.name === namespace &&
+		typeof target.namespaceUid === "string" && target.namespaceUid !== "" && target.namespaceUid === installed.metadata.uid &&
+		typeof target.clusterUid === "string" && target.clusterUid !== "" && target.clusterUid === cluster.metadata?.uid &&
+		typeof target.installationId === "string" && target.installationId !== "" &&
+		target.installationId === labels?.["agent-infra.agora.io/bootstrap-id"] &&
+		!cluster.metadata.deletionTimestamp && !installed.metadata.deletionTimestamp, "TARGET_MISMATCH");
+	return { namespace, namespaceUid: target.namespaceUid, clusterUid: target.clusterUid, installationId: target.installationId, sourceCommit };
+}
+
+const historyName = (revision: number) => `sh.helm.release.v1.${release}.v${revision}`;
+const helmReleaseStatuses = new Set(["deployed", "failed", "pending-upgrade", "pending-install", "pending-rollback", "superseded", "uninstalling", "uninstalled", "unknown"]);
+
+function readStoredRevision(get: ReadKubernetes, revision: number) {
+	const secret = get("secret", historyName(revision));
+	const { metadata } = secret;
+	const status = metadata?.labels?.status;
+	requireValue(secret.type === "helm.sh/release.v1" && metadata?.namespace === namespace &&
+		metadata.name === historyName(revision) && metadata.labels?.name === release && metadata.labels.owner === "helm" &&
+		metadata.labels.version === String(revision) && helmReleaseStatuses.has(status), "RELEASE_OWNER");
+	const encoded = secret.data?.release;
+	requireValue(typeof encoded === "string" && encoded.length > 0, "RELEASE_OWNER");
+	const record = decodeHelmRelease(encoded);
+	requireValue(record?.name === release && record.namespace === namespace && record.version === revision &&
+		record.info?.status === status && typeof record.manifest === "string", "RELEASE_OWNER");
+	return { secret, record, status, digest: sha256(encoded) };
+}
+
+type HelmSuccessorState = "present" | "not-found" | "unavailable";
+
+function readHelmSuccessor(kube: (args: string[]) => string, revision: number): HelmSuccessorState {
+	const name = historyName(revision + 1);
+	try {
+		return kube(["get", "secret", name, "-o", "name"]).trim() === `secret/${name}`
+			? "present"
+			: "unavailable";
+	} catch (cause) {
+		const error = cause as { status?: number; stderr?: string } | null;
+		// Only the API's NotFound for this exact object authorizes a write.
+		if (error?.status === 1 && typeof error.stderr === "string" &&
+			error.stderr.trim() === `Error from server (NotFound): secrets "${name}" not found`)
+			return "not-found";
+		return "unavailable";
+	}
+}
+
+function readInstallation(inputs: Inputs, get: ReadKubernetes, app: Map<string, Image>, codex: Map<string, Image>) {
+	const cluster = get("namespace", "kube-system");
+	const installed = get("namespace", namespace);
+	const target = assertTarget(inputs.target, inputs.codex.source, cluster, installed);
+	const revision = inputs.repair.revision;
+	const stored = readStoredRevision(get, revision);
+	const { manifest } = stored.record;
+	const declared = documents(manifest);
+	const live = Object.values(deployments).map(([name]) => get("deployment", name));
+	for (const resource of live) {
+		const meta = resource.metadata;
+		requireValue(meta.namespace === namespace && meta.annotations?.["meta.helm.sh/release-name"] === release &&
+			meta.annotations?.["meta.helm.sh/release-namespace"] === namespace, "RELEASE_OWNER");
+	}
+	const binding = assertMaintenanceImages(inputs, app, codex, declared, live);
+	requireValue(stored.record.config?.images?.runtimeHost?.digest === binding.runtimeDigest, "RUNTIME_IMAGE_MISMATCH");
+	const worker = deployment(live, "agent-infra-worker");
+	const workerSpec = worker.spec.template.spec;
+	const source = configurationMount(workerSpec, "worker");
+	requireValue(source.name === inputs.workerConfiguration.name &&
+		isDeepStrictEqual(source, configurationMount(deployment(declared, "agent-infra-worker").spec.template.spec, "worker")), "CONFIGURATION_BINDING");
+	const secret = get("secret", source.name);
+	requireValue(secret.metadata?.namespace === namespace && secret.metadata.name === source.name, "CONFIGURATION_BINDING");
+	const configuration = secretBytes(secret, "configuration.mjs");
+	requireValue(sha256(configuration) === inputs.workerConfiguration.sha256 &&
+		configuration.includes(`runtimeDigest!=="${inputs.repair.runtimeHostDigest}"`), "CONFIGURATION_BINDING");
+	return {
+		target, boundRevision: revision, boundReleaseStatus: stored.status, releaseSha256: stored.digest, manifest,
+		liveApi: deployment(live, "agent-infra-api"), liveWorker: worker, workerConfiguration: secret, ...binding,
+		stamp: JSON.stringify([revision, stored.status, stored.digest,
+			...[cluster, installed, stored.secret, ...live.filter((item) => item !== worker), secret].map(resourceStamp)]),
+	};
+}
+
+function secretBytes(secret: RecordValue, key: string) {
+	const value = secret.data?.[key];
+	requireValue(typeof value === "string" && value.length > 0, "PRIVATE_INPUT_UNAVAILABLE");
+	return Buffer.from(value, "base64");
+}
+
+function safeReceipt(report: Reporter, env: NodeJS.ProcessEnv, selected: string, input: Inputs, state: ReturnType<typeof readInstallation>, successorState: HelmSuccessorState, qualification?: { modelOperationCount: number; durationMs: number }) {
+	const replicas = state.liveWorker.spec.replicas ?? 1;
+	const status = state.liveWorker.status;
+	const generation = state.liveWorker.metadata.generation;
+	const workerReady = replicas > 0 && Number.isSafeInteger(generation) && status?.observedGeneration === generation &&
+		status?.readyReplicas === replicas && status.updatedReplicas === replicas && status.availableReplicas === replicas;
+	report.stdout(JSON.stringify({
+		kind: "ack-4405-maintenance", command: selected, namespace, namespaceUid: state.target.namespaceUid, release,
+		run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, executorSource: env.GITHUB_SHA,
+		appSource: input.app.source, codexSource: input.codex.source, codexDigest: state.codexImage.digest,
+		workerImage: state.workerImage, workerPublication: state.workerPublication,
+		boundRevision: state.boundRevision, boundReleaseStatus: state.boundReleaseStatus,
+		successorRevision: state.boundRevision + 1, successorState,
+		latestRevision: null, latestReleaseStatus: "unknown",
+		releaseSha256: state.releaseSha256, runtimeHostDigest: state.runtimeDigest,
+		liveRuntimeHostDigest: state.liveRuntimeDigest, liveDiffersFromHelm: state.liveRuntimeDigest !== state.runtimeDigest,
+		workerConfigurationSha256: input.workerConfiguration.sha256, workerReady,
+		templateQualified: qualification !== undefined, qualification,
+		networkDataplaneVerified: false, businessVerified: false,
+	}));
+}
+
+type MaintenanceServices = { run: typeof command; caExists: typeof existsSync };
+type Reporter = { stdout: (message: string) => void; stderr: (message: string) => void };
+
+function assertRepairBase(inputs: Inputs, state: ReturnType<typeof readInstallation>) {
+	const repair = inputs.repair;
+	requireValue(state.boundReleaseStatus === "deployed" && state.releaseSha256 === repair.releaseSha256 &&
+		state.runtimeDigest === repair.previousDigest &&
+		[repair.previousDigest, repair.runtimeHostDigest].includes(state.liveRuntimeDigest), "STALE_REPAIR");
+}
+
+async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceServices, report: Reporter) {
+	assertMaintenanceSource(env);
+	const selected = env.ACK_4405_COMMAND ?? "";
+	requireValue(["status", "repair-runtime-host", "qualify-codex"].includes(selected), "COMMAND_INVALID");
+	requireValue(/^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE ?? "") && caExists(ca) && env.RUNNER_TEMP, "EXECUTOR_CONFIGURATION");
+	const directory = mkdtempSync(join(env.RUNNER_TEMP, "ack-4405-"));
+	const privateFile = (name: string, contents: string | Buffer) => {
+		const path = join(directory, name);
+		writeFileSync(path, contents, { mode: 0o600, flag: "wx" });
+		return path;
+	};
+	try {
+		const kubeconfig = privateFile("kubeconfig", oidcKubeconfig(
+			env.KUBERNETES_OIDC_AUDIENCE!, fileURLToPath(new URL("./github-oidc-credential.ts", import.meta.url)), ca,
+		));
+		const kube = (args: string[], timeout?: number) => run("kubectl", [
+			"--kubeconfig", kubeconfig, "--namespace", namespace, "--request-timeout=30s", ...args,
+		], { timeout });
+		const get = (...args: string[]) => JSON.parse(kube(["get", ...args, "-o", "json"]));
+		const secret = get("secret", inputSecret);
+		requireValue(secret.metadata?.namespace === namespace && secret.metadata.name === inputSecret, "PRIVATE_INPUT_UNAVAILABLE");
+		const inputs = parseInputs(secretBytes(secret, "maintenance.json"));
+		assertTarget(inputs.target, inputs.codex.source, get("namespace", "kube-system"), get("namespace", namespace));
+		const app = await officialPublication(inputs.app, directory, run);
+		const codex = isDeepStrictEqual(inputs.app, inputs.codex) ? app : await officialPublication(inputs.codex, directory, run);
+		const read = () => readInstallation(inputs, get, app, codex);
+		const initial = read();
+		const assertCurrent = (state: ReturnType<typeof readInstallation>) => {
+			const observed = read();
+			requireValue(observed.stamp === state.stamp &&
+				isDeepStrictEqual(resourceStamp(observed.liveWorker), resourceStamp(state.liveWorker)) &&
+				isDeepStrictEqual(resourceStamp(get("secret", inputSecret)), resourceStamp(secret)), "RESOURCE_CHANGED");
+			return observed;
+		};
+		const observeSuccessor = (state: ReturnType<typeof readInstallation>) =>
+			inputs.repair.helmHistoryRetained === true && state.releaseSha256 === inputs.repair.releaseSha256
+				? readHelmSuccessor(kube, state.boundRevision)
+				: "unavailable";
+		const assertSuccessorNotFound = (state: ReturnType<typeof readInstallation>) => {
+			const successor = observeSuccessor(state);
+			requireValue(successor !== "present", "HELM_SUCCESSOR_PRESENT");
+			requireValue(successor === "not-found", "HELM_SUCCESSOR_UNAVAILABLE");
+		};
+		if (selected === "status") {
+			safeReceipt(report, env, selected, inputs, initial, observeSuccessor(initial));
+			return;
+		}
+		if (selected === "repair-runtime-host") {
+			assertRepairBase(inputs, initial);
+			assertSuccessorNotFound(initial);
+			const { previousDigest, runtimeHostDigest } = inputs.repair;
+			if (initial.liveRuntimeDigest === previousDigest) {
+				const patchFile = privateFile("runtime-host-patch.json", JSON.stringify(
+					workerDigestPatch(initial.liveWorker, previousDigest, runtimeHostDigest),
+				));
+				const patch = (dryRun: boolean) => {
+					try {
+						return JSON.parse(kube(
+							["patch", "deployment", workerName, "--type=json", "--patch-file", patchFile, "-o", "json",
+								...(dryRun ? ["--dry-run=server"] : [])],
+						));
+					} catch {
+						throw new MaintenanceError("ACK_4405_WORKER_PATCH_REJECTED");
+					}
+				};
+				assertOnlyWorkerDigestChanged(initial.liveWorker, patch(true), runtimeHostDigest);
+				assertSuccessorNotFound(assertCurrent(initial));
+				assertOnlyWorkerDigestChanged(initial.liveWorker, patch(false), runtimeHostDigest);
+			}
+			kube(["rollout", "status", `deployment/${workerName}`, "--timeout=10m"], 620_000);
+			const result = read();
+			assertRepairBase(inputs, result);
+			assertOnlyWorkerDigestChanged(initial.liveWorker, result.liveWorker, runtimeHostDigest, true);
+			safeReceipt(report, env, selected, inputs, result, observeSuccessor(result));
+			return;
+		}
+		requireValue(initial.boundReleaseStatus === "deployed" && initial.releaseSha256 === inputs.repair.releaseSha256 &&
+			initial.liveRuntimeDigest === inputs.repair.runtimeHostDigest, "RUNTIME_REPAIR_REQUIRED");
+		if (initial.runtimeDigest !== initial.liveRuntimeDigest) assertRepairBase(inputs, initial);
+		assertSuccessorNotFound(initial);
+		const { assertCodexTrialNetworkScope, assertCodexTrialNetworkConfiguration, deriveNetworkPolicyDeploymentConfigV1 } =
+			await import("./networkpolicy-enforcement.mjs");
+		const networkFiles = Object.fromEntries(
+			["configuration.mjs", "deployment.mjs", "template-publication.mjs", ...workerNetworkFiles]
+				.filter((key) => Object.hasOwn(initial.workerConfiguration.data, key))
+				.map((key) => [key, privateFile(key, secretBytes(initial.workerConfiguration, key))]),
+		);
+		const bootstrapFile = privateFile("network-source.json", JSON.stringify({
+			schemaVersion: 1, ...initial.target,
+			objects: [{ kind: "Secret", name: inputs.workerConfiguration.name, files: networkFiles }],
+		}));
+		const observedDocuments = documents(initial.manifest);
+		deployment(observedDocuments, workerName).spec.template.spec = initial.liveWorker.spec.template.spec;
+		try {
+			const { projected } = await deriveNetworkPolicyDeploymentConfigV1({
+				namespace, renderedManifest: observedDocuments.map((doc) => JSON.stringify(doc)).join("\n---\n"),
+				bootstrapInputsFile: bootstrapFile,
+			});
+			assertCodexTrialNetworkConfiguration(projected);
+		} catch {
+			throw new MaintenanceError("ACK_4405_NETWORK_DECLARATION_REJECTED");
+		}
+		try {
+			assertCodexTrialNetworkScope({
+				namespace, source: inputs.codex.source, target: initial.target, bootstrap: initial.target,
+				image: initial.codexImage.source, workerImage: initial.workerImage,
+				workerPublication: initial.workerPublication, renderedManifest: initial.manifest,
+				liveApi: initial.liveApi, get,
+			});
+		} catch {
+			throw new MaintenanceError("ACK_4405_TRIAL_SCOPE_REJECTED");
+		}
+		const targetFile = privateFile("target.json", JSON.stringify(initial.target));
+		const templateManifest = privateFile("templates.json", JSON.stringify({
+			schemaVersion: 1, commitSha: inputs.codex.source, platform: "linux/amd64",
+			images: { codex: { repository: ghcr + "/agent-runtime-codex", digest: initial.codexImage.digest } },
+		}));
+		const jobPath = privateFile("codex-job.json", JSON.stringify({
+			...JSON.parse(secretBytes(secret, "codex-job.json").toString("utf8")), kubeconfig,
+			worktree: root, outputDirectory: directory,
+			grantPrivateKeyFile: privateFile("grant-key", secretBytes(secret, "grant-key")),
+			runtimeServiceTokenFile: privateFile("service-token", secretBytes(secret, "service-token")),
+			relayKeyFile: privateFile("relay-key", secretBytes(secret, "relay-key")),
+		}));
+		const list = privateFile("template-jobs.json", JSON.stringify({ schemaVersion: 1, jobs: [jobPath] }));
+		const { prepareTemplatePreflight } = await import("./prepare-template-preflight.ts");
+		const [job] = await prepareTemplatePreflight(list, templateManifest, directory, root, inputs.codex.source,
+			kubeconfig, namespace, targetFile, { trustedTrialTarget: targetFile }, initial.manifest);
+		requireValue(job, "QUALIFICATION_INPUT");
+
+		assertSuccessorNotFound(assertCurrent(initial));
+		run(process.execPath, [fileURLToPath(new URL("./template-model-preflight.mjs", import.meta.url)), job, "--codex-trial"], {
+			// The template tool owns readiness, measurement and cleanup deadlines.
+			timeout: 0,
+			env: { ...env, ACK_SOURCE_SHA: inputs.codex.source, ACK_TRUSTED_TRIAL_TARGET_FILE: targetFile, ACK_TEMPLATE_IMAGE_MANIFEST: templateManifest },
+		});
+		const result = read();
+		requireValue(result.boundReleaseStatus === "deployed" && result.boundRevision === initial.boundRevision &&
+			result.releaseSha256 === initial.releaseSha256 &&
+			result.liveRuntimeDigest === initial.liveRuntimeDigest && result.liveWorker.metadata.uid === initial.liveWorker.metadata.uid &&
+			result.target.namespaceUid === initial.target.namespaceUid, "QUALIFICATION_READBACK");
+		const output = JSON.parse(readFileSync(job, "utf8")).outputDirectory;
+		const measurement = JSON.parse(readFileSync(join(output, "runtime-capacity.receipt.json"), "utf8"));
+		requireValue(measurement?.sourceCommit === inputs.codex.source && measurement.imageDigest === result.codexImage.digest &&
+			measurement.transport === "paseo-sdk-pod" && measurement.terminalStatus === "completed" && measurement.replyMatched === true &&
+			Number.isSafeInteger(measurement.modelOperationCount) && measurement.modelOperationCount > 0 &&
+			Number.isSafeInteger(measurement.completedAt) && Number.isSafeInteger(measurement.submittedAt) &&
+			measurement.completedAt >= measurement.submittedAt, "QUALIFICATION_READBACK");
+		safeReceipt(report, env, selected, inputs, result, observeSuccessor(result), {
+			modelOperationCount: measurement.modelOperationCount, durationMs: measurement.completedAt - measurement.submittedAt,
+		});
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
+export async function runMaintenance(
+	env: NodeJS.ProcessEnv,
+	report: Reporter = { stdout: console.log, stderr: console.error },
+	services: MaintenanceServices = { run: command, caExists: existsSync },
+) {
+	try {
+		await execute(env, services, report);
+		return 0;
+	} catch (error) {
+		// Child errors and malformed private input may contain credentials or resource bodies.
+		report.stderr(error instanceof MaintenanceError ? error.message : "ACK_4405_MAINTENANCE_FAILED");
+		return 1;
+	}
+}
+
+if (process.argv[1] === script) process.exitCode = await runMaintenance(process.env);

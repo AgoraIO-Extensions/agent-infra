@@ -20,6 +20,7 @@ import { pathToFileURL } from "node:url";
 import { parseAllDocuments, stringify } from "yaml";
 import {
 	acsRolloutBackends,
+	assertCodexTrialNetworkConfiguration,
 	assertSessionEciAdmissionRenderedV1,
 	deriveNetworkPolicyDeploymentConfigV1,
 	eciPlacementFieldsV1,
@@ -3230,6 +3231,28 @@ test("fresh Core SDK deployment scopes the unmeasured network capability to the 
 	const receipt = gate.validateCodexTrialNetworkScope(input);
 	assert.equal(receipt.networkDataplaneVerified, false);
 	assert.equal(receipt.fieldAcceptanceSigned, false);
+
+	const mirror = `hub.agoralab.co/server/eep/agent-infra/platform-worker@${digest}`;
+	const mirrored = structuredClone(input);
+	mirrored.workerImage = mirror;
+	const mirroredSpec = mirrored.rendered.worker.spec.template.spec;
+	mirroredSpec.containers[0].image = mirror;
+	mirrored.observed.workers = [mirroredSpec];
+	assert.throws(() => gate.validateCodexTrialNetworkScope(mirrored), {
+		code: "CODEX_TRIAL_SCOPE_UNPROVEN",
+	});
+	const workerPublication = {
+		commitSha: "c".repeat(40),
+		source: workerImage,
+		digest,
+	};
+	const mirroredReceipt = gate.validateCodexTrialNetworkScope({
+		...mirrored,
+		workerPublication,
+	});
+	assert.equal(mirroredReceipt.workerImage, mirror);
+	assert.deepEqual(mirroredReceipt.workerPublication, workerPublication);
+
 	for (const change of [
 		{ namespace: "another" },
 		{ rendered: { ...rendered, computes: { agent: "acs", session: "eci" } } },
@@ -3430,4 +3453,15 @@ if (!result) process.exit(1); process.stdout.write(JSON.stringify(result));`,
 			0,
 		);
 	}
+});
+
+test("isolated Codex permits a pending network dataplane but rejects ACS maintenance configuration", () => {
+	assert.doesNotThrow(() => assertCodexTrialNetworkConfiguration({}));
+	assert.throws(
+		() =>
+			assertCodexTrialNetworkConfiguration({
+				maintenanceAcsNetworkEvidence: {},
+			}),
+		{ code: "MAINTENANCE_ISOLATION_UNPROVEN" },
+	);
 });

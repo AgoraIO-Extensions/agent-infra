@@ -1287,3 +1287,84 @@ Session 准备或供应商首 token 耗时，也不能与服务端或 Runtime �
 命名为 native init 或 Provider TTFT，嵌套 prepare/route/host-read/persist 不能相加。
 Driver duration 与 PostgreSQL、Worker、浏览器时钟分别记录；缺少独立计时仍标未知。
 报告完成不等于 ≤3 秒、生产 p95 或两次干净重建通过，也不代签 #3779 的隔离、耗尽和清理。
+
+### 原 SIG Core 隔离安装维护
+
+发布 Agent 从受保护的 `main` 手动运行 `Maintain isolated ACK Codex trial`。三个命令共用
+`maintain-ack-4405` 队列，固定 ACK namespace `ack-community-m1-4405` 和 Helm release
+`ack4519-d215`。本入口绑定原 namespace UID、`kube-system` UID 和 namespace 的
+`agent-infra.agora.io/bootstrap-id`，可用 `status` 读取脱敏回执。
+
+`repair-runtime-host` 将原受保护供给内已核实的 RuntimeHost overlay 应用到具名 Worker
+Deployment 的 digest 环境值。执行器核对已部署 Helm revision、release 指纹、旧 digest、
+正式 App 发布的 linux/amd64 回执，以及原挂载配置的字节摘要和 digest 断言。服务端 dry-run
+须确认现场 Worker 的 spec 只有该字段发生变化。真实 patch 通过 Kubernetes JSON Patch 测试
+Worker UID、resourceVersion 和原字段值，保留现场副本数、凭据引用和其他字段。安装身份、
+原 Helm 记录和供给在 patch 前再次回读。执行器只查询绑定 revision 的紧邻后继，服务器明确返回
+该具名 Secret 的 NotFound 才继续。后继存在、被拒绝或结果不可判定都会中止。真实 patch 前复查。
+两次 patch 调用读取同一私有文件。rollout 回读允许
+控制器更新 `deployment.kubernetes.io/revision`，并核对 Worker spec、UID 和其他元数据。
+已应用相同 overlay 的重试只回读。
+
+Helm revision 与历史保留原值。回执报告 `boundRevision`、`boundReleaseStatus`、原记录指纹、
+Helm 值中的 `runtimeHostDigest`、现场 `liveRuntimeHostDigest` 和 `liveDiffersFromHelm`。
+`successorRevision` 和 `successorState` 只反映紧邻记录，取值为 `present`、`not-found` 或
+`unavailable`。绑定指纹不匹配或未确认历史保留时，后继状态为 `unavailable`。
+`latestRevision` 为 `null`、`latestReleaseStatus` 为 `unknown`。如果绑定记录为 failed 或
+pending，`status` 回读该记录与 Worker，写操作停止。全局 Helm 历史通过原发布工具核对。下一次正式部署或回退前，发布 Agent 须读取原受保护供给，把该 overlay 带入
+仍使用这一 App 与 RuntimeHost 组合的正式 Helm 输入。切换到其他组合时，
+须明确核对其官方镜像、配置断言与渲染值。正式操作完成后回读 revision、Worker digest 与原引用。
+
+`qualify-codex` 复用单模板准备、隔离范围核对和真实模型资格工具。App 与 Codex 可以引用
+不同的官方发布，资格输入中的 Codex digest 必须匹配已部署和活动 Worker 的原试验绑定。
+原 Worker 可使用正式 GHCR 引用或固定内部镜像仓的同一已发布 amd64 digest。范围检查按原
+引用核验已部署和活动 Worker，回执同时记录现场引用及正式发布的 source 和 digest。
+资格使用独立 ECI Pod、用途凭据和临时工作区。检查现场 API Deployment 仍声明原 Codex
+分流，并回读同一资源版本。真实测量启动前复查紧邻后继。沿原门禁从现场 Worker Pod spec
+和它挂载的配置验证 NetworkPolicy
+声明，同时拒绝 ACS 维护网络证据。子进程沿用模板工具的 Pod 就绪、模型测量与资源清理时限，
+外层执行使用现有 90 分钟 workflow 作业预算。回执记录 `networkDataplaneVerified: false`。结果表示本次单模板实测。当前 Worker 绑定之外的恢复候选及其既有 unknown 资格沿原
+候选资格和采用流程处理，后续业务验收在原恢复 Issue 取证。
+
+#### 受保护供给
+
+`ack-4405-maintenance` GitHub Environment 只允许受保护 `main`，复用
+`agent-infra-deploy` 临时执行器及其集群 CA。Environment variable
+`KUBERNETES_OIDC_AUDIENCE` 使用现行 ACK API Server 的固定 audience。安装者应回读本仓库
+不可变 ID 对应的 OIDC 主体
+`repo:AgoraIO-Extensions@<组织 ID>/agent-infra@<仓库 ID>:environment:ack-4405-maintenance`，
+核对 issuer、audience、Environment 和 main 限制后，绑定下列集群与 namespaced 权限。仓库
+内没有凭据值，工作流从该主体可见的原安装具名 Secret `ack4405-maintenance` 读取私有材料；
+供给需在原安装的私有配置渠道内投递和复核。
+
+- `maintenance.json` 使用 `schemaVersion: 1` 和固定 `release`。 `target` 含
+  `namespace`、`namespaceUid`、`clusterUid` 和 `installationId`。
+- `app` 与 `codex` 各包含发布 `run`、`attempt`（正整数字符串）及 exact `source`。
+  App 需含 Platform 和 RuntimeHost 的完整正式发布。Codex 需含实际被试验 Worker 选用的
+  镜像；资格未知的其他候选保留原状态。
+- `workerConfiguration` 的 `name` 是当前 Worker 挂载的原 Secret 名，`sha256` 是该
+  Secret 内 `configuration.mjs` 原字节的 `sha256:<hex>` 摘要。
+- `repair` 含已核实的 `revision`（正整数）、`releaseSha256`、`previousDigest`
+  和 `runtimeHostDigest`。原安装发布者在具体维护窗口确认 history 保留完整，落实删除与裁剪冻结后，
+  在受保护供给设置 `helmHistoryRetained: true`。此字段记录发布约定。执行器仍核对绑定状态、指纹、
+  后继的 NotFound 及 Worker 写入处的 UID、资源版本和旧值。GitHub 队列只协调此 workflow，
+  发布者须同时协调使用 `deploy/ack/redeploy.sh` 或其他原安装入口的写入，并在窗口结束后撤下该约定。`releaseSha256` 是同一 revision 具名 Helm history Secret 的
+  `data.release` 原始编码字符串的 SHA-256，可从 `status` 回执取得。维修和资格操作要求
+  该具名记录的状态为 deployed 且指纹仍匹配。
+- 资格操作还读取 `codex-job.json`、`grant-key`、`service-token` 和 `relay-key`。
+  沿用原模板资格 job 合同及已核实的原用途材料。执行器生成本次 kubeconfig、工作目录及
+  凭据文件路径，覆盖输入中的对应路径。部署的原 Secret 引用继续由已部署 Helm 值提供。
+
+最小权限按用途核对。集群读取包括两个具名 Namespace 和既有资格测量所需的 Node。
+原 namespace 中允许读取四个部署、具名供给和 Worker 配置 Secret，以及隔离范围检查需要的
+Pod、Deployment、ReplicaSet、StatefulSet、Job 和 Sandbox 列表。Helm 记录使用两个具名 Secret
+的 `get`，即绑定记录和紧邻后继。原绑定为 `v29` 时，授权名称固定为
+`sh.helm.release.v1.ack4519-d215.v29` 和 `sh.helm.release.v1.ack4519-d215.v30`。
+维修与资格所需的持久 Secret 读取均以 `resourceNames` 限定。唯一持久资源写权限为具名 Worker Deployment 的
+`patch`。Worker rollout 要求具名 Deployment 的 `get/list/watch`。
+
+测量还需要创建、读取和清理其自有临时 Pod、Secret、PVC、ServiceAccount 和 NetworkPolicy，
+执行 Pod/相关资源的 `wait` 所需的 `get/list/watch`，以及测量 Pod 的 `pods/exec` 和
+`pods/portforward`。现有测量工具核对 ownership。首次启用须验证所列权限和原供给。
+若既有授权无法限制临时 Secret 的读写范围，保留资格启用缺口用于现场核对。
+回执仅输出固定字段，私有文件和子进程输出留在该次执行器的私有临时目录。
