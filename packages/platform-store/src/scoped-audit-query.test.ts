@@ -56,10 +56,14 @@ async function fixture(
 	},
 	agentId = randomUUID(),
 	withProvenance = true,
+	channelId = "web",
 ) {
 	const executionId = randomUUID();
 	const conversationId = randomUUID();
-	const channelId = "web";
+	const executionPrincipal: ApiPrincipalV1 =
+		channelId === "api:application"
+			? { kind: "application", id: principal.id }
+			: principal;
 	await sql`insert into platform.agents (id, authorization_revision) values (${agentId}, 'current-agent-revision') on conflict do nothing`;
 	await sql`insert into platform.agent_applications (id, agent_id, applicant_id, name, description, status, trace_id, request_id, submitted_at)
 		values (${randomUUID()}, ${agentId}, ${principal.id}, 'Audit fixture', 'Controlled metadata', 'pending_approval', 'seed-trace', 'seed-request', now()) on conflict do nothing`;
@@ -76,20 +80,23 @@ async function fixture(
 			authorizationRevision: "directory-current",
 		},
 	};
-	await sql`insert into platform.conversations (id, agent_id, actor_id, channel_id, status, session_generation, authorization_revision, created_at, updated_at)
-		values (${conversationId}, ${agentId}, ${principal.id}, ${channelId}, 'active', 1, 'current-agent-revision', now(), now())`;
-	await sql`insert into platform.conversation_executions (execution_id, conversation_id, agent_id, actor_id, channel_id, turn_id, status,
+	await sql`insert into platform.conversations (id, agent_id, actor_id, principal_type, channel_id, status, session_generation, authorization_revision, created_at, updated_at)
+		values (${conversationId}, ${agentId}, ${principal.id}, ${executionPrincipal.kind}, ${channelId}, 'active', 1, 'current-agent-revision', now(), now())`;
+	await sql`insert into platform.conversation_executions (execution_id, conversation_id, agent_id, actor_id, principal_type, channel_id, turn_id, status,
 		session_generation, delivery_fence, authorization_revision, model_configuration_revision, model_option_id, reasoning_level, created_at, updated_at)
-		values (${executionId}, ${conversationId}, ${agentId}, ${principal.id}, ${channelId}, ${randomUUID()}, 'processing', 1, 1, 'current-agent-revision', 1, 'test-model-option', 'medium', now(), now())`;
+		values (${executionId}, ${conversationId}, ${agentId}, ${principal.id}, ${executionPrincipal.kind}, ${channelId}, ${randomUUID()}, 'processing', 1, 1, 'current-agent-revision', 1, 'test-model-option', 'medium', now(), now())`;
 	await seedSessionSandboxFixture(sql, conversationId);
 	const boundary: TaskAuthorizationBoundaryV1 = {
 		schemaVersion: 1,
-		principal,
+		principal: executionPrincipal,
 		agentId,
 		channelId,
 		identityRevision: "original-identity",
 		agentAuthorizationRevision: "current-agent-revision",
-		accessSources: [{ kind: "user", userId: principal.id }],
+		accessSources:
+			channelId === "api:user" || channelId === "api:application"
+				? [{ kind: "api-use", useGrantRevision: "current-agent-revision" }]
+				: [{ kind: "user", userId: principal.id }],
 	};
 	if (withProvenance)
 		await sql.begin((transaction) =>
@@ -308,10 +315,6 @@ describe("controlled PostgreSQL audit query", () => {
 		} finally {
 			await authority.close();
 		}
-	});
-
-	it.skip("application task API audit awaits the #481/#482 owner contract", () => {
-		// The main-based audit patch must not recreate application identity or task producers.
 	});
 
 	it("persists a bounded early query denial with an unknown or trusted actor", async () => {
@@ -1577,6 +1580,41 @@ async function queryUseGrant(
 }
 
 describe("credential-backed audit query consumer", () => {
+	it("keeps typed API channels visible only to their matching principal kind", async () => {
+		const human = await fixture(undefined, undefined, true, "api:user");
+		const app = await fixture(
+			human.principal,
+			human.agentId,
+			true,
+			"api:application",
+		);
+		const unknown = await fixture(
+			human.principal,
+			human.agentId,
+			true,
+			"api:unknown",
+		);
+		const browser = await fixture(human.principal, human.agentId);
+		const userIdentity = await credentialQueryFixture(human);
+		const appIdentity = await credentialQueryFixture(app, "application");
+		await queryUseGrant(human);
+		await sql`insert into platform.agent_principal_grants (agent_id,principal_type,principal_id,grant_type,authorization_revision)
+			values (${app.agentId},'application',${app.principal.id},'use','current-agent-revision')`;
+		const input = {
+			limit: 10,
+			filters: { agentId: app.agentId, action: "conversation.task.accepted" },
+		};
+		const userPage = await query.listAudit(userIdentity, input, request());
+		expect(userPage.items.map((item) => item.auditId).sort()).toEqual(
+			[human.auditId, browser.auditId].sort(),
+		);
+		const appPage = await query.listAudit(appIdentity, input, request());
+		expect(appPage.items.map((item) => item.auditId)).toEqual([app.auditId]);
+		await expect(
+			query.getAudit(userIdentity, unknown.auditId, detail, request()),
+		).rejects.toMatchObject({ code: "access_denied" });
+	});
+
 	it("reads only its original accepted records with current API use and does not borrow browser availability", async () => {
 		const f = await fixture();
 		const other = await fixture(undefined, f.agentId);
