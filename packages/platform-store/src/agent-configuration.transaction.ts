@@ -39,6 +39,7 @@ import {
 	agents,
 	auditEvents,
 	idempotencyRecords,
+	relayKeySubjects,
 	wecomConnections,
 	wecomSetupSessions,
 } from "./schema.js";
@@ -281,6 +282,21 @@ export class PostgresAgentConfigurationTransactionV1
 					agent.authorizationRevision !== plan.expectedAuthorizationRevision
 				) {
 					return { outcome: "stale" as const };
+				}
+				if (plan.expectedDefaultRelayKeyVersion !== undefined) {
+					// Match the Key writer's lock order: Agent first, then its Key subject.
+					const [key] = await transaction
+						.select({ version: relayKeySubjects.currentVersion })
+						.from(relayKeySubjects)
+						.where(
+							and(
+								eq(relayKeySubjects.purpose, "agent-default"),
+								eq(relayKeySubjects.subjectId, plan.agentId),
+							),
+						)
+						.for("share");
+					if (key?.version !== plan.expectedDefaultRelayKeyVersion)
+						return { outcome: "key_stale" as const };
 				}
 				let setup: { readonly botId: string } | undefined;
 				if (wecom) {

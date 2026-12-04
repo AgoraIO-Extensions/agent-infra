@@ -321,7 +321,7 @@ Secret 中提供的键优先，省略的键沿用对应的私有 main 文件。�
 
 维护者选择 `destroy` 并输入 `p1` 确认后，执行器按现场 namespace UID 销毁该槽位。
 
-`status` 根据 `slot` 读取 p1–p5 中选定的槽位，默认 p1。查询身份缺少所选槽位的读取权限时报告失败。当前写入只开放 p1，在其他槽位执行部署、验收或销毁会明确失败。配置投递和读取核对所选槽位、运行编号、attempt、私有提交和归档摘要。槽位 namespace 不存在时返回
+`status` 根据 `slot` 读取 p1–p5 中选定的槽位，默认 p1。查询身份缺少所选槽位的读取权限时报告失败。当前受保护写入入口执行 p1 的部署、验收与销毁。其他槽位可独立准备镜像，写入需所选槽位的执行器与受保护环境材料就绪。配置投递和读取核对所选槽位、运行编号、attempt、私有提交和归档摘要。槽位 namespace 不存在时返回
 `empty`；部署完成后返回占用分支名的 SHA-256 指纹、source SHA、提交与来源部署运行链接、Helm revision、
 创建时间和控制器的就绪副本数。维护者可用 `printf '%s' "$branch" | shasum -a 256` 核对分支。
 部署写入期间、最新 Helm 尝试未完成或槽位初始化中返回 `incomplete`，销毁中的 namespace 返回 `terminating`。
@@ -462,9 +462,9 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
     生产发版必需的缺陷修复与迁移后的删除除外。
   - 迁移后的代码能读取 Helm 历史中所有保留 revision 的部署仓库数据格式；某种旧格式不再被保留的 revision 使用后，
     删除对它的兼容。
-  - 只服务于已不存在状态的代码直接删除，不迁移：旧 release 首次迁移及 `release-migration.json`，`cutover` 与
-    `cutover-rollback`；v0.1.7 的 revision 移出 Helm 历史后，删除 v0.1.7 兼容分支与单 Agent 发布绑定。删除时一并移除本节
-    对应的规则，包括「部署输入」中的旧 release 首次迁移和「回执」中旧 release 迁移的无 tag 记录。
+  - 只服务于已不存在状态的代码直接删除，不迁移：旧 release 首次迁移及 `release-migration.json`；v0.1.7 的 revision
+    移出 Helm 历史后，删除 v0.1.7 兼容分支与单 Agent 发布绑定。删除时一并移除本节对应的规则，包括「部署输入」中的
+    旧 release 首次迁移和「回执」中旧 release 迁移的无 tag 记录。
   - 迁移完成后，目录检查同时列出两类环境适配代码以外的可执行文件，仍只写入回执。
 - **密钥基准**：部署计划与审批复检以 Helm 部署仓库 main 的 `.secrets/prod/` 预渲染。
   Apply 通过审批、镜像检查与 main 复核后，将变更同步到执行器 namespace 的专用 Secret。
@@ -472,8 +472,8 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   预检证据、已采纳的模板验证与实测容量结果独立保存。同步回执只列变化的相对路径和 SHA-256，
   删除项记录原内容摘要。
 - **命令**：只开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟和 `rollback`。
-  `destroy` 继续由部署负责人人工执行；`cutover` 与 `cutover-rollback` 在删除前同样只由部署负责人人工执行。其余运维命令（`publication-status`、
-  `publication-resume`、`reconcile-status`、`scanner`、`warm-nodes`、`cache-plan`、`test`）同样由部署负责人人工执行，
+  `destroy` 继续由部署负责人人工执行。其余运维命令（`publication-status`、`publication-resume`、
+  `reconcile-status`、`scanner`、`warm-nodes`、`cache-plan`、`test`）同样由部署负责人人工执行，
   迁入本仓库后也不加入执行器。
 - **审批模式**按开发和正式发版阶段配置。以下三种情况都经过 `production-approval`。开发阶段
   将 required reviewers 留空，正式发版前将部署负责人配置为 required reviewer。两个 Environment 都只允许 `main`。
@@ -536,13 +536,19 @@ Environment、准入、RBAC 和集群内专用合成材料。保护边界由受�
 执行器先确认源码属于本仓具名分支。独立测试镜像可使用包含触发时 main 的分支提交。正式部署使用已合入 main 的提交。独立的 GitHub 托管 runner 按冻结的 source SHA 构建十个
 `linux/amd64` 镜像。复用镜像须核对先前受信运行生成的镜像名、source SHA 和 manifest digest。
 已结束运行中，只要来源校验和该镜像的构建作业成功，即可使用匹配回执。其他镜像构建失败时仍可复用此镜像。
-没有匹配的构建回执时重新构建。构建步骤只读取公开源码，发布步骤用 GitHub 包权限写入 GHCR。
+没有匹配的构建回执时重新构建。同一 source SHA 和镜像的作业共用写队列，保留各槽位的候补构建。
+构建步骤只读取公开源码，发布步骤用 GitHub 包权限写入 GHCR。
 
 预览运行成功后，镜像同步 workflow 从 GitHub 核对该运行的仓库、工作流、触发方式及受保护 main
 历史中的执行器 SHA。来源回执须匹配该执行器 SHA 和构建运行的具名槽位。十个镜像回执须匹配该来源和各自的成功构建作业。
 部分重跑按各作业实际执行成功的 attempt 取件。对应回执缺失则同步失败。
-p1 父部署在来源回执标明槽位仓库，子构建继承父部署的选择。同步作业将这十个镜像写入现有 Registry
-前缀下的 `preview/p1/<镜像名>`，生成带槽位的 v2 回执。新部署在修改槽位前使用私有拉取身份逐一核对目标仓库的十个 manifest digest。
+来源回执标明所选槽位，子构建继承父部署的选择。同步作业将十个镜像写入 Registry
+前缀下的 `preview/<slot>/<镜像名>`，生成带槽位的 v2 回执。部署准入核对候选目标与发布回执的槽位一致。
+`Prepare preview images` 的受保护作业在来源核对后，从部署仓库所选槽位的 `lane.json` 读取发布镜像前缀。
+它生成绑定 run、attempt、槽位和 source SHA 的前缀指纹。同步 workflow 核对生产作业及制品摘要，再比对
+实际写目标。新作业缺少配置回执或目标不一致时，在 Registry 登录前停止。历史回补按来源运行固定的 workflow 和源码识别回执格式。
+旧无槽位回执使用原仓库，已有 p1 专仓回执使用 p1 专仓。写锁内补齐使用当次配置归档的前缀指纹。
+新部署在修改槽位前使用私有拉取身份逐一核对目标仓库的十个 manifest digest。
 已安装版本按当次发布回执恢复。生产、保留模板与 PostgreSQL 等共享基础镜像使用原仓库。
 预览构建的自动同步、按运行号补同步以及 p1 镜像回收共用 Registry 写入队列。槽位写手取得部署队列后按准入回执重新核对十个镜像，补齐排队期间被销毁回收的 manifest，再执行 Apply。
 

@@ -314,6 +314,7 @@ export interface UpdateAgentConfigurationCommandV4
 		"schemaVersion" | "defaultRelayKey"
 	> {
 	readonly schemaVersion: 4;
+	readonly expectedKeyVersion: number;
 }
 
 export interface AgentConfigurationRelayKeyAttachmentV1 {
@@ -405,6 +406,8 @@ export interface AgentConfigurationActorContextV1 {
 	readonly schemaVersion: 1;
 	readonly actorId: string;
 	readonly rawRequestDigest: string;
+	/** Server-resolved Owner identity before saved-model verification. */
+	readonly identityRevision?: string;
 }
 
 export type AgentConfigurationChangedFieldV1 =
@@ -449,6 +452,8 @@ export interface AgentConfigurationWritePlanV1 {
 	readonly expectedManagementRevision: number | null;
 	readonly expectedAuthorizationRevision: string;
 	readonly nextAuthorizationRevision: string;
+	/** Version of the existing default Key used to verify a saved-model update. */
+	readonly expectedDefaultRelayKeyVersion?: number;
 	readonly configuration: AgentConfigurationRecord;
 	/** Skill bindings are committed in the same configuration CAS transaction. */
 	readonly skillBindings?: SkillHubAgentBindingWriteV1;
