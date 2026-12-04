@@ -636,11 +636,11 @@ if [[ "$2" == preflight-manifest || "$2" == diff ]] && [[ -x "$(dirname "$0")/re
 fi
 if [[ "$2" == preflight-manifest && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
 if [[ "$2" == preflight-manifest ]]; then
-  if [[ -f "$AGENT_INFRA_CHART_DIR/Chart.yaml" ]]; then
-    helm template agent-infra "$AGENT_INFRA_CHART_DIR" -n agent-infra --set-json 'publicationAdminIngress=null' > "$3"
-    exit 0
-  fi
-  if [[ -f ${JSON.stringify(renderedHistory)} ]]; then cat ${JSON.stringify(renderedHistory)} > "$3"; else echo 'fixture worker manifest' > "$3"; fi
+  ${
+		formalHelm
+			? `helm template agent-infra "$AGENT_INFRA_CHART_DIR" -n "$AGENT_INFRA_HELM_HISTORY_NAMESPACE" --set-json 'publicationAdminIngress=null' > "$3"`
+			: `if [[ -f ${JSON.stringify(renderedHistory)} ]]; then cat ${JSON.stringify(renderedHistory)} > "$3"; else echo 'fixture worker manifest' > "$3"; fi`
+	}
   exit 0
 fi
 if [[ "$2" == deploy && -f ${JSON.stringify(renderedHistory)} && ! -f ${JSON.stringify(historyConfigMap)} ]]; then exit 13; fi
@@ -709,7 +709,7 @@ if [[ "$2" == deploy ]]; then
   test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7; cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(root, "current-archive"))}; cp "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(root, "applied-release.json"))}; fi
 if [[ "$2" == diff ]]; then
   if [[ -f ${JSON.stringify(renderedHistory)} ]]; then
-    helm template agent-infra "$AGENT_INFRA_CHART_DIR" -n agent-infra >/dev/null
+    helm template agent-infra "$AGENT_INFRA_CHART_DIR" -n "$AGENT_INFRA_HELM_HISTORY_NAMESPACE" >/dev/null
   fi
   echo "agent-infra, agent-infra-api, Deployment (apps) has changed:"
 fi
