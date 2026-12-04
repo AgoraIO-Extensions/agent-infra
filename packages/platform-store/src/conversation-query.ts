@@ -895,7 +895,12 @@ function cancellableStatements(signal: AbortSignal | undefined) {
 	let current: { cancel(): unknown } | undefined;
 	let previous: Promise<unknown> = Promise.resolve();
 	const cancel = () => {
-		current?.cancel();
+		const statement = current;
+		if (!statement) return;
+		// 惰性查询在微任务里交给 postgres-js，等它交付后再取消。
+		setImmediate(() => {
+			if (current === statement) statement.cancel();
+		});
 	};
 	signal.addEventListener("abort", cancel, { once: true });
 	const run: RunStatement = (statement) => {
@@ -903,7 +908,9 @@ function cancellableStatements(signal: AbortSignal | undefined) {
 			if (signal.aborted) return unavailable();
 			current = statement;
 			try {
-				return await statement;
+				const value = await statement;
+				if (signal.aborted) return unavailable();
+				return value;
 			} finally {
 				current = undefined;
 			}
@@ -1243,12 +1250,14 @@ export async function repeatableRead<T>(
 	if (signal?.aborted) return unavailable();
 	const statements = cancellableStatements(signal);
 	try {
-		return (await client.begin(async (transaction) => {
+		const result = await client.begin(async (transaction) => {
 			await statements.run(
 				transaction`set transaction isolation level repeatable read read only`,
 			);
 			return read(transaction, statements.run);
-		})) as T;
+		});
+		if (signal?.aborted) return unavailable();
+		return result as T;
 	} finally {
 		statements.dispose();
 	}
