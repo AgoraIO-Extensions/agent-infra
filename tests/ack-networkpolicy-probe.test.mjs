@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cp, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -891,21 +890,6 @@ process.stdout.write(raw);
 
 // The client runs inside a source Pod. Once the TCP handshake has completed the
 // connection was not blocked, so nothing after it may be recorded as blocked.
-async function withServer(onConnection, run) {
-	const sockets = new Set();
-	const server = createServer((socket) => {
-		sockets.add(socket);
-		socket.on("error", () => {});
-		onConnection(socket);
-	});
-	await new Promise((done) => server.listen(0, "127.0.0.1", done));
-	try {
-		return await run(server.address().port);
-	} finally {
-		for (const socket of sockets) socket.destroy();
-		await new Promise((done) => server.close(done));
-	}
-}
 // For reset fixtures, notify the server only after Node delivers the client's
 // connect event. An immediate server-side RST can win that event on Linux.
 const signalClientConnect = `{
@@ -957,7 +941,7 @@ server.listen(0,"127.0.0.1",()=>process.stdout.write(String(server.address().por
 					"-e",
 					source,
 					"127.0.0.1",
-					String(options?.port ?? port),
+					String(port),
 					"np-probe-ok:t",
 					String(options?.timeoutMs ?? 400),
 				],
@@ -983,14 +967,25 @@ test("the probe client never records a connection that completed the handshake a
 });
 
 test("the probe client records only pre-handshake failures as blocked", async () => {
-	// Nothing listens on the port: the handshake is refused.
-	const closed = await withServer(
-		() => {},
-		async (port) => port,
-	);
-	assert.equal(await clientAgainst("token", { port: closed }), "refused");
-	// A handshake that never completes times out.
 	const directory = await mkdtemp(join(tmpdir(), "np-client-stub-"));
+	const refusedPreload = join(directory, "connection-refused.cjs");
+	await writeFile(
+		refusedPreload,
+		`const net = require("node:net");
+net.connect = () => {
+	const socket = new net.Socket();
+	const error = Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+	// Deliver the error after the client has registered its socket listeners.
+	process.nextTick(() => socket.destroy(error));
+	return socket;
+};
+`,
+	);
+	assert.equal(
+		await clientAgainst("token", { preload: refusedPreload }),
+		"refused",
+	);
+	// A handshake that never completes times out.
 	const preload = join(directory, "never-connect.cjs");
 	await writeFile(
 		preload,
