@@ -12,6 +12,10 @@ import {
 	runtimeHostErrorDiagnostic,
 } from "@agent-infra/agent-runtime";
 import {
+	workspaceCheckpointHostControlPathV1,
+	workspaceCheckpointHostResponseLimitBytesV1,
+} from "@agent-infra/contracts/files";
+import {
 	type ExecutionGrantV1,
 	type ExecutorInstanceAdoptionReadV2,
 	ExecutorInstanceAdoptionReadV2Schema,
@@ -128,6 +132,11 @@ interface RuntimeHostAppOptions {
 	/** The transport token authenticates this deployment-provisioned Worker identity. */
 	readinessWorkerId?: string;
 	host: RuntimeHost;
+	checkpoint?: Awaited<
+		ReturnType<
+			typeof import("./workspace-checkpoint.js").openRuntimeWorkspaceCheckpoint
+		>
+	>;
 	/**
 	 * Receives one structured line per authorization denial (#1888): its fixed
 	 * reason, the route and the trace id, never a Grant, claim or body value.
@@ -300,6 +309,38 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 		await next();
 	});
 
+	const checkpoint = options.checkpoint;
+	if (checkpoint) {
+		app.post(workspaceCheckpointHostControlPathV1, async (context) => {
+			const body = context.req.raw.body;
+			if (!body) return context.body(null, 400);
+			let length = 0;
+			const chunks: Uint8Array[] = [];
+			for await (const chunk of body) {
+				length += chunk.byteLength;
+				if (length > workspaceCheckpointHostResponseLimitBytesV1)
+					return context.body(null, 413);
+				chunks.push(chunk);
+			}
+			const json = Buffer.concat(chunks).toString("utf8");
+			try {
+				return context.json(await checkpoint.handle(JSON.parse(json)));
+			} catch (error) {
+				if (error instanceof RuntimeHostError) throw error;
+				return context.body(null, 400);
+			}
+		});
+		app.use("/internal/runtime/*", async (context, next) => {
+			// Only the keyed Pi protocol can admit a checkpoint-backed Turn.
+			if (
+				/^\/internal\/runtime\/v(?:[1-3]\/(?:turns|instructions|native-capability|events\/[^/]+)|[12]\/status)$/.test(
+					context.req.path,
+				)
+			)
+				return context.body(null, 404);
+			await checkpoint.guard(next);
+		});
+	}
 	const sessionPodUid = options.registeredPodUid;
 	if (sessionPodUid) {
 		const sample = options.sessionVolumeStatfs ?? statfs;

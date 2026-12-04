@@ -73,6 +73,8 @@ export type ConversationRuntimeStateV2 = TaskRuntimeRecoveryStateV1 & {
 	/** Immutable Store pin; absent on historical, Key-free control recovery. */
 	readonly runtimeSubmitProtocol?: string;
 	readonly originalSubmitHostSessionRef?: string | null;
+	readonly requiredCheckpointSequence?: number;
+	readonly workspaceCheckpoint?: import("@agent-infra/contracts/files").WorkspaceCheckpointRoundBindingV1;
 };
 
 /** Bind Pi and OpenCode observations to the verified standard Runtime projection. */
@@ -300,7 +302,10 @@ function executionPodBinding(
 	state: ConversationRuntimeStateV2,
 	command: Command,
 ) {
-	if (state.registeredRuntime)
+	if (
+		state.registeredRuntime &&
+		!state.sandboxResource?.policy?.workspaceCheckpoint
+	)
 		return { registeredRuntime: state.registeredRuntime };
 	const dispatched =
 		state.runtimeSubmitProtocol !== undefined ||
@@ -1258,6 +1263,9 @@ export function createConversationRuntimeV2(
 				if (claim.nativeCapability.capabilityKind !== "skill")
 					unavailable("RUNTIME_REQUEST_INVALID");
 				const unsigned: RuntimeNativeCapabilityRequestV5 = {
+					...(state.workspaceCheckpoint && {
+						workspaceCheckpoint: state.workspaceCheckpoint,
+					}),
 					...base,
 					schemaVersion: 5,
 					...identity,
@@ -1304,6 +1312,9 @@ export function createConversationRuntimeV2(
 				return { ...response, schemaVersion: 1 as const };
 			}
 			const unsigned: RuntimeBusinessRequestV4 = {
+				...(state.workspaceCheckpoint && {
+					workspaceCheckpoint: state.workspaceCheckpoint,
+				}),
 				...base,
 				schemaVersion: 4,
 				...identity,
@@ -1340,6 +1351,12 @@ export function createConversationRuntimeV2(
 			unavailable("RUNTIME_REQUEST_INVALID");
 		const identity = keyedIdentity(prepared);
 		const submit = claim.operation !== "conversation.turn.supplement.v1";
+		if (
+			submit &&
+			state.requiredCheckpointSequence &&
+			!state.workspaceCheckpoint
+		)
+			unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 		if (submit && state.originalSubmitHostSessionRef === undefined)
 			unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 		if (!submit && (!state.hostSessionRef || !claim.messageId))
@@ -1350,6 +1367,9 @@ export function createConversationRuntimeV2(
 					schemaVersion: 4,
 					...identity,
 					hostSessionRef: state.originalSubmitHostSessionRef as string | null,
+					...(state.workspaceCheckpoint && {
+						workspaceCheckpoint: state.workspaceCheckpoint,
+					}),
 					input: runtimeInputV1(claim.input),
 					selection: {
 						schemaVersion: 1,
@@ -1542,14 +1562,20 @@ export function createConversationRuntimeV2(
 			assertCurrent,
 		).acknowledgeEvents({ ...v4, grant }, signal);
 	}
+	function originalStatusBody(prepared: Awaited<ReturnType<typeof prepare>>) {
+		return {
+			...prepared.base,
+			originalOperationDigest: prepared.state.originalOperationDigest,
+			...(prepared.state.requiredCheckpointSequence && {
+				requiredCheckpointSequence: prepared.state.requiredCheckpointSequence,
+			}),
+		};
+	}
 	async function latch(
 		prepared: Awaited<ReturnType<typeof prepare>>,
 		signal: AbortSignal,
 	) {
-		const body = {
-			...prepared.base,
-			originalOperationDigest: prepared.state.originalOperationDigest,
-		};
+		const body = originalStatusBody(prepared);
 		await prepared.client.recoverStatus(
 			{
 				...body,
@@ -1687,11 +1713,12 @@ export function createConversationRuntimeV2(
 				}
 			}
 		}
-		const body = {
-			...base,
-			originalOperationDigest: state.originalOperationDigest,
-		};
-		if (state.hostSessionRef === null && authority.purpose === "control") {
+		const body = originalStatusBody(prepared);
+		if (
+			state.hostSessionRef === null &&
+			authority.purpose === "control" &&
+			!state.requiredCheckpointSequence
+		) {
 			// Only the Host's durable V4 facts can establish the missing ref.
 			const binding = await client.readOriginalBinding(
 				{ ...body, grant: signRequest(body, authority, "session.status") },
@@ -1725,6 +1752,13 @@ export function createConversationRuntimeV2(
 			{ ...body, grant: signRequest(body, authority, "session.status") },
 			active,
 		);
+		if (response.outcome === "found" && !state.hostSessionRef)
+			return {
+				schemaVersion: 2 as const,
+				outcome: "binding_found" as const,
+				executionId: response.executionId,
+				hostSessionRef: response.hostSessionRef,
+			};
 		return {
 			...response,
 			schemaVersion: 2 as const,
@@ -1850,6 +1884,9 @@ export function createConversationRuntimeV2(
 					if (!state.hostSessionRef || authority.purpose !== "business")
 						unavailable("RUNTIME_REQUEST_INVALID");
 					const unsigned: RuntimeNativeCapabilityRequestV6 = {
+						...(state.workspaceCheckpoint && {
+							workspaceCheckpoint: state.workspaceCheckpoint,
+						}),
 						...base,
 						schemaVersion: 6,
 						principal: context.claim

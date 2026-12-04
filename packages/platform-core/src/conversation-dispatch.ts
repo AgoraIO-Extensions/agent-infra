@@ -1852,6 +1852,18 @@ export function createConversationDispatchUseCaseV1(
 							{},
 						);
 					}
+					if (status.outcome === "evidence_missing") {
+						if (!(await dispatchHeartbeat.stop()))
+							return { schemaVersion: 1, outcome: "stale" };
+						return retry(
+							dependencies.store,
+							claim,
+							retryDelayMs,
+							"RUNTIME_CHECKPOINT_EVIDENCE_MISSING",
+							"unknown",
+							{ executionStatus: "unknown", conversationStatus: "active" },
+						);
+					}
 					if (status.outcome === "not_found" && recoveringStop) {
 						if (!(await dispatchHeartbeat.stop()))
 							return { schemaVersion: 1, outcome: "stale" };

@@ -324,7 +324,7 @@ export function parseRuntimeStatusResponse(
 	const input = exactObject(
 		value,
 		["schemaVersion", "hostSessionRef", "executionId", "outcome"],
-		["status", "code", "operationOutcome"],
+		["status", "code", "operationOutcome", "restoredCheckpointSequence"],
 	);
 	if (
 		input.schemaVersion !== 2 ||
@@ -363,6 +363,24 @@ export function parseRuntimeStatusResponse(
 			code: "RUNTIME_SESSION_RECOVERY_FAILED",
 		};
 	if (input.code !== undefined) return unavailable();
+	if (
+		input.outcome === "evidence_missing" &&
+		typeof input.restoredCheckpointSequence === "number" &&
+		Number.isSafeInteger(input.restoredCheckpointSequence) &&
+		input.restoredCheckpointSequence >= 0 &&
+		input.status === undefined &&
+		input.operationOutcome === undefined
+	) {
+		return {
+			schemaVersion: 2,
+			hostSessionRef:
+				input.hostSessionRef === null ? null : text(input.hostSessionRef),
+			executionId: claim.executionId,
+			outcome: "evidence_missing",
+			restoredCheckpointSequence: input.restoredCheckpointSequence,
+		};
+	}
+	if (input.restoredCheckpointSequence !== undefined) return unavailable();
 	if (input.outcome === "not_found" && input.status === undefined) {
 		return {
 			schemaVersion: 2,

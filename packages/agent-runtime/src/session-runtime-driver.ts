@@ -3459,6 +3459,14 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		await handle.pump;
 		this.handles.delete(ref);
 	}
+	async quiesceWorkspaceCheckpoint() {
+		await Promise.all(this.pending);
+		for (const [ref, handle] of this.handles) {
+			await handle.pump;
+			await this.retire(ref);
+		}
+	}
+
 	close() {
 		this.closed = true;
 		for (const controller of this.diagnosticControllers.values())
