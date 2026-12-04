@@ -34,5 +34,6 @@ Pod 重建时重新验证并生成临时目录；emptyDir 只存得到验证的�
 `schemaVersion: 1`、`sourceContract: "connection-historical-revocation-v1"`、`algorithm: "Ed25519"`、
 获准的 `publisherId`、`sourceEnvironment`、`audience`、`approvalRevision` 与公开 JWK allowlist
 `keys: [{kid, jwk: {kty: "OKP", crv: "Ed25519", x}}]`。缺少任一批准或实际发布版本证据时保持来源关闭。
+完整配置示例和启用后的运维步骤见 [Platform 历史撤销回执运维](../../docs/development/connection-historical-revocation-runbook.md#部署配置及交付)。
 
 本次交付使用隔离合成文件验证装配。生产信任、真实来源发布和归档由合同规定的负责人另行验收。
