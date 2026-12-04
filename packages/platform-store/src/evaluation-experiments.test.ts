@@ -807,13 +807,20 @@ it("keeps a prepared model score on its accepted Agent key across rotation and c
 	await sql`update platform.conversation_executions e set status='completed' from platform.evaluation_sample_tasks s where s.execution_id=e.execution_id and s.experiment_id=${experiment.experimentId}`;
 
 	const outbox = createPostgresOutboxStore(database);
+	let activeRunner = true;
 	const scoring = new PostgresEvaluationScoringV1({
 		...database,
-		directory,
+		directory: {
+			resolveUser: async (id) => {
+				const user = await directory.resolveUser(id);
+				return id === "runner" && !activeRunner
+					? { ...user, accountStatus: "disabled" }
+					: user;
+			},
+		},
 		storage,
 		loadDataPolicy: async () => policy,
 		loadExperimentPolicy: async () => experimentPolicy,
-		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 	});
 	const keys = new PostgresRelayKeyVersionStoreV1(database);
 	const subject = {
@@ -884,6 +891,11 @@ it("keeps a prepared model score on its accepted Agent key across rotation and c
 		await expect(
 			scoring.readKey({ ...oldScore, leaseOwner: "stale-owner" }),
 		).rejects.toMatchObject({ code: "denied" });
+		activeRunner = false;
+		await expect(scoring.readKey(oldScore)).rejects.toMatchObject({
+			code: "denied",
+		});
+		activeRunner = true;
 		await sql`update platform.agent_principal_grants set revoked_at=clock_timestamp() where agent_id=${configuration.agentId} and principal_type='user' and principal_id='runner' and grant_type='use'`;
 		await expect(scoring.readKey(oldScore)).rejects.toMatchObject({
 			code: "denied",
@@ -1133,7 +1145,6 @@ it("executes rule/human/model scorers and independent review on one terminal bus
 		loadDataPolicy: async () => policy,
 		loadExperimentPolicy: async () => experimentPolicy,
 		storage,
-		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 	};
 	const plaintexts: Uint8Array[] = [];
 	const realDecryptor = createRelayKeyWorkerDecryptorV1({
@@ -2455,10 +2466,6 @@ it.each(["user", "application"] as const)(
 				loadDataPolicy: async () => policy,
 				loadExperimentPolicy: async () => experimentPolicy,
 				storage,
-				taskPolicy: {
-					maximumWaitingTasksPerAgent: 100,
-					waitingTimeoutMs: 30000,
-				},
 				model: async () => {
 					throw new Error("Rule never calls model");
 				},
@@ -2687,7 +2694,6 @@ it.each([
 			loadDataPolicy: async () => policy,
 			loadExperimentPolicy: async () => experimentPolicy,
 			storage,
-			taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 			model: async (_lease, _intent, input) => {
 				if (mode === "definite-not-sent" && preflightFailures++ === 0)
 					throw new EvaluationModelNotSentErrorV1();
@@ -2871,7 +2877,6 @@ it("serializes a human score with deletion before row locks and denies the losin
 		},
 		loadExperimentPolicy: async () => experimentPolicy,
 		storage,
-		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 	});
 	const outboxes = createPostgresOutboxStore(database);
 	try {
@@ -3029,7 +3034,6 @@ it.each(["cancelled", "failed", "unknown"] as const)(
 			loadDataPolicy: async () => policy,
 			loadExperimentPolicy: async () => experimentPolicy,
 			storage,
-			taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 			model: async () => {
 				throw new Error("Must not send model");
 			},
@@ -3098,7 +3102,6 @@ it("settles whole-experiment cancellation through metadata-only worker control",
 		loadDataPolicy: async () => policy,
 		loadExperimentPolicy: async () => experimentPolicy,
 		storage,
-		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 		batchSize: 100,
 		leaseMs: 30000,
 		retryDelayMs: 1000,
@@ -3231,7 +3234,6 @@ it("settles whole-experiment cancellation through metadata-only worker control",
 			loadDataPolicy: async () => policy,
 			loadExperimentPolicy: async () => experimentPolicy,
 			storage,
-			taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 		});
 		try {
 			const itemId = `evaluation-score:${pending.id}`;
@@ -3744,7 +3746,6 @@ it("settles human scores after their completed outbox when cancelling an experim
 		loadDataPolicy: async () => policy,
 		loadExperimentPolicy: async () => experimentPolicy,
 		storage,
-		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 		batchSize: 100,
 		leaseMs: 30000,
 		retryDelayMs: 1000,
@@ -4261,7 +4262,6 @@ it.each(["score", "grant"] as const)(
 			loadDataPolicy: async () => policy,
 			loadExperimentPolicy: async () => experimentPolicy,
 			storage,
-			taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 		});
 		const call = () =>
 			scoring.worklist(
@@ -4363,7 +4363,6 @@ it("bounds retained score conclusions by current policy from their actual creati
 		storage,
 		loadDataPolicy: async () => policy,
 		loadExperimentPolicy: async () => experimentPolicy,
-		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 	});
 	const outbox = createPostgresOutboxStore(database);
 	let currentPolicy = policy;

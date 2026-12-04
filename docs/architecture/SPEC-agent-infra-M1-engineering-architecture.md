@@ -5195,12 +5195,15 @@ I/O；已保存 result_ready 的评分 outbox 完成控制收口，但意图仍�
 
 启用实验时，私有 API 配置在 `apiInput.evaluation` 增加每次读取并严格解析的 `loadExperimentPolicy`。
 Worker 私有模块导出 `evaluationPolicy = { data: loadPolicy, experiment: loadExperimentPolicy }`，供
-现有 Conversation Worker 当前用途复核；`workloadInput.evaluationScoring` 使用同一 storage、
-`loadDataPolicy: loadPolicy`、`loadExperimentPolicy`、directory、已有部署 ModelCatalog adapter 与
-Worker decryptor，并显式配置 taskPolicy、batchSize、leaseMs 和 retryDelayMs。该配置经原
-`deployment-entry.ts`/Workload 装配进入同进程独立有界评分轮询（最多一个在途批次，不阻塞 Workload
-调谐；关闭时停止新 claim、取消模型传输并等待自身在途操作），不新增部署服务、凭证类型或默认值；启动应先调用
-两个 policy loader，非法输入启动失败，运行时读取失败拒绝新访问，DB 清理继续履行已固化义务。
+Conversation Worker 与评分 Store 复核当前用途。`workloadInput.evaluationScoring` 显式提供获准评分的
+ModelCatalog adapter（`catalog`）与 `batchSize`、`leaseMs`、`retryDelayMs`。生产入口从
+`workloadInput.evaluation.storage` 复用本节定义的 Eval 存储实例，由清理 Worker 持有 `closeStorage`。
+生产入口在启动时读取并校验两份政策，评分 Store 在运行时继续读取当前政策。评分与 Conversation Worker
+复用进程内的 Platform DB 配置、用户目录、Relay issuer 和 Key 解密器，Relay 服务目录由 Workload Worker
+提供。评分独立有界轮询，最多一个在途批次。关闭时停止新 claim、取消模型传输并等待在途批次结束，
+随后由 Workload Worker 释放 Relay 服务目录、由清理 Worker 释放 Eval 存储。运行时政策不可读时拒绝新访问，
+DB 清理继续履行已固化义务。进程在所有 Worker 排空后关闭评分共用的用户目录连接池。
+省略 `workloadInput.evaluationScoring` 时关闭评分轮询。
 
 #### 18.4.2 版本、对象与任务绑定
 

@@ -344,6 +344,7 @@ export async function startPlatformWorkerFromDeploymentV2(
 		readonly startOperations?: () => Promise<
 			{ stop(): Promise<void> } | undefined
 		>;
+		readonly closeDeployment?: () => Promise<void>;
 		readonly observabilityOptions?: Omit<ObservabilityOptions, "service">;
 	} = {},
 ) {
@@ -361,7 +362,10 @@ export async function startPlatformWorkerFromDeploymentV2(
 	try {
 		primary = (options.startPrimary ?? startPlatformWorker)();
 	} catch (error) {
-		await observability.close();
+		await Promise.allSettled([
+			Promise.resolve().then(options.closeDeployment),
+			observability.close(),
+		]);
 		throw error;
 	}
 	let workload: { stop(): Promise<void> } | undefined;
@@ -446,6 +450,8 @@ export async function startPlatformWorkerFromDeploymentV2(
 							() => wecom?.stop(),
 							() => workload?.stop(),
 							() => primary.stop(),
+							() => operationsStopped,
+							() => options.closeDeployment?.(),
 						]) {
 							let result: Promise<void>;
 							try {
@@ -477,7 +483,10 @@ export async function startPlatformWorkerFromDeploymentV2(
 			Promise.resolve().then(() => reserves?.stop()),
 			Promise.resolve().then(() => operations?.stop()),
 		]);
-		await observability.close();
+		await Promise.allSettled([
+			Promise.resolve().then(options.closeDeployment),
+			observability.close(),
+		]);
 		throw error;
 	}
 }
@@ -496,17 +505,24 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 		await createPlatformRuntimeModelDirectoryOptionsV1(termination.signal);
 	const savedKeyCandidatesGateway =
 		await createPlatformSavedKeyCandidatesOptionsV1(termination.signal);
-	const maintenanceModule = process.env.PLATFORM_WORKER_DEPLOYMENT_MODULE;
-	if (process.env.PLATFORM_MAINTENANCE_IMAGE && !maintenanceModule)
+	const deploymentModule = process.env.PLATFORM_WORKER_DEPLOYMENT_MODULE;
+	if (process.env.PLATFORM_MAINTENANCE_IMAGE && !deploymentModule)
 		throw new Error("Maintenance Worker deployment module required");
 	const maintenanceTerminal =
-		process.env.PLATFORM_MAINTENANCE_IMAGE && maintenanceModule
+		process.env.PLATFORM_MAINTENANCE_IMAGE && deploymentModule
 			? await (
-					await import(maintenanceModule)
+					await import(deploymentModule)
 				).createMaintenanceTerminalOptions()
 			: undefined;
 	let primary: ReturnType<typeof startPlatformWorker> | undefined;
 	const workerPromise = startPlatformWorkerFromDeploymentV2({
+		closeDeployment: async () => {
+			if (!deploymentModule) return;
+			const deployment = (await import(deploymentModule)) as {
+				closePlatformWorkerSharedDeploymentV1?: () => Promise<void>;
+			};
+			await deployment.closePlatformWorkerSharedDeploymentV1?.();
+		},
 		startPrimary: () => {
 			primary = startPlatformWorker({
 				maintenanceTerminal,

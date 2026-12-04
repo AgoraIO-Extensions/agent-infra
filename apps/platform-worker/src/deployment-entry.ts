@@ -8,8 +8,11 @@ import { RuntimeOAuthConfigurationV1Schema } from "@agent-infra/contracts/runtim
 import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
 import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
 import type { AgentDefaultRelayKeyEndpointPolicyV1 } from "@agent-infra/model-catalog";
+import { requireEvaluationObjectStorageV1 } from "@agent-infra/object-storage";
 import {
 	captureConnectionConsumerRegistrationPolicyV1,
+	parseEvaluationExperimentPolicyV1,
+	parseEvaluationPolicyV1,
 	parseSessionSandboxReserveConfigurationV1,
 	resolveWorkerEffectiveEgressV1,
 	type SessionSandboxReserveConfigurationV1,
@@ -119,6 +122,11 @@ type WorkerCredentials = {
 	}[];
 };
 
+type WorkloadInput = Parameters<
+	typeof createProductionWorkloadWorkerOptionsV1
+>[0];
+type WorkloadScoringOptions = NonNullable<WorkloadInput["evaluationScoring"]>;
+
 type DeploymentConfiguration = (
 	| WorkerCredentials
 	| {
@@ -145,9 +153,14 @@ type DeploymentConfiguration = (
 		experiment: () => Promise<unknown>;
 	};
 	readonly workloadInput: Omit<
-		Parameters<typeof createProductionWorkloadWorkerOptionsV1>[0],
-		"workerId" | "runtimeProbe" | "databaseUrl"
-	>;
+		WorkloadInput,
+		"workerId" | "runtimeProbe" | "databaseUrl" | "evaluationScoring"
+	> & {
+		readonly evaluationScoring?: Pick<
+			WorkloadScoringOptions,
+			"catalog" | "batchSize" | "leaseMs" | "retryDelayMs"
+		>;
+	};
 	readonly signing: ConversationRuntimeOptionsV2["signing"];
 	readonly directory: ConversationRuntimeOptionsV2["directory"];
 	readonly wecom: unknown;
@@ -612,16 +625,12 @@ const piSessionPlacement = agentWorkloadPlacementFromEnvironmentV1(
 	process.env.AGENT_INFRA_PI_SESSION_ECI_PLACEMENT,
 	Object.hasOwn(configuredWorkloadInput.policy, "piSessionPlacement"),
 );
+const {
+	evaluationScoring: configuredEvaluationScoring,
+	...configuredWorkload
+} = configuredWorkloadInput;
 const workloadInput = {
-	...configuredWorkloadInput,
-	...(configuredWorkloadInput.evaluationScoring
-		? {
-				evaluationScoring: {
-					...configuredWorkloadInput.evaluationScoring,
-					issueRelayAuthorization,
-				},
-			}
-		: {}),
+	...configuredWorkload,
 	certificateReconciliationWrites: certificateReconciliationWrites === "true",
 	retainedPvcIdentityWrites: retainedPvcIdentityWrites === "true",
 	policy: {
@@ -850,6 +859,58 @@ async function createPreparedOwning(
 			throw new Error();
 	} catch {
 		throw new Error("PLATFORM_DATABASE_URL must name a PostgreSQL database");
+	}
+	let relayKeyDecryptor: ConversationRuntimeOptionsV2["relayKeyDecryptor"];
+	if (
+		workloadInput.runtimeModelVersion === 4 ||
+		configuredEvaluationScoring !== undefined
+	) {
+		if (!relayKeyDecryptionKeys)
+			throw new Error("WORKER_EXECUTION_KEY_CONFIGURATION_INVALID");
+		try {
+			const { createRelayKeyWorkerDecryptorV1 } = await import(
+				"@agent-infra/secret-store/worker"
+			);
+			relayKeyDecryptor = createRelayKeyWorkerDecryptorV1({
+				keys: relayKeyDecryptionKeys,
+			});
+		} catch {
+			throw new Error("WORKER_EXECUTION_KEY_CONFIGURATION_INVALID");
+		}
+	}
+	let scoring: Omit<WorkloadScoringOptions, "directory"> | undefined;
+	if (configuredEvaluationScoring !== undefined) {
+		try {
+			const storage = workloadInput.evaluation?.storage;
+			if (
+				!storage ||
+				!relayKeyDecryptor ||
+				typeof configuredEvaluationScoring?.catalog?.resolve !== "function" ||
+				typeof evaluationPolicy?.data !== "function" ||
+				typeof evaluationPolicy.experiment !== "function"
+			)
+				throw new Error();
+			requireEvaluationObjectStorageV1(storage);
+			const loadDataPolicy = () => evaluationPolicy.data();
+			const loadExperimentPolicy = () => evaluationPolicy.experiment();
+			parseEvaluationPolicyV1(await loadDataPolicy());
+			parseEvaluationExperimentPolicyV1(await loadExperimentPolicy());
+			const { catalog, batchSize, leaseMs, retryDelayMs } =
+				configuredEvaluationScoring;
+			scoring = {
+				storage,
+				loadDataPolicy,
+				loadExperimentPolicy,
+				catalog,
+				batchSize,
+				leaseMs,
+				retryDelayMs,
+				decryptor: relayKeyDecryptor,
+				issueRelayAuthorization,
+			};
+		} catch {
+			throw new Error("WORKER_EVALUATION_SCORING_CONFIGURATION_INVALID");
+		}
 	}
 	const legacySelectionRequired =
 		!automaticRegistrationPolicy &&
@@ -1178,21 +1239,6 @@ async function createPreparedOwning(
 		...(automaticRegistrationPolicy ? { connectionUnconfiguredCurrent } : {}),
 		...(automaticRegistrationPolicy ? { connectionManualCurrent } : {}),
 	};
-	let relayKeyDecryptor: ConversationRuntimeOptionsV2["relayKeyDecryptor"];
-	if (workloadInput.runtimeModelVersion === 4) {
-		if (!relayKeyDecryptionKeys)
-			throw new Error("WORKER_EXECUTION_KEY_CONFIGURATION_INVALID");
-		try {
-			const { createRelayKeyWorkerDecryptorV1 } = await import(
-				"@agent-infra/secret-store/worker"
-			);
-			relayKeyDecryptor = createRelayKeyWorkerDecryptorV1({
-				keys: relayKeyDecryptionKeys,
-			});
-		} catch {
-			throw new Error("WORKER_EXECUTION_KEY_CONFIGURATION_INVALID");
-		}
-	}
 	const savedPersonalKeyConfirmation =
 		relayKeyDecryptor && confirmPersonalRelayKeyUsage
 			? createSavedPersonalKeyConfirmationV1({
@@ -1224,6 +1270,13 @@ async function createPreparedOwning(
 		};
 	}
 	const directory = employeeAuthority?.directory ?? configuredDirectory;
+	if (scoring && typeof directory?.resolveUser !== "function")
+		throw new Error("WORKER_EVALUATION_SCORING_CONFIGURATION_INVALID");
+	let directoryClosing: Promise<void> | undefined;
+	const closeSharedDirectory =
+		scoring && employeeAuthority
+			? () => (directoryClosing ??= employeeAuthority.close())
+			: undefined;
 	const wecomDeployment = createWecomDeploymentCoordinatorV1({
 		databaseUrl: workload.databaseUrl,
 		configuration: wecom,
@@ -1398,8 +1451,13 @@ async function createPreparedOwning(
 	);
 	return {
 		confirmSavedPersonalRelayKey: savedPersonalKeyConfirmation?.confirm,
+		closeSharedDirectory,
 		// Database lease ownership is per process; Runtime service identity is deployment-bound.
-		workload: { ...workload, workerId: instanceId },
+		workload: {
+			...workload,
+			workerId: instanceId,
+			...(scoring ? { evaluationScoring: { ...scoring, directory } } : {}),
+		},
 		reservePreparation: {
 			executorIdentityIssuer: signing.privateKey,
 			executorDrainStartupTimeoutMs,
@@ -1424,7 +1482,7 @@ async function createPreparedOwning(
 				: {}),
 			closeDeployment: async () => {
 				await savedPersonalKeyConfirmation?.close();
-				await employeeAuthority?.close();
+				if (!closeSharedDirectory) await employeeAuthority?.close();
 				await connectionDelivery?.close();
 				await installationStore?.close();
 				await manualWorker?.close();
@@ -1583,6 +1641,12 @@ async function createConversationPrepared(signal: AbortSignal) {
 function prepare(signal: AbortSignal) {
 	prepared ??= createPrepared(signal);
 	return prepared;
+}
+
+/** Shared authority remains available until the process has drained every Worker. */
+export async function closePlatformWorkerSharedDeploymentV1() {
+	const deployment = await prepared?.catch(() => undefined);
+	await deployment?.closeSharedDirectory?.();
 }
 
 /** Production reserve loop uses the same admitted workload inputs and keyless projection contract. */

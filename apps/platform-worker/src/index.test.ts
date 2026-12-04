@@ -581,9 +581,10 @@ describe("Platform Worker production V2 lifecycle", () => {
 		await worker.stop();
 		expect(worker.conversationStatus()).toBe("stopped");
 	});
-	it("starts and stops workload and trusted conversation workers with the primary process", async () => {
+	it("drains workload and conversation before closing shared deployment resources", async () => {
 		const lines: string[] = [];
 		const stopOrder: string[] = [];
+		const workloadCanStop = Promise.withResolvers<void>();
 		let conversationStatus: PlatformConversationWorkerLifecycleStatusV1 =
 			"not_started";
 		const primary = {
@@ -593,6 +594,7 @@ describe("Platform Worker production V2 lifecycle", () => {
 		};
 		const workload = {
 			stop: vi.fn(async () => {
+				await workloadCanStop.promise;
 				stopOrder.push("workload");
 			}),
 		};
@@ -611,6 +613,9 @@ describe("Platform Worker production V2 lifecycle", () => {
 			startPrimary: () => primary,
 			startWorkload: async () => workload,
 			startConversation: async () => conversation,
+			closeDeployment: async () => {
+				stopOrder.push("shared-deployment");
+			},
 			observabilityOptions: {
 				output: new Writable({
 					write(chunk, _encoding, done) {
@@ -627,12 +632,20 @@ describe("Platform Worker production V2 lifecycle", () => {
 		const stopping = worker.stop();
 		expect(worker.conversationStatus()).toBe("stopping");
 		expect(worker.stop()).toBe(stopping);
+		await vi.waitFor(() => expect(workload.stop).toHaveBeenCalledOnce());
+		expect(stopOrder).toEqual(["conversation"]);
+		workloadCanStop.resolve();
 		await stopping;
 		expect(worker.conversationStatus()).toBe("stopped");
 		expect(primary.stop).toHaveBeenCalledOnce();
 		expect(workload.stop).toHaveBeenCalledOnce();
 		expect(conversation.stop).toHaveBeenCalledOnce();
-		expect(stopOrder).toEqual(["conversation", "workload", "primary"]);
+		expect(stopOrder).toEqual([
+			"conversation",
+			"workload",
+			"primary",
+			"shared-deployment",
+		]);
 		expect(worker.observabilityStatus().state).toBe("closed");
 	});
 	it("records unavailable workload startup without replacing the assembly error", async () => {
@@ -738,9 +751,14 @@ describe("Platform Worker production V2 lifecycle", () => {
 		await worker.stop();
 	});
 	it("drains workload before conversation starts when required WeCom assembly fails", async () => {
+		const lifecycle: string[] = [];
 		const stops = {
 			primary: vi.fn(),
-			workload: vi.fn(async () => {}),
+			workload: vi.fn(async () => {
+				await Promise.resolve();
+				lifecycle.push("workload");
+				throw new Error("workload stop failure");
+			}),
 			conversation: vi.fn(async () => {}),
 		};
 		const startConversation = vi.fn(async () => ({
@@ -755,12 +773,16 @@ describe("Platform Worker production V2 lifecycle", () => {
 				startWecom: async () => {
 					throw new Error("missing trusted WeCom deployment");
 				},
+				closeDeployment: async () => {
+					lifecycle.push("shared-deployment");
+				},
 			}),
 		).rejects.toThrow("missing trusted WeCom deployment");
 		expect(stops.primary).toHaveBeenCalledOnce();
 		expect(stops.workload).toHaveBeenCalledOnce();
 		expect(startConversation).not.toHaveBeenCalled();
 		expect(stops.conversation).not.toHaveBeenCalled();
+		expect(lifecycle).toEqual(["workload", "shared-deployment"]);
 	});
 	it("drains already-started loops when conversation assembly fails", async () => {
 		const primary = { stop: vi.fn(async () => {}) };
