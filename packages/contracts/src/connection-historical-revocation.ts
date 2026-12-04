@@ -33,38 +33,6 @@ export const ConnectionHistoricalRevocationSelectorV1Schema = z.strictObject({
 	sourceEnvironment: source.sourceEnvironment,
 	audience: source.audience,
 });
-export const ConnectionHistoricalRevocationPayloadV1Schema = z.strictObject({
-	schemaVersion: z.literal(1),
-	sourceContract: z.literal("connection-historical-revocation-v1"),
-	...source,
-	sourceReference: ConnectionHistoricalRevocationReferenceV1Schema,
-	observedAt: z
-		.string()
-		.regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
-		.refine((value) => {
-			const time = Date.parse(value);
-			return (
-				!value.startsWith("0000") &&
-				Number.isFinite(time) &&
-				new Date(time).toISOString() === value
-			);
-		}),
-	...original,
-	consumerId: identifier,
-	clientId: identifier,
-	instanceId: identifier,
-	registrationState: z.literal("revoked"),
-	clientState: z.literal("revoked"),
-	instanceState: z.literal("revoked"),
-	uniqueRegistrationBinding: z.literal(true),
-});
-export const ConnectionHistoricalRevocationReceiptV1Schema =
-	ConnectionHistoricalRevocationPayloadV1Schema.extend({
-		kid: identifier,
-		approvalRevision: identifier,
-		keyThumbprint: sha256,
-		jwsDigest: sha256,
-	});
 export const ConnectionHistoricalRevocationDistrustV1Schema =
 	z.discriminatedUnion("kind", [
 		z.strictObject({

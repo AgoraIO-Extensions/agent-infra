@@ -1,12 +1,10 @@
-import type {
-	ConnectionHistoricalRevocationDistrustV1,
-	ConnectionHistoricalRevocationScopeV1,
-	ConnectionHistoricalRevocationSelectorV1Schema,
-} from "@agent-infra/contracts";
 import type { ApplicationMaterialGrantActorV1 } from "./application-material-grant.js";
 import {
 	type ConnectionHistoricalRevocationDeploymentV1,
+	type ConnectionHistoricalRevocationDistrustV1,
+	type ConnectionHistoricalRevocationOriginalV1,
 	type ConnectionHistoricalRevocationReceiptV1,
+	type ConnectionHistoricalRevocationScopeV1,
 	isConnectionHistoricalRevocationReferenceV1,
 	resolveConnectionHistoricalRevocationReceiptV1,
 } from "./connection-historical-revocation-source.js";
@@ -67,9 +65,8 @@ type OperatorAudit = {
 	readonly beforeCommit: () => Promise<void>;
 };
 
-type RevocationSelector = ReturnType<
-	typeof ConnectionHistoricalRevocationSelectorV1Schema.parse
->;
+type RevocationSelector = ConnectionHistoricalRevocationOriginalV1 &
+	Pick<ConnectionHistoricalRevocationScopeV1, "sourceEnvironment" | "audience">;
 type StoreRecordInput = {
 	readonly pinId: string;
 	readonly expectedRuleRevision: number;

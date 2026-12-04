@@ -4,7 +4,6 @@ import { isAbsolute, normalize } from "node:path";
 import { promisify } from "node:util";
 import {
 	ConnectionHistoricalRevocationIdentifierV1Schema,
-	ConnectionHistoricalRevocationPayloadV1Schema,
 	ConnectionHistoricalRevocationReferenceV1Schema,
 	ConnectionHistoricalRevocationScopeV1Schema,
 } from "@agent-infra/contracts";
@@ -139,7 +138,7 @@ function canonicalBytes(encoded: string): Buffer {
 	return bytes;
 }
 
-function strictJson(bytes: Uint8Array): unknown {
+function strictJson(bytes: Uint8Array): Record<string, unknown> {
 	// Preserve a BOM so the JSON parser rejects it.
 	const text = new TextDecoder("utf-8", {
 		fatal: true,
@@ -205,28 +204,28 @@ export function createConnectionHistoricalRevocationV1(
 				const verified = await compactVerify(compact, key, {
 					algorithms: ["Ed25519"],
 				});
-				const facts = ConnectionHistoricalRevocationPayloadV1Schema.parse(
-					strictJson(verified.payload),
-				);
-				if (
-					facts.publisherId !== publisherId ||
-					facts.sourceEnvironment !== sourceEnvironment ||
-					facts.audience !== audience
-				)
+
+				const facts = strictJson(verified.payload);
+				const provenance = {
+					kid,
+					approvalRevision,
+					keyThumbprint: createHash("sha256")
+						.update(canonicalBytes(jwk.x))
+						.digest("hex"),
+					jwsDigest: createHash("sha256").update(stdout).digest("hex"),
+				};
+				if (Object.keys(provenance).some((name) => Object.hasOwn(facts, name)))
 					return null;
-				return parseConnectionHistoricalRevocationReceiptV1(
-					{
-						...facts,
-						kid,
-						approvalRevision,
-						keyThumbprint: createHash("sha256")
-							.update(canonicalBytes(jwk.x))
-							.digest("hex"),
-						jwsDigest: createHash("sha256").update(stdout).digest("hex"),
-					},
+				const receipt = parseConnectionHistoricalRevocationReceiptV1(
+					{ ...facts, ...provenance },
 					sourceReference,
 					target,
 				);
+				return receipt?.publisherId === publisherId &&
+					receipt.sourceEnvironment === sourceEnvironment &&
+					receipt.audience === audience
+					? receipt
+					: null;
 			} catch {
 				return null;
 			}
