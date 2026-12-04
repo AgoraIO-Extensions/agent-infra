@@ -280,7 +280,22 @@ esac
 			}),
 		run: () =>
 			applyPreviewHelm(
-				{ slot, work, env, namespaceUid: uid, kube, helm, log },
+				{
+					slot,
+					work,
+					env,
+					namespaceUid: uid,
+					kube,
+					helm,
+					log,
+					assertMaterialsCurrent:
+						failure === "material version changed"
+							? () => {
+									if (phase.includes("verify measured revision"))
+										throw Error(failure);
+								}
+							: undefined,
+				},
 				io,
 			),
 	};
@@ -345,3 +360,11 @@ for (const failedGate of [
 		assert.deepEqual(f.status(), { slot: "p2", state: "incomplete" });
 	});
 }
+
+test("a rotating protected material source cannot publish the new verified revision", async (t) => {
+	const f = fixture(t, "p2", "material version changed");
+	await assert.rejects(f.run(), /material version changed/);
+	assert.ok(f.phase.includes("upgrade workload"));
+	assert.ok(f.phase.includes("verify measured revision"));
+	assert.deepEqual(f.status(), { slot: "p2", state: "incomplete" });
+});

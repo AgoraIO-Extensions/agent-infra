@@ -249,8 +249,8 @@ AC 等待对应 run。
   新增、改名或删除使用这些事件的 workflow 时，同步更新该策略，并用 hosted 运行验证。
 - Actions 固定完整 commit SHA，Docker Action 固定 image digest；凭证只传给必要步骤。
 - Secret 不写入日志、Summary、评论或 Artifact；产品和生产凭证不进入开发自动化。例外只有
-  [§10.3](#103-生产部署执行器) 的集群内部署执行器和 [§10.4](#104-标准镜像同步) 的镜像同步推送凭据，
-  边界以这两节为准。
+  [§10.3](#103-生产部署执行器) 的集群内部署执行器、[§10.4](#104-标准镜像同步) 的镜像同步推送凭据，
+  以及[§10.5](#105-agents-anywhere-hci-供应方发布) 的供应方受保护执行器，边界以各节为准。
 - 修改 workflow、凭证或 required-check 来源后，必须在默认分支生效后验证真实 GitHub 行为。
   本地 fixture 与实现 PR 的静态检查不能替代 hosted 验证。
 
@@ -298,6 +298,10 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 `preview` 身份读取本次运行的配置包，用 main 上同一公有执行器完成 bootstrap、模板预检、部署和回读。
 配置包绑定运行编号和 attempt。部署失败或已记录销毁目标后失败，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。若首次尝试在保存 `preview-destroy-target` 之前失败，重新发起一次显式销毁以确认当前目标。
 运行摘要记录 source SHA、Helm revision 和日志分片数，完整命令输出保存在槽位专用的集群日志 Secret。
+新槽位的[非 Git 部署材料](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md)由获准的预览输入装配身份
+投递到具名控制 Secret。部署 writer 在核实本次归档后读取原值，只投影该槽位批准的文件和版本。
+镜像 Prepare 和输入 publisher 不读取该源。企微消息和 Connection 关闭时，
+部署按所选配置实际启用的功能取材，仍校验 OIDC、身份映射、权威目录和基础安装凭据。
 私有安装材料显式固定 namespace UID 时，部署只接受该 UID 对应的现场 namespace。槽位已销毁时，配置所有者须先更新或移除固定值。省略 UID 的槽位沿用正常的重建和证书恢复流程。
 同一分支再次部署会原地升级并保留数据。其他分支占用所选槽位时默认拒绝。首装未留下 Helm revision 时，读取 namespace 创建时登记的分支指纹。旧安装仅登记创建运行时，从该运行的受保护 Prepare 回执恢复指纹，原运行重试也可用固定的派发输入确认分支。无法确认归属时，部署在写入前停止。首装在初始化期间中断时，同分支或显式替换可在原 UID 上补齐部署身份读取 Helm 历史所需的 RoleBinding。显式替换经核实无历史且状态 Secret 缺失时，先补建该 UID 的首装状态记录，再按既有销毁流程处理。维护者在 `deploy` 勾选 `replace` 后，执行器核对保留的 Helm 历史，将本次运行绑定到旧 namespace UID，按原销毁流程保存证书和清空旧数据，再重新 bootstrap。私有材料固定 UID 时须先更新配置。重复运行只能续做已绑定的销毁；首次尝试未绑定或槽位已经换人时，须重新核对占用并发起新的部署。
 

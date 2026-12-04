@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
 import { bootstrapPreviewInstallation, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
+import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
 import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, restorePreviewMaterial } from "./preview-installation.ts";
@@ -219,12 +220,13 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				const helm = (args: string[], input?: string) => execFileSync("helm", ["--kubeconfig", config!, ...args], {
 					input, env, encoding: "utf8", timeout: 55 * 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 				});
+				const assertMaterialsCurrent = await projectPreviewDeployMaterials(slot, original, kube);
 				Object.assign(env, networkPolicyEnvironment(laneRoot, inputs.slot));
 				validatePreviewRoleBindings(slot, kube);
 				const { verifyPreviewSlotMaterial, verifyPreviewMaterialProjection } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-material.ts")).href);
 				const { verifyPreviewPullImages } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-registry-pull.ts")).href);
-				await verifyPreviewSlotMaterial(slot);
-				await verifyPreviewMaterialProjection(slot, env.AGENT_INFRA_CHART_DIR, work, helm);
+				const messagingEnabled = await verifyPreviewMaterialProjection(slot, env.AGENT_INFRA_CHART_DIR, work, helm);
+				await verifyPreviewSlotMaterial(slot, messagingEnabled);
 				appendFileSync(fd, "check release images\n");
 				await verifyPreviewPullImages(slot, target);
 				const filters = ["--filter", "@agent-infra/platform-core...", "--filter", "@agent-infra/agent-runtime...",
@@ -235,14 +237,16 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
+				assertMaterialsCurrent?.();
 				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace,
-					previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), destroy,
+					previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), uid => { assertMaterialsCurrent?.(); destroy(uid); },
 					(runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot));
 				const prepared = restorePreviewMaterial(slot, expectedUid);
 				appendFileSync(fd, "bootstrap\n");
+				assertMaterialsCurrent?.();
 				const uid = bootstrapPreviewInstallation(slot, work, env, kube);
 				persistPreviewMaterial(slot, prepared);
-				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, kube, helm, log: fd });
+				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, kube, helm, log: fd, assertMaterialsCurrent });
 				const after = previewStatus("status", env);
 				assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
 					after.branchSha256 === branchHash(inputs.branch) && after.revision === rollout.revision && after.sourceRun ===

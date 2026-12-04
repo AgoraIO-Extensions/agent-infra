@@ -26,6 +26,7 @@ type Input = {
 	kube: Client;
 	helm: Client;
 	log: number;
+	assertMaterialsCurrent?: () => void;
 };
 
 const services = {
@@ -34,7 +35,7 @@ const services = {
 	verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyRenderedPreviewRegistry,
 };
 
-export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, helm, log }: Input, io = services) {
+export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, helm, log, assertMaterialsCurrent }: Input, io = services) {
 	const {
 		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 		previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
@@ -61,6 +62,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 	};
 	const report = (message: string) => writeFileSync(log, message + "\n");
 	const namespaceArgs = ["-n", namespace];
+	assertMaterialsCurrent?.();
 	checkState();
 	verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, chart, work, env, kube);
 	const live = JSON.parse(kube(["get", "ingress", ...namespaceArgs, "-o", "json"]));
@@ -82,6 +84,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 	await gate(staged);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
 	bootstrapPreviewRegistryPull(pullSecret, staged.documents, kube);
+	assertMaterialsCurrent?.();
 	const archive = await measurePreviewTemplatePreflight({
 		slot, release: target, chart: staged, work, env: mutationEnv, kube, log,
 	});
@@ -104,6 +107,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 	writeFileSync(inventory, objects.objects.join("\n") + "\n", { flag: "wx", mode: 0o600 });
 	const certificate = join(slot.laneRoot, "environments", selected, "certificate.json");
 	const firstInstall = !installed;
+	assertMaterialsCurrent?.();
 	let version = updateSlot("changing", namespace, release, mutationEnv);
 	assert(typeof version === "string" && version, invalid);
 	let verifiedRevision: number | undefined;
@@ -119,11 +123,13 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 		version = fenced;
 		const targetArgs = ["upgrade", "--install", release, chart, ...namespaceArgs, ...final.valuesArgs,
 			"--atomic", "--wait", "--history-max", "10"];
+		assertMaterialsCurrent?.();
 		if (firstInstall) {
 			report("install PostgreSQL");
 			helm([...targetArgs, "--set", "bootstrap.databaseOnly=true", "--timeout", "10m"]);
 			checkState();
 		}
+		assertMaterialsCurrent?.();
 		report("apply Helm");
 		helm([...targetArgs, "--set-file", "deploymentPreflightResults=" + archive, "--timeout", "45m"]);
 		helm(["test", release, ...namespaceArgs, "--timeout", "5m"]);
@@ -144,6 +150,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 		await verifyPreviewWorkers(slot, target, namespaceUid, manifest, kube);
 		verifyPreviewPreflight(slot, revision, archive);
 		checkState();
+		assertMaterialsCurrent?.();
 		verifiedRevision = revision;
 		return { revision, sourceSha: target.source.sha as string };
 	} finally {

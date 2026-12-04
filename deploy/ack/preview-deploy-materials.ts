@@ -1,0 +1,284 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
+import { readPreviewInput } from "./preview-render-values.ts";
+import { privateBytes } from "./private-input.ts";
+import { hostedWriter } from "./preview-slot-writer.ts";
+import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
+
+const invalid = "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE";
+const control = "agent-infra-preview-control";
+const marker = "agent-infra.agora.io/preview-deploy-material-source";
+const previewPrincipal = "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview";
+const rbacGroup = "rbac.authorization.k8s.io";
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+const commit = /^[a-f0-9]{40}$/u;
+const maxBundle = 768 * 1024;
+const maxFile = 128 * 1024;
+const fileName = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u;
+const direct = new Set([
+	"material/relay-key", "material/encryption-public.json", "material/runtime-grant-public.pem",
+	"material/object-storage-credentials.json", "material/file-signing.pem", "material/file-signing-public.pem",
+	"material/skill-signer.pem", "material/skill-signer-public.pem",
+]);
+type Kube = (args: string[], input?: string) => string;
+const databaseInitialization = "material/postgres-initialization.sql";
+type Format = "text" | "json" | "pem" | "role-passwords";
+type Descriptor = { schemaVersion: 1; slot: PreviewSlot; namespace: string; installationId: string; namespaceUid?: string; version: string; files: Record<string, Format> };
+
+function object(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function bytes(value: unknown) {
+	assert(typeof value === "string" && value.length > 0 && value.length <= Math.ceil(maxBundle / 3) * 4, invalid);
+	const decoded = Buffer.from(value, "base64");
+	assert(decoded.toString("base64") === value, invalid);
+	return decoded;
+}
+
+function json(content: Buffer | string) {
+	return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(typeof content === "string" ? Buffer.from(content) : content));
+}
+
+async function profile(slot: PreviewInstallationSlot, provisioning = false) {
+	const id = previewSlot(slot.id);
+	const root = realpathSync(slot.laneRoot);
+	const lane = loadPreviewLane(slot);
+	const environment = join(root, "environments", id);
+	const materials = join(root, ".secrets", id);
+	const file = "deploy-materials.json";
+	if (!lstatSync(join(environment, file), { throwIfNoEntry: false })) {
+		assert(id === "p1" && !provisioning, invalid);
+		return;
+	}
+	const read = async (base: string, path: string) => {
+		if (!provisioning) return readPreviewInput(base, path);
+		const name = join(base, path);
+		assert(realpathSync(name) === name && lstatSync(name).isFile(), invalid);
+		return readFileSync(name);
+	};
+	const spec: Descriptor = json(await read(environment, file));
+	const identity = json(await read(materials, "material/installation.json"));
+	assert(object(spec) && Object.keys(spec).every(key => ["schemaVersion", "slot", "namespace", "installationId", "namespaceUid", "version", "files"].includes(key)) &&
+		spec.schemaVersion === 1 && spec.slot === id && spec.namespace === lane.namespace && typeof spec.installationId === "string" && uuid.test(spec.installationId) &&
+		identity.schemaVersion === 1 && identity.environment === id && identity.namespace === lane.namespace && identity.installationId === spec.installationId &&
+		spec.namespaceUid === identity.namespaceUid && (spec.namespaceUid === undefined || typeof spec.namespaceUid === "string" && uuid.test(spec.namespaceUid)) &&
+		typeof spec.version === "string" && uuid.test(spec.version) && object(spec.files) && Object.keys(spec.files).length > 0 && Object.keys(spec.files).length <= 64, invalid);
+	const allowedRole = new Set(["config/api/wecom-userid-app.json", "config/worker/wecom-userid-app.json"]);
+	const fileConfig = "config/api/file-deployment.json";
+	if (lstatSync(join(materials, fileConfig), { throwIfNoEntry: false })) {
+		const cfg = json(await read(materials, fileConfig));
+		const candidates = [cfg.storage?.credentialsFile, cfg.signing?.privateKeyFile,
+			...(cfg.signing?.publicKeys ?? []).map((entry: any) => entry.publicKeyFile),
+			...(cfg.runtime?.publicKeys ?? []).map((entry: any) => entry.publicKeyFile),
+			...(cfg.services ?? []).map((entry: any) => entry.tokenFile)];
+		for (const candidate of candidates) {
+			if (typeof candidate !== "string" || !candidate.startsWith("/app/deployment/")) continue;
+			const name = candidate.slice("/app/deployment/".length);
+			if (fileName.test(name) && !/\.(?:[cm]?js|tsx?|sh|py)$/iu.test(name) &&
+				!["file-deployment.json", "oidc.json", "deployment-identities.json", "directory-identity-bindings.json"].includes(name) &&
+				!name.startsWith("template-validation-")) allowedRole.add("config/api/" + name);
+		}
+	}
+	const manifest = json(await read(materials, "secrets.json"));
+	assert(object(manifest.items), invalid);
+	const referenced = new Set(Object.values(manifest.items).flatMap(item => object(item) && object(item.keys) ? Object.values(item.keys) : []));
+	for (const [path, format] of Object.entries(spec.files)) {
+		const base = path.startsWith("material/") ? path.slice(9) : "";
+		const validMaterial = fileName.test(base) && base !== "installation.json" && !/\.(?:[cm]?js|tsx?|sh|py)$/iu.test(base) &&
+			(!base.endsWith(".sql") || base === "postgres-initialization.sql") && (referenced.has(path) || direct.has(path));
+		const expected = path === databaseInitialization ? "role-passwords" : path.endsWith(".json") ? "json" : /\.(?:pem|crt|key)$/u.test(path) ? "pem" : "text";
+		assert((validMaterial || allowedRole.has(path)) && format === expected && !lstatSync(join(materials, path), { throwIfNoEntry: false }), invalid);
+	}
+	const initialization = Object.hasOwn(spec.files, databaseInitialization)
+		? (await read(environment, "postgres-initialization.sql")).toString("utf8")
+		: undefined;
+	return { spec, materials, initialization, clusterUid: lane.cluster.kubeSystemUid as string, name: id + "-deploy-material-source" };
+}
+
+type Profile = NonNullable<Awaited<ReturnType<typeof profile>>>;
+
+function binding(spec: Descriptor, privateCommit: string) {
+	const { schemaVersion, slot, namespace, installationId, namespaceUid, version } = spec;
+	return { schemaVersion, slot, namespace, installationId, ...(namespaceUid ? { namespaceUid } : {}), version, privateCommit };
+}
+
+function verifyCluster(target: Profile, kube: Kube) {
+	assert(kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === target.clusterUid, invalid);
+	if (target.spec.namespaceUid) assert(kube(["get", "namespace", target.spec.namespace, "-o", "jsonpath={.metadata.uid}"]) === target.spec.namespaceUid, invalid);
+}
+
+function source(target: Profile, kube: Kube, optional = false) {
+	const raw = kube(["get", "secret", target.name, "-n", control, ...(optional ? ["--ignore-not-found"] : []), "-o", "json"]);
+	if (!raw && optional) return;
+	const secret = JSON.parse(raw);
+	const meta = secret.metadata;
+	assert(secret.apiVersion === "v1" && secret.kind === "Secret" && secret.type === "Opaque" && secret.immutable !== true &&
+		meta?.name === target.name && meta.namespace === control && meta.annotations?.[marker] === target.spec.slot &&
+		typeof meta.uid === "string" && meta.uid && typeof meta.resourceVersion === "string" && meta.resourceVersion && !meta.deletionTimestamp &&
+		object(secret.data) && Object.keys(secret.data).sort().join(",") === "binding.json,material.json", invalid);
+	return secret;
+}
+
+function postgresInitialization(input: string, template: string | undefined) {
+	assert(template && Buffer.byteLength(template) <= maxFile, invalid);
+	const roles = json(input);
+	const token = /'@@PASSWORD_([A-Z][A-Z0-9_]{0,31})@@'/gu;
+	const names = new Set([...template.matchAll(token)].map(match => match[1]!));
+	assert(object(roles) && names.size > 0 && names.size <= 16 && Object.keys(roles).length === names.size, invalid);
+	const rendered = template.replaceAll(token, (_, name: string) => {
+		const password = roles[name];
+		assert(Object.hasOwn(roles, name) && typeof password === "string" && /^[A-Za-z0-9_+/.~=-]{16,256}$/u.test(password), invalid);
+		return "'" + password + "'";
+	});
+	assert(!rendered.includes("@@PASSWORD_") && Buffer.byteLength(rendered) <= maxFile, invalid);
+	return Buffer.from(rendered);
+}
+
+function validateFiles({ spec, initialization }: Profile, contents: unknown) {
+	assert(object(contents) && Object.keys(contents).length === Object.keys(spec.files).length, invalid);
+	const result = Object.entries(spec.files).map(([path, format]) => {
+		assert(Object.hasOwn(contents, path), invalid);
+		const value = bytes(contents[path]);
+		assert(value.length > 0 && value.length <= maxFile, invalid);
+		const text = new TextDecoder("utf-8", { fatal: true }).decode(value);
+		assert(text.trim() && !text.includes("\0"), invalid);
+		if (format === "json") assert(object(json(text)), invalid);
+		if (format === "role-passwords") return [path, postgresInitialization(text, initialization)] as const;
+		if (format === "pem") assert(/^-----BEGIN [A-Z0-9 ]+-----\r?\n/u.test(text) && /\r?\n-----END [A-Z0-9 ]+-----\s*$/u.test(text), invalid);
+		return [path, value] as const;
+	});
+	assert(Buffer.byteLength(JSON.stringify(contents)) <= maxBundle, invalid);
+	return result;
+}
+
+export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlot, env: NodeJS.ProcessEnv, kube: Kube) {
+	try {
+		const writer = hostedWriter(env);
+		const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
+		const privateCommit = env.PREVIEW_PRIVATE_SHA;
+		assert(inputs?.command === "deploy" && previewSlot(inputs.slot) === previewSlot(slot.id) && privateCommit && commit.test(privateCommit), invalid);
+		const target = await profile(slot);
+		if (!target) return;
+		verifyCluster(target, kube);
+		const secret = source(target, kube);
+		assert(isDeepStrictEqual(json(bytes(secret.data["binding.json"])), binding(target.spec, privateCommit)), invalid);
+		const staged = validateFiles(target, json(bytes(secret.data["material.json"])));
+		const assertCurrent = () => {
+			try {
+				assert(env.PREVIEW_PRIVATE_SHA === privateCommit && isDeepStrictEqual(hostedWriter(env), writer), invalid);
+				const live = source(target, kube);
+				assert(live.metadata.uid === secret.metadata.uid && live.metadata.resourceVersion === secret.metadata.resourceVersion, invalid);
+			} catch { throw new Error(invalid); }
+		};
+		assertCurrent();
+		for (const [path, value] of staged) {
+			const file = join(target.materials, path);
+			mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+			assert(realpathSync(dirname(file)) === dirname(file), invalid);
+			writeFileSync(file, value, { flag: "wx", mode: 0o600 });
+		}
+		return assertCurrent;
+	} catch { throw new Error(invalid); }
+}
+
+function readerPermission(target: Profile, kube: Kube) {
+	const name = target.name + "-reader";
+	const metadata = { name, namespace: control, annotations: { [marker]: target.spec.slot } };
+	const apiVersion = rbacGroup + "/v1";
+	const resources = [
+		{ apiVersion, kind: "Role", metadata, rules: [{ apiGroups: [""], resources: ["secrets"], resourceNames: [target.name], verbs: ["get"] }] },
+		{ apiVersion, kind: "RoleBinding", metadata, roleRef: { apiGroup: rbacGroup, kind: "Role", name },
+			subjects: [{ apiGroup: rbacGroup, kind: "User", name: previewPrincipal }] },
+	];
+	const exists = (expected: typeof resources[number]) => {
+		const raw = kube(["get", expected.kind.toLowerCase(), name, "-n", control, "--ignore-not-found", "-o", "json"]);
+		if (!raw) return false;
+		const live = JSON.parse(raw);
+		const { metadata: meta, ...rest } = live;
+		assert(meta?.name === name && meta.namespace === control && !meta.deletionTimestamp && meta.annotations?.[marker] === target.spec.slot &&
+			isDeepStrictEqual({ ...rest, metadata }, expected), invalid);
+		return true;
+	};
+	for (const expected of resources) exists(expected);
+	return () => {
+		for (const expected of resources) {
+			if (!exists(expected)) kube(["create", "-f", "-", "-o", "name"], JSON.stringify(expected));
+			assert(exists(expected), invalid);
+		}
+	};
+}
+
+export async function provisionPreviewDeployMaterials(slot: PreviewInstallationSlot, privateCommit: string, input: unknown, kube: Kube) {
+	try {
+		assert(commit.test(privateCommit), invalid);
+		const target = await profile(slot, true);
+		assert(target, invalid);
+		verifyCluster(target, kube);
+		validateFiles(target, input);
+		const expected = binding(target.spec, privateCommit);
+		const grantReader = readerPermission(target, kube);
+		const before = source(target, kube, true);
+		if (before) {
+			const old = json(bytes(before.data["binding.json"]));
+			assert(old?.slot === target.spec.slot && old.namespace === target.spec.namespace && uuid.test(old.version), invalid);
+			if (old.version === target.spec.version) {
+				assert(isDeepStrictEqual(old, expected) && isDeepStrictEqual(json(bytes(before.data["material.json"])), input), invalid);
+				grantReader();
+				return;
+			}
+		}
+		const encoded = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64");
+		const object = { apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {
+			name: target.name, namespace: control, annotations: { [marker]: target.spec.slot },
+			...(before ? { uid: before.metadata.uid, resourceVersion: before.metadata.resourceVersion } : {}),
+		}, data: { "binding.json": encoded(expected), "material.json": encoded(input) } };
+		kube([before ? "replace" : "create", "-f", "-", "-o", "name"], JSON.stringify(object));
+		const saved = source(target, kube);
+		assert((!before || saved.metadata.uid === before.metadata.uid) &&
+			isDeepStrictEqual(json(bytes(saved.data["binding.json"])), expected) && isDeepStrictEqual(json(bytes(saved.data["material.json"])), input), invalid);
+		grantReader();
+	} catch { throw new Error(invalid); }
+}
+
+function assertPrivateCheckout(slot: PreviewSlot, laneRoot: string, privateCommit: string) {
+	assert(commit.test(privateCommit), invalid);
+	const git = (...args: string[]) => execFileSync("git", ["-C", laneRoot, ...args], {
+		encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+	}).trim();
+	const root = git("rev-parse", "--show-toplevel");
+	assert(join(root, "agent-infra") === realpathSync(laneRoot) && git("rev-parse", "HEAD") === privateCommit &&
+		["ssh://git@git.agoralab.co/ai/helm.git", "git@git.agoralab.co:ai/helm.git"].includes(git("remote", "get-url", "origin")) &&
+		!git("status", "--porcelain", "--untracked-files=all", "--", join(laneRoot, "environments", slot), join(laneRoot, ".secrets", slot)), invalid);
+	git("cat-file", "-e", `${privateCommit}:agent-infra/environments/${slot}/deploy-materials.json`);
+}
+
+if (import.meta.main) {
+	try {
+		const [operation, id, laneRoot, privateCommit, inboxFile] = process.argv.slice(2);
+		const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG;
+		assert(process.argv.length === 7 && operation === "provision" && id && laneRoot && isAbsolute(laneRoot) && privateCommit && kubeconfig && isAbsolute(kubeconfig) && inboxFile && isAbsolute(inboxFile), invalid);
+		const slot = previewSlot(id);
+		assertPrivateCheckout(slot, laneRoot, privateCommit);
+		const inbox = realpathSync(join(homedir(), ".local/state/agent-infra/private/inbox"));
+		const directory = lstatSync(inbox);
+		assert(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0, invalid);
+		const file = lstatSync(inboxFile);
+		const path = relative(inbox, inboxFile);
+		assert(path && !path.startsWith(".." + sep) && !isAbsolute(path) && dirname(inboxFile) === inbox && realpathSync(inboxFile) === inboxFile &&
+			file.isFile() && file.nlink === 1 && file.uid === process.getuid?.() && (file.mode & 0o077) === 0 && file.size <= maxBundle, invalid);
+		const kube = (args: string[], input?: string) => execFileSync("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=20s", ...args], {
+			input, encoding: "utf8", timeout: 25_000, maxBuffer: 2 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
+		}).trim();
+		await provisionPreviewDeployMaterials({ id: slot, laneRoot, kubeconfig }, privateCommit, json(await privateBytes(inboxFile)), kube);
+		console.log("PREVIEW_DEPLOY_MATERIAL_PROVISIONED");
+	} catch {
+		console.error(invalid);
+		process.exitCode = 1;
+	}
+}
