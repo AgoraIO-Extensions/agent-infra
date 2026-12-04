@@ -1627,12 +1627,20 @@ const args = process.argv.slice(2);
 		"private corrupt prior image",
 	);
 	const parentFile = join(dir, "preview-parent-source.json");
+	let siteCheck = "51/2/none";
 	const run = (...args) =>
 		spawnSync(
 			process.execPath,
 			[...process.execArgv, "deploy/ack/preview-release.ts", ...args],
-			{ env: f.env, encoding: "utf8" },
+			{ env: { ...f.env, PREVIEW_SITE_PRECHECK: siteCheck }, encoding: "utf8" },
 		);
+	for (const args of [["prepare", parentFile], [f.output]]) {
+		const stale = run(...args);
+		assert.equal(stale.status, 1);
+		assert.equal(stale.stderr.trim(), "PREVIEW_BROWSER_SITE_INVALID");
+		assert.equal(existsSync(join(dir, "dispatch")), false);
+	}
+	siteCheck = "51/1/none";
 	const missing = run(f.output);
 	assert.equal(missing.status, 1);
 	assert.equal(missing.stderr.trim(), "PREVIEW_PARENT_SOURCE_MISSING");

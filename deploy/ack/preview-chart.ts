@@ -16,6 +16,7 @@ type Render = {
 	options?: Parameters<typeof renderPreviewValues>[3];
 	provenance?: { previewSlot: object };
 	browserSite?: BrowserSiteProjection;
+	browserSiteRevision?: number;
 	helm: (args: string[]) => string;
 	kube: (args: string[]) => string;
 };
@@ -40,7 +41,7 @@ export function previewChartDocuments(manifest: string, namespace: string) {
 	return resources;
 }
 
-export async function renderPreviewChart({ slot, release, chart, work, options, provenance, browserSite, helm, kube }: Render) {
+export async function renderPreviewChart({ slot, release, chart, work, options, provenance, browserSite, browserSiteRevision, helm, kube }: Render) {
 	const selected = previewSlot(slot.id);
 	const root = realpathSync(slot.laneRoot);
 	const environment = join(root, "environments", selected);
@@ -75,6 +76,10 @@ export async function renderPreviewChart({ slot, release, chart, work, options, 
 	const valuesArgs = filesInOrder.flatMap(file => ["-f", file]);
 	if (options?.pending) valuesArgs.push("--set-json", 'automaticTemplatePublication={"enabled":false}', "--set-json", "publicationAdminIngress=null");
 	const args = ["-n", namespace, "--kube-version", kubeVersion, ...valuesArgs];
+	if (browserSiteRevision !== undefined) {
+		assert(browserSite && Number.isSafeInteger(browserSiteRevision) && browserSiteRevision > 0, invalid);
+		args.push("--set", "browserAcceptanceSite.binding.revision=" + browserSiteRevision);
+	}
 	helm(["lint", chart, "--strict", ...args]);
 	const manifest = helm(["template", name, chart, ...args]);
 	const documents = previewChartDocuments(manifest, namespace);

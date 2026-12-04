@@ -6,8 +6,8 @@
 {{- fail "Browser acceptance site requires its bound preview namespace, distinct origin and API image" }}
 {{- end }}
 {{- if not $root.Values.bootstrap.databaseOnly }}
-{{- $config := dict "binding" (merge (dict "revision" $root.Release.Revision) .binding) "expiresAt" .expiresAt "runs" .runs }}
-{{- $projection := printf "%s-%s" $name (toJson $config | sha256sum | trunc 20) }}
+{{- $config := dict "binding" (merge (dict "revision" (default $root.Release.Revision .binding.revision)) .binding) "expiresAt" .expiresAt "runs" .runs }}
+{{- $projection := $name }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { parse } from "yaml";
 import { browserSiteAdmissionName } from "../deploy/ack/preview-browser-acceptance-site.ts";
 import { networkPolicyEnvironment } from "../deploy/ack/preview-deploy.ts";
 import {
@@ -958,19 +959,51 @@ test("published fixture inputs require approved host registration and reject a f
 			},
 		},
 	};
+	const workflow = parse(
+		readFileSync(".github/workflows/deploy-preview.yml", "utf8"),
+	);
+	assert.deepEqual(workflow.jobs.prepare.needs, "precheck_browser_site");
+	const required = workflow.jobs.precheck_browser_site;
+	assert.deepEqual(required.permissions, { "id-token": "write" });
+	const step = required.steps.at(-1);
+	assert.equal(
+		step.run,
+		"exec node deploy/ack/preview-deployment-inputs.ts precheck",
+	);
+	const output = join(f.dir, "precheck-output");
+	const precheck = () =>
+		spawnSync(process.execPath, [cli, "precheck"], {
+			env: { ...f.env, GITHUB_OUTPUT: output },
+			encoding: "utf8",
+		});
 	const saved = readFileSync(f.secretFile);
 	writeFileSync(f.browserControl, JSON.stringify(live));
+	assert.equal(precheck().status, 1);
+	assert.equal(existsSync(output), false);
 	assert.throws(() => publishInputs(f.env));
 	writeFileSync(
 		f.browserControl,
 		JSON.stringify({ ...live, registration: registered }),
 	);
 	request("feature/other");
+	assert.equal(precheck().status, 1);
+	assert.equal(existsSync(output), false);
 	assert.throws(() => publishInputs(f.env), /PREVIEW_BROWSER_SITE_INVALID/);
 	assert.deepEqual(readFileSync(f.secretFile), saved);
 	assert.ok(!readFileSync(f.kubeRequests, "utf8").includes("p2-deploy-input"));
 	request(branch);
-	assert.equal(publishInputs(f.env).commit, source);
+	const checked = precheck();
+	assert.equal(checked.status, 0, checked.stderr);
+	assert.equal(readFileSync(output, "utf8"), `site_precheck=42/2/${source}\n`);
+	assert.ok(!readFileSync(f.kubeRequests, "utf8").includes("p2-deploy-input"));
+	assert.throws(
+		() => publishInputs({ ...f.env, PREVIEW_SITE_PRECHECK: `42/1/${source}` }),
+		/PREVIEW_BROWSER_SITE_INVALID/,
+	);
+	assert.equal(
+		publishInputs({ ...f.env, PREVIEW_SITE_PRECHECK: `42/2/${source}` }).commit,
+		source,
+	);
 	assert.ok(readFileSync(f.kubeRequests, "utf8").includes("p2-deploy-input"));
 });
 

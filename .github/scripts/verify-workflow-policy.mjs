@@ -213,6 +213,8 @@ function validatePreviewDeployment(errors, preview, writer) {
   const canWrite = "!cancelled() && " + guarded + " && " + enabled + " && ";
   const oidcEnv = {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE};
   const oidcOnly = {"id-token": "write"};
+  const sitePrecheckEnv = {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, PREVIEW_SITE_PRECHECK: "${{ needs.precheck_browser_site.outputs.site_precheck }}"};
+  const deployGuard = guarded + " && " + enabled + " && inputs.command == 'deploy'";
   const kubectlSetup = [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"}];
   const statusStep = {name: "Read preview slot status or check access", env: {...oidcEnv, PREVIEW_SLOT: "${{ inputs.slot || 'p1' }}", PREVIEW_QUERY: "${{ inputs.check_access && 'access' || 'status' }}"}, run: 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"'};
   const inputs = {
@@ -231,11 +233,11 @@ function validatePreviewDeployment(errors, preview, writer) {
       group: "${{ github.ref == 'refs/heads/main' && inputs.command != 'status' && format('deploy-preview-{0}', inputs.slot || 'p1') || format('status-preview-{0}', github.run_id) }}",
       queue: "max", "cancel-in-progress": false,
     }}) ||
-    Object.keys(jobs ?? {}).sort().join() !== "candidate,invalid_slot,prepare,status,write" ||
+    Object.keys(jobs ?? {}).sort().join() !== "candidate,invalid_slot,precheck_browser_site,prepare,status,write" ||
     !isDeepStrictEqual(jobs?.write, {
       needs: ["prepare", "candidate"], if: canWrite + preparedCommand,
-      uses: "./.github/workflows/preview-writer.yml", with: {release: "${{ needs.prepare.outputs.release }}"}, secrets: "inherit", permissions: {...DEPLOY_JOB_PERMISSIONS, packages: "read"},
-    }) || !isDeepStrictEqual(writer?.on, {workflow_call: {inputs: {release: {type: "string", required: true}}}}) ||
+      uses: "./.github/workflows/preview-writer.yml", with: {release: "${{ needs.prepare.outputs.release }}", site_precheck: "${{ needs.prepare.outputs.site_precheck }}"}, secrets: "inherit", permissions: {...DEPLOY_JOB_PERMISSIONS, packages: "read"},
+    }) || !isDeepStrictEqual(writer?.on, {workflow_call: {inputs: {release: {type: "string", required: true}, site_precheck: {type: "string", required: true}}}}) ||
     !isDeepStrictEqual(writer?.permissions, {}) || Object.keys(writer?.jobs ?? {}).sort().join() !== "apply,cleanup_images,ensure_images,publish_inputs")
     errors.push("Preview status needs an independent read queue and writes to the same slot must share one queue");
   if (!isDeepStrictEqual(jobs?.invalid_slot, {
@@ -246,16 +248,21 @@ function validatePreviewDeployment(errors, preview, writer) {
     if: guarded + " && inputs.command == 'status'", "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 10,
     permissions: oidcOnly, steps: [...kubectlSetup, statusStep],
   })) errors.push("Preview status must use the fixed read-only entry from trusted protected main");
+  if (!isDeepStrictEqual(jobs?.precheck_browser_site, {
+    if: deployGuard, "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 10,
+    permissions: oidcOnly, outputs: {site_precheck: "${{ steps.site.outputs.site_precheck }}"},
+    steps: [...kubectlSetup, {name: "Check the selected browser site before preparing images", id: "site", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts precheck"}],
+  })) errors.push("Preview browser site must be checked read-only from trusted main before preview image writes");
   if (!isDeepStrictEqual(jobs?.prepare, {
-    if: guarded + " && " + enabled + " && inputs.command == 'deploy'", "runs-on": "ubuntu-24.04", "timeout-minutes": 110,
-    permissions: {contents: "read", actions: "write"}, outputs: {release: "${{ steps.images.outputs.release }}"},
+    needs: "precheck_browser_site", if: deployGuard, "runs-on": "ubuntu-24.04", "timeout-minutes": 110,
+    permissions: {contents: "read", actions: "write"}, outputs: {release: "${{ steps.images.outputs.release }}", site_precheck: "${{ needs.precheck_browser_site.outputs.site_precheck }}"},
     steps: [
       {uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", with: {ref: "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": false}},
       {uses: "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", with: {"node-version": 24, "package-manager-cache": false}},
-      {name: "Freeze parent source", env: {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN}, run: 'node deploy/ack/preview-release.ts prepare "$RUNNER_TEMP/preview-parent-source.json"'},
+      {name: "Freeze parent source", env: sitePrecheckEnv, run: 'node deploy/ack/preview-release.ts prepare "$RUNNER_TEMP/preview-parent-source.json"'},
       {name: "Upload parent source receipt", uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
         with: {name: "preview-parent-source-${{ github.run_attempt }}", path: "${{ runner.temp }}/preview-parent-source.json", "if-no-files-found": "error"}},
-      {name: "Resolve preview images", id: "images", env: {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN}, run: [
+      {name: "Resolve preview images", id: "images", env: sitePrecheckEnv, run: [
         "set -euo pipefail", 'node deploy/ack/preview-release.ts "$RUNNER_TEMP/preview-release.json"',
         `node -e 'const fs=require("node:fs");fs.appendFileSync(process.env.GITHUB_OUTPUT,"release="+fs.readFileSync(process.argv[1],"base64")+"\\n")' "$RUNNER_TEMP/preview-release.json"`, "",
       ].join("\n")},
@@ -266,7 +273,7 @@ function validatePreviewDeployment(errors, preview, writer) {
   if (!isDeepStrictEqual(writer?.jobs?.publish_inputs, {
     if: guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main'" + " && " + "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), github.event.inputs.slot || 'p1')", "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
     permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}", registry_binding: "${{ steps.publish.outputs.registry_binding }}"},
-    steps: [...kubectlSetup, {name: "Publish selected preview inputs", id: "publish", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts"}],
+    steps: [...kubectlSetup, {name: "Publish selected preview inputs", id: "publish", env: {...oidcEnv, PREVIEW_SITE_PRECHECK: "${{ inputs.site_precheck }}"}, run: "exec node deploy/ack/preview-deployment-inputs.ts"}],
   })) errors.push("Preview input publication requires the dedicated publisher identity and a verified deploy or confirmed destroy");
   const writerGuard = guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main'" + " && " + "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), github.event.inputs.slot || 'p1')";
   const registryJob = {"runs-on": "agent-infra-mirror", environment: "internal-registry-mirror", concurrency: {group: "registry-preview-p1", queue: "max", "cancel-in-progress": false}};
@@ -309,7 +316,8 @@ function validateDeployProduction(errors, workflows) {
       const previewWorkflow = name === "deploy-preview.yml";
       const writer = name === "preview-writer.yml";
       const registryTarget = name === "prepare-preview-images.yml" && jobName === "registry_target";
-      const previewJob = (previewWorkflow && jobName === "status") || (writer && ["publish_inputs", "apply"].includes(jobName)) || registryTarget;
+      const sitePrecheck = previewWorkflow && jobName === "precheck_browser_site";
+      const previewJob = (previewWorkflow && jobName === "status") || (writer && ["publish_inputs", "apply"].includes(jobName)) || registryTarget || sitePrecheck;
 
       const maintenanceJob = (name === "maintain-ack-4405.yml" && jobName === "maintain") ||
         (name === directoryTlsWorkflow && jobName === "renew");
@@ -321,7 +329,7 @@ function validateDeployProduction(errors, workflows) {
         errors.push(`${name}/${jobName}: only isolated maintenance may use the 4405 Environment`);
       if (environment === "preview" && !((previewWorkflow && jobName === "status") || (writer && jobName === "apply")))
         errors.push(`${name}/${jobName}: only preview status and apply may use the preview Environment`);
-      if (environment === "preview-inputs" && !(writer && jobName === "publish_inputs") && !registryTarget)
+      if (environment === "preview-inputs" && !(writer && jobName === "publish_inputs") && !registryTarget && !sitePrecheck)
         errors.push(`${name}/${jobName}: only protected preview inputs and Registry target jobs may use the preview-inputs Environment`);
       if (typeof environment === "string" && environment.includes("${{"))
         errors.push(`${name}/${jobName}: protected deployment Environments require static names`);

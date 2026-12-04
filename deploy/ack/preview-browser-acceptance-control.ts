@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { browserSiteAdmissionName, browserSiteControlNamespace, browserSiteName, parsePreviewBrowserSite, type PreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
+import { browserSiteAdmissionName, browserSiteControlNamespace, browserSiteName, browserSiteWriter, parsePreviewBrowserSite, retireBrowserSite, type PreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { approvedPreviewConfig } from "./preview-deploy-materials.ts";
 import { previewNamespace, previewSlot } from "./preview-slot.ts";
 import { privateBytes } from "./private-input.ts";
@@ -21,6 +21,8 @@ const quoted = JSON.stringify;
 
 function policy(site: SiteIdentity, pin: string | undefined, receipt: string) {
 	const { slot, namespace, host, registration } = site;
+	// Kubernetes declares NamespaceMetadata.UID in CEL but supplies the JSON key uid at evaluation.
+	const pinnedNamespace = pin ? " && dyn(namespaceObject.metadata).uid == " + quoted(pin) : "";
 	const cidrs = [...new Set([...registration.sandboxCidrs, ...registration.operatorCidrs])].join(",");
 	const name = "agent-infra-preview-" + slot + "-browser-acceptance";
 	const requiredAnnotations = {
@@ -30,8 +32,6 @@ function policy(site: SiteIdentity, pin: string | undefined, receipt: string) {
 		"nginx.ingress.kubernetes.io/proxy-body-size": "32k",
 		"nginx.ingress.kubernetes.io/proxy-read-timeout": "15",
 		"nginx.ingress.kubernetes.io/proxy-next-upstream": "off",
-		"meta.helm.sh/release-name": "agent-infra",
-		"meta.helm.sh/release-namespace": namespace,
 	};
 	const names = Object.entries(requiredAnnotations).map(([key, value]) =>
 		`${quoted(key)} in object.metadata.annotations && object.metadata.annotations[${quoted(key)}] == ${quoted(value)}`);
@@ -78,7 +78,12 @@ function policy(site: SiteIdentity, pin: string | undefined, receipt: string) {
 				{ message: "PREVIEW_BROWSER_SITE_WRITER", expression:
 					`request.userInfo.username == ${quoted(repo + "preview")} && params != null && params.immutable == true &&
 					params.data["registration.json"] == ${quoted(receipt)} &&
-					namespaceObject.metadata.labels["agent-infra.agora.io/environment"] == ${quoted(slot)}${pin ? " && namespaceObject.metadata.uid == " + quoted(pin) : ""}` },
+					object.metadata.labels["app.kubernetes.io/managed-by"] == "${browserSiteWriter}" &&
+					has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) == 1 &&
+					object.metadata.ownerReferences[0].apiVersion == "v1" && object.metadata.ownerReferences[0].kind == "Namespace" &&
+					object.metadata.ownerReferences[0].name == ${quoted(namespace)} &&
+					object.metadata.ownerReferences[0].uid == dyn(namespaceObject.metadata).uid &&
+					namespaceObject.metadata.labels["agent-infra.agora.io/environment"] == ${quoted(slot)}${pinnedNamespace}` },
 				validation,
 			],
 		},
@@ -249,26 +254,11 @@ export function configurePreviewBrowserSite(site: SiteIdentity & { namespaceUid?
 		assert(managed(desired.record, kube), invalid);
 		return;
 	}
-	const workload = [];
-	if (target && withinUid) {
-		for (const [kind, name] of [["ingress", browserSiteName], ["certificate", browserSiteName], ["rolebinding", reader]] as const) {
-			const object = get(kind, name, kube, namespace);
-			if (!object) continue;
-			const meta = object.metadata;
-			assert(meta.annotations?.["meta.helm.sh/release-name"] === "agent-infra" &&
-				meta.annotations?.["meta.helm.sh/release-namespace"] === namespace &&
-				(kind !== "ingress" || isDeepStrictEqual(object.spec?.rules?.map((rule: any) => rule.host), [site.host])) &&
-				(kind !== "certificate" || isDeepStrictEqual(object.spec?.dnsNames, [site.host])) &&
-				(kind !== "rolebinding" || isDeepStrictEqual(object.subjects, [asUser(site.registration.operatorUser)])), invalid);
-			workload.push({ object, kind, name });
-		}
-	}
 	if (saved) deleteExact(saved, kube);
 	assert(!managed(desired.record, kube), invalid);
-	for (const { object, kind, name } of workload) {
-		deleteExact(object, kube);
-		assert(!get(kind, name, kube, namespace), invalid);
-	}
+	if (target && withinUid) retireBrowserSite(namespace, target.metadata.uid, kube, () => {
+		assert(get("namespace", namespace, kube)?.metadata.uid === target.metadata.uid, invalid);
+	});
 	update();
 	for (const object of [...desired.controls].reverse()) {
 		const existing = managed(object, kube);

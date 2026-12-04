@@ -371,6 +371,37 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 	return packedInputs(files, slot, acceptance);
 }
 
+function checkedBrowserSiteConfig(data: ReturnType<typeof previewData>, slot: PreviewSlot, inputs: Record<string, unknown>, kube: (args: string[]) => string) {
+	const directory = `environments/${slot}/`;
+	const fixture = data.read(directory + "browser-acceptance-site.json");
+	if (!fixture) return "none";
+	const lane = data.read(directory + "lane.json");
+	const certificate = data.read(directory + "certificate.json");
+	check(lane && certificate && typeof inputs.branch === "string" && inputs.branch &&
+		[undefined, false, true, "false", "true"].includes(inputs.replace as boolean | string | undefined));
+	const site = parsePreviewBrowserSite(slot, JSON.parse(fixture.toString("utf8")),
+		JSON.parse(lane.toString("utf8")), JSON.parse(certificate.toString("utf8")));
+	precheckBrowserSite(site, inputs.branch, inputs.replace === true || inputs.replace === "true", kube);
+	return data.commit;
+}
+
+function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
+	const id = runIdentity(env);
+	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
+	check(inputs?.command === "deploy");
+	const slot = previewSlot(inputs.slot);
+	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-browser-precheck-"));
+	try {
+		const config = slotKubeconfig(work, env);
+		const data = previewData(work, config, slot, env);
+		const site = checkedBrowserSiteConfig(data, slot, inputs, args => client(config, args, env));
+		check(data.remoteHead() === data.commit);
+		return `${id.run}/${id.attempt}/${site}`;
+	} finally {
+		rmSync(work, {recursive:true,force:true});
+	}
+}
+
 export function publishInputs(env: NodeJS.ProcessEnv) {
 	const id = runIdentity(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
@@ -384,18 +415,9 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const data = previewData(work, config, slot, env);
 		const { commit, source, remoteHead } = data;
 		if (inputs.command === "deploy") {
-			const directory = `environments/${slot}/`;
-			const fixture = data.read(directory + "browser-acceptance-site.json");
-			if (fixture) {
-				const lane = data.read(directory + "lane.json");
-				const certificate = data.read(directory + "certificate.json");
-				check(lane && certificate && typeof inputs.branch === "string" && inputs.branch &&
-					[undefined, false, true, "false", "true"].includes(inputs.replace));
-				const site = parsePreviewBrowserSite(slot, JSON.parse(fixture.toString("utf8")),
-					JSON.parse(lane.toString("utf8")), JSON.parse(certificate.toString("utf8")));
-				precheckBrowserSite(site, inputs.branch, inputs.replace === true || inputs.replace === "true",
-					args => client(config, args, env));
-			}
+			const site = checkedBrowserSiteConfig(data, slot, inputs, args => client(config, args, env));
+			if (env.PREVIEW_SITE_PRECHECK !== undefined && env.PREVIEW_SITE_PRECHECK !== `${id.run}/${id.attempt}/${site}`)
+				throw new Error("PREVIEW_BROWSER_SITE_INVALID");
 		}
 		const registryBinding = inputs.command === "deploy" ? configuredRegistryBinding(data, slot, id) : undefined;
 		const acceptance = inputs.command === "accept" ? source : undefined;
@@ -453,10 +475,15 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	try {
-		const { commit, registryBinding } = publishInputs(process.env);
 		check(process.env.GITHUB_OUTPUT);
-		writeFileSync(process.env.GITHUB_OUTPUT, "private_sha=" + commit + "\n" +
-			(registryBinding ? "registry_binding=" + JSON.stringify(registryBinding) + "\n" : ""), { flag:"a" });
+		if (process.argv[2] === "precheck") {
+			const site = checkBrowserSiteBeforeImages(process.env);
+			writeFileSync(process.env.GITHUB_OUTPUT, "site_precheck=" + site + "\n", { flag:"a" });
+		} else {
+			const { commit, registryBinding } = publishInputs(process.env);
+			writeFileSync(process.env.GITHUB_OUTPUT, "private_sha=" + commit + "\n" +
+				(registryBinding ? "registry_binding=" + JSON.stringify(registryBinding) + "\n" : ""), { flag:"a" });
+		}
 	} catch (error) {
 		console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY", "PREVIEW_BROWSER_SITE_INVALID"].includes(error.message)
 			? error.message : "PREVIEW_INPUT_PUBLICATION_FAILED");

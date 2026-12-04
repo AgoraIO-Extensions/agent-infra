@@ -27,13 +27,17 @@ AGENT_INFRA_KUBECONFIG=/absolute/path/authorized-kubeconfig node deploy/ack/prev
 供应命令校验私有 main 提交、独立登记和现场集群。先安装并回读仅覆盖具名 fixture Ingress、Certificate 和
 RoleBinding 的准入与读权限，再配置同槽位既有准入的窄范围例外，最后发布
 `agent-infra-preview-control/browser-acceptance-<hostname-sha256-prefix>` 不可变 ConfigMap。
-名称后缀为 hostname UTF-8 SHA-256 前 40 字符。每个 host 只能绑定一个槽位。配置投递和 writer 写入前
-都重新验证该具名对象。配置或登记固定的 UID 都须与实际匹配，跨分支替换在销毁前拒绝。
+名称后缀为 hostname UTF-8 SHA-256 前 40 字符。每个 host 只能绑定一个槽位。主部署工作流在准备镜像前
+以只读方式核对登记与现场 UID；配置投递绑定同一 run、attempt 与获准站点配置，writer 写入前再次核对登记。
+配置或登记固定的 UID 都须与实际匹配，跨分支替换在销毁前拒绝。
 初次安装可省略两个固定 UID，执行器在创建后用实际 UID 绑定运行及回执。
 
 撤销使用同一命令的 `revoke` 操作和原登记文件。可使用仍属于私有 main 历史的原批准提交。
-撤销时先用 UID 和 resourceVersion 移除登记和现场匹配的固定入口权限，恢复原准入规则，再移除 fixture 读权限。
+撤销时先使登记失效，再按资源所有权、UID 和 resourceVersion 退役固定资源，先移除只读绑定和入口，最后恢复原准入规则。
 改变 host、UID 或 operator 主体时，先撤销已有登记，再供应新登记。
+
+站点由现有槽位 writer 负责，资源标有 `agent-infra-preview-writer`，并记录实际 namespace 所有者。
+历史 Platform 回滚只恢复已验证的 Platform 发布；曾启用的站点失效或尚未重新装配时，整个槽位保持 `incomplete`。
 
 入口只公开 `/runs/<uuid>` 与该次 run 的具体子路径。来源范围由 Ingress 执行，网络策略仅接收具名
 Ingress 控制器的 TCP 8080 并禁止站点外联。run UUID 用于证据关联。发起实际普通 Web 验收前，从候选

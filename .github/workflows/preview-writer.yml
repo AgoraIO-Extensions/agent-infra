@@ -6,6 +6,9 @@ on:
       release:
         type: string
         required: true
+      site_precheck:
+        type: string
+        required: true
 permissions: {}
 jobs:
   publish_inputs:
@@ -54,6 +57,7 @@ jobs:
         id: publish
         env:
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
+          PREVIEW_SITE_PRECHECK: ${{ inputs.site_precheck }}
         run: exec node deploy/ack/preview-deployment-inputs.ts
   ensure_images:
     needs: publish_inputs

@@ -19,9 +19,12 @@ import {
 } from "../deploy/ack/preview-browser-acceptance-evidence.ts";
 import {
 	browserSiteAdmissionName,
+	browserSiteWriter,
+	installBrowserSite,
 	precheckBrowserSite,
 	projectBrowserSite,
 	readPreviewBrowserSite,
+	retireBrowserSite,
 	validateBrowserSiteIngress,
 	verifyBrowserSiteAdmission,
 } from "../deploy/ack/preview-browser-acceptance-site.ts";
@@ -278,6 +281,112 @@ for (const id of ["p2", "p5"])
 		}
 	});
 
+test("the fixed writer installs one revision and retires only its own namespace resources", async (t) => {
+	const { site, values, project } = await chartFixture(t, "p2");
+	const release = helm(
+		site.namespace,
+		values,
+		"--set-json",
+		"browserAcceptanceSite=null",
+	);
+	assert.equal(release.status, 0, release.stderr);
+	assert.doesNotMatch(release.stdout, /browser-acceptance-site/);
+	const rendered = helm(
+		site.namespace,
+		values,
+		"--set",
+		"browserAcceptanceSite.binding.revision=7",
+	);
+	assert.equal(rendered.status, 0, rendered.stderr);
+	const resources = parseAllDocuments(rendered.stdout).map((doc) =>
+		doc.toJSON(),
+	);
+	const live = new Map();
+	const deleted = [];
+	const names = new Map([
+		["RoleBinding", "rolebindings"],
+		["Ingress", "ingresses"],
+		["Certificate", "certificates"],
+		["StatefulSet", "statefulsets"],
+		["Service", "services"],
+		["NetworkPolicy", "networkpolicies"],
+		["Role", "roles"],
+		["ConfigMap", "configmaps"],
+	]);
+	let checks = 0;
+	const check = () => {
+		checks++;
+	};
+	const kube = (args, payload) => {
+		switch (args[0]) {
+			case "create": {
+				const object = JSON.parse(payload);
+				const { metadata } = object;
+				metadata.uid = object.kind + "-uid";
+				metadata.resourceVersion = "5";
+				assert.deepEqual(metadata.ownerReferences, [
+					{ apiVersion: "v1", kind: "Namespace", name: site.namespace, uid },
+				]);
+				assert.equal(
+					metadata.labels["app.kubernetes.io/managed-by"],
+					browserSiteWriter,
+				);
+				assert.equal(
+					metadata.annotations?.["meta.helm.sh/release-name"],
+					undefined,
+				);
+				live.set(names.get(object.kind), object);
+				return "";
+			}
+			case "get": {
+				const object = live.get(args[1]);
+				assert.equal(args[4], site.namespace);
+				if (object) assert.equal(args[2], object.metadata.name);
+				return object ? JSON.stringify(object) : "";
+			}
+			case "delete": {
+				const [, group, nameNs, nameSpace, type, name] =
+					args[2].match(/^(.*)\/(namespaces)\/([^/]+)\/([^/]+)\/([^/]+)$/) ??
+					[];
+				assert.ok(group && nameNs);
+				assert.equal(nameSpace, site.namespace);
+				const object = live.get(type);
+				assert.equal(name, object.metadata.name);
+				assert.deepEqual(JSON.parse(payload).preconditions, {
+					uid: object.metadata.uid,
+					resourceVersion: "5",
+				});
+				live.delete(type);
+				deleted.push(type);
+				return "";
+			}
+			case "rollout":
+				assert.equal(live.size, 8);
+				return "";
+			default:
+				assert.fail(args.join(" "));
+		}
+	};
+	installBrowserSite(project, resources, 7, kube, check);
+	assert.equal(
+		JSON.parse(live.get("configmaps").data["config.json"]).binding.revision,
+		7,
+	);
+	assert.throws(() =>
+		retireBrowserSite(site.namespace, "different-namespace-uid", kube, check),
+	);
+	assert.deepEqual(deleted, []);
+	retireBrowserSite(site.namespace, uid, kube, check);
+	assert.equal(checks, 18);
+	assert.deepEqual(deleted.slice(0, 3), [
+		"rolebindings",
+		"ingresses",
+		"certificates",
+	]);
+	assert.equal(deleted.at(-1), "configmaps");
+	assert.equal(live.size, 0);
+});
+
 test("the host-keyed protected registration is unique across slots and binds the namespace UID", async (t) => {
 	const f = await chartFixture(t, "p2");
 	const name = browserSiteAdmissionName(f.site.host);
@@ -354,13 +463,11 @@ test("installed TLS, route, executable bytes, container and evidence must match 
 		object.metadata.uid = object.kind + "-uid";
 		object.metadata.labels = {
 			...object.metadata.labels,
-			"app.kubernetes.io/managed-by": "Helm",
+			"app.kubernetes.io/managed-by": browserSiteWriter,
 		};
-		object.metadata.annotations = {
-			...object.metadata.annotations,
-			"meta.helm.sh/release-name": "agent-infra",
-			"meta.helm.sh/release-namespace": ns,
-		};
+		object.metadata.ownerReferences = [
+			{ apiVersion: "v1", kind: "Namespace", name: ns, uid },
+		];
 	}
 	const owner = find("StatefulSet");
 	Object.assign(owner.metadata, { uid: "set-uid", generation: 1 });
@@ -387,10 +494,6 @@ test("installed TLS, route, executable bytes, container and evidence must match 
 		},
 	};
 	const ingress = find("Ingress");
-	Object.assign(ingress.metadata.annotations, {
-		"meta.helm.sh/release-name": "agent-infra",
-		"meta.helm.sh/release-namespace": ns,
-	});
 	const cert = find("Certificate");
 	cert.metadata.generation = 1;
 	cert.status = {
@@ -514,11 +617,7 @@ test("installed TLS, route, executable bytes, container and evidence must match 
 		[startup, "instance", "restarted"],
 		[ingress.spec.tls[0], "secretName", "wrong-tls"],
 		[program.binaryData, "handler", "drift"],
-		[
-			service.metadata.annotations,
-			"meta.helm.sh/release-namespace",
-			"production",
-		],
+		[service.metadata.ownerReferences[0], "uid", "production"],
 		[rolebinding.subjects[0], "name", "foreign-user"],
 		[policy.spec, "egress", [{}]],
 		[endpoints.subsets[0].addresses[0].targetRef, "uid", "foreign-pod"],

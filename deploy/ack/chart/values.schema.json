@@ -43,6 +43,10 @@
               "type": "string",
               "pattern": "^agent-infra-preview-p[1-5]$"
             },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
             "namespaceUid": {
               "type": "string",
               "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$"

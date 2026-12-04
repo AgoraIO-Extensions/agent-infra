@@ -16,7 +16,13 @@ import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import { main as previewStatus } from "../deploy/ack/preview-status.ts";
 import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
 
-function fixture(t, id, failure = "", site = undefined) {
+function fixture(
+	t,
+	id,
+	failure = "",
+	site = undefined,
+	priorFixture = undefined,
+) {
 	const work = mkdtempSync(join(tmpdir(), "preview-helm-write-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
 	const namespace = "agent-infra-preview-" + id;
@@ -46,6 +52,16 @@ function fixture(t, id, failure = "", site = undefined) {
 	const executorSha = "e".repeat(40);
 	const release = {
 		source: { repository, branch, sha: sourceSha, previewSlot: id },
+		manifests: {
+			"templates-amd64": {
+				images: Object.fromEntries(
+					["claude", "codex", "opencode", "pi"].map((template) => [
+						template,
+						{ digest: `sha256:${"d".repeat(64)}` },
+					]),
+				),
+			},
+		},
 	};
 	const markerFile = file("marker.json", {});
 	const namespaceFile = file("namespace.json", {});
@@ -67,12 +83,29 @@ function fixture(t, id, failure = "", site = undefined) {
 				),
 			}),
 		);
-	saveMarker({ state: "initializing", freshDestroy: "true" });
-	const history = [];
+	const prior = { ...provenance, runId: "41", sourceSha: "8".repeat(40) };
+	let fixtureActive = !!priorFixture;
+	saveMarker(
+		priorFixture
+			? {
+					...prior,
+					state: "deployed",
+					revision: "2",
+					browserSite: JSON.stringify({ fixture: priorFixture }),
+				}
+			: { state: "initializing", freshDestroy: "true" },
+	);
+	const history = priorFixture ? [{ revision: 2, status: "deployed" }] : [];
 	const readValues = (revision) =>
 		JSON.stringify({
 			...(revision === "1" ? { bootstrap: { databaseOnly: true } } : {}),
-			previewSlot: provenance,
+			previewSlot: priorFixture ? prior : provenance,
+			...(priorFixture && {
+				deploymentRelease: {
+					...release,
+					source: { ...release.source, sha: prior.sourceSha },
+				},
+			}),
 		});
 	const env = {
 		...process.env,
@@ -103,12 +136,15 @@ function fixture(t, id, failure = "", site = undefined) {
 			options,
 			provenance: observed,
 			browserSite,
+			browserSiteRevision,
 		}) {
 			assert.deepEqual(target, slot);
 			assert.deepEqual(observed, { previewSlot: provenance });
 			assert.equal(options.expectedUid, uid);
 			state(options.pending ? "preflight render" : "deployment render");
 			assert.deepEqual(browserSite, options.pending ? undefined : site);
+			if (browserSiteRevision !== undefined)
+				assert.equal(browserSiteRevision, 2);
 			return {
 				manifest: "",
 				manifestPath: work + "/manifest",
@@ -116,6 +152,19 @@ function fixture(t, id, failure = "", site = undefined) {
 				documents: [],
 				values: { values: { deploymentRelease: release } },
 			};
+		},
+		retireBrowserSite(targetNamespace, targetUid) {
+			assert.equal(targetNamespace, namespace);
+			assert.equal(targetUid, uid);
+			state("retire browser site");
+			fixtureActive = false;
+		},
+		installBrowserSite(target, _documents, revision, _kube, check) {
+			assert.deepEqual(target, site);
+			assert.equal(revision, 2);
+			check();
+			state("install browser site");
+			fixtureActive = true;
 		},
 		verifyBrowserSiteAdmission(target, expectedUid) {
 			assert.deepEqual(target, site);
@@ -186,7 +235,7 @@ function fixture(t, id, failure = "", site = undefined) {
 			assert.deepEqual(target, slot);
 			return {
 				prepare(first) {
-					assert(first);
+					assert.equal(first, !priorFixture);
 					state("prepare grant");
 				},
 				publish() {
@@ -208,9 +257,24 @@ function fixture(t, id, failure = "", site = undefined) {
 				releaseName,
 				opts,
 				(tool, args) => {
+					if (tool === "gh" && priorFixture)
+						return JSON.stringify({
+							status: "completed",
+							id: Number(prior.runId),
+							run_attempt: Number(prior.attempt),
+							repository: { full_name: repository },
+							head_repository: { full_name: repository },
+							path: ".github/workflows/deploy-preview.yml",
+							event: "workflow_dispatch",
+							head_branch: "main",
+							conclusion: "success",
+							display_title: `deploy-preview | ${id} | deploy`,
+						});
 					assert.deepEqual(args.slice(0, 2), ["--kubeconfig", slot.kubeconfig]);
 					if (tool === "helm") {
 						if (args.includes("history")) return JSON.stringify(history);
+						if (args.includes("manifest") && priorFixture)
+							return "original Platform manifest";
 						assert.ok(args.includes("values"));
 						return readValues(args[args.indexOf("--revision") + 1]);
 					}
@@ -276,8 +340,9 @@ function fixture(t, id, failure = "", site = undefined) {
 	};
 	const helm = (args) => {
 		assert.ok(args.includes(namespace));
-		if (args[0] === "list") return "";
+		if (args[0] === "list") return priorFixture ? "agent-infra" : "";
 		if (args[0] === "get") {
+			if (priorFixture && args.includes("values")) return readValues("2");
 			assert.deepEqual(args.slice(-2), ["--revision", "2"]);
 			return "deployed manifest";
 		}
@@ -289,6 +354,7 @@ function fixture(t, id, failure = "", site = undefined) {
 		assert.equal(args[0], "upgrade");
 		assert.ok(args.includes("--atomic"));
 		assert.ok(args.includes(`values-${id}.yaml`));
+		if (site) assert.ok(args.includes("browserAcceptanceSite=null"));
 		if (args.includes("bootstrap.databaseOnly=true")) {
 			state("install database");
 			history.push({ revision: 1, status: "deployed" });
@@ -297,7 +363,17 @@ function fixture(t, id, failure = "", site = undefined) {
 				args.includes("deploymentPreflightResults=" + work + "/measured"),
 			);
 			state("upgrade workload");
-			if (failure === "fixture upgrade failure") throw Error(failure);
+			if (failure === "fixture upgrade failure") {
+				if (priorFixture) {
+					assert.equal(fixtureActive, false);
+					history[0].status = "superseded";
+					history.push(
+						{ revision: 3, status: "failed" },
+						{ revision: 4, status: "deployed" },
+					);
+				}
+				throw Error(failure);
+			}
 			history[0].status = "superseded";
 			history.push({ revision: 2, status: "deployed" });
 		}
@@ -324,6 +400,7 @@ esac
 	return {
 		sourceSha,
 		phase,
+		fixtureActive: () => fixtureActive,
 		marker: () => JSON.parse(readFileSync(markerFile, "utf8")),
 		status: () =>
 			previewStatus("status", {
@@ -423,7 +500,10 @@ for (const failedGate of [
 
 for (const failure of ["", "verify browser site"]) {
 	test(`fixture verification ${failure ? "failure retains incomplete" : "publishes the confirmed fixture instance"}`, async (t) => {
-		const f = fixture(t, "p5", failure, { slot: "p5" });
+		const f = fixture(t, "p5", failure, {
+			slot: "p5",
+			expiresAt: new Date(Date.now() + 60_000).toISOString(),
+		});
 		const outcome = f.run();
 		if (failure) {
 			await assert.rejects(outcome, /verify browser site/);
@@ -444,7 +524,49 @@ for (const failure of ["", "verify browser site"]) {
 				f.phase.indexOf("verify measured revision"),
 		);
 		assert.ok(
+			f.phase.indexOf("install browser site") >
+				f.phase.indexOf("verify measured revision"),
+		);
+		assert.ok(
+			f.phase.indexOf("retire browser site") <
+				f.phase.indexOf("upgrade workload"),
+		);
+		if (failure)
+			assert.equal(
+				f.phase.filter((step) => step === "retire browser site").length,
+				2,
+			);
+		assert.ok(
 			f.phase.indexOf("verify browser site") < f.phase.indexOf("reconcile"),
+		);
+	});
+}
+
+for (const state of ["rotated", "revoked", "expired"]) {
+	test(`the Platform rollback restores its verified snapshot after the fixture is ${state}`, async (t) => {
+		const f = fixture(
+			t,
+			"p5",
+			"fixture upgrade failure",
+			state === "rotated"
+				? {
+						slot: "p5",
+						expiresAt: new Date(Date.now() + 60_000).toISOString(),
+					}
+				: undefined,
+			state,
+		);
+		await assert.rejects(f.run(), /fixture upgrade failure/);
+		assert.equal(f.fixtureActive(), false);
+		assert.equal(f.phase.includes("install browser site"), false);
+		assert.equal(f.marker().data.browserSite, undefined);
+		assert.deepEqual(f.status(), { slot: "p5", state: "incomplete" });
+		const read = (key) =>
+			Buffer.from(f.marker().data[key], "base64").toString();
+		assert.equal(read("recoveredPlatformRevision"), "4");
+		assert.equal(
+			JSON.parse(read("previousDeployment")).sourceSha,
+			"8".repeat(40),
 		);
 	});
 }

@@ -135,10 +135,13 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 			...previewSource(field("branch"), field("sourceSha")), ...previewRun(field("runId"), field("attempt")),
 			revision: Number(field("revision")),
 		}) : field("previousDeployment");
+		const siteExpected = Boolean(marker.data?.browserSite) || field("browserSiteExpected") === "true" ||
+			env.AGENT_INFRA_PREVIEW_BROWSER_SITE_EXPECTED === "true";
 		const inventory = Object.fromEntries(["plannedObjects", "inventoryComplete"].filter(key => marker.data?.[key]).map(key => [key, field(key)]));
 		function patch(stringData: Record<string, string>) {
 			return withPrivateJson({ metadata: { uid, resourceVersion: version }, data: null, stringData: { ...inventory, ...stringData,
 				...(stringData.state === "changing" && previousDeployment ? { previousDeployment } : {}),
+				...(stringData.state === "changing" && siteExpected ? { browserSiteExpected: "true" } : {}),
 				...(selected === "p1" ? {} : { slot: selected, namespaceUid: expectedUid! }) } },
 				path => client("kubectl", ["patch", ...target, "--type=merge", "--patch-file", path, "-o", "jsonpath={.metadata.resourceVersion}"]).trim());
 		}
@@ -198,6 +201,10 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 					manifestAt(before.revision) !== manifestAt(revision))) ||
 				!completedAttempt(installedWriter.runId, installedWriter.attempt, run, selected, true)) {
 				if (expectedVersion && field("freshDestroy") === "true") patch({ state: "changing", ...writer, freshDestroy: "false" });
+				return;
+			}
+			if (siteExpected) {
+				if (expectedVersion) patch({ state: "changing", ...writer, recoveredPlatformRevision: String(revision), freshDestroy: "false" });
 				return;
 			}
 		}

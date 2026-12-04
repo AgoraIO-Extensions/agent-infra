@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runPreviewCertificate } from "./preview-certificate.ts";
-import { projectBrowserSite, verifyBrowserSiteAdmission, type PreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
+import { installBrowserSite, projectBrowserSite, retireBrowserSite, verifyBrowserSiteAdmission, type PreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { verifyPreviewBrowserSite, type BrowserSiteEvidence } from "./preview-browser-acceptance-evidence.ts";
 import { previewImagePullContext } from "./preview-render-values.ts";
 import { renderPreviewChart } from "./preview-chart.ts";
@@ -36,6 +36,7 @@ type Input = {
 const services = {
 	bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 	previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
+	installBrowserSite, retireBrowserSite,
 	verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
 };
 
@@ -43,6 +44,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 	const {
 		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 		previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
+		installBrowserSite, retireBrowserSite,
 		verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
 	} = io;
 	const selected = previewSlot(slot.id);
@@ -54,7 +56,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 	const releaseFile = env.AGENT_INFRA_RELEASE_FILE;
 	assert(chart && workspace && releaseFile && Array.isArray(productionHosts) && productionHosts.every(host => typeof host === "string"), invalid);
 	const target = JSON.parse(readFileSync(releaseFile, "utf8"));
-	const mutationEnv = { ...env, AGENT_INFRA_PREVIEW_NAMESPACE_UID: namespaceUid };
+	const mutationEnv = { ...env, AGENT_INFRA_PREVIEW_NAMESPACE_UID: namespaceUid,
+		...(browserSite ? { AGENT_INFRA_PREVIEW_BROWSER_SITE_EXPECTED: "true" } : {}) };
 	const provenance = updateSlot("values", namespace, release, mutationEnv);
 	assert(provenance && typeof provenance !== "string", invalid);
 	const checkState = () => {
@@ -79,9 +82,9 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 		namespaceUid, executorSha: env.GITHUB_SHA ?? "", sourceSha: target.source.sha,
 		image: (await previewImagePullContext(slot, target)).reference("platform-api"),
 	});
-	const render = (pending: boolean) => renderPreviewChart({
+	const render = (pending: boolean, browserSiteRevision?: number) => renderPreviewChart({
 		slot, release: target, chart, work, options: { expectedUid: namespaceUid, pending }, provenance, kube, helm,
-		browserSite: pending ? undefined : fixture,
+		browserSite: pending ? undefined : fixture, browserSiteRevision,
 	});
 	const gate = async (candidate: Awaited<ReturnType<typeof render>>) => {
 		await verifyRenderedPreviewRegistry(slot, target, candidate, kube);
@@ -123,7 +126,10 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 	assert(typeof version === "string" && version, invalid);
 	let verifiedRevision: number | undefined;
 	let browserSiteEvidence: BrowserSiteEvidence | undefined;
+	let startedSite = false;
 	try {
+		checkState();
+		if (installed || fixture) retireBrowserSite(namespace, namespaceUid, kube, checkState);
 		runPreviewCertificate(["restore", selected, namespace, certificate, namespaceUid], mutationEnv);
 		single.prepare(firstInstall);
 		assertMaterialsCurrent?.();
@@ -135,6 +141,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 		assert(typeof fenced === "string" && fenced, invalid);
 		version = fenced;
 		const targetArgs = ["upgrade", "--install", release, chart, ...namespaceArgs, ...final.valuesArgs,
+			...(fixture ? ["--set-json", "browserAcceptanceSite=null"] : []),
 			"--atomic", "--wait", "--history-max", "10"];
 		assertMaterialsCurrent?.();
 		if (firstInstall) {
@@ -166,15 +173,28 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 		verifyPreviewPreflight(slot, revision, archive);
 		if (fixture && browserSite) {
 			report("verify browser acceptance site");
-			verifyBrowserSiteAdmission(browserSite, namespaceUid, kube);
+			const projected = await render(false, revision);
+			const stillRegistered = () => {
+				checkState();
+				assertMaterialsCurrent?.();
+				assert(Date.parse(fixture.expiresAt) > Date.now(), "PREVIEW_BROWSER_SITE_INVALID");
+				verifyBrowserSiteAdmission(browserSite, namespaceUid, kube);
+			};
+			startedSite = true;
+			installBrowserSite(fixture, projected.documents, revision, kube, stillRegistered);
+			stillRegistered();
 			browserSiteEvidence = await verifyPreviewBrowserSite(fixture, revision, kube);
-			verifyBrowserSiteAdmission(browserSite, namespaceUid, kube);
+			stillRegistered();
 		}
 		checkState();
 		assertMaterialsCurrent?.();
 		verifiedRevision = revision;
 		return { revision, sourceSha: target.source.sha as string };
 	} finally {
+		if (startedSite && verifiedRevision === undefined) {
+			try { retireBrowserSite(namespace, namespaceUid, kube, checkState); }
+			catch { report("preview browser acceptance site retirement incomplete"); }
+		}
 		try { updateSlot("reconcile", namespace, release, mutationEnv, undefined, version, verifiedRevision, browserSiteEvidence); }
 		catch (error) { if (verifiedRevision !== undefined) throw error; }
 	}

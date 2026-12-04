@@ -9,6 +9,7 @@ import { readPreviewInput } from "./preview-render-values.ts";
 import { previewSlot } from "./preview-slot.ts";
 
 export const browserSiteName = "browser-acceptance-site";
+export const browserSiteWriter = "agent-infra-preview-writer";
 const invalid = "PREVIEW_BROWSER_SITE_INVALID";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
@@ -159,7 +160,6 @@ export function validateBrowserSiteIngress(site: BrowserSiteProjection, object: 
 		"nginx.ingress.kubernetes.io/proxy-body-size": "32k",
 		"nginx.ingress.kubernetes.io/proxy-read-timeout": "15",
 		"nginx.ingress.kubernetes.io/proxy-next-upstream": "off",
-		...(installed ? { "meta.helm.sh/release-name": "agent-infra", "meta.helm.sh/release-namespace": binding.namespace } : {}),
 	};
 	assert(object?.apiVersion === "networking.k8s.io/v1" && object.kind === "Ingress" &&
 		object.metadata?.name === browserSiteName && object.metadata.namespace === binding.namespace && !object.metadata.deletionTimestamp &&
@@ -169,4 +169,81 @@ export function validateBrowserSiteIngress(site: BrowserSiteProjection, object: 
 			rules: [{ host, http: { paths: runs.map(({ id }) => ({ path: "/runs/" + id, pathType: "Prefix",
 				backend: { service: { name: browserSiteName, port: { number: 8080 } } } })) } }],
 		}), "PREVIEW_BROWSER_SITE_INGRESS_INVALID");
+	if (installed) ownedBrowserSiteObject(object, browserSiteName, binding.namespace, binding.namespaceUid);
+}
+
+const siteResources = [
+	["RoleBinding", "rbac.authorization.k8s.io/v1", "rolebindings", browserSiteName + "-reader"],
+	["Ingress", "networking.k8s.io/v1", "ingresses", browserSiteName],
+	["Certificate", "cert-manager.io/v1", "certificates", browserSiteName],
+	["StatefulSet", "apps/v1", "statefulsets", browserSiteName],
+	["Service", "v1", "services", browserSiteName],
+	["NetworkPolicy", "networking.k8s.io/v1", "networkpolicies", browserSiteName],
+	["Role", "rbac.authorization.k8s.io/v1", "roles", browserSiteName + "-reader"],
+	["ConfigMap", "v1", "configmaps", browserSiteName],
+] as const;
+
+type SiteClient = (args: string[], input?: string) => string;
+type SiteResource = typeof siteResources[number];
+const namespaceOwner = (namespace: string, uid: string) => ({ apiVersion: "v1", kind: "Namespace", name: namespace, uid });
+
+export function ownedBrowserSiteObject(value: any, name: string, namespace: string, namespaceUid: string) {
+	const metadata = value?.metadata;
+	assert(metadata?.name === name && metadata.namespace === namespace && metadata.uid && !metadata.deletionTimestamp &&
+		isDeepStrictEqual(metadata.ownerReferences, [namespaceOwner(namespace, namespaceUid)]) &&
+		metadata.labels?.["app.kubernetes.io/managed-by"] === browserSiteWriter, invalid);
+	return metadata.uid as string;
+}
+
+function readSiteResource([kind, apiVersion, resource, name]: SiteResource, namespace: string, namespaceUid: string, kube: SiteClient) {
+	const raw = kube(["get", resource, name, "-n", namespace, "--ignore-not-found", "-o", "json"]).trim();
+	if (!raw) return;
+	const value = JSON.parse(raw);
+	const { metadata } = value;
+	assert(value.kind === kind && value.apiVersion === apiVersion && metadata?.name === name && metadata.namespace === namespace &&
+		metadata.uid && metadata.resourceVersion && isDeepStrictEqual(metadata.ownerReferences, [namespaceOwner(namespace, namespaceUid)]) &&
+		metadata.labels?.["app.kubernetes.io/managed-by"] === browserSiteWriter, invalid);
+	return value;
+}
+
+export function retireBrowserSite(namespace: string, namespaceUid: string, kube: SiteClient, check: () => void) {
+	// The ConfigMap is installed first and retired last, including interrupted installs.
+	const anchor = siteResources.at(-1)!;
+	if (!readSiteResource(anchor, namespace, namespaceUid, kube)) return;
+	for (const descriptor of siteResources) {
+		const value = readSiteResource(descriptor, namespace, namespaceUid, kube);
+		if (!value) continue;
+		const [, apiVersion, resource, name] = descriptor;
+		const scope = apiVersion === "v1" ? "/api/" : "/apis/";
+		const { uid, resourceVersion } = value.metadata;
+		check();
+		kube(["delete", "--raw", scope + apiVersion + "/namespaces/" + namespace + "/" + resource + "/" + name, "-f", "-"],
+			JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid, resourceVersion }, propagationPolicy: "Foreground" }));
+		if (readSiteResource(descriptor, namespace, namespaceUid, kube))
+			kube(["wait", "--for=delete", resource + "/" + name, "-n", namespace, "--timeout=30s"]);
+		assert(!readSiteResource(descriptor, namespace, namespaceUid, kube), invalid);
+	}
+	check();
+}
+
+export function installBrowserSite(site: BrowserSiteProjection, documents: Record<string, any>[], revision: number, kube: SiteClient, check: () => void) {
+	const { namespace, namespaceUid } = site.binding;
+	const resources = [...siteResources].reverse().map(([kind, apiVersion, , name]) => {
+		const object = documents.find(value => value.kind === kind && value.metadata?.name === name);
+		assert(object?.apiVersion === apiVersion && object.metadata.namespace === namespace, invalid);
+		if (kind === "ConfigMap") {
+			const config = JSON.parse(object.data?.["config.json"]);
+			assert(isDeepStrictEqual(config.binding, { ...site.binding, revision }), invalid);
+		}
+		return { ...object, metadata: { ...object.metadata,
+			ownerReferences: [namespaceOwner(namespace, namespaceUid)],
+			labels: { ...object.metadata.labels, "app.kubernetes.io/managed-by": browserSiteWriter },
+		} };
+	});
+	for (const object of resources) {
+		check();
+		kube(["create", "-f", "-", "-o", "name"], JSON.stringify(object));
+	}
+	check();
+	kube(["rollout", "status", "statefulset/" + browserSiteName, "-n", namespace, "--timeout=60s"]);
 }
