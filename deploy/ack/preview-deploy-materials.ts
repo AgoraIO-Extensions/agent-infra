@@ -73,20 +73,25 @@ async function profile(slot: PreviewInstallationSlot, provisioning = false, appr
 		identity.schemaVersion === 1 && identity.environment === id && identity.namespace === lane.namespace && identity.installationId === spec.installationId &&
 		spec.namespaceUid === identity.namespaceUid && (spec.namespaceUid === undefined || typeof spec.namespaceUid === "string" && uuid.test(spec.namespaceUid)) &&
 		typeof spec.version === "string" && uuid.test(spec.version) && object(spec.files) && Object.keys(spec.files).length > 0 && Object.keys(spec.files).length <= 64, invalid);
-	const allowedRole = new Set(["config/api/wecom-userid-app.json", "config/worker/wecom-userid-app.json"]);
+	const allowedRole = new Map<string, Format>([["config/api/wecom-userid-app.json", "json"], ["config/worker/wecom-userid-app.json", "json"]]);
 	const fileConfig = "config/api/file-deployment.json";
 	if (lstatSync(join(materials, fileConfig), { throwIfNoEntry: false })) {
 		const cfg = json(await read(materials, fileConfig));
-		const candidates = [cfg.storage?.credentialsFile, cfg.signing?.privateKeyFile,
-			...(cfg.signing?.publicKeys ?? []).map((entry: any) => entry.publicKeyFile),
-			...(cfg.runtime?.publicKeys ?? []).map((entry: any) => entry.publicKeyFile),
-			...(cfg.services ?? []).map((entry: any) => entry.tokenFile)];
-		for (const candidate of candidates) {
+		const candidates: [unknown, Format][] = [[cfg.storage?.credentialsFile, "json"],
+			[cfg.checkpoints?.credentialsFile, "json"], [cfg.signing?.privateKeyFile, "pem"],
+			...(cfg.signing?.publicKeys ?? []).map((entry: any): [unknown, Format] => [entry.publicKeyFile, "pem"]),
+			...(cfg.runtime?.publicKeys ?? []).map((entry: any): [unknown, Format] => [entry.publicKeyFile, "pem"]),
+			...(cfg.services ?? []).map((entry: any): [unknown, Format] => [entry.tokenFile, "text"])];
+		for (const [candidate, format] of candidates) {
 			if (typeof candidate !== "string" || !candidate.startsWith("/app/deployment/")) continue;
 			const name = candidate.slice("/app/deployment/".length);
 			if (fileName.test(name) && !/\.(?:[cm]?js|tsx?|sh|py)$/iu.test(name) &&
 				!["file-deployment.json", "oidc.json", "deployment-identities.json", "directory-identity-bindings.json"].includes(name) &&
-				!name.startsWith("template-validation-")) allowedRole.add("config/api/" + name);
+				!name.startsWith("template-validation-")) {
+				const path = "config/api/" + name;
+				assert(!allowedRole.has(path) || allowedRole.get(path) === format, invalid);
+				allowedRole.set(path, format);
+			}
 		}
 	}
 	const manifest = json(await read(materials, "secrets.json"));
@@ -96,7 +101,7 @@ async function profile(slot: PreviewInstallationSlot, provisioning = false, appr
 		const base = path.startsWith("material/") ? path.slice(9) : "";
 		const validMaterial = fileName.test(base) && base !== "installation.json" && !/\.(?:[cm]?js|tsx?|sh|py)$/iu.test(base) &&
 			(!base.endsWith(".sql") || base === "postgres-initialization.sql") && (referenced.has(path) || direct.has(path));
-		const expected = path === databaseInitialization ? "role-passwords" : path.endsWith(".json") ? "json" : /\.(?:pem|crt|key)$/u.test(path) ? "pem" : "text";
+		const expected = allowedRole.get(path) ?? (path === databaseInitialization ? "role-passwords" : path.endsWith(".json") ? "json" : /\.(?:pem|crt|key)$/u.test(path) ? "pem" : "text");
 		assert((validMaterial || allowedRole.has(path)) && format === expected && !lstatSync(join(materials, path), { throwIfNoEntry: false }), invalid);
 	}
 	const initialization = Object.hasOwn(spec.files, databaseInitialization)

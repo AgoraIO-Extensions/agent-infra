@@ -389,5 +389,7 @@ it("preview startup resolves the actual SDK credential chain when no file is con
 	);
 	vi.stubEnv("AWS_ACCESS_KEY_ID", "synthetic-preview-access");
 	vi.stubEnv("AWS_SECRET_ACCESS_KEY", "synthetic-preview-secret");
-	await expect(build()).resolves.toHaveProperty("storage");
+	const deployment = await build();
+	expect(deployment?.storage).toBeDefined();
+	expect(deployment?.previewFileSdkCredentialsVerified).toBe(true);
 });

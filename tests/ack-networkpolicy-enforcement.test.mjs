@@ -2163,6 +2163,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const companionPath = "deploy/ack/chart/files/" + companion;
 	const real = [
 		gate,
+		"deploy/ack/networkpolicy-evidence.ts",
 		policy,
 		"packages/platform-core/src/maintenance-network-evidence.ts",
 		"apps/platform-worker/Dockerfile",
@@ -2600,6 +2601,8 @@ test("a headless executor archive must match the real release checkout and its o
 	const gatePath = "deploy/ack/networkpolicy-enforcement.mjs";
 	await mkdir(join(target, "deploy/ack/chart/files"), { recursive: true });
 	await copyFile(join(root, gatePath), join(target, gatePath));
+	const evidencePath = "deploy/ack/networkpolicy-evidence.ts";
+	await copyFile(join(root, evidencePath), join(target, evidencePath));
 	for (const name of [
 		"worker-network-fields.mjs",
 		"worker-network-assertion.mjs",
@@ -3255,6 +3258,36 @@ test("fresh Core SDK deployment scopes the unmeasured network capability to the 
 	});
 	assert.equal(mirroredReceipt.workerImage, mirror);
 	assert.deepEqual(mirroredReceipt.workerPublication, workerPublication);
+
+	// The qualified incoming digest belongs only to the prospective spec.
+	const transition = structuredClone(input);
+	const oldImage = `${repository}@sha256:${"9".repeat(64)}`;
+	const oldSpec = structuredClone(
+		transition.rendered.worker.spec.template.spec,
+	);
+	oldSpec.containers[0].env.find(
+		(e) => e.name === "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE",
+	).value = oldImage;
+	transition.observed.workers = [oldSpec];
+	assert.throws(() => gate.validateCodexTrialNetworkScope(transition), {
+		code: "CODEX_TRIAL_SCOPE_UNPROVEN",
+	});
+	assert.equal(
+		gate.validateCodexTrialNetworkScope({
+			...transition,
+			liveTrialImage: oldImage,
+		}).liveTrialImage,
+		oldImage,
+	);
+	assert.throws(
+		() =>
+			gate.validateCodexTrialNetworkScope({
+				...transition,
+				liveTrialImage: oldImage,
+				observed: { ...transition.observed, workers: [] },
+			}),
+		{ code: "CODEX_TRIAL_SCOPE_UNPROVEN" },
+	);
 
 	for (const change of [
 		{ namespace: "another" },

@@ -13,12 +13,14 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
+import { fail, NetworkPolicyEnforcementError, parseNetworkPolicyEvidence, record, text, uidPattern } from "./networkpolicy-evidence.ts";
 import { privateJson } from "./private-input.ts";
-import { configurationMount, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
+import { configurationMount, validateConfigurationSourceBindings, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { workerNetworkFields } from "./chart/files/worker-network-fields.mjs";
 import {
 	agentNetworkPolicyOwnerLabelV1,
@@ -31,7 +33,6 @@ import {
 	networkPolicyVariantsV1,
 	parseNetworkPolicyDeploymentConfigV1,
 	resolveWorkerEffectiveEgressV1,
-	splitNetworkPolicyVariantV1,
 } from "../../packages/platform-core/src/workload-network-policy.ts";
 
 import {
@@ -42,18 +43,12 @@ import {
 	validateSessionRuntimePlacementV1,
 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
-export { labelsSatisfySelectorV1, matchesComputeLabelsV1, networkPolicySpecSha256V1 };
+export { labelsSatisfySelectorV1, matchesComputeLabelsV1, networkPolicySpecSha256V1, NetworkPolicyEnforcementError };
 
 const defaultComputes = { agent: "eci", session: "eci" };
 export function probedRuntime(probes) {
 	const providers = new Set(probes.map((probe) => probe.destination.compute ?? "eci"));
 	return providers.size > 1 ? "mixed" : [...providers][0];
-}
-function validateComputes(value) {
-	record(value, ["agent", "session"], "EVIDENCE_INVALID");
-	if (Object.values(value).some((compute) => !["eci", "acs"].includes(compute)))
-		fail("EVIDENCE_INVALID");
-	return value;
 }
 
 export { maxEvidenceAgeMs };
@@ -62,9 +57,6 @@ const ownerLabel = agentNetworkPolicyOwnerLabelV1;
 const placementAnnotation = "agent-infra.agora.io/agent-workload-placement";
 const placementEnvironment = "AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT";
 const maintenancePlacementEnvironment = "AGENT_INFRA_MAINTENANCE_PLACEMENT";
-const uidPattern =
-	/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-const namePattern = /^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/;
 const providerToleration = {
 	key: "virtual-kubelet.io/provider",
 	operator: "Equal",
@@ -73,30 +65,6 @@ const providerToleration = {
 };
 const blocked = new Set(["timeout", "refused", "reset"]);
 
-export class NetworkPolicyEnforcementError extends Error {
-	constructor(code, facts) {
-		super(code);
-		this.code = code;
-		this.facts = facts;
-	}
-}
-const fail = (code) => {
-	throw new NetworkPolicyEnforcementError(code);
-};
-const record = (value, keys, code) => {
-	if (
-		!value ||
-		typeof value !== "object" ||
-		Array.isArray(value) ||
-		Object.keys(value).sort().join(",") !== [...keys].sort().join(",")
-	)
-		fail(code);
-	return value;
-};
-const text = (value, pattern, code) => {
-	if (typeof value !== "string" || !pattern.test(value)) fail(code);
-	return value;
-};
 const instant = (value, code) => {
 	const time = typeof value === "string" ? Date.parse(value) : Number.NaN;
 	if (!Number.isFinite(time) || new Date(time).toISOString() !== value)
@@ -789,19 +757,6 @@ export function assertSessionEciAdmissionRenderedV1(
 }
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
-const hex64 = /^[a-f0-9]{64}$/;
-const labelMap = (value, code) => {
-	if (
-		!value ||
-		typeof value !== "object" ||
-		Array.isArray(value) ||
-		Object.keys(value).length > 64 ||
-		Object.values(value).some((label) => typeof label !== "string")
-	)
-		fail(code);
-	return value;
-};
-
 /** SHA-256 of the normalized Worker placement fields (`placement.selectorSha256`). */
 export function placementSelectorSha256V1(
 	architecture,
@@ -817,217 +772,6 @@ export function placementSelectorSha256V1(
 			}),
 		),
 	);
-}
-
-const variantSubstitutionKeys = (variant) => {
-	const { base } = splitNetworkPolicyVariantV1(variant);
-	if (base === "multi-service-migration") return ["agentSelector"];
-	if (base.startsWith("multi-service-")) return ["agentSelector", "service"];
-	return ["agentSelector", "port", "workerSource"];
-};
-
-function parseEvidence(value) {
-	const evidence = record(
-		value,
-		[
-			"schemaVersion",
-			"kind",
-			"cluster",
-			"namespace",
-			"enforcer",
-			"placement",
-			"nodes",
-			"probes",
-			"networkPolicy",
-			"observedAt",
-			"expiresAt",
-		],
-		"EVIDENCE_INVALID",
-	);
-	if (
-		evidence.schemaVersion !== 1 ||
-		evidence.kind !== "agent-infra-networkpolicy-enforcement-evidence"
-	)
-		fail("EVIDENCE_INVALID");
-	record(
-		evidence.cluster,
-		["kubeSystemNamespaceUid", "clusterId"],
-		"EVIDENCE_INVALID",
-	);
-	text(evidence.cluster.kubeSystemNamespaceUid, uidPattern, "EVIDENCE_INVALID");
-	text(evidence.cluster.clusterId, /^[A-Za-z0-9-]{1,64}$/, "EVIDENCE_INVALID");
-	record(evidence.namespace, ["name", "uid"], "EVIDENCE_INVALID");
-	text(
-		evidence.namespace.name,
-		/^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$/,
-		"EVIDENCE_INVALID",
-	);
-	text(evidence.namespace.uid, uidPattern, "EVIDENCE_INVALID");
-	// The managed Poseidon configuration is unobservable; there is no readback to bind.
-	record(
-		evidence.enforcer,
-		["runtime", "component", "version"],
-		"EVIDENCE_INVALID",
-	);
-	if (evidence.enforcer.version !== "unobservable") fail("EVIDENCE_INVALID");
-	record(
-		evidence.placement,
-		[
-			"architecture",
-			"legacyUnplaced",
-			"selectorSha256",
-			...(evidence.placement?.computes === undefined ? [] : ["computes"]),
-		],
-		"EVIDENCE_INVALID",
-	);
-	text(evidence.placement.selectorSha256, hex64, "EVIDENCE_INVALID");
-	if (evidence.placement.computes !== undefined)
-		validateComputes(evidence.placement.computes);
-	if (
-		!["amd64", "arm64"].includes(evidence.placement.architecture) ||
-		!["retain-until-lifecycle", "reject"].includes(
-			evidence.placement.legacyUnplaced,
-		)
-	)
-		fail("EVIDENCE_INVALID");
-	for (const list of [evidence.nodes, evidence.probes])
-		if (!Array.isArray(list) || list.length > 512) fail("EVIDENCE_INVALID");
-	for (const node of evidence.nodes) {
-		record(node, ["name", "uid"], "EVIDENCE_INVALID");
-		text(node.name, namePattern, "EVIDENCE_INVALID");
-		text(node.uid, uidPattern, "EVIDENCE_INVALID");
-	}
-	record(evidence.networkPolicy, ["templateSha256"], "EVIDENCE_INVALID");
-	labelMap(evidence.networkPolicy.templateSha256, "EVIDENCE_INVALID");
-	for (const digest of Object.values(evidence.networkPolicy.templateSha256))
-		text(digest, hex64, "EVIDENCE_INVALID");
-	for (const probe of evidence.probes) {
-		record(
-			probe,
-			["destination", "policy", "allow", "deny", "recovery", "nonWorker"],
-			"EVIDENCE_INVALID",
-		);
-		record(
-			probe.destination,
-			[
-				"pod",
-				"uid",
-				"nodeName",
-				"port",
-				"controller",
-				...(evidence.placement.computes === undefined
-					? []
-					: ["compute", "instanceId"]),
-			],
-			"EVIDENCE_INVALID",
-		);
-		if (evidence.placement.computes !== undefined) {
-			if (!["eci", "acs"].includes(probe.destination.compute))
-				fail("EVIDENCE_INVALID");
-			text(
-				probe.destination.instanceId,
-				new RegExp(`^${probe.destination.compute}-[a-z0-9]{1,64}$`),
-				"EVIDENCE_INVALID",
-			);
-			if (
-				!matchesComputeLabelsV1(
-					probe.destination.compute,
-					probe.policy?.podLabels?.target,
-				)
-			)
-				fail("PROBE_COMPUTE_MISMATCH");
-		}
-		text(probe.destination.pod, namePattern, "EVIDENCE_INVALID");
-		text(probe.destination.uid, uidPattern, "EVIDENCE_INVALID");
-		text(probe.destination.nodeName, namePattern, "EVIDENCE_INVALID");
-		if (
-			!Number.isSafeInteger(probe.destination.port) ||
-			probe.destination.port < 1 ||
-			probe.destination.port > 65_535
-		)
-			fail("EVIDENCE_INVALID");
-		record(
-			probe.destination.controller,
-			["kind", "name", "uid"],
-			"EVIDENCE_INVALID",
-		);
-		if (
-			!["StatefulSet", "Deployment", "Job"].includes(
-				probe.destination.controller.kind,
-			)
-		)
-			fail("EVIDENCE_INVALID");
-		text(probe.destination.controller.name, namePattern, "EVIDENCE_INVALID");
-		text(probe.destination.controller.uid, uidPattern, "EVIDENCE_INVALID");
-		record(
-			probe.policy,
-			[
-				"name",
-				"uid",
-				"variant",
-				"substitutions",
-				"podLabels",
-				"instantiatedSha256",
-			],
-			"EVIDENCE_INVALID",
-		);
-		text(probe.policy.name, namePattern, "EVIDENCE_INVALID");
-		text(probe.policy.uid, uidPattern, "EVIDENCE_INVALID");
-		text(probe.policy.instantiatedSha256, hex64, "EVIDENCE_INVALID");
-		if (typeof probe.policy.variant !== "string") fail("EVIDENCE_INVALID");
-		try {
-			splitNetworkPolicyVariantV1(probe.policy.variant);
-		} catch {
-			fail("PROBE_POLICY_MISMATCH");
-		}
-		const substitutions = record(
-			probe.policy.substitutions,
-			variantSubstitutionKeys(probe.policy.variant),
-			"PROBE_SUBSTITUTION_INVALID",
-		);
-		record(
-			substitutions.agentSelector,
-			["key", "value"],
-			"PROBE_SUBSTITUTION_INVALID",
-		);
-		if (
-			typeof substitutions.agentSelector.key !== "string" ||
-			typeof substitutions.agentSelector.value !== "string" ||
-			!substitutions.agentSelector.key ||
-			!substitutions.agentSelector.value
-		)
-			fail("PROBE_SUBSTITUTION_INVALID");
-		if ("workerSource" in substitutions) {
-			labelMap(substitutions.workerSource, "PROBE_SUBSTITUTION_INVALID");
-			if (Object.keys(substitutions.workerSource).length === 0)
-				fail("PROBE_SUBSTITUTION_INVALID");
-		}
-		if (
-			"port" in substitutions &&
-			(!Number.isSafeInteger(substitutions.port) ||
-				substitutions.port < 1 ||
-				substitutions.port > 65_535)
-		)
-			fail("PROBE_SUBSTITUTION_INVALID");
-		if (
-			"service" in substitutions &&
-			(typeof substitutions.service !== "string" || !substitutions.service)
-		)
-			fail("PROBE_SUBSTITUTION_INVALID");
-		record(
-			probe.policy.podLabels,
-			["target", "workerSource", "nonWorkerSource"],
-			"EVIDENCE_INVALID",
-		);
-		for (const labels of Object.values(probe.policy.podLabels))
-			labelMap(labels, "EVIDENCE_INVALID");
-		for (const step of ["allow", "recovery", "nonWorker"])
-			if (probe[step] !== null)
-				record(probe[step], ["at", "outcome"], "EVIDENCE_INVALID");
-		if (probe.deny !== null)
-			record(probe.deny, ["at", "outcome", "policyUid"], "EVIDENCE_INVALID");
-	}
-	return evidence;
 }
 
 // Runs in an isolated child: no network, no child processes, only the copied module readable.
@@ -1352,7 +1096,7 @@ export function validateNetworkPolicyEnforcementV1({
 	publicationCompanionForImage,
 	now = Date.now(),
 }) {
-	const evidence = parseEvidence(input);
+	const evidence = parseNetworkPolicyEvidence(input);
 	const rendered = renderedWorkloadPlacementV1(
 		renderedManifest,
 		evidence.namespace.name,
@@ -1650,7 +1394,7 @@ export function assertCodexTrialNetworkConfiguration(projected) {
 
 /** Scope of a first-message trial before any candidate or Session workload is running. */
 export function validateCodexTrialNetworkScope({
-	namespace, source, target, bootstrap, image, workerImage, workerPublication, rendered, observed,
+	namespace, source, target, bootstrap, image, liveTrialImage = image, workerImage, workerPublication, rendered, observed,
 }) {
 	const reject = () => fail("CODEX_TRIAL_SCOPE_UNPROVEN");
 	const officialWorker = "ghcr.io/agoraio-extensions/agent-infra/platform-worker";
@@ -1669,25 +1413,26 @@ export function validateCodexTrialNetworkScope({
 		observed.namespace.metadata.name !== namespace || observed.namespace.metadata.deletionTimestamp ||
 		observed.namespace.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] !== target.installationId ||
 		!/^ghcr\.io\/agoraio-extensions\/agent-infra\/agent-runtime-codex@sha256:[a-f0-9]{64}$/u.test(image) ||
+		!/^ghcr\.io\/agoraio-extensions\/agent-infra\/agent-runtime-codex@sha256:[a-f0-9]{64}$/u.test(liveTrialImage) ||
 		!validWorkerImage ||
 		rendered.placement?.architecture !== "amd64" || rendered.sessionArchitecture !== "amd64" ||
-		!same(rendered.computes, defaultComputes)) reject();
+		!same(rendered.computes, defaultComputes) || (liveTrialImage !== image && !observed.workers.length)) reject();
 	// Old writers continue processing persisted work during a rollout. The desired
 	// Deployment alone cannot attest that the running Worker already enforces this scope.
 	const desired = rendered.worker.spec.template.spec;
 	const placementEnv = (worker) => worker.env.filter(entry =>
 		[placementEnvironment, maintenancePlacementEnvironment, "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT"].includes(entry.name));
 	const desiredWorker = desired.containers.find(container => container.name === "platform-worker");
-	for (const spec of [desired, ...observed.workers]) {
+	for (const [spec, expectedTrialImage] of [[desired, image], ...observed.workers.map(spec => [spec, liveTrialImage])]) {
 		const workers = spec?.containers?.filter(c => c.name === "platform-worker");
 		const binding = workers?.[0]?.env?.filter(e => e.name === "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE");
 		if (workers?.length !== 1 || workers[0].image !== workerImage || binding?.length !== 1 ||
-			binding[0].value !== image || binding[0].valueFrom || workers[0].envFrom?.length ||
+			binding[0].value !== expectedTrialImage || binding[0].valueFrom || workers[0].envFrom?.length ||
 			!same(placementEnv(workers[0]), placementEnv(desiredWorker))) reject();
 	}
 	if (!Array.isArray(observed.workloads) || observed.workloads.length) reject();
 	return { schemaVersion: 1, scope: "4405-codex-sdk-first-message", source, target,
-		image, workerImage, ...(workerPublication && { workerPublication }), networkDataplaneVerified: false, fieldAcceptanceSigned: false };
+		image, ...(liveTrialImage !== image && { liveTrialImage }), workerImage, ...(workerPublication && { workerPublication }), networkDataplaneVerified: false, fieldAcceptanceSigned: false };
 }
 
 async function readCodexTrialScope(namespace, renderedManifest, kubectl) {
@@ -1712,7 +1457,106 @@ async function readCodexTrialScope(namespace, renderedManifest, kubectl) {
 	});
 }
 
-export function assertCodexTrialNetworkScope({ namespace, source, target, bootstrap, image, workerImage, workerPublication, renderedManifest, liveApi, get }) {
+async function readCodexRecoveryTransition(namespace, renderedManifest, kubectl) {
+	const { assertRecoveryExecutorSource, runRecoveryCatalogPhase } = await import("./isolated-recovery-release.ts");
+	const { readRecoveryCandidate, candidateReceiptName } = await import("./isolated-recovery-candidate.ts");
+	const files = process.env;
+	const [target, bootstrap, platform, images, approval] = await Promise.all([
+		files.ACK_TRUSTED_TRIAL_TARGET_FILE, files.ACK_BOOTSTRAP_INPUTS_FILE, files.ACK_IMAGE_MANIFEST, files.ACK_TEMPLATE_IMAGE_MANIFEST, files.ACK_4405_RECOVERY_CATALOG_FILE,
+	].map(file => privateJson(file)));
+	try { assertRecoveryExecutorSource(approval.executorSource, files); }
+	catch { fail("CODEX_TRIAL_EXECUTOR_SOURCE_MISMATCH"); }
+	const worker = platform.images?.platformWorker;
+	const image = images.images?.codex;
+	if (platform.schemaVersion !== 1 || platform.platform !== "linux/amd64" ||
+		platform.commitSha !== files.ACK_SOURCE_SHA || !worker || !image || approval.app?.source !== platform.commitSha ||
+		!/^([1-9][0-9]*)$/u.test(approval.app.run) || !/^([1-9][0-9]*)$/u.test(approval.app.attempt))
+		fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+	const official = "ghcr.io/agoraio-extensions/agent-infra/platform-worker";
+	if (![official, isolatedAckMirrorPrefix + "/platform-worker"].includes(worker.repository)) fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+	const workerImage = worker.repository + "@" + worker.digest;
+	const workerPublication = { commitSha: platform.commitSha, source: official + "@" + worker.digest, digest: worker.digest };
+	const get = (...args) => JSON.parse(kubectl(["get", ...args, "-o", "json"]));
+	const privateDirectory = await mkdtemp(join(tmpdir(), "ack-4405-transition-"));
+	try {
+		const candidate = await readRecoveryCandidate(
+			() => get("secret", candidateReceiptName), target, files.ACK_4405_CANDIDATE_OPERATION, image.digest, privateDirectory,
+		);
+		const { officialPublication } = await import("./isolated-maintenance.ts");
+		const app = await officialPublication(approval.app, privateDirectory);
+		const declarations = parseAllDocuments(renderedManifest).map(document => document.toJSON());
+		const components = [
+			["web", "agent-infra-web", "web"],
+			["platform-api", "agent-infra-api", "platform-api"],
+			["platform-worker", "agent-infra-worker", "platform-worker"],
+			["enterprise-directory-sync", "agent-infra-directory", "directory"],
+		];
+		const component = (resource, name) => resource?.spec?.template?.spec?.containers?.find(container => container.name === name);
+		const liveModules = {};
+		for (const [publishedName, name, container] of components) {
+			const proposed = component(declarations.find(d => d?.kind === "Deployment" && d.metadata.name === name), container);
+			const installed = get("deployment", name);
+			const live = component(installed, container);
+			const official = app.get(publishedName);
+			if (!official || live?.image !== proposed?.image ||
+				![official.source, `${isolatedAckMirrorPrefix}/${publishedName}@${official.digest}`].includes(live?.image))
+				fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+			if (container === "platform-api" || container === "platform-worker") {
+				const componentName = container === "platform-api" ? "api" : "worker";
+				const mount = configurationMount(installed.spec.template.spec, componentName);
+				const config = get("secret", mount.name);
+				if (config.kind !== "Secret" || config.metadata?.name !== mount.name || config.metadata.namespace !== namespace ||
+					config.metadata.deletionTimestamp || config.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] !== target.installationId)
+					fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+				liveModules[componentName] = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(config.data["configuration.mjs"], "base64"));
+			}
+			if (publishedName === "platform-worker") {
+				const runtime = app.get("agent-runtime-host");
+				const expected = name => [{ name, value: name.endsWith("REPOSITORY") ? runtime.source.split("@")[0] : runtime.digest }];
+				for (const field of ["AGENT_INFRA_RUNTIME_IMAGE_REPOSITORY", "AGENT_INFRA_RUNTIME_IMAGE_DIGEST"])
+					if (!runtime || !same(live.env?.filter(e => e.name === field), expected(field)) ||
+						!same(proposed.env?.filter(e => e.name === field), expected(field)))
+						fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+			}
+		}
+		if (worker.digest !== app.get("platform-worker")?.digest) fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+		const config = await validateConfigurationSourceBindings(
+			files.ACK_BOOTSTRAP_INPUTS_FILE, files.ACK_RUNTIME_IMAGE_MANIFEST, files.ACK_TEMPLATE_IMAGE_MANIFEST,
+			platform.commitSha, renderedManifest, {
+				sourceCommit: target.sourceCommit, imageDigest: image.digest, activeImage: candidate.binding.activeImage, live: liveModules,
+			},
+		);
+		if (config.status !== "passed" || config.runtimeDigest !== app.get("agent-runtime-host")?.digest)
+			fail("CODEX_TRIAL_CONFIGURATION_BINDING_MISMATCH");
+		const checked = assertCodexTrialNetworkScope({
+			namespace, source: target.sourceCommit, target, bootstrap,
+			image: candidate.binding.imageReference, liveTrialImage: candidate.binding.activeImage,
+			workerImage, workerPublication, renderedManifest, liveApi: get("deployment", "agent-infra-api"), get,
+		});
+		try {
+			await runRecoveryCatalogPhase({
+				phase: "check", run: (args, input) => {
+					if (input !== undefined)
+						return execFileSync("kubectl", args, { input, encoding: "utf8", timeout: 60_000, stdio: ["pipe", "pipe", "pipe"] });
+					return kubectl(args);
+				},
+				manifest: renderedManifest, candidateSource: target.sourceCommit,
+				operation: files.ACK_4405_CANDIDATE_OPERATION, publicationFile: files.ACK_4405_RECOVERY_CATALOG_FILE,
+				targetFile: files.ACK_TRUSTED_TRIAL_TARGET_FILE, templateImages: files.ACK_TEMPLATE_IMAGE_MANIFEST,
+			});
+		} catch (error) {
+			if (error?.message === "RUNTIME_INPUT_RECOVERY_CATALOG_CHANNEL_UNAVAILABLE") fail("CODEX_TRIAL_CATALOG_CHANNEL_UNAVAILABLE");
+			if (error?.message === "RUNTIME_INPUT_RECOVERY_CATALOG_NOT_PREPARED") fail("CODEX_TRIAL_CATALOG_NOT_PREPARED");
+			throw error;
+		}
+		candidate.assertCurrent();
+		return checked;
+	} finally {
+		await rm(privateDirectory, { recursive: true, force: true });
+	}
+}
+
+export function assertCodexTrialNetworkScope({ namespace, source, target, bootstrap, image, liveTrialImage, workerImage, workerPublication, renderedManifest, liveApi, get }) {
 	const list = (resources, selector) => {
 		const {items} = get(resources, ...(selector ? ["-l",selector] : []));
 		if (!Array.isArray(items)) fail("READ_FAILED");
@@ -1738,7 +1582,7 @@ export function assertCodexTrialNetworkScope({ namespace, source, target, bootst
 			liveApi.metadata.namespace !== namespace || !routesNewSessions(liveApi))))
 		fail("CODEX_TRIAL_SCOPE_UNPROVEN");
 	return validateCodexTrialNetworkScope({
-		namespace, source, target, bootstrap, image, workerImage, workerPublication, rendered,
+		namespace, source, target, bootstrap, image, liveTrialImage, workerImage, workerPublication, rendered,
 		observed: { namespace: get("namespace", namespace), clusterUid: get("namespace", "kube-system").metadata?.uid, workers, workloads },
 	});
 }
@@ -2097,12 +1941,14 @@ async function runGate() {
 			publicationCompanionForImage,
 		});
 
-	const scope = trial && !evidenceFile ? await readCodexTrialScope(namespace, renderedManifest, kubectl) : undefined;
+	const scope = trial && process.env.ACK_4405_CANDIDATE_OPERATION
+		? await readCodexRecoveryTransition(namespace, renderedManifest, kubectl)
+		: trial && !evidenceFile ? await readCodexTrialScope(namespace, renderedManifest, kubectl) : undefined;
 	if (scope) assertCodexTrialNetworkConfiguration(projected);
-	const target = !scope && renderedWorkloadPlacementV1(workloadManifest, namespace, platformSessionAdmission);
+	const target = (!scope || evidenceFile) && renderedWorkloadPlacementV1(workloadManifest, namespace, platformSessionAdmission);
 	const candidate = target && target.worker.spec.template.spec.containers.find(container => container.name === "platform-worker");
 	const targetMatchesSource = !rollout || targetWorkerReleaseMatches(candidate.image);
-	const observed = scope ? undefined : collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer);
+	const observed = scope && !evidenceFile ? undefined : collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer);
 	if (observed && projected.maintenanceAcsNetworkEvidence !== undefined) {
 		const account = JSON.parse(kubectl(["get", "serviceaccount", "agent-infra-worker", "-n", namespace, "-o", "json"]));
 		if (account.metadata?.namespace !== namespace || account.metadata?.name !== "agent-infra-worker" || account.metadata.deletionTimestamp)

@@ -202,10 +202,11 @@ export async function verifyPreviewMaterialProjection(
 		if (values.files?.enabled) {
 			const input = await projectedFile(values.files.configurationFile);
 			if (input) {
-				const { signing, runtime, storage: filesStorage, services } = JSON.parse(input);
+				const { signing, runtime, storage: filesStorage, checkpoints, services } = JSON.parse(input);
 				await projectedFile(signing.privateKeyFile);
 				for (const entry of [...signing.publicKeys, ...runtime.publicKeys]) await projectedFile(entry.publicKeyFile);
 				if (filesStorage.credentialsFile !== undefined) await projectedFile(filesStorage.credentialsFile);
+				if (checkpoints?.credentialsFile !== undefined) await projectedFile(checkpoints.credentialsFile);
 				for (const entry of services) await projectedFile(entry.tokenFile);
 			}
 		}

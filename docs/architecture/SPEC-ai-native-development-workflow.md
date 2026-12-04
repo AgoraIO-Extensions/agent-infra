@@ -317,7 +317,9 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 使用既有的 `agent-infra-preview-control/<slot>-input-source` Secret 投递验收输入。
 `oidc-acceptance.json` 与 `task-acceptance.json` 分别写入归档中的
 `environments/<slot>/oidc-acceptance.json` 与 `.secrets/<slot>/material/task-acceptance.json`。
-Secret 中提供的键优先，省略的键沿用对应的私有 main 文件。保留原 Task 的定位信息只存入本次安装的具名 Secret。
+Secret 中提供的键优先。p1 保留历史私有 main Task 输入回退。p2–p5 的 Task 输入须通过具名控制 Secret 提供，
+OIDC 样本可来自所选槽位的受保护配置。缺 Task 输入、OIDC 样本或所选证书数据时，在建立验收 claim 前拒绝。
+保留原 Task 的定位信息只存入本次安装的具名 Secret。
 每收到一项受理回执，执行器即在该 Secret 中登记原 Task。同一运行重试或通过受保护输入
 `recheck.run` 和 `recheck.attempt` 复核时，只读取已有样本；缺少受理记录的模板保留未验收。
 公开回执记录源码、revision、实际业务主体数、通过的模板数和四模板结论；业务主体计数与 Owner

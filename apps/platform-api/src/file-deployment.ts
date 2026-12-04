@@ -253,7 +253,9 @@ async function credentials(
  */
 export async function createProductionPlatformFileDeploymentV1(
 	options: ProductionPlatformFileDeploymentOptionsV1,
-): Promise<PlatformFileDeploymentV1> {
+): Promise<
+	PlatformFileDeploymentV1 & { previewFileSdkCredentialsVerified?: true }
+> {
 	const read = options.readFile ?? ((path: string) => readFile(path, "utf8"));
 	const configurationFile = absolutePath(
 		options.configurationFile,
@@ -480,14 +482,26 @@ export async function createProductionPlatformFileDeploymentV1(
 		invalid("storage");
 	}
 
-	if (options.verifySdkCredentials && storageCredentialsPath === undefined) {
+	let previewFileSdkCredentialsVerified: true | undefined;
+	const verifySdkCredentials = async (
+		storage: typeof objectStorage,
+		needsSdk: boolean,
+		field: string,
+	) => {
+		if (!options.verifySdkCredentials || !needsSdk) return;
 		try {
-			await objectStorage.verifyCredentials();
+			await storage.verifyCredentials();
+			previewFileSdkCredentialsVerified = true;
 		} catch {
-			objectStorage.close();
-			invalid("storage.credentials");
+			storage.close();
+			invalid(field);
 		}
-	}
+	};
+	await verifySdkCredentials(
+		objectStorage,
+		storageCredentialsPath === undefined,
+		"storage.credentials",
+	);
 
 	const checkpoints =
 		root.checkpoints === undefined
@@ -560,32 +574,42 @@ export async function createProductionPlatformFileDeploymentV1(
 						10 * 1024 ** 3,
 						"checkpoints.maxDeltaBytes",
 					);
+					let storage: typeof objectStorage;
 					try {
-						return {
-							maxPartBytes,
+						storage = createS3ObjectStorageV1({
+							region,
+							bucket,
+							prefix,
+							// Keep every admitted part usable after a policy decrease.
+							maxObjectBytes: MAX_CHECKPOINT_PART_BYTES,
 							timeoutMs,
-							maxConcurrentTransfers,
-							maxDeltas,
-							maxDeltaBytes,
-							storage: createS3ObjectStorageV1({
-								region,
-								bucket,
-								prefix,
-								// Keep every admitted part usable after a policy decrease.
-								maxObjectBytes: MAX_CHECKPOINT_PART_BYTES,
-								timeoutMs,
-								contentPolicy: "workspace-checkpoint",
-								...(keys && { credentials: keys }),
-								...(url && { endpoint: url }),
-							}),
-						};
+							contentPolicy: "workspace-checkpoint",
+							...(keys && { credentials: keys }),
+							...(url && { endpoint: url }),
+						});
 					} catch {
 						return invalid("checkpoints.storage");
 					}
+					await verifySdkCredentials(
+						storage,
+						keys === undefined,
+						"checkpoints.credentials",
+					);
+					return {
+						maxPartBytes,
+						timeoutMs,
+						maxConcurrentTransfers,
+						maxDeltas,
+						maxDeltaBytes,
+						storage,
+					};
 				})();
 
 	return {
 		storage: objectStorage,
+		...(previewFileSdkCredentialsVerified && {
+			previewFileSdkCredentialsVerified,
+		}),
 		...(checkpoints && { checkpoints }),
 		issuer: signingIssuer,
 		keyVersion: signingKeyVersion,
@@ -611,7 +635,10 @@ export async function createProductionPlatformFileDeploymentFromEnvironmentV1(in
 	readonly environment?: NodeJS.ProcessEnv;
 	resolveActor(actorId: string): Promise<unknown | null>;
 	readonly readFile?: ReadTextFile;
-}): Promise<PlatformFileDeploymentV1 | undefined> {
+}): Promise<
+	| (PlatformFileDeploymentV1 & { previewFileSdkCredentialsVerified?: true })
+	| undefined
+> {
 	const environment = input.environment ?? process.env;
 	const configurationFile =
 		environment[PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_FILE];

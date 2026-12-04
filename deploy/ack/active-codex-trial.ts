@@ -4,6 +4,15 @@ import { execFileSync } from "node:child_process";
 // Fixed mirror for the original isolated ACK installation.
 export const isolatedAckMirrorPrefix = "hub.agoralab.co/server/eep/agent-infra";
 
+export const codexTrialRepository = "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex";
+
+export function codexTrialImageDigest(reference: unknown): string | undefined {
+	const prefix = `${codexTrialRepository}@`;
+	if (typeof reference !== "string" || !reference.startsWith(prefix)) return undefined;
+	const digest = reference.slice(prefix.length);
+	return digest.match(/^sha256:[a-f0-9]{64}$/u)?.[0] === digest ? digest : undefined;
+}
+
 type WorkerPodSpec = {
 	containers: {
 		name: string;
@@ -81,10 +90,7 @@ export function activeCodexTrialImage(
 		assert(
 			env.length === 1 &&
 				!env[0].valueFrom &&
-				env[0].value &&
-				/^ghcr\.io\/agoraio-extensions\/agent-infra\/agent-runtime-codex@sha256:[a-f0-9]{64}$/.test(
-					env[0].value,
-				),
+				env[0].value && codexTrialImageDigest(env[0].value),
 			"PREFLIGHT_TRIAL_WORKER_INVALID",
 		);
 		images.add(env[0].value);

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -7,10 +9,12 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parseAllDocuments } from "yaml";
 import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 
@@ -317,4 +321,103 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 	ingress.metadata.namespace = f.namespace;
 	ingress.spec.rules[0].host = "prod.example.test";
 	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
+});
+
+test("SDK startup credential resolution is scoped to the preview API", () => {
+	for (const [namespace, expected] of [
+		["agent-infra", false],
+		["agent-infra-preview-p2", true],
+	]) {
+		const manifest = execFileSync(
+			"helm",
+			[
+				"template",
+				"fixture",
+				chart,
+				"--namespace",
+				namespace,
+				"--set",
+				"files.enabled=true",
+				"--set",
+				"postgres.bootstrapInstallationId=" + installationId,
+				"--show-only",
+				"templates/api.yaml",
+			],
+			{ encoding: "utf8" },
+		);
+		assert.equal(
+			manifest.includes("PLATFORM_API_VERIFY_FILE_SDK_CREDENTIALS"),
+			expected,
+		);
+	}
+});
+
+test("the rendered preview probe rejects an old SDK image and still accepts an old fixed-file image", async (t) => {
+	const manifest = execFileSync(
+		"helm",
+		[
+			"template",
+			"fixture",
+			chart,
+			"--namespace",
+			"agent-infra-preview-p5",
+			"--set",
+			"files.enabled=true",
+			"--set",
+			"postgres.bootstrapInstallationId=" + installationId,
+			"--show-only",
+			"templates/api.yaml",
+		],
+		{ encoding: "utf8" },
+	);
+	const deployment = parseAllDocuments(manifest)
+		.map((doc) => doc.toJSON())
+		.find((doc) => doc.kind === "Deployment");
+	const [command, ...args] =
+		deployment.spec.template.spec.containers[0].readinessProbe.exec.command;
+	assert.equal(command, "node");
+	const work = mkdtempSync(join(tmpdir(), "preview-file-probe-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	let verified = false;
+	const requests = [];
+	const server = createServer((request, response) => {
+		requests.push(request.url);
+		if (verified)
+			response.setHeader("x-agent-infra-file-sdk-credentials", "verified");
+		response.end("healthy");
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	t.after(() => new Promise((resolve) => server.close(resolve)));
+	const port = server.address().port;
+	const config = join(work, "file-deployment.json");
+	const fixed = { storage: { credentialsFile: "/opaque/static-path" } };
+	const sdk = { storage: {} };
+	const sdkCheckpoints = { ...fixed, checkpoints: {} };
+	for (const [files, marker, expected] of [
+		[fixed, false, 0],
+		[sdk, false, 1],
+		[sdk, true, 0],
+		[sdkCheckpoints, false, 1],
+		[sdkCheckpoints, true, 0],
+	]) {
+		verified = marker;
+		writeFileSync(config, JSON.stringify(files));
+		const child = spawn(process.execPath, args, {
+			env: {
+				PORT: String(port),
+				PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE: config,
+			},
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		const errors = [];
+		child.stderr.on("data", (chunk) => errors.push(chunk.toString()));
+		const [exit] = await once(child, "close");
+		assert.equal(exit, expected);
+		assert.equal(
+			errors.join(""),
+			expected ? "PREVIEW_FILE_STORAGE_NOT_READY\n" : "",
+		);
+	}
+	assert.deepEqual(requests, Array(5).fill("/healthz"));
 });

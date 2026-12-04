@@ -26,6 +26,7 @@ import {
 } from "./schema-channels-files";
 import {
 	connectionHistoricalRevocationReceipts,
+	connectionHistoricalRevocationTrust,
 	connectionInstallationAuthorizations,
 	connectionInstallationCommands,
 	connectionManualInstallations,
@@ -125,6 +126,7 @@ import {
 
 export {
 	connectionHistoricalRevocationReceipts,
+	connectionHistoricalRevocationTrust,
 	connectionInstallationAuthorizations,
 	connectionInstallationCommands,
 	connectionManualInstallations,
@@ -275,6 +277,7 @@ export const platformInfrastructureTables = [
 	evaluationVersions,
 	taskFeedback,
 	connectionHistoricalRevocationReceipts,
+	connectionHistoricalRevocationTrust,
 	connectionInstallationAuthorizations,
 	connectionInstallationCommands,
 	connectionManualInstallations,

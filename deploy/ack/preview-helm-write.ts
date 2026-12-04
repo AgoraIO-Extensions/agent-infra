@@ -97,7 +97,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 	bootstrapPreviewRegistryPull(pullSecret, staged.documents, kube);
 	assertMaterialsCurrent?.();
 	const archive = await measurePreviewTemplatePreflight({
-		slot, release: target, chart: staged, work, env: mutationEnv, kube, log,
+		slot, release: target, chart: staged, work, env: mutationEnv, kube, log, assertMaterialsCurrent,
 	});
 	report("deploy render");
 	const final = await render(false);

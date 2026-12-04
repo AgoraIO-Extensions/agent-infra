@@ -475,20 +475,26 @@ test("failed preview role initialization keeps password and verifier out of clie
 	const admin = "synthetic-preview-admin-password";
 	const passwordFile = join(f.root, "admin-password");
 	writeFileSync(passwordFile, admin + "\n", { mode: 0o600 });
+	const init = run("initdb", [
+		"-D",
+		directory,
+		"-U",
+		"bootstrap",
+		"--auth-local=scram-sha-256",
+		"--auth-host=scram-sha-256",
+		"--pwfile",
+		passwordFile,
+		"--no-locale",
+		"--encoding=UTF8",
+	]);
 	assert.equal(
-		run("initdb", [
-			"-D",
-			directory,
-			"-U",
-			"bootstrap",
-			"--auth-local=scram-sha-256",
-			"--auth-host=scram-sha-256",
-			"--pwfile",
-			passwordFile,
-			"--no-locale",
-			"--encoding=UTF8",
-		]).status,
+		init.status,
 		0,
+		"isolated initdb failed: " +
+			init.stderr
+				.replaceAll(admin, "[REDACTED]")
+				.replaceAll(password, "[REDACTED]")
+				.trim(),
 	);
 	assert.equal(
 		run("pg_ctl", [
@@ -690,4 +696,33 @@ test("the PostgreSQL 16 entrypoint and rendered startup probe keep failed role i
 			assert.equal(db("rm", "-fv", container).status, 0);
 		}
 	}
+});
+
+test("the writer projects checkpoint credentials by their configured JSON format", async (t) => {
+	const f = fixture(t);
+	const path = "config/api/checkpoint-identity.conf";
+	f.put(".secrets/p2/config/api/file-deployment.json", {
+		checkpoints: {
+			credentialsFile: "/app/deployment/checkpoint-identity.conf",
+		},
+	});
+	f.put(f.descriptorPath, {
+		...f.descriptor,
+		files: { ...f.descriptor.files, [path]: "json" },
+	});
+	f.clear();
+	const credentials = {
+		accessKeyId: "synthetic-checkpoint-id",
+		secretAccessKey: "synthetic-checkpoint-private",
+	};
+	await assert.rejects(
+		f.provision({ ...f.data, [path]: encode("wrong format") }),
+		invalid,
+	);
+	await f.provision({ ...f.data, [path]: encode(credentials) });
+	await f.project();
+	assert.deepEqual(
+		JSON.parse(readFileSync(join(f.root, ".secrets/p2", path))),
+		credentials,
+	);
 });

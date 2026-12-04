@@ -213,7 +213,7 @@ export interface PlatformApiAssemblyInput {
 		};
 	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly sessionSandboxReserves?: import("@agent-infra/platform-core").SessionSandboxReserveConfigurationV1;
-	readonly connectionHistoricalRevocationSource?: import("@agent-infra/platform-core").ConnectionHistoricalRevocationSourceV1;
+	readonly connectionHistoricalRevocation?: import("@agent-infra/platform-core").ConnectionHistoricalRevocationDeploymentV1;
 	readonly connectionInstallation?: {
 		readonly publicOrigin: string;
 		readonly manualInstallation?: import("@agent-infra/platform-store").ConnectionManualInstallationPolicyInputV1;
@@ -1760,8 +1760,7 @@ export function assemblePlatformApi(
 						identity: input.identity,
 						pins: createConnectionPrincipalPinAdministrationV1({
 							store: principalPinStore,
-							historicalRevocationSource:
-								input.connectionHistoricalRevocationSource,
+							historicalRevocation: input.connectionHistoricalRevocation,
 							resolveCurrentOperator: (userId) =>
 								resolveCurrentMaterialGrantActor(
 									input.identity,

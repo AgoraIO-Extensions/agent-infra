@@ -30,6 +30,7 @@ type Input = {
 	env: NodeJS.ProcessEnv;
 	kube: Client;
 	log?: number;
+	assertMaterialsCurrent?: () => void;
 };
 
 function verifyPreflightCaches(namespace: string, images: string[], documents: Record<string, any>[], kube: Client, strict: boolean) {
@@ -72,7 +73,41 @@ function verifyPreflightCaches(namespace: string, images: string[], documents: R
 	assert(images.every(image => groups.at(-1)!.some(group => group.length === 1 && group[0] === image)), invalid);
 }
 
-export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log }: Input) {
+export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, log, attempts, check, assertMaterialsCurrent }: {
+	prepared: string[];
+	stage: string;
+	workspace: string;
+	env: NodeJS.ProcessEnv;
+	log?: number;
+	attempts: number;
+	check(): void;
+	assertMaterialsCurrent?: () => void;
+}) {
+	const measurements: Measurement[] = [];
+	for (const file of prepared) {
+		const job = json(readFileSync(file));
+		for (let attempt = 1; attempt <= attempts; attempt++) {
+			check();
+			const directory = job.outputDirectory + "-r" + attempt;
+			const run = save(join(stage, job.templateId + "-r" + attempt + ".json"), encodedJson({ ...job, outputDirectory: directory }));
+			assertMaterialsCurrent?.();
+			const result = spawnSync(process.execPath, [join(workspace, "deploy/ack/template-model-preflight.mjs"), run], {
+				cwd: workspace, env, timeout: 20 * 60_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
+			});
+			if (log !== undefined) writeFileSync(log, "model preflight " + job.templateId + " attempt " + attempt + " " + (result.status === 0 ? "passed" : "failed") + "\n");
+			if (result.status === 0) {
+				measurements.push({ job, directory });
+				break;
+			}
+			// An interrupted runner or incomplete cleanup can leave owned objects. Do not start another mutation.
+			assert(result.status !== null && !result.error && !result.stderr.toString().includes("PREFLIGHT_CLEANUP_FAILED") &&
+				!result.stdout.toString().includes("PREFLIGHT_CLEANUP_FAILED") && attempt < attempts, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
+		}
+	}
+	return measurements;
+}
+
+export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent }: Input) {
 	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
 	const { root, selected, sourceSha, lane, prefix, environment, digests } = await previewImagePullContext(slot, release);
 	const { namespace, cluster } = lane;
@@ -220,26 +255,9 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		const manifest = save(join(stage, "templates.json"), encodedJson({ schemaVersion: 1, commitSha: sourceSha, platform: "linux/amd64", images: jobImages }));
 		const target = save(join(stage, "target.json"), encodedJson({ namespace, clusterUid: context.clusterUid, installationId: context.installationId }));
 		const prepared = await prepareTemplatePreflight(list, manifest, evidence, workspace, sourceSha, slot.kubeconfig, namespace, target, undefined, chart.manifest);
-		const measurements: Measurement[] = [];
-		for (const file of prepared) {
-			const job = json(readFileSync(file));
-			for (let attempt = 1; attempt <= (setting.attempts ?? 1); attempt++) {
-				check();
-				const directory = job.outputDirectory + "-r" + attempt;
-				const run = save(join(stage, job.templateId + "-r" + attempt + ".json"), encodedJson({ ...job, outputDirectory: directory }));
-				const result = spawnSync(process.execPath, [join(workspace, "deploy/ack/template-model-preflight.mjs"), run], {
-					cwd: workspace, env, timeout: 20 * 60_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
-				});
-				if (log !== undefined) writeFileSync(log, "model preflight " + job.templateId + " attempt " + attempt + " " + (result.status === 0 ? "passed" : "failed") + "\n");
-				if (result.status === 0) {
-					measurements.push({ job, directory });
-					break;
-				}
-				// An interrupted runner or incomplete cleanup can leave owned objects. Do not start another mutation.
-				assert(result.status !== null && !result.error && !result.stderr.toString().includes("PREFLIGHT_CLEANUP_FAILED") &&
-					!result.stdout.toString().includes("PREFLIGHT_CLEANUP_FAILED") && attempt < (setting.attempts ?? 1), failure);
-			}
-		}
+		const measurements = measurePreparedPreviewJobs({
+			prepared, stage, workspace, env, log, attempts: setting.attempts ?? 1, check, assertMaterialsCurrent,
+		});
 		assert(measurements.length === binding.length, failure);
 		const expectations = approval(measurements.map(item => expected(item.job.templateId, item.directory)));
 		assert((await validateTemplateValidationExpectations(expectations, { acs: Boolean(compute) })).pass, failure);

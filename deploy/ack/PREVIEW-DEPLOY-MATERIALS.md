@@ -48,9 +48,13 @@ attempt 和归档摘要。具名长期材料独立绑定所选槽位已核准的
 非 p1 输入发布器也以远端归档逐路径读取。部署输入只含列明的环境配置和应用配置文件。
 `deploy-materials.json` 必须列出 `secrets.json` 引用的部署材料及固定私有材料。写入投递 Secret 前，
 发布器用同一路径的 include/exclude 检查被声明的 Git 路径冲突，归档不包含被检查的材料内容。
-每个返回归档核对远端 commit，发布时再校验 `main`。非 p1 的具名 Task 通过 `accept` 的控制输入供给，
+每个返回归档核对远端 commit，发布时再校验 `main`。部署归档包含所选槽位的 NetworkPolicy 证据及可选
+enforcer 配置。验收归档包含所选证书描述，用来验证 OIDC origin。非 p1 的具名 Task 通过 `accept` 的控制输入供给，
 其余命令不接收该值。p1 保留原有部署和验收归档合同。
 
 File Exchange 根据已投影的 `storage.credentialsFile` 读取对应文件，省略时由预览的 API 进程
-通过同一 S3 SDK client 解析部署身份的凭据链。缺少凭据的 API 在进入 Ready 前拒绝启动。
-Skill Hub 仍检查自己的存储 Secret。存储的业务访问由原 File Exchange 操作验证。
+通过同一 S3 SDK client 解析部署身份的凭据链。缺少凭据的 API 在进入 Ready 前拒绝启动。需要 SDK 凭据链的预览探针从当前 API 的健康响应读取固定确认状态；
+缺少确认的旧镜像无法通过该探针。固定文件分支仍沿用正常健康响应。
+File Exchange 配置声明的 checkpoint 凭据和私钥路径由同一具名材料源供给。配置引用的自定义公开签名和
+运行密钥可从批准的 Git 归档取得，并校验为 Ed25519 公钥。Skill Hub 仍检查自己的存储 Secret。
+存储的业务访问由原 File Exchange 操作验证。

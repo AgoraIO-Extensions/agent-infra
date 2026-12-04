@@ -74,19 +74,20 @@ test("native PostgreSQL accepts generated SCRAM passwords and enforces database/
 	await new Promise((resolve) => listener.close(resolve));
 	let started = false;
 	try {
+		const init = run("initdb", [
+			"-D",
+			data,
+			"-U",
+			inputs.adminRole,
+			"--auth-local=trust",
+			"--auth-host=scram-sha-256",
+			"--no-locale",
+			"--encoding=UTF8",
+		]);
 		assert.equal(
-			run("initdb", [
-				"-D",
-				data,
-				"-U",
-				inputs.adminRole,
-				"--auth-local=trust",
-				"--auth-host=scram-sha-256",
-				"--no-locale",
-				"--encoding=UTF8",
-			]).status,
+			init.status,
 			0,
-			"isolated initdb failed",
+			"isolated initdb failed: " + init.stderr.trim(),
 		);
 		assert.equal(
 			run("pg_ctl", [

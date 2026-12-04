@@ -1,11 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { parseNetworkPolicyDeploymentConfigV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { prefixPattern } from "../release/image-mirror.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
+import { parseNetworkPolicyEvidence } from "./networkpolicy-evidence.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -238,7 +240,7 @@ export function readPreviewRegistryBinding(slot: PreviewSlot, env: NodeJS.Proces
 }
 
 const configurationFiles = [
-	"certificate.json", "deploy-access.yaml", "status-access.yaml", "template-preflight.json",
+	"deploy-access.yaml", "status-access.yaml", "template-preflight.json",
 	"browser-acceptance-site.json", "postgres-initialization.sql", "operator/single-agent-template-release.json",
 	"directory-source/adapter.ts", "directory-source/package.json", "directory-source/source.ts",
 ];
@@ -267,7 +269,16 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		if (bytes) files[path] = bytes.toString("base64");
 		return bytes;
 	};
+	const lane = JSON.parse(read(environment + "lane.json", true)!.toString("utf8"));
+	const certificate = JSON.parse(read(environment + "certificate.json", true)!.toString("utf8"));
+	check(lane.environment === slot && lane.namespace === "agent-infra-preview-" + slot &&
+		typeof certificate.ingress?.host === "string" && certificate.publicOrigin === "https://" + certificate.ingress.host &&
+		!lane.productionHosts?.includes(certificate.ingress.host));
 	if (command === "deploy") {
+		const evidence = parseNetworkPolicyEvidence(JSON.parse(read(paths.secrets + "evidence.json", true)!.toString("utf8")));
+		check(evidence.cluster.kubeSystemNamespaceUid === lane.cluster?.kubeSystemUid && evidence.namespace.name === lane.namespace);
+		const optional = read(paths.secrets + "networkpolicy-config.json");
+		if (optional) parseNetworkPolicyDeploymentConfigV1(JSON.parse(optional.toString("utf8")));
 		const descriptorFile = read(environment + "deploy-materials.json", true)!;
 		const identityFile = read(paths.secrets + "material/installation.json", true)!;
 		const manifestFile = read(paths.secrets + "secrets.json", true)!;
@@ -294,22 +305,42 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		const fileConfigPath = "config/api/file-deployment.json";
 		check(!Object.hasOwn(descriptor.files, fileConfigPath));
 		const fileConfig = read(paths.secrets + fileConfigPath);
+		const publicKeys = new Set<string>();
+		const projectedRole = (reference: unknown) => {
+			const mount = "/app/deployment/";
+			if (typeof reference !== "string" || !reference.startsWith(mount)) return;
+			const file = "config/api/" + reference.slice(mount.length);
+			check(materialTarget.test(file) && !/\.(?:[cm]?js|tsx?|sh|py)$/iu.test(file));
+			return file;
+		};
 		if (fileConfig) {
 			const files = JSON.parse(fileConfig.toString("utf8"));
-			const references = [files.storage?.credentialsFile, files.signing?.privateKeyFile,
-				...(files.services ?? []).map((service: { tokenFile?: string }) => service.tokenFile)];
-			for (const path of references) {
-				if (typeof path === "string" && path.startsWith("/app/deployment/")) required.add("config/api/" + path.slice(16));
+			for (const [reference, format] of [
+				[files.storage?.credentialsFile, "json"], [files.checkpoints?.credentialsFile, "json"],
+				[files.signing?.privateKeyFile, "pem"], ...(files.services ?? []).map((service: { tokenFile?: string }) => [service.tokenFile, "text"]),
+			]) {
+				const file = projectedRole(reference);
+				if (file) check(Object.hasOwn(descriptor.files, file) && descriptor.files[file] === format);
+			}
+			for (const entry of [...(files.signing?.publicKeys ?? []), ...(files.runtime?.publicKeys ?? [])]) {
+				const file = projectedRole(entry.publicKeyFile);
+				if (file && Object.hasOwn(descriptor.files, file)) check(descriptor.files[file] === "pem");
+				else if (file) publicKeys.add(file);
 			}
 		}
 		check([...required].every(path => Object.hasOwn(descriptor.files, path)));
 		for (const path of targets) check(!data.contains(paths.secrets + path));
+		for (const path of publicKeys) {
+			const bytes = read(paths.secrets + path, true)!;
+			check(bytes.length <= 1024 && /^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/u.test(bytes.toString("utf8")) &&
+				createPublicKey(bytes).asymmetricKeyType === "ed25519");
+		}
 		for (const name of configurationFiles) read(environment + name,
 			name === "postgres-initialization.sql" && Object.hasOwn(descriptor.files, "material/postgres-initialization.sql"));
 		for (const role of ["api", "worker"]) {
 			for (const name of roleFiles) {
 				const path = `config/${role}/${name}`;
-				if (!Object.hasOwn(descriptor.files, path)) read(paths.secrets + path);
+				if (!Object.hasOwn(descriptor.files, path) && !Object.hasOwn(files, paths.secrets + path)) read(paths.secrets + path);
 			}
 		}
 		if (typeof sourceSha === "string" && /^[a-f0-9]{40}$/u.test(sourceSha)) {
@@ -325,10 +356,11 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 	} else {
 		read(paths.secrets + "material/installation.json");
 		if (command === "destroy") {
-			read(environment + "certificate.json");
 			read(environment + "deploy-access.yaml");
 		} else {
-			read(environment + "oidc-acceptance.json");
+			if (!acceptance || !Object.hasOwn(acceptance, "task-acceptance.json")) throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
+			const oidc = read(environment + "oidc-acceptance.json");
+			if (!oidc && !Object.hasOwn(acceptance, "oidc-acceptance.json")) throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
 		}
 	}
 	for (const path of paths.required) if (!Object.hasOwn(files, path)) read(path, true);
