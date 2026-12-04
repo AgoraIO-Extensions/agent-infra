@@ -28,6 +28,26 @@ test("accepts the complete trusted workflow set", async () => {
   assert.deepEqual(validateWorkflowDocuments(await actualWorkflows()), []);
 });
 
+test("HCI deployment refuses extra entry points and unprotected execution", async () => {
+  const original = await actualWorkflows();
+  for (const mutate of [
+    (w) => { w.on.push = {}; },
+    (w) => { w.on.workflow_dispatch.inputs.values = {type: "string"}; },
+    (w) => { w.concurrency["cancel-in-progress"] = true; },
+    (w) => { w.jobs.supplier.if = "true"; },
+    (w) => { delete w.jobs.supplier.needs; },
+    (w) => { w.jobs.preflight.steps[0].run = "true"; },
+    (w) => { w.jobs.supplier.environment = "production"; },
+    (w) => { w.jobs.supplier.permissions["id-token"] = "write"; },
+    (w) => { w.jobs.supplier.steps[0].with.ref = "${{ inputs.candidate }}"; },
+    (w) => { w.jobs.supplier.steps.at(-1).env.SERVICE_AUTH = "${{ secrets.HCI_SERVICE_AUTH }}"; },
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["deploy-agents-anywhere-hci.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("HCI supplier deployment")));
+  }
+});
+
 test("preview builds require main admission, verified SHA, and isolated permissions", async () => {
   const original = await actualWorkflows();
   for (const mutate of [
@@ -83,7 +103,7 @@ test("publishes repository validation through the CI workflow and check", async 
 test("requires safe machine-parseable run names for every workflow", async () => {
   const workflows = await actualWorkflows();
   assert.ok(Object.hasOwn(workflows, "deploy-preview.yml"));
-  assert.equal(Object.keys(workflows).length, 23);
+  assert.equal(Object.keys(workflows).length, 24);
   assert.ok(
     Object.values(workflows).every(
       (workflow) =>
