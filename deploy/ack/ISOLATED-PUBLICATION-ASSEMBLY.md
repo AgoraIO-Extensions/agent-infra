@@ -54,7 +54,7 @@ RBAC 的 list 和 create 权限无法按标签或对象名限制，发布窗口�
 ```bash
 gh workflow run assemble-ack-4405-publication.yml --ref main -f command=plan
 gh workflow run assemble-ack-4405-publication.yml --ref main -f command=apply \
-  -f plan_sha256=<approved-plan-sha256>
+  -f plan_sha256="$ACK_4405_APPROVED_PLAN"
 ```
 
 计划回执公开字段包含原发布、已采用 Codex、RuntimeHost digest、批准候选的 publication ID、
