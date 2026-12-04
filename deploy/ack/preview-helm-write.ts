@@ -106,7 +106,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 	const firstInstall = !installed;
 	let version = updateSlot("changing", namespace, release, mutationEnv);
 	assert(typeof version === "string" && version, invalid);
-	let failure: unknown;
+	let verifiedRevision: number | undefined;
 	try {
 		runPreviewCertificate(["restore", selected, namespace, certificate, namespaceUid], mutationEnv);
 		single.prepare(firstInstall);
@@ -144,12 +144,10 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 		await verifyPreviewWorkers(slot, target, namespaceUid, manifest, kube);
 		verifyPreviewPreflight(slot, revision, archive);
 		checkState();
+		verifiedRevision = revision;
 		return { revision, sourceSha: target.source.sha as string };
-	} catch (error) {
-		failure = error;
-		throw error;
 	} finally {
-		try { updateSlot("reconcile", namespace, release, mutationEnv, undefined, version); }
-		catch (error) { if (!failure) throw error; }
+		try { updateSlot("reconcile", namespace, release, mutationEnv, undefined, version, verifiedRevision); }
+		catch (error) { if (verifiedRevision !== undefined) throw error; }
 	}
 }

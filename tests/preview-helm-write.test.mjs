@@ -4,6 +4,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	openSync,
+	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -11,6 +12,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
+import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
+import { main as previewStatus } from "../deploy/ack/preview-status.ts";
 
 function fixture(t, id, failure = "") {
 	const work = mkdtempSync(join(tmpdir(), "preview-helm-write-"));
@@ -34,9 +37,54 @@ function fixture(t, id, failure = "") {
 		productionHosts: ["prod.example.test"],
 		images: { pullSecret: "slot-pull" },
 	});
-	const release = { source: { sha: sourceSha, previewSlot: id } };
+	const repository = "AgoraIO-Extensions/agent-infra";
+	const branch = "topic/helm-fence";
+	const run = { runId: "42", attempt: "1" };
+	const provenance = { slot: id, branch, sourceSha, ...run };
+	const release = {
+		source: { repository, branch, sha: sourceSha, previewSlot: id },
+	};
+	const markerFile = file("marker.json", {});
+	const namespaceFile = file("namespace.json", {});
+	let markerVersion = 0;
+	const saveMarker = (data) =>
+		writeFileSync(
+			markerFile,
+			JSON.stringify({
+				metadata: {
+					name: "preview-slot-status",
+					namespace,
+					uid: "marker-uid",
+					resourceVersion: String(++markerVersion),
+				},
+				data: Object.fromEntries(
+					Object.entries({ ...data, slot: id, namespaceUid: uid }).map(
+						([key, value]) => [key, Buffer.from(value).toString("base64")],
+					),
+				),
+			}),
+		);
+	saveMarker({ state: "initializing", freshDestroy: "true" });
+	const history = [];
+	const readValues = (revision) =>
+		JSON.stringify({
+			...(revision === "1" ? { bootstrap: { databaseOnly: true } } : {}),
+			previewSlot: provenance,
+		});
 	const env = {
+		...process.env,
 		GITHUB_WORKSPACE: work,
+		GITHUB_REPOSITORY: repository,
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/deploy-preview.yml@refs/heads/main`,
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_RUN_ID: run.runId,
+		GITHUB_RUN_ATTEMPT: run.attempt,
+		GITHUB_EVENT_PATH: file("event.json", {
+			inputs: { slot: id, branch, source_sha: sourceSha },
+		}),
+		AGENT_INFRA_KUBECONFIG: slot.kubeconfig,
 		AGENT_INFRA_CHART_DIR: work,
 		AGENT_INFRA_RELEASE_FILE: file("release.json", release),
 	};
@@ -46,9 +94,9 @@ function fixture(t, id, failure = "") {
 			assert.deepEqual(target, { id, namespace, laneRoot: work });
 			state("platform access");
 		},
-		renderPreviewChart({ slot: target, options, provenance }) {
+		renderPreviewChart({ slot: target, options, provenance: observed }) {
 			assert.deepEqual(target, slot);
-			assert.deepEqual(provenance, { previewSlot: { slot: id } });
+			assert.deepEqual(observed, { previewSlot: provenance });
 			assert.equal(options.expectedUid, uid);
 			state(options.pending ? "preflight render" : "deployment render");
 			return {
@@ -96,18 +144,37 @@ function fixture(t, id, failure = "") {
 			assert.equal(target, namespace);
 			return { objects: [] };
 		},
-		updateSlot(event, target, _, opts, __, previous) {
+		updateSlot(event, target, releaseName, opts, _, ...rest) {
 			assert.equal(target, namespace);
 			assert.equal(opts.AGENT_INFRA_PREVIEW_NAMESPACE_UID, uid);
-			if (event === "values") return { previewSlot: { slot: id } };
-			state(event);
-			if (event === "changing") return "version-1";
-			if (event === "helm-start") {
-				assert.equal(previous, "version-1");
-				return "version-2";
-			}
-			assert.equal(event, "reconcile");
-			assert.equal(previous, "version-2");
+			if (event !== "values") state(event);
+			return updateSlot(
+				event,
+				target,
+				releaseName,
+				opts,
+				(tool, args) => {
+					assert.deepEqual(args.slice(0, 2), ["--kubeconfig", slot.kubeconfig]);
+					if (tool === "helm") {
+						if (args.includes("history")) return JSON.stringify(history);
+						assert.ok(args.includes("values"));
+						return readValues(args[args.indexOf("--revision") + 1]);
+					}
+					assert.equal(tool, "kubectl");
+					if (args.includes("namespace")) return kube(args.slice(2));
+					if (args.includes("get")) return readFileSync(markerFile, "utf8");
+					const patch = JSON.parse(
+						readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
+					);
+					assert.deepEqual(patch.metadata, {
+						uid: "marker-uid",
+						resourceVersion: String(markerVersion),
+					});
+					saveMarker(patch.stringData);
+					return String(markerVersion);
+				},
+				...rest,
+			);
 		},
 		runPreviewCertificate([event, selected, target]) {
 			assert.deepEqual([event, selected, target], ["restore", id, namespace]);
@@ -123,28 +190,35 @@ function fixture(t, id, failure = "") {
 			assert.equal(expected, uid);
 			assert.equal(live, "deployed manifest");
 			state("verify live worker");
+			if (failure === "verify live worker") throw Error(failure);
 		},
 		verifyPreviewPreflight(target, revision, archive) {
 			assert.deepEqual(target, slot);
 			assert.equal(revision, 2);
 			assert.equal(archive, work + "/measured");
 			state("verify measured revision");
+			if (failure === "verify measured revision") throw Error(failure);
 		},
 	};
-	const kube = (args) => {
-		if (args[2] === "kube-system") return "test-cluster";
-		if (args[1] === "ingress") return JSON.stringify({ items: [] });
-		assert.equal(args[2], namespace);
-		return JSON.stringify({
+	writeFileSync(
+		namespaceFile,
+		JSON.stringify({
 			metadata: {
 				name: namespace,
 				uid,
+				creationTimestamp: "2026-12-04T12:00:00Z",
 				labels: {
 					"agent-infra.agora.io/environment": id,
 					"agent-infra.agora.io/preview-status": "ready",
 				},
 			},
-		});
+		}),
+	);
+	const kube = (args) => {
+		if (args[2] === "kube-system") return "test-cluster";
+		if (args[1] === "ingress") return JSON.stringify({ items: [] });
+		assert.equal(args[2], namespace);
+		return readFileSync(namespaceFile, "utf8");
 	};
 	const helm = (args) => {
 		assert.ok(args.includes(namespace));
@@ -155,26 +229,55 @@ function fixture(t, id, failure = "") {
 		}
 		if (args[0] === "test") {
 			state("Helm test");
+			if (failure === "Helm test") throw Error(failure);
 			return "";
 		}
 		assert.equal(args[0], "upgrade");
 		assert.ok(args.includes("--atomic"));
 		assert.ok(args.includes(`values-${id}.yaml`));
-		if (args.includes("bootstrap.databaseOnly=true")) state("install database");
-		else {
+		if (args.includes("bootstrap.databaseOnly=true")) {
+			state("install database");
+			history.push({ revision: 1, status: "deployed" });
+		} else {
 			assert.ok(
 				args.includes("deploymentPreflightResults=" + work + "/measured"),
 			);
 			state("upgrade workload");
-			if (failure) throw Error(failure);
+			if (failure === "fixture upgrade failure") throw Error(failure);
+			history[0].status = "superseded";
+			history.push({ revision: 2, status: "deployed" });
 		}
 		return "";
 	};
+	writeFileSync(
+		join(work, "kubectl"),
+		`#!/bin/sh
+case "$5" in
+  namespace) exec cat "$RUNNER_TEMP/namespace.json" ;;
+  secret) exec cat "$RUNNER_TEMP/marker.json" ;;
+  --raw)
+    workload=\${6%/status}
+    workload=\${workload##*/}
+    printf '{"metadata":{"name":"%s","namespace":"${namespace}","generation":1},"spec":{"replicas":1},"status":{"readyReplicas":1,"observedGeneration":1}}\n' "$workload"
+    ;;
+  *) exit 1 ;;
+esac
+`,
+		{ mode: 0o700 },
+	);
 	const log = openSync(join(work, "log"), "a", 0o600);
 	t.after(() => closeSync(log));
 	return {
 		sourceSha,
 		phase,
+		status: () =>
+			previewStatus("status", {
+				...env,
+				PREVIEW_SLOT: id,
+				RUNNER_TEMP: work,
+				PATH: `${work}:${process.env.PATH}`,
+				KUBERNETES_OIDC_AUDIENCE: "test-audience",
+			}),
 		run: () =>
 			applyPreviewHelm(
 				{ slot, work, env, namespaceUid: uid, kube, helm, log },
@@ -187,6 +290,10 @@ for (const slot of ["p2", "p5"]) {
 	test(`${slot} Helm writes follow the same namespace-bound deployment and verification sequence`, async (t) => {
 		const f = fixture(t, slot);
 		assert.deepEqual(await f.run(), { sourceSha: f.sourceSha, revision: 2 });
+		const published = f.status();
+		assert.equal(published.state, "deployed");
+		assert.equal(published.sourceSha, f.sourceSha);
+		assert.equal(published.revision, 2);
 		assert.deepEqual(f.phase, [
 			"platform access",
 			"preflight render",
@@ -224,3 +331,17 @@ test("a failed p5 atomic upgrade reconciles its state and produces no verify res
 		"reconcile",
 	]);
 });
+
+for (const failedGate of [
+	"Helm test",
+	"verify live worker",
+	"verify measured revision",
+]) {
+	test(`a p2 release that fails ${failedGate} remains incomplete in public status`, async (t) => {
+		const f = fixture(t, "p2", failedGate);
+		await assert.rejects(f.run(), new RegExp(failedGate));
+		assert.ok(f.phase.includes("upgrade workload"));
+		assert.equal(f.phase.at(-1), "reconcile");
+		assert.deepEqual(f.status(), { slot: "p2", state: "incomplete" });
+	});
+}

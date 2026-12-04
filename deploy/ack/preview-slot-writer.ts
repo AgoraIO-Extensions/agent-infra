@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { matchesInstalledPreviewSlot, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { previewRun, previewSource } from "./preview-status.ts";
 
@@ -25,13 +26,15 @@ export function hostedWriter(env: NodeJS.ProcessEnv) {
 	return previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
 }
 
-export function completedAttempt(runId: string, attempt: string, run: Execute = execute, selected?: PreviewSlot): boolean {
+export function completedAttempt(runId: string, attempt: string, run: Execute = execute, selected?: PreviewSlot, successfulDeploy = false): boolean {
 	const current = JSON.parse(run("gh", ["api", "--hostname", "github.com", "repos/" + repository + "/actions/runs/" + runId + "/attempts/" + attempt]));
 	return current.status === "completed" && String(current.id) === runId && String(current.run_attempt) === attempt &&
 		current.repository?.full_name === repository && current.head_repository?.full_name === repository &&
 		[workflow, workflow + "@main", workflow + "@refs/heads/main"].includes(current.path) &&
 		current.event === "workflow_dispatch" && current.head_branch === "main" &&
-		(!selected || ["deploy", "destroy"].some(command => current.display_title === `deploy-preview | ${selected} | ${command}`));
+		(successfulDeploy
+			? current.conclusion === "success" && current.display_title === `deploy-preview | ${selected} | deploy`
+			: !selected || ["deploy", "destroy"].some(command => current.display_title === `deploy-preview | ${selected} | ${command}`));
 }
 
 function withPrivateJson<T>(value: unknown, use: (path: string) => T): T {
@@ -45,7 +48,7 @@ function withPrivateJson<T>(value: unknown, use: (path: string) => T): T {
 	}
 }
 
-export function updateSlot(phase: string, namespace: string, release: string, env: NodeJS.ProcessEnv, run: Execute = execute, expectedVersion?: string) {
+export function updateSlot(phase: string, namespace: string, release: string, env: NodeJS.ProcessEnv, run: Execute = execute, expectedVersion?: string, verifiedRevision?: number) {
 	const writer = hostedWriter(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
 	const selected = previewSlot(inputs?.slot);
@@ -127,9 +130,14 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		} else if (state !== "initializing" && state !== "deployed") {
 			throw new Error();
 		}
+		const previousDeployment = state === "deployed" ? JSON.stringify({
+			...previewSource(field("branch"), field("sourceSha")), ...previewRun(field("runId"), field("attempt")),
+			revision: Number(field("revision")),
+		}) : field("previousDeployment");
 		const inventory = Object.fromEntries(["plannedObjects", "inventoryComplete"].filter(key => marker.data?.[key]).map(key => [key, field(key)]));
 		function patch(stringData: Record<string, string>) {
 			return withPrivateJson({ metadata: { uid, resourceVersion: version }, data: null, stringData: { ...inventory, ...stringData,
+				...(stringData.state === "changing" && previousDeployment ? { previousDeployment } : {}),
 				...(selected === "p1" ? {} : { slot: selected, namespaceUid: expectedUid! }) } },
 				path => client("kubectl", ["patch", ...target, "--type=merge", "--patch-file", path, "-o", "jsonpath={.metadata.resourceVersion}"]).trim());
 		}
@@ -168,12 +176,31 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		// A timed-out Helm rollback can leave newer workloads behind even when an older revision still says deployed.
 		if (!Number.isSafeInteger(revision) || revision < 1 ||
 			history.some(row => !Number.isSafeInteger(row.revision) || row.revision > revision)) throw new Error();
-		const values = JSON.parse(client("helm", ["get", "values", release, "-n", namespace, "--revision", String(revision), "-o", "json"]));
+		const valuesAt = (rev: number) => JSON.parse(client("helm", ["get", "values", release, "-n", namespace, "--revision", String(rev), "-o", "json"]));
+		const values = valuesAt(revision);
 		if (values?.bootstrap?.databaseOnly === true) throw new Error();
 		const origin = values.previewSlot;
 		if (!matchesInstalledPreviewSlot(origin?.slot, selected)) throw new Error();
 		const source = previewSource(origin?.branch, origin?.sourceSha);
-		patch({ state: "deployed", ...source, ...previewRun(origin.runId, origin.attempt), revision: String(revision) });
+		const installedWriter = previewRun(origin.runId, origin.attempt);
+		if (verifiedRevision !== undefined) {
+			if (!expectedVersion || revision !== verifiedRevision || !isDeepStrictEqual(installedWriter, writer) ||
+				source.branch !== inputs?.branch || source.sourceSha !== inputs?.source_sha) throw new Error();
+		} else {
+			// Helm can leave a newly installed but unverified revision as deployed. Only an exact prior release can recover.
+			const before = previousDeployment ? JSON.parse(previousDeployment) : undefined;
+			const manifestAt = (rev: number) => client("helm", ["get", "manifest", release, "-n", namespace, "--revision", String(rev)]);
+			if (!before || !Number.isSafeInteger(before.revision) || before.revision < 1 ||
+				!isDeepStrictEqual({ ...source, ...installedWriter, revision: before.revision }, before) ||
+				!history.some(row => row.revision === before.revision && ["deployed", "superseded"].includes(row.status)) ||
+				(revision !== before.revision && (!isDeepStrictEqual(valuesAt(before.revision), values) ||
+					manifestAt(before.revision) !== manifestAt(revision))) ||
+				!completedAttempt(installedWriter.runId, installedWriter.attempt, run, selected, true)) {
+				if (expectedVersion && field("freshDestroy") === "true") patch({ state: "changing", ...writer, freshDestroy: "false" });
+				return;
+			}
+		}
+		patch({ state: "deployed", ...source, ...installedWriter, revision: String(revision) });
 	} catch {
 		throw new Error("PREVIEW_STATE_UNAVAILABLE");
 	}
