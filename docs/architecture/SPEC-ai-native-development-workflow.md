@@ -460,9 +460,9 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
     生产发版必需的缺陷修复与迁移后的删除除外。
   - 迁移后的代码能读取 Helm 历史中所有保留 revision 的部署仓库数据格式；某种旧格式不再被保留的 revision 使用后，
     删除对它的兼容。
-  - 只服务于已不存在状态的代码直接删除，不迁移：旧 release 首次迁移及 `release-migration.json`，`cutover` 与
-    `cutover-rollback`；v0.1.7 的 revision 移出 Helm 历史后，删除 v0.1.7 兼容分支与单 Agent 发布绑定。删除时一并移除本节
-    对应的规则，包括「部署输入」中的旧 release 首次迁移和「回执」中旧 release 迁移的无 tag 记录。
+  - 只服务于已不存在状态的代码直接删除，不迁移：旧 release 首次迁移及 `release-migration.json`；v0.1.7 的 revision
+    移出 Helm 历史后，删除 v0.1.7 兼容分支与单 Agent 发布绑定。删除时一并移除本节对应的规则，包括「部署输入」中的
+    旧 release 首次迁移和「回执」中旧 release 迁移的无 tag 记录。
   - 迁移完成后，目录检查同时列出两类环境适配代码以外的可执行文件，仍只写入回执。
 - **密钥基准**：部署计划与审批复检以 Helm 部署仓库 main 的 `.secrets/prod/` 预渲染。
   Apply 通过审批、镜像检查与 main 复核后，将变更同步到执行器 namespace 的专用 Secret。
@@ -470,8 +470,8 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   预检证据、已采纳的模板验证与实测容量结果独立保存。同步回执只列变化的相对路径和 SHA-256，
   删除项记录原内容摘要。
 - **命令**：只开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟和 `rollback`。
-  `destroy` 继续由部署负责人人工执行；`cutover` 与 `cutover-rollback` 在删除前同样只由部署负责人人工执行。其余运维命令（`publication-status`、
-  `publication-resume`、`reconcile-status`、`scanner`、`warm-nodes`、`cache-plan`、`test`）同样由部署负责人人工执行，
+  `destroy` 继续由部署负责人人工执行。其余运维命令（`publication-status`、`publication-resume`、
+  `reconcile-status`、`scanner`、`warm-nodes`、`cache-plan`、`test`）同样由部署负责人人工执行，
   迁入本仓库后也不加入执行器。
 - **审批模式**按开发和正式发版阶段配置。以下三种情况都经过 `production-approval`。开发阶段
   将 required reviewers 留空，正式发版前将部署负责人配置为 required reviewer。两个 Environment 都只允许 `main`。
