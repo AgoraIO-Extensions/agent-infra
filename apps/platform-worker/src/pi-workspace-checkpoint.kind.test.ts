@@ -24,6 +24,7 @@ import {
 import {
 	type ConversationDispatchStorePortV1,
 	type ConversationNormalizedEventV1,
+	ConversationRuntimeHostError,
 	sessionSandboxFileExchangeTokenV1,
 } from "@agent-infra/platform-core";
 import {
@@ -236,14 +237,91 @@ it("authenticates the Pi checkpoint Worker against the current Pod UID", () => {
 async function until<T>(
 	read: () => Promise<T>,
 	accepted: (value: T) => boolean,
+	options?: { retryPendingCheckpoint: true },
 ) {
 	for (let attempt = 0; attempt < 90; attempt++) {
-		const value = await read();
-		if (accepted(value)) return value;
+		try {
+			const value = await read();
+			if (accepted(value)) return value;
+		} catch (error) {
+			if (
+				!options?.retryPendingCheckpoint ||
+				!(error instanceof ConversationRuntimeHostError) ||
+				error.code !== "WORKSPACE_CHECKPOINT_PENDING" ||
+				!error.retryable
+			)
+				throw error;
+		}
 		await new Promise((resolve) => setTimeout(resolve, 1000));
 	}
 	throw new Error("Pi checkpoint fixture did not converge");
 }
+
+it.each([
+	["WORKSPACE_CHECKPOINT_PENDING", true, 503, 2],
+	["WORKSPACE_CHECKPOINT_PENDING", false, 503, 1],
+	["RUNTIME_UNAVAILABLE", true, 503, 1],
+	["RUNTIME_SERVICE_UNAUTHORIZED", false, 401, 1],
+] as const)(
+	"retries only retryable pending checkpoint status (%s, retryable %s)",
+	async (code, retryable, status, expectedReads) => {
+		const h = runtimeV4Harness();
+		try {
+			Object.assign(h.claim, { executionStatus: "unknown" });
+			Object.assign(h.state, {
+				executionStatus: "unknown",
+				requiredCheckpointSequence: 1,
+			});
+			h.fetcher
+				.mockResolvedValueOnce(
+					Response.json(
+						{
+							schemaVersion: 1,
+							code,
+							retryable,
+							message: "Fixture error",
+							traceId: "trace",
+						},
+						{ status },
+					),
+				)
+				.mockResolvedValueOnce(
+					Response.json({
+						schemaVersion: 3,
+						hostSessionRef: h.state.hostSessionRef,
+						executionId: h.claim.executionId,
+						outcome: "found",
+						status: "completed",
+					}),
+				);
+			const query = h.runtime.runtimeHost.recoverOriginalStatus;
+			assert(query);
+			const read = async () =>
+				query({ ...h.events(await h.authorize()), schemaVersion: 2 });
+			const result = until(
+				read,
+				(value) => value.outcome === "found" && value.status === "completed",
+				{ retryPendingCheckpoint: true },
+			);
+			if (expectedReads === 2)
+				await expect(result).resolves.toMatchObject({
+					outcome: "found",
+					status: "completed",
+				});
+			else await expect(result).rejects.toMatchObject({ code, retryable });
+			expect(h.fetcher).toHaveBeenCalledTimes(expectedReads);
+			for (const [url, init] of h.fetcher.mock.calls) {
+				expect(String(url)).toMatch(/\/status$/);
+				expect(JSON.parse(String(init?.body))).toMatchObject({
+					executionId: h.claim.executionId,
+					requiredCheckpointSequence: 1,
+				});
+			}
+		} finally {
+			h.runtime.close();
+		}
+	},
+);
 
 async function forward(kubeArgs: string[], pod: string, port: number) {
 	const child = spawn(
@@ -284,8 +362,8 @@ async function startModelProxy(
 	script: string,
 	origin: string,
 ) {
-	// Inject only the model fixture process. Keep the Pod spec observed by the
-	// Worker identical to its production allocation.
+	// The containers share loopback. Run the proxy in the Runtime container
+	// so the Pi companion can prove its own process namespace is quiescent.
 	const proxy = spawn(
 		"kubectl",
 		[
@@ -294,7 +372,7 @@ async function startModelProxy(
 			"-i",
 			`pod/${name}`,
 			"-c",
-			"pi-paseo",
+			"runtime",
 			"--",
 			"/usr/local/bin/node",
 			"--input-type=module",
@@ -839,12 +917,14 @@ it
 				const firstStatus = await until(
 					first.read,
 					(value) => value.outcome === "binding_found",
+					{ retryPendingCheckpoint: true },
 				);
 				assert(firstStatus.hostSessionRef);
 				first.accept(firstStatus.hostSessionRef);
 				await until(
 					first.read,
 					(value) => value.outcome === "found" && value.status === "completed",
+					{ retryPendingCheckpoint: true },
 				);
 				lost = execution(2, firstStatus.hostSessionRef);
 				expect((await lost.submit()).result.outcome).toBe("accepted");
@@ -853,14 +933,18 @@ it
 				await until(stats, (value) => value.modelRequests === 2);
 			} else {
 				loseTerminalReply = true;
-				await until(async () => {
-					try {
-						await first.read();
-					} catch (error) {
-						if (!terminalReplyDropped) throw error;
-					}
-					return terminalReplyDropped;
-				}, Boolean);
+				await until(
+					async () => {
+						try {
+							await first.read();
+						} catch (error) {
+							if (!terminalReplyDropped) throw error;
+						}
+						return terminalReplyDropped;
+					},
+					Boolean,
+					{ retryPendingCheckpoint: true },
+				);
 				loseTerminalReply = false;
 				expect(first.h.state.hostSessionRef).toBeNull();
 			}
