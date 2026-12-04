@@ -45,5 +45,10 @@ RUN printf '%s\n' 'DatabaseMirror database.clamav.net' 'DatabaseDirectory /var/l
     && test "$scan_result" = '/etc/alpine-release: OK' \
     && rm -f /tmp/skill-freshclam.conf /var/lib/clamav/freshclam.dat
 
+# The history reader requires the mounted path to be its own realpath.
+# Alpine links /var/run to /run. Keep the API's fixed mount path canonical.
+RUN if [ -L /var/run ]; then test "$(readlink /var/run)" = ../run && unlink /var/run; fi \
+    && mkdir -p /var/run/agent-infra/connections
+
 USER node
 CMD ["node", "dist/index.mjs"]
