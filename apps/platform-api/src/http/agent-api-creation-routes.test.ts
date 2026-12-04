@@ -147,7 +147,7 @@ describe("Agent API creation HTTP", () => {
 		expect(failed.status).toBe(503);
 		expect(await failed.text()).not.toContain("private audit failure");
 	});
-	it("requires one default Key and keyless models for standard creation", () => {
+	it("requires one default Key and keyless models for standard creation", async () => {
 		const value = {
 			...JSON.parse(body),
 			schemaVersion: 3,
@@ -166,7 +166,20 @@ describe("Agent API creation HTTP", () => {
 				defaultReasoningLevel: "low",
 			},
 		};
+		const f = fixture();
+		const create = (requestBody: unknown) =>
+			f.app.request("/api/v2/agents", {
+				method: "POST",
+				headers,
+				body: JSON.stringify(requestBody),
+			});
 		expect(AgentApiCreationRequestV1Schema.safeParse(value).success).toBe(true);
+		expect((await create(value)).status).toBe(201);
+		f.create.mockClear();
+		const missing = await create({ ...value, defaultRelayKey: undefined });
+		expect(missing.status).toBe(400);
+		expect(await missing.json()).toMatchObject({ code: "INVALID_REQUEST" });
+		expect(f.create).not.toHaveBeenCalled();
 		for (const bad of [
 			{ ...value, schemaVersion: 2 },
 			{ ...value, defaultRelayKey: undefined },

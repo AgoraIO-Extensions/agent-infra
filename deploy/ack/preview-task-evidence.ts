@@ -3,7 +3,7 @@ import { renameSync, writeFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { matchesInstalledPreviewSlot, previewNamespace, type PreviewSlot } from "./preview-slot.ts";
 import { safeId, sha256, type AdmissionProof, type TaskHandle } from "./preview-task-journey.ts";
-import { requireAcceptanceAgentBody } from "./task-acceptance-provision.ts";
+import { requirePreviewAcceptanceAgentBody } from "./task-acceptance-provision.ts";
 
 export const previewTaskTemplates = ["opencode", "codex", "claude", "pi"] as const;
 export const previewNewAgent = "preview-new-agent";
@@ -22,7 +22,7 @@ type TaskInput = {
 	application?: unknown;
 };
 
-export function parsePreviewTaskInput(value: unknown, invalid: string) {
+export function parsePreviewTaskInput(value: unknown, invalid: string, prepareAgentSchema?: () => void) {
 	assert(value && typeof value === "object" && !Array.isArray(value), invalid);
 	const { owner, agents, recheck, previewCreate, application } = value as TaskInput;
 	assert(!application && !Object.hasOwn(value, "previewSample") && agents &&
@@ -30,10 +30,10 @@ export function parsePreviewTaskInput(value: unknown, invalid: string) {
 		(recheck == null || [recheck.run, recheck.attempt].every(part => typeof part === "string" && /^[1-9][0-9]{0,19}$/u.test(part))) &&
 		(!previewCreate || previewTaskTemplates.includes(previewCreate.template) &&
 			typeof previewCreate.key === "string" && /^accept-[a-f0-9]{32}$/u.test(previewCreate.key)), invalid);
-	if (previewCreate && !recheck) requireAcceptanceAgentBody(previewCreate.template, previewCreate.body, invalid);
 	const checks = previewTaskTemplates.map(template => ({ id: template as string, template, agent: agents[template]! }));
 	assert(checks.every(({ agent }) => safeId(agent?.agentId) && (agent.submitAs === "owner" || (recheck && agent.submitAs === "other"))) &&
 		new Set(checks.map(({ agent }) => agent.agentId)).size === checks.length, invalid);
+	if (previewCreate && !recheck) requirePreviewAcceptanceAgentBody(previewCreate.template, previewCreate.body, invalid, prepareAgentSchema);
 	return { owner, recheck, previewCreate, checks };
 }
 
