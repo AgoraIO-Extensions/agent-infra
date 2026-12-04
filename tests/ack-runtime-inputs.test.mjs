@@ -5024,6 +5024,7 @@ for (const outcome of [
 	"adopted-old",
 	"receipt-drift",
 	"stale-mount",
+	"activation-unknown",
 ]) {
 	test(`4405 first adoption uses the assembled Chart and real readiness getter: ${outcome}`, async (t) => {
 		const { f, namespace, trusted, entry, activeImage, sourceBytes } =
@@ -5167,7 +5168,19 @@ export const workloadInput={
 						JSON.stringify({
 							schemaVersion: 1,
 							sourceSha: previousSource,
-							profiles: [],
+							profiles:
+								outcome === "adopted-old"
+									? [
+											{
+												schemaVersion: 1,
+												imageDigest: previousDigest,
+												resourceProfileRef: f.capacity.resourceProfileRef,
+												resourceConfigurationHash: "a".repeat(64),
+												maximumConcurrentExecutions: 1,
+												conformanceEvidenceHash: "b".repeat(64),
+											},
+										]
+									: [],
 						}),
 					),
 				},
@@ -5274,8 +5287,16 @@ export const workloadInput={
 						: Buffer.from(encoded, "base64"),
 				);
 		};
-		const nodeEnv = (dir) => ({
+		const nodeEnv = (dir, component) => ({
 			...process.env,
+			...Object.fromEntries(
+				get("deployment", `agent-infra-${component}`)
+					.spec.template.spec.containers.find(
+						(item) => item.name === `platform-${component}`,
+					)
+					.env.filter((entry) => typeof entry.value === "string")
+					.map((entry) => [entry.name, entry.value]),
+			),
 			AGENT_INFRA_WORKER_PACKAGE_ROOT: join(repositoryRoot, "packages"),
 			AGENT_INFRA_CACHE_PLAN_COLLECTOR: "true",
 			PLATFORM_WORKER_NAMESPACE: namespace,
@@ -5285,7 +5306,6 @@ export const workloadInput={
 			PLATFORM_WORKER_DEPLOYMENT_MODULE: pathToFileURL(
 				join(dir, "deployment.mjs"),
 			).href,
-			AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE: `${codexRepository}@${entry.imageDigest}`,
 		});
 		const baselineDir = join(directory, "baseline-pod");
 		expose("worker", baselineDir);
@@ -5299,7 +5319,7 @@ export const workloadInput={
 				],
 				{
 					cwd: join(repositoryRoot, "apps/platform-worker"),
-					env: nodeEnv(baselineDir),
+					env: nodeEnv(baselineDir, "worker"),
 					encoding: "utf8",
 				},
 			).trim(),
@@ -5316,6 +5336,8 @@ export const workloadInput={
 					assert.equal(item.catalogRevision, entry.configurationRevision);
 					publications.push(item);
 					order.push(component);
+					if (component === "activate" && outcome === "activation-unknown")
+						throw new Error("activation response lost");
 					return JSON.stringify([
 						{
 							...item,
@@ -5340,7 +5362,7 @@ export const workloadInput={
 						input,
 						encoding: "utf8",
 						cwd: join(repositoryRoot, "apps/platform-worker"),
-						env: nodeEnv(dir),
+						env: nodeEnv(dir, component),
 						stdio: ["pipe", "pipe", "pipe"],
 					},
 				);
@@ -5491,10 +5513,17 @@ export const workloadInput={
 			afterWrite: () => {},
 		};
 		const result = recoverOriginalCodex(adoption);
-		if (outcome.startsWith("adopted")) {
-			const receipt = await result;
-			assert.equal(receipt.status, "active");
-			assert.equal(receipt.observedRevision, 31);
+		if (outcome.startsWith("adopted") || outcome === "activation-unknown") {
+			if (outcome === "activation-unknown")
+				await assert.rejects(
+					result,
+					/RUNTIME_INPUT_RECOVERY_CATALOG_UNCONFIRMED/u,
+				);
+			else {
+				const receipt = await result;
+				assert.equal(receipt.status, "active");
+				assert.equal(receipt.observedRevision, 31);
+			}
 			assert.deepEqual(order, [
 				"check",
 				"claim",
@@ -5540,7 +5569,7 @@ export const workloadInput={
 		});
 		assert.equal(
 			status.status,
-			outcome.startsWith("adopted")
+			outcome.startsWith("adopted") || outcome === "activation-unknown"
 				? "active"
 				: successor
 					? "prepared"
