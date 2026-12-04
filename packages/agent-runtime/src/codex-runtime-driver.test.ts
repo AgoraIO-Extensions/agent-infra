@@ -9073,6 +9073,115 @@ describe("Codex Runtime Driver", () => {
 		});
 	});
 
+	it.each(["commentary", null])(
+		"keeps Codex commentary distinct when the start phase is %s",
+		async (startPhase) => {
+			const directory = await runtimeDirectory();
+			const bridge = new TestCodexBridge();
+			const driver = await openDriver(join(directory, "driver.json"), bridge);
+			drivers.push(driver);
+			const command = submitCommand();
+			const accepted = await driver.execute(command);
+			const text = async () =>
+				(
+					await driver.replayEvents(
+						accepted.nativeSessionRef,
+						command.executionId,
+					)
+				)
+					.filter((event) => event.type === "text")
+					.map(({ schemaVersion, payload }) => ({ schemaVersion, payload }));
+
+			await bridge.emitFrame({
+				method: "item/started",
+				params: {
+					threadId: bridge.nativeThreadId,
+					turnId: bridge.nativeTurnId,
+					item: {
+						type: "agentMessage",
+						id: "codex-native-item-private",
+						text: "",
+						phase: startPhase,
+					},
+				},
+			});
+			await bridge.emitAgentMessageDelta("interim ");
+			await vi.waitFor(async () =>
+				expect(await text()).toEqual([
+					{
+						schemaVersion: 2,
+						payload:
+							startPhase === null
+								? {
+										delta: "interim ",
+										phase: "pending",
+										itemRef: expect.any(String),
+									}
+								: { delta: "interim ", phase: "commentary" },
+					},
+				]),
+			);
+			await bridge.emitFrame({
+				method: "item/completed",
+				params: {
+					threadId: bridge.nativeThreadId,
+					turnId: bridge.nativeTurnId,
+					item: {
+						type: "agentMessage",
+						id: "codex-native-item-private",
+						text: "interim update",
+						phase: "commentary",
+					},
+				},
+			});
+			await bridge.emitFrame({
+				method: "item/completed",
+				params: {
+					threadId: bridge.nativeThreadId,
+					turnId: bridge.nativeTurnId,
+					item: {
+						type: "agentMessage",
+						id: "completed-answer",
+						text: "answer",
+						phase: "final_answer",
+					},
+				},
+			});
+			await vi.waitFor(async () =>
+				expect(await text()).toEqual([
+					{
+						schemaVersion: 2,
+						payload:
+							startPhase === null
+								? {
+										delta: "interim ",
+										phase: "pending",
+										itemRef: expect.any(String),
+									}
+								: { delta: "interim ", phase: "commentary" },
+					},
+					...(startPhase === null
+						? [
+								{
+									schemaVersion: 2,
+									payload: {
+										delta: "",
+										phase: "commentary",
+										itemRef: expect.any(String),
+									},
+								},
+							]
+						: []),
+					{
+						schemaVersion: 2,
+						payload: { delta: "update", phase: "commentary" },
+					},
+					{ schemaVersion: 1, payload: { delta: "answer" } },
+				]),
+			);
+		},
+	);
+
 	it("records a completed agent message that the native release never streamed", async () => {
 		const directory = await runtimeDirectory();
 		const bridge = new TestCodexBridge();
