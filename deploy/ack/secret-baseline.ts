@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { gzipSync, gunzipSync } from "node:zlib";
+import { brotliCompressSync, brotliDecompressSync, constants as zlib, gzipSync, gunzipSync } from "node:zlib";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 
 import { adoptionKeys, profileKey } from "./preflight-results.ts";
@@ -75,10 +75,13 @@ const secretBytes = 1024 * 1024;
 const maxDecodedBytes = 12 * secretBytes;
 type History = Record<string, Files>;
 
-function pack(value: Files | History): Buffer {
+function pack(value: Files | History, encoding: "gzip" | "brotli" = "gzip"): Buffer {
 	const bytes = Buffer.from(JSON.stringify(value));
 	if (bytes.length > maxDecodedBytes) throw new Error("secret baseline or required history exceeds decoded size limit");
-	return gzipSync(bytes);
+	return encoding === "gzip" ? gzipSync(bytes) : brotliCompressSync(bytes, {
+		// History repeats materials beyond gzip's 32 KiB window.
+		params: { [zlib.BROTLI_PARAM_QUALITY]: 5, [zlib.BROTLI_PARAM_LGWIN]: 24 },
+	});
 }
 
 function decodeBase64(encoded: unknown): Buffer {
@@ -88,8 +91,17 @@ function decodeBase64(encoded: unknown): Buffer {
 	return bytes;
 }
 
-function unpack(bytes: Buffer, compressed: boolean): unknown {
-	const json = compressed ? gunzipSync(bytes, { maxOutputLength: maxDecodedBytes }) : bytes;
+function unpack(bytes: Buffer, encoding?: "gzip" | "brotli"): unknown {
+	let json = bytes;
+	if (encoding === "gzip") json = gunzipSync(bytes, { maxOutputLength: maxDecodedBytes });
+	if (encoding === "brotli") {
+		// @types/node omits the native info result overload.
+		const { buffer, engine } = brotliDecompressSync(bytes, {
+			maxOutputLength: maxDecodedBytes, info: true,
+		}) as unknown as { buffer: Buffer; engine: { bytesWritten: number } };
+		if (engine.bytesWritten !== bytes.length) throw new Error();
+		json = buffer;
+	}
 	const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(json);
 	const value: unknown = JSON.parse(text);
 	// The writer uses JSON.stringify. A round trip detects members that parsing silently collapsed.
@@ -109,16 +121,19 @@ function readCluster(kubectl: Kubectl): { files: Files; history: History; resour
 		if (typeof data !== "object" || Array.isArray(data)) throw new Error();
 		const keys = Object.keys(data);
 		if (keys.length === 0) return { files: {}, history: {}, resourceVersion };
-		if (keys.some(key => key !== "files.json" && key !== "files.gz" && key !== "history.gz")) throw new Error();
+		if (keys.some(key => !["files.json", "files.gz", "history.gz", "history.br"].includes(key))) throw new Error();
 		const compressed = Object.hasOwn(data, "files.gz");
 		if (compressed === Object.hasOwn(data, "files.json")) throw new Error();
 		const current = decodeBase64(data[compressed ? "files.gz" : "files.json"]);
-		const archive = Object.hasOwn(data, "history.gz") ? decodeBase64(data["history.gz"]) : undefined;
+		const brotliHistory = Object.hasOwn(data, "history.br");
+		const gzipHistory = Object.hasOwn(data, "history.gz");
+		if (brotliHistory && gzipHistory) throw new Error();
+		const archive = brotliHistory || gzipHistory ? decodeBase64(data[brotliHistory ? "history.br" : "history.gz"]) : undefined;
 		if (current.length + (archive?.length ?? 0) > secretBytes) throw new Error();
 
-		const files = unpack(current, compressed);
+		const files = unpack(current, compressed ? "gzip" : undefined);
 		validateFiles(files);
-		const history = archive ? unpack(archive, true) : {};
+		const history = archive ? unpack(archive, brotliHistory ? "brotli" : "gzip") : {};
 		if (!history || typeof history !== "object" || Array.isArray(history)) throw new Error();
 		for (const [hash, archived] of Object.entries(history)) {
 			validateFiles(archived);
@@ -199,15 +214,20 @@ export function syncSecretBaseline(
 			history[hash] = archived;
 		}
 		const packed = pack(wanted);
-		const archive = Object.keys(history).length ? pack(history) : undefined;
+		let archive = Object.keys(history).length ? pack(history) : undefined;
+		let archiveKey = "history.gz";
+		if (archive && packed.length + archive.length > secretBytes) {
+			archive = pack(history, "brotli");
+			archiveKey = "history.br";
+		}
 		if (packed.length + (archive?.length ?? 0) > secretBytes) throw new Error("secret baseline and required history exceed Kubernetes Secret size limit");
 		admitDeployment();
 		try {
-			// The existing field manager drops its legacy files.json key in this apply.
+			// The existing field manager drops replaced encoding keys in this apply.
 			kubectl(["apply", "--server-side", "--field-manager=secret-baseline", "-f", "-"], JSON.stringify({
 				apiVersion: "v1", kind: "Secret", type: "Opaque",
 				metadata: { name, namespace, ...(stored ? { resourceVersion: stored.resourceVersion } : {}) },
-				data: { "files.gz": packed.toString("base64"), ...(archive ? { "history.gz": archive.toString("base64") } : {}) },
+				data: { "files.gz": packed.toString("base64"), ...(archive ? { [archiveKey]: archive.toString("base64") } : {}) },
 			}));
 		} catch (error) {
 			// A failed client can lose the server's acknowledgement. Reconcile this write once.
