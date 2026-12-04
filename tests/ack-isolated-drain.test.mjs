@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parse, parseAllDocuments } from "yaml";
+import { validateWorkflowDocuments } from "../.github/scripts/verify-workflow-policy.mjs";
 import { requiredInputs } from "../deploy/ack/bootstrap-inputs.ts";
 import {
 	runCoreDrain,
@@ -42,6 +43,30 @@ const docs = (manifest) =>
 const b64 = (value) => Buffer.from(value).toString("base64");
 const key = (object) => `${object.kind}/${object.metadata.name}`;
 const digest = (value) => createHash("sha256").update(value).digest("hex");
+
+test("the maintenance workflow guard requires all three fixed drain commands", () => {
+	const directory = new URL("../.github/workflows/", import.meta.url);
+	const workflows = Object.fromEntries(
+		readdirSync(directory)
+			.filter((name) => name.endsWith(".yml"))
+			.map((name) => [
+				name,
+				parse(readFileSync(new URL(name, directory), "utf8")),
+			]),
+	);
+	assert.deepEqual(validateWorkflowDocuments(workflows), []);
+	const command =
+		workflows["maintain-ack-4405.yml"].on.workflow_dispatch.inputs.command;
+	const original = command.options;
+	for (const name of ["plan-core-drain", "drain-core", "core-drain-status"]) {
+		command.options = original.filter((option) => option !== name);
+		assert.match(
+			validateWorkflowDocuments(workflows).join("\n"),
+			/Isolated ACK maintenance requires/u,
+			name,
+		);
+	}
+});
 
 test("the fixed maintenance status command uses the protected source and reads the original release", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "isolated-core-status-"));
