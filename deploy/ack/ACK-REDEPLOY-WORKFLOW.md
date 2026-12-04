@@ -1290,7 +1290,7 @@ Driver duration 与 PostgreSQL、Worker、浏览器时钟分别记录；缺少�
 
 ### 原 SIG Core 隔离安装维护
 
-发布 Agent 从受保护的 `main` 手动运行 `Maintain isolated ACK Codex trial`。三个命令共用
+发布 Agent 从受保护的 `main` 手动运行 `Maintain isolated ACK Codex trial`。各命令共用
 `maintain-ack-4405` 队列，固定 ACK namespace `ack-community-m1-4405` 和 Helm release
 `ack4519-d215`。本入口绑定原 namespace UID、`kube-system` UID 和 namespace 的
 `agent-infra.agora.io/bootstrap-id`，可用 `status` 读取脱敏回执。
@@ -1379,14 +1379,58 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 若既有授权无法限制临时 Secret 的读写范围，保留资格启用缺口用于现场核对。
 私有文件和子进程输出留在该次执行器的私有临时目录，候选采用回执按以下合同交付。
 
+#### 固定恢复候选的发布顺序
+
+发布 Agent 为原安装具名回执目标授予下述最小权限，向原维护供给加入
+`codex-recovery-job.json`，再从受保护 main 执行 `qualify-codex-recovery`。
+该 job 继续引用原资格用途凭据，镜像绑定来自固定恢复修复的官方发布
+`46897568586/1`。App 与原活动 Codex 继续沿 `maintenance.json` 独立核对。
+具名回执先登记本次测量操作；已有登记时应沿原操作核实，不能重新发起测量。
+
+在原安装的 [r30 首次装配](./ISOLATED-PUBLICATION-ASSEMBLY.md)完成后，发布者通过原私有
+供给在 `ack4405-maintenance` 加入具名
+`codex-recovery-adoption.json`。该文件包含 `schemaVersion: 1`、`executorSource`（制定计划时
+受保护 main 的完整 SHA）、`candidateOperation`（资格 workflow 的 `run/attempt`）、具名
+`publicationId`、原 C1 的 `pvc.name` 和 `pvc.uid`，以及从原 Worker 策略读取的 `capacity`。
+容量对象使用 `schemaVersion: 1`、`resourceProfileRef`、`resources`，按实际策略提供
+`storageSize`、`storageClassName`、`workspaceSnapshotEgress` 和
+`sessionRuntimePlacement`。App、RuntimeHost 和活动 Codex 继续核对 `maintenance.json`。
+发布者确认原 C1 停止，原 PVC 绑定仍一致，开窗期间协调其他原目标写入者。
+
+1. 在受保护 main 派发 `maintain-ack-4405.yml` 的 `plan-codex-recovery`。执行器确认
+   r30 仍为部署基线，r31 明确缺失，现场对象与 r30 清单一致。从具名候选回执复核原字节，
+   `runtime-inputs` 用真实时钟生成拟采用的 schema v2 记录和候选容量。原 API 镜像使用实际
+   model binding 计算候选 readiness 引用。计划通过候选 Secret 的 CAS 锁定同一候选、
+   采用字节、`validationRef` 和 r31 渲染指纹，回执状态为 `planned`。
+2. 私有供给维护者把计划的 `validationRef` 写入同一 `publicationId` 的原授权供给。原管理员
+   从原同源入口确认该候选仍获批准后，创建 prepared 记录。所有后续操作沿用该计划；
+   已有计划或计划过期、漂移时停止并回读原操作。main 正常推进时保留原供给的
+   `executorSource` 和原批准引用。采用和状态查询各自核验本次受保护 main 的执行提交，
+   并独立记录计划、采用或查询的完整 SHA。
+3. 在同一队列派发 `adopt-codex-recovery`。执行器从具名目标恢复计划中的验证字节，
+   核对原批准引用、prepared 记录和剩余有效期。写前复读 r30 清单中的全部现场对象，拒绝
+   范围外漂移。按原资源版本 CAS 标记采用尝试，再复读 r30/r31、现场对象和 prepared。
+   Helm 应用前将实际渲染与获准指纹核对，保持迁移和其他 hooks 关闭并保留 release 历史。
+4. r31 回读应匹配计划。逐个 Ready API/Worker Pod 回读实际生效的模板绑定、原始采用
+   字节和容量，并核对 API readiness 引用。回读通过且原 PVC UID 一致后，沿同一 prepared
+   记录激活目录。已停止的原 C1 继续通过原授权入口恢复。
+5. 响应不明时派发同一 workflow 的 `codex-recovery-status`，查询原计划或采用登记、
+   r31 和原发布记录。已有采用尝试会拒绝再次写入。按回读状态安排恢复，保留原 Helm
+   历史和 PVC。
+
+采用窗口内给原维护身份补齐原 namespace 的 Helm 后继升级权限、具名 C1 PVC 只读权限，
+以及 API/Worker Ready Pod 读回与具名发布通道所需的 `pods/exec`。复用首次装配的
+Helm 权限约束和保留历史规则。窗口结束撤回新增的短时写入权限。
+
 #### 候选回执交付合同
 
 原安装供给维护者通过原私有渠道预置 `ack-community-m1-4405` 内的具名 Secret
-`ack4405-codex-candidate-receipt`。受保护 main 上的 `ack-4405-maintenance` OIDC 主体
-负责向该目标交付，使用该命名空间内对该 Secret 的 `get`、`patch`，以
-`resourceNames` 限定。原正式发布执行身份仅需该目标的具名 `get`，把读取的原始字节
-写入发布进程私有临时文件供 `runtime-inputs` 消费。两端无需为交付取得 Secret 的
-`list`、`watch`、`create` 或 `delete` 权限，原 `ack4405-maintenance` 输入继续只读。
+`ack4405-codex-candidate-receipt`，使用可变 `Opaque` 类型及与本安装一致的
+`agent-infra.agora.io/bootstrap-id` 标签。受保护 main 上的 `ack-4405-maintenance` OIDC 主体
+执行资格交付、计划和采用时，使用该命名空间内对该 Secret 的 `get`、`patch`，按
+`resourceNames` 限定。只读状态命令和原正式 publisher 查询身份对此目标只需具名 `get`。
+读取的原始字节写入发布进程私有临时文件供 `runtime-inputs` 消费。交付无需 Secret 的
+`list`、`watch`、`create` 或 `delete` 权限，原 `ack4405-maintenance` 输入保持只读。
 
 测量前固定原操作引用（workflow run 与 attempt）、安装与 namespace UID、候选来源和
 `linux/amd64` Digest。证据按原验证生命周期确定有效期。完成后用目标 UID、resourceVersion
@@ -1397,4 +1441,4 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 各文件的原始字节摘要，匹配后才能报告交付成功。失败、错绑定、已过期或交付无法确认时
 保持不可采用。异常退出后依原规则清理临时凭据；若写入结果不明，以原操作引用回读具名
 目标核实原提交，禁止以新测量重发。发布侧读取时复核同一组绑定、摘要与有效期，再进入
-原正式采用检查。
+原正式采用检查。已确认交付但后来过期的回执保留原操作和字节供核查，采用器拒绝过期证据。
