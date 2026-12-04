@@ -1492,6 +1492,7 @@ export class PostgresWecomChannelV1
 				from platform.wecom_receipts candidate
 				where candidate.connection_bot_id is not null
 				  and candidate.delivery_status = 'claimed'
+				  and candidate.stream_status<>'notice_sending'
 				  and not exists (
 						select 1
 						from platform.wecom_connections w
@@ -1578,10 +1579,11 @@ export class PostgresWecomChannelV1
     left join lateral (select case when m.status='failed' or s.status='failed' then 'failed' when s.status='succeeded' then 'accepted' else 'pending' end as supplement_state,m.failure_code as supplement_failure_code from platform.outbox_items s left join platform.conversation_messages m on m.message_id=s.payload->>'messageId' and m.conversation_id=r.conversation_id where s.request_id=r.id and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=r.execution_id limit 1) supplementing on true
     where platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
       and ${wecomContentOpen(sql)}
-      and ${receiptConnectionCurrent(sql, this.#connectionHolderId, true)} and (r.delivery_status='pending' or (r.delivery_status='claimed' and r.lease_until<=now())) and (r.acceptance_status!='accepted' or (supplementing.supplement_state is not null and supplementing.supplement_state<>'pending') or (supplementing.supplement_state is null and ((merging.merged and (owner.has_text or not exists (select 1 from platform.outbox_items o where o.id='conversation:turn:' || r.execution_id and o.status='pending' and o.attempt_count=0 and o.delivery_fence=0 and o.available_at>clock_timestamp()))) or ready.answer_ready)) or (r.stream_status='open' and ${wecomStreamDeadline(sql)}<=now()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond'))) order by r.created_at limit 1 for update of r skip locked`;
+      and ${receiptConnectionCurrent(sql, this.#connectionHolderId, true)} and (r.delivery_status='pending' or (r.delivery_status='claimed' and r.lease_until<=now())) and (r.acceptance_status!='accepted' or (supplementing.supplement_state is not null and supplementing.supplement_state<>'pending') or (supplementing.supplement_state is null and ((merging.merged and (owner.has_text or not exists (select 1 from platform.outbox_items o where o.id='conversation:turn:' || r.execution_id and o.status='pending' and o.attempt_count=0 and o.delivery_fence=0 and o.available_at>clock_timestamp()))) or ready.answer_ready)) or r.stream_status='notice_sending' or (r.stream_status='open' and ${wecomStreamDeadline(sql)}<=now()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond'))) order by r.created_at limit 1 for update of r skip locked`;
 			if (!row) return null;
 			if (
 				row.scope.kind === "wecom_bot" &&
+				row.stream_status === "open" &&
 				row.acceptance_status === "accepted" &&
 				!row.answer_ready &&
 				!row.merged &&
@@ -1665,6 +1667,9 @@ export class PostgresWecomChannelV1
 				replyHandle: row.reply_handle,
 				replyExpiresAt: row.reply_deadline.toISOString(),
 				...(leased.stream_status !== "open" ? { streamClosed: true } : {}),
+				...(leased.stream_status === "notice_sending"
+					? { noticeUnsubmitted: true as const }
+					: {}),
 				taskBoundary: parseTaskAuthorizationBoundaryV1(row.task_boundary),
 				...(row.connection_authorization_fact
 					? { connectionAuthorizationFact: row.connection_authorization_fact }
@@ -1749,24 +1754,31 @@ export class PostgresWecomChannelV1
 	async defer(
 		claim: WecomDeliveryClaimV1,
 		delayMs: number,
-		mode?: "unsubmitted" | "stream_ack_unknown",
+		mode?: "unsubmitted" | "notice_unsubmitted" | "stream_ack_unknown",
 	): Promise<void> {
 		if (!Number.isSafeInteger(delayMs) || delayMs < 0 || delayMs > 60_000)
 			throw new TaskAuthorizationStoreError();
+		if (mode === "notice_unsubmitted") {
+			// Preserve the winning window notice. Only sending + notice_sending is ambiguous.
+			await this
+				.#sql`update platform.wecom_receipts r set delivery_status='claimed',
+				lease_until=least(${wecomStreamDeadline(this.#sql)},now()+(${delayMs}::bigint*interval '1 millisecond')),updated_at=now()
+				where r.id=${claim.receiptId} and r.fence=${claim.fence}
+					and r.actor_id=${claim.actorId} and r.scope=${this.#sql.json({ ...claim.scope })}
+					and r.delivery_status='sending' and r.stream_status='notice_sending' and r.final_route is null`;
+			return;
+		}
 		if (mode) {
 			const blockedByStreamAck = mode === "stream_ack_unknown";
 			await this.#sql.begin(async (sql) => {
 				const [receipt] = await sql`
 					update platform.wecom_receipts r
 					set delivery_status='claimed',final_route=null,
-						stream_status=case when r.stream_status='notice_sending' then 'open' else r.stream_status end,
 						lease_until=case when ${blockedByStreamAck} then greatest(${wecomStreamDeadline(sql)},now())
 							else now()+(${delayMs}::bigint*interval '1 millisecond') end, updated_at=now()
 					where r.id=${claim.receiptId} and r.fence=${claim.fence}
 						and r.actor_id=${claim.actorId} and r.scope=${sql.json({ ...claim.scope })}
-						and (${unsubmittedReceipt(sql, !blockedByStreamAck)} or
-							(not ${blockedByStreamAck} and r.delivery_status='sending'
-							and r.stream_status='notice_sending' and r.final_route is null))
+						and ${unsubmittedReceipt(sql, !blockedByStreamAck)}
 					returning r.id`;
 				if (receipt)
 					await sql`delete from platform.wecom_receipt_media where receipt_id=${claim.receiptId} and status='pending'`;
@@ -1822,6 +1834,7 @@ export class PostgresWecomChannelV1
 		return this.#sql.begin(async (sql) => {
 			if (
 				intent === "window_notice" &&
+				!claim.noticeUnsubmitted &&
 				!(await this.#canPrepareNativeWindowNotice(sql, claim, unsubmitted))
 			)
 				return "stale";
@@ -1830,7 +1843,7 @@ export class PostgresWecomChannelV1
     where a.id=r.scope->>'agentId' and a.authorization_revision=r.authorization_revision and c.configuration->>'channelRevision'=${claim.channelRevision} and r.channel_revision=${claim.channelRevision}
    ) as current from platform.wecom_receipts r where r.id=${claim.receiptId} and r.fence=${claim.fence} and r.actor_id=${claim.actorId} and r.scope=${sql.json({ ...claim.scope })}
      and ${unsubmitted ? unsubmittedReceipt(sql) : sql`r.delivery_status='claimed'`}
-     and ${wecomContentOpen(sql)} and r.lease_until>now() and r.stream_status='open' and ${wecomStreamDeadline(sql)}>now() and (r.connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update of r`;
+     and ${wecomContentOpen(sql)} and r.lease_until>now() and r.stream_status=${claim.noticeUnsubmitted ? "notice_sending" : "open"} and ${wecomStreamDeadline(sql)}>now() and (r.connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update of r`;
 			if (!row) return "stale";
 			if (!row.current) return "changed";
 			if (unsubmitted)

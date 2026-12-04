@@ -980,6 +980,8 @@ export interface WecomDeliveryClaimV1 {
 	readonly answerReady?: boolean;
 	/** The original passive stream was closed by a notice or a confirmed protocol refusal. */
 	readonly streamClosed?: boolean;
+	/** A window notice was prepared and the sender confirmed it was never submitted. */
+	readonly noticeUnsubmitted?: true;
 	/**
 	 * 此消息与其他消息共用一个初始 Turn，另一条原消息承担结果。
 	 */
@@ -1065,7 +1067,7 @@ export interface WecomDeliveryStorePortV1 {
 	defer(
 		claim: WecomDeliveryClaimV1,
 		delayMs: number,
-		mode?: "unsubmitted" | "stream_ack_unknown",
+		mode?: "unsubmitted" | "notice_unsubmitted" | "stream_ack_unknown",
 	): Promise<void>;
 	/**
 	 * #3377：有效期将尽仍不能完成复核时，为不含业务内容的固定失败说明把回执推进到 `sending`。
@@ -1462,6 +1464,19 @@ export function createWecomDeliveryV1(dependencies: {
 			claim.traceId ?? claim.receiptId,
 		);
 	}
+	async function deferUnsubmittedNotice(claim: WecomDeliveryClaimV1) {
+		const remaining = Date.parse(claim.replyExpiresAt) - clock();
+		if (remaining <= 0) {
+			await dependencies.store.finish(claim, "expired_unaccepted");
+			return;
+		}
+		await dependencies.store.defer(
+			claim,
+			Math.min(wecomRevalidationBackoffMsV1(claim.fence), remaining),
+			"notice_unsubmitted",
+		);
+	}
+
 	/**
 	 * #3377：有效期结束前 30 秒仍不能完成复核时，改发不含业务内容的固定失败说明（内部错误类，
 	 * 附追踪编号）并结束 stream，不静默过期。Store 只按已持久的事实核对回执、连接持有者与修订；
@@ -1482,7 +1497,10 @@ export function createWecomDeliveryV1(dependencies: {
 			return;
 		}
 		if (prepared === "stale") {
-			if (unsubmitted) await dependencies.store.defer(claim, 0, unsubmitted);
+			if (claim.noticeUnsubmitted)
+				await dependencies.store.finish(claim, "expired_unaccepted");
+			else if (unsubmitted)
+				await dependencies.store.defer(claim, 0, unsubmitted);
 			return;
 		}
 		let status: Awaited<ReturnType<WecomSendPortV1["send"]>>;
@@ -1509,12 +1527,11 @@ export function createWecomDeliveryV1(dependencies: {
 		} catch {
 			status = "unknown";
 		}
-		if (claim.nativeStream && status === "retry_unsubmitted") {
-			await dependencies.store.defer(
-				claim,
-				wecomRevalidationBackoffMsV1(claim.fence),
-				"unsubmitted",
-			);
+		if (
+			claim.nativeStream &&
+			(status === "retry_unsubmitted" || status === "revalidation_unavailable")
+		) {
+			await deferUnsubmittedNotice(claim);
 			return;
 		}
 		await dependencies.store.finish(
@@ -1568,6 +1585,12 @@ export function createWecomDeliveryV1(dependencies: {
 			const claim = await dependencies.store.claim();
 			if (!claim) return false;
 			const expiresAt = Date.parse(claim.replyExpiresAt);
+			if (claim.noticeUnsubmitted) {
+				if (expiresAt <= clock())
+					await dependencies.store.finish(claim, "expired_unaccepted");
+				else await deliverRevalidationNotice(claim, false);
+				return true;
+			}
 			const closed = claim.streamClosed === true || expiresAt <= clock();
 			const ownsResult =
 				claim.acceptanceStatus === "accepted" &&
@@ -1782,6 +1805,15 @@ export function createWecomDeliveryV1(dependencies: {
 				});
 			} catch {
 				status = "unknown";
+			}
+			if (
+				claim.nativeStream &&
+				intent === "window_notice" &&
+				(status === "retry_unsubmitted" ||
+					status === "revalidation_unavailable")
+			) {
+				await deferUnsubmittedNotice(claim);
+				return true;
 			}
 			if (status === "revalidation_unavailable" && !active) {
 				await retryRevalidation(
