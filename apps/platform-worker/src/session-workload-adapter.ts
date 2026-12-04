@@ -1,9 +1,4 @@
-import {
-	createHash,
-	createHmac,
-	type KeyObject,
-	randomUUID,
-} from "node:crypto";
+import { createHash, type KeyObject, randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -45,6 +40,7 @@ import {
 	type SessionSandboxReserveExecutorStartupV1,
 	type SessionSandboxResourceIdentityV1,
 	type SessionSandboxStopReceiptV1,
+	sessionSandboxTransportTokenV1,
 	type TaskPrincipalV1,
 	validateSessionRuntimePlacementV1,
 } from "@agent-infra/platform-core";
@@ -111,6 +107,7 @@ import {
 	agentPodSecurityContext,
 	matchesResources,
 	ownerLabel,
+	quantityRatio,
 	workloadImagePullSpecV1,
 	workloadResourceNameV1,
 } from "./kubernetes-runtime-comparison.js";
@@ -134,6 +131,13 @@ import {
 	isFileExchangeOriginV1,
 	isWorkloadFileExchangeEgressCurrentV1,
 } from "./workload-runtime-auth.js";
+import {
+	addWorkspaceCheckpointRestoreV1,
+	type CheckpointPodSettingsV1,
+	checkpointRestoreCommandV1,
+	checkpointRestoreContainerV1,
+	observeWorkspaceCheckpointRestoreV1,
+} from "./workspace-checkpoint-pod.js";
 import {
 	applyWorkspaceSnapshotProjectionV1,
 	type WorkspaceSnapshotPodProjectionV1,
@@ -219,9 +223,11 @@ export function sessionSandboxServiceTokenV1(
 ): string {
 	if (!deploymentServiceToken || !namespace || !sandboxId)
 		throw new WorkloadKubernetesError("policy");
-	return createHmac("sha256", deploymentServiceToken)
-		.update(`session-sandbox-v1\0${namespace}\0${sandboxId}`)
-		.digest("base64url");
+	return sessionSandboxTransportTokenV1(
+		deploymentServiceToken,
+		namespace,
+		sandboxId,
+	);
 }
 
 /** Unique to the Sandbox generation/fence, never shared across Session attempts. */
@@ -391,6 +397,7 @@ export interface SessionSandboxAllocationV1 {
 	readonly desiredState: "running" | "stopped";
 	/** Server-derived Session snapshot projection; never accepted from Runtime. */
 	readonly workspaceSnapshotProjection?: WorkspaceSnapshotPodProjectionV1;
+	readonly checkpoint?: CheckpointPodSettingsV1;
 }
 
 /**
@@ -403,7 +410,7 @@ export type SessionSandboxResourceInputV1 = Omit<
 	"principal" | "channelId"
 >;
 
-export type SessionSandboxResourceSetV1 = readonly [
+type PvcSessionResources = readonly [
 	V1ServiceAccount,
 	V1PersistentVolumeClaim,
 	V1NetworkPolicy,
@@ -411,6 +418,24 @@ export type SessionSandboxResourceSetV1 = readonly [
 	V1Secret,
 	V1Pod,
 ];
+type CheckpointSessionResources = readonly [
+	V1ServiceAccount,
+	V1NetworkPolicy,
+	V1Service,
+	V1Secret,
+	V1Pod,
+];
+export type SessionSandboxResourceSetV1 =
+	| PvcSessionResources
+	| CheckpointSessionResources;
+
+function sandboxPod(resources: SessionSandboxResourceSetV1) {
+	return resources.length === 6 ? resources[5] : resources[4];
+}
+
+function sandboxNetworkPolicy(resources: SessionSandboxResourceSetV1) {
+	return resources.length === 6 ? resources[2] : resources[1];
+}
 
 /** Kinds that hold compute, routing or credentials; absent once stopped. */
 const stoppedAbsentKinds = new Set(["Pod", "Service", "Secret"]);
@@ -689,6 +714,22 @@ function validateResourceInput(value: SessionSandboxResourceInputV1) {
 	oauthProvisioning(value);
 	skillHubDeliveryProjectionV1(value.skillHub, value.skillDeliveryImage);
 	workloadImagePullSpecV1(value.imagePullSecretName);
+	if (
+		value.checkpoint &&
+		(value.podController ||
+			value.sessionRuntimePlacement ||
+			value.corePlacement ||
+			(value.desiredState === "running" &&
+				(value.runtime?.driver !== "pi" ||
+					value.runtime.custom ||
+					!value.runtime.fileExchange)) ||
+			!Number.isSafeInteger(value.checkpoint.volumeBytes) ||
+			value.checkpoint.volumeBytes <= 10 * 1024 ** 3 ||
+			!Number.isSafeInteger(value.checkpoint.ephemeralStorageBytes) ||
+			value.checkpoint.ephemeralStorageBytes <= value.checkpoint.volumeBytes ||
+			!/^[^\s@]+@sha256:[a-f0-9]{64}$/.test(value.checkpoint.initImage))
+	)
+		throw new WorkloadKubernetesError("policy");
 	if (value.skillHub !== undefined) {
 		const parsed = RuntimeSkillHubBindingV1Schema.safeParse(value.skillHub);
 		if (
@@ -1478,7 +1519,13 @@ function renderSessionSandboxResourcesV1(
 				...connection.volumes,
 				{
 					name: "workspace",
-					persistentVolumeClaim: { claimName: allocation.pvcName },
+					...(allocation.checkpoint
+						? {
+								emptyDir: {
+									sizeLimit: String(allocation.checkpoint.volumeBytes),
+								},
+							}
+						: { persistentVolumeClaim: { claimName: allocation.pvcName } }),
 				},
 				structuredClone(runtimeTmpVolume),
 			],
@@ -1942,9 +1989,30 @@ function renderSessionSandboxResourcesV1(
 			}),
 		);
 	}
+	if (allocation.checkpoint && pod.spec) {
+		addWorkspaceCheckpointRestoreV1({
+			settings: allocation.checkpoint,
+			pod: pod.spec,
+			sessionId: allocation.sessionId,
+			secretName: allocation.secretName,
+			origin: allocation.runtime?.fileExchange?.origin,
+		});
+		return [account, policy, service, secret, pod];
+	}
 	return [account, pvc, policy, service, secret, pod];
 }
 
+export function sessionSandboxResourcesV1(
+	allocation: SessionSandboxAllocationV1 & { checkpoint?: undefined },
+): PvcSessionResources;
+export function sessionSandboxResourcesV1(
+	allocation: SessionSandboxAllocationV1 & {
+		checkpoint: CheckpointPodSettingsV1;
+	},
+): CheckpointSessionResources;
+export function sessionSandboxResourcesV1(
+	allocation: SessionSandboxAllocationV1,
+): SessionSandboxResourceSetV1;
 export function sessionSandboxResourcesV1(
 	allocation: SessionSandboxAllocationV1,
 ): SessionSandboxResourceSetV1 {
@@ -1971,6 +2039,16 @@ export function sessionSandboxImageProjectionV1(
 			sourceField: "imageDigest",
 		},
 	];
+	if (allocation.checkpoint)
+		containers.push({
+			kind: "init",
+			value: {
+				name: checkpointRestoreContainerV1,
+				image: allocation.checkpoint.initImage,
+				command: checkpointRestoreCommandV1,
+			},
+			sourceField: "workspaceCheckpoint.initImage",
+		});
 	for (const [projection, sourceField] of [
 		[
 			skillHubDeliveryProjectionV1(
@@ -2064,6 +2142,12 @@ export function sessionSandboxImageProjectionV1(
 
 /** Render the same six resource contract for an unclaimed reserve. */
 export function sessionSandboxReserveResourcesV1(
+	input: SessionSandboxResourceInputV1 & { checkpoint?: undefined },
+): PvcSessionResources;
+export function sessionSandboxReserveResourcesV1(
+	input: SessionSandboxResourceInputV1,
+): SessionSandboxResourceSetV1;
+export function sessionSandboxReserveResourcesV1(
 	input: SessionSandboxResourceInputV1,
 ): SessionSandboxResourceSetV1 {
 	if (
@@ -2088,8 +2172,9 @@ export function sessionSandboxReserveResourcesV1(
 export function sessionSandboxExecutorReserveResourcesV1(
 	input: SessionSandboxResourceInputV1,
 	startup: SessionSandboxReserveExecutorStartupV1,
-): SessionSandboxResourceSetV1 {
+): PvcSessionResources {
 	if (
+		input.checkpoint !== undefined ||
 		input.sessionRuntimePlacement !== undefined ||
 		"principal" in input ||
 		"channelId" in input ||
@@ -2132,10 +2217,11 @@ export function sessionSandboxExecutorReserveResourcesV1(
 	};
 	validateResourceInput(prepared);
 	const resources = renderSessionSandboxResourcesV1(prepared);
-	resources[5].metadata = {
-		...resources[5].metadata,
+	if (resources.length !== 6) throw new WorkloadKubernetesError("policy");
+	sandboxPod(resources).metadata = {
+		...sandboxPod(resources).metadata,
 		annotations: {
-			...resources[5].metadata?.annotations,
+			...sandboxPod(resources).metadata?.annotations,
 			[executorStartupDeadlineAnnotationV1]: String(startup.deadlineMs),
 		},
 	};
@@ -2319,6 +2405,40 @@ function podSpecMatches(current: KubernetesObject, expected: V1Pod) {
 				}
 			: originalSpec;
 	const expectedSpec = expected.spec;
+	const restore = expectedSpec?.initContainers?.find(
+		({ name }) => name === checkpointRestoreContainerV1,
+	);
+	if (restore) {
+		const actualRestore = currentSpec?.initContainers?.find(
+			({ name }) => name === checkpointRestoreContainerV1,
+		);
+		if (
+			!actualRestore ||
+			actualRestore.terminationMessagePath !== restore.terminationMessagePath ||
+			actualRestore.terminationMessagePolicy !==
+				restore.terminationMessagePolicy
+		)
+			return false;
+		for (const [actual, desired] of [
+			[currentSpec?.containers[0], expectedSpec?.containers[0]],
+			[actualRestore, restore],
+		] as const) {
+			for (const kind of ["requests", "limits"] as const) {
+				const current = quantityRatio(
+					actual?.resources?.[kind]?.["ephemeral-storage"] ?? "",
+				);
+				const expected = quantityRatio(
+					desired?.resources?.[kind]?.["ephemeral-storage"] ?? "",
+				);
+				if (
+					!current ||
+					!expected ||
+					current[0] * expected[1] !== expected[0] * current[1]
+				)
+					return false;
+			}
+		}
+	}
 	if (
 		expectedSpec?.nodeSelector?.type === "virtual-kubelet" &&
 		expectedSpec.containers.some(
@@ -3015,6 +3135,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 		if (
 			allocation.desiredState !== "running" ||
 			(!allocation.egress.nativeEgress &&
+				!allocation.checkpoint &&
 				!allocation.workspaceSnapshotProjection)
 		)
 			return;
@@ -3025,7 +3146,8 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 		if (allocation.egress.nativeEgress?.mode === "public-web") {
 			// A Session uses agent-ref. An Agent's own NetworkPolicy requires ownerLabel.
 			// Verify the rendered Pod and read back admission/label changes before routing.
-			const selector = resources[2].spec?.podSelector?.matchLabels;
+			const selector =
+				sandboxNetworkPolicy(resources).spec?.podSelector?.matchLabels;
 			const selected = (candidate: KubernetesObject) => {
 				const labels = candidate.metadata?.labels;
 				return (
@@ -3042,7 +3164,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				currentPod === undefined
 					? await options.client.read("Pod", allocation.podName)
 					: currentPod;
-			if (!selected(resources[5]) || (pod && !selected(pod)))
+			if (!selected(sandboxPod(resources)) || (pod && !selected(pod)))
 				throw new WorkloadKubernetesError("policy");
 			const currentSessionPolicy = await options.client.read(
 				"NetworkPolicy",
@@ -3062,7 +3184,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				);
 			});
 		}
-		if (hasAdditionalEgressPolicyV1(policies, resources[2]))
+		if (hasAdditionalEgressPolicyV1(policies, sandboxNetworkPolicy(resources)))
 			throw new WorkloadKubernetesError("policy");
 	}
 	async function releaseSessionEgressGate(
@@ -3080,7 +3202,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			throw new WorkloadKubernetesError("policy");
 		const released = { ...pod, spec: { ...spec } };
 		delete released.spec.schedulingGates;
-		const expected = resources[5];
+		const expected = sandboxPod(resources);
 		if (
 			!owned(pod, expected, allocation) ||
 			!podSpecMatches(
@@ -3101,8 +3223,8 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 		if (
 			!policy ||
 			policy.metadata?.deletionTimestamp ||
-			!owned(policy, resources[2], allocation) ||
-			!resourceSpecMatches(policy, resources[2])
+			!owned(policy, sandboxNetworkPolicy(resources), allocation) ||
+			!resourceSpecMatches(policy, sandboxNetworkPolicy(resources))
 		)
 			throw new WorkloadKubernetesError("conflict");
 		await assertEgressIsolation(allocation, resources, pod);
@@ -3342,10 +3464,12 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			validateAllocation(allocation);
 			const [prior] = previous;
 			if (
-				previous.length !== 1 ||
-				prior?.kind !== "PersistentVolumeClaim" ||
-				prior.namespace !== allocation.namespace ||
-				prior.name !== allocation.pvcName
+				allocation.checkpoint
+					? previous.length !== 0
+					: previous.length !== 1 ||
+						prior?.kind !== "PersistentVolumeClaim" ||
+						prior.namespace !== allocation.namespace ||
+						prior.name !== allocation.pvcName
 			)
 				throw new WorkloadKubernetesError("conflict");
 			const expectedResources = sessionSandboxResourcesV1({
@@ -3367,6 +3491,17 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				"PersistentVolumeClaim",
 				allocation.pvcName,
 			);
+			const receipt = {
+				schemaVersion: 1 as const,
+				sandboxId: allocation.sandboxId,
+				sessionId: allocation.sessionId,
+				...context,
+				removed: [],
+			};
+			if (allocation.checkpoint) {
+				if (pvc) throw new WorkloadKubernetesError("conflict");
+				return { ...receipt, retainedPVC: null };
+			}
 			if (
 				!pvc?.metadata?.resourceVersion ||
 				pvc.metadata.uid !== prior.uid ||
@@ -3375,11 +3510,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			)
 				throw new WorkloadKubernetesError("conflict");
 			return {
-				schemaVersion: 1,
-				sandboxId: allocation.sandboxId,
-				sessionId: allocation.sessionId,
-				...context,
-				removed: [],
+				...receipt,
 				retainedPVC: {
 					...prior,
 					resourceVersion: pvc.metadata.resourceVersion,
@@ -3435,10 +3566,8 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				prior.name !== receipt.retainedPVC.name
 			)
 				throw new WorkloadKubernetesError("conflict");
-			const expected = sessionSandboxResourcesV1(allocation).find(
-				(resource): resource is V1PersistentVolumeClaim =>
-					resource.kind === "PersistentVolumeClaim",
-			);
+			const resources = sessionSandboxResourcesV1(allocation);
+			const expected = resources.length === 6 && resources[1];
 			if (!expected) throw new WorkloadKubernetesError("policy");
 			const current = await options.client.read<V1PersistentVolumeClaim>(
 				"PersistentVolumeClaim",
@@ -3528,7 +3657,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					allocation.podName,
 				);
 				if (current || previous.some((r) => r.kind === "Sandbox")) {
-					await coreBinding(allocation, resources[5], previous, false);
+					await coreBinding(allocation, sandboxPod(resources), previous, false);
 				} else if (await options.client.read("Pod", allocation.podName)) {
 					throw new WorkloadKubernetesError("conflict");
 				}
@@ -3592,7 +3721,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					kind === "Pod" &&
 					allocation.egress.nativeEgress?.mode === "public-web"
 				) {
-					const pod = resources[5];
+					const pod = sandboxPod(resources);
 					if (!pod.spec) throw new WorkloadKubernetesError("policy");
 					if (!current) {
 						const admitted = await options.client.create<V1Pod>({
@@ -3771,11 +3900,16 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 		): Promise<boolean> {
 			if (
 				options.client.namespace !== allocation.namespace ||
-				!allocation.runtime
+				!allocation.runtime ||
+				allocation.checkpoint
 			)
 				return false;
 			const [, expectedPVC, , expectedService, , expectedPod] =
-				sessionSandboxResourcesV1({ ...allocation, desiredState: "stopped" });
+				sessionSandboxResourcesV1({
+					...allocation,
+					desiredState: "stopped",
+					checkpoint: undefined,
+				});
 			const [pvc, service, pod] = await Promise.all(
 				[expectedPVC, expectedService, expectedPod].map(async (expected) => {
 					const prior = previous.find(
@@ -3817,7 +3951,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			const controller = allocation.podController
 				? await coreBinding(
 						allocation,
-						sessionSandboxResourcesV1(allocation)[5],
+						sandboxPod(sessionSandboxResourcesV1(allocation)),
 						previous,
 						false,
 					)
@@ -3845,6 +3979,11 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			allocation: SessionSandboxAllocationV1,
 			previous: readonly SessionSandboxResourceIdentityV1[] = [],
 			operation: "business" | "control" | "recover-original" = "business",
+			confirmRestore?: (
+				evidence: NonNullable<
+					SessionSandboxObservationV1["workspaceCheckpointRestore"]
+				>,
+			) => Promise<boolean>,
 		): Promise<SessionSandboxObservationV1> {
 			const purpose = operation === "recover-original" ? "business" : operation;
 			if (options.client.namespace !== allocation.namespace)
@@ -3862,6 +4001,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			let waitingReason: SessionSandboxObservationV1["waitingReason"];
 			let runtimeStarting = false;
 			let workspaceSnapshot: SessionSandboxObservationV1["workspaceSnapshot"];
+			let restoreEvidence: SessionSandboxObservationV1["workspaceCheckpointRestore"];
 			const expectedResources = sessionSandboxResourcesV1(
 				purpose === "control"
 					? { ...allocation, desiredState: "stopped" }
@@ -3893,7 +4033,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				const live = observed.find(({ kind }) => kind === "Pod")
 					?.current as V1Pod | null;
 				const prior = previous.find((resource) => resource.kind === "Pod");
-				const host = expectedResources[5].spec?.containers[0];
+				const host = sandboxPod(expectedResources).spec?.containers[0];
 				if (
 					prior?.uid &&
 					live?.metadata?.uid === prior.uid &&
@@ -3917,8 +4057,8 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				? await coreBinding(
 						allocation,
 						purpose === "business"
-							? expectedResources[5]
-							: sessionSandboxResourcesV1(allocation)[5],
+							? sandboxPod(expectedResources)
+							: sandboxPod(sessionSandboxResourcesV1(allocation)),
 						previous,
 						false,
 					)
@@ -4022,6 +4162,19 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				if (!matches) status = "unknown";
 				if (kind === "Pod") {
 					const pod = current as V1Pod;
+					if (matches && purpose === "business" && allocation.checkpoint) {
+						const restore = observeWorkspaceCheckpointRestoreV1(
+							pod,
+							allocation.checkpoint.restore,
+						);
+						if (restore.status === "complete") restoreEvidence = restore.proof;
+						else if (status !== "unknown") {
+							status = "observed";
+							if (restore.status === "failed")
+								failureCode = "workspace.checkpoint_restore";
+							else waitingReason = "PodInitializing";
+						}
+					}
 					if (matches && status !== "unknown" && purpose === "business") {
 						workspaceSnapshot = workspaceSnapshotPodObservationV1(
 							pod,
@@ -4130,6 +4283,17 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					}
 				}
 			}
+			if (
+				status === "ready" &&
+				purpose === "business" &&
+				allocation.checkpoint &&
+				(!restoreEvidence ||
+					!confirmRestore ||
+					!(await confirmRestore(restoreEvidence)))
+			) {
+				status = "observed";
+				failureCode = "workspace.checkpoint_restore";
+			}
 			return {
 				status:
 					purpose === "control" && status === "ready" ? "observed" : status,
@@ -4154,6 +4318,9 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					? { executorDrainRequired: true as const }
 					: {}),
 				...(workspaceSnapshot === undefined ? {} : { workspaceSnapshot }),
+				...(status === "ready" && restoreEvidence
+					? { workspaceCheckpointRestore: restoreEvidence }
+					: {}),
 				resources,
 			};
 		},
@@ -4283,12 +4450,14 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 						!originalPvc ||
 						!pvc ||
 						pvc.metadata?.uid !== originalPvc.uid ||
+						expectedResources.length !== 6 ||
 						!owned(pvc, expectedResources[1], allocation) ||
 						current.metadata.annotations?.[pvcUidAnnotation] !==
 							originalPvc.uid ||
 						current.spec.service !== false ||
 						current.spec.volumeClaimTemplates?.length ||
-						(pod && !owned(pod, expectedResources[5], allocation, recorded)))
+						(pod &&
+							!owned(pod, sandboxPod(expectedResources), allocation, recorded)))
 				)
 					throw new WorkloadKubernetesError("conflict");
 				cleanupResources.push(sandbox);
@@ -4296,6 +4465,15 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			const previousByKind = new Map(
 				previous.map((resource) => [resource.kind, resource]),
 			);
+			if (
+				allocation.checkpoint &&
+				(previousByKind.has("PersistentVolumeClaim") ||
+					(await options.client.read(
+						"PersistentVolumeClaim",
+						allocation.pvcName,
+					)))
+			)
+				throw new WorkloadKubernetesError("conflict");
 			// #2918：部分来源先确认所有未记录的种类都不存在，再删除任何资源；任一同名对象存在
 			// 都失败关闭，不接管也不留下删了一半的状态。
 			if (context.partialSource)
@@ -4741,12 +4919,6 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			const pvcExpected = expectedResources.find(
 				(resource) => resource.kind === "PersistentVolumeClaim",
 			);
-			if (!pvcExpected) throw new WorkloadKubernetesError("policy");
-			const pvc = await options.client.read(
-				"PersistentVolumeClaim",
-				pvcExpected.metadata?.name ?? "",
-			);
-			const pvcPrior = previousByKind.get("PersistentVolumeClaim");
 			const receipt = {
 				schemaVersion: 1 as const,
 				sandboxId: allocation.sandboxId,
@@ -4759,6 +4931,13 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					context.targetResourceFence ?? allocation.resourceFence,
 				removed: deletedResources,
 			};
+			if (allocation.checkpoint) return { ...receipt, retainedPVC: null };
+			if (!pvcExpected) throw new WorkloadKubernetesError("policy");
+			const pvc = await options.client.read(
+				"PersistentVolumeClaim",
+				pvcExpected.metadata?.name ?? "",
+			);
+			const pvcPrior = previousByKind.get("PersistentVolumeClaim");
 			// #2918：部分准备的来源从未记录 PVC 时，集群里也不能有同名 PVC（未记录的对象一律
 			// 失败关闭，不接管）；回执不保留 PVC。
 			if (context.partialSource && !pvcPrior) {

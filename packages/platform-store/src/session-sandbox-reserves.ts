@@ -57,6 +57,7 @@ import {
 	decodePersistedWorkloadStateV1,
 	verifiedSessionDeploymentV1,
 } from "./workload-reconciliation.js";
+import { approvedWorkspaceCheckpointProfile } from "./workspace-checkpoint-profile.js";
 
 type Json = Parameters<Transaction["json"]>[0];
 export interface SessionSandboxReserveWorkerClaimV1
@@ -365,6 +366,19 @@ export async function readCurrentSessionSandboxReserveProfileV1(
 			projection.standardTemplateBinding.imageDigest !== approved.imageDigest
 		)
 			return null;
+		const checkpoint = approvedWorkspaceCheckpointProfile(
+			deployment,
+			projection.standardTemplateBinding,
+		);
+		const mount = (await readMaintenanceSourceAtAdmission(tx, agentId))
+			? { maintenanceView: true as const }
+			: {};
+		if (
+			checkpoint &&
+			(checkpoint.namespace !== config.namespace ||
+				approved.resources.storageBytes < checkpoint.volumeBytes)
+		)
+			return null;
 		const policy = {
 			namespace: config.namespace,
 			resourceConfigurationHash: approved.resourceConfigurationHash,
@@ -372,15 +386,13 @@ export async function readCurrentSessionSandboxReserveProfileV1(
 			workloadRevision: deployment.workloadRevision,
 			managementFence: Number(management.fence),
 			imageDigest: deployment.imageDigest,
+			...(checkpoint && { workspaceCheckpoint: checkpoint }),
 		};
 		// Hash all admitted Pod inputs, including env, Skills generation and Connection consumer projection.
 		const deploymentDigest = sessionSandboxReserveDigestV1(deployment);
 		const modelProjectionDigest = sessionSandboxReserveDigestV1(projection);
 		const environmentDigest = sessionSandboxReserveDigestV1(deployment.env);
 		const skillsDigest = sessionSandboxReserveDigestV1(deployment.skills ?? []);
-		const mount = (await readMaintenanceSourceAtAdmission(tx, agentId))
-			? { maintenanceView: true as const }
-			: {};
 		const profile: SessionSandboxReserveProfileV1 = {
 			...mount,
 			schemaVersion: 1,
@@ -582,6 +594,7 @@ export async function admitNewSessionSandboxV1(
 			row &&
 			isDeepStrictEqual(row.profile, current.profile) &&
 			canReadySessionSandboxReserveV1({
+				checkpointWorkspace: Boolean(row.profile.policy.workspaceCheckpoint),
 				status: "preparing",
 				operations: row.operations,
 				bootstrapReady: true,
@@ -1062,6 +1075,9 @@ export class PostgresSessionSandboxReserveStoreV1 {
 						consumed,
 					) ||
 					!canReadySessionSandboxReserveV1({
+						checkpointWorkspace: Boolean(
+							row.profile.policy.workspaceCheckpoint,
+						),
 						status: "preparing",
 						operations: row.operations,
 						executorStartup: row.executor_startup,
@@ -2317,6 +2333,7 @@ export class PostgresSessionSandboxReserveStoreV1 {
 				!current ||
 				row.profile_digest !== current.profile.digest ||
 				!canReadySessionSandboxReserveV1({
+					checkpointWorkspace: Boolean(row.profile.policy.workspaceCheckpoint),
 					bootstrapReady: evidence.bootstrapReady,
 					businessStateAbsent: evidence.businessStateAbsent,
 					status: row.status,

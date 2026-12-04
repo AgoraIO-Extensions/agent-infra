@@ -454,16 +454,22 @@ export function canReadySessionSandboxReserveV1(input: {
 	operations: readonly SessionSandboxReserveOperationV1[];
 	bootstrapReady: boolean;
 	businessStateAbsent: boolean;
+	checkpointWorkspace?: boolean;
 	executorStartup?: SessionSandboxReserveExecutorStartupV1 | null;
 }): boolean {
+	const requiredKinds = input.checkpointWorkspace
+		? sessionSandboxReserveResourceKindsV1.filter(
+				(kind) => kind !== "PersistentVolumeClaim",
+			)
+		: sessionSandboxReserveResourceKindsV1;
 	return (
 		input.status === "preparing" &&
 		input.bootstrapReady &&
 		input.businessStateAbsent &&
 		(!input.executorStartup ||
 			executorReady(input.executorStartup, input.operations)) &&
-		input.operations.length === 6 &&
-		sessionSandboxReserveResourceKindsV1.every(
+		input.operations.length === requiredKinds.length &&
+		requiredKinds.every(
 			(kind) =>
 				input.operations.filter(
 					(o) =>

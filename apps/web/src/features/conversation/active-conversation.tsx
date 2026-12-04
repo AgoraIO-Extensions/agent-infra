@@ -275,6 +275,7 @@ export function ActiveConversation({
 	// (PRD §6.4, Spec §10.1.1); the draft remains editable meanwhile (#1534).
 	// An upgrading Sandbox is shown as "更新中" (PRD, ADR 0023).
 	const updating = timeline.history?.sessionAvailability === "updating";
+	const checkpoint = timeline.history?.workspaceCheckpointStatus;
 	const preparing =
 		updating || timeline.history?.sessionAvailability === "preparing";
 	// 排队消息（§12.5）不是当前回复；位次与结果显示在各自的用户消息上。
@@ -1230,6 +1231,15 @@ export function ActiveConversation({
 							: updating
 								? "会话更新中，完成后即可发送。草稿会保留。"
 								: "会话准备中，完成后即可发送。草稿会保留。"}
+					</p>
+				)}
+				{checkpoint && (
+					<p role="status" className="text-sm">
+						{checkpoint === "discarded"
+							? "超限期间未保存的工作区改动已丢失。续接使用最近一次已保存的检查点。"
+							: checkpoint === "restore_failed"
+								? "会话工作区恢复失败，历史记录仍可查看。"
+								: "工作区超出 10 GiB，改动尚未保存。运行实例最多保留 24 小时，可以清理工作区后重试保存。"}
 					</p>
 				)}
 				{queueOnSend && (

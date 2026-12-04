@@ -999,6 +999,7 @@ export type ConversationDetailProjectionV2 = {
     queue?: Array<QueuedMessageStateV2>;
     schemaVersion: 2;
     sessionAvailability?: 'preparing' | 'ready' | 'unavailable' | 'updating';
+    workspaceCheckpointStatus?: 'over_limit' | 'discarded' | 'restore_failed';
 };
 
 export type ConversationEventWindowV1 = {

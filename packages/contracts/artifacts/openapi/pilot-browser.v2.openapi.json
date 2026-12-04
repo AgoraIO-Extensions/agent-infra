@@ -5761,6 +5761,14 @@
               "updating"
             ],
             "type": "string"
+          },
+          "workspaceCheckpointStatus": {
+            "enum": [
+              "over_limit",
+              "discarded",
+              "restore_failed"
+            ],
+            "type": "string"
           }
         },
         "required": [

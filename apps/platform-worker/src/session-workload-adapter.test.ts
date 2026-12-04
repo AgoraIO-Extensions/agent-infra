@@ -90,6 +90,11 @@ import {
 	sessionSandboxServiceTokenV1,
 	sessionSnapshotSecretNameV1,
 } from "./session-workload-adapter.js";
+
+type PvcSessionSandboxAllocation = SessionSandboxAllocationV1 & {
+	checkpoint?: undefined;
+};
+
 import { nativeEgressFixture } from "./test-support/native-egress.js";
 import {
 	sessionSandboxDeploymentTokenFixture,
@@ -157,7 +162,7 @@ const api = () => {
 	return Object.assign(client, { resources });
 };
 
-const allocation: SessionSandboxAllocationV1 = {
+const allocation: PvcSessionSandboxAllocation = {
 	schemaVersion: 1,
 	agentId: "agent-a",
 	sessionId: "session-a",
@@ -205,6 +210,116 @@ const sdkCodexRuntime = {
 		"agent-a:session-a",
 	),
 };
+
+it("renders a verified Pi checkpoint Sandbox without provisioning or mounting a PVC", async () => {
+	const runtime = required(allocation.runtime);
+	const origin = "http://platform-api.workload-test.svc:3000";
+	const config = JSON.parse(runtime.modelConfiguration);
+	for (const option of config.modelOptions) {
+		option.protocol = "anthropic-messages-v1";
+		option.authentication = "api-key";
+	}
+	const target = {
+		...allocation,
+		runtime: {
+			...runtime,
+			driver: "pi" as const,
+			modelConfiguration: JSON.stringify(config),
+			codexContainerBoundaryEnabled: undefined,
+			codexContainerBoundaryAttestation: undefined,
+			fileExchange: {
+				origin,
+				serviceToken: sessionSandboxFileExchangeTokenV1(
+					sessionSandboxDeploymentTokenFixture,
+					allocation,
+				),
+			},
+		},
+		egress: {
+			fileExchangeEgress: [
+				{
+					destination: {
+						namespace: "workload-test",
+						podLabels: { component: "platform-api" },
+					},
+					port: 3000,
+				},
+			],
+		},
+		checkpoint: {
+			volumeBytes: 16 * 1024 ** 3,
+			ephemeralStorageBytes: 20 * 1024 ** 3,
+			initImage: `registry.example.test/worker@sha256:${"b".repeat(64)}`,
+		},
+	};
+	const client = api();
+	const adapter = createSessionSandboxWorkloadAdapterV1({ client });
+	await adapter.apply(target);
+	expect(
+		[...client.resources.values()].map((resource) => resource.kind).sort(),
+	).toEqual(["NetworkPolicy", "Pod", "Secret", "Service", "ServiceAccount"]);
+	const pod = await client.read<V1Pod>("Pod", allocation.podName);
+	expect(pod?.spec?.volumes).toContainEqual({
+		name: "workspace",
+		emptyDir: { sizeLimit: "17179869184" },
+	});
+	expect(
+		pod?.spec?.volumes?.every((volume) => !volume.persistentVolumeClaim),
+	).toBe(true);
+	expect(pod?.spec?.initContainers?.[0]).toMatchObject({
+		name: "workspace-checkpoint-restore",
+		image: target.checkpoint.initImage,
+		command: ["node", "/app/dist/workspaceCheckpointInit.mjs"],
+	});
+	if (!pod) throw new Error("Expected Pod");
+	pod.status = {
+		initContainerStatuses: [
+			{
+				name: "workspace-checkpoint-restore",
+				image: target.checkpoint.initImage,
+				imageID: target.checkpoint.initImage,
+				ready: false,
+				restartCount: 0,
+				state: {
+					terminated: {
+						exitCode: 1,
+						message: "WORKSPACE_CHECKPOINT_DIGEST_MISMATCH",
+					},
+				},
+			},
+		],
+	};
+	const confirmRestore = vi.fn().mockResolvedValue(true);
+	const failed = await adapter.observe(target, [], "business", confirmRestore);
+	expect(failed).toMatchObject({
+		status: "observed",
+		failureCode: "workspace.checkpoint_restore",
+	});
+	expect(failed.resources).toHaveLength(5);
+	expect(confirmRestore).not.toHaveBeenCalled();
+	const context = {
+		sourceGeneration: target.generation,
+		sourceResourceFence: target.resourceFence,
+		targetGeneration: target.generation,
+		targetResourceFence: target.resourceFence + 1,
+	};
+	const stopped = { ...target, desiredState: "stopped" as const };
+	const receipt = await adapter.cleanup(stopped, failed.resources, {
+		...context,
+		recordDeletionProgress: async () => "committed",
+	});
+	expect(receipt.retainedPVC).toBeNull();
+	expect(receipt.removed.map(({ resource }) => resource)).toEqual(
+		expect.arrayContaining(failed.resources),
+	);
+	expect(client.resources.size).toBe(0);
+	await expect(
+		adapter.confirmStoppedSource(stopped, [], context),
+	).resolves.toEqual({
+		...receipt,
+		removed: [],
+	});
+});
 
 it("rejects a new ACS Session on the old Native business transport", async () => {
 	const client = api();
@@ -278,7 +393,7 @@ it("rejects contradictory provider instance IDs on an existing ECI Session", asy
 it("accepts ACS storage defaulting but rejects a different compute instance and CPU drift", async () => {
 	const client = api();
 	const adapter = createSessionSandboxWorkloadAdapterV1({ client });
-	const target: SessionSandboxAllocationV1 = {
+	const target: PvcSessionSandboxAllocation = {
 		...allocation,
 		runtime: sdkCodexRuntime,
 		sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
@@ -306,7 +421,7 @@ it("accepts ACS storage defaulting but rejects a different compute instance and 
 it("rejects an ACS Session moved away from its deployment-owned virtual node placement", async () => {
 	const client = api();
 	const adapter = createSessionSandboxWorkloadAdapterV1({ client });
-	const target: SessionSandboxAllocationV1 = {
+	const target: PvcSessionSandboxAllocation = {
 		...allocation,
 		runtime: sdkCodexRuntime,
 		sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
@@ -342,7 +457,7 @@ it.each([
 			opt.protocol = "anthropic-messages-v1";
 			opt.authentication = "api-key";
 		}
-		const target: SessionSandboxAllocationV1 = {
+		const target: PvcSessionSandboxAllocation = {
 			...allocation,
 			runtime: {
 				...runtime,
@@ -416,7 +531,7 @@ it.each(["pi", "codex", "claude", "acp"] as const)(
 				driver === "codex" ? "openai-responses-v1" : "anthropic-messages-v1";
 			option.authentication = driver === "codex" ? "bearer" : "api-key";
 		}
-		const target: SessionSandboxAllocationV1 = {
+		const target: PvcSessionSandboxAllocation = {
 			...allocation,
 			runtime: {
 				...runtime,
@@ -538,7 +653,7 @@ it.each(["pi", "codex", "claude", "acp"] as const)(
 
 it("isolates the SDK Codex companion from Host Secrets and native executor bindings", async () => {
 	const serviceToken = required(allocation.runtime).serviceToken;
-	const target: SessionSandboxAllocationV1 = {
+	const target: PvcSessionSandboxAllocation = {
 		...allocation,
 		maintenanceView: true,
 		runtime: {
@@ -614,7 +729,7 @@ it("isolates the SDK Codex companion from Host Secrets and native executor bindi
 
 it("runs both SDK Codex containers on ACS and validates their full resource envelope", async () => {
 	const runtime = required(allocation.runtime);
-	const target: SessionSandboxAllocationV1 = {
+	const target: PvcSessionSandboxAllocation = {
 		...allocation,
 		sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
 		runtime: {
@@ -848,18 +963,18 @@ describe("#4199 C2 publication contract on the Session Host", () => {
 		],
 	});
 	const name = "AGENT_INFRA_RUNTIME_CONNECTION_INSTALL_PUBLICATION_CONTRACT";
-	const declared: SessionSandboxAllocationV1 = {
+	const declared: PvcSessionSandboxAllocation = {
 		...allocation,
 		connectionInstallBootstrap: {
 			...connectionInstallBootstrap,
 			publicationContract,
 		},
 	};
-	const undeclared: SessionSandboxAllocationV1 = {
+	const undeclared: PvcSessionSandboxAllocation = {
 		...allocation,
 		connectionInstallBootstrap,
 	};
-	const hostEnv = (selected: SessionSandboxAllocationV1) =>
+	const hostEnv = (selected: PvcSessionSandboxAllocation) =>
 		sessionSandboxResourcesV1(selected)[5].spec?.containers[0]?.env ?? [];
 	it("hands the contract to the Host only when the render carries it", () => {
 		const value = hostEnv(declared).find((e) => e.name === name)?.value;
@@ -898,7 +1013,7 @@ describe("#4199 C2 publication contract on the Session Host", () => {
 		generation: allocation.generation,
 		resourceFence: allocation.resourceFence,
 	};
-	const proven = (contract?: string): SessionSandboxAllocationV1 => ({
+	const proven = (contract?: string): PvcSessionSandboxAllocation => ({
 		...allocation,
 		connectionInstallBootstrap: {
 			...connectionInstallBootstrap,
@@ -928,7 +1043,7 @@ describe("#4199 C2 publication contract on the Session Host", () => {
 		pod?.spec?.containers[0]?.env?.find((e) => e.name === name)?.value;
 	const runningPod = async (
 		client: ReturnType<typeof api>,
-		created: SessionSandboxAllocationV1,
+		created: PvcSessionSandboxAllocation,
 	) => {
 		const pod = await client.read<V1Pod>("Pod", created.podName);
 		if (!pod) throw Error("Missing Pod");
@@ -1511,7 +1626,7 @@ describe("Session Host OAuth provisioning", () => {
 		const { principal: _principal, channelId: _channel, ...reserve } = selected;
 		expect(() =>
 			sessionSandboxResourcesV1(
-				reserve as unknown as SessionSandboxAllocationV1,
+				reserve as unknown as PvcSessionSandboxAllocation,
 			),
 		).toThrow();
 	});
@@ -1632,7 +1747,7 @@ describe("Sandbox identity for resources created before the managed label (#2691
 	});
 });
 
-function customAllocation(): SessionSandboxAllocationV1 {
+function customAllocation(): PvcSessionSandboxAllocation {
 	return {
 		...allocation,
 		runtime: {
@@ -2319,7 +2434,7 @@ describe("session sandbox workload adapter", () => {
 			},
 		});
 		await expect(
-			adapter.apply(invalid as unknown as SessionSandboxAllocationV1),
+			adapter.apply(invalid as unknown as PvcSessionSandboxAllocation),
 		).rejects.toMatchObject({ code: "policy" });
 		expect(writes).toBe(0);
 	});
@@ -2469,7 +2584,7 @@ describe("session sandbox workload adapter", () => {
 	);
 
 	it("keeps two Session allocations fully disjoint under one Agent", () => {
-		const second: SessionSandboxAllocationV1 = {
+		const second: PvcSessionSandboxAllocation = {
 			...allocation,
 			sessionId: "session-b",
 			sandboxId: "sandbox-b",
@@ -3767,7 +3882,7 @@ describe("Session Sandbox Runtime projection (#1466)", () => {
 			adapter.apply({
 				...allocation,
 				runtime: { ...allocation.runtime, ...override },
-			} as SessionSandboxAllocationV1),
+			} as PvcSessionSandboxAllocation),
 		).rejects.toMatchObject({ code: "policy" });
 		expect(writes).toBe(0);
 	});
@@ -3803,7 +3918,7 @@ describe("Session Sandbox Runtime projection (#1466)", () => {
 						},
 					],
 				},
-			} as SessionSandboxAllocationV1),
+			} as PvcSessionSandboxAllocation),
 		).rejects.toMatchObject({ code: "policy" });
 		expect(writes).toBe(0);
 	});
@@ -3825,7 +3940,7 @@ describe("Session Sandbox Runtime projection (#1466)", () => {
 						},
 					],
 				},
-			} as SessionSandboxAllocationV1),
+			} as PvcSessionSandboxAllocation),
 		).not.toThrow();
 	});
 
@@ -3847,7 +3962,7 @@ describe("Session Sandbox Runtime projection (#1466)", () => {
 						},
 					],
 				},
-			} as SessionSandboxAllocationV1),
+			} as PvcSessionSandboxAllocation),
 		).not.toThrow();
 	});
 
@@ -4099,7 +4214,7 @@ describe("Session Sandbox Runtime projection (#1466)", () => {
 // #2885：#1481（按 Sandbox 投影 Runtime 输入）之前准备的来源没有模型投影，排空 allocation 的
 // runtime 为 null。那时不创建 Runtime Secret，资源规格也由当时的模板渲染。
 describe("drain of a source prepared before per-Sandbox Runtime inputs (#2885)", () => {
-	const legacy: SessionSandboxAllocationV1 = { ...allocation, runtime: null };
+	const legacy: PvcSessionSandboxAllocation = { ...allocation, runtime: null };
 	const name = allocation.resourceName;
 	const kinds = [
 		"NetworkPolicy",
@@ -4284,7 +4399,7 @@ describe("Session Sandbox Runtime file exchange (#3276)", () => {
 			port: 3000,
 		},
 	];
-	const enabled: SessionSandboxAllocationV1 = {
+	const enabled: PvcSessionSandboxAllocation = {
 		...allocation,
 		egress: { ...allocation.egress, fileExchangeEgress },
 		runtime: { ...runtime, fileExchange: { origin, serviceToken: derived } },
@@ -4342,7 +4457,7 @@ describe("Session Sandbox Runtime file exchange (#3276)", () => {
 	});
 
 	it("injects the same pair into a custom platform-adapter Sandbox", () => {
-		const custom: SessionSandboxAllocationV1 = {
+		const custom: PvcSessionSandboxAllocation = {
 			...enabled,
 			runtime: {
 				...runtime,
@@ -4441,7 +4556,7 @@ describe("Session Sandbox Runtime file exchange (#3276)", () => {
 			adapter.apply({
 				...enabled,
 				runtime: { ...runtime, fileExchange },
-			} as SessionSandboxAllocationV1),
+			} as PvcSessionSandboxAllocation),
 		).rejects.toMatchObject({ code: "policy" });
 		expect(writes).toBe(0);
 	});
@@ -4533,7 +4648,7 @@ describe("Session Sandbox Runtime file exchange (#3276)", () => {
 			},
 		});
 		await expect(
-			adapter.apply(value as SessionSandboxAllocationV1),
+			adapter.apply(value as PvcSessionSandboxAllocation),
 		).rejects.toMatchObject({ code: "policy" });
 		expect(writes).toBe(0);
 	});
@@ -4596,7 +4711,7 @@ describe("native Session policy binding", () => {
 		};
 		await adapter.apply(live);
 		const previous = (await adapter.observe(live)).resources;
-		const stopped: SessionSandboxAllocationV1 = {
+		const stopped: PvcSessionSandboxAllocation = {
 			...live,
 			desiredState: "stopped",
 			runtime: null,
@@ -5004,7 +5119,7 @@ it("rejects the independent Native executor for a new ACS Session", async () => 
 		resourceFence: allocation.resourceFence,
 		imageDigest: allocation.imageDigest,
 	});
-	const target: SessionSandboxAllocationV1 = {
+	const target: PvcSessionSandboxAllocation = {
 		...allocation,
 		sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
 		codexSessionExecutor: {

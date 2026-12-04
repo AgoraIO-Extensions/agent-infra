@@ -17,6 +17,7 @@ import {
 	PostgresConnectionManualAssociationReaderV1,
 	PostgresEvaluationTaskAuthorityV1,
 	PostgresSessionOwnerSecretStoreV1,
+	PostgresWorkspaceCheckpointStoreV1,
 	readConnectionManualInstallationEnvironmentV1,
 	readConnectionSystemAccessEnvironmentConfigurationV1,
 } from "@agent-infra/platform-store";
@@ -1380,6 +1381,9 @@ async function createPreparedOwning(
 				directory,
 			})
 		: undefined;
+	const checkpoints = new PostgresWorkspaceCheckpointStoreV1(
+		workload.databaseUrl,
+	);
 	return {
 		confirmSavedPersonalRelayKey: savedPersonalKeyConfirmation?.confirm,
 		// Database lease ownership is per process; Runtime service identity is deployment-bound.
@@ -1416,6 +1420,7 @@ async function createPreparedOwning(
 				await evaluationAuthority?.close();
 				await maintenanceReader?.close();
 				await sessionOwnerSecrets.close();
+				await checkpoints.close();
 			},
 			relayKeyDecryptor,
 			evaluationPolicy,
@@ -1447,6 +1452,8 @@ async function createPreparedOwning(
 					},
 					{
 						serviceToken,
+						checkpoints,
+						checkpointSigning: signing,
 						oauthProvisioning: configuredConnectionOAuthProvisioning,
 						...(manualInstallationBootstrap
 							? { connectionInstallBootstrap: manualInstallationBootstrap }

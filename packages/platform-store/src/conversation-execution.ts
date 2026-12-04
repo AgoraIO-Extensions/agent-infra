@@ -1438,6 +1438,7 @@ export class PostgresConversationExecutionTransactionV1
 			if (admission) {
 				await insertSessionSandboxBinding(transaction, plan.sandbox, {
 					cold: admission.profile === null,
+					checkpointProfile: admission.profile?.policy.workspaceCheckpoint,
 					requestId: request.command.requestId,
 					traceId: request.command.traceId,
 					occurredAt,

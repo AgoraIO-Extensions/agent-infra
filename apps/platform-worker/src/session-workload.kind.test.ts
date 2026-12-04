@@ -11,7 +11,10 @@ import {
 } from "@agent-infra/agent-runtime";
 import { executorInstanceStartV2 } from "@agent-infra/contracts/runtime";
 import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
-import { transitionExecutorInstanceV2 } from "@agent-infra/platform-core";
+import {
+	sessionSandboxFileExchangeTokenV1,
+	transitionExecutorInstanceV2,
+} from "@agent-infra/platform-core";
 import { openPostgresWorkloadReconciliationStoreV1 } from "@agent-infra/platform-store";
 import { KubeConfig, type V1Pod, type V1Secret } from "@kubernetes/client-node";
 import postgres from "postgres";
@@ -28,6 +31,8 @@ import {
 } from "./kubernetes.fixture.js";
 import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import {
+	createSessionSandboxWorkloadAdapterV1,
+	type SessionSandboxAllocationV1,
 	type SessionSandboxResourceInputV1,
 	sessionSandboxExecutorReserveResourcesV1,
 	sessionSandboxLabelsV1,
@@ -43,6 +48,7 @@ import {
 	type WorkloadRuntimeOptionsV1,
 	workloadResourceConfigurationHashV1,
 } from "./workload-runtime.js";
+import { observeWorkspaceCheckpointRestoreV1 } from "./workspace-checkpoint-pod.js";
 
 const execFile = promisify(execFileCallback);
 const enabled = process.env.WORKLOAD_KIND_SESSION_TEST === "1";
@@ -101,6 +107,151 @@ async function expectServiceRetained(probePod: string, target: string) {
 }
 
 describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
+	it("runs the actual checkpoint init on Pod-local storage and reads back five resource identities", async () => {
+		const repository = process.env.WORKLOAD_KIND_REPOSITORY;
+		const imageDigest = process.env.WORKLOAD_KIND_IMAGE_A;
+		const initImage = process.env.WORKLOAD_KIND_CHECKPOINT_INIT_IMAGE;
+		const evidenceDirectory = process.env.WORKLOAD_KIND_EVIDENCE_DIR;
+		assert(repository && imageDigest && initImage && evidenceDirectory);
+		const admin = new KubeConfig();
+		admin.loadFromFile(process.env.KUBECONFIG ?? "");
+		admin.setCurrentContext(process.env.WORKLOAD_KIND_CONTEXT ?? "");
+		await execFile("kubectl", [
+			...kubeArgs(),
+			"create",
+			"namespace",
+			namespace,
+		]);
+		try {
+			const client = createWorkerKubernetesClientV1(namespace, admin);
+			const name = "sandbox-checkpoint-kind";
+			const runtime = sessionSandboxRuntimeInputFixture({
+				agentId: "agent-kind-pi",
+				namespace,
+				sandboxId: "checkpoint-kind",
+			});
+			const model = JSON.parse(runtime.modelConfiguration);
+			for (const option of model.modelOptions) {
+				option.protocol = "anthropic-messages-v1";
+				option.authentication = "api-key";
+			}
+			const identity = {
+				namespace,
+				sandboxId: "checkpoint-kind",
+				generation: 1,
+				resourceFence: 1,
+			};
+			const allocation: SessionSandboxAllocationV1 = {
+				...identity,
+				schemaVersion: 1,
+				principal: { kind: "user", id: "kind-user" },
+				channelId: "web",
+				agentId: "agent-kind-pi",
+				sessionId: "session-kind-pi",
+				resourceName: name,
+				workspaceScope: identity.sandboxId,
+				podName: name,
+				serviceName: name,
+				serviceAccountName: name,
+				pvcName: name,
+				networkPolicyName: name,
+				secretName: name,
+				imageDigest: `${repository}@${imageDigest}`,
+				authorizedIngressSelector: { component: "worker" },
+				containerPort: 8080,
+				workspaceMountPath: "/workspace",
+				resources: {
+					requests: { cpu: "100m", memory: "128Mi" },
+					limits: { cpu: "1", memory: "1Gi" },
+				},
+				storageSize: "1Gi",
+				desiredState: "running",
+				checkpoint: {
+					volumeBytes: 16 * 1024 ** 3,
+					ephemeralStorageBytes: 20 * 1024 ** 3,
+					initImage,
+				},
+				egress: {
+					fileExchangeEgress: [
+						{
+							destination: {
+								namespace,
+								podLabels: { component: "platform-api" },
+							},
+							port: 3000,
+						},
+					],
+				},
+				runtime: {
+					...runtime,
+					driver: "pi",
+					modelConfiguration: JSON.stringify(model),
+					fileExchange: {
+						origin: `http://platform-api.${namespace}.svc:3000`,
+						serviceToken: sessionSandboxFileExchangeTokenV1(
+							sessionSandboxDeploymentTokenFixture,
+							identity,
+						),
+					},
+				},
+			};
+			const adapter = createSessionSandboxWorkloadAdapterV1({ client });
+			await adapter.apply(allocation);
+			const pod = await eventually(
+				() => client.read<V1Pod>("Pod", name),
+				(current) =>
+					Boolean(
+						current?.status?.conditions?.some(
+							(condition) =>
+								condition.type === "Ready" && condition.status === "True",
+						),
+					),
+			);
+			assert(pod);
+			const restore = observeWorkspaceCheckpointRestoreV1(pod);
+			expect(restore).toEqual({
+				status: "complete",
+				proof: { schemaVersion: 1, podUid: pod.metadata?.uid, sequence: 0 },
+			});
+			expect(
+				pod.spec?.volumes?.filter((volume) => volume.persistentVolumeClaim),
+			).toEqual([]);
+			expect(await client.read("PersistentVolumeClaim", name)).toBeNull();
+			const readback = await adapter.observe(allocation, [], "control");
+			expect(readback.status).toBe("observed");
+			expect(readback.resources.map(({ kind }) => kind).sort()).toEqual([
+				"NetworkPolicy",
+				"Pod",
+				"Secret",
+				"Service",
+				"ServiceAccount",
+			]);
+			for (const resource of readback.resources) {
+				const live = await client.read(resource.kind, resource.name);
+				expect(resource).toMatchObject({
+					uid: live?.metadata?.uid,
+					resourceVersion: live?.metadata?.resourceVersion,
+				});
+			}
+			await writeFile(
+				`${evidenceDirectory}/checkpoint-init.json`,
+				JSON.stringify(
+					{ initImage, resources: readback.resources, restore },
+					null,
+					2,
+				),
+			);
+		} finally {
+			await execFile("kubectl", [
+				...kubeArgs(),
+				"delete",
+				"namespace",
+				namespace,
+				"--wait=true",
+			]);
+		}
+	}, 240_000);
+
 	it("reconciles two Store allocations through the Worker loop and proves isolation", async () => {
 		const imageDigest = process.env.WORKLOAD_KIND_IMAGE_A;
 		const imageRepository = process.env.WORKLOAD_KIND_REPOSITORY;

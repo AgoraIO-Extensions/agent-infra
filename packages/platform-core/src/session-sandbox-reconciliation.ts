@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { WorkspaceCheckpointRestoreEvidenceV1Schema } from "@agent-infra/contracts/files";
 import type { ExecutorInstanceStateV2 } from "./executor-instance-types.js";
 import type { SessionSandboxBindingV1 } from "./session-sandbox.js";
 import type {
@@ -14,6 +15,8 @@ export interface SessionSandboxPolicyV1 {
 }
 
 export interface SessionSandboxVerifiedPolicyV1 extends SessionSandboxPolicyV1 {
+	readonly workspaceCheckpoint?: import("@agent-infra/contracts/files").WorkspaceCheckpointPodProfileV1;
+	readonly workspaceCheckpointRestore?: import("@agent-infra/contracts/files").WorkspaceCheckpointRestoreAdmissionV1;
 	/** Persisted only for an allocation admitted to the isolated SIG Core pilot. */
 	readonly podController?: "sig-core-v1.0.12";
 	/**
@@ -187,9 +190,11 @@ export interface SessionSandboxObservationV1 {
 		| "runtime.executor_identity_timeout"
 		| "runtime.configuration"
 		| "workspace.materialization"
+		| "workspace.checkpoint_restore"
 		// #3985：准备认领读回记录的 Pod 已不存在；只作为一次观测的证据，不写入分配。
 		| "sandbox.pod_lost";
 	readonly workspaceSnapshot?: WorkspaceSnapshotObservationV1;
+	readonly workspaceCheckpointRestore?: import("@agent-infra/contracts/files").WorkspaceCheckpointRestoreEvidenceV1;
 	readonly sourceStop?: SessionSandboxStopReceiptV1;
 	readonly deletionProgress?: readonly SessionSandboxDeletionProgressV1[];
 	readonly resources: readonly SessionSandboxResourceIdentityV1[];
@@ -349,6 +354,7 @@ export function isSessionSandboxObservationValidV1(
 				"runtime.executor_identity_timeout",
 				"runtime.configuration",
 				"workspace.materialization",
+				"workspace.checkpoint_restore",
 				"sandbox.pod_lost",
 			].includes(observation.failureCode)) ||
 		(observation.executorDrainRequired !== undefined &&
@@ -359,14 +365,23 @@ export function isSessionSandboxObservationValidV1(
 		return false;
 	if (!isSessionSandboxDeletionProgressValidV1(observation.deletionProgress))
 		return false;
+	if (
+		observation.workspaceCheckpointRestore !== undefined &&
+		(!claim.policy.workspaceCheckpoint ||
+			observation.status !== "ready" ||
+			!WorkspaceCheckpointRestoreEvidenceV1Schema.safeParse(
+				observation.workspaceCheckpointRestore,
+			).success)
+	)
+		return false;
 	const required = new Set([
 		"Pod",
 		"Service",
 		"ServiceAccount",
-		"PersistentVolumeClaim",
 		"NetworkPolicy",
 		"Secret",
 	]);
+	if (!claim.policy.workspaceCheckpoint) required.add("PersistentVolumeClaim");
 	const core = claim.policy.podController === "sig-core-v1.0.12";
 	if (core) required.add("Sandbox");
 	const seen = new Set<string>();
@@ -437,6 +452,8 @@ export function isSessionSandboxObservationValidV1(
 		);
 		return (
 			claim.desiredState === "running" &&
+			(!claim.policy.workspaceCheckpoint ||
+				observation.workspaceCheckpointRestore?.podUid === pod?.uid) &&
 			[...required].every(
 				(kind) =>
 					seen.has(kind) ||

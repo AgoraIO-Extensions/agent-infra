@@ -483,6 +483,7 @@ export async function submitConversationTask(
 		if (binding)
 			await insertSessionSandboxBinding(transaction, binding, {
 				cold: admission?.profile === null,
+				checkpointProfile: admission?.profile?.policy.workspaceCheckpoint,
 				requestId: request.command.requestId,
 				traceId: request.command.traceId,
 				occurredAt: plan.acceptedAt,

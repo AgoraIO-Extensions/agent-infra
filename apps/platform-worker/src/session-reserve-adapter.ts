@@ -51,6 +51,7 @@ import {
 	type WorkloadRuntimeOptionsV1,
 	workloadResourceConfigurationHashV1,
 } from "./workload-runtime.js";
+import { observeWorkspaceCheckpointRestoreV1 } from "./workspace-checkpoint-pod.js";
 
 export interface SessionSandboxReserveAdapterOptionsV1 {
 	readonly executorIdentityIssuer?: KeyObject;
@@ -198,7 +199,13 @@ function reserveResourceInput(
 	const costs = [
 		[claim.profile.resources.cpuMillis, policy.resources.limits.cpu, 1000],
 		[claim.profile.resources.memoryBytes, policy.resources.limits.memory, 1],
-		[claim.profile.resources.storageBytes, policy.storageSize, 1],
+		[
+			claim.profile.resources.storageBytes,
+			claim.profile.policy.workspaceCheckpoint
+				? String(claim.profile.policy.workspaceCheckpoint.volumeBytes)
+				: policy.storageSize,
+			1,
+		],
 	] as const;
 	for (const [budget, quantity, scale] of costs) {
 		const ratio = quantityRatio(quantity);
@@ -636,6 +643,8 @@ function assembleReserveAdapter(
 				(entry) => entry.name === sessionSandboxRuntimeContainerName,
 			);
 			if (
+				(input.checkpoint &&
+					observeWorkspaceCheckpointRestoreV1(pod).status !== "complete") ||
 				pod.status?.phase !== "Running" ||
 				!pod.status.conditions?.some(
 					(c) => c.type === "Ready" && c.status === "True",
