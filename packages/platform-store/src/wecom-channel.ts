@@ -265,6 +265,7 @@ function receiptSendCurrent(
         and c.configuration->>'channelRevision'=r.channel_revision)`;
 }
 function progressReceiptEligible(sql: postgres.ISql, holderId: string) {
+	// A merge window postpones availability past creation. Immediate submissions use one application timestamp.
 	return sql`r.delivery_status='pending' and r.stream_status='open' and r.acceptance_status='accepted'
       and r.expires_at>clock_timestamp()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')
       and e.status in ('submitted','processing','unknown')
@@ -276,7 +277,8 @@ function progressReceiptEligible(sql: postgres.ISql, holderId: string) {
       and w.status='connected'
       and (e.status<>'submitted' or not exists (select 1 from platform.outbox_items o
         where o.id='conversation:turn:' || r.execution_id and o.status='pending'
-          and o.attempt_count=0 and o.delivery_fence=0 and o.available_at>clock_timestamp()))
+          and o.attempt_count=0 and o.delivery_fence=0
+          and o.available_at>greatest(o.created_at,clock_timestamp())))
       and exists (select 1 from platform.agents a join platform.agent_configuration_revisions c
         on c.agent_id=a.id and c.revision=a.current_configuration_revision
         where a.id=r.scope->>'agentId' and a.authorization_revision=r.authorization_revision

@@ -4070,6 +4070,11 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 				fence: 30,
 			};
 			const receipt = await accepted("progress_sender", owner, fence);
+			// 普通准入写入同一个应用时间，应用时钟领先数据库也不代表打开了合并窗口。
+			await sql`update platform.outbox_items
+				set available_at=statement_timestamp()+interval '5 seconds',
+					created_at=statement_timestamp()+interval '5 seconds'
+				where id=${`conversation:turn:${receipt.executionId}`}`;
 			expect(await other.progressCandidates()).toEqual([]);
 			expect(await store.progressCandidates()).toEqual([]);
 			const [candidate] = await owner.progressCandidates();
