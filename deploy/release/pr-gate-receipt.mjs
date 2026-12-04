@@ -119,7 +119,10 @@ export function inspectPull(pr, api = github) {
     const ci = file === "ci.yml" && jobs.find(job => job.name === "CI" && job.head_sha === pr.head.sha);
     if (ci?.conclusion === "success") assert(Array.isArray(ci.steps) && ci.steps.length > 0,
       "Historical CI waiver steps are unavailable");
-    const waived = ci?.steps?.some(step => step.name === "Report CI waiver" && step.conclusion === "success") === true;
+    const waiverSteps = ci?.steps?.filter(step => step.name === "Report CI waiver") ?? [];
+    if (ci?.conclusion === "success") assert(waiverSteps.every(step => step.conclusion === "success" || step.conclusion === "skipped"),
+      "Historical CI waiver step conclusion is unavailable");
+    const waived = waiverSteps.some(step => step.conclusion === "success");
     for (const name of names) {
       const job = jobs.find(item => item.name === name && item.head_sha === pr.head.sha);
       let state = job?.conclusion === "success" ? "success" : "failure";

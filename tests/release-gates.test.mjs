@@ -375,16 +375,28 @@ test("historical CI preserves explicit waivers and waits when ci:skip was remove
 		() => inspectPull(pr, historical({ ...waivedCi, steps: undefined })),
 		/waiver steps are unavailable/,
 	);
-	assert.equal(
-		inspectPull(
-			pr,
-			historical({
-				...waivedCi,
-				steps: [{ name: "Report CI waiver", conclusion: "skipped" }],
-			}),
-		).state,
-		"success",
-	);
+	for (const conclusion of [null, undefined, "", "unknown"]) {
+		assert.throws(
+			() =>
+				inspectPull(
+					pr,
+					historical({
+						...waivedCi,
+						steps: [{ name: "Report CI waiver", conclusion }],
+					}),
+				),
+			/waiver step conclusion is unavailable/,
+		);
+	}
+	for (const step of [
+		{ name: "Report CI waiver", conclusion: "skipped" },
+		{ name: "Report completed CI lanes", conclusion: "success" },
+	]) {
+		assert.equal(
+			inspectPull(pr, historical({ ...waivedCi, steps: [step] })).state,
+			"success",
+		);
+	}
 });
 
 test("a successful Daily for another SHA, workflow or repository cannot qualify", () => {
