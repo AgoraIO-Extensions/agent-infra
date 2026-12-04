@@ -41,6 +41,7 @@ const publicationIdPattern = /^[A-Za-z0-9_-]{1,128}$/u;
 const digestPattern = /^[a-f0-9]{64}$/u;
 
 // Official amd64 artifacts from image-publication run 46335169574/1.
+const assemblyDeployments = ["agent-infra-api", "agent-infra-worker", "agent-infra-web"] as const;
 const workloads = [
 	["agent-infra-api", "platform-api", "0b05582eb54efae057e2070e915a3d31e39fa23937a4225ca7d5b5cd84d93058"],
 	["agent-infra-worker", "platform-worker", "408419ad4ee953d29f7849024c92517ff5d81d8185e236740c2162acc6456194"],
@@ -96,7 +97,8 @@ export function renderedHash(manifest: string) {
 function publicationResource(resource: Resource) {
 	const { kind, metadata } = resource;
 	if (![undefined, namespace].includes(metadata.namespace)) return false;
-	if (Object.keys(metadata).some((key) => !["name", "namespace", "labels"].includes(key))) return false;
+	if (Object.keys(metadata).some((key) => !["name", "namespace", "labels"].includes(key)) ||
+		!isDeepStrictEqual(metadata.labels, { "app.kubernetes.io/name": "agent-infra", "app.kubernetes.io/managed-by": "Helm" })) return false;
 	if (kind === "Service" && metadata.name === "agent-infra-template-publication") {
 		return Object.keys(resource).length === 4 && isDeepStrictEqual(resource.spec, {
 			type: "ClusterIP", selector: { "app.kubernetes.io/name": "agent-infra", "app.kubernetes.io/component": "platform-api" },
@@ -194,7 +196,7 @@ export function validateAssemblyDelta(previous: string, desired: string) {
 		if (isDeepStrictEqual(resource, replacement)) continue;
 		const workload = replacement && replacement.kind === "Deployment" &&
 			[undefined, namespace].includes(replacement.metadata.namespace) &&
-			workloads.slice(0, 3).some(([name]) => name === replacement.metadata.name);
+			assemblyDeployments.some((name) => name === replacement.metadata.name);
 		requireAssembly(workload
 			? isDeepStrictEqual(deploymentOutsidePublication(resource), deploymentOutsidePublication(replacement))
 			: !replacement && configurationResource(resource), "MANIFEST_DRIFT");
@@ -223,17 +225,73 @@ type Access = { verb: "create" | "update" | "patch" | "delete" | "list" | "watch
 type AssemblyWrite = Omit<Access, "verb"> & { verb: "create" | "update" | "patch" | "delete"; name: string;
 	purpose: "assembly" | "helm-history" | "reassertion"; fields?: readonly string[]; beforeUid?: string };
 
-export function assemblyWriteSet(previous: string, desired: string, live: Resource[]) {
-	const changes = new Set(validateAssemblyDelta(previous, desired));
+// These are the two fixed nginx configurations rendered by the assembly Chart.
+const publicationProxyHash = "5e4fa8e54218960bd8b1f5e234a3987bce9b97c5db9be0401a71b4ad247c9cad";
+const publicationAdminHash = "041583b378c3504a17243c60e682a63a5d866217b389893ff78e39b37be5ffd3";
+
+function validatePublicationProjection(resources: Resource[], publicationId: string) {
+	const proxy = byName(resources, "ConfigMap", "agent-infra-publication-proxy");
+	const adminMaps = resources.filter((item) => item.kind === "ConfigMap" && /^agent-infra-publication-admin-[a-f0-9]{12}$/u.test(item.metadata.name));
+	requireAssembly(publicationIdPattern.test(publicationId) && adminMaps.length === 1, "MANIFEST_DRIFT");
+	const admin = adminMaps[0]!;
+	const text = admin.data?.["admin.conf"];
+	const routes = "/internal/ops/standard-template-releases/";
+	requireAssembly(typeof proxy.data?.["nginx.conf"] === "string" && hash(proxy.data["nginx.conf"]) === publicationProxyHash &&
+		typeof text === "string" && text.endsWith("\n") &&
+		admin.metadata.name === "agent-infra-publication-admin-" + hash(text.slice(0, -1)).slice(0, 12) &&
+		hash(text.replaceAll(routes + publicationId + "/", routes + "__PUBLICATION_ID__/")) === publicationAdminHash, "MANIFEST_DRIFT");
+	const runtimeDir = "/var/run/agent-infra/";
+	const file = (key: string) => ({ key, path: key });
+	const ca = { name: "publication-ca", configMap: { name: caMap, items: [file("ca.crt")] } };
+	const authority = { name: "template-publication", secret: { secretName: authoritySecret, defaultMode: 288, items: [file(authorityKey)] } };
+	const runtimeMounts = [
+		{ name: "publication-ca", mountPath: runtimeDir + "publication-ca", readOnly: true },
+		{ name: "template-publication", mountPath: runtimeDir + "template-publication", readOnly: true },
+	];
+	const expected = [
+		{ deployment: "agent-infra-api", container: "platform-api", volumes: [ca, authority,
+			{ name: "publication-server", secret: { secretName: tlsSecret, items: [file("tls.crt"), file("tls.key")] } },
+			{ name: "publication-proxy", configMap: { name: proxy.metadata.name } },
+			{ name: "publication-tmp", emptyDir: { sizeLimit: "8Mi" } },
+		], mounts: runtimeMounts },
+		{ deployment: "agent-infra-worker", container: "platform-worker", volumes: [ca, authority], mounts: [...runtimeMounts,
+			{ name: "worker-configuration", mountPath: "/app/dist/template-publication.mjs", subPath: "template-publication.mjs", readOnly: true },
+		] },
+		{ deployment: "agent-infra-web", container: "web", volumes: [
+			{ name: "nginx-config", emptyDir: {} }, { name: "publication-admin", configMap: { name: admin.metadata.name } },
+		], mounts: [
+			{ name: "nginx-config", mountPath: "/tmp/nginx-conf" },
+			{ name: "publication-admin", mountPath: "/tmp/nginx-conf/admin.conf", subPath: "admin.conf", readOnly: true },
+		] },
+	];
+	for (const { deployment, container, volumes, mounts } of expected) {
+		const target = byName(resources, "Deployment", deployment);
+		const pod = target.spec.template.spec;
+		if (deployment === "agent-infra-api") requireAssembly(pod.containers.filter(({ name }: Resource) => name === "publication-tls").length === 1, "MANIFEST_DRIFT");
+		const app = workloadContainer(target, container);
+		const actualVolumes = pod.volumes.filter((volume: Resource) => volumes.some(({ name }) => volume.name === name));
+		const actualMounts = app.volumeMounts.filter((mount: Resource) => mounts.some(({ name }) =>
+			mount.name === name && (name !== "worker-configuration" || mount.subPath === "template-publication.mjs")));
+		requireAssembly(actualVolumes.length === volumes.length && volumes.every((volume) => actualVolumes.some((actual: Resource) => isDeepStrictEqual(volume, actual))) &&
+			actualMounts.length === mounts.length && mounts.every((mount) => actualMounts.some((actual: Resource) => isDeepStrictEqual(mount, actual))), "MANIFEST_DRIFT");
+		if (deployment !== "agent-infra-web") requireAssembly(isDeepStrictEqual(app.env.filter(({ name }: Resource) => name === "PLATFORM_PUBLICATION_CA_FILE"), [
+			{ name: "PLATFORM_PUBLICATION_CA_FILE", value: runtimeDir + "publication-ca/ca.crt" },
+		]), "MANIFEST_DRIFT");
+	}
+}
+
+export function assemblyWriteSet(previous: string, desired: string, live: Resource[], publicationId: string) {
 	const before = lines(previous);
 	const after = lines(desired);
+	validatePublicationProjection(after, publicationId);
+	const changes = new Set(validateAssemblyDelta(previous, desired));
 	requireAssembly(live.every((object) => object.metadata?.labels?.["app.kubernetes.io/managed-by"] === "Helm"), "WRITE_SET_DRIFT");
 	const writes: AssemblyWrite[] = [];
 	function declare(verb: AssemblyWrite["verb"], group: string, resource: string, object: Resource) {
 		requireAssembly(object.apiVersion === (group ? group + "/v1" : "v1") && changes.delete(keyOf(object)), "WRITE_SET_DRIFT");
 		writes.push({ verb, group, resource, namespace, name: object.metadata.name, purpose: "assembly" });
 	}
-	for (const [name] of workloads.slice(0, 3)) declare("patch", apps, "deployments", byName(after, "Deployment", name));
+	for (const name of assemblyDeployments) declare("patch", apps, "deployments", byName(after, "Deployment", name));
 	for (const component of ["api", "worker"] as const) {
 		for (const [objects, verb] of [[before, "delete"], [after, "create"]] as const) {
 			const deployment = byName(objects, "Deployment", "agent-infra-" + component);
@@ -275,7 +333,7 @@ export function verifyAssemblyPermissions(writes: AssemblyWrite[], review: (attr
 		const check = { verb, group, resource, namespace, ...(verb === "create" ? {} : { name }) };
 		if (!access.some((entry) => isDeepStrictEqual(entry, check))) access.push(check);
 	}
-	for (const [name] of workloads.slice(0, 3)) {
+	for (const name of assemblyDeployments) {
 		for (const verb of ["list", "watch"] as const) access.push({ verb, group: apps, resource: "deployments", namespace, name });
 	}
 	const failures: string[] = [];
@@ -291,18 +349,28 @@ export function verifyAssemblyPermissions(writes: AssemblyWrite[], review: (attr
 	requireAssembly(failures.length === 0, "PERMISSION_CHECK_FAILED " + failures.join(","));
 }
 
-export function confirmAssemblyHistory(writes: AssemblyWrite[], readHistory: (name: string) => Resource,
+function assemblyHistoryRecord(object: Resource, number: number, status: string, code: string) {
+	const { metadata } = object;
+	requireAssembly(object.apiVersion === "v1" && object.kind === "Secret" && object.type === "helm.sh/release.v1" &&
+		metadata?.name === historyName(number) && metadata.namespace === namespace && metadata.uid &&
+		metadata.resourceVersion && !metadata.deletionTimestamp && metadata.labels?.status === status &&
+		metadata.labels.name === release && metadata.labels.owner === "helm" && metadata.labels.version === String(number), code);
+	const record = decodeHelmRelease(object.data.release);
+	requireAssembly(record.name === release && record.namespace === namespace && record.version === number && record.info?.status === status, code);
+	return record;
+}
+
+export function confirmAssemblyHistory(writes: AssemblyWrite[], originalUid: string, readHistory: (name: string) => Resource,
 	isAbsent: (write: AssemblyWrite) => boolean) {
 	try {
 		const original = readHistory(historyName(revision));
-		const current = readHistory(historyName(revision + 1));
-		for (const [object, status] of [[original, "superseded"], [current, "deployed"]] as const) {
-			requireAssembly(object.metadata.labels?.status === status && decodeHelmRelease(object.data.release).info?.status === status,
-				"APPLY_UNKNOWN");
-		}
+		assemblyHistoryRecord(original, revision, "superseded", "APPLY_UNKNOWN");
+		requireAssembly(original.metadata.uid === originalUid, "APPLY_UNKNOWN");
+		const history = readHistory(historyName(revision + 1));
+		const current = assemblyHistoryRecord(history, revision + 1, "deployed", "APPLY_UNKNOWN");
 		// Native Helm logs and ignores a failed deletion during upgrade.
 		for (const write of writes.filter(({ verb }) => verb === "delete")) requireAssembly(isAbsent(write), "APPLY_UNKNOWN");
-		return current;
+		return { history, current };
 	} catch {
 		throw new AssemblyError("ACK_4405_PUBLICATION_APPLY_UNKNOWN");
 	}
@@ -430,11 +498,11 @@ function namedReader(kube: (args: string[]) => ReturnType<typeof execute>) {
 	};
 }
 
-function readAuthority(get: ReturnType<typeof namedReader>) {
+function readAuthority(get: ReturnType<typeof namedReader>, baselineReleaseHash = originalReleaseHash) {
 	const settingsSecret = get("secret", assemblySecret, true, "SUPPLY_MISSING");
 	const settings = JSON.parse(secretField(settingsSecret, "assembly.json").toString("utf8"));
 	requireAssembly(settings.schemaVersion === 1 && settings.release === release && settings.appSource === appSource &&
-		settings.baselineRevision === revision && settings.releaseSha256 === originalReleaseHash, "BASELINE_INPUT");
+		settings.baselineRevision === revision && settings.releaseSha256 === baselineReleaseHash, "BASELINE_INPUT");
 	const cluster = get("namespace", "kube-system", false);
 	const installed = get("namespace", namespace, false);
 	try {
@@ -515,168 +583,165 @@ async function localStatus(kubeconfig: string) {
 	console.log(JSON.stringify({ publicationId: id, status: status.data.status, counts: status.data.counts }));
 }
 
-async function run(env: NodeJS.ProcessEnv) {
+export async function runAssemblyOperation(kubeconfig: string, env: NodeJS.ProcessEnv, baselineReleaseHash: string) {
 	assertAssemblySource(env);
 	const operation = env.ACK_4405_PUBLICATION_COMMAND;
 	const approved = env.ACK_4405_PUBLICATION_PLAN ?? "";
-	requireAssembly((operation === "apply" ? digestPattern.test(approved) :
-		operation === "plan" && approved === "") &&
-		/^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE ?? "") && env.RUNNER_TEMP, "COMMAND_INVALID");
+	requireAssembly(operation === "apply" ? digestPattern.test(approved) : operation === "plan" && approved === "", "COMMAND_INVALID");
+	const scope = ["--kubeconfig", kubeconfig, "-n", namespace];
+	const kube = (args: string[], input?: string) => execute("kubectl", [...scope, "--request-timeout=30s", ...args], input);
+	const get = namedReader(kube);
+	const readSupply = () => {
+		const authority = readAuthority(get, baselineReleaseHash);
+		const tls = get("secret", tlsSecret, true, "TLS_MISSING");
+		assertCertificate(tls, authority.ca);
+		return { ...authority, objects: [...authority.objects, tls] };
+	};
+	const supply = readSupply();
+	const { createApiPublicationConfiguration } = await import("./chart/files/template-publication.mjs");
+	const config = createApiPublicationConfiguration(undefined, async () => supply.bytes);
+	await config.serviceAuthentication.currentKey(supply.binding.publicationId).catch(() => {
+		throw new AssemblyError("ACK_4405_PUBLICATION_SUPPLY_INVALID");
+	});
+
+	const isAbsent = ({ resource, name }: AssemblyWrite) => {
+		const result = kube(["get", resource, name, "-o", "name"]);
+		return result.status === 1 && !result.stdout?.trim() &&
+			result.stderr?.trim() === `Error from server (NotFound): ${resource} "${name}" not found`;
+	};
+	const readBaseline = (material: typeof supply) => {
+		const source = get("secret", historyName(revision));
+		requireAssembly(hash(source.data?.release ?? "") === baselineReleaseHash, "BASELINE_RELEASE");
+		const record = assemblyHistoryRecord(source, revision, "deployed", "BASELINE_RELEASE");
+		// Bind the latest history and exclude a higher revision even if v30 is absent.
+		const history: Resource[] = JSON.parse(output(kube(["get", "secrets", "-l", "owner=helm,name=" + release, "-o", "json"]),
+			"HISTORY_UNAVAILABLE")).items;
+		requireAssembly(Array.isArray(history) && history.filter((row) => row.metadata.name === historyName(revision) &&
+			row.metadata.uid === source.metadata.uid && row.metadata.resourceVersion === source.metadata.resourceVersion).length === 1 &&
+			history.every((row) => {
+				const { metadata } = row;
+				const version = metadata.labels?.version ?? "";
+				return row.type === "helm.sh/release.v1" && metadata.labels?.owner === "helm" && metadata.labels?.name === release &&
+					/^[1-9][0-9]*$/u.test(version) && Number(version) <= revision && metadata.name === historyName(Number(version)) &&
+					metadata.namespace === namespace && metadata.uid && metadata.resourceVersion && !metadata.deletionTimestamp;
+			}), "SUCCESSOR_NOT_CONFIRMED_ABSENT");
+		assertWorkloadImages(lines(record.manifest), false);
+		const installed = verifyBaselineResources(record.manifest, (names) => {
+			const batch = JSON.parse(output(kube(["get", ...names, "-o", "json"]), "BASELINE_OBJECT_UNAVAILABLE"));
+			return batch.items;
+		});
+		assertWorkloadImages(installed, true);
+		const pvcName = material.settings.pvc?.name;
+		requireAssembly(typeof pvcName === "string" && /^[a-z0-9][-a-z0-9.]{0,252}$/u.test(pvcName), "PVC_DRIFT");
+		const pvc = get("pvc", pvcName);
+		requireAssembly(pvc.metadata.uid === material.settings.pvc?.uid && pvc.status?.phase === "Bound", "PVC_DRIFT");
+		return { record, pvc, installed, historyUid: source.metadata.uid, objects: [...history.sort((a, b) => a.metadata.name.localeCompare(b.metadata.name)), ...installed, pvc] };
+	};
+
+	const baseline = readBaseline(supply);
+	requireAssembly(output(execute("helm", ["version", "--template", "{{.Version}}"]), "HELM_VERSION_UNVERIFIED") === helmVersion,
+		"HELM_VERSION_UNVERIFIED");
+	const desired = assemblyValues(baseline.record.config, supply.binding.publicationId);
+	const values = JSON.stringify(desired);
+	const chart = fileURLToPath(new URL("chart", import.meta.url));
+	const upgrade = ["upgrade", release, chart, ...scope, "--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json"];
+	const prepared = JSON.parse(output(execute("helm", [...upgrade, "--dry-run=server"], values), "PLAN_REJECTED"));
+	requireAssembly(prepared.name === release && prepared.namespace === namespace && prepared.version === revision + 1, "BASELINE_RELEASE");
+	const writes = assemblyWriteSet(baseline.record.manifest, prepared.manifest, baseline.installed, supply.binding.publicationId);
+	const creates = writes.filter(({ verb }) => verb === "create");
+	const checkAbsent = () => {
+		for (const write of creates) {
+			const code = write.purpose === "helm-history" ? "SUCCESSOR_NOT_CONFIRMED_ABSENT" : "CREATE_TARGET_NOT_CONFIRMED_ABSENT";
+			requireAssembly(isAbsent(write), code + " " + write.resource + "/" + write.name);
+		}
+	};
+	checkAbsent();
+	requireAssembly(isDeepStrictEqual(renderedPolicy(prepared.manifest), desired.automaticTemplatePublication), "MANIFEST_POLICY_DRIFT");
+	assertWorkloadImages(lines(prepared.manifest), true);
+	const snapshot = (material: typeof supply, source: typeof baseline) => {
+		const stamps = (objects: Resource[]) => objects.map((object) => [keyOf(object), object.metadata.uid, object.metadata.resourceVersion]);
+		return JSON.stringify([material.settings.target, stamps(material.objects), stamps(source.objects)]);
+	};
+	const before = snapshot(supply, baseline);
+	const render = renderedHash(prepared.manifest);
+	const plan = hash(JSON.stringify([env.GITHUB_SHA, helmVersion, release, revision, baselineReleaseHash, hash(values), render, before, writes]));
+	const summary = { namespace, release, revision, appSource, originalCodex, runtimeDigest, helmVersion,
+		executorSource: env.GITHUB_SHA, publicationId: supply.binding.publicationId, publicationIds: {}, writes, plan };
+	if (operation === "plan") {
+		console.log(JSON.stringify({ ...summary, status: "planned" }));
+		return;
+	}
+	applyApprovedPlan(approved, plan, before, () => {
+		verifyAssemblyPermissions(writes, (attributes) => {
+			const body = JSON.stringify({ apiVersion: accessReview, kind: "SelfSubjectAccessReview", spec: { resourceAttributes: attributes } });
+			const response = kube(["create", "--raw", "/apis/" + accessReview + "/selfsubjectaccessreviews", "-f", "-"], body);
+			if (response.status !== 0) return undefined;
+			try { return JSON.parse(response.stdout); } catch { return undefined; }
+		});
+	}, () => {
+		checkAbsent();
+		const material = readSupply();
+		return snapshot(material, readBaseline(material));
+	}, () => {
+		// No retry or automatic rollback after an uncertain Helm response.
+		output(execute("helm", [
+			...upgrade,
+			"--post-renderer", process.execPath,
+			"--post-renderer-args", fileURLToPath(import.meta.url),
+			"--post-renderer-args", "assert-rendered",
+			"--post-renderer-args", render,
+		], values, 130_000), "APPLY_UNKNOWN");
+	});
+	try {
+		const { history, current } = confirmAssemblyHistory(writes, baseline.historyUid, (name) => get("secret", name), isAbsent);
+		requireAssembly(renderedHash(current.manifest) === render && isDeepStrictEqual(current.config, desired), "APPLY_UNKNOWN");
+		for (const [group, kind, resource, name] of incidentalPatches) {
+			const object = get(resource + "." + group, name, group === apps);
+			const expected = byName(baseline.installed, kind, name);
+			requireAssembly(object.metadata.uid === expected.metadata.uid &&
+				matchesManagedResource(object, byName(lines(baseline.record.manifest), kind, name)), "APPLY_UNKNOWN");
+		}
+		const installed = lines(current.manifest);
+		let workerConfiguration: { name: string; sha256: string } | undefined;
+		for (const name of assemblyDeployments) {
+			output(execute("kubectl", [...scope, "rollout", "status", "deployment/" + name, "--timeout=4m"],
+				undefined, 250_000), "ROLLOUT_UNCONFIRMED");
+			const live = get("deployment", name);
+			requireAssembly(live.metadata.uid === byName(baseline.installed, "Deployment", name).metadata.uid &&
+				matchesManagedResource(live, byName(installed, "Deployment", name)), "ROLLOUT_UNCONFIRMED");
+			if (name === "agent-infra-api" || name === "agent-infra-worker") {
+				const component = name === "agent-infra-worker" ? "worker" : "api";
+				const mount = configurationMount(live.spec.template.spec, component);
+				const mounted = get("secret", mount.name);
+				requireAssembly(isDeepStrictEqual(mounted.data, byName(installed, "Secret", mount.name).data), "CONFIGURATION_DRIFT");
+				if (component === "worker") {
+					const bytes = secretField(mounted, "configuration.mjs");
+					requireAssembly(bytes.includes(`runtimeDigest!=="${runtimeDigest}"`), "CONFIGURATION_DRIFT");
+					workerConfiguration = { name: mount.name, sha256: "sha256:" + hash(bytes) };
+				}
+			}
+		}
+		const pvc = get("pvc", baseline.pvc.metadata.name);
+		requireAssembly(pvc.metadata.uid === baseline.pvc.metadata.uid && pvc.status?.phase === "Bound", "PVC_DRIFT");
+		console.log(JSON.stringify({
+			...summary, status: "deployed", observedRevision: current.version,
+			releaseSha256: "sha256:" + hash(history.data.release), workerConfiguration,
+		}));
+	} catch (error) {
+		const code = "ACK_4405_PUBLICATION_APPLY_UNKNOWN";
+		throw new AssemblyError(error instanceof AssemblyError && error.message !== code ? `${code} ${error.message}` : code);
+	}
+}
+
+async function run(env: NodeJS.ProcessEnv) {
+	assertAssemblySource(env);
+	requireAssembly(/^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE ?? "") && env.RUNNER_TEMP, "COMMAND_INVALID");
 	const directory = mkdtempSync(join(env.RUNNER_TEMP, "ack-4405-publication-"));
 	try {
 		const kubeconfig = join(directory, "kubeconfig");
 		writeFileSync(kubeconfig, oidcKubeconfig(env.KUBERNETES_OIDC_AUDIENCE!,
 			fileURLToPath(new URL("github-oidc-credential.ts", import.meta.url)), clusterCa), { mode: 0o600 });
-		const scope = ["--kubeconfig", kubeconfig, "-n", namespace];
-		const kube = (args: string[], input?: string) => execute("kubectl", [...scope, "--request-timeout=30s", ...args], input);
-		const get = namedReader(kube);
-		const readSupply = () => {
-			const authority = readAuthority(get);
-			const tls = get("secret", tlsSecret, true, "TLS_MISSING");
-			assertCertificate(tls, authority.ca);
-			return { ...authority, objects: [...authority.objects, tls] };
-		};
-		const supply = readSupply();
-		const { createApiPublicationConfiguration } = await import("./chart/files/template-publication.mjs");
-		const config = createApiPublicationConfiguration(undefined, async () => supply.bytes);
-		await config.serviceAuthentication.currentKey(supply.binding.publicationId).catch(() => {
-			throw new AssemblyError("ACK_4405_PUBLICATION_SUPPLY_INVALID");
-		});
-
-		const isAbsent = ({ resource, name }: AssemblyWrite) => {
-			const result = kube(["get", resource, name, "-o", "name"]);
-			return result.status === 1 && !result.stdout?.trim() &&
-				result.stderr?.trim() === `Error from server (NotFound): ${resource} "${name}" not found`;
-		};
-		const readBaseline = (material: typeof supply) => {
-			const source = get("secret", historyName(revision));
-			requireAssembly(source.type === "helm.sh/release.v1" && source.metadata.labels?.status === "deployed" &&
-				source.metadata.labels.owner === "helm" && source.metadata.labels.name === release &&
-				source.metadata.labels.version === String(revision) &&
-				hash(source.data?.release ?? "") === originalReleaseHash, "BASELINE_RELEASE");
-			const record = decodeHelmRelease(source.data.release);
-			requireAssembly(record.name === release && record.namespace === namespace &&
-				record.version === revision && record.info?.status === "deployed", "BASELINE_RELEASE");
-			// Bind the latest history and exclude a higher revision even if v30 is absent.
-			const history: Resource[] = JSON.parse(output(kube(["get", "secrets", "-l", "owner=helm,name=" + release, "-o", "json"]),
-				"HISTORY_UNAVAILABLE")).items;
-			requireAssembly(Array.isArray(history) && history.filter((row) => row.metadata.name === historyName(revision) &&
-				row.metadata.uid === source.metadata.uid && row.metadata.resourceVersion === source.metadata.resourceVersion).length === 1 &&
-				history.every((row) => {
-					const { metadata } = row;
-					const version = metadata.labels?.version ?? "";
-					return row.type === "helm.sh/release.v1" && metadata.labels?.owner === "helm" && metadata.labels?.name === release &&
-						/^[1-9][0-9]*$/u.test(version) && Number(version) <= revision && metadata.name === historyName(Number(version)) &&
-						metadata.namespace === namespace && metadata.uid && metadata.resourceVersion && !metadata.deletionTimestamp;
-				}), "SUCCESSOR_NOT_CONFIRMED_ABSENT");
-			assertWorkloadImages(lines(record.manifest), false);
-			const installed = verifyBaselineResources(record.manifest, (names) => {
-				const batch = JSON.parse(output(kube(["get", ...names, "-o", "json"]), "BASELINE_OBJECT_UNAVAILABLE"));
-				return batch.items;
-			});
-			assertWorkloadImages(installed, true);
-			const pvcName = material.settings.pvc?.name;
-			requireAssembly(typeof pvcName === "string" && /^[a-z0-9][-a-z0-9.]{0,252}$/u.test(pvcName), "PVC_DRIFT");
-			const pvc = get("pvc", pvcName);
-			requireAssembly(pvc.metadata.uid === material.settings.pvc?.uid && pvc.status?.phase === "Bound", "PVC_DRIFT");
-			return { record, pvc, installed, objects: [...history.sort((a, b) => a.metadata.name.localeCompare(b.metadata.name)), ...installed, pvc] };
-		};
-
-		const baseline = readBaseline(supply);
-		requireAssembly(output(execute("helm", ["version", "--template", "{{.Version}}"]), "HELM_VERSION_UNVERIFIED") === helmVersion,
-			"HELM_VERSION_UNVERIFIED");
-		const desired = assemblyValues(baseline.record.config, supply.binding.publicationId);
-		const values = JSON.stringify(desired);
-		const chart = fileURLToPath(new URL("chart", import.meta.url));
-		const upgrade = ["upgrade", release, chart, ...scope, "--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json"];
-		const prepared = JSON.parse(output(execute("helm", [...upgrade, "--dry-run=server"], values), "PLAN_REJECTED"));
-		requireAssembly(prepared.name === release && prepared.namespace === namespace && prepared.version === revision + 1, "BASELINE_RELEASE");
-		const writes = assemblyWriteSet(baseline.record.manifest, prepared.manifest, baseline.installed);
-		const creates = writes.filter(({ verb }) => verb === "create");
-		const checkAbsent = () => {
-			for (const write of creates) {
-				const code = write.purpose === "helm-history" ? "SUCCESSOR_NOT_CONFIRMED_ABSENT" : "CREATE_TARGET_NOT_CONFIRMED_ABSENT";
-				requireAssembly(isAbsent(write), code + " " + write.resource + "/" + write.name);
-			}
-		};
-		checkAbsent();
-		requireAssembly(isDeepStrictEqual(renderedPolicy(prepared.manifest), desired.automaticTemplatePublication), "MANIFEST_POLICY_DRIFT");
-		assertWorkloadImages(lines(prepared.manifest), true);
-		const snapshot = (material: typeof supply, source: typeof baseline) => {
-			const stamps = (objects: Resource[]) => objects.map((object) => [keyOf(object), object.metadata.uid, object.metadata.resourceVersion]);
-			return JSON.stringify([material.settings.target, stamps(material.objects), stamps(source.objects)]);
-		};
-		const before = snapshot(supply, baseline);
-		const render = renderedHash(prepared.manifest);
-		const plan = hash(JSON.stringify([env.GITHUB_SHA, helmVersion, release, revision, originalReleaseHash, hash(values), render, before, writes]));
-		const summary = { namespace, release, revision, appSource, originalCodex, runtimeDigest, helmVersion,
-			executorSource: env.GITHUB_SHA, publicationId: supply.binding.publicationId, publicationIds: {}, writes, plan };
-		if (operation === "plan") {
-			console.log(JSON.stringify({ ...summary, status: "planned" }));
-			return;
-		}
-		applyApprovedPlan(approved, plan, before, () => {
-			verifyAssemblyPermissions(writes, (attributes) => {
-				const body = JSON.stringify({ apiVersion: accessReview, kind: "SelfSubjectAccessReview", spec: { resourceAttributes: attributes } });
-				const response = kube(["create", "--raw", "/apis/" + accessReview + "/selfsubjectaccessreviews", "-f", "-"], body);
-				if (response.status !== 0) return undefined;
-				try { return JSON.parse(response.stdout); } catch { return undefined; }
-			});
-		}, () => {
-			checkAbsent();
-			const material = readSupply();
-			return snapshot(material, readBaseline(material));
-		}, () => {
-			// No retry or automatic rollback after an uncertain Helm response.
-			output(execute("helm", [
-				...upgrade,
-				"--post-renderer", process.execPath,
-				"--post-renderer-args", fileURLToPath(import.meta.url),
-				"--post-renderer-args", "assert-rendered",
-				"--post-renderer-args", render,
-			], values, 130_000), "APPLY_UNKNOWN");
-		});
-		try {
-			const history = confirmAssemblyHistory(writes, (name) => get("secret", name), isAbsent);
-			const current = decodeHelmRelease(history.data.release);
-			requireAssembly(current.version === revision + 1 && current.name === release && current.namespace === namespace &&
-				renderedHash(current.manifest) === render && isDeepStrictEqual(current.config, desired), "APPLY_UNKNOWN");
-			for (const [group, kind, resource, name] of incidentalPatches) {
-				const object = get(resource + "." + group, name, group === apps);
-				const expected = byName(baseline.installed, kind, name);
-				requireAssembly(object.metadata.uid === expected.metadata.uid &&
-					matchesManagedResource(object, byName(lines(baseline.record.manifest), kind, name)), "APPLY_UNKNOWN");
-			}
-			const installed = lines(current.manifest);
-			let workerConfiguration: { name: string; sha256: string } | undefined;
-			for (const [name] of workloads.slice(0, 3)) {
-				output(execute("kubectl", [...scope, "rollout", "status", "deployment/" + name, "--timeout=4m"],
-					undefined, 250_000), "ROLLOUT_UNCONFIRMED");
-				const live = get("deployment", name);
-				requireAssembly(live.metadata.uid === byName(baseline.installed, "Deployment", name).metadata.uid &&
-					matchesManagedResource(live, byName(installed, "Deployment", name)), "ROLLOUT_UNCONFIRMED");
-				if (name === "agent-infra-api" || name === "agent-infra-worker") {
-					const component = name === "agent-infra-worker" ? "worker" : "api";
-					const mount = configurationMount(live.spec.template.spec, component);
-					const mounted = get("secret", mount.name);
-					requireAssembly(isDeepStrictEqual(mounted.data, byName(installed, "Secret", mount.name).data), "CONFIGURATION_DRIFT");
-					if (component === "worker") {
-						const bytes = secretField(mounted, "configuration.mjs");
-						requireAssembly(bytes.includes(`runtimeDigest!=="${runtimeDigest}"`), "CONFIGURATION_DRIFT");
-						workerConfiguration = { name: mount.name, sha256: "sha256:" + hash(bytes) };
-					}
-				}
-			}
-			const pvc = get("pvc", baseline.pvc.metadata.name);
-			requireAssembly(pvc.metadata.uid === baseline.pvc.metadata.uid && pvc.status?.phase === "Bound", "PVC_DRIFT");
-			console.log(JSON.stringify({
-				...summary, status: "deployed", observedRevision: current.version,
-				releaseSha256: "sha256:" + hash(history.data.release), workerConfiguration,
-			}));
-		} catch (error) {
-			const code = "ACK_4405_PUBLICATION_APPLY_UNKNOWN";
-			throw new AssemblyError(error instanceof AssemblyError && error.message !== code ? `${code} ${error.message}` : code);
-		}
+		await runAssemblyOperation(kubeconfig, env, originalReleaseHash);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}

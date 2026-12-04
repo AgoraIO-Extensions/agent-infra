@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
+import { decodeHelmRelease } from "../deploy/ack/copy-helm-history.ts";
 import * as assembly from "../deploy/ack/isolated-publication-assembly.ts";
 
 const namespace = "ack-community-m1-4405";
@@ -18,6 +25,10 @@ const admission = "admissionregistration.k8s.io";
 const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
 const version = "v3.18.5";
 const config = Buffer.from("export default {};").toString("base64");
+const registry = "hub.agoralab.co/server/eep/agent-infra/";
+const appSource = "822f676d592daec87c3e6613468d32023e972353";
+const originalCodex =
+	"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@sha256:47e821c9342c429f1198b509cc48c833686392f4be12175ed05b6b4c1919df6f";
 const original = {
 	publicOrigin: "https://localhost:18451",
 	ingress: { enabled: false },
@@ -26,7 +37,10 @@ const original = {
 		workerConfiguration: "ack4519-worker-configuration-fixture",
 	},
 	images: {
-		web: "hub.agoralab.co/server/eep/agent-infra/web@sha256:15b9b341cfba971c53946a6e34a407d456cf10bde319c8a309199b9618f4c0a0",
+		web: `${registry}web@sha256:15b9b341cfba971c53946a6e34a407d456cf10bde319c8a309199b9618f4c0a0`,
+		api: `${registry}platform-api@sha256:0b05582eb54efae057e2070e915a3d31e39fa23937a4225ca7d5b5cd84d93058`,
+		worker: `${registry}platform-worker@sha256:408419ad4ee953d29f7849024c92517ff5d81d8185e236740c2162acc6456194`,
+		directory: `${registry}enterprise-directory-sync@sha256:81bd6b32f848ec2b751e80a456a21684126d97630932982f3a3ae5e49a4404b9`,
 		runtimeHost: { digest: `sha256:${"1".repeat(64)}` },
 	},
 	postgres: {
@@ -35,9 +49,7 @@ const original = {
 		initializationSecret: "fixture-init",
 	},
 	sigCorePilot: "new",
-	sigCoreSdkTrialImage:
-		"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@sha256:" +
-		"2".repeat(64),
+	sigCoreSdkTrialImage: originalCodex,
 	sessionRuntimeScheduling: { enabled: true },
 	agentWorkloadScheduling: { enabled: true },
 	configuration: {
@@ -47,6 +59,8 @@ const original = {
 	},
 };
 const definitions = {
+	Namespace: ["", "namespaces"],
+	PersistentVolumeClaim: ["", "persistentvolumeclaims"],
 	Secret: ["", "secrets"],
 	ConfigMap: ["", "configmaps"],
 	Service: ["", "services"],
@@ -70,7 +84,7 @@ const definitions = {
 };
 const groupURL = (group) => (group ? `/apis/${group}/v1` : "/api/v1");
 const named = (group, resource, name) =>
-	`${groupURL(group)}${group === admission ? "" : `/namespaces/${namespace}`}/${resource}/${name}`;
+	`${groupURL(group)}${group === admission || resource === "namespaces" ? "" : `/namespaces/${namespace}`}/${resource}/${name}`;
 const objectPath = (object) =>
 	named(...definitions[object.kind], object.metadata.name);
 const secrets = named("", "secrets", "").slice(0, -1);
@@ -89,7 +103,7 @@ function pinnedHelm(directory) {
 				stdio: ["ignore", "pipe", "ignore"],
 			}) === version
 		)
-			return "helm";
+			return execFileSync("which", ["helm"], { encoding: "utf8" }).trim();
 	} catch {
 		/* Hosted CI may not have the fixed version on PATH. */
 	}
@@ -120,6 +134,16 @@ function pinnedHelm(directory) {
 	execFileSync("tar", ["-xzf", archive, "-C", directory, "linux-amd64/helm"]);
 	return join(directory, "linux-amd64", "helm");
 }
+
+let toolDirectory;
+let helm;
+before(() => {
+	toolDirectory = mkdtempSync(join(tmpdir(), "assembly-helm-tools-"));
+	helm = pinnedHelm(toolDirectory);
+});
+after(() => {
+	if (toolDirectory) rmSync(toolDirectory, { recursive: true, force: true });
+});
 
 function beforeImages(manifest) {
 	return docs(manifest).map((object, index) => {
@@ -163,10 +187,69 @@ function beforeImages(manifest) {
 	});
 }
 
+// Decode only the Kubernetes Unknown, Secret and ObjectMeta fields used by Helm's history driver.
+// The fixture does not infer object names, payloads or release status from request URLs.
+function protobufFields(bytes) {
+	let offset = 0;
+	const varint = () => {
+		let value = 0;
+		for (let shift = 0; shift <= 49; shift += 7) {
+			assert.ok(offset < bytes.length);
+			const octet = bytes[offset++];
+			value += (octet & 127) * 2 ** shift;
+			if ((octet & 128) === 0) return value;
+		}
+		assert.fail("unsupported protobuf varint");
+	};
+	const fields = [];
+	while (offset < bytes.length) {
+		const tag = varint();
+		const type = tag % 8;
+		if (type === 0) {
+			varint();
+			continue;
+		}
+		assert.equal(type, 2, "unexpected Kubernetes protobuf wire type");
+		const size = varint();
+		assert.ok(offset + size <= bytes.length);
+		fields.push([tag >>> 3, bytes.subarray(offset, offset + size)]);
+		offset += size;
+	}
+	return (number) =>
+		fields.filter(([field]) => field === number).map(([, value]) => value);
+}
+
+function protobufSecret(bytes) {
+	assert.equal(bytes.subarray(0, 4).toString("hex"), "6b387300");
+	const outer = protobufFields(bytes.subarray(4));
+	const type = protobufFields(outer(1)[0]);
+	const secret = protobufFields(outer(2)[0]);
+	const meta = protobufFields(secret(1)[0]);
+	const map = (entries, decode) =>
+		Object.fromEntries(
+			entries.map((entry) => {
+				const field = protobufFields(entry);
+				return [field(1)[0].toString(), decode(field(2)[0])];
+			}),
+		);
+	return {
+		apiVersion: type(1)[0].toString(),
+		kind: type(2)[0].toString(),
+		type: secret(3)[0].toString(),
+		metadata: {
+			name: meta(1)[0].toString(),
+			namespace: meta(3)[0].toString(),
+			uid: meta(5)[0]?.toString(),
+			resourceVersion: meta(6)[0]?.toString(),
+			labels: map(meta(11), String),
+		},
+		data: map(secret(2), (value) => value.toString("base64")),
+	};
+}
+
 async function fixture(t) {
 	const directory = mkdtempSync(join(tmpdir(), "assembly-helm-"));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
-	const helm = pinnedHelm(directory);
 	const env = {
 		PATH: process.env.PATH,
 		HOME: directory,
@@ -216,6 +299,8 @@ async function fixture(t) {
 		metadata: {
 			name: history(29),
 			namespace,
+			uid: "fixture-history-29",
+			resourceVersion: "1",
 			labels: {
 				owner: "helm",
 				name: release,
@@ -258,16 +343,38 @@ async function fixture(t) {
 					.map(([kind, [, name]]) => ({
 						kind,
 						name,
-						namespaced: group !== admission,
+						namespaced: group !== admission && name !== "namespaces",
+						shortNames: name === "persistentvolumeclaims" ? ["pvc"] : [],
 						verbs: ["get", "list", "create", "patch", "update", "delete"],
 					})),
 			},
 		]),
 	]);
 	const denied = new Set();
+	const reviewRequests = [];
+	const reads = [];
+	const behavior = {};
+	const baselineReleaseHash = createHash("sha256")
+		.update(r29.data.release)
+		.digest("hex");
 	const server = createServer(async (request, response) => {
 		const { pathname } = new URL(request.url, "http://127.0.0.1");
 		const method = request.method;
+		if (method === "GET")
+			reads.push({ path: pathname, reviews: reviewRequests.length });
+		if (method === "GET" && behavior.rejectRead?.(pathname)) {
+			response.writeHead(403, { "Content-Type": "application/json" });
+			response.end(
+				JSON.stringify({
+					apiVersion: "v1",
+					kind: "Status",
+					status: "Failure",
+					reason: "Forbidden",
+					code: 403,
+				}),
+			);
+			return;
+		}
 		let result = discovery.get(pathname);
 		if (method === "GET" && pathname === secrets) {
 			result = {
@@ -283,30 +390,28 @@ async function fixture(t) {
 			const chunks = [];
 			for await (const chunk of request) chunks.push(chunk);
 			const bytes = Buffer.concat(chunks);
+			if (
+				pathname === "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" &&
+				method === "POST"
+			) {
+				const query = JSON.parse(bytes.toString());
+				const attrs = query.spec.resourceAttributes;
+				reviewRequests.push(attrs);
+				const allowed = !behavior.deny?.(attrs);
+				behavior.afterReview?.();
+				response.writeHead(201, { "Content-Type": "application/json" });
+				response.end(JSON.stringify({ ...query, status: { allowed } }));
+				return;
+			}
 			const historyRequest =
 				request.headers["content-type"]?.includes("protobuf");
-			const number = pathname.endsWith(".v29") ? 29 : 30;
-			const status =
-				method === "POST"
-					? "pending-upgrade"
-					: number === 29
-						? "superseded"
-						: "deployed";
 			const body = historyRequest
-				? {
-						...r29,
-						metadata: {
-							...r29.metadata,
-							name: history(number),
-							labels: { ...r29.metadata.labels, status },
-						},
-						data: historyData(number, status),
-					}
+				? protobufSecret(bytes)
 				: bytes.length
 					? JSON.parse(bytes.toString())
 					: undefined;
 			const path = method === "POST" ? objectPath(body) : pathname;
-			writes.push({ method, path, body });
+			writes.push({ method, path, requestPath: pathname, body });
 			if (denied.has(`${method} ${path}`)) {
 				response.writeHead(403, { "Content-Type": "application/json" });
 				response.end(
@@ -326,8 +431,21 @@ async function fixture(t) {
 			} else if (method === "PATCH") {
 				result = live.get(path);
 			} else {
-				live.set(path, body);
-				result = body;
+				if (body.type === "helm.sh/release.v1") {
+					const uid =
+						live.get(path)?.metadata.uid ??
+						`fixture-history-${body.metadata.labels.version}`;
+					result = {
+						...body,
+						metadata: {
+							...body.metadata,
+							namespace,
+							uid,
+							resourceVersion: "2",
+						},
+					};
+				} else result = body;
+				live.set(path, result);
 			}
 		}
 		response.writeHead(result ? 200 : 404, {
@@ -340,6 +458,7 @@ async function fixture(t) {
 					kind: "Status",
 					status: "Failure",
 					reason: "NotFound",
+					message: `${pathname.split("/").at(-2)} "${pathname.split("/").at(-1)}" not found`,
 					code: 404,
 				},
 			),
@@ -433,7 +552,79 @@ async function fixture(t) {
 				),
 			);
 		});
-	return { invoke, baseline, installed, writes, live, denied };
+	const bin = join(directory, "bin");
+	mkdirSync(bin);
+	// Only the loopback fixture lacks an OpenAPI schema. Keep the production runner's subprocess adapter.
+	writeFileSync(
+		join(bin, "helm"),
+		`#!/usr/bin/env node
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+if (args[0] === "upgrade") args.push("--disable-openapi-validation");
+const result = spawnSync(${JSON.stringify(helm)}, args, { stdio: "inherit" });
+process.exitCode = result.status ?? 1;
+`,
+		{ mode: 0o700 },
+	);
+	const startOperation = (operation, approved = "") =>
+		new Promise((resolve, reject) => {
+			const module = new URL(
+				"../deploy/ack/isolated-publication-assembly.ts",
+				import.meta.url,
+			).href;
+			const child = spawn(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`
+			import { runAssemblyOperation } from ${JSON.stringify(module)};
+			const [kubeconfig, hash, operation, approved] = process.argv.slice(1);
+			const repo = "AgoraIO-Extensions/agent-infra";
+			await runAssemblyOperation(kubeconfig, {
+				GITHUB_REPOSITORY: repo, GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main",
+				GITHUB_REF_PROTECTED: "true", GITHUB_WORKFLOW_REF: repo + "/.github/workflows/assemble-ack-4405-publication.yml@refs/heads/main",
+				GITHUB_SHA: "a".repeat(40), ACK_4405_PUBLICATION_COMMAND: operation, ACK_4405_PUBLICATION_PLAN: approved,
+			}, hash).catch(error => { console.error(error.message); process.exitCode = 1; });
+		`,
+					kubeconfig,
+					baselineReleaseHash,
+					operation,
+					approved,
+				],
+				{
+					env: { ...env, PATH: `${bin}:${env.PATH}` },
+					timeout: 90_000,
+					killSignal: "SIGKILL",
+				},
+			);
+			let stdout = "";
+			let stderr = "";
+			child.stdout.on("data", (data) => {
+				stdout += data;
+			});
+			child.stderr.on("data", (data) => {
+				stderr += data;
+			});
+			child.on("error", reject);
+			child.on("close", (code) =>
+				code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)),
+			);
+		});
+	return {
+		invoke,
+		startOperation,
+		baseline,
+		baselineReleaseHash,
+		installed,
+		writes,
+		live,
+		denied,
+		reviewRequests,
+		reads,
+		behavior,
+		directory,
+	};
 }
 
 const reviewVersion = "authorization.k8s.io/v1";
@@ -512,6 +703,7 @@ function approved(
 		client.baseline,
 		prepared.manifest,
 		client.installed,
+		"fixture-publication",
 	);
 	return assembly.applyApprovedPlan(
 		approval,
@@ -534,6 +726,7 @@ test("the 10 semantic changes and four reassertions plus history match the 17 na
 		client.baseline,
 		prepared.manifest,
 		client.installed,
+		"fixture-publication",
 	);
 	const observed = [];
 	const allowed = exactPermissions(client.baseline).map(key);
@@ -555,6 +748,84 @@ test("the 10 semantic changes and four reassertions plus history match the 17 na
 			.sort(),
 		client.writes.map(({ method, path }) => `${method} ${path}`).sort(),
 	);
+
+	const historyWrites = client.writes.filter(
+		({ body }) => body?.type === "helm.sh/release.v1",
+	);
+	assert.deepEqual(
+		historyWrites.map(({ method, requestPath, body }) => {
+			const stored = decodeHelmRelease(body.data.release);
+			assert.equal(body.metadata.namespace, "");
+			assert.equal(body.metadata.labels.name, release);
+			assert.equal(body.metadata.labels.owner, "helm");
+			assert.equal(body.metadata.labels.status, stored.info.status);
+			assert.equal(body.metadata.labels.version, String(stored.version));
+			assert.equal(stored.name, release);
+			assert.equal(stored.namespace, namespace);
+			assert.equal(
+				assembly.renderedHash(stored.manifest),
+				assembly.renderedHash(
+					stored.version === 29 ? client.baseline : prepared.manifest,
+				),
+			);
+			return [
+				method,
+				requestPath,
+				body.metadata.name,
+				stored.version,
+				stored.info.status,
+			];
+		}),
+		[
+			["POST", secrets, history(30), 30, "pending-upgrade"],
+			["PUT", `${secrets}/${history(29)}`, history(29), 29, "superseded"],
+			["PUT", `${secrets}/${history(30)}`, history(30), 30, "deployed"],
+		],
+	);
+
+	const readHistory = (name) => client.live.get(named("", "secrets", name));
+	const absent = ({ group, resource, name }) =>
+		!client.live.has(named(group, resource, name));
+	assert.equal(
+		assembly.confirmAssemblyHistory(
+			plan,
+			"fixture-history-29",
+			readHistory,
+			absent,
+		).current.version,
+		30,
+	);
+	for (const mutate of [
+		(object) => {
+			object.metadata.uid = "different-uid";
+		},
+		(object) => {
+			object.metadata.labels.name = "another-release";
+		},
+		(object) => {
+			const stored = decodeHelmRelease(object.data.release);
+			stored.name = "another-release";
+			stored.version = 11;
+			object.data.release = Buffer.from(
+				gzipSync(JSON.stringify(stored)).toString("base64"),
+			).toString("base64");
+		},
+	]) {
+		assert.throws(
+			() =>
+				assembly.confirmAssemblyHistory(
+					plan,
+					"fixture-history-29",
+					(name) => {
+						const object = structuredClone(readHistory(name));
+						if (name === history(29)) mutate(object);
+						return object;
+					},
+					absent,
+				),
+			/APPLY_UNKNOWN/,
+		);
+	}
 
 	const patch = (kind, name) =>
 		client.writes.find(
@@ -642,6 +913,41 @@ test("the original approval, live identity and semantic scope are checked before
 	);
 	for (const mutate of [
 		(objects) => {
+			objects
+				.find(
+					({ kind, metadata }) =>
+						kind === "Deployment" && metadata.name === "agent-infra-api",
+				)
+				.spec.template.spec.volumes.find(
+					({ name }) => name === "publication-tmp",
+				).emptyDir.sizeLimit = "2Gi";
+		},
+		(objects) => {
+			objects
+				.find(
+					({ kind, metadata }) =>
+						kind === "Deployment" && metadata.name === "agent-infra-api",
+				)
+				.spec.template.spec.volumes.find(
+					({ name }) => name === "publication-server",
+				).secret.secretName = "different-tls";
+		},
+		(objects) => {
+			objects
+				.find(
+					({ kind, metadata }) =>
+						kind === "Deployment" && metadata.name === "agent-infra-worker",
+				)
+				.spec.template.spec.containers[0].volumeMounts.find(
+					({ name }) => name === "publication-ca",
+				).readOnly = false;
+		},
+		(objects) => {
+			objects.find(
+				({ metadata }) => metadata.name === "agent-infra-publication-proxy",
+			).data["nginx.conf"] += "\n# other";
+		},
+		(objects) => {
 			objects.find(
 				({ metadata }) => metadata.name === "agent-infra-template-publication",
 			).spec.externalIPs = ["192.0.2.1"];
@@ -712,6 +1018,7 @@ test("a delete refusal after Helm starts preserves the original attempt for read
 		client.baseline,
 		prepared.manifest,
 		client.installed,
+		"fixture-publication",
 	);
 	const removal = writes.find(({ verb }) => verb === "delete");
 	client.denied.add(`DELETE ${named("", "secrets", removal.name)}`);
@@ -724,6 +1031,7 @@ test("a delete refusal after Helm starts preserves the original attempt for read
 		() =>
 			assembly.confirmAssemblyHistory(
 				writes,
+				"fixture-history-29",
 				(name) => client.live.get(named("", "secrets", name)),
 				({ group, resource, name }) =>
 					!client.live.has(named(group, resource, name)),
@@ -738,4 +1046,232 @@ test("a delete refusal after Helm starts preserves the original attempt for read
 		1,
 	);
 	assert.ok(client.live.has(named("", "secrets", history(30))));
+});
+
+function addFixtureSupply(client) {
+	const { directory, live, baselineReleaseHash } = client;
+	const cert = join(directory, "test.crt");
+	const key = join(directory, "test.key");
+	const ca = join(directory, "ca.crt");
+	const caKey = join(directory, "ca.key");
+	const csr = join(directory, "request.csr");
+	const ext = join(directory, "test.ext");
+	const host = `agent-infra-template-publication.${namespace}.svc`;
+	const openssl = (args) => execFileSync("openssl", args, { stdio: "ignore" });
+	openssl([
+		"req",
+		"-x509",
+		"-nodes",
+		"-newkey",
+		"rsa:2048",
+		"-days",
+		"2",
+		"-subj",
+		"/CN=fixture-ca",
+		"-keyout",
+		caKey,
+		"-out",
+		ca,
+	]);
+	openssl([
+		"req",
+		"-new",
+		"-nodes",
+		"-newkey",
+		"rsa:2048",
+		"-subj",
+		"/CN=fixture-publication",
+		"-keyout",
+		key,
+		"-out",
+		csr,
+	]);
+	writeFileSync(
+		ext,
+		`basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:${host}\n`,
+	);
+	openssl([
+		"x509",
+		"-req",
+		"-CA",
+		ca,
+		"-CAkey",
+		caKey,
+		"-set_serial",
+		"1",
+		"-days",
+		"2",
+		"-extfile",
+		ext,
+		"-in",
+		csr,
+		"-out",
+		cert,
+	]);
+	const installationId = "fixture-installation";
+	const install = (kind, name, data = {}, metadata = {}) => {
+		const object = {
+			apiVersion: "v1",
+			kind,
+			metadata: {
+				name,
+				...(kind === "Namespace" ? {} : { namespace }),
+				uid: `${name}-uid`,
+				resourceVersion: "1",
+				...metadata,
+			},
+			...data,
+		};
+		live.set(objectPath(object), object);
+	};
+	const base64 = (object) =>
+		Buffer.from(JSON.stringify(object)).toString("base64");
+	install("Namespace", "kube-system");
+	install(
+		"Namespace",
+		namespace,
+		{},
+		{ labels: { "agent-infra.agora.io/bootstrap-id": installationId } },
+	);
+	install("PersistentVolumeClaim", "fixture-c1-pvc", {
+		status: { phase: "Bound" },
+	});
+	install("Secret", "ack4405-publication-assembly", {
+		data: {
+			"assembly.json": base64({
+				schemaVersion: 1,
+				release,
+				appSource,
+				baselineRevision: 29,
+				releaseSha256: baselineReleaseHash,
+				target: {
+					namespace,
+					namespaceUid: `${namespace}-uid`,
+					clusterUid: "kube-system-uid",
+					installationId,
+				},
+				pvc: { name: "fixture-c1-pvc", uid: "fixture-c1-pvc-uid" },
+			}),
+		},
+	});
+	install("Secret", "ack4405-publication-authority", {
+		data: {
+			"publications.json": base64({
+				schemaVersion: 1,
+				publications: [
+					{
+						issuer: "ack4405-publication",
+						keyVersion: "fixture-key",
+						keyBase64: Buffer.alloc(32, 42).toString("base64"),
+						binding: {
+							schemaVersion: 1,
+							publicationId: "fixture-publication",
+							deploymentRef: installationId,
+							templateId: "codex",
+							catalogRevision: "fixture-catalog",
+							validationRef: "fixture-validation",
+							targetImageDigest:
+								"sha256:fabcbe519716b1a825a3b1c3d7612c5b8a67913abee0959f02151448937deef3",
+							servicePrincipalRef: "ack4405-codex-publisher",
+							authorizationRevision: "fixture-authorization",
+							expectedPreviousPublicationId: null,
+							expiresAt: "2099-01-01T00:00:00Z",
+							operatorIds: ["fixture-operator"],
+						},
+					},
+				],
+			}),
+		},
+	});
+	install("ConfigMap", "ack4405-publication-ca", {
+		data: { "ca.crt": readFileSync(ca, "utf8") },
+	});
+	install("Secret", "ack4405-publication-tls", {
+		type: "kubernetes.io/tls",
+		data: {
+			"tls.crt": readFileSync(cert, "base64"),
+			"tls.key": readFileSync(key, "base64"),
+		},
+	});
+}
+
+test("the assembly entry reads real authorization reviews and rejects collisions and supply drift before Helm writes", async (t) => {
+	const client = await fixture(t);
+	addFixtureSupply(client);
+	const receipt = await client.startOperation("plan");
+	assert.equal(receipt.status, "planned");
+	assert.deepEqual(client.reviewRequests, []);
+	assert.deepEqual(client.writes, []);
+
+	const denied = receipt.writes.filter(
+		({ purpose }) => purpose === "reassertion",
+	);
+	assert.equal(denied.length, 4);
+	for (const { resource: refused, name: target } of denied) {
+		client.behavior.deny = ({ resource, name, verb }) =>
+			resource === refused && name === target && verb === "patch";
+		await assert.rejects(
+			client.startOperation("apply", receipt.plan),
+			(error) =>
+				error.message.includes("PERMISSION_CHECK_FAILED denied/") &&
+				error.message.includes(refused) &&
+				error.message.includes(target),
+		);
+		assert.deepEqual(client.writes, []);
+	}
+	delete client.behavior.deny;
+
+	const pending = receipt.writes.find(
+		({ verb, purpose }) => verb === "create" && purpose === "assembly",
+	);
+	const occupied = named(pending.group, pending.resource, pending.name);
+	client.behavior.afterReview = () => {
+		client.live.set(occupied, {
+			apiVersion: "v1",
+			kind: "Secret",
+			metadata: { name: pending.name, namespace },
+		});
+	};
+	await assert.rejects(
+		client.startOperation("apply", receipt.plan),
+		/CREATE_TARGET_NOT_CONFIRMED_ABSENT/,
+	);
+	assert.deepEqual(client.writes, []);
+	client.live.delete(occupied);
+
+	client.behavior.afterReview = () => {
+		client.behavior.rejectRead = (path) => path === occupied;
+	};
+	await assert.rejects(
+		client.startOperation("apply", receipt.plan),
+		/CREATE_TARGET_NOT_CONFIRMED_ABSENT/,
+	);
+	assert.deepEqual(client.writes, []);
+	delete client.behavior.rejectRead;
+
+	const authority = named("", "secrets", "ack4405-publication-authority");
+	const readsBefore = client.reads.length;
+	client.behavior.afterReview = () => {
+		client.live.get(authority).metadata.resourceVersion = "2";
+	};
+	await assert.rejects(
+		client.startOperation("apply", receipt.plan),
+		/PLAN_DRIFT/,
+	);
+	assert.ok(
+		client.reads.slice(readsBefore).filter(({ path }) => path === authority)
+			.length >= 2,
+	);
+	assert.deepEqual(client.writes, []);
+	client.live.get(authority).metadata.resourceVersion = "1";
+
+	const postgres = named("apps", "statefulsets", "agent-infra-postgres");
+	client.behavior.afterReview = () => {
+		client.live.get(postgres).metadata.resourceVersion = "2";
+	};
+	await assert.rejects(
+		client.startOperation("apply", receipt.plan),
+		/PLAN_DRIFT/,
+	);
+	assert.deepEqual(client.writes, []);
 });

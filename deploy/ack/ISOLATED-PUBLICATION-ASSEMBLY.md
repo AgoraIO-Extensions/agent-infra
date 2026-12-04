@@ -77,16 +77,20 @@ gh workflow run assemble-ack-4405-publication.yml --ref main -f command=apply \
 Helm 版本和 `writes`。`writes` 逐条列出 10 项语义变化、3 笔历史请求和 4 笔附带 PATCH。
 Helm 3.18.5 对未注册类型重申目标的 release 注解，对原生类型重申与服务端默认形态不同的
 数组。附带项绑定原对象 UID，计划复用原 release 清单和 Kubernetes 默认值归一化比较，
-原声明、原对象和目标声明必须语义一致。server dry-run 校验渲染和读取路径，实际请求集
-由同源 Chart 的合成回归覆盖。正式命令保留 TLS 和 OpenAPI 校验。
+原声明、原对象和目标声明必须语义一致。计划核对发布卷和挂载的完整形态、TLS/CA/授权
+与代理供给的引用，以及两份 nginx 配置的精确内容和批准的管理路径。server dry-run 校验
+渲染和读取路径。使用同源 Chart 的合成回归解码实际 Helm 历史请求并核对所有请求目标；
+正式命令保留 TLS 和 OpenAPI 校验。
 
 指纹绑定完整 executor commit、Helm 版本、固定目标/安装身份、原 release、所有具名写、
 渲染结果、私有供给和原清单对象的 UID 与资源版本，以及原历史和 PVC。批准后从同一源
-执行 apply。新建目标必须明确不存在，所有权限通过后再读当前原对象和供给比对指纹。
-任一未授权、未确认的权限、对象碰撞或漂移在启动真实 Helm 写之前拒绝。实际写入仍由
+执行 apply。授权查询通过后，按原身份重新读取私有供给、历史和原清单对象，再复核
+指纹。新建目标必须明确返回 NotFound。任一未授权、未确认的权限、对象碰撞或漂移在
+启动真实 Helm 写之前拒绝。实际写入仍由
 原生 Helm 执行，post-renderer 检查最终渲染摘要。旧源计划需从新合入的可信 main 重新生成。
 
-写后读回 r29 `superseded`、r30 `deployed`、两个原配置 Secret 已移除、四个附带对象的 UID
+写后核对两笔历史 Secret 及其存储的 release、namespace、revision 和状态，确认原 r29
+UID 保持且状态为 `superseded`、r30 状态为 `deployed`。再读回两个原配置 Secret 已移除、四个附带对象的 UID
 和语义、API/Worker/Web 就绪、原活动 Codex、空 `publicationIds` 和原 PVC UID。发布者另行
 读回原 C1 停止态。计划和部署回执不签现场 prepared、资格或采用。写入响应或读回无法确认时，
 保留本次原尝试，按原 release 的 r30、r29、原 Deployment UID 和原/新配置对象核对实际状态。
