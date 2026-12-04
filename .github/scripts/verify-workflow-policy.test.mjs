@@ -54,6 +54,18 @@ test("preview builds require main admission, verified SHA, and isolated permissi
   }
 });
 
+test("preview image builds serialize on source and image and retain pending slots", async () => {
+  const workflows = await actualWorkflows();
+  const concurrency = workflows["prepare-preview-images.yml"].jobs.build.concurrency;
+  assert.deepEqual(concurrency, {
+    group: "preview-image-${{ needs.plan.outputs.source_sha }}-${{ matrix.image }}",
+    queue: "max",
+    "cancel-in-progress": false,
+  });
+  delete concurrency.queue;
+  assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("Preview ")));
+});
+
 test("native gates reject dispatch, extra jobs, and expanded permissions", async () => {
   for (const mutate of [
     (workflow) => { workflow.on.repository_dispatch = { types: ["pr-gates"] }; },
@@ -566,6 +578,21 @@ test("image mirror requires the pinned tool installer before copying", async () 
   const workflows = await actualWorkflows();
   workflows["mirror-images.yml"].jobs.mirror.steps.splice(1, 0, {name:"Install mirror tools",run:"echo skip-checksums"});
   assert(validateWorkflowDocuments(workflows).some(error => error.includes("verified main archive")));
+});
+
+test("preview Registry authorization stays outside the Registry writer", async () => {
+  const original = await actualWorkflows();
+  for (const mutate of [
+    w => { delete w.jobs.mirror.needs; },
+    w => { delete w.jobs.registry_target.permissions["id-token"]; },
+    w => { w.jobs.registry_target.if += " || true"; },
+    w => { w.jobs.registry_target.steps[2].env.PUBLISH_RUN_ID = "${{ inputs.references }}"; },
+    w => { delete w.jobs.mirror.steps[3].env.PREVIEW_REGISTRY_BINDING; },
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["mirror-images.yml"]);
+    assert(validateWorkflowDocuments(workflows).some(error => /Mirror (preview Registry|images must)/.test(error)));
+  }
 });
 
 test("image mirror keeps registry credentials in the fixed copy step of trusted runs", async () => {

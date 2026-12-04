@@ -1403,6 +1403,70 @@ test("falls back immediately after a deterministic copy failure", () => {
 	}
 });
 
+test("copy requires the slot's authorized physical prefix before invoking crane", (t) => {
+	const directory = mkdtempSync(join(tmpdir(), "preview-mirror-target-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const prefix = "registry.example/project/agent";
+	const plan = join(directory, "plan.json");
+	const receipt = join(directory, "receipt.json");
+	const crane = join(directory, "crane");
+	const marker = join(directory, "called");
+	const digest = digestOf("test");
+	writeFileSync(
+		plan,
+		JSON.stringify({
+			schemaVersion: 1,
+			status: "planned",
+			previewSlot: "p2",
+			images: [{ name: "web", digest, source: `${ghcr}/web@${digest}` }],
+		}),
+	);
+	writeFileSync(crane, '#!/bin/sh\n: > "$CRANE_MARKER"\nexit 1\n', {
+		mode: 0o700,
+	});
+	const binding = {
+		slot: "p2",
+		prefixSha256: digestOf(prefix + "/preview/p2").slice(7),
+		run: "88",
+		attempt: "2",
+	};
+	for (const value of [
+		undefined,
+		{ ...binding, slot: "p3" },
+		{ ...binding, prefixSha256: digestOf(prefix + "/preview/p3").slice(7) },
+		{ ...binding, prefixSha256: digestOf(prefix).slice(7) },
+		{ ...binding, attempt: "1" },
+	]) {
+		const result = spawnSync(
+			process.execPath,
+			[
+				fileURLToPath(
+					new URL("../deploy/release/image-mirror.ts", import.meta.url),
+				),
+				"copy",
+				plan,
+				receipt,
+			],
+			{
+				env: {
+					PATH: process.env.PATH,
+					CRANE_BIN: crane,
+					CRANE_MARKER: marker,
+					MIRROR_REPOSITORY_PREFIX: prefix,
+					GITHUB_RUN_ID: "88",
+					GITHUB_RUN_ATTEMPT: "2",
+					...(value ? { PREVIEW_REGISTRY_BINDING: JSON.stringify(value) } : {}),
+				},
+				encoding: "utf8",
+			},
+		);
+		assert.equal(result.status, 1, result.stderr);
+		assert.equal(result.stderr.trim(), "MIRROR_PREVIEW_TARGET_INVALID");
+		assert.throws(() => readFileSync(marker), /ENOENT/);
+		assert.throws(() => readFileSync(receipt), /ENOENT/);
+	}
+});
+
 function runCopyCli(t, { sources, stderr, timeout = false }) {
 	const directory = mkdtempSync(join(tmpdir(), "image-mirror-copy-"));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));

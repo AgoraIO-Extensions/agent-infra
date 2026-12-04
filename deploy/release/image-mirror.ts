@@ -435,10 +435,24 @@ export function planFromAdmittedPreview(encoded: string, sourceSha: string, slot
 	return { schemaVersion: 1, status: "planned", previewSlot: slot, sourceSha, images };
 }
 
+function requireRegistryBinding(plan: MirrorPlan, prefix: string, env: NodeJS.ProcessEnv) {
+	const slot = plan.status === "planned" ? plan.previewSlot : undefined;
+	const encoded = env.PREVIEW_REGISTRY_BINDING;
+	if (!slot && !encoded) return;
+	const error = "MIRROR_PREVIEW_TARGET_INVALID";
+	assert(isPreviewSlot(slot) && encoded && prefixPattern.test(prefix), error);
+	let binding;
+	try { binding = JSON.parse(encoded); } catch { throw new Error(error); }
+	assert(binding?.slot === slot && binding.run === env.GITHUB_RUN_ID && binding.attempt === env.GITHUB_RUN_ATTEMPT &&
+		/^[1-9]\d{0,15}$/u.test(binding.run) && /^[1-9]\d{0,8}$/u.test(binding.attempt) &&
+		binding.prefixSha256 === sha256(prefix + "/preview/" + slot).slice(7), error);
+}
+
 async function copyCommand(plan: MirrorPlan, output: string) {
 	assert(plan.schemaVersion === 1 && (plan.status === "planned" || plan.status === "skipped"), "MIRROR_PLAN_INVALID");
 	if (plan.status === "planned") for (const image of plan.images) parseMirrorReferences(image.source);
 	const prefix = process.env.MIRROR_REPOSITORY_PREFIX ?? "";
+	requireRegistryBinding(plan, prefix, process.env);
 	const sources = parseSourcePrefixes(process.env.MIRROR_SOURCE_PREFIXES);
 	const sourceHosts = sources.map((source) => source.split("/")[0] as string);
 	const crane = process.env.CRANE_BIN ?? "crane";

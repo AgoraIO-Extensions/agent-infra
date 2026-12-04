@@ -51,6 +51,7 @@ const MIRROR_COPY_STEP = {
   run: 'node deploy/release/image-mirror.ts copy "$RUNNER_TEMP/mirror-plan.json" "$RUNNER_TEMP/mirror-receipt.json"',
   env: {
     GHCR_TOKEN: "${{ github.token }}",
+    PREVIEW_REGISTRY_BINDING: "${{ needs.registry_target.outputs.registry_binding }}",
     MIRROR_REPOSITORY_PREFIX: "${{ secrets.MIRROR_REPOSITORY_PREFIX }}",
     MIRROR_REGISTRY_USERNAME: "${{ secrets.MIRROR_REGISTRY_USERNAME }}",
     MIRROR_REGISTRY_PASSWORD: "${{ secrets.MIRROR_REGISTRY_PASSWORD }}",
@@ -60,7 +61,7 @@ const MIRROR_COPY_STEP = {
 
 const PREVIEW_ENSURE_STEP = {
   name: "Ensure admitted p1 images", id: "ensure",
-  env: {...MIRROR_COPY_STEP.env, PREVIEW_RELEASE: "${{ inputs.release }}", PREVIEW_SHA: "${{ github.event.inputs.source_sha }}", PREVIEW_SLOT: "${{ github.event.inputs.slot || 'p1' }}"},
+  env: {...MIRROR_COPY_STEP.env, PREVIEW_RELEASE: "${{ inputs.release }}", PREVIEW_REGISTRY_BINDING: "${{ needs.publish_inputs.outputs.registry_binding }}", PREVIEW_SHA: "${{ github.event.inputs.source_sha }}", PREVIEW_SLOT: "${{ github.event.inputs.slot || 'p1' }}"},
   run: 'set -euo pipefail\nnode deploy/release/image-mirror.ts ensure-preview "$RUNNER_TEMP/mirror-receipt.json"\necho "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"\n',
 };
 const PREVIEW_CLEANUP_STEP = {
@@ -262,13 +263,13 @@ function validatePreviewDeployment(errors, preview, writer) {
   })) errors.push("Preview preparation must resolve the verified release from trusted main on the hosted runner");
   if (!isDeepStrictEqual(writer?.jobs?.publish_inputs, {
     if: guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && (github.event.inputs.slot || 'p1') == 'p1'", "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
-    permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}"},
+    permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}", registry_binding: "${{ steps.publish.outputs.registry_binding }}"},
     steps: [...kubectlSetup, {name: "Publish p1 inputs", id: "publish", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts"}],
   })) errors.push("Preview input publication requires the dedicated publisher identity and a verified deploy or confirmed destroy");
   const writerGuard = guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && (github.event.inputs.slot || 'p1') == 'p1'";
   const registryJob = {"runs-on": "agent-infra-mirror", environment: "internal-registry-mirror", concurrency: {group: "registry-preview-p1", queue: "max", "cancel-in-progress": false}};
   if (!isDeepStrictEqual(writer?.jobs?.ensure_images, {
-    ...registryJob, if: writerGuard + " && github.event.inputs.command == 'deploy'", "timeout-minutes": 90, permissions: {packages: "read"},
+    ...registryJob, needs: "publish_inputs", if: writerGuard + " && github.event.inputs.command == 'deploy'", "timeout-minutes": 90, permissions: {packages: "read"},
     outputs: {attempt: "${{ steps.ensure.outputs.attempt }}"}, steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install mirror tools", run: "bash .github/scripts/install-mirror-tools.sh"}, PREVIEW_ENSURE_STEP],
   }) || !isDeepStrictEqual(writer?.jobs?.cleanup_images, {
     ...registryJob, needs: "apply", if: writerGuard + " && github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == 'p1' && !cancelled() && needs.apply.result == 'success'",
@@ -305,7 +306,8 @@ function validateDeployProduction(errors, workflows) {
       const deployJob = name === "deploy-production.yml" && (jobName === "plan" || jobName === "apply");
       const previewWorkflow = name === "deploy-preview.yml";
       const writer = name === "preview-writer.yml";
-      const previewJob = (previewWorkflow && jobName === "status") || (writer && ["publish_inputs", "apply"].includes(jobName));
+      const registryTarget = name === "mirror-images.yml" && jobName === "registry_target";
+      const previewJob = (previewWorkflow && jobName === "status") || (writer && ["publish_inputs", "apply"].includes(jobName)) || registryTarget;
 
       const maintenanceJob = name === "maintain-ack-4405.yml" && jobName === "maintain";
       const environment = job.environment?.name ?? job.environment;
@@ -313,8 +315,8 @@ function validateDeployProduction(errors, workflows) {
         errors.push(`${name}/${jobName}: only isolated maintenance may use the 4405 Environment`);
       if (environment === "preview" && !((previewWorkflow && jobName === "status") || (writer && jobName === "apply")))
         errors.push(`${name}/${jobName}: only p1 status and apply may use the preview Environment`);
-      if (environment === "preview-inputs" && !(writer && jobName === "publish_inputs"))
-        errors.push(`${name}/${jobName}: only the p1 inputs publisher may use the preview-inputs Environment`);
+      if (environment === "preview-inputs" && !(writer && jobName === "publish_inputs") && !registryTarget)
+        errors.push(`${name}/${jobName}: only protected preview inputs and Registry target jobs may use the preview-inputs Environment`);
       if (typeof environment === "string" && environment.includes("${{"))
         errors.push(`${name}/${jobName}: protected deployment Environments require static names`);
       if (onDeployRunner && !deployJob && !previewJob && !maintenanceJob)
@@ -592,7 +594,7 @@ export function validateWorkflowDocuments(workflows) {
   if (previewBuild?.needs !== "plan" || previewBuild?.if || previewBuild?.["runs-on"] !== "ubuntu-24.04" ||
       !sameObject(previewBuild?.permissions, {contents: "read", actions: "read", packages: "write"}) ||
       !isDeepStrictEqual(previewBuild?.strategy?.matrix, {image: ["web", "platform-api", "platform-worker", "enterprise-directory-sync", "agent-runtime-host", "agent-runtime-codex", "agent-runtime-claude", "agent-runtime-opencode", "agent-runtime-pi", "custom-agent-base"]}) ||
-      !sameObject(previewBuild?.concurrency, {group: "preview-image-${{ needs.plan.outputs.source_sha }}-${{ matrix.image }}", "cancel-in-progress": false}) ||
+      !sameObject(previewBuild?.concurrency, {group: "preview-image-${{ needs.plan.outputs.source_sha }}-${{ matrix.image }}", queue: "max", "cancel-in-progress": false}) ||
       buildStepsPreview.length !== 8 || !trustedCheckout(buildStepsPreview[0]) || !safeNode(buildStepsPreview[1]) ||
       !sameObject(buildStepsPreview[2], {name:"Set up pnpm for browser manifest validation", if:browserSchemaCondition, uses:"pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda", with:{version:"11.20.0"}}) ||
       !sameObject(buildStepsPreview[3], {name:"Install trusted browser manifest schema dependencies", if:browserSchemaCondition, run:"pnpm --filter @agent-infra/contracts install --prod --frozen-lockfile --ignore-scripts"}) ||
@@ -645,6 +647,20 @@ export function validateWorkflowDocuments(workflows) {
     {...TRUSTED_EXECUTOR_BOOTSTRAP, name: "Download trusted mirror code", run: TRUSTED_EXECUTOR_BOOTSTRAP.run.replace("set -euo pipefail\n", "set -euo pipefail\ntrap 'echo MIRROR_SOURCE_DOWNLOAD_FAILED >&2' ERR\n")},
     {name: "Install mirror tools", run: "bash .github/scripts/install-mirror-tools.sh"},
   ];
+  const mirrorRunEnv = {
+    GH_TOKEN: "${{ github.token }}",
+    PUBLISH_RUN_ID: "${{ github.event.workflow_run.id || inputs.publish_run_id }}",
+    PUBLISH_ATTEMPT: "${{ github.event.workflow_run.run_attempt || inputs.publish_attempt }}",
+  };
+  if (!isDeepStrictEqual(mirrorJobs.registry_target, {
+    if: "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && ((github.event_name == 'workflow_dispatch' && inputs.publish_run_id != '') || (github.event_name == 'workflow_run' && github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository))",
+    "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 10,
+    permissions: {actions: "read", "id-token": "write"}, outputs: {registry_binding: "${{ steps.target.outputs.registry_binding }}"},
+    steps: [mirrorSetup[0], {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"},
+      {name: "Read the protected preview Registry binding", id: "target",
+        env: {...mirrorRunEnv, KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}"},
+        run: "exec node deploy/ack/preview-registry-target.ts"}],
+  })) errors.push("Mirror preview Registry binding must come from the protected preview inputs identity");
   if (!isDeepStrictEqual(mirrorSteps, [...mirrorSetup, {"name":"Plan manifests from the exact publication","env":{"GH_TOKEN":"${{ github.token }}","PUBLISH_RUN_ID":"${{ github.event.workflow_run.id || inputs.publish_run_id }}","PUBLISH_ATTEMPT":"${{ github.event.workflow_run.run_attempt || inputs.publish_attempt }}","MIRROR_REFERENCES":"${{ inputs.references }}"},"run":"node deploy/release/image-mirror.ts plan \"$RUNNER_TEMP/mirror-plan.json\""}, MIRROR_COPY_STEP, {"name":"Upload mirror receipt","if":"${{ always() }}","uses":"actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a","with":{"name":"mirror-receipt-${{ github.run_attempt }}","path":"${{ runner.temp }}/mirror-receipt.json","if-no-files-found":"ignore"}}]))
     errors.push("Mirror images must use the verified main archive and pinned tool installer");
   if (mirror?.name !== "Mirror images" ||
@@ -653,8 +669,8 @@ export function validateWorkflowDocuments(workflows) {
       Object.keys(mirror.on?.workflow_dispatch?.inputs ?? {}).sort().join() !== "publish_attempt,publish_run_id,references" ||
       !sameObject(mirror.permissions, {contents: "read"}) ||
       !sameObject(mirror.concurrency, {group: "${{ github.event_name == 'workflow_dispatch' && format('mirror-manual-{0}', github.run_id) || github.event.workflow.path == '.github/workflows/publish-images.yml' && 'mirror-images' || format('mirror-preview-{0}', github.event.workflow_run.id) }}", "cancel-in-progress": false}) ||
-      Object.keys(mirrorJobs).join() !== "mirror" ||
-      mirrorJobs.mirror?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow.id == github.event.workflow_run.workflow_id && (github.event.workflow.path == '.github/workflows/publish-images.yml' || (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))" ||
+      Object.keys(mirrorJobs).sort().join() !== "mirror,registry_target" || mirrorJobs.mirror?.needs !== "registry_target" ||
+      mirrorJobs.mirror?.if !== "!cancelled() && (needs.registry_target.result == 'success' || needs.registry_target.result == 'skipped') && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow.id == github.event.workflow_run.workflow_id && (github.event.workflow.path == '.github/workflows/publish-images.yml' || (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))" ||
       mirrorJobs.mirror?.["runs-on"] !== "agent-infra-mirror" ||
       mirrorJobs.mirror?.environment !== "internal-registry-mirror" ||
       !sameObject(mirrorJobs.mirror?.concurrency, {group: "${{ (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' || inputs.publish_run_id != '') && 'registry-preview-p1' || format('registry-publication-{0}', github.run_id) }}", queue: "max", "cancel-in-progress": false}) ||

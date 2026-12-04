@@ -27,32 +27,24 @@ concurrency:
     ${{ github.event_name == 'workflow_dispatch' && format('mirror-manual-{0}', github.run_id) || github.event.workflow.path == '.github/workflows/publish-images.yml' && 'mirror-images' || format('mirror-preview-{0}', github.event.workflow_run.id) }}
   cancel-in-progress: false
 jobs:
-  mirror:
-    name: >-
-      ${{ github.event_name == 'workflow_run' && github.event.workflow.path == '.github/workflows/prepare-preview-images.yml'
-      && format('mirror preview {0} attempt {1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || 'mirror' }}
+  registry_target:
     if: >-
       github.repository == 'AgoraIO-Extensions/agent-infra' &&
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow.id == github.event.workflow_run.workflow_id &&
-      (github.event.workflow.path == '.github/workflows/publish-images.yml' ||
-      (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))
-    concurrency:
-      group: ${{ (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' || inputs.publish_run_id != '') && 'registry-preview-p1' || format('registry-publication-{0}', github.run_id) }}
-      queue: max
-      cancel-in-progress: false
-    runs-on: agent-infra-mirror
-    timeout-minutes: 90
-    environment: internal-registry-mirror
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      ((github.event_name == 'workflow_dispatch' && inputs.publish_run_id != '') ||
+      (github.event_name == 'workflow_run' && github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' &&
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: agent-infra-deploy
+    environment: preview-inputs
+    timeout-minutes: 10
     permissions:
-      contents: read
       actions: read
-      packages: read
+      id-token: write
+    outputs:
+      registry_binding: ${{ steps.target.outputs.registry_binding }}
     steps:
-      - name: Download trusted mirror code
+      - &trusted_mirror
+        name: Download trusted mirror code
         env:
           EXECUTOR_SOURCE_SHA: ${{ github.sha }}
         run: |
@@ -81,6 +73,44 @@ jobs:
           runner_node=/home/runner/externals/node24/bin
           "$runner_node/node" -e 'if(process.versions.node.split(".")[0]!=="24")process.exit(1)'
           echo "$runner_node" >> "$GITHUB_PATH"
+      - name: Install kubectl
+        run: bash deploy/ack/install-deploy-tools.sh kubectl
+      - name: Read the protected preview Registry binding
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
+          PUBLISH_RUN_ID: ${{ github.event.workflow_run.id || inputs.publish_run_id }}
+          PUBLISH_ATTEMPT: ${{ github.event.workflow_run.run_attempt || inputs.publish_attempt }}
+        run: exec node deploy/ack/preview-registry-target.ts
+  mirror:
+    needs: registry_target
+    name: >-
+      ${{ github.event_name == 'workflow_run' && github.event.workflow.path == '.github/workflows/prepare-preview-images.yml'
+      && format('mirror preview {0} attempt {1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || 'mirror' }}
+    if: >-
+      !cancelled() && (needs.registry_target.result == 'success' || needs.registry_target.result == 'skipped') &&
+      github.repository == 'AgoraIO-Extensions/agent-infra' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow.id == github.event.workflow_run.workflow_id &&
+      (github.event.workflow.path == '.github/workflows/publish-images.yml' ||
+      (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))
+    concurrency:
+      group: ${{ (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' || inputs.publish_run_id != '') && 'registry-preview-p1' || format('registry-publication-{0}', github.run_id) }}
+      queue: max
+      cancel-in-progress: false
+    runs-on: agent-infra-mirror
+    timeout-minutes: 90
+    environment: internal-registry-mirror
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    steps:
+      - *trusted_mirror
       - name: Install mirror tools
         run: bash .github/scripts/install-mirror-tools.sh
       - name: Plan manifests from the exact publication
@@ -93,6 +123,7 @@ jobs:
       - name: Copy manifests to the internal registry
         env:
           GHCR_TOKEN: ${{ github.token }}
+          PREVIEW_REGISTRY_BINDING: ${{ needs.registry_target.outputs.registry_binding }}
           MIRROR_REPOSITORY_PREFIX: ${{ secrets.MIRROR_REPOSITORY_PREFIX }}
           MIRROR_REGISTRY_USERNAME: ${{ secrets.MIRROR_REGISTRY_USERNAME }}
           MIRROR_REGISTRY_PASSWORD: ${{ secrets.MIRROR_REGISTRY_PASSWORD }}

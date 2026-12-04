@@ -17,6 +17,7 @@ jobs:
       id-token: write
     outputs:
       private_sha: ${{ steps.publish.outputs.private_sha }}
+      registry_binding: ${{ steps.publish.outputs.registry_binding }}
     steps:
       - &trusted_executor
         name: Download trusted executor code
@@ -55,6 +56,7 @@ jobs:
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
         run: exec node deploy/ack/preview-deployment-inputs.ts
   ensure_images:
+    needs: publish_inputs
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && (github.event.inputs.slot || 'p1') == 'p1' && github.event.inputs.command == 'deploy'
     runs-on: agent-infra-mirror
     environment: internal-registry-mirror
@@ -75,6 +77,7 @@ jobs:
         id: ensure
         env:
           PREVIEW_RELEASE: ${{ inputs.release }}
+          PREVIEW_REGISTRY_BINDING: ${{ needs.publish_inputs.outputs.registry_binding }}
           PREVIEW_SHA: ${{ github.event.inputs.source_sha }}
           PREVIEW_SLOT: ${{ github.event.inputs.slot || 'p1' }}
           GHCR_TOKEN: ${{ github.token }}

@@ -79,6 +79,7 @@ jobs:
         image: [web, platform-api, platform-worker, enterprise-directory-sync, agent-runtime-host, agent-runtime-codex, agent-runtime-claude, agent-runtime-opencode, agent-runtime-pi, custom-agent-base]
     concurrency:
       group: preview-image-${{ needs.plan.outputs.source_sha }}-${{ matrix.image }}
+      queue: max
       cancel-in-progress: false
     steps:
       - name: Checkout trusted build driver

@@ -20,6 +20,7 @@ import {
 	publishInputs,
 	readInputs,
 } from "../deploy/ack/preview-deployment-inputs.ts";
+import { resolvePreviewRegistryTarget } from "../deploy/ack/preview-registry-target.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const b64 = (value) => Buffer.from(value).toString("base64");
@@ -46,7 +47,21 @@ function inputs(t, slots = ["p1"]) {
 		]),
 	]) {
 		mkdirSync(dirname(file(path)), { recursive: true });
-		writeFileSync(file(path), path);
+		const lane = /^environments\/(p[1-5])\/lane\.json$/.exec(path);
+		writeFileSync(
+			file(path),
+			lane
+				? JSON.stringify({
+						environment: lane[1],
+						namespace: "agent-infra-preview-" + lane[1],
+						images: {
+							pullPrefix: "registry.example/project/agent-infra",
+							releasePullPrefix:
+								"registry.example/project/agent-infra/preview/" + lane[1],
+						},
+					})
+				: path,
+		);
 	}
 	for (const slot of slots)
 		symlinkSync("material/example", file(`.secrets/${slot}/same-material`));
@@ -157,7 +172,7 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 	);
 	const sha = commit();
 	writeSource({ "task-acceptance.json": "p2-must-ignore-this" });
-	assert.equal(publishInputs(env), sha);
+	assert.equal(publishInputs(env).commit, sha);
 	const saved = readFileSync(secretFile);
 	const target = JSON.parse(saved);
 	const binding = JSON.parse(
@@ -175,11 +190,12 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 			JSON.stringify({ ...binding, slot: previousSlot }),
 		);
 		writeFileSync(secretFile, JSON.stringify(target));
-		assert.throws(
-			() => readInputs(consumer, "fake", sha, env, "p2"),
-			/PREVIEW_DEPLOY_INPUT_INVALID/u,
-		);
-		assert.throws(() => publishInputs(env), /PREVIEW_DEPLOY_INPUT_INVALID/u);
+		const error =
+			previousSlot === "prod"
+				? /PREVIEW_SLOT_INVALID/u
+				: /PREVIEW_DEPLOY_INPUT_INVALID/u;
+		assert.throws(() => readInputs(consumer, "fake", sha, env, "p2"), error);
+		assert.throws(() => publishInputs(env), error);
 	}
 	writeFileSync(secretFile, saved);
 	const unpacked = readInputs(consumer, "fake", sha, env, "p2");
@@ -215,6 +231,77 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 		/PREVIEW_SLOT_INVALID/u,
 	);
 	assert.deepEqual(readFileSync(secretFile), saved);
+});
+
+test("the protected Registry resolver hashes the selected private lane and rejects a foreign prefix", async (t) => {
+	const { env, secretFile, commit, file } = publisher(t, "p2", "deploy");
+	const runner = {
+		...env,
+		GITHUB_EVENT_NAME: "workflow_run",
+		GITHUB_WORKFLOW_REF:
+			repository + "/.github/workflows/mirror-images.yml@refs/heads/main",
+		PUBLISH_RUN_ID: "53",
+		PUBLISH_ATTEMPT: "1",
+		GH_TOKEN: "fixture",
+	};
+	const producer = {
+		id: 53,
+		run_attempt: 1,
+		status: "completed",
+		conclusion: "success",
+		head_branch: "main",
+		head_sha: "a".repeat(40),
+		path: ".github/workflows/prepare-preview-images.yml",
+		event: "workflow_dispatch",
+		display_title: "preview-images | p2",
+		repository: { full_name: repository },
+		head_repository: { full_name: repository },
+	};
+	const metadata = async (target) => {
+		assert.equal(
+			target,
+			"https://api.github.com/repos/" +
+				repository +
+				"/actions/runs/53/attempts/1",
+		);
+		return Response.json(producer);
+	};
+	const saved = readFileSync(secretFile);
+	commit();
+	const binding = await resolvePreviewRegistryTarget(runner, metadata);
+	assert.deepEqual(binding, {
+		run: "42",
+		attempt: "2",
+		slot: "p2",
+		prefixSha256: createHash("sha256")
+			.update("registry.example/project/agent-infra/preview/p2")
+			.digest("hex"),
+	});
+	const lanePath = file("environments/p2/lane.json");
+	const lane = JSON.parse(readFileSync(lanePath));
+	for (const prefix of [
+		undefined,
+		lane.images.pullPrefix,
+		lane.images.pullPrefix + "/preview/p1",
+	]) {
+		writeFileSync(
+			lanePath,
+			JSON.stringify({
+				...lane,
+				images: { ...lane.images, releasePullPrefix: prefix },
+			}),
+		);
+		commit();
+		await assert.rejects(
+			resolvePreviewRegistryTarget(runner, metadata),
+			/PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED/,
+		);
+		assert.throws(
+			() => publishInputs(env),
+			/PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED/,
+		);
+		assert.deepEqual(readFileSync(secretFile), saved);
+	}
 });
 
 function checkSelectedAcceptanceInputs(slot, t) {
@@ -284,7 +371,7 @@ function checkSelectedAcceptanceInputs(slot, t) {
 
 	writeSource({ [oidcKey]: b64(oidc) });
 	const fallbackEnv = { ...env, GITHUB_RUN_ID: "43" };
-	assert.equal(publishInputs(fallbackEnv), source);
+	assert.equal(publishInputs(fallbackEnv).commit, source);
 	const fallback = unpack("fallback", fallbackEnv);
 	assert.equal(readFileSync(join(fallback, oidcPath), "utf8"), oidc);
 	assert.equal(readFileSync(join(fallback, taskPath), "utf8"), gitTask);
@@ -292,7 +379,7 @@ function checkSelectedAcceptanceInputs(slot, t) {
 	writeSource({ [oidcKey]: "not-base64!" });
 	writeFileSync(event, JSON.stringify({ inputs: { command: "deploy", slot } }));
 	const deployEnv = { ...env, GITHUB_RUN_ID: "44" };
-	assert.equal(publishInputs(deployEnv), source);
+	assert.equal(publishInputs(deployEnv).commit, source);
 	const deploy = unpack("deploy", deployEnv);
 	assert.equal(readFileSync(join(deploy, taskPath), "utf8"), gitTask);
 	assert.equal(existsSync(join(deploy, oidcPath)), false);
