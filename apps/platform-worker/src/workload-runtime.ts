@@ -2421,15 +2421,36 @@ export function createWorkloadRuntimeV1(
 				state.candidate.deployment === null
 					? null
 					: validateAgentWorkloadDesiredV1(state.candidate.deployment);
+			const verifiedDeployment =
+				state.verified?.deployment == null
+					? null
+					: validateAgentWorkloadDesiredV1(state.verified.deployment);
+			const ephemeralWorkspace =
+				configuration.source.kind === "standard" &&
+				(persistedDeployment
+					? persistedDeployment.persistentVolume === null
+					: verifiedDeployment
+						? verifiedDeployment.persistentVolume === null ||
+							state.restartWorkspaceAdoption === true
+						: state.identity === null);
 			const frozenSkillDeliveryImage = frozenSkillHubDeliveryImageV1({
 				configuredImage: options.policy.skillDeliveryImage,
 				candidate: persistedDeployment,
-				verified:
-					state.verified?.deployment == null
-						? null
-						: validateAgentWorkloadDesiredV1(state.verified.deployment),
+				verified: verifiedDeployment,
 				workloadExists: state.identity !== null,
+				replaceLegacySource:
+					state.restartWorkspaceAdoption === true ||
+					verifiedDeployment?.configRevision !== configuration.revision,
 			});
+			if (
+				materializedSkills?.skills.length &&
+				!frozenSkillDeliveryImage &&
+				(ephemeralWorkspace ||
+					!verifiedDeployment?.skillGenerationId ||
+					verifiedDeployment.skillGenerationId !==
+						materializedSkills.generationId)
+			)
+				throw new WorkloadPreflightRejectedErrorV1("desired-workload");
 			try {
 				const executionCapacity = resolveWorkloadExecutionCapacityV1(
 					options,
@@ -2445,6 +2466,7 @@ export function createWorkloadRuntimeV1(
 					identity: state.identity,
 					configuration,
 					policy: options.policy,
+					ephemeralWorkspace,
 					admission,
 					secretRefs: secretBindings.map(({ record }) =>
 						recordReference(record),
@@ -2742,7 +2764,15 @@ export function createWorkloadRuntimeV1(
 					generation: applied.generation as number,
 				};
 			} else {
-				const result = await adapter.reconcile(workload, pendingRecovery);
+				const result = await adapter.reconcile(
+					workload,
+					pendingRecovery,
+					state.restartWorkspaceAdoption
+						? {
+								volumeUid: state.verified?.persistentVolumeUid,
+							}
+						: undefined,
+				);
 				if (result.status !== "applied") return "pending";
 				identity = {
 					uid: result.workloadUid,
@@ -3097,6 +3127,11 @@ export function createWorkloadRuntimeV1(
 			}
 			if (deleteNewVolume && !(await cleanupUnactivatedSecrets(state, input)))
 				return false;
+			const deleteAgentVolume =
+				deleteNewVolume &&
+				(state.candidate.deployment === null
+					? state.candidate.configuration.source.kind !== "standard"
+					: desired(state).persistentVolume !== null);
 			let resourcesRemoved: boolean;
 			if ("manifest" in state.candidate.configuration.source) {
 				if (isUnmaterializedInitialWorkload(state)) return true;
@@ -3129,7 +3164,7 @@ export function createWorkloadRuntimeV1(
 					workloadUid: state.identity.uid,
 					workloadGeneration:
 						current?.metadata?.generation ?? state.identity.generation,
-					persistentVolumeIntent: deleteNewVolume
+					persistentVolumeIntent: deleteAgentVolume
 						? "delete-new"
 						: "retain-existing",
 				});
@@ -3139,7 +3174,7 @@ export function createWorkloadRuntimeV1(
 					state.agentId,
 					state.revision,
 					state.fence,
-					deleteNewVolume,
+					deleteAgentVolume,
 				);
 			}
 			return resourcesRemoved && (await cleanupModelConfiguration(state));

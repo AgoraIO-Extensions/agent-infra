@@ -3292,7 +3292,11 @@ describe("production SessionSandbox resource receiver", () => {
 	it("delivers a sealed Skill generation to Session nodes without mounting the Agent RWO volume", async () => {
 		const f = await skillFixture();
 		const image = `registry.example.test/worker@sha256:${"f".repeat(64)}`;
-		f.claim.deployment = { ...f.claim.deployment, skillDeliveryImage: image };
+		f.claim.deployment = {
+			...f.claim.deployment,
+			persistentVolume: null,
+			skillDeliveryImage: image,
+		};
 		const receive = createProductionSessionSandboxReceiverV1(
 			{
 				...f.options,

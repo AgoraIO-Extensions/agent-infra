@@ -1332,7 +1332,8 @@ export function createSessionSandboxResourceInputResolverV1(
 		const skillHub = skillHubRuntimeBindingV1(deployment);
 		if (
 			skillHub &&
-			deployment.persistentVolume.name !==
+			!deployment.skillDeliveryImage &&
+			deployment.persistentVolume?.name !==
 				`${workloadResourceNameV1(binding.agentId)}-data`
 		)
 			throw new WorkloadKubernetesError("policy");

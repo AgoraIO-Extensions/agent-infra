@@ -433,7 +433,7 @@ export function createKubernetesRuntimeAdapterV1(options: {
 			options.workspaceSnapshotProjection,
 		);
 		return [
-			value.persistentVolume.name,
+			...(value.persistentVolume ? [value.persistentVolume.name] : []),
 			...(projection?.volumes.some((volume) => volume.persistentVolumeClaim)
 				? [workspaceSnapshotCacheNameV1(value.agentId)]
 				: []),
@@ -1595,6 +1595,7 @@ export function createKubernetesRuntimeAdapterV1(options: {
 		async apply(
 			input: unknown,
 			recovery = false,
+			workspaceAdoption?: { readonly volumeUid?: string },
 		): Promise<{ uid: string; generation: number } | "pending" | null> {
 			const value = desired(input);
 			if (
@@ -1698,10 +1699,41 @@ export function createKubernetesRuntimeAdapterV1(options: {
 			if (recovery && current) assertRecoveryWorkload(current, value);
 			// Reject stale work before any partial creation or scale-down. Per-write
 			// ownership and resourceVersion checks still protect subsequent races.
-			const existingPvc = await client.read<V1PersistentVolumeClaim>(
-				"PersistentVolumeClaim",
-				value.persistentVolume.name,
-			);
+			const existingPvc = value.persistentVolume
+				? await client.read<V1PersistentVolumeClaim>(
+						"PersistentVolumeClaim",
+						value.persistentVolume.name,
+					)
+				: null;
+			if (
+				!value.persistentVolume &&
+				current?.spec?.template.spec?.volumes?.some(
+					(volume) =>
+						volume.persistentVolumeClaim?.claimName === `${name}-data`,
+				)
+			) {
+				if (
+					!workspaceAdoption ||
+					recovery ||
+					value.expectedWorkload.state !== "present" ||
+					current.metadata?.uid !== value.expectedWorkload.workloadUid
+				)
+					throw new WorkloadKubernetesError("conflict");
+				const retained = await client.read(
+					"PersistentVolumeClaim",
+					`${name}-data`,
+				);
+				if (retained) {
+					own(retained, value.agentId, value.workloadRevision, value.fence);
+					if (
+						!retained.metadata?.uid ||
+						retained.metadata.deletionTimestamp ||
+						(workspaceAdoption.volumeUid &&
+							retained.metadata.uid !== workspaceAdoption.volumeUid)
+					)
+						throw new WorkloadKubernetesError("conflict");
+				}
+			}
 			const existingResources = await Promise.all([
 				client.read("Service", name),
 				client.read("Service", `${name}-probe`),
@@ -1792,10 +1824,7 @@ export function createKubernetesRuntimeAdapterV1(options: {
 			if (policy.hostnameRoutes?.agentIds.includes(value.agentId))
 				await hostnameCertificates.prepare(value);
 			if (!current && value.replicas === 0) {
-				const pvc = await client.read<V1PersistentVolumeClaim>(
-					"PersistentVolumeClaim",
-					value.persistentVolume.name,
-				);
+				const pvc = existingPvc;
 				if (pvc) {
 					own(pvc, value.agentId, value.workloadRevision, value.fence);
 					if (
@@ -1957,7 +1986,7 @@ export function createKubernetesRuntimeAdapterV1(options: {
 					snapshotCacheUid = claim.metadata.uid;
 				}
 			}
-			if (snapshotCacheUid) {
+			if (snapshotCacheUid && value.persistentVolume) {
 				const data = await client.read<V1PersistentVolumeClaim>(
 					"PersistentVolumeClaim",
 					value.persistentVolume.name,
@@ -2289,7 +2318,11 @@ export function createKubernetesRuntimeAdapterV1(options: {
 	};
 	return {
 		...adapter,
-		async reconcile(input: unknown, recovery = false) {
+		async reconcile(
+			input: unknown,
+			recovery = false,
+			workspaceAdoption?: { readonly volumeUid?: string },
+		) {
 			const value = desired(input);
 			const correlation = {
 				schemaVersion: 1,
@@ -2303,7 +2336,11 @@ export function createKubernetesRuntimeAdapterV1(options: {
 			try {
 				if (value.replicas === 0 && !(await closeRoute(value)))
 					throw new WorkloadKubernetesError("unavailable");
-				const identity = await adapter.apply(value, recovery);
+				const identity = await adapter.apply(
+					value,
+					recovery,
+					workspaceAdoption,
+				);
 				if (
 					identity === null &&
 					value.desiredState === "stopped" &&
@@ -2338,7 +2375,7 @@ export function createKubernetesRuntimeAdapterV1(options: {
 					networkPolicy: value.networkPolicy,
 					serviceRef: value.service.name,
 					serviceAccountRef: value.serviceAccount.name,
-					persistentVolumeRef: value.persistentVolume.name,
+					persistentVolumeRef: value.persistentVolume?.name ?? null,
 					networkPolicyRef: workloadResourceNameV1(value.agentId),
 					secretRefs: value.secretRefs,
 					...(value.skills ? { skills: value.skills } : {}),

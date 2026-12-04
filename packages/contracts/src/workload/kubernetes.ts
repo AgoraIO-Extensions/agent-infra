@@ -258,6 +258,7 @@ const desiredWorkloadBaseV1Schema = z.strictObject({
 });
 
 const platformAdapterWorkloadBaseV1Schema = desiredWorkloadBaseV1Schema.extend({
+	persistentVolume: WorkloadPersistentVolumeV1Schema.nullable(),
 	runtimeManifest: PlatformAdapterRuntimeManifestV1Schema,
 	route: internalWorkloadRouteV1Schema,
 	networkPolicy: WorkloadNetworkPolicyV1Schema.extend({
@@ -398,12 +399,12 @@ const appliedWorkloadBaseV1Schema = z.strictObject({
 	service: WorkloadServiceV1Schema,
 	healthCheck: WorkloadHealthV1Schema,
 	routeIntent: WorkloadRouteV1Schema,
-	persistentVolume: WorkloadPersistentVolumeV1Schema,
+	persistentVolume: WorkloadPersistentVolumeV1Schema.nullable(),
 	serviceAccount: WorkloadServiceAccountV1Schema,
 	networkPolicy: WorkloadNetworkPolicyV1Schema,
 	serviceRef: WorkloadOpaqueIdV1Schema,
 	serviceAccountRef: WorkloadOpaqueIdV1Schema,
-	persistentVolumeRef: WorkloadOpaqueIdV1Schema,
+	persistentVolumeRef: WorkloadOpaqueIdV1Schema.nullable(),
 	networkPolicyRef: WorkloadOpaqueIdV1Schema,
 	secretRefs: z.array(KubernetesSecretReferenceV1Schema),
 	skills: z.array(SkillWorkloadProjectionV1Schema).max(32).optional(),
@@ -719,6 +720,11 @@ export function validateAgentWorkloadDesiredV1(
 			(desired.skills ?? []).length ||
 		(desired.skills !== undefined) !==
 			(desired.skillGenerationId !== undefined) ||
+		(desired.persistentVolume === null &&
+			(desired.multiService !== undefined ||
+				desired.workspaceSnapshots?.length ||
+				(desired.skillGenerationId !== undefined &&
+					!desired.skillDeliveryImage))) ||
 		(desired.skillDeliveryImage !== undefined &&
 			(!desired.skills?.length ||
 				!desired.skillAppliedBindings ||
@@ -758,6 +764,7 @@ export function validateAgentWorkloadAppliedV1(
 		JSON.stringify(applied.routeIntent) !== JSON.stringify(desired.route) ||
 		JSON.stringify(applied.persistentVolume) !==
 			JSON.stringify(desired.persistentVolume) ||
+		applied.persistentVolumeRef !== (desired.persistentVolume?.name ?? null) ||
 		JSON.stringify(applied.serviceAccount) !==
 			JSON.stringify(desired.serviceAccount) ||
 		JSON.stringify(applied.networkPolicy) !==

@@ -16,16 +16,20 @@ export function frozenSkillHubDeliveryImageV1(input: {
 	readonly candidate: SkillDeliveryDeployment | null;
 	readonly verified: SkillDeliveryDeployment | null;
 	readonly workloadExists: boolean;
+	readonly replaceLegacySource?: boolean;
 }): string | undefined {
 	if (input.candidate !== null) return input.candidate.skillDeliveryImage;
 	if (input.verified !== null)
 		return (
 			input.verified.skillDeliveryImage ??
-			(input.verified.skillGenerationId === undefined
+			(input.replaceLegacySource ||
+			input.verified.skillGenerationId === undefined
 				? input.configuredImage
 				: undefined)
 		);
-	return input.workloadExists ? undefined : input.configuredImage;
+	return input.workloadExists && !input.replaceLegacySource
+		? undefined
+		: input.configuredImage;
 }
 
 export function skillHubVolumeMountV1(

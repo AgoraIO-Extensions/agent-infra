@@ -100,7 +100,7 @@ export function workloadDesiredFixture(
 		service: { port: 8080 },
 		health: { path: "/healthz" },
 	};
-	return validateAgentWorkloadDesiredV1({
+	const desired = validateAgentWorkloadDesiredV1({
 		schemaVersion: 1,
 		requestId: `request-${revision}`,
 		traceId: "trace-a",
@@ -176,6 +176,8 @@ export function workloadDesiredFixture(
 		},
 		secretRefs: [],
 	});
+	if (!desired.persistentVolume) throw new Error("Missing fixture PVC");
+	return { ...desired, persistentVolume: desired.persistentVolume };
 }
 
 export function fakeKubernetesApi() {

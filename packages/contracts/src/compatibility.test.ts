@@ -49,6 +49,40 @@ function comparePaths(current: string, previous: string) {
 	);
 }
 
+it("requires an added anyOf branch to cover the existing schema", async () => {
+	const directory = await mkdtemp(resolve(tmpdir(), "anyof-workspace-compat-"));
+	const previousPath = resolve(directory, "previous.json");
+	const currentPath = resolve(directory, "current.json");
+	const claim = {
+		type: "object",
+		properties: { name: { type: "string" } },
+		required: ["name"],
+		additionalProperties: false,
+	};
+	const compare = async (anyOf: unknown[]) => {
+		await writeFile(
+			currentPath,
+			JSON.stringify({ $defs: { workspace: { anyOf } } }),
+		);
+		return comparePaths(currentPath, previousPath).status;
+	};
+	try {
+		await writeFile(
+			previousPath,
+			JSON.stringify({ $defs: { workspace: claim } }),
+		);
+		expect(await compare([claim, { type: "null" }])).toBe(0);
+		expect(
+			await compare([
+				{ ...claim, properties: { name: { const: "narrowed" } } },
+				{ type: "null" },
+			]),
+		).toBe(1);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 it("admits the reviewed browser page and scoped revoke while preserving prior operations", async () => {
 	const pilot = JSON.parse(await readFile(pilotBrowserArtifactPath, "utf8"));
 	const page =

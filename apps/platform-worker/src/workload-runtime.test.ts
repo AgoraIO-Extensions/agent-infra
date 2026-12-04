@@ -658,8 +658,40 @@ it("binds a verified Skill generation into Workload Desired and Applied", async 
 	const materialize = vi.fn(async () => ({
 		generationId,
 		skills: [skill],
+		appliedBindings: [
+			{
+				schemaVersion: 1 as const,
+				agentId: skill.agentId,
+				agentVersion: skill.agentVersion,
+				skillName: skill.manifest.name,
+				skillVersion: skill.skillVersion,
+				grant: skill.grant,
+				configurationRevision: 1,
+				syncRevision: 1,
+				state: "synced" as const,
+				failureReason: null,
+				appliedReceipt: {
+					schemaVersion: 1 as const,
+					agentId: skill.agentId,
+					agentVersion: skill.agentVersion,
+					skillName: skill.manifest.name,
+					configurationRevision: 1,
+					syncRevision: 1,
+					skillVersionId: skill.skillVersion.skillVersionId,
+					generationId,
+					packageDigest: skill.skillVersion.packageDigest,
+					manifestDigest: skill.skillVersion.manifestDigest,
+					targetPath: skill.targetPath,
+					readOnly: true as const,
+				},
+			},
+		],
 	}));
-	const f = fixture({ skillMaterializer: { materialize } });
+	const deliveryImage = `registry.example.test/worker@sha256:${"f".repeat(64)}`;
+	const f = fixture({
+		skillMaterializer: { materialize },
+		policy: { ...workloadTestPolicy, skillDeliveryImage: deliveryImage },
+	});
 	await f.tick(2);
 	expect(materialize).toHaveBeenCalledWith(
 		expect.objectContaining({
@@ -671,6 +703,7 @@ it("binds a verified Skill generation into Workload Desired and Applied", async 
 	);
 	expect(f.state?.candidate.deployment).toMatchObject({
 		skillGenerationId: generationId,
+		skillDeliveryImage: deliveryImage,
 		skills: [skill],
 	});
 });
@@ -876,6 +909,18 @@ async function readySecretRecoveryFixture(model = false, keyless = false) {
 		input,
 	});
 }
+
+it("creates a healthy standard template Agent with no Agent data PVC", async () => {
+	const f = await readySecretRecoveryFixture(true);
+	const name = workloadResourceNameV1(f.management.agentId);
+	expect(f.state?.verified?.deployment).toMatchObject({
+		persistentVolume: null,
+	});
+	expect(
+		await f.client.read("PersistentVolumeClaim", `${name}-data`),
+	).toBeNull();
+	expect(f.state?.phase).toBe("ready");
+});
 
 describe("assembled Workload Runtime contracts", () => {
 	it("retains a verified recovery Secret UID repair across a management-fence interruption", async () => {
@@ -8579,6 +8624,7 @@ it.each(["failed", "stopped"] as const)(
 			original.state.verified.deployment,
 		);
 		expect(oldDesired.resourceProfileRef).toBe("ack-small");
+		assert(oldDesired.persistentVolume);
 		const originalPvc = await original.client.read(
 			"PersistentVolumeClaim",
 			oldDesired.persistentVolume.name,
