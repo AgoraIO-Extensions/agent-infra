@@ -324,10 +324,52 @@ for (const selected of ["p1", "p5"]) {
 	});
 }
 
+const optionalAgent = { template: "codex", key: `accept-${"b".repeat(32)}` };
+const optionalAgentBody = {
+	schemaVersion: 3,
+	source: { kind: "standard", templateId: "codex" },
+};
+
+for (const selected of ["p1", "p5"]) {
+	test(`${selected} validates the selected optional Agent body before the first claim`, (t) => {
+		const invalidBodies = [
+			{},
+			undefined,
+			{ schemaVersion: 2, source: optionalAgentBody.source },
+			{ schemaVersion: 3, source: { kind: "custom", templateId: "codex" } },
+			{ schemaVersion: 3, source: { kind: "standard", templateId: "pi" } },
+		];
+		for (const body of invalidBodies) {
+			const first = fixture(t, new Map(), selected);
+			first.setTask({
+				...taskInput(),
+				previewCreate: { ...optionalAgent, body },
+			});
+			assert.throws(
+				() => acceptPreview(first.ctx, first.io),
+				/PREVIEW_ACCEPT_INPUT_REQUIRED/,
+			);
+			assert.equal(first.store.size, 0);
+			assert.equal(first.calls.length, 0);
+
+			const retry = fixture(t, first.store, selected);
+			retry.ctx.env.GITHUB_RUN_ATTEMPT = "2";
+			const valid = {
+				...taskInput(),
+				previewCreate: { ...optionalAgent, body: optionalAgentBody },
+			};
+			retry.setTask(valid);
+			acceptPreview(retry.ctx, retry.io);
+			assert.deepEqual(retry.calls, [valid]);
+			assert.equal(retry.store.get("preview-accept-91-2").immutable, true);
+		}
+	});
+}
+
 test("explicit and claimed rechecks preserve a historical other submitter without pending evidence", (t) => {
 	const first = fixture(t, new Map(), "p5");
 	const original = { run: "82", attempt: "2" };
-	const input = taskInput(original);
+	const input = { ...taskInput(original), previewCreate: optionalAgent };
 	input.agents.pi.submitAs = "other";
 	first.setTask(input);
 	acceptPreview(first.ctx, first.io);

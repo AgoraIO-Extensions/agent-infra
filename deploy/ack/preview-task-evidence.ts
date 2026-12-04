@@ -3,6 +3,7 @@ import { renameSync, writeFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { matchesInstalledPreviewSlot, previewNamespace, type PreviewSlot } from "./preview-slot.ts";
 import { safeId, sha256, type AdmissionProof, type TaskHandle } from "./preview-task-journey.ts";
+import { requireAcceptanceAgentBody } from "./task-acceptance-provision.ts";
 
 export const previewTaskTemplates = ["opencode", "codex", "claude", "pi"] as const;
 export const previewNewAgent = "preview-new-agent";
@@ -17,7 +18,7 @@ type TaskInput = {
 	owner?: string;
 	agents?: Samples;
 	recheck?: Job;
-	previewCreate?: { template: Template; body: unknown; key: string };
+	previewCreate?: { template: Template; body?: unknown; key: string };
 	application?: unknown;
 };
 
@@ -27,8 +28,9 @@ export function parsePreviewTaskInput(value: unknown, invalid: string) {
 	assert(!application && !Object.hasOwn(value, "previewSample") && agents &&
 		typeof owner === "string" && /^papi_[A-Za-z0-9_-]{43}$/u.test(owner) &&
 		(recheck == null || [recheck.run, recheck.attempt].every(part => typeof part === "string" && /^[1-9][0-9]{0,19}$/u.test(part))) &&
-		(!previewCreate || previewTaskTemplates.includes(previewCreate.template) && previewCreate.body &&
+		(!previewCreate || previewTaskTemplates.includes(previewCreate.template) &&
 			typeof previewCreate.key === "string" && /^accept-[a-f0-9]{32}$/u.test(previewCreate.key)), invalid);
+	if (previewCreate && !recheck) requireAcceptanceAgentBody(previewCreate.template, previewCreate.body, invalid);
 	const checks = previewTaskTemplates.map(template => ({ id: template as string, template, agent: agents[template]! }));
 	assert(checks.every(({ agent }) => safeId(agent?.agentId) && (agent.submitAs === "owner" || (recheck && agent.submitAs === "other"))) &&
 		new Set(checks.map(({ agent }) => agent.agentId)).size === checks.length, invalid);
