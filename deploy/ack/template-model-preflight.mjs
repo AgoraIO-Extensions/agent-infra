@@ -285,6 +285,58 @@ export function assertAcsTemplatePreflightJob(job, sessionCompute) {
 		(job.sessionRuntimePlacement?.compute ?? "eci") === sessionCompute, "PREFLIGHT_ACS_JOB_INVALID");
 }
 
+/** Select the deployment-owned tuple before checking cached or measured capacity. */
+export function selectDeployedTemplatePreflightPolicy({ templateId, imageDigest, compute, releaseBinding, workerBindings, policy }) {
+	const bindingFor = (digest) => {
+		const matches = workerBindings.filter((binding) =>
+			binding.templateId === templateId && binding.imageDigest === digest);
+		assert(matches.length === 1, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
+		return matches[0];
+	};
+	assert(releaseBinding?.templateId === templateId && digestPattern.test(releaseBinding.imageDigest),
+		"PREFLIGHT_TEMPLATE_BINDING_INVALID");
+	const current = bindingFor(releaseBinding.imageDigest);
+	assert(current.transport === releaseBinding.transport &&
+		current.companionCpuLimitPercent === releaseBinding.companionCpuLimitPercent, "PREFLIGHT_TEMPLATE_TRANSPORT_MISMATCH");
+	const binding = bindingFor(imageDigest);
+	validateSessionRuntimePlacementV1(policy.sessionRuntimePlacement);
+	assert((policy.sessionRuntimePlacement?.compute ?? "eci") === (compute?.session ?? "eci"), "PREFLIGHT_ACS_JOB_INVALID");
+
+	// The release's SDK binding and the Worker catalog jointly identify a distinct retained Native digest.
+	const retainedNativeEci = compute !== undefined && binding.templateId === "codex" &&
+		binding.imageDigest !== current.imageDigest && current.transport === "paseo-sdk-pod" &&
+		binding.transport === undefined && policy.codexSessionExecutor === undefined;
+	if (compute && !retainedNativeEci)
+		assert(templateId === "codex" && binding.transport === "paseo-sdk-pod" &&
+			policy.codexSessionExecutor === undefined, "PREFLIGHT_ACS_JOB_INVALID");
+	const fields = {
+		...(binding.transport === undefined ? {} : { transport: binding.transport }),
+		...(binding.companionCpuLimitPercent === undefined ? {} : { companionCpuLimitPercent: binding.companionCpuLimitPercent }),
+		...(retainedNativeEci ? { retainedNativeEci: true } :
+			policy.sessionRuntimePlacement ? { sessionRuntimePlacement: policy.sessionRuntimePlacement } : {}),
+	};
+	return {
+		fields,
+		resourceConfigurationHash: workloadResourceConfigurationHashV1({
+			...policy, sessionRuntimePlacement: fields.sessionRuntimePlacement,
+		}),
+	};
+}
+
+/** Build and validate the job with exactly the resource tuple used for capacity lookup. */
+export function prepareDeployedTemplatePreflightJob({ job, compute, releaseBinding, workerBindings }) {
+	assert(job.transport === undefined && job.companionCpuLimitPercent === undefined &&
+		job.retainedNativeEci === undefined, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
+	const { fields, resourceConfigurationHash } = selectDeployedTemplatePreflightPolicy({
+		templateId: job.templateId, imageDigest: job.imageDigest, compute, releaseBinding, workerBindings,
+		policy: { ...job, resources: controlResources(job) },
+	});
+	const { sessionRuntimePlacement: _defaultPlacement, ...base } = job;
+	const selected = { ...base, ...fields };
+	if (compute && !fields.retainedNativeEci) assertAcsTemplatePreflightJob(selected, compute.session);
+	return { job: validateTemplatePreflightJob(selected), resourceConfigurationHash };
+}
+
 /** An inherited job observes an approved ordinary node without pinning the Pod to it. */
 export function assertTemplatePreflightPlacement(job, pod, node) {
 	if (job.sessionRuntimePlacement) {
@@ -664,7 +716,8 @@ export async function runSingleAgentTemplatePreflight(jobFile, expected, attempt
 		job.kubeconfig === kubeconfig && job.templateId === templateId && job.driver === driver &&
 		matchesSingleAgentImage(job.imageReference, templateId, imageDigest, context, expected.mirror) &&
 		job.imageDigest === imageDigest && job.modelId === modelId && job.configurationRevision === configurationRevision &&
-		job.transport === transport && job.companionCpuLimitPercent === companionCpuLimitPercent, "PREFLIGHT_JOB_BINDING_INVALID");
+		job.transport === transport && job.companionCpuLimitPercent === companionCpuLimitPercent &&
+		job.retainedNativeEci === undefined, "PREFLIGHT_JOB_BINDING_INVALID");
 	assert(isAbsolute(attemptDir), "PREFLIGHT_OUTPUT_NOT_PRIVATE");
 	const stat = await lstat(attemptDir);
 	assert(stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0, "PREFLIGHT_OUTPUT_NOT_PRIVATE");

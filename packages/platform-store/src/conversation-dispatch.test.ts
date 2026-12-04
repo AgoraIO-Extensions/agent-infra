@@ -12372,6 +12372,62 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 		return row;
 	}
 
+	it("claims a new Sandbox with the verified approval for the selected ECI tuple", async () => {
+		const work = await seed("conversation.turn.submit.v1", {
+			executionStatus: "completed",
+		});
+		await client`insert into platform.agent_owners (agent_id, owner_id, created_at)
+			values ('agent-dispatch', 'actor-dispatch', now())`;
+		const next = await prepared(work, false, sandboxPolicy);
+		await client`update platform.session_sandbox_allocations
+			set resource_policy = null, resource_observation = null, status = 'allocated', resource_fence = 0
+			where conversation_id = ${work.conversationId}`;
+		await client`update platform.outbox_items set status = 'pending' where id = ${next.itemId}`;
+		let approved = false;
+		const store = sandboxStore({
+			...acsSandboxPolicy,
+			selectedCapacityCurrent: ({ verified }) =>
+				approved &&
+				verified?.executionCapacity?.resourceConfigurationHash ===
+					sandboxPolicy.resourceConfigurationHash,
+			retainedCapacityCurrent: (hash) =>
+				approved && hash === sandboxPolicy.resourceConfigurationHash,
+		});
+		const claimSandbox = (
+			onWait?: (reason: SessionSandboxClaimWaitReasonV1) => void,
+		) =>
+			store.claimSandboxReconciliation(
+				{
+					schemaVersion: 1,
+					itemId: next.itemId,
+					workerId: "mixed-compute-worker",
+					leaseDurationMs: 30_000,
+				},
+				onWait,
+			);
+		try {
+			const reasons: SessionSandboxClaimWaitReasonV1[] = [];
+			expect(await claimSandbox((reason) => reasons.push(reason))).toBeNull();
+			expect(reasons).toEqual(["capacity_mismatch"]);
+			approved = true;
+			const claimed = await claimSandbox();
+			expect(claimed).toMatchObject({
+				sandbox: { sandboxId: next.sandboxId },
+				policy: sandboxPolicy,
+				resourceFence: 1,
+			});
+			if (!claimed) throw Error("Expected claim with approved ECI resources");
+			expect(
+				await store.prepareSandboxReconciliation({
+					claim: claimed,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe(true);
+		} finally {
+			await store.close();
+		}
+	});
+
 	it.each(["eci", "acs"] as const)(
 		"keeps old %s and new target Sessions under the same Agent capacity (#4796)",
 		async (compute) => {
@@ -13683,7 +13739,20 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 			).resolves.toBe("committed");
 			await client`update platform.outbox_items set available_at = now() where id = ${sandbox.itemId}`;
 			await store.close();
-			store = sandboxStore();
+			// Deployment adopts the ACS default while the original ECI Sandbox is stopped.
+			await client`update platform.workload_reconciliations set state =
+				jsonb_set(jsonb_set(state, '{verified,executionCapacity,resourceConfigurationHash}',
+					to_jsonb(${acsSandboxPolicy.resourceConfigurationHash}::text)),
+					'{candidate,executionCapacity,resourceConfigurationHash}',
+					to_jsonb(${acsSandboxPolicy.resourceConfigurationHash}::text))
+				where agent_id = 'agent-dispatch'`;
+			store = sandboxStore({
+				...acsSandboxPolicy,
+				retainedCapacityCurrent: (hash, verified) =>
+					hash === sandboxPolicy.resourceConfigurationHash &&
+					verified.resourceConfigurationHash ===
+						acsSandboxPolicy.resourceConfigurationHash,
+			});
 			const replacement = await store.claimSandboxReconciliation(request);
 			if (!replacement) throw new Error("Expected replacement preparation");
 			expect(replacement).toMatchObject({
@@ -13691,7 +13760,8 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 				desiredState: "running",
 				sandbox: drain.sandbox,
 				resourceFence: 2,
-				policy: { workloadRevision: 7, namespace: sandboxPolicy.namespace },
+				policy: { ...sandboxPolicy, workloadRevision: 7 },
+				previousObservation: { resources: [pvc] },
 				deployment: { workloadRevision: 7 },
 				lifecycle: { reason: "upgrade", stopReceipt: receipt },
 			});

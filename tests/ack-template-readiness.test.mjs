@@ -3352,3 +3352,151 @@ test("retained native Codex capacity binds its original ECI instance and rejects
 			/PREFLIGHT_RETAINED_ECI_JOB_INVALID/,
 		);
 });
+
+test("deployed preflight constructs ACS SDK and original ECI Native jobs from trusted bindings", () => {
+	const imageReference = (digest) =>
+		`ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@${digest}`;
+	const native = { templateId: "codex", imageDigest: baseJob.imageDigest };
+	const sdk = {
+		templateId: "codex",
+		imageDigest: `sha256:${"d".repeat(64)}`,
+		transport: "paseo-sdk-pod",
+	};
+	const make = (compute, target, { jobInput = {}, ...overrides } = {}) => {
+		const job = {
+			...executorJob,
+			codexSessionExecutor: undefined,
+			imageDigest: target.imageDigest,
+			imageReference: imageReference(target.imageDigest),
+			sessionRuntimePlacement:
+				compute?.session === "acs"
+					? { compute: "acs", architecture: "amd64" }
+					: undefined,
+			validationContext: {
+				sourceCommit: baseJob.sourceCommit,
+				clusterUid: "cluster-a",
+				namespace: baseJob.namespace,
+				namespaceUid: "namespace-a",
+				installationId: "installation-a",
+			},
+			...jobInput,
+		};
+		return preflight.prepareDeployedTemplatePreflightJob({
+			job,
+			compute,
+			releaseBinding: sdk,
+			workerBindings: [sdk, native],
+			...overrides,
+		});
+	};
+	const mixed = { agent: "eci", session: "acs" };
+	const selectedSdk = make(mixed, sdk);
+	const selectedNative = make(mixed, native);
+	const cachedNative = preflight.selectDeployedTemplatePreflightPolicy({
+		templateId: native.templateId,
+		imageDigest: native.imageDigest,
+		compute: mixed,
+		releaseBinding: sdk,
+		workerBindings: [native, sdk],
+		policy: selectedSdk.job,
+	});
+	assert.equal(
+		cachedNative.resourceConfigurationHash,
+		selectedNative.resourceConfigurationHash,
+	);
+	assert.equal(selectedSdk.job.transport, "paseo-sdk-pod");
+	assert.equal(selectedSdk.job.sessionRuntimePlacement.compute, "acs");
+	assert.equal(selectedNative.job.retainedNativeEci, true);
+	assert.equal(selectedNative.job.transport, undefined);
+	assert.equal(selectedNative.job.sessionRuntimePlacement, undefined);
+	const render = (job) =>
+		renderTemplatePreflightPod({
+			job,
+			owner: "mixed-compute-test",
+			publicKey: "synthetic",
+			modelConfig: "{}",
+			serviceToken: "synthetic-private-probe-token",
+		}).pod;
+	const sdkPod = render(selectedSdk.job);
+	const nativePod = render(selectedNative.job);
+	assert.equal(sdkPod.metadata.labels["alibabacloud.com/acs"], "true");
+	assert.equal(nativePod.metadata.labels["alibabacloud.com/acs"], undefined);
+	assert.deepEqual(
+		sdkPod.spec.containers.map(({ name }) => name),
+		["runtime", "pi-paseo"],
+	);
+	assert.deepEqual(
+		nativePod.spec.containers.map(({ name }) => name),
+		["runtime"],
+	);
+	assert.throws(
+		() =>
+			preflight.assertAcsTemplatePreflightJob(
+				{
+					...selectedNative.job,
+					sessionRuntimePlacement: selectedSdk.job.sessionRuntimePlacement,
+				},
+				"acs",
+			),
+		/PREFLIGHT_ACS_JOB_INVALID/,
+	);
+	assert.notEqual(
+		selectedNative.resourceConfigurationHash,
+		selectedSdk.resourceConfigurationHash,
+	);
+	assert.equal(
+		selectedNative.resourceConfigurationHash,
+		make(undefined, native).resourceConfigurationHash,
+	);
+	assert.equal(
+		selectedNative.resourceConfigurationHash,
+		make({ agent: "acs", session: "eci" }, native).resourceConfigurationHash,
+	);
+	assert.equal(
+		make({ agent: "acs", session: "eci" }, sdk).job.sessionRuntimePlacement,
+		undefined,
+	);
+	assert.throws(
+		() => make(mixed, native, { releaseBinding: native }),
+		/PREFLIGHT_ACS_JOB_INVALID/,
+	);
+	for (const jobInput of [
+		{ retainedNativeEci: true },
+		{ transport: "paseo-sdk-pod" },
+	])
+		assert.throws(
+			() => make(mixed, native, { jobInput }),
+			/PREFLIGHT_TEMPLATE_BINDING_INVALID/,
+		);
+	assert.throws(
+		() => make(mixed, sdk, { jobInput: { sourceCommit: "c".repeat(40) } }),
+		/PREFLIGHT_TARGET_INVALID/,
+	);
+	const claude = {
+		...native,
+		templateId: "claude",
+		transport: "paseo-sdk-pod",
+	};
+	assert.throws(
+		() =>
+			make(mixed, claude, {
+				jobInput: {
+					templateId: "claude",
+					driver: "claude",
+					protocol: "anthropic-messages-v1",
+				},
+				releaseBinding: claude,
+				workerBindings: [claude],
+			}),
+		/PREFLIGHT_ACS_JOB_INVALID/,
+	);
+	assert.throws(
+		() => make(mixed, native, { workerBindings: [sdk] }),
+		/PREFLIGHT_TEMPLATE_BINDING_INVALID/,
+	);
+	assert.throws(
+		() =>
+			make(mixed, sdk, { releaseBinding: { ...sdk, transport: undefined } }),
+		/PREFLIGHT_TEMPLATE_TRANSPORT_MISMATCH/,
+	);
+});

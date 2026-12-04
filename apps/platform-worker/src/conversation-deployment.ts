@@ -122,9 +122,9 @@ import { workloadEgressRulesV1 } from "./workload-network.js";
 import {
 	createWorkloadRuntimeV1,
 	drainCacheableCommands,
+	isRetainedSessionCapacityCurrentV1,
 	isWorkloadExecutionCapacityCurrentV1,
 	originalSessionResourcePolicy,
-	resolveWorkloadExecutionCapacityV1,
 	type WorkloadRuntimeOptionsV1,
 } from "./workload-runtime.js";
 import { validateWorkloadRuntimeAuthV1 } from "./workload-runtime-auth.js";
@@ -711,22 +711,14 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					throw new Error();
 				// Admission reserves against the verified Agent's limit. A retained Session
 				// on the other compute must still have an approval covering that many slots.
+				const sessionHash =
+					input.sandboxResource?.policy?.resourceConfigurationHash;
 				if (
-					sessionResourcePolicy &&
-					input.sandboxResource?.policy?.resourceConfigurationHash !==
-						capacity.resourceConfigurationHash
-				) {
-					const original = resolveWorkloadExecutionCapacityV1(
-						{ ...workload, policy: sessionResourcePolicy },
-						deployment.imageDigest,
-					);
-					if (
-						!original ||
-						original.maximumConcurrentExecutions <
-							capacity.maximumConcurrentExecutions
-					)
-						throw new Error();
-				}
+					sessionHash &&
+					sessionHash !== capacity.resourceConfigurationHash &&
+					!isRetainedSessionCapacityCurrentV1(workload, sessionHash, capacity)
+				)
+					throw new Error();
 			}
 			// Session runtime routing consumes the Store's locked, ready resource
 			// receipt. This resolver never mutates Kubernetes or trusts request fields.
