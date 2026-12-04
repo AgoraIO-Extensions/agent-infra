@@ -1682,6 +1682,17 @@ test("production refuses invalid history references or ordinary inputs before an
 	}
 });
 
+const publicationTlsVolume = {
+	name: "publication-tls",
+	secret: {
+		secretName: "publication-tls",
+		items: [
+			{ key: "tls.crt", path: "tls.crt" },
+			{ key: "tls.key", path: "tls.key" },
+		],
+	},
+};
+
 test("production rejects missing ordinary keys from the full Helm render before writes", (t) => {
 	const helm = spawnSync("/bin/sh", ["-c", "command -v helm"], {
 		encoding: "utf8",
@@ -1689,16 +1700,7 @@ test("production rejects missing ordinary keys from the full Helm render before 
 	if (helm.status !== 0) return t.skip("requires Helm");
 	const variants = [
 		{
-			volume: {
-				name: "publication-tls",
-				secret: {
-					secretName: "publication-tls",
-					items: [
-						{ key: "tls.crt", path: "tls.crt" },
-						{ key: "tls.key", path: "tls.key" },
-					],
-				},
-			},
+			volume: publicationTlsVolume,
 			get: /get Secret publication-tls/u,
 			failures: [{ HISTORY_NO_TLS_CERT: "1" }, { HISTORY_NO_TLS_KEY: "1" }],
 		},
@@ -1789,6 +1791,71 @@ test("production rejects missing ordinary keys from the full Helm render before 
 		);
 		assert.equal(existsSync(h.historyConfigMap), true);
 	}
+});
+
+test("production checks full Helm dependencies after pending measurements and before final writes", (t) => {
+	const helm = spawnSync("/bin/sh", ["-c", "command -v helm"], {
+		encoding: "utf8",
+	});
+	if (helm.status !== 0) return t.skip("requires Helm");
+	const h = harness({
+		acceptance: true,
+		preflightReady: false,
+		retainedReady: false,
+		measuredValidation: '{"measured":"pending-history-fixture"}',
+		historyInput: historyEnvelope,
+		historyManifest: renderHistory(),
+		formalHelm: {
+			binary: helm.stdout.trim(),
+			volume: publicationTlsVolume,
+			privateRenderer: process.env.HISTORY_TEST_PRIVATE_RENDERER,
+		},
+	});
+	t.after(h.cleanup);
+	const missingKey = { HISTORY_NO_TLS_KEY: "1" };
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy", ...missingKey }),
+		0,
+		h.stderr(),
+	);
+	assert.equal(h.receipt().preflight, "required");
+	assert.doesNotMatch(h.kubeCalls(), /get Secret publication-tls/u);
+	const planned = h.output().match(/^history_receipt_plan=(.*)$/mu)?.[1];
+	assert(planned);
+
+	const apply = {
+		...deployApply,
+		PLANNED_HISTORY_RECEIPT: planned,
+		...missingKey,
+	};
+	writeFileSync(h.historyMaterial, `${historyEnvelope} `);
+	assert.equal(h.run("apply", apply), 1);
+	assert.match(h.receipt().error, /DEPLOY_HISTORY_RECEIPT_INVALID/u);
+	assert.doesNotMatch(h.kubeCalls(), /--field-manager=secret-baseline/u);
+	assert.ok(!h.calls().includes("deploy.sh prod preflight"));
+
+	writeFileSync(h.historyMaterial, historyEnvelope);
+	assert.equal(h.run("apply", apply), 1);
+	const receipt = h.receipt();
+	assert.match(receipt.error, /DEPLOY_HISTORY_RECEIPT_INVALID/u);
+	assert.equal(receipt.preflight, "measured");
+	assert.equal(receipt.secretBaseline?.readbackVerified, true);
+	assert.deepEqual(
+		receipt.steps
+			.map(({ name }) => name)
+			.filter((name) => name === "diff" || name.endsWith("preflight")),
+		["template preflight", "retained capacity preflight", "diff"],
+	);
+	assert.match(
+		h.kubeCalls(),
+		/--field-manager=secret-baseline[\s\S]*get Secret publication-tls/u,
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/create -f - -o name|patch secret production-preflight-results/u,
+	);
+	assert.equal(existsSync(h.historyConfigMap), false);
+	assert.ok(!h.calls().includes("deploy.sh prod deploy"));
 });
 
 test("production rejects missing projected ordinary Secret and keys", (t) => {
