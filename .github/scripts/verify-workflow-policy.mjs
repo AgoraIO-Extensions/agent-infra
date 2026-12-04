@@ -3,11 +3,12 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import YAML from "yaml";
+import { receiverEnvironment, receiverWorkflow, validReceiverWorkflow } from "./ack-4438-receiver-policy.mjs";
 import { directoryTlsWorkflow, validateDirectoryTlsWorkflow } from "./ack-directory-tls-policy.mjs";
 
 import { assemblyEnvironment, assemblyWorkflow, validAssemblyWorkflow } from "./ack-publication-assembly-policy.mjs";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -314,7 +315,10 @@ function validateDeployProduction(errors, workflows) {
       const maintenanceJob = (name === "maintain-ack-4405.yml" && jobName === "maintain") ||
         (name === directoryTlsWorkflow && jobName === "renew");
       const assemblyJob = name === assemblyWorkflow && jobName === "assemble";
+      const receiverJob = name === receiverWorkflow && jobName === "receiver";
       const environment = job.environment?.name ?? job.environment;
+      if (environment === receiverEnvironment && !receiverJob)
+        errors.push(`${name}/${jobName}: only the isolated receiver workflow may use the receiver Environment`);
       if (environment === assemblyEnvironment && !assemblyJob)
         errors.push(`${name}/${jobName}: only isolated publication assembly may use its Environment`);
       if (environment === "ack-4405-maintenance" && !maintenanceJob)
@@ -325,7 +329,7 @@ function validateDeployProduction(errors, workflows) {
         errors.push(`${name}/${jobName}: only protected preview inputs and Registry target jobs may use the preview-inputs Environment`);
       if (typeof environment === "string" && environment.includes("${{"))
         errors.push(`${name}/${jobName}: protected deployment Environments require static names`);
-      if (onDeployRunner && !deployJob && !previewJob && !maintenanceJob && !assemblyJob)
+      if (onDeployRunner && !deployJob && !previewJob && !maintenanceJob && !assemblyJob && !receiverJob)
         errors.push(`${name}/${jobName}: only the protected production, p1 and isolated 4405 jobs may use the ${DEPLOY_RUNNER} runner`);
       if (environment === "production" && !deployJob)
         errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs may use the production Environment`);
@@ -360,6 +364,8 @@ function validateDeployProduction(errors, workflows) {
   if (!validAssemblyWorkflow(workflows[assemblyWorkflow], deploySetupSteps))
     errors.push("Isolated ACK publication assembly requires its fixed queue, protected identity and bounded command");
   validateDirectoryTlsWorkflow(errors, workflows[directoryTlsWorkflow], deploySetupSteps);
+  if (!validReceiverWorkflow(workflows[receiverWorkflow], TRUSTED_EXECUTOR_BOOTSTRAP))
+    errors.push("Isolated ACK receivers require the fixed operations, protected identity, source, receipt and write queue");
   validatePreviewDeployment(errors, workflows["deploy-preview.yml"], workflows["preview-writer.yml"]);
   const deploy = workflows["deploy-production.yml"];
   const jobs = deploy?.jobs ?? {};
