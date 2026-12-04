@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+	validatePreviewCapacity,
+	verifyPreviewMaterialProjection,
+} from "../deploy/ack/preview-material.ts";
+
+const capacity = {
+	schemaVersion: 1,
+	resourceProfileRef: "fixture",
+	storageSize: "2Gi",
+	storageClassName: "preview-storage",
+	resources: {
+		requests: { cpu: "500m", memory: "1Gi" },
+		limits: { cpu: "1", memory: "2Gi" },
+	},
+	modelEgress: [{ port: 443, destination: { ip: "192.0.2.1" } }],
+	dnsEgress: [
+		{ namespace: "kube-system", podLabels: { "k8s-app": "kube-dns" } },
+	],
+};
+const approved = { approvedRelayOrigin: "https://relay.example.test" };
+
+test("preview validation requires bounded capacity and egress for the selected relay", () => {
+	assert.doesNotThrow(() => validatePreviewCapacity(capacity, approved));
+	for (const input of [
+		{ ...capacity, modelEgress: [{ ...capacity.modelEgress[0], port: 80 }] },
+		{
+			...capacity,
+			modelEgress: [
+				{ ...capacity.modelEgress[0], destination: { ip: "0.0.0.0/0" } },
+			],
+		},
+		{ ...capacity, dnsEgress: [{ namespace: "kube-system", podLabels: {} }] },
+		{ ...capacity, storageClassName: "../p1" },
+		{
+			...capacity,
+			resources: { ...capacity.resources, limits: { cpu: "2", memory: "2Gi" } },
+		},
+	]) {
+		assert.throws(
+			() => validatePreviewCapacity(input, approved),
+			/PREVIEW_SLOT_CAPACITY_INVALID/,
+		);
+	}
+	assert.throws(
+		() =>
+			validatePreviewCapacity(capacity, {
+				approvedRelayOrigin: "http://relay.example.test",
+			}),
+		/PREVIEW_SLOT_CAPACITY_INVALID/,
+	);
+});
+
+test("p2 Helm material projection binds identity Secrets and Connection callback to its own origin", async (t) => {
+	const work = mkdtempSync(join(tmpdir(), "preview-material-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	const host = "p2.example.test";
+	const origin = "https://" + host;
+	const namespace = "agent-infra-preview-p2";
+	const chart = fileURLToPath(new URL("../deploy/ack/chart/", import.meta.url));
+	const write = (path, value) => {
+		const file = join(work, path);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(
+			file,
+			typeof value === "string" ? value : JSON.stringify(value),
+			{ mode: 0o600 },
+		);
+	};
+	write("environments/p2/lane.json", {
+		environment: "p2",
+		namespace,
+		release: "agent-infra",
+		cluster: { kubeSystemUid: "fixture-cluster" },
+		productionHosts: ["prod.example.test"],
+	});
+	write("environments/p2/certificate.json", {
+		publicOrigin: origin,
+		ingress: { host, tlsSecret: "test-tls" },
+	});
+	const name = "fixture-secret";
+	const field = (key) => ({ name, key });
+	const tls = { name, certKey: "tls.crt", keyKey: "tls.key" };
+	const keys = [
+		"password",
+		"01-roles.sql",
+		"url",
+		"token",
+		"public.pem",
+		"runtime-grant.pem",
+		"service-token",
+		"keyring.pem",
+		"read-token",
+		"ca.crt",
+		"tls.crt",
+		"tls.key",
+		"corp-secret",
+		"access",
+		"secret",
+		"oidc",
+		"callback",
+	];
+	write(".secrets/p2/secrets.json", {
+		items: {
+			[name]: {
+				keys: Object.fromEntries(keys.map((key) => [key, "material/fixture"])),
+			},
+		},
+	});
+	write(".secrets/p2/material/fixture", "fixture-not-a-secret");
+	write("values-generic-chart-p2.yaml", {});
+	const file = "values-p2.yaml";
+	const values = {
+		chartSecrets: { enabled: true },
+		configuration: { enabled: true },
+		wecom: { enabled: true },
+		directory: { sourceModule: "" },
+		files: { enabled: false },
+		ingress: { enabled: true, className: "new-magic-nginx" },
+		platformWeb: { loginMode: "oidc" },
+		platformApi: {
+			oidcClientSecretRef: field("oidc"),
+			connectionCallbackAuthSecretRef: field("callback"),
+			connectionSystemAccess: {
+				enabled: false,
+				oauthCallbackUrl: origin + "/api/connection-installations/callback",
+			},
+		},
+		connectionManualInstallation: {
+			enabled: false,
+			hostCaSecretRef: field("ca.crt"),
+			workerCaSecretRef: field("ca.crt"),
+			readbackTlsSecretRef: tls,
+			hostTlsSecretRef: tls,
+			keyringSecretRef: field("keyring.pem"),
+		},
+		postgres: { adminSecret: name, initializationSecret: name },
+		skillHub: {
+			objectStorage: {
+				secretName: name,
+				accessKeyKey: "access",
+				secretKeyKey: "secret",
+			},
+		},
+		secrets: Object.fromEntries(
+			[
+				"database",
+				"directoryDatabase",
+				"directoryMigrationDatabase",
+				"apiProxyToken",
+				"encryptionPublicKey",
+				"workerRuntimeAuth",
+				"workerKeyring",
+				"workerDirectoryRead",
+				"workerCa",
+				"directoryCa",
+				"directoryRuntime",
+			].map((key) => [key, name]),
+		),
+	};
+	const slot = { id: "p2", laneRoot: work, kubeconfig: join(work, "unused") };
+	const render = () =>
+		verifyPreviewMaterialProjection(slot, chart, work, (args) =>
+			execFileSync("helm", args, {
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "pipe"],
+			}),
+		);
+	write(file, values);
+	await assert.doesNotReject(render);
+	values.platformApi.connectionSystemAccess.oauthCallbackUrl =
+		"https://p1.example.test/api/connection-installations/callback";
+	write(file, values);
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+});

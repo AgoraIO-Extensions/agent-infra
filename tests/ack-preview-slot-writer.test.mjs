@@ -27,7 +27,7 @@ const next = {
 	runId: "43",
 	attempt: "2",
 };
-function fixture(t, history, values) {
+function fixture(t, history, values, manifests = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "preview-slot-writer-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const releaseFile = join(dir, "release.json");
@@ -89,6 +89,14 @@ function fixture(t, history, values) {
 		path: workflow,
 		event: "workflow_dispatch",
 		head_branch: "main",
+		display_title: "deploy-preview | p1 | deploy",
+	};
+	const successfulAttempt = {
+		...priorAttempt,
+		id: Number(old.runId),
+		run_attempt: Number(old.attempt),
+		status: "completed",
+		conclusion: "success",
 	};
 	const backupName = "p1-certificate-backup";
 	const control = "agent-infra-preview-control";
@@ -114,22 +122,20 @@ function fixture(t, history, values) {
 	const execute = (tool, args) => {
 		actions.push([tool, ...args]);
 		if (tool === "gh") {
-			assert.deepEqual(args, [
-				"api",
-				"--hostname",
-				"github.com",
-				"repos/" +
-					repository +
-					"/actions/runs/" +
-					next.runId +
-					"/attempts/" +
-					next.attempt,
-			]);
-			return JSON.stringify(priorAttempt);
+			for (const attempt of [priorAttempt, successfulAttempt]) {
+				const path = `repos/${repository}/actions/runs/${attempt.id}/attempts/${attempt.run_attempt}`;
+				if (args.at(-1) === path) return JSON.stringify(attempt);
+			}
+			throw new Error("Unexpected GitHub attempt");
 		}
 		assert.deepEqual(args.slice(0, 2), ["--kubeconfig", "configured"]);
 		if (tool === "helm" && args.includes("history"))
 			return JSON.stringify(history);
+		if (tool === "helm" && args.includes("manifest")) {
+			return (
+				manifests[args[args.indexOf("--revision") + 1]] ?? "confirmed manifest"
+			);
+		}
 		if (tool === "helm" && args.includes("values")) {
 			const revision = args[args.indexOf("--revision") + 1];
 			if (!values[revision]) throw new Error("private raw error or secret");
@@ -205,7 +211,11 @@ function fixture(t, history, values) {
 		eventFile,
 		actions,
 		priorAttempt,
+		successfulAttempt,
 		env,
+		set marker(value) {
+			marker = value;
+		},
 		get marker() {
 			return marker;
 		},
@@ -218,8 +228,16 @@ function fixture(t, history, values) {
 		get patchPath() {
 			return patchPath;
 		},
-		run: (phase, version) =>
-			updateSlot(phase, ns, "agent-infra", env, execute, version),
+		run: (phase, version, verifiedRevision) =>
+			updateSlot(
+				phase,
+				ns,
+				"agent-infra",
+				env,
+				execute,
+				version,
+				verifiedRevision,
+			),
 	};
 }
 test("p1 Helm provenance binds the trusted dispatch branch, source SHA, run ID and attempt", (t) => {
@@ -236,6 +254,40 @@ test("p1 Helm provenance binds the trusted dispatch branch, source SHA, run ID a
 	}
 	assert.deepEqual(f.actions, []);
 });
+test("p5 provenance rejects p2 releases and mismatched namespaces before any API request", (t) => {
+	const f = fixture(t, [], {});
+	const namespace = "agent-infra-preview-p5";
+	writeFileSync(
+		f.eventFile,
+		JSON.stringify({
+			inputs: {
+				slot: "p5",
+				branch: next.branch,
+				source_sha: next.sourceSha,
+			},
+		}),
+	);
+	const run = (candidate = namespace) =>
+		updateSlot("values", candidate, "agent-infra", f.env, () =>
+			assert.fail("provenance must not make Kubernetes requests"),
+		);
+	const source = { repository, branch: next.branch, sha: next.sourceSha };
+	writeFileSync(
+		f.releaseFile,
+		JSON.stringify({ source: { ...source, previewSlot: "p5" } }),
+	);
+	assert.deepEqual(run(), { previewSlot: { ...next, slot: "p5" } });
+	for (const other of ["p2", "p1", undefined]) {
+		writeFileSync(
+			f.releaseFile,
+			JSON.stringify({ source: { ...source, previewSlot: other } }),
+		);
+		assert.throws(run, /PREVIEW_SOURCE_INVALID/u);
+	}
+	assert.throws(() => run("agent-infra-preview-p2"), /PREVIEW_TARGET_INVALID/u);
+	assert.throws(() => run("agent-infra"), /PREVIEW_TARGET_INVALID/u);
+});
+
 test("recovery cannot publish revision 6 or steal the live lock while a writer upgrades to 7", (t) => {
 	const history = [{ revision: 6, status: "deployed" }];
 	const f = fixture(t, history, {
@@ -256,28 +308,56 @@ test("recovery cannot publish revision 6 or steal the live lock while a writer u
 	history[0].status = "superseded";
 	history.push({ revision: 7, status: "deployed" });
 	f.env.GITHUB_RUN_ID = next.runId;
-	f.run("reconcile", version);
+	assert.throws(() => f.run("reconcile", version, 6), /PREVIEW_/);
+	f.run("reconcile", version, 7);
 	assert.deepEqual(f.marker, { state: "deployed", ...next, revision: "7" });
 });
-test("after a confirmed completed writer, explicit recovery publishes the actual deployed rollback revision", (t) => {
-	const f = fixture(
-		t,
-		[
-			{ revision: 7, status: "superseded" },
+test("after a completed writer, explicit recovery publishes only the previous verified content", (t) => {
+	for (const scenario of [
+		"restored",
+		"different values",
+		"different manifest",
+		"failed origin",
+		"no verified marker",
+		"unverified new provenance",
+	]) {
+		const history = [{ revision: 7, status: "deployed" }];
+		const previous = {
+			previewSlot: old,
+			configuration: "prior working configuration",
+		};
+		const actual = { ...previous };
+		if (scenario === "different values")
+			actual.configuration = "unverified configuration";
+		if (scenario === "unverified new provenance") actual.previewSlot = next;
+		const f = fixture(
+			t,
+			history,
+			{ 7: previous, 9: actual },
+			scenario === "different manifest" ? { 9: "unverified manifest" } : {},
+		);
+		if (scenario !== "no verified marker")
+			f.marker = { state: "deployed", ...old, revision: "7" };
+		if (scenario === "failed origin")
+			f.successfulAttempt.conclusion = "failure";
+		f.run("changing");
+		history[0].status = "superseded";
+		history.push(
 			{ revision: 8, status: "failed" },
 			{ revision: 9, status: "deployed" },
-		],
-		{ 9: { previewSlot: old } },
-	);
-	f.run("changing");
-	f.env.GITHUB_RUN_ID = "44";
-	f.priorAttempt.status = "completed";
-	f.priorAttempt.run_attempt++;
-	assert.throws(() => f.run("reconcile"), /PREVIEW_/);
-	f.priorAttempt.run_attempt--;
-	f.run("reconcile");
-	assert.deepEqual(f.marker, { state: "deployed", ...old, revision: "9" });
+		);
+		f.env.GITHUB_RUN_ID = "44";
+		f.priorAttempt.status = "completed";
+		f.priorAttempt.run_attempt++;
+		assert.throws(() => f.run("reconcile"), /PREVIEW_/);
+		f.priorAttempt.run_attempt--;
+		f.run("reconcile");
+		if (scenario === "restored")
+			assert.deepEqual(f.marker, { state: "deployed", ...old, revision: "9" });
+		else assert.equal(f.marker.state, "changing", scenario);
+	}
 });
+
 test("GitHub main-qualified attempt paths permit recovery while other paths and refs fail closed", (t) => {
 	for (const ref of [
 		"",
@@ -290,6 +370,7 @@ test("GitHub main-qualified attempt paths permit recovery while other paths and 
 		const f = fixture(t, [{ revision: 6, status: "deployed" }], {
 			6: { previewSlot: old },
 		});
+		f.marker = { state: "deployed", ...old, revision: "6" };
 		f.run("changing");
 		f.env.GITHUB_RUN_ID = "44";
 		f.priorAttempt.status = "completed";
@@ -383,28 +464,28 @@ test("only a never-deployed slot permits destroy without retained Helm history",
 	untouched.run("destroying");
 	assert.equal(untouched.marker.freshDestroy, "true");
 	const deployed = fixture(t, [{ revision: 6, status: "deployed" }], {
-		6: { previewSlot: old },
+		6: { previewSlot: next },
 	});
-	deployed.run("reconcile", deployed.run("changing"));
+	deployed.run("reconcile", deployed.run("changing"), 6);
 	deployed.run("destroying");
 	assert.equal(deployed.marker.freshDestroy, "false");
 });
 
-test("first Helm intent durably records planned resources before any release is observed; recovery publishes the newer deployed revision", (t) => {
+test("first Helm intent durably records planned resources before the verified release is published", (t) => {
 	const f = fixture(
 		t,
 		[
 			{ revision: 4, status: "pending-upgrade" },
 			{ revision: 5, status: "deployed" },
 		],
-		{ 5: { previewSlot: old } },
+		{ 5: { previewSlot: next } },
 	);
 	const version = f.run("changing");
 	assert.equal(f.marker.freshDestroy, "true");
 	const nextVersion = f.run("helm-start", version);
 	assert.equal(f.marker.freshDestroy, "true");
 	assert.match(f.marker.plannedObjects, /p1-cache-first/);
-	f.run("reconcile", nextVersion);
+	f.run("reconcile", nextVersion, 5);
 	assert.equal(f.marker.revision, "5");
 	f.terminating = true;
 	assert.throws(() => f.run("changing"), /PREVIEW_/);

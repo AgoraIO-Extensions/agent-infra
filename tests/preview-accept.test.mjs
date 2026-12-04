@@ -20,11 +20,12 @@ const state = {
 const uid = "aaaaaaaa-1111-2222-3333-444444444444";
 const templates = ["codex", "claude", "opencode", "pi"];
 
-function fixture(t, store = new Map()) {
+function fixture(t, store = new Map(), selected = "p1") {
+	const namespace = "agent-infra-preview-" + selected;
 	const work = mkdtempSync(join(tmpdir(), "accept-p1-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
 	const env = { GITHUB_RUN_ID: "91", GITHUB_RUN_ATTEMPT: "1" };
-	const dir = join(work, ".secrets/p1/material");
+	const dir = join(work, ".secrets", selected, "material");
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(
 		join(dir, "task-acceptance.json"),
@@ -35,14 +36,14 @@ function fixture(t, store = new Map()) {
 		work,
 		env,
 		releaseFile: join(work, "release.json"),
-		slot: { laneRoot: work, kubeconfig: "config" },
+		slot: { laneRoot: work, kubeconfig: "config", id: selected },
 		kube(args, body) {
 			if (args[0] === "get" && args[1] === "namespace") return uid;
 			if (args[0] === "get" && args[1] === "secret")
 				return store.has(args[2]) ? JSON.stringify(store.get(args[2])) : "";
 			const obj = JSON.parse(body);
 			const name = obj.metadata.name;
-			assert.equal(obj.metadata.namespace, "agent-infra-preview-p1");
+			assert.equal(obj.metadata.namespace, namespace);
 			if (args[0] === "create") {
 				assert(!store.has(name));
 				const saved = {
@@ -71,10 +72,15 @@ function fixture(t, store = new Map()) {
 				readFileSync(env.AGENT_INFRA_TASK_ACCEPTANCE_FILE),
 			);
 			calls.push(request);
-			const evidence = join(work, "state/acceptance/p1-task-original");
+			const evidence = join(
+				work,
+				"state/acceptance",
+				selected + "-task-original",
+			);
 			mkdirSync(evidence, { recursive: true });
 			const receipt = {
 				kind: "agent-infra-hosted-task-accept",
+				...(selected === "p1" ? {} : { slot: selected, namespace }),
 				run: env.GITHUB_RUN_ID,
 				attempt: env.GITHUB_RUN_ATTEMPT,
 				revision: state.revision,
@@ -132,6 +138,25 @@ test("p1 accept seals the original run and a retry reads the same Tasks", (t) =>
 	assert.equal(acceptPreview(retry.ctx, retry.io).outcome.passed, true);
 	assert.deepEqual(retry.calls[0].recheck, { run: "91", attempt: "1" });
 	assert.equal(fresh.store.size, 2);
+});
+
+test("a p2 acceptance claim binds the original Task to p2 and refuses a p3 claim", (t) => {
+	const f = fixture(t, new Map(), "p2");
+	assert.equal(acceptPreview(f.ctx, f.io).outcome.passed, true);
+	const claim = f.store.get("preview-accept-91-started");
+	assert.equal(
+		claim.metadata.ownerReferences[0].name,
+		"agent-infra-preview-p2",
+	);
+	assert.equal(claim.metadata.ownerReferences[0].uid, uid);
+	claim.metadata.ownerReferences[0].name = "agent-infra-preview-p3";
+	const retry = fixture(t, f.store, "p2");
+	retry.ctx.env.GITHUB_RUN_ATTEMPT = "2";
+	assert.throws(
+		() => acceptPreview(retry.ctx, retry.io),
+		/PREVIEW_ACCEPT_CLAIM_INVALID/,
+	);
+	assert.equal(retry.calls.length, 0);
 });
 
 test("a changed p1 revision prevents Task submission; an unsuccessful private command cannot pass", (t) => {

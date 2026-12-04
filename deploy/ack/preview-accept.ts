@@ -5,13 +5,13 @@ import { acceptOutcome } from "./production-deploy.ts";
 import {
 	deployedPreviewRevision,
 	restorePreviewMaterial,
+	type PreviewInstallationSlot,
 } from "./preview-installation.ts";
 import { installedPreviewRelease } from "./preview-release.ts";
+import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { main as previewStatus, previewRun } from "./preview-status.ts";
-
-const namespace = "agent-infra-preview-p1";
 type Context = {
-	slot: { laneRoot: string; kubeconfig: string };
+	slot: PreviewInstallationSlot;
 	work: string;
 	env: NodeJS.ProcessEnv;
 	releaseFile: string;
@@ -21,10 +21,12 @@ type Context = {
 export type PreviewAcceptance = ReturnType<typeof acceptOutcome>;
 
 function deployed(context: Context) {
-	const state = previewStatus("status", context.env);
+	const selected = previewSlot(context.slot.id);
+	const state = previewStatus("status", { ...context.env, PREVIEW_SLOT: selected });
 	assert(
 		"state" in state &&
 			state.state === "deployed" &&
+			state.slot === selected &&
 			state.revision &&
 			state.sourceSha &&
 			state.branchSha256 &&
@@ -43,11 +45,11 @@ function deployed(context: Context) {
 	};
 }
 
-function receiptFrom(work: string) {
+function receiptFrom(work: string, selected: PreviewSlot) {
 	const dir = join(work, "state", "acceptance");
 	const entries = existsSync(dir)
 		? readdirSync(dir, { withFileTypes: true }).filter(
-				(e) => e.isDirectory() && e.name.startsWith("p1-task-"),
+				(e) => e.isDirectory() && e.name.startsWith(selected + "-task-"),
 			)
 		: [];
 	assert(entries.length === 1, "PREVIEW_ACCEPT_RECEIPT_UNAVAILABLE");
@@ -58,6 +60,8 @@ const services = { deployed, restorePreviewMaterial, installedPreviewRelease };
 
 export function acceptPreview(context: Context, io = services) {
 	const { slot, work, env, releaseFile, kube, command } = context;
+	const selected = previewSlot(slot.id);
+	const namespace = previewNamespace(selected);
 	const state = io.deployed(context);
 	const installed = io.restorePreviewMaterial(slot).identity;
 	assert(installed, "PREVIEW_ACCEPT_INSTALLATION_MISSING");
@@ -75,7 +79,7 @@ export function acceptPreview(context: Context, io = services) {
 	io.installedPreviewRelease(releaseFile, state, env);
 	const inputs = JSON.parse(
 		readFileSync(
-			join(slot.laneRoot, ".secrets/p1/material/task-acceptance.json"),
+			join(slot.laneRoot, ".secrets", selected, "material", "task-acceptance.json"),
 			"utf8",
 		),
 	);
@@ -192,8 +196,12 @@ export function acceptPreview(context: Context, io = services) {
 	} catch {
 		// The private harness also writes a bounded receipt for business failures.
 	}
-	const raw = receiptFrom(work);
+	const raw = receiptFrom(work, selected);
 	const receipt = JSON.parse(raw);
+	assert(selected === "p1" && receipt.slot === undefined ||
+		(receipt.slot === selected && receipt.namespace === namespace &&
+			typeof receipt.primarySubjectVerified === "boolean" && receipt.subjectCount === (receipt.primarySubjectVerified ? 1 : 0)),
+		"PREVIEW_ACCEPT_RECEIPT_INVALID");
 	const outcome = acceptOutcome(receipt, expected);
 	assert.deepEqual(
 		io.deployed(context),
@@ -225,6 +233,7 @@ export function acceptPreview(context: Context, io = services) {
 		assert(
 			evidenceUid &&
 				object.metadata?.uid === evidenceUid &&
+				object.metadata.name === name && object.metadata.namespace === namespace &&
 				object.metadata.resourceVersion &&
 				!object.metadata.deletionTimestamp,
 			"PREVIEW_ACCEPT_INSTALLATION_CHANGED",
