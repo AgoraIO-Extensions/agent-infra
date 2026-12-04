@@ -17,7 +17,7 @@ it("the assembly configuration leaves the original C1 assignment stopped with no
 			values('conversation-c1','agent-c1','owner-c1','user','web','ready',3,'authority-c1',0,now(),now())`;
 		await sql`insert into platform.session_sandbox_allocations
 			(sandbox_id,conversation_id,agent_id,actor_id,principal_type,channel_id,session_generation,resource_name,workspace_scope,status,desired_state,resource_fence,resource_policy,resource_observation,created_at,updated_at)
-			values(${sandboxId},'conversation-c1','agent-c1','owner-c1','user','web',3,'sandbox-c1',${sandboxId},'stopped','stopped',7,
+			values(${sandboxId},'conversation-c1','agent-c1','owner-c1','user','web',3,${`sandbox-${sandboxId}`},${sandboxId},'stopped','stopped',7,
 				'{}'::jsonb,${sql.json({
 					status: "stopped",
 					resources: [
