@@ -464,11 +464,12 @@ function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 	};
 }
 
-const platformSessionNamespace = "agent-infra-preview-p1";
+const platformPreviewSlot = (namespace) => /^agent-infra-preview-(p[1-5])$/u.exec(namespace)?.[1];
 
 export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kubectl) {
 	const production = namespace === "agent-infra";
-	if (!production && namespace !== platformSessionNamespace) return undefined;
+	const preview = platformPreviewSlot(namespace);
+	if (!production && !preview) return undefined;
 	const name = namespace + "-session-eci";
 	const documents = renderedDocuments(renderedManifest);
 	if (documents.some((doc) =>
@@ -495,7 +496,7 @@ export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kube
 			? manager === "Helm" && release === "agent-infra" &&
 				metadata?.annotations?.["meta.helm.sh/release-namespace"] === "agent-infra"
 			: manager === "agent-infra-preview-installer" && release === undefined &&
-				metadata?.annotations?.["agent-infra.agora.io/p1-platform"] === "p1";
+				metadata?.annotations?.[`agent-infra.agora.io/${preview}-platform`] === preview;
 		if (object?.kind !== kind || object.apiVersion !== "admissionregistration.k8s.io/v1" ||
 			metadata?.name !== expectedName || metadata.namespace || metadata.deletionTimestamp || !owned)
 			fail("SESSION_PLACEMENT_UNPROVEN");
@@ -545,7 +546,7 @@ export function renderedWorkloadPlacementV1(renderedManifest, namespace, platfor
 	if (!target.placement) fail("WORKER_PLACEMENT_MISSING");
 	let admissionDocuments = target.documents;
 	if (platformSessionAdmission) {
-		if (![platformSessionNamespace, "agent-infra"].includes(namespace) || target.requiredComputes.includes("acs") ||
+		if ((!platformPreviewSlot(namespace) && namespace !== "agent-infra") || target.requiredComputes.includes("acs") ||
 			target.computes.session !== "eci") fail("SESSION_PLACEMENT_UNPROVEN");
 		admissionDocuments = [...admissionDocuments, ...platformSessionAdmission];
 	}

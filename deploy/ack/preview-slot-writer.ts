@@ -123,7 +123,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 			// A crash can leave the marker changing while Helm still reports the previous successful revision.
 			// Only a terminal GitHub attempt establishes that its writer has stopped.
 			const previous = previewRun(field("runId"), field("attempt"));
-			if (!completedAttempt(previous.runId, previous.attempt, run)) throw new Error();
+			if (!completedAttempt(previous.runId, previous.attempt, run, selected)) throw new Error();
 		} else if (state !== "initializing" && state !== "deployed") {
 			throw new Error();
 		}

@@ -98,5 +98,18 @@ export function reviewPreviewAccess(config: string, env: NodeJS.ProcessEnv, id: 
 		return { scope, verb: attributes.verb, resource, name: attributes.name, expected, outcome };
 	});
 	if (readSlotUid() !== uid) throw new Error("PREVIEW_ACCESS_SLOT_CHANGED");
-	return { slot: id, identity: "preview", slotState: uid ? "present" : "empty", executorSha, runId, attempt, passed: decisions.every(check => check.expected === check.outcome), checks: decisions };
+	const controlGrants = decisions.filter(check => check.scope === "slot-backup" ||
+		(check.scope === "slot-input" && check.verb === "get"));
+	const configured = controlGrants.every(check => check.outcome === "allowed");
+	if (id !== "p1" && configured) {
+		for (const check of controlGrants) check.expected = "allowed";
+		if (uid) {
+			for (const check of decisions) {
+				if (check.scope === "slot" && ["deployments", "statefulsets"].includes(check.resource)) check.expected = "allowed";
+			}
+		}
+	}
+	const passed = decisions.every(check => check.expected === check.outcome);
+	return { slot: id, identity: "preview", slotState: uid ? "present" : "empty", executorSha, runId, attempt, passed,
+		writeAccess: configured && passed, checks: decisions };
 }

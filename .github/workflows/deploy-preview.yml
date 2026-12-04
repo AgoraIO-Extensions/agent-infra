@@ -19,7 +19,7 @@ on:
         default: status
         required: true
       browser_declaration:
-        description: Optional browser capability JSON for the p1 Pi, Claude and OpenCode runtime images
+        description: Optional browser capability JSON for the selected slot's Pi, Claude and OpenCode runtime images
         type: string
       branch:
         description: Repository branch for deploy
@@ -28,25 +28,26 @@ on:
         description: Exact commit for deploy
         type: string
       replace:
-        description: Clear p1 data before deploying a different branch
+        description: Clear the selected slot's data before deploying a different branch
         type: boolean
         default: false
       confirm_slot:
-        description: Type p1 to destroy this slot
+        description: Type the selected slot to confirm destruction
         type: string
 permissions: {}
 concurrency:
   group: ${{ github.ref == 'refs/heads/main' && inputs.command != 'status' && format('deploy-preview-{0}', inputs.slot || 'p1') || format('status-preview-{0}', github.run_id) }}
+  queue: max
   cancel-in-progress: false
 jobs:
-  unavailable:
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') != 'p1' && inputs.command != 'status'
+  invalid_slot:
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && !contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1')
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
-      - name: Reject writes to a slot pending activation
+      - name: Reject invalid preview slot
         run: |
-          echo 'Preview slot is not enabled for deployment, acceptance or destruction.' >&2
+          echo 'PREVIEW_SLOT_INVALID' >&2
           exit 1
   status:
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.command == 'status'
@@ -93,7 +94,7 @@ jobs:
           PREVIEW_QUERY: ${{ inputs.check_access && 'access' || 'status' }}
         run: exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"
   prepare:
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') == 'p1' && inputs.command == 'deploy'
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') && inputs.command == 'deploy'
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     permissions:
@@ -149,7 +150,7 @@ jobs:
   write:
     needs: [prepare, candidate]
     if: >-
-      !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') == 'p1' &&
+      !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') &&
       ((inputs.command == 'deploy' && needs.prepare.result == 'success' && needs.candidate.result == 'success') ||
       ((inputs.command == 'destroy' || inputs.command == 'accept') && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped'))
     uses: ./.github/workflows/preview-writer.yml

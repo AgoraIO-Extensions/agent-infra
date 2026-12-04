@@ -89,6 +89,7 @@ function fixture(t, history, values) {
 		path: workflow,
 		event: "workflow_dispatch",
 		head_branch: "main",
+		display_title: "deploy-preview | p1 | deploy",
 	};
 	const backupName = "p1-certificate-backup";
 	const control = "agent-infra-preview-control";

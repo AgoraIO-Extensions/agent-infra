@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -20,8 +20,8 @@ function check(value: unknown): asserts value {
 function slotPaths(slot: PreviewSlot) {
 	const secrets = `.secrets/${slot}/`;
 	const environment = `environments/${slot}/`;
-	const fixed = ["deploy.sh", "values.schema.json", `values-${slot}.yaml`, `values-generic-chart-${slot}.yaml`];
-	const directories = ["scripts/", "files/", environment, secrets];
+	const fixed = [`values-${slot}.yaml`, `values-generic-chart-${slot}.yaml`];
+	const directories = [environment, secrets];
 	const required = [...fixed, environment + "lane.json", secrets + "secrets.json"];
 	function allowed(path: string) {
 		const parts = path.split("/");
@@ -49,7 +49,7 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 		check(match && paths.allowed(match[3]!));
 		blobs.set(match[3]!, { mode: match[1]!, object: match[2]! });
 	}
-	check(paths.required.every(path => blobs.has(path)));
+	if (!paths.required.every(path => blobs.has(path))) throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
 	let size = 0;
 	const files: Record<string,string> = Object.create(null);
 	for (const [path, blob] of blobs) {
@@ -243,7 +243,6 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 		mkdirSync(dirname(file), {recursive:true,mode:0o700});
 		writeFileSync(file, decode(content), {flag:"wx",mode:0o600});
 	}
-	chmodSync(join(root,"deploy.sh"),0o700);
 	return root;
 }
 
@@ -254,7 +253,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		writeFileSync(process.env.GITHUB_OUTPUT, "private_sha=" + commit + "\n" +
 			(registryBinding ? "registry_binding=" + JSON.stringify(registryBinding) + "\n" : ""), { flag:"a" });
 	} catch (error) {
-		console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED"].includes(error.message)
+		console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY"].includes(error.message)
 			? error.message : "PREVIEW_INPUT_PUBLICATION_FAILED");
 		process.exitCode = 1;
 	}

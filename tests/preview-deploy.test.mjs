@@ -62,16 +62,16 @@ test("only the protected workflow and exact slot confirmation can select destroy
 		event,
 		JSON.stringify({ inputs: { command: "destroy", confirm_slot: "p1" } }),
 	);
-	assert.deepEqual(previewCommand(env), { command: "destroy" });
+	assert.deepEqual(previewCommand(env), { slot: "p1", command: "destroy" });
 	assert.throws(
 		() => previewCommand({ ...env, GITHUB_REF_PROTECTED: "false" }),
 		/PREVIEW_EXECUTOR_UNTRUSTED/u,
 	);
 });
 
-test("a slot without a compatible write executor fails before a p1 command can run", (t) => {
+test("all five slots select the same public command and reject foreign or unconfirmed inputs", (t) => {
 	const { env, event } = fixture(t);
-	for (const slot of ["p2", "p3", "p4", "p5", "prod"]) {
+	for (const slot of ["p1", "p2", "p3", "p4", "p5", "prod"]) {
 		for (const command of ["deploy", "accept", "destroy"]) {
 			writeFileSync(
 				event,
@@ -81,16 +81,28 @@ test("a slot without a compatible write executor fails before a p1 command can r
 						command,
 						branch: "main",
 						source_sha: env.GITHUB_SHA,
-						confirm_slot: "p1",
+						confirm_slot: slot,
 					},
 				}),
 			);
-			assert.throws(
-				() => previewCommand(env),
-				slot === "prod"
-					? /PREVIEW_SLOT_INVALID/u
-					: /PREVIEW_SLOT_CONFIGURATION_NOT_READY/u,
-			);
+			if (slot === "prod")
+				assert.throws(() => previewCommand(env), /PREVIEW_SLOT_INVALID/u);
+			else {
+				assert.deepEqual(previewCommand(env), {
+					slot,
+					command,
+					...(command === "deploy" && {
+						branch: "main",
+						sourceSha: env.GITHUB_SHA,
+						replace: false,
+					}),
+				});
+				assert.throws(
+					() =>
+						previewCommand({ ...env, GITHUB_REPOSITORY: "fork/agent-infra" }),
+					/PREVIEW_EXECUTOR_UNTRUSTED/u,
+				);
+			}
 		}
 	}
 });
@@ -107,6 +119,7 @@ test("the private release reconstructs the event branch after checking the appro
 		}),
 	);
 	assert.deepEqual(previewCommand(env), {
+		slot: "p1",
 		command: "deploy",
 		replace: false,
 		branch,
@@ -244,7 +257,7 @@ test("all command output is retained in immutable slot-only log chunks", (t) => 
 test("standalone accept selects the deployed p1 without a new branch or build", (t) => {
 	const { env, event } = fixture(t);
 	writeFileSync(event, JSON.stringify({ inputs: { command: "accept" } }));
-	assert.deepEqual(previewCommand(env), { command: "accept" });
+	assert.deepEqual(previewCommand(env), { slot: "p1", command: "accept" });
 });
 
 test("deploy binds the required evidence and optional private config", (t) => {

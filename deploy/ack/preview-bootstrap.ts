@@ -39,6 +39,16 @@ function readAccessFile(path: string, namespace: string, selected: string, mode:
 	return text;
 }
 
+export function validatePreviewRoleBindings(slot: PreviewInstallationSlot, kube: Client) {
+	const selected = previewSlot(slot.id);
+	const { namespace } = loadPreviewLane(slot);
+	const root = join(slot.laneRoot, "environments", selected);
+	return {
+		deployAccess: readAccessFile(join(root, "deploy-access.yaml"), namespace, selected, "deploy", kube),
+		statusAccess: readAccessFile(join(root, "status-access.yaml"), namespace, selected, "status", kube),
+	};
+}
+
 function verifyClusterObjects(namespace: string, release: string, kube: Client) {
 	const maintenance = "maintenance-" + createHash("sha256").update(namespace + "/" + release).digest("hex").slice(0, 24);
 	for (const kind of ["mutatingadmissionpolicy", "mutatingadmissionpolicybinding", "validatingadmissionpolicy", "validatingadmissionpolicybinding"]) {
@@ -78,8 +88,7 @@ export function bootstrapPreviewInstallation(slot: PreviewInstallationSlot, work
 	const installed: Installation = JSON.parse(readFileSync(installFile, "utf8"));
 	assert(installed.schemaVersion === 1 && installed.namespace === namespace && installed.environment === selected &&
 		uuid.test(installed.installationId) && (installed.namespaceUid === undefined || uuid.test(installed.namespaceUid)), invalid);
-	const deployAccess = readAccessFile(join(lane, "deploy-access.yaml"), namespace, selected, "deploy", kube);
-	const statusAccess = readAccessFile(join(lane, "status-access.yaml"), namespace, selected, "status", kube);
+	const { deployAccess, statusAccess } = validatePreviewRoleBindings(slot, kube);
 	runPreviewCertificate(["check", selected, namespace, certificate], env);
 	assert(env.AGENT_INFRA_CHART_DIR, invalid);
 	verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, env.AGENT_INFRA_CHART_DIR, work, env, kube);

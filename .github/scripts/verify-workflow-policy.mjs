@@ -59,12 +59,12 @@ const MIRROR_COPY_STEP = {
 };
 
 const PREVIEW_ENSURE_STEP = {
-  name: "Ensure admitted p1 images", id: "ensure",
+  name: "Ensure admitted preview images", id: "ensure",
   env: {...MIRROR_COPY_STEP.env, PREVIEW_RELEASE: "${{ inputs.release }}", PREVIEW_REGISTRY_BINDING: "${{ needs.publish_inputs.outputs.registry_binding }}", PREVIEW_SHA: "${{ github.event.inputs.source_sha }}", PREVIEW_SLOT: "${{ github.event.inputs.slot || 'p1' }}"},
   run: 'set -euo pipefail\nnode deploy/release/image-mirror.ts ensure-preview "$RUNNER_TEMP/mirror-receipt.json"\necho "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"\n',
 };
 const PREVIEW_CLEANUP_STEP = {
-  name: "Clean destroyed p1 image repositories",
+  name: "Clean destroyed preview image repositories",
   env: {
     DESTROY_ATTEMPT: "${{ needs.apply.outputs.attempt }}", MIRROR_REPOSITORY_PREFIX: MIRROR_COPY_STEP.env.MIRROR_REPOSITORY_PREFIX,
     PREVIEW_CLEANUP_IMAGES: "${{ needs.apply.outputs.cleanup_images }}", PREVIEW_SLOT: "${{ github.event.inputs.slot || 'p1' }}",
@@ -204,9 +204,9 @@ const DEPLOY_STEPS = {
 
 function validatePreviewDeployment(errors, preview, writer) {
   const guarded = DEPLOY_ADMISSION + " && github.ref_protected";
-  const preparedCommand = (requireConfirmation) => "((inputs.command == 'deploy' && needs.prepare.result == 'success' && needs.candidate.result == 'success') || " +
-    (requireConfirmation ? "(((inputs.command == 'destroy' && inputs.confirm_slot == 'p1') || inputs.command == 'accept')" : "((inputs.command == 'destroy' || inputs.command == 'accept')") + " && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped'))";
-  const enabled = "(inputs.slot || 'p1') == 'p1'";
+  const preparedCommand = "((inputs.command == 'deploy' && needs.prepare.result == 'success' && needs.candidate.result == 'success') || " +
+    "((inputs.command == 'destroy' || inputs.command == 'accept') && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped'))";
+  const enabled = "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), inputs.slot || 'p1')";
   const canWrite = "!cancelled() && " + guarded + " && " + enabled + " && ";
   const oidcEnv = {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE};
   const oidcOnly = {"id-token": "write"};
@@ -215,30 +215,30 @@ function validatePreviewDeployment(errors, preview, writer) {
   const inputs = {
     slot: {description: "Preview slot", type: "choice", options: ["p1","p2","p3","p4","p5"], default: "p1"},
     command: {description: "Preview action", type: "choice", options: ["status", "deploy", "accept", "destroy"], default: "status", required: true},
-    browser_declaration: {description: "Optional browser capability JSON for the p1 Pi, Claude and OpenCode runtime images", type: "string"},
+    browser_declaration: {description: "Optional browser capability JSON for the selected slot's Pi, Claude and OpenCode runtime images", type: "string"},
     branch: {description: "Repository branch for deploy", type: "string"},
     source_sha: {description: "Exact commit for deploy", type: "string"},
-    confirm_slot: {description: "Type p1 to destroy this slot", type: "string"},
-    replace: {description: "Clear p1 data before deploying a different branch", type: "boolean", default: false},
+    confirm_slot: {description: "Type the selected slot to confirm destruction", type: "string"},
+    replace: {description: "Clear the selected slot's data before deploying a different branch", type: "boolean", default: false},
     check_access: {description: "Check the preview identity's slot and isolation permissions", type: "boolean", default: false},
   };
   const {jobs, ...schedule} = preview ?? {};
   if (!isDeepStrictEqual(schedule, {name: "Deploy preview", "run-name": "deploy-preview | ${{ inputs.slot || 'p1' }} | ${{ inputs.command }}",
     on: {workflow_dispatch: {inputs}}, permissions: {}, concurrency: {
       group: "${{ github.ref == 'refs/heads/main' && inputs.command != 'status' && format('deploy-preview-{0}', inputs.slot || 'p1') || format('status-preview-{0}', github.run_id) }}",
-      "cancel-in-progress": false,
+      queue: "max", "cancel-in-progress": false,
     }}) ||
-    Object.keys(jobs ?? {}).sort().join() !== "candidate,prepare,status,unavailable,write" ||
+    Object.keys(jobs ?? {}).sort().join() !== "candidate,invalid_slot,prepare,status,write" ||
     !isDeepStrictEqual(jobs?.write, {
-      needs: ["prepare", "candidate"], if: canWrite + preparedCommand(false),
+      needs: ["prepare", "candidate"], if: canWrite + preparedCommand,
       uses: "./.github/workflows/preview-writer.yml", with: {release: "${{ needs.prepare.outputs.release }}"}, secrets: "inherit", permissions: {...DEPLOY_JOB_PERMISSIONS, packages: "read"},
     }) || !isDeepStrictEqual(writer?.on, {workflow_call: {inputs: {release: {type: "string", required: true}}}}) ||
     !isDeepStrictEqual(writer?.permissions, {}) || Object.keys(writer?.jobs ?? {}).sort().join() !== "apply,cleanup_images,ensure_images,publish_inputs")
-    errors.push("Preview status needs an independent read queue and explicit p1 writes must share one queue");
-  if (!isDeepStrictEqual(jobs?.unavailable, {
-    if: guarded + " && (inputs.slot || 'p1') != 'p1' && inputs.command != 'status'", "runs-on": "ubuntu-24.04", permissions: {},
-    steps: [{name: "Reject writes to a slot pending activation", run: "echo 'Preview slot is not enabled for deployment, acceptance or destruction.' >&2\nexit 1\n"}],
-  })) errors.push("Preview writes to an inactive slot must fail without credentials");
+    errors.push("Preview status needs an independent read queue and writes to the same slot must share one queue");
+  if (!isDeepStrictEqual(jobs?.invalid_slot, {
+    if: guarded + " && !" + enabled, "runs-on": "ubuntu-24.04", permissions: {},
+    steps: [{name: "Reject invalid preview slot", run: "echo 'PREVIEW_SLOT_INVALID' >&2\nexit 1\n"}],
+  })) errors.push("Preview rejects an invalid slot before starting a job with deployment credentials");
   if (!isDeepStrictEqual(jobs?.status, {
     if: guarded + " && inputs.command == 'status'", "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 10,
     permissions: oidcOnly, steps: [...kubectlSetup, statusStep],
@@ -261,38 +261,38 @@ function validatePreviewDeployment(errors, preview, writer) {
     ],
   })) errors.push("Preview preparation must resolve the verified release from trusted main on the hosted runner");
   if (!isDeepStrictEqual(writer?.jobs?.publish_inputs, {
-    if: guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && (github.event.inputs.slot || 'p1') == 'p1'", "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
+    if: guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main'" + " && " + "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), github.event.inputs.slot || 'p1')", "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
     permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}", registry_binding: "${{ steps.publish.outputs.registry_binding }}"},
-    steps: [...kubectlSetup, {name: "Publish p1 inputs", id: "publish", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts"}],
+    steps: [...kubectlSetup, {name: "Publish selected preview inputs", id: "publish", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts"}],
   })) errors.push("Preview input publication requires the dedicated publisher identity and a verified deploy or confirmed destroy");
-  const writerGuard = guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && (github.event.inputs.slot || 'p1') == 'p1'";
+  const writerGuard = guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main'" + " && " + "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), github.event.inputs.slot || 'p1')";
   const registryJob = {"runs-on": "agent-infra-mirror", environment: "internal-registry-mirror", concurrency: {group: "registry-preview-p1", queue: "max", "cancel-in-progress": false}};
   if (!isDeepStrictEqual(writer?.jobs?.ensure_images, {
     ...registryJob, needs: "publish_inputs", if: writerGuard + " && github.event.inputs.command == 'deploy'", "timeout-minutes": 90, permissions: {packages: "read"},
     outputs: {attempt: "${{ steps.ensure.outputs.attempt }}"}, steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install mirror tools", run: "bash .github/scripts/install-mirror-tools.sh"}, PREVIEW_ENSURE_STEP],
   }) || !isDeepStrictEqual(writer?.jobs?.cleanup_images, {
-    ...registryJob, needs: "apply", if: writerGuard + " && github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == 'p1' && !cancelled() && needs.apply.result == 'success'",
+    ...registryJob, needs: "apply", if: writerGuard + " && github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1') && !cancelled() && needs.apply.result == 'success'",
     "timeout-minutes": 30, permissions: {}, steps: [TRUSTED_EXECUTOR_BOOTSTRAP, PREVIEW_CLEANUP_STEP],
-  })) errors.push("Preview registry jobs must use the p1 queue, admitted images and the confirmed destroy result");
+  })) errors.push("Preview registry jobs must use the shared preview Registry queue, admitted images and the confirmed destroy result");
   if (!isDeepStrictEqual(writer?.jobs?.apply, {
-    needs: ["publish_inputs", "ensure_images"], if: "!cancelled() && needs.publish_inputs.result == 'success' && ((github.event.inputs.command == 'deploy' && needs.ensure_images.result == 'success') || github.event.inputs.command == 'accept' || (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == 'p1'))",
+    needs: ["publish_inputs", "ensure_images"], if: "!cancelled() && needs.publish_inputs.result == 'success' && ((github.event.inputs.command == 'deploy' && needs.ensure_images.result == 'success') || github.event.inputs.command == 'accept' || (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1')))",
     "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 120, permissions: DEPLOY_JOB_PERMISSIONS,
     outputs: {attempt: "${{ steps.apply.outputs.attempt }}", cleanup_images: "${{ steps.apply.outputs.cleanup_images }}"},
     steps: [...deploySetupSteps, {
-      name: "Record p1 destroy target", if: "github.event.inputs.command == 'destroy' && github.run_attempt == 1",
+      name: "Record preview destroy target", if: "github.event.inputs.command == 'destroy' && github.run_attempt == 1",
       env: {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}"},
       run: "exec node deploy/ack/preview-deploy.ts plan-destroy",
     }, {
-      name: "Upload p1 destroy target", if: "github.event.inputs.command == 'destroy' && github.run_attempt == 1",
+      name: "Upload preview destroy target", if: "github.event.inputs.command == 'destroy' && github.run_attempt == 1",
       uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
       with: {name: "preview-destroy-target", path: "${{ runner.temp }}/preview-destroy-target.json", "if-no-files-found": "error"},
-    }, {name: "Apply p1 command", id: "apply", env: {
+    }, {name: "Apply preview command", id: "apply", env: {
       ENSURED_ATTEMPT: "${{ needs.ensure_images.outputs.attempt }}",
       GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}",
       PREVIEW_RELEASE: "${{ inputs.release }}",
     }, run: [
       "set -euo pipefail", `if [[ "\${{ github.event.inputs.command == 'deploy' }}" == true && "$ENSURED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then`,
-      '  echo "Rerun all jobs to ensure p1 images in this writer attempt." >&2', "  exit 1", "fi", "node deploy/ack/preview-deploy.ts",
+      '  echo "Rerun all jobs to ensure preview images in this writer attempt." >&2', "  exit 1", "fi", "node deploy/ack/preview-deploy.ts",
       'echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"', "",
     ].join("\n")}],
   })) errors.push("Preview apply requires trusted inputs, explicit destroy confirmation and the preview identity");
@@ -313,13 +313,13 @@ function validateDeployProduction(errors, workflows) {
       if (environment === "ack-4405-maintenance" && !maintenanceJob)
         errors.push(`${name}/${jobName}: only isolated maintenance may use the 4405 Environment`);
       if (environment === "preview" && !((previewWorkflow && jobName === "status") || (writer && jobName === "apply")))
-        errors.push(`${name}/${jobName}: only p1 status and apply may use the preview Environment`);
+        errors.push(`${name}/${jobName}: only preview status and apply may use the preview Environment`);
       if (environment === "preview-inputs" && !(writer && jobName === "publish_inputs") && !registryTarget)
         errors.push(`${name}/${jobName}: only protected preview inputs and Registry target jobs may use the preview-inputs Environment`);
       if (typeof environment === "string" && environment.includes("${{"))
         errors.push(`${name}/${jobName}: protected deployment Environments require static names`);
       if (onDeployRunner && !deployJob && !previewJob && !maintenanceJob)
-        errors.push(`${name}/${jobName}: only the protected production, p1 and isolated maintenance jobs may use the ${DEPLOY_RUNNER} runner`);
+        errors.push(`${name}/${jobName}: only the protected production, preview and isolated maintenance jobs may use the ${DEPLOY_RUNNER} runner`);
       if (environment === "production" && !deployJob)
         errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs may use the production Environment`);
     }

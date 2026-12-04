@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { runPreviewCertificate } from "./preview-certificate.ts";
+import { renderPreviewChart } from "./preview-chart.ts";
+import { previewClusterInventory } from "./preview-cluster-objects.ts";
+import { deployedPreviewRevision, loadPreviewLane, verifyPreviewPreflight, type PreviewInstallationSlot } from "./preview-installation.ts";
+import { runPreviewNetworkPolicy } from "./preview-networkpolicy.ts";
+import { verifyPreviewPlatformAccess } from "./preview-platform-access.ts";
+import { bootstrapPreviewRegistryPull, verifyRenderedPreviewRegistry } from "./preview-registry-bootstrap.ts";
+import { verifyPreviewPullImages } from "./preview-registry-pull.ts";
+import { previewSingleAgentRelease } from "./preview-single-agent.ts";
+import { previewSlot } from "./preview-slot.ts";
+import { updateSlot } from "./preview-slot-writer.ts";
+import { measurePreviewTemplatePreflight } from "./preview-template-preflight.ts";
+import { verifyPreviewWorkers } from "./preview-verify.ts";
+import { publicationPlan, publicationPlanForRender, type HelmValues } from "./template-publication-deploy.ts";
+
+type Client = (args: string[], input?: string) => string;
+type Input = {
+	slot: PreviewInstallationSlot;
+	work: string;
+	env: NodeJS.ProcessEnv;
+	namespaceUid: string;
+	kube: Client;
+	helm: Client;
+	log: number;
+};
+
+const services = {
+	bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
+	previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
+	verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyRenderedPreviewRegistry,
+};
+
+export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, helm, log }: Input, io = services) {
+	const {
+		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
+		previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
+		verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyRenderedPreviewRegistry,
+	} = io;
+	const selected = previewSlot(slot.id);
+	const lane = loadPreviewLane(slot);
+	const { namespace, release, productionHosts, cluster } = lane;
+	const invalid = "PREVIEW_HELM_TARGET_CHANGED";
+	const workspace = env.GITHUB_WORKSPACE;
+	const chart = env.AGENT_INFRA_CHART_DIR;
+	const releaseFile = env.AGENT_INFRA_RELEASE_FILE;
+	assert(chart && workspace && releaseFile && Array.isArray(productionHosts) && productionHosts.every(host => typeof host === "string"), invalid);
+	const target = JSON.parse(readFileSync(releaseFile, "utf8"));
+	const mutationEnv = { ...env, AGENT_INFRA_PREVIEW_NAMESPACE_UID: namespaceUid };
+	const provenance = updateSlot("values", namespace, release, mutationEnv);
+	assert(provenance && typeof provenance !== "string", invalid);
+	const checkState = () => {
+		assert(kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === cluster.kubeSystemUid, invalid);
+		const obj = JSON.parse(kube(["get", "namespace", namespace, "-o", "json"])).metadata;
+		assert(obj.name === namespace && obj.uid === namespaceUid && !obj.deletionTimestamp &&
+			obj.labels?.["agent-infra.agora.io/environment"] === selected &&
+			obj.labels["agent-infra.agora.io/preview-status"] === "ready", invalid);
+	};
+	const report = (message: string) => writeFileSync(log, message + "\n");
+	const namespaceArgs = ["-n", namespace];
+	checkState();
+	verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, chart, work, env, kube);
+	const live = JSON.parse(kube(["get", "ingress", ...namespaceArgs, "-o", "json"]));
+	assert(Array.isArray(live.items) && live.items.every((object: any) => object.metadata.namespace === namespace &&
+		(object.spec?.rules ?? []).every((rule: any) => !productionHosts.includes(rule.host)) &&
+		(object.spec?.tls ?? []).every((tls: any) => tls.hosts?.every((host: string) => !productionHosts.includes(host)))), "PREVIEW_HELM_HOST_INVALID");
+
+	const render = (pending: boolean) => renderPreviewChart({
+		slot, release: target, chart, work, options: { expectedUid: namespaceUid, pending }, provenance, kube, helm,
+	});
+	const gate = async (candidate: Awaited<ReturnType<typeof render>>) => {
+		await verifyRenderedPreviewRegistry(slot, target, candidate, kube);
+		await verifyPreviewPullImages(slot, target, candidate.manifest);
+		runPreviewNetworkPolicy({ slot, workspace, work, manifestPath: candidate.manifestPath, env, helm });
+		checkState();
+	};
+	report("preflight render");
+	const staged = await render(true);
+	await gate(staged);
+	const pullSecret = { namespace, release, name: lane.images.pullSecret };
+	bootstrapPreviewRegistryPull(pullSecret, staged.documents, kube);
+	const archive = await measurePreviewTemplatePreflight({
+		slot, release: target, chart: staged, work, env: mutationEnv, kube, log,
+	});
+	report("deploy render");
+	const final = await render(false);
+	await gate(final);
+	const installed = helm(["list", "--all", ...namespaceArgs, "--filter", "^" + release + "$", "--short"]).trim();
+	assert(installed === "" || installed === release, invalid);
+	const current = installed ? JSON.parse(helm(["get", "values", release, ...namespaceArgs, "-o", "json"])) : null;
+	const plan = publicationPlanForRender(current, final.values.values as HelmValues, final.manifest);
+	const publicationPhase = (phase: "check" | "activate", args: string[] = []) => {
+		if (!plan.length) return;
+		execFileSync(process.execPath, [join(workspace, "deploy/ack/template-publication-run.ts"), phase, slot.kubeconfig,
+			namespace, JSON.stringify(plan), ...args], { env, timeout: 5 * 60_000, stdio: ["ignore", "pipe", "pipe"] });
+	};
+	publicationPhase("check", [final.manifestPath]);
+	const single = await previewSingleAgentRelease(slot, final, helm, kube);
+	const objects = previewClusterInventory(final.manifest, namespace, release, kube);
+	const inventory = join(work, "preview-planned-objects");
+	writeFileSync(inventory, objects.objects.join("\n") + "\n", { flag: "wx", mode: 0o600 });
+	const certificate = join(slot.laneRoot, "environments", selected, "certificate.json");
+	const firstInstall = !installed;
+	let version = updateSlot("changing", namespace, release, mutationEnv);
+	assert(typeof version === "string" && version, invalid);
+	let failure: unknown;
+	try {
+		runPreviewCertificate(["restore", selected, namespace, certificate, namespaceUid], mutationEnv);
+		single.prepare(firstInstall);
+		bootstrapPreviewRegistryPull(pullSecret, final.documents, kube);
+		checkState();
+		const fenced = updateSlot("helm-start", namespace, release, {
+			...mutationEnv, AGENT_INFRA_PREVIEW_FIRST_INSTALL: String(firstInstall), AGENT_INFRA_PREVIEW_OBJECTS: inventory,
+		}, undefined, version);
+		assert(typeof fenced === "string" && fenced, invalid);
+		version = fenced;
+		const targetArgs = ["upgrade", "--install", release, chart, ...namespaceArgs, ...final.valuesArgs,
+			"--atomic", "--wait", "--history-max", "10"];
+		if (firstInstall) {
+			report("install PostgreSQL");
+			helm([...targetArgs, "--set", "bootstrap.databaseOnly=true", "--timeout", "10m"]);
+			checkState();
+		}
+		report("apply Helm");
+		helm([...targetArgs, "--set-file", "deploymentPreflightResults=" + archive, "--timeout", "45m"]);
+		helm(["test", release, ...namespaceArgs, "--timeout", "5m"]);
+		if (plan.length) {
+			const deployed = JSON.parse(helm(["get", "values", release, ...namespaceArgs, "-o", "json"]));
+			const livePlan = publicationPlan(deployed, deployed);
+			const pinnedFields = ["publicationId", "imageDigest", "catalogRevision", "deploymentRef", "origin", "successorOf"] as const;
+			for (const expected of plan.filter(item => !item.retiring)) {
+				const live = livePlan.find(item => item.templateId === expected.templateId);
+				assert(live && pinnedFields.every(field => live[field] === expected[field]), "PREVIEW_PUBLICATION_CHANGED");
+			}
+			publicationPhase("activate");
+		}
+		single.publish();
+		const revision = deployedPreviewRevision(slot);
+		const manifest = helm(["get", "manifest", release, ...namespaceArgs, "--revision", String(revision)]);
+		report("verify workers");
+		await verifyPreviewWorkers(slot, target, namespaceUid, manifest, kube);
+		verifyPreviewPreflight(slot, revision, archive);
+		checkState();
+		return { revision, sourceSha: target.source.sha as string };
+	} catch (error) {
+		failure = error;
+		throw error;
+	} finally {
+		try { updateSlot("reconcile", namespace, release, mutationEnv, undefined, version); }
+		catch (error) { if (!failure) throw error; }
+	}
+}

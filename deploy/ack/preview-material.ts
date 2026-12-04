@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { realpathSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
-import { join } from "node:path";
+import { isAbsolute, join, posix } from "node:path";
 import {
 	sessionSandboxResourceCostsV1,
 	validateWorkloadControlResourcesV1,
@@ -101,4 +101,103 @@ export async function verifyPreviewSlotMaterial(slot: PreviewInstallationSlot) {
 		if (error instanceof Error && error.message === "PREVIEW_SLOT_CAPACITY_INVALID") throw error;
 		throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
 	}
+}
+
+const materialProjection = `{{- $v := .Values -}}
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: preview-material}
+data:
+  values: {{ dict "origin" $v.publicOrigin "ingress" $v.ingress "loginMode" $v.platformWeb.loginMode
+    "chartSecrets" $v.chartSecrets.enabled "configuration" $v.configuration.enabled "secrets" $v.secrets
+    "postgres" (pick $v.postgres "adminSecret" "initializationSecret")
+    "storage" (pick $v.skillHub.objectStorage "secretName" "accessKeyKey" "secretKeyKey") "files" $v.files
+    "oidc" $v.platformApi.oidcClientSecretRef "callback" $v.platformApi.connectionSystemAccess.oauthCallbackUrl
+    "callbackAuth" $v.platformApi.connectionCallbackAuthSecretRef "systemAccess" $v.platformApi.connectionSystemAccess.enabled
+    "manual" (pick $v.connectionManualInstallation "enabled" "hostCaSecretRef" "readbackTlsSecretRef" "hostTlsSecretRef" "workerCaSecretRef" "keyringSecretRef")
+    "wecom" $v.wecom.enabled "directorySourceModule" $v.directory.sourceModule | toJson | b64enc | quote }}
+`;
+
+export async function verifyPreviewMaterialProjection(
+	slot: PreviewInstallationSlot, chart: string, work: string, helm: (args: string[]) => string,
+) {
+	const selected = previewSlot(slot.id);
+	const root = realpathSync(slot.laneRoot);
+	const { namespace, release, productionHosts } = loadPreviewLane(slot);
+	const secrets = join(root, ".secrets", selected);
+	const environment = join(root, "environments", selected);
+	const invalid = "PREVIEW_SLOT_CONFIGURATION_NOT_READY";
+	const directory = mkdtempSync(join(work, "preview-material-chart-"));
+	try {
+		const certificate = JSON.parse((await readPreviewInput(environment, "certificate.json")).toString("utf8"));
+		await readPreviewInput(root, `values-${selected}.yaml`);
+		await readPreviewInput(root, `values-generic-chart-${selected}.yaml`);
+		const host = certificate.ingress?.host;
+		const origin = "https://" + host;
+		assert(typeof host === "string" && host && certificate.publicOrigin === origin &&
+			Array.isArray(productionHosts) && !productionHosts.includes(host));
+		for (const file of ["Chart.yaml", "values.yaml"]) copyFileSync(join(chart, file), join(directory, file));
+		mkdirSync(join(directory, "templates"));
+		writeFileSync(join(directory, "templates", "values.yaml"), materialProjection, { flag: "wx", mode: 0o600 });
+		const projected = helm(["template", release, directory, "-n", namespace,
+			"-f", join(root, `values-${selected}.yaml`), "-f", join(root, `values-generic-chart-${selected}.yaml`),
+			"-f", join(environment, "certificate.json"), "--show-only", "templates/values.yaml"]);
+		const encoded = projected.match(/^  values: "([A-Za-z0-9+/=]+)"$/mu)?.[1];
+		assert(encoded);
+		const values = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+		assert(values.origin === origin && values.ingress?.enabled === true && values.ingress?.host === host &&
+			values.ingress?.className === "new-magic-nginx" && values.ingress.tlsSecret === certificate.ingress.tlsSecret &&
+			values.chartSecrets === true && values.configuration === true && values.wecom === true && values.loginMode === "oidc");
+		assert(values.callback === origin + "/api/connection-installations/callback" &&
+			typeof values.systemAccess === "boolean" && values.manual?.enabled === values.systemAccess);
+		const manifest = JSON.parse((await readPreviewInput(secrets, "secrets.json")).toString("utf8"));
+		const getSecret = async (ref: { name?: string; key?: string }) => {
+			assert(ref && supplied(ref.name) && supplied(ref.key));
+			const path = manifest.items?.[ref.name]?.keys?.[ref.key];
+			const text = (await readPreviewInput(secrets, path)).toString("utf8");
+			assert(supplied(text));
+			return text;
+		};
+		await getSecret(values.oidc);
+		assert(/^[!-~]{16,4096}$/u.test(await getSecret(values.callbackAuth)));
+		const { manual, secrets: names, postgres, storage } = values;
+		for (const ref of [manual.hostCaSecretRef, manual.workerCaSecretRef]) await getSecret(ref);
+		for (const ref of [manual.readbackTlsSecretRef, manual.hostTlsSecretRef]) {
+			await getSecret({ name: ref.name, key: ref.certKey });
+			await getSecret({ name: ref.name, key: ref.keyKey });
+		}
+		await getSecret(manual.keyringSecretRef?.name ? manual.keyringSecretRef : { name: names.workerKeyring, key: "keyring.pem" });
+		for (const [name, ...keyNames] of [
+			[postgres.adminSecret, "password"], [postgres.initializationSecret, "01-roles.sql"],
+			[names.database, "url"], [names.directoryDatabase, "url"], [names.directoryMigrationDatabase, "url"],
+			[names.apiProxyToken, "token"], [names.encryptionPublicKey, "public.pem"], [names.workerRuntimeAuth, "runtime-grant.pem", "service-token"],
+			[names.workerKeyring, "keyring.pem"], [names.workerDirectoryRead, "read-token"], [names.workerCa, "ca.crt"], [names.directoryCa, "tls.crt"],
+			[names.directoryRuntime, "read-token", "tls.crt", "tls.key", values.directorySourceModule ? "agora_service_key" : "corp-secret"],
+			[storage.secretName, storage.accessKeyKey, storage.secretKeyKey],
+		]) {
+			for (const key of keyNames) await getSecret({ name, key });
+		}
+		const projectedFile = async (file: string) => {
+			assert(typeof file === "string" && isAbsolute(file) && !file.includes("\0"));
+			const path = posix.normalize(file);
+			assert(path !== "/app/deployment");
+			if (!path.startsWith("/app/deployment/")) return;
+			const name = path.slice("/app/deployment/".length);
+			assert(name && !name.includes("/") && !name.startsWith("."));
+			const text = (await readPreviewInput(secrets, "config/api/" + name)).toString("utf8");
+			assert(supplied(text));
+			return text;
+		};
+		if (values.files?.enabled) {
+			const input = await projectedFile(values.files.configurationFile);
+			if (input) {
+				const { signing, runtime, storage: filesStorage, services } = JSON.parse(input);
+				await projectedFile(signing.privateKeyFile);
+				for (const entry of [...signing.publicKeys, ...runtime.publicKeys]) await projectedFile(entry.publicKeyFile);
+				if (filesStorage.credentialsFile !== undefined) await projectedFile(filesStorage.credentialsFile);
+				for (const entry of services) await projectedFile(entry.tokenFile);
+			}
+		}
+	} catch { throw new Error(invalid); }
+	finally { rmSync(directory, { recursive: true, force: true }); }
 }

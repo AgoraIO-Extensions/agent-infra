@@ -200,7 +200,7 @@ export function acceptPreview(context: Context, io = services) {
 	const receipt = JSON.parse(raw);
 	assert(selected === "p1" && receipt.slot === undefined ||
 		(receipt.slot === selected && receipt.namespace === namespace &&
-			receipt.subjectCount === 1 && receipt.primarySubjectVerified === true),
+			typeof receipt.primarySubjectVerified === "boolean" && receipt.subjectCount === (receipt.primarySubjectVerified ? 1 : 0)),
 		"PREVIEW_ACCEPT_RECEIPT_INVALID");
 	const outcome = acceptOutcome(receipt, expected);
 	assert.deepEqual(

@@ -1,12 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-	adoptionKeys,
 	exportSnapshot,
 	pack,
 	parseStatus,
+	preflightCapacityInputSha256,
 	profileKey,
 	restore,
+	snapshotAdoptionKeys,
 	unpack,
 } from "./preflight-results.ts";
 import {
@@ -426,7 +427,7 @@ type Preflight = {
 	work: string;
 	env: NodeJS.ProcessEnv;
 };
-function activeArchive(slot: Slot) {
+export function activeArchive(slot: Slot) {
 	const { namespace } = loadPreviewLane(slot);
 	const [row] = revisions(slot);
 	if (!row) return undefined;
@@ -454,15 +455,17 @@ function activeArchive(slot: Slot) {
 	const snapshots = unpack(values.deploymentPreflightResults);
 	const snapshot = snapshots[0];
 	const capacity = values.configuration?.worker?.["session-capacity.json"];
+	const agent = values.agentWorkloadScheduling?.enabled === true && values.agentWorkloadScheduling.compute === "acs" ? "acs" : "eci";
+	const session = values.sessionRuntimeScheduling?.enabled === true && values.sessionRuntimeScheduling.compute === "acs" ? "acs" : "eci";
 	check(
 		snapshots.length === 1 &&
 			snapshot &&
 			typeof capacity === "string" &&
+			matchesInstalledPreviewSlot(values.previewSlot?.slot, selection(slot)) &&
 			values.previewSlot?.sourceSha === snapshot.source &&
-			createHash("sha256")
-				.update(Buffer.from(capacity, "base64"))
-				.digest("hex") === snapshot.capacity &&
-			[profileKey, ...adoptionKeys].every((key) => {
+			Boolean(snapshot.codexOnly) === (agent === "acs" || session === "acs") &&
+			preflightCapacityInputSha256(Buffer.from(capacity, "base64"), { agent, session }) === snapshot.capacity &&
+			[profileKey, ...snapshotAdoptionKeys(snapshot)].every((key) => {
 				const [role, name] = key.split("/");
 				return values.configuration?.[role!]?.[name!] === snapshot.files[key];
 			}),

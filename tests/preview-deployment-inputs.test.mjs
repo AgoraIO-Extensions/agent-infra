@@ -435,13 +435,14 @@ test("#5013 invalid or oversized p1 accept material is never published or logged
 	assert.deepEqual(readFileSync(secretFile), previous);
 });
 
-test("the consumer receives only p1 files from the bound commit, including schema and in-slot aliases", (t) => {
+test("the consumer receives only protected p1 values and in-slot material aliases from the bound commit", (t) => {
 	const { dir, file, commit } = inputs(t, ["p1", "p2"]);
 	const source = commit();
 	writeFileSync(file(".secrets/p1/material/example"), "uncommitted");
 	const bytes = packInputs(dir, source);
 	const files = JSON.parse(gunzipSync(bytes));
-	assert.ok(files["values.schema.json"]);
+	assert.equal(files["deploy.sh"], undefined);
+	assert.equal(files["values.schema.json"], undefined);
 	assert.equal(
 		files[".secrets/p1/same-material"],
 		files[".secrets/p1/material/example"],
@@ -529,7 +530,9 @@ test("the consumer receives only p1 files from the bound commit, including schem
 		".secrets/prod/material/example",
 		"environments/p2/lane.json",
 	]) {
-		secret(gzipSync(JSON.stringify({ ...files, [path]: files["deploy.sh"] })));
+		secret(
+			gzipSync(JSON.stringify({ ...files, [path]: files["values-p1.yaml"] })),
+		);
 		assert.throws(
 			() => readInputs(invalidWork, "fake", source, env),
 			/PREVIEW_DEPLOY_INPUT_INVALID/u,
@@ -557,8 +560,6 @@ test("each configured slot packs its own values and material and rejects absent 
 		assert.deepEqual(
 			Object.keys(files).sort(),
 			[
-				"deploy.sh",
-				"values.schema.json",
 				`values-${slot}.yaml`,
 				`values-generic-chart-${slot}.yaml`,
 				`environments/${slot}/lane.json`,
@@ -571,6 +572,6 @@ test("each configured slot packs its own values and material and rejects absent 
 	rmSync(file("values-generic-chart-p3.yaml"));
 	assert.throws(
 		() => packInputs(dir, commit(), "p3"),
-		/PREVIEW_DEPLOY_INPUT_INVALID/u,
+		/PREVIEW_SLOT_CONFIGURATION_NOT_READY/u,
 	);
 });
