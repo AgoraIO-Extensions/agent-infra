@@ -20,11 +20,17 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-api
-  {{- /* p1 needs evidence of the effective policy even when publication is disabled. */}}
-  {{- $p1 := and (eq .Release.Namespace "agent-infra-preview-p1") (eq (include "ack.workloadNamespace" .) .Release.Namespace) }}
-  {{- if or .Values.automaticTemplatePublication.enabled $p1 }}
+  {{- /* Preview upgrades bind the effective policy to the namespace rendered by Helm. */}}
+  {{- $preview := and (regexMatch "^agent-infra-preview-p[1-5]$" .Release.Namespace) (eq (include "ack.workloadNamespace" .) .Release.Namespace) }}
+  {{- $platformApi := .Values.platformApi | default dict }}
+  {{- $oidcClient := $platformApi.oidcClientSecretRef }}
+  {{- $directorySnapshotToken := and $preview $oidcClient }}
+  {{- if or .Values.automaticTemplatePublication.enabled $preview }}
   annotations:
     agent-infra.agora.io/template-publication-config: {{ toJson .Values.automaticTemplatePublication | b64enc | quote }}
+    {{- if $preview }}
+    agent-infra.agora.io/template-publication-slot: {{ trimPrefix "agent-infra-preview-" .Release.Namespace | quote }}
+    {{- end }}
   {{- end }}
   labels: {{- include "ack.labels" . | nindent 4 }}
     app.kubernetes.io/component: platform-api
@@ -41,7 +47,11 @@ spec:
       app.kubernetes.io/component: platform-api
   template:
     metadata:
-      {{- with include "agentInfra.podAnnotations" (dict "root" . "names" (list .Values.secrets.database .Values.secrets.apiProxyToken .Values.secrets.encryptionPublicKey .Values.secrets.directoryCa)) }}{{ . | nindent 6 }}{{- end }}
+      {{- $secretNames := list .Values.secrets.database .Values.secrets.apiProxyToken .Values.secrets.encryptionPublicKey .Values.secrets.directoryCa }}
+      {{- if $directorySnapshotToken }}
+        {{- $secretNames = append $secretNames .Values.secrets.directoryRuntime }}
+      {{- end }}
+      {{- with include "agentInfra.podAnnotations" (dict "root" . "names" $secretNames) }}{{ . | nindent 6 }}{{- end }}
       labels:
         app.kubernetes.io/name: agent-infra
         app.kubernetes.io/component: platform-api
@@ -52,12 +62,11 @@ spec:
         {{- include "ack.securityContext" . | nindent 8 }}
       {{- include "ack.scheduling" .Values.scheduling.api | nindent 6 }}
       {{- $skillHub := .Values.skillHub | default dict }}
-      {{- $platformApi := .Values.platformApi | default dict }}
       {{- $callbackAuth := $platformApi.connectionCallbackAuthSecretRef }}
       {{- $manualInstall := .Values.connectionManualInstallation | default dict }}
       {{- $callbackHostCa := and $callbackAuth $manualInstall.enabled $manualInstall.hostCaSecretRef }}
-      {{- $oidcClient := $platformApi.oidcClientSecretRef }}
       {{- $nativeMetadata := .Values.worker.nativeMetadataGateway | default dict }}
+      {{- $previewFiles := and .Values.files.enabled .Values.postgres.bootstrapInstallationId (regexMatch "^agent-infra-preview-p[1-5]$" .Release.Namespace) }}
       {{- $historicalReceiptBundle := .Values.connectionHistoricalRevocationReceiptBundle }}
       {{- if or $skillHub.enabled $callbackAuth $historicalReceiptBundle }}
       initContainers:
@@ -132,7 +141,33 @@ spec:
           imagePullPolicy: IfNotPresent
           ports: [{name: http, containerPort: 3000}]
           livenessProbe: {httpGet: {path: /healthz, port: http}, initialDelaySeconds: 20, periodSeconds: 15}
+          {{- if $previewFiles }}
+          readinessProbe:
+            exec:
+              command:
+                - node
+                - --input-type=module
+                - -e
+                - |
+                  import { readFileSync } from "node:fs";
+                  try {
+                    const configuration = JSON.parse(readFileSync(process.env.PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE, "utf8"));
+                    const needsSDK = configuration.storage.credentialsFile === undefined ||
+                      (configuration.checkpoints && configuration.checkpoints.credentialsFile === undefined);
+                    const origin = "http://127.0.0.1:" + (process.env.PORT ?? "3000");
+                    const response = await fetch(new URL("/healthz", origin), { redirect: "error", signal: AbortSignal.timeout(2000) });
+                    await response.body?.cancel();
+                    if (!response.ok || (needsSDK && response.headers.get("x-agent-infra-file-sdk-credentials") !== "verified")) throw new Error();
+                  } catch {
+                    console.error("PREVIEW_FILE_STORAGE_NOT_READY");
+                    process.exitCode = 1;
+                  }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+          {{- else }}
           readinessProbe: {httpGet: {path: /healthz, port: http}, initialDelaySeconds: 10, periodSeconds: 10}
+          {{- end }}
           resources: {{ toYaml .Values.resources.api | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -186,6 +221,9 @@ spec:
             {{- end }}
             {{- if .Values.files.enabled }}
             - {name: PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE, value: {{ .Values.files.configurationFile | quote }} }
+            {{- if $previewFiles }}
+            - {name: PLATFORM_API_VERIFY_FILE_SDK_CREDENTIALS, value: "true"}
+            {{- end }}
             {{- end }}
             {{- if .Values.operations.enabled }}
             - {name: AGENT_INFRA_OPERATIONS_CONFIG_FILE, value: /var/run/agent-infra/operations/configuration.json}
@@ -231,6 +269,9 @@ spec:
             - {name: proxy-token, mountPath: /var/run/agent-infra/proxy-token, readOnly: true}
             - {name: encryption-public-key, mountPath: /var/run/agent-infra/encryption-public-key, readOnly: true}
             - {name: directory-ca, mountPath: /var/run/agent-infra/directory-ca, readOnly: true}
+            {{- if $directorySnapshotToken }}
+            - {name: directory-snapshot-token, mountPath: /var/run/agent-infra/directory-snapshot, readOnly: true}
+            {{- end }}
             - {name: tmp, mountPath: /tmp}
             {{- if $callbackAuth }}
             - {name: connection-callback-auth, mountPath: /var/run/agent-infra/connection-callback-auth, readOnly: true}
@@ -317,6 +358,13 @@ spec:
           secret: {secretName: {{ .Values.secrets.encryptionPublicKey }}, items: [{key: public.pem, path: public.pem}]}
         - name: directory-ca
           secret: {secretName: {{ .Values.secrets.directoryCa }}, items: [{key: tls.crt, path: tls.crt}]}
+        {{- if $directorySnapshotToken }}
+        - name: directory-snapshot-token
+          secret:
+            secretName: {{ .Values.secrets.directoryRuntime | quote }}
+            defaultMode: 288
+            items: [{key: read-token, path: read-token}]
+        {{- end }}
         - {name: tmp, emptyDir: {}}
         {{- if $callbackAuth }}
         - name: connection-callback-auth-source

@@ -90,7 +90,7 @@ const publicationEntry = fileURLToPath(
 );
 const chart = fileURLToPath(new URL("../deploy/ack/chart/", import.meta.url));
 
-test("formal upgrades scope the empty publication plan to unconfigured p1", async (t) => {
+test("formal upgrades scope the empty publication plan to the unconfigured preview shown in the chart", async (t) => {
 	const work = mkdtempSync(join(tmpdir(), "p1-publication-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
 	const images = Object.fromEntries(
@@ -166,6 +166,20 @@ test("formal upgrades scope the empty publication plan to unconfigured p1", asyn
 			const result = plan({ previous });
 			assert.equal(result.status, 0, result.stderr);
 			assert.equal(result.stdout.trim(), "[]");
+		}
+	});
+
+	await t.test("p2 and p5 can upgrade only from their own render", () => {
+		for (const slot of ["p2", "p5"]) {
+			const desired = structuredClone(target);
+			desired.deploymentRelease.source.previewSlot = slot;
+			const result = plan({
+				desired,
+				namespace: "agent-infra-preview-" + slot,
+			});
+			assert.equal(result.status, 0, result.stderr);
+			assert.equal(result.stdout.trim(), "[]");
+			expectError(plan({ desired }), stage);
 		}
 	});
 

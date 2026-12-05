@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
 	createProductionPlatformFileDeploymentFromEnvironmentV1,
 	createProductionPlatformFileDeploymentV1,
@@ -21,6 +21,7 @@ interface Workspace {
 const workspaces: string[] = [];
 
 afterEach(async () => {
+	vi.unstubAllEnvs();
 	await Promise.all(
 		workspaces
 			.splice(0)
@@ -348,4 +349,47 @@ it("enables the deployment only from an explicit absolute configuration file", a
 			resolveActor: async () => null,
 		});
 	expect(deployment?.runtimeWorkerId).toBe("platform-worker");
+});
+
+it("preview startup resolves the actual SDK credential chain when no file is configured", async () => {
+	const fixture = await workspace();
+	const { credentialsFile, ...storage } = fixture.configuration
+		.storage as Record<string, unknown>;
+	expect(credentialsFile).toBe(fixture.files.credentials);
+	await fixture.write({ ...fixture.configuration, storage });
+	await rm(fixture.files.credentials);
+	for (const key of [
+		"AWS_ACCESS_KEY_ID",
+		"AWS_SECRET_ACCESS_KEY",
+		"AWS_SESSION_TOKEN",
+		"AWS_PROFILE",
+		"AWS_ROLE_ARN",
+		"AWS_WEB_IDENTITY_TOKEN_FILE",
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+		"AWS_CONTAINER_CREDENTIALS_FULL_URI",
+	])
+		vi.stubEnv(key, undefined);
+	vi.stubEnv("AWS_CONFIG_FILE", join(fixture.root, "missing-config"));
+	vi.stubEnv(
+		"AWS_SHARED_CREDENTIALS_FILE",
+		join(fixture.root, "missing-credentials"),
+	);
+	vi.stubEnv("AWS_EC2_METADATA_DISABLED", "true");
+	const build = () =>
+		createProductionPlatformFileDeploymentFromEnvironmentV1({
+			environment: {
+				PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE:
+					fixture.configurationFile,
+				PLATFORM_API_VERIFY_FILE_SDK_CREDENTIALS: "true",
+			},
+			resolveActor: async () => null,
+		});
+	await expect(build()).rejects.toThrow(
+		"PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_INVALID:storage.credentials",
+	);
+	vi.stubEnv("AWS_ACCESS_KEY_ID", "synthetic-preview-access");
+	vi.stubEnv("AWS_SECRET_ACCESS_KEY", "synthetic-preview-secret");
+	const deployment = await build();
+	expect(deployment?.storage).toBeDefined();
+	expect(deployment?.previewFileSdkCredentialsVerified).toBe(true);
 });

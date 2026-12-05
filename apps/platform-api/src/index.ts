@@ -59,6 +59,7 @@ export function platformApiStoreQueryObservabilityV1(
 }
 
 interface StartOptions {
+	previewFileSdkCredentialsVerified?: boolean;
 	dependencies: PlatformAppDependencies;
 	browserAuth?: BrowserAuthHandler;
 	standardTemplateReleaseApp?: StandardTemplateReleaseApp;
@@ -87,6 +88,7 @@ interface DeploymentStartOptions {
 }
 
 interface PlatformApiDeploymentModule {
+	previewFileSdkCredentialsVerified?: boolean;
 	createPlatformApiAssemblyInput():
 		| PlatformApiAssemblyInput
 		| Promise<PlatformApiAssemblyInput>;
@@ -100,6 +102,7 @@ interface PlatformApiDeploymentModule {
 }
 
 interface LoadedPlatformApiAssembly extends PlatformApiAssembly {
+	previewFileSdkCredentialsVerified?: boolean;
 	browserAuth?: BrowserAuthHandler;
 	standardTemplateReleaseApp?: StandardTemplateReleaseApp;
 }
@@ -212,7 +215,15 @@ export function startPlatformApi(options: StartOptions) {
 				headers: { "Cache-Control": "no-store" },
 			});
 		}
-		return app.fetch(request, bindings);
+		const response = await app.fetch(request, bindings);
+		if (
+			path === "/healthz" &&
+			response.ok &&
+			options.previewFileSdkCredentialsVerified === true
+		) {
+			response.headers.set("x-agent-infra-file-sdk-credentials", "verified");
+		}
+		return response;
 	};
 	const server = serve(
 		{
@@ -307,6 +318,8 @@ export async function loadPlatformApiAssembly(
 		readResourceSnapshot: assembly.readResourceSnapshot,
 		browserAuth: deployment.browserAuth,
 		standardTemplateReleaseApp,
+		previewFileSdkCredentialsVerified:
+			deployment.previewFileSdkCredentialsVerified === true,
 		async close() {
 			try {
 				await assembly.close();
@@ -366,6 +379,8 @@ export async function startPlatformApiFromDeployment(
 		server = startPlatformApi({
 			dependencies: assembly.dependencies,
 			browserAuth: assembly.browserAuth,
+			previewFileSdkCredentialsVerified:
+				assembly.previewFileSdkCredentialsVerified,
 			standardTemplateReleaseApp: assembly.standardTemplateReleaseApp,
 			observability,
 			sseResources,
