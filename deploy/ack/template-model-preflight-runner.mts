@@ -11,6 +11,7 @@ import { CODEX_SESSION_EXECUTOR_BINDING_ENV, parseCodexSessionExecutorBindingV1 
 import * as contracts from "../../packages/contracts/src/runtime/index.ts";
 import {createWorkerRuntimeGrantSignerV4} from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
 import { createTemplateExecutionRenewal } from "./template-execution-renewal.mts";
+import { requestProtectedPreflightSubmit } from "./template-preflight-submit.ts";
 import { assertTemplatePreflightPlacement, observedPreflightComputeInstance, observedTrialEciInstance, readTemplateServiceToken } from "./template-model-preflight.mjs";
 import { workloadControlResourcesEqualV1, withoutAcsStorageDefaultV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
@@ -34,6 +35,9 @@ async function run() {
 	const jobPath = process.argv[2];
 	const jobBytes = await privateFile(jobPath);
 	const c = JSON.parse(jobBytes);
+	const protectedSubmit = c.namespace === "agent-infra";
+	if (protectedSubmit && (process.env.AGENT_INFRA_PRODUCTION_PHASE !== "apply" || !managedForward ||
+		!/^template-validation-[a-z0-9-]+$/u.test(c.protectedValidationId ?? "") || c.relayKeyFile !== undefined)) fail();
 	if (c.schemaVersion !== 1 || typeof c.kubeconfig !== "string" || !isAbsolute(c.kubeconfig) || typeof c.namespace !== "string" || c.scope !== "isolated-template-real-model" ||
 		!['codex','claude','opencode','pi'].includes(c.templateId) || !c.operatorApprovalRef ||
 		!isAbsolute(c.worktree) || !isAbsolute(c.outputDirectory) ||
@@ -142,7 +146,7 @@ async function run() {
 			if (!process.send || !process.connected) throw new Error("PORT_FORWARD_DISCONNECTED");
 			process.send({ podUid: pod.metadata.uid }, (error: Error | null) => { if (error) reject(error); });
 		});
-		process.disconnect();
+		if (!protectedSubmit) process.disconnect();
 	}
 	stage = "signer-load";
 
@@ -153,14 +157,15 @@ async function run() {
 	const signer = createWorkerRuntimeGrantSignerV4(signing);
 	stage = "private-inputs-check";
 	const serviceToken = await readTemplateServiceToken(c);
-	const relayKey = (await privateFile(c.relayKeyFile)).trim();
+	const relayKey = protectedSubmit ? undefined : (await privateFile(c.relayKeyFile)).trim();
 	let resume: any;
     const checkpointPath = join(c.outputDirectory, "in-flight.json");
     try {
         resume = JSON.parse(await privateFile(checkpointPath));
         if (resume.sourceCommit !== c.sourceCommit || resume.imageDigest !== c.imageDigest) fail();
     } catch(error: any) { if (error.code !== "ENOENT") throw error; }
-    const id = resume?.frozen.executionId ?? `template-validation-${randomUUID()}`;
+    const id = resume?.frozen.executionId ?? c.protectedValidationId ?? `template-validation-${randomUUID()}`;
+	if (protectedSubmit && resume) fail();
 	const authorizationRecordId = resume?.authorizationRecordId ?? `isolated-validation-${randomUUID()}`;
 	const principal = { kind: "application", id: `isolated-validation-${randomUUID()}` };
 	const agentId = c.agentId;
@@ -189,7 +194,7 @@ async function run() {
 	const claims = signer.verify(grant);
 	const businessRequest = { ...unsigned, grant };
 	stage = "private-key-context-schema";
-	const privateKeyField = contracts.RuntimePrivateRelayKeyFieldV1Schema.parse({
+	const privateKeyField = protectedSubmit ? undefined : contracts.RuntimePrivateRelayKeyFieldV1Schema.parse({
 		schemaVersion: 1,
 		context: { ...frozen, grantId: claims.grantId, requestDigest: claims.requestDigest },
 		keyDelivery: { relayKey },
@@ -241,7 +246,8 @@ async function run() {
 			}
 		}
 		const accepted = contracts.RuntimeOperationResponseV4Schema.parse(
-			resume ? resume.accepted : await post("/internal/runtime/v4/turns", { businessRequest, privateKeyField }),
+			resume ? resume.accepted : protectedSubmit ? await requestProtectedPreflightSubmit(businessRequest) :
+				await post("/internal/runtime/v4/turns", { businessRequest, privateKeyField }),
 		);
 		if (!resume) {
 			await writeFile(checkpointPath, JSON.stringify({ ...original, accepted }) + "\n", { mode: 0o600, flag: "wx" });
@@ -414,4 +420,4 @@ async function run() {
 		console.log(JSON.stringify({ status: "passed", scope: c.scope, imageDigest: c.imageDigest, executionId: id, outputDirectory: c.outputDirectory }));
 	} finally { clearTimeout(timeout); controller.abort(); }
 }
-run().catch((error: any) => { console.error(JSON.stringify({status:"failed",code:"TEMPLATE_REAL_MODEL_PREFLIGHT_FAILED",stage,lastHttpStatus,lastProtocolCode,errorName:error.name,causeCode:error.cause?.code,probeLine:error.stack?.split("\n")[2],issues:error.issues?.map((i:any)=>({code:i.code,path:i.path}))})); process.exitCode=1; });
+run().catch((error: any) => { console.error(JSON.stringify({status:"failed",code:"TEMPLATE_REAL_MODEL_PREFLIGHT_FAILED",stage,lastHttpStatus,lastProtocolCode,errorName:error.name,causeCode:error.cause?.code,probeLine:error.stack?.split("\n")[2],issues:error.issues?.map((i:any)=>({code:i.code,path:i.path}))})); process.exitCode=1; }).finally(() => { if (process.connected) process.disconnect(); });

@@ -21,8 +21,13 @@ import { standardTemplateDefinitionsV1, templateValidationContextV1Schema } from
 
 import {addPiCompanion} from "../../apps/platform-worker/src/pi-pod.ts";
 import { containerBoundaryAttestationV1, sessionScopeAttestationV1 } from "../../apps/platform-worker/src/container-boundary-attestation.ts";
+import { createWorkerRuntimeGrantSignerV4 } from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
+import { RuntimePrivateRelayKeyFieldV1Schema, RuntimeOperationResponseV4Schema, RuntimeSubmitTurnRequestV4Schema, runtimeRequestSigningPayloadV4 } from "../../packages/contracts/src/runtime/index.ts";
+import { noteProtectedAdoption, prepareProtectedMeasurement, projectProductionMeasurement, protectedEvidenceFiles } from "./production-template-measurement.ts";
+import { bindProtectedPreflightChild, createProtectedPreflightSubmit } from "./template-preflight-submit.ts";
 
 const runner = join(import.meta.dirname, "template-model-preflight-runner.mts");
+export const productionPreflightProtocolVersion = 1;
 const templates = new Set(["codex", "claude", "opencode", "pi"]);
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 const sourcePattern = /^[a-f0-9]{40}$/u;
@@ -376,7 +381,7 @@ export function prepareDeployedTemplatePreflightJob({ job, compute, releaseBindi
  */
 export async function runDeployedTemplatePreflightJob(input) {
 	const { job } = prepareDeployedTemplatePreflightJob(input);
-	await runTemplatePreflight(job, false);
+	await runTemplatePreflight(job, false, false, undefined, undefined, input.compute?.agent);
 	return templatePreflightPassed(job);
 }
 
@@ -519,7 +524,7 @@ async function runRetainedNativePreflight(job) {
 		job: { ...job, sessionRuntimePlacement: policy.sessionRuntimePlacement }, trustedPolicy: policy,
 	});
 	assert(prepared.job.retainedNativeEci === true, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
-	await runTemplatePreflight(prepared.job, false);
+	await runTemplatePreflight(prepared.job, false, false, undefined, undefined, compute?.agent);
 	return templatePreflightPassed(prepared.job);
 }
 
@@ -935,7 +940,13 @@ export function assertCodexPreflightPurpose(job, trialImage, recoveryActiveImage
 			"PREFLIGHT_TRIAL_JOB_INVALID");
 }
 
-async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, recoveryActiveImage) {
+const hashText = (text) => createHash("sha256").update(text).digest("hex");
+
+export function measurementTupleForPreflightJob(job, target, agentCompute) {
+	return projectProductionMeasurement(job, target, templatePreflightJobCapacityPolicy(job), agentCompute);
+}
+
+async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, recoveryActiveImage, agentCompute) {
 	const trialImage = activeCodexTrialImage(job.namespace, job.kubeconfig);
 	if (trialRequested) assert(trialImage, "PREFLIGHT_TRIAL_WORKER_INVALID");
 	assertCodexPreflightPurpose(job, trialImage, recoveryActiveImage);
@@ -962,6 +973,11 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		JSON.parse(run([...kubeArgs, "get", "namespace", "kube-system", "-o", "json"])),
 		JSON.parse(run([...kubeArgs, "get", "namespace", job.namespace, "-o", "json"])));
 	const validationTarget = readValidationTarget();
+	const protectedMeasurement = await prepareProtectedMeasurement(job, validationTarget, templatePreflightJobCapacityPolicy(job),
+		agentCompute, name, (args, input) => run([
+			"--kubeconfig", job.kubeconfig, "-n", "agent-infra-deployer", "--request-timeout=30s", ...args,
+		], input));
+	if (protectedMeasurement?.restored) return;
 	const sessionCompute = singleAgent ? readSingleAgentSessionCompute(job.kubeconfig, job.namespace) : undefined;
 	if (singleAgent) {
 		if (sessionCompute) assertAcsTemplatePreflightJob(job, sessionCompute);
@@ -991,13 +1007,15 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	const rendered = renderTemplatePreflightPod({ job, owner, publicKey, modelConfig, serviceToken, textOnly: Boolean(trialImage) });
 	const { pod, binding, pvc, serviceAccount, networkPolicy, attestation } = rendered;
 	let portForward;
+	let preserveOriginal = false;
+	let successfulSubmissionRef;
 	const identityFile = join(job.outputDirectory, "owned-resource-identities.json");
 	const persistIdentities = async () => {
 		const pending = `${identityFile}.${owner}.pending`;
 		await writeFile(pending, JSON.stringify({ schemaVersion: 1, kind: "ack-template-owned-resources", templateId: job.templateId, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest, namespace: job.namespace, owner, resources: [...identities.values()] }) + "\n", { mode: 0o600, flag: "wx" });
 		await rename(pending, identityFile);
 	};
-	const trackOwnedResources = pvc !== undefined || singleAgent;
+	const trackOwnedResources = pvc !== undefined || singleAgent || protectedMeasurement !== undefined;
 	if (trackOwnedResources) await writeFile(identityFile, "{}\n", { mode: 0o600, flag: "wx" });
 	const privateDirectory = await mkdtemp(join(tmpdir(), "ack-template-private-"));
 	try {
@@ -1097,7 +1115,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			configurationRevision: job.configurationRevision, grantIssuer: "ack-template-validation",
 			workerId: "ack-template-validator", grantKeyId: "ack-validation-v1",
 			grantPrivateKeyFile: job.grantPrivateKeyFile, runtimeServiceTokenFile: serviceTokenFile,
-			relayKeyFile: job.relayKeyFile, outputDirectory: job.outputDirectory,
+			...(protectedMeasurement ? { protectedValidationId: protectedMeasurement.validationId } : { relayKeyFile: job.relayKeyFile }),
+			outputDirectory: job.outputDirectory,
 			expectedResourceLimits: job.expectedResourceLimits, expectedNodePrefix: job.expectedNodePrefix ?? "virtual-kubelet-",
 			transport: job.transport, companionCpuLimitPercent: job.companionCpuLimitPercent, placement: job.placement, codexSessionExecutor: job.codexSessionExecutor,
 			...(computeInstance ? { computeInstanceId: computeInstance } : {}),
@@ -1118,10 +1137,56 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			}
 		};
 		await writeFile(generatedJob, JSON.stringify(runnerJob, null, 2), { mode: 0o600 });
+		let activeChild;
+		const protectedSubmit = protectedMeasurement && createProtectedPreflightSubmit({
+			...protectedMeasurement, podUid: measurementPod.metadata.uid, podName: name,
+			send: async (body) => {
+				preserveOriginal = true;
+				const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
+				assert(observed.metadata.uid === measurementPod.metadata.uid && portForward && !portForward.failed &&
+					portForward.child.exitCode === null && portForward.child.signalCode === null && activeChild?.connected,
+					"PREFLIGHT_POD_IDENTITY_DRIFT");
+				const response = await fetch(new URL("/internal/runtime/v4/turns", runnerJob.runtimeBaseUrl), {
+					method: "POST", redirect: "error", signal: AbortSignal.timeout(120_000),
+					headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
+					body: JSON.stringify(body),
+				});
+				assert(response.ok && response.headers.get("content-type")?.includes("application/json"), "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
+				const text = await response.text();
+				assert(Buffer.byteLength(text) <= 2 * 1024 * 1024, "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
+				return RuntimeOperationResponseV4Schema.parse(JSON.parse(text));
+			},
+			readAcceptance: (response, operationId) => {
+				assert(response.operationId === operationId && response.result.outcome === "accepted", "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
+				return { hostSessionRef: response.hostSessionRef, evidence: JSON.stringify(response) };
+			},
+		});
 		const runRunner = async () => {
 			portForward = undefined;
 			const io = singleAgent ? "ignore" : "inherit";
 			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob, "--managed-port-forward"], { stdio: [io, io, io, "ipc"] });
+			activeChild = child;
+			const unbind = protectedSubmit && bindProtectedPreflightChild(child, (message) => {
+				const request = RuntimeSubmitTurnRequestV4Schema.parse(message);
+				const { schemaVersion: _version, input: _input, selection: _selection, grant, ...context } = request;
+				const signer = createWorkerRuntimeGrantSignerV4({
+					issuer: runnerJob.grantIssuer, workerId: runnerJob.workerId, keyId: runnerJob.grantKeyId, privateKey,
+				});
+				const claims = signer.verify(grant);
+				assert(request.executionId === protectedMeasurement.validationId && request.operation.id === request.executionId &&
+					request.hostSessionRef === null && request.sessionGeneration === 1 && !request.workspaceCheckpoint &&
+					request.agentId === runnerJob.agentId && request.executionSource === "eval" &&
+					(!binding || request.conversationId === binding.conversationId) &&
+					(job.transport !== "paseo-sdk-pod" || request.conversationId === name) &&
+					request.selection.modelOptionId === job.modelOptionId && request.selection.reasoningLevel === job.reasoningLevel &&
+					claims.requestDigest === hashText(runtimeRequestSigningPayloadV4(request)), "PREFLIGHT_PROTECTED_REQUEST_DRIFT");
+				const privateKeyField = RuntimePrivateRelayKeyFieldV1Schema.parse({
+					schemaVersion: 1, context: { ...context, grantId: claims.grantId, requestDigest: claims.requestDigest },
+					keyDelivery: { relayKey: modelCredential },
+				});
+				return protectedSubmit({ operationId: request.executionId, requestDigest: claims.requestDigest, validationSessionId: request.conversationId,
+					body: { businessRequest: request, privateKeyField } });
+			});
 			const exited = once(child, "exit").then(([code]) => code ?? 1);
 			try {
 				const verified = await Promise.race([exited, once(child, "message").then(([message]) => message)]);
@@ -1131,13 +1196,15 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				await new Promise((resolve, reject) => child.send("port-forward-ready", error => error ? reject(error) : resolve()));
 				return await exited;
 			} finally {
+				activeChild = undefined;
+				await unbind?.();
 				child.kill();
 			}
 		};
 		await runTemplateRunnerWithPortForwardRecovery({
 			run: runRunner,
 			canRetry: () => portForward !== undefined && (portForward.failed === true || portForward.child.exitCode !== null || portForward.child.signalCode !== null),
-			hasSubmitted,
+			hasSubmitted: async () => preserveOriginal || await hasSubmitted(),
 		});
 		const measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
 		const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
@@ -1183,10 +1250,49 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			modelOperationCount: measured.modelOperationCount,
 			submittedAt: measured.submittedAt, completedAt: measured.validatedAt,
 		}) + "\n", { mode: 0o600, flag: "wx" });
+		if (protectedMeasurement) {
+			const { store, tuple, reservationRef, validationId } = protectedMeasurement;
+			const original = (await store.read(tuple)).attempt;
+			assert(original?.reservationRef === reservationRef && original.submission?.actual.operationId === validationId &&
+				original.submission.actual.podUid === measurementPod.metadata.uid, "PREFLIGHT_ATTEMPT_ORIGIN_MOVED");
+			const evidence = await Promise.all(Object.entries(protectedEvidenceFiles(job.templateId))
+				.map(async ([key, path]) => [key, (await privateBytes(join(job.outputDirectory, path))).toString("base64")]));
+			await store.recordEvidence(tuple, original.submission.ref, Object.fromEntries(evidence));
+			successfulSubmissionRef = original.submission.ref;
+			preserveOriginal = false;
+		}
+	} catch (error) {
+		if (preserveOriginal && protectedMeasurement) {
+			const { store, tuple, reservationRef, validationId } = protectedMeasurement;
+			try {
+				const bytes = await privateBytes(join(job.outputDirectory, "terminal-failure.json"));
+				const reported = JSON.parse(bytes.toString("utf8"));
+				const original = (await store.read(tuple)).attempt;
+				assert(original?.reservationRef === reservationRef && original.submission?.actual.operationId === validationId &&
+					reported.executionId === validationId && reported.podUid === original.submission.actual.podUid &&
+					reported.sourceCommit === job.sourceCommit && reported.imageDigest === job.imageDigest && reported.submitStatus === "failed",
+					"PREFLIGHT_ATTEMPT_ORIGIN_MOVED");
+				await store.recordFailureEvidence(tuple, original.submission.ref, bytes.toString("base64"));
+				preserveOriginal = false;
+			} catch { /* Keep the original Pod and authorization while terminal evidence is unknown. */ }
+		} else if (protectedMeasurement) {
+			const { store, tuple, reservationRef } = protectedMeasurement;
+			try {
+				const original = (await store.read(tuple)).attempt;
+				// The only effectful sender is this parent. All child channels have been unbound
+				// and the durable record has no send transition. Closing it prevents a late send.
+				if (original?.reservationRef === reservationRef && !original.submission) {
+					await store.recordPreSubmitFailure(tuple, reservationRef, {
+						authorityRef: "protected-parent-closed", evidenceSha256: hashText(JSON.stringify([reservationRef, name, "no-send-transition"])),
+					});
+				}
+			} catch { /* Inability to prove a clean failure leaves the original reservation in place. */ }
+		}
+		throw error;
 	} finally {
 		portForward?.child.kill("SIGTERM");
 		const privateCleanup = rm(privateDirectory, { recursive: true, force: true }).then(() => true, () => false);
-		if (trackOwnedResources) {
+		if (!preserveOriginal && trackOwnedResources) {
 			let cleanupFailed = [...identities.values()].some((entry) => entry.uid === null);
 			// An unknown create response cannot justify removing the network boundary around a possibly running Pod.
 			const uncertainPod = identities.has("Pod") && !owned.has("Pod");
@@ -1212,11 +1318,16 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				}
 			}
 			if (cleanupFailed) throw new Error("PREFLIGHT_CLEANUP_FAILED");
-		} else {
+		} else if (!preserveOriginal) {
 			try { run([...kubeArgs, "delete", "pod", name, "--ignore-not-found", "--wait=false"]); } catch {}
 			try { run([...kubeArgs, "delete", "secret", secretName, "--ignore-not-found"]); } catch {}
 		}
 		if (!await privateCleanup) throw new Error("PREFLIGHT_PRIVATE_CLEANUP_FAILED");
+		if (successfulSubmissionRef && protectedMeasurement) {
+			const { store, tuple } = protectedMeasurement;
+			await store.recordCleanupEvidence(tuple, successfulSubmissionRef, (await privateBytes(identityFile)).toString("base64"));
+			await noteProtectedAdoption(tuple, successfulSubmissionRef);
+		}
 	}
 	return sessionCompute;
 }

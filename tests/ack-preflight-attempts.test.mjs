@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import {
@@ -8,6 +9,11 @@ import {
 	measurementTupleKey,
 } from "../deploy/ack/preflight-attempts.ts";
 import { unpack } from "../deploy/ack/preflight-results.ts";
+import { recordProtectedLegacyCutover } from "../deploy/ack/production-preflight-cutover.ts";
+import {
+	bindProtectedPreflightChild,
+	createProtectedPreflightSubmit,
+} from "../deploy/ack/template-preflight-submit.ts";
 
 const tuple = {
 	schemaVersion: 1,
@@ -209,12 +215,23 @@ test("a confirmed failed model attempt retains the original acceptance across wo
 		evidenceSha256: "3".repeat(64),
 	};
 	await first.recordAcceptance(tuple, submission.ref, accepted);
+	const failure = Buffer.from(
+		JSON.stringify({
+			podUid: "pod-1",
+			executionId: "operation-1",
+			submitStatus: "failed",
+		}),
+	);
 	const terminal = {
 		outcome: "failed",
-		evidenceRef: "original-failure-receipt",
-		evidenceSha256: "4".repeat(64),
+		evidenceRef: "terminal-failure",
+		evidenceSha256: createHash("sha256").update(failure).digest("hex"),
 	};
-	await first.recordTerminal(tuple, submission.ref, terminal);
+	await first.recordFailureEvidence(
+		tuple,
+		submission.ref,
+		failure.toString("base64"),
+	);
 	const restarted = createPreflightAttemptStore(request);
 	assert.equal(
 		(await restarted.prepare(tuple, { ...origin, run: "124" })).status,
@@ -223,6 +240,7 @@ test("a confirmed failed model attempt retains the original acceptance across wo
 	const retained = (await restarted.read(tuple)).attempt.submission;
 	assert.deepEqual(retained.accepted, accepted);
 	assert.deepEqual(retained.terminal, terminal);
+	assert.equal(retained.failure, failure.toString("base64"));
 	await assert.rejects(
 		restarted.recordAcceptance(tuple, submission.ref, {
 			...accepted,
@@ -274,6 +292,55 @@ test("a legacy attempt with a known origin keeps its pointer for read-only recon
 		status: "legacy-unknown",
 		original: origin,
 	});
+});
+
+test("a cutover declaration cannot release the tuple while its original writer job is still live", async () => {
+	const { request } = secret();
+	const store = createPreflightAttemptStore(request);
+	const oldSha = "7".repeat(40);
+	const executorSha = "8".repeat(40);
+	const proof = {
+		schemaVersion: 1,
+		kind: "agent-infra-production-preflight-cutover",
+		executorSha,
+		...cutover,
+		legacyRuns: [{ run: 120, attempt: 1, executorSha: oldSha }],
+		measurements: { [measurementTupleKey(tuple)]: "no-prior-attempt" },
+		unknownRanges: [],
+	};
+	let status = "in_progress";
+	const native = {
+		json(path) {
+			if (path.startsWith("actions/workflows/"))
+				return { id: 10, path: ".github/workflows/deploy-production.yml" };
+			if (path === "actions/runs/120/attempts/1/jobs")
+				return { jobs: [{ status }], total_count: 1 };
+			assert.equal(path, "actions/runs/120/attempts/1");
+			return {
+				id: 120,
+				run_attempt: 1,
+				head_sha: oldSha,
+				workflow_id: 10,
+				head_branch: "main",
+				event: "workflow_dispatch",
+				status: "completed",
+			};
+		},
+	};
+	await assert.rejects(
+		recordProtectedLegacyCutover(proof, executorSha, [tuple], native, store),
+		/PREFLIGHT_CUTOVER_ORIGINAL_RUN_UNCONFIRMED/u,
+	);
+	assert.equal((await store.read(tuple)).status, "legacy-unverified");
+	status = "completed";
+	await recordProtectedLegacyCutover(
+		proof,
+		executorSha,
+		[tuple],
+		native,
+		store,
+	);
+	assert.equal((await store.read(tuple)).status, "available");
 });
 
 const kubeconfig = process.env.AGENT_INFRA_PREFLIGHT_CAS_KUBECONFIG;
@@ -451,6 +518,30 @@ test("a full or unreadable Secret yields no new intent or send authority", async
 	);
 });
 
+test("an eligible target reserves final evidence space before starting its worker", async () => {
+	const fixture = secret();
+	const current = createPreflightAttemptStore(fixture.request);
+	await current.recordLegacyResolution(tuple, {
+		...cutover,
+		outcome: "no-prior-attempt",
+	});
+	const large = createPreflightAttemptStore(async (args, input) => {
+		assert.equal(
+			args[0],
+			"get",
+			"an unreservable measurement must not mutate Kubernetes",
+		);
+		const object = JSON.parse(await fixture.request(args, input));
+		object.data["other-data"] = Buffer.alloc(960 * 1024).toString("base64");
+		return JSON.stringify(object);
+	});
+	await assert.rejects(
+		large.prepare(tuple, origin),
+		/PREFLIGHT_ATTEMPT_STORE_FULL/u,
+	);
+	assert.equal((await current.read(tuple)).status, "available");
+});
+
 test("success and the actual adoption files survive a lost terminal CAS response together", async () => {
 	const fixture = secret();
 	const first = createPreflightAttemptStore(fixture.request);
@@ -473,26 +564,42 @@ test("success and the actual adoption files survive a lost terminal CAS response
 		hostSessionRef: "original-host-session",
 		evidenceSha256: "3".repeat(64),
 	});
+	const capacity = Buffer.from("{}").toString("base64");
+	const capacityDigest = createHash("sha256").update("{}").digest("hex");
+	const capacityPath = `evidence/capacity/${capacityDigest}.json`;
+	const candidate = Buffer.from(
+		JSON.stringify({ executionId: "operation-1", validUntil: Date.now() - 1 }),
+	).toString("base64");
+	await first.recordEvidence(tuple, submission.ref, {
+		candidate,
+		model: capacity,
+		validation: capacity,
+		capacity,
+		ownership: capacity,
+	});
+	await first.recordCleanupEvidence(tuple, submission.ref, capacity);
 	const files = [
 		"api/template-validation-codex.json",
 		"worker/execution-capacity-profiles.json",
 		"evidence/template-validation/codex/preflight.json",
 		"evidence/template-validation/codex/candidate.json",
-		`evidence/capacity/${"1".repeat(64)}.json`,
 	];
 	const snapshot = {
 		source: tuple.appSource,
 		capacity: "2".repeat(64),
 		codexOnly: true,
-		files: Object.fromEntries(
-			files.map((file) => [file, Buffer.from(file).toString("base64")]),
-		),
+		files: {
+			...Object.fromEntries(
+				files.map((file) => [file, Buffer.from(file).toString("base64")]),
+			),
+			[capacityPath]: capacity,
+		},
 	};
 	fixture.loseNextPatchResponse();
 	await first.recordCompleted(
 		tuple,
 		submission.ref,
-		{ evidenceRef: "original-completion", evidenceSha256: "3".repeat(64) },
+		{ evidenceRef: "original-completion", evidenceSha256: capacityDigest },
 		snapshot,
 	);
 	const restarted = createPreflightAttemptStore(fixture.request);
@@ -504,5 +611,184 @@ test("success and the actual adoption files survive a lost terminal CAS response
 	assert.equal(
 		(await restarted.prepare(tuple, { ...origin, run: "124" })).status,
 		"existing",
+	);
+	const newOrigin = {
+		...origin,
+		run: "124",
+		validationId: "renewed-validation",
+	};
+	const renewed = await restarted.renewCompleted(
+		tuple,
+		newOrigin,
+		submission.ref,
+	);
+	assert.equal(renewed.status, "prepared");
+	assert.notEqual(renewed.attempt.reservationRef, attempt.reservationRef);
+	assert.equal(
+		(await first.renewCompleted(tuple, newOrigin, submission.ref)).status,
+		"existing",
+	);
+});
+
+test("a lost Runtime response leaves the original submission and forbids a second model POST", async (t) => {
+	const fixture = secret();
+	const store = createPreflightAttemptStore(fixture.request);
+	await store.recordLegacyResolution(tuple, {
+		...cutover,
+		outcome: "no-prior-attempt",
+	});
+	const { attempt } = await store.prepare(tuple, origin);
+	let posts = 0;
+	const runtime = createServer((request, response) => {
+		assert.equal(request.method, "POST");
+		assert.equal(request.url, "/internal/runtime/v4/turns");
+		posts++;
+		request.socket.destroy();
+		response.destroy();
+	});
+	await new Promise((resolve) => runtime.listen(0, "127.0.0.1", resolve));
+	t.after(() => runtime.close());
+	const send = (body) =>
+		fetch(
+			`http://127.0.0.1:${runtime.address().port}/internal/runtime/v4/turns`,
+			{
+				method: "POST",
+				body: JSON.stringify(body),
+			},
+		);
+	const bind = (store) =>
+		createProtectedPreflightSubmit({
+			store,
+			tuple,
+			reservationRef: attempt.reservationRef,
+			podUid: "original-pod",
+			validationSessionId: "original-session",
+			send,
+			readAcceptance: () =>
+				assert.fail("a lost response cannot prove acceptance"),
+		});
+	const request = {
+		operationId: "operation-1",
+		requestDigest: "2".repeat(64),
+		body: { operationId: "operation-1" },
+	};
+	const childCall = async (owner) => {
+		const module = new URL(
+			"../deploy/ack/template-preflight-submit.ts",
+			import.meta.url,
+		).href;
+		const child = spawn(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`
+			import { requestProtectedPreflightSubmit } from ${JSON.stringify(module)};
+			try { await requestProtectedPreflightSubmit(${JSON.stringify(request)}); } catch (error) {
+				process.stderr.write(error.message);
+				process.exitCode = 1;
+			} finally { process.disconnect(); }
+		`,
+			],
+			{ stdio: ["ignore", "ignore", "pipe", "ipc"] },
+		);
+		t.after(() => child.kill());
+		const stop = bindProtectedPreflightChild(child, bind(owner));
+		let diagnostics = "";
+		child.stderr.on("data", (data) => {
+			diagnostics += data;
+		});
+		const code = await new Promise((resolve) => child.once("close", resolve));
+		stop();
+		assert.equal(code, 1);
+		assert.match(diagnostics, /PREFLIGHT_PROTECTED_PARENT_UNAVAILABLE/u);
+	};
+	await childCall(store);
+	await childCall(createPreflightAttemptStore(fixture.request));
+	assert.equal(posts, 1);
+	assert.equal(
+		(await store.read(tuple)).attempt.submission.actual.podUid,
+		"original-pod",
+	);
+});
+
+test("the real child receives Host acceptance only after the parent has stored it", async (t) => {
+	const fixture = secret();
+	const store = createPreflightAttemptStore(fixture.request);
+	await store.recordLegacyResolution(tuple, {
+		...cutover,
+		outcome: "no-prior-attempt",
+	});
+	const { attempt } = await store.prepare(tuple, origin);
+	const accepted = {
+		operationId: "operation-1",
+		hostSessionRef: "original-host-session",
+	};
+	let posts = 0;
+	const runtime = createServer(async (request, response) => {
+		assert.equal(request.url, "/internal/runtime/v4/turns");
+		posts++;
+		const submitted = (await store.read(tuple)).attempt.submission;
+		assert.equal(submitted.actual.operationId, accepted.operationId);
+		assert.equal(submitted.accepted, undefined);
+		response.setHeader("Content-Type", "application/json");
+		response.end(JSON.stringify(accepted));
+	});
+	await new Promise((resolve) => runtime.listen(0, "127.0.0.1", resolve));
+	t.after(() => runtime.close());
+	const submit = createProtectedPreflightSubmit({
+		store,
+		tuple,
+		reservationRef: attempt.reservationRef,
+		podUid: "original-pod",
+		validationSessionId: "original-session",
+		send: async (body) => {
+			const response = await fetch(
+				`http://127.0.0.1:${runtime.address().port}/internal/runtime/v4/turns`,
+				{
+					method: "POST",
+					body: JSON.stringify(body),
+				},
+			);
+			return response.json();
+		},
+		readAcceptance: (value, operationId) => {
+			assert.equal(value.operationId, operationId);
+			return {
+				hostSessionRef: value.hostSessionRef,
+				evidence: JSON.stringify(value),
+			};
+		},
+	});
+	const module = new URL(
+		"../deploy/ack/template-preflight-submit.ts",
+		import.meta.url,
+	).href;
+	const child = spawn(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			`
+		import { requestProtectedPreflightSubmit } from ${JSON.stringify(module)};
+		const accepted = await requestProtectedPreflightSubmit({ operationId: "operation-1", requestDigest: "2".repeat(64), body: { operationId: "operation-1" } });
+		process.send({ observed: accepted }, () => process.disconnect());
+	`,
+		],
+		{ stdio: ["ignore", "ignore", "pipe", "ipc"] },
+	);
+	t.after(() => child.kill());
+	const stop = bindProtectedPreflightChild(child, submit);
+	let seen;
+	child.on("message", ({ observed }) => {
+		if (observed) seen = observed;
+	});
+	assert.equal(await new Promise((resolve) => child.once("close", resolve)), 0);
+	stop();
+	assert.equal(posts, 1);
+	assert.deepEqual(seen, accepted);
+	assert.equal(
+		(await store.read(tuple)).attempt.submission.accepted.hostSessionRef,
+		accepted.hostSessionRef,
 	);
 });
