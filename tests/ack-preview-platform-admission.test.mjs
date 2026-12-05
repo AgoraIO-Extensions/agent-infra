@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -75,7 +75,7 @@ for (const slot of ["p2", "p5"]) {
 	);
 }
 
-test("preview platform access checks only the installed contracts selected by the Helm values", (t) => {
+test("preview platform access checks only the installed contracts selected by the Worker configuration", async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "preview-platform-access-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	for (const [id, session, operations, clusterReads] of [
@@ -87,6 +87,24 @@ test("preview platform access checks only the installed contracts selected by th
 	]) {
 		const namespace = `agent-infra-preview-${id}`;
 		const target = { id, namespace, laneRoot: root };
+		const envPath = join(root, "environments", id);
+		const configPath = join(root, ".secrets", id, "config", "operations");
+		mkdirSync(envPath, { recursive: true });
+		mkdirSync(configPath, { recursive: true });
+		writeFileSync(join(envPath, "certificate.json"), "{}", { mode: 0o600 });
+		const worker = {
+			schemaVersion: 2,
+			enabled: operations,
+			scope: { namespace },
+			readCluster: clusterReads,
+		};
+		const writeWorker = () =>
+			writeFileSync(
+				join(configPath, "configuration.json"),
+				JSON.stringify(worker),
+				{ mode: 0o600 },
+			);
+		writeWorker();
 		const values = {
 			sessionRuntimeScheduling: {
 				enabled: session,
@@ -138,9 +156,18 @@ test("preview platform access checks only the installed contracts selected by th
 		};
 		writeFileSync(join(root, `values-${id}.yaml`), JSON.stringify(values));
 		writeFileSync(join(root, `values-generic-chart-${id}.yaml`), "{}");
-		const verify = () =>
+		const verify = async () =>
 			verifyPreviewPlatformAccess(target, chart, root, process.env, kube);
-		assert.doesNotThrow(verify);
+		await assert.doesNotReject(verify);
+		if (id === "p1") {
+			// The installer grant remains, while the generic overlay suppresses chart ownership.
+			writeFileSync(
+				join(root, "values-generic-chart-p1.yaml"),
+				'{"operations":{"clusterReads":false}}',
+			);
+			reads.length = 0;
+			await assert.doesNotReject(verify);
+		}
 		assert.deepEqual(reads, [
 			...(clusterReads
 				? ["ClusterRole", "ClusterRoleBinding"]
@@ -151,28 +178,41 @@ test("preview platform access checks only the installed contracts selected by th
 		]);
 		if (session || clusterReads) {
 			owner = "p5";
-			assert.throws(verify, /PREVIEW_PLATFORM_ACCESS_INVALID/);
+			await assert.rejects(verify, /PREVIEW_PLATFORM_ACCESS_INVALID/);
 		}
 		if (clusterReads) {
 			owner = id;
 			values.operations.namespacePrefixedRoleName = false;
 			writeFileSync(join(root, `values-${id}.yaml`), JSON.stringify(values));
-			assert.throws(verify, /PREVIEW_PLATFORM_TEMPLATE_INVALID/);
+			await assert.rejects(verify, /PREVIEW_PLATFORM_TEMPLATE_INVALID/);
 			values.operations.namespacePrefixedRoleName = true;
-			values.operations.clusterReads = false;
+			worker.readCluster = false;
+			writeWorker();
 			for (const enableOperations of [true, false]) {
 				values.operations.enabled = enableOperations;
 				writeFileSync(
 					join(root, "values-" + id + ".yaml"),
 					JSON.stringify(values),
 				);
-				assert.throws(verify, /PREVIEW_PLATFORM_ACCESS_INVALID/);
+				await assert.rejects(verify, /PREVIEW_PLATFORM_ACCESS_INVALID/);
 			}
 			saved.delete("ClusterRoleBinding/" + namespace + "-operations");
 			forbidden = true;
-			assert.throws(verify, /fixture forbidden/);
+			await assert.rejects(verify, /fixture forbidden/);
 			forbidden = false;
-			assert.doesNotThrow(verify);
+			await assert.doesNotReject(verify);
+			values.operations.enabled = true;
+			writeFileSync(
+				join(root, "values-" + id + ".yaml"),
+				JSON.stringify(values),
+			);
+			worker.readCluster = "true";
+			writeWorker();
+			await assert.rejects(verify, /PREVIEW_OPERATIONS_CONFIGURATION_INVALID/);
+			worker.readCluster = true;
+			worker.scope.namespace = "agent-infra-preview-p4";
+			writeWorker();
+			await assert.rejects(verify, /PREVIEW_OPERATIONS_CONFIGURATION_INVALID/);
 		}
 	}
 });

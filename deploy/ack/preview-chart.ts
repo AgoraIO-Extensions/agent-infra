@@ -101,7 +101,7 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 			Object.keys(secret.data).length === 1, invalidInitialization);
 		try {
 			const installationId = values.values.postgres.bootstrapInstallationId;
-			const { sql, adminRole } = initializationFromResources(documents, documents, namespace, installationId);
+			const { sql, adminRole } = initializationFromResources(documents, documents, namespace, installationId, { exactConsumerValues: true });
 			const regenerated = previewDatabaseInitializationScript(sql, installationId, adminRole);
 			assert(Buffer.from(regenerated).toString("base64") === expected);
 		} catch {
@@ -109,9 +109,17 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 			throw new Error(invalidInitialization);
 		}
 	}
+	const worker = documents.find(object => object.kind === "Deployment" && object.metadata.name === "agent-infra-worker");
+	const workerPod = worker?.spec?.template?.spec;
+	const workerContainer = workerPod?.containers?.find((item: any) => item.name === "platform-worker");
+	if (workerContainer?.env?.some((entry: any) => entry.name === "AGENT_INFRA_OPERATIONS_CONFIG_FILE")) {
+		const expected = values.values.configuration.operations?.["configuration.json"];
+		const volume = workerPod.volumes?.find((entry: any) => entry.name === "operations-configuration");
+		const secret = documents.find(object => object.kind === "Secret" && object.metadata.name === volume?.secret?.secretName);
+		assert(expected && secret?.data?.["configuration.json"] === expected, "PREVIEW_OPERATIONS_CONFIGURATION_INVALID");
+	}
 	if (skillHubEnabled) {
-		const worker = documents.find(object => object.kind === "Deployment" && object.metadata.name === "agent-infra-worker");
-		const containers = worker?.spec?.template?.spec?.containers?.filter((item: any) => item.name === "platform-worker");
+		const containers = workerPod?.containers?.filter((item: any) => item.name === "platform-worker");
 		const variables = (name: string) => containers?.[0]?.env?.filter((entry: any) => entry.name === name);
 		const initImage = variables("PLATFORM_WORKER_SKILL_INIT_IMAGE");
 		const required = variables("PLATFORM_WORKER_SKILL_MATERIALIZATION_REQUIRED");

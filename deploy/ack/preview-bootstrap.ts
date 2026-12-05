@@ -165,7 +165,7 @@ function prepareNamespace(slot: PreviewInstallationSlot, kube: Client, writer: W
 	return { slot: selected, state: replacement ? "replacement-prepared" as const : "namespace-prepared" as const, namespace, namespaceUid: current.uid, sourceSha };
 }
 
-export function bootstrapPreviewInstallation(slot: PreviewInstallationSlot, work: string, env: NodeJS.ProcessEnv, kube: Client) {
+export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot, work: string, env: NodeJS.ProcessEnv, kube: Client) {
 	const selected = previewSlot(slot.id);
 	const { namespace, release, cluster, productionHosts } = loadPreviewLane(slot);
 	const writer = hostedWriter(env);
@@ -187,7 +187,7 @@ export function bootstrapPreviewInstallation(slot: PreviewInstallationSlot, work
 	const { deployAccess, statusAccess } = validatePreviewRoleBindings(slot, kube);
 	runPreviewCertificate(["check", selected, namespace, certificate], env);
 	assert(env.AGENT_INFRA_CHART_DIR, invalid);
-	verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, env.AGENT_INFRA_CHART_DIR, work, env, kube);
+	await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, env.AGENT_INFRA_CHART_DIR, work, env, kube);
 	verifyClusterObjects(namespace, release, kube);
 
 	const read = () => readNamespaceMetadata(kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]), installed);

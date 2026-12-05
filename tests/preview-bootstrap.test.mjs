@@ -120,8 +120,6 @@ function fixture(t, id) {
 	const keys = [
 		["MutatingAdmissionPolicy", namespace + "-session-eci"],
 		["MutatingAdmissionPolicyBinding", namespace + "-session-eci"],
-		["ClusterRole", namespace + "-operations"],
-		["ClusterRoleBinding", namespace + "-operations"],
 	];
 	const clusterRoles = new Map(
 		keys.map(([kind, name]) => [
@@ -277,9 +275,9 @@ esac
 }
 
 for (const slot of ["p2", "p5"]) {
-	test(`${slot} bootstrap creates, binds, and marks ready only the selected installation`, (t) => {
+	test(`${slot} bootstrap creates, binds, and marks ready only the selected installation`, async (t) => {
 		const f = fixture(t, slot);
-		assert.equal(f.main(), f.uid);
+		assert.equal(await f.main(), f.uid);
 		assert.deepEqual(f.calls, [
 			"create namespace",
 			"deploy access",
@@ -291,12 +289,12 @@ for (const slot of ["p2", "p5"]) {
 	});
 }
 
-test("a production RoleBinding cannot be applied by a prepared p2 bootstrap", (t) => {
+test("a production RoleBinding cannot be applied by a prepared p2 bootstrap", async (t) => {
 	const f = fixture(t, "p2");
 	const access = JSON.parse(readFileSync(f.accessFile));
 	access.metadata.namespace = "agent-infra";
 	writeFileSync(f.accessFile, JSON.stringify(access));
-	assert.throws(f.main, /PREVIEW_BOOTSTRAP_ACCESS_INVALID/);
+	await assert.rejects(f.main, /PREVIEW_BOOTSTRAP_ACCESS_INVALID/);
 	assert.deepEqual(f.calls, []);
 });
 

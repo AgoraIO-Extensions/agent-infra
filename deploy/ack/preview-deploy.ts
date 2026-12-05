@@ -401,7 +401,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				const prepared = restorePreviewMaterial(slot, expectedUid);
 				appendFileSync(fd, "bootstrap\n");
 				assertMaterialsCurrent?.();
-				const uid = bootstrapPreviewInstallation(slot, work, env, kube);
+				const uid = await bootstrapPreviewInstallation(slot, work, env, kube);
 				assertEvidenceCurrent();
 				persistPreviewMaterial(slot, prepared);
 				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, assertMaterialsCurrent });

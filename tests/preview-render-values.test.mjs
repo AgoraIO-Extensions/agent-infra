@@ -403,7 +403,7 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 	const platformUrl =
 		"postgresql://platform:fixture-platform-password@" + pg + "/platform";
 	const directoryMigrationUrl =
-		"postgresql://directory_migration:fixture-migration-password@" +
+		"postgresql://directory_migration:fixture-migration%40password%25@" +
 		pg +
 		"/directory";
 	const directoryUrl =
@@ -470,7 +470,28 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 	for (const [, , path, value] of materials) f.material(path, value);
 
 	await assert.doesNotReject(render);
-	for (const [kind, name, key, value] of [
+	for (const [index, [kind, name, key, value]] of [
+		["Secret", adminSecret, "password", "fixture-admin-password\n"],
+		["Secret", adminSecret, "password", "\ufefffixture-admin-password"],
+		["Secret", directoryMigrationDatabase, "url", " " + directoryMigrationUrl],
+		[
+			"Secret",
+			directoryMigrationDatabase,
+			"url",
+			directoryMigrationUrl.replace(/\/directory$/u, "/%64irectory"),
+		],
+		[
+			"Secret",
+			database,
+			"url",
+			platformUrl.replace(/\/platform$/u, "/%70latform"),
+		],
+		[
+			"Secret",
+			directoryDatabase,
+			"url",
+			directoryUrl.replace(/\/directory$/u, "/%64irectory"),
+		],
 		[
 			"Secret",
 			database,
@@ -481,7 +502,7 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 			"Secret",
 			directoryMigrationDatabase,
 			"url",
-			directoryMigrationUrl.replace("/directory", "/wrong_db"),
+			directoryMigrationUrl.replace(/\/directory$/u, "/wrong_db"),
 		],
 		[
 			"Secret",
@@ -498,6 +519,13 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 			"url",
 			directoryUrl.replace(f.namespace, "agent-infra-preview-p3"),
 		],
+		["Secret", database, "url", platformUrl.replace(pg, pg + ":5433")],
+		[
+			"Secret",
+			database,
+			"url",
+			platformUrl.replace(pg, pg + ",agent-infra-preview-p3"),
+		],
 		[
 			"Job",
 			"agent-infra-directory-migration",
@@ -511,7 +539,7 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 			initFile,
 			"fixture-chart-overlay-replacement",
 		],
-	]) {
+	].entries()) {
 		mutateRendered = (objects) => {
 			const object = objects.find(
 				(item) => item.kind === kind && item.metadata.name === name,
@@ -523,9 +551,13 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 					(item) => item.name === key,
 				).value = value;
 		};
-		await assert.rejects(render, {
-			message: "PREVIEW_POSTGRES_INITIALIZATION_INVALID",
-		});
+		await assert.rejects(
+			render,
+			{
+				message: "PREVIEW_POSTGRES_INITIALIZATION_INVALID",
+			},
+			"invalid rendered database case " + index,
+		);
 	}
 	mutateRendered = (objects) => {
 		const postgres = objects.find(
@@ -542,7 +574,6 @@ test("preview Helm retains Operations consumption while leaving approved cluster
 	const f = fixture(t, "p2");
 	const host = "preview-p2.example.test";
 	const ingressClassName = "p2-approved-nginx";
-	const secretName = "approved-operations-config";
 	f.setLane({
 		...f.lane,
 		productionHosts: ["prod.example.test"],
@@ -562,16 +593,16 @@ test("preview Helm retains Operations consumption while leaving approved cluster
 	});
 	const protectedValues = {
 		ingress: { enabled: true, className: ingressClassName },
+		configuration: { enabled: true },
 		operations: {
 			enabled: true,
 			clusterReads: true,
 			namespacePrefixedRoleName: true,
-			configurationSecret: secretName,
 		},
 	};
 	f.config("values-p2.yaml", protectedValues);
 	f.config("values-generic-chart-p2.yaml", {});
-	f.config("environments/p2/certificate.json", {
+	const overlay = {
 		publicOrigin: "https://" + host,
 		ingress: { host, tlsSecret: "preview-tls" },
 		certificates: [
@@ -582,6 +613,14 @@ test("preview Helm retains Operations consumption while leaving approved cluster
 				clusterIssuer: "test-issuer",
 			},
 		],
+	};
+	const overlayPath = "environments/p2/certificate.json";
+	f.config(overlayPath, overlay);
+	f.material("config/operations/configuration.json", {
+		schemaVersion: 2,
+		enabled: true,
+		readCluster: true,
+		scope: { namespace: f.namespace, clusterId: "test-cluster" },
 	});
 	const render = () =>
 		renderPreviewChart({
@@ -627,8 +666,19 @@ test("preview Helm retains Operations consumption while leaving approved cluster
 	assert.equal(
 		worker.volumes.find(({ name }) => name === "operations-configuration")
 			.secret.secretName,
-		secretName,
+		result.values.values.operations.configurationSecret,
 	);
+	f.config(overlayPath, {
+		...overlay,
+		configuration: {
+			operations: {
+				"configuration.json":
+					Buffer.from('{"enabled":false}').toString("base64"),
+			},
+		},
+	});
+	await assert.rejects(render, /PREVIEW_OPERATIONS_CONFIGURATION_INVALID/);
+	f.config(overlayPath, overlay);
 	protectedValues.operations.enabled = false;
 	f.config("values-p2.yaml", protectedValues);
 	await assert.rejects(render, (error) =>

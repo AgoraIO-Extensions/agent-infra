@@ -18,6 +18,7 @@
 从原密码计算 PostgreSQL SCRAM verifier。初始化会话关闭语句及错误详情日志，并在重新连接后重设这些选项。
 内置 PostgreSQL 的初始化 Secret 只含 `01-roles.sql`。写入 PGDATA 前，执行器使用最终渲染的管理员、
 Platform、目录迁移和目录运行数据库 Secret 引用复算脚本，并核对目录运行角色、目标 Service、挂载与脚本内容。
+管理员密码以容器收到的原始字节校验。三个 PostgreSQL 客户端按原样读取数据库名，URL 中的用户名和密码按客户端规则解码。
 初始化完成后在 `postgres` 中记录安装 ID。
 新安装的 PostgreSQL startup probe 读取该标记，首次 SQL 失败后以相同数据卷重启也无法通过探针。
 
@@ -65,9 +66,9 @@ enforcer 配置。空槽首装先按工作流 Spec §10.2 运行 `prepare-namesp
 
 IngressClass 来自所选槽位的有效保护配置，Chart 渲染和 Worker 回读均与该值比对。启用内置 PostgreSQL 时，
 `images.postgres` 固定为所选环境的共享原仓库 PostgreSQL digest。预览 Registry 拉取检查继续核对该槽位的发布镜像。
-显式批准 Operations 集群读取时，预检核对同槽位预置的集群角色及绑定。禁用集群读取时，
-预检只读确认安装者的同槽位绑定已移除，绑定仍存在或不可读均阻止升级。预览 Helm 只管理 namespace 内的
-Operations 资源，Worker 继续读取所选 Operations 配置。
+预检按最终启用的 Operations 和所选 Worker 配置的 `readCluster` 核对同槽位预置的集群角色及绑定。
+禁用集群读取时，预检只读确认安装者的同槽位绑定已移除，绑定仍存在或不可读均阻止升级。预览 Helm 只管理 namespace 内的
+Operations 资源，并核对 Worker 挂载的配置来自所选槽位。
 
 预览槽位配置 `platformApi.oidcClientSecretRef` 时，API 目录快照 Adapter 从
 `/var/run/agent-infra/directory-snapshot/read-token` 读取同槽位 `secrets.directoryRuntime` 的 `read-token`。
