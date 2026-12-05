@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import type {
-	SessionRecoveryBindingV1,
-	SessionRecoveryConclusionV1,
-	SessionRecoveryInstallationV1,
+import {
+	type SessionRecoveryBindingV1,
+	type SessionRecoveryConclusionV1,
+	type SessionRecoveryInstallationV1,
+	sameSessionRecoveryBindingV1,
 } from "@agent-infra/contracts/pilot";
 import postgres from "./observed-postgres.js";
 
@@ -18,17 +19,6 @@ const matchesPolicy = (
 ) =>
 	left.resourceConfigurationHash === right.resourceConfigurationHash &&
 	left.imageDigest === right.imageDigest;
-
-export function sameSessionRecoveryBindingV1(
-	left: SessionRecoveryBindingV1,
-	right: SessionRecoveryBindingV1,
-) {
-	return (
-		matchesPolicy(left, right) &&
-		left.compute === right.compute &&
-		left.sourceSha === right.sourceSha
-	);
-}
 
 type PolicyFact = {
 	id: string;

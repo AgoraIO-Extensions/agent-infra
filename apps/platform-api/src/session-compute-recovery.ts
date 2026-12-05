@@ -5,13 +5,11 @@ import {
 	SessionRecoveryInstallationV1Schema,
 	type SessionRecoveryRequestV1,
 	SessionRecoveryRequestV1Schema,
+	sameSessionRecoveryBindingV1,
 	sessionComputeRecoveryAudienceV1,
 	sessionComputeRecoveryPathV1,
 } from "@agent-infra/contracts/pilot";
-import {
-	createPostgresSessionComputeRecoveryReaderV1,
-	sameSessionRecoveryBindingV1,
-} from "@agent-infra/platform-store";
+import { createPostgresSessionComputeRecoveryReaderV1 } from "@agent-infra/platform-store";
 import { Hono } from "hono";
 import { createRemoteJWKSet, type JWTVerifyGetKey, jwtVerify } from "jose";
 import {

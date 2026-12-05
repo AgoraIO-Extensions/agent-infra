@@ -275,10 +275,7 @@ export {
 	PostgresSecretKeyRotationStoreV1,
 	SecretKeyRotationStoreError,
 } from "./secret-key-rotation.ts";
-export {
-	createPostgresSessionComputeRecoveryReaderV1,
-	sameSessionRecoveryBindingV1,
-} from "./session-compute-recovery.js";
+export { createPostgresSessionComputeRecoveryReaderV1 } from "./session-compute-recovery.js";
 export {
 	PostgresSessionOwnerSecretStoreV1,
 	type SessionOwnerSecretReferenceV1,

@@ -30,6 +30,18 @@ export type SessionRecoveryBindingV1 = z.infer<
 	typeof SessionRecoveryBindingV1Schema
 >;
 
+export function sameSessionRecoveryBindingV1(
+	left: SessionRecoveryBindingV1,
+	right: SessionRecoveryBindingV1,
+) {
+	return (
+		left.resourceConfigurationHash === right.resourceConfigurationHash &&
+		left.imageDigest === right.imageDigest &&
+		left.compute === right.compute &&
+		left.sourceSha === right.sourceSha
+	);
+}
+
 const bindings = z.array(SessionRecoveryBindingV1Schema).min(1).max(24);
 
 export const SessionRecoveryPlanV1Schema = z.strictObject({
