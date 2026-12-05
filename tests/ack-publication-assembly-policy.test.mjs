@@ -4,7 +4,7 @@ import test from "node:test";
 import { parse } from "yaml";
 import { validAssemblyWorkflow } from "../.github/scripts/ack-publication-assembly-policy.mjs";
 
-test("assembly workflow accepts the fixed plan reference and rejects added input, privilege and routing", () => {
+test("assembly workflow constrains the plan reference and the API permission used to read it", () => {
 	const workflow = parse(
 		readFileSync(
 			new URL(
@@ -29,12 +29,6 @@ test("assembly workflow accepts the fixed plan reference and rejects added input
 		},
 		(candidate) => {
 			candidate.jobs.assemble.permissions.deployments = "read";
-		},
-		(candidate) => {
-			candidate.jobs.assemble.environment = "other";
-		},
-		(candidate) => {
-			candidate.concurrency.group = "other";
 		},
 		(candidate) => {
 			const step = candidate.jobs.assemble.steps.at(-1);

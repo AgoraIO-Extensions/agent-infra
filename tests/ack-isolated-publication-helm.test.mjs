@@ -5,7 +5,9 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -30,12 +32,11 @@ const fixtureRepo = "AgoraIO-Extensions/agent-infra";
 const fixturePlanRun = "actions/runs/101/attempts/1";
 const fixturePlanCheck = "check-runs/201";
 const fixturePlanLog = "actions/jobs/201/logs";
-const fixturePlanSha = "a".repeat(40);
-const fixtureApplySha = "b".repeat(40);
-const fixtureAncestry = `compare/${fixturePlanSha}...${fixtureApplySha}?per_page=1`;
-const fixtureList = `actions/workflows/440870304/runs?branch=main&event=workflow_dispatch&status=success&head_sha=${fixturePlanSha}&per_page=20`;
 
-function githubEvidence(receipt) {
+function githubEvidence(receipt, { a: plan, b: current }) {
+	const fixturePlanSha = plan.sha;
+	const fixtureAncestry = `compare/${plan.sha}...${current.sha}?per_page=1`;
+	const fixtureList = `actions/workflows/440870304/runs?branch=main&event=workflow_dispatch&status=success&head_sha=${plan.sha}&per_page=20`;
 	const repo = { full_name: fixtureRepo, id: 456, owner: { id: 123 } };
 	const run = {
 		id: 101,
@@ -91,13 +92,81 @@ function githubEvidence(receipt) {
 		[fixturePlanLog]: `2026-05-08T09:00:00.0000000Z ${JSON.stringify(receipt)}`,
 		[`git/commits/${fixturePlanSha}`]: {
 			sha: fixturePlanSha,
-			tree: { sha: "c".repeat(40) },
+			tree: { sha: plan.tree },
 		},
 		[fixtureAncestry]: {
 			status: "ahead",
 			base_commit: { sha: fixturePlanSha },
 			merge_base_commit: { sha: fixturePlanSha },
 		},
+	};
+}
+
+function cliSources(directory, baselineReleaseHash, env) {
+	const root = join(directory, "executor");
+	const ack = join(root, "deploy", "ack");
+	mkdirSync(ack, { recursive: true });
+	const original = new URL("../deploy/ack/", import.meta.url);
+	const name = "isolated-publication-assembly.ts";
+	const entry = readFileSync(new URL(name, original), "utf8");
+	// Replace only the pinned real-history hash with the synthetic release's hash.
+	const cli = entry.replace(
+		/const originalReleaseHash = "[a-f0-9]{64}";/u,
+		`const originalReleaseHash = "${baselineReleaseHash}";`,
+	);
+	assert.notEqual(cli, entry);
+	writeFileSync(join(ack, name), cli);
+	writeFileSync(join(root, "package.json"), '{"type":"module"}\n');
+	symlinkSync(
+		fileURLToPath(new URL("../node_modules", import.meta.url)),
+		join(root, "node_modules"),
+	);
+	for (const path of [
+		"chart",
+		"configuration-source-preflight.ts",
+		"copy-helm-history.ts",
+		"github-oidc-credential.ts",
+		"isolated-maintenance.ts",
+		"isolated-publication-admission.ts",
+		"isolated-publication-drift.ts",
+		"isolated-publication-plan.ts",
+		"template-publication-deploy.ts",
+	])
+		symlinkSync(fileURLToPath(new URL(path, original)), join(ack, path));
+	const git = (...args) =>
+		execFileSync("git", ["-C", root, ...args], {
+			env,
+			encoding: "utf8",
+		}).trim();
+	git("init", "--quiet");
+	const commit = (message) => {
+		git("add", "--all");
+		git(
+			"-c",
+			"user.name=Assembly fixture",
+			"-c",
+			"user.email=assembly@example.invalid",
+			"commit",
+			"--quiet",
+			"--no-gpg-sign",
+			"-m",
+			message,
+		);
+		return {
+			sha: git("rev-parse", "HEAD"),
+			tree: git("rev-parse", "HEAD^{tree}"),
+		};
+	};
+	const a = commit("Synthetic original plan source");
+	writeFileSync(
+		join(root, "unrelated.txt"),
+		"A later main change outside assembly.\n",
+	);
+	const b = commit("Synthetic later apply source");
+	return {
+		sources: { a, b },
+		cliPath: realpathSync(join(ack, name)),
+		checkout: (sha) => git("checkout", "--quiet", "--detach", sha),
 	};
 }
 const registry = "hub.agoralab.co/server/eep/agent-infra/";
@@ -436,11 +505,13 @@ async function fixture(t) {
 	const createProbes = [];
 	const rolloutReads = [];
 	const reads = [];
+	let requestCount = 0;
 	const behavior = {};
 	const baselineReleaseHash = createHash("sha256")
 		.update(r29.data.release)
 		.digest("hex");
 	const server = createServer(async (request, response) => {
+		requestCount += 1;
 		const { pathname, searchParams } = new URL(request.url, "http://127.0.0.1");
 		const method = request.method;
 		if (method === "GET")
@@ -741,12 +812,38 @@ async function fixture(t) {
 		});
 	const bin = join(directory, "bin");
 	mkdirSync(bin);
+	const bindKubeconfig = `
+const configFlag = args.indexOf("--kubeconfig");
+if (configFlag === -1 && (process.argv[1].endsWith("/kubectl") || args[0] === "upgrade")) throw new Error("missing fixture kubeconfig");
+if (configFlag !== -1) {
+	const config = JSON.parse(require("node:fs").readFileSync(args[configFlag + 1], "utf8"));
+	const assert = require("node:assert/strict");
+	assert.equal(config.clusters[0].cluster.server, "https://kubernetes.default.svc");
+	assert.equal(config.users[0].user.exec.args[1], "assembly-fixture");
+	args[configFlag + 1] = ${JSON.stringify(kubeconfig)};
+}
+`;
+	const kubectl = execFileSync("which", ["kubectl"], {
+		encoding: "utf8",
+	}).trim();
+	writeFileSync(
+		join(bin, "kubectl"),
+		`#!/usr/bin/env node
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+${bindKubeconfig}
+const result = spawnSync(${JSON.stringify(kubectl)}, args, { stdio: "inherit" });
+process.exitCode = result.status ?? 1;
+`,
+		{ mode: 0o700 },
+	);
 	// Only the loopback fixture lacks an OpenAPI schema. Keep the production runner's subprocess adapter.
 	writeFileSync(
 		join(bin, "helm"),
 		`#!/usr/bin/env node
 const { spawnSync } = require("node:child_process");
 const args = process.argv.slice(2);
+${bindKubeconfig}
 if (args[0] === "upgrade") args.push("--disable-openapi-validation");
 if (args.includes("--dry-run=server") && process.env.FIXTURE_ASSEMBLY_RENDER_DRIFT === "true") {
 	const input = require("node:fs").readFileSync(0, "utf8");
@@ -763,59 +860,76 @@ process.exitCode = result.status ?? 1;
 `,
 		{ mode: 0o700 },
 	);
+	const { sources, cliPath, checkout } = cliSources(
+		directory,
+		baselineReleaseHash,
+		env,
+	);
+	const evidenceFor = (receipt) => githubEvidence(receipt, sources);
 	const evidenceFile = join(directory, "github-evidence.json");
+	const githubFixture = join(directory, "github-fixture.mjs");
+	writeFileSync(
+		githubFixture,
+		`
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const evidence = JSON.parse(readFileSync(${JSON.stringify(evidenceFile)}, "utf8"));
+const prefix = "https://api.github.com/repos/AgoraIO-Extensions/agent-infra/";
+globalThis.fetch = async (url, options) => {
+	assert.ok(url.startsWith(prefix));
+	const path = url.slice(prefix.length);
+	assert.equal(options.headers.Authorization, path.startsWith("check-runs/") ? undefined : "Bearer fixture-token");
+	assert.equal(options.redirect, path.endsWith("/logs") ? "follow" : "error");
+	if (!Object.hasOwn(evidence, path)) return { ok: false, url };
+	const body = path.endsWith("/logs") ? evidence[path] : JSON.stringify(evidence[path]);
+	return { ok: true, url, text: async () => body };
+};
+`,
+	);
 	let evidence = {};
 	const startOperation = (
 		operation,
 		approved = "",
 		source = "a",
 		reference = "",
+		mismatch = "",
 	) =>
 		new Promise((resolve, reject) => {
 			const writesBefore = writes.length;
 			const rolloutsBefore = rolloutReads.length;
-			const module = new URL(
-				"../deploy/ack/isolated-publication-assembly.ts",
-				import.meta.url,
-			).href;
+			const current = source === "a" ? sources.a : sources.b;
+			checkout(current.sha);
+			writeFileSync(
+				join(directory, "executor-commit.json"),
+				JSON.stringify({
+					sha: mismatch === "sha" ? sources.a.sha : current.sha,
+					tree: { sha: mismatch === "tree" ? sources.a.tree : current.tree },
+				}),
+			);
 			writeFileSync(evidenceFile, JSON.stringify(evidence));
 			const child = spawn(
 				process.execPath,
-				[
-					"--input-type=module",
-					"-e",
-					`
-			import { readFileSync } from "node:fs";
-			import { runAssemblyOperation } from ${JSON.stringify(module)};
-			const [kubeconfig, hash, operation, approved, source, reference, evidenceFile] = process.argv.slice(1);
-			const evidence = JSON.parse(readFileSync(evidenceFile, "utf8"));
-			const readEvidence = async (path, mode) => {
-				if (!Object.hasOwn(evidence, path)) throw new Error("missing GitHub API " + path);
-				if (mode === "log" && path.endsWith("/logs")) return evidence[path];
-				if (path.startsWith("check-runs/") !== (mode === "public")) throw new Error("wrong check-run transport");
-				return JSON.stringify(evidence[path]);
-			};
-			const repo = "AgoraIO-Extensions/agent-infra";
-			await runAssemblyOperation(kubeconfig, {
-				GITHUB_REPOSITORY: repo, GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main",
-				GITHUB_REF_PROTECTED: source === "untrusted" ? "false" : "true",
-				GITHUB_WORKFLOW_REF: repo + "/.github/workflows/assemble-ack-4405-publication.yml@refs/heads/main",
-				GITHUB_SHA: (source === "a" ? "a" : "b").repeat(40), GITHUB_REPOSITORY_OWNER_ID: "123", GITHUB_REPOSITORY_ID: "456", ACK_4405_PUBLICATION_COMMAND: operation, ACK_4405_PUBLICATION_PLAN: approved,
-				GITHUB_RUN_ID: operation === "plan" ? "101" : "102", GITHUB_RUN_ATTEMPT: "1", ACK_4405_PUBLICATION_PLAN_RUN: reference,
-			}, hash, (source === "a" ? "c" : "d").repeat(40), readEvidence).catch(error => { console.error(error.message); process.exitCode = 1; });
-		`,
-					kubeconfig,
-					baselineReleaseHash,
-					operation,
-					approved,
-					source,
-					reference,
-					evidenceFile,
-				],
+				["--import", githubFixture, cliPath],
 				{
 					env: {
 						...env,
 						PATH: `${bin}:${env.PATH}`,
+						RUNNER_TEMP: directory,
+						GH_TOKEN: "fixture-token",
+						KUBERNETES_OIDC_AUDIENCE: "assembly-fixture",
+						GITHUB_REPOSITORY: fixtureRepo,
+						GITHUB_EVENT_NAME: "workflow_dispatch",
+						GITHUB_REF: "refs/heads/main",
+						GITHUB_REF_PROTECTED: source === "untrusted" ? "false" : "true",
+						GITHUB_WORKFLOW_REF: `${fixtureRepo}/.github/workflows/assemble-ack-4405-publication.yml@refs/heads/main`,
+						GITHUB_SHA: current.sha,
+						GITHUB_REPOSITORY_OWNER_ID: "123",
+						GITHUB_REPOSITORY_ID: "456",
+						GITHUB_RUN_ID: operation === "plan" ? "101" : "102",
+						GITHUB_RUN_ATTEMPT: "1",
+						ACK_4405_PUBLICATION_COMMAND: operation,
+						ACK_4405_PUBLICATION_PLAN: approved,
+						ACK_4405_PUBLICATION_PLAN_RUN: reference,
 						KUBE_FEATURE_WatchListClient: "true",
 						FIXTURE_ASSEMBLY_RENDER_DRIFT: String(
 							behavior.renderDrift === true,
@@ -838,7 +952,7 @@ process.exitCode = result.status ?? 1;
 				if (code === 0) {
 					try {
 						const receipt = JSON.parse(stdout);
-						if (operation === "plan") evidence = githubEvidence(receipt);
+						if (operation === "plan") evidence = evidenceFor(receipt);
 						resolve(receipt);
 					} catch (error) {
 						reject(error);
@@ -860,6 +974,8 @@ process.exitCode = result.status ?? 1;
 	return {
 		invoke,
 		startOperation,
+		sources,
+		evidenceFor,
 		setEvidence: (value) => {
 			evidence = value;
 		},
@@ -873,6 +989,7 @@ process.exitCode = result.status ?? 1;
 		createProbes,
 		rolloutReads,
 		reads,
+		countRequests: () => requestCount,
 		behavior,
 		directory,
 	};
@@ -997,11 +1114,11 @@ test("the official plan from an earlier source applies with the exact permission
 	assert.equal(applied.status, "deployed");
 	assert.equal(applied.observedRevision, 30);
 	assert.equal(applied.plan, receipt.plan);
-	assert.equal(applied.executorSource, "b".repeat(40));
-	assert.equal(applied.executorTree, "d".repeat(40));
+	assert.equal(applied.executorSource, client.sources.b.sha);
+	assert.equal(applied.executorTree, client.sources.b.tree);
 	assert.deepEqual(applied.planExecutor, {
-		source: "a".repeat(40),
-		tree: "c".repeat(40),
+		source: client.sources.a.sha,
+		tree: client.sources.a.tree,
 		run: "101",
 		attempt: "1",
 	});
@@ -1159,7 +1276,17 @@ test("an unverifiable plan run or current source leaves the official entry at ze
 	const client = await fixture(t);
 	addFixtureSupply(client);
 	const receipt = await client.startOperation("plan");
-	const readCount = client.reads.length;
+	const requestCount = client.countRequests();
+	for (const mismatch of ["sha", "tree"]) {
+		await assert.rejects(
+			client.startOperation("plan", "", "b", "", mismatch),
+			/UNTRUSTED_SOURCE/,
+		);
+		await assert.rejects(
+			client.startOperation("apply", receipt.plan, "b", "101/1", mismatch),
+			/UNTRUSTED_SOURCE/,
+		);
+	}
 	for (const reference of ["999/1", "101/2", "102/1"]) {
 		await assert.rejects(
 			client.startOperation("apply", receipt.plan, "b", reference),
@@ -1204,8 +1331,8 @@ test("an unverifiable plan run or current source leaves the official entry at ze
 		},
 		(rows) => {
 			rows[fixturePlanLog] = rows[fixturePlanLog].replace(
-				fixturePlanSha,
-				fixtureApplySha,
+				client.sources.a.sha,
+				client.sources.b.sha,
 			);
 		},
 		(rows) => {
@@ -1215,10 +1342,12 @@ test("an unverifiable plan run or current source leaves the official entry at ze
 			delete rows[fixturePlanLog];
 		},
 		(rows) => {
-			rows[fixtureAncestry].status = "diverged";
+			rows[
+				`compare/${client.sources.a.sha}...${client.sources.b.sha}?per_page=1`
+			].status = "diverged";
 		},
 	]) {
-		const evidence = githubEvidence(receipt);
+		const evidence = client.evidenceFor(receipt);
 		alter(evidence);
 		client.setEvidence(evidence);
 		await assert.rejects(
@@ -1226,7 +1355,7 @@ test("an unverifiable plan run or current source leaves the official entry at ze
 			/PLAN_SOURCE_UNVERIFIED/,
 		);
 	}
-	assert.equal(client.reads.length, readCount);
+	assert.equal(client.countRequests(), requestCount);
 	assert.deepEqual(client.writes, []);
 });
 
@@ -1241,18 +1370,21 @@ test("an approved earlier-source plan still rejects render, write set and guard 
 	await assert.rejects(apply(), /MANIFEST_DRIFT/);
 	delete client.behavior.renderDrift;
 	client.setEvidence(
-		githubEvidence({ ...receipt, writes: receipt.writes.slice(1) }),
+		client.evidenceFor({ ...receipt, writes: receipt.writes.slice(1) }),
 	);
 	await assert.rejects(apply(), /PLAN_NOT_APPROVED/);
 	client.setEvidence(
-		githubEvidence({
+		client.evidenceFor({
 			...receipt,
 			planExecutor: { ...receipt.planExecutor, tree: "e".repeat(40) },
 		}),
 	);
 	await assert.rejects(apply(), /PLAN_NOT_APPROVED/);
-	client.setEvidence(githubEvidence(receipt));
-	installCreateGuard(client, { ...receipt, executorSource: fixtureApplySha });
+	client.setEvidence(client.evidenceFor(receipt));
+	installCreateGuard(client, {
+		...receipt,
+		executorSource: client.sources.b.sha,
+	});
 	await assert.rejects(apply(), /CREATE_GUARD_UNVERIFIED/);
 	assert.deepEqual(client.writes, []);
 });
@@ -1493,11 +1625,14 @@ test("the original approval, live identity and semantic scope are checked before
 test("a delete refusal after Helm starts preserves the original attempt for readback", async (t) => {
 	const client = await fixture(t);
 	addFixtureSupply(client);
-	const receipt = await client.startOperation("plan");
+	const planned = await client.startOperation("plan");
+	const prepared = await client.invoke(true);
+	const receipt = legacyApproval(client, planned, prepared.manifest);
+	client.setEvidence(client.evidenceFor(receipt));
 	installCreateGuard(client, receipt);
 	const removal = receipt.writes.find(({ verb }) => verb === "delete");
 	client.denied.add(`DELETE ${named("", "secrets", removal.name)}`);
-	// A digest-only same-source dispatch still reaches the original Helm attempt.
+	// A digest-only same-source dispatch using the legacy approval still reaches the original Helm attempt.
 	await assert.rejects(
 		client.startOperation("apply", receipt.plan),
 		/APPLY_UNKNOWN/,
@@ -1518,6 +1653,63 @@ test("a delete refusal after Helm starts preserves the original attempt for read
 		[],
 	);
 });
+
+function legacyApproval(client, planned, manifest) {
+	// The original receipt bound the plan commit as a string and omitted the executor tree and attempt.
+	const {
+		executorTree: _tree,
+		executorRun: _run,
+		executorAttempt: _attempt,
+		planExecutor: _plan,
+		...receipt
+	} = planned;
+	const supply = [
+		client.live.get(named("", "secrets", "ack4405-publication-assembly")),
+		client.live.get(named("", "secrets", "ack4405-publication-authority")),
+		client.live.get(named("", "configmaps", "ack4405-publication-ca")),
+		client.live.get(named("", "secrets", "ack4405-publication-tls")),
+	];
+	const settings = JSON.parse(
+		Buffer.from(supply[0].data["assembly.json"], "base64"),
+	);
+	const stamps = (objects) =>
+		objects.map(({ apiVersion, kind, metadata }) => [
+			[apiVersion, kind, metadata.namespace ?? "", metadata.name].join("/"),
+			metadata.uid,
+			metadata.resourceVersion,
+		]);
+	const before = JSON.stringify([
+		settings.target,
+		stamps(supply),
+		stamps([
+			client.live.get(named("", "secrets", history(29))),
+			...client.installed,
+			client.live.get(named("", "persistentvolumeclaims", settings.pvc.name)),
+		]),
+	]);
+	const hash = (value) => createHash("sha256").update(value).digest("hex");
+	return {
+		...receipt,
+		plan: hash(
+			JSON.stringify([
+				receipt.executorSource,
+				version,
+				release,
+				29,
+				client.baselineReleaseHash,
+				hash(
+					JSON.stringify(
+						assembly.assemblyValues(original, "fixture-publication"),
+					),
+				),
+				assembly.renderedHash(manifest),
+				before,
+				receipt.writes,
+				receipt.createGuard,
+			]),
+		),
+	};
+}
 
 function addFixtureSupply(client) {
 	const { directory, live, baselineReleaseHash } = client;

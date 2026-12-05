@@ -13,7 +13,7 @@ import { assertTarget } from "./isolated-maintenance.ts";
 import { assemblyCreateGuard, assemblyCreateGuardName, assemblyWriter, assertAssemblyCreateGuard } from "./isolated-publication-admission.ts";
 import { matchesManagedResource, verifyManagedReleaseObjects } from "./isolated-publication-drift.ts";
 import { assemblyExecutor, AssemblyPlanError, assemblyPlanReference, assemblyWorkflow, executorReceipt, githubAssemblyEvidence,
-	readAssemblyPlan, type ReadAssemblyEvidence } from "./isolated-publication-plan.ts";
+	readAssemblyPlan } from "./isolated-publication-plan.ts";
 import { renderedPolicy } from "./template-publication-deploy.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -628,8 +628,7 @@ async function localStatus(kubeconfig: string) {
 	console.log(JSON.stringify({ publicationId: id, status: status.data.status, counts: status.data.counts }));
 }
 
-export async function runAssemblyOperation(kubeconfig: string, env: NodeJS.ProcessEnv, baselineReleaseHash: string,
-	executorTree: string, readEvidence: ReadAssemblyEvidence = githubAssemblyEvidence(env.GH_TOKEN)) {
+async function runAssemblyOperation(kubeconfig: string, env: NodeJS.ProcessEnv, baselineReleaseHash: string, executorTree: string) {
 	assertAssemblySource(env);
 	const executor = assemblyExecutor(env, executorTree);
 	const operation = env.ACK_4405_PUBLICATION_COMMAND;
@@ -637,7 +636,8 @@ export async function runAssemblyOperation(kubeconfig: string, env: NodeJS.Proce
 	const planRun = env.ACK_4405_PUBLICATION_PLAN_RUN ?? "";
 	requireAssembly(operation === "apply" ? digestPattern.test(approved) && (!planRun || assemblyPlanReference.test(planRun)) :
 		operation === "plan" && approved === "" && planRun === "", "COMMAND_INVALID");
-	const originalPlan = operation === "apply" ? await readAssemblyPlan(planRun, approved, executor, env, readEvidence) : undefined;
+	const originalPlan = operation === "apply"
+		? await readAssemblyPlan(planRun, approved, executor, env, githubAssemblyEvidence(env.GH_TOKEN)) : undefined;
 	const scope = ["--kubeconfig", kubeconfig, "-n", namespace];
 	const kube = (args: string[], input?: string) => execute("kubectl", [...scope, "--request-timeout=30s", ...args], input);
 	const get = namedReader(kube);
@@ -802,7 +802,8 @@ export async function runAssemblyOperation(kubeconfig: string, env: NodeJS.Proce
 async function run(env: NodeJS.ProcessEnv) {
 	assertAssemblySource(env);
 	requireAssembly(/^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE ?? "") && env.RUNNER_TEMP, "COMMAND_INVALID");
-	const tree = output(execute("git", ["-C", fileURLToPath(new URL("../..", import.meta.url)), "write-tree"]), "UNTRUSTED_SOURCE");
+	const tree = output(execute("git", ["-C", fileURLToPath(new URL("../..", import.meta.url)), "write-tree"]), "UNTRUSTED_SOURCE")
+		.replace(/\r?\n$/u, "");
 	const bootstrap = JSON.parse(readFileSync(join(env.RUNNER_TEMP, "executor-commit.json"), "utf8"));
 	requireAssembly(bootstrap.sha === env.GITHUB_SHA && bootstrap.tree?.sha === tree, "UNTRUSTED_SOURCE");
 	const directory = mkdtempSync(join(env.RUNNER_TEMP, "ack-4405-publication-"));
