@@ -18,7 +18,6 @@ function serviceMaterial(binding, principalRef, {issuer, keyVersion, keyBase64})
 }
 
 // Read the projected Secret on each authenticated request so revocation and key rotation take effect.
-/** @param {(file: string, encoding: "utf8") => Promise<string>} [read] */
 async function loadRecord(publicationId, file, read = readFile) {
 	try {
 		const doc = JSON.parse(await read(file, "utf8"));
@@ -36,7 +35,6 @@ async function loadRecord(publicationId, file, read = readFile) {
 	}
 }
 
-/** @param {(file: string, encoding: "utf8") => Promise<string>} [read] */
 export function createApiPublicationConfiguration(file = mountedFile, read = readFile) {
 	return {
 		loadBinding: async (id) => (await loadRecord(id, file, read)).binding,

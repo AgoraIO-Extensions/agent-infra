@@ -190,8 +190,13 @@ async function signedRequest(cluster: Cluster, release: Release, items: Publicat
 			import("@agent-infra/contracts/pilot"),
 		]);
 	const fetch = await publicationFetchWithCa(deployerOrigin, material.ca);
+	// The pinned publication module reads the mounted authority as UTF-8.
+	const configure = createApiPublicationConfiguration as unknown as (
+		file: undefined,
+		read: () => Promise<string>,
+	) => ReturnType<typeof createApiPublicationConfiguration>;
 	const request = publicationPhaseRequest({
-		config: createApiPublicationConfiguration(undefined, material.readAuthority),
+		config: configure(undefined, material.readAuthority),
 		publicationFetch: async () => fetch,
 		createTransport: createTemplatePublicationServiceTransportV1,
 		parseStatus: (payload: unknown) => TemplatePublicationStatusV1Schema.parse(payload),
