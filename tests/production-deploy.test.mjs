@@ -159,6 +159,30 @@ test("administrator preparation is a fixed deploy purpose without target overrid
 		assert.throws(() => parseInputs(env), /DEPLOY_INPUT_INVALID/u);
 });
 
+test("forward publication is a fixed deploy purpose mutually exclusive with all other inputs", () => {
+	const forward = {
+		DEPLOY_COMMAND: "deploy",
+		DEPLOY_PUBLICATION_FORWARD: "true",
+	};
+	assert.deepEqual(parseInputs(forward), {
+		command: "deploy",
+		publicationForward: true,
+	});
+	for (const overrides of [
+		{ DEPLOY_COMMAND: "verify" },
+		{ DEPLOY_PUBLICATION_FORWARD: "--no-hooks" },
+		{ DEPLOY_PUBLICATION_PREPARE: "true" },
+		{ DEPLOY_RESUME: "47475325383/1" },
+		{ DEPLOY_VERSION: "v0.1.22" },
+		{ DEPLOY_HELM_COMMIT: helmSha },
+		{ DEPLOY_REVISION: "166" },
+	])
+		assert.throws(
+			() => parseInputs({ ...forward, ...overrides }),
+			/DEPLOY_INPUT_INVALID/u,
+		);
+});
+
 test("source checkout and build cover the cache evaluator in plan and apply", () => {
 	assert.deepEqual(sourceNeeds("status"), {
 		checkout: false,
@@ -449,6 +473,7 @@ function harness({
 	outsideLayout = [],
 	publicationRecovery = false,
 	publicationAdministrator = false,
+	publicationForward = false,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -596,7 +621,7 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		...(liveVersion ? { version: liveVersion } : {}),
 	};
 	const recovery =
-		publicationRecovery || publicationAdministrator
+		publicationRecovery || publicationAdministrator || publicationForward
 			? createRecoveryFixture({
 					root,
 					baseline,
@@ -605,7 +630,7 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 					clusterBaseline,
 					helmCommit: remoteMain,
 					executor: executorSha,
-					administrator: publicationAdministrator,
+					administrator: publicationAdministrator || publicationForward,
 				})
 			: undefined;
 	mkdirSync(join(fixture, "agent-infra", "releases"), { recursive: true });
@@ -853,10 +878,19 @@ process.stdout.write(fields.map(field => {
 	writeFileSync(logCalls, "");
 	const kubeCalls = join(root, "kube-calls");
 	writeFileSync(kubeCalls, "");
+	const forwardSupport = new URL(
+		"./support/production-publication-forward-fixture.mjs",
+		import.meta.url,
+	).pathname;
+	const forwardFixture = join(root, "forward-fixture.json");
 	const stub = (name, body) => {
+		const forwardCommand =
+			publicationForward && ["git", "helm", "kubectl", "gh"].includes(name)
+				? `node ${JSON.stringify(forwardSupport)} ${JSON.stringify(forwardFixture)} ${name} "$@"\nrc=$?\n[[ "$rc" == 88 ]] || exit "$rc"\n`
+				: "";
 		writeFileSync(
 			join(bin, name),
-			`#!/usr/bin/env bash\n${recovery?.wrap(name, body) ?? body}\n`,
+			`#!/usr/bin/env bash\n${forwardCommand}${recovery?.wrap(name, body) ?? body}\n`,
 		);
 		chmodSync(join(bin, name), 0o755);
 	};
@@ -1087,12 +1121,17 @@ esac`,
 			.update(JSON.stringify({ revision: 112, release: current }))
 			.digest("hex"),
 		...recovery?.env,
+		...(publicationForward && {
+			FORWARD_FIXTURE: forwardFixture,
+			NODE_OPTIONS: `--import=${forwardSupport}`,
+		}),
 		...extra,
 	});
 	let stdout;
 	let stderr;
 	return {
 		env,
+		root,
 		recovery,
 		baseline,
 		clusterBaseline,
@@ -1108,17 +1147,25 @@ esac`,
 		clearActiveExecution: () =>
 			rmSync(join(root, "new-execution"), { force: true }),
 		run: (phase, extra) => {
-			if (publicationAdministrator)
+			if (publicationAdministrator || publicationForward) {
+				rmSync(join(temp, "deploy-executor", "forward-candidate.yaml"), {
+					force: true,
+				});
 				rmSync(join(temp, "deploy-executor", "source"), {
 					force: true,
 					recursive: true,
 				});
+			}
 			const result = spawnSync(process.execPath, [executable, phase], {
 				env: env(extra),
 				encoding: "utf8",
+				...(publicationForward && { timeout: 90_000 }),
 			});
 			stdout = result.stdout;
 			stderr = result.stderr;
+			if (publicationForward && result.error) throw result.error;
+			if (publicationForward && result.signal)
+				throw new Error(`Forward CLI ${phase} terminated by ${result.signal}`);
 			return result.status;
 		},
 		stdout: () => stdout,
@@ -1158,8 +1205,9 @@ esac`,
 				.map((line) => JSON.parse(line)),
 		receipt: () =>
 			JSON.parse(readFileSync(join(temp, "deploy-receipt.json"), "utf8")),
-		uploadAdministratorPlan: () => {
-			const archive = join(root, "84.zip");
+		uploadAdministratorPlan: (runId = 42) => {
+			const id = runId === 42 ? 84 : 100 + runId;
+			const archive = join(root, id + ".zip");
 			execFileSync("zip", [
 				"-q",
 				"-j",
@@ -1169,15 +1217,15 @@ esac`,
 			const bytes = readFileSync(archive);
 			const digest = createHash("sha256").update(bytes).digest("hex");
 			writeFileSync(
-				join(root, "current-plan-artifact.json"),
+				join(root, "plan-artifact-" + runId + ".json"),
 				JSON.stringify({
-					id: 84,
+					id,
 					name: "deploy-plan-receipt-1",
 					expired: false,
 					size_in_bytes: bytes.length,
 					digest: `sha256:${digest}`,
 					workflow_run: {
-						id: 42,
+						id: runId,
 						repository_id: 1000,
 						head_repository_id: 1000,
 						head_sha: executorSha,
@@ -1186,7 +1234,7 @@ esac`,
 				}),
 			);
 			return {
-				PLANNED_ARTIFACT_ID: "84",
+				PLANNED_ARTIFACT_ID: String(id),
 				PLANNED_ARTIFACT_DIGEST: digest,
 				GITHUB_REPOSITORY_ID: "1000",
 			};
@@ -1222,6 +1270,321 @@ test("the real deploy CLI refuses recovery with missing original evidence before
 			/patch secret production-(?:preflight-results|secret-baseline)|pods\/exec/u,
 		);
 		assert.doesNotMatch(h.output(), /^apply=true$/mu);
+	}
+});
+
+for (const lostWorkerResponse of [false, true])
+	test(`the protected forward CLI runs the approved synthetic stage ${lostWorkerResponse ? "with an unconfirmed original outbox" : "through signed API and real Store"}`, {
+		timeout: lostWorkerResponse ? 480_000 : 660_000,
+	}, async (t) => {
+		if (process.env.FORWARD_INTEGRATION !== "1")
+			return t.skip("enable isolated PostgreSQL forward CLI regression");
+		const { createForwardFixture } = await import(
+			"./support/production-publication-forward-fixture.mjs"
+		);
+		const { startPostgresTestDatabase, openPostgresTestClient } = await import(
+			"../packages/platform-store/src/postgres-test.ts"
+		);
+		const db = await startPostgresTestDatabase("forward-publication-cli");
+		t.after(db.stop);
+		const h = harness({ liveVersion: "v1.2.3", publicationForward: true });
+		t.after(h.cleanup);
+		const fixture = await createForwardFixture(h.root, db);
+		const input = {
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_PUBLICATION_FORWARD: "true",
+		};
+		const eventsFile = join(h.root, "forward-events");
+		const events = () =>
+			existsSync(eventsFile)
+				? readFileSync(eventsFile, "utf8").trim().split("\n")
+				: [];
+		const nativePlan = (runId = 42) => {
+			const runInput = { ...input, GITHUB_RUN_ID: String(runId) };
+			assert.equal(
+				h.run("plan", runInput),
+				0,
+				`${h.stderr()}\n${readFileSync(join(h.root, "temp", "deploy-executor", "output.log"), "utf8").slice(-4000)}`,
+			);
+			const output = Object.fromEntries(
+				h
+					.output()
+					.trim()
+					.split("\n")
+					.map((line) => line.split("=")),
+			);
+			return {
+				...runInput,
+				...h.uploadAdministratorPlan(runId),
+				PLANNED_HELM_COMMIT: output.helm_commit,
+				PLANNED_RELEASE: output.release_identity,
+				PLANNED_REASONS: output.approval_reasons,
+				PLANNED_PUBLICATION_FORWARD: output.publication_forward,
+				APPROVAL_RESULT: "success",
+			};
+		};
+		for (const drift of lostWorkerResponse
+			? []
+			: ["production-path", "tls", "hook-permission", "server-diff"]) {
+			assert.equal(h.run("plan", { ...input, FORWARD_DRIFT: drift }), 1);
+			assert.ok(!events().includes("helm upgrade"));
+			assert.match(
+				h.receipt().error,
+				{
+					"production-path":
+						/private release source changed outside the reviewed declaration and values/u,
+					tls: /signed publication status is unavailable/u,
+					"hook-permission": /exact Helm write set/u,
+					"server-diff": /native Helm diff disagrees/u,
+				}[drift],
+			);
+		}
+		const approved = nativePlan();
+		const plan = h.receipt().forwardPublication;
+		assert.equal(plan.predecessors.codex, fixture.originalPrior.codex);
+		assert.equal(plan.predecessors.opencode, fixture.originalPrior.opencode);
+		assert.equal(plan.predecessors.pi, fixture.originalPrior.pi);
+		assert.deepEqual(
+			plan.signedReadback.map((item) => item.publicationId).sort(),
+			[
+				...Object.values(
+					fixture.liveValues.automaticTemplatePublication.publicationIds,
+				),
+				fixture.candidateId,
+			].sort(),
+		);
+		assert.equal(plan.writes.length, 6);
+		assert.equal(plan.hookEffects.writes.length, 7);
+		assert.deepEqual(plan.hookEffects.rollbackWrites, []);
+		assert.deepEqual(
+			Object.fromEntries(
+				plan.hookJobs.map(({ name, job }) => [name, job?.uid ?? null]),
+			),
+			{
+				"agent-infra-platform-migration": "fixture-platform-job",
+				"agent-infra-directory-migration": "fixture-directory-job",
+				"agent-infra-minio-bucket": null,
+			},
+		);
+		assert.match(plan.directoryAclSha256, /^[a-f0-9]{64}$/u);
+		assert.deepEqual(Object.keys(plan.migrationLedgerSha256s).sort(), [
+			"enterprise-directory",
+			"platform",
+		]);
+		for (const sha of Object.values(plan.migrationLedgerSha256s))
+			assert.match(sha, /^[a-f0-9]{64}$/u);
+		if (lostWorkerResponse) {
+			assert.equal(
+				h.run("apply", { ...approved, FORWARD_DRIFT: "completion-response" }),
+				1,
+				h.stderr(),
+			);
+			const result = h.receipt();
+			assert.match(
+				result.error,
+				/durable outbox operations are not confirmed complete/u,
+			);
+			assert.equal(
+				result.forwardPublication.after.candidate.status,
+				"completed",
+			);
+			assert.equal(
+				result.forwardPublication.after.candidate.operationStatus,
+				"retry_scheduled",
+			);
+			assert.equal(result.forwardPublication.completion, "unconfirmed");
+			assert.equal(result.forwardPublication.revocation, "not-ready");
+			assert.equal(result.forwardPublication.verify, "passed");
+			assert.ok(!events().includes("administrator revoke"));
+			const retry = nativePlan(43);
+			const priorEvents = events().filter(
+				(line) =>
+					line.includes("activate") ||
+					line.includes("upgrade") ||
+					line.includes("worker run"),
+			);
+			assert.equal(h.run("apply", retry), 1);
+			assert.match(
+				h.receipt().error,
+				/durable outbox operations are not confirmed complete/u,
+			);
+			assert.deepEqual(
+				events().filter(
+					(line) =>
+						line.includes("activate") ||
+						line.includes("upgrade") ||
+						line.includes("worker run"),
+				),
+				priorEvents,
+			);
+			assert.ok(!events().includes("administrator revoke"));
+			return;
+		}
+		assert.equal(
+			h.run("apply", { ...approved, PLANNED_ARTIFACT_DIGEST: "0".repeat(64) }),
+			1,
+		);
+		assert.ok(!events().includes("helm upgrade"));
+		for (const drift of [
+			"ledger",
+			"bucket",
+			"hook-job",
+			"hook-pod-label",
+			"directory-acl",
+		]) {
+			writeFileSync(eventsFile, "");
+			assert.equal(h.run("apply", { ...approved, FORWARD_DRIFT: drift }), 1);
+			assert.ok(!events().includes("helm upgrade"));
+			assert.match(
+				h.receipt().error,
+				{
+					ledger: /migration ledger|migration state/u,
+					bucket: /bucket.*versioning/u,
+					"hook-job": /live Helm Hook Job.*changed/u,
+					"hook-pod-label": /live Helm Hook Job dependents changed/u,
+					"directory-acl": /directory migration ACL/u,
+				}[drift],
+			);
+		}
+		writeFileSync(eventsFile, "");
+		assert.equal(
+			h.run("apply", { ...approved, FORWARD_DRIFT: "after-helm-ledger" }),
+			1,
+			h.stderr(),
+		);
+		assert.match(
+			h.receipt().error,
+			/a required hook changed.*migration history/u,
+		);
+		assert.equal(h.receipt().revisionAfter, 114);
+		assert.ok(
+			events().findIndex((line) => line === "helm upgrade") >
+				events().findLastIndex((line) => line.startsWith("signed status")),
+		);
+		assert.equal(
+			h.run("plan", { ...input, GITHUB_RUN_ID: "43" }),
+			1,
+			h.stderr(),
+		);
+		assert.match(
+			h.receipt().error,
+			/migration ledgers differ from the original approved Plan/u,
+		);
+		assert.ok(
+			!events().some((line) =>
+				/signed activate|administrator revoke/u.test(line),
+			),
+		);
+
+		const connection = openPostgresTestClient(db);
+		try {
+			await connection`update fixture_forward_migration_history set hash = ${"1".repeat(64)}
+				where ledger = 'platform' and created_at = 1`;
+			await connection.unsafe(
+				"GRANT UPDATE ON TABLE enterprise_directory.snapshots TO fixture_directory_runtime",
+			);
+			assert.equal(
+				h.run("plan", { ...input, GITHUB_RUN_ID: "43" }),
+				1,
+				h.stderr(),
+			);
+			assert.match(
+				h.receipt().error,
+				/directory migration ACL differs from the original approved Plan/u,
+			);
+			await connection.unsafe(
+				"REVOKE UPDATE ON TABLE enterprise_directory.snapshots FROM fixture_directory_runtime",
+			);
+		} finally {
+			await connection.end();
+		}
+		const resumed = nativePlan(44);
+		assert.equal(
+			h.run("apply", resumed),
+			0,
+			h.stderr() +
+				"\n" +
+				readFileSync(
+					join(h.root, "temp", "deploy-executor", "output.log"),
+					"utf8",
+				).slice(-4000),
+		);
+		const stage = h.receipt().forwardPublication;
+		assert.equal(stage.after.candidate.operationStatus, "succeeded");
+		assert.equal(stage.completion, "complete");
+		assert.equal(stage.revocation, "confirmed");
+		assert.equal(stage.verify, "passed");
+		assert.equal(stage.planArtifact.id, 144);
+		assert.equal(stage.adoptionPlan.id, 84);
+		assert.equal(events().filter((line) => line === "helm upgrade").length, 1);
+		assert.deepEqual(
+			events().filter((line) => line.startsWith("helm hook ")),
+			[
+				"helm hook delete agent-infra-directory-migration",
+				"helm hook create agent-infra-directory-migration",
+				"helm hook delete agent-infra-platform-migration",
+				"helm hook create agent-infra-platform-migration",
+				"helm hook create agent-infra-minio-bucket",
+				"helm hook delete agent-infra-minio-bucket",
+			],
+		);
+		assert.equal(stage.directoryAclSha256, plan.directoryAclSha256);
+		assert.deepEqual(stage.migrationLedgerSha256s, plan.migrationLedgerSha256s);
+		assert.deepEqual(
+			events().filter((line) => line.startsWith("signed activate")),
+			[
+				`signed activate ${fixture.candidateId}`,
+				"signed activate next-opencode",
+				"signed activate next-pi",
+			],
+		);
+		const sql = openPostgresTestClient(db);
+		try {
+			const operations =
+				await sql`select id,status from platform.outbox_items where id like 'publication-next-%' order by id`;
+			assert.deepEqual(
+				operations.map((row) => [row.id, row.status]),
+				[
+					["publication-next-claude", "succeeded"],
+					["publication-next-codex-r2", "succeeded"],
+					["publication-next-opencode", "succeeded"],
+					["publication-next-pi", "succeeded"],
+				],
+			);
+		} finally {
+			await sql.end();
+		}
+		const priorEvents = events().filter((line) =>
+			/helm upgrade|signed activate|worker run|administrator revoke/u.test(
+				line,
+			),
+		);
+		const repeat = nativePlan(45);
+		assert.equal(h.run("apply", repeat), 0, h.stderr());
+		assert.equal(h.receipt().forwardPublication.helmUpgrade, "already-adopted");
+		assert.equal(h.receipt().forwardPublication.completion, "complete");
+		assert.deepEqual(
+			events().filter((line) =>
+				/helm upgrade|signed activate|worker run|administrator revoke/u.test(
+					line,
+				),
+			),
+			priorEvents,
+		);
+	});
+
+test("the real forward CLI refuses an environment without a reviewed declaration before any release write", (t) => {
+	const h = harness({ liveVersion: "v1.2.3" });
+	t.after(h.cleanup);
+	const input = { ...deployApply, DEPLOY_PUBLICATION_FORWARD: "true" };
+	for (const phase of ["plan", "apply"]) {
+		assert.equal(h.run(phase, input), 1);
+		assert.deepEqual(h.calls(), []);
+		assert.doesNotMatch(h.output(), /^apply=true$/mu);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/patch secret production-(?:preflight-results|secret-baseline)/u,
+		);
 	}
 });
 
