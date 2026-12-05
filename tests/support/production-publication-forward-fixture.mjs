@@ -131,6 +131,12 @@ export async function createForwardFixture(root, testDatabase) {
 	const outbox = createPostgresOutboxStore(testDatabase);
 	const sql = (await database()).openPostgresTestClient(testDatabase);
 	await sql.begin(async (tx) => {
+		await tx`create table fixture_forward_migration_history (
+			ledger text, created_at integer, hash text, primary key (ledger, created_at)
+		)`;
+		for (const ledger of ["platform", "enterprise-directory"])
+			await tx`insert into fixture_forward_migration_history values
+				(${ledger}, 1, ${"1".repeat(64)}), (${ledger}, 10, ${digest("SELECT 1;\n")})`;
 		await tx.unsafe("CREATE ROLE " + directoryMigrationRole);
 		await tx.unsafe("CREATE ROLE " + directoryRuntimeRole);
 		await tx.unsafe(
@@ -1164,13 +1170,12 @@ async function runCommand(f, tool, args) {
 					const sql = (await database()).openPostgresTestClient(f);
 					try {
 						await sql.begin(async (tx) => {
+							if (drift === "after-helm-ledger") {
+								await tx`update fixture_forward_migration_history set hash = ${"2".repeat(64)}
+									where ledger = 'platform' and created_at = 1`;
+							}
 							await tx.unsafe("SET LOCAL ROLE " + directoryMigrationRole);
 							for (const grant of directoryGrants) await tx.unsafe(grant);
-							if (drift === "after-helm-acl")
-								await tx.unsafe(
-									"GRANT UPDATE ON TABLE enterprise_directory.snapshots TO " +
-										directoryRuntimeRole,
-								);
 						});
 					} finally {
 						await sql.end();
@@ -1295,11 +1300,38 @@ async function runCommand(f, tool, args) {
 				: items,
 		});
 	} else if (cmd.includes("exec agent-infra-postgres-0")) {
-		assert.match(args.at(-1), /READ ONLY/u);
-		const changed =
-			drift === "ledger" && signatureCount(f) >= 10 && !adopted(f);
-		trace(f, "migration ledger");
-		send([[10, changed ? "2".repeat(64) : digest("SELECT 1;\n")]]);
+		const databases = {
+			agent_infra_platform: ["platform", "platform_migrations.history"],
+			agent_infra_directory: [
+				"enterprise-directory",
+				"enterprise_directory_migrations.history",
+			],
+		};
+		const [ledger, table] = databases[args[args.indexOf("-d") + 1]];
+		assert.equal(args[args.indexOf("-U") + 1], "agent_infra_admin");
+		assert.equal(
+			args.at(-1),
+			"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = '6s'; " +
+				"SELECT json_agg(json_build_array(created_at, hash) ORDER BY id) FROM " +
+				table +
+				"; COMMIT;",
+		);
+		const sql = (await database()).openPostgresTestClient(f);
+		try {
+			const [row] = await sql.begin(
+				"read only",
+				(tx) => tx`
+				select json_agg(json_build_array(created_at, hash) order by created_at) as history
+				from fixture_forward_migration_history where ledger = ${ledger}
+			`,
+			);
+			if (drift === "ledger" && signatureCount(f) >= 10 && !adopted(f))
+				row.history.at(-1)[1] = "2".repeat(64);
+			trace(f, "migration ledger");
+			send(row.history);
+		} finally {
+			await sql.end();
+		}
 	} else if (
 		cmd.includes("get pods -l app.kubernetes.io/component=skill-object-storage")
 	) {

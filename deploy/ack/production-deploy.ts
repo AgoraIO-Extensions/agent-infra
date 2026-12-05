@@ -2024,6 +2024,8 @@ async function forwardProductionPublication(context: Context) {
 			"the deployed forward revision differs from the original approved Plan");
 		forwardCheck(original.directoryAclSha256 === effectsBefore.directoryAclSha256,
 			"the current directory migration ACL differs from the original approved Plan");
+		forwardCheck(isDeepStrictEqual(original.migrationLedgerSha256s, effectsBefore.migrations),
+			"the current migration ledgers differ from the original approved Plan");
 		checkAppliedHooks(adoption, original.hookJobs, hookJobs);
 	}
 	const before = await readBatch(selectedRevision!, expected, expectedValues, adopted);
@@ -2051,7 +2053,7 @@ async function forwardProductionPublication(context: Context) {
 		selectedAfter: candidateValues.automaticTemplatePublication.publicationIds,
 		predecessors: Object.fromEntries(targets.map(target => [target.templateId, target.expectedPreviousPublicationId ?? null])),
 		before, writes: adopted ? [] : scope.writes, rollbackWrites: adopted ? [] : rollbackWrites,
-		hooks, hookJobs, directoryAclSha256: effectsBefore.directoryAclSha256,
+		hooks, hookJobs, migrationLedgerSha256s: effectsBefore.migrations, directoryAclSha256: effectsBefore.directoryAclSha256,
 		...(originalApproval && { adoptionPlan: originalApproval.artifact }),
 		hookEffects: adopted ? { writes: [], rollbackWrites: [], persistentEffects: [] } : hookEffects,
 		helmHistoryWrites: adopted ? { writes: [], rollbackWrites: [] } : helmHistoryWrites,

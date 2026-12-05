@@ -1362,6 +1362,12 @@ for (const lostWorkerResponse of [false, true])
 			},
 		);
 		assert.match(plan.directoryAclSha256, /^[a-f0-9]{64}$/u);
+		assert.deepEqual(Object.keys(plan.migrationLedgerSha256s).sort(), [
+			"enterprise-directory",
+			"platform",
+		]);
+		for (const sha of Object.values(plan.migrationLedgerSha256s))
+			assert.match(sha, /^[a-f0-9]{64}$/u);
 		if (lostWorkerResponse) {
 			assert.equal(
 				h.run("apply", { ...approved, FORWARD_DRIFT: "completion-response" }),
@@ -1437,13 +1443,13 @@ for (const lostWorkerResponse of [false, true])
 		}
 		writeFileSync(eventsFile, "");
 		assert.equal(
-			h.run("apply", { ...approved, FORWARD_DRIFT: "after-helm-acl" }),
+			h.run("apply", { ...approved, FORWARD_DRIFT: "after-helm-ledger" }),
 			1,
 			h.stderr(),
 		);
 		assert.match(
 			h.receipt().error,
-			/a required hook changed.*directory migration ACL/u,
+			/a required hook changed.*migration history/u,
 		);
 		assert.equal(h.receipt().revisionAfter, 114);
 		assert.ok(
@@ -1457,7 +1463,7 @@ for (const lostWorkerResponse of [false, true])
 		);
 		assert.match(
 			h.receipt().error,
-			/directory migration ACL differs from the original approved Plan/u,
+			/migration ledgers differ from the original approved Plan/u,
 		);
 		assert.ok(
 			!events().some((line) =>
@@ -1467,6 +1473,20 @@ for (const lostWorkerResponse of [false, true])
 
 		const connection = openPostgresTestClient(db);
 		try {
+			await connection`update fixture_forward_migration_history set hash = ${"1".repeat(64)}
+				where ledger = 'platform' and created_at = 1`;
+			await connection.unsafe(
+				"GRANT UPDATE ON TABLE enterprise_directory.snapshots TO fixture_directory_runtime",
+			);
+			assert.equal(
+				h.run("plan", { ...input, GITHUB_RUN_ID: "43" }),
+				1,
+				h.stderr(),
+			);
+			assert.match(
+				h.receipt().error,
+				/directory migration ACL differs from the original approved Plan/u,
+			);
 			await connection.unsafe(
 				"REVOKE UPDATE ON TABLE enterprise_directory.snapshots FROM fixture_directory_runtime",
 			);
@@ -1504,6 +1524,7 @@ for (const lostWorkerResponse of [false, true])
 			],
 		);
 		assert.equal(stage.directoryAclSha256, plan.directoryAclSha256);
+		assert.deepEqual(stage.migrationLedgerSha256s, plan.migrationLedgerSha256s);
 		assert.deepEqual(
 			events().filter((line) => line.startsWith("signed activate")),
 			[

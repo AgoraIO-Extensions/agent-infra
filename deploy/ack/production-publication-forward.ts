@@ -89,6 +89,7 @@ export type ForwardReceipt = {
 	hookEffects: ReturnType<typeof forwardHookEffects>;
 	hookJobs: ReturnType<typeof readForwardHookJobs>;
 	appliedHookJobs?: ReturnType<typeof readForwardHookJobs>;
+	migrationLedgerSha256s: Record<string, string>;
 	directoryAclSha256: string | null;
 	helmHistoryWrites: ReturnType<typeof forwardHelmHistoryWrites>;
 	signedReadback: Array<Pick<ForwardState, "publicationId" | "status" | "counts">>;
@@ -221,6 +222,10 @@ export function readForwardAdoptionPlan(reader: Reader, description: string, rel
 		"the original approved forward Plan ZIP is unavailable or changed");
 	const receipt = JSON.parse(artifact.text) as Receipt;
 	const original = receipt.forwardPublication;
+	const ledgers = original?.migrationLedgerSha256s;
+	forwardCheck(ledgers && Object.keys(ledgers).sort().join(",") === "enterprise-directory,platform" &&
+		Object.values(ledgers).every(hash => typeof hash === "string" && sha64.test(hash)),
+		"the original approved forward Plan has no verified migration ledger digests");
 	forwardCheck(receipt.kind === "agent-infra-production-deploy" && receipt.schemaVersion === 1 && receipt.phase === "plan" &&
 		receipt.command === "deploy" && receipt.passed === true && receipt.approval?.required === true &&
 		receipt.approval.reasons.includes(forwardApproval) && receipt.run?.id === runString && receipt.run.attempt === attemptString &&

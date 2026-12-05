@@ -96,7 +96,7 @@ Apply 经过 `production-approval` 后，在首写前复核同一计划。计划
 Apply 核对迁移 Job 已被替换、桶 Job 成功后已清理，以及三个目录授权对象的 ACL 和其他持久状态与计划一致。
 新选择就绪后，执行器通过既有签名 API 激活仍处于 prepared 的 Codex 新 ID、OpenCode 和 Pi。已开始的发布
 从原操作回读，响应丢失时按原 ID 对账。新 Helm revision 记录首次获批 Plan ZIP 的原生指针。再次派发时，
-执行器验证原审批和 Plan ZIP，按原批准的 Job 身份和 ACL 基线复读已采用的 revision，再续做发布。
+执行器验证原审批和 Plan ZIP，按原批准的 Job 身份、两份迁移账本摘要和 ACL 基线复读已采用的 revision，再续做发布。
 
 收到 `The new Codex catalog is verified. The original administrator may now revoke the displaced Codex ID through its retained Exact route.`
 后，原管理员经已实装的 Exact 路径提交一次撤销。放行要求发布及各自原 outbox 操作都已完成。
