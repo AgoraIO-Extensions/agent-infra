@@ -1,0 +1,240 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { gzipSync } from "node:zlib";
+import { openSupplierJournal } from "../deploy/hci/journal.ts";
+import { target } from "../deploy/hci/portal.ts";
+import { verifySupplierEnvironment } from "../deploy/hci/preflight.ts";
+import {
+	parseSupplierAuthorization,
+	supplierEnvironment,
+	supplierRepository,
+	supplierWorkflow,
+} from "../deploy/hci/protected-inputs.ts";
+import type { PlanRecord } from "../deploy/hci/publisher.ts";
+import { readInstalledRelease } from "../deploy/hci/site.ts";
+
+test("the protected journal permits one writer per version and reopens the same commit intent", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "hci-journal-"));
+	try {
+		const one = openSupplierJournal(directory, { run: "12", attempt: "1" });
+		const another = openSupplierJournal(directory, { run: "13", attempt: "1" });
+		const plan: PlanRecord = {
+			candidate: "a".repeat(64),
+			executor: "b".repeat(40),
+			taskId: "ae3deed6-adba-4ad7-a992-b4828e807aa2",
+			phase: "reserved",
+			namespaceUid: "namespace-uid",
+			baseRevision: 23,
+			siteDigest: "c".repeat(64),
+		};
+		assert.equal(await one.read(plan.candidate), null);
+		assert.deepEqual(
+			(
+				await Promise.all([
+					one.compareAndSet(null, plan),
+					another.compareAndSet(null, plan),
+				])
+			).sort(),
+			[false, true],
+		);
+		const reservation = await one.read(plan.candidate);
+		assert(reservation);
+		const intent = { ...plan, phase: "committing" as const };
+		assert.equal(
+			await another.compareAndSet(reservation.version, intent),
+			true,
+		);
+		assert.equal(await one.compareAndSet(reservation.version, plan), false);
+		assert.deepEqual(
+			(
+				await openSupplierJournal(directory, { run: "14", attempt: "1" }).read(
+					plan.candidate,
+				)
+			)?.plan,
+			intent,
+		);
+		await assert.rejects(one.read("../elsewhere"), {
+			message: "SUPPLIER_JOURNAL_INVALID",
+		});
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("Helm readback binds the highest release revision and refuses a pending upgrade", async () => {
+	function secret(revision: number, status: string) {
+		const record = {
+			name: "agents-anywhere-prod",
+			namespace: "sh3-static-spaces-prod",
+			version: revision,
+			info: { status },
+			chart: { metadata: { name: "agents-anywhere", version: "0.2.5" } },
+			config: { native: "fixture" },
+			manifest: "fixture",
+		};
+		const release = Buffer.from(
+			gzipSync(JSON.stringify(record)).toString("base64"),
+		).toString("base64");
+		return {
+			type: "helm.sh/release.v1",
+			metadata: {
+				name: `sh.helm.release.v1.agents-anywhere-prod.v${revision}`,
+				namespace: record.namespace,
+				labels: {
+					owner: "helm",
+					name: record.name,
+					version: String(revision),
+					status,
+				},
+			},
+			data: { release },
+		};
+	}
+	async function readWith(items: unknown[]) {
+		return readInstalledRelease(async (path, request) => {
+			assert.equal(request.method, "GET");
+			assert.match(path, /\/secrets\?labelSelector=/);
+			return Response.json({ kind: "SecretList", metadata: {}, items });
+		});
+	}
+	assert.equal(
+		(await readWith([secret(23, "deployed"), secret(22, "superseded")]))
+			.revision,
+		23,
+	);
+	await assert.rejects(
+		readWith([secret(23, "deployed"), secret(24, "pending-upgrade")]),
+		{ message: "HCI_RELEASE_UNCONFIRMED" },
+	);
+});
+
+test("protected material is scoped to the approved repository, target, command and run attempt", () => {
+	const input = {
+		privateCommit: "a".repeat(40),
+		executor: "b".repeat(40),
+		candidateDigest: "c".repeat(64),
+	};
+	const now = Date.parse("2026-12-05T01:00:00Z");
+	const authorization = {
+		...input,
+		repository: supplierRepository,
+		workflow: supplierWorkflow,
+		environment: supplierEnvironment,
+		run: "15",
+		attempt: "1",
+		command: "prepare",
+		expiresAt: "2026-12-05T01:05:00Z",
+		target,
+		supplierOwner: "fixture-owner",
+		site: {
+			kubernetesOrigin: "https://cluster.example.test",
+			namespaceUid: "ns-fixture",
+			nativeConfig: "d".repeat(64),
+			versionRef: "e".repeat(64),
+			storage: {
+				size: "1Gi",
+				storageClassName: "fixture",
+				accessMode: "ReadWriteOnce",
+				volumeMode: "Filesystem",
+			},
+		},
+		deployment: {
+			origin: "https://adapter.example.test",
+			manifestDigest: "f".repeat(64),
+			instanceId: "fixture-adapter",
+			subjectId: "fixture-subject",
+		},
+	};
+	const env = {
+		RUNNER_ENVIRONMENT: "self-hosted",
+		GITHUB_RUN_ID: "15",
+		GITHUB_RUN_ATTEMPT: "1",
+	};
+	assert.equal(
+		parseSupplierAuthorization(authorization, input, "prepare", env, now)
+			.material.namespaceUid,
+		"ns-fixture",
+	);
+	for (const [approved, request, runtime, timestamp] of [
+		[authorization, input, { ...env, GITHUB_RUN_ATTEMPT: "2" }, now],
+		[authorization, { ...input, candidateDigest: "0".repeat(64) }, env, now],
+		[
+			{ ...authorization, target: { ...target, namespace: "different" } },
+			input,
+			env,
+			now,
+		],
+		[
+			authorization,
+			input,
+			{ ...env, RUNNER_ENVIRONMENT: "github-hosted" },
+			now,
+		],
+		[authorization, input, env, Date.parse("2026-12-05T01:05:00Z")],
+	] as const) {
+		assert.throws(
+			() =>
+				parseSupplierAuthorization(
+					approved,
+					request,
+					"prepare",
+					runtime,
+					timestamp,
+				),
+			{ message: "SUPPLIER_AUTHORIZATION_MISMATCH" },
+		);
+	}
+	assert.throws(
+		() => parseSupplierAuthorization(authorization, input, "apply", env, now),
+		{ message: "SUPPLIER_AUTHORIZATION_MISMATCH" },
+	);
+});
+
+test("GitHub preflight requires an existing environment restricted to one main branch policy", async () => {
+	const env = {
+		name: supplierEnvironment,
+		id: 1,
+		deployment_branch_policy: {
+			protected_branches: false,
+			custom_branch_policies: true,
+		},
+	};
+	const branch = { name: "main", type: "branch" };
+	const call = (environment: Response, policies: Response) =>
+		verifySupplierEnvironment("fixture", async (url, request) => {
+			assert.equal(request?.redirect, "error");
+			const path = new URL(String(url)).pathname;
+			if (path.endsWith(`/environments/${supplierEnvironment}`))
+				return environment;
+			assert(path.endsWith("/deployment-branch-policies"));
+			return policies;
+		});
+	await call(
+		Response.json(env),
+		Response.json({ total_count: 1, branch_policies: [branch] }),
+	);
+	for (const permission of [401, 403, 404]) {
+		await assert.rejects(
+			call(
+				Response.json({}, { status: permission }),
+				Response.json({ total_count: 1, branch_policies: [branch] }),
+			),
+			/SUPPLIER_EXECUTION_UNAVAILABLE/,
+		);
+	}
+	for (const second of [
+		{
+			total_count: 2,
+			branch_policies: [branch, { name: "release/*", type: "branch" }],
+		},
+		{ total_count: 1, branch_policies: [{ name: "main", type: "tag" }] },
+	]) {
+		await assert.rejects(
+			call(Response.json(env), Response.json(second)),
+			/SUPPLIER_EXECUTION_UNAVAILABLE/,
+		);
+	}
+});
