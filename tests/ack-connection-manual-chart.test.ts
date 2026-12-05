@@ -93,6 +93,70 @@ test("the API callback mounts just the Session Host CA from the configured key",
 	]);
 });
 
+test("Connection Sandbox trust projections cannot select the API file credential Secret", async (t) => {
+	const name = "fixture-file-storage";
+	const workloadNamespace = "fixture-workload";
+	const baseline = {
+		...enabled(),
+		workloadNamespace,
+		files: { enabled: true, storageCredentialsSecretRef: { name } },
+	};
+	const normal = render(baseline, "fixture-history");
+	assert.equal(normal.status, 0, normal.stderr);
+	const pods = parseAllDocuments(normal.stdout)
+		.map((doc) => doc.toJSON())
+		.filter(
+			(doc) =>
+				doc?.kind === "Deployment" &&
+				["agent-infra-api", "agent-infra-worker"].includes(doc.metadata.name),
+		);
+	assert.equal(pods.length, 2);
+	assert(pods.every((doc) => doc.metadata.namespace === workloadNamespace));
+	for (const [field, ref] of [
+		[
+			"hostTlsSecretRef",
+			{
+				name,
+				certKey: "file-api-credentials.json",
+				keyKey: "checkpoint-api-credentials.json",
+			},
+		],
+		["workerCaSecretRef", { name, key: "checkpoint-api-credentials.json" }],
+	] as const) {
+		await t.test(field, () => {
+			const aliased = {
+				...baseline,
+				connectionManualInstallation: {
+					...baseline.connectionManualInstallation,
+					[field]: ref,
+				},
+			};
+			const rejected = render(aliased, "fixture-history");
+			assert.notEqual(rejected.status, 0);
+			assert.match(
+				rejected.stderr,
+				/storageCredentialsSecretRef requires a dedicated external Secret/,
+			);
+			const disabled = render(
+				{ ...aliased, files: { ...aliased.files, enabled: false } },
+				"fixture-history",
+			);
+			assert.equal(disabled.status, 0, disabled.stderr);
+			const noInstallation = render(
+				{
+					...aliased,
+					connectionManualInstallation: {
+						...aliased.connectionManualInstallation,
+						enabled: false,
+					},
+				},
+				"fixture-history",
+			);
+			assert.equal(noInstallation.status, 0, noInstallation.stderr);
+		});
+	}
+});
+
 test("enabled values render one projection to the API and the Worker", () => {
 	const rendered = render(enabled());
 	assert.equal(rendered.status, 0, rendered.stderr);

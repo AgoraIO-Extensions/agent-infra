@@ -2,7 +2,10 @@
 {{- $maintenance := .Values.maintenanceTerminal | default dict -}}
 {{- if not .Values.bootstrap.databaseOnly }}
 {{- with $fileStorageCredentials }}
-{{- if or (has .name (values $.Values.secrets)) (eq .name (include "agentInfra.apiConfigurationSecret" $)) (eq .name (include "agentInfra.workerConfigurationSecret" $)) (and $.Values.chartSecrets.enabled (hasKey $.Values.chartSecrets.items .name)) }}
+{{- $manual := $.Values.connectionManualInstallation | default dict }}
+{{- /* Worker projects these references into the Sandbox after the chart is installed. */}}
+{{- $sandboxSecretNames := list (dig "hostTlsSecretRef" "name" "" $manual) (dig "workerCaSecretRef" "name" "" $manual) }}
+{{- if or (has .name (values $.Values.secrets)) (eq .name (include "agentInfra.apiConfigurationSecret" $)) (eq .name (include "agentInfra.workerConfigurationSecret" $)) (and $.Values.chartSecrets.enabled (hasKey $.Values.chartSecrets.items .name)) (and $manual.enabled (has .name $sandboxSecretNames)) }}
 {{- fail "files.storageCredentialsSecretRef requires a dedicated external Secret" }}
 {{- end }}
 {{- end }}

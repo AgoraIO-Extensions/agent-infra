@@ -75,8 +75,12 @@ export function fileStorageSecrets(
 	};
 	for (const doc of documents.filter(Boolean)) {
 		const names = reservedNames.get(namespaceOf(doc));
+		const acmeAccount = doc.apiVersion === "cert-manager.io/v1" && doc.kind === "Issuer"
+			? doc.spec?.acme?.privateKeySecretRef?.name
+			: undefined;
 		assert(
 			!(doc.kind === "Secret" && names?.has(doc.metadata?.name)) &&
+				!names?.has(acmeAccount) &&
 				!referencesDedicatedSecret(doc, names),
 			"FILE_STORAGE_CREDENTIALS_ALIAS",
 		);

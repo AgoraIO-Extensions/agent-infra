@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import test from "node:test";
-import { parseAllDocuments } from "yaml";
+import { parseAllDocuments, stringify } from "yaml";
+import {
+	checkExistingInputs,
+	requiredInputs,
+} from "../deploy/ack/bootstrap-inputs.ts";
+import { atomicRolloutPeerV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 
 const chart = "deploy/ack/chart";
 const exactHost = "apps.example.test";
@@ -25,12 +30,13 @@ type ChartResource = {
 	};
 };
 
+const renderManifest = (...args: string[]) =>
+	execFileSync("helm", ["template", "cert-manager-test", chart, ...args], {
+		encoding: "utf8",
+	});
+
 const render = (...args: string[]): ChartResource[] =>
-	parseAllDocuments(
-		execFileSync("helm", ["template", "cert-manager-test", chart, ...args], {
-			encoding: "utf8",
-		}),
-	)
+	parseAllDocuments(renderManifest(...args))
 		.map((document) => document.toJSON() as ChartResource)
 		.filter((document) => Boolean(document));
 
@@ -124,6 +130,77 @@ test("CERT-B opt-in renders the configured Issuer and Certificate without key ma
 	assert.deepEqual(certificate.spec.dnsNames, [exactHost]);
 	assert.equal(certificate.spec.secretName, "agent-infra-apps-tls");
 	assert.equal(certificate.spec.issuerRef?.name, issuer.metadata.name);
+});
+
+test("the deployment gates reserve the file credential Secret from the namespaced ACME Issuer", async (t) => {
+	const workloadNamespace = "fixture-workload";
+	const name = "d-letsencrypt-account";
+	const args = [
+		"--namespace",
+		"fixture-history",
+		"--set",
+		`workloadNamespace=${workloadNamespace}`,
+		...certManagerArgs({ authorizationRef: "fixture-approval" }),
+		"--set",
+		"files.enabled=true",
+	];
+	const aliased = renderManifest(
+		...args,
+		"--set",
+		`files.storageCredentialsSecretRef.name=${name}`,
+	);
+	await t.test("ordinary input discovery rejects the alias", () => {
+		assert.throws(
+			() => requiredInputs(aliased, "fixture-history"),
+			/FILE_STORAGE_CREDENTIALS_ALIAS/,
+		);
+	});
+	await t.test("deploy rejects the alias before reading Kubernetes", () => {
+		let reads = 0;
+		assert.throws(
+			() =>
+				checkExistingInputs(
+					aliased,
+					() => {
+						reads++;
+						throw new Error("unexpected Kubernetes reader");
+					},
+					workloadNamespace,
+				),
+			/FILE_STORAGE_CREDENTIALS_ALIAS/,
+		);
+		assert.equal(reads, 0);
+	});
+	await t.test("atomic rollout rejects the alias", () => {
+		assert.throws(() => atomicRolloutPeerV1(aliased, workloadNamespace), {
+			code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+		});
+	});
+
+	const dedicated = renderManifest(
+		...args,
+		"--set",
+		"files.storageCredentialsSecretRef.name=fixture-file-storage",
+	);
+	assert.doesNotThrow(() => atomicRolloutPeerV1(dedicated, workloadNamespace));
+	const dependencies = requiredInputs(dedicated, "fixture-history");
+	assert.equal(
+		dependencies.find((entry) => entry.externalStorageCredentials)?.namespace,
+		workloadNamespace,
+	);
+	assert(!dependencies.some((entry) => entry.name === name));
+
+	const documents = parseAllDocuments(aliased)
+		.map((document) => document.toJSON())
+		.filter(Boolean);
+	documents.find((object) => object.kind === "Issuer").metadata.namespace =
+		"other-workload";
+	const separateNamespaces = documents
+		.map((document) => stringify(document))
+		.join("---\n");
+	assert.doesNotThrow(() =>
+		requiredInputs(separateNamespaces, "fixture-history"),
+	);
 });
 
 test("the Issuer and Certificate keep numeric and boolean-like namespaces as strings", () => {
