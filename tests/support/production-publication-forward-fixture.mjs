@@ -42,6 +42,15 @@ const nextRevision = baseRevision + 1;
 const publishedAt = "2026-01-01T00:05:00Z";
 const installedAt = "2026-01-01T00:10:00Z";
 const prepareCommit = "8".repeat(40);
+const directoryMigrationRole = "fixture_directory_migration";
+const directoryRuntimeRole = "fixture_directory_runtime";
+const directoryGrants = [
+	"GRANT USAGE ON SCHEMA enterprise_directory TO " + directoryRuntimeRole,
+	"GRANT SELECT, INSERT ON TABLE enterprise_directory.snapshots TO " +
+		directoryRuntimeRole,
+	"GRANT USAGE ON SEQUENCE enterprise_directory.scan_generation TO " +
+		directoryRuntimeRole,
+];
 const administrator = {
 	schemaVersion: 1,
 	userId: "fixture-admin",
@@ -121,6 +130,25 @@ export async function createForwardFixture(root, testDatabase) {
 	const store = new PostgresTemplatePublicationsV1(testDatabase);
 	const outbox = createPostgresOutboxStore(testDatabase);
 	const sql = (await database()).openPostgresTestClient(testDatabase);
+	await sql.begin(async (tx) => {
+		await tx.unsafe("CREATE ROLE " + directoryMigrationRole);
+		await tx.unsafe("CREATE ROLE " + directoryRuntimeRole);
+		await tx.unsafe(
+			"GRANT CREATE ON DATABASE platform_test TO " + directoryMigrationRole,
+		);
+		await tx.unsafe("SET LOCAL ROLE " + directoryMigrationRole);
+		for (const migration of ["0000_snapshot", "0001_scan_generation"]) {
+			await tx
+				.unsafe(
+					readFileSync(
+						asFile("migrations/enterprise-directory/" + migration + ".sql"),
+						"utf8",
+					),
+				)
+				.simple();
+		}
+		for (const grant of directoryGrants) await tx.unsafe(grant);
+	});
 	const deploymentRef = "forward-fixture-installation";
 	const appSource = beforeAdmin.deploymentRelease.source.sha;
 	const now = Date.now();
@@ -353,6 +381,21 @@ export async function createForwardFixture(root, testDatabase) {
 			},
 		};
 		beforeAdmin.migrations = { enabled: true };
+		beforeAdmin.directory = { runtimeDatabaseRole: directoryRuntimeRole };
+		beforeAdmin.chartSecrets = {
+			enabled: true,
+			items: {
+				"agent-infra-directory-migration-db": {
+					data: {
+						url: b64(
+							"postgresql://" +
+								directoryMigrationRole +
+								":fixture@agent-infra-postgres/agent_infra_directory",
+						),
+					},
+				},
+			},
+		};
 		beforeAdmin.quota = { enabled: false };
 		beforeAdmin.agentVersion = beforeAdmin.deploymentRelease.version;
 		beforeAdmin.skillHub = {
@@ -502,6 +545,7 @@ export async function createForwardFixture(root, testDatabase) {
 		const data = {
 			root,
 			databaseUrl: testDatabase.databaseUrl,
+			containerName: testDatabase.containerName,
 			helm,
 			beforeAdmin,
 			liveValues,
@@ -845,6 +889,106 @@ function mountedReader(f, script, secret) {
 	return child.status ?? 1;
 }
 
+function readFixtureDirectoryAcl(f, args, drift) {
+	const sql = readFileSync(0, "utf8");
+	assert.match(sql, /BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;/u);
+	assert.doesNotMatch(sql, /\b(?:GRANT|REVOKE)\b/u);
+	assert.equal(args[args.indexOf("-U") + 1], "agent_infra_admin");
+	assert.equal(args[args.indexOf("-d") + 1], "agent_infra_directory");
+	const psql = (options, input) =>
+		execFileSync(
+			"docker",
+			[
+				"exec",
+				"-i",
+				f.containerName,
+				"psql",
+				"-U",
+				"platform_test",
+				"-d",
+				"platform_test",
+				...options,
+			],
+			{ input, encoding: "utf8" },
+		);
+	const changed =
+		drift === "directory-acl" && signatureCount(f) >= 10 && !adopted(f);
+	const insert = "INSERT ON TABLE enterprise_directory.snapshots";
+	if (changed)
+		psql([
+			"-XqAt",
+			"-v",
+			"ON_ERROR_STOP=1",
+			"-c",
+			"REVOKE " + insert + " FROM " + directoryRuntimeRole,
+		]);
+	try {
+		trace(f, "directory ACL readback");
+		return psql(args.slice(args.indexOf("-XqAt")), sql);
+	} finally {
+		if (changed)
+			psql([
+				"-XqAt",
+				"-v",
+				"ON_ERROR_STOP=1",
+				"-c",
+				"SET ROLE " +
+					directoryMigrationRole +
+					"; GRANT " +
+					insert +
+					" TO " +
+					directoryRuntimeRole,
+			]);
+	}
+}
+
+const jobUid = (name, released) =>
+	name === "agent-infra-minio-bucket"
+		? null
+		: "fixture-" + name.split("-")[2] + "-job" + (released ? "-upgraded" : "");
+
+function liveHookJob(f, name) {
+	const uid = jobUid(name, adopted(f));
+	if (!uid) return null;
+	const live = docs(f.hooks.find((hook) => hook.name === name).manifest)[0];
+	const labels = {
+		"batch.kubernetes.io/controller-uid": uid,
+		"batch.kubernetes.io/job-name": name,
+		"controller-uid": uid,
+		"job-name": name,
+	};
+	live.metadata = {
+		...live.metadata,
+		namespace: "agent-infra",
+		uid,
+		resourceVersion: "1",
+	};
+	Object.assign(live.spec, {
+		completionMode: "NonIndexed",
+		completions: 1,
+		manualSelector: false,
+		parallelism: 1,
+		podReplacementPolicy: "TerminatingOrFailed",
+		suspend: false,
+		selector: { matchLabels: { "batch.kubernetes.io/controller-uid": uid } },
+	});
+	live.spec.template.metadata = { ...live.spec.template.metadata, labels };
+	Object.assign(live.spec.template.spec, {
+		dnsPolicy: "ClusterFirst",
+		schedulerName: "default-scheduler",
+		terminationGracePeriodSeconds: 30,
+	});
+	for (const container of live.spec.template.spec.containers) {
+		Object.assign(container, {
+			imagePullPolicy: "IfNotPresent",
+			terminationMessagePath: "/dev/termination-log",
+			terminationMessagePolicy: "File",
+		});
+	}
+	live.status = { conditions: [{ type: "Complete", status: "True" }] };
+	return live;
+}
+
 async function runCommand(f, tool, args) {
 	const send = (value) => process.stdout.write(JSON.stringify(value));
 	const say = (value) => process.stdout.write(value);
@@ -975,6 +1119,35 @@ async function runCommand(f, tool, args) {
 			);
 			assert.deepEqual(JSON.parse(readFileSync(0, "utf8")), f.candidateValues);
 			trace(f, "helm upgrade");
+			const hooks = f.hooks.filter(
+				(hook) =>
+					hook.events.includes("pre-upgrade") ||
+					hook.events.includes("post-upgrade"),
+			);
+			hooks.sort(
+				(left, right) =>
+					Number(left.events.includes("post-upgrade")) -
+						Number(right.events.includes("post-upgrade")) ||
+					left.name.localeCompare(right.name),
+			);
+			for (const hook of hooks) {
+				if (liveHookJob(f, hook.name))
+					trace(f, "helm hook delete " + hook.name);
+				trace(f, "helm hook create " + hook.name);
+				if (hook.name === "agent-infra-directory-migration") {
+					const sql = (await database()).openPostgresTestClient(f);
+					try {
+						await sql.begin(async (tx) => {
+							await tx.unsafe("SET LOCAL ROLE " + directoryMigrationRole);
+							for (const grant of directoryGrants) await tx.unsafe(grant);
+						});
+					} finally {
+						await sql.end();
+					}
+				}
+				if (hook.name === "agent-infra-minio-bucket")
+					trace(f, "helm hook delete " + hook.name);
+			}
 			writeFileSync(stateFile(f), "");
 			await workerRun(f, f.candidateId);
 		} else return 88;
@@ -1030,7 +1203,41 @@ async function runCommand(f, tool, args) {
 			},
 			status: { conditions: [{ type: "Ready", status: "True" }] },
 		});
-	else if (cmd.includes("exec agent-infra-postgres-0")) {
+	else if (cmd.includes("exec -i agent-infra-postgres-0"))
+		say(readFixtureDirectoryAcl(f, args, drift));
+	else if (cmd.includes("get job ") && args.includes("--ignore-not-found")) {
+		const name = args[get + 2];
+		const job = liveHookJob(f, name);
+		if (job) {
+			if (
+				drift === "hook-job" &&
+				name === "agent-infra-directory-migration" &&
+				signatureCount(f) >= 10
+			)
+				job.spec.template.spec.containers[0].image =
+					"registry.test/changed:drift";
+			send(job);
+		}
+	} else if (cmd.includes("get pods -l batch.kubernetes.io/controller-uid=")) {
+		const uid = args[args.indexOf("-l") + 1].split("=")[1];
+		const { name } = f.hooks.find(
+			(hook) => jobUid(hook.name, adopted(f)) === uid,
+		);
+		send({
+			items: [
+				{
+					metadata: {
+						name: name + "-fixture",
+						namespace: "agent-infra",
+						uid: uid + "-pod",
+						labels: { "batch.kubernetes.io/controller-uid": uid },
+						ownerReferences: [{ kind: "Job", name, uid, controller: true }],
+					},
+					status: { phase: "Succeeded" },
+				},
+			],
+		});
+	} else if (cmd.includes("exec agent-infra-postgres-0")) {
 		assert.match(args.at(-1), /READ ONLY/u);
 		const changed =
 			drift === "ledger" && signatureCount(f) >= 10 && !adopted(f);

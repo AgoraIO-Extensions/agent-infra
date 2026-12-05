@@ -1349,6 +1349,17 @@ for (const lostWorkerResponse of [false, true])
 		assert.equal(plan.writes.length, 6);
 		assert.equal(plan.hookEffects.writes.length, 7);
 		assert.deepEqual(plan.hookEffects.rollbackWrites, []);
+		assert.deepEqual(
+			Object.fromEntries(
+				plan.hookJobs.map(({ name, job }) => [name, job?.uid ?? null]),
+			),
+			{
+				"agent-infra-platform-migration": "fixture-platform-job",
+				"agent-infra-directory-migration": "fixture-directory-job",
+				"agent-infra-minio-bucket": null,
+			},
+		);
+		assert.match(plan.directoryAclSha256, /^[a-f0-9]{64}$/u);
 		if (lostWorkerResponse) {
 			assert.equal(
 				h.run("apply", { ...approved, FORWARD_DRIFT: "completion-response" }),
@@ -1401,15 +1412,18 @@ for (const lostWorkerResponse of [false, true])
 			1,
 		);
 		assert.ok(!events().includes("helm upgrade"));
-		for (const drift of ["ledger", "bucket"]) {
+		for (const drift of ["ledger", "bucket", "hook-job", "directory-acl"]) {
 			writeFileSync(eventsFile, "");
 			assert.equal(h.run("apply", { ...approved, FORWARD_DRIFT: drift }), 1);
 			assert.ok(!events().includes("helm upgrade"));
 			assert.match(
 				h.receipt().error,
-				drift === "ledger"
-					? /migration ledger|migration state/u
-					: /bucket.*versioning/u,
+				{
+					ledger: /migration ledger|migration state/u,
+					bucket: /bucket.*versioning/u,
+					"hook-job": /live Helm Hook Job.*changed/u,
+					"directory-acl": /directory migration ACL/u,
+				}[drift],
 			);
 		}
 		writeFileSync(eventsFile, "");
@@ -1425,6 +1439,18 @@ for (const lostWorkerResponse of [false, true])
 		assert.equal(stage.verify, "passed");
 		assert.equal(stage.planArtifact.id, 84);
 		assert.equal(events().filter((line) => line === "helm upgrade").length, 1);
+		assert.deepEqual(
+			events().filter((line) => line.startsWith("helm hook ")),
+			[
+				"helm hook delete agent-infra-directory-migration",
+				"helm hook create agent-infra-directory-migration",
+				"helm hook delete agent-infra-platform-migration",
+				"helm hook create agent-infra-platform-migration",
+				"helm hook create agent-infra-minio-bucket",
+				"helm hook delete agent-infra-minio-bucket",
+			],
+		);
+		assert.equal(stage.directoryAclSha256, plan.directoryAclSha256);
 		assert.ok(
 			events().findIndex((line) => line === "helm upgrade") >
 				events().findLastIndex((line) => line.startsWith("signed status")),

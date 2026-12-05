@@ -214,7 +214,7 @@ export function requireAdministratorLiveDiff(json: string, allowed: AllowedWrite
 	}
 }
 
-function declaredFieldsMatch(declared: unknown, live: unknown): boolean {
+export function declaredFieldsMatch(declared: unknown, live: unknown): boolean {
 	if (!declared || typeof declared !== "object") return isDeepStrictEqual(declared, live);
 	if (Array.isArray(declared))
 		return Array.isArray(live) && declared.length === live.length &&

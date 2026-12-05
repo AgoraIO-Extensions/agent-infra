@@ -1765,7 +1765,8 @@ async function forwardProductionPublication(context: Context) {
 	const { forwardApproval, forwardDeclarationPath, forwardValuesPath, forwardSha, forwardDeclaration,
 		readForwardPreparation, forwardCandidate, requireForwardManifest, requireForwardLiveDiff, requireForwardReadback, checkForwardSecretCreation,
 		forwardTargets, forwardSelectedStates, executeForwardBatch, forwardCompletion,
-		forwardHookEffects, forwardHelmHistoryWrites, requireForwardSignedReadback } = forward;
+		forwardHookEffects, forwardHelmHistoryWrites, requireForwardSignedReadback, readForwardHookJobs,
+		forwardDirectoryMigrationRoles, readForwardDirectoryAcl } = forward;
 	const { administratorCandidate, administratorDeclaration, administratorDeclarationPath, administratorUpgradeHooks,
 		releaseResources, checkAdministratorNativeOwnership, readAdministratorInventory,
 		requireInstalledAdministratorResources } = await import("./production-publication-admin-prepare.ts");
@@ -1983,8 +1984,12 @@ async function forwardProductionPublication(context: Context) {
 	const reasons = readGate();
 	const nativeRead = (args: string[], input?: string) =>
 		capture(context, "kubectl", ["--request-timeout=2m", ...args], { input, secret: true });
+	const directoryRoles = adopted ? null : forwardDirectoryMigrationRoles(archivedHooks, baseline, lane.namespace);
+	const readHookJobs = () => adopted ? [] : readForwardHookJobs(archivedHooks, lane.namespace, nativeRead);
+	const hookJobs = readHookJobs();
 	const hookBaseline = () => ({
 		migrations: administratorMigrations(context, nativeRead),
+		directoryAclSha256: directoryRoles ? readForwardDirectoryAcl(lane.namespace, directoryRoles, nativeRead) : null,
 		bucket: administratorBucket(hook, nativeRead),
 	});
 	const effectsBefore = hookBaseline();
@@ -2013,7 +2018,7 @@ async function forwardProductionPublication(context: Context) {
 		selectedAfter: candidateValues.automaticTemplatePublication.publicationIds,
 		predecessors: Object.fromEntries(targets.map(target => [target.templateId, target.expectedPreviousPublicationId ?? null])),
 		before, writes: adopted ? [] : scope.writes, rollbackWrites: adopted ? [] : rollbackWrites,
-		hooks,
+		hooks, hookJobs, directoryAclSha256: effectsBefore.directoryAclSha256,
 		hookEffects: adopted ? { writes: [], rollbackWrites: [], persistentEffects: [] } : hookEffects,
 		helmHistoryWrites: adopted ? { writes: [], rollbackWrites: [] } : helmHistoryWrites,
 		signedReadback, ownershipNoops: liveProof.reassertedOwnership, helmUpgrade: adopted ? "already-adopted" : "planned",
@@ -2047,8 +2052,9 @@ async function forwardProductionPublication(context: Context) {
 	liveProof.confirm();
 	forwardCheck(!admissionError({ command: "deploy", approved, plannedReasons, currentReasons: readGate() }) &&
 		currentMain() === context.receipt.helmCommit, "the rollout gate or environment changed before the first write");
+	forwardCheck(isDeepStrictEqual(readHookJobs(), hookJobs), "the live Helm Hook Job inventory changed before the first write");
 	forwardCheck(isDeepStrictEqual(hookBaseline(), effectsBefore),
-		"the approved migration ledger or bucket changed before the first write");
+		"the approved migration ledger, directory migration ACL or bucket versioning changed before the first write");
 	if (!adopted) {
 		stage.helmUpgrade = "unconfirmed";
 		try {
@@ -2071,7 +2077,15 @@ async function forwardProductionPublication(context: Context) {
 		item.last_run?.phase === "Succeeded" && Date.parse(item.last_run.started_at) >= releasedAt &&
 		Date.parse(item.last_run.completed_at) >= Date.parse(item.last_run.started_at))), "the required Helm upgrade hooks did not complete");
 	stage.appliedHooks = hooks.map(hook => hook.name);
-	forwardCheck(isDeepStrictEqual(hookBaseline(), effectsBefore), "a required hook changed the adopted migration history or bucket");
+	if (!adopted) {
+		stage.appliedHookJobs = readHookJobs();
+		forwardCheck(stage.appliedHookJobs.every(({ name, job }, index) =>
+			hookEffects.writes.some(write => write.name === name && write.phase === "hook-succeeded")
+				? job === null : job && job.uid !== hookJobs[index]?.job?.uid),
+			"the completed Helm Hook Jobs were not replaced or cleaned up as approved");
+	}
+	forwardCheck(isDeepStrictEqual(hookBaseline(), effectsBefore),
+		"a required hook changed the adopted migration history, directory migration ACL or bucket");
 	const { request, targets: signed } = await signedRequest(cluster, installed, targets, pin(forwardSelectedStates(before)));
 	const readCurrent = async () => {
 		const batch = await readBatch(revision + 1, candidate, candidateValues, true);

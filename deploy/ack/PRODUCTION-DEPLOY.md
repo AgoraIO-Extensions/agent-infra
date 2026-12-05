@@ -91,8 +91,9 @@ gh workflow run deploy-production.yml --ref main -f command=deploy -f publicatio
 
 Plan 从正式准备回执和各就绪 API 的实际目录建立前序，核对现有四项和新 Codex 的绑定及原测量。
 Plan 和 Apply 在部署写入前使用既有 TLS 签名入口读取原发布状态，并与持久记录核对。
-Apply 经过 `production-approval` 后复核同一计划和迁移账本、桶版本控制。计划记录常规 Helm hooks 的
-Job 操作、数据库迁移、桶版本控制及正向和回退的 Helm history 写入。
+Apply 经过 `production-approval` 后，在首写前复核同一计划。计划冻结常规 Helm Hook Job 及其 Pod 的实际身份与内容、
+两份迁移账本、目录数据库三个对象的直接授权和桶版本控制，并记录正向和回退的 Helm history 写入。
+Apply 核对迁移 Job 已被替换、桶 Job 成功后已清理，以及三个目录授权对象的 ACL 和其他持久状态与计划一致。
 新选择就绪后，执行器通过既有签名 API 激活仍处于 prepared 的 Codex 新 ID、OpenCode 和 Pi。已开始的发布
 从原操作回读，响应丢失时按原 ID 对账。再次派发时，已采用、匹配原计划的 Helm revision 无需再次升级。
 

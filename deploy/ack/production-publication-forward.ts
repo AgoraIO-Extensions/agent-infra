@@ -5,6 +5,7 @@ import type { previewArtifactReader } from "../release/preview-artifact.ts";
 import type { Receipt } from "./production-deploy.ts";
 import {
 	administratorRun,
+	declaredFieldsMatch,
 	releaseResources,
 	type AdministratorPublicationState,
 } from "./production-publication-admin-prepare.ts";
@@ -84,6 +85,9 @@ export type ForwardReceipt = {
 	writes: Array<{ verb: "create" | "patch" | "delete"; kind: string; name: string }>;
 	hooks: Array<{ name: string; events: string[]; manifestSha256: string }>;
 	hookEffects: ReturnType<typeof forwardHookEffects>;
+	hookJobs: ReturnType<typeof readForwardHookJobs>;
+	appliedHookJobs?: ReturnType<typeof readForwardHookJobs>;
+	directoryAclSha256: string | null;
 	helmHistoryWrites: ReturnType<typeof forwardHelmHistoryWrites>;
 	signedReadback: Array<Pick<ForwardState, "publicationId" | "status" | "counts">>;
 	completion?: ReturnType<typeof forwardCompletion>;
@@ -444,9 +448,155 @@ export function forwardHookEffects(hooks: Hook[]) {
 			{ kind: "Job", name, verb: "create", phase });
 		if (bucket) writes.push({ kind: "Job", name, verb: "delete", phase: "hook-succeeded" });
 		persistentEffects.push({ hook: name, effect: bucket ? "existing bucket with versioning enabled" : "no unapplied or altered migration" });
+		if (name === directoryMigrationHook)
+			persistentEffects.push({ hook: name, effect: "reassert existing direct runtime grants on schema, snapshots table and scan_generation sequence" });
 	}
 	// Helm atomic rollback invokes pre/post-rollback events. The verified hooks have neither.
 	return { writes, rollbackWrites: [] as HookWrite[], persistentEffects };
+}
+
+const directoryMigrationHook = "agent-infra-directory-migration";
+type NativeRead = (args: string[], input?: string) => string;
+
+function removeKubernetesDefaults(
+	live: Record<string, unknown>, declared: Record<string, unknown>, defaults: Record<string, unknown>,
+) {
+	for (const [key, value] of Object.entries(defaults)) {
+		if (!Object.hasOwn(declared, key) && live[key] === value) delete live[key];
+	}
+}
+
+function forwardHookSpecMatches(declared: Record<string, any>, actual: Record<string, any>, name: string, uid: string) {
+	const spec = structuredClone(actual);
+	delete spec.selector; // Checked against the live Job's UID before comparing its remaining spec.
+	removeKubernetesDefaults(spec, declared, {
+		completionMode: "NonIndexed", completions: 1, manualSelector: false, parallelism: 1,
+		podReplacementPolicy: "TerminatingOrFailed", suspend: false,
+	});
+	const template = spec.template;
+	const podSpec = template.spec;
+	const declaredPod = declared.template.spec;
+	removeKubernetesDefaults(podSpec, declaredPod, {
+		dnsPolicy: "ClusterFirst", schedulerName: "default-scheduler", terminationGracePeriodSeconds: 30,
+	});
+	for (const [index, container] of podSpec.containers.entries()) {
+		removeKubernetesDefaults(container, declaredPod.containers[index] ?? {}, {
+			imagePullPolicy: "IfNotPresent", terminationMessagePath: "/dev/termination-log", terminationMessagePolicy: "File",
+		});
+	}
+	const declaredMetadata = declared.template.metadata ?? {};
+	const metadata = template.metadata ?? {};
+	const labels = metadata.labels ?? {};
+	removeKubernetesDefaults(labels, declaredMetadata.labels ?? {}, {
+		"batch.kubernetes.io/controller-uid": uid, "controller-uid": uid,
+		"batch.kubernetes.io/job-name": name, "job-name": name,
+	});
+	if (!Object.keys(labels).length && !declaredMetadata.labels) delete metadata.labels;
+	removeKubernetesDefaults(metadata, declaredMetadata, { creationTimestamp: null });
+	if (!Object.keys(metadata).length && !declared.template.metadata) delete template.metadata;
+	return isDeepStrictEqual(spec, declared);
+}
+
+export function readForwardHookJobs(hooks: Hook[], namespace: string, kubectl: NativeRead) {
+	return hooks.filter(({ events }) => events.includes("pre-upgrade") || events.includes("post-upgrade"))
+		.map(({ name, manifest }) => {
+			const job = kubectl(["-n", namespace, "get", "job", name, "--ignore-not-found", "-o", "json"]).trim();
+			if (!job) return { name, job: null };
+			const live = JSON.parse(job);
+			const declared = parseDocument(manifest).toJS();
+			const { uid, resourceVersion } = live.metadata ?? {};
+			const selector = Object.entries(live.spec?.selector?.matchLabels ?? {});
+			const label = selector[0]?.[0];
+			forwardCheck(live.metadata?.namespace === namespace && typeof uid === "string" && /^[a-zA-Z0-9_-]+$/u.test(uid) &&
+				typeof resourceVersion === "string" && resourceVersion.length > 0 &&
+				!live.metadata.deletionTimestamp && !live.metadata.ownerReferences?.length && !live.metadata.finalizers?.length &&
+				live.apiVersion === declared.apiVersion && live.kind === declared.kind && declaredFieldsMatch(declared.metadata, live.metadata) &&
+				live.spec?.template?.spec && !live.spec.manualSelector &&
+				selector.length === 1 && label && ["batch.kubernetes.io/controller-uid", "controller-uid"].includes(label) &&
+				selector[0]?.[1] === uid && !live.spec.selector.matchExpressions?.length &&
+				live.spec.template.metadata?.labels?.[label] === uid &&
+				forwardHookSpecMatches(declared.spec, live.spec, name, uid) && live.status?.conditions?.some((condition: { type: string; status: string }) =>
+					condition.type === "Complete" && condition.status === "True") && !live.status.active,
+				"the live Helm Hook Job changed or cannot be identified: " + name);
+			const pods = JSON.parse(kubectl(["-n", namespace, "get", "pods", "-l", label + "=" + uid, "-o", "json"])).items;
+			forwardCheck(Array.isArray(pods) && pods.every(pod =>
+				pod.metadata?.namespace === namespace && pod.metadata.uid && !pod.metadata.deletionTimestamp &&
+				pod.metadata.labels?.[label] === uid && ["Succeeded", "Failed"].includes(pod.status?.phase) &&
+				pod.metadata.ownerReferences?.some((owner: { kind: string; name: string; uid: string; controller: boolean }) =>
+					owner.kind === "Job" && owner.name === name && owner.uid === uid && owner.controller === true)),
+				"the live Helm Hook Job dependents changed or cannot be identified: " + name);
+			return { name, job: { uid, resourceVersion, sha256: forwardSha(job),
+				pods: pods.map(pod => ({ name: pod.metadata.name, uid: pod.metadata.uid, sha256: forwardSha(JSON.stringify(pod)) }))
+					.sort((left, right) => left.name.localeCompare(right.name)) } };
+		});
+}
+
+export function forwardDirectoryMigrationRoles(hooks: Hook[], baseline: string, namespace: string) {
+	const hook = hooks.find(({ name }) => name === directoryMigrationHook);
+	forwardCheck(hook, "the directory migration hook is missing");
+	const env = parseDocument(hook.manifest).toJS()?.spec?.template?.spec?.containers?.find(
+		(container: { name: string }) => container.name === "migrate")?.env;
+	const variable = (name: string) => env?.find((entry: { name: string }) => entry.name === name);
+	const runtime = variable("DIRECTORY_RUNTIME_DATABASE_ROLE")?.value;
+	const secretRef = variable("DIRECTORY_MIGRATION_DATABASE_URL")?.valueFrom?.secretKeyRef;
+	const identifier = /^[a-z_][a-z0-9_]{0,62}$/u;
+	forwardCheck(typeof runtime === "string" && identifier.test(runtime) && secretRef?.name && secretRef.key === "url" &&
+		!secretRef.optional, "the directory migration role inputs are unproven");
+	const secret = [...releaseResources(baseline).values()].find(item => item.kind === "Secret" &&
+		item.metadata.name === secretRef.name && (item.metadata.namespace ?? namespace) === namespace);
+	const data = secret?.data?.url;
+	forwardCheck(typeof data === "string", "the adopted directory migration Secret is missing");
+	let address: URL | undefined;
+	let migration: string | undefined;
+	try {
+		address = new URL(Buffer.from(data, "base64").toString("utf8"));
+		migration = decodeURIComponent(address.username);
+	} catch { /* Report the source, never URI contents. */ }
+	const service = "agent-infra-postgres." + namespace;
+	forwardCheck(address?.protocol === "postgresql:" &&
+		["agent-infra-postgres", service, service + ".svc", service + ".svc.cluster.local"].includes(address.hostname) &&
+		(!address.port || address.port === "5432") && address.pathname === "/agent_infra_directory" && !address.search && !address.hash &&
+		typeof migration === "string" && identifier.test(migration) && migration !== runtime,
+		"the adopted directory migration role or database is unproven");
+	return { migration, runtime };
+}
+
+export function readForwardDirectoryAcl(namespace: string, roles: { migration: string; runtime: string }, kubectl: NativeRead) {
+	// The selected directory image reissues these three direct grants even with no pending migrations.
+	const observed = JSON.parse(kubectl(["-n", namespace, "exec", "-i", "agent-infra-postgres-0", "-c", "postgres",
+		"--", "psql", "-U", "agent_infra_admin", "-d", "agent_infra_directory", "-XqAt", "-v", "ON_ERROR_STOP=1",
+		"-v", "migration_role=" + roles.migration, "-v", "runtime_role=" + roles.runtime, "-f", "-"], `
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL statement_timeout = '6s';
+WITH roles AS (
+	SELECT
+		(SELECT oid::text FROM pg_catalog.pg_roles WHERE rolname = :'migration_role') AS migration,
+		(SELECT oid::text FROM pg_catalog.pg_roles WHERE rolname = :'runtime_role') AS runtime
+), objects AS (
+	SELECT nspname AS name, oid, nspowner AS owner, nspacl AS acl
+	FROM pg_catalog.pg_namespace WHERE nspname = 'enterprise_directory'
+	UNION ALL
+	SELECT c.relname, c.oid, c.relowner, c.relacl
+	FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+	WHERE n.nspname = 'enterprise_directory'
+		AND ((c.relname = 'snapshots' AND c.relkind = 'r') OR (c.relname = 'scan_generation' AND c.relkind = 'S'))
+)
+SELECT jsonb_build_object('migration', migration, 'runtime', runtime, 'objects', (
+	SELECT jsonb_object_agg(name, jsonb_build_object('oid', oid::text, 'owner', owner::text, 'acl', (
+		SELECT jsonb_agg(jsonb_build_array(grantor::text, grantee::text, privilege_type, is_grantable)
+			ORDER BY grantor, grantee, privilege_type, is_grantable)
+		FROM pg_catalog.aclexplode(acl)
+	))) FROM objects
+)) FROM roles;
+COMMIT;`));
+	const privileges = { enterprise_directory: ["USAGE"], snapshots: ["SELECT", "INSERT"], scan_generation: ["USAGE"] };
+	forwardCheck(observed?.migration && observed.runtime && Object.entries(privileges).every(([name, required]) => {
+		const object = observed.objects?.[name];
+		return object?.oid && object.owner === observed.migration && Array.isArray(object.acl) &&
+			required.every(privilege => object.acl.some(([grantor, grantee, type]: [string, string, string, boolean]) =>
+				grantor === observed.migration && grantee === observed.runtime && type === privilege));
+	}), "the directory migration ACL is missing an existing direct grant");
+	return forwardSha(JSON.stringify(observed));
 }
 
 export function forwardHelmHistoryWrites(revision: number) {
