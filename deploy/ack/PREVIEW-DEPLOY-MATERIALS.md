@@ -63,6 +63,8 @@ enforcer 配置。空槽首装先按工作流 Spec §10.2 运行 `prepare-namesp
 
 IngressClass 来自所选槽位的有效保护配置，Chart 渲染和 Worker 回读均与该值比对。启用内置 PostgreSQL 时，
 `images.postgres` 固定为所选环境的共享原仓库 PostgreSQL digest。预览 Registry 拉取检查继续核对该槽位的发布镜像。
+显式批准 Operations 集群读取时，预检核对同槽位预置的集群角色及绑定。预览 Helm 只管理 namespace 内的 Operations 资源，
+Worker 继续读取所选 Operations 配置。
 
 预览槽位配置 `platformApi.oidcClientSecretRef` 时，API 目录快照 Adapter 从
 `/var/run/agent-infra/directory-snapshot/read-token` 读取同槽位 `secrets.directoryRuntime` 的 `read-token`。

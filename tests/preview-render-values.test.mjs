@@ -346,6 +346,104 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
 });
 
+test("preview Helm retains Operations consumption while leaving approved cluster reads to the installer", async (t) => {
+	const f = fixture(t, "p2");
+	const host = "preview-p2.example.test";
+	const ingressClassName = "p2-approved-nginx";
+	const secretName = "approved-operations-config";
+	f.setLane({
+		...f.lane,
+		productionHosts: ["prod.example.test"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "registry-reader",
+				key: "credentials.json",
+			},
+		},
+	});
+	const protectedValues = {
+		ingress: { enabled: true, className: ingressClassName },
+		operations: {
+			enabled: true,
+			clusterReads: true,
+			namespacePrefixedRoleName: true,
+			configurationSecret: secretName,
+		},
+	};
+	f.config("values-p2.yaml", protectedValues);
+	f.config("values-generic-chart-p2.yaml", {});
+	f.config("environments/p2/certificate.json", {
+		publicOrigin: "https://" + host,
+		ingress: { host, tlsSecret: "preview-tls" },
+		certificates: [
+			{
+				name: "preview-tls",
+				dnsNames: [host],
+				secretName: "preview-tls",
+				clusterIssuer: "test-issuer",
+			},
+		],
+	});
+	const render = () =>
+		renderPreviewChart({
+			slot: f.slot,
+			release: f.release,
+			chart,
+			work: f.root,
+			ingressClassName,
+			skillHubEnabled: false,
+			options: { expectedUid: uid },
+			helm: (args) =>
+				execFileSync("helm", args, {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "pipe"],
+				}),
+			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+		});
+	const result = await render();
+	assert.deepEqual(
+		result.documents
+			.filter((item) => item.metadata.name === "agent-infra-operations")
+			.map((item) => item.kind)
+			.sort(),
+		["Role", "RoleBinding"],
+	);
+	assert.ok(
+		!result.documents.some(
+			(item) => item.metadata.name === f.namespace + "-operations",
+		),
+	);
+	const worker = result.documents.find(
+		(item) =>
+			item.kind === "Deployment" && item.metadata.name === "agent-infra-worker",
+	).spec.template.spec;
+	const main = worker.containers.find(
+		(container) => container.name === "platform-worker",
+	);
+	assert.equal(
+		main.env.find(({ name }) => name === "AGENT_INFRA_OPERATIONS_CONFIG_FILE")
+			.value,
+		"/var/run/agent-infra/operations/configuration.json",
+	);
+	assert.equal(
+		worker.volumes.find(({ name }) => name === "operations-configuration")
+			.secret.secretName,
+		secretName,
+	);
+	protectedValues.operations.enabled = false;
+	f.config("values-p2.yaml", protectedValues);
+	await assert.rejects(render, (error) =>
+		/operations[\s\S]*enabled/.test(error.stdout ?? ""),
+	);
+});
+
 test("Worker readback compares the deployed class with the protected projection", async (t) => {
 	const f = fixture(t, "p2");
 	const ingressClassName = "approved-p2-nginx";

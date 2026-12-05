@@ -74,8 +74,11 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 	assert(typeof kubeVersion === "string" && /^v\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(kubeVersion), "PREVIEW_CHART_SERVER_VERSION_INVALID");
 	const valuesArgs = filesInOrder.flatMap(file => ["-f", file]);
 	if (options?.pending) valuesArgs.push("--set-json", 'automaticTemplatePublication={"enabled":false}', "--set-json", "publicationAdminIngress=null");
-	const args = ["-n", namespace, "--kube-version", kubeVersion, ...valuesArgs];
-	helm(["lint", chart, "--strict", ...args]);
+	const targetArgs = ["-n", namespace, "--kube-version", kubeVersion];
+	helm(["lint", chart, "--strict", ...targetArgs, ...valuesArgs]);
+	// The installer owns the approved cluster roles. Retain the namespaced configuration and RBAC.
+	valuesArgs.push("--set", "operations.clusterReads=false");
+	const args = [...targetArgs, ...valuesArgs];
 	const manifest = helm(["template", name, chart, ...args]);
 	const documents = previewChartDocuments(manifest, namespace);
 	const ingresses = documents.filter(object => object.kind === "Ingress");
