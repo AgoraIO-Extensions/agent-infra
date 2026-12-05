@@ -5,9 +5,11 @@ import { appendFileSync, closeSync, lstatSync, mkdtempSync, openSync, readFileSy
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
+import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { installedPreviewImages, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
 import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
+import { acceptPreviewPiCheckpointIfSelected } from "./preview-pi-checkpoint-accept.ts";
 import { previewSlot } from "./preview-slot.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
@@ -17,7 +19,7 @@ const namespace = "agent-infra-preview-p1";
 const logNamespace = namespace + "-logs";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
-type Inputs = { command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "destroy" } | { command: "accept" };
+type Inputs = { command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "destroy" } | { command: "accept"; checkpoint?: string };
 
 type NetworkPolicyEnvironment = Pick<NodeJS.ProcessEnv,
 	"AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE" | "AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE">;
@@ -63,7 +65,8 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	const inputs = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
 	const slot = previewSlot(inputs?.slot);
 	assert(slot === "p1", "PREVIEW_SLOT_CONFIGURATION_NOT_READY");
-	if (inputs?.command === "accept") return { command: "accept" };
+	const checkpoint = previewPiCheckpointSelection(inputs, env.GITHUB_RUN_ATTEMPT);
+	if (inputs?.command === "accept") return { command: "accept", ...(checkpoint === undefined ? {} : { checkpoint }) };
 	if (inputs?.command === "destroy") {
 		assert(inputs.confirm_slot === slot, "PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
 		return { command: "destroy" };
@@ -147,14 +150,14 @@ export function confirmDestroyTarget(target: DestroyTarget, live: DestroyObserva
 	return uid;
 }
 
-export function deployPreview(original: NodeJS.ProcessEnv) {
+export async function deployPreview(original: NodeJS.ProcessEnv) {
 	const inputs = previewCommand(original);
 	const work = mkdtempSync(join(original.RUNNER_TEMP!, "preview-deployment-"));
 	const log = join(work, "command.log");
 	const fd = openPreviewLog(log);
 	let config: string | undefined;
 	let logsReady = false;
-	const result: { slot: "p1"; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; state?: "destroyed" | "empty" } = {
+	const result: { slot: "p1"; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" } = {
 		slot: "p1", command: inputs.command, passed: false,
 	};
 	const kube = (args: string[], input?: string) => execFileSync("kubectl",
@@ -189,11 +192,22 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 			finally { delete env.CONFIRM_DESTROY; }
 		};
 		if (inputs.command === "accept") {
-			const receipt = acceptPreview({ slot, env, releaseFile, work, kube, command });
-			result.revision = receipt.revision;
-			result.sourceSha = receipt.sourceSha;
-			result.accept = receipt.outcome;
-			assert(receipt.outcome.passed, "PREVIEW_ACCEPT_FAILED");
+			const checkpoint = await acceptPreviewPiCheckpointIfSelected({
+				slot, env, releaseFile, kube, selectedSha256: inputs.checkpoint,
+				journal: entry => appendFileSync(fd, entry + "\n"),
+			});
+			if (checkpoint) {
+				result.command = "pi-checkpoint-pod-loss";
+				result.revision = checkpoint.revision;
+				result.sourceSha = checkpoint.sourceSha;
+				result.piCheckpointPodLoss = checkpoint.outcome;
+			} else {
+				const receipt = acceptPreview({ slot, env, releaseFile, work, kube, command });
+				result.revision = receipt.revision;
+				result.sourceSha = receipt.sourceSha;
+				result.accept = receipt.outcome;
+				assert(receipt.outcome.passed, "PREVIEW_ACCEPT_FAILED");
+			}
 		} else if (inputs.command === "destroy") {
 			const target: DestroyTarget = readDestroyTarget(original);
 			const observation = observeDestroyTarget(slot, original.GITHUB_RUN_ID!);
@@ -255,7 +269,7 @@ if (import.meta.main) {
 		if (process.argv[2] === "plan-destroy") captureDestroyTarget(process.env);
 		else {
 			assert(process.argv.length === 2, "PREVIEW_COMMAND_INVALID");
-			deployPreview(process.env);
+			await deployPreview(process.env);
 		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : "";

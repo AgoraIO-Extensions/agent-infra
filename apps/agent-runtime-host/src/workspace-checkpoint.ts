@@ -1,5 +1,6 @@
 import { type KeyObject, randomUUID, verify } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
@@ -28,6 +29,51 @@ type Scope = {
 	sessionGeneration: number;
 	resourceFence: number;
 };
+// Only the p1 acceptance operator can arm this file in the Host-only /tmp mount.
+async function holdConfirmedPiAcceptanceRound(
+	directory: string,
+	binding: Scope & { executionId: string; sequence: number },
+) {
+	try {
+		const mount = await lstat(directory);
+		if (!mount.isDirectory() || (mount.mode & 0o777) !== 0o700) return;
+		const file = await open(
+			join(directory, "intent.json"),
+			constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+		);
+		let raw: string;
+		try {
+			const info = await file.stat();
+			if (!info.isFile() || info.size > 1024 || (info.mode & 0o777) !== 0o600)
+				return;
+			const buffer = Buffer.alloc(1025);
+			const { bytesRead } = await file.read(buffer);
+			if (bytesRead > 1024) return;
+			raw = buffer.toString("utf8", 0, bytesRead);
+		} finally {
+			await file.close();
+		}
+		const { expiresAt, ...expected } = JSON.parse(raw);
+		const now = Date.now();
+		if (
+			!Number.isSafeInteger(expiresAt) ||
+			expiresAt <= now ||
+			expiresAt > now + 120_000 ||
+			!isDeepStrictEqual(expected, binding)
+		)
+			return;
+		const releaseAt = Math.min(expiresAt, now + 20_000);
+		await writeFile(
+			join(directory, "confirmed.json"),
+			JSON.stringify({ ...binding, releaseAt }),
+			{ flag: "wx", mode: 0o600 },
+		);
+		await delay(Math.max(0, releaseAt - Date.now()));
+	} catch {
+		// Unarmed or unavailable acceptance evidence leaves the normal round path in place.
+	}
+}
+
 type Control = {
 	intentId: string;
 	proofId: string;
@@ -71,6 +117,7 @@ export async function openRuntimeWorkspaceCheckpoint(input: {
 	issuer: string;
 	quiesce: () => Promise<void>;
 	verifyQuiescence?: () => Promise<void>;
+	podLossAcceptanceDirectory?: string;
 	fetch?: typeof fetch;
 }) {
 	const { scope } = input;
@@ -145,7 +192,12 @@ export async function openRuntimeWorkspaceCheckpoint(input: {
 				const save = (async () => {
 					await quiesce();
 					await input.verifyQuiescence?.();
-					await writer.save("round", binding);
+					const result = await writer.save("round", binding);
+					if (result.outcome === "saved" && input.podLossAcceptanceDirectory)
+						await holdConfirmedPiAcceptanceRound(
+							input.podLossAcceptanceDirectory,
+							{ ...scope, executionId, sequence },
+						);
 				})();
 				runs.set(key, save);
 				try {
