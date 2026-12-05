@@ -15,7 +15,7 @@
 `secretAccessKey`。namespace 和绑定 ID 必须与 Helm 一致。访问 ID 由 `eval-` 和
 16 字节随机数的小写十六进制编码组成。密钥是 32 字节随机数的无填充 base64url 编码。
 由发布者通过现有私有凭据供应链准备这份资料。Hook 用这些材料创建此前不存在
-的专用 MinIO IAM 用户。环境 values 只声明 Secret 名称。
+的专用 MinIO IAM 用户。环境 values 声明 Secret 名称与部署绑定，现有受保护渲染器为每次发布注入材料。
 
 首次启用通过两次[受保护生产发布](./PRODUCTION-DEPLOY.md)完成：
 
@@ -23,21 +23,30 @@
    `runtime.json` 及其私有材料路径。保持 Eval 关闭，使用正常发布先应用
    `chartSecrets` 中的专用 Secret，并确保已有 Skill MinIO 可用。渲染器从私有
    材料读取字节，生成仅供当次发布使用的配置。
-2. 保留同一 Secret，开启 Eval，再运行正常发布。现有 MinIO 初始化 Hook 在完整升级
-   开始时读取已供给的材料并校验存储，在 `--wait` 等待 API/Worker 启动前完成。
+2. 保留同一 Secret。通过现有 API 和 Worker 私有配置目录投放两份文件：
+   `evaluation-storage-binding` 声明同一个经评审的 UUID，须匹配 Helm 的 `bindingId`；
+   `evaluation-storage-runtime.json` 的字节须与暂存 Secret 的 `runtime.json` 相同。
+   启用 Eval 后再运行正常发布，现有 MinIO 初始化 Job 在应用新的消费者配置前供给 Eval。
+   更新该 Job 的精确发布准入形状后，方可使用启用后的清单。该阶段使用当前已有的
+   Skill MinIO 和已暂存的 Secret。
 
-发布前在私有发布评审中核对现行工作负载准入覆盖批准后的 Job 和消费者配置，
-包括启用和回滚的清单。初始化 Job 从现有 MinIO Secret 读取管理员材料，核对
-成功时输出 `EVALUATION_STORAGE_READY`。以目标 release 的 Hook 和 API/Worker rollout
-成功作为发布完成证据。Eval 错误日志只输出固定错误代码。
+启用后的 Job 仅投影两项 MinIO 管理材料和专用 Secret 的 `runtime.json`。
+它从 Pod 元数据取得实际 namespace、部署绑定及目标材料的摘要。Chart 从受保护输入计算
+SHA-256 十六进制前 48 位，仅供 Job 核对暂存字节和精确准入。Job 比对挂载材料后，
+只读核对现有 Skill bucket 的 versioning，再供给并核验 Eval 存储。仅所有检查都通过时
+输出 `EVALUATION_STORAGE_READY`。失败只输出固定错误代码。`EVALUATION_STORAGE_STAGING_MISMATCH`
+表明应核对实际暂存 Secret 与目标发布的受保护输入。
 
-API 和 Worker 现有私有配置模块调用同一工厂；它们读取相同的投影 Secret，
-并核对 Pod namespace、绑定 ID、bucket versioning 及受限枚举：
+API 与 Worker 分别从现行 `/app/deployment` 和 `/var/run/agent-infra/deployment` 挂载读取配置，
+使用现有的 `AGENT_INFRA_OPERATIONS_NAMESPACE` 和 `PLATFORM_WORKER_NAMESPACE` 确认 Pod namespace。
+两角色沿用现有 Pod 形状。启用时沿用 API 的 `operations.enabled`，以保留其可信 namespace。
+私有配置模块分别调用同一工厂，工厂校验挂载输入、bucket versioning 和受限枚举：
 
 ```typescript
 import { createAckEvaluationObjectStorageV1 } from "@agent-infra/object-storage";
 
 const storage = await createAckEvaluationObjectStorageV1({
+  component: "api", // Worker 配置用 "worker"
   maxObjectBytes: deployment.storage.maxObjectBytes,
   timeoutMs: deployment.storage.timeoutMs,
 });
@@ -55,3 +64,4 @@ Hook 对既有 bucket 核对部署及身份绑定，对 IAM 用户核对启用�
 实际资源。创建后尚未成功写入绑定的 bucket 和未完成策略绑定的未知身份，需要
 核查当次发布结果。重入时保留已验证资源。停用或回滚 Chart 时撤下 Eval 初始化和
 运行输入，保留对象和已登记的身份供正式数据处置。凭据替换走独立发布变更。
+发布证据包括该次 Helm release 的 Job 成功和两个消费者 rollout。

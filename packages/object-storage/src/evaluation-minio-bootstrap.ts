@@ -1,5 +1,6 @@
 import {
 	createCipheriv,
+	createHash,
 	createHmac,
 	pbkdf2Sync,
 	randomBytes,
@@ -17,8 +18,8 @@ import {
 import {
 	evaluationStorageEndpoint,
 	evaluationStorageS3Client,
-	loadAckEvaluationStorageBindingV1,
 	type ParsedEvaluationStorageBindingV1,
+	parseEvaluationStorageBindingV1,
 	verifyEvaluationStorageV1,
 } from "./evaluation-storage-deployment.js";
 
@@ -170,7 +171,8 @@ class ProvisionError extends Error {
 			| "VERSIONING_UNAVAILABLE"
 			| "ADMIN_UNAVAILABLE"
 			| "IDENTITY_CONFLICT"
-			| "NOT_READY",
+			| "NOT_READY"
+			| "SKILL_STORE_NOT_READY",
 	) {
 		super(`EVALUATION_STORAGE_${code}`);
 	}
@@ -385,7 +387,33 @@ export async function provisionEvaluationMinioV1(
 
 /** Invoked by the ACK Helm hook with mounted, namespace-local inputs. */
 export async function provisionAckEvaluationObjectStorageV1() {
-	const binding = await loadAckEvaluationStorageBindingV1();
+	const directory = "/var/run/agent-infra/evaluation-storage";
+	let binding: ParsedEvaluationStorageBindingV1;
+	try {
+		const [namespace, bindingId, expectedDigest, runtime] = await Promise.all([
+			readFile(`${directory}/namespace`, "utf8"),
+			readFile(`${directory}/binding-id`, "utf8"),
+			readFile(`${directory}/material-digest`, "utf8"),
+			readFile(`${directory}/runtime.json`),
+		]);
+		binding = parseEvaluationStorageBindingV1(
+			{ namespace, bindingId },
+			runtime.toString("utf8"),
+		);
+		const digest = createHash("sha256")
+			.update(runtime)
+			.digest("hex")
+			.slice(0, 48);
+		if (expectedDigest !== digest)
+			throw new Error("EVALUATION_STORAGE_STAGING_MISMATCH");
+	} catch (error) {
+		if (
+			error instanceof Error &&
+			error.message === "EVALUATION_STORAGE_STAGING_MISMATCH"
+		)
+			throw error;
+		throw new Error("EVALUATION_STORAGE_BINDING_INVALID");
+	}
 	let admin: Credentials;
 	try {
 		const [accessKeyId, secretAccessKey] = await Promise.all([
@@ -401,6 +429,24 @@ export async function provisionAckEvaluationObjectStorageV1() {
 		admin = { accessKeyId, secretAccessKey };
 	} catch {
 		throw new ProvisionError("ADMIN_UNAVAILABLE");
+	}
+	if (!admin.accessKeyId || !admin.secretAccessKey)
+		throw new ProvisionError("ADMIN_UNAVAILABLE");
+	const skillBucket = process.env.MINIO_BUCKET;
+	if (!skillBucket || skillBucket === binding.bucket)
+		throw new ProvisionError("BINDING_CONFLICT");
+	// The disabled release stages the credentials and runs the existing Skill hook.
+	const root = evaluationStorageS3Client(evaluationStorageEndpoint, admin);
+	try {
+		const skill = await root.send(
+			new GetBucketVersioningCommand({ Bucket: skillBucket }),
+			{ abortSignal: AbortSignal.timeout(10000) },
+		);
+		if (skill.Status !== "Enabled") throw new Error();
+	} catch {
+		throw new ProvisionError("SKILL_STORE_NOT_READY");
+	} finally {
+		root.destroy();
 	}
 	await provisionEvaluationMinioV1(evaluationStorageEndpoint, admin, binding);
 }

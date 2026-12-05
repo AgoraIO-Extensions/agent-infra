@@ -7,7 +7,6 @@ import {
 import { createEvaluationObjectStorageV1 } from "./evaluation-storage.js";
 
 export const evaluationStorageEndpoint = "http://agent-infra-minio:9000";
-const evaluationStorageDirectory = "/var/run/agent-infra/evaluation-storage";
 
 interface EvaluationStorageBindingV1 {
 	readonly namespace: string;
@@ -49,19 +48,6 @@ export function parseEvaluationStorageBindingV1(
 				secretAccessKey: supplied.secretAccessKey as string,
 			},
 		} as const;
-	} catch {
-		throw new Error("EVALUATION_STORAGE_BINDING_INVALID");
-	}
-}
-
-export async function loadAckEvaluationStorageBindingV1() {
-	try {
-		const [namespace, bindingId, runtime] = await Promise.all([
-			readFile(`${evaluationStorageDirectory}/namespace`, "utf8"),
-			readFile(`${evaluationStorageDirectory}/binding-id`, "utf8"),
-			readFile(`${evaluationStorageDirectory}/runtime.json`, "utf8"),
-		]);
-		return parseEvaluationStorageBindingV1({ namespace, bindingId }, runtime);
 	} catch {
 		throw new Error("EVALUATION_STORAGE_BINDING_INVALID");
 	}
@@ -146,11 +132,39 @@ export async function createVerifiedEvaluationObjectStorageV1(
 	});
 }
 
+const ackEvaluationConsumers = {
+	api: {
+		directory: "/app/deployment",
+		namespaceEnv: "AGENT_INFRA_OPERATIONS_NAMESPACE",
+	},
+	worker: {
+		directory: "/var/run/agent-infra/deployment",
+		namespaceEnv: "PLATFORM_WORKER_NAMESPACE",
+	},
+} as const;
+
 /** Use from the protected API and Worker configuration modules. */
 export async function createAckEvaluationObjectStorageV1(
-	options: EvaluationStorageLimitsV1,
+	options: EvaluationStorageLimitsV1 & {
+		readonly component: keyof typeof ackEvaluationConsumers;
+	},
 ) {
-	const binding = await loadAckEvaluationStorageBindingV1();
+	let binding: ParsedEvaluationStorageBindingV1;
+	try {
+		const { directory, namespaceEnv } =
+			ackEvaluationConsumers[options.component];
+		const namespace = process.env[namespaceEnv];
+		const [bindingId, runtime] = await Promise.all([
+			readFile(`${directory}/evaluation-storage-binding`, "utf8"),
+			readFile(`${directory}/evaluation-storage-runtime.json`, "utf8"),
+		]);
+		binding = parseEvaluationStorageBindingV1(
+			{ namespace, bindingId: bindingId.trim() },
+			runtime,
+		);
+	} catch {
+		throw new Error("EVALUATION_STORAGE_BINDING_INVALID");
+	}
 	return createVerifiedEvaluationObjectStorageV1(
 		evaluationStorageEndpoint,
 		binding,
