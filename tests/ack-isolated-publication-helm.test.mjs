@@ -1086,13 +1086,24 @@ function approved(
 	);
 }
 
-test("the official plan from an earlier source applies with the exact permissions and all 17 native Helm requests", async (t) => {
+test("the CLI applies the current plan format from an earlier source with exactly 17 native Helm requests", (t) =>
+	assertEarlierSourceApply(t, "current"));
+
+test("the CLI applies the legacy plan format from an earlier source with exactly 17 native Helm requests", (t) =>
+	assertEarlierSourceApply(t, "legacy"));
+
+async function assertEarlierSourceApply(t, format) {
 	const client = await fixture(t);
 	const prepared = await client.invoke(true);
 	assert.equal(prepared.version, 30);
 	assert.deepEqual(client.writes, []);
 	addFixtureSupply(client);
-	const receipt = await client.startOperation("plan");
+	const currentPlan = await client.startOperation("plan");
+	const receipt =
+		format === "legacy"
+			? legacyApproval(client, currentPlan, prepared.manifest)
+			: currentPlan;
+	client.setEvidence(client.evidenceFor(receipt));
 	const plan = receipt.writes;
 	assert.deepEqual(client.writes, []);
 	installCreateGuard(client, receipt);
@@ -1270,7 +1281,7 @@ test("the official plan from an earlier source applies with the exact permission
 			},
 		});
 	}
-});
+}
 
 test("an unverifiable plan run or current source leaves the official entry at zero writes", async (t) => {
 	const client = await fixture(t);
@@ -1625,14 +1636,11 @@ test("the original approval, live identity and semantic scope are checked before
 test("a delete refusal after Helm starts preserves the original attempt for readback", async (t) => {
 	const client = await fixture(t);
 	addFixtureSupply(client);
-	const planned = await client.startOperation("plan");
-	const prepared = await client.invoke(true);
-	const receipt = legacyApproval(client, planned, prepared.manifest);
-	client.setEvidence(client.evidenceFor(receipt));
+	const receipt = await client.startOperation("plan");
 	installCreateGuard(client, receipt);
 	const removal = receipt.writes.find(({ verb }) => verb === "delete");
 	client.denied.add(`DELETE ${named("", "secrets", removal.name)}`);
-	// A digest-only same-source dispatch using the legacy approval still reaches the original Helm attempt.
+	// A digest-only same-source dispatch still reaches the original Helm attempt.
 	await assert.rejects(
 		client.startOperation("apply", receipt.plan),
 		/APPLY_UNKNOWN/,
