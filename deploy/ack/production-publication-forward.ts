@@ -320,7 +320,7 @@ export function requireForwardManifest(before: string, after: string, declaratio
 }
 
 export function checkForwardSecretCreation(manifest: string, names: string[], dryRun: (secret: Resource) => Resource) {
-	const resources = [...releaseResources(manifest).values()];
+	const resources: Resource[] = [...releaseResources(manifest).values()];
 	for (const name of names) {
 		const secret = resources.find(item => item.kind === "Secret" && item.metadata.name === name);
 		forwardCheck(secret?.immutable === true, "candidate immutable Secret is missing");
