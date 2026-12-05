@@ -172,6 +172,8 @@ worker:
     enabled: false
 # API and Worker configuration modules consume the same fixed Skill Agent Version.
 agentVersion: ""
+evaluationStorage:
+  enabled: false
 skillHub:
   enabled: false
   scannerImage: ""
