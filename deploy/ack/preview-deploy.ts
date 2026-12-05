@@ -11,11 +11,13 @@ import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./n
 import type { PreviewAcceptance } from "./preview-accept.ts";
 import { bootstrapPreviewInstallation, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
+import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
 import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, restorePreviewMaterial } from "./preview-installation.ts";
 import { previewReplacementRecord, type PreviewReplacement } from "./preview-replacement.ts";
 import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
+import { acceptPreviewPiCheckpointIfSelected } from "./preview-pi-checkpoint-accept.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { completedAttempt, updateSlot } from "./preview-slot-writer.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
@@ -24,7 +26,7 @@ import { checkoutSource } from "./source-checkout.ts";
 const repository = "AgoraIO-Extensions/agent-infra";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
-type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept" });
+type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept"; checkpoint?: string });
 
 type NetworkPolicyEnvironment = {
 	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: string;
@@ -71,7 +73,8 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
 	const inputs = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
 	const slot = previewSlot(inputs?.slot);
-	if (inputs?.command === "accept") return { slot, command: "accept" };
+	const checkpoint = previewPiCheckpointSelection(inputs, env.GITHUB_RUN_ATTEMPT);
+	if (inputs?.command === "accept") return { slot, command: "accept", ...(checkpoint === undefined ? {} : { checkpoint }) };
 	if (inputs?.command === "destroy") {
 		assert(inputs.confirm_slot === slot, "PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
 		return { slot, command: "destroy" };
@@ -191,7 +194,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 	const fd = openPreviewLog(log);
 	let config: string | undefined;
 	let logsReady = false;
-	const result: { slot: PreviewSlot; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string } = {
+	const result: { slot: PreviewSlot; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string } = {
 		slot: inputs.slot, command: inputs.command, passed: false,
 	};
 	const kube = (args: string[], input?: string) => execFileSync("kubectl",
@@ -310,6 +313,18 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 		} else {
 			checkoutSource(original.GITHUB_SHA!, checkout);
 			if (inputs.command === "accept") {
+				const checkpoint = await acceptPreviewPiCheckpointIfSelected({
+					slot, env, releaseFile, kube, selectedSha256: inputs.checkpoint,
+					journal: entry => appendFileSync(fd, entry + "\n"),
+				});
+				if (checkpoint) {
+					result.command = "pi-checkpoint-pod-loss";
+					result.revision = checkpoint.revision;
+					result.sourceSha = checkpoint.sourceSha;
+					result.piCheckpointPodLoss = checkpoint.outcome;
+					result.passed = true;
+					return;
+				}
 				const { acceptPreview }: typeof import("./preview-accept.ts") = await import(pathToFileURL(join(checkout, "deploy/ack/preview-accept.ts")).href);
 				const receipt = acceptPreview({
 					slot, env, releaseFile, work, kube,

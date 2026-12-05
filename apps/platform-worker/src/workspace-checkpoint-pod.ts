@@ -5,6 +5,8 @@ import {
 import type { V1Pod, V1PodSpec } from "@kubernetes/client-node";
 import { WorkloadKubernetesError } from "./kubernetes-client.js";
 
+export const checkpointAcceptanceNamespaceEnvV1 =
+	"AGENT_INFRA_RUNTIME_CHECKPOINT_NAMESPACE";
 export const checkpointRestoreContainerV1 = "workspace-checkpoint-restore";
 export const checkpointRestoreCommandV1 = [
 	"node",
@@ -58,6 +60,7 @@ export function observeWorkspaceCheckpointRestoreV1(
 export function addWorkspaceCheckpointRestoreV1(input: {
 	settings: CheckpointPodSettingsV1;
 	pod: V1PodSpec;
+	namespace: string;
 	sessionId: string;
 	sandboxId: string;
 	sessionGeneration: number;
@@ -95,6 +98,13 @@ export function addWorkspaceCheckpointRestoreV1(input: {
 			valueFrom: { fieldRef: { apiVersion: "v1", fieldPath: "metadata.uid" } },
 		},
 	);
+	if (input.namespace === "agent-infra-preview-p1")
+		host.env?.push({
+			name: checkpointAcceptanceNamespaceEnvV1,
+			valueFrom: {
+				fieldRef: { apiVersion: "v1", fieldPath: "metadata.namespace" },
+			},
+		});
 	pod.volumes.push({
 		name: receipt.name,
 		emptyDir: { medium: "Memory", sizeLimit: "1Mi" },

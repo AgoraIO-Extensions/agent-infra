@@ -18,6 +18,9 @@ on:
         options: [status, prepare-namespace, deploy, accept, destroy]
         default: status
         required: true
+      pi_checkpoint_sample_sha256:
+        description: Approved p1 Pi checkpoint sample SHA-256 for a first accept attempt
+        type: string
       browser_declaration:
         description: Optional browser capability JSON for the selected slot's Pi, Claude and OpenCode runtime images
         type: string

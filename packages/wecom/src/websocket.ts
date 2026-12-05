@@ -8,6 +8,7 @@ import {
 	type WecomScopeV1,
 	type WecomSendPortV1,
 	wecomBusyTextV1,
+	wecomNativeStreamSafeDurationMsV1,
 	wecomNativeWaitingTextV1,
 	wecomProgressMaximumBytesV1,
 } from "@agent-infra/platform-core";
@@ -125,6 +126,8 @@ function parseContent(
 const mediaReadTimeoutMs = 60_000;
 /** #3374：每个会话键排队与处理中的帧数上限（工程 Spec §14.2.4），超出时回复繁忙。 */
 const sessionPendingLimit = 8;
+// Conservative inbound route budget. It is not the native-stream safety policy.
+const defaultProtocolWindowMs = 540_000;
 const mediaMaximumBytes = 20 * 1024 * 1024;
 /** Hermes native stream baseline: at most 85 intermediate frames per reply. */
 const maximumIntermediateFrames = 85;
@@ -149,6 +152,14 @@ export interface WecomWebSocketSenderV1 {
 	sendMedia(
 		input: WecomWebSocketMediaInputV1,
 	): Promise<"sent" | "failed" | "unknown">;
+}
+function providerExpired(error: unknown) {
+	return (
+		!!error &&
+		typeof error === "object" &&
+		"errcode" in error &&
+		(error.errcode === 846604 || error.errcode === 846608)
+	);
 }
 function providerRejected(error: unknown) {
 	return (
@@ -186,6 +197,8 @@ export function createWecomWebSocketV1(options: {
 	readonly readActiveResultEvidence?: WecomActiveResultEvidenceReaderV1;
 	/** Trusted deployment input, never a browser-supplied URL. */
 	readonly endpoint?: string;
+	/** Verified shorter provider reply window from the authenticated receipt. */
+	readonly protocolWindowMs?: number;
 	readonly isCurrent: () => Promise<boolean>;
 	readonly isLocallyCurrent?: () => boolean;
 	readonly receive: (message: WecomMessageV1) => Promise<void>;
@@ -201,6 +214,13 @@ export function createWecomWebSocketV1(options: {
 	if (Object.values(config).some((value) => !text(value)))
 		throw new Error("Invalid WeCom connection configuration");
 	const now = options.now ?? (() => new Date());
+	const protocolWindowMs = options.protocolWindowMs ?? defaultProtocolWindowMs;
+	if (
+		!Number.isSafeInteger(protocolWindowMs) ||
+		protocolWindowMs <= 0 ||
+		protocolWindowMs > defaultProtocolWindowMs
+	)
+		throw new Error("Invalid WeCom protocol window");
 	const client = new WSClient({
 		botId: config.botId,
 		secret: config.secret,
@@ -325,7 +345,8 @@ export function createWecomWebSocketV1(options: {
 			lastAcceptedAnswer: string;
 			nativeWaitingAccepted: boolean;
 			acknowledgementUnknown: boolean;
-			readonly expiresAt: number;
+			expiresAt: number;
+			readonly protocolExpiresAt: number;
 			readonly scope: WecomScopeV1;
 			readonly ws: NonNullable<WecomReplyRouteV1["websocket"]>;
 		}
@@ -365,7 +386,7 @@ export function createWecomWebSocketV1(options: {
 		ws: NonNullable<WecomReplyRouteV1["websocket"]>,
 	) {
 		for (const [id, entry] of streams)
-			if (entry.expiresAt <= now().getTime() && !entry.running)
+			if (entry.protocolExpiresAt <= now().getTime() && !entry.running)
 				streams.delete(id);
 		if (!matchesOriginalStream(ws, route.scope)) return undefined;
 		let stream = streams.get(ws.requestId);
@@ -382,6 +403,7 @@ export function createWecomWebSocketV1(options: {
 				nativeWaitingAccepted: false,
 				acknowledgementUnknown: false,
 				expiresAt: Date.parse(route.expiresAt),
+				protocolExpiresAt: Date.parse(route.expiresAt),
 				scope: route.scope,
 				ws,
 			};
@@ -496,6 +518,10 @@ export function createWecomWebSocketV1(options: {
 					frame.settle?.("failed");
 					continue;
 				}
+				stream.expiresAt = Math.min(
+					stream.expiresAt,
+					now().getTime() + wecomNativeStreamSafeDurationMsV1,
+				);
 				let pending: ReturnType<typeof client.replyStream>;
 				try {
 					pending = client.replyStream(
@@ -565,11 +591,12 @@ export function createWecomWebSocketV1(options: {
 			clearTimeout(timer);
 		}
 	}
-	/** 揭开回复路由并核对它仍属于当前连接、绑定和会话，且未过期；有正文时同时核对正文。 */
+	const transportReady = () => authenticated && !closed;
+	/** 揭开回复路由并核对原绑定与会话。被动 stream 和媒体使用各自的截止。 */
 	async function currentRoute(
 		input: { readonly scope: WecomScopeV1; readonly replyHandle: string },
 		content?: string,
-		active = false,
+		mode: "stream" | "media" | "active" = "stream",
 	) {
 		const route = await options.revealReply(input.replyHandle);
 		const ws = route.websocket;
@@ -577,7 +604,7 @@ export function createWecomWebSocketV1(options: {
 			!authenticated ||
 			closed ||
 			!ws ||
-			(!active && ws.connectionId !== connectionId) ||
+			(mode !== "active" && ws.connectionId !== connectionId) ||
 			!text(ws.requestId) ||
 			!text(ws.streamId) ||
 			route.bindingReference !== config.bindingReference ||
@@ -586,14 +613,20 @@ export function createWecomWebSocketV1(options: {
 			route.scope.kind !== "wecom_bot" ||
 			wecomScopeKeyV1(route.scope) !== wecomScopeKeyV1(input.scope) ||
 			!Number.isFinite(Date.parse(route.expiresAt)) ||
-			(!active && Date.parse(route.expiresAt) <= now().getTime()) ||
+			(mode !== "active" &&
+				Math.min(
+					Date.parse(route.expiresAt),
+					(mode === "stream"
+						? streams.get(ws.requestId)?.expiresAt
+						: undefined) ?? Number.POSITIVE_INFINITY,
+				) <= now().getTime()) ||
 			(content !== undefined && !text(content, 20480))
 		)
 			return null;
 		return { route, ws };
 	}
 	async function activeLimits(input: ActiveCapabilityInput) {
-		const resolved = await currentRoute(input, undefined, true);
+		const resolved = await currentRoute(input, undefined, "active");
 		if (!resolved || !(await current())) return null;
 		return readWecomActiveResultLimitsV1(
 			options.readActiveResultEvidence,
@@ -630,9 +663,11 @@ export function createWecomWebSocketV1(options: {
 			if (
 				!closed &&
 				options.isLocallyCurrent?.() !== false &&
-				(await options.isCurrent())
+				(await options.isCurrent()) &&
+				!closed &&
+				options.isLocallyCurrent?.() !== false
 			)
-				return !closed && options.isLocallyCurrent?.() !== false;
+				return true;
 		} catch (error) {
 			if (
 				retryOnLookupFailure &&
@@ -813,8 +848,7 @@ export function createWecomWebSocketV1(options: {
 				conversationType: body.chattype,
 				threadId: null,
 			};
-			// 供应商回复路由从入站时间计算上一版的 9 分钟保守有效期。
-			const expiresAt = new Date(receivedAt + 540_000).toISOString();
+			const expiresAt = new Date(receivedAt + protocolWindowMs).toISOString();
 			const replyHandle = await options.protectReply({
 				bindingReference: config.bindingReference,
 				credentialVersion: config.credentialVersion,
@@ -891,29 +925,45 @@ export function createWecomWebSocketV1(options: {
 		input: Parameters<WecomSendPortV1["send"]>[0],
 	): ReturnType<WecomSendPortV1["send"]> {
 		const content = input.text;
+		const managed = input.streamExpiresAt !== undefined;
+		const transportUnavailable = managed ? "retry_unsubmitted" : "failed";
 		let route: WecomReplyRouteV1;
 		let ws: NonNullable<WecomReplyRouteV1["websocket"]>;
 		try {
-			const resolved = await currentRoute(input, content, true);
-			if (!resolved || sending.has(resolved.ws.requestId)) return "failed";
-			if (!(await current(Boolean(input.authorizeNativeFrame))))
-				return input.authorizeNativeFrame ? "cancelled" : "failed";
+			const resolved = await currentRoute(input, content, "active");
+			if (!resolved)
+				return authenticated && !closed ? "failed" : transportUnavailable;
+			if (sending.has(resolved.ws.requestId)) return "failed";
+			if (!(await current(managed || Boolean(input.authorizeNativeFrame))))
+				return managed
+					? terminalReason === "ownership_lost"
+						? "expired_unaccepted"
+						: transportUnavailable
+					: input.authorizeNativeFrame
+						? "cancelled"
+						: "failed";
 			({ route, ws } = resolved);
 		} catch {
-			return input.authorizeNativeFrame ? "revalidation_unavailable" : "failed";
+			return managed || input.authorizeNativeFrame
+				? "revalidation_unavailable"
+				: transportUnavailable;
 		}
-		if (
-			!authenticated ||
-			ws.connectionId !== connectionId ||
-			closed ||
-			!matchesOriginalStream(ws, route.scope)
-		)
-			return "failed";
+		if (!authenticated || closed) return transportUnavailable;
+		if (ws.connectionId !== connectionId)
+			return managed ? "expired_unaccepted" : "failed";
+		if (!matchesOriginalStream(ws, route.scope)) return "failed";
+		const protocolDeadline = Date.parse(route.expiresAt);
+		const deadline = () =>
+			Math.min(
+				protocolDeadline,
+				streams.get(ws.requestId)?.expiresAt ?? Number.POSITIVE_INFINITY,
+				input.streamExpiresAt === undefined
+					? Number.POSITIVE_INFINITY
+					: Date.parse(input.streamExpiresAt),
+			);
 		if (replied.has(ws.requestId)) return "failed";
-		if (Date.parse(route.expiresAt) <= now().getTime())
-			return "expired_unaccepted";
-		if (!markReplied(ws.requestId, Date.parse(route.expiresAt)))
-			return "failed";
+		if (deadline() <= now().getTime()) return "expired_unaccepted";
+		if (!markReplied(ws.requestId, protocolDeadline)) return "failed";
 		sending.add(ws.requestId);
 		try {
 			// 标记之后不会再开始新的中间帧；已经在途的先等它结束。
@@ -923,7 +973,9 @@ export function createWecomWebSocketV1(options: {
 				: streams.get(ws.requestId);
 			if (stream?.acknowledgementUnknown || acknowledging.has(ws.requestId)) {
 				if (stream) stream.acknowledgementUnknown = true;
-				return input.authorizeNativeFrame ? "stream_ack_unknown" : "failed";
+				return managed || input.authorizeNativeFrame
+					? "stream_ack_unknown"
+					: "failed";
 			}
 			const routeCurrent = () =>
 				authenticated &&
@@ -936,25 +988,47 @@ export function createWecomWebSocketV1(options: {
 				replied.delete(ws.requestId);
 				return status;
 			};
+			const frameTransportFailure = () => {
+				if (deadline() <= now().getTime()) return "expired_unaccepted";
+				if (!managed) return undefined;
+				if (options.isLocallyCurrent?.() === false) close("ownership_lost");
+				if (
+					ws.connectionId !== connectionId ||
+					terminalReason === "ownership_lost"
+				)
+					return "expired_unaccepted";
+				if (!transportReady()) return retryUnsubmitted("retry_unsubmitted");
+			};
 			const authorizeFrame = async (frame: "waiting" | "final") => {
 				try {
-					if (!(await current(Boolean(input.authorizeNativeFrame))))
+					const retryLookup = managed || Boolean(input.authorizeNativeFrame);
+					if (!(await current(retryLookup))) return "denied";
+					const authorization = input.authorizeNativeFrame
+						? await input.authorizeNativeFrame(frame)
+						: input.revalidate
+							? await input.revalidate()
+							: true;
+					const decision =
+						typeof authorization === "boolean"
+							? authorization
+								? "allowed"
+								: "denied"
+							: authorization;
+					// Managed authorization checks both the receipt and its lease. Only a
+					// non-allowed decision needs another lease lookup to classify a handoff.
+					if (
+						managed &&
+						decision !== "allowed" &&
+						!(await current(retryLookup))
+					)
 						return "denied";
-					if (input.authorizeNativeFrame) {
-						const decision = await input.authorizeNativeFrame(frame);
-						return routeCurrent() ? decision : "denied";
-					}
-					return (!input.revalidate || (await input.revalidate())) &&
-						routeCurrent()
-						? "allowed"
-						: "denied";
+					return routeCurrent() ? decision : "denied";
 				} catch {
-					return input.authorizeNativeFrame && routeCurrent()
+					return (managed || input.authorizeNativeFrame) && routeCurrent()
 						? "unavailable"
 						: "denied";
 				}
 			};
-			const expiresAt = Date.parse(route.expiresAt);
 			if (
 				input.authorizeNativeFrame &&
 				!input.closeEmptyStream &&
@@ -964,11 +1038,15 @@ export function createWecomWebSocketV1(options: {
 				if (stream.intermediateFrames >= maximumIntermediateFrames)
 					return "failed";
 				const waiting = await authorizeFrame("waiting");
+				const waitingFailure = frameTransportFailure();
+				if (waitingFailure) return waitingFailure;
 				if (waiting === "unavailable")
 					return retryUnsubmitted("revalidation_unavailable");
-				if (waiting === "denied") return "cancelled";
-				if (expiresAt <= now().getTime()) return "expired_unaccepted";
-				if (!routeCurrent()) return "cancelled";
+				if (waiting === "denied" || !routeCurrent()) return "cancelled";
+				stream.expiresAt = Math.min(
+					stream.expiresAt,
+					now().getTime() + wecomNativeStreamSafeDurationMsV1,
+				);
 				let seed: ReturnType<typeof client.replyStream>;
 				try {
 					seed = client.replyStream(
@@ -991,6 +1069,7 @@ export function createWecomWebSocketV1(options: {
 					stream.nativeWaitingAccepted = true;
 					stream.lastAcceptedText = wecomNativeWaitingTextV1;
 				} catch (error) {
+					if (providerExpired(error)) return "expired_unaccepted";
 					if (providerRejected(error))
 						return retryUnsubmitted("retry_unsubmitted");
 					stream.acknowledgementUnknown = true;
@@ -998,18 +1077,19 @@ export function createWecomWebSocketV1(options: {
 				}
 			}
 			const final = await authorizeFrame("final");
+			const finalFailure = frameTransportFailure();
+			if (finalFailure) return finalFailure;
 			if (final === "unavailable")
 				return retryUnsubmitted("revalidation_unavailable");
 			if (final === "denied" || !routeCurrent())
 				return input.authorizeNativeFrame ? "cancelled" : "failed";
-			if (expiresAt <= now().getTime()) return "expired_unaccepted";
 			if (input.closeEmptyStream && !stream?.lastAcceptedText)
 				return "not_sent";
 			if (input.reserveNativeControl) {
 				const decision = await input
 					.reserveNativeControl()
 					.catch(() => "stale");
-				if (!routeCurrent() || expiresAt <= now().getTime()) return "not_sent";
+				if (!routeCurrent() || deadline() <= now().getTime()) return "not_sent";
 				if (decision === "pending")
 					return retryUnsubmitted("retry_unsubmitted");
 				if (decision !== "send") return "not_sent";
@@ -1041,6 +1121,7 @@ export function createWecomWebSocketV1(options: {
 			const ack = await submitted;
 			return ack.errcode === 0 ? "sent" : "unknown";
 		} catch (error) {
+			if (providerExpired(error)) return "expired_unaccepted";
 			return providerRejected(error) ? "failed" : "unknown";
 		} finally {
 			sending.delete(ws.requestId);
@@ -1050,28 +1131,44 @@ export function createWecomWebSocketV1(options: {
 		input: Parameters<WecomSendPortV1["send"]>[0],
 		channelRevision: string,
 	): ReturnType<WecomSendPortV1["send"]> {
+		const generation = connectionId;
+		const available = () =>
+			transportReady() &&
+			generation === connectionId &&
+			options.isLocallyCurrent?.() !== false;
+		const interrupted = () =>
+			terminalReason === "auth_failed" ? "failed" : "retry_unsubmitted";
+		if (!available()) return interrupted();
 		try {
 			const limits = await activeLimits({
 				...input,
 				channelRevision,
 				kind: "text",
 			});
-			const window = conversationWindow(input.scope);
+			if (!available()) return interrupted();
 			if (
 				!limits ||
 				!text(input.text, Math.min(20480, limits.maxBytes)) ||
-				!input.revalidate ||
-				!(await input.revalidate()) ||
-				!(await current()) ||
-				!authenticated ||
-				closed ||
+				!input.revalidate
+			)
+				return "failed";
+			if (!(await current()) || !available()) return interrupted();
+			const authorization = await input.revalidate();
+			if (authorization === "unavailable") return "revalidation_unavailable";
+			if (!authorization) {
+				await current();
+				return available() ? "failed" : interrupted();
+			}
+			if (!available()) return interrupted();
+			const window = conversationWindow(input.scope);
+			if (
 				!window.available(now().getTime(), limits.perMinute, limits.perHour) ||
 				!window.available(now().getTime())
 			)
 				return "failed";
 			window.take(now().getTime());
 		} catch {
-			return "failed";
+			return "revalidation_unavailable";
 		}
 		try {
 			const ack = await client.sendMessage(input.scope.peerId, {
@@ -1084,8 +1181,15 @@ export function createWecomWebSocketV1(options: {
 		}
 	}
 	const sender: WecomWebSocketSenderV1 = {
-		resolveActiveCapability: async (input) =>
-			Boolean(await activeLimits(input).catch(() => null)),
+		async resolveActiveCapability(input) {
+			if (!transportReady()) return "unavailable";
+			try {
+				const limits = await activeLimits(input);
+				return transportReady() ? Boolean(limits) : "unavailable";
+			} catch {
+				return "unavailable";
+			}
+		},
 		update: (input) => update(input),
 		async send(input) {
 			const status =
@@ -1103,7 +1207,11 @@ export function createWecomWebSocketV1(options: {
 		async planMedia(input) {
 			try {
 				const active = input.activeChannelRevision !== undefined;
-				const resolved = await currentRoute(input, undefined, active);
+				const resolved = await currentRoute(
+					input,
+					undefined,
+					active ? "active" : "stream",
+				);
 				if (!resolved || !(await current())) return null;
 				releaseReservation(input);
 				const textLimits =
@@ -1201,7 +1309,11 @@ export function createWecomWebSocketV1(options: {
 			let route: WecomReplyRouteV1;
 			let ws: NonNullable<WecomReplyRouteV1["websocket"]>;
 			try {
-				const resolved = await currentRoute(input, undefined, active);
+				const resolved = await currentRoute(
+					input,
+					undefined,
+					active ? "active" : "media",
+				);
 				if (
 					!resolved ||
 					sending.has(resolved.ws.requestId) ||
