@@ -1214,7 +1214,7 @@ test("a Web-only p2 publishes, projects and validates without optional signing m
 		});
 	const project = () =>
 		verifyPreviewMaterialProjection(slot, chart, work, helm);
-	await verifyPreviewSlotMaterial(slot, await project());
+	await verifyPreviewSlotMaterial(slot, (await project()).messagingEnabled);
 	rmSync(join(root, base + "material/runtime-grant-public.pem"));
 	await assert.rejects(
 		() => verifyPreviewSlotMaterial(slot),
@@ -1222,6 +1222,46 @@ test("a Web-only p2 publishes, projects and validates without optional signing m
 	);
 	rmSync(join(root, base + "material/runtime-grant.pem"));
 	await assert.rejects(project, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+});
+
+test("non-p1 publication archives structured database input and refuses a Git SQL initializer", (t) => {
+	const f = publisher(t, "p2", "deploy");
+	const directory = "environments/p2/";
+	const inputPath = directory + "postgres-initialization.json";
+	const oldPath = directory + "postgres-initialization.sql";
+	const descriptor = f.file(directory + "deploy-materials.json");
+	const declared = JSON.parse(readFileSync(descriptor));
+	const input = {
+		adminRole: "agent_infra",
+		platform: { role: "platform_user", database: "platform_db" },
+		directoryMigration: { role: "migration_user", database: "directory_db" },
+		directoryRuntime: { role: "runtime_user", database: "directory_db" },
+	};
+	declared.files["material/postgres-initialization.sql"] = "role-passwords";
+	writeFileSync(descriptor, JSON.stringify(declared));
+	writeFileSync(f.file(inputPath), JSON.stringify(input));
+	writeFileSync(f.file(oldPath), "synthetic legacy SQL file");
+	f.commit();
+	const previous = readFileSync(f.secretFile);
+	assert.throws(() => publishInputs(f.env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+	assert.deepEqual(readFileSync(f.secretFile), previous);
+	rmSync(f.file(oldPath));
+	const source = f.commit();
+	assert.equal(publishInputs(f.env).commit, source);
+	const files = JSON.parse(
+		gunzipSync(
+			Buffer.from(
+				JSON.parse(readFileSync(f.secretFile)).data["inputs.gz"],
+				"base64",
+			),
+		),
+	);
+	assert.deepEqual(JSON.parse(Buffer.from(files[inputPath], "base64")), input);
+	assert.equal(files[oldPath], undefined);
+	assert.equal(
+		files[".secrets/p2/material/postgres-initialization.sql"],
+		undefined,
+	);
 });
 
 test("custom File Exchange public keys are delivered without fetching checkpoint credential bytes", (t) => {
@@ -1767,7 +1807,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 			`import { registerHooks } from 'node:module';
 		const state=${JSON.stringify(state)};
 		const fake={
-			'./source-checkout.ts':\`import fs from 'node:fs';import {join} from 'node:path';export function checkoutSource(sha,dir){const root=join(dir,'deploy/ack');fs.mkdirSync(root,{recursive:true});fs.writeFileSync(join(root,'preview-material.ts'),'export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>false;');fs.writeFileSync(join(root,'preview-registry-pull.ts'),'export const verifyPreviewPullImages=()=>{};');fs.writeFileSync(join(root,'preview-helm-write.ts'),\\\`import fs from 'node:fs';export async function applyPreviewHelm({env,namespaceUid}){const path=\${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const release=JSON.parse(fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));s.business.push(namespaceUid);s.deployed={branch:release.source.branch,sourceSha:release.source.sha,recordRun:env.GITHUB_RUN_ID,recordAttempt:env.GITHUB_RUN_ATTEMPT};fs.writeFileSync(path,JSON.stringify(s));return {revision:1};}\\\`);}\`,
+			'./source-checkout.ts':\`import fs from 'node:fs';import {join} from 'node:path';export function checkoutSource(sha,dir){const root=join(dir,'deploy/ack');fs.mkdirSync(root,{recursive:true});fs.writeFileSync(join(root,'preview-material.ts'),'export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>({messagingEnabled:false});');fs.writeFileSync(join(root,'preview-registry-pull.ts'),'export const verifyPreviewPullImages=()=>{};');fs.writeFileSync(join(root,'preview-helm-write.ts'),\\\`import fs from 'node:fs';export async function applyPreviewHelm({env,namespaceUid}){const path=\${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const release=JSON.parse(fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));s.business.push(namespaceUid);s.deployed={branch:release.source.branch,sourceSha:release.source.sha,recordRun:env.GITHUB_RUN_ID,recordAttempt:env.GITHUB_RUN_ATTEMPT};fs.writeFileSync(path,JSON.stringify(s));return {revision:1};}\\\`);}\`,
 			'./preview-deploy-materials.ts':'export const projectPreviewDeployMaterials=()=>()=>{};',
 			'./preview-platform-access.ts':'export const verifyPreviewPlatformAccess=()=>{};',
 			'./preview-certificate.ts':'export const runPreviewCertificate=()=>{};',

@@ -62,7 +62,7 @@ export function verifyPreviewPlatformAccess(
 		rendered = execFileSync("helm", ["template", "agent-infra", projection, "-n", namespace, "--kube-version", "1.36.0",
 			"-f", join(laneRoot, `values-${id}.yaml`), "-f", join(laneRoot, `values-generic-chart-${id}.yaml`),
 			"--set", "sessionRuntimeScheduling.manageAdmissionPolicy=true",
-			"--set", "operations.clusterReads=true,operations.configurationSecret=unused"], {
+			"--set", "operations.configurationSecret=unused"], {
 			env, encoding: "utf8", timeout: 60_000, maxBuffer: 2 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
 		});
 	} finally {

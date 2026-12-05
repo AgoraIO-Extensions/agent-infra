@@ -12,6 +12,8 @@ type Render = {
 	release: Parameters<typeof renderPreviewValues>[1];
 	chart: string;
 	work: string;
+	ingressClassName: string;
+	skillHubEnabled: boolean;
 	options?: Parameters<typeof renderPreviewValues>[3];
 	provenance?: { previewSlot: object };
 	helm: (args: string[]) => string;
@@ -38,7 +40,7 @@ export function previewChartDocuments(manifest: string, namespace: string) {
 	return resources;
 }
 
-export async function renderPreviewChart({ slot, release, chart, work, options, provenance, helm, kube }: Render) {
+export async function renderPreviewChart({ slot, release, chart, work, ingressClassName, skillHubEnabled, options, provenance, helm, kube }: Render) {
 	const selected = previewSlot(slot.id);
 	const root = realpathSync(slot.laneRoot);
 	const environment = join(root, "environments", selected);
@@ -78,8 +80,18 @@ export async function renderPreviewChart({ slot, release, chart, work, options, 
 	const documents = previewChartDocuments(manifest, namespace);
 	const ingresses = documents.filter(object => object.kind === "Ingress");
 	assert(ingresses.some(object => object.metadata.name === "agent-infra-web") && ingresses.every(({ spec }) =>
-		spec.ingressClassName === "new-magic-nginx" && spec.rules?.length === 1 && spec.rules[0].host === host && spec.tls?.length === 1 &&
+		!!ingressClassName && spec.ingressClassName === ingressClassName && spec.rules?.length === 1 && spec.rules[0].host === host && spec.tls?.length === 1 &&
 		spec.tls[0].secretName === tlsSecret && spec.tls[0].hosts?.length === 1 && spec.tls[0].hosts[0] === host), hostError);
+	if (skillHubEnabled) {
+		const worker = documents.find(object => object.kind === "Deployment" && object.metadata.name === "agent-infra-worker");
+		const containers = worker?.spec?.template?.spec?.containers?.filter((item: any) => item.name === "platform-worker");
+		const variables = (name: string) => containers?.[0]?.env?.filter((entry: any) => entry.name === name);
+		const initImage = variables("PLATFORM_WORKER_SKILL_INIT_IMAGE");
+		const required = variables("PLATFORM_WORKER_SKILL_MATERIALIZATION_REQUIRED");
+		assert(containers?.length === 1 && containers[0].image === values.values.images.worker &&
+			initImage?.length === 1 && initImage[0].value === values.values.images.worker &&
+			required?.length === 1 && required[0].value === "true", "PREVIEW_RENDER_BINDING_INVALID");
+	}
 	const manifestPath = join(render, "manifest.yaml");
 	writeFileSync(manifestPath, manifest, { flag: "wx", mode: 0o600 });
 	return { args, valuesArgs, values, documents, manifest, manifestPath, origin: overlay.publicOrigin as string };

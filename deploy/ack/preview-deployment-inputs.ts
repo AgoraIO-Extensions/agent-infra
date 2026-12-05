@@ -249,7 +249,7 @@ export function readPreviewRegistryBinding(slot: PreviewSlot, env: NodeJS.Proces
 
 const configurationFiles = [
 	"deploy-access.yaml", "status-access.yaml", "template-preflight.json",
-	"browser-acceptance-site.json", "postgres-initialization.sql", "operator/single-agent-template-release.json",
+	"browser-acceptance-site.json", "postgres-initialization.json", "operator/single-agent-template-release.json",
 	"directory-source/adapter.ts", "directory-source/package.json", "directory-source/source.ts",
 ];
 const roleFiles = [
@@ -397,8 +397,11 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 			check(bytes.length <= 1024 && /^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/u.test(bytes.toString("utf8")) &&
 				createPublicKey(bytes).asymmetricKeyType === "ed25519");
 		}
-		for (const name of configurationFiles) read(environment + name,
-			name === "postgres-initialization.sql" && Object.hasOwn(descriptor.files, "material/postgres-initialization.sql"));
+		const initialization = descriptor.files["material/postgres-initialization.sql"];
+		check((initialization === undefined || initialization === "role-passwords") &&
+			!data.contains(environment + "postgres-initialization.sql"));
+		for (const name of configurationFiles)
+			read(environment + name, name === "postgres-initialization.json" && initialization === "role-passwords");
 		for (const role of ["api", "worker"]) {
 			for (const name of roleFiles) {
 				const path = `config/${role}/${name}`;

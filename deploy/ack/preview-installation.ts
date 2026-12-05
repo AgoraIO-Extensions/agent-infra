@@ -1059,7 +1059,9 @@ export function observeDestroyTarget(slot: Slot, runId: string) {
 	// Until the reader RoleBinding exists the namespace's own version identifies bootstrap progress.
 	let version = before.resourceVersion;
 	let resuming = false;
-	if (!before.deletionTimestamp && before.labels?.["agent-infra.agora.io/preview-status"] === "ready") {
+	const stage = before.labels?.["agent-infra.agora.io/preview-status"];
+	const closing = before.annotations?.[`agent-infra.agora.io/${selection(slot)}-destroy-uid`] === id.uid;
+	if (!before.deletionTimestamp && (stage === "ready" || (stage === "initializing" && closing))) {
 		const status = readStatusMarker(slot);
 		if (status) {
 			check(status.metadata?.name === "preview-slot-status" && status.metadata.namespace === namespace &&

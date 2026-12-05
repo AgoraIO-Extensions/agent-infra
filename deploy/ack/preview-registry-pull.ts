@@ -15,12 +15,13 @@ type Authority = { realm: string; service: string };
 type Pull = {
 	prefix: string;
 	references: Iterable<string>;
+	approvedPostgres?: string;
 	authority: Authority;
 	auth: string;
 	fetch?: typeof globalThis.fetch;
 };
 
-export async function checkPreviewRegistryDigests({ prefix, references, authority, auth, fetch = globalThis.fetch }: Pull) {
+export async function checkPreviewRegistryDigests({ prefix, references, approvedPostgres, authority, auth, fetch = globalThis.fetch }: Pull) {
 	const inputError = "PREVIEW_RELEASE_IMAGES_INVALID";
 	const target = /^([a-z0-9.-]+(?::\d+)?)(\/[a-z0-9._/-]+)$/u.exec(prefix);
 	assert(target && target[2]!.slice(1).split("/").every(part => pathPart.test(part)), inputError);
@@ -30,9 +31,16 @@ export async function checkPreviewRegistryDigests({ prefix, references, authorit
 	const endpoint = new URL(authority.realm);
 	assert(endpoint.protocol === "https:" && !endpoint.username && !endpoint.password && !endpoint.hash &&
 		!endpoint.searchParams.has("scope") && !endpoint.searchParams.has("service"), inputError);
-	const images = [...new Set(references)].map(reference => {
+	const sharedRepository = prefix.replace(/\/preview\/p[1-5]$/u, "") + "/postgres";
+	if (approvedPostgres !== undefined) {
+		const [repository, digest, extra] = approvedPostgres.split("@");
+		assert(repository === sharedRepository && digest && digestValue.test(digest) &&
+			digest !== "sha256:" + "0".repeat(64) && extra === undefined, inputError);
+	}
+	// Shared PostgreSQL is pinned by the protected Helm inputs and is not mirrored by the preview release.
+	const images = [...new Set(references)].filter(reference => reference !== approvedPostgres).map(reference => {
 		const [path, digest, extra] = reference.split("@");
-		assert(path?.startsWith(prefix + "/") && pathPart.test(path.slice(prefix.length + 1)) &&
+		assert(path !== sharedRepository && path?.startsWith(prefix + "/") && pathPart.test(path.slice(prefix.length + 1)) &&
 			digest && digestValue.test(digest) && extra === undefined, inputError);
 		return { repository: path.slice(target[1]!.length + 1), digest };
 	});
@@ -83,17 +91,18 @@ export async function checkPreviewRegistryDigests({ prefix, references, authorit
 export async function verifyPreviewPullImages(
 	slot: Parameters<typeof previewImagePullContext>[0],
 	release: Parameters<typeof previewImagePullContext>[1],
-	rendered?: string,
+	approval?: { manifest?: string; postgresImage?: string },
 	fetch = globalThis.fetch,
 ) {
 	const { root, selected, lane, prefix, rows, reference, registry } = await previewImagePullContext(slot, release);
 	const images = new Set(rows.map(image => reference(image.name)));
-	if (rendered) {
+	if (approval?.manifest) {
 		const pinned = /[a-z0-9][a-z0-9.:/_-]*@sha256:[a-f0-9]{64}/gu;
 		const collect = (content: string) => { for (const match of content.matchAll(pinned)) images.add(match[0]); };
-		collect(rendered);
-		for (const match of rendered.matchAll(/^\s+"?[\w.-]+"?: "?([A-Za-z0-9+/]{40,}={0,2})"?$/gmu))
+		collect(approval.manifest);
+		for (const match of approval.manifest.matchAll(/^\s+"?[\w.-]+"?: "?([A-Za-z0-9+/]{40,}={0,2})"?$/gmu))
 			collect(Buffer.from(match[1]!, "base64").toString("utf8"));
+		assert(approval.postgresImage === undefined || images.has(approval.postgresImage), "PREVIEW_RELEASE_IMAGES_INVALID");
 	}
 	const secrets = join(root, ".secrets", selected);
 	const items = JSON.parse((await readPreviewInput(secrets, "secrets.json")).toString("utf8")).items;
@@ -105,5 +114,5 @@ export async function verifyPreviewPullImages(
 	const login = config?.auths?.[host];
 	const auth = login?.auth ?? (typeof login?.username === "string" && typeof login.password === "string"
 		? Buffer.from(login.username + ":" + login.password).toString("base64") : undefined);
-	return checkPreviewRegistryDigests({ prefix, references: images, auth, authority: registry?.authentication, fetch });
+	return checkPreviewRegistryDigests({ prefix, references: images, approvedPostgres: approval?.postgresImage, auth, authority: registry?.authentication, fetch });
 }

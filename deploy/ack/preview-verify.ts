@@ -22,6 +22,7 @@ export async function verifyPreviewWorkers(
 	release: Parameters<typeof previewImagePullContext>[1],
 	namespaceUid: string,
 	manifest: string,
+	ingressClassName: string,
 	kube: (args: string[]) => string,
 ) {
 	const { namespace } = loadPreviewLane(slot);
@@ -55,7 +56,7 @@ export async function verifyPreviewWorkers(
 		assert(isDeepStrictEqual(codexAcsPlacementV1({ metadata: pod.metadata, spec: { template: { spec: pod.spec } } }, namespace), compute), invalid);
 		const live = JSON.parse(kube(["exec", "-n", namespace, pod.metadata.name, "-c", "platform-worker",
 			"--", "node", "--input-type=module", "-e", readLiveWorker]));
-		assert(live.namespace === namespace && live.ingressClassName === "new-magic-nginx" &&
+		assert(live.namespace === namespace && !!ingressClassName && live.ingressClassName === ingressClassName &&
 			isDeepStrictEqual(live.sessionRuntimePlacement, policy.sessionRuntimePlacement) &&
 			workerPolicy.filter(key => key !== "namespace" && key !== "ingressClassName")
 				.every(key => isDeepStrictEqual(live[key], capacity[key])) &&

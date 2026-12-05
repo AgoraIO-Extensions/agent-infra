@@ -45,8 +45,19 @@ function fixture(t, id) {
 	const roleBinding = (kind, name) => ({
 		apiVersion: roleVersion,
 		kind: "RoleBinding",
-		metadata: { namespace, name: "access" },
+		metadata: { namespace, name: kind === "ClusterRole" ? name : "access" },
 		roleRef: { apiGroup: "rbac.authorization.k8s.io", kind, name },
+		...(kind === "ClusterRole"
+			? {
+					subjects: [
+						{
+							apiGroup: "rbac.authorization.k8s.io",
+							kind: "User",
+							name: "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview",
+						},
+					],
+				}
+			: {}),
 	});
 	config(`environments/${id}/lane.json`, {
 		environment: id,

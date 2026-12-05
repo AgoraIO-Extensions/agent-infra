@@ -142,7 +142,7 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 		wecom: { enabled: true },
 		directory: { sourceModule: "" },
 		files: { enabled: false },
-		ingress: { enabled: true, className: "new-magic-nginx" },
+		ingress: { enabled: true, className: "approved-p2-nginx" },
 		platformWeb: { loginMode: "oidc" },
 		platformApi: {
 			oidcClientSecretRef: field("oidc"),
@@ -194,7 +194,23 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 			}),
 		);
 	write(file, values);
-	await assert.doesNotReject(render);
+	assert.equal((await render()).ingressClassName, "approved-p2-nginx");
+	delete values.ingress.className;
+	write(file, values);
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	values.ingress.className = "approved-p2-nginx";
+	write(file, values);
+	write("environments/p2/deploy-materials.json", {
+		files: { "material/postgres-initialization.sql": "role-passwords" },
+	});
+	write("environments/p2/postgres-initialization.json", {
+		adminRole: "different_role",
+	});
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	write("environments/p2/postgres-initialization.json", {
+		adminRole: "agent_infra",
+	});
+	assert.equal((await render()).ingressClassName, "approved-p2-nginx");
 	values.platformApi.connectionSystemAccess.oauthCallbackUrl =
 		"https://p1.example.test/api/connection-installations/callback";
 	write(file, values);

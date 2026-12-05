@@ -202,8 +202,7 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 		const pin = digests.get("agent-runtime-" + id)!;
 		assert(workerText.includes(pin) && apiText.includes(pin), "PREVIEW_RENDER_BINDING_INVALID");
 	}
-	assert(workerText.includes(digests.get("agent-runtime-host")!) &&
-		workerText.includes("skillDeliveryImage:" + JSON.stringify(images.worker)), "PREVIEW_RENDER_BINDING_INVALID");
+	assert(workerText.includes(digests.get("agent-runtime-host")!), "PREVIEW_RENDER_BINDING_INVALID");
 	const bindings = json(workerText.match(/^const templateModelBindings=(\[.*\]);$/mu)?.[1] ?? "");
 	assert(Array.isArray(bindings), "PREVIEW_RENDER_BINDING_INVALID");
 	for (const binding of bindings) {

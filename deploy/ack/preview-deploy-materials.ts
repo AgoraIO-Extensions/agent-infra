@@ -5,17 +5,16 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { postgresScramVerifier } from "./database-initialization.ts";
+import { databaseInitialization } from "./database-initialization.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { readPreviewInput } from "./preview-render-values.ts";
 import { privateBytes } from "./private-input.ts";
-import { hostedWriter } from "./preview-slot-writer.ts";
+import { hostedWriter, previewDeploymentPrincipal } from "./preview-slot-writer.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const invalid = "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE";
 const control = "agent-infra-preview-control";
 const marker = "agent-infra.agora.io/preview-deploy-material-source";
-const previewPrincipal = "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview";
 const rbacGroup = "rbac.authorization.k8s.io";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const commit = /^[a-f0-9]{40}$/u;
@@ -28,7 +27,7 @@ const direct = new Set([
 	"material/skill-signer.pem", "material/skill-signer-public.pem",
 ]);
 type Kube = (args: string[], input?: string) => string;
-const databaseInitialization = "material/postgres-initialization.sql";
+const databaseInitializationTarget = "material/postgres-initialization.sql";
 type Format = "text" | "json" | "pem" | "role-passwords";
 type Descriptor = { schemaVersion: 1; slot: PreviewSlot; namespace: string; installationId: string; namespaceUid?: string; version: string; files: Record<string, Format> };
 
@@ -101,11 +100,11 @@ async function profile(slot: PreviewInstallationSlot, provisioning = false, appr
 		const base = path.startsWith("material/") ? path.slice(9) : "";
 		const validMaterial = fileName.test(base) && base !== "installation.json" && !/\.(?:[cm]?js|tsx?|sh|py)$/iu.test(base) &&
 			(!base.endsWith(".sql") || base === "postgres-initialization.sql") && (referenced.has(path) || direct.has(path));
-		const expected = allowedRole.get(path) ?? (path === databaseInitialization ? "role-passwords" : path.endsWith(".json") ? "json" : /\.(?:pem|crt|key)$/u.test(path) ? "pem" : "text");
+		const expected = allowedRole.get(path) ?? (path === databaseInitializationTarget ? "role-passwords" : path.endsWith(".json") ? "json" : /\.(?:pem|crt|key)$/u.test(path) ? "pem" : "text");
 		assert((validMaterial || allowedRole.has(path)) && format === expected && !lstatSync(join(materials, path), { throwIfNoEntry: false }), invalid);
 	}
-	const initialization = Object.hasOwn(spec.files, databaseInitialization)
-		? (await read(environment, "postgres-initialization.sql")).toString("utf8")
+	const initialization = Object.hasOwn(spec.files, databaseInitializationTarget)
+		? (await read(environment, "postgres-initialization.json")).toString("utf8")
 		: undefined;
 	const referencedKeys = Object.entries(manifest.items).flatMap(([name, item]) =>
 		object(item) && object(item.keys)
@@ -144,30 +143,35 @@ function source(target: Profile, kube: Kube, optional = false) {
 	return secret;
 }
 
-function postgresInitialization(input: string, template: string | undefined, installationId: string) {
-	assert(template && Buffer.byteLength(template) <= maxFile, invalid);
-	const roles = json(input);
-	const token = /(\bPASSWORD\s+)'@@PASSWORD_([A-Z][A-Z0-9_]{0,31})@@'/giu;
-	const names = new Set([...template.matchAll(token)].map(match => match[2]!));
-	assert(object(roles) && names.size > 0 && names.size <= 16 && Object.keys(roles).length === names.size, invalid);
-	const sql = template.replaceAll(token, (_, keyword: string, name: string) => {
-		const password = roles[name];
-		assert(Object.hasOwn(roles, name) && typeof password === "string" && /^[A-Za-z0-9_+/.~=-]{16,256}$/u.test(password), invalid);
-		return keyword + "'" + postgresScramVerifier(password, installationId, name) + "'";
+function postgresInitialization(input: string, configuration: string | undefined, installationId: string, namespace: string) {
+	assert(configuration && Buffer.byteLength(configuration) <= maxFile, invalid);
+	const settings = json(configuration);
+	const passwords = json(input);
+	assert(object(settings) && Object.keys(settings).sort().join(",") === "adminRole,directoryMigration,directoryRuntime,platform" &&
+		typeof settings.adminRole === "string" && object(passwords) &&
+		Object.keys(passwords).sort().join(",") === "DIRECTORY_MIGRATION,DIRECTORY_RUNTIME,PLATFORM", invalid);
+	const url = (key: string, entry: unknown) => {
+		const password = passwords[key];
+		assert(object(entry) && Object.keys(entry).sort().join(",") === "database,role" &&
+			typeof entry.role === "string" && typeof entry.database === "string" &&
+			typeof password === "string" && /^[!-~]{16,256}$/u.test(password), invalid);
+		return "postgresql://" + encodeURIComponent(entry.role) + ":" + encodeURIComponent(password) +
+			"@agent-infra-postgres/" + encodeURIComponent(entry.database);
+	};
+	const { sql } = databaseInitialization({
+		namespace, installationId, adminRole: settings.adminRole,
+		platformUrl: url("PLATFORM", settings.platform),
+		directoryMigrationUrl: url("DIRECTORY_MIGRATION", settings.directoryMigration),
+		directoryUrl: url("DIRECTORY_RUNTIME", settings.directoryRuntime),
 	});
 	const quietServer = [
 		"SET log_statement = 'none';",
 		"SET log_min_error_statement = 'panic';",
 		"SET log_min_messages = 'panic';",
 	].join("\n") + "\n";
-	const connect = /^[ 	]*\\(?:connect|c)[ 	]+(?:"[a-z_][a-z0-9_]{0,62}"|[a-z_][a-z0-9_]{0,62})[ 	]*$/u;
-	const guarded = sql.split("\n").map(line => {
-		const command = line.trim();
-		if (!command.startsWith("\\")) return line;
-		if (command === "\\set ON_ERROR_STOP on") return "";
-		assert(connect.test(line), invalid);
-		return line + "\n" + quietServer.trimEnd();
-	}).join("\n");
+	// A database change opens a new session. Reset the log controls before any more statements.
+	const guarded = sql.replace(/^\\set ON_ERROR_STOP on\n/u, "")
+		.replace(/^\\connect [^\n]+\n/gmu, connection => connection + quietServer);
 	const receipt = [
 		"\\connect postgres",
 		quietServer.trimEnd(),
@@ -176,8 +180,8 @@ function postgresInitialization(input: string, template: string | undefined, ins
 		"CREATE TABLE agent_infra_preview_bootstrap.roles (installation_id uuid PRIMARY KEY);",
 		"INSERT INTO agent_infra_preview_bootstrap.roles VALUES ('" + installationId + "');",
 	].join("\n");
-	const script = "\\set ON_ERROR_STOP on\n\\set ECHO none\n\\set VERBOSITY sqlstate\n" + quietServer + guarded + "\n" + receipt + "\n";
-	assert(!/@@PASSWORD_/iu.test(script) && Buffer.byteLength(script) <= maxFile, invalid);
+	const script = "\\set ON_ERROR_STOP on\n\\set ECHO none\n\\set VERBOSITY sqlstate\n" + quietServer + guarded + receipt + "\n";
+	assert(Buffer.byteLength(script) <= maxFile, invalid);
 	return Buffer.from(script);
 }
 
@@ -190,7 +194,7 @@ function validateFiles({ spec, initialization }: Profile, contents: unknown) {
 		const text = new TextDecoder("utf-8", { fatal: true }).decode(value);
 		assert(text.trim() && !text.includes("\0"), invalid);
 		if (format === "json") assert(object(json(text)), invalid);
-		if (format === "role-passwords") return [path, postgresInitialization(text, initialization, spec.installationId)] as const;
+		if (format === "role-passwords") return [path, postgresInitialization(text, initialization, spec.installationId, spec.namespace)] as const;
 		if (format === "pem") assert(/^-----BEGIN [A-Z0-9 ]+-----\r?\n/u.test(text) && /\r?\n-----END [A-Z0-9 ]+-----\s*$/u.test(text), invalid);
 		return [path, value] as const;
 	});
@@ -235,7 +239,7 @@ function readerPermission(target: Profile, kube: Kube) {
 	const resources = [
 		{ apiVersion, kind: "Role", metadata, rules: [{ apiGroups: [""], resources: ["secrets"], resourceNames: [target.name], verbs: ["get"] }] },
 		{ apiVersion, kind: "RoleBinding", metadata, roleRef: { apiGroup: rbacGroup, kind: "Role", name },
-			subjects: [{ apiGroup: rbacGroup, kind: "User", name: previewPrincipal }] },
+			subjects: [{ apiGroup: rbacGroup, kind: "User", name: previewDeploymentPrincipal }] },
 	];
 	const exists = (expected: typeof resources[number]) => {
 		const raw = kube(["get", expected.kind.toLowerCase(), name, "-n", control, "--ignore-not-found", "-o", "json"]);

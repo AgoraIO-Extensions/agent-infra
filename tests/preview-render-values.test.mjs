@@ -4,6 +4,7 @@ import { once } from "node:events";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
@@ -15,8 +16,10 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseAllDocuments } from "yaml";
+import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
+import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
 
 const chart = fileURLToPath(new URL("../deploy/ack/chart/", import.meta.url));
 const sha = "b".repeat(40);
@@ -256,16 +259,31 @@ test("render keeps an unscoped p1 installation on the original shared pull prefi
 	);
 });
 
+test("ordinary Web rendering does not require a private Skill delivery image literal", async (t) => {
+	const f = fixture(t, "p2");
+	const worker = join(f.root, ".secrets/p2/config/worker/configuration.mjs");
+	writeFileSync(
+		worker,
+		readFileSync(worker, "utf8").replace(/^const worker = .*;\n/mu, ""),
+	);
+	const result = await renderPreviewValues(f.slot, f.release, chart);
+	assert.equal(
+		result.values.images.worker,
+		f.target + "/platform-worker@" + digest,
+	);
+});
+
 test("the p2 Helm render uses its protected overlays and blocks production and cross-slot objects", async (t) => {
 	const f = fixture(t, "p2");
 	const host = "preview-p2.example.test";
 	const tlsSecret = "preview-p2-tls";
+	const ingressClassName = "p2-approved-nginx";
 	const ingress = {
 		apiVersion: "networking.k8s.io/v1",
 		kind: "Ingress",
 		metadata: { name: "agent-infra-web", namespace: f.namespace },
 		spec: {
-			ingressClassName: "new-magic-nginx",
+			ingressClassName,
 			rules: [{ host }],
 			tls: [{ secretName: tlsSecret, hosts: [host] }],
 		},
@@ -277,7 +295,7 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 	);
 	const generic = f.config(
 		"values-generic-chart-p2.yaml",
-		"ingress: {enabled: true}\n",
+		"ingress: {enabled: true, className: " + ingressClassName + "}\n",
 	);
 	const overlay = f.config("environments/p2/certificate.json", {
 		publicOrigin: "https://" + host,
@@ -291,6 +309,8 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 			release: f.release,
 			chart,
 			work: f.root,
+			ingressClassName,
+			skillHubEnabled: false,
 			options: { expectedUid: uid, pending: true },
 			helm: (args) => {
 				helmCalls.push(args);
@@ -316,11 +336,84 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 			args.includes('automaticTemplatePublication={"enabled":false}'),
 		),
 	);
+	ingress.spec.ingressClassName = "wrong-nginx";
+	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
+	ingress.spec.ingressClassName = ingressClassName;
 	ingress.metadata.namespace = "agent-infra-preview-p3";
 	await assert.rejects(render(), /PREVIEW_CHART_MANIFEST_INVALID/);
 	ingress.metadata.namespace = f.namespace;
 	ingress.spec.rules[0].host = "prod.example.test";
 	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
+});
+
+test("Worker readback compares the deployed class with the protected projection", async (t) => {
+	const f = fixture(t, "p2");
+	const ingressClassName = "approved-p2-nginx";
+	const capacity = {
+		schemaVersion: 1,
+		resourceProfileRef: "fixture",
+		resources: {
+			requests: { cpu: "500m", memory: "1Gi" },
+			limits: { cpu: "1", memory: "2Gi" },
+		},
+		storageSize: "2Gi",
+		storageClassName: "fixture-storage",
+	};
+	const profiles = [
+		{
+			imageDigest: digest,
+			resourceProfileRef: "fixture",
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(capacity),
+		},
+	];
+	f.material("config/worker/session-capacity.json", capacity);
+	f.material("config/worker/execution-capacity-profiles.json", { profiles });
+	const spec = {
+		containers: [
+			{
+				name: "platform-worker",
+				image: f.target + "/platform-worker@" + digest,
+			},
+		],
+	};
+	const manifest = JSON.stringify({
+		kind: "Deployment",
+		metadata: { name: "agent-infra-worker", namespace: f.namespace },
+		spec: { template: { spec } },
+	});
+	let liveClass = ingressClassName;
+	const kube = (args) => {
+		if (args[1] === "namespace") return uid;
+		if (args[1] === "pods")
+			return JSON.stringify({
+				items: [
+					{
+						metadata: { name: "one", namespace: f.namespace },
+						spec,
+						status: { conditions: [{ type: "Ready", status: "True" }] },
+					},
+				],
+			});
+		assert.equal(args[0], "exec");
+		return JSON.stringify({
+			...capacity,
+			namespace: f.namespace,
+			ingressClassName: liveClass,
+			profiles,
+		});
+	};
+	const verify = () =>
+		verifyPreviewWorkers(
+			f.slot,
+			f.release,
+			uid,
+			manifest,
+			ingressClassName,
+			kube,
+		);
+	assert.equal((await verify()).workerCount, 1);
+	liveClass = "unexpected-nginx";
+	await assert.rejects(verify, /PREVIEW_LIVE_WORKER_MISMATCH/);
 });
 
 test("the selected preview projects only the directory snapshot key into the API", () => {

@@ -78,11 +78,12 @@ for (const slot of ["p2", "p5"]) {
 test("preview platform access checks only the installed contracts selected by the Helm values", (t) => {
 	const root = mkdtempSync(join(tmpdir(), "preview-platform-access-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
-	for (const [id, session, operations] of [
-		["p2", false, false],
-		["p2", true, false],
-		["p2", false, true],
-		["p1", true, true],
+	for (const [id, session, operations, clusterReads] of [
+		["p2", false, false, false],
+		["p2", true, false, false],
+		["p2", false, true, false],
+		["p2", false, true, true],
+		["p1", true, true, true],
 	]) {
 		const namespace = `agent-infra-preview-${id}`;
 		const target = { id, namespace, laneRoot: root };
@@ -93,7 +94,7 @@ test("preview platform access checks only the installed contracts selected by th
 			},
 			operations: {
 				enabled: operations,
-				clusterReads: false,
+				clusterReads,
 				namespacePrefixedRoleName: true,
 			},
 		};
@@ -128,16 +129,16 @@ test("preview platform access checks only the installed contracts selected by th
 			verifyPreviewPlatformAccess(target, chart, root, process.env, kube);
 		assert.doesNotThrow(verify);
 		assert.deepEqual(reads, [
-			...(operations ? ["ClusterRole", "ClusterRoleBinding"] : []),
+			...(clusterReads ? ["ClusterRole", "ClusterRoleBinding"] : []),
 			...(session
 				? ["MutatingAdmissionPolicy", "MutatingAdmissionPolicyBinding"]
 				: []),
 		]);
-		if (session || operations) {
+		if (session || clusterReads) {
 			owner = "p5";
 			assert.throws(verify, /PREVIEW_PLATFORM_ACCESS_INVALID/);
 		}
-		if (operations) {
+		if (clusterReads) {
 			owner = id;
 			values.operations.namespacePrefixedRoleName = false;
 			writeFileSync(join(root, `values-${id}.yaml`), JSON.stringify(values));

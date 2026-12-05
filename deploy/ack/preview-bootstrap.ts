@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { runPreviewCertificate } from "./preview-certificate.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { fencePreviewNamespace } from "./preview-namespace-fence.ts";
 import type { PreviewReplacement } from "./preview-replacement.ts";
 import { verifyPreviewPlatformAccess } from "./preview-platform-access.ts";
 import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
-import { hostedWriter, updateSlot } from "./preview-slot-writer.ts";
+import { hostedWriter, previewDeploymentPrincipal, updateSlot } from "./preview-slot-writer.ts";
 import { previewSource } from "./preview-status.ts";
 
 type Client = (args: string[], input?: string) => string;
@@ -38,10 +39,18 @@ function readAccessFile(path: string, namespace: string, selected: string, mode:
 		object.metadata?.namespace === namespace), invalid);
 	const binding = objects.find(object => object.kind === "RoleBinding");
 	assert(binding?.roleRef?.apiGroup === "rbac.authorization.k8s.io" &&
-		(mode === "deploy" ? binding.roleRef.kind === "ClusterRole" && binding.roleRef.name === `agent-infra-preview-${selected}-deployer`
+		(mode === "deploy" ? binding.roleRef.kind === "ClusterRole" && binding.roleRef.name === `agent-infra-preview-${selected}-deployer` &&
+			binding.metadata.name === binding.roleRef.name &&
+			isDeepStrictEqual(binding.subjects, [{ apiGroup: "rbac.authorization.k8s.io", kind: "User", name: previewDeploymentPrincipal }])
 			: binding.roleRef.kind === "Role" && objects.some(object => object.kind === "Role" && object.metadata.name === binding.roleRef.name)),
 		invalid);
 	return text;
+}
+
+export function validatePreviewDeployRoleBinding(slot: PreviewInstallationSlot, kube: Client) {
+	const selected = previewSlot(slot.id);
+	const { namespace } = loadPreviewLane(slot);
+	return readAccessFile(join(slot.laneRoot, "environments", selected, "deploy-access.yaml"), namespace, selected, "deploy", kube);
 }
 
 export function validatePreviewRoleBindings(slot: PreviewInstallationSlot, kube: Client) {
@@ -49,7 +58,7 @@ export function validatePreviewRoleBindings(slot: PreviewInstallationSlot, kube:
 	const { namespace } = loadPreviewLane(slot);
 	const root = join(slot.laneRoot, "environments", selected);
 	return {
-		deployAccess: readAccessFile(join(root, "deploy-access.yaml"), namespace, selected, "deploy", kube),
+		deployAccess: validatePreviewDeployRoleBinding(slot, kube),
 		statusAccess: readAccessFile(join(root, "status-access.yaml"), namespace, selected, "status", kube),
 	};
 }
