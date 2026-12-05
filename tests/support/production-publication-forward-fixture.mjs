@@ -612,6 +612,9 @@ const status = (f, revision) => ({
 	info: {
 		status: revision === liveRevision(f) ? "deployed" : "superseded",
 		last_deployed: revision === nextRevision ? installedAt : publishedAt,
+		...(revision === nextRevision && {
+			description: readFileSync(stateFile(f), "utf8"),
+		}),
 	},
 	hooks: f.hooks.map((item) => ({
 		...item,
@@ -962,6 +965,7 @@ function liveHookJob(f, name) {
 		namespace: "agent-infra",
 		uid,
 		resourceVersion: "1",
+		creationTimestamp: adopted(f) ? installedAt : publishedAt,
 	};
 	Object.assign(live.spec, {
 		completionMode: "NonIndexed",
@@ -1021,9 +1025,16 @@ async function runCommand(f, tool, args) {
 	}
 	if (tool === "gh") {
 		const url = args.at(-1);
-		if (url.endsWith("/actions/runs/7003/attempts/1"))
-			send({ ...f.native, id: 7003, run_attempt: 1, conclusion: "success" });
-		else if (url.includes("/actions/runs/7003/attempts/1/jobs?")) {
+		const nativeRun =
+			/\/actions\/runs\/(42|7003)\/attempts\/1(?:\/jobs\?|$)/u.exec(url)?.[1];
+		if (nativeRun && !url.includes("/jobs?"))
+			send({
+				...f.native,
+				id: Number(nativeRun),
+				run_attempt: 1,
+				conclusion: nativeRun === "42" ? "failure" : "success",
+			});
+		else if (nativeRun) {
 			const jobs = [
 				[
 					"Plan",
@@ -1037,14 +1048,21 @@ async function runCommand(f, tool, args) {
 			].map(([name, names], index) => ({
 				name,
 				id: 530 + index,
-				run_id: 7003,
+				run_id: Number(nativeRun),
 				run_attempt: 1,
 				head_sha: f.native.head_sha,
 				status: "completed",
-				conclusion: "success",
-				started_at: "2026-01-01T00:00:00Z",
-				completed_at: "2026-01-01T00:20:00Z",
-				steps: names.map((name) => ({ name, conclusion: "success" })),
+				conclusion:
+					nativeRun === "42" && name === "Apply" ? "failure" : "success",
+				started_at:
+					name === "Apply" ? "2026-01-01T00:05:00Z" : "2026-01-01T00:00:00Z",
+				completed_at:
+					name === "Apply" ? "2026-01-01T00:20:00Z" : "2026-01-01T00:04:00Z",
+				steps: names.map((name) => ({
+					name,
+					conclusion:
+						nativeRun === "42" && name === "Apply" ? "failure" : "success",
+				})),
 			}));
 			send({ jobs, total_count: jobs.length });
 		} else if (url.endsWith("/actions/jobs/532/logs"))
@@ -1056,6 +1074,14 @@ async function runCommand(f, tool, args) {
 			send({ artifacts: [match], total_count: 1 });
 		} else if (/\/artifacts\/(85|86)\/zip$/u.test(url))
 			say(readFileSync(join(f.root, `${url.split("/").at(-2)}.zip`)));
+		else if (/\/runs\/4[3-5]\/artifacts\?/u.test(url)) {
+			const run = url.split("/").at(-2);
+			send({
+				artifacts: [read(join(f.root, "plan-artifact-" + run + ".json"))],
+				total_count: 1,
+			});
+		} else if (/\/artifacts\/14[3-5]\/zip$/u.test(url))
+			say(readFileSync(join(f.root, url.split("/").at(-2) + ".zip")));
 		else return 88;
 		return 0;
 	}
@@ -1140,6 +1166,11 @@ async function runCommand(f, tool, args) {
 						await sql.begin(async (tx) => {
 							await tx.unsafe("SET LOCAL ROLE " + directoryMigrationRole);
 							for (const grant of directoryGrants) await tx.unsafe(grant);
+							if (drift === "after-helm-acl")
+								await tx.unsafe(
+									"GRANT UPDATE ON TABLE enterprise_directory.snapshots TO " +
+										directoryRuntimeRole,
+								);
 						});
 					} finally {
 						await sql.end();
@@ -1148,7 +1179,12 @@ async function runCommand(f, tool, args) {
 				if (hook.name === "agent-infra-minio-bucket")
 					trace(f, "helm hook delete " + hook.name);
 			}
-			writeFileSync(stateFile(f), "");
+			const description = args[args.indexOf("--description") + 1];
+			assert.match(
+				description,
+				/^publication-forward:42\/1:84:sha256:[a-f0-9]{64}$/u,
+			);
+			writeFileSync(stateFile(f), description);
 			await workerRun(f, f.candidateId);
 		} else return 88;
 		return 0;
@@ -1218,24 +1254,45 @@ async function runCommand(f, tool, args) {
 					"registry.test/changed:drift";
 			send(job);
 		}
-	} else if (cmd.includes("get pods -l batch.kubernetes.io/controller-uid=")) {
-		const uid = args[args.indexOf("-l") + 1].split("=")[1];
-		const { name } = f.hooks.find(
-			(hook) => jobUid(hook.name, adopted(f)) === uid,
-		);
-		send({
-			items: [
+	} else if (
+		cmd.includes("get pods -o json") ||
+		cmd.includes("get pods -l batch.kubernetes.io/controller-uid=")
+	) {
+		const items = f.hooks.flatMap(({ name, events }) => {
+			const uid = jobUid(name, adopted(f));
+			if (!uid || !events.includes("pre-upgrade")) return [];
+			const labelDrift =
+				drift === "hook-pod-label" &&
+				name === "agent-infra-directory-migration" &&
+				signatureCount(f) >= 10;
+			return [
 				{
 					metadata: {
 						name: name + "-fixture",
 						namespace: "agent-infra",
 						uid: uid + "-pod",
-						labels: { "batch.kubernetes.io/controller-uid": uid },
+						labels: {
+							"batch.kubernetes.io/controller-uid": labelDrift
+								? "unexpected"
+								: uid,
+						},
 						ownerReferences: [{ kind: "Job", name, uid, controller: true }],
 					},
 					status: { phase: "Succeeded" },
 				},
-			],
+			];
+		});
+		const selector = args.includes("-l")
+			? args[args.indexOf("-l") + 1].split("=")[1]
+			: null;
+		send({
+			items: selector
+				? items.filter(
+						(pod) =>
+							pod.metadata.labels["batch.kubernetes.io/controller-uid"] ===
+							selector,
+					)
+				: items,
 		});
 	} else if (cmd.includes("exec agent-infra-postgres-0")) {
 		assert.match(args.at(-1), /READ ONLY/u);

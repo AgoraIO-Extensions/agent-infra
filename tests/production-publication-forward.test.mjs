@@ -565,3 +565,54 @@ test("Helm upgrade effects include hook delete and create while rollback hooks r
 		/unapproved hook/u,
 	);
 });
+
+test("the Job inventory rejects a Pod with its real owner reference and a different controller label", async () => {
+	const { readForwardHookJobs } = await import(
+		"../deploy/ack/production-publication-forward.ts"
+	);
+	const name = "agent-infra-directory-migration";
+	const uid = "test-job-uid";
+	const label = "batch.kubernetes.io/controller-uid";
+	const event = "pre-upgrade";
+	const declared = {
+		apiVersion: "batch/v1",
+		kind: "Job",
+		metadata: { name },
+		spec: { template: { spec: { containers: [{ name: "migrate" }] } } },
+	};
+	const live = structuredClone(declared);
+	Object.assign(live.metadata, {
+		uid,
+		namespace: "agent-infra",
+		resourceVersion: "12",
+		creationTimestamp: "2026-01-01T00:00:00Z",
+	});
+	live.spec.selector = { matchLabels: { [label]: uid } };
+	live.spec.template.metadata = { labels: { [label]: uid } };
+	live.status = { conditions: [{ type: "Complete", status: "True" }] };
+	const pods = [
+		{
+			metadata: {
+				name: "migration-pod",
+				uid: "pod-uid",
+				namespace: "agent-infra",
+				ownerReferences: [{ kind: "Job", name, uid, controller: true }],
+				labels: { [label]: "incorrect-uid" },
+			},
+			status: { phase: "Succeeded" },
+		},
+	];
+	const kubectl = (args) =>
+		args.includes("job")
+			? JSON.stringify(live)
+			: JSON.stringify({ items: args.includes("-l") ? [] : pods });
+	assert.throws(
+		() =>
+			readForwardHookJobs(
+				[{ name, events: [event], manifest: stringify(declared) }],
+				"agent-infra",
+				kubectl,
+			),
+		/Helm Hook Job dependents changed/u,
+	);
+});

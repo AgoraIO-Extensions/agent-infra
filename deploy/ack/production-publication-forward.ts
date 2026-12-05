@@ -50,6 +50,7 @@ export function forwardDeclaration(raw: string): Declaration {
 
 type Reader = ReturnType<typeof previewArtifactReader>;
 type Artifact = { id: number; digest: string };
+type ApprovalArtifact = Artifact & { executor: string; run: string; attempt: string };
 type Preparation = NonNullable<Receipt["administratorPreparation"]> & { newPublication: AdministratorPublicationState };
 export type ForwardState = AdministratorPublicationState & {
 	revocations: number;
@@ -75,7 +76,8 @@ export type ForwardReceipt = {
 	capacityInputSha256: string;
 	declarationSha256: string;
 	planSha256: string;
-	planArtifact?: Artifact & { executor: string; run: string; attempt: string };
+	planArtifact?: ApprovalArtifact;
+	adoptionPlan?: ApprovalArtifact;
 	baselineRevision: number;
 	selectedBefore: Record<string, string>;
 	selectedAfter: Record<string, string>;
@@ -166,6 +168,66 @@ export function readForwardPreparation(reader: Reader, declaration: Declaration,
 			.every(key => isDeepStrictEqual(planned[key], prepared[key])), "the approved administrator preparation did not finish");
 	const administrator = { run, attempt, executor: executed.head_sha as string, helmCommit: apply.helmCommit!, artifacts };
 	return { administrator, prepared: prepared as Preparation, version: apply.version, publication: apply.publication, writer };
+}
+
+export function forwardAdoptionDescription({ run, attempt, id, digest }: ApprovalArtifact) {
+	return "publication-forward:" + run + "/" + attempt + ":" + id + ":" + digest;
+}
+
+export function readForwardAdoptionPlan(reader: Reader, description: string, releasedAt: number) {
+	const match = typeof description === "string" &&
+		/^publication-forward:([1-9][0-9]{0,14})\/([1-9][0-9]{0,5}):([1-9][0-9]{0,14}):(sha256:[a-f0-9]{64})$/u.exec(description);
+	forwardCheck(match, "the adopted Helm revision lacks its original approved Plan pointer");
+	const [, runString, attemptString, idString, digest] = match;
+	const run = Number(runString);
+	const attempt = Number(attemptString);
+	const id = Number(idString);
+	const root = "actions/runs/" + run + "/attempts/" + attempt;
+	const executed = reader.json(root);
+	const workflow = reader.json("actions/workflows/deploy-production.yml");
+	const repository = "AgoraIO-Extensions/agent-infra";
+	const path = ".github/workflows/deploy-production.yml";
+	const repoId = executed.repository?.id;
+	const executor = executed.head_sha;
+	forwardCheck(executed.id === run && executed.run_attempt === attempt && executed.workflow_id === workflow.id &&
+		executed.path === path && workflow.path === path && executed.event === "workflow_dispatch" &&
+		executed.display_title === "workflow_dispatch | deploy-production | deploy" && executed.status === "completed" &&
+		executed.head_branch === "main" && executed.repository?.full_name === repository &&
+		executed.head_repository?.full_name === repository && positive(repoId) && executed.head_repository?.id === repoId &&
+		sha40.test(executor) && ["ahead", "identical"].includes(reader.json("compare/" + executor + "...main").status),
+		"the original forward run source is unproven");
+	const jobs = reader.json(root + "/jobs?per_page=100");
+	forwardCheck(Array.isArray(jobs.jobs) && jobs.jobs.length === jobs.total_count, "the original forward jobs are unavailable");
+	const checkedJob = (name: string, steps: string[]) => {
+		const matches = jobs.jobs.filter((job: any) => job.name === name);
+		const [job] = matches;
+		forwardCheck(matches.length === 1 && positive(job.id) && job.run_id === run && job.run_attempt === attempt &&
+			job.head_sha === executor && job.status === "completed" &&
+			steps.every(step => job.steps?.some((entry: any) => entry.name === step && entry.conclusion === "success")),
+			"the original forward " + name + " job is unproven");
+		return job;
+	};
+	const plan = checkedJob("Plan", ["Plan", "Upload plan receipt"]);
+	const approval = checkedJob("Approve", ["Record approval"]);
+	const writer = checkedJob("Apply", ["Download trusted executor code"]);
+	forwardCheck(plan.conclusion === "success" && approval.conclusion === "success" &&
+		Date.parse(approval.completed_at) <= Date.parse(writer.started_at) &&
+		Date.parse(writer.started_at) <= releasedAt && releasedAt <= Date.parse(writer.completed_at) &&
+		writer.steps.some((step: any) => step.name === "Apply" &&
+			["success", "failure", "cancelled"].includes(step.conclusion)), "the original forward upgrade lacks protected approval");
+	const artifact = reader.readVerified(run, "deploy-plan-receipt-" + attempt, "deploy-receipt.json");
+	forwardCheck(artifact?.id === id && artifact.digest === digest && artifact.run?.id === run && artifact.run.head_sha === executor &&
+		artifact.run.head_branch === "main" && artifact.run.repository_id === repoId && artifact.run.head_repository_id === repoId,
+		"the original approved forward Plan ZIP is unavailable or changed");
+	const receipt = JSON.parse(artifact.text) as Receipt;
+	const original = receipt.forwardPublication;
+	forwardCheck(receipt.kind === "agent-infra-production-deploy" && receipt.schemaVersion === 1 && receipt.phase === "plan" &&
+		receipt.command === "deploy" && receipt.passed === true && receipt.approval?.required === true &&
+		receipt.approval.reasons.includes(forwardApproval) && receipt.run?.id === runString && receipt.run.attempt === attemptString &&
+		original?.helmUpgrade === "planned" && sha64.test(original.planSha256) && sha64.test(original.directoryAclSha256 ?? "") &&
+		Array.isArray(original.hookJobs) && original.hookJobs.length > 0,
+		"the original approved forward Plan has no hook evidence");
+	return { receipt, original, artifact: { id, digest, run: runString!, attempt: attemptString!, executor } };
 }
 
 type Values = {
@@ -498,17 +560,19 @@ function forwardHookSpecMatches(declared: Record<string, any>, actual: Record<st
 }
 
 export function readForwardHookJobs(hooks: Hook[], namespace: string, kubectl: NativeRead) {
+	const namespacePods = JSON.parse(kubectl(["-n", namespace, "get", "pods", "-o", "json"])).items;
+	forwardCheck(Array.isArray(namespacePods), "the namespace Pod inventory is unavailable");
 	return hooks.filter(({ events }) => events.includes("pre-upgrade") || events.includes("post-upgrade"))
 		.map(({ name, manifest }) => {
 			const job = kubectl(["-n", namespace, "get", "job", name, "--ignore-not-found", "-o", "json"]).trim();
 			if (!job) return { name, job: null };
 			const live = JSON.parse(job);
 			const declared = parseDocument(manifest).toJS();
-			const { uid, resourceVersion } = live.metadata ?? {};
+			const { uid, resourceVersion, creationTimestamp } = live.metadata ?? {};
 			const selector = Object.entries(live.spec?.selector?.matchLabels ?? {});
 			const label = selector[0]?.[0];
 			forwardCheck(live.metadata?.namespace === namespace && typeof uid === "string" && /^[a-zA-Z0-9_-]+$/u.test(uid) &&
-				typeof resourceVersion === "string" && resourceVersion.length > 0 &&
+				typeof resourceVersion === "string" && resourceVersion.length > 0 && Number.isFinite(Date.parse(creationTimestamp)) &&
 				!live.metadata.deletionTimestamp && !live.metadata.ownerReferences?.length && !live.metadata.finalizers?.length &&
 				live.apiVersion === declared.apiVersion && live.kind === declared.kind && declaredFieldsMatch(declared.metadata, live.metadata) &&
 				live.spec?.template?.spec && !live.spec.manualSelector &&
@@ -518,14 +582,15 @@ export function readForwardHookJobs(hooks: Hook[], namespace: string, kubectl: N
 				forwardHookSpecMatches(declared.spec, live.spec, name, uid) && live.status?.conditions?.some((condition: { type: string; status: string }) =>
 					condition.type === "Complete" && condition.status === "True") && !live.status.active,
 				"the live Helm Hook Job changed or cannot be identified: " + name);
-			const pods = JSON.parse(kubectl(["-n", namespace, "get", "pods", "-l", label + "=" + uid, "-o", "json"])).items;
-			forwardCheck(Array.isArray(pods) && pods.every(pod =>
+			const pods = namespacePods.filter(pod => pod.metadata?.labels?.[label] === uid ||
+				pod.metadata?.ownerReferences?.some((owner: { uid: string }) => owner.uid === uid));
+			forwardCheck(pods.every(pod =>
 				pod.metadata?.namespace === namespace && pod.metadata.uid && !pod.metadata.deletionTimestamp &&
 				pod.metadata.labels?.[label] === uid && ["Succeeded", "Failed"].includes(pod.status?.phase) &&
 				pod.metadata.ownerReferences?.some((owner: { kind: string; name: string; uid: string; controller: boolean }) =>
 					owner.kind === "Job" && owner.name === name && owner.uid === uid && owner.controller === true)),
 				"the live Helm Hook Job dependents changed or cannot be identified: " + name);
-			return { name, job: { uid, resourceVersion, sha256: forwardSha(job),
+			return { name, job: { uid, resourceVersion, creationTimestamp, sha256: forwardSha(job),
 				pods: pods.map(pod => ({ name: pod.metadata.name, uid: pod.metadata.uid, sha256: forwardSha(JSON.stringify(pod)) }))
 					.sort((left, right) => left.name.localeCompare(right.name)) } };
 		});

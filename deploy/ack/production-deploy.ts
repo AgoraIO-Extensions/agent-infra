@@ -1766,7 +1766,7 @@ async function forwardProductionPublication(context: Context) {
 		readForwardPreparation, forwardCandidate, requireForwardManifest, requireForwardLiveDiff, requireForwardReadback, checkForwardSecretCreation,
 		forwardTargets, forwardSelectedStates, executeForwardBatch, forwardCompletion,
 		forwardHookEffects, forwardHelmHistoryWrites, requireForwardSignedReadback, readForwardHookJobs,
-		forwardDirectoryMigrationRoles, readForwardDirectoryAcl } = forward;
+		forwardDirectoryMigrationRoles, readForwardDirectoryAcl, forwardAdoptionDescription, readForwardAdoptionPlan } = forward;
 	const { administratorCandidate, administratorDeclaration, administratorDeclarationPath, administratorUpgradeHooks,
 		releaseResources, checkAdministratorNativeOwnership, readAdministratorInventory,
 		requireInstalledAdministratorResources } = await import("./production-publication-admin-prepare.ts");
@@ -1984,15 +1984,48 @@ async function forwardProductionPublication(context: Context) {
 	const reasons = readGate();
 	const nativeRead = (args: string[], input?: string) =>
 		capture(context, "kubectl", ["--request-timeout=2m", ...args], { input, secret: true });
-	const directoryRoles = adopted ? null : forwardDirectoryMigrationRoles(archivedHooks, baseline, lane.namespace);
-	const readHookJobs = () => adopted ? [] : readForwardHookJobs(archivedHooks, lane.namespace, nativeRead);
+	const directoryRoles = forwardDirectoryMigrationRoles(archivedHooks, baseline, lane.namespace);
+	const readHookJobs = () => readForwardHookJobs(archivedHooks, lane.namespace, nativeRead);
 	const hookJobs = readHookJobs();
+	const checkAppliedHooks = (release: any, previous: ForwardReceipt["hookJobs"], jobs: ForwardReceipt["hookJobs"]) => {
+		const releaseTime = Date.parse(release.info?.last_deployed);
+		forwardCheck(release.version === revision + 1 && release.info?.status === "deployed" &&
+			jobs.length === hooks.length && previous.length === hooks.length && hooks.every((hook, index) => {
+				const record = release.hooks?.find((item: any) => item.name === hook.name);
+				const start = Date.parse(record?.last_run?.started_at);
+				const end = Date.parse(record?.last_run?.completed_at);
+				const current = jobs[index];
+				const old = previous[index];
+				const cleanup = hookEffects.writes.some(write => write.name === hook.name && write.phase === "hook-succeeded");
+				return record && isDeepStrictEqual(record.events, hook.events) && forwardSha(record.manifest) === hook.manifestSha256 &&
+					record.last_run?.phase === "Succeeded" && start >= releaseTime && end >= start &&
+					old?.name === hook.name && current?.name === hook.name && (cleanup ? current.job === null :
+						current.job && current.job.uid !== old.job?.uid &&
+						Date.parse(current.job.creationTimestamp) >= Math.floor(start / 1000) * 1000 &&
+						Date.parse(current.job.creationTimestamp) <= end);
+			}), "the completed Helm Hook Jobs were not replaced or cleaned up as approved");
+	};
 	const hookBaseline = () => ({
 		migrations: administratorMigrations(context, nativeRead),
-		directoryAclSha256: directoryRoles ? readForwardDirectoryAcl(lane.namespace, directoryRoles, nativeRead) : null,
+		directoryAclSha256: readForwardDirectoryAcl(lane.namespace, directoryRoles, nativeRead),
 		bucket: administratorBucket(hook, nativeRead),
 	});
 	const effectsBefore = hookBaseline();
+	const adoption = adopted ? status(revision + 1) : undefined;
+	const originalApproval = adoption && readForwardAdoptionPlan(reader, adoption.info?.description, Date.parse(adoption.info?.last_deployed));
+	if (originalApproval) {
+		const { receipt, original } = originalApproval;
+		forwardCheck(receipt.helmCommit === context.receipt.helmCommit && receipt.sourceSha === declaration.appSourceSha &&
+			receipt.version === version && isDeepStrictEqual(receipt.publication, publication) && receipt.revisionBefore === revision &&
+			original.baselineRevision === revision && original.declarationSha256 === forwardSha(raw) &&
+			isDeepStrictEqual(original.administrator, administrator) && isDeepStrictEqual(original.hooks, hooks) &&
+			isDeepStrictEqual(original.selectedBefore, baselineValues.automaticTemplatePublication.publicationIds) &&
+			isDeepStrictEqual(original.selectedAfter, candidateValues.automaticTemplatePublication.publicationIds),
+			"the deployed forward revision differs from the original approved Plan");
+		forwardCheck(original.directoryAclSha256 === effectsBefore.directoryAclSha256,
+			"the current directory migration ACL differs from the original approved Plan");
+		checkAppliedHooks(adoption, original.hookJobs, hookJobs);
+	}
 	const before = await readBatch(selectedRevision!, expected, expectedValues, adopted);
 	const targets = forwardTargets(candidateValues, targetItems, prepared, before);
 	const oldCodex = before.originals[1]!;
@@ -2019,6 +2052,7 @@ async function forwardProductionPublication(context: Context) {
 		predecessors: Object.fromEntries(targets.map(target => [target.templateId, target.expectedPreviousPublicationId ?? null])),
 		before, writes: adopted ? [] : scope.writes, rollbackWrites: adopted ? [] : rollbackWrites,
 		hooks, hookJobs, directoryAclSha256: effectsBefore.directoryAclSha256,
+		...(originalApproval && { adoptionPlan: originalApproval.artifact }),
 		hookEffects: adopted ? { writes: [], rollbackWrites: [], persistentEffects: [] } : hookEffects,
 		helmHistoryWrites: adopted ? { writes: [], rollbackWrites: [] } : helmHistoryWrites,
 		signedReadback, ownershipNoops: liveProof.reassertedOwnership, helmUpgrade: adopted ? "already-adopted" : "planned",
@@ -2045,6 +2079,7 @@ async function forwardProductionPublication(context: Context) {
 		!admissionError({ command: "deploy", approved, plannedReasons, currentReasons: reasons }) &&
 		context.env.PLANNED_PUBLICATION_FORWARD === stage.planSha256, "approval or Plan integrity changed before Apply");
 	stage.planArtifact = readProtectedPublicationPlanArtifact(context, reader, stage.planSha256, "forwardPublication");
+	const adoptionDescription = forwardAdoptionDescription(originalApproval?.artifact ?? stage.planArtifact);
 	const currentMain = () => capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0];
 	const beforeWrite = await readBatch(selectedRevision!, expected, expectedValues, adopted);
 	forwardCheck(isDeepStrictEqual(beforeWrite, before) && isDeepStrictEqual(await readSigned(beforeWrite), signedReadback),
@@ -2059,7 +2094,7 @@ async function forwardProductionPublication(context: Context) {
 		stage.helmUpgrade = "unconfirmed";
 		try {
 			helm(["upgrade", "--install", lane.release, chart, "--reset-values", "--atomic", "--wait",
-				"--history-max", "0", "--timeout", "15m", "-f", "-"], JSON.stringify(candidateValues));
+				"--history-max", "0", "--timeout", "15m", "--description", adoptionDescription, "-f", "-"], JSON.stringify(candidateValues));
 		} catch (error) {
 			context.receipt.revisionAfter = readHistory(context, 1)?.at(-1)?.revision;
 			throw error;
@@ -2070,22 +2105,24 @@ async function forwardProductionPublication(context: Context) {
 	if (!adopted) stage.helmUpgrade = "confirmed";
 	if (!adopted) requireInstalledAdministratorResources(candidate, readAdministratorInventory(candidate, (args, input) =>
 		capture(context, "kubectl", ["--request-timeout=2m", ...args], { input, secret: true })), liveProof.resources, scope.writes);
-	const appliedHooks = status(revision + 1).hooks;
-	const releasedAt = Date.parse(status(revision + 1).info?.last_deployed);
-	forwardCheck(hooks.every(hook => appliedHooks.some((item: any) => item.name === hook.name &&
-		isDeepStrictEqual(item.events, hook.events) && forwardSha(item.manifest) === hook.manifestSha256 &&
-		item.last_run?.phase === "Succeeded" && Date.parse(item.last_run.started_at) >= releasedAt &&
-		Date.parse(item.last_run.completed_at) >= Date.parse(item.last_run.started_at))), "the required Helm upgrade hooks did not complete");
+	const previousHookJobs = originalApproval?.original.hookJobs ?? hookJobs;
+	const readAppliedHooks = () => {
+		const observed = status(revision + 1);
+		forwardCheck(observed.info?.description === adoptionDescription, "the adopted Helm revision changed its approved Plan pointer");
+		const jobs = readHookJobs();
+		checkAppliedHooks(observed, previousHookJobs, jobs);
+		return jobs;
+	};
+	stage.appliedHookJobs = readAppliedHooks();
 	stage.appliedHooks = hooks.map(hook => hook.name);
-	if (!adopted) {
-		stage.appliedHookJobs = readHookJobs();
-		forwardCheck(stage.appliedHookJobs.every(({ name, job }, index) =>
-			hookEffects.writes.some(write => write.name === name && write.phase === "hook-succeeded")
-				? job === null : job && job.uid !== hookJobs[index]?.job?.uid),
-			"the completed Helm Hook Jobs were not replaced or cleaned up as approved");
-	}
-	forwardCheck(isDeepStrictEqual(hookBaseline(), effectsBefore),
+	const confirmPersistentHookEffects = () => forwardCheck(isDeepStrictEqual(hookBaseline(), effectsBefore),
 		"a required hook changed the adopted migration history, directory migration ACL or bucket");
+	confirmPersistentHookEffects();
+	const confirmAdoption = () => {
+		forwardCheck(isDeepStrictEqual(readAppliedHooks(), stage.appliedHookJobs),
+			"the adopted Helm Hook Job inventory changed");
+		confirmPersistentHookEffects();
+	};
 	const { request, targets: signed } = await signedRequest(cluster, installed, targets, pin(forwardSelectedStates(before)));
 	const readCurrent = async () => {
 		const batch = await readBatch(revision + 1, candidate, candidateValues, true);
@@ -2104,6 +2141,7 @@ async function forwardProductionPublication(context: Context) {
 			await delay(5000);
 		}
 		forwardCheck(currentMain() === context.receipt.helmCommit, "the approved environment moved before activation");
+		confirmAdoption();
 		await executeForwardBatch(signed, readCurrent, request, event => stage.publications.push(event));
 		const completeBy = Date.now() + 15 * 60_000;
 		for (;;) {
@@ -2131,6 +2169,7 @@ async function forwardProductionPublication(context: Context) {
 		stage.after.candidate.catalogId === declaration.newCodexId && forwardCompletion(forwardSelectedStates(stage.after)) === "complete",
 		"the displaced Codex row cannot be revoked before the new catalog is confirmed");
 	if (stage.after.originals[1]?.status !== "revoked") {
+		confirmAdoption();
 		stage.revocation = "awaiting-administrator";
 		const message = "The new Codex catalog is verified. The original administrator may now revoke the displaced Codex ID through its retained Exact route.";
 		appendFileSync(context.log, `\n${message}\n`);

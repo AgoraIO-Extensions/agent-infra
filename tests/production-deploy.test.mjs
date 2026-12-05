@@ -1202,8 +1202,9 @@ esac`,
 				.map((line) => JSON.parse(line)),
 		receipt: () =>
 			JSON.parse(readFileSync(join(temp, "deploy-receipt.json"), "utf8")),
-		uploadAdministratorPlan: () => {
-			const archive = join(root, "84.zip");
+		uploadAdministratorPlan: (runId = 42) => {
+			const id = runId === 42 ? 84 : 100 + runId;
+			const archive = join(root, id + ".zip");
 			execFileSync("zip", [
 				"-q",
 				"-j",
@@ -1213,15 +1214,15 @@ esac`,
 			const bytes = readFileSync(archive);
 			const digest = createHash("sha256").update(bytes).digest("hex");
 			writeFileSync(
-				join(root, "current-plan-artifact.json"),
+				join(root, "plan-artifact-" + runId + ".json"),
 				JSON.stringify({
-					id: 84,
+					id,
 					name: "deploy-plan-receipt-1",
 					expired: false,
 					size_in_bytes: bytes.length,
 					digest: `sha256:${digest}`,
 					workflow_run: {
-						id: 42,
+						id: runId,
 						repository_id: 1000,
 						head_repository_id: 1000,
 						head_sha: executorSha,
@@ -1230,7 +1231,7 @@ esac`,
 				}),
 			);
 			return {
-				PLANNED_ARTIFACT_ID: "84",
+				PLANNED_ARTIFACT_ID: String(id),
 				PLANNED_ARTIFACT_DIGEST: digest,
 				GITHUB_REPOSITORY_ID: "1000",
 			};
@@ -1271,7 +1272,7 @@ test("the real deploy CLI refuses recovery with missing original evidence before
 
 for (const lostWorkerResponse of [false, true])
 	test(`the protected forward CLI runs the approved synthetic stage ${lostWorkerResponse ? "with an unconfirmed original outbox" : "through signed API and real Store"}`, {
-		timeout: 420_000,
+		timeout: 480_000,
 	}, async (t) => {
 		if (process.env.FORWARD_INTEGRATION !== "1")
 			return t.skip("enable isolated PostgreSQL forward CLI regression");
@@ -1295,9 +1296,10 @@ for (const lostWorkerResponse of [false, true])
 			existsSync(eventsFile)
 				? readFileSync(eventsFile, "utf8").trim().split("\n")
 				: [];
-		const nativePlan = () => {
+		const nativePlan = (runId = 42) => {
+			const runInput = { ...input, GITHUB_RUN_ID: String(runId) };
 			assert.equal(
-				h.run("plan", input),
+				h.run("plan", runInput),
 				0,
 				`${h.stderr()}\n${readFileSync(join(h.root, "temp", "deploy-executor", "output.log"), "utf8").slice(-4000)}`,
 			);
@@ -1309,8 +1311,8 @@ for (const lostWorkerResponse of [false, true])
 					.map((line) => line.split("=")),
 			);
 			return {
-				...input,
-				...h.uploadAdministratorPlan(),
+				...runInput,
+				...h.uploadAdministratorPlan(runId),
 				PLANNED_HELM_COMMIT: output.helm_commit,
 				PLANNED_RELEASE: output.release_identity,
 				PLANNED_REASONS: output.approval_reasons,
@@ -1383,7 +1385,7 @@ for (const lostWorkerResponse of [false, true])
 			assert.equal(result.forwardPublication.revocation, "not-ready");
 			assert.equal(result.forwardPublication.verify, "passed");
 			assert.ok(!events().includes("administrator revoke"));
-			const retry = nativePlan();
+			const retry = nativePlan(43);
 			const priorEvents = events().filter(
 				(line) =>
 					line.includes("activate") ||
@@ -1412,7 +1414,13 @@ for (const lostWorkerResponse of [false, true])
 			1,
 		);
 		assert.ok(!events().includes("helm upgrade"));
-		for (const drift of ["ledger", "bucket", "hook-job", "directory-acl"]) {
+		for (const drift of [
+			"ledger",
+			"bucket",
+			"hook-job",
+			"hook-pod-label",
+			"directory-acl",
+		]) {
 			writeFileSync(eventsFile, "");
 			assert.equal(h.run("apply", { ...approved, FORWARD_DRIFT: drift }), 1);
 			assert.ok(!events().includes("helm upgrade"));
@@ -1422,22 +1430,67 @@ for (const lostWorkerResponse of [false, true])
 					ledger: /migration ledger|migration state/u,
 					bucket: /bucket.*versioning/u,
 					"hook-job": /live Helm Hook Job.*changed/u,
+					"hook-pod-label": /live Helm Hook Job dependents changed/u,
 					"directory-acl": /directory migration ACL/u,
 				}[drift],
 			);
 		}
 		writeFileSync(eventsFile, "");
 		assert.equal(
-			h.run("apply", approved),
+			h.run("apply", { ...approved, FORWARD_DRIFT: "after-helm-acl" }),
+			1,
+			h.stderr(),
+		);
+		assert.match(
+			h.receipt().error,
+			/a required hook changed.*directory migration ACL/u,
+		);
+		assert.equal(h.receipt().revisionAfter, 114);
+		assert.ok(
+			events().findIndex((line) => line === "helm upgrade") >
+				events().findLastIndex((line) => line.startsWith("signed status")),
+		);
+		assert.equal(
+			h.run("plan", { ...input, GITHUB_RUN_ID: "43" }),
+			1,
+			h.stderr(),
+		);
+		assert.match(
+			h.receipt().error,
+			/directory migration ACL differs from the original approved Plan/u,
+		);
+		assert.ok(
+			!events().some((line) =>
+				/signed activate|administrator revoke/u.test(line),
+			),
+		);
+
+		const connection = openPostgresTestClient(db);
+		try {
+			await connection.unsafe(
+				"REVOKE UPDATE ON TABLE enterprise_directory.snapshots FROM fixture_directory_runtime",
+			);
+		} finally {
+			await connection.end();
+		}
+		const resumed = nativePlan(44);
+		assert.equal(
+			h.run("apply", resumed),
 			0,
-			`${h.stderr()}\n${readFileSync(join(h.root, "temp", "deploy-executor", "output.log"), "utf8").slice(-4000)}`,
+			h.stderr() +
+				"\n" +
+				readFileSync(
+					join(h.root, "temp", "deploy-executor", "output.log"),
+					"utf8",
+				).slice(-4000),
 		);
 		const stage = h.receipt().forwardPublication;
 		assert.equal(stage.after.candidate.operationStatus, "succeeded");
 		assert.equal(stage.completion, "complete");
 		assert.equal(stage.revocation, "confirmed");
 		assert.equal(stage.verify, "passed");
-		assert.equal(stage.planArtifact.id, 84);
+		assert.equal(stage.planArtifact.id, 144);
+		assert.equal(stage.adoptionPlan.id, 84);
 		assert.equal(events().filter((line) => line === "helm upgrade").length, 1);
 		assert.deepEqual(
 			events().filter((line) => line.startsWith("helm hook ")),
@@ -1451,10 +1504,6 @@ for (const lostWorkerResponse of [false, true])
 			],
 		);
 		assert.equal(stage.directoryAclSha256, plan.directoryAclSha256);
-		assert.ok(
-			events().findIndex((line) => line === "helm upgrade") >
-				events().findLastIndex((line) => line.startsWith("signed status")),
-		);
 		assert.deepEqual(
 			events().filter((line) => line.startsWith("signed activate")),
 			[
@@ -1484,7 +1533,7 @@ for (const lostWorkerResponse of [false, true])
 				line,
 			),
 		);
-		const repeat = nativePlan();
+		const repeat = nativePlan(45);
 		assert.equal(h.run("apply", repeat), 0, h.stderr());
 		assert.equal(h.receipt().forwardPublication.helmUpgrade, "already-adopted");
 		assert.equal(h.receipt().forwardPublication.completion, "complete");

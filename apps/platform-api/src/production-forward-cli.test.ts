@@ -17,7 +17,7 @@ it("runs the protected forward production CLI against its isolated publication A
 		{
 			cwd: root,
 			env: { ...process.env, FORWARD_INTEGRATION: "1" },
-			timeout: 540_000,
+			timeout: 640_000,
 		},
 	);
-}, 550_000);
+}, 650_000);
