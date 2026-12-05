@@ -18,12 +18,15 @@ export const connectionHistoricalRevocation = {
   sourceEnvironment: "approved-connection-environment",
   audience: "approved-platform-deployment",
   approvalRevision: "approved-revision",
-  directory: "/var/run/agent-infra/connections/history",
+  directory: "/run/agent-infra/connections/history",
   keys: [
     { kid: "approved-key-id", jwk: { kty: "OKP", crv: "Ed25519", x: "<approved-public-x>" } },
   ],
 };
 ```
+
+ACK 部署使用示例中的固定规范路径。API 镜像中的 `/var/run` 指向 `/run`，reader 要求配置路径
+与解析后的路径一致。挂载与校验步骤见 [ACK 历史撤销回执 bundle](../../deploy/ack/CONNECTION-HISTORICAL-RECEIPT-BUNDLE.md#准备和部署)。
 
 - 用绝对、无符号链接目录作为独立只读挂载。运行进程仅有读取权限，受控交付方从挂载外写入。
   交付方原子放置完整的 `<sourceReference>.jws` 文件。

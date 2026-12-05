@@ -385,11 +385,13 @@ export function createKubernetesWorkloadPolicyHelpersV1(dependencies: {
 		if (
 			value.namespaceRef !== policy.namespaceRef ||
 			value.resourceProfileRef !== policy.resourceProfileRef ||
-			value.persistentVolume.storageProfileRef !== policy.storageProfileRef ||
+			(value.persistentVolume &&
+				(value.persistentVolume.storageProfileRef !==
+					policy.storageProfileRef ||
+					value.persistentVolume.name !== `${name}-data`)) ||
 			value.networkPolicy.deploymentPolicyRef !== policy.networkPolicyRef ||
 			value.service.name !== name ||
 			value.serviceAccount.name !== name ||
-			value.persistentVolume.name !== `${name}-data` ||
 			value.route.name !== name ||
 			(value.route.exposure === "platform-auth" &&
 				!Object.keys(policy.platformAuthAnnotations).length) ||
@@ -589,7 +591,7 @@ export function createKubernetesWorkloadPolicyHelpersV1(dependencies: {
 						...connection.volumeMounts,
 						{
 							name: "data",
-							mountPath: value.persistentVolume.mountPath,
+							mountPath: value.persistentVolume?.mountPath ?? "/workspace",
 							...(skillHubMount
 								? { subPath: skillHubRuntimeDataSubPathV1 }
 								: {}),
@@ -603,7 +605,7 @@ export function createKubernetesWorkloadPolicyHelpersV1(dependencies: {
 				...connection.volumes,
 				{
 					name: "data",
-					...(policy.sigCoreSdkTrialImage
+					...(policy.sigCoreSdkTrialImage || !value.persistentVolume
 						? { emptyDir: {} }
 						: {
 								persistentVolumeClaim: {

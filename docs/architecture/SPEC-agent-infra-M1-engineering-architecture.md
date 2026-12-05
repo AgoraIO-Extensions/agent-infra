@@ -879,7 +879,7 @@ Host 将原请求取消、固定 deadline、本机生命周期及当前确认失
 
 ### 10.1 Workload 形态
 
-Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、KubernetesRuntimeAdapter、Agent Workload 和部署访问路由组成 Kubernetes Workload Plane。只有 `platform-worker` 的部署身份可以访问 Kubernetes API，并且权限限制在目标 namespace 内。Web、`platform-api`、Connection 和 Agent Pod 都不能持有 Kubernetes API credential。取舍见 [ADR: Platform 服务与 Kubernetes Workload Plane 分离](../adr/0001-separate-platform-services-from-kubernetes-workload-plane.md)。
+Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、KubernetesRuntimeAdapter、Agent Workload 和部署访问路由组成 Kubernetes Workload Plane。在平台业务组件中，只有 `platform-worker` 的部署身份可以访问 Kubernetes API，并且权限限制在目标 namespace 内。Web、`platform-api`、Connection 和 Agent Pod 都不能持有 Kubernetes API credential。取舍见 [ADR: Platform 服务与 Kubernetes Workload Plane 分离](../adr/0001-separate-platform-services-from-kubernetes-workload-plane.md)。
 
 开源实现只使用受维护 Kubernetes 版本中的 GA capability baseline：`apps/v1` StatefulSet、core/v1 Pod/Service/ServiceAccount/PVC/Secret、`networking.k8s.io/v1` NetworkPolicy，以及 `networking.k8s.io/v1` Ingress 或部署 Adapter 提供的等价受控路由。每个 release 记录经过 `kind` 和真实部署验证的版本矩阵；不为 Kubernetes 1.16、`networking.k8s.io/v1beta1` Ingress 或超出支持 skew 的客户端维护兼容分支。
 
@@ -888,6 +888,9 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
 - Agent 的管理状态控制其所属 Sandbox 的运行资格；实例是否就绪按各自绑定、健康、网络和 Runtime 探测决定，不能用一个实例的就绪代表全部会话。
 - 标准 Codex SDK 的 Agent 级 candidate Host 只提供健康和 signed readiness，不接收业务、原生命令或恢复请求。它沿用 Agent readiness binding，不伪造 Session scope，也不启动会话 Harness/companion；业务 Session 仍要求自己的签名 scope 和独立 companion。Agent 验证就绪只证明候选配置可装配，不能代替真实 Session 验收。
 - 在 Helm 为标准 Codex SDK 选择 Full Access 前，工作区须归已核实身份的 Session 独占，并满足部署批准的出网策略。Paseo 持久控制状态、控制 socket 和平台、模型、Connection 原始凭据仅对对应控制进程可见。执行端失联时停止接收新的原生调用，已可能受理的操作沿原身份核实。启用前须沿产品 RuntimeHost 和实际 Session 验证原生 Shell、原线程恢复与隔离，详见本节引用的 Runtime HLD。见 [Runtime HLD §2.1](HLD-agent-runtime-M1.md#21-m1-轻量运行模式)。
+- 新建标准模板 Agent 的 Agent 级 Workload 在 `/workspace` 使用 `emptyDir`，不创建 `<agent>-data` PVC。Desired 与 Applied 以 `persistentVolume: null` 记录该形态。候选健康与 signed readiness 维持原契约。custom 单镜像、`self-managed` 与多服务形态继续沿用各自的持久卷。
+- 现存标准模板 Agent 保持已冻结的工作区形态。只有逐 Agent 正式 `restart_agent` 的管理 CAS 推进 lifecycle 修订时，才在原闭路、排空、Workload UID 及 fence 核对后采用 `emptyDir`。日常配置调谐、同一命令重试、漂移修复与历史恢复继续使用冻结形态。采用临时工作区只解除 Agent 级控制器对旧卷的挂载，不删除旧卷，也不重写已冻结的 Session Skill 来源。
+- Agent 卷回收仅由部署负责人通过[回收入口](AGENT-volume-reclamation-deployment.md)操作。先按显式 Agent ID 预演，依据平台停止或停用状态、已收敛的 lifecycle、已验证的标准模板 PVC 归属、保留名单和会话恢复引用列出候选。零副本的同归属 Agent 控制器声明可随该停止态保留，其他控制器声明、所有实际 Pod 引用及同命名空间 PVC 的克隆来源引用均阻断回收。可恢复的旧 Skill 代次、未收口的运行或结果不明的引用也阻断。执行逐项接受用户确认的 Agent ID 和 PVC UID/resourceVersion，锁定同一 Agent 的管理状态，重查资格后按两项 Kubernetes 前置条件删除；回执在 Platform DB 持久化，只有读回原对象和同名对象均不存在才记完成。删除结果不明时沿原身份查询，保留仍在场的对象；同名新 UID 绝不能按旧授权操作。
 - `self-managed` 自有服务不承载 Platform Session；保留其既有部署与唯一用户路由，不自动转换为平台会话或按外部会话创建 Sandbox。
 - ServiceAccount 默认没有 Kubernetes API 权限。
 - Agent Service 只提供集群内部地址，Pod 或 Service 地址不作为用户入口。Pod、可选 StatefulSet、Service、ServiceAccount、PVC、部署访问路由和 NetworkPolicy 只由 `platform-worker` 通过 KubernetesRuntimeAdapter 调谐，Agent 与 Owner 都不能直接创建或修改这些资源。
@@ -1180,6 +1183,16 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
   也要确认该轮的执行侧记录。平台确认序号后 Host 才报告该轮终态，平台持久化终态前复核该确认。
   超限是 [PRD §3](../prd/PRD-agent-platform-M1.md#3-agent-运行方式) 规定的例外：原轮结果照常
   发布并标记未保存，已确认序号不前进。其他写入失败沿原意图核实和重试，不能伪造已保存终态。
+- **隔离 ACK 功能验收。** [Pi Pod 丢失验收入口](../../deploy/ack/PI-CHECKPOINT-POD-LOSS.md)
+  只用于 p1 独占测试 Session。新分配的检查点 Host 以 Downward API 的实际 namespace 和 Pod UID
+  启用受保护的本地意图，Pi companion 无法挂载该 Host 临时卷。Worker 兼容未投影 namespace 的旧 Pod，
+  并拒绝已有投影的偏差。验收入口只接受当前可信投影。Host 在对应轮次的 Platform `saved` 确认后，
+  严格核对原 Agent、Session、Sandbox、代次、fence、执行、序号和 UID，最多等待一个短期时窗。
+  等待结束仍走原运行时响应与授权。原方从 [正式预览验收队列](SPEC-ai-native-development-workflow.md#10-安全与验证)
+  读取受保护配置登记的验收应用与单次样本。显式调度摘要绑定专用模式的首次 attempt 与同一受保护样本；
+  普通验收和复核继续原路径。专用阶段从本次密封归档取得只读连接，核对 p1 数据库的 TLS 服务身份。
+  Platform 持久保存的 Agent API 创建主体及 Session 主体须匹配该应用类型和稳定 ID。执行器在记录删除意图后再次核对原执行、检查点边界、有效时间和旧 Pod 绑定，
+  然后发出一次带旧 UID 和 resourceVersion 条件的无宽限 Pod 删除请求。恢复仍由生产 Worker 完成。
 - **归档与保留。** 已确认基线之后的轮次只上传变化文件和删除清单；达到部署规定的增量个数或
   累计体积阈值时合并为完整包。逻辑上只保留当前和上一个可恢复检查点。切换引用前须确认新链完整，
   只按固定版本条件清理两条恢复链都不再引用的对象。合并、清理或回写中断时，保留原引用并按
@@ -2764,9 +2777,8 @@ Skill Hub 是 Platform DB、版本化 S3 兼容对象存储、Platform API/Web�
 - 网页发布只提交内容修订、版本号与发布范围，不接收对象版本、摘要、签名、来源或准入字段。服务端在当前授权下读取本人启用项目该修订的内容，由平台项目打包器生成 ZIP，`provider` 固定为 `my_library`；来源证明由平台项目供应生成：`publisherId` 为项目 Owner，`sourceVersion` 为项目与内容修订引用，`sourceDigest` 等于实际 ZIP 的 `packageDigest`，`approvalRef` 为 null。扫描、Ed25519 admission 签名（部署维护的同一 signer 及 trust/policy 修订）、固定对象版本和原操作提交沿 §11.6.1–11.6.4 的同一包供应，不另设签名密钥、发布路径或部署来源校验器。ORGANIZATION 范围的组织取项目所属组织，且须仍属于当前主体。同一项目已登记的版本号直接冲突，不进入供应；同一幂等键的重试按原修订重新打包并核对原输入摘要，修订已变化时拒绝，不用新内容续接原操作。草稿之后的修改不影响已提交版本，修改内容须以新版本号重新发布。部署未装配 Skill 包供应时网页发布返回不可用，内容编辑不受影响。
 - 项目发布的独立恢复入口为 `POST /api/v2/skills/projects/{projectId}/publications/{operationId}/recover`，使用当前 Owner Cookie 与 CSRF，且无请求体。服务端按原 operation 读取原主体、幂等键、selection 与 checkpoint；不能由调用方重交包、来源、身份或对象版本。已完成操作仅回读原结果；未完成操作仅沿原 outbox 的到期 lease claim、新 fence 和原供应链接续，不新建逻辑发布。活跃 lease、跨主体/项目、原摘要或当前来源/政策不符均拒绝；恢复专用供应在原 reservation 锁内复核原 operation ID，记录消失或被替换即拒绝，不能进入普通发布的新建分支；最终登记、原 outbox 与幂等完成仍原子提交。恢复请求结果未知时只对账，不换键或重发原发布请求。
 - Agent Version 绑定后由受控异步同步将固定包 materialize 到 Agent project 的 `.agents/skills/<name>`，并维护 `.agents/SKILLS.md`；只有同步成功、Worker Applied 与 Runtime 装配摘要一致后，Skill 才进入可发现目录。同步失败、撤权、版本撤销、digest/signature 不一致和 Applied 未确认均 fail closed。
-- Session Sandbox 从同一已验证部署接收 Skill generation 与 Applied binding。包 generation 可以从所属 Agent 的受控物化卷按固定子目录只读挂载；Worker 核对来源卷归属，卷引用与挂载均只读，不挂载其可写工作区或其他 generation。Session 自己的工作区、HOME 和运行数据按 §10.1.1 所选的存储形态保持会话独占；来源或挂载漂移沿原生命周期拒绝准备与业务就绪。
-- 无法跨节点共享 Agent 物化卷时，部署可显式选择有界不可变交付：Worker 校验同一原发布证据并在私有 Agent 专属目录生成 generation，核对完整文件集合及摘要后创建、回读绑定 Agent、generation 和 Runtime 配置修订的不可变交付对象，再记录物化 Applied。目标 Pod 内的固定部署 init container 按 Pod 冻结的交付摘要复制到独立临时卷，逐文件核对后封存为普通只读文件，Runtime 仍以同一 Skill Hub binding 和既有目录/加载检查消费。对象存储仍是包字节权威，交付对象不是第二套版本或授权事实；init container 不接收 DB、签名私钥、Worker 服务身份或长期存储凭据。超出部署限额、来源或字节漂移时拒绝，不回退为未验证挂载；已有可写 PVC 与历史不搬迁。部署限额和输入见 [ACK Skill Hub 装配](../../deploy/ack/SKILL-HUB.md)。
-- 有界交付的固定 init 镜像由 Worker 写入同一 Workload Desired/Applied 的 `skillDeliveryImage`，与原 Skill generation 一起冻结；该字段只接受不可变 OCI 引用，且必须同时有非空 Skill 集合及其 Applied bindings。已验证的 Skill generation 未携带该字段时继续使用原 PVC 模式，恢复时即使原 Workload 身份已消失也不能改为有界交付。已有有界交付在新配置物化时沿用已验证的 init 镜像；已持久化的 candidate 不重新选择交付方式。此前没有 Skill generation 的 Agent，在新的配置修订中首次绑定 Skill 时可选择当前部署声明的有界交付；不能因 Agent 已运行而推断它已有 PVC Skill 挂载。Session 从原已验证 Desired 复制该字段，不能从调用方或当前 Worker 镜像重新推断。无 Skill 绑定时不添加交付字段或改变已有可写工作区挂载。
+- Session Sandbox 从同一已验证部署接收 Skill generation、Applied binding 与固定 `skillDeliveryImage`。新装配的 Skill 统一使用有界不可变交付：Worker 校验同一原发布证据，在私有 Agent 专属目录生成 generation，核对完整文件集合及摘要后创建、回读绑定 Agent、generation 和 Runtime 配置修订的不可变交付对象，再记录物化 Applied。Pod 内的固定部署 init container 按冻结的交付摘要复制到独立临时卷，逐文件核对后封存为普通只读文件。对象存储保存权威包字节，init container 不接收 DB、签名私钥、Worker 服务身份或长期存储凭据。限额、来源或字节核验失败时拒绝装配。会话工作区、HOME 和运行数据继续由 Session 独占。部署输入见 [ACK Skill Hub 装配](../../deploy/ack/SKILL-HUB.md)。
+- `skillDeliveryImage` 只接受不可变 OCI 引用，须与非空 Skill 集合及 Applied bindings 一起冻结。已有交付镜像的已验证部署在新配置物化时沿用该引用；已经持久化的 candidate 不重新选择来源。历史已冻结的 PVC 模式在原代次、原身份的恢复中继续按原 PVC 和 generation 回读，禁止临时回退、换包或覆盖既有 Session 绑定。尚无冻结交付的 Session 须等待 Agent 完成有界交付装配。标准模板已运行但未采用临时工作区时，可在正式逐 Agent lifecycle 以原发布证据重新物化新交付，旧绑定继续受保护。无 Skill 绑定时不添加交付字段。
 - Platform Worker 消费带有 Skill Version、对象版本、manifest、digest/signature、目标相对路径和只读策略的不可变投影，写入并回读版本化 Workload Desired/Applied/恢复事实。调用方不能提交路径、URL、身份、Agent、Connection 或权限字段；Worker 不直接解析 Provider，也不执行未经 grant 的脚本。
 - Runtime 的 find_skills、install_skills 和 read_skills 仅作用于当前主体、Agent Version、Sandbox 和已批准 grant 的交集。初始 Prompt 只放有界 metadata（最多 150 项、约 30000 字符），正文和关联资源按需读取；读取结果必须包含实际包版本和加载证据。Runtime 不能自行改变 Hub 权威状态，不能静默跟随同名新版本。
 - Skill 的 Tool、Connection、文件、网络和脚本执行 grant 只能收敛既有授权；脚本默认关闭。调用继续校验当前权限、组织与 Agent/Session 归属、冻结包可用性及原有执行门禁。业务结果与加载证据按 [§11.6.4](#1164-重放故障与证据边界) 分别回读。

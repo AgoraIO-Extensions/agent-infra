@@ -8,7 +8,10 @@ import {
 	executorInstanceFactBytesV2,
 	executorInstanceStartV2,
 } from "@agent-infra/contracts/runtime";
-import type { AgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
+import {
+	type AgentWorkloadDesiredV1,
+	validateAgentWorkloadDesiredV1,
+} from "@agent-infra/contracts/workload";
 import {
 	type AgentManagementStateV1,
 	canAdvanceSessionSandboxDeletionProgressV1,
@@ -379,6 +382,57 @@ async function lockedContext(
 		deployment.configRevision !== runtimeRevision
 	)
 		return waiting("configuration_pending");
+	const source = lifecycle?.source;
+	const sameGeneration =
+		!source || source.sandbox.generation === sandbox.generation;
+	let frozenSkillSource = sameGeneration
+		? (allocation.resource_policy?.frozenSkillSource ??
+			source?.policy?.frozenSkillSource)
+		: undefined;
+	const originalDeployment = sameGeneration
+		? (source?.deployment ?? (payload as { deployment?: unknown }).deployment)
+		: null;
+	if (!frozenSkillSource && originalDeployment) {
+		let original: AgentWorkloadDesiredV1;
+		try {
+			original = validateAgentWorkloadDesiredV1(originalDeployment);
+		} catch {
+			return waiting("intent_mismatch");
+		}
+		if (original.agentId !== sandbox.agentId) return waiting("intent_mismatch");
+		if (original.skills?.length) {
+			const projectSkill = ({
+				agentId,
+				configRevision,
+				persistentVolume,
+				skillGenerationId,
+				skills,
+				skillAppliedBindings,
+				skillDeliveryImage,
+			}: AgentWorkloadDesiredV1) => ({
+				agentId,
+				configRevision,
+				persistentVolume,
+				skillGenerationId,
+				skills,
+				skillAppliedBindings,
+				...(skillDeliveryImage ? { skillDeliveryImage } : {}),
+			});
+			const originalSkill = projectSkill(original);
+			if (!isDeepStrictEqual(originalSkill, projectSkill(deployment)))
+				frozenSkillSource = originalSkill;
+		}
+	}
+	// A new generation cannot claim a legacy Agent PVC. An older lease can
+	// continue its exact Skill source with the current runtime and policy fence.
+	if (
+		deployment.skills?.length &&
+		!deployment.skillDeliveryImage &&
+		!frozenSkillSource &&
+		!isDeepStrictEqual(originalDeployment, deployment)
+	)
+		return waiting("configuration_pending");
+
 	const capacity = verified.executionCapacity;
 	if (!capacity) return waiting("capacity_mismatch");
 	// Resume from the stopped source. A preparation that already started has
@@ -474,6 +528,7 @@ async function lockedContext(
 	)
 		return waiting("policy_changed");
 	const currentPolicy: SessionSandboxVerifiedPolicyV1 = {
+		...(frozenSkillSource ? { frozenSkillSource } : {}),
 		...(controller === "sig-core-v1.0.12" ? { podController: controller } : {}),
 		...(allocation.workspace_storage === "checkpoint" &&
 			allocation.checkpoint_profile && {

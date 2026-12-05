@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { SkillWorkloadProjectionV1Schema } from "@agent-infra/contracts";
+import { WorkloadPersistentVolumeV1Schema } from "@agent-infra/contracts/workload";
 import {
 	parseSessionSandboxBindingV1,
 	type SessionSandboxBindingV1,
@@ -146,6 +148,7 @@ function projectionInput(
 	p: SessionSandboxVerifiedPolicyV1 | null,
 	deployment: unknown,
 	modelProjection: unknown,
+	rawPolicy: unknown,
 ): SessionSandboxImageProjectionInputV1 | null {
 	const desired = object(deployment);
 	if (
@@ -158,18 +161,58 @@ function projectionInput(
 		desired.imageDigest !== p.imageDigest
 	)
 		return null;
+	const rawFrozenSkillSource = object(rawPolicy)?.frozenSkillSource;
+	let privatePolicy = p;
+	if (rawFrozenSkillSource !== undefined) {
+		const frozen = object(rawFrozenSkillSource);
+		if (
+			!frozen ||
+			frozen.agentId !== binding.agentId ||
+			typeof frozen.skillGenerationId !== "string" ||
+			!/^[a-f0-9]{64}$/.test(frozen.skillGenerationId) ||
+			typeof frozen.skillAppliedBindings !== "string" ||
+			frozen.skillAppliedBindings.length > 30_000 ||
+			(frozen.skillDeliveryImage !== undefined &&
+				(typeof frozen.skillDeliveryImage !== "string" ||
+					!/^[^\s@]+@sha256:[a-f0-9]{64}$/.test(frozen.skillDeliveryImage)))
+		)
+			return null;
+		try {
+			privatePolicy = {
+				...p,
+				frozenSkillSource: {
+					agentId: binding.agentId,
+					configRevision: counter(frozen.configRevision),
+					persistentVolume: WorkloadPersistentVolumeV1Schema.nullable().parse(
+						frozen.persistentVolume,
+					),
+					skillGenerationId: frozen.skillGenerationId,
+					skillAppliedBindings: frozen.skillAppliedBindings,
+					skills: SkillWorkloadProjectionV1Schema.array()
+						.min(1)
+						.max(32)
+						.parse(frozen.skills),
+					...(frozen.skillDeliveryImage
+						? { skillDeliveryImage: frozen.skillDeliveryImage }
+						: {}),
+				},
+			};
+		} catch {
+			return null;
+		}
+	}
 	return {
 		source,
 		binding,
 		resourceFence,
-		policy: p,
+		policy: privatePolicy,
 		deployment,
 		modelProjection,
 		inputHash: hash([
 			source,
 			binding,
 			resourceFence,
-			p,
+			privatePolicy,
 			deployment,
 			modelProjection,
 		]),
@@ -218,6 +261,7 @@ function projectRow(row: Row, namespace: string) {
 			p,
 			row.deployment,
 			row.model_projection,
+			row.resource_policy,
 		);
 		if (current && current.policy.namespace === namespace) inputs.push(current);
 		else if (p?.namespace === namespace)
@@ -240,21 +284,23 @@ function projectRow(row: Row, namespace: string) {
 					retainedFence >= fence
 				)
 					throw new Error();
+				const retainedPolicy = policy(source.policy);
 				const retained = projectionInput(
 					"retained-lifecycle",
 					retainedBinding,
 					retainedFence,
-					policy(source.policy),
+					retainedPolicy,
 					source.deployment,
 					source.modelProjection,
+					source.policy,
 				);
-				if (!retained) throw new Error();
+				if (!retained || !retainedPolicy) throw new Error();
 				if (retained.policy.namespace === namespace) {
 					inputs.push(retained);
 					retainedMetadata = {
 						binding: retained.binding,
 						resourceFence: retained.resourceFence,
-						policy: retained.policy,
+						policy: retainedPolicy,
 						resources: resources(source.observation),
 						observationHash: hash(source.observation ?? null),
 					};
