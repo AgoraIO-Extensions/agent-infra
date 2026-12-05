@@ -18,6 +18,18 @@ import type { ConversationRuntimeOptionsV2 } from "./conversation-runtime.js";
 import { createWorkerRuntimeGrantSignerV2 } from "./runtime-grant-signer.js";
 import { createWorkerRuntimeHostClientV3 } from "./runtime-host-client.js";
 
+async function readTogether<const Reads extends readonly unknown[]>(
+	reads: Reads,
+) {
+	try {
+		return await Promise.all(reads);
+	} catch (error) {
+		// Keep directory reads in the HTTP handler's lifetime even if a sibling fails.
+		await Promise.allSettled(reads);
+		throw error;
+	}
+}
+
 export function createBrowserHandoffPageReader(options: {
 	query: Pick<
 		PostgresConversationQueryV1,
@@ -49,7 +61,7 @@ export function createBrowserHandoffPageReader(options: {
 				signal,
 			});
 		const readAuthority = async () => {
-			const [record, user] = await Promise.all([
+			const [record, user] = await readTogether([
 				options.authorizations.readExecution(input.executionId),
 				resolveCurrentTaskUserV1(options.directory, input.actorId),
 			]);
@@ -75,7 +87,7 @@ export function createBrowserHandoffPageReader(options: {
 				return undefined;
 			return record;
 		};
-		const [current, target, authority] = await Promise.all([
+		const [current, target, authority] = await readTogether([
 			readBinding(),
 			readTarget(),
 			readAuthority(),
@@ -130,7 +142,7 @@ export function createBrowserHandoffPageReader(options: {
 		});
 		if (live.workerId !== options.signing.workerId) return undefined;
 		const stillAuthorized = async () => {
-			const [latest, remaining] = await Promise.all([
+			const [latest, remaining] = await readTogether([
 				readBinding(),
 				readAuthority(),
 			]);

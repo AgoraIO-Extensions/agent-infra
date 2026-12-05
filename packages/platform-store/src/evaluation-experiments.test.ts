@@ -1,5 +1,8 @@
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	EvaluationAnalysisDetailV1Schema,
 	EvaluationAnalysisSummaryV1Schema,
@@ -22,15 +25,25 @@ import {
 	parseEvaluationPolicyV1,
 	scoreEvaluationRuleV1,
 } from "@agent-infra/platform-core";
-import { createRelayKeyEncryptorV1 } from "@agent-infra/secret-store";
+import {
+	createRelayKeyEncryptorV1,
+	createSecretEncryptorV1,
+	type RelayKeyBindingV1,
+} from "@agent-infra/secret-store";
 import { createRelayKeyWorkerDecryptorV1 } from "@agent-infra/secret-store/worker";
 import { serve } from "@hono/node-server";
 import postgres from "postgres";
-import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { createPlatformApp } from "../../../apps/platform-api/src/app.js";
 import { assemblePlatformApi } from "../../../apps/platform-api/src/assembly.js";
 import { createEvaluationDataWorkerV1 } from "../../../apps/platform-worker/src/evaluation-data-worker.js";
 import { createEvaluationScoringWorkerV1 } from "../../../apps/platform-worker/src/evaluation-scoring-worker.js";
+import { workloadTestPolicy } from "../../../apps/platform-worker/src/kubernetes.fixture.js";
+import {
+	createProductionWorkloadWorkerOptionsV1,
+	createWorkloadReadinessAuthorizationV1,
+} from "../../../apps/platform-worker/src/workload-deployment.js";
+import { createPlatformWorkloadWorkerV1 } from "../../../apps/platform-worker/src/workload-worker.js";
 import { startMinioFileFixtureV1 } from "../../object-storage/src/minio.test-support.js";
 import { agentConfigurationConformanceRecordV1 } from "../../platform-core/src/agent-configuration.conformance.js";
 import { PostgresEvaluationDataStoreV1 } from "./evaluation-data.js";
@@ -627,6 +640,369 @@ it("checks a shorter experiment-policy expiry using fresh DB time before returni
 		await transaction.close();
 	}
 }, 30000);
+it("processes a frozen Agent Relay binding through deployed Workload scoring", async () => {
+	const command = await dataset();
+	const experiment = await core.create(request("runner"), randomUUID(), {
+		...command,
+		scorerRefs: [{ scorerId: "model", version: "1" }],
+	});
+	await data.grant(request("admin"), randomUUID(), command.datasetId, {
+		expectedRevision: 4,
+		principal: { kind: "user", id: "runner" },
+		versionIds: [command.versionId],
+		operations: ["score"],
+		expiresAt: new Date(Date.now() + 50_000).toISOString(),
+	});
+	const tasks = await experiments.samples(experiment.experimentId, 10);
+	for (const task of tasks) {
+		await sql`update platform.conversation_executions set status='completed',last_event_sequence=2 where execution_id=${task.executionId}`;
+		await sql`insert into platform.conversation_events(event_id,conversation_id,execution_id,sequence,conversation_cursor,event_type,event_payload,source,adapter_event_key,event_digest,runtime_cursor,occurred_at)values(${randomUUID()},${task.conversationId},${task.executionId},2,2,'text.delta',${sql.json({ type: "text.delta", text: "yes" })},'runtime',${randomUUID()},${"a".repeat(64)},'2',clock_timestamp())`;
+	}
+	const readScores = () =>
+		sql<
+			{
+				id: string;
+				status: string;
+				outbox: string;
+				variant: string;
+				binding: RelayKeyBindingV1 | null;
+			}[]
+		>`select i.id,i.status,o.status as outbox,s.binding->>'variantId' as variant,i.data->'keyBinding' as binding from platform.evaluation_score_intents i join platform.evaluation_sample_tasks s on s.id=i.sample_task_id join platform.outbox_items o on o.scope_id=i.id::text and o.operation='evaluation.score.v1' where s.experiment_id=${experiment.experimentId} order by variant`;
+	const rejectedId = (await readScores()).find(
+		(row) => row.variant === "candidate",
+	)?.id;
+	if (!rejectedId) throw new Error("Missing candidate score");
+	const key = generateKeyPairSync("rsa", { modulusLength: 3072 });
+	const keyring = {
+		keys: [
+			{
+				keyVersion: "fixture",
+				privateKeyPkcs8DerBase64: key.privateKey
+					.export({ format: "der", type: "pkcs8" })
+					.toString("base64"),
+			},
+		],
+	};
+	const encryptionKeys = scoreWrappingKeys(
+		key.publicKey.export({ format: "der", type: "spki" }),
+	);
+	const secretEncryptor = createSecretEncryptorV1({ encryptionKeys });
+	const relayEncryptor = createRelayKeyEncryptorV1({ encryptionKeys });
+	const serviceId = "workload-score-provider";
+	const relayOrigin = "https://workload-score.example.test";
+	const adapterCredential = "synthetic-adapter-credential";
+	const modelCredential = "synthetic-workload-model-credential";
+	const encryptedAdapter = secretEncryptor.encrypt({
+		schemaVersion: 1,
+		ownerType: "platform",
+		ownerId: serviceId,
+		agentId: serviceId,
+		name: "adapter-credential",
+		secretId: createHash("sha256").update(relayOrigin).digest("hex"),
+		secretVersion: 1,
+		configRevision: 1,
+		plaintext: adapterCredential,
+		occurredAt: new Date().toISOString(),
+	});
+	const modelCalls: boolean[] = [];
+	const server = createServer((request, response) => {
+		modelCalls.push(
+			request.headers.authorization === `Bearer ${modelCredential}`,
+		);
+		request.resume();
+		response.setHeader("content-type", "application/json");
+		response.end(
+			JSON.stringify({
+				id: "workload-score-model",
+				object: "response",
+				model: "score-model",
+				status: "completed",
+				output: [
+					{
+						type: "message",
+						role: "assistant",
+						status: "completed",
+						content: [
+							{
+								type: "output_text",
+								text: JSON.stringify({
+									status: "scored",
+									value: 1,
+									reason: "Synthetic judgment",
+								}),
+							},
+						],
+					},
+				],
+			}),
+		);
+	});
+	const kubeDirectory = await mkdtemp(join(tmpdir(), "eval-workload-"));
+	let worker: ReturnType<typeof createPlatformWorkloadWorkerV1> | undefined;
+	const issued: {
+		id: string;
+		binding: RelayKeyBindingV1;
+		revision: number;
+		version: string;
+	}[] = [];
+	const directorySubjects: string[] = [];
+	try {
+		await new Promise<void>((resolve) =>
+			server.listen(0, "127.0.0.1", resolve),
+		);
+		const address = server.address();
+		if (!address || typeof address === "string")
+			throw new Error("Model fixture unavailable");
+		const origin = `http://127.0.0.1:${address.port}`;
+		const kubeconfig = join(kubeDirectory, "kubeconfig");
+		await writeFile(
+			kubeconfig,
+			JSON.stringify({
+				apiVersion: "v1",
+				kind: "Config",
+				clusters: [
+					{ name: "fixture", cluster: { server: "http://127.0.0.1:1" } },
+				],
+				users: [{ name: "fixture", user: {} }],
+				contexts: [
+					{
+						name: "fixture",
+						context: {
+							cluster: "fixture",
+							user: "fixture",
+							namespace: workloadTestPolicy.namespace,
+						},
+					},
+				],
+				"current-context": "fixture",
+			}),
+		);
+		const signKey = generateKeyPairSync("ed25519");
+		const workerId = "eval-scoring-workload";
+		const signing = {
+			workerId,
+			issuer: "fixture",
+			keyId: "fixture",
+			privateKey: signKey.privateKey,
+			serviceToken: "synthetic-workload-token",
+		};
+		const loadCatalog = async () => ({
+			schemaVersion: 1,
+			revision: "score-catalog",
+			validUntil: Date.now() + 60_000,
+			endpoints: [
+				{
+					endpointId: "score-endpoint",
+					baseUrl: origin,
+					origin,
+					protocol: "openai-responses-v1",
+					security: { tls: "loopback-http", redirects: "reject" },
+					capabilities: {
+						streaming: true,
+						tools: true,
+						reasoningLevels: ["low"],
+					},
+					allowedModels: ["score-model"],
+					available: true,
+				},
+			],
+		});
+		const relayFetch: typeof fetch = async (input, options) => {
+			const url = new URL(String(input));
+			if (
+				url.origin !== relayOrigin ||
+				new Headers(options?.headers).get("authorization") !==
+					`Bearer ${adapterCredential}`
+			)
+				throw new Error("Unexpected Relay request");
+			if (url.pathname === "/.well-known/agent-infra-adapter")
+				return Response.json({
+					schemaVersion: 1,
+					instanceId: serviceId,
+					capabilities: ["model-authorization"],
+				});
+			if (
+				url.pathname !== "/v3/model-authorizations" ||
+				typeof options?.body !== "string"
+			)
+				throw new Error("Unexpected Relay route");
+			const { subjectId, purpose } = JSON.parse(options.body);
+			if (purpose !== "agent-default" || subjectId !== configuration.agentId)
+				throw new Error("Unexpected Relay purpose");
+			directorySubjects.push(subjectId);
+			return Response.json({
+				schemaVersion: 3,
+				purpose,
+				instanceId: serviceId,
+				subjectId,
+				items: [
+					{
+						ref: "workload-payer",
+						version: "frozen-v1",
+						displayName: "Synthetic payer",
+					},
+				],
+			});
+		};
+		const options = await createProductionWorkloadWorkerOptionsV1({
+			databaseUrl: database.databaseUrl,
+			serviceToken: signing.serviceToken,
+			workerId,
+			kubernetes: {
+				mode: "kubeconfig",
+				path: kubeconfig,
+				context: "fixture",
+				expectedServer: "http://127.0.0.1:1",
+			},
+			policy: {
+				...workloadTestPolicy,
+				runtimeAuth: {
+					workerId,
+					grantKeyId: signing.keyId,
+					grantIssuer: signing.issuer,
+					grantPublicKey: signKey.publicKey
+						.export({ format: "pem", type: "spki" })
+						.toString(),
+					serviceTokenSecret: { name: "fixture", key: "token" },
+				},
+			},
+			registry: {
+				endpoint: "https://registry.example.test",
+				imageReferencePrefix: "registry.example.test",
+				policy: { authorize: async () => ({ status: "rejected" }) },
+			},
+			admissionPolicyRef: "fixture",
+			registrySubjectRef: "fixture",
+			templateModelBindings: [],
+			keyring,
+			runtimeProbe: createWorkloadReadinessAuthorizationV1(signing),
+			modelCatalog: { load: loadCatalog },
+			pollIntervalMs: 20,
+			log: () => undefined,
+
+			evaluationScoring: {
+				directory,
+				storage,
+				loadDataPolicy: async () => policy,
+				loadExperimentPolicy: async () => experimentPolicy,
+				catalog: createDeploymentModelCatalogAdapterV1({ load: loadCatalog }),
+				decryptor: createRelayKeyWorkerDecryptorV1(keyring),
+				batchSize: 2,
+				leaseMs: 30000,
+				retryDelayMs: 5000,
+				issueRelayAuthorization: async (source) => {
+					if (
+						source.serviceId !== serviceId ||
+						source.origin !== relayOrigin ||
+						source.authorizationRef !== "workload-payer"
+					)
+						throw new Error("Unexpected frozen Relay supplier");
+					const {
+						binding,
+						executionId,
+						serviceRevision,
+						authorizationVersion,
+					} = source;
+					issued.push({
+						id: executionId,
+						binding,
+						revision: serviceRevision,
+						version: authorizationVersion,
+					});
+					return relayEncryptor.encrypt({
+						...binding,
+						keyVersion:
+							executionId === rejectedId
+								? binding.keyVersion + 1
+								: binding.keyVersion,
+						plaintext: modelCredential,
+					});
+				},
+			},
+		});
+		await sql`insert into platform.external_services(id,model_endpoint_id,revision,verified,active,enabled_once) values(${serviceId},'score-endpoint',1,1,1,true)`;
+		await sql`insert into platform.external_service_versions(id,revision,url,credential,relay_authorization) values(${serviceId},1,${relayOrigin},${sql.json(encryptedAdapter)},true)`;
+		const [previous] = await sql<
+			{ version: string | null }[]
+		>`select current_version as version from platform.relay_key_subjects where purpose='agent-default' and subject_id=${configuration.agentId}`;
+		await sql`update platform.relay_key_subjects set current_version=null where purpose='agent-default' and subject_id=${configuration.agentId}`;
+		const realFetch = globalThis.fetch;
+		const relayTransport = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation((input, init) =>
+				String(input).startsWith(`${relayOrigin}/`)
+					? relayFetch(input, init)
+					: realFetch(input, init),
+			);
+		try {
+			worker = createPlatformWorkloadWorkerV1(options);
+			worker.start();
+			await vi.waitFor(
+				async () => {
+					expect(await readScores()).toMatchObject([
+						{ variant: "baseline", status: "scored", outbox: "succeeded" },
+						{
+							variant: "candidate",
+							status: "pending",
+							outbox: "retry_scheduled",
+						},
+					]);
+				},
+				{ timeout: 12_000 },
+			);
+			const scores = await readScores();
+			expect(issued).toHaveLength(2);
+			expect(directorySubjects).toEqual([
+				configuration.agentId,
+				configuration.agentId,
+			]);
+			expect(modelCalls).toEqual([true]);
+			for (const score of scores) {
+				expect(score.binding).toMatchObject({
+					purpose: "agent-default",
+					subjectId: configuration.agentId,
+				});
+				expect(issued).toContainEqual({
+					id: score.id,
+					binding: score.binding,
+					revision: 1,
+					version: "frozen-v1",
+				});
+			}
+			await worker.stop();
+			await sql`update platform.agent_principal_grants set revoked_at=clock_timestamp() where agent_id=${configuration.agentId} and principal_type='user' and principal_id='runner' and grant_type='use'`;
+			await sql`update platform.outbox_items set available_at=clock_timestamp() where scope_id=${rejectedId}`;
+			worker = createPlatformWorkloadWorkerV1(options);
+			worker.start();
+			await vi.waitFor(
+				async () =>
+					expect(await readScores()).toMatchObject([
+						{ variant: "baseline", status: "scored", outbox: "succeeded" },
+						{
+							variant: "candidate",
+							status: "failed",
+							outbox: "succeeded",
+							binding: scores[1]?.binding,
+						},
+					]),
+				{ timeout: 10_000 },
+			);
+			expect(issued).toHaveLength(2);
+			expect(modelCalls).toEqual([true]);
+		} finally {
+			await worker?.stop();
+			relayTransport.mockRestore();
+			await sql`update platform.agent_principal_grants set revoked_at=null where agent_id=${configuration.agentId} and principal_type='user' and principal_id='runner' and grant_type='use'`;
+			await sql`update platform.relay_key_subjects set current_version=${previous?.version ?? null} where purpose='agent-default' and subject_id=${configuration.agentId}`;
+		}
+	} finally {
+		await sql`update platform.external_services set active=null,enabled_once=false,model_endpoint_id=null where id=${serviceId}`;
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		await rm(kubeDirectory, { recursive: true, force: true });
+	}
+}, 30_000);
+
 it("uses the scorer supplier revision accepted for this Agent across switches and retries", async () => {
 	const command = {
 		...(await dataset()),
@@ -769,24 +1145,27 @@ it("uses the scorer supplier revision accepted for this Agent across switches an
 }, 30000);
 function createScoreKeyEncryptor(publicKey: Buffer) {
 	return createRelayKeyEncryptorV1({
-		encryptionKeys: {
-			schemaVersion: 1,
-			activeWrappingKeyVersion: "fixture",
-			keys: [
-				{
-					schemaVersion: 1,
-					keyVersion: "fixture",
-					wrappingAlgorithmVersion: "rsa-oaep-sha256:v1",
-					publicKeySpkiDerBase64: publicKey.toString("base64"),
-					publicKeyFingerprint: createHash("sha256")
-						.update(publicKey)
-						.digest("hex"),
-					rsaModulusBits: 3072,
-					status: "active",
-				},
-			],
-		},
+		encryptionKeys: scoreWrappingKeys(publicKey),
 	});
+}
+function scoreWrappingKeys(publicKey: Buffer) {
+	return {
+		schemaVersion: 1,
+		activeWrappingKeyVersion: "fixture",
+		keys: [
+			{
+				schemaVersion: 1,
+				keyVersion: "fixture",
+				wrappingAlgorithmVersion: "rsa-oaep-sha256:v1",
+				publicKeySpkiDerBase64: publicKey.toString("base64"),
+				publicKeyFingerprint: createHash("sha256")
+					.update(publicKey)
+					.digest("hex"),
+				rsaModulusBits: 3072,
+				status: "active",
+			},
+		],
+	};
 }
 it("keeps a prepared model score on its accepted Agent key across rotation and clearing while rechecking access", async () => {
 	const command = await dataset();
@@ -807,13 +1186,20 @@ it("keeps a prepared model score on its accepted Agent key across rotation and c
 	await sql`update platform.conversation_executions e set status='completed' from platform.evaluation_sample_tasks s where s.execution_id=e.execution_id and s.experiment_id=${experiment.experimentId}`;
 
 	const outbox = createPostgresOutboxStore(database);
+	let activeRunner = true;
 	const scoring = new PostgresEvaluationScoringV1({
 		...database,
-		directory,
+		directory: {
+			resolveUser: async (id) => {
+				const user = await directory.resolveUser(id);
+				return id === "runner" && !activeRunner
+					? { ...user, accountStatus: "disabled" }
+					: user;
+			},
+		},
 		storage,
 		loadDataPolicy: async () => policy,
 		loadExperimentPolicy: async () => experimentPolicy,
-		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 	});
 	const keys = new PostgresRelayKeyVersionStoreV1(database);
 	const subject = {
@@ -884,6 +1270,11 @@ it("keeps a prepared model score on its accepted Agent key across rotation and c
 		await expect(
 			scoring.readKey({ ...oldScore, leaseOwner: "stale-owner" }),
 		).rejects.toMatchObject({ code: "denied" });
+		activeRunner = false;
+		await expect(scoring.readKey(oldScore)).rejects.toMatchObject({
+			code: "denied",
+		});
+		activeRunner = true;
 		await sql`update platform.agent_principal_grants set revoked_at=clock_timestamp() where agent_id=${configuration.agentId} and principal_type='user' and principal_id='runner' and grant_type='use'`;
 		await expect(scoring.readKey(oldScore)).rejects.toMatchObject({
 			code: "denied",
@@ -1133,7 +1524,6 @@ it("executes rule/human/model scorers and independent review on one terminal bus
 		loadDataPolicy: async () => policy,
 		loadExperimentPolicy: async () => experimentPolicy,
 		storage,
-		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 	};
 	const plaintexts: Uint8Array[] = [];
 	const realDecryptor = createRelayKeyWorkerDecryptorV1({
@@ -2455,10 +2845,6 @@ it.each(["user", "application"] as const)(
 				loadDataPolicy: async () => policy,
 				loadExperimentPolicy: async () => experimentPolicy,
 				storage,
-				taskPolicy: {
-					maximumWaitingTasksPerAgent: 100,
-					waitingTimeoutMs: 30000,
-				},
 				model: async () => {
 					throw new Error("Rule never calls model");
 				},
@@ -2687,7 +3073,6 @@ it.each([
 			loadDataPolicy: async () => policy,
 			loadExperimentPolicy: async () => experimentPolicy,
 			storage,
-			taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 			model: async (_lease, _intent, input) => {
 				if (mode === "definite-not-sent" && preflightFailures++ === 0)
 					throw new EvaluationModelNotSentErrorV1();
@@ -2871,7 +3256,6 @@ it("serializes a human score with deletion before row locks and denies the losin
 		},
 		loadExperimentPolicy: async () => experimentPolicy,
 		storage,
-		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 	});
 	const outboxes = createPostgresOutboxStore(database);
 	try {
@@ -3029,7 +3413,6 @@ it.each(["cancelled", "failed", "unknown"] as const)(
 			loadDataPolicy: async () => policy,
 			loadExperimentPolicy: async () => experimentPolicy,
 			storage,
-			taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 			model: async () => {
 				throw new Error("Must not send model");
 			},
@@ -3098,7 +3481,6 @@ it("settles whole-experiment cancellation through metadata-only worker control",
 		loadDataPolicy: async () => policy,
 		loadExperimentPolicy: async () => experimentPolicy,
 		storage,
-		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 		batchSize: 100,
 		leaseMs: 30000,
 		retryDelayMs: 1000,
@@ -3231,7 +3613,6 @@ it("settles whole-experiment cancellation through metadata-only worker control",
 			loadDataPolicy: async () => policy,
 			loadExperimentPolicy: async () => experimentPolicy,
 			storage,
-			taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 		});
 		try {
 			const itemId = `evaluation-score:${pending.id}`;
@@ -3744,7 +4125,6 @@ it("settles human scores after their completed outbox when cancelling an experim
 		loadDataPolicy: async () => policy,
 		loadExperimentPolicy: async () => experimentPolicy,
 		storage,
-		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 		batchSize: 100,
 		leaseMs: 30000,
 		retryDelayMs: 1000,
@@ -4261,7 +4641,6 @@ it.each(["score", "grant"] as const)(
 			loadDataPolicy: async () => policy,
 			loadExperimentPolicy: async () => experimentPolicy,
 			storage,
-			taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 		});
 		const call = () =>
 			scoring.worklist(
@@ -4363,7 +4742,6 @@ it("bounds retained score conclusions by current policy from their actual creati
 		storage,
 		loadDataPolicy: async () => policy,
 		loadExperimentPolicy: async () => experimentPolicy,
-		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 	});
 	const outbox = createPostgresOutboxStore(database);
 	let currentPolicy = policy;

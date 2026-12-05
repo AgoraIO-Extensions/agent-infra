@@ -12,13 +12,15 @@ import {
 } from "@agent-infra/platform-core";
 import {
 	createPostgresOutboxStore,
-	type EvaluationExperimentStoreOptionsV1,
 	PostgresEvaluationScoringV1,
 	type PostgresRelayKeyVersionStoreV1,
 } from "@agent-infra/platform-store";
 import type { RelayKeyWorkerDecryptorV1 } from "@agent-infra/secret-store/worker";
 export interface EvaluationScoringWorkerOptionsV1
-	extends EvaluationExperimentStoreOptionsV1 {
+	extends Omit<
+		ConstructorParameters<typeof PostgresEvaluationScoringV1>[0],
+		"model"
+	> {
 	catalog: ModelCatalogAdapterV1;
 	decryptor: RelayKeyWorkerDecryptorV1;
 	issueRelayAuthorization?: Parameters<
