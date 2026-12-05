@@ -23,6 +23,11 @@ import {
 	verifyEvaluationStorageV1,
 } from "./evaluation-storage-deployment.js";
 
+import {
+	readEvaluationStorageVersioning,
+	UnapprovedEvaluationVersioning,
+} from "./evaluation-storage-versioning.js";
+
 type Credentials = ParsedEvaluationStorageBindingV1["credentials"];
 
 function evalPolicy(binding: ParsedEvaluationStorageBindingV1) {
@@ -321,13 +326,17 @@ export async function provisionEvaluationMinioV1(
 				throw new ProvisionError("BINDING_CONFLICT");
 		}
 		const readVersioning = () =>
-			root
-				.send(new GetBucketVersioningCommand({ Bucket: bucket }), {
-					abortSignal: AbortSignal.timeout(10000),
-				})
-				.then(({ Status }) => Status);
+			readEvaluationStorageVersioning(
+				root,
+				bucket,
+				AbortSignal.timeout(10000),
+			).catch((error) => {
+				if (error instanceof UnapprovedEvaluationVersioning)
+					throw new ProvisionError("VERSIONING_UNAVAILABLE");
+				throw error;
+			});
 		const versioning = await readVersioning();
-		if (versioning === undefined && !existingUser) {
+		if (versioning === "Unconfigured" && !existingUser) {
 			await root.send(
 				new PutBucketVersioningCommand({
 					Bucket: bucket,

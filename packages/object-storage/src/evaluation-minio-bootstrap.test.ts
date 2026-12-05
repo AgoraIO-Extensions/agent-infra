@@ -1,9 +1,7 @@
-import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Agent } from "node:http";
 import { setTimeout } from "node:timers/promises";
-import { promisify } from "node:util";
 import {
 	CreateBucketCommand,
 	DeleteBucketCommand,
@@ -21,6 +19,7 @@ import {
 	evaluationMinioAdminRequest,
 	provisionEvaluationMinioV1,
 } from "./evaluation-minio-bootstrap.js";
+import { bindEvaluationMinioTestDocker } from "./evaluation-minio-test-docker.js";
 import {
 	createVerifiedEvaluationObjectStorageV1,
 	evaluationStorageS3Client,
@@ -28,7 +27,6 @@ import {
 	verifyEvaluationStorageV1,
 } from "./evaluation-storage-deployment.js";
 
-const docker = promisify(execFile);
 const dockerfile = readFileSync(
 	new URL("../../../apps/platform-api/Dockerfile", import.meta.url),
 	"utf8",
@@ -38,7 +36,9 @@ const image = /^FROM (\S+@sha256:[a-f0-9]{64}) AS skill-object-storage$/m.exec(
 )?.[1];
 if (!image) throw new Error("Missing digest-pinned ACK MinIO source");
 
-it("provisions and verifies only the approved versioned Eval storage and runtime identity", async () => {
+it("provisions and verifies only the approved versioned Eval storage and runtime identity", async (test) => {
+	if (!process.env.PLATFORM_LOCAL_DOCKER_CONTEXT) return test.skip();
+	const docker = await bindEvaluationMinioTestDocker();
 	const name = `agent-infra-eval-storage-${randomUUID()}`;
 	const admin = {
 		accessKeyId: randomBytes(16).toString("hex"),
@@ -55,7 +55,6 @@ it("provisions and verifies only the approved versioned Eval storage and runtime
 		}),
 	);
 	await docker(
-		"docker",
 		[
 			"run",
 			"--detach",
@@ -75,17 +74,14 @@ it("provisions and verifies only the approved versioned Eval storage and runtime
 			"/data",
 		],
 		{
-			env: {
-				...process.env,
-				MINIO_ROOT_USER: admin.accessKeyId,
-				MINIO_ROOT_PASSWORD: admin.secretAccessKey,
-			},
+			MINIO_ROOT_USER: admin.accessKeyId,
+			MINIO_ROOT_PASSWORD: admin.secretAccessKey,
 		},
 	).catch(() => {
 		throw new Error("Cannot start the isolated MinIO fixture");
 	});
 	try {
-		const { stdout } = await docker("docker", ["port", name, "9000/tcp"]);
+		const { stdout } = await docker(["port", name, "9000/tcp"]);
 		const endpoint = `http://127.0.0.1:${stdout.trim().split(":").at(-1)}`;
 		for (let attempt = 0; attempt < 80; attempt++) {
 			if (
@@ -203,9 +199,15 @@ it("provisions and verifies only the approved versioned Eval storage and runtime
 				first,
 			]);
 			await runtime.send(
-				new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: first }),
+				new DeleteObjectCommand({
+					Bucket: bucket,
+					Key: key,
+					VersionId: first,
+				}),
 			);
-			await expect(get(first)).rejects.toMatchObject({ name: "NoSuchVersion" });
+			await expect(get(first)).rejects.toMatchObject({
+				name: "NoSuchVersion",
+			});
 			expect(await (await get(latest)).Body?.transformToString()).toBe(
 				"latest",
 			);
@@ -265,6 +267,55 @@ it("provisions and verifies only the approved versioned Eval storage and runtime
 			await expect(
 				provisionEvaluationMinioV1(endpoint, admin, wrong),
 			).rejects.toThrow(/^EVALUATION_STORAGE_BINDING_CONFLICT$/);
+			const excludedPrefix = new PutBucketVersioningCommand({
+				Bucket: bucket,
+				VersioningConfiguration: { Status: "Enabled" },
+			});
+			excludedPrefix.middlewareStack.add(
+				(next) => (args) => {
+					const request = args.request as { body: string };
+					request.body =
+						'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
+						"<Status>Enabled</Status><ExcludedPrefixes><Prefix>eval/</Prefix></ExcludedPrefixes>" +
+						"</VersioningConfiguration>";
+					return next(args);
+				},
+				{
+					name: "setFixtureMinioExcludedPrefix",
+					step: "serialize",
+					priority: "low",
+				},
+			);
+			await root.send(excludedPrefix);
+			expect(
+				(await root.send(new GetBucketVersioningCommand({ Bucket: bucket })))
+					.Status,
+			).toBe("Enabled");
+			const readiness = await Promise.allSettled([
+				verifyEvaluationStorageV1(runtime, binding, 5000),
+				createVerifiedEvaluationObjectStorageV1(endpoint, binding, {
+					maxObjectBytes: 1024,
+					timeoutMs: 5000,
+				}).then((storage) => storage.close()),
+				provisionEvaluationMinioV1(endpoint, admin, binding),
+			]);
+			expect(
+				readiness.map((result) =>
+					result.status === "rejected" ? result.reason.message : result.status,
+				),
+			).toEqual([
+				"EVALUATION_STORAGE_NOT_READY",
+				"EVALUATION_STORAGE_NOT_READY",
+				"EVALUATION_STORAGE_VERSIONING_UNAVAILABLE",
+			]);
+			const probe = await runtime.send(
+				new PutObjectCommand({
+					Bucket: bucket,
+					Key: `eval/${randomUUID()}`,
+					Body: "fixture",
+				}),
+			);
+			expect(probe.VersionId).toBeUndefined();
 			await root.send(
 				new PutBucketVersioningCommand({
 					Bucket: bucket,
@@ -283,6 +334,6 @@ it("provisions and verifies only the approved versioned Eval storage and runtime
 			root.destroy();
 		}
 	} finally {
-		await docker("docker", ["rm", "--force", "--volumes", name]);
+		await docker(["rm", "--force", "--volumes", name]);
 	}
 }, 60000);

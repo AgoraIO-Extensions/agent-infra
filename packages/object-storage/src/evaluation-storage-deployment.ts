@@ -1,10 +1,7 @@
 import { readFile } from "node:fs/promises";
-import {
-	GetBucketVersioningCommand,
-	ListObjectVersionsCommand,
-	S3Client,
-} from "@aws-sdk/client-s3";
+import { ListObjectVersionsCommand, S3Client } from "@aws-sdk/client-s3";
 import { createEvaluationObjectStorageV1 } from "./evaluation-storage.js";
+import { readEvaluationStorageVersioning } from "./evaluation-storage-versioning.js";
 
 export const evaluationStorageEndpoint = "http://agent-infra-minio:9000";
 
@@ -79,11 +76,12 @@ export async function verifyEvaluationStorageV1(
 ) {
 	const abortSignal = AbortSignal.timeout(timeoutMs);
 	try {
-		const versioning = await client.send(
-			new GetBucketVersioningCommand({ Bucket: binding.bucket }),
-			{ abortSignal },
+		const versioning = await readEvaluationStorageVersioning(
+			client,
+			binding.bucket,
+			abortSignal,
 		);
-		if (versioning.Status !== "Enabled") throw new Error();
+		if (versioning !== "Enabled") throw new Error();
 		await client.send(
 			new ListObjectVersionsCommand({
 				Bucket: binding.bucket,

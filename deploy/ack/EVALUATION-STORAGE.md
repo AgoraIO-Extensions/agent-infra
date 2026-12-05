@@ -65,3 +65,12 @@ Hook 对既有 bucket 核对部署及身份绑定，对 IAM 用户核对启用�
 核查当次发布结果。重入时保留已验证资源。停用或回滚 Chart 时撤下 Eval 初始化和
 运行输入，保留对象和已登记的身份供正式数据处置。凭据替换走独立发布变更。
 发布证据包括该次 Helm release 的 Job 成功和两个消费者 rollout。
+
+Hook 和消费者从同一 S3 版本配置接口读取完整 XML。Eval 专用 bucket 使用无排除
+规则的版本化配置。读到前缀或文件夹排除、无法识别的配置或未启用的版本化时，
+保持未就绪，并保留现有配置供核对。
+
+本地真实 MinIO 测试由仓库 meta 测试入口运行。显式设置
+`PLATFORM_LOCAL_DOCKER_CONTEXT` 为已声明的本机 Docker context，再执行
+`node --test tests/eval-minio-integration.test.mjs`。测试使用该 context 解析出的 Unix
+端点，拒绝隐式 Docker host、context 或 TLS 覆盖。仓库 CI 通过同一入口执行。
