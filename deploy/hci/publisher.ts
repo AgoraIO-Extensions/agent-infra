@@ -223,11 +223,11 @@ function dryrunDigest(value: unknown) {
 	return digest({ state, workflow });
 }
 
-async function assertUnoccupied(
+export async function verifySupplierVacancy(
 	runtime: PublisherRuntime,
 	candidate: Candidate,
-	ownId: string,
-	site: Site,
+	ownId: string | null,
+	site: Pick<Site, "namespaceUid" | "revision" | "reservation">,
 ) {
 	const { portal } = runtime;
 	let seen = 0;
@@ -299,7 +299,10 @@ async function assertUnoccupied(
 	}
 }
 
-async function readPortal(portal: PortalClient, approved: Candidate) {
+export async function verifyPortalRegistration(
+	portal: PortalClient,
+	approved: Candidate,
+) {
 	const [identity, rawClusters, rawRelease, values] = await Promise.all([
 		portal.identity(),
 		portal.clusters(),
@@ -418,9 +421,9 @@ export async function publish(
 				sha256.test(site.materials),
 			"SITE_EVIDENCE_MISSING",
 		);
-		await readPortal(portal, candidate);
+		await verifyPortalRegistration(portal, candidate);
 		const taskId = randomUUID();
-		await assertUnoccupied(supplier, candidate, taskId, site);
+		await verifySupplierVacancy(supplier, candidate, taskId, site);
 		await persist({
 			phase: "reserved",
 			taskId,
@@ -451,8 +454,8 @@ export async function publish(
 	async function checkSite() {
 		const site = await supplier.readSite(candidate);
 		rejectUnless(digest(site) === plan.siteDigest, "SITE_DRIFT");
-		const lockedArtifacts = await readPortal(portal, candidate);
-		await assertUnoccupied(supplier, candidate, plan.taskId, site);
+		const lockedArtifacts = await verifyPortalRegistration(portal, candidate);
+		await verifySupplierVacancy(supplier, candidate, plan.taskId, site);
 		return lockedArtifacts;
 	}
 	function receipt(
