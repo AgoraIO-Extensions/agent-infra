@@ -30,7 +30,11 @@ import {
 	projectProductionMeasurement,
 	protectedRuntimeAuthorization,
 } from "../deploy/ack/production-template-measurement.ts";
-import { observeOriginalMeasurement } from "../deploy/ack/production-template-readback.ts";
+import {
+	hasOriginalRecoverableEvidence,
+	observeOriginalMeasurement,
+	reconcileOriginalMeasurement,
+} from "../deploy/ack/production-template-readback.ts";
 import {
 	measurementTupleForPreflightJob,
 	validateTemplatePreflightJob,
@@ -625,6 +629,108 @@ test("a legacy attempt with a known origin keeps its pointer for read-only recon
 		original: origin,
 	});
 });
+
+for (const outcome of ["failed", "cancelled"])
+	test(`original probe acceptance and ${outcome} survive a lost CAS response`, async () => {
+		const fixture = secret();
+		const first = createPreflightAttemptStore(fixture.request);
+		await first.recordLegacyResolution(tuple, {
+			...cutover,
+			outcome: "no-prior-attempt",
+		});
+		const { attempt } = await first.prepare(tuple, origin);
+		const actual = {
+			podName: "ack-preflight-codex-original",
+			podUid: "pod-uid",
+			validationSessionId: "session",
+			operationId: "original-probe",
+			requestDigest: "4".repeat(64),
+			recovery: {
+				runtimeOperationDigest: "a".repeat(43),
+				authorizationSha256: "5".repeat(64),
+				principalId: "principal",
+				agentId: "agent",
+				turnId: "turn",
+				authorizationRecordId: "authority",
+				generation: 1,
+			},
+		};
+		await first.registerReceiverProbe(tuple, attempt.reservationRef, actual);
+		const workflow = createPreflightAttemptStore(fixture.request);
+		const before = (await workflow.read(tuple)).attempt;
+		const read = (status) => (original, retire) => {
+			assert.equal(retire, false);
+			assert.deepEqual(original.receiverProbe.actual, actual);
+			return { observed: { hostSessionRef: "verified-original-host", status } };
+		};
+		assert.equal(hasOriginalRecoverableEvidence(before, read("running")), true);
+		assert.deepEqual((await workflow.read(tuple)).attempt, before);
+		assert.equal(
+			await reconcileOriginalMeasurement(
+				"unused",
+				tuple,
+				before,
+				workflow,
+				read("running"),
+			),
+			"unknown",
+		);
+		const accepted = (await workflow.read(tuple)).attempt;
+		assert.equal(
+			accepted.receiverProbe.accepted.hostSessionRef,
+			"verified-original-host",
+		);
+		fixture.loseNextPatchResponse();
+		assert.equal(
+			await reconcileOriginalMeasurement(
+				"unused",
+				tuple,
+				accepted,
+				workflow,
+				read(outcome),
+			),
+			"failed",
+		);
+		const settled = (await workflow.read(tuple)).attempt;
+		assert.equal(settled.receiverProbe.terminal.outcome, outcome);
+		assert.deepEqual(
+			settled.receiverProbe.accepted,
+			accepted.receiverProbe.accepted,
+		);
+		assert.equal(settled.receiverProbe.denialSha256, undefined);
+		assert.equal(settled.submission, undefined);
+		assert.equal(
+			await reconcileOriginalMeasurement(
+				"unused",
+				tuple,
+				settled,
+				workflow,
+				() => assert.fail("known terminal needs no new authorization"),
+			),
+			"failed",
+		);
+		assert.equal(
+			(
+				await workflow.prepare(tuple, {
+					...origin,
+					run: "124",
+					validationId: "new-run",
+				})
+			).status,
+			"existing",
+		);
+		assert.equal(
+			(
+				await first.registerSubmission(
+					tuple,
+					attempt.reservationRef,
+					{ ...actual, operationId: "new-send" },
+					actual.operationId,
+				)
+			).status,
+			"existing",
+		);
+	});
 
 test("cutover requires native history and waits for the original sender Pod to retire", async () => {
 	const { request } = secret();
@@ -1422,12 +1528,40 @@ for (const dropProbeResponse of [false, true])
 		assert.match(coldPlan.stdout, /^[a-f0-9]{64}\n$/u);
 	});
 
-test("a lost response after success is reconciled across protected Plan and Apply processes", {
+const kindRecoveryOptions = {
 	skip:
 		!(kubeconfig && recoveryImage) &&
 		"requires the isolated kind cluster and a pinned Node 24 fixture image",
 	timeout: 120_000,
-}, async (t) => {
+};
+test(
+	"protected Plan and Apply recover A before enabling unverified B",
+	kindRecoveryOptions,
+	(t) => exerciseKindRecovery(t, "completed", false),
+);
+test(
+	"a true old C blocks B but a recovery-only Plan still settles A",
+	kindRecoveryOptions,
+	(t) => exerciseKindRecovery(t, "completed", true),
+);
+test(
+	"protected Apply saves an accepted probe failure after a lost CAS response",
+	kindRecoveryOptions,
+	(t) => exerciseKindRecovery(t, "failed", false),
+);
+test(
+	"protected Apply saves an accepted probe cancellation after a lost CAS response",
+	kindRecoveryOptions,
+	(t) => exerciseKindRecovery(t, "cancelled", false),
+);
+
+async function exerciseKindRecovery(t, status, withOldReceiver) {
+	const probeOnly = status !== "completed";
+	const proofDirectory = realpathSync(
+		mkdtempSync(join(tmpdir(), "mixed-preflight-plan-")),
+	);
+	t.after(() => rmSync(proofDirectory, { recursive: true, force: true }));
+	const proofFile = join(proofDirectory, "proof");
 	assert.match(recoveryImage, /@sha256:[a-f0-9]{64}$/u);
 	const kubeArgs = [
 		"--kubeconfig",
@@ -1547,7 +1681,10 @@ test("a lost response after success is reconciled across protected Plan and Appl
 	kube(["wait", "--for=condition=Ready", `pod/${name}`, "--timeout=30s"]);
 	const pod = JSON.parse(kube(["get", "pod", name, "-o", "json"]));
 	const target = { ...tuple, imageDigest: recoveryImage.split("@").at(-1) };
-	const operationId = "original-model-execution";
+	const fresh = !probeOnly && { ...target, configurationHash: "f".repeat(64) };
+	const operationId = probeOnly
+		? "original-foreign-probe"
+		: "original-model-execution";
 	const hostSessionRef = "original-host-session";
 	const tool = {
 		sourceSha: "1".repeat(40),
@@ -1664,8 +1801,11 @@ test("a lost response after success is reconciled across protected Plan and Appl
 			for await (const part of req) body += part;
 			assert.deepEqual(JSON.parse(body), { operationId, sessionId });
 			const { attempt } = await durable.read(target);
-			assert.equal(attempt.submission.actual.operationId, operationId);
-			assert.equal(attempt.submission.accepted, undefined);
+			const originalOperation = probeOnly
+				? attempt.receiverProbe
+				: attempt.submission;
+			assert.equal(originalOperation.actual.operationId, operationId);
+			assert.equal(originalOperation.accepted, undefined);
 			const ref = randomUUID();
 			const binding = {
 				ref,
@@ -1721,7 +1861,7 @@ test("a lost response after success is reconciled across protected Plan and Appl
 					{
 						executionId: operationId,
 						turnId: submission.turnId,
-						status: "completed",
+						status,
 						configVersion: submission.success.runtimeConfigVersion,
 						events: [
 							{
@@ -1783,7 +1923,7 @@ test("a lost response after success is reconciled across protected Plan and Appl
 		"./support/protected-preflight-recovery.mjs",
 		import.meta.url,
 	);
-	const child = (phase) =>
+	const child = (phase, reconcileOnly = false) =>
 		promisify(execFile)(process.execPath, [entry.pathname, phase], {
 			timeout: 75_000,
 			env: {
@@ -1797,6 +1937,11 @@ test("a lost response after success is reconciled across protected Plan and Appl
 					operationId,
 					sessionId,
 					submission,
+					fresh,
+					proofFile,
+					reconcileOnly,
+					probeOnly,
+					dropPatch: phase === "apply" && probeOnly,
 					endpoint: `http://127.0.0.1:${runtime.address().port}/internal/runtime/v4/turns`,
 				}),
 			},
@@ -1804,11 +1949,26 @@ test("a lost response after success is reconciled across protected Plan and Appl
 	await assert.rejects(child("submit"), /fetch failed/u);
 	if (failure) throw failure;
 	assert.equal(requests, 1);
+	const { attempt: pending } = await durable.read(target);
 	assert.equal(
-		(await durable.read(target)).attempt.submission.accepted,
+		(probeOnly ? pending.receiverProbe : pending.submission).accepted,
 		undefined,
 	);
 	const beforePlan = version();
+	if (probeOnly) {
+		assert.equal((await child("plan")).stdout, "ready");
+		assert.equal(version(), beforePlan);
+		assert.equal((await child("apply")).stdout, "original-failed");
+		const after = (await durable.read(target)).attempt;
+		assert.equal(after.receiverProbe.accepted.hostSessionRef, hostSessionRef);
+		assert.equal(after.receiverProbe.terminal.outcome, status);
+		assert.equal(after.submission, undefined);
+		const afterApply = version();
+		assert.equal((await child("plan")).stdout, "original-failed");
+		assert.equal(version(), afterApply);
+		assert.equal(requests, 1);
+		return;
+	}
 	const editNetwork = (egress) =>
 		kube([
 			"patch",
@@ -1822,9 +1982,44 @@ test("a lost response after success is reconciled across protected Plan and Appl
 	await assert.rejects(child("plan"), /PREFLIGHT_TERMINAL_CAPACITY_DRIFT/u);
 	assert.equal(version(), beforePlan);
 	editNetwork([]);
-	assert.equal((await child("plan")).stdout, "true");
+	assert.equal((await child("plan")).stdout, "ready");
 	assert.equal(version(), beforePlan);
-	assert.equal((await child("apply")).stdout, "ready");
+	assert.equal((await durable.read(fresh)).status, "legacy-unverified");
+	let old;
+	if (withOldReceiver) {
+		old = create({
+			apiVersion: "v1",
+			kind: "Pod",
+			metadata: { name: "ack-preflight-pi-original", labels },
+			spec: {
+				terminationGracePeriodSeconds: 1,
+				containers: [
+					{
+						name: "runtime",
+						image: recoveryImage,
+						imagePullPolicy: "Never",
+						command: ["sleep", "600"],
+					},
+				],
+			},
+		});
+		assert.equal((await child("plan")).stdout, "reconcile-only");
+		assert.equal(version(), beforePlan);
+	}
+	assert.equal(
+		(await child("apply", withOldReceiver)).stdout,
+		withOldReceiver ? "legacy-unconfirmed" : "ready",
+	);
+	assert.equal(
+		(await durable.read(fresh)).status,
+		withOldReceiver ? "legacy-unverified" : "available",
+	);
+	if (old)
+		assert.equal(
+			JSON.parse(kube(["get", "pod", old.metadata.name, "-o", "json"])).metadata
+				.uid,
+			old.metadata.uid,
+		);
 	assert.equal(requests, 1);
 	const saved = (await durable.read(target)).attempt.submission;
 	assert.equal(saved.accepted.hostSessionRef, hostSessionRef);
@@ -1837,7 +2032,7 @@ test("a lost response after success is reconciled across protected Plan and Appl
 		decode(saved.cleanup).resources.every((item) => item.state === "absent"),
 	);
 	assert.equal(kube(["get", "pod", name, "--ignore-not-found"]).trim(), "");
-});
+}
 
 test("independent workflows contend on one persisted Kubernetes Secret", {
 	skip: !kubeconfig && "requires the isolated agent-infra-5192 kind cluster",

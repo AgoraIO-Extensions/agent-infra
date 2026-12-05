@@ -2332,6 +2332,44 @@ test("Plan fixes the protected tool separately from a published App without an I
 	assert.ok(h.calls().includes("deploy.sh prod preflight"));
 });
 
+test("a native recovery-only Plan cannot deploy if preflight cache becomes ready", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	const path = join(h.env().RUNNER_TEMP, "deploy-receipt.json");
+	const planned = h.receipt();
+	writeFileSync(
+		path,
+		JSON.stringify({
+			...planned,
+			preflight: "required",
+			preflightReconcileOnly: true,
+			preflightTool: {
+				sourceSha: executorSha,
+				treeSha: executorTree,
+				protocolVersion: 1,
+			},
+			preflightMeasurementKeys: [measurementTupleKey(fixtureMeasurementTuple)],
+		}),
+	);
+	const artifact = h.uploadAdministratorPlan();
+	assert.equal(h.run("apply", { ...deployApply, ...artifact }), 1);
+	assert.equal(h.receipt().preflightReconcileOnly, true);
+	assert.ok(
+		!h
+			.calls()
+			.some((call) => / prod (?:deploy|preflight(?:-retained)?)$/u.test(call)),
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-(?:preflight-results|secret-baseline)/u,
+	);
+});
+
 test("Apply rejects a different executor tree in the verified native Plan before preflight", (t) => {
 	const h = harness({ acceptance: true, preflightReady: false });
 	t.after(h.cleanup);

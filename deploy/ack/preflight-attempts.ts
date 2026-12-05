@@ -83,7 +83,7 @@ type Submission = {
 	evidence?: MeasurementEvidence; cleanup?: string; failure?: string; terminal?: FailedSubmission | CompletedSubmission;
 };
 type PreSubmitFailure = { authorityRef: string; evidenceSha256: string };
-type ReceiverProbe = { actual: SubmissionIdentity; denialSha256?: string };
+type ReceiverProbe = { actual: SubmissionIdentity; denialSha256?: string; accepted?: Acceptance; terminal?: FailedSubmission };
 export type PreflightAttempt = { reservationRef: string; origin: Origin; receiverProbe?: ReceiverProbe; submission?: Submission; preSubmitFailure?: PreSubmitFailure };
 type Attempt = PreflightAttempt;
 export type LegacyMeasurementEvidence = {
@@ -281,10 +281,13 @@ function validateAttempt(attempt: Attempt) {
 	validateOrigin(attempt.origin);
 	if (receiverProbe) {
 		validateSubmission(receiverProbe.actual);
-		assert(receiverProbe.actual.podName && receiverProbe.actual.recovery &&
-			Object.keys(receiverProbe).length === 1 + Number(receiverProbe.denialSha256 !== undefined) &&
-			(receiverProbe.denialSha256 === undefined || sha256.test(receiverProbe.denialSha256)) &&
-			(!(submission || preSubmitFailure) || receiverProbe.denialSha256), "PREFLIGHT_ATTEMPT_STORE_INVALID");
+		const { accepted, terminal, denialSha256 } = receiverProbe;
+		assert(receiverProbe.actual.podName && receiverProbe.actual.recovery && (!terminal || accepted) && !(denialSha256 && accepted) &&
+			Object.keys(receiverProbe).length === 1 + Number(denialSha256 !== undefined) + Number(!!accepted) + Number(!!terminal) &&
+			(denialSha256 === undefined || sha256.test(denialSha256)) &&
+			(!(submission || preSubmitFailure) || denialSha256), "PREFLIGHT_ATTEMPT_STORE_INVALID");
+		if (accepted) validateAcceptance(accepted);
+		if (terminal) validateTerminalFailure(terminal);
 	}
 	if (preSubmitFailure) validatePreSubmitFailure(preSubmitFailure);
 	if (submission) {
@@ -537,9 +540,25 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 			await mutate(measurementTupleKey(tuple), record => {
 				const probe = record?.attempt?.receiverProbe;
 				assert(record?.attempt?.reservationRef === reservationRef && probe?.actual.operationId === operationId &&
-					!record.attempt.submission && !record.attempt.preSubmitFailure && (!probe.denialSha256 || probe.denialSha256 === denialSha256),
+					!record.attempt.submission && !record.attempt.preSubmitFailure && !probe.accepted &&
+					(!probe.denialSha256 || probe.denialSha256 === denialSha256),
 					"PREFLIGHT_ATTEMPT_PROBE_UNCONFIRMED");
 				return { result: undefined, next: { ...record, attempt: { ...record.attempt, receiverProbe: { ...probe, denialSha256 } } } };
+			});
+		},
+		async recordOriginalProbeObservation(tuple: MeasurementTuple, reservationRef: string, actual: SubmissionIdentity,
+			accepted: Acceptance, terminal?: FailedSubmission) {
+			validateAcceptance(accepted);
+			if (terminal) validateTerminalFailure(terminal);
+			await mutate(measurementTupleKey(tuple), record => {
+				const probe = record?.attempt?.receiverProbe;
+				assert(record?.attempt?.reservationRef === reservationRef && probe && isDeepStrictEqual(probe.actual, actual) &&
+					!record.attempt.submission && !record.attempt.preSubmitFailure && !probe.denialSha256 &&
+					(!probe.accepted || isDeepStrictEqual(probe.accepted, accepted)) &&
+					(!probe.terminal || !terminal || isDeepStrictEqual(probe.terminal, terminal)), "PREFLIGHT_ATTEMPT_EVIDENCE_MOVED");
+				const updated = { ...probe, accepted, ...(terminal && { terminal }) };
+				if (isDeepStrictEqual(probe, updated)) return { result: undefined };
+				return { result: undefined, next: { ...record, attempt: { ...record.attempt, receiverProbe: updated } } };
 			});
 		},
 		async registerSubmission(tuple: MeasurementTuple, reservationRef: string, actual: SubmissionIdentity, probeOperationId?: string): Promise<SendTransition> {
@@ -551,6 +570,7 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 				assert(record?.attempt?.reservationRef === reservationRef, "PREFLIGHT_ATTEMPT_ORIGIN_MOVED");
 				if (record.attempt.submission || record.attempt.preSubmitFailure || hasUnknownRange(records, tuple)) return { result: { status: "existing" } };
 				const probe = record.attempt.receiverProbe;
+			if (probe?.accepted) return { result: { status: "existing" } };
 				assert(probe ? probe.denialSha256 && probe.actual.operationId === probeOperationId &&
 					probe.actual.podUid === actual.podUid && probe.actual.podName === actual.podName &&
 					probe.actual.validationSessionId === actual.validationSessionId &&

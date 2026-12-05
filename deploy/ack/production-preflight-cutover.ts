@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { readLegacyOperationBindings, verifyArchivedLegacyMeasurements, type ArchivedLegacyObservation,
 	type LegacyLogReader, type LegacyOperationBinding } from "./production-preflight-legacy-evidence.ts";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
-import { measurementTupleKey, type createPreflightAttemptStore, type MeasurementTuple, type LegacyMeasurementEvidence } from "./preflight-attempts.ts";
+import { measurementTupleKey, type createPreflightAttemptStore, type MeasurementTuple, type LegacyMeasurementEvidence, type PreflightAttempt } from "./preflight-attempts.ts";
+import { verifyProtocolReceiver } from "./production-template-readback.ts";
 
 type LegacyRange = Parameters<ReturnType<typeof createPreflightAttemptStore>["recordLegacyUnknownRange"]>[0];
 type Cutover = {
@@ -23,7 +24,8 @@ type Cutover = {
 type ReceiverIdentity = { kind: "Pod" | "Job"; name: string; uid: string };
 type ReceiverReader = (kind: ReceiverIdentity["kind"], name: string) => string;
 
-function confirmLegacySendersRetired(raw: string, known: ReceiverIdentity[], read: ReceiverReader) {
+function confirmLegacySendersRetired(raw: string, known: ReceiverIdentity[], read: ReceiverReader,
+	verifyCurrent: (item: ReceiverIdentity, observed: string) => boolean) {
 	const unavailable = "PREFLIGHT_CUTOVER_SENDER_INVENTORY_UNAVAILABLE";
 	const listing = JSON.parse(raw);
 	assert(listing?.kind === "List" && !listing.metadata?.continue && Array.isArray(listing.items) &&
@@ -36,20 +38,23 @@ function confirmLegacySendersRetired(raw: string, known: ReceiverIdentity[], rea
 		if (!/^(?:ack|sandbox)-preflight-/u.test(workload.metadata.name) && !pod?.metadata?.labels?.["agent-infra.validation-owner"]) continue;
 		candidates.push({ kind: workload.kind, name: workload.metadata.name, uid: workload.metadata.uid });
 	}
-	const retired = new Map<string, ReceiverIdentity>();
+	const seen = new Map<string, ReceiverIdentity>();
+	const pinned = new Set(known.map(item => JSON.stringify([item.kind, item.name])));
 	for (const item of candidates) {
 		assert((item.kind === "Pod" || item.kind === "Job") && /^[a-z0-9][-a-z0-9.]{0,252}$/u.test(item.name) &&
 			/^[A-Za-z0-9][-A-Za-z0-9._:]{0,127}$/u.test(item.uid) && Object.keys(item).length === 3, unavailable);
 		const key = JSON.stringify([item.kind, item.name]);
-		const previous = retired.get(key);
+		const previous = seen.get(key);
 		assert(!previous || previous.uid === item.uid, unavailable);
 		if (previous) continue;
-		// Even an old receiver serving another tuple can still accept its original grant.
-		// Only a successful named NotFound observation retires this receiver.
-		assert(!read(item.kind, item.name).trim(), "PREFLIGHT_CUTOVER_LEGACY_SENDER_LIVE");
-		retired.set(key, item);
+		const current = read(item.kind, item.name).trim();
+		// A pinned old receiver must cease to exist. Discovery can also find independently bound protocol receivers.
+		assert(!current || (!pinned.has(key) && verifyCurrent(item, current)), "PREFLIGHT_CUTOVER_LEGACY_SENDER_LIVE");
+		seen.set(key, item);
 	}
-	return [...retired.values()].sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+	// Discovery is rechecked at Apply. An original recovered and removed between phases does not alter the old facts.
+	return [...seen.entries()].filter(([key]) => pinned.has(key)).map(([, item]) => item)
+		.sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
 }
 
 type HistoryWindow = { sourcePublishedAt: string; currentRun: number };
@@ -87,7 +92,8 @@ function verifyHistoryCoverage(reader: ReturnType<typeof previewArtifactReader>,
 export async function recordProtectedLegacyCutover(input: unknown, executorSha: string, tuples: MeasurementTuple[],
 	reader: ReturnType<typeof previewArtifactReader>, store: ReturnType<typeof createPreflightAttemptStore>,
 	listResources: () => string, verifyLegacyEntry: (legacySource: string) => boolean, historyWindow: HistoryWindow,
-	check: { phase: "plan" | "apply"; originalPlanProof?: string; readLegacyLog?: LegacyLogReader; readReceiver: ReceiverReader; appDirectory?: string }) {
+	check: { phase: "plan" | "apply"; originalPlanProof?: string; readLegacyLog?: LegacyLogReader; readReceiver: ReceiverReader; appDirectory?: string;
+		currentReceivers?: { tuples: MeasurementTuple[]; authorizationRevision: string; readSecretUid: (name: string) => string } }) {
 	const cutover = input as Cutover;
 	assert(cutover?.schemaVersion === 1 && cutover.kind === "agent-infra-production-preflight-cutover" &&
 		cutover.executorSha === executorSha && /^[a-zA-Z0-9][-a-zA-Z0-9._:]{0,127}$/u.test(cutover.boundaryRef) &&
@@ -166,7 +172,23 @@ export async function recordProtectedLegacyCutover(input: unknown, executorSha: 
 				{ measurementKeys: keys }),
 		});
 	}
-	const receivers = confirmLegacySendersRetired(listResources(), cutover.legacyReceivers ?? [], check.readReceiver);
+	const current = check.currentReceivers;
+	const bindingsByPod = new Map<string, { tuple: MeasurementTuple; attempt: PreflightAttempt }>();
+	for (const tuple of current?.tuples ?? []) {
+		const original = await store.read(tuple);
+		if (original.status !== "existing" || original.attempt.origin.authorizationRevision !== current?.authorizationRevision) continue;
+		const probe = original.attempt.receiverProbe?.actual;
+		if (!probe) continue;
+		const key = JSON.stringify([probe.podName, probe.podUid]);
+		assert(!bindingsByPod.has(key), "PREFLIGHT_CUTOVER_SENDER_INVENTORY_UNAVAILABLE");
+		bindingsByPod.set(key, { tuple, attempt: original.attempt });
+	}
+	const receivers = confirmLegacySendersRetired(listResources(), cutover.legacyReceivers ?? [], check.readReceiver, (item, observed) => {
+		const binding = bindingsByPod.get(JSON.stringify([item.name, item.uid]));
+		if (!current || item.kind !== "Pod" || !binding) return false;
+		verifyProtocolReceiver(reader, binding.tuple, binding.attempt, observed, () => current.readSecretUid(item.name));
+		return true;
+	});
 	const boundary = { boundaryRef: cutover.boundaryRef, evidenceSha256: cutover.evidenceSha256 };
 	const derivedRanges = new Map<string, { scope: LegacyRange; originals: LegacyMeasurementEvidence[] }>();
 	const addRange = (scope: LegacyRange, evidence: LegacyMeasurementEvidence) => {

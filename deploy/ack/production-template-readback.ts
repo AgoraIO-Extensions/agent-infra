@@ -53,6 +53,11 @@ type Run = (args: string[], input?: string) => string;
 function checkPod(kubectl: Run, tuple: MeasurementTuple, actual: SubmissionIdentity) {
 	const { podName } = actual;
 	const pod = JSON.parse(kubectl(["get", "pod", podName!, "-o", "json"]));
+	return checkOriginalPod(pod, tuple, actual, () => kubectl(["get", "secret", podName!, "-o", "jsonpath={.metadata.uid}"]).trim());
+}
+
+function checkOriginalPod(pod: ReturnType<typeof JSON.parse>, tuple: MeasurementTuple, actual: SubmissionIdentity, readSecretUid: () => string) {
+	const { podName } = actual;
 	const runtime = pod.spec?.containers?.find((item: { name: string }) => item.name === "runtime");
 	const running = pod.status?.containerStatuses?.find((item: { name: string }) => item.name === "runtime");
 	const labels = pod.metadata?.labels;
@@ -76,7 +81,7 @@ function checkPod(kubectl: Run, tuple: MeasurementTuple, actual: SubmissionIdent
 	};
 	const token = env("AGENT_INFRA_RUNTIME_SERVICE_TOKEN").valueFrom?.secretKeyRef;
 	assert(token?.name === podName && token.key === "service-token", unknown);
-	const secretUid = kubectl(["get", "secret", podName!, "-o", "jsonpath={.metadata.uid}"]).trim();
+	const secretUid = readSecretUid();
 	const directory = value("AGENT_INFRA_RUNTIME_DATA_DIR");
 	const configuration = value("AGENT_INFRA_RUNTIME_MODEL_CONFIG");
 	assert(protectedRuntimeAuthorization({
@@ -88,12 +93,22 @@ function checkPod(kubectl: Run, tuple: MeasurementTuple, actual: SubmissionIdent
 	return { directory, runtimeConfigVersion, pod };
 }
 
+/** A discovery label only finds candidates. The stored protocol probe and live inputs identify the owner. */
+export function verifyProtocolReceiver(reader: ReturnType<typeof previewArtifactReader>, tuple: MeasurementTuple,
+	attempt: PreflightAttempt, rawPod: string, readSecretUid: () => string) {
+	const probe = attempt.receiverProbe;
+	assert(probe?.actual.recovery && attempt.origin.tool, unknown);
+	requireOriginalPlan(reader, tuple, attempt);
+	checkOriginalPod(JSON.parse(rawPod), tuple, probe.actual, readSecretUid);
+}
+
 export function observeOriginalMeasurement(
 	reader: ReturnType<typeof previewArtifactReader>, kubectl: Run, tuple: MeasurementTuple, attempt: PreflightAttempt,
 ): OriginalObservation {
 	const submission = attempt.submission;
 	const pendingProbe = attempt.receiverProbe && !attempt.receiverProbe.denialSha256 ? attempt.receiverProbe : undefined;
 	const actual = submission?.actual ?? pendingProbe?.actual;
+	const accepted = submission?.accepted ?? pendingProbe?.accepted;
 	assert(actual?.recovery && actual.podName, unknown);
 	requireOriginalPlan(reader, tuple, attempt);
 	const { podName, operationId, validationSessionId, recovery } = actual;
@@ -105,7 +120,7 @@ export function observeOriginalMeasurement(
 	assert(sdkJournal === undefined || /^[a-z][a-z0-9-]{0,63}$/u.test(sdkJournal), unknown);
 	const observed = JSON.parse(kubectl(["exec", "-i", podName!, "-c", "runtime", "--", "node", "--input-type=module-typescript", "-", JSON.stringify({
 		directory, runtimeConfigVersion, sdkJournal, operationId, sessionId: validationSessionId,
-		hostSessionRef: submission?.accepted?.hostSessionRef ?? null,
+		hostSessionRef: accepted?.hostSessionRef ?? null,
 		principalId: recovery.principalId, agentId: recovery.agentId, turnId: recovery.turnId, generation: recovery.generation,
 		operationDigest: recovery!.runtimeOperationDigest, authorizationRecordId: recovery!.authorizationRecordId,
 		...(recovery?.success && { success: {
@@ -115,7 +130,7 @@ export function observeOriginalMeasurement(
 	})], readFileSync(readHostOperation, "utf8")));
 	const current = checkPod(kubectl, tuple, actual);
 	assert(current.directory === directory && identifier.test(observed?.hostSessionRef) &&
-		(!submission?.accepted || observed.hostSessionRef === submission.accepted.hostSessionRef) &&
+		(!accepted || observed.hostSessionRef === accepted.hostSessionRef) &&
 		["running", "completed", "failed", "cancelled"].includes(observed.status) &&
 		Object.keys(observed).length === 2 + Number(observed.success !== undefined), unknown);
 	if (observed.success !== undefined) {
@@ -245,10 +260,56 @@ export function observeOriginalCleanup(
 type Readback = { observed?: OriginalObservation; cleanup?: string; cleanupPending?: true };
 
 /** An eligible later Plan can observe the original without writing or retiring it. */
-export function hasOriginalTerminalEvidence(attempt: PreflightAttempt, read: (attempt: PreflightAttempt, retire: boolean) => Readback) {
+export function hasOriginalRecoverableEvidence(attempt: PreflightAttempt, read: (attempt: PreflightAttempt, retire: boolean) => Readback) {
+	if (attempt.receiverProbe?.terminal) return false;
 	const evidence = read(attempt, false);
+	if (!attempt.submission && attempt.receiverProbe && !attempt.receiverProbe.denialSha256) return !!evidence.observed;
 	return Boolean(attempt.submission && (evidence.cleanup || evidence.cleanupPending || evidence.observed?.success ||
 		evidence.observed?.status === "failed" || evidence.observed?.status === "cancelled"));
+}
+
+type BatchResult = "ready" | "original-failed" | "original-unknown" | "legacy-unconfirmed" | "reconcile-only";
+
+/** Resolve original operations before the legacy gate decides eligibility for new ones. */
+export async function reconcileProductionPreflightBatch(input: {
+	phase: "plan" | "apply"; reconcileOnly?: boolean; appDirectory: string; tuples: MeasurementTuple[];
+	store: ReturnType<typeof createPreflightAttemptStore>;
+	read: (tuple: MeasurementTuple, attempt: PreflightAttempt, retire: boolean) => Readback;
+	checkCutover: (unverified: MeasurementTuple[]) => Promise<boolean>;
+}): Promise<BatchResult> {
+	const { phase, tuples, store } = input;
+	const unverified: MeasurementTuple[] = [];
+	let unresolved: BatchResult | undefined;
+	let canRecover = false;
+	for (const tuple of tuples) {
+		const result = await store.read(tuple);
+		if (result.status === "legacy-unverified") unverified.push(tuple);
+		if (result.status === "legacy-unknown") unresolved ??= "legacy-unconfirmed";
+		if (result.status !== "existing") continue;
+		const { attempt } = result;
+		if (attempt.submission?.terminal?.outcome === "failed" || attempt.submission?.terminal?.outcome === "cancelled" || attempt.receiverProbe?.terminal) {
+			unresolved = "original-failed";
+			continue;
+		}
+		if (attempt.preSubmitFailure || attempt.submission?.cleanup) continue;
+		const read = (original: PreflightAttempt, retire: boolean) => input.read(tuple, original, retire);
+		if (phase === "plan") {
+			if (hasOriginalRecoverableEvidence(attempt, read)) canRecover = true;
+			else unresolved ??= "original-unknown";
+		} else {
+			const state = await reconcileOriginalMeasurement(input.appDirectory, tuple, attempt, store, read);
+			if (state === "failed") unresolved = "original-failed";
+			if (state === "unknown") unresolved ??= "original-unknown";
+		}
+	}
+	if (phase === "apply" && input.reconcileOnly) return unresolved ?? "legacy-unconfirmed";
+	if (unresolved) return phase === "plan" && canRecover ? "reconcile-only" : unresolved;
+	if (unverified.length && !await input.checkCutover(unverified)) return phase === "plan" && canRecover ? "reconcile-only" : "legacy-unconfirmed";
+	if (phase === "apply") for (const tuple of tuples) {
+		const { status } = await store.read(tuple);
+		if (status === "legacy-unverified" || status === "legacy-unknown") return "legacy-unconfirmed";
+	}
+	return "ready";
 }
 
 export async function reconcileOriginalMeasurement(
@@ -257,8 +318,20 @@ export async function reconcileOriginalMeasurement(
 ) {
 	const submission = attempt.submission;
 	if (!submission) {
-		if (attempt.receiverProbe && !attempt.receiverProbe.denialSha256) read(attempt, false);
-		return "unknown";
+		const probe = attempt.receiverProbe;
+		if (!probe || probe.denialSha256) return "unknown";
+		if (probe.terminal) return "failed";
+		const { observed } = read(attempt, false);
+		if (!observed) return "unknown";
+		const { actual } = probe;
+		const evidenceSha256 = createHash("sha256").update(JSON.stringify([actual.podUid, actual.operationId,
+			actual.requestDigest, actual.recovery?.runtimeOperationDigest, observed.hostSessionRef])).digest("hex");
+		const terminal = observed.status === "failed" || observed.status === "cancelled" ? {
+			outcome: observed.status, evidenceRef: "terminal-probe-result", evidenceSha256: originalObservationDigest(observed, actual),
+		} : undefined;
+		await store.recordOriginalProbeObservation(tuple, attempt.reservationRef, actual,
+			{ hostSessionRef: observed.hostSessionRef, evidenceSha256 }, terminal);
+		return terminal ? "failed" : "unknown";
 	}
 	if (submission.terminal?.outcome === "failed" || submission.terminal?.outcome === "cancelled") return "failed";
 	const readback = read(attempt, !!submission.evidence);
