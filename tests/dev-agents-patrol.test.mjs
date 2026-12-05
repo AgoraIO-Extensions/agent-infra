@@ -20,6 +20,7 @@ import {
 	deliver,
 	evaluate,
 	githubStatus,
+	openIssues,
 	sessionStatus,
 	supersededBy,
 	wake,
@@ -543,6 +544,79 @@ test("a resolved blocker wakes the sessions that waited on it once", () =>
 			"investigating",
 		);
 	}));
+
+test("wake-ups skip sessions active since the resolution and closed Issues", () =>
+	withDir((dir) => {
+		const resolvedAt = new Date(now.getTime() - 2 * 3_600_000);
+		for (const issue of [101, 103, 104])
+			openBlocker("deploy-production", {
+				agent: "releaser",
+				issue,
+				dir,
+				now: new Date(now.getTime() - 5 * 3_600_000),
+			});
+		updateBlocker("deploy-production", {
+			status: "resolved",
+			conclusion: "已恢复",
+			dir,
+			now: resolvedAt,
+		});
+		const CLOSED_OWNER = "55555555-5555-4555-8555-555555555555";
+		const plan = (extra) =>
+			wakeups(listBlockers({ dir }), {
+				owners: {
+					101: { session: ACTIVE },
+					103: { session: IDLE },
+					104: { session: CLOSED_OWNER },
+				},
+				sessionStatus: () => "idle",
+				lastActive: (id) =>
+					id === ACTIVE
+						? resolvedAt.getTime() + 60_000
+						: resolvedAt.getTime() - 60_000,
+				now,
+				...extra,
+			}).map((item) => [item.session, item.issues]);
+		// ACTIVE ran after the resolution, so only the two that stopped before it.
+		assert.deepEqual(plan(), [
+			[IDLE, [103]],
+			[CLOSED_OWNER, [104]],
+		]);
+		assert.deepEqual(plan({ isOpen: (issue) => issue !== 104 }), [
+			[IDLE, [103]],
+		]);
+	}));
+
+test("open Issue states are read in one request, keeping a partial answer", () => {
+	const calls = [];
+	const answer = JSON.stringify({
+		data: {
+			repository: {
+				i4423: { number: 4423, state: "CLOSED" },
+				i4666: { number: 4666, state: "OPEN" },
+				i9999999: null,
+			},
+		},
+	});
+	const open = openIssues([4666, 4423, "4666", 9999999, "x"], (args) => {
+		calls.push(args);
+		const error = new Error("gh: Could not resolve to an issue");
+		error.stdout = Buffer.from(answer);
+		throw error;
+	});
+	assert.equal(calls.length, 1);
+	assert.match(calls[0][3], /i4666:issueOrPullRequest\(number:4666\)/);
+	assert.doesNotMatch(calls[0][3], /number:x|i4666.*i4666/);
+	assert.deepEqual([...open], [4666]);
+	assert.deepEqual([...openIssues([], () => assert.fail("no call"))], []);
+	assert.throws(
+		() =>
+			openIssues([1], () => {
+				throw new Error("network");
+			}),
+		/network/,
+	);
+});
 
 test("wake-ups are queued through codex on the Desktop control socket", () =>
 	withDir((home) => {

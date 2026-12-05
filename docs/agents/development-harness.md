@@ -97,8 +97,9 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 
 通知要等会话下一次有动作时才注入，已经停下的会话收不到。`--wake` 补上这一点：卡点标为 resolved 后（巡检自己解除，或会话执行
 `state.mjs blocker update <key> resolved`），用 `codex queue --resume` 给在等它的 Issue 的负责会话各发一条固定的唤醒消息，
-消息只写卡点、解除结论和在等的 Issue，不指定要做的工作。只处理 24 小时内解除的卡点，每个会话每次解除只发一次，跳过已归档、
-找不到或不是 Codex 线程 ID 的会话；发送失败记入本轮错误，下一轮重试。
+消息只写卡点、解除结论和在等的 Issue，不指定要做的工作。只处理 24 小时内解除的卡点，每个会话每次解除只发一次；跳过已关闭的
+Issue，解除后已有活动的会话（它已经知道，常常就是它自己解除的），以及已归档、找不到或不是 Codex 线程 ID 的会话；发送失败或读取
+Issue 状态失败时记入本轮错误，下一轮重试。
 
 巡检由 Codex Desktop 的 heartbeat 定时任务每 15 分钟运行一次。每人在 Codex Desktop 新开一个专用对话执行 `/deliver setup`，
 按 [Setup](../../.agents/skills/deliver/SETUP.md) 登记 hooks、巡检用的 main checkout 和定时任务。heartbeat 每次是一轮
