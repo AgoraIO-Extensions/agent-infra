@@ -67,8 +67,22 @@ spec:
       {{- $callbackHostCa := and $callbackAuth $manualInstall.enabled $manualInstall.hostCaSecretRef }}
       {{- $nativeMetadata := .Values.worker.nativeMetadataGateway | default dict }}
       {{- $previewFiles := and .Values.files.enabled .Values.postgres.bootstrapInstallationId (regexMatch "^agent-infra-preview-p[1-5]$" .Release.Namespace) }}
-      {{- if or $skillHub.enabled $callbackAuth }}
+      {{- $historicalReceiptBundle := .Values.connectionHistoricalRevocationReceiptBundle }}
+      {{- if or $skillHub.enabled $callbackAuth $historicalReceiptBundle }}
       initContainers:
+        {{- if $historicalReceiptBundle }}
+        - name: connection-historical-receipt-bundle
+          image: {{ .Values.images.api | quote }}
+          command: ["node", "/app/dist/connection-historical-revocation-bundle.mjs"]
+          args: ["materialize", "/run/agent-infra/connection-historical-receipt-source", "/run/agent-infra/connections", "$(HISTORICAL_RECEIPT_BUNDLE_DIGEST)"]
+          env:
+            - {name: HISTORICAL_RECEIPT_BUNDLE_DIGEST, value: {{ $historicalReceiptBundle.contentDigest | quote }}}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}
+          resources: {{ toYaml .Values.resources.api | nindent 12 }}
+          volumeMounts:
+            - {name: connection-historical-receipt-source, mountPath: /run/agent-infra/connection-historical-receipt-source, readOnly: true}
+            - {name: connection-historical-receipt-files, mountPath: /run/agent-infra/connections}
+        {{- end }}
         {{- if $callbackAuth }}
         # Secret projections are root-owned; the forwarder requires UID 1000/0600.
         - name: connection-callback-auth
@@ -242,6 +256,9 @@ spec:
             - {name: template-publication, mountPath: /var/run/agent-infra/template-publication, readOnly: true}
             {{- end }}
             - {name: api-configuration, mountPath: /app/deployment, readOnly: true}
+            {{- if $historicalReceiptBundle }}
+            - {name: connection-historical-receipt-files, mountPath: /run/agent-infra/connections/history, subPath: history, readOnly: true}
+            {{- end }}
             {{- if .Values.personalRelayKeyMetadataSecretRef }}
             - {name: personal-relay-key-metadata, mountPath: /var/run/agent-infra/personal-relay-key, readOnly: true}
             {{- end }}
@@ -283,6 +300,13 @@ spec:
             - {name: publication-tmp, mountPath: /tmp}
         {{- end }}
       volumes:
+        {{- if $historicalReceiptBundle }}
+        - name: connection-historical-receipt-source
+          configMap:
+            name: {{ $historicalReceiptBundle.configMapName | quote }}
+            defaultMode: 292
+        - {name: connection-historical-receipt-files, emptyDir: {}}
+        {{- end }}
         {{- if and .Values.automaticTemplatePublication.enabled .Values.automaticTemplatePublication.clusterTLS }}
         - name: publication-ca
           configMap: {name: {{ .Values.automaticTemplatePublication.clusterTLS.caConfigMapName | quote }}, items: [{key: ca.crt, path: ca.crt}]}

@@ -63,6 +63,7 @@ automaticTemplatePublication:
 # Existing Secret with the read-only credential for personal Relay Key metadata.
 # API and Worker read the selected key at /var/run/agent-infra/personal-relay-key/metadata-read-key.
 personalRelayKeyMetadataSecretRef: null
+connectionHistoricalRevocationReceiptBundle: null
 platformApi:
   # Approved console path; the origin remains in the Consumer profile.
   connectionWebPath: ""
