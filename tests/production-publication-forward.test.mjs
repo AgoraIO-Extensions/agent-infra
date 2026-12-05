@@ -60,12 +60,14 @@ const live = {
 			unknown: 0,
 		},
 		operationId: index === 0 ? "publication-" + row.publicationId : null,
+		operationStatus: index === 0 ? "succeeded" : null,
 	})),
 	candidate: {
 		...replacement,
 		revocations: 0,
 		counts: { applied: 0, rejected: 0, pending: 0, unknown: 0 },
 		operationId: null,
+		operationStatus: null,
 	},
 	candidateExists: true,
 	authoritySha256: "c".repeat(64),
@@ -394,6 +396,7 @@ test("the adopted batch uses its original operation IDs across signed activation
 				activations: 1,
 				outbox: 1,
 				operationId: `publication-${publicationId}`,
+				operationStatus: index === 3 ? "succeeded" : "processing",
 			});
 			if (index === 1) {
 				batch.originals[1].catalogId = row.catalogId;
@@ -476,5 +479,89 @@ test("the pinned Helm diff plugin reports exactly both Secret rotations and Depl
 	assert.throws(
 		() => requireForwardLiveDiff(JSON.stringify(drift), scope),
 		/unrelated deployment field/u,
+	);
+});
+
+test("a committed publication with an unsettled original outbox cannot authorize revocation", async () => {
+	const { forwardCompletion } = await import(
+		"../deploy/ack/production-publication-forward.ts"
+	);
+	const original = {
+		...live.candidate,
+		status: "completed",
+		operationId: `publication-${replacement.publicationId}`,
+		operationStatus: "retry_scheduled",
+	};
+	assert.equal(forwardCompletion([original]), "unconfirmed");
+	assert.equal(
+		forwardCompletion([{ ...original, operationStatus: "processing" }]),
+		"pending",
+	);
+	assert.equal(
+		forwardCompletion([{ ...original, operationStatus: "succeeded" }]),
+		"complete",
+	);
+});
+
+test("the prewrite signed response must describe the same authorized ID and durable status", async () => {
+	const { requireForwardSignedReadback } = await import(
+		"../deploy/ack/production-publication-forward.ts"
+	);
+	const item = { publicationId: replacement.publicationId };
+	const calls = [];
+	const signedStatus = async (command, target) => {
+		calls.push([command, target.publicationId]);
+		return {
+			publicationId: live.candidate.publicationId,
+			status: live.candidate.status,
+			counts: live.candidate.counts,
+		};
+	};
+	await requireForwardSignedReadback([item], [live.candidate], signedStatus);
+	assert.deepEqual(calls, [["status", replacement.publicationId]]);
+	await assert.rejects(
+		requireForwardSignedReadback([item], [live.candidate], async () => ({
+			publicationId: replacement.publicationId,
+			status: "completed",
+			counts: live.candidate.counts,
+		})),
+		/signed publication status differs/u,
+	);
+});
+
+test("Helm upgrade effects include hook delete and create while rollback hooks remain empty", async () => {
+	const { forwardHookEffects } = await import(
+		"../deploy/ack/production-publication-forward.ts"
+	);
+	const declaration = {
+		name: "agent-infra-platform-migration",
+		events: ["pre-install", "pre-upgrade"],
+		manifest: stringify({
+			apiVersion: "batch/v1",
+			kind: "Job",
+			metadata: {
+				name: "agent-infra-platform-migration",
+				annotations: {
+					"helm.sh/hook": "pre-install,pre-upgrade",
+					"helm.sh/hook-delete-policy": "before-hook-creation",
+				},
+			},
+		}),
+	};
+	assert.deepEqual(
+		forwardHookEffects([declaration]).writes.map((item) => [
+			item.verb,
+			item.kind,
+			item.phase,
+		]),
+		[
+			["delete", "Job", "before-hook-creation"],
+			["create", "Job", "pre-upgrade"],
+		],
+	);
+	assert.deepEqual(forwardHookEffects([declaration]).rollbackWrites, []);
+	assert.throws(
+		() => forwardHookEffects([{ ...declaration, events: ["pre-rollback"] }]),
+		/unapproved hook/u,
 	);
 });

@@ -1764,7 +1764,8 @@ async function forwardProductionPublication(context: Context) {
 	const forwardCheck: typeof forward.forwardCheck = forward.forwardCheck;
 	const { forwardApproval, forwardDeclarationPath, forwardValuesPath, forwardSha, forwardDeclaration,
 		readForwardPreparation, forwardCandidate, requireForwardManifest, requireForwardLiveDiff, requireForwardReadback, checkForwardSecretCreation,
-		forwardTargets, forwardSelectedStates, executeForwardBatch } = forward;
+		forwardTargets, forwardSelectedStates, executeForwardBatch, forwardCompletion,
+		forwardHookEffects, forwardHelmHistoryWrites, requireForwardSignedReadback } = forward;
 	const { administratorCandidate, administratorDeclaration, administratorDeclarationPath, administratorUpgradeHooks,
 		releaseResources, checkAdministratorNativeOwnership, readAdministratorInventory,
 		requireInstalledAdministratorResources } = await import("./production-publication-admin-prepare.ts");
@@ -1855,8 +1856,10 @@ async function forwardProductionPublication(context: Context) {
 	const hook = administratorUpgradeHooks(render(candidateValues, true), archive.hooks);
 	forwardCheck(Boolean(hook) === Boolean(baselineValues.skillHub?.objectStorage?.enabled) && !baselineValues.evaluationStorage?.enabled,
 		"unknown upgrade hook execution");
-	const hooks = (archive.hooks as Array<{ name: string; events: string[]; manifest: string }>)
-		.filter(hook => hook.events.includes("pre-upgrade") || hook.events.includes("post-upgrade"))
+	const archivedHooks = archive.hooks as Array<{ name: string; events: string[]; manifest: string }>;
+	const hookEffects = forwardHookEffects(archivedHooks);
+	const helmHistoryWrites = forwardHelmHistoryWrites(revision);
+	const hooks = archivedHooks.filter(hook => hook.events.includes("pre-upgrade") || hook.events.includes("post-upgrade"))
 		.map(hook => ({ name: hook.name, events: hook.events, manifestSha256: forwardSha(hook.manifest) }));
 	forwardCheck(hooks.some(hook => hook.name === "agent-infra-platform-migration") &&
 		hooks.some(hook => hook.name === "agent-infra-directory-migration"), "required migrations are not in the approved Helm hooks");
@@ -1890,8 +1893,10 @@ async function forwardProductionPublication(context: Context) {
 			"a candidate configuration Secret is already present");
 		checkForwardSecretCreation(candidate, creates, object => JSON.parse(kubectl(
 			["create", "--dry-run=server", "--field-manager=helm", "-f", "-", "-o", "json"], JSON.stringify(object))));
-		for (const write of [...scope.writes, ...rollbackWrites]) {
-			const resource = write.kind === "Deployment" ? "deployments.apps" : "secrets";
+		const writes = [...scope.writes, ...rollbackWrites, ...hookEffects.writes, ...hookEffects.rollbackWrites,
+			...helmHistoryWrites.writes, ...helmHistoryWrites.rollbackWrites];
+		for (const write of writes) {
+			const resource = write.kind === "Deployment" ? "deployments.apps" : write.kind === "Job" ? "jobs.batch" : "secrets";
 			const target = write.verb === "create" ? resource : `${resource}/${write.name}`;
 			forwardCheck(kubectl(["auth", "can-i", write.verb, target]).trim() === "yes", "the existing identity cannot perform the exact Helm write set");
 		}
@@ -1976,11 +1981,30 @@ async function forwardProductionPublication(context: Context) {
 		return [forwardApproval, ...failClosedReasons(reasons, summary)];
 	};
 	const reasons = readGate();
-	const migrations = administratorMigrations(context, (args, input) => capture(context, "kubectl", ["--request-timeout=2m", ...args], { input, secret: true }));
-	const bucket = administratorBucket(hook, (args, input) => capture(context, "kubectl", ["--request-timeout=2m", ...args], { input, secret: true }));
+	const nativeRead = (args: string[], input?: string) =>
+		capture(context, "kubectl", ["--request-timeout=2m", ...args], { input, secret: true });
+	const hookBaseline = () => ({
+		migrations: administratorMigrations(context, nativeRead),
+		bucket: administratorBucket(hook, nativeRead),
+	});
+	const effectsBefore = hookBaseline();
 	const before = await readBatch(selectedRevision!, expected, expectedValues, adopted);
 	const targets = forwardTargets(candidateValues, targetItems, prepared, before);
 	const oldCodex = before.originals[1]!;
+	const pin = (states: import("./production-publication-forward.ts").ForwardState[]) => ({
+		bindingHashes: new Map(states.map(state => [state.publicationId, state.bindingSha256])),
+		authorityFileSha256: before.authorityFileSha256,
+	});
+	const readSigned = async (readback: typeof before) => {
+		const states = [...forwardSelectedStates(readback), readback.originals[1]!];
+		const old = originalItems.find(item => item.templateId === "codex")!;
+		const installed = requireInstalled(selectedRevision!, expected, expectedValues);
+		const signed = await signedRequest(cluster, installed, [
+			...targets, { ...old, validationRef: oldCodex.validationRef, expectedPreviousPublicationId: prepared.originals[1]!.catalogId },
+		], pin(states));
+		return requireForwardSignedReadback(signed.targets, states, signed.request);
+	};
+	const signedReadback = await readSigned(before);
 	const stage: ForwardReceipt = {
 		administrator, original: prepared.original, failedResume: prepared.failedResume, measurement: prepared.measurement, sdkDigest: declaration.sdkDigest,
 		capacityInputSha256: context.liveCapacityHash,
@@ -1989,13 +2013,16 @@ async function forwardProductionPublication(context: Context) {
 		selectedAfter: candidateValues.automaticTemplatePublication.publicationIds,
 		predecessors: Object.fromEntries(targets.map(target => [target.templateId, target.expectedPreviousPublicationId ?? null])),
 		before, writes: adopted ? [] : scope.writes, rollbackWrites: adopted ? [] : rollbackWrites,
-		hooks, ownershipNoops: liveProof.reassertedOwnership, helmUpgrade: adopted ? "already-adopted" : "planned",
+		hooks,
+		hookEffects: adopted ? { writes: [], rollbackWrites: [], persistentEffects: [] } : hookEffects,
+		helmHistoryWrites: adopted ? { writes: [], rollbackWrites: [] } : helmHistoryWrites,
+		signedReadback, ownershipNoops: liveProof.reassertedOwnership, helmUpgrade: adopted ? "already-adopted" : "planned",
 		publications: [], revokePath, revocation: "not-ready", verify: "not-run",
 	};
 	stage.planSha256 = forwardSha(JSON.stringify({
 		stage, run: context.receipt.run, executor: context.env.GITHUB_SHA, environment: context.receipt.helmCommit,
 		identity, selectedRevision, targets, baseline: forwardSha(baseline), candidate: forwardSha(candidate),
-		migrations, bucket, ownership: liveProof.resources,
+		effectsBefore, ownership: liveProof.resources,
 	}));
 	context.receipt.forwardPublication = stage;
 	const approved = context.env.APPROVAL_RESULT === "success";
@@ -2014,11 +2041,14 @@ async function forwardProductionPublication(context: Context) {
 		context.env.PLANNED_PUBLICATION_FORWARD === stage.planSha256, "approval or Plan integrity changed before Apply");
 	stage.planArtifact = readProtectedPublicationPlanArtifact(context, reader, stage.planSha256, "forwardPublication");
 	const currentMain = () => capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0];
-	forwardCheck(currentMain() === context.receipt.helmCommit && isDeepStrictEqual(
-		await readBatch(selectedRevision!, expected, expectedValues, adopted), before), "environment or complete publication batch changed before the first write");
+	const beforeWrite = await readBatch(selectedRevision!, expected, expectedValues, adopted);
+	forwardCheck(isDeepStrictEqual(beforeWrite, before) && isDeepStrictEqual(await readSigned(beforeWrite), signedReadback),
+		"the complete publication batch or signed readback changed before the first write");
 	liveProof.confirm();
 	forwardCheck(!admissionError({ command: "deploy", approved, plannedReasons, currentReasons: readGate() }) &&
 		currentMain() === context.receipt.helmCommit, "the rollout gate or environment changed before the first write");
+	forwardCheck(isDeepStrictEqual(hookBaseline(), effectsBefore),
+		"the approved migration ledger or bucket changed before the first write");
 	if (!adopted) {
 		stage.helmUpgrade = "unconfirmed";
 		try {
@@ -2041,12 +2071,8 @@ async function forwardProductionPublication(context: Context) {
 		item.last_run?.phase === "Succeeded" && Date.parse(item.last_run.started_at) >= releasedAt &&
 		Date.parse(item.last_run.completed_at) >= Date.parse(item.last_run.started_at))), "the required Helm upgrade hooks did not complete");
 	stage.appliedHooks = hooks.map(hook => hook.name);
-	const queryPostUpgrade = (args: string[], input?: string) =>
-		capture(context, "kubectl", ["--request-timeout=2m", ...args], { input, secret: true });
-	forwardCheck(isDeepStrictEqual(administratorMigrations(context, queryPostUpgrade), migrations) &&
-		isDeepStrictEqual(administratorBucket(hook, queryPostUpgrade), bucket), "a required hook changed the adopted migration history or bucket");
-	const bindingHashes = new Map(forwardSelectedStates(before).map(state => [state.publicationId, state.bindingSha256]));
-	const { request, targets: signed } = await signedRequest(cluster, installed, targets, { bindingHashes, authorityFileSha256: before.authorityFileSha256 });
+	forwardCheck(isDeepStrictEqual(hookBaseline(), effectsBefore), "a required hook changed the adopted migration history or bucket");
+	const { request, targets: signed } = await signedRequest(cluster, installed, targets, pin(forwardSelectedStates(before)));
 	const readCurrent = async () => {
 		const batch = await readBatch(revision + 1, candidate, candidateValues, true);
 		forwardCheck(batch.authorityFileSha256 === before.authorityFileSha256 && isDeepStrictEqual(batch.references, before.references) &&
@@ -2068,14 +2094,15 @@ async function forwardProductionPublication(context: Context) {
 		const completeBy = Date.now() + 15 * 60_000;
 		for (;;) {
 			const batch = await readCurrent();
-			const states = forwardSelectedStates(batch);
-			if (states.every(state => state.status === "completed")) break;
-			forwardCheck(states.every(state => state.status !== "partial" && state.counts.unknown === 0) && Date.now() < completeBy,
-				"the original operations are partial, unknown or still in progress");
+			stage.completion = forwardCompletion(forwardSelectedStates(batch));
+			if (stage.completion === "complete") break;
+			forwardCheck(stage.completion === "pending" && Date.now() < completeBy,
+				"the original publications or their durable outbox operations are not confirmed complete");
 			await delay(10000);
 		}
 	} catch (error) {
 		failure = error;
+		stage.completion ??= "unconfirmed";
 	}
 	stage.verify = "failed";
 	try {
@@ -2087,7 +2114,7 @@ async function forwardProductionPublication(context: Context) {
 	}
 	if (failure) throw failure;
 	forwardCheck(stage.after?.originals[1]?.bindingSha256 === oldCodex.bindingSha256 &&
-		stage.after.candidate.status === "completed" && stage.after.candidate.catalogId === declaration.newCodexId,
+		stage.after.candidate.catalogId === declaration.newCodexId && forwardCompletion(forwardSelectedStates(stage.after)) === "complete",
 		"the displaced Codex row cannot be revoked before the new catalog is confirmed");
 	if (stage.after.originals[1]?.status !== "revoked") {
 		stage.revocation = "awaiting-administrator";
@@ -2106,7 +2133,8 @@ async function forwardProductionPublication(context: Context) {
 	stage.verify = "failed";
 	required(context, "verify after administrator revocation", ["verify"]);
 	const final = await readCurrent();
-	forwardCheck(final.originals[1]?.status === "revoked" && forwardSelectedStates(final).every(state => state.status === "completed"),
+	stage.completion = forwardCompletion(forwardSelectedStates(final));
+	forwardCheck(final.originals[1]?.status === "revoked" && stage.completion === "complete",
 		"the final verify did not read back the completed operations and administrator revocation");
 	stage.verify = "passed";
 }

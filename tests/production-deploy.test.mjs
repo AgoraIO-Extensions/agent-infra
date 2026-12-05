@@ -473,6 +473,7 @@ function harness({
 	outsideLayout = [],
 	publicationRecovery = false,
 	publicationAdministrator = false,
+	publicationForward = false,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -620,7 +621,7 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		...(liveVersion ? { version: liveVersion } : {}),
 	};
 	const recovery =
-		publicationRecovery || publicationAdministrator
+		publicationRecovery || publicationAdministrator || publicationForward
 			? createRecoveryFixture({
 					root,
 					baseline,
@@ -629,7 +630,7 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 					clusterBaseline,
 					helmCommit: remoteMain,
 					executor: executorSha,
-					administrator: publicationAdministrator,
+					administrator: publicationAdministrator || publicationForward,
 				})
 			: undefined;
 	mkdirSync(join(fixture, "agent-infra", "releases"), { recursive: true });
@@ -877,10 +878,19 @@ process.stdout.write(fields.map(field => {
 	writeFileSync(logCalls, "");
 	const kubeCalls = join(root, "kube-calls");
 	writeFileSync(kubeCalls, "");
+	const forwardSupport = new URL(
+		"./support/production-publication-forward-fixture.mjs",
+		import.meta.url,
+	).pathname;
+	const forwardFixture = join(root, "forward-fixture.json");
 	const stub = (name, body) => {
+		const forwardCommand =
+			publicationForward && ["git", "helm", "kubectl", "gh"].includes(name)
+				? `node ${JSON.stringify(forwardSupport)} ${JSON.stringify(forwardFixture)} ${name} "$@"\nrc=$?\n[[ "$rc" == 88 ]] || exit "$rc"\n`
+				: "";
 		writeFileSync(
 			join(bin, name),
-			`#!/usr/bin/env bash\n${recovery?.wrap(name, body) ?? body}\n`,
+			`#!/usr/bin/env bash\n${forwardCommand}${recovery?.wrap(name, body) ?? body}\n`,
 		);
 		chmodSync(join(bin, name), 0o755);
 	};
@@ -1111,12 +1121,17 @@ esac`,
 			.update(JSON.stringify({ revision: 112, release: current }))
 			.digest("hex"),
 		...recovery?.env,
+		...(publicationForward && {
+			FORWARD_FIXTURE: forwardFixture,
+			NODE_OPTIONS: `--import=${forwardSupport}`,
+		}),
 		...extra,
 	});
 	let stdout;
 	let stderr;
 	return {
 		env,
+		root,
 		recovery,
 		baseline,
 		clusterBaseline,
@@ -1132,14 +1147,19 @@ esac`,
 		clearActiveExecution: () =>
 			rmSync(join(root, "new-execution"), { force: true }),
 		run: (phase, extra) => {
-			if (publicationAdministrator)
+			if (publicationAdministrator || publicationForward) {
+				rmSync(join(temp, "deploy-executor", "forward-candidate.yaml"), {
+					force: true,
+				});
 				rmSync(join(temp, "deploy-executor", "source"), {
 					force: true,
 					recursive: true,
 				});
+			}
 			const result = spawnSync(process.execPath, [executable, phase], {
 				env: env(extra),
 				encoding: "utf8",
+				...(publicationForward && { timeout: 90_000 }),
 			});
 			stdout = result.stdout;
 			stderr = result.stderr;
@@ -1248,6 +1268,209 @@ test("the real deploy CLI refuses recovery with missing original evidence before
 		assert.doesNotMatch(h.output(), /^apply=true$/mu);
 	}
 });
+
+for (const lostWorkerResponse of [false, true])
+	test(`the protected forward CLI runs the approved synthetic stage ${lostWorkerResponse ? "with an unconfirmed original outbox" : "through signed API and real Store"}`, {
+		timeout: 420_000,
+	}, async (t) => {
+		if (process.env.FORWARD_INTEGRATION !== "1")
+			return t.skip("enable isolated PostgreSQL forward CLI regression");
+		const { createForwardFixture } = await import(
+			"./support/production-publication-forward-fixture.mjs"
+		);
+		const { startPostgresTestDatabase, openPostgresTestClient } = await import(
+			"../packages/platform-store/src/postgres-test.ts"
+		);
+		const db = await startPostgresTestDatabase("forward-publication-cli");
+		t.after(db.stop);
+		const h = harness({ liveVersion: "v1.2.3", publicationForward: true });
+		t.after(h.cleanup);
+		const fixture = await createForwardFixture(h.root, db);
+		const input = {
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_PUBLICATION_FORWARD: "true",
+		};
+		const eventsFile = join(h.root, "forward-events");
+		const events = () =>
+			existsSync(eventsFile)
+				? readFileSync(eventsFile, "utf8").trim().split("\n")
+				: [];
+		const nativePlan = () => {
+			assert.equal(
+				h.run("plan", input),
+				0,
+				`${h.stderr()}\n${readFileSync(join(h.root, "temp", "deploy-executor", "output.log"), "utf8").slice(-4000)}`,
+			);
+			const output = Object.fromEntries(
+				h
+					.output()
+					.trim()
+					.split("\n")
+					.map((line) => line.split("=")),
+			);
+			return {
+				...input,
+				...h.uploadAdministratorPlan(),
+				PLANNED_HELM_COMMIT: output.helm_commit,
+				PLANNED_RELEASE: output.release_identity,
+				PLANNED_REASONS: output.approval_reasons,
+				PLANNED_PUBLICATION_FORWARD: output.publication_forward,
+				APPROVAL_RESULT: "success",
+			};
+		};
+		for (const drift of lostWorkerResponse
+			? []
+			: ["tls", "hook-permission", "server-diff"]) {
+			assert.equal(h.run("plan", { ...input, FORWARD_DRIFT: drift }), 1);
+			assert.ok(!events().includes("helm upgrade"));
+			assert.match(
+				h.receipt().error,
+				{
+					tls: /signed publication status is unavailable/u,
+					"hook-permission": /exact Helm write set/u,
+					"server-diff": /native Helm diff disagrees/u,
+				}[drift],
+			);
+		}
+		const approved = nativePlan();
+		const plan = h.receipt().forwardPublication;
+		assert.equal(plan.predecessors.codex, fixture.originalPrior.codex);
+		assert.equal(plan.predecessors.opencode, fixture.originalPrior.opencode);
+		assert.equal(plan.predecessors.pi, fixture.originalPrior.pi);
+		assert.deepEqual(
+			plan.signedReadback.map((item) => item.publicationId).sort(),
+			[
+				...Object.values(
+					fixture.liveValues.automaticTemplatePublication.publicationIds,
+				),
+				fixture.candidateId,
+			].sort(),
+		);
+		assert.equal(plan.writes.length, 6);
+		assert.equal(plan.hookEffects.writes.length, 7);
+		assert.deepEqual(plan.hookEffects.rollbackWrites, []);
+		if (lostWorkerResponse) {
+			assert.equal(
+				h.run("apply", { ...approved, FORWARD_DRIFT: "completion-response" }),
+				1,
+				h.stderr(),
+			);
+			const result = h.receipt();
+			assert.match(
+				result.error,
+				/durable outbox operations are not confirmed complete/u,
+			);
+			assert.equal(
+				result.forwardPublication.after.candidate.status,
+				"completed",
+			);
+			assert.equal(
+				result.forwardPublication.after.candidate.operationStatus,
+				"retry_scheduled",
+			);
+			assert.equal(result.forwardPublication.completion, "unconfirmed");
+			assert.equal(result.forwardPublication.revocation, "not-ready");
+			assert.equal(result.forwardPublication.verify, "passed");
+			assert.ok(!events().includes("administrator revoke"));
+			const retry = nativePlan();
+			const priorEvents = events().filter(
+				(line) =>
+					line.includes("activate") ||
+					line.includes("upgrade") ||
+					line.includes("worker run"),
+			);
+			assert.equal(h.run("apply", retry), 1);
+			assert.match(
+				h.receipt().error,
+				/durable outbox operations are not confirmed complete/u,
+			);
+			assert.deepEqual(
+				events().filter(
+					(line) =>
+						line.includes("activate") ||
+						line.includes("upgrade") ||
+						line.includes("worker run"),
+				),
+				priorEvents,
+			);
+			assert.ok(!events().includes("administrator revoke"));
+			return;
+		}
+		assert.equal(
+			h.run("apply", { ...approved, PLANNED_ARTIFACT_DIGEST: "0".repeat(64) }),
+			1,
+		);
+		assert.ok(!events().includes("helm upgrade"));
+		for (const drift of ["ledger", "bucket"]) {
+			writeFileSync(eventsFile, "");
+			assert.equal(h.run("apply", { ...approved, FORWARD_DRIFT: drift }), 1);
+			assert.ok(!events().includes("helm upgrade"));
+			assert.match(
+				h.receipt().error,
+				drift === "ledger"
+					? /migration ledger|migration state/u
+					: /bucket.*versioning/u,
+			);
+		}
+		writeFileSync(eventsFile, "");
+		assert.equal(
+			h.run("apply", approved),
+			0,
+			`${h.stderr()}\n${readFileSync(join(h.root, "temp", "deploy-executor", "output.log"), "utf8").slice(-4000)}`,
+		);
+		const stage = h.receipt().forwardPublication;
+		assert.equal(stage.after.candidate.operationStatus, "succeeded");
+		assert.equal(stage.completion, "complete");
+		assert.equal(stage.revocation, "confirmed");
+		assert.equal(stage.verify, "passed");
+		assert.equal(stage.planArtifact.id, 84);
+		assert.equal(events().filter((line) => line === "helm upgrade").length, 1);
+		assert.ok(
+			events().findIndex((line) => line === "helm upgrade") >
+				events().findLastIndex((line) => line.startsWith("signed status")),
+		);
+		assert.deepEqual(
+			events().filter((line) => line.startsWith("signed activate")),
+			[
+				`signed activate ${fixture.candidateId}`,
+				"signed activate next-opencode",
+				"signed activate next-pi",
+			],
+		);
+		const sql = openPostgresTestClient(db);
+		try {
+			const operations =
+				await sql`select id,status from platform.outbox_items where id like 'publication-next-%' order by id`;
+			assert.deepEqual(
+				operations.map((row) => [row.id, row.status]),
+				[
+					["publication-next-claude", "succeeded"],
+					["publication-next-codex-r2", "succeeded"],
+					["publication-next-opencode", "succeeded"],
+					["publication-next-pi", "succeeded"],
+				],
+			);
+		} finally {
+			await sql.end();
+		}
+		const priorEvents = events().filter((line) =>
+			/helm upgrade|signed activate|worker run|administrator revoke/u.test(
+				line,
+			),
+		);
+		const repeat = nativePlan();
+		assert.equal(h.run("apply", repeat), 0, h.stderr());
+		assert.equal(h.receipt().forwardPublication.helmUpgrade, "already-adopted");
+		assert.equal(h.receipt().forwardPublication.completion, "complete");
+		assert.deepEqual(
+			events().filter((line) =>
+				/helm upgrade|signed activate|worker run|administrator revoke/u.test(
+					line,
+				),
+			),
+			priorEvents,
+		);
+	});
 
 test("the real forward CLI refuses an environment without a reviewed declaration before any release write", (t) => {
 	const h = harness({ liveVersion: "v1.2.3" });

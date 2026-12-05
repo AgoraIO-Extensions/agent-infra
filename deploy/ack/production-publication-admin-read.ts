@@ -198,7 +198,7 @@ async function main(writeReceipt: typeof process.stdout.write) {
 					from platform.audit_events where target_type='template_publication' and target_id=${publicationId}
 					and action='standard_template.publication.revoked'`;
 				confirmed(audit?.originalAdministrator);
-				const operations = await sql<{ id: string }[]>`select id from platform.outbox_items where scope_type='template_publication'
+				const operations = await sql<{ id: string; status: string }[]>`select id,status::text from platform.outbox_items where scope_type='template_publication'
 					and scope_id=${publicationId} and operation='standard_template.publish.v1'
 					and payload->>'publicationId'=${publicationId}`;
 				confirmed(operations.length === record.outbox && operations.length <= 1);
@@ -210,7 +210,7 @@ async function main(writeReceipt: typeof process.stdout.write) {
 					confirmed(Object.hasOwn(counts, total.status) && Number.isSafeInteger(total.count) && total.count >= 0);
 					counts[total.status as keyof typeof counts] = total.count;
 				}
-				return { ...summary(record), revocations: audit.revocations, operationId: operations[0]?.id ?? null, counts };
+				return { ...summary(record), revocations: audit.revocations, operationId: operations[0]?.id ?? null, operationStatus: operations[0]?.status ?? null, counts };
 			};
 			return {
 				...report, authorityFileSha256: sha256(authorityBytes),

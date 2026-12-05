@@ -127,7 +127,7 @@ test("the mounted administrator reader isolates startup output and accepts only 
 					const record = rows.find(({ binding }) => binding.publicationId === params[0]);
 					if (query.startsWith("select template_id")) return record ? [{ template_id: record.binding.templateId }] : [];
 					if (query.startsWith("select count(*)::int as revocations")) return [{ revocations: 0, originalAdministrator: true }];
-					if (query.startsWith("select id from platform.outbox_items")) return [];
+					if (query.startsWith("select id,status::text from platform.outbox_items")) return [];
 					if (query.startsWith("select status,count(*)")) return [];
 					return record?.binding.templateId === params[1] ? [record] : [];
 				});

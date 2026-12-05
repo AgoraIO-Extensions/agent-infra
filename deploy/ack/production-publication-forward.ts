@@ -54,6 +54,7 @@ export type ForwardState = AdministratorPublicationState & {
 	revocations: number;
 	counts: { applied: number; rejected: number; pending: number; unknown: number };
 	operationId: string | null;
+	operationStatus: "pending" | "processing" | "retry_scheduled" | "succeeded" | "failed" | null;
 };
 export type ForwardReadback = {
 	originals: ForwardState[];
@@ -82,6 +83,10 @@ export type ForwardReceipt = {
 	after?: ForwardReadback;
 	writes: Array<{ verb: "create" | "patch" | "delete"; kind: string; name: string }>;
 	hooks: Array<{ name: string; events: string[]; manifestSha256: string }>;
+	hookEffects: ReturnType<typeof forwardHookEffects>;
+	helmHistoryWrites: ReturnType<typeof forwardHelmHistoryWrites>;
+	signedReadback: Array<Pick<ForwardState, "publicationId" | "status" | "counts">>;
+	completion?: ReturnType<typeof forwardCompletion>;
 	ownershipNoops: number;
 	rollbackWrites: ForwardReceipt["writes"];
 	appliedHooks?: string[];
@@ -202,7 +207,8 @@ const fingerprintMatches = (actual: ForwardState, expected: AdministratorPublica
 const started = (state: ForwardState) => ["active", "partial", "completed"].includes(state.status);
 const counted = (state: ForwardState) => Object.keys(state.counts ?? {}).sort().join(",") === "applied,pending,rejected,unknown" &&
 	Object.values(state.counts).every(count => Number.isSafeInteger(count) && count >= 0);
-const zero = (state: ForwardState) => state.activations === 0 && state.outbox === 0 && state.operationId === null &&
+const zero = (state: ForwardState) => state.activations === 0 && state.outbox === 0 &&
+	state.operationId === null && state.operationStatus === null &&
 	Object.values(state.counts).every(count => count === 0);
 const sameCatalog = (state: AdministratorPublicationState, before: AdministratorPublicationState) =>
 	state.catalogId === before.catalogId && state.catalogRevision === before.catalogRevision;
@@ -225,7 +231,7 @@ export function requireForwardReadback(
 		[claude, oldCodex, opencode, pi].every((state, index) => fingerprintMatches(state!, prepared.originals[index]!)) &&
 		fingerprintMatches(next, prepared.newPublication), "stored authorization or request digest changed");
 	forwardCheck(claude!.status === "completed" && claude!.activations === 1 && claude!.outbox === 1 &&
-		claude!.operationId === `publication-${claude!.publicationId}` && claude!.revocations === 0 && claude!.workerReady &&
+		claude!.operationId === `publication-${claude!.publicationId}` && forwardCompletion([claude!]) === "complete" && claude!.revocations === 0 && claude!.workerReady &&
 		sameCatalog(claude!, originalClaude!) && claude!.catalogId === claude!.publicationId &&
 		[claude!, next, opencode!, pi!].every((state, index) => state.validationRef === report.references[index]!.actual) &&
 		report.references[1]?.omittedTransport === oldCodex!.validationRef && next.validationRef !== oldCodex!.validationRef &&
@@ -242,13 +248,15 @@ export function requireForwardReadback(
 		} else {
 			forwardCheck(adopted && started(state) && state.workerReady && state.catalogId === state.publicationId &&
 				state.catalogRevision === String(BigInt(before.catalogRevision) + 1n) && state.activations === 1 &&
-				state.outbox === 1 && state.operationId === `publication-${state.publicationId}`, "original operation or catalog CAS diverged");
+				state.outbox === 1 && state.operationId === `publication-${state.publicationId}` &&
+				["pending", "processing", "retry_scheduled", "succeeded", "failed"].includes(state.operationStatus ?? ""),
+				"original operation or catalog CAS diverged");
 		}
 	}
 	forwardCheck(originalCodex!.status === "prepared" && sameCatalog(originalCodex!, prepared.newPublication) &&
 		sameCatalog(oldCodex!, next) && zero(oldCodex!) && oldCodex!.workerReady === originalCodex!.workerReady &&
 		((oldCodex!.status === "prepared" && oldCodex!.revocations === 0) ||
-			(adopted && started(next) && oldCodex!.status === "revoked" && oldCodex!.revocations === 1)),
+			(adopted && forwardCompletion([next]) === "complete" && oldCodex!.status === "revoked" && oldCodex!.revocations === 1)),
 		"the displaced Codex publication was modified or revoked early");
 	return report;
 }
@@ -411,4 +419,65 @@ export async function executeForwardBatch(
 		}
 	}
 	return batch;
+}
+
+type Hook = { name: string; events: string[]; manifest: string };
+type HookWrite = { kind: "Job"; name: string; verb: "create" | "delete"; phase: string };
+
+export function forwardHookEffects(hooks: Hook[]) {
+	const writes: HookWrite[] = [];
+	const persistentEffects: Array<{ hook: string; effect: string }> = [];
+	for (const { name, events, manifest } of hooks) {
+		if (events.join() === "test") continue;
+		const bucket = name === "agent-infra-minio-bucket";
+		const job = parseDocument(manifest, { uniqueKeys: true });
+		const data = job.toJS();
+		const phase = bucket ? "post-upgrade" : "pre-upgrade";
+		const policy = bucket ? "before-hook-creation,hook-succeeded" : "before-hook-creation";
+		forwardCheck(!job.errors.length && data?.apiVersion === "batch/v1" && data.kind === "Job" &&
+			data.metadata?.name === name && (bucket || ["agent-infra-platform-migration", "agent-infra-directory-migration"].includes(name)) &&
+			events.join() === (bucket ? "post-install,post-upgrade" : "pre-install,pre-upgrade") &&
+			data.metadata.annotations?.["helm.sh/hook"] === events.join() &&
+			data.metadata.annotations?.["helm.sh/hook-delete-policy"] === policy,
+			"unapproved hook or deletion policy in the Helm write set");
+		writes.push({ kind: "Job", name, verb: "delete", phase: "before-hook-creation" },
+			{ kind: "Job", name, verb: "create", phase });
+		if (bucket) writes.push({ kind: "Job", name, verb: "delete", phase: "hook-succeeded" });
+		persistentEffects.push({ hook: name, effect: bucket ? "existing bucket with versioning enabled" : "no unapplied or altered migration" });
+	}
+	// Helm atomic rollback invokes pre/post-rollback events. The verified hooks have neither.
+	return { writes, rollbackWrites: [] as HookWrite[], persistentEffects };
+}
+
+export function forwardHelmHistoryWrites(revision: number) {
+	const name = (revision: number) => `sh.helm.release.v1.agent-infra.v${revision}`;
+	const write = (verb: "create" | "update", revision: number) => ({ kind: "Secret", verb, name: name(revision) });
+	return {
+		writes: [write("create", revision + 1), write("update", revision), write("update", revision + 1)],
+		rollbackWrites: [write("create", revision + 2), write("update", revision), write("update", revision + 1), write("update", revision + 2)],
+	};
+}
+
+export async function requireForwardSignedReadback(items: PublicationPlanItem[], states: ForwardState[], request: Request) {
+	const read = [];
+	for (const [index, item] of items.entries()) {
+		const state = states[index];
+		forwardCheck(state?.publicationId === item.publicationId, "signed readback target differs from the durable publication");
+		// The service status route rejects a revoked record. Its trusted durable audit is checked separately.
+		if (state.status === "revoked") continue;
+		const observed = await request("status", item).catch(() => undefined);
+		forwardCheck(observed, "existing signed publication status is unavailable");
+		forwardCheck(!("waitingForWorker" in observed) && observed.publicationId === state.publicationId &&
+			observed.status === state.status && isDeepStrictEqual(observed.counts, state.counts),
+			"signed publication status differs from the durable publication");
+		read.push({ publicationId: observed.publicationId, status: observed.status, counts: observed.counts });
+	}
+	return read;
+}
+
+export function forwardCompletion(states: ForwardState[]): "complete" | "pending" | "unconfirmed" {
+	if (states.some(state => state.counts.unknown > 0 || state.status === "partial" || state.operationStatus === "failed" ||
+		(state.status === "completed" && !["processing", "succeeded"].includes(state.operationStatus ?? "")))) return "unconfirmed";
+	return states.every(state => state.status === "completed" && state.operationStatus === "succeeded" &&
+		state.counts.pending === 0 && state.counts.unknown === 0) ? "complete" : "pending";
 }
