@@ -38,6 +38,7 @@ import type {
 	V1Secret,
 	V1Service,
 } from "@kubernetes/client-node";
+import { ObjectSerializer } from "@kubernetes/client-node/dist/gen/models/ObjectSerializer.js";
 import { describe, expect, it, vi } from "vitest";
 import { runtimeTlsFixture } from "../../../tests/runtime-tls-fixture.js";
 import { parseRuntimeOAuthDynamicPublicationContractV1 } from "../../agent-runtime-host/src/runtime-oauth-dynamic-publication.js";
@@ -1053,6 +1054,174 @@ describe("#4199 C2 publication contract on the Session Host", () => {
 		};
 		return pod;
 	};
+	it("reconciles the same admitted Codex SDK ECI Pod and PVC with the trusted placement", async () => {
+		const client = api();
+		const adapter = createSessionSandboxWorkloadAdapterV1({ client });
+		const request = {
+			...undeclaredHost,
+			env: {},
+			runtime: sdkCodexRuntime,
+			resources: {
+				requests: {
+					cpu: "100m",
+					memory: "128Mi",
+					"ephemeral-storage": "256Mi",
+				},
+				limits: { cpu: "1", memory: "2Gi", "ephemeral-storage": "1Gi" },
+			},
+		};
+		await adapter.apply(request);
+		const created = required(await client.read<V1Pod>("Pod", request.podName));
+		const raw = ObjectSerializer.serialize(created, "V1Pod", "");
+		expect(raw.spec.nodeSelector).toBeUndefined();
+		expect(raw.spec.tolerations).toBeUndefined();
+		raw.spec.nodeSelector = {
+			type: "virtual-kubelet",
+			"kubernetes.io/arch": "amd64",
+		};
+		raw.spec.tolerations = [
+			{
+				key: "node.kubernetes.io/not-ready",
+				operator: "Exists",
+				effect: "NoExecute",
+			},
+			{
+				key: "node.kubernetes.io/unreachable",
+				operator: "Exists",
+				effect: "NoExecute",
+			},
+			{
+				key: "virtual-kubelet.io/provider",
+				operator: "Equal",
+				value: "alibabacloud",
+				effect: "NoSchedule",
+			},
+		];
+		raw.spec.nodeName = "virtual-kubelet-test";
+		for (const container of raw.spec.containers) {
+			container.resources.requests = {
+				cpu: "50m",
+				memory: "67108864",
+				"ephemeral-storage": "134217728",
+			};
+			container.resources.limits = {
+				cpu: "500m",
+				memory: "1073741824",
+				"ephemeral-storage": "536870912",
+			};
+		}
+		raw.metadata.annotations["k8s.aliyun.com/eci-instance-id"] =
+			"eci-synthetic01";
+		raw.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		const admitted = ObjectSerializer.deserialize(
+			JSON.parse(JSON.stringify(raw)),
+			"V1Pod",
+			"",
+		) as V1Pod;
+		client.resources.set(`Pod/${request.podName}`, admitted);
+		const pvc = required(
+			await client.read<V1PersistentVolumeClaim>(
+				"PersistentVolumeClaim",
+				request.pvcName,
+			),
+		);
+		pvc.status = { phase: "Bound" };
+		const create = vi.spyOn(client, "create");
+		const replace = vi.spyOn(client, "replace");
+		const deleteResource = vi.spyOn(client, "delete");
+		await expect(adapter.apply(request)).rejects.toMatchObject({
+			code: "conflict",
+		});
+		const desired = {
+			...request,
+			piSessionPlacement: {
+				architecture: "amd64",
+				legacyUnplaced: "reject",
+			} as const,
+		};
+		await adapter.apply(desired);
+		const observation = await adapter.observe(desired);
+		expect(observation.status).toBe("ready");
+		expect(observation.resources).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ kind: "Pod", uid: admitted.metadata?.uid }),
+				expect.objectContaining({
+					kind: "PersistentVolumeClaim",
+					uid: pvc.metadata?.uid,
+				}),
+			]),
+		);
+		const mutations: Record<string, (pod: V1Pod) => void> = {
+			"wrong architecture": (pod) => {
+				required(required(pod.spec).nodeSelector)["kubernetes.io/arch"] =
+					"arm64";
+			},
+			"foreign toleration": (pod) => {
+				required(required(pod.spec).tolerations).push({ operator: "Exists" });
+			},
+			"wrong compute": (pod) => {
+				required(required(pod.metadata).annotations)[
+					"k8s.aliyun.com/eci-instance-id"
+				] = "acs-synthetic01";
+			},
+			"wrong digest": (pod) => {
+				required(required(pod.spec).containers[1]).image =
+					`registry.example.test/runtime@sha256:${"b".repeat(64)}`;
+			},
+			"wrong budget": (pod) => {
+				required(
+					required(required(required(pod.spec).containers[0]).resources).limits,
+				).cpu = "2";
+			},
+			"wrong PVC": (pod) => {
+				const volume = required(
+					pod.spec?.volumes?.find(({ name }) => name === "workspace"),
+				);
+				required(volume.persistentVolumeClaim).claimName = "other-session";
+			},
+			"foreign Session": (pod) => {
+				required(required(pod.metadata).annotations)[
+					"agent-infra.agora.io/session-id"
+				] = "other-session";
+			},
+			"wrong fence": (pod) => {
+				required(required(pod.metadata).annotations)[
+					"agent-infra.agora.io/fence"
+				] = "10";
+			},
+			"foreign UID": (pod) => {
+				required(pod.metadata).uid = "other-pod";
+			},
+		};
+		for (const [reason, mutate] of Object.entries(mutations)) {
+			const drifted = structuredClone(admitted);
+			mutate(drifted);
+			client.resources.set(`Pod/${request.podName}`, drifted);
+			await expect(
+				adapter.apply(desired, observation.resources),
+				reason,
+			).rejects.toMatchObject({ code: "conflict" });
+			expect(
+				await adapter.observe(desired, observation.resources),
+				reason,
+			).toMatchObject({
+				status: "unknown",
+			});
+		}
+		client.resources.set(`Pod/${request.podName}`, admitted);
+		await expect(
+			adapter.apply(desired, observation.resources),
+		).resolves.toMatchObject({
+			sandboxId: request.sandboxId,
+			resourceFence: request.resourceFence,
+		});
+		expect(create).not.toHaveBeenCalled();
+		expect(replace).not.toHaveBeenCalled();
+		expect(deleteResource).not.toHaveBeenCalled();
+	});
 	it("keeps the Pod's proven decision through unbinding, association and contract withdrawal", async () => {
 		expect(
 			(sessionSandboxResourcesV1(declaredHost)[5] as V1Pod).metadata
