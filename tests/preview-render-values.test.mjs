@@ -16,10 +16,10 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseAllDocuments } from "yaml";
-import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
+import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 
 const chart = fileURLToPath(new URL("../deploy/ack/chart/", import.meta.url));
 const sha = "b".repeat(40);

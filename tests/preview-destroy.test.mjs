@@ -109,11 +109,11 @@ test("a p5 Helm inventory cannot authorize removal of cluster objects from other
 test("an explicitly confirmed prepare-only slot uses the ordinary UID-bound destroy receipt", (t) => {
 	const work = mkdtempSync(join(tmpdir(), "preview-prepared-destroy-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
-	const id = "p5",
-		namespace = "agent-infra-preview-" + id,
-		uid = "fixture-namespace-uid";
-	const key = "agent-infra.agora.io/",
-		control = "agent-infra-preview-control";
+	const id = "p5";
+	const namespace = "agent-infra-preview-" + id;
+	const uid = "fixture-namespace-uid";
+	const key = "agent-infra.agora.io/";
+	const control = "agent-infra-preview-control";
 	const stateFile = join(work, "state.json");
 	const repo = "AgoraIO-Extensions/agent-infra";
 	const put = (path, data, mode = 0o600) => {
