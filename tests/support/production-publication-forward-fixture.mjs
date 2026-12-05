@@ -912,6 +912,18 @@ async function workerRun(f, id, supplied, loseCompletion) {
 const fetchBefore = globalThis.fetch;
 
 async function observeProcessingWorker(f, id) {
+	const script = readFileSync(
+		asFile("deploy/ack/production-publication-admin-read.ts"),
+		"utf8",
+	);
+	const secret = configFor(f.candidateResources, "api").secret;
+	const input = readFileSync(join(f.root, "forward-ready-reader-input"));
+	const pendingReports = [0, 1].map(() => {
+		const child = readMountedPod(f, script, secret, input);
+		assert.equal(child.status, 0, child.stderr);
+		return JSON.parse(child.stdout);
+	});
+	write(join(f.root, "forward-before-worker-claim.json"), pendingReports);
 	const enteredRegistry = Promise.withResolvers();
 	const marker = join(f.root, "forward-unknown-observed");
 	const owned = await openApi(f, async () => {
@@ -1024,7 +1036,7 @@ function toLive(resource, ownership = false) {
 	return result;
 }
 
-async function mountedReader(f, pod, script, secret) {
+function readMountedPod(f, script, secret, input) {
 	const folder = join(f.root, "forward-pod");
 	mkdirSync(folder, { recursive: true });
 	for (const [file, value] of Object.entries(secret.data))
@@ -1041,7 +1053,7 @@ async function mountedReader(f, pod, script, secret) {
 		symlinkSync(storePackageReal, join(folder, "platform-store"), "dir");
 		symlinkSync(asFile("node_modules"), join(folder, "node_modules"), "dir");
 	}
-	const child = spawnSync(
+	return spawnSync(
 		process.execPath,
 		[
 			"--import",
@@ -1052,7 +1064,7 @@ async function mountedReader(f, pod, script, secret) {
 			script,
 		],
 		{
-			input: readFileSync(0),
+			input,
 			encoding: "utf8",
 			env: {
 				...process.env,
@@ -1065,17 +1077,29 @@ async function mountedReader(f, pod, script, secret) {
 			},
 		},
 	);
+}
+
+async function mountedReader(f, pod, script, secret) {
+	const input = readFileSync(0);
+	const child = readMountedPod(f, script, secret, input);
 	process.stderr.write(child.stderr ?? "");
 	if (child.status !== 0) return child.status ?? 1;
 	const drift = process.env.FORWARD_DRIFT;
 	const pending = pendingWorker(f);
 	const frozen = join(f.root, "forward-first-snapshot.json");
 	let report = JSON.parse(child.stdout);
+	if (
+		drift === "processing-readback" &&
+		adopted(f) &&
+		report.candidate.status === "prepared"
+	)
+		writeFileSync(join(f.root, "forward-ready-reader-input"), input);
 	if (drift === "processing-readback" && report.candidate.counts.unknown > 0) {
 		assert.equal(report.candidate.status, "active");
 		assert.equal(report.candidate.operationStatus, "processing");
 		assert.equal(report.candidate.counts.unknown, 1);
 		trace(f, `unknown from active Worker ${pod}`);
+		write(join(f.root, `forward-claim-${pod}.json`), report);
 		if (pod.endsWith("-1"))
 			writeFileSync(join(f.root, "forward-unknown-observed"), "");
 	}

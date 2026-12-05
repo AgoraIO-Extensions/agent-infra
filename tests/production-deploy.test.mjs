@@ -1449,6 +1449,52 @@ for (const scenario of [
 				events().indexOf("worker run next-codex-r2") <
 					events().indexOf("signed activate next-opencode"),
 			);
+			const {
+				executeForwardBatch,
+				forwardSelectedStates,
+				requireForwardReadback,
+			} = await import("../deploy/ack/production-publication-forward.ts");
+			const readSample = (file) =>
+				JSON.parse(readFileSync(join(h.root, file), "utf8"));
+			const prepared = {
+				originals: plan.before.originals,
+				newPublication: plan.before.candidate,
+				apiReplicas: 2,
+			};
+			const beforeClaim = requireForwardReadback(
+				readSample("forward-before-worker-claim.json"),
+				prepared,
+				true,
+			);
+			assert.equal(beforeClaim.candidate.operationStatus, "pending");
+			assert.equal(beforeClaim.candidate.counts.unknown, 0);
+			const claimed = () =>
+				requireForwardReadback(
+					[0, 1].map((index) =>
+						readSample(`forward-claim-agent-infra-api-fixture-${index}.json`),
+					),
+					prepared,
+					true,
+				);
+			assert.equal(
+				claimed().candidate.operationId,
+				beforeClaim.candidate.operationId,
+			);
+			assert.equal(claimed().candidate.counts.unknown, 1);
+			assert.equal(claimed().originals[3].status, "prepared");
+			const posts = [];
+			await assert.rejects(
+				executeForwardBatch(
+					forwardSelectedStates(beforeClaim),
+					async () => claimed(),
+					async (_, target) => {
+						posts.push(target.publicationId);
+					},
+					() => {},
+				),
+				/an original publication has unknown target outcomes/u,
+			);
+			assert.deepEqual(posts, []);
 			return;
 		}
 		if (divergentReadbacks) {

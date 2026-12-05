@@ -588,9 +588,11 @@ export async function executeForwardBatch(
 	observe: (event: ForwardReceipt["publications"][number]) => void,
 ) {
 	let batch = await read();
-	forwardCheck(targets.length === 4 && forwardSelectedStates(batch).every((state, index) =>
+	const initial = forwardSelectedStates(batch);
+	forwardCheck(targets.length === 4 && initial.every((state, index) =>
 		state.publicationId === targets[index]?.publicationId && (state.status !== "prepared" || state.workerReady)),
 		"API and Worker did not adopt the full batch");
+	forwardCheck(initial.every(state => state.counts.unknown === 0), "an original publication has unknown target outcomes");
 	for (const [index, target] of targets.entries()) {
 		const state = forwardSelectedStates(batch)[index]!;
 		const event = (action: ForwardReceipt["publications"][number]["action"]) => observe({ publicationId: target.publicationId, action });
