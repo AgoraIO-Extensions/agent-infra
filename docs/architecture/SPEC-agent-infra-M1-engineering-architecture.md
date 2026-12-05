@@ -148,10 +148,18 @@ flowchart LR
 变更随 chart values/私有输入进入同一 release 记录，应用不再依赖 Helm 外的脚本对配置 Secret 做原地替换。
 数据库和 Directory 的迁移由同一 release 的启用 hooks 按既定顺序执行。
 
-该部署单元的安装和升级唯一使用 `helm upgrade --install agent-infra ... --namespace agent-infra --atomic --wait`，
-保持 Platform 与 Directory 的迁移 hooks 开启；不得通过 `--no-hooks`、`--post-renderer`、`--reuse-values`、
-临时 `--set` 或对 release 对象执行 `kubectl patch/replace` 绕过 chart。生产切换前使用独立验收 host，切换到
+该部署单元的常规安装和升级唯一使用 `helm upgrade --install agent-infra ... --namespace agent-infra --atomic --wait`，
+保持 Platform 与 Directory 的迁移 hooks 开启。禁止通过 `--post-renderer`、`--reuse-values`、临时 `--set`
+或对 release 对象执行 `kubectl patch/replace` 绕过 chart。生产切换前使用独立验收 host，切换到
 生产 host 必须是具名 owner 窗口中的显式步骤，且以当前 cluster/namespace/release/source/CAS 回读为准。
+
+仅[工作流 Spec §10.3.3](SPEC-ai-native-development-workflow.md#1033-标准模板发布的管理员准备与前进发布)
+的管理员准备可沿受保护执行器的固定入口使用 `--no-hooks`，保留 `--atomic --wait`。
+该入口只升级当前已部署的同一 release，保持 App 版本、source、镜像 Digest（含 SDK）、API/Worker 配置和迁移历史不变。
+Plan 冻结已部署 revision、来源、已应用迁移证据和实际写集，Apply 在首笔写入前逐项复核。
+存在待执行迁移或必须运行的其他 hooks，或无法确认来源或迁移历史时拒绝。
+升级及原子失败回退的实际写入仅限受审的 Web 管理员 Exact 入口、对应 Web 滚动及必要的 Helm revision 记录。
+回退目标及写集须在首笔写入前确认。调用方只选择受审用途，执行器固定命令及参数。
 
 本部署单元与旧的 `agent-infra-d-ws-1103` lane 并行存在一段受控窗口。用户已确定 A1：切换不迁移旧 lane 的
 数据库、Agent、Session、消息、快照或 PVC；用户在新 lane 重新登录并重新创建资源。旧 lane 停用后保留 3–7 天，
@@ -5694,8 +5702,9 @@ main 提交的 `deploy/ack/chart`，values 来自部署仓库的环境数据与�
 标签、release/CAS、镜像 Digest、迁移历史和 hooks 的检查，再按 [§4.1.1](#411-正式-helm-native-部署单元) 的 Helm 参数与 hooks 约束升级
 `agent-infra` release；具体用法见[生产部署执行器说明](../../deploy/ack/PRODUCTION-DEPLOY.md)。
 
-生产迁移 hooks 必须保持启用；Platform 与 Directory 的迁移在应用 rollout 前按 chart 声明执行。升级失败由 Helm 的
-`--atomic` 恢复该 release 的上一版；owner 仍须回读 release、Pod、镜像、配置 Secret UID/RV 和迁移状态，不能把
+生产安装与升级按 chart 声明在应用 rollout 前执行 Platform 与 Directory 迁移 hooks。
+仅 [§4.1.1](#411-正式-helm-native-部署单元) 的管理员准备适用固定例外，并按该条款核对升级和原子回退的写入范围。
+升级失败由 Helm 的 `--atomic` 恢复该 release 的上一版；owner 仍须回读 release、Pod、镜像、配置 Secret UID/RV 和迁移状态，不能把
 rollback 当作旧 lane 数据恢复。当前 lane 的 A1 数据不进入新 release，旧 lane 停用后的 3–7 天保留窗口由单独的
 下线流程负责。任何需要生产 host、DNS、外部 Connection 或业务验收的步骤都属于现场 owner 门禁，不由源码 PR 代签。
 

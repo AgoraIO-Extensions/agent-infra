@@ -456,7 +456,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   分支、旧提交或不匹配的提交一律拒绝。部署仓库变更合入 `main` 前按该仓库规则完成独立评审，
   合入即批准日常配置部署。本仓库的 `version` 只接受 `vX.Y.Z`：tag source 必须在 main，
   且成功的同 attempt `Publish images` 回执完整、可读，所有渲染镜像均已同步到内部 Registry。
-  创建正式 tag 即批准日常版本发布，以下三类变更另经审批 Environment。空版本从生产已部署 revision 的
+  创建正式 tag 即批准日常版本发布，符合下方审批条件的变更另经审批 Environment。空版本从生产已部署 revision 的
   `deploymentRelease` 读回版本与镜像；旧 release 首次迁移须逐镜像核对现场与迁移回执一致，
   不从 `lane.json` 推断版本。较新的 failed/pending revision 须先由部署 owner 处置。
   计划绑定生产 revision 与发布回执，Apply 重新解析且必须一致。
@@ -496,10 +496,11 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   预检证据、已采纳的模板验证与实测容量结果独立保存。同步回执只列变化的相对路径和 SHA-256，
   删除项记录原内容摘要。
 - **命令**：只开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟和 `rollback`。
+  `deploy` 的管理员准备和前进发布适用 [§10.3.3](#1033-标准模板发布的管理员准备与前进发布)。
   `destroy` 继续由部署负责人人工执行。其余运维命令（`publication-status`、`publication-resume`、
   `reconcile-status`、`scanner`、`warm-nodes`、`cache-plan`、`test`）同样由部署负责人人工执行，
   迁入本仓库后也不加入执行器。
-- **审批模式**按开发和正式发版阶段配置。以下三种情况都经过 `production-approval`。开发阶段
+- **审批模式**按开发和正式发版阶段配置。以下情况都经过 `production-approval`。开发阶段
   将 required reviewers 留空，正式发版前将部署负责人配置为 required reviewer。两个 Environment 都只允许 `main`。
   批准后、写入前重新做只读检查；出现计划阶段没有、因而未获批准的新情况时拒绝写入：
   1. 本次部署的 App source 含数据库尚未应用的迁移，或数据库已应用的迁移比该 source 新；
@@ -507,6 +508,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
      完成后在部署仓库 revert 对应提交；
   3. 本次部署会滚动 API 或 Worker，且部署前只读检查到进行中（submitted 或 processing）的会话执行。
      检查只报告数量，不输出 Session 或 Execution 标识；检查失败按需要批准处理。
+  4. [§10.3.3](#1033-标准模板发布的管理员准备与前进发布) 的管理员准备或前进发布。
 - **并发**：同一时间只允许一次部署运行，后续运行排队，不并行写集群。
 - **回执**：每次运行把 Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
@@ -555,6 +557,52 @@ Environment、准入、RBAC 和集群内专用合成材料。保护边界由受�
 回读。清理以原创建 UID 为限，再回读原共享路由。执行器没有 namespace、配额、
 PVC 或数据库写权限。
 固定对象、装配门禁和交接见[专用接收端恢复清单](../../deploy/ack/external-service-acceptance/README.md)。
+
+#### 10.3.3 标准模板发布的管理员准备与前进发布
+
+原 `resume` 仅接续原获批运行中同一批发布记录。原绑定与实际准入引用不一致时，`resume` 在首次激活前拒绝。
+此时可先准备新发布 ID，再另行批准前进发布。两阶段分别从受保护 `main` 运行正式 Plan、审批、Apply 和
+只读 `verify`，使用 `production` Environment、`production-approval`、原生产写入队列和各环节既有身份。
+计划绑定具名、独立评审的环境声明、执行器及部署仓库来源、原运行与制品、当前实装 revision、发布状态和本阶段允许的差异。
+批准后在首笔写入前重新核对来源、身份、原数据和完整渲染差异。缺证、漂移、差异超范围或身份不可用即停止。
+执行器仅接受具名用途及声明的目标。历史 `resume` 继续用原历史源码与制品重建计划，普通部署沿原发布门禁。
+
+**管理员准备。** 适用于 Helm 已应用、原批次至少有一项绑定错误且无法沿原 ID 激活的生产部署。
+部署沿[工程 Spec §4.1.1](SPEC-agent-infra-M1-engineering-architecture.md#411-正式-helm-native-部署单元) 的固定 Helm 入口。
+Helm 值、正式渲染及实装对象的允许差异仅限具名发布 ID 对应的 Web 管理员入口和必要的发布元数据。
+Plan 冻结实际写入的对象、操作及预期副作用，Apply 在首笔写入前复核升级和原子回退的执行路径及其完整写集。
+部署写入限于上述入口、对应 Web 滚动及必要的 Helm revision 记录。外管授权追加和新 ID 准备各沿下文具名入口执行。
+禁止执行迁移 Hook、通用 Apply 的补测或其他越界写入。即使渲染差异符合范围，仍须在写前拒绝无法确认或超出计划的副作用。
+入口沿现有 origin、TLS 主机与证书校验、源 CIDR 和 POST 约束，路径必须是该 ID 的 `prepare-automatic` 或
+`revoke-automatic` Exact 路径。可用新 ID 替换已完成项的管理员槽位，保留待处理原记录的精确入口。
+逐项核对四个自动执行选择、原授权和执行材料、App source/镜像及 SDK digest、模型和运行配置、算力、预算与 PVC 相等。
+Plan 冻结原四项的状态、批准绑定和请求摘要、实际目录、激活与 outbox 计数。首写前及准备完成后逐项只读复核，
+写后每项每字段均与冻结基线相等才可报告成功。原绑定错误项按冻结的持久记录比较，回执保留其引用偏差和未激活状态。
+新绑定独立核对实际准入。原 `resume` 仍要求原绑定与实际准入一致。
+此阶段禁止迁移目录、请求 `activate-automatic` 或 `run-automatic`、启动验收任务或补测模型。
+只有来源、实际运行配置、容量及验证均相等且证据仍有效时才能复用原测量，否则停止。
+
+沿已评审的正式渲染入口取完成 SDK 投影的 API 配置，以对应 App 的实际 admission 算法和有效验证规范计算授权引用。
+Codex SDK 的绑定含实际 transport。原始配置 AST 的五字段计算不能作为授权来源。
+根据冻结的实装 revision 核对 API Deployment 身份、Pod 模板及预期副本数，本例为两个。
+沿现有只读验证能力逐个核对归属该部署且就绪的预期副本，以实际装载配置与独立计算的准入引用比对。
+缺少任一预期副本、归属或修订偏差、无法读取或引用不一致时，拒绝批准新绑定。
+原外管发布授权维护方仅为已登记且未使用的新 ID 追加该绑定，保留原材料及旧绑定。
+原真实 active 系统管理员以当前发布资格通过已实装的 Exact 入口准备新记录，沿现有受保护渠道核对用途、身份、授权期限和审计。
+部署执行身份保持原权限。准备响应不明时只按同一 ID 查询，直至确认实际状态或记录待核实。
+成功回执须记录实装 revision、Exact 路径、新 ID 的 prepared 状态及引用与实际 API 一致，以及旧四项回查结果。
+同时核对新 ID 未被选中、无激活和 outbox，如实记录 WorkerReady。回执记录所复用的测量及写后验证结果。
+
+**前进发布。** 独立 Plan 绑定已完成的管理员准备回执、实装 revision 及原运行，分别记录当前 Helm 选择、
+实际 DB 目录前序和新批准目标。Plan 与 Apply 首写前逐项核对全批状态、绑定及实际目录。
+新声明只允许切换已准备的新 ID 的自动执行选择及必要发布元数据，其余选择和上述运行边界逐项比对。
+实装 API 与 Worker 接受相同绑定后，以实际目录为前序按
+[工程 Spec §10.4.2](SPEC-agent-infra-M1-engineering-architecture.md#1042-标准模板自动发布) 执行 CAS 激活。
+同批其他待续做项沿原 ID 执行，已完成项只读回查，原错误项保持不动，待切换确认后才可沿保留的 Exact 入口撤销。
+中断后按各自原 ID 核实实际状态、目录和操作进度。回执记录逐项执行、未完成项及最终验证结果。
+
+两阶段的公开回执绑定实际运行、attempt、源码、计划制品及其摘要。签名、批准材料、凭据、原始渲染与实际配置
+沿原受保护渠道处理。准备、激活和业务验收分别留证，独立现场验收按 [§10.2](#102-现场-ac-签收与版本回归) 签收。
 
 ### 10.4 标准镜像同步
 
