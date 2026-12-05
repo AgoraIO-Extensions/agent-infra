@@ -40,14 +40,19 @@ const size = (path: string, n: number) => `size(${path}) == ${n}`;
 
 // Compare declared fields against the typed CEL object. Map-valued selectors,
 // annotations and labels need equality on the entire map to exclude extra keys.
-function declaredFields(path: string, value: unknown): string[] {
+// Closed objects check their keys separately and keep typed comparisons for their values.
+function declaredFields(
+	path: string,
+	value: unknown,
+	closedObjects = false,
+): string[] {
 	if (Array.isArray(value)) {
 		if (value.every((entry) => typeof entry === "string"))
 			return [equal(path, value)];
 		return [
 			size(path, value.length),
 			...value.flatMap((entry, index) =>
-				declaredFields(`${path}[${index}]`, entry),
+				declaredFields(`${path}[${index}]`, entry, closedObjects),
 			),
 		];
 	}
@@ -60,9 +65,14 @@ function declaredFields(path: string, value: unknown): string[] {
 			!Object.hasOwn(value, "matchLabels"))
 	)
 		return [equal(path, value)];
-	return Object.entries(value).flatMap(([key, entry]) =>
-		declaredFields(`${path}.${key}`, entry),
-	);
+	return [
+		...(closedObjects
+			? [`dyn(${path}).all(key, key in ${literal(Object.keys(value))})`]
+			: []),
+		...Object.entries(value).flatMap(([key, entry]) =>
+			declaredFields(`${path}.${key}`, entry, closedObjects),
+		),
+	];
 }
 
 function deploymentChecks(object: Declaration) {
@@ -95,7 +105,7 @@ function deploymentChecks(object: Declaration) {
 		empty("object.spec.selector.matchExpressions"),
 		...declaredFields("object.spec.template.metadata", metadata),
 		...declaredFields(p, pod),
-		...declaredFields(`${p}.securityContext`, securityContext),
+		...declaredFields(`${p}.securityContext`, securityContext, true),
 		...["hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace"].map(
 			(field) => off(`${p}.${field}`),
 		),

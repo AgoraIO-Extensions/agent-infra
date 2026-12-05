@@ -120,6 +120,36 @@ test("installer render binds only non-secret writer operations and the fixed can
 	assert.equal(workflow.concurrency["cancel-in-progress"], false);
 });
 
+test("the receiver Deployment policy closes each Pod security context to the reviewed fields", () => {
+	const writer = writerIdentity("10", "20");
+	const uid = "12345678-1234-1234-1234-123456789abc";
+	const policy = bootstrapObjects(uid, writer).find(
+		(object) =>
+			object.kind === "ValidatingAdmissionPolicy" &&
+			object.metadata.name === "ack-4438-receivers-deployment",
+	);
+	assert.ok(policy && "spec" in policy && "validations" in policy.spec);
+	const validations = policy.spec.validations.filter(
+		({ message }) =>
+			message === "Receiver object differs from the reviewed declaration",
+	);
+	assert.equal(validations.length, 2);
+	for (const { expression } of validations) {
+		assert.ok(
+			expression.includes(
+				'dyn(object.spec.template.spec.securityContext).all(key, key in ["runAsNonRoot","runAsUser","runAsGroup","seccompProfile"])',
+			),
+			"rejects Pod security settings outside the reviewed field set",
+		);
+		assert.ok(
+			expression.includes(
+				'dyn(object.spec.template.spec.securityContext.seccompProfile).all(key, key in ["type"])',
+			),
+			"rejects unreviewed nested security settings",
+		);
+	}
+});
+
 test("installation evidence binds ingress inputs and issuer spec independently of cleanup approval", () => {
 	const metadata = {
 		name: controllerDeployment,
