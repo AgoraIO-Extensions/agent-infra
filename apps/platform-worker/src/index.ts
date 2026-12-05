@@ -229,6 +229,11 @@ interface StartOptions {
 	savedKeyCandidatesGateway?: PlatformWorkerInternalGatewayServerOptionsV1;
 }
 
+interface PrimaryWorker {
+	readonly listening?: Promise<void> | undefined;
+	stop(): void | Promise<void>;
+}
+
 function preparePlatformWorker(options: StartOptions) {
 	const log = options.log ?? console.info;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -265,6 +270,13 @@ function preparePlatformWorker(options: StartOptions) {
 		return closing;
 	}
 
+	function markReady() {
+		if (closing) return;
+		heartbeat = setInterval(() => undefined, options.heartbeatMs ?? 60_000);
+		log(JSON.stringify({ service: platformWorkerService, status: "ready" }));
+		ready = true;
+	}
+
 	return {
 		start() {
 			const gatewayOptions =
@@ -284,12 +296,12 @@ function preparePlatformWorker(options: StartOptions) {
 					options.maintenanceTerminal.attach,
 				);
 			}
-			heartbeat = setInterval(() => undefined, options.heartbeatMs ?? 60_000);
-			log(JSON.stringify({ service: platformWorkerService, status: "ready" }));
-			ready = true;
+			const listening = gateway?.listening.then(markReady);
+			if (!listening) markReady();
 			return {
 				nativeMetadataGatewayServer: gateway?.server,
 				modelDirectoryGatewayServer: gateway?.server,
+				listening,
 				stop,
 			};
 		},
@@ -300,7 +312,9 @@ function preparePlatformWorker(options: StartOptions) {
 export function startPlatformWorker(options: StartOptions = {}) {
 	const primary = preparePlatformWorker(options);
 	try {
-		return primary.start();
+		const worker = primary.start();
+		void worker.listening?.catch(() => primary.stop()).catch(() => undefined);
+		return worker;
 	} catch (error) {
 		void primary.stop().catch(() => undefined);
 		throw error;
@@ -309,12 +323,13 @@ export function startPlatformWorker(options: StartOptions = {}) {
 
 export async function startPlatformWorkerFromDeploymentV1(
 	options: {
-		readonly startPrimary?: () => { stop(): void | Promise<void> };
+		readonly startPrimary?: () => PrimaryWorker;
 		readonly startWorkload?: () => Promise<{ stop(): Promise<void> }>;
 	} = {},
 ) {
 	const primary = (options.startPrimary ?? startPlatformWorker)();
 	try {
+		if (primary.listening) await primary.listening;
 		const workload = await (
 			options.startWorkload ?? startPlatformWorkloadWorkerFromDeploymentV1
 		)();
@@ -346,7 +361,7 @@ export async function startPlatformWorkerFromDeploymentV1(
 
 export async function startPlatformWorkerFromDeploymentV2(
 	options: {
-		readonly startPrimary?: () => { stop(): void | Promise<void> };
+		readonly startPrimary?: () => PrimaryWorker;
 		readonly startWorkload?: (
 			observability: ReturnType<typeof startObservability>,
 		) => Promise<{ stop(): Promise<void> }>;
@@ -368,7 +383,7 @@ export async function startPlatformWorkerFromDeploymentV2(
 	} = {},
 ) {
 	let startingObservability: ReturnType<typeof startObservability> | undefined;
-	let primary: { stop(): void | Promise<void> };
+	let primary: PrimaryWorker | undefined;
 	try {
 		startingObservability = startObservability({
 			service: platformWorkerService,
@@ -381,7 +396,11 @@ export async function startPlatformWorkerFromDeploymentV2(
 		});
 		configureStoreQueryObservability({ observability: startingObservability });
 		primary = (options.startPrimary ?? startPlatformWorker)();
+		if (primary.listening) await primary.listening;
 	} catch (error) {
+		await Promise.resolve()
+			.then(() => primary?.stop())
+			.catch(() => undefined);
 		await Promise.allSettled([
 			Promise.resolve().then(options.closeDeployment),
 			Promise.resolve().then(() => startingObservability?.close()),

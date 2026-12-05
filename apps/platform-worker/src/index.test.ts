@@ -1,6 +1,10 @@
+import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:net";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -335,6 +339,59 @@ describe("platform worker lifecycle", () => {
 			expect(closeDeployment).toHaveBeenCalledOnce();
 		},
 	);
+
+	it("closes acquired resources exactly once when the CLI cannot bind the gateway", async () => {
+		const occupied = createServer().listen(0, "127.0.0.1");
+		try {
+			await once(occupied, "listening");
+			const address = occupied.address();
+			if (!address || typeof address === "string")
+				throw new Error("Missing port");
+			const deployment = `data:text/javascript,${encodeURIComponent(`
+				export async function createPlatformNativeMetadataGatewayOptionsV1() {
+					console.info("shared directory opened");
+					return {
+						port: ${address.port},
+						hostname: "127.0.0.1",
+						app: { fetch: async () => new Response(null, { status: 404 }) },
+						close: async () => console.info("gateway released"),
+					};
+				}
+				export async function createPlatformWorkloadWorkerOptionsV1() {
+					console.info("workload startup attempted");
+					await new Promise(() => {});
+				}
+				export async function closePlatformWorkerSharedDeploymentV1() {
+					console.info("shared directory released");
+				}
+			`)}`;
+			const run = promisify(execFile)(
+				process.execPath,
+				[
+					"--import",
+					"tsx",
+					fileURLToPath(new URL("./index.ts", import.meta.url)),
+				],
+				{
+					cwd: fileURLToPath(new URL("..", import.meta.url)),
+					env: {
+						PATH: process.env.PATH,
+						PLATFORM_WORKER_DEPLOYMENT_MODULE: deployment,
+					},
+					timeout: 10_000,
+				},
+			);
+			await expect(run).rejects.toMatchObject({
+				code: 1,
+				stdout:
+					"shared directory opened\ngateway released\nshared directory released\n",
+				stderr:
+					"Platform Worker failed to start; check deployment configuration\n",
+			});
+		} finally {
+			await new Promise<void>((resolve) => occupied.close(() => resolve()));
+		}
+	}, 15_000);
 
 	it.each([
 		"maintenance factory",

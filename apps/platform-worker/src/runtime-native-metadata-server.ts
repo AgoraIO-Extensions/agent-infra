@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import {
 	createServer,
 	type IncomingMessage,
@@ -228,12 +229,16 @@ export function startPlatformWorkerNativeMetadataGatewayServerV1(
 	server.headersTimeout = 15_000;
 	server.requestTimeout = 15_000;
 	server.listen(options.port ?? 3_004, options.hostname);
+	const listening = once(server, "listening").then(() => undefined);
 	let closing: Promise<void> | undefined;
 	return {
 		server,
+		listening,
 		stop() {
 			closing ??= Promise.resolve().then(async () => {
 				lifetime.abort();
+				// Wait for a pending bind before closing. Startup observes bind failures.
+				await listening.catch(() => undefined);
 				const listenerClosed = new Promise<void>((resolve, reject) => {
 					server.close((error) => {
 						if (
