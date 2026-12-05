@@ -11,13 +11,14 @@
   安装器只读该提交的槽位、安装及证书声明与现役共享准入基线。
 - 在受保护 private inbox 中保留该槽获准的 Bitbucket AI/helm 仅读仓库 key 和已核对的
   `known_hosts` 原文件。核对 Bitbucket 登记的只读权限和该 key 的 OpenSSH 公钥指纹。
-  安装器比对指纹，用严格主机校验读取固定仓库的远端 main。
+  安装器比对指纹、受保护 SSH 来源及 checkout origin，用严格主机校验读取远端 main。
 - 在同一 inbox 放置 0600 JSON 描述文件。字段见下表。直接引用获准原文件的绝对路径，
   目录由当前运维账号独占。安装者认证及目标 UID 来自已有运维回执和当前只读核对。
 
 | 字段 | 值 |
 | --- | --- |
 | `slot` | 本次选定槽位 |
+| `repository` | 既有获准来源的标准 `ssh://` 地址，固定 AI/helm 仅读仓库 |
 | `privateSource` | 已审合的私有 helm main 完整 SHA |
 | `installerSha256`、`installerGroupsSha256` | 原安装者用户名与排序后 groups 紧凑 JSON 的 SHA-256 |
 | `controlUid`、`legacyUid` | 控制 namespace 和现役共享 `agent-infra-preview-p1-deploy-scope` Policy 的实际 UID |
@@ -28,19 +29,23 @@
 ## 执行与回读
 
 在所选槽位的写队列空闲时执行。选择准确 public main SHA、私有 checkout、原 kubeconfig、描述文件
-和仓库外的本次运维回执路径。以下变量使用已核值。
+和仓库外的运维回执路径。选一个 inbox 中尚不存在的 `$plan` 路径。以下变量使用已核值。
 
 ```bash
 umask 077
 export AGENT_INFRA_KUBECONFIG
-node deploy/ack/preview-input-installation.ts plan "$slot" "$helm_root" "$public_sha" "$descriptor" >"$plan"
+node deploy/ack/preview-input-installation.ts plan "$slot" "$helm_root" "$public_sha" "$descriptor" "$plan"
 node deploy/ack/preview-input-installation.ts apply "$slot" "$helm_root" "$public_sha" "$descriptor" "$plan" >"$receipt"
-node deploy/ack/preview-input-installation.ts readback "$slot" "$helm_root" "$public_sha" "$descriptor" "$receipt"
+node deploy/ack/preview-input-installation.ts readback "$slot" "$helm_root" "$public_sha" "$descriptor" "$plan" "$receipt"
 ```
 
-计划列出准确来源、目标、现有对象 UID 与待创建对象。执行前重新核对该计划及安装者权限。
-中断后沿原计划回读或恢复。遇到 403、未知归属、UID 更替或无法读回时，由同一安装者检查原对象。
-命令按原名称检查未知写入，并保留 publisher 已投递的数据。
+stdout 只列来源、目标、对象 UID 与状态。命令将原共享策略 UID、resourceVersion、完整受影响表达式及
+拟议表达式保存在 inbox 的 0600 计划文件中。执行前复核原计划及安装者权限，在同槽位独立准入和 binding
+已完整回读后，用具名 JSON Patch 测试原 UID、resourceVersion 和表达式再更新共享策略。
+
+中断后沿原计划恢复。若 apply 输出回执丢失，readback 可以只带原计划路径，核对已完整落地的拟议表达式
+与同槽位对象。已有回执时一并传入，额外核对各个已安装对象的 UID。遇到 403、未知归属、UID 更替或
+无法读回时，由同一安装者检查原对象。命令按原名称检查未知写入，并保留 publisher 已投递的数据。
 
 | 安装对象 | 预期权限或行为 |
 | --- | --- |
@@ -51,6 +56,6 @@ node deploy/ack/preview-input-installation.ts readback "$slot" "$helm_root" "$pu
 | creator、deploy-scope、resource-scope 与日志准入 | `Fail` 策略及 `Deny` binding。共享 p1 deploy-scope 保留原验证，逐条补入本槽位的完整有限判断 |
 
 回执 `installed` 对应已回读的安装对象和具名授权。若同槽位其它工作已启用业务材料供应，
-依旧按`PREVIEW-DEPLOY-MATERIALS.md` 中的非 Git 材料入口供应。实际发布方接着用受保护
+依旧按 `PREVIEW-DEPLOY-MATERIALS.md` 中的非 Git 材料入口供应。实际发布方接着用受保护
 `Deploy preview` 的 `prepare-namespace` 读取真实工作负载 namespace UID，再按候选计划供应
 Session ECI、网络证据和业务材料。现场安装证据与候选部署回执关联到实际发布 Issue。

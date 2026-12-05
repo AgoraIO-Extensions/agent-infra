@@ -79,13 +79,13 @@ const target = "(request.operation == 'DELETE' ? oldObject : object)";
 const currentWrite = ["CREATE", "UPDATE"];
 const lifecycle = [...currentWrite, "DELETE"];
 
-export function deployRoute(slot: InputSlot) {
+export function deployMatch(slot: InputSlot) {
 	const namespace = namespaceFor(slot);
-	return [
+	return `${active} && (${[
 		`(request.resource.resource == 'namespaces' && ${target}.metadata.name == '${namespace}')`,
 		`(request.resource.resource == 'rolebindings' && request.namespace == '${namespace}')`,
 		`(request.resource.resource == 'imagecaches' && ${target}.metadata.name.matches('^${namespace}-cache-[0-9a-f]{20}$'))`,
-	].join(" || ");
+	].join(" || ")})`;
 }
 
 export function deployValidations(profile: GuardProfile) {
@@ -189,7 +189,7 @@ function deployment(profile: GuardProfile): AdmissionSpec {
 				rule(["eci.alibabacloud.com"], ["imagecaches"], lifecycle),
 			],
 		},
-		matchConditions: [condition("selected-preview-writer", `${active} && (${deployRoute(profile.slot)})`)],
+		matchConditions: [condition("selected-preview-writer", deployMatch(profile.slot))],
 		validations: deployValidations(profile),
 	};
 }

@@ -1,21 +1,19 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { privateBytes } from "./private-input.ts";
 import {
 	admission,
 	control,
-	deployRoute,
+	deployMatch,
 	deployValidations,
 	installationObjects,
-	marker,
 	namespaceFor,
 	publisher,
-	rbac,
 	writer,
 	type GuardProfile,
 	type InputSlot,
@@ -35,7 +33,7 @@ const prefix = "agent-infra.agora.io/";
 const routeAnnotation = prefix + "preview-deploy-scope-slots";
 const legacyName = "agent-infra-preview-p1-deploy-scope";
 const publicRemote = "https://github.com/AgoraIO-Extensions/agent-infra.git";
-const privateRemote = "ssh://git@git.agoralab.co/ai/helm.git";
+const privateRepositoryPattern = /^ssh:\/\/git@([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)\/ai\/helm\.git$/u;
 const commit = /^[0-9a-f]{40}$/u;
 const uid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const name = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/u;
@@ -58,7 +56,9 @@ type ObjectReference = {
 	name: string;
 	uid: string | null;
 };
-type Plan = {
+type LegacyPredicates = { route: string; expressions: string[] };
+type LegacyBaseline = LegacyPredicates & { resourceVersion: string };
+type Receipt = {
 	slot: InputSlot;
 	namespace: string;
 	namespaceUid: string | null;
@@ -71,6 +71,7 @@ type Plan = {
 	state: "planned" | "installed";
 	objects: ObjectReference[];
 };
+type Plan = Receipt & { legacyBaseline: LegacyBaseline; proposed: LegacyPredicates };
 type Adapter = {
 	kube: Kube;
 	legacy: [KubeObject, KubeObject];
@@ -95,13 +96,25 @@ function reference(object: KubeObject, existing?: KubeObject): ObjectReference {
 		uid: existing?.metadata.uid ?? null,
 	};
 }
+function apiResource(object: KubeObject) {
+	const [group, version] = object.apiVersion.split("/");
+	const resource = {
+		Namespace: "namespaces",
+		Secret: "secrets",
+		Role: "roles",
+		RoleBinding: "rolebindings",
+		ClusterRole: "clusterroles",
+		ClusterRoleBinding: "clusterrolebindings",
+		ValidatingAdmissionPolicy: "validatingadmissionpolicies",
+		ValidatingAdmissionPolicyBinding: "validatingadmissionpolicybindings",
+	}[object.kind];
+	requireValue(resource, codes.source);
+	return { group: version ? group! : "", resource };
+}
 function locator(object: KubeObject) {
-	const group = object.apiVersion.split("/").length === 2 ? "." + object.apiVersion.split("/")[0] : "";
-	return [
-		object.kind.toLowerCase() + group,
-		object.metadata.name,
-		...(object.metadata.namespace ? ["-n", object.metadata.namespace] : []),
-	];
+	const { group, resource } = apiResource(object);
+	const { name, namespace } = object.metadata;
+	return [group ? `${resource}.${group}` : resource, name, ...(namespace ? ["-n", namespace] : [])];
 }
 function json<T>(raw: string): T {
 	try {
@@ -174,10 +187,13 @@ function routeLegacy(base: KubeObject, slots: InputSlot[], profile: Adapter["pro
 	for (const slot of slots) {
 		const allowed = deployValidations(profile(slot));
 		for (const [index, entry] of validations.entries()) {
-			entry.expression = `(${entry.expression}) || ((${deployRoute(slot)}) && (${allowed[index]!.expression}))`;
+			entry.expression = `(${entry.expression}) || ((${deployMatch(slot)}) && (${allowed[index]!.expression}))`;
 		}
 	}
 	return object;
+}
+function predicates(policy: KubeObject, route: string): LegacyPredicates {
+	return { route, expressions: policy.spec!.validations!.map(({ expression }) => expression) };
 }
 function legacyState(target: Target, io: Adapter) {
 	const [base, binding] = io.legacy;
@@ -199,8 +215,8 @@ function legacyState(target: Target, io: Adapter) {
 		current,
 		bindingUid: liveBinding.metadata.uid!,
 		active: slots.includes(target.profile.slot),
-		desired: routeLegacy(base, selected, profile),
-		selected,
+		baseline: { ...predicates(current, active ?? ""), resourceVersion: current.metadata.resourceVersion! },
+		proposed: predicates(routeLegacy(base, selected, profile), selected.join(",")),
 	};
 }
 
@@ -293,20 +309,49 @@ function verifyGrant(kube: Kube, slot: InputSlot) {
 	review(kube, writer, { group: "", resource: "namespaces", verb: "patch", name: "agent-infra" }, false);
 }
 function resourceAccess(kube: Kube, object: KubeObject, verb: "create" | "patch") {
-	const group = object.apiVersion.split("/").length === 2 ? object.apiVersion.split("/")[0]! : "";
+	const { group, resource } = apiResource(object);
 	const { namespace, name } = object.metadata;
 	review(
 		kube,
 		undefined,
 		{
 			group,
-			resource: object.kind.toLowerCase() + "s",
+			resource,
 			verb,
 			...(namespace ? { namespace } : {}),
 			...(verb === "patch" ? { name } : {}),
 		},
 		true,
 	);
+}
+
+function patchLegacy(kube: Kube, shared: KubeObject, baseline: LegacyBaseline, desired: LegacyPredicates) {
+	const operations = [
+		{ op: "test", path: "/metadata/uid", value: shared.metadata.uid },
+		{ op: "test", path: "/metadata/resourceVersion", value: baseline.resourceVersion },
+		...baseline.expressions.map((value, index) => ({
+			op: "test",
+			path: `/spec/validations/${index}/expression`,
+			value,
+		})),
+		...desired.expressions.map((value, index) => ({
+			op: "replace",
+			path: `/spec/validations/${index}/expression`,
+			value,
+		})),
+		shared.metadata.annotations
+			? { op: "add", path: `/metadata/annotations/${routeAnnotation.replace("/", "~1")}`, value: desired.route }
+			: { op: "add", path: "/metadata/annotations", value: { [routeAnnotation]: desired.route } },
+	];
+	kube(
+		["patch", ...locator(shared), "--type=json", "--patch-file=/dev/stdin", "-o", "name"],
+		JSON.stringify(operations),
+	);
+}
+
+function toReceipt(plan: Plan): Receipt {
+	const { legacyBaseline, proposed, ...receipt } = plan;
+	return receipt;
 }
 
 export function installPreviewInputs(operation: Operation, target: Target, io: Adapter, approved?: Plan): Plan {
@@ -368,13 +413,19 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		publicSource,
 		privateSource,
 	};
-	const plan: Plan = { ...header, state: "planned", objects: receipts };
+	const plan: Plan = {
+		...header,
+		state: "planned",
+		objects: receipts,
+		legacyBaseline: share.baseline,
+		proposed: share.proposed,
+	};
 	if (operation === "plan") return plan;
 	requireValue(
 		approved &&
 			(approved.state === "planned" || approved.state === "installed") &&
 			isDeepStrictEqual(
-				{ ...approved, objects: undefined, state: undefined },
+				{ ...toReceipt(approved), objects: undefined, state: undefined },
 				{ ...header, objects: undefined, state: undefined },
 			) &&
 			Array.isArray(approved.objects) &&
@@ -390,7 +441,24 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		codes.drift,
 	);
 
-	if (operation === "apply") {
+	const alreadyInstalled =
+		share.active &&
+		receipts.every((entry) => entry.uid) &&
+		isDeepStrictEqual(approved.proposed, predicates(share.current, share.baseline.route));
+	requireValue(
+		alreadyInstalled ||
+			(isDeepStrictEqual(approved.legacyBaseline, share.baseline) &&
+				isDeepStrictEqual(approved.proposed, share.proposed)),
+		codes.drift,
+	);
+	const verifyOwnedUids = (guardsOnly = false) => {
+		for (const [index, object] of desired.entries()) {
+			if (!guardsOnly || object.apiVersion === `${admission}/v1`)
+				requireValue(readOwned(object)?.metadata.uid === receipts[index]!.uid, codes.drift);
+		}
+	};
+
+	if (operation === "apply" && !alreadyInstalled) {
 		for (const [index, object] of desired.entries()) if (!receipts[index]!.uid) resourceAccess(kube, object, "create");
 		if (!share.active) resourceAccess(kube, share.current, "patch");
 		for (const [index, object] of desired.entries()) {
@@ -419,44 +487,42 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		}
 		requireValue(fence() === namespaceUid, codes.drift);
 		const current = legacyState(target, io);
+		requireValue(
+			current.bindingUid === share.bindingUid &&
+				isDeepStrictEqual(current.baseline, approved.legacyBaseline) &&
+				isDeepStrictEqual(current.proposed, approved.proposed),
+			codes.drift,
+		);
 		if (!current.active) {
-			requireValue(
-				current.current.metadata.resourceVersion === share.current.metadata.resourceVersion &&
-					current.bindingUid === share.bindingUid,
-				codes.drift,
-			);
+			verifyOwnedUids(true);
 			let failure: unknown;
 			try {
-				const next = {
-					...current.current,
-					spec: current.desired.spec,
-					metadata: {
-						...current.current.metadata,
-						annotations: {
-							...current.current.metadata.annotations,
-							[routeAnnotation]: current.selected.join(","),
-						},
-					},
-				};
-				delete next.status;
-				kube(["replace", "-f", "-", "-o", "name"], JSON.stringify(next));
+				patchLegacy(kube, current.current, approved.legacyBaseline, approved.proposed);
 			} catch (error) {
 				failure = error;
 			}
 			const after = legacyState(target, io);
-			if ((failure instanceof InstallationError && failure.message === codes.denied) || (!after.active && failure))
+			const saved = isDeepStrictEqual(approved.proposed, predicates(after.current, after.baseline.route));
+			if ((failure instanceof InstallationError && failure.message === codes.denied) || (!saved && failure))
 				throw failure;
+			requireValue(saved, codes.unknown);
 		}
 	}
 
 	const applied = legacyState(target, io);
 	requireValue(applied.bindingUid === share.bindingUid, codes.drift);
 	requireValue(applied.active && receipts.every((entry) => entry.uid), codes.incomplete);
+	requireValue(isDeepStrictEqual(approved.proposed, predicates(applied.current, applied.baseline.route)), codes.drift);
 	verifyGrant(kube, slot);
 	requireValue(fence() === namespaceUid, codes.drift);
-	for (const [index, object] of desired.entries())
-		requireValue(readOwned(object)?.metadata.uid === receipts[index]!.uid, codes.drift);
-	return { ...header, state: "installed", objects: receipts };
+	verifyOwnedUids();
+	return {
+		...header,
+		state: "installed",
+		objects: receipts,
+		legacyBaseline: applied.baseline,
+		proposed: applied.proposed,
+	};
 }
 
 function run(tool: string, args: string[], input?: string, options?: { cwd?: string; env?: NodeJS.ProcessEnv }) {
@@ -485,10 +551,16 @@ function upstream(remote: string, sha: string, ssh?: string) {
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_CONFIG_GLOBAL: "/dev/null",
 		GIT_TERMINAL_PROMPT: "0",
+		GIT_CONFIG_COUNT: "1",
+		GIT_CONFIG_KEY_0: "remote.reviewed-source.url",
+		GIT_CONFIG_VALUE_0: remote,
 		...(ssh ? { GIT_SSH_COMMAND: ssh } : {}),
 	};
 	requireValue(
-		run("git", ["ls-remote", "--exit-code", remote, "refs/heads/main"], undefined, { cwd: tmpdir(), env }) ===
+		run("git", ["ls-remote", "--exit-code", "reviewed-source", "refs/heads/main"], undefined, {
+			cwd: tmpdir(),
+			env,
+		}) ===
 			sha + "\trefs/heads/main",
 		codes.source,
 	);
@@ -504,12 +576,12 @@ function publicCheckout(sha: string) {
 	);
 	upstream(publicRemote, sha);
 }
-function privateCheckout(laneRoot: string, sha: string) {
+function privateCheckout(laneRoot: string, sha: string, repository: string, host: string) {
 	requireValue(commit.test(sha) && isAbsolute(laneRoot), codes.source);
 	const root = git(["-C", laneRoot, "rev-parse", "--show-toplevel"]);
 	requireValue(
 		realpathSync(laneRoot) === join(root, "agent-infra") &&
-			[privateRemote, "git@git.agoralab.co:ai/helm.git"].includes(git(["-C", root, "remote", "get-url", "origin"])) &&
+			[repository, `git@${host}:ai/helm.git`].includes(git(["-C", root, "remote", "get-url", "origin"])) &&
 			git(["-C", root, "rev-parse", "HEAD"]) === sha,
 		codes.source,
 	);
@@ -577,15 +649,10 @@ function selectedProfile(slot: InputSlot, read: (path: string) => string, storag
 		storageClass,
 	};
 }
-async function protectedFile(path: string) {
+function verifyProtectedParent(path: string) {
 	const inbox = realpathSync(join(homedir(), ".local/state/agent-infra/private/inbox"));
-	const file = lstatSync(path);
 	requireValue(
-		realpathSync(path) === path &&
-			path.startsWith(inbox + "/") &&
-			file.isFile() &&
-			file.nlink === 1 &&
-			(file.mode & 0o777) === 0o600,
+		isAbsolute(path) && path.startsWith(inbox + "/") && join(realpathSync(dirname(path)), basename(path)) === path,
 		codes.source,
 	);
 	for (let parent = dirname(path); parent.startsWith(inbox); parent = dirname(parent)) {
@@ -596,19 +663,25 @@ async function protectedFile(path: string) {
 		);
 		if (parent === inbox) break;
 	}
+}
+async function protectedFile(path: string) {
+	verifyProtectedParent(path);
+	const file = lstatSync(path);
+	requireValue(file.isFile() && file.nlink === 1 && (file.mode & 0o777) === 0o600, codes.source);
 	return await privateBytes(path);
 }
 
 async function main(args: string[]) {
-	const [operation, requested, laneRoot, publicSource, descriptorFile, planFile] = args;
+	const [operation, requested, laneRoot, publicSource, descriptorFile, planFile, receiptFile] = args;
 	const slot = inputSlot(requested);
 	const config = process.env.AGENT_INFRA_KUBECONFIG;
 	requireValue(
 		(operation === "plan" || operation === "apply" || operation === "readback") &&
-			args.length === (operation === "plan" ? 5 : 6) &&
+			(args.length === 6 || (operation === "readback" && args.length === 7)) &&
 			laneRoot &&
 			publicSource &&
 			descriptorFile &&
+			planFile &&
 			config &&
 			isAbsolute(config) &&
 			!process.env.GITHUB_ACTIONS,
@@ -616,9 +689,12 @@ async function main(args: string[]) {
 	);
 	publicCheckout(publicSource);
 	const descriptor = JSON.parse((await protectedFile(descriptorFile)).toString("utf8"));
+	verifyProtectedParent(planFile);
+	const privateHost = privateRepositoryPattern.exec(descriptor.repository)?.[1];
 	const keys = [
 		"slot",
 		"privateSource",
+		"repository",
 		"installerSha256",
 		"installerGroupsSha256",
 		"controlUid",
@@ -632,6 +708,7 @@ async function main(args: string[]) {
 		Object.keys(descriptor).length === keys.length &&
 			keys.every((key) => typeof descriptor[key] === "string") &&
 			descriptor.slot === slot &&
+			privateHost &&
 			commit.test(descriptor.privateSource) &&
 			uid.test(descriptor.controlUid) &&
 			uid.test(descriptor.legacyUid) &&
@@ -642,6 +719,7 @@ async function main(args: string[]) {
 		codes.source,
 	);
 	const privateSource: string = descriptor.privateSource;
+	const repository: string = descriptor.repository;
 	const keyFile: string = descriptor.keyFile;
 	const knownHostsFile: string = descriptor.knownHostsFile;
 	const key = await protectedFile(keyFile);
@@ -667,12 +745,12 @@ async function main(args: string[]) {
 		quote(knownHostsFile) +
 		" -i " +
 		quote(keyFile);
-	upstream(privateRemote, privateSource, ssh);
+	upstream(repository, privateSource, ssh);
 	requireValue(
 		key.equals(await protectedFile(keyFile)) && knownHosts.equals(await protectedFile(knownHostsFile)),
 		codes.source,
 	);
-	const readPrivate = privateCheckout(laneRoot, privateSource);
+	const readPrivate = privateCheckout(laneRoot, privateSource, repository, privateHost);
 	const kube: Kube = (commands, input) =>
 		run("kubectl", ["--kubeconfig", config, "--request-timeout=20s", ...commands], input);
 	const legacyDocuments = readPrivate("runners/preview-deploy-admission.yaml")
@@ -692,12 +770,30 @@ async function main(args: string[]) {
 	);
 	const profile = (slot: InputSlot) => selectedProfile(slot, readPrivate, descriptor.storageClass);
 	const sourceData = {
-		"helm-repository": Buffer.from(privateRemote).toString("base64"),
+		"helm-repository": Buffer.from(repository).toString("base64"),
 		"helm-deploy-key": key.toString("base64"),
 		"known-hosts": knownHosts.toString("base64"),
 	};
-	const approved = planFile ? (JSON.parse(readFileSync(planFile, "utf8")) as Plan) : undefined;
-	const receipt = installPreviewInputs(
+	const approved = operation === "plan" ? undefined : json<Plan>((await protectedFile(planFile)).toString("utf8"));
+	if (receiptFile && approved) {
+		const { objects, state, ...scope } = json<Receipt>(readFileSync(receiptFile, "utf8"));
+		const { objects: plannedObjects, state: plannedState, ...plannedScope } = toReceipt(approved);
+		requireValue(
+			state === "installed" &&
+				isDeepStrictEqual(scope, plannedScope) &&
+				Array.isArray(objects) &&
+				objects.every(
+					(entry, index) =>
+						entry.uid &&
+						uid.test(entry.uid) &&
+						(!plannedObjects[index]?.uid || plannedObjects[index]!.uid === entry.uid),
+				),
+			codes.drift,
+		);
+		approved.objects = objects;
+		approved.state = state;
+	}
+	const result = installPreviewInputs(
 		operation,
 		{
 			profile: profile(slot),
@@ -712,7 +808,9 @@ async function main(args: string[]) {
 		{ kube, legacy: legacyDocuments as Adapter["legacy"], profile },
 		approved,
 	);
-	console.log(JSON.stringify(receipt, null, 2));
+	if (operation === "plan")
+		writeFileSync(planFile, JSON.stringify(result, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+	console.log(JSON.stringify(toReceipt(result), null, 2));
 }
 
 if (import.meta.main) {
