@@ -170,13 +170,14 @@ function validateStepSecrets(errors, workflowName, jobName, step) {
 const DEPLOY_RUNNER = "agent-infra-deploy";
 const DEPLOY_JOB_PERMISSIONS = {contents: "read", actions: "read", "id-token": "write"};
 const DEPLOY_ADMISSION = "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'";
-const DEPLOY_APPLY_ADMISSION = "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' && ((inputs.command == 'deploy' && needs.candidate.result == 'success') || (inputs.command == 'rollback' && needs.candidate.result == 'skipped')) && (needs.approve.result == 'success' || (needs.approve.result == 'skipped' && needs.plan.outputs.approval_required == 'false'))";
+const DEPLOY_APPLY_ADMISSION = "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' && ((inputs.command == 'deploy' && inputs.resume == '' && needs.candidate.result == 'success') || ((inputs.command == 'rollback' || (inputs.command == 'deploy' && inputs.resume != '' && needs.plan.outputs.publication_resume != '')) && needs.candidate.result == 'skipped')) && (needs.approve.result == 'success' || (needs.approve.result == 'skipped' && needs.plan.outputs.approval_required == 'false'))";
 const DEPLOY_INPUT_ENV = {
   GH_TOKEN: "${{ github.token }}",
   DEPLOY_VERSION: "${{ inputs.version }}",
   DEPLOY_COMMAND: "${{ inputs.command }}",
   DEPLOY_HELM_COMMIT: "${{ inputs.helm_commit }}",
   DEPLOY_REVISION: "${{ inputs.revision }}",
+  DEPLOY_RESUME: "${{ inputs.resume }}",
   KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
   PRODUCTION_DEPLOY_IDENTITY: "${{ vars.PRODUCTION_DEPLOY_IDENTITY }}",
 };
@@ -199,6 +200,7 @@ const DEPLOY_STEPS = {
       ...DEPLOY_INPUT_ENV,
       PLANNED_DEPLOY_IDENTITY: "${{ needs.plan.outputs.deploy_identity }}",
       PLANNED_RELEASE: "${{ needs.plan.outputs.release_identity }}",
+      PLANNED_PUBLICATION_RESUME: "${{ needs.plan.outputs.publication_resume }}",
       PLANNED_HISTORY_RECEIPT: "${{ needs.plan.outputs.history_receipt_plan }}",
       PLANNED_HELM_COMMIT: "${{ needs.plan.outputs.helm_commit }}",
       PLANNED_REASONS: "${{ needs.plan.outputs.approval_reasons }}",
@@ -381,7 +383,7 @@ function validateDeployProduction(errors, workflows) {
     JSON.stringify(job?.steps ?? []) === JSON.stringify(DEPLOY_STEPS[phase]);
   if (deploy?.name !== "Deploy production" ||
       Object.keys(deploy?.on ?? {}).join() !== "workflow_dispatch" ||
-      Object.keys(inputs).sort().join() !== "command,helm_commit,revision,version" ||
+      Object.keys(inputs).sort().join() !== "command,helm_commit,resume,revision,version" ||
       JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback"]) ||
       !sameObject(deploy?.permissions, {}) ||
       !sameObject(deploy?.concurrency, {
@@ -390,10 +392,12 @@ function validateDeployProduction(errors, workflows) {
       }) ||
       Object.values(jobs).some(job => job.concurrency !== undefined) ||
       Object.keys(jobs).sort().join() !== "apply,approve,candidate,plan" ||
-      jobs.plan?.if !== DEPLOY_ADMISSION ||
+      jobs.plan?.if !== DEPLOY_ADMISSION + " && github.ref_protected" ||
+      jobs.plan?.outputs?.publication_resume !== "${{ steps.plan.outputs.publication_resume }}" ||
+      jobs.candidate?.if !== "inputs.command == 'deploy' && inputs.resume == ''" ||
       !deployJobValid(jobs.plan, "plan") ||
       JSON.stringify(jobs.approve?.needs) !== JSON.stringify(["plan", "candidate"]) ||
-      jobs.approve?.if !== "!cancelled() && needs.plan.result == 'success' && ((inputs.command == 'deploy' && needs.candidate.result == 'success') || (inputs.command == 'rollback' && needs.candidate.result == 'skipped')) && needs.plan.outputs.approval_required == 'true'" ||
+      jobs.approve?.if !== "!cancelled() && needs.plan.result == 'success' && ((inputs.command == 'deploy' && inputs.resume == '' && needs.candidate.result == 'success') || ((inputs.command == 'rollback' || (inputs.command == 'deploy' && inputs.resume != '' && needs.plan.outputs.publication_resume != '')) && needs.candidate.result == 'skipped')) && needs.plan.outputs.approval_required == 'true'" ||
       jobs.approve?.["runs-on"] !== "ubuntu-24.04" ||
       jobs.approve?.environment !== "production-approval" ||
       !sameObject(jobs.approve?.permissions, {}) ||

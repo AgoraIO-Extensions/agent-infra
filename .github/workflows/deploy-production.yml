@@ -24,6 +24,11 @@ on:
         required: false
         type: string
         default: ""
+      resume:
+        description: Deploy recovery only; original production run/attempt
+        required: false
+        type: string
+        default: ""
 permissions: {}
 concurrency:
   group: ${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept') && 'deploy-production' || format('read-production-{0}', github.run_id) }}
@@ -31,7 +36,7 @@ concurrency:
 jobs:
   plan:
     name: Plan
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: agent-infra-deploy
     environment: production
     timeout-minutes: 60
@@ -49,6 +54,7 @@ jobs:
       deploy_identity: ${{ steps.plan.outputs.deploy_identity }}
       release_identity: ${{ steps.plan.outputs.release_identity }}
       history_receipt_plan: ${{ steps.plan.outputs.history_receipt_plan }}
+      publication_resume: ${{ steps.plan.outputs.publication_resume }}
       release: ${{ steps.plan.outputs.release }}
       apply: ${{ steps.plan.outputs.apply }}
       approval_required: ${{ steps.plan.outputs.approval_required }}
@@ -92,6 +98,7 @@ jobs:
           DEPLOY_COMMAND: ${{ inputs.command }}
           DEPLOY_HELM_COMMIT: ${{ inputs.helm_commit }}
           DEPLOY_REVISION: ${{ inputs.revision }}
+          DEPLOY_RESUME: ${{ inputs.resume }}
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
         run: exec node deploy/ack/production-deploy.ts plan
@@ -104,7 +111,7 @@ jobs:
           if-no-files-found: ignore
   candidate:
     needs: plan
-    if: inputs.command == 'deploy'
+    if: inputs.command == 'deploy' && inputs.resume == ''
     uses: ./.github/workflows/release-admission.yml
     with:
       target: production
@@ -119,7 +126,7 @@ jobs:
     needs: [plan, candidate]
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
-      ((inputs.command == 'deploy' && needs.candidate.result == 'success') || (inputs.command == 'rollback' && needs.candidate.result == 'skipped')) &&
+      ((inputs.command == 'deploy' && inputs.resume == '' && needs.candidate.result == 'success') || ((inputs.command == 'rollback' || (inputs.command == 'deploy' && inputs.resume != '' && needs.plan.outputs.publication_resume != '')) && needs.candidate.result == 'skipped')) &&
       needs.plan.outputs.approval_required == 'true'
     runs-on: ubuntu-24.04
     environment: production-approval
@@ -136,7 +143,7 @@ jobs:
     needs: [plan, candidate, approve]
     if: >-
       !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' &&
-      ((inputs.command == 'deploy' && needs.candidate.result == 'success') || (inputs.command == 'rollback' && needs.candidate.result == 'skipped')) &&
+      ((inputs.command == 'deploy' && inputs.resume == '' && needs.candidate.result == 'success') || ((inputs.command == 'rollback' || (inputs.command == 'deploy' && inputs.resume != '' && needs.plan.outputs.publication_resume != '')) && needs.candidate.result == 'skipped')) &&
       (needs.approve.result == 'success' ||
       (needs.approve.result == 'skipped' && needs.plan.outputs.approval_required == 'false'))
     runs-on: agent-infra-deploy
@@ -189,10 +196,12 @@ jobs:
           DEPLOY_COMMAND: ${{ inputs.command }}
           DEPLOY_HELM_COMMIT: ${{ inputs.helm_commit }}
           DEPLOY_REVISION: ${{ inputs.revision }}
+          DEPLOY_RESUME: ${{ inputs.resume }}
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
           PLANNED_DEPLOY_IDENTITY: ${{ needs.plan.outputs.deploy_identity }}
           PLANNED_RELEASE: ${{ needs.plan.outputs.release_identity }}
+          PLANNED_PUBLICATION_RESUME: ${{ needs.plan.outputs.publication_resume }}
           PLANNED_HISTORY_RECEIPT: ${{ needs.plan.outputs.history_receipt_plan }}
           PLANNED_HELM_COMMIT: ${{ needs.plan.outputs.helm_commit }}
           PLANNED_REASONS: ${{ needs.plan.outputs.approval_reasons }}
