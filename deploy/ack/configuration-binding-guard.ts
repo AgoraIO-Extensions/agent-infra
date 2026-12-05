@@ -6,6 +6,7 @@ export function assertConfigurationBindingsReadOnly({
 	file, declarations, protectedNames, rootProperties, failureCode,
 	verifiedAssignments = new Set(), verifiedCalls = new Set(), verifiedReturns = new Set(),
 	identityCalls = new Set(), isPrimitiveRead = () => false,
+	rootPathProtected = (_name, path) => path.length === 0 || path[0] === undefined || rootProperties.has(path[0]),
 }: {
 	file: ts.SourceFile;
 	declarations: Iterable<readonly [string, ts.Expression]>;
@@ -17,6 +18,7 @@ export function assertConfigurationBindingsReadOnly({
 	verifiedReturns?: ReadonlySet<ts.Node>;
 	identityCalls?: ReadonlySet<ts.Node>;
 	isPrimitiveRead?: (node: ts.Node) => boolean;
+	rootPathProtected?: (root: string, path: readonly (string | undefined)[]) => boolean;
 }) {
 	const pathBinding = (node: ts.Node): boolean | undefined => {
 		const properties: (string | undefined)[] = [];
@@ -28,7 +30,7 @@ export function assertConfigurationBindingsReadOnly({
 		if (!ts.isIdentifier(node)) return undefined;
 		const kind = protectedNames.get(node.text);
 		if (!kind) return undefined;
-		return kind === "value" || properties.length === 0 || properties[0] === undefined || rootProperties.has(properties[0]);
+		return kind === "value" || rootPathProtected(node.text, properties);
 	};
 	const touches = (node: ts.Node, readsOnly = false): boolean => {
 		if (readsOnly && isPrimitiveRead(node)) return false;
