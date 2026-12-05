@@ -1537,6 +1537,7 @@ for (const viewport of [
 		const input = page.getByLabel("消息", { exact: true });
 		const send = page.locator('[data-c02-send-button="send"]');
 		const timeline = page.getByRole("region", { name: "会话时间线" });
+		await expect(timeline).toBeVisible();
 		// CH-11 / NI-47 / NI-102：文档不滚动，composer 固定在底部，只有时间线一处滚动。
 		const scroll = await page.evaluate(() => ({
 			document: document.documentElement.scrollHeight,

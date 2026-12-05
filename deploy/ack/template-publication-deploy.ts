@@ -171,6 +171,7 @@ export function publicationPlan(
 	target: HelmValues,
 	rollback = false,
 	renderedDeployPolicy?: PublicationPolicy | null,
+	renderedSlot?: string,
 ): PublicationPlanItem[] {
 	const before = current?.automaticTemplatePublication;
 	const requested = target.automaticTemplatePublication;
@@ -178,11 +179,12 @@ export function publicationPlan(
 		renderedDeployPolicy === undefined
 			? requested
 			: (renderedDeployPolicy ?? { enabled: false });
-	// The protected p1 release carries a source slot. Its chart render must
+	// The protected preview release carries a source slot. Its chart render must
 	// confirm the disabled policy, including any bindings from Helm overlays.
-	const unconfiguredP1 =
+	const unconfiguredPreview =
 		!rollback &&
-		target.deploymentRelease?.source?.previewSlot === "p1" &&
+		renderedSlot !== undefined &&
+		target.deploymentRelease?.source?.previewSlot === renderedSlot &&
 		renderedDeployPolicy != null &&
 		unconfiguredPublication(before) &&
 		unconfiguredPublication(requested) &&
@@ -221,7 +223,7 @@ export function publicationPlan(
 		const newDigest = officialDigest(target, templateId);
 		if ((oldDigest === null) !== (newDigest === null))
 			throw new Error(`cannot compare official catalog for ${templateId}`);
-		if (unconfiguredP1) continue;
+		if (unconfiguredPreview) continue;
 		const change = oldDigest !== newDigest;
 		const id = ids[templateId];
 		const previousId = previousIds[templateId];
@@ -646,6 +648,12 @@ export function renderedPolicy(manifest: string): PublicationPolicy {
 	return readRenderedPolicy(manifest) ?? { enabled: false };
 }
 
+export function publicationPlanForRender(current: HelmValues | null, desired: HelmValues, manifest: string) {
+	const slots = [...manifest.matchAll(/^    agent-infra\.agora\.io\/template-publication-slot: "(p[1-5])"$/gmu)];
+	if (slots.length > 1) throw new Error("ambiguous rendered publication slot");
+	return publicationPlan(current, desired, false, readRenderedPolicy(manifest), slots[0]?.[1]);
+}
+
 if (process.argv[1] === "-") {
 	try {
 		const [phase, raw] = process.argv.slice(2);
@@ -741,13 +749,11 @@ if (process.argv[1] === "-") {
 		}
 		const desired = read(target);
 		if (!desired) throw new Error("desired publication values are required");
-		let policy: PublicationPolicy | null | undefined;
-		if (action === "deploy") {
-			if (!argument)
-				throw new Error("rendered publication manifest is required");
-			policy = readRenderedPolicy(readFileSync(argument, "utf8"));
-		}
-		const plan = publicationPlan(read(source), desired, action === "rollback", policy);
+		if (action === "deploy" && !argument)
+			throw new Error("rendered publication manifest is required");
+		const plan = action === "deploy"
+			? publicationPlanForRender(read(source), desired, readFileSync(argument!, "utf8"))
+			: publicationPlan(read(source), desired, action === "rollback");
 		if (action === "select" && argument) {
 			const selected = plan.find((item) => item.publicationId === argument);
 			if (!selected)
