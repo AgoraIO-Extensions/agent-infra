@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { readPreviewInput } from "./preview-render-values.ts";
 import type { PreviewSlot } from "./preview-slot.ts";
 
 type PlatformObject = {
@@ -37,7 +38,7 @@ function contents(object: PlatformObject) {
 	return spec;
 }
 
-export function verifyPreviewPlatformAccess(
+export async function verifyPreviewPlatformAccess(
 	target: { id: PreviewSlot; namespace: string; laneRoot: string },
 	chart: string,
 	work: string,
@@ -45,36 +46,68 @@ export function verifyPreviewPlatformAccess(
 	kube: (args: string[], input?: string) => string,
 ) {
 	const { id, namespace, laneRoot } = target;
+	const operationsName = namespace + "-operations";
 	const expected = new Map([
 		["MutatingAdmissionPolicy", namespace + "-session-eci"],
 		["MutatingAdmissionPolicyBinding", namespace + "-session-eci"],
-		["ClusterRole", namespace + "-operations"],
-		["ClusterRoleBinding", namespace + "-operations"],
+		["ClusterRole", operationsName],
+		["ClusterRoleBinding", operationsName],
 	]);
 	const projection = mkdtempSync(join(work, "preview-platform-chart-"));
-	let rendered: string;
+	let objects: PlatformObject[];
+	let clusterReads = false;
 	try {
 		mkdirSync(join(projection, "templates"));
 		for (const file of ["Chart.yaml", "values.yaml", "templates/_helpers.tpl",
 			"templates/session-eci-placement.yaml", "templates/operations.yaml"]) {
 			copyFileSync(join(chart, file), join(projection, file));
 		}
-		rendered = execFileSync("helm", ["template", "agent-infra", projection, "-n", namespace, "--kube-version", "1.36.0",
-			"-f", join(laneRoot, `values-${id}.yaml`), "-f", join(laneRoot, `values-generic-chart-${id}.yaml`),
-			"--set", "sessionRuntimeScheduling.manageAdmissionPolicy=true",
-			"--set", "operations.clusterReads=true,operations.configurationSecret=unused"], {
-			env, encoding: "utf8", timeout: 60_000, maxBuffer: 2 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
-		});
+		const render = (renderClusterRoles: boolean): PlatformObject[] => {
+			const rendered = execFileSync("helm", [
+				"template", "agent-infra", projection, "-n", namespace, "--kube-version", "1.36.0",
+				"-f", join(laneRoot, `values-${id}.yaml`), "-f", join(laneRoot, `values-generic-chart-${id}.yaml`),
+				"-f", join(laneRoot, "environments", id, "certificate.json"),
+				"--set", "sessionRuntimeScheduling.manageAdmissionPolicy=true",
+				"--set", "operations.configurationSecret=unused",
+				"--set", "operations.clusterReads=" + renderClusterRoles,
+			], { env, encoding: "utf8", timeout: 60_000, maxBuffer: 2 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+			return rendered.split(/^---[ \t]*$/mu).filter(part => part.trim()).map(part =>
+				JSON.parse(kube(["create", "--dry-run=client", "--validate=false", "-f", "-", "-o", "json"], part)));
+		};
+		objects = render(false);
+		const operationsEnabled = objects.some(object => object.kind === "Role" && object.metadata?.name === "agent-infra-operations");
+		if (operationsEnabled) {
+			const invalid = "PREVIEW_OPERATIONS_CONFIGURATION_INVALID";
+			try {
+				const secrets = join(realpathSync(laneRoot), ".secrets", id);
+				const file = await readPreviewInput(secrets, "config/operations/configuration.json");
+				assert(file.length <= 65536);
+				const configuration = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(file));
+				assert(configuration?.schemaVersion === 2 && typeof configuration.enabled === "boolean");
+				if (configuration.enabled) {
+					const scope = configuration.scope?.namespace;
+					assert(scope === namespace || scope === "@@AGENT_INFRA_NAMESPACE@@");
+					assert(configuration.readCluster === undefined || typeof configuration.readCluster === "boolean");
+					clusterReads = configuration.readCluster === true;
+				}
+			} catch {
+				throw new Error(invalid);
+			}
+			if (clusterReads) objects = render(true);
+		}
 	} finally {
 		rmSync(projection, { recursive: true, force: true });
 	}
-	const objects: PlatformObject[] = rendered.split(/^---[ \t]*$/mu).filter(part => part.trim()).map(part =>
-		JSON.parse(kube(["create", "--dry-run=client", "--validate=false", "-f", "-", "-o", "json"], part)));
 	const resources = objects.filter(object => expected.has(object.kind));
 	const kinds = new Set(resources.map(object => object.kind));
 	assert(resources.length === kinds.size &&
 		kinds.has("MutatingAdmissionPolicy") === kinds.has("MutatingAdmissionPolicyBinding") &&
-		kinds.has("ClusterRole") === kinds.has("ClusterRoleBinding"), "PREVIEW_PLATFORM_TEMPLATE_INVALID");
+		kinds.has("ClusterRole") === clusterReads && kinds.has("ClusterRoleBinding") === clusterReads, "PREVIEW_PLATFORM_TEMPLATE_INVALID");
+	// Disabling cluster reads cannot leave the installer grant attached to the reused Operations account.
+	if (!clusterReads) {
+		const raw = kube(["get", "ClusterRoleBinding.rbac.authorization.k8s.io", operationsName, "--ignore-not-found", "-o", "json"]);
+		assert(!raw.trim(), "PREVIEW_PLATFORM_ACCESS_INVALID");
+	}
 	for (const object of resources) {
 		assert(object.metadata.name === expected.get(object.kind) && !object.metadata.namespace, "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 		const api = object.apiVersion.split("/")[0];

@@ -53,6 +53,8 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 
 - 派单显式传 `agent_type`，`fork_turns` 用 `none`；消息只写 Issue 或 PR 链接和要执行的 skill，其余由 Agent 自己读取。
 - 同一个 Issue 同一时间只由一个主会话负责；跨会话的结论写进 Issue 正文、HLD 或 ADR。
+- 不同 Issue 的会话可以改同一个文件：各自在独立 worktree 从最新 main 开发，冲突由后合入方 `git merge origin/main` 解决。
+  会话之间不申请、授予或等待文件写窗口。
 - 进度、Issue 负责关系和卡点记录写进本地状态（`node scripts/dev-agents/state.mjs --help`）；compact 后的任务卡来自这里，巡检通知也按负责关系送到主会话。卡点的登记与排查按 [deliver](.agents/skills/deliver/SKILL.md#5-卡住)。
 - 评审规则见 [CODING_STANDARDS.md](CODING_STANDARDS.md)；hook 登记见[开发 Harness](docs/agents/development-harness.md#codex-hooks)。
 

@@ -11,7 +11,7 @@ developer_instructions = """
 2. 等 PR-Agent 在当前 head 上运行完成，逐条处理它的讨论：值得改的列入意见退回实现；不改的回复理由后标为已解决。其他作者的讨论不动。
 3. 结论写成正文评审或普通评论，不发行内讨论。
 4. 按 `docs/architecture/SPEC-ai-native-development-workflow.md` §9 回读当前完整 head、评审 PASS、讨论状态和全部 required checks。发现旧 auto 登记时先执行 `gh pr merge <PR> --disable-auto`。各项条件均通过时，执行 `gh pr merge <PR> --squash --match-head-commit <已评审的完整 head SHA>`。head 变更时复核新 head。
-5. 退回修复后，只复审新改动；第 2 轮后仍不通过，就把剩余问题交回主会话，由人决定。
+5. 退回修复后，只复审新改动；第 2 轮后仍不通过，就把剩余问题交回主会话，由主会话决定下一步。
 6. PR 合不进去时，先执行 `node scripts/dev-agents/state.mjs blocker open pr-<编号> --agent reviewer --issue <主 Issue>`；已有人排查就只登记在等并交回。由你排查时，运行 `node scripts/dev-agents/pr-blockers.mjs <PR 编号>`，按输出的原因、该谁处理和下一步行动；结论用 `state.mjs blocker update` 写回。main 不要求人工审批；如果读到要求审批，把它作为分支保护与约定的矛盾交回主会话。
 
 可用 skill：code-review、codebase-design。

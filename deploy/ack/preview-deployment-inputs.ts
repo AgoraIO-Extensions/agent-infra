@@ -250,7 +250,7 @@ export function readPreviewRegistryBinding(slot: PreviewSlot, env: NodeJS.Proces
 
 const configurationFiles = [
 	"deploy-access.yaml", "status-access.yaml", "template-preflight.json",
-	"browser-acceptance-site.json", "postgres-initialization.sql", "operator/single-agent-template-release.json",
+	"browser-acceptance-site.json", "postgres-initialization.json", "operator/single-agent-template-release.json",
 	"directory-source/adapter.ts", "directory-source/package.json", "directory-source/source.ts",
 ];
 const roleFiles = [
@@ -356,7 +356,7 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		check(targets.length > 0 && targets.length <= 64 && targets.every(path =>
 			materialTarget.test(path) && path !== "material/installation.json" &&
 			["text", "json", "pem", "role-passwords"].includes(descriptor.files[path])));
-		const required = new Set(["material/relay-key", "material/file-signing.pem", "material/skill-signer.pem"]);
+		const required = new Set(["material/relay-key"]);
 		for (const item of Object.values(manifest.items)) {
 			const keys = (item as { keys?: Record<string, string> })?.keys;
 			check(keys && typeof keys === "object" && !Array.isArray(keys));
@@ -398,8 +398,11 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 			check(bytes.length <= 1024 && /^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/u.test(bytes.toString("utf8")) &&
 				createPublicKey(bytes).asymmetricKeyType === "ed25519");
 		}
-		for (const name of configurationFiles) read(environment + name,
-			name === "postgres-initialization.sql" && Object.hasOwn(descriptor.files, "material/postgres-initialization.sql"));
+		const initialization = descriptor.files["material/postgres-initialization.sql"];
+		check((initialization === undefined || initialization === "role-passwords") &&
+			!data.contains(environment + "postgres-initialization.sql"));
+		for (const name of configurationFiles)
+			read(environment + name, name === "postgres-initialization.json" && initialization === "role-passwords");
 		for (const role of ["api", "worker"]) {
 			for (const name of roleFiles) {
 				const path = `config/${role}/${name}`;

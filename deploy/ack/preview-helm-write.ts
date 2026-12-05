@@ -9,6 +9,7 @@ import { previewImagePullContext } from "./preview-render-values.ts";
 import { renderPreviewChart } from "./preview-chart.ts";
 import { previewClusterInventory } from "./preview-cluster-objects.ts";
 import { deployedPreviewRevision, loadPreviewLane, verifyPreviewPreflight, type PreviewInstallationSlot } from "./preview-installation.ts";
+import type { PreviewMaterialProjection } from "./preview-material.ts";
 import { runPreviewNetworkPolicy } from "./preview-networkpolicy.ts";
 import { verifyPreviewPlatformAccess } from "./preview-platform-access.ts";
 import { bootstrapPreviewRegistryPull, verifyRenderedPreviewRegistry } from "./preview-registry-bootstrap.ts";
@@ -26,6 +27,7 @@ type Input = {
 	work: string;
 	env: NodeJS.ProcessEnv;
 	namespaceUid: string;
+	approved: PreviewMaterialProjection;
 	kube: Client;
 	helm: Client;
 	log: number;
@@ -40,7 +42,7 @@ const services = {
 	verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
 };
 
-export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, helm, log, browserSite, assertMaterialsCurrent }: Input, io = services) {
+export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent }: Input, io = services) {
 	const {
 		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 		previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
@@ -71,7 +73,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 	const namespaceArgs = ["-n", namespace];
 	assertMaterialsCurrent?.();
 	checkState();
-	verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, chart, work, env, kube);
+	await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, chart, work, env, kube);
 	const live = JSON.parse(kube(["get", "ingress", ...namespaceArgs, "-o", "json"]));
 	assert(Array.isArray(live.items) && live.items.every((object: any) => object.metadata.namespace === namespace &&
 		(object.spec?.rules ?? []).every((rule: any) => !productionHosts.includes(rule.host)) &&
@@ -83,12 +85,13 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 		image: (await previewImagePullContext(slot, target)).reference("platform-api"),
 	});
 	const render = (pending: boolean, browserSiteRevision?: number) => renderPreviewChart({
-		slot, release: target, chart, work, options: { expectedUid: namespaceUid, pending }, provenance, kube, helm,
+		slot, release: target, chart, work, ingressClassName: approved.ingressClassName, skillHubEnabled: approved.skillHubEnabled,
+		postgresInitializationSecret: approved.postgresInitializationSecret, options: { expectedUid: namespaceUid, pending }, provenance, kube, helm,
 		browserSite: pending ? undefined : fixture, browserSiteRevision,
 	});
 	const gate = async (candidate: Awaited<ReturnType<typeof render>>) => {
 		await verifyRenderedPreviewRegistry(slot, target, candidate, kube);
-		await verifyPreviewPullImages(slot, target, candidate.manifest);
+		await verifyPreviewPullImages(slot, target, { manifest: candidate.manifest, postgresImage: approved.postgresImage });
 		runPreviewNetworkPolicy({ slot, workspace, work, manifestPath: candidate.manifestPath, env, helm });
 		checkState();
 	};
@@ -170,7 +173,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 		const revision = deployedPreviewRevision(slot);
 		const manifest = helm(["get", "manifest", release, ...namespaceArgs, "--revision", String(revision)]);
 		report("verify workers");
-		await verifyPreviewWorkers(slot, target, namespaceUid, manifest, kube);
+		await verifyPreviewWorkers(slot, target, namespaceUid, manifest, approved.ingressClassName, kube);
 		verifyPreviewPreflight(slot, revision, archive);
 		if (fixture && browserSite) {
 			report("verify browser acceptance site");

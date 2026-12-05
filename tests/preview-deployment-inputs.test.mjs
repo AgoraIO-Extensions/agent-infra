@@ -29,10 +29,18 @@ import {
 	verifyPreviewEvidenceNamespace,
 } from "../deploy/ack/preview-deploy.ts";
 import {
+	projectPreviewDeployMaterials,
+	provisionPreviewDeployMaterials,
+} from "../deploy/ack/preview-deploy-materials.ts";
+import {
 	packInputs,
 	publishInputs,
 	readInputs,
 } from "../deploy/ack/preview-deployment-inputs.ts";
+import {
+	verifyPreviewMaterialProjection,
+	verifyPreviewSlotMaterial,
+} from "../deploy/ack/preview-material.ts";
 import { resolvePreviewRegistryTarget } from "../deploy/ack/preview-registry-target.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 import { previewOidcEvidence } from "../deploy/ack/preview-task-evidence.ts";
@@ -1047,6 +1055,224 @@ test("new slot acceptance rejects a missing selected certificate before touching
 	assert.ok(!readFileSync(f.kubeRequests, "utf8").includes("p5-deploy-input"));
 });
 
+test("a Web-only p2 publishes, projects and validates without optional signing material", async (t) => {
+	const f = publisher(t, "p2", "deploy");
+	const base = ".secrets/p2/";
+	const put = (path, content) => {
+		const file = f.file(path);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(
+			file,
+			typeof content === "string" ? content : JSON.stringify(content),
+		);
+	};
+	const descriptorPath = "environments/p2/deploy-materials.json";
+	const approved = JSON.parse(readFileSync(f.file(descriptorPath)));
+	const runtime = generateKeyPairSync("ed25519");
+	const material = {
+		"material/relay-key": b64("fixture-relay-key-" + "x".repeat(32)),
+		"material/oidc-client-secret": b64("fixture-oidc-secret"),
+		"material/base-secret": b64("fixture-base-secret"),
+		"material/runtime-grant.pem": b64(
+			runtime.privateKey.export({ type: "pkcs8", format: "pem" }),
+		),
+	};
+	approved.files = {
+		"material/relay-key": "text",
+		"material/oidc-client-secret": "text",
+		"material/base-secret": "text",
+		"material/runtime-grant.pem": "pem",
+	};
+	put(descriptorPath, approved);
+	const lanePath = "environments/p2/lane.json";
+	put(lanePath, {
+		...JSON.parse(readFileSync(f.file(lanePath))),
+		release: "agent-infra",
+		productionHosts: ["prod.example.test"],
+	});
+	const baseKeys = [
+		"password",
+		"01-roles.sql",
+		"url",
+		"token",
+		"public.pem",
+		"service-token",
+		"keyring.pem",
+		"read-token",
+		"ca.crt",
+		"tls.crt",
+		"tls.key",
+		"corp-secret",
+	];
+	put(base + "secrets.json", {
+		items: {
+			oidc: { keys: { secret: "material/oidc-client-secret" } },
+			base: {
+				keys: {
+					...Object.fromEntries(
+						baseKeys.map((key) => [key, "material/base-secret"]),
+					),
+					"runtime-grant.pem": "material/runtime-grant.pem",
+				},
+			},
+		},
+	});
+	const baseSecrets = [
+		"database",
+		"directoryDatabase",
+		"directoryMigrationDatabase",
+		"apiProxyToken",
+		"encryptionPublicKey",
+		"workerRuntimeAuth",
+		"workerKeyring",
+		"workerDirectoryRead",
+		"workerCa",
+		"directoryCa",
+		"directoryRuntime",
+	];
+	put("values-generic-chart-p2.yaml", {});
+	put("values-p2.yaml", {
+		chartSecrets: { enabled: true },
+		configuration: { enabled: true },
+		ingress: { enabled: true, className: "new-magic-nginx" },
+		platformWeb: { loginMode: "oidc" },
+		platformApi: {
+			oidcClientSecretRef: { name: "oidc", key: "secret" },
+			connectionSystemAccess: { enabled: false },
+		},
+		directory: { sourceModule: "" },
+		postgres: { adminSecret: "base", initializationSecret: "base" },
+		secrets: Object.fromEntries(baseSecrets.map((key) => [key, "base"])),
+		files: { enabled: false },
+		skillHub: { enabled: false, objectStorage: { enabled: false } },
+	});
+	put("environments/p2/template-preflight.json", {
+		approvedRelayOrigin: "https://relay.example.test",
+	});
+	put(
+		base + "material/runtime-grant-public.pem",
+		runtime.publicKey.export({ type: "spki", format: "pem" }),
+	);
+	put(base + "material/encryption-public.json", {
+		publicKey: "fixture-encryption-key",
+	});
+	for (const role of ["api", "worker"]) {
+		put(
+			base + `config/${role}/configuration.mjs`,
+			"export const deployment = {};",
+		);
+		put(base + `config/${role}/oidc.json`, {
+			issuer: "https://identity.example.test",
+			clientId: "fixture-client",
+			corporationId: "fixture-corp",
+			directorySource: "enterprise-tools",
+		});
+	}
+	put(base + "config/worker/session-capacity.json", {
+		schemaVersion: 1,
+		resourceProfileRef: "fixture",
+		storageSize: "2Gi",
+		storageClassName: "preview-storage",
+		resources: {
+			requests: { cpu: "500m", memory: "1Gi" },
+			limits: { cpu: "1", memory: "2Gi" },
+		},
+		modelEgress: [{ port: 443, destination: { ip: "192.0.2.1" } }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
+	});
+	const source = f.commit();
+	assert.equal(publishInputs(f.env).commit, source);
+	const work = join(f.dir, "web-material");
+	mkdirSync(work, { mode: 0o700 });
+	const root = readInputs(work, "fake", source, f.env, "p2");
+	const slot = { id: "p2", laneRoot: root, kubeconfig: "unused" };
+	const objects = new Map();
+	const kube = (args, input) => {
+		if (args[0] === "get") {
+			if (args[1] === "namespace") {
+				assert.equal(args[2], "kube-system");
+				return fixtureClusterUid;
+			}
+			if (args[1] === "secret")
+				assert.equal(args[2], "p2-deploy-material-source");
+			const object = objects.get(args[1]);
+			return object ? JSON.stringify(object) : "";
+		}
+		assert.equal(args[0], "create");
+		const object = JSON.parse(input);
+		Object.assign(object.metadata, {
+			uid: "fixture-uid",
+			resourceVersion: "1",
+		});
+		objects.set(object.kind.toLowerCase(), object);
+		return object.metadata.name;
+	};
+	await provisionPreviewDeployMaterials(slot, source, material, kube);
+	await projectPreviewDeployMaterials(
+		slot,
+		{ ...f.env, PREVIEW_PRIVATE_SHA: source },
+		kube,
+	);
+	assert.ok(!existsSync(join(root, base + "material/skill-signer.pem")));
+	assert.ok(!existsSync(join(root, base + "material/file-signing.pem")));
+	const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
+	const helm = (args) =>
+		execFileSync("helm", args, {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	const project = () =>
+		verifyPreviewMaterialProjection(slot, chart, work, helm);
+	await verifyPreviewSlotMaterial(slot, (await project()).messagingEnabled);
+	rmSync(join(root, base + "material/runtime-grant-public.pem"));
+	await assert.rejects(
+		() => verifyPreviewSlotMaterial(slot),
+		/PREVIEW_SLOT_CONFIGURATION_NOT_READY/,
+	);
+	rmSync(join(root, base + "material/runtime-grant.pem"));
+	await assert.rejects(project, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+});
+
+test("non-p1 publication archives structured database input and refuses a Git SQL initializer", (t) => {
+	const f = publisher(t, "p2", "deploy");
+	const directory = "environments/p2/";
+	const inputPath = directory + "postgres-initialization.json";
+	const oldPath = directory + "postgres-initialization.sql";
+	const descriptor = f.file(directory + "deploy-materials.json");
+	const declared = JSON.parse(readFileSync(descriptor));
+	const input = {
+		adminRole: "agent_infra",
+		platform: { role: "platform_user", database: "platform_db" },
+		directoryMigration: { role: "migration_user", database: "directory_db" },
+		directoryRuntime: { role: "runtime_user", database: "directory_db" },
+	};
+	declared.files["material/postgres-initialization.sql"] = "role-passwords";
+	writeFileSync(descriptor, JSON.stringify(declared));
+	writeFileSync(f.file(inputPath), JSON.stringify(input));
+	writeFileSync(f.file(oldPath), "synthetic legacy SQL file");
+	f.commit();
+	const previous = readFileSync(f.secretFile);
+	assert.throws(() => publishInputs(f.env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+	assert.deepEqual(readFileSync(f.secretFile), previous);
+	rmSync(f.file(oldPath));
+	const source = f.commit();
+	assert.equal(publishInputs(f.env).commit, source);
+	const files = JSON.parse(
+		gunzipSync(
+			Buffer.from(
+				JSON.parse(readFileSync(f.secretFile)).data["inputs.gz"],
+				"base64",
+			),
+		),
+	);
+	assert.deepEqual(JSON.parse(Buffer.from(files[inputPath], "base64")), input);
+	assert.equal(files[oldPath], undefined);
+	assert.equal(
+		files[".secrets/p2/material/postgres-initialization.sql"],
+		undefined,
+	);
+});
+
 test("custom File Exchange public keys are delivered without fetching checkpoint credential bytes", (t) => {
 	const f = publisher(t, "p2", "deploy");
 	const config = ".secrets/p2/config/api/";
@@ -1570,6 +1796,17 @@ for (const oldPhase of ["deployed", "prepared"]) {
 			kind: "RoleBinding",
 			metadata: { namespace, name },
 			roleRef: { apiGroup: "rbac.authorization.k8s.io", kind, name },
+			...(kind === "ClusterRole"
+				? {
+						subjects: [
+							{
+								apiGroup: "rbac.authorization.k8s.io",
+								kind: "User",
+								name: "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview",
+							},
+						],
+					}
+				: {}),
 		});
 		writeFileSync(
 			f.file("environments/p2/deploy-access.yaml"),
@@ -1724,7 +1961,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 			`import { registerHooks } from 'node:module';
 		const state=${JSON.stringify(state)};
 		const fake={
-			'./source-checkout.ts':\`import fs from 'node:fs';import {join} from 'node:path';export function checkoutSource(sha,dir){const root=join(dir,'deploy/ack');fs.mkdirSync(root,{recursive:true});fs.writeFileSync(join(root,'preview-material.ts'),'export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>false;');fs.writeFileSync(join(root,'preview-registry-pull.ts'),'export const verifyPreviewPullImages=()=>{};');fs.writeFileSync(join(root,'preview-helm-write.ts'),\\\`import fs from 'node:fs';export async function applyPreviewHelm({env,namespaceUid}){const path=\${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const release=JSON.parse(fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));s.business.push(namespaceUid);s.deployed={branch:release.source.branch,sourceSha:release.source.sha,recordRun:env.GITHUB_RUN_ID,recordAttempt:env.GITHUB_RUN_ATTEMPT};fs.writeFileSync(path,JSON.stringify(s));return {revision:1};}\\\`);}\`,
+			'./source-checkout.ts':\`import fs from 'node:fs';import {join} from 'node:path';export function checkoutSource(sha,dir){const root=join(dir,'deploy/ack');fs.mkdirSync(root,{recursive:true});fs.writeFileSync(join(root,'preview-material.ts'),'export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>({messagingEnabled:false});');fs.writeFileSync(join(root,'preview-registry-pull.ts'),'export const verifyPreviewPullImages=()=>{};');fs.writeFileSync(join(root,'preview-helm-write.ts'),\\\`import fs from 'node:fs';export async function applyPreviewHelm({env,namespaceUid}){const path=\${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const release=JSON.parse(fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));s.business.push(namespaceUid);s.deployed={branch:release.source.branch,sourceSha:release.source.sha,recordRun:env.GITHUB_RUN_ID,recordAttempt:env.GITHUB_RUN_ATTEMPT};fs.writeFileSync(path,JSON.stringify(s));return {revision:1};}\\\`);}\`,
 			'./preview-deploy-materials.ts':'export const projectPreviewDeployMaterials=()=>()=>{};',
 			'./preview-platform-access.ts':'export const verifyPreviewPlatformAccess=()=>{};',
 			'./preview-certificate.ts':'export const runPreviewCertificate=()=>{};',

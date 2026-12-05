@@ -11,6 +11,7 @@ import { previewRun, previewSource } from "./preview-status.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
+export const previewDeploymentPrincipal = "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview";
 type Execute = (tool: string, args: string[]) => string;
 
 function execute(tool: string, args: string[]): string {

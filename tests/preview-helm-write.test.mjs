@@ -143,12 +143,18 @@ function fixture(
 			slot: target,
 			options,
 			provenance: observed,
+			ingressClassName,
+			skillHubEnabled,
+			postgresInitializationSecret,
 			browserSite,
 			browserSiteRevision,
 		}) {
 			assert.deepEqual(target, slot);
 			assert.deepEqual(observed, { previewSlot: provenance });
 			assert.equal(options.expectedUid, uid);
+			assert.equal(ingressClassName, "fixture-nginx");
+			assert.equal(skillHubEnabled, true);
+			assert.equal(postgresInitializationSecret, "fixture-postgres-init");
 			state(options.pending ? "preflight render" : "deployment render");
 			assert.deepEqual(browserSite, options.pending ? undefined : site);
 			if (browserSiteRevision !== undefined)
@@ -222,8 +228,9 @@ function fixture(
 			assert.deepEqual(target, slot);
 			state("registry admission");
 		},
-		async verifyPreviewPullImages(target) {
+		async verifyPreviewPullImages(target, _release, config) {
 			assert.deepEqual(target, slot);
+			assert.equal(config.postgresImage, "fixture-postgres");
 			state("digest verification");
 		},
 		runPreviewNetworkPolicy({ slot: target }) {
@@ -451,6 +458,13 @@ esac
 					work,
 					env,
 					namespaceUid: uid,
+					approved: {
+						messagingEnabled: false,
+						skillHubEnabled: true,
+						ingressClassName: "fixture-nginx",
+						postgresInitializationSecret: "fixture-postgres-init",
+						postgresImage: "fixture-postgres",
+					},
 					kube,
 					helm,
 					log,

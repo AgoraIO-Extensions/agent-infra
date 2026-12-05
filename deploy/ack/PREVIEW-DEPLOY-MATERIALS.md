@@ -11,10 +11,15 @@
 部署材料不会写入 Git 已提供的目标。`secrets.json` 继续提供业务 Secret 的
 具名文件映射。`material/relay-key` 等现有固定入口可声明为独立材料。角色文件限于已支持的凭据 JSON
 和 File Exchange 已声明的密钥、存储凭据和服务令牌文件。配置模块、环境文件或安装身份不能由材料覆盖。
-`role-passwords` 只用于 `material/postgres-initialization.sql`。在同槽位 `environments/<slot>/postgres-initialization.sql`
-提交非敏感 SQL 模板，在角色语句的 PASSWORD 参数中用 `'@@PASSWORD_PLATFORM@@'` 等完整字面量标记需要注入的密码。inbox 中对应值为
-Base64 编码的 `{ "PLATFORM": "<password>" }`，模板名和密码键须完全匹配。执行器从原密码生成 PostgreSQL SCRAM verifier，
-仅在初始化会话关闭语句及错误详情日志，在重新连接后重设这些选项。初始化完成后在 `postgres` 中记录安装 ID。
+`role-passwords` 只用于 `material/postgres-initialization.sql`。在同槽位 `environments/<slot>/postgres-initialization.json`
+提交 `adminRole` 和 `platform`、`directoryMigration`、`directoryRuntime` 三个角色对象。每个角色对象只含 `role`
+和 `database`，目录 migration 与 runtime 使用同一数据库。inbox 对应值为 Base64 编码的 JSON，键固定为
+`PLATFORM`、`DIRECTORY_MIGRATION` 和 `DIRECTORY_RUNTIME`。公有执行器使用固定的低权限角色和数据库语句生成初始化 SQL，
+从原密码计算 PostgreSQL SCRAM verifier。初始化会话关闭语句及错误详情日志，并在重新连接后重设这些选项。
+内置 PostgreSQL 的初始化 Secret 只含 `01-roles.sql`。写入 PGDATA 前，执行器使用最终渲染的管理员、
+Platform、目录迁移和目录运行数据库 Secret 引用复算脚本，并核对目录运行角色、目标 Service、挂载与脚本内容。
+管理员密码以容器收到的原始字节校验。三个 PostgreSQL 客户端按原样读取数据库名，URL 中的用户名和密码按客户端规则解码。
+初始化完成后在 `postgres` 中记录安装 ID。
 新安装的 PostgreSQL startup probe 读取该标记，首次 SQL 失败后以相同数据卷重启也无法通过探针。
 
 ## 供应身份与权限
@@ -46,14 +51,24 @@ attempt 和归档摘要。具名长期材料独立绑定所选槽位已核准的
 
 镜像 Prepare 通过受信 SSH 的 `git archive` 只读取所选 lane 文件。
 非 p1 输入发布器也以远端归档逐路径读取。部署输入只含列明的环境配置和应用配置文件。
-`deploy-materials.json` 必须列出 `secrets.json` 引用的部署材料及固定私有材料。写入投递 Secret 前，
-发布器用同一路径的 include/exclude 检查被声明的 Git 路径冲突，归档不包含被检查的材料内容。
+新槽位的 `deploy-materials.json` 必须列出 `secrets.json` 的全部引用、Relay 密钥及已声明的应用私有材料。
+材料源须与描述文件的路径集合完全一致。启用 Skill Hub 时才要求 Skill 包准入签名材料。启用内置 MinIO 后，
+即使仅使用 File Exchange，也必须提供其具名存储 Secret 的两个键。基础内部签名、OIDC、目录及数据库材料仍为必需。
+写入投递 Secret 前，发布器用同一路径的 include/exclude 检查被声明的 Git 路径冲突。归档不包含被检查的材料内容。
 每个返回归档核对远端 commit，发布时再校验 `main`。部署归档包含所选槽位的 NetworkPolicy 证据及可选
 enforcer 配置。空槽首装先按工作流 Spec §10.2 运行 `prepare-namespace`。用其准备回执里的真实 UID，
 沿 [NetworkPolicy 操作入口](ACK-REDEPLOY-WORKFLOW.md) 的已批准探针取证，随后按所选槽位发布证据。
 准备归档只含 `environments/<slot>/lane.json` 和 `.secrets/<slot>/material/installation.json`。
+只完成空槽准备的安装仍可显式销毁。执行器先核对原写手、namespace UID 与安装身份，再使用同槽位已批准的部署绑定
+检查无 Helm 安装和业务资源，有意外对象或库存不可读时停止。证书回执和 namespace 删除继续绑定原 UID。
 正常部署在业务写入前重新校验该 UID；若替换安装后 UID 已变，需要对新 UID 重新取证。验收归档包含所选证书描述，用来验证 OIDC origin。非 p1 的具名 Task 通过 `accept` 的控制输入供给，
 其余命令不接收该值。p1 保留原有部署和验收归档合同。
+
+IngressClass 来自所选槽位的有效保护配置，Chart 渲染和 Worker 回读均与该值比对。启用内置 PostgreSQL 时，
+`images.postgres` 固定为所选环境的共享原仓库 PostgreSQL digest。预览 Registry 拉取检查继续核对该槽位的发布镜像。
+预检按最终启用的 Operations 和所选 Worker 配置的 `readCluster` 核对同槽位预置的集群角色及绑定。
+禁用集群读取时，预检只读确认安装者的同槽位绑定已移除，绑定仍存在或不可读均阻止升级。预览 Helm 只管理 namespace 内的
+Operations 资源，并核对 Worker 实际挂载的配置来自所选槽位。使用 Prometheus 认证投影时，认证文件不得覆盖配置文件。
 
 预览槽位配置 `platformApi.oidcClientSecretRef` 时，API 目录快照 Adapter 从
 `/var/run/agent-infra/directory-snapshot/read-token` 读取同槽位 `secrets.directoryRuntime` 的 `read-token`。
@@ -67,5 +82,5 @@ File Exchange 根据已投影的 `storage.credentialsFile` 读取对应文件，
 通过同一 S3 SDK client 解析部署身份的凭据链。缺少凭据的 API 在进入 Ready 前拒绝启动。需要 SDK 凭据链的预览探针从当前 API 的健康响应读取固定确认状态；
 缺少确认的旧镜像无法通过该探针。固定文件分支仍沿用正常健康响应。
 File Exchange 配置声明的 checkpoint 凭据和私钥路径由同一具名材料源供给。配置引用的自定义公开签名和
-运行密钥可从批准的 Git 归档取得，并校验为 Ed25519 公钥。Skill Hub 仍检查自己的存储 Secret。
-存储的业务访问由原 File Exchange 操作验证。
+运行密钥可从批准的 Git 归档取得，并校验为 Ed25519 公钥。新槽位启用 File Exchange 时按实际配置读取签名、
+存储及服务材料。存储的业务访问由原 File Exchange 操作验证。

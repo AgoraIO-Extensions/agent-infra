@@ -135,11 +135,33 @@ export function databaseInitialization(input: {
 	};
 }
 
+export function previewDatabaseInitializationScript(sql: string, installationId: string, adminRole: string) {
+	const quietServer = [
+		"SET log_statement = 'none';",
+		"SET log_min_error_statement = 'panic';",
+		"SET log_min_messages = 'panic';",
+	].join("\n") + "\n";
+	// A database change opens a new session. Reset the log controls before any more statements.
+	const guarded = sql.replace(/^\\set ON_ERROR_STOP on\n/u, "")
+		.replace(/^\\connect [^\n]+\n/gmu, connection => connection + quietServer);
+	const receipt = [
+		"\\connect postgres",
+		quietServer.trimEnd(),
+		"CREATE SCHEMA agent_infra_preview_bootstrap;",
+		"REVOKE ALL ON SCHEMA agent_infra_preview_bootstrap FROM PUBLIC;",
+		"CREATE TABLE agent_infra_preview_bootstrap.roles (installation_id uuid PRIMARY KEY);",
+		"INSERT INTO agent_infra_preview_bootstrap.roles VALUES ('" + installationId + "');",
+	].join("\n");
+	return "\\set ON_ERROR_STOP on\n\\set ECHO none\n\\set VERBOSITY sqlstate\n" +
+		"-- Preview PostgreSQL administrator: " + name(adminRole) + "\n" + quietServer + guarded + receipt + "\n";
+}
+
 export function initializationFromResources(
 	documents: Record<string, any>[],
 	objects: Record<string, any>[],
 	namespace: string,
 	installationId: string,
+	{ exactConsumerValues = false } = {},
 ) {
 	const one = (kind: string, name: string) => {
 		const found = documents.filter(
@@ -160,9 +182,22 @@ export function initializationFromResources(
 			(item) => item.kind === "Secret" && item.metadata.name === reference.name,
 		);
 		assert(secret?.data?.[reference.key]);
-		return new TextDecoder("utf-8", { fatal: true })
-			.decode(Buffer.from(secret.data[reference.key], "base64"))
-			.trim();
+		const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: exactConsumerValues })
+			.decode(Buffer.from(secret.data[reference.key], "base64"));
+		return exactConsumerValues ? text : text.trim();
+	};
+	const databaseUrl = (object: Record<string, any>, field: string) => {
+		const text = secretText(environment(object, field).valueFrom.secretKeyRef);
+		if (exactConsumerValues) {
+			assert(/^postgres(?:ql)?:\/\//u.test(text) && !/[\x00-\x20\x7f]/u.test(text));
+			// postgres.js decodes credentials, but passes the pathname database through as parsed.
+			const url = new URL(text);
+			assert(identifier.test(url.pathname.slice(1)));
+			// The driver checks the raw authority after the first @ for a multi-host target.
+			const authority = text.split("://", 2)[1]!.split(/[?/]/u, 1)[0]!;
+			assert(!decodeURIComponent(authority.slice(authority.indexOf("@") + 1)).includes(","));
+		}
+		return text;
 	};
 	const postgres = one("StatefulSet", "agent-infra-postgres");
 	const adminRole = environment(postgres, "POSTGRES_USER").value;
@@ -180,22 +215,9 @@ export function initializationFromResources(
 		namespace,
 		installationId,
 		adminRole,
-		platformUrl: secretText(
-			environment(
-				one("Job", "agent-infra-platform-migration"),
-				"PLATFORM_DATABASE_URL",
-			).valueFrom.secretKeyRef,
-		),
-		directoryMigrationUrl: secretText(
-			environment(migration, "DIRECTORY_MIGRATION_DATABASE_URL").valueFrom
-				.secretKeyRef,
-		),
-		directoryUrl: secretText(
-			environment(
-				one("Deployment", "agent-infra-directory"),
-				"DIRECTORY_DATABASE_URL",
-			).valueFrom.secretKeyRef,
-		),
+		platformUrl: databaseUrl(one("Job", "agent-infra-platform-migration"), "PLATFORM_DATABASE_URL"),
+		directoryMigrationUrl: databaseUrl(migration, "DIRECTORY_MIGRATION_DATABASE_URL"),
+		directoryUrl: databaseUrl(one("Deployment", "agent-infra-directory"), "DIRECTORY_DATABASE_URL"),
 	});
 	assert(
 		environment(migration, "DIRECTORY_RUNTIME_DATABASE_ROLE").value ===
