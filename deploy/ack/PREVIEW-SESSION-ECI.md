@@ -17,7 +17,9 @@
 
 从经独立评审已合入公共 main 的干净 checkout 运行。预先从公有仓库更新本地 main 对象，
 并在现有私有 Helm checkout 获取独立评审后合入私有 main 的已批准提交。
-入口从 canonical remote 核对来源，只从精确私有 Git 对象读取所选槽位的 lane、安装标记
+本机使用 Node.js 24 和仓库固定的 pnpm 版本，先执行 `pnpm install --frozen-lockfile`。
+入口从公有 GitHub HTTPS 和私有 Helm SSH 的 canonical remote 核对来源，忽略本地 Git URL 重写，
+只从精确私有 Git 对象读取所选槽位的 lane、安装标记
 和两份 Helm values。只有显式启用 Agent 和 Session 的 ECI/amd64 放置、Agent 拒绝旧未放置
 配置且 Session 策略由集群安装者管理时，才进入供应。渲染调用本次公共 Chart，
 原网络探针 reader 和 placement parser 检查其输出及回读。

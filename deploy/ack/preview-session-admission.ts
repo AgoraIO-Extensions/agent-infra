@@ -177,9 +177,14 @@ export function renderSessionAdmission(
 type Command = (program: string, args: string[], input?: string) => string;
 
 function command(env: NodeJS.ProcessEnv): Command {
+	// Resolve the canonical remotes outside either checkout and without caller URL rewrites.
+	const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("GIT_")));
+	gitEnv.GIT_TERMINAL_PROMPT = "0";
+	const remoteEnv = { ...gitEnv, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
 	return (program, args, input) => {
 		const result = spawnSync(program, args, {
-			env, encoding: "utf8", input, timeout: 60_000, maxBuffer: 4 * 1024 * 1024,
+			env: program === "git" ? (args[3] === "ls-remote" ? remoteEnv : gitEnv) : env,
+			encoding: "utf8", input, timeout: 60_000, maxBuffer: 4 * 1024 * 1024,
 			stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 		});
 		assert(result.status === 0, "SESSION_ECI_COMMAND_FAILED");
@@ -189,13 +194,13 @@ function command(env: NodeJS.ProcessEnv): Command {
 
 function approvedSources(input: Request, privateRoot: string, run: Command) {
 	const git = (directory: string, ...args: string[]) => run("git", ["--no-replace-objects", "-C", directory, ...args]);
-	const main = (directory: string, remote: string) => {
-		const match = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(git(directory, "ls-remote", "--exit-code", remote, "refs/heads/main").trim());
+	const main = (remote: string) => {
+		const match = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(git("/", "ls-remote", "--exit-code", remote, "refs/heads/main").trim());
 		assert(match, "SESSION_ECI_SOURCE_UNVERIFIED");
 		return match[1]!;
 	};
-	const verifyPrivate = () => assert(main(privateRoot, privateRemote) === input.privateSha, "SESSION_ECI_SOURCE_UNVERIFIED");
-	const mainSha = main(root, publicRemote);
+	const verifyPrivate = () => assert(main(privateRemote) === input.privateSha, "SESSION_ECI_SOURCE_UNVERIFIED");
+	const mainSha = main(publicRemote);
 	assert(git(root, "rev-parse", "--show-toplevel").trim() === realpathSync(root) &&
 		git(root, "rev-parse", "HEAD").trim() === input.executorSha &&
 		git(root, "status", "--porcelain", "--untracked-files=all").trim() === "", "SESSION_ECI_SOURCE_UNVERIFIED");

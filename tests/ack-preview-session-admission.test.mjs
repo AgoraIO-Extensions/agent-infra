@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	writeFileSync,
@@ -11,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	readPlatformSessionAdmissionV1,
 	renderedWorkloadPlacementV1,
@@ -44,6 +46,78 @@ function chart(t, slot, overrides = {}) {
 	t.after(() => rmSync(work, { recursive: true, force: true }));
 	return renderSessionAdmission(slot, [approved, overrides], work, helm);
 }
+
+test("the CLI isolates canonical Git reads and redacts raw command failures", (t) => {
+	const work = realpathSync(mkdtempSync(join(tmpdir(), "preview-git-source-")));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	const kubeconfig = join(work, "installer.config");
+	const approval = join(work, "approval.json");
+	const observed = join(work, "observed");
+	writeFileSync(kubeconfig, "", { mode: 0o600 });
+	writeFileSync(
+		approval,
+		JSON.stringify({
+			slot: "p2",
+			executorSha: "a".repeat(40),
+			sourceSha: "b".repeat(40),
+			privateSha: "c".repeat(40),
+			namespaceUid: randomUUID(),
+			installationId: randomUUID(),
+			installer: "approved-installer",
+			branch: "approved-candidate",
+			prepareAttempt: "6174177/1",
+		}),
+		{ mode: 0o600 },
+	);
+	writeFileSync(
+		join(work, "git"),
+		`#!/bin/sh
+printf '%s\\n' "$@" "${"$"}{GIT_DIR:-unset}" "${"$"}{GIT_CONFIG_COUNT:-unset}" "${"$"}{GIT_CONFIG_GLOBAL:-unset}" > "$SOURCE_TEST_OBSERVED"
+printf '%s\\n' 'private upstream failure' >&2
+exit 1
+`,
+		{ mode: 0o700 },
+	);
+	const result = spawnSync(
+		process.execPath,
+		[
+			fileURLToPath(
+				new URL("../deploy/ack/preview-session-admission.ts", import.meta.url),
+			),
+			"plan",
+			approval,
+			work,
+		],
+		{
+			encoding: "utf8",
+			env: {
+				PATH: work + ":/usr/bin:/bin",
+				GIT_DIR: "/untrusted-git-directory",
+				GIT_CONFIG_COUNT: "1",
+				GIT_CONFIG_KEY_0: "url.file:///untrusted.insteadOf",
+				GIT_CONFIG_VALUE_0: "https://github.com/",
+				SOURCE_TEST_OBSERVED: observed,
+				AGENT_INFRA_KUBECONFIG: kubeconfig,
+				AGENT_INFRA_HELM_ROOT: work,
+			},
+		},
+	);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(result.stderr, "SESSION_ECI_COMMAND_FAILED\n");
+	assert.deepEqual(readFileSync(observed, "utf8").trimEnd().split("\n"), [
+		"--no-replace-objects",
+		"-C",
+		"/",
+		"ls-remote",
+		"--exit-code",
+		"https://github.com/AgoraIO-Extensions/agent-infra.git",
+		"refs/heads/main",
+		"unset",
+		"unset",
+		"/dev/null",
+	]);
+});
 
 test("approved placement produces only the two named objects accepted by the network probe", (t) => {
 	for (const slot of ["p2", "p5"]) {
@@ -201,13 +275,12 @@ function installation(t, slot = "p2", scenario = {}) {
 			assert.deepEqual([replace, cd], ["--no-replace-objects", "-C"]);
 			switch (op) {
 				case "ls-remote":
+					assert.equal(root, "/");
 					assert.equal(rest[0], "--exit-code");
 					assert.equal(rest[2], "refs/heads/main");
-					if (root !== work) {
-						assert.equal(
-							rest[1],
-							"https://github.com/AgoraIO-Extensions/agent-infra.git",
-						);
+					if (
+						rest[1] === "https://github.com/AgoraIO-Extensions/agent-infra.git"
+					) {
 						return "d".repeat(40) + "\trefs/heads/main\n";
 					}
 					assert.equal(rest[1], "ssh://git@git.agoralab.co/ai/helm.git");
