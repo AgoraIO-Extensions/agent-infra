@@ -47,8 +47,9 @@ receipt 只表示选择结果。命令复用仓库已有检查，不删除安全
 ## 适用性
 
 本仓库的本地开发由人发起的主会话驱动，可派出 `.codex/agents/` 定义的四个 Codex Agent，规则见
-[AGENTS.md](../../AGENTS.md#codex-agents)。外部要求后台 implementer/merger subagent、无人值守修复或
-自动合并的通用 skill 仍不适用，除非负责人另行确认并更新本仓库 workflow Spec。
+[AGENTS.md](../../AGENTS.md#codex-agents)。巡检为失效主会话开出的接替会话按
+[工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证) 视同由人发起。外部要求后台
+implementer/merger subagent、无人值守修复或自动合并的通用 skill 仍不适用，除非负责人另行确认并更新本仓库 workflow Spec。
 
 ## Codex hooks
 

@@ -10,7 +10,7 @@
 
 只读，逐项记下结果：
 
-- 工具：本对话能否调用 `automation_update` 和 `create_thread`。不能调用时停下，请用户在 Codex Desktop 新开对话再执行 `/deliver setup`。
+- 工具：本对话能否调用 `automation_update`、`list_projects` 和 `create_thread`。不能调用时停下，请用户在 Codex Desktop 新开对话再执行 `/deliver setup`。
 - 本对话 ID：`printenv CODEX_THREAD_ID`。
 - main checkout：已有 hooks 指向的 checkout 位置；它是否干净、是否停在 `origin/main` 的 detached HEAD。
 - hooks：`$CODEX_HOME/hooks.json`（默认 `~/.codex/hooks.json`）里 `SessionStart`、`PreToolUse`、`UserPromptSubmit`、`Stop`

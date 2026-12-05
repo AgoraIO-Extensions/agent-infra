@@ -163,7 +163,10 @@ export function sessionStatus(id, sessions, now = new Date()) {
 		: "active";
 }
 
-const dead = (status) => status === "gone" || status === "blocked";
+// A lost session can no longer work: archived, gone from disk or blocked.
+const isLost = (status) => status === "gone" || status === "blocked";
+const LOST_REASON = { blocked: "已被服务端封禁", gone: "已归档或找不到" };
+const issueList = (issues) => issues.map((issue) => `#${issue}`).join("、");
 
 const line = (subject, problems, next) =>
 	`${subject}：${problems.join("；")}。下一步：${next.join("；")}。`;
@@ -218,14 +221,12 @@ function pullFinding(pull, context, now) {
 				`负责会话 ${session} 已失效`,
 				"巡检已安排新会话接替，接手后由它处理",
 			);
-		else if (dead(status) || status === "missing")
+		else if (isLost(status) || status === "missing")
 			add(
 				"owner-gone",
 				!session
 					? "找不到负责会话"
-					: status === "blocked"
-						? `负责会话 ${session} 已被服务端封禁`
-						: `负责会话 ${session} 已归档或不存在`,
+					: `负责会话 ${session} ${LOST_REASON[status] ?? LOST_REASON.gone}`,
 				issue
 					? `由用户在一个主会话中接手 Issue #${issue}（\`state.mjs own ${issue} --session <本会话 ID> --force\`，并按交接规则评论），或关闭本 PR`
 					: "由用户决定接手或关闭本 PR",
@@ -311,7 +312,7 @@ function blockerFinding(record, context, now) {
 	const sessions = waiterSessions(record, context);
 	const unowned =
 		sessions.length === 0 && !awaitingReplacement(record, context);
-	const waiting = (record.waiting ?? []).map((issue) => `#${issue}`).join("、");
+	const waiting = issueList(record.waiting ?? []);
 	const subject = `卡点 ${key}${waiting ? `（等待的 Issue：${waiting}）` : ""}`;
 	const expired =
 		record.status === "investigating" && blockerExpired(record, now)
@@ -696,7 +697,7 @@ export function wakeups(
 				session,
 				key: record.key,
 				issues: waited,
-				text: `巡检：卡点 ${record.key} 已解除${conclusion ? `（${conclusion}）` : ""}。本会话负责的 ${waited.map((issue) => `#${issue}`).join("、")} 在等它。请按本会话当前 goal 继续推进；已在推进或不再需要就忽略本条。`,
+				text: `巡检：卡点 ${record.key} 已解除${conclusion ? `（${conclusion}）` : ""}。本会话负责的 ${issueList(waited)} 在等它。请按本会话当前 goal 继续推进；已在推进或不再需要就忽略本条。`,
 			});
 		}
 	}
@@ -762,11 +763,11 @@ export function takeoverPrompt({
 	checkout,
 }) {
 	const skill = `${checkout}/.agents/skills/deliver/SKILL.md`;
-	const list = issues.map((issue) => `#${issue}`).join("、");
+	const list = issueList(issues);
 	const why =
 		reason === "blocked"
 			? "已被服务端安全策略封禁（每轮都返回 403，并提示开启新会话）"
-			: "已归档或找不到";
+			: LOST_REASON.gone;
 	return [
 		`[$deliver](${skill}) 接替会话 ${session}。`,
 		"",
@@ -778,7 +779,7 @@ export function takeoverPrompt({
 		objective || `[$deliver](${skill}) 推进 ${list} 直到关闭`,
 		"```",
 		"",
-		`2. 按 deliver 第 3 步接手上面每个 Issue：发交接评论（\`Handoff-From\` 填 ${session}），再执行 \`node scripts/dev-agents/state.mjs own <Issue 编号> --session <本会话 ID> --force\`。`,
+		`2. 按 deliver 第 3 步接手上面每个 Issue：发交接评论（\`Handoff-From\` 填 §5.3 计算出的当前认领会话，通常是 ${session}），再执行 \`node scripts/dev-agents/state.mjs own <Issue 编号> --session <本会话 ID> --force\`。`,
 		"3. 进度以 GitHub 当前状态和 `node scripts/dev-agents/state.mjs show <Issue 编号>` 为准，不读取或重放原会话的对话；然后按 deliver 继续推进。",
 	].join("\n");
 }
@@ -803,25 +804,32 @@ export function takeovers(
 	const lost = new Map();
 	for (const [issue, owner] of Object.entries(owners)) {
 		const status = sessionStatus(owner?.session);
-		if (!dead(status) || !isOpen(Number(issue))) continue;
+		if (!isLost(status) || !isOpen(Number(issue))) continue;
 		const entry = lost.get(owner.session) ?? { reason: status, issues: [] };
 		entry.issues.push(Number(issue));
 		lost.set(owner.session, entry);
 	}
 	const requests = {};
 	for (const [session, request] of Object.entries(previous)) {
-		if (lost.has(session)) continue;
-		const completedAt = request.completedAt ?? utcNow(now);
-		if (hoursSince(completedAt, now) < TAKEOVER_REPEAT_HOURS)
-			requests[session] = { ...request, completedAt };
+		// Completed requests stay a day as history for the repeat rule, even
+		// when the same session is lost again.
+		if (request.completedAt) {
+			if (hoursSince(request.completedAt, now) < TAKEOVER_REPEAT_HOURS)
+				requests[session] = request;
+			continue;
+		}
+		if (!lost.has(session))
+			requests[session] = { ...request, completedAt: utcNow(now) };
 	}
 	const findings = [];
 	for (const [session, { reason, issues }] of lost) {
 		issues.sort((a, b) => a - b);
-		const list = issues.map((issue) => `#${issue}`).join("、");
-		const old = previous[session];
+		const list = issueList(issues);
+		const history = requests[session];
+		const old =
+			history || previous[session]?.completedAt ? undefined : previous[session];
 		const repeated =
-			old?.completedAt ||
+			!!history ||
 			(!old &&
 				Object.values(requests).some((request) =>
 					request.issues?.some((issue) => issues.includes(issue)),
@@ -1067,7 +1075,13 @@ export function openIssues(numbers, run = gh) {
 		output = error?.stdout?.toString?.() ?? "";
 		if (!output.trim()) throw error;
 	}
-	const repository = JSON.parse(output).data?.repository ?? {};
+	// An error body (5xx, secondary rate limit) has no repository; treating it
+	// as "nothing is open" would close every takeover and skip every wake-up.
+	const repository = JSON.parse(output).data?.repository;
+	if (!repository || typeof repository !== "object")
+		throw new Error(
+			`Issue 状态读取失败：${String(output).split("\n")[0].slice(0, 200)}`,
+		);
 	return new Set(
 		Object.values(repository)
 			.filter((item) => item?.state === "OPEN")
@@ -1131,7 +1145,7 @@ export async function patrol({
 			codexCliPath: launchdCodexCliPath(),
 			errors,
 		};
-		// Only owner sessions are routed to, so only their rollouts are read.
+		// Only owner sessions are taken over, so only their rollouts are read.
 		for (const owner of Object.values(snapshot.owners)) {
 			const entry = snapshot.sessions.get(owner?.session);
 			if (!entry || entry.archived || entry.blocked !== undefined) continue;
@@ -1171,7 +1185,7 @@ export async function patrol({
 			try {
 				const status = (id) => sessionStatus(id, snapshot.sessions, now);
 				const lost = Object.entries(snapshot.owners).filter(([, owner]) =>
-					dead(status(owner?.session)),
+					isLost(status(owner?.session)),
 				);
 				const open = openIssues(lost.map(([issue]) => issue));
 				const objectives = new Map();
@@ -1193,6 +1207,17 @@ export async function patrol({
 					pendingTakeovers(takeover.requests).map((item) => item.session),
 				);
 			} catch (error) {
+				// Keep the requests already in progress so a failed read neither
+				// completes them nor sends their findings to a human.
+				let previous = {};
+				try {
+					previous = readJson(takeoverPath, {});
+				} catch {
+					// A corrupt file leaves nothing in progress.
+				}
+				snapshot.takingOver = new Set(
+					pendingTakeovers(previous).map((item) => item.session),
+				);
 				errors.push(
 					`takeover: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
 				);
@@ -1298,11 +1323,11 @@ export function formatReport(report) {
 		lines.push(`- 已解决卡点 ${item.key}：${item.conclusion}`);
 	for (const item of report.wakes ?? [])
 		lines.push(
-			`- ${report.dryRun ? "将唤醒" : "已唤醒"}会话 ${item.session}：卡点 ${item.key} 已解除（${item.issues.map((issue) => `#${issue}`).join("、")}）`,
+			`- ${report.dryRun ? "将唤醒" : "已唤醒"}会话 ${item.session}：卡点 ${item.key} 已解除（${issueList(item.issues)}）`,
 		);
 	for (const item of report.takeover ?? [])
 		lines.push(
-			`- 待接替：会话 ${item.session}${item.reason === "blocked" ? "已被服务端封禁" : "已归档或找不到"}，负责 ${item.issues.map((issue) => `#${issue}`).join("、")}；${
+			`- 待接替：会话 ${item.session}${LOST_REASON[item.reason] ?? LOST_REASON.gone}，负责 ${issueList(item.issues)}；${
 				item.dispatchedAt
 					? `接替对话 ${item.thread} 已开出，等它接手`
 					: "按 patrol/takeover.json 新开接替对话"
@@ -1342,7 +1367,7 @@ export async function main(argv = process.argv.slice(2), out = console.log) {
 	if (done >= 0) {
 		const request = markTakeover(argv[done + 1], argv[done + 2]);
 		out(
-			`已记录：会话 ${argv[done + 1]} 的接替对话 ${request.thread}（${request.issues.map((issue) => `#${issue}`).join("、")}）`,
+			`已记录：会话 ${argv[done + 1]} 的接替对话 ${request.thread}（${issueList(request.issues)}）`,
 		);
 		return 0;
 	}

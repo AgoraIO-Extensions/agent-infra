@@ -83,7 +83,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
 ## 6. 新工作
 
-实现、评审或验收中发现的新缺口不追加到原 Issue 正文；原 Issue 正文只在 AC 本身写错时修改。
+实现、评审或验收中发现的新缺口不追加到原 Issue 正文。
 
 - 缺口在地图 Scope 内：按 to-tickets 新建子 Issue，正文结构按
   [Issue 工作指导](../../../docs/agents/issue-work-guidance.md#通用执行顺序)，来源标签与 provenance 按

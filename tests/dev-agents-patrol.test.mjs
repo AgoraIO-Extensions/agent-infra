@@ -624,6 +624,20 @@ test("open Issue states are read in one request, keeping a partial answer", () =
 			}),
 		/network/,
 	);
+	// An error body is not an answer: nothing may be treated as closed.
+	for (const body of [
+		{ message: "Server Error" },
+		{ data: null, errors: [{ type: "RATE_LIMITED" }] },
+	])
+		assert.throws(
+			() =>
+				openIssues([1], () => {
+					const error = new Error("gh: HTTP 502");
+					error.stdout = Buffer.from(JSON.stringify(body));
+					throw error;
+				}),
+			/Issue 状态读取失败/,
+		);
 });
 
 test("wake-ups are queued through codex on the Desktop control socket", () =>
@@ -917,7 +931,10 @@ test("a lost owner gets one takeover request with the prompt to continue", () =>
 		request.prompt,
 		/```text\n\[\$deliver\]\(\/w\/\.agents\/skills\/deliver\/SKILL\.md\) #4664\n```/,
 	);
-	assert.match(request.prompt, /Handoff-From` 填 8{8}/);
+	assert.match(
+		request.prompt,
+		/Handoff-From` 填 §5\.3 计算出的当前认领会话，通常是 8{8}/,
+	);
 	assert.match(
 		request.prompt,
 		/state\.mjs own <Issue 编号> --session <本会话 ID> --force/,
@@ -1116,4 +1133,51 @@ test("a thread goal is read from the newest goals database", async () => {
 	} finally {
 		rmSync(home, { recursive: true, force: true });
 	}
+});
+
+test("a completed takeover is not reopened within a day, even for the same session", () => {
+	const owners = { 105: { session: BLOCKED } };
+	let open = true;
+	const options = {
+		sessionStatus: () => "blocked",
+		isOpen: () => open,
+		checkout: "/repo",
+	};
+	const listed = takeovers(owners, { ...options, now }).requests;
+	listed[BLOCKED] = {
+		...listed[BLOCKED],
+		dispatchedAt: utcNow(now),
+		thread: "thread-1",
+	};
+	// The Issue closes, so the request completes.
+	open = false;
+	const closed = takeovers(owners, {
+		...options,
+		previous: listed,
+		now,
+	}).requests;
+	assert.equal(closed[BLOCKED].completedAt, utcNow(now));
+	// Reopened within a day: a human is told every round, the history stays
+	// and no second request is listed.
+	open = true;
+	let previous = closed;
+	for (const hours of [1, 2, 23]) {
+		const at = new Date(now.getTime() + hours * 3_600_000);
+		const round = takeovers(owners, { ...options, previous, now: at });
+		assert.deepEqual(
+			round.findings.map((item) => item.state),
+			["repeat"],
+		);
+		assert.equal(round.requests[BLOCKED].completedAt, utcNow(now));
+		assert.equal(round.requests[BLOCKED].thread, "thread-1");
+		previous = round.requests;
+	}
+	const after = takeovers(owners, {
+		...options,
+		previous,
+		now: new Date(now.getTime() + 25 * 3_600_000),
+	});
+	assert.deepEqual(after.findings, []);
+	assert.equal(after.requests[BLOCKED].completedAt, undefined);
+	assert.equal(after.requests[BLOCKED].dispatchedAt, undefined);
 });
