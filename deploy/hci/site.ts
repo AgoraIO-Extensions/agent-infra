@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { digest, object, type PortalTransport, target } from "./portal.ts";
 
@@ -165,9 +166,16 @@ function verifyAdapterMounts(
 	const mounts = container.volumeMounts.map(object);
 
 	function hasWholeVolume(name: string, path: string, readOnly: boolean) {
-		const mount = mounts.find((entry) => entry.mountPath === path);
+		const overlapping = mounts.filter(({ mountPath }) => {
+			if (typeof mountPath !== "string") return false;
+			const normalized = posix.normalize(mountPath);
+			return normalized === path || normalized.startsWith(`${path}/`);
+		});
+		const [mount] = overlapping;
 		return (
+			overlapping.length === 1 &&
 			mount?.name === name &&
+			mount.mountPath === path &&
 			(mount.readOnly ?? false) === readOnly &&
 			(mount.subPath ?? "") === "" &&
 			(mount.subPathExpr ?? "") === ""
@@ -255,6 +263,7 @@ export async function verifySupplierWorkloads(
 		!podMeta.deletionTimestamp &&
 			podMeta.namespace === target.namespace &&
 			state.phase === "Running" &&
+			podSpec.automountServiceAccountToken === false &&
 			container?.ready === true &&
 			container.name === "adapter" &&
 			podContainer?.image === expectedImage &&

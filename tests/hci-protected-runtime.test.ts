@@ -5,13 +5,14 @@ import { join } from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
 import { openSupplierJournal } from "../deploy/hci/journal.ts";
-import { target } from "../deploy/hci/portal.ts";
+import { digest, target } from "../deploy/hci/portal.ts";
 import { verifySupplierEnvironment } from "../deploy/hci/preflight.ts";
 import {
 	parseSupplierAuthorization,
 	supplierEnvironment,
 	supplierRepository,
 	supplierWorkflow,
+	verifySupplierAuthorizationUnchanged,
 } from "../deploy/hci/protected-inputs.ts";
 import type { PlanRecord } from "../deploy/hci/publisher.ts";
 import {
@@ -194,6 +195,63 @@ test("protected material is scoped to the approved repository, target, command a
 		() => parseSupplierAuthorization(authorization, input, "apply", env, now),
 		{ message: "SUPPLIER_AUTHORIZATION_MISMATCH" },
 	);
+
+	const approved = parseSupplierAuthorization(
+		authorization,
+		input,
+		"prepare",
+		env,
+		now,
+	);
+	verifySupplierAuthorizationUnchanged(
+		approved,
+		parseSupplierAuthorization(authorization, input, "prepare", env, now),
+	);
+	for (const changed of [
+		{
+			...authorization,
+			site: {
+				...authorization.site,
+				kubernetesOrigin: "https://other-cluster.example.test",
+			},
+		},
+		{
+			...authorization,
+			deployment: {
+				...authorization.deployment,
+				origin: "https://other-adapter.example.test",
+			},
+		},
+		{ ...authorization, expiresAt: "2026-12-05T01:06:00Z" },
+	]) {
+		assert.throws(
+			() =>
+				verifySupplierAuthorizationUnchanged(
+					approved,
+					parseSupplierAuthorization(changed, input, "prepare", env, now),
+				),
+			{ message: "SUPPLIER_AUTHORIZATION_MISMATCH" },
+		);
+	}
+});
+
+test("supplier digests refuse non-JSON inputs before a write comparison", () => {
+	assert.equal(
+		digest({ b: [null, true], a: "fixture" }),
+		digest({ a: "fixture", b: [null, true] }),
+	);
+	for (const nonJson of [
+		new URL("https://fixture.example.test"),
+		new Date(0),
+		new Map(),
+		Number.POSITIVE_INFINITY,
+		undefined,
+	]) {
+		assert.throws(
+			() => digest({ nested: nonJson }),
+			/INVALID_SUPPLIER_DIGEST_INPUT/,
+		);
+	}
 });
 
 test("GitHub preflight requires an existing environment restricted to one main branch policy", async () => {
@@ -251,7 +309,16 @@ const releasedImageId =
 type AdapterFixtureVolume = {
 	name: string;
 	secret?: { secretName: string; defaultMode: number };
+	emptyDir?: Record<string, never>;
 	persistentVolumeClaim?: { claimName: string; readOnly?: boolean };
+};
+
+type AdapterFixtureMount = {
+	name: string;
+	mountPath: string;
+	readOnly?: boolean;
+	subPath?: string;
+	subPathExpr?: string;
 };
 
 function adapterSpec() {
@@ -279,7 +346,7 @@ function adapterSpec() {
 						readOnly: true,
 					},
 					{ name: "operations", mountPath: "/var/lib/agents-anywhere-adapter" },
-				],
+				] as AdapterFixtureMount[],
 			},
 		],
 		volumes: [accounts, operations],
@@ -423,6 +490,36 @@ test("release verification rejects live Pod mount drift with a correct Deploymen
 				subPath: "credentials",
 			});
 		},
+		"live Pod automounts its ServiceAccount token": (pod) => {
+			pod.automountServiceAccountToken = true;
+		},
+		"live Pod omits ServiceAccount token protection": (pod) => {
+			Reflect.deleteProperty(pod, "automountServiceAccountToken");
+		},
+		"extra volume shadows an accounts file": (pod) => {
+			pod.volumes.push({ name: "cover", emptyDir: {} });
+			pod.containers[0].volumeMounts.push({
+				name: "cover",
+				mountPath: "/run/agents-anywhere/accounts.json",
+			});
+		},
+		"extra subPath mount covers an operations file after path normalization": (
+			pod,
+		) => {
+			pod.volumes.push({ name: "cover", emptyDir: {} });
+			pod.containers[0].volumeMounts.push({
+				name: "cover",
+				mountPath: "/var/lib/agents-anywhere-adapter//./operations.sqlite",
+				subPath: "other-file",
+			});
+		},
+		"extra mount aliases the entire operations directory": (pod) => {
+			pod.volumes.push({ name: "cover", emptyDir: {} });
+			pod.containers[0].volumeMounts.push({
+				name: "cover",
+				mountPath: "/var/lib/agents-anywhere-adapter/",
+			});
+		},
 		"operations mount uses subPathExpr": (pod) => {
 			Object.assign(pod.containers[0].volumeMounts[1], {
 				subPathExpr: "$(POD_NAME)",
@@ -436,6 +533,16 @@ test("release verification rejects live Pod mount drift with a correct Deploymen
 			await assert.rejects(verifyAdapterReadback(pod), /HCI_ADAPTER_MISMATCH/);
 		});
 	}
+});
+
+test("release verification allows an unrelated mount outside the approved directories", async () => {
+	const pod = adapterSpec();
+	pod.volumes.push({ name: "logs", emptyDir: {} });
+	pod.containers[0].volumeMounts.push({
+		name: "logs",
+		mountPath: "/var/lib/agents-anywhere-adapter-logs",
+	});
+	await verifyAdapterReadback(pod);
 });
 
 test("release verification also requires mounts in the approved Deployment template", async () => {

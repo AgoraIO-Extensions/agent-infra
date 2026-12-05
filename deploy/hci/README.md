@@ -37,9 +37,11 @@ commit 与回读的私有 main。实际 Portal/Demeter Chart 加载和秘密保�
 操作。Kubernetes 创建、Helm Secret 列表与 Pod/ReplicaSet 读取分别由原身份和现行准入核验。Helm label selector
 用于定位目标发布记录。授权证据须如实记录 Secret 列表和资源创建的实际 namespace 范围。
 
-`plan` 和 `apply` 沿同一加锁候选和持久 task 运行。未知提交沿原 task 与 Helm release 回读，已记提交意图只对账。
+`plan` 和 `apply` 沿同一加锁候选和持久 task 运行。写入前重新核对完整授权，绑定已批准的 Kubernetes 和 Adapter HTTPS origin。
+目标集群的任务标识或状态无法确认时停止写入。未知提交沿原 task 与 Helm release 回读，已记提交意图只对账。
 `verify` 验证真实 Helm revision、Chart 版本、原生配置摘要、目标清单、原生 API Ready、Adapter 的
-Deployment 与实际 Pod 镜像、操作 PVC Bound，以及 Pod 容器使用的具名 Secret 和操作 PVC 挂载。
+Deployment 与实际 Pod 镜像、操作 PVC Bound，以及 Pod 容器使用的具名 Secret 和操作 PVC 挂载。实际 Pod
+须关闭 ServiceAccount Token 自动挂载，两个批准目录下均不得有覆盖文件的额外挂载。
 用同一 Worker 认证查询 Adapter 的 manifest 和 discovery，只记录是否通过，
 不启动模型或执行任务。
 

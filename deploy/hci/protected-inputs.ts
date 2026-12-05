@@ -37,10 +37,10 @@ function httpsOrigin(value: unknown) {
 	requireInput(typeof value === "string");
 	const url = new URL(value);
 	requireInput(url.protocol === "https:" && url.origin === value);
-	return url;
+	return url.origin;
 }
 
-function validUntil(value: unknown, now = Date.now()) {
+function validUntil(value: unknown, now = Date.now()): value is string {
 	return typeof value === "string" && Date.parse(value) > now;
 }
 
@@ -165,16 +165,37 @@ export function parseSupplierAuthorization(
 			ref(deployment.subjectId),
 	);
 	return {
+		context: {
+			repository: supplierRepository,
+			workflow: supplierWorkflow,
+			environment: supplierEnvironment,
+			operation: command,
+			executor: input.executor,
+			privateCommit: input.privateCommit,
+			candidateDigest: input.candidateDigest,
+			target,
+			expiresAt: data.expiresAt,
+		},
 		owner: data.supplierOwner,
 		writer: { run, attempt },
 		material,
 		nativeConfig: site.nativeConfig,
-		kubernetes: httpsOrigin(site.kubernetesOrigin),
-		adapter: httpsOrigin(deployment.origin),
+		kubernetesOrigin: httpsOrigin(site.kubernetesOrigin),
+		adapterOrigin: httpsOrigin(deployment.origin),
 		deployedManifest: deployment.manifestDigest,
 		instanceId: deployment.instanceId,
 		subjectId: deployment.subjectId,
 	};
+}
+
+export function verifySupplierAuthorizationUnchanged(
+	approved: ReturnType<typeof parseSupplierAuthorization>,
+	current: ReturnType<typeof parseSupplierAuthorization>,
+) {
+	requireInput(
+		digest(approved) === digest(current),
+		"SUPPLIER_AUTHORIZATION_MISMATCH",
+	);
 }
 
 export async function loadApprovedSupplierCandidate(input: Dispatch) {

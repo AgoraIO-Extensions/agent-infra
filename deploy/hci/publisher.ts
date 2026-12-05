@@ -265,21 +265,29 @@ export async function verifySupplierVacancy(
 					Array.isArray(task.clusters),
 				"PORTAL_OCCUPANCY_UNKNOWN",
 			);
-			if (task.task_id === ownId || !task.clusters.includes(target.cluster))
-				continue;
-			const status = portalStatus(task);
-			if (status === "canceled" || status === "deployed-successful") continue;
+			if (!task.clusters.includes(target.cluster)) continue;
+			const taskId = task.task_id;
 			rejectUnless(
-				typeof task.task_id === "string" &&
-					(status === "dryrun-failed" ||
-						status === "committed-failed" ||
-						status === "deployed-failed"),
+				typeof taskId === "string" && taskId.trim().length > 0,
+				"PORTAL_OCCUPANCY_UNKNOWN",
+			);
+			const status = portalStatus(task);
+			if (
+				(ownId && taskId === ownId) ||
+				status === "canceled" ||
+				status === "deployed-successful"
+			)
+				continue;
+			rejectUnless(
+				status === "dryrun-failed" ||
+					status === "committed-failed" ||
+					status === "deployed-failed",
 				"SUPPLIER_RELEASE_OCCUPIED",
 			);
-			const closed = await runtime.readClosedFailure(task.task_id);
+			const closed = await runtime.readClosedFailure(taskId);
 			rejectUnless(
 				closed &&
-					closed.taskId === task.task_id &&
+					closed.taskId === taskId &&
 					closed.status === status &&
 					closed.projectId === candidate.projectId &&
 					closed.envId === candidate.envId &&

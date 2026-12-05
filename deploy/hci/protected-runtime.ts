@@ -20,6 +20,7 @@ import {
 	readProtectedSupplierFile,
 	readSupplierWindow,
 	supplierJournal,
+	verifySupplierAuthorizationUnchanged,
 } from "./protected-inputs.ts";
 import {
 	type Candidate,
@@ -132,10 +133,7 @@ export async function openProtectedSupplierRuntime(
 	async function requireWindow() {
 		requireProtected(!isReadOnly, "SUPPLIER_WRITE_NOT_AUTHORIZED");
 		const current = await authorize();
-		requireProtected(
-			digest(current) === digest(binding),
-			"SUPPLIER_AUTHORIZATION_MISMATCH",
-		);
+		verifySupplierAuthorizationUnchanged(binding, current);
 		const reservation = await readSupplierWindow(
 			input,
 			binding.owner,
@@ -157,7 +155,11 @@ export async function openProtectedSupplierRuntime(
 		readProtectedSupplierFile("kubernetes-client-key.pem"),
 	]);
 	const requestPortal = tlsTransport(new URL("https://cicd.agoralab.co"));
-	const requestKube = tlsTransport(binding.kubernetes, { ca, cert, key });
+	const requestKube = tlsTransport(new URL(binding.kubernetesOrigin), {
+		ca,
+		cert,
+		key,
+	});
 	const portal = createPortalClient(async (path, options) => {
 		if (options.method === "POST") {
 			requireProtected(
@@ -321,7 +323,7 @@ async function verifyAdapter(
 	binding: ReturnType<typeof parseSupplierAuthorization>,
 	token: Uint8Array,
 ) {
-	const transport = tlsTransport(binding.adapter);
+	const transport = tlsTransport(new URL(binding.adapterOrigin));
 	const headers = {
 		authorization: `Bearer ${secretHeader(Buffer.from(token))}`,
 		"content-type": "application/json",
