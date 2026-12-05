@@ -63,6 +63,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 1. 按 AGENTS.md「Codex Agents」的表，为本批每个子 Issue 派出它所处阶段的下一个 Agent。
    sub-issue 全部关闭的下层地图：AC 已由子项证据覆盖时派 verifier，还需要自身改动时从 implementer 开始。
 2. Agent 交回后，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态，回到第 2 步重新计算并派出下一批。
+   reviewer 第 2 轮后仍不通过时，主会话自己决定：剩余问题在本 Issue 的 AC 内就再派 implementer 修；PR 过大时按第 6 步
+   拆出子 Issue，本 PR 缩到已通过的部分。只有需要改 AC 或产品范围时才问用户。
 3. 第 2 步算不出 frontier 时：有待关闭地图或入口地图的子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，
    汇报结果并结束；其余进入第 5 步。
 
@@ -80,6 +82,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 完成条件：每个卡住的子 Issue 都有卡点记录或在等说明，变化过的卡点清单已汇报。
 
 ## 6. 新工作
+
+实现、评审或验收中发现的新缺口不追加到原 Issue 正文；原 Issue 正文只在 AC 本身写错时修改。
 
 - 缺口在地图 Scope 内：按 to-tickets 新建子 Issue，正文结构按
   [Issue 工作指导](../../../docs/agents/issue-work-guidance.md#通用执行顺序)，来源标签与 provenance 按
