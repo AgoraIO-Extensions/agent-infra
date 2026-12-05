@@ -1,3 +1,4 @@
+{{- $fileStorageCredentials := and .Values.files.enabled .Values.files.storageCredentialsSecretRef }}
 {{- $maintenance := .Values.maintenanceTerminal | default dict -}}
 {{- if not .Values.bootstrap.databaseOnly }}
 apiVersion: v1
@@ -187,6 +188,9 @@ spec:
             {{- if .Values.files.enabled }}
             - {name: PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE, value: {{ .Values.files.configurationFile | quote }} }
             {{- end }}
+            {{- if $fileStorageCredentials }}
+            - {name: PLATFORM_API_FILE_STORAGE_CREDENTIALS_PROJECTED, value: "true"}
+            {{- end }}
             {{- if .Values.operations.enabled }}
             - {name: AGENT_INFRA_OPERATIONS_CONFIG_FILE, value: /var/run/agent-infra/operations/configuration.json}
             - name: AGENT_INFRA_OPERATIONS_NAMESPACE
@@ -218,6 +222,9 @@ spec:
             - {name: template-publication, mountPath: /var/run/agent-infra/template-publication, readOnly: true}
             {{- end }}
             - {name: api-configuration, mountPath: /app/deployment, readOnly: true}
+            {{- if $fileStorageCredentials }}
+            - {name: file-storage-credentials, mountPath: /var/run/agent-infra/file-storage, readOnly: true}
+            {{- end }}
             {{- if $historicalReceiptBundle }}
             - {name: connection-historical-receipt-files, mountPath: /run/agent-infra/connections/history, subPath: history, readOnly: true}
             {{- end }}
@@ -300,6 +307,14 @@ spec:
             items: [{key: service-token, path: service-token}]
         {{- end }}
         - {name: api-configuration, secret: {secretName: {{ include "agentInfra.apiConfigurationSecret" . }}}}
+        {{- with $fileStorageCredentials }}
+        - name: file-storage-credentials
+          secret:
+            secretName: {{ .name | quote }}
+            items:
+              - {key: file-api-credentials.json, path: file-api-credentials.json}
+              - {key: checkpoint-api-credentials.json, path: checkpoint-api-credentials.json}
+        {{- end }}
         {{- with .Values.personalRelayKeyMetadataSecretRef }}
         {{- include "agentInfra.personalRelayKeyMetadataVolume" . | nindent 8 }}
         {{- end }}

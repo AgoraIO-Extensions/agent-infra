@@ -333,7 +333,15 @@
       "additionalProperties": false,
       "properties": {
         "enabled": {"type": "boolean"},
-        "configurationFile": {"type": "string", "pattern": "^/"}
+        "configurationFile": {"type": "string", "pattern": "^/"},
+        "storageCredentialsSecretRef": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"}
+          }
+        }
       }
     },
     "wecom": {
@@ -473,6 +481,23 @@
         "adminSecret": {"type": "string"},
         "initializationSecret": {"type": "string"},
         "dashboardTlsKeyOnVolume": {"type": "boolean"},
+        "tlsSecretRef": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"}
+          }
+        },
+        "tlsReadOnly": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["user", "database"],
+          "properties": {
+            "user": {"type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$"},
+            "database": {"type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$"}
+          }
+        },
         "bootstrapInstallationId": {"type": "string", "pattern": "^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$"}
       }
     },

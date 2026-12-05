@@ -22,6 +22,7 @@ import {
 	acsRolloutBackends,
 	assertCodexTrialNetworkConfiguration,
 	assertSessionEciAdmissionRenderedV1,
+	atomicRolloutPeerV1,
 	deriveNetworkPolicyDeploymentConfigV1,
 	eciPlacementFieldsV1,
 	labelsSatisfySelectorV1,
@@ -36,6 +37,7 @@ import {
 	networkPolicyTemplateDigestsV1,
 } from "../packages/platform-core/src/workload-network-policy.ts";
 import { acsPodMetadataV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
+import { renderAckChart } from "./support/ack-chart.ts";
 import {
 	networkPolicyDeploymentConfig,
 	previewPlatformAdmission,
@@ -2193,6 +2195,75 @@ else if (a[0] !== "diff" || !a.includes("--quiet")) process.exit(1);
 				["pod", "replicaset", "networkpolicy"].includes(word),
 			),
 		);
+	}
+});
+
+test("the rollout gate accepts only the chart's PostgreSQL TLS bootstrap shape", () => {
+	const namespace = "agent-infra";
+	const values = {
+		bootstrap: { databaseOnly: true },
+		postgres: {
+			enabled: true,
+			dashboardTlsKeyOnVolume: true,
+			initializationSecret: "db-init",
+			tlsSecretRef: { name: "db-tls" },
+		},
+	};
+	for (const tlsReadOnly of [
+		null,
+		{ user: "preview_reader", database: "platform_test" },
+	]) {
+		const rendered = renderAckChart(
+			{
+				...values,
+				postgres: { ...values.postgres, tlsReadOnly },
+			},
+			namespace,
+		);
+		assert.equal(rendered.status, 0, rendered.stderr);
+		assert.deepEqual(
+			atomicRolloutPeerV1(rendered.stdout, namespace).requiredComputes,
+			[],
+		);
+		if (!tlsReadOnly) continue;
+		const documents = parseAllDocuments(rendered.stdout).map((doc) =>
+			doc.toJSON(),
+		);
+		for (const mutate of [
+			(_hba, _pod, pg) => pg.args.push("-c", "ssl=off"),
+			(_hba, _pod, pg) => {
+				pg.command = ["/bin/sh"];
+			},
+			(_hba, pod) => {
+				pod.initContainers[0].args = ["exit 0"];
+			},
+			(_hba, pod) => {
+				pod.initContainers.push({ name: "unrelated-init" });
+			},
+			(_hba, pod) => {
+				pod.volumes.find((v) => v.name === "postgres-tls").secret.defaultMode =
+					0o644;
+			},
+			(_hba, _pod, pg) => {
+				pg.volumeMounts.push({ name: "data", mountPath: "/outside" });
+			},
+			(hba) => {
+				hba.data["pg_hba.conf"] = hba.data["pg_hba.conf"].replace(
+					"hostssl",
+					"host",
+				);
+			},
+		]) {
+			const candidate = structuredClone(documents);
+			const hba = candidate.find((doc) => doc.kind === "ConfigMap");
+			const pod = candidate.find((doc) => doc.kind === "StatefulSet").spec
+				.template.spec;
+			mutate(hba, pod, pod.containers[0]);
+			const manifest = candidate.map((doc) => stringify(doc)).join("---\n");
+			assert.throws(() => atomicRolloutPeerV1(manifest, namespace), {
+				code: "RENDERED_MANIFEST_INVALID",
+			});
+		}
 	}
 });
 

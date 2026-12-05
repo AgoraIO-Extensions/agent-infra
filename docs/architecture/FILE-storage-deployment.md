@@ -66,6 +66,16 @@ Platform API 通过 `PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE` 指向部�
 - 配置错误返回 `PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_INVALID`，可附带静态字段名；日志、错误和测试不得回显配置值、路径或令牌。
 - 部署模块也可以直接导出 `apiInput.files`。显式端口与环境配置只能二选一，同时提供时以 `PLATFORM_FILES_DUPLICATE` 拒绝。
 
+ACK 可在 `files.enabled: true` 时设置 `files.storageCredentialsSecretRef.name`，引用
+Platform API 所在 namespace 已供应的具名 Secret。Secret 的两个键分别为
+`file-api-credentials.json` 和 `checkpoint-api-credentials.json`，都遵循上述凭据 JSON 格式。
+`file-deployment.json` 继续走既有配置来源，`storage.credentialsFile` 设为
+`/var/run/agent-infra/file-storage/file-api-credentials.json`。如声明 `checkpoints`，
+`checkpoints.credentialsFile` 设为 `/var/run/agent-infra/file-storage/checkpoint-api-credentials.json`。
+这两个文件只读挂载到 Platform API，缺少 Secret 或键时 Pod 无法挂载，配置引用或内容无效时
+API 拒绝启动。凭据经部署供应链交付，不写入 Git 或共享预览输入归档。更换凭据时用新的
+Secret 名触发 API 滚动，使文件数据面在启动时重新加载。
+
 文件 Actor 在每次交换时通过与浏览器会话相同的当前身份映射（部署对象暴露的 `resolveCurrentIdentity`）重新从 LDAP 当前目录与 Platform 停用状态解析，不复用浏览器会话或请求中的旧身份；目录、停用记录或组织快照查询失败时拒绝请求，停用账户以 `accountStatus: "disabled"` 拒绝。
 
 附件和结果文件数据面只接受平台路径和 `X-Platform-File-Grant` Header。浏览器同时携带当前会话；Worker 同时携带服务身份。S3 签名地址仅用于平台内部上传，不返回给用户或 Runtime。

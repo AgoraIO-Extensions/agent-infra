@@ -1,6 +1,6 @@
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -348,4 +348,92 @@ it("enables the deployment only from an explicit absolute configuration file", a
 			resolveActor: async () => null,
 		});
 	expect(deployment?.runtimeWorkerId).toBe("platform-worker");
+});
+
+it("requires both declared storage clients to use their own projected credentials", async () => {
+	const fixture = await workspace();
+	const projected = "/var/run/agent-infra/file-storage";
+	const files = projected + "/file-api-credentials.json";
+	const checkpoint = projected + "/checkpoint-api-credentials.json";
+	const checkpoints = {
+		region: "us-east-1",
+		bucket: "checkpoint-contract",
+		prefix: "workspace-checkpoints/",
+		maxPartBytes: 128 * 1024 ** 2,
+		maxDeltas: 2,
+		maxDeltaBytes: 1024 ** 3,
+		maxConcurrentTransfers: 8,
+		timeoutMs: 10_000,
+		credentialsFile: checkpoint,
+	};
+	const configuration = {
+		...fixture.configuration,
+		storage: {
+			...(fixture.configuration.storage as object),
+			credentialsFile: files,
+		},
+		checkpoints,
+	};
+	const environment = {
+		PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE: fixture.configurationFile,
+		PLATFORM_API_FILE_STORAGE_CREDENTIALS_PROJECTED: "true",
+	};
+	const readPaths: string[] = [];
+	let checkpointFile: "present" | "missing" | "malformed" = "present";
+	const load = (input: NodeJS.ProcessEnv = environment) =>
+		createProductionPlatformFileDeploymentFromEnvironmentV1({
+			environment: input,
+			resolveActor: async () => null,
+			readFile: (path) => {
+				readPaths.push(path);
+				if (path === checkpoint && checkpointFile === "missing")
+					return Promise.reject(
+						new Error("private path should not be exposed"),
+					);
+				if (path === checkpoint && checkpointFile === "malformed")
+					return Promise.resolve("{fixture-not-json}");
+				return readFile(
+					path === files || path === checkpoint
+						? fixture.files.credentials
+						: path,
+					"utf8",
+				);
+			},
+		});
+
+	await expect(
+		load({
+			...environment,
+			PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE: "",
+		}),
+	).rejects.toThrow(
+		"PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_INVALID:configurationFile",
+	);
+	for (const [section, credentialsFile, wrongField] of [
+		["storage", undefined, "storage.credentialsFile"],
+		["storage", fixture.files.credentials, "storage.credentialsFile"],
+		["checkpoints", undefined, "checkpoints.credentialsFile"],
+		["checkpoints", files, "checkpoints.credentialsFile"],
+	] as const) {
+		await fixture.write({
+			...configuration,
+			[section]: { ...configuration[section], credentialsFile },
+		});
+		await expect(load()).rejects.toThrow(
+			"PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_INVALID:" + wrongField,
+		);
+	}
+	await fixture.write(configuration);
+	readPaths.length = 0;
+	expect((await load())?.checkpoints?.maxDeltas).toBe(2);
+	expect(readPaths.filter((path) => path.startsWith(projected))).toEqual([
+		files,
+		checkpoint,
+	]);
+
+	for (checkpointFile of ["missing", "malformed"] as const) {
+		await expect(load()).rejects.toThrow(
+			/^PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_INVALID:checkpoints\.credentialsFile$/,
+		);
+	}
 });

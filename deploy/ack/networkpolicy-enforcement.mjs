@@ -379,6 +379,68 @@ export function observedSessionComputes(documents, namespace) {
 		!policy.status?.typeChecking?.expressionWarnings?.length ? admitted : ["eci", "acs"];
 }
 
+function postgresBootstrapPod(pod, hba) {
+	const [pg] = pod.containers;
+	const data = { name: "data", mountPath: "/var/lib/postgresql/data" };
+	const mounts = [data];
+	const volumes = [];
+	const args = [];
+	const configured = pod.volumes ?? [];
+	if (!Array.isArray(configured)) return false;
+
+	const initialization = configured.find((volume) => volume.name === "initialization");
+	if (initialization) {
+		const secretName = initialization.secret?.secretName;
+		if (typeof secretName !== "string" || !namePattern.test(secretName)) return false;
+		volumes.push({ name: "initialization", secret: { secretName, items: [{ key: "01-roles.sql", path: "01-roles.sql" }] } });
+		mounts.push({ name: "initialization", mountPath: "/docker-entrypoint-initdb.d", readOnly: true });
+	}
+
+	const tls = configured.find((volume) => volume.name === "postgres-tls");
+	if (tls) {
+		const secretName = tls.secret?.secretName;
+		if (typeof secretName !== "string" || !namePattern.test(secretName) || pod.securityContext?.fsGroup !== 999) return false;
+		const path = "/var/run/agent-infra/postgres-tls";
+		volumes.push({ name: "postgres-tls", secret: { secretName, defaultMode: 0o640, items: [
+			{ key: "tls.crt", path: "tls.crt" },
+			{ key: "tls.key", path: "tls.key" },
+		] } });
+		mounts.push({ name: "postgres-tls", mountPath: path, readOnly: true });
+		args.push("-c", "ssl=on", "-c", `ssl_cert_file=${path}/tls.crt`, "-c", `ssl_key_file=${path}/tls.key`);
+	}
+
+	if (hba) {
+		const contents = hba.data?.["pg_hba.conf"];
+		const reader = typeof contents === "string" &&
+			/^hostssl "([a-z_][a-z0-9_]{0,62})" "([a-z_][a-z0-9_]{0,62})" 127\.0\.0\.1\/32 scram-sha-256$/m.exec(contents);
+		if (!tls || hba.apiVersion !== "v1" || hba.binaryData !== undefined || !reader ||
+			pg.env?.find(entry => entry.name === "POSTGRES_USER")?.value === reader[2]) return false;
+		const hbaTemplate = readFileSync(new URL("./chart/files/postgres-tls-readonly.hba", import.meta.url), "utf8");
+		const expected = hbaTemplate.replaceAll("PLATFORM_DATABASE", JSON.stringify(reader[1]))
+			.replaceAll("OBSERVER_USER", JSON.stringify(reader[2]));
+		if (!same(hba.data, { "pg_hba.conf": expected })) return false;
+		const path = "/var/run/agent-infra/postgres-hba";
+		volumes.push({ name: "postgres-hba", configMap: { name: hba.metadata.name } });
+		mounts.push({ name: "postgres-hba", mountPath: path, readOnly: true });
+		args.push("-c", `hba_file=${path}/pg_hba.conf`);
+	}
+
+	const init = pod.initContainers ?? [];
+	if (!Array.isArray(init) || init.length > 1) return false;
+	if (init.length === 1 && !same(init[0], {
+		name: "dashboard-tls-key-mode",
+		image: pg.image,
+		imagePullPolicy: "IfNotPresent",
+		securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } },
+		command: ["/bin/sh", "-ec"],
+		env: [{ name: "PGDATA", value: "/var/lib/postgresql/data/pgdata" }],
+		args: ['key="$PGDATA/dashboard-tls/server.key"\nif [ -f "$key" ]; then chmod 0600 "$key"; fi\n'],
+		resources: { requests: { cpu: "5m", memory: "8Mi" }, limits: { cpu: "100m", memory: "32Mi" } },
+		volumeMounts: [data],
+	})) return false;
+	return !pg.command && same(pg.args ?? [], args) && same(pg.volumeMounts, mounts) && same(configured, volumes);
+}
+
 // The first Helm revision contains PostgreSQL, bootstrap Secrets and, when
 // enabled, the chart's Skill object storage. Helm stores hooks separately.
 function databaseBootstrap(documents) {
@@ -389,22 +451,24 @@ function databaseBootstrap(documents) {
 	if (byId.size !== documents.length) return false;
 	const service = byId.get("Service/" + postgres);
 	const stateful = byId.get("StatefulSet/" + postgres);
-	const pod = stateful?.spec?.template?.spec;
+	const hba = byId.get("ConfigMap/" + postgres + "-hba");
+	const template = stateful?.spec?.template;
+	const pod = template?.spec;
 	const pg = pod?.containers?.[0];
 	if (service?.apiVersion !== "v1" || service.spec?.clusterIP !== "None" ||
 		!same(service.spec.selector, pgLabels) || !same(service.spec.ports, [{name: "postgres", port: 5432, targetPort: "postgres"}]) ||
 		stateful?.apiVersion !== "apps/v1" || stateful.spec?.serviceName !== postgres ||
 		!same(stateful.spec.selector, {matchLabels: pgLabels}) || !same(stateful.spec.template?.metadata?.labels, pgLabels) ||
 		pod?.automountServiceAccountToken !== false || pod.containers?.length !== 1 || pg?.name !== "postgres" ||
-		pg.command || pg.args || pg.readinessProbe?.exec?.command?.[0] !== "pg_isready" ||
-		!pg.volumeMounts?.some(m => m.name === "data" && m.mountPath === "/var/lib/postgresql/data") ||
+		pg.readinessProbe?.exec?.command?.[0] !== "pg_isready" ||
 		!stateful.spec.volumeClaimTemplates?.some(claim => claim.metadata?.name === "data") ||
-		pod.initContainers?.some(c => c.name !== "dashboard-tls-key-mode" || c.image !== pg.image)) return false;
+		!postgresBootstrapPod(pod, hba) ||
+		(hba && template.metadata?.annotations?.["checksum/postgres-hba"] !== sha256(hba.data["pg_hba.conf"]))) return false;
 	const minio = "agent-infra-minio";
 	const storage = byId.get("Deployment/" + minio);
 	const hasStorage = !!storage && byId.has("Service/" + minio) && byId.has("PersistentVolumeClaim/" + minio);
 	return documents.every(doc => {
-		if (doc === service || doc === stateful) return true;
+		if (doc === service || doc === stateful || doc === hba) return true;
 		const labels = doc.metadata?.labels;
 		if (labels?.["app.kubernetes.io/name"] !== "agent-infra" || labels["app.kubernetes.io/managed-by"] !== "Helm") return false;
 		if (doc.apiVersion === "v1" && (doc.kind === "Secret" ||
