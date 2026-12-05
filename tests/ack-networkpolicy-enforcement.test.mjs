@@ -2225,8 +2225,8 @@ if (args.includes(${JSON.stringify(name)})) {
 	const run = async (overrides = {}, seen = "", recovery = "") => {
 		const rendered = renderAckChart(
 			{
-				...overrides,
 				files: { enabled: true, storageCredentialsSecretRef: { name } },
+				...overrides,
 			},
 			preview,
 		);
@@ -2324,6 +2324,25 @@ if (args.includes(${JSON.stringify(name)})) {
 		assert.match(request.at(-1), /file-api-credentials\.json/);
 		assert.match(request.at(-1), /checkpoint-api-credentials\.json/);
 	}
+	const ordinary = await run({ files: { enabled: false } });
+	assert.equal(ordinary.code, "NO_ACS_ROLLOUT");
+	assert(!ordinary.requests.some((request) => request.includes(name)));
+
+	const projectedPeer = renderAckChart(
+		{
+			files: { enabled: true, storageCredentialsSecretRef: { name } },
+		},
+		preview,
+	).stdout;
+	const missingRecovery = await run(
+		{ files: { enabled: false } },
+		"",
+		projectedPeer,
+	);
+	assert.equal(missingRecovery.code, "FILE_STORAGE_CREDENTIALS_UNAVAILABLE");
+	assert.equal(missingRecovery.requests.length, 1);
+	assert(missingRecovery.requests[0].includes(name));
+
 	const ready = await run({}, `Secret\n${preview}\n${name}\nready`);
 	assert.equal(ready.code, "NO_ACS_ROLLOUT");
 	assert(ready.requests[0].includes(name));
