@@ -17,44 +17,39 @@ type Cutover = {
 		archiveProof?: { plan: { id: number; digest: string }; log: { uid: string; outputSha256: string }; bindings?: LegacyOperationBinding[] } }[];
 	measurements: Record<string, "no-prior-attempt" | "unknown">;
 	unknownRanges: LegacyRange[];
+	legacyReceivers?: ReceiverIdentity[];
 };
 
-type ReceiverReader = (kind: "Pod" | "Job", name: string) => string;
+type ReceiverIdentity = { kind: "Pod" | "Job"; name: string; uid: string };
+type ReceiverReader = (kind: ReceiverIdentity["kind"], name: string) => string;
 
-function confirmLegacySendersRetired(raw: string, tuples: MeasurementTuple[], read: ReceiverReader) {
+function confirmLegacySendersRetired(raw: string, known: ReceiverIdentity[], read: ReceiverReader) {
+	const unavailable = "PREFLIGHT_CUTOVER_SENDER_INVENTORY_UNAVAILABLE";
 	const listing = JSON.parse(raw);
-	assert(listing?.kind === "List" && !listing.metadata?.continue && Array.isArray(listing.items),
-		"PREFLIGHT_CUTOVER_SENDER_INVENTORY_UNAVAILABLE");
-	const receivers = [];
+	assert(listing?.kind === "List" && !listing.metadata?.continue && Array.isArray(listing.items) &&
+		Array.isArray(known) && known.length <= 100, unavailable);
+	const candidates = [...known];
 	for (const workload of listing.items) {
 		assert(["Pod", "Job"].includes(workload?.kind) && workload.metadata?.namespace === "agent-infra" &&
-			typeof workload.metadata.name === "string" && workload.metadata.uid,
-			"PREFLIGHT_CUTOVER_SENDER_INVENTORY_UNAVAILABLE");
-		const listedPod = workload.kind === "Pod" ? workload : workload.spec?.template;
-		if (!/^(?:ack|sandbox)-preflight-/u.test(workload.metadata.name) && !listedPod?.metadata?.labels?.["agent-infra.validation-owner"]) continue;
-		const current = JSON.parse(read(workload.kind, workload.metadata.name));
-		assert(current?.kind === workload.kind && current.metadata?.uid === workload.metadata.uid &&
-			current.metadata.name === workload.metadata.name && current.metadata.namespace === "agent-infra", "PREFLIGHT_CUTOVER_SENDER_INVENTORY_UNAVAILABLE");
-		const pod = current.kind === "Pod" ? current : current.spec?.template;
-		const labels = pod?.metadata?.labels ?? {};
-		const source = labels["agent-infra.validation-source"];
-		const runtime = pod?.spec?.containers?.find((container: { name?: string }) => container.name === "runtime");
-		const digest = typeof runtime?.image === "string" ? runtime.image.match(/@(sha256:[a-f0-9]{64})$/u)?.[1] : undefined;
-		const imageId = current.status?.containerStatuses?.find((container: { name?: string }) => container.name === "runtime")?.imageID;
-		const observedDigest = typeof imageId === "string" ? imageId.match(/sha256:[a-f0-9]{64}$/u)?.[0] : undefined;
-		const keys = runtime?.env?.filter((row: { name?: string }) => row.name === "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY");
-		const key = keys?.[0]?.value;
-		const tokens = runtime?.env?.filter((row: { name?: string }) => row.name === "AGENT_INFRA_RUNTIME_SERVICE_TOKEN");
-		const secret = tokens?.[0]?.valueFrom?.secretKeyRef;
-		const disjoint = /^[a-f0-9]{40}$/u.test(source) && digest && (current.kind === "Job" || observedDigest === digest) &&
-			keys?.length === 1 && typeof key === "string" && key.length > 0 && !keys[0].valueFrom &&
-			tokens?.length === 1 && typeof secret?.name === "string" && secret.key === "service-token" && !tokens[0].value &&
-			tuples.every(tuple => tuple.appSource !== source && tuple.imageDigest !== digest);
-		assert(disjoint, "PREFLIGHT_CUTOVER_LEGACY_SENDER_LIVE");
-		receivers.push([current.kind, current.metadata.name, current.metadata.uid, source, digest,
-			createHash("sha256").update(key).digest("hex"), secret.name]);
+			typeof workload.metadata.name === "string" && workload.metadata.uid, unavailable);
+		const pod = workload.kind === "Pod" ? workload : workload.spec?.template;
+		if (!/^(?:ack|sandbox)-preflight-/u.test(workload.metadata.name) && !pod?.metadata?.labels?.["agent-infra.validation-owner"]) continue;
+		candidates.push({ kind: workload.kind, name: workload.metadata.name, uid: workload.metadata.uid });
 	}
-	return receivers.sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+	const retired = new Map<string, ReceiverIdentity>();
+	for (const item of candidates) {
+		assert((item.kind === "Pod" || item.kind === "Job") && /^[a-z0-9][-a-z0-9.]{0,252}$/u.test(item.name) &&
+			/^[A-Za-z0-9][-A-Za-z0-9._:]{0,127}$/u.test(item.uid) && Object.keys(item).length === 3, unavailable);
+		const key = JSON.stringify([item.kind, item.name]);
+		const previous = retired.get(key);
+		assert(!previous || previous.uid === item.uid, unavailable);
+		if (previous) continue;
+		// Even an old receiver serving another tuple can still accept its original grant.
+		// Only a successful named NotFound observation retires this receiver.
+		assert(!read(item.kind, item.name).trim(), "PREFLIGHT_CUTOVER_LEGACY_SENDER_LIVE");
+		retired.set(key, item);
+	}
+	return [...retired.values()].sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
 }
 
 type HistoryWindow = { sourcePublishedAt: string; currentRun: number };
@@ -92,7 +87,7 @@ function verifyHistoryCoverage(reader: ReturnType<typeof previewArtifactReader>,
 export async function recordProtectedLegacyCutover(input: unknown, executorSha: string, tuples: MeasurementTuple[],
 	reader: ReturnType<typeof previewArtifactReader>, store: ReturnType<typeof createPreflightAttemptStore>,
 	listResources: () => string, verifyLegacyEntry: (legacySource: string) => boolean, historyWindow: HistoryWindow,
-	check: { phase: "plan" | "apply"; originalPlanProof?: string; readLegacyLog?: LegacyLogReader; readReceiver: ReceiverReader }) {
+	check: { phase: "plan" | "apply"; originalPlanProof?: string; readLegacyLog?: LegacyLogReader; readReceiver: ReceiverReader; appDirectory?: string }) {
 	const cutover = input as Cutover;
 	assert(cutover?.schemaVersion === 1 && cutover.kind === "agent-infra-production-preflight-cutover" &&
 		cutover.executorSha === executorSha && /^[a-zA-Z0-9][-a-zA-Z0-9._:]{0,127}$/u.test(cutover.boundaryRef) &&
@@ -158,8 +153,8 @@ export async function recordProtectedLegacyCutover(input: unknown, executorSha: 
 			archived = verifyArchivedLegacyMeasurements({ apply: original, run: legacy.run, attempt: legacy.attempt,
 				log: proof.log, archives: await store.archivedMeasurements(), readLog: check.readLegacyLog });
 			if (proof.bindings !== undefined) {
-				assert(source, "PREFLIGHT_CUTOVER_ORIGINAL_EVIDENCE_UNCONFIRMED");
-				originalBindings = await readLegacyOperationBindings(reader, { ...legacy, source, original: archived, bindings: proof.bindings });
+				assert(source && check.appDirectory, "PREFLIGHT_CUTOVER_ORIGINAL_EVIDENCE_UNCONFIRMED");
+				originalBindings = await readLegacyOperationBindings(reader, { ...legacy, source, original: archived, bindings: proof.bindings, appDirectory: check.appDirectory });
 			}
 		}
 		history.push({
@@ -171,7 +166,7 @@ export async function recordProtectedLegacyCutover(input: unknown, executorSha: 
 				{ measurementKeys: keys }),
 		});
 	}
-	const receivers = confirmLegacySendersRetired(listResources(), tuples, check.readReceiver);
+	const receivers = confirmLegacySendersRetired(listResources(), cutover.legacyReceivers ?? [], check.readReceiver);
 	const boundary = { boundaryRef: cutover.boundaryRef, evidenceSha256: cutover.evidenceSha256 };
 	const derivedRanges = new Map<string, { scope: LegacyRange; originals: LegacyMeasurementEvidence[] }>();
 	const addRange = (scope: LegacyRange, evidence: LegacyMeasurementEvidence) => {

@@ -4,9 +4,10 @@ import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
+import { createPreflightAttemptStore } from "../../deploy/ack/preflight-attempts.ts";
 import { createRuntimeExecutionKeyDeliveryValidatorV4 } from "../../packages/agent-runtime/dist/index.mjs";
 
-const { directory, target, job } = JSON.parse(
+const { directory, target, job, measured, dropProbeResponse } = JSON.parse(
 	process.env.PROTECTED_PREFLIGHT_FIXTURE,
 );
 const args = process.argv.slice(2);
@@ -113,6 +114,10 @@ if (command === "get" && kind === "namespace") {
 	save(state);
 	reply(object);
 } else if (command === "get") {
+	if (kind === "networkpolicy" || kind === "networkpolicies") {
+		state.networkPolicyReads = (state.networkPolicyReads ?? 0) + 1;
+		save(state);
+	}
 	const object = state.resources[`${singular[kind] ?? kind}/${name}`];
 	if (object) reply(object);
 	else
@@ -179,8 +184,23 @@ if (command === "get" && kind === "namespace") {
 			try {
 				original = (await validate(body)).request;
 			} catch {
+				const { attempt } = await createPreflightAttemptStore(() =>
+					JSON.stringify(get().store),
+				).read(measured);
+				assert.equal(
+					attempt.receiverProbe.actual.operationId,
+					body.businessRequest.executionId,
+				);
+				assert.equal(attempt.receiverProbe.actual.podUid, pod.metadata.uid);
+				assert.equal(attempt.receiverProbe.denialSha256, undefined);
+				assert.equal(attempt.submission, undefined);
+				assert.equal(get().networkPolicyReads, 1);
 				counters.rejected++;
 				writeFileSync(witness, JSON.stringify(counters));
+				if (dropProbeResponse) {
+					response.destroy();
+					return;
+				}
 				return send(403, { schemaVersion: 1, code: "RUNTIME_GRANT_INVALID" });
 			}
 			const ref = randomUUID();

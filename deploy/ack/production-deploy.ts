@@ -1059,9 +1059,9 @@ async function verifyProductionPreflightCutover(context: Context, tuples: Measur
 				"get", "pods,jobs", "-l", "agent-infra.validation-owner", "-o", "json"], { secret: true }),
 			legacySource => verifyFixedLegacyPreflightDenial(context, legacySource),
 			{ sourcePublishedAt: publication.created_at, currentRun: Number(run.id) }, {
-				phase, originalPlanProof,
+				phase, originalPlanProof, appDirectory: context.source,
 				readReceiver: (kind, name) => capture(context, "kubectl", [
-					"--request-timeout=30s", "-n", productionNamespace, "get", kind.toLowerCase(), name, "-o", "json",
+					"--request-timeout=30s", "-n", productionNamespace, "get", kind.toLowerCase(), name, "--ignore-not-found", "-o", "json",
 				], { secret: true }),
 				readLegacyLog: (namespace, name) => capture(context, "kubectl", [
 					"--request-timeout=30s", "-n", namespace, "get", "secret", name, "-o", "json",

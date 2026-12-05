@@ -92,9 +92,10 @@ export function observeOriginalMeasurement(
 	reader: ReturnType<typeof previewArtifactReader>, kubectl: Run, tuple: MeasurementTuple, attempt: PreflightAttempt,
 ): OriginalObservation {
 	const submission = attempt.submission;
-	assert(submission?.actual.recovery && submission.actual.podName, unknown);
+	const pendingProbe = attempt.receiverProbe && !attempt.receiverProbe.denialSha256 ? attempt.receiverProbe : undefined;
+	const actual = submission?.actual ?? pendingProbe?.actual;
+	assert(actual?.recovery && actual.podName, unknown);
 	requireOriginalPlan(reader, tuple, attempt);
-	const { actual } = submission;
 	const { podName, operationId, validationSessionId, recovery } = actual;
 	assert(kubectl(["auth", "can-i", "get", `pods/${podName}`]).trim() === "yes" &&
 		kubectl(["auth", "can-i", "create", `pods/${podName}`, "--subresource=exec"]).trim() === "yes", unknown);
@@ -104,7 +105,7 @@ export function observeOriginalMeasurement(
 	assert(sdkJournal === undefined || /^[a-z][a-z0-9-]{0,63}$/u.test(sdkJournal), unknown);
 	const observed = JSON.parse(kubectl(["exec", "-i", podName!, "-c", "runtime", "--", "node", "--input-type=module-typescript", "-", JSON.stringify({
 		directory, runtimeConfigVersion, sdkJournal, operationId, sessionId: validationSessionId,
-		hostSessionRef: submission.accepted?.hostSessionRef ?? null,
+		hostSessionRef: submission?.accepted?.hostSessionRef ?? null,
 		principalId: recovery.principalId, agentId: recovery.agentId, turnId: recovery.turnId, generation: recovery.generation,
 		operationDigest: recovery!.runtimeOperationDigest, authorizationRecordId: recovery!.authorizationRecordId,
 		...(recovery?.success && { success: {
@@ -114,7 +115,7 @@ export function observeOriginalMeasurement(
 	})], readFileSync(readHostOperation, "utf8")));
 	const current = checkPod(kubectl, tuple, actual);
 	assert(current.directory === directory && identifier.test(observed?.hostSessionRef) &&
-		(!submission.accepted || observed.hostSessionRef === submission.accepted.hostSessionRef) &&
+		(!submission?.accepted || observed.hostSessionRef === submission.accepted.hostSessionRef) &&
 		["running", "completed", "failed", "cancelled"].includes(observed.status) &&
 		Object.keys(observed).length === 2 + Number(observed.success !== undefined), unknown);
 	if (observed.success !== undefined) {
@@ -246,8 +247,8 @@ type Readback = { observed?: OriginalObservation; cleanup?: string; cleanupPendi
 /** An eligible later Plan can observe the original without writing or retiring it. */
 export function hasOriginalTerminalEvidence(attempt: PreflightAttempt, read: (attempt: PreflightAttempt, retire: boolean) => Readback) {
 	const evidence = read(attempt, false);
-	return Boolean(evidence.cleanup || evidence.cleanupPending || evidence.observed?.success ||
-		evidence.observed?.status === "failed" || evidence.observed?.status === "cancelled");
+	return Boolean(attempt.submission && (evidence.cleanup || evidence.cleanupPending || evidence.observed?.success ||
+		evidence.observed?.status === "failed" || evidence.observed?.status === "cancelled"));
 }
 
 export async function reconcileOriginalMeasurement(
@@ -255,7 +256,10 @@ export async function reconcileOriginalMeasurement(
 	read: (attempt: PreflightAttempt, retire: boolean) => Readback,
 ) {
 	const submission = attempt.submission;
-	if (!submission) return "unknown";
+	if (!submission) {
+		if (attempt.receiverProbe && !attempt.receiverProbe.denialSha256) read(attempt, false);
+		return "unknown";
+	}
 	if (submission.terminal?.outcome === "failed" || submission.terminal?.outcome === "cancelled") return "failed";
 	const readback = read(attempt, !!submission.evidence);
 	if (readback.cleanup) {

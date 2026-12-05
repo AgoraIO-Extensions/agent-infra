@@ -16,7 +16,7 @@ import {
 import type { createPreflightAttemptStore, MeasurementTuple, PreflightSuccessWitness } from "./preflight-attempts.ts";
 import { noteProtectedAdoption, preflightRuntimePodHash, protectedEvidenceFiles, readProductionPreflightProtection } from "./production-template-measurement.ts";
 import { privateBytes } from "./private-input.ts";
-import { readCapacityLayoutSha256, requireProtectedCapacity, type TemplateCapacity } from "./template-preflight-capacity.ts";
+import { requireProtectedCapacity, type TemplateCapacity } from "./template-preflight-capacity.ts";
 import { createProtectedPreflightSubmit, requireForeignRuntimeGrantDenied, requireProtectedRuntimeV4 } from "./template-preflight-submit.ts";
 
 export function createProductionPreflightSigningKey() {
@@ -87,11 +87,14 @@ export async function persistProtectedTemplatePreSendFailure(measurement: Protec
 	const state = await store.read(tuple);
 	const original = state.status === "existing" ? state.attempt : undefined;
 	// The only sender has finished and no successful send transition was recorded.
-	if (original?.reservationRef === reservationRef && !original.submission) {
+	if (original?.reservationRef === reservationRef && !original.submission &&
+		(!original.receiverProbe || original.receiverProbe.denialSha256)) {
 		await store.recordPreSubmitFailure(tuple, reservationRef, {
 			authorityRef: "protected-sender-closed", evidenceSha256: sha256(JSON.stringify([reservationRef, name, "no-send-transition"])),
 		});
+		return true;
 	}
+	return false;
 }
 
 export async function persistProtectedTemplateCleanup(measurement: ProtectedMeasurement, ref: string, identityFile: string) {
@@ -119,6 +122,7 @@ export function protectedTemplateLifecycle(measurement: ProtectedMeasurement, in
 	};
 	return {
 		get preserveOriginal() { return preserve; },
+		preserveOriginalReceiver() { preserve = true; },
 		checkReceiver,
 		checkSend(podUid: string, readPod: () => unknown, forward: Forward | undefined) {
 			// The one-time CAS transition already exists. Keep the original even if this recheck fails.
@@ -132,6 +136,10 @@ export function protectedTemplateLifecycle(measurement: ProtectedMeasurement, in
 		async storeFailure() {
 			try {
 				if (preserve) {
+					if (await persistProtectedTemplatePreSendFailure(measurement, input.name)) {
+						preserve = false;
+						return;
+					}
 					await persistProtectedTemplateFailure(measurement, input);
 					preserve = false;
 				} else await persistProtectedTemplatePreSendFailure(measurement, input.name);
@@ -146,17 +154,18 @@ export function protectedTemplateLifecycle(measurement: ProtectedMeasurement, in
 export async function prepareProtectedSuccessWitness(input: {
 	job: { configurationRevision: string; modelId: string; modelOptionId: string; reasoningLevel: string; runtimeConfigVersion: string };
 	runtimeModuleSha256: string;
-	pod: Parameters<typeof preflightRuntimePodHash>[0] & Parameters<typeof readCapacityLayoutSha256>[1];
+	pod: Parameters<typeof preflightRuntimePodHash>[0];
 	capacity: TemplateCapacity;
-	read: Parameters<typeof readCapacityLayoutSha256>[0];
+	capacityLayoutSha256: string;
 	identityFile: string;
 }): Promise<Omit<PreflightSuccessWitness, "submittedAt">> {
 	const { configurationRevision, modelId, modelOptionId, reasoningLevel, runtimeConfigVersion } = input.job;
 	requireProtectedCapacity(input.capacity);
+	assert(/^[a-f0-9]{64}$/u.test(input.capacityLayoutSha256), "PREFLIGHT_TERMINAL_CAPACITY_DRIFT");
 	return {
 		configurationRevision, modelId, modelOptionId, reasoningLevel, runtimeConfigVersion,
 		runtimeModuleSha256: input.runtimeModuleSha256, podSha256: preflightRuntimePodHash(input.pod),
-		capacityLayoutSha256: readCapacityLayoutSha256(input.read, input.pod),
+		capacityLayoutSha256: input.capacityLayoutSha256,
 		capacity: Buffer.from(JSON.stringify(input.capacity)).toString("base64"),
 		ownership: (await privateBytes(input.identityFile)).toString("base64"),
 	};
@@ -175,6 +184,7 @@ export async function runProtectedTemplateRuntime(input: {
 	serviceToken: string;
 	relayCredential: string;
 	startForward(): Promise<void>;
+	preserveOriginalReceiver(): void;
 	checkReceiver(): void;
 	checkSend(): void;
 }) {
@@ -238,10 +248,22 @@ export async function runProtectedTemplateRuntime(input: {
 					keyDelivery: { relayKey: `isolated-denial-test-${randomUUID()}` },
 				}) };
 			input.checkReceiver();
-			await requireForeignRuntimeGrantDenied(job.runtimeBaseUrl, serviceToken, deniedBody);
+			input.preserveOriginalReceiver();
+			const { store, tuple, reservationRef } = measurement;
+			await store.registerReceiverProbe(tuple, reservationRef, {
+				podUid, podName, operationId: deniedId, validationSessionId: deniedRequest.conversationId, requestDigest: deniedClaims.requestDigest,
+				recovery: {
+					runtimeOperationDigest: requestDigest(runtimeOperationDigestInputV4(deniedBody.businessRequest)),
+					authorizationSha256: input.authorizationSha256, principalId: request.principal.id, agentId: deniedRequest.agentId,
+					turnId: deniedRequest.turnId, generation: deniedRequest.sessionGeneration, authorizationRecordId: deniedClaims.authorizationRecordId,
+				},
+			});
+			const denialSha256 = await requireForeignRuntimeGrantDenied(job.runtimeBaseUrl, serviceToken, deniedBody);
 			input.checkReceiver();
+			await store.recordReceiverDenial(tuple, reservationRef, deniedId, denialSha256);
 			return submit({
 				operationId: request.executionId, requestDigest: claims.requestDigest, validationSessionId: request.conversationId,
+				probeOperationId: deniedId,
 				recovery: {
 					runtimeOperationDigest: requestDigest(runtimeOperationDigestInputV4(request)),
 					authorizationSha256: input.authorizationSha256,

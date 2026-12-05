@@ -23,7 +23,7 @@ import {addPiCompanion} from "../../apps/platform-worker/src/pi-pod.ts";
 import { containerBoundaryAttestationV1, sessionScopeAttestationV1 } from "../../apps/platform-worker/src/container-boundary-attestation.ts";
 import { effectiveTemplatePreflightRuntimeInputs, prepareProtectedMeasurement, projectProductionMeasurement, protectedRuntimeAuthorization } from "./production-template-measurement.ts";
 import { createProductionPreflightSigningKey, prepareProtectedSuccessWitness, protectedTemplateLifecycle, runProtectedDeployedTemplate, runProtectedTemplateRuntime } from "./template-preflight-production.ts";
-import { checkCapacityLayout, projectTemplateCapacity } from "./template-preflight-capacity.ts";
+import { capacityLayoutSha256, projectTemplateCapacity, readCapacityResources } from "./template-preflight-capacity.ts";
 
 const runner = join(import.meta.dirname, "template-model-preflight-runner.mts");
 export { productionPreflightProtocolVersion } from "./production-template-measurement.ts";
@@ -1080,12 +1080,17 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		readValidationTarget();
 		const computeInstance = observedPreflightComputeInstance(job, measurementPod);
 		const readNode = (pod) => inheritsPlacement(job) ? JSON.parse(run([...kubeArgs, "get", "node", pod.spec.nodeName, "-o", "json"])) : undefined;
-		const measurementNode = readNode(measurementPod);
 		await writePodStartupReceipt(job, { name, owner }, measurementPod);
-		const readLayout = (observed, node) => pvc ?
-			observeTemplatePreflightLayout(job, rendered, observed, JSON.parse(run([...kubeArgs, "get", "pvc", name, "-o", "json"])), JSON.parse(run([...kubeArgs, "get", "serviceaccount", name, "-o", "json"])), JSON.parse(run([...kubeArgs, "get", "networkpolicy", name, "-o", "json"])), node) : {};
+		const protectedCapacity = Boolean(protectedMeasurement && job.transport === "paseo-sdk-pod");
+		const readCapacityResource = (args) => run([...kubeArgs, ...args]);
+		const readLayout = (observed) => {
+			if (!pvc) return { layout: {}, node: readNode(observed) };
+			const facts = readCapacityResources(readCapacityResource, observed, inheritsPlacement(job) || protectedCapacity);
+			const layout = observeTemplatePreflightLayout(job, rendered, observed, facts.pvc, facts.account, facts.network, facts.node);
+			return { layout, node: facts.node, ...(protectedCapacity && { sha256: capacityLayoutSha256(observed, facts) }) };
+		};
 		if (pvc) assert.equal(measurementPod.metadata.uid, owned.get("Pod"), "EXECUTOR_LAYOUT_DRIFT");
-		const startingLayout = readLayout(measurementPod, measurementNode);
+		const startingLayout = readLayout(measurementPod);
 		const actualModuleHash = run([...kubeArgs, "exec", name, "-c", "runtime", "--", "node", "-e", "console.log(require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync('/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs')).digest('hex'))"]).trim();
 		const port = preflightLocalPort();
 		const startPortForward = async () => {
@@ -1137,11 +1142,10 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			}
 		};
 		await writeFile(generatedJob, JSON.stringify(runnerJob, null, 2), { mode: 0o600 });
-		const readCapacityResource = (args) => run([...kubeArgs, ...args]);
-		const success = protectedMeasurement && job.transport === "paseo-sdk-pod" ? await prepareProtectedSuccessWitness({
+		const success = protectedCapacity ? await prepareProtectedSuccessWitness({
 			job: runnerJob, runtimeModuleSha256: actualModuleHash, pod: measurementPod,
-			capacity: projectTemplateCapacity(job, controlResources(job), measurementPod, startingLayout, computeInstance),
-			read: readCapacityResource, identityFile,
+			capacity: projectTemplateCapacity(job, controlResources(job), measurementPod, startingLayout.layout, computeInstance),
+			capacityLayoutSha256: startingLayout.sha256, identityFile,
 		}) : undefined;
 		const runRunner = async () => {
 			portForward = undefined;
@@ -1157,6 +1161,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 					}),
 					job: runnerJob, serviceToken, relayCredential: modelCredential, success,
 					async startForward() { portForward = await startPortForward(); },
+					preserveOriginalReceiver: () => lifecycle.preserveOriginalReceiver(),
 					checkReceiver: () => lifecycle.checkReceiver(podUid, readReceiver, portForward),
 					checkSend: () => lifecycle.checkSend(podUid, readReceiver, portForward),
 				});
@@ -1205,12 +1210,11 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			const instances = (value) => value.status.containerStatuses.map((item) => [item.name, item.containerID]).sort();
 			assert.deepEqual(instances(observed), instances(measurementPod), "EXECUTOR_INSTANCE_DRIFT");
 		}
-		const observedNode = readNode(observed);
-		if (measurementNode) assert.equal(observedNode?.metadata.uid, measurementNode.metadata.uid, "EXECUTOR_LAYOUT_NODE_DRIFT");
-		const layout = readLayout(observed, observedNode);
-		if (success) checkCapacityLayout(readCapacityResource, observed, success.capacityLayoutSha256);
+		const terminalLayout = readLayout(observed);
+		if (startingLayout.node) assert.equal(terminalLayout.node?.metadata.uid, startingLayout.node.metadata.uid, "EXECUTOR_LAYOUT_NODE_DRIFT");
+		if (success) assert.equal(terminalLayout.sha256, success.capacityLayoutSha256, "PREFLIGHT_TERMINAL_CAPACITY_DRIFT");
 		await writeFile(join(job.outputDirectory, "runtime-capacity.receipt.json"), JSON.stringify({
-			...projectTemplateCapacity(job, controlResources(job), observed, layout, computeInstance),
+			...projectTemplateCapacity(job, controlResources(job), observed, terminalLayout.layout, computeInstance),
 			maximumConcurrentExecutions: 1, terminalStatus: "completed", replyMatched: true,
 			modelOperationCount: measured.modelOperationCount,
 			submittedAt: measured.submittedAt, completedAt: measured.validatedAt,

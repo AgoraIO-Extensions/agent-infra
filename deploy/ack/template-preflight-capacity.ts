@@ -20,6 +20,13 @@ type Container = { name: string; resources: WorkloadControlResourcesV1 };
 type Metadata = { name: string; uid: string; namespace?: string; labels?: Record<string, string>; deletionTimestamp?: string };
 type CapacityPod = { metadata: Metadata; spec: { nodeName: string; containers: Container[] } };
 type Read = (args: string[]) => string;
+type CapacityResources = {
+	node?: { metadata: Metadata };
+	pvc: { metadata: Metadata; spec: { accessModes: string[]; storageClassName: string; volumeName: string;
+		resources: { requests: { storage: string } } }; status: { phase: string; capacity: { storage: string } } };
+	account: { metadata: Metadata; automountServiceAccountToken?: boolean; secrets?: unknown[]; imagePullSecrets?: unknown[] };
+	network: { metadata: Metadata; spec: { ingress?: unknown[]; egress?: unknown[]; podSelector: object } };
+};
 
 export function projectTemplateCapacity(job: CapacityJob, control: WorkloadControlResourcesV1,
 	pod: CapacityPod, layout: Layout, computeInstance?: string) {
@@ -46,33 +53,40 @@ export function projectTemplateCapacity(job: CapacityJob, control: WorkloadContr
 
 export type TemplateCapacity = ReturnType<typeof projectTemplateCapacity>;
 
-/** Same projection before sending and when either path observes a successful terminal. */
-export function readCapacityLayoutSha256(read: Read, pod: CapacityPod) {
+/** Capture the inputs shared by strict layout validation and the continuity receipt. */
+export function readCapacityResources(read: Read, pod: CapacityPod, requireNode: boolean): CapacityResources {
+	const name = pod.metadata.name;
+	const readResource = <T,>(kind: string, name: string): T => JSON.parse(read(["get", kind, name, "-o", "json"]));
+	return {
+		...(requireNode && { node: readResource("node", pod.spec.nodeName) }),
+		pvc: readResource("pvc", name), account: readResource("serviceaccount", name), network: readResource("networkpolicy", name),
+	};
+}
+
+/** The sender and normal terminal path hash the same objects passed to layout validation. */
+export function capacityLayoutSha256(pod: CapacityPod, { node, pvc, account, network }: CapacityResources) {
 	const { name, namespace, labels } = pod.metadata;
 	const owner = labels?.["agent-infra.validation-owner"];
 	const nodeName = pod.spec.nodeName;
 	assert(owner && namespace && nodeName && !pod.metadata.deletionTimestamp, drift);
-	const get = <T,>(resource: string, name: string): T => JSON.parse(read(["get", resource, name, "-o", "json"]));
-	const node = get<{ metadata: Metadata }>("node", nodeName);
-	const pvc = get<{ metadata: Metadata; spec: { accessModes: string[]; storageClassName: string; volumeName: string;
-		resources: { requests: { storage: string } } }; status: { phase: string; capacity: { storage: string } } }>("pvc", name);
-	const account = get<{ metadata: Metadata; automountServiceAccountToken?: boolean; secrets?: unknown[];
-		imagePullSecrets?: unknown[] }>("serviceaccount", name);
-	const net = get<{ metadata: Metadata; spec: { ingress?: unknown[]; egress?: unknown[]; podSelector: object } }>("networkpolicy", name);
-	assert(node.metadata?.name === nodeName && node.metadata.uid && !node.metadata.deletionTimestamp, drift);
-	for (const { metadata } of [pvc, account, net])
+	assert(node?.metadata?.name === nodeName && node.metadata.uid && !node.metadata.deletionTimestamp, drift);
+	for (const { metadata } of [pvc, account, network])
 		assert(metadata?.name === name && metadata.uid && metadata.namespace === namespace &&
 			metadata.labels?.["agent-infra.validation-owner"] === owner && !metadata.deletionTimestamp, drift);
 	assert(pvc.status?.phase === "Bound" && pvc.spec?.volumeName && pvc.spec.storageClassName &&
 		resourceQuantityEqualsV1(pvc.status.capacity?.storage, pvc.spec.resources?.requests.storage), drift);
-	assert(account.automountServiceAccountToken === false && !account.secrets?.length && net.spec?.podSelector, drift);
+	assert(account.automountServiceAccountToken === false && !account.secrets?.length && network.spec?.podSelector, drift);
 	const binding = {
 		node: { uid: node.metadata.uid, labels: node.metadata.labels },
 		pvc: { uid: pvc.metadata.uid, spec: pvc.spec, capacity: pvc.status.capacity },
 		account: { uid: account.metadata.uid, automount: account.automountServiceAccountToken, imagePullSecrets: account.imagePullSecrets ?? [] },
-		network: { uid: net.metadata.uid, spec: { ...net.spec, ingress: net.spec.ingress ?? [] } },
+		network: { uid: network.metadata.uid, spec: { ...network.spec, ingress: network.spec.ingress ?? [] } },
 	};
 	return createHash("sha256").update(JSON.stringify(canonicalJsonValueV1(binding))).digest("hex");
+}
+
+export function readCapacityLayoutSha256(read: Read, pod: CapacityPod) {
+	return capacityLayoutSha256(pod, readCapacityResources(read, pod, true));
 }
 
 export function checkCapacityLayout(read: Read, pod: CapacityPod, originalSha256: string) {

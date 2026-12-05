@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -645,6 +646,9 @@ test("cutover requires native history and waits for the original sender Pod to r
 		],
 		measurements: { [measurementTupleKey(tuple)]: "no-prior-attempt" },
 		unknownRanges: [],
+		legacyReceivers: [
+			{ kind: "Pod", name: "ack-preflight-codex-original", uid: "original" },
+		],
 	};
 	let status = "in_progress";
 	let hasSender = true;
@@ -756,18 +760,56 @@ test("cutover requires native history and waits for the original sender Pod to r
 									name: "ack-preflight-codex-original",
 									namespace: "agent-infra",
 									uid: "original",
+									labels: {
+										"agent-infra.validation-source": "2".repeat(40),
+										"agent-infra.validation-owner": "original-owner",
+									},
+								},
+								spec: {
+									containers: [
+										{
+											name: "runtime",
+											image: `app@sha256:${"3".repeat(64)}`,
+											env: [
+												{
+													name: "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY",
+													value: "original-key",
+												},
+												{
+													name: "AGENT_INFRA_RUNTIME_SERVICE_TOKEN",
+													valueFrom: {
+														secretKeyRef: {
+															name: "original-service",
+															key: "service-token",
+														},
+													},
+												},
+											],
+										},
+									],
+								},
+								status: {
+									containerStatuses: [
+										{ name: "runtime", imageID: `sha256:${"3".repeat(64)}` },
+									],
 								},
 							},
 						]
 					: []),
 			],
 		});
-	const readReceiver = (kind, name) =>
-		JSON.stringify(
-			JSON.parse(listResources()).items.find(
-				(item) => item.kind === kind && item.metadata.name === name,
-			),
+	let namedReadDenied = false;
+	const readReceiver = (kind, name) => {
+		assert.equal(name, "ack-preflight-codex-original");
+		if (namedReadDenied) throw new Error("fixture receiver permission denied");
+		return (
+			JSON.stringify(
+				JSON.parse(listResources()).items.find(
+					(item) => item.kind === kind && item.metadata.name === name,
+				),
+			) ?? ""
 		);
+	};
 	const reconcile = async () => {
 		const execute = (check) =>
 			recordProtectedLegacyCutover(
@@ -795,6 +837,10 @@ test("cutover requires native history and waits for the original sender Pod to r
 	await assert.rejects(reconcile(), /PREFLIGHT_CUTOVER_LEGACY_SENDER_LIVE/u);
 	assert.equal((await store.read(tuple)).status, "legacy-unverified");
 	hasSender = false;
+	namedReadDenied = true;
+	await assert.rejects(reconcile(), /fixture receiver permission denied/u);
+	assert.equal((await store.read(tuple)).status, "legacy-unverified");
+	namedReadDenied = false;
 	await reconcile();
 	assert.equal((await store.read(tuple)).status, "available");
 
@@ -945,246 +991,436 @@ const kubeconfig = process.env.AGENT_INFRA_PREFLIGHT_CAS_KUBECONFIG;
 const context = "kind-agent-infra-5192";
 const recoveryImage = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_IMAGE;
 const fixedRecoveryApp = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_APP;
-test("the protected production CLI first measures and stores a strict result through the Runtime receiver", {
-	skip:
-		!fixedRecoveryApp &&
-		"requires the independently checked-out and built App source",
-	timeout: 90_000,
-}, async (t) => {
-	const directory = realpathSync(
-		mkdtempSync(join(tmpdir(), "production-preflight-cli-")),
-	);
-	t.after(() => rmSync(directory, { recursive: true, force: true }));
-	const toolDirectory = fileURLToPath(new URL("..", import.meta.url));
-	const git = (source, ...args) =>
-		execFileSync("git", ["--no-replace-objects", "-C", source, ...args], {
-			encoding: "utf8",
-		}).trim();
-	const sourceCommit = git(fixedRecoveryApp, "rev-parse", "HEAD");
-	const tool = {
-		sourceSha: git(toolDirectory, "rev-parse", "HEAD"),
-		treeSha: git(toolDirectory, "write-tree"),
-		protocolVersion: 1,
-	};
-	const appDirectory = join(directory, "source");
-	symlinkSync(fixedRecoveryApp, appDirectory);
-	const bin = join(directory, "bin");
-	mkdirSync(bin);
-	const kubeFixture = fileURLToPath(
-		new URL("./support/production-preflight-kubectl.mjs", import.meta.url),
-	);
-	writeFileSync(
-		join(bin, "kubectl"),
-		`#!/bin/sh\nexec "${process.execPath}" "${kubeFixture}" "$@"\n`,
-		{ mode: 0o700 },
-	);
-	const target = {
-		sourceCommit,
-		namespace: "agent-infra",
-		clusterUid: "cluster-1",
-		namespaceUid: "namespace-1",
-		installationId: "installation-1",
-	};
-	const kubeconfig = join(directory, "no-cluster-kubeconfig");
-	const outputDirectory = join(directory, "output");
-	const relayKeyFile = join(directory, "relay-input");
-	const runtimeServiceTokenFile = join(directory, "service-input");
-	writeFileSync(relayKeyFile, `isolated-model-fixture-${randomUUID()}`, {
-		mode: 0o600,
-	});
-	writeFileSync(
-		runtimeServiceTokenFile,
-		`isolated-service-fixture-${randomUUID()}`,
-		{ mode: 0o600 },
-	);
-	const job = validateTemplatePreflightJob({
-		schemaVersion: 1,
-		scope: "isolated-template-real-model",
-		kubeconfig,
-		namespace: target.namespace,
-		sourceCommit,
-		templateId: "codex",
-		driver: "codex",
-		protocol: "openai-responses-v1",
-		operatorApprovalRef: "synthetic",
-		worktree: appDirectory,
-		outputDirectory,
-		imageReference: `registry.example.test/runtime@${tuple.imageDigest}`,
-		imageDigest: tuple.imageDigest,
-		modelId: "fixture-model",
-		modelOptionId: "fixture:model",
-		reasoningLevel: "high",
-		configurationRevision: "preflight-fixture-revision",
-		runtimeConfigVersion: "fixture-runtime-v1",
-		approvedRelayOrigin: "https://relay.example.test",
-		grantPrivateKeyFile: join(directory, "unavailable-grant"),
-		runtimeServiceTokenFile,
-		relayKeyFile,
-		transport: "paseo-sdk-pod",
-		resourceProfileRef: "codex-fixture",
-		storageSize: "1Gi",
-		storageClassName: "disk",
-		expectedResourceLimits: { cpu: "1", memory: "2Gi" },
-		modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
-		dnsEgress: [{ ip: "192.0.2.2" }],
-		placement: {
-			nodeSelector: { type: "virtual-kubelet", "kubernetes.io/arch": "amd64" },
-		},
-		validationContext: target,
-	});
-	const measured = measurementTupleForPreflightJob(job, target);
-	const protection = join(directory, "preflight-protection.json");
-	writeFileSync(
-		protection,
-		JSON.stringify({
-			schemaVersion: 2,
-			tool,
+for (const dropProbeResponse of [false, true])
+	test(dropProbeResponse
+		? "the protected production CLI retains the original receiver when its probe response is lost"
+		: "the protected production CLI first measures and stores a strict result through the Runtime receiver", {
+		skip:
+			!fixedRecoveryApp &&
+			"requires the independently checked-out and built App source",
+		timeout: 90_000,
+	}, async (t) => {
+		const directory = realpathSync(
+			mkdtempSync(join(tmpdir(), "production-preflight-cli-")),
+		);
+		t.after(() => rmSync(directory, { recursive: true, force: true }));
+		const toolDirectory = fileURLToPath(new URL("..", import.meta.url));
+		const git = (source, ...args) =>
+			execFileSync("git", ["--no-replace-objects", "-C", source, ...args], {
+				encoding: "utf8",
+			}).trim();
+		const sourceCommit = git(fixedRecoveryApp, "rev-parse", "HEAD");
+		const tool = {
+			sourceSha: git(toolDirectory, "rev-parse", "HEAD"),
+			treeSha: git(toolDirectory, "write-tree"),
+			protocolVersion: 1,
+		};
+		const appDirectory = join(directory, "source");
+		symlinkSync(fixedRecoveryApp, appDirectory);
+		const bin = join(directory, "bin");
+		mkdirSync(bin);
+		const kubeFixture = fileURLToPath(
+			new URL("./support/production-preflight-kubectl.mjs", import.meta.url),
+		);
+		writeFileSync(
+			join(bin, "kubectl"),
+			`#!/bin/sh\nexec "${process.execPath}" "${kubeFixture}" "$@"\n`,
+			{ mode: 0o700 },
+		);
+		const target = {
 			sourceCommit,
-			run: origin.run,
-			attempt: origin.attempt,
-			planSha256: origin.planSha256,
-			approvalRef: null,
-			authorizationRevision: origin.authorizationRevision,
-			measurementKeys: [measurementTupleKey(measured)],
-		}),
-		{ mode: 0o400 },
-	);
-	const jobFile = join(directory, "job.json");
-	writeFileSync(jobFile, JSON.stringify({ job }), { mode: 0o600 });
-	const state = join(directory, "kube.json");
-	writeFileSync(
-		state,
-		JSON.stringify({
-			store: {
-				metadata: {
-					name: "production-preflight-results",
-					uid: "preflight-fixture-secret",
-					resourceVersion: "1",
+			namespace: "agent-infra",
+			clusterUid: "cluster-1",
+			namespaceUid: "namespace-1",
+			installationId: "installation-1",
+		};
+		const kubeconfig = join(directory, "no-cluster-kubeconfig");
+		const outputDirectory = join(directory, "output");
+		const relayKeyFile = join(directory, "relay-input");
+		const runtimeServiceTokenFile = join(directory, "service-input");
+		writeFileSync(relayKeyFile, `isolated-model-fixture-${randomUUID()}`, {
+			mode: 0o600,
+		});
+		writeFileSync(
+			runtimeServiceTokenFile,
+			`isolated-service-fixture-${randomUUID()}`,
+			{ mode: 0o600 },
+		);
+		const job = validateTemplatePreflightJob({
+			schemaVersion: 1,
+			scope: "isolated-template-real-model",
+			kubeconfig,
+			namespace: target.namespace,
+			sourceCommit,
+			templateId: "codex",
+			driver: "codex",
+			protocol: "openai-responses-v1",
+			operatorApprovalRef: "synthetic",
+			worktree: appDirectory,
+			outputDirectory,
+			imageReference: `registry.example.test/runtime@${tuple.imageDigest}`,
+			imageDigest: tuple.imageDigest,
+			modelId: "fixture-model",
+			modelOptionId: "fixture:model",
+			reasoningLevel: "high",
+			configurationRevision: "preflight-fixture-revision",
+			runtimeConfigVersion: "fixture-runtime-v1",
+			approvedRelayOrigin: "https://relay.example.test",
+			grantPrivateKeyFile: join(directory, "unavailable-grant"),
+			runtimeServiceTokenFile,
+			relayKeyFile,
+			transport: "paseo-sdk-pod",
+			resourceProfileRef: "codex-fixture",
+			storageSize: "1Gi",
+			storageClassName: "disk",
+			expectedResourceLimits: { cpu: "1", memory: "2Gi" },
+			modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+			dnsEgress: [{ ip: "192.0.2.2" }],
+			placement: {
+				nodeSelector: {
+					type: "virtual-kubelet",
+					"kubernetes.io/arch": "amd64",
 				},
-				data: {},
 			},
-			resources: {},
-		}),
-		{ mode: 0o600 },
-	);
-	const env = {
-		...process.env,
-		PATH: `${bin}:${process.env.PATH}`,
-		KUBECONFIG: kubeconfig,
-		GITHUB_WORKSPACE: toolDirectory,
-		GITHUB_SHA: tool.sourceSha,
-		GITHUB_RUN_ID: origin.run,
-		GITHUB_RUN_ATTEMPT: origin.attempt,
-		AGENT_INFRA_PRODUCTION_PHASE: "apply",
-		AGENT_INFRA_PRODUCTION_IDENTITY: "direct-oidc",
-		AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: tool.treeSha,
-		AGENT_INFRA_SOURCE_WORKTREE: appDirectory,
-		AGENT_INFRA_RELAY_KEY_FILE: relayKeyFile,
-		AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: protection,
-		PROTECTED_PREFLIGHT_FIXTURE: JSON.stringify({ directory, target, job }),
-	};
-	const kube = (args, input) =>
-		execFileSync(
+			validationContext: target,
+		});
+		const measured = measurementTupleForPreflightJob(job, target);
+		const protection = join(directory, "preflight-protection.json");
+		writeFileSync(
+			protection,
+			JSON.stringify({
+				schemaVersion: 2,
+				tool,
+				sourceCommit,
+				run: origin.run,
+				attempt: origin.attempt,
+				planSha256: origin.planSha256,
+				approvalRef: null,
+				authorizationRevision: origin.authorizationRevision,
+				measurementKeys: [measurementTupleKey(measured)],
+			}),
+			{ mode: 0o400 },
+		);
+		const jobFile = join(directory, "job.json");
+		writeFileSync(jobFile, JSON.stringify({ job }), { mode: 0o600 });
+		const state = join(directory, "kube.json");
+		writeFileSync(
+			state,
+			JSON.stringify({
+				store: {
+					metadata: {
+						name: "production-preflight-results",
+						uid: "preflight-fixture-secret",
+						resourceVersion: "1",
+					},
+					data: {},
+				},
+				resources: {},
+			}),
+			{ mode: 0o600 },
+		);
+		const env = {
+			...process.env,
+			PATH: `${bin}:${process.env.PATH}`,
+			KUBECONFIG: kubeconfig,
+			GITHUB_WORKSPACE: toolDirectory,
+			GITHUB_SHA: tool.sourceSha,
+			GITHUB_RUN_ID: origin.run,
+			GITHUB_RUN_ATTEMPT: origin.attempt,
+			AGENT_INFRA_PRODUCTION_PHASE: "apply",
+			AGENT_INFRA_PRODUCTION_IDENTITY: "direct-oidc",
+			AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: tool.treeSha,
+			AGENT_INFRA_SOURCE_WORKTREE: appDirectory,
+			AGENT_INFRA_RELAY_KEY_FILE: relayKeyFile,
+			AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: protection,
+			PROTECTED_PREFLIGHT_FIXTURE: JSON.stringify({
+				directory,
+				target,
+				job,
+				measured,
+				dropProbeResponse,
+			}),
+		};
+		const kube = (args, input) =>
+			execFileSync(
+				process.execPath,
+				[
+					kubeFixture,
+					"--kubeconfig",
+					kubeconfig,
+					"-n",
+					"agent-infra-deployer",
+					...args,
+				],
+				{ env, input, encoding: "utf8" },
+			);
+		const store = createPreflightAttemptStore(kube);
+		await store.recordLegacyResolution(measured, {
+			...cutover,
+			outcome: "no-prior-attempt",
+		});
+		const script = fileURLToPath(
+			new URL("../deploy/ack/template-model-preflight.mjs", import.meta.url),
+		);
+		const execute = () =>
+			promisify(execFile)(
+				process.execPath,
+				[script, "--production-job", jobFile],
+				{ env, timeout: 65_000 },
+			);
+		if (dropProbeResponse) {
+			await assert.rejects(execute(), { code: 1 });
+			const { attempt } = await store.read(measured);
+			const probe = attempt.receiverProbe;
+			assert.match(probe.actual.operationId, /^preflight-foreign-/u);
+			assert.equal(probe.denialSha256, undefined);
+			assert.equal(attempt.submission, undefined);
+			assert.equal(attempt.preSubmitFailure, undefined);
+			assert.equal(
+				JSON.parse(kube(["get", "pod", probe.actual.podName, "-o", "json"]))
+					.metadata.uid,
+				probe.actual.podUid,
+			);
+			assert.deepEqual(
+				JSON.parse(readFileSync(join(directory, "requests.json"), "utf8")),
+				{ accepted: 0, rejected: 1 },
+			);
+			assert.deepEqual(
+				await store.prepare(measured, {
+					...attempt.origin,
+					run: "124",
+					validationId: "restart",
+				}),
+				{ status: "existing", attempt },
+			);
+			return;
+		}
+		const completion = await execute();
+		assert.equal(
+			JSON.parse(completion.stdout.trim().split("\n").at(-1)).status,
+			"passed",
+		);
+		const observed = JSON.parse(
+			readFileSync(join(directory, "requests.json"), "utf8"),
+		);
+		assert.deepEqual(observed, { accepted: 1, rejected: 1 });
+		const { attempt } = await store.read(measured);
+		const artifact = (key) =>
+			JSON.parse(Buffer.from(attempt.submission.evidence[key], "base64"));
+		assert.equal(
+			artifact("validation").executionId,
+			attempt.submission.actual.operationId,
+		);
+		assert.equal(artifact("capacity").terminalStatus, "completed");
+		assert.equal(artifact("capacity").computeInstanceId, "eci-fixture");
+		assert.ok(attempt.submission.cleanup);
+
+		const jobDigest = `sha256:${"7".repeat(64)}`;
+		const receiptDigest = `sha256:${"8".repeat(64)}`;
+		const archived = {
+			templateId: measured.templateId,
+			imageDigest: measured.imageDigest,
+			sessionCompute: measured.sessionCompute,
+			resourceHash: measured.resourceHash,
+			clusterUid: target.clusterUid,
+			namespaceUid: target.namespaceUid,
+			installationId: target.installationId,
+			executionId: attempt.submission.actual.operationId,
+			capacitySha256: "1".repeat(64),
+			adoptedAt: Date.now(),
+		};
+		const archivedBinding = {
+			templateId: job.templateId,
+			job: { id: 41, digest: jobDigest },
+			receipt: { id: 42, digest: receiptDigest },
+		};
+		const legacySource = {
+			run: 123,
+			attempt: 1,
+			executorSha: tool.sourceSha,
+			source: sourceCommit,
+			appDirectory,
+			original: [archived],
+			bindings: [archivedBinding],
+		};
+		const native = {
+			readVerified(run, name, member) {
+				assert.equal(run, legacySource.run);
+				assert.match(name, /^deploy-preflight-(?:job|receipt)-1-codex$/u);
+				const jobMember = member === "job.json";
+				return {
+					id: jobMember ? 41 : 42,
+					digest: jobMember ? jobDigest : receiptDigest,
+					text: JSON.stringify(jobMember ? job : artifact("model")),
+					run: {
+						id: run,
+						head_sha: tool.sourceSha,
+						head_branch: "main",
+						repository_id: 1,
+						head_repository_id: 1,
+					},
+				};
+			},
+		};
+		assert.deepEqual(await readLegacyOperationBindings(native, legacySource), [
+			{ key: measurementTupleKey(measured), ...archived },
+		]);
+		await assert.rejects(
+			readLegacyOperationBindings(native, {
+				...legacySource,
+				original: [{ ...archived, executionId: "foreign-operation" }],
+			}),
+			/PREFLIGHT_CUTOVER_ORIGINAL_EVIDENCE_UNCONFIRMED/u,
+		);
+
+		// Native Plan has only the executor Git tree and the independently built App.
+		const cold = join(directory, "cold-executor");
+		mkdirSync(cold);
+		const tar = join(directory, "executor.tar");
+		git(toolDirectory, "archive", `--output=${tar}`, tool.treeSha);
+		execFileSync("tar", ["-xf", tar, "-C", cold]);
+		for (const name of ["model-catalog", "agent-runtime"])
+			assert.equal(
+				existsSync(join(cold, "packages", name, "dist", "index.mjs")),
+				false,
+			);
+		const planSha = `sha256:${"a".repeat(64)}`;
+		const applySha = `sha256:${"b".repeat(64)}`;
+		const oldApply = {
+			schemaVersion: 1,
+			kind: "agent-infra-production-deploy",
+			phase: "apply",
+			passed: true,
+			command: "deploy",
+			run: { id: "123", attempt: "1" },
+			helmCommit: "c".repeat(40),
+			sourceSha: sourceCommit,
+			preflight: "measured",
+			log: "deploy-log-123-1-apply",
+			logNamespace: "agent-infra-deploy-logs",
+			steps: [{ name: "template preflight", exitCode: 0 }],
+		};
+		const adoption = new Date(archived.adoptedAt).toISOString();
+		const bytes = (key) =>
+			Buffer.from(attempt.submission.evidence[key], "base64");
+		const hash = (data) => createHash("sha256").update(data).digest("hex");
+		const rawLog = Buffer.from(
+			`codex ${job.imageDigest.slice(7, 19)} attempt 1: passed in 1s\nadopted codex at ${adoption} for namespace agent-infra (${target.namespaceUid})\ncapacity profiles: 1 (1 new), resourceConfigurationHash ${measured.resourceHash}\n`,
+		);
+		const files = {
+			"worker/execution-capacity-profiles.json":
+				Buffer.from("{}").toString("base64"),
+			"api/template-validation-codex.json": Buffer.from(
+				JSON.stringify({
+					candidate: artifact("candidate"),
+					adoption: {
+						adoptedAt: archived.adoptedAt,
+						target,
+						provenance: {
+							candidateFileSha256: hash(bytes("candidate")),
+							preflightFileSha256: hash(bytes("validation")),
+						},
+					},
+				}),
+			).toString("base64"),
+			"evidence/template-validation/codex/candidate.json":
+				attempt.submission.evidence.candidate,
+			"evidence/template-validation/codex/preflight.json":
+				attempt.submission.evidence.validation,
+			[`evidence/capacity/${hash(bytes("capacity"))}.json`]:
+				attempt.submission.evidence.capacity,
+		};
+		const candidateTool = "d".repeat(40);
+		const cutoverInput = {
+			schemaVersion: 1,
+			kind: "agent-infra-production-preflight-cutover",
+			...cutover,
+			executorSha: candidateTool,
+			legacyRuns: [
+				{
+					run: 123,
+					attempt: 1,
+					executorSha: tool.sourceSha,
+					receipt: { phase: "apply", id: 12, digest: applySha },
+					archiveProof: {
+						plan: { id: 11, digest: planSha },
+						log: { uid: "original-log", outputSha256: hash(rawLog) },
+						bindings: [archivedBinding],
+					},
+				},
+			],
+			measurements: { [measurementTupleKey(measured)]: "no-prior-attempt" },
+			unknownRanges: [],
+		};
+		const stored = {
+			metadata: {
+				name: "production-preflight-results",
+				resourceVersion: "1",
+				uid: "original-store",
+			},
+			data: {
+				"results.gz": gzipSync(
+					JSON.stringify([
+						{
+							source: sourceCommit,
+							capacity: "1".repeat(64),
+							codexOnly: true,
+							files,
+						},
+					]),
+				).toString("base64"),
+			},
+		};
+		const artifacts = {
+			"deploy-plan-receipt-1": {
+				id: 11,
+				digest: planSha,
+				text: JSON.stringify({ ...oldApply, phase: "plan" }),
+			},
+			"deploy-apply-receipt-1": {
+				id: 12,
+				digest: applySha,
+				text: JSON.stringify(oldApply),
+			},
+			"deploy-preflight-job-1-codex": {
+				id: 41,
+				digest: jobDigest,
+				text: JSON.stringify(job),
+			},
+			"deploy-preflight-receipt-1-codex": {
+				id: 42,
+				digest: receiptDigest,
+				text: JSON.stringify(artifact("model")),
+			},
+		};
+		const coldFixture = join(directory, "cold-plan.json");
+		writeFileSync(
+			coldFixture,
+			JSON.stringify({
+				cutoverInput,
+				artifacts,
+				measured,
+				stored,
+				candidateTool,
+				oldTool: tool.sourceSha,
+				appDirectory,
+				log: gzipSync(rawLog).toString("base64"),
+			}),
+			{ mode: 0o600 },
+		);
+		const coldPlan = await promisify(execFile)(
 			process.execPath,
 			[
-				kubeFixture,
-				"--kubeconfig",
-				kubeconfig,
-				"-n",
-				"agent-infra-deployer",
-				...args,
+				fileURLToPath(
+					new URL("./support/cold-preflight-cutover-plan.mjs", import.meta.url),
+				),
+				cold,
+				coldFixture,
 			],
-			{ env, input, encoding: "utf8" },
+			{ timeout: 15_000 },
 		);
-	const store = createPreflightAttemptStore(kube);
-	await store.recordLegacyResolution(measured, {
-		...cutover,
-		outcome: "no-prior-attempt",
+		assert.match(coldPlan.stdout, /^[a-f0-9]{64}\n$/u);
 	});
-	const script = fileURLToPath(
-		new URL("../deploy/ack/template-model-preflight.mjs", import.meta.url),
-	);
-	const completion = await promisify(execFile)(
-		process.execPath,
-		[script, "--production-job", jobFile],
-		{ env, timeout: 65_000 },
-	);
-	assert.equal(
-		JSON.parse(completion.stdout.trim().split("\n").at(-1)).status,
-		"passed",
-	);
-	const observed = JSON.parse(
-		readFileSync(join(directory, "requests.json"), "utf8"),
-	);
-	assert.deepEqual(observed, { accepted: 1, rejected: 1 });
-	const { attempt } = await store.read(measured);
-	const artifact = (key) =>
-		JSON.parse(Buffer.from(attempt.submission.evidence[key], "base64"));
-	assert.equal(
-		artifact("validation").executionId,
-		attempt.submission.actual.operationId,
-	);
-	assert.equal(artifact("capacity").terminalStatus, "completed");
-	assert.equal(artifact("capacity").computeInstanceId, "eci-fixture");
-	assert.ok(attempt.submission.cleanup);
-
-	const jobDigest = `sha256:${"7".repeat(64)}`;
-	const receiptDigest = `sha256:${"8".repeat(64)}`;
-	const archived = {
-		templateId: measured.templateId,
-		imageDigest: measured.imageDigest,
-		sessionCompute: measured.sessionCompute,
-		resourceHash: measured.resourceHash,
-		clusterUid: target.clusterUid,
-		namespaceUid: target.namespaceUid,
-		installationId: target.installationId,
-		executionId: attempt.submission.actual.operationId,
-		capacitySha256: "1".repeat(64),
-		adoptedAt: Date.now(),
-	};
-	const archivedBinding = {
-		templateId: job.templateId,
-		job: { id: 41, digest: jobDigest },
-		receipt: { id: 42, digest: receiptDigest },
-	};
-	const legacySource = {
-		run: 123,
-		attempt: 1,
-		executorSha: tool.sourceSha,
-		source: sourceCommit,
-		original: [archived],
-		bindings: [archivedBinding],
-	};
-	const native = {
-		readVerified(run, name, member) {
-			assert.equal(run, legacySource.run);
-			assert.match(name, /^deploy-preflight-(?:job|receipt)-1-codex$/u);
-			const jobMember = member === "job.json";
-			return {
-				id: jobMember ? 41 : 42,
-				digest: jobMember ? jobDigest : receiptDigest,
-				text: JSON.stringify(jobMember ? job : artifact("model")),
-				run: {
-					id: run,
-					head_sha: tool.sourceSha,
-					head_branch: "main",
-					repository_id: 1,
-					head_repository_id: 1,
-				},
-			};
-		},
-	};
-	assert.deepEqual(await readLegacyOperationBindings(native, legacySource), [
-		{ key: measurementTupleKey(measured), ...archived },
-	]);
-	await assert.rejects(
-		readLegacyOperationBindings(native, {
-			...legacySource,
-			original: [{ ...archived, executionId: "foreign-operation" }],
-		}),
-		/PREFLIGHT_CUTOVER_ORIGINAL_EVIDENCE_UNCONFIRMED/u,
-	);
-});
 
 test("a lost response after success is reconciled across protected Plan and Apply processes", {
 	skip:

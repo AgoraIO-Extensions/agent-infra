@@ -14,8 +14,8 @@ export function createProtectedPreflightSubmit<Request, Response>(options: {
 	send(body: Request): Promise<Response>;
 	readAcceptance(response: Response, operationId: string): { hostSessionRef: string; evidence: string };
 }) {
-	return async ({ operationId, requestDigest, validationSessionId = options.validationSessionId, recovery, body }: {
-		operationId: string; requestDigest: string; validationSessionId?: string; recovery?: PreflightRuntimeRecovery; body: Request;
+	return async ({ operationId, requestDigest, validationSessionId = options.validationSessionId, recovery, probeOperationId, body }: {
+		operationId: string; requestDigest: string; validationSessionId?: string; recovery?: PreflightRuntimeRecovery; probeOperationId?: string; body: Request;
 	}) => {
 		if (!validationSessionId) throw new Error("PREFLIGHT_ATTEMPT_SUBMISSION_INVALID");
 		const permit = await options.store.registerSubmission(options.tuple, options.reservationRef, {
@@ -25,7 +25,7 @@ export function createProtectedPreflightSubmit<Request, Response>(options: {
 			operationId,
 			requestDigest,
 			...(recovery && { recovery }),
-		});
+		}, probeOperationId);
 		if (permit.status !== "send") throw new Error("PREFLIGHT_ATTEMPT_SEND_UNCONFIRMED");
 		const response = await options.send(body);
 		const { hostSessionRef, evidence } = options.readAcceptance(response, operationId);
@@ -65,4 +65,5 @@ export async function requireForeignRuntimeGrantDenied(origin: string, serviceTo
 	assert(Buffer.byteLength(text) <= 4096, failure);
 	const receipt = JSON.parse(text);
 	assert(receipt?.schemaVersion === 1 && receipt.code === "RUNTIME_GRANT_INVALID", failure);
+	return createHash("sha256").update(JSON.stringify([response.status, text])).digest("hex");
 }

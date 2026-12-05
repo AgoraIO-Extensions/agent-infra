@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ResultSnapshot } from "./preflight-results.ts";
 import { measurementTupleKey } from "./preflight-attempts.ts";
+import { projectProductionMeasurement } from "./production-template-measurement.ts";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
 
 export type LegacyLogReader = (namespace: string, name: string) => string;
@@ -29,12 +32,15 @@ export type LegacyOperationBinding = { templateId: string; job: NativeOriginalFi
 /** Accept retained original runner files if that original native attempt actually archived them. */
 export async function readLegacyOperationBindings(reader: ReturnType<typeof previewArtifactReader>, input: {
 	run: number; attempt: number; executorSha: string; source: string; original: ArchivedLegacyObservation[];
-	bindings: LegacyOperationBinding[];
+	bindings: LegacyOperationBinding[]; appDirectory: string;
 }) {
 	const { run, attempt, executorSha, source, original, bindings } = input;
 	assert(Array.isArray(bindings) && bindings.length > 0 && bindings.length <= original.length &&
 		new Set(bindings.map(item => item.templateId)).size === bindings.length, error);
-	const { validateTemplatePreflightJob, measurementTupleForPreflightJob } = await import("./template-model-preflight.mjs");
+	// Native Plan has only the independent App's workspace closure built. These App exports are pure.
+	const { validateTemplatePreflightJob, templatePreflightJobCapacityPolicy } =
+		await import(pathToFileURL(join(input.appDirectory, "deploy/ack/template-model-preflight.mjs")).href);
+	assert(typeof validateTemplatePreflightJob === "function" && typeof templatePreflightJobCapacityPolicy === "function", error);
 	return bindings.map(binding => {
 		const archived = original.find(item => item.templateId === binding.templateId);
 		assert(archived && identifier.test(binding.templateId), error);
@@ -61,7 +67,7 @@ export async function readLegacyOperationBindings(reader: ReturnType<typeof prev
 			receipt.modelOperationCount > 0 && Number.isSafeInteger(receipt.validatedAt) && receipt.validatedAt <= archived.adoptedAt, error);
 		// Historical production measurements in this lane used the ECI Agent default. Session compute comes from the original job.
 		assert(job.placement?.nodeSelector?.type === "virtual-kubelet" && !job.sessionRuntimePlacement && archived.sessionCompute === "eci", error);
-		const tuple = measurementTupleForPreflightJob(job, target, "eci");
+		const tuple = projectProductionMeasurement(job, target, templatePreflightJobCapacityPolicy(job), "eci");
 		assert(tuple.resourceHash === archived.resourceHash, error);
 		return { key: measurementTupleKey(tuple), ...archived };
 	});
