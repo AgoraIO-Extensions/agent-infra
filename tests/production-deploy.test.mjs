@@ -129,6 +129,36 @@ test("a deployment recovery selects only the original native run and attempt", (
 		assert.throws(() => parseInputs(env), /DEPLOY_INPUT_INVALID/u);
 });
 
+test("administrator preparation is a fixed deploy purpose without target overrides", () => {
+	assert.deepEqual(
+		parseInputs({
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_PUBLICATION_PREPARE: "true",
+		}),
+		{ command: "deploy", publicationPrepare: true },
+	);
+	for (const env of [
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_PUBLICATION_PREPARE: "--no-hooks" },
+		{ DEPLOY_COMMAND: "verify", DEPLOY_PUBLICATION_PREPARE: "true" },
+		{
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_PUBLICATION_PREPARE: "true",
+			DEPLOY_RESUME: "47475325383/1",
+		},
+		{
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_PUBLICATION_PREPARE: "true",
+			DEPLOY_VERSION: "v0.1.22",
+		},
+		{
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_PUBLICATION_PREPARE: "true",
+			DEPLOY_HELM_COMMIT: helmSha,
+		},
+	])
+		assert.throws(() => parseInputs(env), /DEPLOY_INPUT_INVALID/u);
+});
+
 test("source checkout and build cover the cache evaluator in plan and apply", () => {
 	assert.deepEqual(sourceNeeds("status"), {
 		checkout: false,
@@ -418,6 +448,7 @@ function harness({
 	formalHelm,
 	outsideLayout = [],
 	publicationRecovery = false,
+	publicationAdministrator = false,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -564,17 +595,19 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		manifests,
 		...(liveVersion ? { version: liveVersion } : {}),
 	};
-	const recovery = publicationRecovery
-		? createRecoveryFixture({
-				root,
-				baseline,
-				current,
-				liveConfiguration,
-				clusterBaseline,
-				helmCommit: remoteMain,
-				executor: executorSha,
-			})
-		: undefined;
+	const recovery =
+		publicationRecovery || publicationAdministrator
+			? createRecoveryFixture({
+					root,
+					baseline,
+					current,
+					liveConfiguration,
+					clusterBaseline,
+					helmCommit: remoteMain,
+					executor: executorSha,
+					administrator: publicationAdministrator,
+				})
+			: undefined;
 	mkdirSync(join(fixture, "agent-infra", "releases"), { recursive: true });
 	for (const [name, manifest] of Object.entries(manifests))
 		writeFileSync(
@@ -1075,6 +1108,11 @@ esac`,
 		clearActiveExecution: () =>
 			rmSync(join(root, "new-execution"), { force: true }),
 		run: (phase, extra) => {
+			if (publicationAdministrator)
+				rmSync(join(temp, "deploy-executor", "source"), {
+					force: true,
+					recursive: true,
+				});
 			const result = spawnSync(process.execPath, [executable, phase], {
 				env: env(extra),
 				encoding: "utf8",
@@ -1106,6 +1144,10 @@ esac`,
 			}),
 		calls: () => readFileSync(calls, "utf8").trim().split("\n").filter(Boolean),
 		kubeCalls: () => readFileSync(kubeCalls, "utf8"),
+		adminCalls: () =>
+			existsSync(join(root, "admin-calls"))
+				? readFileSync(join(root, "admin-calls"), "utf8").trim().split("\n")
+				: [],
 		resultSecret: () =>
 			JSON.parse(readFileSync(join(root, "cache.json"), "utf8")),
 		toolCalls: () => readFileSync(toolCalls, "utf8"),
@@ -1148,6 +1190,58 @@ test("the real deploy CLI refuses recovery with missing original evidence before
 		);
 		assert.doesNotMatch(h.output(), /^apply=true$/mu);
 	}
+});
+
+test("the real deploy CLI prepares the administrator entry and waits for the same new ID without publishing", (t) => {
+	const h = harness({ liveVersion: "v1.2.3", publicationAdministrator: true });
+	t.after(h.cleanup);
+	const stage = {
+		DEPLOY_COMMAND: "deploy",
+		DEPLOY_PUBLICATION_PREPARE: "true",
+	};
+	assert.equal(h.run("plan", { ...stage, ADMIN_STAGE_DRIFT: "write-set" }), 1);
+	assert.equal(h.adminCalls().includes("helm upgrade"), false);
+	assert.equal(h.run("plan", { ...stage, ADMIN_STAGE_DRIFT: "replica" }), 1);
+	assert.equal(h.adminCalls().includes("helm upgrade"), false);
+	assert.equal(h.run("plan", stage), 0, h.stderr());
+	const before = h.receipt().administratorPreparation;
+	assert.equal(before.routes, "planned");
+	assert.equal(before.apiReplicas, 2);
+	assert.equal(before.originals.length, 4);
+	const output = Object.fromEntries(
+		h
+			.output()
+			.trim()
+			.split("\n")
+			.map((line) => line.split("=")),
+	);
+	assert.equal(output.publication_prepare, before.planSha256);
+	const approved = {
+		...stage,
+		PLANNED_HELM_COMMIT: output.helm_commit,
+		PLANNED_RELEASE: output.release_identity,
+		PLANNED_REASONS: output.approval_reasons,
+		PLANNED_PUBLICATION_PREPARE: output.publication_prepare,
+		APPROVAL_RESULT: "success",
+	};
+	assert.equal(h.run("apply", { ...approved, APPROVAL_RESULT: "skipped" }), 1);
+	assert.equal(h.adminCalls().includes("helm upgrade"), false);
+	assert.equal(h.run("apply", approved), 0, h.stderr());
+	const receipt = h.receipt();
+	const verified = receipt.administratorPreparation;
+	assert.equal(receipt.revisionAfter, 113);
+	assert.equal(verified.routes, "installed");
+	assert.equal(verified.verify, "passed");
+	assert.deepEqual(verified.originals, before.originals);
+	assert.equal(verified.newPublication.status, "prepared");
+	assert.equal(verified.newPublication.workerReady, false);
+	assert.equal(verified.newPublication.activations, 0);
+	assert.equal(verified.newPublication.outbox, 0);
+	assert.deepEqual(
+		h.adminCalls().filter((call) => !call.endsWith("read only")),
+		["helm upgrade", "administrator prepared after route"],
+	);
+	assert.ok(h.calls().every((call) => call === "deploy.sh prod verify"));
 });
 
 test("protected deploy recovery uses the real CLI and only activates original prepared IDs", (t) => {
