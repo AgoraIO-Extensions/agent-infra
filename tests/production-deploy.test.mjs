@@ -50,6 +50,11 @@ import {
 	syncSecretBaseline,
 } from "../deploy/ack/secret-baseline.ts";
 
+import {
+	createRecoveryFixture,
+	recoveryReference,
+} from "./support/production-publication-recovery.mjs";
+
 const deployScript = fileURLToPath(
 	new URL("../deploy/ack/production-deploy.ts", import.meta.url),
 );
@@ -98,6 +103,30 @@ test("inputs accept only known commands, a full main commit and a rollback revis
 			/DEPLOY_INPUT_INVALID/u,
 			JSON.stringify(env),
 		);
+});
+
+test("a deployment recovery selects only the original native run and attempt", () => {
+	assert.deepEqual(
+		parseInputs({ DEPLOY_COMMAND: "deploy", DEPLOY_RESUME: "47475325383/1" }),
+		{ command: "deploy", resume: { run: 47475325383, attempt: 1 } },
+	);
+	for (const env of [
+		{ DEPLOY_COMMAND: "status", DEPLOY_RESUME: "47475325383/1" },
+		{ DEPLOY_COMMAND: "verify", DEPLOY_RESUME: "47475325383/1" },
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_RESUME: "47475325383" },
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_RESUME: "47475325383/0" },
+		{
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_RESUME: "47475325383/1",
+			DEPLOY_VERSION: "v1.2.3",
+		},
+		{
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_RESUME: "47475325383/1",
+			DEPLOY_HELM_COMMIT: helmSha,
+		},
+	])
+		assert.throws(() => parseInputs(env), /DEPLOY_INPUT_INVALID/u);
 });
 
 test("source checkout and build cover the cache evaluator in plan and apply", () => {
@@ -388,6 +417,7 @@ function harness({
 	historyManifest,
 	formalHelm,
 	outsideLayout = [],
+	publicationRecovery = false,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -499,7 +529,7 @@ if (process.env.CHECK_HISTORIC_SETTINGS === "1") {
 if (process.env.CHECK_INSTALLATION_JSON === "1") JSON.parse(readFileSync(new URL("../.secrets/prod/material/installation.json",import.meta.url), "utf8"));
 const complete = Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url)));
 const validation = complete && readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8");
-const current = ${measuredValidation ? `validation === ${JSON.stringify(measuredValidation)}` : `(${preflightReady} || existsSync(new URL("../.current", import.meta.url))) && validation === "{}"`};
+const current = process.env.RECOVERY_FIXTURE ? complete && Boolean(JSON.parse(validation).candidate) : ${measuredValidation ? `validation === ${JSON.stringify(measuredValidation)}` : `(${preflightReady} || existsSync(new URL("../.current", import.meta.url))) && validation === "{}"`};
 const retained = ${
 			measuredValidation
 				? `complete && readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8") === ${JSON.stringify(measuredValidation)}`
@@ -534,6 +564,17 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		manifests,
 		...(liveVersion ? { version: liveVersion } : {}),
 	};
+	const recovery = publicationRecovery
+		? createRecoveryFixture({
+				root,
+				baseline,
+				current,
+				liveConfiguration,
+				clusterBaseline,
+				helmCommit: remoteMain,
+				executor: executorSha,
+			})
+		: undefined;
 	mkdirSync(join(fixture, "agent-infra", "releases"), { recursive: true });
 	for (const [name, manifest] of Object.entries(manifests))
 		writeFileSync(
@@ -780,7 +821,10 @@ process.stdout.write(fields.map(field => {
 	const kubeCalls = join(root, "kube-calls");
 	writeFileSync(kubeCalls, "");
 	const stub = (name, body) => {
-		writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`);
+		writeFileSync(
+			join(bin, name),
+			`#!/usr/bin/env bash\n${recovery?.wrap(name, body) ?? body}\n`,
+		);
 		chmodSync(join(bin, name), 0o755);
 	};
 	stub(
@@ -861,6 +905,7 @@ esac`,
 		JSON.stringify({
 			...(legacy ? {} : { deploymentRelease: current }),
 			configuration: liveConfiguration,
+			...recovery?.after,
 			...(acsSession && {
 				sessionRuntimeScheduling: { enabled: true, compute: "acs" },
 			}),
@@ -1008,12 +1053,14 @@ esac`,
 		PLANNED_RELEASE: createHash("sha256")
 			.update(JSON.stringify({ revision: 112, release: current }))
 			.digest("hex"),
+		...recovery?.env,
 		...extra,
 	});
 	let stdout;
 	let stderr;
 	return {
 		env,
+		recovery,
 		baseline,
 		clusterBaseline,
 		historyConfigMap,
@@ -1087,6 +1134,144 @@ const deployApply = {
 	PLANNED_HELM_COMMIT: helmSha,
 	APPROVAL_RESULT: "skipped",
 };
+
+test("the real deploy CLI refuses recovery with missing original evidence before any deployment steps", (t) => {
+	const h = harness({ acceptance: true, liveVersion: "v1.2.3" });
+	t.after(h.cleanup);
+	for (const phase of ["plan", "apply"]) {
+		assert.equal(h.run(phase, { ...deployApply, DEPLOY_RESUME: "7001/2" }), 1);
+		assert.deepEqual(h.calls(), []);
+		assert.equal(h.receipt().command, "deploy");
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/patch secret production-(?:preflight-results|secret-baseline)|pods\/exec/u,
+		);
+		assert.doesNotMatch(h.output(), /^apply=true$/mu);
+	}
+});
+
+test("protected deploy recovery uses the real CLI and only activates original prepared IDs", (t) => {
+	const h = harness({ publicationRecovery: true, liveVersion: "v1.2.3" });
+	t.after(h.cleanup);
+	const request = {
+		DEPLOY_COMMAND: "deploy",
+		DEPLOY_RESUME: recoveryReference,
+	};
+	const diagnostic = () => {
+		try {
+			const encoded = h.logSecret().data["output.log.gz"];
+			return gunzipSync(Buffer.from(encoded, "base64"))
+				.toString()
+				.split("\n")
+				.slice(-22)
+				.join("\n");
+		} catch {
+			return h.stderr();
+		}
+	};
+	assert.equal(h.run("plan", request), 0, diagnostic());
+	const plan = h.receipt();
+	const output = Object.fromEntries(
+		h
+			.output()
+			.trim()
+			.split("\n")
+			.map((line) => line.split("=")),
+	);
+	const apply = {
+		...request,
+		PLANNED_HELM_COMMIT: output.helm_commit,
+		PLANNED_RELEASE: output.release_identity,
+		PLANNED_PUBLICATION_RESUME: output.publication_resume,
+		PLANNED_REASONS: output.approval_reasons,
+		APPROVAL_RESULT: "success",
+	};
+	assert.deepEqual(
+		plan.recovery.publications.map((item) => item.action),
+		["observed", "not-attempted", "not-attempted", "not-attempted"],
+	);
+	const onlyPosts = () =>
+		h.recovery.httpCalls().filter((line) => line.startsWith("POST "));
+	assert.deepEqual(onlyPosts(), []);
+	assert.deepEqual(
+		h.recovery.readerCalls(),
+		[1, 2].flatMap((index) => {
+			const pod = `agent-infra-api-fixture-${index}`;
+			return [
+				[pod, "begin", "isolation level repeatable read read only"],
+				...["claude", "codex", "opencode", "pi"].map((template) => [
+					pod,
+					"read",
+					`next-${template}`,
+					template,
+				]),
+				[pod, "end"],
+			];
+		}),
+	);
+	const validationFile = h.recovery.mountedValidation(2, "pi");
+	const approvedValidation = readFileSync(validationFile, "utf8");
+	const changedValidation = JSON.parse(approvedValidation);
+	changedValidation.adoption.provenance.preflightFileSha256 = "f".repeat(64);
+	writeFileSync(validationFile, JSON.stringify(changedValidation));
+	assert.equal(
+		h.run("apply", apply),
+		1,
+		"only the second Pod reads different Pi validation bytes",
+	);
+	assert.deepEqual(onlyPosts(), []);
+	assert.equal(h.receipt().recovery.verify, "not-run");
+	writeFileSync(validationFile, approvedValidation);
+	const verifyCalls = () =>
+		h.calls().filter((line) => line === "deploy.sh prod verify");
+	for (const drift of [
+		"catalog",
+		"pod-template",
+		"node-selector",
+		"permission",
+	]) {
+		assert.equal(h.run("apply", { ...apply, RECOVERY_DRIFT: drift }), 1, drift);
+		assert.deepEqual(onlyPosts(), [], drift);
+		assert.equal(h.receipt().recovery.verify, "not-run", drift);
+	}
+	assert.equal(
+		h.run("apply", { ...apply, RECOVERY_LOST_REPLY: "unconfirmed" }),
+		1,
+		h.stderr(),
+	);
+	assert.deepEqual(
+		h.receipt().recovery.publications.map((item) => item.action),
+		["observed", "activation-unconfirmed", "not-attempted", "not-attempted"],
+	);
+	assert.equal(h.receipt().recovery.verify, "not-run");
+	const verifiesBefore = verifyCalls().length;
+	const postsBefore = onlyPosts().length;
+	assert.equal(
+		h.run("apply", { ...apply, RECOVERY_LOST_REPLY: "accepted" }),
+		0,
+		diagnostic(),
+	);
+	assert.deepEqual(onlyPosts().slice(postsBefore), [
+		"POST next-codex",
+		"POST next-opencode",
+		"POST next-pi",
+	]);
+	assert.equal(verifyCalls().length - verifiesBefore, 2);
+	assert.equal(h.receipt().recovery.verify, "passed");
+	const beforeRepeat = h.recovery.httpCalls().length;
+	assert.equal(h.run("apply", apply), 0, diagnostic());
+	assert.deepEqual(h.recovery.httpCalls().slice(beforeRepeat), [
+		"GET next-claude",
+		"GET next-codex",
+		"GET next-opencode",
+		"GET next-pi",
+	]);
+	assert.deepEqual(h.calls(), verifyCalls());
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-(?:preflight-results|secret-baseline)/u,
+	);
+});
 
 const dedicatedHistory = "agent-infra-helm-history";
 
