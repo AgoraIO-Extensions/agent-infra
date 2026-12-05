@@ -27,6 +27,7 @@ const guardResources = ["validatingadmissionpolicies", "validatingadmissionpolic
 
 type ObjectValue = Record<string, any>;
 type Kube = (args: string[], input?: string) => string;
+type ResourceRule = { apiGroups: string[]; resources: string[]; verbs: string[]; resourceNames?: string[] };
 type ResourceAttribute = { group: string; resource: string; subresource?: string; verb: string; name?: string; namespace?: string };
 
 export function qualificationActor(env: NodeJS.ProcessEnv) {
@@ -56,12 +57,35 @@ export function readQualificationScope(value: ObjectValue) {
 }
 export type QualificationScope = ReturnType<typeof readQualificationScope>;
 
+export function assertQualificationFresh(scope: QualificationScope) {
+	assert(Date.now() < scope.approved.expiresAt, "ACK_4405_QUALIFICATION_WINDOW_EXPIRED");
+}
+
 export function assertQualificationJob(scope: QualificationScope, job: ObjectValue) {
 	assert(job.templateId === "codex" && job.transport === "paseo-sdk-pod" && job.resourceProfileRef &&
 		job.placement?.nodeSelector?.["kubernetes.io/arch"] === "amd64" &&
+		job.placement.nodeSelector.type === "virtual-kubelet" &&
 		isDeepStrictEqual(job.validationContext, scope.approved.target) && job.imageReference === scope.imageReference &&
 		job.imageDigest === scope.approved.imageDigest && job.sourceCommit === scope.approved.target.sourceCommit &&
-		job.namespace === recoveryNamespace && scope.approved.expiresAt > Date.now(), "ACK_4405_QUALIFICATION_SCOPE_INVALID");
+		job.namespace === recoveryNamespace, "ACK_4405_QUALIFICATION_SCOPE_INVALID");
+	assertQualificationFresh(scope);
+}
+
+const qualificationContainers = {
+	runtime: { AGENT_INFRA_RUNTIME_TRANSPORT: "paseo-sdk-pod", AGENT_INFRA_RUNTIME_TEXT_ONLY: "true" },
+	"pi-paseo": { AGENT_INFRA_PASEO_PROVIDER: "codex" },
+};
+
+function assertQualificationPod(scope: QualificationScope, pod: ObjectValue) {
+	const spec = pod.spec;
+	assert(spec?.nodeSelector?.type === "virtual-kubelet" && spec.nodeSelector["kubernetes.io/arch"] === "amd64" &&
+		!spec.nodeName && spec.containers?.length === Object.keys(qualificationContainers).length);
+	for (const [name, environment] of Object.entries(qualificationContainers)) {
+		const container = spec.containers.find((entry: ObjectValue) => entry.name === name);
+		assert(container?.image === scope.imageReference);
+		for (const [key, value] of Object.entries(environment))
+			assert(isDeepStrictEqual(container.env?.filter((entry: ObjectValue) => entry.name === key), [{ name: key, value }]));
+	}
 }
 
 export function qualificationWindow(scope: QualificationScope) {
@@ -70,12 +94,18 @@ export function qualificationWindow(scope: QualificationScope) {
 	const metadata = { name, annotations: { "agent-infra.agora.io/qualification-scope": binding.sha256 } };
 	const allowedVolumes = '["data","tmp","pi-requests","pi-sockets","pi-tmp"]';
 	const pod = "dyn(object).spec";
+	const sdk = Object.entries(qualificationContainers).map(([container, environment]) => {
+		const fields = Object.entries(environment).map(([key, value]) =>
+			`c.env.filter(e, e.name == ${JSON.stringify(key)}).size() == 1 && c.env.exists(e, e.name == ${JSON.stringify(key)} && !has(e.valueFrom) && e.value == ${JSON.stringify(value)})`);
+		return `${pod}.containers.exists(c, c.name == ${JSON.stringify(container)} && has(c.env) && ${fields.join(" && ")})`;
+	}).join(" && ");
 	// Workload identity, local volumes and credentials stay inside the issued temporary names.
 	const podScope = `${pod}.automountServiceAccountToken == false && (${pod}.serviceAccountName == ${objectName} || (request.dryRun == true && ${pod}.serviceAccountName == "default"))` +
-		` && ${pod}.nodeSelector["kubernetes.io/arch"] == "amd64"` +
+		` && ${pod}.nodeSelector["kubernetes.io/arch"] == "amd64" && ${pod}.nodeSelector["type"] == "virtual-kubelet"` +
+		` && (!has(${pod}.nodeName) || ${pod}.nodeName == "")` +
 		` && (!has(${pod}.hostNetwork) || !${pod}.hostNetwork) && (!has(${pod}.hostPID) || !${pod}.hostPID) && (!has(${pod}.hostIPC) || !${pod}.hostIPC)` +
 		` && ${pod}.volumes.size() == 5 && ${pod}.volumes.all(v, v.name in ${allowedVolumes} && (v.name == "data" ? has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == ${objectName} : has(v.emptyDir)))` +
-		` && !has(${pod}.initContainers) && !has(${pod}.ephemeralContainers) && ${pod}.containers.size() == 2` +
+		` && !has(${pod}.initContainers) && !has(${pod}.ephemeralContainers) && ${pod}.containers.size() == 2 && ${sdk}` +
 		` && ${pod}.containers.all(c, c.image == ${JSON.stringify(scope.imageReference)} && c.securityContext.allowPrivilegeEscalation == false && (!has(c.securityContext.privileged) || !c.securityContext.privileged) && !has(c.envFrom) && (!has(c.env) || c.env.all(e, !has(e.valueFrom) ||` +
 		` (!has(e.valueFrom.configMapKeyRef) && (!has(e.valueFrom.secretKeyRef) || e.valueFrom.secretKeyRef.name == ${objectName})))))`;
 	const pvc = "dyn(object).spec";
@@ -150,7 +180,37 @@ export function qualificationGuardStamps(scope: QualificationScope, kube: Kube) 
 	}
 }
 
-function verifyPermissions(scope: QualificationScope, kube: Kube) {
+function verifyEffectiveRules(scope: QualificationScope, kube: Kube, readOnlySecrets: string[]) {
+	const request = { apiVersion: "authorization.k8s.io/v1", kind: "SelfSubjectRulesReview", spec: { namespace: recoveryNamespace } };
+	const response = JSON.parse(kube(["create", "--raw", "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews", "-f", "-"], JSON.stringify(request)));
+	const { status } = response;
+	assert(response.apiVersion === request.apiVersion && response.kind === request.kind &&
+		status?.incomplete === false && !status.evaluationError && Array.isArray(status.resourceRules));
+	const issued = qualificationWindow(scope).items.find(item => item.kind === "Role")!.rules!;
+	const allowed: ResourceRule[] = [
+		...issued,
+		{ apiGroups: [""], resources: ["secrets"], verbs: ["get"], resourceNames: readOnlySecrets },
+		{ apiGroups: ["apps"], resources: ["deployments"], verbs: ["patch"], resourceNames: ["agent-infra-worker"] },
+		{ apiGroups: ["authentication.k8s.io"], resources: ["selfsubjectreviews"], verbs: ["create"] },
+		{ apiGroups: ["authorization.k8s.io"], resources: ["selfsubjectrulesreviews", "selfsubjectaccessreviews"], verbs: ["create"] },
+	];
+	const strings = (values: unknown): values is string[] => Array.isArray(values) && values.every(value => typeof value === "string" && !value.includes("*"));
+	for (const rule of status.resourceRules) {
+		const { apiGroups, resources, verbs, resourceNames = [] } = rule;
+		assert(strings(apiGroups) && apiGroups.length && strings(resources) && resources.length &&
+			strings(verbs) && verbs.length && strings(resourceNames));
+		for (const apiGroup of apiGroups) for (const resource of resources) for (const verb of verbs) {
+			const sensitiveRead = !apiGroup && (resource === "secrets" || resource === "persistentvolumeclaims" || resource.startsWith("pods/")) ||
+				apiGroup === network && resource === "networkpolicies";
+			if (!sensitiveRead && ["get", "list", "watch"].includes(verb)) continue;
+			assert((resourceNames.length ? resourceNames : [undefined]).every(name => allowed.some(entry =>
+				entry.apiGroups.includes(apiGroup) && entry.resources.includes(resource) && entry.verbs.includes(verb) &&
+				(!entry.resourceNames || name !== undefined && entry.resourceNames.includes(name)))));
+		}
+	}
+}
+
+function verifyPermissions(scope: QualificationScope, kube: Kube, readOnlySecrets: string[]) {
 	const ns = recoveryNamespace;
 	const attributes = (resource: string, resourceGroup = "", namespace: string | undefined = ns) => ({ resource, group: resourceGroup, namespace });
 	const review = (row: ResourceAttribute, allowed: boolean) => {
@@ -161,6 +221,7 @@ function verifyPermissions(scope: QualificationScope, kube: Kube) {
 	};
 	try {
 		assert(JSON.parse(kube(["auth", "whoami", "-o", "json"])).status?.userInfo?.username === scope.approved.actor);
+		verifyEffectiveRules(scope, kube, readOnlySecrets);
 		for (const { resource, group: resourceGroup } of qualificationResources) {
 			const resourceAttributes = attributes(resource, resourceGroup);
 			review({ ...resourceAttributes, verb: "create" }, true);
@@ -190,9 +251,9 @@ function verifyPermissions(scope: QualificationScope, kube: Kube) {
 	}
 }
 
-export function verifyQualificationWindow(scope: QualificationScope, kube: Kube, objects: ObjectValue[]) {
+export function verifyQualificationWindow(scope: QualificationScope, kube: Kube, objects: ObjectValue[], readOnlySecrets: string[]) {
 	const stamps = qualificationGuardStamps(scope, kube);
-	verifyPermissions(scope, kube);
+	verifyPermissions(scope, kube, readOnlySecrets);
 	qualificationAbsence(scope, kube);
 	const expectedDenial = `ValidatingAdmissionPolicy '${name}' with binding '${name}' denied request: ${denial}`;
 	try {
@@ -205,6 +266,7 @@ export function verifyQualificationWindow(scope: QualificationScope, kube: Kube,
 			const accepted = JSON.parse(create(object));
 			assert(accepted.apiVersion === version && accepted.kind === kind && accepted.metadata?.name === scope.name &&
 				accepted.metadata.namespace === recoveryNamespace && accepted.metadata.labels?.[ownerLabel] === scope.approved.owner);
+			if (kind === "Pod") assertQualificationPod(scope, accepted);
 			const denied = (value: ObjectValue) => {
 				let rejected = false;
 				try {
@@ -218,6 +280,13 @@ export function verifyQualificationWindow(scope: QualificationScope, kube: Kube,
 			const foreign = scope.name + "-denied";
 			denied({ ...object, metadata: { ...object.metadata, name: foreign } });
 			if (kind === "Pod") {
+				const placement = structuredClone(object);
+				placement.spec.nodeSelector.type = "ordinary";
+				denied(placement);
+				const transport = structuredClone(object);
+				transport.spec.containers.find((container: ObjectValue) => container.name === "runtime").env
+					.find((entry: ObjectValue) => entry.name === "AGENT_INFRA_RUNTIME_TRANSPORT").value = "native";
+				denied(transport);
 				const mount = structuredClone(object);
 				mount.spec.volumes.find((volume: ObjectValue) => volume.name === "data").persistentVolumeClaim.claimName = foreign;
 				denied(mount);

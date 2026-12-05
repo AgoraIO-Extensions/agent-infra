@@ -21,7 +21,7 @@ import {
 	candidateReceiptName, recoveryAdoptionAttemptKey, assertRecoveryCandidateVacant, claimRecoveryCandidate, publishRecoveryCandidate, RecoveryCandidateError, recoveryPublication,
 } from "./isolated-recovery-candidate.ts";
 
-import { assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, readQualificationScope, verifyQualificationWindow } from "./isolated-recovery-qualification.ts";
+import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, readQualificationScope, verifyQualificationWindow } from "./isolated-recovery-qualification.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const namespace = "ack-community-m1-4405";
@@ -363,15 +363,24 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			"--kubeconfig", kubeconfig, "--namespace", namespace, "--request-timeout=30s", ...args,
 		], { timeout });
 		const get = (...args: string[]) => JSON.parse(kube(["get", ...args, "-o", "json"]));
+		const recovery = selected === "qualify-codex-recovery";
+		const cluster = recovery ? get("namespace", "kube-system") : undefined;
+		const installed = recovery ? get("namespace", namespace) : undefined;
+		if (recovery) requireValue(
+			cluster?.kind === "Namespace" && cluster.metadata?.name === "kube-system" &&
+			typeof cluster.metadata.uid === "string" && cluster.metadata.uid.length > 0 && !cluster.metadata.deletionTimestamp &&
+			installed?.kind === "Namespace" && installed.metadata?.name === namespace &&
+			typeof installed.metadata.uid === "string" && installed.metadata.uid.length > 0 && !installed.metadata.deletionTimestamp &&
+			typeof installed.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === "string" &&
+			installed.metadata.labels["agent-infra.agora.io/bootstrap-id"].length > 0, "TARGET_MISMATCH");
 		const secret = get("secret", inputSecret);
 		requireValue(secret.metadata?.namespace === namespace && secret.metadata.name === inputSecret, "PRIVATE_INPUT_UNAVAILABLE");
 		const inputs = parseInputs(secretBytes(secret, "maintenance.json"));
-		const recovery = selected === "qualify-codex-recovery";
 		const recoveryJob = recovery && secret.data?.["codex-recovery-job.json"];
 		const operation = { run: env.GITHUB_RUN_ID ?? "", attempt: env.GITHUB_RUN_ATTEMPT ?? "" };
 		if (recovery) requireValue(recoveryJob && numberPattern.test(operation.run) && numberPattern.test(operation.attempt),
 			"RECOVERY_INPUT_INVALID");
-		assertTarget(inputs.target, inputs.codex.source, get("namespace", "kube-system"), get("namespace", namespace));
+		assertTarget(inputs.target, inputs.codex.source, cluster ?? get("namespace", "kube-system"), installed ?? get("namespace", namespace));
 		if (drain) {
 			const { assertCoreDrainPublication, coreDrainCatalogReader, readCoreDrainSupply, runCoreDrain } = await import("./isolated-core-drain.ts");
 			const scope = (args: string[], input?: string, timeout?: number) => run("kubectl", [
@@ -623,7 +632,9 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			beforeCredentialRead: (validatedJob: RecordValue) => {
 				const { approved } = qualificationScope;
 				guardStamps = verifyQualificationWindow(qualificationScope, qualificationKube,
-					qualificationDryRunObjects(validatedJob, qualificationScope));
+					qualificationDryRunObjects(validatedJob, qualificationScope), [
+						inputSecret, inputs.workerConfiguration.name, historyName(initial.boundRevision), historyName(initial.boundRevision + 1),
+					]);
 				assertSuccessorNotFound(assertCurrent(initial));
 				assertQualificationJob(qualificationScope, validatedJob);
 				requireValue(isDeepStrictEqual(qualificationGuardStamps(qualificationScope, qualificationKube), guardStamps), "QUALIFICATION_GUARD_UNVERIFIED");
@@ -631,8 +642,9 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 				claim = claimRecoveryCandidate({
 					target, operation, imageReference: candidate.source, imageDigest: candidate.digest,
 					activeImage: initial.codexImage.source, qualificationScope: qualificationScope.binding, expectedUid: approved.receiptUid,
-					read: readCandidateReceipt, patch: writeCandidatePatch,
+					read: readCandidateReceipt, patch: writeCandidatePatch, beforePatch: () => assertQualificationFresh(qualificationScope),
 				});
+				assertQualificationFresh(qualificationScope);
 				scopeFile = privateFile("qualification-scope.json", JSON.stringify({ approved, claim, guardStamps }));
 				materializeCredentials();
 			},
@@ -670,7 +682,10 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			assertQualificationJob(qualificationScope, measuredJob);
 			requireValue(isDeepStrictEqual(qualificationGuardStamps(qualificationScope, qualificationKube), guardStamps), "QUALIFICATION_GUARD_UNVERIFIED");
 			qualificationAbsence(qualificationScope, qualificationKube);
-			await publishRecoveryCandidate({ claim, job: measuredJob, read: readCandidateReceipt, patch: writeCandidatePatch });
+			await publishRecoveryCandidate({
+				claim, job: measuredJob, read: readCandidateReceipt, patch: writeCandidatePatch,
+				beforePatch: () => assertQualificationFresh(qualificationScope),
+			});
 		}
 		safeReceipt(report, env, selected, inputs, result, observeSuccessor(result), {
 			...(claim && { candidateSource: target.sourceCommit, candidateDigest: candidate.digest, receipt: "delivered" }),
@@ -694,7 +709,7 @@ export async function runMaintenance(
 		const safeDrainError = error instanceof Error && coreDrainCommands.has(env.ACK_4405_COMMAND ?? "") &&
 			/^ACK_4405_(?:DRAIN_|BASELINE_OBJECT_)[A-Z_]+$/u.test(error.message);
 		const safeQualificationError = error instanceof Error && env.ACK_4405_COMMAND === "qualify-codex-recovery" &&
-			/^ACK_4405_(?:QUALIFICATION_(?:SCOPE_INVALID|RESOURCE_OCCUPIED|GUARD_UNVERIFIED|PERMISSION_UNVERIFIED)|CANDIDATE_SLOT_(?:INVALID|CHANGED))$/u.test(error.message);
+			/^ACK_4405_(?:QUALIFICATION_(?:SCOPE_INVALID|WINDOW_EXPIRED|RESOURCE_OCCUPIED|GUARD_UNVERIFIED|PERMISSION_UNVERIFIED)|CANDIDATE_SLOT_(?:INVALID|CHANGED))$/u.test(error.message);
 		report.stderr(error instanceof MaintenanceError || error instanceof RecoveryCandidateError || safeDrainError || safeQualificationError
 			? error.message : "ACK_4405_MAINTENANCE_FAILED");
 		return 1;

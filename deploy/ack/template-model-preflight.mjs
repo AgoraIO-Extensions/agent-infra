@@ -23,7 +23,7 @@ import {addPiCompanion} from "../../apps/platform-worker/src/pi-pod.ts";
 import { containerBoundaryAttestationV1, sessionScopeAttestationV1 } from "../../apps/platform-worker/src/container-boundary-attestation.ts";
 
 import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-recovery-candidate.ts";
-import { assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
+import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
 
 const runner = join(import.meta.dirname, "template-model-preflight-runner.mts");
 const templates = new Set(["codex", "claude", "opencode", "pi"]);
@@ -987,10 +987,12 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		assertQualificationJob(scope, job);
 		assert.deepEqual(qualificationGuardStamps(scope, scopedKube), qualification.guardStamps, "ACK_4405_QUALIFICATION_GUARD_UNVERIFIED");
 		assertRecoveryCandidateClaim(() => JSON.parse(scopedKube(["get", "secret", candidateReceiptName, "-o", "json"])), qualification.claim);
+		assertQualificationFresh(scope);
 	};
 	if (scope) {
 		assertQualificationClaim();
 		qualificationAbsence(scope, scopedKube);
+		assertQualificationFresh(scope);
 	}
 	const forName = (resource) => scope ? [resource, "--field-selector", `metadata.name=${name}`] : [`${resource}/${name}`];
 	const sessionCompute = singleAgent ? readSingleAgentSessionCompute(job.kubeconfig, job.namespace) : undefined;
@@ -1064,6 +1066,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				readValidationTarget();
 				assertQualificationClaim();
 				qualificationAbsence(scope, scopedKube);
+				assertQualificationFresh(scope);
 			}
 			await createOwned(secretObject);
 			if (pvc) {

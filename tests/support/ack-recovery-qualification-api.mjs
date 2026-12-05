@@ -23,7 +23,16 @@ export function fixtureAdmits(scope, object, dryRun) {
 	if (object.kind === "Secret") return object.type === "Opaque";
 	if (object.kind !== "Pod") return true;
 	const { spec } = object;
+	const env = (container, key) =>
+		spec.containers
+			.find((value) => value.name === container)
+			?.env.find((value) => value.name === key)?.value;
 	return (
+		spec.nodeSelector.type === "virtual-kubelet" &&
+		spec.nodeSelector["kubernetes.io/arch"] === "amd64" &&
+		env("runtime", "AGENT_INFRA_RUNTIME_TRANSPORT") === "paseo-sdk-pod" &&
+		env("runtime", "AGENT_INFRA_RUNTIME_TEXT_ONLY") === "true" &&
+		env("pi-paseo", "AGENT_INFRA_PASEO_PROVIDER") === "codex" &&
 		spec.automountServiceAccountToken === false &&
 		(spec.serviceAccountName === scope.name ||
 			(dryRun && spec.serviceAccountName === "default")) &&
@@ -233,6 +242,13 @@ export async function apiFixture(t, scope, mode, activeImage) {
 			.filter((item) => ["Role", "ClusterRole"].includes(item.kind))
 			.map((item) => [item.kind, item.rules]),
 	);
+	if (mode === "extra-permission")
+		roles.Role.push({
+			apiGroups: [""],
+			resources: ["secrets"],
+			verbs: ["delete"],
+			resourceNames: [candidateReceiptName],
+		});
 	const authorized = ({ resource, group, name, verb, namespace: ns }) =>
 		(ns === namespace ? roles.Role : !ns ? roles.ClusterRole : []).some(
 			(rule) =>
@@ -308,6 +324,19 @@ export async function apiFixture(t, scope, mode, activeImage) {
 				kind: "SelfSubjectReview",
 				status: { userInfo: { username: actor } },
 			});
+		if (rest[0] === "selfsubjectrulesreviews") {
+			const { spec } = await readJson(request);
+			assert.equal(spec.namespace, namespace);
+			return reply(201, {
+				apiVersion,
+				kind: "SelfSubjectRulesReview",
+				status: {
+					incomplete: false,
+					resourceRules: [...roles.Role, ...roles.ClusterRole],
+					nonResourceRules: [],
+				},
+			});
+		}
 		if (rest[0] === "selfsubjectaccessreviews") {
 			const {
 				spec: { resourceAttributes: row },
@@ -421,7 +450,11 @@ export async function apiFixture(t, scope, mode, activeImage) {
 						"ValidatingAdmissionPolicy 'ack4405-recovery-qualification' with binding 'ack4405-recovery-qualification' denied request: ACK_4405_QUALIFICATION_CREATE_OUTSIDE_SCOPE",
 					),
 				);
-			if (dry) return reply(201, object);
+			if (dry) {
+				if (mode === "dry-run-pod-drift" && object.kind === "Pod")
+					object.spec.nodeSelector.type = "ordinary";
+				return reply(201, object);
+			}
 			const uid = `fixture-${resource}`;
 			Object.assign(object.metadata, {
 				uid,

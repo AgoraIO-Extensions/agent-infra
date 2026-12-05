@@ -32,7 +32,7 @@ type Binding = {
 	qualificationScope?: { owner: string; sha256: string };
 };
 type Secret = Record<string, any>;
-type Slot = { read: () => Secret; patch: (patch: unknown) => void };
+type Slot = { read: () => Secret; patch: (patch: unknown) => void; beforePatch?: () => void };
 type Job = { outputDirectory: string; configurationRevision: string; modelId: string };
 
 export class RecoveryCandidateError extends Error {}
@@ -63,9 +63,10 @@ function encode(value: unknown) {
 	return Buffer.from(JSON.stringify(value)).toString("base64");
 }
 
-function updateSlot({ read, patch }: Slot, target: Target, before: Secret, value: string) {
+function updateSlot({ read, patch, beforePatch }: Slot, target: Target, before: Secret, value: string) {
 	const { uid, resourceVersion } = before.metadata;
 	assert(!Object.hasOwn(before.data ?? {}, recoveryAdoptionAttemptKey), "ACK_4405_CANDIDATE_OPERATION_EXISTS");
+	beforePatch?.();
 	try {
 		patch([
 			{ op: "test", path: "/metadata/uid", value: uid },

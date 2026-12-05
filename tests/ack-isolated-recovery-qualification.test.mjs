@@ -111,6 +111,15 @@ test("prewrite verification requires native checking and an attributable server-
 				status: { observedGeneration: 2, typeChecking: {} },
 			});
 		}
+		if (request.kind === "SelfSubjectRulesReview")
+			return JSON.stringify({
+				apiVersion: request.apiVersion,
+				kind: request.kind,
+				status: {
+					incomplete: false,
+					resourceRules: items.find((item) => item.kind === "Role").rules,
+				},
+			});
 		if (request.kind === "SelfSubjectAccessReview") {
 			const { verb, resource, subresource, name, namespace } =
 				request.spec.resourceAttributes;
@@ -145,7 +154,25 @@ test("prewrite verification requires native checking and an attributable server-
 				volumes: [
 					{ name: "data", persistentVolumeClaim: { claimName: scope.name } },
 				],
-				containers: [{ image: scope.imageReference, env: [] }],
+				nodeSelector: {
+					type: "virtual-kubelet",
+					"kubernetes.io/arch": "amd64",
+				},
+				containers: [
+					{
+						name: "runtime",
+						image: scope.imageReference,
+						env: [
+							{ name: "AGENT_INFRA_RUNTIME_TRANSPORT", value: "paseo-sdk-pod" },
+							{ name: "AGENT_INFRA_RUNTIME_TEXT_ONLY", value: "true" },
+						],
+					},
+					{
+						name: "pi-paseo",
+						image: scope.imageReference,
+						env: [{ name: "AGENT_INFRA_PASEO_PROVIDER", value: "codex" }],
+					},
+				],
 			},
 		}),
 		metadata: {
@@ -154,13 +181,46 @@ test("prewrite verification requires native checking and an attributable server-
 			labels: { "agent-infra.validation-owner": owner },
 		},
 	}));
-	assert.equal(verifyQualificationWindow(scope, kube, objects).length, 2);
+	assert.equal(verifyQualificationWindow(scope, kube, objects, []).length, 2);
 	assert.equal(
 		checks.filter((call) =>
 			call.args.some((arg) => arg.endsWith("?dryRun=All")),
 		).length,
-		14,
+		16,
 	);
+	for (const rule of [
+		{ incomplete: true },
+		{
+			resourceRules: [
+				{
+					apiGroups: [""],
+					resources: ["secrets"],
+					verbs: ["get"],
+					resourceNames: ["not-issued"],
+				},
+			],
+		},
+	]) {
+		assert.throws(
+			() =>
+				verifyQualificationWindow(
+					scope,
+					(args, input) => {
+						const result = kube(args, input);
+						if (input && JSON.parse(input).kind === "SelfSubjectRulesReview") {
+							const observed = JSON.parse(result);
+							Object.assign(observed.status, rule);
+							return JSON.stringify(observed);
+						}
+						return result;
+					},
+					objects,
+					[],
+				),
+			/QUALIFICATION_PERMISSION_UNVERIFIED/u,
+		);
+	}
+
 	assert.throws(
 		() =>
 			verifyQualificationWindow(
@@ -179,6 +239,7 @@ test("prewrite verification requires native checking and an attributable server-
 					return kube(args, input);
 				},
 				objects,
+				[],
 			),
 		/QUALIFICATION_GUARD_UNVERIFIED/,
 	);
@@ -197,6 +258,7 @@ test("prewrite verification requires native checking and an attributable server-
 					return kube(args, input);
 				},
 				objects,
+				[],
 			),
 		/QUALIFICATION_GUARD_UNVERIFIED/,
 	);

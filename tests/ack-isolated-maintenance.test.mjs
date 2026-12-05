@@ -374,7 +374,10 @@ function maintenanceFixture(
 	const supply = {
 		schemaVersion: 1,
 		release,
-		target,
+		target:
+			recoveryWindow?.mode === "target-drift"
+				? { ...target, installationId: "different-installation" }
+				: target,
 		...(recoveryWindow && { recoveryQualification: recoveryWindow.scope }),
 		app: publication,
 		codex: publication,
@@ -470,9 +473,12 @@ function maintenanceFixture(
 	const secretReads = [];
 	const qualificationRuns = [];
 	let dryRunCompleted = false;
+	let childCompleted = false;
+	let candidateClaimWritten = false;
 	const run = (file, args, options) => {
-		if (file === process.execPath && recoveryWindow)
-			return execFileSync(file, args, {
+		if (file === process.execPath && recoveryWindow) {
+			recoveryWindow.childStarted = true;
+			const result = execFileSync(file, args, {
 				...options,
 				env: {
 					...options.env,
@@ -483,6 +489,9 @@ function maintenanceFixture(
 				stdio: ["pipe", "pipe", "pipe"],
 				timeout: 30_000,
 			});
+			childCompleted = true;
+			return result;
+		}
 		if (file === process.execPath) {
 			assert.ok(args[0].endsWith("/template-model-preflight.mjs"));
 			qualificationRuns.push({
@@ -562,17 +571,26 @@ function maintenanceFixture(
 					const status = JSON.parse(
 						Buffer.from(operations.at(-1).value["receipt.json"], "base64"),
 					).status;
-					if (status === "claimed")
+					if (status === "claimed") {
+						candidateClaimWritten = true;
 						for (const key of ["grant-key", "service-token", "relay-key"])
 							assert(!existsSync(join(args[1], "..", key)));
+					}
 				}
-				return execFileSync(file, args, {
+				const result = execFileSync(file, args, {
 					...options,
 					env: { ...process.env, KUBECACHEDIR: join(directory, "kube-cache") },
 					encoding: "utf8",
 					stdio: ["pipe", "pipe", "pipe"],
 					timeout: 10_000,
 				});
+				if (
+					verb === "get" &&
+					name === candidateReceiptName &&
+					candidateClaimWritten
+				)
+					recoveryWindow.afterCandidateRead?.(childCompleted);
+				return result;
 			}
 		}
 		if (verb === "rollout") {
@@ -613,13 +631,17 @@ function maintenanceFixture(
 		assert.equal(verb, "get");
 		if (kind === "namespace")
 			return JSON.stringify({
+				kind: "Namespace",
 				metadata:
 					name === "kube-system"
-						? { ...stamp, uid: target.clusterUid }
+						? { ...stamp, name, uid: target.clusterUid }
 						: {
 								...stamp,
 								name: namespace,
 								uid: target.namespaceUid,
+								...(recoveryWindow?.mode === "terminating-namespace" && {
+									deletionTimestamp: "2026-12-05T06:00:00Z",
+								}),
 								labels: {
 									"agent-infra.agora.io/bootstrap-id": target.installationId,
 								},
@@ -722,7 +744,10 @@ function maintenanceFixture(
 										: source,
 								},
 							}),
-						"grant-key": grant ?? "synthetic-key",
+						"grant-key":
+							recoveryWindow?.mode === "expired-claim"
+								? ""
+								: (grant ?? "synthetic-key"),
 						"service-token": recoveryWindow ? modelToken : "synthetic-token",
 						"relay-key": recoveryWindow ? relayKey : "synthetic-relay",
 					};
@@ -1127,6 +1152,12 @@ for (const mode of [
 	"foreign-resource",
 	"claim-changed",
 	"occupied",
+	"terminating-namespace",
+	"target-drift",
+	"extra-permission",
+	"dry-run-pod-drift",
+	"expired-claim",
+	"expired-publication",
 ]) {
 	test(`protected maintenance uses one scoped recovery claim with native clients: ${mode}`, {
 		timeout: 60_000,
@@ -1181,8 +1212,20 @@ for (const mode of [
 			),
 		]);
 		assert(Number.isSafeInteger(port) && port > 0);
+		const actualNow = Date.now.bind(Date);
+		let clock;
+		if (mode === "expired-claim" || mode === "expired-publication")
+			t.mock.method(Date, "now", () => clock ?? actualNow());
 		const recoveryWindow = {
 			scope,
+			mode,
+			afterCandidateRead: (childCompleted) => {
+				if (
+					(mode === "expired-claim" && !childCompleted) ||
+					(mode === "expired-publication" && childCompleted)
+				)
+					clock = scope.expiresAt;
+			},
 			name: "ack-preflight-codex-" + owner,
 			url: `http://127.0.0.1:${port}`,
 		};
@@ -1203,18 +1246,38 @@ for (const mode of [
 		assert.equal(result, mode === "named-success" ? 0 : 1, logs);
 		assert.equal(
 			facts.submitCount,
-			["named-success", "foreign-resource"].includes(mode) ? 1 : 0,
+			["named-success", "foreign-resource", "expired-publication"].includes(
+				mode,
+			)
+				? 1
+				: 0,
 		);
-		const expectedStatus =
-			mode === "occupied"
-				? null
-				: mode === "named-success"
-					? "passed"
-					: "claimed";
+		const beforeClaim = [
+			"occupied",
+			"terminating-namespace",
+			"target-drift",
+			"extra-permission",
+			"dry-run-pod-drift",
+		];
+		const expectedStatus = beforeClaim.includes(mode)
+			? null
+			: mode === "named-success"
+				? "passed"
+				: "claimed";
 		assert.equal(facts.receiptStatus, expectedStatus);
 		const expectedWrites = {
 			occupied: [],
+			"terminating-namespace": [],
+			"target-drift": [],
+			"extra-permission": [],
+			"dry-run-pod-drift": [],
 			"claim-changed": ["patch"],
+			"expired-claim": ["patch"],
+			"expired-publication": [
+				"patch",
+				...Array(5).fill("create"),
+				...Array(5).fill("delete"),
+			],
 			"foreign-resource": ["patch", ...Array(5).fill("create")],
 			"named-success": [
 				"patch",
@@ -1232,7 +1295,22 @@ for (const mode of [
 				.filter(([verb]) => verb !== "patch")
 				.every(([, , name]) => name === recoveryWindow.name),
 		);
-		if (mode === "occupied") return;
+		if (mode === "terminating-namespace")
+			assert.deepEqual(fixture.secretReads, []);
+		if (mode === "target-drift") {
+			assert.deepEqual(fixture.secretReads, ["ack4405-maintenance"]);
+			assert.match(logs, /ACK_4405_TARGET_MISMATCH/u);
+			assert.equal(recoveryWindow.childStarted, undefined);
+		}
+		if (mode === "extra-permission")
+			assert.match(logs, /ACK_4405_QUALIFICATION_PERMISSION_UNVERIFIED/u);
+		if (mode === "dry-run-pod-drift")
+			assert.match(logs, /ACK_4405_QUALIFICATION_GUARD_UNVERIFIED/u);
+		if (mode === "expired-claim" || mode === "expired-publication")
+			assert.match(logs, /ACK_4405_QUALIFICATION_WINDOW_EXPIRED/u);
+		if (mode === "expired-claim")
+			assert.equal(recoveryWindow.childStarted, undefined);
+		if (beforeClaim.includes(mode)) return;
 		if (mode === "named-success") {
 			assert.equal(
 				JSON.parse(fixture.stdout[0]).qualification.receipt,
@@ -1266,6 +1344,8 @@ for (const mode of [
 				),
 			);
 		}
+		if (mode === "expired-claim" || mode === "expired-publication")
+			clock = scope.expiresAt - 30_000;
 		assert.equal(await fixture.start(), 1);
 		assert(
 			fixture.stderr.includes("ACK_4405_CANDIDATE_OPERATION_EXISTS"),
