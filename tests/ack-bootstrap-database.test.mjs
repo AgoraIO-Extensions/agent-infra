@@ -4,9 +4,10 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { parseAllDocuments } from "yaml";
+import { parseAllDocuments, stringify } from "yaml";
 import { bootstrapDatabase } from "../deploy/ack/bootstrap-database.ts";
 import {
+	checkExistingInputs,
 	prepareBootstrapInputs,
 	requiredInputs,
 } from "../deploy/ack/bootstrap-inputs.ts";
@@ -40,15 +41,15 @@ function render(databaseOnly = false, overrides = []) {
 		args.push("--set", entry);
 	return execFileSync("helm", args, { encoding: "utf8" });
 }
-async function fixture() {
-	const rendered = render();
+async function fixture(overrides = []) {
+	const rendered = render(false, overrides);
 	const documents = parseAllDocuments(rendered)
 		.map((doc) => doc.toJSON())
 		.filter(Boolean);
 	const objects = [];
 	const directory = await mkdtemp(join(tmpdir(), "ack-db-plan-"));
 	for (const dep of requiredInputs(rendered)) {
-		if (dep.name === "db-init") continue;
+		if (["db-init", "agent-infra-postgres-hba"].includes(dep.name)) continue;
 		const keys = dep.keys.size ? [...dep.keys] : ["configuration.mjs"];
 		const files = {};
 		for (const key of keys) {
@@ -113,8 +114,12 @@ async function fixture() {
 		}
 		throw new Error("unexpected kubectl mutation");
 	};
+	let alterDatabaseRender;
 	const helm = (args, input) => {
-		if (args[0] === "template") return render(true);
+		if (args[0] === "template") {
+			const preview = render(true, overrides);
+			return alterDatabaseRender ? alterDatabaseRender(preview) : preview;
+		}
 		if (args[0] === "list")
 			return JSON.stringify(installed ? [{ name: release }] : []);
 		if (args[0] === "get")
@@ -157,6 +162,12 @@ async function fixture() {
 	return {
 		store,
 		upgrades,
+		rendered,
+		kubectl,
+		config,
+		setDatabaseRender: (alter) => {
+			alterDatabaseRender = alter;
+		},
 		prepared,
 		run,
 		setPlatform: () => {
@@ -234,4 +245,48 @@ test("database bootstrap refuses a foreign retained PVC before Helm writes", asy
 	f.store.set("pvc/data-agent-infra-postgres-0", { metadata: { labels: {} } });
 	await assert.rejects(f.run());
 	assert.equal(f.upgrades.length, 0);
+});
+
+test("first PostgreSQL TLS install accepts only the HBA owned and bound by the rendered chart", async () => {
+	const f = await fixture([
+		"postgres.tlsSecretRef.name=fixture-postgres-tls",
+		"postgres.tlsReadOnly.user=fixture_reader",
+		"postgres.tlsReadOnly.database=platform_db",
+	]);
+	const tls = "secret/fixture-postgres-tls";
+	const hba = "configmap/agent-infra-postgres-hba";
+	assert(!f.store.has(hba));
+	assert(checkExistingInputs(f.rendered, f.kubectl, namespace).objectCount > 0);
+	const secret = f.store.get(tls);
+	f.store.delete(tls);
+	assert.throws(
+		() => checkExistingInputs(f.rendered, f.kubectl, namespace),
+		/missing/,
+	);
+	await assert.rejects(f.run());
+	assert.equal(f.upgrades.length, 0);
+	f.store.set(tls, secret);
+
+	const changePreview = (modify) => (preview) => {
+		const documents = parseAllDocuments(preview)
+			.map((doc) => doc.toJSON())
+			.filter(Boolean);
+		modify(documents);
+		return documents.map((doc) => stringify(doc)).join("---\n");
+	};
+	for (const modify of [
+		(docs) =>
+			docs.push({ kind: "ConfigMap", metadata: { name: "unexpected" } }),
+		(docs) => {
+			docs.find((doc) => doc.kind === "ConfigMap").data["pg_hba.conf"] =
+				"local all all trust\n";
+		},
+	]) {
+		f.setDatabaseRender(changePreview(modify));
+		await assert.rejects(f.run());
+		assert.equal(f.upgrades.length, 0);
+	}
+	f.setDatabaseRender(undefined);
+	assert.equal((await f.run()).postgresReady, true);
+	assert.equal(f.upgrades.length, 1);
 });

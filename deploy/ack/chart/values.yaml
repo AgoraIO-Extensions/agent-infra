@@ -137,6 +137,8 @@ certManager:
 files:
   enabled: false
   configurationFile: /app/deployment/file-deployment.json
+  # Requires inspectable chart-managed Worker configuration in candidate and rollback manifests.
+  storageCredentialsSecretRef: null
 wecom:
   enabled: false
 encryption:
@@ -295,6 +297,8 @@ bootstrap:
 postgres:
   enabled: false
   dashboardTlsKeyOnVolume: false
+  tlsSecretRef: null
+  tlsReadOnly: null
   # Fresh bootstrap supplies a separate administrator and generated initialization Secret.
   adminUser: agent_infra
   initialDatabase: postgres

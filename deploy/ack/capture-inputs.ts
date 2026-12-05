@@ -339,6 +339,7 @@ export async function captureInputs(options: {
 	).filter(
 		(requirement) =>
 			requirement.namespace === options.namespace &&
+			!requirement.externalStorageCredentials &&
 			!(requirement.kind === "Secret" &&
 				["agent-infra-postgres-admin", "agent-infra-postgres-initialization"]
 					.includes(requirement.name)),
