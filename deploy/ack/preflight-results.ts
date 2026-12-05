@@ -10,6 +10,7 @@ import {
 import { dirname, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
+import type { MeasurementTuple } from "./preflight-attempts.ts";
 
 type Files = Record<string, string>;
 export type ResultSnapshot = { source: string; capacity: string; files: Files; codexOnly?: true };
@@ -20,6 +21,7 @@ export type ResultStatus = {
 	releaseScoped: boolean;
 	capacityInputSha256: string;
 	files: Files;
+	measurementTuples?: MeasurementTuple[];
 	codexOnly?: true;
 };
 
@@ -44,6 +46,7 @@ export function parseStatus(raw: string): ResultStatus {
 		typeof status.retained !== "boolean" ||
 		typeof status.releaseScoped !== "boolean" ||
 		(status.codexOnly !== undefined && status.codexOnly !== true) ||
+		(status.measurementTuples !== undefined && (!Array.isArray(status.measurementTuples) || status.measurementTuples.length > 64)) ||
 		!digest.test(status.capacityInputSha256) ||
 		!status.files ||
 		Array.isArray(status.files) ||
@@ -102,6 +105,7 @@ export function pack(
 	snapshot: ResultSnapshot,
 	previous: ResultSnapshot[],
 	active?: ResultSnapshot,
+	byteLimit = maxSecretBytes,
 ): string {
 	validateSnapshot(snapshot);
 	const keep =
@@ -119,7 +123,7 @@ export function pack(
 		const body = Buffer.from(JSON.stringify(snapshots));
 		if (body.length <= maxUnpackedBytes) {
 			const bytes = gzipSync(body);
-			if (bytes.length <= maxSecretBytes) return bytes.toString("base64");
+			if (bytes.length <= byteLimit) return bytes.toString("base64");
 		}
 		snapshots.pop();
 	}

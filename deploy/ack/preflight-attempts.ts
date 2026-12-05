@@ -1,0 +1,477 @@
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { pack, unpack, type ResultSnapshot } from "./preflight-results.ts";
+
+export const preflightResultSecret = "production-preflight-results";
+const attemptsDataField = "measurement-attempts.v1.gz";
+const maxSecretBytes = 1024 * 1024;
+const maxUncompressedBytes = 64 * 1024 * 1024;
+// Reserve room for the acquired attempt's bounded evidence and cleanup before launching its Pod.
+const evidenceBudget = 128 * 1024;
+
+const sha256 = /^[a-f0-9]{64}$/u;
+const sha40 = /^[a-f0-9]{40}$/u;
+const digest = /^sha256:[a-f0-9]{64}$/u;
+const reference = /^[a-zA-Z0-9][-a-zA-Z0-9._:]{0,127}$/u;
+const decimal = /^[1-9][0-9]{0,19}$/u;
+const compute = /^(?:eci|acs)$/u;
+
+export type MeasurementTuple = {
+	schemaVersion: 1;
+	clusterUid: string;
+	namespaceUid: string;
+	installationId: string;
+	templateId: string;
+	purpose: string;
+	appSource: string;
+	imageDigest: string;
+	driver: string;
+	protocol: string;
+	transport: string;
+	agentCompute: "eci" | "acs";
+	sessionCompute: "eci" | "acs";
+	resourceHash: string;
+	budgetHash: string;
+	configurationHash: string;
+};
+
+type Origin = {
+	run: string;
+	attempt: string;
+	planSha256: string;
+	approvalRef: string | null;
+	principalRef: string;
+	authorizationRevision: string;
+	validationId: string;
+	evidenceRef: string;
+};
+
+type SubmissionIdentity = { podUid: string; podName?: string; jobUid?: string; validationSessionId: string; operationId: string; requestDigest: string };
+type Acceptance = { hostSessionRef: string; evidenceSha256: string };
+type FailedSubmission = { outcome: "failed"; evidenceRef: string; evidenceSha256: string };
+type CompletedSubmission = { outcome: "completed"; evidenceRef: string; evidenceSha256: string; archiveSha256: string };
+type MeasurementEvidence = { candidate: string; model: string; validation: string; capacity: string; ownership: string };
+type Submission = {
+	ref: string; actual: SubmissionIdentity; accepted?: Acceptance;
+	evidence?: MeasurementEvidence; cleanup?: string; failure?: string; terminal?: FailedSubmission | CompletedSubmission;
+};
+type PreSubmitFailure = { authorityRef: string; evidenceSha256: string };
+export type PreflightAttempt = { reservationRef: string; origin: Origin; submission?: Submission; preSubmitFailure?: PreSubmitFailure };
+type Attempt = PreflightAttempt;
+type LegacyResolution = {
+	boundaryRef: string;
+	evidenceSha256: string;
+	outcome: "no-prior-attempt" | "unknown";
+	original?: Origin;
+};
+type UnknownRange = Pick<MeasurementTuple, "clusterUid" | "namespaceUid" | "installationId"> &
+	Partial<Pick<MeasurementTuple, "appSource" | "templateId">>;
+type ExpiredCompletion = {
+	reservationRef: string; origin: Origin; submissionRef: string; terminal: CompletedSubmission; validUntil: number; priorAttempt?: Attempt;
+};
+type MeasurementRecord = { legacy: LegacyResolution; attempt?: Attempt; priorAttempt?: Attempt; priorCompletions?: ExpiredCompletion[]; scope?: UnknownRange };
+type Ledger = Record<string, MeasurementRecord>;
+type SecretData = Record<string, string>;
+type ArchiveWrite = { snapshot: ResultSnapshot; active?: ResultSnapshot };
+type KubeCommand = (args: string[], input?: string) => Promise<string> | string;
+type Lookup =
+	| { status: "legacy-unverified" | "available" }
+	| { status: "legacy-unknown"; original?: Origin }
+	| { status: "existing" | "prepared"; attempt: Attempt; priorAttempt?: Attempt };
+type SendTransition = { status: "send"; submission: Submission } | { status: "existing" };
+
+const tupleFields = {
+	clusterUid: reference, namespaceUid: reference, installationId: reference,
+	templateId: reference, purpose: reference, appSource: sha40, imageDigest: digest,
+	driver: reference, protocol: reference, transport: reference, agentCompute: compute, sessionCompute: compute,
+	resourceHash: sha256, budgetHash: sha256, configurationHash: sha256,
+};
+
+/** This key identifies the measured facts, independently of who attempts them. */
+export function measurementTupleKey(tuple: MeasurementTuple): string {
+	assert(tuple?.schemaVersion === 1 && Object.keys(tuple).length === Object.keys(tupleFields).length + 1,
+		"PREFLIGHT_MEASUREMENT_TUPLE_INVALID");
+	const fields = Object.entries(tupleFields) as [keyof typeof tupleFields, RegExp][];
+	validFields(tuple, tupleFields);
+	return createHash("sha256").update(JSON.stringify([tuple.schemaVersion, ...fields.map(([key]) => tuple[key])])).digest("hex");
+}
+
+function validFields(value: object, patterns: Record<string, RegExp>) {
+	assert(value && Object.entries(patterns).every(([key, pattern]) => {
+		const field = (value as Record<string, unknown>)[key];
+		return typeof field === "string" && pattern.test(field);
+	}), "PREFLIGHT_ATTEMPT_BINDING_INVALID");
+}
+
+function validateLegacy(legacy: LegacyResolution) {
+	validFields(legacy, { boundaryRef: reference, evidenceSha256: sha256, outcome: /^(?:no-prior-attempt|unknown)$/u });
+	assert(Object.keys(legacy).length === 3 + Number(legacy.original !== undefined), "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
+	if (legacy.original !== undefined) {
+		assert(legacy.outcome === "unknown", "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
+		validateOrigin(legacy.original);
+	}
+}
+
+function unknownRangeKey(scope: UnknownRange) {
+	validFields(scope, { clusterUid: reference, namespaceUid: reference, installationId: reference });
+	if (scope.appSource !== undefined) validFields(scope, { appSource: sha40 });
+	if (scope.templateId !== undefined) validFields(scope, { templateId: reference });
+	assert(Object.keys(scope).length === 3 + Number(scope.appSource !== undefined) + Number(scope.templateId !== undefined),
+		"PREFLIGHT_LEGACY_EVIDENCE_INVALID");
+	return createHash("sha256").update(JSON.stringify(['legacy-unknown-range', scope.clusterUid, scope.namespaceUid,
+		scope.installationId, scope.appSource ?? null, scope.templateId ?? null])).digest("hex");
+}
+
+function hasUnknownRange(records: Ledger, tuple: MeasurementTuple) {
+	return Object.values(records).some(({ scope }) => scope && Object.entries(scope).every(([field, value]) =>
+		tuple[field as keyof UnknownRange] === value));
+}
+
+function validateOrigin(origin: Origin) {
+	validFields(origin, {
+		run: decimal, attempt: decimal, planSha256: sha256, principalRef: reference,
+		authorizationRevision: reference, validationId: reference, evidenceRef: reference,
+	});
+	assert(Object.keys(origin).length === 8 && (origin.approvalRef === null ||
+		typeof origin.approvalRef === "string" && reference.test(origin.approvalRef)), "PREFLIGHT_ATTEMPT_ORIGIN_INVALID");
+}
+
+function validateSubmission(actual: SubmissionIdentity) {
+	validFields(actual, { podUid: reference, validationSessionId: reference, operationId: reference, requestDigest: sha256 });
+	assert(Object.keys(actual).length === 4 + Number(actual.jobUid !== undefined) + Number(actual.podName !== undefined),
+		"PREFLIGHT_ATTEMPT_SUBMISSION_INVALID");
+	if (actual.jobUid !== undefined) validFields(actual, { jobUid: reference });
+	if (actual.podName !== undefined) validFields(actual, { podName: reference });
+}
+
+function checkedEvidence(value: string) {
+	assert(typeof value === "string" && value.length > 0 && value.length < maxSecretBytes &&
+		Buffer.from(value, "base64").toString("base64") === value, "PREFLIGHT_ATTEMPT_EVIDENCE_INVALID");
+}
+
+function validateEvidence(evidence: MeasurementEvidence) {
+	assert(evidence && Object.keys(evidence).length === 5, "PREFLIGHT_ATTEMPT_EVIDENCE_INVALID");
+	for (const field of ["candidate", "model", "validation", "capacity", "ownership"] as const) checkedEvidence(evidence[field]);
+	assert(Object.values(evidence).reduce((total, value) => total + value.length, 0) < evidenceBudget - 8192,
+		"PREFLIGHT_ATTEMPT_EVIDENCE_TOO_LARGE");
+}
+
+export function preflightResultByteLimit(data: SecretData) {
+	return maxSecretBytes - Object.entries(data).reduce((total, [name, value]) =>
+		total + (name === "results.gz" ? 0 : Buffer.from(value, "base64").length), 0) - outstandingEvidenceBytes(decode(data[attemptsDataField]));
+}
+
+function outstandingEvidenceBytes(records: Ledger) {
+	return Object.values(records).filter(({ attempt }) => attempt && !attempt.preSubmitFailure && !attempt.submission?.terminal &&
+		!attempt.submission?.cleanup).reduce((total, { attempt }) => total + (attempt?.submission?.evidence ? 8192 : evidenceBudget), 0);
+}
+
+function validateAcceptance(value: Acceptance) {
+	validFields(value, { hostSessionRef: reference, evidenceSha256: sha256 });
+	assert(Object.keys(value).length === 2, "PREFLIGHT_ATTEMPT_ACCEPTANCE_INVALID");
+}
+
+function validateTerminalFailure(value: FailedSubmission) {
+	validFields(value, { outcome: /^failed$/u, evidenceRef: reference, evidenceSha256: sha256 });
+	assert(Object.keys(value).length === 3, "PREFLIGHT_ATTEMPT_TERMINAL_INVALID");
+}
+
+function validateCompletion(value: CompletedSubmission) {
+	validFields(value, { outcome: /^completed$/u, evidenceRef: reference, evidenceSha256: sha256, archiveSha256: sha256 });
+	assert(Object.keys(value).length === 4, "PREFLIGHT_ATTEMPT_TERMINAL_INVALID");
+}
+
+function archiveHash(snapshot: ResultSnapshot) {
+	const files = Object.entries(snapshot.files).sort(([left], [right]) => left < right ? -1 : left === right ? 0 : 1);
+	return createHash("sha256").update(JSON.stringify([snapshot.source, snapshot.capacity, snapshot.codexOnly === true, files])).digest("hex");
+}
+
+function hasArchive(data: SecretData, snapshot: ResultSnapshot) {
+	return unpack(data["results.gz"]).some(original => isDeepStrictEqual(original, snapshot));
+}
+
+function validatePreSubmitFailure(value: PreSubmitFailure) {
+	validFields(value, { authorityRef: reference, evidenceSha256: sha256 });
+	assert(Object.keys(value).length === 2, "PREFLIGHT_ATTEMPT_PRE_SUBMIT_EVIDENCE_INVALID");
+}
+
+function validateAttempt(attempt: Attempt) {
+	validFields(attempt, { reservationRef: reference });
+	const { submission, preSubmitFailure } = attempt;
+	assert(!(submission && preSubmitFailure) && Object.keys(attempt).length === 2 + Number(!!submission || !!preSubmitFailure),
+		"PREFLIGHT_ATTEMPT_STORE_INVALID");
+	validateOrigin(attempt.origin);
+	if (preSubmitFailure) validatePreSubmitFailure(preSubmitFailure);
+	if (submission) {
+		validFields(submission, { ref: reference });
+		const { accepted, terminal, evidence, cleanup, failure } = submission;
+		assert((accepted || (!terminal && !evidence && !failure)) && !(evidence && failure) && (!cleanup || evidence) &&
+			Object.keys(submission).length === 2 + Number(!!accepted) + Number(!!terminal) + Number(!!evidence) + Number(!!failure) + Number(!!cleanup),
+			"PREFLIGHT_ATTEMPT_STORE_INVALID");
+		validateSubmission(submission.actual);
+		if (accepted) validateAcceptance(accepted);
+		if (evidence) validateEvidence(evidence);
+		if (cleanup) checkedEvidence(cleanup);
+		if (failure) checkedEvidence(failure);
+		if (terminal?.outcome === "completed") validateCompletion(terminal);
+		else if (terminal) validateTerminalFailure(terminal);
+	}
+}
+
+function decode(value: string | undefined): Ledger {
+	if (value === undefined) return {};
+	const parsed = JSON.parse(gunzipSync(Buffer.from(value, "base64"), { maxOutputLength: maxUncompressedBytes }).toString("utf8"));
+	assert(parsed?.schemaVersion === 1 && parsed.records && typeof parsed.records === "object" && !Array.isArray(parsed.records),
+		"PREFLIGHT_ATTEMPT_STORE_INVALID");
+	for (const [key, record] of Object.entries(parsed.records as Ledger)) {
+		assert(sha256.test(key) && record && Object.keys(record).length === 1 + Number(record.attempt !== undefined) +
+			Number(record.scope !== undefined) + Number(record.priorAttempt !== undefined) + Number(record.priorCompletions !== undefined),
+			"PREFLIGHT_ATTEMPT_STORE_INVALID");
+		validateLegacy(record.legacy);
+		if (record.scope !== undefined) {
+			assert(record.attempt === undefined && record.legacy.outcome === "unknown" && !record.legacy.original && key === unknownRangeKey(record.scope),
+				"PREFLIGHT_ATTEMPT_STORE_INVALID");
+		}
+		if (record.attempt !== undefined) {
+			assert(record.legacy.outcome === "no-prior-attempt", "PREFLIGHT_ATTEMPT_STORE_INVALID");
+			validateAttempt(record.attempt);
+		}
+		if (record.priorAttempt !== undefined) {
+			validateAttempt(record.priorAttempt);
+			assert(record.priorAttempt.preSubmitFailure && record.attempt &&
+				record.priorAttempt.reservationRef !== record.attempt.reservationRef, "PREFLIGHT_ATTEMPT_STORE_INVALID");
+		}
+		if (record.priorCompletions !== undefined) {
+			assert(Array.isArray(record.priorCompletions) && record.priorCompletions.length && record.attempt, "PREFLIGHT_ATTEMPT_STORE_INVALID");
+			for (const completion of record.priorCompletions) {
+				validFields(completion, { reservationRef: reference, submissionRef: reference });
+				assert(Object.keys(completion).length === 5 + Number(completion.priorAttempt !== undefined) && Number.isSafeInteger(completion.validUntil),
+					"PREFLIGHT_ATTEMPT_STORE_INVALID");
+				validateOrigin(completion.origin);
+				validateCompletion(completion.terminal);
+				if (completion.priorAttempt) {
+					validateAttempt(completion.priorAttempt);
+					assert(completion.priorAttempt.preSubmitFailure, "PREFLIGHT_ATTEMPT_STORE_INVALID");
+				}
+			}
+		}
+	}
+	return parsed.records as Ledger;
+}
+
+function lookup(records: Ledger, key: string, tuple: MeasurementTuple): Lookup {
+	const record = records[key];
+	if (record?.attempt) return { status: "existing", attempt: record.attempt, ...(record.priorAttempt && { priorAttempt: record.priorAttempt }) };
+	if (record?.legacy.outcome === "unknown")
+		return { status: "legacy-unknown", ...(record.legacy.original && { original: record.legacy.original }) };
+	if (hasUnknownRange(records, tuple)) return { status: "legacy-unknown" };
+	if (!record) return { status: "legacy-unverified" };
+	return { status: "available" };
+}
+
+/** The caller supplies only verified cutover/reconciliation facts and the existing protected kubectl. */
+export function createPreflightAttemptStore(kubectl: KubeCommand) {
+	// Reading a durable reservation never hands a restarted executor that sender's authority.
+	const preparedHere = new Set<string>();
+	async function load() {
+		const { metadata, data = {} } = JSON.parse(await kubectl(["get", "secret", preflightResultSecret, "-o", "json"]));
+		assert(metadata?.name === preflightResultSecret && typeof metadata.uid === "string" && metadata.uid &&
+			typeof metadata.resourceVersion === "string" && metadata.resourceVersion && data && typeof data === "object" && !Array.isArray(data) &&
+			Object.values(data).every(value => typeof value === "string"), "PREFLIGHT_ATTEMPT_STORE_INVALID");
+		return { metadata, data: data as SecretData, records: decode(data[attemptsDataField]) };
+	}
+
+	async function mutate<T>(key: string, update: (record: MeasurementRecord | undefined, records: Ledger, data: SecretData) => {
+		result: T; next?: MeasurementRecord; archive?: ArchiveWrite;
+	}): Promise<T> {
+		let observed = await load();
+		const uid = observed.metadata.uid;
+		for (let remaining = 3; remaining > 0; remaining--) {
+			const { result, next, archive } = update(observed.records[key], observed.records, observed.data);
+			if (!next) return result;
+			const records = { ...observed.records, [key]: next };
+			const body = Buffer.from(JSON.stringify({ schemaVersion: 1, records }));
+			assert(body.length <= maxUncompressedBytes, "PREFLIGHT_ATTEMPT_STORE_FULL");
+			const data: SecretData = { ...observed.data, [attemptsDataField]: gzipSync(body).toString("base64") };
+			const room = preflightResultByteLimit(data);
+			if (archive) data["results.gz"] = pack(archive.snapshot, unpack(data["results.gz"]), archive.active, room);
+			assert(Buffer.from(data["results.gz"] ?? "", "base64").length <= room,
+				"PREFLIGHT_ATTEMPT_STORE_FULL");
+			const patch = [
+				{ op: "test", path: "/metadata/uid", value: uid },
+				{ op: "test", path: "/metadata/resourceVersion", value: observed.metadata.resourceVersion },
+				{ op: "add", path: "/data", value: data },
+			];
+			try {
+				await kubectl(["patch", "secret", preflightResultSecret, "--type=json", "--patch-file=/dev/stdin", "-o", "name"], JSON.stringify(patch));
+			} catch {
+				// A failed response can follow a successful write. Read the original record before deciding.
+			}
+			observed = await load();
+			assert(observed.metadata.uid === uid, "PREFLIGHT_ATTEMPT_STORE_MOVED");
+			if (isDeepStrictEqual(observed.records[key], next) && (!archive || hasArchive(observed.data, archive.snapshot))) return result;
+		}
+		throw new Error("PREFLIGHT_ATTEMPT_WRITE_UNCONFIRMED");
+	}
+
+	async function updateSubmission(
+		tuple: MeasurementTuple, ref: string,
+		update: (original: Submission) => Submission,
+		archive?: ArchiveWrite,
+	) {
+		await mutate(measurementTupleKey(tuple), (record, _records, data) => {
+			const original = record?.attempt?.submission;
+			assert(original?.ref === ref && record?.attempt, "PREFLIGHT_ATTEMPT_ORIGIN_MOVED");
+			const submission = update(original);
+			if (isDeepStrictEqual(submission, original)) {
+				assert(!archive || hasArchive(data, archive.snapshot), "PREFLIGHT_ATTEMPT_ARCHIVE_UNCONFIRMED");
+				return { result: undefined };
+			}
+			return { result: undefined, next: { ...record, attempt: { ...record.attempt, submission } }, archive };
+		});
+	}
+
+	return {
+		async read(tuple: MeasurementTuple) {
+			return lookup((await load()).records, measurementTupleKey(tuple), tuple);
+		},
+		async recordLegacyResolution(tuple: MeasurementTuple, legacy: LegacyResolution) {
+			validateLegacy(legacy);
+			const saved = structuredClone(legacy);
+			await mutate(measurementTupleKey(tuple), record => {
+				if (!record) return { result: undefined, next: { legacy: saved } };
+				assert(isDeepStrictEqual(record.legacy, saved), "PREFLIGHT_LEGACY_EVIDENCE_MOVED");
+				return { result: undefined };
+			});
+		},
+		async recordLegacyUnknownRange(scope: UnknownRange, evidence: Pick<LegacyResolution, "boundaryRef" | "evidenceSha256">) {
+			const key = unknownRangeKey(scope);
+			const legacy = { ...evidence, outcome: "unknown" } as const;
+			validateLegacy(legacy);
+			assert(Object.keys(evidence).length === 2, "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
+			const next = { legacy, scope: { ...scope } };
+			await mutate(key, record => {
+				if (!record) return { result: undefined, next };
+				assert(isDeepStrictEqual(record, next), "PREFLIGHT_LEGACY_EVIDENCE_MOVED");
+				return { result: undefined };
+			});
+		},
+		async prepare(tuple: MeasurementTuple, origin: Origin): Promise<Lookup> {
+			validateOrigin(origin);
+			const key = measurementTupleKey(tuple);
+			const attempt = { origin: { ...origin }, reservationRef: randomUUID() };
+			const prepared = await mutate<Lookup>(key, (record, records) => {
+				const result = lookup(records, key, tuple);
+				if (!record) return { result };
+				if (result.status === "available") return { result: { status: "prepared", attempt }, next: { ...record, attempt } };
+				const original = record.attempt;
+				if (original?.preSubmitFailure && !record.priorAttempt && !hasUnknownRange(records, tuple)) {
+					assert(original.origin.validationId !== origin.validationId, "PREFLIGHT_ATTEMPT_ORIGIN_REUSED");
+					return { result: { status: "prepared", attempt, priorAttempt: original }, next: { ...record, attempt, priorAttempt: original } };
+				}
+				return { result };
+			});
+			if (prepared.status === "prepared") preparedHere.add(attempt.reservationRef);
+			return prepared;
+		},
+		async renewCompleted(tuple: MeasurementTuple, origin: Origin, previousSubmissionRef: string): Promise<Lookup> {
+			validateOrigin(origin);
+			const key = measurementTupleKey(tuple);
+			const attempt = { origin: { ...origin }, reservationRef: randomUUID() };
+			const prepared = await mutate<Lookup>(key, (record, records) => {
+				const original = record?.attempt;
+				const submission = original?.submission;
+				if (submission?.ref !== previousSubmissionRef || hasUnknownRange(records, tuple))
+					return { result: lookup(records, key, tuple) };
+				assert(record && original && submission.terminal?.outcome === "completed" && submission.cleanup && submission.evidence &&
+					original.origin.authorizationRevision === origin.authorizationRevision && original.origin.validationId !== origin.validationId,
+					"PREFLIGHT_ATTEMPT_RENEWAL_UNCONFIRMED");
+				const candidate = JSON.parse(Buffer.from(submission.evidence.candidate, "base64").toString("utf8"));
+				const validUntil = candidate.validUntil;
+				assert(candidate.executionId === submission.actual.operationId && Number.isSafeInteger(validUntil) && validUntil <= Date.now(),
+					"PREFLIGHT_ATTEMPT_RENEWAL_UNCONFIRMED");
+				const { priorAttempt, ...retained } = record;
+				const completion = { reservationRef: original.reservationRef, origin: original.origin, submissionRef: submission.ref,
+					terminal: submission.terminal, validUntil, ...(priorAttempt && { priorAttempt }) };
+				return { result: { status: "prepared", attempt }, next: { ...retained, attempt, priorCompletions: [...(record.priorCompletions ?? []), completion] } };
+			});
+			if (prepared.status === "prepared") preparedHere.add(attempt.reservationRef);
+			return prepared;
+		},
+		async registerSubmission(tuple: MeasurementTuple, reservationRef: string, actual: SubmissionIdentity): Promise<SendTransition> {
+			validateSubmission(actual);
+			const key = measurementTupleKey(tuple);
+			if (!preparedHere.delete(reservationRef)) return { status: "existing" };
+			const submission = { ref: randomUUID(), actual: { ...actual } };
+			return mutate<SendTransition>(key, (record, records) => {
+				assert(record?.attempt?.reservationRef === reservationRef, "PREFLIGHT_ATTEMPT_ORIGIN_MOVED");
+				if (record.attempt.submission || record.attempt.preSubmitFailure || hasUnknownRange(records, tuple)) return { result: { status: "existing" } };
+				return { result: { status: "send", submission }, next: { ...record, attempt: { ...record.attempt, submission } } };
+			});
+		},
+		async recordAcceptance(tuple: MeasurementTuple, ref: string, accepted: Acceptance) {
+			validateAcceptance(accepted);
+			await updateSubmission(tuple, ref, original => {
+				assert(!original.accepted || isDeepStrictEqual(original.accepted, accepted), "PREFLIGHT_ATTEMPT_EVIDENCE_MOVED");
+				return { ...original, accepted: { ...accepted } };
+			});
+		},
+		async recordEvidence(tuple: MeasurementTuple, ref: string, evidence: MeasurementEvidence) {
+			validateEvidence(evidence);
+			await updateSubmission(tuple, ref, original => {
+				assert(original.accepted && !original.failure, "PREFLIGHT_ATTEMPT_ACCEPTANCE_UNCONFIRMED");
+				assert(!original.evidence || isDeepStrictEqual(original.evidence, evidence), "PREFLIGHT_ATTEMPT_EVIDENCE_MOVED");
+				return { ...original, evidence: { ...evidence } };
+			});
+		},
+		async recordCleanupEvidence(tuple: MeasurementTuple, ref: string, cleanup: string) {
+			checkedEvidence(cleanup);
+			assert(cleanup.length <= 8192, "PREFLIGHT_ATTEMPT_EVIDENCE_TOO_LARGE");
+			await updateSubmission(tuple, ref, original => {
+				assert(original.evidence && (!original.cleanup || original.cleanup === cleanup), "PREFLIGHT_ATTEMPT_EVIDENCE_MOVED");
+				return { ...original, cleanup };
+			});
+		},
+		async recordFailureEvidence(tuple: MeasurementTuple, ref: string, failure: string) {
+			checkedEvidence(failure);
+			assert(failure.length < evidenceBudget, "PREFLIGHT_ATTEMPT_EVIDENCE_TOO_LARGE");
+			const terminal = { outcome: "failed" as const, evidenceRef: "terminal-failure", evidenceSha256:
+				createHash("sha256").update(Buffer.from(failure, "base64")).digest("hex") };
+			await updateSubmission(tuple, ref, original => {
+				assert(original.accepted && !original.evidence, "PREFLIGHT_ATTEMPT_ACCEPTANCE_UNCONFIRMED");
+				assert((!original.failure || original.failure === failure) && (!original.terminal || isDeepStrictEqual(original.terminal, terminal)),
+					"PREFLIGHT_ATTEMPT_EVIDENCE_MOVED");
+				return { ...original, terminal, failure };
+			});
+		},
+		async recordCompleted(tuple: MeasurementTuple, ref: string, evidence: Omit<CompletedSubmission, "outcome" | "archiveSha256">,
+			snapshot: ResultSnapshot, active?: ResultSnapshot) {
+			assert(snapshot.source === tuple.appSource, "PREFLIGHT_ATTEMPT_ARCHIVE_SOURCE_MISMATCH");
+			const terminal = { outcome: "completed" as const, ...evidence, archiveSha256: archiveHash(snapshot) };
+			validateCompletion(terminal);
+			await updateSubmission(tuple, ref, original => {
+				assert(original.accepted && original.evidence && original.cleanup, "PREFLIGHT_ATTEMPT_ACCEPTANCE_UNCONFIRMED");
+				const digest = createHash("sha256").update(Buffer.from(original.evidence.capacity, "base64")).digest("hex");
+				assert(snapshot.files[`evidence/capacity/${digest}.json`] === original.evidence.capacity && evidence.evidenceSha256 === digest,
+					"PREFLIGHT_ATTEMPT_ARCHIVE_UNCONFIRMED");
+				assert(!original.terminal || isDeepStrictEqual(original.terminal, terminal), "PREFLIGHT_ATTEMPT_EVIDENCE_MOVED");
+				return { ...original, terminal };
+			}, { snapshot, active });
+		},
+		async recordPreSubmitFailure(tuple: MeasurementTuple, reservationRef: string, failure: PreSubmitFailure) {
+			validatePreSubmitFailure(failure);
+			await mutate(measurementTupleKey(tuple), record => {
+				assert(record?.attempt?.reservationRef === reservationRef, "PREFLIGHT_ATTEMPT_ORIGIN_MOVED");
+				assert(!record.attempt.submission, "PREFLIGHT_ATTEMPT_SEND_UNCONFIRMED");
+				if (record.attempt.preSubmitFailure) {
+					assert(isDeepStrictEqual(record.attempt.preSubmitFailure, failure), "PREFLIGHT_ATTEMPT_EVIDENCE_MOVED");
+					return { result: undefined };
+				}
+				return { result: undefined, next: { ...record, attempt: { ...record.attempt, preSubmitFailure: { ...failure } } } };
+			});
+			preparedHere.delete(reservationRef);
+		},
+	};
+}
