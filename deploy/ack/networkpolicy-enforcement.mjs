@@ -481,9 +481,9 @@ function databaseBootstrap(documents) {
 	});
 }
 
-function rolloutFileStorageSecrets(documents, namespace) {
+function rolloutFileStorageSecrets(documents, namespace, recovery) {
 	try {
-		return fileStorageSecrets(documents, namespace);
+		return fileStorageSecrets(documents, namespace, recovery ? [recovery] : []);
 	} catch (error) {
 		fail(error?.message === "FILE_STORAGE_CREDENTIALS_ALIAS"
 			? "FILE_STORAGE_CREDENTIALS_ALIAS"
@@ -492,10 +492,7 @@ function rolloutFileStorageSecrets(documents, namespace) {
 }
 
 function verifyRolloutFileStorage(target, recovery, namespace, kubectl) {
-	const references = rolloutFileStorageSecrets(
-		recovery ? [...target.documents, ...recovery.documents] : target.documents,
-		namespace,
-	);
+	const references = rolloutFileStorageSecrets(target.documents, namespace, recovery?.documents);
 	for (const name of new Set(references.map(reference => reference.name))) {
 		try {
 			verifyFileStorageSecret(name, namespace, kubectl);

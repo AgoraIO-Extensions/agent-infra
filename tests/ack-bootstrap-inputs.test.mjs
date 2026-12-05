@@ -12,6 +12,7 @@ import {
 	prepareBootstrapInputs,
 	requiredInputs,
 } from "../deploy/ack/bootstrap-inputs.ts";
+import { productionChartValues } from "./fixtures/ack-chart-values.ts";
 import { renderAckChart } from "./support/ack-chart.ts";
 import { writeNetworkPolicyEvidence } from "./support/networkpolicy-evidence.mjs";
 
@@ -210,6 +211,34 @@ test("deployment checks read the dedicated file Secret without admitting it to b
 		prepareBootstrapInputs(f.config, stringify(api)),
 		/FILE_STORAGE_CREDENTIALS_ALIAS/,
 	);
+});
+
+test("rendered input discovery scopes dynamic file credential aliases to the Worker namespace", () => {
+	const name = "fixture-file-storage";
+	const namespace = "fixture-workload";
+	const projected = renderAckChart(
+		{ files: { enabled: true, storageCredentialsSecretRef: { name } } },
+		namespace,
+	);
+	assert.equal(projected.status, 0, projected.stderr);
+	const connection = productionChartValues({
+		manual: {
+			hostTlsSecretRef: {
+				name,
+				certKey: "file-api-credentials.json",
+				keyKey: "checkpoint-api-credentials.json",
+			},
+		},
+	});
+	for (const workloadNamespace of [namespace, "other-workload"]) {
+		const consumer = renderAckChart({ ...connection, workloadNamespace });
+		assert.equal(consumer.status, 0, consumer.stderr);
+		const check = () =>
+			requiredInputs([projected.stdout, consumer.stdout], namespace);
+		if (workloadNamespace === namespace)
+			assert.throws(check, /FILE_STORAGE_CREDENTIALS_ALIAS/);
+		else assert.doesNotThrow(check);
+	}
 });
 
 test("first bootstrap creates the namespace before independent file credentials are supplied", async () => {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { configurationMount } from "./configuration-mount.ts";
 
 type ManifestObject = Record<string, any>;
 const namePattern = /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$/u;
@@ -42,14 +43,75 @@ function fileStorageVolume(deployment: ManifestObject) {
 	return { volume, name };
 }
 
+function connectionSandboxSecretNames(
+	worker: ManifestObject,
+	documents: readonly ManifestObject[],
+	namespaceOf: (doc: ManifestObject) => string | undefined,
+) {
+	const spec = worker.spec?.template?.spec;
+	if (worker.kind !== "Deployment" || worker.metadata?.name !== "agent-infra-worker" ||
+		!spec?.containers?.some((container: ManifestObject) =>
+			container.name === "platform-worker" && container.env?.some((entry: ManifestObject) =>
+				entry.name === "AGENT_INFRA_CONNECTION_EXCEPTION_APPROVAL")))
+		return [];
+
+	const invalid = "FILE_STORAGE_CREDENTIALS_INVALID";
+	const mount = configurationMount(spec, "worker");
+	const sources = documents.filter((doc) =>
+		doc?.kind === "Secret" && doc.metadata?.name === mount.name &&
+			namespaceOf(doc) === namespaceOf(worker));
+	const secret = sources[0];
+	assert(sources.length === 1 &&
+		secret.apiVersion === "v1" && secret.immutable === true &&
+		secret.metadata.labels?.["app.kubernetes.io/managed-by"] === "Helm" &&
+		secret.metadata.labels?.["app.kubernetes.io/component"] === "platform-worker",
+		invalid);
+
+	const source = (file: string) => {
+		const encoded = secret.data?.[file];
+		assert(typeof encoded === "string", invalid);
+		const decoded = Buffer.from(encoded, "base64");
+		assert(decoded.toString("base64") === encoded, invalid);
+		return decoded.toString("utf8");
+	};
+	let module = source("configuration.mjs");
+	const base = "executor-base-configuration.mjs";
+	if (module.split("\n").includes(`export * from "./${base}";`)) {
+		assert(configurationMount(spec, "worker", base).name === mount.name, invalid);
+		module = source(base);
+	}
+
+	// The chart's generated declaration embeds two JSON literals on one line.
+	const prefix = "export const connectionInstallBootstrap={...";
+	const separator = ",tlsSecretForSandbox:()=>(";
+	const suffix = ")};";
+	const lines = module.split("\n").filter((line) => line.startsWith(prefix));
+	assert(lines.length === 1 && lines[0].endsWith(suffix), invalid);
+	const literals = lines[0].slice(prefix.length, -suffix.length).split(separator);
+	assert(literals.length === 2, invalid);
+	let names: unknown[];
+	try {
+		names = [
+			JSON.parse(literals[0]).workerCaSecretRef?.name,
+			JSON.parse(literals[1]).name,
+		];
+	} catch {
+		throw new Error(invalid);
+	}
+	assert(names.every((name) => typeof name === "string" && namePattern.test(name)), invalid);
+	return names as string[];
+}
+
 // Check the actual rendered consumers, including Jobs/hooks and atomic
 // recovery workloads that might still use a forward release's Secret name.
 export function fileStorageSecrets(
 	documents: readonly ManifestObject[],
 	defaultNamespace: string | undefined,
+	companionManifests: readonly (readonly ManifestObject[])[] = [],
 ) {
+	const manifests = [documents, ...companionManifests];
 	const namespaceOf = (doc: ManifestObject) => doc.metadata?.namespace || defaultNamespace;
-	const references = documents.flatMap((doc) => {
+	const references = manifests.flat().flatMap((doc) => {
 		const source = fileStorageVolume(doc);
 		return source ? [{ ...source, namespace: namespaceOf(doc) }] : [];
 	});
@@ -73,17 +135,20 @@ export function fileStorageSecrets(
 		})) return true;
 		return Object.values(value).some((child) => referencesDedicatedSecret(child, names));
 	};
-	for (const doc of documents.filter(Boolean)) {
-		const names = reservedNames.get(namespaceOf(doc));
-		const acmeAccount = doc.apiVersion === "cert-manager.io/v1" && doc.kind === "Issuer"
-			? doc.spec?.acme?.privateKeySecretRef?.name
-			: undefined;
-		assert(
-			!(doc.kind === "Secret" && names?.has(doc.metadata?.name)) &&
-				!names?.has(acmeAccount) &&
-				!referencesDedicatedSecret(doc, names),
-			"FILE_STORAGE_CREDENTIALS_ALIAS",
-		);
+	for (const manifest of manifests) {
+		for (const doc of manifest.filter(Boolean)) {
+			const names = reservedNames.get(namespaceOf(doc));
+			const acmeAccount = doc.apiVersion === "cert-manager.io/v1" && doc.kind === "Issuer"
+				? doc.spec?.acme?.privateKeySecretRef?.name
+				: undefined;
+			assert(
+				!(doc.kind === "Secret" && names?.has(doc.metadata?.name)) &&
+					!names?.has(acmeAccount) &&
+					!referencesDedicatedSecret(doc, names) &&
+					(!names || !connectionSandboxSecretNames(doc, manifest, namespaceOf).some(name => names.has(name))),
+				"FILE_STORAGE_CREDENTIALS_ALIAS",
+			);
+		}
 	}
 	return references;
 }

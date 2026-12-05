@@ -37,6 +37,7 @@ import {
 	networkPolicyTemplateDigestsV1,
 } from "../packages/platform-core/src/workload-network-policy.ts";
 import { acsPodMetadataV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
+import { productionChartValues } from "./fixtures/ack-chart-values.ts";
 import { renderAckChart } from "./support/ack-chart.ts";
 import {
 	networkPolicyDeploymentConfig,
@@ -2343,6 +2344,96 @@ if (args.includes(${JSON.stringify(name)})) {
 	assert.equal(missingRecovery.requests.length, 1);
 	assert(missingRecovery.requests[0].includes(name));
 
+	const connection = productionChartValues();
+	const readyReceipt = `Secret\n${preview}\n${name}\nready`;
+	for (const [mode, files] of [
+		["retained", { enabled: false, storageCredentialsSecretRef: { name } }],
+		["removed", { enabled: false }],
+	]) {
+		for (const [field, secretRef] of [
+			[
+				"hostTlsSecretRef",
+				{
+					name,
+					certKey: "file-api-credentials.json",
+					keyKey: "checkpoint-api-credentials.json",
+				},
+			],
+			["workerCaSecretRef", { name, key: "checkpoint-api-credentials.json" }],
+		]) {
+			const aliased = {
+				...connection,
+				files,
+				connectionManualInstallation: {
+					...connection.connectionManualInstallation,
+					[field]: secretRef,
+				},
+			};
+			for (const direction of ["candidate", "recovery"]) {
+				await t.test(
+					`${mode} reference, ${field} in ${direction}`,
+					async () => {
+						const old = renderAckChart(aliased, preview);
+						assert.equal(old.status, 0, old.stderr);
+						const result =
+							direction === "candidate"
+								? await run(aliased, readyReceipt, projectedPeer)
+								: await run({}, readyReceipt, old.stdout);
+						assert.deepEqual(result, {
+							code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+							requests: [],
+						});
+					},
+				);
+			}
+		}
+	}
+	const imageDigest = `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@sha256:${"a".repeat(64)}`;
+	const wrapped = {
+		...connection,
+		files: { enabled: false },
+		worker: {
+			executorDrain: { enabled: true, startupTimeoutMs: 120000 },
+			executorInstanceStartupApprovals: [
+				{ schemaVersion: 2, imageDigest, verificationRef: "fixture" },
+			],
+			executorInstanceStartupApprovedImages: [imageDigest],
+		},
+		connectionManualInstallation: {
+			...connection.connectionManualInstallation,
+			workerCaSecretRef: { name, key: "checkpoint-api-credentials.json" },
+		},
+	};
+	await t.test(
+		"mounted executor approval wrapper follows the Connection declaration",
+		async () => {
+			assert.deepEqual(await run(wrapped, readyReceipt, projectedPeer), {
+				code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+				requests: [],
+			});
+		},
+	);
+
+	// Each revision declares the same mounted configuration Secret. The gate
+	// extracts the literal references without running the module.
+	const staticOnly = productionChartValues({
+		worker: 'throw new Error("The fixture configuration must not execute");',
+	});
+	const sameWorker = renderAckChart(
+		{
+			...staticOnly,
+			files: { enabled: true, storageCredentialsSecretRef: { name } },
+		},
+		preview,
+	);
+	assert.equal(sameWorker.status, 0, sameWorker.stderr);
+	const distinct = await run(staticOnly, readyReceipt, sameWorker.stdout);
+	assert.equal(distinct.code, "NO_ACS_ROLLOUT");
+	assert.equal(
+		distinct.requests.filter((request) => request.includes(name)).length,
+		1,
+	);
+
 	const ready = await run({}, `Secret\n${preview}\n${name}\nready`);
 	assert.equal(ready.code, "NO_ACS_ROLLOUT");
 	assert(ready.requests[0].includes(name));
@@ -2432,6 +2523,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		gate,
 		"deploy/ack/postgres-hba.ts",
 		"deploy/ack/file-storage-secret.ts",
+		"deploy/ack/configuration-mount.ts",
 		policy,
 		"packages/platform-core/src/maintenance-network-evidence.ts",
 		"apps/platform-worker/Dockerfile",
@@ -2885,6 +2977,7 @@ test("a headless executor archive must match the real release checkout and its o
 		"deploy/ack/private-input.ts",
 		"deploy/ack/postgres-hba.ts",
 		"deploy/ack/file-storage-secret.ts",
+		"deploy/ack/configuration-mount.ts",
 		"deploy/ack/configuration-source-preflight.ts",
 	])
 		await symlink(join(root, path), join(target, path));

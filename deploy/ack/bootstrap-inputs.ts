@@ -88,7 +88,8 @@ function inputRequirements(
 			return doc.toJSON();
 		}),
 	);
-	const storageSources = fileStorageSecrets(manifests.flat(), defaultNamespace);
+	const [primary, ...companions] = manifests;
+	const storageSources = fileStorageSecrets(primary ?? [], defaultNamespace, companions);
 	const managedVolumes = new Set(storageSources.map(({ volume }) => volume));
 	const fileStorage = new Map<string, Requirement>(storageSources.map(({ name, namespace }) => [
 		resourceKey("Secret", name, namespace),
