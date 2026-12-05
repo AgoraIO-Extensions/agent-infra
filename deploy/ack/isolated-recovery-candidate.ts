@@ -29,6 +29,7 @@ type Binding = {
 	imageDigest: string;
 	activeImage: string;
 	operation: { run: string; attempt: string };
+	qualificationScope?: { owner: string; sha256: string };
 };
 type Secret = Record<string, any>;
 type Slot = { read: () => Secret; patch: (patch: unknown) => void };
@@ -36,12 +37,14 @@ type Job = { outputDirectory: string; configurationRevision: string; modelId: st
 
 export class RecoveryCandidateError extends Error {}
 
-function validateBinding({ target, imageReference, imageDigest, activeImage, operation }: Binding) {
+function validateBinding({ target, imageReference, imageDigest, activeImage, operation, qualificationScope }: Binding) {
 	const measuredDigest = codexTrialImageDigest(imageReference);
 	assert(target.namespace === recoveryNamespace && target.sourceCommit === recoveryPublication.source &&
 		operationPattern.test(`${operation.run}/${operation.attempt}`) &&
 		measuredDigest && measuredDigest === imageDigest && codexTrialImageDigest(activeImage) &&
-		imageReference !== activeImage,
+		imageReference !== activeImage &&
+		(!qualificationScope || /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(qualificationScope.owner) &&
+			/^[0-9a-f]{64}$/u.test(qualificationScope.sha256)),
 		"ACK_4405_CANDIDATE_BINDING_INVALID");
 }
 
@@ -82,16 +85,31 @@ function updateSlot({ read, patch }: Slot, target: Target, before: Secret, value
 	}
 }
 
-/** Persist the original operation before supplying the model credential to the probe. */
-export function claimRecoveryCandidate({ target, imageReference, imageDigest, activeImage, operation, ...slot }: Binding & Slot) {
-	const binding = { target, imageReference, imageDigest, activeImage, operation };
-	validateBinding(binding);
-	const before = readSlot(slot.read, target);
-	if (before.data?.[receiptKey])
+export function assertRecoveryCandidateVacant(read: Slot["read"], target: Target, expectedUid?: string) {
+	const before = readSlot(read, target);
+	assert(expectedUid === undefined || before.metadata.uid === expectedUid, "ACK_4405_CANDIDATE_SLOT_CHANGED");
+	if (Object.hasOwn(before.data ?? {}, receiptKey))
 		throw new RecoveryCandidateError("ACK_4405_CANDIDATE_OPERATION_EXISTS");
+	return before;
+}
+
+/** Persist the original operation before supplying the model credential to the probe. */
+export function claimRecoveryCandidate({ target, imageReference, imageDigest, activeImage, operation, qualificationScope, expectedUid, ...slot }: Binding & Slot & { expectedUid?: string }) {
+	const binding = { target, imageReference, imageDigest, activeImage, operation, qualificationScope };
+	validateBinding(binding);
+	const before = assertRecoveryCandidateVacant(slot.read, target, expectedUid);
 	const claimed = encode({ schemaVersion: 1, status: "claimed", binding });
 	const observed = updateSlot(slot, target, before, claimed);
 	return { binding, claimed, uid: observed.metadata.uid as string, resourceVersion: observed.metadata.resourceVersion as string };
+}
+
+export function assertRecoveryCandidateClaim(read: Slot["read"], claim: ReturnType<typeof claimRecoveryCandidate>) {
+	validateBinding(claim.binding);
+	const before = readSlot(read, claim.binding.target);
+	assert(before.metadata.uid === claim.uid && before.metadata.resourceVersion === claim.resourceVersion &&
+		before.data?.[receiptKey] === claim.claimed &&
+		claim.claimed === encode({ schemaVersion: 1, status: "claimed", binding: claim.binding }), "ACK_4405_CANDIDATE_SLOT_CHANGED");
+	return before;
 }
 
 function expectation(binding: Binding, job: Job) {
@@ -122,9 +140,7 @@ export async function publishRecoveryCandidate({
 	const capacityBytes = await readFile(join(job.outputDirectory, filenames[2]));
 	const content = [validation.candidateBytes, validation.preflightBytes, capacityBytes] as Buffer[];
 	assert(sha256(capacityBytes) === validation.capacityFileSha256, "ACK_4405_CANDIDATE_FILES_CHANGED");
-	const before = readSlot(slot.read, binding.target);
-	assert(before.metadata.uid === claim.uid && before.metadata.resourceVersion === claim.resourceVersion &&
-		before.data?.[receiptKey] === claim.claimed, "ACK_4405_CANDIDATE_SLOT_CHANGED");
+	const before = assertRecoveryCandidateClaim(slot.read, claim);
 	const value = encode({
 		schemaVersion: 1, status: "passed", binding, architecture: "linux/amd64",
 		modelId: job.modelId, configurationRevision: job.configurationRevision, validUntil: validation.candidate.validUntil,

@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+	recoveryNamespace,
+	recoveryPublication,
+} from "../deploy/ack/isolated-recovery-candidate.ts";
+import {
+	qualificationResources,
+	qualificationWindow,
+	readQualificationScope,
+	verifyQualificationWindow,
+} from "../deploy/ack/isolated-recovery-qualification.ts";
+
+import { fixtureAdmits } from "./support/ack-recovery-qualification-api.mjs";
+
+const owner = "c0d91f83-9f27-4a19-8191-ae73c60ddba0";
+const actor =
+	"github:repo:AgoraIO-Extensions@10/agent-infra@20:environment:ack-4405-maintenance";
+const namespaceUid = "addead56-6710-4898-bcd1-548fab522ec2";
+const sourceCommit = recoveryPublication.source;
+const imageDigest = "sha256:" + "b".repeat(64);
+const imageReference =
+	"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@" + imageDigest;
+const target = {
+	namespace: recoveryNamespace,
+	namespaceUid,
+	clusterUid: "private-fixture-cluster",
+	installationId: "fixture-installation",
+	sourceCommit,
+};
+const supplied = {
+	schemaVersion: 1,
+	owner,
+	actor,
+	target,
+	imageDigest,
+	architecture: "linux/amd64",
+	receiptUid: "581d789e-7dd0-4d7b-91ba-b4aa852ea01f",
+	expiresAt: Date.now() + 300_000,
+};
+
+test("qualification scope permits one approved immutable image and derives five exact names", () => {
+	const scope = readQualificationScope(supplied);
+	const name = "ack-preflight-codex-" + owner;
+	assert.equal(scope.name, name);
+	assert.equal(scope.imageReference, imageReference);
+	const { items } = qualificationWindow(scope);
+	const role = items.find((item) => item.kind === "Role");
+	assert.deepEqual(
+		qualificationResources.map(({ resource }) => resource).sort(),
+		[
+			"networkpolicies",
+			"persistentvolumeclaims",
+			"pods",
+			"secrets",
+			"serviceaccounts",
+		],
+	);
+	assert.deepEqual(
+		role.rules
+			.filter(
+				(rule) =>
+					rule.resources.includes("secrets") && !rule.verbs.includes("create"),
+			)
+			.map((rule) => [rule.resourceNames, rule.verbs]),
+		[
+			[[name], ["get", "delete"]],
+			[["ack4405-codex-candidate-receipt"], ["get", "patch"]],
+		],
+	);
+	assert.deepEqual(
+		role.rules.find((rule) => rule.resources.includes("pods/exec"))
+			.resourceNames,
+		[name],
+	);
+	for (const invalid of [
+		{ ...supplied, name: "caller-name" },
+		{ ...supplied, owner: "arbitrary" },
+		{ ...supplied, expiresAt: 1 },
+		{ ...supplied, architecture: "linux/arm64" },
+		{ ...supplied, actor: actor.replace("maintenance", "production") },
+		{ ...supplied, target: { ...target, sourceCommit: "a".repeat(40) } },
+		{ ...supplied, target: { ...target, namespace: "agent-infra" } },
+	])
+		assert.throws(
+			() => readQualificationScope(invalid),
+			/QUALIFICATION_SCOPE_INVALID/,
+		);
+});
+
+test("prewrite verification requires native checking and an attributable server-side denial", () => {
+	const scope = readQualificationScope(supplied);
+	const { items } = qualificationWindow(scope);
+	const checks = [];
+	const kube = (args, input) => {
+		const request = input && JSON.parse(input);
+		checks.push({ args, request });
+		if (args[0] === "auth")
+			return JSON.stringify({ status: { userInfo: { username: actor } } });
+		if (args[0] === "get") {
+			if (args.includes("--ignore-not-found")) return "";
+			const object = items.find((item) => item.kind === args[1]);
+			return JSON.stringify({
+				...object,
+				metadata: {
+					...object.metadata,
+					uid: "fixture-policy-uid",
+					generation: 2,
+					resourceVersion: "42",
+				},
+				status: { observedGeneration: 2, typeChecking: {} },
+			});
+		}
+		if (request.kind === "SelfSubjectAccessReview") {
+			const { verb, resource, subresource, name, namespace } =
+				request.spec.resourceAttributes;
+			const authorized =
+				Boolean(namespace) &&
+				((verb === "create" &&
+					!subresource &&
+					qualificationResources.some(
+						(entry) => entry.resource === resource,
+					)) ||
+					name === scope.name ||
+					(name === "ack4405-codex-candidate-receipt" &&
+						["get", "patch"].includes(verb)));
+			return JSON.stringify({ status: { allowed: authorized } });
+		}
+		if (fixtureAdmits(scope, request, true)) return JSON.stringify(request);
+		throw {
+			status: 1,
+			stderr:
+				"Error from server (Forbidden): " +
+				"ValidatingAdmissionPolicy 'ack4405-recovery-qualification' with binding 'ack4405-recovery-qualification' denied request: ACK_4405_QUALIFICATION_CREATE_OUTSIDE_SCOPE",
+		};
+	};
+	const objects = qualificationResources.map(({ kind, apiVersion }) => ({
+		apiVersion,
+		kind,
+		...(kind === "Secret" && { type: "Opaque" }),
+		...(kind === "Pod" && {
+			spec: {
+				automountServiceAccountToken: false,
+				serviceAccountName: "default",
+				volumes: [
+					{ name: "data", persistentVolumeClaim: { claimName: scope.name } },
+				],
+				containers: [{ image: scope.imageReference, env: [] }],
+			},
+		}),
+		metadata: {
+			name: scope.name,
+			namespace: recoveryNamespace,
+			labels: { "agent-infra.validation-owner": owner },
+		},
+	}));
+	assert.equal(verifyQualificationWindow(scope, kube, objects).length, 2);
+	assert.equal(
+		checks.filter((call) =>
+			call.args.some((arg) => arg.endsWith("?dryRun=All")),
+		).length,
+		14,
+	);
+	assert.throws(
+		() =>
+			verifyQualificationWindow(
+				scope,
+				(args, input) => {
+					if (
+						input &&
+						args.some((arg) => arg.endsWith("?dryRun=All")) &&
+						JSON.parse(input).metadata.name !== scope.name
+					)
+						throw {
+							status: 1,
+							stderr:
+								"Error from server (Forbidden): denied by an unrelated policy",
+						};
+					return kube(args, input);
+				},
+				objects,
+			),
+		/QUALIFICATION_GUARD_UNVERIFIED/,
+	);
+	assert.throws(
+		() =>
+			verifyQualificationWindow(
+				scope,
+				(args, input) => {
+					if (args[1] === "ValidatingAdmissionPolicy") {
+						const object = JSON.parse(kube(args, input));
+						object.status.typeChecking.expressionWarnings = [
+							{ fieldRef: "spec.validations[0]" },
+						];
+						return JSON.stringify(object);
+					}
+					return kube(args, input);
+				},
+				objects,
+			),
+		/QUALIFICATION_GUARD_UNVERIFIED/,
+	);
+});
