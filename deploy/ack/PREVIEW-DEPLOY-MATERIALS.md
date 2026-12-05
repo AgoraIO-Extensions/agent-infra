@@ -46,8 +46,10 @@ attempt 和归档摘要。具名长期材料独立绑定所选槽位已核准的
 
 镜像 Prepare 通过受信 SSH 的 `git archive` 只读取所选 lane 文件。
 非 p1 输入发布器也以远端归档逐路径读取。部署输入只含列明的环境配置和应用配置文件。
-`deploy-materials.json` 必须列出 `secrets.json` 引用的部署材料及固定私有材料。写入投递 Secret 前，
-发布器用同一路径的 include/exclude 检查被声明的 Git 路径冲突，归档不包含被检查的材料内容。
+新槽位的 `deploy-materials.json` 必须列出 `secrets.json` 的全部引用、Relay 密钥及已声明的应用私有材料。
+材料源须与描述文件的路径集合完全一致。启用 Skill Hub 时才要求 Skill 包准入签名材料。启用内置 MinIO 后，
+即使仅使用 File Exchange，也必须提供其具名存储 Secret 的两个键。基础内部签名、OIDC、目录及数据库材料仍为必需。
+写入投递 Secret 前，发布器用同一路径的 include/exclude 检查被声明的 Git 路径冲突。归档不包含被检查的材料内容。
 每个返回归档核对远端 commit，发布时再校验 `main`。部署归档包含所选槽位的 NetworkPolicy 证据及可选
 enforcer 配置。空槽首装先按工作流 Spec §10.2 运行 `prepare-namespace`。用其准备回执里的真实 UID，
 沿 [NetworkPolicy 操作入口](ACK-REDEPLOY-WORKFLOW.md) 的已批准探针取证，随后按所选槽位发布证据。
@@ -67,5 +69,5 @@ File Exchange 根据已投影的 `storage.credentialsFile` 读取对应文件，
 通过同一 S3 SDK client 解析部署身份的凭据链。缺少凭据的 API 在进入 Ready 前拒绝启动。需要 SDK 凭据链的预览探针从当前 API 的健康响应读取固定确认状态；
 缺少确认的旧镜像无法通过该探针。固定文件分支仍沿用正常健康响应。
 File Exchange 配置声明的 checkpoint 凭据和私钥路径由同一具名材料源供给。配置引用的自定义公开签名和
-运行密钥可从批准的 Git 归档取得，并校验为 Ed25519 公钥。Skill Hub 仍检查自己的存储 Secret。
-存储的业务访问由原 File Exchange 操作验证。
+运行密钥可从批准的 Git 归档取得，并校验为 Ed25519 公钥。新槽位启用 File Exchange 时按实际配置读取签名、
+存储及服务材料。存储的业务访问由原 File Exchange 操作验证。

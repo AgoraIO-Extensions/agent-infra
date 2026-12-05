@@ -89,9 +89,12 @@ export async function verifyPreviewSlotMaterial(slot: PreviewInstallationSlot, m
 			api.corporationId !== "ww0000000000000000" && api.directorySource === "enterprise-tools" &&
 			worker.corporationId === api.corporationId && worker.directorySource === api.directorySource);
 		httpsUrl(api.issuer);
-		for (const name of ["encryption-public.json", "runtime-grant-public.pem",
-			"file-signing.pem", "file-signing-public.pem", "skill-signer.pem", "skill-signer-public.pem"])
+		for (const name of ["encryption-public.json", "runtime-grant-public.pem"])
 			assert(supplied(await read("material/" + name)));
+		if (selected === "p1") {
+			for (const name of ["file-signing.pem", "file-signing-public.pem", "skill-signer.pem", "skill-signer-public.pem"])
+				assert(supplied(await read("material/" + name)));
+		}
 		for (const role of ["api", "worker"]) {
 			const directory = "config/" + role;
 			const credentials = directory + "/wecom-userid-app.json";
@@ -120,7 +123,7 @@ data:
   values: {{ dict "origin" $v.publicOrigin "ingress" $v.ingress "loginMode" $v.platformWeb.loginMode
     "chartSecrets" $v.chartSecrets.enabled "configuration" $v.configuration.enabled "secrets" $v.secrets "privateBrowserFiles" $privateBrowserFiles
     "postgres" (pick $v.postgres "adminSecret" "initializationSecret")
-    "storage" (pick $v.skillHub.objectStorage "secretName" "accessKeyKey" "secretKeyKey") "files" $v.files
+    "skillHub" $v.skillHub.enabled "storage" (pick $v.skillHub.objectStorage "enabled" "secretName" "accessKeyKey" "secretKeyKey") "files" $v.files
     "oidc" $v.platformApi.oidcClientSecretRef "callback" $v.platformApi.connectionSystemAccess.oauthCallbackUrl
     "callbackAuth" $v.platformApi.connectionCallbackAuthSecretRef "systemAccess" $v.platformApi.connectionSystemAccess.enabled
     "manual" (pick $v.connectionManualInstallation "enabled" "hostCaSecretRef" "readbackTlsSecretRef" "hostTlsSecretRef" "workerCaSecretRef" "keyringSecretRef")
@@ -186,9 +189,16 @@ export async function verifyPreviewMaterialProjection(
 			[names.apiProxyToken, "token"], [names.encryptionPublicKey, "public.pem"], [names.workerRuntimeAuth, "runtime-grant.pem", "service-token"],
 			[names.workerKeyring, "keyring.pem"], [names.workerDirectoryRead, "read-token"], [names.workerCa, "ca.crt"], [names.directoryCa, "tls.crt"],
 			[names.directoryRuntime, "read-token", "tls.crt", "tls.key", values.directorySourceModule ? "agora_service_key" : "corp-secret"],
-			[storage.secretName, storage.accessKeyKey, storage.secretKeyKey],
 		]) {
 			for (const key of keyNames) await getSecret({ name, key });
+		}
+		if (selected === "p1" || values.skillHub || storage.enabled) {
+			for (const key of [storage.accessKeyKey, storage.secretKeyKey])
+				await getSecret({ name: storage.secretName, key });
+		}
+		if (selected !== "p1" && values.skillHub) {
+			for (const name of ["skill-signer.pem", "skill-signer-public.pem"])
+				assert(supplied((await readPreviewInput(secrets, "material/" + name)).toString("utf8")));
 		}
 		const projectedFile = async (file: string) => {
 			assert(typeof file === "string" && isAbsolute(file) && !file.includes("\0"));

@@ -205,6 +205,50 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 	values.connectionManualInstallation = { enabled: false };
 	write(file, values);
 	await assert.doesNotReject(render);
+	for (const key of ["access", "secret"]) keys.splice(keys.indexOf(key), 1);
+	writeSecrets();
+	await assert.doesNotReject(render);
+	values.skillHub.enabled = true;
+	write(file, values);
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	keys.push("access", "secret");
+	writeSecrets();
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	for (const suffix of ["", "-public"])
+		write(
+			`.secrets/p2/material/skill-signer${suffix}.pem`,
+			"fixture-key-material",
+		);
+	await assert.doesNotReject(render);
+	for (const suffix of ["", "-public"])
+		rmSync(join(work, `.secrets/p2/material/skill-signer${suffix}.pem`));
+	values.skillHub.enabled = false;
+	values.skillHub.objectStorage.enabled = true;
+	values.files.enabled = true;
+	values.files.configurationFile = "/app/deployment/file-deployment.json";
+	write(file, values);
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	write(".secrets/p2/config/api/file-deployment.json", {
+		signing: {
+			privateKeyFile: "/app/deployment/file-signing-private.pem",
+			publicKeys: [],
+		},
+		runtime: { publicKeys: [] },
+		storage: {},
+		services: [],
+	});
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	write(
+		".secrets/p2/config/api/file-signing-private.pem",
+		"fixture-file-signer",
+	);
+	await assert.doesNotReject(render);
+	keys.splice(keys.indexOf("secret"), 1);
+	writeSecrets();
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	values.skillHub.objectStorage.enabled = false;
+	values.files.enabled = false;
+	write(file, values);
 	for (const [role, path] of [
 		["worker", "browser-conformance-candidate.json"],
 		["api", "browser-conformance-candidate.json"],

@@ -355,7 +355,7 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		check(targets.length > 0 && targets.length <= 64 && targets.every(path =>
 			materialTarget.test(path) && path !== "material/installation.json" &&
 			["text", "json", "pem", "role-passwords"].includes(descriptor.files[path])));
-		const required = new Set(["material/relay-key", "material/file-signing.pem", "material/skill-signer.pem"]);
+		const required = new Set(["material/relay-key"]);
 		for (const item of Object.values(manifest.items)) {
 			const keys = (item as { keys?: Record<string, string> })?.keys;
 			check(keys && typeof keys === "object" && !Array.isArray(keys));
