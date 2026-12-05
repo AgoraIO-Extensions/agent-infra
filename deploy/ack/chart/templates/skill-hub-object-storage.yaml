@@ -1,5 +1,10 @@
 {{- $skillHub := .Values.skillHub | default dict -}}
 {{- $objectStorage := $skillHub.objectStorage | default dict -}}
+{{- $evaluation := .Values.evaluationStorage | default dict -}}
+{{- $materialDigest := "" -}}
+{{- if $evaluation.enabled -}}
+{{- $materialDigest = include "agentInfra.evaluationStorageMaterialDigest" . -}}
+{{- end -}}
 {{- if $objectStorage.enabled }}
 {{- if not $skillHub.enabled }}
 {{- fail "skillHub.objectStorage.enabled requires skillHub.enabled" }}
@@ -99,19 +104,28 @@ metadata:{{ include "ack.workloadNamespaceField" $ }}
   labels: {{- include "ack.labels" . | nindent 4 }}
     app.kubernetes.io/component: skill-object-storage
   annotations:
-    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook": {{ if $evaluation.enabled }}pre-install,pre-upgrade{{ else }}post-install,post-upgrade{{ end }}
     "helm.sh/hook-weight": "5"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
+  {{- if $evaluation.enabled }}
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  {{- else }}
   backoffLimit: 6
+  {{- end }}
   template:
     metadata:
       labels:
         app.kubernetes.io/name: agent-infra
         app.kubernetes.io/component: skill-object-storage-init
+        {{- if $evaluation.enabled }}
+        agent-infra.agora.io/evaluation-storage-binding: {{ $evaluation.bindingId | quote }}
+        agent-infra.agora.io/evaluation-storage-material: {{ $materialDigest | quote }}
+        {{- end }}
     spec:
       automountServiceAccountToken: false
-      restartPolicy: OnFailure
+      restartPolicy: {{ if $evaluation.enabled }}Never{{ else }}OnFailure{{ end }}
       {{- include "ack.pullSecrets" . | nindent 6 }}
       {{- include "ack.scheduling" (.Values.scheduling.hooks | default .Values.scheduling.skillObjectStorage) | nindent 6 }}
       securityContext:
@@ -122,6 +136,17 @@ spec:
           command: ["node", "--input-type=module", "-e"]
           args:
             - |
+              {{- if $evaluation.enabled }}
+              try {
+                const { provisionAckEvaluationObjectStorageV1 } = await import("@agent-infra/object-storage");
+                await provisionAckEvaluationObjectStorageV1();
+                console.info("EVALUATION_STORAGE_READY");
+              } catch (error) {
+                const code = error?.message;
+                console.error(/^EVALUATION_STORAGE_[A-Z_]+$/.test(code) ? code : "EVALUATION_STORAGE_BOOTSTRAP_FAILED");
+                process.exitCode = 1;
+              }
+              {{- else }}
               import { S3Client, HeadBucketCommand, CreateBucketCommand, PutBucketVersioningCommand, GetBucketVersioningCommand } from "@aws-sdk/client-s3";
               const client = new S3Client({endpoint:"http://agent-infra-minio:9000",region:"us-east-1",forcePathStyle:true,credentials:{accessKeyId:process.env.MINIO_ROOT_USER,secretAccessKey:process.env.MINIO_ROOT_PASSWORD},maxAttempts:1});
               const bucket = process.env.MINIO_BUCKET;
@@ -147,16 +172,51 @@ spec:
               const versioning = await client.send(new GetBucketVersioningCommand({Bucket: bucket}));
               if (versioning.Status !== "Enabled") throw new Error("SKILL_BUCKET_VERSIONING_UNAVAILABLE");
               client.destroy();
+              {{- end }}
           env:
             - name: MINIO_BUCKET
               value: {{ $objectStorage.bucket | quote }}
+            {{- if not $evaluation.enabled }}
             - name: MINIO_ROOT_USER
               valueFrom: {secretKeyRef: {name: {{ $objectStorage.secretName }}, key: {{ $objectStorage.accessKeyKey }}}}
             - name: MINIO_ROOT_PASSWORD
               valueFrom: {secretKeyRef: {name: {{ $objectStorage.secretName }}, key: {{ $objectStorage.secretKeyKey }}}}
+            {{- end }}
           resources: {{ toYaml (.Values.resources.skillObjectStorage | default .Values.resources.api) | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL]}
             readOnlyRootFilesystem: true
+          {{- if $evaluation.enabled }}
+          volumeMounts:
+            - {name: evaluation-storage, mountPath: /var/run/agent-infra/evaluation-storage, readOnly: true}
+            - {name: evaluation-storage-bootstrap, mountPath: /var/run/agent-infra/evaluation-storage-bootstrap, readOnly: true}
+          {{- end }}
+      {{- if $evaluation.enabled }}
+      volumes:
+        - name: evaluation-storage
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: {{ $evaluation.runtimeSecretName | quote }}
+                  items: [{key: runtime.json, path: runtime.json}]
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef: {fieldPath: metadata.namespace}
+                    - path: binding-id
+                      fieldRef: {fieldPath: "metadata.labels['agent-infra.agora.io/evaluation-storage-binding']"}
+                    - path: material-digest
+                      fieldRef: {fieldPath: "metadata.labels['agent-infra.agora.io/evaluation-storage-material']"}
+        - name: evaluation-storage-bootstrap
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: {{ $objectStorage.secretName | quote }}
+                  items:
+                    - {key: {{ $objectStorage.accessKeyKey | quote }}, path: access-key}
+                    - {key: {{ $objectStorage.secretKeyKey | quote }}, path: secret-key}
+      {{- end }}
 {{- end }}
