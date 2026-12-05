@@ -71,11 +71,13 @@ gh workflow run deploy-production.yml --ref main -f command=deploy -f publicatio
 
 Apply 回读本次 Plan 制品并核对审批后，记录
 `Approved administrator plan is verified. Waiting for the reviewed authority append before opening the route.`。
-外管授权维护方在此时沿原入口追加新 ID 的绑定。Apply 最多等待 25 分钟，核对全部 API 副本的实际绑定及原管理员资格后安装入口。
+外管授权维护方在此时沿原入口追加新 ID 的绑定，操作人名单只填原批准人，并保留已有记录。
+Apply 最多等待 25 分钟，核对全部 API 副本装载的单人名单、实际绑定和原管理员资格后安装入口。
 收到 `Approved administrator route and authority are verified. The original administrator may now prepare the new publication.`
 后，原管理员经实际 origin、TLS 和源网络向回执中的 Exact 路径提交准备请求。
 Apply 再以最多 25 分钟只读查询该 ID，核对原四项与冻结基线，
 并回读新记录的 prepared、WorkerReady 和计数。准备成功以当前 Apply 的最终验证与原生回执为准。
+Helm 升级失败时，回执另记已采用基线恢复情况及候选 ConfigMap 是否残留。没有可读证据时标记为未确认。
 
 ## 历史撤销回执 bundle
 

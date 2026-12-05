@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { parseAllDocuments, stringify } from "yaml";
 import {
 	administratorCandidate,
@@ -9,6 +20,198 @@ import {
 	requireAdministratorDiff,
 	requireAdministratorReadback,
 } from "../deploy/ack/production-publication-admin-prepare.ts";
+
+test("the mounted administrator reader isolates startup output and accepts only the original approver", async (t) => {
+	const mount = mkdtempSync(join(tmpdir(), "admin-reader-"));
+	t.after(() => rmSync(mount, { recursive: true, force: true }));
+	const loader = fileURLToPath(
+		new URL("./support/production-publication-reader-pod.mjs", import.meta.url),
+	);
+	const script = readFileSync(
+		new URL(
+			"../deploy/ack/production-publication-admin-read.ts",
+			import.meta.url,
+		),
+		"utf8",
+	);
+	const adapter = new URL(
+		"../deploy/ack/chart/files/template-publication.mjs",
+		import.meta.url,
+	);
+	const write = (name, content) => writeFileSync(join(mount, name), content);
+	const hash = (value) => createHash("sha256").update(value).digest("hex");
+	const approver = "original-admin";
+	const deploymentRef = "fixture-installation";
+	const imageDigest = "sha256:" + "a".repeat(64);
+	const registrations = ["claude", "codex", "opencode", "pi"].map(
+		(templateId) => ({
+			templateId,
+			imageDigest,
+			modelBinding: {
+				driver: "fixture",
+				imageDigest,
+				imageRepository: "fixture",
+				templateId,
+				protocol: "fixture",
+				...(templateId === "codex" && { transport: "paseo-sdk-pod" }),
+			},
+			configurationRevision: "22",
+		}),
+	);
+	const configuration = `import { createApiPublicationConfiguration } from ${JSON.stringify(adapter.href)};
+		export const automaticTemplatePublication = createApiPublicationConfiguration(${JSON.stringify(join(mount, "publications.json"))});
+		export const apiInput = { templates: ${JSON.stringify(registrations)}.map(template => ({
+			...template, validationContext: { installationId: ${JSON.stringify(deploymentRef)} },
+			loadValidation: async () => ({ schemaVersion: 2 }),
+		}))};`;
+	write("configuration.mjs", configuration);
+	write(
+		"model-catalog.mjs",
+		'export const standardTemplateReadinessV1 = () => ({ state: "ready", revision: "fixture" });',
+	);
+	write(
+		"deployment.mjs",
+		`console.info('{"service":"platform-api","code":"CONNECTION_MANUAL_INSTALLATION_ENABLED"}');
+		export const createPlatformApiAssemblyInput = async () => ({
+			files: { resolveActor: async userId => ({
+				userId, accountStatus: "active", roles: userId === "original-admin" ? ["system_admin"] : [],
+			}) },
+		});`,
+	);
+	const items = registrations.map(({ templateId, configurationRevision }) => ({
+		templateId,
+		deploymentRef,
+		imageDigest,
+		catalogRevision: configurationRevision,
+		publicationId: "old-" + templateId,
+		expectedPreviousPublicationId: "prior-" + templateId,
+	}));
+	const rows = items.map(({ imageDigest, ...item }) => {
+		const binding = {
+			schemaVersion: 1,
+			publicationId: item.publicationId,
+			deploymentRef: item.deploymentRef,
+			catalogRevision: item.catalogRevision,
+			templateId: item.templateId,
+			targetImageDigest: imageDigest,
+			validationRef: "template-" + "f".repeat(64),
+			servicePrincipalRef: "fixture",
+			authorizationRevision: "fixture-v1",
+			expiresAt: "2099-01-01T00:00:00.000Z",
+			expectedPreviousPublicationId: item.expectedPreviousPublicationId,
+			operatorIds: [approver, "other-admin"],
+		};
+		return {
+			binding,
+			approvedBy: approver,
+			requestDigest: hash(JSON.stringify({ binding, approvedBy: approver })),
+			status: "prepared",
+			catalogId: item.expectedPreviousPublicationId,
+			catalogRevision: "20",
+		};
+	});
+	mkdirSync(join(mount, "platform-store/node_modules/postgres"), {
+		recursive: true,
+	});
+	write("platform-store/package.json", "{}");
+	write(
+		"platform-store/node_modules/postgres/index.js",
+		`const assert = require("node:assert/strict");
+		const rows = require("../../../rows.json");
+		module.exports = () => ({
+			begin: (mode, read) => {
+				assert.equal(mode, "isolation level repeatable read read only");
+				return read(async (sql, ...params) => {
+					assert.match(sql[0].trim(), /^(set local|select) /);
+					return rows.filter(({ binding }) => binding.publicationId === params[0] && binding.templateId === params[1]);
+				});
+			},
+			end: async () => {},
+		});`,
+	);
+	const newId = "next-codex";
+	const read = (operatorIds, priorOperatorIds = [approver, "other-admin"]) => {
+		const oldBinding = { ...rows[1].binding, operatorIds: priorOperatorIds };
+		const originals = rows.with(1, {
+			...rows[1],
+			binding: oldBinding,
+			requestDigest: hash(
+				JSON.stringify({ binding: oldBinding, approvedBy: approver }),
+			),
+		});
+		write("rows.json", JSON.stringify(originals));
+		const binding = {
+			...oldBinding,
+			publicationId: newId,
+			operatorIds,
+			validationRef:
+				"template-" +
+				hash(
+					JSON.stringify({
+						registration: registrations[1],
+						validation: "fixture",
+					}),
+				),
+		};
+		const material = {
+			issuer: "fixture",
+			keyVersion: "fixture",
+			keyBase64: Buffer.alloc(32, 1).toString("base64"),
+		};
+		write(
+			"publications.json",
+			JSON.stringify({
+				schemaVersion: 1,
+				publications: [
+					...originals.map(({ binding }) => ({ binding, ...material })),
+					{ binding, ...material },
+				],
+			}),
+		);
+		return spawnSync(
+			process.execPath,
+			["--import", loader, "--input-type=module-typescript", "-e", script],
+			{
+				env: {
+					...process.env,
+					RECOVERY_POD_ROOT: mount,
+					PLATFORM_API_CONFIGURATION_MODULE:
+						"file:///app/deployment/configuration.mjs",
+					PLATFORM_DATABASE_URL: "postgres://fixture.invalid/catalog",
+				},
+				encoding: "utf8",
+				input: JSON.stringify({
+					items,
+					newId,
+					configurationSha256: hash(configuration),
+				}),
+			},
+		);
+	};
+	await t.test(
+		"the real adapter fallback emits one JSON receipt despite its startup info",
+		() => {
+			const approved = read([approver], [approver]);
+			assert.equal(approved.status, 0, approved.stderr);
+			assert.match(approved.stderr, /CONNECTION_MANUAL_INSTALLATION_ENABLED/u);
+			assert.match(
+				JSON.parse(approved.stdout).authoritySha256,
+				/^[0-9a-f]{64}$/u,
+			);
+		},
+	);
+	await t.test(
+		"the new authority cannot copy a wider operator list from the old binding",
+		() => {
+			const widened = read([approver, "other-admin"]);
+			assert.equal(widened.status, 1);
+			assert.equal(widened.stdout, "");
+			assert.match(widened.stderr, /ADMIN_PREPARE_API_READBACK_UNAVAILABLE/u);
+			const narrowed = read([approver]);
+			assert.equal(narrowed.status, 0, narrowed.stderr);
+		},
+	);
+});
 
 const ids = ["codex-v22", "claude-v22", "opencode-v22", "pi-v22"];
 const proposal = {

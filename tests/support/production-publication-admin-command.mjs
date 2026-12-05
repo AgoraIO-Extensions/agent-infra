@@ -17,6 +17,7 @@ const { declaration, artifact } = f.admin;
 const applied = join(f.root, "admin-applied");
 const marker = join(f.root, "admin-marker");
 const appended = join(f.root, "admin-authority");
+const rollbackResidue = join(f.root, "admin-rollback-residue");
 const trace = (line) =>
 	appendFileSync(join(f.root, "admin-calls"), line + "\n");
 const stdin = () => readFileSync(0, "utf8");
@@ -204,11 +205,18 @@ switch (tool) {
 					f.deployed.config.automaticTemplatePublication,
 				);
 				trace("helm upgrade");
+				if (drift === "rollback-left-config") {
+					writeFileSync(rollbackResidue, "");
+					process.exitCode = 1;
+					break;
+				}
 				writeFileSync(applied, JSON.stringify(values));
 				break;
 			}
 			case "history":
 				if (existsSync(applied)) send([{ revision: 113, status: "deployed" }]);
+				else if (existsSync(rollbackResidue))
+					send([{ revision: 114, status: "deployed" }]);
 				else def();
 				break;
 			case "get":
@@ -253,6 +261,11 @@ switch (tool) {
 					row.kind === "ConfigMap" && command.includes(row.metadata.name),
 			);
 			if (current) console.log("configmap/" + current.metadata.name);
+			else if (
+				existsSync(rollbackResidue) &&
+				command.includes("agent-infra-publication-admin-222222222222")
+			)
+				console.log("configmap/agent-infra-publication-admin-222222222222");
 		} else if (command.includes("auth can-i") && !command.includes("pods"))
 			console.log("yes");
 		else if (command.includes("get statefulset agent-infra-postgres"))

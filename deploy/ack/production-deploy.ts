@@ -91,6 +91,7 @@ export type Receipt = {
 		originals: AdministratorPublicationState[];
 		writes: Array<{ verb: string; kind: string; name: string }>;
 		rollbackWrites: Array<{ verb: string; kind: string; name: string }>;
+		rollbackReadback?: { deployedBaseline: boolean | null; candidateConfigMapPresent: boolean | null };
 		ownershipNoops: number;
 		newPublication?: AdministratorPublicationState;
 		verify?: "not-run" | "passed" | "failed";
@@ -429,6 +430,9 @@ export function summaryMarkdown(receipt: Receipt): string {
 		lines.push(`| Administrator Exact route | ${stage.routes} |`,
 			`| New publication | ${stage.newPublicationId} (${stage.newPublication?.status ?? "awaiting administrator"}) |`,
 			`| Verified API replicas | ${stage.apiReplicas} |`, `| Final remote verify | ${stage.verify ?? "pending"} |`);
+		if (stage.rollbackReadback) lines.push(
+			`| Rollback restored adopted baseline | ${stage.rollbackReadback.deployedBaseline ?? "unconfirmed"} |`,
+			`| Candidate ConfigMap still present | ${stage.rollbackReadback.candidateConfigMapPresent ?? "unconfirmed"} |`);
 	}
 	if (receipt.preflight) lines.push(`| Template preflight | ${receipt.preflight === "required" ? "required; final diff follows measurement" : receipt.preflight} |`);
 	if (receipt.log) lines.push(`| Command output | Secret ${receipt.logNamespace ?? secretNamespace}/${receipt.log} |`);
@@ -1685,9 +1689,28 @@ async function preparePublicationAdministrator(context: Context) {
 	try {
 		helm(["upgrade", lane.release, chart, "--reset-values", "--no-hooks", "--atomic", "--wait",
 			"--history-max", "0", "--timeout", "15m", "-f", "-"], JSON.stringify(candidateValues));
-	} finally {
-		context.receipt.revisionAfter = currentRevision(context);
+	} catch (failure) {
+		const rollbackReadback: NonNullable<typeof stage.rollbackReadback> = { deployedBaseline: null, candidateConfigMapPresent: null };
+		stage.rollbackReadback = rollbackReadback;
+		try {
+			rollbackReadback.candidateConfigMapPresent = Boolean(lookupAdminConfig(candidate.nextName));
+		} catch { /* Preserve the Helm error and the unknown result. */ }
+		try {
+			const latest = readHistory(context, 1)?.at(-1);
+			context.receipt.revisionAfter = latest?.revision;
+			if (latest) {
+				if (latest.status === "deployed" && isDeepStrictEqual(
+					releaseResources(helm(["get", "manifest", lane.release, "--revision", String(latest.revision)])), releaseResources(baseline))) {
+					const live = inventory(baseline);
+					rollbackReadback.deployedBaseline = false;
+					requireInstalledAdministratorResources(baseline, live, liveProof.resources, []);
+					rollbackReadback.deployedBaseline = true;
+				} else rollbackReadback.deployedBaseline = false;
+			}
+		} catch { /* Keep the original failure even when readback is unavailable. */ }
+		throw failure;
 	}
+	context.receipt.revisionAfter = currentRevision(context);
 	const finalCheck = () => {
 		administratorAssertion(deployedReleaseRevision(context) === revision + 1 &&
 			isDeepStrictEqual(releaseResources(helm(["get", "manifest", lane.release, "--revision", String(revision + 1)])), releaseResources(candidateManifest)) &&

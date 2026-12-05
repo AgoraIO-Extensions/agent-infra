@@ -64,7 +64,7 @@ export function administratorAdmissionReference(input: ReadinessInput, evaluate:
 	return "template-" + sha256(JSON.stringify({ registration, validation: state.revision }));
 }
 
-async function main() {
+async function main(writeReceipt: typeof process.stdout.write) {
 	let db: ReaderDb | undefined;
 	try {
 		const { items, newId, configurationSha256 } = JSON.parse(readFileSync(0, "utf8")) as {
@@ -151,8 +151,9 @@ async function main() {
 			if (addedAuthority) {
 				confirmed(addedAuthority.publicationId === newId && addedAuthority.templateId === "codex" &&
 					addedAuthority.validationRef === references[1]?.actual && Date.parse(addedAuthority.expiresAt) > Date.now() &&
-					addedAuthority.expectedPreviousPublicationId === catalogId && addedAuthority.operatorIds.includes(originalApprover) &&
-					(["deploymentRef", "catalogRevision", "targetImageDigest", "servicePrincipalRef", "operatorIds"] as const)
+					addedAuthority.expectedPreviousPublicationId === catalogId &&
+					isDeepStrictEqual(addedAuthority.operatorIds, [originalApprover]) &&
+					(["deploymentRef", "catalogRevision", "targetImageDigest", "servicePrincipalRef"] as const)
 						.every(key => isDeepStrictEqual(addedAuthority[key], previous[key])));
 				// The deployed file-exchange adapter and prepare's administrator fallback share resolveCurrentIdentity.
 				const deploymentEntry = pathToFileURL("/app/dist/deployment.mjs").href;
@@ -177,7 +178,7 @@ async function main() {
 			};
 		});
 		confirmed(readFileSync(authority, "utf8") === authorityBytes);
-		await new Promise<void>(resolve => process.stdout.write(JSON.stringify(report), () => resolve()));
+		await new Promise<void>(resolve => writeReceipt(JSON.stringify(report), () => resolve()));
 	} catch {
 		process.stderr.write("ADMIN_PREPARE_API_READBACK_UNAVAILABLE\n");
 		process.exitCode = 1;
@@ -187,6 +188,9 @@ async function main() {
 }
 
 if (!process.argv[1]) {
-	await main();
+	// The deployed assembly logs during import. Reserve stdout for the machine-readable receipt.
+	const writeReceipt = process.stdout.write.bind(process.stdout);
+	process.stdout.write = process.stderr.write.bind(process.stderr);
+	await main(writeReceipt);
 	process.exit(process.exitCode ?? 0);
 }

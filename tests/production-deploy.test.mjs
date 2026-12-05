@@ -1293,6 +1293,39 @@ test("the real deploy CLI prepares the administrator entry and waits for the sam
 	assert.ok(h.calls().every((call) => call === "deploy.sh prod verify"));
 });
 
+test("the administrator Apply reports rollback residue without announcing prepare", (t) => {
+	const h = harness({ liveVersion: "v1.2.3", publicationAdministrator: true });
+	t.after(h.cleanup);
+	const command = {
+		DEPLOY_COMMAND: "deploy",
+		DEPLOY_PUBLICATION_PREPARE: "true",
+	};
+	assert.equal(h.run("plan", command), 0, h.stderr());
+	const plan = h.receipt();
+	assert.equal(
+		h.run("apply", {
+			...command,
+			...h.uploadAdministratorPlan(),
+			PLANNED_HELM_COMMIT: plan.helmCommit,
+			PLANNED_PUBLICATION_PREPARE: plan.administratorPreparation.planSha256,
+			PLANNED_REASONS: plan.approval.reasons.join(","),
+			APPROVAL_RESULT: "success",
+			ADMIN_STAGE_DRIFT: "rollback-left-config",
+		}),
+		1,
+		h.stderr(),
+	);
+	const receipt = h.receipt();
+	assert.equal(receipt.revisionAfter, 114);
+	assert.equal(receipt.administratorPreparation.routes, "planned");
+	assert.deepEqual(receipt.administratorPreparation.rollbackReadback, {
+		deployedBaseline: true,
+		candidateConfigMapPresent: true,
+	});
+	assert.match(receipt.error, /helm upgrade exited 1/u);
+	assert.ok(!h.adminCalls().includes("administrator prepared after route"));
+});
+
 test("protected deploy recovery uses the real CLI and only activates original prepared IDs", (t) => {
 	const h = harness({ publicationRecovery: true, liveVersion: "v1.2.3" });
 	t.after(h.cleanup);
