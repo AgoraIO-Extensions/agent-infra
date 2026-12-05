@@ -52,6 +52,7 @@ type Origin = {
 
 export type PreflightSuccessWitness = {
 	podSha256: string;
+	capacityLayoutSha256: string;
 	runtimeModuleSha256: string;
 	configurationRevision: string;
 	modelId: string;
@@ -193,9 +194,9 @@ function validateOrigin(origin: Origin) {
 
 function validateSuccessWitness(value: PreflightSuccessWitness) {
 	const boundedText = /^[^\u0000-\u001f\u007f]{1,256}$/u;
-	validFields(value, { podSha256: sha256, runtimeModuleSha256: sha256, configurationRevision: boundedText,
+	validFields(value, { podSha256: sha256, capacityLayoutSha256: sha256, runtimeModuleSha256: sha256, configurationRevision: boundedText,
 		modelId: boundedText, modelOptionId: boundedText, reasoningLevel: boundedText, runtimeConfigVersion: boundedText });
-	assert(Object.keys(value).length === 10 && Number.isSafeInteger(value.submittedAt) && value.submittedAt > 0,
+	assert(Object.keys(value).length === 11 && Number.isSafeInteger(value.submittedAt) && value.submittedAt > 0,
 		"PREFLIGHT_ATTEMPT_SUBMISSION_INVALID");
 	for (const bytes of [value.capacity, value.ownership]) {
 		checkedEvidence(bytes);

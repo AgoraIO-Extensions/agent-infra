@@ -52,3 +52,17 @@ export async function requireProtectedRuntimeV4(origin: string, serviceToken: st
 		assert(result?.schemaVersion === 1 && result.code === "RUNTIME_REQUEST_INVALID", "PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED");
 	}
 }
+
+/** A validly shaped request with a valid service identity must still be rejected for its foreign signing key. */
+export async function requireForeignRuntimeGrantDenied(origin: string, serviceToken: string, body: unknown) {
+	const response = await fetch(new URL("/internal/runtime/v4/turns", origin), {
+		method: "POST", redirect: "error", signal: AbortSignal.timeout(5_000),
+		headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` }, body: JSON.stringify(body),
+	});
+	const failure = "PREFLIGHT_RUNTIME_FOREIGN_GRANT_NOT_DENIED";
+	assert(response.status === 403 && response.headers.get("content-type")?.includes("application/json"), failure);
+	const text = await response.text();
+	assert(Buffer.byteLength(text) <= 4096, failure);
+	const receipt = JSON.parse(text);
+	assert(receipt?.schemaVersion === 1 && receipt.code === "RUNTIME_GRANT_INVALID", failure);
+}

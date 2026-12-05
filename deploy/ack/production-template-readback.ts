@@ -9,6 +9,7 @@ import type { createPreflightAttemptStore, MeasurementTuple, PreflightAttempt, S
 import { measurementTupleKey } from "./preflight-attempts.ts";
 import { preflightRuntimePodHash, protectedRuntimeAuthorization, templatePreflightExpectedReply } from "./production-template-measurement.ts";
 import { assertTemplateCapacityComputeInstance } from "./template-capacity-policy.ts";
+import { checkCapacityLayout, requireProtectedCapacity, type TemplateCapacity } from "./template-preflight-capacity.ts";
 
 export type OriginalObservation = {
 	hostSessionRef: string;
@@ -84,7 +85,7 @@ function checkPod(kubectl: Run, tuple: MeasurementTuple, actual: SubmissionIdent
 	}) === actual.recovery!.authorizationSha256, unknown);
 	const runtimeConfigVersion = JSON.parse(configuration).configVersion;
 	assert(typeof runtimeConfigVersion === "string" && runtimeConfigVersion.length > 0, unknown);
-	return { directory, runtimeConfigVersion };
+	return { directory, runtimeConfigVersion, pod };
 }
 
 export function observeOriginalMeasurement(
@@ -111,7 +112,8 @@ export function observeOriginalMeasurement(
 			reasoningLevel: recovery.success.reasoningLevel, expectedReply: templatePreflightExpectedReply,
 		} }),
 	})], readFileSync(readHostOperation, "utf8")));
-	assert(checkPod(kubectl, tuple, actual).directory === directory && identifier.test(observed?.hostSessionRef) &&
+	const current = checkPod(kubectl, tuple, actual);
+	assert(current.directory === directory && identifier.test(observed?.hostSessionRef) &&
 		(!submission.accepted || observed.hostSessionRef === submission.accepted.hostSessionRef) &&
 		["running", "completed", "failed", "cancelled"].includes(observed.status) &&
 		Object.keys(observed).length === 2 + Number(observed.success !== undefined), unknown);
@@ -126,6 +128,7 @@ export function observeOriginalMeasurement(
 			Array.isArray(value.nativeTelemetryModelIds) && value.nativeTelemetryModelIds.length > 0 &&
 			value.nativeTelemetryModelIds.length <= value.modelOperationRefs.length &&
 			value.nativeTelemetryModelIds.every((model: unknown) => typeof model === "string" && model.length > 0 && model.length <= 128), unknown);
+		checkCapacityLayout(kubectl, current.pod, recovery.success.capacityLayoutSha256);
 	}
 	return observed;
 }
@@ -140,7 +143,8 @@ export async function recoverOriginalSuccess(appDirectory: string, tuple: Measur
 	const witness = submission?.actual.recovery?.success;
 	const success = observed.success;
 	assert(submission && witness && success && observed.status === "completed" && tuple.transport === "paseo-sdk-pod", unknown);
-	const capacity = JSON.parse(Buffer.from(witness.capacity, "base64").toString("utf8"));
+	const capacity: TemplateCapacity = JSON.parse(Buffer.from(witness.capacity, "base64").toString("utf8"));
+	requireProtectedCapacity(capacity);
 	assert(capacity.scope === "ack-runtime-capacity" && capacity.schemaVersion === 1 && capacity.sourceCommit === tuple.appSource &&
 		capacity.imageDigest === tuple.imageDigest && capacity.transport === tuple.transport &&
 		capacity.resourceConfigurationHash === tuple.resourceHash && !!capacity.computeInstanceId &&

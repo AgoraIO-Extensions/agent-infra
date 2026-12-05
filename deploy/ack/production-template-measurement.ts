@@ -30,15 +30,16 @@ type Protection = {
 const hashInput = (value: unknown) => createHash("sha256").update(JSON.stringify(canonicalJsonValueV1(value))).digest("hex");
 
 export function preflightRuntimePodHash(pod: {
-	metadata: { labels?: Record<string, string>; uid: string };
-	spec: { nodeName?: string; containers: unknown; volumes: unknown };
-	status: { containerStatuses: { name: string; containerID: string; imageID: string; restartCount: number }[] };
+	metadata: { labels?: Record<string, string>; annotations?: Record<string, string>; uid: string };
+	spec: object;
+	status: { phase?: string; containerStatuses: { name: string; containerID: string; imageID: string; restartCount: number; ready?: boolean; state?: unknown }[];
+		initContainerStatuses?: unknown[] };
 }) {
 	return hashInput({
-		uid: pod.metadata.uid, labels: pod.metadata.labels, node: pod.spec.nodeName,
-		containers: pod.spec.containers, volumes: pod.spec.volumes,
-		actual: pod.status.containerStatuses.map(({ name, containerID, imageID, restartCount }) =>
-			({ name, containerID, imageID, restartCount })),
+		uid: pod.metadata.uid, labels: pod.metadata.labels, annotations: pod.metadata.annotations, spec: pod.spec,
+		phase: pod.status.phase, init: pod.status.initContainerStatuses,
+		actual: pod.status.containerStatuses.map(({ name, containerID, imageID, restartCount, ready, state }) =>
+			({ name, containerID, imageID, restartCount, ready, state })),
 	});
 }
 

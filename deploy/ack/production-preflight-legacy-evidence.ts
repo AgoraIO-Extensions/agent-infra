@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import type { ResultSnapshot } from "./preflight-results.ts";
+import { measurementTupleKey } from "./preflight-attempts.ts";
+import type { previewArtifactReader } from "../release/preview-artifact.ts";
 
 export type LegacyLogReader = (namespace: string, name: string) => string;
 export type ArchivedLegacyObservation = {
@@ -20,6 +22,50 @@ const error = "PREFLIGHT_CUTOVER_ORIGINAL_EVIDENCE_UNCONFIRMED";
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const identifier = /^[a-zA-Z0-9][-a-zA-Z0-9._:]{0,127}$/u;
 const digest = /^sha256:[a-f0-9]{64}$/u;
+
+type NativeOriginalFile = { id: number; digest: string };
+export type LegacyOperationBinding = { templateId: string; job: NativeOriginalFile; receipt: NativeOriginalFile };
+
+/** Accept retained original runner files if that original native attempt actually archived them. */
+export async function readLegacyOperationBindings(reader: ReturnType<typeof previewArtifactReader>, input: {
+	run: number; attempt: number; executorSha: string; source: string; original: ArchivedLegacyObservation[];
+	bindings: LegacyOperationBinding[];
+}) {
+	const { run, attempt, executorSha, source, original, bindings } = input;
+	assert(Array.isArray(bindings) && bindings.length > 0 && bindings.length <= original.length &&
+		new Set(bindings.map(item => item.templateId)).size === bindings.length, error);
+	const { validateTemplatePreflightJob, measurementTupleForPreflightJob } = await import("./template-model-preflight.mjs");
+	return bindings.map(binding => {
+		const archived = original.find(item => item.templateId === binding.templateId);
+		assert(archived && identifier.test(binding.templateId), error);
+		const file = (kind: "job" | "receipt", member: string) => {
+			const expected = binding[kind];
+			assert(Number.isSafeInteger(expected?.id) && expected.id > 0 && digest.test(expected.digest), error);
+			const native = reader.readVerified(run, `deploy-preflight-${kind}-${attempt}-${binding.templateId}`, member);
+			assert(native?.id === expected.id && native.digest === expected.digest && native.run?.id === run &&
+				native.run.head_sha === executorSha && native.run.head_branch === "main" &&
+				Number.isSafeInteger(native.run.repository_id) && native.run.repository_id === native.run.head_repository_id, error);
+			return JSON.parse(native.text);
+		};
+		const job = validateTemplatePreflightJob(file("job", "job.json"));
+		const receipt = file("receipt", "template-model-preflight.receipt.json");
+		const target = job.validationContext;
+		assert(target?.sourceCommit === source && target.namespace === "agent-infra" && job.sourceCommit === source &&
+			target.clusterUid === archived.clusterUid && target.namespaceUid === archived.namespaceUid &&
+			target.installationId === archived.installationId && job.templateId === archived.templateId && job.imageDigest === archived.imageDigest &&
+			receipt.schemaVersion === 1 && receipt.scope === "isolated-template-real-model" && receipt.sourceCommit === source &&
+			receipt.templateId === job.templateId && receipt.imageDigest === job.imageDigest && receipt.transport === job.transport &&
+			receipt.configurationRevision === job.configurationRevision && receipt.runtimeConfigVersion === job.runtimeConfigVersion &&
+			receipt.modelId === job.modelId && receipt.executionId === archived.executionId && /^[a-f0-9]{64}$/u.test(receipt.hostSessionRefSha256) &&
+			receipt.terminalStatus === "completed" && receipt.replyMatched === true && Number.isSafeInteger(receipt.modelOperationCount) &&
+			receipt.modelOperationCount > 0 && Number.isSafeInteger(receipt.validatedAt) && receipt.validatedAt <= archived.adoptedAt, error);
+		// Historical production measurements in this lane used the ECI Agent default. Session compute comes from the original job.
+		assert(job.placement?.nodeSelector?.type === "virtual-kubelet" && !job.sessionRuntimePlacement && archived.sessionCompute === "eci", error);
+		const tuple = measurementTupleForPreflightJob(job, target, "eci");
+		assert(tuple.resourceHash === archived.resourceHash, error);
+		return { key: measurementTupleKey(tuple), ...archived };
+	});
+}
 
 export function verifyArchivedLegacyMeasurements(input: {
 	apply: { log?: string; logNamespace?: string; sourceSha?: string; preflight?: string };

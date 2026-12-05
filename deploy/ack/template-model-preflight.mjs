@@ -23,6 +23,7 @@ import {addPiCompanion} from "../../apps/platform-worker/src/pi-pod.ts";
 import { containerBoundaryAttestationV1, sessionScopeAttestationV1 } from "../../apps/platform-worker/src/container-boundary-attestation.ts";
 import { effectiveTemplatePreflightRuntimeInputs, prepareProtectedMeasurement, projectProductionMeasurement, protectedRuntimeAuthorization } from "./production-template-measurement.ts";
 import { createProductionPreflightSigningKey, prepareProtectedSuccessWitness, protectedTemplateLifecycle, runProtectedDeployedTemplate, runProtectedTemplateRuntime } from "./template-preflight-production.ts";
+import { checkCapacityLayout, projectTemplateCapacity } from "./template-preflight-capacity.ts";
 
 const runner = join(import.meta.dirname, "template-model-preflight-runner.mts");
 export { productionPreflightProtocolVersion } from "./production-template-measurement.ts";
@@ -1006,7 +1007,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	const { pod, binding, pvc, serviceAccount, networkPolicy, attestation } = rendered;
 	let portForward;
 	const identityFile = join(job.outputDirectory, "owned-resource-identities.json");
-	const lifecycle = protectedMeasurement && protectedTemplateLifecycle(protectedMeasurement, { ...job, name, identityFile });
+	const lifecycle = protectedMeasurement && protectedTemplateLifecycle(protectedMeasurement, { ...job, name, identityFile, publicKey });
 	const persistIdentities = async () => {
 		const pending = `${identityFile}.${owner}.pending`;
 		await writeFile(pending, JSON.stringify({ schemaVersion: 1, kind: "ack-template-owned-resources", templateId: job.templateId, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest, namespace: job.namespace, owner, resources: [...identities.values()] }) + "\n", { mode: 0o600, flag: "wx" });
@@ -1136,29 +1137,17 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			}
 		};
 		await writeFile(generatedJob, JSON.stringify(runnerJob, null, 2), { mode: 0o600 });
-		const capacityBase = (observed, layout) => ({
-			schemaVersion: 1, scope: "ack-runtime-capacity", sourceCommit: job.sourceCommit,
-			...(job.sessionRuntimePlacement ? {sessionRuntimePlacement: job.sessionRuntimePlacement} : {}),
-			...(computeInstance ? {computeInstanceId: computeInstance} : {}),
-			...(job.transport ? {transport:job.transport} : {}),
-			imageDigest: job.imageDigest, observedResources: job.transport === "paseo-sdk-pod" ? controlResources(job) : observed.spec.containers[0].resources,
-			...(job.transport === "paseo-sdk-pod" ? {observedContainerResources: observed.spec.containers.map(({name,resources})=>({name,resources}))} : {}),
-			...(job.resourceProfileRef === undefined ? {} : {
-				resourceConfigurationHash: workloadResourceConfigurationHashV1({ ...job, resources: controlResources(job) }),
-				...(job.codexSessionExecutor === undefined ? {} : { codexSessionExecutor: job.codexSessionExecutor }),
-				storageSize: job.storageSize,
-				resourceCosts: sessionSandboxResourceCostsV1({ resources: job.transport === "paseo-sdk-pod" ? controlResources(job) : observed.spec.containers[0].resources, storageSize: job.storageSize, ...(binding ? { codexSessionExecutor: { ...job.codexSessionExecutor, resources: layout.observedExecutorResources } } : {}) }),
-				...layout,
-			}),
-		});
+		const readCapacityResource = (args) => run([...kubeArgs, ...args]);
 		const success = protectedMeasurement && job.transport === "paseo-sdk-pod" ? await prepareProtectedSuccessWitness({
 			job: runnerJob, runtimeModuleSha256: actualModuleHash, pod: measurementPod,
-			capacity: capacityBase(measurementPod, startingLayout), identityFile,
+			capacity: projectTemplateCapacity(job, controlResources(job), measurementPod, startingLayout, computeInstance),
+			read: readCapacityResource, identityFile,
 		}) : undefined;
 		const runRunner = async () => {
 			portForward = undefined;
 			if (protectedMeasurement) {
 				const podUid = measurementPod.metadata.uid;
+				const readReceiver = () => JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 				await runProtectedTemplateRuntime({
 					generatedJob, privateKey, measurement: protectedMeasurement, podUid, podName: name,
 					conversationId: binding?.conversationId ?? (job.transport === "paseo-sdk-pod" ? name : undefined),
@@ -1168,8 +1157,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 					}),
 					job: runnerJob, serviceToken, relayCredential: modelCredential, success,
 					async startForward() { portForward = await startPortForward(); },
-					checkSend: () => lifecycle.checkSend(podUid,
-						() => JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"])), portForward),
+					checkReceiver: () => lifecycle.checkReceiver(podUid, readReceiver, portForward),
+					checkSend: () => lifecycle.checkSend(podUid, readReceiver, portForward),
 				});
 				return 0;
 			}
@@ -1219,8 +1208,9 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const observedNode = readNode(observed);
 		if (measurementNode) assert.equal(observedNode?.metadata.uid, measurementNode.metadata.uid, "EXECUTOR_LAYOUT_NODE_DRIFT");
 		const layout = readLayout(observed, observedNode);
+		if (success) checkCapacityLayout(readCapacityResource, observed, success.capacityLayoutSha256);
 		await writeFile(join(job.outputDirectory, "runtime-capacity.receipt.json"), JSON.stringify({
-			...capacityBase(observed, layout),
+			...projectTemplateCapacity(job, controlResources(job), observed, layout, computeInstance),
 			maximumConcurrentExecutions: 1, terminalStatus: "completed", replyMatched: true,
 			modelOperationCount: measured.modelOperationCount,
 			submittedAt: measured.submittedAt, completedAt: measured.validatedAt,
@@ -1268,7 +1258,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	return sessionCompute;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) try {
+async function runCli() {
 	const path = process.argv[2];
 	if (path === "--production-job") {
 		assert(process.argv.length === 4, "JOB_REQUIRED");
@@ -1304,7 +1294,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		}
 		process.stdout.write(JSON.stringify(result) + "\n");
 	}
-} catch (error) {
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) runCli().catch(error => {
 	process.stderr.write(`${error instanceof Error && /^[A-Z0-9_]+$/u.test(error.message) ? error.message : "ACK_TEMPLATE_PREFLIGHT_FAILED"}\n`);
 	process.exitCode = 1;
-}
+});

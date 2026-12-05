@@ -4,14 +4,17 @@ import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import {
@@ -20,6 +23,7 @@ import {
 } from "../deploy/ack/preflight-attempts.ts";
 import { unpack } from "../deploy/ack/preflight-results.ts";
 import { recordProtectedLegacyCutover } from "../deploy/ack/production-preflight-cutover.ts";
+import { readLegacyOperationBindings } from "../deploy/ack/production-preflight-legacy-evidence.ts";
 import {
 	preflightRuntimePodHash,
 	projectProductionMeasurement,
@@ -27,7 +31,13 @@ import {
 } from "../deploy/ack/production-template-measurement.ts";
 import { observeOriginalMeasurement } from "../deploy/ack/production-template-readback.ts";
 import {
+	measurementTupleForPreflightJob,
+	validateTemplatePreflightJob,
+} from "../deploy/ack/template-model-preflight.mjs";
+import { readCapacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
+import {
 	createProtectedPreflightSubmit,
+	requireForeignRuntimeGrantDenied,
 	requireProtectedRuntimeV4,
 } from "../deploy/ack/template-preflight-submit.ts";
 
@@ -642,6 +652,7 @@ test("cutover requires native history and waits for the original sender Pod to r
 	let oldPreflight = "reuse";
 	let omitted = false;
 	let archived = false;
+	let retained = false;
 	const historyWindow = {
 		sourcePublishedAt: "2026-12-01T00:00:00Z",
 		currentRun: 200,
@@ -672,7 +683,12 @@ test("cutover requires native history and waits for the original sender Pod to r
 						helmCommit: "9".repeat(40),
 						log: "deploy-log-120-1-apply",
 						logNamespace: "agent-infra-deploy-logs",
-						steps: [{ name: "template preflight", exitCode: 0 }],
+						steps: [
+							{ name: "template preflight", exitCode: 0 },
+							...(retained
+								? [{ name: "retained capacity preflight", exitCode: 0 }]
+								: []),
+						],
 					}),
 				}),
 			};
@@ -746,6 +762,12 @@ test("cutover requires native history and waits for the original sender Pod to r
 					: []),
 			],
 		});
+	const readReceiver = (kind, name) =>
+		JSON.stringify(
+			JSON.parse(listResources()).items.find(
+				(item) => item.kind === kind && item.metadata.name === name,
+			),
+		);
 	const reconcile = async () => {
 		const execute = (check) =>
 			recordProtectedLegacyCutover(
@@ -757,7 +779,7 @@ test("cutover requires native history and waits for the original sender Pod to r
 				listResources,
 				() => deniedOldEntry,
 				historyWindow,
-				check,
+				{ ...check, readReceiver },
 			);
 		const originalPlanProof = await execute({ phase: "plan" });
 		assert.equal((await store.read(tuple)).status, "legacy-unverified");
@@ -789,7 +811,7 @@ test("cutover requires native history and waits for the original sender Pod to r
 				listResources,
 				() => deniedOldEntry,
 				historyWindow,
-				check,
+				{ ...check, readReceiver },
 			);
 		const originalPlanProof = await execute({ phase: "plan" });
 		return execute({ phase: "apply", originalPlanProof });
@@ -872,18 +894,19 @@ test("cutover requires native history and waits for the original sender Pod to r
 		log: { uid: "protected-original-log", outputSha256: digest(output) },
 	};
 	let log = gzipSync(Buffer.from("mismatched original bytes"));
-	const withArchive = (check) =>
+	const withArchive = (check, store = storeWithArchive) =>
 		recordProtectedLegacyCutover(
 			proof,
 			executorSha,
 			[tuple],
 			native,
-			storeWithArchive,
+			store,
 			listResources,
 			() => deniedOldEntry,
 			historyWindow,
 			{
 				...check,
+				readReceiver,
 				readLegacyLog: (namespace, name) =>
 					JSON.stringify({
 						metadata: { namespace, name, uid: "protected-original-log" },
@@ -904,11 +927,265 @@ test("cutover requires native history and waits for the original sender Pod to r
 		(await legacy.read({ ...tuple, sessionCompute: "eci" })).status,
 		"legacy-unknown",
 	);
+	retained = true;
+	const withRetained = createPreflightAttemptStore(secret().request);
+	const retainedStore = {
+		...withRetained,
+		archivedMeasurements: storeWithArchive.archivedMeasurements,
+	};
+	const retainedProof = await withArchive({ phase: "plan" }, retainedStore);
+	await withArchive(
+		{ phase: "apply", originalPlanProof: retainedProof },
+		retainedStore,
+	);
+	assert.equal((await withRetained.read(tuple)).status, "legacy-unknown");
 });
 
 const kubeconfig = process.env.AGENT_INFRA_PREFLIGHT_CAS_KUBECONFIG;
 const context = "kind-agent-infra-5192";
 const recoveryImage = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_IMAGE;
+const fixedRecoveryApp = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_APP;
+test("the protected production CLI first measures and stores a strict result through the Runtime receiver", {
+	skip:
+		!fixedRecoveryApp &&
+		"requires the independently checked-out and built App source",
+	timeout: 90_000,
+}, async (t) => {
+	const directory = realpathSync(
+		mkdtempSync(join(tmpdir(), "production-preflight-cli-")),
+	);
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const toolDirectory = fileURLToPath(new URL("..", import.meta.url));
+	const git = (source, ...args) =>
+		execFileSync("git", ["--no-replace-objects", "-C", source, ...args], {
+			encoding: "utf8",
+		}).trim();
+	const sourceCommit = git(fixedRecoveryApp, "rev-parse", "HEAD");
+	const tool = {
+		sourceSha: git(toolDirectory, "rev-parse", "HEAD"),
+		treeSha: git(toolDirectory, "write-tree"),
+		protocolVersion: 1,
+	};
+	const appDirectory = join(directory, "source");
+	symlinkSync(fixedRecoveryApp, appDirectory);
+	const bin = join(directory, "bin");
+	mkdirSync(bin);
+	const kubeFixture = fileURLToPath(
+		new URL("./support/production-preflight-kubectl.mjs", import.meta.url),
+	);
+	writeFileSync(
+		join(bin, "kubectl"),
+		`#!/bin/sh\nexec "${process.execPath}" "${kubeFixture}" "$@"\n`,
+		{ mode: 0o700 },
+	);
+	const target = {
+		sourceCommit,
+		namespace: "agent-infra",
+		clusterUid: "cluster-1",
+		namespaceUid: "namespace-1",
+		installationId: "installation-1",
+	};
+	const kubeconfig = join(directory, "no-cluster-kubeconfig");
+	const outputDirectory = join(directory, "output");
+	const relayKeyFile = join(directory, "relay-input");
+	const runtimeServiceTokenFile = join(directory, "service-input");
+	writeFileSync(relayKeyFile, `isolated-model-fixture-${randomUUID()}`, {
+		mode: 0o600,
+	});
+	writeFileSync(
+		runtimeServiceTokenFile,
+		`isolated-service-fixture-${randomUUID()}`,
+		{ mode: 0o600 },
+	);
+	const job = validateTemplatePreflightJob({
+		schemaVersion: 1,
+		scope: "isolated-template-real-model",
+		kubeconfig,
+		namespace: target.namespace,
+		sourceCommit,
+		templateId: "codex",
+		driver: "codex",
+		protocol: "openai-responses-v1",
+		operatorApprovalRef: "synthetic",
+		worktree: appDirectory,
+		outputDirectory,
+		imageReference: `registry.example.test/runtime@${tuple.imageDigest}`,
+		imageDigest: tuple.imageDigest,
+		modelId: "fixture-model",
+		modelOptionId: "fixture:model",
+		reasoningLevel: "high",
+		configurationRevision: "preflight-fixture-revision",
+		runtimeConfigVersion: "fixture-runtime-v1",
+		approvedRelayOrigin: "https://relay.example.test",
+		grantPrivateKeyFile: join(directory, "unavailable-grant"),
+		runtimeServiceTokenFile,
+		relayKeyFile,
+		transport: "paseo-sdk-pod",
+		resourceProfileRef: "codex-fixture",
+		storageSize: "1Gi",
+		storageClassName: "disk",
+		expectedResourceLimits: { cpu: "1", memory: "2Gi" },
+		modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
+		placement: {
+			nodeSelector: { type: "virtual-kubelet", "kubernetes.io/arch": "amd64" },
+		},
+		validationContext: target,
+	});
+	const measured = measurementTupleForPreflightJob(job, target);
+	const protection = join(directory, "preflight-protection.json");
+	writeFileSync(
+		protection,
+		JSON.stringify({
+			schemaVersion: 2,
+			tool,
+			sourceCommit,
+			run: origin.run,
+			attempt: origin.attempt,
+			planSha256: origin.planSha256,
+			approvalRef: null,
+			authorizationRevision: origin.authorizationRevision,
+			measurementKeys: [measurementTupleKey(measured)],
+		}),
+		{ mode: 0o400 },
+	);
+	const jobFile = join(directory, "job.json");
+	writeFileSync(jobFile, JSON.stringify({ job }), { mode: 0o600 });
+	const state = join(directory, "kube.json");
+	writeFileSync(
+		state,
+		JSON.stringify({
+			store: {
+				metadata: {
+					name: "production-preflight-results",
+					uid: "preflight-fixture-secret",
+					resourceVersion: "1",
+				},
+				data: {},
+			},
+			resources: {},
+		}),
+		{ mode: 0o600 },
+	);
+	const env = {
+		...process.env,
+		PATH: `${bin}:${process.env.PATH}`,
+		KUBECONFIG: kubeconfig,
+		GITHUB_WORKSPACE: toolDirectory,
+		GITHUB_SHA: tool.sourceSha,
+		GITHUB_RUN_ID: origin.run,
+		GITHUB_RUN_ATTEMPT: origin.attempt,
+		AGENT_INFRA_PRODUCTION_PHASE: "apply",
+		AGENT_INFRA_PRODUCTION_IDENTITY: "direct-oidc",
+		AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: tool.treeSha,
+		AGENT_INFRA_SOURCE_WORKTREE: appDirectory,
+		AGENT_INFRA_RELAY_KEY_FILE: relayKeyFile,
+		AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: protection,
+		PROTECTED_PREFLIGHT_FIXTURE: JSON.stringify({ directory, target, job }),
+	};
+	const kube = (args, input) =>
+		execFileSync(
+			process.execPath,
+			[
+				kubeFixture,
+				"--kubeconfig",
+				kubeconfig,
+				"-n",
+				"agent-infra-deployer",
+				...args,
+			],
+			{ env, input, encoding: "utf8" },
+		);
+	const store = createPreflightAttemptStore(kube);
+	await store.recordLegacyResolution(measured, {
+		...cutover,
+		outcome: "no-prior-attempt",
+	});
+	const script = fileURLToPath(
+		new URL("../deploy/ack/template-model-preflight.mjs", import.meta.url),
+	);
+	const completion = await promisify(execFile)(
+		process.execPath,
+		[script, "--production-job", jobFile],
+		{ env, timeout: 65_000 },
+	);
+	assert.equal(
+		JSON.parse(completion.stdout.trim().split("\n").at(-1)).status,
+		"passed",
+	);
+	const observed = JSON.parse(
+		readFileSync(join(directory, "requests.json"), "utf8"),
+	);
+	assert.deepEqual(observed, { accepted: 1, rejected: 1 });
+	const { attempt } = await store.read(measured);
+	const artifact = (key) =>
+		JSON.parse(Buffer.from(attempt.submission.evidence[key], "base64"));
+	assert.equal(
+		artifact("validation").executionId,
+		attempt.submission.actual.operationId,
+	);
+	assert.equal(artifact("capacity").terminalStatus, "completed");
+	assert.equal(artifact("capacity").computeInstanceId, "eci-fixture");
+	assert.ok(attempt.submission.cleanup);
+
+	const jobDigest = `sha256:${"7".repeat(64)}`;
+	const receiptDigest = `sha256:${"8".repeat(64)}`;
+	const archived = {
+		templateId: measured.templateId,
+		imageDigest: measured.imageDigest,
+		sessionCompute: measured.sessionCompute,
+		resourceHash: measured.resourceHash,
+		clusterUid: target.clusterUid,
+		namespaceUid: target.namespaceUid,
+		installationId: target.installationId,
+		executionId: attempt.submission.actual.operationId,
+		capacitySha256: "1".repeat(64),
+		adoptedAt: Date.now(),
+	};
+	const archivedBinding = {
+		templateId: job.templateId,
+		job: { id: 41, digest: jobDigest },
+		receipt: { id: 42, digest: receiptDigest },
+	};
+	const legacySource = {
+		run: 123,
+		attempt: 1,
+		executorSha: tool.sourceSha,
+		source: sourceCommit,
+		original: [archived],
+		bindings: [archivedBinding],
+	};
+	const native = {
+		readVerified(run, name, member) {
+			assert.equal(run, legacySource.run);
+			assert.match(name, /^deploy-preflight-(?:job|receipt)-1-codex$/u);
+			const jobMember = member === "job.json";
+			return {
+				id: jobMember ? 41 : 42,
+				digest: jobMember ? jobDigest : receiptDigest,
+				text: JSON.stringify(jobMember ? job : artifact("model")),
+				run: {
+					id: run,
+					head_sha: tool.sourceSha,
+					head_branch: "main",
+					repository_id: 1,
+					head_repository_id: 1,
+				},
+			};
+		},
+	};
+	assert.deepEqual(await readLegacyOperationBindings(native, legacySource), [
+		{ key: measurementTupleKey(measured), ...archived },
+	]);
+	await assert.rejects(
+		readLegacyOperationBindings(native, {
+			...legacySource,
+			original: [{ ...archived, executionId: "foreign-operation" }],
+		}),
+		/PREFLIGHT_CUTOVER_ORIGINAL_EVIDENCE_UNCONFIRMED/u,
+	);
+});
+
 test("a lost response after success is reconciled across protected Plan and Apply processes", {
 	skip:
 		!(kubeconfig && recoveryImage) &&
@@ -953,6 +1230,32 @@ test("a lost response after success is reconciled across protected Plan and Appl
 		"agent-infra.validation-scope": "isolated-template-real-model",
 	};
 	const serviceToken = randomUUID();
+	const serviceAccount = create({
+		apiVersion: "v1",
+		kind: "ServiceAccount",
+		metadata: { name, labels },
+		automountServiceAccountToken: false,
+	});
+	const networkPolicy = create({
+		apiVersion: "networking.k8s.io/v1",
+		kind: "NetworkPolicy",
+		metadata: { name, labels },
+		spec: {
+			podSelector: { matchLabels: labels },
+			policyTypes: ["Egress"],
+			egress: [],
+		},
+	});
+	const pvc = create({
+		apiVersion: "v1",
+		kind: "PersistentVolumeClaim",
+		metadata: { name, labels },
+		spec: {
+			storageClassName: "standard",
+			accessModes: ["ReadWriteOnce"],
+			resources: { requests: { storage: "1Gi" } },
+		},
+	});
 	const secret = create({
 		apiVersion: "v1",
 		kind: "Secret",
@@ -964,18 +1267,27 @@ test("a lost response after success is reconciled across protected Plan and Appl
 		configVersion: "fixture-runtime-config",
 	});
 	const directory = "/var/lib/agent-runtime";
+	const resources = {
+		requests: { cpu: "10m", memory: "32Mi" },
+		limits: { cpu: "100m", memory: "64Mi" },
+	};
 	create({
 		apiVersion: "v1",
 		kind: "Pod",
 		metadata: { name, labels },
 		spec: {
 			restartPolicy: "Never",
+			terminationGracePeriodSeconds: 1,
+			serviceAccountName: name,
+			volumes: [{ name: "data", persistentVolumeClaim: { claimName: name } }],
 			containers: [
 				{
 					name: "runtime",
 					image: recoveryImage,
 					imagePullPolicy: "Never",
 					command: ["sleep", "600"],
+					resources,
+					volumeMounts: [{ name: "data", mountPath: directory }],
 					env: [
 						{ name: "AGENT_INFRA_RUNTIME_DATA_DIR", value: directory },
 						{ name: "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY", value: publicKey },
@@ -985,6 +1297,13 @@ test("a lost response after success is reconciled across protected Plan and Appl
 							valueFrom: { secretKeyRef: { name, key: "service-token" } },
 						},
 					],
+				},
+				{
+					name: "pi-paseo",
+					image: recoveryImage,
+					imagePullPolicy: "Never",
+					command: ["sleep", "600"],
+					resources,
 				},
 			],
 		},
@@ -1030,6 +1349,7 @@ test("a lost response after success is reconciled across protected Plan and Appl
 			runtimeConfigVersion: "fixture-runtime-config",
 			submittedAt: Date.now(),
 			podSha256: preflightRuntimePodHash(pod),
+			capacityLayoutSha256: readCapacityLayoutSha256(kube, pod),
 			runtimeModuleSha256: "0".repeat(64),
 			capacity: encode({
 				scope: "ack-runtime-capacity",
@@ -1040,6 +1360,23 @@ test("a lost response after success is reconciled across protected Plan and Appl
 				resourceConfigurationHash: target.resourceHash,
 				sessionRuntimePlacement: { compute: "acs" },
 				computeInstanceId: "acs-test",
+				observedResources: resources,
+				observedContainerResources: [
+					{ name: "runtime", resources },
+					{ name: "pi-paseo", resources },
+				],
+				storageClassName: "standard",
+				storageSize: "1Gi",
+				networkDataplaneVerified: false,
+				resourceCosts: {
+					cpuMillis: 100,
+					memoryBytes: 67108864,
+					storageBytes: 1073741824,
+				},
+				pvcUidSha256: "2".repeat(64),
+				serviceAccountUidSha256: "3".repeat(64),
+				networkPolicyUidSha256: "4".repeat(64),
+				networkPolicySpecSha256: "5".repeat(64),
 			}),
 			ownership: encode({
 				schemaVersion: 1,
@@ -1052,6 +1389,24 @@ test("a lost response after success is reconciled across protected Plan and Appl
 				resources: [
 					{ kind: "Pod", name, uid: pod.metadata.uid, state: "created" },
 					{ kind: "Secret", name, uid: secret.metadata.uid, state: "created" },
+					{
+						kind: "PersistentVolumeClaim",
+						name,
+						uid: pvc.metadata.uid,
+						state: "created",
+					},
+					{
+						kind: "ServiceAccount",
+						name,
+						uid: serviceAccount.metadata.uid,
+						state: "created",
+					},
+					{
+						kind: "NetworkPolicy",
+						name,
+						uid: networkPolicy.metadata.uid,
+						state: "created",
+					},
 				],
 			}),
 		},
@@ -1218,6 +1573,19 @@ test("a lost response after success is reconciled across protected Plan and Appl
 		undefined,
 	);
 	const beforePlan = version();
+	const editNetwork = (egress) =>
+		kube([
+			"patch",
+			"networkpolicy",
+			name,
+			"--type=merge",
+			"-p",
+			JSON.stringify({ spec: { egress } }),
+		]);
+	editNetwork([{}]);
+	await assert.rejects(child("plan"), /PREFLIGHT_TERMINAL_CAPACITY_DRIFT/u);
+	assert.equal(version(), beforePlan);
+	editNetwork([]);
 	assert.equal((await child("plan")).stdout, "true");
 	assert.equal(version(), beforePlan);
 	assert.equal((await child("apply")).stdout, "ready");
@@ -1737,6 +2105,7 @@ test("the actual Runtime verifier rejects a stale writer even when its service t
 	};
 	const serviceToken = randomUUID();
 	let authorizedSubmissions = 0;
+	let rejectedAtVerifier = 0;
 	const runtime = createServer(async (incoming, response) => {
 		assert.equal(incoming.url, "/internal/runtime/v4/turns");
 		if (incoming.headers.authorization !== `Bearer ${serviceToken}`) {
@@ -1751,7 +2120,12 @@ test("the actual Runtime verifier rejects a stale writer even when its service t
 			authorizedSubmissions++;
 			response.writeHead(200).end();
 		} catch {
-			response.writeHead(403).end();
+			rejectedAtVerifier++;
+			response
+				.writeHead(403, { "content-type": "application/json" })
+				.end(
+					JSON.stringify({ schemaVersion: 1, code: "RUNTIME_GRANT_INVALID" }),
+				);
 		}
 	});
 	await new Promise((resolve) => runtime.listen(0, "127.0.0.1", resolve));
@@ -1768,7 +2142,21 @@ test("the actual Runtime verifier rejects a stale writer even when its service t
 				body: JSON.stringify(body),
 			},
 		);
-	assert.equal((await submit(request(staleKey))).status, 403);
+	const endpoint = `http://127.0.0.1:${runtime.address().port}`;
+	await requireForeignRuntimeGrantDenied(
+		endpoint,
+		serviceToken,
+		request(staleKey),
+	);
+	await assert.rejects(
+		requireForeignRuntimeGrantDenied(
+			endpoint,
+			"unrecognized-service",
+			request(staleKey),
+		),
+		/PREFLIGHT_RUNTIME_FOREIGN_GRANT_NOT_DENIED/u,
+	);
+	assert.equal(rejectedAtVerifier, 1);
 	assert.equal((await submit(unsigned)).status, 403);
 	assert.equal(authorizedSubmissions, 0);
 	assert.equal((await submit(request(trustedKey))).status, 200);

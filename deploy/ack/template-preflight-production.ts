@@ -3,7 +3,7 @@ import { execFileSync, type ChildProcess } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createHash, generateKeyPairSync, type KeyObject } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
 import { requestDigest } from "../../packages/agent-runtime/dist/index.mjs";
 import { createWorkerRuntimeGrantSignerV4 } from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
 import {
@@ -16,7 +16,8 @@ import {
 import type { createPreflightAttemptStore, MeasurementTuple, PreflightSuccessWitness } from "./preflight-attempts.ts";
 import { noteProtectedAdoption, preflightRuntimePodHash, protectedEvidenceFiles, readProductionPreflightProtection } from "./production-template-measurement.ts";
 import { privateBytes } from "./private-input.ts";
-import { createProtectedPreflightSubmit, requireProtectedRuntimeV4 } from "./template-preflight-submit.ts";
+import { readCapacityLayoutSha256, requireProtectedCapacity, type TemplateCapacity } from "./template-preflight-capacity.ts";
+import { createProtectedPreflightSubmit, requireForeignRuntimeGrantDenied, requireProtectedRuntimeV4 } from "./template-preflight-submit.ts";
 
 export function createProductionPreflightSigningKey() {
 	return generateKeyPairSync("ed25519").privateKey;
@@ -103,17 +104,26 @@ type Forward = { child: Pick<ChildProcess, "exitCode" | "signalCode">; failed: b
 
 export function protectedTemplateLifecycle(measurement: ProtectedMeasurement, input: {
 	name: string; templateId: string; imageDigest: string; sourceCommit: string; outputDirectory: string; identityFile: string;
+	publicKey: string;
 }) {
 	let preserve = false;
 	let successfulRef: string | undefined;
+	const checkReceiver = (podUid: string, readPod: () => unknown, forward: Forward | undefined) => {
+		const observed = readPod() as { metadata?: { uid?: string; deletionTimestamp?: string };
+			spec?: { containers?: { name: string; env?: { name: string; value?: string; valueFrom?: unknown }[] }[] } };
+		const runtime = observed?.spec?.containers?.find(container => container.name === "runtime");
+		const keys = runtime?.env?.filter(row => row.name === "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY");
+		assert(observed?.metadata?.uid === podUid && !observed.metadata.deletionTimestamp && forward && !forward.failed &&
+			forward.child.exitCode === null && forward.child.signalCode === null && keys?.length === 1 &&
+			keys[0]?.value === input.publicKey && !keys[0].valueFrom, "PREFLIGHT_POD_IDENTITY_DRIFT");
+	};
 	return {
 		get preserveOriginal() { return preserve; },
+		checkReceiver,
 		checkSend(podUid: string, readPod: () => unknown, forward: Forward | undefined) {
 			// The one-time CAS transition already exists. Keep the original even if this recheck fails.
 			preserve = true;
-			const observed = readPod() as { metadata?: { uid?: string; deletionTimestamp?: string } };
-			assert(observed?.metadata?.uid === podUid && !observed.metadata.deletionTimestamp && forward && !forward.failed &&
-				forward.child.exitCode === null && forward.child.signalCode === null, "PREFLIGHT_POD_IDENTITY_DRIFT");
+			checkReceiver(podUid, readPod, forward);
 		},
 		async storeSuccess(podUid: string) {
 			successfulRef = await persistProtectedTemplateSuccess(measurement, { ...input, podUid });
@@ -136,14 +146,17 @@ export function protectedTemplateLifecycle(measurement: ProtectedMeasurement, in
 export async function prepareProtectedSuccessWitness(input: {
 	job: { configurationRevision: string; modelId: string; modelOptionId: string; reasoningLevel: string; runtimeConfigVersion: string };
 	runtimeModuleSha256: string;
-	pod: Parameters<typeof preflightRuntimePodHash>[0];
-	capacity: object;
+	pod: Parameters<typeof preflightRuntimePodHash>[0] & Parameters<typeof readCapacityLayoutSha256>[1];
+	capacity: TemplateCapacity;
+	read: Parameters<typeof readCapacityLayoutSha256>[0];
 	identityFile: string;
 }): Promise<Omit<PreflightSuccessWitness, "submittedAt">> {
 	const { configurationRevision, modelId, modelOptionId, reasoningLevel, runtimeConfigVersion } = input.job;
+	requireProtectedCapacity(input.capacity);
 	return {
 		configurationRevision, modelId, modelOptionId, reasoningLevel, runtimeConfigVersion,
 		runtimeModuleSha256: input.runtimeModuleSha256, podSha256: preflightRuntimePodHash(input.pod),
+		capacityLayoutSha256: readCapacityLayoutSha256(input.read, input.pod),
 		capacity: Buffer.from(JSON.stringify(input.capacity)).toString("base64"),
 		ownership: (await privateBytes(input.identityFile)).toString("base64"),
 	};
@@ -162,6 +175,7 @@ export async function runProtectedTemplateRuntime(input: {
 	serviceToken: string;
 	relayCredential: string;
 	startForward(): Promise<void>;
+	checkReceiver(): void;
 	checkSend(): void;
 }) {
 	const { generatedJob, measurement, job, privateKey, serviceToken, podUid, podName } = input;
@@ -208,6 +222,24 @@ export async function runProtectedTemplateRuntime(input: {
 				schemaVersion: 1, context: { ...context, grantId: claims.grantId, requestDigest: claims.requestDigest },
 				keyDelivery: { relayKey: input.relayCredential },
 			});
+			const foreign = createWorkerRuntimeGrantSignerV4({ issuer: job.grantIssuer, workerId: job.workerId,
+				keyId: job.grantKeyId, privateKey: createProductionPreflightSigningKey() });
+			const deniedId = `preflight-foreign-${randomUUID()}`;
+			const deniedRequest = RuntimeSubmitTurnRequestV4Schema.parse({ ...request, requestId: randomUUID(), traceId: randomUUID(),
+				executionId: deniedId, turnId: `preflight-probe-${randomUUID()}`, operation: { ...request.operation, id: deniedId } });
+			const deniedGrant = foreign.sign(deniedRequest, `preflight-probe-${randomUUID()}`);
+			const deniedClaims = foreign.verify(deniedGrant);
+			const deniedBody = { businessRequest: { ...deniedRequest, grant: deniedGrant },
+				privateKeyField: RuntimePrivateRelayKeyFieldV1Schema.parse({
+					...privateKeyField, context: { ...privateKeyField.context,
+						requestId: deniedRequest.requestId, traceId: deniedRequest.traceId,
+						executionId: deniedId, turnId: deniedRequest.turnId, operation: deniedRequest.operation,
+						grantId: deniedClaims.grantId, requestDigest: deniedClaims.requestDigest },
+					keyDelivery: { relayKey: `isolated-denial-test-${randomUUID()}` },
+				}) };
+			input.checkReceiver();
+			await requireForeignRuntimeGrantDenied(job.runtimeBaseUrl, serviceToken, deniedBody);
+			input.checkReceiver();
 			return submit({
 				operationId: request.executionId, requestDigest: claims.requestDigest, validationSessionId: request.conversationId,
 				recovery: {

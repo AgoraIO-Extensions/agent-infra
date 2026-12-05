@@ -1060,6 +1060,9 @@ async function verifyProductionPreflightCutover(context: Context, tuples: Measur
 			legacySource => verifyFixedLegacyPreflightDenial(context, legacySource),
 			{ sourcePublishedAt: publication.created_at, currentRun: Number(run.id) }, {
 				phase, originalPlanProof,
+				readReceiver: (kind, name) => capture(context, "kubectl", [
+					"--request-timeout=30s", "-n", productionNamespace, "get", kind.toLowerCase(), name, "-o", "json",
+				], { secret: true }),
 				readLegacyLog: (namespace, name) => capture(context, "kubectl", [
 					"--request-timeout=30s", "-n", namespace, "get", "secret", name, "-o", "json",
 				], { secret: true, maxBuffer: 4 * 1024 * 1024 }),
