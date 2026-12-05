@@ -11,6 +11,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -1147,6 +1148,29 @@ test("the protected maintenance entry distinguishes a recovery candidate from th
 	assert.deepEqual(fixture.writes, []);
 });
 
+async function resetFixturePortForward(port, name) {
+	const socket = createConnection(port, "127.0.0.1");
+	try {
+		await once(socket, "connect");
+		socket.write(
+			[
+				`POST /api/v1/namespaces/${namespace}/pods/${name}/portforward HTTP/1.1`,
+				"Host: 127.0.0.1",
+				"Connection: Upgrade",
+				"Upgrade: SPDY/3.1",
+				"X-Stream-Protocol-Version: portforward.k8s.io",
+				"",
+				"",
+			].join("\r\n"),
+		);
+		const [response] = await once(socket, "data");
+		assert.match(response.toString(), /^HTTP\/1\.1 101 /u);
+		socket.resetAndDestroy();
+	} finally {
+		socket.destroy();
+	}
+}
+
 const extraQualificationPermissions = [
 	"extra-permission",
 	"extra-serviceaccount-get",
@@ -1240,6 +1264,8 @@ for (const mode of [
 			liveDigest: newDigest,
 			recoveryWindow,
 		});
+		if (mode === "named-success")
+			await resetFixturePortForward(port, recoveryWindow.name);
 		const result = await fixture.start();
 		const snapshot = async () =>
 			await fetch(recoveryWindow.url + "/_fixture").then((value) =>
@@ -1333,11 +1359,12 @@ for (const mode of [
 				),
 			);
 			assert(
-				facts.calls.some(
+				facts.calls.filter(
 					(call) =>
 						call.resource === "pods/portforward" &&
 						call.name === recoveryWindow.name,
-				),
+				).length >= 2,
+				"the reset probe and the native client each use the approved Pod",
 			);
 			assert(
 				facts.calls.some(

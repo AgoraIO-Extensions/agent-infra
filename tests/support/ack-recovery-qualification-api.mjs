@@ -659,6 +659,10 @@ export async function apiFixture(t, scope, mode, activeImage) {
 		}
 		calls.push({ verb, resource: "pods/" + channel, name: resourceName });
 		if (channel === "portforward" && request.method === "POST") {
+			socket.on("error", (error) => {
+				if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
+				socket.destroy();
+			});
 			socket.write(
 				"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n",
 			);
