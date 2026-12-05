@@ -204,11 +204,11 @@ spec:
               - downwardAPI:
                   items:
                     - path: namespace
-                      fieldRef: {fieldPath: metadata.namespace}
+                      fieldRef: {apiVersion: v1, fieldPath: metadata.namespace}
                     - path: binding-id
-                      fieldRef: {fieldPath: "metadata.labels['agent-infra.agora.io/evaluation-storage-binding']"}
+                      fieldRef: {apiVersion: v1, fieldPath: "metadata.labels['agent-infra.agora.io/evaluation-storage-binding']"}
                     - path: material-digest
-                      fieldRef: {fieldPath: "metadata.labels['agent-infra.agora.io/evaluation-storage-material']"}
+                      fieldRef: {apiVersion: v1, fieldPath: "metadata.labels['agent-infra.agora.io/evaluation-storage-material']"}
         - name: evaluation-storage-bootstrap
           projected:
             defaultMode: 0440

@@ -143,6 +143,16 @@ test("Eval reuses the existing MinIO workload and prepares storage ahead of the 
 		],
 	);
 
+	const fieldRefs = pod.volumes[0].projected.sources[1].downwardAPI.items;
+	assert.deepEqual(
+		fieldRefs.map(({ path, fieldRef }) => [path, fieldRef.apiVersion]),
+		[
+			["namespace", "v1"],
+			["binding-id", "v1"],
+			["material-digest", "v1"],
+		],
+	);
+
 	for (const component of ["api", "worker"]) {
 		const id = `Deployment/agent-infra-${component}`;
 		const original = before.get(id);
