@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 25
     permissions:
       actions: read
+      checks: read
       contents: read
       id-token: write
     steps:

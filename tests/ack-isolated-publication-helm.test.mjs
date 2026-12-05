@@ -867,21 +867,25 @@ process.exitCode = result.status ?? 1;
 	);
 	const evidenceFor = (receipt) => githubEvidence(receipt, sources);
 	const evidenceFile = join(directory, "github-evidence.json");
+	const evidenceRequests = join(directory, "github-requests.txt");
 	const githubFixture = join(directory, "github-fixture.mjs");
 	writeFileSync(
 		githubFixture,
 		`
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 const evidence = JSON.parse(readFileSync(${JSON.stringify(evidenceFile)}, "utf8"));
 const prefix = "https://api.github.com/repos/AgoraIO-Extensions/agent-infra/";
 globalThis.fetch = async (url, options) => {
 	assert.ok(url.startsWith(prefix));
 	const path = url.slice(prefix.length);
-	assert.equal(options.headers.Authorization, path.startsWith("check-runs/") ? undefined : "Bearer fixture-token");
+	appendFileSync(${JSON.stringify(evidenceRequests)}, path + "\\n");
+	assert.equal(options.headers.Authorization, "Bearer fixture-token");
 	assert.equal(options.redirect, path.endsWith("/logs") ? "follow" : "error");
 	if (!Object.hasOwn(evidence, path)) return { ok: false, url };
-	const body = path.endsWith("/logs") ? evidence[path] : JSON.stringify(evidence[path]);
+	const entry = evidence[path];
+	if (Number.isInteger(entry)) return { ok: false, url, status: entry };
+	const body = path.endsWith("/logs") ? entry : JSON.stringify(entry);
 	return { ok: true, url, text: async () => body };
 };
 `,
@@ -892,7 +896,7 @@ globalThis.fetch = async (url, options) => {
 		approved = "",
 		source = "a",
 		reference = "",
-		mismatch = "",
+		{ mismatch, token = "fixture-token" } = {},
 	) =>
 		new Promise((resolve, reject) => {
 			const writesBefore = writes.length;
@@ -907,6 +911,7 @@ globalThis.fetch = async (url, options) => {
 				}),
 			);
 			writeFileSync(evidenceFile, JSON.stringify(evidence));
+			writeFileSync(evidenceRequests, "");
 			const child = spawn(
 				process.execPath,
 				["--import", githubFixture, cliPath],
@@ -915,7 +920,7 @@ globalThis.fetch = async (url, options) => {
 						...env,
 						PATH: `${bin}:${env.PATH}`,
 						RUNNER_TEMP: directory,
-						GH_TOKEN: "fixture-token",
+						GH_TOKEN: token,
 						KUBERNETES_OIDC_AUDIENCE: "assembly-fixture",
 						GITHUB_REPOSITORY: fixtureRepo,
 						GITHUB_EVENT_NAME: "workflow_dispatch",
@@ -976,6 +981,8 @@ globalThis.fetch = async (url, options) => {
 		startOperation,
 		sources,
 		evidenceFor,
+		apiRequests: () =>
+			readFileSync(evidenceRequests, "utf8").trim().split("\n").filter(Boolean),
 		setEvidence: (value) => {
 			evidence = value;
 		},
@@ -1290,11 +1297,11 @@ test("an unverifiable plan run or current source leaves the official entry at ze
 	const requestCount = client.countRequests();
 	for (const mismatch of ["sha", "tree"]) {
 		await assert.rejects(
-			client.startOperation("plan", "", "b", "", mismatch),
+			client.startOperation("plan", "", "b", "", { mismatch }),
 			/UNTRUSTED_SOURCE/,
 		);
 		await assert.rejects(
-			client.startOperation("apply", receipt.plan, "b", "101/1", mismatch),
+			client.startOperation("apply", receipt.plan, "b", "101/1", { mismatch }),
 			/UNTRUSTED_SOURCE/,
 		);
 	}
@@ -1304,6 +1311,27 @@ test("an unverifiable plan run or current source leaves the official entry at ze
 			/PLAN_SOURCE_UNVERIFIED/,
 		);
 	}
+	await assert.rejects(
+		client.startOperation("apply", receipt.plan, "b", "101/1", { token: "" }),
+		/PLAN_SOURCE_UNVERIFIED/,
+	);
+	assert.deepEqual(client.apiRequests(), []);
+	for (const status of [401, 403, 429]) {
+		client.setEvidence({
+			...client.evidenceFor(receipt),
+			[fixturePlanCheck]: status,
+		});
+		await assert.rejects(
+			client.startOperation("apply", receipt.plan, "b", "101/1"),
+			/PLAN_SOURCE_UNVERIFIED/,
+		);
+		assert.deepEqual(client.apiRequests(), [
+			fixturePlanRun,
+			`${fixturePlanRun}/jobs`,
+			fixturePlanCheck,
+		]);
+	}
+	client.setEvidence(client.evidenceFor(receipt));
 	await assert.rejects(
 		client.startOperation("apply", receipt.plan, "b"),
 		/PLAN_SOURCE_UNVERIFIED/,

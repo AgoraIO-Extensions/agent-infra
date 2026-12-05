@@ -9,7 +9,7 @@ const numberPattern = /^[1-9][0-9]{0,15}$/u;
 export const assemblyPlanReference = /^([1-9][0-9]{0,15})\/([1-9][0-9]{0,15})$/u;
 
 export type AssemblyExecutor = { source: string; tree: string; run: string; attempt: string };
-export type ReadAssemblyEvidence = (path: string, mode?: "log" | "public") => Promise<string>;
+type ReadAssemblyEvidence = (path: string, mode?: "log") => Promise<string>;
 type Row = Record<string, any>;
 
 export class AssemblyPlanError extends Error {
@@ -39,7 +39,7 @@ export function githubAssemblyEvidence(token: string | undefined): ReadAssemblyE
 	return async (path, mode) => {
 		requireProof(token);
 		const response = await fetch(api + path, {
-			headers: mode === "public" ? {} : { Authorization: "Bearer " + token },
+			headers: { Authorization: "Bearer " + token },
 			redirect: mode === "log" ? "follow" : "error",
 			signal: AbortSignal.timeout(20_000),
 		});
@@ -51,7 +51,7 @@ export function githubAssemblyEvidence(token: string | undefined): ReadAssemblyE
 export async function readAssemblyPlan(reference: string, approved: string, current: AssemblyExecutor,
 	env: NodeJS.ProcessEnv, read: ReadAssemblyEvidence) {
 	try {
-		const json = async (path: string, mode?: "public"): Promise<Row> => JSON.parse(await read(path, mode));
+		const json = async (path: string): Promise<Row> => JSON.parse(await read(path));
 		const sameRepo = (repo: Row) => repo?.full_name === repository && nativeId(repo.id) &&
 			String(repo.id) === env.GITHUB_REPOSITORY_ID && nativeId(repo.owner?.id) && String(repo.owner.id) === env.GITHUB_REPOSITORY_OWNER_ID;
 		const boundRun = async (id: number, attempt: number) => {
@@ -70,8 +70,7 @@ export async function readAssemblyPlan(reference: string, approved: string, curr
 				job.head_sha === run.head_sha && job.status === "completed" && job.conclusion === "success" &&
 				job.steps?.filter((step: Row) => step.name === "Download trusted executor code" && step.conclusion === "success").length === 1 &&
 				job.steps?.filter((step: Row) => step.name === "Assemble original ACK publication channel" && step.conclusion === "success").length === 1);
-			// The repository's public check run exposes the linked deployment without granting the writer new permissions.
-			const check = await json(`check-runs/${job.id}`, "public");
+			const check = await json(`check-runs/${job.id}`);
 			requireProof(check.id === job.id && check.head_sha === run.head_sha && check.check_suite?.id === run.check_suite_id &&
 				check.app?.slug === "github-actions" && check.status === "completed" && check.conclusion === "success" &&
 				check.details_url === `https://github.com/${repository}/actions/runs/${id}/job/${job.id}` &&

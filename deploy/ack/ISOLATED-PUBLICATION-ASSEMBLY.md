@@ -122,6 +122,8 @@ Helm 3.18.5 对未注册类型重申目标的 release 注解，对原生类型�
 或无法唯一确定，使用原回执的明确运行号与 attempt。跨源必须提供 `plan_run`。
 入口通过固定 GitHub API 校对同仓、原 workflow、main、原 attempt 的成功作业、关联
 Environment、计划日志和 Git tree。原计划 commit 必须在当前受保护执行 commit 的历史中。
+入口用工作流内建 token 读取证据，关联 Environment 的 check run 只需 `checks: read`。
+鉴权失败或额度不可用时保持 apply 关闭。
 旧计划仍使用原 SHA 摘要规则，tree 与 run/attempt 由 GitHub 绑定。新计划摘要直接绑定
 `planExecutor` 的完整 source、tree、run 和 attempt。apply 回执同时报告原 `planExecutor`
 与实际 `executorSource`、`executorTree`、`executorRun`、`executorAttempt`。

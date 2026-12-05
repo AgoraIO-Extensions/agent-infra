@@ -34,7 +34,7 @@ export function validAssemblyWorkflow(workflow, deploySetupSteps) {
 			"runs-on": "agent-infra-deploy",
 			environment: assemblyEnvironment,
 			"timeout-minutes": 25,
-			permissions: { actions: "read", contents: "read", "id-token": "write" },
+			permissions: { actions: "read", checks: "read", contents: "read", "id-token": "write" },
 			steps: [
 				...deploySetupSteps,
 				{ name: "Install executor dependencies", run: "pnpm install --frozen-lockfile --ignore-scripts" },

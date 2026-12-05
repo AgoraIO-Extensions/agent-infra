@@ -28,12 +28,21 @@ test("assembly workflow constrains the plan reference and the API permission use
 			candidate.jobs.assemble.permissions.actions = "write";
 		},
 		(candidate) => {
+			candidate.jobs.assemble.permissions.checks = "write";
+		},
+		(candidate) => {
+			delete candidate.jobs.assemble.permissions.checks;
+		},
+		(candidate) => {
 			candidate.jobs.assemble.permissions.deployments = "read";
 		},
 		(candidate) => {
 			const step = candidate.jobs.assemble.steps.at(-1);
 			step.env.ACK_4405_PUBLICATION_PLAN_RUN =
 				step.env.ACK_4405_PUBLICATION_PLAN;
+		},
+		(candidate) => {
+			candidate.jobs.assemble.steps.at(-1).env.GH_TOKEN = "other-token";
 		},
 		(candidate) => {
 			const step = candidate.jobs.assemble.steps.at(-1);
