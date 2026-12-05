@@ -1653,6 +1653,17 @@ for (const oldPhase of ["deployed", "prepared"]) {
 			kind: "RoleBinding",
 			metadata: { namespace, name },
 			roleRef: { apiGroup: "rbac.authorization.k8s.io", kind, name },
+			...(kind === "ClusterRole"
+				? {
+						subjects: [
+							{
+								apiGroup: "rbac.authorization.k8s.io",
+								kind: "User",
+								name: "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview",
+							},
+						],
+					}
+				: {}),
 		});
 		writeFileSync(
 			f.file("environments/p2/deploy-access.yaml"),
