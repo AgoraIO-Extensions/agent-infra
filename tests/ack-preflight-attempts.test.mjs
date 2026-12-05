@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
-import { createServer } from "node:http";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -9,6 +8,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -18,12 +18,12 @@ import {
 	measurementTupleKey,
 } from "../deploy/ack/preflight-attempts.ts";
 import { unpack } from "../deploy/ack/preflight-results.ts";
-import { observeOriginalMeasurement } from "../deploy/ack/production-template-readback.ts";
+import { recordProtectedLegacyCutover } from "../deploy/ack/production-preflight-cutover.ts";
 import {
 	projectProductionMeasurement,
 	protectedRuntimeAuthorization,
 } from "../deploy/ack/production-template-measurement.ts";
-import { recordProtectedLegacyCutover } from "../deploy/ack/production-preflight-cutover.ts";
+import { observeOriginalMeasurement } from "../deploy/ack/production-template-readback.ts";
 import {
 	createProtectedPreflightSubmit,
 	requireProtectedRuntimeV4,
@@ -595,6 +595,11 @@ test("cutover requires native history and waits for the original sender Pod to r
 	let hasSender = true;
 	let deniedOldEntry = true;
 	let oldPreflight = "reuse";
+	let omitted = false;
+	const historyWindow = {
+		sourcePublishedAt: "2026-12-01T00:00:00Z",
+		currentRun: 200,
+	};
 	const native = {
 		readVerified(run, name, file) {
 			assert.deepEqual(
@@ -618,6 +623,26 @@ test("cutover requires native history and waits for the original sender Pod to r
 			};
 		},
 		json(path) {
+			if (path.includes("/runs?")) {
+				const base = {
+					id: 120,
+					workflow_id: 10,
+					head_branch: "main",
+					event: "workflow_dispatch",
+					run_attempt: 1,
+					head_sha: oldSha,
+					status: "completed",
+				};
+				const workflow_runs = omitted ? [base, { ...base, id: 119 }] : [base];
+				return [{ total_count: workflow_runs.length, workflow_runs }];
+			}
+			if (path === "actions/runs/119/attempts/1/jobs?per_page=100")
+				return {
+					total_count: 1,
+					jobs: [
+						{ name: "Apply", status: "completed", conclusion: "cancelled" },
+					],
+				};
 			if (path.startsWith("actions/workflows/"))
 				return { id: 10, path: ".github/workflows/deploy-production.yml" };
 			if (path === "actions/runs/120/attempts/1/jobs")
@@ -659,6 +684,7 @@ test("cutover requires native history and waits for the original sender Pod to r
 			store,
 			listResources,
 			() => deniedOldEntry,
+			historyWindow,
 		);
 	await assert.rejects(
 		reconcile(),
@@ -683,10 +709,15 @@ test("cutover requires native history and waits for the original sender Pod to r
 			uncertain,
 			listResources,
 			() => deniedOldEntry,
+			historyWindow,
 		);
 	await assert.rejects(repeat(), /PREFLIGHT_CUTOVER_LEGACY_ENTRY_UNCONFIRMED/u);
 	assert.equal((await uncertain.read(tuple)).status, "legacy-unverified");
 	deniedOldEntry = true;
+	omitted = true;
+	await assert.rejects(repeat(), /PREFLIGHT_CUTOVER_HISTORY_UNCONFIRMED/u);
+	assert.equal((await uncertain.read(tuple)).status, "legacy-unverified");
+	omitted = false;
 	oldPreflight = "measured";
 	await repeat();
 	assert.equal((await uncertain.read(tuple)).status, "legacy-unknown");

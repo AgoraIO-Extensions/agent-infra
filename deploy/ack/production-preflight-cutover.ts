@@ -37,10 +37,41 @@ function confirmLegacySendersRetired(raw: string, tuples: MeasurementTuple[]) {
 	}
 }
 
+type HistoryWindow = { sourcePublishedAt: string; currentRun: number };
+
+function verifyHistoryCoverage(reader: ReturnType<typeof previewArtifactReader>, workflowId: number,
+	window: HistoryWindow, legacy: Cutover["legacyRuns"], executorSha: string) {
+	const since = window.sourcePublishedAt;
+	assert(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u.test(since) && Number.isFinite(Date.parse(since)) &&
+		Number.isSafeInteger(window.currentRun), "PREFLIGHT_CUTOVER_HISTORY_UNCONFIRMED");
+	const path = `actions/workflows/${workflowId}/runs?branch=main&event=workflow_dispatch&created=${encodeURIComponent(">=" + since)}&per_page=100`;
+	const pages = reader.json(path, true);
+	assert(Array.isArray(pages) && pages.length > 0 && pages.every(page => Array.isArray(page.workflow_runs)),
+		"PREFLIGHT_CUTOVER_HISTORY_UNCONFIRMED");
+	const runs = pages.flatMap(page => page.workflow_runs);
+	const declared = new Set(legacy.map(run => `${run.run}/${run.attempt}`));
+	assert(runs.length === pages[0].total_count && runs.length <= 1000 &&
+		new Set(runs.map(run => run.id)).size === runs.length, "PREFLIGHT_CUTOVER_HISTORY_UNCONFIRMED");
+	for (const run of runs) {
+		assert(Number.isSafeInteger(run.id) && run.workflow_id === workflowId && run.head_branch === "main" &&
+			run.event === "workflow_dispatch" && Number.isSafeInteger(run.run_attempt) &&
+			run.run_attempt >= 1 && run.run_attempt <= 100, "PREFLIGHT_CUTOVER_HISTORY_UNCONFIRMED");
+		if (run.id === window.currentRun || run.head_sha === executorSha) continue;
+		for (let attempt = 1; attempt <= run.run_attempt; attempt++) {
+			if (declared.has(`${run.id}/${attempt}`)) continue;
+			const jobs = reader.json(`actions/runs/${run.id}/attempts/${attempt}/jobs?per_page=100`);
+			assert(run.status === "completed" && Array.isArray(jobs.jobs) && jobs.total_count === jobs.jobs.length &&
+				jobs.jobs.length > 0 && jobs.jobs.every((job: { name?: string; status?: string; conclusion?: string }) =>
+					job.status === "completed" && (job.name !== "Apply" || job.conclusion === "skipped")),
+				"PREFLIGHT_CUTOVER_HISTORY_UNCONFIRMED");
+		}
+	}
+}
+
 /** The input is supplied by the protected, reviewed private main, after original sender retirement. */
 export async function recordProtectedLegacyCutover(input: unknown, executorSha: string, tuples: MeasurementTuple[],
 	reader: ReturnType<typeof previewArtifactReader>, store: ReturnType<typeof createPreflightAttemptStore>,
-	listResources: () => string, verifyLegacyEntry: (legacySource: string) => boolean) {
+	listResources: () => string, verifyLegacyEntry: (legacySource: string) => boolean, historyWindow: HistoryWindow) {
 	const cutover = input as Cutover;
 	assert(cutover?.schemaVersion === 1 && cutover.kind === "agent-infra-production-preflight-cutover" &&
 		cutover.executorSha === executorSha && /^[a-zA-Z0-9][-a-zA-Z0-9._:]{0,127}$/u.test(cutover.boundaryRef) &&
@@ -54,6 +85,7 @@ export async function recordProtectedLegacyCutover(input: unknown, executorSha: 
 	const history: { evidence: LegacyMeasurementEvidence; source?: string; couldSubmit: boolean; measurementKeys?: string[] }[] = [];
 	const workflow = reader.json("actions/workflows/deploy-production.yml");
 	assert(Number.isSafeInteger(workflow.id) && workflow.path === ".github/workflows/deploy-production.yml", "PREFLIGHT_CUTOVER_INVALID");
+	verifyHistoryCoverage(reader, workflow.id, historyWindow, cutover.legacyRuns, executorSha);
 	for (const legacy of cutover.legacyRuns) {
 		assert(Number.isSafeInteger(legacy.run) && legacy.run > 0 && Number.isSafeInteger(legacy.attempt) && legacy.attempt > 0 &&
 			/^[a-f0-9]{40}$/u.test(legacy.executorSha) && legacy.executorSha !== executorSha, "PREFLIGHT_CUTOVER_INVALID");
@@ -77,7 +109,7 @@ export async function recordProtectedLegacyCutover(input: unknown, executorSha: 
 		const didNotReachApply = receipt.phase === "plan" && !jobs.jobs.some((job: { name?: string; conclusion?: string }) =>
 			job.name === "Apply" && job.conclusion !== "skipped");
 		const originalCommand = original.command;
-		const readOnly = ["diff", "status", "verify", "rollback", "accept"].includes(originalCommand);
+		const hasNoCapacityMeasurement = ["diff", "status", "verify", "rollback", "accept"].includes(originalCommand);
 		const noMeasurementStep = Array.isArray(original.steps) && original.steps.every((step: { name?: string }) =>
 			typeof step.name === "string" && !step.name.includes("preflight"));
 		const reused = originalCommand === "deploy" && receipt.phase === "apply" && noMeasurementStep &&
@@ -88,7 +120,7 @@ export async function recordProtectedLegacyCutover(input: unknown, executorSha: 
 			evidence: { run: String(legacy.run), attempt: String(legacy.attempt), executorSha: legacy.executorSha,
 				id: String(receipt.id), digest: receipt.digest },
 			source,
-			couldSubmit: !(didNotReachApply || readOnly || reused),
+			couldSubmit: !(didNotReachApply || hasNoCapacityMeasurement || reused),
 			...(Array.isArray(keys) && keys.length > 0 && keys.every(key => typeof key === "string" && /^[a-f0-9]{64}$/u.test(key)) &&
 				{ measurementKeys: keys }),
 		});

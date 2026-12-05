@@ -1062,10 +1062,17 @@ async function bindProductionMeasurement(context: Context, tuples: MeasurementTu
 	if (unresolved.length && existsSync(join(context.helm, cutover))) {
 		try {
 			const source = capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${context.receipt.helmCommit}:${cutover}`], { secret: true });
+			const published = context.receipt.publication;
+			if (!published) throw new Error("PREFLIGHT_CUTOVER_PUBLICATION_UNCONFIRMED");
+			const publication = reader.json(`actions/runs/${published.runId}/attempts/${published.attempt}`);
+			if (publication.id !== published.runId || publication.run_attempt !== published.attempt ||
+				publication.head_sha !== sourceCommit || publication.conclusion !== "success")
+				throw new Error("PREFLIGHT_CUTOVER_PUBLICATION_UNCONFIRMED");
 			await recordProtectedLegacyCutover(JSON.parse(source), GITHUB_SHA, unresolved, reader, store,
 				() => capture(context, "kubectl", ["--request-timeout=30s", "-n", productionNamespace,
 					"get", "pods,jobs", "-o", "json"], { secret: true }),
-				legacySource => verifyFixedLegacyPreflightDenial(context, legacySource));
+				legacySource => verifyFixedLegacyPreflightDenial(context, legacySource),
+				{ sourcePublishedAt: publication.created_at, currentRun: Number(run.id) });
 		} catch (error) {
 			appendFileSync(context.log, `\nLegacy preflight cutover: ${error instanceof Error ? error.message : "unknown"}\n`);
 			throw new DeployError("DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED", "the original production measurement cutover could not be confirmed");
