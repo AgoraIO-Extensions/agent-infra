@@ -20,9 +20,16 @@ import {
 	deliver,
 	evaluate,
 	githubStatus,
+	launchdCodexCliPath,
+	markTakeover,
 	openIssues,
+	sessionBlocked,
 	sessionStatus,
 	supersededBy,
+	TAKEOVER_TIMEOUT_MINUTES,
+	takeoverPrompt,
+	takeovers,
+	threadObjective,
 	wake,
 	wakeups,
 	withResolutions,
@@ -33,6 +40,7 @@ import {
 	openBlocker,
 	takeNotices,
 	updateBlocker,
+	utcNow,
 } from "../scripts/dev-agents/state.mjs";
 
 const now = new Date("2026-12-02T12:00:00Z");
@@ -616,6 +624,20 @@ test("open Issue states are read in one request, keeping a partial answer", () =
 			}),
 		/network/,
 	);
+	// An error body is not an answer: nothing may be treated as closed.
+	for (const body of [
+		{ message: "Server Error" },
+		{ data: null, errors: [{ type: "RATE_LIMITED" }] },
+	])
+		assert.throws(
+			() =>
+				openIssues([1], () => {
+					const error = new Error("gh: HTTP 502");
+					error.stdout = Buffer.from(JSON.stringify(body));
+					throw error;
+				}),
+			/Issue 状态读取失败/,
+		);
 });
 
 test("wake-ups are queued through codex on the Desktop control socket", () =>
@@ -807,4 +829,355 @@ test("superseded markers are read from English and Chinese text", () => {
 	assert.equal(supersededBy(["", "本 PR 已被 #34 取代"]), 34);
 	assert.equal(supersededBy(["改由 PR #56 交付"]), 56);
 	assert.equal(supersededBy(["Supersedes #78"]), null);
+});
+
+const BLOCKED = "88888888-8888-4888-8888-888888888888";
+const blockedTurn = (message) =>
+	JSON.stringify({
+		timestamp: hoursAgo(0),
+		type: "event_msg",
+		payload: { type: "task_complete", error: { message } },
+	});
+
+test("a session whose last turn ended with the service block is blocked", () =>
+	withDir((home) => {
+		const day = join(home, "sessions", "2026", "12", "05");
+		mkdirSync(day, { recursive: true });
+		const path = join(day, `rollout-2026-12-05T01-00-00-${BLOCKED}.jsonl`);
+		const block =
+			"unexpected status 403 Forbidden: 该会话已被网络安全策略屏蔽，请开启新会话 / This session is blocked by cyber policy";
+		writeFileSync(
+			path,
+			[
+				blockedTurn(null),
+				'{"type":"event_msg","payload":{"type":"task_started"}}',
+				blockedTurn(block),
+				'{"type":"response_item","payload":{"type":"message","text":"task_complete"}}',
+				"",
+			].join("\n"),
+		);
+		const sessions = codexSessions(home);
+		assert.equal(sessions.get(BLOCKED).path, path);
+		assert.equal(sessionBlocked(path), true);
+		sessions.get(BLOCKED).blocked = sessionBlocked(path);
+		assert.equal(sessionStatus(BLOCKED, sessions, now), "blocked");
+
+		// A later turn that finished normally clears it, and a single flagged
+		// request does not block the session.
+		writeFileSync(path, `${blockedTurn(block)}\n${blockedTurn(null)}\n`, {
+			flag: "w",
+		});
+		assert.equal(sessionBlocked(path), false);
+		writeFileSync(
+			path,
+			`${blockedTurn("This content was flagged for possible cybersecurity risk.")}\n`,
+		);
+		assert.equal(sessionBlocked(path), false);
+		assert.equal(sessionBlocked(`${path}.zst`), false);
+		// Only the tail is read; a line cut at its start is skipped.
+		assert.equal(
+			sessionBlocked(path, () => `ted"}}\n${blockedTurn(block)}\n`),
+			true,
+		);
+	}));
+
+test("a lost owner gets one takeover request with the prompt to continue", () => {
+	const owners = {
+		101: { session: ACTIVE },
+		102: { session: ARCHIVED },
+		105: { session: BLOCKED },
+		106: { session: BLOCKED },
+		107: { session: BLOCKED },
+	};
+	const statuses = {
+		[ACTIVE]: "active",
+		[ARCHIVED]: "gone",
+		[BLOCKED]: "blocked",
+	};
+	const options = {
+		sessionStatus: (id) => statuses[id],
+		isOpen: (issue) => issue !== 107,
+		objective: (id) =>
+			id === BLOCKED
+				? "[$deliver](/w/.agents/skills/deliver/SKILL.md) #4664"
+				: null,
+		checkout: "/repo",
+		now,
+	};
+	const first = takeovers(owners, options);
+	assert.deepEqual(first.findings, []);
+	assert.deepEqual(Object.keys(first.requests).sort(), [ARCHIVED, BLOCKED]);
+	const request = first.requests[BLOCKED];
+	assert.deepEqual(request.issues, [105, 106]);
+	assert.equal(request.reason, "blocked");
+	assert.equal(request.listedAt, utcNow(now));
+	assert.equal(
+		request.prompt,
+		takeoverPrompt({
+			session: BLOCKED,
+			reason: "blocked",
+			issues: [105, 106],
+			objective: "[$deliver](/w/.agents/skills/deliver/SKILL.md) #4664",
+			checkout: "/repo",
+		}),
+	);
+	assert.match(
+		request.prompt,
+		/^\[\$deliver\]\(\/repo\/\.agents\/skills\/deliver\/SKILL\.md\) 接替会话 8{8}/,
+	);
+	assert.match(request.prompt, /已被服务端安全策略封禁/);
+	assert.match(request.prompt, /#105、#106/);
+	assert.match(
+		request.prompt,
+		/```text\n\[\$deliver\]\(\/w\/\.agents\/skills\/deliver\/SKILL\.md\) #4664\n```/,
+	);
+	assert.match(
+		request.prompt,
+		/Handoff-From` 填 §5\.3 计算出的当前认领会话，通常是 8{8}/,
+	);
+	assert.match(
+		request.prompt,
+		/state\.mjs own <Issue 编号> --session <本会话 ID> --force/,
+	);
+	// Without a goal the objective falls back to delivering the Issues.
+	assert.match(
+		first.requests[ARCHIVED].prompt,
+		/已归档或找不到[\s\S]*```text\n\[\$deliver\]\(\/repo\/\.agents\/skills\/deliver\/SKILL\.md\) 推进 #102 直到关闭\n```/,
+	);
+
+	// Still waiting: the request is kept as it was listed.
+	const later = new Date(now.getTime() + 30 * 60_000);
+	const second = takeovers(owners, {
+		...options,
+		previous: first.requests,
+		now: later,
+	});
+	assert.equal(second.requests[BLOCKED].listedAt, utcNow(now));
+	assert.deepEqual(second.findings, []);
+});
+
+test("a takeover not taken up in time, or repeated within a day, goes to a human", () =>
+	withDir((dir) => {
+		const statuses = { [BLOCKED]: "blocked", [ACTIVE]: "active" };
+		const options = {
+			sessionStatus: (id) => statuses[id],
+			checkout: "/repo",
+		};
+		const owners = { 105: { session: BLOCKED } };
+		const listed = takeovers(owners, { ...options, now });
+		mkdirSync(join(dir, "patrol"), { recursive: true });
+		const path = join(dir, "patrol", "takeover.json");
+		writeFileSync(path, JSON.stringify(listed.requests));
+		const late = new Date(now.getTime() + TAKEOVER_TIMEOUT_MINUTES * 60_000);
+		const unopened = takeovers(owners, {
+			...options,
+			previous: listed.requests,
+			now: late,
+		});
+		assert.deepEqual(
+			unopened.findings.map((item) => [item.key, item.state, item.human]),
+			[[`takeover-${BLOCKED}`, "unopened", true]],
+		);
+		assert.match(
+			unopened.findings[0].text,
+			/没有开出对话（#105）.*create_thread/,
+		);
+
+		const marked = markTakeover(BLOCKED, "thread-1", { dir, now: late });
+		assert.equal(marked.thread, "thread-1");
+		assert.equal(marked.dispatchedAt, utcNow(late));
+		assert.throws(
+			() => markTakeover(ACTIVE, "thread-2", { dir, now }),
+			/没有会话/,
+		);
+		assert.throws(() => markTakeover(BLOCKED, "", { dir, now }), /threadId/);
+		const dispatched = JSON.parse(readFileSync(path, "utf8"));
+		const waiting = takeovers(owners, {
+			...options,
+			previous: dispatched,
+			now: late,
+		});
+		assert.deepEqual(waiting.findings, []);
+		const stalled = takeovers(owners, {
+			...options,
+			previous: dispatched,
+			now: new Date(late.getTime() + TAKEOVER_TIMEOUT_MINUTES * 60_000),
+		});
+		assert.equal(stalled.findings[0].state, "stalled:thread-1");
+		assert.match(
+			stalled.findings[0].text,
+			/接替对话 thread-1 开出 60 分钟后仍未接手 #105/,
+		);
+
+		// The replacement claims the Issue: the request completes and stays as
+		// history, so losing the replacement too goes to a human.
+		const claimed = takeovers(
+			{ 105: { session: ACTIVE } },
+			{ ...options, previous: dispatched, now: late },
+		);
+		assert.deepEqual(claimed.findings, []);
+		assert.equal(claimed.requests[BLOCKED].completedAt, utcNow(late));
+		statuses[ACTIVE] = "blocked";
+		const again = takeovers(
+			{ 105: { session: ACTIVE } },
+			{ ...options, previous: claimed.requests, now: late },
+		);
+		assert.deepEqual(Object.keys(again.requests), [BLOCKED]);
+		assert.deepEqual(
+			again.findings.map((item) => [item.key, item.state]),
+			[[`takeover-${ACTIVE}`, "repeat"]],
+		);
+		writeFileSync(path, JSON.stringify(claimed.requests));
+		assert.throws(
+			() => markTakeover(BLOCKED, "thread-3", { dir, now }),
+			/没有会话/,
+		);
+		// After a day the history is dropped and a new takeover is allowed.
+		const nextDay = new Date(late.getTime() + 25 * 3_600_000);
+		const fresh = takeovers(
+			{ 105: { session: ACTIVE } },
+			{ ...options, previous: claimed.requests, now: nextDay },
+		);
+		assert.deepEqual(Object.keys(fresh.requests), [ACTIVE]);
+		assert.deepEqual(fresh.findings, []);
+	}));
+
+test("findings for a session being replaced wait for the replacement", () => {
+	const base = snapshot();
+	const blocked = {
+		...base,
+		owners: { ...base.owners, 101: { session: BLOCKED } },
+		sessions: new Map([
+			...base.sessions,
+			[BLOCKED, { archived: false, mtimeMs: now.getTime(), blocked: true }],
+		]),
+		pulls: [pull(2, { mergeable: "CONFLICTING", body: "Refs #102" }), pull(6)],
+		blockers: [{ key: "pr-50", kind: "pr", status: "located", waiting: [101] }],
+		deployTargets: [],
+	};
+	const before = Object.fromEntries(
+		evaluate(blocked, now).findings.map((item) => [item.key, item]),
+	);
+	assert.equal(before["pr-6"].state, "owner-gone");
+	assert.match(before["pr-6"].text, /已被服务端封禁/);
+	assert.equal(before["pr-6"].human, true);
+	assert.equal(before["blocker-pr-50"].human, true);
+
+	const replacing = Object.fromEntries(
+		evaluate(
+			{ ...blocked, takingOver: new Set([BLOCKED, ARCHIVED]) },
+			now,
+		).findings.map((item) => [item.key, item]),
+	);
+	assert.equal(replacing["pr-6"].state, "owner-replacing");
+	assert.match(replacing["pr-6"].text, /巡检已安排新会话接替/);
+	assert.equal(replacing["pr-6"].human, false);
+	assert.deepEqual(replacing["pr-6"].sessions, []);
+	assert.equal(replacing["pr-2"].state, "base,owner-replacing");
+	assert.equal(replacing["pr-2"].human, false);
+	assert.equal(replacing["blocker-pr-50"].human, false);
+});
+
+test("a launchd CODEX_CLI_PATH is reported to a human only", () => {
+	const answer =
+		(stdout, status = 0) =>
+		() => ({ status, stdout });
+	assert.equal(
+		launchdCodexCliPath(answer("/opt/bridge/codex\n"), "darwin"),
+		"/opt/bridge/codex",
+	);
+	assert.equal(launchdCodexCliPath(answer("\n"), "darwin"), "");
+	assert.equal(launchdCodexCliPath(answer("", 1), "darwin"), undefined);
+	assert.equal(launchdCodexCliPath(answer("/x"), "linux"), undefined);
+
+	const quiet = { ...snapshot(), pulls: [], blockers: [], deployTargets: [] };
+	const set = evaluate({ ...quiet, codexCliPath: "/opt/bridge/codex" }, now);
+	const bridge = set.findings.find((item) => item.key === "codex-bridge");
+	assert.equal(bridge.human, true);
+	assert.deepEqual(bridge.sessions, []);
+	assert.match(
+		bridge.text,
+		/CODEX_CLI_PATH=\/opt\/bridge\/codex.*launchctl unsetenv CODEX_CLI_PATH/,
+	);
+	assert.ok(set.evaluated.includes("codex-bridge"));
+	const clear = evaluate({ ...quiet, codexCliPath: "" }, now);
+	assert.equal(
+		clear.findings.some((item) => item.key === "codex-bridge"),
+		false,
+	);
+	assert.ok(clear.evaluated.includes("codex-bridge"));
+	assert.equal(evaluate(quiet, now).evaluated.includes("codex-bridge"), false);
+});
+
+test("a thread goal is read from the newest goals database", async () => {
+	const home = mkdtempSync(join(tmpdir(), "dev-agents-goals-"));
+	try {
+		const { DatabaseSync } = await import("node:sqlite");
+		for (const [name, objective] of [
+			["goals_1.sqlite", "old"],
+			["goals_2.sqlite", "current"],
+		]) {
+			const db = new DatabaseSync(join(home, name));
+			db.exec(
+				"CREATE TABLE thread_goals (thread_id TEXT PRIMARY KEY, objective TEXT NOT NULL)",
+			);
+			db.prepare("INSERT INTO thread_goals VALUES (?, ?)").run(
+				BLOCKED,
+				objective,
+			);
+			db.close();
+		}
+		assert.equal(await threadObjective(home, BLOCKED), "current");
+		assert.equal(await threadObjective(home, ACTIVE), null);
+		assert.equal(await threadObjective(join(home, "missing"), BLOCKED), null);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("a completed takeover is not reopened within a day, even for the same session", () => {
+	const owners = { 105: { session: BLOCKED } };
+	let open = true;
+	const options = {
+		sessionStatus: () => "blocked",
+		isOpen: () => open,
+		checkout: "/repo",
+	};
+	const listed = takeovers(owners, { ...options, now }).requests;
+	listed[BLOCKED] = {
+		...listed[BLOCKED],
+		dispatchedAt: utcNow(now),
+		thread: "thread-1",
+	};
+	// The Issue closes, so the request completes.
+	open = false;
+	const closed = takeovers(owners, {
+		...options,
+		previous: listed,
+		now,
+	}).requests;
+	assert.equal(closed[BLOCKED].completedAt, utcNow(now));
+	// Reopened within a day: a human is told every round, the history stays
+	// and no second request is listed.
+	open = true;
+	let previous = closed;
+	for (const hours of [1, 2, 23]) {
+		const at = new Date(now.getTime() + hours * 3_600_000);
+		const round = takeovers(owners, { ...options, previous, now: at });
+		assert.deepEqual(
+			round.findings.map((item) => item.state),
+			["repeat"],
+		);
+		assert.equal(round.requests[BLOCKED].completedAt, utcNow(now));
+		assert.equal(round.requests[BLOCKED].thread, "thread-1");
+		previous = round.requests;
+	}
+	const after = takeovers(owners, {
+		...options,
+		previous,
+		now: new Date(now.getTime() + 25 * 3_600_000),
+	});
+	assert.deepEqual(after.findings, []);
+	assert.equal(after.requests[BLOCKED].completedAt, undefined);
+	assert.equal(after.requests[BLOCKED].dispatchedAt, undefined);
 });
