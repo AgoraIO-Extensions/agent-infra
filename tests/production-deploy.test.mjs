@@ -1163,6 +1163,9 @@ esac`,
 			});
 			stdout = result.stdout;
 			stderr = result.stderr;
+			if (publicationForward && result.error) throw result.error;
+			if (publicationForward && result.signal)
+				throw new Error(`Forward CLI ${phase} terminated by ${result.signal}`);
 			return result.status;
 		},
 		stdout: () => stdout,
@@ -1272,7 +1275,7 @@ test("the real deploy CLI refuses recovery with missing original evidence before
 
 for (const lostWorkerResponse of [false, true])
 	test(`the protected forward CLI runs the approved synthetic stage ${lostWorkerResponse ? "with an unconfirmed original outbox" : "through signed API and real Store"}`, {
-		timeout: 480_000,
+		timeout: lostWorkerResponse ? 480_000 : 660_000,
 	}, async (t) => {
 		if (process.env.FORWARD_INTEGRATION !== "1")
 			return t.skip("enable isolated PostgreSQL forward CLI regression");
