@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { canonicalJsonValueV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
-import { createPreflightAttemptStore, measurementTupleKey, type MeasurementTuple, type PreflightAttempt } from "./preflight-attempts.ts";
+import { createPreflightAttemptStore, measurementTupleKey, type MeasurementTuple, type PreflightAttempt, type PreflightToolSource } from "./preflight-attempts.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 
 type Target = Pick<MeasurementTuple, "clusterUid" | "namespaceUid" | "installationId">;
@@ -20,8 +21,10 @@ type Job = {
 type Policy = Parameters<typeof workloadResourceConfigurationHashV1>[0] & {
 	storageSize?: string; modelEgress?: unknown; dnsEgress?: unknown; allowedPodTopologyLabelValues?: unknown;
 };
+export const productionPreflightProtocolVersion = 1;
+export type { PreflightToolSource };
 type Protection = {
-	schemaVersion: 1; sourceCommit: string; executorSha: string; run: string; attempt: string;
+	schemaVersion: 2; sourceCommit: string; tool: PreflightToolSource; run: string; attempt: string;
 	planSha256: string; approvalRef: string | null; authorizationRevision: string; measurementKeys: string[];
 };
 
@@ -61,7 +64,9 @@ async function restoreMeasurement(job: Job, tuple: MeasurementTuple, proof: Prot
 	const plan = JSON.parse(artifact.text);
 	assert(plan.schemaVersion === 1 && plan.kind === "agent-infra-production-deploy" && plan.phase === "plan" &&
 		plan.command === "deploy" && plan.passed && plan.sourceSha === job.sourceCommit && plan.run?.id === origin.run &&
-		plan.run?.attempt === origin.attempt && plan.preflightMeasurementKeys?.includes(measurementTupleKey(tuple)) &&
+		plan.run?.attempt === origin.attempt && origin.tool &&
+		artifact.run.head_sha === origin.tool.sourceSha && isDeepStrictEqual(plan.preflightTool, origin.tool) &&
+		plan.preflightMeasurementKeys?.includes(measurementTupleKey(tuple)) &&
 		(!plan.approval?.required || origin.approvalRef === `approval-${origin.run}-${origin.attempt}`),
 		"PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
 	const candidate = JSON.parse(Buffer.from(submission.evidence.candidate, "base64").toString("utf8"));
@@ -90,23 +95,33 @@ export async function noteProtectedAdoption(tuple: MeasurementTuple, submissionR
 	}
 }
 
+export async function readProductionPreflightProtection() {
+	const proofFile = process.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
+	assert(process.env.AGENT_INFRA_PRODUCTION_PHASE === "apply" && process.env.AGENT_INFRA_PRODUCTION_IDENTITY === "direct-oidc" && proofFile,
+		"PREFLIGHT_PRODUCTION_IDENTITY_UNSUPPORTED");
+	const proof = await privateJson(proofFile) as Protection;
+	assert(proof.schemaVersion === 2 && /^[a-f0-9]{40}$/u.test(proof.sourceCommit) &&
+		proof.tool?.sourceSha === process.env.GITHUB_SHA && /^[a-f0-9]{40}$/u.test(proof.tool?.sourceSha) &&
+		proof.tool?.treeSha === process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE && /^[a-f0-9]{40}$/u.test(proof.tool?.treeSha) &&
+		proof.tool?.protocolVersion === productionPreflightProtocolVersion &&
+		proof.run === process.env.GITHUB_RUN_ID && proof.attempt === process.env.GITHUB_RUN_ATTEMPT &&
+		Array.isArray(proof.measurementKeys), "PREFLIGHT_PROTECTED_PLAN_DRIFT");
+	return { proof, appDirectory: join(dirname(proofFile), "source") };
+}
+
 export async function prepareProtectedMeasurement(job: Job, target: Target | undefined, policy: Policy, agentCompute: Compute | undefined,
 	podName: string, kubectl: Parameters<typeof createPreflightAttemptStore>[0]) {
 	if (job.namespace !== "agent-infra") return;
-	const proofFile = process.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
-	assert(process.env.AGENT_INFRA_PRODUCTION_PHASE === "apply" && process.env.AGENT_INFRA_PRODUCTION_IDENTITY === "direct-oidc" && target && proofFile,
-		"PREFLIGHT_PRODUCTION_IDENTITY_UNSUPPORTED");
-	const proof = await privateJson(proofFile) as Protection;
+	const { proof } = await readProductionPreflightProtection();
+	assert(target && proof.sourceCommit === job.sourceCommit, "PREFLIGHT_PROTECTED_PLAN_DRIFT");
 	const tuple = projectProductionMeasurement(job, target, policy, agentCompute);
-	assert(proof.schemaVersion === 1 && proof.sourceCommit === job.sourceCommit && proof.executorSha === process.env.GITHUB_SHA &&
-		proof.run === process.env.GITHUB_RUN_ID && proof.attempt === process.env.GITHUB_RUN_ATTEMPT &&
-		Array.isArray(proof.measurementKeys) && proof.measurementKeys.includes(measurementTupleKey(tuple)), "PREFLIGHT_PROTECTED_PLAN_DRIFT");
+	assert(proof.measurementKeys.includes(measurementTupleKey(tuple)), "PREFLIGHT_PROTECTED_PLAN_DRIFT");
 	const validationId = `template-validation-${randomUUID()}`;
 	const store = createPreflightAttemptStore(kubectl);
 	const newOrigin = {
 		run: proof.run, attempt: proof.attempt, planSha256: proof.planSha256, approvalRef: proof.approvalRef,
 		principalRef: "production-direct-oidc", authorizationRevision: proof.authorizationRevision,
-		validationId, evidenceRef: `run-${proof.run}-attempt-${proof.attempt}:${podName}`,
+		validationId, evidenceRef: `run-${proof.run}-attempt-${proof.attempt}:${podName}`, tool: proof.tool,
 	};
 	let reserved = await store.prepare(tuple, newOrigin);
 	if (reserved.status === "existing" && reserved.attempt.submission?.evidence) {

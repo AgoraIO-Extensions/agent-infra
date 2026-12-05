@@ -22,6 +22,7 @@ export type ResultStatus = {
 	capacityInputSha256: string;
 	files: Files;
 	measurementTuples?: MeasurementTuple[];
+	protectedToolProtocolVersion?: 1;
 	codexOnly?: true;
 };
 
@@ -46,6 +47,7 @@ export function parseStatus(raw: string): ResultStatus {
 		typeof status.retained !== "boolean" ||
 		typeof status.releaseScoped !== "boolean" ||
 		(status.codexOnly !== undefined && status.codexOnly !== true) ||
+		(status.protectedToolProtocolVersion !== undefined && status.protectedToolProtocolVersion !== 1) ||
 		(status.measurementTuples !== undefined && (!Array.isArray(status.measurementTuples) || status.measurementTuples.length > 64)) ||
 		!digest.test(status.capacityInputSha256) ||
 		!status.files ||

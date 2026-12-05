@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import { type createPreflightAttemptStore, type MeasurementTuple } from "./preflight-attempts.ts";
@@ -84,4 +85,20 @@ export function createProtectedPreflightSubmit<Request, Response>(options: {
 		});
 		return response;
 	};
+}
+
+// These V4 request schemas reject null before granting access to either operation.
+export async function requireProtectedRuntimeV4(origin: string, serviceToken: string) {
+	for (const path of ["/internal/runtime/v4/turns", "/internal/runtime/v4/events/read"]) {
+		const response = await fetch(new URL(path, origin), {
+			method: "POST", redirect: "error", signal: AbortSignal.timeout(5_000),
+			headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
+			body: "null",
+		});
+		assert(response.status === 400 && response.headers.get("content-type")?.includes("application/json"), "PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED");
+		const body = await response.text();
+		assert(Buffer.byteLength(body) <= 4096, "PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED");
+		const result = JSON.parse(body);
+		assert(result?.schemaVersion === 1 && result.code === "RUNTIME_REQUEST_INVALID", "PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED");
+	}
 }

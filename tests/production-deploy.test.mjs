@@ -627,7 +627,7 @@ const retained = ${
 		};
 console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync(new URL("../.current", import.meta.url)), current, retained,
   capacityInputSha256: "${preflightCapacityInputSha256(Buffer.from(capacity), acsSession ? { agent: "eci", session: "acs" } : undefined)}", ...(${acsSession} && {codexOnly:true}), releaseScoped: false, files,
-  measurementTuples: ${JSON.stringify([fixtureMeasurementTuple])} }));
+  protectedToolProtocolVersion: 1, measurementTuples: ${JSON.stringify([fixtureMeasurementTuple])} }));
 `,
 	);
 	const liveConfiguration = {
@@ -1252,6 +1252,11 @@ esac`,
 				helmCommit: extra.PLANNED_HELM_COMMIT ?? helmSha,
 				sourceSha,
 				preflight: "required",
+				preflightTool: {
+					sourceSha: executorSha,
+					treeSha: executorTree,
+					protocolVersion: 1,
+				},
 				preflightMeasurementKeys: [
 					measurementTupleKey(fixtureMeasurementTuple),
 				],
@@ -2296,7 +2301,7 @@ test("partial import compares deployed template bytes before reusing current mea
 	);
 });
 
-test("a published App without the protected send protocol never starts a production measurement", (t) => {
+test("Plan fixes the protected tool separately from a published App without an IPC runner", (t) => {
 	const h = harness({ acceptance: true, preflightReady: false });
 	t.after(h.cleanup);
 	assert.equal(
@@ -2307,6 +2312,12 @@ test("a published App without the protected send protocol never starts a product
 	assert.deepEqual(h.receipt().preflightMeasurementKeys, [
 		measurementTupleKey(fixtureMeasurementTuple),
 	]);
+	assert.equal(h.receipt().sourceSha, sourceSha);
+	assert.deepEqual(h.receipt().preflightTool, {
+		sourceSha: executorSha,
+		treeSha: executorTree,
+		protocolVersion: 1,
+	});
 	assert.doesNotMatch(
 		h.kubeCalls(),
 		/patch secret production-preflight-results/u,
@@ -2314,17 +2325,37 @@ test("a published App without the protected send protocol never starts a product
 	const artifact = h.uploadAdministratorPlan();
 	assert.equal(
 		h.run("apply", { ...deployApply, ...artifact, LEGACY_PREFLIGHT_APP: "1" }),
-		1,
+		0,
+		h.receipt().error,
 	);
-	assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_SOURCE_UNSUPPORTED/u);
-	assert.ok(
-		h
-			.calls()
-			.every(
-				(call) =>
-					!call.startsWith("deploy.sh prod preflight ") &&
-					call !== "deploy.sh prod preflight",
-			),
+	assert.equal(h.receipt().preflight, "measured");
+	assert.ok(h.calls().includes("deploy.sh prod preflight"));
+});
+
+test("Apply rejects a different executor tree in the verified native Plan before preflight", (t) => {
+	const h = harness({ acceptance: true, preflightReady: false });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	const receiptPath = join(h.env().RUNNER_TEMP, "deploy-receipt.json");
+	const planned = h.receipt();
+	writeFileSync(
+		receiptPath,
+		JSON.stringify({
+			...planned,
+			preflightTool: { ...planned.preflightTool, treeSha: "1".repeat(40) },
+		}),
+	);
+	const artifact = h.uploadAdministratorPlan();
+	assert.equal(h.run("apply", { ...deployApply, ...artifact }), 1);
+	assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE/u);
+	assert.ok(!h.calls().includes("deploy.sh prod preflight"));
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
 	);
 });
 

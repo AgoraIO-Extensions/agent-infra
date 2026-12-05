@@ -10,6 +10,7 @@ import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple } from "./preflight-attempts.ts";
 import { recordProtectedLegacyCutover } from "./production-preflight-cutover.ts";
+import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
 import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
@@ -73,6 +74,7 @@ export type Receipt = {
 	accept?: AcceptanceResult;
 	preflight?: "reuse" | "import" | "required" | "measured";
 	preflightMeasurementKeys?: string[];
+	preflightTool?: PreflightToolSource;
 	recovery?: {
 		original: { run: number; attempt: number; executor: string; helmCommit: string; artifacts: Array<{ id: number; digest: string }> };
 		helm: ReturnType<typeof restorePublicationPlan>["helm"];
@@ -976,8 +978,11 @@ function connect(context: Context): void {
 	if (needs.build) {
 		const filters = ["--filter", "@agent-infra/model-catalog..."];
 		if (lane.standardTemplateRegistry !== undefined) filters.push("--filter", "@agent-infra/image-registry...");
-		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...filters], { env, cwd: context.source });
-		capture(context, "pnpm", [...filters, "run", "build"], { env, cwd: context.source });
+		const readsMeasurements = ["deploy", "diff", "verify"].includes(context.inputs.command);
+		const worker = readsMeasurements ? ["--filter", "@agent-infra/platform-worker..."] : [];
+		const runtime = readsMeasurements ? ["--filter", "@agent-infra/agent-runtime..."] : [];
+		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...filters, ...worker], { env, cwd: context.source });
+		capture(context, "pnpm", [...filters, ...runtime, "run", "build"], { env, cwd: context.source });
 	}
 
 }
@@ -1005,25 +1010,26 @@ async function bindProductionMeasurement(context: Context, tuples: MeasurementTu
 	if (plan.kind !== "agent-infra-production-deploy" || plan.schemaVersion !== 1 || plan.phase !== "plan" ||
 		plan.command !== "deploy" || !plan.passed || !isDeepStrictEqual(plan.run, run) || plan.helmCommit !== context.receipt.helmCommit ||
 		plan.sourceSha !== sourceCommit || plan.preflight !== "required" || plan.approval?.reasons.join(",") !== (context.env.PLANNED_REASONS ?? "") ||
+		!context.receipt.preflightTool || !isDeepStrictEqual(plan.preflightTool, context.receipt.preflightTool) ||
 		!context.receipt.preflightMeasurementKeys?.length || !isDeepStrictEqual(plan.preflightMeasurementKeys, context.receipt.preflightMeasurementKeys) ||
 		(plan.approval.required && context.env.APPROVAL_RESULT !== "success"))
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the measurement is outside the original production Plan");
-	try {
-		capture(context, "git", ["--no-replace-objects", "-C", context.source, "cat-file", "-e", `${sourceCommit}:deploy/ack/template-preflight-submit.ts`]);
-		const app = await import(pathToFileURL(join(context.source, "deploy/ack/template-model-preflight.mjs")).href);
-		if (app.productionPreflightProtocolVersion !== 1) throw new Error();
-	} catch {
-		throw new DeployError("DEPLOY_PREFLIGHT_SOURCE_UNSUPPORTED", "the selected published App cannot run protected measurements");
-	}
+
 	const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
 	if (typeof identity?.username !== "string" || !identity.username)
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the executing production identity is unavailable");
 	const store = createPreflightAttemptStore(baselineKubectl(context));
 	const cutover = "agent-infra/environments/prod/template-preflight-cutover.json";
-	if (existsSync(join(context.helm, cutover))) {
+	const unresolved = [];
+	for (const tuple of tuples) {
+		if ((await store.read(tuple)).status === "legacy-unverified") unresolved.push(tuple);
+	}
+	if (unresolved.length && existsSync(join(context.helm, cutover))) {
 		try {
 			const source = capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${context.receipt.helmCommit}:${cutover}`], { secret: true });
-			await recordProtectedLegacyCutover(JSON.parse(source), GITHUB_SHA, tuples, reader, store);
+			await recordProtectedLegacyCutover(JSON.parse(source), GITHUB_SHA, unresolved, reader, store,
+				() => capture(context, "kubectl", ["--request-timeout=30s", "-n", productionNamespace,
+					"get", "pods,jobs", "-o", "json"], { secret: true }));
 		} catch (error) {
 			appendFileSync(context.log, `\nLegacy preflight cutover: ${error instanceof Error ? error.message : "unknown"}\n`);
 			throw new DeployError("DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED", "the original production measurement cutover could not be confirmed");
@@ -1036,9 +1042,9 @@ async function bindProductionMeasurement(context: Context, tuples: MeasurementTu
 	}
 	const file = join(context.work, "preflight-protection.json");
 	writeFileSync(file, JSON.stringify({
-		schemaVersion: 1, run: run.id, attempt: run.attempt, planSha256: planDigest,
+		schemaVersion: 2, run: run.id, attempt: run.attempt, planSha256: planDigest,
 		approvalRef: plan.approval.required ? `approval-${run.id}-${run.attempt}` : null,
-		sourceCommit, executorSha: GITHUB_SHA,
+		sourceCommit, tool: context.receipt.preflightTool,
 		measurementKeys: plan.preflightMeasurementKeys,
 		authorizationRevision: createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex"),
 	}), { mode: 0o400, flag: "wx" });
@@ -1139,7 +1145,13 @@ function preparation(context: Context) {
 	const retained = profilesMatch && checked.retained;
 	context.receipt.preflight = current && retained ? (selected ? "reuse" : "import") : "required";
 	const measurementTuples = checked.measurementTuples ?? [];
-	if (context.inputs.command === "deploy" && !verifying && (!current || !retained) && measurementTuples.length) {
+	if (context.inputs.command === "deploy" && !verifying && (!current || !retained)) {
+		const toolSource = context.env.GITHUB_SHA;
+		const toolTree = context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE;
+		if (!toolSource || !sha40.test(toolSource) || !toolTree || !sha40.test(toolTree) ||
+			checked.protectedToolProtocolVersion !== productionPreflightProtocolVersion || !measurementTuples.length)
+			throw new DeployError("DEPLOY_PREFLIGHT_SOURCE_UNSUPPORTED", "the selected deployment inputs do not bind a protected measurement tool");
+		context.receipt.preflightTool = { sourceSha: toolSource, treeSha: toolTree, protocolVersion: productionPreflightProtocolVersion };
 		const keys = measurementTuples.map(tuple => {
 			if (tuple.appSource !== source) throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "a planned measurement is outside the selected published App");
 			return measurementTupleKey(tuple);
@@ -1157,11 +1169,12 @@ function preparation(context: Context) {
 			if (!current || !retained) {
 				if (!context.env.AGENT_INFRA_RELAY_KEY_FILE)
 					throw new DeployError("DEPLOY_PREFLIGHT_RELAY_MISSING", "preflight needs its protected Relay key");
-				// The real-model runner imports the selected Worker's pod builders and the built runtime.
+				// The measured App's pure helpers and the executor's runner use separate lockfile closures.
 				const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
+				const cwd = context.env.GITHUB_WORKSPACE!;
 				capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
-					"--filter", "@agent-infra/platform-worker..."], { env, cwd: context.source });
-				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "run", "build"], { env, cwd: context.source });
+					"--filter", "@agent-infra/platform-worker...", "--filter", "@agent-infra/model-catalog..."], { env, cwd });
+				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "--filter", "@agent-infra/model-catalog...", "run", "build"], { env, cwd });
 				if (!profilesMatch) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
 				const admitProtectedMeasurement = async () => {
 					admitMeasurement();

@@ -23,11 +23,11 @@ import {addPiCompanion} from "../../apps/platform-worker/src/pi-pod.ts";
 import { containerBoundaryAttestationV1, sessionScopeAttestationV1 } from "../../apps/platform-worker/src/container-boundary-attestation.ts";
 import { createWorkerRuntimeGrantSignerV4 } from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
 import { RuntimePrivateRelayKeyFieldV1Schema, RuntimeOperationResponseV4Schema, RuntimeSubmitTurnRequestV4Schema, runtimeRequestSigningPayloadV4 } from "../../packages/contracts/src/runtime/index.ts";
-import { noteProtectedAdoption, prepareProtectedMeasurement, projectProductionMeasurement, protectedEvidenceFiles } from "./production-template-measurement.ts";
-import { bindProtectedPreflightChild, createProtectedPreflightSubmit } from "./template-preflight-submit.ts";
+import { noteProtectedAdoption, prepareProtectedMeasurement, projectProductionMeasurement, protectedEvidenceFiles, readProductionPreflightProtection } from "./production-template-measurement.ts";
+import { bindProtectedPreflightChild, createProtectedPreflightSubmit, requireProtectedRuntimeV4 } from "./template-preflight-submit.ts";
 
 const runner = join(import.meta.dirname, "template-model-preflight-runner.mts");
-export const productionPreflightProtocolVersion = 1;
+export { productionPreflightProtocolVersion } from "./production-template-measurement.ts";
 const templates = new Set(["codex", "claude", "opencode", "pi"]);
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 const sourcePattern = /^[a-f0-9]{40}$/u;
@@ -940,13 +940,55 @@ export function assertCodexPreflightPurpose(job, trialImage, recoveryActiveImage
 			"PREFLIGHT_TRIAL_JOB_INVALID");
 }
 
+async function runProductionTemplatePreflight(input) {
+	const { proof, appDirectory } = await readProductionPreflightProtection();
+	const toolDirectory = await realpath(fileURLToPath(new URL("../..", import.meta.url)));
+	const git = (directory, args) => execFileSync("git", ["--no-replace-objects", "-C", directory, ...args], {
+		encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
+	}).trim();
+	assert(toolDirectory === await realpath(process.env.GITHUB_WORKSPACE) &&
+		git(toolDirectory, ["write-tree"]) === proof.tool.treeSha, "PREFLIGHT_PROTECTED_TOOL_DRIFT");
+	git(toolDirectory, ["diff-files", "--quiet", "--"]);
+	assert(await realpath(appDirectory) === await realpath(process.env.AGENT_INFRA_SOURCE_WORKTREE) &&
+		git(appDirectory, ["rev-parse", "HEAD"]) === proof.sourceCommit, "PREFLIGHT_PROTECTED_APP_DRIFT");
+	git(appDirectory, ["diff", "--quiet", "HEAD", "--"]);
+
+	const { job: requestedJob, ...candidate } = input;
+	assert(requestedJob?.namespace === "agent-infra" && requestedJob.sourceCommit === proof.sourceCommit &&
+		requestedJob.worktree === appDirectory && requestedJob.kubeconfig === process.env.KUBECONFIG &&
+		requestedJob.relayKeyFile === process.env.AGENT_INFRA_RELAY_KEY_FILE,
+		"PREFLIGHT_PROTECTED_APP_DRIFT");
+	const [app, validation] = await Promise.all([
+		import(pathToFileURL(join(appDirectory, "deploy/ack/template-model-preflight.mjs")).href),
+		import(pathToFileURL(join(appDirectory, "deploy/ack/template-validation.mjs")).href),
+	]);
+	assert([app.validateTemplatePreflightJob, app.prepareDeployedTemplatePreflightJob,
+		app.renderTemplatePreflightPod, validation.templatePreflightValidationReceipt].every(fn => typeof fn === "function"),
+		"PREFLIGHT_PROTECTED_APP_UNSUPPORTED");
+	const planned = candidate.compute === undefined ? { job: app.validateTemplatePreflightJob(requestedJob) } :
+		app.prepareDeployedTemplatePreflightJob({ job: requestedJob, ...candidate });
+	const checked = candidate.compute === undefined ? { job: validateTemplatePreflightJob(requestedJob) } :
+		prepareDeployedTemplatePreflightJob({ job: requestedJob, ...candidate });
+	assert.deepEqual(planned, checked, "PREFLIGHT_PROTECTED_APP_DRIFT");
+	await runTemplatePreflight(planned.job, false, false, undefined, undefined, candidate.compute?.agent, {
+		render(inputs) {
+			const rendered = app.renderTemplatePreflightPod(inputs);
+			assert.deepEqual(rendered, renderTemplatePreflightPod(inputs), "PREFLIGHT_PROTECTED_APP_DRIFT");
+			return rendered;
+		},
+		validationReceipt: validation.templatePreflightValidationReceipt,
+	});
+	return templatePreflightPassed(planned.job);
+}
+
 const hashText = (text) => createHash("sha256").update(text).digest("hex");
 
 export function measurementTupleForPreflightJob(job, target, agentCompute) {
 	return projectProductionMeasurement(job, target, templatePreflightJobCapacityPolicy(job), agentCompute);
 }
 
-async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, recoveryActiveImage, agentCompute) {
+async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, recoveryActiveImage, agentCompute, productionApp) {
+	assert(job.namespace !== "agent-infra" || productionApp, "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
 	const trialImage = activeCodexTrialImage(job.namespace, job.kubeconfig);
 	if (trialRequested) assert(trialImage, "PREFLIGHT_TRIAL_WORKER_INVALID");
 	assertCodexPreflightPurpose(job, trialImage, recoveryActiveImage);
@@ -1004,7 +1046,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			reasoningLevels: [job.reasoningLevel, "high"].filter((value, index, values) => values.indexOf(value) === index),
 		}],
 	});
-	const rendered = renderTemplatePreflightPod({ job, owner, publicKey, modelConfig, serviceToken, textOnly: Boolean(trialImage) });
+	const rendered = (productionApp?.render ?? renderTemplatePreflightPod)({ job, owner, publicKey, modelConfig, serviceToken, textOnly: Boolean(trialImage) });
 	const { pod, binding, pvc, serviceAccount, networkPolicy, attestation } = rendered;
 	let portForward;
 	let preserveOriginal = false;
@@ -1193,6 +1235,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				if (typeof verified === "number") return 1;
 				assert(verified?.podUid && verified.podUid === measurementPod.metadata.uid, "PREFLIGHT_POD_IDENTITY_DRIFT");
 				portForward = await startPortForward();
+				if (protectedMeasurement) await requireProtectedRuntimeV4(runnerJob.runtimeBaseUrl, serviceToken);
 				await new Promise((resolve, reject) => child.send("port-forward-ready", error => error ? reject(error) : resolve()));
 				return await exited;
 			} finally {
@@ -1223,7 +1266,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			!Number.isSafeInteger(measured.modelOperationCount) || measured.modelOperationCount < 1)
 			throw new Error("CAPACITY_MEASUREMENT_INVALID");
 		await writeFile(join(job.outputDirectory, "template-model-validation.receipt.json"),
-			JSON.stringify(templatePreflightValidationReceipt({ ...measured, ...(validationTarget ? { validationTarget } : {}) })) + "\n",
+			JSON.stringify((productionApp?.validationReceipt ?? templatePreflightValidationReceipt)({ ...measured, ...(validationTarget ? { validationTarget } : {}) })) + "\n",
 			{ mode: 0o600, flag: "wx" });
 		if (pvc) {
 			const instances = (value) => value.status.containerStatuses.map((item) => [item.name, item.containerID]).sort();
@@ -1334,26 +1377,33 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) try {
 	const path = process.argv[2];
-	if (!path) throw new Error("JOB_REQUIRED");
-	const scope = process.argv[3];
-	const recovery = scope === "--codex-recovery-candidate";
-	assert(process.argv.length <= 4 && (scope === undefined || scope === "--codex-trial" || scope === "--retained-native-eci" || recovery), "PREFLIGHT_TRIAL_JOB_INVALID");
-	if (recovery) {
-		const { assertMaintenanceSource } = await import("./isolated-maintenance.ts");
-		assertMaintenanceSource(process.env);
-		assert(process.env.ACK_4405_COMMAND === "qualify-codex-recovery" && process.env.ACK_4405_ACTIVE_CODEX_IMAGE,
-			"PREFLIGHT_TRIAL_JOB_INVALID");
+	if (path === "--production-job") {
+		assert(process.argv.length === 4, "JOB_REQUIRED");
+		const input = JSON.parse(await privateFile(process.argv[3], "JOB"));
+		const result = await runProductionTemplatePreflight(input);
+		process.stdout.write(JSON.stringify(result) + "\n");
+	} else {
+		if (!path) throw new Error("JOB_REQUIRED");
+		const scope = process.argv[3];
+		const recovery = scope === "--codex-recovery-candidate";
+		assert(process.argv.length <= 4 && (scope === undefined || scope === "--codex-trial" || scope === "--retained-native-eci" || recovery), "PREFLIGHT_TRIAL_JOB_INVALID");
+		if (recovery) {
+			const { assertMaintenanceSource } = await import("./isolated-maintenance.ts");
+			assertMaintenanceSource(process.env);
+			assert(process.env.ACK_4405_COMMAND === "qualify-codex-recovery" && process.env.ACK_4405_ACTIVE_CODEX_IMAGE,
+				"PREFLIGHT_TRIAL_JOB_INVALID");
+		}
+		const job = validateTemplatePreflightJob(JSON.parse(await privateFile(path, "JOB")));
+		assert(job.retainedNativeEci === undefined, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
+		let result;
+		if (scope === "--retained-native-eci") result = await runRetainedNativePreflight(job);
+		else {
+			await runTemplatePreflight(job, scope !== undefined, false, undefined,
+				recovery ? process.env.ACK_4405_ACTIVE_CODEX_IMAGE : undefined);
+			result = templatePreflightPassed(job);
+		}
+		process.stdout.write(JSON.stringify(result) + "\n");
 	}
-	const job = validateTemplatePreflightJob(JSON.parse(await privateFile(path, "JOB")));
-	assert(job.retainedNativeEci === undefined, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
-	let result;
-	if (scope === "--retained-native-eci") result = await runRetainedNativePreflight(job);
-	else {
-		await runTemplatePreflight(job, scope !== undefined, false, undefined,
-			recovery ? process.env.ACK_4405_ACTIVE_CODEX_IMAGE : undefined);
-		result = templatePreflightPassed(job);
-	}
-	process.stdout.write(JSON.stringify(result) + "\n");
 } catch (error) {
 	process.stderr.write(`${error instanceof Error && /^[A-Z0-9_]+$/u.test(error.message) ? error.message : "ACK_TEMPLATE_PREFLIGHT_FAILED"}\n`);
 	process.exitCode = 1;

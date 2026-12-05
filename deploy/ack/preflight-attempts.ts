@@ -37,6 +37,7 @@ export type MeasurementTuple = {
 	configurationHash: string;
 };
 
+export type PreflightToolSource = { sourceSha: string; treeSha: string; protocolVersion: 1 };
 type Origin = {
 	run: string;
 	attempt: string;
@@ -46,6 +47,7 @@ type Origin = {
 	authorizationRevision: string;
 	validationId: string;
 	evidenceRef: string;
+	tool?: PreflightToolSource;
 };
 
 type SubmissionIdentity = { podUid: string; podName?: string; jobUid?: string; validationSessionId: string; operationId: string; requestDigest: string };
@@ -134,8 +136,12 @@ function validateOrigin(origin: Origin) {
 		run: decimal, attempt: decimal, planSha256: sha256, principalRef: reference,
 		authorizationRevision: reference, validationId: reference, evidenceRef: reference,
 	});
-	assert(Object.keys(origin).length === 8 && (origin.approvalRef === null ||
+	assert(Object.keys(origin).length === 8 + Number(origin.tool !== undefined) && (origin.approvalRef === null ||
 		typeof origin.approvalRef === "string" && reference.test(origin.approvalRef)), "PREFLIGHT_ATTEMPT_ORIGIN_INVALID");
+	if (origin.tool !== undefined) {
+		validFields(origin.tool, { sourceSha: sha40, treeSha: sha40 });
+		assert(Object.keys(origin.tool).length === 3 && origin.tool.protocolVersion === 1, "PREFLIGHT_ATTEMPT_ORIGIN_INVALID");
+	}
 }
 
 function validateSubmission(actual: SubmissionIdentity) {

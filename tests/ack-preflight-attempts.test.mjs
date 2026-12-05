@@ -13,6 +13,7 @@ import { recordProtectedLegacyCutover } from "../deploy/ack/production-preflight
 import {
 	bindProtectedPreflightChild,
 	createProtectedPreflightSubmit,
+	requireProtectedRuntimeV4,
 } from "../deploy/ack/template-preflight-submit.ts";
 
 const tuple = {
@@ -294,7 +295,7 @@ test("a legacy attempt with a known origin keeps its pointer for read-only recon
 	});
 });
 
-test("a cutover declaration cannot release the tuple while its original writer job is still live", async () => {
+test("cutover requires native history and waits for the original sender Pod to retire", async () => {
 	const { request } = secret();
 	const store = createPreflightAttemptStore(request);
 	const oldSha = "7".repeat(40);
@@ -304,12 +305,37 @@ test("a cutover declaration cannot release the tuple while its original writer j
 		kind: "agent-infra-production-preflight-cutover",
 		executorSha,
 		...cutover,
-		legacyRuns: [{ run: 120, attempt: 1, executorSha: oldSha }],
+		legacyRuns: [
+			{
+				run: 120,
+				attempt: 1,
+				executorSha: oldSha,
+				receipt: { phase: "apply", id: 12, digest: `sha256:${"a".repeat(64)}` },
+			},
+		],
 		measurements: { [measurementTupleKey(tuple)]: "no-prior-attempt" },
 		unknownRanges: [],
 	};
 	let status = "in_progress";
+	let hasSender = true;
 	const native = {
+		readVerified(run, name, file) {
+			assert.deepEqual(
+				[run, name, file],
+				[120, "deploy-apply-receipt-1", "deploy-receipt.json"],
+			);
+			return {
+				id: 12,
+				digest: `sha256:${"a".repeat(64)}`,
+				run: { id: 120, head_sha: oldSha, head_branch: "main" },
+				text: JSON.stringify({
+					schemaVersion: 1,
+					kind: "agent-infra-production-deploy",
+					phase: "apply",
+					run: { id: "120", attempt: "1" },
+				}),
+			};
+		},
 		json(path) {
 			if (path.startsWith("actions/workflows/"))
 				return { id: 10, path: ".github/workflows/deploy-production.yml" };
@@ -327,19 +353,41 @@ test("a cutover declaration cannot release the tuple while its original writer j
 			};
 		},
 	};
+	const listResources = () =>
+		JSON.stringify({
+			kind: "List",
+			items: hasSender
+				? [
+						{
+							kind: "Pod",
+							metadata: {
+								name: "ack-preflight-codex-original",
+								namespace: "agent-infra",
+								uid: "original",
+							},
+						},
+					]
+				: [],
+		});
+	const reconcile = () =>
+		recordProtectedLegacyCutover(
+			proof,
+			executorSha,
+			[tuple],
+			native,
+			store,
+			listResources,
+		);
 	await assert.rejects(
-		recordProtectedLegacyCutover(proof, executorSha, [tuple], native, store),
+		reconcile(),
 		/PREFLIGHT_CUTOVER_ORIGINAL_RUN_UNCONFIRMED/u,
 	);
 	assert.equal((await store.read(tuple)).status, "legacy-unverified");
 	status = "completed";
-	await recordProtectedLegacyCutover(
-		proof,
-		executorSha,
-		[tuple],
-		native,
-		store,
-	);
+	await assert.rejects(reconcile(), /PREFLIGHT_CUTOVER_LEGACY_SENDER_LIVE/u);
+	assert.equal((await store.read(tuple)).status, "legacy-unverified");
+	hasSender = false;
+	await reconcile();
 	assert.equal((await store.read(tuple)).status, "available");
 });
 
@@ -627,6 +675,41 @@ test("success and the actual adoption files survive a lost terminal CAS response
 	assert.equal(
 		(await first.renewCompleted(tuple, newOrigin, submission.ref)).status,
 		"existing",
+	);
+});
+
+test("the bound Runtime recognizes V4 submit and original-result reads without acquiring a send slot", async (t) => {
+	const routes = [];
+	let routeFailure = false;
+	const runtime = createServer(async (request, response) => {
+		assert.equal(request.method, "POST");
+		let body = "";
+		for await (const data of request) body += data;
+		assert.equal(body, "null");
+		routes.push(request.url);
+		const supported = !(routeFailure && request.url.endsWith("/events/read"));
+		response.writeHead(supported ? 400 : 404, {
+			"content-type": "application/json",
+		});
+		response.end(
+			JSON.stringify({
+				schemaVersion: 1,
+				code: supported ? "RUNTIME_REQUEST_INVALID" : "NOT_FOUND",
+			}),
+		);
+	});
+	await new Promise((resolve) => runtime.listen(0, "127.0.0.1", resolve));
+	t.after(() => runtime.close());
+	const origin = `http://127.0.0.1:${runtime.address().port}`;
+	await requireProtectedRuntimeV4(origin, "synthetic-runtime-probe");
+	assert.deepEqual(routes, [
+		"/internal/runtime/v4/turns",
+		"/internal/runtime/v4/events/read",
+	]);
+	routeFailure = true;
+	await assert.rejects(
+		requireProtectedRuntimeV4(origin, "synthetic-runtime-probe"),
+		/PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED/u,
 	);
 });
 
