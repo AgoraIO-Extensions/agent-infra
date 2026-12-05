@@ -1802,7 +1802,13 @@ async function forwardProductionPublication(context: Context) {
 		context.receipt.version === version && isDeepStrictEqual(context.receipt.publication, publication) &&
 		context.liveEnvironmentCommit === original.plan.helmCommit, "current production App, approved images or deployed revision changed");
 	git(["fetch", "--quiet", "--depth", "1", "origin", administrator.helmCommit]);
-	const environmentChanges = git(["diff", "--name-only", administrator.helmCommit, "HEAD", "--", "agent-infra"]).trim().split("\n").sort();
+	const previewConfigurationPaths = new Set([
+		"agent-infra/.secrets/p1/config/api/configuration.mjs",
+		"agent-infra/.secrets/p1/config/worker/configuration.mjs",
+	]);
+	// Compare both sides of a rename so a removed production source cannot disappear behind a preview destination.
+	const environmentChanges = git(["diff", "--name-only", "--no-renames", "-z", administrator.helmCommit, "HEAD", "--", "agent-infra"])
+		.split("\0").filter(path => path && !previewConfigurationPaths.has(path)).sort();
 	forwardCheck(isDeepStrictEqual(environmentChanges, [forwardDeclarationPath, forwardValuesPath].sort()),
 		"private release source changed outside the reviewed declaration and values");
 	const adminRaw = show(administrator.helmCommit, administratorDeclarationPath);

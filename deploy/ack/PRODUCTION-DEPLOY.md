@@ -90,6 +90,7 @@ gh workflow run deploy-production.yml --ref main -f command=deploy -f publicatio
 ```
 
 Plan 从正式准备回执和各就绪 API 的实际目录建立前序，核对现有四项和新 Codex 的绑定及原测量。
+Plan 锁定私有 main，允许独立 p1 的 API 和 Worker 配置并行更新，并精确核对两条获批生产输入路径。
 Plan 和 Apply 在部署写入前使用既有 TLS 签名入口读取原发布状态，并与持久记录核对。
 Apply 经过 `production-approval` 后，在首写前复核同一计划。计划冻结常规 Helm Hook Job 及其 Pod 的实际身份与内容、
 两份迁移账本、目录数据库三个对象的直接授权和桶版本控制，并记录正向和回退的 Helm history 写入。

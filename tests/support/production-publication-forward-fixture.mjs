@@ -1005,11 +1005,19 @@ async function runCommand(f, tool, args) {
 	const cmd = args.join(" ");
 	const drift = process.env.FORWARD_DRIFT;
 	if (tool === "git") {
-		if (args[2] === "diff" && args.includes("--name-only"))
-			say(
-				"agent-infra/environments/prod/publication-forward.json\nagent-infra/values-prod.yaml\n",
-			);
-		else if (
+		if (args[2] === "diff" && args.includes("--name-only")) {
+			const paths = [
+				"agent-infra/environments/prod/publication-forward.json",
+				"agent-infra/values-prod.yaml",
+				"agent-infra/.secrets/p1/config/api/configuration.mjs",
+				"agent-infra/.secrets/p1/config/worker/configuration.mjs",
+			];
+			// Without --no-renames, the existing preview destination can hide the removed production source.
+			if (drift === "production-path" && args.includes("--no-renames"))
+				paths.push("agent-infra/.secrets/prod/config/api/configuration.mjs");
+			const separator = args.includes("-z") ? "\0" : "\n";
+			say(paths.join(separator) + separator);
+		} else if (
 			args[2] === "show" &&
 			args[3]?.endsWith("publication-forward.json")
 		)

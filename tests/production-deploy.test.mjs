@@ -1322,12 +1322,14 @@ for (const lostWorkerResponse of [false, true])
 		};
 		for (const drift of lostWorkerResponse
 			? []
-			: ["tls", "hook-permission", "server-diff"]) {
+			: ["production-path", "tls", "hook-permission", "server-diff"]) {
 			assert.equal(h.run("plan", { ...input, FORWARD_DRIFT: drift }), 1);
 			assert.ok(!events().includes("helm upgrade"));
 			assert.match(
 				h.receipt().error,
 				{
+					"production-path":
+						/private release source changed outside the reviewed declaration and values/u,
 					tls: /signed publication status is unavailable/u,
 					"hook-permission": /exact Helm write set/u,
 					"server-diff": /native Helm diff disagrees/u,
