@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
-import { measurementTupleKey, type createPreflightAttemptStore, type MeasurementTuple } from "./preflight-attempts.ts";
+import { measurementTupleKey, type createPreflightAttemptStore, type MeasurementTuple, type LegacyMeasurementEvidence } from "./preflight-attempts.ts";
 
 type LegacyRange = Parameters<ReturnType<typeof createPreflightAttemptStore>["recordLegacyUnknownRange"]>[0];
 type Cutover = {
@@ -38,7 +39,8 @@ function confirmLegacySendersRetired(raw: string, tuples: MeasurementTuple[]) {
 
 /** The input is supplied by the protected, reviewed private main, after original sender retirement. */
 export async function recordProtectedLegacyCutover(input: unknown, executorSha: string, tuples: MeasurementTuple[],
-	reader: ReturnType<typeof previewArtifactReader>, store: ReturnType<typeof createPreflightAttemptStore>, listResources: () => string) {
+	reader: ReturnType<typeof previewArtifactReader>, store: ReturnType<typeof createPreflightAttemptStore>,
+	listResources: () => string, verifyLegacyEntry: (legacySource: string) => boolean) {
 	const cutover = input as Cutover;
 	assert(cutover?.schemaVersion === 1 && cutover.kind === "agent-infra-production-preflight-cutover" &&
 		cutover.executorSha === executorSha && /^[a-zA-Z0-9][-a-zA-Z0-9._:]{0,127}$/u.test(cutover.boundaryRef) &&
@@ -46,6 +48,10 @@ export async function recordProtectedLegacyCutover(input: unknown, executorSha: 
 		cutover.legacyRuns.length > 0 && cutover.legacyRuns.length <= 100 &&
 		Array.isArray(cutover.unknownRanges) && typeof cutover.measurements === "object" && cutover.measurements &&
 		!Array.isArray(cutover.measurements), "PREFLIGHT_CUTOVER_INVALID");
+	const oldSources = [...new Set(cutover.legacyRuns.map(run => run.executorSha))];
+	assert(oldSources.every(source => /^[a-f0-9]{40}$/u.test(source) && source !== executorSha && verifyLegacyEntry(source)),
+		"PREFLIGHT_CUTOVER_LEGACY_ENTRY_UNCONFIRMED");
+	const history: { evidence: LegacyMeasurementEvidence; source?: string; couldSubmit: boolean; measurementKeys?: string[] }[] = [];
 	const workflow = reader.json("actions/workflows/deploy-production.yml");
 	assert(Number.isSafeInteger(workflow.id) && workflow.path === ".github/workflows/deploy-production.yml", "PREFLIGHT_CUTOVER_INVALID");
 	for (const legacy of cutover.legacyRuns) {
@@ -68,14 +74,48 @@ export async function recordProtectedLegacyCutover(input: unknown, executorSha: 
 		assert(original.schemaVersion === 1 && original.kind === "agent-infra-production-deploy" &&
 			original.phase === receipt.phase && original.run?.id === String(legacy.run) &&
 			original.run?.attempt === String(legacy.attempt), "PREFLIGHT_CUTOVER_ORIGINAL_RUN_UNCONFIRMED");
+		const didNotReachApply = receipt.phase === "plan" && !jobs.jobs.some((job: { name?: string; conclusion?: string }) =>
+			job.name === "Apply" && job.conclusion !== "skipped");
+		const originalCommand = original.command;
+		const readOnly = ["diff", "status", "verify", "rollback", "accept"].includes(originalCommand);
+		const noMeasurementStep = Array.isArray(original.steps) && original.steps.every((step: { name?: string }) =>
+			typeof step.name === "string" && !step.name.includes("preflight"));
+		const reused = originalCommand === "deploy" && receipt.phase === "apply" && noMeasurementStep &&
+			["reuse", "import"].includes(original.preflight);
+		const source = /^[a-f0-9]{40}$/u.test(original.sourceSha) ? original.sourceSha : undefined;
+		const keys = original.preflightMeasurementKeys;
+		history.push({
+			evidence: { run: String(legacy.run), attempt: String(legacy.attempt), executorSha: legacy.executorSha,
+				id: String(receipt.id), digest: receipt.digest },
+			source,
+			couldSubmit: !(didNotReachApply || readOnly || reused),
+			...(Array.isArray(keys) && keys.length > 0 && keys.every(key => typeof key === "string" && /^[a-f0-9]{64}$/u.test(key)) &&
+				{ measurementKeys: keys }),
+		});
 	}
 	confirmLegacySendersRetired(listResources(), tuples);
-	const evidence = { boundaryRef: cutover.boundaryRef, evidenceSha256: cutover.evidenceSha256 };
-	for (const scope of cutover.unknownRanges) await store.recordLegacyUnknownRange(scope, evidence);
+	const boundary = { boundaryRef: cutover.boundaryRef, evidenceSha256: cutover.evidenceSha256 };
+	const derivedRanges = new Map<string, LegacyRange>();
+	const bindings: Parameters<typeof store.recordLegacyCutover>[0] = [];
 	for (const tuple of tuples) {
 		if ((await store.read(tuple)).status !== "legacy-unverified") continue;
-		const outcome = cutover.measurements[measurementTupleKey(tuple)];
-		assert(outcome === "no-prior-attempt" || outcome === "unknown", "PREFLIGHT_CUTOVER_MEASUREMENT_UNCONFIRMED");
-		await store.recordLegacyResolution(tuple, { ...evidence, outcome });
+		const key = measurementTupleKey(tuple);
+		const requested = cutover.measurements[key];
+		assert(requested === "no-prior-attempt" || requested === "unknown", "PREFLIGHT_CUTOVER_MEASUREMENT_UNCONFIRMED");
+		const overlapping = history.filter(run => run.couldSubmit && (!run.source || run.source === tuple.appSource) &&
+			(!run.measurementKeys || run.measurementKeys.includes(key)));
+		const outcome = requested === "unknown" || overlapping.length ? "unknown" : "no-prior-attempt";
+		const originals = (overlapping.length ? overlapping : history).map(run => run.evidence);
+		const evidenceSha256 = createHash("sha256").update(JSON.stringify([boundary, key, outcome, originals])).digest("hex");
+		bindings.push({ tuple, evidence: { boundaryRef: boundary.boundaryRef, evidenceSha256, outcome, history: originals } });
+		for (const run of overlapping) {
+			if (run.measurementKeys) continue;
+			const scope = {
+				clusterUid: tuple.clusterUid, namespaceUid: tuple.namespaceUid, installationId: tuple.installationId,
+				...(run.source && { appSource: run.source }),
+			};
+			derivedRanges.set(JSON.stringify(scope), scope);
+		}
 	}
+	await store.recordLegacyCutover(bindings, [...cutover.unknownRanges, ...derivedRanges.values()].map(scope => ({ scope, evidence: boundary })));
 }

@@ -2,16 +2,16 @@
 // Platform data, register templates, or publish releases. Run only against a
 // separately started, explicitly owned template-model validation container.
 import { paseoTemplateBinding, paseoTemplateEvidence } from "./paseo-template.mjs";
-import { createHash, createPrivateKey, randomUUID } from "node:crypto";
+import { createHash, createPrivateKey, randomUUID, type KeyObject } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { readFile, mkdir, open, writeFile, lstat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { CODEX_SESSION_EXECUTOR_BINDING_ENV, parseCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
 import * as contracts from "../../packages/contracts/src/runtime/index.ts";
 import {createWorkerRuntimeGrantSignerV4} from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
 import { createTemplateExecutionRenewal } from "./template-execution-renewal.mts";
-import { requestProtectedPreflightSubmit } from "./template-preflight-submit.ts";
 import { assertTemplatePreflightPlacement, observedPreflightComputeInstance, observedTrialEciInstance, readTemplateServiceToken } from "./template-model-preflight.mjs";
 import { workloadControlResourcesEqualV1, withoutAcsStorageDefaultV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
@@ -29,17 +29,19 @@ async function privateFile(path: string) {
 		stat.uid !== process.getuid?.()) fail();
 	return readFile(path, "utf8");
 }
-async function run() {
-	const managedForward = process.argv.length === 4 && process.argv[3] === "--managed-port-forward";
-	if (!managedForward && process.argv.length !== 3) fail();
-	const jobPath = process.argv[2];
+type ProtectedRun = {
+	signingKey: KeyObject;
+	startForward(podUid: string): Promise<void>;
+	submit(request: contracts.RuntimeSubmitTurnRequestV4): Promise<unknown>;
+};
+
+export async function runTemplatePreflightRuntime(jobPath: string, managedForward: boolean, protection?: ProtectedRun) {
 	const jobBytes = await privateFile(jobPath);
 	const c = JSON.parse(jobBytes);
 	const protectedSubmit = c.namespace === "agent-infra";
-	if (protectedSubmit && (process.env.AGENT_INFRA_PRODUCTION_PHASE !== "apply" || !managedForward ||
-		!/^template-validation-[a-z0-9-]+$/u.test(c.protectedValidationId ?? "") || c.relayKeyFile !== undefined ||
-		process.env.AGENT_INFRA_RELAY_KEY_FILE !== undefined || process.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE !== undefined ||
-		process.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE !== undefined)) fail();
+	if (protectedSubmit !== Boolean(protection) || (protection &&
+		(process.env.AGENT_INFRA_PRODUCTION_PHASE !== "apply" || !/^template-validation-[a-z0-9-]+$/u.test(c.protectedValidationId ?? "") ||
+			c.relayKeyFile !== undefined || c.grantPrivateKeyFile !== undefined))) fail();
 	if (c.schemaVersion !== 1 || typeof c.kubeconfig !== "string" || !isAbsolute(c.kubeconfig) || typeof c.namespace !== "string" || c.scope !== "isolated-template-real-model" ||
 		!['codex','claude','opencode','pi'].includes(c.templateId) || !c.operatorApprovalRef ||
 		!isAbsolute(c.worktree) || !isAbsolute(c.outputDirectory) ||
@@ -140,21 +142,22 @@ async function run() {
 		const actualBinding = pod.spec.containers[0].env.find((entry:any)=>entry.name === CODEX_SESSION_EXECUTOR_BINDING_ENV)?.value;
 		if (actualBinding !== JSON.stringify(executorBinding) || pod.spec.containers[0].env.find((entry:any)=>entry.name === "AGENT_INFRA_RUNTIME_ISOLATION_MODE")?.value !== "session-executor") fail();
 	} else if (c.runtimeDataDirectory !== undefined || c.containerName.startsWith("sandbox-")) fail();
-	if (managedForward) {
-		// The parent owns the tunnel. A kubectl exec hash check can interrupt an already-open forward.
+	if (protection) await protection.startForward(pod.metadata.uid);
+	else if (managedForward) {
+		// The preview parent owns the tunnel. A kubectl exec hash check can interrupt an already-open forward.
 		await new Promise<void>((resolve, reject) => {
 			process.once("disconnect", () => reject(new Error("PORT_FORWARD_DISCONNECTED")));
 			process.once("message", message => message === "port-forward-ready" ? resolve() : reject(new Error("PORT_FORWARD_INVALID")));
 			if (!process.send || !process.connected) throw new Error("PORT_FORWARD_DISCONNECTED");
 			process.send({ podUid: pod.metadata.uid }, (error: Error | null) => { if (error) reject(error); });
 		});
-		if (!protectedSubmit) process.disconnect();
+		process.disconnect();
 	}
 	stage = "signer-load";
 
 	const signing = {
 		issuer: c.grantIssuer, workerId: c.workerId, keyId: c.grantKeyId,
-		privateKey: createPrivateKey(await privateFile(c.grantPrivateKeyFile)),
+		privateKey: protection?.signingKey ?? createPrivateKey(await privateFile(c.grantPrivateKeyFile)),
 	};
 	const signer = createWorkerRuntimeGrantSignerV4(signing);
 	stage = "private-inputs-check";
@@ -248,7 +251,7 @@ async function run() {
 			}
 		}
 		const accepted = contracts.RuntimeOperationResponseV4Schema.parse(
-			resume ? resume.accepted : protectedSubmit ? await requestProtectedPreflightSubmit(businessRequest) :
+			resume ? resume.accepted : protection ? await protection.submit(businessRequest) :
 				await post("/internal/runtime/v4/turns", { businessRequest, privateKeyField }),
 		);
 		if (!resume) {
@@ -271,6 +274,17 @@ async function run() {
 				throw new ReplayIntegrityError("TEMPLATE_RUNTIME_REPLAY_INVALID", { cause: error });
 			}
 		}
+		async function writeTerminalFailure(status: "failed" | "cancelled", evidence = {}) {
+			await writeFile(join(c.outputDirectory, "terminal-failure.json"), JSON.stringify({
+				sourceCommit: c.sourceCommit, imageDigest: c.imageDigest, executionId: id, podUid: pod.metadata.uid,
+				hostSessionRef: accepted.hostSessionRef, submitStatus: status, ...evidence,
+			}) + "\n", { flag: "wx", mode: 0o600, flush: true });
+		}
+		async function rejectTerminal(status: string) {
+			if (protection && (status === "failed" || status === "cancelled")) await writeTerminalFailure(status);
+			fail();
+		}
+		if (accepted.result.status === "cancelled") await rejectTerminal("cancelled");
 		if (accepted.result.status === "failed") {
 			stage = "accepted-failed";
 			let replayRead = false, journalRead = false;
@@ -319,11 +333,10 @@ async function run() {
 					// A missing or unbound journal must never contribute a cause.
 				}
 			}
-			await writeFile(join(c.outputDirectory, "terminal-failure.json"), JSON.stringify({
-				sourceCommit: c.sourceCommit, imageDigest: c.imageDigest, executionId: id, podUid: pod.metadata.uid,
-				submitStatus: accepted.result.status, replayRead, replayHttpStatus: lastHttpStatus, replayProtocolCode,
+			await writeTerminalFailure("failed", {
+				replayRead, replayHttpStatus: lastHttpStatus, replayProtocolCode,
 				journalRead, runtimeErrorCode, modelFailureCode, nativeStopReason, modelFactPhases,
-			}) + "\n", {flag: "wx", mode: 0o600, flush: true});
+			});
 			fail();
 		}
 		if (!["running", "completed"].includes(accepted.result.status)) fail();
@@ -347,7 +360,8 @@ async function run() {
 				console.log(JSON.stringify({eventType:event.type,payloadKeys:Object.keys(event.payload??{}),model:event.type==="operation"&&event.payload?.kind==="model"?event.payload.model:undefined,phase:event.payload?.phase}));
                 if (event.executionId !== id) fail();
                 if(event.type==="text") reply+=event.payload.delta;
- if(event.type==="status" && ["failed","unknown","cancelled"].includes(event.payload.status)){ console.log(JSON.stringify({runtimeStatus:event.payload.status}));fail(); }
+				if (event.type === "status" && ["failed", "unknown", "cancelled"].includes(event.payload.status))
+					await rejectTerminal(event.payload.status);
 				cursor = event.cursor;
 				if (event.type === "operation" && event.payload?.kind === "model") {
 					const fact = event.payload;
@@ -356,16 +370,16 @@ async function run() {
 							eventType: event.type, kind: fact.kind, phase: fact.phase,
 							failureCode: fact.failureCode, durationMs: fact.durationMs,
 						}));
-						fail();
+						if (!protection || fact.phase === "unknown") fail();
 					}
 					if (fact.phase === "completed") {
 						if (fact.model.modelOptionId !== c.modelOptionId || fact.model.configVersion !== c.runtimeConfigVersion || fact.model.reasoningLevel !== c.reasoningLevel) fail();
 						modelFacts.push(fact);
 					}
 				}
-				if (event.type === "error") {console.log(JSON.stringify({eventType:event.type,code:event.payload?.code,keys:Object.keys(event.payload??{})}));fail();}
+				if (event.type === "error" && !protection) fail();
 				if (event.type === "completed") {
-					if (event.payload.status !== "completed") { console.log(JSON.stringify({completedStatus:event.payload.status})); fail(); }
+					if (event.payload.status !== "completed") await rejectTerminal(event.payload.status);
 					completed = true;
 				}
 			}
@@ -422,4 +436,10 @@ async function run() {
 		console.log(JSON.stringify({ status: "passed", scope: c.scope, imageDigest: c.imageDigest, executionId: id, outputDirectory: c.outputDirectory }));
 	} finally { clearTimeout(timeout); controller.abort(); }
 }
-run().catch((error: any) => { console.error(JSON.stringify({status:"failed",code:"TEMPLATE_REAL_MODEL_PREFLIGHT_FAILED",stage,lastHttpStatus,lastProtocolCode,errorName:error.name,causeCode:error.cause?.code,probeLine:error.stack?.split("\n")[2],issues:error.issues?.map((i:any)=>({code:i.code,path:i.path}))})); process.exitCode=1; }).finally(() => { if (process.connected) process.disconnect(); });
+async function preview() {
+	const managedForward = process.argv.length === 4 && process.argv[3] === "--managed-port-forward";
+	if (!managedForward && process.argv.length !== 3) fail();
+	await runTemplatePreflightRuntime(process.argv[2], managedForward);
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+preview().catch((error: any) => { console.error(JSON.stringify({status:"failed",code:"TEMPLATE_REAL_MODEL_PREFLIGHT_FAILED",stage,lastHttpStatus,lastProtocolCode,errorName:error.name,causeCode:error.cause?.code,probeLine:error.stack?.split("\n")[2],issues:error.issues?.map((i:any)=>({code:i.code,path:i.path}))})); process.exitCode=1; }).finally(() => { if (process.connected) process.disconnect(); });

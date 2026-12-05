@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { canonicalJsonValueV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
@@ -19,7 +18,7 @@ type Job = {
 	expectedReply?: string; placement?: unknown; expectedNodePrefix?: string;
 };
 type Policy = Parameters<typeof workloadResourceConfigurationHashV1>[0] & {
-	storageSize?: string; modelEgress?: unknown; dnsEgress?: unknown; allowedPodTopologyLabelValues?: unknown;
+	storageSize?: string; storageClassName?: string; modelEgress?: unknown; dnsEgress?: unknown; allowedPodTopologyLabelValues?: unknown;
 };
 export const productionPreflightProtocolVersion = 1;
 export type { PreflightToolSource };
@@ -30,6 +29,29 @@ type Protection = {
 
 const hashInput = (value: unknown) => createHash("sha256").update(JSON.stringify(canonicalJsonValueV1(value))).digest("hex");
 
+export function protectedRuntimeAuthorization(input: {
+	podUid: string;
+	podName: string;
+	secretUid: string;
+	publicKey: string;
+	configuration: string;
+	dataDirectory: string;
+}) {
+	const { secretUid, podUid, podName, publicKey, configuration, dataDirectory } = input;
+	assert(secretUid && podUid && podName && publicKey && configuration &&
+		(dataDirectory === "/var/lib/agent-runtime" || dataDirectory === "/workspace/runtime"), "PREFLIGHT_POD_IDENTITY_DRIFT");
+	return createHash("sha256").update(JSON.stringify([podUid, podName, secretUid, publicKey, configuration, dataDirectory])).digest("hex");
+}
+
+export function effectiveTemplatePreflightRuntimeInputs(job: Pick<Job, "protocol" | "approvedRelayOrigin" | "expectedReply" | "expectedNodePrefix">) {
+	const origin = new URL(job.approvedRelayOrigin).origin;
+	return {
+		modelEndpoint: job.protocol === "openai-responses-v1" ? `${origin}/v1` : origin,
+		expectedNodePrefix: job.expectedNodePrefix ?? "virtual-kubelet-",
+		expectedReply: job.expectedReply ?? "READY",
+	};
+}
+
 export function projectProductionMeasurement(job: Job, target: Target, policy: Policy, agentCompute: Compute = "eci"): MeasurementTuple {
 	return {
 		schemaVersion: 1, clusterUid: target.clusterUid, namespaceUid: target.namespaceUid, installationId: target.installationId,
@@ -37,9 +59,9 @@ export function projectProductionMeasurement(job: Job, target: Target, policy: P
 		driver: job.driver, protocol: job.protocol, transport: job.transport ?? "native",
 		agentCompute, sessionCompute: job.sessionRuntimePlacement?.compute ?? "eci",
 		resourceHash: workloadResourceConfigurationHashV1(policy),
-		budgetHash: hashInput([policy.resources, policy.storageSize, job.companionCpuLimitPercent ?? null, 1]),
+		budgetHash: hashInput([policy.resources, policy.storageSize, policy.storageClassName, job.companionCpuLimitPercent ?? null, 1]),
 		configurationHash: hashInput([job.configurationRevision, job.runtimeConfigVersion, job.modelId, job.modelOptionId,
-			job.reasoningLevel, job.approvedRelayOrigin, job.expectedReply ?? "READY", job.placement, job.expectedNodePrefix,
+			job.reasoningLevel, effectiveTemplatePreflightRuntimeInputs(job), job.placement,
 			policy.modelEgress, policy.dnsEgress, policy.allowedPodTopologyLabelValues]),
 	};
 }
@@ -57,18 +79,8 @@ async function restoreMeasurement(job: Job, tuple: MeasurementTuple, proof: Prot
 	assert(submission?.accepted && submission.evidence && submission.cleanup && !submission.failure &&
 		origin.authorizationRevision === proof.authorizationRevision, "PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
 	const reader = previewArtifactReader(process.env, process.env.GH_TOKEN, job.outputDirectory);
-	const artifact = reader.readVerified(Number(origin.run), `deploy-plan-receipt-${origin.attempt}`, "deploy-receipt.json");
-	assert(artifact?.digest === `sha256:${origin.planSha256}` && artifact.run?.id === Number(origin.run) &&
-		artifact.run.head_branch === "main" && artifact.run.head_repository_id === Number(process.env.GITHUB_REPOSITORY_ID),
-		"PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
-	const plan = JSON.parse(artifact.text);
-	assert(plan.schemaVersion === 1 && plan.kind === "agent-infra-production-deploy" && plan.phase === "plan" &&
-		plan.command === "deploy" && plan.passed && plan.sourceSha === job.sourceCommit && plan.run?.id === origin.run &&
-		plan.run?.attempt === origin.attempt && origin.tool &&
-		artifact.run.head_sha === origin.tool.sourceSha && isDeepStrictEqual(plan.preflightTool, origin.tool) &&
-		plan.preflightMeasurementKeys?.includes(measurementTupleKey(tuple)) &&
-		(!plan.approval?.required || origin.approvalRef === `approval-${origin.run}-${origin.attempt}`),
-		"PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
+	const { requireOriginalPlan } = await import("./production-template-readback.ts");
+	requireOriginalPlan(reader, tuple, original);
 	const candidate = JSON.parse(Buffer.from(submission.evidence.candidate, "base64").toString("utf8"));
 	assert(candidate.sourceCommit === job.sourceCommit && candidate.imageDigest === job.imageDigest &&
 		candidate.executionId === submission.actual.operationId && Number.isSafeInteger(candidate.validUntil),
