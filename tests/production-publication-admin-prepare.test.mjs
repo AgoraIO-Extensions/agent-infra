@@ -4,6 +4,7 @@ import test from "node:test";
 import { parseAllDocuments, stringify } from "yaml";
 import {
 	administratorCandidate,
+	administratorUpgradeHooks,
 	checkAdministratorOwnership,
 	requireAdministratorDiff,
 	requireAdministratorReadback,
@@ -119,9 +120,22 @@ test("actual Helm output changes exactly the approved Web admin surface", () => 
 			["create", "ConfigMap"],
 			["patch", "Deployment"],
 			["patch", "Ingress"],
-			["delete", "ConfigMap"],
 		],
 	);
+	assert.deepEqual(
+		result.rollbackWrites.map(({ verb, name }) => [verb, name]),
+		[
+			["patch", "agent-infra-web"],
+			["patch", "agent-infra-publication-admin"],
+			["delete", result.nextName],
+		],
+	);
+	const oldConfig = (documents) =>
+		documents.find(
+			(row) =>
+				row.kind === "ConfigMap" && row.metadata.name === result.previousName,
+		);
+	assert.deepEqual(oldConfig(parse(after)), oldConfig(parse(before)));
 	assert.match(result.preparePath, /\/codex-v22-r2\/prepare-automatic$/u);
 
 	for (const edit of [
@@ -268,7 +282,7 @@ test("new prepare must match both API replicas and all four frozen records", () 
 			{ actual: ref("4") },
 		],
 		otherAuthoritySha256: "a".repeat(64),
-		authorityAdded: false,
+		authoritySha256: null,
 		candidateExists: false,
 		candidate: null,
 		originals: selected.map((publicationId, index) => ({
@@ -279,6 +293,7 @@ test("new prepare must match both API replicas and all four frozen records", () 
 			requestDigest: "c".repeat(64),
 			validationRef: ref(String(index === 1 ? 0 : index + 1)),
 			catalogId: index === 0 ? publicationId : `${publicationId}-prior`,
+			catalogRevision: index === 0 ? "22" : "20",
 			activations: Number(index === 0),
 			preparations: 1,
 			outbox: Number(index === 0),
@@ -286,7 +301,7 @@ test("new prepare must match both API replicas and all four frozen records", () 
 	};
 	const after = {
 		...structuredClone(before),
-		authorityAdded: true,
+		authoritySha256: "f".repeat(64),
 		candidateExists: true,
 		candidate: {
 			...before.originals[1],
@@ -314,7 +329,7 @@ test("new prepare must match both API replicas and all four frozen records", () 
 		/ADMIN_PREPARE_WRITE_SCOPE/u,
 	);
 	const drift = structuredClone(after);
-	drift.originals[2].outbox = 1;
+	drift.originals[2].catalogRevision = "21";
 	assert.throws(
 		() =>
 			requireAdministratorReadback(
@@ -337,6 +352,49 @@ test("new prepare must match both API replicas and all four frozen records", () 
 				proposal,
 				before,
 			),
+		/ADMIN_PREPARE_WRITE_SCOPE/u,
+	);
+});
+
+test("skipping hooks requires the unchanged, known upgrade hook definitions", () => {
+	const bucket = {
+		apiVersion: "batch/v1",
+		kind: "Job",
+		metadata: {
+			name: "agent-infra-minio-bucket",
+			annotations: { "helm.sh/hook": "post-install,post-upgrade" },
+		},
+		spec: {
+			template: {
+				spec: { containers: [{ name: "bucket", image: "fixture" }] },
+			},
+		},
+	};
+	const adopted = [
+		{
+			name: bucket.metadata.name,
+			events: ["post-install", "post-upgrade"],
+			manifest: stringify(bucket),
+		},
+	];
+	assert.deepEqual(
+		administratorUpgradeHooks(stringify(bucket), adopted),
+		bucket,
+	);
+	const changed = structuredClone(bucket);
+	changed.spec.template.spec.containers[0].image = "different";
+	assert.throws(
+		() => administratorUpgradeHooks(stringify(changed), adopted),
+		/ADMIN_PREPARE_WRITE_SCOPE/u,
+	);
+	assert.throws(
+		() => administratorUpgradeHooks(stringify(bucket), []),
+		/ADMIN_PREPARE_WRITE_SCOPE/u,
+	);
+	const rollback = structuredClone(bucket);
+	rollback.metadata.annotations["helm.sh/hook"] = "pre-rollback";
+	assert.throws(
+		() => administratorUpgradeHooks(stringify(rollback), adopted),
 		/ADMIN_PREPARE_WRITE_SCOPE/u,
 	);
 });

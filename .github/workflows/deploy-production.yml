@@ -61,6 +61,8 @@ jobs:
       history_receipt_plan: ${{ steps.plan.outputs.history_receipt_plan }}
       publication_resume: ${{ steps.plan.outputs.publication_resume }}
       publication_prepare: ${{ steps.plan.outputs.publication_prepare }}
+      plan_artifact_id: ${{ steps.plan_receipt.outputs.artifact-id }}
+      plan_artifact_digest: ${{ steps.plan_receipt.outputs.artifact-digest }}
       release: ${{ steps.plan.outputs.release }}
       apply: ${{ steps.plan.outputs.apply }}
       approval_required: ${{ steps.plan.outputs.approval_required }}
@@ -110,6 +112,7 @@ jobs:
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
         run: exec node deploy/ack/production-deploy.ts plan
       - name: Upload plan receipt
+        id: plan_receipt
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
         with:
@@ -215,6 +218,8 @@ jobs:
           PLANNED_RELEASE: ${{ needs.plan.outputs.release_identity }}
           PLANNED_PUBLICATION_RESUME: ${{ needs.plan.outputs.publication_resume }}
           PLANNED_PUBLICATION_PREPARE: ${{ needs.plan.outputs.publication_prepare }}
+          PLANNED_ARTIFACT_ID: ${{ needs.plan.outputs.plan_artifact_id }}
+          PLANNED_ARTIFACT_DIGEST: ${{ needs.plan.outputs.plan_artifact_digest }}
           PLANNED_HISTORY_RECEIPT: ${{ needs.plan.outputs.history_receipt_plan }}
           PLANNED_HELM_COMMIT: ${{ needs.plan.outputs.helm_commit }}
           PLANNED_REASONS: ${{ needs.plan.outputs.approval_reasons }}

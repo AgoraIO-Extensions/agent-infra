@@ -191,6 +191,7 @@ const deploySetupSteps = [
 ];
 const deployReceiptStep = (phase) => ({
   name: `Upload ${phase} receipt`,
+  ...(phase === "plan" && {id: "plan_receipt"}),
   if: "${{ always() }}",
   uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
   with: {name: `deploy-${phase}-receipt-\${{ github.run_attempt }}`, path: "${{ runner.temp }}/deploy-receipt.json", "if-no-files-found": "ignore"},
@@ -205,6 +206,8 @@ const DEPLOY_STEPS = {
       PLANNED_RELEASE: "${{ needs.plan.outputs.release_identity }}",
       PLANNED_PUBLICATION_RESUME: "${{ needs.plan.outputs.publication_resume }}",
       PLANNED_PUBLICATION_PREPARE: "${{ needs.plan.outputs.publication_prepare }}",
+      PLANNED_ARTIFACT_ID: "${{ needs.plan.outputs.plan_artifact_id }}",
+      PLANNED_ARTIFACT_DIGEST: "${{ needs.plan.outputs.plan_artifact_digest }}",
       PLANNED_HISTORY_RECEIPT: "${{ needs.plan.outputs.history_receipt_plan }}",
       PLANNED_HELM_COMMIT: "${{ needs.plan.outputs.helm_commit }}",
       PLANNED_REASONS: "${{ needs.plan.outputs.approval_reasons }}",
@@ -400,6 +403,8 @@ function validateDeployProduction(errors, workflows) {
       jobs.plan?.if !== DEPLOY_ADMISSION + " && github.ref_protected" ||
       jobs.plan?.outputs?.publication_resume !== "${{ steps.plan.outputs.publication_resume }}" ||
       jobs.plan?.outputs?.publication_prepare !== "${{ steps.plan.outputs.publication_prepare }}" ||
+      jobs.plan?.outputs?.plan_artifact_id !== "${{ steps.plan_receipt.outputs.artifact-id }}" ||
+      jobs.plan?.outputs?.plan_artifact_digest !== "${{ steps.plan_receipt.outputs.artifact-digest }}" ||
       jobs.candidate?.if !== DEPLOY_CANDIDATE_ADMISSION ||
       !deployJobValid(jobs.plan, "plan") ||
       JSON.stringify(jobs.approve?.needs) !== JSON.stringify(["plan", "candidate"]) ||

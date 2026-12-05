@@ -1158,6 +1158,39 @@ esac`,
 				.map((line) => JSON.parse(line)),
 		receipt: () =>
 			JSON.parse(readFileSync(join(temp, "deploy-receipt.json"), "utf8")),
+		uploadAdministratorPlan: () => {
+			const archive = join(root, "84.zip");
+			execFileSync("zip", [
+				"-q",
+				"-j",
+				archive,
+				join(temp, "deploy-receipt.json"),
+			]);
+			const bytes = readFileSync(archive);
+			const digest = createHash("sha256").update(bytes).digest("hex");
+			writeFileSync(
+				join(root, "current-plan-artifact.json"),
+				JSON.stringify({
+					id: 84,
+					name: "deploy-plan-receipt-1",
+					expired: false,
+					size_in_bytes: bytes.length,
+					digest: `sha256:${digest}`,
+					workflow_run: {
+						id: 42,
+						repository_id: 1000,
+						head_repository_id: 1000,
+						head_sha: executorSha,
+						head_branch: "main",
+					},
+				}),
+			);
+			return {
+				PLANNED_ARTIFACT_ID: "84",
+				PLANNED_ARTIFACT_DIGEST: digest,
+				GITHUB_REPOSITORY_ID: "1000",
+			};
+		},
 		output: () =>
 			existsSync(join(root, "output"))
 				? readFileSync(join(root, "output"), "utf8")
@@ -1218,6 +1251,7 @@ test("the real deploy CLI prepares the administrator entry and waits for the sam
 	assert.equal(output.publication_prepare, before.planSha256);
 	const approved = {
 		...stage,
+		...h.uploadAdministratorPlan(),
 		PLANNED_HELM_COMMIT: output.helm_commit,
 		PLANNED_RELEASE: output.release_identity,
 		PLANNED_REASONS: output.approval_reasons,
@@ -1226,12 +1260,23 @@ test("the real deploy CLI prepares the administrator entry and waits for the sam
 	};
 	assert.equal(h.run("apply", { ...approved, APPROVAL_RESULT: "skipped" }), 1);
 	assert.equal(h.adminCalls().includes("helm upgrade"), false);
+	assert.equal(
+		h.run("apply", { ...approved, PLANNED_ARTIFACT_DIGEST: "a".repeat(64) }),
+		1,
+	);
+	assert.equal(
+		h.run("apply", { ...approved, ADMIN_STAGE_DRIFT: "authority" }),
+		1,
+	);
+	assert.equal(h.adminCalls().includes("helm upgrade"), false);
 	assert.equal(h.run("apply", approved), 0, h.stderr());
 	const receipt = h.receipt();
 	const verified = receipt.administratorPreparation;
 	assert.equal(receipt.revisionAfter, 113);
 	assert.equal(verified.routes, "installed");
 	assert.equal(verified.verify, "passed");
+	assert.equal(verified.authorityVerified, true);
+	assert.equal(verified.planArtifact.id, 84);
 	assert.deepEqual(verified.originals, before.originals);
 	assert.equal(verified.newPublication.status, "prepared");
 	assert.equal(verified.newPublication.workerReady, false);
@@ -1239,7 +1284,11 @@ test("the real deploy CLI prepares the administrator entry and waits for the sam
 	assert.equal(verified.newPublication.outbox, 0);
 	assert.deepEqual(
 		h.adminCalls().filter((call) => !call.endsWith("read only")),
-		["helm upgrade", "administrator prepared after route"],
+		[
+			"authority appended before route",
+			"helm upgrade",
+			"administrator prepared after route",
+		],
 	);
 	assert.ok(h.calls().every((call) => call === "deploy.sh prod verify"));
 });

@@ -1,3 +1,5 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
 
@@ -70,7 +72,7 @@ export function administratorCandidate(values: ObjectFields, proposal: Candidate
 	const selected: ObjectFields = values.automaticTemplatePublication?.publicationIds;
 	const admins: unknown[] = values.publicationAdminIngress?.publicationIds;
 	scoped(typeof replace === "string" && id.test(replace) && typeof next === "string" && id.test(next) &&
-		selected && Array.isArray(admins) && admins.length === 4 &&
+		selected && Array.isArray(admins) && admins.length === 4 && values.publicationAdminIngress.rollbackPublicationIds === undefined &&
 		Object.keys(selected).sort().join(",") === templates.join(",") &&
 		templates.every(template => typeof selected[template] === "string" && id.test(selected[template])) &&
 		new Set(admins).size === 4 && Object.values(selected).every(publicationId => admins.includes(publicationId)) &&
@@ -80,6 +82,7 @@ export function administratorCandidate(values: ObjectFields, proposal: Candidate
 		publicationAdminIngress: {
 			...values.publicationAdminIngress,
 			publicationIds: admins.map(publicationId => publicationId === replace ? next : publicationId),
+			rollbackPublicationIds: admins,
 		},
 	};
 }
@@ -98,6 +101,32 @@ export function releaseResources(manifest: string) {
 	}
 	scoped(objects.size > 0);
 	return objects;
+}
+
+export function administratorUpgradeHooks(rendered: string, archived: Array<{ name: string; manifest?: string; events?: string[] }>) {
+	const writes = new Map<string, Resource>();
+	const allowed = new Map([
+		["agent-infra-platform-migration", "pre-install,pre-upgrade"],
+		["agent-infra-directory-migration", "pre-install,pre-upgrade"],
+		["agent-infra-minio-bucket", "post-install,post-upgrade"],
+	]);
+	for (const document of parseAllDocuments(rendered, { uniqueKeys: true, logLevel: "silent" })) {
+		scoped(!document.errors.length);
+		const resource = document.toJSON() as Resource | null;
+		const hook = resource?.metadata?.annotations?.["helm.sh/hook"];
+		if (!hook || hook === "test") continue;
+		scoped(resource?.kind === "Job" && allowed.get(resource.metadata.name) === hook && !writes.has(resource.metadata.name));
+		writes.set(resource.metadata.name, resource);
+	}
+	const baseline = archived.filter(hook => hook.events?.join(",") !== "test");
+	scoped(baseline.length === writes.size && new Set(baseline.map(hook => hook.name)).size === writes.size &&
+		baseline.every(hook => {
+			const current = writes.get(hook.name);
+			const [document] = parseAllDocuments(hook.manifest ?? "", { uniqueKeys: true });
+			return current && hook.events?.join(",") === allowed.get(hook.name) && document && !document.errors.length &&
+				isDeepStrictEqual(current, document.toJSON());
+		}));
+	return writes.get("agent-infra-minio-bucket");
 }
 
 const resourceKey = (resource: Resource) =>
@@ -146,23 +175,22 @@ export function requireAdministratorDiff(before: string, after: string, { replac
 		next.data["admin.conf"] = next.data["admin.conf"].replaceAll(from, to);
 	}
 	webAdminVolume(web).configMap.name = nextName;
-	expected.delete(resourceKey(previous));
 	expected.set(resourceKey(next), next);
 	scoped(isDeepStrictEqual(candidate, expected));
+	const patches = [
+		{ verb: "patch", kind: web.kind, name: web.metadata.name },
+		{ verb: "patch", kind: ingress.kind, name: ingress.metadata.name },
+	];
 	return {
-		preparePath,
-		writes: [
-			{ verb: "create", kind: next.kind, name: nextName },
-			{ verb: "patch", kind: web.kind, name: web.metadata.name },
-			{ verb: "patch", kind: ingress.kind, name: ingress.metadata.name },
-			{ verb: "delete", kind: previous.kind, name: previousName },
-		],
+		preparePath, previousName, nextName,
+		writes: [{ verb: "create", kind: next.kind, name: nextName }, ...patches],
+		rollbackWrites: [...patches, { verb: "delete", kind: next.kind, name: nextName }],
 	};
 }
 
 type AllowedWrites = ReturnType<typeof requireAdministratorDiff>["writes"];
 
-export function requireAdministratorLiveDiff(json: string, allowed: AllowedWrites, proposal: CandidateIds) {
+export function requireAdministratorLiveDiff(json: string, allowed: AllowedWrites, proposal: CandidateIds, previousName: string) {
 	const value = JSON.parse(json);
 	scoped(Array.isArray(value) && value.length === allowed.length &&
 		allowed.every(write => value.filter(entry => entry.kind === write.kind && entry.name === write.name &&
@@ -175,7 +203,7 @@ export function requireAdministratorLiveDiff(json: string, allowed: AllowedWrite
 			const [change] = changes;
 			scoped(changes.length === 1 && change?.field === "name" &&
 				/^spec\.template\.spec\.volumes\[\d+\]\.configMap$/u.test(change.path) &&
-				change.oldValue === allowed.find(write => write.verb === "delete")?.name &&
+				change.oldValue === previousName &&
 				change.newValue === allowed.find(write => write.verb === "create")?.name);
 		} else {
 			scoped(changes.length === 2 && ["prepare", "revoke"].every(action => changes.some(change =>
@@ -251,6 +279,29 @@ export function checkAdministratorOwnership(
 	})).sort((a, b) => `${a.kind}/${a.name}`.localeCompare(`${b.kind}/${b.name}`)) };
 }
 
+type Kubectl = (args: string[], input?: string) => string;
+
+export function readAdministratorInventory(manifest: string, kubectl: Kubectl): Resource[] {
+	const result = JSON.parse(kubectl(["-n", "agent-infra", "get", "-f", "-", "--show-managed-fields", "-o", "json"], manifest));
+	return Array.isArray(result.items) ? result.items : [result];
+}
+
+export function checkAdministratorNativeOwnership(manifest: string, work: string, kubectl: Kubectl) {
+	const directory = mkdtempSync(join(work, "admin-ownership-"));
+	try {
+		return checkAdministratorOwnership(manifest, () => readAdministratorInventory(manifest, kubectl), (resource, namespace, name, patch) => {
+			// kubectl reopens this path and Linux Node child stdin is a socket.
+			const file = join(directory, "patch.json");
+			writeFileSync(file, patch, { mode: 0o600, flag: "wx" });
+			try {
+				return JSON.parse(kubectl([...(namespace ? ["-n", namespace] : []), "patch", resource, name,
+					"--type=merge", "--field-manager=helm", "--dry-run=server", `--patch-file=${file}`,
+					"--show-managed-fields", "-o", "json"]));
+			} finally { rmSync(file); }
+		});
+	} finally { rmSync(directory, { recursive: true }); }
+}
+
 export function requireInstalledAdministratorResources(manifest: string, live: Resource[], original: ReturnType<typeof checkAdministratorOwnership>["resources"],
 	writes: AllowedWrites) {
 	const expected = [...releaseResources(manifest).values()];
@@ -274,6 +325,7 @@ export type AdministratorPublicationState = {
 	requestDigest: string;
 	validationRef: string;
 	catalogId: string | null;
+	catalogRevision: string | null;
 	activations: number;
 	preparations: number;
 	outbox: number;
@@ -283,7 +335,7 @@ type Readback = {
 	originals: AdministratorPublicationState[];
 	candidateExists: boolean;
 	candidate: AdministratorPublicationState | null;
-	authorityAdded: boolean;
+	authoritySha256: string | null;
 	otherAuthoritySha256: string;
 	references: Array<{ actual: string; transport?: string; omittedTransport?: string }>;
 };
@@ -297,14 +349,15 @@ export function requireAdministratorReadback(
 	const provedState = (state: AdministratorPublicationState) => typeof state.workerReady === "boolean" &&
 		sha256.test(state.bindingSha256) && sha256.test(state.requestDigest) && readiness.test(state.validationRef) &&
 		typeof state.catalogId === "string" && id.test(state.catalogId) &&
+		typeof state.catalogRevision === "string" && /^[1-9]\d{0,18}$/u.test(state.catalogRevision) &&
 		Number.isSafeInteger(state.activations) && Number.isSafeInteger(state.outbox) && state.preparations === 1;
 	scoped(observed && readbacks.length === expectedReplicas && expectedReplicas >= 2 && ids.length === 4 &&
 		readbacks.every(readback => isDeepStrictEqual(readback.originals, observed.originals) &&
 			isDeepStrictEqual(readback.references, observed.references) &&
 			readback.otherAuthoritySha256 === observed.otherAuthoritySha256 &&
-			typeof readback.authorityAdded === "boolean" && typeof readback.candidateExists === "boolean") &&
+			(readback.authoritySha256 === null || sha256.test(readback.authoritySha256)) && typeof readback.candidateExists === "boolean") &&
 		Array.isArray(observed.originals) && observed.originals.length === ids.length &&
-		sha256.test(observed.otherAuthoritySha256) && typeof observed.authorityAdded === "boolean" &&
+		sha256.test(observed.otherAuthoritySha256) &&
 		observed.references?.length === ids.length && observed.references.every(ref => readiness.test(ref.actual)));
 	const codex = observed.originals[1]!;
 	// The adopted transport must differ from the old five-field ref. Only the latter can match that frozen row.
@@ -324,15 +377,19 @@ export function requireAdministratorReadback(
 			isDeepStrictEqual(observed.references, frozen.references) &&
 			observed.otherAuthoritySha256 === frozen.otherAuthoritySha256);
 	} else {
-		scoped(readbacks.every(readback => !readback.candidateExists && readback.candidate === null && !readback.authorityAdded));
+		scoped(readbacks.every(readback => !readback.candidateExists && readback.candidate === null));
 	}
-	for (const { candidate: state, authorityAdded, candidateExists } of readbacks) {
+	for (const { candidate: state, authoritySha256, candidateExists } of readbacks) {
 		if (!state) continue;
-		scoped(provedState(state) && authorityAdded && candidateExists && state.publicationId === proposal.newCodexId &&
+		scoped(provedState(state) && authoritySha256 && candidateExists && state.publicationId === proposal.newCodexId &&
 			state.validationRef === observed.references[1]?.actual && state.catalogId === codex.catalogId &&
+			state.catalogRevision === codex.catalogRevision &&
 			state.status === "prepared" && !state.workerReady && state.activations === 0 && state.outbox === 0);
 	}
 	// The administrator can finish between reads. Freeze all original rows, then query the same new ID again.
-	if (readbacks.every(readback => isDeepStrictEqual(readback, observed))) return observed;
-	return { ...observed, authorityAdded: false, candidate: null };
+	const candidateExists = readbacks.some(readback => readback.candidateExists);
+	if (!readbacks.every(readback => readback.authoritySha256 === observed.authoritySha256))
+		return { ...observed, authoritySha256: null, candidate: null, candidateExists };
+	if (readbacks.every(readback => isDeepStrictEqual(readback.candidate, observed.candidate))) return observed;
+	return { ...observed, candidate: null, candidateExists };
 }

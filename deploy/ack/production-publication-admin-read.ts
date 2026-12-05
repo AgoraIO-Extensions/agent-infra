@@ -28,7 +28,7 @@ type DeployedModule = {
 		modelBinding: NonNullable<ReadinessInput["binding"]>;
 		loadValidation(signal: AbortSignal): Promise<unknown>;
 	}> };
-	automaticTemplatePublication: { loadBinding(id: string): Promise<unknown> };
+	automaticTemplatePublication: { loadBinding(id: string): Promise<unknown>; resolveAdministrator?: (id: string) => Promise<unknown> };
 };
 type PublicationRow = {
 	status: string;
@@ -37,6 +37,7 @@ type PublicationRow = {
 	requestDigest: string;
 	approvedBy: string;
 	catalogId: string | null;
+	catalogRevision: string | null;
 	activations: number;
 	preparations: number;
 	outbox: number;
@@ -100,11 +101,13 @@ async function main() {
 			return { actual, transport, omittedTransport: readiness(fiveFields) };
 		}));
 
-		const { schemaVersion, publications } = JSON.parse(readFileSync(authority, "utf8"));
+		const authorityBytes = readFileSync(authority, "utf8");
+		const { schemaVersion, publications } = JSON.parse(authorityBytes);
 		confirmed(schemaVersion === 1 && Array.isArray(publications) && publications.length <= 64 &&
 			new Set(publications.map(row => row.binding?.publicationId)).size === publications.length);
 		const otherAuthoritySha256 = sha256(JSON.stringify(publications.filter(row => row.binding?.publicationId !== newId)));
-		const addedAuthority = publications.some(row => row.binding?.publicationId === newId) ?
+		const newAuthority = publications.find(row => row.binding?.publicationId === newId);
+		const addedAuthority = newAuthority ?
 			TemplatePublicationBindingV1Schema.parse(await automaticTemplatePublication.loadBinding(newId)) : null;
 
 		const require = createRequire(realpathSync("/app/node_modules/@agent-infra/platform-store/package.json"));
@@ -115,7 +118,7 @@ async function main() {
 			await sql`set local lock_timeout = '2s'`;
 			const read = async (publicationId: string, templateId: string) => {
 				const [row] = await sql<PublicationRow[]>`select p.status, p.worker_ready as "workerReady", p.binding,
-					p.request_digest as "requestDigest", p.approved_by as "approvedBy", c.publication_id as "catalogId",
+					p.request_digest as "requestDigest", p.approved_by as "approvedBy", c.publication_id as "catalogId", c.revision::text as "catalogRevision",
 					(select count(*)::int from platform.audit_events where target_type='template_publication'
 						and target_id=p.id and action='standard_template.publication.activated') as activations,
 					(select count(*)::int from platform.audit_events where target_type='template_publication'
@@ -151,6 +154,13 @@ async function main() {
 					addedAuthority.expectedPreviousPublicationId === catalogId && addedAuthority.operatorIds.includes(originalApprover) &&
 					(["deploymentRef", "catalogRevision", "targetImageDigest", "servicePrincipalRef", "operatorIds"] as const)
 						.every(key => isDeepStrictEqual(addedAuthority[key], previous[key])));
+				// The deployed file-exchange adapter and prepare's administrator fallback share resolveCurrentIdentity.
+				const deploymentEntry = pathToFileURL("/app/dist/deployment.mjs").href;
+				const resolve = automaticTemplatePublication.resolveAdministrator ??
+					(await (await import(deploymentEntry)).createPlatformApiAssemblyInput()).files?.resolveActor;
+				confirmed(typeof resolve === "function");
+				const account = await resolve(originalApprover);
+				confirmed(account?.userId === originalApprover && account.accountStatus === "active" && account.roles.includes("system_admin"));
 			}
 			if (next) confirmed((!addedAuthority || isDeepStrictEqual(next.binding, addedAuthority)) && next.approvedBy === originalApprover);
 			const summary = ({ binding, approvedBy: _approvedBy, ...state }: NonNullable<Awaited<ReturnType<typeof read>>>) => ({
@@ -161,12 +171,13 @@ async function main() {
 				originals: originals.map(summary),
 				candidateExists: !!existing,
 				candidate: next && addedAuthority ? summary(next) : null,
-				authorityAdded: addedAuthority !== null,
+				authoritySha256: addedAuthority ? sha256(JSON.stringify(newAuthority)) : null,
 				otherAuthoritySha256,
 				references,
 			};
 		});
-		process.stdout.write(JSON.stringify(report));
+		confirmed(readFileSync(authority, "utf8") === authorityBytes);
+		await new Promise<void>(resolve => process.stdout.write(JSON.stringify(report), () => resolve()));
 	} catch {
 		process.stderr.write("ADMIN_PREPARE_API_READBACK_UNAVAILABLE\n");
 		process.exitCode = 1;
@@ -175,4 +186,7 @@ async function main() {
 	}
 }
 
-if (!process.argv[1]) await main();
+if (!process.argv[1]) {
+	await main();
+	process.exit(process.exitCode ?? 0);
+}

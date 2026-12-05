@@ -9,13 +9,14 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { parseAllDocuments } from "yaml";
+import { parseAllDocuments, stringify } from "yaml";
 
 const [file, tool, ...args] = process.argv.slice(2);
 const f = JSON.parse(readFileSync(file, "utf8"));
 const { declaration, artifact } = f.admin;
 const applied = join(f.root, "admin-applied");
 const marker = join(f.root, "admin-marker");
+const appended = join(f.root, "admin-authority");
 const trace = (line) =>
 	appendFileSync(join(f.root, "admin-calls"), line + "\n");
 const stdin = () => readFileSync(0, "utf8");
@@ -27,12 +28,12 @@ const command = args.join(" ");
 const drift = process.env.ADMIN_STAGE_DRIFT;
 const migration = "SELECT 1;\n";
 const future = () =>
-	f.deployed.manifest
+	`${f.deployed.manifest
 		.replaceAll("next-claude/", "next-codex-r2/")
 		.replaceAll(
 			"agent-infra-publication-admin-111111111111",
 			"agent-infra-publication-admin-222222222222",
-		);
+		)}---\n${stringify(f.resources.find((row) => row.metadata.name === "agent-infra-publication-admin-111111111111"))}`;
 const manifests = () =>
 	parseAllDocuments(existsSync(applied) ? future() : f.deployed.manifest)
 		.map((doc) => doc.toJSON())
@@ -87,7 +88,18 @@ switch (tool) {
 	}
 	case "gh": {
 		const url = args.at(-1);
-		if (url.endsWith("/7002/attempts/1"))
+		if (url.includes("/42/artifacts?"))
+			send({
+				total_count: 1,
+				artifacts: [
+					JSON.parse(
+						readFileSync(join(f.root, "current-plan-artifact.json"), "utf8"),
+					),
+				],
+			});
+		else if (url.endsWith("/artifacts/84/zip"))
+			process.stdout.write(readFileSync(join(f.root, "84.zip")));
+		else if (url.endsWith("/7002/attempts/1"))
 			send({ ...f.nativeRun, id: 7002, run_attempt: 1 });
 		else if (url.includes("/7002/attempts/1/jobs?"))
 			send({
@@ -144,11 +156,6 @@ switch (tool) {
 							"MODIFY",
 						],
 						["Ingress", "agent-infra-publication-admin", "MODIFY"],
-						[
-							"ConfigMap",
-							"agent-infra-publication-admin-111111111111",
-							"REMOVE",
-						],
 					].map(([kind, name, changeType]) => ({
 						kind,
 						name,
@@ -234,7 +241,7 @@ switch (tool) {
 				"agent-infra-publication-admin-222222222222",
 			);
 			send(candidate);
-		} else if (command.includes("get -f - -o json")) {
+		} else if (command.includes("get -f - --show-managed-fields -o json")) {
 			stdin();
 			send({ items: manifests().map(live) });
 		} else if (
@@ -246,7 +253,9 @@ switch (tool) {
 					row.kind === "ConfigMap" && command.includes(row.metadata.name),
 			);
 			if (current) console.log("configmap/" + current.metadata.name);
-		} else if (command.includes("get statefulset agent-infra-postgres"))
+		} else if (command.includes("auth can-i") && !command.includes("pods"))
+			console.log("yes");
+		else if (command.includes("get statefulset agent-infra-postgres"))
 			send({ metadata: { uid: "postgres" } });
 		else if (command.includes("get pod agent-infra-postgres-0"))
 			send({
@@ -330,6 +339,7 @@ switch (tool) {
 					index === 0
 						? binding.publicationId
 						: binding.expectedPreviousPublicationId,
+				catalogRevision: index === 0 ? "22" : "20",
 				activations: Number(index === 0),
 				preparations: 1,
 				outbox: Number(index === 0),
@@ -337,10 +347,12 @@ switch (tool) {
 			if (drift === "post-apply" && existsSync(applied)) rows[2].outbox = 1;
 			const newRef = "template-" + "d".repeat(64);
 			const prepared = existsSync(marker);
+			if (drift === "authority" && process.env.APPROVAL_RESULT === "success")
+				process.exit(1);
 			send({
 				originals: rows,
 				otherAuthoritySha256: "e".repeat(64),
-				authorityAdded: prepared,
+				authoritySha256: existsSync(appended) ? "a".repeat(64) : null,
 				candidateExists: prepared,
 				candidate: prepared
 					? {
@@ -368,7 +380,15 @@ switch (tool) {
 				Buffer.from(secret.data["output.log.gz"], "base64"),
 			).toString();
 			if (
-				output.includes("Approved administrator route is installed.") &&
+				output.includes("Waiting for the reviewed authority append") &&
+				!existsSync(appended)
+			) {
+				assert.ok(!existsSync(applied));
+				trace("authority appended before route");
+				writeFileSync(appended, "");
+			}
+			if (
+				output.includes("The original administrator may now prepare") &&
 				!existsSync(marker)
 			) {
 				trace("administrator prepared after route");
