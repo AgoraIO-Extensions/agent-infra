@@ -2,23 +2,24 @@
 // and Helm storage are synthetic. Admission, signatures and publication/outbox
 // mutations go through the shipping API and Store against the owned test DB.
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import childProcess, { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	appendFileSync,
+	closeSync,
 	existsSync,
 	mkdirSync,
+	openSync,
 	readFileSync,
 	symlinkSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { parseAllDocuments, stringify } from "yaml";
-import { pack, unpack } from "../../deploy/ack/preflight-results.ts";
 
 const rootPath = new URL("../../", import.meta.url);
 const chart = fileURLToPath(new URL("deploy/ack/chart", rootPath));
@@ -68,10 +69,14 @@ const previousCodexDigest = `sha256:${"b".repeat(64)}`;
 const b64 = (value) => Buffer.from(value).toString("base64");
 const read = (file) => JSON.parse(readFileSync(file, "utf8"));
 const write = (file, value) => writeFileSync(file, JSON.stringify(value));
-const docs = (manifest) =>
-	parseAllDocuments(manifest)
+// This fixture is also preloaded by child CLI processes. Most fixture
+// commands only read JSON and need neither the YAML parser nor archive code.
+async function docs(manifest) {
+	const { parseAllDocuments } = await import("yaml");
+	return parseAllDocuments(manifest)
 		.map((doc) => doc.toJSON())
 		.filter(Boolean);
+}
 const templates = ["claude", "codex", "opencode", "pi"];
 const baseRevision = 113;
 const nextRevision = baseRevision + 1;
@@ -455,6 +460,9 @@ export async function createForwardFixture(
 		const candidate = await snapshot(
 			records.find((row) => row.binding.publicationId === newCodex).binding,
 		);
+		const { pack, unpack } = await import(
+			"../../deploy/ack/preflight-results.ts"
+		);
 		const archive = unpack(beforeAdmin.deploymentPreflightResults)[0];
 		for (const row of registrations) {
 			const name = `template-validation-${row.templateId}.json`;
@@ -533,7 +541,8 @@ export async function createForwardFixture(
 		const helm = execFileSync("which", ["helm"], { encoding: "utf8" }).trim();
 		const baselineManifest = render(helm, liveValues, true);
 		const candidateManifest = render(helm, candidateValues, true);
-		const hooks = docs(render(helm, liveValues))
+		const { stringify } = await import("yaml");
+		const hooks = (await docs(render(helm, liveValues)))
 			.filter((item) => item.metadata.annotations?.["helm.sh/hook"])
 			.map((item) => ({
 				name: item.metadata.name,
@@ -653,8 +662,8 @@ export async function createForwardFixture(
 			candidateValues,
 			baselineManifest,
 			candidateManifest,
-			baselineResources: docs(baselineManifest),
-			candidateResources: docs(candidateManifest),
+			baselineResources: await docs(baselineManifest),
+			candidateResources: await docs(candidateManifest),
 			hooks,
 			declaration,
 			authority,
@@ -943,6 +952,45 @@ async function observeProcessingWorker(f, id) {
 	]);
 }
 
+if (
+	process.env.FORWARD_FIXTURE &&
+	process.argv[1]?.endsWith("/deploy/ack/production-deploy.ts")
+) {
+	const run = childProcess.spawnSync;
+	childProcess.spawnSync = (command, args, options) => {
+		const get = args?.indexOf("get") ?? -1;
+		if (
+			command !== "kubectl" ||
+			get === -1 ||
+			args[get + 1] !== "-f" ||
+			args[get + 2] !== "-" ||
+			!args.includes("--show-managed-fields") ||
+			typeof options?.input !== "string"
+		)
+			return run(command, args, options);
+
+		// The synthetic kubectl runs Node through Bash. Keep the exact bytes
+		// on stdin but give its synchronous reader EOF from a local file.
+		const inputPath = join(
+			dirname(process.env.FORWARD_FIXTURE),
+			`manifest-stdin-${process.pid}`,
+		);
+		writeFileSync(inputPath, options.input, { flag: "wx", mode: 0o600 });
+		const fd = openSync(inputPath, "r");
+		try {
+			unlinkSync(inputPath);
+			return run(command, args, {
+				...options,
+				input: undefined,
+				stdio: [fd, "pipe", "pipe"],
+			});
+		} finally {
+			closeSync(fd);
+		}
+	};
+	syncBuiltinESMExports();
+}
+
 if (process.env.FORWARD_FIXTURE)
 	globalThis.fetch = async (request, options) => {
 		if (!(request instanceof Request) || new URL(request.url).origin !== origin)
@@ -1190,10 +1238,12 @@ const jobUid = (name, released) =>
 		? null
 		: "fixture-" + name.split("-")[2] + "-job" + (released ? "-upgraded" : "");
 
-function liveHookJob(f, name) {
+async function liveHookJob(f, name) {
 	const uid = jobUid(name, adopted(f));
 	if (!uid) return null;
-	const live = docs(f.hooks.find((hook) => hook.name === name).manifest)[0];
+	const [live] = await docs(
+		f.hooks.find((hook) => hook.name === name).manifest,
+	);
 	const labels = {
 		"batch.kubernetes.io/controller-uid": uid,
 		"batch.kubernetes.io/job-name": name,
@@ -1405,7 +1455,7 @@ async function runCommand(f, tool, args) {
 					left.name.localeCompare(right.name),
 			);
 			for (const hook of hooks) {
-				if (liveHookJob(f, hook.name))
+				if (await liveHookJob(f, hook.name))
 					trace(f, "helm hook delete " + hook.name);
 				trace(f, "helm hook create " + hook.name);
 				if (hook.name === "agent-infra-directory-migration") {
@@ -1457,7 +1507,9 @@ async function runCommand(f, tool, args) {
 		else say("yes\n");
 	} else if (cmd.includes("get -f - --show-managed-fields")) {
 		send({
-			items: docs(readFileSync(0, "utf8")).map((item) => toLive(item, true)),
+			items: (await docs(readFileSync(0, "utf8"))).map((item) =>
+				toLive(item, true),
+			),
 		});
 	} else if (args.includes("patch") && args.includes("--dry-run=server")) {
 		const patch = args.indexOf("patch");
@@ -1490,7 +1542,7 @@ async function runCommand(f, tool, args) {
 		say(readFixtureDirectoryAcl(f, args, drift));
 	else if (cmd.includes("get job ") && args.includes("--ignore-not-found")) {
 		const name = args[get + 2];
-		const job = liveHookJob(f, name);
+		const job = await liveHookJob(f, name);
 		if (job) {
 			if (
 				drift === "hook-job" &&
