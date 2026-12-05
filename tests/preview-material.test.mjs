@@ -120,6 +120,7 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 		"tls.key": "material/fixture",
 		"corp-secret": "material/fixture",
 	};
+	let initializationKeys;
 	const writeSecrets = () =>
 		write(".secrets/p2/secrets.json", {
 			items: {
@@ -129,6 +130,9 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 					),
 				},
 				[directoryRuntime]: { keys: directoryKeys },
+				...(initializationKeys
+					? { "postgres-init": { keys: initializationKeys } }
+					: {}),
 			},
 		});
 	writeSecrets();
@@ -211,6 +215,31 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 		adminRole: "agent_infra",
 	});
 	assert.equal((await render()).ingressClassName, "approved-p2-nginx");
+	const databaseTarget = "material/postgres-initialization.sql";
+	write(".secrets/p2/" + databaseTarget, "fixture-generated-script");
+	values.postgres.enabled = true;
+	values.postgres.initializationSecret = "postgres-init";
+	write(file, values);
+	initializationKeys = { "01-roles.sql": "material/fixture" };
+	writeSecrets();
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	initializationKeys["01-roles.sql"] = databaseTarget;
+	initializationKeys["02-extra.sh"] = "material/fixture";
+	writeSecrets();
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	delete initializationKeys["02-extra.sh"];
+	writeSecrets();
+	write("environments/p2/deploy-materials.json", {
+		files: { [databaseTarget]: "text" },
+	});
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	write("environments/p2/deploy-materials.json", {
+		files: { [databaseTarget]: "role-passwords" },
+	});
+	assert.equal((await render()).postgresInitializationSecret, "postgres-init");
+	values.postgres.enabled = false;
+	values.postgres.initializationSecret = name;
+	write(file, values);
 	values.platformApi.connectionSystemAccess.oauthCallbackUrl =
 		"https://p1.example.test/api/connection-installations/callback";
 	write(file, values);

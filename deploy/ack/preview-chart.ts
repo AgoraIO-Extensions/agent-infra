@@ -14,6 +14,7 @@ type Render = {
 	work: string;
 	ingressClassName: string;
 	skillHubEnabled: boolean;
+	postgresInitializationSecret?: string;
 	options?: Parameters<typeof renderPreviewValues>[3];
 	provenance?: { previewSlot: object };
 	helm: (args: string[]) => string;
@@ -40,7 +41,7 @@ export function previewChartDocuments(manifest: string, namespace: string) {
 	return resources;
 }
 
-export async function renderPreviewChart({ slot, release, chart, work, ingressClassName, skillHubEnabled, options, provenance, helm, kube }: Render) {
+export async function renderPreviewChart({ slot, release, chart, work, ingressClassName, skillHubEnabled, postgresInitializationSecret, options, provenance, helm, kube }: Render) {
 	const selected = previewSlot(slot.id);
 	const root = realpathSync(slot.laneRoot);
 	const environment = join(root, "environments", selected);
@@ -85,6 +86,18 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 	assert(ingresses.some(object => object.metadata.name === "agent-infra-web") && ingresses.every(({ spec }) =>
 		!!ingressClassName && spec.ingressClassName === ingressClassName && spec.rules?.length === 1 && spec.rules[0].host === host && spec.tls?.length === 1 &&
 		spec.tls[0].secretName === tlsSecret && spec.tls[0].hosts?.length === 1 && spec.tls[0].hosts[0] === host), hostError);
+	if (postgresInitializationSecret) {
+		const key = "01-roles.sql";
+		const expected = values.values.chartSecrets.items[postgresInitializationSecret]?.data?.[key];
+		const postgres = documents.find(object => object.kind === "StatefulSet" && object.metadata.name === "agent-infra-postgres");
+		const volume = postgres?.spec?.template?.spec?.volumes?.filter((entry: any) => entry.name === "initialization");
+		const source = volume?.[0]?.secret;
+		const secret = documents.find(object => object.kind === "Secret" && object.metadata.name === postgresInitializationSecret);
+		assert(typeof expected === "string" && expected && volume?.length === 1 &&
+			source?.secretName === postgresInitializationSecret && source.items?.length === 1 &&
+			source.items[0].key === key && source.items[0].path === key && secret?.data?.[key] === expected &&
+			Object.keys(secret.data).length === 1, "PREVIEW_POSTGRES_INITIALIZATION_INVALID");
+	}
 	if (skillHubEnabled) {
 		const worker = documents.find(object => object.kind === "Deployment" && object.metadata.name === "agent-infra-worker");
 		const containers = worker?.spec?.template?.spec?.containers?.filter((item: any) => item.name === "platform-worker");

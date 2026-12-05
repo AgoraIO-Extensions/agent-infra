@@ -134,6 +134,7 @@ export type PreviewMaterialProjection = {
 	messagingEnabled: boolean;
 	ingressClassName: string;
 	postgresImage?: string;
+	postgresInitializationSecret?: string;
 	skillHubEnabled: boolean;
 };
 
@@ -188,12 +189,20 @@ export async function verifyPreviewMaterialProjection(
 			assert(/^[!-~]{16,4096}$/u.test(await getSecret(values.callbackAuth)));
 		const { manual, secrets: names, postgres, storage } = values;
 		const descriptorPath = "deploy-materials.json";
-		if (existsSync(join(environment, descriptorPath))) {
-			const descriptor = JSON.parse((await readPreviewInput(environment, descriptorPath)).toString("utf8"));
-			if (descriptor.files?.["material/postgres-initialization.sql"] === "role-passwords") {
-				const database = JSON.parse((await readPreviewInput(environment, "postgres-initialization.json")).toString("utf8"));
-				assert(supplied(database.adminRole) && database.adminRole === postgres.adminUser);
-			}
+		const descriptor = existsSync(join(environment, descriptorPath))
+			? JSON.parse((await readPreviewInput(environment, descriptorPath)).toString("utf8")) : undefined;
+		const initializationTarget = "material/postgres-initialization.sql";
+		const generatedRoles = descriptor?.files?.[initializationTarget] === "role-passwords";
+		const checkInitialization = postgres.enabled && (selected !== "p1" || generatedRoles);
+		const initializationSecret = postgres.initializationSecret;
+		if (checkInitialization) {
+			const keys = manifest.items?.[initializationSecret]?.keys;
+			assert(generatedRoles && supplied(initializationSecret) && keys &&
+				Object.keys(keys).length === 1 && keys["01-roles.sql"] === initializationTarget);
+		}
+		if (generatedRoles) {
+			const database = JSON.parse((await readPreviewInput(environment, "postgres-initialization.json")).toString("utf8"));
+			assert(supplied(database.adminRole) && database.adminRole === postgres.adminUser);
 		}
 		if (manual.enabled) {
 			for (const ref of [manual.hostCaSecretRef, manual.workerCaSecretRef]) await getSecret(ref);
@@ -245,7 +254,8 @@ export async function verifyPreviewMaterialProjection(
 		assert(typeof values.skillHub === "boolean" && typeof postgres.enabled === "boolean" &&
 			(!postgres.enabled || supplied(values.postgresImage)));
 		return { messagingEnabled: values.wecom, ingressClassName, skillHubEnabled: values.skillHub,
-			...(postgres.enabled ? { postgresImage: values.postgresImage } : {}) };
+			...(postgres.enabled ? { postgresImage: values.postgresImage } : {}),
+			...(checkInitialization ? { postgresInitializationSecret: initializationSecret } : {}) };
 	} catch { throw new Error(invalid); }
 	finally { rmSync(directory, { recursive: true, force: true }); }
 }

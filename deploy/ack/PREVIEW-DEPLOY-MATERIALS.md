@@ -16,6 +16,7 @@
 和 `database`，目录 migration 与 runtime 使用同一数据库。inbox 对应值为 Base64 编码的 JSON，键固定为
 `PLATFORM`、`DIRECTORY_MIGRATION` 和 `DIRECTORY_RUNTIME`。公有执行器使用固定的低权限角色和数据库语句生成初始化 SQL，
 从原密码计算 PostgreSQL SCRAM verifier。初始化会话关闭语句及错误详情日志，并在重新连接后重设这些选项。
+内置 PostgreSQL 的初始化 Secret 只含 `01-roles.sql`，其挂载和内容必须匹配公有执行器生成的结果。
 初始化完成后在 `postgres` 中记录安装 ID。
 新安装的 PostgreSQL startup probe 读取该标记，首次 SQL 失败后以相同数据卷重启也无法通过探针。
 

@@ -303,6 +303,8 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 		certificates: [{ dnsNames: [host], secretName: tlsSecret }],
 	});
 	const helmCalls = [];
+	const moreObjects = [];
+	let postgresInitializationSecret;
 	const render = () =>
 		renderPreviewChart({
 			slot: f.slot,
@@ -311,10 +313,15 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 			work: f.root,
 			ingressClassName,
 			skillHubEnabled: false,
+			postgresInitializationSecret,
 			options: { expectedUid: uid, pending: true },
 			helm: (args) => {
 				helmCalls.push(args);
-				return args[0] === "template" ? JSON.stringify(ingress) : "";
+				return args[0] === "template"
+					? [ingress, ...moreObjects]
+							.map((object) => JSON.stringify(object))
+							.join("\n---\n")
+					: "";
 			},
 			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
 		});
@@ -344,6 +351,47 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 	ingress.metadata.namespace = f.namespace;
 	ingress.spec.rules[0].host = "prod.example.test";
 	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
+	ingress.spec.rules[0].host = host;
+
+	postgresInitializationSecret = "approved-postgres-init";
+	const sqlPath = "material/postgres-initialization.sql";
+	const initFile = "01-roles.sql";
+	const generated = "fixture-supplied-generated-role-script";
+	f.material("secrets.json", {
+		items: {
+			[postgresInitializationSecret]: { keys: { [initFile]: sqlPath } },
+		},
+	});
+	f.material(sqlPath, generated);
+	const source = {
+		secretName: postgresInitializationSecret,
+		items: [{ key: initFile, path: initFile }],
+	};
+	const postgres = {
+		apiVersion: "apps/v1",
+		kind: "StatefulSet",
+		metadata: { name: "agent-infra-postgres", namespace: f.namespace },
+		spec: {
+			template: {
+				spec: { volumes: [{ name: "initialization", secret: source }] },
+			},
+		},
+	};
+	const initialized = {
+		apiVersion: "v1",
+		kind: "Secret",
+		metadata: { name: postgresInitializationSecret, namespace: f.namespace },
+		data: { [initFile]: Buffer.from(generated).toString("base64") },
+	};
+	moreObjects.push(postgres, initialized);
+	await assert.doesNotReject(render);
+	initialized.data[initFile] = Buffer.from(
+		"fixture-chart-overlay-replacement",
+	).toString("base64");
+	await assert.rejects(render, /PREVIEW_POSTGRES_INITIALIZATION_INVALID/);
+	initialized.data[initFile] = Buffer.from(generated).toString("base64");
+	source.items.push({ key: "02-extra.sh", path: "02-extra.sh" });
+	await assert.rejects(render, /PREVIEW_POSTGRES_INITIALIZATION_INVALID/);
 });
 
 test("preview Helm retains Operations consumption while leaving approved cluster reads to the installer", async (t) => {

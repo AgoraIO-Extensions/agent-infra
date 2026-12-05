@@ -73,7 +73,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		(object.spec?.tls ?? []).every((tls: any) => tls.hosts?.every((host: string) => !productionHosts.includes(host)))), "PREVIEW_HELM_HOST_INVALID");
 
 	const render = (pending: boolean) => renderPreviewChart({
-		slot, release: target, chart, work, ingressClassName: approved.ingressClassName, skillHubEnabled: approved.skillHubEnabled, options: { expectedUid: namespaceUid, pending }, provenance, kube, helm,
+		slot, release: target, chart, work, ingressClassName: approved.ingressClassName, skillHubEnabled: approved.skillHubEnabled,
+		postgresInitializationSecret: approved.postgresInitializationSecret, options: { expectedUid: namespaceUid, pending }, provenance, kube, helm,
 	});
 	const gate = async (candidate: Awaited<ReturnType<typeof render>>) => {
 		await verifyRenderedPreviewRegistry(slot, target, candidate, kube);
