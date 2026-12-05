@@ -59,7 +59,7 @@ function declaredFields(
 	if (
 		value === null ||
 		typeof value !== "object" ||
-		(/\.(?:annotations|labels|matchLabels|nodeSelector|selector)$/u.test(
+		(/\.(?:annotations|labels|matchLabels|nodeSelector|selector|requests|limits)$/u.test(
 			path,
 		) &&
 			!Object.hasOwn(value, "matchLabels"))
@@ -80,78 +80,59 @@ function deploymentChecks(object: Declaration) {
 		template: {
 			metadata: unknown;
 			spec: {
-				containers: Record<string, unknown>[];
-				volumes: unknown[];
-				securityContext: unknown;
+				containers: [{ readinessProbe: { httpGet: Record<string, unknown> } }];
+				volumes: [
+					{ configMap: Record<string, unknown> },
+					{ secret: Record<string, unknown> },
+				];
 			} & Record<string, unknown>;
 		};
 	} & Record<string, unknown>;
-	const {
-		template: { metadata, spec: podSpec },
-		...deployment
-	} = spec;
-	const {
-		containers: [receiver],
-		volumes,
-		securityContext,
-		...pod
-	} = podSpec;
-	const { resources, ...knownContainer } = receiver!;
-	const { requests, limits } = resources as Record<string, unknown>;
-	const p = "object.spec.template.spec";
-	const c = `${p}.containers[0]`;
-	return [
-		...declaredFields("object.spec", deployment),
-		empty("object.spec.selector.matchExpressions"),
-		...declaredFields("object.spec.template.metadata", metadata),
-		...declaredFields(p, pod),
-		...declaredFields(`${p}.securityContext`, securityContext, true),
-		...["hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace"].map(
-			(field) => off(`${p}.${field}`),
-		),
-		...[
-			"nodeName",
-			"affinity",
-			"runtimeClassName",
-			"hostAliases",
-			"imagePullSecrets",
-			"initContainers",
-			"ephemeralContainers",
-			"resources",
-			"resourceClaims",
-		].map((field) => absent(`${p}.${field}`)),
-		`(!has(${p}.serviceAccountName) || ${p}.serviceAccountName == "default")`,
-		size(`${p}.containers`, 1),
-		...declaredFields(c, knownContainer),
-		equal(`${c}.resources.requests`, requests),
-		equal(`${c}.resources.limits`, limits),
-		empty(`${c}.resources.claims`),
-		...[
-			"env",
-			"envFrom",
-			"lifecycle",
-			"livenessProbe",
-			"startupProbe",
-			"volumeDevices",
-			"securityContext.runAsUser",
-			"securityContext.runAsGroup",
-			"securityContext.seccompProfile",
-			"securityContext.capabilities.add",
-			"readinessProbe.httpGet.httpHeaders",
-		].map((field) => absent(`${c}.${field}`)),
-		off(`${c}.securityContext.privileged`),
-		`(!has(${c}.securityContext.runAsNonRoot) || ${c}.securityContext.runAsNonRoot)`,
-		`(!has(${c}.ports[0].hostPort) || ${c}.ports[0].hostPort == 0)`,
-		...declaredFields(`${p}.volumes`, volumes),
-		...["0].configMap.optional", "1].secret.optional"].map((field) =>
-			off(`${p}.volumes[${field}`),
-		),
-		...[0, 1].flatMap((index) =>
-			["subPath", "subPathExpr", "mountPropagation"].map((field) =>
-				absent(`${c}.volumeMounts[${index}].${field}`),
-			),
-		),
-	];
+	const pod = spec.template.spec;
+	const [receiver] = pod.containers;
+	const [app, material] = pod.volumes;
+	const probe = receiver.readinessProbe;
+
+	// Admission sees the Deployment template after API defaulting. Compare the
+	// whole execution spec while treating top-level metadata and status separately.
+	return declaredFields(
+		"object.spec",
+		{
+			progressDeadlineSeconds: 600,
+			revisionHistoryLimit: 10,
+			...spec,
+			template: {
+				metadata: spec.template.metadata,
+				spec: {
+					dnsPolicy: "ClusterFirst",
+					restartPolicy: "Always",
+					schedulerName: "default-scheduler",
+					terminationGracePeriodSeconds: 30,
+					...pod,
+					containers: [
+						{
+							terminationMessagePath: "/dev/termination-log",
+							terminationMessagePolicy: "File",
+							...receiver,
+							readinessProbe: {
+								failureThreshold: 3,
+								periodSeconds: 10,
+								successThreshold: 1,
+								timeoutSeconds: 1,
+								...probe,
+								httpGet: { scheme: "HTTP", ...probe.httpGet },
+							},
+						},
+					],
+					volumes: [
+						{ ...app, configMap: { defaultMode: 0o644, ...app.configMap } },
+						{ ...material, secret: { defaultMode: 0o644, ...material.secret } },
+					],
+				},
+			},
+		},
+		true,
+	);
 }
 
 function objectChecks(object: Declaration): string[] {
