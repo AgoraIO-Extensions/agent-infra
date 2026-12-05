@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
+import { gzipSync } from "node:zlib";
 import {
 	createPreflightAttemptStore,
 	measurementTupleKey,
@@ -20,6 +21,7 @@ import {
 import { unpack } from "../deploy/ack/preflight-results.ts";
 import { recordProtectedLegacyCutover } from "../deploy/ack/production-preflight-cutover.ts";
 import {
+	preflightRuntimePodHash,
 	projectProductionMeasurement,
 	protectedRuntimeAuthorization,
 } from "../deploy/ack/production-template-measurement.ts";
@@ -93,6 +95,10 @@ test("measurement eligibility follows effective Relay, placement and PVC setting
 		key(job),
 		key(job, { ...policy, storageClassName: "approved-class-b" }),
 	);
+	assert.equal(
+		key({ ...job, expectedReply: "READY" }),
+		key({ ...job, expectedReply: "OK" }),
+	);
 });
 
 const origin = {
@@ -138,6 +144,7 @@ test("the fixed Pod projects an original cancelled operation without its submit 
 		dataDirectory: "/var/lib/agent-runtime",
 	};
 	const recovery = {
+		principalId: "original-application",
 		agentId: "agent-1",
 		turnId: "turn-1",
 		generation: 1,
@@ -149,6 +156,11 @@ test("the fixed Pod projects an original cancelled operation without its submit 
 	const driverRef = "bd8a3268-3280-47ce-aaea-4f6fd8ef2d4b";
 	const ledger = {
 		schemaVersion: 1,
+		sessionBindings: {
+			[JSON.stringify([recovery.agentId, original.validationSessionId])]:
+				hostSessionRef,
+		},
+		quarantinedSessions: {},
 		sessions: {
 			[hostSessionRef]: {
 				hostSessionRef,
@@ -156,6 +168,11 @@ test("the fixed Pod projects an original cancelled operation without its submit 
 				agentId: recovery.agentId,
 				conversationId: original.validationSessionId,
 				sessionGeneration: 1,
+				authority: {
+					principal: { kind: "application", id: recovery.principalId },
+					channelId: "isolated-template-validation",
+				},
+				highestFences: { [`execution:${operationId}`]: 1 },
 				operations: {
 					[operationId]: {
 						kind: "submit-turn",
@@ -174,6 +191,8 @@ test("the fixed Pod projects an original cancelled operation without its submit 
 						workerId: "ack-template-validator",
 						authorizationRecordId: recovery.authorizationRecordId,
 						executionDeliveryFence: 1,
+						issuedAt: Date.now() - 1,
+						expiresAt: Date.now() + 30_000,
 					},
 				},
 			},
@@ -183,16 +202,21 @@ test("the fixed Pod projects an original cancelled operation without its submit 
 	writeFileSync(journal, JSON.stringify(ledger), { mode: 0o600 });
 	const driverDirectory = join(root, "codex-paseo-driver", driverRef);
 	mkdirSync(driverDirectory, { recursive: true });
+	const binding = {
+		ref: driverRef,
+		agentId: recovery.agentId,
+		conversationId: original.validationSessionId,
+		sessionGeneration: 1,
+	};
+	writeFileSync(
+		join(root, "codex-paseo-driver", "index.json"),
+		JSON.stringify({ sessions: [binding] }),
+	);
 	writeFileSync(
 		join(driverDirectory, "state.json"),
 		JSON.stringify({
 			nativeId: `paseo:${driverRef}`,
-			binding: {
-				ref: driverRef,
-				agentId: recovery.agentId,
-				conversationId: original.validationSessionId,
-				sessionGeneration: 1,
-			},
+			binding,
 			turns: [
 				{
 					executionId: operationId,
@@ -270,7 +294,7 @@ test("the fixed Pod projects an original cancelled operation without its submit 
 	];
 	let permitted = true;
 	let executions = 0;
-	const kubectl = (args) => {
+	const kubectl = (args, input) => {
 		if (args[0] === "auth") return permitted ? "yes" : "no";
 		if (args[0] === "get" && args[1] === "secret") return podInputs.secretUid;
 		if (args[0] === "get" && args[1] === "pod")
@@ -305,11 +329,11 @@ test("the fixed Pod projects an original cancelled operation without its submit 
 		const observed = execFileSync(
 			process.execPath,
 			[
-				"-e",
-				args.at(-2),
+				"--input-type=module-typescript",
+				"-",
 				JSON.stringify({ ...JSON.parse(args.at(-1)), directory: root }),
 			],
-			{ encoding: "utf8" },
+			{ encoding: "utf8", input },
 		);
 		assert.doesNotMatch(observed, /PRIVATE-SYNTHETIC/u);
 		return observed;
@@ -324,6 +348,27 @@ test("the fixed Pod projects an original cancelled operation without its submit 
 		/PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED/u,
 	);
 	assert.equal(executions, 1);
+	permitted = true;
+	const session = ledger.sessions[hostSessionRef];
+	const verified = { ...session.executionAuthorities[operationId] };
+	const rejected = [
+		{ ...verified, expiresAt: Date.now() - 1 },
+		{ ...verified, stopped: true },
+		{ ...verified, control: { reason: "stop" } },
+	];
+	for (const authority of rejected) {
+		session.executionAuthorities[operationId] = authority;
+		writeFileSync(journal, JSON.stringify(ledger));
+		assert.throws(() =>
+			observeOriginalMeasurement(reader, kubectl, tuple, attempt),
+		);
+	}
+	session.executionAuthorities[operationId] = verified;
+	session.highestFences[`execution:${operationId}`] = 2;
+	writeFileSync(journal, JSON.stringify(ledger));
+	assert.throws(() =>
+		observeOriginalMeasurement(reader, kubectl, tuple, attempt),
+	);
 });
 
 // This adapter simulates a single Secret and Kubernetes optimistic concurrency.
@@ -596,29 +641,39 @@ test("cutover requires native history and waits for the original sender Pod to r
 	let deniedOldEntry = true;
 	let oldPreflight = "reuse";
 	let omitted = false;
+	let archived = false;
 	const historyWindow = {
 		sourcePublishedAt: "2026-12-01T00:00:00Z",
 		currentRun: 200,
 	};
 	const native = {
 		readVerified(run, name, file) {
+			const phase = name === "deploy-plan-receipt-1" ? "plan" : "apply";
 			assert.deepEqual(
 				[run, name, file],
-				[120, "deploy-apply-receipt-1", "deploy-receipt.json"],
+				[120, `deploy-${phase}-receipt-1`, "deploy-receipt.json"],
 			);
+			assert(phase === "apply" || archived);
 			return {
-				id: 12,
-				digest: `sha256:${"a".repeat(64)}`,
+				id: phase === "plan" ? 11 : 12,
+				digest: `sha256:${(phase === "plan" ? "b" : "a").repeat(64)}`,
 				run: { id: 120, head_sha: oldSha, head_branch: "main" },
 				text: JSON.stringify({
 					schemaVersion: 1,
 					kind: "agent-infra-production-deploy",
-					phase: "apply",
+					phase,
 					command: "deploy",
 					preflight: oldPreflight,
 					sourceSha: tuple.appSource,
 					steps: [],
 					run: { id: "120", attempt: "1" },
+					...(archived && {
+						passed: true,
+						helmCommit: "9".repeat(40),
+						log: "deploy-log-120-1-apply",
+						logNamespace: "agent-infra-deploy-logs",
+						steps: [{ name: "template preflight", exitCode: 0 }],
+					}),
 				}),
 			};
 		},
@@ -662,30 +717,53 @@ test("cutover requires native history and waits for the original sender Pod to r
 	const listResources = () =>
 		JSON.stringify({
 			kind: "List",
-			items: hasSender
-				? [
-						{
-							kind: "Pod",
-							metadata: {
-								name: "ack-preflight-codex-original",
-								namespace: "agent-infra",
-								uid: "original",
+			items: [
+				{
+					kind: "Pod",
+					metadata: {
+						name: "original-business-session",
+						namespace: "agent-infra",
+						uid: "existing-business-uid",
+						labels: { "app.kubernetes.io/component": "session-runtime" },
+					},
+					spec: {
+						containers: [
+							{ name: "runtime", image: `app@${tuple.imageDigest}` },
+						],
+					},
+				},
+				...(hasSender
+					? [
+							{
+								kind: "Pod",
+								metadata: {
+									name: "ack-preflight-codex-original",
+									namespace: "agent-infra",
+									uid: "original",
+								},
 							},
-						},
-					]
-				: [],
+						]
+					: []),
+			],
 		});
-	const reconcile = () =>
-		recordProtectedLegacyCutover(
-			proof,
-			executorSha,
-			[tuple],
-			native,
-			store,
-			listResources,
-			() => deniedOldEntry,
-			historyWindow,
-		);
+	const reconcile = async () => {
+		const execute = (check) =>
+			recordProtectedLegacyCutover(
+				proof,
+				executorSha,
+				[tuple],
+				native,
+				store,
+				listResources,
+				() => deniedOldEntry,
+				historyWindow,
+				check,
+			);
+		const originalPlanProof = await execute({ phase: "plan" });
+		assert.equal((await store.read(tuple)).status, "legacy-unverified");
+		return execute({ phase: "apply", originalPlanProof });
+	};
+
 	await assert.rejects(
 		reconcile(),
 		/PREFLIGHT_CUTOVER_ORIGINAL_RUN_UNCONFIRMED/u,
@@ -700,17 +778,22 @@ test("cutover requires native history and waits for the original sender Pod to r
 
 	const uncertain = createPreflightAttemptStore(secret().request);
 	deniedOldEntry = false;
-	const repeat = () =>
-		recordProtectedLegacyCutover(
-			proof,
-			executorSha,
-			[tuple],
-			native,
-			uncertain,
-			listResources,
-			() => deniedOldEntry,
-			historyWindow,
-		);
+	const repeat = async () => {
+		const execute = (check) =>
+			recordProtectedLegacyCutover(
+				proof,
+				executorSha,
+				[tuple],
+				native,
+				uncertain,
+				listResources,
+				() => deniedOldEntry,
+				historyWindow,
+				check,
+			);
+		const originalPlanProof = await execute({ phase: "plan" });
+		return execute({ phase: "apply", originalPlanProof });
+	};
 	await assert.rejects(repeat(), /PREFLIGHT_CUTOVER_LEGACY_ENTRY_UNCONFIRMED/u);
 	assert.equal((await uncertain.read(tuple)).status, "legacy-unverified");
 	deniedOldEntry = true;
@@ -726,10 +809,432 @@ test("cutover requires native history and waits for the original sender Pod to r
 			.status,
 		"legacy-unknown",
 	);
+
+	archived = true;
+	const adopted = "2026-12-05T02:52:21.039Z";
+	const encode = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	const digest = (value) => createHash("sha256").update(value).digest("hex");
+	const output = Buffer.from(
+		`codex ${tuple.imageDigest.slice(7, 19)} attempt 1: passed in 184s\nadopted codex at ${adopted} for namespace agent-infra (${tuple.namespaceUid})\ncapacity profiles: 114 (1 new), resourceConfigurationHash ${tuple.resourceHash}\n`,
+	);
+	const files = {};
+	const candidate = {
+		templateId: "codex",
+		status: "passed",
+		sourceCommit: tuple.appSource,
+		executionId: "old-execution",
+		imageDigest: tuple.imageDigest,
+	};
+	const projection = {
+		executionId: candidate.executionId,
+		imageDigest: tuple.imageDigest,
+	};
+	files["evidence/template-validation/codex/candidate.json"] =
+		encode(candidate);
+	files["evidence/template-validation/codex/preflight.json"] =
+		encode(projection);
+	files["api/template-validation-codex.json"] = encode({
+		candidate,
+		adoption: {
+			adoptedAt: Date.parse(adopted),
+			target: {
+				sourceCommit: tuple.appSource,
+				namespace: "agent-infra",
+				namespaceUid: tuple.namespaceUid,
+				clusterUid: tuple.clusterUid,
+				installationId: tuple.installationId,
+			},
+			provenance: {
+				candidateFileSha256: digest(JSON.stringify(candidate)),
+				preflightFileSha256: digest(JSON.stringify(projection)),
+			},
+		},
+	});
+	const capacity = {
+		scope: "ack-runtime-capacity",
+		sourceCommit: tuple.appSource,
+		imageDigest: tuple.imageDigest,
+		computeInstanceId: "eci-original",
+		resourceConfigurationHash: tuple.resourceHash,
+		terminalStatus: "completed",
+		replyMatched: true,
+	};
+	files[`evidence/capacity/${digest(JSON.stringify(capacity))}.json`] =
+		encode(capacity);
+	const legacy = createPreflightAttemptStore(secret().request);
+	const storeWithArchive = {
+		...legacy,
+		archivedMeasurements: async () => [{ source: tuple.appSource, files }],
+	};
+	proof.legacyRuns[0].archiveProof = {
+		plan: { id: 11, digest: `sha256:${"b".repeat(64)}` },
+		log: { uid: "protected-original-log", outputSha256: digest(output) },
+	};
+	let log = gzipSync(Buffer.from("mismatched original bytes"));
+	const withArchive = (check) =>
+		recordProtectedLegacyCutover(
+			proof,
+			executorSha,
+			[tuple],
+			native,
+			storeWithArchive,
+			listResources,
+			() => deniedOldEntry,
+			historyWindow,
+			{
+				...check,
+				readLegacyLog: (namespace, name) =>
+					JSON.stringify({
+						metadata: { namespace, name, uid: "protected-original-log" },
+						data: { "output.log.gz": log.toString("base64") },
+					}),
+			},
+		);
+	await assert.rejects(
+		withArchive({ phase: "plan" }),
+		/PREFLIGHT_CUTOVER_ORIGINAL_EVIDENCE_UNCONFIRMED/u,
+	);
+	log = gzipSync(output);
+	const originalPlanProof = await withArchive({ phase: "plan" });
+	assert.equal((await legacy.read(tuple)).status, "legacy-unverified");
+	await withArchive({ phase: "apply", originalPlanProof });
+	assert.equal((await legacy.read(tuple)).status, "available");
+	assert.equal(
+		(await legacy.read({ ...tuple, sessionCompute: "eci" })).status,
+		"legacy-unknown",
+	);
 });
 
 const kubeconfig = process.env.AGENT_INFRA_PREFLIGHT_CAS_KUBECONFIG;
 const context = "kind-agent-infra-5192";
+const recoveryImage = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_IMAGE;
+test("a lost response after success is reconciled across protected Plan and Apply processes", {
+	skip:
+		!(kubeconfig && recoveryImage) &&
+		"requires the isolated kind cluster and a pinned Node 24 fixture image",
+	timeout: 120_000,
+}, async (t) => {
+	assert.match(recoveryImage, /@sha256:[a-f0-9]{64}$/u);
+	const kubeArgs = [
+		"--kubeconfig",
+		kubeconfig,
+		"--context",
+		context,
+		"-n",
+		"agent-infra",
+	];
+	const kube = (args, input) =>
+		execFileSync("kubectl", [...kubeArgs, ...args], {
+			encoding: "utf8",
+			input,
+		});
+	assert.equal(kube(["config", "current-context"]).trim(), context);
+	kube(["create", "namespace", "agent-infra"]);
+	t.after(() => kube(["delete", "namespace", "agent-infra", "--timeout=45s"]));
+	const create = (object) =>
+		JSON.parse(
+			kube(["create", "-f", "-", "-o", "json"], JSON.stringify(object)),
+		);
+	const storeSecret = "production-preflight-results";
+	create({ apiVersion: "v1", kind: "Secret", metadata: { name: storeSecret } });
+	const version = () =>
+		kube([
+			"get",
+			"secret",
+			storeSecret,
+			"-o",
+			"jsonpath={.metadata.resourceVersion}",
+		]);
+	const name = "ack-preflight-codex-original";
+	const labels = {
+		"agent-infra.validation-owner": name,
+		"agent-infra.validation-source": tuple.appSource,
+		"agent-infra.validation-scope": "isolated-template-real-model",
+	};
+	const serviceToken = randomUUID();
+	const secret = create({
+		apiVersion: "v1",
+		kind: "Secret",
+		metadata: { name, labels },
+		stringData: { "service-token": serviceToken },
+	});
+	const publicKey = "synthetic-fixture-verifier";
+	const configuration = JSON.stringify({
+		configVersion: "fixture-runtime-config",
+	});
+	const directory = "/var/lib/agent-runtime";
+	create({
+		apiVersion: "v1",
+		kind: "Pod",
+		metadata: { name, labels },
+		spec: {
+			restartPolicy: "Never",
+			containers: [
+				{
+					name: "runtime",
+					image: recoveryImage,
+					imagePullPolicy: "Never",
+					command: ["sleep", "600"],
+					env: [
+						{ name: "AGENT_INFRA_RUNTIME_DATA_DIR", value: directory },
+						{ name: "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY", value: publicKey },
+						{ name: "AGENT_INFRA_RUNTIME_MODEL_CONFIG", value: configuration },
+						{
+							name: "AGENT_INFRA_RUNTIME_SERVICE_TOKEN",
+							valueFrom: { secretKeyRef: { name, key: "service-token" } },
+						},
+					],
+				},
+			],
+		},
+	});
+	kube(["wait", "--for=condition=Ready", `pod/${name}`, "--timeout=30s"]);
+	const pod = JSON.parse(kube(["get", "pod", name, "-o", "json"]));
+	const target = { ...tuple, imageDigest: recoveryImage.split("@").at(-1) };
+	const operationId = "original-model-execution";
+	const hostSessionRef = "original-host-session";
+	const tool = {
+		sourceSha: "1".repeat(40),
+		treeSha: "2".repeat(40),
+		protocolVersion: 1,
+	};
+	const original = {
+		...origin,
+		tool,
+		validationId: operationId,
+		approvalRef: `approval-${origin.run}-${origin.attempt}`,
+	};
+	const encode = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	const submission = {
+		principalId: "original-application",
+		agentId: "original-agent",
+		turnId: "original-turn",
+		generation: 1,
+		authorizationRecordId: "original-authorization",
+		runtimeOperationDigest: "a".repeat(43),
+		authorizationSha256: protectedRuntimeAuthorization({
+			podUid: pod.metadata.uid,
+			podName: name,
+			secretUid: secret.metadata.uid,
+			dataDirectory: directory,
+			configuration,
+			publicKey,
+		}),
+		success: {
+			configurationRevision: "fixture-revision",
+			modelId: "fixture-model",
+			modelOptionId: "fixture:model",
+			reasoningLevel: "high",
+			runtimeConfigVersion: "fixture-runtime-config",
+			submittedAt: Date.now(),
+			podSha256: preflightRuntimePodHash(pod),
+			runtimeModuleSha256: "0".repeat(64),
+			capacity: encode({
+				scope: "ack-runtime-capacity",
+				schemaVersion: 1,
+				sourceCommit: target.appSource,
+				imageDigest: target.imageDigest,
+				transport: target.transport,
+				resourceConfigurationHash: target.resourceHash,
+				sessionRuntimePlacement: { compute: "acs" },
+				computeInstanceId: "acs-test",
+			}),
+			ownership: encode({
+				schemaVersion: 1,
+				kind: "ack-template-owned-resources",
+				namespace: "agent-infra",
+				templateId: target.templateId,
+				sourceCommit: target.appSource,
+				imageDigest: target.imageDigest,
+				owner: name,
+				resources: [
+					{ kind: "Pod", name, uid: pod.metadata.uid, state: "created" },
+					{ kind: "Secret", name, uid: secret.metadata.uid, state: "created" },
+				],
+			}),
+		},
+	};
+	const sessionId = "original-validation-session";
+	const durable = createPreflightAttemptStore(kube);
+	await durable.recordLegacyResolution(target, {
+		...cutover,
+		outcome: "no-prior-attempt",
+	});
+	let requests = 0;
+	let completedAt;
+	let failure;
+	const runtime = createServer(async (req, res) => {
+		try {
+			requests++;
+			assert.equal(req.url, "/internal/runtime/v4/turns");
+			let body = "";
+			for await (const part of req) body += part;
+			assert.deepEqual(JSON.parse(body), { operationId, sessionId });
+			const { attempt } = await durable.read(target);
+			assert.equal(attempt.submission.actual.operationId, operationId);
+			assert.equal(attempt.submission.accepted, undefined);
+			const ref = randomUUID();
+			const binding = {
+				ref,
+				agentId: submission.agentId,
+				conversationId: sessionId,
+				sessionGeneration: 1,
+			};
+			const authority = {
+				workerId: "ack-template-validator",
+				authorizationRecordId: submission.authorizationRecordId,
+				executionDeliveryFence: 1,
+				issuedAt: Date.now() - 1,
+				expiresAt: Date.now() + 90_000,
+			};
+			const host = {
+				schemaVersion: 1,
+				quarantinedSessions: {},
+				sessionBindings: {
+					[JSON.stringify([binding.agentId, sessionId])]: hostSessionRef,
+				},
+				sessions: {
+					[hostSessionRef]: {
+						hostSessionRef,
+						...binding,
+						nativeSessionRef: `paseo:${ref}`,
+						authority: {
+							principal: { kind: "application", id: submission.principalId },
+							channelId: "isolated-template-validation",
+						},
+						highestFences: { [`execution:${operationId}`]: 1 },
+						executionAuthorities: { [operationId]: authority },
+						operations: {
+							[operationId]: {
+								operationId,
+								executionId: operationId,
+								turnId: submission.turnId,
+								kind: "submit-turn",
+								deliveryFence: 1,
+								requestDigest: submission.runtimeOperationDigest,
+								state: "resolved",
+								result: { outcome: "accepted", status: "running" },
+							},
+						},
+					},
+				},
+			};
+			completedAt = Date.now();
+			const occurredAt = new Date(completedAt).toISOString();
+			const journal = {
+				nativeId: `paseo:${ref}`,
+				binding,
+				turns: [
+					{
+						executionId: operationId,
+						turnId: submission.turnId,
+						status: "completed",
+						configVersion: submission.success.runtimeConfigVersion,
+						events: [
+							{
+								executionId: operationId,
+								occurredAt,
+								type: "text",
+								cursor: "1",
+								payload: { delta: "READY" },
+							},
+							{
+								executionId: operationId,
+								occurredAt,
+								type: "completed",
+								cursor: "2",
+								payload: { status: "completed" },
+							},
+						],
+						operationFacts: [
+							{
+								kind: "model",
+								phase: "completed",
+								operationRef: "original-provider-operation",
+								model: {
+									modelId: submission.success.modelId,
+									modelOptionId: submission.success.modelOptionId,
+									configVersion: submission.success.runtimeConfigVersion,
+									reasoningLevel: submission.success.reasoningLevel,
+								},
+							},
+						],
+					},
+				],
+			};
+			kube(
+				[
+					"exec",
+					"-i",
+					name,
+					"--",
+					"node",
+					"-e",
+					`const fs = require('node:fs');
+				const [root, ref, host, journal] = JSON.parse(fs.readFileSync(0,'utf8'));
+				const sdk = root + '/codex-paseo-driver'; fs.mkdirSync(sdk + '/' + ref, {recursive:true});
+				fs.writeFileSync(root + '/host.json', JSON.stringify(host));
+				fs.writeFileSync(sdk + '/index.json', JSON.stringify({sessions:[journal.binding]}));
+				fs.writeFileSync(sdk + '/' + ref + '/state.json', JSON.stringify(journal));`,
+				],
+				JSON.stringify([directory, ref, host, journal]),
+			);
+		} catch (error) {
+			failure = error;
+		}
+		res.destroy();
+	});
+	await new Promise((resolve) => runtime.listen(0, "127.0.0.1", resolve));
+	t.after(() => runtime.close());
+	const entry = new URL(
+		"./support/protected-preflight-recovery.mjs",
+		import.meta.url,
+	);
+	const child = (phase) =>
+		promisify(execFile)(process.execPath, [entry.pathname, phase], {
+			timeout: 75_000,
+			env: {
+				...process.env,
+				PREFLIGHT_TEST_INPUT: JSON.stringify({
+					kubeArgs,
+					target,
+					original,
+					name,
+					podUid: pod.metadata.uid,
+					operationId,
+					sessionId,
+					submission,
+					endpoint: `http://127.0.0.1:${runtime.address().port}/internal/runtime/v4/turns`,
+				}),
+			},
+		});
+	await assert.rejects(child("submit"), /fetch failed/u);
+	if (failure) throw failure;
+	assert.equal(requests, 1);
+	assert.equal(
+		(await durable.read(target)).attempt.submission.accepted,
+		undefined,
+	);
+	const beforePlan = version();
+	assert.equal((await child("plan")).stdout, "true");
+	assert.equal(version(), beforePlan);
+	assert.equal((await child("apply")).stdout, "ready");
+	assert.equal(requests, 1);
+	const saved = (await durable.read(target)).attempt.submission;
+	assert.equal(saved.accepted.hostSessionRef, hostSessionRef);
+	const decode = (value) =>
+		JSON.parse(Buffer.from(value, "base64").toString("utf8"));
+	assert.equal(decode(saved.evidence.candidate).validatedAt, completedAt);
+	assert.equal(decode(saved.evidence.validation).executionId, operationId);
+	assert.equal(decode(saved.evidence.capacity).completedAt, completedAt);
+	assert.ok(
+		decode(saved.cleanup).resources.every((item) => item.state === "absent"),
+	);
+	assert.equal(kube(["get", "pod", name, "--ignore-not-found"]).trim(), "");
+});
+
 test("independent workflows contend on one persisted Kubernetes Secret", {
 	skip: !kubeconfig && "requires the isolated agent-infra-5192 kind cluster",
 }, async (t) => {

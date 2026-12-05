@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { CODEX_SESSION_EXECUTOR_BINDING_ENV, parseCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
 import * as contracts from "../../packages/contracts/src/runtime/index.ts";
 import {createWorkerRuntimeGrantSignerV4} from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
+import { templatePreflightExpectedReply } from "./production-template-measurement.ts";
 import { createTemplateExecutionRenewal } from "./template-execution-renewal.mts";
 import { assertTemplatePreflightPlacement, observedPreflightComputeInstance, observedTrialEciInstance, readTemplateServiceToken } from "./template-model-preflight.mjs";
 import { workloadControlResourcesEqualV1, withoutAcsStorageDefaultV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
@@ -190,7 +191,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	stage = "turn-request-schema";
 	const unsigned = contracts.RuntimeSubmitTurnRequestV4Schema.parse({
 		schemaVersion: 4, ...frozen,
-		input: { text: "Reply with the single word READY. Do not use tools.", attachments: [] },
+		input: { text: `Reply with the single word ${templatePreflightExpectedReply}. Do not use tools.`, attachments: [] },
 		selection: { schemaVersion: 1, modelOptionId: c.modelOptionId, reasoningLevel: c.reasoningLevel },
 		grant: { schemaVersion: 4, format: "runtime-execution-jws", token: "unsigned.unsigned.unsigned" },
 	});
@@ -360,8 +361,10 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				console.log(JSON.stringify({eventType:event.type,payloadKeys:Object.keys(event.payload??{}),model:event.type==="operation"&&event.payload?.kind==="model"?event.payload.model:undefined,phase:event.payload?.phase}));
                 if (event.executionId !== id) fail();
                 if(event.type==="text") reply+=event.payload.delta;
-				if (event.type === "status" && ["failed", "unknown", "cancelled"].includes(event.payload.status))
+				if (event.type === "status" && ["failed", "unknown", "cancelled"].includes(event.payload.status)) {
+					console.log(JSON.stringify({ runtimeStatus: event.payload.status }));
 					await rejectTerminal(event.payload.status);
+				}
 				cursor = event.cursor;
 				if (event.type === "operation" && event.payload?.kind === "model") {
 					const fact = event.payload;
@@ -377,9 +380,15 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 						modelFacts.push(fact);
 					}
 				}
-				if (event.type === "error" && !protection) fail();
+				if (event.type === "error" && !protection) {
+					console.log(JSON.stringify({ eventType: event.type, code: event.payload.code, keys: Object.keys(event.payload) }));
+					fail();
+				}
 				if (event.type === "completed") {
-					if (event.payload.status !== "completed") await rejectTerminal(event.payload.status);
+					if (event.payload.status !== "completed") {
+						console.log(JSON.stringify({ completedStatus: event.payload.status }));
+						await rejectTerminal(event.payload.status);
+					}
 					completed = true;
 				}
 			}
@@ -388,7 +397,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		// SDK runtimes durably store model facts in their protected Driver journal; their V1
         // event stream carries reply/status, not Codex V2 operation frames.
         console.log(JSON.stringify({stage:"reply-check",replyLength:reply.trim().length,replyHash:hash(reply.trim())}));
-        if(!completed || !cursor || reply.trim()!=="READY") fail();
+        if(!completed || !cursor || reply.trim()!==templatePreflightExpectedReply) fail();
 		if (modelFacts.length < 1 && (c.driver !== "codex" || sdkBinding)) {
 			const factReader = sdkBinding
 				? await readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8")

@@ -50,13 +50,27 @@ type Origin = {
 	tool?: PreflightToolSource;
 };
 
+export type PreflightSuccessWitness = {
+	podSha256: string;
+	runtimeModuleSha256: string;
+	configurationRevision: string;
+	modelId: string;
+	modelOptionId: string;
+	reasoningLevel: string;
+	runtimeConfigVersion: string;
+	submittedAt: number;
+	capacity: string;
+	ownership: string;
+};
 export type PreflightRuntimeRecovery = {
 	runtimeOperationDigest: string;
 	authorizationSha256: string;
+	principalId: string;
 	agentId: string;
 	turnId: string;
 	authorizationRecordId: string;
 	generation: number;
+	success?: PreflightSuccessWitness;
 };
 export type SubmissionIdentity = { podUid: string; podName?: string; jobUid?: string; validationSessionId: string; operationId: string; requestDigest: string; recovery?: PreflightRuntimeRecovery };
 type Acceptance = { hostSessionRef: string; evidenceSha256: string };
@@ -76,12 +90,13 @@ export type LegacyMeasurementEvidence = {
 type LegacyResolution = {
 	boundaryRef: string;
 	evidenceSha256: string;
-	outcome: "no-prior-attempt" | "unknown";
+	outcome: "no-prior-attempt" | "unknown" | "original-completed";
+	originalCompletion?: { executionId: string; capacitySha256: string; adoptedAt: number };
 	original?: Origin;
 	history?: LegacyMeasurementEvidence[];
 };
 type UnknownRange = Pick<MeasurementTuple, "clusterUid" | "namespaceUid" | "installationId"> &
-	Partial<Pick<MeasurementTuple, "appSource" | "templateId">>;
+	Partial<Pick<MeasurementTuple, "appSource" | "templateId" | "imageDigest" | "sessionCompute">>;
 type ExpiredCompletion = {
 	reservationRef: string; origin: Origin; submissionRef: string; terminal: CompletedSubmission; validUntil: number; priorAttempt?: Attempt;
 };
@@ -94,6 +109,7 @@ type KubeCommand = (args: string[], input?: string) => Promise<string> | string;
 type Lookup =
 	| { status: "legacy-unverified" | "available" }
 	| { status: "legacy-unknown"; original?: Origin }
+	| { status: "legacy-completed"; original: NonNullable<LegacyResolution["originalCompletion"]> }
 	| { status: "existing" | "prepared"; attempt: Attempt; priorAttempt?: Attempt };
 type SendTransition = { status: "send"; submission: Submission } | { status: "existing" };
 
@@ -121,8 +137,15 @@ function validFields(value: object, patterns: Record<string, RegExp>) {
 }
 
 function validateLegacy(legacy: LegacyResolution) {
-	validFields(legacy, { boundaryRef: reference, evidenceSha256: sha256, outcome: /^(?:no-prior-attempt|unknown)$/u });
-	assert(Object.keys(legacy).length === 3 + Number(legacy.original !== undefined) + Number(legacy.history !== undefined), "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
+	validFields(legacy, { boundaryRef: reference, evidenceSha256: sha256, outcome: /^(?:no-prior-attempt|unknown|original-completed)$/u });
+	assert(Object.keys(legacy).length === 3 + Number(legacy.original !== undefined) + Number(legacy.history !== undefined) + Number(legacy.originalCompletion !== undefined), "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
+	assert((legacy.outcome === "original-completed") === !!legacy.originalCompletion, "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
+	if (legacy.originalCompletion) {
+		const result = legacy.originalCompletion;
+		validFields(result, { executionId: reference, capacitySha256: sha256 });
+		assert(Object.keys(result).length === 3 && Number.isSafeInteger(result.adoptedAt) && result.adoptedAt > 0,
+			"PREFLIGHT_LEGACY_EVIDENCE_INVALID");
+	}
 	if (legacy.original !== undefined) {
 		assert(legacy.outcome === "unknown", "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
 		validateOrigin(legacy.original);
@@ -140,10 +163,14 @@ function unknownRangeKey(scope: UnknownRange) {
 	validFields(scope, { clusterUid: reference, namespaceUid: reference, installationId: reference });
 	if (scope.appSource !== undefined) validFields(scope, { appSource: sha40 });
 	if (scope.templateId !== undefined) validFields(scope, { templateId: reference });
-	assert(Object.keys(scope).length === 3 + Number(scope.appSource !== undefined) + Number(scope.templateId !== undefined),
+	if (scope.imageDigest !== undefined) validFields(scope, { imageDigest: digest });
+	if (scope.sessionCompute !== undefined) validFields(scope, { sessionCompute: compute });
+	assert(Object.keys(scope).length === 3 + Number(scope.appSource !== undefined) + Number(scope.templateId !== undefined) +
+		Number(scope.imageDigest !== undefined) + Number(scope.sessionCompute !== undefined),
 		"PREFLIGHT_LEGACY_EVIDENCE_INVALID");
 	return createHash("sha256").update(JSON.stringify(['legacy-unknown-range', scope.clusterUid, scope.namespaceUid,
-		scope.installationId, scope.appSource ?? null, scope.templateId ?? null])).digest("hex");
+		scope.installationId, scope.appSource ?? null, scope.templateId ?? null,
+		...(scope.imageDigest !== undefined || scope.sessionCompute !== undefined ? [scope.imageDigest ?? null, scope.sessionCompute ?? null] : [])])).digest("hex");
 }
 
 function hasUnknownRange(records: Ledger, tuple: MeasurementTuple) {
@@ -164,6 +191,18 @@ function validateOrigin(origin: Origin) {
 	}
 }
 
+function validateSuccessWitness(value: PreflightSuccessWitness) {
+	const boundedText = /^[^\u0000-\u001f\u007f]{1,256}$/u;
+	validFields(value, { podSha256: sha256, runtimeModuleSha256: sha256, configurationRevision: boundedText,
+		modelId: boundedText, modelOptionId: boundedText, reasoningLevel: boundedText, runtimeConfigVersion: boundedText });
+	assert(Object.keys(value).length === 10 && Number.isSafeInteger(value.submittedAt) && value.submittedAt > 0,
+		"PREFLIGHT_ATTEMPT_SUBMISSION_INVALID");
+	for (const bytes of [value.capacity, value.ownership]) {
+		checkedEvidence(bytes);
+		assert(bytes.length <= 32 * 1024, "PREFLIGHT_ATTEMPT_EVIDENCE_TOO_LARGE");
+	}
+}
+
 function validateSubmission(actual: SubmissionIdentity) {
 	validFields(actual, { podUid: reference, validationSessionId: reference, operationId: reference, requestDigest: sha256 });
 	assert(Object.keys(actual).length === 4 + Number(actual.jobUid !== undefined) + Number(actual.podName !== undefined) + Number(actual.recovery !== undefined),
@@ -172,10 +211,11 @@ function validateSubmission(actual: SubmissionIdentity) {
 	if (actual.podName !== undefined) validFields(actual, { podName: reference });
 	if (actual.recovery !== undefined) {
 		validFields(actual.recovery, {
-			runtimeOperationDigest: /^[A-Za-z0-9_-]{43}$/u, authorizationSha256: sha256, agentId: reference, turnId: reference, authorizationRecordId: reference,
+			runtimeOperationDigest: /^[A-Za-z0-9_-]{43}$/u, authorizationSha256: sha256, principalId: reference, agentId: reference, turnId: reference, authorizationRecordId: reference,
 		});
-		assert(actual.podName && actual.recovery.generation === 1 && Object.keys(actual.recovery).length === 6,
+		assert(actual.podName && actual.recovery.generation === 1 && Object.keys(actual.recovery).length === 7 + Number(actual.recovery.success !== undefined),
 			"PREFLIGHT_ATTEMPT_SUBMISSION_INVALID");
+		if (actual.recovery.success !== undefined) validateSuccessWitness(actual.recovery.success);
 	}
 }
 
@@ -301,6 +341,8 @@ function decode(value: string | undefined): Ledger {
 function lookup(records: Ledger, key: string, tuple: MeasurementTuple): Lookup {
 	const record = records[key];
 	if (record?.attempt) return { status: "existing", attempt: record.attempt, ...(record.priorAttempt && { priorAttempt: record.priorAttempt }) };
+	if (record?.legacy.outcome === "original-completed" && record.legacy.originalCompletion)
+		return { status: "legacy-completed", original: record.legacy.originalCompletion };
 	if (record?.legacy.outcome === "unknown")
 		return { status: "legacy-unknown", ...(record.legacy.original && { original: record.legacy.original }) };
 	if (hasUnknownRange(records, tuple)) return { status: "legacy-unknown" };
@@ -380,8 +422,9 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 		async read(tuple: MeasurementTuple) {
 			return lookup((await load()).records, measurementTupleKey(tuple), tuple);
 		},
+		async archivedMeasurements() { return unpack((await load()).data["results.gz"]); },
 		async recordLegacyCutover(bindings: { tuple: MeasurementTuple; evidence: LegacyResolution }[],
-			ranges: { scope: UnknownRange; evidence: Pick<LegacyResolution, "boundaryRef" | "evidenceSha256"> }[]) {
+			ranges: { scope: UnknownRange; evidence: Pick<LegacyResolution, "boundaryRef" | "evidenceSha256" | "history"> }[]) {
 			const entries: Ledger = {};
 			for (const { tuple, evidence } of bindings) {
 				validateLegacy(evidence);

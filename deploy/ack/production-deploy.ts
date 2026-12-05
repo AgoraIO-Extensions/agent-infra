@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple, type PreflightAttempt } from "./preflight-attempts.ts";
-import { observeOriginalCleanup, observeOriginalMeasurement, originalObservationDigest } from "./production-template-readback.ts";
+import { hasOriginalTerminalEvidence, observeOriginalCleanup, observeOriginalMeasurement, reconcileOriginalMeasurement } from "./production-template-readback.ts";
 import { recordProtectedLegacyCutover } from "./production-preflight-cutover.ts";
 import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
 import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
@@ -76,6 +76,7 @@ export type Receipt = {
 	preflight?: "reuse" | "import" | "required" | "measured";
 	preflightMeasurementKeys?: string[];
 	preflightTool?: PreflightToolSource;
+	preflightCutoverSha256?: string;
 	recovery?: {
 		original: { run: number; attempt: number; executor: string; helmCommit: string; artifacts: Array<{ id: number; digest: string }> };
 		helm: ReturnType<typeof restorePublicationPlan>["helm"];
@@ -993,17 +994,18 @@ const resultSecret = "production-preflight-results";
 const baselineKubectl = (context: Context) => (args: string[], input?: string) =>
 	capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true });
 
-function readOriginalProductionMeasurement(context: Context, tuple: MeasurementTuple, attempt: PreflightAttempt) {
+function readOriginalProductionMeasurement(context: Context, tuple: MeasurementTuple, attempt: PreflightAttempt, retire = false) {
 	try {
 		const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
 		if (context.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc" || !identity?.username ||
 			createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex") !== attempt.origin.authorizationRevision)
 			throw new Error("PREFLIGHT_ORIGINAL_MEASUREMENT_AUTHORIZATION_DRIFT");
 		const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
-		const kube = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", "-n", productionNamespace, ...args], { secret: true });
+		const kube = (args: string[], input?: string) =>
+			capture(context, "kubectl", ["--request-timeout=30s", "-n", productionNamespace, ...args], { secret: true, input });
 		if (attempt.submission?.evidence) {
-			const cleanup = observeOriginalCleanup(reader, kube, tuple, attempt);
-			if (cleanup) return { cleanup } as const;
+			const cleanup = observeOriginalCleanup(reader, kube, tuple, attempt, retire);
+			return cleanup ? { cleanup } as const : { cleanupPending: true } as const;
 		}
 		return { observed: observeOriginalMeasurement(reader, kube, tuple, attempt) } as const;
 	} catch {
@@ -1013,18 +1015,60 @@ function readOriginalProductionMeasurement(context: Context, tuple: MeasurementT
 
 function verifyFixedLegacyPreflightDenial(context: Context, legacySource: string): boolean {
 	const checkout = join(context.work, "legacy-preflight-sources", legacySource);
-	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), legacySource, checkout], { secret: true });
+	if (!existsSync(checkout)) capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), legacySource, checkout], { secret: true });
 	const tree = capture(context, "git", ["--no-replace-objects", "-C", checkout, "rev-parse", "HEAD^{tree}"], { secret: true }).trim();
 	if (!sha40.test(tree)) return false;
 	// Exercise the current private entry with the exact old protected source and no proof.
-	// Zero credentials and no kubeconfig keep the probe outside the production write path.
+	// Use the admitted production identity; omit the model credential from this negative dispatch probe.
 	const entry = join(context.helm, "agent-infra", "scripts", "template-preflight.mjs");
 	const result = spawnSync(process.execPath, ["--experimental-strip-types", entry, "--env", "prod"], {
-		env: { PATH: context.env.PATH, GITHUB_SHA: legacySource, GITHUB_WORKSPACE: checkout, AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: tree },
+		env: {
+			PATH: context.env.PATH, GITHUB_SHA: legacySource, GITHUB_WORKSPACE: checkout, AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: tree,
+			KUBECONFIG: context.env.KUBECONFIG, AGENT_INFRA_KUBECONFIG: context.env.AGENT_INFRA_KUBECONFIG,
+			AGENT_INFRA_PRODUCTION_PHASE: context.env.AGENT_INFRA_PRODUCTION_PHASE,
+			AGENT_INFRA_PRODUCTION_IDENTITY: context.env.AGENT_INFRA_PRODUCTION_IDENTITY,
+			ACTIONS_ID_TOKEN_REQUEST_URL: context.env.ACTIONS_ID_TOKEN_REQUEST_URL,
+			ACTIONS_ID_TOKEN_REQUEST_TOKEN: context.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+		},
 		encoding: "utf8", timeout: 10_000, maxBuffer: 8192, stdio: ["ignore", "pipe", "pipe"],
 	});
 	return result.status === 2 && !result.stdout.trim() &&
-		["template-preflight: PREFLIGHT_PRODUCTION_TOOL_REQUIRED", "template-preflight: PREFLIGHT_PRODUCTION_IDENTITY_UNSUPPORTED"].includes(result.stderr.trim());
+		result.stderr.trim() === "template-preflight: PREFLIGHT_PRODUCTION_TOOL_REQUIRED";
+}
+
+async function verifyProductionPreflightCutover(context: Context, tuples: MeasurementTuple[],
+	store: ReturnType<typeof createPreflightAttemptStore>, phase: "plan" | "apply", originalPlanProof?: string) {
+	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
+	const sourceCommit = context.receipt.sourceSha;
+	const published = context.receipt.publication;
+	const run = context.receipt.run;
+	const executorSha = context.env.GITHUB_SHA;
+	const cutover = "agent-infra/environments/prod/template-preflight-cutover.json";
+	if (!existsSync(join(context.helm, cutover))) return;
+	try {
+		const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
+		if (!published || !run || !executorSha || !identity?.username || context.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc")
+			throw new Error("PREFLIGHT_CUTOVER_PUBLICATION_UNCONFIRMED");
+		const source = capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${context.receipt.helmCommit}:${cutover}`], { secret: true });
+		const publication = reader.json(`actions/runs/${published.runId}/attempts/${published.attempt}`);
+		if (publication.id !== published.runId || publication.run_attempt !== published.attempt ||
+			publication.head_sha !== sourceCommit || publication.conclusion !== "success")
+			throw new Error("PREFLIGHT_CUTOVER_PUBLICATION_UNCONFIRMED");
+		const proof = await recordProtectedLegacyCutover(JSON.parse(source), executorSha, tuples, reader, store,
+			() => capture(context, "kubectl", ["--request-timeout=30s", "-n", productionNamespace,
+				"get", "pods,jobs", "-l", "agent-infra.validation-owner", "-o", "json"], { secret: true }),
+			legacySource => verifyFixedLegacyPreflightDenial(context, legacySource),
+			{ sourcePublishedAt: publication.created_at, currentRun: Number(run.id) }, {
+				phase, originalPlanProof,
+				readLegacyLog: (namespace, name) => capture(context, "kubectl", [
+					"--request-timeout=30s", "-n", namespace, "get", "secret", name, "-o", "json",
+				], { secret: true, maxBuffer: 4 * 1024 * 1024 }),
+			});
+		context.receipt.preflightCutoverSha256 = proof;
+	} catch (error) {
+		appendFileSync(context.log, `\nLegacy preflight cutover: ${error instanceof Error ? error.message : "unknown"}\n`);
+		throw new DeployError("DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED", "the original production measurement cutover could not be confirmed");
+	}
 }
 
 async function bindProductionMeasurement(context: Context, tuples: MeasurementTuple[]): Promise<void> {
@@ -1054,57 +1098,24 @@ async function bindProductionMeasurement(context: Context, tuples: MeasurementTu
 	if (typeof identity?.username !== "string" || !identity.username)
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the executing production identity is unavailable");
 	const store = createPreflightAttemptStore(baselineKubectl(context));
-	const cutover = "agent-infra/environments/prod/template-preflight-cutover.json";
 	const unresolved = [];
 	for (const tuple of tuples) {
 		if ((await store.read(tuple)).status === "legacy-unverified") unresolved.push(tuple);
 	}
-	if (unresolved.length && existsSync(join(context.helm, cutover))) {
-		try {
-			const source = capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${context.receipt.helmCommit}:${cutover}`], { secret: true });
-			const published = context.receipt.publication;
-			if (!published) throw new Error("PREFLIGHT_CUTOVER_PUBLICATION_UNCONFIRMED");
-			const publication = reader.json(`actions/runs/${published.runId}/attempts/${published.attempt}`);
-			if (publication.id !== published.runId || publication.run_attempt !== published.attempt ||
-				publication.head_sha !== sourceCommit || publication.conclusion !== "success")
-				throw new Error("PREFLIGHT_CUTOVER_PUBLICATION_UNCONFIRMED");
-			await recordProtectedLegacyCutover(JSON.parse(source), GITHUB_SHA, unresolved, reader, store,
-				() => capture(context, "kubectl", ["--request-timeout=30s", "-n", productionNamespace,
-					"get", "pods,jobs", "-o", "json"], { secret: true }),
-				legacySource => verifyFixedLegacyPreflightDenial(context, legacySource),
-				{ sourcePublishedAt: publication.created_at, currentRun: Number(run.id) });
-		} catch (error) {
-			appendFileSync(context.log, `\nLegacy preflight cutover: ${error instanceof Error ? error.message : "unknown"}\n`);
-			throw new DeployError("DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED", "the original production measurement cutover could not be confirmed");
-		}
-	}
+	if (unresolved.length) await verifyProductionPreflightCutover(context, unresolved, store, "apply", plan.preflightCutoverSha256);
 	for (const tuple of tuples) {
 		const original = await store.read(tuple);
 		if (original.status === "legacy-unverified" || original.status === "legacy-unknown")
 			throw new DeployError("DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED", "legacy measurement eligibility is unknown for the planned target");
-	}	for (const tuple of tuples) {
+	}
+	for (const tuple of tuples) {
 		const original = await store.read(tuple);
 		if (original.status !== "existing" || original.attempt.preSubmitFailure || original.attempt.submission?.cleanup) continue;
-		const submission = original.attempt.submission;
-		if (submission?.terminal?.outcome === "failed" || submission?.terminal?.outcome === "cancelled")
+		const state = await reconcileOriginalMeasurement(context.source, tuple, original.attempt, store,
+			(attempt, retire) => readOriginalProductionMeasurement(context, tuple, attempt, retire));
+		if (state === "ready") continue;
+		if (state === "failed")
 			throw new DeployError("DEPLOY_PREFLIGHT_ORIGINAL_FAILED", "the original protected measurement completed unsuccessfully");
-		const readback = readOriginalProductionMeasurement(context, tuple, original.attempt);
-		if (submission && "cleanup" in readback && readback.cleanup) {
-			await store.recordCleanupEvidence(tuple, submission.ref, readback.cleanup);
-			continue;
-		}
-		if (!submission || !readback.observed)
-			throw new DeployError("DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED", "the original protected measurement has no bound Runtime reply");
-		const evidenceSha256 = originalObservationDigest(readback.observed, submission.actual);
-		if (!submission.accepted)
-			await store.recordAcceptance(tuple, submission.ref, { hostSessionRef: readback.observed.hostSessionRef, evidenceSha256 });
-		const status = readback.observed.status;
-		if (status === "failed" || status === "cancelled") {
-			const evidence = Buffer.from(JSON.stringify({ status, evidenceSha256,
-				operationId: submission.actual.operationId, podUid: submission.actual.podUid })).toString("base64");
-			await store.recordFailureEvidence(tuple, submission.ref, evidence, status);
-			throw new DeployError("DEPLOY_PREFLIGHT_ORIGINAL_FAILED", "the original protected measurement completed unsuccessfully");
-		}
 		throw new DeployError("DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED", "the original protected measurement still lacks complete terminal evidence");
 	}
 
@@ -2457,6 +2468,11 @@ async function plan(context: Context): Promise<void> {
 	if (command === "deploy") {
 		if (preflight?.measurementTuples.length && context.receipt.preflight === "required") {
 			const store = createPreflightAttemptStore(baselineKubectl(context));
+			const unresolved = [];
+			for (const tuple of preflight.measurementTuples) {
+				if ((await store.read(tuple)).status === "legacy-unverified") unresolved.push(tuple);
+			}
+			if (unresolved.length) await verifyProductionPreflightCutover(context, unresolved, store, "plan");
 			for (const tuple of preflight.measurementTuples) {
 				const lookup = await store.read(tuple);
 				if (lookup.status === "existing" && ["failed", "cancelled"].includes(lookup.attempt.submission?.terminal?.outcome ?? ""))
@@ -2464,8 +2480,7 @@ async function plan(context: Context): Promise<void> {
 				if (lookup.status === "legacy-unknown")
 					throw new DeployError("DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED", "an original protected measurement still needs reconciliation");
 				if (lookup.status === "existing" && !lookup.attempt.preSubmitFailure && !lookup.attempt.submission?.cleanup) {
-					const readback = readOriginalProductionMeasurement(context, tuple, lookup.attempt);
-					if (!readback.cleanup && readback.observed?.status !== "failed" && readback.observed?.status !== "cancelled")
+					if (!hasOriginalTerminalEvidence(lookup.attempt, (original, retire) => readOriginalProductionMeasurement(context, tuple, original, retire)))
 						throw new DeployError("DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED", "the original measurement still lacks complete terminal evidence");
 					// Plan observes the original only. Apply rechecks and persists this terminal state before any measurement dispatch.
 				}

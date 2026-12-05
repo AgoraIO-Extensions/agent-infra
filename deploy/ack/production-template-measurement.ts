@@ -29,6 +29,19 @@ type Protection = {
 
 const hashInput = (value: unknown) => createHash("sha256").update(JSON.stringify(canonicalJsonValueV1(value))).digest("hex");
 
+export function preflightRuntimePodHash(pod: {
+	metadata: { labels?: Record<string, string>; uid: string };
+	spec: { nodeName?: string; containers: unknown; volumes: unknown };
+	status: { containerStatuses: { name: string; containerID: string; imageID: string; restartCount: number }[] };
+}) {
+	return hashInput({
+		uid: pod.metadata.uid, labels: pod.metadata.labels, node: pod.spec.nodeName,
+		containers: pod.spec.containers, volumes: pod.spec.volumes,
+		actual: pod.status.containerStatuses.map(({ name, containerID, imageID, restartCount }) =>
+			({ name, containerID, imageID, restartCount })),
+	});
+}
+
 export function protectedRuntimeAuthorization(input: {
 	podUid: string;
 	podName: string;
@@ -43,12 +56,14 @@ export function protectedRuntimeAuthorization(input: {
 	return createHash("sha256").update(JSON.stringify([podUid, podName, secretUid, publicKey, configuration, dataDirectory])).digest("hex");
 }
 
-export function effectiveTemplatePreflightRuntimeInputs(job: Pick<Job, "protocol" | "approvedRelayOrigin" | "expectedReply" | "expectedNodePrefix">) {
+export const templatePreflightExpectedReply = "READY";
+
+export function effectiveTemplatePreflightRuntimeInputs(job: Pick<Job, "protocol" | "approvedRelayOrigin" | "expectedNodePrefix">) {
 	const origin = new URL(job.approvedRelayOrigin).origin;
 	return {
 		modelEndpoint: job.protocol === "openai-responses-v1" ? `${origin}/v1` : origin,
 		expectedNodePrefix: job.expectedNodePrefix ?? "virtual-kubelet-",
-		expectedReply: job.expectedReply ?? "READY",
+		expectedReply: templatePreflightExpectedReply,
 	};
 }
 

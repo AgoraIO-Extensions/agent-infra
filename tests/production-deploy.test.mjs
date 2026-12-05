@@ -2600,7 +2600,7 @@ test("full capacity changes remeasure current and retained profiles before final
 	);
 	assert.match(
 		h.toolCalls(),
-		/pnpm --filter @agent-infra\/agent-runtime\.\.\. run build/u,
+		/^pnpm .*--filter @agent-infra\/agent-runtime\.\.\.(?: --filter [^ ]+)* run build$/mu,
 	);
 });
 
@@ -3841,7 +3841,7 @@ test("private standard template admission prepares its selected-source dependenc
 	);
 	assert.match(
 		h.toolCalls(),
-		/pnpm .*--filter @agent-infra\/image-registry\.\.\. run build/u,
+		/^pnpm .*--filter @agent-infra\/image-registry\.\.\.(?: --filter [^ ]+)* run build$/mu,
 	);
 });
 

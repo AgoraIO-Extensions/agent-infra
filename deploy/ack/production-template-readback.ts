@@ -1,62 +1,25 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { paseoTemplateBinding } from "./paseo-template.mjs";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { paseoTemplateBinding, paseoTemplateEvidence } from "./paseo-template.mjs";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
-import type { MeasurementTuple, PreflightAttempt, SubmissionIdentity } from "./preflight-attempts.ts";
+import type { createPreflightAttemptStore, MeasurementTuple, PreflightAttempt, SubmissionIdentity } from "./preflight-attempts.ts";
 import { measurementTupleKey } from "./preflight-attempts.ts";
-import { protectedRuntimeAuthorization } from "./production-template-measurement.ts";
+import { preflightRuntimePodHash, protectedRuntimeAuthorization, templatePreflightExpectedReply } from "./production-template-measurement.ts";
+import { assertTemplateCapacityComputeInstance } from "./template-capacity-policy.ts";
 
-type OriginalObservation = { hostSessionRef: string; status: "running" | "completed" | "failed" | "cancelled" };
+export type OriginalObservation = {
+	hostSessionRef: string;
+	status: "running" | "completed" | "failed" | "cancelled";
+	success?: { completedAt: number; cursorSha256: string; replySha256: string;
+		modelOperationRefs: string[]; nativeTelemetryModelIds: string[] };
+};
 const unknown = "PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED";
 const identifier = /^[A-Za-z0-9][-A-Za-z0-9._:]{0,127}$/u;
 
-// Execute this projection inside the original verified runtime container. Never copy its journal.
-const readHostOperation = String.raw`
-	const fs = require("node:fs");
-	const input = JSON.parse(process.argv[1]);
-	function boundedJson(file) {
-		if (fs.realpathSync(file) !== file) process.exit(2);
-		const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-		try {
-			const stat = fs.fstatSync(fd);
-			if (!stat.isFile() || stat.size > 4 * 1024 * 1024) process.exit(2);
-			const observed = Buffer.alloc(stat.size + 1);
-			const size = fs.readSync(fd, observed, 0, observed.length, 0);
-			if (size !== stat.size) process.exit(2);
-			return JSON.parse(observed.subarray(0, size));
-		} finally { fs.closeSync(fd); }
-	}
-	const state = boundedJson(input.directory + "/host.json");
-	if (state.schemaVersion !== 1 || !state.sessions || typeof state.sessions !== "object") process.exit(2);
-	const matches = Object.entries(state.sessions).filter(([, session]) => Object.hasOwn(session.operations ?? {}, input.operationId));
-	if (matches.length !== 1) process.exit(2);
-	const [ref, session] = matches[0];
-	const operation = session.operations[input.operationId];
-	const authority = session.executionAuthorities?.[input.operationId];
-	if (ref !== session.hostSessionRef || (input.hostSessionRef !== null && ref !== input.hostSessionRef) ||
-		session.agentId !== input.agentId || session.conversationId !== input.sessionId || session.sessionGeneration !== input.generation ||
-		operation.operationId !== input.operationId || operation.executionId !== input.operationId || operation.turnId !== input.turnId ||
-		operation.kind !== "submit-turn" || operation.deliveryFence !== 1 || operation.requestDigest !== input.operationDigest ||
-		authority?.workerId !== "ack-template-validator" || authority.authorizationRecordId !== input.authorizationRecordId ||
-		authority.executionDeliveryFence !== 1 || (authority.control && authority.control.reason !== "stop") ||
-		operation.state !== "resolved" || operation.result?.outcome !== "accepted" ||
-		!["running", "completed", "failed", "cancelled"].includes(operation.result.status)) process.exit(2);
-	let status = operation.result.status;
-	if (status === "running" && input.sdkJournal) {
-		const original = /^paseo:([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})$/.exec(session.nativeSessionRef);
-		if (original) {
-			const leaf = input.directory + "/" + input.sdkJournal + "/" + original[1] + "/state.json";
-			const observed = boundedJson(leaf);
-			if (observed.binding?.ref !== original[1] || observed.nativeId !== session.nativeSessionRef ||
-				observed.binding.agentId !== input.agentId || observed.binding.conversationId !== input.sessionId ||
-				observed.binding.sessionGeneration !== input.generation || !Array.isArray(observed.turns)) process.exit(2);
-			const turns = observed.turns.filter(turn => turn.executionId === input.operationId);
-			if (turns.length !== 1 || turns[0].turnId !== input.turnId || turns[0].configVersion !== input.runtimeConfigVersion) process.exit(2);
-			if (["completed", "failed", "cancelled"].includes(turns[0].status)) status = turns[0].status;
-		}
-	}
-	process.stdout.write(JSON.stringify({ hostSessionRef: ref, status }));
-`;
+const readHostOperation = new URL("./template-preflight-read-original.mts", import.meta.url);
 
 export function requireOriginalPlan(reader: ReturnType<typeof previewArtifactReader>, tuple: MeasurementTuple, { origin }: PreflightAttempt) {
 	const id = Number(origin.run);
@@ -84,7 +47,7 @@ export function requireOriginalPlan(reader: ReturnType<typeof previewArtifactRea
 	} else assert(origin.approvalRef === null, unknown);
 }
 
-type Run = (args: string[]) => string;
+type Run = (args: string[], input?: string) => string;
 
 function checkPod(kubectl: Run, tuple: MeasurementTuple, actual: SubmissionIdentity) {
 	const { podName } = actual;
@@ -98,6 +61,8 @@ function checkPod(kubectl: Run, tuple: MeasurementTuple, actual: SubmissionIdent
 		runtime?.image?.endsWith(`@${tuple.imageDigest}`) && running?.ready === true && running.restartCount === 0, unknown);
 	const effectiveImage = running.imageID?.match(/sha256:[a-f0-9]{64}$/u)?.[0];
 	assert(effectiveImage === tuple.imageDigest, unknown);
+	if (actual.recovery?.success)
+		assert(preflightRuntimePodHash(pod) === actual.recovery.success.podSha256, unknown);
 	const env = (name: string) => {
 		const matching = runtime.env?.filter((entry: { name: string }) => entry.name === name);
 		assert(matching?.length === 1, unknown);
@@ -136,15 +101,32 @@ export function observeOriginalMeasurement(
 	const transport = tuple.transport === "paseo-sdk-pod" ? paseoTemplateBinding(tuple.templateId, tuple.transport) : undefined;
 	const sdkJournal = transport?.journalDirectory;
 	assert(sdkJournal === undefined || /^[a-z][a-z0-9-]{0,63}$/u.test(sdkJournal), unknown);
-	const observed = JSON.parse(kubectl(["exec", podName!, "-c", "runtime", "--", "node", "-e", readHostOperation, JSON.stringify({
+	const observed = JSON.parse(kubectl(["exec", "-i", podName!, "-c", "runtime", "--", "node", "--input-type=module-typescript", "-", JSON.stringify({
 		directory, runtimeConfigVersion, sdkJournal, operationId, sessionId: validationSessionId,
 		hostSessionRef: submission.accepted?.hostSessionRef ?? null,
-		agentId: recovery!.agentId, turnId: recovery!.turnId, generation: recovery!.generation,
+		principalId: recovery.principalId, agentId: recovery.agentId, turnId: recovery.turnId, generation: recovery.generation,
 		operationDigest: recovery!.runtimeOperationDigest, authorizationRecordId: recovery!.authorizationRecordId,
-	})]));
+		...(recovery?.success && { success: {
+			submittedAt: recovery.success.submittedAt, modelOptionId: recovery.success.modelOptionId,
+			reasoningLevel: recovery.success.reasoningLevel, expectedReply: templatePreflightExpectedReply,
+		} }),
+	})], readFileSync(readHostOperation, "utf8")));
 	assert(checkPod(kubectl, tuple, actual).directory === directory && identifier.test(observed?.hostSessionRef) &&
 		(!submission.accepted || observed.hostSessionRef === submission.accepted.hostSessionRef) &&
-		["running", "completed", "failed", "cancelled"].includes(observed.status) && Object.keys(observed).length === 2, unknown);
+		["running", "completed", "failed", "cancelled"].includes(observed.status) &&
+		Object.keys(observed).length === 2 + Number(observed.success !== undefined), unknown);
+	if (observed.success !== undefined) {
+		const value = observed.success;
+		const sha = (s: unknown) => typeof s === "string" && /^[a-f0-9]{64}$/u.test(s);
+		assert(observed.status === "completed" && recovery?.success && Object.keys(value).length === 5 &&
+			Number.isSafeInteger(value.completedAt) && value.completedAt >= recovery.success.submittedAt &&
+			sha(value.cursorSha256) && value.replySha256 === createHash("sha256").update(templatePreflightExpectedReply).digest("hex") &&
+			Array.isArray(value.modelOperationRefs) && value.modelOperationRefs.length > 0 &&
+			value.modelOperationRefs.length <= 64 && value.modelOperationRefs.every(sha) &&
+			Array.isArray(value.nativeTelemetryModelIds) && value.nativeTelemetryModelIds.length > 0 &&
+			value.nativeTelemetryModelIds.length <= value.modelOperationRefs.length &&
+			value.nativeTelemetryModelIds.every((model: unknown) => typeof model === "string" && model.length > 0 && model.length <= 128), unknown);
+	}
 	return observed;
 }
 
@@ -153,12 +135,62 @@ export function originalObservationDigest(value: OriginalObservation, actual: Su
 		actual.requestDigest, actual.recovery?.runtimeOperationDigest, value.hostSessionRef, value.status])).digest("hex");
 }
 
+export async function recoverOriginalSuccess(appDirectory: string, tuple: MeasurementTuple, attempt: PreflightAttempt, observed: OriginalObservation) {
+	const submission = attempt.submission;
+	const witness = submission?.actual.recovery?.success;
+	const success = observed.success;
+	assert(submission && witness && success && observed.status === "completed" && tuple.transport === "paseo-sdk-pod", unknown);
+	const capacity = JSON.parse(Buffer.from(witness.capacity, "base64").toString("utf8"));
+	assert(capacity.scope === "ack-runtime-capacity" && capacity.schemaVersion === 1 && capacity.sourceCommit === tuple.appSource &&
+		capacity.imageDigest === tuple.imageDigest && capacity.transport === tuple.transport &&
+		capacity.resourceConfigurationHash === tuple.resourceHash && !!capacity.computeInstanceId &&
+		(capacity.sessionRuntimePlacement?.compute ?? "eci") === tuple.sessionCompute &&
+		Object.keys(capacity).every(key => !["terminalStatus", "submittedAt", "completedAt", "modelOperationCount"].includes(key)), unknown);
+	assertTemplateCapacityComputeInstance(capacity.computeInstanceId, tuple.sessionCompute, unknown);
+	const completedAt = success.completedAt;
+	assert(completedAt <= Date.now() && completedAt >= witness.submittedAt, unknown);
+	const [receiptProducer, catalog] = await Promise.all([
+		import(pathToFileURL(join(appDirectory, "deploy/ack/template-validation.mjs")).href),
+		import(pathToFileURL(join(appDirectory, "packages/model-catalog/dist/index.mjs")).href),
+	]);
+	const candidate = catalog.templateValidationCandidateV1Schema.parse({
+		schemaVersion: 1, templateId: tuple.templateId, sourceCommit: tuple.appSource, imageDigest: tuple.imageDigest,
+		driver: tuple.driver, configurationRevision: witness.configurationRevision, status: "passed", evidenceKind: "real-runtime-model",
+		executionId: submission.actual.operationId, modelId: witness.modelId, validatedAt: completedAt, validUntil: completedAt + 60 * 60 * 1000,
+	});
+	const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+	const model = {
+		schemaVersion: 1, scope: "isolated-template-real-model", templateId: tuple.templateId,
+		platformLdapVerified: false, platformBusinessAuthorizationVerified: false, transport: tuple.transport,
+		transportEvidence: paseoTemplateEvidence(tuple.templateId, tuple.transport),
+		sourceCommit: tuple.appSource, imageDigest: tuple.imageDigest, configurationRevision: witness.configurationRevision,
+		executionId: submission.actual.operationId, hostSessionRefSha256: digest(observed.hostSessionRef),
+		runtimeModuleSha256: witness.runtimeModuleSha256, artifactKind: "official-published-runtime",
+		modelFactSource: "protected-driver-journal", modelFactsInV4EventStream: false, replyMatched: true,
+		replySha256: success.replySha256, nativeTelemetryModelIds: success.nativeTelemetryModelIds,
+		modelOperationCount: success.modelOperationRefs.length, modelOperationRefs: success.modelOperationRefs,
+		modelId: witness.modelId, runtimeConfigVersion: witness.runtimeConfigVersion, terminalStatus: "completed",
+		cursorSha256: success.cursorSha256, submittedAt: witness.submittedAt, validatedAt: completedAt,
+	};
+	const validation = receiptProducer.templatePreflightValidationReceipt({ ...model, validationTarget: {
+		sourceCommit: tuple.appSource, clusterUid: tuple.clusterUid, namespace: "agent-infra",
+		namespaceUid: tuple.namespaceUid, installationId: tuple.installationId,
+	} });
+	const encode = (value: unknown) => Buffer.from(JSON.stringify(value) + "\n").toString("base64");
+	return {
+		candidate: encode(candidate), model: encode(model), validation: encode(validation), ownership: witness.ownership,
+		capacity: encode({ ...capacity, maximumConcurrentExecutions: 1, terminalStatus: "completed", replyMatched: true,
+			modelOperationCount: success.modelOperationRefs.length, submittedAt: witness.submittedAt, completedAt }),
+	};
+}
+
 const cleanupResources = { Pod: "pods", Secret: "secrets", PersistentVolumeClaim: "persistentvolumeclaims",
 	NetworkPolicy: "networkpolicies", ServiceAccount: "serviceaccounts" } as const;
 
 /** Reconstitute the original cleanup receipt only when its complete CAS evidence survived and the original resources are gone. */
 export function observeOriginalCleanup(
 	reader: ReturnType<typeof previewArtifactReader>, kubectl: Run, tuple: MeasurementTuple, attempt: PreflightAttempt,
+	retire = false,
 ) {
 	const submission = attempt.submission;
 	assert(submission?.evidence && submission.accepted && submission.actual.recovery && submission.actual.podName, unknown);
@@ -179,12 +211,71 @@ export function observeOriginalCleanup(
 			["created", "deleted", "absent"].includes(item.state), unknown);
 		seen.add(item.kind);
 		if (item.kind === "Pod") assert(item.uid === submission.actual.podUid, unknown);
+	}
+	assert(seen.has("Pod") && seen.has("Secret"), unknown);
+	const ordered = [...journal.resources].sort((a, b) => Number(b.kind === "Pod") - Number(a.kind === "Pod"));
+	let pending = false;
+	for (const item of ordered) {
 		const plural = cleanupResources[item.kind as keyof typeof cleanupResources];
 		const namedResource = `${plural}/${item.name}`;
 		assert(kubectl(["auth", "can-i", "get", namedResource]).trim() === "yes", unknown);
-		if (kubectl(["get", plural, item.name, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]).trim()) return undefined;
+		const projection = "jsonpath={.metadata.uid}{'\t'}{.metadata.resourceVersion}{'\t'}{.metadata.labels.agent-infra\\.validation-owner}";
+		const observed = kubectl(["get", plural, item.name, "--ignore-not-found", "-o", projection]).trim();
+		if (observed) {
+			const [uid, resourceVersion, owner] = observed.split("\t");
+			assert(uid === item.uid && /^[0-9]+$/u.test(resourceVersion ?? "") && owner === journal.owner, unknown);
+			if (!retire) { pending = true; continue; }
+			const api = item.kind === "NetworkPolicy" ? "/apis/networking.k8s.io/v1" : "/api/v1";
+			kubectl(["delete", "--raw", `${api}/namespaces/agent-infra/${plural}/${item.name}`, "-f", "-"],
+				JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid, resourceVersion } }));
+			kubectl(["wait", "--for=delete", namedResource, "--timeout=60s"]);
+			assert(!kubectl(["get", plural, item.name, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]).trim(), unknown);
+		}
 		item.state = "absent";
 	}
-	assert(seen.has("Pod") && seen.has("Secret"), unknown);
-	return Buffer.from(JSON.stringify(journal)).toString("base64");
+	return pending ? undefined : Buffer.from(JSON.stringify(journal)).toString("base64");
+}
+
+
+type Readback = { observed?: OriginalObservation; cleanup?: string; cleanupPending?: true };
+
+/** An eligible later Plan can observe the original without writing or retiring it. */
+export function hasOriginalTerminalEvidence(attempt: PreflightAttempt, read: (attempt: PreflightAttempt, retire: boolean) => Readback) {
+	const evidence = read(attempt, false);
+	return Boolean(evidence.cleanup || evidence.cleanupPending || evidence.observed?.success ||
+		evidence.observed?.status === "failed" || evidence.observed?.status === "cancelled");
+}
+
+export async function reconcileOriginalMeasurement(
+	appDirectory: string, tuple: MeasurementTuple, attempt: PreflightAttempt, store: ReturnType<typeof createPreflightAttemptStore>,
+	read: (attempt: PreflightAttempt, retire: boolean) => Readback,
+) {
+	const submission = attempt.submission;
+	if (!submission) return "unknown";
+	if (submission.terminal?.outcome === "failed" || submission.terminal?.outcome === "cancelled") return "failed";
+	const readback = read(attempt, !!submission.evidence);
+	if (readback.cleanup) {
+		await store.recordCleanupEvidence(tuple, submission.ref, readback.cleanup);
+		return "ready";
+	}
+	const observed = readback.observed;
+	if (!observed) return "unknown";
+	const evidenceSha256 = originalObservationDigest(observed, submission.actual);
+	if (!submission.accepted)
+		await store.recordAcceptance(tuple, submission.ref, { hostSessionRef: observed.hostSessionRef, evidenceSha256 });
+	if (observed.status === "failed" || observed.status === "cancelled") {
+		const evidence = Buffer.from(JSON.stringify({ status: observed.status, evidenceSha256,
+			operationId: submission.actual.operationId, podUid: submission.actual.podUid })).toString("base64");
+		await store.recordFailureEvidence(tuple, submission.ref, evidence, observed.status);
+		return "failed";
+	}
+	if (!observed.success) return "unknown";
+	const evidence = await recoverOriginalSuccess(appDirectory, tuple, attempt, observed);
+	await store.recordEvidence(tuple, submission.ref, evidence);
+	const recorded = await store.read(tuple);
+	if (recorded.status !== "existing") return "unknown";
+	const result = read(recorded.attempt, true);
+	if (!result.cleanup) return "unknown";
+	await store.recordCleanupEvidence(tuple, submission.ref, result.cleanup);
+	return "ready";
 }

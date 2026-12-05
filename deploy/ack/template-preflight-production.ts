@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -13,8 +13,8 @@ import {
 	runtimeOperationDigestInputV4,
 	runtimeRequestSigningPayloadV4,
 } from "../../packages/contracts/src/runtime/index.ts";
-import type { createPreflightAttemptStore, MeasurementTuple } from "./preflight-attempts.ts";
-import { noteProtectedAdoption, protectedEvidenceFiles, readProductionPreflightProtection } from "./production-template-measurement.ts";
+import type { createPreflightAttemptStore, MeasurementTuple, PreflightSuccessWitness } from "./preflight-attempts.ts";
+import { noteProtectedAdoption, preflightRuntimePodHash, protectedEvidenceFiles, readProductionPreflightProtection } from "./production-template-measurement.ts";
 import { privateBytes } from "./private-input.ts";
 import { createProtectedPreflightSubmit, requireProtectedRuntimeV4 } from "./template-preflight-submit.ts";
 
@@ -99,6 +99,56 @@ export async function persistProtectedTemplateCleanup(measurement: ProtectedMeas
 	await noteProtectedAdoption(tuple, ref);
 }
 
+type Forward = { child: Pick<ChildProcess, "exitCode" | "signalCode">; failed: boolean };
+
+export function protectedTemplateLifecycle(measurement: ProtectedMeasurement, input: {
+	name: string; templateId: string; imageDigest: string; sourceCommit: string; outputDirectory: string; identityFile: string;
+}) {
+	let preserve = false;
+	let successfulRef: string | undefined;
+	return {
+		get preserveOriginal() { return preserve; },
+		checkSend(podUid: string, readPod: () => unknown, forward: Forward | undefined) {
+			// The one-time CAS transition already exists. Keep the original even if this recheck fails.
+			preserve = true;
+			const observed = readPod() as { metadata?: { uid?: string; deletionTimestamp?: string } };
+			assert(observed?.metadata?.uid === podUid && !observed.metadata.deletionTimestamp && forward && !forward.failed &&
+				forward.child.exitCode === null && forward.child.signalCode === null, "PREFLIGHT_POD_IDENTITY_DRIFT");
+		},
+		async storeSuccess(podUid: string) {
+			successfulRef = await persistProtectedTemplateSuccess(measurement, { ...input, podUid });
+			preserve = false;
+		},
+		async storeFailure() {
+			try {
+				if (preserve) {
+					await persistProtectedTemplateFailure(measurement, input);
+					preserve = false;
+				} else await persistProtectedTemplatePreSendFailure(measurement, input.name);
+			} catch { /* Unknown evidence leaves the original reservation and its resources in place. */ }
+		},
+		async storeCleanup() {
+			if (successfulRef) await persistProtectedTemplateCleanup(measurement, successfulRef, input.identityFile);
+		},
+	};
+}
+
+export async function prepareProtectedSuccessWitness(input: {
+	job: { configurationRevision: string; modelId: string; modelOptionId: string; reasoningLevel: string; runtimeConfigVersion: string };
+	runtimeModuleSha256: string;
+	pod: Parameters<typeof preflightRuntimePodHash>[0];
+	capacity: object;
+	identityFile: string;
+}): Promise<Omit<PreflightSuccessWitness, "submittedAt">> {
+	const { configurationRevision, modelId, modelOptionId, reasoningLevel, runtimeConfigVersion } = input.job;
+	return {
+		configurationRevision, modelId, modelOptionId, reasoningLevel, runtimeConfigVersion,
+		runtimeModuleSha256: input.runtimeModuleSha256, podSha256: preflightRuntimePodHash(input.pod),
+		capacity: Buffer.from(JSON.stringify(input.capacity)).toString("base64"),
+		ownership: (await privateBytes(input.identityFile)).toString("base64"),
+	};
+}
+
 export async function runProtectedTemplateRuntime(input: {
 	generatedJob: string;
 	privateKey: KeyObject;
@@ -107,6 +157,7 @@ export async function runProtectedTemplateRuntime(input: {
 	podName: string;
 	conversationId?: string;
 	authorizationSha256: string;
+	success?: Omit<PreflightSuccessWitness, "submittedAt">;
 	job: RuntimeBinding;
 	serviceToken: string;
 	relayCredential: string;
@@ -148,7 +199,8 @@ export async function runProtectedTemplateRuntime(input: {
 			const claims = signer.verify(grant);
 			assert(request.executionId === measurement.validationId && request.operation.id === request.executionId &&
 				request.hostSessionRef === null && request.sessionGeneration === 1 && !request.workspaceCheckpoint &&
-				request.agentId === job.agentId && request.executionSource === "eval" &&
+				request.agentId === job.agentId && request.executionSource === "eval" && request.principal.kind === "application" &&
+				request.channelId === "isolated-template-validation" &&
 				(input.conversationId === undefined || request.conversationId === input.conversationId) &&
 				request.selection.modelOptionId === job.modelOptionId && request.selection.reasoningLevel === job.reasoningLevel &&
 				claims.requestDigest === sha256(runtimeRequestSigningPayloadV4(request)), "PREFLIGHT_PROTECTED_REQUEST_DRIFT");
@@ -161,8 +213,9 @@ export async function runProtectedTemplateRuntime(input: {
 				recovery: {
 					runtimeOperationDigest: requestDigest(runtimeOperationDigestInputV4(request)),
 					authorizationSha256: input.authorizationSha256,
-					agentId: request.agentId, turnId: request.turnId, generation: request.sessionGeneration,
+					principalId: request.principal.id, agentId: request.agentId, turnId: request.turnId, generation: request.sessionGeneration,
 					authorizationRecordId: claims.authorizationRecordId,
+					...(input.success && { success: { ...input.success, submittedAt: Date.now() } }),
 				},
 				body: { businessRequest: request, privateKeyField },
 			});
