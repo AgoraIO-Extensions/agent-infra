@@ -4,6 +4,18 @@
   "required": ["images", "secrets", "publicOrigin", "directory", "scheduling", "resources", "quota", "postgres", "ingress", "migrations", "encryption", "worker"],
   "allOf": [{"if": {"properties": {"operations": {"properties": {"enabled": {"const": true}}}, "configuration": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}}, "required": ["configuration"]}, "then": {"required": ["configuration"], "properties": {"configuration": {"required": ["operations"], "properties": {"operations": {"required": ["configuration.json"]}}}}}}],
   "properties": {
+    "evaluationStorage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "bindingId": {"type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$"},
+        "runtimeSecretName": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"}
+      },
+      "if": {"properties": {"enabled": {"const": true}}},
+      "then": {"required": ["bindingId", "runtimeSecretName"]}
+    },
     "workloadNamespace": {"type": "string", "maxLength": 63, "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
     "workspaceCheckpointProfile": {
       "type": ["object", "null"], "additionalProperties": false,

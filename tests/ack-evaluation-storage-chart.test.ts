@@ -1,0 +1,213 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import test from "node:test";
+import { parseAllDocuments } from "yaml";
+import { productionChartValues } from "./fixtures/ack-chart-values.ts";
+import { renderAckChart } from "./support/ack-chart.ts";
+
+const b64 = (text: string) => Buffer.from(text).toString("base64");
+const namespace = "agent-infra";
+const runtimeSecretName = "fixture-eval-storage";
+const image = `registry.example.test/api@sha256:${"a".repeat(64)}`;
+
+function values() {
+	const base = productionChartValues();
+	const bindingId = randomUUID();
+	const material = JSON.stringify({
+		schemaVersion: 1,
+		namespace,
+		bindingId,
+		accessKeyId: `eval-${randomBytes(16).toString("hex")}`,
+		secretAccessKey: randomBytes(32).toString("base64url"),
+	});
+	const staging = {
+		...base,
+		agentVersion: "1.0.0",
+		images: { api: image },
+		skillHub: {
+			enabled: true,
+			scannerImage: image,
+			objectStorage: { enabled: true },
+		},
+		operations: { enabled: true, configurationSecret: "fixture-operations" },
+		chartSecrets: {
+			enabled: true,
+			items: {
+				[runtimeSecretName]: { data: { "runtime.json": b64(material) } },
+			},
+		},
+		configuration: {
+			...base.configuration,
+			operations: { "configuration.json": b64("{}") },
+		},
+	};
+	const consumer = {
+		"evaluation-storage-binding": b64(`${bindingId}\n`),
+		"evaluation-storage-runtime.json": b64(material),
+	};
+	const enabled = {
+		...staging,
+		evaluationStorage: { enabled: true, bindingId, runtimeSecretName },
+		configuration: {
+			...staging.configuration,
+			api: { ...staging.configuration.api, ...consumer },
+			worker: { ...staging.configuration.worker, ...consumer },
+		},
+	};
+	return { staging, enabled, material };
+}
+
+function render(input: unknown) {
+	const result = renderAckChart(input, namespace);
+	assert.equal(result.status, 0, result.stderr);
+	const documents = parseAllDocuments(result.stdout)
+		.map((doc) => {
+			assert.equal(doc.errors.length, 0);
+			return doc.toJSON();
+		})
+		.filter(Boolean);
+	return new Map(
+		documents.map((doc) => [`${doc.kind}/${doc.metadata.name}`, doc]),
+	);
+}
+
+test("Eval reuses the existing MinIO workload and prepares storage ahead of the consumers", () => {
+	const { staging, enabled, material } = values();
+	const before = render(staging);
+	assert.deepEqual(
+		before,
+		render({ ...staging, evaluationStorage: { enabled: false } }),
+	);
+	const after = render(enabled);
+	for (const kind of ["Deployment", "PersistentVolumeClaim", "Service"]) {
+		const id = `${kind}/agent-infra-minio`;
+		assert.ok(before.has(id), id);
+		assert.deepEqual(after.get(id), before.get(id), id);
+	}
+
+	const hook = after.get("Job/agent-infra-minio-bucket");
+	assert.equal(
+		before.get("Job/agent-infra-minio-bucket").metadata.annotations[
+			"helm.sh/hook"
+		],
+		"post-install,post-upgrade",
+	);
+	assert.equal(
+		hook.metadata.annotations["helm.sh/hook"],
+		"pre-install,pre-upgrade",
+	);
+	assert.equal(hook.spec.backoffLimit, 0);
+	assert.equal(hook.spec.activeDeadlineSeconds, 120);
+	const { labels } = hook.spec.template.metadata;
+	assert.equal(
+		labels["app.kubernetes.io/component"],
+		"skill-object-storage-init",
+	);
+	assert.equal(
+		labels["agent-infra.agora.io/evaluation-storage-binding"],
+		enabled.evaluationStorage.bindingId,
+	);
+	assert.equal(
+		labels["agent-infra.agora.io/evaluation-storage-material"],
+		createHash("sha256").update(material).digest("hex").slice(0, 48),
+	);
+	const pod = hook.spec.template.spec;
+	assert.equal(pod.automountServiceAccountToken, false);
+	assert.equal(pod.containers.length, 1);
+	assert.equal(pod.containers[0].image, image);
+	assert.match(
+		pod.containers[0].args[0],
+		/provisionAckEvaluationObjectStorageV1/,
+	);
+	assert.deepEqual(pod.containers[0].env, [
+		{ name: "MINIO_BUCKET", value: "agent-infra-skill-packages" },
+	]);
+	assert.deepEqual(
+		pod.volumes.flatMap((volume) =>
+			volume.projected.sources.flatMap(({ secret }) =>
+				secret ? [secret] : [],
+			),
+		),
+		[
+			{
+				name: runtimeSecretName,
+				items: [{ key: "runtime.json", path: "runtime.json" }],
+			},
+			{
+				name: "agent-infra-skill-store",
+				items: [
+					{ key: "accessKeyId", path: "access-key" },
+					{ key: "secretAccessKey", path: "secret-key" },
+				],
+			},
+		],
+	);
+
+	const fieldRefs = pod.volumes[0].projected.sources[1].downwardAPI.items;
+	assert.deepEqual(
+		fieldRefs.map(({ path, fieldRef }) => [path, fieldRef.apiVersion]),
+		[
+			["namespace", "v1"],
+			["binding-id", "v1"],
+			["material-digest", "v1"],
+		],
+	);
+
+	for (const component of ["api", "worker"]) {
+		const id = `Deployment/agent-infra-${component}`;
+		const original = before.get(id);
+		const current = after.get(id);
+		assert.ok(original);
+		const oldVolume = original.spec.template.spec.volumes.find(
+			({ name }) => name === `${component}-configuration`,
+		);
+		const newVolume = current.spec.template.spec.volumes.find(
+			({ name }) => name === `${component}-configuration`,
+		);
+		const newName = newVolume.secret.secretName;
+		assert.notEqual(newName, oldVolume.secret.secretName);
+		assert.ok(
+			after.get(`Secret/${newName}`).data["evaluation-storage-runtime.json"] ===
+				b64(material),
+			"consumer material matches staging",
+		);
+		newVolume.secret.secretName = oldVolume.secret.secretName;
+		assert.deepEqual(current, original);
+	}
+});
+
+test("Eval rejects incomplete, inconsistent, or unpinned protected inputs before writing", () => {
+	for (const mutate of [
+		(input) => {
+			input.chartSecrets.items = {};
+		},
+		(input) => {
+			input.chartSecrets.items[runtimeSecretName].data.extra = b64("unrelated");
+		},
+		(input) => {
+			input.configuration.worker["evaluation-storage-runtime.json"] =
+				b64("wrong source");
+		},
+		(input) => {
+			input.configuration.api["evaluation-storage-binding"] = b64(randomUUID());
+		},
+		(input) => {
+			input.operations.enabled = false;
+		},
+		(input) => {
+			input.images.api = "registry.example.test/api:latest";
+		},
+		(input) => {
+			input.skillHub.objectStorage.bucket = "agent-infra-eval";
+		},
+	]) {
+		const { enabled, material } = values();
+		mutate(enabled);
+		const result = renderAckChart(enabled, namespace);
+		assert.notEqual(result.status, 0);
+		assert.match(result.stderr, /evaluationStorage/);
+		assert.ok(!result.stderr.includes(material));
+		assert.ok(!result.stderr.includes(b64(material)));
+		assert.equal(result.stdout, "");
+	}
+});
