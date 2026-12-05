@@ -229,65 +229,82 @@ interface StartOptions {
 	savedKeyCandidatesGateway?: PlatformWorkerInternalGatewayServerOptionsV1;
 }
 
-export function startPlatformWorker(options: StartOptions = {}) {
+function preparePlatformWorker(options: StartOptions) {
 	const log = options.log ?? console.info;
-	const heartbeat = setInterval(() => undefined, options.heartbeatMs ?? 60_000);
+	let heartbeat: ReturnType<typeof setInterval> | undefined;
 	let closing: Promise<void> | undefined;
 	let closeMaintenance: (() => void) | undefined;
 	let gateway:
 		| ReturnType<typeof startPlatformWorkerInternalGatewayServerV1>
 		| undefined;
-	try {
-		const gatewayOptions = composePlatformWorkerInternalGatewayServerOptionsV1({
-			...(options.nativeMetadataGateway
-				? { nativeMetadata: options.nativeMetadataGateway }
-				: {}),
-			...(options.modelDirectoryGateway
-				? { modelDirectory: options.modelDirectoryGateway }
-				: {}),
-			...(options.savedKeyCandidatesGateway
-				? { savedKeyCandidates: options.savedKeyCandidatesGateway }
-				: {}),
-		});
-		if (gatewayOptions)
-			gateway = startPlatformWorkerInternalGatewayServerV1(gatewayOptions);
-		if (options.maintenanceTerminal) {
-			if (!gateway)
-				throw new Error("Maintenance requires the Worker internal listener");
-			closeMaintenance = registerMaintenanceGateway(
-				gateway.server,
-				options.maintenanceTerminal.serviceToken,
-				options.maintenanceTerminal.attach,
-			);
-		}
-	} catch (error) {
+	let ready = false;
+
+	function stop() {
+		if (closing) return closing;
 		clearInterval(heartbeat);
-		void gateway?.stop().catch(() => undefined);
-		throw error;
-	}
-
-	log(JSON.stringify({ service: platformWorkerService, status: "ready" }));
-
-	return {
-		nativeMetadataGatewayServer: gateway?.server,
-		modelDirectoryGatewayServer: gateway?.server,
-		stop() {
-			if (closing) return closing;
-			clearInterval(heartbeat);
-			closing = Promise.allSettled([
-				Promise.resolve().then(closeMaintenance),
-				Promise.resolve().then(() => gateway?.stop()),
-				Promise.resolve().then(() => options.maintenanceTerminal?.close?.()),
-			]).then((results) => {
-				const failed = results.find((result) => result.status === "rejected");
-				if (failed?.status === "rejected") throw failed.reason;
-			});
+		const listener = gateway;
+		const gatewayStops = listener
+			? [() => listener.stop()]
+			: [
+					options.nativeMetadataGateway,
+					options.modelDirectoryGateway,
+					options.savedKeyCandidatesGateway,
+				].map((option) => () => option?.close?.());
+		closing = Promise.allSettled([
+			Promise.resolve().then(closeMaintenance),
+			...gatewayStops.map((stopGateway) => Promise.resolve().then(stopGateway)),
+			Promise.resolve().then(() => options.maintenanceTerminal?.close?.()),
+		]).then((results) => {
+			const failed = results.find((result) => result.status === "rejected");
+			if (failed?.status === "rejected") throw failed.reason;
+		});
+		if (ready)
 			log(
 				JSON.stringify({ service: platformWorkerService, status: "stopped" }),
 			);
-			return closing;
+		return closing;
+	}
+
+	return {
+		start() {
+			const gatewayOptions =
+				composePlatformWorkerInternalGatewayServerOptionsV1({
+					nativeMetadata: options.nativeMetadataGateway,
+					modelDirectory: options.modelDirectoryGateway,
+					savedKeyCandidates: options.savedKeyCandidatesGateway,
+				});
+			if (gatewayOptions)
+				gateway = startPlatformWorkerInternalGatewayServerV1(gatewayOptions);
+			if (options.maintenanceTerminal) {
+				if (!gateway)
+					throw new Error("Maintenance requires the Worker internal listener");
+				closeMaintenance = registerMaintenanceGateway(
+					gateway.server,
+					options.maintenanceTerminal.serviceToken,
+					options.maintenanceTerminal.attach,
+				);
+			}
+			heartbeat = setInterval(() => undefined, options.heartbeatMs ?? 60_000);
+			log(JSON.stringify({ service: platformWorkerService, status: "ready" }));
+			ready = true;
+			return {
+				nativeMetadataGatewayServer: gateway?.server,
+				modelDirectoryGatewayServer: gateway?.server,
+				stop,
+			};
 		},
+		stop,
 	};
+}
+
+export function startPlatformWorker(options: StartOptions = {}) {
+	const primary = preparePlatformWorker(options);
+	try {
+		return primary.start();
+	} catch (error) {
+		void primary.stop().catch(() => undefined);
+		throw error;
+	}
 }
 
 export async function startPlatformWorkerFromDeploymentV1(
@@ -350,26 +367,28 @@ export async function startPlatformWorkerFromDeploymentV2(
 		readonly observabilityOptions?: Omit<ObservabilityOptions, "service">;
 	} = {},
 ) {
-	const observability = startObservability({
-		service: platformWorkerService,
-		...(process.env.AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT
-			? {
-					otlpEndpoint: process.env.AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT,
-				}
-			: {}),
-		...options.observabilityOptions,
-	});
-	configureStoreQueryObservability({ observability });
+	let startingObservability: ReturnType<typeof startObservability> | undefined;
 	let primary: { stop(): void | Promise<void> };
 	try {
+		startingObservability = startObservability({
+			service: platformWorkerService,
+			...(process.env.AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT
+				? {
+						otlpEndpoint: process.env.AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT,
+					}
+				: {}),
+			...options.observabilityOptions,
+		});
+		configureStoreQueryObservability({ observability: startingObservability });
 		primary = (options.startPrimary ?? startPlatformWorker)();
 	} catch (error) {
 		await Promise.allSettled([
 			Promise.resolve().then(options.closeDeployment),
-			observability.close(),
+			Promise.resolve().then(() => startingObservability?.close()),
 		]);
 		throw error;
 	}
+	const observability = startingObservability;
 	let workload: { stop(): Promise<void> } | undefined;
 	let operations: { stop(): Promise<void> } | undefined;
 	let conversation:
@@ -502,14 +521,20 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 		throw new Error("PLATFORM_WORKER_WECOM_ENABLED must be true or false");
 	const wecomEnabled = wecomSetting === "true";
 	const deploymentModule = process.env.PLATFORM_WORKER_DEPLOYMENT_MODULE;
-	const closeDeployment = async () => {
-		if (!deploymentModule) return;
-		const deployment = (await import(deploymentModule)) as {
-			closePlatformWorkerSharedDeploymentV1?: () => Promise<void>;
-		};
-		await deployment.closePlatformWorkerSharedDeploymentV1?.();
-	};
 	const primaryOptions: StartOptions = {};
+	const primary = preparePlatformWorker(primaryOptions);
+	const closeDeployment = async () => {
+		try {
+			await primary.stop();
+		} finally {
+			if (deploymentModule) {
+				const deployment = (await import(deploymentModule)) as {
+					closePlatformWorkerSharedDeploymentV1?: () => Promise<void>;
+				};
+				await deployment.closePlatformWorkerSharedDeploymentV1?.();
+			}
+		}
+	};
 	try {
 		primaryOptions.nativeMetadataGateway =
 			await createPlatformNativeMetadataGatewayOptionsV1(termination.signal);
@@ -525,27 +550,12 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 				await deployment.createMaintenanceTerminalOptions();
 		}
 	} catch (error) {
-		await Promise.allSettled([
-			Promise.resolve().then(() =>
-				primaryOptions.nativeMetadataGateway?.close?.(),
-			),
-			Promise.resolve().then(() =>
-				primaryOptions.modelDirectoryGateway?.close?.(),
-			),
-			Promise.resolve().then(() =>
-				primaryOptions.savedKeyCandidatesGateway?.close?.(),
-			),
-		]);
 		await closeDeployment().catch(() => undefined);
 		throw error;
 	}
-	let primary: ReturnType<typeof startPlatformWorker> | undefined;
 	const workerPromise = startPlatformWorkerFromDeploymentV2({
 		closeDeployment,
-		startPrimary: () => {
-			primary = startPlatformWorker(primaryOptions);
-			return primary;
-		},
+		startPrimary: primary.start,
 		startReserves: () =>
 			startPlatformSessionReserveWorkerFromDeploymentV1(
 				undefined,
@@ -581,7 +591,7 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 		termination.abort();
 		let primaryStop: Promise<void>;
 		try {
-			primaryStop = Promise.resolve(primary?.stop());
+			primaryStop = primary.stop();
 		} catch {
 			primaryStop = Promise.reject();
 		}

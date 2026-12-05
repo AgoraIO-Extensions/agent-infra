@@ -336,59 +336,110 @@ describe("platform worker lifecycle", () => {
 		},
 	);
 
-	it("releases the prepared deployment if CLI maintenance assembly fails", async () => {
-		const originalArgv = process.argv[1];
-		const events: string[] = [];
-		const info = vi.spyOn(console, "info").mockImplementation((event) => {
-			events.push(String(event));
-		});
-		const module = `data:text/javascript,${encodeURIComponent(`
+	it.each([
+		"maintenance factory",
+		"observability",
+		"maintenance credential",
+	] as const)(
+		"releases primary resources before the shared directory when CLI %s fails",
+		async (failure) => {
+			const originalArgv = process.argv[1];
+			const originalExitCode = process.exitCode;
+			const signals = ["SIGINT", "SIGTERM"] as const;
+			const originalHandlers = signals.map((signal) =>
+				process.listeners(signal),
+			);
+			const events: string[] = [];
+			const info = vi.spyOn(console, "info").mockImplementation((event) => {
+				events.push(String(event));
+			});
+			const failed = Promise.withResolvers<void>();
+			const reportStartupFailure = vi
+				.spyOn(console, "error")
+				.mockImplementation(() => {
+					failed.resolve();
+				});
+			const module = `data:text/javascript,${encodeURIComponent(`
 			export async function createMaintenanceTerminalOptions() {
-				throw new Error("synthetic maintenance configuration failure");
+				if (${JSON.stringify(failure)} === "maintenance factory")
+					throw new Error("synthetic maintenance configuration failure");
+				return {
+					serviceToken: "invalid",
+					attach: async () => { throw new Error("unexpected attach"); },
+					close: async () => console.info("maintenance released"),
+				};
 			}
 			export async function closePlatformWorkerSharedDeploymentV1() {
 				console.info("shared directory closed");
 			}
 		`)}`;
-		try {
-			vi.resetModules();
-			vi.stubEnv("PLATFORM_MAINTENANCE_IMAGE", "fixture-image");
-			vi.stubEnv("PLATFORM_WORKER_DEPLOYMENT_MODULE", module);
-			vi.doMock("./native-metadata-deployment.js", () => ({
-				createPlatformNativeMetadataGatewayOptionsV1: async () => {
-					events.push("shared directory open");
-					return {
-						close: async () => {
-							events.push("gateway released");
-						},
-					};
-				},
-			}));
-			vi.doMock("./runtime-model-directory-deployment.js", () => ({
-				createPlatformRuntimeModelDirectoryOptionsV1: async () => undefined,
-			}));
-			vi.doMock("./saved-key-candidates-deployment.js", () => ({
-				createPlatformSavedKeyCandidatesOptionsV1: async () => undefined,
-			}));
-			process.argv[1] = fileURLToPath(new URL("./index.ts", import.meta.url));
-			await expect(import("./index.js")).rejects.toThrow(
-				"synthetic maintenance configuration failure",
-			);
-			expect(events).toEqual([
-				"shared directory open",
-				"gateway released",
-				"shared directory closed",
-			]);
-		} finally {
-			if (originalArgv === undefined) process.argv.splice(1, 1);
-			else process.argv[1] = originalArgv;
-			vi.doUnmock("./native-metadata-deployment.js");
-			vi.doUnmock("./runtime-model-directory-deployment.js");
-			vi.doUnmock("./saved-key-candidates-deployment.js");
-			vi.unstubAllEnvs();
-			info.mockRestore();
-		}
-	});
+			try {
+				vi.resetModules();
+				vi.stubEnv(
+					"PLATFORM_MAINTENANCE_IMAGE",
+					failure === "observability" ? undefined : "fixture-image",
+				);
+				vi.stubEnv(
+					"AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT",
+					failure === "observability" ? "invalid-endpoint" : undefined,
+				);
+				vi.stubEnv("PLATFORM_WORKER_DEPLOYMENT_MODULE", module);
+				vi.doMock("./native-metadata-deployment.js", () => ({
+					createPlatformNativeMetadataGatewayOptionsV1: async () => {
+						events.push("shared directory open");
+						return {
+							port: 0,
+							hostname: "127.0.0.1",
+							app: { fetch: async () => new Response(null, { status: 404 }) },
+							close: async () => {
+								await new Promise<void>((resolve) => setImmediate(resolve));
+								events.push("gateway released");
+							},
+						};
+					},
+				}));
+				vi.doMock("./runtime-model-directory-deployment.js", () => ({
+					createPlatformRuntimeModelDirectoryOptionsV1: async () => undefined,
+				}));
+				vi.doMock("./saved-key-candidates-deployment.js", () => ({
+					createPlatformSavedKeyCandidatesOptionsV1: async () => undefined,
+				}));
+				process.argv[1] = fileURLToPath(new URL("./index.ts", import.meta.url));
+				if (failure === "maintenance factory") {
+					await expect(import("./index.js")).rejects.toThrow(
+						"synthetic maintenance configuration failure",
+					);
+				} else {
+					await import("./index.js");
+					await failed.promise;
+					expect(reportStartupFailure).toHaveBeenCalledOnce();
+				}
+				expect(events.at(0)).toBe("shared directory open");
+				expect(events.at(-1)).toBe("shared directory closed");
+				expect(events.slice(1, -1).toSorted()).toEqual(
+					failure === "maintenance credential"
+						? ["gateway released", "maintenance released"]
+						: ["gateway released"],
+				);
+			} finally {
+				if (originalArgv === undefined) process.argv.splice(1, 1);
+				else process.argv[1] = originalArgv;
+				process.exitCode = originalExitCode;
+				for (const [index, signal] of signals.entries()) {
+					for (const listener of process.listeners(signal)) {
+						if (!originalHandlers[index]?.includes(listener))
+							process.removeListener(signal, listener);
+					}
+				}
+				vi.doUnmock("./native-metadata-deployment.js");
+				vi.doUnmock("./runtime-model-directory-deployment.js");
+				vi.doUnmock("./saved-key-candidates-deployment.js");
+				vi.unstubAllEnvs();
+				info.mockRestore();
+				reportStartupFailure.mockRestore();
+			}
+		},
+	);
 
 	it("starts and stops the existing and workload loops together", async () => {
 		const primary = { stop: vi.fn() };
