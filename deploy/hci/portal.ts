@@ -26,14 +26,39 @@ export function object(value: unknown): Record<string, unknown> {
 	return value as Record<string, unknown>;
 }
 
+function orderedProperty(record: object, key: string) {
+	const descriptor = Object.getOwnPropertyDescriptor(record, key);
+	if (!descriptor?.enumerable || !Object.hasOwn(descriptor, "value"))
+		throw new Error("INVALID_SUPPLIER_DIGEST_INPUT");
+	return orderedJson(descriptor.value);
+}
+
 function orderedJson(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(orderedJson);
-	if (value === null || typeof value !== "object") return value;
-	const fields = object(value);
+	if (
+		value === null ||
+		typeof value === "string" ||
+		typeof value === "boolean" ||
+		(typeof value === "number" && Number.isFinite(value))
+	) {
+		return value;
+	}
+	if (typeof value !== "object")
+		throw new Error("INVALID_SUPPLIER_DIGEST_INPUT");
+	const prototype = Object.getPrototypeOf(value);
+	const keys = Reflect.ownKeys(value);
+	if (Array.isArray(value)) {
+		if (prototype !== Array.prototype || keys.length !== value.length + 1)
+			throw new Error("INVALID_SUPPLIER_DIGEST_INPUT");
+		return Array.from({ length: value.length }, (_, index) =>
+			orderedProperty(value, String(index)),
+		);
+	}
+	if (prototype !== Object.prototype && prototype !== null)
+		throw new Error("INVALID_SUPPLIER_DIGEST_INPUT");
+	if (!keys.every((key): key is string => typeof key === "string"))
+		throw new Error("INVALID_SUPPLIER_DIGEST_INPUT");
 	return Object.fromEntries(
-		Object.keys(fields)
-			.sort()
-			.map((key) => [key, orderedJson(fields[key])]),
+		keys.sort().map((key) => [key, orderedProperty(value, key)]),
 	);
 }
 
