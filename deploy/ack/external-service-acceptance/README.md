@@ -247,17 +247,3 @@ gh workflow run restore-ack-4438-receivers.yml --ref main -f operation=cleanup \
 创建回执及服务器端 UID 删除前置条件回收尚存的三个专用 Secret。只对安装者
 已查证原归属及 UID 的具名对象执行，TLS Secret 须与原签发记录一致。
 关闭清理登记前回读共享路由。若后续须再次恢复，先重新验证并登记材料回执。
-
-### 隔离准入回归
-
-在临时回环 Kubernetes API Server 安装 Certificate CRD，并用合成组织和仓库 ID
-`10`、`20` 渲染准入与 RBAC。绑定 fixture namespace 的真实 UID，给 fixture 管理者
-分配合成 Token `offline-fixture-auth`，使用该身份模拟专用执行器。仅为这台回环
-API Server 设置 `ACK_4438_TEST_APISERVER`，运行以下测试。
-
-```sh
-node --experimental-strip-types --test tests/ack-4438-admission.test.ts
-```
-
-测试使用服务端 dry-run，验证九个声明在 API 默认化后仍可提交，并验证两侧的未声明
-安全设置、就绪条件和挂载项被专用准入拒绝。此测试不创建运行负载。
