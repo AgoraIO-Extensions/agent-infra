@@ -474,7 +474,11 @@ function maintenanceFixture(
 		if (file === process.execPath && recoveryWindow)
 			return execFileSync(file, args, {
 				...options,
-				env: { ...options.env, HOME: directory, PATH: process.env.PATH },
+				env: {
+					...options.env,
+					KUBECACHEDIR: join(directory, "kube-cache"),
+					PATH: process.env.PATH,
+				},
 				encoding: "utf8",
 				stdio: ["pipe", "pipe", "pipe"],
 				timeout: 30_000,
@@ -564,6 +568,7 @@ function maintenanceFixture(
 				}
 				return execFileSync(file, args, {
 					...options,
+					env: { ...process.env, KUBECACHEDIR: join(directory, "kube-cache") },
 					encoding: "utf8",
 					stdio: ["pipe", "pipe", "pipe"],
 					timeout: 10_000,
