@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { createConnection, createServer, type Socket } from "node:net";
 import {
+	createConversationEventUseCaseV1,
 	createWecomAuthorizationV1,
 	createWecomChannelV1,
 	createWecomDeliveryV1,
@@ -19,6 +20,7 @@ import { agentConfigurationConformanceRecordV1 } from "../../platform-core/src/a
 import { createWecomSenderV1 } from "../../wecom/src/reply.ts";
 import { PostgresPlatformAuditQueryV1 } from "./audit.ts";
 import { PostgresConversationDispatchStoreV1 } from "./conversation-dispatch.ts";
+import { PostgresConversationEventTransactionV1 } from "./conversation-events.ts";
 import { PostgresConversationQueryV1 } from "./conversation-query.ts";
 import { migratePlatformDatabase } from "./migrate.ts";
 import {
@@ -155,10 +157,11 @@ const allowedAuthorization: WecomAuthorizationPortV1 = {
 		};
 	},
 };
-function channel(target = store) {
+function channel(target = store, activeResult = false) {
 	const base = createWecomChannelV1({
 		store: target,
 		authorization: allowedAuthorization,
+		activeCapability: async () => activeResult,
 	});
 	return {
 		...base,
@@ -308,9 +311,7 @@ it("preserves personal WeCom authority and hides revoked replies", async () => {
 				actorId: "another_employee",
 			}),
 		).toBeNull();
-		expect(await personalStore.listQueueNotices()).toContainEqual(
-			expect.objectContaining({ receiptId: pending.receiptId }),
-		);
+		expect(await personalStore.listQueueNotices()).toEqual([]);
 
 		async function claimCompleted(threadId: string) {
 			const receipt = await accept(threadId);
@@ -1257,71 +1258,95 @@ describe("WeCom fixed final route (#4587)", () => {
 			}
 		},
 	);
-	it("takes over a closed stream only on the original socket binding and fences subsequent content", async () => {
-		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
-		const botId = "fixed-route-provider";
-		const event = {
-			...message,
-			senderId: "socket_takeover",
-			eventId: "socket_takeover",
-			providerId: botId,
-		};
-		await sql`insert into platform.wecom_connections (bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+	it.each(["protocol", "local", "legacy"] as const)(
+		"recovers after the %s cutoff only on the original socket binding",
+		async (cutoff) => {
+			await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
+			const botId = `fixed-route-${cutoff}`;
+			const event = {
+				...message,
+				senderId: `socket_takeover_${cutoff}`,
+				eventId: `socket_takeover_${cutoff}`,
+				providerId: botId,
+			};
+			await sql`insert into platform.wecom_connections (bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
             values (${botId},${message.agentId},${message.bindingReference},'old-holder',1,now()+interval '1 minute','connected')`;
-		const database = {
-			...db,
-			userDirectory: fixtureUserDirectory,
-			identity: fixtureIdentity,
-		};
-		const previous = new PostgresWecomChannelV1({
-			confirmSavedPersonalRelayKey: async () => true,
-			...database,
-			connectionHolderId: "old-holder",
-		});
-		const successor = new PostgresWecomChannelV1({
-			confirmSavedPersonalRelayKey: async () => true,
-			...database,
-			connectionHolderId: "new-holder",
-		});
-		try {
-			const accepted = await channel(previous).receive(event, {
-				botId,
-				holderId: "old-holder",
-				fence: 1,
+			const database = {
+				...db,
+				userDirectory: fixtureUserDirectory,
+				identity: fixtureIdentity,
+			};
+			const previous = new PostgresWecomChannelV1({
+				confirmSavedPersonalRelayKey: async () => true,
+				...database,
+				connectionHolderId: "old-holder",
 			});
-			if (accepted.outcome !== "accepted" || !accepted.receipt.executionId)
-				throw new Error("Expected execution");
-			await completeWecomExecutionFixture(sql, accepted.receipt.executionId);
-			await sql`update platform.wecom_connections set holder_id='new-holder',fence=2 where bot_id=${botId}`;
-			expect(await successor.claim()).toBeNull();
-			await sql`update platform.wecom_receipts set expires_at=now()-interval '1 second' where id=${accepted.receipt.receiptId}`;
-			await sql`update platform.wecom_connections set binding_reference='other_binding' where bot_id=${botId}`;
-			expect(await successor.claim()).toBeNull();
-			await sql`update platform.wecom_connections set binding_reference=${message.bindingReference} where bot_id=${botId}`;
-			const final = await successor.claim();
-			if (!final) throw new Error("Expected successor claim");
-			expect(final).toMatchObject({
-				receiptId: accepted.receipt.receiptId,
-				streamClosed: true,
-				replyHandle: event.replyHandle,
+			const successor = new PostgresWecomChannelV1({
+				confirmSavedPersonalRelayKey: async () => true,
+				...database,
+				connectionHolderId: "new-holder",
 			});
-			const authority = outboundAuthority(event.senderId, final);
-			expect(await previous.prepare(final, authority, [], "active")).toBe(
-				false,
-			);
-			expect(await successor.prepare(final, authority, [], "active")).toBe(
-				true,
-			);
-			expect(await successor.maySendContent(final)).toBe(true);
-			await sql`update platform.wecom_connections set fence=3 where bot_id=${botId}`;
-			expect(await successor.maySendContent(final)).toBe(false);
-			await successor.finish(final, "unknown");
-			expect(await successor.claim()).toBeNull();
-		} finally {
-			await previous.close();
-			await successor.close();
-		}
-	});
+			try {
+				const accepted = await channel(previous).receive(event, {
+					botId,
+					holderId: "old-holder",
+					fence: 1,
+				});
+				if (accepted.outcome !== "accepted" || !accepted.receipt.executionId)
+					throw new Error("Expected execution");
+				await completeWecomExecutionFixture(sql, accepted.receipt.executionId);
+				const receiptId = accepted.receipt.receiptId;
+				if (cutoff === "legacy") {
+					await sql`update platform.wecom_receipts set stream_frame_seq=1,
+						created_at=clock_timestamp()-interval '310 seconds' where id=${receiptId}`;
+					const claimed = await previous.claim();
+					if (!claimed) throw new Error("Expected original receipt claim");
+					expect(claimed).toMatchObject({ receiptId });
+					expect(
+						await sql`select expires_at=created_at+interval '330 seconds' as projected,
+						provider_reply_expires_at=${event.replyExpiresAt}::timestamptz as original_provider
+						from platform.wecom_receipts where id=${receiptId}`,
+					).toEqual([{ projected: true, original_provider: true }]);
+					await previous.defer(claimed, 0);
+				}
+				await sql`update platform.wecom_connections set holder_id='new-holder',fence=2 where bot_id=${botId}`;
+				expect(await successor.claim()).toBeNull();
+				if (cutoff === "protocol")
+					await sql`update platform.wecom_receipts set expires_at=now()-interval '1 second' where id=${receiptId}`;
+				else if (cutoff === "local")
+					await sql`update platform.wecom_receipts set stream_started_at=now()-interval '331 seconds' where id=${receiptId}`;
+				else
+					await sql`update platform.wecom_receipts set stream_frame_seq=1,created_at=now()-interval '331 seconds' where id=${receiptId}`;
+				await sql`update platform.wecom_connections set binding_reference='other_binding' where bot_id=${botId}`;
+				expect(await successor.claim()).toBeNull();
+				await sql`update platform.wecom_connections set binding_reference=${message.bindingReference},status='disconnected' where bot_id=${botId}`;
+				expect(await successor.claim()).toBeNull();
+				await sql`update platform.wecom_connections set status='connected' where bot_id=${botId}`;
+				const final = await successor.claim();
+				if (!final) throw new Error("Expected successor claim");
+				expect(final).toMatchObject({
+					receiptId: accepted.receipt.receiptId,
+					streamClosed: true,
+					replyHandle: event.replyHandle,
+				});
+				const authority = outboundAuthority(event.senderId, final);
+				expect(await previous.prepare(final, authority, [], "active")).toBe(
+					false,
+				);
+				expect(await successor.prepare(final, authority, [], "active")).toBe(
+					true,
+				);
+				expect(await successor.maySendContent(final)).toBe(true);
+				await sql`update platform.wecom_connections set fence=3 where bot_id=${botId}`;
+				expect(await successor.maySendContent(final)).toBe(false);
+				await successor.finish(final, "unknown");
+				expect(await successor.claim()).toBeNull();
+			} finally {
+				await previous.close();
+				await successor.close();
+			}
+		},
+	);
 	it("records natural expiry once and will not reclaim an unfinished result until it is ready", async () => {
 		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
 		const senderId = "natural_expiry";
@@ -1400,6 +1425,10 @@ describe("WeCom outbound media progress (#3229)", () => {
 			...file,
 			kind: "file" as const,
 		}));
+		// Simulate a claimed final just before the shortened stream window ends.
+		await sql`update platform.wecom_receipts set provider_reply_expires_at=expires_at,
+			expires_at=statement_timestamp()+interval '2 seconds',
+			stream_started_at=statement_timestamp()-interval '328 seconds' where id=${claim.receiptId}`;
 		// 只能记录本次领取给出的结果文件。
 		await expect(
 			store.prepare(claim, outboundAuthority("outbound_sender", claim), [
@@ -1417,6 +1446,13 @@ describe("WeCom outbound media progress (#3229)", () => {
 			{ ordinal: 0, file_id: "outbound-a", kind: "file", status: "pending" },
 			{ ordinal: 1, file_id: "outbound-b", kind: "file", status: "pending" },
 		]);
+		await sql`update platform.wecom_receipts set stream_started_at=now()-interval '330 seconds' where id=${claim.receiptId}`;
+		expect(
+			await sql`select expires_at=provider_reply_expires_at and expires_at>clock_timestamp() as old_media_window
+			from platform.wecom_receipts where id=${claim.receiptId}`,
+		).toEqual([{ old_media_window: true }]);
+		expect(await store.maySendContent(claim)).toBe(false);
+		expect(await store.maySendContent(claim, "media")).toBe(true);
 		// 结果只能跟在发送意图之后；旧 fence 不能推进进度。
 		expect(await store.progressMedia(claim, 0, "sent")).toBe(false);
 		expect(
@@ -1486,6 +1522,7 @@ describe("WeCom outbound media progress (#3229)", () => {
 					...claim,
 					executionId,
 					streamFrameSeq: 0,
+					nativeWaitingReserved: false,
 					revision: "",
 				}),
 			).toBeNull();
@@ -5311,6 +5348,154 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			expect(stop?.status).toBe("submitted");
 		});
 
+		it.each(["cancelled", "unknown"] as const)(
+			"settles a competing steer reservation after the first attempt is %s",
+			async (outcome) => {
+				await settleReceipts();
+				const sender = `steer_competing_${outcome}`;
+				const { original, supplement: first } = await supplementFixture(sender);
+				const second = await supplementChannel().receive(
+					event(sender, `${sender}_second`, { text: "再补充一句", images: 0 }),
+				);
+				const holderId = `${sender}_worker`;
+				const botId = `${sender}_bot`;
+				await sql`insert into platform.wecom_connections
+					(bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+					values (${botId},${message.agentId},${message.bindingReference},${holderId},1,now()+interval '5 minutes','connected')`;
+				const receipts = [first.receiptId, second.receiptId];
+				await sql`update platform.wecom_receipts set connection_bot_id=${botId},connection_fence=1
+					where id in ${sql(receipts)}`;
+				await sql`update platform.outbox_items set status='succeeded' where request_id in ${sql(receipts)}
+					and operation='conversation.turn.supplement.v1'`;
+				const owner = new PostgresWecomChannelV1({
+					...db,
+					userDirectory: fixtureUserDirectory,
+					identity: fixtureIdentity,
+					connectionHolderId: holderId,
+				});
+				try {
+					const executionId = original.executionId;
+					if (!executionId) throw new Error("Missing original execution");
+					const prepare = async (receiptId: string) => {
+						const claim = await owner.claim();
+						expect(claim).toMatchObject({
+							receiptId,
+							supplement: { status: "accepted" },
+						});
+						if (!claim) throw new Error("Missing supplement delivery claim");
+						expect(
+							await owner.prepare(claim, outboundAuthority(sender, claim), []),
+						).toBe(true);
+						return claim;
+					};
+					const reserve = (claim: WecomDeliveryClaimV1) =>
+						owner.reserveBusyNotice({
+							receiptId: claim.receiptId,
+							executionId,
+							kind: "steered",
+							fence: claim.fence,
+						});
+					const firstClaim = await prepare(first.receiptId);
+					expect(await reserve(firstClaim)).toBe("send");
+					const secondClaim = await prepare(second.receiptId);
+					expect(await reserve(secondClaim)).toBe("pending");
+					await owner.defer(secondClaim, 0, "unsubmitted");
+					await owner.finish(firstClaim, outcome);
+					const retry = await prepare(second.receiptId);
+					expect(await reserve(retry)).toBe(
+						outcome === "cancelled" ? "send" : "suppressed",
+					);
+					await owner.finish(
+						retry,
+						outcome === "cancelled" ? "sent" : "cancelled",
+					);
+					expect(await owner.claim()).toBeNull();
+				} finally {
+					await owner.close();
+				}
+			},
+		);
+
+		it("shows the queue receipt when the original execution finishes before a supplement", async () => {
+			await settleReceipts();
+			const { original, supplement, messageId } = await supplementFixture(
+				"supplement_after_completion",
+			);
+			const holderId = "supplement-fallback-worker";
+			const botId = "supplement-fallback-bot";
+			await sql`insert into platform.wecom_connections
+				(bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+				values (${botId},${message.agentId},${message.bindingReference},${holderId},1,now()+interval '5 minutes','connected')`;
+			await sql`update platform.wecom_receipts set connection_bot_id=${botId},connection_fence=1
+				where id=${supplement.receiptId}`;
+			const owner = new PostgresWecomChannelV1({
+				...db,
+				userDirectory: fixtureUserDirectory,
+				identity: fixtureIdentity,
+				connectionHolderId: holderId,
+			});
+			const dispatch = new PostgresConversationDispatchStoreV1(db);
+			const transaction = new PostgresConversationEventTransactionV1(db);
+			try {
+				await markSessionSandboxReadyFixture(
+					sql,
+					original.conversationId ?? "",
+				);
+				const [runtime] = await sql<{ generation: number; fence: number }[]>`
+					select session_generation::int as generation,delivery_fence::int as fence
+					from platform.conversation_executions where execution_id=${original.executionId}`;
+				if (!runtime || !original.executionId || !original.conversationId)
+					throw new Error("Missing original execution");
+				const events = createConversationEventUseCaseV1({ transaction });
+				expect(
+					await events.persist({
+						schemaVersion: 1,
+						executionId: original.executionId,
+						conversationId: original.conversationId,
+						sessionGeneration: runtime.generation,
+						deliveryFence: runtime.fence,
+						adapterEventKey: "complete-before-steer",
+						runtimeCursor: "complete-before-steer",
+						occurredAt: new Date().toISOString(),
+						event: { type: "execution.status", status: "completed" },
+						transition: {
+							executionStatus: "completed",
+							conversationStatus: "ready",
+						},
+					}),
+				).toMatchObject({ outcome: "accepted" });
+				const decision = await dispatch.claim({
+					schemaVersion: 1,
+					itemId: `conversation:supplement:${messageId}`,
+					workerId: holderId,
+					leaseDurationMs: 30_000,
+				});
+				if (decision.outcome !== "claimed")
+					throw new Error(`Missing supplement claim: ${decision.outcome}`);
+				expect(await dispatch.queueSupplement({ claim: decision.claim })).toBe(
+					true,
+				);
+				const notices = await owner.listQueueNotices();
+				expect(notices).toContainEqual(
+					expect.objectContaining({
+						receiptId: supplement.receiptId,
+						executionId: original.executionId,
+						kind: "queued",
+					}),
+				);
+				const notice = notices.find(
+					(entry) => entry.receiptId === supplement.receiptId,
+				);
+				if (!notice) throw new Error("Missing fallback receipt");
+				expect(await owner.reserveBusyNotice(notice)).toBe("send");
+			} finally {
+				await Promise.all([
+					owner.close(),
+					dispatch.close(),
+					transaction.close(),
+				]);
+			}
+		});
 		it("queues an earlier unsent steer before the later interrupt in one transaction", async () => {
 			await settleReceipts();
 			const sender = "interrupt_steer_fifo";
@@ -5510,15 +5695,8 @@ describe("WeCom bounded queue receipts (#3376)", () => {
 				{ matches: true },
 				{ matches: true },
 			]);
-			// 位次从持久等待顺序派生，只给持有该连接的 Worker。
-			expect(await owner.listQueueNotices()).toEqual(
-				queued.map((receipt, index) => ({
-					receiptId: receipt.receiptId,
-					scope: expect.objectContaining({ senderId: "queue_sender" }),
-					replyHandle: `handle-queue_${index + 1}`,
-					position: index + 1,
-				})),
-			);
+			// 普通文字静默排队。
+			expect(await owner.listQueueNotices()).toEqual([]);
 			expect(await other.listQueueNotices()).toEqual([]);
 
 			// 繁忙回执带当前排队条数，用于“排队已满”提示。
@@ -5545,15 +5723,7 @@ describe("WeCom bounded queue receipts (#3376)", () => {
 				where e.execution_id = ${first.executionId}`;
 			await sql`update platform.conversation_executions set status='failed' where execution_id=${second.executionId}`;
 			await sql`update platform.conversation_messages set status='failed', failure_code='TASK_WAIT_TIMEOUT' where execution_id=${second.executionId}`;
-			expect(
-				(await owner.listQueueNotices()).map(({ receiptId, position }) => [
-					receiptId,
-					position,
-				]),
-			).toEqual([
-				[first.receiptId, null],
-				[third.receiptId, 1],
-			]);
+			expect(await owner.listQueueNotices()).toEqual([]);
 			// 排队超时的回执立即可领取，并带上未开始即结束的原因。
 			const timedOut = await owner.claim();
 			expect(timedOut).toMatchObject({
@@ -5566,7 +5736,11 @@ describe("WeCom bounded queue receipts (#3376)", () => {
 				fence,
 			);
 			const replacement = await channel(owner).receive(
-				{ ...event("interrupt_notice_next"), senderId: "interrupt_notice" },
+				{
+					...event("interrupt_notice_next"),
+					senderId: "interrupt_notice",
+					replyExpiresAt: new Date(Date.now() + 500_000).toISOString(),
+				},
 				fence,
 			);
 			if (
@@ -5578,22 +5752,274 @@ describe("WeCom bounded queue receipts (#3376)", () => {
 				interrupt: true,
 				queuePosition: 1,
 			});
-			expect(
+			const findNotice = async () =>
 				(await owner.listQueueNotices()).find(
 					(notice) => notice.receiptId === replacement.receipt.receiptId,
-				),
-			).toMatchObject({ predecessorStop: "stopping" });
+				);
+			const stopping = await findNotice();
+			expect(stopping).toMatchObject({
+				executionId: predecessor.receipt.executionId,
+				kind: "interrupt",
+			});
+			if (!stopping) throw new Error("Expected stop control");
+			expect(await other.reserveBusyNotice(stopping)).toBe("stale");
+			expect(await owner.reserveBusyNotice(stopping)).toBe("send");
+			const queueClock =
+				() => sql`select r.stream_started_at, r.stream_started_at is not null
+					and e.task_wait_deadline=r.stream_started_at+interval '300 seconds' as bounded
+				from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
+				where r.id=${replacement.receipt.receiptId}`;
+			const reserved = await queueClock();
+			expect(reserved).toMatchObject([{ bounded: true }]);
+			expect(await owner.reserveBusyNotice(stopping)).toBe("stale");
 			await sql`update platform.conversation_stops set confirmation_timed_out_at=now() where execution_id=${predecessor.receipt.executionId}`;
+			const unknown = await findNotice();
+			expect(unknown).toMatchObject({ kind: "stop_unknown" });
+			if (!unknown) throw new Error("Expected stop confirmation pending");
+			expect(await owner.reserveBusyNotice(unknown)).toBe("send");
+			expect(await queueClock()).toEqual(reserved);
+			expect(await findNotice()).toBeUndefined();
+			await completeWecomExecutionFixture(sql, predecessor.receipt.executionId);
+			await sql`update platform.conversation_executions set status='processing' where execution_id=${replacement.receipt.executionId}`;
+			expect(await owner.progressCandidates()).toContainEqual(
+				expect.objectContaining({
+					receiptId: replacement.receipt.receiptId,
+					streamFrameSeq: 2,
+					nativeWaitingReserved: false,
+				}),
+			);
+			const voiceSender = "queue_cooldown_sender";
+			const receiveVoice = async (
+				name: string,
+				extras: Partial<WecomMessageV1> = {},
+			) => {
+				const result = await channel(owner).receive(
+					{ ...event(name), senderId: voiceSender, ...extras },
+					fence,
+				);
+				if (result.outcome !== "accepted")
+					throw new Error("Missing voice receipt");
+				return result.receipt;
+			};
+			await receiveVoice("voice-mode", { text: "/busy queue" });
+			const current = await receiveVoice("voice-active");
+			const firstVoice = await receiveVoice("voice-first", {
+				nativeNonText: true,
+			});
+			const secondVoice = await receiveVoice("voice-second", {
+				nativeNonText: true,
+			});
+			const noticeFor = async (receiptId: string) => {
+				const candidate = (await owner.listQueueNotices()).find(
+					(item) => item.receiptId === receiptId,
+				);
+				if (!candidate) throw new Error("Missing queued notice");
+				return candidate;
+			};
 			expect(
-				(await owner.listQueueNotices()).find(
-					(notice) => notice.receiptId === replacement.receipt.receiptId,
+				await owner.reserveBusyNotice(await noticeFor(firstVoice.receiptId)),
+			).toBe("send");
+			expect(
+				await owner.reserveBusyNotice(await noticeFor(secondVoice.receiptId)),
+			).toBe("suppressed");
+			await sql`update platform.wecom_receipts set busy_notice_started_at=now()-interval '31 seconds'
+				where id=${firstVoice.receiptId}`;
+			const nextVoice = await receiveVoice("voice-return", {
+				nativeNonText: true,
+			});
+			const nextNotice = await noticeFor(nextVoice.receiptId);
+			expect(nextNotice.executionId).toBe(current.executionId);
+			expect(await owner.reserveBusyNotice(nextNotice)).toBe("send");
+			expect(
+				(await owner.listQueueNotices()).some(
+					(item) => item.receiptId === secondVoice.receiptId,
 				),
-			).toMatchObject({ predecessorStop: "unknown", position: 1 });
+			).toBe(false);
 		} finally {
 			await Promise.all([owner.close(), other.close()]);
 		}
 	});
 });
+
+it("closes a queued native stream while retaining the verified target’s original wait deadline", async () => {
+	await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
+	const botId = "queued-active-target";
+	const holderId = "queued-active-holder";
+	const fence = { botId, holderId, fence: 1 };
+	await sql`insert into platform.wecom_connections
+		(bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+		values (${botId},${message.agentId},${message.bindingReference},${holderId},1,now()+interval '5 minutes','connected')`;
+	const owner = new PostgresWecomChannelV1({
+		...db,
+		userDirectory: fixtureUserDirectory,
+		identity: fixtureIdentity,
+		confirmSavedPersonalRelayKey: async () => true,
+		connectionHolderId: holderId,
+	});
+	try {
+		const receive = async (eventId: string, text: string, voice = false) => {
+			const outcome = await channel(owner, true).receive(
+				{
+					...message,
+					providerId: botId,
+					senderId: botId,
+					eventId,
+					text,
+					...(voice ? { nativeNonText: true as const } : {}),
+				},
+				fence,
+			);
+			if (outcome.outcome !== "accepted") throw new Error("Expected receipt");
+			return outcome.receipt;
+		};
+		const mode = await receive("queued-active-mode", "/busy queue");
+		await sql`update platform.wecom_receipts set delivery_status='sent' where id=${mode.receiptId}`;
+		const preceding = await receive("queued-active-first", "First task");
+		const queued = await receive(
+			"queued-active-voice",
+			"Queued voice task",
+			true,
+		);
+		if (!queued.executionId) throw new Error("Expected queued execution");
+		const readDeadline = async () =>
+			(
+				await sql`
+			select status, task_wait_deadline, task_wait_deadline=created_at+interval '10 minutes' as full_wait
+			from platform.conversation_executions where execution_id=${queued.executionId}
+		`
+			)[0];
+		const accepted = await readDeadline();
+		expect(accepted).toMatchObject({ status: "waiting", full_wait: true });
+		const initial = (await owner.listQueueNotices()).find(
+			(notice) => notice.receiptId === queued.receiptId,
+		);
+		if (!initial) throw new Error("Expected a queued voice control frame");
+		expect(await owner.reserveBusyNotice(initial)).toBe("send");
+		await sql`update platform.wecom_receipts set stream_started_at=now()-interval '310 seconds' where id=${queued.receiptId}`;
+		const outbound: { text: string; active: boolean }[] = [];
+		const delivery = createWecomDeliveryV1({
+			store: owner,
+			authorization: allowedAuthorization,
+			answerReferences: () => [],
+			sender: {
+				resolveActiveCapability: async () => true,
+				send: async (input) => {
+					outbound.push({
+						text: input.text,
+						active: input.activeChannelRevision !== undefined,
+					});
+					return "sent";
+				},
+			},
+		});
+		expect(await delivery.dispatch()).toBe(true);
+		expect(outbound).toEqual([
+			{
+				text: "当前回复窗口已结束，任务继续处理，完成后将在本会话发送最终结果",
+				active: false,
+			},
+		]);
+		expect(await readDeadline()).toEqual(accepted);
+		expect(await owner.read(queued.receiptId, botId)).toMatchObject({
+			deliveryStatus: "pending",
+		});
+		expect(await delivery.dispatch()).toBe(false);
+		await sql`update platform.wecom_receipts set delivery_status='sent' where id=${preceding.receiptId}`;
+		await sql`insert into platform.conversation_events
+			(event_id,conversation_id,execution_id,adapter_event_key,sequence,
+			 conversation_cursor,event_type,event_payload,event_digest,runtime_cursor,occurred_at,source)
+			select 'queued-active-answer',e.conversation_id,e.execution_id,'queued-active-answer',
+				coalesce((select max(sequence) from platform.conversation_events where execution_id=e.execution_id),0)+1,
+				coalesce((select max(conversation_cursor) from platform.conversation_events where conversation_id=e.conversation_id),0)+1,
+				'text.delta',${sql.json({ type: "text.delta", text: "Original queued answer" })},${"a".repeat(64)},'queued-active-answer',now(),'runtime'
+			from platform.conversation_executions e where e.execution_id=${queued.executionId}`;
+		await completeWecomExecutionFixture(sql, queued.executionId);
+		expect(await delivery.dispatch()).toBe(true);
+		expect(outbound.filter((item) => item.active)).toEqual([
+			{ text: "Original queued answer", active: true },
+		]);
+		expect(await owner.read(queued.receiptId, botId)).toMatchObject({
+			deliveryStatus: "sent",
+		});
+		expect(await delivery.dispatch()).toBe(false);
+	} finally {
+		await owner.close();
+	}
+});
+
+it.each(["completed", "cancelled"] as const)(
+	"prioritizes the %s result committed after a stop notice was claimed",
+	async (terminal) => {
+		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
+		const sender = `cutoff-race-${terminal}`;
+		const botId = `bot-${sender}`;
+		const holderId = `worker-${sender}`;
+		await sql`insert into platform.wecom_connections
+			(bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+			values (${botId},${message.agentId},${message.bindingReference},${holderId},1,now()+interval '5 minutes','connected')`;
+		const owner = new PostgresWecomChannelV1({
+			confirmSavedPersonalRelayKey: async () => true,
+			...db,
+			userDirectory: fixtureUserDirectory,
+			identity: fixtureIdentity,
+			connectionHolderId: holderId,
+		});
+		try {
+			const c = channel(owner);
+			const fence = { botId, holderId, fence: 1 };
+			const event = (eventId: string) => ({
+				...message,
+				providerId: botId,
+				senderId: sender,
+				eventId,
+				replyHandle: `handle-${eventId}`,
+				replyExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+			});
+			const original = await c.receive(
+				{ ...event(`${sender}-active`), senderId: sender },
+				fence,
+			);
+			if (original.outcome !== "accepted" || !original.receipt.executionId)
+				throw new Error("Missing active receipt");
+			await sql`update platform.conversation_executions set status='processing' where execution_id=${original.receipt.executionId}`;
+			const next = await c.receive(
+				{ ...event(`${sender}-next`), senderId: sender },
+				fence,
+			);
+			expect(next).toMatchObject({
+				outcome: "accepted",
+				receipt: { interrupt: true },
+			});
+			await sql`update platform.wecom_receipts set expires_at=now()+interval '20 seconds' where id=${original.receipt.receiptId}`;
+			const notice = await owner.claim();
+			if (notice?.receiptId !== original.receipt.receiptId)
+				throw new Error("Expected a window notice claim");
+			expect(notice.answerReady).toBe(false);
+			const authorization = await allowedAuthorization.authorize(notice.scope);
+			if (authorization.outcome !== "allowed")
+				throw new Error("Missing authority");
+			if (terminal === "completed")
+				await completeWecomExecutionFixture(sql, original.receipt.executionId);
+			else
+				await sql`update platform.conversation_executions set status='cancelled' where execution_id=${original.receipt.executionId}`;
+			expect(
+				await owner.prepare(
+					notice,
+					authorization.authority,
+					[],
+					"window_notice",
+				),
+			).toBe(false);
+			expect(await owner.claim()).toMatchObject({
+				receiptId: notice.receiptId,
+				executionStatus: terminal,
+				answerReady: true,
+			});
+		} finally {
+			await owner.close();
+		}
+	},
+);
 
 describe("4281 personal Key WeCom admission", () => {
 	let next = 0;

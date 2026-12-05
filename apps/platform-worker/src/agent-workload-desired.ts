@@ -41,6 +41,7 @@ export function composeSingleImageAgentWorkloadDesiredV1(input: {
 	readonly secretRefs: AgentWorkloadDesiredV1["secretRefs"];
 	readonly materializedSkills?: WorkloadSkillMaterializationResultV1;
 	readonly frozenSkillDeliveryImage?: string;
+	readonly ephemeralWorkspace?: boolean;
 	readonly workspaceSnapshots?: readonly {
 		readonly snapshotId: string;
 		readonly name: string;
@@ -98,13 +99,15 @@ export function composeSingleImageAgentWorkloadDesiredV1(input: {
 			timeoutSeconds: 5,
 			failureThreshold: 3,
 		},
-		persistentVolume: {
-			name: `${name}-data`,
-			mountPath: "/workspace",
-			storageProfileRef: policy.storageProfileRef,
-			accessMode: "ReadWriteOnce",
-			retention: "retain",
-		},
+		persistentVolume: input.ephemeralWorkspace
+			? null
+			: {
+					name: `${name}-data`,
+					mountPath: "/workspace",
+					storageProfileRef: policy.storageProfileRef,
+					accessMode: "ReadWriteOnce",
+					retention: "retain",
+				},
 		serviceAccount: { name, kubernetesApiAccess: false },
 		networkPolicy: {
 			deploymentPolicyRef: policy.networkPolicyRef,
@@ -131,7 +134,8 @@ export function composeSingleImageAgentWorkloadDesiredV1(input: {
 		},
 		secretRefs: input.secretRefs,
 		...(materializedSkills &&
-		(!frozenSkillDeliveryImage || materializedSkills.skills.length > 0)
+		((!input.ephemeralWorkspace && !frozenSkillDeliveryImage) ||
+			materializedSkills.skills.length > 0)
 			? {
 					...(frozenSkillDeliveryImage
 						? { skillDeliveryImage: frozenSkillDeliveryImage }

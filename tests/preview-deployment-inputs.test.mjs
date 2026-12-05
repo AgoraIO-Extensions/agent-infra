@@ -14,9 +14,15 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { rootCertificates } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
+import { previewPiCheckpointSampleSha256 } from "../deploy/ack/pi-checkpoint-pod-loss.ts";
+import {
+	piCheckpointSqlKey,
+	piCheckpointSqlPath,
+} from "../deploy/ack/pi-checkpoint-readonly.ts";
 import {
 	networkPolicyEnvironment,
 	verifyPreviewEvidenceNamespace,
@@ -203,6 +209,18 @@ function publisher(t, slot, command) {
 	});
 	const sourceFile = join(dir, "source.json");
 	const namespaceFile = join(dir, "namespace.json");
+	const sqlName = "p1-pi-checkpoint-readonly";
+	const sqlFile = join(dir, "checkpoint-sql.json");
+	const reads = join(dir, "secret-reads");
+	const writeDedicatedSql = (profile) =>
+		writeFileSync(
+			sqlFile,
+			JSON.stringify(
+				obj(sqlName, {
+					[piCheckpointSqlKey]: b64(profile),
+				}),
+			),
+		);
 	const writeSource = (extra = {}) =>
 		writeFileSync(
 			sourceFile,
@@ -225,6 +243,7 @@ function publisher(t, slot, command) {
 			`
 		const fs=require("node:fs"),args=process.argv.slice(2), target=${JSON.stringify(secretFile)};
 		fs.appendFileSync(${JSON.stringify(kubeRequests)},JSON.stringify(args)+"\\n");
+		if(args.includes("get") && args.includes("secret"))fs.appendFileSync(${JSON.stringify(reads)},args[args.indexOf("secret")+1]+"\\n");
 		if(args.includes("patch")){
 			if(!args.includes(${JSON.stringify(`${slot}-deploy-input`)}))process.exit(1);
 			const patch=args[args.indexOf("--patch-file")+1],s=fs.lstatSync(patch);
@@ -247,6 +266,7 @@ function publisher(t, slot, command) {
 			fs.writeFileSync(${JSON.stringify(namespaceFile)},JSON.stringify(ns));process.stdout.write(JSON.stringify(ns));
 		}else if(args.includes(${JSON.stringify(`${slot}-input-source`)})){process.stdout.write(fs.readFileSync(${JSON.stringify(sourceFile)}));}
 		else if(args.includes(${JSON.stringify(`${slot}-deploy-input`)})){process.stdout.write(fs.readFileSync(target));}
+		else if(args.includes(${JSON.stringify(sqlName)})){process.stdout.write(fs.readFileSync(${JSON.stringify(sqlFile)}));}
 		else process.exit(1);
 	`,
 		{ mode: 0o700 },
@@ -276,6 +296,8 @@ function publisher(t, slot, command) {
 		requests,
 		kubeRequests,
 		namespaceFile,
+		writeDedicatedSql,
+		reads,
 	};
 }
 
@@ -1695,3 +1717,165 @@ for (const oldPhase of ["deployed", "prepared"]) {
 		assert.deepEqual(current().deletes, [fixtureNamespaceUid]);
 	});
 }
+
+test("p1 publishing and Registry setup only read shared objects even when dedicated SQL credentials exist", (t) => {
+	const {
+		dir,
+		commit,
+		env,
+		event,
+		secretFile,
+		writeSource,
+		writeDedicatedSql,
+		reads,
+	} = publisher(t, "p1", "accept");
+	const source = commit();
+	const applicationId = "acceptance-app";
+	const uid = (suffix) => "00000000-0000-4000-8000-00000000000" + suffix;
+	const material = {
+		piCheckpointPodLoss: {
+			applicationId,
+			expiresAt: Date.now() + 5 * 60_000,
+			databaseSecret: { uid: uid("5"), resourceVersion: "7" },
+			binding: {
+				namespaceUid: uid("1"),
+				sessionId: uid("2"),
+				podUid: uid("3"),
+				sandboxId: uid("4"),
+				agentId: "fixture-pi",
+				actorId: applicationId,
+				executionId: "fixture-execution",
+				sessionGeneration: 1,
+				resourceFence: 1,
+				sourceSha: "a".repeat(40),
+				revision: 1,
+				hostImageDigest: "sha256:" + "b".repeat(64),
+				sequence: 3,
+				baseSequence: 1,
+				boundary: "midturn",
+			},
+		},
+	};
+	const profile = JSON.stringify({
+		schemaVersion: 1,
+		host: "agent-infra-postgres.agent-infra-preview-p1.svc",
+		port: 5432,
+		database: "platform",
+		user: "readonly_fixture",
+		password: "synthetic-fixture",
+		caCertificate: rootCertificates[0],
+	});
+	const digest = previewPiCheckpointSampleSha256(material);
+	const checkpointEnv = {
+		...env,
+		GITHUB_RUN_ID: "46",
+		GITHUB_RUN_ATTEMPT: "1",
+	};
+	const trusted = {
+		command: "accept",
+		slot: "p1",
+		pi_checkpoint_sample_sha256: digest,
+	};
+	const sampleInput = { "task-acceptance.json": b64(JSON.stringify(material)) };
+	const select = (inputs) => writeFileSync(event, JSON.stringify({ inputs }));
+	const setSource = (extra = {}) => writeSource({ ...sampleInput, ...extra });
+	const archiveFiles = () =>
+		JSON.parse(
+			gunzipSync(
+				Buffer.from(
+					JSON.parse(readFileSync(secretFile)).data["inputs.gz"],
+					"base64",
+				),
+			),
+		);
+	const unpack = (label, runEnv) => {
+		const work = join(dir, label);
+		mkdirSync(work);
+		return readInputs(work, "fake", source, runEnv);
+	};
+	writeDedicatedSql(profile);
+	setSource();
+	assert.equal(publishInputs(env).commit, source);
+	assert.equal(archiveFiles()[piCheckpointSqlPath], undefined);
+	assert.equal(
+		existsSync(join(unpack("ordinary", env), piCheckpointSqlPath)),
+		false,
+	);
+	select({ command: "accept", slot: "p1" });
+	writeSource({
+		"task-acceptance.json": b64(
+			JSON.stringify({ ...material, recheck: { run: "40", attempt: "1" } }),
+		),
+	});
+	assert.equal(publishInputs({ ...env, GITHUB_RUN_ID: "43" }).commit, source);
+	select({ command: "destroy", slot: "p1", confirm_slot: "p1" });
+	assert.equal(publishInputs({ ...env, GITHUB_RUN_ID: "44" }).commit, source);
+	setSource();
+	select({ command: "deploy", slot: "p1", source_sha: source });
+	const deploy = { ...env, GITHUB_RUN_ID: "45" };
+	assert.equal(publishInputs(deploy).commit, source);
+	assert.equal(
+		resolvePreviewRegistryTarget({
+			...deploy,
+			PREVIEW_SHA: source,
+			GITHUB_WORKFLOW_REF:
+				repository +
+				"/.github/workflows/prepare-preview-images.yml@refs/heads/main",
+		}).sourceSha,
+		source,
+	);
+	const original = readFileSync(secretFile);
+	select({ ...trusted, pi_checkpoint_sample_sha256: "f".repeat(64) });
+	assert.throws(
+		() => publishInputs(checkpointEnv),
+		/ACCEPTANCE_SAMPLE_MISMATCH/,
+	);
+	assert.deepEqual(readFileSync(secretFile), original);
+	select(trusted);
+	assert.equal(publishInputs(checkpointEnv).commit, source);
+	const root = unpack("selected", checkpointEnv);
+	assert.equal(existsSync(join(root, piCheckpointSqlPath)), false);
+	assert.deepEqual(
+		JSON.parse(
+			readFileSync(
+				join(root, ".secrets/p1/material/task-acceptance.json"),
+				"utf8",
+			),
+		),
+		material,
+	);
+	assert.equal(archiveFiles()[piCheckpointSqlPath], undefined);
+	assert.deepEqual(
+		new Set(readFileSync(reads, "utf8").trim().split("\n")),
+		new Set(["p1-input-source", "p1-deploy-input"]),
+	);
+	const selected = readFileSync(secretFile);
+	assert.throws(
+		() => publishInputs({ ...checkpointEnv, GITHUB_RUN_ATTEMPT: "2" }),
+		/DISPATCH_SELECTION_INVALID/,
+	);
+	select({ command: "accept", slot: "p1" });
+	assert.throws(
+		() => unpack("no-selection", checkpointEnv),
+		/PREVIEW_DEPLOY_INPUT_INVALID/,
+	);
+	assert.deepEqual(readFileSync(secretFile), selected);
+	select(trusted);
+	const old = JSON.parse(selected);
+	const formerArchive = gzipSync(
+		JSON.stringify({ ...archiveFiles(), [piCheckpointSqlPath]: b64(profile) }),
+	);
+	const binding = JSON.parse(Buffer.from(old.data["binding.json"], "base64"));
+	old.data["inputs.gz"] = b64(formerArchive);
+	old.data["binding.json"] = b64(
+		JSON.stringify({
+			...binding,
+			sha256: createHash("sha256").update(formerArchive).digest("hex"),
+		}),
+	);
+	writeFileSync(secretFile, JSON.stringify(old));
+	assert.throws(
+		() => unpack("old-shared-archive", checkpointEnv),
+		/PREVIEW_DEPLOY_INPUT_INVALID/,
+	);
+});

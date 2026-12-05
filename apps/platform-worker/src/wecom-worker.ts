@@ -101,17 +101,11 @@ export function createPlatformWecomWorkerV1(
 	async function resolveSender(
 		input: Pick<
 			Parameters<WecomSendPortV1["send"]>[0],
-			"scope" | "replyHandle" | "authorizeNativeFrame"
+			"scope" | "replyHandle"
 		>,
 	): Promise<WecomSendPortV1 | undefined> {
 		if (connections && options.connections) {
-			const route = await options.connections
-				.revealReply(input.replyHandle)
-				.catch((error: unknown) => {
-					if (input.authorizeNativeFrame) throw error;
-					return null;
-				});
-			if (!route) return undefined;
+			const route = await options.connections.revealReply(input.replyHandle);
 			if (route.websocket) return connections.sender;
 		}
 		if (
@@ -125,8 +119,12 @@ export function createPlatformWecomWorkerV1(
 	const resolveActiveCapability: NonNullable<
 		WecomSendPortV1["resolveActiveCapability"]
 	> = async (input) => {
-		const sender = await resolveSender(input);
-		return (await sender?.resolveActiveCapability?.(input)) ?? false;
+		try {
+			const sender = await resolveSender(input);
+			return (await sender?.resolveActiveCapability?.(input)) ?? false;
+		} catch {
+			return "unavailable";
+		}
 	};
 	const channel = createWecomChannelV1({
 		activeCapability: resolveActiveCapability,
@@ -149,8 +147,6 @@ export function createPlatformWecomWorkerV1(
 				})
 			: undefined;
 	const deployment = options.connections;
-	// #3376：排队提示由持有长连接的 Worker 在该消息自己的 stream 上发送与更新。
-	let queueNotices: ReturnType<typeof createWecomQueueNoticeV1> | undefined;
 	const connections = deployment
 		? createPlatformWecomConnectionsV1({
 				...options.connections,
@@ -169,15 +165,15 @@ export function createPlatformWecomWorkerV1(
 				},
 				databaseUrl: options.databaseUrl,
 				receive: channel.receive,
-				onQueued: (receiptId, position) =>
-					queueNotices?.noted(receiptId, position),
 			})
 		: undefined;
-	if (connections)
-		queueNotices = createWecomQueueNoticeV1({
-			store,
-			sender: connections.updater,
-		});
+	const queueNotices = connections
+		? createWecomQueueNoticeV1({
+				store,
+				authorization,
+				sender: connections.updater,
+			})
+		: undefined;
 	const outbound = media?.outbound;
 	/** 只有长连接回复路由支持媒体；其他回复方式与未装配出站文件面时按不支持处理（#3229）。 */
 	const websocketRoute = async (replyHandle: string) => {
@@ -194,23 +190,23 @@ export function createPlatformWecomWorkerV1(
 		sender: {
 			resolveActiveCapability,
 			async send(input) {
-				const sender = await resolveSender(input).catch((error: unknown) => {
-					if (!input.authorizeNativeFrame) throw error;
-					return null;
-				});
-				if (sender === null) return "retry_unsubmitted";
-				if (!sender) return "failed";
+				const managed =
+					input.streamExpiresAt !== undefined ||
+					input.activeChannelRevision !== undefined;
+				const sender = await resolveSender(input).catch(() => undefined);
+				if (!sender) return managed ? "retry_unsubmitted" : "failed";
 				if (
 					input.activeChannelRevision !== undefined &&
-					// The socket rechecks evidence and releases its media reservation on failure.
-					sender !== connections?.sender &&
-					!(await sender.resolveActiveCapability?.({
+					sender !== connections?.sender
+				) {
+					const capability = await sender.resolveActiveCapability?.({
 						...input,
 						channelRevision: input.activeChannelRevision,
 						kind: "text",
-					}))
-				)
-					return "failed";
+					});
+					if (capability === "unavailable") return "retry_unsubmitted";
+					if (capability !== true) return "failed";
+				}
 				return sender.send(input);
 			},
 			async planMedia(input) {
@@ -306,7 +302,7 @@ export function createPlatformWecomWorkerV1(
 			// Claim a bounded batch so one slow reply cannot serialize all bots.
 			const results = await Promise.allSettled([
 				...Array.from({ length: 8 }, () => delivery.dispatch()),
-				// 位次变化与开始处理的提示；失败只影响提示帧，不影响最终回复。
+				// 忙时控制提示的发送失败不影响执行或最终结果。
 				...(queueNotices ? [queueNotices.tick().catch(() => false)] : []),
 			]);
 			const failure = results.find((result) => result.status === "rejected");

@@ -197,6 +197,7 @@ const DEPLOY_STEPS = {
       ...DEPLOY_INPUT_ENV,
       PLANNED_DEPLOY_IDENTITY: "${{ needs.plan.outputs.deploy_identity }}",
       PLANNED_RELEASE: "${{ needs.plan.outputs.release_identity }}",
+      PLANNED_HISTORY_RECEIPT: "${{ needs.plan.outputs.history_receipt_plan }}",
       PLANNED_HELM_COMMIT: "${{ needs.plan.outputs.helm_commit }}",
       PLANNED_REASONS: "${{ needs.plan.outputs.approval_reasons }}",
       APPROVAL_RESULT: "${{ needs.approve.result }}",
@@ -219,6 +220,7 @@ function validatePreviewDeployment(errors, preview, writer) {
   const inputs = {
     slot: {description: "Preview slot", type: "choice", options: ["p1","p2","p3","p4","p5"], default: "p1"},
     command: {description: "Preview action", type: "choice", options: ["status", "prepare-namespace", "deploy", "accept", "destroy"], default: "status", required: true},
+    pi_checkpoint_sample_sha256: {description: "Approved p1 Pi checkpoint sample SHA-256 for a first accept attempt", type: "string"},
     browser_declaration: {description: "Optional browser capability JSON for the selected slot's Pi, Claude and OpenCode runtime images", type: "string"},
     branch: {description: "Repository branch for deploy or namespace preparation", type: "string"},
     source_sha: {description: "Exact commit for deploy or namespace preparation", type: "string"},
@@ -368,7 +370,7 @@ function validateDeployProduction(errors, workflows) {
       ])) errors.push("Isolated ACK maintenance requires the fixed 4405 queue, protected identity and bounded command");
   if (!validAssemblyWorkflow(workflows[assemblyWorkflow], deploySetupSteps))
     errors.push("Isolated ACK publication assembly requires its fixed queue, protected identity and bounded command");
-  validateDirectoryTlsWorkflow(errors, workflows[directoryTlsWorkflow], deploySetupSteps);
+  validateDirectoryTlsWorkflow(errors, workflows[directoryTlsWorkflow], TRUSTED_EXECUTOR_BOOTSTRAP);
   validatePreviewDeployment(errors, workflows["deploy-preview.yml"], workflows["preview-writer.yml"]);
   const deploy = workflows["deploy-production.yml"];
   const jobs = deploy?.jobs ?? {};

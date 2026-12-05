@@ -28,7 +28,7 @@ Signer 由部署维护；同一发布的签名必须能在 API 重启、多副�
 
 ## 固定版本与 Worker 交付
 
-ACK private values 可显式启用有界交付：
+ACK private values 为新装配的 Skill 启用有界交付：
 
 ```yaml
 agentVersion: skill-hub-v1
@@ -121,10 +121,9 @@ Worker 的 assembly root 使用 128 MiB 内存临时卷；包供应的 50 MiB �
 当前有界交付总 payload（包括 `SKILLS.md`）最多 512 KiB，最多 2001 个文件；超过上限拒绝，
 不回退到缺少实际字节的 PVC 或伪造 Applied。包供应的全局上限不变，部署应在绑定前明确该交付限制。
 交付对象在原配置及执行仍可引用时保留，不因新 generation 发布而覆盖或批量删除。
-已有 Skill generation 的旧 PVC 交付模式保持原配置；模式切换须先按原生命周期排空并明确验证。
-此前没有 Skill generation 的 Agent 在新配置修订中首次绑定时，可采用当前部署声明的有界交付，
-不改变原可写工作区。已有有界交付的新配置继续沿用已验证的 init 镜像；不能仅凭 Pod 身份存在、
-消失或 Worker 镜像升级重新推断交付方式。
+新装配的绑定和正式逐 Agent lifecycle 重新装配使用有界交付。旧会话恢复沿冻结的 PVC 和 generation，
+仍使用原挂载。已有有界交付的新配置继续沿用已验证的 init 镜像。采用规则见
+[工程 Spec §11.6](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#116-skill-hub版本绑定与-worker-装配)。
 
 ## 真实验收
 

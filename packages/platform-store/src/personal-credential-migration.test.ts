@@ -214,6 +214,8 @@ beforeAll(async () => {
 		{ idx: 116, tag: "0116_web_conversation_title" },
 		{ idx: 117, tag: "0117_workspace_checkpoints" },
 		{ idx: 118, tag: "0118_connection_historical_revocation_trust" },
+		{ idx: 119, tag: "0119_wecom_control_notices" },
+		{ idx: 120, tag: "0120_wecom_native_stream_window" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({
