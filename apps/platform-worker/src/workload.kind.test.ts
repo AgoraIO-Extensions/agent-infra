@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -47,6 +49,7 @@ import {
 	createWorkloadReadinessAuthorizationV1,
 	createWorkloadRuntimeProbeV1,
 } from "./workload-deployment.js";
+import { workloadProbeIncompleteReasonV1 } from "./workload-probe-failure.js";
 import type { WorkloadProbeObservationV1 } from "./workload-runtime.js";
 import { createPlatformWorkloadWorkerV1 } from "./workload-worker.js";
 
@@ -74,31 +77,36 @@ async function kubectl(...args: string[]) {
 		)
 	).stdout.trim();
 }
-// Send the Worker's HTTP requests from the allowed network peer in kind.
-const fetchFromWorkerPod: typeof fetch = async (input, init) => {
+async function fetchThroughProbeProcess(
+	executable: string,
+	args: readonly string[],
+	input: Parameters<typeof fetch>[0],
+	init?: RequestInit,
+): Promise<Response> {
 	const request = new Request(input, init);
 	const body = request.body ? await request.text() : undefined;
 	const command = execFile(
-		"kubectl",
+		executable,
 		[
-			...kubeArguments(),
-			"--namespace",
-			namespace,
-			"exec",
-			"-i",
-			"worker-probe",
-			"--",
-			"node",
+			...args,
 			"--input-type=module",
 			"-e",
 			`import { readFileSync } from "node:fs";
 			const { url, ...init } = JSON.parse(readFileSync(0, "utf8"));
-			const response = await fetch(url, { ...init, signal: AbortSignal.timeout(10_000) });
-			console.log(JSON.stringify({
-				status: response.status,
-				headers: Object.fromEntries(response.headers),
-				body: Buffer.from(await response.arrayBuffer()).toString("base64"),
-			}));`,
+			const response = await fetch(url, { ...init, signal: AbortSignal.timeout(10_000) })
+				.catch((error) => {
+					const code = error.cause?.code ?? error.code;
+					console.log(JSON.stringify({
+						failure: { name: error.name, code: typeof code === "string" ? code : undefined },
+					}));
+				});
+			if (response) {
+				console.log(JSON.stringify({
+					status: response.status,
+					headers: Object.fromEntries(response.headers),
+					body: Buffer.from(await response.arrayBuffer()).toString("base64"),
+				}));
+			}`,
 		],
 		{ signal: request.signal },
 	);
@@ -112,12 +120,60 @@ const fetchFromWorkerPod: typeof fetch = async (input, init) => {
 		}),
 	);
 	const { stdout } = await command;
-	const response = JSON.parse(stdout) as ResponseInit & { body: string };
+	const response = JSON.parse(stdout) as
+		| (ResponseInit & { body: string })
+		| { failure: { name: string; code?: string } };
+	if ("failure" in response)
+		throw Object.assign(
+			new Error("Worker probe transport failed"),
+			response.failure,
+		);
 	return new Response(
 		response.body ? Buffer.from(response.body, "base64") : null,
 		response,
 	);
-};
+}
+// Send the Worker's HTTP requests from the allowed network peer in kind.
+const fetchFromWorkerPod: typeof fetch = (input, init) =>
+	fetchThroughProbeProcess(
+		"kubectl",
+		[
+			...kubeArguments(),
+			"--namespace",
+			namespace,
+			"exec",
+			"-i",
+			"worker-probe",
+			"--",
+			"node",
+		],
+		input,
+		init,
+	);
+
+it("preserves HTTP answers and classifies connection refusal across the probe process", async () => {
+	const server = createServer((_request, response) => {
+		response.writeHead(403).end("denied");
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	const address = server.address();
+	assert(address && typeof address === "object");
+	const url = `http://127.0.0.1:${address.port}/`;
+	try {
+		const response = await fetchThroughProbeProcess(process.execPath, [], url);
+		expect(response.status).toBe(403);
+		expect(await response.text()).toBe("denied");
+	} finally {
+		await server[Symbol.asyncDispose]();
+	}
+	const error: unknown = await fetchThroughProbeProcess(
+		process.execPath,
+		[],
+		url,
+	).catch((failure: unknown) => failure);
+	expect(workloadProbeIncompleteReasonV1(error)).toBe("connection");
+});
 async function waitForReadyPods() {
 	try {
 		await kubectl(
@@ -536,16 +592,17 @@ describe.skipIf(process.env.WORKLOAD_KIND_TEST !== "1")(
 				expect(ready.state.fence).toBe(deployment.fence);
 				expect(ready.state.identity?.uid).toBe(workload.metadata?.uid);
 				expect(ready.registeredPodUid).toBe(pod.metadata.uid);
-				const probes = probeObservations.filter(
-					({ agentId, workloadRevision }) =>
+				const passedProbes = probeObservations.filter(
+					({ agentId, workloadRevision, outcome }) =>
 						agentId === seed.agentId &&
-						workloadRevision === deployment.workloadRevision,
+						workloadRevision === deployment.workloadRevision &&
+						outcome === "passed",
 				);
-				const healthProbePasses = probes.filter(
-					({ stage, outcome }) => stage === "health" && outcome === "passed",
+				const healthProbePasses = passedProbes.filter(
+					({ stage }) => stage === "health",
 				).length;
-				const signedReadinessPasses = probes.filter(
-					({ stage, outcome }) => stage === "readiness" && outcome === "passed",
+				const signedReadinessPasses = passedProbes.filter(
+					({ stage }) => stage === "readiness",
 				).length;
 				expect(healthProbePasses).toBeGreaterThan(0);
 				expect(signedReadinessPasses).toBeGreaterThan(0);
