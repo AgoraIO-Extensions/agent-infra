@@ -36,7 +36,10 @@ import {
 	workloadTestPolicy,
 } from "../../../apps/platform-worker/src/kubernetes.fixture.ts";
 import { createPersonalRuntimeDispatch } from "../../../apps/platform-worker/src/personal-runtime-dispatch.ts";
-import { workloadResourceConfigurationHashV1 } from "../../../apps/platform-worker/src/workload-runtime.ts";
+import {
+	createSessionSandboxWorkerPolicyV1,
+	workloadResourceConfigurationHashV1,
+} from "../../../apps/platform-worker/src/workload-runtime.ts";
 import { workloadSkillFixtureV1 } from "../../../tests/fixtures/workload-skill.js";
 import { issueExecutorStartIdentityV1 } from "../../agent-runtime/src/codex-executor-bootstrap.js";
 import {
@@ -12544,6 +12547,70 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 		} finally {
 			await store.close();
 		}
+	});
+
+	it("requires the original ACS capacity when an ECI Worker reclaims a stored ACS allocation (#5192)", async () => {
+		const work = await seed("conversation.turn.submit.v1", {
+			executionStatus: "completed",
+		});
+		await client`insert into platform.agent_owners (agent_id, owner_id, created_at)
+			values ('agent-dispatch', 'actor-dispatch', now())`;
+		const [{ capacity }] =
+			await client`select state->'verified'->'executionCapacity' as capacity
+			from platform.workload_reconciliations where agent_id = 'agent-dispatch'`;
+		const original = await prepared(work, false, acsSandboxPolicy);
+		await client`update platform.outbox_items set status = 'pending' where id = ${original.itemId}`;
+		const acs = {
+			...capacity,
+			resourceConfigurationHash: acsSandboxPolicy.resourceConfigurationHash,
+			conformanceEvidenceHash: "a".repeat(64),
+		};
+		const claim = async (profiles: (typeof acs)[]) => {
+			const store = sandboxStore(
+				createSessionSandboxWorkerPolicyV1({
+					policy: workloadTestPolicy,
+					executionCapacityProfiles: profiles,
+				}),
+			);
+			const reasons: SessionSandboxClaimWaitReasonV1[] = [];
+			try {
+				return {
+					claim: await store.claimSandboxReconciliation(
+						{
+							schemaVersion: 1,
+							itemId: original.itemId,
+							workerId: "rollback-worker",
+							leaseDurationMs: 30_000,
+						},
+						(reason) => reasons.push(reason),
+					),
+					reasons,
+				};
+			} finally {
+				await store.close();
+			}
+		};
+		const before = await sandboxState(work.conversationId);
+		for (const mismatched of [
+			[],
+			[{ ...acs, imageDigest: `sha256:${"a".repeat(64)}` }],
+			[{ ...acs, maximumConcurrentExecutions: 1 }],
+		]) {
+			expect(await claim([capacity, ...mismatched])).toEqual({
+				claim: null,
+				reasons: ["capacity_mismatch"],
+			});
+			expect(await sandboxState(work.conversationId)).toEqual(before);
+		}
+		expect(await claim([capacity, acs])).toMatchObject({
+			claim: {
+				sandbox: { sandboxId: original.sandboxId, generation: 1 },
+				policy: acsSandboxPolicy,
+				resourceFence: 1,
+				previousObservation: { resources: original.resources },
+			},
+			reasons: [],
+		});
 	});
 
 	it.each(["eci", "acs"] as const)(

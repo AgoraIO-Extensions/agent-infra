@@ -49,7 +49,12 @@ import {
 	restoreSecretBaseline,
 	syncSecretBaseline,
 } from "../deploy/ack/secret-baseline.ts";
-
+import { sdkSessionRecoveryMeasurement } from "../deploy/ack/session-compute-recovery.ts";
+import { adoptTemplateValidationV2 } from "../packages/model-catalog/dist/index.mjs";
+import {
+	piContainerResources,
+	workloadResourceConfigurationHashV1,
+} from "../packages/platform-core/src/workload-resource-configuration.ts";
 import {
 	createRecoveryFixture,
 	recoveryReference,
@@ -455,6 +460,7 @@ function harness({
 	standardTemplateRegistry = false,
 	networkEvidence,
 	rollbackEvidence,
+	rollbackHistory,
 	networkConfig,
 	capacity = "{}",
 	acsSession = false,
@@ -651,6 +657,16 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 	const historyConfigMap = join(root, "history-configmap.json");
 	if (historyInput !== undefined) writeFileSync(historyMaterial, historyInput);
 	const renderedHistory = join(root, "history-manifest");
+	if (rollbackHistory)
+		for (const [revision, { values, manifest }] of Object.entries(
+			rollbackHistory,
+		)) {
+			writeFileSync(
+				join(root, `values-${revision}.json`),
+				JSON.stringify(values),
+			);
+			writeFileSync(join(root, `manifest-${revision}.yaml`), manifest);
+		}
 	let executable = deployScript;
 	if (formalHelm) {
 		const ack = join(workspace, "deploy/ack");
@@ -1015,6 +1031,19 @@ if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name:
 if [[ "$1" == "history" && "$2" != "agent-infra" ]]; then exit 1; fi
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
+if [[ "$1" == history && "${Boolean(rollbackHistory)}" == true ]]; then
+  printf '%s' '[{"revision":111,"status":"superseded"},{"revision":112,"status":"deployed"}]'; exit 0
+fi
+if [[ "$1" == get && "${Boolean(rollbackHistory)}" == true ]]; then
+  operation="$2"
+  while [[ "$1" != "--revision" ]]; do shift; done
+  if [[ "$operation" == manifest ]]; then
+    cat ${JSON.stringify(root)}/manifest-"$2".yaml
+  else
+    cat ${JSON.stringify(root)}/values-"$2".json
+  fi
+  exit $?
+fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
 if [[ "$1 $2" == "get manifest" && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
 if [[ "$1 $2" == "get values" && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then node -e 'console.log(JSON.stringify({...require(process.argv[1]),deploymentRelease:require(process.argv[2]),...(require("node:fs").existsSync(process.argv[3])?{deploymentPreflightResults:require("node:fs").readFileSync(process.argv[3],"utf8")}:{})}))' ${JSON.stringify(join(root, "initial-values.json"))} ${JSON.stringify(join(root, "applied-release.json"))} ${JSON.stringify(join(root, "current-archive"))}; exit 0; fi
@@ -1026,6 +1055,10 @@ if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-
 		"pnpm",
 		`
 echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
+if [[ "${Boolean(rollbackHistory)}" == true && "$PWD" == */deploy-executor/source ]]; then
+  mkdir -p packages/model-catalog/dist
+  printf '%s\n' ${JSON.stringify(`export { parseAdoptedTemplateValidationV2 } from ${JSON.stringify(new URL("../packages/model-catalog/dist/index.mjs", import.meta.url).href)};`)} > packages/model-catalog/dist/index.mjs
+fi
 if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
 if [[ -n "$PNPM_REGISTRY_PROBE_PATH" ]]; then
   registry=$(PATH="$PNPM_REGISTRY_PROBE_PATH" HOME="$RUNNER_TEMP" XDG_CONFIG_HOME="$RUNNER_TEMP" pnpm config get registry) || exit $?
@@ -3260,6 +3293,403 @@ test("rollback binds its approved starting revision and target through private A
 		"deploy.sh prod rollback 111",
 	]);
 	assert.match(h.summary(), /revert the deployment repository commits/u);
+});
+
+function sessionHistorySnapshot(
+	compute,
+	{
+		retainBoth = true,
+		providers = ["eci", "acs"],
+		observedAt = 10,
+		expired = false,
+	} = {},
+) {
+	const manifests = releaseManifests();
+	const source = {
+		sha: sourceSha,
+		repository: "AgoraIO-Extensions/agent-infra",
+		releaseRun: 123,
+		attempt: 1,
+	};
+	const deploymentRelease = { source, manifests };
+	const imageDigest = manifests["templates-amd64"].images.codex.digest;
+	const policy = {
+		schemaVersion: 1,
+		resourceProfileRef: "standard",
+		resources: {
+			requests: { cpu: "100m", memory: "128Mi" },
+			limits: { cpu: "1000m", memory: "2Gi" },
+		},
+		storageSize: "20Gi",
+		storageClassName: "test-storage",
+	};
+	const base64Json = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	const files = {};
+	const profiles = providers.map((provider) => {
+		const placement =
+			provider === "acs"
+				? { sessionRuntimePlacement: { compute: "acs", architecture: "amd64" } }
+				: {};
+		const resourceConfigurationHash = workloadResourceConfigurationHashV1({
+			...policy,
+			...placement,
+		});
+		const bytes = Buffer.from(
+			JSON.stringify({
+				...placement,
+				schemaVersion: 1,
+				scope: "ack-runtime-capacity",
+				sourceCommit: sourceSha,
+				transport: "paseo-sdk-pod",
+				imageDigest,
+				resourceConfigurationHash,
+				computeInstanceId: `${provider}-test`,
+				storageSize: policy.storageSize,
+				storageClassName: policy.storageClassName,
+				submittedAt: 5,
+				completedAt: observedAt,
+				maximumConcurrentExecutions: 1,
+				terminalStatus: "completed",
+				replyMatched: true,
+				modelOperationCount: 1,
+				observedResources: policy.resources,
+				observedContainerResources: [
+					{
+						name: "runtime",
+						resources: piContainerResources(policy.resources, "host"),
+					},
+					{
+						name: "pi-paseo",
+						resources: piContainerResources(policy.resources, "pi"),
+					},
+				],
+			}),
+		);
+		const conformanceEvidenceHash = createHash("sha256")
+			.update(bytes)
+			.digest("hex");
+		files[`evidence/capacity/${conformanceEvidenceHash}.json`] =
+			bytes.toString("base64");
+		return {
+			schemaVersion: 1,
+			imageDigest,
+			resourceProfileRef: policy.resourceProfileRef,
+			resourceConfigurationHash,
+			conformanceEvidenceHash,
+			maximumConcurrentExecutions: 1,
+		};
+	});
+	const candidate = {
+		schemaVersion: 1,
+		templateId: "codex",
+		sourceCommit: sourceSha,
+		imageDigest,
+		driver: "codex",
+		configurationRevision: "test-config",
+		status: "passed",
+		evidenceKind: "real-runtime-model",
+		executionId: `sample-${compute}`,
+		modelId: "test-model",
+		validatedAt: observedAt,
+		validUntil: observedAt + 60_000,
+	};
+	const context = {
+		sourceCommit: sourceSha,
+		clusterUid: "test-cluster",
+		namespace: "agent-infra",
+		namespaceUid: "11111111-1111-4111-8111-111111111111",
+		installationId: "fixture",
+	};
+	const preflight = {
+		executionId: candidate.executionId,
+		terminalStatus: "completed",
+		validatedAt: observedAt,
+		transport: "paseo-sdk-pod",
+		modelOperationCount: 1,
+		validationTarget: context,
+	};
+	const digest = (value) =>
+		createHash("sha256").update(JSON.stringify(value)).digest("hex");
+	const adopted = adoptTemplateValidationV2({
+		candidate,
+		context,
+		adoptedAt: observedAt + 10,
+		candidateFileSha256: digest(candidate),
+		preflightFileSha256: digest(preflight),
+	});
+	if (expired) adopted.adoption.adoptedAt = candidate.validUntil;
+	files["api/template-validation-codex.json"] = base64Json(adopted);
+	files["evidence/template-validation/codex/candidate.json"] =
+		base64Json(candidate);
+	files["evidence/template-validation/codex/preflight.json"] =
+		base64Json(preflight);
+	files["worker/execution-capacity-profiles.json"] = base64Json({
+		schemaVersion: 1,
+		sourceSha,
+		profiles,
+	});
+	const workerConfiguration = {
+		"configuration.mjs": Buffer.from("export {};").toString("base64"),
+		"session-capacity.json": base64Json(policy),
+		"execution-capacity-profiles.json":
+			files["worker/execution-capacity-profiles.json"],
+	};
+	const snapshot = {
+		source: sourceSha,
+		codexOnly: true,
+		capacity: preflightCapacityInputSha256(
+			Buffer.from(workerConfiguration["session-capacity.json"], "base64"),
+			{ agent: "eci", session: compute },
+		),
+		files,
+	};
+	const values = {
+		deploymentRelease,
+		deploymentPreflightResults: gzipSync(JSON.stringify([snapshot])).toString(
+			"base64",
+		),
+		images: {
+			worker: ref(manifests["platform-amd64"].images.platformWorker),
+			web: ref(manifests["platform-amd64"].images.web),
+			api: ref(manifests["platform-amd64"].images.platformApi),
+			directory: ref(
+				manifests["platform-amd64"].images.enterpriseDirectorySync,
+			),
+			runtimeHost: manifests["runtime-host"].images.runtimeHost,
+		},
+		imageCaches: {
+			images: Object.values(manifests["templates-amd64"].images).map(ref),
+		},
+		agentWorkloadScheduling: { enabled: true, compute: "eci" },
+		sessionRuntimeScheduling: {
+			enabled: true,
+			compute,
+			retainBothComputes: retainBoth,
+		},
+		configuration: {
+			enabled: true,
+			api: {
+				"configuration.mjs": workerConfiguration["configuration.mjs"],
+				"template-validation-codex.json":
+					files["api/template-validation-codex.json"],
+			},
+			worker: workerConfiguration,
+		},
+	};
+	const result = spawnSync(
+		"helm",
+		[
+			"template",
+			"agent-infra",
+			executorChart,
+			"--namespace",
+			"agent-infra",
+			"--kube-version",
+			"1.36.0",
+			"-f",
+			"-",
+		],
+		{ encoding: "utf8", input: JSON.stringify(values) },
+	);
+	assert.equal(result.status, 0, result.stderr);
+	return { values, manifest: result.stdout };
+}
+
+test("production refuses an ECI-only historical rollback while an ACS Worker can leave recoverable allocations", (t) => {
+	const h = harness({
+		rollbackHistory: {
+			111: sessionHistorySnapshot("eci", {
+				retainBoth: false,
+				providers: ["eci"],
+			}),
+			112: sessionHistorySnapshot("acs"),
+		},
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_ADMISSION_MISSING/u);
+	assert.deepEqual(h.calls(), []);
+});
+
+test("production freezes the stored ECI recovery resources and independently verifies both approvals", (t) => {
+	const inputs = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	const current = sessionHistorySnapshot("acs", { observedAt: 20 });
+	const compatible = sessionHistorySnapshot("eci");
+	const h = harness({ rollbackHistory: { 111: compatible, 112: current } });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", inputs),
+		0,
+		readFileSync(
+			join(h.root, "temp", "deploy-executor", "output.log"),
+			"utf8",
+		).slice(-2400),
+	);
+	const planned = h.receipt().sessionRecovery;
+	assert.equal(planned.revision, 111);
+	assert.equal(
+		planned.manifestSha256,
+		createHash("sha256").update(compatible.manifest).digest("hex"),
+	);
+	assert.deepEqual(planned.writes.map((write) => write.kind).sort(), [
+		"Deployment",
+		"Secret",
+		"ValidatingAdmissionPolicy",
+		"ValidatingAdmissionPolicyBinding",
+	]);
+	assert.doesNotMatch(JSON.stringify(planned), /execution-capacity-profiles/u);
+	assert.match(
+		h.output(),
+		new RegExp(`^session_recovery=${planned.binding}$`, "mu"),
+	);
+
+	const missing = harness({
+		rollbackHistory: {
+			111: sessionHistorySnapshot("eci", { providers: ["eci"] }),
+			112: current,
+		},
+	});
+	t.after(missing.cleanup);
+	assert.equal(missing.run("plan", inputs), 1);
+	assert.match(
+		missing.receipt().error,
+		/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+	);
+	assert.deepEqual(missing.calls(), []);
+
+	const expired = harness({
+		rollbackHistory: {
+			111: sessionHistorySnapshot("eci", { expired: true }),
+			112: current,
+		},
+	});
+	t.after(expired.cleanup);
+	assert.equal(expired.run("plan", inputs), 1);
+	assert.match(
+		expired.receipt().error,
+		/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+	);
+	assert.deepEqual(expired.calls(), []);
+
+	const moved = harness({
+		rollbackHistory: {
+			111: sessionHistorySnapshot("eci", { observedAt: 15 }),
+			112: current,
+		},
+	});
+	t.after(moved.cleanup);
+	assert.equal(
+		moved.run("apply", {
+			...inputs,
+			PLANNED_HELM_COMMIT: helmSha,
+			APPROVAL_RESULT: "success",
+			PLANNED_RELEASE: h.output().match(/^release_identity=(.+)$/mu)[1],
+			PLANNED_SESSION_RECOVERY: planned.binding,
+		}),
+		1,
+	);
+	assert.match(moved.receipt().error, /DEPLOY_SESSION_RECOVERY_MOVED/u);
+	assert.deepEqual(moved.calls(), []);
+});
+
+test("an ACS Session upgrade binds an ECI recovery revision before protected deployment approval", (t) => {
+	const original = sessionHistorySnapshot("eci", {
+		retainBoth: false,
+		providers: ["eci"],
+	});
+	const compatible = sessionHistorySnapshot("eci");
+	const candidate = sessionHistorySnapshot("acs");
+	for (const current of [original, compatible]) {
+		const h = harness({
+			rollbackHistory: { 111: original, 112: current },
+			historyManifest: candidate.manifest,
+			capacity: Buffer.from(
+				candidate.values.configuration.worker["session-capacity.json"],
+				"base64",
+			).toString("utf8"),
+			acsSession: true,
+			preflightReady: false,
+		});
+		t.after(h.cleanup);
+		const wanted = current === compatible;
+		assert.equal(
+			h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+			wanted ? 0 : 1,
+			h.receipt().error,
+		);
+		if (wanted) {
+			assert.equal(h.receipt().sessionRecovery.revision, 112);
+			assert.match(h.output(), /^approval_reasons=session-compute-recovery$/mu);
+		} else {
+			assert.match(
+				h.receipt().error,
+				/DEPLOY_SESSION_RECOVERY_BASELINE_MISSING/u,
+				readFileSync(
+					join(h.root, "temp", "deploy-executor", "output.log"),
+					"utf8",
+				).slice(-2400),
+			);
+			assert.deepEqual(h.calls(), []);
+		}
+	}
+});
+
+test("an ECI recovery revision selects an independent ACS measurement for its exact SDK binding", () => {
+	const history = {
+		ordinary: sessionHistorySnapshot("eci", { retainBoth: false }),
+		eci: sessionHistorySnapshot("eci"),
+		acs: sessionHistorySnapshot("acs"),
+	};
+	const release = history.eci.values.deploymentRelease;
+	const releaseBinding = {
+		templateId: "codex",
+		driver: "codex",
+		protocol: "openai-responses-v1",
+		imageDigest: release.manifests["templates-amd64"].images.codex.digest,
+		transport: "paseo-sdk-pod",
+	};
+	const input = {
+		namespace: "agent-infra",
+		release,
+		releaseBinding,
+		workerBindings: [releaseBinding],
+	};
+	assert.equal(
+		sdkSessionRecoveryMeasurement({
+			...input,
+			manifest: history.ordinary.manifest,
+		}),
+		undefined,
+	);
+	const acs = sdkSessionRecoveryMeasurement({
+		...input,
+		manifest: history.eci.manifest,
+	});
+	const eci = sdkSessionRecoveryMeasurement({
+		...input,
+		manifest: history.acs.manifest,
+	});
+	assert.deepEqual(acs.compute, { agent: "eci", session: "acs" });
+	assert.deepEqual(acs.policy.sessionRuntimePlacement, {
+		compute: "acs",
+		architecture: "amd64",
+	});
+	assert.deepEqual(eci.compute, { agent: "eci", session: "eci" });
+	assert.equal(eci.policy.sessionRuntimePlacement, undefined);
+	assert.notEqual(acs.resourceConfigurationHash, eci.resourceConfigurationHash);
+	assert.throws(
+		() =>
+			sdkSessionRecoveryMeasurement({
+				...input,
+				manifest: history.eci.manifest,
+				releaseBinding: { ...input.releaseBinding, transport: undefined },
+			}),
+		/SESSION_RECOVERY_RELEASE_DRIFT/u,
+	);
 });
 
 test("the production deploy and rollback use the protected executor tree and private evidence in both phases", (t) => {

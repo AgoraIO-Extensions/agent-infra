@@ -63,6 +63,7 @@ jobs:
       helm_commit: ${{ steps.plan.outputs.helm_commit }}
       deploy_identity: ${{ steps.plan.outputs.deploy_identity }}
       release_identity: ${{ steps.plan.outputs.release_identity }}
+      session_recovery: ${{ steps.plan.outputs.session_recovery }}
       history_receipt_plan: ${{ steps.plan.outputs.history_receipt_plan }}
       publication_resume: ${{ steps.plan.outputs.publication_resume }}
       publication_prepare: ${{ steps.plan.outputs.publication_prepare }}
@@ -224,6 +225,7 @@ jobs:
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
           PLANNED_DEPLOY_IDENTITY: ${{ needs.plan.outputs.deploy_identity }}
           PLANNED_RELEASE: ${{ needs.plan.outputs.release_identity }}
+          PLANNED_SESSION_RECOVERY: ${{ needs.plan.outputs.session_recovery }}
           PLANNED_PUBLICATION_RESUME: ${{ needs.plan.outputs.publication_resume }}
           PLANNED_PUBLICATION_PREPARE: ${{ needs.plan.outputs.publication_prepare }}
           PLANNED_PUBLICATION_FORWARD: ${{ needs.plan.outputs.publication_forward }}
