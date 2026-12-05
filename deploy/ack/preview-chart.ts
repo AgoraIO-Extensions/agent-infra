@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { parseAllDocuments, parseDocument } from "yaml";
+import { initializationFromResources, previewDatabaseInitializationScript } from "./database-initialization.ts";
 import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { renderPreviewValues } from "./preview-render-values.ts";
@@ -12,6 +13,9 @@ type Render = {
 	release: Parameters<typeof renderPreviewValues>[1];
 	chart: string;
 	work: string;
+	ingressClassName: string;
+	skillHubEnabled: boolean;
+	postgresInitializationSecret?: string;
 	options?: Parameters<typeof renderPreviewValues>[3];
 	provenance?: { previewSlot: object };
 	helm: (args: string[]) => string;
@@ -38,7 +42,7 @@ export function previewChartDocuments(manifest: string, namespace: string) {
 	return resources;
 }
 
-export async function renderPreviewChart({ slot, release, chart, work, options, provenance, helm, kube }: Render) {
+export async function renderPreviewChart({ slot, release, chart, work, ingressClassName, skillHubEnabled, postgresInitializationSecret, options, provenance, helm, kube }: Render) {
 	const selected = previewSlot(slot.id);
 	const root = realpathSync(slot.laneRoot);
 	const environment = join(root, "environments", selected);
@@ -72,14 +76,82 @@ export async function renderPreviewChart({ slot, release, chart, work, options, 
 	assert(typeof kubeVersion === "string" && /^v\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(kubeVersion), "PREVIEW_CHART_SERVER_VERSION_INVALID");
 	const valuesArgs = filesInOrder.flatMap(file => ["-f", file]);
 	if (options?.pending) valuesArgs.push("--set-json", 'automaticTemplatePublication={"enabled":false}', "--set-json", "publicationAdminIngress=null");
-	const args = ["-n", namespace, "--kube-version", kubeVersion, ...valuesArgs];
-	helm(["lint", chart, "--strict", ...args]);
+	const targetArgs = ["-n", namespace, "--kube-version", kubeVersion];
+	helm(["lint", chart, "--strict", ...targetArgs, ...valuesArgs]);
+	// The installer owns the approved cluster roles. Retain the namespaced configuration and RBAC.
+	valuesArgs.push("--set", "operations.clusterReads=false");
+	const args = [...targetArgs, ...valuesArgs];
 	const manifest = helm(["template", name, chart, ...args]);
 	const documents = previewChartDocuments(manifest, namespace);
 	const ingresses = documents.filter(object => object.kind === "Ingress");
 	assert(ingresses.some(object => object.metadata.name === "agent-infra-web") && ingresses.every(({ spec }) =>
-		spec.ingressClassName === "new-magic-nginx" && spec.rules?.length === 1 && spec.rules[0].host === host && spec.tls?.length === 1 &&
+		!!ingressClassName && spec.ingressClassName === ingressClassName && spec.rules?.length === 1 && spec.rules[0].host === host && spec.tls?.length === 1 &&
 		spec.tls[0].secretName === tlsSecret && spec.tls[0].hosts?.length === 1 && spec.tls[0].hosts[0] === host), hostError);
+	if (postgresInitializationSecret) {
+		const invalidInitialization = "PREVIEW_POSTGRES_INITIALIZATION_INVALID";
+		const key = "01-roles.sql";
+		const expected = values.values.chartSecrets.items[postgresInitializationSecret]?.data?.[key];
+		const postgres = documents.find(object => object.kind === "StatefulSet" && object.metadata.name === "agent-infra-postgres");
+		const volume = postgres?.spec?.template?.spec?.volumes?.filter((entry: any) => entry.name === "initialization");
+		const source = volume?.[0]?.secret;
+		const secret = documents.find(object => object.kind === "Secret" && object.metadata.name === postgresInitializationSecret);
+		assert(typeof expected === "string" && expected && volume?.length === 1 &&
+			source?.secretName === postgresInitializationSecret && source.items?.length === 1 &&
+			source.items[0].key === key && source.items[0].path === key && secret?.data?.[key] === expected &&
+			Object.keys(secret.data).length === 1, invalidInitialization);
+		try {
+			const installationId = values.values.postgres.bootstrapInstallationId;
+			const { sql, adminRole } = initializationFromResources(documents, documents, namespace, installationId, { exactConsumerValues: true });
+			const regenerated = previewDatabaseInitializationScript(sql, installationId, adminRole);
+			assert(Buffer.from(regenerated).toString("base64") === expected);
+		} catch {
+			// Initialization and its source URLs contain private database material.
+			throw new Error(invalidInitialization);
+		}
+	}
+	const worker = documents.find(object => object.kind === "Deployment" && object.metadata.name === "agent-infra-worker");
+	const workerPod = worker?.spec?.template?.spec;
+	const workerContainer = workerPod?.containers?.find((item: any) => item.name === "platform-worker");
+	const operationsFile = workerContainer?.env?.filter((entry: any) => entry.name === "AGENT_INFRA_OPERATIONS_CONFIG_FILE");
+	if (operationsFile?.length) {
+		const invalid = "PREVIEW_OPERATIONS_CONFIGURATION_INVALID";
+		const key = "configuration.json";
+		const volumeName = "operations-configuration";
+		const volumes = workerPod.volumes?.filter((entry: any) => entry.name === volumeName);
+		const mounts = workerContainer.volumeMounts?.filter((entry: any) => entry.name === volumeName);
+		const mount = mounts?.[0];
+		assert(operationsFile.length === 1 && mounts?.length === 1 && mount.readOnly === true && !mount.subPath && !mount.subPathExpr &&
+			typeof mount.mountPath === "string" && posix.isAbsolute(mount.mountPath) &&
+			operationsFile[0].value === mount.mountPath + "/" + key && volumes?.length === 1, invalid);
+		const volume = volumes[0];
+		const direct = volume.secret;
+		const projected = volume.projected?.sources;
+		const source = direct ?? projected?.[0]?.secret;
+		if (volume.projected) {
+			const authItems = projected?.[1]?.secret?.items;
+			// The later authentication projection must leave the configuration file visible.
+			assert(!direct && projected?.length === 2 && Array.isArray(authItems) && authItems.length && authItems.every(item => {
+				const path = item?.path;
+				if (typeof path !== "string" || !path || posix.isAbsolute(path)) return false;
+				const target = posix.normalize(path);
+				return target !== key && !target.startsWith(key + "/");
+			}), invalid);
+		}
+		const secretName = values.values.operations?.configurationSecret;
+		const expected = values.values.configuration.operations?.[key];
+		const secret = documents.find(object => object.kind === "Secret" && object.metadata.name === secretName);
+		assert(source && !source.items && secretName && (direct ? source.secretName : source.name) === secretName &&
+			expected && secret?.data?.[key] === expected, invalid);
+	}
+	if (skillHubEnabled) {
+		const containers = workerPod?.containers?.filter((item: any) => item.name === "platform-worker");
+		const variables = (name: string) => containers?.[0]?.env?.filter((entry: any) => entry.name === name);
+		const initImage = variables("PLATFORM_WORKER_SKILL_INIT_IMAGE");
+		const required = variables("PLATFORM_WORKER_SKILL_MATERIALIZATION_REQUIRED");
+		assert(containers?.length === 1 && containers[0].image === values.values.images.worker &&
+			initImage?.length === 1 && initImage[0].value === values.values.images.worker &&
+			required?.length === 1 && required[0].value === "true", "PREVIEW_RENDER_BINDING_INVALID");
+	}
 	const manifestPath = join(render, "manifest.yaml");
 	writeFileSync(manifestPath, manifest, { flag: "wx", mode: 0o600 });
 	return { args, valuesArgs, values, documents, manifest, manifestPath, origin: overlay.publicOrigin as string };

@@ -518,7 +518,6 @@ export async function startEvaluationWorkflowBrowserFixture() {
 			storage,
 			loadDataPolicy: async () => policy,
 			loadExperimentPolicy: async () => experimentPolicy,
-			taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
 			batchSize: 100,
 			leaseMs: 30000,
 			retryDelayMs: 1,

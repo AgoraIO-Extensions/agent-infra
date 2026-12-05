@@ -112,8 +112,9 @@ function fixture(t, id, failure = "") {
 			assert.deepEqual(target, slot);
 			state("registry admission");
 		},
-		async verifyPreviewPullImages(target) {
+		async verifyPreviewPullImages(target, _release, config) {
 			assert.deepEqual(target, slot);
+			assert.equal(config.postgresImage, "fixture-postgres");
 			state("digest verification");
 		},
 		runPreviewNetworkPolicy({ slot: target }) {
@@ -286,6 +287,12 @@ esac
 					work,
 					env,
 					namespaceUid: uid,
+					approved: {
+						messagingEnabled: false,
+						skillHubEnabled: false,
+						ingressClassName: "fixture-nginx",
+						postgresImage: "fixture-postgres",
+					},
 					kube,
 					helm,
 					log,

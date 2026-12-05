@@ -356,10 +356,10 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				validatePreviewRoleBindings(slot, kube);
 				const { verifyPreviewSlotMaterial, verifyPreviewMaterialProjection } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-material.ts")).href);
 				const { verifyPreviewPullImages } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-registry-pull.ts")).href);
-				const messagingEnabled = await verifyPreviewMaterialProjection(slot, env.AGENT_INFRA_CHART_DIR, work, helm);
-				await verifyPreviewSlotMaterial(slot, messagingEnabled);
+				const approved = await verifyPreviewMaterialProjection(slot, env.AGENT_INFRA_CHART_DIR, work, helm);
+				await verifyPreviewSlotMaterial(slot, approved.messagingEnabled);
 				appendFileSync(fd, "check release images\n");
-				await verifyPreviewPullImages(slot, target);
+				await verifyPreviewPullImages(slot, target, { postgresImage: approved.postgresImage });
 				const filters = ["--filter", "@agent-infra/platform-core...", "--filter", "@agent-infra/agent-runtime...",
 					"--filter", "@agent-infra/model-catalog...", "--filter", "@agent-infra/image-registry..."];
 				const dependency = (args: string[]) => execFileSync("pnpm", args, { env, cwd: checkout, timeout: 15 * 60_000, stdio: ["ignore", fd, fd] });
@@ -401,10 +401,10 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				const prepared = restorePreviewMaterial(slot, expectedUid);
 				appendFileSync(fd, "bootstrap\n");
 				assertMaterialsCurrent?.();
-				const uid = bootstrapPreviewInstallation(slot, work, env, kube);
+				const uid = await bootstrapPreviewInstallation(slot, work, env, kube);
 				assertEvidenceCurrent();
 				persistPreviewMaterial(slot, prepared);
-				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, kube, helm, log: fd, assertMaterialsCurrent });
+				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, assertMaterialsCurrent });
 				const after = previewStatus("status", env);
 				assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
 					after.branchSha256 === branchHash(inputs.branch) && after.revision === rollout.revision && after.sourceRun ===

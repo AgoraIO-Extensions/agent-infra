@@ -347,45 +347,91 @@ test("the publisher archives the approved mapping and rejects any declared mater
 	});
 });
 
-test("Postgres role material supplies values to the approved SQL template", async (t) => {
-	const f = fixture(t);
-	const path = "material/postgres-initialization.sql";
+const postgresInput = "environments/p2/postgres-initialization.json";
+const postgresTarget = "material/postgres-initialization.sql";
+const postgresProfile = {
+	adminRole: "bootstrap",
+	platform: { role: "slot_login", database: "slot_platform" },
+	directoryMigration: {
+		role: "slot_directory_migrate",
+		database: "slot_directory",
+	},
+	directoryRuntime: {
+		role: "slot_directory_runtime",
+		database: "slot_directory",
+	},
+};
+const postgresPasswords = (password) => ({
+	PLATFORM: password,
+	DIRECTORY_MIGRATION: "synthetic-directory-migration",
+	DIRECTORY_RUNTIME: "synthetic-directory-runtime",
+});
+
+function definePostgres(f, profile = postgresProfile) {
 	f.put(f.descriptorPath, {
 		...f.descriptor,
-		files: { ...f.descriptor.files, [path]: "role-passwords" },
+		files: { ...f.descriptor.files, [postgresTarget]: "role-passwords" },
 	});
 	f.put(".secrets/p2/secrets.json", {
 		items: {
 			oidc: { keys: { secret: "material/oidc-client-secret" } },
-			init: { keys: { "01-roles.sql": path } },
+			init: { keys: { "01-roles.sql": postgresTarget } },
 		},
 	});
-	writeFileSync(
-		join(f.root, "environments/p2/postgres-initialization.sql"),
-		"ALTER ROLE platform PASSWORD '@@PASSWORD_PLATFORM@@';\n",
-		{ mode: 0o600 },
-	);
-	await assert.rejects(
-		f.provision({ ...f.data, [path]: encode("SELECT 1") }),
-		invalid,
-	);
-	await assert.rejects(
-		f.provision({
-			...f.data,
-			[path]: encode({ PLATFORM: "quoted'password1234", EXTRA: "unexpected" }),
-		}),
-		invalid,
-	);
+	f.put(postgresInput, profile);
 	f.clear();
-	await f.provision({
+}
+
+test("Postgres role material uses the fixed SQL contract and rejects arbitrary statements", async (t) => {
+	const f = fixture(t);
+	const password = "synthetic-password-45678";
+	const materials = (roles = postgresPasswords(password)) => ({
 		...f.data,
-		[path]: encode({ PLATFORM: "synthetic-password-45678" }),
+		[postgresTarget]: encode(roles),
 	});
+	definePostgres(f, { ...postgresProfile, sql: "GRANT fixture" });
+	await assert.rejects(f.provision(materials()), invalid);
+	definePostgres(f, {
+		...postgresProfile,
+		platform: { ...postgresProfile.platform, role: "foreign-role" },
+	});
+	await assert.rejects(f.provision(materials()), invalid);
+	definePostgres(f, {
+		...postgresProfile,
+		directoryRuntime: {
+			...postgresProfile.directoryRuntime,
+			database: "wrong_database",
+		},
+	});
+	await assert.rejects(f.provision(materials()), invalid);
+	definePostgres(f);
+	await assert.rejects(
+		f.provision(
+			materials({ ...postgresPasswords(password), EXTRA: "unexpected" }),
+		),
+		invalid,
+	);
+	await assert.rejects(f.provision(materials({ PLATFORM: password })), invalid);
+	await f.provision(materials());
 	await f.project();
-	const sql = readFileSync(join(f.root, ".secrets/p2", path), "utf8");
-	assert.ok(!sql.includes("synthetic-password-45678"));
-	assert.match(sql, /ALTER ROLE platform PASSWORD 'SCRAM-SHA-256/);
-	assert.match(sql, /SET log_min_error_statement = 'panic'/);
+	const sql = readFileSync(join(f.root, ".secrets/p2", postgresTarget), "utf8");
+	for (const value of Object.values(postgresPasswords(password)))
+		assert.ok(!sql.includes(value));
+	assert.match(
+		sql,
+		/CREATE ROLE "slot_login" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD 'SCRAM-SHA-256/,
+	);
+	assert.match(sql, /CREATE DATABASE "slot_platform" OWNER "slot_login";/);
+	assert.match(sql, /REVOKE CREATE ON SCHEMA public FROM PUBLIC;/);
+	assert.match(
+		sql,
+		/GRANT CONNECT ON DATABASE "slot_directory" TO "slot_directory_runtime";/,
+	);
+	assert.match(sql, /agent_infra_preview_bootstrap.roles/);
+	assert.equal(
+		(sql.match(/SET log_min_error_statement = 'panic'/g) ?? []).length,
+		4,
+	);
 });
 
 test("a pinned installation requires the same live UID before reading raw values", async (t) => {
@@ -443,27 +489,14 @@ test("failed preview role initialization keeps password and verifier out of clie
 	timeout: 30_000,
 }, async (t) => {
 	const f = fixture(t);
-	const path = "material/postgres-initialization.sql";
 	const password = "synthetic-preview-role-password";
-	f.put(".secrets/p2/secrets.json", {
-		items: {
-			oidc: { keys: { secret: "material/oidc-client-secret" } },
-			init: { keys: { "01-roles.sql": path } },
-		},
+	definePostgres(f);
+	await f.provision({
+		...f.data,
+		[postgresTarget]: encode(postgresPasswords(password)),
 	});
-	f.put(f.descriptorPath, {
-		...f.descriptor,
-		files: { ...f.descriptor.files, [path]: "role-passwords" },
-	});
-	writeFileSync(
-		join(f.root, "environments/p2/postgres-initialization.sql"),
-		"CREATE ROLE slot_login LOGIN PASSWORD '@@PASSWORD_SLOT@@';\n\\connect postgres\nALTER ROLE missing_role PASSWORD '@@PASSWORD_SLOT@@';\n",
-		{ mode: 0o600 },
-	);
-	f.clear();
-	await f.provision({ ...f.data, [path]: encode({ SLOT: password }) });
 	await f.project();
-	const archive = join(f.root, ".secrets/p2", path);
+	const archive = join(f.root, ".secrets/p2", postgresTarget);
 	const run = (name, args, env = {}) =>
 		spawnSync(join(pgBin, name), args, {
 			env: { ...process.env, ...env },
@@ -510,13 +543,31 @@ test("failed preview role initialization keeps password and verifier out of clie
 		0,
 	);
 	try {
+		assert.equal(
+			run(
+				"psql",
+				[
+					"-X",
+					"-h",
+					f.root,
+					"-U",
+					"bootstrap",
+					"-d",
+					"postgres",
+					"-c",
+					'CREATE ROLE "slot_directory_migrate";',
+				],
+				{ PGPASSWORD: admin },
+			).status,
+			0,
+		);
 		const failed = run(
 			"psql",
 			["-X", "-h", f.root, "-U", "bootstrap", "-d", "postgres", "-f", archive],
 			{ PGPASSWORD: admin },
 		);
 		assert.equal(failed.status, 3);
-		assert.match(failed.stderr, /42704/);
+		assert.match(failed.stderr, /42710/);
 		assert.equal(
 			run(
 				"psql",
@@ -590,32 +641,24 @@ test("the PostgreSQL 16 entrypoint and rendered startup probe keep failed role i
 		manifest.spec.template.spec.containers[0].startupProbe.exec.command;
 	const admin = "synthetic-preview-container-admin";
 	const password = "synthetic-preview-container-role";
-	const path = "material/postgres-initialization.sql";
 	for (const shouldFail of [false, true]) {
 		const f = fixture(t);
-		f.put(".secrets/p2/secrets.json", {
-			items: {
-				oidc: { keys: { secret: "material/oidc-client-secret" } },
-				init: { keys: { "01-roles.sql": path } },
-			},
+		definePostgres(f);
+		await f.provision({
+			...f.data,
+			[postgresTarget]: encode(postgresPasswords(password)),
 		});
-		f.put(f.descriptorPath, {
-			...f.descriptor,
-			files: { ...f.descriptor.files, [path]: "role-passwords" },
-		});
-		writeFileSync(
-			join(f.root, "environments/p2/postgres-initialization.sql"),
-			"CREATE ROLE slot_login LOGIN PASSWORD '@@PASSWORD_SLOT@@';\n" +
-				(shouldFail
-					? "\\connect postgres\nALTER ROLE missing_role PASSWORD '@@PASSWORD_SLOT@@';\n"
-					: ""),
-			{ mode: 0o600 },
-		);
-		f.clear();
-		await f.provision({ ...f.data, [path]: encode({ SLOT: password }) });
 		await f.project();
 		const copy = join(f.root, "role-init.sql");
-		writeFileSync(copy, readFileSync(join(f.root, ".secrets/p2", path)), {
+		writeFileSync(
+			copy,
+			readFileSync(join(f.root, ".secrets/p2", postgresTarget)),
+			{
+				mode: 0o644,
+			},
+		);
+		const conflict = join(f.root, "role-conflict.sql");
+		writeFileSync(conflict, 'CREATE ROLE "slot_directory_migrate";\n', {
 			mode: 0o644,
 		});
 		const created = db(
@@ -633,6 +676,15 @@ test("the PostgreSQL 16 entrypoint and rendered startup probe keep failed role i
 		assert.equal(created.status, 0, "isolated PostgreSQL container setup");
 		const container = created.stdout.trim();
 		try {
+			if (shouldFail)
+				assert.equal(
+					db(
+						"cp",
+						conflict,
+						container + ":/docker-entrypoint-initdb.d/00-conflict.sql",
+					).status,
+					0,
+				);
 			assert.equal(
 				db("cp", copy, container + ":/docker-entrypoint-initdb.d/01-roles.sql")
 					.status,
@@ -657,7 +709,7 @@ test("the PostgreSQL 16 entrypoint and rendered startup probe keep failed role i
 			if (shouldFail) {
 				await wait(() => state() === "exited/3");
 				const failure = db("logs", container);
-				assert.match(failure.stderr, /42704/);
+				assert.match(failure.stderr, /42710/);
 				assert.equal(db("start", container).status, 0);
 			}
 			const login = () =>

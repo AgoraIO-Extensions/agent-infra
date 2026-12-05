@@ -10,7 +10,7 @@
 
 只读，逐项记下结果：
 
-- 工具：本对话能否调用 `automation_update`。不能调用时停下，请用户在 Codex Desktop 新开对话再执行 `/deliver setup`。
+- 工具：本对话能否调用 `automation_update`、`list_projects` 和 `create_thread`。不能调用时停下，请用户在 Codex Desktop 新开对话再执行 `/deliver setup`。
 - 本对话 ID：`printenv CODEX_THREAD_ID`。
 - main checkout：已有 hooks 指向的 checkout 位置；它是否干净、是否停在 `origin/main` 的 detached HEAD。
 - hooks：`$CODEX_HOME/hooks.json`（默认 `~/.codex/hooks.json`）里 `SessionStart`、`PreToolUse`、`UserPromptSubmit`、`Stop`
@@ -51,6 +51,9 @@
    运行 node <checkout>/scripts/dev-agents/patrol.mjs --refresh --wake --notify '<发送命令>'，把输出的第一行原样汇报一句。
    若 <状态目录>/patrol/retire-launchd.txt 存在且本次巡检退出码为 0，对其中每行的 label 执行
    launchctl bootout gui/$(id -u)/<label> 和 launchctl disable gui/$(id -u)/<label>，再删除该文件。
+   读 <状态目录>/patrol/takeover.json，对其中没有 dispatchedAt 和 completedAt 的每一项（键是失效的会话 ID）：
+   用 list_projects 找到 <checkout> 所在的项目，用 create_thread 在该项目新建 worktree 对话，prompt 原样使用该项的 prompt；
+   开出后运行 node <checkout>/scripts/dev-agents/patrol.mjs --takeover-done <该项的键> <返回的 threadId 或 clientThreadId>。
    然后结束本轮；输出里的发现已按负责关系通知到各会话，不在本对话处理。
    ```
 

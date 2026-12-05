@@ -120,6 +120,7 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 		"tls.key": "material/fixture",
 		"corp-secret": "material/fixture",
 	};
+	let initializationKeys;
 	const writeSecrets = () =>
 		write(".secrets/p2/secrets.json", {
 			items: {
@@ -129,6 +130,9 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 					),
 				},
 				[directoryRuntime]: { keys: directoryKeys },
+				...(initializationKeys
+					? { "postgres-init": { keys: initializationKeys } }
+					: {}),
 			},
 		});
 	writeSecrets();
@@ -142,7 +146,7 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 		wecom: { enabled: true },
 		directory: { sourceModule: "" },
 		files: { enabled: false },
-		ingress: { enabled: true, className: "new-magic-nginx" },
+		ingress: { enabled: true, className: "approved-p2-nginx" },
 		platformWeb: { loginMode: "oidc" },
 		platformApi: {
 			oidcClientSecretRef: field("oidc"),
@@ -194,7 +198,48 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 			}),
 		);
 	write(file, values);
-	await assert.doesNotReject(render);
+	assert.equal((await render()).ingressClassName, "approved-p2-nginx");
+	delete values.ingress.className;
+	write(file, values);
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	values.ingress.className = "approved-p2-nginx";
+	write(file, values);
+	write("environments/p2/deploy-materials.json", {
+		files: { "material/postgres-initialization.sql": "role-passwords" },
+	});
+	write("environments/p2/postgres-initialization.json", {
+		adminRole: "different_role",
+	});
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	write("environments/p2/postgres-initialization.json", {
+		adminRole: "agent_infra",
+	});
+	assert.equal((await render()).ingressClassName, "approved-p2-nginx");
+	const databaseTarget = "material/postgres-initialization.sql";
+	write(".secrets/p2/" + databaseTarget, "fixture-generated-script");
+	values.postgres.enabled = true;
+	values.postgres.initializationSecret = "postgres-init";
+	write(file, values);
+	initializationKeys = { "01-roles.sql": "material/fixture" };
+	writeSecrets();
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	initializationKeys["01-roles.sql"] = databaseTarget;
+	initializationKeys["02-extra.sh"] = "material/fixture";
+	writeSecrets();
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	delete initializationKeys["02-extra.sh"];
+	writeSecrets();
+	write("environments/p2/deploy-materials.json", {
+		files: { [databaseTarget]: "text" },
+	});
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	write("environments/p2/deploy-materials.json", {
+		files: { [databaseTarget]: "role-passwords" },
+	});
+	assert.equal((await render()).postgresInitializationSecret, "postgres-init");
+	values.postgres.enabled = false;
+	values.postgres.initializationSecret = name;
+	write(file, values);
 	values.platformApi.connectionSystemAccess.oauthCallbackUrl =
 		"https://p1.example.test/api/connection-installations/callback";
 	write(file, values);
@@ -205,6 +250,50 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 	values.connectionManualInstallation = { enabled: false };
 	write(file, values);
 	await assert.doesNotReject(render);
+	for (const key of ["access", "secret"]) keys.splice(keys.indexOf(key), 1);
+	writeSecrets();
+	await assert.doesNotReject(render);
+	values.skillHub.enabled = true;
+	write(file, values);
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	keys.push("access", "secret");
+	writeSecrets();
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	for (const suffix of ["", "-public"])
+		write(
+			`.secrets/p2/material/skill-signer${suffix}.pem`,
+			"fixture-key-material",
+		);
+	await assert.doesNotReject(render);
+	for (const suffix of ["", "-public"])
+		rmSync(join(work, `.secrets/p2/material/skill-signer${suffix}.pem`));
+	values.skillHub.enabled = false;
+	values.skillHub.objectStorage.enabled = true;
+	values.files.enabled = true;
+	values.files.configurationFile = "/app/deployment/file-deployment.json";
+	write(file, values);
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	write(".secrets/p2/config/api/file-deployment.json", {
+		signing: {
+			privateKeyFile: "/app/deployment/file-signing-private.pem",
+			publicKeys: [],
+		},
+		runtime: { publicKeys: [] },
+		storage: {},
+		services: [],
+	});
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	write(
+		".secrets/p2/config/api/file-signing-private.pem",
+		"fixture-file-signer",
+	);
+	await assert.doesNotReject(render);
+	keys.splice(keys.indexOf("secret"), 1);
+	writeSecrets();
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	values.skillHub.objectStorage.enabled = false;
+	values.files.enabled = false;
+	write(file, values);
 	for (const [role, path] of [
 		["worker", "browser-conformance-candidate.json"],
 		["api", "browser-conformance-candidate.json"],

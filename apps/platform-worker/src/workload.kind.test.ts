@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -43,6 +45,12 @@ import {
 	createKubernetesRuntimeAdapterV1,
 	workloadResourceNameV1,
 } from "./kubernetes-runtime-adapter.js";
+import {
+	createWorkloadReadinessAuthorizationV1,
+	createWorkloadRuntimeProbeV1,
+} from "./workload-deployment.js";
+import { workloadProbeIncompleteReasonV1 } from "./workload-probe-failure.js";
+import type { WorkloadProbeObservationV1 } from "./workload-runtime.js";
 import { createPlatformWorkloadWorkerV1 } from "./workload-worker.js";
 
 const execFile = promisify(execFileCallback);
@@ -69,6 +77,103 @@ async function kubectl(...args: string[]) {
 		)
 	).stdout.trim();
 }
+async function fetchThroughProbeProcess(
+	executable: string,
+	args: readonly string[],
+	input: Parameters<typeof fetch>[0],
+	init?: RequestInit,
+): Promise<Response> {
+	const request = new Request(input, init);
+	const body = request.body ? await request.text() : undefined;
+	const command = execFile(
+		executable,
+		[
+			...args,
+			"--input-type=module",
+			"-e",
+			`import { readFileSync } from "node:fs";
+			const { url, ...init } = JSON.parse(readFileSync(0, "utf8"));
+			const response = await fetch(url, { ...init, signal: AbortSignal.timeout(10_000) })
+				.catch((error) => {
+					const code = error.cause?.code ?? error.code;
+					console.log(JSON.stringify({
+						failure: { name: error.name, code: typeof code === "string" ? code : undefined },
+					}));
+				});
+			if (response) {
+				console.log(JSON.stringify({
+					status: response.status,
+					headers: Object.fromEntries(response.headers),
+					body: Buffer.from(await response.arrayBuffer()).toString("base64"),
+				}));
+			}`,
+		],
+		{ signal: request.signal },
+	);
+	command.child.stdin?.end(
+		JSON.stringify({
+			url: request.url,
+			method: request.method,
+			headers: Object.fromEntries(request.headers),
+			redirect: request.redirect,
+			body,
+		}),
+	);
+	const { stdout } = await command;
+	const response = JSON.parse(stdout) as
+		| (ResponseInit & { body: string })
+		| { failure: { name: string; code?: string } };
+	if ("failure" in response)
+		throw Object.assign(
+			new Error("Worker probe transport failed"),
+			response.failure,
+		);
+	return new Response(
+		response.body ? Buffer.from(response.body, "base64") : null,
+		response,
+	);
+}
+// Send the Worker's HTTP requests from the allowed network peer in kind.
+const fetchFromWorkerPod: typeof fetch = (input, init) =>
+	fetchThroughProbeProcess(
+		"kubectl",
+		[
+			...kubeArguments(),
+			"--namespace",
+			namespace,
+			"exec",
+			"-i",
+			"worker-probe",
+			"--",
+			"node",
+		],
+		input,
+		init,
+	);
+
+it("preserves HTTP answers and classifies connection refusal across the probe process", async () => {
+	const server = createServer((_request, response) => {
+		response.writeHead(403).end("denied");
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	const address = server.address();
+	assert(address && typeof address === "object");
+	const url = `http://127.0.0.1:${address.port}/`;
+	try {
+		const response = await fetchThroughProbeProcess(process.execPath, [], url);
+		expect(response.status).toBe(403);
+		expect(await response.text()).toBe("denied");
+	} finally {
+		await server[Symbol.asyncDispose]();
+	}
+	const error: unknown = await fetchThroughProbeProcess(
+		process.execPath,
+		[],
+		url,
+	).catch((failure: unknown) => failure);
+	expect(workloadProbeIncompleteReasonV1(error)).toBe("connection");
+});
 async function waitForReadyPods() {
 	try {
 		await kubectl(
@@ -318,7 +423,7 @@ describe.skipIf(process.env.WORKLOAD_KIND_TEST !== "1")(
 			});
 		}, 240_000);
 
-		it("consumes the durable trusted selector through real PG, production Worker and the default Host", async () => {
+		it("verifies signed readiness for the standard template Host with an ephemeral workspace", async () => {
 			const sourceCommit = process.env.WORKLOAD_SOURCE_COMMIT;
 			const imageDigest = process.env.WORKLOAD_KIND_HOST_IMAGE;
 			const evidenceDirectory = process.env.WORKLOAD_KIND_EVIDENCE_DIR;
@@ -332,9 +437,10 @@ describe.skipIf(process.env.WORKLOAD_KIND_TEST !== "1")(
 					database.databaseUrl,
 					imageDigest,
 				);
-				const publicKey = generateKeyPairSync("ed25519")
-					.publicKey.export({ type: "spki", format: "pem" })
-					.toString();
+				const keys = generateKeyPairSync("ed25519");
+				const workerId = "selector-host-worker";
+				const grantKeyId = "selector-host";
+				const grantIssuer = "selector-host-issuer";
 				const tokenName = "selector-host-service-token";
 				apply({
 					apiVersion: "v1",
@@ -351,16 +457,12 @@ describe.skipIf(process.env.WORKLOAD_KIND_TEST !== "1")(
 				expect(tokenBytes.every((byte) => byte >= 0x20 && byte <= 0x7e)).toBe(
 					true,
 				);
-				let probeCalls = 0;
-				const rejectProbe = async () => {
-					probeCalls++;
-					throw new Error("Runtime probes are outside this configuration case");
-				};
-				worker = createPlatformWorkloadWorkerV1({
+				const probeObservations: WorkloadProbeObservationV1[] = [];
+				const activeWorker = createPlatformWorkloadWorkerV1({
 					...seed.workerOptions,
 					databaseUrl: database.databaseUrl,
 					client,
-					workerId: "selector-host-worker",
+					workerId,
 					pollIntervalMs: 1,
 					policy: {
 						...workloadTestPolicy,
@@ -371,29 +473,52 @@ describe.skipIf(process.env.WORKLOAD_KIND_TEST !== "1")(
 							limits: { cpu: "1000m", memory: "512Mi" },
 						},
 						runtimeAuth: {
-							workerId: "selector-host-worker",
-							grantKeyId: "selector-host",
-							grantIssuer: "selector-host-issuer",
-							grantPublicKey: publicKey,
+							workerId,
+							grantKeyId,
+							grantIssuer,
+							grantPublicKey: keys.publicKey
+								.export({ type: "spki", format: "pem" })
+								.toString(),
 							serviceTokenSecret: { name: tokenName, key: "token" },
 						},
 					},
-					fetch: rejectProbe,
-					probeRuntime: rejectProbe,
+					fetch: fetchFromWorkerPod,
+					probeRuntime: createWorkloadRuntimeProbeV1({
+						namespace,
+						workerId,
+						authorization: createWorkloadReadinessAuthorizationV1({
+							workerId,
+							keyId: grantKeyId,
+							issuer: grantIssuer,
+							privateKey: keys.privateKey,
+							serviceToken: tokenBytes.toString("utf8"),
+						}),
+						fetch: fetchFromWorkerPod,
+						log: console.info,
+					}),
+					onProbe(observation) {
+						probeObservations.push(observation);
+					},
 				});
+				worker = activeWorker;
+				const readReconciliation = async () =>
+					(
+						await sql<
+							{
+								state: WorkloadReconciliationStateV1;
+								registeredPodUid: string | null;
+							}[]
+						>`select state, registered_pod_uid as "registeredPodUid" from platform.workload_reconciliations where agent_id = ${seed.agentId}`
+					)[0];
 				let state: WorkloadReconciliationStateV1 | undefined;
 				for (let attempt = 0; attempt < 12; attempt++) {
-					await worker.tick();
-					state = (
-						await sql`select state from platform.workload_reconciliations where agent_id = ${seed.agentId}`
-					)[0]?.state as WorkloadReconciliationStateV1 | undefined;
+					await activeWorker.tick();
+					state = (await readReconciliation())?.state;
 					if (state?.phase === "observing") break;
 					expect(["preflight", "closing", "applying"]).toContain(state?.phase);
 					await setTimeout(25);
 				}
 				assert(state?.phase === "observing" && state.identity);
-				await worker.stop();
-				expect(probeCalls).toBe(0);
 				expect(state.verified).toBeNull();
 				expect(state.candidate.configuration).toEqual(seed.configuration);
 				const projection = validateRuntimeModelProjectionV1(
@@ -452,6 +577,35 @@ describe.skipIf(process.env.WORKLOAD_KIND_TEST !== "1")(
 				);
 				const pod = await client.read<V1Pod>("Pod", `${name}-0`);
 				assert(pod?.metadata?.uid);
+				const ready = await eventually(
+					async () => {
+						await activeWorker.tick();
+						return readReconciliation();
+					},
+					(row) =>
+						!!row && ["ready", "failed", "rejected"].includes(row.state.phase),
+				);
+				assert(ready);
+				expect(ready.state.phase).toBe("ready");
+				expect(ready.state.verified).toEqual(ready.state.candidate);
+				expect(ready.state.verifiedRevision).toBe(deployment.workloadRevision);
+				expect(ready.state.fence).toBe(deployment.fence);
+				expect(ready.state.identity?.uid).toBe(workload.metadata?.uid);
+				expect(ready.registeredPodUid).toBe(pod.metadata.uid);
+				const passedProbes = probeObservations.filter(
+					({ agentId, workloadRevision, outcome }) =>
+						agentId === seed.agentId &&
+						workloadRevision === deployment.workloadRevision &&
+						outcome === "passed",
+				);
+				const healthProbePasses = passedProbes.filter(
+					({ stage }) => stage === "health",
+				).length;
+				const signedReadinessPasses = passedProbes.filter(
+					({ stage }) => stage === "readiness",
+				).length;
+				expect(healthProbePasses).toBeGreaterThan(0);
+				expect(signedReadinessPasses).toBeGreaterThan(0);
 				expect(deployment.persistentVolume).toBeNull();
 				expect(
 					await client.read("PersistentVolumeClaim", `${name}-data`),
@@ -521,8 +675,11 @@ describe.skipIf(process.env.WORKLOAD_KIND_TEST !== "1")(
 							agentId: seed.agentId,
 							approvedRevision: application.approval_revision,
 							outboxId: outbox.id,
-							workerPhase: state.phase,
-							verified: false,
+							workerPhase: ready.state.phase,
+							verified: ready.state.verified !== null,
+							verifiedRevision: ready.state.verifiedRevision,
+							fence: ready.state.fence,
+							registeredPodUid: ready.registeredPodUid,
 							tuple: projection.standardTemplateBinding,
 							fingerprint: projection.fingerprint,
 							statefulSetUid: workload.metadata?.uid,
@@ -537,7 +694,8 @@ describe.skipIf(process.env.WORKLOAD_KIND_TEST !== "1")(
 							nativeDiscoveryExecuted: false,
 							businessAcceptance: false,
 							deploymentModuleExecuted: false,
-							runtimeProbeCalls: probeCalls,
+							healthProbePasses,
+							signedReadinessPasses,
 						},
 						null,
 						2,

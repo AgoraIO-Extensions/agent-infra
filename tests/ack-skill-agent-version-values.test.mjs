@@ -66,6 +66,12 @@ test("ACK Skill delivery requires a version and separates Worker from Runtime UI
 		).value,
 		"true",
 	);
+	assert.equal(
+		spec.containers[0].env.find(
+			(item) => item.name === "PLATFORM_WORKER_SKILL_INIT_IMAGE",
+		).value,
+		spec.containers[0].image,
+	);
 	assert(!spec.volumes.some((x) => x.persistentVolumeClaim));
 	assert.deepEqual(
 		spec.volumes.find((x) => x.name === "skill-assembly").emptyDir,

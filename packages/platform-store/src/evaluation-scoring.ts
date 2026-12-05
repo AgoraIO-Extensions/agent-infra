@@ -82,7 +82,15 @@ export class PostgresEvaluationScoringV1
 	readonly #derivedStore;
 	readonly #derived;
 	constructor(
-		private readonly options: EvaluationExperimentStoreOptionsV1 & {
+		private readonly options: Pick<
+			EvaluationExperimentStoreOptionsV1,
+			| "databaseUrl"
+			| "directory"
+			| "relayDirectory"
+			| "loadDataPolicy"
+			| "loadExperimentPolicy"
+			| "storage"
+		> & {
 			model?: (
 				lease: EvaluationScoreLeaseV1,
 				intent: EvaluationScoreIntentV1,

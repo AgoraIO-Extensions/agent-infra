@@ -89,9 +89,12 @@ export async function verifyPreviewSlotMaterial(slot: PreviewInstallationSlot, m
 			api.corporationId !== "ww0000000000000000" && api.directorySource === "enterprise-tools" &&
 			worker.corporationId === api.corporationId && worker.directorySource === api.directorySource);
 		httpsUrl(api.issuer);
-		for (const name of ["encryption-public.json", "runtime-grant-public.pem",
-			"file-signing.pem", "file-signing-public.pem", "skill-signer.pem", "skill-signer-public.pem"])
+		for (const name of ["encryption-public.json", "runtime-grant-public.pem"])
 			assert(supplied(await read("material/" + name)));
+		if (selected === "p1") {
+			for (const name of ["file-signing.pem", "file-signing-public.pem", "skill-signer.pem", "skill-signer-public.pem"])
+				assert(supplied(await read("material/" + name)));
+		}
 		for (const role of ["api", "worker"]) {
 			const directory = "config/" + role;
 			const credentials = directory + "/wecom-userid-app.json";
@@ -119,17 +122,25 @@ metadata: {name: preview-material}
 data:
   values: {{ dict "origin" $v.publicOrigin "ingress" $v.ingress "loginMode" $v.platformWeb.loginMode
     "chartSecrets" $v.chartSecrets.enabled "configuration" $v.configuration.enabled "secrets" $v.secrets "privateBrowserFiles" $privateBrowserFiles
-    "postgres" (pick $v.postgres "adminSecret" "initializationSecret")
-    "storage" (pick $v.skillHub.objectStorage "secretName" "accessKeyKey" "secretKeyKey") "files" $v.files
+    "postgres" (pick $v.postgres "enabled" "adminSecret" "initializationSecret" "adminUser") "postgresImage" $v.images.postgres
+    "skillHub" $v.skillHub.enabled "storage" (pick $v.skillHub.objectStorage "enabled" "secretName" "accessKeyKey" "secretKeyKey") "files" $v.files
     "oidc" $v.platformApi.oidcClientSecretRef "callback" $v.platformApi.connectionSystemAccess.oauthCallbackUrl
     "callbackAuth" $v.platformApi.connectionCallbackAuthSecretRef "systemAccess" $v.platformApi.connectionSystemAccess.enabled
     "manual" (pick $v.connectionManualInstallation "enabled" "hostCaSecretRef" "readbackTlsSecretRef" "hostTlsSecretRef" "workerCaSecretRef" "keyringSecretRef")
     "wecom" $v.wecom.enabled "directorySourceModule" $v.directory.sourceModule | toJson | b64enc | quote }}
 `;
 
+export type PreviewMaterialProjection = {
+	messagingEnabled: boolean;
+	ingressClassName: string;
+	postgresImage?: string;
+	postgresInitializationSecret?: string;
+	skillHubEnabled: boolean;
+};
+
 export async function verifyPreviewMaterialProjection(
 	slot: PreviewInstallationSlot, chart: string, work: string, helm: (args: string[]) => string,
-) {
+): Promise<PreviewMaterialProjection> {
 	const selected = previewSlot(slot.id);
 	const root = realpathSync(slot.laneRoot);
 	const { namespace, release, productionHosts } = loadPreviewLane(slot);
@@ -148,14 +159,19 @@ export async function verifyPreviewMaterialProjection(
 		for (const file of ["Chart.yaml", "values.yaml"]) copyFileSync(join(chart, file), join(directory, file));
 		mkdirSync(join(directory, "templates"));
 		writeFileSync(join(directory, "templates", "values.yaml"), materialProjection, { flag: "wx", mode: 0o600 });
-		const projected = helm(["template", release, directory, "-n", namespace,
+		const explicitIngress = join(directory, "explicit-ingress.json");
+		writeFileSync(explicitIngress, '{"ingress":{"className":null}}', { flag: "wx", mode: 0o600 });
+		const projected = helm(["template", release, directory, "-n", namespace, "-f", explicitIngress,
 			"-f", join(root, `values-${selected}.yaml`), "-f", join(root, `values-generic-chart-${selected}.yaml`),
 			"-f", join(environment, "certificate.json"), "--show-only", "templates/values.yaml"]);
 		const encoded = projected.match(/^  values: "([A-Za-z0-9+/=]+)"$/mu)?.[1];
 		assert(encoded);
 		const values = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+		const ingressClassName = values.ingress?.className;
+		assert(typeof ingressClassName === "string" && ingressClassName.length <= 253 &&
+			ingressClassName.split(".").every(part => label.test(part)));
 		assert(values.origin === origin && values.ingress?.enabled === true && values.ingress?.host === host &&
-			values.ingress?.className === "new-magic-nginx" && values.ingress.tlsSecret === certificate.ingress.tlsSecret &&
+			values.ingress.tlsSecret === certificate.ingress.tlsSecret &&
 			values.chartSecrets === true && values.configuration === true && (selected === "p1" || !values.privateBrowserFiles) && typeof values.wecom === "boolean" && values.loginMode === "oidc");
 		assert(typeof values.systemAccess === "boolean" && typeof values.manual?.enabled === "boolean" &&
 			(!values.manual.enabled || values.systemAccess) &&
@@ -172,6 +188,22 @@ export async function verifyPreviewMaterialProjection(
 		if (values.systemAccess || values.callbackAuth?.name || values.callbackAuth?.key)
 			assert(/^[!-~]{16,4096}$/u.test(await getSecret(values.callbackAuth)));
 		const { manual, secrets: names, postgres, storage } = values;
+		const descriptorPath = "deploy-materials.json";
+		const descriptor = existsSync(join(environment, descriptorPath))
+			? JSON.parse((await readPreviewInput(environment, descriptorPath)).toString("utf8")) : undefined;
+		const initializationTarget = "material/postgres-initialization.sql";
+		const generatedRoles = descriptor?.files?.[initializationTarget] === "role-passwords";
+		const checkInitialization = postgres.enabled && (selected !== "p1" || generatedRoles);
+		const initializationSecret = postgres.initializationSecret;
+		if (checkInitialization) {
+			const keys = manifest.items?.[initializationSecret]?.keys;
+			assert(generatedRoles && supplied(initializationSecret) && keys &&
+				Object.keys(keys).length === 1 && keys["01-roles.sql"] === initializationTarget);
+		}
+		if (generatedRoles) {
+			const database = JSON.parse((await readPreviewInput(environment, "postgres-initialization.json")).toString("utf8"));
+			assert(supplied(database.adminRole) && database.adminRole === postgres.adminUser);
+		}
 		if (manual.enabled) {
 			for (const ref of [manual.hostCaSecretRef, manual.workerCaSecretRef]) await getSecret(ref);
 			for (const ref of [manual.readbackTlsSecretRef, manual.hostTlsSecretRef]) {
@@ -186,9 +218,16 @@ export async function verifyPreviewMaterialProjection(
 			[names.apiProxyToken, "token"], [names.encryptionPublicKey, "public.pem"], [names.workerRuntimeAuth, "runtime-grant.pem", "service-token"],
 			[names.workerKeyring, "keyring.pem"], [names.workerDirectoryRead, "read-token"], [names.workerCa, "ca.crt"], [names.directoryCa, "tls.crt"],
 			[names.directoryRuntime, "read-token", "tls.crt", "tls.key", values.directorySourceModule ? "agora_service_key" : "corp-secret"],
-			[storage.secretName, storage.accessKeyKey, storage.secretKeyKey],
 		]) {
 			for (const key of keyNames) await getSecret({ name, key });
+		}
+		if (selected === "p1" || values.skillHub || storage.enabled) {
+			for (const key of [storage.accessKeyKey, storage.secretKeyKey])
+				await getSecret({ name: storage.secretName, key });
+		}
+		if (selected !== "p1" && values.skillHub) {
+			for (const name of ["skill-signer.pem", "skill-signer-public.pem"])
+				assert(supplied((await readPreviewInput(secrets, "material/" + name)).toString("utf8")));
 		}
 		const projectedFile = async (file: string) => {
 			assert(typeof file === "string" && isAbsolute(file) && !file.includes("\0"));
@@ -212,7 +251,11 @@ export async function verifyPreviewMaterialProjection(
 				for (const entry of services) await projectedFile(entry.tokenFile);
 			}
 		}
-		return values.wecom as boolean;
+		assert(typeof values.skillHub === "boolean" && typeof postgres.enabled === "boolean" &&
+			(!postgres.enabled || supplied(values.postgresImage)));
+		return { messagingEnabled: values.wecom, ingressClassName, skillHubEnabled: values.skillHub,
+			...(postgres.enabled ? { postgresImage: values.postgresImage } : {}),
+			...(checkInitialization ? { postgresInitializationSecret: initializationSecret } : {}) };
 	} catch { throw new Error(invalid); }
 	finally { rmSync(directory, { recursive: true, force: true }); }
 }

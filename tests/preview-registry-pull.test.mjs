@@ -127,3 +127,51 @@ test("a readable response without the approved physical digest does not pass", a
 		/PREVIEW_RELEASE_IMAGES_UNAVAILABLE/,
 	);
 });
+
+test("approved PostgreSQL stays in its shared repository without granting other images an exception", async () => {
+	const postgres = prefix.replace("/preview/p2", "") + "/postgres@" + digest;
+	const authority = { realm, service };
+	const calls = [];
+	const verify = (references, approvedPostgres = postgres) =>
+		checkPreviewRegistryDigests({
+			prefix,
+			references,
+			approvedPostgres,
+			authority,
+			auth: "fixture-basic",
+			fetch: async (url) => {
+				const path = new URL(url).pathname;
+				calls.push(path);
+				if (path === "/v2/")
+					return new Response(null, {
+						status: 401,
+						headers: {
+							"www-authenticate": `Bearer realm="${realm}",service="${service}"`,
+						},
+					});
+				if (path === "/service/token")
+					return Response.json({ token: "fixture" });
+				return new Response(null, {
+					headers: { "docker-content-digest": digest },
+				});
+			},
+		});
+	assert.equal(await verify([reference, postgres]), 1);
+	assert.equal(calls.length, 3);
+	assert.ok(calls.every((path) => !path.includes("/postgres/")));
+	calls.length = 0;
+	for (const [foreign, approved] of [
+		[postgres.replace("a".repeat(64), "b".repeat(64)), postgres],
+		[postgres.replace("/postgres@", "/platform-worker@"), postgres],
+		[postgres.replace("/postgres@", "/preview/p3/postgres@"), postgres],
+		[
+			postgres.replace("/postgres@", "/preview/p3/postgres@"),
+			postgres.replace("/postgres@", "/preview/p3/postgres@"),
+		],
+	])
+		await assert.rejects(
+			verify([reference, foreign], approved),
+			/PREVIEW_RELEASE_IMAGES_INVALID/,
+		);
+	assert.deepEqual(calls, []);
+});

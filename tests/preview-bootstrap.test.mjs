@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	chmodSync,
@@ -17,6 +18,42 @@ import {
 	prepareReplacementNamespace,
 } from "../deploy/ack/preview-bootstrap.ts";
 import { previewReplacementRecord } from "../deploy/ack/preview-replacement.ts";
+
+test("the protected preview CLI reaches its command guard from a cold source archive", (t) => {
+	const root = fileURLToPath(new URL("../", import.meta.url));
+	const work = mkdtempSync(join(tmpdir(), "preview-writer-cold-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	const archive = join(work, "source.tar");
+	execFileSync(
+		"git",
+		[
+			"archive",
+			"--output",
+			archive,
+			"HEAD",
+			"deploy",
+			"packages",
+			"package.json",
+		],
+		{ cwd: root },
+	);
+	execFileSync("tar", ["-xf", archive, "-C", work]);
+	for (const args of [[], ["plan-destroy"]]) {
+		const result = spawnSync(
+			process.execPath,
+			["deploy/ack/preview-deploy.ts", ...args],
+			{
+				cwd: work,
+				env: {},
+				encoding: "utf8",
+				timeout: 30_000,
+			},
+		);
+		assert.ifError(result.error);
+		assert.equal(result.status, 1, result.stderr);
+		assert.equal(result.stderr, "PREVIEW_EXECUTOR_UNTRUSTED\n");
+	}
+});
 
 function fixture(t, id) {
 	const work = mkdtempSync(join(tmpdir(), "preview-bootstrap-"));
@@ -45,8 +82,19 @@ function fixture(t, id) {
 	const roleBinding = (kind, name) => ({
 		apiVersion: roleVersion,
 		kind: "RoleBinding",
-		metadata: { namespace, name: "access" },
+		metadata: { namespace, name: kind === "ClusterRole" ? name : "access" },
 		roleRef: { apiGroup: "rbac.authorization.k8s.io", kind, name },
+		...(kind === "ClusterRole"
+			? {
+					subjects: [
+						{
+							apiGroup: "rbac.authorization.k8s.io",
+							kind: "User",
+							name: "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview",
+						},
+					],
+				}
+			: {}),
 	});
 	config(`environments/${id}/lane.json`, {
 		environment: id,
@@ -109,8 +157,6 @@ function fixture(t, id) {
 	const keys = [
 		["MutatingAdmissionPolicy", namespace + "-session-eci"],
 		["MutatingAdmissionPolicyBinding", namespace + "-session-eci"],
-		["ClusterRole", namespace + "-operations"],
-		["ClusterRoleBinding", namespace + "-operations"],
 	];
 	const clusterRoles = new Map(
 		keys.map(([kind, name]) => [
@@ -266,9 +312,9 @@ esac
 }
 
 for (const slot of ["p2", "p5"]) {
-	test(`${slot} bootstrap creates, binds, and marks ready only the selected installation`, (t) => {
+	test(`${slot} bootstrap creates, binds, and marks ready only the selected installation`, async (t) => {
 		const f = fixture(t, slot);
-		assert.equal(f.main(), f.uid);
+		assert.equal(await f.main(), f.uid);
 		assert.deepEqual(f.calls, [
 			"create namespace",
 			"deploy access",
@@ -280,12 +326,12 @@ for (const slot of ["p2", "p5"]) {
 	});
 }
 
-test("a production RoleBinding cannot be applied by a prepared p2 bootstrap", (t) => {
+test("a production RoleBinding cannot be applied by a prepared p2 bootstrap", async (t) => {
 	const f = fixture(t, "p2");
 	const access = JSON.parse(readFileSync(f.accessFile));
 	access.metadata.namespace = "agent-infra";
 	writeFileSync(f.accessFile, JSON.stringify(access));
-	assert.throws(f.main, /PREVIEW_BOOTSTRAP_ACCESS_INVALID/);
+	await assert.rejects(f.main, /PREVIEW_BOOTSTRAP_ACCESS_INVALID/);
 	assert.deepEqual(f.calls, []);
 });
 

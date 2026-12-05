@@ -4,6 +4,7 @@ import { once } from "node:events";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
@@ -15,8 +16,14 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseAllDocuments } from "yaml";
+import {
+	databaseInitialization,
+	previewDatabaseInitializationScript,
+} from "../deploy/ack/database-initialization.ts";
 import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
+import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
+import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 
 const chart = fileURLToPath(new URL("../deploy/ack/chart/", import.meta.url));
 const sha = "b".repeat(40);
@@ -256,45 +263,106 @@ test("render keeps an unscoped p1 installation on the original shared pull prefi
 	);
 });
 
+test("ordinary Web rendering does not require a private Skill delivery image literal", async (t) => {
+	const f = fixture(t, "p2");
+	const worker = join(f.root, ".secrets/p2/config/worker/configuration.mjs");
+	writeFileSync(
+		worker,
+		readFileSync(worker, "utf8").replace(/^const worker = .*;\n/mu, ""),
+	);
+	const result = await renderPreviewValues(f.slot, f.release, chart);
+	assert.equal(
+		result.values.images.worker,
+		f.target + "/platform-worker@" + digest,
+	);
+});
+
 test("the p2 Helm render uses its protected overlays and blocks production and cross-slot objects", async (t) => {
 	const f = fixture(t, "p2");
 	const host = "preview-p2.example.test";
 	const tlsSecret = "preview-p2-tls";
+	const ingressClassName = "p2-approved-nginx";
 	const ingress = {
 		apiVersion: "networking.k8s.io/v1",
 		kind: "Ingress",
 		metadata: { name: "agent-infra-web", namespace: f.namespace },
 		spec: {
-			ingressClassName: "new-magic-nginx",
+			ingressClassName,
 			rules: [{ host }],
 			tls: [{ secretName: tlsSecret, hosts: [host] }],
 		},
 	};
-	f.setLane({ ...f.lane, productionHosts: ["prod.example.test"] });
+	f.setLane({
+		...f.lane,
+		productionHosts: ["prod.example.test"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "registry-reader",
+				key: "credentials.json",
+			},
+		},
+	});
 	const values = f.config(
 		"values-p2.yaml",
 		"publicOrigin: https://" + host + "\n",
 	);
 	const generic = f.config(
 		"values-generic-chart-p2.yaml",
-		"ingress: {enabled: true}\n",
+		"ingress: {enabled: true, className: " + ingressClassName + "}\n",
 	);
 	const overlay = f.config("environments/p2/certificate.json", {
 		publicOrigin: "https://" + host,
 		ingress: { host, tlsSecret },
-		certificates: [{ dnsNames: [host], secretName: tlsSecret }],
+		certificates: [
+			{
+				name: tlsSecret,
+				dnsNames: [host],
+				secretName: tlsSecret,
+				clusterIssuer: "fixture-issuer",
+			},
+		],
 	});
 	const helmCalls = [];
+	let mutateRendered = () => {};
+	let postgresInitializationSecret;
 	const render = () =>
 		renderPreviewChart({
 			slot: f.slot,
 			release: f.release,
 			chart,
 			work: f.root,
+			ingressClassName,
+			skillHubEnabled: false,
+			postgresInitializationSecret,
 			options: { expectedUid: uid, pending: true },
 			helm: (args) => {
 				helmCalls.push(args);
-				return args[0] === "template" ? JSON.stringify(ingress) : "";
+				if (args[0] !== "template") return "";
+				if (!postgresInitializationSecret) return JSON.stringify(ingress);
+				const actual = execFileSync(
+					"helm",
+					[
+						...args,
+						...["postgres", "chart-secrets", "migrations", "directory"].flatMap(
+							(name) => ["--show-only", "templates/" + name + ".yaml"],
+						),
+					],
+					{ encoding: "utf8" },
+				);
+				const objects = parseAllDocuments(actual).map((document) =>
+					document.toJSON(),
+				);
+				mutateRendered(objects);
+				return [ingress, ...objects]
+					.map((object) => JSON.stringify(object))
+					.join("\n---\n");
 			},
 			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
 		});
@@ -316,11 +384,445 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 			args.includes('automaticTemplatePublication={"enabled":false}'),
 		),
 	);
+	ingress.spec.ingressClassName = "wrong-nginx";
+	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
+	ingress.spec.ingressClassName = ingressClassName;
 	ingress.metadata.namespace = "agent-infra-preview-p3";
 	await assert.rejects(render(), /PREVIEW_CHART_MANIFEST_INVALID/);
 	ingress.metadata.namespace = f.namespace;
 	ingress.spec.rules[0].host = "prod.example.test";
 	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
+	ingress.spec.rules[0].host = host;
+
+	postgresInitializationSecret = "approved-postgres-init";
+	const sqlPath = "material/postgres-initialization.sql";
+	const initFile = "01-roles.sql";
+	const adminRole = "agent_infra";
+	const pg = "agent-infra-postgres";
+	const runtimeRole = "directory_runtime";
+	const platformUrl =
+		"postgresql://platform:fixture-platform-password@" + pg + "/platform";
+	const directoryMigrationUrl =
+		"postgresql://directory_migration:fixture-migration%40password%25@" +
+		pg +
+		"/directory";
+	const directoryUrl =
+		"postgresql://" +
+		runtimeRole +
+		":fixture-runtime-password@" +
+		pg +
+		"." +
+		f.namespace +
+		".svc/directory";
+	const { sql } = databaseInitialization({
+		namespace: f.namespace,
+		installationId,
+		adminRole,
+		platformUrl,
+		directoryMigrationUrl,
+		directoryUrl,
+	});
+	const generated = previewDatabaseInitializationScript(
+		sql,
+		installationId,
+		adminRole,
+	);
+	const adminSecret = "fixture-db-admin";
+	const database = "fixture-db-platform";
+	const directoryDatabase = "fixture-db-directory";
+	const directoryMigrationDatabase = "fixture-db-directory-migration";
+	f.config("values-generic-chart-p2.yaml", {
+		ingress: { enabled: true, className: ingressClassName },
+		chartSecrets: { enabled: true },
+		postgres: {
+			enabled: true,
+			adminUser: adminRole,
+			adminSecret,
+			initializationSecret: postgresInitializationSecret,
+		},
+		migrations: { enabled: true },
+		secrets: { database, directoryDatabase, directoryMigrationDatabase },
+		directory: { runtimeDatabaseRole: runtimeRole },
+	});
+	f.config("environments/p2/deploy-materials.json", {
+		files: { [sqlPath]: "role-passwords" },
+	});
+	const materials = [
+		[postgresInitializationSecret, initFile, sqlPath, generated],
+		[adminSecret, "password", "material/db-admin", "fixture-admin-password"],
+		[database, "url", "material/db-platform", platformUrl],
+		[directoryDatabase, "url", "material/db-directory", directoryUrl],
+		[
+			directoryMigrationDatabase,
+			"url",
+			"material/db-directory-migration",
+			directoryMigrationUrl,
+		],
+	];
+	f.material("secrets.json", {
+		items: Object.fromEntries(
+			materials.map(([secret, key, path]) => [
+				secret,
+				{ keys: { [key]: path } },
+			]),
+		),
+	});
+	for (const [, , path, value] of materials) f.material(path, value);
+
+	await assert.doesNotReject(render);
+	for (const [index, [kind, name, key, value]] of [
+		["Secret", adminSecret, "password", "fixture-admin-password\n"],
+		["Secret", adminSecret, "password", "\ufefffixture-admin-password"],
+		["Secret", directoryMigrationDatabase, "url", " " + directoryMigrationUrl],
+		[
+			"Secret",
+			directoryMigrationDatabase,
+			"url",
+			directoryMigrationUrl.replace(/\/directory$/u, "/%64irectory"),
+		],
+		[
+			"Secret",
+			database,
+			"url",
+			platformUrl.replace(/\/platform$/u, "/%70latform"),
+		],
+		[
+			"Secret",
+			directoryDatabase,
+			"url",
+			directoryUrl.replace(/\/directory$/u, "/%64irectory"),
+		],
+		[
+			"Secret",
+			database,
+			"url",
+			platformUrl.replace("platform:", "wrong_role:"),
+		],
+		[
+			"Secret",
+			directoryMigrationDatabase,
+			"url",
+			directoryMigrationUrl.replace(/\/directory$/u, "/wrong_db"),
+		],
+		[
+			"Secret",
+			directoryDatabase,
+			"url",
+			directoryUrl.replace(
+				"fixture-runtime-password",
+				"fixture-wrong-password",
+			),
+		],
+		[
+			"Secret",
+			directoryDatabase,
+			"url",
+			directoryUrl.replace(f.namespace, "agent-infra-preview-p3"),
+		],
+		["Secret", database, "url", platformUrl.replace(pg, pg + ":5433")],
+		[
+			"Secret",
+			database,
+			"url",
+			platformUrl.replace(pg, pg + ",agent-infra-preview-p3"),
+		],
+		[
+			"Job",
+			"agent-infra-directory-migration",
+			"DIRECTORY_RUNTIME_DATABASE_ROLE",
+			"wrong_runtime_role",
+		],
+		["StatefulSet", pg, "POSTGRES_USER", "wrong_admin_role"],
+		[
+			"Secret",
+			postgresInitializationSecret,
+			initFile,
+			"fixture-chart-overlay-replacement",
+		],
+	].entries()) {
+		mutateRendered = (objects) => {
+			const object = objects.find(
+				(item) => item.kind === kind && item.metadata.name === name,
+			);
+			if (kind === "Secret")
+				object.data[key] = Buffer.from(value).toString("base64");
+			else
+				object.spec.template.spec.containers[0].env.find(
+					(item) => item.name === key,
+				).value = value;
+		};
+		await assert.rejects(
+			render,
+			{
+				message: "PREVIEW_POSTGRES_INITIALIZATION_INVALID",
+			},
+			"invalid rendered database case " + index,
+		);
+	}
+	mutateRendered = (objects) => {
+		const postgres = objects.find(
+			(item) => item.kind === "StatefulSet" && item.metadata.name === pg,
+		);
+		postgres.spec.template.spec.volumes
+			.find((item) => item.name === "initialization")
+			.secret.items.push({ key: "02-extra.sh", path: "02-extra.sh" });
+	};
+	await assert.rejects(render, /PREVIEW_POSTGRES_INITIALIZATION_INVALID/);
+});
+
+test("preview Helm retains Operations consumption while leaving approved cluster reads to the installer", async (t) => {
+	const f = fixture(t, "p2");
+	const host = "preview-p2.example.test";
+	const ingressClassName = "p2-approved-nginx";
+	f.setLane({
+		...f.lane,
+		productionHosts: ["prod.example.test"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "registry-reader",
+				key: "credentials.json",
+			},
+		},
+	});
+	const protectedValues = {
+		ingress: { enabled: true, className: ingressClassName },
+		configuration: { enabled: true },
+		operations: {
+			enabled: true,
+			clusterReads: true,
+			namespacePrefixedRoleName: true,
+		},
+	};
+	f.config("values-p2.yaml", protectedValues);
+	f.config("values-generic-chart-p2.yaml", {});
+	const overlay = {
+		publicOrigin: "https://" + host,
+		ingress: { host, tlsSecret: "preview-tls" },
+		certificates: [
+			{
+				name: "preview-tls",
+				dnsNames: [host],
+				secretName: "preview-tls",
+				clusterIssuer: "test-issuer",
+			},
+		],
+	};
+	const overlayPath = "environments/p2/certificate.json";
+	f.config(overlayPath, overlay);
+	f.material("config/operations/configuration.json", {
+		schemaVersion: 2,
+		enabled: true,
+		readCluster: true,
+		scope: { namespace: f.namespace, clusterId: "test-cluster" },
+	});
+	let mutateOperationsPod;
+	const render = () =>
+		renderPreviewChart({
+			slot: f.slot,
+			release: f.release,
+			chart,
+			work: f.root,
+			ingressClassName,
+			skillHubEnabled: false,
+			options: { expectedUid: uid },
+			helm: (args) => {
+				const output = execFileSync("helm", args, {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+				if (!mutateOperationsPod || args[0] !== "template") return output;
+				return parseAllDocuments(output)
+					.map((document) => {
+						const object = document.toJSON();
+						if (
+							object?.kind === "Deployment" &&
+							object.metadata.name === "agent-infra-worker"
+						) {
+							mutateOperationsPod(object.spec.template.spec);
+						}
+						return JSON.stringify(object);
+					})
+					.join("\n---\n");
+			},
+			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+		});
+	const result = await render();
+	assert.deepEqual(
+		result.documents
+			.filter((item) => item.metadata.name === "agent-infra-operations")
+			.map((item) => item.kind)
+			.sort(),
+		["Role", "RoleBinding"],
+	);
+	assert.ok(
+		!result.documents.some(
+			(item) => item.metadata.name === f.namespace + "-operations",
+		),
+	);
+	const worker = result.documents.find(
+		(item) =>
+			item.kind === "Deployment" && item.metadata.name === "agent-infra-worker",
+	).spec.template.spec;
+	const main = worker.containers.find(
+		(container) => container.name === "platform-worker",
+	);
+	assert.equal(
+		main.env.find(({ name }) => name === "AGENT_INFRA_OPERATIONS_CONFIG_FILE")
+			.value,
+		"/var/run/agent-infra/operations/configuration.json",
+	);
+	assert.equal(
+		worker.volumes.find(({ name }) => name === "operations-configuration")
+			.secret.secretName,
+		result.values.values.operations.configurationSecret,
+	);
+	for (const [setting, identity, mountedSecret] of [
+		["prometheusCredentialsSecret", "fixture-ops-basic", "fixture-ops-basic"],
+		[
+			"prometheusTLSSecretPrefix",
+			"fixture-ops-mtls",
+			"fixture-ops-mtls-worker",
+		],
+	]) {
+		await t.test(
+			"retains the Operations projection with " + setting,
+			async () => {
+				f.config("values-p2.yaml", {
+					...protectedValues,
+					operations: { ...protectedValues.operations, [setting]: identity },
+				});
+				const rendered = await render();
+				const worker = rendered.documents.find(
+					(object) =>
+						object.kind === "Deployment" &&
+						object.metadata.name === "agent-infra-worker",
+				);
+				const volume = worker.spec.template.spec.volumes.find(
+					(item) => item.name === "operations-configuration",
+				);
+				const [config, auth] = volume.projected.sources;
+				assert.equal(
+					config.secret.name,
+					rendered.values.values.operations.configurationSecret,
+				);
+				assert.equal(auth.secret.name, mountedSecret);
+				mutateOperationsPod = (pod) => {
+					const volume = pod.volumes.find(
+						(item) => item.name === "operations-configuration",
+					);
+					volume.projected.sources[1].secret.items[0].path =
+						"./configuration.json";
+				};
+				try {
+					await assert.rejects(
+						render,
+						/PREVIEW_OPERATIONS_CONFIGURATION_INVALID/,
+					);
+				} finally {
+					mutateOperationsPod = undefined;
+				}
+			},
+		);
+	}
+	f.config("values-p2.yaml", protectedValues);
+	f.config(overlayPath, {
+		...overlay,
+		configuration: {
+			operations: {
+				"configuration.json":
+					Buffer.from('{"enabled":false}').toString("base64"),
+			},
+		},
+	});
+	await assert.rejects(render, /PREVIEW_OPERATIONS_CONFIGURATION_INVALID/);
+	f.config(overlayPath, {
+		...overlay,
+		operations: { configurationSecret: "foreign-ops" },
+	});
+	await assert.rejects(render, /PREVIEW_OPERATIONS_CONFIGURATION_INVALID/);
+	f.config(overlayPath, overlay);
+	protectedValues.operations.enabled = false;
+	f.config("values-p2.yaml", protectedValues);
+	await assert.rejects(render, (error) =>
+		/operations[\s\S]*enabled/.test(error.stdout ?? ""),
+	);
+});
+
+test("Worker readback compares the deployed class with the protected projection", async (t) => {
+	const f = fixture(t, "p2");
+	const ingressClassName = "approved-p2-nginx";
+	const capacity = {
+		schemaVersion: 1,
+		resourceProfileRef: "fixture",
+		resources: {
+			requests: { cpu: "500m", memory: "1Gi" },
+			limits: { cpu: "1", memory: "2Gi" },
+		},
+		storageSize: "2Gi",
+		storageClassName: "fixture-storage",
+	};
+	const profiles = [
+		{
+			imageDigest: digest,
+			resourceProfileRef: "fixture",
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(capacity),
+		},
+	];
+	f.material("config/worker/session-capacity.json", capacity);
+	f.material("config/worker/execution-capacity-profiles.json", { profiles });
+	const spec = {
+		containers: [
+			{
+				name: "platform-worker",
+				image: f.target + "/platform-worker@" + digest,
+			},
+		],
+	};
+	const manifest = JSON.stringify({
+		kind: "Deployment",
+		metadata: { name: "agent-infra-worker", namespace: f.namespace },
+		spec: { template: { spec } },
+	});
+	let liveClass = ingressClassName;
+	const kube = (args) => {
+		if (args[1] === "namespace") return uid;
+		if (args[1] === "pods")
+			return JSON.stringify({
+				items: [
+					{
+						metadata: { name: "one", namespace: f.namespace },
+						spec,
+						status: { conditions: [{ type: "Ready", status: "True" }] },
+					},
+				],
+			});
+		assert.equal(args[0], "exec");
+		return JSON.stringify({
+			...capacity,
+			namespace: f.namespace,
+			ingressClassName: liveClass,
+			profiles,
+		});
+	};
+	const verify = () =>
+		verifyPreviewWorkers(
+			f.slot,
+			f.release,
+			uid,
+			manifest,
+			ingressClassName,
+			kube,
+		);
+	assert.equal((await verify()).workerCount, 1);
+	liveClass = "unexpected-nginx";
+	await assert.rejects(verify, /PREVIEW_LIVE_WORKER_MISMATCH/);
 });
 
 test("the selected preview projects only the directory snapshot key into the API", () => {

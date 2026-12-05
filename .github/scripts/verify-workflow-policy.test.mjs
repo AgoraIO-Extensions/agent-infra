@@ -36,7 +36,9 @@ test("HCI deployment refuses extra entry points and unprotected execution", asyn
     (w) => { w.concurrency["cancel-in-progress"] = true; },
     (w) => { w.jobs.supplier.if = "true"; },
     (w) => { delete w.jobs.supplier.needs; },
-    (w) => { w.jobs.preflight.steps[0].run = "true"; },
+    (w) => { w.jobs.preflight.steps.at(-1).run = "true"; },
+    (w) => { w.jobs.preflight.steps.at(-1).env.GITHUB_TOKEN = "${{ secrets.ADMIN_TOKEN }}"; },
+    (w) => { w.jobs.preflight.permissions.actions = "write"; },
     (w) => { w.jobs.supplier.environment = "production"; },
     (w) => { w.jobs.supplier.permissions["id-token"] = "write"; },
     (w) => { w.jobs.supplier.steps[0].with.ref = "${{ inputs.candidate }}"; },
@@ -770,6 +772,26 @@ test("keeps isolated maintenance on protected main and the original 4405 queue",
   const workflows = await actualWorkflows();
   workflows["ci.yml"].jobs.ci.environment = "ack-4405-maintenance";
   assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("4405 Environment")));
+});
+
+test("isolated receivers cannot widen their operations, source, material access or write queue", async () => {
+  const original = await actualWorkflows();
+  for (const mutate of [
+    (workflow) => { workflow.on.push = {}; },
+    (workflow) => { workflow.on.workflow_dispatch.inputs.namespace = { type: "string" }; },
+    (workflow) => { workflow.jobs.receiver.if = workflow.jobs.receiver.if.replace(" && github.ref_protected", ""); },
+    (workflow) => { workflow.jobs.receiver.permissions.actions = "write"; },
+    (workflow) => { workflow.jobs.receiver.steps[2].with.repository = "fork/agent-infra"; },
+    (workflow) => { workflow.jobs.receiver.steps[4].env.KUBECONFIG = "${{ secrets.PRODUCTION_KUBECONFIG }}"; },
+    (workflow) => { workflow.concurrency["cancel-in-progress"] = true; },
+    (workflow) => { workflow.concurrency.group = "${{ github.run_id }}"; },
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["restore-ack-4438-receivers.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("Isolated ACK receivers")));
+  }
+  original["ci.yml"].jobs.ci.environment = "ack-4438-receivers";
+  assert.ok(validateWorkflowDocuments(original).some((error) => error.includes("receiver Environment")));
 });
 
 test("p1 status accepts only trusted protected main and a read-only executor on the preview identity", async () => {
