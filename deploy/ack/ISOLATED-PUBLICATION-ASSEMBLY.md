@@ -80,7 +80,8 @@ SelfSubjectAccessReview。该 API 返回授权判定，调用本身不持久化�
 原发布者在计划对应的完整 executor commit 从已合入源码生成两个同名对象
 `ack4405-publication-assembly-create`，分别为 `ValidatingAdmissionPolicy` 和
 `ValidatingAdmissionPolicyBinding`。源、批准指纹、允许名称、身份和 namespace UID 直接
-写入策略，无额外参数对象。生成文件只含计划的非秘密字段。
+写入策略，无额外参数对象。生成文件只含计划的非秘密字段。守卫的 source 注解始终取原计划
+的 source，当前执行 commit 推进后也使用该计划与守卫。
 
 ```bash
 node deploy/ack/isolated-publication-admission.ts \
@@ -102,7 +103,7 @@ Policy/Binding。它还对具名 r30 的合成 `pending-upgrade` 历史元数据
 ```bash
 gh workflow run assemble-ack-4405-publication.yml --ref main -f command=plan
 gh workflow run assemble-ack-4405-publication.yml --ref main -f command=apply \
-  -f plan_sha256="$ACK_4405_APPROVED_PLAN"
+  -f plan_sha256="$ACK_4405_APPROVED_PLAN" -f plan_run="$ACK_4405_PLAN_RUN_ATTEMPT"
 ```
 
 计划回执包含原发布、已采用 Codex、RuntimeHost digest、批准候选的 publication ID、
@@ -116,13 +117,22 @@ Helm 3.18.5 对未注册类型重申目标的 release 注解，对原生类型�
 渲染和读取路径。使用同源 Chart 的合成回归解码实际 Helm 历史请求并核对所有请求目标；
 正式命令保留 TLS 和 OpenAPI 校验。
 
-指纹绑定完整 executor commit、Helm 版本、固定目标/安装身份、原 release、所有具名写、
+在 `plan_run` 填原成功计划的 GitHub Actions `run ID/attempt`，用原计划的摘要进行 apply。
+同源可省略 `plan_run`，入口只在当前 commit 上的成功计划中按批准摘要找唯一匹配；若证据缺失
+或无法唯一确定，使用原回执的明确运行号与 attempt。跨源必须提供 `plan_run`。
+入口通过固定 GitHub API 校对同仓、原 workflow、main、原 attempt 的成功作业、关联
+Environment、计划日志和 Git tree。原计划 commit 必须在当前受保护执行 commit 的历史中。
+旧计划仍使用原 SHA 摘要规则，tree 与 run/attempt 由 GitHub 绑定。新计划摘要直接绑定
+`planExecutor` 的完整 source、tree、run 和 attempt。apply 回执同时报告原 `planExecutor`
+与实际 `executorSource`、`executorTree`、`executorRun`、`executorAttempt`。
+
+指纹还绑定 Helm 版本、固定目标/安装身份、原 release、所有具名写、
 CREATE 准入身份和 namespace UID、渲染结果、私有供给和原清单对象的 UID 与资源版本，
-以及原历史和 PVC。批准后从同一源
-执行 apply。授权查询通过后，按原身份重新读取私有供给、历史和原清单对象，再复核
-指纹。新建目标必须明确返回 NotFound。任一未授权、未确认的权限、对象碰撞或漂移在
+以及原历史和 PVC。apply 在当前受保护 main 的完整源码树上重算全部效果，和原成功计划的
+回执及批准摘要核对。授权查询通过后，按原身份重新读取私有供给、历史和原清单对象，再
+核对批准前的对象身份和资源版本。新建目标必须明确返回 NotFound。任一未授权、未确认的权限、对象碰撞或漂移在
 启动真实 Helm 写之前拒绝。实际写入仍由
-原生 Helm 执行，post-renderer 检查最终渲染摘要。旧源计划需从新合入的可信 main 重新生成。
+原生 Helm 执行，post-renderer 检查最终渲染摘要。
 
 写后核对两笔历史 Secret 及其存储的 release、namespace、revision 和状态，确认原 r29
 UID 保持且状态为 `superseded`、r30 状态为 `deployed`。再读回两个原配置 Secret 已移除、四个附带对象的 UID

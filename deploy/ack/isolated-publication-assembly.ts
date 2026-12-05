@@ -12,6 +12,8 @@ import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { assertTarget } from "./isolated-maintenance.ts";
 import { assemblyCreateGuard, assemblyCreateGuardName, assemblyWriter, assertAssemblyCreateGuard } from "./isolated-publication-admission.ts";
 import { matchesManagedResource, verifyManagedReleaseObjects } from "./isolated-publication-drift.ts";
+import { assemblyExecutor, AssemblyPlanError, assemblyPlanReference, assemblyWorkflow, executorReceipt, githubAssemblyEvidence,
+	readAssemblyPlan, type ReadAssemblyEvidence } from "./isolated-publication-plan.ts";
 import { renderedPolicy } from "./template-publication-deploy.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -28,7 +30,6 @@ const candidateDigest = "sha256:fabcbe519716b1a825a3b1c3d7612c5b8a67913abee0959f
 const loginOrigin = "https://localhost:18451";
 const controlHost = "agent-infra-template-publication." + namespace + ".svc";
 const controlOrigin = "https://" + controlHost;
-const workflow = "assemble-ack-4405-publication.yml";
 const helmVersion = "v3.18.5";
 const assemblySecret = "ack4405-publication-assembly";
 const authoritySecret = "ack4405-publication-authority";
@@ -65,7 +66,7 @@ const historyName = (number: number) => "sh.helm.release.v1." + release + ".v" +
 export function assertAssemblySource(env: NodeJS.ProcessEnv) {
 	requireAssembly(env.GITHUB_REPOSITORY === repository && env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
 		env.GITHUB_REF === "refs/heads/main" && env.GITHUB_REF_PROTECTED === "true" &&
-		env.GITHUB_WORKFLOW_REF === repository + "/.github/workflows/" + workflow + "@refs/heads/main" &&
+		env.GITHUB_WORKFLOW_REF === repository + "/" + assemblyWorkflow + "@refs/heads/main" &&
 		/^[a-f0-9]{40}$/u.test(env.GITHUB_SHA ?? ""), "UNTRUSTED_SOURCE");
 }
 
@@ -513,6 +514,7 @@ export function applyApprovedPlan<T>(approved: string, plan: string, original: s
 
 function execute(binary: string, args: string[], input?: string, timeout = 50_000) {
 	const env = { ...process.env };
+	delete env.GH_TOKEN;
 	if (binary === "helm") {
 		for (const key of Object.keys(env)) if (key.startsWith("HELM_KUBE")) delete env[key];
 		env.HELM_DRIVER = "secret";
@@ -626,11 +628,16 @@ async function localStatus(kubeconfig: string) {
 	console.log(JSON.stringify({ publicationId: id, status: status.data.status, counts: status.data.counts }));
 }
 
-export async function runAssemblyOperation(kubeconfig: string, env: NodeJS.ProcessEnv, baselineReleaseHash: string) {
+export async function runAssemblyOperation(kubeconfig: string, env: NodeJS.ProcessEnv, baselineReleaseHash: string,
+	executorTree: string, readEvidence: ReadAssemblyEvidence = githubAssemblyEvidence(env.GH_TOKEN)) {
 	assertAssemblySource(env);
+	const executor = assemblyExecutor(env, executorTree);
 	const operation = env.ACK_4405_PUBLICATION_COMMAND;
 	const approved = env.ACK_4405_PUBLICATION_PLAN ?? "";
-	requireAssembly(operation === "apply" ? digestPattern.test(approved) : operation === "plan" && approved === "", "COMMAND_INVALID");
+	const planRun = env.ACK_4405_PUBLICATION_PLAN_RUN ?? "";
+	requireAssembly(operation === "apply" ? digestPattern.test(approved) && (!planRun || assemblyPlanReference.test(planRun)) :
+		operation === "plan" && approved === "" && planRun === "", "COMMAND_INVALID");
+	const originalPlan = operation === "apply" ? await readAssemblyPlan(planRun, approved, executor, env, readEvidence) : undefined;
 	const scope = ["--kubeconfig", kubeconfig, "-n", namespace];
 	const kube = (args: string[], input?: string) => execute("kubectl", [...scope, "--request-timeout=30s", ...args], input);
 	const get = namedReader(kube);
@@ -708,14 +715,21 @@ export async function runAssemblyOperation(kubeconfig: string, env: NodeJS.Proce
 	const before = snapshot(supply, baseline);
 	const render = renderedHash(prepared.manifest);
 	const createGuard = { actor: assemblyWriter(env), namespaceUid: supply.settings.target.namespaceUid as string };
-	const plan = hash(JSON.stringify([env.GITHUB_SHA, helmVersion, release, revision, baselineReleaseHash, hash(values), render, before, writes, createGuard]));
-	const summary = { namespace, release, revision, appSource, originalCodex, runtimeDigest, helmVersion,
-		executorSource: env.GITHUB_SHA!, publicationId: supply.binding.publicationId, publicationIds: {}, writes, createGuard, plan };
-	const createPolicy = assemblyCreateGuard({ ...summary, status: "planned" });
+	const planExecutor = originalPlan?.executor ?? executor;
+	const legacy = originalPlan && !Object.hasOwn(originalPlan.receipt, "planExecutor");
+	const plan = hash(JSON.stringify([legacy ? planExecutor.source : planExecutor, helmVersion, release, revision,
+		baselineReleaseHash, hash(values), render, before, writes, createGuard]));
+	const effect = { namespace, release, revision, appSource, originalCodex, runtimeDigest, helmVersion,
+		publicationId: supply.binding.publicationId, publicationIds: {}, writes, createGuard, plan };
+	const plannedReceipt = { ...effect, ...(legacy ? { executorSource: planExecutor.source } : { ...executorReceipt(planExecutor), planExecutor }),
+		status: "planned" };
+	const createPolicy = assemblyCreateGuard(plannedReceipt);
 	if (operation === "plan") {
-		console.log(JSON.stringify({ ...summary, status: "planned" }));
+		console.log(JSON.stringify(plannedReceipt));
 		return;
 	}
+	requireAssembly(originalPlan && plan === approved && isDeepStrictEqual(plannedReceipt, originalPlan.receipt), "PLAN_NOT_APPROVED");
+	const summary = { ...effect, ...executorReceipt(executor), planExecutor };
 	applyApprovedPlan(approved, plan, before, () => {
 		verifyAssemblyPermissions(writes, (attributes) => {
 			const body = JSON.stringify({ apiVersion: accessReview, kind: "SelfSubjectAccessReview", spec: { resourceAttributes: attributes } });
@@ -788,12 +802,15 @@ export async function runAssemblyOperation(kubeconfig: string, env: NodeJS.Proce
 async function run(env: NodeJS.ProcessEnv) {
 	assertAssemblySource(env);
 	requireAssembly(/^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE ?? "") && env.RUNNER_TEMP, "COMMAND_INVALID");
+	const tree = output(execute("git", ["-C", fileURLToPath(new URL("../..", import.meta.url)), "write-tree"]), "UNTRUSTED_SOURCE");
+	const bootstrap = JSON.parse(readFileSync(join(env.RUNNER_TEMP, "executor-commit.json"), "utf8"));
+	requireAssembly(bootstrap.sha === env.GITHUB_SHA && bootstrap.tree?.sha === tree, "UNTRUSTED_SOURCE");
 	const directory = mkdtempSync(join(env.RUNNER_TEMP, "ack-4405-publication-"));
 	try {
 		const kubeconfig = join(directory, "kubeconfig");
 		writeFileSync(kubeconfig, oidcKubeconfig(env.KUBERNETES_OIDC_AUDIENCE!,
 			fileURLToPath(new URL("github-oidc-credential.ts", import.meta.url)), clusterCa), { mode: 0o600 });
-		await runAssemblyOperation(kubeconfig, env, originalReleaseHash);
+		await runAssemblyOperation(kubeconfig, env, originalReleaseHash, tree);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
@@ -812,7 +829,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 		}
 	} catch (cause) {
 		// Files, parser errors and subprocess output may contain private material.
-		console.error(cause instanceof AssemblyError ? cause.message : "ACK_4405_PUBLICATION_UNAVAILABLE");
+		console.error(cause instanceof AssemblyError || cause instanceof AssemblyPlanError ? cause.message : "ACK_4405_PUBLICATION_UNAVAILABLE");
 		process.exitCode = 1;
 	}
 }

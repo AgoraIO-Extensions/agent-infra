@@ -19,6 +19,10 @@ export function validAssemblyWorkflow(workflow, deploySetupSteps) {
 				description: "Exact SHA-256 from the approved plan receipt (apply only)",
 				type: "string",
 			},
+			plan_run: {
+				description: "Original successful plan run ID/attempt (apply only, required across sources)",
+				type: "string",
+			},
 		} } },
 		permissions: {},
 		concurrency: {
@@ -38,9 +42,11 @@ export function validAssemblyWorkflow(workflow, deploySetupSteps) {
 				{
 					name: "Assemble original ACK publication channel",
 					env: {
+						GH_TOKEN: "${{ github.token }}",
 						KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
 						ACK_4405_PUBLICATION_COMMAND: "${{ inputs.command }}",
 						ACK_4405_PUBLICATION_PLAN: "${{ inputs.plan_sha256 }}",
+						ACK_4405_PUBLICATION_PLAN_RUN: "${{ inputs.plan_run }}",
 					},
 					run: "exec node deploy/ack/isolated-publication-assembly.ts",
 				},

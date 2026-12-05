@@ -26,6 +26,80 @@ const admission = "admissionregistration.k8s.io";
 const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
 const version = "v3.18.5";
 const config = Buffer.from("export default {};").toString("base64");
+const fixtureRepo = "AgoraIO-Extensions/agent-infra";
+const fixturePlanRun = "actions/runs/101/attempts/1";
+const fixturePlanCheck = "check-runs/201";
+const fixturePlanLog = "actions/jobs/201/logs";
+const fixturePlanSha = "a".repeat(40);
+const fixtureApplySha = "b".repeat(40);
+const fixtureAncestry = `compare/${fixturePlanSha}...${fixtureApplySha}?per_page=1`;
+const fixtureList = `actions/workflows/440870304/runs?branch=main&event=workflow_dispatch&status=success&head_sha=${fixturePlanSha}&per_page=20`;
+
+function githubEvidence(receipt) {
+	const repo = { full_name: fixtureRepo, id: 456, owner: { id: 123 } };
+	const run = {
+		id: 101,
+		run_attempt: 1,
+		workflow_id: 440870304,
+		check_suite_id: 301,
+		path: ".github/workflows/assemble-ack-4405-publication.yml",
+		event: "workflow_dispatch",
+		head_branch: "main",
+		display_title: "ack-4405-publication | plan",
+		status: "completed",
+		conclusion: "success",
+		repository: repo,
+		head_repository: repo,
+		head_sha: fixturePlanSha,
+	};
+	return {
+		[fixtureList]: { total_count: 1, workflow_runs: [run] },
+		[fixturePlanRun]: run,
+		[`${fixturePlanRun}/jobs`]: {
+			total_count: 1,
+			jobs: [
+				{
+					id: 201,
+					name: "assemble",
+					run_id: 101,
+					run_attempt: 1,
+					head_sha: fixturePlanSha,
+					status: "completed",
+					conclusion: "success",
+					steps: [
+						"Download trusted executor code",
+						"Assemble original ACK publication channel",
+					].map((name) => ({ name, conclusion: "success" })),
+				},
+			],
+		},
+		[fixturePlanCheck]: {
+			id: 201,
+			head_sha: fixturePlanSha,
+			status: "completed",
+			conclusion: "success",
+			check_suite: { id: 301 },
+			app: { slug: "github-actions" },
+			details_url: `https://github.com/${fixtureRepo}/actions/runs/101/job/201`,
+			deployment: {
+				id: 401,
+				environment: "ack-4405-publication-assembly",
+				original_environment: "ack-4405-publication-assembly",
+				repository_url: `https://api.github.com/repos/${fixtureRepo}`,
+			},
+		},
+		[fixturePlanLog]: `2026-05-08T09:00:00.0000000Z ${JSON.stringify(receipt)}`,
+		[`git/commits/${fixturePlanSha}`]: {
+			sha: fixturePlanSha,
+			tree: { sha: "c".repeat(40) },
+		},
+		[fixtureAncestry]: {
+			status: "ahead",
+			base_commit: { sha: fixturePlanSha },
+			merge_base_commit: { sha: fixturePlanSha },
+		},
+	};
+}
 const registry = "hub.agoralab.co/server/eep/agent-infra/";
 const appSource = "822f676d592daec87c3e6613468d32023e972353";
 const originalCodex =
@@ -674,12 +748,29 @@ async function fixture(t) {
 const { spawnSync } = require("node:child_process");
 const args = process.argv.slice(2);
 if (args[0] === "upgrade") args.push("--disable-openapi-validation");
+if (args.includes("--dry-run=server") && process.env.FIXTURE_ASSEMBLY_RENDER_DRIFT === "true") {
+	const input = require("node:fs").readFileSync(0, "utf8");
+	const result = spawnSync(${JSON.stringify(helm)}, args, { input, encoding: "utf8" });
+	if (result.status !== 0) { process.stderr.write(result.stderr); process.exit(result.status ?? 1); }
+	const receipt = JSON.parse(result.stdout);
+	const altered = receipt.manifest.replace("sizeLimit: 8Mi", "sizeLimit: 2Gi");
+	if (receipt.manifest === altered) throw new Error("fixture volume not found");
+	process.stdout.write(JSON.stringify({ ...receipt, manifest: altered }));
+	return;
+}
 const result = spawnSync(${JSON.stringify(helm)}, args, { stdio: "inherit" });
 process.exitCode = result.status ?? 1;
 `,
 		{ mode: 0o700 },
 	);
-	const startOperation = (operation, approved = "") =>
+	const evidenceFile = join(directory, "github-evidence.json");
+	let evidence = {};
+	const startOperation = (
+		operation,
+		approved = "",
+		source = "a",
+		reference = "",
+	) =>
 		new Promise((resolve, reject) => {
 			const writesBefore = writes.length;
 			const rolloutsBefore = rolloutReads.length;
@@ -687,31 +778,48 @@ process.exitCode = result.status ?? 1;
 				"../deploy/ack/isolated-publication-assembly.ts",
 				import.meta.url,
 			).href;
+			writeFileSync(evidenceFile, JSON.stringify(evidence));
 			const child = spawn(
 				process.execPath,
 				[
 					"--input-type=module",
 					"-e",
 					`
+			import { readFileSync } from "node:fs";
 			import { runAssemblyOperation } from ${JSON.stringify(module)};
-			const [kubeconfig, hash, operation, approved] = process.argv.slice(1);
+			const [kubeconfig, hash, operation, approved, source, reference, evidenceFile] = process.argv.slice(1);
+			const evidence = JSON.parse(readFileSync(evidenceFile, "utf8"));
+			const readEvidence = async (path, mode) => {
+				if (!Object.hasOwn(evidence, path)) throw new Error("missing GitHub API " + path);
+				if (mode === "log" && path.endsWith("/logs")) return evidence[path];
+				if (path.startsWith("check-runs/") !== (mode === "public")) throw new Error("wrong check-run transport");
+				return JSON.stringify(evidence[path]);
+			};
 			const repo = "AgoraIO-Extensions/agent-infra";
 			await runAssemblyOperation(kubeconfig, {
 				GITHUB_REPOSITORY: repo, GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main",
-				GITHUB_REF_PROTECTED: "true", GITHUB_WORKFLOW_REF: repo + "/.github/workflows/assemble-ack-4405-publication.yml@refs/heads/main",
-				GITHUB_SHA: "a".repeat(40), GITHUB_REPOSITORY_OWNER_ID: "123", GITHUB_REPOSITORY_ID: "456", ACK_4405_PUBLICATION_COMMAND: operation, ACK_4405_PUBLICATION_PLAN: approved,
-			}, hash).catch(error => { console.error(error.message); process.exitCode = 1; });
+				GITHUB_REF_PROTECTED: source === "untrusted" ? "false" : "true",
+				GITHUB_WORKFLOW_REF: repo + "/.github/workflows/assemble-ack-4405-publication.yml@refs/heads/main",
+				GITHUB_SHA: (source === "a" ? "a" : "b").repeat(40), GITHUB_REPOSITORY_OWNER_ID: "123", GITHUB_REPOSITORY_ID: "456", ACK_4405_PUBLICATION_COMMAND: operation, ACK_4405_PUBLICATION_PLAN: approved,
+				GITHUB_RUN_ID: operation === "plan" ? "101" : "102", GITHUB_RUN_ATTEMPT: "1", ACK_4405_PUBLICATION_PLAN_RUN: reference,
+			}, hash, (source === "a" ? "c" : "d").repeat(40), readEvidence).catch(error => { console.error(error.message); process.exitCode = 1; });
 		`,
 					kubeconfig,
 					baselineReleaseHash,
 					operation,
 					approved,
+					source,
+					reference,
+					evidenceFile,
 				],
 				{
 					env: {
 						...env,
 						PATH: `${bin}:${env.PATH}`,
 						KUBE_FEATURE_WatchListClient: "true",
+						FIXTURE_ASSEMBLY_RENDER_DRIFT: String(
+							behavior.renderDrift === true,
+						),
 					},
 					timeout: 90_000,
 					killSignal: "SIGKILL",
@@ -729,7 +837,9 @@ process.exitCode = result.status ?? 1;
 			child.on("close", (code, signal) => {
 				if (code === 0) {
 					try {
-						resolve(JSON.parse(stdout));
+						const receipt = JSON.parse(stdout);
+						if (operation === "plan") evidence = githubEvidence(receipt);
+						resolve(receipt);
 					} catch (error) {
 						reject(error);
 					}
@@ -750,6 +860,9 @@ process.exitCode = result.status ?? 1;
 	return {
 		invoke,
 		startOperation,
+		setEvidence: (value) => {
+			evidence = value;
+		},
 		baseline,
 		baselineReleaseHash,
 		installed,
@@ -856,7 +969,7 @@ function approved(
 	);
 }
 
-test("the official plan and apply succeed with the exact permissions and all 17 native Helm requests", async (t) => {
+test("the official plan from an earlier source applies with the exact permissions and all 17 native Helm requests", async (t) => {
 	const client = await fixture(t);
 	const prepared = await client.invoke(true);
 	assert.equal(prepared.version, 30);
@@ -875,10 +988,23 @@ test("the official plan and apply succeed with the exact permissions and all 17 
 				: [verb, group, resource, namespace, name],
 		);
 	client.behavior.deny = (attrs) => !allowed.includes(accessKey(attrs));
-	const applied = await client.startOperation("apply", receipt.plan);
+	const applied = await client.startOperation(
+		"apply",
+		receipt.plan,
+		"b",
+		"101/1",
+	);
 	assert.equal(applied.status, "deployed");
 	assert.equal(applied.observedRevision, 30);
 	assert.equal(applied.plan, receipt.plan);
+	assert.equal(applied.executorSource, "b".repeat(40));
+	assert.equal(applied.executorTree, "d".repeat(40));
+	assert.deepEqual(applied.planExecutor, {
+		source: "a".repeat(40),
+		tree: "c".repeat(40),
+		run: "101",
+		attempt: "1",
+	});
 	assert.deepEqual(client.reviewRequests.map(accessKey).sort(), allowed.sort());
 	assert.equal(client.createProbes.length, 4);
 	assert.deepEqual(
@@ -1027,6 +1153,108 @@ test("the official plan and apply succeed with the exact permissions and all 17 
 			},
 		});
 	}
+});
+
+test("an unverifiable plan run or current source leaves the official entry at zero writes", async (t) => {
+	const client = await fixture(t);
+	addFixtureSupply(client);
+	const receipt = await client.startOperation("plan");
+	const readCount = client.reads.length;
+	for (const reference of ["999/1", "101/2", "102/1"]) {
+		await assert.rejects(
+			client.startOperation("apply", receipt.plan, "b", reference),
+			/PLAN_SOURCE_UNVERIFIED/,
+		);
+	}
+	await assert.rejects(
+		client.startOperation("apply", receipt.plan, "b"),
+		/PLAN_SOURCE_UNVERIFIED/,
+	);
+	await assert.rejects(
+		client.startOperation("apply", receipt.plan, "untrusted", "101/1"),
+		/UNTRUSTED_SOURCE/,
+	);
+	await assert.rejects(
+		client.startOperation(
+			"apply",
+			receipt.plan,
+			"b",
+			"https://example.invalid/run",
+		),
+		/COMMAND_INVALID/,
+	);
+	for (const alter of [
+		(rows) => {
+			rows[fixturePlanRun].head_repository = { full_name: "other/repo" };
+		},
+		(rows) => {
+			rows[fixturePlanRun].head_branch = "untrusted";
+		},
+		(rows) => {
+			rows[fixturePlanRun].path = ".github/workflows/other.yml";
+		},
+		(rows) => {
+			rows[fixturePlanRun].conclusion = "failure";
+		},
+		(rows) => {
+			rows[`${fixturePlanRun}/jobs`].jobs[0].run_attempt = 2;
+		},
+		(rows) => {
+			rows[fixturePlanCheck].deployment.environment = "other";
+		},
+		(rows) => {
+			rows[fixturePlanLog] = rows[fixturePlanLog].replace(
+				fixturePlanSha,
+				fixtureApplySha,
+			);
+		},
+		(rows) => {
+			rows[fixturePlanLog] += `\n${rows[fixturePlanLog]}`;
+		},
+		(rows) => {
+			delete rows[fixturePlanLog];
+		},
+		(rows) => {
+			rows[fixtureAncestry].status = "diverged";
+		},
+	]) {
+		const evidence = githubEvidence(receipt);
+		alter(evidence);
+		client.setEvidence(evidence);
+		await assert.rejects(
+			client.startOperation("apply", receipt.plan, "b", "101/1"),
+			/PLAN_SOURCE_UNVERIFIED/,
+		);
+	}
+	assert.equal(client.reads.length, readCount);
+	assert.deepEqual(client.writes, []);
+});
+
+test("an approved earlier-source plan still rejects render, write set and guard drift", async (t) => {
+	const client = await fixture(t);
+	addFixtureSupply(client);
+	const receipt = await client.startOperation("plan");
+	installCreateGuard(client, receipt);
+	client.behavior.renderDrift = true;
+	const apply = () =>
+		client.startOperation("apply", receipt.plan, "b", "101/1");
+	await assert.rejects(apply(), /MANIFEST_DRIFT/);
+	delete client.behavior.renderDrift;
+	client.setEvidence(
+		githubEvidence({ ...receipt, writes: receipt.writes.slice(1) }),
+	);
+	await assert.rejects(apply(), /PLAN_NOT_APPROVED/);
+	client.setEvidence(
+		githubEvidence({
+			...receipt,
+			planExecutor: { ...receipt.planExecutor, tree: "e".repeat(40) },
+		}),
+	);
+	await assert.rejects(apply(), /PLAN_NOT_APPROVED/);
+	client.setEvidence(githubEvidence(receipt));
+	installCreateGuard(client, { ...receipt, executorSource: fixtureApplySha });
+	await assert.rejects(apply(), /CREATE_GUARD_UNVERIFIED/);
+	assert.deepEqual(client.writes, []);
 });
 
 test("denying each minimum permission leaves the real Helm client at zero writes", async (t) => {
@@ -1264,30 +1492,14 @@ test("the original approval, live identity and semantic scope are checked before
 
 test("a delete refusal after Helm starts preserves the original attempt for readback", async (t) => {
 	const client = await fixture(t);
-	const prepared = await client.invoke(true);
-	const writes = assembly.assemblyWriteSet(
-		client.baseline,
-		prepared.manifest,
-		client.installed,
-		"fixture-publication",
-		original,
-	);
-	const removal = writes.find(({ verb }) => verb === "delete");
+	addFixtureSupply(client);
+	const receipt = await client.startOperation("plan");
+	installCreateGuard(client, receipt);
+	const removal = receipt.writes.find(({ verb }) => verb === "delete");
 	client.denied.add(`DELETE ${named("", "secrets", removal.name)}`);
-	await approved(
-		client,
-		prepared,
-		reviewWith(new Set(exactPermissions(client.baseline).map(key))),
-	);
-	assert.throws(
-		() =>
-			assembly.confirmAssemblyHistory(
-				writes,
-				"fixture-history-29",
-				(name) => client.live.get(named("", "secrets", name)),
-				({ group, resource, name }) =>
-					!client.live.has(named(group, resource, name)),
-			),
+	// A digest-only same-source dispatch still reaches the original Helm attempt.
+	await assert.rejects(
+		client.startOperation("apply", receipt.plan),
 		/APPLY_UNKNOWN/,
 	);
 	assert.equal(
@@ -1298,6 +1510,13 @@ test("a delete refusal after Helm starts preserves the original attempt for read
 		1,
 	);
 	assert.ok(client.live.has(named("", "secrets", history(30))));
+	assert.deepEqual(
+		client.writes
+			.filter(({ method }) => method === "DELETE")
+			.map(({ path }) => path)
+			.filter((path) => path.includes("sh.helm.release")),
+		[],
+	);
 });
 
 function addFixtureSupply(client) {
@@ -1551,7 +1770,7 @@ test("the assembly entry reads real authorization reviews and rejects collisions
 		client.live.get(authority).metadata.resourceVersion = "2";
 	};
 	await assert.rejects(
-		client.startOperation("apply", receipt.plan),
+		client.startOperation("apply", receipt.plan, "b", "101/1"),
 		/PLAN_DRIFT/,
 	);
 	assert.ok(
@@ -1566,7 +1785,7 @@ test("the assembly entry reads real authorization reviews and rejects collisions
 		client.live.get(postgres).metadata.resourceVersion = "2";
 	};
 	await assert.rejects(
-		client.startOperation("apply", receipt.plan),
+		client.startOperation("apply", receipt.plan, "b", "101/1"),
 		/PLAN_DRIFT/,
 	);
 	assert.deepEqual(client.writes, []);
