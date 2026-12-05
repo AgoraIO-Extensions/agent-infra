@@ -461,6 +461,7 @@ function harness({
 	networkEvidence,
 	rollbackEvidence,
 	rollbackHistory,
+	sessionRecoveryManifest,
 	networkConfig,
 	capacity = "{}",
 	acsSession = false,
@@ -584,6 +585,9 @@ function harness({
 		`
 import { existsSync, readFileSync } from "node:fs";
 const files = ${JSON.stringify(files)};
+if (process.env.CHECK_SESSION_RECOVERY_VERIFY === "1" &&
+    (process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE !== "${executorTree}" ||
+     !existsSync(process.env.GITHUB_WORKSPACE + "/node_modules/yaml/package.json"))) process.exit(7);
 if (process.env.CHECK_HISTORIC_SETTINGS === "1") {
 	if (readFileSync(new URL("../environments/prod/template-preflight.json",import.meta.url),"utf8") !== "adopted settings") process.exit(6);
 	JSON.parse(readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8"));
@@ -657,6 +661,11 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 	const historyConfigMap = join(root, "history-configmap.json");
 	if (historyInput !== undefined) writeFileSync(historyMaterial, historyInput);
 	const renderedHistory = join(root, "history-manifest");
+	if (sessionRecoveryManifest)
+		writeFileSync(
+			join(root, "session-recovery-manifest"),
+			sessionRecoveryManifest,
+		);
 	if (rollbackHistory)
 		for (const [revision, { values, manifest }] of Object.entries(
 			rollbackHistory,
@@ -1046,6 +1055,7 @@ if [[ "$1" == get && "${Boolean(rollbackHistory)}" == true ]]; then
 fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
 if [[ "$1 $2" == "get manifest" && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
+if [[ "$1 $2" == "get manifest" && "${Boolean(sessionRecoveryManifest)}" == true ]]; then cat ${JSON.stringify(join(root, "session-recovery-manifest"))}; exit 0; fi
 if [[ "$1 $2" == "get values" && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then node -e 'console.log(JSON.stringify({...require(process.argv[1]),deploymentRelease:require(process.argv[2]),...(require("node:fs").existsSync(process.argv[3])?{deploymentPreflightResults:require("node:fs").readFileSync(process.argv[3],"utf8")}:{})}))' ${JSON.stringify(join(root, "initial-values.json"))} ${JSON.stringify(join(root, "applied-release.json"))} ${JSON.stringify(join(root, "current-archive"))}; exit 0; fi
 if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-values.json"))}; else printf '%s' '${JSON.stringify([{ revision: 112, status: "deployed", updated: "2026-11-25T11:09:19+08:00" }, ...(!settled ? [{ revision: 113, status: "failed" }] : [])])}'; fi`,
 	);
@@ -1889,6 +1899,62 @@ test("#4630 verification keeps the current history location when restoring old e
 		h.receipt().error,
 	);
 	assert.equal(h.receipt().revisionBefore, 112);
+});
+
+test("standalone verify loads the protected Session recovery helper for a dual-compute release", (t) => {
+	const h = harness({
+		sessionRecoveryManifest: sessionHistorySnapshot("eci").manifest,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "verify",
+			CHECK_SESSION_RECOVERY_VERIFY: "1",
+			AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: otherSha,
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.deepEqual(h.calls(), ["deploy.sh prod verify"]);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/rollback-evidence|patch secret production-/u,
+	);
+
+	const ordinary = harness({
+		sessionRecoveryManifest: sessionHistorySnapshot("eci", {
+			retainBoth: false,
+		}).manifest,
+	});
+	t.after(ordinary.cleanup);
+	assert.equal(
+		ordinary.run("plan", { DEPLOY_COMMAND: "verify" }),
+		0,
+		ordinary.receipt().error,
+	);
+	assert.doesNotMatch(ordinary.toolCalls(), /@agent-infra\/platform-core/u);
+});
+
+test("diff prepares the protected helper before asking for a dual-compute candidate's cache status", (t) => {
+	const h = harness({
+		historyManifest: sessionHistorySnapshot("eci").manifest,
+		preflightReady: false,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "diff",
+			CHECK_SESSION_RECOVERY_VERIFY: "1",
+			AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: otherSha,
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.deepEqual(h.calls(), [
+		"deploy.sh prod gate --preflight-pending --output " +
+			join(h.env().RUNNER_TEMP, "deploy-executor", "gate.json"),
+	]);
+	assert.doesNotMatch(h.kubeCalls(), /patch secret production-/u);
 });
 
 test("#4630 dedicated history must exist before status, rollback or a tagged installation", (t) => {

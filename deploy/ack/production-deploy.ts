@@ -1027,6 +1027,7 @@ function resolveLogNamespace(context: Context): string {
 }
 
 function prepareNetworkPolicyVerifier(context: Context): void {
+	if (context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE) return;
 	// Both jobs have verified this archive against github.sha before they run the executor.
 	const workspace = context.env.GITHUB_WORKSPACE;
 	const metadata = JSON.parse(readFileSync(join(context.env.RUNNER_TEMP!, "executor-commit.json"), "utf8"));
@@ -1049,6 +1050,14 @@ function prepareNetworkPolicyVerifier(context: Context): void {
 			context.env[name] = file;
 		}
 	}
+}
+
+function buildExecutorVerifierDependencies(context: Context): void {
+	const cwd = context.env.GITHUB_WORKSPACE!;
+	const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
+	const packages = ["--filter", "@agent-infra/contracts", "--filter", "@agent-infra/platform-core"];
+	capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...packages], { env, cwd });
+	capture(context, "pnpm", [...packages, "run", "build"], { env, cwd });
 }
 
 function connect(context: Context): void {
@@ -1108,13 +1117,7 @@ function connect(context: Context): void {
 	if (readsNetworkEvidence)
 		context.networkEvidence = Object.fromEntries(Object.values(networkEvidenceFiles).map(key => [key, value(key)]));
 	if (ordinaryDeploy || context.inputs.command === "rollback") prepareNetworkPolicyVerifier(context);
-	if (writes(context.inputs.command)) {
-		const workspace = context.env.GITHUB_WORKSPACE!;
-		const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
-		const packages = ["--filter", "@agent-infra/contracts", "--filter", "@agent-infra/platform-core"];
-		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...packages], { env, cwd: workspace });
-		capture(context, "pnpm", [...packages, "run", "build"], { env, cwd: workspace });
-	}
+	if (writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE;
@@ -1232,6 +1235,17 @@ function preparation(context: Context) {
 		writeFileSync(manifest, deployed, { mode: 0o600 });
 	} else {
 		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true });
+	}
+	// Select the dependency from the chart's actual rendered CREATE validation,
+	// including when diff is proposing a dual-compute candidate over a single-compute
+	// release. The recovery helper independently verifies the policy and binding.
+	if (!context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE) {
+		const rendered = readFileSync(manifest, "utf8");
+		if (rendered.includes(`${context.lane!.namespace}-session-network-compute`) &&
+			rendered.includes(') in ["eci","acs"]')) {
+			prepareNetworkPolicyVerifier(context);
+			if (!writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
+		}
 	}
 	const status = () => parseStatus(capture(context, process.execPath, [
 		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status", "--rendered", manifest,
