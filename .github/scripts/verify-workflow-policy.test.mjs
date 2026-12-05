@@ -28,6 +28,26 @@ test("accepts the complete trusted workflow set", async () => {
   assert.deepEqual(validateWorkflowDocuments(await actualWorkflows()), []);
 });
 
+test("HCI deployment refuses extra entry points and unprotected execution", async () => {
+  const original = await actualWorkflows();
+  for (const mutate of [
+    (w) => { w.on.push = {}; },
+    (w) => { w.on.workflow_dispatch.inputs.values = {type: "string"}; },
+    (w) => { w.concurrency["cancel-in-progress"] = true; },
+    (w) => { w.jobs.supplier.if = "true"; },
+    (w) => { delete w.jobs.supplier.needs; },
+    (w) => { w.jobs.preflight.steps[0].run = "true"; },
+    (w) => { w.jobs.supplier.environment = "production"; },
+    (w) => { w.jobs.supplier.permissions["id-token"] = "write"; },
+    (w) => { w.jobs.supplier.steps[0].with.ref = "${{ inputs.candidate }}"; },
+    (w) => { w.jobs.supplier.steps.at(-1).env.SERVICE_AUTH = "${{ secrets.HCI_SERVICE_AUTH }}"; },
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["deploy-agents-anywhere-hci.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("HCI supplier deployment")));
+  }
+});
+
 test("preview builds require main admission, verified SHA, and isolated permissions", async () => {
   const original = await actualWorkflows();
   for (const mutate of [
@@ -814,6 +834,7 @@ test("p1 protects source preparation, input publisher, cluster writes and explic
     ["parent receipt includes private files", w => { w.jobs.prepare.steps[3].with.path = "${{ runner.temp }}"; }],
     ["source upload action changed", w => { w.jobs.prepare.steps[3].uses = "actions/upload-artifact@" + "1".repeat(40); }],
     ["prepare prints raw release", w => { w.jobs.prepare.steps.at(-1).run += "cat preview-release.json"; }],
+    ["a default fault sample would change ordinary p1 accept", w => { w.on.workflow_dispatch.inputs.pi_checkpoint_sample_sha256.default = "a".repeat(64); }],
     ["publisher obtains apply identity", (_, writer) => { writer.jobs.publish_inputs.environment = "preview"; }],
     ["publisher silently skips invalid confirmations", w => { w.jobs.write.if = w.jobs.write.if.replace("inputs.command == 'destroy'", "inputs.command == 'destroy' && inputs.confirm_slot == 'p1'"); }],
     ["publisher skips image result", w => { w.jobs.write.if = w.jobs.write.if.replace("needs.prepare.result == 'success'", "true"); }],

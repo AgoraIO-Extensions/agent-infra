@@ -435,13 +435,13 @@ export function createWecomSenderV1<
 						current.corporationId !== config.corporationId
 					)
 						return index > 0 ? "unknown" : "failed";
-					if (!input.revalidate || !(await input.revalidate()))
+					if (!input.revalidate || (await input.revalidate()) !== true)
 						return index > 0 ? "unknown" : "failed";
 					if (current.kind === "wecom_app") {
 						const token = await options.getApplicationAccessToken(current);
 						if (!token) return index > 0 ? "unknown" : "failed";
 						url = `https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token=${encodeURIComponent(token)}`;
-						if (!(await input.revalidate()))
+						if ((await input.revalidate()) !== true)
 							return index > 0 ? "unknown" : "failed";
 					}
 					if (input.activeChannelRevision !== undefined) {
@@ -454,7 +454,7 @@ export function createWecomSenderV1<
 						if (
 							!limits ||
 							Buffer.byteLength(input.text) > limits.maxBytes ||
-							!(await input.revalidate())
+							(await input.revalidate()) !== true
 						)
 							return index > 0 ? "unknown" : "failed";
 						const key = wecomScopeKeyV1(input.scope);

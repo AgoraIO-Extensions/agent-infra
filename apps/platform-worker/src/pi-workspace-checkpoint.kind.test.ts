@@ -42,6 +42,7 @@ import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import {
 	createSessionSandboxWorkloadAdapterV1,
 	type SessionSandboxAllocationV1,
+	sdkOrExecutorPodSpecMatches,
 	sessionSandboxResourcesV1,
 } from "./session-workload-adapter.js";
 import {
@@ -195,6 +196,63 @@ it("renders the Pi checkpoint Pod used for both kind loss scenarios", () => {
 	expect(
 		pod.spec?.volumes?.find(({ name }) => name === "workspace")?.emptyDir,
 	).toBeDefined();
+});
+
+it("limits the acceptance projection to p1 and tolerates only its absence on older Pods", () => {
+	const image = `localhost:5000/workload@sha256:${"1".repeat(64)}`;
+	const envName = "AGENT_INFRA_RUNTIME_CHECKPOINT_NAMESPACE";
+	const { allocation } = checkpointFixtureAllocation(
+		"agent-infra-preview-p1",
+		image,
+		image,
+	);
+	const [, , , , pod] = sessionSandboxResourcesV1(allocation);
+	assert(pod.spec);
+	const host = pod.spec.containers[0];
+	assert(host);
+	expect(host.env?.find(({ name }) => name === envName)).toEqual({
+		name: envName,
+		valueFrom: {
+			fieldRef: { apiVersion: "v1", fieldPath: "metadata.namespace" },
+		},
+	});
+	expect(
+		host.volumeMounts?.find(({ mountPath }) => mountPath === "/tmp")?.name,
+	).toBe("runtime-tmp");
+	expect(
+		pod.spec.containers[1]?.volumeMounts?.some(
+			({ name }) => name === "runtime-tmp",
+		),
+	).toBe(false);
+
+	const legacy = structuredClone(pod.spec);
+	assert(legacy.containers[0]);
+	legacy.containers[0].env = legacy.containers[0].env?.filter(
+		({ name }) => name !== envName,
+	);
+	expect(sdkOrExecutorPodSpecMatches(legacy, pod.spec)).toBe(true);
+
+	for (const incorrect of [
+		{ name: envName, value: "agent-infra-preview-p1" },
+		{ name: envName, value: "agent-infra" },
+		{ name: envName, valueFrom: { fieldRef: { fieldPath: "metadata.name" } } },
+	]) {
+		const drift = structuredClone(legacy);
+		drift.containers[0]?.env?.push(incorrect);
+		expect(sdkOrExecutorPodSpecMatches(drift, pod.spec)).toBe(false);
+	}
+
+	const { allocation: production } = checkpointFixtureAllocation(
+		"agent-infra",
+		image,
+		image,
+	);
+	const [, , , , productionPod] = sessionSandboxResourcesV1(production);
+	expect(
+		productionPod.spec?.containers[0]?.env?.some(
+			({ name }) => name === envName,
+		),
+	).toBe(false);
 });
 
 function workerTargetForPod(

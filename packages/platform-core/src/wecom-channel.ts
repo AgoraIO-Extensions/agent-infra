@@ -45,10 +45,7 @@ import {
 	wecomReplyTimeoutTextV1,
 } from "./wecom-reply-text.js";
 
-import {
-	cleanWecomFinalAnswer,
-	projectWecomVisibleDeltas,
-} from "./wecom-visible-answer.js";
+import { cleanWecomFinalAnswer } from "./wecom-visible-answer.js";
 
 const wecomInputMaxBytes = 32_768;
 
@@ -260,6 +257,7 @@ export interface WecomConnectionFenceV1 {
 }
 export interface WecomAcceptancePlanV1 {
 	readonly connectionFence?: WecomConnectionFenceV1;
+	readonly limitQueueToReplyWindow?: true;
 	readonly message: WecomMessageV1;
 	readonly authority: WecomAuthorityV1;
 	readonly eventKey: string;
@@ -631,7 +629,14 @@ export function createWecomChannelV1(dependencies: {
 				eventKey,
 				conversationKey,
 				requestDigest,
-				...(connectionFence ? { connectionFence } : {}),
+				...(connectionFence
+					? {
+							connectionFence,
+							...(activeText !== true
+								? { limitQueueToReplyWindow: true as const }
+								: {}),
+						}
+					: {}),
 			};
 			const replyOpen = () => {
 				if (Date.parse(message.replyExpiresAt) <= now().getTime())
@@ -735,7 +740,7 @@ export function createWecomChannelV1(dependencies: {
 						traceId: eventKey,
 						...(attachments ? { attachments } : {}),
 						// 已验证可主动回原目标时，沿用业务排队自身的十分钟期限（§12.5）。
-						...(activeText
+						...(activeText === true
 							? {}
 							: {
 									queueDeadlineLimit: conversationQueueDeadlineLimitV1(
@@ -975,6 +980,8 @@ export interface WecomDeliveryClaimV1 {
 	readonly answerReady?: boolean;
 	/** The original passive stream was closed by a notice or a confirmed protocol refusal. */
 	readonly streamClosed?: boolean;
+	/** A window notice was prepared and the sender confirmed it was never submitted. */
+	readonly noticeUnsubmitted?: "window" | "revalidation";
 	/**
 	 * 此消息与其他消息共用一个初始 Turn，另一条原消息承担结果。
 	 */
@@ -1017,7 +1024,7 @@ export interface WecomDeliveryStorePortV1 {
 	/** Recheck the owning receipt and rotation before each external send. */
 	maySendContent(
 		claim: WecomDeliveryClaimV1,
-		reserveWaitingFrame?: true,
+		purpose?: true | "media",
 	): Promise<boolean>;
 	claim(): Promise<WecomDeliveryClaimV1 | null>;
 	reserveBusyNotice?(
@@ -1060,7 +1067,7 @@ export interface WecomDeliveryStorePortV1 {
 	defer(
 		claim: WecomDeliveryClaimV1,
 		delayMs: number,
-		mode?: "unsubmitted" | "stream_ack_unknown",
+		mode?: "unsubmitted" | "notice_unsubmitted" | "stream_ack_unknown",
 	): Promise<void>;
 	/**
 	 * #3377：有效期将尽仍不能完成复核时，为不含业务内容的固定失败说明把回执推进到 `sending`。
@@ -1075,15 +1082,18 @@ export interface WecomDeliveryStorePortV1 {
 	): Promise<"prepared" | "changed" | "stale">;
 }
 export interface WecomSendPortV1 {
+	/** Unavailable means the current transport cannot resolve the target capability yet. */
 	resolveActiveCapability?(input: {
 		readonly scope: WecomScopeV1;
 		readonly replyHandle: string;
 		readonly channelRevision: string;
 		readonly kind: "text" | WecomOutboundMediaV1["kind"];
-	}): Promise<boolean>;
+	}): Promise<boolean | "unavailable">;
 	send(input: {
 		/** Set only for a durably selected active result. */
 		readonly activeChannelRevision?: string;
+		/** Durable cutoff for a managed native passive attempt. */
+		readonly streamExpiresAt?: string;
 		readonly scope: WecomScopeV1;
 		readonly replyHandle: string;
 		readonly text: string;
@@ -1093,9 +1103,9 @@ export interface WecomSendPortV1 {
 		readonly appendToAcceptedStream?: true;
 		/** Reserves a successful steer acknowledgement after the final route and authorization checks. */
 		readonly reserveNativeControl?: () => Promise<WecomBusyNoticeReservationV1>;
-		/** Rechecks the original actor, channel revision and task boundary before an external effect. */
-		readonly revalidate?: () => Promise<boolean>;
-		/** Revalidates each native frame and reserves the waiting frame when final wins the race. */
+		/** Checks original authority and the managed receipt's eligibility and lease. Unavailable can be retried before submission. */
+		readonly revalidate?: () => Promise<boolean | "unavailable">;
+		/** Checks authority, content eligibility and lease for each managed frame, and reserves the waiting frame if needed. */
 		readonly authorizeNativeFrame?: (
 			frame: "waiting" | "final",
 		) => Promise<"allowed" | "denied" | "unavailable">;
@@ -1178,6 +1188,8 @@ export const wecomAttachmentMergedTextV1 =
 export { wecomReplyTimeoutTextV1 } from "./wecom-reply-text.js";
 /** 回复有效期结束前多久领取仍未就绪的回执，用来发送超时提示（#3077）。 */
 export const wecomReplyTimeoutNoticeLeadMsV1 = 30_000;
+/** Fixed Hermes native-stream safety policy with reply keepalive disabled. */
+export const wecomNativeStreamSafeDurationMsV1 = 330_000;
 /**
  * #3377：投递前复核遇到依赖暂时不可用时的有界指数退避（工程 Spec §14.2.4）：首次 1 秒、上限
  * 15 秒。回执每次领取都会推进 fence，因此按 fence 计算，进程重启也不会重新从头密集重试。
@@ -1234,20 +1246,15 @@ export function wecomQueueFullTextV1(queuedCount: number): string {
 		: "Agent 正忙，请稍后重试";
 }
 /**
- * 排队消息未开始即结束时的固定说明。会话不可用时附 `/new` 指引；仍在排队却已到回复时限的
- * 消息按排队超时处理（企微排队期限不晚于回复有效期结束前 30 秒）。
+ * 排队消息未开始即结束时的固定说明。回复窗口到期时，仍在排队的任务可以继续等到原期限。
  */
 function wecomQueueOutcomeTextV1(
 	claim: WecomDeliveryClaimV1,
 ): string | undefined {
 	if (!claim.queue || claim.acceptanceStatus !== "accepted") return undefined;
-	if (
-		(claim.executionStatus === "waiting" &&
-			(!claim.nativeStream || !claim.predecessorStop)) ||
-		claim.queue.failureCode === "TASK_WAIT_TIMEOUT"
-	)
-		return wecomQueueTimeoutTextV1;
 	switch (claim.queue.failureCode) {
+		case "TASK_WAIT_TIMEOUT":
+			return wecomQueueTimeoutTextV1;
 		case "CONVERSATION_UNAVAILABLE":
 			return wecomConversationUnavailableTextV1;
 		case "AGENT_UNAVAILABLE":
@@ -1432,9 +1439,7 @@ export function createWecomDeliveryV1(dependencies: {
 		if (windowNotice)
 			return composeWecomBoundedTextV1({
 				answer: partialWecomAnswerV1(
-					claim.nativeStream
-						? projectWecomVisibleDeltas(claim.textDeltas)
-						: claim.textDeltas.join(""),
+					claim.textDeltas.join(""),
 					dependencies.answerReferences,
 				),
 				answerComplete: !claim.answerTooLong,
@@ -1459,6 +1464,25 @@ export function createWecomDeliveryV1(dependencies: {
 			claim.traceId ?? claim.receiptId,
 		);
 	}
+	async function deferUnsubmittedNotice(
+		claim: WecomDeliveryClaimV1,
+		noticePrepared = true,
+	) {
+		const remaining = Date.parse(claim.replyExpiresAt) - clock();
+		if (noticePrepared && remaining <= 0) {
+			await dependencies.store.finish(claim, "expired_unaccepted");
+			return;
+		}
+		await dependencies.store.defer(
+			claim,
+			Math.min(
+				wecomRevalidationBackoffMsV1(claim.fence),
+				Math.max(0, remaining),
+			),
+			"notice_unsubmitted",
+		);
+	}
+
 	/**
 	 * #3377：有效期结束前 30 秒仍不能完成复核时，改发不含业务内容的固定失败说明（内部错误类，
 	 * 附追踪编号）并结束 stream，不静默过期。Store 只按已持久的事实核对回执、连接持有者与修订；
@@ -1471,7 +1495,7 @@ export function createWecomDeliveryV1(dependencies: {
 	) {
 		const prepared = await dependencies.store.prepareNotice(
 			claim,
-			activeTarget ? "window_notice" : undefined,
+			claim.nativeStream || activeTarget ? "window_notice" : undefined,
 			unsubmitted,
 		);
 		if (prepared === "changed") {
@@ -1479,7 +1503,10 @@ export function createWecomDeliveryV1(dependencies: {
 			return;
 		}
 		if (prepared === "stale") {
-			if (unsubmitted) await dependencies.store.defer(claim, 0, unsubmitted);
+			if (claim.noticeUnsubmitted)
+				await dependencies.store.finish(claim, "expired_unaccepted");
+			else if (unsubmitted)
+				await dependencies.store.defer(claim, 0, unsubmitted);
 			return;
 		}
 		let status: Awaited<ReturnType<WecomSendPortV1["send"]>>;
@@ -1487,6 +1514,9 @@ export function createWecomDeliveryV1(dependencies: {
 			status = await dependencies.sender.send({
 				scope: claim.scope,
 				replyHandle: claim.replyHandle,
+				...(claim.nativeStream
+					? { streamExpiresAt: claim.replyExpiresAt }
+					: {}),
 				text: wecomExecutionFailureTextV1(
 					"internal_error",
 					claim.traceId ?? claim.receiptId,
@@ -1503,6 +1533,13 @@ export function createWecomDeliveryV1(dependencies: {
 		} catch {
 			status = "unknown";
 		}
+		if (
+			claim.nativeStream &&
+			(status === "retry_unsubmitted" || status === "revalidation_unavailable")
+		) {
+			await deferUnsubmittedNotice(claim);
+			return;
+		}
 		await dependencies.store.finish(
 			claim,
 			status === "not_sent"
@@ -1515,7 +1552,7 @@ export function createWecomDeliveryV1(dependencies: {
 					: status,
 		);
 	}
-	async function hasActiveResultRoute(claim: WecomDeliveryClaimV1) {
+	async function resolveActiveResultRoute(claim: WecomDeliveryClaimV1) {
 		return (
 			(await dependencies.sender
 				.resolveActiveCapability?.({
@@ -1524,9 +1561,10 @@ export function createWecomDeliveryV1(dependencies: {
 					replyHandle: claim.replyHandle,
 					kind: "text",
 				})
-				.catch(() => false)) === true
+				.catch(() => "unavailable" as const)) ?? false
 		);
 	}
+
 	async function retryRevalidation(
 		claim: WecomDeliveryClaimV1,
 		expiresAt: number,
@@ -1553,7 +1591,18 @@ export function createWecomDeliveryV1(dependencies: {
 			const claim = await dependencies.store.claim();
 			if (!claim) return false;
 			const expiresAt = Date.parse(claim.replyExpiresAt);
-			const closed = claim.streamClosed === true || expiresAt <= clock();
+			if (claim.noticeUnsubmitted && expiresAt <= clock()) {
+				await dependencies.store.finish(claim, "expired_unaccepted");
+				return true;
+			}
+			if (claim.noticeUnsubmitted === "revalidation") {
+				await deliverRevalidationNotice(claim, false);
+				return true;
+			}
+			const resumingWindowNotice = claim.noticeUnsubmitted === "window";
+			const closed =
+				!resumingWindowNotice &&
+				(claim.streamClosed === true || expiresAt <= clock());
 			const ownsResult =
 				claim.acceptanceStatus === "accepted" &&
 				!claim.merged &&
@@ -1563,8 +1612,16 @@ export function createWecomDeliveryV1(dependencies: {
 				(closed ||
 					claim.answerReady === false ||
 					expiresAt - clock() <= wecomReplyTimeoutNoticeLeadMsV1);
-			const activeTarget =
-				needsCapability && (await hasActiveResultRoute(claim));
+			const capability =
+				needsCapability && (await resolveActiveResultRoute(claim));
+			const activeTarget = capability === true;
+			if (closed && capability === "unavailable") {
+				await dependencies.store.defer(
+					claim,
+					wecomRevalidationBackoffMsV1(claim.fence),
+				);
+				return true;
+			}
 			if (closed && !activeTarget) {
 				await dependencies.store.finish(claim, "expired");
 				return true;
@@ -1623,11 +1680,12 @@ export function createWecomDeliveryV1(dependencies: {
 			// 排队消息未开始即结束（含排队到回复时限）时给出排队结果，不按回复超时处理（§12.5）。
 			const queueOutcome = wecomQueueOutcomeTextV1(claim);
 			const timedOut =
-				claim.acceptanceStatus === "accepted" &&
-				!supplement &&
-				!merged &&
-				claim.answerReady === false &&
-				queueOutcome === undefined;
+				resumingWindowNotice ||
+				(claim.acceptanceStatus === "accepted" &&
+					!supplement &&
+					!merged &&
+					claim.answerReady === false &&
+					queueOutcome === undefined);
 			if (timedOut && active) {
 				await dependencies.store.defer(
 					claim,
@@ -1652,11 +1710,11 @@ export function createWecomDeliveryV1(dependencies: {
 							: "请到平台查看任务状态或结果"
 					}`
 				: undefined;
-			const windowNotice = timedOut
-				? activeTarget
-					? "当前回复窗口已结束，任务继续处理，完成后将在本会话发送最终结果"
-					: wecomReplyTimeoutTextV1
-				: undefined;
+			const windowNotice = activeTarget
+				? claim.answerReady === true
+					? "当前回复窗口已结束，最终结果将在本会话发送"
+					: "当前回复窗口已结束，任务继续处理，完成后将在本会话发送最终结果"
+				: wecomReplyTimeoutTextV1;
 			const answered =
 				claim.acceptanceStatus === "accepted" &&
 				!supplement &&
@@ -1665,13 +1723,18 @@ export function createWecomDeliveryV1(dependencies: {
 				queueOutcome === undefined &&
 				claim.executionStatus === "completed";
 			// 补充指令结果、合并说明与排队结果优先，其余按回执状态与执行结果组合（#3437、#3374、#3376、#3377）。
-			let text =
-				supplementText ??
-				(merged
-					? claim.mergedIntoAttachment
-						? "已合并处理，回复见本批最后一条附件消息"
-						: wecomAttachmentMergedTextV1
-					: (queueOutcome ?? stoppingNotice ?? replyText(claim, windowNotice)));
+			let text = resumingWindowNotice
+				? (stoppingNotice ?? windowNotice)
+				: (supplementText ??
+					(merged
+						? claim.mergedIntoAttachment
+							? "已合并处理，回复见本批最后一条附件消息"
+							: wecomAttachmentMergedTextV1
+						: (queueOutcome ??
+							stoppingNotice ??
+							(claim.nativeStream && timedOut
+								? windowNotice
+								: replyText(claim, timedOut ? windowNotice : undefined)))));
 			// #3229：只有完成的回答带结果文件。先规划哪些文件会发送（文本先于媒体），再把回答中的
 			// `sandbox:` 引用改写为文件名与说明；不支持媒体的回复方式去掉结果文件，文本照常发送。
 			let media: readonly WecomOutboundMediaV1[] = [];
@@ -1701,18 +1764,29 @@ export function createWecomDeliveryV1(dependencies: {
 				return true;
 			}
 			const intent = active ? "active" : timedOut ? "window_notice" : undefined;
-			const prepared = intent
-				? await dependencies.store.prepare(
-						claim,
-						current.authority,
-						media,
-						intent,
-					)
-				: await dependencies.store.prepare(claim, current.authority, media);
-			if (!prepared) return true;
-			const revalidate = async () =>
-				sameAuthority(claim, await authorizeClaim(claim)) &&
-				(await dependencies.store.maySendContent(claim));
+			const nativeWindowNotice =
+				claim.nativeStream && intent === "window_notice";
+			const prepared = await (intent
+				? dependencies.store.prepare(claim, current.authority, media, intent)
+				: dependencies.store.prepare(claim, current.authority, media)
+			).catch((error: unknown) => {
+				if (!nativeWindowNotice) throw error;
+				return false;
+			});
+			if (!prepared) {
+				if (nativeWindowNotice)
+					await deferUnsubmittedNotice(claim, resumingWindowNotice);
+				return true;
+			}
+			const revalidate = async (reserveWaitingFrame?: true) => {
+				const authorization = await authorizeClaim(claim);
+				if (claim.nativeStream && authorization.outcome === "unavailable")
+					return "unavailable" as const;
+				return (
+					sameAuthority(claim, authorization) &&
+					(await dependencies.store.maySendContent(claim, reserveWaitingFrame))
+				);
+			};
 			let status: Awaited<ReturnType<WecomSendPortV1["send"]>>;
 			try {
 				status = await dependencies.sender.send({
@@ -1721,8 +1795,11 @@ export function createWecomDeliveryV1(dependencies: {
 					text,
 					...(active ? { activeChannelRevision: claim.channelRevision } : {}),
 					...(emptyNativeAnswer ? { closeEmptyStream: true as const } : {}),
-					...(stoppingNotice && !active
-						? { appendToAcceptedStream: true as const }
+					...(claim.nativeStream && !active
+						? {
+								streamExpiresAt: claim.replyExpiresAt,
+								...(timedOut ? { appendToAcceptedStream: true as const } : {}),
+							}
 						: {}),
 					...(steer && reserveBusyNotice
 						? { reserveNativeControl: () => reserveBusyNotice(steer) }
@@ -1730,17 +1807,12 @@ export function createWecomDeliveryV1(dependencies: {
 					...(claim.nativeStream && answered && !active
 						? {
 								authorizeNativeFrame: async (frame) => {
-									const authorization = await authorizeClaim(claim);
-									if (authorization.outcome === "unavailable")
-										return "unavailable";
-									if (!sameAuthority(claim, authorization)) return "denied";
 									try {
-										return (await dependencies.store.maySendContent(
-											claim,
+										const decision = await revalidate(
 											frame === "waiting" ? true : undefined,
-										))
-											? "allowed"
-											: "denied";
+										);
+										if (decision === "unavailable") return decision;
+										return decision ? "allowed" : "denied";
 									} catch {
 										return "unavailable";
 									}
@@ -1752,33 +1824,47 @@ export function createWecomDeliveryV1(dependencies: {
 			} catch {
 				status = "unknown";
 			}
-			if (status === "revalidation_unavailable") {
+			if (
+				nativeWindowNotice &&
+				(status === "retry_unsubmitted" ||
+					status === "revalidation_unavailable")
+			) {
+				await deferUnsubmittedNotice(claim);
+				return true;
+			}
+			if (status === "revalidation_unavailable" && !active) {
 				await retryRevalidation(
 					claim,
 					expiresAt,
-					() => (needsCapability ? activeTarget : hasActiveResultRoute(claim)),
+					async () =>
+						needsCapability
+							? activeTarget
+							: (await resolveActiveResultRoute(claim)) === true,
 					"unsubmitted",
 				);
 				return true;
 			}
 			if (status === "stream_ack_unknown") {
-				await dependencies.store.defer(claim, 0, "stream_ack_unknown");
+				if (intent === "window_notice")
+					await dependencies.store.finish(claim, "failed");
+				else await dependencies.store.defer(claim, 0, "stream_ack_unknown");
 				return true;
 			}
-			if (status === "retry_unsubmitted") {
+			if (
+				status === "retry_unsubmitted" ||
+				status === "revalidation_unavailable"
+			) {
+				const delay = wecomRevalidationBackoffMsV1(claim.fence);
 				await dependencies.store.defer(
 					claim,
-					Math.min(
-						wecomRevalidationBackoffMsV1(claim.fence),
-						Math.max(1, expiresAt - clock()),
-					),
+					active ? delay : Math.min(delay, Math.max(1, expiresAt - clock())),
 					"unsubmitted",
 				);
 				return true;
 			}
 			// 文本未明确受理时不发送媒体，ACK 丢失保持 unknown。
 			if (status === "sent" && media.length)
-				status = await deliverMedia(claim, media, revalidate, active);
+				status = await deliverMedia(claim, media, active);
 			await dependencies.store.finish(
 				claim,
 				status === "not_sent"
@@ -1902,9 +1988,11 @@ export function createWecomDeliveryV1(dependencies: {
 	async function deliverMedia(
 		claim: WecomDeliveryClaimV1,
 		media: readonly WecomOutboundMediaV1[],
-		revalidate: () => Promise<boolean>,
 		active: boolean,
 	): Promise<"sent" | "unknown"> {
+		const revalidate = async () =>
+			sameAuthority(claim, await authorizeClaim(claim)) &&
+			(await dependencies.store.maySendContent(claim, "media"));
 		const { conversationId, executionId } = claim;
 		const sendMedia = dependencies.sender.sendMedia;
 		if (!conversationId || !executionId || !sendMedia) return "unknown";

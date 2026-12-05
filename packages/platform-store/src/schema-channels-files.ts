@@ -62,6 +62,12 @@ export const wecomReceipts = platformSchema.table(
 			.notNull()
 			.default(false),
 		controlFrameCount: integer("control_frame_count").notNull().default(0),
+		streamStartedAt: timestamp("stream_started_at", { withTimezone: true }),
+		queueReplyLimited: boolean("queue_reply_limited").notNull().default(false),
+		streamRevalidationNotice: boolean("stream_revalidation_notice"),
+		providerReplyExpiresAt: timestamp("provider_reply_expires_at", {
+			withTimezone: true,
+		}),
 	},
 	(table) => [
 		check(

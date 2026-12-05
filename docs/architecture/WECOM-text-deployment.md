@@ -146,6 +146,9 @@ SDK 自动重连、重试或队列不能突破已持久化的发送状态。批�
 - 合并的静默窗口与长片段判定按工程 Spec 的固定来源；实现 Conformance 还须固定批次总等待、输入/字节上限，
   以持续输入证明不会无限延长，并验证重启、控制命令和授权变化边界。
 
+Worker 长连接配置可用 `wecom.connections.protocolWindowMs` 设置从原始入站时点起算的实测较短回复预算（毫秒）。
+默认入站预算为 540 秒。首帧预留后另按固定 330 秒安全策略取较早截止；两者均独立于任务期限。
+
 某一 stream 过期不等于整个结果回执过期；窗口结束说明也不等于业务 final 已发送。
 主动结果的现场记录挂载为部署方只读 JSON 数组。API 的 `wecom.activeResultEvidenceFile` 和 Worker 的
 `wecom.connections.activeResultEvidenceFile` 指向同一组记录。Worker 为受管自建应用自动接入该文件。自定义发送器将

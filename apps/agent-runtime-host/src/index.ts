@@ -1564,6 +1564,10 @@ export async function assembleRuntimeHost(
 							publicKey,
 							quiesce: () => driver.quiesceWorkspaceCheckpoint(),
 							verifyQuiescence: assertPiCompanionQuiescentV1,
+							...(environment.AGENT_INFRA_RUNTIME_CHECKPOINT_NAMESPACE ===
+								"agent-infra-preview-p1" && {
+								podLossAcceptanceDirectory: "/tmp/pi-checkpoint-4992",
+							}),
 						});
 					})();
 		const host = await RuntimeHost.open({
