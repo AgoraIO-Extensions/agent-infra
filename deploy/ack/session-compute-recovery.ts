@@ -67,11 +67,7 @@ export function readSdkSessionRecoveryConfiguration(
 	const spec = deployment.worker.spec.template.spec;
 	const workers = spec.containers.filter((candidate: {name: string}) => candidate.name === "platform-worker");
 	assert(workers.length === 1 && workers[0].image.endsWith("/platform-worker@" + workerDigest));
-	const mount = workers[0].volumeMounts.filter((candidate: {mountPath: string}) => candidate.mountPath === "/var/run/agent-infra/deployment");
-	assert(mount.length === 1 && mount[0].readOnly === true && !mount[0].subPath && !mount[0].subPathExpr);
-	const mounted = spec.volumes.filter((candidate: {name: string}) => candidate.name === mount[0].name);
-	const inspected = configurationMount(spec, "worker");
-	assert(mounted.length === 1 && mounted[0].secret?.secretName === inspected.name && !mounted[0].secret.items);
+	const inspected = workerCapacityMount(spec);
 	const secrets = deployment.documents.filter(doc => doc.kind === "Secret" && doc.metadata?.name === inspected.name &&
 		(!doc.metadata.namespace || doc.metadata.namespace === namespace));
 	assert(secrets.length === 1 && secrets[0].immutable === true);
@@ -81,6 +77,18 @@ export function readSdkSessionRecoveryConfiguration(
 	const policy = JSON.parse(declaration.toString("utf8"));
 	assert(policy.schemaVersion === 1 && !policy.sessionRuntimePlacement && !policy.codexSessionExecutor);
 	return { source, sdkDigest: sdkDigest!, workerDigest, policy, declaration, secret };
+}
+
+function workerCapacityMount(spec: any) {
+	const workers = spec.containers.filter((candidate: {name: string}) => candidate.name === "platform-worker");
+	assert(workers.length === 1);
+	const mount = workers[0].volumeMounts.filter((candidate: {mountPath: string}) => candidate.mountPath === "/var/run/agent-infra/deployment");
+	assert(mount.length === 1 && mount[0].readOnly === true && !mount[0].subPath && !mount[0].subPathExpr);
+	const mounted = spec.volumes.filter((candidate: {name: string}) => candidate.name === mount[0].name);
+	const inspected = configurationMount(spec, "worker");
+	assert(mounted.length === 1 && mounted[0].secret?.secretName === inspected.name && !mounted[0].secret.items &&
+		mounted[0].secret.optional !== true, "SESSION_RECOVERY_MOUNT_DRIFT");
+	return inspected;
 }
 
 type RecoveryConfiguration = ReturnType<typeof readSdkSessionRecoveryConfiguration>;
@@ -210,8 +218,8 @@ export function confirmLiveSdkSessionRecovery(
 	const expectedSpec = expected.worker.spec.template.spec;
 	const actualSpec = namedWorker.spec.template.spec;
 	assert.deepEqual(codexAcsPlacementV1(namedWorker, namespace), codexAcsPlacementV1(expected.worker, namespace));
-	const mount = configurationMount(expectedSpec, "worker");
-	assert.deepEqual(configurationMount(actualSpec, "worker"), mount);
+	const mount = workerCapacityMount(expectedSpec);
+	assert.deepEqual(workerCapacityMount(actualSpec), mount);
 	const target = expected.documents.find(doc => doc.kind === "Secret" && doc.metadata.name === mount.name);
 	const secret = get("secret", mount.name);
 	assert(target?.immutable === true && secret.immutable === true);

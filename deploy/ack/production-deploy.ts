@@ -687,15 +687,13 @@ function releaseManifest(context: Context, revision: number): string {
 
 async function prepareRollback(context: Context): Promise<void> {
 	const { current, target } = context.rollbackValues!;
-	const currentSessions = current.sessionRuntimeScheduling;
-	const targetSessions = target?.sessionRuntimeScheduling;
-	if (selectsAcsSessions(currentSessions) || selectsAcsSessions(targetSessions) || carriesAcsSessions(current)) {
+	if (selectsAcsSessions(current) || selectsAcsSessions(target) || carriesAcsSessions(current)) {
 		const namespace = context.lane!.namespace;
 		const departing = releaseManifest(context, context.selectedRevision!);
 		const restored = releaseManifest(context, context.inputs.revision!);
 		const recovery = await import("./session-compute-recovery.ts");
 		const acceptsAcs = recovery.sessionRecoveryDeployment(restored, namespace)?.admission?.includes("acs");
-		if (!acceptsAcs && !selectsAcsSessions(currentSessions) && carriesAcsSessions(current)) {
+		if (!acceptsAcs && !selectsAcsSessions(current) && carriesAcsSessions(current)) {
 			const retain = retainedSessionRecovery(context, recovery, departing, current);
 			if (!retain) {
 				recordSessionRecovery(context);
@@ -752,14 +750,19 @@ async function sdkSessionRecoveryAdoptionVerifier(context: Context): Promise<imp
 	};
 }
 
-function selectsAcsSessions(settings: {enabled?: boolean; compute?: string} | undefined) {
-	return settings?.enabled === true && settings.compute === "acs";
+function eciAgentSessionScheduling(values: any) {
+	const agent = values?.agentWorkloadScheduling;
+	const sessions = values?.sessionRuntimeScheduling;
+	if (agent?.enabled === true && agent.compute === "acs") return;
+	if (sessions?.enabled === true) return sessions;
+}
+
+function selectsAcsSessions(values: any) {
+	return eciAgentSessionScheduling(values)?.compute === "acs";
 }
 
 function carriesAcsSessions(values: any) {
-	const sessions = values?.sessionRuntimeScheduling;
-	return values?.agentWorkloadScheduling?.compute !== "acs" &&
-		sessions?.enabled === true && sessions.retainBothComputes === true;
+	return eciAgentSessionScheduling(values)?.retainBothComputes === true;
 }
 
 function retainedSessionRecovery(
@@ -797,23 +800,21 @@ function recordSessionRecovery(
 	}
 }
 
-const sessionRecoveryApproval = "session-compute-recovery";
-
 async function prepareDeploySessionRecovery(context: Context, manifest: string) {
 	const recovery = await import("./session-compute-recovery.ts");
 	const namespace = context.lane!.namespace;
 	const candidateManifest = readFileSync(manifest, "utf8");
 	const candidate = recovery.sessionRecoveryDeployment(candidateManifest, namespace);
-	const current = context.liveValues?.sessionRuntimeScheduling;
-	const fromAcs = selectsAcsSessions(current) || carriesAcsSessions(context.liveValues);
+	const current = context.liveValues;
+	const fromAcs = selectsAcsSessions(current) || carriesAcsSessions(current);
 	const scopedCandidate = candidate?.agent === "eci" &&
 		(candidate.session === "acs" || candidate.admission?.includes("acs"));
 	if (!fromAcs && !scopedCandidate) {
 		recordSessionRecovery(context);
 		return;
 	}
-	if (!scopedCandidate && !selectsAcsSessions(current) && carriesAcsSessions(context.liveValues)) {
-		const check = () => retainedSessionRecovery(context, recovery, releaseManifest(context, context.selectedRevision!), context.liveValues);
+	if (!scopedCandidate && !selectsAcsSessions(current) && carriesAcsSessions(current)) {
+		const check = () => retainedSessionRecovery(context, recovery, releaseManifest(context, context.selectedRevision!), current);
 		if (!check()) {
 			recordSessionRecovery(context);
 			return {
@@ -1250,15 +1251,16 @@ function preparation(context: Context) {
 	// including when diff is proposing a dual-compute candidate over a single-compute
 	// release. The recovery helper independently verifies the policy and binding.
 	const rendered = readFileSync(manifest, "utf8");
-	if (!context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE &&
-		rendered.includes(`${context.lane!.namespace}-session-network-compute`) &&
-		rendered.includes(') in ["eci","acs"]')) {
+	const dualSessionAdmission = rendered.includes(`${context.lane!.namespace}-session-network-compute`) &&
+		rendered.includes(') in ["eci","acs"]');
+	if (!context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE && dualSessionAdmission) {
 		prepareNetworkPolicyVerifier(context);
 		if (!writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
 	}
-	// The selected App's ACS cache-status loader imports the same runner to
-	// compare the resource tuple before deciding whether measurement is needed.
-	if (/^\s*- name: AGENT_INFRA_SESSION_RUNTIME_PLACEMENT\s*$/mu.test(rendered)) buildReleaseRuntime();
+	// The ACS cache-status loader and dual-compute verification import the selected
+	// App's runner even when the cache is complete and the default compute is ECI.
+	if (dualSessionAdmission ||
+		/^\s*- name: AGENT_INFRA_SESSION_RUNTIME_PLACEMENT\s*$/mu.test(rendered)) buildReleaseRuntime();
 	const status = () => parseStatus(capture(context, process.execPath, [
 		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status", "--rendered", manifest,
 	], { secret: true }));
@@ -2496,7 +2498,6 @@ async function plan(context: Context): Promise<void> {
 		const history = await historyReceiptVerifier(context, preflight!.manifest);
 		const sessionRecovery = await prepareDeploySessionRecovery(context, preflight!.manifest);
 		reasons = gate(context,!preflight?.ready);
-		if (sessionRecovery) reasons.push(sessionRecoveryApproval);
 		if (preflight?.ready) {
 			if (history || sessionRecovery) {
 				const full = captureProductionDiff(context);
@@ -2563,10 +2564,7 @@ async function apply(context: Context): Promise<void> {
 	const admitWrite = (pending = false) => {
 		if (command === "deploy") prepareRelease(context, context.lane!);
 		const currentReasons = command === "deploy" ? gate(context, pending) : publicationRollback(context);
-		if (sessionRecovery) {
-			currentReasons.push(sessionRecoveryApproval);
-			sessionRecovery.confirm();
-		}
+		sessionRecovery?.confirm();
 		context.receipt.approval = { ...planApproval(command, currentReasons), approved };
 		const refused = admissionError({ command, approved, plannedReasons, currentReasons });
 		if (refused) throw new DeployError("DEPLOY_APPROVAL_REQUIRED", refused);
@@ -2601,7 +2599,7 @@ async function apply(context: Context): Promise<void> {
 			const approvalFile = join(mkdtempSync(join(context.work, "approval-")), "plan.json");
 			writeFileSync(approvalFile, JSON.stringify({
 				currentRevision: context.selectedRevision === 0 ? null : context.selectedRevision,
-				approvalReasons: approved ? plannedReasons.filter(reason => reason !== sessionRecoveryApproval) : [],
+				approvalReasons: approved ? plannedReasons : [],
 			}), { mode: 0o400, flag: "wx" });
 			context.env.AGENT_INFRA_DEPLOY_APPROVAL_FILE = approvalFile;
 			const preflight = preparation(context);
