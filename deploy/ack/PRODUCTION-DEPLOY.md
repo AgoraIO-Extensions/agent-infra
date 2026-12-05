@@ -40,6 +40,22 @@ Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment �
 它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
 回执显示已验证的实际主体数、通过的模板数及四模板业务结论。
 
+## 续做已应用部署的模板发布
+
+原正式运行在 Helm upgrade 和 smoke 成功后中断于激活时，部署负责人可按原运行续做。
+
+```bash
+gh workflow run deploy-production.yml --ref main -f command=deploy -f resume=<原运行ID>/<原attempt>
+```
+
+恢复输入只接受原运行和 attempt。Plan 使用原 GitHub 制品、原审批、受保护运行日志及原 Helm
+revision 证明部署来源，回读现有服务和模板发布状态。Apply 沿相同审批条件复检，并用原发布 ID
+接续仍为 prepared 的记录。回执分别记录原 Helm 与 smoke、模型测量的来源、各模板的持久状态及
+最终远程 verify。模板发布仍在处理或部分完成时，回执保留实际状态，业务签收按原验收流程进行。
+
+原生制品过期、历史被替换、当前部署或发布凭据有偏差时停止。当前远程 verify 会读取运行中
+Worker 的配置。生产身份缺少该入口的既有权限时，同样在激活前停止。
+
 ## 历史撤销回执 bundle
 
 Connection 发布负责人按[历史回执合同](../../docs/architecture/SPEC-connection-historical-revocation-receipt.md#3-受控交付与-platform-归档)

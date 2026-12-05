@@ -98,7 +98,7 @@ function expectedConfig(base: string) {
 	return base.slice(0, -2) + listener + "}\n";
 }
 
-function closeToManifest(actual: unknown, expected: unknown): boolean {
+export function closeToManifest(actual: unknown, expected: unknown): boolean {
 	if (expected === null || typeof expected !== "object") return isDeepStrictEqual(actual, expected);
 	if (Array.isArray(expected)) return Array.isArray(actual) && actual.length === expected.length && expected.every((item, index) => closeToManifest(actual[index], item));
 	return typeof actual === "object" && actual !== null && Object.entries(expected).every(([key, value]) => closeToManifest((actual as Record<string, unknown>)[key], value));

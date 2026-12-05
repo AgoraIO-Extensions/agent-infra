@@ -2,13 +2,15 @@ import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
+import { previewArtifactReader } from "../release/preview-artifact.ts";
+import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
 
 // In-cluster deploy executor of the production lane (workflow Spec §10.3). It runs the Helm
 // deployment repository's own entry (`agent-infra/deploy.sh prod <command>`) on an ephemeral ACK
@@ -25,7 +27,7 @@ import { planFromPublication, validatePublicationRun } from "../release/image-mi
 export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback"] as const;
 export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
-export type Inputs = { command: Command; helmCommit?: string; revision?: number; version?: string };
+export type Inputs = { command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number } };
 export type Step = { name: string; exitCode: number; seconds: number };
 export type MigrationState = { pending: number; databaseAhead: boolean } | { unreadable: true };
 export type ImageCheck = {
@@ -65,6 +67,13 @@ export type Receipt = {
 	gate?: { rolls: string[]; activeExecutions: number | null; migrations: Record<string, MigrationState> };
 	accept?: AcceptanceResult;
 	preflight?: "reuse" | "import" | "required" | "measured";
+	recovery?: {
+		original: { run: number; attempt: number; executor: string; helmCommit: string; artifacts: Array<{ id: number; digest: string }> };
+		helm: ReturnType<typeof restorePublicationPlan>["helm"];
+		measurement: ReturnType<typeof restorePublicationPlan>["measurement"];
+		publications: PublicationObservation[];
+		verify?: "passed" | "failed";
+	};
 	images?: ImageCheck;
 	imageCaches?: ImageCaches;
 	log?: string;
@@ -108,6 +117,10 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	if (helmCommit !== "" && !sha40.test(helmCommit)) throw new DeployError("DEPLOY_INPUT_INVALID", "helm_commit must be a full lowercase 40-hex commit");
 	const revision = env.DEPLOY_REVISION ?? "";
 	const version = env.DEPLOY_VERSION ?? "";
+	const recovery = env.DEPLOY_RESUME ?? "";
+	const resume = /^([1-9]\d{0,14})\/([1-9]\d{0,5})$/u.exec(recovery);
+	if (recovery && (!resume || command !== "deploy" || helmCommit || version || revision))
+		throw new DeployError("DEPLOY_INPUT_INVALID", "resume requires deploy and the original run/attempt, with no target overrides");
 	if (version && (!/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(version) || !["diff", "deploy"].includes(command)))
 		throw new DeployError("DEPLOY_INPUT_INVALID", "version must be vX.Y.Z and is only for diff or deploy");
 	if (command === "rollback" && !/^[1-9]\d{0,8}$/u.test(revision))
@@ -117,6 +130,7 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 		command: command as Command,
 		...(helmCommit ? { helmCommit } : {}),
 		...(version ? { version } : {}),
+		...(resume ? { resume: { run: Number(resume[1]), attempt: Number(resume[2]) } } : {}),
 		...(command === "rollback" ? { revision: Number(revision) } : {}),
 	};
 }
@@ -376,6 +390,14 @@ export function summaryMarkdown(receipt: Receipt): string {
 	for (const step of receipt.steps) lines.push(`| Step ${step.name} | exit ${step.exitCode}, ${step.seconds}s |`);
 	if (receipt.command === "rollback" && receipt.phase === "apply" && receipt.passed)
 		lines.push(`| Next | revert the deployment repository commits made after revision ${receipt.revisionAfter ?? "unknown"}, then run diff |`);
+	if (receipt.recovery) {
+		const { original, helm, measurement, publications, verify } = receipt.recovery;
+		lines.push(`| Original production run/attempt | ${original.run}/${original.attempt} |`,
+			`| Original Helm upgrade and smoke | ${helm.from} → ${helm.to}, ${helm.smoke} |`,
+			`| Original measurement | ${measurement.outcome} (${measurement.sha256}) |`,
+			...publications.map(item => `| Publication ${item.publicationId} | ${item.status} (${item.action}) |`),
+			`| Final remote verify | ${verify ?? "pending"} |`);
+	}
 	if (receipt.preflight) lines.push(`| Template preflight | ${receipt.preflight === "required" ? "required; final diff follows measurement" : receipt.preflight} |`);
 	if (receipt.log) lines.push(`| Command output | Secret ${receipt.logNamespace ?? secretNamespace}/${receipt.log} |`);
 	if (receipt.error) lines.push(`| Error | ${receipt.error.replaceAll("|", "\\|")} |`);
@@ -689,7 +711,7 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	}
 	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _env, ...publication } = release;
 	bindReleasePlan(context, active.revision, publication);
-	if (context.phase === "plan" && command === "deploy") {
+	if (context.phase === "plan" && command === "deploy" && !context.inputs.resume) {
 		// Only the public source and digests of the selected workload roles leave the runner.
 		const manifests = Object.fromEntries(Object.entries(manifestKeys).map(([name, roles]) => [name, {
 			commitSha: release.source.sha,
@@ -769,9 +791,9 @@ function connect(context: Context): void {
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
 	context.initialLogNamespace = resolveLogNamespace(context);
 
-	const readsNetworkEvidence = writes(context.inputs.command) || context.inputs.command === "diff";
+	const readsNetworkEvidence = !context.inputs.resume && (writes(context.inputs.command) || context.inputs.command === "diff");
 	const readsAcceptance = context.inputs.command === "accept" ||
-		(context.inputs.command === "deploy" && context.phase === "apply");
+		(context.inputs.command === "deploy" && context.phase === "apply" && !context.inputs.resume);
 	const keys = [
 		"helm-repository", "helm-deploy-key", "known-hosts",
 		...(readsNetworkEvidence ? Object.values(networkEvidenceFiles) : []),
@@ -804,7 +826,7 @@ function connect(context: Context): void {
 	for (const name of Object.keys(networkEvidenceFiles)) delete context.env[name];
 	if (readsNetworkEvidence)
 		context.networkEvidence = Object.fromEntries(Object.values(networkEvidenceFiles).map(key => [key, value(key)]));
-	if (writes(context.inputs.command)) prepareNetworkPolicyVerifier(context);
+	if (writes(context.inputs.command) && !context.inputs.resume) prepareNetworkPolicyVerifier(context);
 	if (writes(context.inputs.command)) {
 		const workspace = context.env.GITHUB_WORKSPACE!;
 		const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
@@ -863,7 +885,7 @@ function connect(context: Context): void {
 	context.lane = { release: productionNamespace, namespace: productionNamespace, helmHistoryNamespace };
 	context.env.AGENT_INFRA_HELM_HISTORY_NAMESPACE = helmHistoryNamespace;
 	prepareRelease(context, context.lane);
-	if (context.inputs.command === "verify" && context.liveEnvironmentCommit && context.liveEnvironmentCommit !== main) {
+	if ((context.inputs.command === "verify" || context.inputs.resume) && context.liveEnvironmentCommit && context.liveEnvironmentCommit !== main) {
 		capture(context, "git", ["-C", context.helm, "fetch", "--quiet", "--depth", "1", "origin", context.liveEnvironmentCommit]);
 		capture(context, "git", ["-C", context.helm, "restore", "--worktree", "--source", context.liveEnvironmentCommit, "--", "agent-infra/environments/prod"]);
 		lane = JSON.parse(readFileSync(laneFile, "utf8"));
@@ -878,7 +900,7 @@ function connect(context: Context): void {
 	const checkoutSha = sourceCheckoutSha(context.inputs.command, sourceSha, context.env.GITHUB_SHA);
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), checkoutSha, context.source]);
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
-	if (context.inputs.command === "diff" || context.inputs.command === "deploy") {
+	if (context.inputs.command === "diff" || (context.inputs.command === "deploy" && !context.inputs.resume)) {
 		const path = "deploy/ack/chart/files/template-publication.mjs";
 		const git = (args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", context.source, ...args]);
 		if (git(["ls-tree", checkoutSha, "--", path])) {
@@ -921,7 +943,7 @@ function preparation(context: Context) {
 	const stored = unpack(encoded);
 	// Use the selected release's actual Worker manifest for both cache selection and measurement.
 	const manifest = join(context.work, "preflight-worker.yaml");
-	if (context.inputs.command === "verify") {
+	if (context.inputs.command === "verify" || context.inputs.resume) {
 		const lane = context.lane!;
 		if (!context.selectedRevision) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "no deployed revision to verify");
 		const deployed = capture(context, "helm", ["get", "manifest", lane.release, "-n", lane.helmHistoryNamespace ?? lane.namespace, "--revision", String(context.selectedRevision)], { secret: true });
@@ -932,7 +954,7 @@ function preparation(context: Context) {
 	const status = () => parseStatus(capture(context, process.execPath, [
 		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status", "--rendered", manifest,
 	], { secret: true }));
-	const verifying = context.inputs.command === "verify";
+	const verifying = context.inputs.command === "verify" || Boolean(context.inputs.resume);
 	const archived = unpack(context.livePreflightArchive);
 	const live = context.livePreflight ?? {};
 	const matchesLive = (files: Record<string, string>, keys: string[]) =>
@@ -1205,10 +1227,110 @@ exec "$AGENT_INFRA_FORMAL_HELM" "$@"
 	}
 }
 
+async function recoverPublication(context: Context) {
+	const lane = context.lane!;
+	const reference = context.inputs.resume!;
+	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
+	const original = originalPublicationRun(reference, reader);
+	const identity = context.env.AGENT_INFRA_PRODUCTION_IDENTITY;
+	if (original.identity !== identity) throw new DeployError("DEPLOY_IDENTITY_CHANGED", "current identity differs from the original approved deployment");
+	const planner = fileURLToPath(new URL("./template-publication-deploy.ts", import.meta.url));
+	if (capture(context, "git", ["hash-object", "--no-filters", planner]).trim() !== original.planner)
+		throw new DeployError("DEPLOY_RECOVERY_SOURCE_CHANGED", "the original publication plan uses a different planner");
+	// The existing verification command uses the current trusted private script and the deployed revision's inputs.
+	const privateScript = (sha: string) => capture(context, "git", ["-C", context.helm, "ls-tree", sha, "--", "agent-infra/deploy.sh"]);
+	const originalScript = privateScript(original.plan.helmCommit);
+	if (!originalScript || originalScript !== privateScript("HEAD"))
+		throw new DeployError("DEPLOY_RECOVERY_SOURCE_CHANGED", "the original private deploy entry differs from the current trusted entry");
+
+	const originalLogName = `deploy-log-${reference.run}-${reference.attempt}-apply`;
+	const originalLogNamespace = original.apply.logNamespace;
+	if (original.apply.log !== originalLogName || !originalLogNamespace ||
+		![secretNamespace, logNamespace].includes(originalLogNamespace))
+		throw new DeployError("DEPLOY_RECOVERY_EVIDENCE_MISSING", "original protected Apply log reference is invalid");
+	const log = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "-n", originalLogNamespace,
+		"get", "secret", originalLogName, "-o", "json"], { secret: true }));
+	const protectedLog = gunzipSync(Buffer.from(log.data?.["output.log.gz"] ?? "", "base64"), { maxOutputLength: 64 * 1024 * 1024 }).toString();
+	const upgrade = protectedLog.lastIndexOf('$ deploy.sh prod deploy\n');
+	const smoke = /TEST SUITE:[ \t]+agent-infra-smoke\r?\nLast Started:[^\n]+\nLast Completed:[^\n]+\nPhase:[ \t]+Succeeded\r?\nPRODUCTION_PUBLICATION_CHANNEL_UNAVAILABLE\r?\n/u;
+	if (upgrade < 0 || !smoke.test(protectedLog.slice(upgrade)))
+		throw new DeployError("DEPLOY_RECOVERY_EVIDENCE_MISSING", "original Apply log does not show failure after successful Helm smoke");
+
+	const readRelease = (revision: number) => JSON.parse(capture(context, "helm", ["status", lane.release, "-n", lane.helmHistoryNamespace,
+		"--revision", String(revision), "-o", "json"], { secret: true }));
+	const latest = readHistory(context, 2);
+	if (!latest || latest.at(-1)?.revision !== original.apply.revisionAfter ||
+		latest.at(-2)?.revision !== original.plan.revisionBefore || context.selectedRevision !== original.apply.revisionAfter)
+		throw new DeployError("DEPLOY_RELEASE_MOVED", "the original deployment is no longer the latest production revision");
+	const restored = restorePublicationPlan(original, readRelease(original.plan.revisionBefore), readRelease(original.apply.revisionAfter));
+	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _environment, ...deployed } =
+		validateDeploymentRelease(JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8")));
+	if (!isDeepStrictEqual(deployed, tagRelease(context, original.plan.version)))
+		throw new DeployError("DEPLOY_RECOVERY_SOURCE_CHANGED", "deployed image receipts differ from the original published attempt");
+	requireOriginalImages([original.plan, original.apply],
+		Object.values(deployed.manifests).flatMap(manifest => Object.values(manifest.images)));
+	context.receipt.revisionBefore = restored.helm.to;
+	const recovery = {
+		original: { ...reference, executor: original.executor, helmCommit: original.plan.helmCommit, artifacts: original.artifacts },
+		helm: restored.helm,
+		measurement: restored.measurement,
+		publications: [],
+	} satisfies NonNullable<Receipt["recovery"]>;
+	context.receipt.recovery = recovery;
+	const binding = createHash("sha256").update(JSON.stringify({
+		...recovery, items: restored.items, manifest: restored.manifestSha256,
+		protectedLog: createHash("sha256").update(protectedLog).digest("hex"),
+	})).digest("hex");
+	context.receipt.approval = { required: original.plan.approval.required, reasons: original.plan.approval.reasons };
+	if (!preparation(context).ready)
+		throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "original deployment lacks the archived verified measurements");
+	const { productionPublicationResume } = await import("./template-publication-run.ts");
+	const apply = context.phase === "apply";
+	if (apply) {
+		if (context.env.PLANNED_PUBLICATION_RESUME !== binding ||
+			context.env.PLANNED_REASONS !== original.plan.approval.reasons.join(","))
+			throw new DeployError("DEPLOY_RELEASE_MOVED", "original deployment proof changed after the recovery plan");
+		const approved = context.env.APPROVAL_RESULT === "success";
+		context.receipt.approval.approved = approved;
+		if (original.plan.approval.required && !approved)
+			throw new DeployError("DEPLOY_APPROVAL_REQUIRED", "the original deployment's approval reasons require production approval");
+	}
+	// The existing remote verifier checks the running Worker's actual configuration and measured profiles.
+	try {
+		const access = capture(context, "kubectl", ["--request-timeout=30s", "auth", "can-i", "create", "pods/exec", "-n", lane.namespace]);
+		if (access.trim() !== "yes") throw new Error();
+	} catch {
+		throw new DeployError("DEPLOY_RECOVERY_VERIFY_UNAVAILABLE", "the current production identity cannot run the existing remote verifier");
+	}
+	required(context, "recovery deployment readback", ["verify"]);
+	if (apply && capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
+		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
+	await productionPublicationResume(context.env.KUBECONFIG!, lane.helmHistoryNamespace,
+		restored.helm.to, restored.manifestSha256, restored.items, status => context.receipt.recovery!.publications.push(status), apply);
+	if (apply) {
+		context.receipt.recovery.verify = "failed";
+		required(context, "verify", ["verify"]);
+		context.receipt.revisionAfter = deployedReleaseRevision(context);
+		if (context.receipt.revisionAfter !== restored.helm.to)
+			throw new DeployError("DEPLOY_RELEASE_MOVED", "production revision moved during final verification");
+		context.receipt.recovery.verify = "passed";
+	} else {
+		output(context, "helm_commit", context.receipt.helmCommit ?? "");
+		output(context, "apply", "true");
+		output(context, "approval_required", String(original.plan.approval.required));
+		output(context, "approval_reasons", original.plan.approval.reasons.join(","));
+		output(context, "publication_resume", binding);
+	}
+}
+
 async function plan(context: Context): Promise<void> {
 	const { command } = context.inputs;
 	context.receipt.revisionBefore = currentRevision(context);
 	let reasons: string[] = [];
+	if (context.inputs.resume) {
+		await recoverPublication(context);
+		return;
+	}
 	if (command === "status") {
 		required(context, "status", ["status"]);
 		const dedicated = context.lane?.helmHistoryNamespace === dedicatedHistoryNamespace;
@@ -1278,6 +1400,10 @@ function retainedBaselineHashes(context: Context): Set<string> {
 async function apply(context: Context): Promise<void> {
 	const { command } = context.inputs;
 	if (!writes(command)) throw new DeployError("DEPLOY_INPUT_INVALID", `${command} has no apply phase`);
+	if (context.inputs.resume) {
+		await recoverPublication(context);
+		return;
+	}
 	const approved = context.env.APPROVAL_RESULT === "success";
 	const plannedReasons = (context.env.PLANNED_REASONS ?? "").split(",").filter(Boolean);
 	context.receipt.revisionBefore = currentRevision(context);

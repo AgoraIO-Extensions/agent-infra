@@ -1,7 +1,11 @@
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { parseAllDocuments } from "yaml";
 import {
+	closeToManifest,
 	deployerOrigin,
 	publicationChannel,
 	publicationCluster,
@@ -14,6 +18,8 @@ import {
 	renderedPolicy,
 	runPublicationPhase,
 } from "./template-publication-deploy.ts";
+
+import { inspectPublicationResume, resumePublicationPhase, type PublicationObservation } from "./production-publication-resume.ts";
 
 const mountedEntry = new URL("./template-publication-deploy.ts", import.meta.url);
 
@@ -60,12 +66,61 @@ export async function main(args: string[], env = process.env) {
 	return signedPhase(cluster, release, phase, items);
 }
 
-async function signedPhase(
-	cluster: ReturnType<typeof publicationCluster>,
-	release: ReturnType<ReturnType<typeof publicationCluster>["readRelease"]>,
-	phase: string,
+type Cluster = ReturnType<typeof publicationCluster>;
+type Release = ReturnType<Cluster["readRelease"]>;
+
+export async function productionPublicationResume(
+	kubeconfig: string,
+	history: string,
+	expectedRevision: number,
+	expectedManifestSha256: string,
 	items: PublicationPlanItem[],
+	observe: (status: PublicationObservation) => void,
+	apply: boolean,
 ) {
+	const cluster = publicationCluster(kubeconfig, history);
+	const release = cluster.readRelease();
+	if (release.version !== expectedRevision ||
+		createHash("sha256").update(release.manifest).digest("hex") !== expectedManifestSha256) throw new Error("deployed revision changed before publication");
+	verifyRecoveryWorkloads(cluster, release.manifest);
+	const { request, targets } = await signedRequest(cluster, release, items);
+	if (apply) await resumePublicationPhase(targets, request, observe);
+	else for (const status of await inspectPublicationResume(targets, request)) observe({ ...status, action: "observed" });
+}
+
+function verifyRecoveryWorkloads(cluster: Cluster, manifest: string) {
+	const definitions = parseAllDocuments(manifest, { logLevel: "silent" }).map(document => document.toJSON());
+	for (const name of ["agent-infra-api", "agent-infra-worker", "agent-infra-web"]) {
+		const expected = definitions.filter(resource => resource?.kind === "Deployment" && resource.metadata?.name === name);
+		const [target] = expected;
+		const live = cluster.get("Deployment", name);
+		const replicas = target?.spec?.replicas;
+		if (expected.length !== 1 || !Number.isSafeInteger(replicas) || replicas < 1 ||
+			live.metadata?.namespace !== "agent-infra" || live.metadata?.deletionTimestamp ||
+			live.status?.observedGeneration !== live.metadata?.generation || live.status?.updatedReplicas !== replicas ||
+			live.status?.readyReplicas !== replicas || live.status?.replicas !== replicas ||
+			!closeToManifest(live.spec?.template, target.spec.template) ||
+			!isDeepStrictEqual(live.spec?.template?.spec?.nodeSelector, target.spec.template.spec?.nodeSelector))
+			throw new Error("production workload differs from the original Helm revision");
+		const component = name === "agent-infra-api" ? "api" : name === "agent-infra-worker" ? "worker" : undefined;
+		if (!component) continue;
+		const configuration = target.spec.template.spec.volumes?.find((volume: { name: string }) => volume.name === `${component}-configuration`)?.secret?.secretName;
+		const secrets = definitions.filter(resource => resource?.kind === "Secret" && resource.metadata?.name === configuration);
+		const [secret] = secrets;
+		if (secrets.length !== 1 || !configuration || secret.immutable !== true)
+			throw new Error("original Helm revision lacks immutable workload configuration");
+		const installed = cluster.get("Secret", configuration);
+		if (installed.immutable !== true || !isDeepStrictEqual(installed.data, secret.data))
+			throw new Error("production configuration differs from the original Helm revision");
+	}
+}
+
+async function signedPhase(cluster: Cluster, release: Release, phase: string, items: PublicationPlanItem[]) {
+	const { request, targets } = await signedRequest(cluster, release, items);
+	return JSON.stringify(await runPublicationPhase(phase, targets, request));
+}
+
+async function signedRequest(cluster: Cluster, release: Release, items: PublicationPlanItem[]) {
 	if (publicationChannel(cluster, release, false) !== "tls") throw new Error();
 	const material = publicationMaterial(cluster, release);
 	const [{ createApiPublicationConfiguration, publicationFetchWithCa }, { createTemplatePublicationServiceTransportV1 }, { TemplatePublicationStatusV1Schema }] =
@@ -82,8 +137,7 @@ async function signedPhase(
 		parseStatus: (payload: unknown) => TemplatePublicationStatusV1Schema.parse(payload),
 	});
 	if (items.some((item) => item.origin !== release.policy.origin)) throw new Error();
-	const results = await runPublicationPhase(phase, items.map((item) => ({ ...item, origin: deployerOrigin })), request);
-	return JSON.stringify(results);
+	return { request, targets: items.map((item) => ({ ...item, origin: deployerOrigin })) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

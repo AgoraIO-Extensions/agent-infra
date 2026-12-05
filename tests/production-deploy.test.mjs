@@ -100,6 +100,30 @@ test("inputs accept only known commands, a full main commit and a rollback revis
 		);
 });
 
+test("a deployment recovery selects only the original native run and attempt", () => {
+	assert.deepEqual(
+		parseInputs({ DEPLOY_COMMAND: "deploy", DEPLOY_RESUME: "47475325383/1" }),
+		{ command: "deploy", resume: { run: 47475325383, attempt: 1 } },
+	);
+	for (const env of [
+		{ DEPLOY_COMMAND: "status", DEPLOY_RESUME: "47475325383/1" },
+		{ DEPLOY_COMMAND: "verify", DEPLOY_RESUME: "47475325383/1" },
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_RESUME: "47475325383" },
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_RESUME: "47475325383/0" },
+		{
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_RESUME: "47475325383/1",
+			DEPLOY_VERSION: "v1.2.3",
+		},
+		{
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_RESUME: "47475325383/1",
+			DEPLOY_HELM_COMMIT: helmSha,
+		},
+	])
+		assert.throws(() => parseInputs(env), /DEPLOY_INPUT_INVALID/u);
+});
+
 test("source checkout and build cover the cache evaluator in plan and apply", () => {
 	assert.deepEqual(sourceNeeds("status"), {
 		checkout: false,
@@ -1087,6 +1111,21 @@ const deployApply = {
 	PLANNED_HELM_COMMIT: helmSha,
 	APPROVAL_RESULT: "skipped",
 };
+
+test("the real deploy CLI refuses recovery with missing original evidence before any deployment steps", (t) => {
+	const h = harness({ acceptance: true, liveVersion: "v1.2.3" });
+	t.after(h.cleanup);
+	for (const phase of ["plan", "apply"]) {
+		assert.equal(h.run(phase, { ...deployApply, DEPLOY_RESUME: "7001/2" }), 1);
+		assert.deepEqual(h.calls(), []);
+		assert.equal(h.receipt().command, "deploy");
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/patch secret production-(?:preflight-results|secret-baseline)|pods\/exec/u,
+		);
+		assert.doesNotMatch(h.output(), /^apply=true$/mu);
+	}
+});
 
 const dedicatedHistory = "agent-infra-helm-history";
 
