@@ -34,6 +34,11 @@ on:
         required: false
         type: boolean
         default: false
+      publication_forward:
+        description: Deploy only; switch to the reviewed prepared standard-template publication
+        required: false
+        type: boolean
+        default: false
 permissions: {}
 concurrency:
   group: ${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept') && 'deploy-production' || format('read-production-{0}', github.run_id) }}
@@ -61,6 +66,7 @@ jobs:
       history_receipt_plan: ${{ steps.plan.outputs.history_receipt_plan }}
       publication_resume: ${{ steps.plan.outputs.publication_resume }}
       publication_prepare: ${{ steps.plan.outputs.publication_prepare }}
+      publication_forward: ${{ steps.plan.outputs.publication_forward }}
       plan_artifact_id: ${{ steps.plan_receipt.outputs.artifact-id }}
       plan_artifact_digest: ${{ steps.plan_receipt.outputs.artifact-digest }}
       release: ${{ steps.plan.outputs.release }}
@@ -108,6 +114,7 @@ jobs:
           DEPLOY_REVISION: ${{ inputs.revision }}
           DEPLOY_RESUME: ${{ inputs.resume }}
           DEPLOY_PUBLICATION_PREPARE: ${{ inputs.publication_prepare }}
+          DEPLOY_PUBLICATION_FORWARD: ${{ inputs.publication_forward }}
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
         run: exec node deploy/ack/production-deploy.ts plan
@@ -121,7 +128,7 @@ jobs:
           if-no-files-found: ignore
   candidate:
     needs: plan
-    if: inputs.command == 'deploy' && inputs.resume == '' && !inputs.publication_prepare
+    if: inputs.command == 'deploy' && inputs.resume == '' && !inputs.publication_prepare && !inputs.publication_forward
     uses: ./.github/workflows/release-admission.yml
     with:
       target: production
@@ -136,9 +143,9 @@ jobs:
     needs: [plan, candidate]
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
-      ((inputs.command == 'deploy' && inputs.resume == '' && !inputs.publication_prepare && needs.candidate.result == 'success') ||
+      ((inputs.command == 'deploy' && inputs.resume == '' && !inputs.publication_prepare && !inputs.publication_forward && needs.candidate.result == 'success') ||
       ((inputs.command == 'rollback' || (inputs.command == 'deploy' && ((inputs.resume != '' && needs.plan.outputs.publication_resume != '') ||
-      (inputs.publication_prepare && needs.plan.outputs.publication_prepare != '')))) && needs.candidate.result == 'skipped')) &&
+      (inputs.publication_prepare && needs.plan.outputs.publication_prepare != '') || (inputs.publication_forward && needs.plan.outputs.publication_forward != '')))) && needs.candidate.result == 'skipped')) &&
       needs.plan.outputs.approval_required == 'true'
     runs-on: ubuntu-24.04
     environment: production-approval
@@ -155,11 +162,11 @@ jobs:
     needs: [plan, candidate, approve]
     if: >-
       !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' &&
-      ((inputs.command == 'deploy' && inputs.resume == '' && !inputs.publication_prepare && needs.candidate.result == 'success') ||
+      ((inputs.command == 'deploy' && inputs.resume == '' && !inputs.publication_prepare && !inputs.publication_forward && needs.candidate.result == 'success') ||
       ((inputs.command == 'rollback' || (inputs.command == 'deploy' && ((inputs.resume != '' && needs.plan.outputs.publication_resume != '') ||
-      (inputs.publication_prepare && needs.plan.outputs.publication_prepare != '')))) && needs.candidate.result == 'skipped')) &&
+      (inputs.publication_prepare && needs.plan.outputs.publication_prepare != '') || (inputs.publication_forward && needs.plan.outputs.publication_forward != '')))) && needs.candidate.result == 'skipped')) &&
       (needs.approve.result == 'success' ||
-      (needs.approve.result == 'skipped' && !inputs.publication_prepare && needs.plan.outputs.approval_required == 'false'))
+      (needs.approve.result == 'skipped' && !inputs.publication_prepare && !inputs.publication_forward && needs.plan.outputs.approval_required == 'false'))
     runs-on: agent-infra-deploy
     environment: production
     timeout-minutes: 300
@@ -212,12 +219,14 @@ jobs:
           DEPLOY_REVISION: ${{ inputs.revision }}
           DEPLOY_RESUME: ${{ inputs.resume }}
           DEPLOY_PUBLICATION_PREPARE: ${{ inputs.publication_prepare }}
+          DEPLOY_PUBLICATION_FORWARD: ${{ inputs.publication_forward }}
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
           PLANNED_DEPLOY_IDENTITY: ${{ needs.plan.outputs.deploy_identity }}
           PLANNED_RELEASE: ${{ needs.plan.outputs.release_identity }}
           PLANNED_PUBLICATION_RESUME: ${{ needs.plan.outputs.publication_resume }}
           PLANNED_PUBLICATION_PREPARE: ${{ needs.plan.outputs.publication_prepare }}
+          PLANNED_PUBLICATION_FORWARD: ${{ needs.plan.outputs.publication_forward }}
           PLANNED_ARTIFACT_ID: ${{ needs.plan.outputs.plan_artifact_id }}
           PLANNED_ARTIFACT_DIGEST: ${{ needs.plan.outputs.plan_artifact_digest }}
           PLANNED_HISTORY_RECEIPT: ${{ needs.plan.outputs.history_receipt_plan }}

@@ -94,7 +94,7 @@ switch (tool) {
 				total_count: 1,
 				artifacts: [
 					JSON.parse(
-						readFileSync(join(f.root, "current-plan-artifact.json"), "utf8"),
+						readFileSync(join(f.root, "plan-artifact-42.json"), "utf8"),
 					),
 				],
 			});

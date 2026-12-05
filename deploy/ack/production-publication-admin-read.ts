@@ -67,8 +67,8 @@ export function administratorAdmissionReference(input: ReadinessInput, evaluate:
 async function main(writeReceipt: typeof process.stdout.write) {
 	let db: ReaderDb | undefined;
 	try {
-		const { items, newId, configurationSha256 } = JSON.parse(readFileSync(0, "utf8")) as {
-			items: Target[]; newId: string; configurationSha256: string;
+		const { items, newId, configurationSha256, forward } = JSON.parse(readFileSync(0, "utf8")) as {
+			items: Target[]; newId: string; configurationSha256: string; forward?: true;
 		};
 		const configurationUrl = pathToFileURL(configuration).href;
 		confirmed(process.env.PLATFORM_API_CONFIGURATION_MODULE === configurationUrl &&
@@ -76,7 +76,7 @@ async function main(writeReceipt: typeof process.stdout.write) {
 			Array.isArray(items) && items.length === templates.length &&
 			items.every((item, index) => item.templateId === templates[index] &&
 				typeof item.publicationId === "string" && opaqueId.test(item.publicationId) && item.publicationId !== newId) &&
-			new Set(items.map(item => item.publicationId)).size === items.length);
+			new Set(items.map(item => item.publicationId)).size === items.length && (forward === undefined || forward === true));
 		const { apiInput, automaticTemplatePublication } = await import(configurationUrl) as DeployedModule;
 		const deployedCatalog = "@agent-infra/model-catalog";
 		const { standardTemplateReadinessV1: evaluate } = await import(deployedCatalog);
@@ -137,8 +137,9 @@ async function main(writeReceipt: typeof process.stdout.write) {
 				const row = await read(item.publicationId, item.templateId);
 				confirmed(row && row.binding.deploymentRef === item.deploymentRef && row.binding.catalogRevision === item.catalogRevision &&
 					row.binding.targetImageDigest === item.imageDigest &&
+					(forward ? (item.templateId === "claude" || row.binding.expectedPreviousPublicationId === item.expectedPreviousPublicationId) :
 					(row.status !== "prepared" || (row.binding.expectedPreviousPublicationId === item.expectedPreviousPublicationId &&
-						row.catalogId === item.expectedPreviousPublicationId)));
+						row.catalogId === item.expectedPreviousPublicationId))));
 				return row;
 			}));
 			const codex = originals[1];
@@ -148,33 +149,73 @@ async function main(writeReceipt: typeof process.stdout.write) {
 			const next = existing && await read(newId, "codex");
 			confirmed(!existing || next);
 			const { binding: previous, approvedBy: originalApprover, catalogId } = codex;
+			const deploymentEntry = pathToFileURL("/app/dist/deployment.mjs").href;
+			const activeAdministrator = async () => {
+				const resolve = automaticTemplatePublication.resolveAdministrator ??
+					(await (await import(deploymentEntry)).createPlatformApiAssemblyInput()).files?.resolveActor;
+				confirmed(typeof resolve === "function");
+				return async (userId: string) => {
+					const account = await resolve(userId);
+					confirmed(account?.userId === userId && account.accountStatus === "active" && account.roles.includes("system_admin"));
+				};
+			};
 			if (addedAuthority) {
 				confirmed(addedAuthority.publicationId === newId && addedAuthority.templateId === "codex" &&
 					addedAuthority.validationRef === references[1]?.actual && Date.parse(addedAuthority.expiresAt) > Date.now() &&
-					addedAuthority.expectedPreviousPublicationId === catalogId &&
+					addedAuthority.expectedPreviousPublicationId === (forward ? previous.expectedPreviousPublicationId : catalogId) &&
 					isDeepStrictEqual(addedAuthority.operatorIds, [originalApprover]) &&
 					(["deploymentRef", "catalogRevision", "targetImageDigest", "servicePrincipalRef"] as const)
 						.every(key => isDeepStrictEqual(addedAuthority[key], previous[key])));
 				// The deployed file-exchange adapter and prepare's administrator fallback share resolveCurrentIdentity.
-				const deploymentEntry = pathToFileURL("/app/dist/deployment.mjs").href;
-				const resolve = automaticTemplatePublication.resolveAdministrator ??
-					(await (await import(deploymentEntry)).createPlatformApiAssemblyInput()).files?.resolveActor;
-				confirmed(typeof resolve === "function");
-				const account = await resolve(originalApprover);
-				confirmed(account?.userId === originalApprover && account.accountStatus === "active" && account.roles.includes("system_admin"));
+				await (await activeAdministrator())(originalApprover);
 			}
 			if (next) confirmed((!addedAuthority || isDeepStrictEqual(next.binding, addedAuthority)) && next.approvedBy === originalApprover);
 			const summary = ({ binding, approvedBy: _approvedBy, ...state }: NonNullable<Awaited<ReturnType<typeof read>>>) => ({
 				publicationId: binding.publicationId, bindingSha256: sha256(JSON.stringify(binding)),
 				validationRef: binding.validationRef, ...state,
 			});
-			return {
+			const report = {
 				originals: originals.map(summary),
 				candidateExists: !!existing,
 				candidate: next && addedAuthority ? summary(next) : null,
 				authoritySha256: addedAuthority ? sha256(JSON.stringify(newAuthority)) : null,
 				otherAuthoritySha256,
 				references,
+			};
+			if (!forward) return report;
+			confirmed(next && addedAuthority);
+			const validateAdmin = await activeAdministrator();
+			const observe = async (record: NonNullable<Awaited<ReturnType<typeof read>>>) => {
+				const { binding, approvedBy, status } = record;
+				const { publicationId } = binding;
+				confirmed(isDeepStrictEqual(binding, TemplatePublicationBindingV1Schema.parse(
+					await automaticTemplatePublication.loadBinding(publicationId))) && binding.operatorIds.includes(approvedBy) &&
+					(["completed", "revoked"].includes(status) || Date.parse(binding.expiresAt) > Date.now()));
+				await validateAdmin(approvedBy);
+				const [audit] = await sql<{ revocations: number; originalAdministrator: boolean }[]>`
+					select count(*)::int as revocations,
+						coalesce(bool_and(actor_type='user' and actor_id=${approvedBy} and outcome='succeeded'), true) as "originalAdministrator"
+					from platform.audit_events where target_type='template_publication' and target_id=${publicationId}
+					and action='standard_template.publication.revoked'`;
+				confirmed(audit?.originalAdministrator);
+				const operations = await sql<{ id: string; status: string }[]>`select id,status::text from platform.outbox_items where scope_type='template_publication'
+					and scope_id=${publicationId} and operation='standard_template.publish.v1'
+					and payload->>'publicationId'=${publicationId}`;
+				confirmed(operations.length === record.outbox && operations.length <= 1);
+				const totals = await sql<{ status: string; count: number }[]>`select status,count(*)::int as count from
+					(select distinct on (agent_id) status from platform.template_publication_targets where publication_id=${publicationId}
+					order by agent_id,attempt desc) latest group by status`;
+				const counts = { pending: 0, unknown: 0, applied: 0, rejected: 0 };
+				for (const total of totals) {
+					confirmed(Object.hasOwn(counts, total.status) && Number.isSafeInteger(total.count) && total.count >= 0);
+					counts[total.status as keyof typeof counts] = total.count;
+				}
+				return { ...summary(record), revocations: audit.revocations, operationId: operations[0]?.id ?? null, operationStatus: operations[0]?.status ?? null, counts };
+			};
+			return {
+				...report, authorityFileSha256: sha256(authorityBytes),
+				originals: await Promise.all(originals.map(observe)),
+				candidate: await observe(next),
 			};
 		});
 		confirmed(readFileSync(authority, "utf8") === authorityBytes);
