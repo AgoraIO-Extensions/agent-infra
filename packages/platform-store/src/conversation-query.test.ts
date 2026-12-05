@@ -2694,6 +2694,51 @@ describe("aborted reads release their transaction (#2664)", () => {
 		}
 	});
 
+	it("returns the transaction when an abort interrupts lazy query dispatch", async () => {
+		const applicationName = "conversation-read-abort-dispatch";
+		const reader = postgres(databaseUrl, {
+			max: 1,
+			connection: { application_name: applicationName },
+		});
+		try {
+			const controller = new AbortController();
+			const read = repeatableRead(
+				reader,
+				(transaction, run) => {
+					const pending = run(transaction`select 1`);
+					queueMicrotask(() => controller.abort());
+					return pending;
+				},
+				controller.signal,
+			);
+			expect(await outcome(read, 2_000)).toBe("rejected");
+			expect(await idleInTransaction(applicationName)).toBe(0);
+			expect(await reader`select 2 as value`).toEqual([{ value: 2 }]);
+		} finally {
+			await reader.end({ timeout: 1 });
+		}
+	});
+
+	it("discards a completed read when the caller aborts before the transaction returns", async () => {
+		const reader = postgres(databaseUrl, { max: 1 });
+		try {
+			const controller = new AbortController();
+			const read = repeatableRead(
+				reader,
+				async (transaction, run) => {
+					const rows = await run(transaction`select 1 as value`);
+					queueMicrotask(() => controller.abort());
+					return rows;
+				},
+				controller.signal,
+			);
+			expect(await outcome(read)).toBe("rejected");
+			expect(await reader`select 2 as value`).toEqual([{ value: 2 }]);
+		} finally {
+			await reader.end({ timeout: 1 });
+		}
+	});
+
 	it("ends a read aborted while parameterised statements queue behind a describe (#2664)", async () => {
 		// 新连接上第一次执行带参数的语句要先 describe，postgres-js 会把同一事务里随后的语句放进事务
 		// 本地队列，尚未交给连接；这正是线上会话读取（并行读取消息、执行和事件）的形状。
