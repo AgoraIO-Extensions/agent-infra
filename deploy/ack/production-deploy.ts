@@ -1226,6 +1226,16 @@ function preparation(context: Context) {
 	if (typeof version !== "string" || !version) throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "missing result Secret version");
 	const encoded = secret.data?.["results.gz"];
 	const stored = unpack(encoded);
+	let releaseRuntimeBuilt = false;
+	const buildReleaseRuntime = () => {
+		if (releaseRuntimeBuilt) return;
+		// The real-model runner imports the selected Worker's pod builders and built runtime.
+		const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
+		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
+			"--filter", "@agent-infra/platform-worker..."], { env, cwd: context.source });
+		capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "run", "build"], { env, cwd: context.source });
+		releaseRuntimeBuilt = true;
+	};
 	// Use the selected release's actual Worker manifest for both cache selection and measurement.
 	const manifest = join(context.work, "preflight-worker.yaml");
 	if (context.inputs.command === "verify" || context.inputs.resume || context.inputs.publicationPrepare || context.inputs.publicationForward) {
@@ -1239,14 +1249,16 @@ function preparation(context: Context) {
 	// Select the dependency from the chart's actual rendered CREATE validation,
 	// including when diff is proposing a dual-compute candidate over a single-compute
 	// release. The recovery helper independently verifies the policy and binding.
-	if (!context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE) {
-		const rendered = readFileSync(manifest, "utf8");
-		if (rendered.includes(`${context.lane!.namespace}-session-network-compute`) &&
-			rendered.includes(') in ["eci","acs"]')) {
-			prepareNetworkPolicyVerifier(context);
-			if (!writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
-		}
+	const rendered = readFileSync(manifest, "utf8");
+	if (!context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE &&
+		rendered.includes(`${context.lane!.namespace}-session-network-compute`) &&
+		rendered.includes(') in ["eci","acs"]')) {
+		prepareNetworkPolicyVerifier(context);
+		if (!writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
 	}
+	// The selected App's ACS cache-status loader imports the same runner to
+	// compare the resource tuple before deciding whether measurement is needed.
+	if (/^\s*- name: AGENT_INFRA_SESSION_RUNTIME_PLACEMENT\s*$/mu.test(rendered)) buildReleaseRuntime();
 	const status = () => parseStatus(capture(context, process.execPath, [
 		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status", "--rendered", manifest,
 	], { secret: true }));
@@ -1301,11 +1313,7 @@ function preparation(context: Context) {
 			if (!current || !retained) {
 				if (!context.env.AGENT_INFRA_RELAY_KEY_FILE)
 					throw new DeployError("DEPLOY_PREFLIGHT_RELAY_MISSING", "preflight needs its protected Relay key");
-				// The real-model runner imports the selected Worker's pod builders and the built runtime.
-				const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
-				capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
-					"--filter", "@agent-infra/platform-worker..."], { env, cwd: context.source });
-				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "run", "build"], { env, cwd: context.source });
+				buildReleaseRuntime();
 				if (!profilesMatch) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
 				if (!current) {
 					admitMeasurement();

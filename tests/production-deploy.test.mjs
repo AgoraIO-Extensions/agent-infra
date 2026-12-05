@@ -465,6 +465,7 @@ function harness({
 	networkConfig,
 	capacity = "{}",
 	acsSession = false,
+	preflightArchiveCompute,
 	preflightReady = true,
 	retainedReady = true,
 	measuredValidation,
@@ -588,6 +589,8 @@ const files = ${JSON.stringify(files)};
 if (process.env.CHECK_SESSION_RECOVERY_VERIFY === "1" &&
     (process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE !== "${executorTree}" ||
      !existsSync(process.env.GITHUB_WORKSPACE + "/node_modules/yaml/package.json"))) process.exit(7);
+if (process.env.CHECK_ACS_PREFLIGHT_RUNTIME === "1" &&
+    !existsSync(process.env.AGENT_INFRA_SOURCE_WORKTREE + "/packages/agent-runtime/dist/index.mjs")) process.exit(8);
 if (process.env.CHECK_HISTORIC_SETTINGS === "1") {
 	if (readFileSync(new URL("../environments/prod/template-preflight.json",import.meta.url),"utf8") !== "adopted settings") process.exit(6);
 	JSON.parse(readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8"));
@@ -997,6 +1000,26 @@ esac`,
 		JSON.stringify({
 			...(legacy ? {} : { deploymentRelease: current }),
 			configuration: liveConfiguration,
+			...(preflightArchiveCompute && {
+				deploymentPreflightResults: gzipSync(
+					JSON.stringify([
+						{
+							source: sourceSha,
+							codexOnly: true,
+							capacity: preflightCapacityInputSha256(Buffer.from(capacity), {
+								agent: "eci",
+								session: preflightArchiveCompute,
+							}),
+							files: Object.fromEntries(
+								Object.keys(files).map((key) => [
+									key,
+									Buffer.from("{}").toString("base64"),
+								]),
+							),
+						},
+					]),
+				).toString("base64"),
+			}),
 			...recovery?.after,
 			...(acsSession && {
 				sessionRuntimeScheduling: { enabled: true, compute: "acs" },
@@ -1068,6 +1091,10 @@ echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
 if [[ "${Boolean(rollbackHistory)}" == true && "$PWD" == */deploy-executor/source ]]; then
   mkdir -p packages/model-catalog/dist
   printf '%s\n' ${JSON.stringify(`export { parseAdoptedTemplateValidationV2 } from ${JSON.stringify(new URL("../packages/model-catalog/dist/index.mjs", import.meta.url).href)};`)} > packages/model-catalog/dist/index.mjs
+fi
+if [[ "$PWD" == */deploy-executor/source && "$*" == "--filter @agent-infra/agent-runtime... run build" ]]; then
+  mkdir -p packages/agent-runtime/dist
+  touch packages/agent-runtime/dist/index.mjs
 fi
 if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
 if [[ -n "$PNPM_REGISTRY_PROBE_PATH" ]]; then
@@ -2085,16 +2112,29 @@ test("partial import compares deployed template bytes before reusing current mea
 });
 
 test("an ACS capacity archive belongs to the same deployed placement on a later verify", (t) => {
-	const h = harness({ acceptance: true, acsSession: true });
+	const manifest = sessionHistorySnapshot("acs").manifest;
+	const h = harness({
+		acsSession: true,
+		preflightArchiveCompute: "acs",
+		sessionRecoveryManifest: manifest,
+	});
 	t.after(h.cleanup);
-	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
-	assert.equal(h.receipt().preflight, "import");
 	assert.equal(
-		h.run("plan", { DEPLOY_COMMAND: "verify" }),
+		h.run("plan", {
+			DEPLOY_COMMAND: "verify",
+			CHECK_ACS_PREFLIGHT_RUNTIME: "1",
+		}),
 		0,
 		h.receipt().error,
 	);
 	assert.equal(h.receipt().preflight, "reuse");
+	const changed = harness({
+		preflightArchiveCompute: "acs",
+		sessionRecoveryManifest: sessionHistorySnapshot("eci").manifest,
+	});
+	t.after(changed.cleanup);
+	assert.equal(changed.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
+	assert.match(changed.receipt().error, /DEPLOY_PREFLIGHT_ARCHIVE_INVALID/u);
 });
 
 test("a concurrent Helm change during measurement stops before storing results or deploying", (t) => {
