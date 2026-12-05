@@ -476,7 +476,8 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   Apply 在既有审批后补齐缺失或失效的测量，重新核对门禁并执行完整 diff 后才部署。
   运行期间的真实补测须按[工程 Spec 测量提交与恢复](SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
   在既有受保护 `preflight-results` 提交前持久保存意图，以 CAS 约束并发并保存原结果。
-  新 Plan 或 workflow 须先检查原意图。对仍未知的尝试只能查证原结果或保留未知状态，重试按工程合同执行。
+  切换时按工程合同在受保护提交边界确认旧发送资格已失效，并对账可能已提交的旧测量。
+  新 Plan 或 workflow 须先检查原意图与切换对账结果。仍未知时沿原尝试查证或保持未知状态，重试按工程合同执行。
   真实验证、容量采用与适用网络证据沿原门禁。
 - **部署仓库目录**：本仓库在 Helm 部署仓库只使用顶层目录 `agent-infra/`；集群内 runner 与监控的部署输入分别位于
   `agent-infra/runners/` 与 `agent-infra/observability/`。`environments/` 与 `.secrets/`
