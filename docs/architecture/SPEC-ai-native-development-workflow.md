@@ -384,8 +384,9 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   runner namespace 的 NetworkPolicy 放行集群 DNS、Kubernetes API Server 与公网地址（Helm 部署仓库、
   GitHub、Registry 和工具下载源都在公网）。标准模板自动发布另放行 `agent-infra-runners` 中
   `agent-infra-deploy` runner 到 `agent-infra` 中由原发布 Service selector 选中的 API Pod，
-  仅允许发布 TLS 专用端口。该端口复用原发布 Service、TLS 证书与 CA，只接收 `GET status-automatic` 和
-  `POST activate-automatic`。原 Worker 发布端口、其他 Pod 端口、节点、VPC 内服务和云元数据服务继续拒绝。
+  仅允许发布 TLS 专用端口。该端口复用原发布 Service、TLS 证书与 CA，现行操作为 `GET status-automatic` 和
+  `POST activate-automatic`。实现下述 Session 算力恢复投影时，仅在同一端口增加该用途的具名只读操作。
+  原 Worker 发布端口、其他 Pod 端口、节点、VPC 内服务和云元数据服务继续拒绝。
   CI 的 ECI 机池不与它共用 namespace 或标签。
   执行器属于 [§10.1](#101-ack-镜像缓存部署) 所说的受控 ACK 运维身份。
 - **凭据**：runner Pod 不挂载 kubeconfig、ServiceAccount token 或任何生产 Secret。job 向 GitHub
@@ -411,6 +412,13 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   且仍使用第一期 OIDC 身份时，才沿原 `exec` 路径核对既有记录。部署后从新 revision 核对专用端口，
   验证生产 runner 能访问该端口且无法访问 Worker 发布端口，普通 PR 和 fork 无法读取材料，再切专用身份。
   专用身份只走 TLS 路径。端口已声明时，网络或认证失败须终止发布操作。
+- **Session 算力恢复存量**按[工程 Spec 只读投影](SPEC-agent-infra-M1-engineering-architecture.md#生产-session-算力恢复存量只读投影)
+  增加专用 TLS 操作。沿原生产调用身份、具名读取、计划绑定及适用的原审批，限制到原计划的受影响资源。
+  专用身份仍禁止 `pods/exec`，不得转交凭据、借用管理员身份或扩展 RBAC 和网络访问范围。
+  Plan 只读，Apply 在原队列中写入前重查；原生回滚及失败恢复同样核对实际目标。只有两项权威空存量
+  结论在实际移除时仍有效，才能撤去所涉及的恢复条件；不可读、跨副本不一致或漂移按工程合同处理。
+  原审批理由和生产写入队列保持不变，审批无法代替存量事实。实现和采用在后续受保护源完成，本规则
+  交付的是工程合同，接口、私有配对、生产测量、ACS 发布及现场验收各有独立证据。
 - **部署后发布续做**。已有 `deploy` 支持按原正式运行 ID 和 attempt 恢复已应用 Helm、
   已通过 smoke、在模板发布阶段失败的运行。Plan 从 GitHub 回读同 attempt 成功准入的
   Candidate、Plan、Apply 和原审批结果，核对制品完整性及原执行身份。原制品未保存逐模板计划时，
@@ -466,7 +474,11 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   migration Hooks。部署计划读取该环境在集群中保存的模板验证与容量结果，核对发布来源、目标环境、
   模板及保留镜像的 digest、完整容量配置和证据内容。已有生产结果须与当前 revision 的实装配置匹配方可导入。
   Apply 在既有审批后补齐缺失或失效的测量，重新核对门禁并执行完整 diff 后才部署。
-  运行期间产生的模板验证与容量结果由集群持久保存。
+  运行期间的真实补测须按[工程 Spec 测量提交与恢复](SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
+  在既有受保护 `preflight-results` 提交前持久保存意图，以 CAS 约束并发并保存原结果。
+  切换时按工程合同在受保护提交边界确认旧发送资格已失效，并对账可能已提交的旧测量。
+  新 Plan 或 workflow 须先检查原意图与切换对账结果。仍未知时沿原尝试查证或保持未知状态，重试按工程合同执行。
+  真实验证、容量采用与适用网络证据沿原门禁。
 - **部署仓库目录**：本仓库在 Helm 部署仓库只使用顶层目录 `agent-infra/`；集群内 runner 与监控的部署输入分别位于
   `agent-infra/runners/` 与 `agent-infra/observability/`。`environments/` 与 `.secrets/`
   只含 `prod` 与 preview 槽位 `p1`–`p5`；测试 namespace、探针和一次性验收 lane 的输入不提交到部署仓库。
