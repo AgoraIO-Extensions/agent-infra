@@ -1,0 +1,446 @@
+import { createHash } from "node:crypto";
+import type { PreviewSlot } from "./preview-slot.ts";
+
+export type InputSlot = Exclude<PreviewSlot, "p1">;
+export const control = "agent-infra-preview-control";
+export const rbac = "rbac.authorization.k8s.io";
+export const admission = "admissionregistration.k8s.io";
+export const marker = "agent-infra.agora.io/preview-input-installation";
+const annotation = "agent-infra.agora.io/";
+const subjectPrefix = "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:";
+export const publisher = subjectPrefix + "preview-inputs";
+export const writer = subjectPrefix + "preview";
+export const namespaceFor = (slot: InputSlot) => "agent-infra-preview-" + slot;
+export type GuardProfile = {
+	slot: InputSlot;
+	installationId: string;
+	namespaceUid?: string;
+	clusterUid: string;
+	host: string;
+	ingressClass: string;
+	issuer: string;
+	storageClass: string;
+	pullSecret: string;
+	imagePrefix: string;
+	releasePrefix: string;
+};
+
+type Fields = Record<string, string>;
+export type KubeObject = {
+	apiVersion: string;
+	kind: string;
+	metadata: {
+		name: string;
+		namespace?: string;
+		annotations?: Fields;
+		labels?: Fields;
+		uid?: string;
+		resourceVersion?: string;
+		deletionTimestamp?: string;
+		ownerReferences?: unknown[];
+	};
+	spec?: AdmissionSpec;
+	status?: {
+		observedGeneration?: number;
+		typeChecking?: { expressionWarnings?: unknown[] };
+	};
+	type?: string;
+	immutable?: boolean;
+	data?: Fields;
+};
+type Expression = { expression: string; message: string };
+type Rule = ReturnType<typeof rule>;
+type AdmissionSpec = {
+	failurePolicy?: string;
+	matchConstraints?: { matchPolicy?: string; resourceRules: Rule[] };
+	matchConditions?: { name: string; expression: string }[];
+	variables?: { name: string; expression: string }[];
+	validations?: Expression[];
+	policyName?: string;
+	validationActions?: string[];
+};
+const rule = (apiGroups: string[], resources: string[], operations: string[], scope?: string) => ({
+	apiGroups,
+	apiVersions: ["v1"],
+	resources,
+	operations,
+	...(scope ? { scope } : {}),
+});
+
+const literal = (value: string) => "'" + value + "'";
+const validation = (slot: InputSlot, code: string, expression: string) => ({
+	expression: expression.replace(/\s+/gu, " ").trim(),
+	message: slot.toUpperCase() + "_" + code,
+});
+const variable = (name: string, expression: string) => ({ name, expression });
+const condition = variable;
+const active = "request.userInfo.username == " + literal(writer);
+const target = "(request.operation == 'DELETE' ? oldObject : object)";
+const currentWrite = ["CREATE", "UPDATE"];
+const lifecycle = [...currentWrite, "DELETE"];
+
+export function deployMatch(slot: InputSlot) {
+	const namespace = namespaceFor(slot);
+	return `${active} && (${[
+		`(request.resource.resource == 'namespaces' && ${target}.metadata.name == '${namespace}')`,
+		`(request.resource.resource == 'rolebindings' && request.namespace == '${namespace}')`,
+		`(request.resource.resource == 'imagecaches' && ${target}.metadata.name.matches('^${namespace}-cache-[0-9a-f]{20}$'))`,
+	].join(" || ")})`;
+}
+
+export function deployValidations(profile: GuardProfile) {
+	const { slot, pullSecret, imagePrefix, releasePrefix, installationId } = profile;
+	const namespace = namespaceFor(slot);
+	return [
+		validation(
+			slot,
+			"NAMESPACE_SCOPE",
+			`
+			request.resource.resource != 'namespaces' ||
+			(${target}.metadata.name == '${namespace}' &&
+			 has(${target}.metadata.labels) && ${target}.metadata.labels['${annotation}environment'] == '${slot}' &&
+			 ${target}.metadata.labels['${annotation}bootstrap-id'] == '${installationId}' &&
+			 (request.operation == 'DELETE' ||
+			  (object.metadata.labels['pod-security.kubernetes.io/enforce'] == 'baseline' &&
+			   object.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'v1.36')))
+		`,
+		),
+		validation(
+			slot,
+			"ROLE_BINDING_SCOPE",
+			`
+			request.resource.resource != 'rolebindings' || (request.namespace == '${namespace}' &&
+			size(object.subjects) == 1 && object.roleRef.apiGroup == '${rbac}' &&
+			((object.metadata.name == '${namespace}-deployer' && object.roleRef.kind == 'ClusterRole' &&
+			  object.roleRef.name == object.metadata.name && object.subjects[0].kind == 'User' &&
+			  object.subjects[0].apiGroup == '${rbac}' && object.subjects[0].name == '${writer}') ||
+			 (object.metadata.name == 'preview-slot-status' && object.roleRef.kind == 'Role' &&
+			  object.roleRef.name == object.metadata.name && object.subjects[0].kind == 'User' &&
+			  object.subjects[0].apiGroup == '${rbac}' && object.subjects[0].name == '${writer}') ||
+			 (object.metadata.name in ['agent-infra-worker','agent-infra-operations'] &&
+			  object.roleRef.kind == 'Role' && object.roleRef.name == object.metadata.name &&
+			  object.subjects[0].kind == 'ServiceAccount' && object.subjects[0].name == 'agent-infra-worker' &&
+			  (!has(object.subjects[0].namespace) || object.subjects[0].namespace == '${namespace}'))))
+		`,
+		),
+		validation(
+			slot,
+			"IMAGE_CACHE_SCOPE",
+			`
+			request.resource.resource != 'imagecaches' ||
+			(${target}.metadata.name.matches('^${namespace}-cache-[0-9a-f]{20}$') &&
+			 has(${target}.metadata.labels) && ${target}.metadata.labels['${annotation}cache-owner'] == '${namespace}' &&
+			 (request.operation == 'CREATE' || (has(oldObject.metadata.labels) &&
+			  oldObject.metadata.labels['${annotation}cache-owner'] == '${namespace}')) &&
+			 (request.operation == 'DELETE' || (object.spec.imagePullSecrets == ['${namespace}:${pullSecret}'] &&
+			  object.spec.imageCacheSize == 20 && size(object.spec.images) > 0 && size(object.spec.images) <= 8 &&
+			  object.spec.images.all(i, (i.startsWith('${releasePrefix}/') ||
+			   i.startsWith('${imagePrefix}/postgres@')) && i.matches('@sha256:[a-f0-9]{64}$')) &&
+			  !has(object.metadata.ownerReferences) && (!has(object.metadata.annotations) ||
+			   object.metadata.annotations.all(k, k in ['meta.helm.sh/release-name','meta.helm.sh/release-namespace',
+			    'k8s.aliyun.com/imc-enable-reuse','k8s.aliyun.com/imc-enable-flash'] ||
+			    (request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&
+			     k in oldObject.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))))))
+		`,
+		),
+	];
+}
+
+function creator(profile: GuardProfile): AdmissionSpec {
+	const { slot, installationId } = profile;
+	const creator = annotation + slot + "-created-attempt";
+	const branch = annotation + slot + "-created-branch-sha256";
+	return {
+		matchConstraints: {
+			resourceRules: [rule([""], ["namespaces", "namespaces/status", "namespaces/finalize"], currentWrite)],
+		},
+		matchConditions: [condition("selected-slot", `object.metadata.name == '${namespaceFor(slot)}'`)],
+		variables: [variable("attempt", literal(creator)), variable("branch", literal(branch))],
+		validations: [
+			validation(
+				slot,
+				"NAMESPACE_CREATOR_REQUIRED",
+				`
+				request.operation != 'CREATE' || (has(object.metadata.annotations) &&
+				variables.attempt in object.metadata.annotations && variables.branch in object.metadata.annotations &&
+				${active} && object.metadata.annotations[variables.attempt].matches('^[1-9][0-9]{0,15}/[1-9][0-9]{0,8}$') &&
+				object.metadata.annotations[variables.branch].matches('^[a-f0-9]{64}$') &&
+				has(object.metadata.labels) && object.metadata.labels['${annotation}bootstrap-id'] == '${installationId}')
+			`,
+			),
+			validation(
+				slot,
+				"NAMESPACE_CREATOR_IMMUTABLE",
+				`
+				request.operation != 'UPDATE' || [variables.attempt, variables.branch].all(k,
+				oldObject.metadata.?annotations.orValue({})[?k] == object.metadata.?annotations.orValue({})[?k])
+			`,
+			),
+		],
+	};
+}
+
+function deployment(profile: GuardProfile): AdmissionSpec {
+	return {
+		matchConstraints: {
+			resourceRules: [
+				rule([""], ["namespaces"], lifecycle),
+				rule([rbac], ["rolebindings"], currentWrite),
+				rule(["eci.alibabacloud.com"], ["imagecaches"], lifecycle),
+			],
+		},
+		matchConditions: [condition("selected-preview-writer", deployMatch(profile.slot))],
+		validations: deployValidations(profile),
+	};
+}
+
+function resources(profile: GuardProfile): AdmissionSpec {
+	const { slot, host, ingressClass, issuer, storageClass } = profile;
+	const namespace = namespaceFor(slot);
+	const resource = "request.resource.resource";
+	const qualifiedHost = (name: string) => `(${name} == '${host}' || ${name}.endsWith('.${host}'))`;
+	return {
+		matchConstraints: {
+			resourceRules: [
+				rule([""], ["pods", "services", "persistentvolumeclaims"], currentWrite),
+				rule([""], ["secrets"], lifecycle),
+				rule(["networking.k8s.io"], ["ingresses"], currentWrite),
+				rule(["cert-manager.io"], ["certificates"], currentWrite),
+			],
+		},
+		matchConditions: [
+			condition(
+				"selected-workloads",
+				`request.namespace == '${namespace}' && (${resource} in ['pods','secrets'] || ` +
+					`(${resource} == 'persistentvolumeclaims' && request.operation == 'CREATE') || ${active} || ` +
+					`request.userInfo.username.startsWith('system:serviceaccount:${namespace}:'))`,
+			),
+		],
+		validations: [
+			validation(
+				slot,
+				"ACCEPT_RECEIPT_WRITER",
+				`
+				${resource} != 'secrets' || !${target}.metadata.name.matches('^preview-accept-[1-9][0-9]*-([1-9][0-9]*|started)$') ||
+				${active} || (request.operation == 'DELETE' && has(namespaceObject.metadata.deletionTimestamp) &&
+				request.userInfo.username in ['system:serviceaccount:kube-system:namespace-controller',
+				'system:serviceaccount:kube-system:generic-garbage-collector','system:kube-controller-manager'])
+			`,
+			),
+			validation(
+				slot,
+				"POD_VOLUMES",
+				`
+				${resource} != 'pods' || !has(object.spec.volumes) || object.spec.volumes.all(v,
+				has(v.emptyDir) || has(v.secret) || has(v.configMap) || has(v.projected) ||
+				has(v.downwardAPI) || has(v.persistentVolumeClaim))
+			`,
+			),
+			validation(
+				slot,
+				"SERVICE_SCOPE",
+				`
+				${resource} != 'services' || (object.spec.type == 'ClusterIP' &&
+				(!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0))
+			`,
+			),
+			validation(
+				slot,
+				"VOLUME_SCOPE",
+				`
+				${resource} != 'persistentvolumeclaims' || (object.spec.storageClassName == '${storageClass}' &&
+				!has(object.spec.dataSourceRef) && !has(object.spec.dataSource) && !has(object.spec.selector) &&
+				(!has(object.spec.volumeName) || (oldObject != null && has(oldObject.spec.volumeName) &&
+				oldObject.spec.volumeName == object.spec.volumeName)))
+			`,
+			),
+			validation(
+				slot,
+				"INGRESS_SCOPE",
+				`
+				${resource} != 'ingresses' || (object.spec.ingressClassName == '${ingressClass}' &&
+				!has(object.spec.defaultBackend) && size(object.spec.rules) > 0 &&
+				object.spec.rules.all(r, has(r.host) && ${qualifiedHost("r.host")}) &&
+				(!has(object.spec.tls) || object.spec.tls.all(t, has(t.hosts) && t.hosts.all(h, ${qualifiedHost("h")}))) &&
+				(!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+				!k.startsWith('nginx.ingress.kubernetes.io/') || k in [
+				'nginx.ingress.kubernetes.io/backend-protocol','nginx.ingress.kubernetes.io/proxy-read-timeout',
+				'nginx.ingress.kubernetes.io/proxy-next-upstream','nginx.ingress.kubernetes.io/ssl-redirect',
+				'nginx.ingress.kubernetes.io/force-ssl-redirect','nginx.ingress.kubernetes.io/auth-url',
+				'nginx.ingress.kubernetes.io/auth-signin','nginx.ingress.kubernetes.io/auth-response-headers'])))
+			`,
+			),
+			validation(
+				slot,
+				"CERTIFICATE_SCOPE",
+				`
+				${resource} != 'certificates' || (object.spec.issuerRef.kind == 'ClusterIssuer' &&
+				object.spec.issuerRef.name == '${issuer}' &&
+				(!has(object.spec.issuerRef.group) || object.spec.issuerRef.group == 'cert-manager.io') &&
+				!has(object.spec.isCA) && !has(object.spec.uris) && !has(object.spec.ipAddresses) &&
+				!has(object.spec.emailAddresses) && !has(object.spec.otherNames) && !has(object.spec.commonName) &&
+				size(object.spec.dnsNames) > 0 && object.spec.dnsNames.all(h, ${qualifiedHost("h")}))
+			`,
+			),
+		],
+	};
+}
+
+function logAdmission(slot: InputSlot): AdmissionSpec {
+	return {
+		matchConstraints: {
+			resourceRules: [rule([""], ["secrets"], currentWrite)],
+		},
+		matchConditions: [condition("selected-logs", `request.namespace == '${namespaceFor(slot)}-logs'`)],
+		validations: [
+			validation(
+				slot,
+				"LOG_SECRET_SCOPE",
+				`
+			object.metadata.name.matches('^preview-log-[1-9][0-9]*-[1-9][0-9]*-[1-9][0-9]*$') &&
+			object.type == 'Opaque' && has(object.immutable) && object.immutable &&
+			has(object.metadata.labels) && object.metadata.labels['${annotation}preview-log'] == '${slot}' &&
+			has(object.data) && size(object.data) == 1 && 'output.log.gz' in object.data
+		`,
+			),
+		],
+	};
+}
+
+const permission = (group: string, resources: string[], verbs: string[], resourceNames?: string[]) => ({
+	apiGroups: [group],
+	resources,
+	verbs,
+	...(resourceNames ? { resourceNames } : {}),
+});
+
+export function installationObjects(profile: GuardProfile, sourceData: Fields): KubeObject[] {
+	const { slot, installationId } = profile;
+	const namespace = namespaceFor(slot);
+	const source = slot + "-input-source";
+	const input = slot + "-deploy-input";
+	const backup = slot + "-certificate-backup";
+	const log = namespace + "-logs";
+	const bootstrap = namespace + "-bootstrap";
+	const deployer = namespace + "-deployer";
+	const operations = namespace + "-operations";
+	const meta = (name: string, scope?: string, annotations: Fields = {}) => ({
+		name,
+		...(scope ? { namespace: scope } : {}),
+		annotations: { [marker]: installationId, ...annotations },
+	});
+	const secret = (name: string, data?: Fields, annotations?: Fields) => ({
+		apiVersion: "v1",
+		kind: "Secret",
+		metadata: meta(name, control, annotations),
+		type: "Opaque",
+		...(data ? { data } : {}),
+	});
+	const role = (name: string, scope: string | undefined, rules: ReturnType<typeof permission>[]) => ({
+		apiVersion: rbac + "/v1",
+		kind: scope ? "Role" : "ClusterRole",
+		metadata: meta(name, scope),
+		rules,
+	});
+	const binding = (name: string, scope: string | undefined, user: string) => ({
+		apiVersion: rbac + "/v1",
+		kind: scope ? "RoleBinding" : "ClusterRoleBinding",
+		metadata: meta(name, scope),
+		roleRef: { apiGroup: rbac, kind: scope ? "Role" : "ClusterRole", name },
+		subjects: [{ apiGroup: rbac, kind: "User", name: user }],
+	});
+	const policies = Object.entries({
+		creator: creator(profile),
+		"deploy-scope": deployment(profile),
+		"resource-scope": resources(profile),
+		"log-secrets": logAdmission(slot),
+	}).flatMap(([suffix, spec]) => {
+		const name = namespace + "-" + suffix;
+		return [
+			{
+				apiVersion: admission + "/v1",
+				kind: "ValidatingAdmissionPolicy",
+				metadata: meta(name),
+				spec: { failurePolicy: "Fail", ...spec },
+			},
+			{
+				apiVersion: admission + "/v1",
+				kind: "ValidatingAdmissionPolicyBinding",
+				metadata: meta(name),
+				spec: { policyName: name, validationActions: ["Deny"] },
+			},
+		];
+	});
+	const namedSecret = (name: string, verbs: string[]) => permission("", ["secrets"], verbs, [name]);
+	const maintenance =
+		"maintenance-" +
+		createHash("sha256")
+			.update(namespace + "/agent-infra")
+			.digest("hex")
+			.slice(0, 24);
+	const managed = ["get", "list", "watch", "create", "patch", "update", "delete"];
+	return [
+		...policies,
+		secret(source, sourceData),
+		secret(input),
+		secret(backup, undefined, { [annotation + "certificate-backup"]: slot }),
+		{ apiVersion: "v1", kind: "Namespace", metadata: meta(log) },
+		role(slot + "-input-publisher", control, [namedSecret(source, ["get"]), namedSecret(input, ["get", "patch"])]),
+		role(slot + "-input-reader", control, [namedSecret(input, ["get"])]),
+		role(backup, control, [namedSecret(backup, ["get", "update"])]),
+		role(slot + "-log-writer", log, [permission("", ["secrets"], ["create"])]),
+		role(deployer, undefined, [
+			permission(
+				"",
+				["pods", "configmaps", "persistentvolumeclaims", "secrets", "serviceaccounts", "services"],
+				managed,
+			),
+			permission("", ["pods/exec", "pods/portforward"], ["get", "create"]),
+			permission("", ["pods/log", "endpoints"], ["get"]),
+			permission("", ["events", "resourcequotas"], ["get", "list"]),
+			permission("apps", ["deployments", "statefulsets"], managed),
+			permission("apps", ["deployments/status", "statefulsets/status"], ["get"]),
+			permission("apps", ["replicasets"], ["get", "list", "watch"]),
+			permission("batch", ["jobs"], managed),
+			permission("networking.k8s.io", ["networkpolicies", "ingresses"], managed),
+			permission("cert-manager.io", ["certificates"], managed),
+			permission("metrics.k8s.io", ["pods"], ["get", "list"]),
+			permission(rbac, ["roles", "rolebindings"], ["create"]),
+			permission(
+				rbac,
+				["roles", "rolebindings"],
+				["get", "update", "patch", "delete"],
+				["agent-infra-operations", "agent-infra-worker", "preview-slot-status"],
+			),
+		]),
+		role(bootstrap, undefined, [
+			// The existing writer already has namespace CREATE, node LIST and ImageCache permissions.
+			permission("", ["namespaces"], ["patch", "delete"], [namespace]),
+			permission(rbac, ["rolebindings"], ["create", "patch"], [deployer]),
+			permission(rbac, ["clusterroles"], ["bind"], [deployer]),
+			permission(rbac, ["clusterroles", "clusterrolebindings"], ["get"], [operations]),
+			permission(
+				admission,
+				["mutatingadmissionpolicies", "mutatingadmissionpolicybindings"],
+				["get"],
+				[namespace + "-session-eci", namespace + "-session-image-cache"],
+			),
+			permission(
+				admission,
+				["validatingadmissionpolicies", "validatingadmissionpolicybindings"],
+				["get"],
+				[
+					namespace + "-agent-workload-eci",
+					namespace + "-session-image-cache",
+					maintenance,
+					namespace + "-session-network-compute",
+				],
+			),
+		]),
+		binding(slot + "-input-publisher", control, publisher),
+		binding(slot + "-input-reader", control, writer),
+		binding(backup, control, writer),
+		binding(slot + "-log-writer", log, writer),
+		binding(bootstrap, undefined, writer),
+	];
+}
