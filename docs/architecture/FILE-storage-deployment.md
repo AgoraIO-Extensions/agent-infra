@@ -75,8 +75,10 @@ Platform API 所在 namespace 已供应的具名 Secret。Secret 的两个键分
 这两个文件只读挂载到 Platform API，缺少 Secret 或键时 Pod 无法挂载，配置引用或内容无效时
 API 拒绝启动。发布方在 namespace 就绪后、启用 API 文件数据面前独立供应此 Secret。第一阶段
 bootstrap 可先创建 namespace。部署前先核对候选和回退清单中的 Secret 引用，再核对具名
-Secret 的所需键。Bootstrap 材料与 ACK 输入采集均不携带其数据。凭据经部署供应链
-交付，不写入 Git 或共享预览输入归档。更换凭据时用新的 Secret 名触发 API 滚动，使文件
+Secret 的所需键。启用此引用时，两份清单中同 namespace 的 Worker 都须挂载由 chart 管理的
+只读、不可变配置 Secret。会话 OAuth、Connection 安装、Workload 服务令牌和镜像拉取的引用
+须可从挂载配置的字面量或本地常量读出。门禁拒绝无法静态确定的引用。Bootstrap 材料与 ACK
+输入采集均不携带其数据。凭据经部署供应链交付，不写入 Git 或共享预览输入归档。更换凭据时用新的 Secret 名触发 API 滚动，使文件
 数据面在启动时重新加载。
 
 文件 Actor 在每次交换时通过与浏览器会话相同的当前身份映射（部署对象暴露的 `resolveCurrentIdentity`）重新从 LDAP 当前目录与 Platform 停用状态解析，不复用浏览器会话或请求中的旧身份；目录、停用记录或组织快照查询失败时拒绝请求，停用账户以 `accountStatus: "disabled"` 拒绝。

@@ -31,6 +31,7 @@ import {
 	renderedWorkloadPlacementV1,
 	validateNetworkPolicyEnforcementV1,
 } from "../deploy/ack/networkpolicy-enforcement.mjs";
+import { runtimeOAuthConfigurationFingerprintV1 } from "../packages/contracts/src/runtime/oauth-installation-node.ts";
 import {
 	networkPolicyEvidenceSha256V1,
 	networkPolicySpecV1,
@@ -2223,10 +2224,15 @@ if (args.includes(${JSON.stringify(name)})) {
 `,
 		{ mode: 0o700 },
 	);
+	const { configuration } = productionChartValues();
+	configuration.operations = {
+		"configuration.json": Buffer.from("{}").toString("base64"),
+	};
 	const run = async (overrides = {}, seen = "", recovery = "") => {
 		const rendered = renderAckChart(
 			{
 				files: { enabled: true, storageCredentialsSecretRef: { name } },
+				configuration,
 				...overrides,
 			},
 			preview,
@@ -2298,6 +2304,7 @@ if (args.includes(${JSON.stringify(name)})) {
 	const aliasedPeer = renderAckChart(
 		{
 			files: { enabled: true, storageCredentialsSecretRef: { name } },
+			configuration,
 			operations: { enabled: true, configurationSecret: name },
 		},
 		preview,
@@ -2325,13 +2332,17 @@ if (args.includes(${JSON.stringify(name)})) {
 		assert.match(request.at(-1), /file-api-credentials\.json/);
 		assert.match(request.at(-1), /checkpoint-api-credentials\.json/);
 	}
-	const ordinary = await run({ files: { enabled: false } });
+	const ordinary = await run({
+		files: { enabled: false },
+		configuration: { enabled: false },
+	});
 	assert.equal(ordinary.code, "NO_ACS_ROLLOUT");
 	assert(!ordinary.requests.some((request) => request.includes(name)));
 
 	const projectedPeer = renderAckChart(
 		{
 			files: { enabled: true, storageCredentialsSecretRef: { name } },
+			configuration,
 		},
 		preview,
 	).stdout;
@@ -2346,6 +2357,105 @@ if (args.includes(${JSON.stringify(name)})) {
 
 	const connection = productionChartValues();
 	const readyReceipt = `Secret\n${preview}\n${name}\nready`;
+	const runtimeAuthWorker = (secretName) =>
+		productionChartValues({
+			manual: { enabled: false },
+			worker: `const serviceTokenSecret = {name: ${JSON.stringify(secretName)}, key: "file-api-credentials.json"};
+const policy = { namespace: ${JSON.stringify(preview)}, runtimeAuth: {serviceTokenSecret} };
+const worker = {policy};
+export { worker as workloadInput };`,
+		});
+	for (const direction of ["candidate", "recovery"]) {
+		await t.test(`Workload runtime auth in ${direction}`, async () => {
+			const runtimeAuth = {
+				...runtimeAuthWorker(name),
+				files: { enabled: false },
+			};
+			const asPeer = renderAckChart(runtimeAuth, preview);
+			assert.equal(asPeer.status, 0, asPeer.stderr);
+			const result =
+				direction === "candidate"
+					? await run(runtimeAuth, readyReceipt, projectedPeer)
+					: await run({}, readyReceipt, asPeer.stdout);
+			assert.deepEqual(result, {
+				code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+				requests: [],
+			});
+		});
+	}
+	assert.equal(
+		(await run(runtimeAuthWorker("runtime-transport"), readyReceipt)).code,
+		"NO_ACS_ROLLOUT",
+	);
+	await t.test(
+		"the ACK chart reserves explicit Connection approval for the paired Helm inputs",
+		() => {
+			const inputs = productionChartValues();
+			const explicit = productionChartValues({
+				manual: { enabled: false },
+				worker: `export const connectionConsistencyExceptionApproval = ${JSON.stringify(inputs.connectionManualInstallation.exceptionApproval)};`,
+			});
+			const checked = renderAckChart(explicit, preview);
+			assert.notEqual(checked.status, 0);
+			assert.match(
+				checked.stderr,
+				/the exception route is set only by connectionManualInstallation/,
+			);
+		},
+	);
+	await t.test(
+		"Workload image pulls cannot claim the API file storage Secret",
+		async () => {
+			const config = productionChartValues({
+				manual: { enabled: false },
+				worker: `export const workloadInput = {policy: {imagePullSecretName: ${JSON.stringify(name)}}};`,
+			});
+			assert.deepEqual(await run(config, readyReceipt), {
+				code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+				requests: [],
+			});
+		},
+	);
+	const opaque = renderAckChart({ files: { enabled: false } }, preview);
+	assert.equal(opaque.status, 0, opaque.stderr);
+	await t.test(
+		"external Worker configurations cannot prove the reserved Secret boundary",
+		async () => {
+			for (const result of [
+				await run(
+					{ configuration: { enabled: false } },
+					readyReceipt,
+					projectedPeer,
+				),
+				await run({}, readyReceipt, opaque.stdout),
+			]) {
+				assert.deepEqual(result, {
+					code: "FILE_STORAGE_CREDENTIALS_INVALID",
+					requests: [],
+				});
+			}
+		},
+	);
+	await t.test(
+		"dynamic declarations cannot prove the reserved Secret boundary",
+		async () => {
+			for (const worker of [
+				"export const connectionOAuthProvisioning = pickOperatorBundle();",
+				`const ref = {name: "distinct"};
+export const workloadInput = {policy: {runtimeAuth: {serviceTokenSecret: ref}}};
+ref.name = ${JSON.stringify(name)};`,
+			]) {
+				const dynamic = productionChartValues({
+					manual: { enabled: false },
+					worker,
+				});
+				assert.deepEqual(await run(dynamic, readyReceipt), {
+					code: "FILE_STORAGE_CREDENTIALS_INVALID",
+					requests: [],
+				});
+			}
+		},
+	);
 	for (const [mode, files] of [
 		["retained", { enabled: false, storageCredentialsSecretRef: { name } }],
 		["removed", { enabled: false }],
@@ -2413,6 +2523,119 @@ if (args.includes(${JSON.stringify(name)})) {
 			});
 		},
 	);
+
+	const oauthConfiguration = {
+		schemaVersion: 1,
+		ref: "fixture-oauth",
+		revision: "r1",
+		clientId: "fixture-client",
+		issuer: "https://connection.example.test/",
+		authorizationEndpoint: "https://connection.example.test/oauth/authorize",
+		tokenEndpoint: "https://connection.example.test/oauth/token",
+		revocationEndpoint: "https://connection.example.test/oauth/revoke",
+		callbackUrl: "https://platform.example.test/callback",
+		runtimeOrigin: `https://fixture-sandbox.${preview}.svc:3443/`,
+		resource: "https://connection.example.test/mcp",
+		scope: "mcp",
+		configFingerprint: "a".repeat(64),
+		source: { ref: "fixture-approved", revision: "r1" },
+	};
+	const oauthWorker = (refs) => {
+		const values = productionChartValues({
+			manual: { enabled: false },
+			worker: `export const connectionOAuthProvisioning = ${JSON.stringify(
+				{
+					schemaVersion: 1,
+					agentId: "fixture-agent",
+					sessionId: "fixture-session",
+					sandboxId: "fixture-sandbox",
+					sessionGeneration: 1,
+					principal: { kind: "user", id: "fixture-user" },
+					configuration: oauthConfiguration,
+					tlsSecretRef: {
+						name: "fixture-session-tls",
+						certKey: "tls.crt",
+						keyKey: "tls.key",
+					},
+					callbackAuthSecretRef: {
+						name: "fixture-session-callback",
+						key: "callback.auth",
+					},
+					apiSelector: { component: "platform-api" },
+					...refs,
+				},
+				null,
+				2,
+			)};`,
+		});
+		return { ...values, files: { enabled: false } };
+	};
+	for (const [label, refs] of [
+		[
+			"Host TLS",
+			{
+				tlsSecretRef: {
+					name,
+					certKey: "file-api-credentials.json",
+					keyKey: "checkpoint-api-credentials.json",
+				},
+			},
+		],
+		[
+			"callback",
+			{ callbackAuthSecretRef: { name, key: "file-api-credentials.json" } },
+		],
+		[
+			"EP-1060",
+			{
+				bindingRead: {
+					descriptor: {
+						schemaVersion: 1,
+						registrationKey: "fixture-registration",
+						clientName: "Fixture installation",
+						clientId: "fixture-client",
+						instanceId: "fixture-instance",
+						configurationFingerprint:
+							runtimeOAuthConfigurationFingerprintV1(oauthConfiguration),
+						serviceRef: "connection",
+						contract: {
+							ref: "fixture-contract",
+							revision: "r1",
+							serverInfo: { name: "connection", version: "1.0.0" },
+							tools: [
+								{
+									name: "view_fixture",
+									succeededResultSchema: { type: "object" },
+								},
+							],
+						},
+					},
+					serviceAuthSecretRef: {
+						name,
+						key: "checkpoint-api-credentials.json",
+					},
+				},
+			},
+		],
+	]) {
+		const oauth = oauthWorker(refs);
+		const asPeer = renderAckChart(oauth, preview);
+		assert.equal(asPeer.status, 0, asPeer.stderr);
+		for (const direction of ["candidate", "recovery"]) {
+			await t.test(`Session OAuth ${label} in ${direction}`, async () => {
+				const result =
+					direction === "candidate"
+						? await run(oauth, readyReceipt, projectedPeer)
+						: await run({}, readyReceipt, asPeer.stdout);
+				assert.deepEqual(result, {
+					code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+					requests: [],
+				});
+			});
+		}
+	}
+	const approvedOAuth = await run(oauthWorker({}), readyReceipt, projectedPeer);
+	assert.equal(approvedOAuth.code, "NO_ACS_ROLLOUT");
 
 	// Each revision declares the same mounted configuration Secret. The gate
 	// extracts the literal references without running the module.

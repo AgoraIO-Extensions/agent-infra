@@ -137,6 +137,7 @@ certManager:
 files:
   enabled: false
   configurationFile: /app/deployment/file-deployment.json
+  # Requires inspectable chart-managed Worker configuration in candidate and rollback manifests.
   storageCredentialsSecretRef: null
 wecom:
   enabled: false

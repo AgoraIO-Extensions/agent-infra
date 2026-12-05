@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { configurationMount } from "./configuration-mount.ts";
 
 type ManifestObject = Record<string, any>;
@@ -43,22 +45,24 @@ function fileStorageVolume(deployment: ManifestObject) {
 	return { volume, name };
 }
 
-function connectionSandboxSecretNames(
+function workerSecretNames(
 	worker: ManifestObject,
 	documents: readonly ManifestObject[],
 	namespaceOf: (doc: ManifestObject) => string | undefined,
 ) {
-	const spec = worker.spec?.template?.spec;
-	if (worker.kind !== "Deployment" || worker.metadata?.name !== "agent-infra-worker" ||
-		!spec?.containers?.some((container: ManifestObject) =>
-			container.name === "platform-worker" && container.env?.some((entry: ManifestObject) =>
-				entry.name === "AGENT_INFRA_CONNECTION_EXCEPTION_APPROVAL")))
-		return [];
-
+	if (worker.kind !== "Deployment" || worker.metadata?.name !== "agent-infra-worker") return [];
 	const invalid = "FILE_STORAGE_CREDENTIALS_INVALID";
-	const mount = configurationMount(spec, "worker");
+	const spec = worker.spec?.template?.spec;
+	const mounted = (file = "configuration.mjs") => {
+		try {
+			return configurationMount(spec, "worker", file).name;
+		} catch {
+			throw new Error(invalid);
+		}
+	};
+	const mount = mounted();
 	const sources = documents.filter((doc) =>
-		doc?.kind === "Secret" && doc.metadata?.name === mount.name &&
+		doc?.kind === "Secret" && doc.metadata?.name === mount &&
 			namespaceOf(doc) === namespaceOf(worker));
 	const secret = sources[0];
 	assert(sources.length === 1 &&
@@ -68,38 +72,44 @@ function connectionSandboxSecretNames(
 		invalid);
 
 	const source = (file: string) => {
+		assert(mounted(file) === mount, invalid);
 		const encoded = secret.data?.[file];
 		assert(typeof encoded === "string", invalid);
 		const decoded = Buffer.from(encoded, "base64");
 		assert(decoded.toString("base64") === encoded, invalid);
 		return decoded.toString("utf8");
 	};
-	let module = source("configuration.mjs");
+	let entry = "configuration.mjs";
+	const module = source(entry);
 	const base = "executor-base-configuration.mjs";
-	if (module.split("\n").includes(`export * from "./${base}";`)) {
-		assert(configurationMount(spec, "worker", base).name === mount.name, invalid);
-		module = source(base);
+	// The chart approval wrapper preserves both OAuth and the runtimeAuth policy.
+	const wrapper = [
+		`import * as base from "./${base}";`,
+		`export * from "./${base}";`,
+		'if(!base.workloadInput?.policy || base.executorInstanceStartupApprovals !== undefined || base.workloadInput.policy.executorInstanceStartupApprovals !== undefined) throw new Error("WORKER_EXECUTOR_V2_APPROVAL_CONFIGURATION_CONFLICT");',
+	];
+	const linesInModule = module.split("\n");
+	const approvals = linesInModule[3]?.match(
+		/^export const workloadInput=\{\.\.\.base\.workloadInput,policy:\{\.\.\.base\.workloadInput\.policy,executorInstanceStartupApprovals:(\[.*\])\}\};$/u,
+	)?.[1];
+	if (approvals && wrapper.every((line, index) => linesInModule[index] === line)) {
+		const trailer = linesInModule.slice(4).join("\n").trim();
+		try {
+			assert(Array.isArray(JSON.parse(approvals)), invalid);
+			assert(!trailer || trailer === readFileSync(new URL("./chart/files/worker-network-assertion.mjs", import.meta.url), "utf8").trim(), invalid);
+		} catch {
+			throw new Error(invalid);
+		}
+		entry = base;
 	}
-
-	// The chart's generated declaration embeds two JSON literals on one line.
-	const prefix = "export const connectionInstallBootstrap={...";
-	const separator = ",tlsSecretForSandbox:()=>(";
-	const suffix = ")};";
-	const lines = module.split("\n").filter((line) => line.startsWith(prefix));
-	assert(lines.length === 1 && lines[0].endsWith(suffix), invalid);
-	const literals = lines[0].slice(prefix.length, -suffix.length).split(separator);
-	assert(literals.length === 2, invalid);
-	let names: unknown[];
-	try {
-		names = [
-			JSON.parse(literals[0]).workerCaSecretRef?.name,
-			JSON.parse(literals[1]).name,
-		];
-	} catch {
-		throw new Error(invalid);
-	}
-	assert(names.every((name) => typeof name === "string" && namePattern.test(name)), invalid);
-	return names as string[];
+	// The private pack step imports fileStorageKeys before installing dependencies.
+	const { workerSecretReferences } = createRequire(import.meta.url)("./worker-secret-references.ts") as typeof import("./worker-secret-references.ts");
+	const manual = spec.containers.some((container: ManifestObject) =>
+		container.name === "platform-worker" && container.env?.some((item: ManifestObject) =>
+			item.name === "AGENT_INFRA_CONNECTION_EXCEPTION_APPROVAL"));
+	const names = workerSecretReferences(entry, source, manual);
+	assert(names.every(name => name.length <= 253 && namePattern.test(name)), invalid);
+	return names;
 }
 
 // Check the actual rendered consumers, including Jobs/hooks and atomic
@@ -144,10 +154,16 @@ export function fileStorageSecrets(
 			assert(
 				!(doc.kind === "Secret" && names?.has(doc.metadata?.name)) &&
 					!names?.has(acmeAccount) &&
-					!referencesDedicatedSecret(doc, names) &&
-					(!names || !connectionSandboxSecretNames(doc, manifest, namespaceOf).some(name => names.has(name))),
+					!referencesDedicatedSecret(doc, names),
 				"FILE_STORAGE_CREDENTIALS_ALIAS",
 			);
+		}
+	}
+	for (const manifest of manifests) {
+		for (const doc of manifest.filter(Boolean)) {
+			const names = reservedNames.get(namespaceOf(doc));
+			assert(!names || !workerSecretNames(doc, manifest, namespaceOf).some(name => names.has(name)),
+				"FILE_STORAGE_CREDENTIALS_ALIAS");
 		}
 	}
 	return references;

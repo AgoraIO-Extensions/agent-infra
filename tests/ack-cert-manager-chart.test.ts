@@ -143,6 +143,12 @@ test("the deployment gates reserve the file credential Secret from the namespace
 		...certManagerArgs({ authorizationRef: "fixture-approval" }),
 		"--set",
 		"files.enabled=true",
+		"--set",
+		"configuration.enabled=true",
+		...["api", "worker"].flatMap((component) => [
+			"--set-string",
+			`configuration.${component}.configuration\\.mjs=${Buffer.from("export const fixture = 1;").toString("base64")}`,
+		]),
 	];
 	const aliased = renderManifest(
 		...args,

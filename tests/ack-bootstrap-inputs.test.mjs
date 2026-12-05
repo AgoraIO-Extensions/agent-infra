@@ -139,7 +139,8 @@ test("deployment checks read the dedicated file Secret without admitting it to b
 	const f = await fixture();
 	const name = "fixture-file-storage";
 	const files = { enabled: true, storageCredentialsSecretRef: { name } };
-	const rendered = renderAckChart({ files });
+	const { configuration } = productionChartValues();
+	const rendered = renderAckChart({ configuration, files });
 	assert.equal(rendered.status, 0, rendered.stderr);
 	const manifests = parseAllDocuments(rendered.stdout)
 		.map((doc) => doc.toJSON())
@@ -217,7 +218,10 @@ test("rendered input discovery scopes dynamic file credential aliases to the Wor
 	const name = "fixture-file-storage";
 	const namespace = "fixture-workload";
 	const projected = renderAckChart(
-		{ files: { enabled: true, storageCredentialsSecretRef: { name } } },
+		{
+			configuration: productionChartValues().configuration,
+			files: { enabled: true, storageCredentialsSecretRef: { name } },
+		},
 		namespace,
 	);
 	assert.equal(projected.status, 0, projected.stderr);
@@ -239,6 +243,45 @@ test("rendered input discovery scopes dynamic file credential aliases to the Wor
 			assert.throws(check, /FILE_STORAGE_CREDENTIALS_ALIAS/);
 		else assert.doesNotThrow(check);
 	}
+});
+
+test("preflight rejects a Session OAuth alias before checking live inputs", () => {
+	const name = "fixture-file-storage";
+	const namespace = "fixture-workload";
+	const worker = `const callback = { name: ${JSON.stringify(name)}, key: "file-api-credentials.json" };
+const bundle = { callbackAuthSecretRef: callback };
+export { bundle as connectionOAuthProvisioning };`;
+	const config = productionChartValues({ manual: { enabled: false }, worker });
+	const files = { enabled: true, storageCredentialsSecretRef: { name } };
+	const aliased = renderAckChart({ ...config, files }, namespace);
+	assert.equal(aliased.status, 0, aliased.stderr);
+	let reads = 0;
+	assert.throws(
+		() =>
+			checkExistingInputs(
+				aliased.stdout,
+				() => {
+					reads++;
+					return "";
+				},
+				namespace,
+			),
+		/FILE_STORAGE_CREDENTIALS_ALIAS/,
+	);
+	assert.equal(reads, 0);
+	const other = renderAckChart(
+		{ ...config, workloadNamespace: "other-workload" },
+		namespace,
+	);
+	const projected = renderAckChart(
+		{ configuration: productionChartValues().configuration, files },
+		namespace,
+	);
+	assert.equal(other.status, 0, other.stderr);
+	assert.equal(projected.status, 0, projected.stderr);
+	assert.doesNotThrow(() =>
+		requiredInputs([projected.stdout, other.stdout], namespace),
+	);
 });
 
 test("first bootstrap creates the namespace before independent file credentials are supplied", async () => {
