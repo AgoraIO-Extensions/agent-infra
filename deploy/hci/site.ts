@@ -5,6 +5,9 @@ const namespacePath = `/api/v1/namespaces/${target.namespace}`;
 const releases = `${namespacePath}/secrets?${new URLSearchParams({
 	labelSelector: `owner=helm,name=${target.release}`,
 })}`;
+// The approved adapter index pins this HCI cluster's linux/amd64 manifest and config.
+const adapterAmd64Manifest = "sha256:17ca1b3358b59c4afd311d631f408a700c84da43fdb48f6c6660d968f960732a";
+const adapterAmd64Config = "sha256:700d249867b69ec18a5eb614b21779abb2cefe769a90dee39a87f15d6d41ec46";
 const releasePrefix = `sh.helm.release.v1.${target.release}.v`;
 
 function requireSite(
@@ -204,6 +207,10 @@ export async function verifySupplierWorkloads(
 	const pod = object(pods.items[0]);
 	const podMeta = object(pod.metadata);
 	const state = object(pod.status);
+	const podSpec = object(pod.spec);
+	const [podContainer] = Array.isArray(podSpec.containers)
+		? podSpec.containers.map(object)
+		: [];
 	const [container] = Array.isArray(state.containerStatuses)
 		? state.containerStatuses.map(object)
 		: [];
@@ -212,14 +219,19 @@ export async function verifySupplierWorkloads(
 				.map(object)
 				.filter((value) => value.controller === true)
 		: [];
+	const reportedImage = typeof container?.imageID === "string"
+		? container.imageID.replace(/^(?:docker-pullable|docker|containerd):\/\//u, "")
+		: "";
+	const repository = expectedImage.split("@")[0];
 	requireSite(
 		!podMeta.deletionTimestamp &&
 			podMeta.namespace === target.namespace &&
 			state.phase === "Running" &&
 			container?.ready === true &&
 			container.name === "adapter" &&
-			typeof container.imageID === "string" &&
-			container.imageID.endsWith(`@${expectedImage.split("@")[1]}`) &&
+			podContainer?.image === expectedImage &&
+			podContainer.name === "adapter" &&
+			[expectedImage, `${repository}@${adapterAmd64Manifest}`, adapterAmd64Config].includes(reportedImage) &&
 			owner?.kind === "ReplicaSet" &&
 			typeof owner.name === "string" &&
 			owner.name.startsWith(`${name}-`) &&

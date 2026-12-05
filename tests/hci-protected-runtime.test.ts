@@ -14,7 +14,10 @@ import {
 	supplierWorkflow,
 } from "../deploy/hci/protected-inputs.ts";
 import type { PlanRecord } from "../deploy/hci/publisher.ts";
-import { readInstalledRelease } from "../deploy/hci/site.ts";
+import {
+	readInstalledRelease,
+	verifySupplierWorkloads,
+} from "../deploy/hci/site.ts";
 
 test("the protected journal permits one writer per version and reopens the same commit intent", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "hci-journal-"));
@@ -237,4 +240,98 @@ test("GitHub preflight requires an existing environment restricted to one main b
 			/SUPPLIER_EXECUTION_UNAVAILABLE/,
 		);
 	}
+});
+
+test("release verification binds the Pod to its approved image index and published linux/amd64 child", async () => {
+	const name = "agents-anywhere-prod-adapter";
+	const image =
+		"ghcr.io/agoraio-extensions/agent-infra/agents-anywhere-adapter@sha256:c5df85a90ba4e84110e7e444c127126e9807cd30a459ad0cefd2d8091dada6ab";
+	async function verify(imageID: string) {
+		return verifySupplierWorkloads(async (path) => {
+			const meta = { namespace: target.namespace, generation: 2 };
+			if (path.includes("/deployments/")) {
+				const adapter = path.endsWith(name);
+				return Response.json({
+					kind: "Deployment",
+					metadata: {
+						...meta,
+						name: path.split("/").at(-1),
+						uid: "deployment",
+					},
+					spec: {
+						replicas: adapter ? 1 : 3,
+						strategy: { type: "Recreate" },
+						selector: { matchLabels: { app: "adapter" } },
+						template: {
+							spec: {
+								automountServiceAccountToken: false,
+								containers: [{ image }],
+								volumes: [
+									{
+										secret: { secretName: "agents-anywhere-adapter-accounts" },
+									},
+									{
+										persistentVolumeClaim: {
+											claimName: "agents-anywhere-adapter-operations",
+										},
+									},
+								],
+							},
+						},
+					},
+					status: {
+						observedGeneration: 2,
+						replicas: adapter ? 1 : 3,
+						readyReplicas: adapter ? 1 : 3,
+						updatedReplicas: adapter ? 1 : 3,
+						availableReplicas: adapter ? 1 : 3,
+					},
+				});
+			}
+			if (path.includes("/pods?"))
+				return Response.json({
+					kind: "PodList",
+					metadata: {},
+					items: [
+						{
+							metadata: {
+								...meta,
+								ownerReferences: [
+									{
+										controller: true,
+										kind: "ReplicaSet",
+										name: `${name}-42`,
+										uid: "replicaset",
+									},
+								],
+							},
+							spec: { containers: [{ name: "adapter", image }] },
+							status: {
+								phase: "Running",
+								containerStatuses: [{ ready: true, name: "adapter", imageID }],
+							},
+						},
+					],
+				});
+			assert(path.endsWith(`/replicasets/${name}-42`));
+			return Response.json({
+				kind: "ReplicaSet",
+				metadata: {
+					uid: "replicaset",
+					ownerReferences: [
+						{ controller: true, kind: "Deployment", name, uid: "deployment" },
+					],
+				},
+			});
+		}, image);
+	}
+	await verify(
+		"docker-pullable://ghcr.io/agoraio-extensions/agent-infra/agents-anywhere-adapter@sha256:17ca1b3358b59c4afd311d631f408a700c84da43fdb48f6c6660d968f960732a",
+	);
+	await assert.rejects(
+		verify(
+			`ghcr.io/agoraio-extensions/agent-infra/agents-anywhere-adapter@sha256:${"0".repeat(64)}`,
+		),
+		/HCI_ADAPTER_MISMATCH/,
+	);
 });
