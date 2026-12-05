@@ -1,0 +1,220 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import {
+	type SessionRecoveryInstallationV1,
+	SessionRecoveryInstallationV1Schema,
+	type SessionRecoveryRequestV1,
+	SessionRecoveryRequestV1Schema,
+	sessionComputeRecoveryAudienceV1,
+	sessionComputeRecoveryPathV1,
+} from "@agent-infra/contracts/pilot";
+import {
+	createPostgresSessionComputeRecoveryReaderV1,
+	sameSessionRecoveryBindingV1,
+} from "@agent-infra/platform-store";
+import { Hono } from "hono";
+import { createRemoteJWKSet, type JWTVerifyGetKey, jwtVerify } from "jose";
+import {
+	RecoveryDenied,
+	recoveryOwnerId,
+	recoveryRepository,
+	recoveryRepositoryId,
+	recoveryWorkflowPath,
+	verifyNativeRecoveryPlan,
+} from "./session-compute-recovery-github.js";
+
+const issuer = "https://token.actions.githubusercontent.com";
+const main = "refs/heads/main";
+const workflow = `${recoveryRepository}/${recoveryWorkflowPath}@${main}`;
+const productionKeys = createRemoteJWKSet(
+	new URL(`${issuer}/.well-known/jwks`),
+	{
+		timeoutDuration: 3_000,
+	},
+);
+const digest = (value: string) =>
+	createHash("sha256").update(value).digest("hex");
+const bindingDigest = (value: SessionRecoveryRequestV1["plan"]) =>
+	digest(JSON.stringify(value));
+const jobId = /^[1-9][0-9]{0,19}$/;
+
+export type SessionComputeRecoveryDeploymentV1 = {
+	// Resolve installed Helm/release, original measured capacities, effective
+	// API/Worker writer configuration and fence from trusted readback.
+	readInstallation: (
+		signal: AbortSignal,
+	) => Promise<SessionRecoveryInstallationV1>;
+};
+
+async function readBody(request: Request) {
+	const stream = request.body?.getReader();
+	if (!stream) throw new RecoveryDenied();
+	const parts: Uint8Array[] = [];
+	let length = 0;
+	for (;;) {
+		const part = await stream.read();
+		if (part.done) break;
+		length += part.value.length;
+		if (length > 16_384) {
+			void stream.cancel().catch(() => {});
+			throw new RecoveryDenied();
+		}
+		parts.push(part.value);
+	}
+	try {
+		return new TextDecoder("utf-8", { fatal: true }).decode(
+			Buffer.concat(parts),
+		);
+	} catch {
+		throw new RecoveryDenied();
+	}
+}
+
+export function createSessionComputeRecoveryAppV1(
+	databaseUrl: string,
+	deployment: SessionComputeRecoveryDeploymentV1,
+	keys: JWTVerifyGetKey = productionKeys,
+	fetchMetadata: typeof fetch = fetch,
+) {
+	if (typeof deployment?.readInstallation !== "function")
+		throw new Error("PLATFORM_SESSION_RECOVERY_CONFIGURATION_INVALID");
+	const subject = `repo:AgoraIO-Extensions@${recoveryOwnerId}/agent-infra@${recoveryRepositoryId}:environment:production`;
+	const store = createPostgresSessionComputeRecoveryReaderV1(databaseUrl);
+	const app = new Hono();
+	app.post(sessionComputeRecoveryPathV1, async (context) => {
+		context.header("Cache-Control", "no-store");
+		try {
+			const request = context.req.raw;
+			const bearer = request.headers.get("authorization");
+			if (
+				!bearer ||
+				bearer.length > 8192 ||
+				!/^Bearer [A-Za-z0-9._-]+$/.test(bearer) ||
+				new URL(request.url).search ||
+				request.headers.get("content-type") !== "application/json"
+			)
+				throw new RecoveryDenied();
+
+			const body = await readBody(request);
+			const requestSha256 = digest(body);
+			let query: SessionRecoveryRequestV1;
+			let checkRunId: string;
+			let expiresAt: number;
+			try {
+				query = SessionRecoveryRequestV1Schema.parse(JSON.parse(body));
+				const audience = sessionComputeRecoveryAudienceV1(requestSha256);
+				const { payload } = await jwtVerify(bearer.slice(7), keys, {
+					issuer,
+					audience,
+					subject,
+					algorithms: ["RS256"],
+					requiredClaims: ["iat", "exp", "nbf"],
+					maxTokenAge: "5 minutes",
+				});
+				checkRunId = String(payload.check_run_id ?? "");
+				if (
+					payload.aud !== audience ||
+					payload.repository !== recoveryRepository ||
+					payload.repository_id !== String(recoveryRepositoryId) ||
+					payload.repository_owner_id !== String(recoveryOwnerId) ||
+					payload.environment !== "production" ||
+					payload.ref !== main ||
+					payload.ref_type !== "branch" ||
+					payload.event_name !== "workflow_dispatch" ||
+					payload.runner_environment !== "self-hosted" ||
+					payload.workflow_ref !== workflow ||
+					(payload.job_workflow_ref !== undefined &&
+						payload.job_workflow_ref !== workflow) ||
+					(payload.job_workflow_sha !== undefined &&
+						payload.job_workflow_sha !== query.plan.executorSha) ||
+					payload.workflow_sha !== query.plan.executorSha ||
+					payload.sha !== query.plan.executorSha ||
+					payload.run_id !== query.plan.run ||
+					payload.run_attempt !== query.plan.attempt ||
+					!jobId.test(checkRunId) ||
+					!payload.exp
+				)
+					throw new RecoveryDenied();
+				expiresAt = payload.exp * 1000;
+			} catch {
+				throw new RecoveryDenied();
+			}
+
+			const signal = AbortSignal.any([
+				request.signal,
+				AbortSignal.timeout(10_000),
+			]);
+			const plan = query.plan;
+			if (
+				bindingDigest(plan) !== query.planSha256 ||
+				new Set(plan.approvalReasons).size !== plan.approvalReasons.length ||
+				(plan.command === "rollback" &&
+					!plan.approvalReasons.includes("rollback"))
+			)
+				throw new RecoveryDenied();
+			const read = async () => {
+				const installation = SessionRecoveryInstallationV1Schema.parse(
+					await deployment.readInstallation(signal),
+				);
+				const now = Date.now();
+				const seen = Date.parse(installation.observedAt);
+				if (seen > now + 1_000 || seen < now - 15_000)
+					throw new Error("RECOVERY_READBACK_STALE");
+				if (
+					now >= expiresAt ||
+					installation.deploymentIdentity !== plan.deploymentIdentity ||
+					installation.clusterUid !== plan.clusterUid ||
+					installation.namespaceUid !== plan.namespaceUid ||
+					!isDeepStrictEqual(installation.deployed, plan.deployed) ||
+					plan.bindings.some(
+						(binding, index, bindings) =>
+							bindings
+								.slice(0, index)
+								.some((prior) =>
+									sameSessionRecoveryBindingV1(prior, binding),
+								) ||
+							!installation.history.some(
+								(historical) =>
+									sameSessionRecoveryBindingV1(historical, binding) &&
+									Date.parse(historical.capacityExpiresAt) > now,
+							),
+					)
+				)
+					throw new RecoveryDenied();
+				signal.throwIfAborted();
+				return installation;
+			};
+			const [before] = await Promise.all([
+				read(),
+				verifyNativeRecoveryPlan(query, checkRunId, signal, fetchMetadata),
+			]);
+			const snapshot = await store.read(plan.bindings, before);
+			const after = await read();
+			if (
+				!isDeepStrictEqual(
+					{ ...before, observedAt: undefined },
+					{ ...after, observedAt: undefined },
+				)
+			)
+				throw new Error("RECOVERY_READBACK_DRIFTED");
+
+			return context.json({
+				schemaVersion: 1,
+				requestSha256,
+				configurationSha256: digest(
+					JSON.stringify({
+						...after,
+						observedAt: undefined,
+					}),
+				),
+				...snapshot,
+			});
+		} catch (error) {
+			return context.json(
+				{ schemaVersion: 1, code: "SESSION_COMPUTE_RECOVERY_UNAVAILABLE" },
+				error instanceof RecoveryDenied ? 403 : 503,
+			);
+		}
+	});
+	return { app, close: store.close };
+}

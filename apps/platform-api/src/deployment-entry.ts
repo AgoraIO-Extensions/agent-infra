@@ -53,6 +53,7 @@ import {
 	createProductionSingleAgentTemplateReleaseAppV1,
 } from "./index.js";
 import { createOidcEmployeeDirectory } from "./oidc-employee-directory.js";
+import { createSessionComputeRecoveryAppV1 } from "./session-compute-recovery.js";
 import { loadPlatformApiSessionReserveDeploymentV1 } from "./session-reserve-deployment.js";
 import { readCommittedTemplateModelBindingV1 } from "./template-release.js";
 import { createTrustedProxyVerifier } from "./trusted-proxy.js";
@@ -110,6 +111,7 @@ const {
 	directorySearch,
 	standardTemplateReleaseInput,
 	automaticTemplatePublication,
+	sessionComputeRecovery,
 } = await import(configurationModule);
 
 const apiInput = {
@@ -522,7 +524,24 @@ function assembleStandardTemplateReleaseApp() {
 		},
 	};
 }
-export const standardTemplateReleaseApp = assembleStandardTemplateReleaseApp();
+
+function assembleDeploymentOperationsApp() {
+	const publication = assembleStandardTemplateReleaseApp();
+	if (sessionComputeRecovery === undefined) return publication;
+	const recovery = createSessionComputeRecoveryAppV1(
+		configuredDatabaseUrl,
+		sessionComputeRecovery,
+	);
+	if (!publication) return recovery;
+	publication.app.route("/", recovery.app);
+	return {
+		app: publication.app,
+		close: async () => {
+			await Promise.all([publication.close(), recovery.close()]);
+		},
+	};
+}
+export const standardTemplateReleaseApp = assembleDeploymentOperationsApp();
 
 if (
 	connectionRegistrationOwnerRead !== undefined &&
