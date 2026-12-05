@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	chmodSync,
@@ -17,6 +18,36 @@ import {
 	prepareReplacementNamespace,
 } from "../deploy/ack/preview-bootstrap.ts";
 import { previewReplacementRecord } from "../deploy/ack/preview-replacement.ts";
+
+test("the protected preview CLI reaches its command guard from a cold source archive", (t) => {
+	const root = fileURLToPath(new URL("../", import.meta.url));
+	const work = mkdtempSync(join(tmpdir(), "preview-writer-cold-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	const archive = execFileSync(
+		"git",
+		["archive", "HEAD", "deploy", "packages", "package.json"],
+		{
+			cwd: root,
+			maxBuffer: 32 * 1024 * 1024,
+		},
+	);
+	execFileSync("tar", ["-x", "-C", work], { input: archive });
+	for (const args of [[], ["plan-destroy"]]) {
+		const result = spawnSync(
+			process.execPath,
+			["deploy/ack/preview-deploy.ts", ...args],
+			{
+				cwd: work,
+				env: {},
+				encoding: "utf8",
+				timeout: 30_000,
+			},
+		);
+		assert.ifError(result.error);
+		assert.equal(result.status, 1, result.stderr);
+		assert.equal(result.stderr, "PREVIEW_EXECUTOR_UNTRUSTED\n");
+	}
+});
 
 function fixture(t, id) {
 	const work = mkdtempSync(join(tmpdir(), "preview-bootstrap-"));

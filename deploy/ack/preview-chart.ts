@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { parseAllDocuments, parseDocument } from "yaml";
 import { initializationFromResources, previewDatabaseInitializationScript } from "./database-initialization.ts";
 import { privateBytes } from "./private-input.ts";
@@ -112,11 +112,36 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 	const worker = documents.find(object => object.kind === "Deployment" && object.metadata.name === "agent-infra-worker");
 	const workerPod = worker?.spec?.template?.spec;
 	const workerContainer = workerPod?.containers?.find((item: any) => item.name === "platform-worker");
-	if (workerContainer?.env?.some((entry: any) => entry.name === "AGENT_INFRA_OPERATIONS_CONFIG_FILE")) {
-		const expected = values.values.configuration.operations?.["configuration.json"];
-		const volume = workerPod.volumes?.find((entry: any) => entry.name === "operations-configuration");
-		const secret = documents.find(object => object.kind === "Secret" && object.metadata.name === volume?.secret?.secretName);
-		assert(expected && secret?.data?.["configuration.json"] === expected, "PREVIEW_OPERATIONS_CONFIGURATION_INVALID");
+	const operationsFile = workerContainer?.env?.filter((entry: any) => entry.name === "AGENT_INFRA_OPERATIONS_CONFIG_FILE");
+	if (operationsFile?.length) {
+		const invalid = "PREVIEW_OPERATIONS_CONFIGURATION_INVALID";
+		const key = "configuration.json";
+		const volumeName = "operations-configuration";
+		const volumes = workerPod.volumes?.filter((entry: any) => entry.name === volumeName);
+		const mounts = workerContainer.volumeMounts?.filter((entry: any) => entry.name === volumeName);
+		const mount = mounts?.[0];
+		assert(operationsFile.length === 1 && mounts?.length === 1 && mount.readOnly === true && !mount.subPath && !mount.subPathExpr &&
+			typeof mount.mountPath === "string" && posix.isAbsolute(mount.mountPath) &&
+			operationsFile[0].value === mount.mountPath + "/" + key && volumes?.length === 1, invalid);
+		const volume = volumes[0];
+		const direct = volume.secret;
+		const projected = volume.projected?.sources;
+		const source = direct ?? projected?.[0]?.secret;
+		if (volume.projected) {
+			const authItems = projected?.[1]?.secret?.items;
+			// The later authentication projection must leave the configuration file visible.
+			assert(!direct && projected?.length === 2 && Array.isArray(authItems) && authItems.length && authItems.every(item => {
+				const path = item?.path;
+				if (typeof path !== "string" || !path || posix.isAbsolute(path)) return false;
+				const target = posix.normalize(path);
+				return target !== key && !target.startsWith(key + "/");
+			}), invalid);
+		}
+		const secretName = values.values.operations?.configurationSecret;
+		const expected = values.values.configuration.operations?.[key];
+		const secret = documents.find(object => object.kind === "Secret" && object.metadata.name === secretName);
+		assert(source && !source.items && secretName && (direct ? source.secretName : source.name) === secretName &&
+			expected && secret?.data?.[key] === expected, invalid);
 	}
 	if (skillHubEnabled) {
 		const containers = workerPod?.containers?.filter((item: any) => item.name === "platform-worker");

@@ -622,6 +622,7 @@ test("preview Helm retains Operations consumption while leaving approved cluster
 		readCluster: true,
 		scope: { namespace: f.namespace, clusterId: "test-cluster" },
 	});
+	let mutateOperationsPod;
 	const render = () =>
 		renderPreviewChart({
 			slot: f.slot,
@@ -631,11 +632,25 @@ test("preview Helm retains Operations consumption while leaving approved cluster
 			ingressClassName,
 			skillHubEnabled: false,
 			options: { expectedUid: uid },
-			helm: (args) =>
-				execFileSync("helm", args, {
+			helm: (args) => {
+				const output = execFileSync("helm", args, {
 					encoding: "utf8",
 					stdio: ["ignore", "pipe", "pipe"],
-				}),
+				});
+				if (!mutateOperationsPod || args[0] !== "template") return output;
+				return parseAllDocuments(output)
+					.map((document) => {
+						const object = document.toJSON();
+						if (
+							object?.kind === "Deployment" &&
+							object.metadata.name === "agent-infra-worker"
+						) {
+							mutateOperationsPod(object.spec.template.spec);
+						}
+						return JSON.stringify(object);
+					})
+					.join("\n---\n");
+			},
 			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
 		});
 	const result = await render();
@@ -668,6 +683,55 @@ test("preview Helm retains Operations consumption while leaving approved cluster
 			.secret.secretName,
 		result.values.values.operations.configurationSecret,
 	);
+	for (const [setting, identity, mountedSecret] of [
+		["prometheusCredentialsSecret", "fixture-ops-basic", "fixture-ops-basic"],
+		[
+			"prometheusTLSSecretPrefix",
+			"fixture-ops-mtls",
+			"fixture-ops-mtls-worker",
+		],
+	]) {
+		await t.test(
+			"retains the Operations projection with " + setting,
+			async () => {
+				f.config("values-p2.yaml", {
+					...protectedValues,
+					operations: { ...protectedValues.operations, [setting]: identity },
+				});
+				const rendered = await render();
+				const worker = rendered.documents.find(
+					(object) =>
+						object.kind === "Deployment" &&
+						object.metadata.name === "agent-infra-worker",
+				);
+				const volume = worker.spec.template.spec.volumes.find(
+					(item) => item.name === "operations-configuration",
+				);
+				const [config, auth] = volume.projected.sources;
+				assert.equal(
+					config.secret.name,
+					rendered.values.values.operations.configurationSecret,
+				);
+				assert.equal(auth.secret.name, mountedSecret);
+				mutateOperationsPod = (pod) => {
+					const volume = pod.volumes.find(
+						(item) => item.name === "operations-configuration",
+					);
+					volume.projected.sources[1].secret.items[0].path =
+						"./configuration.json";
+				};
+				try {
+					await assert.rejects(
+						render,
+						/PREVIEW_OPERATIONS_CONFIGURATION_INVALID/,
+					);
+				} finally {
+					mutateOperationsPod = undefined;
+				}
+			},
+		);
+	}
+	f.config("values-p2.yaml", protectedValues);
 	f.config(overlayPath, {
 		...overlay,
 		configuration: {
@@ -676,6 +740,11 @@ test("preview Helm retains Operations consumption while leaving approved cluster
 					Buffer.from('{"enabled":false}').toString("base64"),
 			},
 		},
+	});
+	await assert.rejects(render, /PREVIEW_OPERATIONS_CONFIGURATION_INVALID/);
+	f.config(overlayPath, {
+		...overlay,
+		operations: { configurationSecret: "foreign-ops" },
 	});
 	await assert.rejects(render, /PREVIEW_OPERATIONS_CONFIGURATION_INVALID/);
 	f.config(overlayPath, overlay);

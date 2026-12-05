@@ -68,7 +68,7 @@ IngressClass 来自所选槽位的有效保护配置，Chart 渲染和 Worker �
 `images.postgres` 固定为所选环境的共享原仓库 PostgreSQL digest。预览 Registry 拉取检查继续核对该槽位的发布镜像。
 预检按最终启用的 Operations 和所选 Worker 配置的 `readCluster` 核对同槽位预置的集群角色及绑定。
 禁用集群读取时，预检只读确认安装者的同槽位绑定已移除，绑定仍存在或不可读均阻止升级。预览 Helm 只管理 namespace 内的
-Operations 资源，并核对 Worker 挂载的配置来自所选槽位。
+Operations 资源，并核对 Worker 实际挂载的配置来自所选槽位。使用 Prometheus 认证投影时，认证文件不得覆盖配置文件。
 
 预览槽位配置 `platformApi.oidcClientSecretRef` 时，API 目录快照 Adapter 从
 `/var/run/agent-infra/directory-snapshot/read-token` 读取同槽位 `secrets.directoryRuntime` 的 `read-token`。
