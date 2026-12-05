@@ -242,96 +242,207 @@ test("GitHub preflight requires an existing environment restricted to one main b
 	}
 });
 
-test("release verification binds the Pod to its approved image index and published linux/amd64 child", async () => {
-	const name = "agents-anywhere-prod-adapter";
-	const image =
-		"ghcr.io/agoraio-extensions/agent-infra/agents-anywhere-adapter@sha256:c5df85a90ba4e84110e7e444c127126e9807cd30a459ad0cefd2d8091dada6ab";
-	async function verify(imageID: string) {
-		return verifySupplierWorkloads(async (path) => {
-			const meta = { namespace: target.namespace, generation: 2 };
-			if (path.includes("/deployments/")) {
-				const adapter = path.endsWith(name);
-				return Response.json({
-					kind: "Deployment",
-					metadata: {
-						...meta,
-						name: path.split("/").at(-1),
-						uid: "deployment",
+const adapterName = "agents-anywhere-prod-adapter";
+const adapterImage =
+	"ghcr.io/agoraio-extensions/agent-infra/agents-anywhere-adapter@sha256:c5df85a90ba4e84110e7e444c127126e9807cd30a459ad0cefd2d8091dada6ab";
+const releasedImageId =
+	"docker-pullable://ghcr.io/agoraio-extensions/agent-infra/agents-anywhere-adapter@sha256:17ca1b3358b59c4afd311d631f408a700c84da43fdb48f6c6660d968f960732a";
+
+type AdapterFixtureVolume = {
+	name: string;
+	secret?: { secretName: string; defaultMode: number };
+	persistentVolumeClaim?: { claimName: string; readOnly?: boolean };
+};
+
+function adapterSpec() {
+	const accounts: AdapterFixtureVolume = {
+		name: "accounts",
+		secret: {
+			secretName: "agents-anywhere-adapter-accounts",
+			defaultMode: 0o440,
+		},
+	};
+	const operations: AdapterFixtureVolume = {
+		name: "operations",
+		persistentVolumeClaim: { claimName: "agents-anywhere-adapter-operations" },
+	};
+	return {
+		automountServiceAccountToken: false,
+		containers: [
+			{
+				name: "adapter",
+				image: adapterImage,
+				volumeMounts: [
+					{
+						name: "accounts",
+						mountPath: "/run/agents-anywhere",
+						readOnly: true,
 					},
-					spec: {
-						replicas: adapter ? 1 : 3,
-						strategy: { type: "Recreate" },
-						selector: { matchLabels: { app: "adapter" } },
-						template: {
-							spec: {
-								automountServiceAccountToken: false,
-								containers: [{ image }],
-								volumes: [
-									{
-										secret: { secretName: "agents-anywhere-adapter-accounts" },
-									},
-									{
-										persistentVolumeClaim: {
-											claimName: "agents-anywhere-adapter-operations",
-										},
-									},
-								],
-							},
-						},
-					},
-					status: {
-						observedGeneration: 2,
-						replicas: adapter ? 1 : 3,
-						readyReplicas: adapter ? 1 : 3,
-						updatedReplicas: adapter ? 1 : 3,
-						availableReplicas: adapter ? 1 : 3,
-					},
-				});
-			}
-			if (path.includes("/pods?"))
-				return Response.json({
-					kind: "PodList",
-					metadata: {},
-					items: [
-						{
-							metadata: {
-								...meta,
-								ownerReferences: [
-									{
-										controller: true,
-										kind: "ReplicaSet",
-										name: `${name}-42`,
-										uid: "replicaset",
-									},
-								],
-							},
-							spec: { containers: [{ name: "adapter", image }] },
-							status: {
-								phase: "Running",
-								containerStatuses: [{ ready: true, name: "adapter", imageID }],
-							},
-						},
-					],
-				});
-			assert(path.endsWith(`/replicasets/${name}-42`));
+					{ name: "operations", mountPath: "/var/lib/agents-anywhere-adapter" },
+				],
+			},
+		],
+		volumes: [accounts, operations],
+	};
+}
+
+async function verifyAdapterReadback(
+	pod = adapterSpec(),
+	imageID = releasedImageId,
+	template = adapterSpec(),
+) {
+	const name = adapterName;
+	return verifySupplierWorkloads(async (path) => {
+		const meta = { namespace: target.namespace, generation: 2 };
+		if (path.includes("/deployments/")) {
+			const adapter = path.endsWith(name);
 			return Response.json({
-				kind: "ReplicaSet",
+				kind: "Deployment",
 				metadata: {
-					uid: "replicaset",
-					ownerReferences: [
-						{ controller: true, kind: "Deployment", name, uid: "deployment" },
-					],
+					...meta,
+					name: path.split("/").at(-1),
+					uid: "deployment",
+				},
+				spec: {
+					replicas: adapter ? 1 : 3,
+					strategy: { type: "Recreate" },
+					selector: { matchLabels: { app: "adapter" } },
+					template: { spec: template },
+				},
+				status: {
+					observedGeneration: 2,
+					replicas: adapter ? 1 : 3,
+					readyReplicas: adapter ? 1 : 3,
+					updatedReplicas: adapter ? 1 : 3,
+					availableReplicas: adapter ? 1 : 3,
 				},
 			});
-		}, image);
-	}
-	await verify(
-		"docker-pullable://ghcr.io/agoraio-extensions/agent-infra/agents-anywhere-adapter@sha256:17ca1b3358b59c4afd311d631f408a700c84da43fdb48f6c6660d968f960732a",
-	);
+		}
+		if (path.includes("/pods?"))
+			return Response.json({
+				kind: "PodList",
+				metadata: {},
+				items: [
+					{
+						metadata: {
+							...meta,
+							ownerReferences: [
+								{
+									controller: true,
+									kind: "ReplicaSet",
+									name: `${name}-42`,
+									uid: "replicaset",
+								},
+							],
+						},
+						kind: "Pod",
+						spec: pod,
+						status: {
+							phase: "Running",
+							containerStatuses: [{ ready: true, name: "adapter", imageID }],
+						},
+					},
+				],
+			});
+		assert(path.endsWith(`/replicasets/${name}-42`));
+		return Response.json({
+			kind: "ReplicaSet",
+			metadata: {
+				uid: "replicaset",
+				ownerReferences: [
+					{ controller: true, kind: "Deployment", name, uid: "deployment" },
+				],
+			},
+		});
+	}, adapterImage);
+}
+test("release verification binds the Pod to its approved image index and published linux/amd64 child", async () => {
+	await verifyAdapterReadback();
 	await assert.rejects(
-		verify(
+		verifyAdapterReadback(
+			adapterSpec(),
 			`ghcr.io/agoraio-extensions/agent-infra/agents-anywhere-adapter@sha256:${"0".repeat(64)}`,
 		),
+		/HCI_ADAPTER_MISMATCH/,
+	);
+});
+
+test("release verification accepts omitted and explicit Kubernetes mount defaults", async () => {
+	const pod = adapterSpec();
+	Object.assign(pod.containers[0].volumeMounts[1], {
+		readOnly: false,
+		subPath: "",
+		subPathExpr: "",
+	});
+	const pvc = pod.volumes[1].persistentVolumeClaim;
+	assert(pvc);
+	Object.assign(pvc, { readOnly: false });
+	await verifyAdapterReadback(pod);
+});
+
+test("release verification rejects live Pod mount drift with a correct Deployment template", async (context) => {
+	const cases: Record<string, (pod: ReturnType<typeof adapterSpec>) => void> = {
+		"missing mounts": (pod) => {
+			pod.containers[0].volumeMounts = [];
+		},
+		"missing volumes": (pod) => {
+			pod.volumes = [];
+		},
+		"wrong Secret path": (pod) => {
+			pod.containers[0].volumeMounts[0].mountPath = "/run/wrong";
+		},
+		"wrong operations path": (pod) => {
+			pod.containers[0].volumeMounts[1].mountPath = "/var/lib/wrong";
+		},
+		"wrong Secret source": (pod) => {
+			Object.assign(pod.volumes[0].secret ?? {}, {
+				secretName: "other-accounts",
+			});
+		},
+		"wrong PVC source": (pod) => {
+			Object.assign(pod.volumes[1].persistentVolumeClaim ?? {}, {
+				claimName: "other-claim",
+			});
+		},
+		"mount wired to a different volume": (pod) => {
+			pod.containers[0].volumeMounts[0].name = "operations";
+		},
+		"writable Secret mount": (pod) => {
+			pod.containers[0].volumeMounts[0].readOnly = false;
+		},
+		"read-only operations mount": (pod) => {
+			pod.containers[0].volumeMounts[1].readOnly = true;
+		},
+		"read-only PVC source": (pod) => {
+			Object.assign(pod.volumes[1].persistentVolumeClaim ?? {}, {
+				readOnly: true,
+			});
+		},
+		"Secret mount uses subPath": (pod) => {
+			Object.assign(pod.containers[0].volumeMounts[0], {
+				subPath: "credentials",
+			});
+		},
+		"operations mount uses subPathExpr": (pod) => {
+			Object.assign(pod.containers[0].volumeMounts[1], {
+				subPathExpr: "$(POD_NAME)",
+			});
+		},
+	};
+	for (const [name, mutate] of Object.entries(cases)) {
+		await context.test(name, async () => {
+			const pod = adapterSpec();
+			mutate(pod);
+			await assert.rejects(verifyAdapterReadback(pod), /HCI_ADAPTER_MISMATCH/);
+		});
+	}
+});
+
+test("release verification also requires mounts in the approved Deployment template", async () => {
+	const template = adapterSpec();
+	template.containers[0].volumeMounts = [];
+	await assert.rejects(
+		verifyAdapterReadback(adapterSpec(), releasedImageId, template),
 		/HCI_ADAPTER_MISMATCH/,
 	);
 });

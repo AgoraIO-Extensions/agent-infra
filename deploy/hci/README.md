@@ -39,7 +39,8 @@ commit 与回读的私有 main。实际 Portal/Demeter Chart 加载和秘密保�
 
 `plan` 和 `apply` 沿同一加锁候选和持久 task 运行。未知提交沿原 task 与 Helm release 回读，已记提交意图只对账。
 `verify` 验证真实 Helm revision、Chart 版本、原生配置摘要、目标清单、原生 API Ready、Adapter 的
-Deployment 与实际 Pod 镜像及操作 PVC。用同一 Worker 认证查询 Adapter 的 manifest 和 discovery，只记录是否通过，
+Deployment 与实际 Pod 镜像、操作 PVC Bound，以及 Pod 容器使用的具名 Secret 和操作 PVC 挂载。
+用同一 Worker 认证查询 Adapter 的 manifest 和 discovery，只记录是否通过，
 不启动模型或执行任务。
 
 托管预检用短期 GitHub job token 只读确认该 Environment 存在且仅许可 main 分支。

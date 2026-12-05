@@ -153,6 +153,44 @@ async function readyDeployment(
 	return { metadata, spec, name };
 }
 
+function verifyAdapterMounts(
+	podSpec: Record<string, unknown>,
+	container: Record<string, unknown>,
+) {
+	requireSite(
+		Array.isArray(podSpec.volumes) && Array.isArray(container.volumeMounts),
+		"HCI_ADAPTER_MISMATCH",
+	);
+	const volumes = podSpec.volumes.map(object);
+	const mounts = container.volumeMounts.map(object);
+
+	function hasWholeVolume(name: string, path: string, readOnly: boolean) {
+		const mount = mounts.find((entry) => entry.mountPath === path);
+		return (
+			mount?.name === name &&
+			(mount.readOnly ?? false) === readOnly &&
+			(mount.subPath ?? "") === "" &&
+			(mount.subPathExpr ?? "") === ""
+		);
+	}
+
+	const accounts = object(
+		volumes.find((entry) => entry.name === "accounts")?.secret ?? {},
+	);
+	const operations = object(
+		volumes.find((entry) => entry.name === "operations")?.persistentVolumeClaim ??
+			{},
+	);
+	requireSite(
+		accounts.secretName === "agents-anywhere-adapter-accounts" &&
+			operations.claimName === "agents-anywhere-adapter-operations" &&
+			(operations.readOnly ?? false) === false &&
+			hasWholeVolume("accounts", "/run/agents-anywhere", true) &&
+			hasWholeVolume("operations", "/var/lib/agents-anywhere-adapter", false),
+		"HCI_ADAPTER_MISMATCH",
+	);
+}
+
 export async function verifySupplierWorkloads(
 	transport: PortalTransport,
 	expectedImage: string,
@@ -180,20 +218,10 @@ export async function verifySupplierWorkloads(
 			podTemplate.automountServiceAccountToken === false &&
 			Array.isArray(podTemplate.containers) &&
 			podTemplate.containers.length === 1 &&
-			object(podTemplate.containers[0]).image === expectedImage &&
-			Array.isArray(podTemplate.volumes) &&
-			podTemplate.volumes.some(
-				(value) =>
-					object(object(value).secret ?? {}).secretName ===
-					"agents-anywhere-adapter-accounts",
-			) &&
-			podTemplate.volumes.some(
-				(value) =>
-					object(object(value).persistentVolumeClaim ?? {}).claimName ===
-					"agents-anywhere-adapter-operations",
-			),
+			object(podTemplate.containers[0]).image === expectedImage,
 		"HCI_ADAPTER_MISMATCH",
 	);
+	verifyAdapterMounts(podTemplate, object(podTemplate.containers[0]));
 	const pods = await readKubernetes(
 		transport,
 		`${namespacePath}/pods?${new URLSearchParams({ labelSelector: selector })}`,
@@ -258,4 +286,5 @@ export async function verifySupplierWorkloads(
 				),
 		"HCI_ADAPTER_MISMATCH",
 	);
+	verifyAdapterMounts(podSpec, podContainer);
 }
