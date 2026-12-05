@@ -226,10 +226,15 @@ export class FakeObjectStorageV1 implements ObjectStorageDataV1 {
  * 服务端内部写入（例如企微入站媒体，#3227）据此在创建上传意图前得到可被确认的描述。
  */
 export { createContentProbe as createObjectContentProbeV1 } from "@agent-infra/file-content";
+export { provisionAckEvaluationObjectStorageV1 } from "./evaluation-minio-bootstrap.js";
 export {
 	createEvaluationObjectStorageV1,
 	requireEvaluationObjectStorageV1,
 } from "./evaluation-storage.js";
+export {
+	createAckEvaluationObjectStorageV1,
+	parseEvaluationStorageBindingV1,
+} from "./evaluation-storage-deployment.js";
 export {
 	createS3ObjectStorageV1,
 	type S3ObjectStorageOptionsV1,
