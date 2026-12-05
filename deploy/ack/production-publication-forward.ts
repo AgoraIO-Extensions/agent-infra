@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
@@ -99,6 +100,7 @@ export type ForwardReceipt = {
 	appliedHooks?: string[];
 	helmUpgrade: "planned" | "already-adopted" | "unconfirmed" | "confirmed";
 	publications: Array<{ publicationId: string; action: "observed" | "attempted" | "confirmed" | "unconfirmed" }>;
+	readbackDifferences?: string[];
 	revokePath: string;
 	revocation: "not-ready" | "awaiting-administrator" | "confirmed";
 	verify: "not-run" | "failed" | "passed";
@@ -284,15 +286,14 @@ const zero = (state: ForwardState) => state.activations === 0 && state.outbox ==
 const sameCatalog = (state: AdministratorPublicationState, before: AdministratorPublicationState) =>
 	state.catalogId === before.catalogId && state.catalogRevision === before.catalogRevision;
 
-export function requireForwardReadback(
-	reports: ForwardReadback[], prepared: Pick<Preparation, "originals" | "newPublication" | "apiReplicas">, adopted: boolean,
-) {
-	const [report] = reports;
-	forwardCheck(report && reports.length === prepared.apiReplicas && reports.length >= 2 &&
-		reports.every(item => isDeepStrictEqual(item, report)) && report.candidateExists === true && report.candidate &&
-		report.originals?.length === 4 && prepared.originals.length === 4 && report.references?.length === 4 &&
+type ReadbackPreparation = Pick<Preparation, "originals" | "newPublication" | "apiReplicas">;
+
+function requireForwardReport(report: ForwardReadback, prepared: ReadbackPreparation, adopted: boolean) {
+	forwardCheck(report?.candidateExists === true && report.candidate &&
+		Array.isArray(report.originals) && report.originals.length === 4 && prepared.originals.length === 4 &&
+		Array.isArray(report.references) && report.references.length === 4 &&
 		[report.authoritySha256, report.otherAuthoritySha256, report.authorityFileSha256].every(hash => sha64.test(hash)),
-		"ready API replicas disagree on the complete publication batch");
+		"a ready API did not return the complete publication batch");
 	const [claude, oldCodex, opencode, pi] = report.originals;
 	const next = report.candidate;
 	const [originalClaude, originalCodex, originalOpenCode, originalPi] = prepared.originals;
@@ -304,7 +305,7 @@ export function requireForwardReadback(
 	forwardCheck(claude!.status === "completed" && claude!.activations === 1 && claude!.outbox === 1 &&
 		claude!.operationId === `publication-${claude!.publicationId}` && forwardCompletion([claude!]) === "complete" && claude!.revocations === 0 && claude!.workerReady &&
 		sameCatalog(claude!, originalClaude!) && claude!.catalogId === claude!.publicationId &&
-		[claude!, next, opencode!, pi!].every((state, index) => state.validationRef === report.references[index]!.actual) &&
+		[claude!, next, opencode!, pi!].every((state, index) => state.validationRef === report.references[index]?.actual) &&
 		report.references[1]?.omittedTransport === oldCodex!.validationRef && next.validationRef !== oldCodex!.validationRef &&
 		["paseo-sdk", "paseo-sdk-pod"].includes(report.references[1]?.transport ?? ""),
 		"Claude adoption or the SDK admission reference differs from preparation");
@@ -329,7 +330,132 @@ export function requireForwardReadback(
 		((oldCodex!.status === "prepared" && oldCodex!.revocations === 0) ||
 			(adopted && forwardCompletion([next]) === "complete" && oldCodex!.status === "revoked" && oldCodex!.revocations === 1)),
 		"the displaced Codex publication was modified or revoked early");
+}
+
+export function requireForwardReadback(reports: ForwardReadback[], prepared: ReadbackPreparation, adopted: boolean) {
+	const [report] = reports;
+	forwardCheck(report && reports.length === prepared.apiReplicas && reports.length >= 2 &&
+		reports.every(item => isDeepStrictEqual(item, report)), "ready API replicas disagree on the complete publication batch");
+	requireForwardReport(report, prepared, adopted);
 	return report;
+}
+
+type PostWriteReadback = {
+	previous: ForwardReadback;
+	activation?: string;
+	revocationAllowed: boolean;
+	differences: (fields: string[]) => void;
+};
+
+function requireForwardProgress(report: ForwardReadback, { previous, activation, revocationAllowed }: PostWriteReadback) {
+	const { originals, candidate, ...authority } = report;
+	const { originals: priorOriginals, candidate: priorCandidate, ...priorAuthority } = previous;
+	forwardCheck(isDeepStrictEqual(authority, priorAuthority) && isDeepStrictEqual(originals[0], priorOriginals[0]),
+		"adopted authority, admission or completed Claude operation changed");
+	const { catalogId, catalogRevision, status, revocations, ...oldCodex } = originals[1]!;
+	const { catalogId: _id, catalogRevision: _revision, ...priorOldCodex } = priorOriginals[1]!;
+	forwardCheck(isDeepStrictEqual({ ...oldCodex, status, revocations }, priorOldCodex) ||
+		(revocationAllowed && priorOldCodex.status === "prepared" && status === "revoked" &&
+			isDeepStrictEqual({ ...oldCodex, status: "prepared", revocations: 0 }, priorOldCodex)),
+		"the displaced Codex publication changed outside its approved revocation");
+	for (const [current, prior] of [[candidate, priorCandidate], [originals[2]!, priorOriginals[2]!], [originals[3]!, priorOriginals[3]!]] as const) {
+		forwardCheck(current.counts.unknown === 0 ||
+			(["active", "partial"].includes(current.status) && current.operationStatus === "processing"),
+			"an original publication has unknown target outcomes outside a processing operation");
+		if (isDeepStrictEqual(current, prior)) continue;
+		forwardCheck(started(current) && (started(prior) || current.publicationId === activation) &&
+			prior.operationStatus !== "succeeded" && prior.operationStatus !== "failed" &&
+			isDeepStrictEqual(withoutForwardProgress(current, prior.status === "prepared"), withoutForwardProgress(prior, prior.status === "prepared")) &&
+			current.counts.applied >= prior.counts.applied &&
+			(prior.status !== "completed" || (current.status === "completed" && isDeepStrictEqual(current.counts, prior.counts))),
+			"publication changed outside its original activation or operation progress");
+	}
+}
+
+function withoutForwardProgress(state: ForwardState, activating: boolean) {
+	const { status, operationStatus, counts, ...fixed } = state;
+	if (!activating) return fixed;
+	const { activations, outbox, operationId, catalogId, catalogRevision, ...identity } = fixed;
+	return identity;
+}
+
+function forwardReadbackDifferences(left: ForwardReadback, right: ForwardReadback): string[] {
+	const fields: string[] = [];
+	for (const name of ["candidateExists", "authoritySha256", "otherAuthoritySha256", "authorityFileSha256", "references"] as const) {
+		if (!isDeepStrictEqual(left[name], right?.[name])) fields.push(name);
+	}
+	const rows = (batch: ForwardReadback) =>
+		[batch?.originals?.[0], batch?.originals?.[1], batch?.candidate, batch?.originals?.[2], batch?.originals?.[3]];
+	const actual = rows(right);
+	for (const [index, expected] of rows(left).entries()) {
+		const row = actual[index];
+		const name = ["claude", "displacedCodex", "codex", "opencode", "pi"][index]!;
+		for (const field of ["publicationId", "bindingSha256", "requestDigest", "validationRef", "preparations", "workerReady",
+			"status", "catalogId", "catalogRevision", "activations", "revocations", "outbox", "operationId", "operationStatus"] as const) {
+			if (!isDeepStrictEqual(expected?.[field], row?.[field])) fields.push(`${name}.${field}`);
+		}
+		for (const field of ["applied", "rejected", "pending", "unknown"] as const) {
+			if (!isDeepStrictEqual(expected?.counts?.[field], row?.counts?.[field])) fields.push(`${name}.counts.${field}`);
+		}
+	}
+	return fields.length ? fields : ["reportShape"];
+}
+
+export async function reconcileForwardReadback(
+	read: (remaining?: () => number) => Iterable<ForwardReadback>, prepared: ReadbackPreparation, postWrite: PostWriteReadback,
+) {
+	// A Worker claim can temporarily mark a target unknown. Require its original outbox to succeed before advancing.
+	const unresolved = new Set<string>();
+	const settled = new Map<string, ForwardState>();
+	const refusal = () => unresolved.size
+		? "original publication target outcomes or their outbox remain unconfirmed"
+		: "ready API replicas did not converge on the complete publication batch";
+	let deadline: number | undefined;
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const retryDeadline = deadline;
+		const remaining = retryDeadline === undefined ? undefined : () => {
+			const timeout = Math.floor(retryDeadline - performance.now());
+			forwardCheck(timeout > 0, refusal());
+			return timeout;
+		};
+		if (remaining) {
+			await delay(Math.min(1000, remaining()));
+			remaining();
+		}
+		const reports: ForwardReadback[] = [];
+		for (const report of read(remaining)) {
+			try {
+				requireForwardReport(report, prepared, true);
+				requireForwardProgress(report, postWrite);
+				for (const state of forwardSelectedStates(report)) {
+					if (state.counts.unknown > 0) unresolved.add(state.publicationId);
+					if (state.operationStatus !== "succeeded" && state.operationStatus !== "failed") continue;
+					const prior = settled.get(state.publicationId);
+					forwardCheck(!prior || isDeepStrictEqual(prior, state), "the original terminal operation reports conflicting outcomes");
+					settled.set(state.publicationId, state);
+				}
+			} catch (error) {
+				postWrite.differences(forwardReadbackDifferences(postWrite.previous, report));
+				throw error;
+			}
+			reports.push(report);
+		}
+		remaining?.();
+		const [first] = reports;
+		forwardCheck(first && reports.length >= 2 && reports.length === prepared.apiReplicas,
+			"the expected ready API replica reports are incomplete");
+		const different = reports.filter(report => !isDeepStrictEqual(first, report));
+		if (!different.length) {
+			const states = forwardSelectedStates(first);
+			forwardCheck(states.every(state => !settled.has(state.publicationId) || isDeepStrictEqual(state, settled.get(state.publicationId))),
+				"the original terminal operation disappeared before replica agreement");
+			if (states.every(state => !unresolved.has(state.publicationId) || forwardCompletion([state]) === "complete")) return first;
+			postWrite.differences(forwardReadbackDifferences(postWrite.previous, first));
+		}
+		for (const report of different) postWrite.differences(forwardReadbackDifferences(first, report));
+		deadline ??= performance.now() + 30_000;
+	}
+	throw new Error(`PRODUCTION_PUBLICATION_FORWARD_REFUSED: ${refusal()}`);
 }
 
 type Resource = (ReturnType<typeof releaseResources> extends Map<string, infer R> ? R : never) &
@@ -462,9 +588,11 @@ export async function executeForwardBatch(
 	observe: (event: ForwardReceipt["publications"][number]) => void,
 ) {
 	let batch = await read();
-	forwardCheck(targets.length === 4 && forwardSelectedStates(batch).every((state, index) =>
+	const initial = forwardSelectedStates(batch);
+	forwardCheck(targets.length === 4 && initial.every((state, index) =>
 		state.publicationId === targets[index]?.publicationId && (state.status !== "prepared" || state.workerReady)),
 		"API and Worker did not adopt the full batch");
+	forwardCheck(initial.every(state => state.counts.unknown === 0), "an original publication has unknown target outcomes");
 	for (const [index, target] of targets.entries()) {
 		const state = forwardSelectedStates(batch)[index]!;
 		const event = (action: ForwardReceipt["publications"][number]["action"]) => observe({ publicationId: target.publicationId, action });
