@@ -5,37 +5,65 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 
-it("keeps material endpoint authentication and published operations under compatibility checks", async () => {
-	const document = JSON.parse(
-		await readFile(
-			new URL(
-				"../../artifacts/openapi/pilot-browser.v2.openapi.json",
-				import.meta.url,
+const materialPath =
+	"/api/v2/applications/{applicationId}/credential-material-deliveries/{attemptId}/receive";
+const applicationsPath = "/api/v2/applications";
+type PilotDocument = {
+	paths: Record<string, { post: { security: unknown[] } }>;
+};
+
+function clearAuthentication(document: PilotDocument, path: string) {
+	const endpoint = document.paths[path];
+	if (!endpoint) throw new Error(`Missing published operation: ${path}`);
+	endpoint.post.security = [];
+}
+
+const cases = [
+	{
+		case: "removing authentication from the credential material endpoint",
+		failure: "changed OpenAPI contract",
+		mutate: (document: PilotDocument) => {
+			clearAuthentication(document, materialPath);
+		},
+	},
+	{
+		case: "removing the credential material endpoint",
+		failure: "removed published application material endpoint",
+		mutate: (document: PilotDocument) => {
+			delete document.paths[materialPath];
+		},
+	},
+	{
+		case: "removing authentication from application creation",
+		failure: "changed OpenAPI contract",
+		mutate: (document: PilotDocument) => {
+			clearAuthentication(document, applicationsPath);
+		},
+	},
+];
+
+it.each(cases)(
+	"rejects $case in the published Pilot contract",
+	async ({ failure, mutate }) => {
+		const document: PilotDocument = JSON.parse(
+			await readFile(
+				new URL(
+					"../../artifacts/openapi/pilot-browser.v2.openapi.json",
+					import.meta.url,
+				),
+				"utf8",
 			),
-			"utf8",
-		),
-	);
-	const dir = await mkdtemp(join(tmpdir(), "material-compat-"));
-	const target =
-		"/api/v2/applications/{applicationId}/credential-material-deliveries/{attemptId}/receive";
-	try {
-		const before = join(dir, "before.json");
-		const after = join(dir, "after.json");
-		await writeFile(before, JSON.stringify(document));
-		for (const mutate of [
-			(d: typeof document) => {
-				d.paths[target].post.security = [];
-			},
-			(d: typeof document) => {
-				delete d.paths[target];
-			},
-			(d: typeof document) => {
-				d.paths["/api/v2/applications"].post.security = [];
-			},
-		]) {
+		);
+		const dir = await mkdtemp(join(tmpdir(), "material-compat-"));
+		try {
+			const before = join(dir, "before.json");
+			const after = join(dir, "after.json");
 			const changed = structuredClone(document);
 			mutate(changed);
-			await writeFile(after, JSON.stringify(changed));
+			await Promise.all([
+				writeFile(before, JSON.stringify(document)),
+				writeFile(after, JSON.stringify(changed)),
+			]);
 			const result = spawnSync(
 				process.execPath,
 				[
@@ -45,11 +73,17 @@ it("keeps material endpoint authentication and published operations under compat
 					"--current",
 					after,
 				],
-				{ encoding: "utf8" },
+				{ encoding: "utf8", timeout: 10_000 },
 			);
-			expect(result.status).not.toBe(0);
+			expect(result.error).toBeUndefined();
+			expect(result.status).toBe(1);
+			expect(result.stderr).toContain("Contract compatibility check failed:");
+			expect(result.stderr).toContain(`fixture: ${failure}`);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
 		}
-	} finally {
-		await rm(dir, { recursive: true, force: true });
-	}
-});
+	},
+	// Each CLI compares the full published contract. Leave time to clean up
+	// the fixture after the bounded child process exits.
+	12_000,
+);

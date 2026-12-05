@@ -499,6 +499,9 @@ async function fixture(
 						driver: "codex",
 						protocol: "openai-responses-v1",
 						imageDigest,
+						...(httpState.consumerFailure === "retained-transport" && {
+							transport: "paseo-sdk-pod",
+						}),
 					})),
 				);
 			const validations = {};
@@ -3466,7 +3469,11 @@ test("a retained template image publishes its own full-key capacity beside the c
 			...capacity,
 			templateModelBindings: [
 				...f.templates,
-				...capacity.retainedTemplateMeasurements,
+				...capacity.retainedTemplateMeasurements.map((binding) => ({
+					...binding,
+					driver: "codex",
+					protocol: "openai-responses-v1",
+				})),
 			],
 			bytes,
 			profiles: JSON.parse(bytes).profiles,
@@ -4239,7 +4246,23 @@ test("a legacy owned-resource ledger without templateId is adopted through its o
 						...capacity,
 						templateModelBindings: [
 							...f.templates,
-							...capacity.retainedTemplateMeasurements,
+							...capacity.retainedTemplateMeasurements.map(
+								({ templateId, imageDigest }) => {
+									const published = f.templates.find(
+										(template) => template.templateId === templateId,
+									);
+									assert(published);
+									return {
+										templateId,
+										imageDigest,
+										driver: published.driver,
+										protocol:
+											templateId === "codex"
+												? "openai-responses-v1"
+												: "anthropic-messages-v1",
+									};
+								},
+							),
 						],
 						bytes,
 						profiles: JSON.parse(bytes).profiles,
@@ -4786,6 +4809,9 @@ test("4405 publication adopts only measured Codex SDK evidence for the operator 
 		);
 	await assert.rejects(publish(), /RUNTIME_INPUT_TRIAL_TARGET_INVALID/u);
 	assert.deepEqual(f.mutations, []);
+	f.capacity.storageSize = "20Gi";
+	f.capacity.storageClassName = "disk";
+	await f.save(f.files.capacity, f.capacity);
 	const entry = f.templates[0];
 	entry.transport = "paseo-sdk-pod";
 	const list = JSON.parse(await readFile(f.files.templates));
@@ -4809,7 +4835,10 @@ test("4405 publication adopts only measured Codex SDK evidence for the operator 
 	};
 	await f.save(capacityFile, {
 		...measured,
+		storageSize: f.capacity.storageSize,
+		storageClassName: f.capacity.storageClassName,
 		transport: entry.transport,
+		resourceConfigurationHash: workloadResourceConfigurationHashV1(f.capacity),
 		observedContainerResources: [
 			{ name: "runtime", resources: half },
 			{ name: "pi-paseo", resources: half },
@@ -4851,6 +4880,9 @@ async function recoveryFixture(t) {
 	const namespace = "ack-community-m1-4405";
 	const source = recoveryPublication.source;
 	const f = await fixture(t, 1, true, namespace, source);
+	f.capacity.storageSize = "20Gi";
+	f.capacity.storageClassName = "disk";
+	await f.save(f.files.capacity, f.capacity);
 	const entry = f.templates[0];
 	entry.transport = "paseo-sdk-pod";
 	const list = JSON.parse(await readFile(f.files.templates));
@@ -4878,6 +4910,9 @@ async function recoveryFixture(t) {
 		...measured,
 		transport: entry.transport,
 		computeInstanceId: "eci-recoverytest",
+		resourceConfigurationHash: workloadResourceConfigurationHashV1(f.capacity),
+		storageSize: f.capacity.storageSize,
+		storageClassName: f.capacity.storageClassName,
 		observedContainerResources: [
 			{ name: "runtime", resources: half },
 			{ name: "pi-paseo", resources: half },
@@ -5153,6 +5188,8 @@ validationContext,loadValidation:async()=>json("${validationKey}")}]});
 			namespace,
 			resourceProfileRef: f.capacity.resourceProfileRef,
 			resources,
+			storageSize: f.capacity.storageSize,
+			storageClassName: f.capacity.storageClassName,
 		};
 		const workerModule = `${preface}
 import {createRequire} from "node:module";
@@ -5569,6 +5606,8 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				schemaVersion: 1,
 				resourceProfileRef: f.capacity.resourceProfileRef,
 				resources,
+				storageSize: f.capacity.storageSize,
+				storageClassName: f.capacity.storageClassName,
 			},
 			pvc: { name: "c1-original", uid: "original-pvc" },
 		};
@@ -5867,6 +5906,8 @@ process.stdout.write(JSON.stringify(result));
 test("product publication binds the Codex SDK receipt to the rendered and live ACS placement", async (t) => {
 	const namespace = "ack-community-m1-4405";
 	const f = await fixture(t, 1, false, namespace);
+	f.capacity.storageSize = "20Gi";
+	f.capacity.storageClassName = "disk";
 	const entry = { ...f.templates[0], transport: "paseo-sdk-pod" };
 	const loadJson = async (file) => JSON.parse(await readFile(file));
 	const expectations = await loadJson(f.files.templates);
@@ -5973,6 +6014,8 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 		transport: entry.transport,
 		sessionRuntimePlacement,
 		computeInstanceId: "acs-sample",
+		storageSize: f.capacity.storageSize,
+		storageClassName: f.capacity.storageClassName,
 		resourceConfigurationHash: workloadResourceConfigurationHashV1({
 			...f.capacity,
 			sessionRuntimePlacement,
@@ -6003,6 +6046,29 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 	await assert.rejects(publish(), /RUNTIME_INPUT_CODEX_CONSUMER_INVALID/u);
 	assert.deepEqual(f.mutations, []);
 	f.httpState.consumerFailure = undefined;
+	const sdkReceipt = await loadJson(measuredFile);
+	const beforeSdkDrift = f.mutations.length;
+	for (const drift of [
+		{ storageSize: "25Gi" },
+		{ storageClassName: "wrong-storage" },
+		{
+			observedResources: {
+				...sdkReceipt.observedResources,
+				requests: {
+					...sdkReceipt.observedResources.requests,
+					"ephemeral-storage": "2Gi",
+				},
+			},
+		},
+	]) {
+		await f.save(measuredFile, { ...sdkReceipt, ...drift });
+		await assert.rejects(
+			publish(),
+			(error) => error.receipt?.mutationStatus === "not-applied",
+		);
+		assert.equal(f.mutations.length, beforeSdkDrift);
+	}
+	await f.save(measuredFile, sdkReceipt);
 	const otherRetained = {
 		templateId: "claude",
 		imageDigest: "sha256:" + "9".repeat(64),
@@ -6037,6 +6103,120 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 	assert.equal(worker()["template-validation-codex.json"], record);
 	assert.deepEqual(otherRecords(api()), priorApi);
 	assert.deepEqual(otherRecords(worker()), priorWorker);
+	const eciHash = workloadResourceConfigurationHashV1(f.capacity);
+	const native = await retainedMeasurement(f, {
+		receipt: {
+			transport: undefined,
+			sessionRuntimePlacement: undefined,
+			observedContainerResources: undefined,
+			observedResources: f.capacity.resources,
+			computeInstanceId: "eci-sample",
+			storageSize: f.capacity.storageSize,
+			storageClassName: f.capacity.storageClassName,
+			resourceConfigurationHash: eciHash,
+		},
+		target: { namespace },
+		owned: {
+			namespace,
+			resources: retainedLedger(
+				`ack-preflight-codex-${retainedOwner.slice(0, 8)}`,
+			),
+		},
+	});
+	f.httpState.retainedWorkerDigests = [retainedDigest];
+	const mixedCapacity = {
+		...(await loadJson(f.files.capacity)),
+		sessionRuntimePlacement,
+		evidence: [
+			...(await loadJson(f.files.capacity)).evidence,
+			{ imageDigest: entry.imageDigest, file: measuredFile },
+		],
+	};
+	await f.save(f.files.capacity, mixedCapacity);
+	const beforeWrongStorage = f.mutations.length;
+	for (const drift of [
+		{ storageSize: "30Gi" },
+		{ storageClassName: "other-disk" },
+	]) {
+		await f.save(native.receiptFile, { ...native.receipt, ...drift });
+		await assert.rejects(
+			publish(),
+			(error) => error.receipt?.mutationStatus === "not-applied",
+		);
+		assert.equal(f.mutations.length, beforeWrongStorage);
+	}
+	await f.save(native.receiptFile, native.receipt);
+	await publish();
+	const mixedProfiles = JSON.parse(
+		Buffer.from(worker()["capacity.json"], "base64"),
+	).profiles;
+	assert.equal(
+		mixedProfiles.find(({ imageDigest }) => imageDigest === retainedDigest)
+			?.resourceConfigurationHash,
+		eciHash,
+	);
+	assert.equal(
+		mixedProfiles.find(({ imageDigest }) => imageDigest === entry.imageDigest)
+			?.resourceConfigurationHash,
+		workloadResourceConfigurationHashV1(mixedCapacity),
+	);
+	const check = (
+		nativeBinding = { driver: "codex", protocol: "openai-responses-v1" },
+		policyOverride = {},
+	) =>
+		checkWorkloadCapacity(
+			f.files.capacity,
+			f.files.requests,
+			f.files.templates,
+			source,
+			(secretRef) => ({
+				...mixedCapacity,
+				...policyOverride,
+				templateModelBindings: [
+					{ ...entry, driver: "codex", protocol: "openai-responses-v1" },
+					{
+						templateId: "codex",
+						imageDigest: retainedDigest,
+						...nativeBinding,
+					},
+				],
+				bytes: Buffer.from(worker()["capacity.json"], "base64"),
+				profiles: mixedProfiles,
+				secretRef,
+			}),
+		);
+	assert.equal((await check()).retainedImageCount, 1);
+	const adoptedCapacity = await loadJson(f.files.capacity);
+	for (const [drift, code] of [
+		[{ storageSize: "30Gi" }, /CAPACITY_STORAGE_SIZE_DRIFT/u],
+		[{ storageClassName: "other-disk" }, /CAPACITY_STORAGE_CLASS_DRIFT/u],
+	]) {
+		await f.save(f.files.capacity, { ...adoptedCapacity, ...drift });
+		await assert.rejects(check(undefined, drift), code);
+	}
+	await f.save(f.files.capacity, adoptedCapacity);
+	for (const binding of [
+		{},
+		{ driver: "claude", protocol: "openai-responses-v1" },
+		{ driver: "codex", protocol: "anthropic-messages-v1" },
+	])
+		await assert.rejects(check(binding), /CAPACITY_WORKER_TEMPLATE_DRIFT/u);
+	const beforeDrift = f.mutations.length;
+	await f.save(native.receiptFile, {
+		...native.receipt,
+		computeInstanceId: "acs-wrong",
+	});
+	await assert.rejects(
+		publish(),
+		(error) =>
+			error.receipt?.phase === "preflight" &&
+			error.receipt.mutationStatus === "not-applied",
+	);
+	await f.save(native.receiptFile, native.receipt);
+	f.httpState.consumerFailure = "retained-transport";
+	await assert.rejects(publish(), /RUNTIME_INPUT_CODEX_CONSUMER_INVALID/u);
+	f.httpState.consumerFailure = undefined;
+	assert.equal(f.mutations.length, beforeDrift);
 	const mutations = f.mutations.length;
 	assert.equal((await publish()).templateCount, 1);
 	assert.equal(api()["template-validation-codex.json"], record);

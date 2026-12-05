@@ -14,7 +14,6 @@ import {
 	type ApprovedConnectionConsumerTargetV1,
 	resolveApprovedConnectionConsumerProfileV1,
 } from "@agent-infra/contracts/connection-consumer-profile";
-import { WorkspaceCheckpointRestoreEvidenceV1Schema } from "@agent-infra/contracts/files";
 import type { BrowserCapabilityBindingV1 } from "@agent-infra/contracts/runtime";
 import {
 	type ExecutorInstanceMutationV2,
@@ -122,13 +121,16 @@ import { workloadEgressRulesV1 } from "./workload-network.js";
 import {
 	createWorkloadRuntimeV1,
 	drainCacheableCommands,
+	isRetainedSessionCapacityCurrentV1,
 	isWorkloadExecutionCapacityCurrentV1,
 	originalSessionResourcePolicy,
-	resolveWorkloadExecutionCapacityV1,
 	type WorkloadRuntimeOptionsV1,
 } from "./workload-runtime.js";
 import { validateWorkloadRuntimeAuthV1 } from "./workload-runtime-auth.js";
-import { requestWorkspaceCheckpointControlV1 } from "./workspace-checkpoint-control.js";
+import {
+	confirmWorkspaceCheckpointRestoreV1,
+	requestWorkspaceCheckpointControlV1,
+} from "./workspace-checkpoint-control.js";
 
 type ConnectionConsumerTargetV1 = ApprovedConnectionConsumerTargetV1;
 type ConnectionConsumerRuntimeTargetV1 = ConnectionConsumerTargetV1 & {
@@ -711,22 +713,14 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					throw new Error();
 				// Admission reserves against the verified Agent's limit. A retained Session
 				// on the other compute must still have an approval covering that many slots.
+				const sessionHash =
+					input.sandboxResource?.policy?.resourceConfigurationHash;
 				if (
-					sessionResourcePolicy &&
-					input.sandboxResource?.policy?.resourceConfigurationHash !==
-						capacity.resourceConfigurationHash
-				) {
-					const original = resolveWorkloadExecutionCapacityV1(
-						{ ...workload, policy: sessionResourcePolicy },
-						deployment.imageDigest,
-					);
-					if (
-						!original ||
-						original.maximumConcurrentExecutions <
-							capacity.maximumConcurrentExecutions
-					)
-						throw new Error();
-				}
+					sessionHash &&
+					sessionHash !== capacity.resourceConfigurationHash &&
+					!isRetainedSessionCapacityCurrentV1(workload, sessionHash, capacity)
+				)
+					throw new Error();
 			}
 			// Session runtime routing consumes the Store's locked, ready resource
 			// receipt. This resolver never mutates Kubernetes or trusts request fields.
@@ -1329,10 +1323,14 @@ export function createSessionSandboxResourceInputResolverV1(
 			throw new WorkloadKubernetesError("policy");
 		if (retainedTextOnly && !trialBinding)
 			throw new WorkloadKubernetesError("policy");
-		const skillHub = skillHubRuntimeBindingV1(deployment);
+		const skillSource = policy.frozenSkillSource ?? deployment;
+		if (skillSource.agentId !== binding.agentId)
+			throw new WorkloadKubernetesError("policy");
+		const skillHub = skillHubRuntimeBindingV1(skillSource);
 		if (
 			skillHub &&
-			deployment.persistentVolume.name !==
+			!skillSource.skillDeliveryImage &&
+			skillSource.persistentVolume?.name !==
 				`${workloadResourceNameV1(binding.agentId)}-data`
 		)
 			throw new WorkloadKubernetesError("policy");
@@ -1433,8 +1431,8 @@ export function createSessionSandboxResourceInputResolverV1(
 					}
 				: {}),
 			...(skillHub ? { skillHub } : {}),
-			...(deployment.skillDeliveryImage
-				? { skillDeliveryImage: deployment.skillDeliveryImage }
+			...(skillHub && skillSource.skillDeliveryImage
+				? { skillDeliveryImage: skillSource.skillDeliveryImage }
 				: {}),
 			schemaVersion: binding.schemaVersion,
 			agentId: binding.agentId,
@@ -2900,13 +2898,12 @@ export function createProductionSessionSandboxReceiverV1(
 			previousForApply,
 			"business",
 			preparedCheckpoint && options.checkpointSigning && options.checkpoints
-				? async (proof) => {
-						const result = await requestWorkspaceCheckpointControlV1({
+				? (proof) =>
+						confirmWorkspaceCheckpointRestoreV1({
 							allocation: deploymentAllocation,
 							claim,
 							intentId: preparedCheckpoint.operationId,
-							podUid: proof.podUid,
-							action: { action: "read_restore", expectedPhase: "prepare" },
+							proof,
 							signing:
 								options.checkpointSigning as ConversationRuntimeOptionsV2["signing"],
 							client: workload.client,
@@ -2914,11 +2911,7 @@ export function createProductionSessionSandboxReceiverV1(
 								options.checkpoints?.readControlLease(claim),
 							fetch: workload.fetch ?? fetch,
 							signal,
-						}).catch(() => undefined);
-						const response =
-							WorkspaceCheckpointRestoreEvidenceV1Schema.safeParse(result);
-						return response.success && isDeepStrictEqual(response.data, proof);
-					}
+						})
 				: undefined,
 		);
 		if (

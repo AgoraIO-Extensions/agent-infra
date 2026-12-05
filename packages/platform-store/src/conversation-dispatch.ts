@@ -488,6 +488,22 @@ export class PostgresConversationDispatchStoreV1
 				if (!state) return null;
 				const payload = exactPayload(state.outbox.payload, claim.operation);
 				if (!payload) return null;
+				const [checkpoint] = await transaction<
+					{
+						sequence: string;
+						operation_id: string | null;
+						base_sequence: string | null;
+					}[]
+				>`
+					select e.required_checkpoint_sequence::text as sequence,
+						case when e.checkpoint_admission->>'resourceFence'=a.resource_fence::text
+							then e.checkpoint_admission->>'operationId' end as operation_id,
+						e.checkpoint_admission->>'baseSequence' as base_sequence
+					from platform.conversation_executions e
+					join platform.session_sandbox_allocations a on a.sandbox_id=e.sandbox_id
+					where e.execution_id=${claim.executionId} and e.required_checkpoint_sequence is not null
+					and a.workspace_storage='checkpoint'
+				`;
 				const stop = await readStop(transaction, claim.executionId);
 				// 最近一次签发的 stop/撤权控制记录即 Host 当前的闩锁（#2152）。
 				const [latched] = await transaction<{ reason: string }[]>`
@@ -552,6 +568,20 @@ export class PostgresConversationDispatchStoreV1
 						? { metadataRecovery: payload.metadataRecovery }
 						: {}),
 					originalOperationDigest: original.originalOperationDigest,
+					...(checkpoint && {
+						requiredCheckpointSequence: requireSafeCounter(
+							checkpoint.sequence,
+							1,
+						),
+						...(checkpoint.operation_id &&
+							checkpoint.base_sequence !== null && {
+								workspaceCheckpoint: {
+									operationId: checkpoint.operation_id,
+									sequence: requireSafeCounter(checkpoint.sequence, 1),
+									baseSequence: requireSafeCounter(checkpoint.base_sequence),
+								},
+							}),
+					}),
 					...(state.execution.runtime_submit_protocol === null
 						? {}
 						: {

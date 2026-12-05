@@ -45,6 +45,7 @@ export async function prepareTemplatePreflight(listFile: string, manifestFile: s
 		assert(typeof file === "string" && isAbsolute(file) && !/[\r\n\0]/u.test(file));
 		const job = validateTemplatePreflightJob(await privateJson(file));
 		assert(job.imageCacheId === undefined, "PREFLIGHT_CACHE_INPUT_INVALID");
+		assert(job.retainedNativeEci === undefined, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
 		if (bootstrap !== undefined) {
 			assert(job.validationContext && job.validationContext.sourceCommit === sourceSha &&
 				job.validationContext.namespace === namespace && bootstrap.namespace === namespace &&

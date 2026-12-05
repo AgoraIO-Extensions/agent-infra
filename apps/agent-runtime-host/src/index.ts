@@ -16,6 +16,7 @@ import type {
 } from "@agent-infra/agent-runtime";
 import {
 	admittedCorePod,
+	assertPiCompanionQuiescentV1,
 	assertRegisteredProvider,
 	ClaudeRuntimeDriver,
 	CODEX_SESSION_EXECUTOR_ATTESTATION_ENV,
@@ -147,6 +148,7 @@ import { createProtectedStandardMcpInput } from "./standard-mcp-input.js";
 import { receiveProtectedStandardMcpInstallation } from "./standard-mcp-installation.js";
 import { assertStandardMcpProcessProtection } from "./standard-mcp-protection.js";
 import { runtimeHostStartupFailureReasonV1 } from "./startup-diagnostics.js";
+import { openRuntimeWorkspaceCheckpoint } from "./workspace-checkpoint.js";
 
 export { createRuntimeHostApp, runtimeHostService } from "./app.js";
 export {
@@ -158,6 +160,7 @@ export { createRuntimeNativeMetadataCurrentClientV1 } from "./native-metadata-cu
 export { createRuntimeNativeMetadataProofVerifierV1 } from "./native-metadata-proof.js";
 
 interface StartOptions {
+	checkpoint?: Awaited<ReturnType<typeof openRuntimeWorkspaceCheckpoint>>;
 	capacityEvidence?: RuntimeCapacityEvidenceV1;
 	corePod?: ReturnType<typeof admittedCorePod>;
 	registeredPodUid?: string;
@@ -1516,7 +1519,61 @@ export async function assembleRuntimeHost(
 			(!(driver instanceof CodexRuntimeDriver) || !driver.liveCoreProcessId)
 		)
 			runtimeConfigurationInvalid();
+		const checkpointEvidence =
+			environment.AGENT_INFRA_RUNTIME_CHECKPOINT_RESTORE;
+		const checkpoint =
+			checkpointEvidence === undefined
+				? undefined
+				: await (async () => {
+						if (
+							binding !== "pi" ||
+							transport !== "paseo-sdk-pod" ||
+							!agentId ||
+							!fileExchangeOptions ||
+							!("quiesceWorkspaceCheckpoint" in driver) ||
+							checkpointEvidence !== "/run/workspace-checkpoint/restore.json"
+						)
+							return runtimeConfigurationInvalid();
+						const fields = JSON.parse(
+							required("AGENT_INFRA_RUNTIME_CHECKPOINT_BINDING"),
+						);
+						if (
+							!fields.sessionId ||
+							!fields.sandboxId ||
+							!Number.isSafeInteger(fields.sessionGeneration) ||
+							fields.sessionGeneration < 1 ||
+							!Number.isSafeInteger(fields.resourceFence) ||
+							fields.resourceFence < 1
+						)
+							return runtimeConfigurationInvalid();
+						return openRuntimeWorkspaceCheckpoint({
+							scope: {
+								sessionId: fields.sessionId,
+								sandboxId: fields.sandboxId,
+								sessionGeneration: fields.sessionGeneration,
+								resourceFence: fields.resourceFence,
+								agentId,
+								podUid: required("AGENT_INFRA_RUNTIME_CHECKPOINT_POD_UID"),
+							},
+							dataDirectory,
+							evidencePath: checkpointEvidence,
+							fileExchange: fileExchangeOptions,
+							serviceToken,
+							issuer: expectedIssuer,
+							keyId,
+							publicKey,
+							quiesce: () => driver.quiesceWorkspaceCheckpoint(),
+							verifyQuiescence: assertPiCompanionQuiescentV1,
+							...(environment.AGENT_INFRA_RUNTIME_CHECKPOINT_NAMESPACE ===
+								"agent-infra-preview-p1" && {
+								podLossAcceptanceDirectory: "/tmp/pi-checkpoint-4992",
+							}),
+						});
+					})();
 		const host = await RuntimeHost.open({
+			...(checkpoint && {
+				workspaceCheckpoint: checkpoint.workspaceCheckpoint,
+			}),
 			...(providerDeploymentBinding ? { providerDeploymentBinding } : {}),
 			...(runtimeDriverBinding ? { runtimeDriverBinding } : {}),
 			// #4358 I2: one observer per process, so its clock domain is this
@@ -1658,6 +1715,7 @@ export async function assembleRuntimeHost(
 		}
 		return {
 			host,
+			...(checkpoint && { checkpoint }),
 			...(validationPurpose ? { validationPurpose } : {}),
 			...(environment.AGENT_INFRA_REGISTERED_SESSION_POD_UID
 				? {

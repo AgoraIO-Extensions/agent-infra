@@ -91,8 +91,25 @@ export function probePolicyEvidence(
 	};
 }
 
-/** The rendered objects the gate reads: Worker placement env and Session ECI admission. */
 export function platformSessionAdmission(namespace) {
+	return platformAdmission(
+		namespace,
+		"sessionRuntimeScheduling.enabled=true",
+		"session-eci-placement.yaml",
+	);
+}
+
+export function previewPlatformAdmission(namespace) {
+	return platformAdmission(
+		namespace,
+		"sessionRuntimeScheduling.enabled=true,agentWorkloadScheduling.enabled=true",
+		"session-eci-placement.yaml",
+		"agent-workload-eci.yaml",
+	);
+}
+
+/** Platform-owned p1 admission objects as read from the API server. */
+function platformAdmission(namespace, placementValues, ...templates) {
 	const rendered = execFileSync(
 		"helm",
 		[
@@ -103,10 +120,12 @@ export function platformSessionAdmission(namespace) {
 			namespace,
 			"--kube-version",
 			"1.36.0",
-			"--show-only",
-			"templates/session-eci-placement.yaml",
+			...templates.flatMap((template) => [
+				"--show-only",
+				`templates/${template}`,
+			]),
 			"--set",
-			"sessionRuntimeScheduling.enabled=true",
+			placementValues,
 		],
 		{ encoding: "utf8" },
 	);

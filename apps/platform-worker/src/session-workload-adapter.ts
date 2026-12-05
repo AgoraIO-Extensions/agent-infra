@@ -134,6 +134,7 @@ import {
 import {
 	addWorkspaceCheckpointRestoreV1,
 	type CheckpointPodSettingsV1,
+	checkpointAcceptanceNamespaceEnvV1,
 	checkpointRestoreCommandV1,
 	checkpointRestoreContainerV1,
 	observeWorkspaceCheckpointRestoreV1,
@@ -1993,7 +1994,11 @@ function renderSessionSandboxResourcesV1(
 		addWorkspaceCheckpointRestoreV1({
 			settings: allocation.checkpoint,
 			pod: pod.spec,
+			namespace: allocation.namespace,
 			sessionId: allocation.sessionId,
+			sandboxId: allocation.sandboxId,
+			sessionGeneration: allocation.generation,
+			resourceFence: allocation.resourceFence,
 			secretName: allocation.secretName,
 			origin: allocation.runtime?.fileExchange?.origin,
 		});
@@ -2642,6 +2647,24 @@ export function sdkOrExecutorPodSpecMatches(
 				})
 			)
 				return false;
+			// A p1 checkpoint Pod created before the acceptance projection has
+			// the same runtime authority. Once present, compare the projection exactly.
+			const legacyAcceptanceProjection =
+				target.name === sessionSandboxRuntimeContainerName &&
+				target.env?.some(
+					({ name }) => name === checkpointAcceptanceNamespaceEnvV1,
+				) &&
+				!container.env?.some(
+					({ name }) => name === checkpointAcceptanceNamespaceEnvV1,
+				);
+			const compatibleTarget = legacyAcceptanceProjection
+				? {
+						...target,
+						env: target.env?.filter(
+							({ name }) => name !== checkpointAcceptanceNamespaceEnvV1,
+						),
+					}
+				: target;
 			return (
 				stableJson(
 					normalizeContainer({
@@ -2649,7 +2672,7 @@ export function sdkOrExecutorPodSpecMatches(
 						imagePullPolicy: target.imagePullPolicy,
 						...(resources ? { resources } : {}),
 					}),
-				) === stableJson(normalizeContainer(target))
+				) === stableJson(normalizeContainer(compatibleTarget))
 			);
 		});
 	if (

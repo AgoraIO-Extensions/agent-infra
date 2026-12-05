@@ -114,7 +114,7 @@ export function workloadRuntimeAuthEnvironmentV1(
 		{ name: "AGENT_INFRA_RUNTIME_AGENT_ID", value: desired.agentId },
 		{
 			name: "AGENT_INFRA_RUNTIME_DATA_DIR",
-			value: `${desired.persistentVolume.mountPath}/runtime`,
+			value: `${desired.persistentVolume?.mountPath ?? "/workspace"}/runtime`,
 		},
 		{ name: "PORT", value: String(desired.service.port) },
 		{ name: "AGENT_INFRA_RUNTIME_GRANT_KEY_ID", value: auth.grantKeyId },

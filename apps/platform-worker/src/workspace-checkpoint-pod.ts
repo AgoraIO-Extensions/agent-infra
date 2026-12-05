@@ -5,6 +5,8 @@ import {
 import type { V1Pod, V1PodSpec } from "@kubernetes/client-node";
 import { WorkloadKubernetesError } from "./kubernetes-client.js";
 
+export const checkpointAcceptanceNamespaceEnvV1 =
+	"AGENT_INFRA_RUNTIME_CHECKPOINT_NAMESPACE";
 export const checkpointRestoreContainerV1 = "workspace-checkpoint-restore";
 export const checkpointRestoreCommandV1 = [
 	"node",
@@ -58,7 +60,11 @@ export function observeWorkspaceCheckpointRestoreV1(
 export function addWorkspaceCheckpointRestoreV1(input: {
 	settings: CheckpointPodSettingsV1;
 	pod: V1PodSpec;
+	namespace: string;
 	sessionId: string;
+	sandboxId: string;
+	sessionGeneration: number;
+	resourceFence: number;
 	secretName: string;
 	origin?: string;
 }) {
@@ -73,10 +79,32 @@ export function addWorkspaceCheckpointRestoreV1(input: {
 		limits: { ...host.resources?.limits, ...storage },
 	};
 	host.volumeMounts?.push({ ...receipt, readOnly: true });
-	host.env?.push({
-		name: "AGENT_INFRA_RUNTIME_CHECKPOINT_RESTORE",
-		value: `${receipt.mountPath}/restore.json`,
-	});
+	host.env?.push(
+		{
+			name: "AGENT_INFRA_RUNTIME_CHECKPOINT_RESTORE",
+			value: `${receipt.mountPath}/restore.json`,
+		},
+		{
+			name: "AGENT_INFRA_RUNTIME_CHECKPOINT_BINDING",
+			value: JSON.stringify({
+				sessionId,
+				sandboxId: input.sandboxId,
+				sessionGeneration: input.sessionGeneration,
+				resourceFence: input.resourceFence,
+			}),
+		},
+		{
+			name: "AGENT_INFRA_RUNTIME_CHECKPOINT_POD_UID",
+			valueFrom: { fieldRef: { apiVersion: "v1", fieldPath: "metadata.uid" } },
+		},
+	);
+	if (input.namespace === "agent-infra-preview-p1")
+		host.env?.push({
+			name: checkpointAcceptanceNamespaceEnvV1,
+			valueFrom: {
+				fieldRef: { apiVersion: "v1", fieldPath: "metadata.namespace" },
+			},
+		});
 	pod.volumes.push({
 		name: receipt.name,
 		emptyDir: { medium: "Memory", sizeLimit: "1Mi" },

@@ -5,9 +5,13 @@ import {
 	workspaceCheckpointHostResponseLimitBytesV1,
 } from "@agent-infra/contracts/files";
 import { expect, it } from "vitest";
+import { runtimeServiceVerifier } from "../../agent-runtime-host/src/app.js";
 import { fakeKubernetesApi } from "./kubernetes.fixture.js";
 import type { SessionSandboxAllocationV1 } from "./session-workload-adapter.js";
-import { requestWorkspaceCheckpointControlV1 } from "./workspace-checkpoint-control.js";
+import {
+	confirmWorkspaceCheckpointRestoreV1,
+	requestWorkspaceCheckpointControlV1,
+} from "./workspace-checkpoint-control.js";
 
 const proofs = ["_proof", "_".repeat(256)];
 it.each(proofs)("round-trips opaque proof (%s)", async (proofId) => {
@@ -15,6 +19,12 @@ it.each(proofs)("round-trips opaque proof (%s)", async (proofId) => {
 	const { namespace } = cluster.client;
 	const name = "sandbox-opaque-proof";
 	const podUid = "opaque-proof-pod";
+	const restoreProof = {
+		schemaVersion: 1 as const,
+		podUid,
+		sequence: 1,
+		chainSha256: "1".repeat(64),
+	};
 	const port = 8080;
 	const ip = "10.0.0.3";
 	cluster.resources.set(`Pod/${name}`, {
@@ -63,6 +73,14 @@ it.each(proofs)("round-trips opaque proof (%s)", async (proofId) => {
 		},
 		signal: new AbortController().signal,
 		fetch: (async (_input, init) => {
+			const accepts = runtimeServiceVerifier({
+				serviceToken: "fixture-token",
+				registeredPodUid: podUid,
+			});
+			if (
+				!accepts(new Headers(init?.headers).get("authorization") ?? undefined)
+			)
+				return new Response(null, { status: 401 });
 			const { grant, ...action } = WorkspaceCheckpointHostRequestV1Schema.parse(
 				JSON.parse(String(init?.body)),
 			);
@@ -72,11 +90,13 @@ it.each(proofs)("round-trips opaque proof (%s)", async (proofId) => {
 			const result = {
 				...action,
 				result:
-					action.action === "freeze"
-						? { proofId }
-						: action.action === "save"
-							? { outcome: "accepted" }
-							: { outcome: "resumed", proofId },
+					action.action === "read_restore"
+						? restoreProof
+						: action.action === "freeze"
+							? { proofId }
+							: action.action === "save"
+								? { outcome: "accepted" }
+								: { outcome: "resumed", proofId },
 			};
 			if (action.action === "freeze")
 				expect(
@@ -98,6 +118,15 @@ it.each(proofs)("round-trips opaque proof (%s)", async (proofId) => {
 			});
 		}) satisfies typeof fetch,
 	};
+	await expect(
+		confirmWorkspaceCheckpointRestoreV1({ ...options, proof: restoreProof }),
+	).resolves.toBe(true);
+	await expect(
+		confirmWorkspaceCheckpointRestoreV1({
+			...options,
+			proof: { ...restoreProof, chainSha256: "2".repeat(64) },
+		}),
+	).resolves.toBe(false);
 	await expect(
 		requestWorkspaceCheckpointControlV1({
 			...options,

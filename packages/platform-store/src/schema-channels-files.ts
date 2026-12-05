@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
 	bigint,
+	boolean,
 	char,
 	check,
 	foreignKey,
@@ -52,6 +53,21 @@ export const wecomReceipts = platformSchema.table(
 		pendingMediaHintKey: text("pending_media_hint_key"),
 		streamStatus: text("stream_status").notNull().default("open"),
 		finalRoute: text("final_route"),
+		controlExecutionId: text("control_execution_id"),
+		busyNoticeExecutionId: text("busy_notice_execution_id"),
+		busyNoticeStartedAt: timestamp("busy_notice_started_at", {
+			withTimezone: true,
+		}),
+		stopUnknownNoticeHandled: boolean("stop_unknown_notice_handled")
+			.notNull()
+			.default(false),
+		controlFrameCount: integer("control_frame_count").notNull().default(0),
+		streamStartedAt: timestamp("stream_started_at", { withTimezone: true }),
+		queueReplyLimited: boolean("queue_reply_limited").notNull().default(false),
+		streamRevalidationNotice: boolean("stream_revalidation_notice"),
+		providerReplyExpiresAt: timestamp("provider_reply_expires_at", {
+			withTimezone: true,
+		}),
 	},
 	(table) => [
 		check(
@@ -80,12 +96,19 @@ export const wecomReceipts = platformSchema.table(
 			.where(sql`${table.pendingMediaHintKey} is not null`),
 		check("wecom_stream_frame_seq", sql`${table.streamFrameSeq} >= 0`),
 		check(
+			"wecom_control_frame_count",
+			sql`${table.controlFrameCount} between 0 and ${table.streamFrameSeq}`,
+		),
+		check(
 			"wecom_delivery_status",
 			sql`${table.deliveryStatus} in ('pending','claimed','sending','sent','failed','unknown','cancelled','expired','abandoned')`,
 		),
 		index("wecom_delivery_pending").on(table.deliveryStatus, table.createdAt),
 		// #3374：投递领取按 Execution 判定附件消息是否已与随后的消息合并（同一 Execution 的回执）。
 		index("wecom_receipt_execution").on(table.executionId),
+		index("wecom_busy_notice_started")
+			.on(table.busyNoticeExecutionId, table.busyNoticeStartedAt)
+			.where(sql`${table.busyNoticeStartedAt} is not null`),
 	],
 );
 

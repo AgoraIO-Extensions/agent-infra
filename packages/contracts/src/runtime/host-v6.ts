@@ -1,6 +1,6 @@
 import { z } from "zod";
-
 import { OpaqueIdV1Schema, RequestIdV1Schema } from "../index.ts";
+import { WorkspaceCheckpointRoundBindingV1Schema } from "../workspace-checkpoint-files.ts";
 import {
 	RuntimeOperationBindingV2Schema,
 	RuntimePrincipalV1Schema,
@@ -69,6 +69,7 @@ const context = {
 /** Frozen state-changing command admission; V4/V5 remain separate contracts. */
 export const RuntimeNativeCapabilityRequestV6Schema = z.strictObject({
 	...context,
+	workspaceCheckpoint: WorkspaceCheckpointRoundBindingV1Schema.optional(),
 	capabilityId: digest,
 	capabilityKind: z.literal("command"),
 	directoryRevision: digest,
@@ -358,6 +359,7 @@ export function runtimeOperationDigestInputV6(
 		traceId: _traceId,
 		operation,
 		parameters: _parameters,
+		workspaceCheckpoint: _checkpoint,
 		...frozen
 	} = request;
 	return { ...frozen, operation: { kind: operation.kind, id: operation.id } };

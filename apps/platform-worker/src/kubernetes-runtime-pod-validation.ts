@@ -672,7 +672,7 @@ export function createKubernetesPodValidationV1(dependencies: {
 					})),
 					{
 						name: "data",
-						mountPath: value.persistentVolume.mountPath,
+						mountPath: value.persistentVolume?.mountPath ?? "/workspace",
 						readOnly: false,
 						subPath: skillHubMount ? skillHubRuntimeDataSubPathV1 : "",
 						subPathExpr: "",
@@ -727,10 +727,14 @@ export function createKubernetesPodValidationV1(dependencies: {
 					...connection.volumes,
 					{
 						name: "data",
-						persistentVolumeClaim: {
-							claimName: value.persistentVolume.name,
-							readOnly: false,
-						},
+						...(value.persistentVolume
+							? {
+									persistentVolumeClaim: {
+										claimName: value.persistentVolume.name,
+										readOnly: false,
+									},
+								}
+							: { emptyDir: {} }),
 					},
 					{
 						name: "runtime-tmp",

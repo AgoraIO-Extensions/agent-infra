@@ -160,10 +160,17 @@ describe("Platform PostgreSQL migration foundation", () => {
 				await client`insert into platform.wecom_receipts(id,request_digest,scope,actor_id,task_boundary,channel_revision,authorization_revision,acceptance_status,reply_handle,expires_at,delivery_status,fence,pending_media_hint_key,created_at,updated_at)
                     values(${status},'fixture','{}','fixture','{}','channel-1','auth-1','accepted','original-handle',now(),${status},7,${status},now(),now())`;
 			}
+			await client`insert into platform.agents (id) values ('legacy-stream-agent')`;
+			await client`insert into platform.wecom_connections (bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+				values ('live','legacy-stream-agent','binding','original-holder',1,now()+interval '5 minutes','connected')`;
+			await client`update platform.wecom_receipts set connection_bot_id='orphaned',connection_fence=1,
+				stream_frame_seq=1,expires_at=created_at+interval '540 seconds' where id in ('pending','sending')`;
+			await client`insert into platform.wecom_receipts(id,request_digest,scope,actor_id,task_boundary,channel_revision,authorization_revision,acceptance_status,reply_handle,expires_at,delivery_status,fence,created_at,updated_at,connection_bot_id,connection_fence,stream_frame_seq)
+				values ('live','fixture','{}','fixture','{}','channel-1','auth-1','accepted','original-handle',now()+interval '540 seconds','pending',7,now(),now(),'live',1,1)`;
 			await builtStore.migratePlatformDatabase(database);
 			await builtStore.migratePlatformDatabase(database);
 			expect(
-				await client`select id,delivery_status,fence,pending_media_hint_key,reply_handle,stream_status,final_route from platform.wecom_receipts order by id`,
+				await client`select id,delivery_status,fence,pending_media_hint_key,reply_handle,stream_status,stream_revalidation_notice,final_route from platform.wecom_receipts where id<>'live' order by id`,
 			).toEqual(
 				statuses.map((status) => ({
 					id: status,
@@ -172,9 +179,19 @@ describe("Platform PostgreSQL migration foundation", () => {
 					pending_media_hint_key: status,
 					reply_handle: "original-handle",
 					stream_status: "open",
+					stream_revalidation_notice: null,
 					final_route: null,
 				})),
 			);
+			expect(
+				await client`select id,expires_at=created_at+interval '330 seconds' as projected,
+				coalesce(provider_reply_expires_at,expires_at)=created_at+interval '540 seconds' as original_provider
+				from platform.wecom_receipts where id in ('live','pending','sending') order by id`,
+			).toEqual([
+				{ id: "live", projected: false, original_provider: true },
+				{ id: "pending", projected: true, original_provider: true },
+				{ id: "sending", projected: false, original_provider: true },
+			]);
 		} finally {
 			await client.end();
 			await database.stop();
@@ -2370,6 +2387,8 @@ describe("published Relay authority migration", () => {
 			116,
 			117,
 			118,
+			119,
+			120,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2587,9 +2606,17 @@ describe("published Relay authority migration", () => {
 			idx: 117,
 			tag: "0117_workspace_checkpoints",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 118)).toMatchObject({
 			idx: 118,
 			tag: "0118_connection_historical_revocation_trust",
+		});
+		expect(journal.entries.find((entry) => entry.idx === 119)).toMatchObject({
+			idx: 119,
+			tag: "0119_wecom_control_notices",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 120,
+			tag: "0120_wecom_native_stream_window",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2607,6 +2634,8 @@ describe("published Relay authority migration", () => {
 			"0116_snapshot.json",
 			"0117_snapshot.json",
 			"0118_snapshot.json",
+			"0119_snapshot.json",
+			"0120_snapshot.json",
 		]) {
 			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
 				await readFile(resolve(sourceFolder, "meta", name)),
@@ -3678,6 +3707,22 @@ describe("published Relay authority migration", () => {
 				"conversation_executions:conversation_execution_checkpoint_sequence_safe",
 				"session_sandbox_allocations:session_sandbox_checkpoint_sequence_safe",
 				"session_sandbox_allocations:session_sandbox_workspace_storage_valid",
+			);
+			// 0119: durable WeCom control receipts and their native frame reservations.
+			expectedDelta.columns.push(
+				"wecom_receipts:control_execution_id",
+				"wecom_receipts:busy_notice_execution_id",
+				"wecom_receipts:busy_notice_started_at",
+				"wecom_receipts:stop_unknown_notice_handled",
+				"wecom_receipts:control_frame_count",
+			);
+			expectedDelta.checks.push("wecom_receipts:wecom_control_frame_count");
+			expectedDelta.indexes.push("wecom_receipts:wecom_busy_notice_started");
+			expectedDelta.columns.push(
+				"wecom_receipts:stream_started_at",
+				"wecom_receipts:queue_reply_limited",
+				"wecom_receipts:stream_revalidation_notice",
+				"wecom_receipts:provider_reply_expires_at",
 			);
 			expect(schemaDelta(catalog, afterCatalog)).toEqual({
 				...expectedDelta,

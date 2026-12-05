@@ -698,6 +698,7 @@ Connection 的外部账号凭证、独立 Grant 与撤权仍由 Connection 管�
 Controller 从固定 namespace 和 Pod selector 访问声明的接收端 TCP 端口，出站默认拒绝。
 仅在确有需要时按固定集群 DNS 目标和端口放行。放置、真实入口连通及拒绝证据按
 [专用接收端恢复](SPEC-ai-native-development-workflow.md#1032-外部服务管理验收接收端恢复)核对。
+标准模板当前的手动 Relay Key 通路见[§10.7](#107-标准模板模型配置)。
 
 ### 9.3 服务端授权上下文
 
@@ -878,7 +879,7 @@ Host 将原请求取消、固定 deadline、本机生命周期及当前确认失
 
 ### 10.1 Workload 形态
 
-Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、KubernetesRuntimeAdapter、Agent Workload 和部署访问路由组成 Kubernetes Workload Plane。只有 `platform-worker` 的部署身份可以访问 Kubernetes API，并且权限限制在目标 namespace 内。Web、`platform-api`、Connection 和 Agent Pod 都不能持有 Kubernetes API credential。取舍见 [ADR: Platform 服务与 Kubernetes Workload Plane 分离](../adr/0001-separate-platform-services-from-kubernetes-workload-plane.md)。
+Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、KubernetesRuntimeAdapter、Agent Workload 和部署访问路由组成 Kubernetes Workload Plane。在平台业务组件中，只有 `platform-worker` 的部署身份可以访问 Kubernetes API，并且权限限制在目标 namespace 内。Web、`platform-api`、Connection 和 Agent Pod 都不能持有 Kubernetes API credential。取舍见 [ADR: Platform 服务与 Kubernetes Workload Plane 分离](../adr/0001-separate-platform-services-from-kubernetes-workload-plane.md)。
 
 开源实现只使用受维护 Kubernetes 版本中的 GA capability baseline：`apps/v1` StatefulSet、core/v1 Pod/Service/ServiceAccount/PVC/Secret、`networking.k8s.io/v1` NetworkPolicy，以及 `networking.k8s.io/v1` Ingress 或部署 Adapter 提供的等价受控路由。每个 release 记录经过 `kind` 和真实部署验证的版本矩阵；不为 Kubernetes 1.16、`networking.k8s.io/v1beta1` Ingress 或超出支持 skew 的客户端维护兼容分支。
 
@@ -887,6 +888,9 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
 - Agent 的管理状态控制其所属 Sandbox 的运行资格；实例是否就绪按各自绑定、健康、网络和 Runtime 探测决定，不能用一个实例的就绪代表全部会话。
 - 标准 Codex SDK 的 Agent 级 candidate Host 只提供健康和 signed readiness，不接收业务、原生命令或恢复请求。它沿用 Agent readiness binding，不伪造 Session scope，也不启动会话 Harness/companion；业务 Session 仍要求自己的签名 scope 和独立 companion。Agent 验证就绪只证明候选配置可装配，不能代替真实 Session 验收。
 - 在 Helm 为标准 Codex SDK 选择 Full Access 前，工作区须归已核实身份的 Session 独占，并满足部署批准的出网策略。Paseo 持久控制状态、控制 socket 和平台、模型、Connection 原始凭据仅对对应控制进程可见。执行端失联时停止接收新的原生调用，已可能受理的操作沿原身份核实。启用前须沿产品 RuntimeHost 和实际 Session 验证原生 Shell、原线程恢复与隔离，详见本节引用的 Runtime HLD。见 [Runtime HLD §2.1](HLD-agent-runtime-M1.md#21-m1-轻量运行模式)。
+- 新建标准模板 Agent 的 Agent 级 Workload 在 `/workspace` 使用 `emptyDir`，不创建 `<agent>-data` PVC。Desired 与 Applied 以 `persistentVolume: null` 记录该形态。候选健康与 signed readiness 维持原契约。custom 单镜像、`self-managed` 与多服务形态继续沿用各自的持久卷。
+- 现存标准模板 Agent 保持已冻结的工作区形态。只有逐 Agent 正式 `restart_agent` 的管理 CAS 推进 lifecycle 修订时，才在原闭路、排空、Workload UID 及 fence 核对后采用 `emptyDir`。日常配置调谐、同一命令重试、漂移修复与历史恢复继续使用冻结形态。采用临时工作区只解除 Agent 级控制器对旧卷的挂载，不删除旧卷，也不重写已冻结的 Session Skill 来源。
+- Agent 卷回收仅由部署负责人通过[回收入口](AGENT-volume-reclamation-deployment.md)操作。先按显式 Agent ID 预演，依据平台停止或停用状态、已收敛的 lifecycle、已验证的标准模板 PVC 归属、保留名单和会话恢复引用列出候选。零副本的同归属 Agent 控制器声明可随该停止态保留，其他控制器声明、所有实际 Pod 引用及同命名空间 PVC 的克隆来源引用均阻断回收。可恢复的旧 Skill 代次、未收口的运行或结果不明的引用也阻断。执行逐项接受用户确认的 Agent ID 和 PVC UID/resourceVersion，锁定同一 Agent 的管理状态，重查资格后按两项 Kubernetes 前置条件删除；回执在 Platform DB 持久化，只有读回原对象和同名对象均不存在才记完成。删除结果不明时沿原身份查询，保留仍在场的对象；同名新 UID 绝不能按旧授权操作。
 - `self-managed` 自有服务不承载 Platform Session；保留其既有部署与唯一用户路由，不自动转换为平台会话或按外部会话创建 Sandbox。
 - ServiceAccount 默认没有 Kubernetes API 权限。
 - Agent Service 只提供集群内部地址，Pod 或 Service 地址不作为用户入口。Pod、可选 StatefulSet、Service、ServiceAccount、PVC、部署访问路由和 NetworkPolicy 只由 `platform-worker` 通过 KubernetesRuntimeAdapter 调谐，Agent 与 Owner 都不能直接创建或修改这些资源。
@@ -1179,6 +1183,16 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
   也要确认该轮的执行侧记录。平台确认序号后 Host 才报告该轮终态，平台持久化终态前复核该确认。
   超限是 [PRD §3](../prd/PRD-agent-platform-M1.md#3-agent-运行方式) 规定的例外：原轮结果照常
   发布并标记未保存，已确认序号不前进。其他写入失败沿原意图核实和重试，不能伪造已保存终态。
+- **隔离 ACK 功能验收。** [Pi Pod 丢失验收入口](../../deploy/ack/PI-CHECKPOINT-POD-LOSS.md)
+  只用于 p1 独占测试 Session。新分配的检查点 Host 以 Downward API 的实际 namespace 和 Pod UID
+  启用受保护的本地意图，Pi companion 无法挂载该 Host 临时卷。Worker 兼容未投影 namespace 的旧 Pod，
+  并拒绝已有投影的偏差。验收入口只接受当前可信投影。Host 在对应轮次的 Platform `saved` 确认后，
+  严格核对原 Agent、Session、Sandbox、代次、fence、执行、序号和 UID，最多等待一个短期时窗。
+  等待结束仍走原运行时响应与授权。原方从 [正式预览验收队列](SPEC-ai-native-development-workflow.md#10-安全与验证)
+  读取受保护配置登记的验收应用与单次样本。显式调度摘要绑定专用模式的首次 attempt 与同一受保护样本；
+  普通验收和复核继续原路径。专用阶段从本次密封归档取得只读连接，核对 p1 数据库的 TLS 服务身份。
+  Platform 持久保存的 Agent API 创建主体及 Session 主体须匹配该应用类型和稳定 ID。执行器在记录删除意图后再次核对原执行、检查点边界、有效时间和旧 Pod 绑定，
+  然后发出一次带旧 UID 和 resourceVersion 条件的无宽限 Pod 删除请求。恢复仍由生产 Worker 完成。
 - **归档与保留。** 已确认基线之后的轮次只上传变化文件和删除清单；达到部署规定的增量个数或
   累计体积阈值时合并为完整包。逻辑上只保留当前和上一个可恢复检查点。切换引用前须确认新链完整，
   只按固定版本条件清理两条恢复链都不再引用的对象。合并、清理或回写中断时，保留原引用并按
@@ -1795,12 +1809,14 @@ UID 或不匹配的 fence 不能授权删除。停止、停用或更高管理 fe
 ### 10.7 标准模板模型配置
 
 - 部署通过既有 ModelCatalogAdapter 提供固定、获准的 Relay endpoint、protocol profile 和流式/tool/reasoning 能力政策；Owner 不能输入 Base URL、认证 header 或目录外 endpoint。目录快照继续使用 `schemaVersion: 1`、精确 `revision`、`validUntil`、TLS/禁止重定向和可用状态，过期、移除或不兼容时拒绝新配置。Responses 与 Messages 仍分别按目录 profile 和标准模板 Driver 绑定，不能按 URL 或模型名猜协议。
-- 依据[平台 PRD §8](../prd/PRD-agent-platform-M1.md#8-标准模板的模型配置)解析模型授权。Relay Adapter 按可信付费主体列出有序可用候选；显式候选或手动录入优先，否则取第一项。候选为空、覆盖失效或授权撤销时返回可操作的原因，不跨主体回退。候选、显式选择和自备 Key 均由供应方或受信 Adapter 核验当前付费主体的使用权；仅验证 Key 能调用模型不足以确认主体归属。人工录入的 Secret 按用户或 Agent 用途与 AAD 加密、版本化且只写；自动授权保存受限引用。首次投递及恢复均按原供应方版本、付费主体和授权版本获取受限执行材料；版本失效或无法按原绑定取得时明确失败。候选目录、浏览器、模型上下文、普通查询与审计均不得取得凭据原值。
-- Web 标准模板创建的手动 Key 候选预览与提交共用 `Idempotency-Key`。服务端分别用当前可信用户及该幂等键推导同一个 Agent ID。预览及提交都须先由受信供应方确认该 Agent 对所交 Key 的默认付费用途，然后才执行 billing、模型候选或探测。提交独立重验使用权，预览不创建 Agent 或登记 Key。既有 Agent 从已核准的 Agent 配置取主体，API 新建从创建权限事务分配主体；确认不可用时拒绝操作。
+- 当前按[平台 PRD §8](../prd/PRD-agent-platform-M1.md#8-标准模板的模型配置)手动录入、替换或清除个人与 Agent 默认 Relay Key。清除移除生效引用，旧密文按下文留存。供应方或受信 Adapter 核验当前付费主体有权使用提交的 Key。Secret 按用户或 Agent 的用途及 AAD 加密、版本化且只写。Key 缺失、失效或撤销时返回对应主体可处理的错误。候选目录、浏览器响应、模型上下文、普通查询与审计均不得返回凭据原值。
+- `model-authorization` 保留为可选的供应方接缝。自动候选和自动获取 Key 不属于当前标准模板交付或验收。接入此能力须验证可信付费主体和用途，保存受限授权引用，并能按原供应方实例及配置版本、付费主体和授权版本取得执行材料，包括恢复时所需的原版本。Sub2API 的用户和 Key metadata 不能作为执行材料或材料版本的证明。
+- Web 标准模板创建时，用手动提交的 Key 预览模型候选，预览和创建提交共用 `Idempotency-Key`。服务端分别用当前可信用户及该幂等键推导同一个 Agent ID。预览及提交都须先由受信供应方确认该 Agent 对所交 Key 的默认付费用途，然后才执行 billing、模型候选或探测。提交独立重验使用权，预览不创建 Agent 或登记 Key。既有 Agent 从已核准的 Agent 配置取主体，API 新建从创建权限事务分配主体；确认不可用时拒绝操作。
 - Owner 允许模型与默认模型从 Agent 默认 Key 的 Relay `/v1/models` 可见结果中选取；Relay 负责发布 Key 可见的模型和执行模型访问限制。reasoning 档位为平台固定的 `low`、`medium`、`high`、`xhigh`、`max`，不按模型、端点或模板登记。`/v1/models` 仅用于候选展示，不证明真实模型请求必然成功：保存时用默认 Key 对新增的（模型，档位）组合各发起一次按模板协议的极小真实请求，失败即拒绝保存，并返回稳定、可操作的原因；已保存且未变化的组合不重复验证。Web/企微只展示 Owner 允许清单，不按个人 Key 预过滤；API 使用同一 Owner 清单。候选、默认值或 capability 无效时拒绝保存或提交，不静默切换模型。实际认证、模型和额度错误由 Relay 返回后映射为稳定、脱敏、可操作的错误。来源与验证的取舍见 [ADR-0030](../adr/0030-source-standard-template-models-from-relay.md)。
 - 模型显示名由 API 的受信部署输入提供，按精确的 `endpointId`、`modelId` 关联，并由 ModelCatalog 模块校验名称表及其当前目录关联。名称只用于展示，不参与允许集合、协议、Key、版本或执行绑定；不能从浏览器输入、模型自报名称或解析 `optionId` 推导。名称非空、有界且不含控制字符，重复关联、未知端点或目录政策不允许的模型拒绝；缺少名称时保留真实 `modelId`，不杜撰名称或缩小候选集合。已授权配置查询为内部展示保留端点关联，对外明确选取既有 `ModelOptionProjectionV1` 字段，不透传端点或部署输入。
-- 带显示名的默认 Key 候选使用独立的 `GET` / `POST /api/v2/agents/{agentId}/default-relay-key/display-candidates`，响应 envelope 与候选项组成独立的 strict `schemaVersion: 2` 投影；新 Key 和已存 Key 两条路径沿用原授权、候选交集、配置修订及 Key 版本检查后，由 API 装配名称。旧 `/candidates` 路径精确保留原 V1 响应，政策 Catalog V1、部署目录 V2 与 Worker 私有 saved-Key V1 不增加字段。Web 显式消费新入口，选择、比较和保存仍使用原稳定 ID；同名不合并，不把旧响应推断为已支持显示名。契约继续按 §6.4 从 Zod 生成并验证精确兼容边界。
-- 每次受理标准模板 Execution 时，在同一持久事务内冻结 `modelOptionId`、`reasoningLevel`、供应方实例及生效配置版本、Key 用途、授权引用和版本：Web、企微及个人 API 绑定实际用户的个人授权，应用 API 及 Eval 样本运行绑定 Agent 默认授权；Eval 模型评分也绑定其工作项开始时的 Agent 默认 Key。界面明确费用归属。缺 Key、失效或额度不足不自动回退到其他主体的 Key；Relay 拒绝调用时如实失败。个人或 Agent Key 替换后，新执行选新版本，已受理执行继续用旧版本至终态；仅 Relay 撤销或实际调用失败才使其失败。手动覆盖的旧密文在所有引用它的执行终态前不能回收，停止和恢复也不得改绑版本。
+- Agent 默认 Key 的带显示名模型候选使用独立的 `GET` / `POST /api/v2/agents/{agentId}/default-relay-key/display-candidates`，响应 envelope 与候选项组成独立的 strict `schemaVersion: 2` 投影；新 Key 和已存 Key 两条路径沿用原授权、候选交集、配置修订及 Key 版本检查后，由 API 装配名称。旧 `/candidates` 路径精确保留原 V1 响应，政策 Catalog V1、部署目录 V2 与 Worker 私有 saved-Key V1 不增加字段。Web 显式消费新入口，选择、比较和保存仍使用原稳定 ID；同名不合并，不把旧响应推断为已支持显示名。契约继续按 §6.4 从 Zod 生成并验证精确兼容边界。
+- 每次受理标准模板 Execution 时，按 PRD §8 的费用归属在同一持久事务内冻结 `modelOptionId`、`reasoningLevel`、供应方实例及生效配置版本、付费主体、Key 用途、授权引用和版本。Eval 模型评分绑定其工作项首次开始时的 Agent 默认 Key。首次投递、恢复和重试均凭各自当前授权按原绑定解密对应版本的 Secret。Key 不可用、无法核实原绑定或 Relay 拒绝调用时如实报告失败。停止、恢复和重试均不得改绑版本。
+- 替换或清除 Key 后，旧密文仅保留至引用它的业务 Execution 均已到达终态，且没有仍可按原绑定继续执行或有限重试的模型评分工作项。解密评分所用的 Key 须按[§18.4](#184-eval-数据与执行)核对工作项自身的当前授权、期限和原绑定。
 - 标准模板 Workload 候选仅预检目录/Driver/profile/模型选项结构及固定 Relay 路由；四个模板的真实镜像与模型链路须逐项独立验证。模型选项集合以 `RuntimeModelConfigurationV4` 保存并校验；该配置仅包含 endpoint、protocol、authentication、模型、reasoning 和能力绑定，**不包含 Key 原值或引用**。它可以沿用现有 immutable 配置 Secret、candidate/verified 投影、指纹、fence 和回滚机制，但不再生成 `AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_*`。调谐、回滚和 Pod 重启不能从 Kubernetes Secret、env 或旧 active 配置取得任何用户或 Agent 默认 Relay Key。
 - Worker 在当前业务 Grant、Execution、选择与 Key 引用/版本一致后，才通过既有受认证且具传输保密的 Worker–Host 私有接口交付本次 Key；原值只在 Worker 受保护的执行期缓冲区和 Host/Driver 的本次执行内存存在，不进入 Grant、公共 RuntimeSelection、配置、Pod env、PVC、journal、日志、事件或普通错误。Host 在模型请求前核对 Agent、Conversation、Execution、渠道/用途、版本及 operation/fence；同 Agent 的不同用户和相邻 Execution 不能复用传输能力。补充指令继续绑定原 Execution。Worker/Host 重启时只为仍获准的原执行重交同一版本；无法确认旧版本或授权时拒绝恢复，不用当前 Key 替代。执行结束排空在途请求后清除内存中的 Key。
 - `RuntimeHostV4` 的 `existing-accepted-only` Key 恢复输入仅允许原 Submit 或原 native Skill 请求。Skill 保留原能力、目录修订、来源版本和参数摘要，不虚构普通 Turn 的 input/selection，不重新发现同名 Skill。Host 必须以原 journal 的 accepted/running 回执、操作摘要、Key scope、模型配置绑定和当前授权/fence 核实；缺少原记录或冻结绑定、unknown/终态、stop/control 均不安装 Key，command/supplement 不能冒充恢复原操作。恢复只重交原版本到受保护内存，不重新 invoke，也不改变既有控制绑定和元数据只读边界。
@@ -2761,9 +2777,8 @@ Skill Hub 是 Platform DB、版本化 S3 兼容对象存储、Platform API/Web�
 - 网页发布只提交内容修订、版本号与发布范围，不接收对象版本、摘要、签名、来源或准入字段。服务端在当前授权下读取本人启用项目该修订的内容，由平台项目打包器生成 ZIP，`provider` 固定为 `my_library`；来源证明由平台项目供应生成：`publisherId` 为项目 Owner，`sourceVersion` 为项目与内容修订引用，`sourceDigest` 等于实际 ZIP 的 `packageDigest`，`approvalRef` 为 null。扫描、Ed25519 admission 签名（部署维护的同一 signer 及 trust/policy 修订）、固定对象版本和原操作提交沿 §11.6.1–11.6.4 的同一包供应，不另设签名密钥、发布路径或部署来源校验器。ORGANIZATION 范围的组织取项目所属组织，且须仍属于当前主体。同一项目已登记的版本号直接冲突，不进入供应；同一幂等键的重试按原修订重新打包并核对原输入摘要，修订已变化时拒绝，不用新内容续接原操作。草稿之后的修改不影响已提交版本，修改内容须以新版本号重新发布。部署未装配 Skill 包供应时网页发布返回不可用，内容编辑不受影响。
 - 项目发布的独立恢复入口为 `POST /api/v2/skills/projects/{projectId}/publications/{operationId}/recover`，使用当前 Owner Cookie 与 CSRF，且无请求体。服务端按原 operation 读取原主体、幂等键、selection 与 checkpoint；不能由调用方重交包、来源、身份或对象版本。已完成操作仅回读原结果；未完成操作仅沿原 outbox 的到期 lease claim、新 fence 和原供应链接续，不新建逻辑发布。活跃 lease、跨主体/项目、原摘要或当前来源/政策不符均拒绝；恢复专用供应在原 reservation 锁内复核原 operation ID，记录消失或被替换即拒绝，不能进入普通发布的新建分支；最终登记、原 outbox 与幂等完成仍原子提交。恢复请求结果未知时只对账，不换键或重发原发布请求。
 - Agent Version 绑定后由受控异步同步将固定包 materialize 到 Agent project 的 `.agents/skills/<name>`，并维护 `.agents/SKILLS.md`；只有同步成功、Worker Applied 与 Runtime 装配摘要一致后，Skill 才进入可发现目录。同步失败、撤权、版本撤销、digest/signature 不一致和 Applied 未确认均 fail closed。
-- Session Sandbox 从同一已验证部署接收 Skill generation 与 Applied binding。包 generation 可以从所属 Agent 的受控物化卷按固定子目录只读挂载；Worker 核对来源卷归属，卷引用与挂载均只读，不挂载其可写工作区或其他 generation。Session 自己的工作区、HOME 和运行数据按 §10.1.1 所选的存储形态保持会话独占；来源或挂载漂移沿原生命周期拒绝准备与业务就绪。
-- 无法跨节点共享 Agent 物化卷时，部署可显式选择有界不可变交付：Worker 校验同一原发布证据并在私有 Agent 专属目录生成 generation，核对完整文件集合及摘要后创建、回读绑定 Agent、generation 和 Runtime 配置修订的不可变交付对象，再记录物化 Applied。目标 Pod 内的固定部署 init container 按 Pod 冻结的交付摘要复制到独立临时卷，逐文件核对后封存为普通只读文件，Runtime 仍以同一 Skill Hub binding 和既有目录/加载检查消费。对象存储仍是包字节权威，交付对象不是第二套版本或授权事实；init container 不接收 DB、签名私钥、Worker 服务身份或长期存储凭据。超出部署限额、来源或字节漂移时拒绝，不回退为未验证挂载；已有可写 PVC 与历史不搬迁。部署限额和输入见 [ACK Skill Hub 装配](../../deploy/ack/SKILL-HUB.md)。
-- 有界交付的固定 init 镜像由 Worker 写入同一 Workload Desired/Applied 的 `skillDeliveryImage`，与原 Skill generation 一起冻结；该字段只接受不可变 OCI 引用，且必须同时有非空 Skill 集合及其 Applied bindings。已验证的 Skill generation 未携带该字段时继续使用原 PVC 模式，恢复时即使原 Workload 身份已消失也不能改为有界交付。已有有界交付在新配置物化时沿用已验证的 init 镜像；已持久化的 candidate 不重新选择交付方式。此前没有 Skill generation 的 Agent，在新的配置修订中首次绑定 Skill 时可选择当前部署声明的有界交付；不能因 Agent 已运行而推断它已有 PVC Skill 挂载。Session 从原已验证 Desired 复制该字段，不能从调用方或当前 Worker 镜像重新推断。无 Skill 绑定时不添加交付字段或改变已有可写工作区挂载。
+- Session Sandbox 从同一已验证部署接收 Skill generation、Applied binding 与固定 `skillDeliveryImage`。新装配的 Skill 统一使用有界不可变交付：Worker 校验同一原发布证据，在私有 Agent 专属目录生成 generation，核对完整文件集合及摘要后创建、回读绑定 Agent、generation 和 Runtime 配置修订的不可变交付对象，再记录物化 Applied。Pod 内的固定部署 init container 按冻结的交付摘要复制到独立临时卷，逐文件核对后封存为普通只读文件。对象存储保存权威包字节，init container 不接收 DB、签名私钥、Worker 服务身份或长期存储凭据。限额、来源或字节核验失败时拒绝装配。会话工作区、HOME 和运行数据继续由 Session 独占。部署输入见 [ACK Skill Hub 装配](../../deploy/ack/SKILL-HUB.md)。
+- `skillDeliveryImage` 只接受不可变 OCI 引用，须与非空 Skill 集合及 Applied bindings 一起冻结。已有交付镜像的已验证部署在新配置物化时沿用该引用；已经持久化的 candidate 不重新选择来源。历史已冻结的 PVC 模式在原代次、原身份的恢复中继续按原 PVC 和 generation 回读，禁止临时回退、换包或覆盖既有 Session 绑定。尚无冻结交付的 Session 须等待 Agent 完成有界交付装配。标准模板已运行但未采用临时工作区时，可在正式逐 Agent lifecycle 以原发布证据重新物化新交付，旧绑定继续受保护。无 Skill 绑定时不添加交付字段。
 - Platform Worker 消费带有 Skill Version、对象版本、manifest、digest/signature、目标相对路径和只读策略的不可变投影，写入并回读版本化 Workload Desired/Applied/恢复事实。调用方不能提交路径、URL、身份、Agent、Connection 或权限字段；Worker 不直接解析 Provider，也不执行未经 grant 的脚本。
 - Runtime 的 find_skills、install_skills 和 read_skills 仅作用于当前主体、Agent Version、Sandbox 和已批准 grant 的交集。初始 Prompt 只放有界 metadata（最多 150 项、约 30000 字符），正文和关联资源按需读取；读取结果必须包含实际包版本和加载证据。Runtime 不能自行改变 Hub 权威状态，不能静默跟随同名新版本。
 - Skill 的 Tool、Connection、文件、网络和脚本执行 grant 只能收敛既有授权；脚本默认关闭。调用继续校验当前权限、组织与 Agent/Session 归属、冻结包可用性及原有执行门禁。业务结果与加载证据按 [§11.6.4](#1164-重放故障与证据边界) 分别回读。
@@ -4702,7 +4717,7 @@ Agent 投影的 `channels[].status` 只列出当前配置修订已配置的企�
 
 - 每个业务回复固定原始回复上下文、连接代次和接收范围，每段原生流使用获准的 req_id 与固定 stream_id，不用同 chat 最近消息覆盖。发送者只有一个，SDK 有 pending ACK 时合并或跳过中间帧，只保留最新累计全文，每段流有界等待前帧并只收口一次；采用固定上游的 20,480 字节 UTF-8 上限和最多 85 个中间帧基线，final 与控制提示保留发送额度。相同正文 final 的协议差异处理须通过固定 SDK/协议测试，不能靠额外 final 重试消除差异。
 - 长连接采用 [ADR-0057 的固定展示配置](../adr/0057-hermes-aligned-message-channels.md#企微长连接回复生命周期)。可信受理、批次收敛和执行顺序允许该轮回复后，在正文前仅以 `<think></think>` 发送一次 `finish=false` 帧。等待帧与累计正文共用同一 stream，种子状态和起始时点随原回复意图持久化。排队、待停止或未完成授权和容量检查时不得借首帧提前启动 Execution。
-- 正文来自已持久的正文事件，长连接不投影独立 `reasoning.delta`。中间帧按固定 Hermes 的增量规则维护跨片段标签状态，继续累计闭合后可见的正文。原流终帧与主动发送使用按固定 Hermes 完成态规则清洗的权威最终正文，必要时覆盖前一帧；两条规则及字面标签的预期见 ADR-0057。企微投影再按 §14.2.3 改写文件引用。Web 阶段、耗时和思考，Conversation 事件持久化/读取权限及 Task API 边界见 §8.2、§12.3 和平台 PRD。
+- 正文来自已持久的正文事件，长连接不投影独立 `reasoning.delta`。中间帧按平台 PRD §10.3 隐藏模型思考，继续累计已确认可见的前文。仅暂存可能构成思考标签或块的后缀，跨片段确认思考块后跳过块内内容，确认普通文字后完整释放。完整的行内开标签后没有匹配闭标签时，歧义后缀可保留至完成态；普通正文可在后续片段消除歧义或在收尾时交付。增量与完成态的企微投影均对同名标签逐层配对，并隐藏异名嵌套和交错闭合所覆盖的并集。内层闭合后仍保留外层的隐藏边界。原流终帧与主动发送使用权威最终正文，先隐藏已确认的思考块，再按固定 Hermes 的既有顺序清洗其他标记。权威终态保留旧规则已清除的部分闭合同名范围，原文行首未闭合标签的清洗边界随重叠范围保留，完整工具块清洗移除其中的边界后，再应用剩余边界。增量、窗口说明和终帧共用标签识别与配对规则。开标签支持属性和自闭合，闭标签只支持裸形式或名称后的空白。属性名按 [XML 1.0 名称规则](https://www.w3.org/TR/xml/#NT-Name) 识别。词法扫描按原文顺序推进，名称字符与空白重叠时合并相同语法状态，保持正文发送的处理时间有界。增量在合法增补平面属性名字符的两个 UTF-16 码元之间分片时，仍暂存有歧义的开标签后缀。引号必须出现在属性赋值的值位置才能保护其中的 `>` 和形似标签。普通正文中的撇号按原文处理。带属性的形似闭标不能关闭思考块，已确认的字面内容继续累计。增量可以暂存残缺属性引号后的歧义文字，终帧释放字面文字时仍隐藏后续可独立确认的完整思考块。只有原文行首开标中未闭合的属性引号自身包含 `>`，才沿用残缺属性的截尾规则。范围清洗只移动原文边界的输出位置。自闭合标签只隐藏自身，已配对标签不补设未闭合截尾边界。标签配对和分片前缀采用与识别一致的 Unicode 大小写规则，必要时以完成正文覆盖前一帧；上游原始帧与平台对照见 ADR-0057。企微投影再按 §14.2.3 改写文件引用。Web 阶段、耗时和思考，Conversation 事件持久化/读取权限及 Task API 边界见 §8.2、§12.3 和平台 PRD。
 - 原生等待首帧独立发送。其后只有新增可见正文才产生正文中间帧。阶段、耗时、工具过程、中途助手说明及定时长任务消息不参与投影，连接心跳不产生回复帧。长连接按部署说明在实际忙时分支发送控制回执，位次变化与出队不另发送文字。普通/控制额度按实际传输核实。
 - 常规空答在已打开的 stream 用 `✅` 关闭，作为协议占位。已有交互等待能力时，等待用户期间关闭开放 stream；澄清类边界在收到用户答复后按获准回复上下文重开，未预先打开且没有正文时保持关闭，预先打开而无正文时用空终帧关闭；审批类边界关闭后仅在完成时走一次获准的结果路径。交互结束帧只关闭当前段的等待指示，业务最终结果仍按原任务的唯一发送决策处理。明确失败、取消或确认停止时，在获准的原路由结束等待并给出真实结果；停止未确认或待核实期间只给必要的控制状态。受撤权、旧轮关闭或失效影响的路由不得继续发业务正文。
 - 每帧发送前重验当前身份、绑定/轮次与内容投递资格、发送租约、连接 fence。`streamFrameSeq` 随回执持久递增，旧持有者迟到帧不重发或采用；重启后的序号恢复不代表旧连接 req_id 仍有效，路由失效时重新判定允许的结果路径，不自动重放旧帧。
@@ -4947,7 +4962,7 @@ Web 与托管渠道的执行失败按下表归入渠道无关的用户可见分�
 - 自定义镜像必须通过 ImageRegistryAdapter 准入，并使用不可变 Digest。
 - 自定义 ACP 容量测量窗口内，RuntimeHost 通过已有服务身份认证的内部接口报告本次启动的实例标识和已加载 V3 模型配置的 SHA-256。摘要基于部署契约解析后的配置计算，凭据只以变量名参与。验收工具在模型执行前后分别核对实例和摘要，并校验 Pod UID、配置文件、Runtime 模块与终态模型事实。
 - 容器以非 root 用户运行，根文件系统默认只读；需要写入的数据挂载到明确卷。
-- 个人与 Agent 默认 Relay Key、Owner Secret 和企微凭证按各自用途加密保存、不回显，只能替换。旧 Key 密文只在仍有已受理 Execution 引用时保留。
+- 个人与 Agent 默认 Relay Key 的管理、加密和版本留存按[§10.7](#107-标准模板模型配置)执行。Owner Secret 和企微凭证按各自用途加密保存、不回显，只能替换。
 - 审计和日志不记录聊天正文（含思考过程）、Web 会话标题和原始凭证。按 [PRD §12.2](../prd/PRD-agent-platform-M1.md#122-会话历史)，Platform DB 在首条用户消息写入时同步保存标题；存量回填按消息创建时间和 ID 取首条，保留已有标题。标题经当前主体、Web 渠道与会话归属校验后才投影给所有者。重命名与无标题内容的管理员可查审计事实原子写入。相同幂等键和标题重放原结果，异载荷冲突，遥测和错误信息省略标题。已授权的会话列表分页前根据 Agent 管理状态、会话绑定和 Runtime 准入事实筛选只读历史。
 - 所有跨主体（用户或应用）资源访问测试按“资源不存在”返回，避免枚举。
 - 任务、会话、附件、执行详情和自身审计查询始终匹配提交主体；Owner/应用责任人不因此获得他人内容或使用记录。Eval 按独立用途和对象授权，不能成为会话访问旁路。

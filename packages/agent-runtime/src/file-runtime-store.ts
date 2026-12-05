@@ -66,6 +66,7 @@ export interface StoredOperation {
 	scope: string;
 	deliveryFence: number;
 	requestDigest: string;
+	requiredCheckpointSequence?: number;
 	keyScopeV4?: RuntimePinnedExecutionKeyScopeV4;
 	command: RuntimeDriverCommandV1 | RuntimeDriverCommandV2;
 	state: "prepared" | "resolved";
@@ -96,6 +97,7 @@ interface RuntimeStoreState {
 	sessionBindings: Record<string, string>;
 	sessions: Record<string, StoredSession>;
 	quarantinedSessions: Record<string, unknown>;
+	checkpointControlFences?: Record<string, number>;
 }
 
 type RuntimeStoreClock = number | (() => number);
@@ -110,6 +112,7 @@ interface PrepareOperation {
 	scope: string;
 	deliveryFence: number;
 	requestDigest: string;
+	requiredCheckpointSequence?: number;
 	keyScopeV4?: RuntimePinnedExecutionKeyScopeV4;
 	executionDeliveryFence?: number;
 	command: (
@@ -161,6 +164,17 @@ function sessionBindingKey(
 	return JSON.stringify([binding.agentId, binding.conversationId]);
 }
 
+function checkpointControlKey(
+	binding: SessionBinding & { executionId: string },
+) {
+	return JSON.stringify([
+		binding.agentId,
+		binding.conversationId,
+		binding.sessionGeneration,
+		binding.executionId,
+	]);
+}
+
 function isSessionBindingKey(value: string) {
 	try {
 		const parsed = JSON.parse(value) as unknown;
@@ -183,13 +197,19 @@ function assertRootState(value: RuntimeStoreState) {
 			"sessionBindings",
 			"sessions",
 			"quarantinedSessions",
+			"checkpointControlFences",
 		]) ||
 		value.schemaVersion !== 1 ||
 		(value.sessionBindings !== undefined &&
 			!isPlainRecord(value.sessionBindings)) ||
 		!isPlainRecord(value.sessions) ||
 		(value.quarantinedSessions !== undefined &&
-			!isPlainRecord(value.quarantinedSessions))
+			!isPlainRecord(value.quarantinedSessions)) ||
+		(value.checkpointControlFences !== undefined &&
+			(!isPlainRecord(value.checkpointControlFences) ||
+				Object.values(value.checkpointControlFences).some(
+					(fence) => !Number.isSafeInteger(fence) || fence < 1,
+				)))
 	) {
 		storeCorrupted();
 	}
@@ -297,6 +317,7 @@ function assertSessionRecord(hostSessionRef: string, session: StoredSession) {
 				"scope",
 				"deliveryFence",
 				"requestDigest",
+				"requiredCheckpointSequence",
 				"keyScopeV4",
 				"command",
 				"state",
@@ -307,6 +328,11 @@ function assertSessionRecord(hostSessionRef: string, session: StoredSession) {
 			!operation.turnId ||
 			!operation.scope ||
 			!operation.requestDigest ||
+			(operation.requiredCheckpointSequence !== undefined &&
+				(!Number.isSafeInteger(operation.requiredCheckpointSequence) ||
+					operation.requiredCheckpointSequence < 1 ||
+					(operation.kind !== "submit-turn" &&
+						operation.kind !== "native-command"))) ||
 			(operation.kind === "supplement" &&
 				!isDeepStrictEqual(
 					session.operations[operation.executionId]?.keyScopeV4,
@@ -558,6 +584,12 @@ function originalExecutionAdmission(
 		candidate: session,
 	});
 	if (session.generationBarrier) return denied("stale_generation");
+	if (
+		state.checkpointControlFences?.[
+			checkpointControlKey({ ...session, executionId: action.executionId })
+		] !== undefined
+	)
+		return denied("revoked");
 	if (
 		action.nativeSessionRef !== undefined &&
 		session.nativeSessionRef !== action.nativeSessionRef
@@ -1058,6 +1090,14 @@ export class FileRuntimeStore {
 					? input.now()
 					: (input.now ?? Date.now());
 			assertStoreState(state);
+			if (
+				(input.kind === "submit-turn" ||
+					input.kind === "native-command" ||
+					input.kind === "supplement") &&
+				state.checkpointControlFences?.[checkpointControlKey(input.binding)] !==
+					undefined
+			)
+				runtimeAuthorizationDenied("prepare-checkpoint-control-latched");
 			if (keyScopeV4) {
 				if (
 					input.kind !== "submit-turn" &&
@@ -1187,6 +1227,15 @@ export class FileRuntimeStore {
 				if (
 					operation.requestDigest !== input.requestDigest ||
 					operation.kind !== input.kind ||
+					(operation.requiredCheckpointSequence !==
+						input.requiredCheckpointSequence &&
+						!(
+							rearmUnsubmittedTurn &&
+							operation.requiredCheckpointSequence !== undefined &&
+							input.requiredCheckpointSequence !== undefined &&
+							input.requiredCheckpointSequence >
+								operation.requiredCheckpointSequence
+						)) ||
 					!isDeepStrictEqual(operation.keyScopeV4, keyScopeV4)
 				) {
 					throw new RuntimeHostError(
@@ -1233,6 +1282,9 @@ export class FileRuntimeStore {
 					session.highestFences[input.scope] = input.deliveryFence;
 				}
 				if (rearmUnsubmittedTurn) {
+					if (input.requiredCheckpointSequence !== undefined)
+						operation.requiredCheckpointSequence =
+							input.requiredCheckpointSequence;
 					operation.state = "prepared";
 					delete operation.result;
 				}
@@ -1259,6 +1311,9 @@ export class FileRuntimeStore {
 				scope: input.scope,
 				deliveryFence: input.deliveryFence,
 				requestDigest: input.requestDigest,
+				...(input.requiredCheckpointSequence && {
+					requiredCheckpointSequence: input.requiredCheckpointSequence,
+				}),
 				...(keyScopeV4 ? { keyScopeV4 } : {}),
 				command: input.command(session.nativeSessionRef),
 				state: "prepared",
@@ -1516,6 +1571,73 @@ export class FileRuntimeStore {
 	}
 
 	// Persist an absence fence even when the first submit response and Host reference were lost.
+	/** A scoped stop/revocation may precede all local execution evidence. */
+	latchMissingWorkspaceCheckpointV1(
+		claims: RuntimeExecutionGrantClaimsV2,
+		now: RuntimeStoreClock,
+	) {
+		return this.file.update(
+			(state) => {
+				assertStoreState(state);
+				const currentNow = typeof now === "function" ? now() : now;
+				if (
+					claims.purpose !== "control" ||
+					(claims.reason !== "stop" &&
+						claims.reason !== "authorization_revoked") ||
+					claims.allowedCommands[0] !== "session.status" ||
+					claims.issuedAt > currentNow ||
+					claims.expiresAt <= currentNow
+				)
+					runtimeAuthorizationDenied();
+				const key = checkpointControlKey(claims);
+				const fence = claims.operation.executionDeliveryFence;
+				if (fence < (state.checkpointControlFences?.[key] ?? 0))
+					runtimeAuthorizationDenied();
+				const ref = state.sessionBindings[sessionBindingKey(claims)];
+				if (ref) {
+					const session = sessionFor(
+						state,
+						claims.hostSessionRef ?? ref,
+						claims,
+						true,
+					);
+					const scope = `execution:${claims.executionId}`;
+					if (fence < (session.highestFences[scope] ?? 0))
+						runtimeAuthorizationDenied();
+					session.executionAuthorities ??= {};
+					applyRuntimeAuthority(
+						session.executionAuthorities,
+						claims,
+						"query",
+						currentNow,
+					);
+					session.highestFences[scope] = fence;
+				}
+				state.checkpointControlFences ??= {};
+				state.checkpointControlFences[key] = fence;
+			},
+			{ skipUnchanged: true },
+		);
+	}
+
+	/** Read the original operation without establishing an absence fence. */
+	checkpointOperationV1(claims: RuntimeExecutionGrantClaimsV2) {
+		const state = this.file.read();
+		assertStoreState(state);
+		const indexed = state.sessionBindings[sessionBindingKey(claims)];
+		if (!indexed) return undefined;
+		if (claims.hostSessionRef !== null && claims.hostSessionRef !== indexed)
+			runtimeAuthorizationDenied();
+		const session = sessionFor(state, indexed, claims, true);
+		assertSessionAuthority(session.authority, claims);
+		if (
+			claims.operation.executionDeliveryFence <
+			(session.highestFences[`execution:${claims.executionId}`] ?? 0)
+		)
+			runtimeAuthorizationDenied();
+		return session.operations[claims.executionId];
+	}
+
 	recoverOperationV3(
 		claims: RuntimeExecutionGrantClaimsV2,
 		originalOperationDigest: string,
@@ -1586,6 +1708,13 @@ export class FileRuntimeStore {
 		const authorize = (state: RuntimeStoreState) => {
 			const currentNow = typeof now === "function" ? now() : now;
 			assertStoreState(state);
+			if (
+				claims.purpose === "business" &&
+				claims.allowedCommands[0] !== "turn.stop" &&
+				state.checkpointControlFences?.[checkpointControlKey(claims)] !==
+					undefined
+			)
+				runtimeAuthorizationDenied("authorize-checkpoint-control-latched");
 			if (!claims.hostSessionRef)
 				runtimeAuthorizationDenied("host-session-ref-missing");
 			const session = sessionFor(
@@ -1928,6 +2057,9 @@ export class FileRuntimeStore {
 			!authority?.authorizationRecordId ||
 			session.generationBarrier ||
 			authority.stopped ||
+			state.checkpointControlFences?.[
+				checkpointControlKey(operation.command)
+			] !== undefined ||
 			authority.control !== undefined ||
 			authority.issuedAt > now ||
 			authority.executionDeliveryFence !==

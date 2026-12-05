@@ -834,6 +834,7 @@ test("p1 protects source preparation, input publisher, cluster writes and explic
     ["parent receipt includes private files", w => { w.jobs.prepare.steps[3].with.path = "${{ runner.temp }}"; }],
     ["source upload action changed", w => { w.jobs.prepare.steps[3].uses = "actions/upload-artifact@" + "1".repeat(40); }],
     ["prepare prints raw release", w => { w.jobs.prepare.steps.at(-1).run += "cat preview-release.json"; }],
+    ["a default fault sample would change ordinary p1 accept", w => { w.on.workflow_dispatch.inputs.pi_checkpoint_sample_sha256.default = "a".repeat(64); }],
     ["publisher obtains apply identity", (_, writer) => { writer.jobs.publish_inputs.environment = "preview"; }],
     ["publisher silently skips invalid confirmations", w => { w.jobs.write.if = w.jobs.write.if.replace("inputs.command == 'destroy'", "inputs.command == 'destroy' && inputs.confirm_slot == 'p1'"); }],
     ["publisher skips image result", w => { w.jobs.write.if = w.jobs.write.if.replace("needs.prepare.result == 'success'", "true"); }],
