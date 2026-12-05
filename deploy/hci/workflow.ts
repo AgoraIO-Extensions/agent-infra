@@ -1,29 +1,21 @@
-import type { prepareMaterials } from "./materials.ts";
 import {
-	type Candidate,
-	checkCandidate,
-	publish,
-	type PublisherRuntime,
-} from "./publisher.ts";
-
-const repo = "AgoraIO-Extensions/agent-infra";
-const workflowRef = `${repo}/.github/workflows/deploy-agents-anywhere-hci.yml@refs/heads/main`;
-
-type ProtectedRuntime = PublisherRuntime & {
-	// The binding must verify the supplier window before using the material writer.
-	prepare(candidate: Candidate): ReturnType<typeof prepareMaterials>;
-};
+	openProtectedSupplierRuntime,
+	type ProtectedRuntime,
+} from "./protected-runtime.ts";
+import { supplierRepository, supplierWorkflow } from "./protected-inputs.ts";
+import { checkCandidate, publish } from "./publisher.ts";
 
 export async function runWorkflow(
 	env: NodeJS.ProcessEnv,
 	runtime?: ProtectedRuntime,
+	openRuntime?: typeof openProtectedSupplierRuntime,
 ) {
 	if (
-		env.GITHUB_REPOSITORY !== repo ||
+		env.GITHUB_REPOSITORY !== supplierRepository ||
 		env.GITHUB_EVENT_NAME !== "workflow_dispatch" ||
 		env.GITHUB_REF !== "refs/heads/main" ||
 		env.GITHUB_REF_PROTECTED !== "true" ||
-		env.GITHUB_WORKFLOW_REF !== workflowRef
+		env.GITHUB_WORKFLOW_REF !== supplierWorkflow
 	)
 		throw new Error("UNTRUSTED_SUPPLIER_WORKFLOW");
 
@@ -47,13 +39,14 @@ export async function runWorkflow(
 		!/^[0-9a-f]{40}$/u.test(executor)
 	)
 		throw new Error("INVALID_SUPPLIER_DISPATCH");
-	if (!runtime) throw new Error("SUPPLIER_EXECUTION_UNAVAILABLE");
-
 	const input = { privateCommit, candidateDigest, executor };
+	const protectedRuntime =
+		runtime ?? (await openRuntime?.(input, command, env));
+	if (!protectedRuntime) throw new Error("SUPPLIER_EXECUTION_UNAVAILABLE");
 	if (command === "prepare") {
-		const candidate = await runtime.approvedCandidate(privateCommit);
+		const candidate = await protectedRuntime.approvedCandidate(privateCommit);
 		checkCandidate(candidate, input);
-		const materials = await runtime.prepare(candidate);
+		const materials = await protectedRuntime.prepare(candidate);
 		return {
 			candidate: candidateDigest,
 			materials: {
@@ -63,13 +56,16 @@ export async function runWorkflow(
 			},
 		};
 	}
-	return publish(command, input, runtime);
+	return publish(command, input, protectedRuntime);
 }
 
 if (import.meta.main) {
 	try {
-		// Activation depends on a reviewed binding to the supplier's protected execution channel.
-		const result = await runWorkflow(process.env);
+		const result = await runWorkflow(
+			process.env,
+			undefined,
+			openProtectedSupplierRuntime,
+		);
 		process.stdout.write(`${JSON.stringify(result)}\n`);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : "";
@@ -77,6 +73,16 @@ if (import.meta.main) {
 			"UNTRUSTED_SUPPLIER_WORKFLOW",
 			"INVALID_SUPPLIER_DISPATCH",
 			"SUPPLIER_EXECUTION_UNAVAILABLE",
+			"SUPPLIER_AUTHORIZATION_MISMATCH",
+			"SUPPLIER_RELEASE_EVIDENCE_MISSING",
+			"SUPPLIER_WRITE_WINDOW_UNCONFIRMED",
+			"SUPPLIER_WRITE_WINDOW_CHANGED",
+			"PORTAL_IDENTITY_MISMATCH",
+			"PORTAL_PERMISSIONS_MISMATCH",
+			"SUPPLIER_RELEASE_OCCUPIED",
+			"HCI_TARGET_MISMATCH",
+			"HCI_MATERIAL_MISSING",
+			"DEPLOYMENT_UNCONFIRMED",
 		];
 		process.stderr.write(
 			`${publicErrors.includes(message) ? message : "SUPPLIER_EXECUTION_FAILED"}\n`,

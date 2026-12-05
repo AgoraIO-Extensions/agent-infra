@@ -529,8 +529,17 @@ export function validateWorkflowDocuments(workflows) {
         if: hciMain,
         "runs-on": "ubuntu-24.04",
         "timeout-minutes": 2,
-        permissions: {},
-        steps: [{name: "Reject the unprovisioned supplier channel", run: 'echo "SUPPLIER_EXECUTION_UNAVAILABLE" >&2\nexit 1\n'}],
+        permissions: {actions: "read", contents: "read"},
+        steps: [
+          {name: "Check out the protected preflight", uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            with: {ref: "${{ github.sha }}", "persist-credentials": false}},
+          {name: "Set up Node", uses: "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
+            with: {"node-version": "24", "package-manager-cache": false}},
+          {name: "Verify the supplier Environment and main-only policy",
+            env: {GITHUB_TOKEN: "${{ github.token }}", HCI_CANDIDATE: "${{ inputs.candidate }}",
+              HCI_CANDIDATE_DIGEST: "${{ inputs.candidate_digest }}"},
+            run: "node deploy/hci/preflight.ts"},
+        ],
       }) ||
       !sameObject(supplier, {
         needs: "preflight",
