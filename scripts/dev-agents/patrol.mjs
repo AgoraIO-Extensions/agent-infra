@@ -574,9 +574,21 @@ export function deliver(
 }
 
 // wakeups() is pure: for each blocker resolved within the window, one wake-up
-// per owner session of the Issues that waited on it. Only Codex sessions that
-// still exist are woken, and a resolution already woken is skipped.
-export function wakeups(blockers, { owners, sessionStatus, woken = {}, now }) {
+// per owner session of the still-open Issues that waited on it. Only Codex
+// sessions that still exist and have done nothing since the resolution are
+// woken: a session active since then already saw it, often because it
+// resolved the blocker itself. A resolution already woken is skipped.
+export function wakeups(
+	blockers,
+	{
+		owners,
+		sessionStatus,
+		lastActive = () => undefined,
+		isOpen = () => true,
+		woken = {},
+		now,
+	},
+) {
 	const due = [];
 	for (const record of blockers) {
 		if (record.status !== "resolved") continue;
@@ -584,8 +596,10 @@ export function wakeups(blockers, { owners, sessionStatus, woken = {}, now }) {
 		if (!(now.getTime() - at <= WAKE_WINDOW_HOURS * 3_600_000)) continue;
 		const issues = new Map();
 		for (const issue of record.waiting ?? []) {
+			if (!isOpen(issue)) continue;
 			const session = owners[issue]?.session;
 			if (!["active", "idle"].includes(sessionStatus(session))) continue;
+			if (lastActive(session) >= at) continue;
 			issues.set(session, [...(issues.get(session) ?? []), issue]);
 		}
 		for (const [session, waited] of issues) {
@@ -747,6 +761,41 @@ export function openPulls(run = gh) {
 	};
 }
 
+// openIssues() reads which of the given numbers are open Issues or PRs in one
+// GraphQL request. gh exits non-zero when one number does not resolve but
+// still prints the rest, so that partial answer is used.
+export function openIssues(numbers, run = gh) {
+	const valid = [...new Set(numbers.map(Number))].filter(
+		(number) => Number.isInteger(number) && number > 0,
+	);
+	if (valid.length === 0) return new Set();
+	const [owner, name] = REPOSITORY.split("/");
+	const fields = valid
+		.map(
+			(number) =>
+				`i${number}:issueOrPullRequest(number:${number}){... on Issue{number state} ... on PullRequest{number state}}`,
+		)
+		.join(" ");
+	let output;
+	try {
+		output = run([
+			"api",
+			"graphql",
+			"-f",
+			`query=query{repository(owner:"${owner}",name:"${name}"){${fields}}}`,
+		]);
+	} catch (error) {
+		output = error?.stdout?.toString?.() ?? "";
+		if (!output.trim()) throw error;
+	}
+	const repository = JSON.parse(output).data?.repository ?? {};
+	return new Set(
+		Object.values(repository)
+			.filter((item) => item?.state === "OPEN")
+			.map((item) => item.number),
+	);
+}
+
 function acquireLock(dir) {
 	const folder = join(dir, "patrol");
 	mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -841,17 +890,36 @@ export async function patrol({
 		const blockers = dryRun
 			? withResolutions(listBlockers({ dir }), outcome.resolutions, now)
 			: listBlockers({ dir });
-		const wakes = send
-			? wake(
-					wakeups(blockers, {
-						owners: snapshot.owners,
-						sessionStatus: (id) => sessionStatus(id, snapshot.sessions, now),
-						woken: readJson(join(dir, "patrol", "woken.json"), {}),
-						now,
-					}),
-					{ dir, now, dryRun, run: send },
-				)
-			: { woken: [], errors: [] };
+		const wakes = { woken: [], errors: [] };
+		if (send) {
+			const options = {
+				owners: snapshot.owners,
+				sessionStatus: (id) => sessionStatus(id, snapshot.sessions, now),
+				lastActive: (id) => snapshot.sessions.get(id)?.mtimeMs,
+				woken: readJson(join(dir, "patrol", "woken.json"), {}),
+				now,
+			};
+			try {
+				const waited = wakeups(blockers, options).flatMap(
+					(item) => item.issues,
+				);
+				const open = openIssues(waited);
+				Object.assign(
+					wakes,
+					wake(
+						wakeups(blockers, {
+							...options,
+							isOpen: (issue) => open.has(Number(issue)),
+						}),
+						{ dir, now, dryRun, run: send },
+					),
+				);
+			} catch (error) {
+				wakes.errors.push(
+					`wake: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+				);
+			}
+		}
 		const report = {
 			at: utcNow(now),
 			dryRun,
