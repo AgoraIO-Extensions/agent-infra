@@ -72,7 +72,7 @@ export type Receipt = {
 		helm: ReturnType<typeof restorePublicationPlan>["helm"];
 		measurement: ReturnType<typeof restorePublicationPlan>["measurement"];
 		publications: PublicationObservation[];
-		verify?: "passed" | "failed";
+		verify?: "not-run" | "passed" | "failed";
 	};
 	images?: ImageCheck;
 	imageCaches?: ImageCaches;
@@ -1270,12 +1270,13 @@ async function recoverPublication(context: Context) {
 	requireOriginalImages([original.plan, original.apply],
 		Object.values(deployed.manifests).flatMap(manifest => Object.values(manifest.images)));
 	context.receipt.revisionBefore = restored.helm.to;
-	const recovery = {
+	const recovery: NonNullable<Receipt["recovery"]> = {
 		original: { ...reference, executor: original.executor, helmCommit: original.plan.helmCommit, artifacts: original.artifacts },
 		helm: restored.helm,
 		measurement: restored.measurement,
 		publications: [],
-	} satisfies NonNullable<Receipt["recovery"]>;
+		verify: "not-run",
+	};
 	context.receipt.recovery = recovery;
 	const binding = createHash("sha256").update(JSON.stringify({
 		...recovery, items: restored.items, manifest: restored.manifestSha256,
@@ -1297,7 +1298,7 @@ async function recoverPublication(context: Context) {
 	}
 	// The existing remote verifier checks the running Worker's actual configuration and measured profiles.
 	try {
-		const access = capture(context, "kubectl", ["--request-timeout=30s", "auth", "can-i", "create", "pods/exec", "-n", lane.namespace]);
+		const access = capture(context, "kubectl", ["--request-timeout=30s", "auth", "can-i", "create", "pods", "--subresource=exec", "-n", lane.namespace]);
 		if (access.trim() !== "yes") throw new Error();
 	} catch {
 		throw new DeployError("DEPLOY_RECOVERY_VERIFY_UNAVAILABLE", "the current production identity cannot run the existing remote verifier");
@@ -1306,7 +1307,11 @@ async function recoverPublication(context: Context) {
 	if (apply && capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
 		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
 	await productionPublicationResume(context.env.KUBECONFIG!, lane.helmHistoryNamespace,
-		restored.helm.to, restored.manifestSha256, restored.items, status => context.receipt.recovery!.publications.push(status), apply);
+		restored.helm.to, restored.manifestSha256, restored.items, status => {
+			const old = recovery.publications.findIndex(item => item.publicationId === status.publicationId);
+			if (old < 0) recovery.publications.push(status);
+			else recovery.publications[old] = status;
+		}, apply);
 	if (apply) {
 		context.receipt.recovery.verify = "failed";
 		required(context, "verify", ["verify"]);

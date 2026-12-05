@@ -19,12 +19,16 @@ const targets = [
 ] as const;
 
 type Port = { name: string; protocol?: string; containerPort?: number; port?: number; targetPort?: string; hostIP?: string; hostPort?: number; appProtocol?: string; nodePort?: number };
-type Sidecar = { name: string; image?: string; ports?: Port[] };
+type VolumeMount = { name: string; mountPath: string; readOnly?: boolean };
+type Volume = { name: string; secret?: { secretName: string } };
+type Sidecar = { name: string; image?: string; env?: { name: string; value?: string; valueFrom?: unknown }[]; ports?: Port[]; volumeMounts?: VolumeMount[] };
 type Resource = {
 	kind: string;
-	metadata: { name: string; namespace?: string; uid?: string; resourceVersion?: string };
+	metadata: { name: string; namespace?: string; uid?: string; resourceVersion?: string; deletionTimestamp?: string; generation?: number };
 	data?: Record<string, string>;
-	spec?: { type?: string; selector?: Record<string, string>; ports?: Port[]; template?: { spec: { containers: Sidecar[] } } };
+	immutable?: boolean;
+	status?: { observedGeneration?: number; updatedReplicas?: number; readyReplicas?: number; replicas?: number };
+	spec?: { type?: string; selector?: Record<string, string>; replicas?: number; ports?: Port[]; template?: { spec: { containers: Sidecar[]; volumes?: Volume[] } } };
 };
 type Release = { version: number; info: { status: string; description?: string }; manifest: string; policy: ReturnType<typeof renderedPolicy>; values: unknown };
 type Objects = [Resource, Resource, Resource];
@@ -34,6 +38,8 @@ type Cluster = {
 	get: (kind: string, name: string) => Resource;
 	patch: (kind: string, name: string, operations: Patch[], dryRun: boolean) => void;
 	wait: () => void;
+	readyApiPods: () => Array<{ metadata: { name: string; namespace: string; deletionTimestamp?: string }; spec: { containers: Sidecar[]; volumes?: Volume[] }; status: { conditions: Array<{ type: string; status: string }> } }>;
+	readPublicationCatalog: (pod: string, input: string) => unknown;
 };
 
 function unavailable(): never {
@@ -69,6 +75,14 @@ export function publicationCluster(kubeconfig: string, history: string): Cluster
 			kubectl(["patch", kind, name, "--type=json", "--patch-file=/dev/stdin", ...(dryRun ? ["--dry-run=server"] : [])], JSON.stringify(operations));
 		},
 		wait: () => kubectl(["rollout", "status", "deployment/agent-infra-api", "--timeout=115s"]),
+		readyApiPods: () => JSON.parse(kubectl(["get", "pods", "-l", "app.kubernetes.io/component=platform-api", "-o", "json"])).items
+			.filter((pod: ReturnType<Cluster["readyApiPods"]>[number]) => !pod.metadata.deletionTimestamp &&
+				pod.status.conditions?.some(condition => condition.type === "Ready" && condition.status === "True")),
+		readPublicationCatalog: (pod, input) => {
+			if (!/^agent-infra-api-[a-z0-9-]+$/u.test(pod)) unavailable();
+			const script = readFileSync(new URL("./production-publication-read.ts", import.meta.url), "utf8");
+			return JSON.parse(kubectl(["exec", "-i", pod, "-c", "platform-api", "--", "node", "--input-type=module-typescript", "-e", script], input));
+		},
 	};
 }
 
@@ -98,7 +112,7 @@ function expectedConfig(base: string) {
 	return base.slice(0, -2) + listener + "}\n";
 }
 
-export function closeToManifest(actual: unknown, expected: unknown): boolean {
+function closeToManifest(actual: unknown, expected: unknown): boolean {
 	if (expected === null || typeof expected !== "object") return isDeepStrictEqual(actual, expected);
 	if (Array.isArray(expected)) return Array.isArray(actual) && actual.length === expected.length && expected.every((item, index) => closeToManifest(actual[index], item));
 	return typeof actual === "object" && actual !== null && Object.entries(expected).every(([key, value]) => closeToManifest((actual as Record<string, unknown>)[key], value));
@@ -106,6 +120,7 @@ export function closeToManifest(actual: unknown, expected: unknown): boolean {
 
 function canonicalDefault(path: string[], value: unknown, root: any): boolean {
 	const leaf = path.at(-1);
+	if (path.join(".") === "spec.template.metadata.creationTimestamp") return value === null;
 	if (path[0] === "metadata" && path[1] === "namespace") return typeof value === "string" && value.length > 0;
 	if (path[0] === "metadata" && path[1] === "annotations") {
 		if (path[2] === "meta.helm.sh/release-name") return value === namespace;
@@ -148,7 +163,7 @@ function canonicalDefault(path: string[], value: unknown, root: any): boolean {
 	return false;
 }
 
-function stripMissingDefaults(value: any, expected: any, path: string[] = [], root: any = value) {
+function stripMissingDefaults(value: any, expected: any, path: string[] = [], root: any = value, deploymentTemplate = false) {
 	if (!value || typeof value !== "object") return;
 	for (const key of Object.keys(value)) {
 		const next = [...path, key];
@@ -157,12 +172,21 @@ function stripMissingDefaults(value: any, expected: any, path: string[] = [], ro
 				delete value[key];
 				continue;
 			}
-			stripMissingDefaults(value[key], undefined, next, root);
-			if (value[key] && typeof value[key] === "object" && !Object.keys(value[key]).length) delete value[key];
+			stripMissingDefaults(value[key], undefined, next, root, deploymentTemplate);
+			const knownEmpty = ["resources", "securityContext"].includes(key) && (path.includes("containers") || path.includes("initContainers"));
+			if ((!deploymentTemplate || knownEmpty) && value[key] && typeof value[key] === "object" && !Object.keys(value[key]).length) delete value[key];
 		} else {
-			stripMissingDefaults(value[key], expected?.[key], next, root);
+			stripMissingDefaults(value[key], expected?.[key], next, root, deploymentTemplate);
 		}
 	}
+}
+
+export function matchesDeploymentTemplate(actual: Resource, expected: Resource): boolean {
+	if (!actual.spec?.template || !expected.spec?.template || actual.spec.replicas !== expected.spec.replicas ||
+		!isDeepStrictEqual(actual.spec.selector, expected.spec.selector)) return false;
+	const live = structuredClone(actual);
+	stripMissingDefaults(live.spec!.template, expected.spec.template, ["spec", "template"], live, true);
+	return isDeepStrictEqual(live.spec!.template, expected.spec.template);
 }
 
 function immutableProjection(resource: Resource, kind: string, expected?: Resource): unknown {

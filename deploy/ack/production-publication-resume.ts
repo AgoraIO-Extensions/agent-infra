@@ -182,36 +182,49 @@ export function restorePublicationPlan(
 
 type Request = Parameters<typeof runPublicationPhase>[2];
 type PublicationStatus = Awaited<ReturnType<typeof runPublicationPhase>>[number];
+type StatusCheck = (item: PublicationPlanItem, result: PublicationStatus) => void;
 export type PublicationObservation = {
 	publicationId: string;
 	status: PublicationStatus["status"];
 	counts: PublicationStatus["counts"];
-	action: "observed" | "activation-confirmed" | "activation-unconfirmed";
+	action: "observed" | "not-attempted" | "activation-confirmed" | "activation-unconfirmed";
 };
 
-export async function inspectPublicationResume(items: PublicationPlanItem[], request: Request) {
-	const initial = await runPublicationPhase("status", items, request);
-	for (const [index, item] of items.entries()) {
-		const status = initial[index]?.status;
+export async function inspectPublicationResume(
+	items: PublicationPlanItem[],
+	request: Request,
+	observe: (status: PublicationObservation) => void,
+	verifyStatus?: StatusCheck,
+) {
+	const initial: PublicationStatus[] = [];
+	for (const item of items) {
+		const [result] = await runPublicationPhase("status", [item], request);
+		const { status } = result!;
+		observe({ ...result!, action: status === "prepared" ? "not-attempted" : "observed" });
+		verifyStatus?.(item, result!);
 		requireEvidence(status === "completed" || (!item.retiring && (status === "active" || status === "partial" ||
 			(status === "prepared" && (item.change || item.replacing)))), "publication is ineligible for original-operation recovery");
+		initial.push(result!);
 	}
 	return initial;
 }
 
-export async function resumePublicationPhase(items: PublicationPlanItem[], request: Request, observed: (status: PublicationObservation) => void) {
-	const initial = await inspectPublicationResume(items, request);
+export async function resumePublicationPhase(
+	items: PublicationPlanItem[],
+	request: Request,
+	observe: (status: PublicationObservation) => void,
+	verifyStatus?: StatusCheck,
+) {
+	const initial = await inspectPublicationResume(items, request, observe, verifyStatus);
 	for (const [index, item] of items.entries()) {
 		const status = initial[index]!;
-		if (status.status !== "prepared") observed({ ...status, action: "observed" });
-		else {
-			try {
-				const [result] = await runPublicationPhase("activate", [item], request);
-				observed({ ...result!, action: "activation-confirmed" });
-			} catch (error) {
-				observed({ ...status, action: "activation-unconfirmed" });
-				throw error;
-			}
+		if (status.status !== "prepared") continue;
+		try {
+			const [result] = await runPublicationPhase("activate", [item], request);
+			observe({ ...result!, action: "activation-confirmed" });
+		} catch (error) {
+			observe({ ...status, action: "activation-unconfirmed" });
+			throw error;
 		}
 	}
 }

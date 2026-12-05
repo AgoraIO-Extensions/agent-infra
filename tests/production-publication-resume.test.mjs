@@ -371,12 +371,12 @@ test("reads every durable status before continuing only the three prepared origi
 			counts: {},
 		};
 	};
-	const summaries = [];
+	const summaries = new Map();
 	await resumePublicationPhase(items, request, (result) =>
-		summaries.push(result),
+		summaries.set(result.publicationId, result),
 	);
 	assert.deepEqual(
-		summaries.map((result) => result.status),
+		[...summaries.values()].map((result) => result.status),
 		["completed", "active", "partial", "completed"],
 	);
 	assert.deepEqual(
@@ -416,6 +416,7 @@ test("a later ineligible publication prevents every activation", async () => {
 		before,
 		after,
 	);
+	const observations = [];
 	await assert.rejects(
 		resumePublicationPhase(
 			items,
@@ -429,9 +430,13 @@ test("a later ineligible publication prevents every activation", async () => {
 					counts: {},
 				};
 			},
-			() =>
-				assert.fail("recovery reported a result before all statuses passed"),
+			(item) => observations.push(item.action),
 		),
 		/refused the original binding/u,
 	);
+	assert.deepEqual(observations, [
+		"not-attempted",
+		"not-attempted",
+		"not-attempted",
+	]);
 });

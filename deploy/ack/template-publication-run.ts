@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
 import {
-	closeToManifest,
+	matchesDeploymentTemplate,
 	deployerOrigin,
 	publicationChannel,
 	publicationCluster,
@@ -82,14 +82,37 @@ export async function productionPublicationResume(
 	const release = cluster.readRelease();
 	if (release.version !== expectedRevision ||
 		createHash("sha256").update(release.manifest).digest("hex") !== expectedManifestSha256) throw new Error("deployed revision changed before publication");
-	verifyRecoveryWorkloads(cluster, release.manifest);
-	const { request, targets } = await signedRequest(cluster, release, items);
-	if (apply) await resumePublicationPhase(targets, request, observe);
-	else for (const status of await inspectPublicationResume(targets, request)) observe({ ...status, action: "observed" });
+	const api = verifyRecoveryWorkloads(cluster, release.manifest);
+	const catalog = readRecoveryCatalog(cluster, api, items);
+	const candidates = items.map(item => ({
+		...item,
+		validationRef: catalog.get(item.publicationId)!.validationRef,
+		...(item.change && { expectedPreviousPublicationId: item.expectedPreviousPublicationId ?? null }),
+	}));
+	const { request, targets } = await signedRequest(cluster, release, candidates);
+	const verifyStatus = (item: PublicationPlanItem, result: Pick<PublicationObservation, "status">) => {
+		const expected = result.status === "prepared" ? item.expectedPreviousPublicationId ?? null : item.publicationId;
+		if (catalog.get(item.publicationId)?.catalogId !== expected)
+			throw new Error("deployed catalog differs from the original publication predecessor");
+	};
+	if (apply) await resumePublicationPhase(targets, request, observe, verifyStatus);
+	else await inspectPublicationResume(targets, request, observe, verifyStatus);
 }
 
-function verifyRecoveryWorkloads(cluster: Cluster, manifest: string) {
+type ApiDeployment = {
+	replicas: number;
+	image: string;
+	catalogEnv: unknown[];
+	mount: { name: string; mountPath: string };
+	configuration: string;
+};
+
+const catalogEnvironment = (container: { env?: Array<{ name: string }> }) =>
+	(container.env ?? []).filter(entry => ["PLATFORM_DATABASE_URL", "PLATFORM_API_CONFIGURATION_MODULE"].includes(entry.name));
+
+function verifyRecoveryWorkloads(cluster: Cluster, manifest: string): ApiDeployment {
 	const definitions = parseAllDocuments(manifest, { logLevel: "silent" }).map(document => document.toJSON());
+	let api: ApiDeployment | undefined;
 	for (const name of ["agent-infra-api", "agent-infra-worker", "agent-infra-web"]) {
 		const expected = definitions.filter(resource => resource?.kind === "Deployment" && resource.metadata?.name === name);
 		const [target] = expected;
@@ -97,10 +120,9 @@ function verifyRecoveryWorkloads(cluster: Cluster, manifest: string) {
 		const replicas = target?.spec?.replicas;
 		if (expected.length !== 1 || !Number.isSafeInteger(replicas) || replicas < 1 ||
 			live.metadata?.namespace !== "agent-infra" || live.metadata?.deletionTimestamp ||
-			live.status?.observedGeneration !== live.metadata?.generation || live.status?.updatedReplicas !== replicas ||
+			!Number.isSafeInteger(live.metadata.generation) || live.status?.observedGeneration !== live.metadata?.generation || live.status?.updatedReplicas !== replicas ||
 			live.status?.readyReplicas !== replicas || live.status?.replicas !== replicas ||
-			!closeToManifest(live.spec?.template, target.spec.template) ||
-			!isDeepStrictEqual(live.spec?.template?.spec?.nodeSelector, target.spec.template.spec?.nodeSelector))
+			!matchesDeploymentTemplate(live, target))
 			throw new Error("production workload differs from the original Helm revision");
 		const component = name === "agent-infra-api" ? "api" : name === "agent-infra-worker" ? "worker" : undefined;
 		if (!component) continue;
@@ -112,7 +134,45 @@ function verifyRecoveryWorkloads(cluster: Cluster, manifest: string) {
 		const installed = cluster.get("Secret", configuration);
 		if (installed.immutable !== true || !isDeepStrictEqual(installed.data, secret.data))
 			throw new Error("production configuration differs from the original Helm revision");
+		if (component === "api") {
+			const container = target.spec.template.spec.containers.find((container: { name: string }) => container.name === "platform-api");
+			const mount = container?.volumeMounts?.find((mount: { name: string }) => mount.name === "api-configuration");
+			if (!mount || mount.mountPath !== "/app/deployment" || mount.readOnly !== true || typeof container.image !== "string")
+				throw new Error("original API mount is unverified");
+			const catalogEnv = catalogEnvironment(container);
+			if (catalogEnv.length !== 2 || new Set(catalogEnv.map(entry => entry.name)).size !== 2)
+				throw new Error("original API database and configuration sources are unverified");
+			api = { replicas, image: container.image, catalogEnv, mount, configuration };
+		}
 	}
+	if (!api) throw new Error("original API is unverified");
+	return api;
+}
+
+type CatalogRow = { publicationId: string; validationRef: string; catalogId: string | null };
+function readRecoveryCatalog(cluster: Cluster, api: ApiDeployment, items: PublicationPlanItem[]) {
+	const pins = JSON.stringify(items.map(({ publicationId, templateId, imageDigest, catalogRevision, deploymentRef }) =>
+		({ publicationId, templateId, imageDigest, catalogRevision, deploymentRef })));
+	const pods = cluster.readyApiPods();
+	if (pods.length !== api.replicas || new Set(pods.map(pod => pod.metadata.name)).size !== pods.length)
+		throw new Error("active API replicas differ from the original Helm revision");
+	let reference: CatalogRow[] | undefined;
+	for (const pod of pods) {
+		const container = pod.spec.containers.find(container => container.name === "platform-api");
+		const mounted = container?.volumeMounts?.find(mount => mount.name === api.mount.name);
+		const volume = pod.spec.volumes?.find(volume => volume.name === api.mount.name);
+		if (pod.metadata.namespace !== "agent-infra" || container?.image !== api.image ||
+			!isDeepStrictEqual(catalogEnvironment(container), api.catalogEnv) || !isDeepStrictEqual(mounted, api.mount) || volume?.secret?.secretName !== api.configuration)
+			throw new Error("active API replica image or mounted validation differs from the original Helm revision");
+		const rows = cluster.readPublicationCatalog(pod.metadata.name, pins) as CatalogRow[];
+		if (!Array.isArray(rows) || rows.length !== items.length || !items.every((item, index) =>
+			rows[index]?.publicationId === item.publicationId && /^template-[a-f0-9]{64}$/u.test(rows[index]!.validationRef) &&
+			(rows[index]!.catalogId === null || typeof rows[index]!.catalogId === "string")) ||
+			(reference && !isDeepStrictEqual(reference, rows)))
+			throw new Error("active API replicas disagree on current publication validation or catalog");
+		reference = rows;
+	}
+	return new Map(reference!.map(row => [row.publicationId, row]));
 }
 
 async function signedPhase(cluster: Cluster, release: Release, phase: string, items: PublicationPlanItem[]) {
