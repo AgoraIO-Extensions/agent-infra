@@ -1147,6 +1147,11 @@ test("the protected maintenance entry distinguishes a recovery candidate from th
 	assert.deepEqual(fixture.writes, []);
 });
 
+const extraQualificationPermissions = [
+	"extra-permission",
+	"extra-serviceaccount-get",
+	"extra-serviceaccount-list-watch",
+];
 for (const mode of [
 	"named-success",
 	"foreign-resource",
@@ -1154,7 +1159,7 @@ for (const mode of [
 	"occupied",
 	"terminating-namespace",
 	"target-drift",
-	"extra-permission",
+	...extraQualificationPermissions,
 	"dry-run-pod-drift",
 	"expired-claim",
 	"expired-publication",
@@ -1256,7 +1261,7 @@ for (const mode of [
 			"occupied",
 			"terminating-namespace",
 			"target-drift",
-			"extra-permission",
+			...extraQualificationPermissions,
 			"dry-run-pod-drift",
 		];
 		const expectedStatus = beforeClaim.includes(mode)
@@ -1269,7 +1274,9 @@ for (const mode of [
 			occupied: [],
 			"terminating-namespace": [],
 			"target-drift": [],
-			"extra-permission": [],
+			...Object.fromEntries(
+				extraQualificationPermissions.map((mode) => [mode, []]),
+			),
 			"dry-run-pod-drift": [],
 			"claim-changed": ["patch"],
 			"expired-claim": ["patch"],
@@ -1302,8 +1309,11 @@ for (const mode of [
 			assert.match(logs, /ACK_4405_TARGET_MISMATCH/u);
 			assert.equal(recoveryWindow.childStarted, undefined);
 		}
-		if (mode === "extra-permission")
+		if (extraQualificationPermissions.includes(mode)) {
 			assert.match(logs, /ACK_4405_QUALIFICATION_PERMISSION_UNVERIFIED/u);
+			assert.equal(recoveryWindow.childStarted, undefined);
+			assert(!facts.calls.some((call) => call.verb === "create"));
+		}
 		if (mode === "dry-run-pod-drift")
 			assert.match(logs, /ACK_4405_QUALIFICATION_GUARD_UNVERIFIED/u);
 		if (mode === "expired-claim" || mode === "expired-publication")

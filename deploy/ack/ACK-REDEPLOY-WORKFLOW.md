@@ -1405,7 +1405,8 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
    临时 Secret 只按名称 get/delete，Pod/临时 PVC/ServiceAccount/NetworkPolicy 的
    list/watch 使用 `metadata.name`，Pod exec/portforward 也限该名称。
    保留上述原安装只读权限，资格窗口无需 Event 列表。执行器通过 SelfSubjectRulesReview
-   检查当前身份在原 namespace 的有效规则，拒绝不完整结果或额外具名授权。
+   检查当前身份在原 namespace 的有效规则，只接受上述原维护权限、身份自查和本窗定义的授权。
+   不完整结果、额外具名读取及超出范围的列表或写权限都会阻止登记。
 4. 从受保护 main 派发一次 `qualify-codex-recovery`。执行器复核原权限、原生策略状态，
    对五类对象执行允许名称和拒绝名称的服务端 dry-run，只有确认为同一策略对拒绝才继续。
    合成 Pod dry-run 用无需挂载令牌的 `default` ServiceAccount，因为真实具名账号此时尚未创建。

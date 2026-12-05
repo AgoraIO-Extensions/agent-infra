@@ -632,9 +632,10 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			beforeCredentialRead: (validatedJob: RecordValue) => {
 				const { approved } = qualificationScope;
 				guardStamps = verifyQualificationWindow(qualificationScope, qualificationKube,
-					qualificationDryRunObjects(validatedJob, qualificationScope), [
-						inputSecret, inputs.workerConfiguration.name, historyName(initial.boundRevision), historyName(initial.boundRevision + 1),
-					]);
+					qualificationDryRunObjects(validatedJob, qualificationScope), {
+						secrets: [inputSecret, inputs.workerConfiguration.name, historyName(initial.boundRevision), historyName(initial.boundRevision + 1)],
+						deployments: Object.values(deployments).map(([name]) => name),
+					});
 				assertSuccessorNotFound(assertCurrent(initial));
 				assertQualificationJob(qualificationScope, validatedJob);
 				requireValue(isDeepStrictEqual(qualificationGuardStamps(qualificationScope, qualificationKube), guardStamps), "QUALIFICATION_GUARD_UNVERIFIED");

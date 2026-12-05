@@ -181,26 +181,71 @@ test("prewrite verification requires native checking and an attributable server-
 			labels: { "agent-infra.validation-owner": owner },
 		},
 	}));
-	assert.equal(verifyQualificationWindow(scope, kube, objects, []).length, 2);
+	const maintenanceReads = {
+		secrets: ["original-supply"],
+		deployments: ["agent-infra-worker"],
+	};
+	assert.equal(
+		verifyQualificationWindow(scope, kube, objects, maintenanceReads).length,
+		2,
+	);
 	assert.equal(
 		checks.filter((call) =>
 			call.args.some((arg) => arg.endsWith("?dryRun=All")),
 		).length,
 		16,
 	);
-	for (const rule of [
-		{ incomplete: true },
+	const extraReadRules = [
 		{
-			resourceRules: [
-				{
-					apiGroups: [""],
-					resources: ["secrets"],
-					verbs: ["get"],
-					resourceNames: ["not-issued"],
-				},
+			apiGroups: [""],
+			resources: [
+				"secrets",
+				"configmaps",
+				"persistentvolumeclaims",
+				"serviceaccounts",
 			],
+			verbs: ["get"],
+			resourceNames: ["not-issued"],
 		},
-	]) {
+		{
+			apiGroups: [""],
+			resources: ["serviceaccounts"],
+			verbs: ["list", "watch"],
+		},
+		{ apiGroups: [""], resources: ["pods"], verbs: ["get"] },
+		{
+			apiGroups: [""],
+			resources: ["namespaces"],
+			verbs: ["get"],
+			resourceNames: ["not-issued"],
+		},
+		{
+			apiGroups: ["apps"],
+			resources: ["deployments"],
+			verbs: ["get"],
+			resourceNames: ["agent-infra-worker", "not-issued"],
+		},
+		{
+			apiGroups: ["networking.k8s.io"],
+			resources: ["networkpolicies"],
+			verbs: ["list"],
+		},
+		{
+			apiGroups: ["admissionregistration.k8s.io"],
+			resources: ["validatingadmissionpolicies"],
+			verbs: ["get"],
+			resourceNames: ["not-issued"],
+		},
+	].flatMap((rule) =>
+		rule.resources.flatMap((resource) =>
+			rule.verbs.map((verb) => ({
+				...rule,
+				resources: [resource],
+				verbs: [verb],
+			})),
+		),
+	);
+	for (const extra of [undefined, ...extraReadRules]) {
 		assert.throws(
 			() =>
 				verifyQualificationWindow(
@@ -209,15 +254,17 @@ test("prewrite verification requires native checking and an attributable server-
 						const result = kube(args, input);
 						if (input && JSON.parse(input).kind === "SelfSubjectRulesReview") {
 							const observed = JSON.parse(result);
-							Object.assign(observed.status, rule);
+							if (extra) observed.status.resourceRules.push(extra);
+							else observed.status.incomplete = true;
 							return JSON.stringify(observed);
 						}
 						return result;
 					},
 					objects,
-					[],
+					maintenanceReads,
 				),
 			/QUALIFICATION_PERMISSION_UNVERIFIED/u,
+			JSON.stringify(extra),
 		);
 	}
 
@@ -239,7 +286,7 @@ test("prewrite verification requires native checking and an attributable server-
 					return kube(args, input);
 				},
 				objects,
-				[],
+				maintenanceReads,
 			),
 		/QUALIFICATION_GUARD_UNVERIFIED/,
 	);
@@ -258,7 +305,7 @@ test("prewrite verification requires native checking and an attributable server-
 					return kube(args, input);
 				},
 				objects,
-				[],
+				maintenanceReads,
 			),
 		/QUALIFICATION_GUARD_UNVERIFIED/,
 	);

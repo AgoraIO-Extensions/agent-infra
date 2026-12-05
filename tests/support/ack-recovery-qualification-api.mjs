@@ -249,6 +249,80 @@ export async function apiFixture(t, scope, mode, activeImage) {
 			verbs: ["delete"],
 			resourceNames: [candidateReceiptName],
 		});
+	// Include the original maintenance inventory alongside the temporary Role.
+	const originalRules = [
+		{
+			apiGroups: [""],
+			resources: ["namespaces"],
+			verbs: ["get"],
+			resourceNames: ["kube-system", namespace],
+		},
+		{ apiGroups: [""], resources: ["nodes"], verbs: ["get"] },
+		{ apiGroups: [""], resources: ["pods"], verbs: ["list"] },
+		{
+			apiGroups: [""],
+			resources: ["secrets"],
+			verbs: ["get"],
+			resourceNames: [
+				"ack4405-maintenance",
+				"worker-config",
+				"sh.helm.release.v1.ack4519-d215.v30",
+				"sh.helm.release.v1.ack4519-d215.v31",
+			],
+		},
+		{
+			apiGroups: ["apps"],
+			resources: ["deployments"],
+			verbs: ["get"],
+			resourceNames: [
+				"agent-infra-api",
+				"agent-infra-directory",
+				"agent-infra-web",
+				"agent-infra-worker",
+			],
+		},
+		{
+			apiGroups: ["apps"],
+			resources: ["deployments"],
+			verbs: ["get", "list", "watch", "patch"],
+			resourceNames: ["agent-infra-worker"],
+		},
+		{
+			apiGroups: ["apps"],
+			resources: ["deployments", "statefulsets", "replicasets"],
+			verbs: ["list"],
+		},
+		{ apiGroups: ["batch"], resources: ["jobs"], verbs: ["list"] },
+		{
+			apiGroups: ["agents.x-k8s.io"],
+			resources: ["sandboxes"],
+			verbs: ["list"],
+		},
+		{
+			apiGroups: ["authentication.k8s.io"],
+			resources: ["selfsubjectreviews"],
+			verbs: ["create"],
+		},
+		{
+			apiGroups: ["authorization.k8s.io"],
+			resources: ["selfsubjectrulesreviews", "selfsubjectaccessreviews"],
+			verbs: ["create"],
+		},
+	];
+
+	const extraServiceAccount = {
+		"extra-serviceaccount-get": {
+			verbs: ["get"],
+			resourceNames: ["ordinary-account"],
+		},
+		"extra-serviceaccount-list-watch": { verbs: ["list", "watch"] },
+	}[mode];
+	if (extraServiceAccount)
+		roles.Role.push({
+			apiGroups: [""],
+			resources: ["serviceaccounts"],
+			...extraServiceAccount,
+		});
 	const authorized = ({ resource, group, name, verb, namespace: ns }) =>
 		(ns === namespace ? roles.Role : !ns ? roles.ClusterRole : []).some(
 			(rule) =>
@@ -332,7 +406,11 @@ export async function apiFixture(t, scope, mode, activeImage) {
 				kind: "SelfSubjectRulesReview",
 				status: {
 					incomplete: false,
-					resourceRules: [...roles.Role, ...roles.ClusterRole],
+					resourceRules: [
+						...originalRules,
+						...roles.Role,
+						...roles.ClusterRole,
+					],
 					nonResourceRules: [],
 				},
 			});

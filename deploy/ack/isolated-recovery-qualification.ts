@@ -27,6 +27,7 @@ const guardResources = ["validatingadmissionpolicies", "validatingadmissionpolic
 
 type ObjectValue = Record<string, any>;
 type Kube = (args: string[], input?: string) => string;
+type MaintenanceReads = { secrets: string[]; deployments: string[] };
 type ResourceRule = { apiGroups: string[]; resources: string[]; verbs: string[]; resourceNames?: string[] };
 type ResourceAttribute = { group: string; resource: string; subresource?: string; verb: string; name?: string; namespace?: string };
 
@@ -180,17 +181,24 @@ export function qualificationGuardStamps(scope: QualificationScope, kube: Kube) 
 	}
 }
 
-function verifyEffectiveRules(scope: QualificationScope, kube: Kube, readOnlySecrets: string[]) {
+function verifyEffectiveRules(scope: QualificationScope, kube: Kube, maintenanceReads: MaintenanceReads) {
 	const request = { apiVersion: "authorization.k8s.io/v1", kind: "SelfSubjectRulesReview", spec: { namespace: recoveryNamespace } };
 	const response = JSON.parse(kube(["create", "--raw", "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews", "-f", "-"], JSON.stringify(request)));
 	const { status } = response;
 	assert(response.apiVersion === request.apiVersion && response.kind === request.kind &&
 		status?.incomplete === false && !status.evaluationError && Array.isArray(status.resourceRules));
-	const issued = qualificationWindow(scope).items.find(item => item.kind === "Role")!.rules!;
+	const issued = qualificationWindow(scope).items.flatMap(item => item.rules ?? []);
 	const allowed: ResourceRule[] = [
 		...issued,
-		{ apiGroups: [""], resources: ["secrets"], verbs: ["get"], resourceNames: readOnlySecrets },
-		{ apiGroups: ["apps"], resources: ["deployments"], verbs: ["patch"], resourceNames: ["agent-infra-worker"] },
+		{ apiGroups: [""], resources: ["secrets"], verbs: ["get"], resourceNames: maintenanceReads.secrets },
+		{ apiGroups: [""], resources: ["namespaces"], verbs: ["get"], resourceNames: ["kube-system", recoveryNamespace] },
+		{ apiGroups: [""], resources: ["nodes"], verbs: ["get"] },
+		{ apiGroups: [""], resources: ["pods"], verbs: ["list"] },
+		{ apiGroups: ["apps"], resources: ["deployments", "replicasets", "statefulsets"], verbs: ["list"] },
+		{ apiGroups: ["batch"], resources: ["jobs"], verbs: ["list"] },
+		{ apiGroups: ["agents.x-k8s.io"], resources: ["sandboxes"], verbs: ["list"] },
+		{ apiGroups: ["apps"], resources: ["deployments"], verbs: ["get"], resourceNames: maintenanceReads.deployments },
+		{ apiGroups: ["apps"], resources: ["deployments"], verbs: ["watch", "patch"], resourceNames: ["agent-infra-worker"] },
 		{ apiGroups: ["authentication.k8s.io"], resources: ["selfsubjectreviews"], verbs: ["create"] },
 		{ apiGroups: ["authorization.k8s.io"], resources: ["selfsubjectrulesreviews", "selfsubjectaccessreviews"], verbs: ["create"] },
 	];
@@ -200,9 +208,6 @@ function verifyEffectiveRules(scope: QualificationScope, kube: Kube, readOnlySec
 		assert(strings(apiGroups) && apiGroups.length && strings(resources) && resources.length &&
 			strings(verbs) && verbs.length && strings(resourceNames));
 		for (const apiGroup of apiGroups) for (const resource of resources) for (const verb of verbs) {
-			const sensitiveRead = !apiGroup && (resource === "secrets" || resource === "persistentvolumeclaims" || resource.startsWith("pods/")) ||
-				apiGroup === network && resource === "networkpolicies";
-			if (!sensitiveRead && ["get", "list", "watch"].includes(verb)) continue;
 			assert((resourceNames.length ? resourceNames : [undefined]).every(name => allowed.some(entry =>
 				entry.apiGroups.includes(apiGroup) && entry.resources.includes(resource) && entry.verbs.includes(verb) &&
 				(!entry.resourceNames || name !== undefined && entry.resourceNames.includes(name)))));
@@ -210,7 +215,7 @@ function verifyEffectiveRules(scope: QualificationScope, kube: Kube, readOnlySec
 	}
 }
 
-function verifyPermissions(scope: QualificationScope, kube: Kube, readOnlySecrets: string[]) {
+function verifyPermissions(scope: QualificationScope, kube: Kube, maintenanceReads: MaintenanceReads) {
 	const ns = recoveryNamespace;
 	const attributes = (resource: string, resourceGroup = "", namespace: string | undefined = ns) => ({ resource, group: resourceGroup, namespace });
 	const review = (row: ResourceAttribute, allowed: boolean) => {
@@ -221,7 +226,7 @@ function verifyPermissions(scope: QualificationScope, kube: Kube, readOnlySecret
 	};
 	try {
 		assert(JSON.parse(kube(["auth", "whoami", "-o", "json"])).status?.userInfo?.username === scope.approved.actor);
-		verifyEffectiveRules(scope, kube, readOnlySecrets);
+		verifyEffectiveRules(scope, kube, maintenanceReads);
 		for (const { resource, group: resourceGroup } of qualificationResources) {
 			const resourceAttributes = attributes(resource, resourceGroup);
 			review({ ...resourceAttributes, verb: "create" }, true);
@@ -251,9 +256,9 @@ function verifyPermissions(scope: QualificationScope, kube: Kube, readOnlySecret
 	}
 }
 
-export function verifyQualificationWindow(scope: QualificationScope, kube: Kube, objects: ObjectValue[], readOnlySecrets: string[]) {
+export function verifyQualificationWindow(scope: QualificationScope, kube: Kube, objects: ObjectValue[], maintenanceReads: MaintenanceReads) {
 	const stamps = qualificationGuardStamps(scope, kube);
-	verifyPermissions(scope, kube, readOnlySecrets);
+	verifyPermissions(scope, kube, maintenanceReads);
 	qualificationAbsence(scope, kube);
 	const expectedDenial = `ValidatingAdmissionPolicy '${name}' with binding '${name}' denied request: ${denial}`;
 	try {
