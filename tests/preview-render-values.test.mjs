@@ -16,6 +16,10 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseAllDocuments } from "yaml";
+import {
+	databaseInitialization,
+	previewDatabaseInitializationScript,
+} from "../deploy/ack/database-initialization.ts";
 import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
@@ -288,7 +292,23 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 			tls: [{ secretName: tlsSecret, hosts: [host] }],
 		},
 	};
-	f.setLane({ ...f.lane, productionHosts: ["prod.example.test"] });
+	f.setLane({
+		...f.lane,
+		productionHosts: ["prod.example.test"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "registry-reader",
+				key: "credentials.json",
+			},
+		},
+	});
 	const values = f.config(
 		"values-p2.yaml",
 		"publicOrigin: https://" + host + "\n",
@@ -300,10 +320,17 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 	const overlay = f.config("environments/p2/certificate.json", {
 		publicOrigin: "https://" + host,
 		ingress: { host, tlsSecret },
-		certificates: [{ dnsNames: [host], secretName: tlsSecret }],
+		certificates: [
+			{
+				name: tlsSecret,
+				dnsNames: [host],
+				secretName: tlsSecret,
+				clusterIssuer: "fixture-issuer",
+			},
+		],
 	});
 	const helmCalls = [];
-	const moreObjects = [];
+	let mutateRendered = () => {};
 	let postgresInitializationSecret;
 	const render = () =>
 		renderPreviewChart({
@@ -317,11 +344,25 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 			options: { expectedUid: uid, pending: true },
 			helm: (args) => {
 				helmCalls.push(args);
-				return args[0] === "template"
-					? [ingress, ...moreObjects]
-							.map((object) => JSON.stringify(object))
-							.join("\n---\n")
-					: "";
+				if (args[0] !== "template") return "";
+				if (!postgresInitializationSecret) return JSON.stringify(ingress);
+				const actual = execFileSync(
+					"helm",
+					[
+						...args,
+						...["postgres", "chart-secrets", "migrations", "directory"].flatMap(
+							(name) => ["--show-only", "templates/" + name + ".yaml"],
+						),
+					],
+					{ encoding: "utf8" },
+				);
+				const objects = parseAllDocuments(actual).map((document) =>
+					document.toJSON(),
+				);
+				mutateRendered(objects);
+				return [ingress, ...objects]
+					.map((object) => JSON.stringify(object))
+					.join("\n---\n");
 			},
 			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
 		});
@@ -356,41 +397,144 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 	postgresInitializationSecret = "approved-postgres-init";
 	const sqlPath = "material/postgres-initialization.sql";
 	const initFile = "01-roles.sql";
-	const generated = "fixture-supplied-generated-role-script";
-	f.material("secrets.json", {
-		items: {
-			[postgresInitializationSecret]: { keys: { [initFile]: sqlPath } },
-		},
+	const adminRole = "agent_infra";
+	const pg = "agent-infra-postgres";
+	const runtimeRole = "directory_runtime";
+	const platformUrl =
+		"postgresql://platform:fixture-platform-password@" + pg + "/platform";
+	const directoryMigrationUrl =
+		"postgresql://directory_migration:fixture-migration-password@" +
+		pg +
+		"/directory";
+	const directoryUrl =
+		"postgresql://" +
+		runtimeRole +
+		":fixture-runtime-password@" +
+		pg +
+		"." +
+		f.namespace +
+		".svc/directory";
+	const { sql } = databaseInitialization({
+		namespace: f.namespace,
+		installationId,
+		adminRole,
+		platformUrl,
+		directoryMigrationUrl,
+		directoryUrl,
 	});
-	f.material(sqlPath, generated);
-	const source = {
-		secretName: postgresInitializationSecret,
-		items: [{ key: initFile, path: initFile }],
-	};
-	const postgres = {
-		apiVersion: "apps/v1",
-		kind: "StatefulSet",
-		metadata: { name: "agent-infra-postgres", namespace: f.namespace },
-		spec: {
-			template: {
-				spec: { volumes: [{ name: "initialization", secret: source }] },
-			},
+	const generated = previewDatabaseInitializationScript(
+		sql,
+		installationId,
+		adminRole,
+	);
+	const adminSecret = "fixture-db-admin";
+	const database = "fixture-db-platform";
+	const directoryDatabase = "fixture-db-directory";
+	const directoryMigrationDatabase = "fixture-db-directory-migration";
+	f.config("values-generic-chart-p2.yaml", {
+		ingress: { enabled: true, className: ingressClassName },
+		chartSecrets: { enabled: true },
+		postgres: {
+			enabled: true,
+			adminUser: adminRole,
+			adminSecret,
+			initializationSecret: postgresInitializationSecret,
 		},
-	};
-	const initialized = {
-		apiVersion: "v1",
-		kind: "Secret",
-		metadata: { name: postgresInitializationSecret, namespace: f.namespace },
-		data: { [initFile]: Buffer.from(generated).toString("base64") },
-	};
-	moreObjects.push(postgres, initialized);
+		migrations: { enabled: true },
+		secrets: { database, directoryDatabase, directoryMigrationDatabase },
+		directory: { runtimeDatabaseRole: runtimeRole },
+	});
+	f.config("environments/p2/deploy-materials.json", {
+		files: { [sqlPath]: "role-passwords" },
+	});
+	const materials = [
+		[postgresInitializationSecret, initFile, sqlPath, generated],
+		[adminSecret, "password", "material/db-admin", "fixture-admin-password"],
+		[database, "url", "material/db-platform", platformUrl],
+		[directoryDatabase, "url", "material/db-directory", directoryUrl],
+		[
+			directoryMigrationDatabase,
+			"url",
+			"material/db-directory-migration",
+			directoryMigrationUrl,
+		],
+	];
+	f.material("secrets.json", {
+		items: Object.fromEntries(
+			materials.map(([secret, key, path]) => [
+				secret,
+				{ keys: { [key]: path } },
+			]),
+		),
+	});
+	for (const [, , path, value] of materials) f.material(path, value);
+
 	await assert.doesNotReject(render);
-	initialized.data[initFile] = Buffer.from(
-		"fixture-chart-overlay-replacement",
-	).toString("base64");
-	await assert.rejects(render, /PREVIEW_POSTGRES_INITIALIZATION_INVALID/);
-	initialized.data[initFile] = Buffer.from(generated).toString("base64");
-	source.items.push({ key: "02-extra.sh", path: "02-extra.sh" });
+	for (const [kind, name, key, value] of [
+		[
+			"Secret",
+			database,
+			"url",
+			platformUrl.replace("platform:", "wrong_role:"),
+		],
+		[
+			"Secret",
+			directoryMigrationDatabase,
+			"url",
+			directoryMigrationUrl.replace("/directory", "/wrong_db"),
+		],
+		[
+			"Secret",
+			directoryDatabase,
+			"url",
+			directoryUrl.replace(
+				"fixture-runtime-password",
+				"fixture-wrong-password",
+			),
+		],
+		[
+			"Secret",
+			directoryDatabase,
+			"url",
+			directoryUrl.replace(f.namespace, "agent-infra-preview-p3"),
+		],
+		[
+			"Job",
+			"agent-infra-directory-migration",
+			"DIRECTORY_RUNTIME_DATABASE_ROLE",
+			"wrong_runtime_role",
+		],
+		["StatefulSet", pg, "POSTGRES_USER", "wrong_admin_role"],
+		[
+			"Secret",
+			postgresInitializationSecret,
+			initFile,
+			"fixture-chart-overlay-replacement",
+		],
+	]) {
+		mutateRendered = (objects) => {
+			const object = objects.find(
+				(item) => item.kind === kind && item.metadata.name === name,
+			);
+			if (kind === "Secret")
+				object.data[key] = Buffer.from(value).toString("base64");
+			else
+				object.spec.template.spec.containers[0].env.find(
+					(item) => item.name === key,
+				).value = value;
+		};
+		await assert.rejects(render, {
+			message: "PREVIEW_POSTGRES_INITIALIZATION_INVALID",
+		});
+	}
+	mutateRendered = (objects) => {
+		const postgres = objects.find(
+			(item) => item.kind === "StatefulSet" && item.metadata.name === pg,
+		);
+		postgres.spec.template.spec.volumes
+			.find((item) => item.name === "initialization")
+			.secret.items.push({ key: "02-extra.sh", path: "02-extra.sh" });
+	};
 	await assert.rejects(render, /PREVIEW_POSTGRES_INITIALIZATION_INVALID/);
 });
 

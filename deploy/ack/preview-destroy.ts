@@ -74,7 +74,7 @@ export function destroyPreviewInstallation(slot: PreviewInstallationSlot, uid: s
 		assert(Array.isArray(existing) && existing.length === 0, "PREVIEW_DESTROY_HISTORY_INVALID");
 		const resources = ["pods", "services", "deployments.apps", "statefulsets.apps", "replicasets.apps", "jobs.batch", "persistentvolumeclaims",
 			"secrets", "configmaps", "serviceaccounts", "ingresses.networking.k8s.io", "networkpolicies.networking.k8s.io", "certificates.cert-manager.io"];
-		const template = '{{range .items}}{{.kind}} {{.metadata.namespace}} {{.metadata.name}}{{"\n"}}{{end}}';
+		const template = '{{range .items}}{{.kind}} {{.metadata.namespace}} {{.metadata.name}}{{"\\n"}}{{end}}';
 		const entries = kube(["get", resources.join(","), "-n", namespace, "-o", "go-template=" + template]).trim();
 		const bootstrap = new Set([`ServiceAccount ${namespace} default`, `ConfigMap ${namespace} kube-root-ca.crt`, `Secret ${namespace} ${markerName}`]);
 		assert(!entries || entries.split("\n").every(entry => bootstrap.delete(entry)), "PREVIEW_DESTROY_PREPARED_NOT_EMPTY");

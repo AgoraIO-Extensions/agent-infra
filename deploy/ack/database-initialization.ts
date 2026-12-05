@@ -135,6 +135,27 @@ export function databaseInitialization(input: {
 	};
 }
 
+export function previewDatabaseInitializationScript(sql: string, installationId: string, adminRole: string) {
+	const quietServer = [
+		"SET log_statement = 'none';",
+		"SET log_min_error_statement = 'panic';",
+		"SET log_min_messages = 'panic';",
+	].join("\n") + "\n";
+	// A database change opens a new session. Reset the log controls before any more statements.
+	const guarded = sql.replace(/^\\set ON_ERROR_STOP on\n/u, "")
+		.replace(/^\\connect [^\n]+\n/gmu, connection => connection + quietServer);
+	const receipt = [
+		"\\connect postgres",
+		quietServer.trimEnd(),
+		"CREATE SCHEMA agent_infra_preview_bootstrap;",
+		"REVOKE ALL ON SCHEMA agent_infra_preview_bootstrap FROM PUBLIC;",
+		"CREATE TABLE agent_infra_preview_bootstrap.roles (installation_id uuid PRIMARY KEY);",
+		"INSERT INTO agent_infra_preview_bootstrap.roles VALUES ('" + installationId + "');",
+	].join("\n");
+	return "\\set ON_ERROR_STOP on\n\\set ECHO none\n\\set VERBOSITY sqlstate\n" +
+		"-- Preview PostgreSQL administrator: " + name(adminRole) + "\n" + quietServer + guarded + receipt + "\n";
+}
+
 export function initializationFromResources(
 	documents: Record<string, any>[],
 	objects: Record<string, any>[],

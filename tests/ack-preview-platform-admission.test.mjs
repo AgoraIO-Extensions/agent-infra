@@ -98,20 +98,33 @@ test("preview platform access checks only the installed contracts selected by th
 				namespacePrefixedRoleName: true,
 			},
 		};
-		const saved = {};
+		const saved = new Map();
 		const reads = [];
 		let owner = id;
+		let forbidden = false;
 		const kube = (args, input) => {
 			if (args[0] === "create") {
 				const object = parseAllDocuments(input).at(0).toJSON();
-				saved[object.kind] = object;
+				saved.set(object.kind + "/" + object.metadata.name, object);
 				return JSON.stringify(object);
 			}
 			assert.equal(args[0], "get");
 			const kind = args[1].split(".")[0];
-			const object = saved[kind];
-			assert.equal(args[2], object.metadata.name);
+			const object = saved.get(kind + "/" + args[2]);
 			reads.push(kind);
+			if (kind === "ClusterRoleBinding") {
+				assert.deepEqual(args, [
+					"get",
+					"ClusterRoleBinding.rbac.authorization.k8s.io",
+					namespace + "-operations",
+					"--ignore-not-found",
+					"-o",
+					"json",
+				]);
+				if (forbidden) throw new Error("fixture forbidden");
+				if (!object) return "";
+			}
+			assert.equal(args[2], object.metadata.name);
 			return JSON.stringify({
 				...object,
 				metadata: {
@@ -129,7 +142,9 @@ test("preview platform access checks only the installed contracts selected by th
 			verifyPreviewPlatformAccess(target, chart, root, process.env, kube);
 		assert.doesNotThrow(verify);
 		assert.deepEqual(reads, [
-			...(clusterReads ? ["ClusterRole", "ClusterRoleBinding"] : []),
+			...(clusterReads
+				? ["ClusterRole", "ClusterRoleBinding"]
+				: ["ClusterRoleBinding"]),
 			...(session
 				? ["MutatingAdmissionPolicy", "MutatingAdmissionPolicyBinding"]
 				: []),
@@ -143,6 +158,21 @@ test("preview platform access checks only the installed contracts selected by th
 			values.operations.namespacePrefixedRoleName = false;
 			writeFileSync(join(root, `values-${id}.yaml`), JSON.stringify(values));
 			assert.throws(verify, /PREVIEW_PLATFORM_TEMPLATE_INVALID/);
+			values.operations.namespacePrefixedRoleName = true;
+			values.operations.clusterReads = false;
+			for (const enableOperations of [true, false]) {
+				values.operations.enabled = enableOperations;
+				writeFileSync(
+					join(root, "values-" + id + ".yaml"),
+					JSON.stringify(values),
+				);
+				assert.throws(verify, /PREVIEW_PLATFORM_ACCESS_INVALID/);
+			}
+			saved.delete("ClusterRoleBinding/" + namespace + "-operations");
+			forbidden = true;
+			assert.throws(verify, /fixture forbidden/);
+			forbidden = false;
+			assert.doesNotThrow(verify);
 		}
 	}
 });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -115,6 +115,9 @@ test("an explicitly confirmed prepare-only slot uses the ordinary UID-bound dest
 	const key = "agent-infra.agora.io/";
 	const control = "agent-infra-preview-control";
 	const stateFile = join(work, "state.json");
+	const kubectl = execFileSync("which", ["kubectl"], {
+		encoding: "utf8",
+	}).trim();
 	const repo = "AgoraIO-Extensions/agent-infra";
 	const put = (path, data, mode = 0o600) => {
 		const file = join(work, path);
@@ -235,7 +238,14 @@ test("an explicitly confirmed prepare-only slot uses the ordinary UID-bound dest
 			assert(s.bound); if(s.marker) print(s.marker); else if(!has("--ignore-not-found")) process.exit(1);
 		}
 		else if(has("get")&&a.some(arg=>arg.includes("persistentvolumeclaims,"))) {
-			assert(s.bound); if(process.env.FIXTURE_FORBIDDEN_INVENTORY) process.exit(1); console.log("ServiceAccount "+ns+" default");
+			assert(s.bound); if(process.env.FIXTURE_FORBIDDEN_INVENTORY) process.exit(1);
+			// Keep the supplied row template intact and render one item with the real CLI parser.
+			const output=a[a.indexOf("-o")+1].replace("{{range .items}}", "{{with .}}");
+			const {execFileSync}=require("node:child_process");
+			process.stdout.write(execFileSync(${JSON.stringify(kubectl)},[
+				"--kubeconfig=/dev/null","--server=http://127.0.0.1:1",
+				"create","configmap","kube-root-ca.crt","-n",ns,"--dry-run=client","--validate=false","-o",output,
+			],{encoding:"utf8"}));
 			if(s.marker) console.log("Secret "+ns+" preview-slot-status");
 			if(process.env.FIXTURE_UNKNOWN_OBJECT) console.log("PersistentVolumeClaim "+ns+" foreign-volume");
 		}

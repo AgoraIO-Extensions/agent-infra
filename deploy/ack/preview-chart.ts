@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseAllDocuments, parseDocument } from "yaml";
+import { initializationFromResources, previewDatabaseInitializationScript } from "./database-initialization.ts";
 import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { renderPreviewValues } from "./preview-render-values.ts";
@@ -87,6 +88,7 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 		!!ingressClassName && spec.ingressClassName === ingressClassName && spec.rules?.length === 1 && spec.rules[0].host === host && spec.tls?.length === 1 &&
 		spec.tls[0].secretName === tlsSecret && spec.tls[0].hosts?.length === 1 && spec.tls[0].hosts[0] === host), hostError);
 	if (postgresInitializationSecret) {
+		const invalidInitialization = "PREVIEW_POSTGRES_INITIALIZATION_INVALID";
 		const key = "01-roles.sql";
 		const expected = values.values.chartSecrets.items[postgresInitializationSecret]?.data?.[key];
 		const postgres = documents.find(object => object.kind === "StatefulSet" && object.metadata.name === "agent-infra-postgres");
@@ -96,7 +98,16 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 		assert(typeof expected === "string" && expected && volume?.length === 1 &&
 			source?.secretName === postgresInitializationSecret && source.items?.length === 1 &&
 			source.items[0].key === key && source.items[0].path === key && secret?.data?.[key] === expected &&
-			Object.keys(secret.data).length === 1, "PREVIEW_POSTGRES_INITIALIZATION_INVALID");
+			Object.keys(secret.data).length === 1, invalidInitialization);
+		try {
+			const installationId = values.values.postgres.bootstrapInstallationId;
+			const { sql, adminRole } = initializationFromResources(documents, documents, namespace, installationId);
+			const regenerated = previewDatabaseInitializationScript(sql, installationId, adminRole);
+			assert(Buffer.from(regenerated).toString("base64") === expected);
+		} catch {
+			// Initialization and its source URLs contain private database material.
+			throw new Error(invalidInitialization);
+		}
 	}
 	if (skillHubEnabled) {
 		const worker = documents.find(object => object.kind === "Deployment" && object.metadata.name === "agent-infra-worker");

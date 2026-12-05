@@ -45,11 +45,12 @@ export function verifyPreviewPlatformAccess(
 	kube: (args: string[], input?: string) => string,
 ) {
 	const { id, namespace, laneRoot } = target;
+	const operationsName = namespace + "-operations";
 	const expected = new Map([
 		["MutatingAdmissionPolicy", namespace + "-session-eci"],
 		["MutatingAdmissionPolicyBinding", namespace + "-session-eci"],
-		["ClusterRole", namespace + "-operations"],
-		["ClusterRoleBinding", namespace + "-operations"],
+		["ClusterRole", operationsName],
+		["ClusterRoleBinding", operationsName],
 	]);
 	const projection = mkdtempSync(join(work, "preview-platform-chart-"));
 	let rendered: string;
@@ -75,6 +76,11 @@ export function verifyPreviewPlatformAccess(
 	assert(resources.length === kinds.size &&
 		kinds.has("MutatingAdmissionPolicy") === kinds.has("MutatingAdmissionPolicyBinding") &&
 		kinds.has("ClusterRole") === kinds.has("ClusterRoleBinding"), "PREVIEW_PLATFORM_TEMPLATE_INVALID");
+	// Disabling cluster reads cannot leave the installer grant attached to the reused Operations account.
+	if (!kinds.has("ClusterRoleBinding")) {
+		const raw = kube(["get", "ClusterRoleBinding.rbac.authorization.k8s.io", operationsName, "--ignore-not-found", "-o", "json"]);
+		assert(!raw.trim(), "PREVIEW_PLATFORM_ACCESS_INVALID");
+	}
 	for (const object of resources) {
 		assert(object.metadata.name === expected.get(object.kind) && !object.metadata.namespace, "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 		const api = object.apiVersion.split("/")[0];

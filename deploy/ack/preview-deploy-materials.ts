@@ -5,7 +5,7 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { databaseInitialization } from "./database-initialization.ts";
+import { databaseInitialization, previewDatabaseInitializationScript } from "./database-initialization.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { readPreviewInput } from "./preview-render-values.ts";
 import { privateBytes } from "./private-input.ts";
@@ -164,23 +164,7 @@ function postgresInitialization(input: string, configuration: string | undefined
 		directoryMigrationUrl: url("DIRECTORY_MIGRATION", settings.directoryMigration),
 		directoryUrl: url("DIRECTORY_RUNTIME", settings.directoryRuntime),
 	});
-	const quietServer = [
-		"SET log_statement = 'none';",
-		"SET log_min_error_statement = 'panic';",
-		"SET log_min_messages = 'panic';",
-	].join("\n") + "\n";
-	// A database change opens a new session. Reset the log controls before any more statements.
-	const guarded = sql.replace(/^\\set ON_ERROR_STOP on\n/u, "")
-		.replace(/^\\connect [^\n]+\n/gmu, connection => connection + quietServer);
-	const receipt = [
-		"\\connect postgres",
-		quietServer.trimEnd(),
-		"CREATE SCHEMA agent_infra_preview_bootstrap;",
-		"REVOKE ALL ON SCHEMA agent_infra_preview_bootstrap FROM PUBLIC;",
-		"CREATE TABLE agent_infra_preview_bootstrap.roles (installation_id uuid PRIMARY KEY);",
-		"INSERT INTO agent_infra_preview_bootstrap.roles VALUES ('" + installationId + "');",
-	].join("\n");
-	const script = "\\set ON_ERROR_STOP on\n\\set ECHO none\n\\set VERBOSITY sqlstate\n" + quietServer + guarded + receipt + "\n";
+	const script = previewDatabaseInitializationScript(sql, installationId, settings.adminRole);
 	assert(Buffer.byteLength(script) <= maxFile, invalid);
 	return Buffer.from(script);
 }
