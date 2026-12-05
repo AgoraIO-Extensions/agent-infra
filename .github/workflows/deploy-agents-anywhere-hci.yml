@@ -1,0 +1,64 @@
+name: Deploy Agents Anywhere HCI
+run-name: workflow_dispatch | deploy-agents-anywhere-hci | ${{ inputs.command }}
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: Fixed supplier operation
+        required: true
+        type: choice
+        options: [status, prepare, plan, apply, verify]
+        default: status
+      candidate:
+        description: Reviewed private configuration commit SHA
+        required: true
+        type: string
+      candidate_digest:
+        description: Approved candidate SHA-256
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: ${{ (inputs.command == 'prepare' || inputs.command == 'plan' || inputs.command == 'apply') && 'agents-anywhere-hci-publish' || format('agents-anywhere-hci-read-{0}', github.run_id) }}
+  cancel-in-progress: false
+jobs:
+  preflight:
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Reject the unprovisioned supplier channel
+        run: |
+          echo "SUPPLIER_EXECUTION_UNAVAILABLE" >&2
+          exit 1
+  supplier:
+    needs: preflight
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: agents-anywhere-hci-publish
+    environment: agents-anywhere-hci-production
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the protected executor
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Run supplier operation
+        env:
+          HCI_COMMAND: ${{ inputs.command }}
+          HCI_CANDIDATE: ${{ inputs.candidate }}
+          HCI_CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git write-tree)" = "$(git rev-parse 'HEAD^{tree}')"
+          git diff --quiet HEAD --
+          exec node deploy/hci/workflow.ts
