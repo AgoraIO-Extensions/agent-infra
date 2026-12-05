@@ -159,6 +159,30 @@ test("administrator preparation is a fixed deploy purpose without target overrid
 		assert.throws(() => parseInputs(env), /DEPLOY_INPUT_INVALID/u);
 });
 
+test("forward publication is a fixed deploy purpose mutually exclusive with all other inputs", () => {
+	const forward = {
+		DEPLOY_COMMAND: "deploy",
+		DEPLOY_PUBLICATION_FORWARD: "true",
+	};
+	assert.deepEqual(parseInputs(forward), {
+		command: "deploy",
+		publicationForward: true,
+	});
+	for (const overrides of [
+		{ DEPLOY_COMMAND: "verify" },
+		{ DEPLOY_PUBLICATION_FORWARD: "--no-hooks" },
+		{ DEPLOY_PUBLICATION_PREPARE: "true" },
+		{ DEPLOY_RESUME: "47475325383/1" },
+		{ DEPLOY_VERSION: "v0.1.22" },
+		{ DEPLOY_HELM_COMMIT: helmSha },
+		{ DEPLOY_REVISION: "166" },
+	])
+		assert.throws(
+			() => parseInputs({ ...forward, ...overrides }),
+			/DEPLOY_INPUT_INVALID/u,
+		);
+});
+
 test("source checkout and build cover the cache evaluator in plan and apply", () => {
 	assert.deepEqual(sourceNeeds("status"), {
 		checkout: false,
@@ -1222,6 +1246,21 @@ test("the real deploy CLI refuses recovery with missing original evidence before
 			/patch secret production-(?:preflight-results|secret-baseline)|pods\/exec/u,
 		);
 		assert.doesNotMatch(h.output(), /^apply=true$/mu);
+	}
+});
+
+test("the real forward CLI refuses an environment without a reviewed declaration before any release write", (t) => {
+	const h = harness({ liveVersion: "v1.2.3" });
+	t.after(h.cleanup);
+	const input = { ...deployApply, DEPLOY_PUBLICATION_FORWARD: "true" };
+	for (const phase of ["plan", "apply"]) {
+		assert.equal(h.run(phase, input), 1);
+		assert.deepEqual(h.calls(), []);
+		assert.doesNotMatch(h.output(), /^apply=true$/mu);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/patch secret production-(?:preflight-results|secret-baseline)/u,
+		);
 	}
 });
 

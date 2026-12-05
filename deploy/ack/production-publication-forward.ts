@@ -1,0 +1,414 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { parseDocument } from "yaml";
+import type { previewArtifactReader } from "../release/preview-artifact.ts";
+import type { Receipt } from "./production-deploy.ts";
+import {
+	administratorRun,
+	releaseResources,
+	type AdministratorPublicationState,
+} from "./production-publication-admin-prepare.ts";
+import type { HelmValues, PublicationPlanItem, publicationPhaseRequest } from "./template-publication-deploy.ts";
+
+export const forwardDeclarationPath = "agent-infra/environments/prod/publication-forward.json";
+export const forwardValuesPath = "agent-infra/values-prod.yaml";
+export const forwardApproval = "publication-forward";
+export const forwardSha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+const sha40 = /^[a-f0-9]{40}$/u;
+const sha64 = /^[a-f0-9]{64}$/u;
+const id = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u;
+const readiness = /^template-[a-f0-9]{64}$/u;
+const positive = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+export const forwardTemplates = ["claude", "codex", "opencode", "pi"] as const;
+
+export function forwardCheck(condition: unknown, scope: string): asserts condition {
+	if (!condition) throw new Error(`PRODUCTION_PUBLICATION_FORWARD_REFUSED: ${scope}`);
+}
+
+type Declaration = {
+	schemaVersion: 1;
+	preparationRunAttempt: string;
+	expectedDeployedRevision: number;
+	appSourceSha: string;
+	sdkDigest: string;
+	oldCodexId: string;
+	newCodexId: string;
+};
+
+export function forwardDeclaration(raw: string): Declaration {
+	const value: Declaration = JSON.parse(raw);
+	forwardCheck(value && Object.keys(value).sort().join(",") ===
+		"appSourceSha,expectedDeployedRevision,newCodexId,oldCodexId,preparationRunAttempt,schemaVersion,sdkDigest" &&
+		value.schemaVersion === 1 && positive(value.expectedDeployedRevision) &&
+		[value.oldCodexId, value.newCodexId].every(entry => typeof entry === "string" && id.test(entry)) &&
+		value.oldCodexId !== value.newCodexId && sha40.test(value.appSourceSha) &&
+		/^sha256:[a-f0-9]{64}$/u.test(value.sdkDigest), "reviewed forward declaration");
+	administratorRun(value.preparationRunAttempt);
+	return value;
+}
+
+type Reader = ReturnType<typeof previewArtifactReader>;
+type Artifact = { id: number; digest: string };
+type Preparation = NonNullable<Receipt["administratorPreparation"]> & { newPublication: AdministratorPublicationState };
+export type ForwardState = AdministratorPublicationState & {
+	revocations: number;
+	counts: { applied: number; rejected: number; pending: number; unknown: number };
+	operationId: string | null;
+};
+export type ForwardReadback = {
+	originals: ForwardState[];
+	candidate: ForwardState;
+	candidateExists: true;
+	authoritySha256: string;
+	otherAuthoritySha256: string;
+	authorityFileSha256: string;
+	references: Array<{ actual: string; transport?: string; omittedTransport?: string }>;
+};
+export type ForwardReceipt = {
+	administrator: { run: number; attempt: number; executor: string; helmCommit: string; artifacts: Artifact[] };
+	original: Preparation["original"];
+	failedResume: Preparation["failedResume"];
+	measurement: Preparation["measurement"];
+	sdkDigest: string;
+	capacityInputSha256: string;
+	declarationSha256: string;
+	planSha256: string;
+	planArtifact?: Artifact & { executor: string; run: string; attempt: string };
+	baselineRevision: number;
+	selectedBefore: Record<string, string>;
+	selectedAfter: Record<string, string>;
+	predecessors: Record<string, string | null>;
+	before: ForwardReadback;
+	after?: ForwardReadback;
+	writes: Array<{ verb: "create" | "patch" | "delete"; kind: string; name: string }>;
+	hooks: Array<{ name: string; events: string[]; manifestSha256: string }>;
+	ownershipNoops: number;
+	rollbackWrites: ForwardReceipt["writes"];
+	appliedHooks?: string[];
+	helmUpgrade: "planned" | "already-adopted" | "unconfirmed" | "confirmed";
+	publications: Array<{ publicationId: string; action: "observed" | "attempted" | "confirmed" | "unconfirmed" }>;
+	revokePath: string;
+	revocation: "not-ready" | "awaiting-administrator" | "confirmed";
+	verify: "not-run" | "failed" | "passed";
+};
+
+export function readForwardPreparation(reader: Reader, declaration: Declaration, identity: string) {
+	const { run, attempt } = administratorRun(declaration.preparationRunAttempt);
+	const root = `actions/runs/${run}/attempts/${attempt}`;
+	const executed = reader.json(root);
+	const workflow = reader.json("actions/workflows/deploy-production.yml");
+	const repository = "AgoraIO-Extensions/agent-infra";
+	const path = ".github/workflows/deploy-production.yml";
+	const repoId = executed.repository?.id;
+	forwardCheck(executed.id === run && executed.run_attempt === attempt && executed.workflow_id === workflow.id &&
+		workflow.path === path && executed.path === path && executed.event === "workflow_dispatch" &&
+		executed.display_title === "workflow_dispatch | deploy-production | deploy" &&
+		executed.status === "completed" && executed.conclusion === "success" && executed.head_branch === "main" &&
+		executed.repository?.full_name === repository && executed.head_repository?.full_name === repository &&
+		positive(repoId) && executed.head_repository?.id === repoId && sha40.test(executed.head_sha) &&
+		["ahead", "identical"].includes(reader.json(`compare/${executed.head_sha}...main`).status), "native preparation source");
+	const jobs = reader.json(`${root}/jobs?per_page=100`);
+	forwardCheck(Array.isArray(jobs.jobs) && jobs.jobs.length === jobs.total_count, "native preparation jobs");
+	const checkJob = (name: string, steps: string[]) => {
+		const matches = jobs.jobs.filter((job: any) => job.name === name);
+		const [job] = matches;
+		forwardCheck(matches.length === 1 && positive(job.id) && job.run_id === run && job.run_attempt === attempt &&
+			job.head_sha === executed.head_sha && job.status === "completed" && job.conclusion === "success" &&
+			steps.every(step => job.steps?.some((entry: any) => entry.name === step && entry.conclusion === "success")),
+			"native preparation job did not complete");
+		return job;
+	};
+	checkJob("Plan", ["Download trusted executor code", "Plan", "Upload plan receipt"]);
+	checkJob("Approve", ["Record approval"]);
+	const writer = checkJob("Apply", ["Download trusted executor code", "Apply", "Upload apply receipt"]);
+	const identities = [...reader.jobLog(writer.id).matchAll(/^\S+\s+PLANNED_DEPLOY_IDENTITY: (direct-oidc|service-account)\r?$/gmu)];
+	forwardCheck(identities.length === 1 && identities[0]![1] === identity, "production identity differs from administrator preparation");
+
+	const artifacts: Artifact[] = [];
+	const read = (phase: "plan" | "apply") => {
+		const artifact = reader.readVerified(run, `deploy-${phase}-receipt-${attempt}`, "deploy-receipt.json");
+		forwardCheck(artifact?.run?.id === run && artifact.run.head_sha === executed.head_sha && artifact.run.head_branch === "main" &&
+			artifact.run.repository_id === repoId && artifact.run.head_repository_id === repoId, "native preparation artifact");
+		artifacts.push({ id: artifact.id, digest: artifact.digest });
+		const receipt: Receipt = JSON.parse(artifact.text);
+		forwardCheck(receipt.kind === "agent-infra-production-deploy" && receipt.schemaVersion === 1 &&
+			receipt.command === "deploy" && receipt.phase === phase && receipt.passed === true &&
+			receipt.run?.id === String(run) && receipt.run.attempt === String(attempt) &&
+			receipt.sourceSha === declaration.appSourceSha && sha40.test(receipt.helmCommit ?? "") &&
+			receipt.revisionBefore === declaration.expectedDeployedRevision - 1 && receipt.approval?.required === true &&
+			isDeepStrictEqual(receipt.approval.reasons, ["publication-administrator-preparation"]), "preparation receipt identity");
+		return receipt;
+	};
+	const plan = read("plan");
+	const apply = read("apply");
+	const planned = plan.administratorPreparation;
+	const prepared = apply.administratorPreparation;
+	forwardCheck(planned && prepared && apply.approval?.approved === true && apply.revisionAfter === declaration.expectedDeployedRevision &&
+		apply.helmCommit === plan.helmCommit && apply.version === plan.version &&
+		isDeepStrictEqual(apply.publication, plan.publication) && prepared.authorityVerified === true &&
+		prepared.routes === "installed" && prepared.verify === "passed" && prepared.newPublication &&
+		prepared.newPublicationId === declaration.newCodexId && prepared.newPublication.publicationId === declaration.newCodexId &&
+		prepared.originals[1]?.publicationId === declaration.oldCodexId && prepared.newPublication.status === "prepared" &&
+		prepared.newPublication.workerReady === false && prepared.newPublication.activations === 0 && prepared.newPublication.outbox === 0 &&
+		apply.steps.some(step => step.name === "verify" && step.exitCode === 0) &&
+		sha64.test(prepared.planSha256) && sha64.test(prepared.declarationSha256) && sha64.test(prepared.measurement.sha256) &&
+		isDeepStrictEqual(prepared.planArtifact, { ...artifacts[0], executor: executed.head_sha, run: String(run), attempt: String(attempt) }) &&
+		(["planSha256", "declarationSha256", "original", "failedResume", "measurement", "newPublicationId", "originals", "apiReplicas", "writes"] as const)
+			.every(key => isDeepStrictEqual(planned[key], prepared[key])), "the approved administrator preparation did not finish");
+	const administrator = { run, attempt, executor: executed.head_sha as string, helmCommit: apply.helmCommit!, artifacts };
+	return { administrator, prepared: prepared as Preparation, version: apply.version, publication: apply.publication, writer };
+}
+
+type Values = {
+	publicationAdminIngress?: { publicationIds: string[] };
+	automaticTemplatePublication: { enabled: boolean; publicationIds: Record<string, string>; successorOf?: Record<string, string> };
+};
+
+export function forwardCandidate<T extends Values>(values: T, previousSource: string, currentSource: string, declaration: Declaration) {
+	const change = <V extends Values>(input: V): V => {
+		const adjusted = structuredClone(input);
+		const policy = adjusted.automaticTemplatePublication;
+		const ids = policy?.publicationIds;
+		forwardCheck(policy?.enabled && Object.keys(ids ?? {}).sort().join(",") === forwardTemplates.join(",") &&
+			Object.values(ids).every(value => typeof value === "string" && id.test(value) && value !== declaration.newCodexId) &&
+			new Set(Object.values(ids)).size === 4 && ids.codex === declaration.oldCodexId && !Object.keys(policy.successorOf ?? {}).length,
+			"the reviewed four selections or Codex transition changed");
+		ids.codex = declaration.newCodexId;
+		return adjusted;
+	};
+	const parse = (text: string): Values => {
+		const document = parseDocument(text, { uniqueKeys: true, merge: true });
+		forwardCheck(!document.errors.length && !document.warnings.length, "reviewed values are invalid");
+		return document.toJS({ maxAliasCount: 100 });
+	};
+	const before = parse(previousSource);
+	const after = parse(currentSource);
+	const candidate = change(values);
+	const reviewed = change(before);
+	const installedAdminIds = values.publicationAdminIngress?.publicationIds;
+	if (reviewed.publicationAdminIngress && installedAdminIds)
+		reviewed.publicationAdminIngress.publicationIds = installedAdminIds;
+	forwardCheck(isDeepStrictEqual(reviewed, after) &&
+		isDeepStrictEqual(after.automaticTemplatePublication.publicationIds, candidate.automaticTemplatePublication.publicationIds),
+		"the environment changes more than the reviewed Codex selection");
+	return candidate;
+}
+
+const fingerprintMatches = (actual: ForwardState, expected: AdministratorPublicationState) =>
+	actual.publicationId === expected.publicationId && actual.bindingSha256 === expected.bindingSha256 &&
+	actual.requestDigest === expected.requestDigest && actual.validationRef === expected.validationRef &&
+	actual.preparations === expected.preparations && actual.preparations === 1;
+
+const started = (state: ForwardState) => ["active", "partial", "completed"].includes(state.status);
+const counted = (state: ForwardState) => Object.keys(state.counts ?? {}).sort().join(",") === "applied,pending,rejected,unknown" &&
+	Object.values(state.counts).every(count => Number.isSafeInteger(count) && count >= 0);
+const zero = (state: ForwardState) => state.activations === 0 && state.outbox === 0 && state.operationId === null &&
+	Object.values(state.counts).every(count => count === 0);
+const sameCatalog = (state: AdministratorPublicationState, before: AdministratorPublicationState) =>
+	state.catalogId === before.catalogId && state.catalogRevision === before.catalogRevision;
+
+export function requireForwardReadback(
+	reports: ForwardReadback[], prepared: Pick<Preparation, "originals" | "newPublication" | "apiReplicas">, adopted: boolean,
+) {
+	const [report] = reports;
+	forwardCheck(report && reports.length === prepared.apiReplicas && reports.length >= 2 &&
+		reports.every(item => isDeepStrictEqual(item, report)) && report.candidateExists === true && report.candidate &&
+		report.originals?.length === 4 && prepared.originals.length === 4 && report.references?.length === 4 &&
+		[report.authoritySha256, report.otherAuthoritySha256, report.authorityFileSha256].every(hash => sha64.test(hash)),
+		"ready API replicas disagree on the complete publication batch");
+	const [claude, oldCodex, opencode, pi] = report.originals;
+	const next = report.candidate;
+	const [originalClaude, originalCodex, originalOpenCode, originalPi] = prepared.originals;
+	forwardCheck([claude, oldCodex, opencode, pi, next].every(state => state && counted(state) &&
+		sha64.test(state.bindingSha256) && sha64.test(state.requestDigest) && readiness.test(state.validationRef) &&
+		typeof state.workerReady === "boolean") &&
+		[claude, oldCodex, opencode, pi].every((state, index) => fingerprintMatches(state!, prepared.originals[index]!)) &&
+		fingerprintMatches(next, prepared.newPublication), "stored authorization or request digest changed");
+	forwardCheck(claude!.status === "completed" && claude!.activations === 1 && claude!.outbox === 1 &&
+		claude!.operationId === `publication-${claude!.publicationId}` && claude!.revocations === 0 && claude!.workerReady &&
+		sameCatalog(claude!, originalClaude!) && claude!.catalogId === claude!.publicationId &&
+		[claude!, next, opencode!, pi!].every((state, index) => state.validationRef === report.references[index]!.actual) &&
+		report.references[1]?.omittedTransport === oldCodex!.validationRef && next.validationRef !== oldCodex!.validationRef &&
+		["paseo-sdk", "paseo-sdk-pod"].includes(report.references[1]?.transport ?? ""),
+		"Claude adoption or the SDK admission reference differs from preparation");
+	for (const [state, before] of [[next, prepared.newPublication], [opencode!, originalOpenCode!], [pi!, originalPi!]] as const) {
+		forwardCheck(before.status === "prepared" && typeof before.catalogId === "string" && id.test(before.catalogId) &&
+			!prepared.originals.some(item => item.publicationId === before.catalogId) && before.catalogId !== next.publicationId &&
+			typeof before.catalogRevision === "string" && /^[1-9]\d{0,18}$/u.test(before.catalogRevision) &&
+			state.revocations === 0, "unverified actual catalog predecessor");
+		if (state.status === "prepared") {
+			forwardCheck(zero(state) && sameCatalog(state, before) &&
+				(adopted || state.workerReady === before.workerReady), "prepared publication drift");
+		} else {
+			forwardCheck(adopted && started(state) && state.workerReady && state.catalogId === state.publicationId &&
+				state.catalogRevision === String(BigInt(before.catalogRevision) + 1n) && state.activations === 1 &&
+				state.outbox === 1 && state.operationId === `publication-${state.publicationId}`, "original operation or catalog CAS diverged");
+		}
+	}
+	forwardCheck(originalCodex!.status === "prepared" && sameCatalog(originalCodex!, prepared.newPublication) &&
+		sameCatalog(oldCodex!, next) && zero(oldCodex!) && oldCodex!.workerReady === originalCodex!.workerReady &&
+		((oldCodex!.status === "prepared" && oldCodex!.revocations === 0) ||
+			(adopted && started(next) && oldCodex!.status === "revoked" && oldCodex!.revocations === 1)),
+		"the displaced Codex publication was modified or revoked early");
+	return report;
+}
+
+type Resource = (ReturnType<typeof releaseResources> extends Map<string, infer R> ? R : never) &
+	{ metadata: { annotations?: Record<string, string>; labels?: Record<string, string> } };
+const policyAnnotation = "agent-infra.agora.io/template-publication-config";
+
+export function requireForwardManifest(before: string, after: string, declaration: Declaration, candidate: Values) {
+	const current = releaseResources(before);
+	const rendered = releaseResources(after);
+	const one = (objects: typeof current, kind: string, name: string): Resource => {
+		const matches = [...objects.values()].filter(item => item.kind === kind && item.metadata.name === name);
+		forwardCheck(matches.length === 1, "configuration object missing from rendered diff");
+		return matches[0]!;
+	};
+	const writes: ForwardReceipt["writes"] = [];
+	const changes: Array<{ name: string; field: string; path: RegExp; from: string; to: string }> = [];
+	for (const component of ["api", "worker"]) {
+		const name = "agent-infra-" + component;
+		const oldDeployment = one(current, "Deployment", name);
+		const deployment = one(rendered, "Deployment", name);
+		const projected = structuredClone(oldDeployment);
+		const volume = (object: Resource) => object.spec.template.spec.volumes.find((entry: any) => entry.name === component + "-configuration");
+		const oldName = volume(oldDeployment)?.secret?.secretName;
+		const newName = volume(deployment)?.secret?.secretName;
+		const pattern = new RegExp(`^agent-infra-${component}-configuration-[a-f0-9]{10}$`, "u");
+		forwardCheck(pattern.test(oldName) && pattern.test(newName) && oldName !== newName, "immutable configuration Secret name");
+		volume(projected).secret.secretName = newName;
+		changes.push({ name, field: "secretName", path: /^spec\.template\.spec\.volumes\[\d+\]\.secret$/u, from: oldName, to: newName });
+		if (component === "api") {
+			const metadata = projected.metadata.annotations;
+			const oldEncoded = metadata?.[policyAnnotation];
+			const newEncoded = deployment.metadata.annotations?.[policyAnnotation];
+			forwardCheck(metadata && oldEncoded && newEncoded, "rendered API publication policy unavailable");
+			const oldPolicy = JSON.parse(Buffer.from(oldEncoded, "base64").toString());
+			const policy = JSON.parse(Buffer.from(newEncoded, "base64").toString());
+			forwardCheck(oldPolicy.publicationIds?.codex === declaration.oldCodexId &&
+				isDeepStrictEqual(policy, candidate.automaticTemplatePublication), "rendered API selection changed outside the approved policy");
+			oldPolicy.publicationIds.codex = declaration.newCodexId;
+			forwardCheck(isDeepStrictEqual(oldPolicy, policy), "rendered API policy changed outside the approved selection");
+			changes.push({ name, field: policyAnnotation, path: /^metadata\.annotations$/u,
+				from: oldEncoded, to: newEncoded });
+			metadata[policyAnnotation] = newEncoded;
+		}
+		forwardCheck(isDeepStrictEqual(projected, deployment), "API or Worker would roll with an unrelated configuration change");
+		const oldSecret = one(current, "Secret", oldName);
+		const newSecret = one(rendered, "Secret", newName);
+		const replacement = structuredClone(oldSecret);
+		const data = replacement.data;
+		const module = Buffer.from(data["configuration.mjs"], "base64").toString();
+		const oldSelection = JSON.stringify({ publicationId: declaration.oldCodexId }).slice(1, -1);
+		const newSelection = JSON.stringify({ publicationId: declaration.newCodexId }).slice(1, -1);
+		forwardCheck(module.split(oldSelection).length === 2 && !module.includes(newSelection) &&
+			oldSecret.immutable === true, "the selected publication must change exactly once in each workload module");
+		replacement.metadata.name = newName;
+		data["configuration.mjs"] = Buffer.from(module.replace(oldSelection, newSelection)).toString("base64");
+		forwardCheck(isDeepStrictEqual(replacement, newSecret), "unrelated immutable configuration file changed");
+		const key = (resource: Resource, objects: typeof current) => [...objects].find(([, value]) => value === resource)![0];
+		forwardCheck(!current.has(key(newSecret, rendered)) && !rendered.has(key(oldSecret, current)), "configuration secret name collides");
+		current.delete(key(oldSecret, current));
+		rendered.delete(key(newSecret, rendered));
+		current.set(key(oldDeployment, current), deployment);
+		writes.push({ verb: "create", kind: "Secret", name: newName }, { verb: "patch", kind: "Deployment", name },
+			{ verb: "delete", kind: "Secret", name: oldName });
+	}
+	forwardCheck(isDeepStrictEqual(current, rendered), "rendered diff would change another resource");
+	return { writes, changes };
+}
+
+export function checkForwardSecretCreation(manifest: string, names: string[], dryRun: (secret: Resource) => Resource) {
+	const resources = [...releaseResources(manifest).values()];
+	for (const name of names) {
+		const secret = resources.find(item => item.kind === "Secret" && item.metadata.name === name);
+		forwardCheck(secret?.immutable === true, "candidate immutable Secret is missing");
+		const expected: Resource = {
+			...secret,
+			metadata: {
+				...secret.metadata,
+				namespace: "agent-infra",
+				labels: { ...secret.metadata.labels, "app.kubernetes.io/managed-by": "Helm" },
+				annotations: { ...secret.metadata.annotations, "meta.helm.sh/release-name": "agent-infra",
+					"meta.helm.sh/release-namespace": "agent-infra" },
+			},
+		};
+		const actual = dryRun(expected);
+		for (const field of ["uid", "resourceVersion", "creationTimestamp", "managedFields"] as const)
+			Reflect.deleteProperty(actual.metadata, field);
+		forwardCheck(isDeepStrictEqual(actual, expected), "server admission changed the approved immutable Secret");
+	}
+}
+
+export function requireForwardLiveDiff(raw: string, scope?: ReturnType<typeof requireForwardManifest>) {
+	const entries: any[] = JSON.parse(raw);
+	const writes = scope?.writes ?? [];
+	forwardCheck(Array.isArray(entries) && entries.length === writes.length && writes.every(write =>
+		entries.filter(entry => entry.kind === write.kind && entry.name === write.name && entry.namespace === "agent-infra" &&
+			entry.changesSuppressed !== true && entry.changeType === { create: "ADD", patch: "MODIFY", delete: "REMOVE" }[write.verb]).length === 1),
+		"native Helm diff disagrees with the declared write set");
+	for (const entry of entries.filter(entry => entry.changeType === "MODIFY")) {
+		const changes = scope!.changes.filter(change => change.name === entry.name);
+		forwardCheck(Array.isArray(entry.changes) && entry.changes.length === changes.length &&
+			changes.every(change => entry.changes.filter((field: any) => field.change === "replace" && field.field === change.field &&
+				change.path.test(field.path) && field.oldValue === change.from && field.newValue === change.to).length === 1),
+			"native Helm diff changed an unrelated deployment field");
+	}
+}
+
+export function forwardTargets(values: HelmValues,
+	items: PublicationPlanItem[], prepared: Preparation, batch: ForwardReadback): PublicationPlanItem[] {
+	const initial = [prepared.originals[0]!, prepared.newPublication, prepared.originals[2]!, prepared.originals[3]!];
+	const observed = forwardSelectedStates(batch);
+	const ids = values?.automaticTemplatePublication?.publicationIds;
+	forwardCheck(items.length === forwardTemplates.length && items.every((item, index) => item.templateId === forwardTemplates[index] &&
+		item.publicationId === initial[index]!.publicationId && item.publicationId === ids?.[item.templateId] &&
+		!item.change && !item.retiring && !item.replacing && !item.successorOf), "adopted publication targets differ from the approved selection");
+	return items.map((item, index) => ({
+		...item,
+		validationRef: observed[index]!.validationRef,
+		...(index !== 0 && { expectedPreviousPublicationId: initial[index]!.catalogId }),
+	}));
+}
+
+export const forwardSelectedStates = (batch: ForwardReadback) =>
+	[batch.originals[0]!, batch.candidate, batch.originals[2]!, batch.originals[3]!];
+
+type Request = ReturnType<typeof publicationPhaseRequest>;
+export async function executeForwardBatch(
+	targets: PublicationPlanItem[],
+	read: () => Promise<ForwardReadback>,
+	request: Request,
+	observe: (event: ForwardReceipt["publications"][number]) => void,
+) {
+	let batch = await read();
+	forwardCheck(targets.length === 4 && forwardSelectedStates(batch).every((state, index) =>
+		state.publicationId === targets[index]?.publicationId && (state.status !== "prepared" || state.workerReady)),
+		"API and Worker did not adopt the full batch");
+	for (const [index, target] of targets.entries()) {
+		const state = forwardSelectedStates(batch)[index]!;
+		const event = (action: ForwardReceipt["publications"][number]["action"]) => observe({ publicationId: target.publicationId, action });
+		if (state.status !== "prepared") {
+			event("observed");
+			continue;
+		}
+		event("attempted");
+		try {
+			const reply = await request("activate", target);
+			forwardCheck(!("waitingForWorker" in reply) && reply.publicationId === target.publicationId &&
+				["active", "partial", "completed"].includes(reply.status), "activation response is unconfirmed");
+		} catch {
+			// The write may have committed. Reconcile only the original ID, in the same batch.
+		}
+		try {
+			batch = await read();
+			forwardCheck(started(forwardSelectedStates(batch)[index]!), "activation is still unconfirmed");
+			event("confirmed");
+		} catch (error) {
+			event("unconfirmed");
+			throw error;
+		}
+	}
+	return batch;
+}

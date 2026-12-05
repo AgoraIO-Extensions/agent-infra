@@ -122,15 +122,25 @@ test("the mounted administrator reader isolates startup output and accepts only 
 			begin: (mode, read) => {
 				assert.equal(mode, "isolation level repeatable read read only");
 				return read(async (sql, ...params) => {
-					assert.match(sql[0].trim(), /^(set local|select) /);
-					return rows.filter(({ binding }) => binding.publicationId === params[0] && binding.templateId === params[1]);
+					const query = sql.join("?").trim();
+					assert.match(query, /^(set local|select) /);
+					const record = rows.find(({ binding }) => binding.publicationId === params[0]);
+					if (query.startsWith("select template_id")) return record ? [{ template_id: record.binding.templateId }] : [];
+					if (query.startsWith("select count(*)::int as revocations")) return [{ revocations: 0, originalAdministrator: true }];
+					if (query.startsWith("select id from platform.outbox_items")) return [];
+					if (query.startsWith("select status,count(*)")) return [];
+					return record?.binding.templateId === params[1] ? [record] : [];
 				});
 			},
 			end: async () => {},
 		});`,
 	);
 	const newId = "next-codex";
-	const read = (operatorIds, priorOperatorIds = [approver, "other-admin"]) => {
+	const read = (
+		operatorIds,
+		priorOperatorIds = [approver, "other-admin"],
+		forward = false,
+	) => {
 		const oldBinding = { ...rows[1].binding, operatorIds: priorOperatorIds };
 		const originals = rows.with(1, {
 			...rows[1],
@@ -139,7 +149,6 @@ test("the mounted administrator reader isolates startup output and accepts only 
 				JSON.stringify({ binding: oldBinding, approvedBy: approver }),
 			),
 		});
-		write("rows.json", JSON.stringify(originals));
 		const binding = {
 			...oldBinding,
 			publicationId: newId,
@@ -153,6 +162,30 @@ test("the mounted administrator reader isolates startup output and accepts only 
 					}),
 				),
 		};
+		const persisted = forward
+			? [
+					...originals,
+					{
+						...originals[1],
+						binding,
+						requestDigest: hash(
+							JSON.stringify({ binding, approvedBy: approver }),
+						),
+						workerReady: false,
+						activations: 0,
+						preparations: 1,
+						outbox: 0,
+					},
+				]
+			: originals;
+		if (forward)
+			for (const row of persisted) {
+				row.workerReady ??= row.binding.publicationId !== newId;
+				row.activations ??= 0;
+				row.preparations ??= 1;
+				row.outbox ??= 0;
+			}
+		write("rows.json", JSON.stringify(persisted));
 		const material = {
 			issuer: "fixture",
 			keyVersion: "fixture",
@@ -184,6 +217,7 @@ test("the mounted administrator reader isolates startup output and accepts only 
 					items,
 					newId,
 					configurationSha256: hash(configuration),
+					...(forward && { forward: true }),
 				}),
 			},
 		);
@@ -198,6 +232,33 @@ test("the mounted administrator reader isolates startup output and accepts only 
 				JSON.parse(approved.stdout).authoritySha256,
 				/^[0-9a-f]{64}$/u,
 			);
+		},
+	);
+	await t.test(
+		"the same deployed reader reads five durable operations without signing a status request",
+		() => {
+			const result = read([approver], [approver], true);
+			assert.equal(result.status, 0, result.stderr);
+			const receipt = JSON.parse(result.stdout);
+			assert.equal(receipt.originals.length, 4);
+			assert.deepEqual(receipt.candidate.counts, {
+				pending: 0,
+				unknown: 0,
+				applied: 0,
+				rejected: 0,
+			});
+			assert.equal(receipt.candidate.catalogId, "prior-codex");
+			assert.equal(receipt.candidate.operationId, null);
+			assert.equal(receipt.candidate.revocations, 0);
+			assert.notEqual(
+				receipt.candidate.validationRef,
+				receipt.originals[1].validationRef,
+			);
+			assert.equal(
+				receipt.candidate.validationRef,
+				receipt.references[1].actual,
+			);
+			assert.ok(receipt.authorityFileSha256);
 		},
 	);
 	await t.test(

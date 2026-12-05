@@ -79,6 +79,26 @@ Apply 再以最多 25 分钟只读查询该 ID，核对原四项与冻结基线�
 并回读新记录的 prepared、WorkerReady 和计数。准备成功以当前 Apply 的最终验证与原生回执为准。
 Helm 升级失败时，回执另记已采用基线恢复情况及候选 ConfigMap 是否残留。没有可读证据时标记为未确认。
 
+## 标准模板前进发布
+
+管理员准备完成后，发布负责人将已评审的 `agent-infra/environments/prod/publication-forward.json` 和
+`agent-infra/values-prod.yaml` 变更合入部署仓库。声明绑定管理员准备 run/attempt、实装 Helm revision、
+App source、SDK digest 和前后 Codex ID。私有 values 只切换 Codex 自动选择，并记录准备阶段已经采用的管理员 ID 列表。
+
+```bash
+gh workflow run deploy-production.yml --ref main -f command=deploy -f publication_forward=true
+```
+
+Plan 从正式准备回执和各就绪 API 的实际目录建立前序，核对现有四项和新 Codex 的绑定及原测量。
+Apply 经过 `production-approval` 后复核同一计划，只升级已审的 API 与 Worker 配置，沿正常 Helm 迁移 hooks。
+新选择就绪后，执行器通过既有签名 API 激活仍处于 prepared 的 Codex 新 ID、OpenCode 和 Pi。已开始的发布
+从原操作回读，响应丢失时按原 ID 对账。再次派发时，已采用、匹配原计划的 Helm revision 无需再次升级。
+
+收到 `The new Codex catalog is verified. The original administrator may now revoke the displaced Codex ID through its retained Exact route.`
+后，原管理员经已实装的 Exact 路径提交一次撤销。路径见 Plan 回执的 `forwardPublication.revokePath`。
+响应不明时回查原记录。Apply 最多等待 25 分钟，并核对撤销审计、旧绑定和各发布的终态，再完成只读 verify。
+部分失败与最终 verify 分列于 Apply 回执。
+
 ## 历史撤销回执 bundle
 
 Connection 发布负责人按[历史回执合同](../../docs/architecture/SPEC-connection-historical-revocation-receipt.md#3-受控交付与-platform-归档)
