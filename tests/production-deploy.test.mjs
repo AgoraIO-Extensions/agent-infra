@@ -1193,9 +1193,43 @@ test("protected deploy recovery uses the real CLI and only activates original pr
 	const onlyPosts = () =>
 		h.recovery.httpCalls().filter((line) => line.startsWith("POST "));
 	assert.deepEqual(onlyPosts(), []);
+	assert.deepEqual(
+		h.recovery.readerCalls(),
+		[1, 2].flatMap((index) => {
+			const pod = `agent-infra-api-fixture-${index}`;
+			return [
+				[pod, "begin", "isolation level repeatable read read only"],
+				...["claude", "codex", "opencode", "pi"].map((template) => [
+					pod,
+					"read",
+					`next-${template}`,
+					template,
+				]),
+				[pod, "end"],
+			];
+		}),
+	);
+	const validationFile = h.recovery.mountedValidation(2, "pi");
+	const approvedValidation = readFileSync(validationFile, "utf8");
+	const changedValidation = JSON.parse(approvedValidation);
+	changedValidation.adoption.provenance.preflightFileSha256 = "f".repeat(64);
+	writeFileSync(validationFile, JSON.stringify(changedValidation));
+	assert.equal(
+		h.run("apply", apply),
+		1,
+		"only the second Pod reads different Pi validation bytes",
+	);
+	assert.deepEqual(onlyPosts(), []);
+	assert.equal(h.receipt().recovery.verify, "not-run");
+	writeFileSync(validationFile, approvedValidation);
 	const verifyCalls = () =>
 		h.calls().filter((line) => line === "deploy.sh prod verify");
-	for (const drift of ["validation", "catalog", "pod-template", "permission"]) {
+	for (const drift of [
+		"catalog",
+		"pod-template",
+		"node-selector",
+		"permission",
+	]) {
 		assert.equal(h.run("apply", { ...apply, RECOVERY_DRIFT: drift }), 1, drift);
 		assert.deepEqual(onlyPosts(), [], drift);
 		assert.equal(h.receipt().recovery.verify, "not-run", drift);

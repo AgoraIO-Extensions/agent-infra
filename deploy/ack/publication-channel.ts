@@ -28,7 +28,7 @@ type Resource = {
 	data?: Record<string, string>;
 	immutable?: boolean;
 	status?: { observedGeneration?: number; updatedReplicas?: number; readyReplicas?: number; replicas?: number };
-	spec?: { type?: string; selector?: Record<string, string>; replicas?: number; ports?: Port[]; template?: { spec: { containers: Sidecar[]; volumes?: Volume[] } } };
+	spec?: { type?: string; selector?: Record<string, string>; replicas?: number; ports?: Port[]; template?: { spec: { containers: Sidecar[]; initContainers?: Sidecar[]; volumes?: Volume[]; serviceAccount?: string; serviceAccountName?: string } } };
 };
 type Release = { version: number; info: { status: string; description?: string }; manifest: string; policy: ReturnType<typeof renderedPolicy>; values: unknown };
 type Objects = [Resource, Resource, Resource];
@@ -118,75 +118,93 @@ function closeToManifest(actual: unknown, expected: unknown): boolean {
 	return typeof actual === "object" && actual !== null && Object.entries(expected).every(([key, value]) => closeToManifest((actual as Record<string, unknown>)[key], value));
 }
 
-function canonicalDefault(path: string[], value: unknown, root: any): boolean {
-	const leaf = path.at(-1);
-	if (path.join(".") === "spec.template.metadata.creationTimestamp") return value === null;
-	if (path[0] === "metadata" && path[1] === "namespace") return typeof value === "string" && value.length > 0;
-	if (path[0] === "metadata" && path[1] === "annotations") {
+const exactPath = (path: string[], ...fields: string[]) =>
+	path.length === fields.length && path.every((field, index) => field === fields[index]);
+const arrayIndex = (index: string | undefined) => typeof index === "string" && /^(?:0|[1-9]\d*)$/u.test(index);
+const podDefaults = {
+	restartPolicy: "Always", terminationGracePeriodSeconds: 30, dnsPolicy: "ClusterFirst",
+	schedulerName: "default-scheduler", enableServiceLinks: true, preemptionPolicy: "PreemptLowerPriority",
+	priority: 0, hostNetwork: false, hostPID: false, hostIPC: false, shareProcessNamespace: false,
+};
+const containerDefaults = { terminationMessagePath: "/dev/termination-log", terminationMessagePolicy: "File" };
+const probeDefaults = { failureThreshold: 3, successThreshold: 1, timeoutSeconds: 1, periodSeconds: 10 };
+const objectDefault = (defaults: Record<string, unknown>, key: string, value: unknown) =>
+	Object.hasOwn(defaults, key) && isDeepStrictEqual(defaults[key], value);
+const emptyObject = (value: unknown) => value !== null && typeof value === "object" &&
+	!Array.isArray(value) && Object.keys(value).length === 0;
+
+function canonicalDefault(path: string[], value: unknown, root: Resource): boolean {
+	if (exactPath(path, "metadata", "namespace")) return value === namespace;
+	if (path.length === 3 && path[0] === "metadata" && path[1] === "annotations") {
 		if (path[2] === "meta.helm.sh/release-name") return value === namespace;
 		if (path[2] === "meta.helm.sh/release-namespace") return value === namespace || value === "agent-infra-helm-history";
-		if (path[2] === "deployment.kubernetes.io/revision") return typeof value === "string" && /^[1-9]\d*$/u.test(value);
+		if (root.kind === "Deployment" && path[2] === "deployment.kubernetes.io/revision")
+			return typeof value === "string" && /^[1-9]\d*$/u.test(value);
 	}
-	if (["clusterIP", "clusterIPs", "ipFamilies"].includes(leaf ?? "")) return typeof value === "string" || Array.isArray(value);
-	if (leaf === "ipFamilyPolicy") return value === "SingleStack";
-	if (leaf === "internalTrafficPolicy") return value === "Cluster";
-	if (leaf === "sessionAffinity") return value === "None";
-	if (leaf === "sessionAffinityConfig") return false;
-	if (leaf === "protocol") return value === "TCP";
-	if (leaf === "failureThreshold") return value === 3;
-	if (leaf === "successThreshold") return value === 1;
-	if (leaf === "timeoutSeconds") return value === 1;
-	if (leaf === "periodSeconds") return value === 10;
-	if (leaf === "scheme") return value === "HTTP";
-	if (leaf === "imagePullPolicy") {
-		const group = path.includes("initContainers") ? "initContainers" : "containers";
-		const index = Number(path[path.indexOf(group) + 1]);
-		const image = root?.spec?.template?.spec?.[group]?.[index]?.image;
-		const latest = typeof image === "string" && !image.includes("@") && (!image.includes(":") || image.endsWith(":latest"));
-		return latest ? value === "Always" : value === "IfNotPresent";
+	if (root.kind === "Service" && path.length === 2 && path[0] === "spec") {
+		if (path[1] === "clusterIP") return typeof value === "string";
+		if (path[1] === "clusterIPs" || path[1] === "ipFamilies") return Array.isArray(value);
+		return objectDefault({ ipFamilyPolicy: "SingleStack", internalTrafficPolicy: "Cluster", sessionAffinity: "None" }, path[1]!, value);
 	}
-	if (leaf === "terminationMessagePath") return value === "/dev/termination-log";
-	if (leaf === "terminationMessagePolicy") return value === "File";
-	if (leaf === "apiVersion") return value === "v1";
-	if (leaf === "defaultMode") return value === 420;
-	if (leaf === "restartPolicy") return value === "Always";
-	if (leaf === "terminationGracePeriodSeconds") return value === 30;
-	if (leaf === "dnsPolicy") return value === "ClusterFirst";
-	if (leaf === "schedulerName") return value === "default-scheduler";
-	if (leaf === "enableServiceLinks") return value === true;
-	if (leaf === "preemptionPolicy") return value === "PreemptLowerPriority";
-	if (leaf === "priority") return value === 0;
-	if (["hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace", "paused"].includes(leaf ?? "")) return value === false;
-	if (leaf === "revisionHistoryLimit") return value === 10;
-	if (leaf === "progressDeadlineSeconds") return value === 600;
-	if (leaf === "minReadySeconds") return value === 0;
-	return false;
+	if (root.kind !== "Deployment") return false;
+	if (path.length === 2 && path[0] === "spec")
+		return objectDefault({ paused: false, revisionHistoryLimit: 10, progressDeadlineSeconds: 600, minReadySeconds: 0 }, path[1]!, value);
+	if (exactPath(path, "spec", "template", "metadata", "creationTimestamp")) return value === null;
+	if (!exactPath(path.slice(0, 3), "spec", "template", "spec")) return false;
+	const [group, index, field, ...nested] = path.slice(3);
+	if (group && index === undefined) return objectDefault(podDefaults, group, value);
+	if (!field || !arrayIndex(index)) return false;
+	if (group === "volumes") return ["configMap", "secret", "projected", "downwardAPI"].includes(field) &&
+		exactPath(nested, "defaultMode") && value === 420;
+	if (group !== "containers" && group !== "initContainers") return false;
+	if (nested.length === 0) {
+		if (field === "resources" || field === "securityContext") return emptyObject(value);
+		if (field !== "imagePullPolicy") return objectDefault(containerDefaults, field, value);
+		const image = root.spec?.template?.spec?.[group]?.[Number(index)]?.image;
+		if (typeof image !== "string") return false;
+		const imageName = image.split("/").at(-1)!;
+		const latest = !image.includes("@") && (!imageName.includes(":") || imageName.endsWith(":latest"));
+		return value === (latest ? "Always" : "IfNotPresent");
+	}
+	if (field === "ports") return arrayIndex(nested[0]) && exactPath(nested.slice(1), "protocol") && value === "TCP";
+	if (field === "env") return arrayIndex(nested[0]) && exactPath(nested.slice(1), "valueFrom", "fieldRef", "apiVersion") && value === "v1";
+	if (!["startupProbe", "livenessProbe", "readinessProbe"].includes(field)) return false;
+	return nested.length === 1 ? objectDefault(probeDefaults, nested[0]!, value) :
+		exactPath(nested, "httpGet", "scheme") && value === "HTTP";
 }
 
-function stripMissingDefaults(value: any, expected: any, path: string[] = [], root: any = value, deploymentTemplate = false) {
+function stripMissingDefaults(value: any, expected: any, path: string[] = [], root: Resource = value) {
 	if (!value || typeof value !== "object") return;
 	for (const key of Object.keys(value)) {
 		const next = [...path, key];
-		if (!expected || !Object.hasOwn(expected, key)) {
-			if (canonicalDefault(next, value[key], root)) {
-				delete value[key];
-				continue;
-			}
-			stripMissingDefaults(value[key], undefined, next, root, deploymentTemplate);
-			const knownEmpty = ["resources", "securityContext"].includes(key) && (path.includes("containers") || path.includes("initContainers"));
-			if ((!deploymentTemplate || knownEmpty) && value[key] && typeof value[key] === "object" && !Object.keys(value[key]).length) delete value[key];
-		} else {
-			stripMissingDefaults(value[key], expected?.[key], next, root, deploymentTemplate);
+		const absent = !expected || !Object.hasOwn(expected, key);
+		if (absent && canonicalDefault(next, value[key], root)) {
+			delete value[key];
+			continue;
 		}
+		if (absent && !exactPath(next, "metadata", "annotations")) continue;
+		stripMissingDefaults(value[key], expected?.[key], next, root);
+		if (absent && emptyObject(value[key])) delete value[key];
 	}
+}
+
+function deploymentServiceAccount(resource: Resource) {
+	const pod = resource.spec?.template?.spec;
+	if (!pod || typeof pod.serviceAccount !== "string" || !pod.serviceAccount ||
+		(pod.serviceAccountName !== undefined && pod.serviceAccountName !== pod.serviceAccount)) return;
+	pod.serviceAccountName = pod.serviceAccount;
+	delete pod.serviceAccount;
 }
 
 export function matchesDeploymentTemplate(actual: Resource, expected: Resource): boolean {
 	if (!actual.spec?.template || !expected.spec?.template || actual.spec.replicas !== expected.spec.replicas ||
 		!isDeepStrictEqual(actual.spec.selector, expected.spec.selector)) return false;
 	const live = structuredClone(actual);
-	stripMissingDefaults(live.spec!.template, expected.spec.template, ["spec", "template"], live, true);
-	return isDeepStrictEqual(live.spec!.template, expected.spec.template);
+	const rendered = structuredClone(expected);
+	deploymentServiceAccount(live);
+	deploymentServiceAccount(rendered);
+	stripMissingDefaults(live.spec!.template, rendered.spec!.template, ["spec", "template"], live);
+	return isDeepStrictEqual(live.spec!.template, rendered.spec!.template);
 }
 
 function immutableProjection(resource: Resource, kind: string, expected?: Resource): unknown {
@@ -199,12 +217,15 @@ function immutableProjection(resource: Resource, kind: string, expected?: Resour
 	delete value.status;
 	if (kind === "ConfigMap") delete value.data?.["nginx.conf"];
 	if (kind === "Deployment") {
+		deploymentServiceAccount(value as Resource);
 		const containers = value.spec?.template?.spec?.containers ?? [];
 		const sidecar = containers.find((container: Sidecar) => container.name === sidecarName);
 		if (sidecar) delete sidecar.ports;
 	}
 	if (kind === "Service") delete value.spec?.ports;
-	stripMissingDefaults(value, expected ?? value);
+	const reference = expected ? structuredClone(expected) : value as Resource;
+	if (kind === "Deployment") deploymentServiceAccount(reference);
+	stripMissingDefaults(value, reference);
 	return value;
 }
 

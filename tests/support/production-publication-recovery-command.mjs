@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -66,30 +68,37 @@ switch (tool) {
 		)
 			send({ items: f.pods });
 		else if (cmd.includes("exec -i agent-infra-api-fixture-")) {
-			const script = args.at(-1);
-			assert.match(script, /isolation level repeatable read read only/u);
-			assert.match(script, /p\.id = \$\{pin\.publicationId\}/u);
-			const pins = JSON.parse(readFileSync(0, "utf8"));
-			assert.deepEqual(
-				pins.map((pin) => pin.publicationId),
-				f.records.map((row) => row.binding.publicationId),
+			const pod = args[args.indexOf("exec") + 2];
+			const loader = fileURLToPath(
+				new URL("./production-publication-reader-pod.mjs", import.meta.url),
 			);
-			const state = JSON.parse(readFileSync(f.stateFile, "utf8"));
-			send(
-				f.records.map(({ binding }, i) => ({
-					publicationId: binding.publicationId,
-					validationRef:
-						drift === "validation" && i === 3
-							? `template-${"f".repeat(64)}`
-							: binding.validationRef,
-					catalogId:
-						drift === "catalog" && i === 3
-							? "wrong-predecessor"
-							: state[binding.publicationId] === "prepared"
-								? binding.expectedPreviousPublicationId
-								: binding.publicationId,
-				})),
+			const child = spawnSync(
+				process.execPath,
+				[
+					"--import",
+					loader,
+					"--input-type=module-typescript",
+					"-e",
+					args.at(-1),
+				],
+				{
+					env: {
+						...process.env,
+						NODE_OPTIONS: "",
+						RECOVERY_FIXTURE: file,
+						RECOVERY_POD_ROOT: join(f.root, pod),
+						RECOVERY_POD_NAME: pod,
+						PLATFORM_API_CONFIGURATION_MODULE:
+							"file:///app/deployment/configuration.mjs",
+						PLATFORM_DATABASE_URL: "postgres://fixture.invalid/catalog",
+					},
+					input: readFileSync(0),
+					encoding: "utf8",
+				},
 			);
+			process.stdout.write(child.stdout ?? "");
+			process.stderr.write(child.stderr ?? "");
+			process.exitCode = child.status ?? 1;
 		} else if (cmd.includes("get ConfigMap fixture-ca"))
 			send({ data: { "ca.crt": "-----BEGIN CERTIFICATE-----" } });
 		else if (cmd.includes("get Secret fixture-authority"))
@@ -115,6 +124,12 @@ switch (tool) {
 				};
 				resource.spec.template.spec.restartPolicy = "Always";
 				resource.spec.template.spec.dnsPolicy = "ClusterFirst";
+				if (resource.metadata.name === "agent-infra-worker") {
+					resource.spec.template.spec.serviceAccount = "fixture-worker";
+					if (drift === "node-selector")
+						resource.spec.template.spec.nodeSelector.schedulerName =
+							"default-scheduler";
+				}
 				if (
 					drift === "pod-template" &&
 					resource.metadata.name === "agent-infra-worker"

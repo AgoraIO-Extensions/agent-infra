@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { stringify } from "yaml";
@@ -62,21 +62,72 @@ export function createRecoveryFixture({
 		"worker/execution-capacity-profiles.json": b64({}),
 		[`evidence/capacity/${digest("{}")}.json`]: b64({}),
 	};
-	for (const templateId of templates) {
+	const validationContext = {
+		sourceCommit: current.source.sha,
+		clusterUid: "fixture-cluster",
+		namespace: "agent-infra",
+		namespaceUid: "fixture-namespace",
+		installationId: "fixture-installation",
+	};
+	const registrations = templates.map((templateId) => {
 		const imageDigest =
 			current.manifests["templates-amd64"].images[templateId].digest;
-		const bytes = b64({
+		const driver = templateId === "opencode" ? "acp" : templateId;
+		const modelBinding = {
+			templateId,
+			imageDigest,
+			driver,
+			protocol:
+				templateId === "codex"
+					? "openai-responses-v1"
+					: "anthropic-messages-v1",
+		};
+		return {
+			templateId,
+			imageDigest,
+			modelBinding,
+			configurationRevision: "revision-" + templateId,
+		};
+	});
+	const expectedRefs = {};
+	for (const registration of registrations) {
+		const { templateId, imageDigest, modelBinding, configurationRevision } =
+			registration;
+		const candidate = {
+			schemaVersion: 1,
+			templateId,
+			sourceCommit: validationContext.sourceCommit,
+			imageDigest,
+			driver: modelBinding.driver,
+			configurationRevision,
+			status: "passed",
+			evidenceKind: "real-runtime-model",
+			executionId: "fixture-execution",
+			modelId: "fixture-model",
+			validatedAt: 100,
+			validUntil: 1_000,
+		};
+		const validation = {
 			schemaVersion: 2,
-			candidate: {
-				templateId,
-				imageDigest,
-				configurationRevision: "revision-" + templateId,
+			kind: "adopted-template-validation",
+			candidate,
+			adoption: {
+				adoptedAt: 500,
+				candidatePayloadSha256: digest(JSON.stringify(candidate)),
+				provenance: {
+					candidateFileSha256: "b".repeat(64),
+					preflightFileSha256: "c".repeat(64),
+				},
+				target: validationContext,
 			},
-			adoption: { target: { installationId: "fixture-installation" } },
-		});
+		};
+		const readiness = digest(JSON.stringify([modelBinding, validation]));
+		expectedRefs[templateId] =
+			"template-" +
+			digest(JSON.stringify({ registration, validation: readiness }));
 		const name = `template-validation-${templateId}.json`;
-		liveConfiguration.api[name] = bytes;
-		files[`api/${name}`] = bytes;
+		liveConfiguration.api[name] = b64(validation);
+		files[`api/${name}`] = liveConfiguration.api[name];
 		for (const artifact of ["preflight", "candidate"])
 			files[`evidence/template-validation/${templateId}/${artifact}.json`] =
 				b64({});
@@ -167,6 +218,10 @@ export function createRecoveryFixture({
 					metadata: { labels: selector },
 					spec: {
 						containers,
+						...(component === "worker" && {
+							nodeSelector: { "agora.io/compute": "eci" },
+							serviceAccountName: "fixture-worker",
+						}),
 						...(component !== "web" && {
 							volumes: [
 								{
@@ -403,7 +458,7 @@ export function createRecoveryFixture({
 			targetImageDigest: current.manifests["templates-amd64"].images[id].digest,
 			catalogRevision: "revision-" + id,
 			deploymentRef: "fixture-installation",
-			validationRef: `template-${String(index + 1).repeat(64)}`,
+			validationRef: expectedRefs[id],
 			servicePrincipalRef: "fixture-service",
 			authorizationRevision: "fixture-authority",
 			expiresAt: "2099-01-01T00:00:00.000Z",
@@ -414,6 +469,36 @@ export function createRecoveryFixture({
 		issuer: "fixture",
 		keyVersion: "fixture-v1",
 	}));
+	for (const {
+		metadata: { name },
+	} of pods) {
+		const mount = join(root, name);
+		const db = join(mount, "platform-store", "node_modules", "postgres");
+		mkdirSync(db, { recursive: true });
+		json(join(mount, "platform-store", "package.json"), {});
+		copyFileSync(
+			new URL("./production-publication-reader-db.cjs", import.meta.url),
+			join(db, "index.js"),
+		);
+		copyFileSync(
+			new URL("./production-publication-reader-config.mjs", import.meta.url),
+			join(mount, "configuration.mjs"),
+		);
+		json(
+			join(mount, "registrations.json"),
+			registrations.map((registration) => ({
+				...registration,
+				validationContext,
+			})),
+		);
+		for (const templateId of templates) {
+			const file = `template-validation-${templateId}.json`;
+			writeFileSync(
+				join(mount, file),
+				Buffer.from(liveConfiguration.api[file], "base64"),
+			);
+		}
+	}
 	const stateFile = join(root, "publication-state.json");
 	json(
 		stateFile,
@@ -459,5 +544,13 @@ export function createRecoveryFixture({
 				: `node ${JSON.stringify(remote)} ${JSON.stringify(fixture)} ${name} "$@"\nrc=$?\n[[ "$rc" == 88 ]] || exit "$rc"\n${body}`,
 		env: { NODE_OPTIONS: "--import=" + http, RECOVERY_FIXTURE: fixture },
 		httpCalls: () => actual("publication-http.log"),
+		readerCalls: () =>
+			actual("publication-reader.log").map((line) => JSON.parse(line)),
+		mountedValidation: (index, template) =>
+			join(
+				root,
+				`agent-infra-api-fixture-${index}`,
+				`template-validation-${template}.json`,
+			),
 	};
 }
