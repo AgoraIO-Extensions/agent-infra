@@ -33,8 +33,9 @@ aa4439、生产 Sub2API 或其他 Agent 的资源。
 1. 集群安装者沿 [ACK 部署执行器的安装路径](../PRODUCTION-DEPLOY.md#一次性配置)
    使用已评审公共 main 的独立装配声明。以现有 ACK runner scale set、
    Kubernetes API CA 和 OIDC audience 为基线，配置只允许 main 的
-   `ack-4438-receivers` GitHub Environment。OIDC 主体使用本仓库的组织和仓库
-   不可变 ID，沿 API Server 当前映射规则绑定这一 Environment。安装者将
+   `ack-4438-receivers` GitHub Environment。API Server 将 OIDC 主体映射为
+   `github:repo:AgoraIO-Extensions@<owner-id>/agent-infra@<repo-id>:environment:ack-4438-receivers`。
+   RBAC、准入、执行器的 `whoami` 和创建审计均核对该完整用户名。安装者将
    原 namespace UID 固定在装配准入和工作流的受保护绑定中。
 2. 安装者检查现有配额能同时容纳两个认证 Secret、一个 TLS Secret 和一个
    证书签发或轮换的临时 Key Secret。缺少余量时暂停装配，由集群安装者核定

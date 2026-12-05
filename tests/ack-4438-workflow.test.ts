@@ -76,6 +76,37 @@ test("executor rejects unprotected, non-main and foreign workflow sources before
 	);
 });
 
+test("installer binds the exact ACK-mapped OIDC username in RBAC and admission", () => {
+	const canonical =
+		"github:repo:AgoraIO-Extensions@10/agent-infra@20:environment:ack-4438-receivers";
+	const uid = "12345678-1234-1234-1234-123456789abc";
+	const bundle = bootstrapObjects(uid, writerIdentity("10", "20"));
+	const bindings = bundle.filter((object) => "subjects" in object);
+	assert.equal(bindings.length, 3);
+	for (const { subjects } of bindings) {
+		assert.deepEqual(subjects, [
+			{
+				apiGroup: "rbac.authorization.k8s.io",
+				kind: "User",
+				name: canonical,
+			},
+		]);
+	}
+	const policies = bundle.filter(
+		(object) => "spec" in object && object.kind === "ValidatingAdmissionPolicy",
+	);
+	assert.equal(policies.length, 6);
+	for (const policy of policies) {
+		assert.ok("spec" in policy && "matchConditions" in policy.spec);
+		assert.deepEqual(policy.spec.matchConditions, [
+			{
+				name: "dedicated-oidc",
+				expression: `request.userInfo.username == ${JSON.stringify(canonical)}`,
+			},
+		]);
+	}
+});
+
 test("installer render binds only non-secret writer operations and the fixed candidate", () => {
 	const writer = writerIdentity("10", "20");
 	const uid = "12345678-1234-1234-1234-123456789abc";

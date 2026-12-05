@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { writerIdentity } from "../deploy/ack/external-service-acceptance/bootstrap.ts";
 import {
 	type Declaration,
 	type Descriptor,
@@ -230,12 +231,14 @@ test("metadata audit binds the server UID and permits cleanup only for the pendi
 	const created = live.get(resourceId(target));
 	assert.ok(created);
 	const path = restPath(target);
-	const writer = "dedicated-test-writer";
+	const canonical =
+		"github:repo:AgoraIO-Extensions@10/agent-infra@20:environment:ack-4438-receivers";
+	const writer = writerIdentity("10", "20");
 	const event = {
 		level: "Metadata",
 		verb: "create",
 		stage: "ResponseComplete",
-		user: { username: writer },
+		user: { username: canonical },
 		responseStatus: { code: 201 },
 		auditID: "12345678-1234-1234-1234-123456789abc",
 		requestURI: `${path.slice(0, path.lastIndexOf("/"))}?fieldManager=${createFieldManager(original.run)}`,
@@ -259,6 +262,7 @@ test("metadata audit binds the server UID and permits cleanup only for the pendi
 				"other-run",
 			),
 		},
+		{ user: { username: canonical.slice("github:".length) } },
 		{ user: { username: "other-identity" } },
 		{ impersonatedUser: { username: "unexpected-identity" } },
 		{ annotations: {}, responseObject: created },

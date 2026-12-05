@@ -28,7 +28,7 @@ export const createdObjectAuditKey = (kind: ObjectKind) =>
 export function writerIdentity(ownerId: string, repositoryId: string) {
 	if (!positiveInteger.test(ownerId) || !positiveInteger.test(repositoryId))
 		throw new Error("ACK_4438_GITHUB_IDS_INVALID");
-	return `repo:AgoraIO-Extensions@${ownerId}/agent-infra@${repositoryId}:environment:${runnerEnvironment}`;
+	return `github:repo:AgoraIO-Extensions@${ownerId}/agent-infra@${repositoryId}:environment:${runnerEnvironment}`;
 }
 
 const literal = JSON.stringify;
