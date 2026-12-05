@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	startPlatformWorker,
+	startPlatformWorkerFromDeploymentV2,
 	startPlatformWorkerNativeMetadataGatewayServerV1,
 } from "./index.js";
 
@@ -142,6 +143,72 @@ describe("Platform Worker native metadata gateway server", () => {
 			await stopping;
 		}
 	});
+
+	it.each(["caller", "shutdown"] as const)(
+		"waits for a handler even when the %s closes its connection",
+		async (disconnect) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const clientClosed = Promise.withResolvers<void>();
+			const events: string[] = [];
+			const primary = startPlatformWorker({
+				log: () => undefined,
+				nativeMetadataGateway: {
+					port: 0,
+					app: {
+						async fetch() {
+							entered.resolve();
+							await release.promise;
+							events.push("handler finished");
+							return new Response(null, { status: 204 });
+						},
+					},
+					close: async () => {
+						events.push("gateway released");
+					},
+				},
+			});
+			const server = primary.nativeMetadataGatewayServer;
+			if (!server) throw new Error("Missing gateway server");
+			const port = await listeningPort(server);
+			const running = await startPlatformWorkerFromDeploymentV2({
+				startPrimary: () => primary,
+				startWorkload: async () => ({ stop: async () => undefined }),
+				startConversation: async () => ({
+					status: () => "running",
+					stop: async () => undefined,
+				}),
+				startOperations: async () => undefined,
+				closeDeployment: async () => {
+					events.push("shared directory released");
+				},
+			});
+			const client = httpRequest({ host: "127.0.0.1", port });
+			client.on("error", () => undefined);
+			client.once("close", clientClosed.resolve);
+			client.end();
+			await entered.promise;
+			if (disconnect === "caller") {
+				client.destroy();
+				await clientClosed.promise;
+			}
+			const listenerClosed = once(server, "close");
+			const stopping = Promise.all([primary.stop(), running.stop()]);
+			try {
+				await Promise.all([listenerClosed, clientClosed.promise]);
+				expect(events).toEqual([]);
+			} finally {
+				release.resolve();
+				await stopping;
+			}
+			await running.stop();
+			expect(events).toEqual([
+				"handler finished",
+				"gateway released",
+				"shared directory released",
+			]);
+		},
+	);
 
 	it("forwards HTTP requests to the deployment-owned fetch app and closes", async () => {
 		const gateway = startPlatformWorkerNativeMetadataGatewayServerV1({

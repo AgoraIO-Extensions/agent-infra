@@ -22,6 +22,10 @@ import {
 import { build, transform } from "esbuild";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
+	openPostgresTestClient,
+	startPostgresTestDatabase,
+} from "../../../packages/platform-store/src/postgres-test.js";
+import {
 	fakeKubernetesApi,
 	workloadDesiredFixture,
 	workloadTestPolicy,
@@ -105,6 +109,9 @@ beforeAll(async () => {
 		"hostname-route-configuration",
 		"sig-core-sdk-trial",
 		"single-agent-template-binding",
+		"evaluation-data-worker",
+		"evaluation-scoring-worker",
+		"oidc-wecom-identity",
 		"workload-resource-name",
 		"skill-sync-failure",
 	]) {
@@ -655,7 +662,7 @@ export const createProductionSessionSandboxReceiverV1 = (workload, options) => {
 	await writeFile(
 		join(directory, "wecom-deployment.js"),
 		`
-export const createWecomDeploymentCoordinatorV1 = (input) => { globalThis.calls.push('wecom'); globalThis.wecomDatabase = input.databaseUrl; return {}; };
+export const createWecomDeploymentCoordinatorV1 = (input) => { globalThis.calls.push('wecom'); globalThis.wecomDatabase = input.databaseUrl; globalThis.confirmPersonalKey = input.confirmSavedPersonalRelayKey; return {}; };
 `,
 	);
 	// #4199 C2: the real Worker assembly of the exception route.
@@ -698,7 +705,7 @@ export const createWecomDeploymentCoordinatorV1 = (input) => { globalThis.calls.
 globalThis.calls = [];
 try {
  // This deployment fixture has no committed releases in its synthetic database.
- const { PostgresAgentConfigurationQueryV1 } = await import('@agent-infra/platform-store');
+ const { PostgresAgentConfigurationQueryV1, PostgresOidcIdentityStore } = await import('@agent-infra/platform-store');
  PostgresAgentConfigurationQueryV1.prototype.readCommittedTemplateReleases = async () => [];
  const entry = await import('./deployment.mjs');
  if (process.env.RUN_MUTATE_SUPPLY === 'true') {
@@ -799,16 +806,79 @@ try {
    console.log(JSON.stringify({ publication:globalThis.publication ?? null, publications:globalThis.publications ?? null }));process.exit(0);
  }
 
- if (process.env.RUN_EVALUATION === 'true') {
+ if (process.env.RUN_EVALUATION === 'disabled') {
+   const conversation = await entry.createPlatformConversationWorkerOptionsV2(signal);
+   console.log(JSON.stringify({ scoring: workload.evaluationScoring !== undefined, cleanup: workload.evaluation !== undefined }));
+   await conversation.closeDeployment();
+   process.exit(0);
+ }
+ if (process.env.RUN_EVALUATION === 'legacy') {
+   const conversation = await entry.createPlatformConversationWorkerOptionsV2(signal);
+   let candidates;
+   try { await entry.createPlatformSavedKeyCandidatesOptionsV1(signal); }
+   catch (error) { candidates = error.message; }
+   await conversation.closeDeployment();
+   await entry.closePlatformWorkerSharedDeploymentV1();
+   console.log(JSON.stringify({
+     scoring: typeof workload.evaluationScoring?.decryptor.decrypt === 'function',
+     conversation: conversation.relayKeyDecryptor !== undefined,
+     confirmation: globalThis.confirmPersonalKey !== undefined, candidates,
+   }));
+   process.exit(0);
+ }
+ if (process.env.RUN_EVALUATION === 'enabled') {
+   const closeOidcStore = PostgresOidcIdentityStore.prototype.close;
+   let directoryCloses = 0;
+   PostgresOidcIdentityStore.prototype.close = function () {
+     directoryCloses++;
+     return closeOidcStore.call(this);
+   };
    const storage = await import(${JSON.stringify(new URL("../../../packages/object-storage/dist/index.mjs", import.meta.url).href)});
    storage.requireEvaluationObjectStorageV1(workload.evaluation.storage);
-   const source = { serviceId: "relay", serviceRevision: 3, origin: "https://adapter.example.test", executionId: "intent" };
-   const issue = workload.evaluationScoring.issueRelayAuthorization;
-   const issuedFor = await issue(source);
+   const conversation = await entry.createPlatformConversationWorkerOptionsV2(signal);
+   const scoring = workload.evaluationScoring;
+   const binding = { purpose: 'agent-default', subjectId: 'agent-a', keyId: 'fixture-key', keyVersion: 2 };
+   const source = { serviceId: "relay", serviceRevision: 3, origin: "https://adapter.example.test", executionId: "intent", authorizationRef: 'ref', authorizationVersion: 'v2', binding };
+   const encryptedRecord = await scoring.issueRelayAuthorization(source);
+   const valid = await scoring.decryptor.decrypt({ encryptedRecord, expectedBinding: binding });
+   valid.plaintext?.fill(0);
+   const wrongVersion = await scoring.decryptor.decrypt({ encryptedRecord, expectedBinding: { ...binding, keyVersion: 3 } });
+   const wrongPurpose = await scoring.decryptor.decrypt({ encryptedRecord, expectedBinding: { ...binding, purpose: 'personal' } });
    let refusedRevision = false;
-   try { await issue({ ...source, serviceRevision: 4 }); } catch { refusedRevision = true; }
-   console.log(JSON.stringify({issuedFor,refusedRevision,batchSize:workload.evaluation.batchSize,timeoutMs:workload.evaluation.timeoutMs,hasCleanupStorage:typeof workload.evaluation.storage.remove==='function',hasScorer:typeof workload.evaluationScoring?.loadExperimentPolicy==='function',scorerLeaseMs:workload.evaluationScoring?.leaseMs,sharedStorage:workload.evaluationScoring?.storage===workload.evaluation.storage,hasAnalysisPolicy:typeof workload.evaluation.loadAnalysisPolicy==='function'}));
-   workload.evaluation.closeStorage();process.exit(0);
+   try { await scoring.issueRelayAuthorization({ ...source, serviceRevision: 4 }); } catch { refusedRevision = true; }
+   const { createEvaluationScoringWorkerV1 } = await import('./evaluation-scoring-worker.js');
+   const { createEvaluationDataWorkerV1 } = await import('./evaluation-data-worker.js');
+   const worker = createEvaluationScoringWorkerV1({ ...scoring, databaseUrl: workload.databaseUrl });
+   const cleanup = createEvaluationDataWorkerV1({ ...workload.evaluation, databaseUrl: workload.databaseUrl });
+   await worker.runOnce();
+   const endpoint = await scoring.catalog.resolve({ endpointId: 'fixture', catalogRevision: 'fixture-catalog' }, {signal});
+   await conversation.closeDeployment();
+   const sharedDirectoryAvailable = await scoring.directory.resolveUser('absent-user') === null;
+   const directoryClosesBeforeProcessStop = directoryCloses;
+   const closing = worker.close();
+   const sameClose = worker.close() === closing;
+   await closing;
+   const policyReads = [...globalThis.evalPolicyReads];
+   await scoring.loadDataPolicy();
+   await scoring.loadExperimentPolicy();
+   const storageClosesBeforeCleanup = globalThis.evalStorageCloses;
+   await cleanup.close();
+   await entry.closePlatformWorkerSharedDeploymentV1();
+   await entry.closePlatformWorkerSharedDeploymentV1();
+   console.log(JSON.stringify({
+     valid: valid.outcome, wrongVersion: wrongVersion.outcome, wrongPurpose: wrongPurpose.outcome,
+     refusedRevision, sharedDecryptor: scoring.decryptor === conversation.relayKeyDecryptor,
+     sharedDirectory: scoring.directory === conversation.directory,
+     sharedDirectoryAvailable, directoryClosesBeforeProcessStop, directoryCloses,
+     databaseBound: workload.databaseUrl === process.env.PLATFORM_DATABASE_URL && conversation.databaseUrl === workload.databaseUrl,
+     cleanupBatch: workload.evaluation.batchSize, scorerLeaseMs: scoring.leaseMs,
+     catalogEndpoint: endpoint.endpointId,
+     sharedStorage: scoring.storage === workload.evaluation.storage,
+     hasAnalysisPolicy: typeof workload.evaluation.loadAnalysisPolicy === 'function',
+     sameClose, storageClosesBeforeCleanup, storageCloses: globalThis.evalStorageCloses,
+     policyReads, finalPolicyReads: globalThis.evalPolicyReads,
+   }));
+   process.exit(0);
  }
  if (process.env.RUN_FILE_EXCHANGE === 'true') {
    console.log(JSON.stringify(globalThis.fileExchange));
@@ -904,6 +974,7 @@ try {
  console.log(JSON.stringify({ databases: [workload.databaseUrl, conversation.databaseUrl, globalThis.wecomDatabase], calls: globalThis.calls, connection: globalThis.connection, snapshot: globalThis.snapshot ? JSON.parse(globalThis.snapshot) : null, installation: globalThis.installation, snapshots: globalThis.snapshots, installations: globalThis.installations, installationConfigured: typeof conversation.connectionInstallation?.authorize === 'function', ...(process.env.REPORT_ASSOCIATION ? { associationOpens: globalThis.associationSourceOpens, associationCloses: globalThis.associationSourceCloses ?? 0 } : {}) }));
 } catch (error) {
  console.log(JSON.stringify({ error: error.message, calls: globalThis.calls, ...(process.env.REPORT_ASSOCIATION ? { associationOpens: globalThis.associationSourceOpens, associationCloses: globalThis.associationSourceCloses ?? 0 } : {}) }));
+ if (process.env.RUN_EVALUATION === 'enabled') process.exit(1);
  process.exitCode = 1;
 }
 `,
@@ -936,11 +1007,14 @@ it.each(["ownerConnectionBindings", "ownerConnectionBindingConfiguration"])(
 );
 
 const database = "postgresql://database.example.test/platform";
-function run(overrides: Record<string, string | undefined> = {}) {
+function run(
+	overrides: Record<string, string | undefined> = {},
+	timeout = 10_000,
+) {
 	return spawnSync(process.execPath, [join(directory, "run.mjs")], {
 		encoding: "utf8",
 		// Loading the deployment graph can exceed five seconds on a cold CI runner.
-		timeout: 10_000,
+		timeout,
 		env: {
 			...process.env,
 			PLATFORM_DATABASE_URL: database,
@@ -2772,39 +2846,144 @@ it("keeps ordinary Workload assembly but disables per-Agent OAuth without per-Ag
 	}
 });
 
-it("passes the deployment-owned Eval factory and cleanup limits through the actual entry", async () => {
+it("starts real Eval scoring from minimal private configuration and shares its production dependencies", async () => {
 	const path = join(directory, "configuration.mjs");
 	const original = await readFile(path, "utf8");
+	const database = await startPostgresTestDatabase(
+		"evaluation-scoring-deployment",
+	);
 	try {
+		const sql = openPostgresTestClient(database, 1);
+		try {
+			for (const migration of [
+				"0000_platform_infrastructure.sql",
+				"0098_oidc_employee_accounts.sql",
+			]) {
+				await sql.file(
+					new URL(`../../../migrations/platform/${migration}`, import.meta.url)
+						.pathname,
+				);
+			}
+		} finally {
+			await sql.end();
+		}
 		await writeFile(
 			path,
 			`${original}
+import {createHash,generateKeyPairSync} from 'node:crypto';
+import {evaluationRetainedMetadataFieldsV1} from '@agent-infra/platform-core';
+import {createDeploymentModelCatalogAdapterV1} from '@agent-infra/model-catalog';
+import {createRelayKeyEncryptorV1} from '@agent-infra/secret-store';
 import {createEvaluationObjectStorageV1} from ${JSON.stringify(new URL("../../../packages/object-storage/dist/index.mjs", import.meta.url).href)};
 const evaluationStorage=createEvaluationObjectStorageV1({region:'fixture',bucket:'fixture',endpoint:'http://127.0.0.1:1',maxObjectBytes:1024,timeoutMs:1000});
+const keys = generateKeyPairSync('rsa', {modulusLength:3072});
+const keyVersion = 'fixture-wrap';
+export const relayKeyDecryptionKeys = [{keyVersion,privateKeyPkcs8DerBase64:keys.privateKey.export({type:'pkcs8',format:'der'}).toString('base64')}];
+if (process.env.RUN_EVALUATION !== 'legacy') workloadInput.runtimeModelVersion = 4;
+export const confirmPersonalRelayKeyUsage = async () => { throw new Error('Unexpected personal Key confirmation'); };
+export const savedKeyCandidatesPolicy = process.env.RUN_EVALUATION === 'legacy'
+  ? {relayEndpointId:'fixture',relayBaseUrl:'https://adapter.example.test',catalogRevision:'fixture-catalog'}
+  : undefined;
+export const oidcEmployees = {
+  verifiedWecomMember: async () => null,
+  snapshot: {loadCurrent: async () => { throw new Error('No snapshot is required for an unknown user'); }},
+};
+const publicKey = keys.publicKey.export({type:'spki',format:'der'});
+const encryptor = createRelayKeyEncryptorV1({encryptionKeys:{schemaVersion:1,activeWrappingKeyVersion:keyVersion,keys:[{
+  schemaVersion:1,keyVersion,wrappingAlgorithmVersion:'rsa-oaep-sha256:v1',publicKeySpkiDerBase64:publicKey.toString('base64'),
+  publicKeyFingerprint:createHash('sha256').update(publicKey).digest('hex'),rsaModulusBits:3072,status:'active',
+}]}});
 export const relayAuthorizationIssuer = {
   supports: (id, revision, origin) => id === "relay" && revision === 3 && origin === "https://adapter.example.test",
-  issue: async source => source.executionId,
+  issue: async source => encryptor.encrypt({...source.binding,plaintext:'synthetic-scoring-credential'}),
 };
-workloadInput.evaluation={storage:evaluationStorage,batchSize:7,timeoutMs:3000,closeStorage:()=>evaluationStorage.close(),loadAnalysisPolicy:async()=>({schemaVersion:1,policyId:"fixture-analysis",revision:1,validUntil:"2027-01-01T00:00:00.000Z",maximumWindowMs:86400000,maximumTasks:100,maximumModelFacts:1000,feedbackMetadataMs:600000})};
-workloadInput.evaluationScoring={storage:evaluationStorage,loadDataPolicy:async()=>({}),loadExperimentPolicy:async()=>({}),batchSize:7,leaseMs:30000,retryDelayMs:1000};
+const validUntil = new Date(Date.now() + 600000).toISOString();
+const policy = {schemaVersion:1,policyId:'fixture-eval',revision:1,validUntil};
+const retention = {contentMs:600000,metadataMs:1200000,deleteWithinMs:10000};
+const declaredScorer = {scorerId:'fixture-score',version:'1',rubricId:'fixture-rubric',minimum:0,maximum:1,passThreshold:1,maxInputBytes:65536,maxOutputBytes:4096,timeoutMs:1000,maxAttempts:2,retryDelayMs:1000,datasetScopes:['team'],implementation:{kind:'model',endpointId:'fixture',modelId:'fixture-model',catalogRevision:'fixture-catalog',maxOutputTokens:256,inputCategories:['output','rubric']}};
+const scorer = {...declaredScorer,configurationDigest:createHash('sha256').update(JSON.stringify(declaredScorer)).digest('hex')};
+globalThis.evalPolicyReads = [0,0];
+globalThis.evalStorageCloses = 0;
+export const evaluationPolicy = {
+  data:async()=>{ globalThis.evalPolicyReads[0]++; return {...policy,
+    managers:[{principal:{kind:'user',id:'fixture-admin'},scopes:['team'],operations:['score'],maxGrantMs:600000}],
+    materialApprovals:[{approvalId:'fixture-material',scope:'team',kind:'synthetic',redactionRef:null}],
+    retainedMetadataFields:evaluationRetainedMetadataFieldsV1,retention:{
+    samples:{...retention,startsAt:'version_reserved'},rubric:{...retention,startsAt:'version_reserved'},
+    output:{...retention,startsAt:'content_created'},score:{...retention,startsAt:'content_created'},review:{...retention,startsAt:'content_created'},
+  },maxContentBytes:65536,transferTimeoutMs:5000,pendingMs:60000}; },
+  experiment:async()=>{ globalThis.evalPolicyReads[1]++; return {...policy,maximumTasks:8,maximumInputBytes:65536,variants:[{variantId:'baseline',agentId:'agent-a',configurationRevision:1,modelOptionId:null,reasoningLevel:null,toolEnvironment:'fixture'}],scorers:[scorer]}; },
+};
+workloadInput.evaluation={storage:evaluationStorage,batchSize:7,timeoutMs:3000,closeStorage:()=>{globalThis.evalStorageCloses++;return evaluationStorage.close();},loadAnalysisPolicy:async()=>({schemaVersion:1,policyId:"fixture-analysis",revision:1,validUntil,maximumWindowMs:86400000,maximumTasks:100,maximumModelFacts:1000,feedbackMetadataMs:600000})};
+workloadInput.evaluationScoring={catalog:createDeploymentModelCatalogAdapterV1({load:async()=>({
+  schemaVersion:1,revision:'fixture-catalog',validUntil:Date.parse(validUntil),endpoints:[{
+    endpointId:'fixture',baseUrl:'http://127.0.0.1:1',origin:'http://127.0.0.1:1',protocol:'openai-responses-v1',
+    security:{tls:'loopback-http',redirects:'reject'},capabilities:{streaming:true,tools:true,reasoningLevels:['low']},
+    allowedModels:['fixture-model'],available:true,
+  }],
+})}),batchSize:7,leaseMs:30000,retryDelayMs:1000};
+if (process.env.OMIT_EVAL_POLICY === 'true') delete evaluationPolicy.experiment;
+if (process.env.OMIT_EVAL_STORAGE === 'true') delete workloadInput.evaluation.storage;
 `,
 		);
-		const result = run({ RUN_EVALUATION: "true" });
+		const result = run(
+			{
+				RUN_EVALUATION: "enabled",
+				PLATFORM_DATABASE_URL: database.databaseUrl,
+			},
+			20_000,
+		);
 		expect(result.status, result.stderr + result.stdout).toBe(0);
 		expect(JSON.parse(result.stdout)).toEqual({
-			issuedFor: "intent",
+			valid: "decrypted",
+			wrongVersion: "failed",
+			wrongPurpose: "failed",
 			refusedRevision: true,
-			batchSize: 7,
-			timeoutMs: 3000,
-			hasCleanupStorage: true,
-			hasScorer: true,
+			sharedDecryptor: true,
+			sharedDirectory: true,
+			sharedDirectoryAvailable: true,
+			directoryClosesBeforeProcessStop: 0,
+			directoryCloses: 1,
+			databaseBound: true,
+			cleanupBatch: 7,
 			scorerLeaseMs: 30000,
+			catalogEndpoint: "fixture",
 			sharedStorage: true,
 			hasAnalysisPolicy: true,
+			sameClose: true,
+			storageClosesBeforeCleanup: 0,
+			storageCloses: 1,
+			policyReads: [1, 1],
+			finalPolicyReads: [2, 2],
 		});
+		const legacy = run({
+			RUN_EVALUATION: "legacy",
+			PLATFORM_DATABASE_URL: database.databaseUrl,
+		});
+		expect(legacy.status, legacy.stderr + legacy.stdout).toBe(0);
+		expect(JSON.parse(legacy.stdout)).toEqual({
+			scoring: true,
+			conversation: false,
+			confirmation: false,
+			candidates: "WORKER_EXECUTION_KEY_CONFIGURATION_INVALID",
+		});
+		for (const missing of ["OMIT_EVAL_POLICY", "OMIT_EVAL_STORAGE"]) {
+			const rejected = run({ RUN_EVALUATION: "enabled", [missing]: "true" });
+			expect(rejected.status).toBe(1);
+			expect(rejected.stdout).toContain(
+				"WORKER_EVALUATION_SCORING_CONFIGURATION_INVALID",
+			);
+		}
 	} finally {
+		await database.stop();
 		await writeFile(path, original);
 	}
+}, 60_000);
+
+it("keeps Eval scoring and cleanup disabled without deployment input", () => {
+	const result = run({ RUN_EVALUATION: "disabled" });
+	expect(result.status, result.stderr).toBe(0);
+	expect(JSON.parse(result.stdout)).toEqual({ scoring: false, cleanup: false });
 });
 
 it("keeps the production reserve factory disabled when no policy is mounted", () => {

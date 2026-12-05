@@ -281,6 +281,166 @@ describe("platform worker lifecycle", () => {
 		]);
 	});
 
+	it.each(["gateway", "maintenance"] as const)(
+		"awaits both primary closures before shared deployment cleanup when %s fails",
+		async (failed) => {
+			const pending = Promise.withResolvers<void>();
+			const fail = new Error("synthetic close failure");
+			const close = (side: typeof failed) =>
+				vi.fn(() => (side === failed ? Promise.reject(fail) : pending.promise));
+			const gatewayClose = close("gateway");
+			const maintenanceClose = close("maintenance");
+			const closeDeployment = vi.fn(async () => {});
+			const primary = startPlatformWorker({
+				log: () => undefined,
+				nativeMetadataGateway: {
+					port: 0,
+					hostname: "127.0.0.1",
+					app: { fetch: async () => new Response(null, { status: 404 }) },
+					close: gatewayClose,
+				},
+				maintenanceTerminal: {
+					serviceToken: "fixture-maintenance-transport-credential",
+					attach: async () => {
+						throw new Error("unexpected attach");
+					},
+					close: maintenanceClose,
+				},
+			});
+			const worker = await startPlatformWorkerFromDeploymentV2({
+				startPrimary: () => primary,
+				startWorkload: async () => ({ stop: async () => {} }),
+				startConversation: async () => ({
+					status: () => "running",
+					stop: async () => {},
+				}),
+				closeDeployment,
+			});
+			const signalStop = primary.stop();
+			const processStop = worker.stop();
+			const results = Promise.allSettled([signalStop, processStop]);
+			try {
+				await vi.waitFor(() => {
+					expect(gatewayClose).toHaveBeenCalledOnce();
+					expect(maintenanceClose).toHaveBeenCalledOnce();
+				});
+				expect(closeDeployment).not.toHaveBeenCalled();
+			} finally {
+				pending.resolve();
+				await results;
+			}
+			const [signalResult, processResult] = await results;
+			expect(signalResult?.status).toBe("rejected");
+			expect(processResult).toEqual(signalResult);
+			expect(closeDeployment).toHaveBeenCalledOnce();
+		},
+	);
+
+	it.each([
+		"maintenance factory",
+		"observability",
+		"maintenance credential",
+	] as const)(
+		"releases primary resources before the shared directory when CLI %s fails",
+		async (failure) => {
+			const originalArgv = process.argv[1];
+			const originalExitCode = process.exitCode;
+			const signals = ["SIGINT", "SIGTERM"] as const;
+			const originalHandlers = signals.map((signal) =>
+				process.listeners(signal),
+			);
+			const events: string[] = [];
+			const info = vi.spyOn(console, "info").mockImplementation((event) => {
+				events.push(String(event));
+			});
+			const failed = Promise.withResolvers<void>();
+			const reportStartupFailure = vi
+				.spyOn(console, "error")
+				.mockImplementation(() => {
+					failed.resolve();
+				});
+			const module = `data:text/javascript,${encodeURIComponent(`
+			export async function createMaintenanceTerminalOptions() {
+				if (${JSON.stringify(failure)} === "maintenance factory")
+					throw new Error("synthetic maintenance configuration failure");
+				return {
+					serviceToken: "invalid",
+					attach: async () => { throw new Error("unexpected attach"); },
+					close: async () => console.info("maintenance released"),
+				};
+			}
+			export async function closePlatformWorkerSharedDeploymentV1() {
+				console.info("shared directory closed");
+			}
+		`)}`;
+			try {
+				vi.resetModules();
+				vi.stubEnv(
+					"PLATFORM_MAINTENANCE_IMAGE",
+					failure === "observability" ? undefined : "fixture-image",
+				);
+				vi.stubEnv(
+					"AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT",
+					failure === "observability" ? "invalid-endpoint" : undefined,
+				);
+				vi.stubEnv("PLATFORM_WORKER_DEPLOYMENT_MODULE", module);
+				vi.doMock("./native-metadata-deployment.js", () => ({
+					createPlatformNativeMetadataGatewayOptionsV1: async () => {
+						events.push("shared directory open");
+						return {
+							port: 0,
+							hostname: "127.0.0.1",
+							app: { fetch: async () => new Response(null, { status: 404 }) },
+							close: async () => {
+								await new Promise<void>((resolve) => setImmediate(resolve));
+								events.push("gateway released");
+							},
+						};
+					},
+				}));
+				vi.doMock("./runtime-model-directory-deployment.js", () => ({
+					createPlatformRuntimeModelDirectoryOptionsV1: async () => undefined,
+				}));
+				vi.doMock("./saved-key-candidates-deployment.js", () => ({
+					createPlatformSavedKeyCandidatesOptionsV1: async () => undefined,
+				}));
+				process.argv[1] = fileURLToPath(new URL("./index.ts", import.meta.url));
+				if (failure === "maintenance factory") {
+					await expect(import("./index.js")).rejects.toThrow(
+						"synthetic maintenance configuration failure",
+					);
+				} else {
+					await import("./index.js");
+					await failed.promise;
+					expect(reportStartupFailure).toHaveBeenCalledOnce();
+				}
+				expect(events.at(0)).toBe("shared directory open");
+				expect(events.at(-1)).toBe("shared directory closed");
+				expect(events.slice(1, -1).toSorted()).toEqual(
+					failure === "maintenance credential"
+						? ["gateway released", "maintenance released"]
+						: ["gateway released"],
+				);
+			} finally {
+				if (originalArgv === undefined) process.argv.splice(1, 1);
+				else process.argv[1] = originalArgv;
+				process.exitCode = originalExitCode;
+				for (const [index, signal] of signals.entries()) {
+					for (const listener of process.listeners(signal)) {
+						if (!originalHandlers[index]?.includes(listener))
+							process.removeListener(signal, listener);
+					}
+				}
+				vi.doUnmock("./native-metadata-deployment.js");
+				vi.doUnmock("./runtime-model-directory-deployment.js");
+				vi.doUnmock("./saved-key-candidates-deployment.js");
+				vi.unstubAllEnvs();
+				info.mockRestore();
+				reportStartupFailure.mockRestore();
+			}
+		},
+	);
+
 	it("starts and stops the existing and workload loops together", async () => {
 		const primary = { stop: vi.fn() };
 		const workload = { stop: vi.fn(async () => undefined) };
@@ -581,9 +741,10 @@ describe("Platform Worker production V2 lifecycle", () => {
 		await worker.stop();
 		expect(worker.conversationStatus()).toBe("stopped");
 	});
-	it("starts and stops workload and trusted conversation workers with the primary process", async () => {
+	it("drains workload and conversation before closing shared deployment resources", async () => {
 		const lines: string[] = [];
 		const stopOrder: string[] = [];
+		const workloadCanStop = Promise.withResolvers<void>();
 		let conversationStatus: PlatformConversationWorkerLifecycleStatusV1 =
 			"not_started";
 		const primary = {
@@ -593,6 +754,7 @@ describe("Platform Worker production V2 lifecycle", () => {
 		};
 		const workload = {
 			stop: vi.fn(async () => {
+				await workloadCanStop.promise;
 				stopOrder.push("workload");
 			}),
 		};
@@ -611,6 +773,9 @@ describe("Platform Worker production V2 lifecycle", () => {
 			startPrimary: () => primary,
 			startWorkload: async () => workload,
 			startConversation: async () => conversation,
+			closeDeployment: async () => {
+				stopOrder.push("shared-deployment");
+			},
 			observabilityOptions: {
 				output: new Writable({
 					write(chunk, _encoding, done) {
@@ -627,12 +792,20 @@ describe("Platform Worker production V2 lifecycle", () => {
 		const stopping = worker.stop();
 		expect(worker.conversationStatus()).toBe("stopping");
 		expect(worker.stop()).toBe(stopping);
+		await vi.waitFor(() => expect(workload.stop).toHaveBeenCalledOnce());
+		expect(stopOrder).toEqual(["conversation"]);
+		workloadCanStop.resolve();
 		await stopping;
 		expect(worker.conversationStatus()).toBe("stopped");
 		expect(primary.stop).toHaveBeenCalledOnce();
 		expect(workload.stop).toHaveBeenCalledOnce();
 		expect(conversation.stop).toHaveBeenCalledOnce();
-		expect(stopOrder).toEqual(["conversation", "workload", "primary"]);
+		expect(stopOrder).toEqual([
+			"conversation",
+			"workload",
+			"primary",
+			"shared-deployment",
+		]);
 		expect(worker.observabilityStatus().state).toBe("closed");
 	});
 	it("records unavailable workload startup without replacing the assembly error", async () => {
@@ -738,9 +911,14 @@ describe("Platform Worker production V2 lifecycle", () => {
 		await worker.stop();
 	});
 	it("drains workload before conversation starts when required WeCom assembly fails", async () => {
+		const lifecycle: string[] = [];
 		const stops = {
 			primary: vi.fn(),
-			workload: vi.fn(async () => {}),
+			workload: vi.fn(async () => {
+				await Promise.resolve();
+				lifecycle.push("workload");
+				throw new Error("workload stop failure");
+			}),
 			conversation: vi.fn(async () => {}),
 		};
 		const startConversation = vi.fn(async () => ({
@@ -755,12 +933,16 @@ describe("Platform Worker production V2 lifecycle", () => {
 				startWecom: async () => {
 					throw new Error("missing trusted WeCom deployment");
 				},
+				closeDeployment: async () => {
+					lifecycle.push("shared-deployment");
+				},
 			}),
 		).rejects.toThrow("missing trusted WeCom deployment");
 		expect(stops.primary).toHaveBeenCalledOnce();
 		expect(stops.workload).toHaveBeenCalledOnce();
 		expect(startConversation).not.toHaveBeenCalled();
 		expect(stops.conversation).not.toHaveBeenCalled();
+		expect(lifecycle).toEqual(["workload", "shared-deployment"]);
 	});
 	it("drains already-started loops when conversation assembly fails", async () => {
 		const primary = { stop: vi.fn(async () => {}) };
