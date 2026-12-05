@@ -29,6 +29,11 @@ on:
         required: false
         type: string
         default: ""
+      publication_prepare:
+        description: Deploy only; prepare the reviewed standard-template administrator entry
+        required: false
+        type: boolean
+        default: false
 permissions: {}
 concurrency:
   group: ${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept') && 'deploy-production' || format('read-production-{0}', github.run_id) }}
@@ -55,6 +60,9 @@ jobs:
       release_identity: ${{ steps.plan.outputs.release_identity }}
       history_receipt_plan: ${{ steps.plan.outputs.history_receipt_plan }}
       publication_resume: ${{ steps.plan.outputs.publication_resume }}
+      publication_prepare: ${{ steps.plan.outputs.publication_prepare }}
+      plan_artifact_id: ${{ steps.plan_receipt.outputs.artifact-id }}
+      plan_artifact_digest: ${{ steps.plan_receipt.outputs.artifact-digest }}
       release: ${{ steps.plan.outputs.release }}
       apply: ${{ steps.plan.outputs.apply }}
       approval_required: ${{ steps.plan.outputs.approval_required }}
@@ -99,10 +107,12 @@ jobs:
           DEPLOY_HELM_COMMIT: ${{ inputs.helm_commit }}
           DEPLOY_REVISION: ${{ inputs.revision }}
           DEPLOY_RESUME: ${{ inputs.resume }}
+          DEPLOY_PUBLICATION_PREPARE: ${{ inputs.publication_prepare }}
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
         run: exec node deploy/ack/production-deploy.ts plan
       - name: Upload plan receipt
+        id: plan_receipt
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
         with:
@@ -111,7 +121,7 @@ jobs:
           if-no-files-found: ignore
   candidate:
     needs: plan
-    if: inputs.command == 'deploy' && inputs.resume == ''
+    if: inputs.command == 'deploy' && inputs.resume == '' && !inputs.publication_prepare
     uses: ./.github/workflows/release-admission.yml
     with:
       target: production
@@ -126,7 +136,9 @@ jobs:
     needs: [plan, candidate]
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
-      ((inputs.command == 'deploy' && inputs.resume == '' && needs.candidate.result == 'success') || ((inputs.command == 'rollback' || (inputs.command == 'deploy' && inputs.resume != '' && needs.plan.outputs.publication_resume != '')) && needs.candidate.result == 'skipped')) &&
+      ((inputs.command == 'deploy' && inputs.resume == '' && !inputs.publication_prepare && needs.candidate.result == 'success') ||
+      ((inputs.command == 'rollback' || (inputs.command == 'deploy' && ((inputs.resume != '' && needs.plan.outputs.publication_resume != '') ||
+      (inputs.publication_prepare && needs.plan.outputs.publication_prepare != '')))) && needs.candidate.result == 'skipped')) &&
       needs.plan.outputs.approval_required == 'true'
     runs-on: ubuntu-24.04
     environment: production-approval
@@ -143,9 +155,11 @@ jobs:
     needs: [plan, candidate, approve]
     if: >-
       !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' &&
-      ((inputs.command == 'deploy' && inputs.resume == '' && needs.candidate.result == 'success') || ((inputs.command == 'rollback' || (inputs.command == 'deploy' && inputs.resume != '' && needs.plan.outputs.publication_resume != '')) && needs.candidate.result == 'skipped')) &&
+      ((inputs.command == 'deploy' && inputs.resume == '' && !inputs.publication_prepare && needs.candidate.result == 'success') ||
+      ((inputs.command == 'rollback' || (inputs.command == 'deploy' && ((inputs.resume != '' && needs.plan.outputs.publication_resume != '') ||
+      (inputs.publication_prepare && needs.plan.outputs.publication_prepare != '')))) && needs.candidate.result == 'skipped')) &&
       (needs.approve.result == 'success' ||
-      (needs.approve.result == 'skipped' && needs.plan.outputs.approval_required == 'false'))
+      (needs.approve.result == 'skipped' && !inputs.publication_prepare && needs.plan.outputs.approval_required == 'false'))
     runs-on: agent-infra-deploy
     environment: production
     timeout-minutes: 300
@@ -197,11 +211,15 @@ jobs:
           DEPLOY_HELM_COMMIT: ${{ inputs.helm_commit }}
           DEPLOY_REVISION: ${{ inputs.revision }}
           DEPLOY_RESUME: ${{ inputs.resume }}
+          DEPLOY_PUBLICATION_PREPARE: ${{ inputs.publication_prepare }}
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
           PLANNED_DEPLOY_IDENTITY: ${{ needs.plan.outputs.deploy_identity }}
           PLANNED_RELEASE: ${{ needs.plan.outputs.release_identity }}
           PLANNED_PUBLICATION_RESUME: ${{ needs.plan.outputs.publication_resume }}
+          PLANNED_PUBLICATION_PREPARE: ${{ needs.plan.outputs.publication_prepare }}
+          PLANNED_ARTIFACT_ID: ${{ needs.plan.outputs.plan_artifact_id }}
+          PLANNED_ARTIFACT_DIGEST: ${{ needs.plan.outputs.plan_artifact_digest }}
           PLANNED_HISTORY_RECEIPT: ${{ needs.plan.outputs.history_receipt_plan }}
           PLANNED_HELM_COMMIT: ${{ needs.plan.outputs.helm_commit }}
           PLANNED_REASONS: ${{ needs.plan.outputs.approval_reasons }}

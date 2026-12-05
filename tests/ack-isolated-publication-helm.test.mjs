@@ -632,7 +632,12 @@ async function fixture(t) {
 					: undefined;
 			const path = method === "POST" ? objectPath(body) : pathname;
 			writes.push({ method, path, requestPath: pathname, body });
-			if (denied.has(`${method} ${path}`)) {
+			if (method === "PATCH")
+				behavior.observePatch?.(pathname, searchParams, body);
+			if (
+				denied.has(`${method} ${path}`) ||
+				behavior.rejectWrite?.(method, path)
+			) {
 				response.writeHead(403, { "Content-Type": "application/json" });
 				response.end(
 					JSON.stringify({
@@ -999,8 +1004,249 @@ globalThis.fetch = async (url, options) => {
 		countRequests: () => requestCount,
 		behavior,
 		directory,
+		kubeconfig,
+		env,
 	};
 }
+
+test("pinned Helm atomic rollback preserves the old admin ConfigMap before a failing middle update", async (t) => {
+	for (const retain of [false, true])
+		await t.test(retain ? "retained" : "old behavior", async (t) => {
+			const client = await fixture(t);
+			const makeConfig = (name, value) => ({
+				apiVersion: "v1",
+				kind: "ConfigMap",
+				metadata: {
+					name,
+					namespace,
+					labels: { "app.kubernetes.io/managed-by": "Helm" },
+					annotations: {
+						"meta.helm.sh/release-name": release,
+						"meta.helm.sh/release-namespace": namespace,
+					},
+				},
+				data: { scope: value },
+			});
+			const previous = { ...makeConfig("old-admin", "old"), immutable: true };
+			const candidate = { ...makeConfig("new-admin", "new"), immutable: true };
+			const web = makeConfig("admin-web-mount", "old");
+			const baseHistory = client.live.get(named("", "secrets", history(29)));
+			const record = decodeHelmRelease(baseHistory.data.release);
+			record.manifest = manifestOf([previous, web]);
+			baseHistory.data.release = Buffer.from(
+				gzipSync(JSON.stringify(record)).toString("base64"),
+			).toString("base64");
+			client.live.clear();
+			for (const item of [baseHistory, previous, web])
+				client.live.set(objectPath(item), item);
+			const rawChart = join(client.directory, "admin-test-chart");
+			mkdirSync(join(rawChart, "templates"), { recursive: true });
+			writeFileSync(
+				join(rawChart, "Chart.yaml"),
+				"apiVersion: v2\nname: admin-mount\nversion: 1.0.0\n",
+			);
+			writeFileSync(
+				join(rawChart, "templates/configmaps.yaml"),
+				manifestOf([
+					candidate,
+					{ ...web, data: { scope: "new" } },
+					...(retain ? [previous] : []),
+				]),
+			);
+			let failed = false;
+			client.behavior.rejectWrite = (method, path) => {
+				if (failed || method !== "PATCH" || path !== objectPath(web))
+					return false;
+				failed = true;
+				assert.ok(
+					client.live.has(objectPath(candidate)),
+					"the candidate exists when the middle patch fails",
+				);
+				assert.equal(client.live.get(objectPath(previous)), previous);
+				return true;
+			};
+			const outcome = await new Promise((resolve) => {
+				const child = spawn(
+					helm,
+					[
+						"upgrade",
+						release,
+						rawChart,
+						"--kubeconfig",
+						client.kubeconfig,
+						"-n",
+						namespace,
+						"--no-hooks",
+						"--atomic",
+						"--wait",
+						"--history-max",
+						"0",
+						"--timeout",
+						"3s",
+						"--disable-openapi-validation",
+					],
+					{ env: client.env, timeout: 15000 },
+				);
+				let stderr = "";
+				child.stderr.on("data", (output) => {
+					stderr += output;
+				});
+				child.on("close", (code) => resolve({ code, stderr }));
+			});
+			assert.equal(outcome.code, 1, outcome.stderr);
+			assert.equal(failed, true, outcome.stderr);
+			assert.equal(client.live.get(objectPath(previous)), previous);
+			assert.equal(client.live.has(objectPath(candidate)), !retain);
+			if (retain) {
+				assert.match(
+					outcome.stderr,
+					/has been rolled back due to atomic being set/u,
+				);
+				assert.ok(client.live.has(named("", "secrets", history(31))));
+			} else {
+				assert.match(outcome.stderr, /no ConfigMap with the name .*old-admin/u);
+			}
+		});
+});
+
+test("production ownership readback preserves managedFields through fixed kubectl", async (t) => {
+	const client = await fixture(t);
+	const pinned = "v1.36.6";
+	let kubectl;
+	try {
+		const binary = execFileSync("which", ["kubectl"], {
+			encoding: "utf8",
+		}).trim();
+		const info = JSON.parse(
+			execFileSync(binary, ["version", "--client", "-o", "json"], {
+				encoding: "utf8",
+			}),
+		);
+		if (info.clientVersion.gitVersion === pinned) kubectl = binary;
+	} catch {
+		/* Hosted CI can use the official pinned download below. */
+	}
+	if (!kubectl) {
+		const checksums = {
+			"darwin-arm64":
+				"1cf735c3d35ccfec28d0618784cb06a4614d2c42aade28b6be0eab76a2ffb623",
+			"linux-x64":
+				"29818b6729dc9262b692307470d0558d027725e738be5dd47c760261868a2634",
+		};
+		const checksum = checksums[`${process.platform}-${process.arch}`];
+		assert.ok(checksum, `Install kubectl ${pinned} on PATH`);
+		const arch = process.arch === "x64" ? "amd64" : process.arch;
+		const bytes = execFileSync(
+			"curl",
+			[
+				"--fail",
+				"--silent",
+				"--show-error",
+				"--location",
+				"--proto",
+				"=https",
+				"--max-time",
+				"65",
+				`https://dl.k8s.io/release/${pinned}/bin/${process.platform}/${arch}/kubectl`,
+			],
+			{ maxBuffer: 100 * 1024 * 1024 },
+		);
+		assert.equal(createHash("sha256").update(bytes).digest("hex"), checksum);
+		kubectl = join(client.directory, "kubectl");
+		writeFileSync(kubectl, bytes, { mode: 0o700 });
+	}
+	const declared = {
+		apiVersion: `${admission}/v1`,
+		kind: "MutatingAdmissionPolicy",
+		metadata: {
+			name: "admin-ownership-fixture",
+			labels: { "app.kubernetes.io/managed-by": "Helm" },
+		},
+		spec: {},
+	};
+	const annotations = {
+		"meta.helm.sh/release-name": "agent-infra",
+		"meta.helm.sh/release-namespace": "agent-infra",
+	};
+	const installed = {
+		...declared,
+		metadata: {
+			...declared.metadata,
+			uid: "fixture",
+			resourceVersion: "5",
+			annotations,
+			managedFields: [
+				{
+					manager: "helm",
+					operation: "Update",
+					apiVersion: declared.apiVersion,
+					fieldsType: "FieldsV1",
+					fieldsV1: {
+						"f:metadata": {
+							"f:annotations": Object.fromEntries(
+								Object.keys(annotations).map((key) => [`f:${key}`, {}]),
+							),
+						},
+					},
+				},
+			],
+		},
+	};
+	client.live.set(objectPath(declared), installed);
+	let dryRuns = 0;
+	client.behavior.observePatch = (path, query, body) => {
+		assert.equal(path, objectPath(declared));
+		assert.equal(query.get("dryRun"), "All");
+		assert.equal(query.get("fieldManager"), "helm");
+		assert.deepEqual(body, { metadata: { annotations } });
+		dryRuns++;
+	};
+	const module = new URL(
+		"../deploy/ack/production-publication-admin-prepare.ts",
+		import.meta.url,
+	).href;
+	const result = await new Promise((resolve) => {
+		const script = `
+import { execFileSync } from "node:child_process";
+import { statSync, readFileSync } from "node:fs";
+import { checkAdministratorNativeOwnership } from ${JSON.stringify(module)};
+const [kubectl, kubeconfig, directory] = process.argv.slice(1);
+const invoke = (args, input) => {
+  const file = args.find(arg => arg.startsWith("--patch-file="))?.split("=")[1];
+  if (file && ((statSync(file).mode & 0o777) !== 0o600 || input !== undefined)) throw Error("unsafe patch input");
+  return execFileSync(kubectl, ["--kubeconfig", kubeconfig, ...args], { input, encoding: "utf8" });
+};
+const { reassertedOwnership } = checkAdministratorNativeOwnership(readFileSync(0, "utf8"), directory, invoke);
+process.stdout.write(String(reassertedOwnership));
+`;
+		const child = spawn(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				script,
+				kubectl,
+				client.kubeconfig,
+				client.directory,
+			],
+			{ env: client.env },
+		);
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (output) => {
+			stdout += output;
+		});
+		child.stderr.on("data", (output) => {
+			stderr += output;
+		});
+		child.stdin.end(JSON.stringify(declared));
+		child.on("close", (code) => resolve({ code, stdout, stderr }));
+	});
+	assert.equal(result.code, 0, result.stderr);
+	assert.equal(result.stdout, "1");
+	assert.equal(dryRuns, 1);
+	assert.deepEqual(client.live.get(objectPath(declared)), installed);
+});
 
 const reviewVersion = "authorization.k8s.io/v1";
 const permissions = [

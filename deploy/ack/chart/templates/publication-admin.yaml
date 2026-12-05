@@ -1,6 +1,6 @@
 {{- define "agentInfra.publicationAdminPaths" -}}
 {{- $paths := list -}}
-{{- $ids := (.Values.publicationAdminIngress | default dict).publicationIds | default (list .Values.isolatedPublicationAdminId) -}}
+{{- $ids := .publicationAdminConfigIds | default ((.Values.publicationAdminIngress | default dict).publicationIds | default (list .Values.isolatedPublicationAdminId)) -}}
 {{- range $id := $ids -}}
 {{- range $action := list "prepare-automatic" "revoke-automatic" -}}
 {{- $paths = append $paths (printf "/internal/ops/standard-template-releases/%s/%s" $id $action) -}}
@@ -58,6 +58,18 @@ server {
 }
 {{- end -}}
 
+{{- define "agentInfra.publicationAdminConfigMap" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:{{ include "ack.workloadNamespaceField" .root }}
+  name: agent-infra-publication-admin-{{ .config | sha256sum | trunc 12 }}
+  labels: {{- include "ack.labels" .root | nindent 4 }}
+immutable: true
+data:
+  admin.conf: |
+    {{- .config | nindent 4 }}
+{{- end -}}
+
 {{- $admin := .Values.publicationAdminIngress -}}
 {{- $isolated := .Values.isolatedPublicationAdminId -}}
 {{- $publication := .Values.automaticTemplatePublication -}}
@@ -98,13 +110,12 @@ spec:
           {{- end }}
 ---
 {{- end }}
-apiVersion: v1
-kind: ConfigMap
-metadata:{{ include "ack.workloadNamespaceField" $ }}
-  name: agent-infra-publication-admin-{{ include "agentInfra.publicationAdminConfig" . | sha256sum | trunc 12 }}
-  labels: {{- include "ack.labels" . | nindent 4 }}
-immutable: true
-data:
-  admin.conf: |
-    {{- include "agentInfra.publicationAdminConfig" . | nindent 4 }}
+{{ include "agentInfra.publicationAdminConfigMap" (dict "root" . "config" (include "agentInfra.publicationAdminConfig" .)) }}
+{{- with ($admin | default dict).rollbackPublicationIds }}
+{{- if not (and (eq $.Release.Name "agent-infra") (eq $.Release.Namespace "agent-infra") (not (deepEqual . $admin.publicationIds))) }}
+{{- fail "publication admin rollback config is limited to a previous production ingress revision" }}
+{{- end }}
+---
+{{ include "agentInfra.publicationAdminConfigMap" (dict "root" $ "config" (include "agentInfra.publicationAdminConfig" (merge (dict "publicationAdminConfigIds" .) $))) }}
+{{- end }}
 {{- end }}

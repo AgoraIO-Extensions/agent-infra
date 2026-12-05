@@ -58,6 +58,27 @@ revision 证明部署来源，回读现有服务和模板发布状态。Apply �
 这些查询限定到原发布记录。远程 verify 仍读取运行中的 Worker 配置。生产身份缺少现有远程
 验证能力时，在激活前停止。中途结果不明时保留已查到的全批状态及尚未接续项。
 
+## 标准模板发布的管理员准备
+
+发布负责人使用 [工作流 Spec §10.3.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#1033-标准模板发布的管理员准备与前进发布)
+规定的准备阶段。候选取部署仓库 main 的 `agent-infra/environments/prod/publication-admin-prepare.json`，
+版本与运行配置取该声明绑定的实装 Helm revision。Plan 冻结原记录、渲染差异、实际写集与复用的测量。
+Plan 的受保护日志保存经全部预期 API 副本核对的新授权引用，供外管授权维护方准备材料。
+
+```bash
+gh workflow run deploy-production.yml --ref main -f command=deploy -f publication_prepare=true
+```
+
+Apply 回读本次 Plan 制品并核对审批后，记录
+`Approved administrator plan is verified. Waiting for the reviewed authority append before opening the route.`。
+外管授权维护方在此时沿原入口追加新 ID 的绑定，操作人名单只填原批准人，并保留已有记录。
+Apply 最多等待 25 分钟，核对全部 API 副本装载的单人名单、实际绑定和原管理员资格后安装入口。
+收到 `Approved administrator route and authority are verified. The original administrator may now prepare the new publication.`
+后，原管理员经实际 origin、TLS 和源网络向回执中的 Exact 路径提交准备请求。
+Apply 再以最多 25 分钟只读查询该 ID，核对原四项与冻结基线，
+并回读新记录的 prepared、WorkerReady 和计数。准备成功以当前 Apply 的最终验证与原生回执为准。
+Helm 升级失败时，回执另记已采用基线恢复情况及候选 ConfigMap 是否残留。没有可读证据时标记为未确认。
+
 ## 历史撤销回执 bundle
 
 Connection 发布负责人按[历史回执合同](../../docs/architecture/SPEC-connection-historical-revocation-receipt.md#3-受控交付与-platform-归档)
