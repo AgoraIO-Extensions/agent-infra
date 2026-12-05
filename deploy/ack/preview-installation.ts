@@ -844,10 +844,12 @@ export function preparePreviewDeployment(
 	writer: { runId: string; attempt: string },
 	destroy: (uid: string) => void,
 	creatorBranchHash: (runId: string, attempt: string) => string,
+	requiredUid?: string,
 ): string | null {
 	const { namespace } = loadPreviewLane(slot);
 	const selected = selection(slot);
 	const meta = liveNamespace(slot);
+	check(!requiredUid || meta?.uid === requiredUid, "PREVIEW_INSTALLATION_ID_MISMATCH");
 	if (!meta) {
 		check(status.state === "empty", "PREVIEW_SLOT_HISTORY_CHANGED");
 		return null;
@@ -855,6 +857,7 @@ export function preparePreviewDeployment(
 	const id = namespaceIdentity(slot, meta);
 	check(id && validWriter(writer.runId, writer.attempt), "PREVIEW_REPLACE_TARGET_INVALID");
 	const reserved = meta.annotations?.[replaceRun] === writer.runId + "/" + id.uid;
+	check(!requiredUid || !reserved, "PREVIEW_INSTALLATION_ID_MISMATCH");
 	const file = materialFile(materialDir(slot), marker);
 	const input = existsSync(file) ? readFileSync(file) : undefined;
 	if (!reserved || !replace) {
@@ -867,6 +870,7 @@ export function preparePreviewDeployment(
 			check(!status.branchSha256 || status.branchSha256 === creatorHash, "PREVIEW_SLOT_HISTORY_CHANGED");
 			const installed = installationMarker(slot, file, id);
 			if (creatorHash !== requestedHash) {
+				check(!requiredUid, "PREVIEW_INSTALLATION_ID_MISMATCH");
 				check(replace, "PREVIEW_SLOT_OCCUPIED");
 				check(writer.attempt === "1", "PREVIEW_REPLACE_TARGET_CHANGED");
 				check(installed.namespaceUid === undefined, "PREVIEW_INSTALLATION_ID_MISMATCH");
@@ -889,6 +893,7 @@ export function preparePreviewDeployment(
 			(creatorHash ?? initialBranchHash(selected, meta, writer, requestedHash, creatorBranchHash));
 		check((!creatorHash || ownerHash === creatorHash) && (!status.branchSha256 || ownerHash === status.branchSha256), "PREVIEW_SLOT_HISTORY_CHANGED");
 		if (ownerHash === requestedHash) return id.uid;
+		check(!requiredUid, "PREVIEW_INSTALLATION_ID_MISMATCH");
 		check(replace, "PREVIEW_SLOT_OCCUPIED");
 		check(writer.attempt === "1", "PREVIEW_REPLACE_TARGET_CHANGED");
 		if (initializing && !owner && !readStatusMarker(slot)) {

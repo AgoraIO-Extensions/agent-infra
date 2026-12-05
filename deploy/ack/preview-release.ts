@@ -617,6 +617,10 @@ export async function previewRelease(output: string, env: NodeJS.ProcessEnv, act
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	Promise.resolve().then(() => {
+		const { parentRunId, parentAttempt } = protectedExecutor(process.argv.at(-1) ?? "", process.env);
+		const [run, attempt, site, extra] = (process.env.PREVIEW_SITE_PRECHECK ?? "").split("/");
+		assert(run === String(parentRunId) && attempt === String(parentAttempt) &&
+			(site === "none" || typeof site === "string" && sha40.test(site)) && extra === undefined, "PREVIEW_BROWSER_SITE_INVALID");
 		if (process.argv[2] === "prepare") {
 			assert(process.argv.length === 4, "PREVIEW_ARGUMENTS_INVALID");
 			return preparePreviewRelease(process.argv[3]!, process.env);

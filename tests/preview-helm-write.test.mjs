@@ -16,7 +16,13 @@ import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import { main as previewStatus } from "../deploy/ack/preview-status.ts";
 import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
 
-function fixture(t, id, failure = "") {
+function fixture(
+	t,
+	id,
+	failure = "",
+	site = undefined,
+	priorFixture = undefined,
+) {
 	const work = mkdtempSync(join(tmpdir(), "preview-helm-write-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
 	const namespace = "agent-infra-preview-" + id;
@@ -41,9 +47,26 @@ function fixture(t, id, failure = "") {
 	const repository = "AgoraIO-Extensions/agent-infra";
 	const branch = "topic/helm-fence";
 	const run = { runId: "42", attempt: "1" };
-	const provenance = { slot: id, branch, sourceSha, ...run };
+	const provenance = {
+		...(id === "p1" ? {} : { slot: id }),
+		branch,
+		sourceSha,
+		...run,
+	};
+	const siteImage = `registry.example.test/preview/${id}/platform-api@sha256:${"d".repeat(64)}`;
+	const executorSha = "e".repeat(40);
 	const release = {
 		source: { repository, branch, sha: sourceSha, previewSlot: id },
+		manifests: {
+			"templates-amd64": {
+				images: Object.fromEntries(
+					["claude", "codex", "opencode", "pi"].map((template) => [
+						template,
+						{ digest: `sha256:${"d".repeat(64)}` },
+					]),
+				),
+			},
+		},
 	};
 	const markerFile = file("marker.json", {});
 	const namespaceFile = file("namespace.json", {});
@@ -65,16 +88,37 @@ function fixture(t, id, failure = "") {
 				),
 			}),
 		);
-	saveMarker({ state: "initializing", freshDestroy: "true" });
-	const history = [];
+	const prior = { ...provenance, runId: "41", sourceSha: "8".repeat(40) };
+	const hadFixture = Boolean(priorFixture && priorFixture !== "omitted");
+	let fixtureActive = hadFixture && priorFixture !== "revoked";
+	saveMarker(
+		priorFixture
+			? {
+					...prior,
+					state: "deployed",
+					revision: "2",
+					...(hadFixture && {
+						browserSite: JSON.stringify({ fixture: priorFixture }),
+					}),
+				}
+			: { state: "initializing", freshDestroy: "true" },
+	);
+	const history = priorFixture ? [{ revision: 2, status: "deployed" }] : [];
 	const readValues = (revision) =>
 		JSON.stringify({
 			...(revision === "1" ? { bootstrap: { databaseOnly: true } } : {}),
-			previewSlot: provenance,
+			previewSlot: priorFixture ? prior : provenance,
+			...(priorFixture && {
+				deploymentRelease: {
+					...release,
+					source: { ...release.source, sha: prior.sourceSha },
+				},
+			}),
 		});
 	const env = {
 		...process.env,
 		GITHUB_WORKSPACE: work,
+		GITHUB_SHA: executorSha,
 		GITHUB_REPOSITORY: repository,
 		GITHUB_REF: "refs/heads/main",
 		GITHUB_REF_PROTECTED: "true",
@@ -95,17 +139,89 @@ function fixture(t, id, failure = "") {
 			assert.deepEqual(target, { id, namespace, laneRoot: work });
 			state("platform access");
 		},
-		renderPreviewChart({ slot: target, options, provenance: observed }) {
+		renderPreviewChart({
+			slot: target,
+			options,
+			provenance: observed,
+			ingressClassName,
+			skillHubEnabled,
+			postgresInitializationSecret,
+			browserSite,
+			browserSiteRevision,
+		}) {
 			assert.deepEqual(target, slot);
 			assert.deepEqual(observed, { previewSlot: provenance });
 			assert.equal(options.expectedUid, uid);
+			assert.equal(ingressClassName, "fixture-nginx");
+			assert.equal(skillHubEnabled, true);
+			assert.equal(postgresInitializationSecret, "fixture-postgres-init");
 			state(options.pending ? "preflight render" : "deployment render");
+			assert.deepEqual(browserSite, options.pending ? undefined : site);
+			if (browserSiteRevision !== undefined)
+				assert.equal(browserSiteRevision, 2);
 			return {
 				manifest: "",
 				manifestPath: work + "/manifest",
 				valuesArgs: ["-f", `values-${id}.yaml`],
 				documents: [],
 				values: { values: { deploymentRelease: release } },
+			};
+		},
+		retireBrowserSite(targetNamespace, targetUid) {
+			assert.equal(targetNamespace, namespace);
+			assert.equal(targetUid, uid);
+			state("retire browser site");
+			fixtureActive = false;
+		},
+		installBrowserSite(target, _documents, revision, _kube, check) {
+			assert.deepEqual(target, site);
+			assert.equal(revision, 2);
+			check();
+			state("install browser site");
+			fixtureActive = true;
+		},
+		verifyBrowserSiteAdmission(target, expectedUid) {
+			assert.deepEqual(target, site);
+			assert.equal(expectedUid, uid);
+			state("site admission");
+		},
+		previewImagePullContext(target, receipt) {
+			assert.deepEqual(target, slot);
+			assert.deepEqual(receipt, release);
+			return {
+				reference(name) {
+					assert.equal(name, "platform-api");
+					return siteImage;
+				},
+			};
+		},
+		projectBrowserSite(target, installed) {
+			assert.deepEqual(target, site);
+			assert.deepEqual(installed, {
+				namespaceUid: uid,
+				executorSha,
+				sourceSha,
+				image: siteImage,
+			});
+			return site;
+		},
+		verifyPreviewBrowserSite(target, revision) {
+			assert.deepEqual(target, site);
+			assert.equal(revision, 2);
+			state("verify browser site");
+			if (failure === "verify browser site") throw Error(failure);
+			return {
+				binding: {
+					slot: id,
+					namespace,
+					namespaceUid: uid,
+					executorSha,
+					sourceSha,
+					revision,
+					image: siteImage,
+				},
+				podUid: "fixture-pod",
+				instance: "fixture-instance",
 			};
 		},
 		async verifyRenderedPreviewRegistry(target) {
@@ -134,7 +250,7 @@ function fixture(t, id, failure = "") {
 			assert.deepEqual(target, slot);
 			return {
 				prepare(first) {
-					assert(first);
+					assert.equal(first, !priorFixture);
 					state("prepare grant");
 				},
 				publish() {
@@ -156,9 +272,24 @@ function fixture(t, id, failure = "") {
 				releaseName,
 				opts,
 				(tool, args) => {
+					if (tool === "gh" && priorFixture)
+						return JSON.stringify({
+							status: "completed",
+							id: Number(prior.runId),
+							run_attempt: Number(prior.attempt),
+							repository: { full_name: repository },
+							head_repository: { full_name: repository },
+							path: ".github/workflows/deploy-preview.yml",
+							event: "workflow_dispatch",
+							head_branch: "main",
+							conclusion: "success",
+							display_title: `deploy-preview | ${id} | deploy`,
+						});
 					assert.deepEqual(args.slice(0, 2), ["--kubeconfig", slot.kubeconfig]);
 					if (tool === "helm") {
 						if (args.includes("history")) return JSON.stringify(history);
+						if (args.includes("manifest") && priorFixture)
+							return "original Platform manifest";
 						assert.ok(args.includes("values"));
 						return readValues(args[args.indexOf("--revision") + 1]);
 					}
@@ -216,7 +347,33 @@ function fixture(t, id, failure = "") {
 			},
 		}),
 	);
-	const kube = (args) => {
+	const kube = (args, input) => {
+		if (
+			args[0] === "create" &&
+			args[2]?.endsWith("/selfsubjectaccessreviews")
+		) {
+			const { apiVersion, kind, spec } = JSON.parse(input);
+			assert.deepEqual(spec.resourceAttributes, {
+				namespace,
+				group: "rbac.authorization.k8s.io",
+				resource: "rolebindings",
+				name: "browser-acceptance-site-reader",
+				verb: "get",
+			});
+			state("read site authorization");
+			return JSON.stringify({
+				apiVersion,
+				kind,
+				status: { allowed: fixtureActive },
+			});
+		}
+		if (args.includes("--ignore-not-found")) {
+			assert(
+				!["rolebindings", "roles"].includes(args[1]),
+				"ordinary writer must not probe forbidden fixture RBAC",
+			);
+			return "";
+		}
 		if (args[2] === "kube-system") return "test-cluster";
 		if (args[1] === "ingress") return JSON.stringify({ items: [] });
 		assert.equal(args[2], namespace);
@@ -224,8 +381,9 @@ function fixture(t, id, failure = "") {
 	};
 	const helm = (args) => {
 		assert.ok(args.includes(namespace));
-		if (args[0] === "list") return "";
+		if (args[0] === "list") return priorFixture ? "agent-infra" : "";
 		if (args[0] === "get") {
+			if (priorFixture && args.includes("values")) return readValues("2");
 			assert.deepEqual(args.slice(-2), ["--revision", "2"]);
 			return "deployed manifest";
 		}
@@ -237,6 +395,7 @@ function fixture(t, id, failure = "") {
 		assert.equal(args[0], "upgrade");
 		assert.ok(args.includes("--atomic"));
 		assert.ok(args.includes(`values-${id}.yaml`));
+		if (site) assert.ok(args.includes("browserAcceptanceSite=null"));
 		if (args.includes("bootstrap.databaseOnly=true")) {
 			state("install database");
 			history.push({ revision: 1, status: "deployed" });
@@ -245,7 +404,17 @@ function fixture(t, id, failure = "") {
 				args.includes("deploymentPreflightResults=" + work + "/measured"),
 			);
 			state("upgrade workload");
-			if (failure === "fixture upgrade failure") throw Error(failure);
+			if (failure === "fixture upgrade failure") {
+				if (priorFixture) {
+					assert.equal(fixtureActive, false);
+					history[0].status = "superseded";
+					history.push(
+						{ revision: 3, status: "failed" },
+						{ revision: 4, status: "deployed" },
+					);
+				}
+				throw Error(failure);
+			}
 			history[0].status = "superseded";
 			history.push({ revision: 2, status: "deployed" });
 		}
@@ -272,6 +441,8 @@ esac
 	return {
 		sourceSha,
 		phase,
+		fixtureActive: () => fixtureActive,
+		marker: () => JSON.parse(readFileSync(markerFile, "utf8")),
 		status: () =>
 			previewStatus("status", {
 				...env,
@@ -289,13 +460,15 @@ esac
 					namespaceUid: uid,
 					approved: {
 						messagingEnabled: false,
-						skillHubEnabled: false,
+						skillHubEnabled: true,
 						ingressClassName: "fixture-nginx",
+						postgresInitializationSecret: "fixture-postgres-init",
 						postgresImage: "fixture-postgres",
 					},
 					kube,
 					helm,
 					log,
+					browserSite: site,
 					assertMaterialsCurrent: failure.startsWith("material version changed")
 						? () => {
 								const boundary = {
@@ -372,6 +545,91 @@ for (const failedGate of [
 		assert.deepEqual(f.status(), { slot: "p2", state: "incomplete" });
 	});
 }
+
+for (const failure of ["", "verify browser site"]) {
+	test(`fixture verification ${failure ? "failure retains incomplete" : "publishes the confirmed fixture instance"}`, async (t) => {
+		const f = fixture(t, "p5", failure, {
+			slot: "p5",
+			expiresAt: new Date(Date.now() + 60_000).toISOString(),
+		});
+		const outcome = f.run();
+		if (failure) {
+			await assert.rejects(outcome, /verify browser site/);
+			assert.deepEqual(f.status(), { slot: "p5", state: "incomplete" });
+			assert.equal(f.marker().data.browserSite, undefined);
+		} else {
+			assert.equal((await outcome).revision, 2);
+			assert.equal(f.status().state, "deployed");
+			assert.equal(
+				JSON.parse(
+					Buffer.from(f.marker().data.browserSite, "base64").toString(),
+				).instance,
+				"fixture-instance",
+			);
+		}
+		assert.ok(
+			f.phase.indexOf("verify browser site") >
+				f.phase.indexOf("verify measured revision"),
+		);
+		assert.ok(
+			f.phase.indexOf("install browser site") >
+				f.phase.indexOf("verify measured revision"),
+		);
+		assert.ok(
+			f.phase.indexOf("retire browser site") <
+				f.phase.indexOf("upgrade workload"),
+		);
+		if (failure)
+			assert.equal(
+				f.phase.filter((step) => step === "retire browser site").length,
+				2,
+			);
+		assert.ok(
+			f.phase.indexOf("verify browser site") < f.phase.indexOf("reconcile"),
+		);
+	});
+}
+
+for (const state of ["rotated", "revoked", "expired"]) {
+	test(`the Platform rollback restores its verified snapshot after the fixture is ${state}`, async (t) => {
+		const f = fixture(
+			t,
+			"p5",
+			"fixture upgrade failure",
+			state === "rotated"
+				? {
+						slot: "p5",
+						expiresAt: new Date(Date.now() + 60_000).toISOString(),
+					}
+				: undefined,
+			state,
+		);
+		await assert.rejects(f.run(), /fixture upgrade failure/);
+		assert.equal(f.fixtureActive(), false);
+		assert.equal(f.phase.includes("install browser site"), false);
+		assert.equal(f.marker().data.browserSite, undefined);
+		assert.deepEqual(f.status(), { slot: "p5", state: "incomplete" });
+		const read = (key) =>
+			Buffer.from(f.marker().data[key], "base64").toString();
+		assert.equal(read("recoveredPlatformRevision"), "4");
+		assert.equal(
+			JSON.parse(read("previousDeployment")).sourceSha,
+			"8".repeat(40),
+		);
+	});
+}
+
+test("ordinary p1 rollback does not require inspection of unregistered fixture RBAC", async (t) => {
+	const f = fixture(t, "p1", "fixture upgrade failure", undefined, "omitted");
+	await assert.rejects(f.run(), /fixture upgrade failure/);
+	assert.ok(f.phase.includes("read site authorization"));
+	assert.ok(!f.phase.includes("retire browser site"));
+	assert.equal(
+		Buffer.from(f.marker().data.state, "base64").toString(),
+		"deployed",
+	);
+	assert.equal(Buffer.from(f.marker().data.revision, "base64").toString(), "4");
+});
 
 test("a rotating protected material source cannot publish the new verified revision", async (t) => {
 	const f = fixture(t, "p2", "material version changed");
