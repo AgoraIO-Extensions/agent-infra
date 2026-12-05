@@ -1764,7 +1764,7 @@ async function forwardProductionPublication(context: Context) {
 	const forwardCheck: typeof forward.forwardCheck = forward.forwardCheck;
 	const { forwardApproval, forwardDeclarationPath, forwardValuesPath, forwardSha, forwardDeclaration,
 		readForwardPreparation, forwardCandidate, requireForwardManifest, requireForwardLiveDiff, requireForwardReadback, checkForwardSecretCreation,
-		forwardTargets, forwardSelectedStates, executeForwardBatch, forwardCompletion,
+		forwardTargets, forwardSelectedStates, executeForwardBatch, forwardCompletion, reconcileForwardReadback,
 		forwardHookEffects, forwardHelmHistoryWrites, requireForwardSignedReadback, readForwardHookJobs,
 		forwardDirectoryMigrationRoles, readForwardDirectoryAcl, forwardAdoptionDescription, readForwardAdoptionPlan } = forward;
 	const { administratorCandidate, administratorDeclaration, administratorDeclarationPath, administratorUpgradeHooks,
@@ -1777,8 +1777,8 @@ async function forwardProductionPublication(context: Context) {
 	const identity = context.env.AGENT_INFRA_PRODUCTION_IDENTITY;
 	const apply = context.phase === "apply";
 	forwardCheck(identity === "direct-oidc" && lane.helmHistoryNamespace === lane.namespace, "existing production reader identity unavailable");
-	const kubectl = (args: string[], input?: string) => capture(context, "kubectl",
-		["--request-timeout=2m", "-n", lane.namespace, ...args], { input, secret: true });
+	const kubectl = (args: string[], input?: string, timeout?: number) => capture(context, "kubectl",
+		["--request-timeout=2m", "-n", lane.namespace, ...args], { input, secret: true, timeout });
 	const helm = (args: string[], input?: string) => capture(context, "helm", [...args, "-n", lane.namespace],
 		{ input, secret: true, timeout: args[0] === "upgrade" ? 35 * 60_000 : 2 * 60_000 });
 	forwardCheck(kubectl(["auth", "can-i", "create", "pods", "--subresource=exec"]).trim() === "yes",
@@ -1917,7 +1917,8 @@ async function forwardProductionPublication(context: Context) {
 	const apiScript = readFileSync(new URL("./production-publication-admin-read.ts", import.meta.url), "utf8");
 	const get = (kind: string, name: string) => JSON.parse(kubectl(["get", kind, name, "-o", "json"]));
 	const mountedAuthority = "/var/run/agent-infra/template-publication/publications.json";
-	const readBatch = async (number: number, expected: string, selectedValues: object, adopted: boolean) => {
+	const readBatch = async (number: number, expected: string, selectedValues: object, adopted: boolean,
+		postWrite?: Parameters<typeof reconcileForwardReadback>[2]) => {
 		const installed = requireInstalled(number, expected, selectedValues);
 		const objects = [...releaseResources(expected).values()];
 		const ready = (component: "api" | "worker") => {
@@ -1955,9 +1956,21 @@ async function forwardProductionPublication(context: Context) {
 		};
 		const api = ready("api");
 		const request = JSON.stringify({ items: pins, newId: declaration.newCodexId, configurationSha256: api.configurationSha256, forward: true });
-		const reports = api.names.map(pod => JSON.parse(kubectl(["exec", "-i", pod, "-c", "platform-api", "--",
-			"node", "--input-type=module-typescript", "-e", apiScript], request)));
-		const readback = requireForwardReadback(reports, prepared, adopted);
+		function* reports(remaining?: () => number) {
+			for (const pod of api.names) {
+				const raw = kubectl(["exec", "-i", pod, "-c", "platform-api", "--",
+					"node", "--input-type=module-typescript", "-e", apiScript], request, remaining?.());
+				let report: import("./production-publication-forward.ts").ForwardReadback;
+				try {
+					report = JSON.parse(raw);
+				} catch {
+					throw new Error("PRODUCTION_PUBLICATION_FORWARD_REFUSED: an API readback report is malformed");
+				}
+				yield report;
+			}
+		}
+		const readback = postWrite ? await reconcileForwardReadback(reports, prepared, postWrite)
+			: requireForwardReadback([...reports()], prepared, adopted);
 		const authority = publicationMaterial(cluster, installed);
 		forwardCheck(forwardSha(await authority.readAuthority()) === readback.authorityFileSha256, "mounted API authority differs from the protected authority");
 		const worker = ready("worker");
@@ -2132,8 +2145,18 @@ async function forwardProductionPublication(context: Context) {
 		confirmPersistentHookEffects();
 	};
 	const { request, targets: signed } = await signedRequest(cluster, installed, targets, pin(forwardSelectedStates(before)));
+	let attemptedPublication: string | undefined;
+	let activationAttempted = false;
 	const readCurrent = async () => {
-		const batch = await readBatch(revision + 1, candidate, candidateValues, true);
+		const revocationAllowed = stage.revocation !== "not-ready";
+		const batch = await readBatch(revision + 1, candidate, candidateValues, true, activationAttempted || revocationAllowed ? {
+			previous: stage.after ?? before,
+			activation: attemptedPublication,
+			revocationAllowed,
+			differences: fields => {
+				stage.readbackDifferences = [...new Set([...(stage.readbackDifferences ?? []), ...fields])].sort();
+			},
+		} : undefined);
 		forwardCheck(batch.authorityFileSha256 === before.authorityFileSha256 && isDeepStrictEqual(batch.references, before.references) &&
 			isDeepStrictEqual(batch.originals[0], before.originals[0]), "adopted authority, admission or completed Claude operation changed");
 		stage.after = batch;
@@ -2144,13 +2167,22 @@ async function forwardProductionPublication(context: Context) {
 		const deadline = Date.now() + 2 * 60_000;
 		for (;;) {
 			const batch = await readCurrent();
+			forwardCheck(forwardSelectedStates(batch).every(state => state.counts.unknown === 0),
+				"an original publication has unknown target outcomes");
 			if (forwardSelectedStates(batch).every(state => state.workerReady)) break;
 			forwardCheck(Date.now() < deadline, "the approved Worker binding did not become ready");
 			await delay(5000);
 		}
 		forwardCheck(currentMain() === context.receipt.helmCommit, "the approved environment moved before activation");
 		confirmAdoption();
-		await executeForwardBatch(signed, readCurrent, request, event => stage.publications.push(event));
+		await executeForwardBatch(signed, readCurrent, request, event => {
+			stage.publications.push(event);
+			if (event.action === "attempted") {
+				activationAttempted = true;
+				attemptedPublication = event.publicationId;
+			}
+			if (event.action === "confirmed") attemptedPublication = undefined;
+		});
 		const completeBy = Date.now() + 15 * 60_000;
 		for (;;) {
 			const batch = await readCurrent();
