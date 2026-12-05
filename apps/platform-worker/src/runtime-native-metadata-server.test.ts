@@ -302,7 +302,7 @@ describe("Platform Worker native metadata gateway server", () => {
 							await queryCancelled.promise;
 							throw new Error("Execution authorization unavailable");
 						}
-						return undefined;
+						return null;
 					},
 				},
 				directory,
