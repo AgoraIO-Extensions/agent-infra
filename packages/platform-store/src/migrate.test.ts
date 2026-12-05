@@ -160,10 +160,17 @@ describe("Platform PostgreSQL migration foundation", () => {
 				await client`insert into platform.wecom_receipts(id,request_digest,scope,actor_id,task_boundary,channel_revision,authorization_revision,acceptance_status,reply_handle,expires_at,delivery_status,fence,pending_media_hint_key,created_at,updated_at)
                     values(${status},'fixture','{}','fixture','{}','channel-1','auth-1','accepted','original-handle',now(),${status},7,${status},now(),now())`;
 			}
+			await client`insert into platform.agents (id) values ('legacy-stream-agent')`;
+			await client`insert into platform.wecom_connections (bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+				values ('live','legacy-stream-agent','binding','original-holder',1,now()+interval '5 minutes','connected')`;
+			await client`update platform.wecom_receipts set connection_bot_id='orphaned',connection_fence=1,
+				stream_frame_seq=1,expires_at=created_at+interval '540 seconds' where id in ('pending','sending')`;
+			await client`insert into platform.wecom_receipts(id,request_digest,scope,actor_id,task_boundary,channel_revision,authorization_revision,acceptance_status,reply_handle,expires_at,delivery_status,fence,created_at,updated_at,connection_bot_id,connection_fence,stream_frame_seq)
+				values ('live','fixture','{}','fixture','{}','channel-1','auth-1','accepted','original-handle',now()+interval '540 seconds','pending',7,now(),now(),'live',1,1)`;
 			await builtStore.migratePlatformDatabase(database);
 			await builtStore.migratePlatformDatabase(database);
 			expect(
-				await client`select id,delivery_status,fence,pending_media_hint_key,reply_handle,stream_status,stream_revalidation_notice,final_route from platform.wecom_receipts order by id`,
+				await client`select id,delivery_status,fence,pending_media_hint_key,reply_handle,stream_status,stream_revalidation_notice,final_route from platform.wecom_receipts where id<>'live' order by id`,
 			).toEqual(
 				statuses.map((status) => ({
 					id: status,
@@ -176,6 +183,15 @@ describe("Platform PostgreSQL migration foundation", () => {
 					final_route: null,
 				})),
 			);
+			expect(
+				await client`select id,expires_at=created_at+interval '330 seconds' as projected,
+				coalesce(provider_reply_expires_at,expires_at)=created_at+interval '540 seconds' as original_provider
+				from platform.wecom_receipts where id in ('live','pending','sending') order by id`,
+			).toEqual([
+				{ id: "live", projected: false, original_provider: true },
+				{ id: "pending", projected: true, original_provider: true },
+				{ id: "sending", projected: false, original_provider: true },
+			]);
 		} finally {
 			await client.end();
 			await database.stop();
@@ -3706,6 +3722,7 @@ describe("published Relay authority migration", () => {
 				"wecom_receipts:stream_started_at",
 				"wecom_receipts:queue_reply_limited",
 				"wecom_receipts:stream_revalidation_notice",
+				"wecom_receipts:provider_reply_expires_at",
 			);
 			expect(schemaDelta(catalog, afterCatalog)).toEqual({
 				...expectedDelta,

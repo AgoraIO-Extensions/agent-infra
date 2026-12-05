@@ -274,14 +274,27 @@ function wecomWaitingStop(sql: postgres.ISql) {
 }
 
 /** Legacy reservations have no start timestamp. Use their original receipt time conservatively. */
-function wecomStreamDeadline(sql: postgres.ISql) {
-	return sql`least(r.expires_at, coalesce(r.stream_started_at,
-		case when r.connection_bot_id is not null and r.stream_frame_seq>0 then r.created_at end)
+function wecomStreamDeadline(
+	sql: postgres.ISql,
+	start = sql`coalesce(r.stream_started_at,
+		case when r.connection_bot_id is not null and r.stream_frame_seq>0 then r.created_at end)`,
+) {
+	return sql`least(r.expires_at, ${start}
 		+ (${wecomNativeStreamSafeDurationMsV1}::bigint * interval '1 millisecond'))`;
 }
-function wecomStreamStart(sql: postgres.ISql) {
-	return sql`coalesce(r.stream_started_at, case when r.stream_frame_seq>0 then r.created_at
-		else clock_timestamp() end)`;
+
+function wecomProviderReplyDeadline(sql: postgres.ISql) {
+	return sql`coalesce(r.provider_reply_expires_at,r.expires_at)`;
+}
+
+function reserveWecomStreamWindow(sql: postgres.ISql) {
+	const start = sql`coalesce(r.stream_started_at, case when r.stream_frame_seq>0
+		then r.created_at else statement_timestamp() end)`;
+	const providerDeadline = wecomProviderReplyDeadline(sql);
+	// Older Workers use expires_at both to claim unsubmitted results and to authorize passive media.
+	return sql`stream_started_at=${start},provider_reply_expires_at=${providerDeadline},
+		expires_at=case when r.delivery_status='sending' and r.final_route='passive'
+			then ${providerDeadline} else ${wecomStreamDeadline(sql, start)} end`;
 }
 
 /** A live socket on the original binding. Only a closed stream can move to its successor socket. */
@@ -315,7 +328,7 @@ function receiptSendCurrent(
 	return sql`r.id=${claim.receiptId} and r.fence=${claim.fence}
       and r.actor_id=${claim.actorId} and r.scope=${sql.json({ ...claim.scope })}
       and r.delivery_status='sending' and r.lease_until>clock_timestamp()
-      and (r.final_route='active' or ${media ? sql`(r.final_route='passive' and r.expires_at>clock_timestamp())` : sql`${wecomStreamDeadline(sql)}>clock_timestamp()`})
+      and (r.final_route='active' or ${media ? sql`(r.final_route='passive' and ${wecomProviderReplyDeadline(sql)}>clock_timestamp())` : sql`${wecomStreamDeadline(sql)}>clock_timestamp()`})
       and ${receiptConnectionCurrent(sql, holderId)}
       and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
       and ${wecomContentOpen(sql)}
@@ -1605,9 +1618,13 @@ export class PostgresWecomChannelV1
 					and status='pending' and attempt_count=0 and delivery_fence=0
 					and isfinite(available_at) and available_at>clock_timestamp()`;
 			}
+			const projectDeadline =
+				row.stream_status === "open" && row.connection_bot_id !== null;
 			const [leased] = await sql<
 				{ stream_status: string }[]
 			>`update platform.wecom_receipts r set delivery_status='claimed',fence=fence+1,lease_until=now()+interval '30 seconds',updated_at=now(),
+                provider_reply_expires_at=case when ${projectDeadline} then ${wecomProviderReplyDeadline(sql)} else r.provider_reply_expires_at end,
+                expires_at=case when ${projectDeadline} then ${wecomStreamDeadline(sql)} else r.expires_at end,
                 stream_status=case when stream_status='open' and ${wecomStreamDeadline(sql)}<=now()
                     then case when stream_revalidation_notice is null then 'expired' else 'notice_failed' end else stream_status end,
                 stream_revalidation_notice=case when ${wecomStreamDeadline(sql)}<=now() then null else stream_revalidation_notice end,
@@ -1771,6 +1788,7 @@ export class PostgresWecomChannelV1
 			// Older Workers see an ordinary unsubmitted receipt. Only sending + notice_sending is ambiguous.
 			await this
 				.#sql`update platform.wecom_receipts r set delivery_status='claimed',stream_status='open',
+				provider_reply_expires_at=${wecomProviderReplyDeadline(this.#sql)},expires_at=${wecomStreamDeadline(this.#sql)},
 				lease_until=least(${wecomStreamDeadline(this.#sql)},now()+(${delayMs}::bigint*interval '1 millisecond')),updated_at=now()
 				where r.id=${claim.receiptId} and r.fence=${claim.fence}
 					and r.actor_id=${claim.actorId} and r.scope=${this.#sql.json({ ...claim.scope })}
@@ -1785,6 +1803,9 @@ export class PostgresWecomChannelV1
 				const [receipt] = await sql`
 					update platform.wecom_receipts r
 					set delivery_status='claimed',final_route=null,
+						provider_reply_expires_at=case when r.connection_bot_id is not null and r.final_route='passive'
+							then ${wecomProviderReplyDeadline(sql)} else r.provider_reply_expires_at end,
+						expires_at=case when r.final_route='passive' then ${wecomStreamDeadline(sql)} else r.expires_at end,
 						lease_until=case when ${blockedByStreamAck} then greatest(${wecomStreamDeadline(sql)},now())
 							else now()+(${delayMs}::bigint*interval '1 millisecond') end, updated_at=now()
 					where r.id=${claim.receiptId} and r.fence=${claim.fence}
@@ -1862,7 +1883,9 @@ export class PostgresWecomChannelV1
 			if (!row.current) return "changed";
 			if (unsubmitted)
 				await sql`delete from platform.wecom_receipt_media where receipt_id=${claim.receiptId} and status='pending'`;
-			await sql`update platform.wecom_receipts set delivery_status='sending',final_route=null,
+			await sql`update platform.wecom_receipts r set delivery_status='sending',final_route=null,
+				provider_reply_expires_at=case when ${intent === "window_notice"} then ${wecomProviderReplyDeadline(sql)} else r.provider_reply_expires_at end,
+				expires_at=case when ${intent === "window_notice"} then ${wecomStreamDeadline(sql)} else r.expires_at end,
 				stream_status=case when ${intent === "window_notice"} then 'notice_sending' else stream_status end,
 				stream_revalidation_notice=${intent === "window_notice" ? true : null},
 				lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence}`;
@@ -1950,7 +1973,7 @@ export class PostgresWecomChannelV1
 				for share of e,w skip locked for update of r skip locked`;
 			if (!locked) return null;
 			const [row] = await sql<{ stream_frame_seq: number }[]>`
-				update platform.wecom_receipts r set stream_frame_seq=r.stream_frame_seq+1,stream_started_at=${wecomStreamStart(sql)}
+				update platform.wecom_receipts r set stream_frame_seq=r.stream_frame_seq+1,${reserveWecomStreamWindow(sql)}
 				from platform.conversation_executions e, platform.wecom_connections w
 				where r.id=${candidate.receiptId} and r.reply_handle=${candidate.replyHandle}
 					and r.actor_id=${candidate.actorId} and r.scope=${sql.json({ ...candidate.scope })}
@@ -1977,7 +2000,7 @@ export class PostgresWecomChannelV1
 		const [row] =
 			purpose === true
 				? await sql`update platform.wecom_receipts r
-				set stream_frame_seq=r.stream_frame_seq+1,stream_started_at=${wecomStreamStart(sql)}
+				set stream_frame_seq=r.stream_frame_seq+1,${reserveWecomStreamWindow(sql)}
 				where r.final_route='passive' and r.connection_bot_id is not null and ${eligible}
 				returning id`
 				: await sql`select id from platform.wecom_receipts r where ${eligible}`;
@@ -2025,6 +2048,7 @@ export class PostgresWecomChannelV1
 			const rows =
 				await sql`update platform.wecom_receipts r set delivery_status='sending',
                     final_route=${intent === "window_notice" ? null : (intent ?? "passive")},
+                    expires_at=case when ${intent === undefined} then ${wecomProviderReplyDeadline(sql)} else r.expires_at end,
                     stream_status=case when ${intent === "window_notice"} then 'notice_sending' else stream_status end,
                     stream_revalidation_notice=${intent === "window_notice" ? false : null},
                     lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and actor_id=${authority.actor.actorId} and scope=${sql.json({ ...claim.scope })} and delivery_status='claimed' and lease_until>now() and final_route is null and ${intent === "active" ? sql`stream_status<>'open'` : sql`stream_status='open' and stream_revalidation_notice is not distinct from ${resumingWindowNotice ? false : null}::boolean and ${wecomStreamDeadline(sql)}>clock_timestamp()`} and ${receiptConnectionCurrent(sql, this.#connectionHolderId)} and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and ${wecomContentOpen(sql)} and exists (
@@ -2178,7 +2202,7 @@ export class PostgresWecomChannelV1
 			if (notice.kind === "stop_unknown") {
 				await sql`update platform.wecom_receipts r set stop_unknown_notice_handled=true,
 					stream_frame_seq=stream_frame_seq+1,control_frame_count=control_frame_count+1,
-					stream_started_at=${wecomStreamStart(sql)}
+					${reserveWecomStreamWindow(sql)}
 					where id=${notice.receiptId}`;
 				await this.#limitQueueToStream(sql, notice.receiptId);
 				return "send";
@@ -2196,8 +2220,8 @@ export class PostgresWecomChannelV1
 			const frames = !previous && notice.kind !== "steered" ? 1 : 0;
 			await sql`update platform.wecom_receipts r set busy_notice_execution_id=${notice.executionId},
 				busy_notice_started_at=case when ${!previous} then clock_timestamp() end,
-				stream_frame_seq=stream_frame_seq+${frames},control_frame_count=control_frame_count+${frames},
-				stream_started_at=case when ${frames}>0 then ${wecomStreamStart(sql)} else stream_started_at end
+				stream_frame_seq=stream_frame_seq+${frames},control_frame_count=control_frame_count+${frames}
+				${frames ? sql`,${reserveWecomStreamWindow(sql)}` : sql``}
 				where id=${notice.receiptId}`;
 			if (frames) await this.#limitQueueToStream(sql, notice.receiptId);
 			return previous ? "suppressed" : "send";

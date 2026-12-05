@@ -1735,7 +1735,7 @@ it.each([
 					}[]
 				>`
 				select id, execution_id, conversation_id, fence::int, stream_status, stream_revalidation_notice, final_route, delivery_status,
-					expires_at::text as deadline,
+					least(expires_at,stream_started_at+interval '330 seconds')::text as deadline,
 					lease_until>updated_at and lease_until<=updated_at+interval '15 seconds' and lease_until<=least(expires_at,stream_started_at+interval '330 seconds') as bounded
 				from platform.wecom_receipts where connection_bot_id=${binding.botId}
 			`
@@ -1778,12 +1778,19 @@ it.each([
 					{ timeout: 10_000 },
 				)
 				.toEqual(["<think></think>", displayedText]);
+			expect(
+				await sql`select expires_at=least(${receipt.deadline}::timestamptz,
+					stream_started_at+interval '330 seconds') as compatible_cutoff,
+					provider_reply_expires_at=${receipt.deadline}::timestamptz as original_provider_cutoff
+				from platform.wecom_receipts where id=${receipt.id}`,
+			).toEqual([{ compatible_cutoff: true, original_provider_cutoff: true }]);
 		}
 		if (fault === "deadline")
-			await sql`update platform.wecom_receipts set stream_started_at=clock_timestamp()-interval '310 seconds' where id=${receipt.id}`;
+			await sql`update platform.wecom_receipts set stream_started_at=clock_timestamp()-interval '325 seconds' where id=${receipt.id}`;
 		else
 			await sql`update platform.wecom_receipts
-				set expires_at=clock_timestamp()+(${initialPrepareRace ? 6 : 20}::int*interval '1 second')
+				set expires_at=statement_timestamp()+(${initialPrepareRace ? 6 : 20}::int*interval '1 second'),
+					provider_reply_expires_at=statement_timestamp()+(${initialPrepareRace ? 6 : 20}::int*interval '1 second')
 				where id=${receipt.id}`;
 		const deadline = (await readReceipt())?.deadline;
 		const finalFrames = () =>
@@ -1963,7 +1970,17 @@ it.each([
 			expect(await readReceipt()).toEqual(deferred);
 		}
 		if (fault === "deadline")
-			await sql`update platform.wecom_receipts set stream_started_at=now()-interval '331 seconds' where id=${receipt.id}`;
+			await expect
+				.poll(
+					async () => {
+						const [window] =
+							await sql`select expires_at<=clock_timestamp() as closed
+					from platform.wecom_receipts where id=${receipt.id}`;
+						return window?.closed;
+					},
+					{ timeout: 7_000 },
+				)
+				.toBe(true);
 		if (fault === "late-result")
 			await sql`update platform.conversation_executions set status='completed'
 				where execution_id=${receipt.execution_id}`;

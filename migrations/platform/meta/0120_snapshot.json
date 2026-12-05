@@ -10957,6 +10957,12 @@
           "notNull": true,
           "default": false
         },
+        "provider_reply_expires_at": {
+          "name": "provider_reply_expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "stream_revalidation_notice": {
           "name": "stream_revalidation_notice",
           "type": "boolean",

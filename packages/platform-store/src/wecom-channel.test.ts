@@ -1295,9 +1295,22 @@ describe("WeCom fixed final route (#4587)", () => {
 				if (accepted.outcome !== "accepted" || !accepted.receipt.executionId)
 					throw new Error("Expected execution");
 				await completeWecomExecutionFixture(sql, accepted.receipt.executionId);
+				const receiptId = accepted.receipt.receiptId;
+				if (cutoff === "legacy") {
+					await sql`update platform.wecom_receipts set stream_frame_seq=1,
+						created_at=clock_timestamp()-interval '310 seconds' where id=${receiptId}`;
+					const claimed = await previous.claim();
+					if (!claimed) throw new Error("Expected original receipt claim");
+					expect(claimed).toMatchObject({ receiptId });
+					expect(
+						await sql`select expires_at=created_at+interval '330 seconds' as projected,
+						provider_reply_expires_at=${event.replyExpiresAt}::timestamptz as original_provider
+						from platform.wecom_receipts where id=${receiptId}`,
+					).toEqual([{ projected: true, original_provider: true }]);
+					await previous.defer(claimed, 0);
+				}
 				await sql`update platform.wecom_connections set holder_id='new-holder',fence=2 where bot_id=${botId}`;
 				expect(await successor.claim()).toBeNull();
-				const receiptId = accepted.receipt.receiptId;
 				if (cutoff === "protocol")
 					await sql`update platform.wecom_receipts set expires_at=now()-interval '1 second' where id=${receiptId}`;
 				else if (cutoff === "local")
@@ -1412,6 +1425,10 @@ describe("WeCom outbound media progress (#3229)", () => {
 			...file,
 			kind: "file" as const,
 		}));
+		// Simulate a claimed final just before the shortened stream window ends.
+		await sql`update platform.wecom_receipts set provider_reply_expires_at=expires_at,
+			expires_at=statement_timestamp()+interval '2 seconds',
+			stream_started_at=statement_timestamp()-interval '328 seconds' where id=${claim.receiptId}`;
 		// 只能记录本次领取给出的结果文件。
 		await expect(
 			store.prepare(claim, outboundAuthority("outbound_sender", claim), [
@@ -1430,6 +1447,10 @@ describe("WeCom outbound media progress (#3229)", () => {
 			{ ordinal: 1, file_id: "outbound-b", kind: "file", status: "pending" },
 		]);
 		await sql`update platform.wecom_receipts set stream_started_at=now()-interval '330 seconds' where id=${claim.receiptId}`;
+		expect(
+			await sql`select expires_at=provider_reply_expires_at and expires_at>clock_timestamp() as old_media_window
+			from platform.wecom_receipts where id=${claim.receiptId}`,
+		).toEqual([{ old_media_window: true }]);
 		expect(await store.maySendContent(claim)).toBe(false);
 		expect(await store.maySendContent(claim, "media")).toBe(true);
 		// 结果只能跟在发送意图之后；旧 fence 不能推进进度。
