@@ -18,6 +18,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { parseAllDocuments, stringify } from "yaml";
+import { requiredInputs } from "../deploy/ack/bootstrap-inputs.ts";
 import {
 	acsRolloutBackends,
 	assertCodexTrialNetworkConfiguration,
@@ -2414,6 +2415,106 @@ export { worker as workloadInput };`,
 				code: "FILE_STORAGE_CREDENTIALS_ALIAS",
 				requests: [],
 			});
+		},
+	);
+	const deployedWorker = ({
+		pull = "fixture-image-pull",
+		suffix = "",
+		inline = false,
+	} = {}) =>
+		productionChartValues({
+			manual: { enabled: false },
+			worker: `import { readFileSync } from "node:fs";
+const capacity = JSON.parse(readFileSync("/fixture/capacity.json", "utf8"));
+const { sessionPolicy } = capacity;
+const runtimeAuth = { serviceTokenSecret: { name: "fixture-transport", key: "token" } };
+const policy = { ...sessionPolicy, namespace: ${JSON.stringify(preview)}, runtimeAuth${inline ? `, imagePullSecretName: ${JSON.stringify(pull)}` : ""} };
+const deployed = { policy };
+export const workloadInput = deployed;
+${inline ? "" : `workloadInput.policy.imagePullSecretName = ${JSON.stringify(pull)};`}
+${suffix}`,
+		});
+	await t.test(
+		"documented Workload assembly has the same credential boundary as inline configuration",
+		async () => {
+			const files = { enabled: true, storageCredentialsSecretRef: { name } };
+			const baseline = renderAckChart(
+				{ ...deployedWorker({ inline: true }), files },
+				preview,
+			);
+			assert.equal(baseline.status, 0, baseline.stderr);
+			const identities = (manifest) =>
+				requiredInputs(manifest, preview).filter(
+					(ref) => ref.externalStorageCredentials,
+				);
+			for (const suffix of [
+				`workloadInput.policy.fileExchangeEgress = [{ destination: { ip: "192.0.2.10" }, port: 443 }];`,
+				`workloadInput.policy.runtimeAuth.fileExchangeOrigin = "https://platform-api.example.internal";`,
+				`policy.fileExchangeEgress = [{ destination: { ip: "192.0.2.10" }, port: 443 }];
+runtimeAuth.fileExchangeOrigin = "https://platform-api.example.internal";`,
+			]) {
+				const values = deployedWorker({ suffix });
+				const rendered = renderAckChart({ ...values, files }, preview);
+				assert.equal(rendered.status, 0, rendered.stderr);
+				assert.deepEqual(
+					identities(rendered.stdout),
+					identities(baseline.stdout),
+				);
+				assert.doesNotThrow(() =>
+					atomicRolloutPeerV1(rendered.stdout, preview),
+				);
+				const recovery = renderAckChart(
+					{ ...values, files: { enabled: false } },
+					preview,
+				);
+				assert.equal(recovery.status, 0, recovery.stderr);
+				assert.equal(
+					(await run(values, readyReceipt, projectedPeer)).code,
+					"NO_ACS_ROLLOUT",
+				);
+				assert.equal(
+					(await run({}, readyReceipt, recovery.stdout)).code,
+					"NO_ACS_ROLLOUT",
+				);
+			}
+		},
+	);
+	await t.test(
+		"the deployed Workload pull assignment is checked across candidate and rollback",
+		async () => {
+			const values = deployedWorker({ pull: name });
+			const recovery = renderAckChart(
+				{ ...values, files: { enabled: false } },
+				preview,
+			);
+			assert.equal(recovery.status, 0, recovery.stderr);
+			for (const result of [
+				await run(values, readyReceipt, projectedPeer),
+				await run({}, readyReceipt, recovery.stdout),
+			]) {
+				assert.deepEqual(result, {
+					code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+					requests: [],
+				});
+			}
+		},
+	);
+	await t.test(
+		"indeterminate writes through Workload references stop before Kubernetes reads",
+		async () => {
+			for (const suffix of [
+				"if (capacity.update) workloadInput.policy.imagePullSecretName = capacity.imagePullSecretName;",
+				`workloadInput.policy.imagePullSecretName = "another-pull";`,
+				"const alias = policy.runtimeAuth; alias.serviceTokenSecret = capacity.reference;",
+				"runtimeAuth.serviceTokenSecret.name = capacity.reference;",
+				"workloadInput.policy[capacity.field] = capacity.reference;",
+				"workloadInput.policy.runtimeAuth = capacity.runtimeAuth;",
+				"workloadInput.policy.namespace = capacity.namespace;",
+			])
+				assert.deepEqual(await run(deployedWorker({ suffix }), readyReceipt), {
+					code: "FILE_STORAGE_CREDENTIALS_INVALID",
+					requests: [],
+				});
 		},
 	);
 	const opaque = renderAckChart({ files: { enabled: false } }, preview);
