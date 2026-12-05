@@ -12555,9 +12555,11 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 		});
 		await client`insert into platform.agent_owners (agent_id, owner_id, created_at)
 			values ('agent-dispatch', 'actor-dispatch', now())`;
-		const [{ capacity }] =
+		const [verified] =
 			await client`select state->'verified'->'executionCapacity' as capacity
 			from platform.workload_reconciliations where agent_id = 'agent-dispatch'`;
+		if (!verified) throw new Error("Expected a verified ECI approval");
+		const { capacity } = verified;
 		const original = await prepared(work, false, acsSandboxPolicy);
 		await client`update platform.outbox_items set status = 'pending' where id = ${original.itemId}`;
 		const acs = {
