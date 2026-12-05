@@ -1092,7 +1092,7 @@ if [[ "${Boolean(rollbackHistory)}" == true && "$PWD" == */deploy-executor/sourc
   mkdir -p packages/model-catalog/dist
   printf '%s\n' ${JSON.stringify(`export { parseAdoptedTemplateValidationV2 } from ${JSON.stringify(new URL("../packages/model-catalog/dist/index.mjs", import.meta.url).href)};`)} > packages/model-catalog/dist/index.mjs
 fi
-if [[ "$PWD" == */deploy-executor/source && "$*" == "--filter @agent-infra/agent-runtime... run build" ]]; then
+if [[ "$CHECK_ACS_PREFLIGHT_RUNTIME" == 1 && "$PWD" == */deploy-executor/source && "$*" == "--filter @agent-infra/agent-runtime... run build" ]]; then
   mkdir -p packages/agent-runtime/dist
   touch packages/agent-runtime/dist/index.mjs
 fi
