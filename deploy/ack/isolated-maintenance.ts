@@ -35,6 +35,7 @@ const numberPattern = /^[1-9][0-9]*$/u;
 const runtimeDigestEnv = "AGENT_INFRA_RUNTIME_IMAGE_DIGEST";
 const runtimeRepositoryEnv = "AGENT_INFRA_RUNTIME_IMAGE_REPOSITORY";
 const codexImageEnv = "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE";
+const coreDrainCommands = new Set(["plan-core-drain", "drain-core", "core-drain-status"]);
 const script = fileURLToPath(import.meta.url);
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const deployments = {
@@ -342,7 +343,8 @@ function assertRepairBase(inputs: Inputs, state: ReturnType<typeof readInstallat
 async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceServices, report: Reporter) {
 	assertMaintenanceSource(env);
 	const selected = env.ACK_4405_COMMAND ?? "";
-	requireValue(["status", "repair-runtime-host", "qualify-codex", "qualify-codex-recovery", "plan-codex-recovery", "adopt-codex-recovery", "codex-recovery-status"].includes(selected), "COMMAND_INVALID");
+	const drain = coreDrainCommands.has(selected);
+	requireValue(drain || ["status", "repair-runtime-host", "qualify-codex", "qualify-codex-recovery", "plan-codex-recovery", "adopt-codex-recovery", "codex-recovery-status"].includes(selected), "COMMAND_INVALID");
 	requireValue(/^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE ?? "") && caExists(ca) && env.RUNNER_TEMP, "EXECUTOR_CONFIGURATION");
 	const directory = mkdtempSync(join(env.RUNNER_TEMP, "ack-4405-"));
 	const privateFile = (name: string, contents: string | Buffer) => {
@@ -367,6 +369,58 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		if (recovery) requireValue(recoveryJob && numberPattern.test(operation.run) && numberPattern.test(operation.attempt),
 			"RECOVERY_INPUT_INVALID");
 		assertTarget(inputs.target, inputs.codex.source, get("namespace", "kube-system"), get("namespace", namespace));
+		if (drain) {
+			const { assertCoreDrainPublication, coreDrainCatalogReader, readCoreDrainSupply, runCoreDrain } = await import("./isolated-core-drain.ts");
+			const scope = (args: string[], input?: string, timeout?: number) => run("kubectl", [
+				"--kubeconfig", kubeconfig, "--namespace", namespace, "--request-timeout=30s", ...args,
+			], { input, timeout });
+			await runCoreDrain({
+				command: selected, environment: env, executorTree: run("git", ["-C", root, "write-tree"]).trim(),
+				directory, kubeconfig, kube: scope, run,
+				readAuthority: () => {
+					const authority = get("secret", inputSecret);
+					requireValue(authority.metadata?.namespace === namespace && authority.metadata.name === inputSecret, "PRIVATE_INPUT_UNAVAILABLE");
+					const current = parseInputs(secretBytes(authority, "maintenance.json"));
+					const cluster = get("namespace", "kube-system");
+					const installed = get("namespace", namespace);
+					assertTarget(current.target, current.codex.source, cluster, installed);
+					requireValue(isDeepStrictEqual(resourceStamp(authority), resourceStamp(secret)), "RESOURCE_CHANGED");
+					return { target: current.target, stamp: JSON.stringify([authority, cluster, installed].map(resourceStamp)),
+						supply: readCoreDrainSupply(secretBytes(authority, "core-drain.json")) };
+				},
+				readRelease: revision => readStoredRevision(get, revision),
+				successorState: revision => readHelmSuccessor(kube, revision),
+				readAdoptionReceipt: () => get("secret", candidateReceiptName),
+				adoption: async (baseline, receipt) => {
+					const { originalCodexRecoveryStatus, readRecoveryAdoptionRequest } = await import("./isolated-recovery-adoption.ts");
+					const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"));
+					const adopted = await originalCodexRecoveryStatus({
+						request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
+						successorState: "present", installed: baseline,
+						get: (...args) => args[0] === "secret" && args[1] === candidateReceiptName ? receipt : get(...args),
+						kubectl: coreDrainCatalogReader(secretBytes(secret, "core-drain-catalog-pod.json"), get, scope),
+					}).catch(error => {
+						if (error instanceof Error && error.message === "RUNTIME_INPUT_RECOVERY_CATALOG_UNCONFIRMED")
+							throw new MaintenanceError("ACK_4405_DRAIN_CATALOG_READ_UNAVAILABLE");
+						throw error;
+					});
+					assertCoreDrainPublication(adopted.status);
+					requireValue("observedRevision" in adopted && adopted.observedRevision === baseline.record.version, "DRAIN_ADOPTION_DRIFT");
+					const app = await officialPublication(inputs.app, directory, run);
+					const codex = await officialPublication(recoveryPublication, mkdtempSync(join(directory, "drain-publication-")), run);
+					const declared = documents(baseline.record.manifest);
+					const live = Object.values(deployments).map(([name]) => get("deployment", name));
+					const binding = assertMaintenanceImages(inputs, app, codex, declared, live);
+					requireValue(binding.liveRuntimeDigest === binding.runtimeDigest, "DRAIN_RUNTIME_IMAGE_MISMATCH");
+					const pulls = deployment(declared, workerName).spec.template.spec.imagePullSecrets ?? [];
+					requireValue(Array.isArray(pulls) && pulls.length <= 1, "DRAIN_PROBE_IMAGE_BINDING");
+					return { sdkImage: binding.codexImage.source, probeImage: binding.workerImage, probePullSecret: pulls[0]?.name,
+						appSource: inputs.app.source, pvc: request.pvc };
+				},
+				report: facts => report.stdout(JSON.stringify(facts)),
+			});
+			return;
+		}
 		if (selected === "codex-recovery-status") {
 			const { originalCodexRecoveryStatus, readRecoveryAdoptionRequest } = await import("./isolated-recovery-adoption.ts");
 			const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"));
@@ -595,7 +649,10 @@ export async function runMaintenance(
 		return 0;
 	} catch (error) {
 		// Child errors and malformed private input may contain credentials or resource bodies.
-		report.stderr(error instanceof MaintenanceError || error instanceof RecoveryCandidateError ? error.message : "ACK_4405_MAINTENANCE_FAILED");
+		const safeDrainError = error instanceof Error && coreDrainCommands.has(env.ACK_4405_COMMAND ?? "") &&
+			/^ACK_4405_(?:DRAIN_|BASELINE_OBJECT_)[A-Z_]+$/u.test(error.message);
+		report.stderr(error instanceof MaintenanceError || error instanceof RecoveryCandidateError || safeDrainError
+			? error.message : "ACK_4405_MAINTENANCE_FAILED");
 		return 1;
 	}
 }
