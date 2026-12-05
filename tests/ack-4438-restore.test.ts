@@ -8,11 +8,13 @@ import {
 	restPath,
 } from "../deploy/ack/external-service-acceptance/objects.ts";
 import {
+	type AuditedCreation,
 	auditedCreationFromEvent,
 	createFieldManager,
 	type LiveObject,
 	type RestoreReceipt,
 	runOperation,
+	type Version,
 } from "../deploy/ack/external-service-acceptance/restore.ts";
 
 const installationDigest = "a".repeat(64);
@@ -40,6 +42,10 @@ function fixture() {
 			const object = live.get(resourceId(resource));
 			return object ? structuredClone(object) : null;
 		},
+		previewCreate: (object: Declaration) => ({
+			...structuredClone(object),
+			metadata: { ...object.metadata, resourceVersion: "", uid: "preview" },
+		}),
 		create: (object: Declaration) => {
 			const key = id(object);
 			assert.ok(!live.has(key));
@@ -55,9 +61,10 @@ function fixture() {
 			live.set(key, value);
 			return value;
 		},
-		delete: (resource: Descriptor, uid: string) => {
+		delete: (resource: Descriptor, { uid, resourceVersion }: Version) => {
 			const key = resourceId(resource);
 			assert.equal(live.get(key)?.metadata.uid, uid);
+			assert.equal(live.get(key)?.metadata.resourceVersion, resourceVersion);
 			writes.push(`delete ${key}`);
 			live.delete(key);
 		},
@@ -67,11 +74,7 @@ function fixture() {
 		operation: "restore" | "status" | "cleanup",
 		original?: RestoreReceipt,
 		options?: { runId: string; attempt: string },
-		auditedCreation?: Descriptor & {
-			uid: string;
-			stateDigest: string;
-			auditId: string;
-		},
+		auditedCreation?: AuditedCreation,
 	) =>
 		runOperation(
 			{
@@ -241,6 +244,13 @@ test("metadata audit binds the server UID and permits cleanup only for the pendi
 		},
 	};
 	const read = () => created;
+	const legacy = structuredClone(original);
+	assert.ok(legacy.pendingCreate);
+	Reflect.deleteProperty(legacy.pendingCreate, "intentDigest");
+	assert.throws(
+		() => auditedCreationFromEvent(event, legacy, writer, read),
+		/CREATE_INTENT_DRIFT/,
+	);
 	for (const changed of [
 		{ requestURI: `${event.requestURI}&dryRun=All` },
 		{
@@ -285,11 +295,7 @@ test("metadata audit binds the server UID and permits cleanup only for the pendi
 		/AUDIT_OWNERSHIP_MISMATCH/,
 	);
 	const audit = auditedCreationFromEvent(event, original, writer, read);
-	for (const change of [
-		{ name: "other" },
-		{ uid: "wrong" },
-		{ stateDigest: "changed" },
-	]) {
+	for (const change of [{ name: "other" }, { uid: "wrong" }]) {
 		assert.throws(
 			() =>
 				execute(
@@ -301,6 +307,10 @@ test("metadata audit binds the server UID and permits cleanup only for the pendi
 			/AUDIT/,
 		);
 	}
+	assert.throws(
+		() => execute("cleanup", legacy, { runId: "13", attempt: "1" }, audit),
+		/CREATE_INTENT_DRIFT/,
+	);
 	assert.equal(writes.length, 1);
 	const cleaned = execute(
 		"cleanup",
@@ -316,4 +326,110 @@ test("metadata audit binds the server UID and permits cleanup only for the pendi
 			.length,
 		9,
 	);
+});
+
+test("metadata audit cannot establish the state of an interrupted Deployment from its first read", () => {
+	const { execute, kube, live, receipts, writes } = fixture();
+	const create = kube.create;
+	kube.create = (object) => {
+		const result = create(object);
+		if (object.kind === "Deployment") throw Error("lost acknowledgment");
+		return result;
+	};
+	assert.throws(() => execute("restore"), /lost acknowledgment/);
+	const original = receipts.at(-1);
+	assert.ok(original?.pendingCreate);
+	const target = original.pendingCreate;
+	const current = live.get(resourceId(target));
+	assert.ok(current);
+	const changed = {
+		...current,
+		metadata: { ...current.metadata, resourceVersion: "99" },
+		spec: { ...current.spec, replicas: 2 },
+	};
+	const path = restPath(target);
+	const writer = "dedicated-test-writer";
+	const event = {
+		level: "Metadata",
+		verb: "create",
+		stage: "ResponseComplete",
+		user: { username: writer },
+		responseStatus: { code: 201 },
+		auditID: "12345678-1234-1234-1234-123456789abc",
+		requestURI: `${path.slice(0, path.lastIndexOf("/"))}?fieldManager=${createFieldManager(original.run)}`,
+		annotations: {
+			"ack-4438-receivers-deployment/created-object": `${target.name}:${current.metadata.uid}`,
+		},
+	};
+	const proof = auditedCreationFromEvent(event, original, writer, kube.get);
+	assert.deepEqual(Object.keys(proof).sort(), [
+		"auditId",
+		"kind",
+		"name",
+		"uid",
+	]);
+	live.set(resourceId(target), changed);
+	assert.throws(
+		() => auditedCreationFromEvent(event, original, writer, kube.get),
+		/CREATE_INTENT_DRIFT/,
+	);
+	assert.throws(
+		() => execute("cleanup", original, { runId: "12", attempt: "1" }, proof),
+		/CREATE_INTENT_DRIFT/,
+	);
+	assert.equal(writes.filter((call) => call.startsWith("delete")).length, 0);
+});
+
+test("cleanup accepts a Service allocation without treating Service policy drift as an allocation", () => {
+	const { execute, kube, live, receipts } = fixture();
+	const preview = kube.previewCreate;
+	const create = kube.create;
+	function allocated(object: LiveObject, address: string): LiveObject {
+		return {
+			...object,
+			spec: {
+				...object.spec,
+				clusterIP: address,
+				clusterIPs: [address],
+				ipFamilyPolicy: "SingleStack",
+				ipFamilies: ["IPv4"],
+			},
+		};
+	}
+	kube.previewCreate = (object) =>
+		object.kind === "Service"
+			? allocated(preview(object), "192.0.2.1")
+			: preview(object);
+	kube.create = (object) => {
+		const result = create(object);
+		if (object.kind !== "Service") return result;
+		live.set(id(object), allocated(result, "192.0.2.2"));
+		throw Error("lost acknowledgment");
+	};
+	assert.throws(() => execute("restore"), /lost acknowledgment/);
+	const original = receipts.at(-1);
+	assert.ok(original?.pendingCreate);
+	const target = original.pendingCreate;
+	const saved = kube.get(target);
+	assert.ok(saved);
+	const audit = {
+		kind: target.kind,
+		name: target.name,
+		uid: saved.metadata.uid,
+		auditId: "12345678-1234-1234-1234-123456789abc",
+	};
+	live.set(resourceId(target), {
+		...saved,
+		spec: { ...saved.spec, ipFamilyPolicy: "PreferDualStack" },
+	});
+	assert.throws(
+		() => execute("cleanup", original, { runId: "12", attempt: "1" }, audit),
+		/CREATE_INTENT_DRIFT/,
+	);
+	live.set(resourceId(target), saved);
+	assert.equal(
+		execute("cleanup", original, { runId: "12", attempt: "1" }, audit).complete,
+		true,
+	);
+	assert.equal(live.size, 0);
 });

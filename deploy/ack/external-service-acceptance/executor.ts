@@ -47,6 +47,7 @@ import {
 	ReceiptError,
 	type RestoreReceipt,
 	type Run,
+	type Version,
 	runOperation,
 } from "./restore.ts";
 
@@ -180,8 +181,7 @@ function readInstallation(
 					Object.hasOwn(resourceTypes, audit.kind) &&
 					/^[a-z0-9-]+$/u.test(audit.name) &&
 					namespaceUidPattern.test(audit.uid) &&
-					namespaceUidPattern.test(audit.auditId) &&
-					digestPattern.test(audit.stateDigest),
+					namespaceUidPattern.test(audit.auditId),
 				"ACK_4438_AUDIT_EVIDENCE_INVALID",
 			);
 		}
@@ -536,9 +536,20 @@ function kubernetes(
 				auditProbes,
 			};
 		},
+		previewCreate(object: Declaration) {
+			verifyAdmission(object.kind);
+			return call<LiveObject>([
+				"create",
+				"--dry-run=server",
+				`--field-manager=${createFieldManager(run)}`,
+				"-f",
+				"-",
+				"-o",
+				"json",
+			], object);
+		},
 		create(object: Declaration) {
 			verifyAdmission(object.kind);
-			call(["create", "--dry-run=server", "-f", "-", "-o", "json"], object);
 			return call<LiveObject>(
 				[
 					"create",
@@ -551,13 +562,13 @@ function kubernetes(
 				object,
 			);
 		},
-		delete(resource: Descriptor, uid: string) {
+		delete(resource: Descriptor, { uid, resourceVersion }: Version) {
 			verifyAdmission(resource.kind);
 			call(["delete", "--raw", restPath(resource), "-f", "-"], {
 				apiVersion: "v1",
 				kind: "DeleteOptions",
 				propagationPolicy: "Background",
-				preconditions: { uid },
+				preconditions: { uid, resourceVersion },
 			});
 			const deadline = Date.now() + 30_000;
 			for (;;) {

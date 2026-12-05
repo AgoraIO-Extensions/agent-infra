@@ -219,14 +219,19 @@ node deploy/ack/external-service-acceptance/materials.ts verify \
 以及已签发 TLS Secret UID 与原 Certificate UID 的关系，独立保留材料归属证据。
 未完成的恢复记录当时实际就绪和签发情况。
 
-若原恢复回执保留写前记录但 API 创建响应丢失，安装者从原受保护路径取得
-该次实际创建成功的 ACK 审计事件。Metadata 级别的事件保留专用准入策略写入
-的 `ack-4438-receivers-<kind>/created-object`，值为对象名称及服务端分配的 UID。
-用下列命令核对原运行、真实专用身份、201 结果和准入审计注释，再通过安装者
-身份具名回读同一 UID 并绑定其当前状态摘要。将脱敏结果登记为
-`cleanup.auditedCreation`。执行器再次核对原待写目标、现场 UID 和状态摘要，
-以该 UID 为前置条件删除。缺少可信事件或 UID 不匹配时停止，dry-run 事件不能
-用于清理。审计事件与原回执留在受保护路径。
+恢复写入前，执行器把服务端 dry-run 通过的对象状态摘要写进受保护的原回执。
+摘要覆盖声明和准入后的配置，排除版本、状态及服务端分配的 Service 地址等
+非声明字段。Service 地址族和地址族策略仍参与比较。
+
+若 API 创建响应丢失，安装者从原受保护路径取得该次实际创建成功的 ACK 审计事件。
+Metadata 级别的 `ack-4438-receivers-<kind>/created-object` 注释证明对象名称及
+服务端分配的 UID。用下列命令核对原运行、专用身份、201 结果和注释，再具名
+回读同一 UID。回读状态必须符合原回执的写前摘要。将名称、UID 和审计编号
+登记为 `cleanup.auditedCreation`。
+
+执行器再次核对原待写对象、现场 UID 和写前摘要，以 UID 和刚核对的资源版本作为
+删除前置条件。缺少写前摘要或真实创建事件、UID 不匹配或状态漂移时停止。
+用于预检的 dry-run 事件不能作为清理凭证。原回执和审计事件留在受保护路径。
 
 ```bash
 node deploy/ack/external-service-acceptance/materials.ts audit-create \

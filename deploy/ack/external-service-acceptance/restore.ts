@@ -20,7 +20,6 @@ export type Source = { sha: string; tree: string };
 export type Version = { uid: string; resourceVersion: string };
 export type AuditedCreation = Descriptor & {
 	uid: string;
-	stateDigest: string;
 	auditId: string;
 };
 export const createFieldManager = ({ runId, attempt }: Run) =>
@@ -60,7 +59,7 @@ export type RestoreReceipt = {
 	resources: ResourceReceipt[];
 	observations: (Descriptor & { live: Observation | null })[];
 	sharedRouteDigest: string;
-	pendingCreate?: Descriptor;
+	pendingCreate?: Descriptor & { intentDigest: string };
 	auditedCreation?: AuditedCreation;
 	complete: boolean;
 };
@@ -80,8 +79,9 @@ type Input = {
 type Kubernetes = {
 	readBoundary: () => Boundary;
 	get: (resource: Descriptor) => LiveObject | null;
+	previewCreate: (object: Declaration) => LiveObject;
 	create: (object: Declaration) => LiveObject;
-	delete: (resource: Descriptor, uid: string) => void;
+	delete: (resource: Descriptor, version: Version) => void;
 };
 
 export class ReceiptError extends Error {}
@@ -173,6 +173,43 @@ function observe(
 	};
 }
 
+function creationIntentDigest(object: LiveObject, target: Descriptor) {
+	requireValue(
+		object?.kind === target.kind &&
+			object.metadata?.name === target.name &&
+			object.metadata.namespace === namespace,
+		"ACK_4438_RESOURCE_RESPONSE_INVALID",
+	);
+	const { metadata, status: _status, spec, ...fields } = object;
+	const stableMetadata: Record<string, unknown> = { ...metadata };
+	for (const field of ["uid", "resourceVersion", "creationTimestamp", "managedFields"])
+		delete stableMetadata[field];
+	const annotations = { ...metadata.annotations };
+	delete annotations["deployment.kubernetes.io/revision"];
+	const stableSpec = { ...spec };
+	if (object.kind === "Service") {
+		// Dry-run addresses are predictions. Retain the approved IP family and Service settings.
+		delete stableSpec.clusterIP;
+		delete stableSpec.clusterIPs;
+	}
+	return digest({
+		...fields,
+		metadata: { ...stableMetadata, annotations },
+		spec: stableSpec,
+	});
+}
+
+function confirmCreationIntent(
+	current: LiveObject,
+	pending: NonNullable<RestoreReceipt["pendingCreate"]>,
+) {
+	requireValue(
+		/^[a-f0-9]{64}$/u.test(pending.intentDigest) &&
+			creationIntentDigest(current, pending) === pending.intentDigest,
+		"ACK_4438_CREATE_INTENT_DRIFT",
+	);
+}
+
 export function auditedCreationFromEvent(
 	event: {
 		level?: string;
@@ -237,14 +274,8 @@ export function auditedCreationFromEvent(
 		current?.metadata.namespace === namespace && current.metadata.uid === uid,
 		"ACK_4438_AUDIT_OWNERSHIP_MISMATCH",
 	);
-	const observed = observe(current, target);
-	requireValue(observed, "ACK_4438_AUDIT_OWNERSHIP_MISMATCH");
-	return {
-		...target,
-		uid,
-		stateDigest: observed.stateDigest,
-		auditId: event.auditID,
-	};
+	confirmCreationIntent(current, target);
+	return { kind: target.kind, name: target.name, uid, auditId: event.auditID };
 }
 
 function confirmedReceipt(input: Input, keys: Set<string>) {
@@ -379,16 +410,26 @@ export function runOperation(
 				input.original?.plan.some(
 					(target) => resourceId(target) === resourceId(audit) && !target.live,
 				) &&
-				(!auditedTarget.live ||
-					(auditedTarget.live.uid === audit.uid &&
-						auditedTarget.live.stateDigest === audit.stateDigest)),
+				(!auditedTarget.live || auditedTarget.live.uid === audit.uid),
 			"ACK_4438_AUDIT_OWNERSHIP_MISMATCH",
 		);
+		requireValue(
+			/^[a-f0-9]{64}$/u.test(pending.intentDigest),
+			"ACK_4438_CREATE_INTENT_DRIFT",
+		);
+		if (auditedTarget.live) {
+			const current = kube.get(audit);
+			requireValue(
+				current?.metadata.uid === audit.uid &&
+					current.metadata.resourceVersion === auditedTarget.live.resourceVersion,
+				"ACK_4438_RESOURCE_DRIFT",
+			);
+			confirmCreationIntent(current, pending);
+		}
 		report.auditedCreation = {
 			kind: audit.kind,
 			name: audit.name,
 			uid: audit.uid,
-			stateDigest: audit.stateDigest,
 			auditId: audit.auditId,
 		};
 	}
@@ -424,16 +465,23 @@ export function runOperation(
 			"ACK_4438_RESOURCE_DRIFT",
 		);
 		if (operation === "cleanup" && target.live) {
-			kube.delete(target, target.live.uid);
+			kube.delete(target, target.live);
 		} else if (operation === "restore") {
 			const declaration = objects.find(
 				(object) =>
 					object.kind === target.kind && object.metadata.name === target.name,
 			);
 			requireValue(declaration, "ACK_4438_RESOURCE_DECLARATION");
-			report.pendingCreate = { kind: target.kind, name: target.name };
+			report.pendingCreate = {
+				kind: target.kind,
+				name: target.name,
+				intentDigest: creationIntentDigest(kube.previewCreate(declaration), target),
+			};
 			persist(report);
-			const live = observe(kube.create(declaration), target);
+			assertBoundary();
+			const created = kube.create(declaration);
+			confirmCreationIntent(created, report.pendingCreate);
+			const live = observe(created, target);
 			requireValue(live, "ACK_4438_RESOURCE_RESPONSE_INVALID");
 			const { uid, resourceVersion, stateDigest } = live;
 			const entry = {
