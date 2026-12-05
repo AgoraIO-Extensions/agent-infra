@@ -2198,6 +2198,137 @@ else if (a[0] !== "diff" || !a.includes("--quiet")) process.exit(1);
 	}
 });
 
+test("protected preview deploy rejects aliases before Kubernetes reads and verifies only the two dedicated keys", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "p1-file-secret-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const preview = "agent-infra-preview-p1";
+	const name = "fixture-file-storage";
+	const manifest = join(dir, "manifest.yaml");
+	const calls = join(dir, "calls");
+	const peer = join(dir, "peer.yaml");
+	const kube = join(dir, "kubectl");
+	await writeFile(
+		kube,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");
+if (args.includes(${JSON.stringify(name)})) {
+ if (!process.env.TEST_STORAGE_SEEN) process.exit(1);
+ process.stdout.write(process.env.TEST_STORAGE_SEEN);
+} else if (!args.includes("--ignore-not-found")) {
+ process.stdout.write(JSON.stringify({items: []}));
+}
+`,
+		{ mode: 0o700 },
+	);
+	const run = async (overrides = {}, seen = "", recovery = "") => {
+		const rendered = renderAckChart(
+			{
+				...overrides,
+				files: { enabled: true, storageCredentialsSecretRef: { name } },
+			},
+			preview,
+		);
+		assert.equal(rendered.status, 0, rendered.stderr);
+		await writeFile(manifest, rendered.stdout);
+		await writeFile(calls, "");
+		if (recovery) await writeFile(peer, recovery);
+		const checked = spawnSync(
+			process.execPath,
+			[
+				join(
+					import.meta.dirname,
+					"../deploy/ack/networkpolicy-enforcement.mjs",
+				),
+				"--acs-rollout",
+			],
+			{
+				encoding: "utf8",
+				env: {
+					...process.env,
+					ACK_NAMESPACE: preview,
+					ACK_RENDERED_MANIFEST_FILE: manifest,
+					KUBECTL_BIN: kube,
+					ACK_ATOMIC_PEER_MANIFEST_FILE: recovery ? peer : "",
+					ACK_NETWORKPOLICY_EVIDENCE_FILE: "",
+					TEST_STORAGE_SEEN: seen,
+				},
+			},
+		);
+		return {
+			code: checked.stderr
+				? JSON.parse(checked.stderr).code
+				: JSON.parse(checked.stdout).reason,
+			requests: (await readFile(calls, "utf8"))
+				.split("\n")
+				.filter(Boolean)
+				.map(JSON.parse),
+		};
+	};
+	for (const alias of [
+		{ operations: { enabled: true, configurationSecret: name } },
+		{
+			operations: {
+				enabled: true,
+				configurationSecret: name,
+				prometheusCredentialsSecret: "fixture-prometheus",
+			},
+		},
+		{
+			personalRelayKeyMetadataSecretRef: {
+				name,
+				key: "checkpoint-api-credentials.json",
+			},
+		},
+		{
+			agentVersion: "1.0.0",
+			skillHub: {
+				enabled: true,
+				objectStorage: { enabled: true, secretName: name },
+			},
+		},
+	]) {
+		assert.deepEqual(await run(alias), {
+			code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+			requests: [],
+		});
+	}
+	const aliasedPeer = renderAckChart(
+		{
+			files: { enabled: true, storageCredentialsSecretRef: { name } },
+			operations: { enabled: true, configurationSecret: name },
+		},
+		preview,
+	).stdout;
+	assert.throws(() => atomicRolloutPeerV1(aliasedPeer, preview), {
+		code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+	});
+	const oldWorkerAlias = renderAckChart(
+		{
+			operations: { enabled: true, configurationSecret: name },
+		},
+		preview,
+	).stdout;
+	assert.deepEqual(await run({}, "", oldWorkerAlias), {
+		code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+		requests: [],
+	});
+	for (const seen of ["", `Secret\n${preview}\n${name}\n`]) {
+		const rejected = await run({}, seen);
+		assert.equal(rejected.code, "FILE_STORAGE_CREDENTIALS_UNAVAILABLE");
+		assert.equal(rejected.requests.length, 1);
+		const [request] = rejected.requests;
+		assert(request.includes(name));
+		assert(request.at(-1).startsWith("go-template="));
+		assert.match(request.at(-1), /file-api-credentials\.json/);
+		assert.match(request.at(-1), /checkpoint-api-credentials\.json/);
+	}
+	const ready = await run({}, `Secret\n${preview}\n${name}\nready`);
+	assert.equal(ready.code, "NO_ACS_ROLLOUT");
+	assert(ready.requests[0].includes(name));
+});
+
 test("the rollout gate accepts only the chart's PostgreSQL TLS bootstrap shape", () => {
 	const namespace = "agent-infra";
 	const values = {
@@ -2281,6 +2412,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const real = [
 		gate,
 		"deploy/ack/postgres-hba.ts",
+		"deploy/ack/file-storage-secret.ts",
 		policy,
 		"packages/platform-core/src/maintenance-network-evidence.ts",
 		"apps/platform-worker/Dockerfile",
@@ -2733,6 +2865,7 @@ test("a headless executor archive must match the real release checkout and its o
 		"deploy/ack/active-codex-trial.ts",
 		"deploy/ack/private-input.ts",
 		"deploy/ack/postgres-hba.ts",
+		"deploy/ack/file-storage-secret.ts",
 		"deploy/ack/configuration-source-preflight.ts",
 	])
 		await symlink(join(root, path), join(target, path));

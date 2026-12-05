@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
+import { fileStorageSecrets, verifyFileStorageSecret } from "./file-storage-secret.ts";
 import { postgresHbaName, postgresHbaVolume } from "./postgres-hba.ts";
 import { privateJson } from "./private-input.ts";
 import { configurationMount, validateConfigurationSourceBindings, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
@@ -480,6 +481,30 @@ function databaseBootstrap(documents) {
 	});
 }
 
+function rolloutFileStorageSecrets(documents, namespace) {
+	try {
+		return fileStorageSecrets(documents, namespace);
+	} catch (error) {
+		fail(error?.message === "FILE_STORAGE_CREDENTIALS_ALIAS"
+			? "FILE_STORAGE_CREDENTIALS_ALIAS"
+			: "FILE_STORAGE_CREDENTIALS_INVALID");
+	}
+}
+
+function verifyRolloutFileStorage(target, recovery, namespace, kubectl) {
+	const references = rolloutFileStorageSecrets(
+		recovery ? [...target.documents, ...recovery.documents] : target.documents,
+		namespace,
+	);
+	for (const name of new Set(references.map(reference => reference.name))) {
+		try {
+			verifyFileStorageSecret(name, namespace, kubectl);
+		} catch {
+			fail("FILE_STORAGE_CREDENTIALS_UNAVAILABLE");
+		}
+	}
+}
+
 function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 	const documents = renderedDocuments(renderedManifest);
 	const workers = documents.filter(
@@ -491,6 +516,7 @@ function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 	if (rollout) {
 		if (documents.some(doc => doc.metadata?.namespace && doc.metadata.namespace !== namespace))
 			fail("RENDERED_MANIFEST_INVALID");
+		rolloutFileStorageSecrets(documents, namespace);
 		// Helm normally omits metadata.namespace; these cluster-scoped objects
 		// carry the release namespace in their names.
 		for (const doc of documents) {
@@ -2241,6 +2267,7 @@ async function runGate() {
 	let platformSessionAdmission;
 	if (rollout) {
 		const target = renderedRolloutTarget(renderedManifest, namespace, true);
+		verifyRolloutFileStorage(target, atomicPeer, namespace, kubectl);
 		// A database-only recovery has no Worker configuration. Its paired release supplies
 		// the actual Worker and mounted source used while Helm restores this revision.
 		const workload = !target.worker && atomicPeer?.worker ? atomicPeer : target;

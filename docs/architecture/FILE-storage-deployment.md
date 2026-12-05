@@ -73,8 +73,9 @@ Platform API 所在 namespace 已供应的具名 Secret。Secret 的两个键分
 `/var/run/agent-infra/file-storage/file-api-credentials.json`。如声明 `checkpoints`，
 `checkpoints.credentialsFile` 设为 `/var/run/agent-infra/file-storage/checkpoint-api-credentials.json`。
 这两个文件只读挂载到 Platform API，缺少 Secret 或键时 Pod 无法挂载，配置引用或内容无效时
-API 拒绝启动。发布方须在部署前独立供应此 Secret。部署预检核对具名 Secret 和所需键，拒绝
-与其他用途共用该 Secret。Bootstrap 材料与 ACK 输入采集均不携带其数据。凭据经部署供应链
+API 拒绝启动。发布方在 namespace 就绪后、启用 API 文件数据面前独立供应此 Secret。第一阶段
+bootstrap 可先创建 namespace。部署前先核对候选和回退清单中的 Secret 引用，再核对具名
+Secret 的所需键。Bootstrap 材料与 ACK 输入采集均不携带其数据。凭据经部署供应链
 交付，不写入 Git 或共享预览输入归档。更换凭据时用新的 Secret 名触发 API 滚动，使文件
 数据面在启动时重新加载。
 

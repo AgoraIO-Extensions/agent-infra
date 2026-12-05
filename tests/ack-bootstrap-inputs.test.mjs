@@ -156,6 +156,11 @@ test("deployment checks read the dedicated file Secret without admitting it to b
 	assert.equal(storage.externalStorageCredentials, true);
 	const read = (args) => {
 		const [, namespace, , kind, requested] = args;
+		if (requested === name) {
+			assert.equal(kind, "secret");
+			assert(args.at(-1).startsWith("go-template="));
+			return `Secret\n${namespace}\n${requested}\nready`;
+		}
 		const entry = inputs.find(
 			(item) => item.kind === kind && item.name === requested,
 		);
@@ -204,6 +209,76 @@ test("deployment checks read the dedicated file Secret without admitting it to b
 	await assert.rejects(
 		prepareBootstrapInputs(f.config, stringify(api)),
 		/FILE_STORAGE_CREDENTIALS_ALIAS/,
+	);
+});
+
+test("first bootstrap creates the namespace before independent file credentials are supplied", async () => {
+	const f = await fixture();
+	const name = "fixture-file-storage";
+	const chart = renderAckChart({
+		files: { enabled: true, storageCredentialsSecretRef: { name } },
+	});
+	assert.equal(chart.status, 0, chart.stderr);
+	const api = parseAllDocuments(chart.stdout)
+		.map((doc) => doc.toJSON())
+		.find(
+			(doc) =>
+				doc?.kind === "Deployment" && doc.metadata.name === "agent-infra-api",
+		);
+	const pod = api.spec.template.spec;
+	pod.volumes = pod.volumes.filter(
+		(volume) => volume.name === "file-storage-credentials",
+	);
+	pod.initContainers = [];
+	pod.containers = pod.containers.filter(
+		(container) => container.name === "platform-api",
+	);
+	const [container] = pod.containers;
+	container.volumeMounts = container.volumeMounts.filter(
+		(mount) => mount.name === "file-storage-credentials",
+	);
+	container.env = container.env.filter(
+		(entry) => entry.name === "PLATFORM_API_FILE_STORAGE_CREDENTIALS_PROJECTED",
+	);
+	delete pod.imagePullSecrets;
+	const rendered = f.rendered + "---\n" + stringify(api);
+	const reads = [];
+	const kubectl = (args, input) => {
+		if (args.includes("get")) reads.push(args);
+		if (args.includes(name)) {
+			assert(args.at(-1).startsWith("go-template="));
+			const secret = f.objects.get("Secret/" + name);
+			if (!secret) throw new Error("missing");
+			const ready =
+				secret.data["file-api-credentials.json"] &&
+				secret.data["checkpoint-api-credentials.json"];
+			return `Secret\n${f.config.namespace}\n${name}\n${ready ? "ready" : ""}`;
+		}
+		return f.kubectl(args, input);
+	};
+
+	await bootstrapInputs(f.config, rendered, kubectl, true);
+	assert.equal(f.writes[0], "namespace/rebuild-test");
+	assert(!reads.some((args) => args.includes(name)));
+	assert(!f.writes.includes("Secret/" + name));
+	assert.throws(
+		() => checkExistingInputs(rendered, kubectl, f.config.namespace),
+		/missing/,
+	);
+
+	const secret = {
+		kind: "Secret",
+		metadata: { name, namespace: f.config.namespace },
+		data: { "file-api-credentials.json": "fixture" },
+	};
+	f.objects.set("Secret/" + name, secret);
+	assert.throws(() =>
+		checkExistingInputs(rendered, kubectl, f.config.namespace),
+	);
+	secret.data["checkpoint-api-credentials.json"] = "fixture";
+	assert.equal(
+		checkExistingInputs(rendered, kubectl, f.config.namespace).objectCount,
+		5,
 	);
 });
 
