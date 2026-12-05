@@ -7,6 +7,15 @@ type AttemptStore = ReturnType<typeof createPreflightAttemptStore>;
 const submitMessage = "production-template-preflight-submit-v1";
 const submitResponse = "production-template-preflight-result-v1";
 
+export function protectedPreflightChildEnvironment(parent: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const child = { ...parent };
+	for (const name of [
+		"AGENT_INFRA_RELAY_KEY_FILE", "AGENT_INFRA_TASK_ACCEPTANCE_FILE",
+		"AGENT_INFRA_PREFLIGHT_PROTECTION_FILE", "GH_TOKEN", "GITHUB_TOKEN",
+	]) delete child[name];
+	return child;
+}
+
 export function requestProtectedPreflightSubmit(body: Record<string, unknown>): Promise<unknown> {
 	return new Promise((resolve, reject) => {
 		const unavailable = () => fail(new Error("PREFLIGHT_PROTECTED_PARENT_UNAVAILABLE"));

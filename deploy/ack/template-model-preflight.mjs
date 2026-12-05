@@ -24,7 +24,7 @@ import { containerBoundaryAttestationV1, sessionScopeAttestationV1 } from "../..
 import { createWorkerRuntimeGrantSignerV4 } from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
 import { RuntimePrivateRelayKeyFieldV1Schema, RuntimeOperationResponseV4Schema, RuntimeSubmitTurnRequestV4Schema, runtimeRequestSigningPayloadV4 } from "../../packages/contracts/src/runtime/index.ts";
 import { noteProtectedAdoption, prepareProtectedMeasurement, projectProductionMeasurement, protectedEvidenceFiles, readProductionPreflightProtection } from "./production-template-measurement.ts";
-import { bindProtectedPreflightChild, createProtectedPreflightSubmit, requireProtectedRuntimeV4 } from "./template-preflight-submit.ts";
+import { bindProtectedPreflightChild, createProtectedPreflightSubmit, protectedPreflightChildEnvironment, requireProtectedRuntimeV4 } from "./template-preflight-submit.ts";
 
 const runner = join(import.meta.dirname, "template-model-preflight-runner.mts");
 export { productionPreflightProtocolVersion } from "./production-template-measurement.ts";
@@ -1206,7 +1206,9 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const runRunner = async () => {
 			portForward = undefined;
 			const io = singleAgent ? "ignore" : "inherit";
-			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob, "--managed-port-forward"], { stdio: [io, io, io, "ipc"] });
+			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob, "--managed-port-forward"], {
+				stdio: [io, io, io, "ipc"], env: protectedMeasurement ? protectedPreflightChildEnvironment() : process.env,
+			});
 			activeChild = child;
 			const unbind = protectedSubmit && bindProtectedPreflightChild(child, (message) => {
 				const request = RuntimeSubmitTurnRequestV4Schema.parse(message);

@@ -678,6 +678,34 @@ test("success and the actual adoption files survive a lost terminal CAS response
 	);
 });
 
+test("a protected runner child receives the Apply phase without the parent's submission materials", async () => {
+	const { protectedPreflightChildEnvironment } = await import(
+		"../deploy/ack/template-preflight-submit.ts"
+	);
+	const env = protectedPreflightChildEnvironment({
+		AGENT_INFRA_PRODUCTION_PHASE: "apply",
+		AGENT_INFRA_RELAY_KEY_FILE: "/fixture/relay",
+		AGENT_INFRA_TASK_ACCEPTANCE_FILE: "/fixture/acceptance",
+		AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: "/fixture/protection",
+		GH_TOKEN: "synthetic-only",
+	});
+	const stdout = execFileSync(
+		process.execPath,
+		[
+			"-e",
+			`
+		const assert = require("node:assert/strict");
+		assert.equal(process.env.AGENT_INFRA_PRODUCTION_PHASE, "apply");
+		for (const name of ["AGENT_INFRA_RELAY_KEY_FILE", "AGENT_INFRA_TASK_ACCEPTANCE_FILE",
+			"AGENT_INFRA_PREFLIGHT_PROTECTION_FILE", "GH_TOKEN"]) assert.equal(process.env[name], undefined);
+		console.log("protected-child");
+	`,
+		],
+		{ env, encoding: "utf8" },
+	);
+	assert.equal(stdout.trim(), "protected-child");
+});
+
 test("the bound Runtime recognizes V4 submit and original-result reads without acquiring a send slot", async (t) => {
 	const routes = [];
 	let routeFailure = false;

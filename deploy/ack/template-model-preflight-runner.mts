@@ -37,7 +37,9 @@ async function run() {
 	const c = JSON.parse(jobBytes);
 	const protectedSubmit = c.namespace === "agent-infra";
 	if (protectedSubmit && (process.env.AGENT_INFRA_PRODUCTION_PHASE !== "apply" || !managedForward ||
-		!/^template-validation-[a-z0-9-]+$/u.test(c.protectedValidationId ?? "") || c.relayKeyFile !== undefined)) fail();
+		!/^template-validation-[a-z0-9-]+$/u.test(c.protectedValidationId ?? "") || c.relayKeyFile !== undefined ||
+		process.env.AGENT_INFRA_RELAY_KEY_FILE !== undefined || process.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE !== undefined ||
+		process.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE !== undefined)) fail();
 	if (c.schemaVersion !== 1 || typeof c.kubeconfig !== "string" || !isAbsolute(c.kubeconfig) || typeof c.namespace !== "string" || c.scope !== "isolated-template-real-model" ||
 		!['codex','claude','opencode','pi'].includes(c.templateId) || !c.operatorApprovalRef ||
 		!isAbsolute(c.worktree) || !isAbsolute(c.outputDirectory) ||
