@@ -259,6 +259,47 @@ test("external file credentials are projected only into Platform API", () => {
 	}
 });
 
+test("external file credentials cannot alias ordinary configuration or a Helm Secret", () => {
+	const fixture = productionChartValues();
+	const workerName = render(fixture)
+		.find(
+			(item) =>
+				item.kind === "Deployment" &&
+				item.metadata.name === "agent-infra-worker",
+		)
+		.spec.template.spec.volumes.find(
+			(volume) => volume.name === "worker-configuration",
+		).secret.secretName;
+	for (const [name, values] of [
+		["agent-infra-worker-configuration", {}],
+		["agent-infra-api-configuration", {}],
+		[workerName, fixture],
+		[
+			"preview-file-storage",
+			{
+				chartSecrets: {
+					enabled: true,
+					items: {
+						"preview-file-storage": {
+							data: { "file-api-credentials.json": b64("{}") },
+						},
+					},
+				},
+			},
+		],
+	] as const) {
+		const rendered = renderAckChart({
+			...values,
+			files: { enabled: true, storageCredentialsSecretRef: { name } },
+		});
+		assert.notEqual(rendered.status, 0);
+		assert.match(
+			rendered.stderr,
+			/storageCredentialsSecretRef requires a dedicated external Secret/,
+		);
+	}
+});
+
 test("PostgreSQL serves TLS on the existing Service and preserves the original HBA", () => {
 	const postgres = {
 		enabled: true,

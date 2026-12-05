@@ -2280,6 +2280,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const companionPath = "deploy/ack/chart/files/" + companion;
 	const real = [
 		gate,
+		"deploy/ack/postgres-hba.ts",
 		policy,
 		"packages/platform-core/src/maintenance-network-evidence.ts",
 		"apps/platform-worker/Dockerfile",
@@ -2731,6 +2732,7 @@ test("a headless executor archive must match the real release checkout and its o
 		"packages",
 		"deploy/ack/active-codex-trial.ts",
 		"deploy/ack/private-input.ts",
+		"deploy/ack/postgres-hba.ts",
 		"deploy/ack/configuration-source-preflight.ts",
 	])
 		await symlink(join(root, path), join(target, path));

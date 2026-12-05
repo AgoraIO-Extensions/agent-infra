@@ -201,6 +201,21 @@ function endpoint(value: unknown, field: string): string {
 	return endpoint;
 }
 
+function storageCredentialPath(
+	value: unknown,
+	field: "storage.credentialsFile" | "checkpoints.credentialsFile",
+	projected: boolean | undefined,
+	projectedFile: string,
+) {
+	const path = value === undefined ? undefined : absolutePath(value, field);
+	if (
+		projected &&
+		path !== `${PROJECTED_CREDENTIALS_DIRECTORY}/${projectedFile}`
+	)
+		invalid(field);
+	return path;
+}
+
 async function credentials(
 	read: ReadTextFile,
 	path: string,
@@ -308,17 +323,12 @@ export async function createProductionPlatformFileDeploymentV1(
 		600_000,
 		"storage.timeoutMs",
 	);
-	const storageCredentialsPath =
-		storage.credentialsFile === undefined
-			? undefined
-			: absolutePath(storage.credentialsFile, "storage.credentialsFile");
-
-	if (
-		options.storageCredentialsProjected &&
-		storageCredentialsPath !==
-			PROJECTED_CREDENTIALS_DIRECTORY + "/file-api-credentials.json"
-	)
-		invalid("storage.credentialsFile");
+	const storageCredentialsPath = storageCredentialPath(
+		storage.credentialsFile,
+		"storage.credentialsFile",
+		options.storageCredentialsProjected,
+		"file-api-credentials.json",
+	);
 
 	const signing = strictRecord(root.signing, [
 		"issuer",
@@ -519,20 +529,12 @@ export async function createProductionPlatformFileDeploymentV1(
 						source.endpoint === undefined
 							? undefined
 							: endpoint(source.endpoint, "checkpoints.endpoint");
-					const credentialsPath =
-						source.credentialsFile === undefined
-							? undefined
-							: absolutePath(
-									source.credentialsFile,
-									"checkpoints.credentialsFile",
-								);
-					if (
-						options.storageCredentialsProjected &&
-						credentialsPath !==
-							PROJECTED_CREDENTIALS_DIRECTORY +
-								"/checkpoint-api-credentials.json"
-					)
-						invalid("checkpoints.credentialsFile");
+					const credentialsPath = storageCredentialPath(
+						source.credentialsFile,
+						"checkpoints.credentialsFile",
+						options.storageCredentialsProjected,
+						"checkpoint-api-credentials.json",
+					);
 					const keys =
 						credentialsPath === undefined
 							? undefined

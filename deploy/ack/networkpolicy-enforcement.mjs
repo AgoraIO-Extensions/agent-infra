@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
+import { postgresHbaName, postgresHbaVolume } from "./postgres-hba.ts";
 import { privateJson } from "./private-input.ts";
 import { configurationMount, validateConfigurationSourceBindings, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { workerNetworkFields } from "./chart/files/worker-network-fields.mjs";
@@ -379,7 +380,8 @@ export function observedSessionComputes(documents, namespace) {
 		!policy.status?.typeChecking?.expressionWarnings?.length ? admitted : ["eci", "acs"];
 }
 
-function postgresBootstrapPod(pod, hba) {
+function postgresBootstrapPod(statefulSet, hba) {
+	const pod = statefulSet.spec.template.spec;
 	const [pg] = pod.containers;
 	const data = { name: "data", mountPath: "/var/lib/postgresql/data" };
 	const mounts = [data];
@@ -410,17 +412,9 @@ function postgresBootstrapPod(pod, hba) {
 	}
 
 	if (hba) {
-		const contents = hba.data?.["pg_hba.conf"];
-		const reader = typeof contents === "string" &&
-			/^hostssl "([a-z_][a-z0-9_]{0,62})" "([a-z_][a-z0-9_]{0,62})" 127\.0\.0\.1\/32 scram-sha-256$/m.exec(contents);
-		if (!tls || hba.apiVersion !== "v1" || hba.binaryData !== undefined || !reader ||
-			pg.env?.find(entry => entry.name === "POSTGRES_USER")?.value === reader[2]) return false;
-		const hbaTemplate = readFileSync(new URL("./chart/files/postgres-tls-readonly.hba", import.meta.url), "utf8");
-		const expected = hbaTemplate.replaceAll("PLATFORM_DATABASE", JSON.stringify(reader[1]))
-			.replaceAll("OBSERVER_USER", JSON.stringify(reader[2]));
-		if (!same(hba.data, { "pg_hba.conf": expected })) return false;
+		if (!tls || !postgresHbaVolume(hba, statefulSet)) return false;
 		const path = "/var/run/agent-infra/postgres-hba";
-		volumes.push({ name: "postgres-hba", configMap: { name: hba.metadata.name } });
+		volumes.push({ name: "postgres-hba", configMap: { name: postgresHbaName } });
 		mounts.push({ name: "postgres-hba", mountPath: path, readOnly: true });
 		args.push("-c", `hba_file=${path}/pg_hba.conf`);
 	}
@@ -451,7 +445,7 @@ function databaseBootstrap(documents) {
 	if (byId.size !== documents.length) return false;
 	const service = byId.get("Service/" + postgres);
 	const stateful = byId.get("StatefulSet/" + postgres);
-	const hba = byId.get("ConfigMap/" + postgres + "-hba");
+	const hba = byId.get("ConfigMap/" + postgresHbaName);
 	const template = stateful?.spec?.template;
 	const pod = template?.spec;
 	const pg = pod?.containers?.[0];
@@ -462,8 +456,7 @@ function databaseBootstrap(documents) {
 		pod?.automountServiceAccountToken !== false || pod.containers?.length !== 1 || pg?.name !== "postgres" ||
 		pg.readinessProbe?.exec?.command?.[0] !== "pg_isready" ||
 		!stateful.spec.volumeClaimTemplates?.some(claim => claim.metadata?.name === "data") ||
-		!postgresBootstrapPod(pod, hba) ||
-		(hba && template.metadata?.annotations?.["checksum/postgres-hba"] !== sha256(hba.data["pg_hba.conf"]))) return false;
+		!postgresBootstrapPod(stateful, hba)) return false;
 	const minio = "agent-infra-minio";
 	const storage = byId.get("Deployment/" + minio);
 	const hasStorage = !!storage && byId.has("Service/" + minio) && byId.has("PersistentVolumeClaim/" + minio);

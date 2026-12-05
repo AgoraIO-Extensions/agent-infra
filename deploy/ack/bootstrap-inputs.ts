@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { validateHistoricalReceiptBundle } from "../../apps/platform-api/src/connection-historical-revocation-bundle.ts";
 import { initializationFromResources } from "./database-initialization.ts";
+import { postgresHbaName, postgresHbaVolume } from "./postgres-hba.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 
 type Kind = "Secret" | "ConfigMap";
@@ -15,6 +16,7 @@ type Requirement = {
 	name: string;
 	namespace?: string;
 	keys: Set<string>;
+	externalStorageCredentials?: true;
 };
 type ObjectRecord = Record<string, any>;
 type Kubectl = (args: string[], input?: string) => string;
@@ -69,6 +71,45 @@ function historicalReceiptSource(deployment: ObjectRecord) {
 	};
 }
 
+const fileStorageKeys = ["file-api-credentials.json", "checkpoint-api-credentials.json"];
+
+function fileStorageVolume(deployment: ObjectRecord) {
+	if (
+		deployment?.kind !== "Deployment" ||
+		deployment.metadata?.name !== "agent-infra-api"
+	)
+		return undefined;
+	const pod = deployment.spec?.template?.spec;
+	const volumes = pod?.volumes?.filter((volume: ObjectRecord) =>
+		volume.name === "file-storage-credentials");
+	if (!volumes?.length) return undefined;
+	const [volume] = volumes;
+	const name = volume.secret?.secretName;
+	const consumers = [
+		...(pod.containers ?? []),
+		...(pod.initContainers ?? []),
+		...(pod.ephemeralContainers ?? []),
+	].flatMap((container) => (container.volumeMounts ?? [])
+		.filter((mount: ObjectRecord) => mount.name === volume.name)
+		.map((mount: ObjectRecord) => ({ container, mount })));
+	assert(
+		volumes.length === 1 &&
+		typeof name === "string" && namePattern.test(name) &&
+		volume.secret.optional !== true &&
+		consumers.length === 1 &&
+		pod.containers.includes(consumers[0].container) &&
+		consumers[0].container.name === "platform-api" &&
+		consumers[0].container.env?.some((entry: ObjectRecord) =>
+			entry.name === "PLATFORM_API_FILE_STORAGE_CREDENTIALS_PROJECTED" && entry.value === "true") &&
+		Object.keys(consumers[0].mount).length === 3 &&
+		consumers[0].mount.readOnly === true &&
+		consumers[0].mount.mountPath === "/var/run/agent-infra/file-storage",
+		"FILE_STORAGE_CREDENTIALS_INVALID",
+	);
+	assert.deepEqual(volume.secret.items, fileStorageKeys.map((key) => ({ key, path: key })));
+	return { volume, name };
+}
+
 function resourceKey(kind: Kind, name: string, namespace?: string) {
 	return `${namespace ?? ""}/${kind}/${name}`;
 }
@@ -78,6 +119,10 @@ function inputRequirements(
 	defaultNamespace?: string,
 ) {
 	const historySources = new Map<string, HistoricalReceiptReference>();
+	const managedHba = new Set<string>();
+	const managedVolumes = new Set<ObjectRecord>();
+	const fileStorage = new Map<string, Requirement>();
+	const declaredSecrets = new Set<string>();
 	let resourceNamespace: string | undefined;
 	let externallyManagedVolume: ObjectRecord | undefined;
 	const requirements = new Map<string, Requirement>();
@@ -97,7 +142,7 @@ function inputRequirements(
 		}
 	};
 	const walk = (value: any, resourceKind?: string): void => {
-		if (!value || typeof value !== "object" || value === externallyManagedVolume) return;
+		if (!value || typeof value !== "object" || value === externallyManagedVolume || managedVolumes.has(value)) return;
 		if (value.secretKeyRef)
 			add("Secret", value.secretKeyRef.name, [value.secretKeyRef.key]);
 		if (value.configMapKeyRef)
@@ -147,7 +192,7 @@ function inputRequirements(
 						(item: any) => item.name === mount.name,
 					);
 					const source = volume?.secret ?? volume?.configMap;
-					if (!source || volume === externallyManagedVolume) continue;
+					if (!source || volume === externallyManagedVolume || managedVolumes.has(volume)) continue;
 					const requirePath = (path: string) => {
 						const key = source.items
 							? source.items.find((item: any) => item.path === path)?.key
@@ -181,10 +226,41 @@ function inputRequirements(
 	};
 	for (const manifest of typeof rendered === "string" ? [rendered] : rendered) {
 		let historyFound = false;
-		for (const doc of parseAllDocuments(manifest)) {
+		const documents = parseAllDocuments(manifest).map((doc) => {
 			assert.equal(doc.errors.length, 0);
-			const value = doc.toJSON();
+			return doc.toJSON();
+		});
+		const hbaNamespaces = new Set<string | undefined>();
+		for (const configMap of documents.filter((value) =>
+			value?.kind === "ConfigMap" && value.metadata?.name === postgresHbaName)) {
+			const namespace = configMap.metadata.namespace || defaultNamespace;
+			assert(!hbaNamespaces.has(namespace), "POSTGRES_HBA_INVALID");
+			hbaNamespaces.add(namespace);
+			const postgres = documents.filter((value) =>
+				value?.kind === "StatefulSet" &&
+				value.metadata?.name === "agent-infra-postgres" &&
+				(value.metadata.namespace || defaultNamespace) === namespace);
+			assert(postgres.length === 1, "POSTGRES_HBA_INVALID");
+			const volume = postgresHbaVolume(configMap, postgres[0]);
+			assert(volume, "POSTGRES_HBA_INVALID");
+			managedVolumes.add(volume);
+			managedHba.add(resourceKey("ConfigMap", postgresHbaName, namespace));
+		}
+		for (const value of documents) {
 			resourceNamespace = value?.metadata?.namespace || defaultNamespace;
+			if (value?.kind === "Secret" && value.metadata?.name)
+				declaredSecrets.add(resourceKey("Secret", value.metadata.name, resourceNamespace));
+			const storage = fileStorageVolume(value);
+			if (storage) {
+				managedVolumes.add(storage.volume);
+				fileStorage.set(resourceKey("Secret", storage.name, resourceNamespace), {
+					kind: "Secret",
+					name: storage.name,
+					namespace: resourceNamespace,
+					keys: new Set(fileStorageKeys),
+					externalStorageCredentials: true,
+				});
+			}
 			const source = historicalReceiptSource(value);
 			if (source) {
 				assert(!historyFound);
@@ -203,7 +279,11 @@ function inputRequirements(
 	// any consumer of the dependency list can fetch or persist its contents.
 	for (const key of historySources.keys())
 		assert(!requirements.has(key), "HISTORICAL_RECEIPT_BUNDLE_ALIAS");
-	return { dependencies: [...requirements.values()], historySources };
+		for (const key of managedHba)
+		assert(!requirements.has(key), "POSTGRES_HBA_ALIAS");
+	for (const key of fileStorage.keys())
+		assert(!requirements.has(key) && !declaredSecrets.has(key), "FILE_STORAGE_CREDENTIALS_ALIAS");
+	return { dependencies: [...requirements.values(), ...fileStorage.values()], historySources, managedHba, fileStorage };
 }
 
 export function requiredInputs(
@@ -249,7 +329,7 @@ export async function prepareBootstrapInputs(config: any, rendered: string, moun
 	if (mountedConfigurations)
 		assert(!config.initializeDatabase && config.objects.length === mountedConfigurations.size &&
 			config.objects.every((entry: any) => entry.kind === "Secret" && mountedConfigurations.has(entry.name)));
-	const { dependencies, historySources } = inputRequirements(
+	const { dependencies, historySources, managedHba, fileStorage } = inputRequirements(
 		rendered,
 		config.namespace,
 	);
@@ -267,6 +347,8 @@ export async function prepareBootstrapInputs(config: any, rendered: string, moun
 		assert(typeof entry.name === "string" && namePattern.test(entry.name));
 		const id = resourceKey(entry.kind, entry.name, config.namespace);
 		assert(!historySources.has(id), "HISTORICAL_RECEIPT_BUNDLE_ALIAS");
+		assert(!managedHba.has(id), "POSTGRES_HBA_ALIAS");
+		assert(!fileStorage.has(id), "FILE_STORAGE_CREDENTIALS_ALIAS");
 		assert(!seen.has(id));
 		seen.add(id);
 		assert(
@@ -352,6 +434,7 @@ export async function prepareBootstrapInputs(config: any, rendered: string, moun
 		});
 	}
 	for (const required of dependencies) {
+		if (required.externalStorageCredentials) continue;
 		if (mountedConfigurations && (required.kind !== "Secret" || !mountedConfigurations.has(required.name))) continue;
 		const supplied = objects.find(
 			(object) =>
@@ -402,6 +485,32 @@ export function verifyHistoricalReceiptConfigMap(
 	);
 }
 
+function readExistingInput(required: Requirement, namespace: string, kubectl: Kubectl) {
+	const dependencyNamespace = required.namespace ?? namespace;
+	const raw = kubectl([
+		"-n",
+		dependencyNamespace,
+		"get",
+		required.kind,
+		required.name,
+		"-o",
+		"json",
+	]);
+	const observed = JSON.parse(raw);
+	assert(
+		observed.kind === required.kind &&
+			observed.metadata?.namespace === dependencyNamespace &&
+			observed.metadata?.name === required.name,
+	);
+	assert(
+		[...required.keys].every((key) =>
+			Object.hasOwn(observed.data ?? {}, key) &&
+				(!required.externalStorageCredentials ||
+					(typeof observed.data[key] === "string" && observed.data[key].length > 0)),
+		),
+	);
+}
+
 export function checkExistingInputs(
 	rendered: string,
 	kubectl: Kubectl,
@@ -415,29 +524,7 @@ export function checkExistingInputs(
 		);
 		verifyHistoricalReceiptConfigMap(observed, { ...history, namespace: workloadNamespace });
 	}
-	for (const required of dependencies) {
-		const dependencyNamespace = required.namespace ?? namespace;
-		const raw = kubectl([
-			"-n",
-			dependencyNamespace,
-			"get",
-			required.kind,
-			required.name,
-			"-o",
-			"json",
-		]);
-		const observed = JSON.parse(raw);
-		assert(
-			observed.kind === required.kind &&
-				observed.metadata?.namespace === dependencyNamespace &&
-				observed.metadata?.name === required.name,
-		);
-		assert(
-			[...required.keys].every((key) =>
-				Object.hasOwn(observed.data ?? {}, key),
-			),
-		);
-	}
+	for (const required of dependencies) readExistingInput(required, namespace, kubectl);
 	return {
 		schemaVersion: 1,
 		kind: "ack-dependency-readback",
@@ -471,6 +558,10 @@ export async function bootstrapInputs(
 	const assertOwner = (object: ObjectRecord) =>
 		assert(object.metadata?.labels?.[ownerLabel] === input.installationId);
 	if (namespace) assertOwner(namespace);
+	for (const required of requiredInputs(rendered, input.namespace)) {
+		if (required.externalStorageCredentials)
+			readExistingInput(required, input.namespace, kubectl);
+	}
 	// Read every existing object before the first write; never adopt or overwrite another deployment.
 	const existing = objects.map((object) =>
 		read(object.kind, object.metadata.name, input.namespace),

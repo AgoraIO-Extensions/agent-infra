@@ -5,12 +5,14 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { stringify } from "yaml";
+import { parseAllDocuments, stringify } from "yaml";
 import {
 	bootstrapInputs,
 	checkExistingInputs,
+	prepareBootstrapInputs,
 	requiredInputs,
 } from "../deploy/ack/bootstrap-inputs.ts";
+import { renderAckChart } from "./support/ack-chart.ts";
 import { writeNetworkPolicyEvidence } from "./support/networkpolicy-evidence.mjs";
 
 const clusterUid = "11111111-1111-1111-1111-111111111111";
@@ -129,6 +131,79 @@ test("dependency discovery uses rendered Secret/ConfigMap names and required key
 	assert.deepEqual(
 		[...dependencies.find((item) => item.name === "renamed-tls").keys],
 		["tls.crt", "tls.key"],
+	);
+});
+
+test("deployment checks read the dedicated file Secret without admitting it to bootstrap material", async () => {
+	const f = await fixture();
+	const name = "fixture-file-storage";
+	const files = { enabled: true, storageCredentialsSecretRef: { name } };
+	const rendered = renderAckChart({ files });
+	assert.equal(rendered.status, 0, rendered.stderr);
+	const manifests = parseAllDocuments(rendered.stdout)
+		.map((doc) => doc.toJSON())
+		.filter(Boolean);
+	const api = manifests.find(
+		(doc) =>
+			doc.kind === "Deployment" && doc.metadata.name === "agent-infra-api",
+	);
+	const worker = manifests.find(
+		(doc) =>
+			doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker",
+	);
+	const inputs = requiredInputs(rendered.stdout, f.config.namespace);
+	const storage = inputs.find((entry) => entry.name === name);
+	assert.equal(storage.externalStorageCredentials, true);
+	const read = (args) => {
+		const [, namespace, , kind, requested] = args;
+		const entry = inputs.find(
+			(item) => item.kind === kind && item.name === requested,
+		);
+		assert(entry);
+		return JSON.stringify({
+			kind,
+			metadata: { name: requested, namespace },
+			data: Object.fromEntries([...entry.keys].map((key) => [key, "fixture"])),
+		});
+	};
+	assert.equal(
+		checkExistingInputs(rendered.stdout, read, f.config.namespace).objectCount,
+		inputs.length,
+	);
+	assert.throws(() =>
+		checkExistingInputs(
+			rendered.stdout,
+			(args) =>
+				args.includes(name) ? '{"kind":"Secret","data":{}}' : read(args),
+			f.config.namespace,
+		),
+	);
+	for (const additional of [
+		{
+			...worker,
+			spec: {
+				template: { spec: { volumes: [{ secret: { secretName: name } }] } },
+			},
+		},
+		{ kind: "Secret", metadata: { name }, data: {} },
+	]) {
+		assert.throws(
+			() =>
+				requiredInputs(
+					[stringify(api), stringify(additional)],
+					f.config.namespace,
+				),
+			/FILE_STORAGE_CREDENTIALS_ALIAS/,
+		);
+	}
+	f.config.objects.unshift({
+		kind: "Secret",
+		name,
+		files: { "file-api-credentials.json": "/not-read" },
+	});
+	await assert.rejects(
+		prepareBootstrapInputs(f.config, stringify(api)),
+		/FILE_STORAGE_CREDENTIALS_ALIAS/,
 	);
 });
 

@@ -73,8 +73,10 @@ Platform API 所在 namespace 已供应的具名 Secret。Secret 的两个键分
 `/var/run/agent-infra/file-storage/file-api-credentials.json`。如声明 `checkpoints`，
 `checkpoints.credentialsFile` 设为 `/var/run/agent-infra/file-storage/checkpoint-api-credentials.json`。
 这两个文件只读挂载到 Platform API，缺少 Secret 或键时 Pod 无法挂载，配置引用或内容无效时
-API 拒绝启动。凭据经部署供应链交付，不写入 Git 或共享预览输入归档。更换凭据时用新的
-Secret 名触发 API 滚动，使文件数据面在启动时重新加载。
+API 拒绝启动。发布方须在部署前独立供应此 Secret。部署预检核对具名 Secret 和所需键，拒绝
+与其他用途共用该 Secret。Bootstrap 材料与 ACK 输入采集均不携带其数据。凭据经部署供应链
+交付，不写入 Git 或共享预览输入归档。更换凭据时用新的 Secret 名触发 API 滚动，使文件
+数据面在启动时重新加载。
 
 文件 Actor 在每次交换时通过与浏览器会话相同的当前身份映射（部署对象暴露的 `resolveCurrentIdentity`）重新从 LDAP 当前目录与 Platform 停用状态解析，不复用浏览器会话或请求中的旧身份；目录、停用记录或组织快照查询失败时拒绝请求，停用账户以 `accountStatus: "disabled"` 拒绝。
 
