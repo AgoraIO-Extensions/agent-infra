@@ -4,15 +4,20 @@
 // writes notices for the owning main sessions, and sends one message to a
 // human for items no live session can act on. With --wake it also queues one
 // fixed message to the sessions whose Issues waited on a blocker that was
-// resolved. It never writes GitHub, never dispatches work and never triggers
-// deploys.
+// resolved. When an owning session can no longer work, it writes a takeover
+// request that the heartbeat turns into a new Desktop thread. It never writes
+// GitHub, never dispatches work and never triggers deploys.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+	closeSync,
 	existsSync,
+	fstatSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
+	readSync,
 	realpathSync,
 	renameSync,
 	rmSync,
@@ -20,7 +25,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -43,6 +48,8 @@ export const STALE_DRAFT_HOURS = 12;
 export const MAX_BEHIND = 20;
 export const IDLE_SESSION_HOURS = 24;
 export const WAKE_WINDOW_HOURS = 24;
+export const TAKEOVER_TIMEOUT_MINUTES = 60;
+export const TAKEOVER_REPEAT_HOURS = 24;
 export const MIN_FREE_GIB = 50;
 export const DEPLOY_TARGETS = ["production", "p1"];
 const QUEUED_ALERT_MINUTES = 60;
@@ -100,7 +107,7 @@ export function codexSessions(codexHome) {
 				if (known && archived) continue;
 				const mtimeMs = statSync(path).mtimeMs;
 				if (!known || mtimeMs > known.mtimeMs)
-					found.set(match[1], { archived, mtimeMs });
+					found.set(match[1], { archived, mtimeMs, path });
 			}
 		}
 	};
@@ -109,15 +116,57 @@ export function codexSessions(codexHome) {
 	return found;
 }
 
+// The service ends every turn of a session it has blocked with this error and
+// asks for a new session; the session cannot continue.
+const SESSION_BLOCKED = /会话已被网络安全策略屏蔽|session is blocked by cyber/i;
+const TAIL_BYTES = 1024 * 1024;
+
+function tail(path, bytes = TAIL_BYTES) {
+	const fd = openSync(path, "r");
+	try {
+		const size = fstatSync(fd).size;
+		const length = Math.min(size, bytes);
+		const buffer = Buffer.alloc(length);
+		readSync(fd, buffer, 0, length, size - length);
+		return buffer.toString("utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+// sessionBlocked() reads the end of a rollout: the session is blocked when its
+// last finished turn ended with the service's block error.
+export function sessionBlocked(path, read = tail) {
+	if (!path?.endsWith(".jsonl")) return false;
+	const lines = read(path).split("\n");
+	for (let index = lines.length - 1; index >= 0; index -= 1) {
+		if (!lines[index].includes('"task_complete"')) continue;
+		try {
+			const payload = JSON.parse(lines[index]).payload ?? {};
+			if (payload.type !== "task_complete") continue;
+			return SESSION_BLOCKED.test(String(payload.error?.message ?? ""));
+		} catch {
+			// A line cut at the start of the tail or not an event: keep looking.
+		}
+	}
+	return false;
+}
+
 export function sessionStatus(id, sessions, now = new Date()) {
 	if (!id) return "missing";
 	if (!UUID.test(id)) return "unknown";
 	const entry = sessions.get(id);
 	if (!entry || entry.archived) return "gone";
+	if (entry.blocked) return "blocked";
 	return now.getTime() - entry.mtimeMs > IDLE_SESSION_HOURS * 3_600_000
 		? "idle"
 		: "active";
 }
+
+// A lost session can no longer work: archived, gone from disk or blocked.
+const isLost = (status) => status === "gone" || status === "blocked";
+const LOST_REASON = { blocked: "已被服务端封禁", gone: "已归档或找不到" };
+const issueList = (issues) => issues.map((issue) => `#${issue}`).join("、");
 
 const line = (subject, problems, next) =>
 	`${subject}：${problems.join("；")}。下一步：${next.join("；")}。`;
@@ -166,10 +215,18 @@ function pullFinding(pull, context, now) {
 			extractAgentSessionId(pull.body) ||
 			null;
 		status = context.sessionStatus(session);
-		if (status === "gone" || status === "missing")
+		if (context.takingOver?.(session))
+			add(
+				"owner-replacing",
+				`负责会话 ${session} 已失效`,
+				"巡检已安排新会话接替，接手后由它处理",
+			);
+		else if (isLost(status) || status === "missing")
 			add(
 				"owner-gone",
-				session ? `负责会话 ${session} 已归档或不存在` : "找不到负责会话",
+				!session
+					? "找不到负责会话"
+					: `负责会话 ${session} ${LOST_REASON[status] ?? LOST_REASON.gone}`,
 				issue
 					? `由用户在一个主会话中接手 Issue #${issue}（\`state.mjs own ${issue} --session <本会话 ID> --force\`，并按交接规则评论），或关闭本 PR`
 					: "由用户决定接手或关闭本 PR",
@@ -177,6 +234,7 @@ function pullFinding(pull, context, now) {
 	}
 	if (problems.length === 0) return null;
 	const live = status === "active";
+	const replacing = problems.some((item) => item.kind === "owner-replacing");
 	return {
 		key: `pr-${pull.number}`,
 		state: problems
@@ -194,7 +252,7 @@ function pullFinding(pull, context, now) {
 			problems.map((item) => item.next),
 		),
 		sessions: session && (live || status === "idle") ? [session] : [],
-		human: !live,
+		human: !live && !replacing,
 	};
 }
 
@@ -207,6 +265,13 @@ function waiterSessions(record, context) {
 	}
 	return [...sessions];
 }
+
+// A blocker whose waiting Issues belong to a session being replaced waits for
+// the replacement instead of going to a human.
+const awaitingReplacement = (record, context) =>
+	(record.waiting ?? []).some((issue) =>
+		context.takingOver?.(context.owners[issue]?.session),
+	);
 
 function deployProblems(result) {
 	const problems = [];
@@ -245,7 +310,9 @@ function deployProblems(result) {
 function blockerFinding(record, context, now) {
 	const key = record.key;
 	const sessions = waiterSessions(record, context);
-	const waiting = (record.waiting ?? []).map((issue) => `#${issue}`).join("、");
+	const unowned =
+		sessions.length === 0 && !awaitingReplacement(record, context);
+	const waiting = issueList(record.waiting ?? []);
 	const subject = `卡点 ${key}${waiting ? `（等待的 Issue：${waiting}）` : ""}`;
 	const expired =
 		record.status === "investigating" && blockerExpired(record, now)
@@ -283,9 +350,7 @@ function blockerFinding(record, context, now) {
 				actionable.map((item) => item.next.replace(/。$/, "")),
 			),
 			sessions,
-			human:
-				sessions.length === 0 ||
-				actionable.some((item) => item.owner === "user"),
+			human: unowned || actionable.some((item) => item.owner === "user"),
 		};
 	}
 	const target = key.slice("deploy-".length);
@@ -308,7 +373,7 @@ function blockerFinding(record, context, now) {
 				],
 			),
 			sessions,
-			human: sessions.length === 0,
+			human: unowned,
 		};
 	}
 	if (key === "disk" || key === "github") {
@@ -323,7 +388,7 @@ function blockerFinding(record, context, now) {
 			"在主会话中确认卡点是否仍存在，仍存在则重新登记排查",
 		]),
 		sessions,
-		human: sessions.length === 0,
+		human: unowned,
 	};
 }
 
@@ -366,10 +431,27 @@ function globalFindings(snapshot, activeSessions) {
 				],
 			),
 		});
+	// A third-party bridge points Desktop at its own app-server through this
+	// launchd variable; codex_app tools and the Chrome extension then fail.
+	if (snapshot.codexCliPath)
+		findings.push({
+			key: "codex-bridge",
+			state: snapshot.codexCliPath,
+			text: line(
+				"Codex Desktop",
+				[
+					`launchd 环境设置了 CODEX_CLI_PATH=${snapshot.codexCliPath}，第三方 bridge 会借此接管 Desktop 的 app-server，codex_app 工具和 Chrome 扩展会失效`,
+				],
+				[
+					"由用户确认来源，卸载对应的 LaunchAgent，执行 `launchctl unsetenv CODEX_CLI_PATH` 后重启 Codex Desktop",
+				],
+			),
+			sessions: [],
+		});
 	return findings.map((item) => ({
 		human: true,
 		...item,
-		sessions: activeSessions,
+		sessions: item.sessions ?? activeSessions,
 	}));
 }
 
@@ -382,6 +464,7 @@ export function evaluate(snapshot, now = new Date()) {
 		viewer: snapshot.viewer,
 		owners: snapshot.owners ?? {},
 		sessionStatus: (id) => sessionStatus(id, sessions, now),
+		takingOver: (id) => !!id && (snapshot.takingOver?.has(id) ?? false),
 		pullDiagnosis: snapshot.pullDiagnosis,
 		deployStatus: snapshot.deployStatus,
 	};
@@ -395,6 +478,7 @@ export function evaluate(snapshot, now = new Date()) {
 	const findings = globalFindings(snapshot, activeSessions);
 	context.globalKeys = new Set(findings.map((item) => item.key));
 	const evaluated = new Set(["disk"]);
+	if (snapshot.codexCliPath !== undefined) evaluated.add("codex-bridge");
 	const unsettled = [];
 	const errors = [...(snapshot.errors ?? [])];
 	if (snapshot.github && snapshot.github.error !== "network")
@@ -488,7 +572,9 @@ const scopeOf = (key) =>
 		? "pulls"
 		: key.startsWith("blocker-")
 			? "blockers"
-			: key;
+			: key.startsWith("takeover-")
+				? "takeover"
+				: key;
 
 // deliver() sends each (channel, key, state) once. Sessions get a notice in
 // local state; human items are batched into one message through `notify`.
@@ -611,7 +697,7 @@ export function wakeups(
 				session,
 				key: record.key,
 				issues: waited,
-				text: `巡检：卡点 ${record.key} 已解除${conclusion ? `（${conclusion}）` : ""}。本会话负责的 ${waited.map((issue) => `#${issue}`).join("、")} 在等它。请按本会话当前 goal 继续推进；已在推进或不再需要就忽略本条。`,
+				text: `巡检：卡点 ${record.key} 已解除${conclusion ? `（${conclusion}）` : ""}。本会话负责的 ${issueList(waited)} 在等它。请按本会话当前 goal 继续推进；已在推进或不再需要就忽略本条。`,
 			});
 		}
 	}
@@ -665,6 +751,207 @@ export function wake(
 	mkdirSync(folder, { recursive: true, mode: 0o700 });
 	writeJson(path, woken);
 	return { woken: list(sent), errors };
+}
+
+// takeoverPrompt() is the first message of the replacement thread: who it
+// replaces and why, the goal to keep and how to claim the Issues.
+export function takeoverPrompt({
+	session,
+	reason,
+	issues,
+	objective,
+	checkout,
+}) {
+	const skill = `${checkout}/.agents/skills/deliver/SKILL.md`;
+	const list = issueList(issues);
+	const why =
+		reason === "blocked"
+			? "已被服务端安全策略封禁（每轮都返回 403，并提示开启新会话）"
+			: LOST_REASON.gone;
+	return [
+		`[$deliver](${skill}) 接替会话 ${session}。`,
+		"",
+		`原会话${why}，不能再推进。巡检按用户授权开启本会话，接手它负责的未关闭 Issue：${list}。`,
+		"",
+		"1. 用 create_goal 设定本会话的 goal，objective 原样使用下面这段：",
+		"",
+		"```text",
+		objective || `[$deliver](${skill}) 推进 ${list} 直到关闭`,
+		"```",
+		"",
+		`2. 按 deliver 第 3 步接手上面每个 Issue：发交接评论（\`Handoff-From\` 填 §5.3 计算出的当前认领会话，通常是 ${session}），再执行 \`node scripts/dev-agents/state.mjs own <Issue 编号> --session <本会话 ID> --force\`。`,
+		"3. 进度以 GitHub 当前状态和 `node scripts/dev-agents/state.mjs show <Issue 编号>` 为准，不读取或重放原会话的对话；然后按 deliver 继续推进。",
+	].join("\n");
+}
+
+// takeovers() is pure. A Codex session that can no longer work (archived,
+// gone from disk or blocked by the service) and still owns open Issues gets
+// one request for a replacement thread. The heartbeat opens the thread and
+// records it with --takeover-done; the replacement then claims the Issues,
+// which completes the request. A request not taken up in time, or a second
+// takeover of the same Issue within a day, goes to a human instead.
+export function takeovers(
+	owners,
+	{
+		sessionStatus,
+		isOpen = () => true,
+		previous = {},
+		objective = () => null,
+		checkout,
+		now,
+	},
+) {
+	const lost = new Map();
+	for (const [issue, owner] of Object.entries(owners)) {
+		const status = sessionStatus(owner?.session);
+		if (!isLost(status) || !isOpen(Number(issue))) continue;
+		const entry = lost.get(owner.session) ?? { reason: status, issues: [] };
+		entry.issues.push(Number(issue));
+		lost.set(owner.session, entry);
+	}
+	const requests = {};
+	for (const [session, request] of Object.entries(previous)) {
+		// Completed requests stay a day as history for the repeat rule, even
+		// when the same session is lost again.
+		if (request.completedAt) {
+			if (hoursSince(request.completedAt, now) < TAKEOVER_REPEAT_HOURS)
+				requests[session] = request;
+			continue;
+		}
+		if (!lost.has(session))
+			requests[session] = { ...request, completedAt: utcNow(now) };
+	}
+	const findings = [];
+	for (const [session, { reason, issues }] of lost) {
+		issues.sort((a, b) => a - b);
+		const list = issueList(issues);
+		const history = requests[session];
+		const old =
+			history || previous[session]?.completedAt ? undefined : previous[session];
+		const repeated =
+			!!history ||
+			(!old &&
+				Object.values(requests).some((request) =>
+					request.issues?.some((issue) => issues.includes(issue)),
+				));
+		if (repeated) {
+			findings.push({
+				key: `takeover-${session}`,
+				state: "repeat",
+				text: line(
+					`会话 ${session}`,
+					[
+						`已失效，负责 ${list}；这些 Issue ${TAKEOVER_REPEAT_HOURS} 小时内已自动接替过一次，不再自动开新会话`,
+					],
+					["由用户在一个主会话中按 deliver 第 3 步接手，或决定暂停这些 Issue"],
+				),
+				sessions: [],
+				human: true,
+			});
+			continue;
+		}
+		const request = {
+			...(old ?? { listedAt: utcNow(now) }),
+			reason,
+			issues,
+		};
+		request.prompt = takeoverPrompt({
+			session,
+			reason,
+			issues,
+			objective: objective(session),
+			checkout,
+		});
+		requests[session] = request;
+		const since = request.dispatchedAt ?? request.listedAt;
+		if (hoursSince(since, now) * 60 < TAKEOVER_TIMEOUT_MINUTES) continue;
+		findings.push({
+			key: `takeover-${session}`,
+			state: request.dispatchedAt ? `stalled:${request.thread}` : "unopened",
+			text: line(
+				`会话 ${session}`,
+				[
+					request.dispatchedAt
+						? `已失效，接替对话 ${request.thread} 开出 ${TAKEOVER_TIMEOUT_MINUTES} 分钟后仍未接手 ${list}`
+						: `已失效，接替请求列出 ${TAKEOVER_TIMEOUT_MINUTES} 分钟后仍没有开出对话（${list}）`,
+				],
+				[
+					request.dispatchedAt
+						? "查看接替对话是否在运行；不行就由用户在一个主会话中按 deliver 第 3 步接手"
+						: "检查巡检 heartbeat 是否在运行、能否调用 create_thread；不行就由用户在一个主会话中按 deliver 第 3 步接手",
+				],
+			),
+			sessions: [],
+			human: true,
+		});
+	}
+	return { requests, findings };
+}
+
+const pendingTakeovers = (requests) =>
+	Object.entries(requests ?? {})
+		.filter(([, request]) => !request.completedAt)
+		.map(([session, request]) => ({ session, ...request }));
+
+// markTakeover() records that the heartbeat opened the replacement thread.
+export function markTakeover(
+	session,
+	thread,
+	{ dir = stateDir(), now = new Date() } = {},
+) {
+	if (!thread) throw new Error("缺少接替对话的 threadId");
+	const release = acquireLock(dir);
+	if (!release) throw new Error("巡检正在运行，稍后重试");
+	try {
+		const path = join(dir, "patrol", "takeover.json");
+		const requests = readJson(path, {});
+		const request = requests[session];
+		if (!request || request.completedAt)
+			throw new Error(`没有会话 ${session} 的待接替请求`);
+		requests[session] = { ...request, dispatchedAt: utcNow(now), thread };
+		writeJson(path, requests);
+		return requests[session];
+	} finally {
+		release();
+	}
+}
+
+// The goal of a Codex thread lives in the Desktop goals database.
+export async function threadObjective(home, id) {
+	const name = existsSync(home)
+		? readdirSync(home)
+				.filter((file) => /^goals_\d+\.sqlite$/.test(file))
+				.sort(
+					(a, b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]),
+				)[0]
+		: undefined;
+	if (!name) return null;
+	try {
+		const { DatabaseSync } = await import("node:sqlite");
+		const db = new DatabaseSync(join(home, name), { readOnly: true });
+		try {
+			return (
+				db
+					.prepare("SELECT objective FROM thread_goals WHERE thread_id = ?")
+					.get(id)?.objective ?? null
+			);
+		} finally {
+			db.close();
+		}
+	} catch {
+		return null;
+	}
+}
+
+// launchdCodexCliPath() reads the variable a bridge sets to take over Desktop;
+// undefined where launchd does not exist or cannot be read.
+export function launchdCodexCliPath(run = spawnSync, os = platform()) {
+	if (os !== "darwin") return undefined;
+	const result = run("launchctl", ["getenv", "CODEX_CLI_PATH"], {
+		encoding: "utf8",
+		timeout: 10_000,
+	});
+	return result.status === 0 ? String(result.stdout ?? "").trim() : undefined;
 }
 
 // The Desktop app server answers on the control socket; without it, codex
@@ -788,7 +1075,13 @@ export function openIssues(numbers, run = gh) {
 		output = error?.stdout?.toString?.() ?? "";
 		if (!output.trim()) throw error;
 	}
-	const repository = JSON.parse(output).data?.repository ?? {};
+	// An error body (5xx, secondary rate limit) has no repository; treating it
+	// as "nothing is open" would close every takeover and skip every wake-up.
+	const repository = JSON.parse(output).data?.repository;
+	if (!repository || typeof repository !== "object")
+		throw new Error(
+			`Issue 状态读取失败：${String(output).split("\n")[0].slice(0, 200)}`,
+		);
 	return new Set(
 		Object.values(repository)
 			.filter((item) => item?.state === "OPEN")
@@ -833,6 +1126,7 @@ export function codexHome(env = process.env) {
 export async function patrol({
 	dir = stateDir(),
 	codexHome: home = codexHome(),
+	checkout = repositoryRoot(fileURLToPath(new URL("../..", import.meta.url))),
 	diskPath = homedir(),
 	targets = DEPLOY_TARGETS,
 	notify = null,
@@ -848,8 +1142,19 @@ export async function patrol({
 			owners: readJson(join(dir, "owners.json"), {}),
 			sessions: codexSessions(home),
 			deployTargets: [],
+			codexCliPath: launchdCodexCliPath(),
 			errors,
 		};
+		// Only owner sessions are taken over, so only their rollouts are read.
+		for (const owner of Object.values(snapshot.owners)) {
+			const entry = snapshot.sessions.get(owner?.session);
+			if (!entry || entry.archived || entry.blocked !== undefined) continue;
+			try {
+				entry.blocked = sessionBlocked(entry.path);
+			} catch {
+				entry.blocked = false;
+			}
+		}
 		const free = statfsSync(diskPath);
 		snapshot.disk = { freeBytes: free.bavail * free.bsize };
 		snapshot.github = githubStatus();
@@ -874,7 +1179,56 @@ export async function patrol({
 			snapshot.blockers = listBlockers({ dir });
 			snapshot.deployTargets = targets;
 		}
+		const takeoverPath = join(dir, "patrol", "takeover.json");
+		let takeover = null;
+		if (!snapshot.github.error) {
+			try {
+				const status = (id) => sessionStatus(id, snapshot.sessions, now);
+				const lost = Object.entries(snapshot.owners).filter(([, owner]) =>
+					isLost(status(owner?.session)),
+				);
+				const open = openIssues(lost.map(([issue]) => issue));
+				const objectives = new Map();
+				for (const [, owner] of lost)
+					if (!objectives.has(owner.session))
+						objectives.set(
+							owner.session,
+							await threadObjective(home, owner.session),
+						);
+				takeover = takeovers(snapshot.owners, {
+					sessionStatus: status,
+					isOpen: (issue) => open.has(issue),
+					previous: readJson(takeoverPath, {}),
+					objective: (id) => objectives.get(id),
+					checkout,
+					now,
+				});
+				snapshot.takingOver = new Set(
+					pendingTakeovers(takeover.requests).map((item) => item.session),
+				);
+			} catch (error) {
+				// Keep the requests already in progress so a failed read neither
+				// completes them nor sends their findings to a human.
+				let previous = {};
+				try {
+					previous = readJson(takeoverPath, {});
+				} catch {
+					// A corrupt file leaves nothing in progress.
+				}
+				snapshot.takingOver = new Set(
+					pendingTakeovers(previous).map((item) => item.session),
+				);
+				errors.push(
+					`takeover: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+				);
+			}
+		}
 		const outcome = evaluate(snapshot, now);
+		if (takeover) {
+			outcome.findings.push(...takeover.findings);
+			outcome.evaluated.push("takeover");
+			if (!dryRun) writeJson(takeoverPath, takeover.requests);
+		}
 		if (!dryRun)
 			for (const item of outcome.resolutions)
 				updateBlocker(item.key, {
@@ -935,6 +1289,14 @@ export async function patrol({
 			resolutions: outcome.resolutions,
 			delivery,
 			wakes: wakes.woken,
+			takeover: pendingTakeovers(takeover?.requests).map(
+				({ session, reason, issues, dispatchedAt, thread }) => ({
+					session,
+					reason,
+					issues,
+					...(dispatchedAt ? { dispatchedAt, thread } : {}),
+				}),
+			),
 			evaluated: outcome.evaluated,
 			errors: [...outcome.errors, ...(delivery.errors ?? []), ...wakes.errors],
 		};
@@ -961,7 +1323,15 @@ export function formatReport(report) {
 		lines.push(`- 已解决卡点 ${item.key}：${item.conclusion}`);
 	for (const item of report.wakes ?? [])
 		lines.push(
-			`- ${report.dryRun ? "将唤醒" : "已唤醒"}会话 ${item.session}：卡点 ${item.key} 已解除（${item.issues.map((issue) => `#${issue}`).join("、")}）`,
+			`- ${report.dryRun ? "将唤醒" : "已唤醒"}会话 ${item.session}：卡点 ${item.key} 已解除（${issueList(item.issues)}）`,
+		);
+	for (const item of report.takeover ?? [])
+		lines.push(
+			`- 待接替：会话 ${item.session}${LOST_REASON[item.reason] ?? LOST_REASON.gone}，负责 ${issueList(item.issues)}；${
+				item.dispatchedAt
+					? `接替对话 ${item.thread} 已开出，等它接手`
+					: "按 patrol/takeover.json 新开接替对话"
+			}`,
 		);
 	lines.push(
 		`通知：会话 ${report.delivery.notices.length} 条；需要人处理 ${report.delivery.human.length} 项${
@@ -977,10 +1347,12 @@ export function formatReport(report) {
 }
 
 const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] [--notify '<shell 命令>'] [--targets production,p1] [--dry-run] [--json]
+       node scripts/dev-agents/patrol.mjs --takeover-done <原会话 ID> <接替对话 ID>
   --refresh  先把脚本所在的 checkout 快进到最新 main（仅当它干净且停在 detached HEAD），供下一轮使用。
   --wake     卡点解除后用 \`codex queue --resume\` 唤醒在等它的负责会话，每次解除只唤醒一次；\`CODEX_BIN\` 可指定 codex 路径。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
-  --dry-run  只输出发现和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点。`;
+  --dry-run  只输出发现和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求。
+  --takeover-done  记录已为 patrol/takeover.json 中的失效会话开出接替对话。`;
 
 export async function main(argv = process.argv.slice(2), out = console.log) {
 	if (argv.includes("--help")) {
@@ -991,6 +1363,14 @@ export async function main(argv = process.argv.slice(2), out = console.log) {
 		const index = argv.indexOf(name);
 		return index >= 0 ? argv[index + 1] : undefined;
 	};
+	const done = argv.indexOf("--takeover-done");
+	if (done >= 0) {
+		const request = markTakeover(argv[done + 1], argv[done + 2]);
+		out(
+			`已记录：会话 ${argv[done + 1]} 的接替对话 ${request.thread}（${issueList(request.issues)}）`,
+		);
+		return 0;
+	}
 	if (argv.includes("--refresh")) {
 		const root = repositoryRoot(
 			fileURLToPath(new URL("../..", import.meta.url)),
