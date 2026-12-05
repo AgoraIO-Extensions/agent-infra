@@ -8,6 +8,8 @@ import { privateBytes, privateJson } from "./private-input.ts";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { assertAcsTemplatePreflightJob, readTemplateServiceToken, validateTemplatePreflightJob } from "./template-model-preflight.mjs";
 
+import { assertQualificationJob, type QualificationScope } from "./isolated-recovery-qualification.ts";
+
 const cacheIdPattern = /^imc-[a-z0-9]+$/u;
 
 export function cacheIdForTemplatePreflight(receipt: any, sourceSha: string, imageReference: string) {
@@ -18,7 +20,7 @@ export function cacheIdForTemplatePreflight(receipt: any, sourceSha: string, ima
 	return matches[0].id;
 }
 
-export async function prepareTemplatePreflight(listFile: string, manifestFile: string, evidenceDirectory: string, worktree: string, sourceSha: string, kubeconfig: string, namespace: string, bootstrapFile?: string, trial?: { trustedTrialTarget: string }, renderedManifest?: string, cacheReceiptFile?: string) {
+export async function prepareTemplatePreflight(listFile: string, manifestFile: string, evidenceDirectory: string, worktree: string, sourceSha: string, kubeconfig: string, namespace: string, bootstrapFile?: string, trial?: { trustedTrialTarget: string; qualification?: { scope: QualificationScope; beforeCredentialRead: (job: Record<string, any>) => void } }, renderedManifest?: string, cacheReceiptFile?: string) {
 	assert(/^[a-f0-9]{40}$/u.test(sourceSha) && isAbsolute(worktree) && isAbsolute(evidenceDirectory) && isAbsolute(kubeconfig));
 	assert([worktree, evidenceDirectory, kubeconfig].every((value) => !/[\r\n\0]/u.test(value)));
 	const stat = await lstat(evidenceDirectory);
@@ -68,6 +70,10 @@ export async function prepareTemplatePreflight(listFile: string, manifestFile: s
 			? job
 			: { ...job, imageCacheId: cacheIdForTemplatePreflight(cacheReceipt, sourceSha, job.imageReference) };
 		validateTemplatePreflightJob(preparedJob);
+		if (trial?.qualification) {
+			assertQualificationJob(trial.qualification.scope, preparedJob);
+			trial.qualification.beforeCredentialRead(preparedJob);
+		}
 		await readTemplateServiceToken(preparedJob);
 		for (const key of ["kubeconfig", "grantPrivateKeyFile", "relayKeyFile"])
 			await privateBytes(job[key]);
