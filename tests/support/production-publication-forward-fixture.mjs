@@ -10,9 +10,11 @@ import {
 	mkdirSync,
 	readFileSync,
 	symlinkSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { parseAllDocuments, stringify } from "yaml";
@@ -29,6 +31,40 @@ const database = () =>
 	import("../../packages/platform-store/src/postgres-test.ts");
 const api = () => import("../../apps/platform-api/dist/index.mjs");
 const digest = (value) => createHash("sha256").update(value).digest("hex");
+const imageConfig = JSON.stringify({
+	os: "linux",
+	architecture: "amd64",
+	config: {
+		Entrypoint: ["node"],
+		Cmd: ["host.mjs"],
+		WorkingDir: "/workspace",
+		User: "10001",
+		Env: [],
+		Labels: {
+			"io.agora.agent.runtime.manifest": JSON.stringify({
+				schemaVersion: 1,
+				interactionMode: "platform-adapter",
+				protocol: "acp",
+				service: { port: 8080 },
+				health: { path: "/healthz" },
+				capabilities: { modelSelection: true, connection: true },
+			}),
+		},
+	},
+});
+const imageConfigDigest = `sha256:${digest(imageConfig)}`;
+const imageManifest = JSON.stringify({
+	schemaVersion: 2,
+	mediaType: "application/vnd.oci.image.manifest.v1+json",
+	config: {
+		mediaType: "application/vnd.oci.image.config.v1+json",
+		digest: imageConfigDigest,
+		size: Buffer.byteLength(imageConfig),
+	},
+	layers: [],
+});
+export const forwardWorkerImageDigest = `sha256:${digest(imageManifest)}`;
+const previousCodexDigest = `sha256:${"b".repeat(64)}`;
 const b64 = (value) => Buffer.from(value).toString("base64");
 const read = (file) => JSON.parse(readFileSync(file, "utf8"));
 const write = (file, value) => writeFileSync(file, JSON.stringify(value));
@@ -110,7 +146,11 @@ function writeArtifact(root, source, id, run, filename, receipt) {
 	};
 }
 
-export async function createForwardFixture(root, testDatabase) {
+export async function createForwardFixture(
+	root,
+	testDatabase,
+	withAgent = false,
+) {
 	const baselineFile = join(root, "initial-values.json");
 	const beforeAdmin = read(baselineFile);
 	const f = read(join(root, "publication-fixture.json"));
@@ -276,7 +316,12 @@ export async function createForwardFixture(root, testDatabase) {
 	try {
 		for (const row of registrations) {
 			const prior = makeBinding(
-				{ ...row, configurationRevision: "catalog-v20" },
+				{
+					...row,
+					configurationRevision: "catalog-v20",
+					...(withAgent &&
+						row.templateId === "codex" && { imageDigest: previousCodexDigest }),
+				},
 				actualPrior[row.templateId],
 				null,
 				admittedRef(row),
@@ -329,6 +374,55 @@ export async function createForwardFixture(root, testDatabase) {
 				bind(next);
 				await store.prepare(next, administrator.userId);
 			}
+		}
+
+		if (withAgent) {
+			const agent = {
+				schemaVersion: 2,
+				agentId: "fixture-agent",
+				revision: 1,
+				source: {
+					kind: "standard",
+					templateId: "codex",
+					imageDigest: previousCodexDigest,
+					admissionRevision: "fixture-old-image",
+					allowedEnvironmentKeys: [],
+					allowedSecretKeys: [],
+					platformManagedKeys: [],
+					connectionEnabled: true,
+				},
+				modelConfiguration: {
+					catalogRevision: "fixture-model-catalog",
+					options: [
+						{
+							optionId: "fixture-option",
+							endpointId: "fixture-endpoint",
+							modelId: "fixture-model",
+							reasoningLevels: ["low"],
+							credential: {
+								secretId: "fixture-model-binding",
+								version: 1,
+								isSet: true,
+							},
+						},
+					],
+					defaultOptionId: "fixture-option",
+					defaultReasoningLevel: "low",
+				},
+				environment: [],
+				secrets: [],
+				channels: [],
+				channelRevision: "fixture-channels",
+			};
+			await sql.begin(async (tx) => {
+				await tx`insert into platform.agents(id,current_configuration_revision,authorization_revision)
+					values(${agent.agentId},${agent.revision},'fixture-agent-authorization')`;
+				await tx`insert into platform.agent_applications(id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,service_availability,desired_state,workload_revision,fence)
+					values('fixture-application',${agent.agentId},'fixture-owner','Agent','Synthetic','available','fixture-trace','fixture-request',now(),11,1,'ready','running',1,1)`;
+				await tx`insert into platform.agent_configuration_revisions(agent_id,revision,source_reference,created_at,configuration)
+					values(${agent.agentId},${agent.revision},'codex',now(),${JSON.stringify(agent)}::text::jsonb)`;
+				await tx`insert into platform.agent_owners(agent_id,owner_id,created_at) values(${agent.agentId},'fixture-owner',now())`;
+			});
 		}
 
 		const snapshot = async (binding) => {
@@ -550,6 +644,7 @@ export async function createForwardFixture(root, testDatabase) {
 		);
 		const data = {
 			root,
+			withAgent,
 			databaseUrl: testDatabase.databaseUrl,
 			containerName: testDatabase.containerName,
 			helm,
@@ -598,6 +693,7 @@ export async function createForwardFixture(root, testDatabase) {
 }
 
 const adopted = (f) => existsSync(join(f.root, "forward-adopted"));
+const pendingWorker = (f) => join(f.root, "forward-pending-worker");
 const signatureCount = (f) => {
 	const path = join(f.root, "forward-events");
 	return existsSync(path)
@@ -697,7 +793,7 @@ function makeDiff(f) {
 	}));
 }
 
-async function openApi(f) {
+async function openApi(f, waitForReadback) {
 	const { createApiPublicationConfiguration } = await import(authorityAdapter);
 	const { createAutomaticTemplatePublicationAppV1 } = await api();
 	const config = createApiPublicationConfiguration(
@@ -716,8 +812,56 @@ async function openApi(f) {
 			resolveAdministrator: async (id) =>
 				id === administrator.userId ? administrator : null,
 		},
+		...(f.withAgent && {
+			channelPolicy: { revision: "fixture-channels", bindings: [] },
+			modelCatalog: {
+				revision: "fixture-model-catalog",
+				load: async () => {
+					throw new Error("publication must keep the original model");
+				},
+			},
+			registry: {
+				endpoint: "https://registry.test",
+				imageReferencePrefix: "registry.test/catalog",
+				admissionPolicyRef: "fixture-policy",
+				async fetch(request) {
+					const path = decodeURIComponent(
+						new URL(request instanceof Request ? request.url : request)
+							.pathname,
+					);
+					if (path.endsWith(`/manifests/${forwardWorkerImageDigest}`)) {
+						await waitForReadback?.();
+						return new Response(imageManifest, {
+							headers: {
+								"content-type": "application/vnd.oci.image.manifest.v1+json",
+								"docker-content-digest": forwardWorkerImageDigest,
+							},
+						});
+					}
+					if (path.endsWith(`/blobs/${imageConfigDigest}`))
+						return new Response(imageConfig, {
+							headers: {
+								"content-type": "application/vnd.oci.image.config.v1+json",
+							},
+						});
+					return new Response(null, { status: 404 });
+				},
+				policy: {
+					authorize: async () => ({
+						status: "admitted",
+						decisionRef: "fixture-approved-image",
+						evaluatedAt: new Date().toISOString(),
+					}),
+				},
+			},
+		}),
 		templates: f.registrations.map((row) => ({
 			...row,
+			imageReference: `${row.modelBinding.imageRepository}@${row.imageDigest}`,
+			allowedEnvironmentKeys: [],
+			allowedSecretKeys: [],
+			platformManagedKeys: [],
+			connectionEnabled: true,
 			loadValidation: async () => row.validation,
 		})),
 	});
@@ -766,6 +910,27 @@ async function workerRun(f, id, supplied, loseCompletion) {
 }
 
 const fetchBefore = globalThis.fetch;
+
+async function observeProcessingWorker(f, id) {
+	const enteredRegistry = Promise.withResolvers();
+	const marker = join(f.root, "forward-unknown-observed");
+	const owned = await openApi(f, async () => {
+		if (!existsSync(marker)) trace(f, "worker reached target admission");
+		enteredRegistry.resolve();
+		const signal = AbortSignal.timeout(20_000);
+		while (!existsSync(marker)) await delay(25, undefined, { signal });
+	});
+	const run = workerRun(f, id, owned, false).finally(() =>
+		owned.instance.close(),
+	);
+	await Promise.race([
+		enteredRegistry.promise,
+		run.then(() => {
+			throw new Error("Worker finished before reaching the registry gate");
+		}),
+	]);
+}
+
 if (process.env.FORWARD_FIXTURE)
 	globalThis.fetch = async (request, options) => {
 		if (!(request instanceof Request) || new URL(request.url).origin !== origin)
@@ -783,13 +948,20 @@ if (process.env.FORWARD_FIXTURE)
 			const response = await owned.instance.app.fetch(request);
 			if (intent !== "activate" || response.status !== 202) return response;
 			assert.ok(adopted(f));
-			await workerRun(
-				f,
-				id,
-				owned,
-				process.env.FORWARD_DRIFT === "completion-response" &&
-					id === f.candidateId,
-			);
+			const drift = process.env.FORWARD_DRIFT;
+			if (drift === "processing-readback" && id === f.candidateId) {
+				await observeProcessingWorker(f, id);
+			} else if (
+				drift === "settling-readback" ||
+				(["completion-response", "split-readback"].includes(drift) &&
+					id === f.candidateId)
+			) {
+				writeFileSync(pendingWorker(f), id);
+			} else {
+				await workerRun(f, id, owned, false);
+				if (["operation-readback", "unknown-readback"].includes(drift))
+					writeFileSync(join(f.root, drift), id);
+			}
 			if (id === f.candidateId)
 				throw new Error("synthetic lost activation response after commit");
 			return response;
@@ -852,7 +1024,7 @@ function toLive(resource, ownership = false) {
 	return result;
 }
 
-function mountedReader(f, script, secret) {
+async function mountedReader(f, pod, script, secret) {
 	const folder = join(f.root, "forward-pod");
 	mkdirSync(folder, { recursive: true });
 	for (const [file, value] of Object.entries(secret.data))
@@ -893,9 +1065,47 @@ function mountedReader(f, script, secret) {
 			},
 		},
 	);
-	process.stdout.write(child.stdout ?? "");
 	process.stderr.write(child.stderr ?? "");
-	return child.status ?? 1;
+	if (child.status !== 0) return child.status ?? 1;
+	const drift = process.env.FORWARD_DRIFT;
+	const pending = pendingWorker(f);
+	const frozen = join(f.root, "forward-first-snapshot.json");
+	let report = JSON.parse(child.stdout);
+	if (drift === "processing-readback" && report.candidate.counts.unknown > 0) {
+		assert.equal(report.candidate.status, "active");
+		assert.equal(report.candidate.operationStatus, "processing");
+		assert.equal(report.candidate.counts.unknown, 1);
+		trace(f, `unknown from active Worker ${pod}`);
+		if (pod.endsWith("-1"))
+			writeFileSync(join(f.root, "forward-unknown-observed"), "");
+	}
+	if (existsSync(pending)) {
+		const id = readFileSync(pending, "utf8");
+		if (drift === "split-readback") write(frozen, report);
+		await workerRun(f, id, undefined, drift === "completion-response");
+		unlinkSync(pending);
+	}
+	if (drift === "split-readback" && existsSync(frozen) && pod.endsWith("-0")) {
+		report = read(frozen);
+		trace(f, "split report " + pod);
+	}
+	if (["operation-readback", "unknown-readback"].includes(drift)) {
+		const marker = join(f.root, drift);
+		if (existsSync(marker)) {
+			const id = readFileSync(marker, "utf8");
+			const row = [report.candidate, ...report.originals].find(
+				(entry) => entry.publicationId === id,
+			);
+			if (drift === "unknown-readback") {
+				row.counts = { applied: 0, rejected: 0, pending: 0, unknown: 1 };
+			} else if (pod.endsWith("-0")) {
+				row.operationId = "private-fixture-canary";
+			}
+			trace(f, drift + " " + pod);
+		}
+	}
+	process.stdout.write(JSON.stringify(report));
+	return 0;
 }
 
 function readFixtureDirectoryAcl(f, args, drift) {
@@ -1431,7 +1641,12 @@ async function runCommand(f, tool, args) {
 			},
 		});
 	} else if (cmd.includes("exec -i agent-infra-api-fixture-"))
-		return mountedReader(f, args.at(-1), configFor(resources, "api").secret);
+		return mountedReader(
+			f,
+			args[exec + 2],
+			args.at(-1),
+			configFor(resources, "api").secret,
+		);
 	else if (cmd.includes("exec agent-infra-worker-fixture-")) {
 		assert.ok(exec !== -1);
 		const secret = configFor(resources, "worker").secret;

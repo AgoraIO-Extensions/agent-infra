@@ -14,6 +14,7 @@ import {
 	forwardCandidate,
 	forwardDeclaration,
 	forwardTargets,
+	reconcileForwardReadback,
 	requireForwardLiveDiff,
 	requireForwardManifest,
 	requireForwardReadback,
@@ -124,6 +125,81 @@ test("the whole prepared batch agrees across the expected API replicas and uses 
 			false,
 		),
 	);
+});
+
+test("post-write replica sampling only waits on the verified original processing operation", async () => {
+	const previous = structuredClone(live);
+	previous.candidate.workerReady = true;
+	const processing = structuredClone(previous);
+	const id = replacement.publicationId;
+	Object.assign(processing.candidate, {
+		status: "active",
+		catalogId: id,
+		catalogRevision: "6",
+		activations: 1,
+		outbox: 1,
+		operationId: `publication-${id}`,
+		operationStatus: "processing",
+		counts: { applied: 0, rejected: 0, pending: 0, unknown: 1 },
+	});
+	Object.assign(processing.originals[1], {
+		catalogId: id,
+		catalogRevision: "6",
+	});
+	const finished = structuredClone(processing);
+	Object.assign(finished.candidate, {
+		status: "completed",
+		operationStatus: "succeeded",
+		counts: { applied: 1, rejected: 0, pending: 0, unknown: 0 },
+	});
+	const mismatches = [];
+	const postWrite = {
+		previous,
+		activation: id,
+		revocationAllowed: false,
+		differences: (fields) => mismatches.push(...fields),
+	};
+	let reads = 0;
+	const final = await reconcileForwardReadback(
+		() => (++reads === 1 ? [processing, finished] : [finished, finished]),
+		preparation,
+		postWrite,
+	);
+	assert.equal(reads, 2);
+	assert.deepEqual(final, finished);
+	assert.ok(mismatches.includes("codex.counts.unknown"));
+
+	reads = 0;
+	await assert.rejects(
+		reconcileForwardReadback(
+			() => {
+				reads++;
+				return [processing, processing];
+			},
+			preparation,
+			postWrite,
+		),
+		/original publication target outcomes or their outbox remain unconfirmed/u,
+	);
+	assert.equal(reads, 3);
+
+	const drift = structuredClone(processing);
+	drift.candidate.validationRef = "template-" + "0".repeat(64);
+	reads = 0;
+	await assert.rejects(
+		reconcileForwardReadback(
+			() => {
+				reads++;
+				return [processing, drift];
+			},
+			preparation,
+			postWrite,
+		),
+		/stored authorization or request digest changed/u,
+	);
+	assert.equal(reads, 1);
+	assert.ok(mismatches.includes("codex.validationRef"));
+	assert.ok(!mismatches.includes(drift.candidate.validationRef));
 });
 
 const templateIds = ["claude", "codex", "opencode", "pi"];

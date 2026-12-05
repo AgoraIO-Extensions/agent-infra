@@ -453,6 +453,7 @@ function harness({
 	acceptRevision = 112,
 	postAcceptRevision,
 	standardTemplateRegistry = false,
+	forwardCodexDigest,
 	networkEvidence,
 	rollbackEvidence,
 	networkConfig,
@@ -610,6 +611,8 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		),
 	};
 	const manifests = releaseManifests();
+	if (forwardCodexDigest)
+		manifests["templates-amd64"].images.codex.digest = forwardCodexDigest;
 	const current = {
 		source: {
 			sha: sourceSha,
@@ -1159,11 +1162,19 @@ esac`,
 			const result = spawnSync(process.execPath, [executable, phase], {
 				env: env(extra),
 				encoding: "utf8",
-				...(publicationForward && { timeout: 90_000 }),
+				...(publicationForward && {
+					timeout: forwardCodexDigest ? 150_000 : 90_000,
+				}),
 			});
 			stdout = result.stdout;
 			stderr = result.stderr;
-			if (publicationForward && result.error) throw result.error;
+			if (publicationForward && result.error)
+				throw new Error(
+					`Forward CLI ${phase} could not complete: ${result.error.message}\n${stderr}\n${stdout}`,
+					{
+						cause: result.error,
+					},
+				);
 			if (publicationForward && result.signal)
 				throw new Error(`Forward CLI ${phase} terminated by ${result.signal}`);
 			return result.status;
@@ -1273,13 +1284,24 @@ test("the real deploy CLI refuses recovery with missing original evidence before
 	}
 });
 
-for (const lostWorkerResponse of [false, true])
-	test(`the protected forward CLI runs the approved synthetic stage ${lostWorkerResponse ? "with an unconfirmed original outbox" : "through signed API and real Store"}`, {
-		timeout: lostWorkerResponse ? 480_000 : 660_000,
+for (const scenario of [
+	"through signed API and real Store",
+	"with an unconfirmed original outbox",
+	"with divergent post-write readbacks",
+	"with a processing original target",
+])
+	test(`the protected forward CLI runs the approved synthetic stage ${scenario}`, {
+		timeout:
+			scenario === "through signed API and real Store" ? 660_000 : 480_000,
 	}, async (t) => {
+		const lostWorkerResponse =
+			scenario === "with an unconfirmed original outbox";
+		const divergentReadbacks =
+			scenario === "with divergent post-write readbacks";
+		const processingTarget = scenario === "with a processing original target";
 		if (process.env.FORWARD_INTEGRATION !== "1")
 			return t.skip("enable isolated PostgreSQL forward CLI regression");
-		const { createForwardFixture } = await import(
+		const { createForwardFixture, forwardWorkerImageDigest } = await import(
 			"./support/production-publication-forward-fixture.mjs"
 		);
 		const { startPostgresTestDatabase, openPostgresTestClient } = await import(
@@ -1287,9 +1309,15 @@ for (const lostWorkerResponse of [false, true])
 		);
 		const db = await startPostgresTestDatabase("forward-publication-cli");
 		t.after(db.stop);
-		const h = harness({ liveVersion: "v1.2.3", publicationForward: true });
+		const h = harness({
+			liveVersion: "v1.2.3",
+			publicationForward: true,
+			forwardCodexDigest: processingTarget
+				? forwardWorkerImageDigest
+				: undefined,
+		});
 		t.after(h.cleanup);
-		const fixture = await createForwardFixture(h.root, db);
+		const fixture = await createForwardFixture(h.root, db, processingTarget);
 		const input = {
 			DEPLOY_COMMAND: "deploy",
 			DEPLOY_PUBLICATION_FORWARD: "true",
@@ -1323,7 +1351,9 @@ for (const lostWorkerResponse of [false, true])
 				APPROVAL_RESULT: "success",
 			};
 		};
-		for (const drift of lostWorkerResponse
+		for (const drift of lostWorkerResponse ||
+		divergentReadbacks ||
+		processingTarget
 			? []
 			: ["production-path", "tls", "hook-permission", "server-diff"]) {
 			assert.equal(h.run("plan", { ...input, FORWARD_DRIFT: drift }), 1);
@@ -1373,6 +1403,129 @@ for (const lostWorkerResponse of [false, true])
 		]);
 		for (const sha of Object.values(plan.migrationLedgerSha256s))
 			assert.match(sha, /^[a-f0-9]{64}$/u);
+		if (processingTarget) {
+			assert.equal(
+				h.run("apply", { ...approved, FORWARD_DRIFT: "processing-readback" }),
+				0,
+				h.stderr() + "\n" + JSON.stringify(h.receipt().error),
+			);
+			const stage = h.receipt().forwardPublication;
+			assert.deepEqual(
+				events().filter((line) =>
+					line.startsWith("unknown from active Worker"),
+				),
+				[
+					"unknown from active Worker agent-infra-api-fixture-0",
+					"unknown from active Worker agent-infra-api-fixture-1",
+				],
+			);
+			assert.ok(stage.readbackDifferences.includes("codex.counts.unknown"));
+			assert.deepEqual(stage.after.candidate.counts, {
+				applied: 1,
+				rejected: 0,
+				pending: 0,
+				unknown: 0,
+			});
+			assert.equal(
+				stage.after.candidate.operationId,
+				"publication-next-codex-r2",
+			);
+			assert.equal(stage.after.candidate.operationStatus, "succeeded");
+			assert.equal(stage.verify, "passed");
+			assert.equal(stage.revocation, "confirmed");
+			assert.deepEqual(
+				events().filter((line) => line.startsWith("signed activate")),
+				[
+					"signed activate next-codex-r2",
+					"signed activate next-opencode",
+					"signed activate next-pi",
+				],
+			);
+			assert.equal(
+				events().filter((line) => line === "worker run next-codex-r2").length,
+				1,
+			);
+			assert.ok(
+				events().indexOf("worker run next-codex-r2") <
+					events().indexOf("signed activate next-opencode"),
+			);
+			return;
+		}
+		if (divergentReadbacks) {
+			for (const [drift, target, field, error] of [
+				[
+					"split-readback",
+					fixture.candidateId,
+					"codex.operationStatus",
+					/ready API replicas did not converge/u,
+				],
+				[
+					"operation-readback",
+					"next-opencode",
+					"opencode.operationId",
+					/original operation or catalog CAS diverged/u,
+				],
+				[
+					"unknown-readback",
+					"next-pi",
+					"pi.counts.unknown",
+					/an original publication has unknown target outcomes/u,
+				],
+			]) {
+				const approval =
+					drift === "split-readback"
+						? approved
+						: nativePlan(drift === "operation-readback" ? 43 : 44);
+				const prior = events().length;
+				assert.equal(
+					h.run("apply", { ...approval, FORWARD_DRIFT: drift }),
+					1,
+					h.stderr(),
+				);
+				const result = h.receipt();
+				assert.match(result.error, error);
+				assert.equal(result.forwardPublication.completion, "unconfirmed");
+				assert.equal(result.forwardPublication.revocation, "not-ready");
+				assert.ok(
+					result.forwardPublication.readbackDifferences.includes(field),
+				);
+				assert.deepEqual(result.forwardPublication.publications.slice(-2), [
+					{ publicationId: target, action: "attempted" },
+					{ publicationId: target, action: "unconfirmed" },
+				]);
+				const recorded = events().slice(prior);
+				assert.deepEqual(
+					recorded.filter((line) => line.startsWith("signed activate")),
+					[`signed activate ${target}`],
+				);
+				assert.deepEqual(
+					recorded.filter((line) => line.startsWith("worker run")),
+					[`worker run ${target}`],
+				);
+				assert.ok(!recorded.includes("administrator revoke"));
+				if (drift === "split-readback")
+					assert.equal(
+						recorded.filter((line) => line.startsWith("split report ")).length,
+						6,
+					);
+				if (drift === "operation-readback") {
+					assert.equal(
+						recorded.filter((line) => line.startsWith("operation-readback "))
+							.length,
+						2,
+					);
+					assert.doesNotMatch(
+						JSON.stringify(result),
+						/private-fixture-canary/u,
+					);
+				}
+			}
+			assert.equal(
+				events().filter((line) => line === "helm upgrade").length,
+				1,
+			);
+			return;
+		}
 		if (lostWorkerResponse) {
 			assert.equal(
 				h.run("apply", { ...approved, FORWARD_DRIFT: "completion-response" }),
@@ -1500,7 +1653,7 @@ for (const lostWorkerResponse of [false, true])
 		}
 		const resumed = nativePlan(44);
 		assert.equal(
-			h.run("apply", resumed),
+			h.run("apply", { ...resumed, FORWARD_DRIFT: "settling-readback" }),
 			0,
 			h.stderr() +
 				"\n" +
@@ -1511,6 +1664,14 @@ for (const lostWorkerResponse of [false, true])
 		);
 		const stage = h.receipt().forwardPublication;
 		assert.equal(stage.after.candidate.operationStatus, "succeeded");
+		assert.deepEqual(stage.readbackDifferences, [
+			"codex.operationStatus",
+			"codex.status",
+			"opencode.operationStatus",
+			"opencode.status",
+			"pi.operationStatus",
+			"pi.status",
+		]);
 		assert.equal(stage.completion, "complete");
 		assert.equal(stage.revocation, "confirmed");
 		assert.equal(stage.verify, "passed");
