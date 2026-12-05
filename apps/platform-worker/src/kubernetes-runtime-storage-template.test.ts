@@ -14,6 +14,86 @@ import { fixture } from "./kubernetes-runtime-adapter.fixture.js";
 import { createKubernetesRuntimeAdapterV1 } from "./kubernetes-runtime-adapter.js";
 
 describe("GA Kubernetes Workload adapter", () => {
+	it("keeps the Agent candidate healthy with an emptyDir workspace and no Agent PVC", async () => {
+		const f = fixture();
+		const desired = {
+			...workloadDesiredFixture(1, "agent-a", "internal-only"),
+			persistentVolume: null,
+		};
+		const adapter = f.adapter();
+		const identity = await adapter.apply(desired);
+		if (!identity || identity === "pending")
+			throw new Error("Missing workload");
+		const workload = await f.client.read<V1StatefulSet>(
+			"StatefulSet",
+			desired.service.name,
+		);
+		expect(workload?.spec?.template.spec?.volumes).toContainEqual({
+			name: "data",
+			emptyDir: {},
+		});
+		expect(
+			workload?.spec?.template.spec?.containers[0]?.volumeMounts,
+		).toContainEqual({ name: "data", mountPath: "/workspace" });
+		expect(
+			await f.client.read(
+				"PersistentVolumeClaim",
+				`${desired.service.name}-data`,
+			),
+		).toBeNull();
+		expect(await adapter.observe(desired, identity)).toBe("healthy");
+	});
+	it("adopts an emptyDir on a fenced restart and retains the original claim", async () => {
+		const f = fixture();
+		const adapter = f.adapter();
+		const legacy = workloadDesiredFixture(1, "agent-a", "internal-only");
+		const original = await adapter.apply(legacy);
+		if (!original || original === "pending")
+			throw new Error("Missing original workload");
+		const claim = await f.client.read<V1PersistentVolumeClaim>(
+			"PersistentVolumeClaim",
+			legacy.persistentVolume.name,
+		);
+		if (!claim?.metadata?.uid) throw new Error("Missing original claim");
+		const next = {
+			...legacy,
+			persistentVolume: null,
+			workloadRevision: 2,
+			fence: 2,
+			expectedWorkload: {
+				state: "present",
+				workloadUid: original.uid,
+				workloadGeneration: original.generation,
+			},
+		};
+		await expect(adapter.apply(next)).rejects.toMatchObject({
+			code: "conflict",
+		});
+		await expect(
+			adapter.apply(next, false, { volumeUid: "replacement" }),
+		).rejects.toMatchObject({ code: "conflict" });
+		expect(
+			await adapter.apply(next, false, { volumeUid: claim.metadata.uid }),
+		).toBe("pending");
+		const adopted = await adapter.apply(next, false, {
+			volumeUid: claim.metadata.uid,
+		});
+		if (!adopted || adopted === "pending")
+			throw new Error("Restart did not converge");
+		expect(adopted.uid).toBe(original.uid);
+		expect(
+			(await f.client.read<V1StatefulSet>("StatefulSet", legacy.service.name))
+				?.spec?.template.spec?.volumes,
+		).toContainEqual({ name: "data", emptyDir: {} });
+		expect(
+			(
+				await f.client.read(
+					"PersistentVolumeClaim",
+					legacy.persistentVolume.name,
+				)
+			)?.metadata?.uid,
+		).toBe(claim.metadata.uid);
+	});
 	it("creates Agent templates and Pods with a one-second readiness interval", async () => {
 		const f = fixture();
 		const desired = workloadDesiredFixture();

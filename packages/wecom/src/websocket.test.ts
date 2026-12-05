@@ -16,6 +16,7 @@ afterEach(async () => {
 async function setup(
 	options: {
 		readonly instance?: string;
+		readonly protocolWindowMs?: number;
 		readonly readActiveResultEvidence?: WecomActiveResultEvidenceReaderV1;
 		readonly receive?: (message: WecomMessageV1) => Promise<void>;
 		readonly now?: () => Date;
@@ -41,6 +42,7 @@ async function setup(
 		},
 		endpoint: `ws://127.0.0.1:${address.port}`,
 		readActiveResultEvidence: options.readActiveResultEvidence,
+		protocolWindowMs: options.protocolWindowMs,
 		isCurrent: options.isCurrent ?? (async () => current),
 		receive: async (message) => {
 			messages.push(message);
@@ -448,6 +450,86 @@ it("updates queued notices on the original stream and drops a frame when /new cl
 	expect(frames.map((frame) => frame.content)).toEqual(["queued", "stopping"]);
 	expect(frames[0]?.id).toBe(frames[1]?.id);
 });
+it("an unauthorized steer leaves the first authorized control reply available", async () => {
+	const s = await setup();
+	await s.authenticate();
+	const requests = ["steer-revoked", "steer-current", "steer-suppressed"];
+	for (const request of requests) s.push({}, request);
+	await expect.poll(() => s.messages.length).toBe(requests.length);
+	const frames = provider(s.socket);
+	let reserved = false;
+	for (const [index, scope] of s.messages.entries()) {
+		const status = await s.adapter.sender.send({
+			scope,
+			replyHandle: scope.replyHandle,
+			text: "已接受补充",
+			revalidate: async () => index !== 0,
+			reserveNativeControl: async () => {
+				if (reserved) return "suppressed";
+				reserved = true;
+				return "send";
+			},
+		});
+		expect(status).toBe(["failed", "sent", "not_sent"][index]);
+	}
+	expect(frames.map((frame) => frame.headers.req_id)).toEqual([
+		"steer-current",
+	]);
+});
+
+it("can send the competing steer after the first reservation expires before submission", async () => {
+	let time = Date.now();
+	const s = await setup({ now: () => new Date(time) });
+	await s.authenticate();
+	s.push({}, "steer-expiring");
+	await expect.poll(() => s.messages.length).toBe(1);
+	time += 60_000;
+	s.push({}, "steer-eligible");
+	await expect.poll(() => s.messages.length).toBe(2);
+	const frames = provider(s.socket);
+	const [first, second] = s.messages;
+	if (!first || !second) throw new Error("Missing competing replies");
+
+	const reserved = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<"send">();
+	const input = (scope: WecomMessageV1) => ({
+		scope,
+		replyHandle: scope.replyHandle,
+		text: "已接受补充",
+		revalidate: async () => true,
+	});
+	const expiring = s.adapter.sender.send({
+		...input(first),
+		reserveNativeControl: () => {
+			reserved.resolve();
+			return release.promise;
+		},
+	});
+	try {
+		await reserved.promise;
+		expect(
+			await s.adapter.sender.send({
+				...input(second),
+				reserveNativeControl: async () => "pending",
+			}),
+		).toBe("retry_unsubmitted");
+	} finally {
+		time = Date.parse(JSON.parse(first.replyHandle).expiresAt) + 1;
+		release.resolve("send");
+		await expiring;
+	}
+	expect(await expiring).toBe("not_sent");
+	expect(
+		await s.adapter.sender.send({
+			...input(second),
+			reserveNativeControl: async () => "send",
+		}),
+	).toBe("sent");
+	expect(frames.map((frame) => frame.headers.req_id)).toEqual([
+		"steer-eligible",
+	]);
+});
+
 it("does not acknowledge a stream whose final reply has started", async () => {
 	const s = await setup();
 	await s.authenticate();
@@ -694,6 +776,21 @@ it.each(streamTraces)(
 		const route = { scope: message, replyHandle: message.replyHandle };
 		const id = JSON.parse(message.replyHandle).websocket.streamId;
 		const frames = provider(s.socket);
+		if (trace.name === "budget-86") {
+			expect(
+				await s.adapter.updateNotice({
+					...route,
+					text: "已收到，正在停止上一轮",
+					prepare: async () => true,
+				}),
+			).toBe("sent");
+			expect(frames.shift()?.body.stream).toEqual({
+				id,
+				finish: false,
+				content: "已收到，正在停止上一轮",
+			});
+			instant += 3_000;
+		}
 		const seed = "<think></think>";
 		expect(
 			await s.adapter.sender.update({
@@ -924,6 +1021,300 @@ it.each([1, 2, 3])(
 	},
 );
 
+it.each([
+	{ age: 329_999, outcome: "sent" },
+	{ age: 330_000, outcome: "expired_unaccepted" },
+	{ age: 270_999, outcome: "sent", protocolWindowMs: 331_000 },
+	{ age: 271_000, outcome: "expired_unaccepted", protocolWindowMs: 331_000 },
+])(
+	"uses the earlier safe or protocol deadline at stream age $age ms",
+	async ({ age, outcome, protocolWindowMs }) => {
+		let instant = Date.parse("2026-01-01");
+		const s = await setup({
+			now: () => new Date(instant),
+			protocolWindowMs,
+		});
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const [message] = s.messages;
+		if (!message) throw new Error("Missing admitted message");
+		const frames = provider(s.socket);
+		const input = { scope: message, replyHandle: message.replyHandle };
+		// The native stream starts with the first frame, after the provider receipt.
+		instant += 60_000;
+		expect(
+			await s.adapter.acknowledge({ ...input, text: "<think></think>" }),
+		).toBe("sent");
+		instant += age;
+		expect(await s.adapter.sender.send({ ...input, text: "final" })).toBe(
+			outcome,
+		);
+		expect(frames.map((frame) => frame.body.stream)).toMatchObject(
+			outcome === "sent"
+				? [{ finish: false }, { finish: true }]
+				: [{ finish: false }],
+		);
+	},
+);
+
+it.each([
+	[846604, "expired_unaccepted"],
+	[846608, "expired_unaccepted"],
+	[6000, "unknown"],
+] as const)(
+	"classifies passive SDK final ACK %s",
+	async (errcode, expected) => {
+		const s = await admitted();
+		const frames = provider(s.socket, () => ({ errcode }));
+		const input = {
+			scope: s.message,
+			replyHandle: s.message.replyHandle,
+			text: "final",
+		};
+		expect(await s.adapter.sender.send(input)).toBe(expected);
+		expect(await s.adapter.sender.send(input)).toBe("failed");
+		expect(frames.map((frame) => frame.body.stream)).toEqual([
+			expect.objectContaining({ finish: true }),
+		]);
+	},
+);
+
+it("closes with the acknowledged cumulative answer and a result location", async () => {
+	const s = await admitted();
+	const frames = provider(s.socket);
+	const input = { scope: s.message, replyHandle: s.message.replyHandle };
+	expect(
+		await s.adapter.acknowledge({ ...input, text: "<think></think>" }),
+	).toBe("sent");
+	expect(
+		await s.adapter.sender.update({
+			...input,
+			text: "已显示的回答",
+			requiresNativeWaiting: true,
+			prepare: async () => true,
+		}),
+	).toBe("queued");
+	await expect.poll(() => frames.length, { timeout: 2_000 }).toBe(2);
+	expect(
+		await s.adapter.sender.send({
+			...input,
+			text: "请到平台查看结果",
+			appendToAcceptedStream: true,
+		}),
+	).toBe("sent");
+	expect(frames.at(-1)?.body.stream).toMatchObject({
+		content: "已显示的回答\n\n请到平台查看结果",
+		finish: true,
+	});
+});
+
+it.each(["capability lookup", "waiting frame", "active submit"] as const)(
+	"keeps an unsubmitted original result across a disconnect at %s",
+	async (point) => {
+		const s = await setup({
+			readActiveResultEvidence: async (target) => ({
+				...target,
+				status: "available",
+				evidenceReference: "fixture-record",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				maxBytes: 1024,
+				perMinute: 30,
+				perHour: 1000,
+			}),
+		});
+		await s.authenticate();
+		s.push({ chattype: "single" });
+		await expect.poll(() => s.messages.length).toBe(1);
+		const [message] = s.messages;
+		if (!message) throw new Error("Missing admitted message");
+		const original = {
+			scope: message,
+			replyHandle: message.replyHandle,
+			text: "original answer",
+		};
+		const active = {
+			...original,
+			activeChannelRevision: "c1",
+			revalidate: async () => true,
+		};
+		const capability = {
+			...original,
+			channelRevision: "c1",
+			kind: "text" as const,
+		};
+		const frames = provider(s.socket);
+		const reconnected = once(s.server, "connection");
+		const disconnect = async () => {
+			s.socket.terminate();
+			await expect.poll(() => s.states.at(-1)).toBe("disconnected");
+		};
+		if (point === "capability lookup") {
+			await disconnect();
+			expect(await s.adapter.sender.resolveActiveCapability(capability)).toBe(
+				"unavailable",
+			);
+		} else if (point === "waiting frame") {
+			expect(
+				await s.adapter.sender.send({
+					...original,
+					streamExpiresAt: message.replyExpiresAt,
+					authorizeNativeFrame: async () => {
+						await disconnect();
+						return "allowed";
+					},
+				}),
+			).toBe("retry_unsubmitted");
+		} else {
+			expect(
+				await s.adapter.sender.send({
+					...active,
+					revalidate: async () => {
+						await disconnect();
+						return true;
+					},
+				}),
+			).toBe("retry_unsubmitted");
+		}
+		expect(frames).toHaveLength(0);
+		const [next] = (await reconnected) as [WebSocket];
+		const [auth] = await once(next, "message");
+		const nextFrames = provider(next);
+		next.send(
+			JSON.stringify({
+				headers: JSON.parse(auth.toString()).headers,
+				errcode: 0,
+			}),
+		);
+		await expect
+			.poll(() => s.states.filter((status) => status === "connected").length)
+			.toBe(2);
+		expect(await s.adapter.sender.resolveActiveCapability(capability)).toBe(
+			true,
+		);
+		expect(await s.adapter.sender.send(active)).toBe("sent");
+		expect(nextFrames.map((frame) => frame.body.markdown)).toEqual([
+			{ content: "original answer" },
+		]);
+	},
+	15_000,
+);
+
+it.each(["passive", "active"] as const)(
+	"checks the closing conversation after the last lease-only lookup for a %s final",
+	async (route) => {
+		let sending = false;
+		let lookups = 0;
+		let contentOpen = true;
+		const s = await setup({
+			isCurrent: async () => {
+				if (sending && ++lookups === 2) contentOpen = false;
+				return true;
+			},
+			readActiveResultEvidence: async (target) => ({
+				...target,
+				status: "available",
+				evidenceReference: "fixture-record",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				maxBytes: 1024,
+				perMinute: 30,
+				perHour: 1000,
+			}),
+		});
+		await s.authenticate();
+		s.push({ chattype: "single" });
+		await expect.poll(() => s.messages.length).toBe(1);
+		const [message] = s.messages;
+		if (!message) throw new Error("Missing admitted message");
+		const original = { scope: message, replyHandle: message.replyHandle };
+		const frames = provider(s.socket);
+		if (route === "passive")
+			expect(
+				await s.adapter.acknowledge({ ...original, text: "<think></think>" }),
+			).toBe("sent");
+		sending = true;
+		expect(
+			await s.adapter.sender.send({
+				...original,
+				text: "closed conversation result",
+				...(route === "active"
+					? { activeChannelRevision: "c1", revalidate: async () => contentOpen }
+					: {
+							streamExpiresAt: message.replyExpiresAt,
+							authorizeNativeFrame: async () =>
+								contentOpen ? ("allowed" as const) : ("denied" as const),
+						}),
+			}),
+		).toBe(route === "active" ? "failed" : "cancelled");
+		expect(contentOpen).toBe(false);
+		expect(frames.map((frame) => frame.body)).toEqual(
+			route === "passive"
+				? [
+						expect.objectContaining({
+							stream: expect.objectContaining({ finish: false }),
+						}),
+					]
+				: [],
+		);
+	},
+);
+
+it.each(["unavailable", "lookup error"] as const)(
+	"keeps a managed passive status unsubmitted when revalidation reports %s",
+	async (fault) => {
+		const s = await admitted();
+		const frames = provider(s.socket);
+		const input = {
+			scope: s.message,
+			replyHandle: s.message.replyHandle,
+			streamExpiresAt: s.message.replyExpiresAt,
+			text: "Original status",
+		};
+		expect(
+			await s.adapter.sender.send({
+				...input,
+				revalidate: async () => {
+					if (fault === "lookup error")
+						throw new Error("Fixture lookup unavailable");
+					return "unavailable";
+				},
+			}),
+		).toBe("revalidation_unavailable");
+		expect(frames).toHaveLength(0);
+		expect(
+			await s.adapter.sender.send({ ...input, revalidate: async () => true }),
+		).toBe("sent");
+		expect(frames.map((frame) => frame.body.stream)).toEqual([
+			expect.objectContaining({ content: "Original status", finish: true }),
+		]);
+	},
+);
+
+it("retires a managed passive path when the local lease expires during waiting-frame authorization", async () => {
+	let leaseCurrent = true;
+	const s = await setup({ isLocallyCurrent: () => leaseCurrent });
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const [message] = s.messages;
+	if (!message) throw new Error("Missing admitted message");
+	const frames = provider(s.socket);
+	expect(
+		await s.adapter.sender.send({
+			scope: message,
+			replyHandle: message.replyHandle,
+			streamExpiresAt: message.replyExpiresAt,
+			text: "original final",
+			authorizeNativeFrame: async () => {
+				leaseCurrent = false;
+				return "allowed";
+			},
+		}),
+	).toBe("expired_unaccepted");
+	expect(frames).toHaveLength(0);
+});
 it("does not submit the reserved waiting frame after the local lease has expired", async () => {
 	let leaseCurrent = true;
 	const s = await setup({ isLocallyCurrent: () => leaseCurrent });
@@ -1513,6 +1904,59 @@ function mediaInput(
 	};
 }
 
+it.each([
+	[330_000, "sent"],
+	[540_000, "failed"],
+] as const)(
+	"uses the provider window for passive media after text ACK, at %d ms",
+	async (fileReadyAt, outcome) => {
+		const start = Date.parse("2026-01-01");
+		let now = start;
+		const s = await setup({ now: () => new Date(now) });
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const [message] = s.messages;
+		if (!message) throw new Error("Missing admitted message");
+		const frames = provider(s.socket);
+		expect(
+			await s.adapter.acknowledge({
+				scope: message,
+				replyHandle: message.replyHandle,
+				text: "<think></think>",
+			}),
+		).toBe("sent");
+		now = start + 329_999;
+		expect(
+			await s.adapter.sender.send({
+				scope: message,
+				replyHandle: message.replyHandle,
+				text: "report.pdf",
+			}),
+		).toBe("sent");
+		const bytes = fileBytes(64);
+		expect(
+			await s.adapter.sender.sendMedia(
+				mediaInput(
+					message,
+					{ kind: "file", name: "report.pdf", bytes },
+					{
+						read: async () => {
+							now = start + fileReadyAt;
+							return bytes;
+						},
+					},
+				),
+			),
+		).toBe(outcome);
+		expect(
+			frames.filter((frame) => frame.body.msgtype === "file"),
+		).toHaveLength(outcome === "sent" ? 1 : 0);
+		expect(
+			frames.filter((frame) => frame.cmd === "aibot_upload_media_init"),
+		).toHaveLength(outcome === "sent" ? 1 : 0);
+	},
+);
 it("AC-1: uploads in 512KB chunks and replies image, file and video after the text stream", async () => {
 	const s = await admitted();
 	const frames = provider(s.socket);
@@ -2124,10 +2568,17 @@ it("sends the active final and authorized media to the original group after its 
 	]);
 	expect(sent.map((f) => f.headers.req_id)).not.toContain("request-1");
 	expect(sent.map((f) => f.headers.req_id)).not.toContain("new-request");
-	s.revoke();
 	expect(
-		await s.adapter.sender.send({ ...input, activeChannelRevision: "rev1" }),
-	).toBe("failed");
+		await s.adapter.sender.send({
+			...input,
+			activeChannelRevision: "rev1",
+			revalidate: async () => {
+				s.revoke();
+				return false;
+			},
+		}),
+	).toBe("retry_unsubmitted");
+	expect(frames.filter((f) => f.cmd === "aibot_send_msg")).toEqual(sent);
 });
 it.each([
 	[1, 1000],

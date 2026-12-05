@@ -40,6 +40,50 @@ Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment �
 它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
 回执显示已验证的实际主体数、通过的模板数及四模板业务结论。
 
+## 历史撤销回执 bundle
+
+Connection 发布负责人按[历史回执合同](../../docs/architecture/SPEC-connection-historical-revocation-receipt.md#3-受控交付与-platform-归档)
+交付原始签名文件。现有部署材料的维护方经获准入口更新
+`agent-infra-deployer/production-deployer` 的
+`data.connection-historical-revocation-receipt-bundle-v1`。待生产受保护的 runner 实际采用专用读取和
+旧凭据投影后再填入该字段。Secret GET 的 Kubernetes 授权粒度仍是整个对象，执行器只处理每次命令
+投影出的固定字段。保留其他数据字段，正文及 Base64 编码仅留在受控路径。
+
+该字段是标准 Base64 编码的 UTF-8 JSON，无 BOM，解码后最多 256 KiB。JSON 外层只包含整数
+`schemaVersion: 1` 与 `files`。后者按完整 `chr-<小写 UUIDv4>.jws` 文件名映射到
+不带空白或换行的原始 compact JWS 字符串。拒绝重复键、其他字段、二进制输入或空 bundle。
+包的文件和总量限制、摘要计算与 API 初始化使用同一校验。部署配置只保存批准的 ConfigMap
+引用和 `contentDigest`。
+
+沿正常生产 `deploy` 执行。Plan 核对引用、摘要和现有资源，保留独立受保护审计日志。
+Plan 绑定目标 namespace UID、引用、批准摘要和首次交付所用字段的字节指纹。Apply 用同一
+受保护配置和已绑定的身份在准备写入前重验。普通依赖与必需键从部署入口的完整 Helm 清单检查，
+包含发布入口 TLS 与投影卷。测量已齐时，Plan 和 Apply 都直接检查正式清单。若 Plan 回执
+显示 `preflight: required`，Apply 按[工作流 Spec §10.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)
+同步基准并补测，再执行正式 diff 并复核完整依赖。正式依赖失败时，原准备与审计记录保留，
+预检结果 Secret 和历史回执 ConfigMap 均未写入，正式 rollout 未开始。清单只在执行器的临时
+私有目录中读取，外部普通依赖只投影资源身份和键名。
+若已存在同名、不可变且摘要完全相同的 ConfigMap，直接复用，无需重交旧字节。
+首次交付只创建这一具名不可变对象并立即读回。更新以新的对象名称和摘要发布。保留旧对象及
+仍适用的引用，旧 revision 可沿正式 rollback 复用原包。
+
+部署负责人按实际配置的 direct OIDC 或专用 ServiceAccount 核对有效权限。已有包需目标
+ConfigMap 的具名 `get`，首次交付还需在生产 workload namespace 创建 ConfigMap 的权限。
+权限不足时由获准维护方经原评审路径处置。应用进程的 API 权限保持原约束。
+
+交付只提供回执文件。Platform API 需另有批准的来源、环境、audience、公钥 allowlist 和
+批准修订，方可经现有管理员入口离线验签并归档。
+
+使用合成数据验证生产入口和容器时，先构建当前工作树，然后用已核对的本地 API 镜像 ID 运行
+聚焦测试。测试会逐字节核对镜像里的初始化与 reader 产物，使用声明的 Docker context 和临时卷。
+
+```bash
+pnpm build
+HISTORY_RECEIPT_TEST_IMAGE='sha256:<已核对的 API 镜像 ID>' \
+HISTORY_RECEIPT_TEST_DOCKER_CONTEXT='<本地 Docker context>' \
+node --test --test-name-pattern='exact API image reads the signed bytes' tests/production-deploy.test.mjs
+```
+
 ## 读取结果
 
 Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录发布 tag、提交、revision、计数和结论。

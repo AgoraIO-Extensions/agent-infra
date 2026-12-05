@@ -68,6 +68,7 @@ export { parseAgentManagementPortState } from "./agent-management-input.js";
 export * from "./agent-runtime-presentation.js";
 export * from "./agent-user-manage-grants.js";
 export * from "./agent-user-use-grants.js";
+export * from "./agent-volume-reclamation.js";
 export * from "./api-audit-identity.js";
 export * from "./application-api-credential-management.js";
 export * from "./application-api-credentials.js";
@@ -261,6 +262,7 @@ export type {
 	WecomOutboundMediaV1,
 } from "./wecom-reply-media.js";
 export {
+	composeWecomBoundedTextV1,
 	truncateUtf8V1,
 	wecomProgressMaximumBytesV1,
 } from "./wecom-reply-text.js";

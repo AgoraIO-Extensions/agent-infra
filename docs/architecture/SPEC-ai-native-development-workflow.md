@@ -332,6 +332,15 @@ OIDC 样本可来自所选槽位的受保护配置。缺 Task 输入、OIDC 样�
 公开回执记录源码、revision、实际业务主体数、通过的模板数和四模板结论；业务主体计数与 Owner
 证据分离沿用 [§10.3](#103-生产部署执行器) 的回执口径。
 
+隔离 p1 的 [Pi 检查点故障验收](../../deploy/ack/PI-CHECKPOINT-POD-LOSS.md) 通过 `accept` 的
+`pi_checkpoint_sample_sha256` 显式选择，仍使用 p1 原写入队列和身份。首次 attempt 的派发摘要须精确匹配
+受保护材料中的专用样本，且该次材料不能同时指定 `recheck`。配置包沿原运行编号、attempt、私有提交
+和摘要校验。专用样本只携带独立只读数据库 Secret 的 UID 和 resourceVersion，并将两项纳入派发摘要。
+凭据只由核对完样本和实际部署的受保护 `preview` 执行步骤读取，无需经过共享投递源、配置包或 Registry 准备。
+执行器经过仅绑定本机回环的 Kubernetes API 隧道访问具名 p1 PostgreSQL，核对目标 Pod，
+在同一 TLS 连接上按服务 DNS 完成 `verify-full` 后使用专用角色做 SCRAM 认证。
+省略摘要时继续原四模板验收或原样本只读复核。
+
 维护者选择 `destroy` 并输入所选槽位名确认后，执行器按现场 namespace UID 销毁该槽位。
 
 `status` 根据 `slot` 读取 p1–p5 中选定的槽位，默认 p1。查询身份缺少所选槽位的读取权限时报告失败。p1–p5 共用受保护的部署、验收与销毁入口。所选命令需要的槽位配置、身份权限、Registry、证书、OIDC 或业务材料缺失时，工作流报告该槽位未就绪。配置投递和读取核对所选槽位、运行编号、attempt、私有提交和归档摘要。槽位 namespace 不存在时返回

@@ -17,6 +17,7 @@ import {
 import {
 	PostgresConversationEventTransactionV1,
 	PostgresWecomChannelV1,
+	PostgresWecomConnectionsV1,
 } from "@agent-infra/platform-store";
 import { createWecomReplyEncryptorV1 } from "@agent-infra/wecom";
 import {
@@ -24,7 +25,15 @@ import {
 	parseWecomAnswerReferencesV1,
 } from "@agent-infra/wecom/worker";
 import postgres from "postgres";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+	afterAll,
+	beforeAll,
+	describe,
+	expect,
+	it,
+	onTestFinished,
+	vi,
+} from "vitest";
 import { transitionFromEvent } from "../../../packages/platform-core/src/conversation-dispatch-transition.js";
 import { migratePlatformDatabase } from "../../../packages/platform-store/src/migrate.js";
 import {
@@ -681,8 +690,11 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		sender: string,
 		request: string,
 		waitForSeed = true,
+		chatId = "group",
 	) {
-		const socket = provider.push(botId, sender, request, `msg-${request}`);
+		const socket = provider.push(botId, sender, request, `msg-${request}`, {
+			chatid: chatId,
+		});
 		if (waitForSeed)
 			await expect
 				.poll(async () => {
@@ -787,7 +799,9 @@ it("opens native waiting and delivers only cumulative answers on the original st
 				});
 			},
 			appendText: (text: string) => persist({ type: "text.delta", text }),
-			finish: () => persist({ type: "execution.status", status: "completed" }),
+			executionId: receipt.execution_id,
+			finish: (status: "completed" | "failed" | "cancelled" = "completed") =>
+				persist({ type: "execution.status", status }),
 		};
 	}
 	const hasProgress = (request: string, content = `回答[${request}]🙂`) =>
@@ -927,6 +941,219 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		{ id: retried.stream, finish: false, content: "回答[seed-retry]🙂" },
 		{ id: retried.stream, finish: true, content: "回答[seed-retry]🙂\u200b" },
 	]);
+	const emptySender = "stream_empty";
+	await seedSender(emptySender);
+	const empty = await admit(second.botId, emptySender, "empty");
+	await empty.appendText("<think>仅内部思考</think>");
+	await empty.finish();
+	await worker.dispatch();
+	await worker.dispatch();
+	expect(
+		provider.replies
+			.filter((frame) => frame.requestId === empty.request)
+			.map((frame) => frame.stream),
+	).toEqual([
+		{ id: empty.stream, finish: false, content: "<think></think>" },
+		{ id: empty.stream, finish: true, content: "✅" },
+	]);
+	const unusedStreamSender = "empty_before_seed";
+	await seedSender(unusedStreamSender);
+	const unusedStream = await admit(
+		second.botId,
+		unusedStreamSender,
+		"empty-before-seed",
+		false,
+	);
+	await unusedStream.finish();
+	await worker.dispatch();
+	await worker.progress();
+	expect(
+		provider.replies.some((frame) => frame.requestId === unusedStream.request),
+	).toBe(false);
+	expect(await deliveryStatus(unusedStream.receiptId)).toBe("cancelled");
+	const queueSender = "stream_queue";
+	await seedSender(queueSender);
+	const active = await admit(
+		second.botId,
+		queueSender,
+		"queue-active",
+		true,
+		queueSender,
+	);
+	provider.push(second.botId, queueSender, "queue-mode", "msg-queue-mode", {
+		chatid: queueSender,
+		text: { content: "/busy queue" },
+	});
+	await expect
+		.poll(async () => {
+			await worker.dispatch();
+			return provider.replies.some((frame) => frame.requestId === "queue-mode");
+		}, poll)
+		.toBe(true);
+	provider.push(second.botId, queueSender, "queue-next", "msg-queue-next", {
+		chatid: queueSender,
+	});
+	for (const request of ["queue-voice", "queue-voice-later"]) {
+		provider.push(second.botId, queueSender, request, `msg-${request}`, {
+			chatid: queueSender,
+			msgtype: "voice",
+			voice: { content: `转写 ${request}` },
+		});
+	}
+	await expect
+		.poll(async () => {
+			const rows = await sql<{ status: string }[]>`select e.status
+			from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
+			where r.actor_id=${queueSender} order by r.created_at`;
+			return rows.map((row) => row.status);
+		}, poll)
+		.toEqual(["processing", "waiting", "waiting", "waiting"]);
+	await worker.dispatch();
+	await worker.dispatch();
+	await worker.progress();
+	const queuedFrames = provider.replies.filter(
+		(frame) =>
+			frame.requestId.startsWith("queue-") &&
+			!["queue-active", "queue-mode"].includes(frame.requestId),
+	);
+	expect(queuedFrames).toHaveLength(1);
+	expect(queuedFrames[0]).toMatchObject({
+		requestId: "queue-voice",
+		stream: {
+			content: "⏳ 已排队至下一回合。当前任务完成后我会回复。",
+			finish: false,
+		},
+	});
+	await active.finish();
+	await worker.dispatch();
+	const framesFor = (request: string) =>
+		provider.replies
+			.filter((frame) => frame.requestId === request)
+			.map((frame) => frame.stream);
+	const pushText = (sender: string, request: string, content: string) =>
+		provider.push(second.botId, sender, request, `msg-${request}`, {
+			chatid: sender,
+			text: { content },
+		});
+	const disposition = async (
+		request: string,
+		content: string,
+		finish: boolean,
+	) => {
+		await expect
+			.poll(async () => {
+				await worker.dispatch();
+				return framesFor(request).at(-1);
+			}, poll)
+			.toEqual(expect.objectContaining({ content, finish }));
+	};
+
+	const failureSender = "stream_failure";
+	await seedSender(failureSender);
+	const failure = await admit(second.botId, failureSender, "failure");
+	await failure.finish("failed");
+	await worker.dispatch();
+	await worker.dispatch();
+	expect(framesFor(failure.request)).toEqual([
+		{ id: failure.stream, finish: false, content: "<think></think>" },
+		{
+			id: failure.stream,
+			finish: true,
+			content: expect.stringMatching(/^本次任务执行失败，平台内部错误/u),
+		},
+	]);
+
+	const interruptSender = "stream_interrupt";
+	await seedSender(interruptSender);
+	const interrupted = await admit(
+		second.botId,
+		interruptSender,
+		"interrupted",
+		true,
+		interruptSender,
+	);
+	pushText(interruptSender, "interrupt-next", "请先处理这一条");
+	await disposition(
+		"interrupt-next",
+		"已收到，正在停止上一轮；确认结束后处理本条消息",
+		false,
+	);
+	await sql`update platform.conversation_stops set confirmation_timed_out_at=clock_timestamp()
+		where execution_id=${interrupted.executionId}`;
+	await disposition(
+		"interrupt-next",
+		"上一轮停止待核实，本条消息仍在等待",
+		false,
+	);
+	await interrupted.appendText("停止确认前的晚到业务正文");
+	await worker.progress();
+	expect(framesFor(interrupted.request)).toEqual([
+		{ id: interrupted.stream, finish: false, content: "<think></think>" },
+	]);
+	await interrupted.finish("cancelled");
+	await disposition(interrupted.request, "⚡ 已停止。你可以继续此会话。", true);
+	await worker.dispatch();
+	expect(
+		framesFor(interrupted.request).filter((frame) => frame.finish),
+	).toHaveLength(1);
+
+	const completionRaceSender = "stream_stop_race";
+	await seedSender(completionRaceSender);
+	const completionRace = await admit(
+		second.botId,
+		completionRaceSender,
+		"stop-race",
+		true,
+		completionRaceSender,
+	);
+	pushText(completionRaceSender, "stop-race-next", "下一条");
+	await disposition(
+		"stop-race-next",
+		"已收到，正在停止上一轮；确认结束后处理本条消息",
+		false,
+	);
+	await completionRace.appendText("先完成的真实答案");
+	await completionRace.finish();
+	await disposition(completionRace.request, "先完成的真实答案", true);
+
+	const resetSender = "stream_reset";
+	await seedSender(resetSender);
+	const oldRound = await admit(
+		second.botId,
+		resetSender,
+		"reset-old",
+		true,
+		resetSender,
+	);
+	pushText(resetSender, "reset-first", "/new");
+	await disposition(
+		"reset-first",
+		"已开始新会话，正在停止上一轮；新消息将等待停止确认",
+		true,
+	);
+	await sql`update platform.conversation_stops set confirmation_timed_out_at=clock_timestamp()
+		where execution_id=${oldRound.executionId}`;
+	pushText(resetSender, "reset-second", "/new");
+	await disposition(
+		"reset-second",
+		"已开始新会话，上一轮停止待核实；新消息将继续等待",
+		true,
+	);
+	pushText(resetSender, "reset-followup", "新会话第一条");
+	await disposition(
+		"reset-followup",
+		"上一轮停止待核实，本条消息仍在等待",
+		false,
+	);
+	await worker.progress();
+	expect(framesFor("reset-followup")).toHaveLength(1);
+	await oldRound.appendText("上一轮不应再投递");
+	await oldRound.finish();
+	await worker.dispatch();
+	expect(framesFor(oldRound.request)).toEqual([
+		{ id: oldRound.stream, finish: false, content: "<think></think>" },
+	]);
+
 	const cutoffSender = "stream_cutoff";
 	await seedSender(cutoffSender);
 	const cutoff = await admit(second.botId, cutoffSender, "cutoff", false);
@@ -958,9 +1185,28 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	await worker.dispatch();
 	expect(new Set(provider.replies.map((frame) => frame.requestId))).toEqual(
 		new Set(
-			[...routes, quickest, racing, retried, cutoff].map(
-				(route) => route.request,
-			),
+			[
+				...routes,
+				quickest,
+				racing,
+				retried,
+				empty,
+				active,
+				cutoff,
+				failure,
+				interrupted,
+				completionRace,
+				oldRound,
+				...[
+					"queue-mode",
+					"queue-voice",
+					"interrupt-next",
+					"stop-race-next",
+					"reset-first",
+					"reset-second",
+					"reset-followup",
+				].map((request) => ({ request })),
+			].map((route) => route.request),
 		),
 	);
 	for (const route of routes) {
@@ -984,12 +1230,114 @@ it("opens native waiting and delivers only cumulative answers on the original st
 				/(?:隔离|外层|内层|相交)样本/u.test(frame.stream.content),
 			),
 		).toBe(false);
-		const [saved] =
-			await sql`select delivery_status,stream_frame_seq from platform.wecom_receipts where id=${route.receiptId}`;
-		expect(saved).toMatchObject({
-			delivery_status: route === stale ? "failed" : "sent",
-			stream_frame_seq: route === other ? 4 : 2,
+		await expect
+			.poll(async () => {
+				if (route === stale) await worker.dispatch();
+				const [saved] =
+					await sql`select delivery_status,stream_frame_seq from platform.wecom_receipts where id=${route.receiptId}`;
+				return saved;
+			}, poll)
+			.toMatchObject({
+				delivery_status: route === stale ? "expired" : "sent",
+				stream_frame_seq: route === other ? 4 : 2,
+			});
+	}
+
+	const stopCutoffSender = "stream_interrupt_cutoff";
+	await seedSender(stopCutoffSender);
+	const stopCutoff = await admit(
+		second.botId,
+		stopCutoffSender,
+		"interrupt-cutoff",
+		true,
+		stopCutoffSender,
+	);
+	const displayed = "停止前企微已受理的正文";
+	await stopCutoff.appendText(displayed);
+	await expect
+		.poll(async () => {
+			await worker.progress();
+			return hasProgress(stopCutoff.request, displayed);
+		}, poll)
+		.toBe(true);
+	pushText(stopCutoffSender, "interrupt-cutoff-next", "下一条");
+	await disposition(
+		"interrupt-cutoff-next",
+		"已收到，正在停止上一轮；确认结束后处理本条消息",
+		false,
+	);
+	await sql`update platform.conversation_stops set confirmation_timed_out_at=clock_timestamp()
+		where execution_id=${stopCutoff.executionId}`;
+	await stopCutoff.appendText("停止后尚未发送的正文");
+	await sql`update platform.wecom_receipts set stream_started_at=clock_timestamp()-interval '310 seconds'
+		where id=${stopCutoff.receiptId}`;
+	await worker.progress();
+	await disposition(
+		stopCutoff.request,
+		`${displayed}\n\n本次任务停止待核实。当前回复窗口已结束，请到平台查看任务状态或结果`,
+		true,
+	);
+	expect(framesFor(stopCutoff.request)).toEqual([
+		{ id: stopCutoff.stream, finish: false, content: "<think></think>" },
+		{ id: stopCutoff.stream, finish: false, content: displayed },
+		{
+			id: stopCutoff.stream,
+			finish: true,
+			content: `${displayed}\n\n本次任务停止待核实。当前回复窗口已结束，请到平台查看任务状态或结果`,
+		},
+	]);
+	await stopCutoff.finish("cancelled");
+	await worker.dispatch();
+
+	const rotatingSender = "stream_reset_during_final";
+	await seedSender(rotatingSender);
+	const rotating = await admit(
+		second.botId,
+		rotatingSender,
+		"rotating-final",
+		true,
+		rotatingSender,
+	);
+	await rotating.appendText("已关闭旧轮的结果");
+	const originalCurrent = PostgresWecomConnectionsV1.prototype.current;
+	let sendingLookups = 0;
+	const leaseCheck = vi
+		.spyOn(PostgresWecomConnectionsV1.prototype, "current")
+		.mockImplementation(async function (
+			this: PostgresWecomConnectionsV1,
+			claim,
+			pendingReceiptId,
+		) {
+			if (
+				claim.botId === second.botId &&
+				pendingReceiptId === undefined &&
+				sendingLookups < 3 &&
+				(await deliveryStatus(rotating.receiptId)) === "sending" &&
+				++sendingLookups === 3
+			) {
+				// Worker checks this lease on entry, at SDK route validation, and again at the final.
+				pushText(rotatingSender, "rotate-while-checking-final", "/new");
+				await expect
+					.poll(async () => {
+						const [row] = await sql`select c.wecom_content_closed
+						from platform.conversations c join platform.wecom_receipts r on r.conversation_id=c.id
+						where r.id=${rotating.receiptId}`;
+						return row?.wecom_content_closed;
+					}, poll)
+					.toBe(true);
+			}
+			return originalCurrent.call(this, claim, pendingReceiptId);
 		});
+	try {
+		await rotating.finish();
+		await worker.dispatch();
+		expect(sendingLookups).toBe(3);
+		expect(await deliveryStatus(rotating.receiptId)).toBe("cancelled");
+		expect(framesFor(rotating.request)).toEqual([
+			{ id: rotating.stream, finish: false, content: "<think></think>" },
+		]);
+	} finally {
+		leaseCheck.mockRestore();
 	}
 }, 60_000);
 
@@ -1065,11 +1413,28 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 		publicKeyEncoding: { format: "pem", type: "spki" },
 		privateKeyEncoding: { format: "pem", type: "pkcs8" },
 	});
+	let disconnectBeforeActive = false;
 	const worker = () =>
 		createPlatformWecomWorkerV1({
 			confirmSavedPersonalRelayKey: async () => true,
 			...db,
-			identity,
+			identity: {
+				...identity,
+				async resolveSender(scope) {
+					if (disconnectBeforeActive && scope.senderId === senderId) {
+						const [attempt] = await sql`select 1 from platform.wecom_receipts
+							where connection_bot_id=${binding.botId} and delivery_status='sending' and final_route='active'`;
+						if (attempt) {
+							disconnectBeforeActive = false;
+							provider.connections.get(binding.botId)?.at(-1)?.terminate();
+							await expect
+								.poll(async () => (await claims())[0]?.status)
+								.toBe("disconnected");
+						}
+					}
+					return identity.resolveSender(scope);
+				},
+			},
 			userDirectory,
 			observe: () => {},
 			media: { storage },
@@ -1131,12 +1496,14 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 	);
 	await original.dispatch();
 	const [blocked] =
-		await sql`select delivery_status, final_route, lease_until=expires_at as waits_for_expiry
+		await sql`select delivery_status, final_route, lease_until=least(expires_at, stream_started_at+interval '330 seconds') as waits_for_expiry,
+		stream_started_at is not null as stream_started
 		from platform.wecom_receipts where id=${receipt.id}`;
 	expect(blocked).toEqual({
 		delivery_status: "claimed",
 		final_route: null,
 		waits_for_expiry: true,
+		stream_started: true,
 	});
 	expect(await receiptMedia(receipt.id)).toEqual([]);
 	const [waiting] = provider.replies.filter(
@@ -1155,10 +1522,33 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 		provider.replies.filter((frame) => frame.requestId === "request-handoff"),
 	).toHaveLength(1);
 
+	await original.close();
+	current = worker();
+	await current.reconcile();
+	await expect.poll(async () => (await claims())[0]?.status).toBe("connected");
+	await current.dispatch();
+	expect(active).toEqual([]);
 	await sql`update platform.wecom_receipts set
-		expires_at=now()-interval '1 second', lease_until=now()-interval '1 second'
+		stream_started_at=now()-interval '331 seconds', lease_until=now()-interval '1 second'
 		where id=${receipt.id}`;
-	const dispatch = original.dispatch();
+	disconnectBeforeActive = true;
+	await current.dispatch();
+	expect(disconnectBeforeActive).toBe(false);
+	expect(active).toEqual([]);
+	expect(await receipts()).toMatchObject([
+		{
+			id: receipt.id,
+			execution_id: receipt.execution_id,
+			delivery_status: "claimed",
+			final_route: null,
+		},
+	]);
+	expect(await receiptMedia(receipt.id)).toEqual([]);
+	await expect
+		.poll(async () => (await claims())[0]?.status, { timeout: 8_000 })
+		.toBe("connected");
+	await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${receipt.id}`;
+	const dispatch = current.dispatch();
 	await expect
 		.poll(() => active.map((frame) => frame.type))
 		.toEqual(["markdown", "image", "file"]);
@@ -1187,7 +1577,7 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 			final_route: "active",
 		},
 	]);
-	await original.close();
+	await current.close();
 	current = worker();
 	await current.reconcile();
 	await expect.poll(async () => (await claims())[0]?.status).toBe("connected");
@@ -1218,3 +1608,701 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 		0,
 	);
 }, 60_000);
+
+it.each([
+	["window", "recover"],
+	["fallback", "recover"],
+	["fallback-processing", "recover"],
+	["window", "late-result"],
+	["window", "prepare-race"],
+	["window", "first-prepare-race"],
+	["window", "first-prepare-query"],
+	["window", "first-prepare-terminal"],
+	["window", "denied"],
+	["fallback", "denied"],
+	["window", "ack-unknown"],
+	["fallback", "ack-unknown"],
+	["fallback", "ack-crash"],
+	["window", "revoked"],
+	["fallback", "handoff"],
+	["window", "handoff"],
+	["window", "deadline"],
+] as const)(
+	"settles a %s notice after %s",
+	async (kind, fault) => {
+		const senderId = `notice-${kind}-${fault}`;
+		await seedSender(senderId);
+		const binding = {
+			agentId: base.agentId,
+			bindingReference: base.bindingReference,
+			credentialVersion: "v1",
+			botId: senderId,
+			secret: "fixture",
+		};
+		const droppingAck = fault === "ack-unknown" || fault === "ack-crash";
+		const provider = await startWecomLoopback((frame) => {
+			if (
+				droppingAck &&
+				frame.cmd === "aibot_respond_msg" &&
+				(frame.body.stream as { finish?: boolean }).finish
+			) {
+				if (fault === "ack-unknown")
+					queueMicrotask(() =>
+						provider.connections.get(binding.botId)?.at(-1)?.terminate(),
+					);
+				return null;
+			}
+			return {};
+		});
+		onTestFinished(() => provider.close());
+		const keys = generateKeyPairSync("rsa", {
+			modulusLength: 3072,
+			publicKeyEncoding: { format: "pem", type: "spki" },
+			privateKeyEncoding: { format: "pem", type: "pkcs8" },
+		});
+		const worker = (authority: WecomIdentityPortV1 = identity) =>
+			createPlatformWecomWorkerV1({
+				...db,
+				confirmSavedPersonalRelayKey: async () => true,
+				identity: authority,
+				userDirectory,
+				observe: () => {},
+				sender: {
+					send: async () => {
+						throw new Error("Unexpected callback fallback");
+					},
+				},
+				connections: {
+					bindings: async () => [binding],
+					endpoint: provider.endpoint,
+					protectReply: createWecomReplyEncryptorV1(keys.publicKey),
+					revealReply: createWecomReplyDecryptorV1(keys.privateKey),
+				},
+			});
+		let failIdentityBeforeClaim = false;
+		const original = worker({
+			...identity,
+			async resolveSender(scope) {
+				if (failIdentityBeforeClaim && scope.senderId === senderId) {
+					failIdentityBeforeClaim = false;
+					throw new Error("Fixture sender lookup unavailable");
+				}
+				return identity.resolveSender(scope);
+			},
+		});
+		const successor = worker();
+		onTestFinished(async () => {
+			await Promise.all([original.close(), successor.close()]);
+		});
+		const readLease = async () =>
+			(
+				await sql`
+				select fence::int, status from platform.wecom_connections where bot_id=${binding.botId}
+			`
+			)[0];
+		const transfer = async () => {
+			const before = (await readLease())?.fence;
+			await sql`update platform.wecom_connections set lease_until=now()-interval '1 second' where bot_id=${binding.botId}`;
+			await successor.reconcile();
+			await expect.poll(readLease).toMatchObject({
+				fence: Number(before) + 1,
+				status: "connected",
+			});
+		};
+		await original.reconcile();
+		await expect.poll(readLease).toMatchObject({ status: "connected" });
+		provider.push(
+			binding.botId,
+			senderId,
+			"original-notice",
+			"original-notice",
+			{ chattype: "single" },
+		);
+		const readReceipt = async () =>
+			(
+				await sql<
+					{
+						id: string;
+						execution_id: string;
+						conversation_id: string;
+						fence: number;
+						stream_status: string;
+						stream_revalidation_notice: boolean | null;
+						final_route: string | null;
+						delivery_status: string;
+						deadline: string;
+						bounded: boolean | null;
+					}[]
+				>`
+				select id, execution_id, conversation_id, fence::int, stream_status, stream_revalidation_notice, final_route, delivery_status,
+					least(expires_at,stream_started_at+interval '330 seconds')::text as deadline,
+					lease_until>updated_at and lease_until<=updated_at+interval '15 seconds' and lease_until<=least(expires_at,stream_started_at+interval '330 seconds') as bounded
+				from platform.wecom_receipts where connection_bot_id=${binding.botId}
+			`
+			)[0];
+		await expect
+			.poll(readReceipt)
+			.toMatchObject({ delivery_status: "pending" });
+		const receipt = await readReceipt();
+		if (!receipt) throw new Error("Expected original receipt");
+		const displayedText = "已展示的部分回复";
+		const initialPrepareRace =
+			fault === "first-prepare-race" ||
+			fault === "first-prepare-query" ||
+			fault === "first-prepare-terminal";
+		const recoverWindow =
+			kind === "window" &&
+			(fault === "recover" ||
+				fault === "late-result" ||
+				fault === "prepare-race" ||
+				initialPrepareRace);
+		const sentAfterRetry = fault === "recover" || recoverWindow;
+		if (kind === "fallback" || recoverWindow)
+			await persistResults(
+				senderId,
+				recoverWindow ? displayedText : "fixture business result",
+				[],
+				receipt.execution_id,
+				receipt.conversation_id,
+			);
+		if (recoverWindow || kind === "fallback-processing")
+			await sql`update platform.conversation_executions set status='processing'
+				where execution_id=${receipt.execution_id}`;
+		if (recoverWindow) {
+			await expect
+				.poll(
+					async () => {
+						await original.progress();
+						return provider.replies.map(({ stream }) => stream.content);
+					},
+					{ timeout: 10_000 },
+				)
+				.toEqual(["<think></think>", displayedText]);
+			expect(
+				await sql`select expires_at=least(${receipt.deadline}::timestamptz,
+					stream_started_at+interval '330 seconds') as compatible_cutoff,
+					provider_reply_expires_at=${receipt.deadline}::timestamptz as original_provider_cutoff
+				from platform.wecom_receipts where id=${receipt.id}`,
+			).toEqual([{ compatible_cutoff: true, original_provider_cutoff: true }]);
+		}
+		if (fault === "deadline")
+			await sql`update platform.wecom_receipts set stream_started_at=clock_timestamp()-interval '325 seconds' where id=${receipt.id}`;
+		else
+			await sql`update platform.wecom_receipts
+				set expires_at=statement_timestamp()+(${initialPrepareRace ? 6 : 20}::int*interval '1 second'),
+					provider_reply_expires_at=statement_timestamp()+(${initialPrepareRace ? 6 : 20}::int*interval '1 second')
+				where id=${receipt.id}`;
+		const deadline = (await readReceipt())?.deadline;
+		const finalFrames = () =>
+			provider.replies.filter((frame) => frame.stream.finish);
+		const raceWindowPrepare = async (noticeType: false | null) => {
+			const queryFailure = fault === "first-prepare-query";
+			let prepareInterrupted = false;
+			const prepare = PostgresWecomChannelV1.prototype.prepare;
+			const race = vi
+				.spyOn(PostgresWecomChannelV1.prototype, "prepare")
+				.mockImplementationOnce(async function (
+					this: PostgresWecomChannelV1,
+					claim,
+					authority,
+					media,
+					intent,
+				) {
+					expect(claim.receiptId).toBe(receipt.id);
+					expect(intent).toBe("window_notice");
+					if (queryFailure) {
+						prepareInterrupted = true;
+						throw new Error("Fixture prepare query unavailable");
+					}
+					await sql`update platform.agent_applications set service_availability='updating',
+					management_revision=management_revision+1 where agent_id=${base.agentId}`;
+					prepareInterrupted = !(await prepare.call(
+						this,
+						claim,
+						authority,
+						media,
+						intent,
+					));
+					return !prepareInterrupted;
+				});
+			try {
+				await original.dispatch();
+				expect(prepareInterrupted).toBe(true);
+				expect(finalFrames()).toHaveLength(0);
+				expect(await readReceipt()).toMatchObject({
+					id: receipt.id,
+					execution_id: receipt.execution_id,
+					delivery_status: "claimed",
+					stream_status: "open",
+					stream_revalidation_notice: noticeType,
+					final_route: null,
+					bounded: true,
+					deadline,
+				});
+			} finally {
+				race.mockRestore();
+				if (!queryFailure)
+					await sql`update platform.agent_applications set service_availability='ready',
+						management_revision=management_revision+1 where agent_id=${base.agentId}`;
+			}
+		};
+
+		if (initialPrepareRace) {
+			await raceWindowPrepare(null);
+			const terminal = fault === "first-prepare-terminal";
+			if (terminal)
+				await sql`update platform.conversation_executions set status='completed'
+					where execution_id=${receipt.execution_id}`;
+			await expect
+				.poll(
+					async () => {
+						await original.dispatch();
+						return finalFrames().map(({ stream }) => stream.content);
+					},
+					{ timeout: 4_000 },
+				)
+				.toEqual([
+					terminal
+						? `${displayedText}\u200b`
+						: `${displayedText}\n\n当前回复窗口已结束，请到平台查看后续结果`,
+				]);
+			expect(
+				await sql`select clock_timestamp()<expires_at as before_deadline
+				from platform.wecom_receipts where id=${receipt.id}`,
+			).toEqual([{ before_deadline: true }]);
+			await original.dispatch();
+			expect(finalFrames()).toHaveLength(1);
+			expect(await readReceipt()).toMatchObject({
+				id: receipt.id,
+				execution_id: receipt.execution_id,
+				deadline,
+				stream_status: terminal ? "open" : "notice_sent",
+				final_route: terminal ? "passive" : null,
+				stream_revalidation_notice: null,
+				...(terminal ? { delivery_status: "sent" } : {}),
+			});
+			return;
+		}
+		let businessCheck = kind !== "fallback";
+		let noticeLookups = 0;
+		const check = PostgresWecomChannelV1.prototype.maySendContent;
+		const query = vi
+			.spyOn(PostgresWecomChannelV1.prototype, "maySendContent")
+			.mockImplementation(async function (
+				this: PostgresWecomChannelV1,
+				claim,
+				purpose,
+			) {
+				if (claim.receiptId === receipt.id) {
+					if (!businessCheck) {
+						businessCheck = true;
+						throw new Error("Fixture business lookup unavailable");
+					}
+					noticeLookups++;
+					if (fault === "denied" || (fault === "revoked" && noticeLookups > 1))
+						return false;
+					if (noticeLookups === 1 && !droppingAck) {
+						if (fault === "handoff") await transfer();
+						throw new Error("Fixture notice lookup unavailable");
+					}
+				}
+				return check.call(this, claim, purpose);
+			});
+		onTestFinished(() => query.mockRestore());
+		if (fault === "ack-crash") {
+			const dispatch = original.dispatch();
+			try {
+				await expect.poll(() => finalFrames().length).toBe(1);
+				expect(await readReceipt()).toMatchObject({
+					delivery_status: "sending",
+					stream_status: "notice_sending",
+				});
+				await transfer();
+				await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${receipt.id}`;
+				await successor.dispatch();
+				expect(await readReceipt()).toMatchObject({
+					id: receipt.id,
+					execution_id: receipt.execution_id,
+					stream_status: "notice_unknown",
+					deadline,
+				});
+			} finally {
+				provider.replies[0]?.socket.terminate();
+				await dispatch;
+			}
+			await successor.dispatch();
+			expect((await readReceipt())?.stream_status).toBe("notice_unknown");
+			expect(finalFrames()).toHaveLength(1);
+			return;
+		}
+		failIdentityBeforeClaim = kind === "fallback-processing";
+		await original.dispatch();
+		expect(noticeLookups).toBe(1);
+		if (fault === "denied" || fault === "ack-unknown") {
+			const noticeStatus =
+				fault === "denied" ? "notice_failed" : "notice_unknown";
+			expect(await readReceipt()).toMatchObject({
+				stream_status: noticeStatus,
+			});
+			if (fault === "ack-unknown") await transfer();
+			await (fault === "ack-unknown" ? successor : original).dispatch();
+			expect(await readReceipt()).toMatchObject({
+				stream_status: noticeStatus,
+				deadline,
+			});
+			expect(finalFrames()).toHaveLength(fault === "denied" ? 0 : 1);
+			return;
+		}
+		expect(finalFrames()).toHaveLength(0);
+		const deferred = await readReceipt();
+		expect(deferred).toMatchObject({
+			id: receipt.id,
+			execution_id: receipt.execution_id,
+			deadline,
+			delivery_status: "claimed",
+			stream_status: "open",
+			stream_revalidation_notice: kind !== "window",
+			final_route: null,
+			bounded: true,
+		});
+		if (fault === "recover") {
+			await original.dispatch();
+			expect(await readReceipt()).toEqual(deferred);
+		}
+		if (fault === "deadline")
+			await expect
+				.poll(
+					async () => {
+						const [window] =
+							await sql`select expires_at<=clock_timestamp() as closed
+					from platform.wecom_receipts where id=${receipt.id}`;
+						return window?.closed;
+					},
+					{ timeout: 7_000 },
+				)
+				.toBe(true);
+		if (fault === "late-result")
+			await sql`update platform.conversation_executions set status='completed'
+				where execution_id=${receipt.execution_id}`;
+		await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${receipt.id}`;
+		const recipient = fault === "handoff" ? successor : original;
+		if (fault === "prepare-race") {
+			await raceWindowPrepare(false);
+			await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${receipt.id}`;
+		}
+		await recipient.dispatch();
+		await recipient.dispatch();
+		expect(await readReceipt()).toMatchObject({
+			id: receipt.id,
+			execution_id: receipt.execution_id,
+			stream_status: sentAfterRetry ? "notice_sent" : "notice_failed",
+			stream_revalidation_notice: null,
+			deadline,
+		});
+		const contents = finalFrames().map((frame) => frame.stream.content);
+		if (recoverWindow) {
+			expect(contents).toEqual([
+				`${displayedText}\n\n当前回复窗口已结束，请到平台查看后续结果`,
+			]);
+			expect(
+				await sql`select status from platform.conversation_executions
+				where execution_id=${receipt.execution_id}`,
+			).toEqual([
+				{ status: fault === "late-result" ? "completed" : "processing" },
+			]);
+		} else if (fault === "recover") {
+			expect(contents).toEqual([
+				expect.stringMatching(
+					/^本次任务执行失败，平台内部错误，反馈时请提供追踪编号 .+$/u,
+				),
+			]);
+		} else {
+			expect(contents).toEqual([]);
+		}
+	},
+	60_000,
+);
+
+it.each([
+	["passive", "handoff"],
+	["active", "handoff"],
+	["active", "identity-unavailable"],
+	["active", "receipt-error"],
+	["active", "receipt-error-and-handoff"],
+	["passive", "identity-unavailable"],
+	["passive", "receipt-error"],
+	["passive", "receipt-denied"],
+	["active", "receipt-denied"],
+	["passive", "final-ack-unknown"],
+	["active", "final-ack-unknown"],
+] as const)(
+	"settles the original %s result after %s",
+	async (route, fault) => {
+		const senderId = `lease-handoff-${route}-${fault}`;
+		await seedSender(senderId);
+		const binding = {
+			agentId: base.agentId,
+			bindingReference: base.bindingReference,
+			credentialVersion: "v1",
+			botId: `lease-handoff-bot-${route}-${fault}`,
+			secret: "fixture",
+		};
+		const dir = await mkdtemp(join(tmpdir(), "wecom-lease-handoff-"));
+		onTestFinished(() => rm(dir, { recursive: true, force: true }));
+		const evidenceFile = join(dir, "evidence.json");
+		await writeFile(
+			evidenceFile,
+			JSON.stringify([
+				{
+					scope: {
+						agentId: base.agentId,
+						bindingReference: base.bindingReference,
+						kind: base.kind,
+						senderId,
+						peerId: senderId,
+						conversationType: "single",
+						threadId: null,
+					},
+					kind: "text",
+					channelRevision: configuration.channelRevision,
+					credentialVersion: binding.credentialVersion,
+					protocol: "@wecom/aibot-node-sdk@1.0.7",
+					status: "available",
+					verifiedAt: "2020-01-01",
+					validUntil: "2099-01-01",
+					evidenceReference: "loopback-lease-handoff",
+					maxBytes: 1024,
+					perMinute: 30,
+					perHour: 1000,
+				},
+			]),
+		);
+		let injected = false;
+		const activeTexts: unknown[] = [];
+		const provider = await startWecomLoopback((frame) => {
+			const activeText = frame.cmd === "aibot_send_msg";
+			if (activeText) activeTexts.push(frame.body.markdown);
+			const passiveFinal =
+				frame.cmd === "aibot_respond_msg" &&
+				(frame.body.stream as { finish?: boolean } | undefined)?.finish ===
+					true;
+			if (fault === "final-ack-unknown" && (activeText || passiveFinal)) {
+				injected = true;
+				queueMicrotask(() =>
+					provider.connections.get(binding.botId)?.at(-1)?.terminate(),
+				);
+				return null;
+			}
+			return {};
+		});
+		onTestFinished(() => provider.close());
+		const keys = generateKeyPairSync("rsa", {
+			modulusLength: 3072,
+			publicKeyEncoding: { format: "pem", type: "spki" },
+			privateKeyEncoding: { format: "pem", type: "pkcs8" },
+		});
+		const worker = (authority: WecomIdentityPortV1) =>
+			createPlatformWecomWorkerV1({
+				...db,
+				confirmSavedPersonalRelayKey: async () => true,
+				identity: authority,
+				userDirectory,
+				observe: () => {},
+				sender: {
+					send: async () => {
+						throw new Error("Unexpected callback fallback");
+					},
+				},
+				connections: {
+					bindings: async () => [binding],
+					endpoint: provider.endpoint,
+					protectReply: createWecomReplyEncryptorV1(keys.publicKey),
+					revealReply: createWecomReplyDecryptorV1(keys.privateKey),
+					activeResultEvidenceFile: evidenceFile,
+				},
+			});
+		const successor = worker(identity);
+		const readLease = async () =>
+			(
+				await sql`
+			select holder_id, fence::int, status from platform.wecom_connections where bot_id=${binding.botId}
+		`
+			)[0];
+		const readReceipts = () => sql`
+			select id,execution_id,conversation_id,delivery_status,final_route from platform.wecom_receipts
+			where connection_bot_id=${binding.botId}
+		`;
+		const handoff =
+			fault === "handoff" || fault === "receipt-error-and-handoff";
+		const transfer = async () => {
+			await sql`update platform.wecom_connections set lease_until=now()-interval '1 second' where bot_id=${binding.botId}`;
+			await successor.reconcile();
+			await expect
+				.poll(async () => (await readLease())?.status)
+				.toBe("connected");
+		};
+		const original = worker({
+			...identity,
+			async resolveSender(scope) {
+				if (
+					!injected &&
+					(fault === "handoff" || fault === "identity-unavailable") &&
+					scope.senderId === senderId &&
+					(await readReceipts()).some(
+						(row) =>
+							row.delivery_status === "sending" && row.final_route === route,
+					)
+				) {
+					injected = true;
+					if (fault === "identity-unavailable")
+						throw new Error("Fixture identity unavailable");
+					await transfer();
+				}
+				return identity.resolveSender(scope);
+			},
+		});
+		onTestFinished(async () => {
+			await Promise.all([original.close(), successor.close()]);
+		});
+		await original.reconcile();
+		await expect
+			.poll(async () => (await readLease())?.status)
+			.toBe("connected");
+		const old = await readLease();
+		if (!old) throw new Error("Expected original holder");
+		provider.push(
+			binding.botId,
+			senderId,
+			"original-request",
+			"original-message",
+			{ chattype: "single" },
+		);
+		await expect.poll(async () => (await readReceipts()).length).toBe(1);
+		const [originalReceipt] = await readReceipts();
+		if (!originalReceipt?.execution_id)
+			throw new Error("Expected original execution");
+		await persistResults(
+			senderId,
+			"Original result",
+			[],
+			originalReceipt.execution_id,
+			originalReceipt.conversation_id,
+		);
+		if (route === "active")
+			await sql`update platform.wecom_receipts set expires_at=now()-interval '1 second' where id=${originalReceipt.id}`;
+		if (
+			fault === "receipt-error" ||
+			fault === "receipt-error-and-handoff" ||
+			fault === "receipt-denied"
+		) {
+			const maySend = PostgresWecomChannelV1.prototype.maySendContent;
+			const query = vi
+				.spyOn(PostgresWecomChannelV1.prototype, "maySendContent")
+				.mockImplementation(async function (
+					this: PostgresWecomChannelV1,
+					claim,
+					purpose,
+				) {
+					if (!injected && claim.receiptId === originalReceipt.id) {
+						injected = true;
+						if (fault === "receipt-denied") return false;
+						if (handoff) await transfer();
+						throw new Error("Fixture receipt lookup unavailable");
+					}
+					return maySend.call(this, claim, purpose);
+				});
+			onTestFinished(() => {
+				query.mockRestore();
+			});
+		}
+		await original.dispatch();
+		expect(injected).toBe(true);
+		if (fault === "receipt-denied" || fault === "final-ack-unknown") {
+			const submitted = fault === "final-ack-unknown";
+			const status = submitted
+				? "unknown"
+				: route === "active"
+					? "failed"
+					: "cancelled";
+			const passiveFinals = () =>
+				provider.replies
+					.filter((frame) => frame.stream.finish)
+					.map((frame) => frame.stream.content);
+			expect(passiveFinals()).toEqual(
+				submitted && route === "passive" ? ["Original result"] : [],
+			);
+			expect(activeTexts).toEqual(
+				submitted && route === "active" ? [{ content: "Original result" }] : [],
+			);
+			expect(await readReceipts()).toMatchObject([
+				{ delivery_status: status, final_route: route },
+			]);
+			if (submitted) {
+				await transfer();
+				expect((await readLease())?.fence).toBeGreaterThan(old.fence);
+				await successor.dispatch();
+			} else {
+				await original.dispatch();
+			}
+			expect(await readReceipts()).toMatchObject([
+				{
+					id: originalReceipt.id,
+					execution_id: originalReceipt.execution_id,
+					delivery_status: status,
+					final_route: route,
+				},
+			]);
+			expect(passiveFinals()).toHaveLength(
+				submitted && route === "passive" ? 1 : 0,
+			);
+			expect(activeTexts).toHaveLength(submitted && route === "active" ? 1 : 0);
+			return;
+		}
+		const next = await readLease();
+		if (handoff) {
+			expect(next?.holder_id).not.toBe(old.holder_id);
+			expect(next?.fence).toBeGreaterThan(old.fence);
+		} else {
+			expect(next?.holder_id).toBe(old.holder_id);
+			expect(next?.fence).toBe(old.fence);
+		}
+		expect(provider.replies).toHaveLength(0);
+		expect(activeTexts).toHaveLength(0);
+		expect(await readReceipts()).toMatchObject([
+			{
+				id: originalReceipt.id,
+				execution_id: originalReceipt.execution_id,
+				delivery_status: expect.stringMatching(/^(claimed|pending)$/u),
+				final_route: null,
+			},
+		]);
+		if (fault !== "handoff") {
+			expect(
+				await sql`select lease_until>updated_at and lease_until<=updated_at+interval '15 seconds' as bounded
+				from platform.wecom_receipts where id=${originalReceipt.id}`,
+			).toEqual([{ bounded: true }]);
+		}
+		await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${originalReceipt.id}`;
+		const recipient = handoff ? successor : original;
+		await recipient.dispatch();
+		await recipient.dispatch();
+		const activeFinal = route === "active" || handoff;
+		expect(
+			provider.replies
+				.filter((frame) => frame.stream.finish)
+				.map((frame) => frame.stream.content),
+		).toEqual(activeFinal ? [] : ["Original result"]);
+		expect(activeTexts).toEqual(
+			activeFinal ? [{ content: "Original result" }] : [],
+		);
+		expect(await readReceipts()).toMatchObject([
+			{
+				id: originalReceipt.id,
+				execution_id: originalReceipt.execution_id,
+				delivery_status: "sent",
+				final_route: activeFinal ? "active" : "passive",
+			},
+		]);
+	},
+	30_000,
+);

@@ -617,7 +617,6 @@ export class PostgresOperationsResourceStoreV2 {
 					state.fence === Number(row.fence) &&
 					state.sourceLifecycleRevision === Number(row.lifecycle_revision) &&
 					!deployment.multiService &&
-					deployment.persistentVolume.retention === "retain" &&
 					decoded.state.verified.persistentVolumeUid
 				) {
 					bindings.push({
@@ -634,7 +633,9 @@ export class PostgresOperationsResourceStoreV2 {
 						identities: [
 							{
 								kind: "PersistentVolumeClaim",
-								name: deployment.persistentVolume.name,
+								name:
+									deployment.persistentVolume?.name ??
+									`${deployment.service.name}-data`,
 								uid: decoded.state.verified.persistentVolumeUid,
 							},
 						],

@@ -38,7 +38,7 @@ import {
 import { acsPodMetadataV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 import {
 	networkPolicyDeploymentConfig,
-	platformSessionAdmission,
+	previewPlatformAdmission,
 	probeAgentKey,
 	probePolicyEvidence,
 	renderedEnforcementManifest,
@@ -1526,7 +1526,10 @@ process.exit(1);
 	const documents = parseAllDocuments(
 		f.renderedManifest.replaceAll("agent-infra-session-", p1 + "-session-"),
 	).map((doc) => doc.toJS());
-	const platformPair = platformSessionAdmission(p1);
+	const platformObjects = previewPlatformAdmission(p1);
+	const session = platformObjects.find(
+		(doc) => doc.kind === "MutatingAdmissionPolicy",
+	);
 	const p1Manifest = documents
 		.filter(
 			(doc) =>
@@ -1544,8 +1547,14 @@ process.exit(1);
 	);
 	const platformResources = {
 		["namespace/" + p1]: { metadata: { name: p1, uid: uid(2) } },
-		["mutatingadmissionpolicies/" + p1 + "-session-eci"]: platformPair[0],
-		["mutatingadmissionpolicybindings/" + p1 + "-session-eci"]: platformPair[1],
+		...Object.fromEntries(
+			platformObjects.map((doc) => [
+				doc.kind.toLowerCase().replace(/policy$/, "policie") +
+					"s/" +
+					doc.metadata.name,
+				doc,
+			]),
+		),
 	};
 	const p1Env = {
 		...env,
@@ -1553,10 +1562,12 @@ process.exit(1);
 		ACK_NETWORKPOLICY_EVIDENCE_FILE: p1EvidenceFile,
 		ACK_RENDERED_MANIFEST_FILE: p1ManifestFile,
 	};
-	const preview = spawnSync(process.execPath, [script], {
-		encoding: "utf8",
-		env: { ...p1Env, KUBECTL_BIN: await stub(false, platformResources) },
-	});
+	const previewGate = async (resources, args = []) =>
+		spawnSync(process.execPath, [script, ...args], {
+			encoding: "utf8",
+			env: { ...p1Env, KUBECTL_BIN: await stub(false, resources) },
+		});
+	const preview = await previewGate(platformResources);
 	assert.equal(preview.status, 0, preview.stderr);
 	assert.equal(
 		JSON.parse(preview.stdout).workerPlacementSource.renderedManifestSha256,
@@ -1577,9 +1588,9 @@ process.exit(1);
 			);
 		},
 	]) {
-		const drifted = structuredClone(platformPair[0]);
+		const drifted = structuredClone(session);
 		modify(drifted);
-		assert.notDeepEqual(drifted, platformPair[0]);
+		assert.notDeepEqual(drifted, session);
 		const drift = spawnSync(process.execPath, [script], {
 			encoding: "utf8",
 			env: {
@@ -1593,6 +1604,41 @@ process.exit(1);
 		assert.equal(drift.status, 2, drift.stderr);
 		assert.equal(JSON.parse(drift.stderr).code, "SESSION_PLACEMENT_UNPROVEN");
 	}
+
+	const agentName = `${p1}-agent-workload-eci`;
+	const agentPolicy = `validatingadmissionpolicies/${agentName}`;
+	const agentBinding = `validatingadmissionpolicybindings/${agentName}`;
+	for (const mutate of [
+		(live) => {
+			delete live[agentBinding];
+		},
+		(live) => {
+			live[agentBinding].spec.validationActions = ["Audit"];
+		},
+		(live) => {
+			live[agentPolicy].spec.validations.pop();
+		},
+		(live) => {
+			live[agentPolicy].spec.matchConstraints.namespaceSelector.matchLabels[
+				"kubernetes.io/metadata.name"
+			] = "elsewhere";
+		},
+		(live) => {
+			live[agentBinding].metadata.labels["app.kubernetes.io/managed-by"] =
+				"Helm";
+		},
+	]) {
+		const resources = structuredClone(platformResources);
+		mutate(resources);
+		const rejected = await previewGate(resources);
+		assert.equal(rejected.status, 2, rejected.stderr);
+		assert.equal(JSON.parse(rejected.stderr).code, "AGENT_ADMISSION_UNPROVEN");
+	}
+	const previewRollout = await previewGate(platformResources, [
+		"--acs-rollout",
+	]);
+	assert.equal(previewRollout.status, 0, previewRollout.stderr);
+	assert.equal(JSON.parse(previewRollout.stdout).reason, "NO_ACS_ROLLOUT");
 
 	const code = (result) => JSON.parse(result.stderr.trim()).code;
 	const failing = (override, expected) => {

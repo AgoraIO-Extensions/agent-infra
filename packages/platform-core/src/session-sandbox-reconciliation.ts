@@ -18,6 +18,16 @@ export interface SessionSandboxVerifiedPolicyV1 extends SessionSandboxPolicyV1 {
 	readonly workspaceCheckpointRestore?: import("@agent-infra/contracts/files").WorkspaceCheckpointRestoreAdmissionV1;
 	/** Persisted only for an allocation admitted to the isolated SIG Core pilot. */
 	readonly podController?: "sig-core-v1.0.12";
+	/** Skill source bound to this Session generation before an Agent lifecycle change. */
+	readonly frozenSkillSource?: {
+		readonly agentId: string;
+		readonly configRevision: number;
+		readonly persistentVolume: { readonly name: string } | null;
+		readonly skillGenerationId?: string;
+		readonly skills?: readonly unknown[];
+		readonly skillAppliedBindings?: string;
+		readonly skillDeliveryImage?: string;
+	};
 	/**
 	 * Runtime revision the Sandbox was prepared from (ADR-0028). The field keeps
 	 * its name; a configuration revision that only changes channels does not
