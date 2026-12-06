@@ -12,8 +12,9 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
-import { tmpdir } from "node:os";
+import { constants as osConstants, tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
@@ -23,6 +24,8 @@ import {
 } from "../deploy/ack/isolated-recovery-candidate.ts";
 import { readQualificationScope } from "../deploy/ack/isolated-recovery-qualification.ts";
 import {
+	fixtureAdmissionDenial,
+	fixtureAdmits,
 	modelToken,
 	relayKey,
 } from "./support/ack-recovery-qualification-api.mjs";
@@ -62,6 +65,30 @@ const source = "a".repeat(40);
 const { assertMaintenanceImages, assertTarget, runMaintenance } = await import(
 	"../deploy/ack/isolated-maintenance.ts"
 );
+
+const nativeFixtureErrors = new Set([
+	"ACK_TEMPLATE_PREFLIGHT_FAILED",
+	"FIXTURE_FROZEN_RUNTIME_SOURCE_UNAVAILABLE",
+	"FIXTURE_SYNTHETIC_API_START_FAILED",
+	"PORT_FORWARD_FAILED",
+	"PORT_FORWARD_TIMEOUT",
+	"PREFLIGHT_CLEANUP_FAILED",
+	"PREFLIGHT_PRIVATE_CLEANUP_FAILED",
+	"TEMPLATE_POD_READINESS_FAILED",
+	"TEMPLATE_PREFLIGHT_FAILED",
+]);
+
+function nativeExit(stage, { status, signal, code, stderr }) {
+	const fixedError = stderr
+		?.split(/\r?\n/u)
+		.find((line) => nativeFixtureErrors.has(line));
+	return [
+		`${stage}: status=${Number.isInteger(status) ? status : "none"}`,
+		`signal=${Object.hasOwn(osConstants.signals, signal) ? signal : "none"}`,
+		`code=${typeof code === "string" && /^E[A-Z_]+$/u.test(code) ? code : "none"}`,
+		`error=${fixedError ?? "none"}`,
+	].join(" ");
+}
 
 test("the isolated namespace UID and bootstrap installation are mandatory", () => {
 	const target = {
@@ -473,6 +500,7 @@ function maintenanceFixture(
 	}
 	const stdout = [];
 	const stderr = [];
+	const nativeDiagnostics = [];
 	const writes = [];
 	const patches = [];
 	const secretReads = [];
@@ -480,22 +508,61 @@ function maintenanceFixture(
 	let dryRunCompleted = false;
 	let childCompleted = false;
 	let candidateClaimWritten = false;
+	const admittedDryRuns = new Set();
+	const runNative = (stage, file, args, options, denialProbe = false) => {
+		try {
+			return execFileSync(file, args, {
+				...options,
+				encoding: "utf8",
+				stdio: ["pipe", "pipe", "pipe"],
+			});
+		} catch (error) {
+			// These deliberate dry-run denials prove the fixture's admission boundary.
+			if (
+				denialProbe &&
+				error.status === 1 &&
+				error.stderr?.trim() ===
+					`Error from server (Forbidden): ${fixtureAdmissionDenial}`
+			)
+				throw error;
+			nativeDiagnostics.push(nativeExit(stage, error));
+			if (options.detached && error.code === "ETIMEDOUT" && error.pid > 0) {
+				try {
+					process.kill(-error.pid, "SIGKILL");
+				} catch (cleanupError) {
+					if (cleanupError.code !== "ESRCH")
+						nativeDiagnostics.push(
+							nativeExit("native preflight teardown", cleanupError),
+						);
+				}
+			}
+			throw error;
+		}
+	};
 	const run = (file, args, options) => {
 		if (file === process.execPath && recoveryWindow) {
 			recoveryWindow.childStarted = true;
-			const result = execFileSync(file, args, {
-				...options,
-				env: {
-					...options.env,
-					KUBECACHEDIR: join(directory, "kube-cache"),
-					PATH: process.env.PATH,
-				},
-				encoding: "utf8",
-				stdio: ["pipe", "pipe", "pipe"],
-				timeout: 30_000,
-			});
-			childCompleted = true;
-			return result;
+			const nativeTemp = mkdtempSync(join(directory, "preflight-"));
+			try {
+				const result = runNative("native template preflight", file, args, {
+					...options,
+					env: {
+						...options.env,
+						KUBECACHEDIR: join(directory, "kube-cache"),
+						PATH: process.env.PATH,
+						TMPDIR: nativeTemp,
+					},
+					// Give the native 30s port-forward wait room for fixture setup and teardown.
+					// The 60s test deadline and qualification expiry are separate bounds.
+					timeout: 45_000,
+					detached: true,
+					killSignal: "SIGKILL",
+				});
+				childCompleted = true;
+				return result;
+			} finally {
+				rmSync(nativeTemp, { force: true, recursive: true });
+			}
 		}
 		if (file === process.execPath) {
 			assert.ok(args[0].endsWith("/template-model-preflight.mjs"));
@@ -588,13 +655,39 @@ function maintenanceFixture(
 							assert(!existsSync(join(args[1], "..", key)));
 					}
 				}
-				const result = execFileSync(file, args, {
+				const nativeOptions = {
 					...options,
 					env: { ...process.env, KUBECACHEDIR: join(directory, "kube-cache") },
-					encoding: "utf8",
-					stdio: ["pipe", "pipe", "pipe"],
 					timeout: 10_000,
-				});
+				};
+				const dryRun =
+					verb === "create" && kind === "--raw" && name.endsWith("?dryRun=All");
+				const positive = dryRun && !admittedDryRuns.has(name);
+				const probe = dryRun && JSON.parse(options.input);
+				if (
+					positive &&
+					recoveryWindow.mode === "dry-run-pod-denied" &&
+					probe.kind === "Pod"
+				) {
+					probe.spec.nodeSelector.type = "ordinary";
+					nativeOptions.input = JSON.stringify(probe);
+				}
+				const denialProbe =
+					dryRun &&
+					!positive &&
+					!fixtureAdmits(
+						readQualificationScope(recoveryWindow.scope),
+						probe,
+						true,
+					);
+				const result = runNative(
+					positive ? "native positive dry-run" : "native scoped kubectl",
+					file,
+					args,
+					nativeOptions,
+					denialProbe,
+				);
+				if (positive) admittedDryRuns.add(name);
 				if (
 					verb === "get" &&
 					name === candidateReceiptName &&
@@ -812,13 +905,15 @@ function maintenanceFixture(
 	return {
 		stdout,
 		stderr,
+		nativeDiagnostics,
 		writes,
 		patches,
 		secretReads,
 		qualificationRuns,
 		live,
-		start: (selected = action) =>
-			runMaintenance(
+		start: (selected = action) => {
+			admittedDryRuns.clear();
+			return runMaintenance(
 				{
 					GITHUB_REPOSITORY: repository,
 					GITHUB_EVENT_NAME: "workflow_dispatch",
@@ -841,7 +936,8 @@ function maintenanceFixture(
 					stderr: (value) => stderr.push(value),
 				},
 				{ run, caExists: () => true },
-			),
+			);
+		},
 	};
 }
 
@@ -1176,10 +1272,10 @@ test("the protected maintenance entry distinguishes a recovery candidate from th
 	assert.deepEqual(fixture.writes, []);
 });
 
-async function resetFixturePortForward(port, name) {
+async function resetFixturePortForward(port, name, signal) {
 	const socket = createConnection(port, "127.0.0.1");
 	try {
-		await once(socket, "connect");
+		await once(socket, "connect", { signal });
 		socket.write(
 			[
 				`POST /api/v1/namespaces/${namespace}/pods/${name}/portforward HTTP/1.1`,
@@ -1191,7 +1287,7 @@ async function resetFixturePortForward(port, name) {
 				"",
 			].join("\r\n"),
 		);
-		const [response] = await once(socket, "data");
+		const [response] = await once(socket, "data", { signal });
 		assert.match(response.toString(), /^HTTP\/1\.1 101 /u);
 		socket.resetAndDestroy();
 	} finally {
@@ -1223,6 +1319,8 @@ const intentFailures = {
 for (const mode of [
 	"named-success",
 	"foreign-resource",
+	"foreign-resource-forward-failed",
+	"forward-failed",
 	"claim-changed",
 	"occupied",
 	"name-collision",
@@ -1231,6 +1329,7 @@ for (const mode of [
 	"target-drift",
 	...extraQualificationPermissions,
 	"dry-run-pod-drift",
+	"dry-run-pod-denied",
 	"expired-claim",
 	"expired-publication",
 	"intent-success",
@@ -1300,8 +1399,17 @@ for (const mode of [
 				`
 			import { readQualificationScope } from "./deploy/ack/isolated-recovery-qualification.ts";
 			import { apiFixture } from "./tests/support/ack-recovery-qualification-api.mjs";
-			const port = await apiFixture({ after() {} }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4]);
-			console.log(port);
+			const cleanup = [];
+			try {
+				const port = await apiFixture({ after(close) { cleanup.unshift(close); } }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4]);
+				console.log(port);
+			} catch (error) {
+				const code = error?.message === "FIXTURE_FROZEN_RUNTIME_SOURCE_UNAVAILABLE"
+					? error.message : "FIXTURE_SYNTHETIC_API_START_FAILED";
+				process.stderr.write(code + "\\n");
+				process.exitCode = 1;
+				for (const close of cleanup) close();
+			}
 		`,
 				JSON.stringify(scope),
 				codex.get("agent-runtime-codex").source,
@@ -1310,14 +1418,39 @@ for (const mode of [
 			],
 			{ stdio: ["ignore", "pipe", "pipe"] },
 		);
-		t.after(() => child.kill("SIGTERM"));
+		const closed = new Promise((resolve) =>
+			child.once("close", (status, signal) => resolve({ status, signal })),
+		);
+		t.after(async () => {
+			child.kill("SIGKILL");
+			await closed;
+		});
+		let startupError;
+		createInterface({ input: child.stderr }).on("line", (value) => {
+			if (nativeFixtureErrors.has(value)) startupError = value;
+		});
+		const ready = createInterface({ input: child.stdout });
 		const port = await Promise.race([
-			once(child.stdout, "data").then(([bytes]) => Number(bytes.toString())),
-			once(child, "exit").then(([code]) =>
-				assert.fail(`Synthetic API exited before startup: ${code}`),
+			once(ready, "line", { signal: t.signal }).then(([line]) => Number(line)),
+			closed.then((exit) =>
+				assert.fail(
+					nativeExit("synthetic API startup", {
+						...exit,
+						stderr: startupError,
+					}),
+				),
 			),
-		]);
-		assert(Number.isSafeInteger(port) && port > 0);
+			once(child, "error").then(([error]) => {
+				throw error;
+			}),
+		]).catch((error) => {
+			if (error instanceof assert.AssertionError) throw error;
+			assert.fail(nativeExit("synthetic API startup", error));
+		});
+		assert(
+			Number.isSafeInteger(port) && port > 0,
+			"synthetic API startup: invalid port",
+		);
 		const actualNow = Date.now.bind(Date);
 		let clock;
 		if (
@@ -1366,15 +1499,53 @@ for (const mode of [
 			recoveryWindow,
 		});
 		if (mode === "named-success")
-			await resetFixturePortForward(port, recoveryWindow.name);
+			await resetFixturePortForward(port, recoveryWindow.name, t.signal);
 		const result = await fixture.start();
-		const snapshot = async () =>
-			await fetch(recoveryWindow.url + "/_fixture").then((value) =>
-				value.json(),
-			);
+		const snapshot = async () => {
+			try {
+				const response = await fetch(recoveryWindow.url + "/_fixture", {
+					signal: t.signal,
+				});
+				return await response.json();
+			} catch (error) {
+				assert.fail(
+					[
+						...fixture.nativeDiagnostics,
+						nativeExit("synthetic API snapshot", {
+							status: child.exitCode,
+							signal: child.signalCode,
+							code: error.cause?.code ?? error.code,
+						}),
+					].join("\n"),
+				);
+			}
+		};
 		const facts = await snapshot();
-		const logs = [...fixture.stdout, ...fixture.stderr].join("\n");
-		assert(!logs.includes(modelToken) && !logs.includes(relayKey));
+		const logs = [
+			...([403, 503].includes(facts.portForwardRejection)
+				? [
+						`synthetic port-forward upgrade: status=${facts.portForwardRejection}`,
+					]
+				: []),
+			...fixture.nativeDiagnostics,
+			...fixture.stderr,
+		].join("\n");
+		assert(
+			[...fixture.stdout, logs].every(
+				(value) => !value.includes(modelToken) && !value.includes(relayKey),
+			),
+			"maintenance output contains a fixture credential",
+		);
+		if (mode === "forward-failed")
+			assert.match(
+				logs,
+				/^synthetic port-forward upgrade: status=503\nnative template preflight: status=1 signal=none code=none error=PORT_FORWARD_FAILED/u,
+			);
+		if (mode === "foreign-resource-forward-failed")
+			assert.match(
+				logs,
+				/^synthetic port-forward upgrade: status=503\nnative template preflight: status=1 signal=none code=none error=PREFLIGHT_CLEANUP_FAILED/u,
+			);
 		if (originalReceipt) {
 			const success = mode === "intent-success";
 			const measured = success || mode === "intent-pass-lost-response";
@@ -1387,7 +1558,7 @@ for (const mode of [
 				facts.intentData["receipt.json"],
 				originalReceipt + (mode === "intent-original-drift" ? "=" : ""),
 			);
-			assert.equal(facts.submitCount, measured ? 1 : 0);
+			assert.equal(facts.submitCount, measured ? 1 : 0, logs);
 			const persisted = facts.intentData["recovery-intent.json"];
 			if (measured) {
 				assert.equal(
@@ -1465,6 +1636,7 @@ for (const mode of [
 			)
 				? 1
 				: 0,
+			logs,
 		);
 		const beforeClaim = [
 			"occupied",
@@ -1474,6 +1646,7 @@ for (const mode of [
 			"target-drift",
 			...extraQualificationPermissions,
 			"dry-run-pod-drift",
+			"dry-run-pod-denied",
 		];
 		const expectedStatus = beforeClaim.includes(mode)
 			? null
@@ -1491,6 +1664,7 @@ for (const mode of [
 				extraQualificationPermissions.map((mode) => [mode, []]),
 			),
 			"dry-run-pod-drift": [],
+			"dry-run-pod-denied": [],
 			"claim-changed": ["patch"],
 			"expired-claim": ["patch"],
 			"expired-publication": [
@@ -1499,6 +1673,12 @@ for (const mode of [
 				...Array(5).fill("delete"),
 			],
 			"foreign-resource": ["patch", ...Array(5).fill("create")],
+			"foreign-resource-forward-failed": ["patch", ...Array(5).fill("create")],
+			"forward-failed": [
+				"patch",
+				...Array(5).fill("create"),
+				...Array(5).fill("delete"),
+			],
 			"named-success": [
 				"patch",
 				...Array(5).fill("create"),
@@ -1539,6 +1719,13 @@ for (const mode of [
 		}
 		if (mode === "dry-run-pod-drift")
 			assert.match(logs, /ACK_4405_QUALIFICATION_GUARD_UNVERIFIED/u);
+		if (mode === "dry-run-pod-denied") {
+			assert.match(
+				logs,
+				/^native positive dry-run: status=1 signal=none code=none error=none\nACK_4405_QUALIFICATION_GUARD_UNVERIFIED$/u,
+			);
+			assert.equal(recoveryWindow.childStarted, undefined);
+		}
 		if (mode === "expired-claim" || mode === "expired-publication")
 			assert.match(logs, /ACK_4405_QUALIFICATION_WINDOW_EXPIRED/u);
 		if (mode === "expired-claim")
