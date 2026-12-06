@@ -1587,15 +1587,14 @@ function preparation(context: Context) {
 				capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
 					"--filter", "@agent-infra/platform-worker...", "--filter", "@agent-infra/model-catalog..."], { env, cwd });
 				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "--filter", "@agent-infra/model-catalog...", "run", "build"], { env, cwd });
-				if (!current) {
+				const measure = (name: string, command: string) => {
 					admitMeasurement();
-					required(context, "template preflight", ["preflight"]);
-				}
-				if (remeasureRetained || !status().retained) {
-					admitMeasurement();
-					const retainedEnv = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained ? "1" : "0" };
-					required({ ...context, env: retainedEnv }, "retained capacity preflight", ["preflight-retained"]);
-				}
+					// Current preflight also uses this flag when replacing same-key capacity evidence.
+					const env = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained ? "1" : "0" };
+					required({ ...context, env }, name, [command]);
+				};
+				if (!current) measure("template preflight", "preflight");
+				if (remeasureRetained || !status().retained) measure("retained capacity preflight", "preflight-retained");
 				checked = status();
 				if (!checked.sameInstallation || !checked.current || !checked.retained)
 					throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "template validation or capacity evidence is incomplete");

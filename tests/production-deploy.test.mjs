@@ -1238,6 +1238,7 @@ case "$*" in
   *"get serviceaccount fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-account.json ;;
   *"get networkpolicy fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-network.json ;;
   *"exec -i fixture-original-readable"*) cat >/dev/null
+    printf '%s\\n' "\${@: -1}" >> ${JSON.stringify(join(root, "original-queries"))}
     if [[ "\${ORIGINAL_READBACK_UNAVAILABLE:-}" == 1 ]]; then exit 1; fi
     cat ${JSON.stringify(root)}/original-readback.json ;;
   *"get secret production-preflight-results"*) node -e 'const fs=require("node:fs"),file=process.argv[1];
@@ -2741,6 +2742,7 @@ for (const scenario of [
 	"failed",
 	"cancelled",
 	"running",
+	"running-forced-retained",
 	"success-revoked",
 	"history-changed",
 	"history-valid",
@@ -2751,22 +2753,27 @@ for (const scenario of [
 			"unavailable-first",
 			"unavailable-last",
 		].includes(scenario);
+		const forcedRetained = scenario === "running-forced-retained";
 		const revokeAfterPlan = scenario === "success-revoked";
 		const withHistory = scenario.startsWith("history-");
 		const successful = withHistory || revokeAfterPlan;
 		const h = harness({
 			acceptance: true,
-			preflightReady: false,
+			preflightReady: forcedRetained,
+			...(forcedRetained && { capacity: "{ }", projectionRetainedMisses: 0 }),
 			...(withHistory && {
 				historyInput: historyEnvelope,
 				historyManifest: renderHistory(),
 			}),
 		});
 		t.after(h.cleanup);
-		const target = fixtureMeasurementTuple;
+		const target = forcedRetained
+			? projectionGroups.retained[1]
+			: fixtureMeasurementTuple;
 		const unavailable = { ...target, configurationHash: "f".repeat(64) };
-		const tuples =
-			scenario === "unavailable-first"
+		const tuples = forcedRetained
+			? [...projectionGroups.current, ...projectionGroups.retained]
+			: scenario === "unavailable-first"
 				? [unavailable, target]
 				: scenario === "unavailable-last"
 					? [target, unavailable]
@@ -2955,7 +2962,12 @@ for (const scenario of [
 			);
 		const observation = {
 			hostSessionRef: "original-host",
-			status: probeOnly || successful ? "completed" : scenario,
+			status:
+				probeOnly || successful
+					? "completed"
+					: forcedRetained
+						? "running"
+						: scenario,
 			...(successful && {
 				success: {
 					completedAt,
@@ -3039,6 +3051,8 @@ for (const scenario of [
 		const records = Object.fromEntries(
 			tuples.map((tuple) => {
 				const entry = record(tuple === target);
+				if (forcedRetained && tuple !== target)
+					return [measurementTupleKey(tuple), { legacy: entry.legacy }];
 				if (!probeOnly) {
 					const { actual } = entry.attempt.receiverProbe;
 					entry.attempt.receiverProbe = {
@@ -3050,12 +3064,14 @@ for (const scenario of [
 						ref: "original-submission",
 					};
 				}
-				if (withHistory) {
-					const { submission } = entry.attempt;
-					submission.accepted = {
+				if (withHistory || forcedRetained) {
+					entry.attempt.submission.accepted = {
 						hostSessionRef: observation.hostSessionRef,
 						evidenceSha256: "6".repeat(64),
 					};
+				}
+				if (withHistory) {
+					const { submission } = entry.attempt;
 					const candidate = encode({
 						sourceCommit: target.appSource,
 						imageDigest: target.imageDigest,
@@ -3176,6 +3192,63 @@ for (const scenario of [
 			return;
 		}
 		const artifact = h.uploadAdministratorPlan();
+		if (forcedRetained) {
+			const readQueries = () =>
+				readFileSync(join(h.root, "original-queries"), "utf8")
+					.trim()
+					.split("\n")
+					.map(JSON.parse);
+			const originalQuery = {
+				operationId: "original-measurement",
+				sessionId: "original-session",
+				hostSessionRef: "original-host",
+				operationDigest: "a".repeat(43),
+				authorizationRecordId: "original-authority",
+			};
+			const assertOriginalQueries = (count) => {
+				const queries = readQueries();
+				assert.equal(queries.length, count);
+				for (const query of queries)
+					assert.deepEqual(
+						Object.fromEntries(
+							Object.keys(originalQuery).map((key) => [key, query[key]]),
+						),
+						originalQuery,
+					);
+			};
+			const plannedKeys = tupleKeys(tuples);
+			assert.equal(
+				projectionEvents(h).find(({ command }) => command === "cache-status")
+					.status.measurementTuples.length,
+				0,
+			);
+			assert.deepEqual(h.receipt().preflightMeasurementKeys, plannedKeys);
+			assertOriginalQueries(1);
+			const before = h.resultSecret();
+			assert.equal(h.run("apply", { ...env, ...artifact }), 1);
+			assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED/u);
+			assert.deepEqual(h.receipt().preflightMeasurementKeys, plannedKeys);
+			assertOriginalQueries(2);
+			assert.deepEqual(h.resultSecret(), before);
+			assert.equal(readFileSync(h.clusterBaseline, "utf8"), baseline);
+			assert.doesNotMatch(
+				h.kubeCalls(),
+				/patch secret production-preflight-results|--field-manager=secret-baseline|create jobs?\b/u,
+			);
+			assert.ok(
+				!projectionEvents(h).some(
+					({ command }) => command === "synthetic-measurement",
+				),
+			);
+			assert.ok(
+				!h
+					.calls()
+					.some((call) =>
+						/ prod (?:deploy|preflight(?:-retained)?)$/u.test(call),
+					),
+			);
+			return;
+		}
 		assert.equal(
 			h.run("apply", {
 				...env,
@@ -3575,6 +3648,33 @@ for (const retainedMisses of [0, 1]) {
 			scheduled.map((event) => event.keys.length),
 			[4, 2],
 		);
+		const events = projectionEvents(h);
+		const reads = events.filter(({ command }) => command === "cache-status");
+		assert.deepEqual(reads.map(projectionFlags), [
+			["0", "0"],
+			["1", "1"],
+			["0", "0"],
+			["1", "1"],
+			["0", "0"],
+			["0", "0"],
+		]);
+		assert.deepEqual(
+			projectionFlags(events.find(({ command }) => command === "preflight")),
+			["", "1"],
+		);
+		assert.deepEqual(
+			projectionFlags(
+				events.find(({ command }) => command === "preflight-retained"),
+			),
+			["", "1"],
+		);
+		assert.ok(
+			events
+				.filter(({ command }) =>
+					["diff", "deploy", "verify", "gate"].includes(command),
+				)
+				.every((event) => projectionFlags(event).every((flag) => flag === "")),
+		);
 		assert.deepEqual(scheduled.flatMap((event) => event.keys).sort(), expected);
 		assert.deepEqual(planned.preflightMeasurementKeys, expected);
 		assert.deepEqual(h.receipt().preflightMeasurementKeys, expected);
@@ -3740,7 +3840,7 @@ for (const drift of ["capacity", "protocol", "source", "target"]) {
 	});
 }
 
-test("#5229 a forced retained target with an unknown original cannot start a measurement", (t) => {
+test("#5229 a forced retained target with legacy-only unknown fails the cutover gate", (t) => {
 	const h = harness({
 		acceptance: true,
 		capacity: "{ }",
@@ -3769,7 +3869,7 @@ test("#5229 a forced retained target with an unknown original cannot start a mea
 		}),
 	);
 	assert.equal(h.run("apply", { ...deployApply, ...artifact }), 1);
-	assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED/u);
+	assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED/u);
 	assert.ok(h.receipt().preflightMeasurementKeys.includes(key));
 	assert.ok(
 		!projectionEvents(h).some(
