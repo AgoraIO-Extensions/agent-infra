@@ -10,11 +10,13 @@ import {
 } from "../scripts/dev-agents/hook.mjs";
 import {
 	logIssue,
+	notifyOwner,
 	openBlocker,
 	own,
 	owner,
 	readIssue,
 	setIssue,
+	takeNotices,
 	taskCard,
 	updateBlocker,
 } from "../scripts/dev-agents/state.mjs";
@@ -302,3 +304,166 @@ test("fetching main is retried before the PR check gives up", async () => {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("a person blocker must say who does what and why no Agent can", () =>
+	withDir((dir) => {
+		const now = at("2026-12-06T05:00:00Z");
+		const open = (ask) =>
+			openBlocker("human-4455", { agent: "main", issue: 4455, ask, dir, now });
+		assert.throws(() => open(undefined), /STATE_ASK_INVALID/);
+		assert.throws(
+			() =>
+				open({ who: "user", action: "确认 c7 三步批次", reason: "external" }),
+			/STATE_ASK_INVALID/,
+		);
+		assert.throws(
+			() =>
+				open({ who: "Relay 网关", action: "查两段请求耗时", reason: "scope" }),
+			/STATE_ASK_INVALID/,
+		);
+		assert.throws(
+			() => open({ who: "user", action: "登录", reason: "identity" }),
+			/STATE_ASK_INVALID/,
+		);
+		const ask = {
+			who: "user",
+			action: "确认 c7 三步批次：提交申请、仅 luxuhui 批准、登记唯一 Consumer",
+			reason: "identity",
+		};
+		const first = open(ask);
+		assert.equal(first.investigate, false);
+		assert.equal(first.record.status, "waiting");
+		assert.deepEqual(first.record.ask, ask);
+		assert.equal(first.record.updatedAt, "2026-12-06T05:00:00Z");
+		// Another waiter joins without replacing the task.
+		const joined = openBlocker("human-4455", {
+			agent: "main",
+			issue: 4665,
+			ask,
+			dir,
+			now,
+		});
+		assert.deepEqual(joined.record.waiting, [4455, 4665]);
+		assert.equal(
+			openBlocker("human-x", {
+				agent: "main",
+				ask: {
+					who: "Relay 网关运行方",
+					action: "查 04:02Z 两段请求的上游耗时",
+					reason: "external",
+				},
+				dir,
+				now,
+			}).record.ask.who,
+			"Relay 网关运行方",
+		);
+		// Other blockers need no task.
+		assert.equal(
+			openBlocker("pr-1", { agent: "reviewer", dir, now }).investigate,
+			true,
+		);
+	}));
+
+test("notify hands a message to the owning session, or keeps it as a notice", () =>
+	withDir((dir) => {
+		// The test may itself run inside a Codex session; start without one.
+		const outer = process.env.CODEX_THREAD_ID;
+		delete process.env.CODEX_THREAD_ID;
+		try {
+			notifyCases(dir);
+		} finally {
+			if (outer !== undefined) process.env.CODEX_THREAD_ID = outer;
+		}
+	}));
+
+function notifyCases(dir) {
+	{
+		const target = "11111111-1111-4111-8111-111111111111";
+		const from = "22222222-2222-4222-8222-222222222222";
+		writeFileSync(
+			join(dir, "owners.json"),
+			JSON.stringify({
+				4666: { session: target },
+				5: { session: from },
+				6: { session: "sess_kiro" },
+			}),
+		);
+		const sent = [];
+		const queued = notifyOwner(4666, "交接清单见 #4981 评论", {
+			from,
+			dir,
+			send: (session, message) => {
+				sent.push([session, message]);
+				return true;
+			},
+		});
+		assert.deepEqual(queued, { delivered: "queue", session: target });
+		assert.equal(sent[0][0], target);
+		assert.match(
+			sent[0][1],
+			/^\[来自会话 2{8}-.*，关于 #4666\] 交接清单见 #4981 评论$/,
+		);
+		const kept = notifyOwner("#4666", "再看一下", {
+			from,
+			dir,
+			send: () => "codex queue 退出码 1",
+		});
+		assert.equal(kept.delivered, "notice");
+		assert.equal(kept.error, "codex queue 退出码 1");
+		assert.match(takeNotices(target, { dir })[0].text, /再看一下/);
+		assert.equal(
+			notifyOwner(6, "x y", { from, dir, send: () => assert.fail("not Codex") })
+				.delivered,
+			"notice",
+		);
+		assert.throws(
+			() => notifyOwner(5, "自己", { from, dir, send: () => true }),
+			/STATE_NOTIFY_SELF/,
+		);
+		assert.throws(
+			() => notifyOwner(7, "无人", { from, dir, send: () => true }),
+			/STATE_OWNER_MISSING/,
+		);
+		assert.throws(
+			() => notifyOwner(4666, " ", { from, dir, send: () => true }),
+			/STATE_NOTIFY_EMPTY/,
+		);
+		// Two fallbacks in the same second are both kept.
+		const fail = () => "codex queue 退出码 1";
+		const second = new Date("2026-12-06T05:00:00Z");
+		notifyOwner(4666, "第一条", { from, dir, now: second, send: fail });
+		notifyOwner(4666, "第二条", { from, dir, now: second, send: fail });
+		assert.deepEqual(
+			takeNotices(target, { dir }).map((item) => item.text.split("] ")[1]),
+			["第一条", "第二条"],
+		);
+		// The sender is the calling Codex session.
+		const previous = process.env.CODEX_THREAD_ID;
+		process.env.CODEX_THREAD_ID = from;
+		try {
+			assert.match(
+				notifyOwner(4666, "默认发送方", {
+					dir,
+					send: (s, m) => {
+						sent.push([s, m]);
+						return true;
+					},
+				}).session,
+				/^1{8}-/,
+			);
+			assert.match(sent.at(-1)[1], /^\[来自会话 2{8}-/);
+			assert.throws(
+				() =>
+					notifyOwner(4666, "冒充", { from: target, dir, send: () => true }),
+				/STATE_NOTIFY_FROM_MISMATCH/,
+			);
+		} finally {
+			if (previous === undefined) delete process.env.CODEX_THREAD_ID;
+			else process.env.CODEX_THREAD_ID = previous;
+		}
+		assert.throws(
+			() => notifyOwner(4666, "x", { from: "bad id!", dir, send: () => true }),
+			/STATE_NOTIFY_FROM_INVALID/,
+		);
+	}
+}

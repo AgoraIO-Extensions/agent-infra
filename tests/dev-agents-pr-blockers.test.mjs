@@ -318,3 +318,18 @@ test("reruns, grouped failures and missing required checks", () => {
 	);
 	assert.deepEqual(kinds(restarted), ["checks-running:github"]);
 });
+
+test("mergeability still being computed is not read as no blockers", () => {
+	const pending = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({
+				mergeable: "UNKNOWN",
+				mergeStateStatus: "UNKNOWN",
+			}),
+		},
+		now,
+	);
+	assert.deepEqual(kinds(pending), ["mergeability-unknown:github"]);
+	assert.match(pending.blockers[0].detail, /GitHub 仍在计算/);
+});
