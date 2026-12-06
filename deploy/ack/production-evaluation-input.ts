@@ -1,10 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, readSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const namespace = "agent-infra";
+const historyNamespace = "agent-infra-helm-history";
 const runtimeSecretName = "agent-infra-evaluation-storage";
 const field = "evaluation-storage-runtime-v1";
 const runtimeKey = "runtime.json";
@@ -91,10 +94,31 @@ function hasUnapprovedEvaluationValues(values: Record<string, unknown>) {
 		roles.some(role => object(role) && (Object.hasOwn(role, bindingFile) || Object.hasOwn(role, runtimeFile)));
 }
 
+const requireFromRenderer = createRequire(import.meta.url);
+const rendererDirectory = dirname(fileURLToPath(import.meta.url));
+
+function installerYamlEntry() {
+	try {
+		const entry = requireFromRenderer.resolve(realpathSync(join(rendererDirectory, "yaml")));
+		if (!statSync(entry).isFile()) throw new Error();
+		return entry;
+	} catch {
+		throw new Error("DEPLOY_EVALUATION_INSTALLER_YAML_UNAVAILABLE");
+	}
+}
+
+function evaluationYamlLocation() {
+	// Preserve the executor's existing resolution in its verified checkout. The
+	// installer copy must only load the package linked by the preparation step.
+	const inCheckout = rendererDirectory === resolve(rendererDirectory, "../../deploy/ack");
+	return inCheckout ? "yaml" : installerYamlEntry();
+}
+
 /** The generated values are the only Helm layer allowed to supply a production Eval binding. */
 export function requireProductionEvaluationEnvironmentValues(root: string) {
+	const yaml = evaluationYamlLocation();
 	try {
-		const { parseDocument }: typeof import("yaml") = createRequire(import.meta.url)("yaml");
+		const { parseDocument }: typeof import("yaml") = requireFromRenderer(yaml);
 		for (const file of ["values-prod.yaml", "values-generic-chart-prod.yaml"]) {
 			const doc = parseDocument(readFileSync(join(root, file), "utf8"), { version: "1.1", merge: true, logLevel: "silent" });
 			if (doc.errors.length) throw new Error();
@@ -141,6 +165,140 @@ export function readProductionEvaluationInput(reference: ProductionEvaluationRef
 	return { ...verifyInput(reference, encoded), receipt: { ...reference, sourceUid } };
 }
 
+const chartSource = "deploy/ack/chart";
+const rendererSource = "deploy/ack/production-evaluation-input.ts";
+
+function readProductionEvaluationInstallerSource(env: NodeJS.ProcessEnv) {
+	try {
+		const chartPath = env.AGENT_INFRA_CHART_DIR ?? "";
+		const sha = env.AGENT_INFRA_PRODUCTION_EXECUTOR_SHA ?? "";
+		if (!isAbsolute(chartPath) || !/^[a-f0-9]{40}$/u.test(sha)) throw new Error();
+		const chart = realpathSync(chartPath);
+		const root = resolve(chart, "../../..");
+		const renderer = join(root, rendererSource);
+		const git = (...args: string[]) => {
+			const result = spawnSync("git", ["--no-optional-locks", "--no-replace-objects", "-C", root, ...args], {
+				encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
+			});
+			if (result.status !== 0 || result.error) throw new Error();
+			return result.stdout.trim();
+		};
+		if (chart !== join(root, chartSource) || resolve(chartPath) !== chart ||
+			realpathSync(renderer) !== renderer ||
+			(env.AGENT_INFRA_EVALUATION_RENDERER_MODULE !== undefined &&
+				env.AGENT_INFRA_EVALUATION_RENDERER_MODULE !== renderer) ||
+			git("rev-parse", "--show-toplevel") !== root || git("rev-parse", "HEAD") !== sha ||
+			git("status", "--porcelain", "--untracked-files=all")) throw new Error();
+		git("merge-base", "--is-ancestor", sha, "refs/remotes/origin/main");
+		// Helm reads ignored files and follows symlinks. Bind its entire chart and the renderer to the approved tree.
+		if (git("ls-files", "--others", "--", chartSource)) throw new Error();
+		const files = git("ls-tree", "-rz", sha, "--", chartSource, rendererSource).split("\0").filter(Boolean);
+		const contents = new Map<string, Buffer>();
+		for (const entry of files) {
+			const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/su.exec(entry);
+			if (!match) throw new Error();
+			const [, expected, path] = match;
+			const file = join(root, path!);
+			if (realpathSync(file) !== file || !lstatSync(file).isFile()) throw new Error();
+			const bytes = readFileSync(file);
+			const actual = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+			if (actual !== expected) throw new Error();
+			contents.set(path!, bytes);
+		}
+		if (!contents.has(rendererSource) || !contents.has(join(chartSource, "Chart.yaml"))) throw new Error();
+		return { root, chart, renderer, sha, contents };
+	} catch {
+		throw new Error("DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID");
+	}
+}
+
+/** Check the manual tools' approved checkout independently of the frozen App. */
+export function requireProductionEvaluationInstallerSource(env: NodeJS.ProcessEnv = process.env) {
+	const { chart, renderer, sha } = readProductionEvaluationInstallerSource(env);
+	return { chart, renderer, sha };
+}
+
+/** The trusted installer must import this module from the private directory it prepared from Git. */
+export function prepareProductionEvaluationInstallation(directory: string, env: NodeJS.ProcessEnv = process.env) {
+	const sourceEnv = { ...env };
+	const source = readProductionEvaluationInstallerSource(sourceEnv);
+	const renderer = join(directory, "production-evaluation-input.ts");
+	const chart = join(directory, "chart");
+	try {
+		const location = lstatSync(directory);
+		const module = lstatSync(renderer);
+		if (!location.isDirectory() || (location.mode & 0o077) !== 0 || realpathSync(directory) !== directory ||
+			fileURLToPath(import.meta.url) !== renderer || !module.isFile() || (module.mode & 0o077) !== 0 ||
+			!readFileSync(renderer).equals(source.contents.get(rendererSource)!)) throw new Error();
+		mkdirSync(chart, { mode: 0o700 });
+		for (const [path, bytes] of source.contents) {
+			if (path === rendererSource) continue;
+			const file = join(chart, path.slice(chartSource.length + 1));
+			mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+			writeFileSync(file, bytes, { flag: "wx", mode: 0o400 });
+		}
+		symlinkSync(join(source.root, "node_modules/yaml"), join(directory, "yaml"), "dir");
+	} catch {
+		throw new Error("DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID");
+	}
+	const requireUnchanged = () => requireProductionEvaluationInstallerSource(sourceEnv);
+	return {
+		chart,
+		renderValues(appRoot: string, args: readonly string[]) {
+			requireUnchanged();
+			return renderProductionInstallationValues(appRoot, args, { chart, renderer }, sourceEnv, requireUnchanged);
+		},
+		requireUnchanged,
+	};
+}
+
+function readInstallerInput(reference: ProductionEvaluationReference, kubeconfig: string | undefined, env = process.env) {
+	if (!kubeconfig) throw new Error("DEPLOY_EVALUATION_INPUT_UNAVAILABLE");
+	return readProductionEvaluationInput(reference, (args, maxBuffer) => {
+		const result = spawnSync("kubectl", ["--kubeconfig", kubeconfig, ...args], {
+			env, encoding: "utf8", timeout: 35_000, maxBuffer, stdio: ["ignore", "pipe", "pipe"],
+		});
+		if (result.status !== 0 || result.error) throw new Error();
+		return result.stdout;
+	});
+}
+
+/** The existing installer and cache-plan renderers receive the same stdin protocol as Plan/Apply. */
+function renderProductionInstallationValues(root: string, args: readonly string[],
+	source: { chart: string; renderer: string }, env: NodeJS.ProcessEnv, requireUnchanged: () => void) {
+	requireProductionEvaluationEnvironmentValues(root);
+	let reference: ProductionEvaluationReference | undefined;
+	try {
+		const manifest = JSON.parse(readFileSync(join(root, ".secrets/prod/secrets.json"), "utf8"));
+		reference = productionEvaluationReference(manifest);
+	} catch {
+		throw new Error("DEPLOY_EVALUATION_REFERENCE_INVALID");
+	}
+	const input = reference && readInstallerInput(reference, env.AGENT_INFRA_KUBECONFIG, env);
+	installerYamlEntry();
+	const result = spawnSync(process.execPath, [join(root, "scripts/render-values.mjs"), ...args, "--env", "prod"], {
+		env: { ...env, AGENT_INFRA_CHART_DIR: source.chart, AGENT_INFRA_EVALUATION_RENDERER_MODULE: source.renderer },
+		input: input?.runtime, encoding: "utf8", timeout: 60_000, maxBuffer: 128 * 1024 * 1024,
+		stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
+	});
+	requireUnchanged();
+	try {
+		if (result.status !== 0 || result.error) throw new Error();
+		const values: unknown = JSON.parse(result.stdout);
+		if (!object(values) || !isDeepStrictEqual(retainedEvaluationReference(values), reference)) throw new Error();
+		const roles = object(values.configuration) ? [values.configuration.api, values.configuration.worker] : [];
+		if (reference?.enabled) {
+			const binding = Buffer.from(reference.bindingId).toString("base64");
+			if (roles.length !== 2 || !roles.every(role => object(role) &&
+				role[bindingFile] === binding && role[runtimeFile] === input?.runtime)) throw new Error();
+		} else if (roles.some(role => object(role) && (Object.hasOwn(role, bindingFile) || Object.hasOwn(role, runtimeFile)))) throw new Error();
+		if (!reference && hasUnapprovedEvaluationValues(values)) throw new Error();
+	} catch {
+		throw new Error("DEPLOY_EVALUATION_INSTALLER_RENDER_FAILED");
+	}
+	return result.stdout;
+}
+
 function readExecutorInput() {
 	try {
 		const buffer = Buffer.alloc(maxEncodedBytes + 1);
@@ -171,13 +329,7 @@ export function renderProductionEvaluationStorage(values: RenderValues, manifest
 	if (laneNamespace !== namespace) throw new Error("DEPLOY_EVALUATION_REFERENCE_INVALID");
 
 	const { runtime } = "executorStdin" in source ? verifyInput(reference, readExecutorInput()) :
-		readProductionEvaluationInput(reference, (args, maxBuffer) => {
-			const result = spawnSync("kubectl", ["--kubeconfig", source.kubeconfig, ...args], {
-				encoding: "utf8", timeout: 35_000, maxBuffer, stdio: ["ignore", "pipe", "pipe"],
-			});
-			if (result.status !== 0 || result.error) throw new Error();
-			return result.stdout;
-		});
+		readInstallerInput(reference, source.kubeconfig);
 	values.evaluationStorage = { enabled: reference.enabled, bindingId: reference.bindingId, runtimeSecretName };
 	values.chartSecrets.items[runtimeSecretName] = { type: "Opaque", keep: true, data: { [runtimeKey]: runtime } };
 	if (reference.enabled) {
@@ -198,7 +350,7 @@ export function requireStagedProductionEvaluation(input: ReturnType<typeof readP
 }
 
 function productionEvalRenderedSecrets(manifest: string, releaseNamespace: string) {
-	const { parseAllDocuments }: typeof import("yaml") = createRequire(import.meta.url)("yaml");
+	const { parseAllDocuments }: typeof import("yaml") = requireFromRenderer(evaluationYamlLocation());
 	return parseAllDocuments(manifest, { logLevel: "silent" }).flatMap(doc => {
 		if (doc.errors.length) throw new Error();
 		const resource = doc.toJS();
@@ -233,5 +385,85 @@ export function requireProductionEvaluationRender(input: ReturnType<typeof readP
 				secret.data[runtimeFile] === input.runtime)))) throw new Error();
 	} catch {
 		throw new Error("DEPLOY_EVALUATION_RENDER_INVALID");
+	}
+}
+
+function retainedEvaluationReference(values: unknown) {
+	if (values === null) return; // Helm can return null for an older revision without supplied values.
+	if (!object(values)) throw new Error();
+	const evaluation = values.evaluationStorage;
+	const items = object(values.chartSecrets) && values.chartSecrets.items;
+	const item = object(items) ? items[runtimeSecretName] : undefined;
+	if (item === undefined) {
+		if (evaluation === undefined ||
+			(object(evaluation) && Object.keys(evaluation).length === 1 && evaluation.enabled === false)) return;
+		throw new Error();
+	}
+	if (!object(evaluation) || Object.keys(evaluation).length !== 3 ||
+		!object(item) || Object.keys(item).length !== 3 || item.type !== "Opaque" || item.keep !== true ||
+		!object(item.data) || Object.keys(item.data).length !== 1 || typeof item.data[runtimeKey] !== "string" ||
+		item.data[runtimeKey].length > maxEncodedBytes) throw new Error();
+	const reference = productionEvaluationReference({
+		items: {},
+		evaluationStorageInput: { ...evaluation, namespace, sha256: digest(Buffer.from(item.data[runtimeKey], "base64")) },
+	})!;
+	verifyInput(reference, item.data[runtimeKey]);
+	return reference;
+}
+
+function retainedEvaluationSecret(secret: Record<string, unknown>) {
+	const { metadata, data } = secret;
+	if (secret.apiVersion !== "v1" || secret.kind !== "Secret" || secret.type !== "Opaque" ||
+		(secret.immutable !== undefined && secret.immutable !== false) || Object.hasOwn(secret, "stringData") ||
+		!object(metadata) || metadata.name !== runtimeSecretName || metadata.namespace !== namespace ||
+		metadata.ownerReferences !== undefined ||
+		!object(metadata.labels) || metadata.labels["app.kubernetes.io/name"] !== namespace ||
+		metadata.labels["app.kubernetes.io/managed-by"] !== "Helm" ||
+		!object(metadata.annotations) || metadata.annotations["helm.sh/resource-policy"] !== "keep" ||
+		!object(data) || Object.keys(data).length !== 1 || typeof data[runtimeKey] !== "string" ||
+		data[runtimeKey].length > maxEncodedBytes) throw new Error();
+	const releaseName = metadata.annotations["meta.helm.sh/release-name"];
+	const releaseNamespace = metadata.annotations["meta.helm.sh/release-namespace"];
+	if ((releaseName !== undefined && releaseName !== namespace) ||
+		(releaseNamespace !== undefined && releaseNamespace !== namespace && releaseNamespace !== historyNamespace)) throw new Error();
+	return { runtime: data[runtimeKey], releaseName, releaseNamespace };
+}
+
+/** Project only the exact Eval Secret from the target or from one revision's stored values and manifest. */
+export function requireProductionEvaluationSecret(documents: unknown[],
+	source: { approvedManifest: unknown } | { retainedValues: unknown }) {
+	try {
+		const reference = "approvedManifest" in source ? productionEvaluationReference(source.approvedManifest) :
+			retainedEvaluationReference(source.retainedValues);
+		const named: Record<string, unknown>[] = [];
+		for (const document of documents) {
+			if (!object(document) || document.kind !== "Secret" || !object(document.metadata)) continue;
+			const key = document.metadata.name;
+			if (key === runtimeSecretName) named.push(document);
+			else if (typeof key === "string" && object(document.data) && isLegacyProductionEvaluationRuntime(key, document.data[runtimeKey]))
+				throw new Error();
+		}
+		if (!reference && named.length === 0) return;
+		if (!reference || named.length !== 1) throw new Error();
+		const secret = retainedEvaluationSecret(named[0]!);
+		verifyInput(reference, secret.runtime);
+		return { key: runtimeSecretName, type: "Opaque", immutable: false, keep: true, sha256: reference.sha256 } as const;
+	} catch {
+		throw new Error("DEPLOY_EVALUATION_SECRET_CONTRACT_INVALID");
+	}
+}
+
+/** Check an existing named Secret against the target and retained contracts before installing the grant. */
+export function requireProductionEvaluationLiveSecret(document: unknown, contracts: ReadonlyArray<{ sha256: string }>) {
+	if (document === undefined) return;
+	try {
+		if (!object(document)) throw new Error();
+		const { runtime, releaseName, releaseNamespace } = retainedEvaluationSecret(document);
+		const bytes = Buffer.from(runtime, "base64");
+		const sha256 = digest(bytes);
+		if (runtime !== bytes.toString("base64") || !contracts.some(contract => contract.sha256 === sha256) ||
+			releaseName !== namespace || releaseNamespace === undefined) throw new Error();
+	} catch {
+		throw new Error("DEPLOY_EVALUATION_SECRET_MOVED");
 	}
 }
