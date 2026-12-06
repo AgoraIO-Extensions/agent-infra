@@ -28,6 +28,13 @@
 
 ## 执行与回读
 
+公共 GitHub HTTPS 来源校验支持调用环境中的 `https_proxy`、`HTTPS_PROXY`、`all_proxy`、
+`ALL_PROXY`、`no_proxy` 和 `NO_PROXY`。安装器保留变量的原名与原值，由 Git/libcurl
+按其规则选择代理和绕过范围。公共来源仍使用严格 TLS 校验，私有 helm 来源使用独立的 SSH 环境。
+远端 Git 校验在固定目录运行，禁用本地仓库发现和调用者的 Git 配置。
+从现有受保护运维环境提供代理设置。上述变量只加入公共远端 Git 校验的隔离环境。
+代理值和其中可能携带的认证信息不得写入描述文件、计划、回执、日志或仓库示例。
+
 在所选槽位的写队列空闲时执行。选择准确 public main SHA、私有 checkout、原 kubeconfig、描述文件
 和仓库外的运维回执路径。选一个 inbox 中尚不存在的 `$plan` 路径。以下变量使用已核值。
 
