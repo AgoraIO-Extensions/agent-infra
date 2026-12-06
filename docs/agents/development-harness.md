@@ -88,8 +88,10 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
 只写本地状态，`--wake` 时另给会话发唤醒消息；不派单、不触发部署：
 
-- 本仓库的 open PR：超过 12 小时没有动静的 Draft、与 main 冲突或落后超过 20 个提交、正文或评论写明已被替代却未关闭、
-  负责会话已归档或找不到。
+- 本仓库的 open Agent PR，每个 PR 一条发现 `pr-<n>`：超过 12 小时没有动静的 Draft、与 main 冲突或落后超过 20 个提交（规则与
+  `pr-blockers.mjs` 共用）、正文或评论写明已被替代却未关闭、负责会话已归档或找不到；有 `pr-<n>` 卡点在等它时并入诊断结果。
+  由 implementer、reviewer、releaser 或 user 处理的项发给 PR 主 Issue 的负责会话（user 项由它决定是否登记人工事项），由 GitHub
+  处理的项（检查仍在运行、仍在计算可合并状态）不发；PR 发现不推送给人。
 - 本地状态中未解决的卡点（见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
   - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 按 `queue-status.mjs --target` 重新读取，`disk`、`github`
     按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入成功且没有进行中的写入时标为 resolved；排查超时的提醒等待它的会话。
@@ -120,7 +122,6 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 只有以下几类合成一条消息，经 `--notify` 命令发给人，消息从 stdin 传入：
 
 - 人工事项、封禁提示和全局条件。
-- PR 的负责会话已归档或找不到且没有接替请求，或超过 24 小时没有活动。
 - 接替没有生效：请求或对话超时，或者同一 Issue 24 小时内第二次需要接替。会话按 rollout 文件名中的线程 ID 识别，续写分段
 （`<线程 ID>_<分段 ID>.jsonl`）和压缩的 `.jsonl.zst` 都算，活动时间取其中最近的修改时间。同一事项同一状态对每个会话、对人都只送达一次，状态变化或
 消失后再出现时重新送达；GitHub 仍在计算可合并状态（`UNKNOWN`）的 PR 本轮跳过，已送达记录保留；这期间 PR 卡点也不会被判为已解除。最近一次结果写在本地状态目录的 `patrol/last.json`。
