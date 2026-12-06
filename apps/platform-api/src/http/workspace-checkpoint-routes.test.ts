@@ -128,11 +128,12 @@ it("isolates a converter's upload credential from the Runtime and restore purpos
 	const sessionId = randomUUID();
 	const operationId = randomUUID();
 	const podUid = randomUUID();
+	let admittedPodUid = podUid;
 	const confirm = vi.fn<PostgresWorkspaceCheckpointStoreV1["confirm"]>(
 		async (request) =>
-			request.authorize(scope) &&
 			request.purpose === "archive" &&
-			request.archivePodUid === podUid
+			request.archivePodUid === admittedPodUid &&
+			request.authorize({ ...scope, archivePodUid: admittedPodUid })
 				? { outcome: "saved", sequence: 1 }
 				: undefined,
 	);
@@ -166,7 +167,12 @@ it("isolates a converter's upload credential from the Runtime and restore purpos
 			},
 		);
 	}
-	const token = sessionSandboxArchiveTokenV1(service, scope, operationId);
+	const token = sessionSandboxArchiveTokenV1(
+		service,
+		scope,
+		operationId,
+		podUid,
+	);
 	expect(
 		(await send(sessionSandboxFileExchangeTokenV1(service, scope), "archive"))
 			.status,
@@ -178,4 +184,17 @@ it("isolates a converter's upload credential from the Runtime and restore purpos
 	expect((await send(token, "lifecycle")).status).toBe(404);
 	expect((await send(token, "restore")).status).toBe(404);
 	expect((await send(token, "archive")).status).toBe(200);
+	admittedPodUid = randomUUID();
+	expect(
+		(await send(token, "archive", operationId, admittedPodUid)).status,
+	).toBe(404);
+	const successorToken = sessionSandboxArchiveTokenV1(
+		service,
+		scope,
+		operationId,
+		admittedPodUid,
+	);
+	expect(
+		(await send(successorToken, "archive", operationId, admittedPodUid)).status,
+	).toBe(200);
 });

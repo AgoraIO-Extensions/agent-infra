@@ -117,8 +117,15 @@ export function registerWorkspaceCheckpointRoutesV1(
 					if (!service.agentIds.includes(scope.agentId)) continue;
 					const expected =
 						purpose === "archive"
-							? sessionSandboxArchiveTokenV1(service.token, scope, operationId)
+							? scope.archivePodUid &&
+								sessionSandboxArchiveTokenV1(
+									service.token,
+									scope,
+									operationId,
+									scope.archivePodUid,
+								)
 							: sessionSandboxFileExchangeTokenV1(service.token, scope);
+					if (!expected) return false;
 					matched =
 						timingSafeEqual(
 							presented,

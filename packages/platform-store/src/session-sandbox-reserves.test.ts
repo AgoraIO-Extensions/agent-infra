@@ -724,7 +724,12 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 	});
 
 	async function verifyLegacyArchive(
-		scenario: "resume" | "expire" | "expire-after-resume-request",
+		scenario:
+			| "resume"
+			| "expire"
+			| "expire-after-resume-request"
+			| "expire-after-restart"
+			| "stop-after-prepare",
 	) {
 		const repository = "registry.example.test/runtime/pi";
 		await seedReserveAgent("pi", true, false, repository);
@@ -745,6 +750,37 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			uid: "original-pvc",
 			resourceVersion: "4",
 		};
+		async function executeManagement(
+			command: "stop_agent" | "restart_agent",
+			revision: number,
+		) {
+			const manager = new PostgresAgentManagementTransactionV1({
+				databaseUrl: database.databaseUrl,
+			});
+			try {
+				return await createAgentManagementV1(manager).executeManagementCommand(
+					{
+						schemaVersion: 1,
+						command,
+						agentId: t.agentId,
+						expectedRevision: revision,
+						idempotencyKey: `${command}-archived-agent-${revision}`,
+						requestId: `${command}-archived-agent-${revision}`,
+						traceId: "archive-stop",
+					},
+					{
+						schemaVersion: 1,
+						userId: "user-a",
+						accountStatus: "active",
+						organizationIds: [],
+						isAdministrator: false,
+					},
+				);
+			} finally {
+				await manager.close();
+			}
+		}
+
 		const pvc = {
 			kind: "PersistentVolumeClaim",
 			namespace: config.namespace,
@@ -872,6 +908,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				serviceToken,
 				sourceBinding,
 				intent.operationId,
+				podUid,
 			);
 			await sql`insert into platform.agents(id,current_configuration_revision,authorization_revision) values('second-agent',1,'user-1')`;
 			for (const [agentId, actorId] of [
@@ -920,10 +957,12 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 						token: string,
 					): Parameters<typeof checkpoints.isCurrent>[0]["authorize"] =>
 					(binding) =>
+						!!binding.archivePodUid &&
 						sessionSandboxArchiveTokenV1(
 							serviceToken,
 							binding,
 							intent.operationId,
+							binding.archivePodUid,
 						) === token;
 				const unauthenticated = {
 					...access,
@@ -934,6 +973,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					serviceToken,
 					{ ...sourceBinding, sandboxId: otherSandbox },
 					intent.operationId,
+					podUid,
 				);
 				expect(
 					await checkpoints.isCurrent({
@@ -1132,7 +1172,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				),
 			).toBe(false);
 			expect(await checkpoints.isCurrent(access)).toBe(false);
-			if (scenario !== "resume") {
+			if (scenario.startsWith("expire")) {
 				const executionId = "archive-history-execution";
 				await sql`insert into platform.conversation_executions (execution_id, conversation_id, agent_id, actor_id, channel_id, turn_id, status, session_generation, delivery_fence, authorization_revision, created_at, updated_at)
 				values (${executionId},${sessionId},'agent','user-a','web','archived-turn','completed',1,1,'agent-1',now(),now())`;
@@ -1144,33 +1184,31 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 							requestSessionSandboxResume(tx, sessionId, new Date()),
 						),
 					).toBe(true);
-				const manager = new PostgresAgentManagementTransactionV1({
-					databaseUrl: database.databaseUrl,
-				});
-				try {
-					expect(
-						await createAgentManagementV1(manager).executeManagementCommand(
-							{
-								schemaVersion: 1,
-								command: "stop_agent",
-								agentId: t.agentId,
-								expectedRevision: 1,
-								idempotencyKey: "stop-archived-agent",
-								requestId: "stop-archived-agent",
-								traceId: "archive-stop",
-							},
-							{
-								schemaVersion: 1,
-								userId: "user-a",
-								accountStatus: "active",
-								organizationIds: [],
-								isAdministrator: false,
-							},
-						),
-					).toMatchObject({ outcome: "accepted" });
-				} finally {
-					await manager.close();
+				let expiryFence = t.resourceFence;
+				if (scenario === "expire-after-restart") {
+					expect(await executeManagement("restart_agent", 1)).toMatchObject({
+						outcome: "accepted",
+					});
+					const [queued] =
+						await sql`select a.status, a.resource_fence::int as fence,
+							o.status as delivery, o.payload #> '{lifecycle,preparation}' as preparation
+							from platform.session_sandbox_allocations a
+							join platform.outbox_items o on o.scope_id = a.conversation_id
+							where a.sandbox_id=${t.sandboxId} and o.operation='conversation.sandbox.reconcile.v1'`;
+					expect(queued).toMatchObject({
+						status: "unavailable",
+						delivery: "pending",
+						preparation: null,
+					});
+					expiryFence = queued?.fence;
+					expect(expiryFence).toBeGreaterThan(t.resourceFence);
 				}
+				expect(
+					await executeManagement(
+						"stop_agent",
+						scenario === "expire-after-restart" ? 2 : 1,
+					),
+				).toMatchObject({ outcome: "accepted" });
 				await sql`update platform.conversation_audit_events set occurred_at=now()-interval '91 days'
 				where id='stopped-proof' and conversation_id=${sessionId}`;
 				await sql`update platform.session_sandbox_allocations
@@ -1185,8 +1223,11 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				where sandbox_id=${t.sandboxId}`;
 				const { candidates } = await retention.dueCheckpointCandidates("");
 				expect(candidates).toMatchObject([
-					{ sessionId, resourceFence: t.resourceFence },
+					{ sessionId, resourceFence: expiryFence },
 				]);
+				expect((await retention.previewRetention([t.name])).checkpoint).toEqual(
+					candidates,
+				);
 				const [candidate] = candidates;
 				if (!candidate) throw new Error("Expected converted Session to expire");
 				await retention.prepareCheckpointExpiration(candidate);
@@ -1285,12 +1326,49 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					},
 				],
 			});
+			if (scenario === "stop-after-prepare") {
+				const [prepared] =
+					await sql`select status, payload #> '{lifecycle,preparation}' as preparation
+					from platform.outbox_items where id=${item?.id}`;
+				expect(prepared).toMatchObject({
+					status: "processing",
+					preparation: expect.any(Object),
+				});
+				expect(await executeManagement("stop_agent", 1)).toMatchObject({
+					outcome: "accepted",
+				});
+				const [stopping] =
+					await sql`select a.status, a.resource_fence::int as fence, o.status as delivery, o.payload #> '{lifecycle,stopReceipt}' as stop_receipt
+					from platform.session_sandbox_allocations a
+					join platform.outbox_items o on o.scope_id = a.conversation_id
+					where a.sandbox_id=${t.sandboxId} and o.id=${item?.id}`;
+				expect(stopping).toMatchObject({
+					status: "unavailable",
+					delivery: "pending",
+					stop_receipt: null,
+				});
+				expect(stopping?.fence).toBe(claim.resourceFence);
+				await sql`update platform.conversation_audit_events set occurred_at=now()-interval '91 days'
+					where id='stopped-proof' and conversation_id=${sessionId}`;
+				expect(
+					(await retention.dueCheckpointCandidates("")).candidates,
+				).toEqual([]);
+				expect((await retention.previewRetention([t.name])).checkpoint).toEqual(
+					[],
+				);
+			}
 		} finally {
 			await Promise.all([checkpoints.close(), retention.close()]);
 		}
 	}
 
-	it.each(["resume", "expire", "expire-after-resume-request"] as const)(
+	it.each([
+		"resume",
+		"expire",
+		"expire-after-resume-request",
+		"expire-after-restart",
+		"stop-after-prepare",
+	] as const)(
 		"keeps the PVC bound until the same confirmed legacy Pi archive can replace it (%s)",
 		verifyLegacyArchive,
 	);

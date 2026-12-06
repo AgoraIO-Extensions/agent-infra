@@ -111,12 +111,22 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 		const stoppedAudit = !operatorPreview
 			? tx`platform.conversation_audit_events`
 			: tx`platform_reclamation_read.stopped_audit`;
+		const archiveSourceFence =
+			storage !== "checkpoint"
+				? tx`null::text`
+				: operatorPreview
+					? tx`a.archive_source_fence`
+					: tx`case when coalesce(a.checkpoint_state #>> '{archivedSource,settledFence}', a.checkpoint_state #>> '{archivedSource,resourceFence}') = a.resource_fence::text
+						and a.resource_observation->'resources'='[]'::jsonb
+						and a.resource_observation->'sourceStop' = a.checkpoint_state #> '{archivedSource,observation,sourceStop}'
+						then a.checkpoint_state #>> '{archivedSource,resourceFence}' end`;
+		const stopFence = tx`coalesce(${archiveSourceFence}, a.resource_fence::text)`;
 		const rows = await tx<
 			{
 				sessionGeneration: number;
 				resourceFence: number;
 				lifecycle: SessionSandboxLifecycleV1;
-				converted: boolean;
+				archiveSourceFence: string | null;
 				observation: SessionSandboxObservationV1;
 				agentId: string;
 				sessionId: string;
@@ -126,15 +136,10 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 			}[]
 		>`
    select a.session_generation::float8 as "sessionGeneration", a.resource_fence::float8 as "resourceFence", a.agent_id as "agentId", a.conversation_id as "sessionId", a.sandbox_id as "sandboxId", ${this.policy.namespace}::text as namespace, a.resource_name as name, o.payload->'lifecycle' as lifecycle,
-     ${
-				storage === "checkpoint" && operatorPreview
-					? tx`case when a.converted then a.archived_observation else a.resource_observation end`
-					: storage === "checkpoint"
-						? tx`case when a.checkpoint_state->'archivedSource'->>'resourceFence'=a.resource_fence::text
-       then a.checkpoint_state->'archivedSource'->'observation' else a.resource_observation end`
-						: tx`a.resource_observation`
-} as observation,
-     ${storage !== "checkpoint" ? tx`false` : operatorPreview ? tx`a.converted` : tx`coalesce(a.checkpoint_state->'archivedSource'->>'resourceFence'=a.resource_fence::text, false)`} as converted
+     case when ${archiveSourceFence} is not null
+          then ${operatorPreview ? tx`a.archived_observation` : tx`a.checkpoint_state #> '{archivedSource,observation}'`}
+          else a.resource_observation end as observation,
+     ${archiveSourceFence} as "archiveSourceFence"
    from ${allocations} a join platform.conversations c on c.id=a.conversation_id
    left join platform.session_sandbox_resource_charges ch on ch.sandbox_id=a.sandbox_id
    join lateral (
@@ -170,7 +175,7 @@ export class PostgresSessionWorkspaceReclamationStoreV1
    and o.payload->'lifecycle'->'stopReceipt'->>'sandboxId'=a.sandbox_id
    and o.payload->'lifecycle'->'stopReceipt'->>'sessionId'=c.id
    and o.payload->'lifecycle'->'stopReceipt'->>'targetGeneration'=a.session_generation::text
-   and o.payload->'lifecycle'->'stopReceipt'->>'targetResourceFence'=a.resource_fence::text
+   and o.payload->'lifecycle'->'stopReceipt'->>'targetResourceFence'=${stopFence}
    and exists(
      select 1
      from ${stoppedAudit} stopped_at
@@ -178,12 +183,12 @@ export class PostgresSessionWorkspaceReclamationStoreV1
        and stopped_at.action='conversation.sandbox.observed'
        and stopped_at.details->>'sandboxId'=a.sandbox_id
        and stopped_at.details->>'sessionGeneration'=a.session_generation::text
-       and stopped_at.details->>'resourceFence'=a.resource_fence::text
+       and stopped_at.details->>'resourceFence'=${stopFence}
        and stopped_at.details->>'status'='stopped'
-       and stopped_at.occurred_at <= clock_timestamp()-(${minimumStoppedMs}::bigint*interval '1 millisecond')
+       having max(stopped_at.occurred_at) <= clock_timestamp()-(${minimumStoppedMs}::bigint*interval '1 millisecond')
        ${
 					minimumStoppedMs !== this.policy.minimumStoppedMs
-						? tx`and stopped_at.occurred_at > clock_timestamp()-(${this.policy.minimumStoppedMs}::bigint*interval '1 millisecond')`
+						? tx`and max(stopped_at.occurred_at) > clock_timestamp()-(${this.policy.minimumStoppedMs}::bigint*interval '1 millisecond')`
 						: tx``
 }
    )
@@ -203,7 +208,7 @@ export class PostgresSessionWorkspaceReclamationStoreV1
    and not exists(select 1 from platform.audit_events j where j.target_id=c.id and j.action=${started})
    order by a.sandbox_id limit ${limit}`;
 		const candidates = rows.flatMap(
-			({ lifecycle, observation, converted, ...row }) => {
+			({ lifecycle, observation, archiveSourceFence, ...row }) => {
 				try {
 					const source = lifecycle.source.sandbox;
 					if (
@@ -218,13 +223,20 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 						return [];
 					const decision = decideSessionSandboxDrainObservationV1({
 						sandbox: { ...source, generation: row.sessionGeneration },
-						resourceFence: row.resourceFence,
+						resourceFence:
+							archiveSourceFence === null
+								? row.resourceFence
+								: Number(archiveSourceFence),
 						lifecycle,
 						observation,
 					});
 					if (decision.status !== "stopped" || !decision.stopReceipt) return [];
 					return [
-						{ target: row, stopReceipt: decision.stopReceipt, converted },
+						{
+							target: row,
+							stopReceipt: decision.stopReceipt,
+							converted: archiveSourceFence !== null,
+						},
 					];
 				} catch {
 					return [];

@@ -168,12 +168,13 @@ export async function archiveRetainedPiWorkspace(input: {
 		chargeApplicable: true,
 	};
 	const pvc = sessionWorkspacePvcPort(client);
-	const token = sessionSandboxArchiveTokenV1(
-		sessionSandboxDeploymentTokenFixture,
-		{ namespace, sandboxId, generation, resourceFence: target.resourceFence },
-		operationId,
-	);
 	const configureFixture = async (podUid: string, hold: boolean) => {
+		const token = sessionSandboxArchiveTokenV1(
+			sessionSandboxDeploymentTokenFixture,
+			{ namespace, sandboxId, generation, resourceFence: target.resourceFence },
+			operationId,
+			podUid,
+		);
 		const response = await fetch(`${fixture}/fixture/archive`, {
 			method: "POST",
 			body: JSON.stringify({ token, operationId, podUid, hold }),

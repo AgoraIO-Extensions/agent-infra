@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
+	WorkspaceCheckpointOperationIdV1Schema,
 	type WorkspaceCheckpointPodProfileV1,
 	WorkspaceCheckpointPodProfileV1Schema,
 } from "@agent-infra/contracts/files";
@@ -102,6 +104,7 @@ export function createSessionWorkspaceArchiver(input: {
 		const name = `${target.name}-cold-archive`;
 		const labels = { "agent-infra.agora.io/workspace-archive": operationId };
 		const metadata = { name, namespace: target.namespace, labels };
+		const credentialPrefix = `${name}-auth-`;
 		const requireOriginal = async () => {
 			const current = await client.read<V1PersistentVolumeClaim>(
 				"PersistentVolumeClaim",
@@ -162,16 +165,28 @@ export function createSessionWorkspaceArchiver(input: {
 
 		const pod = await client.read<V1Pod>("Pod", name);
 		let podUid: string | undefined;
+		let credentialName: string | undefined;
 		if (pod) {
 			assertOwned(pod, metadata);
 			podUid = pod.metadata?.uid;
 			const volume = pod.spec?.volumes?.find(
 				(volume) => volume.name === "source",
 			)?.persistentVolumeClaim;
+			const credential = pod.spec?.volumes?.find(
+				(volume) => volume.name === "token",
+			)?.secret;
+			credentialName = credential?.secretName;
 			const container = pod.spec?.containers[0];
 			if (
 				volume?.claimName !== target.name ||
 				volume.readOnly !== true ||
+				!credentialName?.startsWith(credentialPrefix) ||
+				!WorkspaceCheckpointOperationIdV1Schema.safeParse(
+					credentialName.slice(credentialPrefix.length),
+				).success ||
+				credential?.optional === true ||
+				!podUid ||
+				pod.metadata?.deletionTimestamp ||
 				pod.spec?.containers.length !== 1 ||
 				container?.image !== profile.initImage ||
 				!isDeepStrictEqual(container.command, [
@@ -184,6 +199,14 @@ export function createSessionWorkspaceArchiver(input: {
 						mount.mountPath === "/archive-source" &&
 						mount.readOnly === true,
 				) ||
+				!container.volumeMounts?.some(
+					(mount) =>
+						mount.name === "token" &&
+						mount.mountPath === "/archive-credentials" &&
+						mount.readOnly === true,
+				) ||
+				container.env?.find((env) => env.name === "PLATFORM_CHECKPOINT_POD_UID")
+					?.valueFrom?.fieldRef?.fieldPath !== "metadata.uid" ||
 				(intent.podUid && intent.podUid !== podUid)
 			)
 				throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
@@ -209,49 +232,68 @@ export function createSessionWorkspaceArchiver(input: {
 			intent.phase === "copy" &&
 			(intent.result?.outcome !== "saved" || pod?.status?.phase !== "Succeeded")
 		) {
-			if (pod) {
-				if (
-					!podUid ||
-					!pod.status?.containerStatuses?.some(
-						(status) => status.name === "archive" && status.state?.running,
-					)
-				)
-					return;
-				// Kubernetes starts the process only after the read-only mount exists.
-				// The protected bound claim cannot be replaced while this Pod mounts it.
+			if (pod && podUid && credentialName) {
 				if (!(await isUnmounted(target, name)))
 					throw new Error("WORKSPACE_ARCHIVE_SOURCE_MOUNTED");
 				await requireOriginal();
 				await ensureNetwork(pod.metadata?.labels ?? {});
-				await store.authorizePvcArchiveCopy(intent, podUid);
+				const credentialMetadata = { ...metadata, name: credentialName };
+				const ownerReferences = [
+					{ apiVersion: "v1", kind: "Pod", name, uid: podUid },
+				];
+				const credential = await client.readMetadata?.(
+					"Secret",
+					credentialName,
+				);
+				if (credential) {
+					assertOwned(credential, credentialMetadata);
+					const owners = credential.metadata?.ownerReferences;
+					const [owner] = owners ?? [];
+					if (
+						owners?.length !== 1 ||
+						owner?.apiVersion !== "v1" ||
+						owner.kind !== "Pod" ||
+						owner.name !== name ||
+						owner.uid !== podUid
+					)
+						throw new Error("WORKSPACE_ARCHIVE_RESOURCE_CONFLICT");
+				} else {
+					// Kubernetes assigns the UID at creation and starts the container
+					// only after this mandatory, Pod-bound Secret can be mounted.
+					const token = sessionSandboxArchiveTokenV1(
+						input.serviceToken,
+						{
+							namespace: target.namespace,
+							sandboxId: target.sandboxId,
+							generation: target.sessionGeneration,
+							resourceFence: target.resourceFence,
+						},
+						operationId,
+						podUid,
+					);
+					await client.create<V1Secret>({
+						apiVersion: "v1",
+						kind: "Secret",
+						metadata: { ...credentialMetadata, ownerReferences },
+						immutable: true,
+						stringData: { token },
+					});
+					return;
+				}
+				// A running container proves Kubernetes mounted the read-only
+				// claim. Its protection finalizer prevents replacement during use.
+				if (
+					pod.status?.containerStatuses?.some(
+						(status) => status.name === "archive" && status.state?.running,
+					)
+				)
+					await store.authorizePvcArchiveCopy(intent, podUid);
 				return;
 			}
 			if (intent.podUid) throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
 			if (!(await isUnmounted(target)))
 				throw new Error("WORKSPACE_ARCHIVE_SOURCE_MOUNTED");
 			await ensureNetwork(labels, true);
-
-			const currentSecret = await client.readMetadata?.("Secret", name);
-			if (currentSecret) assertOwned(currentSecret, metadata);
-			else {
-				const token = sessionSandboxArchiveTokenV1(
-					input.serviceToken,
-					{
-						namespace: target.namespace,
-						sandboxId: target.sandboxId,
-						generation: target.sessionGeneration,
-						resourceFence: target.resourceFence,
-					},
-					operationId,
-				);
-				await client.create<V1Secret>({
-					apiVersion: "v1",
-					kind: "Secret",
-					metadata,
-					immutable: true,
-					stringData: { token },
-				});
-			}
 			await requireOriginal();
 			await client.create<V1Pod>({
 				apiVersion: "v1",
@@ -335,7 +377,10 @@ export function createSessionWorkspaceArchiver(input: {
 							name: "scratch",
 							emptyDir: { sizeLimit: String(profile.volumeBytes) },
 						},
-						{ name: "token", secret: { secretName: name } },
+						{
+							name: "token",
+							secret: { secretName: `${credentialPrefix}${randomUUID()}` },
+						},
 					],
 				},
 			});
@@ -367,12 +412,7 @@ export function createSessionWorkspaceArchiver(input: {
 			await pvc.delete(target);
 		}
 		if (await pvc.read(target.name)) return;
-		// Remove only the exact converter resources. The confirmed object remains durably referenced.
-		const secret = await client.readMetadata?.("Secret", name);
-		if (secret) {
-			assertOwned(secret, metadata);
-			await client.delete({ ...secret, kind: "Secret", apiVersion: "v1" });
-		}
+		// A converter's Secret is collected by its Kubernetes Pod owner reference.
 		const existingNetwork = await client.read<V1NetworkPolicy>(
 			"NetworkPolicy",
 			name,

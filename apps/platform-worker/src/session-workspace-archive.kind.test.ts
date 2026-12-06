@@ -1,5 +1,10 @@
-import { randomUUID } from "node:crypto";
-import { migratePlatformDatabase } from "@agent-infra/platform-store";
+import { createHash, randomUUID } from "node:crypto";
+import { FakeObjectStorageV1 } from "@agent-infra/object-storage";
+import {
+	migratePlatformDatabase,
+	PostgresSessionWorkspaceReclamationStoreV1,
+	PostgresWorkspaceCheckpointStoreV1,
+} from "@agent-infra/platform-store";
 import {
 	CoreV1Api,
 	KubeConfig,
@@ -11,8 +16,13 @@ import {
 import postgres from "postgres";
 import { expect, it, vi } from "vitest";
 import { startPostgresTestDatabase } from "../../../packages/platform-store/src/postgres-test.js";
+import { createPlatformHealthApp } from "../../platform-api/src/app.js";
+import { registerWorkspaceCheckpointRoutesV1 } from "../../platform-api/src/http/workspace-checkpoint-routes.js";
 import { workloadTestPolicy } from "./kubernetes.fixture.js";
-import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
+import {
+	createWorkerKubernetesClientV1,
+	type WorkerKubernetesClientV1,
+} from "./kubernetes-client.js";
 import { createSessionWorkspaceArchiver } from "./session-workspace-archive.js";
 import {
 	sessionWorkspacePvcPort,
@@ -136,49 +146,7 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 				{ timeout: 30_000, interval: 200 },
 			);
 		}
-		async function mountClaim() {
-			await client.create<V1Pod>({
-				apiVersion: "v1",
-				kind: "Pod",
-				metadata,
-				spec: {
-					automountServiceAccountToken: false,
-					containers: [
-						{
-							name: "archive",
-							image,
-							command: ["node", "/app/dist/workspaceCheckpointArchive.mjs"],
-							volumeMounts: [
-								{
-									name: "source",
-									mountPath: "/archive-source",
-									readOnly: true,
-								},
-								{ name: "fixture", mountPath: "/app/dist" },
-							],
-						},
-					],
-					volumes: [
-						{
-							name: "source",
-							persistentVolumeClaim: { claimName: name, readOnly: true },
-						},
-						{ name: "fixture", configMap: { name: "mount-observer" } },
-					],
-				},
-			});
-			return vi.waitFor(
-				async () => {
-					const pod = await client.read<V1Pod>("Pod", converter);
-					expect(
-						pod?.status?.containerStatuses?.[0]?.state?.running,
-					).toBeTruthy();
-					if (!pod?.metadata?.uid) throw new Error("Pod identity unavailable");
-					return pod;
-				},
-				{ timeout: 90_000, interval: 300 },
-			);
-		}
+		const signal = new AbortController().signal;
 		await root.createNamespace({ body: { metadata: { name: namespace } } });
 		try {
 			await client.create<V1ConfigMap>({
@@ -222,7 +190,6 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 				},
 			});
 			const original = await createClaim(firstPV);
-			const originalPod = await mountClaim();
 			const target = {
 				...original,
 				name,
@@ -233,124 +200,296 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 				sessionGeneration: 1,
 				resourceFence: 2,
 			};
-			type FixtureArchive = NonNullable<
-				Awaited<
-					ReturnType<
-						Parameters<
-							typeof createSessionWorkspaceArchiver
-						>[0]["store"]["readPvcArchive"]
-					>
-				>
-			>;
-			let intent: FixtureArchive = {
-				target,
-				operationId,
-				profile,
-				phase: "copy",
-				sequence: 1,
-				chargeApplicable: false,
-			};
-			const release = vi.fn(async () => {
-				const {
-					podUid: _pod,
-					confirmedPodUid: _confirmed,
-					result: _saved,
-					...unbound
-				} = intent;
-				intent = unbound;
+			let replacement: Awaited<ReturnType<typeof createClaim>>;
+			const archiveDatabase = await startPostgresTestDatabase(
+				"workspace-converter-kind",
+			);
+			const archiveSql = postgres(archiveDatabase.databaseUrl, {
+				onnotice: () => undefined,
 			});
-			const authorize = vi.fn(async () => undefined);
-			const unexpected = async () => {
-				throw new Error("Unexpected write after a read-only mount");
-			};
-			const archiver = createSessionWorkspaceArchiver({
-				store: {
-					pendingPvcArchives: async () => ({ targets: [intent], next: "" }),
-					withPvcArchiveLock: async (_id, apply) => apply(),
-					readPvcArchive: async () => intent,
-					duePvcArchives: async () => ({ candidates: [], next: "" }),
-					authorizePvcArchiveCopy: authorize,
-					releasePvcArchivePod: release,
-					preparePvcArchive: unexpected,
-					prepareArchivedPvcDeletion: unexpected,
-					completePvcArchive: unexpected,
+			const checkpoints = new PostgresWorkspaceCheckpointStoreV1(
+				archiveDatabase.databaseUrl,
+			);
+			const archives = new PostgresSessionWorkspaceReclamationStoreV1(
+				archiveDatabase.databaseUrl,
+				{
+					namespace,
+					minimumStoppedMs: 90 * 86_400_000,
+					retainedAgentIds: [],
+					retainedSessionIds: [],
+					retainedSandboxIds: [],
 				},
-				client,
-				profile: {
-					...profile,
-					initImage: `registry.example.test/worker@sha256:${"0".repeat(64)}`,
-				},
-				pvc,
-				policy,
-				serviceToken: "fixture-only-authentication-material",
-			});
-			const signal = new AbortController().signal;
-			await archiver.runOnce(signal);
-			expect(authorize).not.toHaveBeenCalled();
-			const unapproved = await client.read<V1NetworkPolicy>(
-				"NetworkPolicy",
-				"unapproved-destination",
+				"converter-fixture",
 			);
-			if (!unapproved)
-				throw new Error("Unapproved NetworkPolicy fixture unavailable");
-			await client.delete(unapproved);
-			await vi.waitFor(async () =>
-				expect(
-					await client.read("NetworkPolicy", "unapproved-destination"),
-				).toBeNull(),
-			);
-			await archiver.runOnce(signal);
-			expect(authorize).toHaveBeenCalledExactlyOnceWith(
-				intent,
-				originalPod.metadata?.uid,
-			);
-			await client.delete(originalPod);
-			await vi.waitFor(
-				async () => expect(await client.read("Pod", converter)).toBeNull(),
-				{ timeout: 60_000, interval: 250 },
-			);
-			const retiredPodUid = originalPod.metadata?.uid;
-			const abandonedResult = {
-				...intent,
-				podUid: retiredPodUid,
-				confirmedPodUid: retiredPodUid,
-				result: { outcome: "saved" as const },
-			};
-			intent = abandonedResult;
-			await archiver.runOnce(signal);
-			expect(release).toHaveBeenCalledExactlyOnceWith(
-				abandonedResult,
-				retiredPodUid,
-			);
+			try {
+				await migratePlatformDatabase({
+					databaseUrl: archiveDatabase.databaseUrl,
+				});
+				const stoppedPvc = {
+					...original,
+					kind: "PersistentVolumeClaim",
+					namespace,
+					name,
+				};
+				const observation = {
+					status: "stopped",
+					resources: [stoppedPvc],
+					sourceStop: { retainedPVC: stoppedPvc },
+				};
+				const archive = {
+					target,
+					operationId,
+					profile,
+					phase: "copy",
+					sequence: 1,
+					chargeApplicable: false,
+					namespace,
+					sessionId: target.sessionId,
+					sandboxId,
+					resourceFence: target.resourceFence,
+					generation: target.sessionGeneration,
+					uid: original.uid,
+				};
+				await archiveSql`insert into platform.agents(id,current_configuration_revision,authorization_revision)
+				values (${target.agentId},1,'auth')`;
+				await archiveSql`insert into platform.conversations (id,agent_id,actor_id,channel_id,status,session_generation,authorization_revision)
+				values (${target.sessionId},${target.agentId},'user','web','ready',1,'auth')`;
+				await archiveSql`insert into platform.session_sandbox_allocations (sandbox_id,conversation_id,agent_id,actor_id,principal_type,channel_id,session_generation,
+				resource_name,workspace_scope,status,created_at,updated_at,resource_fence,desired_state,resource_observation,checkpoint_state,checkpoint_last_sequence)
+				values (${sandboxId},${target.sessionId},${target.agentId},'user','user','web',1,${name},${sandboxId},'stopped',now(),now(),2,'stopped',${archiveSql.json(observation)},${archiveSql.json({ profile, archive })},1)`;
+				const release = vi.spyOn(archives, "releasePvcArchivePod");
+				const authorize = vi.spyOn(archives, "authorizePvcArchiveCopy");
+				const serviceToken = "fixture-only-authentication-material";
+				const converterClient: WorkerKubernetesClientV1 = {
+					...client,
+					create: (resource) => {
+						// Run the production Pods and Secret issuance. Replace only the
+						// image's archive script with a test process that holds the mount.
+						if (resource.kind === "Pod") {
+							const pod = resource as V1Pod;
+							if (pod.spec) pod.spec.terminationGracePeriodSeconds = 0;
+							pod.spec?.containers[0]?.volumeMounts?.push({
+								name: "fixture",
+								mountPath: "/app/dist",
+							});
+							pod.spec?.volumes?.push({
+								name: "fixture",
+								configMap: { name: "mount-observer" },
+							});
+						}
+						return client.create(resource);
+					},
+				};
+				const archiver = createSessionWorkspaceArchiver({
+					store: archives,
+					client: converterClient,
+					profile: {
+						...profile,
+						initImage: `registry.example.test/worker@sha256:${"0".repeat(64)}`,
+					},
+					pvc,
+					policy,
+					serviceToken,
+				});
+				const app = createPlatformHealthApp();
+				registerWorkspaceCheckpointRoutesV1(app, {
+					store: checkpoints,
+					storage: new FakeObjectStorageV1({
+						contentPolicy: "workspace-checkpoint",
+					}),
+					services: [{ token: serviceToken, agentIds: [target.agentId] }],
+					maxDeltas: 2,
+					maxDeltaBytes: 1024,
+					maxPartBytes: 1024,
+					maxConcurrentTransfers: 1,
+					timeoutMs: 1500,
+				});
+				const archivePath = `/internal/v1/files/conversations/${target.sessionId}/checkpoints/archive`;
+				const headers = (token: string, uid: string) => ({
+					authorization: `Bearer ${token}`,
+					"x-platform-checkpoint-operation": operationId,
+					"x-platform-archive-pod-uid": uid,
+				});
+				const send = (token: string, uid: string) =>
+					app.request(`${archivePath}/confirm`, {
+						method: "POST",
+						headers: headers(token, uid),
+					});
+				async function mountClaim() {
+					const pod = await vi.waitFor(
+						async () => {
+							await archiver.runOnce(signal);
+							const candidate = await client.read<V1Pod>("Pod", converter);
+							expect(
+								candidate?.status?.containerStatuses?.[0]?.state?.running,
+							).toBeTruthy();
+							if (!candidate?.metadata?.uid)
+								throw new Error("Pod identity unavailable");
+							expect((await archives.readPvcArchive(sandboxId))?.podUid).toBe(
+								candidate.metadata.uid,
+							);
+							return candidate;
+						},
+						{ timeout: 90_000, interval: 250 },
+					);
+					const uid = pod.metadata?.uid;
+					const secretName = pod.spec?.volumes?.find(
+						(volume) => volume.name === "token",
+					)?.secret?.secretName;
+					if (!secretName)
+						throw new Error("Converter Secret reference unavailable");
+					const credential = await root.readNamespacedSecret({
+						namespace,
+						name: secretName,
+					});
+					expect(credential.metadata?.ownerReferences).toEqual([
+						{ apiVersion: "v1", kind: "Pod", name: converter, uid },
+					]);
+					expect(credential.immutable).toBe(true);
+					expect(Object.keys(credential.data ?? {})).toEqual(["token"]);
+					if (!uid || !credential.data?.token)
+						throw new Error("Converter credential unavailable");
+					return {
+						pod,
+						secretName,
+						uid,
+						token: Buffer.from(credential.data.token, "base64").toString(),
+					};
+				}
 
-			const retryPod = await mountClaim();
-			authorize.mockClear();
-			await archiver.runOnce(signal);
-			expect(authorize).toHaveBeenCalledExactlyOnceWith(
-				intent,
-				retryPod.metadata?.uid,
-			);
-			expect(await pvc.read(name)).toMatchObject({ uid: original.uid });
-			await client.delete(retryPod);
-			await vi.waitFor(
-				async () => expect(await client.read("Pod", converter)).toBeNull(),
-				{ timeout: 60_000, interval: 250 },
-			);
-			await pvc.delete(target);
-			await vi.waitFor(async () => expect(await pvc.read(name)).toBeNull(), {
-				timeout: 60_000,
-				interval: 250,
-			});
-			const replacement = await createClaim(secondPV);
-			expect(replacement.uid).not.toBe(original.uid);
-			const replacementPod = await mountClaim();
-			expect(replacementPod.metadata?.uid).not.toBe(originalPod.metadata?.uid);
-			authorize.mockClear();
-			release.mockClear();
-			await archiver.runOnce(signal);
-			expect(authorize).not.toHaveBeenCalled();
-			expect(release).not.toHaveBeenCalled();
-			expect((await pvc.read(name))?.uid).toBe(replacement.uid);
+				await archiver.runOnce(signal);
+				expect(authorize).not.toHaveBeenCalled();
+				expect(await client.read("Pod", converter)).toBeNull();
+				const unapproved = await client.read<V1NetworkPolicy>(
+					"NetworkPolicy",
+					"unapproved-destination",
+				);
+				if (!unapproved)
+					throw new Error("Unapproved NetworkPolicy fixture unavailable");
+				await client.delete(unapproved);
+				await vi.waitFor(async () =>
+					expect(
+						await client.read("NetworkPolicy", "unapproved-destination"),
+					).toBeNull(),
+				);
+				const originalConverter = await mountClaim();
+				expect(authorize).toHaveBeenCalledTimes(1);
+				const auth = headers(originalConverter.token, originalConverter.uid);
+				const bytes = Buffer.from("synthetic converter part");
+				const upload = {
+					kind: "full",
+					baseSequence: 0,
+					workspaceBytes: bytes.length,
+					parts: [
+						{
+							sizeBytes: bytes.length,
+							sha256: createHash("sha256").update(bytes).digest("hex"),
+						},
+					],
+				};
+				const reserve = (requestHeaders: Record<string, string>) =>
+					app.request(archivePath, {
+						method: "POST",
+						headers: { ...requestHeaders, "content-type": "application/json" },
+						body: JSON.stringify(upload),
+					});
+				expect((await reserve(auth)).status).toBe(200);
+				expect(
+					(
+						await app.request(`${archivePath}/parts/0`, {
+							method: "PUT",
+							headers: {
+								...auth,
+								"content-type": "application/octet-stream",
+								"content-length": String(bytes.length),
+							},
+							body: bytes,
+						})
+					).status,
+				).toBe(204);
+				expect(
+					(await send(originalConverter.token, originalConverter.uid)).status,
+				).toBe(200);
+				const retiredPodUid = originalConverter.uid;
+				await client.delete(originalConverter.pod);
+				await vi.waitFor(
+					async () => expect(await client.read("Pod", converter)).toBeNull(),
+					{ timeout: 60_000, interval: 250 },
+				);
+				await archiver.runOnce(signal);
+				expect(release).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining({
+						operationId,
+						confirmedPodUid: retiredPodUid,
+						result: expect.objectContaining({ outcome: "saved" }),
+					}),
+					retiredPodUid,
+				);
+				expect(
+					(await archives.readPvcArchive(sandboxId))?.podUid,
+				).toBeUndefined();
+
+				authorize.mockClear();
+				const retryConverter = await mountClaim();
+				expect(authorize).toHaveBeenCalledTimes(1);
+				expect(retryConverter.uid).not.toBe(retiredPodUid);
+				expect(retryConverter.secretName).not.toBe(
+					originalConverter.secretName,
+				);
+				expect(
+					(await send(originalConverter.token, retryConverter.uid)).status,
+				).toBe(404);
+				expect(
+					(await send(retryConverter.token, retryConverter.uid)).status,
+				).toBe(409);
+				expect(
+					(await reserve(headers(retryConverter.token, retryConverter.uid)))
+						.status,
+				).toBe(200);
+				expect(
+					(await send(retryConverter.token, retryConverter.uid)).status,
+				).toBe(200);
+				expect(await pvc.read(name)).toMatchObject({ uid: original.uid });
+				await client.delete(retryConverter.pod);
+				await vi.waitFor(
+					async () => expect(await client.read("Pod", converter)).toBeNull(),
+					{ timeout: 60_000, interval: 250 },
+				);
+				await archiver.runOnce(signal);
+				expect(
+					(await archives.readPvcArchive(sandboxId))?.podUid,
+				).toBeUndefined();
+				await pvc.delete(target);
+				await vi.waitFor(async () => expect(await pvc.read(name)).toBeNull(), {
+					timeout: 60_000,
+					interval: 250,
+				});
+				replacement = await createClaim(secondPV);
+				expect(replacement.uid).not.toBe(original.uid);
+				authorize.mockClear();
+				release.mockClear();
+				await archiver.runOnce(signal);
+				expect(authorize).not.toHaveBeenCalled();
+				expect(release).not.toHaveBeenCalled();
+				expect(await client.read("Pod", converter)).toBeNull();
+				expect((await pvc.read(name))?.uid).toBe(replacement.uid);
+
+				await vi.waitFor(async () => {
+					expect(
+						await client.readMetadata?.("Secret", originalConverter.secretName),
+					).toBeNull();
+					expect(
+						await client.readMetadata?.("Secret", retryConverter.secretName),
+					).toBeNull();
+				});
+			} finally {
+				await Promise.all([
+					archives.close(),
+					checkpoints.close(),
+					archiveSql.end(),
+				]);
+				await archiveDatabase.stop();
+			}
 
 			// The expiry Worker shares the real API above with its PostgreSQL journal.
 			const expiredSandbox = randomUUID();

@@ -102,7 +102,10 @@ SELECT a.session_generation, a.resource_fence, a.agent_id, a.conversation_id, a.
        platform_reclamation_read.observation(a.resource_observation) AS resource_observation,
        a.workspace_storage,
        coalesce(a.checkpoint_state ? 'archive', false) AS archive_pending,
-       coalesce(a.checkpoint_state #>> '{archivedSource,resourceFence}' = a.resource_fence::text, false) AS converted,
+       CASE WHEN coalesce(a.checkpoint_state #>> '{archivedSource,settledFence}', a.checkpoint_state #>> '{archivedSource,resourceFence}') = a.resource_fence::text
+         AND a.resource_observation->'resources' = '[]'::jsonb
+         AND a.resource_observation->'sourceStop' = a.checkpoint_state #> '{archivedSource,observation,sourceStop}'
+         THEN a.checkpoint_state #>> '{archivedSource,resourceFence}' END AS archive_source_fence,
        platform_reclamation_read.observation(a.checkpoint_state #> '{archivedSource,observation}') AS archived_observation,
        a.resource_policy->>'namespace' AS policy_namespace,
        a.checkpoint_state #>> '{profile,namespace}' AS checkpoint_namespace,
@@ -139,9 +142,7 @@ SELECT id, scope_type, scope_id, operation, status, lease_owner, updated_at,
            SELECT 1 FROM platform.session_sandbox_allocations a
            WHERE a.sandbox_id = payload #>> '{lifecycle,stopReceipt,sandboxId}'
              AND a.conversation_id = scope_id
-             AND (a.resource_observation->'sourceStop' = payload #> '{lifecycle,stopReceipt}'
-               OR (a.checkpoint_state #>> '{archivedSource,resourceFence}' = a.resource_fence::text
-                 AND a.checkpoint_state #> '{archivedSource,observation,sourceStop}' = payload #> '{lifecycle,stopReceipt}'))
+             AND a.resource_observation->'sourceStop' = payload #> '{lifecycle,stopReceipt}'
          ) THEN platform_reclamation_read.stop_receipt(payload #> '{lifecycle,stopReceipt}') END,
          'preparation', CASE WHEN nullif(payload #> '{lifecycle,preparation}', 'null') IS NOT NULL THEN true END,
          'resumeRequested', CASE WHEN nullif(payload #> '{lifecycle,resumeRequested}', 'null') <> 'false' THEN true END

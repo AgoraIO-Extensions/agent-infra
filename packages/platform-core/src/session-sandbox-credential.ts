@@ -63,10 +63,11 @@ export function sessionSandboxArchiveTokenV1(
 	deploymentServiceToken: string,
 	binding: SessionSandboxFileExchangeBindingV1,
 	operationId: string,
+	podUid: string,
 ): string {
 	return createHmac("sha256", deploymentServiceToken)
 		.update(
-			`session-sandbox-workspace-archive-v1\0${binding.namespace}\0${binding.sandboxId}\0${binding.generation}\0${binding.resourceFence}\0${operationId}`,
+			`session-sandbox-workspace-archive-v1\0${binding.namespace}\0${binding.sandboxId}\0${binding.generation}\0${binding.resourceFence}\0${operationId}\0${podUid}`,
 		)
 		.digest("base64url");
 }

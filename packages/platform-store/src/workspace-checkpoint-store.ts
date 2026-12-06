@@ -25,6 +25,8 @@ export interface WorkspaceCheckpointScopeV1
 	extends SessionSandboxFileExchangeBindingV1 {
 	readonly agentId: string;
 	readonly actorId: string;
+	/** The currently admitted converter Pod resolved from the locked archive intent. */
+	readonly archivePodUid?: string;
 }
 
 export interface WorkspaceCheckpointAccessV1 {
@@ -456,21 +458,21 @@ async function operation(
 		false,
 		archiveWrite ? "pvc" : "checkpoint",
 	);
-	if (!row?.namespace) return undefined;
+	const namespace = row?.namespace;
+	if (!row || !namespace) return undefined;
 	const generation = Number(row.session_generation);
 	const resourceFence = Number(row.resource_fence);
-	if (
-		resourceFence < 1 ||
-		!request.authorize({
+	if (resourceFence < 1) return undefined;
+	const authorize = (archivePodUid?: string) =>
+		request.authorize({
 			sandboxId: row.sandbox_id,
-			namespace: row.namespace,
+			namespace,
 			generation,
 			resourceFence,
 			agentId: row.agent_id,
 			actorId: row.actor_id,
-		})
-	)
-		return undefined;
+			...(archivePodUid && { archivePodUid }),
+		});
 	const state = row.state ?? {};
 	if (archiveWrite) {
 		const archive = state.archive;
@@ -490,7 +492,8 @@ async function operation(
 			archive.namespace !== row.namespace ||
 			row.status !== "stopped" ||
 			row.desired_state !== "stopped" ||
-			row.observation !== "stopped"
+			row.observation !== "stopped" ||
+			!authorize(archive.podUid)
 		)
 			return undefined;
 		return {
@@ -502,6 +505,7 @@ async function operation(
 			pvcArchive: true,
 		};
 	}
+	if (!authorize()) return undefined;
 	if (request.purpose === "round") {
 		if (
 			row.status !== "ready" ||

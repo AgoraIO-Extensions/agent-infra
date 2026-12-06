@@ -444,6 +444,26 @@ describe("real PostgreSQL storage reclamation and Kubernetes fake", () => {
 					expect(projected.observation.workspaceCheckpointRestore).toEqual(
 						restore,
 					);
+				// A replacement can stop at the same checkpoint fence. Its newer
+				// observation starts the retention clock over.
+				await sql`insert into platform.conversation_audit_events
+					(id,conversation_id,agent_id,actor_id,action,trace_id,request_id,occurred_at,details)
+					values ('latest-stop',${target.sessionId},${target.agentId},'user',
+						'conversation.sandbox.observed','trace','request',now(),${sql.json({
+							sandboxId: target.sandboxId,
+							sessionGeneration: target.sessionGeneration,
+							resourceFence: target.resourceFence,
+							status: "stopped",
+						})})`;
+				const refreshed = checkpoint
+					? (await store.dueCheckpointCandidates("")).candidates
+					: (await store.duePvcCandidates("")).candidates;
+				expect(refreshed).toEqual([]);
+				expect(await preview.previewRetention([target.name])).toEqual({
+					archive: [],
+					pvc: [],
+					checkpoint: [],
+				});
 			} finally {
 				await preview.close();
 				await reader.end();
