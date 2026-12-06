@@ -231,13 +231,13 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 	assert.deepEqual(errors, []);
 	assert.deepEqual(Object.keys(byKey).sort(), [
 		"blocker-deploy-p1",
-		"blocker-pr-50",
 		"deploy-production",
 		"disk",
 		"pr-1",
 		"pr-2",
 		"pr-3",
 		"pr-4",
+		"pr-50",
 		"pr-7",
 	]);
 	assert.equal(byKey["pr-1"].state, "stale-draft");
@@ -246,19 +246,21 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 	assert.match(byKey["pr-1"].text, /Draft 已 13 小时没有动静/);
 	assert.equal(byKey["pr-2"].state, "base,owner-gone");
 	assert.deepEqual(byKey["pr-2"].sessions, []);
-	assert.equal(byKey["pr-2"].human, true);
-	assert.match(byKey["pr-2"].text, /state\.mjs own 102/);
+	// PR findings never reach the user (ADR-0062).
+	assert.equal(byKey["pr-2"].human, false);
+	assert.match(byKey["pr-2"].text, /由一个主会话接手 Issue #102/);
 	assert.equal(byKey["pr-3"].state, "base");
 	assert.deepEqual(byKey["pr-3"].sessions, [IDLE]);
-	assert.equal(byKey["pr-3"].human, true);
+	assert.equal(byKey["pr-3"].human, false);
 	assert.match(byKey["pr-3"].text, /落后 main 25 个提交.*24 小时以上没有活动/);
 	assert.equal(byKey["pr-4"].state, "superseded");
 	assert.match(byKey["pr-4"].text, /已被 #9 替代/);
 	assert.equal(byKey["pr-7"].state, "owner-gone");
 	assert.match(byKey["pr-7"].text, /找不到负责会话/);
-	assert.equal(byKey["blocker-pr-50"].state, "check-failed");
-	assert.deepEqual(byKey["blocker-pr-50"].sessions, [ACTIVE]);
-	assert.equal(byKey["blocker-pr-50"].human, false);
+	// PR 50 is not in the open list, so its diagnosis goes to the waiters.
+	assert.equal(byKey["pr-50"].state, "check-failed");
+	assert.deepEqual(byKey["pr-50"].sessions, [ACTIVE]);
+	assert.equal(byKey["pr-50"].human, false);
 	assert.equal(byKey["blocker-deploy-p1"].state, "chain-failed:77");
 	// Blockers without a built-in key or a wait condition go back to their
 	// owners to declare one, instead of timing out.
@@ -440,22 +442,13 @@ test("a PR whose mergeability is still being computed is not sent again", () =>
 			);
 			return deliver(outcome, { dir, now, notify });
 		};
-		const first = round("CONFLICTING");
-		assert.deepEqual(first.human, ["pr-8"]);
-		assert.deepEqual(
-			first.notices.map((item) => item.key),
-			["pr-8"],
-		);
-		const pending = round("UNKNOWN");
-		assert.deepEqual(pending.human, []);
-		assert.deepEqual(pending.notices, []);
-		const again = round("CONFLICTING");
-		assert.deepEqual(again.human, []);
-		assert.deepEqual(again.notices, []);
-		assert.equal(messages.length, 1);
-		assert.deepEqual(round("MERGEABLE").human, []);
-		assert.deepEqual(round("CONFLICTING").human, ["pr-8"]);
-		assert.equal(messages.length, 2);
+		const keys = (delivery) => delivery.notices.map((item) => item.key);
+		assert.deepEqual(keys(round("CONFLICTING")), ["pr-8"]);
+		assert.deepEqual(keys(round("UNKNOWN")), []);
+		assert.deepEqual(keys(round("CONFLICTING")), []);
+		assert.deepEqual(keys(round("MERGEABLE")), []);
+		assert.deepEqual(keys(round("CONFLICTING")), ["pr-8"]);
+		assert.equal(messages.length, 0);
 	}));
 
 test("a resolved blocker wakes the sessions that waited on it once", () =>
@@ -1140,10 +1133,11 @@ test("findings for a blocked or replaced owner do not reach the user one by one"
 	assert.equal(before["pr-6"].state, "base");
 	assert.equal(before["pr-6"].human, false);
 	assert.deepEqual(before["pr-6"].sessions, []);
-	assert.equal(before["blocker-pr-50"].human, false);
-	// An archived owner without a takeover still goes to the user.
+	assert.equal(before["pr-50"].human, false);
+	// An archived owner without a takeover is recorded, not sent to the user.
 	assert.equal(before["pr-2"].state, "base,owner-gone");
-	assert.equal(before["pr-2"].human, true);
+	assert.equal(before["pr-2"].human, false);
+	assert.deepEqual(before["pr-2"].sessions, []);
 
 	const replacing = Object.fromEntries(
 		evaluate({ ...blocked, takingOver: new Set([ARCHIVED]) }, now).findings.map(
