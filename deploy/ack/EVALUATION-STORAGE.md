@@ -39,11 +39,29 @@
 `renderProductionEvaluationStorage(values, manifest, lane.namespace, { executorStdin: true })`，
 从已固定的受保护公共源码加载模块。执行器提供
 `AGENT_INFRA_EVALUATION_RENDERER_MODULE` 时可以直接使用该模块路径。
-生成精确工作负载准入的入口调用同一函数，传既有 `{ kubeconfig }`。
-两条入口都先调用 `requireProductionEvaluationEnvironmentValues(root)`，检查实际传给 Helm 的
-`values-prod.yaml` 和 `values-generic-chart-prod.yaml`。这两个文件只可省略 Eval 或保留默认关闭，
-生成的 JSON 负责提供部署绑定。旧 `items`、角色文件和基准中遗留的完整旧材料均拒绝。
-无 Eval 声明的普通渲染无需读取保护来源。
+执行器会校验实际传给 Helm 的 `values-prod.yaml` 与 `values-generic-chart-prod.yaml`。
+这两个文件只可省略 Eval 或保留默认关闭，生成的 JSON 负责提供部署绑定。旧 `items`、
+角色文件和基准中遗留的完整旧材料均拒绝。无 Eval 声明的普通渲染无需读取保护来源。
+
+手工 `production-secrets`、`production-caches`、`production-workloads` 与显式使用
+受保护工具的 `cache-plan` 从原批准 Git 提交取出渲染模块，在安装器的私有临时目录
+内首次载入，然后调用 `prepareProductionEvaluationInstallation(directory)`。
+该入口核对 `AGENT_INFRA_PRODUCTION_EXECUTOR_SHA`、工作树及实际字节，拒绝 chart
+内的未跟踪文件和符号链接，并将已核准的 chart 字节复制到同一临时目录。
+
+`renderValues(appRoot, rendererArgs)` 中的 `appRoot` 是私有 Helm 仓库的
+`agent-infra/` 环境目录。它验证两份生产 values，通过原 stdin 协议向临时目录的
+同一渲染模块交付材料。安装器和子进程按明确路径使用原工具检出已安装的 `yaml`，
+依赖缺失会拒绝渲染。Helm 使用准备结果中的 `chart` 路径，安装前调用
+`requireUnchanged()` 复核原工具检出。安装器结束后清理临时目录。
+应用源码和镜像继续由原发布回执和冻结 App 工作树固定。旧 chart 的无 Eval
+默认缓存计划沿用原冻结输入。
+
+Secret 安装准入在原具名范围内额外核对专用对象。目标使用获准声明，每个保留 revision
+分别使用自身的 `helm get values` 和 `helm get manifest` 重建。对已存在的专用 Secret，
+安装前核对 Helm 所有权与目标或合法保留材料的摘要。准入只消费名称、类型、可变性和保留
+标记，摘要只供安装进程核对。独立 Verify 和 Rollback 继续读取所选 Helm revision。
+
 渲染临时 Helm 文件留在现有受保护发布进程的私有目录，
 执行器留存的预检清单和日志脱敏，凭据不进入版本库、基准归档或下载工件。
 
@@ -57,8 +75,7 @@
    现有 MinIO 初始化 Job 在新消费者上线前核对实际挂载材料并供给存储。
    更新该 Job 的精确发布准入形状后，方可使用启用后的清单。
 
-生产发布的私有渲染采用、真实材料供应和 Job 准入由发布负责人接续。回滚使用目标 Helm
-revision 已保存的材料，原基准和历史保护继续生效。
+生产发布的私有渲染采用、真实材料供应和 Job 准入由发布负责人接续。
 
 启用后的 Job 仅投影两项 MinIO 管理材料和专用 Secret 的 `runtime.json`。
 它从 Pod 元数据取得实际 namespace、部署绑定及目标材料的摘要。Chart 从受保护输入计算
