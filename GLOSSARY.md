@@ -22,7 +22,9 @@
 
 **Release Candidate** 记录待发布的源码、镜像 digest、目标和门禁回执。**Release Queue** 按目标串行处理环境写入。
 
-**Release Receipt** 记录运行实际写入及回读的版本。**Field Acceptance** 由负责 AC 的主会话在已部署版本上发起，使用该次业务验收回执签收。
+**Release Receipt** 记录运行实际写入及回读的版本。**Field Acceptance** 是在已部署版本上验证**现场 AC** 的过程，由 **Daily 验收会话**发起，使用该次业务验收回执签收。
+
+**现场 AC** 是只能在已部署环境、真实账号或外部系统上取证的 `AC-N`。它不是 Issue 的关闭条件，Issue 关闭后再由 Field Acceptance 验证，见 [ADR-0063](docs/adr/0063-field-acceptance-does-not-block-closing.md)。
 
 **部署仓库** 是保存各部署环境的环境数据、密钥和**环境适配代码**的私有 Git 仓库。部署逻辑与 chart 归本仓库，见 [ADR-0061](docs/adr/0061-keep-deploy-logic-in-this-repository.md)。
 
@@ -35,6 +37,8 @@
 **负责会话** 是按认领规则当前负责某个 Issue 的**主会话**。一个 Issue 同一时间只有一个负责会话。
 
 **接替会话** 是原**负责会话**已归档或找不到后开出的**主会话**，沿用原会话的 goal 接手它负责的未关闭 Issue。
+
+**Daily 验收会话** 是由人发起、专门执行 Field Acceptance 的**主会话**，每天被定时叫醒一次，集中验证已关闭 Issue 上尚未验证的**现场 AC**。
 
 **巡检** 是在本机定时运行的检查：读取 PR、**卡点**、部署目标和全局状况，把发现通知给**负责会话**或人，并在卡点解除后唤醒等待它的会话。它不派单，也不写入环境。
 

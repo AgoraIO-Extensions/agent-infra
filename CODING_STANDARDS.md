@@ -6,8 +6,9 @@
 ## Spec
 
 - 只有主 Issue 正文里的 `AC-N` 算 spec；评论、PR 讨论里提出的新要求不算，除非已写回 Issue 正文。
-- 每条 AC 在 PR 正文的验收表里有状态和证据；`pass` 必须指向可回读的检查、文件或运行结果。
-- PR 写 `Closes` 时，主 Issue 的全部 AC 已有证据；还有现场验收项时写 `Refs`。
+- 每条 AC 在 PR 正文的验收表里有状态和证据；`pass` 必须指向可回读的检查、文件或运行结果。现场 AC 写 `pending`。
+- PR 写 `Closes` 时，主 Issue 的非现场 AC 已有证据；只交付部分代码时写 `Refs`。写 `Closes` 且主 Issue 仍有未勾选的现场 AC 时，
+  合入前给它加 `acceptance:pending`（[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)）。
 
 ## 范围
 

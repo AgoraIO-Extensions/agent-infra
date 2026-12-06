@@ -49,9 +49,11 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 | `implementer` | 主 Issue 正文已有可验证的 `AC-N`，需要写代码并开 PR |
 | `reviewer` | PR 已开出，需要独立评审、处理 PR-Agent 讨论并按[工作流 Spec §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入 |
 | `releaser` | 已合入的 PR 在等预览或生产部署；部署写操作只由它执行 |
-| `verifier` | 部署已完成，需要在真实环境按 AC 验收并关闭 Issue |
+| `verifier` | 需要在真实环境按现场 AC 取证：Daily 验收会话的每日一轮，或未关闭的现场 Issue（交付物是现场操作，或为下游取证而保持开放） |
 
+- 现场 AC 不阻塞 Issue 关闭和依赖，由 Daily 验收会话每天集中验证，见[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
 - 派单显式传 `agent_type`，`fork_turns` 用 `none`；消息只写 Issue 或 PR 链接和要执行的 skill，其余由 Agent 自己读取。
+  Daily 验收会话派 verifier 时另写本轮要验的 AC 编号和环境；做生产冒烟时写「生产 accept 冒烟」，不带 Issue。
 - 同一个 Issue 同一时间只由一个主会话负责；跨会话的结论写进 Issue 评论、HLD 或 ADR。
 - 要其他会话做事或知道某件事，用 `node scripts/dev-agents/state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue
   的负责会话，不用 Codex 的会话间消息工具，也不等用户授权。
@@ -71,7 +73,8 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
   不登记人工事项：记在本地状态，继续其他可执行的工作。
 
 属于其中一种时，按 [deliver 第 5 步](.agents/skills/deliver/SKILL.md#5-卡住)登记人工事项，写明谁、做什么、原因，由巡检推送给用户；
-只在自己的对话里问，用户收不到。不属于时自己继续：问之前先查过仓库文档、Issue 与 PR、用户级共享信息和本地状态；
+只在自己的对话里问，用户收不到。已关闭 Issue 上现场 AC 的人工步骤不是卡点，不登记人工事项，由 Daily 验收会话每天汇总给用户。
+不属于时自己继续：问之前先查过仓库文档、Issue 与 PR、用户级共享信息和本地状态；
 自己选的方案带来的审批、证明或改造条件撤回，沿原路继续；评审第 2 轮仍不通过由主会话决定，见 deliver 第 4 步。
 
 主会话及其派出的 Agent 不以用户名义联系任何人：不给他人发企微、邮件或即时消息，不在 Jira 等外部工单里向他人提问或催办。
