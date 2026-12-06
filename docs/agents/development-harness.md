@@ -47,8 +47,9 @@ receipt 只表示选择结果。命令复用仓库已有检查，不删除安全
 ## 适用性
 
 本仓库的本地开发由人发起的主会话驱动，可派出 `.codex/agents/` 定义的四个 Codex Agent，规则见
-[AGENTS.md](../../AGENTS.md#codex-agents)。外部要求后台 implementer/merger subagent、无人值守修复或
-自动合并的通用 skill 仍不适用，除非负责人另行确认并更新本仓库 workflow Spec。
+[AGENTS.md](../../AGENTS.md#codex-agents)。巡检为失效主会话开出的接替会话按
+[工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证) 视同由人发起。外部要求后台
+implementer/merger subagent、无人值守修复或自动合并的通用 skill 仍不适用，除非负责人另行确认并更新本仓库 workflow Spec。
 
 ## Codex hooks
 
@@ -84,21 +85,29 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 只写本地状态，`--wake` 时另给会话发唤醒消息；不派单、不触发部署：
 
 - 本仓库的 open PR：超过 12 小时没有动静的 Draft、与 main 冲突或落后超过 20 个提交、正文或评论写明已被替代却未关闭、
-  负责会话已归档或找不到。
+  负责会话已归档、找不到或被服务端封禁。
 - 本地状态中未解决的卡点：PR 卡点按 `pr-blockers.mjs` 重新诊断，部署卡点按 `queue-status.mjs --target` 重新读取。
   PR 已关闭或没有阻塞项、部署目标最近一次写入成功且没有进行中的写入时标为 resolved；排查超时的提醒等待它的会话。
 - 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。
-- 全局：GitHub 凭证失效或配额用尽，磁盘剩余不足 50 GiB。
+- 全局：GitHub 凭证失效或配额用尽，磁盘剩余不足 50 GiB，macOS 的 launchd 环境设置了 `CODEX_CLI_PATH`
+  （第三方 bridge 借它接管 Desktop 的 app-server，`codex_app` 工具和 Chrome 扩展会失效）。
 
-发现按 `owners.json` 中 Issue 的负责主会话写成通知；负责会话 24 小时以上没有活动、已归档或找不到，以及没有负责会话的
+发现按 `owners.json` 中 Issue 的负责主会话写成通知；负责会话 24 小时以上没有活动、已失效且没有接替请求，以及没有负责会话的
 事项，合成一条消息经 `--notify` 命令发给人，消息从 stdin 传入。会话按 rollout 文件名中的线程 ID 识别，续写分段
 （`<线程 ID>_<分段 ID>.jsonl`）和压缩的 `.jsonl.zst` 都算，活动时间取其中最近的修改时间。同一事项同一状态对每个会话、对人都只送达一次，状态变化或
 消失后再出现时重新送达；GitHub 仍在计算可合并状态（`UNKNOWN`）的 PR 本轮跳过，已送达记录保留。最近一次结果写在本地状态目录的 `patrol/last.json`。
 
 通知要等会话下一次有动作时才注入，已经停下的会话收不到。`--wake` 补上这一点：卡点标为 resolved 后（巡检自己解除，或会话执行
 `state.mjs blocker update <key> resolved`），用 `codex queue --resume` 给在等它的 Issue 的负责会话各发一条固定的唤醒消息，
-消息只写卡点、解除结论和在等的 Issue，不指定要做的工作。只处理 24 小时内解除的卡点，每个会话每次解除只发一次，跳过已归档、
-找不到或不是 Codex 线程 ID 的会话；发送失败记入本轮错误，下一轮重试。
+消息只写卡点、解除结论和在等的 Issue，不指定要做的工作。只处理 24 小时内解除的卡点，每个会话每次解除只发一次；跳过已关闭的
+Issue，解除后已有活动的会话（它已经知道，常常就是它自己解除的），以及已归档、找不到或不是 Codex 线程 ID 的会话；发送失败或读取
+Issue 状态失败时记入本轮错误，下一轮重试。
+
+负责会话失效（已归档、找不到，或最新 rollout 的最后一次 turn 以服务端封禁错误结束）且仍负责未关闭 Issue 时，巡检把
+接替请求写进 `patrol/takeover.json`：原会话、原因、Issue 列表，以及给新会话的完整 prompt（沿用原会话的 goal，接手方式按
+[deliver](../../.agents/skills/deliver/SKILL.md#3-接手)）。heartbeat 按请求用 `create_thread` 新开对话，再执行
+`patrol.mjs --takeover-done <原会话> <新对话>` 记下；新会话认领这些 Issue 后请求完成。请求处理期间，这个会话的 PR 与卡点
+发现不转给人。请求列出或对话开出 60 分钟后仍未被接手，或同一 Issue 24 小时内第二次需要接替，转给人一项。
 
 巡检由 Codex Desktop 的 heartbeat 定时任务每 15 分钟运行一次。每人在 Codex Desktop 新开一个专用对话执行 `/deliver setup`，
 按 [Setup](../../.agents/skills/deliver/SETUP.md) 登记 hooks、巡检用的 main checkout 和定时任务。heartbeat 每次是一轮

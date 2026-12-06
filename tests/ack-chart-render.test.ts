@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { parseAllDocuments } from "yaml";
@@ -179,6 +180,230 @@ test("defaults use external configuration and render no environment-owned resour
 		"Pod",
 	])
 		assert(!documents.some((resource) => resource.kind === kind), kind);
+});
+
+test("external file credentials are projected only into Platform API", () => {
+	const ref = { name: "preview-file-storage" };
+	const baseline = render({ files: { enabled: true } });
+	const documents = render({
+		files: { enabled: true, storageCredentialsSecretRef: ref },
+	});
+	const pod = documents.find(
+		(item) =>
+			item.kind === "Deployment" && item.metadata.name === "agent-infra-api",
+	).spec.template.spec;
+	const api = pod.containers.find(
+		(container) => container.name === "platform-api",
+	);
+	const name = "file-storage-credentials";
+	assert.deepEqual(
+		pod.volumes.find((volume) => volume.name === name),
+		{
+			name,
+			secret: {
+				secretName: ref.name,
+				items: [
+					{
+						key: "file-api-credentials.json",
+						path: "file-api-credentials.json",
+					},
+					{
+						key: "checkpoint-api-credentials.json",
+						path: "checkpoint-api-credentials.json",
+					},
+				],
+			},
+		},
+	);
+	assert.deepEqual(
+		api.volumeMounts.find((mount) => mount.name === name),
+		{
+			name,
+			mountPath: "/var/run/agent-infra/file-storage",
+			readOnly: true,
+		},
+	);
+	assert.deepEqual(
+		api.env.find(
+			(entry) =>
+				entry.name === "PLATFORM_API_FILE_STORAGE_CREDENTIALS_PROJECTED",
+		),
+		{
+			name: "PLATFORM_API_FILE_STORAGE_CREDENTIALS_PROJECTED",
+			value: "true",
+		},
+	);
+	// The sole new volume, mount and environment variable belong to the API container.
+	pod.volumes = pod.volumes.filter((volume) => volume.name !== name);
+	api.volumeMounts = api.volumeMounts.filter((mount) => mount.name !== name);
+	api.env = api.env.filter(
+		(entry) => entry.name !== "PLATFORM_API_FILE_STORAGE_CREDENTIALS_PROJECTED",
+	);
+	assert.deepEqual(documents, baseline);
+	assert.deepEqual(
+		render({ files: { storageCredentialsSecretRef: ref } }),
+		render(),
+	);
+	for (const invalid of [
+		{},
+		{ name: "" },
+		{ name: "bad..name" },
+		{ ...ref, key: "arbitrary" },
+	]) {
+		assert.notEqual(
+			renderAckChart({
+				files: { enabled: true, storageCredentialsSecretRef: invalid },
+			}).status,
+			0,
+		);
+	}
+});
+
+test("external file credentials cannot alias ordinary configuration or a Helm Secret", () => {
+	const fixture = productionChartValues();
+	const workerName = render(fixture)
+		.find(
+			(item) =>
+				item.kind === "Deployment" &&
+				item.metadata.name === "agent-infra-worker",
+		)
+		.spec.template.spec.volumes.find(
+			(volume) => volume.name === "worker-configuration",
+		).secret.secretName;
+	for (const [name, values] of [
+		["agent-infra-worker-configuration", {}],
+		["agent-infra-api-configuration", {}],
+		[workerName, fixture],
+		[
+			"preview-file-storage",
+			{
+				chartSecrets: {
+					enabled: true,
+					items: {
+						"preview-file-storage": {
+							data: { "file-api-credentials.json": b64("{}") },
+						},
+					},
+				},
+			},
+		],
+	] as const) {
+		const rendered = renderAckChart({
+			...values,
+			files: { enabled: true, storageCredentialsSecretRef: { name } },
+		});
+		assert.notEqual(rendered.status, 0);
+		assert.match(
+			rendered.stderr,
+			/storageCredentialsSecretRef requires a dedicated external Secret/,
+		);
+	}
+});
+
+test("PostgreSQL serves TLS on the existing Service and preserves the original HBA", () => {
+	const postgres = {
+		enabled: true,
+		dashboardTlsKeyOnVolume: true,
+		initializationSecret: "db-init",
+	};
+	const tlsSecretRef = { name: "preview-db-tls" };
+	const tlsReadOnly = { user: "checkpoint_reader", database: "platform_test" };
+	for (const databaseOnly of [false, true]) {
+		const bootstrap = { databaseOnly };
+		const baseline = render({ postgres, bootstrap });
+		const documents = render({
+			postgres: { ...postgres, tlsSecretRef, tlsReadOnly },
+			bootstrap,
+		});
+		const find = (kind: string, name: string) =>
+			documents.find(
+				(item) => item.kind === kind && item.metadata.name === name,
+			);
+		const template = find("StatefulSet", "agent-infra-postgres").spec.template;
+		const pod = template.spec;
+		const [pg] = pod.containers;
+		assert.equal(pod.securityContext.fsGroup, 999);
+		assert.deepEqual(pg.args, [
+			"-c",
+			"ssl=on",
+			"-c",
+			"ssl_cert_file=/var/run/agent-infra/postgres-tls/tls.crt",
+			"-c",
+			"ssl_key_file=/var/run/agent-infra/postgres-tls/tls.key",
+			"-c",
+			"hba_file=/var/run/agent-infra/postgres-hba/pg_hba.conf",
+		]);
+		const tls = {
+			name: "postgres-tls",
+			secret: {
+				secretName: tlsSecretRef.name,
+				defaultMode: 0o640,
+				items: [
+					{ key: "tls.crt", path: "tls.crt" },
+					{ key: "tls.key", path: "tls.key" },
+				],
+			},
+		};
+		const hba = {
+			name: "postgres-hba",
+			configMap: { name: "agent-infra-postgres-hba" },
+		};
+		assert.deepEqual(pod.volumes.slice(-2), [tls, hba]);
+		assert.deepEqual(pg.volumeMounts.slice(-2), [
+			{
+				name: tls.name,
+				mountPath: "/var/run/agent-infra/postgres-tls",
+				readOnly: true,
+			},
+			{
+				name: hba.name,
+				mountPath: "/var/run/agent-infra/postgres-hba",
+				readOnly: true,
+			},
+		]);
+		const policy = find("ConfigMap", hba.configMap.name);
+		assert.match(
+			policy.data["pg_hba.conf"],
+			/hostssl "platform_test" "checkpoint_reader" 127\.0\.0\.1\/32 scram-sha-256/,
+		);
+		assert.match(
+			policy.data["pg_hba.conf"],
+			/include "\/var\/lib\/postgresql\/data\/pgdata\/pg_hba\.conf"\s*$/,
+		);
+		assert.equal(
+			template.metadata.annotations["checksum/postgres-hba"],
+			createHash("sha256").update(policy.data["pg_hba.conf"]).digest("hex"),
+		);
+		delete template.metadata.annotations;
+		delete pg.args;
+		pod.volumes.splice(-2);
+		pg.volumeMounts.splice(-2);
+		assert.deepEqual(
+			documents.filter((document) => document !== policy),
+			baseline,
+		);
+	}
+	assert(
+		!render({ postgres: { ...postgres, tlsSecretRef } }).some(
+			(item) => item.metadata.name === "agent-infra-postgres-hba",
+		),
+	);
+	for (const invalid of [
+		{ ...postgres, tlsSecretRef: {} },
+		{ ...postgres, tlsReadOnly },
+		{
+			...postgres,
+			tlsSecretRef,
+			tlsReadOnly: { ...tlsReadOnly, user: "agent_infra" },
+		},
+		{
+			...postgres,
+			tlsSecretRef,
+			tlsReadOnly: { ...tlsReadOnly, user: "all role" },
+		},
+	]) {
+		assert.notEqual(renderAckChart({ postgres: invalid }).status, 0);
+	}
 });
 
 test("directory source updates roll the directory with externally managed Secrets", () => {
@@ -432,7 +657,7 @@ test("executor approvals require an explicit environment allowlist", () => {
 
 for (const [key, limit] of [
 	["extraImages", 25],
-	["groups", 94],
+	["groups", 98],
 ] as const) {
 	test(`ImageCache ${key} supports the retained production set and rejects overflow`, () => {
 		const references = Array.from(
@@ -442,26 +667,47 @@ for (const [key, limit] of [
 		);
 		const entries =
 			key === "groups"
-				? references.map((reference) => [reference, image])
+				? references.map((reference, index) =>
+						index < 94
+							? [reference, image]
+							: [
+									reference,
+									image,
+									image.replace("/image@", "/scanner@"),
+									image.replace("/image@", "/runtime-host@"),
+								],
+					)
 				: references;
-		const documents = render({
+		const values = {
 			agentVersion: "1.0.0",
 			skillHub: { enabled: true, scannerImage: image },
-			imageCaches: { enabled: true, [key]: entries.slice(0, limit) },
-		});
-		const caches = documents.filter(
-			(resource) => resource.kind === "ImageCache",
-		);
-		assert.deepEqual(
-			caches.map((cache) => cache.spec.images),
-			entries
-				.slice(0, limit)
-				.map((entry) => (Array.isArray(entry) ? entry : [entry])),
-		);
+		};
+		for (const count of key === "groups" ? [94, limit] : [limit]) {
+			const selected = entries.slice(0, count);
+			const caches = render({
+				...values,
+				imageCaches: { enabled: true, [key]: selected },
+			}).filter((resource) => resource.kind === "ImageCache");
+			assert.deepEqual(
+				caches.map((cache) => ({
+					name: cache.metadata.name,
+					images: cache.spec.images,
+				})),
+				selected.map((entry) => {
+					const images = Array.isArray(entry) ? entry : [entry];
+					const hash = createHash("sha256")
+						.update(images.join(","))
+						.digest("hex");
+					return { name: `agent-infra-cache-${hash.slice(0, 20)}`, images };
+				}),
+			);
+		}
 		const overflow = renderAckChart({
+			...values,
 			imageCaches: { enabled: true, [key]: entries },
 		});
 		assert.notEqual(overflow.status, 0);
+		assert.match(overflow.stderr, new RegExp(`imageCaches[./]${key}`));
 		assert.match(overflow.stderr, /maxItems/);
 	});
 }
@@ -508,6 +754,7 @@ test("explicit ImageCache groups have a separate finite budget and require immut
 	for (const invalid of [
 		groups,
 		[[image]],
+		[[image, ...groups.slice(0, 4).map((group) => group[1])]],
 		[[image, image]],
 		[[image, "registry.example.test/worker:latest"]],
 	]) {

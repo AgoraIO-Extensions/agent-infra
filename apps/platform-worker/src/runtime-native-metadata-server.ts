@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import {
 	createServer,
 	type IncomingMessage,
@@ -209,29 +210,55 @@ export function startPlatformWorkerNativeMetadataGatewayServerV1(
 			"Platform Worker native metadata gateway port is invalid",
 		);
 	const lifetime = new AbortController();
+	const activeRequests = new Set<Promise<void>>();
 	const server: Server = createServer((request, response) => {
-		void handle(request, response, options.app, lifetime.signal);
+		if (lifetime.signal.aborted) {
+			response.destroy();
+			return;
+		}
+		const handled = handle(request, response, options.app, lifetime.signal);
+		activeRequests.add(handled);
+		void handled.then(
+			() => activeRequests.delete(handled),
+			() => {
+				activeRequests.delete(handled);
+				response.destroy();
+			},
+		);
 	});
 	server.headersTimeout = 15_000;
 	server.requestTimeout = 15_000;
 	server.listen(options.port ?? 3_004, options.hostname);
+	const listening = once(server, "listening").then(() => undefined);
+	let closing: Promise<void> | undefined;
 	return {
 		server,
+		listening,
 		stop() {
-			lifetime.abort();
-			return new Promise<void>((resolve, reject) => {
-				server.close((error) => {
-					if (
-						!error ||
-						(error as NodeJS.ErrnoException).code === "ERR_SERVER_NOT_RUNNING"
-					)
-						void Promise.resolve()
-							.then(() => options.close?.())
-							.then(resolve, reject);
-					else reject(error);
+			closing ??= Promise.resolve().then(async () => {
+				lifetime.abort();
+				// Wait for a pending bind before closing. Startup observes bind failures.
+				await listening.catch(() => undefined);
+				const listenerClosed = new Promise<void>((resolve, reject) => {
+					server.close((error) => {
+						if (
+							!error ||
+							(error as NodeJS.ErrnoException).code === "ERR_SERVER_NOT_RUNNING"
+						)
+							resolve();
+						else reject(error);
+					});
+					server.closeAllConnections();
 				});
-				server.closeAllConnections();
+				// Disconnecting a socket doesn't finish the handler's outstanding I/O.
+				try {
+					await listenerClosed;
+				} finally {
+					await Promise.allSettled(activeRequests);
+				}
+				await options.close?.();
 			});
+			return closing;
 		},
 	};
 }

@@ -333,6 +333,7 @@ test("plan consumes the original RuntimeHost artifact and rejects invalid input 
 			"redeploy.sh",
 			"redeploy-evidence.ts",
 			"configuration-source-preflight.ts",
+			"configuration-mount.ts",
 			"active-codex-trial.ts",
 			"configuration-binding-guard.ts",
 			"private-input.ts",

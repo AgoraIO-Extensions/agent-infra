@@ -4,6 +4,18 @@
   "required": ["images", "secrets", "publicOrigin", "directory", "scheduling", "resources", "quota", "postgres", "ingress", "migrations", "encryption", "worker"],
   "allOf": [{"if": {"properties": {"operations": {"properties": {"enabled": {"const": true}}}, "configuration": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}}, "required": ["configuration"]}, "then": {"required": ["configuration"], "properties": {"configuration": {"required": ["operations"], "properties": {"operations": {"required": ["configuration.json"]}}}}}}],
   "properties": {
+    "evaluationStorage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "bindingId": {"type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$"},
+        "runtimeSecretName": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"}
+      },
+      "if": {"properties": {"enabled": {"const": true}}},
+      "then": {"required": ["bindingId", "runtimeSecretName"]}
+    },
     "workloadNamespace": {"type": "string", "maxLength": 63, "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
     "workspaceCheckpointProfile": {
       "type": ["object", "null"], "additionalProperties": false,
@@ -51,6 +63,14 @@
       "then": {"required": ["origin", "secretRef"]},
       "allOf": [{"if": {"required": ["bootstrapPrepareIds"]}, "then": {"properties": {"enabled": {"const": true}, "publicationIds": {"maxProperties": 0}}}}]
     },
+    "connectionHistoricalRevocationReceiptBundle": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "required": ["configMapName", "contentDigest"],
+      "properties": {
+        "configMapName": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"},
+        "contentDigest": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    },
     "personalRelayKeyMetadataSecretRef": {
       "type": ["object", "null"],
       "additionalProperties": false,
@@ -66,6 +86,7 @@
       "type": ["object", "null"], "additionalProperties": false, "required": ["publicationIds", "sourceNetwork"],
       "properties": {
         "publicationIds": {"type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true, "items": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$"}},
+        "rollbackPublicationIds": {"type": "array", "minItems": 4, "maxItems": 4, "uniqueItems": true, "items": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$"}},
         "sourceNetwork": {
           "type": "object", "additionalProperties": false, "required": ["address", "prefixLength"],
           "properties": {"address": {"type": "string"}, "prefixLength": {"type": "integer", "minimum": 1}},
@@ -325,7 +346,15 @@
       "additionalProperties": false,
       "properties": {
         "enabled": {"type": "boolean"},
-        "configurationFile": {"type": "string", "pattern": "^/"}
+        "configurationFile": {"type": "string", "pattern": "^/"},
+        "storageCredentialsSecretRef": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"}
+          }
+        }
       }
     },
     "wecom": {
@@ -397,6 +426,7 @@
       "required": ["enabled", "architecture", "legacyUnplaced"],
       "properties": {
         "enabled": {"type": "boolean"},
+        "manageAdmissionPolicy": {"type": "boolean"},
         "compute": {"type": "string", "enum": ["eci", "acs"]},
         "architecture": {"type": "string", "enum": ["amd64", "arm64"]},
         "legacyUnplaced": {"type": "string", "enum": ["retain-until-lifecycle", "reject"]}
@@ -464,6 +494,23 @@
         "adminSecret": {"type": "string"},
         "initializationSecret": {"type": "string"},
         "dashboardTlsKeyOnVolume": {"type": "boolean"},
+        "tlsSecretRef": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"}
+          }
+        },
+        "tlsReadOnly": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["user", "database"],
+          "properties": {
+            "user": {"type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$"},
+            "database": {"type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$"}
+          }
+        },
         "bootstrapInstallationId": {"type": "string", "pattern": "^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$"}
       }
     },
@@ -513,7 +560,7 @@
         "images": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"}},
         "retainedGroups": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"$ref": "#/properties/imageCaches/properties/groups/items"}},
         "extraImages": {"type": "array", "maxItems": 25, "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"}},
-        "groups": {"type": "array", "maxItems": 94, "items": {"type": "array", "minItems": 2, "maxItems": 4, "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"}}}
+        "groups": {"type": "array", "maxItems": 98, "items": {"type": "array", "minItems": 2, "maxItems": 4, "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"}}}
       }
     }
   }

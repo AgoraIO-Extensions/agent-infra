@@ -148,10 +148,18 @@ flowchart LR
 变更随 chart values/私有输入进入同一 release 记录，应用不再依赖 Helm 外的脚本对配置 Secret 做原地替换。
 数据库和 Directory 的迁移由同一 release 的启用 hooks 按既定顺序执行。
 
-该部署单元的安装和升级唯一使用 `helm upgrade --install agent-infra ... --namespace agent-infra --atomic --wait`，
-保持 Platform 与 Directory 的迁移 hooks 开启；不得通过 `--no-hooks`、`--post-renderer`、`--reuse-values`、
-临时 `--set` 或对 release 对象执行 `kubectl patch/replace` 绕过 chart。生产切换前使用独立验收 host，切换到
+该部署单元的常规安装和升级唯一使用 `helm upgrade --install agent-infra ... --namespace agent-infra --atomic --wait`，
+保持 Platform 与 Directory 的迁移 hooks 开启。禁止通过 `--post-renderer`、`--reuse-values`、临时 `--set`
+或对 release 对象执行 `kubectl patch/replace` 绕过 chart。生产切换前使用独立验收 host，切换到
 生产 host 必须是具名 owner 窗口中的显式步骤，且以当前 cluster/namespace/release/source/CAS 回读为准。
+
+仅[工作流 Spec §10.3.3](SPEC-ai-native-development-workflow.md#1033-标准模板发布的管理员准备与前进发布)
+的管理员准备可沿受保护执行器的固定入口使用 `--no-hooks`，保留 `--atomic --wait`。
+该入口只升级当前已部署的同一 release，保持 App 版本、source、镜像 Digest（含 SDK）、API/Worker 配置和迁移历史不变。
+Plan 冻结已部署 revision、来源、已应用迁移证据和实际写集，Apply 在首笔写入前逐项复核。
+存在待执行迁移或必须运行的其他 hooks，或无法确认来源或迁移历史时拒绝。
+升级及原子失败回退的实际写入仅限受审的 Web 管理员 Exact 入口、对应 Web 滚动及必要的 Helm revision 记录。
+回退目标及写集须在首笔写入前确认。调用方只选择受审用途，执行器固定命令及参数。
 
 本部署单元与旧的 `agent-infra-d-ws-1103` lane 并行存在一段受控窗口。用户已确定 A1：切换不迁移旧 lane 的
 数据库、Agent、Session、消息、快照或 PVC；用户在新 lane 重新登录并重新创建资源。旧 lane 停用后保留 3–7 天，
@@ -1156,6 +1164,44 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
 本契约不授予数据删除或破坏性迁移权限。历史与实施交接见
 [ADR: Session-owned Sandbox](../adr/0017-session-owned-sandbox-isolation.md)。
 
+##### 生产 Session 算力恢复存量只读投影
+
+生产发布、显式回滚或失败恢复将收窄原 Codex Paseo SDK Session 算力的恢复条件时，受保护的
+生产部署执行器须读取按原计划限定的恢复存量。原分配继续使用原算力、镜像、`resourceConfigurationHash`、
+Sandbox、授权、代次、fence 和卷或检查点。目标部署只决定新分配；存量恢复所需准入与容量必须使用
+原绑定的真实、仍有效且精确匹配的批准。投影只提供事实，采用或撤去恢复条件仍由受保护执行器按原门禁办理。
+
+- 沿[开发工作流 §10.3](SPEC-ai-native-development-workflow.md#103-生产部署执行器)现有生产 TLS
+  通道与专用身份增加用途隔离的只读操作。服务端校验当前身份、用途、安装及受保护来源。Plan 在只读
+  查询前固定本次 run/attempt、集群及 namespace UID、已部署 revision/发布回执、操作及候选或回滚目标，
+  依据可独立核实的历史发布和真实容量来源限定具名集合，包含原 resource hash、算力配置、App source SHA
+  与不可变镜像 Digest。查询绑定上述输入及其摘要，最终 Plan 记录查询绑定及结果。Apply 回读原运行的
+  最终 Plan 及摘要，复核相同集合、适用的原审批、当前身份与有效性。服务端须核实受保护来源及集合归属，
+  仅有调用方签名、审批编号或自报 hash 不足以授权查询。跨安装、版本、计划、用途或批准范围的请求一律拒绝，
+  任何入口都不得提供任意 hash、用户、Agent 或 Session 枚举、正文、凭据、管理员 DB 访问或业务写入。
+- 对每组绑定分别报告 `allocation` 与 `writer` 的 `present | absent | unknown`，附计划与被查绑定、
+  权威来源的就绪配置或版本引用、可信观察时点及必要的脱敏原因。allocation 由 Platform DB 的一致只读快照
+  判定，匹配原分配与仍有恢复权的持久状态，不按 Pod 或运行中会话筛选。已 stopped 但仍可恢复、在途固定原
+  策略的分配均计入。只有覆盖所受影响的全部原绑定，且持久分配及原恢复关系均可明确排除，才返回
+  `absent`。原 source 按已持久的资源策略及原发布事实核对，不以当前 App source 代替；旧绑定或归属
+  无法解析且可能属于受影响范围时保留 `unknown`。
+- writer 指仍能使原算力的新分配、策略绑定或恢复写入生效的执行者。用 Platform DB 中实际写入路径的
+  分配、未决写入意图与有效 claim/fence，结合该路径现行的部署身份与实装配置回读，判断是否仍能接受写入。
+  包括滚动中仍有效的旧实例、可继续认领的生效配置或在途写入。确认仍有这种能力即为 `present`，即使当前
+  没有 allocation。只有权威准入和写入状态能排除所有该类写入时才为 `absent`；无 Pod、Pod 未就绪、
+  未见活跃 claim 或只看目标声明均不足以证明。缺少已采用的 TLS 读面、查询返回 404、超时、身份或绑定
+  漂移，或者副本的有效配置与结论不一致，执行器均视为 `unknown`。权威来源仍沿原 Store 及现有调谐路径。
+- 两类结论须对应同一受核实的配置/写入边界，跨就绪 API 副本的授权、版本及结论须一致。Apply 在首次
+  相关写入前按原 Plan 重查；已部署 revision、受查集合、写入资格或关键事实漂移时停止并重新规划。
+  收窄或移除原恢复条件要求两项均为 `absent`，且现有准入与写入 fence 能保证该结论到实际移除时仍有效，
+  包括滚动期间和原生 Helm 失败恢复目标。生产队列只串行部署，不能单独排除业务写入。若任一项为
+  `present`，只允许保留原恢复能力的目标；若为 `unknown` 或错误，必须拒绝依赖空存量的路径。审批
+  结果不能替代事实，原恢复路径自身的容量、准入与适用网络证据照常核对。
+
+现有 TLS 发布查询仅核对具名模板发布记录。受保护部署执行器、Platform API 与 Store 须实现上述
+计划约束、只读投影与写前复检。先沿原发布流程采用具备该能力的版本，安装时保留原恢复条件；
+回读所有就绪 API 副本均支持该操作后，后续计划才可依赖投影结论。现场验收仍按原发布流程办理。
+
 ##### 会话工作区检查点
 
 取舍见 [ADR-0060](../adr/0060-checkpoint-session-workspaces.md)。Pi 试点使用每 Pod 独占的 ECI
@@ -1183,6 +1229,16 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
   也要确认该轮的执行侧记录。平台确认序号后 Host 才报告该轮终态，平台持久化终态前复核该确认。
   超限是 [PRD §3](../prd/PRD-agent-platform-M1.md#3-agent-运行方式) 规定的例外：原轮结果照常
   发布并标记未保存，已确认序号不前进。其他写入失败沿原意图核实和重试，不能伪造已保存终态。
+- **隔离 ACK 功能验收。** [Pi Pod 丢失验收入口](../../deploy/ack/PI-CHECKPOINT-POD-LOSS.md)
+  只用于 p1 独占测试 Session。新分配的检查点 Host 以 Downward API 的实际 namespace 和 Pod UID
+  启用受保护的本地意图，Pi companion 无法挂载该 Host 临时卷。Worker 兼容未投影 namespace 的旧 Pod，
+  并拒绝已有投影的偏差。验收入口只接受当前可信投影。Host 在对应轮次的 Platform `saved` 确认后，
+  严格核对原 Agent、Session、Sandbox、代次、fence、执行、序号和 UID，最多等待一个短期时窗。
+  等待结束仍走原运行时响应与授权。原方从 [正式预览验收队列](SPEC-ai-native-development-workflow.md#10-安全与验证)
+  读取受保护配置登记的验收应用与单次样本。显式调度摘要绑定专用模式的首次 attempt 与同一受保护样本；
+  普通验收和复核继续原路径。专用阶段从本次密封归档取得只读连接，核对 p1 数据库的 TLS 服务身份。
+  Platform 持久保存的 Agent API 创建主体及 Session 主体须匹配该应用类型和稳定 ID。执行器在记录删除意图后再次核对原执行、检查点边界、有效时间和旧 Pod 绑定，
+  然后发出一次带旧 UID 和 resourceVersion 条件的无宽限 Pod 删除请求。恢复仍由生产 Worker 完成。
 - **归档与保留。** 已确认基线之后的轮次只上传变化文件和删除清单；达到部署规定的增量个数或
   累计体积阈值时合并为完整包。逻辑上只保留当前和上一个可恢复检查点。切换引用前须确认新链完整，
   只按固定版本条件清理两条恢复链都不再引用的对象。合并、清理或回写中断时，保留原引用并按
@@ -1634,6 +1690,65 @@ producer 与 consumer 对共享 strict Schema 的已知字段、固定顺序和�
 ModelCatalog 快照、凭据、运行授权及镜像缓存证明各自的期限和拒绝规则保持不变；
 模板目录就绪不证明这些门禁或真实业务已通过。本契约不延长候选 TTL，不新增定时器、
 服务、后台执行身份或权限。平台团队仍通过原正式预检和配置发布路径维护验证结论。
+
+##### 受保护生产预检的测量提交与恢复
+
+受保护生产 Apply 补测沿用现有持久 `preflight-results`、真实模型验证与容量采用流程。受保护预检工具
+与被测 App 分别固定来源。
+
+- **受保护预检工具。** 从受审执行器的完整、不可变源码提交加载执行入口及其进程间通信（IPC）、
+  持久 CAS 和唯一模型提交边界。工具持有提交所需的授权材料，所有可能产生模型效果的提交须经过
+  该边界。禁止从被测 App checkout 启动缺少该持久提交协议的旧模型 runner。
+- **被测 App / Runtime。** 独立固定 App 完整源码提交、被测镜像 Digest、协议和配置。固定的 App 来源
+  提供经核实的纯规划与渲染，以及原验证回执和正式采用所用的校验。模型提交前须核实实际运行镜像与配置
+  的绑定，并验证实际被测 Runtime API 兼容本次提交、响应及原结果查询。兼容的已发布 App 可用新工具
+  验证。仅升级工具且测量语义相同时，可继续使用同一 App 与镜像，沿用原语义 tuple 和提交记录。
+
+Plan 和受保护证据分别绑定工具的完整来源与被测 App 的源码、镜像、协议和配置。Apply 须核实实际加载的
+工具来源及实际被测绑定与原 Plan 一致，再沿原意图保留两个来源的证据。工具来源仅用于执行溯源。
+验证与容量回执中的 App source 和镜像 Digest 必须指向实际被测对象，禁止用工具 SHA 代填 App source。
+候选验证回执仍按本节前述 strict Schema、原绑定、新鲜度及正式采用步骤核验。
+
+现有存储的成功归档与执行目录中的本地提交意图仅各自证明原有事实，无法独立提供跨运行提交权或对账能力。
+
+1. 每项实际测量按版本化、规范化语义 tuple 定位。至少包括目标 cluster/namespace UID 与安装身份、
+   模板及验证用途、被测 App source、不可变镜像 Digest、Driver/协议/transport、实际 Agent/Session 算力、
+   resource hash、影响结果的资源预算与容量/模型验证输入的受信配置绑定。分别匹配 ECI 与 ACS 及各自
+   实测证据。workflow run/attempt、目录、Job、nonce、时间、执行器代码 SHA、批准引用或授权轮换属于
+   尝试或溯源信息，不能给同一测量发出第二次提交权。变更 tuple 只用于原发布计划按真实语义需要的
+   不同测量；新测量不能替代、冲销或读取原未知调用。
+2. 在启动可能发起模型请求的 Job 或验证执行前，以比较并交换（CAS）在 `preflight-results` 原子
+   登记该 tuple 的提交意图及唯一尝试。先固定原 Plan、适用的有效批准、实际受保护调用身份和授权修订、
+   原 workflow run/attempt、预先确定的验证执行标识及可查原证据的受保护指针。开始实际执行后，
+   在任何可能产生模型效果的提交前，按同一意图以 CAS 补记已核实的 Job、实例 UID、验证 Session、
+   请求摘要及操作 ID。发送者须回读已提交的原绑定且仍持唯一发送资格，才可发送一次。
+   若 Host Session Ref 只能从接受响应取得，得到原接受结果后再核对并补存引用。
+   CAS 冲突或响应丢失先回读原记录；发送资格不明时停止。并发执行器只查原尝试，租约到期、Job 替换
+   或流程重启不转移一次性发送权。Plan 和独立只读命令不登记意图或提交模型请求。
+3. 接受事实、原身份/指针及完整终态证据沿原意图做受保护、版本化的 CAS 持久化。成功须保存现有采用
+   所需的验证、实际模型及终态和容量文件与绑定，然后走原成功归档和采用流程。已确认失败也须保存
+   原终态，部分证据保持原状态；已接受或终态失败不能按提交前失败重试。原 Job 和证据生命周期必须
+   支持原结果核实，或在清理前持久化可由原身份读取的等价证据；证据缺失仍保留 `unknown`，不得
+   从清理、超时、找不到 Pod 或丢失响应推断未提交。意图与结果记录只保存核实所需的标识、摘要和受保护
+   证据，不保存签名私钥、token、模型凭据或会话正文；公开回执只记录脱敏结论。
+4. 新 Plan 或 workflow 按同一 tuple 先回读未决及已完成记录。崩溃、网络中断、CAS 回写丢失或读面
+   不可用时，只对账原请求。查询必须重新验证当前读权限和原身份/目标绑定；原授权到期、撤销或无法重新
+   验证时，保留原 `unknown`，新的有效审批或凭据不解除它。只有权威证据能确认受理前失败、未产生
+   模型效果且原发送者不能迟到发送，才可在同一 tuple 下经 CAS 结清该次尝试并有界重试。无此证据，禁止换 key、
+   目录或 Job 重发。已结清的测量如依原有效期规则需新一轮验证，须沿同一 tuple 的 CAS 记录关联上一轮，
+   并满足当前原门禁。
+5. 不得把未解决意图按成功归档的期限或容量策略淘汰。持久存储缺空间、不可读或版本冲突不能核实
+   时，不得发起测量。旧成功归档仍按原规则验证。
+6. 切换沿原生产队列执行。在开放新协议的发送资格前，须在实际受保护的模型提交边界确认旧执行器、
+   已领到旧发送资格的作业及按固定旧源码重试的运行均已无法提交，同时保留已授权的原结果查询。
+   切换须覆盖仍在途的原提交，单凭发布新源码、停止当前 workflow 或获得原审批均不足以证明旧发送资格已失效。
+7. 切换时按原受保护 run/attempt，结合可核实的原 Plan、固定源码、适用的作业与结果证据，对账所有
+   可能与待测 tuple 重叠的旧测量。对可识别的原尝试，沿同一 tuple 和原指针在 `preflight-results`
+   持久记录其结果或未决状态。若原运行可能已提交且剩余证据无法确认结果，例如临时意图丢失且没有
+   成功归档，能归属的原尝试保持 `unknown`。不能排除旧提交或精确归属时，将受影响范围记为
+   `unknown`，阻止该范围内的 tuple 取得首次发送资格。
+   旧发送资格失效后，每个 tuple 仍须先完成上述对账。可信历史排除旧尝试，或原尝试按本节可靠结清
+   后，才可按新协议和原门禁取得发送资格。空存储、缺失旧归档或重新批准均不能作为此依据。
 
 #### 10.4.2 标准模板自动发布
 
@@ -5197,12 +5312,15 @@ I/O；已保存 result_ready 的评分 outbox 完成控制收口，但意图仍�
 
 启用实验时，私有 API 配置在 `apiInput.evaluation` 增加每次读取并严格解析的 `loadExperimentPolicy`。
 Worker 私有模块导出 `evaluationPolicy = { data: loadPolicy, experiment: loadExperimentPolicy }`，供
-现有 Conversation Worker 当前用途复核；`workloadInput.evaluationScoring` 使用同一 storage、
-`loadDataPolicy: loadPolicy`、`loadExperimentPolicy`、directory、已有部署 ModelCatalog adapter 与
-Worker decryptor，并显式配置 taskPolicy、batchSize、leaseMs 和 retryDelayMs。该配置经原
-`deployment-entry.ts`/Workload 装配进入同进程独立有界评分轮询（最多一个在途批次，不阻塞 Workload
-调谐；关闭时停止新 claim、取消模型传输并等待自身在途操作），不新增部署服务、凭证类型或默认值；启动应先调用
-两个 policy loader，非法输入启动失败，运行时读取失败拒绝新访问，DB 清理继续履行已固化义务。
+Conversation Worker 与评分 Store 复核当前用途。`workloadInput.evaluationScoring` 显式提供获准评分的
+ModelCatalog adapter（`catalog`）与 `batchSize`、`leaseMs`、`retryDelayMs`。生产入口从
+`workloadInput.evaluation.storage` 复用本节定义的 Eval 存储实例，由清理 Worker 持有 `closeStorage`。
+生产入口在启动时读取并校验两份政策，评分 Store 在运行时继续读取当前政策。评分与 Conversation Worker
+复用进程内的 Platform DB 配置、用户目录、Relay issuer 和 Key 解密器，Relay 服务目录由 Workload Worker
+提供。评分独立有界轮询，最多一个在途批次。关闭时停止新 claim、取消模型传输并等待在途批次结束，
+随后由 Workload Worker 释放 Relay 服务目录、由清理 Worker 释放 Eval 存储。运行时政策不可读时拒绝新访问，
+DB 清理继续履行已固化义务。进程在所有 Worker 排空后关闭评分共用的用户目录连接池。
+省略 `workloadInput.evaluationScoring` 时关闭评分轮询。
 
 #### 18.4.2 版本、对象与任务绑定
 
@@ -5681,8 +5799,9 @@ main 提交的 `deploy/ack/chart`，values 来自部署仓库的环境数据与�
 标签、release/CAS、镜像 Digest、迁移历史和 hooks 的检查，再按 [§4.1.1](#411-正式-helm-native-部署单元) 的 Helm 参数与 hooks 约束升级
 `agent-infra` release；具体用法见[生产部署执行器说明](../../deploy/ack/PRODUCTION-DEPLOY.md)。
 
-生产迁移 hooks 必须保持启用；Platform 与 Directory 的迁移在应用 rollout 前按 chart 声明执行。升级失败由 Helm 的
-`--atomic` 恢复该 release 的上一版；owner 仍须回读 release、Pod、镜像、配置 Secret UID/RV 和迁移状态，不能把
+生产安装与升级按 chart 声明在应用 rollout 前执行 Platform 与 Directory 迁移 hooks。
+仅 [§4.1.1](#411-正式-helm-native-部署单元) 的管理员准备适用固定例外，并按该条款核对升级和原子回退的写入范围。
+升级失败由 Helm 的 `--atomic` 恢复该 release 的上一版；owner 仍须回读 release、Pod、镜像、配置 Secret UID/RV 和迁移状态，不能把
 rollback 当作旧 lane 数据恢复。当前 lane 的 A1 数据不进入新 release，旧 lane 停用后的 3–7 天保留窗口由单独的
 下线流程负责。任何需要生产 host、DNS、外部 Connection 或业务验收的步骤都属于现场 owner 门禁，不由源码 PR 代签。
 

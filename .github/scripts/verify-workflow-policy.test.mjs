@@ -28,6 +28,28 @@ test("accepts the complete trusted workflow set", async () => {
   assert.deepEqual(validateWorkflowDocuments(await actualWorkflows()), []);
 });
 
+test("HCI deployment refuses extra entry points and unprotected execution", async () => {
+  const original = await actualWorkflows();
+  for (const mutate of [
+    (w) => { w.on.push = {}; },
+    (w) => { w.on.workflow_dispatch.inputs.values = {type: "string"}; },
+    (w) => { w.concurrency["cancel-in-progress"] = true; },
+    (w) => { w.jobs.supplier.if = "true"; },
+    (w) => { delete w.jobs.supplier.needs; },
+    (w) => { w.jobs.preflight.steps.at(-1).run = "true"; },
+    (w) => { w.jobs.preflight.steps.at(-1).env.GITHUB_TOKEN = "${{ secrets.ADMIN_TOKEN }}"; },
+    (w) => { w.jobs.preflight.permissions.actions = "write"; },
+    (w) => { w.jobs.supplier.environment = "production"; },
+    (w) => { w.jobs.supplier.permissions["id-token"] = "write"; },
+    (w) => { w.jobs.supplier.steps[0].with.ref = "${{ inputs.candidate }}"; },
+    (w) => { w.jobs.supplier.steps.at(-1).env.SERVICE_AUTH = "${{ secrets.HCI_SERVICE_AUTH }}"; },
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["deploy-agents-anywhere-hci.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("HCI supplier deployment")));
+  }
+});
+
 test("preview builds require main admission, verified SHA, and isolated permissions", async () => {
   const original = await actualWorkflows();
   for (const mutate of [
@@ -705,6 +727,12 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     ["changed plan command", (w) => { plan(w).run += " --verbose"; }],
     ["GitHub Secret", (w) => { plan(w).env.KUBECONFIG_DATA = "${{ secrets.KUBECONFIG }}"; }],
     ["new command", (w) => { w.on.workflow_dispatch.inputs.command.options.push("destroy"); }],
+    ["unreviewed administrator arguments", (w) => { w.on.workflow_dispatch.inputs.publication_prepare.type = "string"; }],
+    ["administrator preparation without plan binding", (w) => { delete w.jobs.plan.outputs.publication_prepare; }],
+    ["administrator preparation skips approval", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace("&& !inputs.publication_prepare", ""); }],
+    ["forward publication with raw target input", (w) => { w.on.workflow_dispatch.inputs.publication_forward.type = "string"; }],
+    ["forward publication without plan binding", (w) => { delete w.jobs.plan.outputs.publication_forward; }],
+    ["forward publication skips approval", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace("&& !inputs.publication_forward && needs.plan.outputs.approval_required", "&& needs.plan.outputs.approval_required"); }],
     ["changed production queue", (w) => { w.concurrency.group = "production-other"; }],
     ["cancel an active deployment", (w) => { w.concurrency["cancel-in-progress"] = true; }],
     ["apply waits for its own workflow", (w) => { w.jobs.apply.concurrency = {group: "deploy-production"}; }],
@@ -750,6 +778,26 @@ test("keeps isolated maintenance on protected main and the original 4405 queue",
   const workflows = await actualWorkflows();
   workflows["ci.yml"].jobs.ci.environment = "ack-4405-maintenance";
   assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("4405 Environment")));
+});
+
+test("isolated receivers cannot widen their operations, source, material access or write queue", async () => {
+  const original = await actualWorkflows();
+  for (const mutate of [
+    (workflow) => { workflow.on.push = {}; },
+    (workflow) => { workflow.on.workflow_dispatch.inputs.namespace = { type: "string" }; },
+    (workflow) => { workflow.jobs.receiver.if = workflow.jobs.receiver.if.replace(" && github.ref_protected", ""); },
+    (workflow) => { workflow.jobs.receiver.permissions.actions = "write"; },
+    (workflow) => { workflow.jobs.receiver.steps[2].with.repository = "fork/agent-infra"; },
+    (workflow) => { workflow.jobs.receiver.steps[4].env.KUBECONFIG = "${{ secrets.PRODUCTION_KUBECONFIG }}"; },
+    (workflow) => { workflow.concurrency["cancel-in-progress"] = true; },
+    (workflow) => { workflow.concurrency.group = "${{ github.run_id }}"; },
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["restore-ack-4438-receivers.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("Isolated ACK receivers")));
+  }
+  original["ci.yml"].jobs.ci.environment = "ack-4438-receivers";
+  assert.ok(validateWorkflowDocuments(original).some((error) => error.includes("receiver Environment")));
 });
 
 test("p1 status accepts only trusted protected main and a read-only executor on the preview identity", async () => {
@@ -814,6 +862,7 @@ test("p1 protects source preparation, input publisher, cluster writes and explic
     ["parent receipt includes private files", w => { w.jobs.prepare.steps[3].with.path = "${{ runner.temp }}"; }],
     ["source upload action changed", w => { w.jobs.prepare.steps[3].uses = "actions/upload-artifact@" + "1".repeat(40); }],
     ["prepare prints raw release", w => { w.jobs.prepare.steps.at(-1).run += "cat preview-release.json"; }],
+    ["a default fault sample would change ordinary p1 accept", w => { w.on.workflow_dispatch.inputs.pi_checkpoint_sample_sha256.default = "a".repeat(64); }],
     ["publisher obtains apply identity", (_, writer) => { writer.jobs.publish_inputs.environment = "preview"; }],
     ["publisher silently skips invalid confirmations", w => { w.jobs.write.if = w.jobs.write.if.replace("inputs.command == 'destroy'", "inputs.command == 'destroy' && inputs.confirm_slot == 'p1'"); }],
     ["publisher skips image result", w => { w.jobs.write.if = w.jobs.write.if.replace("needs.prepare.result == 'success'", "true"); }],

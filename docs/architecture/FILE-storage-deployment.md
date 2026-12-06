@@ -66,6 +66,23 @@ Platform API 通过 `PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE` 指向部�
 - 配置错误返回 `PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_INVALID`，可附带静态字段名；日志、错误和测试不得回显配置值、路径或令牌。
 - 部署模块也可以直接导出 `apiInput.files`。显式端口与环境配置只能二选一，同时提供时以 `PLATFORM_FILES_DUPLICATE` 拒绝。
 
+ACK 可在 `files.enabled: true` 时设置 `files.storageCredentialsSecretRef.name`，引用
+Platform API 所在 namespace 已供应的具名 Secret。Secret 的两个键分别为
+`file-api-credentials.json` 和 `checkpoint-api-credentials.json`，都遵循上述凭据 JSON 格式。
+`file-deployment.json` 继续走既有配置来源，`storage.credentialsFile` 设为
+`/var/run/agent-infra/file-storage/file-api-credentials.json`。如声明 `checkpoints`，
+`checkpoints.credentialsFile` 设为 `/var/run/agent-infra/file-storage/checkpoint-api-credentials.json`。
+这两个文件只读挂载到 Platform API，缺少 Secret 或键时 Pod 无法挂载，配置引用或内容无效时
+API 拒绝启动。发布方在 namespace 就绪后、启用 API 文件数据面前独立供应此 Secret。第一阶段
+bootstrap 可先创建 namespace。部署前先核对候选和回退清单中的 Secret 引用，再核对具名
+Secret 的所需键。启用此引用时，两份清单中同 namespace 的 Worker 都须挂载由 chart 管理的
+只读、不可变配置 Secret。会话 OAuth、Connection 安装、Workload 服务令牌和镜像拉取的引用
+须可从挂载配置的字面量或本地常量读出。镜像拉取引用也可由已绑定的 `workloadInput` 在模块
+顶层一次性用字面量设置 `policy.imagePullSecretName`。既有文件交换 origin 和 egress 赋值仍适用。
+门禁拒绝无法静态确定的引用。Bootstrap 材料与 ACK 输入采集均不携带其数据。凭据经部署供应链
+交付，不写入 Git 或共享预览输入归档。更换凭据时用新的 Secret 名触发 API 滚动，使文件数据面
+在启动时重新加载。
+
 文件 Actor 在每次交换时通过与浏览器会话相同的当前身份映射（部署对象暴露的 `resolveCurrentIdentity`）重新从 LDAP 当前目录与 Platform 停用状态解析，不复用浏览器会话或请求中的旧身份；目录、停用记录或组织快照查询失败时拒绝请求，停用账户以 `accountStatus: "disabled"` 拒绝。
 
 附件和结果文件数据面只接受平台路径和 `X-Platform-File-Grant` Header。浏览器同时携带当前会话；Worker 同时携带服务身份。S3 签名地址仅用于平台内部上传，不返回给用户或 Runtime。

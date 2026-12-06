@@ -1,5 +1,14 @@
+{{- $fileStorageCredentials := and .Values.files.enabled .Values.files.storageCredentialsSecretRef }}
 {{- $maintenance := .Values.maintenanceTerminal | default dict -}}
 {{- if not .Values.bootstrap.databaseOnly }}
+{{- with $fileStorageCredentials }}
+{{- $manual := $.Values.connectionManualInstallation | default dict }}
+{{- /* Worker projects these references into the Sandbox after the chart is installed. */}}
+{{- $sandboxSecretNames := list (dig "hostTlsSecretRef" "name" "" $manual) (dig "workerCaSecretRef" "name" "" $manual) }}
+{{- if or (has .name (values $.Values.secrets)) (eq .name (include "agentInfra.apiConfigurationSecret" $)) (eq .name (include "agentInfra.workerConfigurationSecret" $)) (and $.Values.chartSecrets.enabled (hasKey $.Values.chartSecrets.items .name)) (and $manual.enabled (has .name $sandboxSecretNames)) }}
+{{- fail "files.storageCredentialsSecretRef requires a dedicated external Secret" }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:{{ include "ack.workloadNamespaceField" $ }}
@@ -58,8 +67,22 @@ spec:
       {{- $callbackHostCa := and $callbackAuth $manualInstall.enabled $manualInstall.hostCaSecretRef }}
       {{- $oidcClient := $platformApi.oidcClientSecretRef }}
       {{- $nativeMetadata := .Values.worker.nativeMetadataGateway | default dict }}
-      {{- if or $skillHub.enabled $callbackAuth }}
+      {{- $historicalReceiptBundle := .Values.connectionHistoricalRevocationReceiptBundle }}
+      {{- if or $skillHub.enabled $callbackAuth $historicalReceiptBundle }}
       initContainers:
+        {{- if $historicalReceiptBundle }}
+        - name: connection-historical-receipt-bundle
+          image: {{ .Values.images.api | quote }}
+          command: ["node", "/app/dist/connection-historical-revocation-bundle.mjs"]
+          args: ["materialize", "/run/agent-infra/connection-historical-receipt-source", "/run/agent-infra/connections", "$(HISTORICAL_RECEIPT_BUNDLE_DIGEST)"]
+          env:
+            - {name: HISTORICAL_RECEIPT_BUNDLE_DIGEST, value: {{ $historicalReceiptBundle.contentDigest | quote }}}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}
+          resources: {{ toYaml .Values.resources.api | nindent 12 }}
+          volumeMounts:
+            - {name: connection-historical-receipt-source, mountPath: /run/agent-infra/connection-historical-receipt-source, readOnly: true}
+            - {name: connection-historical-receipt-files, mountPath: /run/agent-infra/connections}
+        {{- end }}
         {{- if $callbackAuth }}
         # Secret projections are root-owned; the forwarder requires UID 1000/0600.
         - name: connection-callback-auth
@@ -173,6 +196,9 @@ spec:
             {{- if .Values.files.enabled }}
             - {name: PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE, value: {{ .Values.files.configurationFile | quote }} }
             {{- end }}
+            {{- if $fileStorageCredentials }}
+            - {name: PLATFORM_API_FILE_STORAGE_CREDENTIALS_PROJECTED, value: "true"}
+            {{- end }}
             {{- if .Values.operations.enabled }}
             - {name: AGENT_INFRA_OPERATIONS_CONFIG_FILE, value: /var/run/agent-infra/operations/configuration.json}
             - name: AGENT_INFRA_OPERATIONS_NAMESPACE
@@ -204,6 +230,12 @@ spec:
             - {name: template-publication, mountPath: /var/run/agent-infra/template-publication, readOnly: true}
             {{- end }}
             - {name: api-configuration, mountPath: /app/deployment, readOnly: true}
+            {{- if $fileStorageCredentials }}
+            - {name: file-storage-credentials, mountPath: /var/run/agent-infra/file-storage, readOnly: true}
+            {{- end }}
+            {{- if $historicalReceiptBundle }}
+            - {name: connection-historical-receipt-files, mountPath: /run/agent-infra/connections/history, subPath: history, readOnly: true}
+            {{- end }}
             {{- if .Values.personalRelayKeyMetadataSecretRef }}
             - {name: personal-relay-key-metadata, mountPath: /var/run/agent-infra/personal-relay-key, readOnly: true}
             {{- end }}
@@ -242,6 +274,13 @@ spec:
             - {name: publication-tmp, mountPath: /tmp}
         {{- end }}
       volumes:
+        {{- if $historicalReceiptBundle }}
+        - name: connection-historical-receipt-source
+          configMap:
+            name: {{ $historicalReceiptBundle.configMapName | quote }}
+            defaultMode: 292
+        - {name: connection-historical-receipt-files, emptyDir: {}}
+        {{- end }}
         {{- if and .Values.automaticTemplatePublication.enabled .Values.automaticTemplatePublication.clusterTLS }}
         - name: publication-ca
           configMap: {name: {{ .Values.automaticTemplatePublication.clusterTLS.caConfigMapName | quote }}, items: [{key: ca.crt, path: ca.crt}]}
@@ -276,6 +315,14 @@ spec:
             items: [{key: service-token, path: service-token}]
         {{- end }}
         - {name: api-configuration, secret: {secretName: {{ include "agentInfra.apiConfigurationSecret" . }}}}
+        {{- with $fileStorageCredentials }}
+        - name: file-storage-credentials
+          secret:
+            secretName: {{ .name | quote }}
+            items:
+              - {key: file-api-credentials.json, path: file-api-credentials.json}
+              - {key: checkpoint-api-credentials.json, path: checkpoint-api-credentials.json}
+        {{- end }}
         {{- with .Values.personalRelayKeyMetadataSecretRef }}
         {{- include "agentInfra.personalRelayKeyMetadataVolume" . | nindent 8 }}
         {{- end }}

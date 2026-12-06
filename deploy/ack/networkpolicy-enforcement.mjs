@@ -18,6 +18,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
+import { fileStorageSecrets, verifyFileStorageSecret } from "./file-storage-secret.ts";
+import { postgresHbaName, postgresHbaVolume } from "./postgres-hba.ts";
 import { privateJson } from "./private-input.ts";
 import { configurationMount, validateConfigurationSourceBindings, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { workerNetworkFields } from "./chart/files/worker-network-fields.mjs";
@@ -379,6 +381,61 @@ export function observedSessionComputes(documents, namespace) {
 		!policy.status?.typeChecking?.expressionWarnings?.length ? admitted : ["eci", "acs"];
 }
 
+function postgresBootstrapPod(statefulSet, hba) {
+	const pod = statefulSet.spec.template.spec;
+	const [pg] = pod.containers;
+	const data = { name: "data", mountPath: "/var/lib/postgresql/data" };
+	const mounts = [data];
+	const volumes = [];
+	const args = [];
+	const configured = pod.volumes ?? [];
+	if (!Array.isArray(configured)) return false;
+
+	const initialization = configured.find((volume) => volume.name === "initialization");
+	if (initialization) {
+		const secretName = initialization.secret?.secretName;
+		if (typeof secretName !== "string" || !namePattern.test(secretName)) return false;
+		volumes.push({ name: "initialization", secret: { secretName, items: [{ key: "01-roles.sql", path: "01-roles.sql" }] } });
+		mounts.push({ name: "initialization", mountPath: "/docker-entrypoint-initdb.d", readOnly: true });
+	}
+
+	const tls = configured.find((volume) => volume.name === "postgres-tls");
+	if (tls) {
+		const secretName = tls.secret?.secretName;
+		if (typeof secretName !== "string" || !namePattern.test(secretName) || pod.securityContext?.fsGroup !== 999) return false;
+		const path = "/var/run/agent-infra/postgres-tls";
+		volumes.push({ name: "postgres-tls", secret: { secretName, defaultMode: 0o640, items: [
+			{ key: "tls.crt", path: "tls.crt" },
+			{ key: "tls.key", path: "tls.key" },
+		] } });
+		mounts.push({ name: "postgres-tls", mountPath: path, readOnly: true });
+		args.push("-c", "ssl=on", "-c", `ssl_cert_file=${path}/tls.crt`, "-c", `ssl_key_file=${path}/tls.key`);
+	}
+
+	if (hba) {
+		if (!tls || !postgresHbaVolume(hba, statefulSet)) return false;
+		const path = "/var/run/agent-infra/postgres-hba";
+		volumes.push({ name: "postgres-hba", configMap: { name: postgresHbaName } });
+		mounts.push({ name: "postgres-hba", mountPath: path, readOnly: true });
+		args.push("-c", `hba_file=${path}/pg_hba.conf`);
+	}
+
+	const init = pod.initContainers ?? [];
+	if (!Array.isArray(init) || init.length > 1) return false;
+	if (init.length === 1 && !same(init[0], {
+		name: "dashboard-tls-key-mode",
+		image: pg.image,
+		imagePullPolicy: "IfNotPresent",
+		securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } },
+		command: ["/bin/sh", "-ec"],
+		env: [{ name: "PGDATA", value: "/var/lib/postgresql/data/pgdata" }],
+		args: ['key="$PGDATA/dashboard-tls/server.key"\nif [ -f "$key" ]; then chmod 0600 "$key"; fi\n'],
+		resources: { requests: { cpu: "5m", memory: "8Mi" }, limits: { cpu: "100m", memory: "32Mi" } },
+		volumeMounts: [data],
+	})) return false;
+	return !pg.command && same(pg.args ?? [], args) && same(pg.volumeMounts, mounts) && same(configured, volumes);
+}
+
 // The first Helm revision contains PostgreSQL, bootstrap Secrets and, when
 // enabled, the chart's Skill object storage. Helm stores hooks separately.
 function databaseBootstrap(documents) {
@@ -389,22 +446,23 @@ function databaseBootstrap(documents) {
 	if (byId.size !== documents.length) return false;
 	const service = byId.get("Service/" + postgres);
 	const stateful = byId.get("StatefulSet/" + postgres);
-	const pod = stateful?.spec?.template?.spec;
+	const hba = byId.get("ConfigMap/" + postgresHbaName);
+	const template = stateful?.spec?.template;
+	const pod = template?.spec;
 	const pg = pod?.containers?.[0];
 	if (service?.apiVersion !== "v1" || service.spec?.clusterIP !== "None" ||
 		!same(service.spec.selector, pgLabels) || !same(service.spec.ports, [{name: "postgres", port: 5432, targetPort: "postgres"}]) ||
 		stateful?.apiVersion !== "apps/v1" || stateful.spec?.serviceName !== postgres ||
 		!same(stateful.spec.selector, {matchLabels: pgLabels}) || !same(stateful.spec.template?.metadata?.labels, pgLabels) ||
 		pod?.automountServiceAccountToken !== false || pod.containers?.length !== 1 || pg?.name !== "postgres" ||
-		pg.command || pg.args || pg.readinessProbe?.exec?.command?.[0] !== "pg_isready" ||
-		!pg.volumeMounts?.some(m => m.name === "data" && m.mountPath === "/var/lib/postgresql/data") ||
+		pg.readinessProbe?.exec?.command?.[0] !== "pg_isready" ||
 		!stateful.spec.volumeClaimTemplates?.some(claim => claim.metadata?.name === "data") ||
-		pod.initContainers?.some(c => c.name !== "dashboard-tls-key-mode" || c.image !== pg.image)) return false;
+		!postgresBootstrapPod(stateful, hba)) return false;
 	const minio = "agent-infra-minio";
 	const storage = byId.get("Deployment/" + minio);
 	const hasStorage = !!storage && byId.has("Service/" + minio) && byId.has("PersistentVolumeClaim/" + minio);
 	return documents.every(doc => {
-		if (doc === service || doc === stateful) return true;
+		if (doc === service || doc === stateful || doc === hba) return true;
 		const labels = doc.metadata?.labels;
 		if (labels?.["app.kubernetes.io/name"] !== "agent-infra" || labels["app.kubernetes.io/managed-by"] !== "Helm") return false;
 		if (doc.apiVersion === "v1" && (doc.kind === "Secret" ||
@@ -423,6 +481,27 @@ function databaseBootstrap(documents) {
 	});
 }
 
+function rolloutFileStorageSecrets(documents, namespace, recovery) {
+	try {
+		return fileStorageSecrets(documents, namespace, recovery ? [recovery] : []);
+	} catch (error) {
+		fail(error?.message === "FILE_STORAGE_CREDENTIALS_ALIAS"
+			? "FILE_STORAGE_CREDENTIALS_ALIAS"
+			: "FILE_STORAGE_CREDENTIALS_INVALID");
+	}
+}
+
+function verifyRolloutFileStorage(target, recovery, namespace, kubectl) {
+	const references = rolloutFileStorageSecrets(target.documents, namespace, recovery?.documents);
+	for (const name of new Set(references.map(reference => reference.name))) {
+		try {
+			verifyFileStorageSecret(name, namespace, kubectl);
+		} catch {
+			fail("FILE_STORAGE_CREDENTIALS_UNAVAILABLE");
+		}
+	}
+}
+
 function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 	const documents = renderedDocuments(renderedManifest);
 	const workers = documents.filter(
@@ -434,6 +513,7 @@ function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 	if (rollout) {
 		if (documents.some(doc => doc.metadata?.namespace && doc.metadata.namespace !== namespace))
 			fail("RENDERED_MANIFEST_INVALID");
+		rolloutFileStorageSecrets(documents, namespace);
 		// Helm normally omits metadata.namespace; these cluster-scoped objects
 		// carry the release namespace in their names.
 		for (const doc of documents) {
@@ -465,11 +545,70 @@ function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 	};
 }
 
-const platformSessionNamespace = "agent-infra-preview-p1";
+const previewPlatformNamespace = "agent-infra-preview-p1";
+
+function previewPlatformOwnsAdmission(metadata) {
+	return metadata?.labels?.["app.kubernetes.io/managed-by"] === "agent-infra-preview-installer" &&
+		metadata?.annotations?.["meta.helm.sh/release-name"] === undefined &&
+		metadata?.annotations?.["agent-infra.agora.io/p1-platform"] === "p1";
+}
+
+function normalizedAdmissionSpec(object) {
+	const spec = structuredClone(object.spec);
+	const match = spec.matchConstraints ?? spec.matchResources;
+	// The API server defaults these on admissionregistration v1 objects.
+	if (match.matchPolicy === "Equivalent") delete match.matchPolicy;
+	for (const rule of match.resourceRules ?? []) if (rule.scope === "*") delete rule.scope;
+	return spec;
+}
+
+export function readPlatformAgentAdmissionV1(renderedManifest, namespace, kubectl) {
+	if (namespace !== previewPlatformNamespace) return undefined;
+	const name = namespace + "-agent-workload-eci";
+	const documents = renderedDocuments(renderedManifest);
+	// p1 reserves this pair for the platform even when the values overlay is missing.
+	if (documents.some((doc) =>
+		(doc.kind === "ValidatingAdmissionPolicy" && doc.metadata?.name === name) ||
+		(doc.kind === "ValidatingAdmissionPolicyBinding" &&
+			(doc.metadata?.name === name || doc.spec?.policyName === name))
+	)) fail("AGENT_ADMISSION_UNPROVEN");
+	const workers = documents.filter((doc) => doc.kind === "Deployment" &&
+		doc.spec?.template?.metadata?.labels?.["app.kubernetes.io/component"] === "platform-worker");
+	if (workers.length === 0) return undefined;
+	if (workers.length > 1) fail("RENDERED_MANIFEST_INVALID");
+	const { placement } = workerComputePlacementV1(workers[0].spec.template.spec);
+	if (!placement) return undefined;
+
+	try {
+		const expected = renderedDocuments(execFileSync("helm", [
+			"template", "agent-infra", fileURLToPath(new URL("./chart", import.meta.url)),
+			"--namespace", namespace, "--kube-version", "1.36.0",
+			"--show-only", "templates/agent-workload-eci.yaml",
+			"--set", `agentWorkloadScheduling.enabled=true,agentWorkloadScheduling.manageAdmissionPolicy=true,agentWorkloadScheduling.architecture=${placement.architecture}`,
+		], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "ignore"] }));
+		for (const [kind, resource] of [
+			["ValidatingAdmissionPolicy", "validatingadmissionpolicies"],
+			["ValidatingAdmissionPolicyBinding", "validatingadmissionpolicybindings"],
+		]) {
+			const desired = expected.find((doc) => doc.kind === kind && doc.metadata?.name === name);
+			const live = JSON.parse(kubectl(["get", resource, name, "-o", "json"]));
+			const metadata = live?.metadata;
+			if (!desired || live?.kind !== kind || live.apiVersion !== desired.apiVersion ||
+				metadata?.name !== name || metadata.namespace || metadata.deletionTimestamp ||
+				metadata.annotations?.["meta.helm.sh/release-namespace"] !== undefined ||
+				!previewPlatformOwnsAdmission(metadata) ||
+				!same(normalizedAdmissionSpec(desired), normalizedAdmissionSpec(live)))
+				fail("AGENT_ADMISSION_UNPROVEN");
+		}
+		return { policy: name, binding: name, architecture: placement.architecture };
+	} catch {
+		fail("AGENT_ADMISSION_UNPROVEN");
+	}
+}
 
 export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kubectl) {
 	const production = namespace === "agent-infra";
-	if (!production && namespace !== platformSessionNamespace) return undefined;
+	if (!production && namespace !== previewPlatformNamespace) return undefined;
 	const name = namespace + "-session-eci";
 	const documents = renderedDocuments(renderedManifest);
 	if (documents.some((doc) =>
@@ -495,8 +634,7 @@ export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kube
 		const owned = production
 			? manager === "Helm" && release === "agent-infra" &&
 				metadata?.annotations?.["meta.helm.sh/release-namespace"] === "agent-infra"
-			: manager === "agent-infra-preview-installer" && release === undefined &&
-				metadata?.annotations?.["agent-infra.agora.io/p1-platform"] === "p1";
+			: previewPlatformOwnsAdmission(metadata);
 		if (object?.kind !== kind || object.apiVersion !== "admissionregistration.k8s.io/v1" ||
 			metadata?.name !== expectedName || metadata.namespace || metadata.deletionTimestamp || !owned)
 			fail("SESSION_PLACEMENT_UNPROVEN");
@@ -523,17 +661,10 @@ export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kube
 				"--set", "agentWorkloadScheduling.enabled=true"] : []),
 			"--set", "sessionRuntimeScheduling.enabled=true,sessionRuntimeScheduling.manageAdmissionPolicy=true,sessionRuntimeScheduling.architecture=amd64",
 		], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "ignore"] }));
-		const normalizedSpec = (object) => {
-			const spec = structuredClone(object.spec);
-			const match = spec.matchConstraints ?? spec.matchResources;
-			if (match.matchPolicy === "Equivalent") delete match.matchPolicy;
-			for (const rule of match.resourceRules ?? []) if (rule.scope === "*") delete rule.scope;
-			return spec;
-		};
 		if (expected.length !== installed.length || !installed.every((live) => {
 			const desired = expected.find((object) =>
 				object.kind === live.kind && object.apiVersion === live.apiVersion && object.metadata?.name === live.metadata.name);
-			return desired && same(normalizedSpec(desired), normalizedSpec(live));
+			return desired && same(normalizedAdmissionSpec(desired), normalizedAdmissionSpec(live));
 		})) fail("SESSION_PLACEMENT_UNPROVEN");
 		return installed;
 	} catch {
@@ -546,7 +677,7 @@ export function renderedWorkloadPlacementV1(renderedManifest, namespace, platfor
 	if (!target.placement) fail("WORKER_PLACEMENT_MISSING");
 	let admissionDocuments = target.documents;
 	if (platformSessionAdmission) {
-		if (![platformSessionNamespace, "agent-infra"].includes(namespace) || target.requiredComputes.includes("acs") ||
+		if (![previewPlatformNamespace, "agent-infra"].includes(namespace) || target.requiredComputes.includes("acs") ||
 			target.computes.session !== "eci") fail("SESSION_PLACEMENT_UNPROVEN");
 		admissionDocuments = [...admissionDocuments, ...platformSessionAdmission];
 	}
@@ -2133,6 +2264,7 @@ async function runGate() {
 	let platformSessionAdmission;
 	if (rollout) {
 		const target = renderedRolloutTarget(renderedManifest, namespace, true);
+		verifyRolloutFileStorage(target, atomicPeer, namespace, kubectl);
 		// A database-only recovery has no Worker configuration. Its paired release supplies
 		// the actual Worker and mounted source used while Helm restores this revision.
 		const workload = !target.worker && atomicPeer?.worker ? atomicPeer : target;
@@ -2141,6 +2273,7 @@ async function runGate() {
 			atomicPeer = target;
 			peerReceipt.renderedManifestSha256 = sha256(renderedManifest);
 		}
+		readPlatformAgentAdmissionV1(workloadManifest, namespace, kubectl);
 		if (namespace === "agent-infra" && workload.worker)
 			platformSessionAdmission = readPlatformSessionAdmissionV1(workloadManifest, namespace, kubectl);
 		const verifiedWorkload = platformSessionAdmission
@@ -2162,8 +2295,10 @@ async function runGate() {
 	} catch {
 		fail("EVIDENCE_INVALID");
 	}
-	if (!rollout && workloadManifest)
+	if (!rollout && workloadManifest) {
+		readPlatformAgentAdmissionV1(workloadManifest, namespace, kubectl);
 		platformSessionAdmission = readPlatformSessionAdmissionV1(workloadManifest, namespace, kubectl);
+	}
 	if (!evidenceFile && !trial) {
 		let rendered;
 		try {

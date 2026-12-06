@@ -63,6 +63,7 @@ automaticTemplatePublication:
 # Existing Secret with the read-only credential for personal Relay Key metadata.
 # API and Worker read the selected key at /var/run/agent-infra/personal-relay-key/metadata-read-key.
 personalRelayKeyMetadataSecretRef: null
+connectionHistoricalRevocationReceiptBundle: null
 platformApi:
   # Approved console path; the origin remains in the Consumer profile.
   connectionWebPath: ""
@@ -136,13 +137,15 @@ certManager:
 files:
   enabled: false
   configurationFile: /app/deployment/file-deployment.json
+  # Requires inspectable chart-managed Worker configuration in candidate and rollback manifests.
+  storageCredentialsSecretRef: null
 wecom:
   enabled: false
 encryption:
   keyVersion: key-v1
 worker:
   keyVersions: key-v1
-  # Disable only for an environment still running a Worker without Pi placement support.
+  # Accepted for compatibility with historical values. Session placement uses sessionRuntimeScheduling.
   piSessionPlacement: true
   # Open only after a healthy release can take over the persisted state.
   certificateReconciliationWrites: false
@@ -170,6 +173,8 @@ worker:
     enabled: false
 # API and Worker configuration modules consume the same fixed Skill Agent Version.
 agentVersion: ""
+evaluationStorage:
+  enabled: false
 skillHub:
   enabled: false
   scannerImage: ""
@@ -219,10 +224,12 @@ sigCoreSdkTrialImage: ""
 # AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT and injects it at each Agent's next formal
 # lifecycle; publishing it does not rebuild running Hosts. Keep
 # retain-until-lifecycle while pre-placement Hosts remain, then switch to reject.
-# Enabling also renders Agent-level ECI admission. The deployment owner must
-# verify provider NetworkPolicy enforcement before enabling this placement.
+# The deployment owner must verify provider NetworkPolicy enforcement before
+# enabling this placement.
 agentWorkloadScheduling:
   enabled: false
+  # Set false when the platform provisions the namespace's Agent admission pair.
+  manageAdmissionPolicy: true
   compute: eci
   architecture: amd64
   legacyUnplaced: retain-until-lifecycle
@@ -290,6 +297,8 @@ bootstrap:
 postgres:
   enabled: false
   dashboardTlsKeyOnVolume: false
+  tlsSecretRef: null
+  tlsReadOnly: null
   # Fresh bootstrap supplies a separate administrator and generated initialization Secret.
   adminUser: agent_infra
   initialDatabase: postgres

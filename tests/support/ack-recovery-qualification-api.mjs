@@ -1,0 +1,728 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { createConnection } from "node:net";
+import { createDeflate, constants as zlibConstants } from "node:zlib";
+import { WebSocketServer } from "ws";
+import {
+	candidateReceiptName,
+	recoveryNamespace,
+} from "../../deploy/ack/isolated-recovery-candidate.ts";
+import {
+	qualificationResources,
+	qualificationWindow,
+} from "../../deploy/ack/isolated-recovery-qualification.ts";
+
+export function fixtureAdmits(scope, object, dryRun) {
+	if (
+		object.metadata.name !== scope.name ||
+		object.metadata.labels?.["agent-infra.validation-owner"] !==
+			scope.approved.owner
+	)
+		return false;
+	if (object.kind === "Secret") return object.type === "Opaque";
+	if (object.kind !== "Pod") return true;
+	const { spec } = object;
+	const env = (container, key) =>
+		spec.containers
+			.find((value) => value.name === container)
+			?.env.find((value) => value.name === key)?.value;
+	return (
+		spec.nodeSelector.type === "virtual-kubelet" &&
+		spec.nodeSelector["kubernetes.io/arch"] === "amd64" &&
+		env("runtime", "AGENT_INFRA_RUNTIME_TRANSPORT") === "paseo-sdk-pod" &&
+		env("runtime", "AGENT_INFRA_RUNTIME_TEXT_ONLY") === "true" &&
+		env("pi-paseo", "AGENT_INFRA_PASEO_PROVIDER") === "codex" &&
+		spec.automountServiceAccountToken === false &&
+		(spec.serviceAccountName === scope.name ||
+			(dryRun && spec.serviceAccountName === "default")) &&
+		spec.volumes.find((volume) => volume.name === "data")?.persistentVolumeClaim
+			?.claimName === scope.name &&
+		spec.containers.every((container) =>
+			container.env.every(
+				(entry) =>
+					!entry.valueFrom?.secretKeyRef ||
+					entry.valueFrom.secretKeyRef.name === scope.name,
+			),
+		)
+	);
+}
+
+function status(code, message) {
+	return {
+		apiVersion: "v1",
+		kind: "Status",
+		status: "Failure",
+		code,
+		reason: { 403: "Forbidden", 404: "NotFound", 409: "Conflict" }[code],
+		message,
+	};
+}
+
+const discovery = [
+	...qualificationResources.map(({ resource, kind, group }) => [
+		resource,
+		kind,
+		group,
+		true,
+	]),
+	["pods/exec", "PodExecOptions", "", true],
+	["pods/portforward", "PodPortForwardOptions", "", true],
+	["namespaces", "Namespace", "", false],
+	["deployments", "Deployment", "apps", true],
+	["replicasets", "ReplicaSet", "apps", true],
+	[
+		"validatingadmissionpolicies",
+		"ValidatingAdmissionPolicy",
+		"admissionregistration.k8s.io",
+		false,
+	],
+	[
+		"validatingadmissionpolicybindings",
+		"ValidatingAdmissionPolicyBinding",
+		"admissionregistration.k8s.io",
+		false,
+	],
+];
+export const modelToken = "synthetic-probe-auth-token-never-published";
+export const relayKey = "synthetic-probe-relay-key-never-published";
+
+async function listen(t, server) {
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	t.after(() => {
+		server.closeAllConnections();
+		server.close();
+	});
+	return server.address().port;
+}
+
+async function readJson(request) {
+	let data = "";
+	for await (const chunk of request) data += chunk;
+	return data.length ? JSON.parse(data) : undefined;
+}
+
+function kubeSpdyForward(websocket, targetPort) {
+	// Kubectl uses one error stream followed by one data stream for each local
+	// connection. Proxy only the data stream to the fixture's HTTP RuntimeHost.
+	const sockets = new Map();
+	const deflate = createDeflate();
+	let input = Buffer.alloc(0);
+	let pending = Promise.resolve();
+	let nextIsData = false;
+	let compressed = [];
+	deflate.on("data", (data) => compressed.push(data));
+	const send = (line, flags, payload = Buffer.alloc(0)) => {
+		const header = Buffer.alloc(8);
+		header.writeUInt32BE(line, 0);
+		header.writeUInt32BE((flags << 24) | payload.length, 4);
+		websocket.send(Buffer.concat([header, payload]));
+	};
+	websocket.on("close", () => {
+		for (const socket of sockets.values()) socket.destroy();
+		deflate.destroy();
+	});
+	websocket.on("message", (bytes) => {
+		input = Buffer.concat([input, bytes]);
+		while (input.length >= 8) {
+			const size = input.readUIntBE(5, 3);
+			if (input.length < size + 8) break;
+			const word = input.readUInt32BE(0);
+			const flags = input[4];
+			const body = input.subarray(8, 8 + size);
+			input = input.subarray(8 + size);
+			if (word === 0x80030001) {
+				const stream = body.readUInt32BE(0);
+				const data = nextIsData;
+				nextIsData = !nextIsData;
+				pending = pending.then(async () => {
+					deflate.write(Buffer.alloc(4));
+					await new Promise((resolve) =>
+						deflate.flush(zlibConstants.Z_SYNC_FLUSH, resolve),
+					);
+					const id = Buffer.alloc(4);
+					id.writeUInt32BE(stream);
+					send(0x80030002, data ? 0 : 1, Buffer.concat([id, ...compressed]));
+					compressed = [];
+					if (data) {
+						const socket = createConnection(targetPort, "127.0.0.1");
+						sockets.set(stream, socket);
+						socket.on("data", (data) => send(stream, 0, data));
+						socket.on("end", () => send(stream, 1));
+						socket.on("error", () => socket.destroy());
+					}
+				});
+			} else if (word < 0x80000000) {
+				const socket = sockets.get(word);
+				if (socket && body.length) socket.write(body);
+				if (flags & 1) socket?.end();
+			} else if (word === 0x80030006 && body.readUInt32BE(0) % 2 === 1) {
+				send(word, 0, body);
+			} else if (word === 0x80030003) {
+				sockets.get(body.readUInt32BE(0))?.destroy();
+			}
+		}
+	});
+}
+
+export async function apiFixture(t, scope, mode, activeImage) {
+	const namespace = recoveryNamespace;
+	const { approved } = scope;
+	const { target, actor } = approved;
+	const objects = new Map();
+	const calls = [];
+	const writes = [];
+	let submitCount = 0;
+	let claimReadbacks = 0;
+	let version = 20;
+	const runtime = createServer(async (request, response) => {
+		response.setHeader("content-type", "application/json");
+		if (request.method === "GET") {
+			response.end("{}");
+			return;
+		}
+		assert.equal(request.headers.authorization, `Bearer ${modelToken}`);
+		const body = await readJson(request);
+		const hostSessionRef = "fixture-host-session";
+		if (request.url.endsWith("/turns")) {
+			submitCount++;
+			response.end(
+				JSON.stringify({
+					schemaVersion: 4,
+					hostSessionRef,
+					operationId: body.businessRequest.executionId,
+					result: { outcome: "accepted", status: "running" },
+				}),
+			);
+			return;
+		}
+		const event = (index, type, payload, schemaVersion = 1) => ({
+			schemaVersion,
+			type,
+			payload,
+			executionId: body.executionId,
+			occurredAt: new Date().toISOString(),
+			adapterEventKey: `fixture-event-${index}`,
+			cursor: `fixture-cursor-${index}`,
+		});
+		response.end(
+			JSON.stringify({
+				schemaVersion: 4,
+				hostSessionRef,
+				executionId: body.executionId,
+				events: [
+					event(1, "text", { delta: "READY" }),
+					event(
+						2,
+						"operation",
+						{
+							kind: "model",
+							phase: "completed",
+							operationRef: "operation-1",
+							attemptRef: "attempt-1",
+							model: {
+								modelOptionId: "fixture-option",
+								modelId: "fixture-model",
+								configVersion: "fixture-config",
+								reasoningLevel: "high",
+							},
+						},
+						2,
+					),
+					event(3, "completed", { status: "completed" }),
+				],
+			}),
+		);
+	});
+	const runtimePort = await listen(t, runtime);
+	const { items } = qualificationWindow(scope);
+	const roles = Object.fromEntries(
+		items
+			.filter((item) => ["Role", "ClusterRole"].includes(item.kind))
+			.map((item) => [item.kind, item.rules]),
+	);
+	if (mode === "extra-permission")
+		roles.Role.push({
+			apiGroups: [""],
+			resources: ["secrets"],
+			verbs: ["delete"],
+			resourceNames: [candidateReceiptName],
+		});
+	// Include the original maintenance inventory alongside the temporary Role.
+	const originalRules = [
+		{
+			apiGroups: [""],
+			resources: ["namespaces"],
+			verbs: ["get"],
+			resourceNames: ["kube-system", namespace],
+		},
+		{ apiGroups: [""], resources: ["nodes"], verbs: ["get"] },
+		{ apiGroups: [""], resources: ["pods"], verbs: ["list"] },
+		{
+			apiGroups: [""],
+			resources: ["secrets"],
+			verbs: ["get"],
+			resourceNames: [
+				"ack4405-maintenance",
+				"worker-config",
+				"sh.helm.release.v1.ack4519-d215.v30",
+				"sh.helm.release.v1.ack4519-d215.v31",
+			],
+		},
+		{
+			apiGroups: ["apps"],
+			resources: ["deployments"],
+			verbs: ["get"],
+			resourceNames: [
+				"agent-infra-api",
+				"agent-infra-directory",
+				"agent-infra-web",
+				"agent-infra-worker",
+			],
+		},
+		{
+			apiGroups: ["apps"],
+			resources: ["deployments"],
+			verbs: ["get", "list", "watch", "patch"],
+			resourceNames: ["agent-infra-worker"],
+		},
+		{
+			apiGroups: ["apps"],
+			resources: ["deployments", "statefulsets", "replicasets"],
+			verbs: ["list"],
+		},
+		{ apiGroups: ["batch"], resources: ["jobs"], verbs: ["list"] },
+		{
+			apiGroups: ["agents.x-k8s.io"],
+			resources: ["sandboxes"],
+			verbs: ["list"],
+		},
+		{
+			apiGroups: ["authentication.k8s.io"],
+			resources: ["selfsubjectreviews"],
+			verbs: ["create"],
+		},
+		{
+			apiGroups: ["authorization.k8s.io"],
+			resources: ["selfsubjectrulesreviews", "selfsubjectaccessreviews"],
+			verbs: ["create"],
+		},
+	];
+
+	const extraServiceAccount = {
+		"extra-serviceaccount-get": {
+			verbs: ["get"],
+			resourceNames: ["ordinary-account"],
+		},
+		"extra-serviceaccount-list-watch": { verbs: ["list", "watch"] },
+	}[mode];
+	if (extraServiceAccount)
+		roles.Role.push({
+			apiGroups: [""],
+			resources: ["serviceaccounts"],
+			...extraServiceAccount,
+		});
+	const authorized = ({ resource, group, name, verb, namespace: ns }) =>
+		(ns === namespace ? roles.Role : !ns ? roles.ClusterRole : []).some(
+			(rule) =>
+				rule.apiGroups.includes(group ?? "") &&
+				rule.resources.includes(resource) &&
+				rule.verbs.includes(verb) &&
+				(!rule.resourceNames || rule.resourceNames.includes(name)),
+		);
+	const api = createServer(async (request, response) => {
+		const { pathname, searchParams } = new URL(request.url, "http://localhost");
+		const method = request.method;
+		const reply = (code, value) => {
+			response.writeHead(code, { "content-type": "application/json" });
+			response.end(JSON.stringify(value));
+		};
+		if (pathname === "/_fixture")
+			return reply(200, {
+				writes,
+				calls,
+				submitCount,
+				receiptStatus: objects.get(candidateReceiptName)?.data?.["receipt.json"]
+					? JSON.parse(
+							Buffer.from(
+								objects.get(candidateReceiptName).data["receipt.json"],
+								"base64",
+							),
+						).status
+					: null,
+			});
+		if (pathname === "/api")
+			return reply(200, { kind: "APIVersions", versions: ["v1"] });
+		const groupVersion = (group) => ({
+			groupVersion: group + "/v1",
+			version: "v1",
+		});
+		if (pathname === "/apis")
+			return reply(200, {
+				kind: "APIGroupList",
+				apiVersion: "v1",
+				groups: [
+					...new Set(discovery.map((row) => row[2]).filter(Boolean)),
+				].map((group) => ({
+					name: group,
+					versions: [groupVersion(group)],
+					preferredVersion: groupVersion(group),
+				})),
+			});
+		if (pathname === "/version")
+			return reply(200, { major: "1", minor: "36", gitVersion: "v1.36.6" });
+		const raw = pathname.split("/").filter(Boolean);
+		const group = raw[0] === "apis" ? raw[1] : "";
+		const rest = raw.slice(group ? 3 : 2);
+		const apiVersion = group ? group + "/v1" : "v1";
+		if (!rest.length)
+			return reply(200, {
+				kind: "APIResourceList",
+				apiVersion: "v1",
+				groupVersion: apiVersion,
+				resources: discovery
+					.filter((entry) => entry[2] === group)
+					.map(([name, kind, , namespaced]) => ({
+						name,
+						kind,
+						singularName: kind.toLowerCase(),
+						namespaced,
+						shortNames: name === "persistentvolumeclaims" ? ["pvc"] : [],
+						verbs: ["get", "list", "watch", "create", "delete", "patch"],
+					})),
+			});
+		if (rest[0] === "selfsubjectreviews")
+			return reply(201, {
+				apiVersion,
+				kind: "SelfSubjectReview",
+				status: { userInfo: { username: actor } },
+			});
+		if (rest[0] === "selfsubjectrulesreviews") {
+			const { spec } = await readJson(request);
+			assert.equal(spec.namespace, namespace);
+			return reply(201, {
+				apiVersion,
+				kind: "SelfSubjectRulesReview",
+				status: {
+					incomplete: false,
+					resourceRules: [
+						...originalRules,
+						...roles.Role,
+						...roles.ClusterRole,
+					],
+					nonResourceRules: [],
+				},
+			});
+		}
+		if (rest[0] === "selfsubjectaccessreviews") {
+			const {
+				spec: { resourceAttributes: row },
+			} = await readJson(request);
+			const allowed = authorized({
+				...row,
+				resource: row.subresource
+					? `${row.resource}/${row.subresource}`
+					: row.resource,
+			});
+			return reply(201, {
+				apiVersion,
+				kind: "SelfSubjectAccessReview",
+				status: { allowed },
+			});
+		}
+		const namespaced = rest.length >= 3 && rest[0] === "namespaces";
+		const [resource, name] = rest.slice(namespaced ? 2 : 0);
+		const ns = namespaced ? rest[1] : undefined;
+		const selector = searchParams.get("fieldSelector");
+		const verb =
+			method === "GET"
+				? name
+					? "get"
+					: searchParams.get("watch") === "true"
+						? "watch"
+						: "list"
+				: { POST: "create", DELETE: "delete", PATCH: "patch" }[method];
+		calls.push({ verb, resource, name, selector });
+		if (resource === "namespaces" && ["kube-system", namespace].includes(name))
+			return reply(200, {
+				kind: "Namespace",
+				apiVersion,
+				metadata: {
+					name,
+					uid: name === namespace ? target.namespaceUid : target.clusterUid,
+					labels: {
+						"agent-infra.agora.io/bootstrap-id": target.installationId,
+					},
+				},
+			});
+		const kind = discovery.find((row) => row[0] === resource)?.[1];
+		const list = (entries) => ({
+			apiVersion,
+			kind: kind + "List",
+			metadata: { resourceVersion: String(version) },
+			items: entries,
+		});
+		if (
+			verb === "list" &&
+			["pods", "deployments", "replicasets"].includes(resource) &&
+			searchParams.get("labelSelector") ===
+				"app.kubernetes.io/component=platform-worker"
+		) {
+			return reply(
+				200,
+				list(
+					resource !== "deployments"
+						? []
+						: [
+								{
+									apiVersion: "apps/v1",
+									kind: "Deployment",
+									metadata: { name: "agent-infra-worker", namespace },
+									spec: {
+										template: {
+											spec: {
+												containers: [
+													{
+														name: "platform-worker",
+														env: [
+															{
+																name: "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE",
+																value: activeImage,
+															},
+														],
+													},
+												],
+											},
+										},
+									},
+								},
+							],
+				),
+			);
+		}
+		const mentioned = name ?? /^metadata.name=(.+)$/u.exec(selector ?? "")?.[1];
+		if (!authorized({ resource, group, name: mentioned, verb, namespace: ns }))
+			return reply(403, status(403, "fixture denies outside the named grant"));
+		if (group === "admissionregistration.k8s.io") {
+			const guard = items.find((item) => item.kind === kind);
+			return reply(200, {
+				...guard,
+				metadata: {
+					...guard.metadata,
+					uid: kind,
+					resourceVersion: "4",
+					generation: 1,
+				},
+				status: { observedGeneration: 1, typeChecking: {} },
+			});
+		}
+		if (verb === "create") {
+			const object = await readJson(request);
+			const dry = searchParams.get("dryRun") === "All";
+			if (!fixtureAdmits(scope, object, dry))
+				return reply(
+					403,
+					status(
+						403,
+						"ValidatingAdmissionPolicy 'ack4405-recovery-qualification' with binding 'ack4405-recovery-qualification' denied request: ACK_4405_QUALIFICATION_CREATE_OUTSIDE_SCOPE",
+					),
+				);
+			if (dry) {
+				if (mode === "dry-run-pod-drift" && object.kind === "Pod")
+					object.spec.nodeSelector.type = "ordinary";
+				return reply(201, object);
+			}
+			const uid = `fixture-${resource}`;
+			Object.assign(object.metadata, {
+				uid,
+				resourceVersion: String(++version),
+				creationTimestamp: new Date().toISOString(),
+			});
+			if (resource === "persistentvolumeclaims")
+				object.status = {
+					phase: "Bound",
+					capacity: object.spec.resources.requests,
+				};
+			if (resource === "pods") {
+				object.spec.nodeName = "virtual-kubelet-fixture";
+				object.metadata.annotations = {
+					"k8s.aliyun.com/eci-instance-id": "eci-fixture",
+				};
+				object.status = {
+					phase: "Running",
+					conditions: [
+						{
+							type: "Ready",
+							status: "True",
+							lastTransitionTime: new Date().toISOString(),
+						},
+					],
+					containerStatuses: object.spec.containers.map((entry) => ({
+						name: entry.name,
+						restartCount: 0,
+						ready: true,
+						imageID: "docker-pullable://" + entry.image,
+						containerID: "containerd://" + entry.name,
+						state: { running: { startedAt: new Date().toISOString() } },
+					})),
+				};
+			}
+			objects.set(resource, object);
+			writes.push([verb, resource, object.metadata.name, uid]);
+			return reply(201, object);
+		}
+		if (name === candidateReceiptName) {
+			const receipt = objects.get(candidateReceiptName);
+			if (verb === "get") {
+				if (
+					mode === "claim-changed" &&
+					receipt.data?.["receipt.json"] &&
+					++claimReadbacks === 2
+				)
+					receipt.metadata.resourceVersion = String(++version);
+				return reply(200, receipt);
+			}
+			const patch = await readJson(request);
+			if (
+				patch[0].value !== receipt.metadata.uid ||
+				patch[1].value !== receipt.metadata.resourceVersion
+			)
+				return reply(409, status(409, "receipt conflict"));
+			receipt.data = patch.at(-1).value;
+			receipt.metadata.resourceVersion = String(++version);
+			writes.push([verb, resource, name, receipt.metadata.uid]);
+			return reply(200, receipt);
+		}
+		const object = objects.get(resource);
+		if (verb === "list") return reply(200, list(object ? [object] : []));
+		if (verb === "watch" && object) {
+			response.writeHead(200, { "content-type": "application/json" });
+			response.write(JSON.stringify({ type: "ADDED", object }) + "\n");
+			response.write(
+				JSON.stringify({
+					type: "BOOKMARK",
+					object: {
+						apiVersion,
+						kind,
+						metadata: {
+							resourceVersion: String(version),
+							annotations: { "k8s.io/initial-events-end": "true" },
+						},
+					},
+				}) + "\n",
+			);
+			return;
+		}
+		if (!object)
+			return reply(404, status(404, `${resource} "${name}" not found`));
+		if (verb === "get") return reply(200, object);
+		if (verb === "delete") {
+			const { preconditions } = await readJson(request);
+			if (mode === "foreign-resource" && resource === "pods")
+				object.metadata.uid = "foreign-fixture-pod";
+			if (
+				preconditions.uid !== object.metadata.uid ||
+				preconditions.resourceVersion !== object.metadata.resourceVersion
+			)
+				return reply(409, status(409, "cleanup conflict"));
+			writes.push([verb, resource, name, preconditions.uid]);
+			objects.delete(resource);
+			return reply(200, {
+				apiVersion: "v1",
+				kind: "Status",
+				status: "Success",
+			});
+		}
+		return reply(403, status(403, "fixture denies request"));
+	});
+	const streaming = new WebSocketServer({ noServer: true });
+	t.after(() => {
+		for (const ws of streaming.clients) ws.terminate();
+		streaming.close();
+	});
+	api.on("upgrade", (request, socket, head) => {
+		const [, resourceName, channel] =
+			/\/pods\/([^/]+)\/(exec|portforward)(?:\?|$)/u.exec(request.url) ?? [];
+		const verb = request.method === "GET" ? "get" : "create";
+		if (
+			!authorized({
+				verb,
+				namespace,
+				group: "",
+				resource: "pods/" + channel,
+				name: resourceName,
+			})
+		) {
+			socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+			return;
+		}
+		calls.push({ verb, resource: "pods/" + channel, name: resourceName });
+		if (channel === "portforward" && request.method === "POST") {
+			socket.on("error", (error) => {
+				if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
+				socket.destroy();
+			});
+			socket.write(
+				"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n",
+			);
+			kubeSpdyForward(
+				{
+					send: (data) => socket.write(data),
+					on: (event, callback) =>
+						socket.on(event === "message" ? "data" : event, callback),
+				},
+				runtimePort,
+			);
+			if (head.length) socket.unshift(head);
+			return;
+		}
+		streaming.handleUpgrade(request, socket, head, (websocket) => {
+			if (channel === "portforward")
+				return kubeSpdyForward(websocket, runtimePort);
+			const command = new URL(
+				request.url,
+				"http://localhost",
+			).searchParams.getAll("command");
+			const output = command.some((arg) => arg.includes("createHash"))
+				? "d".repeat(64)
+				: "1";
+			websocket.send(
+				Buffer.concat([Buffer.from([1]), Buffer.from(output + "\n")]),
+			);
+			websocket.send(
+				Buffer.concat([
+					Buffer.from([3]),
+					Buffer.from(JSON.stringify({ status: "Success" })),
+				]),
+			);
+			websocket.close(1000);
+		});
+	});
+	const port = await listen(t, api);
+	objects.set(candidateReceiptName, {
+		apiVersion: "v1",
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			namespace,
+			name: candidateReceiptName,
+			uid: approved.receiptUid,
+			resourceVersion: "4",
+			labels: { "agent-infra.agora.io/bootstrap-id": target.installationId },
+		},
+	});
+	if (mode === "occupied") {
+		objects.set("secrets", {
+			apiVersion: "v1",
+			kind: "Secret",
+			metadata: {
+				name: scope.name,
+				namespace,
+				uid: "fixture-foreign-existing",
+				resourceVersion: "5",
+			},
+		});
+	}
+	return port;
+}
