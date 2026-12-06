@@ -114,6 +114,99 @@ test("an Apply checks the reviewed Plan and delete permission before crossing th
 	assert.deepEqual(calls, []);
 });
 
+test("the supported Plan rejects a well-formed imageID for a different running image", async () => {
+	const { readLegacyRetirementPlan } = await import(
+		"../deploy/ack/production-preflight-retirement.ts"
+	);
+	const installation = {
+		clusterUid: "11111111-1111-4111-8111-111111111111",
+		namespaceUid: "22222222-2222-4222-8222-222222222222",
+		installationId: "33333333-3333-4333-8333-333333333333",
+	};
+	const appSource = "c6620f15744df7c2be01cdb2d0b142521b6df0f7";
+	const name = "ack-preflight-opencode-cb3df379";
+	const imageDigest =
+		"sha256:b2a2d645952e48f91622ed3f0db256dcbba2a8d88e2e3f2ded0d2d8131cc164c";
+	const kube = (args) => {
+		if (args[0] === "auth")
+			return JSON.stringify({
+				status: { userInfo: { username: "test-oidc" } },
+			});
+		if (args[1] === "namespace") {
+			const name = args[2];
+			return JSON.stringify({
+				kind: "Namespace",
+				metadata: {
+					name,
+					uid:
+						name === "kube-system"
+							? installation.clusterUid
+							: installation.namespaceUid,
+					resourceVersion: "10",
+					labels: {
+						"agent-infra.agora.io/bootstrap-id": installation.installationId,
+					},
+				},
+			});
+		}
+		assert.deepEqual(args.slice(0, 5), [
+			"-n",
+			"agent-infra",
+			"get",
+			"pod",
+			name,
+		]);
+		return JSON.stringify({
+			kind: "Pod",
+			metadata: {
+				name,
+				namespace: "agent-infra",
+				uid: "47d9b405-5897-4340-9419-c7e81b54108c",
+				resourceVersion: "20",
+				labels: {
+					"agent-infra.validation-owner":
+						"cb3df379-df23-4797-9c95-bd07990116bd",
+					"agent-infra.validation-source": appSource,
+					"agent-infra.validation-scope": "isolated-template-real-model",
+				},
+			},
+			spec: {
+				containers: [
+					{ name: "runtime", image: `example.invalid/runtime@${imageDigest}` },
+				],
+			},
+			status: {
+				containerStatuses: [
+					{
+						name: "runtime",
+						imageID: `example.invalid/runtime@sha256:${"f".repeat(64)}`,
+					},
+				],
+			},
+		});
+	};
+	const input = {
+		installation,
+		target: "opencode",
+		workflowId: 1,
+		repositoryId: 1,
+		expectedActor: "test-oidc",
+	};
+	const store = (priorClaims) => ({
+		legacyRetirementEvidence: async () => ({ priorClaims, archives: [] }),
+	});
+	for (const priorClaims of [[], [{ notSent: true }]]) {
+		await assert.rejects(
+			readLegacyRetirementPlan(input, kube, {}, store(priorClaims)),
+			/RETIREMENT_IMAGE_UNCONFIRMED/u,
+		);
+	}
+	await assert.rejects(
+		readLegacyRetirementPlan(input, kube, {}, store([{}])),
+		/RETIREMENT_ALREADY_RESERVED/u,
+	);
+});
+
 test("Kubernetes enforces retirement preconditions and preserves dependencies and protected evidence", {
 	skip:
 		!process.env.AGENT_INFRA_PREFLIGHT_CAS_KUBECONFIG &&
@@ -125,9 +218,8 @@ test("Kubernetes enforces retirement preconditions and preserves dependencies an
 	const { createPreflightAttemptStore } = await import(
 		"../deploy/ack/preflight-attempts.ts"
 	);
-	const { deletePlannedLegacyReceiver } = await import(
-		"../deploy/ack/production-preflight-retirement.ts"
-	);
+	const { deletePlannedLegacyReceiver, retireApprovedLegacyReceiver } =
+		await import("../deploy/ack/production-preflight-retirement.ts");
 	const namespace = `retirement-test-${randomUUID().slice(0, 12)}`;
 	const name = "legacy-receiver";
 	const kubectl = (args, input) =>
@@ -301,31 +393,95 @@ test("Kubernetes enforces retirement preconditions and preserves dependencies an
 		/PREFLIGHT_ATTEMPT_STORE_MOVED/u,
 	);
 	assert.equal((await store.read(tuple)).status, "legacy-unverified");
-	await store.reserveLegacyReceiverRetirement(
-		scope,
-		{ podUid: original.uid, plan, applyRun: "3" },
-		recorded,
-		evidence,
-	);
-	const retained = get("secret", "production-preflight-results").data;
-	assert.equal(retained.protectedLegacyEvidence, "dGVzdC1hcmNoaXZl");
-	let deletes = 0;
-	assert.equal(
-		deletePlannedLegacyReceiver(
+	const first = { podUid: original.uid, plan, applyRun: "3" };
+	const beforeReservation = get("pod", name).metadata;
+	const send = (args, input) => {
+		assert.notEqual(
+			args[0],
+			"delete",
+			"drift after reservation must prevent DELETE",
+		);
+		return kubectl(args, input);
+	};
+	await assert.rejects(
+		retireApprovedLegacyReceiver(
 			namespace,
-			get("pod", name).metadata,
-			(args, input) => {
-				const result = kubectl(args, input);
-				if (args[0] === "delete") {
-					deletes++;
-					throw Error("DELETE accepted, response lost");
-				}
-				return result;
+			beforeReservation,
+			send,
+			() =>
+				store.reserveLegacyReceiverRetirement(scope, first, recorded, evidence),
+			() => {
+				kube(["annotate", `pod/${name}`, "retirement-test-second=drift"]);
+				assert.equal(
+					get("pod", name).metadata.resourceVersion,
+					beforeReservation.resourceVersion,
+					"post-reservation drift",
+				);
 			},
 		),
-		"original-absent",
+		/post-reservation drift/u,
 	);
+	assert.equal(get("pod", name).metadata.uid, original.uid);
+	assert.equal((await store.read(tuple)).status, "legacy-unknown");
+	const afterRefusal = await store.legacyRetirementEvidence([original.uid]);
+	assert.deepEqual(afterRefusal.priorClaims, [{ ...first, notSent: true }]);
+	await assert.rejects(
+		store.reserveLegacyReceiverRetirement(
+			scope,
+			{ ...first, applyRun: "4" },
+			recorded,
+			afterRefusal,
+		),
+		/REQUIRES_NEW_PLAN/u,
+	);
+
+	const fresh = {
+		...first,
+		plan: { ...plan, run: "5", id: "6" },
+		applyRun: "7",
+	};
+	const freshEvidence = { ...recorded, evidenceSha256: "f".repeat(64) };
+	const current = get("pod", name).metadata;
+	let retained;
+	let deletes = 0;
+	const outcome = await retireApprovedLegacyReceiver(
+		namespace,
+		current,
+		(args, input) => {
+			const result = kubectl(args, input);
+			if (args[0] === "delete") {
+				deletes++;
+				throw Error("DELETE accepted, response lost");
+			}
+			return result;
+		},
+		() =>
+			store.reserveLegacyReceiverRetirement(
+				scope,
+				fresh,
+				freshEvidence,
+				afterRefusal,
+			),
+		() => {
+			retained = get("secret", "production-preflight-results").data;
+			assert.equal(retained.protectedLegacyEvidence, "dGVzdC1hcmNoaXZl");
+		},
+	);
+	assert.equal(outcome, "original-absent");
 	assert.equal(deletes, 1);
+	const afterDelete = await store.legacyRetirementEvidence([original.uid]);
+	assert.deepEqual(afterDelete.priorClaims, [
+		{
+			...fresh,
+			priorNotSent: [
+				{
+					plan,
+					applyRun: first.applyRun,
+					evidenceSha256: recorded.evidenceSha256,
+				},
+			],
+		},
+	]);
 	const replacement = create("Pod", name, { spec: podSpec });
 	assert.equal(
 		deletePlannedLegacyReceiver(
@@ -345,9 +501,9 @@ test("Kubernetes enforces retirement preconditions and preserves dependencies an
 	await assert.rejects(
 		store.reserveLegacyReceiverRetirement(
 			scope,
-			{ podUid: original.uid, plan, applyRun: "4" },
+			{ ...first, plan: { ...plan, run: "8", id: "9" }, applyRun: "10" },
 			recorded,
-			evidence,
+			afterDelete,
 		),
 		/ALREADY_RESERVED/u,
 	);

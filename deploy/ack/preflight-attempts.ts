@@ -103,7 +103,12 @@ type UnknownRange = Pick<MeasurementTuple, "clusterUid" | "namespaceUid" | "inst
 type ExpiredCompletion = {
 	reservationRef: string; origin: Origin; submissionRef: string; terminal: CompletedSubmission; validUntil: number; priorAttempt?: Attempt;
 };
-type ReceiverRetirement = { podUid: string; plan: LegacyMeasurementEvidence; applyRun: string };
+type RetirementAttempt = { plan: LegacyMeasurementEvidence; applyRun: string };
+type ReceiverRetirement = RetirementAttempt & {
+	podUid: string;
+	notSent?: true;
+	priorNotSent?: Array<RetirementAttempt & { evidenceSha256: string }>;
+};
 type MeasurementRecord = { retirement?: ReceiverRetirement; legacy: LegacyResolution; attempt?: Attempt; priorAttempt?: Attempt; priorCompletions?: ExpiredCompletion[]; scope?: UnknownRange };
 type Ledger = Record<string, MeasurementRecord>;
 type SecretData = Record<string, string>;
@@ -157,11 +162,13 @@ function validateLegacy(legacy: LegacyResolution) {
 	}
 	if (legacy.history !== undefined) {
 		assert(Array.isArray(legacy.history) && legacy.history.length > 0 && legacy.history.length <= 100, "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
-		for (const item of legacy.history) {
-			validFields(item, { run: decimal, attempt: decimal, executorSha: sha40, id: decimal, digest });
-			assert(Object.keys(item).length === 5, "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
-		}
+		for (const item of legacy.history) validateLegacyArtifact(item);
 	}
+}
+
+function validateLegacyArtifact(item: LegacyMeasurementEvidence) {
+	validFields(item, { run: decimal, attempt: decimal, executorSha: sha40, id: decimal, digest });
+	assert(Object.keys(item).length === 5, "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
 }
 
 function unknownRangeKey(scope: UnknownRange) {
@@ -180,8 +187,17 @@ function unknownRangeKey(scope: UnknownRange) {
 
 function receiverRetirementKey(scope: UnknownRange, retirement: ReceiverRetirement) {
 	validFields(retirement, { podUid: reference, applyRun: decimal });
-	assert(Object.keys(retirement).length === 3 && retirement.plan, "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
-	validateLegacy({ boundaryRef: retirement.podUid, evidenceSha256: "0".repeat(64), outcome: "unknown", history: [retirement.plan] });
+	assert(Object.keys(retirement).length === 3 + Number(retirement.notSent !== undefined) + Number(retirement.priorNotSent !== undefined) &&
+		(retirement.notSent === undefined || retirement.notSent === true), "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
+	validateLegacyArtifact(retirement.plan);
+	if (retirement.priorNotSent !== undefined) {
+		assert(Array.isArray(retirement.priorNotSent) && retirement.priorNotSent.length > 0, "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
+		for (const previous of retirement.priorNotSent) {
+			validFields(previous, { applyRun: decimal, evidenceSha256: sha256 });
+			assert(Object.keys(previous).length === 3, "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
+			validateLegacyArtifact(previous.plan);
+		}
+	}
 	return createHash("sha256").update(JSON.stringify(["legacy-receiver-retirement", unknownRangeKey(scope), retirement.podUid])).digest("hex");
 }
 
@@ -467,18 +483,37 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 					.map(record => record.retirement!),
 			};
 		},
-		async reserveLegacyReceiverRetirement(scope: UnknownRange, retirement: ReceiverRetirement,
+		async reserveLegacyReceiverRetirement(scope: UnknownRange, retirement: RetirementAttempt & { podUid: string },
 			evidence: Pick<LegacyResolution, "boundaryRef" | "evidenceSha256" | "history">,
 			expected: { uid: string; archiveSha256: string }) {
 			const key = receiverRetirementKey(scope, retirement);
 			const legacy = { ...evidence, outcome: "unknown" } as const;
 			validateLegacy(legacy);
-			await mutateRecords((records, data) => {
+			assert(Object.keys(retirement).length === 3, "PREFLIGHT_LEGACY_EVIDENCE_INVALID");
+			const reservation = await mutateRecords((records, data) => {
 				assert(existingArchiveSha256(data) === expected.archiveSha256,
 					"PREFLIGHT_LEGACY_EVIDENCE_MOVED");
-				assert(!Object.values(records).some(record => record.retirement?.podUid === retirement.podUid),
+				assert(!Object.entries(records).some(([recordKey, record]) => recordKey !== key && record.retirement?.podUid === retirement.podUid),
 					"PREFLIGHT_LEGACY_RETIREMENT_ALREADY_RESERVED");
-				return { result: undefined, next: { [key]: { legacy, scope, retirement } } };
+				const previous = records[key];
+				const claim = previous?.retirement;
+				assert(!previous || claim?.notSent === true, "PREFLIGHT_LEGACY_RETIREMENT_ALREADY_RESERVED");
+				const priorNotSent = claim && previous ? [...claim.priorNotSent ?? [], {
+					plan: claim.plan, applyRun: claim.applyRun, evidenceSha256: previous.legacy.evidenceSha256,
+				}] : undefined;
+				assert(!priorNotSent?.some(attempt => attempt.applyRun === retirement.applyRun ||
+					attempt.plan.run === retirement.plan.run || attempt.plan.id === retirement.plan.id),
+					"PREFLIGHT_LEGACY_RETIREMENT_REQUIRES_NEW_PLAN");
+				assert(!previous || (previous.legacy.boundaryRef === legacy.boundaryRef &&
+					isDeepStrictEqual(previous.legacy.history, legacy.history)), "PREFLIGHT_LEGACY_EVIDENCE_MOVED");
+				const result = { ...retirement, ...(priorNotSent && { priorNotSent }) };
+				return { result, next: { [key]: { legacy, scope, retirement: result } } };
+			}, expected.uid);
+			// Only the invocation that reserved this attempt can certify it stopped before DELETE.
+			return async () => mutateRecords(records => {
+				const record = records[key];
+				assert(record && isDeepStrictEqual(record.retirement, reservation), "PREFLIGHT_LEGACY_EVIDENCE_MOVED");
+				return { result: undefined, next: { [key]: { ...record, retirement: { ...reservation, notSent: true } } } };
 			}, expected.uid);
 		},
 		async recordLegacyCutover(bindings: { tuple: MeasurementTuple; evidence: LegacyResolution }[],

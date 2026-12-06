@@ -85,8 +85,10 @@ function readReceiver(kube: Kubectl, target: Receiver) {
 	const identity = objectRef(pod, "Pod", name, uid, namespace);
 	owned(pod);
 	const runtime = pod.spec?.containers?.find((item: { name: string }) => item.name === "runtime");
-	const runtimeDigest = pod.status?.containerStatuses?.find((item: { name: string }) => item.name === "runtime")
-		?.imageID?.match(/sha256:[a-f0-9]{64}$/u)?.[0];
+	const running = pod.status?.containerStatuses?.find((item: { name: string }) => item.name === "runtime");
+	const imageID = typeof running?.imageID === "string" ? running.imageID.replace(/^[a-z][a-z0-9+.-]*:\/\//u, "") : "";
+	const runtimeDigest = imageID.slice(imageID.lastIndexOf("@") + 1);
+	assert(running?.ready === true && running.state?.running && runtimeDigest === target.imageDigest, "RETIREMENT_IMAGE_UNCONFIRMED");
 	const environment = new Map<string, any>(runtime?.env?.map((item: { name: string }) => [item.name, item]));
 	const env = (name: string) => environment.get("AGENT_INFRA_RUNTIME_" + name)?.value;
 	const token = environment.get("AGENT_INFRA_RUNTIME_SERVICE_TOKEN")?.valueFrom?.secretKeyRef;
@@ -95,7 +97,7 @@ function readReceiver(kube: Kubectl, target: Receiver) {
 		condition.type === "Ready" && condition.status === "True") &&
 		pod.spec.restartPolicy === "Never" && pod.spec.automountServiceAccountToken === false && pod.spec.serviceAccountName === name &&
 		pod.spec.nodeSelector?.type === "virtual-kubelet" && pod.spec.nodeName?.startsWith("virtual-kubelet-") &&
-		runtime?.image?.endsWith(`@${target.imageDigest}`) && runtimeDigest &&
+		runtime?.image?.endsWith(`@${target.imageDigest}`) &&
 		env("GRANT_ISSUER") === "ack-template-validation" && env("GRANT_KEY_ID") === "ack-validation-v1" &&
 		env("WORKER_ID") === "ack-template-validator" && env("DRIVER") === target.driver &&
 		env("AGENT_ID") === `template-validation-agent-${target.template}-${owner.slice(0, 8)}` &&
@@ -126,7 +128,7 @@ function readReceiver(kube: Kubectl, target: Receiver) {
 		policy.spec.podSelector.matchLabels[scopeLabel] === purpose, "RETIREMENT_DEPENDENCY_CHANGED");
 
 	return {
-		...identity, owner, purpose, appSource, sessionCompute: "eci" as const, imageDigest: target.imageDigest, runtimeDigest: runtimeDigest as string, template: target.template,
+		...identity, owner, purpose, appSource, sessionCompute: "eci" as const, imageDigest: target.imageDigest, runtimeDigest, template: target.template,
 		createdAt: String(pod.metadata.creationTimestamp), driver: target.driver, publicKeySha256: target.publicKeySha256,
 		credentialReference: { name, key: "service-token" },
 		preserve: {
@@ -185,7 +187,7 @@ export async function readLegacyRetirementPlan(input: {
 	const selected = receivers.filter(item => !target || item.template === target);
 	assert(selected.length > 0, "RETIREMENT_TARGET_INVALID");
 	const evidence = await store.legacyRetirementEvidence(selected.map(item => item.uid));
-	assert(!evidence.priorClaims.length, "RETIREMENT_ALREADY_RESERVED");
+	assert(evidence.priorClaims.every(claim => claim.notSent === true), "RETIREMENT_ALREADY_RESERVED");
 	const targets = selected.map((item) => {
 		const pod = readReceiver(kube, item);
 		const retainedProfiles = evidence.archives.filter(archive => archive.source === item.appSource)
@@ -200,7 +202,7 @@ export async function readLegacyRetirementPlan(input: {
 			retainedProfiles, profileAttribution: "unknown" as const } };
 	});
 	return {
-		installation, namespace, identitySha256: sha256(input.expectedActor), protectedResults: { uid: evidence.uid, archiveSha256: evidence.archiveSha256 },
+		installation, namespace, identitySha256: sha256(input.expectedActor), protectedResults: { uid: evidence.uid, archiveSha256: evidence.archiveSha256, priorClaims: evidence.priorClaims },
 		targets, risk: "Pod removal ends live receiver access. The original operation and original read authority are unknown. The bound volumes and dependency objects are retained.",
 	};
 }
@@ -225,6 +227,19 @@ export function deletePlannedLegacyReceiver(ns: string, { name, uid, resourceVer
 	return "accepted" as const;
 }
 
+export async function retireApprovedLegacyReceiver(ns: string, target: PodIdentity, kube: Kubectl,
+	reserve: () => Promise<() => Promise<void>>, revalidate: () => void) {
+	const recordNotSent = await reserve();
+	try {
+		revalidate();
+	} catch (error) {
+		await recordNotSent();
+		throw error;
+	}
+	// Any return or failure after this boundary leaves the original reservation blocking future sends.
+	return deletePlannedLegacyReceiver(ns, target, kube);
+}
+
 export async function applyLegacyRetirement(plan: LegacyRetirementPlan, current: () => Promise<LegacyRetirementPlan>,
 	kube: Kubectl, store: Store, artifact: LegacyMeasurementEvidence, applyRun: string,
 	checkSource: () => void, outcomes: Array<{ uid: string; outcome: ReturnType<typeof deletePlannedLegacyReceiver> }>) {
@@ -240,14 +255,15 @@ export async function applyLegacyRetirement(plan: LegacyRetirementPlan, current:
 		const { original, ...approved } = target;
 		assert(pinned && isDeepStrictEqual(readReceiver(kube, pinned), approved), "RETIREMENT_TARGET_CHANGED");
 		checkSource();
-		await store.reserveLegacyReceiverRetirement({
+		const reserve = () => store.reserveLegacyReceiverRetirement({
 			...plan.installation, appSource: pinned.appSource, templateId: pinned.template, imageDigest: pinned.imageDigest, sessionCompute: target.sessionCompute,
 		}, { podUid: target.uid, plan: artifact, applyRun }, {
 			boundaryRef: `legacy-receiver-${target.uid}`, evidenceSha256: sha256(JSON.stringify(target)), history: [original.candidate],
 		}, plan.protectedResults);
-		checkSource();
-		assert(isDeepStrictEqual(readReceiver(kube, pinned), approved), "RETIREMENT_TARGET_CHANGED");
-		const outcome = deletePlannedLegacyReceiver(namespace, target, kube);
+		const outcome = await retireApprovedLegacyReceiver(namespace, target, kube, reserve, () => {
+			checkSource();
+			assert(isDeepStrictEqual(readReceiver(kube, pinned), approved), "RETIREMENT_TARGET_CHANGED");
+		});
 		outcomes.push({ uid: target.uid, outcome });
 		assert(outcome === "accepted" || outcome === "original-absent", "RETIREMENT_DELETE_UNCONFIRMED");
 	}

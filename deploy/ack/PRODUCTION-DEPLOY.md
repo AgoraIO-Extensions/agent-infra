@@ -49,8 +49,9 @@ Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment �
 
 用户确认该制品后，发布负责人单独派发 `retirement-apply`，将 `retirement_plan` 设为
 `run/attempt/artifact-id/sha256-hex`，其中摘要为原生制品 SHA-256 的 64 位十六进制值。
-Apply 继续走 `production-approval`。若当前代码、环境提交或现场状态漂移，需要生成新 Plan 并重新确认。
-如果删除响应未知，以 Apply 回执和原 UID 回读为准。预检结果库中的同一 UID 记录拒绝后续重复删除。
+Apply 继续走 `production-approval`。执行器发现源码、环境提交或目标漂移时会拒绝。若已预留记录，
+执行器会在确认没有发出删除时保留此次未发送证据，允许生成新 Plan 并重新确认，原制品不可复用。
+若删除已开始，或执行器无法证实未发送，按 Apply 回执和原 UID 只读查证。预检结果库拒绝同一 UID 的后续删除。
 如果同批另一项尚未开始，可用独立的只读 Plan 核对该项。验收负责人复核原 UID 与保留证据。
 
 ## 续做已应用部署的模板发布
