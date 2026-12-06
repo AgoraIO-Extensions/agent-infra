@@ -650,7 +650,7 @@ function git(args: string[]) {
 	return run("git", ["--no-replace-objects", ...args]);
 }
 function upstream(remote: string, sha: string, ssh?: string) {
-	const env = {
+	const env: NodeJS.ProcessEnv = {
 		PATH: process.env.PATH,
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_CONFIG_GLOBAL: "/dev/null",
@@ -660,6 +660,12 @@ function upstream(remote: string, sha: string, ssh?: string) {
 		GIT_CONFIG_VALUE_0: remote,
 		...(ssh ? { GIT_SSH_COMMAND: ssh } : {}),
 	};
+	if (remote === publicRemote) {
+		for (const name of ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"]) {
+			const value = process.env[name];
+			if (value !== undefined) env[name] = value;
+		}
+	}
 	requireValue(
 		run("git", ["ls-remote", "--exit-code", "reviewed-source", "refs/heads/main"], undefined, {
 			cwd: tmpdir(),
