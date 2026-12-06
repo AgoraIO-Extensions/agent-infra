@@ -13,7 +13,7 @@ const forbiddenImports = [
 ];
 
 describe("agent-runtime dependency direction", () => {
-	it("depends only on approved Runtime protocol and browser packages at runtime", async () => {
+	it("depends only on approved Runtime protocol, browser and Checkpoint packages at runtime", async () => {
 		const packageJson = JSON.parse(
 			await readFile(new URL("../package.json", import.meta.url), "utf8"),
 		) as { dependencies?: Record<string, string> };
@@ -34,6 +34,8 @@ describe("agent-runtime dependency direction", () => {
 			// #3226：按 CommonMark 解析最终回答中的 sandbox: 引用，与 Web 渲染同一版本。
 			"mdast-util-from-markdown",
 			"playwright-core",
+			// #4983：Runtime Host 和存量 PVC 归档 Pod 共用固定格式的检查点打包器。
+			"tar-stream",
 			// #4614：读取部署 SKILL.md 的 YAML 元数据并拒绝解析错误和警告。
 			"yaml",
 			"zod",
@@ -47,6 +49,7 @@ describe("agent-runtime dependency direction", () => {
 		expect(packageJson.dependencies?.["mdast-util-from-markdown"]).toBe(
 			"2.0.3",
 		);
+		expect(packageJson.dependencies?.["tar-stream"]).toBe("3.2.1");
 		expect(packageJson.dependencies?.yaml).toBe("2.8.3");
 	});
 

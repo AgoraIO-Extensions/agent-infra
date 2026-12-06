@@ -147,9 +147,6 @@ importers:
       node-pty:
         specifier: 1.2.0-beta.15
         version: 1.2.0-beta.15
-      tar-stream:
-        specifier: 3.2.1
-        version: 3.2.1
       ws:
         specifier: 8.21.3
         version: 8.21.3
