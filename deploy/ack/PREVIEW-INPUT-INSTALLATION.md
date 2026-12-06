@@ -48,6 +48,10 @@ stdout 只列来源、目标、对象 UID 与状态。命令将原共享策略 U
 与同槽位对象。已有回执时一并传入，额外核对各个已安装对象的 UID。遇到 403、未知归属、UID 更替或
 无法读回时，由同一安装者检查原对象。命令按原名称检查未知写入，并保留 publisher 已投递的数据。
 
+已登记的[浏览器验收站点](PREVIEW-BROWSER-ACCEPTANCE.md)可以与预装和回读共存。
+预装器沿已登记的私有 main 主线提交回读同槽位配置，并核对实际 namespace UID、不可变登记 UID 和具名准入，
+并原样保留已验证的范围例外和权限。共享策略中的未登记、未完整落地或变宽的扩展视为漂移。
+
 | 安装对象 | 预期权限或行为 |
 | --- | --- |
 | 控制 namespace 内 `<slot>-input-source` | Opaque 含 `helm-repository`、`helm-deploy-key`、`known-hosts`。受保护 `preview-inputs` 具名 get |

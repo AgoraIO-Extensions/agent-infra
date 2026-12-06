@@ -829,6 +829,7 @@ test("the installer admits a registered fixture, grants only named access, and r
 	const f = await chartFixture(t, "p2");
 	const site = { ...f.site, namespaceUid: undefined };
 	const namespace = site.namespace;
+	const privateSource = "b".repeat(40);
 	const control = "agent-infra-preview-control";
 	const alias = "agent-infra-preview-p2";
 	const registration = {
@@ -841,6 +842,9 @@ test("the installer admits a registered fixture, grants only named access, and r
 	const key = (kind, name, ns = "") => [kind.toLowerCase(), ns, name].join("/");
 	const objects = new Map();
 	const changes = [];
+	let uidCounter = 0;
+	const present = (item) =>
+		objects.has(key(item.kind, item.metadata.name, item.metadata.namespace));
 	const put = (kind, name, ns, body) => {
 		const object = {
 			kind,
@@ -849,7 +853,7 @@ test("the installer admits a registered fixture, grants only named access, and r
 				...body.metadata,
 				...(ns && { namespace: ns }),
 				name,
-				uid: key(kind, name, ns),
+				uid: `aabbccdd-0000-0000-0000-${(++uidCounter).toString(16).padStart(12, "0")}`,
 				resourceVersion: "1",
 				generation: 1,
 			},
@@ -916,12 +920,16 @@ test("the installer admits a registered fixture, grants only named access, and r
 			assert.equal(uid.value, object.metadata.uid);
 			assert.equal(version.value, object.metadata.resourceVersion);
 			if (patch.path === "/rules") object.rules = patch.value;
+			else if (patch.path === "/metadata/annotations")
+				object.metadata.annotations = patch.value;
 			else object.spec.matchConditions = patch.value;
 			return args[2];
 		}
 		assert.deepEqual(args.slice(0, 2), ["delete", "--raw"]);
 		const { preconditions } = JSON.parse(input);
-		const target = objects.get(preconditions.uid);
+		const [targetKey, target] = [...objects].find(
+			([, item]) => item.metadata.uid === preconditions.uid,
+		);
 		assert.equal(
 			target.metadata.resourceVersion,
 			preconditions.resourceVersion,
@@ -931,7 +939,7 @@ test("the installer admits a registered fixture, grants only named access, and r
 			assert.ok(
 				args[2].includes("/namespaces/" + target.metadata.namespace + "/"),
 			);
-		objects.delete(preconditions.uid);
+		objects.delete(targetKey);
 		return target.metadata.name;
 	};
 	assert.throws(
@@ -941,6 +949,7 @@ test("the installer admits a registered fixture, grants only named access, and r
 				{ ...registration, slot: "p5" },
 				"configure",
 				kube,
+				privateSource,
 			),
 		/CONTROL_INVALID/,
 	);
@@ -951,12 +960,19 @@ test("the installer admits a registered fixture, grants only named access, and r
 				{ ...registration, namespaceUid: uid },
 				"configure",
 				kube,
+				privateSource,
 			),
 		/CONTROL_INVALID/,
 	);
 	assert.deepEqual(changes, []);
-	configurePreviewBrowserSite(site, registration, "configure", kube);
-	assert.equal(changes.at(-1), "ConfigMap");
+	configurePreviewBrowserSite(
+		site,
+		registration,
+		"configure",
+		kube,
+		privateSource,
+	);
+	assert.deepEqual(changes.slice(-2), ["ConfigMap", "patch"]);
 	assert.equal(original.spec.matchConditions[0].expression, "original");
 	assert.match(
 		original.spec.matchConditions[1].expression,
@@ -986,7 +1002,13 @@ test("the installer admits a registered fixture, grants only named access, and r
 	assert.equal(binding.spec.paramRef.parameterNotFoundAction, "Deny");
 	assert.equal(binding.spec.paramRef.name, receiptName);
 	const before = changes.length;
-	configurePreviewBrowserSite(site, registration, "configure", kube);
+	configurePreviewBrowserSite(
+		site,
+		registration,
+		"configure",
+		kube,
+		privateSource,
+	);
 	assert.equal(changes.length, before);
 	const target = put("Namespace", namespace, "", {
 		apiVersion: "v1",
@@ -1024,23 +1046,43 @@ test("the installer admits a registered fixture, grants only named access, and r
 	const owner = route.metadata.ownerReferences[0];
 	owner.uid = "other-namespace-instance";
 	assert.throws(
-		() => configurePreviewBrowserSite(site, registration, "revoke", kube),
+		() =>
+			configurePreviewBrowserSite(
+				site,
+				registration,
+				"revoke",
+				kube,
+				privateSource,
+			),
 		/PREVIEW_BROWSER_SITE_INVALID/,
 	);
-	assert.ok(objects.has(grant.metadata.uid));
-	assert.ok(objects.has(route.metadata.uid));
-	assert.ok(objects.has(ingress.metadata.uid));
+	assert.ok(present(grant));
+	assert.ok(present(route));
+	assert.ok(present(ingress));
 	owner.uid = target.metadata.uid;
 	unreadable = "statefulsets";
 	assert.throws(
-		() => configurePreviewBrowserSite(site, registration, "revoke", kube),
+		() =>
+			configurePreviewBrowserSite(
+				site,
+				registration,
+				"revoke",
+				kube,
+				privateSource,
+			),
 		/configured read unavailable/,
 	);
-	assert.ok(workload.every((item) => objects.has(item.metadata.uid)));
-	assert.ok(objects.has(ingress.metadata.uid));
+	assert.ok(workload.every((item) => present(item)));
+	assert.ok(present(ingress));
 	unreadable = undefined;
-	configurePreviewBrowserSite(site, registration, "revoke", kube);
-	assert.ok(workload.every((item) => !objects.has(item.metadata.uid)));
+	configurePreviewBrowserSite(
+		site,
+		registration,
+		"revoke",
+		kube,
+		privateSource,
+	);
+	assert.ok(workload.every((item) => !present(item)));
 	assert.deepEqual(original.spec.matchConditions, [
 		{ name: "slot-scope", expression: "original" },
 	]);
@@ -1048,7 +1090,13 @@ test("the installer admits a registered fixture, grants only named access, and r
 	assert.equal(objects.size, 3);
 	assert.equal(objects.has(key("ConfigMap", receiptName, control)), false);
 	const after = changes.length;
-	configurePreviewBrowserSite(site, registration, "revoke", kube);
+	configurePreviewBrowserSite(
+		site,
+		registration,
+		"revoke",
+		kube,
+		privateSource,
+	);
 	assert.equal(changes.length, after);
 });
 

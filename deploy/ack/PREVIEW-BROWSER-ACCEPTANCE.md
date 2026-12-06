@@ -27,7 +27,10 @@ AGENT_INFRA_KUBECONFIG=/absolute/path/authorized-kubeconfig node deploy/ack/prev
 供应命令校验私有 main 提交、独立登记和现场集群。先安装并回读仅覆盖具名 fixture Ingress、Certificate 和
 RoleBinding 的准入与读权限，再配置同槽位既有准入的窄范围例外，最后发布
 `agent-infra-preview-control/browser-acceptance-<hostname-sha256-prefix>` 不可变 ConfigMap。
-名称后缀为 hostname UTF-8 SHA-256 前 40 字符。每个 host 只能绑定一个槽位。主部署工作流在准备镜像前
+名称后缀为 hostname UTF-8 SHA-256 前 40 字符。每个 host 只能绑定一个槽位。
+具名控制对象记录供应时获准的私有 main 提交，Ingress 准入绑定同时记录已发布登记的实际 UID。
+输入预装器沿该提交核对原登记及准入。其它槽位可继续使用当前 main 预装，包括私有 main 已前进到待执行的站点轮换时。
+主部署工作流在准备镜像前
 以只读方式核对登记与现场 UID；配置投递绑定同一 run、attempt 与获准站点配置，writer 写入前再次核对登记。
 配置或登记固定的 UID 都须与实际匹配，跨分支替换在销毁前拒绝。
 初次安装可省略两个固定 UID，执行器在创建后用实际 UID 绑定运行及回执。

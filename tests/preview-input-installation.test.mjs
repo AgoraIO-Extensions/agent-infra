@@ -65,6 +65,7 @@ const control = "agent-infra-preview-control";
 const legacyName = "agent-infra-preview-p1-deploy-scope";
 const resourceKinds = {
 	namespaces: "namespace",
+	configmaps: "configmap",
 	secrets: "secret",
 	roles: "role",
 	rolebindings: "rolebinding",
@@ -128,6 +129,7 @@ async function fixture(slot) {
 		metadata: { name: legacyName },
 		spec: {
 			failurePolicy: "Fail",
+			matchConditions: [{ name: "writer", expression: "true" }],
 			validations: [
 				{
 					expression:
@@ -164,10 +166,14 @@ async function fixture(slot) {
 	const save = (object, fixedUid) => {
 		const stored = {
 			...structuredClone(object),
+			...(object.kind === "ValidatingAdmissionPolicy" && {
+				status: { observedGeneration: 1, typeChecking: {} },
+			}),
 			metadata: {
 				...object.metadata,
 				uid: fixedUid ?? uid(100 + version),
 				resourceVersion: String(++version),
+				generation: 1,
 			},
 		};
 		objects.set(
@@ -200,6 +206,7 @@ async function fixture(slot) {
 	});
 	const writes = [];
 	const options = { user: "authorized-installer" };
+	const browserSites = new Map();
 	function allowed(user, attributes) {
 		if (!user)
 			return (
@@ -244,6 +251,10 @@ async function fixture(slot) {
 		return false;
 	}
 	const kube = (args, raw) => {
+		if (args[0] === "wait") {
+			assert.ok(options.siteInstaller);
+			return "";
+		}
 		if (args[0] === "auth")
 			return JSON.stringify({
 				kind: "SelfSubjectReview",
@@ -260,9 +271,27 @@ async function fixture(slot) {
 			);
 			if (args[2] === options.unreadable)
 				throw Error("PREVIEW_INPUT_INSTALLATION_READBACK_UNKNOWN");
+			if (args.includes("jsonpath={.metadata.uid}"))
+				return current?.metadata.uid ?? "";
 			return current ? JSON.stringify(current) : "";
 		}
-		const body = JSON.parse(raw);
+		const patchArg = args.indexOf("-p");
+		const body = JSON.parse(patchArg === -1 ? raw : args[patchArg + 1]);
+		if (args[0] === "delete") {
+			assert.ok(options.siteInstaller && args[1] === "--raw");
+			const [, namespace, resource, name] = args[2].match(
+				/(?:\/namespaces\/([^/]+))?\/([^/]+)\/([^/]+)$/u,
+			);
+			const id = objectId(resource, name, namespace);
+			const previous = objects.get(id);
+			assert.deepEqual(body.preconditions, {
+				uid: previous.metadata.uid,
+				resourceVersion: previous.metadata.resourceVersion,
+			});
+			writes.push({ operation: args[0], body, args });
+			objects.delete(id);
+			return name;
+		}
 		if (args[1] === "--raw") {
 			const {
 				spec: { user, resourceAttributes },
@@ -280,6 +309,38 @@ async function fixture(slot) {
 		}
 		writes.push({ operation: args[0], body, args });
 		if (args[0] === "patch") {
+			if (options.siteInstaller) {
+				const previous = objects.get(objectId(args[1], args[2]));
+				const [objectUid, version, patch] = body;
+				assert.deepEqual(objectUid, {
+					op: "test",
+					path: "/metadata/uid",
+					value: previous.metadata.uid,
+				});
+				assert.deepEqual(version, {
+					op: "test",
+					path: "/metadata/resourceVersion",
+					value: previous.metadata.resourceVersion,
+				});
+				assert.equal(patch.op, "add");
+				const next = structuredClone(previous);
+				if (patch.path === "/rules") {
+					assert.equal(previous.kind, "ClusterRole");
+					next.rules = patch.value;
+				} else if (patch.path === "/metadata/annotations") {
+					assert.equal(previous.kind, "ValidatingAdmissionPolicyBinding");
+					assert.ok(
+						previous.metadata.name.endsWith("-browser-acceptance-ingress"),
+					);
+					next.metadata.annotations = patch.value;
+				} else {
+					assert.equal(previous.kind, "ValidatingAdmissionPolicy");
+					assert.equal(patch.path, "/spec/matchConditions");
+					next.spec.matchConditions = patch.value;
+				}
+				save(next, previous.metadata.uid);
+				return args[2];
+			}
 			assert.equal(args[1], `validatingadmissionpolicies.${admission}`);
 			assert.equal(args[2], legacyName);
 			assert.ok(args.includes("--patch-file=/dev/stdin"));
@@ -317,14 +378,319 @@ async function fixture(slot) {
 	};
 	return {
 		target,
-		io: { kube, legacy: [policy, binding], profile },
+		io: {
+			kube,
+			legacy: [policy, binding],
+			profile,
+			browserSite: (
+				slot,
+				source = options.approvedSource ?? target.privateSource,
+			) => browserSites.get(source)?.get(slot),
+		},
 		writes,
 		objects,
 		options,
 		save,
 		allowed,
+		browserSites,
 	};
 }
+
+test("p2 browser registration preserves p2 readback and p5 installation", async () => {
+	const { installPreviewInputs } = await import(entry);
+	const { configurePreviewBrowserSite } = await import(
+		"../deploy/ack/preview-browser-acceptance-control.ts"
+	);
+	const { io, target, options, objects, writes, save, browserSites } =
+		await fixture("p2");
+	const nextSource = "c".repeat(40);
+	const p5 = {
+		...target,
+		privateSource: nextSource,
+		profile: io.profile("p5"),
+	};
+	const namespace = "agent-infra-preview-p2";
+	save(
+		{
+			apiVersion: "v1",
+			kind: "Namespace",
+			metadata: {
+				name: namespace,
+				labels: {
+					"agent-infra.agora.io/environment": "p2",
+					"agent-infra.agora.io/bootstrap-id": target.profile.installationId,
+				},
+			},
+		},
+		uid(12),
+	);
+	const installed = installPreviewInputs(
+		"apply",
+		target,
+		io,
+		installPreviewInputs("plan", target, io),
+	);
+	assert.equal(installPreviewInputs("plan", p5, io).slot, "p5");
+
+	const site = {
+		slot: "p2",
+		namespace,
+		clusterUid: target.profile.clusterUid,
+		host: "browser-p2.example.test",
+		registration: {
+			origin: "https://browser-p2.example.test",
+			accessRule: "p2-browser",
+			controllerNamespace: "ingress-nginx",
+			issuer: "preview-issuer",
+			sandboxCidrs: ["192.0.2.0/24"],
+			operatorCidrs: ["198.51.100.0/24"],
+			operatorUser: "browser-operator",
+		},
+	};
+	browserSites.set(target.privateSource, new Map([["p2", site]]));
+	const pendingSite = {
+		...site,
+		host: "next-p2.example.test",
+		registration: {
+			...site.registration,
+			origin: "https://next-p2.example.test",
+		},
+	};
+	browserSites.set(nextSource, new Map([["p2", pendingSite]]));
+	const registration = {
+		schemaVersion: 1,
+		slot: site.slot,
+		namespace: site.namespace,
+		clusterUid: site.clusterUid,
+		namespaceUid: uid(12),
+		...site.registration,
+	};
+	options.siteInstaller = true;
+	configurePreviewBrowserSite(
+		site,
+		registration,
+		"configure",
+		io.kube,
+		target.privateSource,
+	);
+	options.siteInstaller = false;
+
+	options.approvedSource = nextSource;
+	const snapshot = structuredClone(objects);
+	const before = writes.length;
+	const attempts = await Promise.allSettled([
+		Promise.resolve().then(() =>
+			installPreviewInputs("readback", target, io, installed),
+		),
+		Promise.resolve().then(() => installPreviewInputs("plan", p5, io)),
+	]);
+	assert.deepEqual(
+		attempts.map((result) =>
+			result.status === "rejected" ? result.reason.message : result.value.slot,
+		),
+		["p2", "p5"],
+	);
+	assert.equal(writes.length, before);
+	const p5Plan = attempts[1].value;
+	assert.equal(p5Plan.privateSource, nextSource);
+
+	const find = (kind, name) => {
+		const entry = [...objects].find(
+			([, item]) => item.kind === kind && name(item.metadata.name),
+		);
+		assert.ok(entry);
+		return entry;
+	};
+	const record = find("ConfigMap", (name) =>
+		name.startsWith("browser-acceptance-"),
+	);
+	const policy = find(
+		"ValidatingAdmissionPolicy",
+		(name) => name === "agent-infra-preview-p2-browser-acceptance-ingress",
+	);
+	const siteBinding = find(
+		"ValidatingAdmissionPolicyBinding",
+		(name) => name === "agent-infra-preview-p2-browser-acceptance-ingress",
+	);
+	const sourceAnnotation = "agent-infra.agora.io/browser-acceptance-source";
+	const shared = find(
+		"ValidatingAdmissionPolicy",
+		(name) => name === legacyName,
+	);
+	const deployer = find(
+		"ClusterRole",
+		(name) => name === `${namespace}-deployer`,
+	);
+	const ns = find("Namespace", (name) => name === namespace);
+	for (const [label, [key, original], mutate] of [
+		[
+			"registration owner",
+			record,
+			(item) => {
+				item.metadata.annotations = {};
+			},
+		],
+		[
+			"registration source changed",
+			record,
+			(item) => {
+				item.metadata.annotations[sourceAnnotation] = nextSource;
+			},
+		],
+		[
+			"binding source changed",
+			siteBinding,
+			(item) => {
+				item.metadata.annotations[sourceAnnotation] = nextSource;
+			},
+		],
+		[
+			"registration UID replaced",
+			record,
+			(item) => {
+				item.metadata.uid = uid(99);
+			},
+		],
+		[
+			"invalid registration UID",
+			record,
+			(item) => {
+				item.metadata.uid = "invalid";
+			},
+		],
+		[
+			"registration origin",
+			record,
+			(item) => {
+				item.data["registration.json"] = JSON.stringify({
+					...registration,
+					origin: "https://foreign.example.test",
+				});
+			},
+		],
+		[
+			"namespace UID",
+			ns,
+			(item) => {
+				item.metadata.uid = uid(99);
+			},
+		],
+		[
+			"namespace owner",
+			ns,
+			(item) => {
+				item.metadata.labels["agent-infra.agora.io/bootstrap-id"] = uid(99);
+			},
+		],
+		[
+			"deployer extra permission",
+			deployer,
+			(item) => {
+				item.rules.push({
+					apiGroups: [""],
+					resources: ["secrets"],
+					verbs: ["list"],
+				});
+			},
+		],
+		[
+			"fixture admission widened",
+			policy,
+			(item) => {
+				item.spec.validations[1].expression = "true";
+			},
+		],
+		[
+			"fixture policy not observed",
+			policy,
+			(item) => {
+				item.status.observedGeneration = 0;
+			},
+		],
+		[
+			"shared exception widened",
+			shared,
+			(item) => {
+				item.spec.matchConditions.at(-1).expression = "true";
+			},
+		],
+	]) {
+		const changed = structuredClone(original);
+		mutate(changed);
+		objects.set(key, changed);
+		assert.throws(
+			() => installPreviewInputs("readback", target, io, installed),
+			/OWNERSHIP_CHANGED/,
+			label,
+		);
+		assert.throws(
+			() => installPreviewInputs("apply", p5, io, p5Plan),
+			/OWNERSHIP_CHANGED/,
+			label,
+		);
+		assert.equal(writes.length, before, label);
+		objects.set(key, original);
+	}
+	browserSites.delete(target.privateSource);
+	assert.throws(
+		() => installPreviewInputs("apply", p5, io, p5Plan),
+		/OWNERSHIP_CHANGED/,
+	);
+	assert.equal(writes.length, before);
+	browserSites.set(target.privateSource, new Map([["p2", site]]));
+
+	assert.equal(
+		installPreviewInputs("apply", p5, io, p5Plan).state,
+		"installed",
+	);
+	for (const [key, object] of snapshot) {
+		const current = objects.get(key);
+		if (
+			object.kind === "ValidatingAdmissionPolicy" &&
+			object.metadata.name === legacyName
+		) {
+			assert.deepEqual(
+				current.spec.matchConditions,
+				object.spec.matchConditions,
+			);
+			assert.equal(current.metadata.uid, object.metadata.uid);
+			assert.equal(
+				current.metadata.annotations[
+					"agent-infra.agora.io/preview-deploy-scope-slots"
+				],
+				"p2,p5",
+			);
+		} else {
+			assert.deepEqual(current, object);
+		}
+	}
+	const beforeReentry = writes.length;
+	assert.equal(
+		installPreviewInputs(
+			"apply",
+			target,
+			io,
+			installPreviewInputs("plan", target, io),
+		).state,
+		"installed",
+	);
+	assert.equal(writes.length, beforeReentry);
+
+	options.siteInstaller = true;
+	configurePreviewBrowserSite(
+		site,
+		registration,
+		"revoke",
+		io.kube,
+		target.privateSource,
+	);
+	options.siteInstaller = false;
+	assert.equal(objects.has(record[0]), false);
+	const beforeRevoked = writes.length;
+	assert.equal(installPreviewInputs("plan", target, io).slot, "p2");
+	assert.equal(installPreviewInputs("plan", p5, io).slot, "p5");
+	assert.equal(writes.length, beforeRevoked);
+});
 
 test("p2 and p5 install isolated grants, route admission and retain publisher-owned payloads", async () => {
 	const { installPreviewInputs } = await import(entry);

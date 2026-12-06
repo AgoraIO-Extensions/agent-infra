@@ -4,13 +4,16 @@ import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { browserSiteAdmissionName, browserSiteControlNamespace, browserSiteName, browserSiteWriter, parsePreviewBrowserSite, retireBrowserSite, type PreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { approvedPreviewConfig } from "./preview-deploy-materials.ts";
-import { previewNamespace, previewSlot } from "./preview-slot.ts";
+import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { privateBytes } from "./private-input.ts";
 
 const invalid = "PREVIEW_BROWSER_SITE_CONTROL_INVALID";
 const group = "rbac.authorization.k8s.io";
 const admission = "admissionregistration.k8s.io";
 const ownership = "agent-infra.agora.io/browser-acceptance-control";
+const sourceAnnotation = "agent-infra.agora.io/browser-acceptance-source";
+const registrationUidAnnotation = "agent-infra.agora.io/browser-acceptance-registration-uid";
+const privateCommit = /^[a-f0-9]{40}$/u;
 const reader = browserSiteName + "-reader";
 const repo = "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
@@ -19,12 +22,15 @@ type SiteIdentity = Pick<PreviewBrowserSite, "slot" | "namespace" | "clusterUid"
 const asUser = (name: string) => ({ apiGroup: group, kind: "User", name });
 const quoted = JSON.stringify;
 
+const controlName = (slot: PreviewSlot) => previewNamespace(slot) + "-browser-acceptance";
+const ingressBindingName = (slot: PreviewSlot) => controlName(slot) + "-ingress";
+
 function policy(site: SiteIdentity, pin: string | undefined, receipt: string) {
 	const { slot, namespace, host, registration } = site;
 	// Kubernetes declares NamespaceMetadata.UID in CEL but supplies the JSON key uid at evaluation.
 	const pinnedNamespace = pin ? " && dyn(namespaceObject.metadata).uid == " + quoted(pin) : "";
 	const cidrs = [...new Set([...registration.sandboxCidrs, ...registration.operatorCidrs])].join(",");
-	const name = "agent-infra-preview-" + slot + "-browser-acceptance";
+	const name = controlName(slot);
 	const requiredAnnotations = {
 		"nginx.ingress.kubernetes.io/ssl-redirect": "true",
 		"nginx.ingress.kubernetes.io/force-ssl-redirect": "true",
@@ -90,9 +96,9 @@ function policy(site: SiteIdentity, pin: string | undefined, receipt: string) {
 	})) };
 }
 
-function controls(site: SiteIdentity & { namespaceUid?: string }, registration: any) {
+function controls(site: SiteIdentity & { namespaceUid?: string }, registration: any, source: string, registrationUid?: string) {
 	const { slot, namespace, host } = site;
-	const owner = { [ownership]: slot };
+	const owner: Record<string, string> = { [ownership]: slot, [sourceAnnotation]: source };
 	const named = (kind: string, name: string, content: object, ns?: string, apiVersion = group + "/v1") => ({
 		apiVersion, kind, metadata: { name, ...(ns && { namespace: ns }), annotations: owner }, ...content,
 	});
@@ -123,6 +129,12 @@ function controls(site: SiteIdentity & { namespaceUid?: string }, registration: 
 			roleRef: { apiGroup: group, kind: "ClusterRole", name }, subjects: [asUser(principal)],
 		}));
 	}
+	if (registrationUid) {
+		const ingress = controls.find(object => object.kind === "ValidatingAdmissionPolicyBinding" &&
+			object.metadata.name === ingressBindingName(slot));
+		assert(ingress, invalid);
+		ingress.metadata.annotations = { ...owner, [registrationUidAnnotation]: registrationUid };
+	}
 	return { controls, record: named("ConfigMap", browserSiteAdmissionName(host), {
 		immutable: true, data: { "registration.json": receipt },
 	}, browserSiteControlNamespace, "v1") };
@@ -133,7 +145,7 @@ function get(kind: string, name: string, kube: Kube, namespace?: string) {
 	if (!raw) return;
 	const object = JSON.parse(raw);
 	assert(object.metadata?.name === name && object.metadata.namespace === namespace && object.metadata.uid &&
-		object.metadata.resourceVersion && !object.metadata.deletionTimestamp, invalid);
+		object.metadata.resourceVersion && !object.metadata.deletionTimestamp && !object.metadata.ownerReferences?.length, invalid);
 	return object;
 }
 
@@ -178,54 +190,117 @@ function patchExact(object: any, path: string, value: unknown, kube: Kube) {
 	kube(["patch", object.kind.toLowerCase(), name, "--type=json", "-p", JSON.stringify(changes), "-o", "name"]);
 }
 
+export function browserSitePolicyException(slot: PreviewSlot, policyName: string) {
+	const release = previewNamespace(slot);
+	const resourceScope = policyName === release + "-resource-scope";
+	if (!resourceScope && policyName !== release + "-deploy-scope" &&
+		policyName !== "agent-infra-preview-p1-deploy-scope") return;
+	const resources = resourceScope ? ["ingresses", "certificates"] : ["rolebindings"];
+	const resourceName = resourceScope ? browserSiteName : reader;
+	return {
+		name: "browser-acceptance-" + slot,
+		expression: `!(request.namespace == ${quoted(release)} && request.resource.resource in ${quoted(resources)} && object != null && object.metadata.name == ${quoted(resourceName)})`,
+	};
+}
+
+export const browserSiteDeployerRule = {
+	apiGroups: [group], resources: ["roles", "rolebindings"], resourceNames: [reader], verbs: ["get", "update", "patch", "delete"],
+};
+
 function existingControls(site: SiteIdentity, enable: boolean, kube: Kube) {
-	const label = "browser-acceptance-" + site.slot;
-	const release = "agent-infra-preview-" + site.slot;
-	const identities = [
-		[release + "-resource-scope", ["ingresses", "certificates"], browserSiteName],
-		[release + "-deploy-scope", ["rolebindings"], reader],
-		...(site.slot === "p1" ? [] : [["agent-infra-preview-p1-deploy-scope", ["rolebindings"], reader]]),
-	] as [string, string[], string][];
+	const release = previewNamespace(site.slot);
+	const names = [release + "-resource-scope", release + "-deploy-scope"];
+	if (site.slot !== "p1") names.push("agent-infra-preview-p1-deploy-scope");
 	const plans: (() => void)[] = [];
-	for (const [name, resources, resourceName] of identities) {
+	for (const name of names) {
 		const original = get("validatingadmissionpolicy", name, kube);
 		if (!original) continue;
 		const conditions = original.spec?.matchConditions;
+		const exception = browserSitePolicyException(site.slot, name)!;
+		const scope = name.endsWith("-resource-scope") ? "_INGRESS_SCOPE" : "_ROLE_BINDING_SCOPE";
 		assert(original.kind === "ValidatingAdmissionPolicy" && Array.isArray(conditions) &&
 			original.spec.failurePolicy === "Fail" && original.spec.validations?.some((rule: any) =>
-				typeof rule.message === "string" && (resources[0] === "rolebindings" ? rule.message.endsWith("_ROLE_BINDING_SCOPE") : rule.message.endsWith("_INGRESS_SCOPE"))), invalid);
-		const expression = `!(request.namespace == ${quoted(site.namespace)} && request.resource.resource in ${quoted(resources)} && object != null && object.metadata.name == ${quoted(resourceName)})`;
-		const match = conditions.filter((entry: any) => entry.name === label);
-		assert(match.length < 2 && (!match.length || match[0].expression === expression), invalid);
+				typeof rule.message === "string" && rule.message.endsWith(scope)), invalid);
+		const match = conditions.filter((entry: any) => entry.name === exception.name);
+		assert(match.length < 2 && (!match.length || isDeepStrictEqual(match[0], exception)), invalid);
 		if (enable !== (match.length === 1)) {
-			const value = enable ? [...conditions, { name: label, expression }] : conditions.filter((entry: any) => entry.name !== label);
+			const value = enable ? [...conditions, exception] : conditions.filter((entry: any) => entry.name !== exception.name);
 			plans.push(() => {
 				patchExact(original, "/spec/matchConditions", value, kube);
 				assert(isDeepStrictEqual(get("validatingadmissionpolicy", name, kube)?.spec.matchConditions, value), invalid);
 			});
 		}
 	}
-	const roleName = release + "-deployer";
-	const role = get("clusterrole", roleName, kube);
+	const role = get("clusterrole", release + "-deployer", kube);
 	assert(role?.kind === "ClusterRole" && Array.isArray(role.rules), invalid);
-	const addition = { apiGroups: [group], resources: ["roles", "rolebindings"], resourceNames: [reader], verbs: ["get", "update", "patch", "delete"] };
-	const match = role.rules.filter((rule: any) => isDeepStrictEqual(rule, addition));
+	const match = role.rules.filter((rule: unknown) => isDeepStrictEqual(rule, browserSiteDeployerRule));
 	assert(match.length < 2, invalid);
 	if (enable !== (match.length === 1)) {
-		const rules = enable ? [...role.rules, addition] : role.rules.filter((rule: any) => !isDeepStrictEqual(rule, addition));
+		const rules = enable ? [...role.rules, browserSiteDeployerRule] :
+			role.rules.filter((rule: unknown) => !isDeepStrictEqual(rule, browserSiteDeployerRule));
 		plans.push(() => {
 			patchExact(role, "/rules", rules, kube);
-			assert(isDeepStrictEqual(get("clusterrole", roleName, kube)?.rules, rules), invalid);
+			assert(isDeepStrictEqual(get("clusterrole", release + "-deployer", kube)?.rules, rules), invalid);
 		});
 	}
-	return () => { for (const patch of plans) patch(); };
+	return plans;
 }
 
-export function configurePreviewBrowserSite(site: SiteIdentity & { namespaceUid?: string }, registration: any, operation: "configure" | "revoke", kube: Kube) {
-	const { slot, namespace, clusterUid, namespaceUid } = site;
+function registrationPin(site: SiteIdentity, registration: any) {
 	const { namespaceUid: fixed, ...record } = registration;
 	assert((fixed === undefined || typeof fixed === "string" && uuid.test(fixed)) &&
-		isDeepStrictEqual(record, { schemaVersion: 1, slot, namespace, clusterUid, ...site.registration }), invalid);
+		isDeepStrictEqual(record, { schemaVersion: 1, slot: site.slot, namespace: site.namespace, clusterUid: site.clusterUid, ...site.registration }), invalid);
+	return fixed as string | undefined;
+}
+
+function verifyPolicyReady(policy: any) {
+	assert(policy?.status?.typeChecking && policy.status.observedGeneration === policy.metadata.generation &&
+		!policy.status.typeChecking.expressionWarnings?.length, invalid);
+}
+
+export function verifyRegisteredBrowserSiteControls(
+	slot: PreviewSlot,
+	readSite: (slot: PreviewSlot, source: string) => PreviewBrowserSite | undefined,
+	kube: Kube,
+) {
+	const binding = get("validatingadmissionpolicybinding", ingressBindingName(slot), kube);
+	const source = binding?.metadata.annotations?.[sourceAnnotation];
+	const recordUid = binding?.metadata.annotations?.[registrationUidAnnotation];
+	assert(typeof recordUid === "string" && uuid.test(recordUid), invalid);
+	assert(binding && typeof source === "string" && privateCommit.test(source) &&
+		binding.metadata.annotations[ownership] === slot, invalid);
+	const site = readSite(slot, source);
+	assert(site?.slot === slot && site.namespace === previewNamespace(slot), invalid);
+	const { namespace, namespaceUid, host } = site;
+	const target = get("namespace", namespace, kube);
+	assert(!target || uuid.test(target.metadata.uid) && target.metadata.labels?.["agent-infra.agora.io/environment"] === slot, invalid);
+	const record = get("configmap", browserSiteAdmissionName(host), kube, browserSiteControlNamespace);
+	assert(record?.metadata.uid === recordUid, invalid);
+	const registration = JSON.parse(record.data?.["registration.json"]);
+	const fixed = registrationPin(site, registration);
+	assert((namespaceUid === undefined || namespaceUid === target?.metadata.uid) &&
+		(fixed === undefined || fixed === target?.metadata.uid), invalid);
+	const desired = controls(site, registration, source, recordUid);
+	for (const object of desired.controls) {
+		const live = managed(object, kube);
+		assert(live && uuid.test(live.metadata.uid), invalid);
+		if (object.kind === "ValidatingAdmissionPolicy") verifyPolicyReady(live);
+		if (object.kind === binding.kind && object.metadata.name === binding.metadata.name) {
+			assert(live.metadata.uid === binding.metadata.uid &&
+				live.metadata.resourceVersion === binding.metadata.resourceVersion, invalid);
+		}
+	}
+	assert(existingControls(site, true, kube).length === 0, invalid);
+	const current = managed(desired.record, kube);
+	assert(current?.metadata.uid === record.metadata.uid &&
+		current.metadata.resourceVersion === record.metadata.resourceVersion, invalid);
+	return site;
+}
+
+export function configurePreviewBrowserSite(site: SiteIdentity & { namespaceUid?: string }, registration: any, operation: "configure" | "revoke", kube: Kube, source: string) {
+	const { slot, namespace, clusterUid, namespaceUid } = site;
+	assert(privateCommit.test(source), invalid);
+	const fixed = registrationPin(site, registration);
 	assert(kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]).trim() === clusterUid, invalid);
 	const target = get("namespace", namespace, kube);
 	assert(!target || target.metadata.labels?.["agent-infra.agora.io/environment"] === slot, invalid);
@@ -233,8 +308,13 @@ export function configurePreviewBrowserSite(site: SiteIdentity & { namespaceUid?
 		(fixed === undefined || fixed === target?.metadata.uid);
 	assert(operation === "revoke" || withinUid, invalid);
 	const update = existingControls(site, operation === "configure", kube);
-	const desired = controls(site, registration);
+	const name = ingressBindingName(slot);
+	const binding = get("validatingadmissionpolicybinding", name, kube);
+	const boundUid = binding?.metadata.annotations?.[registrationUidAnnotation];
+	assert(boundUid === undefined || typeof boundUid === "string" && uuid.test(boundUid), invalid);
+	const desired = controls(site, registration, source, boundUid);
 	const saved = managed(desired.record, kube);
+	assert(!boundUid || (saved ? saved.metadata.uid === boundUid : operation === "revoke"), invalid);
 	for (const object of desired.controls) managed(object, kube);
 	if (operation === "configure") {
 		for (const object of desired.controls) {
@@ -245,13 +325,25 @@ export function configurePreviewBrowserSite(site: SiteIdentity & { namespaceUid?
 				kube(["wait", "--for=jsonpath={.status.observedGeneration}=" + live.metadata.generation,
 					"validatingadmissionpolicy/" + live.metadata.name, "--timeout=18s"]);
 				const checked = managed(object, kube);
-				assert(checked?.status?.typeChecking && checked.status.observedGeneration === live.metadata.generation &&
-					!checked.status.typeChecking.expressionWarnings?.length, invalid);
+				assert(checked?.metadata.generation === live.metadata.generation, invalid);
+				verifyPolicyReady(checked);
 			}
 		}
-		update();
+		for (const patch of update) patch();
 		if (!saved) kube(["create", "-f", "-", "-o", "name"], JSON.stringify(desired.record));
-		assert(managed(desired.record, kube), invalid);
+		const record = managed(desired.record, kube);
+		assert(record && uuid.test(record.metadata.uid), invalid);
+		if (!boundUid) {
+			const expected = desired.controls.find(object => object.kind === "ValidatingAdmissionPolicyBinding" &&
+				object.metadata.name === name)!;
+			const before = managed(expected, kube);
+			assert(before, invalid);
+			const annotations = { ...expected.metadata.annotations, [registrationUidAnnotation]: record.metadata.uid };
+			patchExact(before, "/metadata/annotations", annotations, kube);
+			const installed = managed({ ...expected, metadata: { ...expected.metadata, annotations } }, kube);
+			assert(installed?.metadata.uid === before.metadata.uid &&
+				managed(desired.record, kube)?.metadata.uid === record.metadata.uid, invalid);
+		}
 		return;
 	}
 	if (saved) deleteExact(saved, kube);
@@ -259,7 +351,7 @@ export function configurePreviewBrowserSite(site: SiteIdentity & { namespaceUid?
 	if (target && withinUid) retireBrowserSite(namespace, target.metadata.uid, kube, () => {
 		assert(get("namespace", namespace, kube)?.metadata.uid === target.metadata.uid, invalid);
 	});
-	update();
+	for (const patch of update) patch();
 	for (const object of [...desired.controls].reverse()) {
 		const existing = managed(object, kube);
 		if (existing) deleteExact(existing, kube);
@@ -287,7 +379,7 @@ if (import.meta.main) {
 		const kube: Kube = (args, input) => execFileSync("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=20s", ...args], {
 			input, encoding: "utf8", timeout: 25_000, maxBuffer: 2 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 		});
-		configurePreviewBrowserSite(site, registration, operation, kube);
+		configurePreviewBrowserSite(site, registration, operation, kube, privateCommit);
 		console.log(operation === "configure" ? "PREVIEW_BROWSER_SITE_CONFIGURED" : "PREVIEW_BROWSER_SITE_REVOKED");
 	} catch {
 		console.error(invalid);
