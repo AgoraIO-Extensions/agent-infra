@@ -13,6 +13,7 @@ import {
 	extractPrimaryIssueNumbers,
 } from "../../.github/scripts/pr-gates.mjs";
 import { evaluate } from "./guard.mjs";
+import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
 	ASK_REASONS,
@@ -25,7 +26,6 @@ import {
 } from "./state.mjs";
 
 const REPOSITORY = "AgoraIO-Extensions/agent-infra";
-const MAX_BEHIND = 20;
 
 function run(command, args, options = {}) {
 	return execFileSync(command, args, {

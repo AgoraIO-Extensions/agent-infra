@@ -672,3 +672,128 @@ test("a blocker without a wait condition goes back to its owner once a day, neve
 		run.close();
 	}
 });
+
+// The raw read pr-blockers diagnoses for an open PR.
+function openPull(number, { threads = [], pending = false, ...fields } = {}) {
+	return {
+		repository: {
+			branchProtectionRules: {
+				nodes: [{ pattern: "main", requiredStatusCheckContexts: ["PR Gate"] }],
+			},
+		},
+		pullRequest: {
+			number,
+			state: "OPEN",
+			isDraft: false,
+			baseRefName: "main",
+			mergeable: "MERGEABLE",
+			mergeStateStatus: "BLOCKED",
+			commits: {
+				nodes: [
+					{
+						commit: {
+							oid: "a".repeat(40),
+							statusCheckRollup: {
+								contexts: {
+									nodes: [
+										{
+											__typename: "StatusContext",
+											context: "PR Gate",
+											state: pending ? "PENDING" : "SUCCESS",
+											createdAt: new Date(Date.now() - 60_000).toISOString(),
+										},
+									],
+								},
+							},
+						},
+					},
+				],
+			},
+			reviewThreads: {
+				nodes: threads.map((login) => ({
+					isResolved: false,
+					comments: { nodes: [{ author: { login } }] },
+				})),
+			},
+			...fields,
+		},
+	};
+}
+
+test("an open PR has one finding that joins the scan and its blocker's diagnosis, sent to its owner only", async () => {
+	const recent = Date.now() - HOUR;
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: recent }, [OTHER]: { mtimeMs: recent } },
+		pulls: [
+			agentPull(80, 601, {
+				mergeable: "CONFLICTING",
+				mergeStateStatus: "DIRTY",
+			}),
+		],
+		prs: {
+			80: openPull(80, {
+				mergeable: "CONFLICTING",
+				mergeStateStatus: "DIRTY",
+				threads: ["someone"],
+			}),
+		},
+	});
+	try {
+		run.state("own", "601", "--session", OWNER);
+		run.state("own", "602", "--session", OTHER);
+		run.state(
+			"blocker",
+			"open",
+			"pr-80",
+			"--agent",
+			"reviewer",
+			"--issue",
+			"602",
+		);
+		const report = await run.round();
+		assert.deepEqual(report.errors, []);
+		assert.deepEqual(
+			report.findings.map((item) => item.key),
+			["pr-80"],
+		);
+		assert.deepEqual(
+			run.notices(OWNER).map((item) => item.key),
+			["pr-80"],
+		);
+		const [notice] = run.notices(OWNER);
+		assert.match(notice.text, /与 main 有冲突/);
+		// A diagnosis item for the user goes to the owner to decide on.
+		assert.match(notice.text, /1 条其他作者的讨论未解决（user）/);
+		assert.deepEqual(run.notices(OTHER), []);
+		assert.deepEqual(run.messages, []);
+	} finally {
+		run.close();
+	}
+});
+
+test("diagnosis items GitHub still has to settle reach nobody", async () => {
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		pulls: [agentPull(81, 611)],
+		prs: { 81: openPull(81, { pending: true }) },
+	});
+	try {
+		run.state("own", "611", "--session", OWNER);
+		run.state(
+			"blocker",
+			"open",
+			"pr-81",
+			"--agent",
+			"reviewer",
+			"--issue",
+			"611",
+		);
+		const report = await run.round();
+		assert.deepEqual(report.errors, []);
+		assert.deepEqual(report.findings, []);
+		assert.deepEqual(run.notices(OWNER), []);
+		assert.equal(run.blocker("pr-81").status, "investigating");
+	} finally {
+		run.close();
+	}
+});

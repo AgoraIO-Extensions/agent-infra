@@ -29,7 +29,7 @@ import {
 	resolveIssueClaim,
 } from "../../.github/scripts/pr-gates.mjs";
 import { refreshDetachedCheckout, repositoryRoot } from "./hook.mjs";
-import { diagnose, readPullRequest } from "./pr-blockers.mjs";
+import { branchBlockers, diagnose, readPullRequest } from "./pr-blockers.mjs";
 import {
 	ASK_REASONS,
 	addNotice,
@@ -58,7 +58,6 @@ export { codexHome, codexQueue };
 
 export const REPOSITORY = "AgoraIO-Extensions/agent-infra";
 export const STALE_DRAFT_HOURS = 12;
-export const MAX_BEHIND = 20;
 export const WAKE_WINDOW_HOURS = 24;
 export const TAKEOVER_TIMEOUT_MINUTES = 60;
 export const TAKEOVER_REPEAT_HOURS = 24;
@@ -106,30 +105,63 @@ const issueList = (issues) => issues.map((issue) => `#${issue}`).join("、");
 const line = (subject, problems, next) =>
 	`${subject}：${problems.join("；")}。下一步：${next.join("；")}。`;
 
-function pullFinding(pull, context, now) {
+// Kinds of branchBlockers() the PR scan reports itself.
+const BRANCH_KINDS = new Set([
+	"draft",
+	"conflict",
+	"behind",
+	"mergeability-unknown",
+]);
+
+// pullFinding() is the one finding for an open Agent PR: how it stands against
+// its base, whether it is superseded or its owner is lost, and, while a
+// `pr-<n>` blocker waits on it, what its diagnosis says. Every item goes to the
+// owning session of the PR's primary Issue and none to the user (ADR-0062);
+// items GitHub still has to settle go nowhere.
+function pullFinding(pull, context, now, { blocker, diagnosis } = {}) {
+	const agent = pull.labels.some((label) => label.startsWith("agent:"));
+	if (!agent) return null;
 	const problems = [];
 	const add = (kind, text, next) => problems.push({ kind, text, next });
-	const base = pull.baseRefName;
 	const idle = Math.floor(hoursSince(pull.updatedAt, now));
-	if (pull.isDraft && idle >= STALE_DRAFT_HOURS)
-		add(
-			"stale-draft",
-			`Draft 已 ${idle} 小时没有动静`,
-			"代码写完就 `gh pr ready`，不再需要就关闭",
-		);
-	// Conflict and behind share one state: GitHub computes mergeability lazily,
-	// so a PR can flip between them without anything changing.
-	if (pull.mergeable === "CONFLICTING" || pull.mergeStateStatus === "DIRTY")
+	for (const item of branchBlockers(pull, pull.behindBy)) {
+		if (item.owner === "github") continue;
+		if (item.kind === "draft") {
+			if (idle >= STALE_DRAFT_HOURS)
+				add(
+					"stale-draft",
+					`Draft 已 ${idle} 小时没有动静`,
+					"代码写完就 `gh pr ready`，不再需要就关闭",
+				);
+			else if (blocker)
+				add(
+					"draft",
+					item.detail.replace(/。$/, ""),
+					item.next.replace(/。$/, ""),
+				);
+			continue;
+		}
+		// Conflict and behind share one state: GitHub computes mergeability
+		// lazily, so a PR can flip between them without anything changing.
 		add(
 			"base",
-			`与 ${base} 有冲突`,
-			`实现 Agent \`git merge origin/${base}\` 解决冲突后普通推送`,
+			item.detail.replace(/。$/, ""),
+			`实现 Agent ${item.next.replace(/。$/, "")}`,
 		);
-	else if (pull.behindBy > MAX_BEHIND)
+	}
+	for (const item of diagnosis?.blockers ?? []) {
+		if (BRANCH_KINDS.has(item.kind) || item.owner === "github") continue;
 		add(
-			"base",
-			`落后 ${base} ${pull.behindBy} 个提交`,
-			`实现 Agent \`git merge origin/${base}\` 后普通推送`,
+			item.kind,
+			`${item.detail.replace(/。$/, "")}（${item.owner}）`,
+			item.next.replace(/。$/, ""),
+		);
+	}
+	if (blocker?.status === "investigating" && blockerExpired(blocker, now))
+		add(
+			`expired:${blocker.claimedAt}`,
+			`卡点 ${blocker.key} 的排查者 ${blocker.investigator} 已超时未更新`,
+			"下一个登记的会话接手排查",
 		);
 	const replacement = supersededBy([pull.body, ...pull.comments]);
 	if (replacement && replacement !== pull.number)
@@ -138,41 +170,30 @@ function pullFinding(pull, context, now) {
 			`正文或评论写明已被 #${replacement} 替代，但仍未关闭`,
 			"确认替代关系后关闭本 PR",
 		);
-	const agent = pull.labels.some((label) => label.startsWith("agent:"));
-	if (!agent && pull.author !== context.viewer) return null;
-	let session = null;
-	let status = "human";
 	const numbers = extractPrimaryIssueNumbers(pull.body);
 	const issue = numbers.length === 1 ? numbers[0] : null;
-	if (agent) {
-		session =
-			(issue && context.owners[issue]?.session) ||
-			extractAgentSessionId(pull.body) ||
-			null;
-		status = context.sessionStatus(session);
-		if (context.takingOver?.(session))
-			add(
-				"owner-replacing",
-				`负责会话 ${session} 已失效`,
-				"巡检已安排新会话接替，接手后由它处理",
-			);
-		else if (isLost(status) || status === "missing")
-			add(
-				"owner-gone",
-				!session
-					? "找不到负责会话"
-					: `负责会话 ${session} ${LOST_REASON[status] ?? LOST_REASON.gone}`,
-				issue
-					? `由用户在一个主会话中接手 Issue #${issue}（\`state.mjs own ${issue} --session <本会话 ID> --force\`，并按交接规则评论），或关闭本 PR`
-					: "由用户决定接手或关闭本 PR",
-			);
-	}
+	const session =
+		(issue && context.owners[issue]?.session) ||
+		extractAgentSessionId(pull.body) ||
+		null;
+	const status = context.sessionStatus(session);
+	if (context.takingOver?.(session))
+		add(
+			"owner-replacing",
+			`负责会话 ${session} 已失效`,
+			"巡检已安排新会话接替，接手后由它处理",
+		);
+	else if (isLost(status) || status === "missing")
+		add(
+			"owner-gone",
+			!session
+				? "找不到负责会话"
+				: `负责会话 ${session} ${LOST_REASON[status] ?? LOST_REASON.gone}`,
+			issue
+				? `由一个主会话接手 Issue #${issue}（按 deliver 第 3 步），或关闭本 PR`
+				: "由一个主会话接手或关闭本 PR",
+		);
 	if (problems.length === 0) return null;
-	const live = status === "active";
-	// The user hears about a session being replaced or blocked once, not per PR.
-	const quiet =
-		status === "blocked" ||
-		problems.some((item) => item.kind === "owner-replacing");
 	return {
 		key: `pr-${pull.number}`,
 		state: problems
@@ -189,8 +210,8 @@ function pullFinding(pull, context, now) {
 			],
 			problems.map((item) => item.next),
 		),
-		sessions: session && (live || status === "idle") ? [session] : [],
-		human: !live && !quiet,
+		sessions: ["active", "idle"].includes(status) ? [session] : [],
+		human: false,
 	};
 }
 
@@ -363,8 +384,10 @@ function blockerFinding(record, context, now) {
 			(item) => item.owner !== "github",
 		);
 		if (actionable.length === 0) return null;
+		// Not in the open PR list (for example more than 100 open PRs), so the
+		// diagnosis alone goes to the waiting sessions under the PR's key.
 		return {
-			key: `blocker-${key}`,
+			key,
 			state: withExpiry(actionable.map((item) => item.kind)),
 			text: line(
 				subject,
@@ -539,9 +562,22 @@ export function evaluate(snapshot, now = new Date()) {
 	const errors = [...(snapshot.errors ?? [])];
 	if (snapshot.github && snapshot.github.error !== "network")
 		evaluated.add("github");
+	const resolutions = [];
+	// A `pr-<n>` blocker on an open PR joins that PR's one finding.
+	const pullBlockers = new Map(
+		(snapshot.blockers ?? [])
+			.filter(
+				(record) => record.status !== "resolved" && /^pr-\d+$/.test(record.key),
+			)
+			.map((record) => [Number(record.key.slice(3)), record]),
+	);
+	const handled = new Set();
+	let diagnosed = true;
 	if (snapshot.pulls) {
 		evaluated.add("pulls");
 		for (const pull of snapshot.pulls) {
+			const blocker = pullBlockers.get(pull.number);
+			if (blocker) handled.add(blocker.key);
 			// GitHub computes mergeability lazily and answers UNKNOWN meanwhile.
 			// Such a PR is skipped this round and keeps what was delivered, so a
 			// conflict that is still there is not sent again next round.
@@ -549,16 +585,33 @@ export function evaluate(snapshot, now = new Date()) {
 				unsettled.push(`pr-${pull.number}`);
 				continue;
 			}
-			const finding = pullFinding(pull, context, now);
+			let diagnosis = null;
+			if (blocker)
+				try {
+					diagnosis = context.pullDiagnosis(pull.number);
+					const resolved = pullResolution(diagnosis);
+					if (resolved) {
+						resolutions.push({ key: blocker.key, conclusion: resolved });
+						diagnosis = null;
+					}
+				} catch (error) {
+					diagnosed = false;
+					errors.push(
+						`${blocker.key}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+			const finding = pullFinding(pull, context, now, {
+				blocker: diagnosis ? blocker : undefined,
+				diagnosis,
+			});
 			if (finding) findings.push(finding);
 		}
 	}
-	const resolutions = [];
 	if (snapshot.blockers) {
-		let complete = true;
+		let complete = diagnosed;
 		const deployBlocked = new Set();
 		for (const record of snapshot.blockers) {
-			if (record.status === "resolved") continue;
+			if (record.status === "resolved" || handled.has(record.key)) continue;
 			if (record.kind === "deploy") deployBlocked.add(record.key.slice(7));
 			// A person's task goes to the user only when it says who does what and
 			// why; an older one without that goes back to its main session.
