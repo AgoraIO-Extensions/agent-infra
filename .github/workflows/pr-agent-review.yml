@@ -33,12 +33,13 @@ jobs:
       # Official GitHub Action entrypoint reads the PR through GitHub APIs; no checkout.
       # https://docs.pr-agent.ai/installation/github/#run-as-a-github-action
       - name: Review and suggest with PR-Agent
-        uses: docker://pragent/pr-agent@sha256:548b760b81ab4b3f729182428695ccc1194bbf87528c2b1e2b2b07e5223af7b6
+        uses: docker://pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db
         env:
           GITHUB_TOKEN: ${{ github.token }}
           OPENAI_KEY: ${{ secrets.PR_AGENT_API_KEY }}
           OPENAI__API_BASE: ${{ secrets.PR_AGENT_API_BASE }}
           CONFIG__MODEL: ${{ secrets.PR_AGENT_MODEL }}
+          CONFIG__NO_TEMPERATURE_MODELS: ${{ format('[{0}]', toJSON(secrets.PR_AGENT_MODEL)) }}
           CONFIG__FALLBACK_MODELS: "[]"
           CONFIG__AI_TIMEOUT: ${{ vars.PR_AGENT_AI_TIMEOUT_SECONDS || '120' }}
           CONFIG__CUSTOM_MODEL_MAX_TOKENS: ${{ vars.PR_AGENT_MODEL_MAX_TOKENS || '128000' }}
@@ -56,4 +57,5 @@ jobs:
           GITHUB_ACTION_CONFIG__AUTO_REVIEW: "true"
           GITHUB_ACTION_CONFIG__AUTO_DESCRIBE: "false"
           GITHUB_ACTION_CONFIG__AUTO_IMPROVE: "true"
+          GITHUB_ACTION_CONFIG__FAIL_ON_TOOL_ERRORS: "false"
           GITHUB_ACTION_CONFIG__PR_ACTIONS: '["opened", "reopened", "ready_for_review"]'
