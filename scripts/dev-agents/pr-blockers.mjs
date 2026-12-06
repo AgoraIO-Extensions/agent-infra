@@ -104,29 +104,16 @@ export function latestChecks(contexts) {
 	return [...byName.values()];
 }
 
-// diagnose() turns the raw reads into blockers. Each blocker names who acts
-// next: implementer, reviewer, releaser, user, or github (nothing to do).
-export function diagnose(
-	{ repository, pullRequest, behindBy = 0 },
-	now = new Date(),
-) {
-	const pr = pullRequest;
+// A PR may fall this many commits behind its base before it has to merge it.
+export const MAX_BEHIND = 20;
+
+// branchBlockers() is how a PR stands against its base: still a Draft, in
+// conflict, mergeability still being computed, or too far behind. The patrol's
+// PR scan and diagnose() share these rules.
+export function branchBlockers(pr, behindBy = 0) {
 	const blockers = [];
 	const add = (kind, detail, owner, next) =>
 		blockers.push({ kind, detail, owner, next });
-	if (pr.state !== "OPEN") {
-		return {
-			number: pr.number,
-			state: pr.state,
-			mergeState: pr.mergeStateStatus,
-			blockers,
-			summary: `PR 已是 ${pr.state}，无需处理。`,
-		};
-	}
-	const rule = protectionFor(
-		repository.branchProtectionRules?.nodes ?? [],
-		pr.baseRefName,
-	);
 	if (pr.isDraft)
 		add(
 			"draft",
@@ -150,7 +137,7 @@ export function diagnose(
 			"github",
 			"等 GitHub 算完后再读。",
 		);
-	} else if (pr.mergeStateStatus === "BEHIND" || behindBy > 20) {
+	} else if (pr.mergeStateStatus === "BEHIND" || behindBy > MAX_BEHIND) {
 		add(
 			"behind",
 			`落后 ${pr.baseRefName} ${behindBy} 个提交。`,
@@ -158,6 +145,33 @@ export function diagnose(
 			`\`git merge origin/${pr.baseRefName}\` 后普通推送。`,
 		);
 	}
+	return blockers;
+}
+
+// diagnose() turns the raw reads into blockers. Each blocker names who acts
+// next: implementer, reviewer, releaser, user, or github (nothing to do).
+export function diagnose(
+	{ repository, pullRequest, behindBy = 0 },
+	now = new Date(),
+) {
+	const pr = pullRequest;
+	const blockers = [];
+	const add = (kind, detail, owner, next) =>
+		blockers.push({ kind, detail, owner, next });
+	if (pr.state !== "OPEN") {
+		return {
+			number: pr.number,
+			state: pr.state,
+			mergeState: pr.mergeStateStatus,
+			blockers,
+			summary: `PR 已是 ${pr.state}，无需处理。`,
+		};
+	}
+	const rule = protectionFor(
+		repository.branchProtectionRules?.nodes ?? [],
+		pr.baseRefName,
+	);
+	blockers.push(...branchBlockers(pr, behindBy));
 	const commit = pr.commits.nodes[0]?.commit;
 	const checks = latestChecks(commit?.statusCheckRollup?.contexts?.nodes ?? []);
 	const required = new Set(rule?.requiredStatusCheckContexts ?? []);
