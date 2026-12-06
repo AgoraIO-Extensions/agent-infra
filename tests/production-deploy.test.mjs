@@ -2323,9 +2323,26 @@ test("partial import compares deployed template bytes before reusing current mea
 	});
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 1);
+	const calls = h.calls();
+	const attempt = "deploy.sh prod preflight";
 	assert.deepEqual(
-		h.calls().map((call) => call.split(" ")[2]),
-		["gate", "gate", "preflight"],
+		calls.filter((call) => !call.startsWith("deploy.sh prod gate ")),
+		[attempt],
+	);
+	assert.ok(
+		calls
+			.slice(0, calls.indexOf(attempt))
+			.some((call) =>
+				call.startsWith("deploy.sh prod gate --preflight-pending "),
+			),
+	);
+	assert.match(
+		h.receipt().error,
+		/DEPLOY_STEP_FAILED: template preflight failed/u,
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
 	);
 });
 
@@ -3136,24 +3153,42 @@ test("full capacity changes remeasure current and retained profiles before final
 	t.after(h.cleanup);
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0);
 	assert.equal(h.receipt().preflight, "required");
+	const planCalls = h.calls().length;
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	const calls = h.calls().slice(planCalls);
+	const effects = [
+		"deploy.sh prod preflight",
+		"deploy.sh prod preflight-retained",
+		"deploy.sh prod diff",
+		"deploy.sh prod deploy",
+		"deploy.sh prod verify",
+	];
 	assert.deepEqual(
-		h.calls().map((call) => call.split(" ")[2]),
-		[
-			"gate",
-			"gate",
-			"gate",
-			"preflight",
-			"gate",
-			"preflight-retained",
-			"diff",
-			"gate",
-			"gate",
-			"deploy",
-			"verify",
-		],
+		calls.filter((call) => !call.startsWith("deploy.sh prod gate ")),
+		effects,
 	);
-	assert.match(h.calls().at(-4), /gate --preflight-pending/u);
+	const [current, retained, diff, deploy] = effects.map((effect) =>
+		calls.indexOf(effect),
+	);
+	for (const [start, end] of [
+		[0, current],
+		[current + 1, retained],
+		[diff + 1, deploy],
+	]) {
+		assert.ok(
+			calls
+				.slice(start, end)
+				.some((call) =>
+					call.startsWith("deploy.sh prod gate --preflight-pending "),
+				),
+		);
+	}
+	assert.ok(
+		calls
+			.slice(diff + 1, deploy)
+			.some((call) => call.startsWith("deploy.sh prod gate --output ")),
+	);
+	assert.match(h.kubeCalls(), /patch secret production-preflight-results/u);
 	assert.equal(h.receipt().preflight, "measured");
 	assert.match(
 		h.toolCalls(),
@@ -3191,9 +3226,22 @@ test("a retained-only miss that cannot be measured stops before storing or deplo
 	});
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 1);
+	const calls = h.calls();
+	const attempt = "deploy.sh prod preflight-retained";
 	assert.deepEqual(
-		h.calls().map((call) => call.split(" ")[2]),
-		["gate", "gate", "preflight-retained"],
+		calls.filter((call) => !call.startsWith("deploy.sh prod gate ")),
+		[attempt],
+	);
+	assert.ok(
+		calls
+			.slice(0, calls.indexOf(attempt))
+			.some((call) =>
+				call.startsWith("deploy.sh prod gate --preflight-pending "),
+			),
+	);
+	assert.match(
+		h.receipt().error,
+		/DEPLOY_STEP_FAILED: retained capacity preflight failed/u,
 	);
 	assert.doesNotMatch(
 		h.kubeCalls(),
