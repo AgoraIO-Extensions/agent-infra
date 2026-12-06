@@ -445,9 +445,12 @@ export const WAIT_CONDITIONS = [
 	"blocker:<key>",
 	"event",
 ];
-// A person's task or an event is checked again this long after it was
+// The conditions the patrol cannot read; their owner checks them at checkAt.
+export const TIMED_WAITS = new Set(["person", "event"]);
+// A person's task or an event is first checked this long after it was
 // registered, unless --check-at says otherwise.
 export const CHECK_HOURS = 24;
+const WAIT_HELP = `--wait ${WAIT_CONDITIONS.join("|")}（pr 只指本仓库的 PR，其他仓库的 PR 用 event；event 用 --conclusion 写明在等什么，可加 --check-at <ISO 时间>）`;
 
 // parseWait() reads one --wait value, or returns null when it is none.
 export function parseWait(text) {
@@ -473,7 +476,7 @@ function blockerCondition(key, { task, wait, conclusion, checkAt, dir }) {
 	} else if (task) {
 		if (wait)
 			reject(
-				"STATE_WAIT_BUILTIN",
+				"STATE_WAIT_PERSON",
 				"人工事项的等待条件是人做完这件事，不带 --wait",
 			);
 		condition = { kind: "person" };
@@ -482,19 +485,22 @@ function blockerCondition(key, { task, wait, conclusion, checkAt, dir }) {
 		if (!condition)
 			reject(
 				"STATE_WAIT_INVALID",
-				`${key} 需要 --wait ${WAIT_CONDITIONS.join("|")}（event 用 --conclusion 写明在等什么，可加 --check-at <ISO 时间>）；只有 pr-<n>、deploy-<目标>、disk、github 不带 --wait`,
+				`${key} 需要 ${WAIT_HELP}；只有 pr-<n>、deploy-<目标>、disk、github 不带 --wait`,
 			);
 		if (condition.kind === "blocker") {
 			if (condition.key === key)
 				reject("STATE_WAIT_INVALID", `${key} 不能等它自己`);
 			if (!existsSync(blockerPath(dir, condition.key)))
-				reject("STATE_WAIT_BLOCKER_MISSING", `没有卡点 ${condition.key}`);
+				reject(
+					"STATE_WAIT_BLOCKER_MISSING",
+					`没有卡点 ${condition.key}；可选 ${WAIT_HELP}`,
+				);
 		}
 		if (condition.kind === "event" && !String(conclusion ?? "").trim())
 			reject("STATE_WAIT_INVALID", 'event 需要 --conclusion "<在等什么>"');
 	}
 	if (checkAt === undefined) return condition;
-	if (!["person", "event"].includes(condition?.kind))
+	if (!TIMED_WAITS.has(condition?.kind))
 		reject("STATE_CHECK_AT_UNUSED", "只有人工事项和 event 带 --check-at");
 	if (!Number.isFinite(Date.parse(checkAt)))
 		reject("STATE_CHECK_AT_INVALID", `${checkAt} 不是 ISO 时间`);
@@ -543,7 +549,7 @@ export function openBlocker(
 				updatedAt: utcNow(now),
 				...(task ? { ask: task } : {}),
 				...(conclusion ? { conclusion } : {}),
-				...(["person", "event"].includes(condition.kind)
+				...(TIMED_WAITS.has(condition.kind)
 					? {
 							checkAt: utcNow(
 								checkAt === undefined
@@ -813,7 +819,8 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs blocker open <pr-<n>|deploy-<目标>|disk|github> --agent <name> [--issue <n>]
                                                             开始排查或登记在等内置卡点，等待条件由 key 决定
   state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <ISO 时间>]
-                                                            其余卡点必须声明一个等待条件；event 要写 --conclusion，到复查时间（缺省 24 小时后）巡检叫回负责会话
+                                                            其余卡点必须声明一个等待条件；pr 只指本仓库的 PR，其他仓库的 PR 用 event；
+                                                            event 要写 --conclusion，到复查时间（缺省 24 小时后）巡检叫回负责会话
   state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<做什么>" --reason <irreversible|identity|scope|external> [--check-at <ISO 时间>]
                                                             登记人工事项；只有这四种原因可以等人，巡检会推送给用户，并在复查时间叫回负责会话
   state.mjs blocker update <key> <located|waiting|resolved> [--conclusion <text>]

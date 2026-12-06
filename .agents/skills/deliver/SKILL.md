@@ -77,14 +77,15 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    满足时解除并叫回本会话：
 
    ```bash
-   node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait pr:<PR>        # PR 合入、关闭或不再受阻
+   node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait pr:<PR>        # 本仓库的 PR 合入、关闭或不再受阻
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait issue:<Issue>  # Issue 关闭
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait blocker:<key>  # 另一个卡点解除
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait event \
      --conclusion "<在等什么>" [--check-at <ISO 时间>]                                                 # 自然触发
    ```
 
-   自然触发到复查时间（缺省登记后 24 小时）时巡检叫回本会话核对：已发生就 resolved，仍在等就带新的 `--check-at` 重新登记。
+   其他仓库的 PR 用 `event`。自然触发到复查时间时巡检叫回本会话核对（规则见
+   [开发 Harness](../../../docs/agents/development-harness.md#codex-hooks)）：已发生就 resolved，仍在等就带新的 `--check-at` 重新登记。
    说不出等待条件的不是卡点，由本会话继续处理。
 3. 人工事项：只有 AGENTS.md「何时停下来问人」的四种原因可以等人。登记时写明谁、做什么、原因：
 
@@ -96,7 +97,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    ```
 
    缺项或原因不符时登记被拒，这件事由本会话自己处理。巡检把登记的事项推送给用户，不需要本会话另行汇报；到复查时间
-   （缺省登记后 24 小时，可用 `--check-at` 指定）叫回本会话核对。处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
+   （可用 `--check-at` 指定）叫回本会话核对。处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
 4. 需要其他会话做的事，用 `state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue 的负责会话。
 5. 仍有未关闭子项却没有 frontier 时，用 `state.mjs log <N> "卡点：<清单>" --agent main` 记下每个卡点和处理后从哪一步继续，
    然后结束本轮。卡点标为 resolved 后，巡检的 `--wake` 会把本会话叫回来。
