@@ -3,12 +3,13 @@
 // and log, Issue ownership by main session, and blocker records. The state
 // directory is outside the repository and holds redacted text only.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
 	existsSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	statSync,
@@ -20,6 +21,16 @@ import { pathToFileURL } from "node:url";
 
 export const FIELDS = ["pr", "worktree", "waiting", "next", "skill"];
 export const BLOCKER_TTL_MINUTES = { pr: 30, deploy: 90, global: 30 };
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// The only reasons a main session may wait for a person (ADR-0062). An
+// external party acts on `external`; the user acts on the others.
+export const ASK_REASONS = {
+	irreversible: "不可逆操作需要确认",
+	identity: "只有用户本人能做的身份动作",
+	scope: "需要改 AC 或产品范围的决定",
+	external: "外部方的交付或回复",
+};
 
 const SECRET_PATTERNS = [
 	/\bgh[pousr]_[A-Za-z0-9]{20,}/,
@@ -215,27 +226,38 @@ export function blockerExpired(record, now = new Date()) {
 
 export function openBlocker(
 	key,
-	{ agent, issue, dir = stateDir(), now = new Date() } = {},
+	{ agent, issue, ask, dir = stateDir(), now = new Date() } = {},
 ) {
 	ensureDir(join(dir, "blockers"));
 	const path = blockerPath(dir, key);
+	// A person's task must say who does what and why no Agent can (ADR-0062);
+	// anything else stays with the main session.
+	const task = key.startsWith("human-") ? validAsk(ask) : null;
+	if (key.startsWith("human-")) {
+		if (!task)
+			throw new Error(
+				`STATE_ASK_INVALID: ${key} 需要 --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}；外部方只配 external，用户本人配其余三种。不属于这四种原因就由主会话自己处理`,
+			);
+		assertRedacted(`${task.who} ${task.action}`);
+	}
 	return withLock(dir, `blocker-${key}`, () => {
 		const record = readJson(path, null);
 		const waiter = issue ? issueNumber(issue) : null;
 		if (
 			record &&
 			record.status !== "resolved" &&
-			!blockerExpired(record, now)
+			(task || !blockerExpired(record, now))
 		) {
 			if (waiter && !record.waiting.includes(waiter))
 				record.waiting.push(waiter);
+			if (task) Object.assign(record, { ask: task, updatedAt: utcNow(now) });
 			writeAtomic(path, `${JSON.stringify(record, null, 2)}\n`);
 			return { investigate: false, record };
 		}
 		const next = {
 			key,
 			kind: blockerKind(key),
-			status: "investigating",
+			status: task ? "waiting" : "investigating",
 			investigator: agent || "unknown",
 			claimedAt: utcNow(now),
 			conclusion:
@@ -243,9 +265,10 @@ export function openBlocker(
 			waiting: [
 				...new Set([...(record?.waiting ?? []), ...(waiter ? [waiter] : [])]),
 			],
+			...(task ? { ask: task, updatedAt: utcNow(now) } : {}),
 		};
 		writeAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
-		return { investigate: true, record: next };
+		return { investigate: !task, record: next };
 	});
 }
 
@@ -276,6 +299,47 @@ export function listBlockers({ dir = stateDir() } = {}) {
 	return readdirSync(folder)
 		.filter((name) => name.endsWith(".json"))
 		.map((name) => JSON.parse(readFileSync(join(folder, name), "utf8")));
+}
+
+export function codexHome(env = process.env) {
+	return env.CODEX_HOME || join(homedir(), ".codex");
+}
+
+// The Desktop app server answers on the control socket; without it, codex
+// falls back to its local daemon.
+export function codexQueue({
+	home = codexHome(),
+	bin = process.env.CODEX_BIN || "codex",
+} = {}) {
+	const socket = join(home, "app-server-control", "app-server-control.sock");
+	return (session, message) => {
+		const args = [
+			"queue",
+			"--thread",
+			session,
+			"--resume",
+			"--message",
+			message,
+		];
+		if (existsSync(socket))
+			args.push("--remote", `unix://${realpathSync(socket)}`);
+		const result = spawnSync(bin, args, { encoding: "utf8", timeout: 120_000 });
+		return result.status === 0
+			? true
+			: `codex queue 退出码 ${result.status ?? result.signal ?? result.error?.code}：${(result.stderr ?? "").split("\n").find(Boolean)?.slice(0, 200) ?? ""}`;
+	};
+}
+
+// A human-* blocker is a person's task: who does what, and why no Agent can.
+export function validAsk(ask) {
+	const who = String(ask?.who ?? "").trim();
+	const action = String(ask?.action ?? "").trim();
+	const reason = String(ask?.reason ?? "").trim();
+	if (!Object.hasOwn(ASK_REASONS, reason)) return null;
+	if (!who || who.length > 60 || action.length < 6 || action.length > 200)
+		return null;
+	if ((who === "user") !== (reason !== "external")) return null;
+	return { who, action, reason };
 }
 
 function noticePath(dir, session) {
@@ -310,6 +374,47 @@ export function takeNotices(session, { dir = stateDir() } = {}) {
 		if (notices.length > 0) writeAtomic(path, "[]\n");
 		return notices;
 	});
+}
+
+// userAsks() lists the open person's tasks for the user that wait on Issues
+// the session owns.
+export function userAsks(session, { dir = stateDir() } = {}) {
+	const owners = readJson(join(dir, "owners.json"), {});
+	const owned = Object.entries(owners)
+		.filter(([, value]) => session && value?.session === session)
+		.map(([number]) => Number(number));
+	const asks = listBlockers({ dir }).filter(
+		(record) =>
+			record.status !== "resolved" &&
+			validAsk(record.ask)?.who === "user" &&
+			(record.waiting ?? []).some((number) => owned.includes(number)),
+	);
+	return { owned, asks };
+}
+
+// notifyOwner() hands a message to the main session that owns an Issue:
+// queued into a Codex thread right away, or kept as a notice its hooks show.
+export function notifyOwner(
+	issue,
+	text,
+	{ from, dir = stateDir(), now = new Date(), send = codexQueue() } = {},
+) {
+	const number = issueNumber(issue);
+	if (!String(text ?? "").trim()) throw new Error("STATE_NOTIFY_EMPTY");
+	assertRedacted(text);
+	const target = readJson(join(dir, "owners.json"), {})[number]?.session;
+	if (!target) throw new Error(`STATE_OWNER_MISSING: #${number} 没有负责会话`);
+	if (from && target === from)
+		throw new Error(`STATE_NOTIFY_SELF: #${number} 由本会话负责`);
+	const message = `[来自会话 ${from || "未知"}，关于 #${number}] ${text}`;
+	const outcome = UUID.test(target) ? send(target, message) : "不是 Codex 会话";
+	if (outcome === true) return { delivered: "queue", session: target };
+	addNotice(
+		target,
+		{ key: `notify-${utcNow(now)}`, state: "notify", text: message },
+		{ dir, now },
+	);
+	return { delivered: "notice", session: target, error: String(outcome) };
 }
 
 export function renderNotices(notices) {
@@ -383,8 +488,11 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs owner <issue>                                   查看负责的主会话
   state.mjs card [--session <id>] [--cwd <dir>]             输出任务卡
   state.mjs blocker open <key> --agent <name> [--issue <n>] 开始排查或登记在等（key 以 pr-、deploy- 开头，其余为全局卡点）
+  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<做什么>" --reason <irreversible|identity|scope|external>
+                                                            登记人工事项；只有这四种原因可以等人，巡检会推送给用户
   state.mjs blocker update <key> <located|waiting|resolved> [--conclusion <text>]
-  state.mjs blocker list`;
+  state.mjs blocker list
+  state.mjs notify <issue> <text> --from <本会话 ID>          把消息交给该 Issue 的负责会话（代替会话间消息工具）`;
 
 function option(args, name) {
 	const index = args.indexOf(name);
@@ -401,6 +509,12 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 	const cwd = option(args, "--cwd");
 	const issue = option(args, "--issue");
 	const conclusion = option(args, "--conclusion");
+	const ask = {
+		who: option(args, "--who"),
+		action: option(args, "--action"),
+		reason: option(args, "--reason"),
+	};
+	const from = option(args, "--from");
 	const force = args.includes("--force");
 	const rest = args.filter((value) => value !== "--force");
 	const [command, ...params] = rest;
@@ -427,7 +541,7 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 	else if (command === "card")
 		out(taskCard({ session, cwd: cwd ?? process.cwd() }) || "（无任务卡）");
 	else if (command === "blocker" && params[0] === "open")
-		out(JSON.stringify(openBlocker(params[1], { agent, issue })));
+		out(JSON.stringify(openBlocker(params[1], { agent, issue, ask })));
 	else if (command === "blocker" && params[0] === "update") {
 		out(
 			JSON.stringify(
@@ -436,6 +550,12 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 		);
 	} else if (command === "blocker" && params[0] === "list")
 		out(JSON.stringify(listBlockers(), null, 2));
+	else if (command === "notify")
+		out(
+			JSON.stringify(
+				notifyOwner(params[0], params.slice(1).join(" "), { from }),
+			),
+		);
 	else {
 		out(usage);
 		return command === "--help" || command === "help" || command === undefined

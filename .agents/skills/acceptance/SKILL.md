@@ -28,7 +28,7 @@ description: 在预览槽位或生产环境按主 Issue 正文的 AC 验收：�
 
 - 按 AC 写明的方式验证，保存可回读的结果：请求与响应摘要、Session 或 Execution 标识、截图、日志位置。
 - 需要业务验收时使用部署 workflow 的 `accept` 命令：`gh workflow run deploy-preview.yml -f slot=p1 -f command=accept`，或 `deploy-production.yml -f command=accept`。
-- 需要用户登录或扫码时，用共享信息里的企业微信命令一次说清打开哪个页面、做哪一步，等用户完成后继续。
+- 需要用户本人登录或扫码时，交回主会话按 deliver 第 5 步登记人工事项（`--who user --reason identity`），写清打开哪个页面、做哪一步；巡检会推送给用户，用户完成后继续。
 - 证据只写脱敏内容；敏感细节记在本地状态，不写进 GitHub。
 
 完成条件：每条 AC 都有通过或失败的证据。

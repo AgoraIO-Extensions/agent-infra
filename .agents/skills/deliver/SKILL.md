@@ -73,13 +73,22 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 ## 5. 卡住
 
 1. PR 合不进去交 reviewer，部署卡点交 releaser，它们按各自的定义登记和排查卡点。
-2. 人工门禁（等用户确认、授权或现场条件）：`state.mjs blocker open human-<n> --agent main --issue <n>`；
+2. 人工事项：只有 AGENTS.md「何时停下来问人」的四种原因可以等人。登记时写明谁、做什么、原因：
+
+   ```bash
+   node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> \
+     --who user --action "<用户要做的一件事>" --reason irreversible|identity|scope
+   node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> \
+     --who "<外部方>" --action "<外部方要交付或回复什么>" --reason external
+   ```
+
+   缺项或原因不符时登记被拒，这件事由本会话自己处理。巡检把登记的事项推送给用户，不需要本会话另行汇报。
    处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
-3. 仍有未关闭子项却没有 frontier 时，向用户汇报每个卡点、需要谁处理、处理后从哪一步继续，并用
-   `state.mjs log <N> "已汇报卡点：<清单>" --agent main` 记下；卡点清单与上次汇报相同时不再汇报。
+3. 需要其他会话做的事，用 `state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue 的负责会话。
+4. 仍有未关闭子项却没有 frontier 时，用 `state.mjs log <N> "卡点：<清单>" --agent main` 记下每个卡点和处理后从哪一步继续，
    然后结束本轮。卡点标为 resolved 后，巡检的 `--wake` 会把本会话叫回来。
 
-完成条件：每个卡住的子 Issue 都有卡点记录或在等说明，变化过的卡点清单已汇报。
+完成条件：每个卡住的子 Issue 都有卡点记录，需要人的都已登记为人工事项。
 
 ## 6. 新工作
 

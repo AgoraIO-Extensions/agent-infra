@@ -141,6 +141,15 @@ export function diagnose(
 			"implementer",
 			`\`git merge origin/${pr.baseRefName}\` 解决冲突后普通推送。`,
 		);
+	} else if (pr.mergeable === "UNKNOWN") {
+		// GitHub computes mergeability lazily; until it answers, a conflict may
+		// still be there, so the PR is not free of blockers.
+		add(
+			"mergeability-unknown",
+			"GitHub 仍在计算可合并状态。",
+			"github",
+			"等 GitHub 算完后再读。",
+		);
 	} else if (pr.mergeStateStatus === "BEHIND" || behindBy > 20) {
 		add(
 			"behind",
