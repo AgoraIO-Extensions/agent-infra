@@ -93,21 +93,35 @@ const fixtureMeasurementTuple = {
 	budgetHash: "d".repeat(64),
 	configurationHash: "e".repeat(64),
 };
-const fixtureLegacyEligibility = (tuple) =>
+const fixtureLegacyEligibility = (...tuples) =>
 	gzipSync(
 		JSON.stringify({
 			schemaVersion: 1,
-			records: {
-				[measurementTupleKey(tuple)]: {
-					legacy: {
-						boundaryRef: "fixture-cutover",
-						evidenceSha256: "3".repeat(64),
-						outcome: "no-prior-attempt",
+			records: Object.fromEntries(
+				tuples.map((tuple) => [
+					measurementTupleKey(tuple),
+					{
+						legacy: {
+							boundaryRef: "fixture-cutover",
+							evidenceSha256: "3".repeat(64),
+							outcome: "no-prior-attempt",
+						},
 					},
-				},
-			},
+				]),
+			),
 		}),
 	).toString("base64");
+const projectionGroups = {
+	current: ["codex", "claude", "opencode", "pi"].map((templateId) => ({
+		...fixtureMeasurementTuple,
+		templateId,
+		driver: templateId,
+	})),
+	retained: ["a", "f"].map((digest) => ({
+		...fixtureMeasurementTuple,
+		imageDigest: `sha256:${digest.repeat(64)}`,
+	})),
+};
 const executorSha = "d".repeat(40);
 const executorTree = "e".repeat(40);
 const executorChart = fileURLToPath(
@@ -514,6 +528,7 @@ function harness({
 	preflightArchiveCompute,
 	preflightReady = true,
 	retainedReady = true,
+	projectionRetainedMisses,
 	measuredValidation,
 	measurementFails = false,
 	sameInstallation = true,
@@ -679,7 +694,7 @@ function harness({
 	writeFileSync(
 		join(lane, "scripts", "template-preflight.mjs"),
 		`
-import { existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 const files = ${JSON.stringify(files)};
 if (process.env.CHECK_SESSION_RECOVERY_VERIFY === "1" &&
     (process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE !== "${executorTree}" ||
@@ -705,17 +720,42 @@ if (process.env.CHECK_HISTORIC_SETTINGS === "1") {
 	JSON.parse(readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8"));
 }
 if (process.env.CHECK_INSTALLATION_JSON === "1") JSON.parse(readFileSync(new URL("../.secrets/prod/material/installation.json",import.meta.url), "utf8"));
+const currentTargets = ${JSON.stringify(projectionGroups.current)};
+const retainedTargets = ${JSON.stringify(projectionGroups.retained)};
+const modelFixture = ${projectionRetainedMisses !== undefined};
+const root = new URL("../", import.meta.url);
+const retainedMissingCount = existsSync(new URL(".retained", root)) ? 0 : ${projectionRetainedMisses ?? 0};
+const forceCurrent = process.env.AGENT_INFRA_PREFLIGHT_FORCE_CURRENT ?? "";
+const forceRetained = process.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED ?? "";
 const complete = Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url)));
 const validation = complete && readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8");
 const current = process.env.RECOVERY_FIXTURE ? complete && Boolean(JSON.parse(validation).candidate) : ${measuredValidation ? `validation === ${JSON.stringify(measuredValidation)}` : `(${preflightReady} || existsSync(new URL("../.current", import.meta.url))) && validation === "{}"`};
-const retained = ${
+const retained = modelFixture ? retainedMissingCount === 0 : ${
 			measuredValidation
 				? `complete && readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8") === ${JSON.stringify(measuredValidation)}`
 				: `${retainedReady} || existsSync(new URL("../.retained", import.meta.url))`
 		};
-console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync(new URL("../.current", import.meta.url)), current, retained,
+const measurementTuples = modelFixture ? [
+  ...(current && forceCurrent !== "1" ? [] : currentTargets),
+  ...(forceRetained === "1" ? retainedTargets : retainedTargets.slice(retainedTargets.length - retainedMissingCount)),
+] : process.env.ORIGINAL_PREFLIGHT_TUPLES ? JSON.parse(process.env.ORIGINAL_PREFLIGHT_TUPLES) : ${JSON.stringify([fixtureMeasurementTuple])};
+const status = { sameInstallation: ${sameInstallation} || existsSync(new URL(".current", root)), current, retained,
   capacityInputSha256: "${preflightCapacityInputSha256(Buffer.from(capacity), acsSession ? { agent: "eci", session: "acs" } : undefined)}", ...(${acsSession} && {codexOnly:true}), releaseScoped: false, files,
-  protectedToolProtocolVersion: 1, measurementTuples: process.env.ORIGINAL_PREFLIGHT_TUPLES ? JSON.parse(process.env.ORIGINAL_PREFLIGHT_TUPLES) : ${JSON.stringify([fixtureMeasurementTuple])} }));
+  protectedToolProtocolVersion: 1, measurementTuples };
+if (modelFixture) {
+  const [envArg, lane, operation, renderedArg, rendered] = process.argv.slice(2);
+  if (envArg !== "--env" || lane !== "prod" || operation !== "--cache-status" || renderedArg !== "--rendered" || !existsSync(rendered)) process.exit(7);
+  if (forceCurrent === "1" || forceRetained === "1") {
+    if (process.env.PROJECTION_DRIFT === "capacity") status.capacityInputSha256 = "f".repeat(64);
+    if (process.env.PROJECTION_DRIFT === "protocol") delete status.protectedToolProtocolVersion;
+    if (process.env.PROJECTION_DRIFT === "source") status.measurementTuples[0].appSource = "f".repeat(40);
+    if (process.env.PROJECTION_DRIFT === "target") status.measurementTuples[0].budgetHash = "f".repeat(64);
+  }
+  appendFileSync(${JSON.stringify(join(root, "projection-events"))}, JSON.stringify({
+    command: "cache-status", forceCurrent, forceRetained, status,
+  }) + "\\n");
+}
+console.log(JSON.stringify(status));
 `,
 	);
 	const liveConfiguration = {
@@ -943,6 +983,11 @@ if [[ "$2" == preflight-manifest ]]; then
 fi
 if [[ "$2" == deploy && "${Boolean(bridgeMeasured)}" == false && -f ${JSON.stringify(renderedHistory)} && ! -f ${JSON.stringify(historyConfigMap)} ]]; then exit 13; fi
 echo "deploy.sh $*" >> ${JSON.stringify(calls)}
+if [[ "${projectionRetainedMisses !== undefined}" == true ]]; then
+  node -e 'const fs=require("node:fs"),[path,command]=process.argv.slice(1);
+    fs.appendFileSync(path, JSON.stringify({command,forceCurrent:process.env.AGENT_INFRA_PREFLIGHT_FORCE_CURRENT??"",
+      forceRetained:process.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED??""})+"\\n");' ${JSON.stringify(join(root, "projection-events"))} "$2"
+fi
 if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
   node -e 'const fs=require("node:fs"),e=process.env;
     const receipt=p=>p && {bytes:fs.readFileSync(p,"utf8"),mode:fs.statSync(p).mode & 0o777,path:p};
@@ -1002,19 +1047,38 @@ if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
   node --input-type=module -e 'import {readFileSync,writeFileSync,mkdirSync,existsSync} from "node:fs";
     import {dirname,join} from "node:path"; import {gzipSync} from "node:zlib";
     import {measurementTupleKey} from ${JSON.stringify(new URL("../deploy/ack/preflight-attempts.ts", import.meta.url).href)};
-    const [path,cache]=process.argv.slice(1);const proof=JSON.parse(readFileSync(path,"utf8"));
-    const tuple=${JSON.stringify(freshMeasurement)};
-    const key=measurementTupleKey(tuple);const value=Buffer.from("{}").toString("base64");
+    import {readProductionPreflightProtection} from ${JSON.stringify(new URL("../deploy/ack/production-template-measurement.ts", import.meta.url).href)};
+    const [path,cache,command]=process.argv.slice(1);const {proof}=await readProductionPreflightProtection();
+    const retained=${JSON.stringify(projectionGroups.retained)};
+    const tuples=${projectionRetainedMisses !== undefined} ? command === "preflight" ? ${JSON.stringify(projectionGroups.current)}
+      : process.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED === "1" ? retained : retained.slice(retained.length - ${projectionRetainedMisses ?? 0})
+      : [${JSON.stringify(freshMeasurement)}];
+    const keys=tuples.map(measurementTupleKey);
+    if (keys.some(key=>!proof.measurementKeys.includes(key))) {
+      console.error("PREFLIGHT_PROTECTED_PLAN_DRIFT"); process.exit(2);
+    }
+    if (${projectionRetainedMisses !== undefined}) {
+      const {appendFileSync}=await import("node:fs");
+      appendFileSync(${JSON.stringify(join(root, "projection-events"))}, JSON.stringify({command:"synthetic-measurement",keys})+"\\n");
+    }
+    const {gunzipSync}=await import("node:zlib");
+    const secret=existsSync(cache)?JSON.parse(readFileSync(cache,"utf8")):{metadata:{name:"production-preflight-results",uid:"fixture-results",resourceVersion:"1"},data:{}};
+    const previous=secret.data["measurement-attempts.v1.gz"];
+    const records=previous ? JSON.parse(gunzipSync(Buffer.from(previous,"base64"))).records : {};
+    const notes=join(dirname(path),"preflight-adoptions");mkdirSync(notes,{recursive:true});
+    const value=Buffer.from("{}").toString("base64");
     const capacity=${JSON.stringify(bridgeCapacity?.encoded ?? null)} ?? value;
-    if (!proof.measurementKeys.includes(key)) process.exit(2);
+    for (const [index,tuple] of tuples.entries()) {
+    const key=keys[index];
     const attempt={reservationRef:"fixture-reservation",origin:{run:proof.run,attempt:proof.attempt,planSha256:proof.planSha256,
       approvalRef:proof.approvalRef,principalRef:"direct-oidc",authorizationRevision:proof.authorizationRevision,validationId:"fixture-validation",evidenceRef:"fixture-evidence"},
       submission:{ref:"fixture-submission",actual:{podUid:"fixture-pod",validationSessionId:"fixture-session",operationId:"fixture-validation",requestDigest:"1".repeat(64)},
       accepted:{hostSessionRef:"fixture-host",evidenceSha256:"2".repeat(64)},evidence:{candidate:value,model:value,validation:value,capacity,ownership:value},cleanup:value}};
-    const secret=existsSync(cache)?JSON.parse(readFileSync(cache,"utf8")):{metadata:{name:"production-preflight-results",uid:"fixture-results",resourceVersion:"1"},data:{}};
-    secret.data["measurement-attempts.v1.gz"]=gzipSync(JSON.stringify({schemaVersion:1,records:{[key]:{legacy:{boundaryRef:"fixture-cutover",evidenceSha256:"3".repeat(64),outcome:"no-prior-attempt"},attempt}}})).toString("base64");
-    writeFileSync(cache,JSON.stringify(secret));const notes=join(dirname(path),"preflight-adoptions");mkdirSync(notes,{recursive:true});
-    writeFileSync(join(notes,key+".json"),JSON.stringify({tuple,submissionRef:"fixture-submission"}));' "$AGENT_INFRA_PREFLIGHT_PROTECTION_FILE" ${JSON.stringify(join(root, "cache.json"))} || exit 9
+    records[key]={legacy:{boundaryRef:"fixture-cutover",evidenceSha256:"3".repeat(64),outcome:"no-prior-attempt"},attempt};
+    writeFileSync(join(notes,key+".json"),JSON.stringify({tuple,submissionRef:"fixture-submission"}));
+    }
+    secret.data["measurement-attempts.v1.gz"]=gzipSync(JSON.stringify({schemaVersion:1,records})).toString("base64");
+    writeFileSync(cache,JSON.stringify(secret));' "$AGENT_INFRA_PREFLIGHT_PROTECTION_FILE" ${JSON.stringify(join(root, "cache.json"))} "$2" || exit 9
 fi
 if [[ "$2" == diff && "\${EXECUTION_DURING_DIFF:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
 if [[ "$2" == diff && -f "$(dirname "$0")/.current" ]]; then
@@ -1185,12 +1249,17 @@ case "$*" in
   *"get serviceaccount fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-account.json ;;
   *"get networkpolicy fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-network.json ;;
   *"exec -i fixture-original-readable"*) cat >/dev/null
+    printf '%s\\n' "\${@: -1}" >> ${JSON.stringify(join(root, "original-queries"))}
     if [[ "\${ORIGINAL_READBACK_UNAVAILABLE:-}" == 1 ]]; then exit 1; fi
     cat ${JSON.stringify(root)}/original-readback.json ;;
   *"get secret production-preflight-results"*) node -e 'const fs=require("node:fs"),file=process.argv[1];
     const s=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):{metadata:{resourceVersion:"1"}};
     s.metadata.name="production-preflight-results";s.metadata.uid="fixture-results";s.data??={};
-    if(process.env.RESULT_CAS_CONFLICT!=="1" || !s.metadata.annotations?.writer)s.data["measurement-attempts.v1.gz"]??="${fixtureLegacyEligibility(freshMeasurement)}";
+    if(process.env.RESULT_CAS_CONFLICT!=="1" || !s.metadata.annotations?.writer)s.data["measurement-attempts.v1.gz"]??="${fixtureLegacyEligibility(
+			...(projectionRetainedMisses === undefined
+				? [freshMeasurement]
+				: [...projectionGroups.current, ...projectionGroups.retained]),
+		)}";
     process.stdout.write(JSON.stringify(s))' ${JSON.stringify(join(root, "cache.json"))} ;;
   *"patch secret production-preflight-results"*"--patch-file=/dev/stdin"*)
     node -e 'const fs=require("node:fs"),file=process.argv[1];const changes=JSON.parse(fs.readFileSync(0));const current=JSON.parse(fs.readFileSync(file));
@@ -2791,6 +2860,7 @@ for (const scenario of [
 	"failed",
 	"cancelled",
 	"running",
+	"running-forced-retained",
 	"success-revoked",
 	"history-changed",
 	"history-valid",
@@ -2801,22 +2871,27 @@ for (const scenario of [
 			"unavailable-first",
 			"unavailable-last",
 		].includes(scenario);
+		const forcedRetained = scenario === "running-forced-retained";
 		const revokeAfterPlan = scenario === "success-revoked";
 		const withHistory = scenario.startsWith("history-");
 		const successful = withHistory || revokeAfterPlan;
 		const h = harness({
 			acceptance: true,
-			preflightReady: false,
+			preflightReady: forcedRetained,
+			...(forcedRetained && { capacity: "{ }", projectionRetainedMisses: 0 }),
 			...(withHistory && {
 				historyInput: historyEnvelope,
 				historyManifest: renderHistory(),
 			}),
 		});
 		t.after(h.cleanup);
-		const target = fixtureMeasurementTuple;
+		const target = forcedRetained
+			? projectionGroups.retained[1]
+			: fixtureMeasurementTuple;
 		const unavailable = { ...target, configurationHash: "f".repeat(64) };
-		const tuples =
-			scenario === "unavailable-first"
+		const tuples = forcedRetained
+			? [...projectionGroups.current, ...projectionGroups.retained]
+			: scenario === "unavailable-first"
 				? [unavailable, target]
 				: scenario === "unavailable-last"
 					? [target, unavailable]
@@ -3005,7 +3080,12 @@ for (const scenario of [
 			);
 		const observation = {
 			hostSessionRef: "original-host",
-			status: probeOnly || successful ? "completed" : scenario,
+			status:
+				probeOnly || successful
+					? "completed"
+					: forcedRetained
+						? "running"
+						: scenario,
 			...(successful && {
 				success: {
 					completedAt,
@@ -3089,6 +3169,8 @@ for (const scenario of [
 		const records = Object.fromEntries(
 			tuples.map((tuple) => {
 				const entry = record(tuple === target);
+				if (forcedRetained && tuple !== target)
+					return [measurementTupleKey(tuple), { legacy: entry.legacy }];
 				if (!probeOnly) {
 					const { actual } = entry.attempt.receiverProbe;
 					entry.attempt.receiverProbe = {
@@ -3100,12 +3182,14 @@ for (const scenario of [
 						ref: "original-submission",
 					};
 				}
-				if (withHistory) {
-					const { submission } = entry.attempt;
-					submission.accepted = {
+				if (withHistory || forcedRetained) {
+					entry.attempt.submission.accepted = {
 						hostSessionRef: observation.hostSessionRef,
 						evidenceSha256: "6".repeat(64),
 					};
+				}
+				if (withHistory) {
+					const { submission } = entry.attempt;
 					const candidate = encode({
 						sourceCommit: target.appSource,
 						imageDigest: target.imageDigest,
@@ -3226,6 +3310,63 @@ for (const scenario of [
 			return;
 		}
 		const artifact = h.uploadAdministratorPlan();
+		if (forcedRetained) {
+			const readQueries = () =>
+				readFileSync(join(h.root, "original-queries"), "utf8")
+					.trim()
+					.split("\n")
+					.map(JSON.parse);
+			const originalQuery = {
+				operationId: "original-measurement",
+				sessionId: "original-session",
+				hostSessionRef: "original-host",
+				operationDigest: "a".repeat(43),
+				authorizationRecordId: "original-authority",
+			};
+			const assertOriginalQueries = (count) => {
+				const queries = readQueries();
+				assert.equal(queries.length, count);
+				for (const query of queries)
+					assert.deepEqual(
+						Object.fromEntries(
+							Object.keys(originalQuery).map((key) => [key, query[key]]),
+						),
+						originalQuery,
+					);
+			};
+			const plannedKeys = tupleKeys(tuples);
+			assert.equal(
+				projectionEvents(h).find(({ command }) => command === "cache-status")
+					.status.measurementTuples.length,
+				0,
+			);
+			assert.deepEqual(h.receipt().preflightMeasurementKeys, plannedKeys);
+			assertOriginalQueries(1);
+			const before = h.resultSecret();
+			assert.equal(h.run("apply", { ...env, ...artifact }), 1);
+			assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED/u);
+			assert.deepEqual(h.receipt().preflightMeasurementKeys, plannedKeys);
+			assertOriginalQueries(2);
+			assert.deepEqual(h.resultSecret(), before);
+			assert.equal(readFileSync(h.clusterBaseline, "utf8"), baseline);
+			assert.doesNotMatch(
+				h.kubeCalls(),
+				/patch secret production-preflight-results|--field-manager=secret-baseline|create jobs?\b/u,
+			);
+			assert.ok(
+				!projectionEvents(h).some(
+					({ command }) => command === "synthetic-measurement",
+				),
+			);
+			assert.ok(
+				!h
+					.calls()
+					.some((call) =>
+						/ prod (?:deploy|preflight(?:-retained)?)$/u.test(call),
+					),
+			);
+			return;
+		}
 		assert.equal(
 			h.run("apply", {
 				...env,
@@ -3566,6 +3707,298 @@ test("#4916 a stale measurement patch preserves the concurrent result and stops 
 		writer: "concurrent",
 	});
 	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+});
+
+function projectionEvents(h) {
+	return readFileSync(join(h.root, "projection-events"), "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+}
+
+const tupleKeys = (tuples) => tuples.map(measurementTupleKey).sort();
+
+for (const retainedMisses of [0, 1]) {
+	test(`#5229 equal capacity JSON binds both groups after the ordinary projection returns ${retainedMisses}`, (t) => {
+		const h = harness({
+			acceptance: true,
+			capacity: "{ }",
+			projectionRetainedMisses: retainedMisses,
+		});
+		t.after(h.cleanup);
+		const planExit = h.run("plan", { DEPLOY_COMMAND: "deploy" });
+		const projections = projectionEvents(h).filter(
+			(event) => event.command === "cache-status",
+		);
+		assert.equal(projections[0].status.current, true);
+		assert.equal(
+			projections[0].status.measurementTuples.length,
+			retainedMisses,
+		);
+		assert.notEqual(
+			projections[0].status.capacityInputSha256,
+			preflightCapacityInputSha256(Buffer.from("{}")),
+		);
+		assert.deepEqual(JSON.parse("{ }"), JSON.parse("{}"));
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/(?:patch|create) (?:secret production-preflight-results|job)/u,
+		);
+		assert.ok(
+			!projectionEvents(h).some(
+				(event) => event.command === "synthetic-measurement",
+			),
+		);
+		assert.equal(planExit, 0, h.receipt().error);
+		const expected = tupleKeys([
+			...projectionGroups.current,
+			...projectionGroups.retained,
+		]);
+		const planned = h.receipt();
+		const artifact = h.uploadAdministratorPlan();
+
+		const applyExit = h.run("apply", { ...deployApply, ...artifact });
+		assert.equal(applyExit, 0, h.receipt().error);
+		const scheduled = projectionEvents(h).filter(
+			(event) => event.command === "synthetic-measurement",
+		);
+		assert.deepEqual(
+			scheduled.map((event) => event.keys.length),
+			[4, 2],
+		);
+		const events = projectionEvents(h);
+		const reads = events.filter(({ command }) => command === "cache-status");
+		assert.deepEqual(reads.map(projectionFlags), [
+			["0", "0"],
+			["1", "1"],
+			["0", "0"],
+			["1", "1"],
+			["0", "0"],
+			["0", "0"],
+		]);
+		assert.deepEqual(
+			projectionFlags(events.find(({ command }) => command === "preflight")),
+			["", "1"],
+		);
+		assert.deepEqual(
+			projectionFlags(
+				events.find(({ command }) => command === "preflight-retained"),
+			),
+			["", "1"],
+		);
+		assert.ok(
+			events
+				.filter(({ command }) =>
+					["diff", "deploy", "verify", "gate"].includes(command),
+				)
+				.every((event) => projectionFlags(event).every((flag) => flag === "")),
+		);
+		assert.deepEqual(scheduled.flatMap((event) => event.keys).sort(), expected);
+		assert.deepEqual(planned.preflightMeasurementKeys, expected);
+		assert.deepEqual(h.receipt().preflightMeasurementKeys, expected);
+		assert.equal(h.receipt().preflight, "measured");
+	});
+}
+
+const inheritedProjectionFlags = {
+	AGENT_INFRA_PREFLIGHT_FORCE_CURRENT: "1",
+	AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: "1",
+};
+const projectionFlags = ({ forceCurrent, forceRetained }) => [
+	forceCurrent,
+	forceRetained,
+];
+
+for (const { name, options, flags, ordinary, current, retained } of [
+	{
+		name: "an adoption mismatch with reusable profiles",
+		options: { livePreflightMismatch: true, projectionRetainedMisses: 1 },
+		flags: ["1", "0"],
+		ordinary: 1,
+		current: 4,
+		retained: 1,
+	},
+	{
+		name: "a retained miss with matching active inputs",
+		options: { projectionRetainedMisses: 1 },
+		flags: ["0", "0"],
+		ordinary: 1,
+		current: 0,
+		retained: 1,
+	},
+	{
+		name: "no valid cached evidence",
+		options: { preflightReady: false, projectionRetainedMisses: 2 },
+		flags: ["1", "0"],
+		ordinary: 6,
+		current: 4,
+		retained: 2,
+	},
+]) {
+	test(`#5229 Plan and Apply freeze the actual group for ${name}`, (t) => {
+		const h = harness({ acceptance: true, ...options });
+		t.after(h.cleanup);
+		const tuples = [
+			...projectionGroups.current.slice(0, current),
+			...projectionGroups.retained.slice(
+				projectionGroups.retained.length - retained,
+			),
+		];
+		const expected = tupleKeys(tuples);
+		const request = { DEPLOY_COMMAND: "deploy", ...inheritedProjectionFlags };
+		assert.equal(h.run("plan", request), 0, h.receipt().error);
+		assert.deepEqual(h.receipt().preflightMeasurementKeys, expected);
+		const planEvents = projectionEvents(h);
+		const projections = planEvents.filter(
+			({ command }) => command === "cache-status",
+		);
+		assert.deepEqual(projections.map(projectionFlags), [["0", "0"], flags]);
+		assert.equal(projections[0].status.measurementTuples.length, ordinary);
+		assert.equal(
+			projections[1].status.measurementTuples.length,
+			current + retained,
+		);
+		assert.ok(
+			!planEvents.some(({ command }) => command === "synthetic-measurement"),
+		);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/(?:patch|create) (?:secret production-preflight-results|job)/u,
+		);
+		const artifact = h.uploadAdministratorPlan();
+
+		assert.equal(
+			h.run("apply", {
+				...deployApply,
+				...artifact,
+				...inheritedProjectionFlags,
+			}),
+			0,
+			h.receipt().error,
+		);
+		const applyEvents = projectionEvents(h).slice(planEvents.length);
+		const attempts = applyEvents.filter(
+			({ command }) => command === "synthetic-measurement",
+		);
+		assert.deepEqual(attempts.flatMap(({ keys }) => keys).sort(), expected);
+		assert.deepEqual(h.receipt().preflightMeasurementKeys, expected);
+		assert.deepEqual(
+			projectionFlags(
+				applyEvents.find(({ command }) => command === "preflight-retained"),
+			),
+			["", "0"],
+		);
+		assert.ok(
+			applyEvents
+				.filter(({ command }) =>
+					["diff", "deploy", "verify", "gate"].includes(command),
+				)
+				.every((event) => projectionFlags(event).every((flag) => flag === "")),
+		);
+	});
+}
+
+test("#5229 reuse and verify read ordinary status without round-tripping a measurement projection", (t) => {
+	const h = harness({ acceptance: true, projectionRetainedMisses: 0 });
+	t.after(h.cleanup);
+	for (const command of ["deploy", "verify"]) {
+		const before = command === "verify" ? projectionEvents(h).length : 0;
+		assert.equal(
+			h.run("plan", { DEPLOY_COMMAND: command, ...inheritedProjectionFlags }),
+			0,
+			h.receipt().error,
+		);
+		assert.equal(h.receipt().preflight, "import");
+		assert.equal(h.receipt().preflightMeasurementKeys, undefined);
+		const reads = projectionEvents(h)
+			.slice(before)
+			.filter((event) => event.command === "cache-status");
+		assert.deepEqual(reads.map(projectionFlags), [["0", "0"]]);
+		assert.equal(reads[0].status.measurementTuples.length, 0);
+	}
+	assert.ok(
+		!projectionEvents(h).some(
+			({ command }) => command === "synthetic-measurement",
+		),
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/(?:patch|create) (?:secret production-preflight-results|job)/u,
+	);
+});
+
+for (const drift of ["capacity", "protocol", "source", "target"]) {
+	test(`#5229 Apply rejects projected ${drift} drift before preflight effects`, (t) => {
+		const h = harness({
+			acceptance: true,
+			capacity: "{ }",
+			projectionRetainedMisses: 0,
+		});
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+			0,
+			h.receipt().error,
+		);
+		const artifact = h.uploadAdministratorPlan();
+		assert.equal(
+			h.run("apply", { ...deployApply, ...artifact, PROJECTION_DRIFT: drift }),
+			1,
+		);
+		assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE/u);
+		assert.ok(
+			!projectionEvents(h).some(
+				({ command }) => command === "synthetic-measurement",
+			),
+		);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/(?:patch|create) (?:secret production-preflight-results|job)/u,
+		);
+	});
+}
+
+test("#5229 a forced retained target with legacy-only unknown fails the cutover gate", (t) => {
+	const h = harness({
+		acceptance: true,
+		capacity: "{ }",
+		projectionRetainedMisses: 0,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	const artifact = h.uploadAdministratorPlan();
+	const eligibility = fixtureLegacyEligibility(
+		...projectionGroups.current,
+		...projectionGroups.retained,
+	);
+	const ledger = JSON.parse(gunzipSync(Buffer.from(eligibility, "base64")));
+	const [key] = tupleKeys(projectionGroups.retained);
+	ledger.records[key].legacy.outcome = "unknown";
+	const attempts = gzipSync(JSON.stringify(ledger)).toString("base64");
+	writeFileSync(
+		join(h.root, "cache.json"),
+		JSON.stringify({
+			metadata: { resourceVersion: "1" },
+			data: { "measurement-attempts.v1.gz": attempts },
+		}),
+	);
+	assert.equal(h.run("apply", { ...deployApply, ...artifact }), 1);
+	assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED/u);
+	assert.ok(h.receipt().preflightMeasurementKeys.includes(key));
+	assert.ok(
+		!projectionEvents(h).some(
+			({ command }) => command === "synthetic-measurement",
+		),
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-(?:preflight-results|secret-baseline)/u,
+	);
+	assert.equal(h.resultSecret().data["measurement-attempts.v1.gz"], attempts);
 });
 
 test("full capacity changes remeasure current and retained profiles before final diff and deploy", (t) => {
