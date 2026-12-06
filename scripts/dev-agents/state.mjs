@@ -516,6 +516,7 @@ export function openBlocker(
 		wait,
 		checkAt,
 		conclusion,
+		session = process.env.CODEX_THREAD_ID,
 		dir = stateDir(),
 		now = new Date(),
 	} = {},
@@ -579,6 +580,14 @@ export function openBlocker(
 			kind: blockerKind(key),
 			status: "investigating",
 			investigator: agent || "unknown",
+			// Who registered a deploy chain blocker, and for which Issue: they hear
+			// about the failing chain.
+			...(/^deploy-/.test(key) && builtinBlocker(key)
+				? {
+						...(SESSION_ID.test(String(session ?? "")) ? { session } : {}),
+						...(waiter ? { registeredFor: waiter } : {}),
+					}
+				: {}),
 			claimedAt: utcNow(now),
 			conclusion:
 				record?.status === "resolved" ? "" : (record?.conclusion ?? ""),

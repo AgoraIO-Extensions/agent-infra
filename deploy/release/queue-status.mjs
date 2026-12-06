@@ -15,7 +15,7 @@ export function queueState(run, reasons = []) {
 	return "failed";
 }
 
-export function readQueue(id, api = github, reader = previewArtifactReader(process.env, process.env.GH_TOKEN, process.env.RUNNER_TEMP ?? tmpdir())) {
+export function readQueue(id, api = github, reader = defaultReader()) {
 	assert(/^[1-9]\d*$/.test(id), "Expected an Actions run ID");
 	const run = api("actions/runs/" + id);
 	const path = run.path?.split("@")[0];
@@ -122,16 +122,83 @@ function mergedSince(iso, api) {
 		.sort((a, b) => a - b);
 }
 
+const defaultReader = () => previewArtifactReader(process.env, process.env.GH_TOKEN, process.env.RUNNER_TEMP ?? tmpdir());
+const failedRead = (what, error) => `${what} 读取失败：${String(error instanceof Error ? error.message : error).split("\n")[0].slice(0, 200)}`;
+
+// The readback a preview writer prints as one JSON line at the end of its job
+// log after reading the deployment back. A run that only prepared a
+// replacement namespace prints a `state` and no Helm revision; it deployed
+// nothing.
+export function previewReadback(text = "") {
+	let found = null;
+	for (const raw of String(text).split("\n")) {
+		const line = raw.replace(/^\S+Z\s/, "").trim();
+		if (!line.startsWith("{") || !line.includes('"sourceSha"')) continue;
+		try {
+			const value = JSON.parse(line);
+			if (value.passed === true && value.command === "deploy" && value.state === undefined &&
+				Number.isSafeInteger(value.revision) && /^[0-9a-f]{40}$/.test(value.sourceSha ?? "")) found = value;
+		} catch {
+			// Not the readback line.
+		}
+	}
+	return found;
+}
+
+// deployedSource() is what the last successful deploy wrote and read back, its
+// Release Receipt: the apply receipt artifact in production, the writer's
+// readback in a preview slot's write job log. When that cannot be read it says
+// why instead of guessing.
+function deployedSource(target, run, { reader, api, logs }) {
+	if (!run) return { unknown: "没有成功的 deploy 运行" };
+	if (target !== "production") {
+		try {
+			const pages = api(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
+			// The apply job prints the readback; other write jobs are read only if it does not.
+			const writes = pages.flatMap((page) => page.jobs)
+				.filter((item) => /^write(?:$| \/ )/.test(item.name) && item.conclusion === "success")
+				.sort((a, b) => Number(b.name === "write / apply") - Number(a.name === "write / apply"));
+			if (writes.length === 0) return { run: run.id, unknown: `运行 ${run.id} 没有成功的写入 job` };
+			let job = null;
+			let readback = null;
+			for (const item of writes) {
+				readback = previewReadback(logs(item.id));
+				if (readback) {
+					job = item;
+					break;
+				}
+			}
+			if (!readback) return { run: run.id, unknown: `运行 ${run.id} 的写入 job 没有已通过的回读` };
+			return { run: run.id, version: null, sourceSha: readback.sourceSha, revision: readback.revision ?? null, receipt: `job ${job.id} 回读` };
+		} catch (error) {
+			return { run: run.id, unknown: failedRead("预览写入回读", error) };
+		}
+	}
+	const name = `deploy-apply-receipt-${run.run_attempt}`;
+	try {
+		const text = reader().read(run.id, name, "deploy-receipt.json");
+		if (!text) return { run: run.id, unknown: `运行 ${run.id} 没有 ${name}` };
+		const receipt = JSON.parse(text);
+		if (receipt.passed === false || !/^[0-9a-f]{40}$/.test(receipt.sourceSha ?? ""))
+			return { run: run.id, unknown: `${name} 没有已通过的源提交` };
+		return { run: run.id, version: receipt.version ?? null, sourceSha: receipt.sourceSha, receipt: name };
+	} catch (error) {
+		return { run: run.id, unknown: failedRead(name, error) };
+	}
+}
+
 // targetStatus() answers "why is this target not moving": what is running or
-// queued, how the last write ended, whether images are mirrored, and which
-// merged PRs are still undeployed. Each finding names who acts next.
-export function targetStatus(target, { api = github, logs = (id) => ghText(`actions/jobs/${id}/logs`), now = new Date() } = {}) {
+// queued, how the last write ended (an accept only checks a deployed version,
+// so it is not counted), what the last successful deploy wrote, whether images
+// are mirrored, and which merged PRs are still undeployed. Each finding names
+// who acts next.
+export function targetStatus(target, { api = github, logs = (id) => ghText(`actions/jobs/${id}/logs`), receipts, now = new Date() } = {}) {
 	assert(target === "production" || /^p[1-5]$/.test(target), "Expected production or p1-p5");
 	const runs = targetRuns(target, api);
 	const active = runs
 		.filter((run) => run.status !== "completed")
 		.map((run) => ({ run: run.id, command: run.display_title.split(" | ").at(-1), state: queueState(run), minutes: Math.round((now - Date.parse(run.created_at)) / 60_000) }));
-	const last = runs.find((run) => run.status === "completed");
+	const last = runs.find((run) => run.status === "completed" && !/ \| accept$/.test(run.display_title));
 	const lastDeploy = runs.find((run) => run.status === "completed" && run.conclusion === "success" && / \| deploy$/.test(run.display_title));
 	const findings = [];
 	const add = (kind, detail, owner, next) => findings.push({ kind, detail, owner, next });
@@ -160,11 +227,18 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "确定版本号后部署。" : "部署 main 最新提交，一次覆盖这些 PR。");
 	}
 	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
-	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null, failure, images, undeployed, findings };
+	const deployed = deployedSource(target, lastDeploy, { reader: () => receipts ?? defaultReader(), api, logs });
+	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null, deployed, failure, images, undeployed, findings };
 }
 
 function formatTarget(result) {
-	const lines = [`${result.target}：${result.status}`];
+	const deployed = result.deployed;
+	const lines = [
+		`${result.target}：${result.status}`,
+		deployed?.sourceSha
+			? `已部署：运行 ${deployed.run}，版本 ${deployed.version ?? "（无）"}，源提交 ${deployed.sourceSha}（${deployed.receipt}）`
+			: `已部署：未知（${deployed?.unknown ?? "没有读取"}）`,
+	];
 	for (const item of result.findings) lines.push(`原因：${item.detail} 该谁处理：${item.owner}。下一步：${item.next}`);
 	if (result.findings.length === 0) lines.push("没有待处理的部署事项。");
 	return lines.join("\n");

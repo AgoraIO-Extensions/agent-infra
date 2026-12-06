@@ -98,6 +98,12 @@ function harness(world = {}) {
 				encoding: "utf8",
 				env,
 			}),
+		// A state.mjs command run from inside a Codex session.
+		stateAs: (session, ...args) =>
+			execFileSync(process.execPath, [STATE, ...args], {
+				encoding: "utf8",
+				env: { ...env, CODEX_THREAD_ID: session },
+			}),
 		round: (now = new Date()) =>
 			patrol({
 				dir,
@@ -920,6 +926,112 @@ test("without the open PR list a PR blocker is only resolved, and an older block
 		const again = await run.round(new Date(now.getTime() + 120_000));
 		assert.deepEqual(again.delivery.notices, []);
 		assert.deepEqual(run.notices(OWNER), []);
+	} finally {
+		run.close();
+	}
+});
+
+test("a failing deploy chain is told to the session that registered it, and every waiter is woken when it recovers", async () => {
+	const recent = Date.now() - HOUR;
+	const SUB = "77777777-7777-4777-8777-777777777777";
+	const failed = (run) => ({
+		target: "p1",
+		status: "chain-failed",
+		active: [],
+		lastWrite: { run, conclusion: "failure" },
+		failure: { run },
+		findings: [{ kind: "chain-failed", detail: `最近一次写入 ${run} 失败。` }],
+	});
+	const world = {
+		sessions: {
+			[OWNER]: { mtimeMs: recent },
+			[OTHER]: { mtimeMs: recent },
+			[SUB]: { mtimeMs: recent },
+		},
+		deploy: { p1: failed(77), p2: failed(88) },
+	};
+	const run = harness(world);
+	try {
+		run.state("own", "701", "--session", OWNER);
+		run.state("own", "702", "--session", OTHER);
+		run.state("own", "703", "--session", OTHER);
+		run.stateAs(
+			OWNER,
+			"blocker",
+			"open",
+			"deploy-p1",
+			"--agent",
+			"releaser",
+			"--issue",
+			"701",
+		);
+		run.stateAs(
+			OTHER,
+			"blocker",
+			"open",
+			"deploy-p1",
+			"--agent",
+			"main",
+			"--issue",
+			"702",
+		);
+		run.stateAs(
+			OTHER,
+			"blocker",
+			"open",
+			"deploy-p1",
+			"--agent",
+			"main",
+			"--issue",
+			"703",
+		);
+		// A dispatched Agent owns no Issue, so the owner of the Issue it
+		// registered the chain for hears.
+		run.stateAs(
+			SUB,
+			"blocker",
+			"open",
+			"deploy-p2",
+			"--agent",
+			"releaser",
+			"--issue",
+			"702",
+		);
+		const now = new Date();
+		await run.round(now);
+		assert.deepEqual(
+			run.notices(OWNER).map((item) => [item.key, item.state]),
+			[["blocker-deploy-p1", "chain-failed:77"]],
+		);
+		assert.deepEqual(
+			run.notices(OTHER).map((item) => [item.key, item.state]),
+			[["blocker-deploy-p2", "chain-failed:88"]],
+		);
+		// A new failed run is a new state for the registrar only.
+		world.deploy.p1 = failed(78);
+		await run.round(new Date(now.getTime() + 60_000));
+		assert.deepEqual(
+			run.notices(OWNER).map((item) => item.state),
+			["chain-failed:78"],
+		);
+		assert.equal(run.notices(OTHER).length, 1);
+		world.deploy.p1 = {
+			target: "p1",
+			status: "idle",
+			active: [],
+			lastWrite: { run: 79, conclusion: "success" },
+			findings: [],
+		};
+		await run.round(new Date(now.getTime() + 120_000));
+		assert.equal(run.blocker("deploy-p1").status, "resolved");
+		assert.deepEqual(
+			run.codex.queued
+				.filter((item) => item.message.includes("deploy-p1"))
+				.map((item) => item.session)
+				.sort(),
+			[OWNER, OTHER].sort(),
+		);
+		assert.deepEqual(run.messages, []);
 	} finally {
 		run.close();
 	}

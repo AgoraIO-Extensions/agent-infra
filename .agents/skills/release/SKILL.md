@@ -21,7 +21,7 @@ node scripts/dev-agents/state.mjs blocker list
 
 - `queued` 或 `running`：不触发、不取消、不重跑。给在等的 Issue 记一条
   `state.mjs log <issue> "等待 <目标> 下一次部署" --agent releaser`，交回主会话。
-- `chain-failed`：执行 `state.mjs blocker open deploy-<目标> --agent releaser`。返回 `investigate: false` 说明已有人在查，登记后交回；否则进入第 3 步。
+- `chain-failed`：执行 `state.mjs blocker open deploy-<目标> --agent releaser --issue <派你来的 Issue>`；部署链失败由巡检通知派你的主会话。返回 `investigate: false` 说明已有人在查，登记后交回；否则进入第 3 步。
 - `idle` 且有未部署的已合入 PR：进入第 4 步。
 - 最近一次写入成功且还有 Issue 在等：进入第 5 步。
 - 主会话为交付物本身是现场操作的 Issue 派来一个具体写操作（例如回滚演练、销毁后重建）：目标 `idle` 时按该 Issue 的 AC
@@ -64,8 +64,9 @@ node scripts/dev-agents/state.mjs blocker list
 
 ## 5. 部署完成后
 
-1. `queue-status --target` 显示最近一次写入成功后，把这次部署覆盖的未关闭现场 Issue（交付物是现场操作，或为下游取证而保持开放）
-   逐个更新为 `state.mjs set <issue> waiting="验收 <目标>" --agent releaser`。已关闭 Issue 的现场 AC 由 Daily 验收会话处理，不用记。
+1. `queue-status --target` 显示最近一次写入成功（accept 不算写入）、`deployed` 给出这次部署的源提交后，把这次部署覆盖的未关闭现场 Issue
+   （交付物是现场操作，或为下游取证而保持开放）逐个更新为 `state.mjs set <issue> waiting="验收 <目标>" --agent releaser`。
+   已关闭 Issue 的现场 AC 由 Daily 验收会话处理，不用记。
 2. 有卡点记录时执行 `state.mjs blocker update deploy-<目标> resolved --conclusion "<运行编号> 成功"`。
 3. 生产部署或回滚后，用共享信息里的企业微信命令通知用户：版本号、运行编号、覆盖的 Issue。
 4. 交回主会话：列出第 1 条记下的 Issue，由主会话派验收 Agent。
