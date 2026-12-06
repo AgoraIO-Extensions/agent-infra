@@ -38,6 +38,14 @@ const commit = /^[0-9a-f]{40}$/u;
 const uid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const name = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/u;
 const pathPrefix = /^[a-z0-9.-]+(?::[0-9]{1,5})?\/[a-z0-9]+(?:[a-z0-9._/-]*[a-z0-9])?$/u;
+export function previewInputRepositoryHost(repository: unknown): string | undefined {
+	return typeof repository === "string" ? privateRepositoryPattern.exec(repository)?.[1] : undefined;
+}
+
+export function isPreviewInputStorageClass(storageClass: unknown): storageClass is string {
+	return typeof storageClass === "string" && name.test(storageClass);
+}
+
 type Operation = "plan" | "apply" | "readback";
 type Kube = (args: string[], input?: string) => string;
 type Target = {
@@ -703,7 +711,7 @@ async function main(args: string[]) {
 	publicCheckout(publicSource);
 	const descriptor = JSON.parse((await protectedFile(descriptorFile)).toString("utf8"));
 	verifyProtectedParent(planFile);
-	const privateHost = privateRepositoryPattern.exec(descriptor.repository)?.[1];
+	const privateHost = previewInputRepositoryHost(descriptor.repository);
 	const keys = [
 		"slot",
 		"privateSource",
@@ -728,7 +736,7 @@ async function main(args: string[]) {
 			/^[a-f0-9]{64}$/u.test(descriptor.installerSha256) &&
 			/^[a-f0-9]{64}$/u.test(descriptor.installerGroupsSha256) &&
 			/^SHA256:[A-Za-z0-9+/]{43}$/u.test(descriptor.keyFingerprint) &&
-			name.test(descriptor.storageClass),
+			isPreviewInputStorageClass(descriptor.storageClass),
 		codes.source,
 	);
 	const privateSource: string = descriptor.privateSource;
