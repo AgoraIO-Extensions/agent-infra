@@ -54,6 +54,7 @@ const failures = [
 	"MANAGED_RUNTIME_KUBERNETES_READ_FAILED",
 	"MANAGED_RUNTIME_RELEASE_UNAVAILABLE",
 	"MANAGED_RUNTIME_RELEASE_CHANGED",
+	"MANAGED_RUNTIME_RELEASE_HISTORY_UNAVAILABLE",
 	"MANAGED_RUNTIME_READER_IDENTITY_MISMATCH",
 	"MANAGED_RUNTIME_REPLICA_READ_FAILED",
 	"MANAGED_RUNTIME_REPLICA_EXEC_DENIED",
@@ -97,6 +98,44 @@ function readPins(): Pins {
 	}
 }
 
+type ProductionRun = {
+	id: number;
+	run_attempt: number;
+	head_sha: string;
+	display_title: string;
+	status: string;
+	conclusion: string | null;
+	run_started_at: string;
+	updated_at: string;
+};
+
+function readProductionHistory(reader: ReturnType<typeof previewArtifactReader>, workflowId: number): ProductionRun[] {
+	try {
+		const pageSize = 100;
+		const pages = reader.json(
+			`actions/workflows/deploy-production.yml/runs?branch=main&event=workflow_dispatch&per_page=${pageSize}`,
+			true,
+		);
+		const total = pages?.[0]?.total_count;
+		if (!Array.isArray(pages) || !positive(total) || pages.length !== Math.ceil(total / pageSize) ||
+			!pages.every((page, pageIndex) => page?.total_count === total && Array.isArray(page.workflow_runs) &&
+				page.workflow_runs.length === Math.min(pageSize, total - pageIndex * pageSize)))
+			throw new Error();
+
+		const runs = pages.flatMap(page => page.workflow_runs);
+		if (new Set(runs.map(run => run?.id)).size !== total ||
+			runs.some(run => !positive(run?.id) || !positive(run.run_attempt) || run.workflow_id !== workflowId ||
+				run.head_branch !== "main" || run.event !== "workflow_dispatch" ||
+				run.repository?.id !== repositoryId || run.head_repository?.id !== repositoryId ||
+				typeof run.status !== "string" || typeof run.display_title !== "string" ||
+				!Number.isFinite(Date.parse(run.run_started_at)) || !Number.isFinite(Date.parse(run.updated_at))))
+			throw new Error();
+		return runs;
+	} catch {
+		throw new ReadbackError("MANAGED_RUNTIME_RELEASE_HISTORY_UNAVAILABLE");
+	}
+}
+
 function verifiedRelease(pins: Pins) {
 	const reader = previewArtifactReader(process.env, process.env.GH_TOKEN, tmpdir());
 	const { statusRun, statusAttempt } = pins;
@@ -115,7 +154,7 @@ function verifiedRelease(pins: Pins) {
 	try {
 		const run = reader.json(`actions/runs/${statusRun}/attempts/${statusAttempt}`);
 		const start = Date.parse(run.run_started_at);
-		if (!trustedRun(run) || run.id !== statusRun || run.run_attempt !== statusAttempt ||
+		if (!trustedRun(run) || run.id !== statusRun || run.run_attempt !== statusAttempt || !positive(run.workflow_id) ||
 			run.path?.split("@", 1)[0] !== productionWorkflow || run.event !== "workflow_dispatch" ||
 			run.head_branch !== "main" || !matches(run.head_sha, /^[a-f0-9]{40}$/u) ||
 			run.display_title !== statusTitle || run.status !== "completed" || run.conclusion !== "success" || !current(start))
@@ -149,21 +188,18 @@ function verifiedRelease(pins: Pins) {
 
 		// Recheck both sides of the sample. The status workflow independently reads
 		// Helm, while the protected write queue identifies possible later changes.
+		let initialHistory: string | undefined;
 		const confirmStable = () => {
-			try {
-				const { workflow_runs: runs } = reader.json(
-					"actions/workflows/deploy-production.yml/runs?branch=main&event=workflow_dispatch&per_page=100",
-				);
-				if (!current(start) || !Array.isArray(runs) || !runs.some(candidate =>
-					candidate.id === statusRun && candidate.run_attempt === statusAttempt && candidate.head_sha === run.head_sha &&
-					candidate.status === "completed" && candidate.conclusion === "success") ||
-					runs.some(candidate => !readCommands.test(candidate.display_title ?? "") &&
-						(candidate.status !== "completed" || !(Date.parse(candidate.updated_at) < start))))
-					throw new ReadbackError("MANAGED_RUNTIME_RELEASE_CHANGED");
-			} catch (error) {
-				if (error instanceof ReadbackError) throw error;
-				throw new ReadbackError("MANAGED_RUNTIME_RELEASE_UNAVAILABLE");
-			}
+			const runs = readProductionHistory(reader, run.workflow_id);
+			const history = sha256(JSON.stringify(runs.map(candidate => [candidate.id, candidate.run_attempt])));
+			if (!current(start) || (initialHistory !== undefined && initialHistory !== history) ||
+				!runs.some(candidate => candidate.id === statusRun && candidate.run_attempt === statusAttempt &&
+					candidate.head_sha === run.head_sha && candidate.status === "completed" && candidate.conclusion === "success") ||
+				runs.some(candidate => !readCommands.test(candidate.display_title) &&
+					(candidate.status !== "completed" ||
+						Math.max(Date.parse(candidate.run_started_at), Date.parse(candidate.updated_at)) >= start)))
+				throw new ReadbackError("MANAGED_RUNTIME_RELEASE_CHANGED");
+			initialHistory = history;
 		};
 		return {
 			confirmStable, sourceSha, version, helmRevision: revision.revision,
@@ -195,7 +231,7 @@ function runKubectl(kubeconfig: string, args: string[], input?: string) {
 	return result.stdout;
 }
 
-function verifyReplica(kubeconfig: string, pins: Pins) {
+function verifyReplica(kubeconfig: string, pins: Pins, publishedImageDigest: string) {
 	const get = (kind: string, name: string, ...fields: string[]) =>
 		runKubectl(kubeconfig, ["get", kind, name, "-o", metadataFields(...fields)]).split("\n");
 	const [namespaceUid, phase, namespaceDeletion] = get(
@@ -226,7 +262,8 @@ function verifyReplica(kubeconfig: string, pins: Pins) {
 		deploymentImage !== pins.apiImage || deploymentConfig !== pins.configurationName ||
 		podUid !== pins.podUid || podNamespace !== namespace || podDeletion !== "" || ready !== "True" ||
 		!replicaSet || !apiName.test(replicaSet) || !replicaSetUid || !uid.test(replicaSetUid) ||
-		podImage !== deploymentImage || runningImageId !== pins.apiImageId || podConfig !== deploymentConfig ||
+		podImage !== deploymentImage || runningImageId !== pins.apiImageId ||
+		runningImageId?.match(/sha256:[a-f0-9]{64}$/u)?.[0] !== publishedImageDigest || podConfig !== deploymentConfig ||
 		mountPath !== "/app/deployment" || readOnly !== "true"
 	) throw sourceMismatch();
 	const [liveUid, liveNamespace, deletion, parentKind, parentName, parentUid, replicaImage, replicaConfig, replicaRevision] = get(
@@ -258,7 +295,7 @@ function collect(kubeconfig: string, pins: Pins) {
 	const { confirmStable, ...release } = verifiedRelease(pins);
 	confirmStable();
 	const readerIdentitySha256 = readerIdentity(kubeconfig);
-	verifyReplica(kubeconfig, pins);
+	verifyReplica(kubeconfig, pins, release.apiImageDigest);
 	if (runKubectl(kubeconfig, ["auth", "can-i", "create", `pods/${pins.podName}`,
 		"--subresource=exec"]).trim() !== "yes")
 		throw new ReadbackError("MANAGED_RUNTIME_REPLICA_EXEC_DENIED");
@@ -269,7 +306,7 @@ function collect(kubeconfig: string, pins: Pins) {
 		"node", "--input-type=module-typescript", "-e", script,
 	], JSON.stringify({ agentId, ownerId, templateId, configurationSha256 }));
 	const snapshot = projectSnapshot(JSON.parse(response), agentId);
-	verifyReplica(kubeconfig, pins);
+	verifyReplica(kubeconfig, pins, release.apiImageDigest);
 	if (readerIdentity(kubeconfig) !== readerIdentitySha256)
 		throw new ReadbackError("MANAGED_RUNTIME_READER_IDENTITY_MISMATCH");
 	confirmStable();

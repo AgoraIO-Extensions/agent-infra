@@ -82,12 +82,15 @@ function githubFixture(root, kubectlLog, behavior) {
 	const status = {
 		...native,
 		id: statusRun,
+		workflow_id: 55,
 		head_branch: "main",
 		head_sha: protectedHead,
 		path: ".github/workflows/deploy-production.yml",
 		event: "workflow_dispatch",
 		display_title: "workflow_dispatch | deploy-production | status",
 		run_started_at: started,
+		created_at: started,
+		updated_at: new Date().toISOString(),
 	};
 	const publish = {
 		...native,
@@ -172,14 +175,34 @@ if (args[0] !== "api" || !args.at(-1).startsWith(${JSON.stringify(`repos/${repos
 if (archive) {
   process.stdout.write(fs.readFileSync(${JSON.stringify(root)} + "/" + archive + ".zip"));
 } else if (path === "actions/workflows/deploy-production.yml/runs?branch=main&event=workflow_dispatch&per_page=100") {
-  const history = [${JSON.stringify(status)}, {
-    display_title: "workflow_dispatch | deploy-production | deploy",
-    status: "completed", conclusion: "failure", updated_at: "2000-01-01T00:00:00Z",
-  }];
-  if (${JSON.stringify(behavior)} === "release-raced" &&
-      fs.readFileSync(${JSON.stringify(kubectlLog)}, "utf8").includes('"exec"'))
-    history.unshift({display_title:"workflow_dispatch | deploy-production | rollback", status:"in_progress"});
-  process.stdout.write(JSON.stringify({ workflow_runs: history }));
+  const status = ${JSON.stringify(status)};
+  const behavior = ${JSON.stringify(behavior)};
+  const afterExec = fs.readFileSync(${JSON.stringify(kubectlLog)}, "utf8").includes('"exec"');
+  const oldTime = "2000-01-01T00:00:00Z";
+  const older = { ...status, created_at:oldTime, updated_at:oldTime, run_started_at:oldTime };
+  const oldWriter = {
+    ...older, id: 4, display_title: "workflow_dispatch | deploy-production | deploy",
+    status: "completed", conclusion: "failure",
+  };
+  if (behavior === "later-page-waiting") oldWriter.status = "waiting";
+  if (behavior === "later-page-retried" && afterExec) {
+    oldWriter.run_attempt = 2;
+    oldWriter.updated_at = new Date().toISOString();
+  }
+  const history = [
+    status,
+    ...Array.from({length: 99}, (_, offset) => ({...older, id: 105 + offset})),
+    oldWriter
+  ];
+  if (behavior === "release-raced" && afterExec)
+    history.unshift({...status, id:300, display_title:"workflow_dispatch | deploy-production | rollback", status:"in_progress"});
+  if (behavior === "history-drift" && afterExec) history[1].id = 1999;
+  const pages = [history.slice(0, 100), history.slice(100)].map(workflow_runs =>
+    ({workflow_runs, total_count: history.length}));
+  if (behavior === "inconsistent-pages") pages[1].total_count++;
+  if (behavior === "duplicate-page-entry") pages[1].workflow_runs[0] = pages[0].workflow_runs[99];
+  if (behavior === "truncated-history") pages.pop();
+  process.stdout.write(JSON.stringify(args.includes("--paginate") && args.includes("--slurp") ? pages : pages[0]));
 } else if (Object.hasOwn(responses, path)) {
   process.stdout.write(JSON.stringify(responses[path]));
 } else {
@@ -387,6 +410,12 @@ for (const [behavior, code, exec] of [
 	["stale-image", "SOURCE_MISMATCH", false],
 	["drift", "SOURCE_MISMATCH", true],
 	["release-raced", "RELEASE_CHANGED", true],
+	["later-page-waiting", "RELEASE_CHANGED", false],
+	["later-page-retried", "RELEASE_CHANGED", true],
+	["truncated-history", "RELEASE_HISTORY_UNAVAILABLE", false],
+	["inconsistent-pages", "RELEASE_HISTORY_UNAVAILABLE", false],
+	["duplicate-page-entry", "RELEASE_HISTORY_UNAVAILABLE", false],
+	["history-drift", "RELEASE_CHANGED", true],
 	["stale-status", "SOURCE_MISMATCH", false],
 	["legacy-identity", "READER_IDENTITY_MISMATCH", false],
 	["no-exec", "REPLICA_EXEC_DENIED", false],
@@ -424,4 +453,17 @@ test("rejects a coherent live replica whose API digest differs from the publishe
 	assert.equal(result.status, 1);
 	assert.equal(result.stdout, "");
 	assert.equal(result.stderr, "MANAGED_RUNTIME_SOURCE_MISMATCH\n");
+});
+
+test("rejects a published Pod spec when both the running imageID and the caller pin are stale", (t) => {
+	const input = pins();
+	input.apiImageId = `containerd://${publishedIndex}`;
+	const { result, commands } = harness(t, input, "verified");
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(result.stderr, "MANAGED_RUNTIME_SOURCE_MISMATCH\n");
+	assert.equal(
+		commands().some(([operation]) => operation === "exec"),
+		false,
+	);
 });
