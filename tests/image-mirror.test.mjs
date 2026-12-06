@@ -1680,6 +1680,17 @@ test("copy CLI verifies a successful copy when proc I/O disappears before comple
 	assert.equal(destinationReads, 2);
 });
 
+test("copy CLI preserves a natural denial when proc I/O disappears before completion is reported", {
+	skip: process.platform !== "linux",
+}, async (t) => {
+	const { result, receipt, sources, destinationReads } =
+		await runStreamingCopyCli(t, { mode: "denied", delayClose: true });
+	assert.equal(result.status, 1);
+	assert.equal(receipt.images[0].reason, "MIRROR_SOURCE_DENIED");
+	assert.deepEqual(sources, ["first.example"]);
+	assert.equal(destinationReads, 1);
+});
+
 test("copy CLI reaps a stalled copy even when it logs and tries the next source", {
 	skip: process.platform !== "linux",
 }, async (t) => {
@@ -1796,11 +1807,16 @@ if (action === "copy") {
 	const host = source.split("/")[0];
 	appendFileSync(process.env.COPY_PIDS, process.pid + " " + host + "\\n");
 	const mode = process.env.COPY_MODE;
-	if (mode === "slow" || (mode === "stall" && host === "first.example")) {
+	if (mode === "slow" || mode === "denied" || (mode === "stall" && host === "first.example")) {
 		const socket = connect(Number(process.env.PORT), "127.0.0.1");
 		socket.write(mode);
 		socket.resume();
-		socket.once("end", () => writeFileSync(marker, ""));
+		socket.once("end", () => {
+			if (mode === "denied") {
+				process.stderr.write(host + ": 403 DENIED\\n");
+				process.exitCode = 1;
+			} else writeFileSync(marker, "");
+		});
 		if (mode === "stall") setInterval(() => process.stderr.write("fixture-private-log\\n"), 100);
 	} else if (host === "first.example") {
 		process[mode].write(Buffer.alloc(17 * 1024 * 1024, "fixture-private-log"), error => {
@@ -1902,8 +1918,9 @@ if (${delayClose}) {
 	const execFile = childProcess.execFile;
 	childProcess.execFile = (file, args, options, callback) =>
 		execFile(file, args, options, (error, stdout, stderr) => {
-			// The real process has exited. Let the watchdog observe its missing proc entry before delivering success.
-			if (args[0] === "copy" && !error) setTimeout(callback, 200, error, stdout, stderr);
+			// Let the watchdog observe the missing proc entry before delivering a natural exit.
+			if (args[0] === "copy" && (!error || typeof error.code === "number"))
+				setTimeout(callback, 200, error, stdout, stderr);
 			else callback(error, stdout, stderr);
 		});
 }

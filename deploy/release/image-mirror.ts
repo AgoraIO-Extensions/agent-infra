@@ -398,14 +398,17 @@ function copyWithDeadline(crane: string, source: string, tag: string, env: NodeJ
 		let idleDeadline = started + mirrorCommandTimeoutMs;
 		let timer: ReturnType<typeof setTimeout>;
 		let timeout: "total" | "idle" | undefined;
+		let killedForTimeout = false;
 
 		const child = execFile(crane, ["copy", source, tag], {
 			env, encoding: "buffer", maxBuffer: mirrorMaxBuffer, killSignal: "SIGKILL",
 		}, (error, _stdout, stderr) => {
 			clearTimeout(timer);
 			if (timeout === "total") reject(new Error("MIRROR_TOTAL_TIMEOUT"));
-			else if (error) reject(new Error(copyFailureReason(stderr.toString("utf8"), targetHost, sourceHosts, timeout === "idle")));
-			else resolve();
+			else if (error) {
+				const killedForIdle = timeout === "idle" && killedForTimeout && error.signal === "SIGKILL";
+				reject(new Error(copyFailureReason(stderr.toString("utf8"), targetHost, sourceHosts, killedForIdle)));
+			} else resolve();
 		});
 		child.stdin?.end();
 		let bytesRead = copyBytesRead(child.pid);
@@ -426,7 +429,7 @@ function copyWithDeadline(crane: string, source: string, tag: string, env: NodeJ
 				}
 				if (now >= idleDeadline) timeout = "idle";
 			}
-			if (timeout) child.kill("SIGKILL");
+			if (timeout) killedForTimeout = child.kill("SIGKILL");
 			else scheduleCheck();
 		}
 
