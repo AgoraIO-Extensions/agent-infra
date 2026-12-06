@@ -657,7 +657,7 @@ test("executor approvals require an explicit environment allowlist", () => {
 
 for (const [key, limit] of [
 	["extraImages", 25],
-	["groups", 98],
+	["groups", 102],
 ] as const) {
 	test(`ImageCache ${key} supports the retained production set and rejects overflow`, () => {
 		const references = Array.from(
@@ -682,7 +682,7 @@ for (const [key, limit] of [
 			agentVersion: "1.0.0",
 			skillHub: { enabled: true, scannerImage: image },
 		};
-		for (const count of key === "groups" ? [94, limit] : [limit]) {
+		for (const count of key === "groups" ? [94, 98, limit] : [limit]) {
 			const selected = entries.slice(0, count);
 			const caches = render({
 				...values,
