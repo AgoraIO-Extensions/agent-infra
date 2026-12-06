@@ -24,6 +24,8 @@ node scripts/dev-agents/state.mjs blocker list
 - `chain-failed`：执行 `state.mjs blocker open deploy-<目标> --agent releaser`。返回 `investigate: false` 说明已有人在查，登记后交回；否则进入第 3 步。
 - `idle` 且有未部署的已合入 PR：进入第 4 步。
 - 最近一次写入成功且还有 Issue 在等：进入第 5 步。
+- 主会话为交付物本身是现场操作的 Issue 派来一个具体写操作（例如回滚演练、销毁后重建）：目标 `idle` 时按该 Issue 的 AC
+  运行对应的部署 workflow 命令，不可逆的操作须在 Issue 中有用户的明确批准；然后进入第 5 步。
 
 ## 3. 排查部署链失败
 
