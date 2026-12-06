@@ -17,6 +17,8 @@ import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretB
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
+import { legacyProductionEvaluationMaterial, productionEvaluationReference, readProductionEvaluationInput, requireProductionEvaluationEnvironmentValues, requireProductionEvaluationRender,
+	requireStagedProductionEvaluation, type ProductionEvaluationReceipt, type ProductionEvaluationReference } from "./production-evaluation-input.ts";
 import type { ForwardReceipt } from "./production-publication-forward.ts";
 import type { AdministratorPublicationState } from "./production-publication-admin-prepare.ts";
 
@@ -72,6 +74,7 @@ export type Receipt = {
 	history?: Array<{ revision: number; status: string; updated: string }>;
 	changes?: string[];
 	secretBaseline?: BaselineReceipt;
+	evaluationStorageInput?: ProductionEvaluationReceipt;
 	sessionRecovery?: {
 		revision: number;
 		manifestSha256: string;
@@ -521,6 +524,7 @@ type Context = {
 	initialLogNamespace?: string;
 	lane?: ProductionLane;
 	helmRepository?: string;
+	evaluationInput?: ReturnType<typeof readProductionEvaluationInput>;
 };
 
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
@@ -541,9 +545,9 @@ function openStep(context: Context, name: string, args: string[]) {
 	const file = join(context.work, `step-${context.receipt.steps.length}.out`);
 	const fd = openSync(file, "w", 0o600);
 	console.log(`Running ${name}`);
-	const finish = (exitCode: number) => {
+	const finish = (exitCode: number, captured?: string) => {
 		closeSync(fd);
-		const output = readFileSync(file, "utf8");
+		const output = captured ?? readFileSync(file, "utf8");
 		appendFileSync(context.log, `\n$ deploy.sh prod ${args.join(" ")}\n${output}`);
 		const imageCheck = context.env.AGENT_INFRA_IMAGE_CHECK_OUTPUT;
 		let images: ImageCheck | undefined;
@@ -557,12 +561,20 @@ function openStep(context: Context, name: string, args: string[]) {
 		console.log(`${name}: exit ${exitCode} after ${seconds}s`);
 		return { exitCode, output, images };
 	};
+	const input = ["gate", "diff", "deploy", "preflight", "preflight-retained"].includes(args[0]!) ?
+		context.evaluationInput?.runtime : undefined;
 	return {command: join(context.helm, "agent-infra", "deploy.sh"), args: ["prod", ...args],
-		options: {env: context.env, cwd: context.helm, stdio: ["ignore", fd, fd] as ["ignore", number, number]}, finish};
+		options: {env: context.env, cwd: context.helm, input, stdio: [input ? "pipe" : "ignore", fd, fd] as ["pipe" | "ignore", number, number]}, finish};
 }
 
 function step(context: Context, name: string, args: string[]) {
 	const job = openStep(context, name, args);
+	if (job.options.input) {
+		const result = spawnSync(job.command, job.args, { ...job.options, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+			stdio: ["pipe", "pipe", "pipe"] });
+		const output = redactEvaluationOutput(context, (result.stdout ?? "") + (result.stderr ?? ""));
+		return job.finish(result.error ? 1 : result.status ?? 1, output);
+	}
 	const result = spawnSync(job.command, job.args, job.options);
 	return job.finish(result.status ?? 1);
 }
@@ -1477,6 +1489,67 @@ async function completeProductionMeasurements(context: Context, snapshot: Result
 	}
 }
 
+function evaluationFailure(error: unknown): never {
+	const code = error instanceof Error && /^DEPLOY_EVALUATION_[A-Z_]+$/u.test(error.message)
+		? error.message : "DEPLOY_EVALUATION_INPUT_INVALID";
+	throw new DeployError(code, "the protected production Eval storage input could not be verified");
+}
+
+function readEvaluationInput(context: Context, reference: ProductionEvaluationReference) {
+	return readProductionEvaluationInput({
+		namespace: reference.namespace, bindingId: reference.bindingId, runtimeSecretName: reference.runtimeSecretName,
+		sha256: reference.sha256, enabled: reference.enabled,
+	}, (args, maxBuffer) => capture(context, "kubectl", args, { maxBuffer, secret: true }));
+}
+
+function prepareEvaluationInput(context: Context, verifiedPlan?: Receipt) {
+	const app = join(context.helm, "agent-infra");
+	try {
+		if (context.inputs.command === "diff") buildExecutorVerifierDependencies(context);
+		requireProductionEvaluationEnvironmentValues(app);
+	} catch (error) {
+		evaluationFailure(error);
+	}
+	const root = join(app, ".secrets", "prod");
+	let files: ReturnType<typeof baselineFiles>;
+	try {
+		files = baselineFiles(root);
+	} catch (error) {
+		if (error instanceof Error && error.message === legacyProductionEvaluationMaterial) evaluationFailure(error);
+		throw error;
+	}
+	try {
+		const reference = productionEvaluationReference(JSON.parse(Buffer.from(files["secrets.json"]!, "base64").toString("utf8")));
+		const input = reference && readEvaluationInput(context, reference);
+		if ((reference || verifiedPlan?.evaluationStorageInput !== undefined) && context.phase === "apply" &&
+			!isDeepStrictEqual(input?.receipt, verifiedPlan?.evaluationStorageInput))
+			throw new Error("DEPLOY_EVALUATION_INPUT_MOVED");
+		if (!input) return;
+		requireStagedProductionEvaluation(input, context.liveValues);
+		context.evaluationInput = input;
+		context.receipt.evaluationStorageInput = input.receipt;
+		context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE = fileURLToPath(new URL("./production-evaluation-input.ts", import.meta.url));
+	} catch (error) {
+		evaluationFailure(error);
+	}
+}
+
+function confirmEvaluationInput(context: Context) {
+	if (!context.evaluationInput) return;
+	try {
+		const receipt = context.evaluationInput.receipt;
+		if (!isDeepStrictEqual(receipt, readEvaluationInput(context, receipt).receipt))
+			throw new Error("DEPLOY_EVALUATION_INPUT_MOVED");
+	} catch (error) {
+		evaluationFailure(error);
+	}
+}
+
+function redactEvaluationOutput(context: Context, content: string) {
+	for (const bytes of context.evaluationInput?.sensitive ?? []) content = content.replaceAll(bytes, "[redacted]");
+	return content;
+}
+
 function preparation(context: Context) {
 	const laneRoot = join(context.helm, "agent-infra");
 	const root = join(laneRoot, ".secrets", "prod");
@@ -1493,7 +1566,23 @@ function preparation(context: Context) {
 		const lane = context.lane!;
 		if (!context.selectedRevision) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "no deployed revision to verify");
 		const deployed = capture(context, "helm", ["get", "manifest", lane.release, "-n", lane.helmHistoryNamespace ?? lane.namespace, "--revision", String(context.selectedRevision)], { secret: true });
-		writeFileSync(manifest, deployed, { mode: 0o600 });
+		const staged = context.liveValues?.chartSecrets?.items?.["agent-infra-evaluation-storage"]?.data?.["runtime.json"];
+		writeFileSync(manifest, typeof staged === "string" && staged ? deployed.replaceAll(staged, "[redacted]") : deployed,
+			{ mode: 0o600 });
+	} else if (context.evaluationInput) {
+		// Use a real POSIX pipe so the private entry can redirect to /dev/stdout.
+		const output = capture(context, "/bin/bash", ["-o", "pipefail", "-c", '"$1" prod preflight-manifest /dev/stdout | cat',
+			"preflight-manifest", join(laneRoot, "deploy.sh")], { secret: true, input: context.evaluationInput.runtime });
+		try {
+			// The private registry gate can emit its own status before Helm's YAML.
+			const start = output.search(/^---$/mu);
+			if (start < 0) throw new Error("DEPLOY_EVALUATION_RENDER_INVALID");
+			const rendered = output.slice(start);
+			requireProductionEvaluationRender(context.evaluationInput, rendered, context.lane!.helmHistoryNamespace);
+			writeFileSync(manifest, redactEvaluationOutput(context, rendered), { mode: 0o600 });
+		} catch (error) {
+			evaluationFailure(error);
+		}
 	} else {
 		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true });
 	}
@@ -1794,10 +1883,18 @@ if (existsSync(manifest)) {
 }
 const fd = openSync(manifest, "wx", 0o600);
 try {
-	const result = spawnSync(helm, process.argv.slice(2), { stdio: [0, fd, 2] });
-	process.exitCode = result.status ?? 1;
+	const evaluation = process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE;
+	const result = evaluation ? spawnSync(helm, process.argv.slice(2), { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }) :
+		spawnSync(helm, process.argv.slice(2), { stdio: [0, fd, 2] });
+	process.exitCode = result.error ? 1 : result.status ?? 1;
 	if (result.signal) writeFileSync(manifest + ".signal", result.signal.slice(3) + "\\n", { mode: 0o600 });
-	if (result.status === 0) process.stdout.write(readFileSync(manifest));
+	if (result.status === 0) {
+		if (evaluation) {
+			const { redactProductionEvaluationManifest } = require(evaluation);
+			writeFileSync(fd, redactProductionEvaluationManifest(result.stdout, process.env.AGENT_INFRA_FORMAL_NAMESPACE));
+			process.stdout.write(result.stdout);
+		} else process.stdout.write(readFileSync(manifest));
+	}
 } finally {
 	closeSync(fd);
 }
@@ -2889,7 +2986,7 @@ async function plan(context: Context): Promise<void> {
 		context.receipt.history = history?.slice(-10);
 		readImageCaches(context);
 	}
-	if (command === "diff" || command === "deploy") baselineFiles(join(context.helm, "agent-infra", ".secrets", "prod"));
+	if (command === "diff" || command === "deploy") prepareEvaluationInput(context);
 	const preflight = ["deploy","diff","verify"].includes(command) ? preparation(context) : undefined;
 	if (command === "diff") {
 		if (preflight?.ready) context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
@@ -2996,6 +3093,7 @@ async function apply(context: Context): Promise<void> {
 		}
 		if (capture(context, "git", ["ls-remote", context.helmRepository ?? "", "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
 			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
+		confirmEvaluationInput(context);
 	};
 	try {
 		if (command === "rollback") {
@@ -3014,8 +3112,9 @@ async function apply(context: Context): Promise<void> {
 				approvalReasons: approved ? plannedReasons : [],
 			}), { mode: 0o400, flag: "wx" });
 			context.env.AGENT_INFRA_DEPLOY_APPROVAL_FILE = approvalFile;
-			const preflight = preparation(context);
 			const verifiedPlan = readProductionMeasurementPlan(context, true);
+			prepareEvaluationInput(context, verifiedPlan);
+			const preflight = preparation(context);
 			if (verifiedPlan?.preflightReconcileOnly) context.receipt.preflightReconcileOnly = true;
 			const history = verifiedPlan?.preflightReconcileOnly ? undefined : await historyReceiptVerifier(context, preflight.manifest);
 			sessionRecovery = verifiedPlan?.preflightReconcileOnly ? undefined : await prepareDeploySessionRecovery(context, preflight.manifest);
@@ -3199,6 +3298,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 	delete context.env.KUBECONFIG;
 	delete context.env.AGENT_INFRA_KUBECONFIG;
 	delete context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
+	delete context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE;
 	// The chart and release receipt come only from this run.
 	delete context.env.AGENT_INFRA_CHART_DIR;
 	delete context.env.AGENT_INFRA_RELEASE_FILE;
