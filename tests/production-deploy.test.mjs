@@ -636,6 +636,8 @@ function harness({
 				),
 			),
 		)[0];
+	const bridgeSelectsAcs =
+		bridgeMeasurement?.values.sessionRuntimeScheduling.compute === "acs";
 	const bridgeCapacity =
 		bridgeMeasured &&
 		Object.entries(bridgeMeasured.files)
@@ -687,10 +689,12 @@ if (${Boolean(bridgeMeasured)}) {
   const measured = ${JSON.stringify(bridgeMeasured?.files ?? {})};
   const matches = name => existsSync(new URL(bridgeFiles[name], root)) &&
     readFileSync(new URL(bridgeFiles[name], root)).toString("base64") === measured[name];
-  console.log(JSON.stringify({sameInstallation:true,current:matches("api/template-validation-codex.json"),
-    retained:matches("worker/execution-capacity-profiles.json"), capacityInputSha256:${JSON.stringify(bridgeMeasured?.capacity ?? "")},
+  const current = matches("api/template-validation-codex.json");
+  const retained = matches("worker/execution-capacity-profiles.json");
+  console.log(JSON.stringify({sameInstallation:true,current,
+    retained, capacityInputSha256:${JSON.stringify(bridgeMeasured?.capacity ?? "")},
     codexOnly:true, releaseScoped:false, files:bridgeFiles, protectedToolProtocolVersion:1,
-    measurementTuples: matches("worker/execution-capacity-profiles.json") ? [] : [${JSON.stringify(freshMeasurement)}]}));
+    measurementTuples: (${bridgeSelectsAcs} ? current : retained) ? [] : [${JSON.stringify(freshMeasurement)}]}));
   process.exit(0);
 }
 if (process.env.CHECK_HISTORIC_SETTINGS === "1") {
@@ -961,9 +965,17 @@ if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
   ${revisionChangesDuringMeasurement ? `touch ${JSON.stringify(join(root, "revision-moved"))}` : ":"}
   if [[ "$2" == preflight && "\${EXECUTION_DURING_MEASUREMENT:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
   if [[ "$2" == preflight ]]; then
+    if [[ "${bridgeSelectsAcs}" == true ]]; then cp -R ${JSON.stringify(bridgeSource)}/. "$(dirname "$0")/.secrets/prod/"; fi
     ${measuredValidation ? `printf '%s' '${measuredValidation}' > "$(dirname "$0")/.secrets/prod/config/api/template-validation-codex.json"` : ":"}
     touch "$(dirname "$0")/.current"
   else
+    if [[ "${bridgeSelectsAcs}" == true ]]; then
+      if [[ "\${AGENT_INFRA_PREFLIGHT_FORCE_RETAINED:-}" == 1 ]]; then
+        printf '%s\n' PREFLIGHT_PROTECTED_PLAN_DRIFT >&2
+        exit 2
+      fi
+      exit 0
+    fi
     if [[ "${Boolean(bridgeMeasured)}" == true ]]; then cp -R ${JSON.stringify(bridgeSource)}/. "$(dirname "$0")/.secrets/prod/"; fi
     ${measuredValidation ? `printf '%s' '${measuredValidation}' > "$(dirname "$0")/.secrets/prod/config/worker/execution-capacity-profiles.json"` : ":"}
     touch "$(dirname "$0")/.retained"
@@ -4781,6 +4793,18 @@ test("production keeps an ordinary ECI rollback and refuses to narrow a recovery
 		if (departing === ordinary) {
 			assert.equal(h.receipt().sessionRecovery, undefined);
 			assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111 --check"]);
+			const binding = h.output().match(/^release_identity=(.+)$/mu)[1];
+			assert.equal(
+				h.run("apply", {
+					...request,
+					PLANNED_HELM_COMMIT: helmSha,
+					PLANNED_RELEASE: binding,
+					APPROVAL_RESULT: "success",
+				}),
+				0,
+				h.receipt().error,
+			);
+			assert.equal(h.calls().at(-1), "deploy.sh prod rollback 111");
 		} else {
 			assert.match(
 				h.receipt().error,
@@ -5029,11 +5053,13 @@ test("ordinary redeploy of an Agent ACS and Session ACS release uses the existin
 	const legacy = sessionHistorySnapshot("acs", {
 		agentCompute: "acs",
 		retainBoth: false,
+		providers: ["acs"],
 	});
 	const h = harness({
 		rollbackHistory: { 111: legacy, 112: legacy },
 		historyManifest: legacy.manifest,
-		preflightReady: false,
+		bridgeMeasurement: legacy,
+		acceptance: true,
 	});
 	t.after(h.cleanup);
 	assert.equal(
@@ -5043,6 +5069,133 @@ test("ordinary redeploy of an Agent ACS and Session ACS release uses the existin
 	);
 	assert.equal(h.receipt().sessionRecovery, undefined);
 	assert.match(h.output(), /^approval_reasons=$/mu);
+	const release = h.output().match(/^release_identity=(.+)$/mu)[1];
+	const plan = h.uploadAdministratorPlan();
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			...plan,
+			PLANNED_RELEASE: release,
+			APPROVAL_RESULT: "skipped",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().sessionRecovery, undefined);
+	assert.equal(h.receipt().preflight, "reuse");
+	assert.ok(h.calls().includes("deploy.sh prod deploy"));
+	assert.ok(
+		!h.calls().some((call) => / prod preflight(?:-retained)?$/u.test(call)),
+	);
+});
+
+test("protected rollback and deploy refuse to remove the only admission for existing ACS Sessions", (t) => {
+	const current = sessionHistorySnapshot("acs", {
+		agentCompute: "acs",
+		retainBoth: false,
+		providers: ["acs"],
+	});
+	const target = sessionHistorySnapshot("eci", { retainBoth: false });
+	const rollback = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	const deploy = { DEPLOY_COMMAND: "deploy" };
+	for (const request of [rollback, deploy]) {
+		const h = harness({
+			rollbackHistory: { 111: target, 112: current },
+			historyManifest: target.manifest,
+		});
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", request), 1);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u,
+		);
+		const planned = h.output().match(/^release_identity=(.+)$/mu)[1];
+		assert.equal(
+			h.run("apply", { ...deployApply, ...request, PLANNED_RELEASE: planned }),
+			1,
+		);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u,
+		);
+		assert.doesNotMatch(h.kubeCalls(), /\bexec\b|patch secret production-/u);
+		assert.ok(
+			!h
+				.calls()
+				.some((call) =>
+					/ prod (?:rollback|deploy|preflight(?:-retained)?)\b/u.test(call),
+				),
+		);
+	}
+});
+
+test("protected Apply switches the default to ACS using the bound ACS target and the existing ECI capacity", (t) => {
+	const baseline = sessionHistorySnapshot("eci");
+	const candidate = sessionHistorySnapshot("acs");
+	const h = harness({
+		rollbackHistory: { 111: baseline, 112: baseline },
+		historyManifest: candidate.manifest,
+		bridgeMeasurement: candidate,
+		acceptance: true,
+	});
+	t.after(h.cleanup);
+	const inputs = { DEPLOY_COMMAND: "deploy", CHECK_ACS_PREFLIGHT_RUNTIME: "1" };
+	assert.equal(h.run("plan", inputs), 0, h.receipt().error);
+	assert.equal(h.receipt().preflightMeasurementKeys.length, 1);
+	assert.equal(h.receipt().sessionRecovery.revision, 112);
+	const plan = h.uploadAdministratorPlan();
+	const binding = h.receipt().sessionRecovery.binding;
+	const release = h.output().match(/^release_identity=(.+)$/mu)[1];
+	const planCalls = h.calls().length;
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			...inputs,
+			...plan,
+			APPROVAL_RESULT: "skipped",
+			PLANNED_SESSION_RECOVERY: binding,
+			PLANNED_RELEASE: release,
+		}),
+		0,
+		readFileSync(
+			join(h.root, "temp", "deploy-executor", "output.log"),
+			"utf8",
+		).slice(-3200),
+	);
+	assert.equal(h.receipt().preflight, "measured");
+	const effects = h
+		.calls()
+		.slice(planCalls)
+		.filter((call) =>
+			/ prod (?:preflight(?:-retained)?|deploy|verify)$/u.test(call),
+		);
+	assert.deepEqual(effects, [
+		"deploy.sh prod preflight",
+		"deploy.sh prod deploy",
+		"deploy.sh prod verify",
+	]);
+	const active = JSON.parse(
+		gunzipSync(
+			Buffer.from(baseline.values.deploymentPreflightResults, "base64"),
+		),
+	)[0];
+	const [applied] = JSON.parse(
+		gunzipSync(
+			Buffer.from(
+				readFileSync(join(h.root, "current-archive"), "utf8"),
+				"base64",
+			),
+		),
+	);
+	const eciReceipt = Object.entries(active.files).find(
+		([key, bytes]) =>
+			key.startsWith("evidence/capacity/") &&
+			JSON.parse(Buffer.from(bytes, "base64")).computeInstanceId === "eci-test",
+	);
+	assert.ok(eciReceipt);
+	const [key, bytes] = eciReceipt;
+	assert.equal(applied.files[key], bytes);
+	assert.notEqual(applied.capacity, active.capacity);
 });
 
 test("an ECI recovery revision selects an independent ACS measurement for its exact SDK binding", () => {

@@ -696,6 +696,12 @@ function releaseManifest(context: Context, revision: number): string {
 
 async function prepareRollback(context: Context): Promise<void> {
 	const { current, target } = context.rollbackValues!;
+	if (usesAcsAgentWithSessionScheduling(current)) {
+		const recovery = await import("./session-compute-recovery.ts");
+		const restored = releaseManifest(context, context.inputs.revision!);
+		protectAcsAgentSessionAdmission(context, recovery, current,
+			recovery.sessionRecoveryDeployment(restored, context.lane!.namespace)?.admission);
+	}
 	if (selectsAcsSessions(current) || selectsAcsSessions(target) || carriesAcsSessions(current)) {
 		const namespace = context.lane!.namespace;
 		const departing = releaseManifest(context, context.selectedRevision!);
@@ -769,6 +775,26 @@ function carriesAcsSessions(values: any) {
 	return eciAgentSessionScheduling(values)?.retainBothComputes === true;
 }
 
+function usesAcsAgentWithSessionScheduling(values: any) {
+	return values?.agentWorkloadScheduling?.enabled === true && values.agentWorkloadScheduling.compute === "acs" &&
+		values.sessionRuntimeScheduling?.enabled === true;
+}
+
+function protectAcsAgentSessionAdmission(
+	context: Context,
+	recovery: typeof import("./session-compute-recovery.ts"),
+	current: any,
+	admission: readonly string[] | undefined,
+) {
+	if (admission?.includes("acs") || !usesAcsAgentWithSessionScheduling(current)) return;
+	if (current.sessionRuntimeScheduling.compute !== "acs") {
+		const previous = releaseManifest(context, context.selectedRevision!);
+		const previousAdmission = recovery.sessionRecoveryDeployment(previous, context.lane!.namespace)?.admission;
+		if (previousAdmission?.includes("eci") && !previousAdmission.includes("acs")) return;
+	}
+	throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
+}
+
 function recordSessionRecovery(
 	context: Context,
 	revision?: number,
@@ -792,6 +818,7 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string) 
 	const candidateManifest = readFileSync(manifest, "utf8");
 	const candidate = recovery.sessionRecoveryDeployment(candidateManifest, namespace);
 	const current = context.liveValues;
+	protectAcsAgentSessionAdmission(context, recovery, current, candidate?.admission);
 	const fromAcs = selectsAcsSessions(current) || carriesAcsSessions(current);
 	const scopedCandidate = candidate?.agent === "eci" &&
 		(candidate.session === "acs" || candidate.admission?.includes("acs"));
@@ -1453,7 +1480,15 @@ function preparation(context: Context) {
 		adoptionsMatch = matchingCapacity && matchesLive(mounted, snapshotAdoptionKeys(checked));
 	}
 	const current = profilesMatch && adoptionsMatch && checked.current;
-	const retained = profilesMatch && checked.retained;
+	// A default-compute switch changes the aggregate key. Only the active,
+	// same-installation ECI archive with unchanged resource inputs may seed it.
+	const declaration = context.liveValues?.configuration?.worker?.["session-capacity.json"];
+	const usesActiveRecoveryProfiles = dualSessionAdmission && carriesAcsSessions(context.liveValues) &&
+		!selectsAcsSessions(context.liveValues) && selected !== undefined && selected === active &&
+		selected.source === source && checked.sameInstallation && typeof declaration === "string" &&
+		checked.capacityInputSha256 === preflightCapacityInputSha256(Buffer.from(declaration, "base64"), { agent: "eci", session: "acs" });
+	const remeasureRetained = !profilesMatch && !usesActiveRecoveryProfiles;
+	const retained = !remeasureRetained && checked.retained;
 	context.receipt.preflight = current && retained ? (selected ? "reuse" : "import") : "required";
 	const measurementTuples = checked.measurementTuples ?? [];
 	if (context.inputs.command === "deploy" && !verifying && (!current || !retained)) {
@@ -1487,12 +1522,12 @@ function preparation(context: Context) {
 				capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
 					"--filter", "@agent-infra/platform-worker...", "--filter", "@agent-infra/model-catalog..."], { env, cwd });
 				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "--filter", "@agent-infra/model-catalog...", "run", "build"], { env, cwd });
-				if (!profilesMatch) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
+				if (remeasureRetained) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
 				if (!current) {
 					admitMeasurement();
 					required(context, "template preflight", ["preflight"]);
 				}
-				if (!profilesMatch || !status().retained) {
+				if (remeasureRetained || !status().retained) {
 					admitMeasurement();
 					required(context, "retained capacity preflight", ["preflight-retained"]);
 				}
