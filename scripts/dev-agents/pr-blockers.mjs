@@ -107,6 +107,14 @@ export function latestChecks(contexts) {
 // A PR may fall this many commits behind its base before it has to merge it.
 export const MAX_BEHIND = 20;
 
+// The kinds branchBlockers() reports.
+export const BRANCH_KINDS = new Set([
+	"draft",
+	"conflict",
+	"behind",
+	"mergeability-unknown",
+]);
+
 // branchBlockers() is how a PR stands against its base: still a Draft, in
 // conflict, mergeability still being computed, or too far behind. The patrol's
 // PR scan and diagnose() share these rules.

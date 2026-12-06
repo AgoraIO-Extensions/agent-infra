@@ -94,7 +94,8 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   处理的项（检查仍在运行、仍在计算可合并状态）不发；PR 发现不推送给人。
 - 本地状态中未解决的卡点（见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
   - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 按 `queue-status.mjs --target` 重新读取，`disk`、`github`
-    按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入成功且没有进行中的写入时标为 resolved；排查超时的提醒等待它的会话。
+    按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入成功且没有进行中的写入时标为 resolved。排查超时的提醒：
+    open Agent PR 的 `pr-<n>` 卡点并入该 PR 的发现，发给 PR 主 Issue 的负责会话；其他卡点发给等待它的会话。
   - 其他卡点按登记时声明的等待条件（`--wait`）复查：`pr:<n>`（只指本仓库的 PR，其他仓库的 PR 用 `event`）与 `pr-<n>` 同样判断，
     `issue:<n>` 在 Issue 关闭时、`blocker:<key>` 在另一个卡点解除时标为 resolved。人工事项与 `event` 到复查时间（`--check-at`，
     缺省登记后 24 小时）叫回负责会话核对，直到解除或重新登记；距上次叫回不足 24 小时不再叫。
