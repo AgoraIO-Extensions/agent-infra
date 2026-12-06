@@ -13,14 +13,17 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
+import { measurementTupleKey } from "../deploy/ack/preflight-attempts.ts";
 import {
 	exportSnapshot,
 	pack,
+	parseStatus,
 	preflightCapacityInputSha256,
 	restore,
 	snapshotAdoptionKeys,
 	unpack,
 } from "../deploy/ack/preflight-results.ts";
+import { measurementBatch } from "./support/preflight-measurement-batch.mjs";
 
 const source = "a".repeat(40);
 const capacity = "b".repeat(64);
@@ -43,6 +46,36 @@ const rootDir = (t) => {
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	return root;
 };
+
+function batchStatus(measurementTuples) {
+	return JSON.stringify({
+		sameInstallation: true,
+		current: false,
+		retained: false,
+		releaseScoped: true,
+		capacityInputSha256: capacity,
+		files: {},
+		protectedToolProtocolVersion: 1,
+		measurementTuples,
+	});
+}
+
+test("protected status preserves all active and retained measurement tuples", async (t) => {
+	for (const count of [27, 64, 65, 102, 103, 128]) {
+		await t.test(`${count} distinct tuples`, () => {
+			const batch = measurementBatch(count, count === 27 ? "acs" : "eci");
+			assert.equal(new Set(batch.map(measurementTupleKey)).size, count);
+			assert.deepEqual(
+				parseStatus(batchStatus(batch)).measurementTuples,
+				batch,
+			);
+		});
+	}
+	assert.throws(
+		() => parseStatus(batchStatus(measurementBatch(129))),
+		/invalid preflight status/u,
+	);
+});
 
 test("store round-trips release-specific results and retains previous capacities for rollback", (t) => {
 	const root = rootDir(t);

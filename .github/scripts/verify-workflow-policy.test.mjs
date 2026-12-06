@@ -187,6 +187,74 @@ test("keeps PR-Agent Secrets only in the pinned review Action", async () => {
   );
 });
 
+test("requires exactly the two approved PR-Agent model Secret bindings", async () => {
+  const workflows = await actualWorkflows();
+  for (const [name, mutate] of [
+    ["missing list", (env) => { delete env.CONFIG__NO_TEMPERATURE_MODELS; }],
+    ["missing both bindings", (env) => {
+      delete env.CONFIG__MODEL;
+      delete env.CONFIG__NO_TEMPERATURE_MODELS;
+    }],
+    ["different list expression", (env) => {
+      env.CONFIG__NO_TEMPERATURE_MODELS = "${{ secrets.PR_AGENT_MODEL }}";
+    }],
+    ["additional reference", (env) => { env.EXTRA_MODEL = "${{ secrets.PR_AGENT_MODEL }}"; }],
+  ]) {
+    const modified = structuredClone(workflows);
+    mutate(modified["pr-agent-review.yml"].jobs.review.steps[0].env);
+    assert.ok(
+      validateWorkflowDocuments(modified).some((error) =>
+        error.includes("PR_AGENT_MODEL"),
+      ),
+      name,
+    );
+  }
+});
+
+test("rejects extra PR-Agent model Secret references in bracket notation", async () => {
+  const workflows = await actualWorkflows();
+  for (const [workflowName, jobName, reference] of [
+    ["pr-agent-review.yml", "review", "${{ secrets['PR_AGENT_MODEL'] }}"],
+    ["ci.yml", "ci", "${{ secrets\n [ 'pr_agent_model' ] }}"],
+  ]) {
+    const modified = structuredClone(workflows);
+    const step = modified[workflowName].jobs[jobName].steps[0];
+    step.env = { ...step.env, EXTRA_MODEL: reference };
+    const errors = validateWorkflowDocuments(modified);
+    assert.ok(errors.includes("PR_AGENT_MODEL must have exactly two references across workflows"), workflowName);
+  }
+});
+
+test("rejects Secret access that cannot be ruled out of the PR-Agent model bindings", async (t) => {
+  const workflows = await actualWorkflows();
+  for (const [name, reference] of [
+    ["grouped key", "${{ secrets[('FIXTURE_KEY')] }}"],
+    ["computed key", "${{ secrets[inputs.fixture_key] }}"],
+    ["whole context", "${{ secrets }}"],
+  ]) {
+    await t.test(name, () => {
+      const modified = structuredClone(workflows);
+      const step = modified["ci.yml"].jobs.ci.steps[0];
+      step.env = { ...step.env, FIXTURE: reference };
+      assert.ok(validateWorkflowDocuments(modified).includes(
+        "Secret access must use a static key to verify PR_AGENT_MODEL bindings",
+      ));
+    });
+  }
+});
+
+test("rejects a duplicate pinned PR-Agent review Action", async () => {
+  const workflows = await actualWorkflows();
+  const steps = workflows["pr-agent-review.yml"].jobs.review.steps;
+  steps.push(structuredClone(steps[0]));
+
+  assert.ok(
+    validateWorkflowDocuments(workflows).includes(
+      "PR-Agent must use exactly one pinned Action step in the review job",
+    ),
+  );
+});
+
 test("rejects an untrusted PR checkout in PR Gates", async () => {
   const workflows = await actualWorkflows();
   const checkout = workflows["pr-gates.yml"].jobs.issue.steps.find((step) => step.uses);
@@ -733,6 +801,10 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     ["forward publication with raw target input", (w) => { w.on.workflow_dispatch.inputs.publication_forward.type = "string"; }],
     ["forward publication without plan binding", (w) => { delete w.jobs.plan.outputs.publication_forward; }],
     ["forward publication skips approval", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace("&& !inputs.publication_forward && needs.plan.outputs.approval_required", "&& needs.plan.outputs.approval_required"); }],
+    ["retirement apply outside the production queue", (w) => { w.concurrency.group = w.concurrency.group.replace(" || inputs.command == 'retirement-apply'", ""); }],
+    ["retirement plan enters the production write queue", (w) => { w.concurrency.group = w.concurrency.group.replace("inputs.command == 'retirement-apply'", "inputs.command == 'retirement-apply' || inputs.command == 'retirement-plan'"); }],
+    ["retirement apply can skip approval", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace(" && inputs.command != 'retirement-apply'", ""); }],
+    ["retirement apply loses native Plan input", (w) => { delete w.jobs.apply.steps.find(step => step.name === "Apply").env.DEPLOY_RETIREMENT_PLAN; }],
     ["changed production queue", (w) => { w.concurrency.group = "production-other"; }],
     ["cancel an active deployment", (w) => { w.concurrency["cancel-in-progress"] = true; }],
     ["apply waits for its own workflow", (w) => { w.jobs.apply.concurrency = {group: "deploy-production"}; }],
@@ -754,7 +826,7 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
   ]) {
     const workflows = await actualWorkflows();
     mutate(workflows["ci.yml"]);
-    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only the protected production, p1 and isolated 4405 jobs") ||
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only protected production, preview, isolated maintenance and isolated publication assembly jobs") ||
       error.includes("only the deploy-production plan and apply jobs may use the production Environment")), name);
   }
 });
@@ -823,17 +895,18 @@ test("p1 status accepts only trusted protected main and a read-only executor on 
 test("production and preview writes share target queues while reads stay run-scoped", async () => {
   const workflows = await actualWorkflows();
   assert.deepEqual(workflows["deploy-production.yml"].concurrency, {
-    group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
+    group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept' || inputs.command == 'retirement-apply') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
     "cancel-in-progress": false,
   });
   assert.deepEqual(workflows["deploy-preview.yml"].concurrency, {
     group: "${{ github.ref == 'refs/heads/main' && inputs.command != 'status' && format('deploy-preview-{0}', inputs.slot || 'p1') || format('status-preview-{0}', github.run_id) }}",
+    queue: "max",
     "cancel-in-progress": false,
   });
 });
 
 
-test("p1 protects source preparation, input publisher, cluster writes and explicit destroy confirmation", async () => {
+test("preview protects source preparation, input publisher, cluster writes and explicit destroy confirmation", async () => {
   const original = await actualWorkflows();
   for (const [label, change] of [
     ["extra workflow input", w => { w.on.workflow_dispatch.inputs.lane = {type: "string"}; }],
@@ -844,11 +917,20 @@ test("p1 protects source preparation, input publisher, cluster writes and explic
     ["writers wait for verified admission", w => { w.jobs.write.if = "always()"; }],
     ["destructive changes use separate queues", w => { w.concurrency.group = "${{ inputs.command }}"; }],
     ["concurrent writes", w => { w.concurrency.group = "${{ github.run_id }}"; }],
-    ["inactive slot appears successful", w => { delete w.jobs.unavailable; }],
-    ["inactive slot can reach publisher", w => { w.jobs.write.if = w.jobs.write.if.replace("(inputs.slot || 'p1') == 'p1'", "true"); }],
+    ["pending writes displace callers", w => { delete w.concurrency.queue; }],
+    ["invalid slot is silently skipped", w => { delete w.jobs.invalid_slot; }],
+    ["unknown slot can reach publisher", w => { w.jobs.write.if = w.jobs.write.if.replace("contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), inputs.slot || 'p1')", "true"); }],
+    ["unknown slot starts the protected status runner", w => { w.jobs.status.if = w.jobs.status.if.replace(` && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1')`, ""); }],
+    ["namespace preparation bypasses admitted source", w => { w.jobs.write.if = w.jobs.write.if.replace("needs.namespace_source.result == 'success'", "true"); }],
+    ["namespace source obtains a cluster token", w => { w.jobs.namespace_source.permissions["id-token"] = "write"; }],
+    ["namespace source executes candidate checkout", w => { w.jobs.namespace_source.steps[0].with.ref = "${{ inputs.source_sha }}"; }],
     ["status reads another slot", w => { w.jobs.status.steps.at(-1).env.PREVIEW_SLOT = "p1"; }],
     ["status becomes apply", w => { w.jobs.status.steps.at(-1).run = "node deploy/ack/preview-deploy.ts"; }],
     ["candidate controls checkout", w => { w.jobs.prepare.steps[0].with.ref = "${{ inputs.source_sha }}"; }],
+    ["prepare bypasses the browser site precheck", w => { delete w.jobs.prepare.needs; }],
+    ["site precheck obtains the writer identity", w => { w.jobs.precheck_browser_site.environment = "preview"; }],
+    ["image resolution drops the same-attempt browser precheck", w => { delete w.jobs.prepare.steps[4].env.PREVIEW_SITE_PRECHECK; }],
+    ["publisher loses the selected browser configuration binding", (_, w) => { delete w.jobs.publish_inputs.steps.at(-1).env.PREVIEW_SITE_PRECHECK; }],
     ["input from arbitrary branch", w => { w.jobs.prepare.if = "inputs.command == 'deploy'"; }],
     ["image job cluster token", w => { w.jobs.prepare.permissions["id-token"] = "write"; }],
     ["fabricated release output", w => { w.jobs.prepare.outputs.release = "${{ inputs.source_sha }}"; }],
@@ -871,9 +953,9 @@ test("p1 protects source preparation, input publisher, cluster writes and explic
     ["preview writer drops inherited registry secrets", (w) => { delete w.jobs.write.secrets; }],
     ["apply skips publisher", (_, writer) => { writer.jobs.apply.needs = ["prepare"]; }],
     ["apply accepts failed publisher", (_, writer) => { writer.jobs.apply.if = writer.jobs.apply.if.replace("needs.publish_inputs.result == 'success'", "true"); }],
-    ["apply skips confirmation", (_, writer) => { writer.jobs.apply.if = writer.jobs.apply.if.replace("github.event.inputs.confirm_slot == 'p1'", "true"); }],
-    ["standalone cleanup lacks slot confirmation", (_, w) => { w.jobs.cleanup_images.if = w.jobs.cleanup_images.if.replace("github.event.inputs.confirm_slot == 'p1'", "true"); }],
-    ["replace deletes p1 images", (_, w) => { w.jobs.cleanup_images.if = w.jobs.cleanup_images.if.replace("github.event.inputs.command == 'destroy'", "true"); }],
+    ["apply skips confirmation", (_, writer) => { writer.jobs.apply.if = writer.jobs.apply.if.replace("github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1')", "true"); }],
+    ["standalone cleanup lacks slot confirmation", (_, w) => { w.jobs.cleanup_images.if = w.jobs.cleanup_images.if.replace("github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1')", "true"); }],
+    ["replace deletes preview images", (_, w) => { w.jobs.cleanup_images.if = w.jobs.cleanup_images.if.replace("github.event.inputs.command == 'destroy'", "true"); }],
     ["cleanup skips successful Apply", (_, w) => { delete w.jobs.cleanup_images.needs; }],
     ["cleanup trusts a previous attempt", (_, w) => { w.jobs.cleanup_images.steps.at(-1).env.DESTROY_ATTEMPT = "${{ github.run_attempt }}"; }],
     ["cleanup runs outside the registry queue", (_, w) => { delete w.jobs.cleanup_images.concurrency; }],
@@ -882,7 +964,7 @@ test("p1 protects source preparation, input publisher, cluster writes and explic
     ["ensure uses an unadmitted source", (_, w) => { w.jobs.ensure_images.steps.at(-1).env.PREVIEW_RELEASE = "${{ github.event.inputs.branch }}"; }],
     ["ensure uses the cluster identity", (_, w) => { w.jobs.ensure_images.permissions = {"id-token": "write"}; }],
     ["cleanup candidates from unbound inputs", (_, w) => { w.jobs.cleanup_images.steps.at(-1).env.PREVIEW_CLEANUP_IMAGES = "${{ inputs.release }}"; }],
-    ["destroy target can be replaced on rerun", (_, w) => { delete w.jobs.apply.steps.find(step => step.name === "Upload p1 destroy target").if; }],
+    ["destroy target can be replaced on rerun", (_, w) => { delete w.jobs.apply.steps.find(step => step.name === "Upload preview destroy target").if; }],
     ["wrong private commit", (_, writer) => { writer.jobs.apply.steps.at(-1).env.PREVIEW_PRIVATE_SHA = "${{ github.sha }}"; }],
     ["unverified release", (_, writer) => { writer.jobs.apply.steps.at(-1).env.PREVIEW_RELEASE = "${{ inputs.branch }}"; }],
     ["apply can edit actions", (_, writer) => { writer.jobs.apply.permissions.actions = "write"; }],

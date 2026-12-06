@@ -4,10 +4,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import type { BrowserSiteEvidence } from "./preview-browser-acceptance-evidence.ts";
+import { matchesInstalledPreviewSlot, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { previewRun, previewSource } from "./preview-status.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
+export const previewDeploymentPrincipal = "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview";
 type Execute = (tool: string, args: string[]) => string;
 
 function execute(tool: string, args: string[]): string {
@@ -24,12 +28,15 @@ export function hostedWriter(env: NodeJS.ProcessEnv) {
 	return previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
 }
 
-export function completedAttempt(runId: string, attempt: string, run: Execute = execute): boolean {
+export function completedAttempt(runId: string, attempt: string, run: Execute = execute, selected?: PreviewSlot, successfulDeploy = false, includePreparation = false): boolean {
 	const current = JSON.parse(run("gh", ["api", "--hostname", "github.com", "repos/" + repository + "/actions/runs/" + runId + "/attempts/" + attempt]));
 	return current.status === "completed" && String(current.id) === runId && String(current.run_attempt) === attempt &&
 		current.repository?.full_name === repository && current.head_repository?.full_name === repository &&
 		[workflow, workflow + "@main", workflow + "@refs/heads/main"].includes(current.path) &&
-		current.event === "workflow_dispatch" && current.head_branch === "main";
+		current.event === "workflow_dispatch" && current.head_branch === "main" &&
+		(successfulDeploy
+			? current.conclusion === "success" && current.display_title === `deploy-preview | ${selected} | deploy`
+			: !selected || ["deploy", "destroy", ...(includePreparation ? ["prepare-namespace"] : [])].some(command => current.display_title === `deploy-preview | ${selected} | ${command}`));
 }
 
 function withPrivateJson<T>(value: unknown, use: (path: string) => T): T {
@@ -43,18 +50,20 @@ function withPrivateJson<T>(value: unknown, use: (path: string) => T): T {
 	}
 }
 
-// Called only by the private p1 deploy entry with the guarded namespace and trusted main checkout.
-export function updateSlot(phase: string, namespace: string, release: string, env: NodeJS.ProcessEnv, run: Execute = execute, expectedVersion?: string) {
-	if (namespace !== "agent-infra-preview-p1" || !/^[a-z0-9][a-z0-9-]*$/u.test(release) || !env.AGENT_INFRA_KUBECONFIG)
-		throw new Error("PREVIEW_TARGET_INVALID");
+export function updateSlot(phase: string, namespace: string, release: string, env: NodeJS.ProcessEnv, run: Execute = execute, expectedVersion?: string, verifiedRevision?: number, browserSite?: BrowserSiteEvidence) {
 	const writer = hostedWriter(env);
+	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
+	const selected = previewSlot(inputs?.slot);
+	if (namespace !== previewNamespace(selected) || release !== "agent-infra" || !env.AGENT_INFRA_KUBECONFIG)
+		throw new Error("PREVIEW_TARGET_INVALID");
 	if (phase === "bootstrap-owner") return writer.runId + "/" + writer.attempt;
 	if (phase === "values") {
 		const { source } = JSON.parse(readFileSync(env.AGENT_INFRA_RELEASE_FILE ?? "", "utf8"));
-		const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
-		if (source?.repository !== repository || source.branch !== inputs?.branch || source.sha !== inputs?.source_sha)
+		if (source?.repository !== repository || source.branch !== inputs?.branch || source.sha !== inputs?.source_sha ||
+			!matchesInstalledPreviewSlot(source.previewSlot, selected))
 			throw new Error("PREVIEW_SOURCE_INVALID");
-		return { previewSlot: { ...previewSource(source.branch, source.sha), ...writer } };
+		return { previewSlot: { ...previewSource(source.branch, source.sha), ...writer,
+			...(selected === "p1" ? {} : { slot: selected }) } };
 	}
 	if (!["changing", "destroying", "helm-start", "reconcile", "destroy-receipt", "record-destroy"].includes(phase)) throw new Error("PREVIEW_PHASE_INVALID");
 	const client = (tool: string, args: string[]) => run(tool, ["--kubeconfig", env.AGENT_INFRA_KUBECONFIG!, ...args]);
@@ -62,18 +71,18 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 	const expectedUid = env.AGENT_INFRA_PREVIEW_NAMESPACE_UID;
 	function destroyReceipt(record: boolean, fresh = false): string {
 		const control = "agent-infra-preview-control";
-		const name = "p1-certificate-backup";
-		const annotation = "agent-infra.agora.io/p1-destroy-uid";
+		const name = selected + "-certificate-backup";
+		const annotation = `agent-infra.agora.io/${selected}-destroy-uid`;
 		const read = () => {
 			const object = JSON.parse(client("kubectl", ["get", "secret", name, "-n", control, "-o", "json"]));
 			const meta = object.metadata;
 			if (!expectedUid || object.kind !== "Secret" || object.type !== "Opaque" || meta?.name !== name || meta.namespace !== control ||
-				!meta.uid || !meta.resourceVersion || meta.deletionTimestamp || meta.annotations?.["agent-infra.agora.io/certificate-backup"] !== "p1") throw new Error();
+				!meta.uid || !meta.resourceVersion || meta.deletionTimestamp || meta.annotations?.["agent-infra.agora.io/certificate-backup"] !== selected) throw new Error();
 			return object;
 		};
 		const backup = read();
-		const stateAnnotation = "agent-infra.agora.io/p1-destroy-certificate";
-		const digestAnnotation = "agent-infra.agora.io/p1-destroy-certificate-sha256";
+		const stateAnnotation = `agent-infra.agora.io/${selected}-destroy-certificate`;
+		const digestAnnotation = `agent-infra.agora.io/${selected}-destroy-certificate-sha256`;
 		const encoded = backup.data?.["certificate.json"] ?? "";
 		const digest = createHash("sha256").update(encoded).digest("hex");
 		if (!record) return backup.metadata.annotations[annotation] === expectedUid &&
@@ -104,10 +113,12 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		// Read the namespace after the marker. A later recreation cannot match this marker's UID and resourceVersion.
 		const slot = JSON.parse(client("kubectl", ["get", "namespace", namespace, "-o", "json"])).metadata;
 		if (!slot?.uid || slot.name !== namespace || slot.deletionTimestamp ||
-			slot.uid !== expectedUid || slot.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
+			slot.uid !== expectedUid || slot.labels?.["agent-infra.agora.io/environment"] !== selected) throw new Error();
 		if (slot.labels["agent-infra.agora.io/preview-status"] !== "ready" &&
 			!(["destroying", "record-destroy"].includes(phase) && slot.labels["agent-infra.agora.io/preview-status"] === "initializing")) throw new Error();
 		const field = (key: string) => Buffer.from(marker.data?.[key] ?? "", "base64").toString("utf8");
+		if (!matchesInstalledPreviewSlot(field("slot") || undefined, selected) ||
+			((selected !== "p1" || field("namespaceUid")) && field("namespaceUid") !== expectedUid)) throw new Error();
 		const state = field("state");
 		if (expectedVersion !== undefined) {
 			if (!["helm-start", "reconcile", "record-destroy"].includes(phase) || state !== "changing" || version !== expectedVersion ||
@@ -117,13 +128,22 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 			// A crash can leave the marker changing while Helm still reports the previous successful revision.
 			// Only a terminal GitHub attempt establishes that its writer has stopped.
 			const previous = previewRun(field("runId"), field("attempt"));
-			if (!completedAttempt(previous.runId, previous.attempt, run)) throw new Error();
+			if (!completedAttempt(previous.runId, previous.attempt, run, selected)) throw new Error();
 		} else if (state !== "initializing" && state !== "deployed") {
 			throw new Error();
 		}
+		const previousDeployment = state === "deployed" ? JSON.stringify({
+			...previewSource(field("branch"), field("sourceSha")), ...previewRun(field("runId"), field("attempt")),
+			revision: Number(field("revision")),
+		}) : field("previousDeployment");
+		const siteExpected = Boolean(marker.data?.browserSite) || field("browserSiteExpected") === "true" ||
+			env.AGENT_INFRA_PREVIEW_BROWSER_SITE_EXPECTED === "true";
 		const inventory = Object.fromEntries(["plannedObjects", "inventoryComplete"].filter(key => marker.data?.[key]).map(key => [key, field(key)]));
 		function patch(stringData: Record<string, string>) {
-			return withPrivateJson({ metadata: { uid, resourceVersion: version }, data: null, stringData: { ...inventory, ...stringData } },
+			return withPrivateJson({ metadata: { uid, resourceVersion: version }, data: null, stringData: { ...inventory, ...stringData,
+				...(stringData.state === "changing" && previousDeployment ? { previousDeployment } : {}),
+				...(stringData.state === "changing" && siteExpected ? { browserSiteExpected: "true" } : {}),
+				...((selected !== "p1" || field("namespaceUid")) ? { slot: selected, namespaceUid: expectedUid! } : {}) } },
 				path => client("kubectl", ["patch", ...target, "--type=merge", "--patch-file", path, "-o", "jsonpath={.metadata.resourceVersion}"]).trim());
 		}
 		if (phase === "record-destroy") {
@@ -161,11 +181,40 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		// A timed-out Helm rollback can leave newer workloads behind even when an older revision still says deployed.
 		if (!Number.isSafeInteger(revision) || revision < 1 ||
 			history.some(row => !Number.isSafeInteger(row.revision) || row.revision > revision)) throw new Error();
-		const values = JSON.parse(client("helm", ["get", "values", release, "-n", namespace, "--revision", String(revision), "-o", "json"]));
+		const valuesAt = (rev: number) => JSON.parse(client("helm", ["get", "values", release, "-n", namespace, "--revision", String(rev), "-o", "json"]));
+		const values = valuesAt(revision);
 		if (values?.bootstrap?.databaseOnly === true) throw new Error();
 		const origin = values.previewSlot;
+		if (!matchesInstalledPreviewSlot(origin?.slot, selected)) throw new Error();
 		const source = previewSource(origin?.branch, origin?.sourceSha);
-		patch({ state: "deployed", ...source, ...previewRun(origin.runId, origin.attempt), revision: String(revision) });
+		const installedWriter = previewRun(origin.runId, origin.attempt);
+		if (verifiedRevision !== undefined) {
+			if (!expectedVersion || revision !== verifiedRevision || !isDeepStrictEqual(installedWriter, writer) ||
+				source.branch !== inputs?.branch || source.sourceSha !== inputs?.source_sha) throw new Error();
+		} else {
+			// Helm can leave a newly installed but unverified revision as deployed. Only an exact prior release can recover.
+			const before = previousDeployment ? JSON.parse(previousDeployment) : undefined;
+			const manifestAt = (rev: number) => client("helm", ["get", "manifest", release, "-n", namespace, "--revision", String(rev)]);
+			if (!before || !Number.isSafeInteger(before.revision) || before.revision < 1 ||
+				!isDeepStrictEqual({ ...source, ...installedWriter, revision: before.revision }, before) ||
+				!history.some(row => row.revision === before.revision && ["deployed", "superseded"].includes(row.status)) ||
+				(revision !== before.revision && (!isDeepStrictEqual(valuesAt(before.revision), values) ||
+					manifestAt(before.revision) !== manifestAt(revision))) ||
+				!completedAttempt(installedWriter.runId, installedWriter.attempt, run, selected, true)) {
+				if (expectedVersion && field("freshDestroy") === "true") patch({ state: "changing", ...writer, freshDestroy: "false" });
+				return;
+			}
+			if (siteExpected) {
+				if (expectedVersion) patch({ state: "changing", ...writer, recoveredPlatformRevision: String(revision), freshDestroy: "false" });
+				return;
+			}
+		}
+		if (browserSite && (verifiedRevision !== revision || browserSite.binding.slot !== selected ||
+			browserSite.binding.namespace !== namespace || browserSite.binding.namespaceUid !== expectedUid ||
+			browserSite.binding.revision !== revision || browserSite.binding.sourceSha !== source.sourceSha ||
+			browserSite.binding.executorSha !== env.GITHUB_SHA)) throw new Error();
+		patch({ state: "deployed", ...source, ...installedWriter, revision: String(revision),
+			...(browserSite ? { browserSite: JSON.stringify(browserSite) } : {}) });
 	} catch {
 		throw new Error("PREVIEW_STATE_UNAVAILABLE");
 	}

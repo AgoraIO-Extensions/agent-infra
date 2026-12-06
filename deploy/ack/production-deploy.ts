@@ -8,10 +8,17 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
+import { createPreflightAttemptStore, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple, type PreflightAttempt } from "./preflight-attempts.ts";
+import { observeOriginalCleanup, observeOriginalMeasurement, reconcileProductionPreflightBatch } from "./production-template-readback.ts";
+import { recordProtectedLegacyCutover } from "./production-preflight-cutover.ts";
+import { applyLegacyRetirement, readLegacyRetirementPlan, type LegacyRetirementPlan } from "./production-preflight-retirement.ts";
+import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
 import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
+import { legacyProductionEvaluationMaterial, productionEvaluationReference, readProductionEvaluationInput, requireProductionEvaluationEnvironmentValues, requireProductionEvaluationRender,
+	requireStagedProductionEvaluation, type ProductionEvaluationReceipt, type ProductionEvaluationReference } from "./production-evaluation-input.ts";
 import type { ForwardReceipt } from "./production-publication-forward.ts";
 import type { AdministratorPublicationState } from "./production-publication-admin-prepare.ts";
 
@@ -27,10 +34,11 @@ import type { AdministratorPublicationState } from "./production-publication-adm
 //
 //   node deploy/ack/production-deploy.ts <plan|apply>
 
-export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback"] as const;
+export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply"] as const;
 export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
-export type Inputs = { command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number }; publicationPrepare?: true; publicationForward?: true };
+type RetirementReference = { run: number; attempt: number; artifact: number; digest: string };
+export type Inputs = { retirementPlan?: RetirementReference; retirementTarget?: "opencode" | "pi"; command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number }; publicationPrepare?: true; publicationForward?: true };
 export type Step = { name: string; exitCode: number; seconds: number };
 export type MigrationState = { pending: number; databaseAhead: boolean } | { unreadable: true };
 export type ImageCheck = {
@@ -66,10 +74,31 @@ export type Receipt = {
 	history?: Array<{ revision: number; status: string; updated: string }>;
 	changes?: string[];
 	secretBaseline?: BaselineReceipt;
+	evaluationStorageInput?: ProductionEvaluationReceipt;
+	sessionRecovery?: {
+		revision: number;
+		manifestSha256: string;
+		archiveSha256: string;
+		writes: Array<{ kind: string; name: string; sha256: string }>;
+		binding: string;
+		restored?: boolean;
+	};
 	approval?: { required: boolean; reasons: string[]; approved?: boolean };
 	gate?: { rolls: string[]; activeExecutions: number | null; migrations: Record<string, MigrationState> };
 	accept?: AcceptanceResult;
 	preflight?: "reuse" | "import" | "required" | "measured";
+	preflightMeasurementKeys?: string[];
+	preflightReconcileOnly?: true;
+	preflightRecheckOriginal?: true;
+	preflightTool?: PreflightToolSource;
+	preflightCutoverSha256?: string;
+	retirement?: {
+		executorSha: string;
+		plan: LegacyRetirementPlan;
+		target?: Inputs["retirementTarget"];
+		originalPlan?: RetirementReference;
+		outcomes?: Array<{ uid: string; outcome: "accepted" | "original-absent" | "replacement" | "unknown" }>;
+	};
 	recovery?: {
 		original: { run: number; attempt: number; executor: string; helmCommit: string; artifacts: Array<{ id: number; digest: string }> };
 		helm: ReturnType<typeof restorePublicationPlan>["helm"];
@@ -139,6 +168,12 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	if (!(commands as readonly string[]).includes(command)) throw new DeployError("DEPLOY_INPUT_INVALID", "unknown command");
 	const helmCommit = env.DEPLOY_HELM_COMMIT ?? "";
 	if (helmCommit !== "" && !sha40.test(helmCommit)) throw new DeployError("DEPLOY_INPUT_INVALID", "helm_commit must be a full lowercase 40-hex commit");
+	const retirementPlan = env.DEPLOY_RETIREMENT_PLAN ?? "";
+	const retirementTarget = env.DEPLOY_RETIREMENT_TARGET ?? "";
+	const reference = /^([1-9]\d{0,14})\/([1-9]\d{0,5})\/([1-9]\d{0,14})\/([a-f0-9]{64})$/u.exec(retirementPlan);
+	if ((command === "retirement-apply" ? !reference : retirementPlan !== "") ||
+		(retirementTarget && (command !== "retirement-plan" || !["opencode", "pi"].includes(retirementTarget))))
+		throw new DeployError("DEPLOY_INPUT_INVALID", "retirement Apply needs a Plan run/attempt/artifact/digest and Plan accepts only opencode or pi as an optional target");
 	const revision = env.DEPLOY_REVISION ?? "";
 	const version = env.DEPLOY_VERSION ?? "";
 	const recovery = env.DEPLOY_RESUME ?? "";
@@ -160,6 +195,8 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	if (command !== "rollback" && revision !== "") throw new DeployError("DEPLOY_INPUT_INVALID", "revision is only for rollback");
 	return {
 		command: command as Command,
+		...(reference ? { retirementPlan: { run: Number(reference[1]), attempt: Number(reference[2]), artifact: Number(reference[3]), digest: `sha256:${reference[4]}` } } : {}),
+		...(retirementTarget === "opencode" || retirementTarget === "pi" ? { retirementTarget } : {}),
 		...(helmCommit ? { helmCommit } : {}),
 		...(version ? { version } : {}),
 		...(resume ? { resume: { run: Number(resume[1]), attempt: Number(resume[2]) } } : {}),
@@ -170,7 +207,7 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 }
 
 /** Commands that write the cluster run again in the apply job, after the approval decision. */
-export const writes = (command: Command) => command === "deploy" || command === "rollback";
+export const writes = (command: Command) => command === "deploy" || command === "rollback" || command === "retirement-apply";
 
 /** Selected App source supplies migration journals and release verification packages. */
 export function sourceNeeds(command: Command): { checkout: boolean; build: boolean } {
@@ -427,6 +464,12 @@ export function summaryMarkdown(receipt: Receipt): string {
 		lines.push(`| Administrator revocation | ${stage.revocation} |`);
 		lines.push(`| Forward verify | ${stage.verify} |`);
 	}
+	if (receipt.sessionRecovery) {
+		const { revision, writes, restored } = receipt.sessionRecovery;
+		lines.push(`| Session recovery target | revision ${revision}, ${writes.length} bound objects |`);
+		if (receipt.phase === "apply" && (receipt.command === "rollback" || !receipt.passed))
+			lines.push(`| Session recovery readback | ${restored === undefined ? "unconfirmed" : restored ? "restored" : "different revision"} |`);
+	}
 	for (const entry of receipt.history ?? []) lines.push(`| Revision ${entry.revision} | ${entry.status} ${entry.updated} |`);
 	for (const step of receipt.steps) lines.push(`| Step ${step.name} | exit ${step.exitCode}, ${step.seconds}s |`);
 	if (receipt.command === "rollback" && receipt.phase === "apply" && receipt.passed)
@@ -475,10 +518,13 @@ type Context = {
 	liveEnvironmentCommit?: string;
 	tagPublication?: { proof: string; release: DeploymentRelease };
 	livePreflight?: Record<string, string>;
+	liveValues?: any;
+	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
 	lane?: ProductionLane;
 	helmRepository?: string;
+	evaluationInput?: ReturnType<typeof readProductionEvaluationInput>;
 };
 
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
@@ -499,9 +545,9 @@ function openStep(context: Context, name: string, args: string[]) {
 	const file = join(context.work, `step-${context.receipt.steps.length}.out`);
 	const fd = openSync(file, "w", 0o600);
 	console.log(`Running ${name}`);
-	const finish = (exitCode: number) => {
+	const finish = (exitCode: number, captured?: string) => {
 		closeSync(fd);
-		const output = readFileSync(file, "utf8");
+		const output = captured ?? readFileSync(file, "utf8");
 		appendFileSync(context.log, `\n$ deploy.sh prod ${args.join(" ")}\n${output}`);
 		const imageCheck = context.env.AGENT_INFRA_IMAGE_CHECK_OUTPUT;
 		let images: ImageCheck | undefined;
@@ -515,12 +561,20 @@ function openStep(context: Context, name: string, args: string[]) {
 		console.log(`${name}: exit ${exitCode} after ${seconds}s`);
 		return { exitCode, output, images };
 	};
+	const input = ["gate", "diff", "deploy", "preflight", "preflight-retained"].includes(args[0]!) ?
+		context.evaluationInput?.runtime : undefined;
 	return {command: join(context.helm, "agent-infra", "deploy.sh"), args: ["prod", ...args],
-		options: {env: context.env, cwd: context.helm, stdio: ["ignore", fd, fd] as ["ignore", number, number]}, finish};
+		options: {env: context.env, cwd: context.helm, input, stdio: [input ? "pipe" : "ignore", fd, fd] as ["pipe" | "ignore", number, number]}, finish};
 }
 
 function step(context: Context, name: string, args: string[]) {
 	const job = openStep(context, name, args);
+	if (job.options.input) {
+		const result = spawnSync(job.command, job.args, { ...job.options, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+			stdio: ["pipe", "pipe", "pipe"] });
+		const output = redactEvaluationOutput(context, (result.stdout ?? "") + (result.stderr ?? ""));
+		return job.finish(result.error ? 1 : result.status ?? 1, output);
+	}
 	const result = spawnSync(job.command, job.args, job.options);
 	return job.finish(result.status ?? 1);
 }
@@ -663,6 +717,254 @@ function bindReleasePlan(context: Context, revision: number, release: Deployment
 	context.selectedRevision = revision;
 }
 
+function releaseManifest(context: Context, revision: number): string {
+	const lane = context.lane!;
+	return capture(context, "helm", ["get", "manifest", lane.release, "-n", lane.helmHistoryNamespace ?? lane.namespace,
+		"--revision", String(revision)], { secret: true });
+}
+
+async function prepareRollback(context: Context): Promise<void> {
+	const { current, target, failedHistory } = context.rollbackValues!;
+	const needsSdkRecovery = (values: any) => selectsAcsSessions(values) || carriesAcsSessions(values);
+	if (!failedHistory && !usesAcsAgentWithSessionScheduling(current) && !needsSdkRecovery(current) && !selectsAcsSessions(target)) {
+		recordSessionRecovery(context);
+		return;
+	}
+	const namespace = context.lane!.namespace;
+	const recovery = await import("./session-compute-recovery.ts");
+	const restored = releaseManifest(context, context.inputs.revision!);
+	const restoredDeployment = recovery.sessionRecoveryDeployment(restored, namespace);
+	const acceptsAcs = restoredDeployment?.admission?.includes("acs");
+	const latest = { revision: context.selectedRevision!, values: current };
+	const sources: (typeof latest & { manifest?: string; sdkRecovery: boolean })[] = [];
+	if (failedHistory) {
+		// Helm still reports the failed attempt as latest. The deployed revision
+		// and any intervening attempts can also have left recoverable allocations.
+		const lastSuccess = failedHistory.findLast(entry => entry.status === "deployed" || entry.status === "superseded");
+		const deployed = failedHistory.find(entry => entry.status === "deployed");
+		const first = deployed?.revision ?? lastSuccess?.revision;
+		if (first === undefined)
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot identify a successful Helm rollback source");
+		const implicated = failedHistory.filter(entry => entry.revision >= first);
+		if (implicated.at(-1)?.revision !== latest.revision ||
+			implicated.some((entry, index) => entry.revision !== first + index || entry.status === "unknown"))
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot verify the successful and failed Helm rollback sources");
+		const lane = context.lane!;
+		for (const { revision } of implicated) {
+			const values = revision === latest.revision ? current : JSON.parse(capture(context, "helm",
+				["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(revision), "-o", "json"], { secret: true }));
+			const manifest = releaseManifest(context, revision);
+			const source = recovery.sessionRecoveryDeployment(manifest, namespace);
+			if (!source)
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot verify the Session admission of a Helm rollback source");
+			const carriesAcs = source.session === "acs" || source.admission?.includes("acs") ||
+				needsSdkRecovery(values) || (usesAcsAgentWithSessionScheduling(values) && values.sessionRuntimeScheduling.compute === "acs");
+			if (!source.admission && (carriesAcs || !recovery.hasVerifiedPlatformEciAdmission(manifest, namespace, args =>
+				capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true }))))
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot verify the Session admission of a Helm rollback source");
+			if (carriesAcs && (!acceptsAcs || (source.agent === "acs" && restoredDeployment?.agent !== "acs")))
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
+			sources.push({ revision, values, manifest, sdkRecovery: carriesAcs && source.agent === "eci" });
+		}
+	} else {
+		protectAcsAgentSessionAdmission(context, recovery, current, restoredDeployment?.admission);
+		sources.push({ ...latest, sdkRecovery: needsSdkRecovery(current) });
+	}
+	const approvals = sources.filter(source => source.sdkRecovery);
+	if (!approvals.length && selectsAcsSessions(target)) approvals.push(sources.at(-1)!);
+	if (approvals.length) {
+		if (!acceptsAcs && !selectsAcsSessions(current) && carriesAcsSessions(current))
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
+		if (!acceptsAcs)
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_ADMISSION_MISSING", "the stored Helm target denies creation of retained ACS Sessions");
+		try {
+			const verify = await sdkSessionRecoveryAdoptionVerifier(context);
+			const planned = recovery.storedSdkSessionRecovery(restored, target, namespace, validateDeploymentRelease(target.deploymentRelease), verify);
+			const previous = approvals.map(({ revision, values, manifest }) => {
+				const source = recovery.storedSdkSessionRecovery(manifest ?? releaseManifest(context, revision), values, namespace,
+					validateDeploymentRelease(values.deploymentRelease), verify);
+				recovery.assertSameSdkSessionRecovery(source.configuration, planned.configuration);
+				recovery.assertSameSdkSessionRecoveryBudget(source.capacity, planned.capacity);
+				return { revision, manifestSha256: source.manifestSha256, archiveSha256: source.archiveSha256 };
+			});
+			const sourceBinding = failedHistory
+				? createHash("sha256").update(JSON.stringify([sources.map(({ revision, manifest }) =>
+					[revision, createHash("sha256").update(manifest!).digest("hex")]), previous])).digest("hex")
+				: previous[0]!.manifestSha256;
+			recordSessionRecovery(context, context.inputs.revision!, planned, sourceBinding);
+		} catch (error) {
+			if (error instanceof DeployError && error.code === "DEPLOY_SESSION_RECOVERY_MOVED") throw error;
+			appendFileSync(context.log, `\nSession recovery verification: ${error instanceof Error ? error.stack : "unknown" }\n`);
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN", "the stored Helm target must contain both original SDK capacity approvals");
+		}
+	} else {
+		recordSessionRecovery(context);
+	}
+}
+
+async function sdkSessionRecoveryAdoptionVerifier(context: Context): Promise<import("./session-compute-recovery.ts").VerifySdkSessionRecoveryAdoption> {
+	// The selected protected source already builds the model catalog for preflight.
+	const { parseAdoptedTemplateValidationV2 } = await import(pathToFileURL(join(context.source, "packages/model-catalog/dist/index.mjs")).href);
+	const namespace = context.lane!.namespace;
+	const get = (name: string, format: string) => capture(context, "kubectl", [
+		"--request-timeout=30s", "get", "namespace", name, "-o", format,
+	], { secret: true });
+	const clusterUid = get("kube-system", "jsonpath={.metadata.uid}").trim();
+	const live = JSON.parse(get(namespace, "json"));
+	return (sourceCommit, files, sdkDigest) => {
+		const decode = (key: string) => Buffer.from(files[key]!, "base64");
+		const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+		const adopted = parseAdoptedTemplateValidationV2(JSON.parse(decode("api/template-validation-codex.json").toString("utf8")), {
+			sourceCommit, clusterUid, namespace, namespaceUid: live.metadata.uid,
+			installationId: live.metadata.labels?.["agent-infra.agora.io/bootstrap-id"],
+		}, Date.now());
+		const candidate = decode("evidence/template-validation/codex/candidate.json");
+		const preflight = decode("evidence/template-validation/codex/preflight.json");
+		const receipt = JSON.parse(preflight.toString("utf8"));
+		if (adopted.candidate.templateId !== "codex" || adopted.candidate.imageDigest !== sdkDigest ||
+			adopted.candidate.status !== "passed" || adopted.candidate.evidenceKind !== "real-runtime-model" ||
+			!isDeepStrictEqual(JSON.parse(candidate.toString("utf8")), adopted.candidate) ||
+			adopted.adoption.provenance.candidateFileSha256 !== sha256(candidate) ||
+			adopted.adoption.provenance.preflightFileSha256 !== sha256(preflight) ||
+			receipt.executionId !== adopted.candidate.executionId || receipt.terminalStatus !== "completed" ||
+			receipt.validatedAt !== adopted.candidate.validatedAt || receipt.transport !== "paseo-sdk-pod" ||
+			!isDeepStrictEqual(receipt.validationTarget, adopted.adoption.target))
+			throw new Error("SESSION_RECOVERY_MODEL_EVIDENCE_DRIFT");
+	};
+}
+
+function eciAgentSessionScheduling(values: any) {
+	const agent = values?.agentWorkloadScheduling;
+	const sessions = values?.sessionRuntimeScheduling;
+	if (agent?.enabled === true && agent.compute === "acs") return;
+	if (sessions?.enabled === true) return sessions;
+}
+
+function selectsAcsSessions(values: any) {
+	return eciAgentSessionScheduling(values)?.compute === "acs";
+}
+
+function carriesAcsSessions(values: any) {
+	return eciAgentSessionScheduling(values)?.retainBothComputes === true;
+}
+
+function usesAcsAgentWithSessionScheduling(values: any) {
+	return values?.agentWorkloadScheduling?.enabled === true && values.agentWorkloadScheduling.compute === "acs" &&
+		values.sessionRuntimeScheduling?.enabled === true;
+}
+
+function protectAcsAgentSessionAdmission(
+	context: Context,
+	recovery: typeof import("./session-compute-recovery.ts"),
+	current: any,
+	admission: readonly string[] | undefined,
+) {
+	if (admission?.includes("acs") || !usesAcsAgentWithSessionScheduling(current)) return;
+	if (current.sessionRuntimeScheduling.compute !== "acs") {
+		const previous = releaseManifest(context, context.selectedRevision!);
+		const previousAdmission = recovery.sessionRecoveryDeployment(previous, context.lane!.namespace)?.admission;
+		if (previousAdmission?.includes("eci") && !previousAdmission.includes("acs")) return;
+	}
+	throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
+}
+
+function recordSessionRecovery(
+	context: Context,
+	revision?: number,
+	target?: Pick<NonNullable<Receipt["sessionRecovery"]>, "archiveSha256" | "manifestSha256" | "writes">,
+	candidate?: string,
+) {
+	const binding = target ? createHash("sha256").update(JSON.stringify([revision, target.manifestSha256,
+		target.archiveSha256, target.writes, candidate])).digest("hex") : "";
+	if (context.phase === "apply" && (context.env.PLANNED_SESSION_RECOVERY ?? "") !== binding)
+		throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "Session recovery requirements changed after Plan");
+	if (target && revision !== undefined) {
+		const { manifestSha256, archiveSha256, writes } = target;
+		context.receipt.sessionRecovery = { revision, manifestSha256, archiveSha256, writes, binding };
+		output(context, "session_recovery", binding);
+	}
+}
+
+async function prepareDeploySessionRecovery(context: Context, manifest: string) {
+	const recovery = await import("./session-compute-recovery.ts");
+	const namespace = context.lane!.namespace;
+	const candidateManifest = readFileSync(manifest, "utf8");
+	const candidate = recovery.sessionRecoveryDeployment(candidateManifest, namespace);
+	const current = context.liveValues;
+	protectAcsAgentSessionAdmission(context, recovery, current, candidate?.admission);
+	const fromAcs = selectsAcsSessions(current) || carriesAcsSessions(current);
+	const scopedCandidate = candidate?.agent === "eci" &&
+		(candidate.session === "acs" || candidate.admission?.includes("acs"));
+	if (!fromAcs && !scopedCandidate) {
+		recordSessionRecovery(context);
+		return;
+	}
+	if (!scopedCandidate && !selectsAcsSessions(current) && carriesAcsSessions(current))
+		throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
+	if (!candidate?.admission?.includes("acs") || !candidate.admission.includes("eci") || candidate.agent !== "eci")
+		throw new DeployError("DEPLOY_SESSION_RECOVERY_ADMISSION_MISSING", "the candidate must retain both Session compute admissions");
+	const release = validateDeploymentRelease(JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8")));
+	const revision = context.selectedRevision!;
+	const prove = <T>(operation: () => T): T => {
+		try {
+			return operation();
+		} catch (error) {
+			if (error instanceof DeployError) throw error;
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN", "the selected release needs matching measured SDK capacity on ECI and ACS");
+		}
+	};
+	const configuration = prove(() => recovery.readSdkSessionRecoveryConfiguration(candidate, namespace, release));
+	const verifyAdoption = await sdkSessionRecoveryAdoptionVerifier(context);
+	const baseline = () => {
+		if (candidate.session === "eci" && !fromAcs) return;
+		if (!revision)
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_BASELINE_MISSING", "deploy the measured ECI recovery revision before enabling ACS Sessions");
+		const manifest = releaseManifest(context, revision);
+		const deployment = recovery.sessionRecoveryDeployment(manifest, namespace);
+		if (!deployment?.admission?.includes("acs") || !deployment.admission.includes("eci"))
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_BASELINE_MISSING", "the atomic Helm target must admit recovery on ECI and ACS");
+		return prove(() => {
+			const lane = context.lane!;
+			const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace ?? lane.namespace,
+				"--revision", String(revision), "-o", "json"], { secret: true }));
+			const measured = recovery.storedSdkSessionRecovery(manifest, values, namespace, validateDeploymentRelease(values.deploymentRelease), verifyAdoption);
+			recovery.assertSameSdkSessionRecovery(configuration, measured.configuration);
+			return measured;
+		});
+	};
+	const initial = baseline();
+	const candidateIdentity = createHash("sha256").update(JSON.stringify([candidate.session, configuration.source,
+		configuration.sdkDigest, configuration.workerDigest, configuration.declaration.toString("base64"), candidate.writes])).digest("hex");
+	if (initial) recordSessionRecovery(context, revision, initial, candidateIdentity);
+	else {
+		// This establishes the ECI recovery revision. Its atomic target can only
+		// have admitted ECI allocations, and remains the ordinary Helm baseline.
+		const plan = context.env.PLANNED_SESSION_RECOVERY ?? "";
+		if (context.phase === "apply" && plan !== candidateIdentity)
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "the planned ECI recovery revision inputs changed");
+		output(context, "session_recovery", candidateIdentity);
+	}
+	return {
+		confirm() {
+			const current = baseline();
+			if (!isDeepStrictEqual(initial, current))
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "the stored atomic recovery revision changed");
+		},
+		verify(rendered: string, snapshot: ResultSnapshot) {
+			prove(() => {
+				const deployment = recovery.sessionRecoveryDeployment(rendered, namespace);
+				if (!deployment || deployment.session !== candidate.session || deployment.agent !== candidate.agent ||
+					!isDeepStrictEqual(deployment.writes, candidate.writes))
+					throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "the final Session deployment differs from the planned placement and admission");
+				const mounted = recovery.readSdkSessionRecoveryConfiguration(deployment, namespace, release);
+				recovery.assertSameSdkSessionRecovery(configuration, mounted);
+				const approved = recovery.approvedSdkSessionRecoveryCapacity(mounted, snapshot, candidate.session, verifyAdoption);
+				if (initial) recovery.assertSameSdkSessionRecoveryBudget(approved, initial.capacity);
+			});
+		},
+	};
+}
+
 function prepareRelease(context: Context, lane: ProductionLane): void {
 	const command = context.inputs.command;
 
@@ -683,12 +985,16 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "the migrated production Helm history lacks the requested revision");
 	if (command === "status" || command === "rollback") {
 		if (command === "rollback") {
-			// Rollback renders nothing, so it gets the chart for its publication check but no release receipt.
+			// Rollback uses Helm's stored manifest. The chart is supplied for the publication check only.
 			context.env.AGENT_INFRA_CHART_DIR = executorChart;
-			const revision = history.at(-1)?.revision;
+			const latest = history.at(-1);
+			const revision = latest?.revision;
 			if (!revision) throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "cannot bind rollback to the current Helm revision");
-			bindReleasePlan(context, revision, { rollbackTo: context.inputs.revision! });
 			const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(revision), "-o", "json"]));
+			const target = context.inputs.revision!;
+			const targetValues = active && JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(target), "-o", "json"], { secret: true }));
+			context.rollbackValues = { current: values, target: targetValues, failedHistory: latest?.status === "failed" ? history : undefined };
+			bindReleasePlan(context, revision, { rollbackTo: target });
 			if (values.deploymentRelease) {
 				const release = validateDeploymentRelease(values.deploymentRelease);
 				context.receipt.sourceSha = release.source.sha;
@@ -715,6 +1021,7 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	if (!active || (active.revision !== 0 && active.revision !== history.at(-1)?.revision))
 		throw new DeployError("DEPLOY_RELEASE_NOT_SETTLED", "production release needs its deployment owner's disposition");
 	const live = active.revision > 0 ? JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(active.revision), "-o", "json"])) : {};
+	context.liveValues = live;
 	const capacity = live.configuration?.worker?.["session-capacity.json"];
 	if (typeof capacity === "string") {
 		const selected = (setting?: {enabled?: boolean; compute?: string}) => setting?.enabled === true && setting.compute === "acs" ? "acs" : "eci";
@@ -797,6 +1104,7 @@ function resolveLogNamespace(context: Context): string {
 }
 
 function prepareNetworkPolicyVerifier(context: Context): void {
+	if (context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE) return;
 	// Both jobs have verified this archive against github.sha before they run the executor.
 	const workspace = context.env.GITHUB_WORKSPACE;
 	const metadata = JSON.parse(readFileSync(join(context.env.RUNNER_TEMP!, "executor-commit.json"), "utf8"));
@@ -821,6 +1129,14 @@ function prepareNetworkPolicyVerifier(context: Context): void {
 	}
 }
 
+function buildExecutorVerifierDependencies(context: Context): void {
+	const cwd = context.env.GITHUB_WORKSPACE!;
+	const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
+	const packages = ["--filter", "@agent-infra/contracts", "--filter", "@agent-infra/platform-core"];
+	capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...packages], { env, cwd });
+	capture(context, "pnpm", [...packages, "run", "build"], { env, cwd });
+}
+
 function connect(context: Context): void {
 	const audience = context.env.KUBERNETES_OIDC_AUDIENCE ?? "";
 	if (!/^[\w.:-]{1,128}$/u.test(audience)) throw new DeployError("DEPLOY_CONFIGURATION_MISSING", "Environment variable KUBERNETES_OIDC_AUDIENCE is not set");
@@ -839,7 +1155,7 @@ function connect(context: Context): void {
 	writeFileSync(kubeconfigFile, config, { mode: 0o600 });
 	context.env.KUBECONFIG = kubeconfigFile;
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
-	context.initialLogNamespace = resolveLogNamespace(context);
+	if (!retirementCommand(context.inputs.command)) context.initialLogNamespace = resolveLogNamespace(context);
 
 	const ordinaryDeploy = context.inputs.command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward;
 	const readsNetworkEvidence = ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "rollback";
@@ -878,16 +1194,13 @@ function connect(context: Context): void {
 	if (readsNetworkEvidence)
 		context.networkEvidence = Object.fromEntries(Object.values(networkEvidenceFiles).map(key => [key, value(key)]));
 	if (ordinaryDeploy || context.inputs.command === "rollback") prepareNetworkPolicyVerifier(context);
-	if (writes(context.inputs.command)) {
-		const workspace = context.env.GITHUB_WORKSPACE!;
-		const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
-		const packages = ["--filter", "@agent-infra/contracts", "--filter", "@agent-infra/platform-core"];
-		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...packages], { env, cwd: workspace });
-		capture(context, "pnpm", [...packages, "run", "build"], { env, cwd: workspace });
-	}
+	if (writes(context.inputs.command) && !retirementCommand(context.inputs.command)) buildExecutorVerifierDependencies(context);
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
+	delete context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE;
+	delete context.env.AGENT_INFRA_PREFLIGHT_FORCE_CURRENT;
+	delete context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED;
 	if (readsAcceptance) {
 		const acceptance = value("acceptance.json");
 		if (acceptance) {
@@ -935,6 +1248,11 @@ function connect(context: Context): void {
 		throw new DeployError("DEPLOY_LANE_INVALID", "unsupported production Helm history namespace");
 	context.lane = { release: productionNamespace, namespace: productionNamespace, helmHistoryNamespace };
 	context.env.AGENT_INFRA_HELM_HISTORY_NAMESPACE = helmHistoryNamespace;
+	if (retirementCommand(context.inputs.command)) {
+		if (lane.release !== productionNamespace || lane.namespace !== productionNamespace)
+			throw new DeployError("DEPLOY_LANE_INVALID", "retirement must target the production namespace");
+		return;
+	}
 	prepareRelease(context, context.lane);
 	if ((context.inputs.command === "verify" || context.inputs.resume || context.inputs.publicationPrepare || context.inputs.publicationForward) &&
 		context.liveEnvironmentCommit && context.liveEnvironmentCommit !== main) {
@@ -972,16 +1290,265 @@ function connect(context: Context): void {
 	if (needs.build) {
 		const filters = ["--filter", "@agent-infra/model-catalog..."];
 		if (lane.standardTemplateRegistry !== undefined) filters.push("--filter", "@agent-infra/image-registry...");
-		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...filters], { env, cwd: context.source });
-		capture(context, "pnpm", [...filters, "run", "build"], { env, cwd: context.source });
+		const readsMeasurements = ["deploy", "diff", "verify"].includes(context.inputs.command);
+		const worker = readsMeasurements ? ["--filter", "@agent-infra/platform-worker..."] : [];
+		const runtime = readsMeasurements ? ["--filter", "@agent-infra/agent-runtime..."] : [];
+		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...filters, ...worker], { env, cwd: context.source });
+		capture(context, "pnpm", [...filters, ...runtime, "run", "build"], { env, cwd: context.source });
 	}
 
 }
 
 const resultSecret = "production-preflight-results";
+const retirementCommand = (command: Command) => command === "retirement-plan" || command === "retirement-apply";
 
 const baselineKubectl = (context: Context) => (args: string[], input?: string) =>
 	capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true });
+
+function readOriginalProductionMeasurement(context: Context, tuple: MeasurementTuple, attempt: PreflightAttempt, retire = false) {
+	try {
+		const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
+		if (context.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc" || !identity?.username ||
+			createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex") !== attempt.origin.authorizationRevision)
+			throw new Error("PREFLIGHT_ORIGINAL_MEASUREMENT_AUTHORIZATION_DRIFT");
+		const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
+		const kube = (args: string[], input?: string) =>
+			capture(context, "kubectl", ["--request-timeout=30s", "-n", productionNamespace, ...args], { secret: true, input });
+		if (attempt.submission?.evidence) {
+			const cleanup = observeOriginalCleanup(reader, kube, tuple, attempt, retire);
+			return cleanup ? { cleanup } as const : { cleanupPending: true } as const;
+		}
+		return { observed: observeOriginalMeasurement(reader, kube, tuple, attempt) } as const;
+	} catch {
+		// This read belongs to one verified CAS record. Storage and CAS failures are handled outside it.
+		return {};
+	}
+}
+
+function verifyFixedLegacyPreflightDenial(context: Context, legacySource: string): boolean {
+	const checkout = join(context.work, "legacy-preflight-sources", legacySource);
+	if (!existsSync(checkout)) capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), legacySource, checkout], { secret: true });
+	const tree = capture(context, "git", ["--no-replace-objects", "-C", checkout, "rev-parse", "HEAD^{tree}"], { secret: true }).trim();
+	if (!sha40.test(tree)) return false;
+	// Exercise the current private entry with the exact old protected source and no proof.
+	// Use the admitted production identity; omit the model credential from this negative dispatch probe.
+	const entry = join(context.helm, "agent-infra", "scripts", "template-preflight.mjs");
+	const result = spawnSync(process.execPath, ["--experimental-strip-types", entry, "--env", "prod"], {
+		env: {
+			PATH: context.env.PATH, GITHUB_SHA: legacySource, GITHUB_WORKSPACE: checkout, AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: tree,
+			KUBECONFIG: context.env.KUBECONFIG, AGENT_INFRA_KUBECONFIG: context.env.AGENT_INFRA_KUBECONFIG,
+			AGENT_INFRA_PRODUCTION_PHASE: context.env.AGENT_INFRA_PRODUCTION_PHASE,
+			AGENT_INFRA_PRODUCTION_IDENTITY: context.env.AGENT_INFRA_PRODUCTION_IDENTITY,
+			ACTIONS_ID_TOKEN_REQUEST_URL: context.env.ACTIONS_ID_TOKEN_REQUEST_URL,
+			ACTIONS_ID_TOKEN_REQUEST_TOKEN: context.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+		},
+		encoding: "utf8", timeout: 10_000, maxBuffer: 8192, stdio: ["ignore", "pipe", "pipe"],
+	});
+	return result.status === 2 && !result.stdout.trim() &&
+		result.stderr.trim() === "template-preflight: PREFLIGHT_PRODUCTION_TOOL_REQUIRED";
+}
+
+async function verifyProductionPreflightCutover(context: Context, tuples: MeasurementTuple[], allTuples: MeasurementTuple[],
+	store: ReturnType<typeof createPreflightAttemptStore>, phase: "plan" | "apply", originalPlanProof?: string) {
+	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
+	const sourceCommit = context.receipt.sourceSha;
+	const published = context.receipt.publication;
+	const run = context.receipt.run;
+	const executorSha = context.env.GITHUB_SHA;
+	const cutover = "agent-infra/environments/prod/template-preflight-cutover.json";
+	if (!existsSync(join(context.helm, cutover))) return true;
+	try {
+		const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
+		if (!published || !run || !executorSha || !identity?.username || context.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc")
+			throw new Error("PREFLIGHT_CUTOVER_PUBLICATION_UNCONFIRMED");
+		const source = capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${context.receipt.helmCommit}:${cutover}`], { secret: true });
+		const publication = reader.json(`actions/runs/${published.runId}/attempts/${published.attempt}`);
+		if (publication.id !== published.runId || publication.run_attempt !== published.attempt ||
+			publication.head_sha !== sourceCommit || publication.conclusion !== "success")
+			throw new Error("PREFLIGHT_CUTOVER_PUBLICATION_UNCONFIRMED");
+		const proof = await recordProtectedLegacyCutover(JSON.parse(source), executorSha, tuples, reader, store,
+			() => capture(context, "kubectl", ["--request-timeout=30s", "-n", productionNamespace,
+				"get", "pods,jobs", "-l", "agent-infra.validation-owner", "-o", "json"], { secret: true }),
+			legacySource => verifyFixedLegacyPreflightDenial(context, legacySource),
+			{ sourcePublishedAt: publication.created_at, currentRun: Number(run.id) }, {
+				phase, originalPlanProof, appDirectory: context.source,
+				currentReceivers: {
+					tuples: allTuples,
+					authorizationRevision: createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex"),
+					readSecretUid: name => capture(context, "kubectl", [
+						"--request-timeout=30s", "-n", productionNamespace, "get", "secret", name, "-o", "jsonpath={.metadata.uid}",
+					], { secret: true }).trim(),
+				},
+				readReceiver: (kind, name) => capture(context, "kubectl", [
+					"--request-timeout=30s", "-n", productionNamespace, "get", kind.toLowerCase(), name, "--ignore-not-found", "-o", "json",
+				], { secret: true }),
+				readLegacyLog: (namespace, name) => capture(context, "kubectl", [
+					"--request-timeout=30s", "-n", namespace, "get", "secret", name, "-o", "json",
+				], { secret: true, maxBuffer: 4 * 1024 * 1024 }),
+			});
+		context.receipt.preflightCutoverSha256 = proof;
+		return true;
+	} catch (error) {
+		appendFileSync(context.log, `\nLegacy preflight cutover: ${error instanceof Error ? error.message : "unknown"}\n`);
+		return false;
+	}
+}
+
+function readProductionMeasurementPlan(context: Context, optional = false): Receipt | undefined {
+	const run = context.receipt.run;
+	const { GITHUB_SHA, GITHUB_REPOSITORY_ID, PLANNED_ARTIFACT_ID, PLANNED_ARTIFACT_DIGEST } = context.env;
+	if (optional && !PLANNED_ARTIFACT_ID && !PLANNED_ARTIFACT_DIGEST) return;
+	const planDigest = PLANNED_ARTIFACT_DIGEST?.replace(/^sha256:/u, "");
+	if (!run || !GITHUB_SHA || !planDigest || !/^[a-f0-9]{64}$/u.test(planDigest))
+		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the original approved production measurement plan is unavailable");
+	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
+	const artifact = reader.readVerified(Number(run.id), `deploy-plan-receipt-${run.attempt}`, "deploy-receipt.json");
+	if (artifact?.id !== Number(PLANNED_ARTIFACT_ID) || artifact.digest !== `sha256:${planDigest}` ||
+		artifact.run?.id !== Number(run.id) || artifact.run.head_sha !== GITHUB_SHA || artifact.run.head_branch !== "main" ||
+		artifact.run.repository_id !== Number(GITHUB_REPOSITORY_ID) || artifact.run.head_repository_id !== Number(GITHUB_REPOSITORY_ID))
+		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the native production Plan receipt could not be verified");
+	const plan = JSON.parse(artifact.text) as Receipt;
+	if (plan.kind !== "agent-infra-production-deploy" || plan.schemaVersion !== 1 || plan.phase !== "plan" ||
+		plan.command !== "deploy" || !plan.passed || !isDeepStrictEqual(plan.run, run) || plan.helmCommit !== context.receipt.helmCommit ||
+		(plan.preflightReconcileOnly !== undefined && plan.preflightReconcileOnly !== true) ||
+		(plan.preflightRecheckOriginal !== undefined && plan.preflightRecheckOriginal !== true))
+		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the native production Plan receipt could not be verified");
+	return plan;
+}
+
+async function recoverProductionMeasurements(context: Context, tuples: MeasurementTuple[], plan?: Receipt) {
+	const store = createPreflightAttemptStore(baselineKubectl(context));
+	const result = await reconcileProductionPreflightBatch({
+		appDirectory: context.source, phase: context.phase, reconcileOnly: plan?.preflightReconcileOnly, tuples, store,
+		read: (tuple, attempt, retire) => readOriginalProductionMeasurement(context, tuple, attempt, retire),
+		checkCutover: unverified => verifyProductionPreflightCutover(context, unverified, tuples, store, context.phase, plan?.preflightCutoverSha256),
+	});
+	if (result === "reconcile-only") {
+		context.receipt.preflightReconcileOnly = true;
+		return;
+	}
+	if (result === "recheck-original") {
+		context.receipt.preflightRecheckOriginal = true;
+		return;
+	}
+	if (result === "original-failed")
+		throw new DeployError("DEPLOY_PREFLIGHT_ORIGINAL_FAILED", "the original protected measurement operation completed unsuccessfully");
+	if (result === "original-unknown")
+		throw new DeployError("DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED", "the original protected measurement still lacks complete terminal evidence");
+	if (result === "legacy-unconfirmed") {
+		if (plan?.preflightReconcileOnly)
+			throw new DeployError("DEPLOY_PREFLIGHT_RECONCILE_ONLY", "original measurement recovery ran; new measurement and deployment are outside this Plan");
+		throw new DeployError("DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED", "legacy measurement eligibility is unknown for the planned target");
+	}
+}
+
+async function bindProductionMeasurement(context: Context, tuples: MeasurementTuple[], verifiedPlan?: Receipt): Promise<void> {
+	const plan = verifiedPlan ?? readProductionMeasurementPlan(context)!;
+	const run = context.receipt.run!;
+	const sourceCommit = context.receipt.sourceSha;
+	const planDigest = context.env.PLANNED_ARTIFACT_DIGEST!.replace(/^sha256:/u, "");
+	if (context.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc" || !sourceCommit || plan.sourceSha !== sourceCommit || plan.preflight !== "required" ||
+		plan.approval?.reasons.join(",") !== (context.env.PLANNED_REASONS ?? "") ||
+		!context.receipt.preflightTool || !isDeepStrictEqual(plan.preflightTool, context.receipt.preflightTool) ||
+		!context.receipt.preflightMeasurementKeys?.length || !isDeepStrictEqual(plan.preflightMeasurementKeys, context.receipt.preflightMeasurementKeys) ||
+		(plan.approval.required && context.env.APPROVAL_RESULT !== "success"))
+		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the measurement is outside the original production Plan");
+
+	const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
+	if (typeof identity?.username !== "string" || !identity.username)
+		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the executing production identity is unavailable");
+	await recoverProductionMeasurements(context, tuples, plan);
+
+	const file = join(context.work, "preflight-protection.json");
+	writeFileSync(file, JSON.stringify({
+		schemaVersion: 2, run: run.id, attempt: run.attempt, planSha256: planDigest,
+		approvalRef: plan.approval.required ? `approval-${run.id}-${run.attempt}` : null,
+		sourceCommit, tool: context.receipt.preflightTool,
+		measurementKeys: plan.preflightMeasurementKeys,
+		authorizationRevision: createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex"),
+	}), { mode: 0o400, flag: "wx" });
+	context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE = file;
+}
+
+async function completeProductionMeasurements(context: Context, snapshot: ResultSnapshot, active?: ResultSnapshot) {
+	const directory = join(context.work, "preflight-adoptions");
+	const store = createPreflightAttemptStore(baselineKubectl(context));
+	const bindings = readdirSync(directory).map(name => {
+		if (!/^[a-f0-9]{64}\.json$/u.test(name))
+			throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "unexpected preflight adoption pointer");
+		const binding = JSON.parse(readFileSync(join(directory, name), "utf8")) as { tuple: MeasurementTuple; submissionRef: string };
+		if (name !== measurementTupleKey(binding.tuple) + ".json")
+			throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the protected measurement does not belong to this adoption");
+		return binding;
+	});
+	try {
+		await store.completeMeasurements(bindings, snapshot, active);
+	} catch (error) {
+		appendFileSync(context.log, `\nPreflight result adoption: ${error instanceof Error ? error.message : "unknown"}\n`);
+		throw new DeployError("DEPLOY_PREFLIGHT_ADOPTION_UNCONFIRMED", "the original measurements could not be confirmed in the result archive");
+	}
+}
+
+function evaluationFailure(error: unknown): never {
+	const code = error instanceof Error && /^DEPLOY_EVALUATION_[A-Z_]+$/u.test(error.message)
+		? error.message : "DEPLOY_EVALUATION_INPUT_INVALID";
+	throw new DeployError(code, "the protected production Eval storage input could not be verified");
+}
+
+function readEvaluationInput(context: Context, reference: ProductionEvaluationReference) {
+	return readProductionEvaluationInput({
+		namespace: reference.namespace, bindingId: reference.bindingId, runtimeSecretName: reference.runtimeSecretName,
+		sha256: reference.sha256, enabled: reference.enabled,
+	}, (args, maxBuffer) => capture(context, "kubectl", args, { maxBuffer, secret: true }));
+}
+
+function prepareEvaluationInput(context: Context, verifiedPlan?: Receipt) {
+	const app = join(context.helm, "agent-infra");
+	try {
+		if (context.inputs.command === "diff") buildExecutorVerifierDependencies(context);
+		requireProductionEvaluationEnvironmentValues(app);
+	} catch (error) {
+		evaluationFailure(error);
+	}
+	const root = join(app, ".secrets", "prod");
+	let files: ReturnType<typeof baselineFiles>;
+	try {
+		files = baselineFiles(root);
+	} catch (error) {
+		if (error instanceof Error && error.message === legacyProductionEvaluationMaterial) evaluationFailure(error);
+		throw error;
+	}
+	try {
+		const reference = productionEvaluationReference(JSON.parse(Buffer.from(files["secrets.json"]!, "base64").toString("utf8")));
+		const input = reference && readEvaluationInput(context, reference);
+		if ((reference || verifiedPlan?.evaluationStorageInput !== undefined) && context.phase === "apply" &&
+			!isDeepStrictEqual(input?.receipt, verifiedPlan?.evaluationStorageInput))
+			throw new Error("DEPLOY_EVALUATION_INPUT_MOVED");
+		if (!input) return;
+		requireStagedProductionEvaluation(input, context.liveValues);
+		context.evaluationInput = input;
+		context.receipt.evaluationStorageInput = input.receipt;
+		context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE = fileURLToPath(new URL("./production-evaluation-input.ts", import.meta.url));
+	} catch (error) {
+		evaluationFailure(error);
+	}
+}
+
+function confirmEvaluationInput(context: Context) {
+	if (!context.evaluationInput) return;
+	try {
+		const receipt = context.evaluationInput.receipt;
+		if (!isDeepStrictEqual(receipt, readEvaluationInput(context, receipt).receipt))
+			throw new Error("DEPLOY_EVALUATION_INPUT_MOVED");
+	} catch (error) {
+		evaluationFailure(error);
+	}
+}
+
+function redactEvaluationOutput(context: Context, content: string) {
+	for (const bytes of context.evaluationInput?.sensitive ?? []) content = content.replaceAll(bytes, "[redacted]");
+	return content;
+}
 
 function preparation(context: Context) {
 	const laneRoot = join(context.helm, "agent-infra");
@@ -999,13 +1566,43 @@ function preparation(context: Context) {
 		const lane = context.lane!;
 		if (!context.selectedRevision) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "no deployed revision to verify");
 		const deployed = capture(context, "helm", ["get", "manifest", lane.release, "-n", lane.helmHistoryNamespace ?? lane.namespace, "--revision", String(context.selectedRevision)], { secret: true });
-		writeFileSync(manifest, deployed, { mode: 0o600 });
+		const staged = context.liveValues?.chartSecrets?.items?.["agent-infra-evaluation-storage"]?.data?.["runtime.json"];
+		writeFileSync(manifest, typeof staged === "string" && staged ? deployed.replaceAll(staged, "[redacted]") : deployed,
+			{ mode: 0o600 });
+	} else if (context.evaluationInput) {
+		// Use a real POSIX pipe so the private entry can redirect to /dev/stdout.
+		const output = capture(context, "/bin/bash", ["-o", "pipefail", "-c", '"$1" prod preflight-manifest /dev/stdout | cat',
+			"preflight-manifest", join(laneRoot, "deploy.sh")], { secret: true, input: context.evaluationInput.runtime });
+		try {
+			// The private registry gate can emit its own status before Helm's YAML.
+			const start = output.search(/^---$/mu);
+			if (start < 0) throw new Error("DEPLOY_EVALUATION_RENDER_INVALID");
+			const rendered = output.slice(start);
+			requireProductionEvaluationRender(context.evaluationInput, rendered, context.lane!.helmHistoryNamespace);
+			writeFileSync(manifest, redactEvaluationOutput(context, rendered), { mode: 0o600 });
+		} catch (error) {
+			evaluationFailure(error);
+		}
 	} else {
 		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true });
 	}
-	const status = () => parseStatus(capture(context, process.execPath, [
+	// Select the dependency from the chart's actual rendered CREATE validation,
+	// including when diff is proposing a dual-compute candidate over a single-compute
+	// release. The recovery helper independently verifies the policy and binding.
+	const rendered = readFileSync(manifest, "utf8");
+	const dualSessionAdmission = rendered.includes(`${context.lane!.namespace}-session-network-compute`) &&
+		rendered.includes(') in ["eci","acs"]');
+	if (!context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE && dualSessionAdmission) {
+		prepareNetworkPolicyVerifier(context);
+		if (!writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
+	}
+	const status = (forceCurrent = false, forceRetained = false) => parseStatus(capture(context, process.execPath, [
 		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status", "--rendered", manifest,
-	], { secret: true }));
+	], { secret: true, env: {
+		...context.env,
+		AGENT_INFRA_PREFLIGHT_FORCE_CURRENT: forceCurrent ? "1" : "0",
+		AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: forceRetained ? "1" : "0",
+	} }));
 	const verifying = context.inputs.command === "verify" || Boolean(context.inputs.resume || context.inputs.publicationPrepare || context.inputs.publicationForward);
 	const archived = unpack(context.livePreflightArchive);
 	const live = context.livePreflight ?? {};
@@ -1046,43 +1643,82 @@ function preparation(context: Context) {
 		adoptionsMatch = matchingCapacity && matchesLive(mounted, snapshotAdoptionKeys(checked));
 	}
 	const current = profilesMatch && adoptionsMatch && checked.current;
-	const retained = profilesMatch && checked.retained;
+	// A default-compute switch changes the aggregate key. Only the active,
+	// same-installation ECI archive with unchanged resource inputs may seed it.
+	const declaration = context.liveValues?.configuration?.worker?.["session-capacity.json"];
+	const usesActiveRecoveryProfiles = dualSessionAdmission && carriesAcsSessions(context.liveValues) &&
+		!selectsAcsSessions(context.liveValues) && selected !== undefined && selected === active &&
+		selected.source === source && checked.sameInstallation && typeof declaration === "string" &&
+		checked.capacityInputSha256 === preflightCapacityInputSha256(Buffer.from(declaration, "base64"), { agent: "eci", session: "acs" });
+	const remeasureRetained = !profilesMatch && !usesActiveRecoveryProfiles;
+	const retained = !remeasureRetained && checked.retained;
 	context.receipt.preflight = current && retained ? (selected ? "reuse" : "import") : "required";
+	const { measurementTuples: ordinaryTuples = [], ...checkedBinding } = checked;
+	let measurementTuples = ordinaryTuples;
+	if (context.inputs.command === "deploy" && !verifying && (!current || !retained)) {
+		const toolSource = context.env.GITHUB_SHA;
+		const toolTree = context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE;
+		if (!toolSource || !sha40.test(toolSource) || !toolTree || !sha40.test(toolTree) ||
+			checked.protectedToolProtocolVersion !== productionPreflightProtocolVersion)
+			throw new DeployError("DEPLOY_PREFLIGHT_SOURCE_UNSUPPORTED", "the selected deployment inputs do not bind a protected measurement tool");
+
+		// Local cache validity can survive a change in the independent archive or adoption binding.
+		const { measurementTuples: projectedTuples, ...projectedBinding } = status(!current, remeasureRetained);
+		if (!isDeepStrictEqual(projectedBinding, checkedBinding))
+			throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the measurement projection changed the selected preflight binding");
+		if (!projectedTuples?.length)
+			throw new DeployError("DEPLOY_PREFLIGHT_SOURCE_UNSUPPORTED", "the selected deployment inputs do not bind any protected measurements");
+		measurementTuples = projectedTuples;
+		context.receipt.preflightTool = { sourceSha: toolSource, treeSha: toolTree, protocolVersion: productionPreflightProtocolVersion };
+		const keys = measurementTuples.map(tuple => {
+			if (tuple.appSource !== source) throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "a planned measurement is outside the selected published App");
+			return measurementTupleKey(tuple);
+		}).sort();
+		const ordinaryKeys = ordinaryTuples.map(measurementTupleKey);
+		const keySet = new Set(keys);
+		if (keySet.size !== keys.length || new Set(ordinaryKeys).size !== ordinaryKeys.length)
+			throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "duplicate planned measurements");
+		if (ordinaryKeys.some(key => !keySet.has(key)) ||
+			(current && !remeasureRetained && keys.length !== ordinaryKeys.length))
+			throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the measurement projection changed the ordinary selection");
+		context.receipt.preflightMeasurementKeys = keys;
+	}
 	return {
 		ready: current && retained,
 		manifest,
+		measurementTuples,
+		snapshot: () => exportSnapshot(root, source, checked),
 		releaseScoped: checked.releaseScoped,
 		finish(admitMeasurement: () => void) {
 			if (!current || !retained) {
 				if (!context.env.AGENT_INFRA_RELAY_KEY_FILE)
 					throw new DeployError("DEPLOY_PREFLIGHT_RELAY_MISSING", "preflight needs its protected Relay key");
-				// The real-model runner imports the selected Worker's pod builders and the built runtime.
+				// The measured App's pure helpers and the executor's runner use separate lockfile closures.
 				const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
+				const cwd = context.env.GITHUB_WORKSPACE!;
 				capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
-					"--filter", "@agent-infra/platform-worker..."], { env, cwd: context.source });
-				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "run", "build"], { env, cwd: context.source });
-				if (!profilesMatch) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
-				if (!current) {
+					"--filter", "@agent-infra/platform-worker...", "--filter", "@agent-infra/model-catalog..."], { env, cwd });
+				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "--filter", "@agent-infra/model-catalog...", "run", "build"], { env, cwd });
+				const measure = (name: string, command: string) => {
 					admitMeasurement();
-					required(context, "template preflight", ["preflight"]);
-			}
-				if (!profilesMatch || !status().retained) {
-					admitMeasurement();
-					required(context, "retained capacity preflight", ["preflight-retained"]);
-				}
+					// Current preflight also uses this flag when replacing same-key capacity evidence.
+					const env = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained ? "1" : "0" };
+					required({ ...context, env }, name, [command]);
+				};
+				if (!current) measure("template preflight", "preflight");
+				if (remeasureRetained || !status().retained) measure("retained capacity preflight", "preflight-retained");
 				checked = status();
 				if (!checked.sameInstallation || !checked.current || !checked.retained)
 					throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "template validation or capacity evidence is incomplete");
 				context.receipt.preflight = "measured";
 			}
 		},
-		publish(checkDiff: () => void, admitResultWrite: () => void): boolean {
+		async publish(checkDiff: (snapshot: ResultSnapshot) => void, admitResultWrite: () => void): Promise<boolean> {
 			const snapshot = exportSnapshot(root, source, checked);
 			const archiveFile = join(context.work, "revision-preflight-results");
 			writeFileSync(archiveFile, pack(snapshot, []), { mode: 0o600 });
 			context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE = archiveFile;
-			const payload = pack(snapshot, stored, archived.length ? undefined : active);
-			checkDiff();
+			checkDiff(snapshot);
 			if (context.receipt.preflight === "measured") {
 				const confirmed = status();
 				if (!confirmed.sameInstallation || !confirmed.current || !confirmed.retained ||
@@ -1090,15 +1726,22 @@ function preparation(context: Context) {
 					throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "template validation or capacity evidence changed before storing it");
 			}
 			admitResultWrite();
-			if (payload !== encoded) {
+			if (context.receipt.preflight === "measured") await completeProductionMeasurements(context, snapshot, archived.length ? undefined : active);
+			const current = JSON.parse(capture(context, "kubectl", [...kubectl, "get", "secret", resultSecret, "-o", "json"], { secret: true }));
+			if (current.metadata?.uid !== secret.metadata?.uid || typeof current.metadata?.resourceVersion !== "string" ||
+				(context.receipt.preflight !== "measured" && current.metadata.resourceVersion !== version))
+				throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "the original result Secret changed before adoption");
+			const currentEncoded = current.data?.["results.gz"];
+			const payload = pack(snapshot, unpack(currentEncoded), archived.length ? undefined : active, preflightResultByteLimit(current.data ?? {}));
+			if (payload !== currentEncoded) {
 				const patch = join(context.work,"preflight-results.patch");
-				writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:version},data:{"results.gz":payload}}),{mode:0o600});
+				writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:current.metadata.resourceVersion},data:{"results.gz":payload}}),{mode:0o600});
 				try {
 					capture(context,"kubectl",[...kubectl,"patch","secret",resultSecret,"--type=merge","--patch-file",patch,"-o","name"], { secret: true });
 				} finally { rmSync(patch,{force:true}); }
 				return true;
 			}
-			return false;
+			return context.receipt.preflight === "measured";
 		},
 	};
 }
@@ -1240,10 +1883,18 @@ if (existsSync(manifest)) {
 }
 const fd = openSync(manifest, "wx", 0o600);
 try {
-	const result = spawnSync(helm, process.argv.slice(2), { stdio: [0, fd, 2] });
-	process.exitCode = result.status ?? 1;
+	const evaluation = process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE;
+	const result = evaluation ? spawnSync(helm, process.argv.slice(2), { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }) :
+		spawnSync(helm, process.argv.slice(2), { stdio: [0, fd, 2] });
+	process.exitCode = result.error ? 1 : result.status ?? 1;
 	if (result.signal) writeFileSync(manifest + ".signal", result.signal.slice(3) + "\\n", { mode: 0o600 });
-	if (result.status === 0) process.stdout.write(readFileSync(manifest));
+	if (result.status === 0) {
+		if (evaluation) {
+			const { redactProductionEvaluationManifest } = require(evaluation);
+			writeFileSync(fd, redactProductionEvaluationManifest(result.stdout, process.env.AGENT_INFRA_FORMAL_NAMESPACE));
+			process.stdout.write(result.stdout);
+		} else process.stdout.write(readFileSync(manifest));
+	}
 } finally {
 	closeSync(fd);
 }
@@ -2232,6 +2883,84 @@ async function forwardProductionPublication(context: Context) {
 	stage.verify = "passed";
 }
 
+async function legacyReceiverRetirement(context: Context) {
+	const { GITHUB_SHA: executorSha, GITHUB_REPOSITORY_ID, GITHUB_REPOSITORY_OWNER_ID, GITHUB_WORKFLOW_REF, GITHUB_EVENT_NAME,
+		AGENT_INFRA_PRODUCTION_IDENTITY, APPROVAL_RESULT } = context.env;
+	const workflowPath = ".github/workflows/deploy-production.yml";
+	const repositoryId = Number(GITHUB_REPOSITORY_ID);
+	const run = context.receipt.run;
+	const artifact = context.inputs.retirementPlan;
+	if (!executorSha || !sha40.test(executorSha) || !run || !/^[1-9]\d{0,14}$/u.test(run.id) ||
+		!Number.isSafeInteger(repositoryId) || repositoryId <= 0 || !/^[1-9]\d{0,19}$/u.test(GITHUB_REPOSITORY_OWNER_ID ?? "") || run.attempt !== "1" ||
+		GITHUB_WORKFLOW_REF !== `AgoraIO-Extensions/agent-infra/${workflowPath}@refs/heads/main` ||
+		GITHUB_EVENT_NAME !== "workflow_dispatch" || AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc")
+		throw new DeployError("RETIREMENT_EXECUTOR_UNCONFIRMED", "retirement requires a fresh protected production dispatch");
+	if (context.phase === "apply" && (!artifact || APPROVAL_RESULT !== "success"))
+		throw new DeployError("RETIREMENT_APPROVAL_REQUIRED", "the production-approval environment must approve this Apply dispatch");
+
+	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
+	const workflow = reader.json("actions/workflows/deploy-production.yml");
+	if (!Number.isSafeInteger(workflow?.id) || workflow.path !== workflowPath)
+		throw new DeployError("RETIREMENT_EXECUTOR_UNCONFIRMED", "cannot read the production workflow");
+	const helmCommit = context.receipt.helmCommit;
+	const checkSource = () => {
+		if (reader.json("git/ref/heads/main")?.object?.sha !== executorSha)
+			throw new DeployError("RETIREMENT_EXECUTOR_CHANGED", "public main changed since dispatch");
+		if (capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] !== helmCommit)
+			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main changed since dispatch");
+	};
+	checkSource();
+	const path = "agent-infra/environments/prod/legacy-preflight-retirement.json";
+	const installation = JSON.parse(capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${helmCommit}:${path}`], { secret: true }));
+	const kube = (args: string[], input?: string) =>
+		capture(context, "kubectl", ["--request-timeout=30s", ...args], { input, secret: true });
+	const store = createPreflightAttemptStore(baselineKubectl(context));
+	let target = context.inputs.retirementTarget;
+	let original: LegacyRetirementPlan | undefined;
+	if (artifact) {
+		const native = reader.json(`actions/runs/${artifact.run}/attempts/${artifact.attempt}`);
+		const stored = reader.readVerified(artifact.run, `deploy-plan-receipt-${artifact.attempt}`, "deploy-receipt.json");
+		if (artifact.run === Number(run.id) || artifact.attempt !== 1 ||
+			native?.id !== artifact.run || native.run_attempt !== artifact.attempt || native.status !== "completed" ||
+			native.conclusion !== "success" || native.head_sha !== executorSha || native.workflow_id !== workflow.id ||
+			native.head_branch !== "main" || native.event !== "workflow_dispatch" ||
+			stored?.id !== artifact.artifact || stored.digest !== artifact.digest || stored.run?.id !== artifact.run ||
+			stored.run.head_sha !== executorSha || stored.run.head_branch !== "main" ||
+			stored.run.repository_id !== repositoryId || stored.run.head_repository_id !== repositoryId)
+			throw new DeployError("RETIREMENT_PLAN_UNVERIFIED", "cannot verify the reviewed native Plan artifact");
+		const receipt = JSON.parse(stored.text) as Receipt;
+		if (receipt.schemaVersion !== 1 || receipt.kind !== "agent-infra-production-deploy" ||
+			receipt.phase !== "plan" || receipt.command !== "retirement-plan" || receipt.passed !== true ||
+			receipt.run?.id !== String(artifact.run) || receipt.run.attempt !== String(artifact.attempt) ||
+			receipt.helmCommit !== helmCommit || !receipt.retirement?.plan || receipt.retirement.executorSha !== executorSha || receipt.retirement.originalPlan ||
+			receipt.retirement.outcomes)
+			throw new DeployError("RETIREMENT_PLAN_UNVERIFIED", "the reviewed Plan source or declaration differs");
+		target = receipt.retirement.target;
+		original = receipt.retirement.plan;
+	}
+	const expectedActor = `github:repo:AgoraIO-Extensions@${GITHUB_REPOSITORY_OWNER_ID}/agent-infra@${repositoryId}:environment:production`;
+	const current = () => readLegacyRetirementPlan({ installation, target, workflowId: workflow.id, repositoryId, expectedActor }, kube, reader, store);
+	const reasons = artifact ? [`legacy-preflight-receiver-retirement-${artifact.digest.slice(7)}`] : [];
+	context.receipt.approval = { required: !!artifact, reasons, ...(context.phase === "apply" && { approved: true }) };
+	if (context.phase === "plan") {
+		const plan = await current();
+		if (original && !isDeepStrictEqual(original, plan))
+			throw new DeployError("RETIREMENT_PLAN_CHANGED", "live targets, identity or evidence differ from the reviewed Plan");
+		context.receipt.retirement = { executorSha, plan, ...(target && { target }), ...(artifact && { originalPlan: artifact }) };
+		output(context, "helm_commit", helmCommit ?? "");
+		output(context, "apply", String(!!artifact));
+		output(context, "approval_required", String(!!artifact));
+		output(context, "approval_reasons", reasons.join(","));
+		return;
+	}
+	if (!original || !artifact) throw new DeployError("RETIREMENT_PLAN_UNVERIFIED", "Apply needs the reviewed Plan");
+	const outcomes: NonNullable<NonNullable<Receipt["retirement"]>["outcomes"]> = [];
+	context.receipt.retirement = { executorSha, plan: original, ...(target && { target }), originalPlan: artifact, outcomes };
+	await applyLegacyRetirement(original, current, kube, store, {
+		run: String(artifact.run), attempt: String(artifact.attempt), executorSha, id: String(artifact.artifact), digest: artifact.digest,
+	}, run.id, checkSource, outcomes);
+}
+
 async function plan(context: Context): Promise<void> {
 	const { command } = context.inputs;
 	context.receipt.revisionBefore = currentRevision(context);
@@ -2257,7 +2986,7 @@ async function plan(context: Context): Promise<void> {
 		context.receipt.history = history?.slice(-10);
 		readImageCaches(context);
 	}
-	if (command === "diff" || command === "deploy") baselineFiles(join(context.helm, "agent-infra", ".secrets", "prod"));
+	if (command === "diff" || command === "deploy") prepareEvaluationInput(context);
 	const preflight = ["deploy","diff","verify"].includes(command) ? preparation(context) : undefined;
 	if (command === "diff") {
 		if (preflight?.ready) context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
@@ -2272,12 +3001,17 @@ async function plan(context: Context): Promise<void> {
 	}
 	if (command === "accept") await accept(context);
 	if (command === "deploy") {
-		const history = await historyReceiptVerifier(context, preflight!.manifest);
+		if (preflight?.measurementTuples.length && context.receipt.preflight === "required")
+			await recoverProductionMeasurements(context, preflight.measurementTuples);
+		const reconcileOnly = context.receipt.preflightReconcileOnly;
+		const history = reconcileOnly ? undefined : await historyReceiptVerifier(context, preflight!.manifest);
+		const sessionRecovery = reconcileOnly ? undefined : await prepareDeploySessionRecovery(context, preflight!.manifest);
 		reasons = gate(context,!preflight?.ready);
 		if (preflight?.ready) {
-			if (history) {
+			if (history || sessionRecovery) {
 				const full = captureProductionDiff(context);
-				history.verify(full.rendered);
+				history?.verify(full.rendered);
+				sessionRecovery?.verify(full.rendered, preflight.snapshot());
 				context.receipt.changes = diffChanges(full.output);
 			} else {
 				context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
@@ -2286,6 +3020,7 @@ async function plan(context: Context): Promise<void> {
 		if (history) output(context, "history_receipt_plan", history.binding);
 	}
 	if (command === "rollback") {
+		await prepareRollback(context);
 		required(context, "rollback check", ["rollback", String(context.inputs.revision), "--check"]);
 		reasons = publicationRollback(context);
 		context.receipt.history = readHistory(context, 10);
@@ -2334,9 +3069,11 @@ async function apply(context: Context): Promise<void> {
 	const approved = context.env.APPROVAL_RESULT === "success";
 	const plannedReasons = (context.env.PLANNED_REASONS ?? "").split(",").filter(Boolean);
 	context.receipt.revisionBefore = currentRevision(context);
+	let sessionRecovery: Awaited<ReturnType<typeof prepareDeploySessionRecovery>>;
 	const admitWrite = (pending = false) => {
 		if (command === "deploy") prepareRelease(context, context.lane!);
 		const currentReasons = command === "deploy" ? gate(context, pending) : publicationRollback(context);
+		sessionRecovery?.confirm();
 		context.receipt.approval = { ...planApproval(command, currentReasons), approved };
 		const refused = admissionError({ command, approved, plannedReasons, currentReasons });
 		if (refused) throw new DeployError("DEPLOY_APPROVAL_REQUIRED", refused);
@@ -2356,12 +3093,15 @@ async function apply(context: Context): Promise<void> {
 		}
 		if (capture(context, "git", ["ls-remote", context.helmRepository ?? "", "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
 			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
+		confirmEvaluationInput(context);
 	};
 	try {
 		if (command === "rollback") {
+			await prepareRollback(context);
 			admitWrite();
 			context.env.AGENT_INFRA_ROLLBACK_FROM = String(context.selectedRevision);
 			required(context, "rollback", ["rollback", String(context.inputs.revision)]);
+			await confirmSessionRecoveryReadback(context);
 			if (context.receipt.approval?.reasons.includes("publication-channel-recovery")) {
 				throw new DeployError("DEPLOY_PUBLICATION_CHANNEL_RECOVERY_REQUIRED", "rollback completed; restore and verify its publication channel in this change window");
 			}
@@ -2372,13 +3112,26 @@ async function apply(context: Context): Promise<void> {
 				approvalReasons: approved ? plannedReasons : [],
 			}), { mode: 0o400, flag: "wx" });
 			context.env.AGENT_INFRA_DEPLOY_APPROVAL_FILE = approvalFile;
+			const verifiedPlan = readProductionMeasurementPlan(context, true);
+			prepareEvaluationInput(context, verifiedPlan);
 			const preflight = preparation(context);
-			const history = await historyReceiptVerifier(context, preflight.manifest);
+			if (verifiedPlan?.preflightReconcileOnly) context.receipt.preflightReconcileOnly = true;
+			const history = verifiedPlan?.preflightReconcileOnly ? undefined : await historyReceiptVerifier(context, preflight.manifest);
+			sessionRecovery = verifiedPlan?.preflightReconcileOnly ? undefined : await prepareDeploySessionRecovery(context, preflight.manifest);
+			// Reconcile the bound originals before any baseline write, even when Plan observed success.
+			if (verifiedPlan?.preflightRecheckOriginal) context.receipt.preflightRecheckOriginal = true;
+			if (!preflight.ready || verifiedPlan?.preflightRecheckOriginal || verifiedPlan?.preflightReconcileOnly) {
+				admitWrite(true);
+				await bindProductionMeasurement(context, preflight.measurementTuples, verifiedPlan);
+				if (verifiedPlan?.preflightReconcileOnly)
+					throw new DeployError("DEPLOY_PREFLIGHT_RECONCILE_ONLY", "deployment is outside this recovery Plan");
+			}
 			let fullManifest: string | undefined;
-			const diff = () => {
-				if (history) {
+			const diff = (snapshot?: ResultSnapshot) => {
+				if (history || sessionRecovery) {
 					const full = captureProductionDiff(context);
-					history.verify(full.rendered);
+					history?.verify(full.rendered);
+					if (sessionRecovery) sessionRecovery.verify(full.rendered, snapshot ?? preflight.snapshot());
 					fullManifest = full.rendered;
 					context.receipt.changes = diffChanges(full.output);
 				} else {
@@ -2399,7 +3152,7 @@ async function apply(context: Context): Promise<void> {
 			preflight.finish(() => beforeWrite(true));
 			const measured = context.receipt.preflight === "measured";
 			// Fresh measurements supply evidence for preparing the publication checked by the full gate.
-			const resultPublished = preflight.publish(diff, () => beforeWrite(measured));
+			const resultPublished = await preflight.publish(diff, () => beforeWrite(measured));
 			if (history) {
 				if (!fullManifest) throw invalidHistoryReceipt();
 				const current = history.verify(fullManifest);
@@ -2426,9 +3179,31 @@ async function apply(context: Context): Promise<void> {
 		} catch {
 			appendFileSync(context.log, "\nFinal production Helm revision readback also failed.\n");
 		}
+		if (context.receipt.sessionRecovery && context.receipt.steps.some(step => step.name === (command === "rollback" ? "rollback" : "deploy")))
+			await confirmSessionRecoveryReadback(context, false);
 		throw error;
 	}
 	context.receipt.revisionAfter ??= currentRevision(context);
+}
+
+async function confirmSessionRecoveryReadback(context: Context, requireRestored = true) {
+	const recovery = context.receipt.sessionRecovery;
+	if (!recovery) return;
+	try {
+		const latest = readHistory(context, 1)?.at(-1);
+		if (latest?.status === "deployed") {
+			const deployed = releaseManifest(context, latest.revision);
+			const namespace = context.lane!.namespace;
+			const { confirmLiveSdkSessionRecovery } = await import("./session-compute-recovery.ts");
+			if (createHash("sha256").update(deployed).digest("hex") === recovery.manifestSha256) {
+				confirmLiveSdkSessionRecovery(deployed, namespace, args =>
+					capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true }));
+				recovery.restored = true;
+			} else recovery.restored = false;
+		}
+	} catch { /* An unreadable target stays unconfirmed. */ }
+	if (requireRestored && recovery.restored !== true)
+		throw new DeployError("DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN", "Helm did not confirm the planned recovery manifest");
 }
 
 function output(context: Context, name: string, value: string): void {
@@ -2523,6 +3298,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 	delete context.env.KUBECONFIG;
 	delete context.env.AGENT_INFRA_KUBECONFIG;
 	delete context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
+	delete context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE;
 	// The chart and release receipt come only from this run.
 	delete context.env.AGENT_INFRA_CHART_DIR;
 	delete context.env.AGENT_INFRA_RELEASE_FILE;
@@ -2530,13 +3306,15 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 		context.inputs = parseInputs(env);
 		receipt.command = context.inputs.command;
 		connect(context);
-		if (phase === "plan") await plan(context);
+		if (retirementCommand(context.inputs.command)) await legacyReceiverRetirement(context);
+		else if (phase === "plan") await plan(context);
 		else await apply(context);
 		receipt.passed = true;
 	} catch (error) {
 		receipt.passed = false;
-		const forwardRefusal = error instanceof Error && error.message.startsWith("PRODUCTION_PUBLICATION_FORWARD_REFUSED: ");
-		receipt.error = (error instanceof DeployError || forwardRefusal ? error.message : "DEPLOY_FAILED: unexpected error; see the command output Secret").slice(0, 500);
+		const safeRefusal = error instanceof Error && (error.message.startsWith("PRODUCTION_PUBLICATION_FORWARD_REFUSED: ") ||
+			(retirementCommand(context.inputs.command) && /^(RETIREMENT_|PREFLIGHT_)[A-Z_]+$/u.test(error.message)));
+		receipt.error = (error instanceof DeployError || safeRefusal ? error.message : (retirementCommand(context.inputs.command) ? "RETIREMENT_EVIDENCE_UNAVAILABLE: protected input or readback failed" : "DEPLOY_FAILED: unexpected error; see the command output Secret")).slice(0, 500);
 		appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
 		console.error(receipt.error);
 	} finally {

@@ -21,6 +21,7 @@ import type { PlatformFileDeploymentV1 } from "./file-assembly.js";
  */
 export const PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_FILE =
 	"PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE";
+const VERIFY_FILE_SDK_CREDENTIALS = "PLATFORM_API_VERIFY_FILE_SDK_CREDENTIALS";
 const STORAGE_CREDENTIALS_PROJECTED =
 	"PLATFORM_API_FILE_STORAGE_CREDENTIALS_PROJECTED";
 const PROJECTED_CREDENTIALS_DIRECTORY = "/var/run/agent-infra/file-storage";
@@ -47,6 +48,7 @@ export interface ProductionPlatformFileDeploymentOptionsV1 {
 	resolveActor(actorId: string): Promise<unknown | null>;
 	/** Test/deployment seam; defaults to `node:fs/promises` readFile. */
 	readonly readFile?: ReadTextFile;
+	readonly verifySdkCredentials?: boolean;
 	readonly storageCredentialsProjected?: boolean;
 }
 
@@ -265,7 +267,9 @@ async function credentials(
  */
 export async function createProductionPlatformFileDeploymentV1(
 	options: ProductionPlatformFileDeploymentOptionsV1,
-): Promise<PlatformFileDeploymentV1> {
+): Promise<
+	PlatformFileDeploymentV1 & { previewFileSdkCredentialsVerified?: true }
+> {
 	const read = options.readFile ?? ((path: string) => readFile(path, "utf8"));
 	const configurationFile = absolutePath(
 		options.configurationFile,
@@ -498,6 +502,27 @@ export async function createProductionPlatformFileDeploymentV1(
 		invalid("storage");
 	}
 
+	let previewFileSdkCredentialsVerified: true | undefined;
+	const verifySdkCredentials = async (
+		storage: typeof objectStorage,
+		needsSdk: boolean,
+		field: string,
+	) => {
+		if (!options.verifySdkCredentials || !needsSdk) return;
+		try {
+			await storage.verifyCredentials();
+			previewFileSdkCredentialsVerified = true;
+		} catch {
+			storage.close();
+			invalid(field);
+		}
+	};
+	await verifySdkCredentials(
+		objectStorage,
+		storageCredentialsPath === undefined,
+		"storage.credentials",
+	);
+
 	const checkpoints =
 		root.checkpoints === undefined
 			? undefined
@@ -573,32 +598,42 @@ export async function createProductionPlatformFileDeploymentV1(
 						10 * 1024 ** 3,
 						"checkpoints.maxDeltaBytes",
 					);
+					let storage: typeof objectStorage;
 					try {
-						return {
-							maxPartBytes,
+						storage = createS3ObjectStorageV1({
+							region,
+							bucket,
+							prefix,
+							// Keep every admitted part usable after a policy decrease.
+							maxObjectBytes: MAX_CHECKPOINT_PART_BYTES,
 							timeoutMs,
-							maxConcurrentTransfers,
-							maxDeltas,
-							maxDeltaBytes,
-							storage: createS3ObjectStorageV1({
-								region,
-								bucket,
-								prefix,
-								// Keep every admitted part usable after a policy decrease.
-								maxObjectBytes: MAX_CHECKPOINT_PART_BYTES,
-								timeoutMs,
-								contentPolicy: "workspace-checkpoint",
-								...(keys && { credentials: keys }),
-								...(url && { endpoint: url }),
-							}),
-						};
+							contentPolicy: "workspace-checkpoint",
+							...(keys && { credentials: keys }),
+							...(url && { endpoint: url }),
+						});
 					} catch {
 						return invalid("checkpoints.storage");
 					}
+					await verifySdkCredentials(
+						storage,
+						keys === undefined,
+						"checkpoints.credentials",
+					);
+					return {
+						maxPartBytes,
+						timeoutMs,
+						maxConcurrentTransfers,
+						maxDeltas,
+						maxDeltaBytes,
+						storage,
+					};
 				})();
 
 	return {
 		storage: objectStorage,
+		...(previewFileSdkCredentialsVerified && {
+			previewFileSdkCredentialsVerified,
+		}),
 		...(checkpoints && { checkpoints }),
 		issuer: signingIssuer,
 		keyVersion: signingKeyVersion,
@@ -624,7 +659,10 @@ export async function createProductionPlatformFileDeploymentFromEnvironmentV1(in
 	readonly environment?: NodeJS.ProcessEnv;
 	resolveActor(actorId: string): Promise<unknown | null>;
 	readonly readFile?: ReadTextFile;
-}): Promise<PlatformFileDeploymentV1 | undefined> {
+}): Promise<
+	| (PlatformFileDeploymentV1 & { previewFileSdkCredentialsVerified?: true })
+	| undefined
+> {
 	const environment = input.environment ?? process.env;
 	const configurationFile =
 		environment[PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_FILE];
@@ -636,6 +674,7 @@ export async function createProductionPlatformFileDeploymentFromEnvironmentV1(in
 	}
 	return createProductionPlatformFileDeploymentV1({
 		configurationFile,
+		verifySdkCredentials: environment[VERIFY_FILE_SDK_CREDENTIALS] === "true",
 		storageCredentialsProjected,
 		resolveActor: input.resolveActor,
 		...(input.readFile ? { readFile: input.readFile } : {}),

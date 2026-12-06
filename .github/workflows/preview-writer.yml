@@ -6,10 +6,13 @@ on:
       release:
         type: string
         required: true
+      site_precheck:
+        type: string
+        required: true
 permissions: {}
 jobs:
   publish_inputs:
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && (github.event.inputs.slot || 'p1') == 'p1'
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && contains(fromJSON('["p1","p2","p3","p4","p5"]'), github.event.inputs.slot || 'p1')
     runs-on: agent-infra-deploy
     environment: preview-inputs
     timeout-minutes: 15
@@ -48,16 +51,17 @@ jobs:
           runner_node=/home/runner/externals/node24/bin
           "$runner_node/node" -e 'if(process.versions.node.split(".")[0]!=="24")process.exit(1)'
           echo "$runner_node" >> "$GITHUB_PATH"
-      - name: Install kubectl
-        run: bash deploy/ack/install-deploy-tools.sh kubectl
-      - name: Publish p1 inputs
+      - name: Install kubectl and pnpm
+        run: bash deploy/ack/install-deploy-tools.sh kubectl-pnpm
+      - name: Publish selected preview inputs
         id: publish
         env:
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
+          PREVIEW_SITE_PRECHECK: ${{ inputs.site_precheck }}
         run: exec node deploy/ack/preview-deployment-inputs.ts
   ensure_images:
     needs: publish_inputs
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && (github.event.inputs.slot || 'p1') == 'p1' && github.event.inputs.command == 'deploy'
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && contains(fromJSON('["p1","p2","p3","p4","p5"]'), github.event.inputs.slot || 'p1') && github.event.inputs.command == 'deploy'
     runs-on: agent-infra-mirror
     environment: internal-registry-mirror
     timeout-minutes: 90
@@ -73,7 +77,7 @@ jobs:
       - *trusted_executor
       - name: Install mirror tools
         run: bash .github/scripts/install-mirror-tools.sh
-      - name: Ensure admitted p1 images
+      - name: Ensure admitted preview images
         id: ensure
         env:
           PREVIEW_RELEASE: ${{ inputs.release }}
@@ -92,8 +96,8 @@ jobs:
   apply:
     needs: [publish_inputs, ensure_images]
     if: >-
-      !cancelled() && needs.publish_inputs.result == 'success' && ((github.event.inputs.command == 'deploy' && needs.ensure_images.result == 'success') || github.event.inputs.command == 'accept' ||
-      (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == 'p1'))
+      !cancelled() && needs.publish_inputs.result == 'success' && ((github.event.inputs.command == 'deploy' && needs.ensure_images.result == 'success') || github.event.inputs.command == 'prepare-namespace' || github.event.inputs.command == 'accept' ||
+      (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1')))
     runs-on: agent-infra-deploy
     environment: preview
     timeout-minutes: 120
@@ -108,21 +112,21 @@ jobs:
       - *trusted_executor
       - name: Install deploy tools
         run: bash deploy/ack/install-deploy-tools.sh
-      - name: Record p1 destroy target
+      - name: Record preview destroy target
         if: github.event.inputs.command == 'destroy' && github.run_attempt == 1
         env:
           GH_TOKEN: ${{ github.token }}
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
           PREVIEW_PRIVATE_SHA: ${{ needs.publish_inputs.outputs.private_sha }}
         run: exec node deploy/ack/preview-deploy.ts plan-destroy
-      - name: Upload p1 destroy target
+      - name: Upload preview destroy target
         if: github.event.inputs.command == 'destroy' && github.run_attempt == 1
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: preview-destroy-target
           path: ${{ runner.temp }}/preview-destroy-target.json
           if-no-files-found: error
-      - name: Apply p1 command
+      - name: Apply preview command
         id: apply
         env:
           ENSURED_ATTEMPT: ${{ needs.ensure_images.outputs.attempt }}
@@ -133,14 +137,14 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${{ github.event.inputs.command == 'deploy' }}" == true && "$ENSURED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
-            echo "Rerun all jobs to ensure p1 images in this writer attempt." >&2
+            echo "Rerun all jobs to ensure preview images in this writer attempt." >&2
             exit 1
           fi
           node deploy/ack/preview-deploy.ts
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
   cleanup_images:
     needs: apply
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && (github.event.inputs.slot || 'p1') == 'p1' && github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == 'p1' && !cancelled() && needs.apply.result == 'success'
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && contains(fromJSON('["p1","p2","p3","p4","p5"]'), github.event.inputs.slot || 'p1') && github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1') && !cancelled() && needs.apply.result == 'success'
     runs-on: agent-infra-mirror
     environment: internal-registry-mirror
     timeout-minutes: 30
@@ -148,7 +152,7 @@ jobs:
     permissions: {}
     steps:
       - *trusted_executor
-      - name: Clean destroyed p1 image repositories
+      - name: Clean destroyed preview image repositories
         env:
           DESTROY_ATTEMPT: ${{ needs.apply.outputs.attempt }}
           PREVIEW_CLEANUP_IMAGES: ${{ needs.apply.outputs.cleanup_images }}

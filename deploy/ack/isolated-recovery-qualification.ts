@@ -52,7 +52,7 @@ export function readQualificationScope(value: ObjectValue) {
 		imageDigest: value.imageDigest as string, architecture: "linux/amd64", receiptUid: value.receiptUid as string, expiresAt: value.expiresAt as number,
 	};
 	return {
-		approved, name: "ack-preflight-codex-" + approved.owner, imageReference: "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@" + approved.imageDigest,
+		approved, name: "ack-preflight-codex-" + approved.owner.slice(0, 8), imageReference: "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@" + approved.imageDigest,
 		binding: { owner: approved.owner, sha256: createHash("sha256").update(JSON.stringify(approved)).digest("hex") },
 	};
 }

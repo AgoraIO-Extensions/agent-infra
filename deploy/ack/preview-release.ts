@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { assertSourceOnMain, planFromRun, previewAttemptJobs, type MirrorPlan, type MirrorReceipt } from "../release/image-mirror.ts";
 import { previewBrowserBinding } from "../release/standard-browser.mjs";
-import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import { matchesInstalledPreviewSlot, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { main as planSource } from "./preview-source.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -408,8 +408,8 @@ function installedPrepareAttempt(run: Run, definition: Workflow, actions: Action
 }
 
 // The first Helm revision may be missing when Apply failed. Prepare already uploaded the bound branch.
-export function bootstrapBranchHash(runId: string, attempt: string, env: NodeJS.ProcessEnv, actions = github(env)): string {
-	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | p1 | deploy");
+export function bootstrapBranchHash(runId: string, attempt: string, env: NodeJS.ProcessEnv, actions = github(env), slot: PreviewSlot = "p1"): string {
+	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | " + previewSlot(slot) + " | deploy");
 	const run: Run = actions.api(`actions/runs/${runId}/attempts/${attempt}`);
 	assert(trusted(run, definition) && String(run.id) === runId && String(run.run_attempt) === attempt &&
 		run.status === "completed", "PREVIEW_BOOTSTRAP_PRODUCER_INVALID");
@@ -417,18 +417,18 @@ export function bootstrapBranchHash(runId: string, attempt: string, env: NodeJS.
 	const producer = installedPrepareAttempt(run, definition, actions);
 	const source = jsonObject(readReceipt(actions, run, artifacts(actions, run), `preview-parent-source-${producer}`, parentFile),
 		"PREVIEW_PARENT_SOURCE_INVALID");
-	assert(source.slot === "p1" && source.parentRunId === run.id && source.parentAttempt === producer && source.mainSha === run.head_sha &&
+	assert(source.slot === slot && matchesInstalledPreviewSlot(source.previewSlot, slot) && source.parentRunId === run.id && source.parentAttempt === producer && source.mainSha === run.head_sha &&
 		typeof source.branchSha256 === "string" && /^[0-9a-f]{64}$/u.test(source.branchSha256), "PREVIEW_PARENT_SOURCE_INVALID");
 	return source.branchSha256;
 }
 
-export function readDestroyTarget(env: NodeJS.ProcessEnv, actions = github(env)) {
+export function readDestroyTarget(env: NodeJS.ProcessEnv, actions = github(env), slot: PreviewSlot = "p1") {
 	const { parentRunId, mainSha } = protectedExecutor("preview-destroy-target.json", env);
-	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | p1 | destroy");
+	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | " + previewSlot(slot) + " | destroy");
 	const first: Run = actions.api(`actions/runs/${parentRunId}/attempts/1`);
 	assert(trusted(first, definition) && first.id === parentRunId && first.run_attempt === 1 && first.head_sha === mainSha, "PREVIEW_DESTROY_TARGET_INVALID");
 	const value = JSON.parse(readReceipt(actions, first, artifacts(actions, first), "preview-destroy-target", "preview-destroy-target.json"));
-	assert(value.runId === String(parentRunId) && value.attempt === "1" && value.executor === mainSha, "PREVIEW_DESTROY_TARGET_INVALID");
+	assert(matchesInstalledPreviewSlot(value.slot, slot) && value.runId === String(parentRunId) && value.attempt === "1" && value.executor === mainSha, "PREVIEW_DESTROY_TARGET_INVALID");
 	return value;
 }
 
@@ -617,6 +617,10 @@ export async function previewRelease(output: string, env: NodeJS.ProcessEnv, act
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	Promise.resolve().then(() => {
+		const { parentRunId, parentAttempt } = protectedExecutor(process.argv.at(-1) ?? "", process.env);
+		const [run, attempt, site, extra] = (process.env.PREVIEW_SITE_PRECHECK ?? "").split("/");
+		assert(run === String(parentRunId) && attempt === String(parentAttempt) &&
+			(site === "none" || typeof site === "string" && sha40.test(site)) && extra === undefined, "PREVIEW_BROWSER_SITE_INVALID");
 		if (process.argv[2] === "prepare") {
 			assert(process.argv.length === 4, "PREVIEW_ARGUMENTS_INVALID");
 			return preparePreviewRelease(process.argv[3]!, process.env);

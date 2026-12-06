@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
+import { compileFunction } from "node:vm";
 import { createDeflate, constants as zlibConstants } from "node:zlib";
 import { WebSocketServer } from "ws";
 import {
 	candidateReceiptName,
 	recoveryNamespace,
+	recoveryPublication,
 } from "../../deploy/ack/isolated-recovery-candidate.ts";
 import {
 	qualificationResources,
 	qualificationWindow,
+	readQualificationScope,
 } from "../../deploy/ack/isolated-recovery-qualification.ts";
 
 export function fixtureAdmits(scope, object, dryRun) {
@@ -46,6 +50,80 @@ export function fixtureAdmits(scope, object, dryRun) {
 			),
 		)
 	);
+}
+
+function recoveryRuntimeStartup(pod) {
+	// The deployed Host follows the frozen release, even when main changes.
+	const source = execFileSync(
+		"git",
+		[
+			"show",
+			recoveryPublication.source + ":apps/agent-runtime-host/src/index.ts",
+		],
+		{ encoding: "utf8", cwd: new URL("../..", import.meta.url) },
+	);
+	const check =
+		/^\tconst validationPod =.*?(?=^\tconst candidateValidation =)/msu.exec(
+			source,
+		)?.[0];
+	assert.ok(check);
+	const validate = compileFunction(check + "return templateValidation;", [
+		"environment",
+		"binding",
+		"transport",
+		"sessionScope",
+		"readinessBinding",
+		"runtimeWorkerId",
+		"expectedIssuer",
+		"runtimeConfigurationInvalid",
+	]);
+	const entries = pod.spec.containers.find(
+		(entry) => entry.name === "runtime",
+	).env;
+	const environment = Object.fromEntries(
+		entries.map((entry) => [
+			entry.name,
+			entry.valueFrom?.fieldRef
+				? pod.metadata[entry.valueFrom.fieldRef.fieldPath.split(".")[1]]
+				: entry.value,
+		]),
+	);
+	const verdict = (environment) => {
+		try {
+			assert.equal(
+				validate(
+					environment,
+					environment.AGENT_INFRA_RUNTIME_DRIVER,
+					environment.AGENT_INFRA_RUNTIME_TRANSPORT,
+					environment.AGENT_INFRA_RUNTIME_SESSION_SCOPE,
+					environment.AGENT_INFRA_RUNTIME_READINESS_BINDING,
+					environment.AGENT_INFRA_RUNTIME_WORKER_ID,
+					environment.AGENT_INFRA_RUNTIME_GRANT_ISSUER,
+					() => {
+						throw new Error("RUNTIME_CONFIGURATION_INVALID");
+					},
+				),
+				true,
+			);
+			return "accepted";
+		} catch (error) {
+			if (error.message !== "RUNTIME_CONFIGURATION_INVALID") throw error;
+			return error.message;
+		}
+	};
+	return {
+		rendered: verdict(environment),
+		fullUuid: verdict({
+			...environment,
+			AGENT_INFRA_RUNTIME_TEMPLATE_VALIDATION_POD:
+				"ack-preflight-codex-" +
+				pod.metadata.labels["agent-infra.validation-owner"],
+		}),
+		wrongAgent: verdict({
+			...environment,
+			AGENT_INFRA_RUNTIME_AGENT_ID: "template-validation-agent-codex-00000000",
+		}),
+	};
 }
 
 function status(code, message) {
@@ -166,13 +244,21 @@ function kubeSpdyForward(websocket, targetPort) {
 	});
 }
 
-export async function apiFixture(t, scope, mode, activeImage) {
+export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 	const namespace = recoveryNamespace;
 	const { approved } = scope;
 	const { target, actor } = approved;
+	const collidingScope = ["name-collision", "wrong-guard-owner"].includes(mode)
+		? readQualificationScope({
+				...approved,
+				owner: "93a7edb2-ef1a-4854-b13f-effc57f82731",
+			})
+		: undefined;
 	const objects = new Map();
 	const calls = [];
 	const writes = [];
+	let runtimeStartup;
+	let unavailableReadback = false;
 	let submitCount = 0;
 	let claimReadbacks = 0;
 	let version = 20;
@@ -237,12 +323,16 @@ export async function apiFixture(t, scope, mode, activeImage) {
 	});
 	const runtimePort = await listen(t, runtime);
 	const { items } = qualificationWindow(scope);
+	const guards =
+		mode === "wrong-guard-owner"
+			? qualificationWindow(collidingScope).items
+			: items;
 	const roles = Object.fromEntries(
 		items
 			.filter((item) => ["Role", "ClusterRole"].includes(item.kind))
 			.map((item) => [item.kind, item.rules]),
 	);
-	if (mode === "extra-permission")
+	if (mode === "extra-permission" || mode === "intent-extra-permission")
 		roles.Role.push({
 			apiGroups: [""],
 			resources: ["secrets"],
@@ -343,6 +433,12 @@ export async function apiFixture(t, scope, mode, activeImage) {
 				writes,
 				calls,
 				submitCount,
+				runtimeStartup,
+				intentData: originalReceipt
+					? objects.get(candidateReceiptName).data
+					: undefined,
+				receiptVersion:
+					objects.get(candidateReceiptName).metadata.resourceVersion,
 				receiptStatus: objects.get(candidateReceiptName)?.data?.["receipt.json"]
 					? JSON.parse(
 							Buffer.from(
@@ -505,7 +601,7 @@ export async function apiFixture(t, scope, mode, activeImage) {
 		if (!authorized({ resource, group, name: mentioned, verb, namespace: ns }))
 			return reply(403, status(403, "fixture denies outside the named grant"));
 		if (group === "admissionregistration.k8s.io") {
-			const guard = items.find((item) => item.kind === kind);
+			const guard = guards.find((item) => item.kind === kind);
 			return reply(200, {
 				...guard,
 				metadata: {
@@ -545,6 +641,8 @@ export async function apiFixture(t, scope, mode, activeImage) {
 					capacity: object.spec.resources.requests,
 				};
 			if (resource === "pods") {
+				if (mode === "named-success" || mode === "intent-success")
+					runtimeStartup = recoveryRuntimeStartup(object);
 				object.spec.nodeName = "virtual-kubelet-fixture";
 				object.metadata.annotations = {
 					"k8s.aliyun.com/eci-instance-id": "eci-fixture",
@@ -575,6 +673,10 @@ export async function apiFixture(t, scope, mode, activeImage) {
 		if (name === candidateReceiptName) {
 			const receipt = objects.get(candidateReceiptName);
 			if (verb === "get") {
+				if (unavailableReadback) {
+					unavailableReadback = false;
+					return reply(403, status(403, "receipt readback unavailable"));
+				}
 				if (
 					mode === "claim-changed" &&
 					receipt.data?.["receipt.json"] &&
@@ -584,17 +686,46 @@ export async function apiFixture(t, scope, mode, activeImage) {
 				return reply(200, receipt);
 			}
 			const patch = await readJson(request);
+			const write = patch.at(-1);
+			const data =
+				write.path === "/data"
+					? write.value
+					: { ...receipt.data, "recovery-intent.json": write.value };
+			if (originalReceipt && mode === "intent-original-drift") {
+				receipt.data["receipt.json"] += "=";
+				receipt.metadata.resourceVersion = String(++version);
+			}
+			if (originalReceipt && mode === "intent-cas-conflict") {
+				receipt.data = data;
+				receipt.metadata.resourceVersion = String(++version);
+			}
 			if (
 				patch[0].value !== receipt.metadata.uid ||
-				patch[1].value !== receipt.metadata.resourceVersion
+				patch[1].value !== receipt.metadata.resourceVersion ||
+				patch.some(
+					(op) =>
+						op.op === "test" &&
+						op.path === "/data" &&
+						JSON.stringify(op.value) !== JSON.stringify(receipt.data),
+				)
 			)
 				return reply(409, status(409, "receipt conflict"));
-			receipt.data = patch.at(-1).value;
+			receipt.data = data;
 			receipt.metadata.resourceVersion = String(++version);
 			writes.push([verb, resource, name, receipt.metadata.uid]);
+			if (
+				mode === "intent-lost-response" ||
+				(mode === "intent-pass-lost-response" &&
+					JSON.parse(Buffer.from(data["recovery-intent.json"], "base64"))
+						.status === "passed")
+			)
+				return request.socket.destroy();
+			if (mode === "intent-unconfirmed") unavailableReadback = true;
 			return reply(200, receipt);
 		}
-		const object = objects.get(resource);
+		const stored = objects.get(resource);
+		const object =
+			!mentioned || stored?.metadata.name === mentioned ? stored : undefined;
 		if (verb === "list") return reply(200, list(object ? [object] : []));
 		if (verb === "watch" && object) {
 			response.writeHead(200, { "content-type": "application/json" });
@@ -704,23 +835,39 @@ export async function apiFixture(t, scope, mode, activeImage) {
 		apiVersion: "v1",
 		kind: "Secret",
 		type: "Opaque",
+		...(originalReceipt && {
+			data: {
+				"receipt.json": originalReceipt,
+				...(mode === "intent-adoption-exists" && {
+					"recovery-adoption.json": "fixture-marker",
+				}),
+			},
+		}),
 		metadata: {
 			namespace,
 			name: candidateReceiptName,
-			uid: approved.receiptUid,
+			uid:
+				mode === "intent-wrong-uid"
+					? "fixture-unapproved-slot-uid"
+					: approved.receiptUid,
 			resourceVersion: "4",
 			labels: { "agent-infra.agora.io/bootstrap-id": target.installationId },
 		},
 	});
-	if (mode === "occupied") {
+	if (mode === "occupied" || mode === "name-collision") {
 		objects.set("secrets", {
 			apiVersion: "v1",
 			kind: "Secret",
 			metadata: {
-				name: scope.name,
+				name: collidingScope?.name ?? scope.name,
 				namespace,
 				uid: "fixture-foreign-existing",
 				resourceVersion: "5",
+				...(collidingScope && {
+					labels: {
+						"agent-infra.validation-owner": collidingScope.approved.owner,
+					},
+				}),
 			},
 		});
 	}

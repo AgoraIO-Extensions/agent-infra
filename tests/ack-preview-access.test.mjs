@@ -169,6 +169,7 @@ test("an inactive slot requires its named namespace read and denies its workload
 	assert.equal(evidence.slot, "p2");
 	assert.equal(evidence.slotState, "empty");
 	assert.equal(evidence.passed, true);
+	assert.equal(evidence.writeAccess, false);
 	assert.deepEqual(
 		evidence.checks
 			.filter((row) => row.expected === "allowed")
@@ -204,6 +205,23 @@ test("an inactive slot requires its named namespace read and denies its workload
 				r.name?.startsWith("p1-") || r.namespace === "agent-infra-preview-p1",
 		),
 	);
+});
+
+test("configured p2 and p5 status reviews confirm the selected write grants", (t) => {
+	for (const slot of ["p2", "p5"]) {
+		const probe = fixture(t, "correct", slot);
+		const evidence = probe.run();
+		assert.equal(evidence.slot, slot);
+		assert.equal(evidence.slotState, "present");
+		assert.equal(evidence.passed, true);
+		assert.equal(evidence.writeAccess, true);
+		assert(
+			evidence.checks.every(
+				(row) => row.scope !== "production" || row.outcome === "denied",
+			),
+		);
+		assert.equal(fixture(t, "slot-denied", slot).run().writeAccess, false);
+	}
 });
 test("an empty slot retains its named control rights and must lack workload writes", (t) => {
 	for (const scenario of ["empty", "empty-grant"]) {

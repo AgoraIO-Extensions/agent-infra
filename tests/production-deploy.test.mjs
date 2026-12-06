@@ -26,7 +26,9 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, gunzipSync, gzipSync } from "node:zlib";
+import { parseAllDocuments } from "yaml";
 import { execCredential } from "../deploy/ack/github-oidc-credential.ts";
+import { measurementTupleKey } from "../deploy/ack/preflight-attempts.ts";
 import { preflightCapacityInputSha256 } from "../deploy/ack/preflight-results.ts";
 import {
 	acceptOutcome,
@@ -46,9 +48,21 @@ import {
 	summaryMarkdown,
 } from "../deploy/ack/production-deploy.ts";
 import {
+	preflightRuntimePodHash,
+	protectedRuntimeAuthorization,
+	templatePreflightExpectedReply,
+} from "../deploy/ack/production-template-measurement.ts";
+import {
 	restoreSecretBaseline,
 	syncSecretBaseline,
 } from "../deploy/ack/secret-baseline.ts";
+import { sdkSessionRecoveryMeasurement } from "../deploy/ack/session-compute-recovery.ts";
+import { capacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
+import { adoptTemplateValidationV2 } from "../packages/model-catalog/dist/index.mjs";
+import {
+	piContainerResources,
+	workloadResourceConfigurationHashV1,
+} from "../packages/platform-core/src/workload-resource-configuration.ts";
 
 import {
 	createRecoveryFixture,
@@ -61,6 +75,53 @@ const deployScript = fileURLToPath(
 const helmSha = "a".repeat(40);
 const otherSha = "b".repeat(40);
 const sourceSha = "c".repeat(40);
+const fixtureMeasurementTuple = {
+	schemaVersion: 1,
+	clusterUid: "fixture-cluster",
+	namespaceUid: "fixture-namespace",
+	installationId: "fixture",
+	templateId: "codex",
+	purpose: "capacity-and-model",
+	appSource: sourceSha,
+	imageDigest: `sha256:${"b".repeat(64)}`,
+	driver: "codex",
+	protocol: "openai-responses-v1",
+	transport: "paseo-sdk-pod",
+	agentCompute: "eci",
+	sessionCompute: "eci",
+	resourceHash: "c".repeat(64),
+	budgetHash: "d".repeat(64),
+	configurationHash: "e".repeat(64),
+};
+const fixtureLegacyEligibility = (...tuples) =>
+	gzipSync(
+		JSON.stringify({
+			schemaVersion: 1,
+			records: Object.fromEntries(
+				tuples.map((tuple) => [
+					measurementTupleKey(tuple),
+					{
+						legacy: {
+							boundaryRef: "fixture-cutover",
+							evidenceSha256: "3".repeat(64),
+							outcome: "no-prior-attempt",
+						},
+					},
+				]),
+			),
+		}),
+	).toString("base64");
+const projectionGroups = {
+	current: ["codex", "claude", "opencode", "pi"].map((templateId) => ({
+		...fixtureMeasurementTuple,
+		templateId,
+		driver: templateId,
+	})),
+	retained: ["a", "f"].map((digest) => ({
+		...fixtureMeasurementTuple,
+		imageDigest: `sha256:${digest.repeat(64)}`,
+	})),
+};
 const executorSha = "d".repeat(40);
 const executorTree = "e".repeat(40);
 const executorChart = fileURLToPath(
@@ -456,11 +517,18 @@ function harness({
 	forwardCodexDigest,
 	networkEvidence,
 	rollbackEvidence,
+	rollbackHistory,
+	rollbackReadback,
+	platformSessionAdmission = [],
+	bridgeMeasurement,
+	sessionRecoveryManifest,
 	networkConfig,
 	capacity = "{}",
 	acsSession = false,
+	preflightArchiveCompute,
 	preflightReady = true,
 	retainedReady = true,
+	projectionRetainedMisses,
 	measuredValidation,
 	measurementFails = false,
 	sameInstallation = true,
@@ -475,6 +543,9 @@ function harness({
 	publicationRecovery = false,
 	publicationAdministrator = false,
 	publicationForward = false,
+	evaluationStaged = false,
+	retirementSource = executorSha,
+	retirementFixture,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -554,6 +625,8 @@ function harness({
 	);
 	writeFileSync(settings, "adopted settings");
 	const lane = join(fixture, "agent-infra");
+	for (const file of ["values-prod.yaml", "values-generic-chart-prod.yaml"])
+		writeFileSync(join(lane, file), "{}\n");
 	const files = {
 		"worker/execution-capacity-profiles.json":
 			"config/worker/execution-capacity-profiles.json",
@@ -573,27 +646,119 @@ function harness({
 		mkdirSync(dirname(file), { recursive: true });
 		writeFileSync(file, "{}");
 	}
+	const bridgeSource = join(root, "bridge-measurement");
+	const bridgeMeasured =
+		bridgeMeasurement &&
+		JSON.parse(
+			gunzipSync(
+				Buffer.from(
+					bridgeMeasurement.values.deploymentPreflightResults,
+					"base64",
+				),
+			),
+		)[0];
+	const bridgeSelectsAcs =
+		bridgeMeasurement?.values.sessionRuntimeScheduling.compute === "acs";
+	const bridgeCapacity =
+		bridgeMeasured &&
+		Object.entries(bridgeMeasured.files)
+			.filter(([key]) => key.startsWith("evidence/capacity/"))
+			.map(([, encoded]) => ({
+				encoded,
+				receipt: JSON.parse(Buffer.from(encoded, "base64").toString("utf8")),
+			}))
+			.find(
+				({ receipt }) => receipt.sessionRuntimePlacement?.compute === "acs",
+			);
+	const freshMeasurement = bridgeCapacity
+		? {
+				...fixtureMeasurementTuple,
+				imageDigest: bridgeCapacity.receipt.imageDigest,
+				sessionCompute: "acs",
+				resourceHash: bridgeCapacity.receipt.resourceConfigurationHash,
+			}
+		: fixtureMeasurementTuple;
+	const bridgeFiles =
+		bridgeMeasured &&
+		Object.fromEntries(
+			Object.keys(bridgeMeasured.files).map((key) => [
+				key,
+				key.startsWith("evidence/") ? key : `config/${key}`,
+			]),
+		);
+	if (bridgeMeasured) {
+		for (const [key, name] of Object.entries(bridgeFiles)) {
+			const file = join(bridgeSource, name);
+			mkdirSync(dirname(file), { recursive: true });
+			writeFileSync(file, Buffer.from(bridgeMeasured.files[key], "base64"));
+		}
+	}
 	mkdirSync(join(lane, "scripts"), { recursive: true });
 	writeFileSync(
 		join(lane, "scripts", "template-preflight.mjs"),
 		`
-import { existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 const files = ${JSON.stringify(files)};
+if (process.env.CHECK_SESSION_RECOVERY_VERIFY === "1" &&
+    (process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE !== "${executorTree}" ||
+     !existsSync(process.env.GITHUB_WORKSPACE + "/node_modules/yaml/package.json"))) process.exit(7);
+if (process.env.CHECK_ACS_PREFLIGHT_RUNTIME === "1" &&
+    !existsSync(process.env.AGENT_INFRA_SOURCE_WORKTREE + "/packages/agent-runtime/dist/index.mjs")) process.exit(8);
+if (${Boolean(bridgeMeasured)}) {
+  const bridgeFiles = ${JSON.stringify(bridgeFiles || {})};
+  const root = new URL("../.secrets/prod/", import.meta.url);
+  const measured = ${JSON.stringify(bridgeMeasured?.files ?? {})};
+  const matches = name => existsSync(new URL(bridgeFiles[name], root)) &&
+    readFileSync(new URL(bridgeFiles[name], root)).toString("base64") === measured[name];
+  const current = matches("api/template-validation-codex.json");
+  const retained = matches("worker/execution-capacity-profiles.json");
+  console.log(JSON.stringify({sameInstallation:true,current,
+    retained, capacityInputSha256:${JSON.stringify(bridgeMeasured?.capacity ?? "")},
+    codexOnly:true, releaseScoped:false, files:bridgeFiles, protectedToolProtocolVersion:1,
+    measurementTuples: (${bridgeSelectsAcs} ? current : retained) ? [] : [${JSON.stringify(freshMeasurement)}]}));
+  process.exit(0);
+}
 if (process.env.CHECK_HISTORIC_SETTINGS === "1") {
 	if (readFileSync(new URL("../environments/prod/template-preflight.json",import.meta.url),"utf8") !== "adopted settings") process.exit(6);
 	JSON.parse(readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8"));
 }
 if (process.env.CHECK_INSTALLATION_JSON === "1") JSON.parse(readFileSync(new URL("../.secrets/prod/material/installation.json",import.meta.url), "utf8"));
+const currentTargets = ${JSON.stringify(projectionGroups.current)};
+const retainedTargets = ${JSON.stringify(projectionGroups.retained)};
+const modelFixture = ${projectionRetainedMisses !== undefined};
+const root = new URL("../", import.meta.url);
+const retainedMissingCount = existsSync(new URL(".retained", root)) ? 0 : ${projectionRetainedMisses ?? 0};
+const forceCurrent = process.env.AGENT_INFRA_PREFLIGHT_FORCE_CURRENT ?? "";
+const forceRetained = process.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED ?? "";
 const complete = Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url)));
 const validation = complete && readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8");
 const current = process.env.RECOVERY_FIXTURE ? complete && Boolean(JSON.parse(validation).candidate) : ${measuredValidation ? `validation === ${JSON.stringify(measuredValidation)}` : `(${preflightReady} || existsSync(new URL("../.current", import.meta.url))) && validation === "{}"`};
-const retained = ${
+const retained = modelFixture ? retainedMissingCount === 0 : ${
 			measuredValidation
 				? `complete && readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8") === ${JSON.stringify(measuredValidation)}`
 				: `${retainedReady} || existsSync(new URL("../.retained", import.meta.url))`
 		};
-console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync(new URL("../.current", import.meta.url)), current, retained,
-  capacityInputSha256: "${preflightCapacityInputSha256(Buffer.from(capacity), acsSession ? { agent: "eci", session: "acs" } : undefined)}", ...(${acsSession} && {codexOnly:true}), releaseScoped: false, files }));
+const measurementTuples = modelFixture ? [
+  ...(current && forceCurrent !== "1" ? [] : currentTargets),
+  ...(forceRetained === "1" ? retainedTargets : retainedTargets.slice(retainedTargets.length - retainedMissingCount)),
+] : process.env.ORIGINAL_PREFLIGHT_TUPLES ? JSON.parse(process.env.ORIGINAL_PREFLIGHT_TUPLES) : ${JSON.stringify([fixtureMeasurementTuple])};
+const status = { sameInstallation: ${sameInstallation} || existsSync(new URL(".current", root)), current, retained,
+  capacityInputSha256: "${preflightCapacityInputSha256(Buffer.from(capacity), acsSession ? { agent: "eci", session: "acs" } : undefined)}", ...(${acsSession} && {codexOnly:true}), releaseScoped: false, files,
+  protectedToolProtocolVersion: 1, measurementTuples };
+if (modelFixture) {
+  const [envArg, lane, operation, renderedArg, rendered] = process.argv.slice(2);
+  if (envArg !== "--env" || lane !== "prod" || operation !== "--cache-status" || renderedArg !== "--rendered" || !existsSync(rendered)) process.exit(7);
+  if (forceCurrent === "1" || forceRetained === "1") {
+    if (process.env.PROJECTION_DRIFT === "capacity") status.capacityInputSha256 = "f".repeat(64);
+    if (process.env.PROJECTION_DRIFT === "protocol") delete status.protectedToolProtocolVersion;
+    if (process.env.PROJECTION_DRIFT === "source") status.measurementTuples[0].appSource = "f".repeat(40);
+    if (process.env.PROJECTION_DRIFT === "target") status.measurementTuples[0].budgetHash = "f".repeat(64);
+  }
+  appendFileSync(${JSON.stringify(join(root, "projection-events"))}, JSON.stringify({
+    command: "cache-status", forceCurrent, forceRetained, status,
+  }) + "\\n");
+}
+console.log(JSON.stringify(status));
 `,
 	);
 	const liveConfiguration = {
@@ -653,7 +818,100 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 	const historyMaterial = join(root, "history-material");
 	const historyConfigMap = join(root, "history-configmap.json");
 	if (historyInput !== undefined) writeFileSync(historyMaterial, historyInput);
+	const evaluationInputFile = join(root, "evaluation-input");
+	writeFileSync(
+		join(lane, "scripts", "render-evaluation.mjs"),
+		`
+import { readFileSync, writeFileSync } from "node:fs";
+const { renderProductionEvaluationStorage } = await import(process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE);
+const manifest = JSON.parse(readFileSync(new URL("../.secrets/prod/secrets.json", import.meta.url)));
+const values = { chartSecrets: {items: {}}, configuration: {api: {}, worker: {}} };
+renderProductionEvaluationStorage(values, manifest, "agent-infra", {executorStdin:true});
+const base = {apiVersion:"v1",kind:"Secret",type:"Opaque"};
+const secrets = Object.entries(values.chartSecrets.items).map(([name, item]) => ({
+	...base, metadata:{name,namespace:"agent-infra",annotations:{"helm.sh/resource-policy":item.keep?"keep":null}}, data:item.data,
+}));
+for (const [role,data] of Object.entries(values.configuration)) {
+	secrets.push({...base, metadata:{name:role,namespace:"agent-infra",labels:{"app.kubernetes.io/component":"platform-"+role}}, data});
+}
+if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "---\\n" + secrets.map(s=>JSON.stringify(s)).join("\\n---\\n"));
+`,
+	);
 	const renderedHistory = join(root, "history-manifest");
+	if (sessionRecoveryManifest)
+		writeFileSync(
+			join(root, "session-recovery-manifest"),
+			sessionRecoveryManifest,
+		);
+	const storedHistory =
+		rollbackHistory &&
+		Object.entries(rollbackHistory).map(([revision, entry]) => ({
+			revision: Number(revision),
+			status: entry.status ?? (revision === "112" ? "deployed" : "superseded"),
+		}));
+	const rollbackFrom = storedHistory?.at(-1)?.revision ?? 112;
+	const restoredRevision = rollbackFrom + 1;
+	if (rollbackHistory)
+		for (const [revision, { values, manifest }] of Object.entries(
+			rollbackHistory,
+		)) {
+			writeFileSync(
+				join(root, `values-${revision}.json`),
+				JSON.stringify(values),
+			);
+			writeFileSync(join(root, `manifest-${revision}.yaml`), manifest);
+		}
+	const restored = join(root, "restored");
+	for (const object of platformSessionAdmission) {
+		const resource =
+			object.kind.toLowerCase().replace(/policy$/u, "policie") + "s";
+		writeFileSync(
+			join(root, `platform-${resource}-${object.metadata.name}.json`),
+			JSON.stringify(object),
+		);
+	}
+	if (rollbackReadback) {
+		for (const doc of parseAllDocuments(rollbackHistory[111].manifest)) {
+			const resource = doc.toJSON();
+			if (
+				!resource ||
+				![
+					"Deployment",
+					"Secret",
+					"ValidatingAdmissionPolicy",
+					"ValidatingAdmissionPolicyBinding",
+				].includes(resource.kind)
+			)
+				continue;
+			if (resource.metadata.name === "agent-infra-worker") {
+				const spec = resource.spec.template.spec;
+				const worker = spec.containers.find(
+					(container) => container.name === "platform-worker",
+				);
+				const capacityMount = worker.volumeMounts.find(
+					(mount) => mount.mountPath === "/var/run/agent-infra/deployment",
+				);
+				if (rollbackReadback === "missing-capacity-mount") {
+					worker.volumeMounts = worker.volumeMounts.filter(
+						(mount) => mount.mountPath !== "/var/run/agent-infra/deployment",
+					);
+				} else if (rollbackReadback === "wrong-capacity-secret") {
+					capacityMount.name = "wrong-capacity";
+					spec.volumes.push({
+						name: capacityMount.name,
+						secret: { secretName: "wrong-capacity" },
+					});
+				}
+			}
+			writeFileSync(
+				join(
+					root,
+					`${resource.kind.toLowerCase()}-${resource.metadata.name}.json`,
+				),
+				JSON.stringify(resource),
+			);
+		}
+	}
 	let executable = deployScript;
 	if (formalHelm) {
 		const ack = join(workspace, "deploy/ack");
@@ -733,6 +991,12 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		join(fixture, "agent-infra", "deploy.sh"),
 		`#!/usr/bin/env bash
 set -e
+if [[ -n "$AGENT_INFRA_EVALUATION_RENDERER_MODULE" && "$EVAL_IGNORE_RENDERER" != 1 ]]; then
+  case "$2" in
+    preflight-manifest) node "$(dirname "$0")/scripts/render-evaluation.mjs" "$3"; exit ;;
+    diff|deploy|gate|preflight|preflight-retained) node "$(dirname "$0")/scripts/render-evaluation.mjs" - ;;
+  esac
+fi
 if [[ "$2" == preflight-manifest || "$2" == diff ]] && [[ -x "$(dirname "$0")/render-deploy.sh" ]]; then
   exec "$(dirname "$0")/render-deploy.sh" "$@"
 fi
@@ -745,8 +1009,14 @@ if [[ "$2" == preflight-manifest ]]; then
 	}
   exit 0
 fi
-if [[ "$2" == deploy && -f ${JSON.stringify(renderedHistory)} && ! -f ${JSON.stringify(historyConfigMap)} ]]; then exit 13; fi
+if [[ "$2" == deploy && "${Boolean(bridgeMeasured)}" == false && -f ${JSON.stringify(renderedHistory)} && ! -f ${JSON.stringify(historyConfigMap)} ]]; then exit 13; fi
 echo "deploy.sh $*" >> ${JSON.stringify(calls)}
+if [[ "$2" == gate && "$EVAL_DRIFT_AT_GATE" == 1 ]]; then touch ${JSON.stringify(join(root, "evaluation-drift"))}; fi
+if [[ "${projectionRetainedMisses !== undefined}" == true ]]; then
+  node -e 'const fs=require("node:fs"),[path,command]=process.argv.slice(1);
+    fs.appendFileSync(path, JSON.stringify({command,forceCurrent:process.env.AGENT_INFRA_PREFLIGHT_FORCE_CURRENT??"",
+      forceRetained:process.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED??""})+"\\n");' ${JSON.stringify(join(root, "projection-events"))} "$2"
+fi
 if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
   node -e 'const fs=require("node:fs"),e=process.env;
     const receipt=p=>p && {bytes:fs.readFileSync(p,"utf8"),mode:fs.statSync(p).mode & 0o777,path:p};
@@ -760,8 +1030,13 @@ if [[ -n "\${EXPECT_HISTORY_NAMESPACE:-}" ]]; then
   [[ "\${AGENT_INFRA_HELM_HISTORY_NAMESPACE:-}" == "$EXPECT_HISTORY_NAMESPACE" ]] || exit 15
 fi
 echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
-if [[ "$2" == rollback && "$4" != --check ]]; then test "$AGENT_INFRA_ROLLBACK_FROM" = 112 || exit 7; fi
+if [[ "$2" == rollback && "$4" != --check ]]; then test "$AGENT_INFRA_ROLLBACK_FROM" = ${rollbackFrom} || exit 7; fi
 if [[ "$2" == rollback ]]; then test -d "$AGENT_INFRA_SOURCE_WORKTREE" && test "$AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE" = "${executorTree}"; fi
+if [[ "$2" == rollback && "$4" != --check && "${Boolean(rollbackReadback)}" == true ]]; then
+  cp ${JSON.stringify(root)}/manifest-"$3".yaml ${JSON.stringify(root)}/manifest-${restoredRevision}.yaml
+  cp ${JSON.stringify(root)}/values-"$3".json ${JSON.stringify(root)}/values-${restoredRevision}.json
+  touch ${JSON.stringify(restored)}
+fi
 if [[ "$2" == gate ]]; then
   if [[ "$3" != --preflight-pending && "\${TEMPLATE_PUBLICATION_UNPREPARED:-}" == 1 ]]; then
     echo 'template publication must be prepared before the catalog switch'; exit 1
@@ -783,12 +1058,56 @@ if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
   ${revisionChangesDuringMeasurement ? `touch ${JSON.stringify(join(root, "revision-moved"))}` : ":"}
   if [[ "$2" == preflight && "\${EXECUTION_DURING_MEASUREMENT:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
   if [[ "$2" == preflight ]]; then
+    if [[ "${bridgeSelectsAcs}" == true ]]; then cp -R ${JSON.stringify(bridgeSource)}/. "$(dirname "$0")/.secrets/prod/"; fi
     ${measuredValidation ? `printf '%s' '${measuredValidation}' > "$(dirname "$0")/.secrets/prod/config/api/template-validation-codex.json"` : ":"}
     touch "$(dirname "$0")/.current"
   else
+    if [[ "${bridgeSelectsAcs}" == true ]]; then
+      if [[ "\${AGENT_INFRA_PREFLIGHT_FORCE_RETAINED:-}" == 1 ]]; then
+        printf '%s\n' PREFLIGHT_PROTECTED_PLAN_DRIFT >&2
+        exit 2
+      fi
+      exit 0
+    fi
+    if [[ "${Boolean(bridgeMeasured)}" == true ]]; then cp -R ${JSON.stringify(bridgeSource)}/. "$(dirname "$0")/.secrets/prod/"; fi
     ${measuredValidation ? `printf '%s' '${measuredValidation}' > "$(dirname "$0")/.secrets/prod/config/worker/execution-capacity-profiles.json"` : ":"}
     touch "$(dirname "$0")/.retained"
   fi
+  node --input-type=module -e 'import {readFileSync,writeFileSync,mkdirSync,existsSync} from "node:fs";
+    import {dirname,join} from "node:path"; import {gzipSync} from "node:zlib";
+    import {measurementTupleKey} from ${JSON.stringify(new URL("../deploy/ack/preflight-attempts.ts", import.meta.url).href)};
+    import {readProductionPreflightProtection} from ${JSON.stringify(new URL("../deploy/ack/production-template-measurement.ts", import.meta.url).href)};
+    const [path,cache,command]=process.argv.slice(1);const {proof}=await readProductionPreflightProtection();
+    const retained=${JSON.stringify(projectionGroups.retained)};
+    const tuples=${projectionRetainedMisses !== undefined} ? command === "preflight" ? ${JSON.stringify(projectionGroups.current)}
+      : process.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED === "1" ? retained : retained.slice(retained.length - ${projectionRetainedMisses ?? 0})
+      : [${JSON.stringify(freshMeasurement)}];
+    const keys=tuples.map(measurementTupleKey);
+    if (keys.some(key=>!proof.measurementKeys.includes(key))) {
+      console.error("PREFLIGHT_PROTECTED_PLAN_DRIFT"); process.exit(2);
+    }
+    if (${projectionRetainedMisses !== undefined}) {
+      const {appendFileSync}=await import("node:fs");
+      appendFileSync(${JSON.stringify(join(root, "projection-events"))}, JSON.stringify({command:"synthetic-measurement",keys})+"\\n");
+    }
+    const {gunzipSync}=await import("node:zlib");
+    const secret=existsSync(cache)?JSON.parse(readFileSync(cache,"utf8")):{metadata:{name:"production-preflight-results",uid:"fixture-results",resourceVersion:"1"},data:{}};
+    const previous=secret.data["measurement-attempts.v1.gz"];
+    const records=previous ? JSON.parse(gunzipSync(Buffer.from(previous,"base64"))).records : {};
+    const notes=join(dirname(path),"preflight-adoptions");mkdirSync(notes,{recursive:true});
+    const value=Buffer.from("{}").toString("base64");
+    const capacity=${JSON.stringify(bridgeCapacity?.encoded ?? null)} ?? value;
+    for (const [index,tuple] of tuples.entries()) {
+    const key=keys[index];
+    const attempt={reservationRef:"fixture-reservation",origin:{run:proof.run,attempt:proof.attempt,planSha256:proof.planSha256,
+      approvalRef:proof.approvalRef,principalRef:"direct-oidc",authorizationRevision:proof.authorizationRevision,validationId:"fixture-validation",evidenceRef:"fixture-evidence"},
+      submission:{ref:"fixture-submission",actual:{podUid:"fixture-pod",validationSessionId:"fixture-session",operationId:"fixture-validation",requestDigest:"1".repeat(64)},
+      accepted:{hostSessionRef:"fixture-host",evidenceSha256:"2".repeat(64)},evidence:{candidate:value,model:value,validation:value,capacity,ownership:value},cleanup:value}};
+    records[key]={legacy:{boundaryRef:"fixture-cutover",evidenceSha256:"3".repeat(64),outcome:"no-prior-attempt"},attempt};
+    writeFileSync(join(notes,key+".json"),JSON.stringify({tuple,submissionRef:"fixture-submission"}));
+    }
+    secret.data["measurement-attempts.v1.gz"]=gzipSync(JSON.stringify({schemaVersion:1,records})).toString("base64");
+    writeFileSync(cache,JSON.stringify(secret));' "$AGENT_INFRA_PREFLIGHT_PROTECTION_FILE" ${JSON.stringify(join(root, "cache.json"))} "$2" || exit 9
 fi
 if [[ "$2" == diff && "\${EXECUTION_DURING_DIFF:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
 if [[ "$2" == diff && -f "$(dirname "$0")/.current" ]]; then
@@ -816,6 +1135,9 @@ if [[ "$2" == diff ]]; then
   echo "agent-infra, agent-infra-api, Deployment (apps) has changed:"
 fi
 if [[ "$2" == verify && "$LOSE_FINAL_HISTORY" == 1 ]]; then touch "$RUNNER_TEMP/verify-failed"; exit 1; fi
+if [[ "$2" == verify && "${Boolean(bridgeMeasured)}" == true && "$CHECK_ACS_PREFLIGHT_RUNTIME" == 1 ]]; then
+  test -f "$AGENT_INFRA_SOURCE_WORKTREE/packages/agent-runtime/dist/index.mjs" || exit 8
+fi
 if [[ "$2" == verify && "\${CHECK_ADOPTED_KEY:-}" == 1 ]]; then
   node -e 'const f=require("node:fs"),c=require("node:crypto");process.exit(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex")===process.argv[2]?0:1)' "$(dirname "$0")/.secrets/prod/material/key" "${createHash("sha256").update(syntheticSecret).digest("hex")}"
   test ! -e "$(dirname "$0")/.secrets/prod/material/checkout-only" || exit 1
@@ -900,7 +1222,24 @@ process.stdout.write(fields.map(field => {
 	stub(
 		"kubectl",
 		`echo "$*" >> ${JSON.stringify(kubeCalls)}
+if [[ "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
+  object=${JSON.stringify(root)}/platform-"$5-$6.json"
+  if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
+fi
+if [[ -f ${JSON.stringify(restored)} && "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
+  object=${JSON.stringify(root)}/"$5-$6.json"
+  if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
+fi
 case "$*" in
+  ${
+		retirementFixture
+			? `
+  *"get namespace kube-system -o json") printf '%s' '${JSON.stringify(retirementFixture.system)}' ;;
+  *"get namespace agent-infra -o json") printf '%s' '${JSON.stringify(retirementFixture.namespace)}' ;;
+  *"auth whoami -o json"*) printf '%s' '{"status":{"userInfo":{"username":"github:repo:AgoraIO-Extensions@99/agent-infra@1000:environment:production"}}}' ;;
+  *"get pod ack-preflight-opencode-cb3df379 -o json") printf '%s' '${JSON.stringify(retirementFixture.pod)}' ;;`
+			: ""
+	}
   *"get namespace kube-system"*) printf '%s' test-cluster ;;
   *"get namespace agent-infra -o json") printf '%s' '{"metadata":{"uid":"11111111-1111-4111-8111-111111111111","labels":{"agent-infra.agora.io/environment":"prod","agent-infra.agora.io/bootstrap-id":"fixture"}}}' ;;
   *"version -o json"*) printf '%s' '{"serverVersion":{"gitVersion":"v1.36.0"}}' ;;
@@ -921,7 +1260,46 @@ case "$*" in
     if [[ "\${FAIL_MATERIALIZE:-}" == 1 ]]; then rm "$RUNNER_TEMP/deploy-executor/helm/agent-infra/.secrets/prod/config/api/key"; fi
     if [[ "\${CORRUPT_BASELINE_READBACK:-}" == 1 ]]; then node -e 'const fs=require("node:fs"), f=process.argv[1], s=JSON.parse(fs.readFileSync(f)); s.data["files.gz"]=require("node:zlib").gzipSync("{}").toString("base64"); fs.writeFileSync(f,JSON.stringify(s));' ${JSON.stringify(clusterBaseline)}; fi ;;
 
-  *"get secret production-preflight-results"*) if test -f ${JSON.stringify(join(root, "cache.json"))}; then cat ${JSON.stringify(join(root, "cache.json"))}; else printf '%s' '{"metadata":{"resourceVersion":"1"}}'; fi ;;
+  *"auth whoami -o json"*) printf '%s' '{"status":{"userInfo":{"username":"fixture-deployer","groups":["fixture-deploy"]}}}' ;;
+  *"auth can-i get pods/fixture-original-"*|*"auth can-i create pods/fixture-original-"*|*"auth can-i get secrets/fixture-original-readable"*) echo yes ;;
+  *"get pods fixture-original-readable --ignore-not-found"*)
+    if [[ ! -f ${JSON.stringify(join(root, "original-pod-removed"))} ]]; then printf 'original-pod-uid\t1\tfixture-original-readable'; fi ;;
+  *"get secrets fixture-original-readable --ignore-not-found"*)
+    if [[ ! -f ${JSON.stringify(join(root, "original-secret-removed"))} ]]; then printf 'original-secret-uid\t1\tfixture-original-readable'; fi ;;
+  *"delete --raw /api/v1/namespaces/agent-infra/pods/fixture-original-readable -f -"*)
+    cat >/dev/null; touch ${JSON.stringify(join(root, "original-pod-removed"))} ;;
+  *"delete --raw /api/v1/namespaces/agent-infra/secrets/fixture-original-readable -f -"*)
+    cat >/dev/null; touch ${JSON.stringify(join(root, "original-secret-removed"))} ;;
+  *"get pod fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-probe-pod.json ;;
+  *"get pod fixture-original-unavailable -o json"*) exit 1 ;;
+  *"get secret fixture-original-readable -o jsonpath="*) printf '%s' original-secret-uid ;;
+  *"get node fixture-original-node -o json"*) cat ${JSON.stringify(root)}/original-node.json ;;
+  *"get pvc fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-pvc.json ;;
+  *"get serviceaccount fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-account.json ;;
+  *"get networkpolicy fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-network.json ;;
+  *"exec -i fixture-original-readable"*) cat >/dev/null
+    printf '%s\\n' "\${@: -1}" >> ${JSON.stringify(join(root, "original-queries"))}
+    if [[ "\${ORIGINAL_READBACK_UNAVAILABLE:-}" == 1 ]]; then exit 1; fi
+    cat ${JSON.stringify(root)}/original-readback.json ;;
+  *"get secret production-preflight-results"*) node -e 'const fs=require("node:fs"),file=process.argv[1];
+    const s=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):{metadata:{resourceVersion:"1"}};
+    s.metadata.name="production-preflight-results";s.metadata.uid="fixture-results";s.data??={};
+    if(process.env.RESULT_CAS_CONFLICT!=="1" || !s.metadata.annotations?.writer)s.data["measurement-attempts.v1.gz"]??="${fixtureLegacyEligibility(
+			...(projectionRetainedMisses === undefined
+				? [freshMeasurement]
+				: [...projectionGroups.current, ...projectionGroups.retained]),
+		)}";
+    process.stdout.write(JSON.stringify(s))' ${JSON.stringify(join(root, "cache.json"))} ;;
+  *"patch secret production-preflight-results"*"--patch-file=/dev/stdin"*)
+    node -e 'const fs=require("node:fs"),file=process.argv[1];const changes=JSON.parse(fs.readFileSync(0));const current=JSON.parse(fs.readFileSync(file));
+      if(changes[0].value!=="fixture-results" || changes[1].value!==current.metadata.resourceVersion)process.exit(1);
+      current.metadata.resourceVersion=String(1+Number(current.metadata.resourceVersion));
+      if(process.env.RESULT_CAS_CONFLICT==="1") {
+        current.metadata.annotations={writer:"concurrent"};delete current.data["measurement-attempts.v1.gz"];fs.writeFileSync(file,JSON.stringify(current));process.exit(1);
+      }
+      current.data=changes[2].value;fs.writeFileSync(file,JSON.stringify(current));' ${JSON.stringify(join(root, "cache.json"))} || exit 1
+    if [[ "\${ORIGINAL_CAS_REPLY_LOST:-}" == 1 ]]; then exit 1; fi
+    if [[ "\${EXECUTION_AFTER_RESULTS:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi ;;
   *"patch secret production-preflight-results"*)
     while [[ "$1" != "--patch-file" ]]; do shift; done
     node -e 'const fs=require("node:fs"),[patch,file]=process.argv.slice(1);
@@ -947,6 +1325,14 @@ case "$*" in
     cat > ${JSON.stringify(historyConfigMap)}
     if [[ "\${HISTORY_CREATE_RESPONSE_LOST:-}" == 1 ]]; then exit 1; fi
     echo configmap/fixture-history ;;
+  *"get secret production-deployer"*"evaluation-storage-runtime-v1"*)
+    if [[ "$EVAL_DENIED" == 1 ]]; then echo "sensitive-kubectl-diagnostic" >&2; exit 1; fi
+    source_uid=${evaluationSourceUid}
+    if [[ "$EVAL_DRIFT_AT_GATE" == 1 && -f ${JSON.stringify(join(root, "evaluation-drift"))} ]]; then source_uid="12345678-1234-4234-8234-123456789015"; fi
+    printf '%s\\n' "$source_uid"
+    if [[ -f ${JSON.stringify(evaluationInputFile)} ]]; then
+      node -e 'const fs=require("node:fs"); process.stdout.write(fs.readFileSync(process.argv[1]).toString("base64"))' ${JSON.stringify(evaluationInputFile)}
+    fi ;;
   *"get secret production-deployer"*"connection-historical-revocation-receipt-bundle-v1"*)
     if [[ -f ${JSON.stringify(historyMaterial)} ]]; then
       node -e 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]).toString("base64"))' ${JSON.stringify(historyMaterial)}
@@ -975,6 +1361,41 @@ esac`,
 		JSON.stringify({
 			...(legacy ? {} : { deploymentRelease: current }),
 			configuration: liveConfiguration,
+			...(evaluationStaged && {
+				evaluationStorage: { ...evaluationReference, enabled: false },
+				chartSecrets: {
+					items: {
+						[evaluationReference.runtimeSecretName]: {
+							type: "Opaque",
+							keep: true,
+							data: {
+								"runtime.json":
+									Buffer.from(evaluationRuntime).toString("base64"),
+							},
+						},
+					},
+				},
+			}),
+			...(preflightArchiveCompute && {
+				deploymentPreflightResults: gzipSync(
+					JSON.stringify([
+						{
+							source: sourceSha,
+							codexOnly: true,
+							capacity: preflightCapacityInputSha256(Buffer.from(capacity), {
+								agent: "eci",
+								session: preflightArchiveCompute,
+							}),
+							files: Object.fromEntries(
+								Object.keys(files).map((key) => [
+									key,
+									Buffer.from("{}").toString("base64"),
+								]),
+							),
+						},
+					]),
+				).toString("base64"),
+			}),
 			...recovery?.after,
 			...(acsSession && {
 				sessionRuntimeScheduling: { enabled: true, compute: "acs" },
@@ -998,9 +1419,15 @@ esac`,
 			},
 		}),
 	);
+	const platformHelm = platformSessionAdmission.length
+		? execFileSync("/bin/sh", ["-c", "command -v helm"], {
+				encoding: "utf8",
+			}).trim()
+		: undefined;
 	stub(
 		"helm",
 		`if [[ "$1" == template ]]; then
+  ${platformHelm ? `if [[ "$*" == *templates/session-eci-placement.yaml* ]]; then exec ${JSON.stringify(platformHelm)} "$@"; fi` : ""}
   if [[ "$HISTORY_TEST_HELM_FAILURE" == status && "$*" != *publicationAdminIngress=null* ]]; then echo synthetic-helm-failure >&2; exit 41; fi
   if [[ "$HISTORY_TEST_HELM_FAILURE" == TERM || "$HISTORY_TEST_HELM_FAILURE" == PIPE ]] && [[ "$*" != *publicationAdminIngress=null* ]]; then
     kill -s "$HISTORY_TEST_HELM_FAILURE" "$$"
@@ -1018,8 +1445,25 @@ if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name:
 if [[ "$1" == "history" && "$2" != "agent-infra" ]]; then exit 1; fi
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
+if [[ "$1" == history && "${Boolean(rollbackHistory)}" == true ]]; then
+  if [[ -f ${JSON.stringify(restored)} ]]; then printf '%s' '[{"revision":${restoredRevision},"status":"deployed"}]'; exit 0; fi
+  printf '%s' '${JSON.stringify(storedHistory)}'; exit 0
+fi
+if [[ "$1" == get && "${Boolean(rollbackHistory)}" == true ]]; then
+  operation="$2"
+  while [[ "$1" != "--revision" ]]; do shift; done
+  if [[ "$operation" == manifest ]]; then
+    cat ${JSON.stringify(root)}/manifest-"$2".yaml
+  elif [[ "${Boolean(bridgeMeasured)}" == true && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then
+    node -e 'const fs=require("node:fs");const v=JSON.parse(fs.readFileSync(process.argv[1]));v.deploymentRelease=JSON.parse(fs.readFileSync(process.argv[2]));console.log(JSON.stringify(v));' ${JSON.stringify(root)}/values-"$2".json ${JSON.stringify(join(root, "applied-release.json"))}
+  else
+    cat ${JSON.stringify(root)}/values-"$2".json
+  fi
+  exit $?
+fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
 if [[ "$1 $2" == "get manifest" && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
+if [[ "$1 $2" == "get manifest" && "${Boolean(sessionRecoveryManifest)}" == true ]]; then cat ${JSON.stringify(join(root, "session-recovery-manifest"))}; exit 0; fi
 if [[ "$1 $2" == "get values" && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then node -e 'console.log(JSON.stringify({...require(process.argv[1]),deploymentRelease:require(process.argv[2]),...(require("node:fs").existsSync(process.argv[3])?{deploymentPreflightResults:require("node:fs").readFileSync(process.argv[3],"utf8")}:{})}))' ${JSON.stringify(join(root, "initial-values.json"))} ${JSON.stringify(join(root, "applied-release.json"))} ${JSON.stringify(join(root, "current-archive"))}; exit 0; fi
 if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-values.json"))}; else printf '%s' '${JSON.stringify([{ revision: 112, status: "deployed", updated: "2026-11-25T11:09:19+08:00" }, ...(!settled ? [{ revision: 113, status: "failed" }] : [])])}'; fi`,
 	);
@@ -1029,6 +1473,18 @@ if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-
 		"pnpm",
 		`
 echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
+if [[ "${Boolean(rollbackHistory)}" == true && "$PWD" == */deploy-executor/source ]]; then
+  mkdir -p packages/model-catalog/dist
+  printf '%s\n' ${JSON.stringify(`export { parseAdoptedTemplateValidationV2 } from ${JSON.stringify(new URL("../packages/model-catalog/dist/index.mjs", import.meta.url).href)};`)} > packages/model-catalog/dist/index.mjs
+fi
+if [[ "$CHECK_ACS_PREFLIGHT_RUNTIME" == 1 && "$PWD" == */deploy-executor/source && "$*" == *"--filter @agent-infra/agent-runtime... run build" ]]; then
+  mkdir -p packages/agent-runtime/dist
+  touch packages/agent-runtime/dist/index.mjs
+fi
+if [[ "$PWD" == */deploy-executor/source && "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]]; then
+  mkdir -p deploy/ack
+  printf '%s\n' 'export const productionPreflightProtocolVersion = 1;' > deploy/ack/template-model-preflight.mjs
+fi
 if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
 if [[ -n "$PNPM_REGISTRY_PROBE_PATH" ]]; then
   registry=$(PATH="$PNPM_REGISTRY_PROBE_PATH" HOME="$RUNNER_TEMP" XDG_CONFIG_HOME="$RUNNER_TEMP" pnpm config get registry) || exit $?
@@ -1069,7 +1525,13 @@ fi
 	stub(
 		"gh",
 		`case "$*" in
+*"/artifacts?name=deploy-plan-receipt-"*) path="\${@: -1}"; run="\${path#*actions/runs/}"; run="\${run%%/*}";
+  node -e 'process.stdout.write(JSON.stringify({artifacts:[require(process.argv[1])]}))' ${JSON.stringify(root)}/plan-artifact-"$run".json ;;
+*"actions/artifacts/"*"/zip") path="\${@: -1}"; id="\${path#*actions/artifacts/}"; cat ${JSON.stringify(root)}/"\${id%%/*}".zip ;;
 *"run download"*) dest="\${@: -1}"; if [[ "\${EXECUTION_DURING_DOWNLOAD:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi; while [[ "$1" != --name ]]; do shift; done; stem="\${2%-${sourceSha}-1}"; mkdir -p "$dest"; test ! -e "$dest/$stem.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/"$stem.jsonl" "$dest/" ;;
+*"git/ref/heads/main") printf '%s' '{"object":{"type":"commit","sha":"${retirementSource}"}}' ;;
+*"actions/workflows/deploy-production.yml") printf '%s' '{"id":2,"path":".github/workflows/deploy-production.yml"}' ;;
+*"actions/runs/41/attempts/1") printf '%s' '{"id":41,"run_attempt":1,"workflow_id":2,"head_sha":"${executorSha}","head_branch":"main","event":"workflow_dispatch"}' ;;
 *"/artifacts"*) if [[ "\${EXECUTION_DURING_METADATA:-}" == 1 ]]; then
     if test -f ${JSON.stringify(join(root, "metadata-read"))}; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
     touch ${JSON.stringify(join(root, "metadata-read"))}
@@ -1093,8 +1555,15 @@ esac`,
     else printf '%s\\trefs/heads/main\\n' "\${LATEST_ENV_SHA:-${remoteMain}}"; fi ;;
   clone) mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" ;;
   --no-replace-objects) case "$4" in
+        cat-file) [[ "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]] ;;
         ls-tree) if [[ "\${TEST_APP_COMPANION_MISSING:-}" != 1 ]]; then echo tracked; fi ;;
-        show) [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
+        show) ${
+					retirementFixture
+						? `if [[ "$5" == "${remoteMain}:agent-infra/environments/prod/legacy-preflight-retirement.json" ]]; then
+                printf '%s' '${JSON.stringify(retirementFixture.installation)}'; exit 0; fi`
+						: ""
+				}
+              [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
               if [[ "\${TEST_APP_COMPANION_EMPTY:-}" == 1 ]]; then exit 0; fi
               printf 'export const appPublication = true;\\n' ;;
         *) exit 5 ;;
@@ -1132,12 +1601,76 @@ esac`,
 	});
 	let stdout;
 	let stderr;
+	function uploadPlanArtifact(
+		runId = 42,
+		planPath = join(temp, "deploy-receipt.json"),
+	) {
+		const id = runId === 42 ? 84 : 100 + runId;
+		const archive = join(root, id + ".zip");
+		rmSync(archive, { force: true });
+		execFileSync("zip", ["-q", "-j", archive, planPath]);
+		const bytes = readFileSync(archive);
+		const digest = createHash("sha256").update(bytes).digest("hex");
+		writeFileSync(
+			join(root, "plan-artifact-" + runId + ".json"),
+			JSON.stringify({
+				id,
+				name: "deploy-plan-receipt-1",
+				expired: false,
+				size_in_bytes: bytes.length,
+				digest: `sha256:${digest}`,
+				workflow_run: {
+					id: runId,
+					repository_id: 1000,
+					head_repository_id: 1000,
+					head_sha: executorSha,
+					head_branch: "main",
+				},
+			}),
+		);
+		return {
+			PLANNED_ARTIFACT_ID: String(id),
+			PLANNED_ARTIFACT_DIGEST: digest,
+			GITHUB_REPOSITORY_ID: "1000",
+		};
+	}
+	function preflightPlan(extra) {
+		const directory = join(root, "ordinary-plan");
+		mkdirSync(directory, { recursive: true });
+		const path = join(directory, "deploy-receipt.json");
+		const reasons = (extra.PLANNED_REASONS ?? "").split(",").filter(Boolean);
+		writeFileSync(
+			path,
+			JSON.stringify({
+				schemaVersion: 1,
+				kind: "agent-infra-production-deploy",
+				phase: "plan",
+				command: "deploy",
+				passed: true,
+				run: { id: extra.GITHUB_RUN_ID ?? "42", attempt: "1" },
+				helmCommit: extra.PLANNED_HELM_COMMIT ?? helmSha,
+				sourceSha,
+				preflight: "required",
+				preflightTool: {
+					sourceSha: executorSha,
+					treeSha: executorTree,
+					protocolVersion: 1,
+				},
+				preflightMeasurementKeys: [
+					measurementTupleKey(fixtureMeasurementTuple),
+				],
+				approval: { required: reasons.length > 0, reasons },
+			}),
+		);
+		return uploadPlanArtifact(Number(extra.GITHUB_RUN_ID ?? "42"), path);
+	}
 	return {
 		env,
 		root,
 		recovery,
 		baseline,
 		clusterBaseline,
+		evaluationInputFile,
 		historyConfigMap,
 		historyMaterial,
 		replaceSettings: () => writeFileSync(settings, "future settings"),
@@ -1150,17 +1683,26 @@ esac`,
 		clearActiveExecution: () =>
 			rmSync(join(root, "new-execution"), { force: true }),
 		run: (phase, extra) => {
+			rmSync(join(temp, "deploy-executor", "source"), {
+				force: true,
+				recursive: true,
+			});
 			if (publicationAdministrator || publicationForward) {
 				rmSync(join(temp, "deploy-executor", "forward-candidate.yaml"), {
 					force: true,
 				});
-				rmSync(join(temp, "deploy-executor", "source"), {
-					force: true,
-					recursive: true,
-				});
 			}
+			const nativePlan =
+				phase === "apply" &&
+				extra?.DEPLOY_COMMAND === "deploy" &&
+				!extra.DEPLOY_RESUME &&
+				!extra.DEPLOY_PUBLICATION_PREPARE &&
+				!extra.DEPLOY_PUBLICATION_FORWARD &&
+				!extra.PLANNED_ARTIFACT_ID
+					? preflightPlan(extra)
+					: {};
 			const result = spawnSync(process.execPath, [executable, phase], {
-				env: env(extra),
+				env: env({ ...nativePlan, ...extra }),
 				encoding: "utf8",
 				...(publicationForward && {
 					timeout: forwardCodexDigest ? 150_000 : 90_000,
@@ -1216,40 +1758,7 @@ esac`,
 				.map((line) => JSON.parse(line)),
 		receipt: () =>
 			JSON.parse(readFileSync(join(temp, "deploy-receipt.json"), "utf8")),
-		uploadAdministratorPlan: (runId = 42) => {
-			const id = runId === 42 ? 84 : 100 + runId;
-			const archive = join(root, id + ".zip");
-			execFileSync("zip", [
-				"-q",
-				"-j",
-				archive,
-				join(temp, "deploy-receipt.json"),
-			]);
-			const bytes = readFileSync(archive);
-			const digest = createHash("sha256").update(bytes).digest("hex");
-			writeFileSync(
-				join(root, "plan-artifact-" + runId + ".json"),
-				JSON.stringify({
-					id,
-					name: "deploy-plan-receipt-1",
-					expired: false,
-					size_in_bytes: bytes.length,
-					digest: `sha256:${digest}`,
-					workflow_run: {
-						id: runId,
-						repository_id: 1000,
-						head_repository_id: 1000,
-						head_sha: executorSha,
-						head_branch: "main",
-					},
-				}),
-			);
-			return {
-				PLANNED_ARTIFACT_ID: String(id),
-				PLANNED_ARTIFACT_DIGEST: digest,
-				GITHUB_REPOSITORY_ID: "1000",
-			};
-		},
+		uploadAdministratorPlan: uploadPlanArtifact,
 		output: () =>
 			existsSync(join(root, "output"))
 				? readFileSync(join(root, "output"), "utf8")
@@ -1268,6 +1777,106 @@ const deployApply = {
 	PLANNED_HELM_COMMIT: helmSha,
 	APPROVAL_RESULT: "skipped",
 };
+
+test("the production CLI refuses retirement before mutation when approval or executor source is missing", (t) => {
+	const h = harness({ logStorage: true, retirementSource: otherSha });
+	t.after(h.cleanup);
+	const env = {
+		...deployApply,
+		DEPLOY_COMMAND: "retirement-apply",
+		DEPLOY_RETIREMENT_PLAN: `41/1/141/${"b".repeat(64)}`,
+		GITHUB_REPOSITORY_ID: "1000",
+		GITHUB_REPOSITORY_OWNER_ID: "99",
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_WORKFLOW_REF:
+			"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+	};
+	assert.equal(h.run("apply", env), 1);
+	assert.match(h.receipt().error, /RETIREMENT_APPROVAL_REQUIRED/u);
+	assert.equal(h.run("plan", env), 1);
+	assert.match(h.receipt().error, /RETIREMENT_EXECUTOR_CHANGED/u);
+	assert.deepEqual(h.calls(), []);
+	assert.equal(h.toolCalls(), "");
+	assert.doesNotMatch(h.kubeCalls(), / (?:apply|patch|delete|exec) /u);
+	assert.equal(h.logCalls(), "");
+});
+
+test("the production Plan CLI rejects a different running image with the approved image in Pod spec", (t) => {
+	const installation = {
+		clusterUid: "11111111-1111-4111-8111-111111111111",
+		namespaceUid: "22222222-2222-4222-8222-222222222222",
+		installationId: "33333333-3333-4333-8333-333333333333",
+	};
+	const namespace = (name, uid) => ({
+		kind: "Namespace",
+		metadata: {
+			name,
+			uid,
+			resourceVersion: "1",
+			labels: {
+				"agent-infra.agora.io/bootstrap-id": installation.installationId,
+			},
+		},
+	});
+	const h = harness({
+		retirementFixture: {
+			installation,
+			system: namespace("kube-system", installation.clusterUid),
+			namespace: namespace("agent-infra", installation.namespaceUid),
+			pod: {
+				kind: "Pod",
+				metadata: {
+					name: "ack-preflight-opencode-cb3df379",
+					namespace: "agent-infra",
+					uid: "47d9b405-5897-4340-9419-c7e81b54108c",
+					resourceVersion: "1",
+					labels: {
+						"agent-infra.validation-owner":
+							"cb3df379-df23-4797-9c95-bd07990116bd",
+						"agent-infra.validation-source":
+							"c6620f15744df7c2be01cdb2d0b142521b6df0f7",
+						"agent-infra.validation-scope": "isolated-template-real-model",
+					},
+				},
+				spec: {
+					containers: [
+						{
+							name: "runtime",
+							image:
+								"example.invalid/runtime@sha256:b2a2d645952e48f91622ed3f0db256dcbba2a8d88e2e3f2ded0d2d8131cc164c",
+						},
+					],
+				},
+				status: {
+					containerStatuses: [
+						{
+							name: "runtime",
+							ready: true,
+							state: { running: {} },
+							imageID: `example.invalid/runtime@sha256:${"f".repeat(64)}`,
+						},
+					],
+				},
+			},
+		},
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "retirement-plan",
+			DEPLOY_RETIREMENT_TARGET: "opencode",
+			GITHUB_REPOSITORY_ID: "1000",
+			GITHUB_REPOSITORY_OWNER_ID: "99",
+			GITHUB_EVENT_NAME: "workflow_dispatch",
+			GITHUB_WORKFLOW_REF:
+				"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /RETIREMENT_IMAGE_UNCONFIRMED/u);
+	assert.doesNotMatch(h.kubeCalls(), / (?:apply|patch|delete|exec) /u);
+	assert.deepEqual(h.calls(), []);
+});
 
 test("the real deploy CLI refuses recovery with missing original evidence before any deployment steps", (t) => {
 	const h = harness({ acceptance: true, liveVersion: "v1.2.3" });
@@ -2065,6 +2674,63 @@ test("#4630 verification keeps the current history location when restoring old e
 	assert.equal(h.receipt().revisionBefore, 112);
 });
 
+test("standalone verify loads the protected Session recovery helper for a dual-compute release", (t) => {
+	const h = harness({
+		sessionRecoveryManifest: sessionHistorySnapshot("eci").manifest,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "verify",
+			CHECK_SESSION_RECOVERY_VERIFY: "1",
+			CHECK_ACS_PREFLIGHT_RUNTIME: "1",
+			AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: otherSha,
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.deepEqual(h.calls(), ["deploy.sh prod verify"]);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/rollback-evidence|patch secret production-/u,
+	);
+
+	const ordinary = harness({
+		sessionRecoveryManifest: sessionHistorySnapshot("eci", {
+			retainBoth: false,
+		}).manifest,
+	});
+	t.after(ordinary.cleanup);
+	assert.equal(
+		ordinary.run("plan", { DEPLOY_COMMAND: "verify" }),
+		0,
+		ordinary.receipt().error,
+	);
+	assert.doesNotMatch(ordinary.toolCalls(), /@agent-infra\/platform-core/u);
+});
+
+test("diff prepares the protected helper before asking for a dual-compute candidate's cache status", (t) => {
+	const h = harness({
+		historyManifest: sessionHistorySnapshot("eci").manifest,
+		preflightReady: false,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "diff",
+			CHECK_SESSION_RECOVERY_VERIFY: "1",
+			AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: otherSha,
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.deepEqual(h.calls(), [
+		"deploy.sh prod gate --preflight-pending --output " +
+			join(h.env().RUNNER_TEMP, "deploy-executor", "gate.json"),
+	]);
+	assert.doesNotMatch(h.kubeCalls(), /patch secret production-/u);
+});
+
 test("#4630 dedicated history must exist before status, rollback or a tagged installation", (t) => {
 	for (const input of [
 		{ DEPLOY_COMMAND: "status" },
@@ -2186,23 +2852,1180 @@ test("partial import compares deployed template bytes before reusing current mea
 	});
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 1);
+	const calls = h.calls();
+	const attempt = "deploy.sh prod preflight";
 	assert.deepEqual(
-		h.calls().map((call) => call.split(" ")[2]),
-		["gate", "gate", "preflight"],
+		calls.filter((call) => !call.startsWith("deploy.sh prod gate ")),
+		[attempt],
+	);
+	assert.ok(
+		calls
+			.slice(0, calls.indexOf(attempt))
+			.some((call) =>
+				call.startsWith("deploy.sh prod gate --preflight-pending "),
+			),
+	);
+	assert.match(
+		h.receipt().error,
+		/DEPLOY_STEP_FAILED: template preflight failed/u,
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
 	);
 });
 
-test("an ACS capacity archive belongs to the same deployed placement on a later verify", (t) => {
-	const h = harness({ acceptance: true, acsSession: true });
+test("Plan fixes the protected tool separately from a published App without an IPC runner", (t) => {
+	const h = harness({ acceptance: true, preflightReady: false });
 	t.after(h.cleanup);
-	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
-	assert.equal(h.receipt().preflight, "import");
 	assert.equal(
-		h.run("plan", { DEPLOY_COMMAND: "verify" }),
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	assert.deepEqual(h.receipt().preflightMeasurementKeys, [
+		measurementTupleKey(fixtureMeasurementTuple),
+	]);
+	assert.equal(h.receipt().sourceSha, sourceSha);
+	assert.deepEqual(h.receipt().preflightTool, {
+		sourceSha: executorSha,
+		treeSha: executorTree,
+		protocolVersion: 1,
+	});
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+	const artifact = h.uploadAdministratorPlan();
+	assert.equal(
+		h.run("apply", { ...deployApply, ...artifact, LEGACY_PREFLIGHT_APP: "1" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().preflight, "measured");
+	assert.ok(h.calls().includes("deploy.sh prod preflight"));
+});
+
+for (const scenario of [
+	"probe",
+	"unavailable-first",
+	"unavailable-last",
+	"failed",
+	"cancelled",
+	"running",
+	"running-forced-retained",
+	"success-revoked",
+	"history-changed",
+	"history-valid",
+]) {
+	test(`production CLI guards changed baseline while recovering an original operation (${scenario})`, (t) => {
+		const probeOnly = [
+			"probe",
+			"unavailable-first",
+			"unavailable-last",
+		].includes(scenario);
+		const forcedRetained = scenario === "running-forced-retained";
+		const revokeAfterPlan = scenario === "success-revoked";
+		const withHistory = scenario.startsWith("history-");
+		const successful = withHistory || revokeAfterPlan;
+		const h = harness({
+			acceptance: true,
+			preflightReady: forcedRetained,
+			...(forcedRetained && { capacity: "{ }", projectionRetainedMisses: 0 }),
+			...(withHistory && {
+				historyInput: historyEnvelope,
+				historyManifest: renderHistory(),
+			}),
+		});
+		t.after(h.cleanup);
+		const target = forcedRetained
+			? projectionGroups.retained[1]
+			: fixtureMeasurementTuple;
+		const unavailable = { ...target, configurationHash: "f".repeat(64) };
+		const tuples = forcedRetained
+			? [...projectionGroups.current, ...projectionGroups.retained]
+			: scenario === "unavailable-first"
+				? [unavailable, target]
+				: scenario === "unavailable-last"
+					? [target, unavailable]
+					: [target];
+		const env = {
+			...deployApply,
+			ORIGINAL_PREFLIGHT_TUPLES: JSON.stringify(tuples),
+		};
+		const baseline = JSON.stringify({
+			type: "Opaque",
+			metadata: { resourceVersion: "7" },
+			data: {
+				"files.json": Buffer.from(
+					JSON.stringify({
+						"config/api/key": syntheticSecret.toString("base64"),
+						"material/key": "b2xk",
+						"secrets.json": encodedManifest,
+					}),
+				).toString("base64"),
+			},
+		});
+		writeFileSync(h.clusterBaseline, baseline);
+		const tool = {
+			sourceSha: executorSha,
+			treeSha: executorTree,
+			protocolVersion: 1,
+		};
+		const originalPlan = join(h.env().RUNNER_TEMP, "deploy-receipt.json");
+		writeFileSync(
+			originalPlan,
+			JSON.stringify({
+				kind: "agent-infra-production-deploy",
+				schemaVersion: 1,
+				phase: "plan",
+				command: "deploy",
+				passed: true,
+				run: { id: "41", attempt: "1" },
+				sourceSha,
+				preflightTool: tool,
+				preflightMeasurementKeys: tuples.map(measurementTupleKey),
+				approval: { required: false, reasons: [] },
+			}),
+		);
+		const prior = h.uploadAdministratorPlan(41, originalPlan);
+		const podName = "fixture-original-readable";
+		const podUid = "original-pod-uid";
+		const configuration = JSON.stringify({
+			configVersion: "fixture-runtime-config",
+		});
+		const publicKey = "fixture-public-key";
+		const dataDirectory = "/var/lib/agent-runtime";
+		const labels = {
+			"agent-infra.validation-source": sourceSha,
+			"agent-infra.validation-scope": "isolated-template-real-model",
+			"agent-infra.validation-owner": podName,
+		};
+		const pod = {
+			metadata: {
+				name: podName,
+				uid: podUid,
+				namespace: "agent-infra",
+				labels,
+			},
+			spec: {
+				nodeName: "fixture-original-node",
+				containers: [
+					{
+						name: "runtime",
+						image: `runtime@${target.imageDigest}`,
+						env: [
+							{ name: "AGENT_INFRA_RUNTIME_DATA_DIR", value: dataDirectory },
+							{
+								name: "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY",
+								value: publicKey,
+							},
+							{
+								name: "AGENT_INFRA_RUNTIME_MODEL_CONFIG",
+								value: configuration,
+							},
+							{
+								name: "AGENT_INFRA_RUNTIME_SERVICE_TOKEN",
+								valueFrom: {
+									secretKeyRef: { name: podName, key: "service-token" },
+								},
+							},
+						],
+					},
+				],
+			},
+			status: {
+				containerStatuses: [
+					{
+						name: "runtime",
+						imageID: `runtime@${target.imageDigest}`,
+						ready: true,
+						restartCount: 0,
+					},
+				],
+			},
+		};
+		writeFileSync(join(h.root, "original-probe-pod.json"), JSON.stringify(pod));
+		const submittedAt = Date.now() - 100;
+		const completedAt = submittedAt + 50;
+		const resources = {
+			node: { metadata: { name: pod.spec.nodeName, uid: "original-node-uid" } },
+			pvc: {
+				metadata: { ...pod.metadata, uid: "original-pvc-uid" },
+				spec: {
+					accessModes: ["ReadWriteOnce"],
+					storageClassName: "standard",
+					volumeName: "original-volume",
+					resources: { requests: { storage: "1Gi" } },
+				},
+				status: { phase: "Bound", capacity: { storage: "1Gi" } },
+			},
+			account: {
+				metadata: { ...pod.metadata, uid: "original-account-uid" },
+				automountServiceAccountToken: false,
+			},
+			network: {
+				metadata: { ...pod.metadata, uid: "original-network-uid" },
+				spec: { podSelector: { matchLabels: labels } },
+			},
+		};
+		const limits = { cpu: "100m", memory: "64Mi" };
+		const containerResources = {
+			requests: { cpu: "10m", memory: "32Mi" },
+			limits,
+		};
+		const encode = (value) =>
+			Buffer.from(JSON.stringify(value)).toString("base64");
+		const capacity = encode({
+			schemaVersion: 1,
+			scope: "ack-runtime-capacity",
+			sourceCommit: target.appSource,
+			imageDigest: target.imageDigest,
+			resourceConfigurationHash: target.resourceHash,
+			transport: target.transport,
+			computeInstanceId: "eci-fixture-original",
+			observedResources: containerResources,
+			observedContainerResources: ["runtime", "pi-paseo"].map((name) => ({
+				name,
+				resources: containerResources,
+			})),
+			storageClassName: "standard",
+			storageSize: "1Gi",
+			networkDataplaneVerified: false,
+			resourceCosts: {
+				cpuMillis: 100,
+				memoryBytes: 67108864,
+				storageBytes: 1073741824,
+			},
+			...Object.fromEntries(
+				Object.entries({
+					pvcUidSha256: resources.pvc.metadata.uid,
+					serviceAccountUidSha256: resources.account.metadata.uid,
+					networkPolicyUidSha256: resources.network.metadata.uid,
+					networkPolicySpecSha256: JSON.stringify(resources.network.spec),
+				}).map(([key, value]) => [
+					key,
+					createHash("sha256").update(value).digest("hex"),
+				]),
+			),
+		});
+		const ownershipJournal = {
+			schemaVersion: 1,
+			kind: "ack-template-owned-resources",
+			namespace: "agent-infra",
+			templateId: target.templateId,
+			sourceCommit: target.appSource,
+			imageDigest: target.imageDigest,
+			owner: podName,
+			resources: [
+				["Pod", podUid],
+				["Secret", "original-secret-uid"],
+				["PersistentVolumeClaim", resources.pvc.metadata.uid],
+				["ServiceAccount", resources.account.metadata.uid],
+				["NetworkPolicy", resources.network.metadata.uid],
+			].map(([kind, uid]) => ({ kind, uid, name: podName, state: "created" })),
+		};
+		const ownership = encode(ownershipJournal);
+		for (const [kind, resource] of Object.entries(resources))
+			writeFileSync(
+				join(h.root, `original-${kind}.json`),
+				JSON.stringify(resource),
+			);
+		const observation = {
+			hostSessionRef: "original-host",
+			status:
+				probeOnly || successful
+					? "completed"
+					: forcedRetained
+						? "running"
+						: scenario,
+			...(successful && {
+				success: {
+					completedAt,
+					cursorSha256: "3".repeat(64),
+					replySha256: createHash("sha256")
+						.update(templatePreflightExpectedReply)
+						.digest("hex"),
+					modelOperationRefs: ["5".repeat(64)],
+					nativeTelemetryModelIds: ["fixture-model"],
+				},
+			}),
+		};
+		writeFileSync(
+			join(h.root, "original-readback.json"),
+			JSON.stringify(observation),
+		);
+		const record = (readable) => ({
+			legacy: {
+				boundaryRef: "fixture-cutover",
+				evidenceSha256: "3".repeat(64),
+				outcome: "no-prior-attempt",
+			},
+			attempt: {
+				reservationRef: readable ? "readable-probe" : "unavailable-probe",
+				origin: {
+					run: "41",
+					attempt: "1",
+					planSha256: prior.PLANNED_ARTIFACT_DIGEST,
+					principalRef: "fixture",
+					authorizationRevision: createHash("sha256")
+						.update(JSON.stringify(["fixture-deployer", ["fixture-deploy"]]))
+						.digest("hex"),
+					validationId: "original-validation",
+					approvalRef: null,
+					evidenceRef: "original-evidence",
+					tool,
+				},
+				receiverProbe: {
+					actual: {
+						podName: readable ? podName : "fixture-original-unavailable",
+						podUid,
+						validationSessionId: "original-session",
+						operationId: "original-probe",
+						requestDigest: "4".repeat(64),
+						recovery: {
+							principalId: "original-principal",
+							agentId: "original-agent",
+							turnId: "original-turn",
+							generation: 1,
+							authorizationRecordId: "original-authority",
+							runtimeOperationDigest: "a".repeat(43),
+							...(successful && {
+								success: {
+									configurationRevision: "fixture-revision",
+									modelId: "fixture-model",
+									modelOptionId: "fixture:model",
+									reasoningLevel: "high",
+									runtimeConfigVersion: "fixture-runtime-config",
+									submittedAt,
+									podSha256: preflightRuntimePodHash(pod),
+									capacityLayoutSha256: capacityLayoutSha256(pod, resources),
+									runtimeModuleSha256: "0".repeat(64),
+									capacity,
+									ownership,
+								},
+							}),
+							authorizationSha256: protectedRuntimeAuthorization({
+								podUid,
+								podName,
+								secretUid: "original-secret-uid",
+								dataDirectory,
+								publicKey,
+								configuration,
+							}),
+						},
+					},
+				},
+			},
+		});
+		const dataField = "measurement-attempts.v1.gz";
+		const records = Object.fromEntries(
+			tuples.map((tuple) => {
+				const entry = record(tuple === target);
+				if (forcedRetained && tuple !== target)
+					return [measurementTupleKey(tuple), { legacy: entry.legacy }];
+				if (!probeOnly) {
+					const { actual } = entry.attempt.receiverProbe;
+					entry.attempt.receiverProbe = {
+						actual: { ...actual, operationId: "rejected-probe" },
+						denialSha256: "7".repeat(64),
+					};
+					entry.attempt.submission = {
+						actual: { ...actual, operationId: "original-measurement" },
+						ref: "original-submission",
+					};
+				}
+				if (withHistory || forcedRetained) {
+					entry.attempt.submission.accepted = {
+						hostSessionRef: observation.hostSessionRef,
+						evidenceSha256: "6".repeat(64),
+					};
+				}
+				if (withHistory) {
+					const { submission } = entry.attempt;
+					const candidate = encode({
+						sourceCommit: target.appSource,
+						imageDigest: target.imageDigest,
+						executionId: submission.actual.operationId,
+						status: "passed",
+						validUntil: Date.now() + 60_000,
+					});
+					const terminalCapacity = encode({
+						...JSON.parse(Buffer.from(capacity, "base64")),
+						terminalStatus: "completed",
+						submittedAt,
+						completedAt,
+						maximumConcurrentExecutions: 1,
+						modelOperationCount: 1,
+						replyMatched: true,
+					});
+					submission.evidence = {
+						candidate,
+						capacity: terminalCapacity,
+						model: encode({
+							schemaVersion: 1,
+							scope: "isolated-template-real-model",
+							terminalStatus: "completed",
+						}),
+						validation: encode({
+							schemaVersion: 3,
+							executionId: submission.actual.operationId,
+							status: "passed",
+						}),
+						ownership: encode({
+							...ownershipJournal,
+							resources: ownershipJournal.resources.slice(0, 2),
+						}),
+					};
+				}
+				return [measurementTupleKey(tuple), entry];
+			}),
+		);
+		writeFileSync(
+			join(h.root, "cache.json"),
+			JSON.stringify({
+				metadata: { resourceVersion: "1" },
+				data: {
+					[dataField]: gzipSync(
+						JSON.stringify({ schemaVersion: 1, records }),
+					).toString("base64"),
+				},
+			}),
+		);
+		assert.equal(h.run("plan", env), 0, h.receipt().error);
+		assert.equal(
+			h.receipt().preflightReconcileOnly,
+			successful ? undefined : true,
+		);
+		assert.equal(
+			h.receipt().preflightRecheckOriginal,
+			successful ? true : undefined,
+		);
+		if (revokeAfterPlan)
+			assert.match(
+				h.kubeCalls(),
+				/get networkpolicy fixture-original-readable/u,
+			);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/patch secret production-preflight-results/u,
+		);
+		if (withHistory) {
+			const planned = h.output().match(/^history_receipt_plan=(.*)$/mu)?.[1];
+			assert(planned);
+			const artifact = h.uploadAdministratorPlan();
+			const priorCalls = h.kubeCalls().length;
+			const before = h.resultSecret();
+			const changed = scenario === "history-changed";
+			if (changed) writeFileSync(h.historyMaterial, `${historyEnvelope} `);
+			assert.equal(
+				h.run("apply", {
+					...env,
+					...artifact,
+					PLANNED_HISTORY_RECEIPT: planned,
+					...(changed ? {} : { FAIL_BASELINE_WRITE: "1" }),
+				}),
+				1,
+			);
+			const applyCalls = h.kubeCalls().slice(priorCalls);
+			assert.equal(readFileSync(h.clusterBaseline, "utf8"), baseline);
+			assert.equal(existsSync(h.historyConfigMap), false);
+			assert.ok(
+				!h
+					.calls()
+					.some((call) =>
+						/ prod (?:deploy|preflight(?:-retained)?)$/u.test(call),
+					),
+			);
+			if (changed) {
+				assert.match(h.receipt().error, /DEPLOY_HISTORY_RECEIPT_INVALID/u);
+				assert.doesNotMatch(
+					applyCalls,
+					/delete --raw [^\n]*fixture-original-readable|--field-manager=secret-baseline|patch secret production-preflight-results/u,
+				);
+				assert.deepEqual(h.resultSecret(), before);
+			} else {
+				assert.match(
+					applyCalls,
+					/connection-historical-revocation-receipt-bundle-v1[\s\S]*delete --raw [^\n]*fixture-original-readable[\s\S]*patch secret production-preflight-results[\s\S]*--field-manager=secret-baseline/u,
+				);
+				const saved = JSON.parse(
+					gunzipSync(Buffer.from(h.resultSecret().data[dataField], "base64")),
+				);
+				const cleanup =
+					saved.records[measurementTupleKey(target)].attempt.submission.cleanup;
+				assert.ok(
+					JSON.parse(Buffer.from(cleanup, "base64")).resources.every(
+						(resource) => resource.state === "absent",
+					),
+				);
+			}
+			return;
+		}
+		const artifact = h.uploadAdministratorPlan();
+		if (forcedRetained) {
+			const readQueries = () =>
+				readFileSync(join(h.root, "original-queries"), "utf8")
+					.trim()
+					.split("\n")
+					.map(JSON.parse);
+			const originalQuery = {
+				operationId: "original-measurement",
+				sessionId: "original-session",
+				hostSessionRef: "original-host",
+				operationDigest: "a".repeat(43),
+				authorizationRecordId: "original-authority",
+			};
+			const assertOriginalQueries = (count) => {
+				const queries = readQueries();
+				assert.equal(queries.length, count);
+				for (const query of queries)
+					assert.deepEqual(
+						Object.fromEntries(
+							Object.keys(originalQuery).map((key) => [key, query[key]]),
+						),
+						originalQuery,
+					);
+			};
+			const plannedKeys = tupleKeys(tuples);
+			assert.equal(
+				projectionEvents(h).find(({ command }) => command === "cache-status")
+					.status.measurementTuples.length,
+				0,
+			);
+			assert.deepEqual(h.receipt().preflightMeasurementKeys, plannedKeys);
+			assertOriginalQueries(1);
+			const before = h.resultSecret();
+			assert.equal(h.run("apply", { ...env, ...artifact }), 1);
+			assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED/u);
+			assert.deepEqual(h.receipt().preflightMeasurementKeys, plannedKeys);
+			assertOriginalQueries(2);
+			assert.deepEqual(h.resultSecret(), before);
+			assert.equal(readFileSync(h.clusterBaseline, "utf8"), baseline);
+			assert.doesNotMatch(
+				h.kubeCalls(),
+				/patch secret production-preflight-results|--field-manager=secret-baseline|create jobs?\b/u,
+			);
+			assert.ok(
+				!projectionEvents(h).some(
+					({ command }) => command === "synthetic-measurement",
+				),
+			);
+			assert.ok(
+				!h
+					.calls()
+					.some((call) =>
+						/ prod (?:deploy|preflight(?:-retained)?)$/u.test(call),
+					),
+			);
+			return;
+		}
+		assert.equal(
+			h.run("apply", {
+				...env,
+				...artifact,
+				...(revokeAfterPlan && { ORIGINAL_READBACK_UNAVAILABLE: "1" }),
+				...(scenario === "running" && { ORIGINAL_CAS_REPLY_LOST: "1" }),
+			}),
+			1,
+		);
+		assert.equal(
+			h.receipt().preflightReconcileOnly,
+			revokeAfterPlan ? undefined : true,
+		);
+		assert.equal(readFileSync(h.clusterBaseline, "utf8"), baseline);
+		assert.doesNotMatch(h.kubeCalls(), /--field-manager=secret-baseline/u);
+		assert.equal(
+			h.kubeCalls().match(/patch secret production-preflight-results/gu)
+				?.length,
+			revokeAfterPlan ? undefined : probeOnly || scenario === "running" ? 1 : 2,
+		);
+		assert.ok(
+			!h
+				.calls()
+				.some((call) =>
+					/ prod (?:deploy|preflight(?:-retained)?)$/u.test(call),
+				),
+		);
+		const stored = JSON.parse(
+			gunzipSync(Buffer.from(h.resultSecret().data[dataField], "base64")),
+		);
+		const attempt = stored.records[measurementTupleKey(target)].attempt;
+		if (revokeAfterPlan) {
+			assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED/u);
+			assert.deepEqual(attempt, records[measurementTupleKey(target)].attempt);
+		} else {
+			const original = probeOnly ? attempt.receiverProbe : attempt.submission;
+			assert.equal(original.accepted.hostSessionRef, "original-host");
+			assert.equal(
+				original.terminal?.outcome,
+				scenario === "running" ? undefined : observation.status,
+			);
+			if (probeOnly) assert.equal(attempt.submission, undefined);
+			else assert.equal(attempt.submission.evidence, undefined);
+		}
+		if (tuples.length > 1) {
+			assert.match(h.kubeCalls(), /get pod fixture-original-unavailable/u);
+			assert.deepEqual(
+				stored.records[measurementTupleKey(unavailable)],
+				records[measurementTupleKey(unavailable)],
+			);
+		}
+	});
+}
+const evaluationReference = {
+	namespace: "agent-infra",
+	bindingId: "12345678-1234-4234-8234-123456789012",
+	runtimeSecretName: "agent-infra-evaluation-storage",
+	enabled: false,
+};
+const evaluationRuntime =
+	JSON.stringify({
+		schemaVersion: 1,
+		namespace: evaluationReference.namespace,
+		bindingId: evaluationReference.bindingId,
+		accessKeyId: "eval-" + "0".repeat(32),
+		secretAccessKey: "A".repeat(43),
+	}) + "\n";
+const evaluationDigest = createHash("sha256")
+	.update(evaluationRuntime)
+	.digest("hex");
+const evaluationSourceUid = "12345678-1234-4234-8234-123456789014";
+
+test("the production Plan refuses a declared Eval input when its protected field is missing", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	writeFileSync(
+		join(h.baseline, "secrets.json"),
+		JSON.stringify({
+			...JSON.parse(materialManifest),
+			evaluationStorageInput: {
+				...evaluationReference,
+				sha256: evaluationDigest,
+			},
+		}),
+	);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
+	assert.match(h.receipt().error, /DEPLOY_EVALUATION_INPUT_MISSING/u);
+	assert.match(
+		h.kubeCalls(),
+		/get secret production-deployer -o jsonpath=\{\.metadata\.uid\}.*\{\.data\.evaluation-storage-runtime-v1\}/u,
+	);
+	assert.doesNotMatch(h.kubeCalls(), /--field-manager=secret-baseline/u);
+});
+
+function declareEvaluation(h, enabled = false, reference = {}) {
+	writeFileSync(
+		join(h.baseline, "secrets.json"),
+		JSON.stringify({
+			...JSON.parse(materialManifest),
+			evaluationStorageInput: {
+				...evaluationReference,
+				sha256: evaluationDigest,
+				enabled,
+				...reference,
+			},
+		}),
+	);
+	writeFileSync(h.evaluationInputFile, evaluationRuntime);
+}
+
+test("production Eval deploy stages the retained Secret and then renders the same bytes for both consumers", (t) => {
+	for (const enabled of [false, true]) {
+		const h = harness({ evaluationStaged: enabled });
+		t.after(h.cleanup);
+		declareEvaluation(h, enabled);
+		assert.equal(
+			h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+			0,
+			h.receipt().error,
+		);
+		const receipt = h.receipt().evaluationStorageInput;
+		assert.deepEqual(receipt, {
+			...evaluationReference,
+			enabled,
+			sha256: evaluationDigest,
+			sourceUid: evaluationSourceUid,
+		});
+		const artifact = h.uploadAdministratorPlan();
+		assert.equal(
+			h.run("apply", { ...deployApply, ...artifact }),
+			0,
+			h.receipt().error,
+		);
+		assert.deepEqual(h.receipt().evaluationStorageInput, receipt);
+		assert.ok(h.calls().includes("deploy.sh prod deploy"));
+		const baseline = JSON.parse(readFileSync(h.clusterBaseline));
+		const files = JSON.parse(
+			gunzipSync(Buffer.from(baseline.data["files.gz"], "base64")),
+		);
+		assert.deepEqual(
+			Object.keys(files).filter((path) => path.includes("evaluation")),
+			[],
+		);
+		assert.doesNotMatch(
+			JSON.stringify(files) +
+				JSON.stringify(h.receipt()) +
+				h.stdout() +
+				h.stderr() +
+				h.kubeCalls(),
+			/AAAAAAAAAAAAAA|test-only-baseline-marker/u,
+		);
+		const exec = join(h.env().RUNNER_TEMP, "deploy-executor");
+		for (const path of [
+			join(exec, "preflight-worker.yaml"),
+			join(exec, "output.log"),
+		])
+			assert.ok(
+				!readFileSync(path, "utf8").includes(
+					Buffer.from(evaluationRuntime).toString("base64"),
+				),
+				path,
+			);
+		assert.ok(
+			!JSON.stringify(files).includes(
+				Buffer.from(evaluationRuntime).toString("base64"),
+			),
+		);
+	}
+});
+
+test("production Eval refuses wrong binding, digest, denied or truncated source and missing renderer before writes", (t) => {
+	const bindingId = "12345678-1234-4234-8234-123456789013";
+	for (const [name, reference, body, env, expected] of [
+		[
+			"binding",
+			{
+				sha256: createHash("sha256")
+					.update(
+						evaluationRuntime.replace(evaluationReference.bindingId, bindingId),
+					)
+					.digest("hex"),
+			},
+			evaluationRuntime.replace(evaluationReference.bindingId, bindingId),
+			{},
+			"INPUT_INVALID",
+		],
+		[
+			"digest",
+			{ sha256: "0".repeat(64) },
+			evaluationRuntime,
+			{},
+			"INPUT_INVALID",
+		],
+		[
+			"permission",
+			{},
+			evaluationRuntime,
+			{ EVAL_DENIED: "1" },
+			"INPUT_UNAVAILABLE",
+		],
+		["truncation", {}, evaluationRuntime.slice(0, -2), {}, "INPUT_INVALID"],
+		[
+			"renderer",
+			{},
+			evaluationRuntime,
+			{ EVAL_IGNORE_RENDERER: "1" },
+			"RENDER_INVALID",
+		],
+		[
+			"no staging",
+			{ enabled: true },
+			evaluationRuntime,
+			{},
+			"STAGING_MISMATCH",
+		],
+	]) {
+		const h = harness();
+		t.after(h.cleanup);
+		declareEvaluation(h, false, reference);
+		writeFileSync(h.evaluationInputFile, body);
+		assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy", ...env }), 1, name);
+		assert.match(
+			h.receipt().error,
+			new RegExp("DEPLOY_EVALUATION_" + expected),
+		);
+		assert.doesNotMatch(
+			h.stdout() + h.stderr() + JSON.stringify(h.receipt()),
+			/sensitive-kubectl-diagnostic|AAAAAAAAAAAAAA/u,
+		);
+		assert.ok(!existsSync(h.clusterBaseline), name);
+	}
+});
+
+test("production Eval Apply rejects material drift after Plan and source drift at the first write fence", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	declareEvaluation(h);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	const artifact = h.uploadAdministratorPlan();
+	writeFileSync(h.evaluationInputFile, evaluationRuntime.trimEnd());
+	assert.equal(h.run("apply", { ...deployApply, ...artifact }), 1);
+	assert.match(h.receipt().error, /DEPLOY_EVALUATION_INPUT_INVALID/u);
+	assert.ok(!existsSync(h.clusterBaseline));
+	writeFileSync(h.evaluationInputFile, evaluationRuntime);
+	const planReads = h
+		.kubeCalls()
+		.match(/evaluation-storage-runtime-v1/gu).length;
+	assert.equal(
+		h.run("apply", { ...deployApply, ...artifact, EVAL_DRIFT_AT_GATE: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_EVALUATION_INPUT_MOVED/u);
+	assert.equal(
+		h.kubeCalls().match(/evaluation-storage-runtime-v1/gu).length,
+		planReads + 2,
+	);
+	assert.ok(!existsSync(h.clusterBaseline));
+	assert.ok(!h.calls().includes("deploy.sh prod deploy"));
+});
+
+test("production Eval rejects both legacy role file layouts before baseline publication", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const roles = ["config/api", `release-config/${sourceSha}/worker`];
+	for (const prefix of roles) {
+		const path = join(h.baseline, prefix, "evaluation-storage-runtime.json");
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, evaluationRuntime);
+		for (const declared of [false, true]) {
+			if (declared) declareEvaluation(h);
+			for (const phase of ["plan", "apply"]) {
+				assert.equal(h.run(phase, deployApply), 1, `${phase}: ${prefix}`);
+				assert.match(h.receipt().error, /EVALUATION_LEGACY_MATERIAL/u);
+				assert.ok(!existsSync(h.clusterBaseline));
+			}
+		}
+		writeFileSync(join(h.baseline, "secrets.json"), materialManifest);
+		rmSync(path);
+	}
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/evaluation-storage-runtime-v1|--field-manager=secret-baseline/u,
+	);
+});
+
+test("production Eval refuses a legacy staged Secret without the protected declaration", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const path = join(h.baseline, "material", "legacy-runtime");
+	writeFileSync(path, evaluationRuntime);
+	const original = JSON.parse(materialManifest);
+	const baseline = join(h.baseline, "secrets.json");
+	writeFileSync(
+		baseline,
+		JSON.stringify({
+			items: {
+				...original.items,
+				"legacy-storage": {
+					keys: { "runtime.json": "material/legacy-runtime" },
+				},
+			},
+		}),
+	);
+	for (const phase of ["plan", "apply"]) {
+		assert.equal(h.run(phase, deployApply), 1);
+		assert.match(h.receipt().error, /EVALUATION_LEGACY_MATERIAL/u);
+	}
+	assert.ok(!existsSync(h.clusterBaseline));
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/evaluation-storage-runtime-v1|--field-manager=secret-baseline/u,
+	);
+
+	writeFileSync(path, '{"type":"unrelated-runtime-settings"}');
+	assert.equal(h.run("plan", deployApply), 0, h.receipt().error);
+});
+
+test("production Eval rejects a custom staged Secret with truncated material from the actual Helm overlays", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const app = join(h.baseline, "../..");
+	const name = "arbitrary-runtime-stage";
+	const truncated = Buffer.from(evaluationRuntime.slice(0, -12)).toString(
+		"base64",
+	);
+	const base = join(app, "values-prod.yaml");
+	const generic = join(app, "values-generic-chart-prod.yaml");
+	const generated = join(h.root, "generated.json");
+	writeFileSync(
+		base,
+		JSON.stringify({
+			evaluationStorage: {
+				enabled: false,
+				bindingId: evaluationReference.bindingId,
+			},
+		}),
+	);
+	writeFileSync(
+		generic,
+		`evaluationStorage:\n  <<: &binding { runtimeSecretName: ${name} }\n`,
+	);
+	writeFileSync(
+		generated,
+		JSON.stringify({
+			chartSecrets: {
+				enabled: true,
+				items: { [name]: { data: { "runtime.json": truncated } } },
+			},
+		}),
+	);
+	const candidate = execFileSync(
+		"helm",
+		[
+			"template",
+			"agent-infra",
+			new URL("../deploy/ack/chart", import.meta.url).pathname,
+			"-n",
+			"agent-infra-helm-history",
+			"--kube-version",
+			"v1.36.1",
+			"-f",
+			base,
+			"-f",
+			generic,
+			"-f",
+			generated,
+			"--set-string",
+			"workloadNamespace=agent-infra",
+		],
+		{ encoding: "utf8" },
+	);
+	assert.ok(
+		parseAllDocuments(candidate).some((doc) => {
+			const value = doc.toJS();
+			return (
+				value?.kind === "Secret" &&
+				value.metadata?.name === name &&
+				value.data?.["runtime.json"] === truncated
+			);
+		}),
+	);
+	writeFileSync(join(h.root, "history-manifest"), candidate);
+	const originalBase = readFileSync(base);
+	writeFileSync(base, "{}");
+	assert.equal(h.run("plan", deployApply), 1);
+	assert.match(h.receipt().error, /DEPLOY_EVALUATION_ENVIRONMENT_INVALID/u);
+	writeFileSync(base, originalBase);
+	writeFileSync(generic, "{}");
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.match(h.receipt().error, /DEPLOY_EVALUATION_ENVIRONMENT_INVALID/u);
+	assert.ok(!existsSync(h.clusterBaseline));
+	assert.ok(!h.calls().includes("deploy.sh prod deploy"));
+});
+
+test("production Eval refuses an orphaned old runtime file before archiving the candidate baseline", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	declareEvaluation(h);
+	writeFileSync(
+		join(h.baseline, "material", "old-unused-name"),
+		evaluationRuntime,
+	);
+	for (const phase of ["plan", "apply"]) {
+		assert.equal(h.run(phase, deployApply), 1);
+		assert.match(h.receipt().error, /DEPLOY_EVALUATION_LEGACY_MATERIAL/u);
+		assert.ok(!existsSync(h.clusterBaseline));
+	}
+});
+
+test("production Eval retains baseline path restrictions and rollback reads stored Helm inputs", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	declareEvaluation(h);
+	const path = join(h.baseline, "secrets.json");
+	const manifest = JSON.parse(readFileSync(path));
+	manifest.items.example.keys.key = "../../../../evaluation-input";
+	writeFileSync(path, JSON.stringify(manifest));
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
+	assert.doesNotMatch(h.kubeCalls(), /evaluation-storage-runtime-v1/u);
+	assert.ok(!existsSync(h.clusterBaseline));
+
+	declareEvaluation(h);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "rollback",
+			DEPLOY_REVISION: "111",
+			EVAL_DENIED: "1",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.doesNotMatch(h.kubeCalls(), /evaluation-storage-runtime-v1/u);
+	assert.ok(h.calls().includes("deploy.sh prod rollback 111 --check"));
+});
+
+test("production Eval Apply rolls back the stored runtime bytes with the current source unavailable", (t) => {
+	const runtime = Buffer.from(
+		evaluationRuntime.replace("A".repeat(43), "C".repeat(42) + "A"),
+	).toString("base64");
+	const manifest = JSON.stringify({
+		apiVersion: "v1",
+		kind: "Secret",
+		metadata: {
+			name: evaluationReference.runtimeSecretName,
+			namespace: "agent-infra",
+		},
+		type: "Opaque",
+		data: { "runtime.json": runtime },
+	});
+	const target = { values: {}, manifest };
+	const h = harness({
+		rollbackHistory: { 111: target, 112: { values: {}, manifest: "" } },
+		rollbackReadback: "verbatim",
+	});
+	t.after(h.cleanup);
+	declareEvaluation(h);
+	const inputs = {
+		DEPLOY_COMMAND: "rollback",
+		DEPLOY_REVISION: "111",
+		PLANNED_HELM_COMMIT: helmSha,
+		APPROVAL_RESULT: "success",
+		EVAL_DENIED: "1",
+	};
+	assert.equal(h.run("plan", inputs), 0, h.receipt().error);
+	const planned = h.output().match(/^release_identity=(.+)$/mu)[1];
+	assert.equal(
+		h.run("apply", { ...inputs, PLANNED_RELEASE: planned }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().revisionAfter, 113);
+	assert.equal(
+		JSON.parse(readFileSync(join(h.root, "manifest-113.yaml"))).data[
+			"runtime.json"
+		],
+		runtime,
+	);
+	assert.doesNotMatch(h.kubeCalls(), /evaluation-storage-runtime-v1/u);
+});
+
+test("a native recovery-only Plan cannot deploy if preflight cache becomes ready", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	const path = join(h.env().RUNNER_TEMP, "deploy-receipt.json");
+	const planned = h.receipt();
+	writeFileSync(
+		path,
+		JSON.stringify({
+			...planned,
+			preflight: "required",
+			preflightReconcileOnly: true,
+			preflightTool: {
+				sourceSha: executorSha,
+				treeSha: executorTree,
+				protocolVersion: 1,
+			},
+			preflightMeasurementKeys: [measurementTupleKey(fixtureMeasurementTuple)],
+		}),
+	);
+	const artifact = h.uploadAdministratorPlan();
+	assert.equal(h.run("apply", { ...deployApply, ...artifact }), 1);
+	assert.equal(h.receipt().preflightReconcileOnly, true);
+	assert.ok(
+		!h
+			.calls()
+			.some((call) => / prod (?:deploy|preflight(?:-retained)?)$/u.test(call)),
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-(?:preflight-results|secret-baseline)/u,
+	);
+});
+
+test("Apply rejects a different executor tree in the verified native Plan before preflight", (t) => {
+	const h = harness({ acceptance: true, preflightReady: false });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	const receiptPath = join(h.env().RUNNER_TEMP, "deploy-receipt.json");
+	const planned = h.receipt();
+	writeFileSync(
+		receiptPath,
+		JSON.stringify({
+			...planned,
+			preflightTool: { ...planned.preflightTool, treeSha: "1".repeat(40) },
+		}),
+	);
+	const artifact = h.uploadAdministratorPlan();
+	assert.equal(h.run("apply", { ...deployApply, ...artifact }), 1);
+	assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE/u);
+	assert.ok(!h.calls().includes("deploy.sh prod preflight"));
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+});
+
+test("a new Plan reads a retained legacy unknown and cannot create another intent", (t) => {
+	const h = harness({ acceptance: true, preflightReady: false });
+	t.after(h.cleanup);
+	const attempts = gzipSync(
+		JSON.stringify({
+			schemaVersion: 1,
+			records: {
+				[measurementTupleKey(fixtureMeasurementTuple)]: {
+					legacy: {
+						boundaryRef: "original-cutover",
+						evidenceSha256: "f".repeat(64),
+						outcome: "unknown",
+					},
+				},
+			},
+		}),
+	).toString("base64");
+	writeFileSync(
+		join(h.root, "cache.json"),
+		JSON.stringify({
+			metadata: { resourceVersion: "1" },
+			data: { "measurement-attempts.v1.gz": attempts },
+		}),
+	);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
+	assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED/u);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+	assert.equal(h.resultSecret().data["measurement-attempts.v1.gz"], attempts);
+});
+
+test("an ACS capacity archive belongs to the same deployed placement on a later verify", (t) => {
+	const manifest = sessionHistorySnapshot("acs").manifest;
+	const h = harness({
+		acsSession: true,
+		preflightArchiveCompute: "acs",
+		sessionRecoveryManifest: manifest,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "verify",
+			CHECK_ACS_PREFLIGHT_RUNTIME: "1",
+		}),
 		0,
 		h.receipt().error,
 	);
 	assert.equal(h.receipt().preflight, "reuse");
+	const changed = harness({
+		preflightArchiveCompute: "acs",
+		sessionRecoveryManifest: sessionHistorySnapshot("eci").manifest,
+	});
+	t.after(changed.cleanup);
+	assert.equal(changed.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
+	assert.match(changed.receipt().error, /DEPLOY_PREFLIGHT_ARCHIVE_INVALID/u);
 });
 
 test("a concurrent Helm change during measurement stops before storing results or deploying", (t) => {
@@ -2357,17 +4180,309 @@ test("#4916 a stale measurement patch preserves the concurrent result and stops 
 	const h = harness({ acceptance: true, preflightReady: false });
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", { ...deployApply, RESULT_CAS_CONFLICT: "1" }), 1);
-	assert.match(h.receipt().error, /DEPLOY_COMMAND_FAILED: kubectl/u);
+	assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_ADOPTION_UNCONFIRMED/u);
 	assert.equal(h.receipt().preflight, "measured");
 	assert.equal(
 		h.kubeCalls().match(/patch secret production-preflight-results/gu)?.length,
 		1,
 	);
-	assert.deepEqual(h.resultSecret().metadata, {
-		resourceVersion: "2",
-		annotations: { writer: "concurrent" },
+	assert.equal(h.resultSecret().metadata.resourceVersion, "2");
+	assert.deepEqual(h.resultSecret().metadata.annotations, {
+		writer: "concurrent",
 	});
 	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+});
+
+function projectionEvents(h) {
+	return readFileSync(join(h.root, "projection-events"), "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+}
+
+const tupleKeys = (tuples) => tuples.map(measurementTupleKey).sort();
+
+for (const retainedMisses of [0, 1]) {
+	test(`#5229 equal capacity JSON binds both groups after the ordinary projection returns ${retainedMisses}`, (t) => {
+		const h = harness({
+			acceptance: true,
+			capacity: "{ }",
+			projectionRetainedMisses: retainedMisses,
+		});
+		t.after(h.cleanup);
+		const planExit = h.run("plan", { DEPLOY_COMMAND: "deploy" });
+		const projections = projectionEvents(h).filter(
+			(event) => event.command === "cache-status",
+		);
+		assert.equal(projections[0].status.current, true);
+		assert.equal(
+			projections[0].status.measurementTuples.length,
+			retainedMisses,
+		);
+		assert.notEqual(
+			projections[0].status.capacityInputSha256,
+			preflightCapacityInputSha256(Buffer.from("{}")),
+		);
+		assert.deepEqual(JSON.parse("{ }"), JSON.parse("{}"));
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/(?:patch|create) (?:secret production-preflight-results|job)/u,
+		);
+		assert.ok(
+			!projectionEvents(h).some(
+				(event) => event.command === "synthetic-measurement",
+			),
+		);
+		assert.equal(planExit, 0, h.receipt().error);
+		const expected = tupleKeys([
+			...projectionGroups.current,
+			...projectionGroups.retained,
+		]);
+		const planned = h.receipt();
+		const artifact = h.uploadAdministratorPlan();
+
+		const applyExit = h.run("apply", { ...deployApply, ...artifact });
+		assert.equal(applyExit, 0, h.receipt().error);
+		const scheduled = projectionEvents(h).filter(
+			(event) => event.command === "synthetic-measurement",
+		);
+		assert.deepEqual(
+			scheduled.map((event) => event.keys.length),
+			[4, 2],
+		);
+		const events = projectionEvents(h);
+		const reads = events.filter(({ command }) => command === "cache-status");
+		assert.deepEqual(reads.map(projectionFlags), [
+			["0", "0"],
+			["1", "1"],
+			["0", "0"],
+			["1", "1"],
+			["0", "0"],
+			["0", "0"],
+		]);
+		assert.deepEqual(
+			projectionFlags(events.find(({ command }) => command === "preflight")),
+			["", "1"],
+		);
+		assert.deepEqual(
+			projectionFlags(
+				events.find(({ command }) => command === "preflight-retained"),
+			),
+			["", "1"],
+		);
+		assert.ok(
+			events
+				.filter(({ command }) =>
+					["diff", "deploy", "verify", "gate"].includes(command),
+				)
+				.every((event) => projectionFlags(event).every((flag) => flag === "")),
+		);
+		assert.deepEqual(scheduled.flatMap((event) => event.keys).sort(), expected);
+		assert.deepEqual(planned.preflightMeasurementKeys, expected);
+		assert.deepEqual(h.receipt().preflightMeasurementKeys, expected);
+		assert.equal(h.receipt().preflight, "measured");
+	});
+}
+
+const inheritedProjectionFlags = {
+	AGENT_INFRA_PREFLIGHT_FORCE_CURRENT: "1",
+	AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: "1",
+};
+const projectionFlags = ({ forceCurrent, forceRetained }) => [
+	forceCurrent,
+	forceRetained,
+];
+
+for (const { name, options, flags, ordinary, current, retained } of [
+	{
+		name: "an adoption mismatch with reusable profiles",
+		options: { livePreflightMismatch: true, projectionRetainedMisses: 1 },
+		flags: ["1", "0"],
+		ordinary: 1,
+		current: 4,
+		retained: 1,
+	},
+	{
+		name: "a retained miss with matching active inputs",
+		options: { projectionRetainedMisses: 1 },
+		flags: ["0", "0"],
+		ordinary: 1,
+		current: 0,
+		retained: 1,
+	},
+	{
+		name: "no valid cached evidence",
+		options: { preflightReady: false, projectionRetainedMisses: 2 },
+		flags: ["1", "0"],
+		ordinary: 6,
+		current: 4,
+		retained: 2,
+	},
+]) {
+	test(`#5229 Plan and Apply freeze the actual group for ${name}`, (t) => {
+		const h = harness({ acceptance: true, ...options });
+		t.after(h.cleanup);
+		const tuples = [
+			...projectionGroups.current.slice(0, current),
+			...projectionGroups.retained.slice(
+				projectionGroups.retained.length - retained,
+			),
+		];
+		const expected = tupleKeys(tuples);
+		const request = { DEPLOY_COMMAND: "deploy", ...inheritedProjectionFlags };
+		assert.equal(h.run("plan", request), 0, h.receipt().error);
+		assert.deepEqual(h.receipt().preflightMeasurementKeys, expected);
+		const planEvents = projectionEvents(h);
+		const projections = planEvents.filter(
+			({ command }) => command === "cache-status",
+		);
+		assert.deepEqual(projections.map(projectionFlags), [["0", "0"], flags]);
+		assert.equal(projections[0].status.measurementTuples.length, ordinary);
+		assert.equal(
+			projections[1].status.measurementTuples.length,
+			current + retained,
+		);
+		assert.ok(
+			!planEvents.some(({ command }) => command === "synthetic-measurement"),
+		);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/(?:patch|create) (?:secret production-preflight-results|job)/u,
+		);
+		const artifact = h.uploadAdministratorPlan();
+
+		assert.equal(
+			h.run("apply", {
+				...deployApply,
+				...artifact,
+				...inheritedProjectionFlags,
+			}),
+			0,
+			h.receipt().error,
+		);
+		const applyEvents = projectionEvents(h).slice(planEvents.length);
+		const attempts = applyEvents.filter(
+			({ command }) => command === "synthetic-measurement",
+		);
+		assert.deepEqual(attempts.flatMap(({ keys }) => keys).sort(), expected);
+		assert.deepEqual(h.receipt().preflightMeasurementKeys, expected);
+		assert.deepEqual(
+			projectionFlags(
+				applyEvents.find(({ command }) => command === "preflight-retained"),
+			),
+			["", "0"],
+		);
+		assert.ok(
+			applyEvents
+				.filter(({ command }) =>
+					["diff", "deploy", "verify", "gate"].includes(command),
+				)
+				.every((event) => projectionFlags(event).every((flag) => flag === "")),
+		);
+	});
+}
+
+test("#5229 reuse and verify read ordinary status without round-tripping a measurement projection", (t) => {
+	const h = harness({ acceptance: true, projectionRetainedMisses: 0 });
+	t.after(h.cleanup);
+	for (const command of ["deploy", "verify"]) {
+		const before = command === "verify" ? projectionEvents(h).length : 0;
+		assert.equal(
+			h.run("plan", { DEPLOY_COMMAND: command, ...inheritedProjectionFlags }),
+			0,
+			h.receipt().error,
+		);
+		assert.equal(h.receipt().preflight, "import");
+		assert.equal(h.receipt().preflightMeasurementKeys, undefined);
+		const reads = projectionEvents(h)
+			.slice(before)
+			.filter((event) => event.command === "cache-status");
+		assert.deepEqual(reads.map(projectionFlags), [["0", "0"]]);
+		assert.equal(reads[0].status.measurementTuples.length, 0);
+	}
+	assert.ok(
+		!projectionEvents(h).some(
+			({ command }) => command === "synthetic-measurement",
+		),
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/(?:patch|create) (?:secret production-preflight-results|job)/u,
+	);
+});
+
+for (const drift of ["capacity", "protocol", "source", "target"]) {
+	test(`#5229 Apply rejects projected ${drift} drift before preflight effects`, (t) => {
+		const h = harness({
+			acceptance: true,
+			capacity: "{ }",
+			projectionRetainedMisses: 0,
+		});
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+			0,
+			h.receipt().error,
+		);
+		const artifact = h.uploadAdministratorPlan();
+		assert.equal(
+			h.run("apply", { ...deployApply, ...artifact, PROJECTION_DRIFT: drift }),
+			1,
+		);
+		assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE/u);
+		assert.ok(
+			!projectionEvents(h).some(
+				({ command }) => command === "synthetic-measurement",
+			),
+		);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/(?:patch|create) (?:secret production-preflight-results|job)/u,
+		);
+	});
+}
+
+test("#5229 a forced retained target with legacy-only unknown fails the cutover gate", (t) => {
+	const h = harness({
+		acceptance: true,
+		capacity: "{ }",
+		projectionRetainedMisses: 0,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	const artifact = h.uploadAdministratorPlan();
+	const eligibility = fixtureLegacyEligibility(
+		...projectionGroups.current,
+		...projectionGroups.retained,
+	);
+	const ledger = JSON.parse(gunzipSync(Buffer.from(eligibility, "base64")));
+	const [key] = tupleKeys(projectionGroups.retained);
+	ledger.records[key].legacy.outcome = "unknown";
+	const attempts = gzipSync(JSON.stringify(ledger)).toString("base64");
+	writeFileSync(
+		join(h.root, "cache.json"),
+		JSON.stringify({
+			metadata: { resourceVersion: "1" },
+			data: { "measurement-attempts.v1.gz": attempts },
+		}),
+	);
+	assert.equal(h.run("apply", { ...deployApply, ...artifact }), 1);
+	assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED/u);
+	assert.ok(h.receipt().preflightMeasurementKeys.includes(key));
+	assert.ok(
+		!projectionEvents(h).some(
+			({ command }) => command === "synthetic-measurement",
+		),
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-(?:preflight-results|secret-baseline)/u,
+	);
+	assert.equal(h.resultSecret().data["measurement-attempts.v1.gz"], attempts);
 });
 
 test("full capacity changes remeasure current and retained profiles before final diff and deploy", (t) => {
@@ -2375,24 +4490,42 @@ test("full capacity changes remeasure current and retained profiles before final
 	t.after(h.cleanup);
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0);
 	assert.equal(h.receipt().preflight, "required");
+	const planCalls = h.calls().length;
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	const calls = h.calls().slice(planCalls);
+	const effects = [
+		"deploy.sh prod preflight",
+		"deploy.sh prod preflight-retained",
+		"deploy.sh prod diff",
+		"deploy.sh prod deploy",
+		"deploy.sh prod verify",
+	];
 	assert.deepEqual(
-		h.calls().map((call) => call.split(" ")[2]),
-		[
-			"gate",
-			"gate",
-			"gate",
-			"preflight",
-			"gate",
-			"preflight-retained",
-			"diff",
-			"gate",
-			"gate",
-			"deploy",
-			"verify",
-		],
+		calls.filter((call) => !call.startsWith("deploy.sh prod gate ")),
+		effects,
 	);
-	assert.match(h.calls().at(-4), /gate --preflight-pending/u);
+	const [current, retained, diff, deploy] = effects.map((effect) =>
+		calls.indexOf(effect),
+	);
+	for (const [start, end] of [
+		[0, current],
+		[current + 1, retained],
+		[diff + 1, deploy],
+	]) {
+		assert.ok(
+			calls
+				.slice(start, end)
+				.some((call) =>
+					call.startsWith("deploy.sh prod gate --preflight-pending "),
+				),
+		);
+	}
+	assert.ok(
+		calls
+			.slice(diff + 1, deploy)
+			.some((call) => call.startsWith("deploy.sh prod gate --output ")),
+	);
+	assert.match(h.kubeCalls(), /patch secret production-preflight-results/u);
 	assert.equal(h.receipt().preflight, "measured");
 	assert.match(
 		h.toolCalls(),
@@ -2400,7 +4533,7 @@ test("full capacity changes remeasure current and retained profiles before final
 	);
 	assert.match(
 		h.toolCalls(),
-		/pnpm --filter @agent-infra\/agent-runtime\.\.\. run build/u,
+		/^pnpm .*--filter @agent-infra\/agent-runtime\.\.\.(?: --filter [^ ]+)* run build$/mu,
 	);
 });
 
@@ -2430,9 +4563,22 @@ test("a retained-only miss that cannot be measured stops before storing or deplo
 	});
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 1);
+	const calls = h.calls();
+	const attempt = "deploy.sh prod preflight-retained";
 	assert.deepEqual(
-		h.calls().map((call) => call.split(" ")[2]),
-		["gate", "gate", "preflight-retained"],
+		calls.filter((call) => !call.startsWith("deploy.sh prod gate ")),
+		[attempt],
+	);
+	assert.ok(
+		calls
+			.slice(0, calls.indexOf(attempt))
+			.some((call) =>
+				call.startsWith("deploy.sh prod gate --preflight-pending "),
+			),
+	);
+	assert.match(
+		h.receipt().error,
+		/DEPLOY_STEP_FAILED: retained capacity preflight failed/u,
 	);
 	assert.doesNotMatch(
 		h.kubeCalls(),
@@ -3469,6 +5615,863 @@ test("rollback binds its approved starting revision and target through private A
 	assert.match(h.summary(), /revert the deployment repository commits/u);
 });
 
+function sessionHistorySnapshot(
+	compute,
+	{
+		retainBoth = true,
+		manageAdmissionPolicy = true,
+		agentCompute = "eci",
+		providers = ["eci", "acs"],
+		observedAt = 10,
+		expired = false,
+	} = {},
+) {
+	const manifests = releaseManifests();
+	const source = {
+		sha: sourceSha,
+		repository: "AgoraIO-Extensions/agent-infra",
+		releaseRun: 123,
+		attempt: 1,
+	};
+	const deploymentRelease = { source, manifests };
+	const imageDigest = manifests["templates-amd64"].images.codex.digest;
+	const policy = {
+		schemaVersion: 1,
+		resourceProfileRef: "standard",
+		resources: {
+			requests: { cpu: "100m", memory: "128Mi" },
+			limits: { cpu: "1000m", memory: "2Gi" },
+		},
+		storageSize: "20Gi",
+		storageClassName: "test-storage",
+	};
+	const base64Json = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	const files = {};
+	const profiles = providers.map((provider) => {
+		const placement =
+			provider === "acs"
+				? { sessionRuntimePlacement: { compute: "acs", architecture: "amd64" } }
+				: {};
+		const resourceConfigurationHash = workloadResourceConfigurationHashV1({
+			...policy,
+			...placement,
+		});
+		const bytes = Buffer.from(
+			JSON.stringify({
+				...placement,
+				schemaVersion: 1,
+				scope: "ack-runtime-capacity",
+				sourceCommit: sourceSha,
+				transport: "paseo-sdk-pod",
+				imageDigest,
+				resourceConfigurationHash,
+				computeInstanceId: `${provider}-test`,
+				storageSize: policy.storageSize,
+				storageClassName: policy.storageClassName,
+				submittedAt: 5,
+				completedAt: observedAt,
+				maximumConcurrentExecutions: 1,
+				terminalStatus: "completed",
+				replyMatched: true,
+				modelOperationCount: 1,
+				observedResources: policy.resources,
+				observedContainerResources: [
+					{
+						name: "runtime",
+						resources: piContainerResources(policy.resources, "host"),
+					},
+					{
+						name: "pi-paseo",
+						resources: piContainerResources(policy.resources, "pi"),
+					},
+				],
+			}),
+		);
+		const conformanceEvidenceHash = createHash("sha256")
+			.update(bytes)
+			.digest("hex");
+		files[`evidence/capacity/${conformanceEvidenceHash}.json`] =
+			bytes.toString("base64");
+		return {
+			schemaVersion: 1,
+			imageDigest,
+			resourceProfileRef: policy.resourceProfileRef,
+			resourceConfigurationHash,
+			conformanceEvidenceHash,
+			maximumConcurrentExecutions: 1,
+		};
+	});
+	const candidate = {
+		schemaVersion: 1,
+		templateId: "codex",
+		sourceCommit: sourceSha,
+		imageDigest,
+		driver: "codex",
+		configurationRevision: "test-config",
+		status: "passed",
+		evidenceKind: "real-runtime-model",
+		executionId: `sample-${compute}`,
+		modelId: "test-model",
+		validatedAt: observedAt,
+		validUntil: observedAt + 60_000,
+	};
+	const context = {
+		sourceCommit: sourceSha,
+		clusterUid: "test-cluster",
+		namespace: "agent-infra",
+		namespaceUid: "11111111-1111-4111-8111-111111111111",
+		installationId: "fixture",
+	};
+	const preflight = {
+		executionId: candidate.executionId,
+		terminalStatus: "completed",
+		validatedAt: observedAt,
+		transport: "paseo-sdk-pod",
+		modelOperationCount: 1,
+		validationTarget: context,
+	};
+	const digest = (value) =>
+		createHash("sha256").update(JSON.stringify(value)).digest("hex");
+	const adopted = adoptTemplateValidationV2({
+		candidate,
+		context,
+		adoptedAt: observedAt + 10,
+		candidateFileSha256: digest(candidate),
+		preflightFileSha256: digest(preflight),
+	});
+	if (expired) adopted.adoption.adoptedAt = candidate.validUntil;
+	files["api/template-validation-codex.json"] = base64Json(adopted);
+	files["evidence/template-validation/codex/candidate.json"] =
+		base64Json(candidate);
+	files["evidence/template-validation/codex/preflight.json"] =
+		base64Json(preflight);
+	files["worker/execution-capacity-profiles.json"] = base64Json({
+		schemaVersion: 1,
+		sourceSha,
+		profiles,
+	});
+	const workerConfiguration = {
+		"configuration.mjs": Buffer.from("export {};").toString("base64"),
+		"session-capacity.json": base64Json(policy),
+		"execution-capacity-profiles.json":
+			files["worker/execution-capacity-profiles.json"],
+	};
+	const snapshot = {
+		source: sourceSha,
+		codexOnly: true,
+		capacity: preflightCapacityInputSha256(
+			Buffer.from(workerConfiguration["session-capacity.json"], "base64"),
+			{ agent: agentCompute, session: compute },
+		),
+		files,
+	};
+	const values = {
+		deploymentRelease,
+		deploymentPreflightResults: gzipSync(JSON.stringify([snapshot])).toString(
+			"base64",
+		),
+		images: {
+			worker: ref(manifests["platform-amd64"].images.platformWorker),
+			web: ref(manifests["platform-amd64"].images.web),
+			api: ref(manifests["platform-amd64"].images.platformApi),
+			directory: ref(
+				manifests["platform-amd64"].images.enterpriseDirectorySync,
+			),
+			runtimeHost: manifests["runtime-host"].images.runtimeHost,
+		},
+		imageCaches: {
+			images: Object.values(manifests["templates-amd64"].images).map(ref),
+		},
+		agentWorkloadScheduling: { enabled: true, compute: agentCompute },
+		sessionRuntimeScheduling: {
+			enabled: true,
+			compute,
+			retainBothComputes: retainBoth,
+			manageAdmissionPolicy,
+		},
+		configuration: {
+			enabled: true,
+			api: {
+				"configuration.mjs": workerConfiguration["configuration.mjs"],
+				"template-validation-codex.json":
+					files["api/template-validation-codex.json"],
+			},
+			worker: workerConfiguration,
+		},
+	};
+	const result = spawnSync(
+		"helm",
+		[
+			"template",
+			"agent-infra",
+			executorChart,
+			"--namespace",
+			"agent-infra",
+			"--kube-version",
+			"1.36.0",
+			"-f",
+			"-",
+		],
+		{ encoding: "utf8", input: JSON.stringify(values) },
+	);
+	assert.equal(result.status, 0, result.stderr);
+	return { values, manifest: result.stdout };
+}
+
+test("production refuses an ECI-only historical rollback while an ACS Worker can leave recoverable allocations", (t) => {
+	const h = harness({
+		rollbackHistory: {
+			111: sessionHistorySnapshot("eci", {
+				retainBoth: false,
+				providers: ["eci"],
+			}),
+			112: sessionHistorySnapshot("acs"),
+		},
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_ADMISSION_MISSING/u);
+	assert.deepEqual(h.calls(), []);
+});
+
+test("production keeps an ordinary ECI rollback and refuses to narrow a recovery revision without inventory", (t) => {
+	const ordinary = sessionHistorySnapshot("eci", {
+		retainBoth: false,
+		providers: ["eci"],
+	});
+	const recovery = sessionHistorySnapshot("eci");
+	const request = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	for (const departing of [ordinary, recovery]) {
+		const h = harness({ rollbackHistory: { 111: ordinary, 112: departing } });
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("plan", request),
+			departing === ordinary ? 0 : 1,
+			h.receipt().error,
+		);
+		assert.doesNotMatch(h.kubeCalls(), /\bexec\b|patch secret production-/u);
+		if (departing === ordinary) {
+			assert.equal(h.receipt().sessionRecovery, undefined);
+			assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111 --check"]);
+			const binding = h.output().match(/^release_identity=(.+)$/mu)[1];
+			assert.equal(
+				h.run("apply", {
+					...request,
+					PLANNED_HELM_COMMIT: helmSha,
+					PLANNED_RELEASE: binding,
+					APPROVAL_RESULT: "success",
+				}),
+				0,
+				h.receipt().error,
+			);
+			assert.equal(h.calls().at(-1), "deploy.sh prod rollback 111");
+		} else {
+			assert.match(
+				h.receipt().error,
+				/DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u,
+			);
+			assert.deepEqual(h.calls(), []);
+		}
+	}
+});
+
+test("a failed ECI attempt cannot hide ACS allocations from protected rollback", (t) => {
+	const eci = sessionHistorySnapshot("eci", {
+		retainBoth: false,
+		providers: ["eci"],
+	});
+	const acs = sessionHistorySnapshot("acs", {
+		agentCompute: "acs",
+		retainBoth: false,
+		providers: ["acs"],
+	});
+	const h = harness({
+		rollbackHistory: { 111: eci, 112: acs, 113: { ...eci, status: "failed" } },
+	});
+	t.after(h.cleanup);
+	const inputs = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	const planned = h.run("plan", inputs);
+	const planError = h.receipt().error;
+	const approval = h.output().match(/^release_identity=(.+)$/mu)[1];
+	const applied = h.run("apply", {
+		...inputs,
+		PLANNED_HELM_COMMIT: helmSha,
+		PLANNED_RELEASE: approval,
+		APPROVAL_RESULT: "success",
+	});
+	assert.deepEqual([planned, applied], [1, 1], h.calls().join("\n"));
+	assert.match(planError, /DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u);
+	assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u);
+	assert.equal(h.receipt().revisionBefore, 113);
+	assert.deepEqual(h.calls(), []);
+	assert.doesNotMatch(h.kubeCalls(), /\bexec\b|patch secret production-/u);
+});
+
+test("failed ECI rollback accepts verified platform-owned Session admission", (t) => {
+	const eci = { retainBoth: false, providers: ["eci"] };
+	const platform = sessionHistorySnapshot("eci", {
+		...eci,
+		manageAdmissionPolicy: false,
+	});
+	const managed = sessionHistorySnapshot("eci", eci);
+	const live = parseAllDocuments(managed.manifest)
+		.map((document) => document.toJSON())
+		.filter((object) =>
+			[
+				"agent-infra-session-eci",
+				"agent-infra-session-network-compute",
+			].includes(object?.metadata?.name),
+		);
+	assert.equal(live.length, 4);
+	for (const object of live) {
+		Object.assign(object.metadata, {
+			labels: { "app.kubernetes.io/managed-by": "Helm" },
+			annotations: {
+				"meta.helm.sh/release-name": "agent-infra",
+				"meta.helm.sh/release-namespace": "agent-infra",
+			},
+			generation: 2,
+		});
+		object.status = { observedGeneration: 2 };
+	}
+	const inputs = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	const h = harness({
+		rollbackHistory: {
+			111: platform,
+			112: platform,
+			113: { ...platform, status: "failed" },
+		},
+		rollbackReadback: "mounted",
+		platformSessionAdmission: live,
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", inputs), 0, h.receipt().error);
+	const identity = h.output().match(/^release_identity=(.+)$/mu)[1];
+	const apply = {
+		...inputs,
+		PLANNED_HELM_COMMIT: helmSha,
+		PLANNED_RELEASE: identity,
+		APPROVAL_RESULT: "success",
+	};
+	const policyPath = join(
+		h.root,
+		"platform-validatingadmissionpolicies-agent-infra-session-network-compute.json",
+	);
+	const proof = readFileSync(policyPath, "utf8");
+	rmSync(policyPath);
+	assert.equal(h.run("apply", apply), 1);
+	assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u);
+	const unobserved = JSON.parse(proof);
+	unobserved.status.observedGeneration = 1;
+	writeFileSync(policyPath, JSON.stringify(unobserved));
+	assert.equal(h.run("apply", apply), 1);
+	assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u);
+	assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111 --check"]);
+	writeFileSync(policyPath, proof);
+	assert.equal(h.run("apply", apply), 0, h.receipt().error);
+	assert.equal(h.receipt().revisionAfter, 114);
+	assert.equal(h.receipt().sessionRecovery, undefined);
+	assert.deepEqual(h.calls(), [
+		"deploy.sh prod rollback 111 --check",
+		"deploy.sh prod rollback 111",
+	]);
+	assert.doesNotMatch(h.kubeCalls(), /\bexec\b|patch secret production-/u);
+});
+
+test("failed rollback keeps the writer on latest Helm while verifying applicable recovery revisions", (t) => {
+	const eci = sessionHistorySnapshot("eci", {
+		retainBoth: false,
+		providers: ["eci"],
+	});
+	const compatible = sessionHistorySnapshot("eci");
+	const acs = sessionHistorySnapshot("acs");
+	const inputs = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	for (const history of [
+		{ 111: eci, 112: eci, 113: { ...eci, status: "failed" } },
+		{ 111: compatible, 112: acs, 113: { ...eci, status: "failed" } },
+	]) {
+		const h = harness({
+			rollbackHistory: history,
+			rollbackReadback: "mounted",
+		});
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", inputs), 0, h.receipt().error);
+		const recovery = h.receipt().sessionRecovery;
+		const approval = h.output().match(/^release_identity=(.+)$/mu)[1];
+		assert.equal(h.receipt().revisionBefore, 113);
+		const applyInputs = {
+			...inputs,
+			PLANNED_HELM_COMMIT: helmSha,
+			PLANNED_RELEASE: approval,
+			PLANNED_SESSION_RECOVERY: recovery?.binding ?? "",
+			APPROVAL_RESULT: "success",
+		};
+		if (history[111] === compatible) {
+			assert.ok(recovery);
+			const manifest = join(h.root, "manifest-112.yaml");
+			writeFileSync(
+				manifest,
+				history[112].manifest + "\n# changed after Plan\n",
+			);
+			assert.equal(h.run("apply", applyInputs), 1);
+			assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_MOVED/u);
+			assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111 --check"]);
+			writeFileSync(manifest, history[112].manifest);
+		}
+		assert.equal(h.run("apply", applyInputs), 0, h.receipt().error);
+		assert.equal(h.receipt().revisionAfter, 114);
+		assert.deepEqual(h.calls(), [
+			"deploy.sh prod rollback 111 --check",
+			"deploy.sh prod rollback 111",
+		]);
+		assert.equal(
+			h.receipt().sessionRecovery?.restored,
+			history[111] === compatible ? true : undefined,
+		);
+	}
+});
+
+test("production freezes the stored ECI recovery resources and independently verifies both approvals", (t) => {
+	const inputs = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	const current = sessionHistorySnapshot("acs", { observedAt: 20 });
+	const compatible = sessionHistorySnapshot("eci");
+	const h = harness({ rollbackHistory: { 111: compatible, 112: current } });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", inputs),
+		0,
+		readFileSync(
+			join(h.root, "temp", "deploy-executor", "output.log"),
+			"utf8",
+		).slice(-2400),
+	);
+	const planned = h.receipt().sessionRecovery;
+	assert.equal(planned.revision, 111);
+	assert.equal(
+		planned.manifestSha256,
+		createHash("sha256").update(compatible.manifest).digest("hex"),
+	);
+	assert.deepEqual(planned.writes.map((write) => write.kind).sort(), [
+		"Deployment",
+		"Secret",
+		"ValidatingAdmissionPolicy",
+		"ValidatingAdmissionPolicyBinding",
+	]);
+	assert.doesNotMatch(JSON.stringify(planned), /execution-capacity-profiles/u);
+	assert.match(
+		h.output(),
+		new RegExp(`^session_recovery=${planned.binding}$`, "mu"),
+	);
+
+	const missing = harness({
+		rollbackHistory: {
+			111: sessionHistorySnapshot("eci", { providers: ["eci"] }),
+			112: current,
+		},
+	});
+	t.after(missing.cleanup);
+	assert.equal(missing.run("plan", inputs), 1);
+	assert.match(
+		missing.receipt().error,
+		/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+	);
+	assert.deepEqual(missing.calls(), []);
+
+	const expired = harness({
+		rollbackHistory: {
+			111: sessionHistorySnapshot("eci", { expired: true }),
+			112: current,
+		},
+	});
+	t.after(expired.cleanup);
+	assert.equal(expired.run("plan", inputs), 1);
+	assert.match(
+		expired.receipt().error,
+		/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+	);
+	assert.deepEqual(expired.calls(), []);
+
+	const moved = harness({
+		rollbackHistory: {
+			111: sessionHistorySnapshot("eci", { observedAt: 15 }),
+			112: current,
+		},
+	});
+	t.after(moved.cleanup);
+	assert.equal(
+		moved.run("apply", {
+			...inputs,
+			PLANNED_HELM_COMMIT: helmSha,
+			APPROVAL_RESULT: "success",
+			PLANNED_RELEASE: h.output().match(/^release_identity=(.+)$/mu)[1],
+			PLANNED_SESSION_RECOVERY: planned.binding,
+		}),
+		1,
+	);
+	assert.match(moved.receipt().error, /DEPLOY_SESSION_RECOVERY_MOVED/u);
+	assert.deepEqual(moved.calls(), []);
+});
+
+test("an ACS Session upgrade binds an ECI recovery revision before protected deployment approval", (t) => {
+	const original = sessionHistorySnapshot("eci", {
+		retainBoth: false,
+		providers: ["eci"],
+	});
+	const compatible = sessionHistorySnapshot("eci");
+	const candidate = sessionHistorySnapshot("acs");
+	for (const current of [original, compatible]) {
+		const h = harness({
+			rollbackHistory: { 111: original, 112: current },
+			historyManifest: candidate.manifest,
+			capacity: Buffer.from(
+				candidate.values.configuration.worker["session-capacity.json"],
+				"base64",
+			).toString("utf8"),
+			acsSession: true,
+			preflightReady: false,
+		});
+		t.after(h.cleanup);
+		const wanted = current === compatible;
+		assert.equal(
+			h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+			wanted ? 0 : 1,
+			h.receipt().error,
+		);
+		if (wanted) {
+			assert.equal(h.receipt().sessionRecovery.revision, 112);
+			assert.match(h.output(), /^approval_required=false$/mu);
+			assert.match(h.output(), /^approval_reasons=$/mu);
+		} else {
+			assert.match(
+				h.receipt().error,
+				/DEPLOY_SESSION_RECOVERY_BASELINE_MISSING/u,
+				readFileSync(
+					join(h.root, "temp", "deploy-executor", "output.log"),
+					"utf8",
+				).slice(-2400),
+			);
+			assert.deepEqual(h.calls(), []);
+		}
+	}
+});
+
+test("protected rollback reads the restored admission and the actual Worker capacity mount", (t) => {
+	const inputs = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	const rollbackHistory = {
+		111: sessionHistorySnapshot("eci"),
+		112: sessionHistorySnapshot("acs"),
+	};
+	const plan = harness({ rollbackHistory });
+	t.after(plan.cleanup);
+	assert.equal(plan.run("plan", inputs), 0, plan.receipt().error);
+	for (const rollbackReadback of [
+		"mounted",
+		"missing-capacity-mount",
+		"wrong-capacity-secret",
+	]) {
+		const h = harness({ rollbackHistory, rollbackReadback });
+		t.after(h.cleanup);
+		const mounted = rollbackReadback === "mounted";
+		assert.equal(
+			h.run("apply", {
+				...inputs,
+				PLANNED_HELM_COMMIT: helmSha,
+				APPROVAL_RESULT: "success",
+				PLANNED_RELEASE: plan.output().match(/^release_identity=(.+)$/mu)[1],
+				PLANNED_SESSION_RECOVERY: plan.receipt().sessionRecovery.binding,
+			}),
+			mounted ? 0 : 1,
+			h.receipt().error,
+		);
+		assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111"]);
+		assert.equal(h.receipt().revisionAfter, 113);
+		assert.equal(
+			h.receipt().sessionRecovery.restored,
+			mounted ? true : undefined,
+		);
+		if (!mounted)
+			assert.match(
+				h.receipt().error,
+				/DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN/u,
+			);
+	}
+});
+
+test("protected Apply measures only missing ACS capacity and supports a fully cached ECI recovery revision", (t) => {
+	const original = sessionHistorySnapshot("eci", {
+		retainBoth: false,
+		providers: ["eci"],
+	});
+	const compatible = sessionHistorySnapshot("eci");
+	const inputs = { DEPLOY_COMMAND: "deploy", CHECK_ACS_PREFLIGHT_RUNTIME: "1" };
+	for (const current of [original, compatible]) {
+		const options = {
+			rollbackHistory: { 111: original, 112: current },
+			historyManifest: compatible.manifest,
+			bridgeMeasurement: compatible,
+			acceptance: true,
+		};
+		const plan = harness(options);
+		t.after(plan.cleanup);
+		assert.equal(plan.run("plan", inputs), 0, plan.receipt().error);
+		assert.equal(
+			plan.receipt().preflight,
+			current === original ? "required" : "reuse",
+		);
+		assert.match(plan.output(), /^approval_required=false$/mu);
+		if (current === original)
+			assert.equal(plan.receipt().preflightMeasurementKeys.length, 1);
+		const artifact = plan.uploadAdministratorPlan();
+		const planCalls = plan.calls().length;
+		assert.equal(
+			plan.run("apply", {
+				...deployApply,
+				...artifact,
+				...inputs,
+				APPROVAL_RESULT: "skipped",
+				PLANNED_RELEASE: plan.output().match(/^release_identity=(.+)$/mu)[1],
+				PLANNED_SESSION_RECOVERY: plan
+					.output()
+					.match(/^session_recovery=(.+)$/mu)[1],
+			}),
+			0,
+			plan.receipt().error,
+		);
+		assert.equal(
+			plan.receipt().preflight,
+			current === original ? "measured" : "reuse",
+		);
+		assert.deepEqual(
+			plan
+				.calls()
+				.slice(planCalls)
+				.filter((call) => call.includes(" preflight")),
+			current === original ? ["deploy.sh prod preflight-retained"] : [],
+		);
+		assert.ok(plan.calls().includes("deploy.sh prod deploy"));
+		assert.ok(plan.calls().includes("deploy.sh prod verify"));
+		if (current === original) {
+			const data = plan.resultSecret().data;
+			const records = JSON.parse(
+				gunzipSync(Buffer.from(data["measurement-attempts.v1.gz"], "base64")),
+			).records;
+			const [key] = Object.keys(records);
+			assert.equal(
+				records[key].attempt.submission.terminal.outcome,
+				"completed",
+			);
+			assert.match(data["results.gz"], /^[A-Za-z0-9+/]+=*$/u);
+		}
+	}
+});
+
+test("ordinary redeploy of an Agent ACS and Session ACS release uses the existing deploy gate", (t) => {
+	const legacy = sessionHistorySnapshot("acs", {
+		agentCompute: "acs",
+		retainBoth: false,
+		providers: ["acs"],
+	});
+	const h = harness({
+		rollbackHistory: { 111: legacy, 112: legacy },
+		historyManifest: legacy.manifest,
+		bridgeMeasurement: legacy,
+		acceptance: true,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().sessionRecovery, undefined);
+	assert.match(h.output(), /^approval_reasons=$/mu);
+	const release = h.output().match(/^release_identity=(.+)$/mu)[1];
+	const plan = h.uploadAdministratorPlan();
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			...plan,
+			PLANNED_RELEASE: release,
+			APPROVAL_RESULT: "skipped",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().sessionRecovery, undefined);
+	assert.equal(h.receipt().preflight, "reuse");
+	assert.ok(h.calls().includes("deploy.sh prod deploy"));
+	assert.ok(
+		!h.calls().some((call) => / prod preflight(?:-retained)?$/u.test(call)),
+	);
+});
+
+test("protected rollback and deploy refuse to remove the only admission for existing ACS Sessions", (t) => {
+	const current = sessionHistorySnapshot("acs", {
+		agentCompute: "acs",
+		retainBoth: false,
+		providers: ["acs"],
+	});
+	const target = sessionHistorySnapshot("eci", { retainBoth: false });
+	const rollback = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	const deploy = { DEPLOY_COMMAND: "deploy" };
+	for (const request of [rollback, deploy]) {
+		const h = harness({
+			rollbackHistory: { 111: target, 112: current },
+			historyManifest: target.manifest,
+		});
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", request), 1);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u,
+		);
+		const planned = h.output().match(/^release_identity=(.+)$/mu)[1];
+		assert.equal(
+			h.run("apply", { ...deployApply, ...request, PLANNED_RELEASE: planned }),
+			1,
+		);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u,
+		);
+		assert.doesNotMatch(h.kubeCalls(), /\bexec\b|patch secret production-/u);
+		assert.ok(
+			!h
+				.calls()
+				.some((call) =>
+					/ prod (?:rollback|deploy|preflight(?:-retained)?)\b/u.test(call),
+				),
+		);
+	}
+});
+
+test("protected Apply switches the default to ACS using the bound ACS target and the existing ECI capacity", (t) => {
+	const baseline = sessionHistorySnapshot("eci");
+	const candidate = sessionHistorySnapshot("acs");
+	const h = harness({
+		rollbackHistory: { 111: baseline, 112: baseline },
+		historyManifest: candidate.manifest,
+		bridgeMeasurement: candidate,
+		acceptance: true,
+	});
+	t.after(h.cleanup);
+	const inputs = { DEPLOY_COMMAND: "deploy", CHECK_ACS_PREFLIGHT_RUNTIME: "1" };
+	assert.equal(h.run("plan", inputs), 0, h.receipt().error);
+	assert.equal(h.receipt().preflightMeasurementKeys.length, 1);
+	assert.equal(h.receipt().sessionRecovery.revision, 112);
+	const plan = h.uploadAdministratorPlan();
+	const binding = h.receipt().sessionRecovery.binding;
+	const release = h.output().match(/^release_identity=(.+)$/mu)[1];
+	const planCalls = h.calls().length;
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			...inputs,
+			...plan,
+			APPROVAL_RESULT: "skipped",
+			PLANNED_SESSION_RECOVERY: binding,
+			PLANNED_RELEASE: release,
+		}),
+		0,
+		readFileSync(
+			join(h.root, "temp", "deploy-executor", "output.log"),
+			"utf8",
+		).slice(-3200),
+	);
+	assert.equal(h.receipt().preflight, "measured");
+	const effects = h
+		.calls()
+		.slice(planCalls)
+		.filter((call) =>
+			/ prod (?:preflight(?:-retained)?|deploy|verify)$/u.test(call),
+		);
+	assert.deepEqual(effects, [
+		"deploy.sh prod preflight",
+		"deploy.sh prod deploy",
+		"deploy.sh prod verify",
+	]);
+	const active = JSON.parse(
+		gunzipSync(
+			Buffer.from(baseline.values.deploymentPreflightResults, "base64"),
+		),
+	)[0];
+	const [applied] = JSON.parse(
+		gunzipSync(
+			Buffer.from(
+				readFileSync(join(h.root, "current-archive"), "utf8"),
+				"base64",
+			),
+		),
+	);
+	const eciReceipt = Object.entries(active.files).find(
+		([key, bytes]) =>
+			key.startsWith("evidence/capacity/") &&
+			JSON.parse(Buffer.from(bytes, "base64")).computeInstanceId === "eci-test",
+	);
+	assert.ok(eciReceipt);
+	const [key, bytes] = eciReceipt;
+	assert.equal(applied.files[key], bytes);
+	assert.notEqual(applied.capacity, active.capacity);
+});
+
+test("an ECI recovery revision selects an independent ACS measurement for its exact SDK binding", () => {
+	const history = {
+		ordinary: sessionHistorySnapshot("eci", { retainBoth: false }),
+		eci: sessionHistorySnapshot("eci"),
+		acs: sessionHistorySnapshot("acs"),
+	};
+	const release = history.eci.values.deploymentRelease;
+	const releaseBinding = {
+		templateId: "codex",
+		driver: "codex",
+		protocol: "openai-responses-v1",
+		imageDigest: release.manifests["templates-amd64"].images.codex.digest,
+		transport: "paseo-sdk-pod",
+	};
+	const input = {
+		namespace: "agent-infra",
+		release,
+		releaseBinding,
+		workerBindings: [releaseBinding],
+	};
+	assert.equal(
+		sdkSessionRecoveryMeasurement({
+			...input,
+			manifest: history.ordinary.manifest,
+		}),
+		undefined,
+	);
+	const acs = sdkSessionRecoveryMeasurement({
+		...input,
+		manifest: history.eci.manifest,
+	});
+	const eci = sdkSessionRecoveryMeasurement({
+		...input,
+		manifest: history.acs.manifest,
+	});
+	assert.deepEqual(acs.compute, { agent: "eci", session: "acs" });
+	assert.deepEqual(acs.policy.sessionRuntimePlacement, {
+		compute: "acs",
+		architecture: "amd64",
+	});
+	assert.deepEqual(eci.compute, { agent: "eci", session: "eci" });
+	assert.equal(eci.policy.sessionRuntimePlacement, undefined);
+	assert.notEqual(acs.resourceConfigurationHash, eci.resourceConfigurationHash);
+	assert.throws(
+		() =>
+			sdkSessionRecoveryMeasurement({
+				...input,
+				manifest: history.eci.manifest,
+				releaseBinding: { ...input.releaseBinding, transport: undefined },
+			}),
+		/SESSION_RECOVERY_RELEASE_DRIFT/u,
+	);
+});
+
 test("the production deploy and rollback use the protected executor tree and private evidence in both phases", (t) => {
 	const evidence = '{"probe":"private-network-evidence"}\n';
 	const rollback = '{"probe":"private-rollback-evidence"}\n';
@@ -3641,7 +6644,7 @@ test("private standard template admission prepares its selected-source dependenc
 	);
 	assert.match(
 		h.toolCalls(),
-		/pnpm .*--filter @agent-infra\/image-registry\.\.\. run build/u,
+		/^pnpm .*--filter @agent-infra\/image-registry\.\.\.(?: --filter [^ ]+)* run build$/mu,
 	);
 });
 
@@ -4571,10 +7574,8 @@ test("#4562 a rejected baseline readback stops both measurements", (t) => {
 		1,
 	);
 	assert.equal(h.receipt().secretBaseline.readbackVerified, false);
-	assert.deepEqual(
-		h.calls().map((call) => call.split(" ")[2]),
-		["gate"],
-	);
+	assert.ok(h.calls().length > 0);
+	assert.ok(h.calls().every((call) => call.startsWith("deploy.sh prod gate ")));
 	assert.doesNotMatch(
 		h.kubeCalls(),
 		/patch secret production-preflight-results/u,

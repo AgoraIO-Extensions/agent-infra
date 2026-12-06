@@ -5223,6 +5223,7 @@ Evaluation 是 `platform-core` 内部模块，API 提供管理与查询，Store 
 Eval 的私有部署输入由 API/Worker 启动装配为只读、版本化政策，Core 通过窄 Port 消费当前政策事实。
 Platform DB 保存用途授权及其撤销状态；部署输入限定谁能授予什么，不直接构成样本读取凭证。
 具体主体、地址、期限和限额由部署明确提供，不内置生产默认值。
+生产 Eval 存储材料及两阶段渲染见 [ACK Eval 对象存储](../../deploy/ack/EVALUATION-STORAGE.md#生产材料与两阶段启用)。
 
 | 必填政策 | 内容与拒绝条件 |
 | --- | --- |

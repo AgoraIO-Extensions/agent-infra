@@ -1627,12 +1627,20 @@ const args = process.argv.slice(2);
 		"private corrupt prior image",
 	);
 	const parentFile = join(dir, "preview-parent-source.json");
+	let siteCheck = "51/2/none";
 	const run = (...args) =>
 		spawnSync(
 			process.execPath,
 			[...process.execArgv, "deploy/ack/preview-release.ts", ...args],
-			{ env: f.env, encoding: "utf8" },
+			{ env: { ...f.env, PREVIEW_SITE_PRECHECK: siteCheck }, encoding: "utf8" },
 		);
+	for (const args of [["prepare", parentFile], [f.output]]) {
+		const stale = run(...args);
+		assert.equal(stale.status, 1);
+		assert.equal(stale.stderr.trim(), "PREVIEW_BROWSER_SITE_INVALID");
+		assert.equal(existsSync(join(dir, "dispatch")), false);
+	}
+	siteCheck = "51/1/none";
 	const missing = run(f.output);
 	assert.equal(missing.status, 1);
 	assert.equal(missing.stderr.trim(), "PREVIEW_PARENT_SOURCE_MISSING");
@@ -1786,6 +1794,24 @@ test("unfinished bootstrap resolves its branch from the original protected Prepa
 	]);
 	const recover = () => bootstrapBranchHash("87", "1", f.env, f.actions);
 	assert.equal(recover(), source.branchSha256);
+	run.display_title = "deploy-preview | p2 | deploy";
+	source.slot = "p2";
+	assert.throws(
+		() => bootstrapBranchHash("87", "1", f.env, f.actions, "p2"),
+		/PREVIEW_/,
+	);
+	source.previewSlot = "p2";
+	assert.equal(
+		bootstrapBranchHash("87", "1", f.env, f.actions, "p2"),
+		source.branchSha256,
+	);
+	assert.throws(
+		() => bootstrapBranchHash("87", "1", f.env, f.actions, "p3"),
+		/PREVIEW_/,
+	);
+	run.display_title = "deploy-preview | p1 | deploy";
+	source.slot = "p1";
+	delete source.previewSlot;
 	for (const [object, key, invalid] of [
 		[row, "expired", true],
 		[run, "display_title", "deploy-preview | p2 | deploy"],
@@ -2016,6 +2042,13 @@ test("a destroy rerun reads only the first target receipt of that protected run"
 	]);
 	const read = () => readDestroyTarget(f.env, f.actions);
 	assert.deepEqual(read(), target);
+	first.display_title = "deploy-preview | p5 | destroy";
+	assert.throws(() => readDestroyTarget(f.env, f.actions, "p5"), /PREVIEW_/);
+	target.slot = "p5";
+	assert.deepEqual(readDestroyTarget(f.env, f.actions, "p5"), target);
+	assert.throws(() => readDestroyTarget(f.env, f.actions, "p4"), /PREVIEW_/);
+	delete target.slot;
+	first.display_title = "deploy-preview | p1 | destroy";
 	for (const [obj, key, value] of [
 		[target, "runId", "88"],
 		[target, "attempt", "2"],

@@ -3,28 +3,38 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
+import { assertSourceOnMain } from "../release/image-mirror.ts";
+import { previewArtifactReader } from "../release/preview-artifact.ts";
+import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
+import type { PreviewAcceptance } from "./preview-accept.ts";
+import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
+import { bootstrapPreviewInstallation, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
+import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
-import { installedPreviewImages, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
+import { destroyPreviewInstallation } from "./preview-destroy.ts";
+import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, restorePreviewMaterial } from "./preview-installation.ts";
+import { previewReplacementRecord, type PreviewReplacement } from "./preview-replacement.ts";
 import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
 import { acceptPreviewPiCheckpointIfSelected } from "./preview-pi-checkpoint-accept.ts";
-import { previewSlot } from "./preview-slot.ts";
+import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import { completedAttempt, updateSlot } from "./preview-slot-writer.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
-const namespace = "agent-infra-preview-p1";
-const logNamespace = namespace + "-logs";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
-type Inputs = { command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "destroy" } | { command: "accept"; checkpoint?: string };
+type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept"; checkpoint?: string });
 
-type NetworkPolicyEnvironment = Pick<NodeJS.ProcessEnv,
-	"AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE" | "AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE">;
+type NetworkPolicyEnvironment = {
+	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: string;
+	AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE?: string;
+};
 
-export function networkPolicyEnvironment(laneRoot: string): NetworkPolicyEnvironment {
+export function networkPolicyEnvironment(laneRoot: string, slot: PreviewSlot = "p1"): NetworkPolicyEnvironment {
 	const privateDirectory = (path: string) => {
 		const stat = lstatSync(path, { throwIfNoEntry: false });
 		assert(path.startsWith("/") && stat?.isDirectory() && !stat.isSymbolicLink() &&
@@ -35,7 +45,7 @@ export function networkPolicyEnvironment(laneRoot: string): NetworkPolicyEnviron
 	const root = realpathSync(laneRoot);
 	const secrets = join(root, ".secrets");
 	privateDirectory(secrets);
-	const directory = join(secrets, "p1");
+	const directory = join(secrets, previewSlot(slot));
 	privateDirectory(directory);
 	assert(realpathSync(directory) === directory, "PREVIEW_NETWORKPOLICY_INPUT_PATH_INVALID");
 	const privateFile = (name: string) => {
@@ -64,25 +74,28 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
 	const inputs = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
 	const slot = previewSlot(inputs?.slot);
-	assert(slot === "p1", "PREVIEW_SLOT_CONFIGURATION_NOT_READY");
 	const checkpoint = previewPiCheckpointSelection(inputs, env.GITHUB_RUN_ATTEMPT);
-	if (inputs?.command === "accept") return { command: "accept", ...(checkpoint === undefined ? {} : { checkpoint }) };
+	if (inputs?.command === "accept") return { slot, command: "accept", ...(checkpoint === undefined ? {} : { checkpoint }) };
 	if (inputs?.command === "destroy") {
 		assert(inputs.confirm_slot === slot, "PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
-		return { command: "destroy" };
+		return { slot, command: "destroy" };
+	}
+	if (inputs?.command === "prepare-namespace") {
+		assert([undefined, false, "false"].includes(inputs.replace) && !inputs.confirm_slot, "PREVIEW_NAMESPACE_PREPARE_INVALID");
+		return { slot, command: "prepare-namespace", ...previewSource(inputs.branch, inputs.source_sha) };
 	}
 	assert(inputs?.command === "deploy", "PREVIEW_COMMAND_INVALID");
 	assert([undefined, false, true, "false", "true"].includes(inputs.replace), "PREVIEW_REPLACE_INPUT_INVALID");
-	return { command: "deploy", ...previewSource(inputs.branch, inputs.source_sha), replace: inputs.replace === true || inputs.replace === "true" };
+	return { slot, command: "deploy", ...previewSource(inputs.branch, inputs.source_sha), replace: inputs.replace === true || inputs.replace === "true" };
 }
 
-export function writeRelease(path: string, encoded: string, branch: string, sourceSha: string, images: { pullPrefix?: string; releasePullPrefix?: string } | undefined) {
+export function writeRelease(path: string, encoded: string, branch: string, sourceSha: string, images: { pullPrefix?: string; releasePullPrefix?: string } | undefined, selected: PreviewSlot = "p1") {
 	assert(encoded && encoded.length < 64 * 1024, "PREVIEW_RELEASE_INVALID");
 	const release = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
 	assert(release.source?.repository === repository && release.source.sha === sourceSha &&
 		release.source.branchSha256 === branchHash(branch) && !Object.hasOwn(release.source, "branch"), "PREVIEW_RELEASE_INVALID");
-	assert(release.source.previewSlot === "p1" && typeof images?.pullPrefix === "string" && images.pullPrefix.length > 0 &&
-		images.releasePullPrefix === images.pullPrefix + "/preview/p1", "PREVIEW_RELEASE_REPOSITORY_INVALID");
+	assert(release.source.previewSlot === previewSlot(selected) && typeof images?.pullPrefix === "string" && images.pullPrefix.length > 0 &&
+		!images.pullPrefix.includes("/preview/") && images.releasePullPrefix === images.pullPrefix + "/preview/" + selected, "PREVIEW_RELEASE_REPOSITORY_INVALID");
 	release.source.branch = branch;
 	writeFileSync(path, JSON.stringify(release), { mode: 0o600, flag: "wx" });
 }
@@ -92,8 +105,10 @@ export function openPreviewLog(file: string) {
 	return openSync(file, "ax", 0o600);
 }
 
-export function savePreviewLog(file: string, run: string, attempt: string, save: (body: string) => void): number {
+export function savePreviewLog(file: string, run: string, attempt: string, save: (body: string) => void, slot: PreviewSlot = "p1"): number {
 	previewRun(run, attempt);
+	const selected = previewSlot(slot);
+	const logNamespace = previewNamespace(selected) + "-logs";
 	const fd = openSync(file, "r");
 	const buffer = Buffer.alloc(512 * 1024);
 	let part = 0;
@@ -103,7 +118,7 @@ export function savePreviewLog(file: string, run: string, attempt: string, save:
 			part++;
 			save(JSON.stringify({ apiVersion: "v1", kind: "Secret", immutable: true, type: "Opaque",
 				metadata: { name: `preview-log-${run}-${attempt}-${part}`, namespace: logNamespace,
-					labels: { "agent-infra.agora.io/preview-log": "p1" } },
+					labels: { "agent-infra.agora.io/preview-log": selected } },
 				data: { "output.log.gz": gzipSync(buffer.subarray(0, count)).toString("base64") } }));
 		}
 		return part;
@@ -116,18 +131,19 @@ type DestroyObservation = ReturnType<typeof observeDestroyTarget>;
 type DestroyTarget = Pick<DestroyObservation, "namespaceHash" | "versionHash"> & {images: ReturnType<typeof installedPreviewImages>};
 
 function captureDestroyTarget(original: NodeJS.ProcessEnv) {
-	assert(previewCommand(original).command === "destroy" && original.GITHUB_RUN_ATTEMPT === "1", "PREVIEW_DESTROY_TARGET_INVALID");
+	const request = previewCommand(original);
+	assert(request.command === "destroy" && original.GITHUB_RUN_ATTEMPT === "1", "PREVIEW_DESTROY_TARGET_INVALID");
 	const work = mkdtempSync(join(original.RUNNER_TEMP!, "preview-destroy-"));
 	try {
 		const kubeconfig = slotKubeconfig(work, original);
-		const laneRoot = readInputs(work, kubeconfig, original.PREVIEW_PRIVATE_SHA!, original);
-		const slot = { laneRoot, kubeconfig };
+		const laneRoot = readInputs(work, kubeconfig, original.PREVIEW_PRIVATE_SHA!, original, request.slot);
+		const slot = { id: request.slot, laneRoot, kubeconfig };
 		const before = observeDestroyTarget(slot, original.GITHUB_RUN_ID!);
 		const images = before.namespaceHash ? installedPreviewImages(slot, before.namespaceHash) : [];
 		const after = observeDestroyTarget(slot, original.GITHUB_RUN_ID!);
 		assert(after.namespaceHash === before.namespaceHash && after.versionHash === before.versionHash, "PREVIEW_DESTROY_TARGET_CHANGED");
 		writeFileSync(join(original.RUNNER_TEMP!, "preview-destroy-target.json"), JSON.stringify({
-			runId: original.GITHUB_RUN_ID, attempt: "1", executor: original.GITHUB_SHA,
+			runId: original.GITHUB_RUN_ID, attempt: "1", executor: original.GITHUB_SHA, slot: request.slot,
 			namespaceHash: before.namespaceHash, versionHash: before.versionHash, images,
 		}) + "\n", { mode: 0o600, flag: "wx" });
 	} finally {
@@ -150,66 +166,144 @@ export function confirmDestroyTarget(target: DestroyTarget, live: DestroyObserva
 	return uid;
 }
 
+function verifyPreparationSource(branch: string, sourceSha: string, env: NodeJS.ProcessEnv) {
+	assert(env.GH_TOKEN, "PREVIEW_SOURCE_INVALID");
+	const { json } = previewArtifactReader(env, env.GH_TOKEN);
+	const ref = json("git/ref/heads/" + branch.split("/").map(encodeURIComponent).join("/"));
+	assert(ref.ref === "refs/heads/" + branch && ref.object?.type === "commit" && gitSha.test(ref.object.sha), "PREVIEW_SOURCE_INVALID");
+	for (const head of new Set([ref.object.sha, env.GITHUB_SHA!])) {
+		if (head !== sourceSha) assertSourceOnMain(json(`compare/${sourceSha}...${head}?per_page=1`));
+	}
+}
+
+export function verifyPreviewEvidenceNamespace(evidenceFile: string, slot: PreviewSlot, clusterUid: string, uid: string | undefined, now = Date.now()) {
+	try {
+		const evidence = parseNetworkPolicyEvidence(JSON.parse(readFileSync(evidenceFile, "utf8")));
+		assert(uid && evidence.cluster.kubeSystemNamespaceUid === clusterUid && evidence.namespace.name === previewNamespace(slot) && evidence.namespace.uid === uid);
+		verifyNetworkPolicyEvidenceTime(evidence, now);
+	} catch {
+		throw new Error("PREVIEW_NETWORKPOLICY_INPUT_INVALID");
+	}
+}
+
 export async function deployPreview(original: NodeJS.ProcessEnv) {
 	const inputs = previewCommand(original);
-	const work = mkdtempSync(join(original.RUNNER_TEMP!, "preview-deployment-"));
+	const namespace = previewNamespace(inputs.slot);
+	const logNamespace = namespace + "-logs";
+	const work = realpathSync(mkdtempSync(join(original.RUNNER_TEMP!, "preview-deployment-")));
 	const log = join(work, "command.log");
 	const fd = openPreviewLog(log);
 	let config: string | undefined;
 	let logsReady = false;
-	const result: { slot: "p1"; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" } = {
-		slot: "p1", command: inputs.command, passed: false,
+	const result: { slot: PreviewSlot; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string } = {
+		slot: inputs.slot, command: inputs.command, passed: false,
 	};
 	const kube = (args: string[], input?: string) => execFileSync("kubectl",
 		["--kubeconfig", config!, "--request-timeout=30s", ...args], { input, env: original, encoding: "utf8",
-			timeout: 60_000, maxBuffer: 4 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] }).trim();
+			timeout: 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] }).trim();
 	try {
 		config = slotKubeconfig(work, original);
+		if (inputs.command === "prepare-namespace") {
+			verifyPreparationSource(inputs.branch, inputs.sourceSha, original);
+			const laneRoot = readInputs(work, config, original.PREVIEW_PRIVATE_SHA!, original, inputs.slot);
+			Object.assign(result, preparePreviewNamespace({ id: inputs.slot, laneRoot, kubeconfig: config }, original, kube), { passed: true });
+			return;
+		}
 		assert(kube(["auth", "can-i", "create", "secrets", "-n", logNamespace]) === "yes", "PREVIEW_LOG_STORAGE_UNAVAILABLE");
 		logsReady = true;
-		appendFileSync(fd, inputs.command + " p1\n");
-		const laneRoot = readInputs(work, config, original.PREVIEW_PRIVATE_SHA!, original);
-		const lane = JSON.parse(readFileSync(join(laneRoot, "environments/p1/lane.json"), "utf8"));
-		assert(lane.namespace === namespace && lane.release === "agent-infra" && lane.cluster?.kubeSystemUid &&
-			kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === lane.cluster.kubeSystemUid, "PREVIEW_TARGET_INVALID");
+		appendFileSync(fd, inputs.command + " " + inputs.slot + "\n");
+		const laneRoot = readInputs(work, config, original.PREVIEW_PRIVATE_SHA!, original, inputs.slot);
+		const slot = { id: inputs.slot, laneRoot, kubeconfig: config };
+		const lane = loadPreviewLane(slot);
+		assert(lane.namespace === namespace && kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === lane.cluster.kubeSystemUid,
+			"PREVIEW_TARGET_INVALID");
 		const checkout = join(work, "main");
-		checkoutSource(original.GITHUB_SHA!, checkout);
 		const releaseFile = join(work, "release.json");
-		const slot = { laneRoot, kubeconfig: config };
-		const env: NodeJS.ProcessEnv = { ...original, GITHUB_WORKSPACE: checkout, AGENT_INFRA_KUBECONFIG: config,
+		const env: NodeJS.ProcessEnv = {
+			...original, PREVIEW_SLOT: inputs.slot, GITHUB_WORKSPACE: checkout, AGENT_INFRA_KUBECONFIG: config,
 			AGENT_INFRA_CHART_DIR: join(checkout, "deploy/ack/chart"), AGENT_INFRA_RELEASE_FILE: releaseFile,
-			AGENT_INFRA_STATE_DIR: join(work, "state"), AGENT_INFRA_RELAY_KEY_FILE: join(laneRoot, ".secrets/p1/material/relay-key"),
-			AGENT_INFRA_PREVIEW_LOG_FILE: log, ASSUME_YES: "1" };
-		if (inputs.command === "deploy") Object.assign(env, networkPolicyEnvironment(laneRoot));
-		const command = (phase: string, ...args: string[]) => {
-			appendFileSync(fd, phase + "\n");
-			execFileSync("bash", [join(laneRoot, "deploy.sh"), "p1", phase, ...args], { env, cwd: laneRoot,
-				timeout: 110 * 60_000, stdio: ["ignore", fd, fd] });
+			AGENT_INFRA_STATE_DIR: join(work, "state"), AGENT_INFRA_RELAY_KEY_FILE: join(laneRoot, ".secrets", inputs.slot, "material/relay-key"),
+			AGENT_INFRA_PREVIEW_LOG_FILE: log,
 		};
-		const destroy = (uid: string) => {
-			env.CONFIRM_DESTROY = namespace + "/" + uid;
-			try { command("destroy"); }
-			finally { delete env.CONFIRM_DESTROY; }
+		let network = inputs.command === "deploy" && !inputs.replace ? networkPolicyEnvironment(laneRoot, inputs.slot) : undefined;
+		Object.assign(env, network);
+		const record = previewReplacementRecord(inputs.slot, kube);
+		const writer = previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT);
+		const readNamespace = () => {
+			const live = kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]);
+			return live ? JSON.parse(live).metadata : undefined;
 		};
-		if (inputs.command === "accept") {
-			const checkpoint = await acceptPreviewPiCheckpointIfSelected({
-				slot, env, releaseFile, kube, selectedSha256: inputs.checkpoint,
-				journal: entry => appendFileSync(fd, entry + "\n"),
-			});
-			if (checkpoint) {
-				result.command = "pi-checkpoint-pod-loss";
-				result.revision = checkpoint.revision;
-				result.sourceSha = checkpoint.sourceSha;
-				result.piCheckpointPodLoss = checkpoint.outcome;
-			} else {
-				const receipt = acceptPreview({ slot, env, releaseFile, work, kube, command });
-				result.revision = receipt.revision;
-				result.sourceSha = receipt.sourceSha;
-				result.accept = receipt.outcome;
-				assert(receipt.outcome.passed, "PREVIEW_ACCEPT_FAILED");
+		const annotation = (name: string) => `agent-infra.agora.io/${inputs.slot}-${name}`;
+		const checkEvidence = (uid: string | undefined) => {
+			assert(network, "PREVIEW_NETWORKPOLICY_INPUT_INVALID");
+			verifyPreviewEvidenceNamespace(network.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE, inputs.slot, lane.cluster.kubeSystemUid, uid);
+		};
+		const prepareReplacement = (claim: PreviewReplacement) => {
+			assert(inputs.command === "deploy" && inputs.replace && claim.runId === writer.runId && claim.sourceSha === inputs.sourceSha &&
+				claim.branchSha256 === branchHash(inputs.branch), "PREVIEW_REPLACE_TARGET_CHANGED");
+			const prepared = prepareReplacementNamespace(slot, env, kube, claim, inputs.branch);
+			record.bindSuccessor(claim, prepared.namespaceUid);
+			Object.assign(result, prepared, { passed: true });
+		};
+		let resumePreparation: PreviewReplacement | undefined;
+		let continuedUid: string | undefined;
+		const assertEvidenceCurrent = () => {
+			if (!network || inputs.command !== "deploy") return;
+			const metadata = readNamespace();
+			const preparedSource = metadata?.annotations?.[annotation("prepared-source")];
+			if (inputs.slot === "p1" && !preparedSource && !continuedUid) return;
+			assert(metadata?.name === namespace && metadata.labels?.["agent-infra.agora.io/environment"] === inputs.slot &&
+				!metadata.deletionTimestamp, "PREVIEW_NAMESPACE_PREPARE_INVALID");
+			if (preparedSource && metadata.labels["agent-infra.agora.io/preview-status"] === "initializing") {
+				const branchMatches = metadata.annotations[annotation("created-branch-sha256")] === branchHash(inputs.branch);
+				assert(inputs.replace && !branchMatches || (preparedSource === inputs.sourceSha && branchMatches), "PREVIEW_NAMESPACE_PREPARE_INVALID");
 			}
-		} else if (inputs.command === "destroy") {
-			const target: DestroyTarget = readDestroyTarget(original);
+			assert(!continuedUid || metadata.uid === continuedUid, "PREVIEW_REPLACE_TARGET_CHANGED");
+			checkEvidence(metadata.uid);
+		};
+		function bindContinuation(live: ReturnType<typeof readNamespace>, claimed: PreviewReplacement | undefined) {
+			if (inputs.command !== "deploy" || !live?.annotations?.[annotation("previous-uid")] ||
+				!live.annotations[annotation("prepared-source")] ||
+				(inputs.replace && live.annotations[annotation("created-branch-sha256")] !== branchHash(inputs.branch))) return;
+			const [creatorRun, creatorAttempt] = (live.annotations[annotation("created-attempt")] ?? "").split("/");
+			const creator = previewRun(creatorRun, creatorAttempt);
+			assert(!inputs.replace && claimed && claimed.newUid === live.uid && claimed.oldUid === live.annotations[annotation("previous-uid")] && claimed.runId === creator.runId &&
+				claimed.sourceSha === inputs.sourceSha && claimed.branchSha256 === branchHash(inputs.branch) &&
+				live.annotations[annotation("prepared-source")] === inputs.sourceSha &&
+				claimed.installationId === live.labels["agent-infra.agora.io/bootstrap-id"] &&
+				BigInt(writer.runId) > BigInt(creator.runId) && completedAttempt(creator.runId, creator.attempt, undefined, inputs.slot), "PREVIEW_REPLACE_TARGET_CHANGED");
+			continuedUid = live.uid;
+		}
+		if (inputs.command === "deploy") {
+			const live = readNamespace();
+			const predecessor = live?.annotations?.[annotation("previous-uid")];
+			const preparedSource = live?.annotations?.[annotation("prepared-source")];
+			assert(inputs.replace || !live?.annotations?.["agent-infra.agora.io/preview-replace-run"], "PREVIEW_REPLACE_TARGET_CHANGED");
+			// The backup claim survives the gap between deleting the old namespace and creating the replacement.
+			const claimed = inputs.replace || (predecessor && preparedSource) || (!live && inputs.slot === "p1") ? record.read() : undefined;
+			if (!live && !inputs.replace && claimed) {
+				assert(updateSlot("destroy-receipt", namespace, lane.release, { ...env, AGENT_INFRA_PREVIEW_NAMESPACE_UID: claimed.oldUid }) !== "yes",
+					"PREVIEW_REPLACE_TARGET_CHANGED");
+			}
+			if (inputs.replace && claimed?.oldUid === live?.uid && claimed) {
+				assert(claimed.runId === writer.runId && Number(claimed.attempt) <= Number(writer.attempt) && claimed.sourceSha === inputs.sourceSha &&
+					claimed.branchSha256 === branchHash(inputs.branch), "PREVIEW_REPLACE_TARGET_CHANGED");
+			}
+			if (inputs.replace && claimed?.runId === writer.runId && (!live || (live.uid !== claimed.oldUid && predecessor === claimed.oldUid))) {
+				assert(Number(claimed.attempt) <= Number(writer.attempt) && claimed.sourceSha === inputs.sourceSha &&
+					claimed.branchSha256 === branchHash(inputs.branch) && (!claimed.newUid || live?.uid === claimed.newUid), "PREVIEW_REPLACE_TARGET_CHANGED");
+				resumePreparation = claimed;
+			} else {
+				if (live?.labels?.["agent-infra.agora.io/preview-status"] === "initializing") bindContinuation(live, claimed);
+				assertEvidenceCurrent();
+			}
+		}
+		const destroy = (uid: string) => {
+			appendFileSync(fd, "destroy\n");
+			destroyPreviewInstallation(slot, uid, work, { ...env, CONFIRM_DESTROY: namespace + "/" + uid }, kube);
+		};
+		if (inputs.command === "destroy") {
+			const target: DestroyTarget = readDestroyTarget(original, undefined, inputs.slot);
 			const observation = observeDestroyTarget(slot, original.GITHUB_RUN_ID!);
 			const uid = confirmDestroyTarget(target, observation, preparePreviewDestroy(slot));
 			if (uid) destroy(uid);
@@ -218,41 +312,120 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 			appendFileSync(original.GITHUB_OUTPUT, "cleanup_images=" + Buffer.from(JSON.stringify(target.images)).toString("base64") + "\n");
 			result.state = uid ? "destroyed" : "empty";
 		} else {
-			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha, lane.images);
-			appendFileSync(fd, "check release images\n");
-			try {
-				execFileSync(process.execPath, [join(laneRoot, "scripts/image-registry.mjs"), "--env", "p1", "--preview-release", releaseFile], {
-					env, cwd: laneRoot, timeout: 3 * 60_000, stdio: ["ignore", fd, fd],
+			checkoutSource(original.GITHUB_SHA!, checkout);
+			if (inputs.command === "accept") {
+				const checkpoint = await acceptPreviewPiCheckpointIfSelected({
+					slot, env, releaseFile, kube, selectedSha256: inputs.checkpoint,
+					journal: entry => appendFileSync(fd, entry + "\n"),
 				});
-			} catch {
-				throw new Error("PREVIEW_RELEASE_IMAGES_UNAVAILABLE");
+				if (checkpoint) {
+					result.command = "pi-checkpoint-pod-loss";
+					result.revision = checkpoint.revision;
+					result.sourceSha = checkpoint.sourceSha;
+					result.piCheckpointPodLoss = checkpoint.outcome;
+					result.passed = true;
+					return;
+				}
+				const { acceptPreview }: typeof import("./preview-accept.ts") = await import(pathToFileURL(join(checkout, "deploy/ack/preview-accept.ts")).href);
+				const receipt = acceptPreview({
+					slot, env, releaseFile, work, kube,
+					prepareAgentSchema() {
+						execFileSync("pnpm", ["--filter", "@agent-infra/contracts", "install", "--prod", "--frozen-lockfile", "--ignore-scripts"],
+							{ env, cwd: checkout, timeout: 15 * 60_000, stdio: ["ignore", "pipe", "pipe"] });
+					},
+					command(phase) {
+						assert(phase === "accept", "PREVIEW_COMMAND_INVALID");
+						execFileSync(process.execPath, [join(checkout, "deploy/ack/preview-task-acceptance.ts"), laneRoot], { env, cwd: checkout,
+							timeout: 105 * 60_000, stdio: ["ignore", fd, fd] });
+					},
+				});
+				result.revision = receipt.revision;
+				result.sourceSha = receipt.sourceSha;
+				result.accept = receipt.outcome;
+				assert(receipt.outcome.passed, "PREVIEW_ACCEPT_FAILED");
+			} else {
+				writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha, lane.images, inputs.slot);
+				if (resumePreparation) {
+					prepareReplacement(resumePreparation);
+					return;
+				}
+				const target = JSON.parse(readFileSync(releaseFile, "utf8"));
+				const helm = (args: string[], input?: string) => execFileSync("helm", ["--kubeconfig", config!, ...args], {
+					input, env, encoding: "utf8", timeout: 55 * 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
+				});
+				const assertMaterialsCurrent = await projectPreviewDeployMaterials(slot, original, kube);
+				const liveUid = () => kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]) || undefined;
+				const browserSite = await readPreviewBrowserSite(slot, liveUid);
+				const fixtureUid = browserSite && precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube);
+				validatePreviewRoleBindings(slot, kube);
+				const { verifyPreviewSlotMaterial, verifyPreviewMaterialProjection } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-material.ts")).href);
+				const { verifyPreviewPullImages } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-registry-pull.ts")).href);
+				const approved = await verifyPreviewMaterialProjection(slot, env.AGENT_INFRA_CHART_DIR, work, helm);
+				await verifyPreviewSlotMaterial(slot, approved.messagingEnabled);
+				appendFileSync(fd, "check release images\n");
+				await verifyPreviewPullImages(slot, target, { postgresImage: approved.postgresImage });
+				const filters = ["--filter", "@agent-infra/platform-core...", "--filter", "@agent-infra/agent-runtime...",
+					"--filter", "@agent-infra/model-catalog...", "--filter", "@agent-infra/image-registry..."];
+				const dependency = (args: string[]) => execFileSync("pnpm", args, { env, cwd: checkout, timeout: 15 * 60_000, stdio: ["ignore", fd, fd] });
+				dependency(["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters]);
+				dependency([...filters, "run", "build"]);
+				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
+				const before = previewStatus("status", env);
+				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
+				if (before.state !== "deployed" && !continuedUid) {
+					const live = readNamespace();
+					if (live?.annotations?.[annotation("previous-uid")] && live.annotations[annotation("prepared-source")]) {
+						const ready = live.labels?.["agent-infra.agora.io/preview-status"] === "ready";
+						const rawMarker = ready ? kube(["get", "secret", "preview-slot-status", "-n", namespace, "--ignore-not-found", "-o", "json"]) : "";
+						const marker = rawMarker && JSON.parse(rawMarker);
+						const previous = marker && Buffer.from(marker.data?.previousDeployment ?? "", "base64").toString("utf8");
+						if (!previous || Buffer.from(marker.data?.namespaceUid ?? "", "base64").toString("utf8") !== live.uid)
+							bindContinuation(live, record.read());
+					}
+				}
+				assertMaterialsCurrent?.();
+				assertEvidenceCurrent();
+				if (browserSite) assert(precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube) === fixtureUid, "PREVIEW_BROWSER_SITE_INVALID");
+				let replacement: PreviewReplacement | undefined;
+				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, writer, uid => {
+					assertMaterialsCurrent?.();
+					const installed = JSON.parse(readFileSync(join(laneRoot, ".secrets", inputs.slot, "material", "installation.json"), "utf8"));
+					assert(installed.namespaceUid === uid, "PREVIEW_REPLACE_TARGET_CHANGED");
+					replacement = record.reserve({ slot: inputs.slot, namespace, oldUid: uid, installationId: installed.installationId,
+						branchSha256: branchHash(inputs.branch), sourceSha: inputs.sourceSha, ...writer });
+					destroy(uid);
+				}, (runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot), fixtureUid);
+				if (replacement) {
+					prepareReplacement(replacement);
+					return;
+				}
+				// A same-branch request, even with replace selected, proceeds as a normal deployment.
+				network ??= networkPolicyEnvironment(laneRoot, inputs.slot);
+				Object.assign(env, network);
+				assertEvidenceCurrent();
+				const prepared = restorePreviewMaterial(slot, expectedUid);
+				appendFileSync(fd, "bootstrap\n");
+				assertMaterialsCurrent?.();
+				const uid = await bootstrapPreviewInstallation(slot, work, env, kube);
+				assert(fixtureUid === undefined || fixtureUid === uid, "PREVIEW_BROWSER_SITE_INVALID");
+				assertEvidenceCurrent();
+				persistPreviewMaterial(slot, prepared);
+				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent });
+				const after = previewStatus("status", env);
+				assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
+					after.branchSha256 === branchHash(inputs.branch) && after.revision === rollout.revision && after.sourceRun ===
+					"https://github.com/" + repository + "/actions/runs/" + original.GITHUB_RUN_ID + "/attempts/" + original.GITHUB_RUN_ATTEMPT,
+					"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
+				result.revision = after.revision;
+				result.sourceSha = after.sourceSha;
 			}
-			const before = previewStatus("status", original);
-			assert("state" in before, "PREVIEW_STATUS_UNAVAILABLE");
-			const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), destroy,
-				(runId, attempt) => bootstrapBranchHash(runId, attempt, original));
-			const prepared = restorePreviewMaterial(slot, expectedUid);
-			command("bootstrap");
-			persistPreviewMaterial(slot, prepared);
-			const archive = preparePreviewPreflight({ laneRoot, sourceSha: inputs.sourceSha, work, env });
-			env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE = archive;
-			command("deploy");
-			command("verify");
-			const after = previewStatus("status", original);
-			assert("state" in after && after.state === "deployed" && after.sourceSha === inputs.sourceSha &&
-				after.branchSha256 === branchHash(inputs.branch) && after.revision && after.sourceRun ===
-				"https://github.com/" + repository + "/actions/runs/" + original.GITHUB_RUN_ID + "/attempts/" + original.GITHUB_RUN_ATTEMPT,
-				"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
-			verifyPreviewPreflight(slot, after.revision, archive);
-			result.revision = after.revision;
-			result.sourceSha = inputs.sourceSha;
 		}
 		result.passed = true;
 	} finally {
 		closeSync(fd);
 		try {
 			if (logsReady) result.logParts = savePreviewLog(log, original.GITHUB_RUN_ID!, original.GITHUB_RUN_ATTEMPT!,
-				body => { kube(["create", "-n", logNamespace, "-f", "-", "-o", "name"], body); });
+				body => { kube(["create", "-n", logNamespace, "-f", "-", "-o", "name"], body); }, inputs.slot);
 		} catch {
 			result.passed = false;
 			throw new Error("PREVIEW_LOG_WRITE_FAILED");

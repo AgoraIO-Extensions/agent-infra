@@ -41,9 +41,16 @@ const supplied = {
 
 test("qualification scope permits one approved immutable image and derives five exact names", () => {
 	const scope = readQualificationScope(supplied);
-	const name = "ack-preflight-codex-" + owner;
+	const name = "ack-preflight-codex-c0d91f83";
 	assert.equal(scope.name, name);
 	assert.equal(scope.imageReference, imageReference);
+	assert.equal(scope.binding.owner, owner);
+	const collision = readQualificationScope({
+		...supplied,
+		owner: "c0d91f83-3a39-4cc1-bde3-3339c561ed00",
+	});
+	assert.equal(collision.name, name);
+	assert.notEqual(collision.binding.sha256, scope.binding.sha256);
 	const { items } = qualificationWindow(scope);
 	const role = items.find((item) => item.kind === "Role");
 	assert.deepEqual(

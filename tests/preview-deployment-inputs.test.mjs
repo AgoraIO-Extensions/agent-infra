@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -16,23 +17,45 @@ import { test } from "node:test";
 import { rootCertificates } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { parse, parseAllDocuments } from "yaml";
 import { previewPiCheckpointSampleSha256 } from "../deploy/ack/pi-checkpoint-pod-loss.ts";
 import {
 	piCheckpointSqlKey,
 	piCheckpointSqlPath,
 } from "../deploy/ack/pi-checkpoint-readonly.ts";
+import { browserSiteAdmissionName } from "../deploy/ack/preview-browser-acceptance-site.ts";
+import {
+	networkPolicyEnvironment,
+	verifyPreviewEvidenceNamespace,
+} from "../deploy/ack/preview-deploy.ts";
+import {
+	projectPreviewDeployMaterials,
+	provisionPreviewDeployMaterials,
+} from "../deploy/ack/preview-deploy-materials.ts";
 import {
 	packInputs,
 	publishInputs,
 	readInputs,
 } from "../deploy/ack/preview-deployment-inputs.ts";
+import {
+	verifyPreviewMaterialProjection,
+	verifyPreviewSlotMaterial,
+} from "../deploy/ack/preview-material.ts";
 import { resolvePreviewRegistryTarget } from "../deploy/ack/preview-registry-target.ts";
+import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
+import { previewOidcEvidence } from "../deploy/ack/preview-task-evidence.ts";
+import { networkPolicyDeploymentConfig } from "./support/networkpolicy-evidence.mjs";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const b64 = (value) => Buffer.from(value).toString("base64");
 const cli = fileURLToPath(
 	new URL("../deploy/ack/preview-deployment-inputs.ts", import.meta.url),
 );
+const writer = fileURLToPath(
+	new URL("../deploy/ack/preview-deploy.ts", import.meta.url),
+);
+const fixtureNamespaceUid = "12345678-1234-1234-1234-123456789abc";
+const fixtureClusterUid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 function inputs(t, slots = ["p1"]) {
 	const dir = mkdtempSync(join(tmpdir(), "preview-package-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -89,7 +112,81 @@ function inputs(t, slots = ["p1"]) {
 
 function publisher(t, slot, command) {
 	const fixture = inputs(t, [...new Set(["p1", "p2", slot])]);
-	const { dir } = fixture;
+	const { dir, file } = fixture;
+	const requests = join(dir, "git-requests");
+	const kubeRequests = join(dir, "kube-requests");
+	if (slot !== "p1") {
+		const installation = {
+			schemaVersion: 1,
+			namespace: `agent-infra-preview-${slot}`,
+			installationId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+		};
+		const clusterUid = fixtureClusterUid;
+		const laneFile = file(`environments/${slot}/lane.json`);
+		const lane = JSON.parse(readFileSync(laneFile));
+		writeFileSync(
+			laneFile,
+			JSON.stringify({ ...lane, cluster: { kubeSystemUid: clusterUid } }),
+		);
+		writeFileSync(
+			file(`environments/${slot}/certificate.json`),
+			JSON.stringify({
+				publicOrigin: `https://${slot}.example.test`,
+				ingress: { host: `${slot}.example.test`, tlsSecret: "platform-tls" },
+			}),
+		);
+		writeFileSync(
+			file(`.secrets/${slot}/evidence.json`),
+			JSON.stringify({
+				schemaVersion: 1,
+				kind: "agent-infra-networkpolicy-enforcement-evidence",
+				cluster: { kubeSystemNamespaceUid: clusterUid, clusterId: "fixture" },
+				namespace: {
+					name: installation.namespace,
+					uid: installation.installationId,
+				},
+				enforcer: {
+					runtime: "eci",
+					component: "poseidon",
+					version: "unobservable",
+				},
+				placement: {
+					architecture: "amd64",
+					legacyUnplaced: "reject",
+					selectorSha256: "1".repeat(64),
+				},
+				nodes: [],
+				probes: [],
+				networkPolicy: { templateSha256: {} },
+				observedAt: new Date(Date.now() - 60_000).toISOString(),
+				expiresAt: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
+			}),
+		);
+		writeFileSync(
+			file(`.secrets/${slot}/material/installation.json`),
+			JSON.stringify({ ...installation, environment: slot }),
+		);
+		writeFileSync(
+			file(`environments/${slot}/deploy-materials.json`),
+			JSON.stringify({
+				...installation,
+				slot,
+				version: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+				files: {
+					"material/relay-key": "text",
+					"material/file-signing.pem": "pem",
+					"material/skill-signer.pem": "pem",
+					"material/oidc-client-secret": "text",
+				},
+			}),
+		);
+		writeFileSync(
+			file(`.secrets/${slot}/secrets.json`),
+			JSON.stringify({
+				items: { oidc: { keys: { secret: "material/oidc-client-secret" } } },
+			}),
+		);
+	}
 	const bin = join(dir, "fake-bin");
 	mkdirSync(bin);
 	const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
@@ -101,7 +198,10 @@ function publisher(t, slot, command) {
 			"\n" +
 			`
 		const {spawnSync}=require("node:child_process");
-		const args=process.argv.slice(2).map(arg=>arg===${JSON.stringify(remote)}?${JSON.stringify("file://" + dir)}:arg);
+		const source=${JSON.stringify(remote)}, local=${JSON.stringify("file://" + dir)};
+		const request=process.argv.slice(2);
+		require("node:fs").appendFileSync(${JSON.stringify(requests)},JSON.stringify(request)+"\\n");
+		const args=request.map(arg=>arg===source ? local : arg==="--remote="+source ? "--remote="+local : arg);
 		const r=spawnSync(${JSON.stringify(git)},args,{stdio:"inherit"});process.exit(r.status ?? 1);
 	`,
 		{ mode: 0o700 },
@@ -117,6 +217,8 @@ function publisher(t, slot, command) {
 		data,
 	});
 	const sourceFile = join(dir, "source.json");
+	const browserControl = join(dir, "browser-control.json");
+	const namespaceFile = join(dir, "namespace.json");
 	const sqlName = "p1-pi-checkpoint-readonly";
 	const sqlFile = join(dir, "checkpoint-sql.json");
 	const reads = join(dir, "secret-reads");
@@ -150,7 +252,8 @@ function publisher(t, slot, command) {
 			"\n" +
 			`
 		const fs=require("node:fs"),args=process.argv.slice(2), target=${JSON.stringify(secretFile)};
-		if(args.includes("get"))fs.appendFileSync(${JSON.stringify(reads)},args[args.indexOf("secret")+1]+"\\n");
+		fs.appendFileSync(${JSON.stringify(kubeRequests)},JSON.stringify(args)+"\\n");
+		if(args.includes("get") && args.includes("secret"))fs.appendFileSync(${JSON.stringify(reads)},args[args.indexOf("secret")+1]+"\\n");
 		if(args.includes("patch")){
 			if(!args.includes(${JSON.stringify(`${slot}-deploy-input`)}))process.exit(1);
 			const patch=args[args.indexOf("--patch-file")+1],s=fs.lstatSync(patch);
@@ -158,10 +261,29 @@ function publisher(t, slot, command) {
 			const v=JSON.parse(fs.readFileSync(patch)),t=JSON.parse(fs.readFileSync(target));
 			if(v.metadata.resourceVersion!==t.metadata.resourceVersion)process.exit(1);
 			t.data=v.data;fs.writeFileSync(target,JSON.stringify(t));console.log("secret");
+		}else if(args.includes("get") && args.includes("namespace")){
+			const control=fs.existsSync(${JSON.stringify(browserControl)}) && JSON.parse(fs.readFileSync(${JSON.stringify(browserControl)}));
+			if(args.includes("kube-system")) process.stdout.write(control?.clusterUid ?? ${JSON.stringify(fixtureClusterUid)});
+			else if(!args.includes(${JSON.stringify(`agent-infra-preview-${slot}`)})) process.exit(1);
+			else if(fs.existsSync(${JSON.stringify(namespaceFile)})) process.stdout.write(fs.readFileSync(${JSON.stringify(namespaceFile)}));
+			else if(control?.namespace) process.stdout.write(JSON.stringify(control.namespace));
+		}else if(args.includes("auth") && args.includes(${JSON.stringify(`agent-infra-preview-${slot}-logs`)})){
+			if(!process.env.PREVIEW_TEST_ALLOW_LOGS)process.exit(1);
+			process.stdout.write("yes");
+		}else if(args.includes("create")){
+			const ns=JSON.parse(fs.readFileSync(0,"utf8"));
+			if(process.env.PREVIEW_TEST_ALLOW_LOGS && ns.kind==="Secret" && ns.metadata.namespace===${JSON.stringify(`agent-infra-preview-${slot}-logs`)})process.exit(0);
+			if(ns.kind!=="Namespace"||ns.metadata.name!==${JSON.stringify(`agent-infra-preview-${slot}`)}||fs.existsSync(${JSON.stringify(namespaceFile)}))process.exit(1);
+			ns.metadata.uid=${JSON.stringify(fixtureNamespaceUid)};ns.metadata.resourceVersion="1";
+			fs.writeFileSync(${JSON.stringify(namespaceFile)},JSON.stringify(ns));process.stdout.write(JSON.stringify(ns));
 		}else if(args.includes(${JSON.stringify(`${slot}-input-source`)})){process.stdout.write(fs.readFileSync(${JSON.stringify(sourceFile)}));}
 		else if(args.includes(${JSON.stringify(`${slot}-deploy-input`)})){process.stdout.write(fs.readFileSync(target));}
 		else if(args.includes(${JSON.stringify(sqlName)})){process.stdout.write(fs.readFileSync(${JSON.stringify(sqlFile)}));}
-		else process.exit(1);
+		else if(fs.existsSync(${JSON.stringify(browserControl)})){
+			const live=JSON.parse(fs.readFileSync(${JSON.stringify(browserControl)}));
+			if(args.includes("get")&&args.includes("configmap")&&live.registration&&args.includes(live.registration.metadata.name))process.stdout.write(JSON.stringify(live.registration));
+			else process.exit(1);
+		}else process.exit(1);
 	`,
 		{ mode: 0o700 },
 	);
@@ -187,6 +309,10 @@ function publisher(t, slot, command) {
 		event,
 		secretFile,
 		writeSource,
+		requests,
+		kubeRequests,
+		browserControl,
+		namespaceFile,
 		writeDedicatedSql,
 		reads,
 	};
@@ -227,9 +353,10 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 	}
 	writeFileSync(secretFile, saved);
 	const unpacked = readInputs(consumer, "fake", sha, env, "p2");
+	assert.equal(existsSync(join(unpacked, ".secrets/p2/same-material")), false);
 	assert.equal(
-		readFileSync(join(unpacked, ".secrets/p2/same-material"), "utf8"),
-		".secrets/p2/material/example",
+		existsSync(join(unpacked, "environments/p2/deploy-materials.json")),
+		true,
 	);
 	assert.ok(!existsSync(join(unpacked, ".secrets/p1")));
 	assert.ok(!existsSync(join(unpacked, ".secrets/prod")));
@@ -262,7 +389,11 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 });
 
 test("the protected Prepare resolver hashes the selected lane and rejects a foreign prefix", (t) => {
-	const { env, event, secretFile, commit, file } = publisher(t, "p2", "deploy");
+	const { env, event, secretFile, commit, file, requests } = publisher(
+		t,
+		"p2",
+		"deploy",
+	);
 	const runner = {
 		...env,
 		GITHUB_WORKFLOW_REF:
@@ -288,6 +419,18 @@ test("the protected Prepare resolver hashes the selected lane and rejects a fore
 	const saved = readFileSync(secretFile);
 	commit();
 	const binding = resolvePreviewRegistryTarget(runner);
+	const calls = readFileSync(requests, "utf8")
+		.trim()
+		.split("\n")
+		.map(JSON.parse);
+	assert.equal(
+		calls.some((args) => args[0] === "clone"),
+		false,
+	);
+	assert.deepEqual(
+		calls.filter((args) => args[0] === "archive").map((args) => args.at(-1)),
+		[":(literal)agent-infra/environments/p2/lane.json"],
+	);
 	assert.deepEqual(binding, {
 		run: "42",
 		attempt: "2",
@@ -340,6 +483,13 @@ function checkSelectedAcceptanceInputs(slot, t) {
 	writeFileSync(file(taskPath), gitTask);
 	const source = commit();
 	const gitFiles = JSON.parse(gunzipSync(packInputs(dir, source, slot)));
+	if (slot !== "p1") {
+		delete gitFiles[taskPath];
+		delete gitFiles[`environments/${slot}/deploy-materials.json`];
+		delete gitFiles[`.secrets/${slot}/evidence.json`];
+		delete gitFiles[`.secrets/${slot}/material/example`];
+		delete gitFiles[`.secrets/${slot}/same-material`];
+	}
 	writeSource({
 		[oidcKey]: b64(oidc),
 		[taskKey]: b64(task),
@@ -391,22 +541,36 @@ function checkSelectedAcceptanceInputs(slot, t) {
 
 	writeSource({ [oidcKey]: b64(oidc) });
 	const fallbackEnv = { ...env, GITHUB_RUN_ID: "43" };
-	assert.equal(publishInputs(fallbackEnv).commit, source);
-	const fallback = unpack("fallback", fallbackEnv);
-	assert.equal(readFileSync(join(fallback, oidcPath), "utf8"), oidc);
-	assert.equal(readFileSync(join(fallback, taskPath), "utf8"), gitTask);
+	if (slot === "p1") {
+		assert.equal(publishInputs(fallbackEnv).commit, source);
+		const fallback = unpack("fallback", fallbackEnv);
+		assert.equal(readFileSync(join(fallback, oidcPath), "utf8"), oidc);
+		assert.equal(readFileSync(join(fallback, taskPath), "utf8"), gitTask);
+	} else {
+		assert.throws(
+			() => publishInputs(fallbackEnv),
+			/PREVIEW_SLOT_CONFIGURATION_NOT_READY/,
+		);
+		assert.deepEqual(readFileSync(secretFile), saved);
+		const cert = JSON.parse(
+			readFileSync(join(root, `environments/${slot}/certificate.json`)),
+		);
+		assert.equal(cert.publicOrigin, `https://${slot}.example.test`);
+	}
 
 	writeSource({ [oidcKey]: "not-base64!" });
 	writeFileSync(event, JSON.stringify({ inputs: { command: "deploy", slot } }));
 	const deployEnv = { ...env, GITHUB_RUN_ID: "44" };
 	assert.equal(publishInputs(deployEnv).commit, source);
 	const deploy = unpack("deploy", deployEnv);
-	assert.equal(readFileSync(join(deploy, taskPath), "utf8"), gitTask);
+	if (slot === "p1")
+		assert.equal(readFileSync(join(deploy, taskPath), "utf8"), gitTask);
+	else assert.equal(existsSync(join(deploy, taskPath)), false);
 	assert.equal(existsSync(join(deploy, oidcPath)), false);
 }
 
 for (const slot of ["p1", "p2", "p3", "p4", "p5"]) {
-	test(`${slot} accept binds both selected Secret inputs and preserves selected Git fallback`, (t) =>
+	test(`${slot} accept binds both selected Secret inputs and keeps historical p1 Git fallback`, (t) =>
 		checkSelectedAcceptanceInputs(slot, t));
 }
 
@@ -463,13 +627,14 @@ test("#5013 invalid or oversized p1 accept material is never published or logged
 	assert.deepEqual(readFileSync(secretFile), previous);
 });
 
-test("the consumer receives only p1 files from the bound commit, including schema and in-slot aliases", (t) => {
+test("the consumer receives only protected p1 values and in-slot material aliases from the bound commit", (t) => {
 	const { dir, file, commit } = inputs(t, ["p1", "p2"]);
 	const source = commit();
 	writeFileSync(file(".secrets/p1/material/example"), "uncommitted");
 	const bytes = packInputs(dir, source);
 	const files = JSON.parse(gunzipSync(bytes));
-	assert.ok(files["values.schema.json"]);
+	assert.equal(files["deploy.sh"], undefined);
+	assert.equal(files["values.schema.json"], undefined);
 	assert.equal(
 		files[".secrets/p1/same-material"],
 		files[".secrets/p1/material/example"],
@@ -557,7 +722,9 @@ test("the consumer receives only p1 files from the bound commit, including schem
 		".secrets/prod/material/example",
 		"environments/p2/lane.json",
 	]) {
-		secret(gzipSync(JSON.stringify({ ...files, [path]: files["deploy.sh"] })));
+		secret(
+			gzipSync(JSON.stringify({ ...files, [path]: files["values-p1.yaml"] })),
+		);
 		assert.throws(
 			() => readInputs(invalidWork, "fake", source, env),
 			/PREVIEW_DEPLOY_INPUT_INVALID/u,
@@ -585,8 +752,6 @@ test("each configured slot packs its own values and material and rejects absent 
 		assert.deepEqual(
 			Object.keys(files).sort(),
 			[
-				"deploy.sh",
-				"values.schema.json",
 				`values-${slot}.yaml`,
 				`values-generic-chart-${slot}.yaml`,
 				`environments/${slot}/lane.json`,
@@ -599,9 +764,1339 @@ test("each configured slot packs its own values and material and rejects absent 
 	rmSync(file("values-generic-chart-p3.yaml"));
 	assert.throws(
 		() => packInputs(dir, commit(), "p3"),
-		/PREVIEW_DEPLOY_INPUT_INVALID/u,
+		/PREVIEW_SLOT_CONFIGURATION_NOT_READY/u,
 	);
 });
+
+for (const scenario of ["missing", "omitted", "committed"]) {
+	test(`p2 publication rejects ${scenario} protected material before reading its bytes or touching the delivery Secret`, (t) => {
+		const f = publisher(t, "p2", "deploy");
+		const descriptor = f.file("environments/p2/deploy-materials.json");
+		const material = ".secrets/p2/material/oidc-client-secret";
+		writeFileSync(f.file(material), "synthetic confidential canary");
+		if (scenario === "missing") rmSync(descriptor);
+		if (scenario === "omitted") {
+			const approved = JSON.parse(readFileSync(descriptor));
+			delete approved.files["material/oidc-client-secret"];
+			writeFileSync(descriptor, JSON.stringify(approved));
+		}
+		f.commit();
+		const saved = readFileSync(f.secretFile);
+		assert.throws(
+			() => publishInputs(f.env),
+			/PREVIEW_(DEPLOY_INPUT_INVALID|SLOT_CONFIGURATION_NOT_READY)/,
+		);
+		const calls = readFileSync(f.requests, "utf8")
+			.trim()
+			.split("\n")
+			.map(JSON.parse);
+		assert.equal(
+			calls.some((args) => args[0] === "clone"),
+			false,
+		);
+		const probe = calls.filter(
+			(args) =>
+				args[0] === "archive" &&
+				args.includes(":(literal)agent-infra/" + material),
+		);
+		assert.equal(probe.length, scenario === "committed" ? 1 : 0);
+		assert.ok(
+			probe.every((args) =>
+				args.includes(":(exclude,literal)agent-infra/" + material),
+			),
+		);
+		assert.ok(
+			readFileSync(f.kubeRequests, "utf8")
+				.split("\n")
+				.every(
+					(line) =>
+						!line.includes("p2-deploy-input") &&
+						!line.includes("p2-deploy-material-source"),
+				),
+		);
+		assert.deepEqual(readFileSync(f.secretFile), saved);
+	});
+}
+
+test("the protected namespace command enables fresh evidence for a previously empty p2", (t) => {
+	const f = publisher(t, "p2", "prepare-namespace");
+	const namespace = "agent-infra-preview-p2";
+	const lane = f.file("environments/p2/lane.json");
+	writeFileSync(
+		lane,
+		JSON.stringify({
+			...JSON.parse(readFileSync(lane)),
+			release: "agent-infra",
+		}),
+	);
+	const evidencePath = f.file(".secrets/p2/evidence.json");
+	const evidence = JSON.parse(readFileSync(evidencePath));
+	rmSync(evidencePath);
+	const source = "a".repeat(40);
+	const prepare = {
+		command: "prepare-namespace",
+		slot: "p2",
+		branch: "main",
+		source_sha: source,
+	};
+	writeFileSync(f.event, JSON.stringify({ inputs: prepare }));
+	const sha = f.commit();
+	assert.equal(publishInputs(f.env).commit, sha);
+	const packed = JSON.parse(
+		gunzipSync(
+			Buffer.from(
+				JSON.parse(readFileSync(f.secretFile)).data["inputs.gz"],
+				"base64",
+			),
+		),
+	);
+	assert.deepEqual(Object.keys(packed).sort(), [
+		".secrets/p2/material/installation.json",
+		"environments/p2/lane.json",
+	]);
+	const gh = join(f.dir, "fake-bin", "gh");
+	writeFileSync(
+		gh,
+		`#!${process.execPath}\nconst request=process.argv.at(-1);if(request.endsWith("/git/ref/heads/main")) console.log(JSON.stringify({ref:"refs/heads/main",object:{sha:${JSON.stringify(source)},type:"commit"}}));else process.exit(1);\n`,
+		{ mode: 0o700 },
+	);
+	const env = {
+		...f.env,
+		GH_TOKEN: "fixture",
+		GITHUB_SHA: source,
+		PREVIEW_PRIVATE_SHA: sha,
+	};
+	const call = (override = {}) =>
+		spawnSync(process.execPath, [writer], {
+			env: { ...env, ...override },
+			encoding: "utf8",
+		});
+	const before = readFileSync(f.kubeRequests, "utf8");
+	const fork = call({ GITHUB_REPOSITORY: "fork/agent-infra" });
+	assert.match(fork.stderr, /PREVIEW_EXECUTOR_UNTRUSTED/);
+	const foreign = call({ GITHUB_SHA: "b".repeat(40) });
+	assert.notEqual(foreign.status, 0);
+	assert.equal(readFileSync(f.kubeRequests, "utf8"), before);
+	for (const run of [env.GITHUB_RUN_ID, "43"]) {
+		const current = { ...env, GITHUB_RUN_ID: run };
+		assert.equal(publishInputs(current).commit, sha);
+		const applied = call(current);
+		assert.equal(applied.status, 0, applied.stderr);
+		assert.deepEqual(JSON.parse(applied.stdout), {
+			slot: "p2",
+			command: "prepare-namespace",
+			passed: true,
+			state: "namespace-prepared",
+			namespace,
+			namespaceUid: fixtureNamespaceUid,
+			sourceSha: source,
+		});
+	}
+	const commands = readFileSync(f.kubeRequests, "utf8")
+		.slice(before.length)
+		.trim()
+		.split("\n")
+		.map(JSON.parse);
+	const mutations = commands.filter(
+		(args) =>
+			args.some((arg) =>
+				["create", "apply", "patch", "replace", "delete"].includes(arg),
+			) && !args.includes("p2-deploy-input"),
+	);
+	assert.equal(mutations.length, 1);
+	assert.ok(mutations[0].includes("create"));
+	const ns = JSON.parse(readFileSync(f.namespaceFile));
+	assert.equal(
+		ns.metadata.labels["agent-infra.agora.io/preview-status"],
+		"initializing",
+	);
+	assert.equal(
+		ns.metadata.annotations["agent-infra.agora.io/p2-prepared-source"],
+		source,
+	);
+	const status = spawnSync(
+		process.execPath,
+		[
+			fileURLToPath(
+				new URL("../deploy/ack/preview-status.ts", import.meta.url),
+			),
+			"status",
+		],
+		{ env: { ...env, PREVIEW_SLOT: "p2" }, encoding: "utf8" },
+	);
+	assert.equal(
+		status.status,
+		0,
+		`${status.stderr} ${readFileSync(f.kubeRequests, "utf8").trim().split("\n").at(-1)}`,
+	);
+	assert.deepEqual(JSON.parse(status.stdout), {
+		slot: "p2",
+		state: "incomplete",
+		namespacePrepared: true,
+	});
+
+	writeFileSync(
+		f.event,
+		JSON.stringify({ inputs: { ...prepare, command: "deploy" } }),
+	);
+	const deployEnv = { ...env, GITHUB_RUN_ID: "44" };
+	assert.throws(
+		() => publishInputs(deployEnv),
+		/PREVIEW_SLOT_CONFIGURATION_NOT_READY/,
+	);
+	const now = Date.now();
+	evidence.namespace.uid = fixtureNamespaceUid;
+	evidence.observedAt = new Date(now - 10_000).toISOString();
+	evidence.expiresAt = new Date(now + 60_000).toISOString();
+	writeFileSync(evidencePath, JSON.stringify(evidence));
+	const next = f.commit();
+	assert.equal(publishInputs(deployEnv).commit, next);
+	const work = join(f.dir, "deployment-evidence");
+	mkdirSync(work, { mode: 0o700 });
+	const unpack = readInputs(realpathSync(work), "fake", next, deployEnv, "p2");
+	const packedEvidence = networkPolicyEnvironment(
+		unpack,
+		"p2",
+	).AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE;
+	const verify = (uid, when, cluster = fixtureClusterUid) =>
+		verifyPreviewEvidenceNamespace(packedEvidence, "p2", cluster, uid, when);
+	assert.doesNotThrow(() => verify(fixtureNamespaceUid, now));
+	assert.throws(
+		() => verify(fixtureClusterUid, now),
+		/PREVIEW_NETWORKPOLICY_INPUT_INVALID/,
+	);
+	assert.throws(
+		() => verify(fixtureNamespaceUid, now + 60_000),
+		/PREVIEW_NETWORKPOLICY_INPUT_INVALID/,
+	);
+	assert.throws(
+		() => verify(fixtureNamespaceUid, now, fixtureNamespaceUid),
+		/PREVIEW_NETWORKPOLICY_INPUT_INVALID/,
+	);
+	const records = readFileSync(f.kubeRequests, "utf8");
+	ns.metadata.uid = fixtureClusterUid;
+	writeFileSync(f.namespaceFile, JSON.stringify(ns));
+	const rejected = call({
+		...deployEnv,
+		PREVIEW_PRIVATE_SHA: next,
+		PREVIEW_TEST_ALLOW_LOGS: "1",
+	});
+	assert.equal(rejected.status, 1);
+	assert.match(rejected.stderr, /PREVIEW_NETWORKPOLICY_INPUT_INVALID/);
+	const newRequests = readFileSync(f.kubeRequests, "utf8")
+		.slice(records.length)
+		.trim()
+		.split("\n")
+		.map(JSON.parse);
+	assert.equal(
+		newRequests.some((args) =>
+			args.some((arg) => ["apply", "replace", "delete", "patch"].includes(arg)),
+		),
+		false,
+	);
+	assert.equal(
+		newRequests
+			.filter(
+				(args) => args.includes("create") && !args.includes("p2-deploy-input"),
+			)
+			.every((args) => args.includes("agent-infra-preview-p2-logs")),
+		true,
+	);
+});
+
+test("the selected publisher archives the NetworkPolicy evidence opened by the deploy writer", (t) => {
+	const f = publisher(t, "p5", "deploy");
+	const evidencePath = f.file(".secrets/p5/evidence.json");
+	const evidence = readFileSync(evidencePath);
+	rmSync(evidencePath);
+	f.commit();
+	assert.throws(
+		() => publishInputs(f.env),
+		/PREVIEW_SLOT_CONFIGURATION_NOT_READY/,
+	);
+	assert.ok(!readFileSync(f.kubeRequests, "utf8").includes("p5-deploy-input"));
+	writeFileSync(evidencePath, evidence);
+	const config = networkPolicyDeploymentConfig();
+	writeFileSync(
+		f.file(".secrets/p5/networkpolicy-config.json"),
+		JSON.stringify(config),
+	);
+	const source = f.commit();
+	assert.equal(publishInputs(f.env).commit, source);
+	const work = join(f.dir, "writer-work");
+	mkdirSync(work, { mode: 0o700 });
+	const root = readInputs(realpathSync(work), "fake", source, f.env, "p5");
+	const inputs = networkPolicyEnvironment(root, "p5");
+	assert.equal(
+		JSON.parse(readFileSync(inputs.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE))
+			.namespace.name,
+		"agent-infra-preview-p5",
+	);
+	assert.deepEqual(
+		JSON.parse(
+			readFileSync(inputs.AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE),
+		),
+		config,
+	);
+});
+
+test("new slot acceptance rejects a missing selected certificate before touching the delivery Secret", (t) => {
+	const f = publisher(t, "p5", "accept");
+	rmSync(f.file("environments/p5/certificate.json"));
+	f.writeSource({
+		"task-acceptance.json": b64("{}"),
+		"oidc-acceptance.json": b64("{}"),
+	});
+	f.commit();
+	assert.throws(
+		() => publishInputs(f.env),
+		/PREVIEW_SLOT_CONFIGURATION_NOT_READY/,
+	);
+	assert.ok(!readFileSync(f.kubeRequests, "utf8").includes("p5-deploy-input"));
+});
+
+test("a Web-only p2 publishes, projects and validates without optional signing material", async (t) => {
+	const f = publisher(t, "p2", "deploy");
+	const base = ".secrets/p2/";
+	const put = (path, content) => {
+		const file = f.file(path);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(
+			file,
+			typeof content === "string" ? content : JSON.stringify(content),
+		);
+	};
+	const descriptorPath = "environments/p2/deploy-materials.json";
+	const approved = JSON.parse(readFileSync(f.file(descriptorPath)));
+	const runtime = generateKeyPairSync("ed25519");
+	const material = {
+		"material/relay-key": b64("fixture-relay-key-" + "x".repeat(32)),
+		"material/oidc-client-secret": b64("fixture-oidc-secret"),
+		"material/base-secret": b64("fixture-base-secret"),
+		"material/runtime-grant.pem": b64(
+			runtime.privateKey.export({ type: "pkcs8", format: "pem" }),
+		),
+	};
+	approved.files = {
+		"material/relay-key": "text",
+		"material/oidc-client-secret": "text",
+		"material/base-secret": "text",
+		"material/runtime-grant.pem": "pem",
+	};
+	put(descriptorPath, approved);
+	const lanePath = "environments/p2/lane.json";
+	put(lanePath, {
+		...JSON.parse(readFileSync(f.file(lanePath))),
+		release: "agent-infra",
+		productionHosts: ["prod.example.test"],
+	});
+	const baseKeys = [
+		"password",
+		"01-roles.sql",
+		"url",
+		"token",
+		"public.pem",
+		"service-token",
+		"keyring.pem",
+		"read-token",
+		"ca.crt",
+		"tls.crt",
+		"tls.key",
+		"corp-secret",
+	];
+	put(base + "secrets.json", {
+		items: {
+			oidc: { keys: { secret: "material/oidc-client-secret" } },
+			base: {
+				keys: {
+					...Object.fromEntries(
+						baseKeys.map((key) => [key, "material/base-secret"]),
+					),
+					"runtime-grant.pem": "material/runtime-grant.pem",
+				},
+			},
+		},
+	});
+	const baseSecrets = [
+		"database",
+		"directoryDatabase",
+		"directoryMigrationDatabase",
+		"apiProxyToken",
+		"encryptionPublicKey",
+		"workerRuntimeAuth",
+		"workerKeyring",
+		"workerDirectoryRead",
+		"workerCa",
+		"directoryCa",
+		"directoryRuntime",
+	];
+	put("values-generic-chart-p2.yaml", {});
+	put("values-p2.yaml", {
+		chartSecrets: { enabled: true },
+		configuration: { enabled: true },
+		ingress: { enabled: true, className: "new-magic-nginx" },
+		platformWeb: { loginMode: "oidc" },
+		platformApi: {
+			oidcClientSecretRef: { name: "oidc", key: "secret" },
+			connectionSystemAccess: { enabled: false },
+		},
+		directory: { sourceModule: "" },
+		postgres: { adminSecret: "base", initializationSecret: "base" },
+		secrets: Object.fromEntries(baseSecrets.map((key) => [key, "base"])),
+		files: { enabled: false },
+		skillHub: { enabled: false, objectStorage: { enabled: false } },
+	});
+	put("environments/p2/template-preflight.json", {
+		approvedRelayOrigin: "https://relay.example.test",
+	});
+	put(
+		base + "material/runtime-grant-public.pem",
+		runtime.publicKey.export({ type: "spki", format: "pem" }),
+	);
+	put(base + "material/encryption-public.json", {
+		publicKey: "fixture-encryption-key",
+	});
+	for (const role of ["api", "worker"]) {
+		put(
+			base + `config/${role}/configuration.mjs`,
+			"export const deployment = {};",
+		);
+		put(base + `config/${role}/oidc.json`, {
+			issuer: "https://identity.example.test",
+			clientId: "fixture-client",
+			corporationId: "fixture-corp",
+			directorySource: "enterprise-tools",
+		});
+	}
+	put(base + "config/worker/session-capacity.json", {
+		schemaVersion: 1,
+		resourceProfileRef: "fixture",
+		storageSize: "2Gi",
+		storageClassName: "preview-storage",
+		resources: {
+			requests: { cpu: "500m", memory: "1Gi" },
+			limits: { cpu: "1", memory: "2Gi" },
+		},
+		modelEgress: [{ port: 443, destination: { ip: "192.0.2.1" } }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
+	});
+	const source = f.commit();
+	assert.equal(publishInputs(f.env).commit, source);
+	const work = join(f.dir, "web-material");
+	mkdirSync(work, { mode: 0o700 });
+	const root = readInputs(work, "fake", source, f.env, "p2");
+	const slot = { id: "p2", laneRoot: root, kubeconfig: "unused" };
+	const objects = new Map();
+	const kube = (args, input) => {
+		if (args[0] === "get") {
+			if (args[1] === "namespace") {
+				assert.equal(args[2], "kube-system");
+				return fixtureClusterUid;
+			}
+			if (args[1] === "secret")
+				assert.equal(args[2], "p2-deploy-material-source");
+			const object = objects.get(args[1]);
+			return object ? JSON.stringify(object) : "";
+		}
+		assert.equal(args[0], "create");
+		const object = JSON.parse(input);
+		Object.assign(object.metadata, {
+			uid: "fixture-uid",
+			resourceVersion: "1",
+		});
+		objects.set(object.kind.toLowerCase(), object);
+		return object.metadata.name;
+	};
+	await provisionPreviewDeployMaterials(slot, source, material, kube);
+	await projectPreviewDeployMaterials(
+		slot,
+		{ ...f.env, PREVIEW_PRIVATE_SHA: source },
+		kube,
+	);
+	assert.ok(!existsSync(join(root, base + "material/skill-signer.pem")));
+	assert.ok(!existsSync(join(root, base + "material/file-signing.pem")));
+	const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
+	const helm = (args) =>
+		execFileSync("helm", args, {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	const project = () =>
+		verifyPreviewMaterialProjection(slot, chart, work, helm);
+	await verifyPreviewSlotMaterial(slot, (await project()).messagingEnabled);
+	rmSync(join(root, base + "material/runtime-grant-public.pem"));
+	await assert.rejects(
+		() => verifyPreviewSlotMaterial(slot),
+		/PREVIEW_SLOT_CONFIGURATION_NOT_READY/,
+	);
+	rmSync(join(root, base + "material/runtime-grant.pem"));
+	await assert.rejects(project, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+});
+
+test("non-p1 publication archives structured database input and refuses a Git SQL initializer", (t) => {
+	const f = publisher(t, "p2", "deploy");
+	const directory = "environments/p2/";
+	const inputPath = directory + "postgres-initialization.json";
+	const oldPath = directory + "postgres-initialization.sql";
+	const descriptor = f.file(directory + "deploy-materials.json");
+	const declared = JSON.parse(readFileSync(descriptor));
+	const input = {
+		adminRole: "agent_infra",
+		platform: { role: "platform_user", database: "platform_db" },
+		directoryMigration: { role: "migration_user", database: "directory_db" },
+		directoryRuntime: { role: "runtime_user", database: "directory_db" },
+	};
+	declared.files["material/postgres-initialization.sql"] = "role-passwords";
+	writeFileSync(descriptor, JSON.stringify(declared));
+	writeFileSync(f.file(inputPath), JSON.stringify(input));
+	writeFileSync(f.file(oldPath), "synthetic legacy SQL file");
+	f.commit();
+	const previous = readFileSync(f.secretFile);
+	assert.throws(() => publishInputs(f.env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+	assert.deepEqual(readFileSync(f.secretFile), previous);
+	rmSync(f.file(oldPath));
+	const source = f.commit();
+	assert.equal(publishInputs(f.env).commit, source);
+	const files = JSON.parse(
+		gunzipSync(
+			Buffer.from(
+				JSON.parse(readFileSync(f.secretFile)).data["inputs.gz"],
+				"base64",
+			),
+		),
+	);
+	assert.deepEqual(JSON.parse(Buffer.from(files[inputPath], "base64")), input);
+	assert.equal(files[oldPath], undefined);
+	assert.equal(
+		files[".secrets/p2/material/postgres-initialization.sql"],
+		undefined,
+	);
+});
+
+test("custom File Exchange public keys are delivered without fetching checkpoint credential bytes", (t) => {
+	const f = publisher(t, "p2", "deploy");
+	const config = ".secrets/p2/config/api/";
+	const publicName = "file-runtime-custom.pub";
+	const credentialName = "checkpoint-identity.conf";
+	mkdirSync(f.file(config), { recursive: true });
+	const publicKey = generateKeyPairSync("ed25519").publicKey.export({
+		type: "spki",
+		format: "pem",
+	});
+	writeFileSync(f.file(config + publicName), publicKey);
+	writeFileSync(
+		f.file(config + "file-deployment.json"),
+		JSON.stringify({
+			storage: {},
+			checkpoints: { credentialsFile: "/app/deployment/" + credentialName },
+			signing: {
+				publicKeys: [{ publicKeyFile: "/app/deployment/" + publicName }],
+			},
+		}),
+	);
+	const descriptor = f.file("environments/p2/deploy-materials.json");
+	const before = readFileSync(f.secretFile);
+	const approved = JSON.parse(readFileSync(descriptor));
+	f.commit();
+	assert.throws(() => publishInputs(f.env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+	assert.deepEqual(readFileSync(f.secretFile), before);
+	approved.files["config/api/" + credentialName] = "json";
+	writeFileSync(descriptor, JSON.stringify(approved));
+	const source = f.commit();
+	assert.equal(publishInputs(f.env).commit, source);
+	const archived = JSON.parse(
+		gunzipSync(
+			Buffer.from(
+				JSON.parse(readFileSync(f.secretFile)).data["inputs.gz"],
+				"base64",
+			),
+		),
+	);
+	assert.equal(archived[config + publicName], b64(publicKey));
+	assert.equal(archived[config + credentialName], undefined);
+	const credential = "agent-infra/" + config + credentialName;
+	const requests = readFileSync(f.requests, "utf8")
+		.trim()
+		.split("\n")
+		.map(JSON.parse);
+	assert.ok(
+		requests.some((args) => args.includes(":(exclude,literal)" + credential)),
+	);
+	assert.ok(
+		requests
+			.filter((args) => args.includes(":(literal)" + credential))
+			.every((args) => args.includes(":(exclude,literal)" + credential)),
+	);
+});
+
+test("published fixture inputs require approved host registration and reject a fixed-UID replacement before Secret access", (t) => {
+	const f = publisher(t, "p2", "deploy");
+	const namespace = "agent-infra-preview-p2";
+	const uid = "aaaaaaaa-bbbb-cccc-dddd-ffffffffffff";
+	const host = "approved-browser.example.test";
+	const laneFile = f.file("environments/p2/lane.json");
+	const lane = JSON.parse(readFileSync(laneFile));
+	const site = {
+		origin: "https://" + host,
+		accessRule: "controlled-fixture",
+		issuer: "letsencrypt-http01",
+		controllerNamespace: "ingress-system",
+		sandboxCidrs: ["192.0.2.1/32"],
+		operatorCidrs: ["192.0.2.2/32"],
+		operatorUser: "browser-receipt-operator",
+	};
+	writeFileSync(
+		laneFile,
+		JSON.stringify({
+			...lane,
+			productionHosts: ["production.example.test"],
+			browserAcceptanceSite: site,
+		}),
+	);
+	writeFileSync(
+		f.file("environments/p2/browser-acceptance-site.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			slot: "p2",
+			origin: site.origin,
+			accessRule: site.accessRule,
+			expiresAt: new Date(Date.now() + 30 * 60_000)
+				.toISOString()
+				.replace(/\.\d+Z$/, "Z"),
+			runs: ["claude", "opencode"].map((template, i) => ({
+				template,
+				id: uid.slice(0, -1) + i,
+				readDelayMs: 0,
+			})),
+		}),
+	);
+	const source = f.commit();
+	const request = (branch) =>
+		writeFileSync(
+			f.event,
+			JSON.stringify({
+				inputs: { command: "deploy", slot: "p2", branch, replace: true },
+			}),
+		);
+	const branch = "feature/approved";
+	request(branch);
+	const registered = {
+		apiVersion: "v1",
+		kind: "ConfigMap",
+		immutable: true,
+		metadata: {
+			name: browserSiteAdmissionName(host),
+			namespace: "agent-infra-preview-control",
+			uid: "trusted-registration",
+		},
+		data: {
+			"registration.json": JSON.stringify({
+				schemaVersion: 1,
+				slot: "p2",
+				namespace,
+				namespaceUid: uid,
+				clusterUid: lane.cluster.kubeSystemUid,
+				...site,
+			}),
+		},
+	};
+	const live = {
+		clusterUid: lane.cluster.kubeSystemUid,
+		namespace: {
+			metadata: {
+				uid,
+				name: namespace,
+				labels: { "agent-infra.agora.io/environment": "p2" },
+				annotations: {
+					"agent-infra.agora.io/p2-created-branch-sha256": createHash("sha256")
+						.update(branch)
+						.digest("hex"),
+				},
+			},
+		},
+	};
+	const workflow = parse(
+		readFileSync(".github/workflows/deploy-preview.yml", "utf8"),
+	);
+	assert.deepEqual(workflow.jobs.prepare.needs, "precheck_browser_site");
+	const required = workflow.jobs.precheck_browser_site;
+	assert.deepEqual(required.permissions, { "id-token": "write" });
+	const step = required.steps.at(-1);
+	assert.equal(
+		step.run,
+		"exec node deploy/ack/preview-deployment-inputs.ts precheck",
+	);
+	const output = join(f.dir, "precheck-output");
+	const precheck = () =>
+		spawnSync(process.execPath, [cli, "precheck"], {
+			env: { ...f.env, GITHUB_OUTPUT: output },
+			encoding: "utf8",
+		});
+	const saved = readFileSync(f.secretFile);
+	writeFileSync(f.browserControl, JSON.stringify(live));
+	assert.equal(precheck().status, 1);
+	assert.equal(existsSync(output), false);
+	assert.throws(() => publishInputs(f.env));
+	writeFileSync(
+		f.browserControl,
+		JSON.stringify({ ...live, registration: registered }),
+	);
+	request("feature/other");
+	assert.equal(precheck().status, 1);
+	assert.equal(existsSync(output), false);
+	assert.throws(() => publishInputs(f.env), /PREVIEW_BROWSER_SITE_INVALID/);
+	assert.deepEqual(readFileSync(f.secretFile), saved);
+	assert.ok(!readFileSync(f.kubeRequests, "utf8").includes("p2-deploy-input"));
+	request(branch);
+	const checked = precheck();
+	assert.equal(checked.status, 0, checked.stderr);
+	assert.equal(readFileSync(output, "utf8"), `site_precheck=42/2/${source}\n`);
+	assert.ok(!readFileSync(f.kubeRequests, "utf8").includes("p2-deploy-input"));
+	assert.throws(
+		() => publishInputs({ ...f.env, PREVIEW_SITE_PRECHECK: `42/1/${source}` }),
+		/PREVIEW_BROWSER_SITE_INVALID/,
+	);
+	assert.equal(
+		publishInputs({ ...f.env, PREVIEW_SITE_PRECHECK: `42/2/${source}` }).commit,
+		source,
+	);
+	assert.ok(readFileSync(f.kubeRequests, "utf8").includes("p2-deploy-input"));
+});
+
+test("only the selected Worker candidate Scope can reach the deploy archive", (t) => {
+	const f = publisher(t, "p2", "deploy");
+	const path = ".secrets/p2/config/worker/browser-conformance-candidate.json";
+	const source = "c".repeat(40);
+	writeFileSync(
+		f.event,
+		JSON.stringify({
+			inputs: { command: "deploy", slot: "p2", source_sha: source },
+		}),
+	);
+	const scope = {
+		schemaVersion: 1,
+		namespace: "agent-infra-preview-p2",
+		source,
+		releaseRun: 98,
+		attempt: 2,
+		validUntil: Date.now() + 30 * 60_000,
+		userIds: ["fixture-owner"],
+	};
+	mkdirSync(dirname(f.file(path)), { recursive: true });
+	const initial = f.commit();
+	assert.equal(publishInputs(f.env).commit, initial);
+	const withoutScope = readFileSync(f.secretFile);
+	const next = { ...f.env, GITHUB_RUN_ID: "43" };
+	for (const override of [
+		{ namespace: "agent-infra-preview-p1" },
+		{ source: "b".repeat(40) },
+		{ validUntil: 1 },
+		{ userIds: [] },
+		{ schemaVersion: 2 },
+	]) {
+		writeFileSync(f.file(path), JSON.stringify({ ...scope, ...override }));
+		f.commit();
+		assert.throws(() => publishInputs(next), /PREVIEW_DEPLOY_INPUT_INVALID/);
+		assert.deepEqual(readFileSync(f.secretFile), withoutScope);
+	}
+	rmSync(f.file(path));
+	for (const wrongPath of [
+		path.replace("/worker/", "/api/"),
+		path.replace("browser-conformance-candidate", "browser-deployment-release"),
+	]) {
+		mkdirSync(dirname(f.file(wrongPath)), { recursive: true });
+		writeFileSync(f.file(wrongPath), JSON.stringify(scope));
+		f.commit();
+		assert.throws(() => publishInputs(next), /PREVIEW_DEPLOY_INPUT_INVALID/);
+		assert.deepEqual(readFileSync(f.secretFile), withoutScope);
+		rmSync(f.file(wrongPath));
+	}
+	writeFileSync(f.file(path), JSON.stringify(scope));
+	const sha = f.commit();
+	assert.equal(publishInputs(next).commit, sha);
+	const unpack = join(f.dir, "candidate-projection");
+	mkdirSync(unpack);
+	const root = readInputs(unpack, "fake", sha, next, "p2");
+	assert.deepEqual(JSON.parse(readFileSync(join(root, path))), scope);
+	assert.equal(
+		existsSync(join(root, path.replace("/worker/", "/api/"))),
+		false,
+	);
+});
+
+test("the approved Git Owner identity survives publication and Helm projection without permitting material overrides", async (t) => {
+	const f = publisher(t, "p5", "deploy");
+	const environment = "environments/p5/";
+	const base = ".secrets/p5/";
+	const scope = "config/api/deployment-identities.json";
+	const owner = { subjects: { owner: { userId: "fixture-owner" } } };
+	const uid = "abcdef12-1111-1111-1111-111111111111";
+	const digest = "sha256:" + "a".repeat(64);
+	const sourceSha = "c".repeat(40);
+	const templates = ["claude", "codex", "opencode", "pi"];
+	const browserCandidate = {
+		schemaVersion: 1,
+		namespace: "agent-infra-preview-p5",
+		source: sourceSha,
+		releaseRun: 120,
+		attempt: 2,
+		validUntil: Date.now() + 30 * 60_000,
+		userIds: ["fixture-owner"],
+	};
+	writeFileSync(
+		f.event,
+		JSON.stringify({
+			inputs: { command: "deploy", slot: "p5", source_sha: sourceSha },
+		}),
+	);
+	const lanePath = f.file(environment + "lane.json");
+	const lane = JSON.parse(readFileSync(lanePath));
+	const pull = lane.images.pullPrefix;
+	writeFileSync(
+		lanePath,
+		JSON.stringify({
+			...lane,
+			release: "agent-infra",
+			images: {
+				...lane.images,
+				pullSecret: "preview-pull",
+				retainedTemplateReleases: [],
+			},
+			standardTemplateRegistry: {
+				endpoint: "https://registry.example",
+				imageReferencePrefix: "registry.example",
+				authentication: {
+					realm: "https://registry.example/service/token",
+					service: "fixture",
+				},
+				credentialsSecretRef: {
+					name: "standard-registry",
+					key: "credentials.json",
+				},
+				repositories: templates.map(
+					(template) => "project/agent-infra/agent-runtime-" + template,
+				),
+			},
+		}),
+	);
+	const install = f.file(base + "material/installation.json");
+	writeFileSync(
+		install,
+		JSON.stringify({ ...JSON.parse(readFileSync(install)), namespaceUid: uid }),
+	);
+	const evidencePath = f.file(base + "evidence.json");
+	const evidence = JSON.parse(readFileSync(evidencePath));
+	evidence.namespace.uid = uid;
+	writeFileSync(evidencePath, JSON.stringify(evidence));
+	const descriptor = f.file(environment + "deploy-materials.json");
+	const approved = {
+		...JSON.parse(readFileSync(descriptor)),
+		namespaceUid: uid,
+	};
+	writeFileSync(descriptor, JSON.stringify(approved));
+	writeFileSync(f.file(base + "secrets.json"), JSON.stringify({ items: {} }));
+	for (const role of ["api", "worker"]) {
+		const directory = f.file(base + "config/" + role);
+		mkdirSync(directory, { recursive: true });
+		writeFileSync(
+			join(directory, "oidc.json"),
+			JSON.stringify({
+				corporationId: "fixture",
+				issuer: "https://oidc.example.test",
+			}),
+		);
+		writeFileSync(
+			join(directory, "configuration.mjs"),
+			[
+				`const digest = ${JSON.stringify(digest)};`,
+				"const templateModelBindings=[];",
+				"const config = {skillDeliveryImage:" +
+					JSON.stringify(pull + "/preview/p5/platform-worker@" + digest) +
+					"};",
+			].join("\n"),
+		);
+	}
+	writeFileSync(f.file(base + scope), JSON.stringify(owner));
+	writeFileSync(
+		f.file(base + "config/worker/browser-conformance-candidate.json"),
+		JSON.stringify(browserCandidate),
+	);
+	const original = f.commit();
+	assert.equal(publishInputs(f.env).commit, original);
+	const work = join(realpathSync(f.dir), "issuer-projection");
+	mkdirSync(work, { mode: 0o700 });
+	const root = readInputs(work, "fake", original, f.env, "p5");
+	const familyImages = {
+		"platform-amd64": {
+			web: "web",
+			platformApi: "platform-api",
+			platformWorker: "platform-worker",
+			enterpriseDirectorySync: "enterprise-directory-sync",
+		},
+		"runtime-host": {
+			runtimeHost: "agent-runtime-host",
+			customBase: "custom-agent-base",
+		},
+		"templates-amd64": Object.fromEntries(
+			templates.map((template) => [template, "agent-runtime-" + template]),
+		),
+	};
+	const release = {
+		source: {
+			repository,
+			sha: sourceSha,
+			previewSlot: "p5",
+			releaseRun: browserCandidate.releaseRun,
+			attempt: browserCandidate.attempt,
+		},
+		manifests: Object.fromEntries(
+			Object.entries(familyImages).map(([family, entries]) => [
+				family,
+				{
+					schemaVersion: 1,
+					commitSha: sourceSha,
+					platform: "linux/amd64",
+					images: Object.fromEntries(
+						Object.entries(entries).map(([role, name]) => [
+							role,
+							{
+								repository: "ghcr.io/agoraio-extensions/agent-infra/" + name,
+								digest,
+							},
+						]),
+					),
+				},
+			]),
+		),
+	};
+	const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
+	const rendered = await renderPreviewValues(
+		{ id: "p5", laneRoot: root, kubeconfig: "unused" },
+		release,
+		chart,
+		{ expectedUid: uid },
+	);
+	assert.deepEqual(
+		JSON.parse(
+			Buffer.from(
+				rendered.values.configuration.api["deployment-identities.json"],
+				"base64",
+			),
+		),
+		owner,
+	);
+	const helmValues = join(work, "rendered-values.json");
+	writeFileSync(helmValues, JSON.stringify(rendered.values));
+	const helm = execFileSync(
+		"helm",
+		[
+			"template",
+			"agent-infra",
+			chart,
+			"-n",
+			"agent-infra-preview-p5",
+			"-f",
+			helmValues,
+			"--set",
+			"configuration.enabled=true",
+			"--show-only",
+			"templates/configuration-secrets.yaml",
+		],
+		{ encoding: "utf8" },
+	);
+	const byRole = Object.fromEntries(
+		parseAllDocuments(helm).map((document) => {
+			const secret = document.toJSON();
+			return [
+				secret.metadata.labels["app.kubernetes.io/component"],
+				secret.data,
+			];
+		}),
+	);
+	const readRoleJson = (role, name) =>
+		JSON.parse(Buffer.from(byRole[role][name], "base64"));
+	assert.deepEqual(
+		readRoleJson("platform-worker", "browser-conformance-candidate.json"),
+		browserCandidate,
+	);
+	assert.equal(
+		byRole["platform-api"]["browser-conformance-candidate.json"],
+		undefined,
+	);
+	assert.deepEqual(
+		readRoleJson("platform-worker", "browser-deployment-release.json").source,
+		release.source,
+	);
+	const certificate = JSON.parse(
+		readFileSync(join(root, environment, "certificate.json")),
+	);
+	const origin = certificate.publicOrigin;
+	const sha = createHash("sha256")
+		.update(owner.subjects.owner.userId)
+		.digest("hex");
+	assert.equal(
+		previewOidcEvidence(
+			"p5",
+			{
+				...rendered.values,
+				publicOrigin: origin,
+				platformWeb: { loginMode: "oidc" },
+				previewSlot: { slot: "p5" },
+			},
+			{
+				origin,
+				users: { owner: sha.slice(0, 16), boundInDeploymentIdentities: true },
+				receiptSha256: "1".repeat(64),
+			},
+			certificate,
+		).ownerId,
+		owner.subjects.owner.userId,
+	);
+	const previousRequests = readFileSync(f.kubeRequests, "utf8");
+	writeFileSync(
+		descriptor,
+		JSON.stringify({
+			...approved,
+			files: { ...approved.files, [scope]: "json" },
+		}),
+	);
+	f.commit();
+	assert.throws(() => publishInputs(f.env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+	assert.ok(
+		!readFileSync(f.kubeRequests, "utf8")
+			.slice(previousRequests.length)
+			.includes("p5-deploy-input"),
+	);
+});
+
+for (const oldPhase of ["deployed", "prepared"]) {
+	test(`replacement of a ${oldPhase} preview waits for evidence and resumes on the new UID`, (t) => {
+		const f = publisher(t, "p2", "deploy");
+		const namespace = "agent-infra-preview-p2";
+		const beforeBranch = "old-branch";
+		const branch = "replacement-branch";
+		const source = "c".repeat(40);
+		const oldSource = "a".repeat(40);
+		const newUid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+		const installed = JSON.parse(
+			readFileSync(f.file(".secrets/p2/material/installation.json")),
+		);
+		const mark = "agent-infra.agora.io/";
+		const epoch = Date.now();
+		const sha = (value) => createHash("sha256").update(value).digest("hex");
+		const lanePath = f.file("environments/p2/lane.json");
+		const lane = {
+			...JSON.parse(readFileSync(lanePath)),
+			release: "agent-infra",
+			productionHosts: [],
+		};
+		writeFileSync(lanePath, JSON.stringify(lane));
+		const roleBinding = (kind, name) => ({
+			apiVersion: "rbac.authorization.k8s.io/v1",
+			kind: "RoleBinding",
+			metadata: { namespace, name },
+			roleRef: { apiGroup: "rbac.authorization.k8s.io", kind, name },
+			...(kind === "ClusterRole"
+				? {
+						subjects: [
+							{
+								apiGroup: "rbac.authorization.k8s.io",
+								kind: "User",
+								name: "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview",
+							},
+						],
+					}
+				: {}),
+		});
+		writeFileSync(
+			f.file("environments/p2/deploy-access.yaml"),
+			JSON.stringify(roleBinding("ClusterRole", namespace + "-deployer")),
+		);
+		writeFileSync(
+			f.file("environments/p2/status-access.yaml"),
+			[
+				{
+					apiVersion: "rbac.authorization.k8s.io/v1",
+					kind: "Role",
+					metadata: { namespace, name: "reader" },
+				},
+				roleBinding("Role", "reader"),
+			]
+				.map((object) => JSON.stringify(object))
+				.join("\n---\n"),
+		);
+		const evidencePath = f.file(".secrets/p2/evidence.json");
+		const evidence = JSON.parse(readFileSync(evidencePath));
+		const writeEvidence = (namespaceUid, expiresAt = epoch + 60 * 60_000) => {
+			evidence.namespace.uid = namespaceUid;
+			evidence.observedAt = new Date(epoch - 60_000).toISOString();
+			evidence.expiresAt = new Date(expiresAt).toISOString();
+			writeFileSync(evidencePath, JSON.stringify(evidence));
+		};
+		writeEvidence(fixtureNamespaceUid);
+		const oldNamespace = {
+			metadata: {
+				name: namespace,
+				uid: fixtureNamespaceUid,
+				resourceVersion: "1",
+				creationTimestamp: new Date(epoch).toISOString(),
+				labels: {
+					[mark + "environment"]: "p2",
+					[mark + "bootstrap-id"]: installed.installationId,
+					[mark + "preview-status"]:
+						oldPhase === "deployed" ? "ready" : "initializing",
+				},
+				annotations: {
+					[mark + "p2-created-attempt"]: "39/1",
+					[mark + "p2-created-branch-sha256"]: sha(beforeBranch),
+					...(oldPhase === "prepared"
+						? { [mark + "p2-prepared-source"]: oldSource }
+						: {}),
+				},
+				finalizers: oldPhase === "prepared" ? [mark + "p2-bootstrap"] : [],
+			},
+		};
+		const previous =
+			oldPhase === "deployed"
+				? {
+						branch: beforeBranch,
+						sourceSha: oldSource,
+						recordRun: "39",
+						recordAttempt: "1",
+					}
+				: undefined;
+		const state = join(f.dir, "replace-state.json");
+		writeFileSync(
+			state,
+			JSON.stringify({
+				live: oldNamespace,
+				deployed: previous,
+				deletes: [],
+				business: [],
+				backup: {
+					apiVersion: "v1",
+					kind: "Secret",
+					type: "Opaque",
+					metadata: {
+						name: "p2-certificate-backup",
+						namespace: "agent-infra-preview-control",
+						uid: "33333333-3333-3333-3333-333333333333",
+						resourceVersion: "2",
+						annotations: { [mark + "certificate-backup"]: "p2" },
+					},
+					data: {},
+				},
+			}),
+		);
+		const bin = join(f.dir, "fake-bin");
+		const script = (name, code) =>
+			writeFileSync(join(bin, name), `#!${process.execPath}\n${code}\n`, {
+				mode: 0o700,
+			});
+		const kubectl = join(bin, "kubectl");
+		writeFileSync(join(bin, "publisher-kubectl"), readFileSync(kubectl), {
+			mode: 0o700,
+		});
+		const toolGlobals = `const fs=require('node:fs');const path=${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const a=process.argv.slice(2);const has=x=>a.includes(x);const print=o=>process.stdout.write(typeof o==='string'?o:JSON.stringify(o));const save=()=>fs.writeFileSync(path,JSON.stringify(s));`;
+		script(
+			"kubectl",
+			toolGlobals +
+				`
+			const mark=${JSON.stringify(mark)}, ns=${JSON.stringify(namespace)};
+			const output=a[a.indexOf('-o')+1]??'';
+			const data=(fields)=>Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,Buffer.from(v).toString('base64')]));
+			if(has('p2-input-source')||has('p2-deploy-input'))process.exit(require('node:child_process').spawnSync(${JSON.stringify(join(bin, "publisher-kubectl"))},a,{stdio:'inherit'}).status??1);
+			if(has('auth')) print('yes');
+			else if(has('get')&&has('p2-certificate-backup')) {
+				const m=s.backup.metadata;
+				if(output.startsWith('go-template='))print(['Secret','Opaque',m.uid,m.resourceVersion,'','p2',m.annotations[mark+'p2-replacement']??''].join('|'));
+				else print(s.backup);
+			}else if(has('replace')){
+				const object=JSON.parse(fs.readFileSync(0,'utf8'));
+				if(object.metadata.name!=='p2-certificate-backup'||object.metadata.uid!==s.backup.metadata.uid||object.metadata.resourceVersion!==s.backup.metadata.resourceVersion)process.exit(1);
+				object.metadata.resourceVersion=String(Number(object.metadata.resourceVersion)+1);s.backup=object;save();print('secret/p2-certificate-backup');
+			}else if(has('patch')&&has('namespace')){
+				const object=s.live;
+				const changes=JSON.parse(a[a.indexOf('-p')+1]);
+				if(changes[0].value!==object.metadata.uid||changes[1].value!==object.metadata.resourceVersion)process.exit(1);
+				for(const row of changes.slice(2)){
+					const [field,key]=row.path.slice('/metadata/'.length).split('/');
+					if(key)object.metadata[field][key.replace('~1','/')]=row.value;
+					else object.metadata[field]=row.value;
+				}
+				object.metadata.resourceVersion=String(Number(object.metadata.resourceVersion)+1);save();print(object);
+			}else if(has('get')&&has('kube-system')) print(output.startsWith('jsonpath')?${JSON.stringify(fixtureClusterUid)}:{metadata:{uid:${JSON.stringify(fixtureClusterUid)}}});
+			else if(has('get')&&has('namespace')) { if(s.live)print(s.live); }
+			else if(has('get')&&has('secrets')&&has('type=helm.sh/release.v1')) { if(s.deployed)print('sh.helm.release.v1.agent-infra.v1|'+s.live.metadata.uid+'|1|1|deployed'); }
+			else if(has('get')&&has('preview-slot-status')){
+				if(s.deployed)print({metadata:{name:'preview-slot-status',namespace:ns,resourceVersion:'2'},data:data({state:'deployed',slot:'p2',namespaceUid:s.live.metadata.uid,revision:'1',branch:s.deployed.branch,sourceSha:s.deployed.sourceSha,runId:s.deployed.recordRun,attempt:s.deployed.recordAttempt})});
+				else if(s.marker)print(s.marker);
+			}else if(has('get')&&has('preview-installation-material')){if(s.material)print(s.material);}
+			else if(has('get')&&has('--raw'))print({metadata:{name:a[a.indexOf('--raw')+1].split('/').at(-2),namespace:ns,generation:1},spec:{replicas:1},status:{readyReplicas:1,observedGeneration:1}});
+			else if(has('get')&&has('--ignore-not-found')){}
+			else if(has('apply')) { s.access=(s.access??0)+1;save();print('rolebinding/fixture'); }
+			else if(has('create')){
+				const obj=JSON.parse(fs.readFileSync(0,'utf8'));
+				if(has('--dry-run=client'))print(obj);
+				else if(obj.kind==='Namespace'){if(s.live)process.exit(1);obj.metadata.uid=${JSON.stringify(newUid)};obj.metadata.creationTimestamp=new Date().toISOString();obj.metadata.resourceVersion='1';s.live=obj;save();print(obj);}
+				else if(obj.metadata.name==='preview-slot-status'){s.marker={metadata:{...obj.metadata,uid:${JSON.stringify(newUid)},resourceVersion:'1'},data:data(obj.stringData)};save();print(s.marker);}
+				else if(obj.metadata.name==='preview-installation-material'){s.material=obj;save();print(obj);}
+			}else process.exit(1);
+		`,
+		);
+		script(
+			"helm",
+			toolGlobals +
+				`if(has('list'))print(s.deployed?[{name:'agent-infra',namespace:${JSON.stringify(namespace)},revision:'1',status:'deployed'}]:[]);else if(has('history'))print([{revision:1,status:'deployed'}]);else if(has('get')&&has('values'))print({previewSlot:{slot:'p2',branch:s.deployed.branch,sourceSha:s.deployed.sourceSha,runId:s.deployed.recordRun,attempt:s.deployed.recordAttempt}});else process.exit(1);`,
+		);
+		script(
+			"gh",
+			toolGlobals +
+				`const request=a.at(-1);const [,id,attempt]=/runs\\/(\\d+)\\/attempts\\/(\\d+)$/.exec(request)??[];if(!id)process.exit(1);print({id,run_attempt:attempt,status:'completed',repository:{full_name:${JSON.stringify(repository)}},head_repository:{full_name:${JSON.stringify(repository)}},path:'.github/workflows/deploy-preview.yml',event:'workflow_dispatch',head_branch:'main',display_title:'deploy-preview | p2 | '+(id==='39'&&${JSON.stringify(oldPhase)}==='prepared'?'prepare-namespace':'deploy'),conclusion:'success'});`,
+		);
+		script("pnpm", "process.exit(0);");
+		const hooks = join(f.dir, "replacement-fixture.mjs");
+		writeFileSync(
+			hooks,
+			`import { registerHooks } from 'node:module';
+		const state=${JSON.stringify(state)};
+		const fake={
+			'./source-checkout.ts':\`import fs from 'node:fs';import {join} from 'node:path';export function checkoutSource(sha,dir){const root=join(dir,'deploy/ack');fs.mkdirSync(root,{recursive:true});fs.writeFileSync(join(root,'preview-material.ts'),'export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>({messagingEnabled:false});');fs.writeFileSync(join(root,'preview-registry-pull.ts'),'export const verifyPreviewPullImages=()=>{};');fs.writeFileSync(join(root,'preview-helm-write.ts'),\\\`import fs from 'node:fs';export async function applyPreviewHelm({env,namespaceUid}){const path=\${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const release=JSON.parse(fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));s.business.push(namespaceUid);s.deployed={branch:release.source.branch,sourceSha:release.source.sha,recordRun:env.GITHUB_RUN_ID,recordAttempt:env.GITHUB_RUN_ATTEMPT};fs.writeFileSync(path,JSON.stringify(s));return {revision:1};}\\\`);}\`,
+			'./preview-deploy-materials.ts':'export const projectPreviewDeployMaterials=()=>()=>{};',
+			'./preview-platform-access.ts':'export const verifyPreviewPlatformAccess=()=>{};',
+			'./preview-certificate.ts':'export const runPreviewCertificate=()=>{};',
+			'./preview-destroy.ts':\`import fs from 'node:fs';import {createHash} from 'node:crypto';export function destroyPreviewInstallation(slot,uid,work,env){const s=JSON.parse(fs.readFileSync(\${JSON.stringify(state)}));if(uid!==s.live.metadata.uid||env.CONFIRM_DESTROY!==${JSON.stringify(namespace)}+'/'+uid)throw Error('wrong cleanup target');s.deletes.push(uid);delete s.live;delete s.deployed;delete s.marker;const p='agent-infra.agora.io/p2-';Object.assign(s.backup.metadata.annotations,{[p+'destroy-uid']:uid,[p+'destroy-certificate']:'never-issued',[p+'destroy-certificate-sha256']:createHash('sha256').update('').digest('hex')});fs.writeFileSync(\${JSON.stringify(state)},JSON.stringify(s));if(env.FIXTURE_INTERRUPT_REPLACE==='1')throw Error('PREVIEW_DESTROY_INCOMPLETE');}\`,
+		};
+		registerHooks({resolve(s,c,n){return Object.hasOwn(fake,s)?n('data:text/javascript,'+encodeURIComponent(fake[s]),c):n(s,c);}});
+		`,
+		);
+		const release = Buffer.from(
+			JSON.stringify({
+				source: {
+					repository,
+					sha: source,
+					branchSha256: sha(branch),
+					previewSlot: "p2",
+				},
+			}),
+		).toString("base64");
+		const current = () => JSON.parse(readFileSync(state));
+		const run = (
+			id,
+			commit,
+			replace,
+			attempt = "1",
+			selectedSource = source,
+			interrupt = false,
+		) => {
+			writeFileSync(
+				f.event,
+				JSON.stringify({
+					inputs: {
+						command: "deploy",
+						slot: "p2",
+						branch,
+						source_sha: selectedSource,
+						replace,
+					},
+				}),
+			);
+			const env = {
+				...f.env,
+				GITHUB_RUN_ID: id,
+				GITHUB_RUN_ATTEMPT: attempt,
+				GITHUB_SHA: source,
+				GH_TOKEN: "fixture",
+				PREVIEW_PRIVATE_SHA: commit,
+				PREVIEW_TEST_ALLOW_LOGS: "1",
+				PREVIEW_RELEASE: release,
+				FIXTURE_INTERRUPT_REPLACE: interrupt ? "1" : "0",
+			};
+			assert.equal(publishInputs(env).commit, commit);
+			return spawnSync(process.execPath, ["--import", hooks, writer], {
+				env,
+				encoding: "utf8",
+			});
+		};
+		if (oldPhase === "prepared") rmSync(evidencePath);
+		const firstCommit = f.commit();
+		let preparationAttempt = 1;
+		let retryCommit = firstCommit;
+		if (oldPhase === "prepared") {
+			const interrupted = run("42", firstCommit, true, "1", source, true);
+			assert.match(interrupted.stderr, /PREVIEW_DESTROY_INCOMPLETE/);
+			assert.equal(current().live, undefined);
+			assert.deepEqual(current().deletes, [fixtureNamespaceUid]);
+			assert.deepEqual(current().business, []);
+			writeEvidence(fixtureNamespaceUid, epoch - 1);
+			retryCommit = f.commit();
+			preparationAttempt++;
+		}
+		const prepared = run("42", retryCommit, true, String(preparationAttempt));
+		assert.equal(prepared.status, 0, prepared.stderr);
+		assert.equal(JSON.parse(prepared.stdout).state, "replacement-prepared");
+		assert.equal(JSON.parse(prepared.stdout).namespaceUid, newUid);
+		assert.equal(
+			JSON.parse(current().backup.metadata.annotations[mark + "p2-replacement"])
+				.newUid,
+			newUid,
+		);
+		assert.deepEqual(current().deletes, [fixtureNamespaceUid]);
+		assert.deepEqual(current().business, []);
+		assert.equal(
+			current().live.metadata.labels[mark + "preview-status"],
+			"initializing",
+		);
+		const waiting = run(
+			"42",
+			retryCommit,
+			true,
+			String(preparationAttempt + 1),
+		);
+		assert.equal(waiting.status, 0, waiting.stderr);
+		assert.equal(JSON.parse(waiting.stdout).state, "replacement-prepared");
+		assert.deepEqual(current().deletes, [fixtureNamespaceUid]);
+		writeEvidence(fixtureNamespaceUid);
+		const staleCommit = oldPhase === "prepared" ? f.commit() : firstCommit;
+		const stale = run("43", staleCommit, false);
+		assert.match(stale.stderr, /PREVIEW_NETWORKPOLICY_INPUT_INVALID/);
+		assert.deepEqual(current().business, []);
+		writeEvidence(newUid, epoch - 1);
+		const expiredCommit = f.commit();
+		assert.throws(() => run("44", expiredCommit, false), /EVIDENCE_EXPIRED/);
+		assert.deepEqual(current().business, []);
+		writeEvidence(newUid);
+		const nextCommit = f.commit();
+		assert.notEqual(nextCommit, firstCommit);
+		const successor = current();
+		const laterUid = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+		writeFileSync(
+			state,
+			JSON.stringify({
+				...successor,
+				live: { metadata: { ...successor.live.metadata, uid: laterUid } },
+			}),
+		);
+		writeEvidence(laterUid);
+		const displacedCommit = f.commit();
+		assert.match(
+			run("44", displacedCommit, false).stderr,
+			/PREVIEW_REPLACE_TARGET_CHANGED/,
+		);
+		assert.deepEqual(current().business, []);
+		writeFileSync(state, JSON.stringify(successor));
+		writeEvidence(newUid);
+		const restoredCommit = f.commit();
+		const wrongSource = run("45", restoredCommit, false, "1", "b".repeat(40));
+		assert.match(wrongSource.stderr, /PREVIEW_REPLACE_TARGET_CHANGED/);
+		assert.deepEqual(current().business, []);
+		const continued = run("46", restoredCommit, false);
+		assert.equal(continued.status, 0, continued.stderr);
+		assert.equal(JSON.parse(continued.stdout).revision, 1);
+		assert.deepEqual(current().business, [newUid]);
+		assert.deepEqual(current().deletes, [fixtureNamespaceUid]);
+	});
+}
 
 test("p1 publishing and Registry setup only read shared objects even when dedicated SQL credentials exist", (t) => {
 	const {

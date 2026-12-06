@@ -52,7 +52,9 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 | `verifier` | 部署已完成，需要在真实环境按 AC 验收并关闭 Issue |
 
 - 派单显式传 `agent_type`，`fork_turns` 用 `none`；消息只写 Issue 或 PR 链接和要执行的 skill，其余由 Agent 自己读取。
-- 同一个 Issue 同一时间只由一个主会话负责；跨会话的结论写进 Issue 正文、HLD 或 ADR。
+- 同一个 Issue 同一时间只由一个主会话负责；跨会话的结论写进 Issue 评论、HLD 或 ADR。
+- 要其他会话做事或知道某件事，用 `node scripts/dev-agents/state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue
+  的负责会话，不用 Codex 的会话间消息工具，也不等用户授权。
 - 不同 Issue 的会话可以改同一个文件：各自在独立 worktree 从最新 main 开发，冲突由后合入方 `git merge origin/main` 解决。
   会话之间不申请、授予或等待文件写窗口。
 - 进度、Issue 负责关系和卡点记录写进本地状态（`node scripts/dev-agents/state.mjs --help`）；compact 后的任务卡来自这里，巡检通知也按负责关系送到主会话。卡点的登记与排查按 [deliver](.agents/skills/deliver/SKILL.md#5-卡住)。
@@ -60,9 +62,20 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 
 ### 何时停下来问人
 
-- 只有能说清三件事才停：被挡住的 AC、现行规定或权限边界、不停下来会怎样失败。自己选的方案带来的审批、证明或改造条件撤回，沿原路继续。
-- 问之前先查过仓库文档、Issue 与 PR、用户级共享信息和本地状态。
-- 需要人确认的只有不可逆操作：删除带 PVC 的资源、生产或预览 namespace、数据库数据。
+只有四种原因可以等人（[ADR-0062](docs/adr/0062-blockers-declare-a-wait-condition.md)）：
+
+- 不可逆操作需要用户确认：删除带 PVC 的资源、生产或预览 namespace、数据库数据。
+- 只有用户本人能做的身份动作：本人账号的 MFA、扫码、当面确认，或以用户身份批准。
+- 需要改 AC 或产品范围的决定。
+- 外部方的交付或回复，例如其他团队的接口、材料或权限。Codex 服务端拒绝（例如安全策略 403、请求被拦截）不是外部方，
+  不登记人工事项：记在本地状态，继续其他可执行的工作。
+
+属于其中一种时，按 [deliver 第 5 步](.agents/skills/deliver/SKILL.md#5-卡住)登记人工事项，写明谁、做什么、原因，由巡检推送给用户；
+只在自己的对话里问，用户收不到。不属于时自己继续：问之前先查过仓库文档、Issue 与 PR、用户级共享信息和本地状态；
+自己选的方案带来的审批、证明或改造条件撤回，沿原路继续；评审第 2 轮仍不通过由主会话决定，见 deliver 第 4 步。
+
+主会话及其派出的 Agent 不以用户名义联系任何人：不给他人发企微、邮件或即时消息，不在 Jira 等外部工单里向他人提问或催办。
+需要外部方时登记外部方人工事项，由用户联系。本仓库与部署仓库的 Issue、PR 和评审评论，以及给用户本人的通知不受此限。
 
 ## Repository Layout
 
