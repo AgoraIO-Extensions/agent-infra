@@ -29,7 +29,11 @@ const GIB = 1024 ** 3;
 function fakeGithub(world) {
 	return {
 		status: () => world.status ?? {},
-		pulls: () => ({ viewer: "owner", pulls: world.pulls ?? [] }),
+		// `pulls: null` makes the open PR list read fail.
+		pulls: () => {
+			if (world.pulls === null) throw new Error("pulls read failed");
+			return { pulls: world.pulls ?? [] };
+		},
 		// Each Issue is open with no §5.3 claim unless the world says otherwise.
 		issues: (numbers) =>
 			new Map(
@@ -877,6 +881,51 @@ test("a blocker on a PR that is not an Agent PR still reaches the sessions waiti
 			["pr-84"],
 		);
 		assert.match(run.notices(OTHER)[0].text, /其他作者的讨论未解决（user）/);
+	} finally {
+		run.close();
+	}
+});
+
+test("without the open PR list a PR blocker is only resolved, and an older blocker-pr notice counts for the PR's finding", async () => {
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		pulls: [agentPull(85, 641)],
+		prs: { 85: openPull(85, { threads: ["someone"] }) },
+	};
+	const run = harness(world);
+	try {
+		run.state("own", "641", "--session", OWNER);
+		run.state(
+			"blocker",
+			"open",
+			"pr-85",
+			"--agent",
+			"reviewer",
+			"--issue",
+			"641",
+		);
+		// What an earlier patrol delivered under the old key.
+		mkdirSync(join(run.dir, "patrol"), { recursive: true });
+		writeFileSync(
+			join(run.dir, "patrol", "sent.json"),
+			JSON.stringify({ [`${OWNER}|blocker-pr-85`]: "threads" }),
+		);
+		const now = new Date();
+		const first = await run.round(now);
+		assert.deepEqual(first.delivery.notices, []);
+		const sent = () =>
+			JSON.parse(readFileSync(join(run.dir, "patrol", "sent.json"), "utf8"));
+		assert.deepEqual(sent(), { [`${OWNER}|pr-85`]: "threads" });
+		// The list read fails: nothing is sent and nothing is forgotten.
+		const pulls = world.pulls;
+		world.pulls = null;
+		const failed = await run.round(new Date(now.getTime() + 60_000));
+		assert.match(failed.errors.join("\n"), /pulls read failed/);
+		assert.deepEqual(failed.findings, []);
+		world.pulls = pulls;
+		const again = await run.round(new Date(now.getTime() + 120_000));
+		assert.deepEqual(again.delivery.notices, []);
+		assert.deepEqual(run.notices(OWNER), []);
 	} finally {
 		run.close();
 	}

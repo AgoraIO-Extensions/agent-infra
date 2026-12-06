@@ -399,6 +399,9 @@ function blockerFinding(record, context, now) {
 		const result = context.pullDiagnosis(pullNumber(key));
 		const resolved = pullResolution(result);
 		if (resolved) return { resolve: resolved };
+		// Without the open PR list this round, the PR may well be open and get
+		// its one finding next round; its diagnosis alone is not sent.
+		if (!context.pullsRead) return null;
 		const actionable = result.blockers.filter(
 			(item) => item.owner !== "github",
 		);
@@ -558,6 +561,7 @@ export function evaluate(snapshot, now = new Date()) {
 		sessionStatus: (id) => sessionStatus(id, sessions, now),
 		takingOver: (id) => !!id && (snapshot.takingOver?.has(id) ?? false),
 		pullDiagnosis: snapshot.pullDiagnosis,
+		pullsRead: Array.isArray(snapshot.pulls),
 		deployStatus: snapshot.deployStatus,
 		issueOpen: snapshot.issueOpen ?? (() => undefined),
 		blockerStatus: (key) =>
@@ -748,6 +752,15 @@ export function deliver(
 	const folder = join(dir, "patrol");
 	const sentPath = join(folder, "sent.json");
 	const sent = readJson(sentPath, {});
+	// A PR blocker used to have its own finding; what was delivered under it
+	// counts for the PR's one finding.
+	for (const id of Object.keys(sent)) {
+		const match = /^(.*)\|blocker-(pr-\d+)$/.exec(id);
+		if (!match) continue;
+		const merged = `${match[1]}|${match[2]}`;
+		if (!(merged in sent)) sent[merged] = sent[id];
+		delete sent[id];
+	}
 	const seen = new Set();
 	const notices = [];
 	const human = [];
