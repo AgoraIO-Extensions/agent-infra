@@ -5,6 +5,12 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import {
+	browserSiteDeployerRule,
+	browserSitePolicyException,
+	verifyRegisteredBrowserSiteControls,
+} from "./preview-browser-acceptance-control.ts";
+import { parsePreviewBrowserSite, type PreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { privateBytes } from "./private-input.ts";
 import {
 	admission,
@@ -13,13 +19,16 @@ import {
 	deployValidations,
 	installationObjects,
 	namespaceFor,
+	parsePreviewInputDescriptor,
 	publisher,
 	writer,
 	type GuardProfile,
 	type InputSlot,
 	type KubeObject,
 } from "./preview-input-guards.ts";
-import { isPreviewSlot } from "./preview-slot.ts";
+import { isPreviewSlot, type PreviewSlot } from "./preview-slot.ts";
+
+export { isPreviewInputStorageClass, previewInputRepositoryHost } from "./preview-input-guards.ts";
 
 const codes = {
 	target: "PREVIEW_INPUT_INSTALLATION_TARGET_INVALID",
@@ -33,19 +42,10 @@ const prefix = "agent-infra.agora.io/";
 const routeAnnotation = prefix + "preview-deploy-scope-slots";
 const legacyName = "agent-infra-preview-p1-deploy-scope";
 const publicRemote = "https://github.com/AgoraIO-Extensions/agent-infra.git";
-const privateRepositoryPattern = /^ssh:\/\/git@([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)\/ai\/helm\.git$/u;
 const commit = /^[0-9a-f]{40}$/u;
 const uid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const name = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/u;
 const pathPrefix = /^[a-z0-9.-]+(?::[0-9]{1,5})?\/[a-z0-9]+(?:[a-z0-9._/-]*[a-z0-9])?$/u;
-export function previewInputRepositoryHost(repository: unknown): string | undefined {
-	return typeof repository === "string" ? privateRepositoryPattern.exec(repository)?.[1] : undefined;
-}
-
-export function isPreviewInputStorageClass(storageClass: unknown): storageClass is string {
-	return typeof storageClass === "string" && name.test(storageClass);
-}
-
 type Operation = "plan" | "apply" | "readback";
 type Kube = (args: string[], input?: string) => string;
 type Target = {
@@ -88,7 +88,8 @@ type Plan = Receipt & {
 type Adapter = {
 	kube: Kube;
 	legacy: [KubeObject, KubeObject];
-	profile: (slot: InputSlot) => GuardProfile;
+	profile: (slot: InputSlot, source?: string) => Omit<GuardProfile, "storageClass">;
+	browserSite: (slot: PreviewSlot, source: string) => PreviewBrowserSite | undefined;
 };
 
 class InstallationError extends Error {}
@@ -175,11 +176,44 @@ function contents(object: KubeObject) {
 	}
 	return payload;
 }
-function verifyOwned(object: KubeObject, expected: KubeObject) {
+type VerifyBrowserSite = (slot: PreviewSlot) => void;
+type VerifiedBrowserSiteProfile = (slot: PreviewSlot) => GuardProfile | undefined;
+
+function policyContents(object: KubeObject, verifySite: VerifyBrowserSite) {
+	const actual = contents(object);
+	const seen = new Set<PreviewSlot>();
+	if (actual.spec?.matchConditions) {
+		actual.spec.matchConditions = actual.spec.matchConditions.filter((condition) => {
+			const prefix = "browser-acceptance-";
+			if (!condition.name.startsWith(prefix)) return true;
+			const slot = condition.name.slice(prefix.length);
+			requireValue(
+				isPreviewSlot(slot) && !seen.has(slot) &&
+					isDeepStrictEqual(condition, browserSitePolicyException(slot, object.metadata.name)),
+				codes.drift,
+			);
+			verifySite(slot);
+			seen.add(slot);
+			return false;
+		});
+	}
+	return actual;
+}
+
+function verifyOwned(object: KubeObject, expected: KubeObject, slot: InputSlot, verifySite: VerifyBrowserSite) {
 	for (const [key, value] of Object.entries(expected.metadata.annotations ?? {}))
 		requireValue(object.metadata.annotations?.[key] === value, codes.drift);
 	if (expected.kind === "Namespace") return;
-	const actual = contents(object);
+	const actual = expected.kind === "ValidatingAdmissionPolicy"
+		? policyContents(object, verifySite) : contents(object);
+	if (expected.kind === "ClusterRole" && expected.metadata.name === namespaceFor(slot) + "-deployer" &&
+		"rules" in actual && Array.isArray(actual.rules)) {
+		const baseline = actual.rules.filter((rule) => !isDeepStrictEqual(rule, browserSiteDeployerRule));
+		const added = actual.rules.length - baseline.length;
+		requireValue(added <= 1, codes.drift);
+		if (added) verifySite(slot);
+		actual.rules = baseline;
+	}
 	// Publisher and certificate writer own the evolving payloads of their pre-created slots.
 	if (expected.kind === "Secret" && !expected.data) {
 		requireValue(object.immutable !== true, codes.drift);
@@ -208,7 +242,7 @@ function routeLegacy(base: KubeObject, slots: InputSlot[], profile: Adapter["pro
 function predicates(policy: KubeObject, route: string): LegacyPredicates {
 	return { route, expressions: policy.spec!.validations!.map(({ expression }) => expression) };
 }
-function legacyState(target: Target, io: Adapter) {
+function legacyState(target: Target, io: Adapter, verifySite: VerifiedBrowserSiteProfile) {
 	const [base, binding] = io.legacy;
 	const current = read(io.kube, base);
 	const liveBinding = read(io.kube, binding);
@@ -221,8 +255,19 @@ function legacyState(target: Target, io: Adapter) {
 	const active = current.metadata.annotations?.[routeAnnotation];
 	const slots = active === undefined ? [] : active.split(",").map(inputSlot);
 	requireValue(slots.join(",") === [...new Set(slots)].sort().join(","), codes.drift);
-	const profile = (slot: InputSlot) => (slot === target.profile.slot ? target.profile : io.profile(slot));
-	requireValue(isDeepStrictEqual(contents(current), contents(routeLegacy(base, slots, profile))), codes.drift);
+	const registered = new Map<InputSlot, GuardProfile>();
+	const actual = policyContents(current, (slot) => {
+		requireValue(slot === "p1" || slots.includes(slot), codes.drift);
+		const profile = verifySite(slot);
+		if (slot !== "p1") {
+			requireValue(profile?.slot === slot, codes.drift);
+			registered.set(slot, profile);
+		}
+	});
+	// A pending private-main change cannot alter another slot's installed predicates.
+	const profile = (slot: InputSlot) =>
+		slot === target.profile.slot ? target.profile : registered.get(slot) ?? io.profile(slot);
+	requireValue(isDeepStrictEqual(actual, contents(routeLegacy(base, slots, profile))), codes.drift);
 	const selected = [...new Set([...slots, target.profile.slot])].sort();
 	return {
 		current,
@@ -414,13 +459,48 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	}
 	const namespaceUid = fence();
 	const desired = installationObjects(profile, target.sourceData);
+	const browserSites = new Map<PreviewSlot, GuardProfile | undefined>();
+	const verifySite: VerifiedBrowserSiteProfile = (siteSlot) => {
+		if (browserSites.has(siteSlot)) return browserSites.get(siteSlot);
+		let verified: GuardProfile | undefined;
+		try {
+			const { site, source, storageClass } = verifyRegisteredBrowserSiteControls(siteSlot, io.browserSite, kube);
+			requireValue(site.clusterUid === profile.clusterUid, codes.drift);
+			if (siteSlot !== "p1") {
+				requireValue(storageClass && (siteSlot !== slot || profile.storageClass === storageClass), codes.drift);
+				const siteProfile = { ...io.profile(siteSlot, source), storageClass };
+				const siteNamespace = namespaceFor(siteSlot);
+				const live = read(kube, namespaceRef(siteNamespace));
+				requireValue(
+					siteProfile.slot === siteSlot &&
+						siteProfile.clusterUid === site.clusterUid &&
+						(!siteProfile.namespaceUid || siteProfile.namespaceUid === live?.metadata.uid) &&
+						(!live || live.metadata.labels?.[prefix + "bootstrap-id"] === siteProfile.installationId),
+					codes.drift,
+				);
+				for (const expected of installationObjects(siteProfile, {}).filter((object) =>
+					["-deployer", "-deploy-scope", "-resource-scope"].some((suffix) =>
+						object.metadata.name === siteNamespace + suffix))) {
+					const live = read(kube, expected);
+					requireValue(live, codes.drift);
+					verifyOwned(live, expected, siteSlot, (boundSlot) => requireValue(boundSlot === siteSlot, codes.drift));
+				}
+				verified = siteProfile;
+			}
+		} catch (error) {
+			if (error instanceof InstallationError && error.message !== codes.source) throw error;
+			throw new InstallationError(codes.drift);
+		}
+		browserSites.set(siteSlot, verified);
+		return verified;
+	};
 	const readOwned = (object: KubeObject) => {
 		const found = read(kube, object);
-		if (found) verifyOwned(found, object);
+		if (found) verifyOwned(found, object, slot, verifySite);
 		return found;
 	};
 	const receipts = desired.map((object) => reference(object, readOwned(object)));
-	const share = legacyState(target, io);
+	const share = legacyState(target, io, verifySite);
 	const header = {
 		slot,
 		namespace,
@@ -506,7 +586,8 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 			entry.uid = saved.metadata.uid!;
 		}
 		requireValue(fence() === namespaceUid, codes.drift);
-		const current = legacyState(target, io);
+		browserSites.clear();
+		const current = legacyState(target, io, verifySite);
 		requireValue(
 			current.bindingUid === share.bindingUid &&
 				isDeepStrictEqual(current.baseline, approved.legacyBaseline) &&
@@ -521,7 +602,8 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 			} catch (error) {
 				failure = error;
 			}
-			const after = legacyState(target, io);
+			browserSites.clear();
+			const after = legacyState(target, io, verifySite);
 			const saved = isDeepStrictEqual(approved.proposed, predicates(after.current, after.baseline.route));
 			if ((failure instanceof InstallationError && failure.message === codes.denied) || (!saved && failure))
 				throw failure;
@@ -529,7 +611,8 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		}
 	}
 
-	const applied = legacyState(target, io);
+	browserSites.clear();
+	const applied = legacyState(target, io, verifySite);
 	requireValue(applied.bindingUid === share.bindingUid, codes.drift);
 	requireValue(applied.active && receipts.every((entry) => entry.uid), codes.incomplete);
 	requireValue(isDeepStrictEqual(approved.proposed, predicates(applied.current, applied.baseline.route)), codes.drift);
@@ -606,13 +689,19 @@ function privateCheckout(laneRoot: string, sha: string, repository: string, host
 			git(["-C", root, "rev-parse", "HEAD"]) === sha,
 		codes.source,
 	);
-	return (path: string) => {
-		const object = sha + ":agent-infra/" + path;
+	let firstParent: Set<string> | undefined;
+	return (path: string, source = sha) => {
+		if (source !== sha) {
+			requireValue(commit.test(source), codes.source);
+			firstParent ??= new Set(git(["-C", root, "rev-list", "--first-parent", sha]).split("\n"));
+			requireValue(firstParent.has(source), codes.source);
+		}
+		const object = source + ":agent-infra/" + path;
 		requireValue(git(["-C", root, "cat-file", "-t", object]) === "blob", codes.source);
 		return git(["-C", root, "cat-file", "blob", object]);
 	};
 }
-function selectedProfile(slot: InputSlot, read: (path: string) => string, storageClass: string): GuardProfile {
+function selectedProfile(slot: InputSlot, read: (path: string) => string): Omit<GuardProfile, "storageClass"> {
 	const namespace = namespaceFor(slot);
 	const lane = JSON.parse(read("environments/" + slot + "/lane.json"));
 	const certificate = JSON.parse(read("environments/" + slot + "/certificate.json"));
@@ -667,9 +756,18 @@ function selectedProfile(slot: InputSlot, read: (path: string) => string, storag
 		pullSecret: image.pullSecret,
 		imagePrefix: image.pullPrefix,
 		releasePrefix: image.releasePullPrefix,
-		storageClass,
 	};
 }
+function selectedBrowserSite(slot: PreviewSlot, read: (path: string) => string) {
+	const directory = "environments/" + slot + "/";
+	const config = JSON.parse(read(directory + "browser-acceptance-site.json"));
+	const lane = JSON.parse(read(directory + "lane.json"));
+	const certificate = JSON.parse(read(directory + "certificate.json"));
+	// A retained registration may be inspected after expiry. Runtime admission still checks the current time.
+	return parsePreviewBrowserSite(slot, config, lane, certificate,
+		Math.min(Date.now(), Date.parse(config.expiresAt) - 1));
+}
+
 function verifyProtectedParent(path: string) {
 	const inbox = realpathSync(join(homedir(), ".local/state/agent-infra/private/inbox"));
 	requireValue(
@@ -709,36 +807,10 @@ async function main(args: string[]) {
 		codes.target,
 	);
 	publicCheckout(publicSource);
-	const descriptor = JSON.parse((await protectedFile(descriptorFile)).toString("utf8"));
+	const parsed = parsePreviewInputDescriptor(JSON.parse((await protectedFile(descriptorFile)).toString("utf8")), slot);
+	requireValue(parsed, codes.source);
+	const { descriptor, host: privateHost } = parsed;
 	verifyProtectedParent(planFile);
-	const privateHost = previewInputRepositoryHost(descriptor.repository);
-	const keys = [
-		"slot",
-		"privateSource",
-		"repository",
-		"installerSha256",
-		"installerGroupsSha256",
-		"controlUid",
-		"legacyUid",
-		"keyFile",
-		"knownHostsFile",
-		"keyFingerprint",
-		"storageClass",
-	];
-	requireValue(
-		Object.keys(descriptor).length === keys.length &&
-			keys.every((key) => typeof descriptor[key] === "string") &&
-			descriptor.slot === slot &&
-			privateHost &&
-			commit.test(descriptor.privateSource) &&
-			uid.test(descriptor.controlUid) &&
-			uid.test(descriptor.legacyUid) &&
-			/^[a-f0-9]{64}$/u.test(descriptor.installerSha256) &&
-			/^[a-f0-9]{64}$/u.test(descriptor.installerGroupsSha256) &&
-			/^SHA256:[A-Za-z0-9+/]{43}$/u.test(descriptor.keyFingerprint) &&
-			isPreviewInputStorageClass(descriptor.storageClass),
-		codes.source,
-	);
 	const privateSource: string = descriptor.privateSource;
 	const repository: string = descriptor.repository;
 	const keyFile: string = descriptor.keyFile;
@@ -795,7 +867,8 @@ async function main(args: string[]) {
 			legacyDocuments[1]?.kind === "ValidatingAdmissionPolicyBinding",
 		codes.source,
 	);
-	const profile = (slot: InputSlot) => selectedProfile(slot, readPrivate, descriptor.storageClass);
+	const profile = (slot: InputSlot, source = privateSource) =>
+		selectedProfile(slot, (path) => readPrivate(path, source));
 	const sourceData = {
 		"helm-repository": Buffer.from(repository).toString("base64"),
 		"helm-deploy-key": key.toString("base64"),
@@ -822,7 +895,7 @@ async function main(args: string[]) {
 	const result = installPreviewInputs(
 		operation,
 		{
-			profile: profile(slot),
+			profile: { ...profile(slot), storageClass: descriptor.storageClass },
 			sourceData,
 			sourceTrustSha256,
 			publicSource,
@@ -832,7 +905,7 @@ async function main(args: string[]) {
 			installerSha256: descriptor.installerSha256,
 			installerGroupsSha256: descriptor.installerGroupsSha256,
 		},
-		{ kube, legacy: legacyDocuments as Adapter["legacy"], profile },
+		{ kube, legacy: legacyDocuments as Adapter["legacy"], profile, browserSite: (slot, source) => selectedBrowserSite(slot, (path) => readPrivate(path, source)) },
 		approved,
 	);
 	if (operation === "plan")

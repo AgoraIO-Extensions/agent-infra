@@ -275,7 +275,7 @@ export async function provisionPreviewDeployMaterials(slot: PreviewInstallationS
 	} catch { throw new Error(invalid); }
 }
 
-function assertPrivateCheckout(slot: PreviewSlot, laneRoot: string, privateCommit: string) {
+export function approvedPreviewConfig(slot: PreviewSlot, laneRoot: string, privateCommit: string, historicalRevoke = false) {
 	assert(commit.test(privateCommit), invalid);
 	const git = (...args: string[]) => execFileSync("git", ["--no-replace-objects", "-C", laneRoot, ...args], {
 		encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
@@ -289,8 +289,10 @@ function assertPrivateCheckout(slot: PreviewSlot, laneRoot: string, privateCommi
 		cwd: tmpdir(), encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" },
 		timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
 	}).trim();
-	assert(published === privateCommit + "\trefs/heads/main", invalid);
-	git("cat-file", "-e", `${privateCommit}:agent-infra/environments/${slot}/deploy-materials.json`);
+	const tip = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(published)?.[1];
+	assert(tip, invalid);
+	if (historicalRevoke) git("merge-base", "--is-ancestor", privateCommit, tip);
+	else assert(tip === privateCommit, invalid);
 	return (path: string) => {
 		const name = `${privateCommit}:agent-infra/${path}`;
 		assert(git("cat-file", "-t", name) === "blob", invalid);
@@ -306,7 +308,7 @@ if (import.meta.main) {
 		const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG;
 		assert(process.argv.length === 7 && operation === "provision" && id && laneRoot && isAbsolute(laneRoot) && privateCommit && kubeconfig && isAbsolute(kubeconfig) && inboxFile && isAbsolute(inboxFile), invalid);
 		const slot = previewSlot(id);
-		const approved = assertPrivateCheckout(slot, laneRoot, privateCommit);
+		const approved = approvedPreviewConfig(slot, laneRoot, privateCommit);
 		const inbox = realpathSync(join(homedir(), ".local/state/agent-infra/private/inbox"));
 		const directory = lstatSync(inbox);
 		assert(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0, invalid);

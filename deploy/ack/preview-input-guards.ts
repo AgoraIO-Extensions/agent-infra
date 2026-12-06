@@ -8,6 +8,37 @@ export const admission = "admissionregistration.k8s.io";
 export const marker = "agent-infra.agora.io/preview-input-installation";
 const annotation = "agent-infra.agora.io/";
 const subjectPrefix = "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:";
+const privateRepositoryPattern = /^ssh:\/\/git@([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)\/ai\/helm\.git$/u;
+
+export function previewInputRepositoryHost(value: unknown) {
+	return typeof value === "string" ? privateRepositoryPattern.exec(value)?.[1] : undefined;
+}
+
+export function isPreviewInputStorageClass(value: unknown): value is string {
+	return typeof value === "string" && /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/u.test(value);
+}
+
+const descriptorKeys = [
+	"slot", "privateSource", "repository", "installerSha256", "installerGroupsSha256", "controlUid",
+	"legacyUid", "keyFile", "knownHostsFile", "keyFingerprint", "storageClass",
+] as const;
+
+export function parsePreviewInputDescriptor(value: unknown, slot: InputSlot) {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return;
+	const descriptor = value as Record<(typeof descriptorKeys)[number], string>;
+	const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+	const digest = /^[a-f0-9]{64}$/u;
+	const host = previewInputRepositoryHost(descriptor.repository);
+	if (Object.keys(descriptor).length !== descriptorKeys.length ||
+		!descriptorKeys.every((key) => typeof descriptor[key] === "string") ||
+		descriptor.slot !== slot || !host || !/^[a-f0-9]{40}$/u.test(descriptor.privateSource) ||
+		!uuid.test(descriptor.controlUid) || !uuid.test(descriptor.legacyUid) ||
+		!digest.test(descriptor.installerSha256) || !digest.test(descriptor.installerGroupsSha256) ||
+		!/^SHA256:[A-Za-z0-9+/]{43}$/u.test(descriptor.keyFingerprint) ||
+		!isPreviewInputStorageClass(descriptor.storageClass)) return;
+	return { descriptor, host };
+}
+
 export const publisher = subjectPrefix + "preview-inputs";
 export const writer = subjectPrefix + "preview";
 export const namespaceFor = (slot: InputSlot) => "agent-infra-preview-" + slot;
@@ -88,7 +119,8 @@ export function deployMatch(slot: InputSlot) {
 	].join(" || ")})`;
 }
 
-export function deployValidations(profile: GuardProfile) {
+export function deployValidations(profile: Pick<GuardProfile,
+	"slot" | "pullSecret" | "imagePrefix" | "releasePrefix" | "installationId">) {
 	const { slot, pullSecret, imagePrefix, releasePrefix, installationId } = profile;
 	const namespace = namespaceFor(slot);
 	return [
@@ -194,6 +226,15 @@ function deployment(profile: GuardProfile): AdmissionSpec {
 	};
 }
 
+export function previewInputVolumeValidation(slot: InputSlot, storageClass: string) {
+	return validation(slot, "VOLUME_SCOPE", `
+		request.resource.resource != 'persistentvolumeclaims' || (object.spec.storageClassName == '${storageClass}' &&
+		!has(object.spec.dataSourceRef) && !has(object.spec.dataSource) && !has(object.spec.selector) &&
+		(!has(object.spec.volumeName) || (oldObject != null && has(oldObject.spec.volumeName) &&
+		oldObject.spec.volumeName == object.spec.volumeName)))
+	`);
+}
+
 function resources(profile: GuardProfile): AdmissionSpec {
 	const { slot, host, ingressClass, issuer, storageClass } = profile;
 	const namespace = namespaceFor(slot);
@@ -244,16 +285,7 @@ function resources(profile: GuardProfile): AdmissionSpec {
 				(!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0))
 			`,
 			),
-			validation(
-				slot,
-				"VOLUME_SCOPE",
-				`
-				${resource} != 'persistentvolumeclaims' || (object.spec.storageClassName == '${storageClass}' &&
-				!has(object.spec.dataSourceRef) && !has(object.spec.dataSource) && !has(object.spec.selector) &&
-				(!has(object.spec.volumeName) || (oldObject != null && has(oldObject.spec.volumeName) &&
-				oldObject.spec.volumeName == object.spec.volumeName)))
-			`,
-			),
+			previewInputVolumeValidation(slot, storageClass),
 			validation(
 				slot,
 				"INGRESS_SCOPE",
