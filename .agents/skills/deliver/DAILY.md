@@ -27,13 +27,14 @@
    `gh api --paginate 'repos/{owner}/{repo}/issues?state=closed&labels=acceptance%3Apending&per_page=100' --jq '.[] | select(.pull_request == null) | {number, title, body, closed_at}'`。
    每个 Issue 的待验 AC 是标为 `（现场）`、未勾选、也没有标「失败，转 #」的 AC。
 3. **分组**：按 [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)读生产和 p1 的实际运行版本，
-   把每条待验 AC 分到下列一组。Issue 有交付 PR 时，「所需提交」是它的合入提交；没有交付 PR 时，以 AC 写明的版本为准，
-   没写的不受版本限制。
+   把每条待验 AC 分到下列一组。「所需提交」是该 Issue 及其全部 sub-issue 的交付 PR 合入提交；都没有交付 PR 时，以 AC 写明的
+   版本为准，没写的不受版本限制。
    - **生产**：AC 可在生产验证，且生产版本已包含所需提交；
    - **p1**：AC 只能在预览验证，且 p1 版本已包含所需提交；
    - **未部署**：所需提交尚未部署到 AC 要求的环境。
 4. **p1 部署**：未部署组里有只能在预览验证的 AC 时，派 releaser 把 main 部署到 p1。这些 AC 在部署完成后的下一轮验证。
 5. **验证**：按 Issue 为生产组和 p1 组派 verifier，派单写 Issue 链接，以及本轮要验的 AC 编号和各自的环境，按 acceptance skill 验证。
+   生产组逐个派发，上一个交回后再派下一个；verifier 运行生产 `accept` 前按第 1 步的命令核对队列，不空闲时把该 AC 记为未就绪。
 6. **失败**：verifier 报告失败时，按 [SKILL.md 第 6 步](SKILL.md#6-新工作)的格式新开 Issue，正文链接原 Issue、部署版本和失败证据，
    按 §10.2 确定优先级；原 Issue 有所属地图时挂到同一地图。然后把原 Issue 的该 AC 标为「失败，转 #新 Issue」，原 Issue 不重开。
    原 Issue 不再有待验 AC 时，移除 `acceptance:pending`。verifier 报告未就绪的 AC 不算失败，下一轮再验。
