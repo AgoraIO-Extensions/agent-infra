@@ -23,7 +23,8 @@
 1. **冒烟**：对 `queued`、`in_progress`、`waiting`、`pending`、`requested` 逐个运行
    `gh run list --workflow deploy-production.yml --status <状态> --json databaseId -q length`。全部为 0 时，派 verifier 执行一次
    生产 `accept` 冒烟（派单写明「生产 accept 冒烟」）；否则本轮跳过冒烟，避免替换排队中的写入，并在汇总里写明。
-2. **待验 AC**：`gh issue list --state closed --label acceptance:pending --limit 200 --json number,title,body,closedAt`。
+2. **待验 AC**：读取全部分页结果
+   `gh api --paginate 'repos/{owner}/{repo}/issues?state=closed&labels=acceptance%3Apending&per_page=100' --jq '.[] | select(.pull_request == null) | {number, title, body, closed_at}'`。
    每个 Issue 的待验 AC 是标为 `（现场）`、未勾选、也没有标「失败，转 #」的 AC。
 3. **分组**：按 [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)读生产和 p1 的实际运行版本，
    把每条待验 AC 分到下列一组。Issue 有交付 PR 时，「所需提交」是它的合入提交；没有交付 PR 时，以 AC 写明的版本为准，

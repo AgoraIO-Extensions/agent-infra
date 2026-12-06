@@ -35,8 +35,8 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 
 - 按 AC 写明的方式验证，保存可回读的结果：请求与响应摘要、Session 或 Execution 标识、截图、日志位置。
 - 需要业务验收时使用部署 workflow 的 `accept` 命令：`gh workflow run deploy-preview.yml -f slot=p1 -f command=accept`，或 `deploy-production.yml -f command=accept`。
-- 需要用户本人登录或扫码时，写清打开哪个页面、做哪一步，交回主会话。现场 AC 由 Daily 验收会话写进当天给用户的汇总；
-  其他 Issue 由主会话按 deliver 第 5 步登记人工事项（`--who user --reason identity`）。用户完成后继续。
+- 需要用户本人登录或扫码时，写清打开哪个页面、做哪一步，交回主会话。已关闭且带 `acceptance:pending` 的 Issue 由 Daily 验收会话
+  写进当天给用户的汇总；未关闭的 Issue 由主会话按 deliver 第 5 步登记人工事项（`--who user --reason identity`）。用户完成后继续。
 - 证据只写脱敏内容；敏感细节记在本地状态，不写进 GitHub。
 
 完成条件：每条 AC 都有通过或失败的证据，或已交回主会话等用户的一步。环境或前置能力尚未就绪、无法取证时

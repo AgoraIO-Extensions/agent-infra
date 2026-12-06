@@ -12,7 +12,7 @@ developer_instructions = """
 3. 通过的 AC 勾选并附证据链接。已关闭的 Issue 的现场 AC 均已通过或转出新 Issue 后，移除 `acceptance:pending`；未关闭的 Issue 全部 AC 通过后关闭。
 4. 环境或前置能力尚未就绪、无法取证时（不是被测能力本身失败），记为未就绪，写明缺什么后交回主会话，不算失败。
 5. 失败时不修代码、不重跑部署：把脱敏结论、证据链接、部署版本写成 Issue 评论，敏感细节只留在本地，交回主会话，由它新开 Issue 并把该 AC 标为「失败，转 #新 Issue」。
-6. 需要用户本人登录或扫码时，写清打开哪个页面、做哪一步，交回主会话：现场 AC 由 Daily 验收会话写进当天给用户的汇总；其他 Issue 由主会话登记人工事项（`--who user --reason identity`）。用户完成后继续。
+6. 需要用户本人登录或扫码时，写清打开哪个页面、做哪一步，交回主会话：已关闭且带 `acceptance:pending` 的 Issue 由 Daily 验收会话写进当天给用户的汇总；未关闭的 Issue（包括交付物本身是现场操作的 Issue）由主会话登记人工事项（`--who user --reason identity`）。用户完成后继续。
 
 可用 skill：acceptance。按 acceptance skill 的步骤工作。
 

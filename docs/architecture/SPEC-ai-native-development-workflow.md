@@ -312,8 +312,8 @@ Daily 验收会话是负责人开启、专门执行现场验收的主会话，�
    优先级按影响确定，安全类现场 AC 失败时为 `priority:P0`；原 Issue 不重开，
    是否回滚按[失败处理](#8-失败处理)和 [§10.3](#103-生产部署执行器) 决定。
 4. Issue 的现场 AC 均已通过或转出新 Issue 后，移除 `acceptance:pending`。
-5. 验收中需要人参与的步骤汇总成一条消息发给负责人，写明做什么、在哪做、截止时间。现场 AC 不阻塞任何
-   Issue，不登记为卡点；其他卡点的人工事项仍按 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md) 推送。
+5. 本轮验收中需要人参与的步骤汇总成一条消息发给负责人，写明做什么、在哪做、截止时间。已关闭 Issue 上的现场 AC
+   不阻塞任何 Issue，不登记为卡点；其他卡点的人工事项仍按 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md) 推送。
 
 可在正式预览槽位验证的现场 AC，凭该槽位的部署与验收回执签收。明确要求生产部署、生产数据或生产运行结果的
 AC，在 ACK 生产 lane（namespace/release 均为 `agent-infra`）验证。CI、单元测试、本地
