@@ -24,15 +24,12 @@ import {
 import {
 	blockedFindings,
 	codexQueue,
-	codexSessions,
 	deliver,
 	evaluate,
 	githubStatus,
 	launchdCodexCliPath,
 	markTakeover,
-	openIssues,
-	sessionBlocked,
-	sessionStatus,
+	readIssues,
 	supersededBy,
 	TAKEOVER_TIMEOUT_MINUTES,
 	takeoverPrompt,
@@ -45,8 +42,11 @@ import {
 } from "../scripts/dev-agents/patrol.mjs";
 import {
 	addNotice,
+	codexSessions,
 	listBlockers,
 	openBlocker,
+	sessionBlocked,
+	sessionStatus,
 	takeNotices,
 	updateBlocker,
 	utcNow,
@@ -563,7 +563,7 @@ test("a resolved blocker wakes the sessions that waited on it once", () =>
 		);
 	}));
 
-test("wake-ups skip sessions active since the resolution and closed Issues", () =>
+test("wake-ups skip sessions active since the resolution", () =>
 	withDir((dir) => {
 		const resolvedAt = new Date(now.getTime() - 2 * 3_600_000);
 		for (const issue of [101, 103, 104])
@@ -579,13 +579,13 @@ test("wake-ups skip sessions active since the resolution and closed Issues", () 
 			dir,
 			now: resolvedAt,
 		});
-		const CLOSED_OWNER = "55555555-5555-4555-8555-555555555555";
-		const plan = (extra) =>
+		const OTHER_OWNER = "55555555-5555-4555-8555-555555555555";
+		const plan = () =>
 			wakeups(listBlockers({ dir }), {
 				owners: {
 					101: { session: ACTIVE },
 					103: { session: IDLE },
-					104: { session: CLOSED_OWNER },
+					104: { session: OTHER_OWNER },
 				},
 				sessionStatus: () => "idle",
 				lastActive: (id) =>
@@ -593,62 +593,132 @@ test("wake-ups skip sessions active since the resolution and closed Issues", () 
 						? resolvedAt.getTime() + 60_000
 						: resolvedAt.getTime() - 60_000,
 				now,
-				...extra,
 			}).map((item) => [item.session, item.issues]);
 		// ACTIVE ran after the resolution, so only the two that stopped before it.
 		assert.deepEqual(plan(), [
 			[IDLE, [103]],
-			[CLOSED_OWNER, [104]],
-		]);
-		assert.deepEqual(plan({ isOpen: (issue) => issue !== 104 }), [
-			[IDLE, [103]],
+			[OTHER_OWNER, [104]],
 		]);
 	}));
 
-test("open Issue states are read in one request, keeping a partial answer", () => {
-	const calls = [];
-	const answer = JSON.stringify({
-		data: {
-			repository: {
-				i4423: { number: 4423, state: "CLOSED" },
-				i4666: { number: 4666, state: "OPEN" },
-				i9999999: null,
+test("Issues are read in one request, keeping a partial answer, and claim comments only when their count changes", () =>
+	withDir((dir) => {
+		const calls = [];
+		const claim = {
+			body: "<!-- agent-claim:start -->\nClaimed-By-Session: b\nHandoff-From: a\n<!-- agent-claim:end -->",
+			author_association: "MEMBER",
+			user: { type: "User", id: 7, login: "x" },
+			created_at: "2026-12-01T00:00:00Z",
+			updated_at: "2026-12-01T00:00:00Z",
+			html_url: "https://example.invalid",
+		};
+		const answer = JSON.stringify({
+			data: {
+				repository: {
+					i4423: { number: 4423, state: "CLOSED" },
+					i4666: {
+						number: 4666,
+						state: "OPEN",
+						body: "body",
+						author: { __typename: "User", databaseId: 7 },
+						comments: { totalCount: 2 },
+					},
+					i5254: { number: 5254, state: "OPEN" },
+					i9999999: null,
+				},
 			},
-		},
-	});
-	const open = openIssues([4666, 4423, "4666", 9999999, "x"], (args) => {
-		calls.push(args);
-		const error = new Error("gh: Could not resolve to an issue");
-		error.stdout = Buffer.from(answer);
-		throw error;
-	});
-	assert.equal(calls.length, 1);
-	assert.match(calls[0][3], /i4666:issueOrPullRequest\(number:4666\)/);
-	assert.doesNotMatch(calls[0][3], /number:x|i4666.*i4666/);
-	assert.deepEqual([...open], [4666]);
-	assert.deepEqual([...openIssues([], () => assert.fail("no call"))], []);
-	assert.throws(
-		() =>
-			openIssues([1], () => {
-				throw new Error("network");
-			}),
-		/network/,
-	);
-	// An error body is not an answer: nothing may be treated as closed.
-	for (const body of [
-		{ message: "Server Error" },
-		{ data: null, errors: [{ type: "RATE_LIMITED" }] },
-	])
+		});
+		const run = (args) => {
+			calls.push(args);
+			if (args[1] === "graphql") {
+				const error = new Error("gh: Could not resolve to an issue");
+				error.stdout = Buffer.from(answer);
+				throw error;
+			}
+			return JSON.stringify([[claim, { ...claim, body: "plain comment" }]]);
+		};
+		const read = readIssues([4666, 4423, "4666", 5254, 9999999, "x"], {
+			run,
+			dir,
+		});
+		assert.match(calls[0][3], /i4666:issueOrPullRequest\(number:4666\)/);
+		assert.doesNotMatch(calls[0][3], /number:x|i4666.*i4666/);
+		assert.deepEqual(calls[1], [
+			"api",
+			"--paginate",
+			"--slurp",
+			"repos/AgoraIO-Extensions/agent-infra/issues/4666/comments?per_page=100",
+		]);
+		// 9999999 did not resolve, so it counts as not open.
+		assert.deepEqual([...read.keys()].sort(), [4423, 4666, 5254, 9999999]);
+		assert.deepEqual(read.get(9999999), { open: false });
+		assert.deepEqual(read.get(4423), { open: false });
+		assert.deepEqual(read.get(5254), { open: true });
+		assert.deepEqual(read.get(4666), {
+			open: true,
+			issue: { body: "body", user: { type: "User", id: 7 } },
+			comments: [
+				{
+					body: claim.body,
+					author_association: "MEMBER",
+					user: { type: "User", id: 7 },
+					created_at: claim.created_at,
+					updated_at: claim.updated_at,
+				},
+			],
+		});
+		// The same comment count reuses the cached claim comments.
+		readIssues([4666], { run, dir });
+		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 1);
+		assert.deepEqual(
+			[...readIssues([], { run: () => assert.fail("no call"), dir })],
+			[],
+		);
 		assert.throws(
 			() =>
-				openIssues([1], () => {
-					const error = new Error("gh: HTTP 502");
-					error.stdout = Buffer.from(JSON.stringify(body));
-					throw error;
+				readIssues([1], {
+					run: () => {
+						const error = new Error(
+							"Command failed: gh api graphql -f query=…",
+						);
+						error.stderr = "\nHTTP 502: Bad Gateway\n";
+						throw error;
+					},
+					dir,
 				}),
-			/Issue 状态读取失败/,
+			/^Error: Issue 读取失败：HTTP 502: Bad Gateway$/,
 		);
-});
+		// Many Issues are read 50 to a request.
+		const sizes = [];
+		readIssues(
+			Array.from({ length: 120 }, (_, index) => index + 1),
+			{
+				run: (args) => {
+					sizes.push(args[3].match(/issueOrPullRequest/g).length);
+					return JSON.stringify({ data: { repository: {} } });
+				},
+				dir,
+			},
+		);
+		assert.deepEqual(sizes, [50, 50, 20]);
+		// An error body is not an answer: nothing may be treated as closed.
+		for (const body of [
+			{ message: "Server Error" },
+			{ data: null, errors: [{ type: "RATE_LIMITED" }] },
+		])
+			assert.throws(
+				() =>
+					readIssues([1], {
+						run: () => {
+							const error = new Error("gh: HTTP 502");
+							error.stdout = Buffer.from(JSON.stringify(body));
+							throw error;
+						},
+						dir,
+					}),
+				/Issue 状态读取失败/,
+			);
+	}));
 
 test("wake-ups are queued through codex on the Desktop control socket", () =>
 	withDir((home) => {
@@ -898,7 +968,6 @@ test("a lost owner gets one takeover request with the prompt to continue", () =>
 		102: { session: ARCHIVED },
 		105: { session: LOST },
 		106: { session: LOST },
-		107: { session: LOST },
 	};
 	const statuses = {
 		[ACTIVE]: "active",
@@ -907,7 +976,6 @@ test("a lost owner gets one takeover request with the prompt to continue", () =>
 	};
 	const options = {
 		sessionStatus: (id) => statuses[id],
-		isOpen: (issue) => issue !== 107,
 		objective: (id) =>
 			id === LOST
 				? "[$deliver](/w/.agents/skills/deliver/SKILL.md) #4664"
@@ -1149,11 +1217,10 @@ test("a thread goal is read from the newest goals database", async () => {
 });
 
 test("a completed takeover is not reopened within a day, even for the same session", () => {
+	// Routing holds open Issues only, so a closed Issue has no owner entry.
 	const owners = { 105: { session: LOST } };
-	let open = true;
 	const options = {
 		sessionStatus: () => "gone",
-		isOpen: () => open,
 		checkout: "/repo",
 	};
 	const listed = takeovers(owners, { ...options, now }).requests;
@@ -1163,16 +1230,17 @@ test("a completed takeover is not reopened within a day, even for the same sessi
 		thread: "thread-1",
 	};
 	// The Issue closes, so the request completes.
-	open = false;
-	const closed = takeovers(owners, {
-		...options,
-		previous: listed,
-		now,
-	}).requests;
+	const closed = takeovers(
+		{},
+		{
+			...options,
+			previous: listed,
+			now,
+		},
+	).requests;
 	assert.equal(closed[LOST].completedAt, utcNow(now));
 	// Reopened within a day: a human is told every round, the history stays
 	// and no second request is listed.
-	open = true;
 	let previous = closed;
 	for (const hours of [1, 2, 23]) {
 		const at = new Date(now.getTime() + hours * 3_600_000);
@@ -1307,13 +1375,9 @@ test("a session blocked by the service is reported once with the Issues it owns"
 		101: { session: BLOCKED },
 		102: { session: BLOCKED },
 		103: { session: ACTIVE },
-		104: { session: BLOCKED },
 	};
 	const status = (id) => (id === BLOCKED ? "blocked" : "active");
-	const findings = blockedFindings(owners, {
-		sessionStatus: status,
-		isOpen: (issue) => issue !== 104,
-	});
+	const findings = blockedFindings(owners, { sessionStatus: status });
 	assert.deepEqual(findings, [
 		{
 			key: `blocked-${BLOCKED}`,

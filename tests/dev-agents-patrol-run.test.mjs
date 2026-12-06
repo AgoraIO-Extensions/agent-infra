@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -23,11 +30,15 @@ function fakeGithub(world) {
 	return {
 		status: () => world.status ?? {},
 		pulls: () => ({ viewer: "owner", pulls: world.pulls ?? [] }),
-		openIssues: (numbers) =>
-			new Set(
-				numbers
-					.map(Number)
-					.filter((number) => !(world.closed ?? []).includes(number)),
+		// Each Issue is open with no §5.3 claim unless the world says otherwise.
+		issues: (numbers) =>
+			new Map(
+				numbers.map((number) => [
+					number,
+					world.issues?.[number] ?? {
+						open: !(world.closed ?? []).includes(number),
+					},
+				]),
 			),
 		pullRequest: (number) => world.prs?.[number],
 		deployStatus: (target) =>
@@ -55,7 +66,7 @@ function fakeDesktop(world) {
 		blocked: () => false,
 		objective: async () => null,
 		cliPath: () => undefined,
-		freeBytes: () => 500 * GIB,
+		freeBytes: () => world.freeBytes ?? 500 * GIB,
 		queue: (session, message) => {
 			queued.push({ session, message });
 			return true;
@@ -75,7 +86,12 @@ function harness(world = {}) {
 		state: (...args) =>
 			execFileSync(process.execPath, [STATE, ...args], {
 				encoding: "utf8",
-				env: { ...process.env, DEV_AGENTS_STATE_DIR: dir, CODEX_THREAD_ID: "" },
+				env: {
+					...process.env,
+					DEV_AGENTS_STATE_DIR: dir,
+					CODEX_HOME: join(dir, "codex-home"),
+					CODEX_THREAD_ID: "",
+				},
 			}),
 		round: (now = new Date()) =>
 			patrol({
@@ -92,6 +108,9 @@ function harness(world = {}) {
 				wake: true,
 				now,
 			}),
+		owners: () => JSON.parse(readFileSync(join(dir, "owners.json"), "utf8")),
+		takeover: () =>
+			JSON.parse(readFileSync(join(dir, "patrol", "takeover.json"), "utf8")),
 		notices: (session) => {
 			const path = join(dir, "notices", `${session}.json`);
 			return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : [];
@@ -99,6 +118,56 @@ function harness(world = {}) {
 		blocker: (key) =>
 			JSON.parse(readFileSync(join(dir, "blockers", `${key}.json`), "utf8")),
 		close: () => rmSync(dir, { recursive: true, force: true }),
+	};
+}
+
+const GONE = "33333333-3333-4333-8333-333333333333";
+const KEEPER = "44444444-4444-4444-8444-444444444444";
+const BANNED = "66666666-6666-4666-8666-666666666666";
+const IDLER = "55555555-5555-4555-8555-555555555555";
+
+const provenance = (session) =>
+	`<!-- agent-provenance:start -->\nAgent: codex\nAgent-Session-ID: ${session}\n<!-- agent-provenance:end -->`;
+
+// An Issue as GitHub answers it: created by `session`, then handed over by
+// each claim comment in turn (§5.3).
+function issue(session, ...handoffs) {
+	const user = { type: "User", id: 7 };
+	let from = session;
+	return {
+		open: true,
+		issue: { body: provenance(session), user },
+		comments: handoffs.map((to, index) => {
+			const at = new Date(Date.UTC(2026, 11, 1, index)).toISOString();
+			const body = `<!-- agent-claim:start -->\nClaimed-By-Session: ${to}\nHandoff-From: ${from}\n<!-- agent-claim:end -->`;
+			from = to;
+			return {
+				body,
+				author_association: "MEMBER",
+				user,
+				created_at: at,
+				updated_at: at,
+			};
+		}),
+	};
+}
+
+function agentPull(number, primary, fields = {}) {
+	return {
+		number,
+		title: `PR ${number}`,
+		url: `https://github.com/AgoraIO-Extensions/agent-infra/pull/${number}`,
+		isDraft: false,
+		updatedAt: new Date(Date.now() - HOUR).toISOString(),
+		mergeable: "MERGEABLE",
+		mergeStateStatus: "BLOCKED",
+		baseRefName: "main",
+		body: `Closes #${primary}`,
+		author: "owner",
+		labels: ["agent:codex"],
+		behindBy: 0,
+		comments: [],
+		...fields,
 	};
 }
 
@@ -200,6 +269,151 @@ test("an external party's task reaches the user as new, then as a reminder after
 				"- 需要外部方 阿里云 ECI 技术支持：回复 unshare 被拒的限制来源（#104；已等 73 小时没有更新，可以去催一下）。",
 			],
 		]);
+	} finally {
+		run.close();
+	}
+});
+
+test("an Issue routes to its §5.3 claimed session, while a session that still works keeps an Issue claimed by a lost one", async () => {
+	const recent = Date.now() - HOUR;
+	const run = harness({
+		sessions: {
+			[OWNER]: { mtimeMs: recent },
+			[OTHER]: { mtimeMs: recent },
+			[KEEPER]: { mtimeMs: recent },
+			[GONE]: { mtimeMs: recent, archived: true },
+			[IDLER]: { mtimeMs: Date.now() - 30 * HOUR },
+		},
+		// OWNER handed #201 over to OTHER without `state.mjs own`. KEEPER took
+		// #202 and #203 over without the handoff comment, so §5.3 still names
+		// GONE (archived) and IDLER (idle for 30 hours).
+		issues: { 201: issue(OWNER, OTHER), 202: issue(GONE), 203: issue(IDLER) },
+		pulls: [agentPull(70, 201, { mergeable: "CONFLICTING" })],
+	});
+	try {
+		run.state("own", "201", "--session", OWNER);
+		run.state("own", "202", "--session", KEEPER);
+		run.state("own", "203", "--session", KEEPER);
+		const report = await run.round();
+		assert.deepEqual(report.errors, []);
+		assert.deepEqual(
+			run.notices(OTHER).map((item) => item.key),
+			["pr-70"],
+		);
+		assert.deepEqual(run.notices(OWNER), []);
+		assert.equal(run.owners()[201].session, OTHER);
+		// No second writer: KEEPER keeps both, is asked for the handoff comments,
+		// and no takeover is requested for GONE.
+		assert.equal(run.owners()[202].session, KEEPER);
+		assert.equal(run.owners()[203].session, KEEPER);
+		assert.deepEqual(
+			run.notices(KEEPER).map((item) => item.key),
+			["claim-202", "claim-203"],
+		);
+		assert.match(
+			run.notices(KEEPER)[0].text,
+			new RegExp(`Handoff-From: ${GONE}`),
+		);
+		assert.deepEqual(run.takeover(), {});
+		assert.deepEqual(report.owners, {
+			corrected: [201],
+			mismatched: [202, 203],
+			closed: [],
+		});
+		assert.deepEqual(run.messages, []);
+	} finally {
+		run.close();
+	}
+});
+
+test("closed Issues leave routing: no notice, broadcast, blocked report, takeover or wake-up for them, and the cache drops them", async () => {
+	const recent = Date.now() - HOUR;
+	const run = harness({
+		sessions: {
+			[OWNER]: { mtimeMs: recent },
+			[OTHER]: { mtimeMs: recent },
+			[GONE]: { mtimeMs: recent, archived: true },
+			[BANNED]: { mtimeMs: recent, blocked: true },
+		},
+		closed: [302, 303, 304],
+		freeBytes: 10 * GIB,
+		prs: {
+			56: { repository: {}, pullRequest: { number: 56, state: "MERGED" } },
+		},
+		deploy: {
+			p1: {
+				target: "p1",
+				status: "chain-failed",
+				active: [],
+				failure: { run: 77 },
+				findings: [{ kind: "chain-failed", detail: "最近一次写入 77 失败。" }],
+			},
+		},
+	});
+	try {
+		run.state("own", "301", "--session", OWNER);
+		run.state("own", "302", "--session", OTHER);
+		run.state("own", "303", "--session", GONE);
+		run.state("own", "304", "--session", BANNED);
+		run.state(
+			...["blocker", "open", "pr-56", "--agent", "reviewer", "--issue", "302"],
+		);
+		run.state(
+			...[
+				"blocker",
+				"open",
+				"deploy-p1",
+				"--agent",
+				"releaser",
+				"--issue",
+				"302",
+			],
+		);
+		const report = await run.round();
+		assert.deepEqual(report.errors, []);
+		// The low-disk notice reaches only the owner of an open Issue, and the
+		// failing deploy chain nobody, since only a closed Issue waits on it.
+		assert.deepEqual(
+			run.notices(OWNER).map((item) => item.key),
+			["disk"],
+		);
+		assert.deepEqual(run.notices(OTHER), []);
+		assert.deepEqual(run.codex.queued, []);
+		assert.deepEqual(run.takeover(), {});
+		// A blocked session that owns only a closed Issue is not reported.
+		assert.equal(
+			report.findings.some((item) => item.key.startsWith("blocked-")),
+			false,
+		);
+		assert.doesNotMatch(run.messages.join("\n"), /封禁/);
+		assert.deepEqual(Object.keys(run.owners()), ["301"]);
+		assert.deepEqual(report.owners.closed, [302, 303, 304]);
+	} finally {
+		run.close();
+	}
+});
+
+test("the owner of an Issue is shown with the state of its session", () => {
+	const run = harness();
+	try {
+		const sessions = join(
+			run.dir,
+			"codex-home",
+			"sessions",
+			"2026",
+			"12",
+			"06",
+		);
+		mkdirSync(sessions, { recursive: true });
+		writeFileSync(
+			join(sessions, `rollout-2026-12-06T00-00-00-${OWNER}.jsonl`),
+			"{}\n",
+		);
+		run.state("own", "401", "--session", OWNER);
+		run.state("own", "402", "--session", GONE);
+		assert.equal(JSON.parse(run.state("owner", "401")).status, "active");
+		assert.equal(JSON.parse(run.state("owner", "402")).status, "gone");
+		assert.equal(run.state("owner", "403").trim(), "null");
 	} finally {
 		run.close();
 	}
