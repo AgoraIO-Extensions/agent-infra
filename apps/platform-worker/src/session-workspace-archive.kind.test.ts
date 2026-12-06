@@ -4,6 +4,7 @@ import {
 	CoreV1Api,
 	KubeConfig,
 	type V1ConfigMap,
+	type V1NetworkPolicy,
 	type V1PersistentVolumeClaim,
 	type V1Pod,
 } from "@kubernetes/client-node";
@@ -18,6 +19,7 @@ import {
 	startSessionWorkspaceRetention,
 } from "./session-workspace-retention.js";
 import { sessionSandboxRuntimeAuthFixture } from "./test-support/session-sandbox-v4.js";
+import { workloadEgressRulesV1 } from "./workload-network.js";
 
 it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 	"checks the real mounted PVC identity and expires only the due unprotected workspace",
@@ -56,6 +58,35 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 			volumeBytes: 16 * 1024 ** 3,
 			ephemeralStorageBytes: 20 * 1024 ** 3,
 		};
+		const policy = {
+			...workloadTestPolicy,
+			namespace,
+			runtimeAuth: {
+				...sessionSandboxRuntimeAuthFixture,
+				fileExchangeOrigin: "http://fixture-file-plane:3000",
+			},
+			fileExchangeEgress: [
+				{
+					destination: { namespace, podLabels: { app: "fixture-file-plane" } },
+					port: 3000,
+				},
+			],
+		};
+		const egress = workloadEgressRulesV1({
+			fileExchangeEgress: policy.fileExchangeEgress,
+			dnsEgress: policy.dnsEgress,
+		});
+		const archiveNetwork = {
+			apiVersion: "networking.k8s.io/v1",
+			kind: "NetworkPolicy",
+			metadata,
+			spec: {
+				podSelector: { matchLabels: metadata.labels },
+				policyTypes: ["Ingress", "Egress"],
+				ingress: [],
+				egress,
+			},
+		} satisfies V1NetworkPolicy;
 		const firstPV = `${namespace}-original`;
 		const secondPV = `${namespace}-replacement`;
 		const expiryPV = `${namespace}-expiry`;
@@ -158,6 +189,38 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 					"workspaceCheckpointArchive.mjs": "setInterval(() => {}, 1000)",
 				},
 			});
+			await client.create(archiveNetwork);
+			await client.create<V1NetworkPolicy>({
+				...archiveNetwork,
+				metadata: { namespace, name: "unrelated-session" },
+				spec: {
+					podSelector: {
+						matchExpressions: [{ key: "session", operator: "Exists" }],
+					},
+					policyTypes: ["Egress"],
+					egress: [{}],
+				},
+			});
+			await client.create<V1NetworkPolicy>({
+				...archiveNetwork,
+				metadata: { namespace, name: "approved-file-plane" },
+				spec: {
+					podSelector: {},
+					policyTypes: ["Egress"],
+					egress,
+				},
+			});
+			await client.create<V1NetworkPolicy>({
+				...archiveNetwork,
+				metadata: { namespace, name: "unapproved-destination" },
+				spec: {
+					podSelector: {
+						matchExpressions: [{ key: "session", operator: "DoesNotExist" }],
+					},
+					policyTypes: ["Egress"],
+					egress: [{}],
+				},
+			});
 			const original = await createClaim(firstPV);
 			const originalPod = await mountClaim();
 			const target = {
@@ -196,26 +259,24 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 				client,
 				profile,
 				pvc,
-				policy: {
-					...workloadTestPolicy,
-					namespace,
-					runtimeAuth: {
-						...sessionSandboxRuntimeAuthFixture,
-						fileExchangeOrigin: "http://fixture-file-plane:3000",
-					},
-					fileExchangeEgress: [
-						{
-							destination: {
-								namespace,
-								podLabels: { app: "fixture-file-plane" },
-							},
-							port: 3000,
-						},
-					],
-				},
+				policy,
 				serviceToken: "fixture-only-authentication-material",
 			});
 			const signal = new AbortController().signal;
+			await archiver.runOnce(signal);
+			expect(authorize).not.toHaveBeenCalled();
+			const unapproved = await client.read<V1NetworkPolicy>(
+				"NetworkPolicy",
+				"unapproved-destination",
+			);
+			if (!unapproved)
+				throw new Error("Unapproved NetworkPolicy fixture unavailable");
+			await client.delete(unapproved);
+			await vi.waitFor(async () =>
+				expect(
+					await client.read("NetworkPolicy", "unapproved-destination"),
+				).toBeNull(),
+			);
 			await archiver.runOnce(signal);
 			expect(authorize).toHaveBeenCalledExactlyOnceWith(
 				intent,

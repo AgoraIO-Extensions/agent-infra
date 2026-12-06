@@ -771,6 +771,23 @@ it("checks an archive Pod against the exact labels Kubernetes applies", () => {
 	expect(hasAdditionalEgressPolicyV1([workload], archive)).toBe(true);
 	expect(hasAdditionalEgressPolicyV1([workload], archive, labels)).toBe(false);
 	expect(
+		hasAdditionalEgressPolicyV1(
+			[
+				{
+					...workload,
+					spec: {
+						podSelector: {
+							matchExpressions: [{ key: "session", operator: "Exists" }],
+						},
+						egress: [{}],
+					},
+				},
+			],
+			archive,
+			labels,
+		),
+	).toBe(false);
+	expect(
 		hasAdditionalEgressPolicyV1([workload], archive, {
 			...labels,
 			session: "existing",

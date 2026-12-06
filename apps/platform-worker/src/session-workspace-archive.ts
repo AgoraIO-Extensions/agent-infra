@@ -15,6 +15,7 @@ import type {
 import { agentWorkloadPodPlacementV1 } from "./agent-workload-placement.js";
 import type { WorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import type { KubernetesWorkloadPolicyV1 } from "./kubernetes-runtime-adapter.js";
+import { matchesNetworkPolicySpec } from "./kubernetes-runtime-comparison.js";
 import {
 	hasAdditionalEgressPolicyV1,
 	workloadEgressRulesV1,
@@ -111,6 +112,46 @@ export function createSessionWorkspaceArchiver(input: {
 				throw new Error("WORKSPACE_ARCHIVE_PVC_IDENTITY_CONFLICT");
 		};
 
+		const network: V1NetworkPolicy = {
+			apiVersion: "networking.k8s.io/v1",
+			kind: "NetworkPolicy",
+			metadata,
+			spec: {
+				podSelector: { matchLabels: labels },
+				policyTypes: ["Ingress", "Egress"],
+				ingress: [],
+				egress,
+			},
+		};
+		const ensureNetwork = async (
+			podLabels: Readonly<Record<string, string>>,
+			launch = false,
+		) => {
+			const current = await client.read<V1NetworkPolicy>("NetworkPolicy", name);
+			if (current) {
+				assertOwned(current, metadata);
+				if (
+					!matchesNetworkPolicySpec(
+						current.spec && {
+							...current.spec,
+							ingress: current.spec.ingress ?? [],
+						},
+						network.spec,
+					)
+				)
+					throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
+			} else if (launch) await client.create(network);
+			else throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
+			if (
+				hasAdditionalEgressPolicyV1(
+					await client.list<V1NetworkPolicy>("NetworkPolicy", ""),
+					network,
+					podLabels,
+				)
+			)
+				throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
+		};
+
 		const pod = await client.read<V1Pod>("Pod", name);
 		let podUid: string | undefined;
 		if (pod) {
@@ -164,53 +205,14 @@ export function createSessionWorkspaceArchiver(input: {
 				if (!(await isUnmounted(target, name)))
 					throw new Error("WORKSPACE_ARCHIVE_SOURCE_MOUNTED");
 				await requireOriginal();
-				if (
-					hasAdditionalEgressPolicyV1(
-						await client.list<V1NetworkPolicy>("NetworkPolicy", ""),
-						{ metadata },
-						pod.metadata?.labels,
-					)
-				)
-					throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
+				await ensureNetwork(pod.metadata?.labels ?? {});
 				await store.authorizePvcArchiveCopy(intent, podUid);
 				return;
 			}
 			if (intent.podUid) throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
 			if (!(await isUnmounted(target)))
 				throw new Error("WORKSPACE_ARCHIVE_SOURCE_MOUNTED");
-			const network: V1NetworkPolicy = {
-				apiVersion: "networking.k8s.io/v1",
-				kind: "NetworkPolicy",
-				metadata,
-				spec: {
-					podSelector: { matchLabels: labels },
-					policyTypes: ["Ingress", "Egress"],
-					ingress: [],
-					egress,
-				},
-			};
-			const networkLive = await client.read<V1NetworkPolicy>(
-				"NetworkPolicy",
-				name,
-			);
-			if (networkLive) {
-				assertOwned(networkLive, metadata);
-				if (
-					!isDeepStrictEqual(
-						{ ...networkLive.spec, ingress: networkLive.spec?.ingress ?? [] },
-						network.spec,
-					)
-				)
-					throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
-			} else await client.create(network);
-			if (
-				hasAdditionalEgressPolicyV1(
-					await client.list<V1NetworkPolicy>("NetworkPolicy", ""),
-					network,
-					labels,
-				)
-			)
-				throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
+			await ensureNetwork(labels, true);
 
 			const currentSecret = await client.readMetadata?.("Secret", name);
 			if (currentSecret) assertOwned(currentSecret, metadata);

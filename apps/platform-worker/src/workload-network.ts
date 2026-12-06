@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
 	compileWorkloadEgressRulesV1,
+	labelsSatisfySelectorV1,
 	type NativeEgressPolicyV1,
 	type NetworkPolicySpecV1,
 	type WorkloadEgressDestinationV1,
@@ -12,6 +13,7 @@ import type {
 	V1NetworkPolicyEgressRule,
 } from "@kubernetes/client-node";
 import { WorkloadKubernetesError } from "./kubernetes-client.js";
+import { matchesNetworkPolicySpec } from "./kubernetes-runtime-comparison.js";
 
 export type {
 	NativeEgressPolicyV1,
@@ -50,12 +52,22 @@ export function hasAdditionalEgressPolicyV1(
 			!policy.spec?.egress?.length
 		)
 			return false;
+		if (podLabels)
+			return (
+				labelsSatisfySelectorV1(podLabels, policy.spec.podSelector) &&
+				policy.spec.egress.some(
+					(rule) =>
+						!expected.spec?.egress?.some((allowed) =>
+							matchesNetworkPolicySpec(
+								{ podSelector: {}, egress: [rule] },
+								{ podSelector: {}, egress: [allowed] },
+							),
+						),
+				)
+			);
 		if (policy.spec.podSelector?.matchExpressions?.length) return true;
-		return Object.entries(policy.spec.podSelector?.matchLabels ?? {}).every(
-			([key, value]) =>
-				podLabels
-					? podLabels[key] === value
-					: !Object.hasOwn(labels, key) || labels[key] === value,
+		return !Object.entries(policy.spec.podSelector?.matchLabels ?? {}).some(
+			([key, value]) => Object.hasOwn(labels, key) && labels[key] !== value,
 		);
 	});
 }
