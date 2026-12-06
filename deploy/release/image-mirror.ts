@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { appendFile, lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,12 +33,15 @@ export type MirrorRegistry = {
 	manifest(reference: string): Buffer | string | undefined;
 	/** Manifest media type and config platform of a source; production only runs linux/amd64 image manifests. */
 	platform(source: string): { mediaType?: string; os?: string; architecture?: string };
-	copy(source: string, tag: string, pinned: string): void;
+	/** The deadline uses the same clock as the mirror. */
+	copy(source: string, tag: string, pinned: string, deadline: number): Promise<void> | void;
 };
 
 const imageManifestTypes = new Set(["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"]);
 const sha256 = (bytes: Buffer | string) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 export const mirrorCommandTimeoutMs = 5 * 60_000;
+const mirrorProgressPollMs = 1_000;
+const mirrorMaxBuffer = 16 * 1024 * 1024;
 export const mirrorSourceReadTimeoutMs = 60_000;
 export const mirrorSourceReadAttempts = 2;
 const mirrorAuthTimeoutMs = 5 * 60_000;
@@ -268,24 +272,25 @@ export function parseSourcePrefixes(text: string | undefined) {
 }
 
 /** Results never carry the internal prefix, a source mirror or registry output: the receipt and summary are public. */
-export function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorRegistry, now = Date.now, sources = [sourcePrefix]): MirrorReceipt {
+export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorRegistry, now = Date.now, sources = [sourcePrefix]): Promise<MirrorReceipt> {
 	if (plan.status === "skipped") return { schemaVersion: 1, status: "skipped", reason: plan.reason, sourceSha: plan.sourceSha, images: [] };
 	assert(plan.previewSlot === undefined || isPreviewSlot(plan.previewSlot), "MIRROR_PLAN_INVALID");
 	const destination = plan.previewSlot ? prefix + "/preview/" + plan.previewSlot : prefix;
 	const sourceHosts = sources.map((source) => source.split("/")[0] as string);
 	const started = now();
-	const images: MirrorResult[] = plan.images.map((image) => {
+	const deadline = started + mirrorBudgetMs;
+	async function mirrorImage(image: MirrorImage): Promise<MirrorResult> {
 		const begin = now();
 		const result = (status: MirrorResult["status"], reason?: string): MirrorResult =>
 			({ name: image.name, digest: image.digest, status, ...(reason ? { reason } : {}), durationSeconds: (now() - begin) / 1000 });
-		if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+		if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		const target = targetReference(destination, image);
 		const existing = registry.manifest(target.pinned);
-		if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+		if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		if (existing !== undefined) return sha256(existing) === image.digest ? result("present") : result("failed", "MIRROR_DIGEST_MISMATCH");
 		let reason = "MIRROR_SOURCE_UNREADABLE";
 		for (const source of sources) {
-			if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+			if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 			const reference = `${source}/${image.name}@${image.digest}`;
 			let platform;
 			let sourceReadError: unknown;
@@ -296,7 +301,7 @@ export function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorR
 					break;
 				} catch (error) {
 					sourceReadError = error;
-					if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+					if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				}
 			}
 			if (sourceReadError !== undefined || platform === undefined) {
@@ -309,11 +314,12 @@ export function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorR
 			}
 			if (!imageManifestTypes.has(platform.mediaType ?? "") || platform.os !== "linux" || platform.architecture !== "amd64") return result("failed", "MIRROR_PLATFORM_INVALID");
 			for (let attempt = 0; attempt < 3; attempt++) {
-				if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				try {
-					registry.copy(reference, target.tag, target.pinned);
+					await registry.copy(reference, target.tag, target.pinned, deadline);
 				} catch (error) {
-					if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+					if ((error instanceof Error && error.message === "MIRROR_TOTAL_TIMEOUT") ||
+						now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 					const message = error instanceof Error
 						? [error.message, (error as NodeJS.ErrnoException).code].filter(Boolean).join(" ")
 						: "";
@@ -321,13 +327,16 @@ export function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorR
 					if (reason === "MIRROR_COPY_FAILED" || /^MIRROR_(?:SOURCE|TARGET|REGISTRY)_TIMEOUT$/u.test(reason)) continue;
 					break;
 				}
+				if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				const copied = registry.manifest(target.pinned);
-				if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				return copied !== undefined && sha256(copied) === image.digest ? result("copied") : result("failed", "MIRROR_DIGEST_MISMATCH");
 			}
 		}
 		return result("failed", reason);
-	});
+	}
+	const images: MirrorResult[] = [];
+	for (const image of plan.images) images.push(await mirrorImage(image));
 	return { schemaVersion: plan.previewSlot ? 2 : 1, ...(plan.previewSlot ? { previewSlot: plan.previewSlot } : {}), status: images.every((image) => image.status !== "failed") ? "passed" : "failed", sourceSha: plan.sourceSha, durationSeconds: (now() - started) / 1000, images };
 }
 
@@ -367,7 +376,71 @@ export function summaryMarkdown(receipt: MirrorReceipt) {
 }
 
 function command(file: string, args: string[], options: { input?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}) {
-	return execFileSync(file, args, { input: options.input, env: options.env, timeout: options.timeoutMs ?? mirrorCommandTimeoutMs, maxBuffer: 16 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
+	return execFileSync(file, args, { input: options.input, env: options.env, timeout: options.timeoutMs ?? mirrorCommandTimeoutMs, maxBuffer: mirrorMaxBuffer, stdio: ["pipe", "pipe", "pipe"] });
+}
+
+// rchar counts bytes read by crane, including socket reads. It does not count writes to its log streams.
+function copyBytesRead(pid: number | undefined) {
+	if (process.platform !== "linux" || pid === undefined) return undefined;
+	try {
+		const sample = /^rchar: (\d+)$/mu.exec(readFileSync(`/proc/${pid}/io`, "utf8"));
+		const bytes = Number(sample?.[1]);
+		return Number.isSafeInteger(bytes) ? bytes : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function copyWithDeadline(crane: string, source: string, tag: string, env: NodeJS.ProcessEnv,
+	deadline: number, targetHost: string, sourceHosts: string[]) {
+	return new Promise<void>((resolve, reject) => {
+		const started = performance.now();
+		let idleDeadline = started + mirrorCommandTimeoutMs;
+		let timer: ReturnType<typeof setTimeout>;
+		let timeout: "total" | "idle" | undefined;
+		let killedForTimeout = false;
+
+		const child = execFile(crane, ["copy", source, tag], {
+			env, encoding: "buffer", maxBuffer: mirrorMaxBuffer, killSignal: "SIGKILL",
+		}, (error, _stdout, stderr) => {
+			clearTimeout(timer);
+			if (timeout === "total") reject(new Error("MIRROR_TOTAL_TIMEOUT"));
+			else if (error) {
+				const killedForIdle = timeout === "idle" && killedForTimeout && error.signal === "SIGKILL";
+				reject(new Error(copyFailureReason(stderr.toString("utf8"), targetHost, sourceHosts, killedForIdle)));
+			} else resolve();
+		});
+		child.stdin?.end();
+		let bytesRead = copyBytesRead(child.pid);
+
+		function checkProgress() {
+			const now = performance.now();
+			if (now >= deadline) timeout = "total";
+			else {
+				if (bytesRead !== undefined) {
+					const bytes = copyBytesRead(child.pid);
+					if (bytes === undefined || bytes < bytesRead) {
+						idleDeadline = started + mirrorCommandTimeoutMs;
+						bytesRead = undefined;
+					} else if (bytes > bytesRead) {
+						idleDeadline = now + mirrorCommandTimeoutMs;
+						bytesRead = bytes;
+					}
+				}
+				if (now >= idleDeadline) timeout = "idle";
+			}
+			if (timeout) killedForTimeout = child.kill("SIGKILL");
+			else scheduleCheck();
+		}
+
+		function scheduleCheck() {
+			const limit = Math.min(deadline, idleDeadline);
+			const delay = limit - performance.now();
+			timer = setTimeout(checkProgress, Math.ceil(bytesRead === undefined ? delay : Math.min(delay, mirrorProgressPollMs)));
+		}
+
+		scheduleCheck();
+	});
 }
 
 export async function planFromRun(id: string, attempt: string, api: GitHubApi,
@@ -561,7 +634,7 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				command(crane, ["auth", "login", "ghcr.io", "--username", "github-actions", "--password-stdin"], { input: process.env.GHCR_TOKEN ?? "", env, timeoutMs: mirrorAuthTimeoutMs });
 			command(crane, ["auth", "login", prefix.split("/")[0] as string, "--username", process.env.MIRROR_REGISTRY_USERNAME ?? "", "--password-stdin"], { input: process.env.MIRROR_REGISTRY_PASSWORD ?? "", env, timeoutMs: mirrorAuthTimeoutMs });
 		}
-		receipt = mirrorImages(plan, prefix, {
+		receipt = await mirrorImages(plan, prefix, {
 			manifest(reference) {
 				try {
 					return command(crane, ["manifest", reference], { env });
@@ -575,15 +648,10 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				const config = JSON.parse(command(crane, ["config", source], { env, timeoutMs: mirrorSourceReadTimeoutMs }).toString("utf8"));
 				return { mediaType: manifest.mediaType, os: config.os, architecture: config.architecture };
 			},
-			copy(source, tag) {
-				try {
-					command(crane, ["copy", source, tag], { env });
-				} catch (error) {
-					const { code, stderr } = error as NodeJS.ErrnoException & { stderr?: Buffer };
-					throw new Error(copyFailureReason(stderr?.toString("utf8") ?? "", prefix.split("/")[0] as string, sourceHosts, code === "ETIMEDOUT"));
-				}
+			copy(source, tag, _pinned, deadline) {
+				return copyWithDeadline(crane, source, tag, env, deadline, prefix.split("/")[0] as string, sourceHosts);
 			},
-		}, Date.now, sources);
+		}, () => performance.now(), sources);
 	} finally {
 		await rm(config, { recursive: true, force: true });
 	}

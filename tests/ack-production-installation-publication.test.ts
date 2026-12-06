@@ -1,0 +1,371 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	cpSync,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { parseAllDocuments } from "yaml";
+import { productionChartValues } from "./fixtures/ack-chart-values.ts";
+
+const companion = "template-publication.mjs";
+const chartPath = "deploy/ack/chart";
+const companionPath = `${chartPath}/files/${companion}`;
+const rendererPath = "deploy/ack/production-evaluation-input.ts";
+const repository = "AgoraIO-Extensions/agent-infra";
+
+function git(root: string, ...args: string[]) {
+	return execFileSync("git", ["-C", root, ...args], {
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+}
+
+function commit(root: string, message: string) {
+	git(root, "add", ".");
+	git(
+		root,
+		"-c",
+		"user.name=Fixture",
+		"-c",
+		"user.email=fixture@example.invalid",
+		"commit",
+		"-m",
+		message,
+	);
+	return git(root, "rev-parse", "HEAD").toString().trim();
+}
+
+test("production installer renders the selected App Worker companion through Helm", async (t) => {
+	const root = realpathSync(
+		mkdtempSync(join(tmpdir(), "publication-install-")),
+	);
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const tools = join(root, "tools");
+	const app = join(root, "selected-app");
+	const environment = join(root, "environment");
+	const appFile = join(app, companionPath);
+	mkdirSync(dirname(appFile), { recursive: true });
+	git(app, "init", "--quiet");
+	git(app, "config", "core.autocrlf", "false");
+	writeFileSync(join(app, "README"), "App before the companion\n");
+	const legacySha = commit(app, "legacy App");
+	const appBytes = Buffer.from("// selected App 工作器 companion\r\n\n");
+	writeFileSync(appFile, appBytes);
+	const appSha = commit(app, "frozen App");
+	writeFileSync(appFile, "// current App companion\n");
+	commit(app, "later App");
+	git(app, "checkout", "--detach", appSha);
+	const deploymentRelease = {
+		source: { repository, sha: appSha },
+		manifests: {},
+	};
+	const releaseFile = join(root, "release.json");
+	writeFileSync(releaseFile, JSON.stringify(deploymentRelease));
+
+	mkdirSync(dirname(join(tools, rendererPath)), { recursive: true });
+	cpSync(new URL(`../${chartPath}`, import.meta.url), join(tools, chartPath), {
+		recursive: true,
+	});
+	cpSync(
+		new URL(`../${rendererPath}`, import.meta.url),
+		join(tools, rendererPath),
+	);
+	writeFileSync(join(tools, ".gitignore"), "node_modules/\n");
+	git(tools, "init", "--quiet");
+	const toolsSha = commit(tools, "protected tools");
+	git(tools, "update-ref", "refs/remotes/origin/main", toolsSha);
+	mkdirSync(join(tools, "node_modules"));
+	symlinkSync(
+		new URL("../node_modules/yaml", import.meta.url).pathname,
+		join(tools, "node_modules/yaml"),
+	);
+	const env = {
+		AGENT_INFRA_CHART_DIR: join(tools, chartPath),
+		AGENT_INFRA_PRODUCTION_EXECUTOR_SHA: toolsSha,
+		AGENT_INFRA_SOURCE_WORKTREE: app,
+		AGENT_INFRA_RELEASE_FILE: releaseFile,
+	};
+	const prepare = async (overrides: NodeJS.ProcessEnv = {}) => {
+		const work = mkdtempSync(join(root, "prepared-"));
+		const pinnedRenderer = join(work, "production-evaluation-input.ts");
+		writeFileSync(
+			pinnedRenderer,
+			git(tools, "show", `${toolsSha}:${rendererPath}`),
+			{ mode: 0o400 },
+		);
+		const pinned = await import(pathToFileURL(pinnedRenderer).href);
+		return pinned.prepareProductionEvaluationInstallation(work, {
+			...env,
+			...overrides,
+		});
+	};
+	const installer = await prepare();
+
+	mkdirSync(join(environment, "scripts"), { recursive: true });
+	mkdirSync(join(environment, ".secrets/prod"), { recursive: true });
+	writeFileSync(join(environment, ".secrets/prod/secrets.json"), "{}");
+	const baseLayer = join(environment, "values-prod.yaml");
+	const overlay = join(environment, "values-generic-chart-prod.yaml");
+	writeFileSync(baseLayer, "{}\n");
+	writeFileSync(
+		overlay,
+		JSON.stringify({
+			automaticTemplatePublication: {
+				enabled: true,
+				origin: "https://fixture.invalid",
+				publicationIds: { pi: "fixture-publication" },
+				secretRef: { name: "fixture-authority", key: "publications.json" },
+			},
+		}),
+	);
+	const operationsFiles = {
+		"configuration.json": Buffer.from('{"fixture":true}\n').toString("base64"),
+	};
+	const operationsSecret = `agent-infra-operations-configuration-${createHash("sha256").update(JSON.stringify(operationsFiles)).digest("hex").slice(0, 10)}`;
+	const chartFixture = productionChartValues();
+	const values = {
+		...chartFixture,
+		configuration: {
+			...chartFixture.configuration,
+			operations: operationsFiles,
+		},
+		operations: { enabled: true, configurationSecret: operationsSecret },
+		postgres: { enabled: true },
+		migrations: { enabled: true },
+		chartSecrets: {
+			enabled: true,
+			items: { "fixture-db": { data: { url: "e30=" } } },
+		},
+	};
+	Object.assign(values.configuration.api, {
+		"template-validation-pi.json": Buffer.from(
+			JSON.stringify({
+				schemaVersion: 2,
+				candidate: {
+					templateId: "pi",
+					imageDigest: `sha256:${"a".repeat(64)}`,
+					configurationRevision: "fixture",
+				},
+				adoption: { target: { installationId: "fixture" } },
+			}),
+		).toString("base64"),
+	});
+	const renderer = join(environment, "scripts/render-values.mjs");
+	writeFileSync(
+		renderer,
+		`import {readFileSync} from 'node:fs';
+const values = ${JSON.stringify(values)};
+const release = process.env.AGENT_INFRA_RELEASE_FILE;
+if (release) values.deploymentRelease = JSON.parse(readFileSync(release));
+process.stdout.write(JSON.stringify(values));\n`,
+	);
+
+	const render = (chart: string, generated: string, ...args: string[]) =>
+		spawnSync(
+			"helm",
+			[
+				"template",
+				"agent-infra",
+				chart,
+				"-n",
+				"agent-infra-helm-history",
+				"--kube-version",
+				"1.36.1",
+				"-f",
+				baseLayer,
+				"-f",
+				overlay,
+				"-f",
+				"-",
+				"--set-string",
+				"workloadNamespace=agent-infra",
+				...args,
+			],
+			{ input: generated, encoding: "utf8" },
+		);
+	const legacy = render(
+		installer.chart,
+		JSON.stringify({ ...values, deploymentRelease }),
+	);
+	assert.equal(legacy.status, 1);
+	assert.match(
+		legacy.stderr,
+		/automaticTemplatePublication requires the selected App Worker companion/u,
+	);
+	const withoutSource = await prepare({
+		AGENT_INFRA_SOURCE_WORKTREE: undefined,
+	});
+	const missing = render(
+		withoutSource.chart,
+		withoutSource.renderValues(environment, []),
+	);
+	assert.equal(missing.status, 1);
+	assert.match(
+		missing.stderr,
+		/automaticTemplatePublication requires the selected App Worker companion/u,
+	);
+	await assert.rejects(
+		prepare({ AGENT_INFRA_SOURCE_WORKTREE: tools }),
+		/DEPLOY_EVALUATION_INSTALLER_APP_SOURCE_INVALID/u,
+	);
+
+	writeFileSync(
+		baseLayer,
+		JSON.stringify({ configuration: { worker: { [companion]: "d3Jvbmc=" } } }),
+	);
+	const generated = installer.renderValues(environment, []);
+	const rendered = render(installer.chart, generated, "--is-upgrade");
+	assert.equal(rendered.status, 0, rendered.stderr);
+	const documents = parseAllDocuments(rendered.stdout).map((doc) => doc.toJS());
+	const worker = documents.find(
+		(doc) =>
+			doc?.kind === "Deployment" && doc.metadata.name === "agent-infra-worker",
+	);
+	const files = installer.cachePlanWorkerConfiguration(
+		documents,
+		worker,
+		"agent-infra",
+	);
+	assert.equal(files[companion], appBytes.toString("base64"));
+	const protectedLayer = join(root, "executor-worker-values.json");
+	writeFileSync(
+		protectedLayer,
+		JSON.stringify({
+			configuration: {
+				worker: {
+					[companion]: git(app, "show", `${appSha}:${companionPath}`).toString(
+						"base64",
+					),
+				},
+			},
+		}),
+	);
+	const executor = render(
+		installer.chart,
+		JSON.stringify({ ...values, deploymentRelease }),
+		"-f",
+		protectedLayer,
+		"--is-upgrade",
+	);
+	assert.equal(executor.status, 0, executor.stderr);
+	assert.equal(rendered.stdout, executor.stdout);
+	assert.match(
+		Buffer.from(files["configuration.mjs"], "base64").toString(),
+		/export const automaticTemplatePublications=/u,
+	);
+	assert.throws(
+		() => withoutSource.renderValues(environment, []),
+		/DEPLOY_EVALUATION_ENVIRONMENT_INVALID/u,
+	);
+	const operations = documents.find(
+		(doc) => doc?.kind === "Secret" && doc.metadata.name === operationsSecret,
+	);
+	assert.equal(operations.immutable, true);
+	assert.deepEqual(operations.data, operationsFiles);
+	for (const name of ["agent-infra-api", "agent-infra-worker"]) {
+		const deployment = documents.find(
+			(doc) => doc?.kind === "Deployment" && doc.metadata.name === name,
+		);
+		const volume = deployment.spec.template.spec.volumes.find(
+			(v: { name: string }) => v.name === "operations-configuration",
+		);
+		assert.equal(volume.secret.secretName, operationsSecret);
+	}
+	for (const component of ["directory", "platform"]) {
+		const hook = documents.find(
+			(doc) =>
+				doc?.kind === "Job" &&
+				doc.metadata.name === `agent-infra-${component}-migration`,
+		);
+		assert.equal(
+			hook.metadata.annotations["helm.sh/hook"],
+			"pre-install,pre-upgrade",
+		);
+	}
+	const bootstrap = render(
+		installer.chart,
+		generated,
+		"--set",
+		"bootstrap.databaseOnly=true",
+	);
+	assert.equal(bootstrap.status, 0, bootstrap.stderr);
+	assert.match(
+		bootstrap.stdout,
+		/kind: StatefulSet\nmetadata:\n[\s\S]*?name: agent-infra-postgres/u,
+	);
+	assert.match(bootstrap.stdout, /name: fixture-db/u);
+	assert.doesNotMatch(bootstrap.stdout, /kind: (Deployment|Job)\n/u);
+
+	const pending = render(
+		installer.chart,
+		installer.renderValues(environment, ["--preflight-pending"]),
+		"--set-json",
+		'automaticTemplatePublication={"enabled":false}',
+		"--set-json",
+		"publicationAdminIngress=null",
+	);
+	assert.equal(pending.status, 0, pending.stderr);
+	assert.doesNotMatch(pending.stdout, /template-publication\.mjs/u);
+	assert.throws(
+		() => installer.cachePlanWorkerConfiguration([], worker, "agent-infra"),
+		/CACHE_WORKER_CONFIGURATION_CHANGED/u,
+	);
+
+	writeFileSync(baseLayer, "{}\n");
+	git(app, "checkout", "--detach", legacySha);
+	assert.throws(
+		installer.requireUnchanged,
+		/DEPLOY_EVALUATION_INSTALLER_APP_SOURCE_INVALID/u,
+	);
+	writeFileSync(
+		releaseFile,
+		JSON.stringify({
+			...deploymentRelease,
+			source: { repository, sha: legacySha },
+		}),
+	);
+	const oldApp = await prepare();
+	const oldGenerated = oldApp.renderValues(environment, []);
+	const noCompanion = render(oldApp.chart, oldGenerated);
+	assert.equal(noCompanion.status, 1);
+	assert.match(
+		noCompanion.stderr,
+		/automaticTemplatePublication requires the selected App Worker companion/u,
+	);
+	assert.equal(
+		render(
+			oldApp.chart,
+			oldGenerated,
+			"--set-json",
+			'automaticTemplatePublication={"enabled":false}',
+		).status,
+		0,
+	);
+
+	git(app, "checkout", "--detach", appSha);
+	writeFileSync(releaseFile, JSON.stringify(deploymentRelease));
+	git(app, "update-index", "--assume-unchanged", companionPath);
+	writeFileSync(appFile, "// changed working tree companion\n");
+	assert.throws(
+		installer.requireUnchanged,
+		/DEPLOY_EVALUATION_INSTALLER_APP_SOURCE_INVALID/u,
+	);
+	writeFileSync(appFile, appBytes);
+	writeFileSync(
+		renderer,
+		`process.stdout.write(${JSON.stringify(JSON.stringify({ ...values, deploymentRelease: { ...deploymentRelease, source: { repository, sha: legacySha } } }))});\n`,
+	);
+	assert.throws(
+		() => installer.renderValues(environment, []),
+		/^Error: DEPLOY_EVALUATION_INSTALLER_RENDER_FAILED$/u,
+	);
+});
