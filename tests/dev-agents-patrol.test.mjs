@@ -1251,7 +1251,7 @@ test("only a person's task goes to the user, and an older one goes back to its o
 	);
 	assert.match(
 		human[1].text,
-		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；已等 1 小时/,
+		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；新登记）。$/,
 	);
 	assert.deepEqual(
 		first.unclassified.map((item) => item.key),
