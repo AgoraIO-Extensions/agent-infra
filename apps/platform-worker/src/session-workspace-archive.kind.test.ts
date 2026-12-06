@@ -233,14 +233,16 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 				sessionGeneration: 1,
 				resourceFence: 2,
 			};
-			const intent = {
+			let intent = {
 				target,
 				operationId,
 				profile,
 				phase: "copy",
 				sequence: 1,
 				chargeApplicable: false,
+				podUid: undefined as string | undefined,
 			} as const;
+			const release = vi.fn(async () => undefined);
 			const authorize = vi.fn(async () => undefined);
 			const unexpected = async () => {
 				throw new Error("Unexpected write after a read-only mount");
@@ -252,6 +254,7 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 					readPvcArchive: async () => intent,
 					duePvcArchives: async () => ({ candidates: [], next: "" }),
 					authorizePvcArchiveCopy: authorize,
+					releasePvcArchivePod: release,
 					preparePvcArchive: unexpected,
 					prepareArchivedPvcDeletion: unexpected,
 					completePvcArchive: unexpected,
@@ -287,6 +290,10 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 				async () => expect(await client.read("Pod", converter)).toBeNull(),
 				{ timeout: 60_000, interval: 250 },
 			);
+			const retiredPodUid = originalPod.metadata?.uid;
+			intent = { ...intent, podUid: retiredPodUid };
+			await archiver.runOnce(signal);
+			expect(release).toHaveBeenCalledExactlyOnceWith(intent, retiredPodUid);
 			await pvc.delete(target);
 			await vi.waitFor(async () => expect(await pvc.read(name)).toBeNull(), {
 				timeout: 60_000,
@@ -297,8 +304,10 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 			const replacementPod = await mountClaim();
 			expect(replacementPod.metadata?.uid).not.toBe(originalPod.metadata?.uid);
 			authorize.mockClear();
+			release.mockClear();
 			await archiver.runOnce(signal);
 			expect(authorize).not.toHaveBeenCalled();
+			expect(release).not.toHaveBeenCalled();
 			expect((await pvc.read(name))?.uid).toBe(replacement.uid);
 
 			// The expiry Worker shares the real API above with its PostgreSQL journal.

@@ -5,6 +5,15 @@
 
 ## 先列清单
 
+`plan` 从同一份获准的 Sandbox 名称数组列出三组政策候选。它只对归档和最终回收
+的 PVC 候选 GET 精确名称，检查点候选不读取 Kubernetes。策略文件可额外提供
+`archiveMinimumStoppedMs`，它必须小于 `minimumStoppedMs`。运行中的转换不进入最终回收；
+会话存储形态、平台归属和保留名单均参与核对。
+
+```bash
+node dist/sessionWorkspaceReclamation.mjs plan /private/retention-policy.json /private/approved-pvc-names.json
+```
+
 使用当前正式发布的 Worker 镜像中 `dist/sessionWorkspaceReclamation.mjs`，
 提供 `PLATFORM_DATABASE_URL`、具名 `DEPLOYMENT_OWNER` 和明确的 `KUBECONFIG`。
 环境文件按凭据规范保管，不把值传到 CLI、日志或回执。
@@ -29,7 +38,7 @@ node dist/sessionWorkspaceReclamation.mjs dry-run /private/retention-policy.json
 
 ### 生产 dry-run 数据库身份
 
-先通过正式 App 发布执行 `0088_session_workspace_reclamation_read` 迁移，并使用包含该版本
+先通过正式 App 发布执行至 `0121_session_workspace_retention_read` 迁移，并使用包含该版本
 查询的 Worker 镜像运行一次性 Job。该迁移建立只读投影视图，不创建登录账号。
 查询权限如下，具体列以[角色脚本](../../deploy/ack/operator/session-workspace-reclamation-db-ro.sql)
 为准。
@@ -39,12 +48,13 @@ node dist/sessionWorkspaceReclamation.mjs dry-run /private/retention-policy.json
 | `platform_reclamation_read.allocations` | 已停止的 Sandbox 绑定及资源观测所需字段 |
 | `platform_reclamation_read.outbox_items` | 已成功的 Sandbox 调谐及停止证明投影 |
 | `platform_reclamation_read.stopped_audit` | Sandbox 停止时间、代次与 fence |
+| `platform_reclamation_read.workspace_state`、`platform_reclamation_read.workspace_journal` | `inspect-retention` 所需的状态、操作 ID 和审计时间 |
 | `platform.conversations`、`platform.session_sandbox_resource_charges` | 会话绑定、状态与 charge 释放状态 |
 | `platform.conversation_generation_tombstones`、`platform.conversation_executions` | 会话 ID 与状态 |
 | `platform.outbox_items`、`platform.audit_events` | 待处理调谐和已开始回收所需的筛选列 |
 
 1. 在获准窗口内，部署负责人使用数据库管理员入口核对目标为新 lane 的 Platform DB，
-   确认迁移和三个视图已存在。先用只读查询核对逻辑复制槽，再用
+   确认迁移和授权视图已存在。先用只读查询核对逻辑复制槽，再用
    `psql -X -v ON_ERROR_STOP=1 -f` 执行角色脚本。脚本在创建角色前复查同一条件。
    新 lane 的 PostgreSQL StatefulSet 由 Helm 管理，首次初始化脚本只适用于新数据目录，
    平台迁移则使用应用角色。创建登录角色、核对有效权限及保存本次授权回执由 PostgreSQL

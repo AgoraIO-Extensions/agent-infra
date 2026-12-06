@@ -95,6 +95,12 @@ interface AllocationRow {
 	resource_observation: SessionSandboxObservationV1 | null;
 	workspace_storage: "pvc" | "checkpoint";
 	archive_pending: boolean;
+	archived_source: {
+		resourceFence: number;
+		sequence: number;
+		observation: SessionSandboxObservationV1;
+	} | null;
+	checkpoint_sequence: string | null;
 	checkpoint_profile:
 		| SessionSandboxVerifiedPolicyV1["workspaceCheckpoint"]
 		| null;
@@ -141,7 +147,7 @@ async function lockedContext(
 		from platform.agent_applications a where a.agent_id = ${hint.agent_id}`;
 	const management = managementRow?.management;
 	const reclaimed =
-		await transaction`select 1 from platform.audit_events j join platform.outbox_items o on o.scope_id=j.target_id where o.id=${itemId} and j.target_type='conversation' and j.action='conversation.workspace.reclamation.started'`;
+		await transaction`select 1 from platform.audit_events j join platform.outbox_items o on o.scope_id=j.target_id where o.id=${itemId} and j.target_type='conversation' and j.action in ('conversation.workspace.reclamation.started','conversation.workspace.checkpoint.expiration.started')`;
 	if (reclaimed.length) return waiting("intent_mismatch");
 	const outbox = await lockOutbox(transaction, itemId);
 	if (
@@ -188,7 +194,9 @@ async function lockedContext(
 		AllocationRow[]
 	>`select resource_fence, desired_state, status, resource_policy, resource_observation,
 		workspace_storage, checkpoint_state->'profile' as checkpoint_profile,
-		coalesce(checkpoint_state ? 'archive', false) as archive_pending
+		coalesce(checkpoint_state ? 'archive', false) as archive_pending,
+		checkpoint_state->'archivedSource' as archived_source,
+		checkpoint_state->'current'->>'sequence' as checkpoint_sequence
 		from platform.session_sandbox_allocations where sandbox_id = ${sandbox.sandboxId} for update`;
 	if (!allocation) return waiting("intent_mismatch");
 	if (allocation.archive_pending) return waiting("configuration_pending");
@@ -201,12 +209,25 @@ async function lockedContext(
 		(payload as { lifecycle?: SessionSandboxLifecycleV1 }).lifecycle ?? null;
 	let preparationAllowed = false;
 	if (lifecycle) {
+		const archive = allocation.archived_source;
+		const receipt = lifecycle.stopReceipt;
+		const archivedWorkspace =
+			allocation.workspace_storage === "checkpoint" &&
+			!!receipt?.retainedPVC &&
+			!!archive &&
+			archive.resourceFence === receipt.targetResourceFence &&
+			Number.isSafeInteger(archive.sequence) &&
+			archive.sequence > 0 &&
+			archive.sequence <= Number(allocation.checkpoint_sequence) &&
+			isDeepStrictEqual(archive.observation?.sourceStop, receipt);
 		if (
 			lifecycle.authority &&
-			management.desiredState === "stopped" &&
-			lifecycle.authority.targetDesiredState === "running" &&
 			lifecycle.authority.applicationId === management.applicationId &&
-			lifecycle.authority.managementFence <= management.fence
+			lifecycle.authority.managementFence <= management.fence &&
+			((archivedWorkspace &&
+				lifecycle.authority.managementFence < management.fence) ||
+				(management.desiredState === "stopped" &&
+					lifecycle.authority.targetDesiredState === "running"))
 		) {
 			lifecycle = {
 				...lifecycle,
@@ -215,7 +236,7 @@ async function lockedContext(
 					managementRevision: management.revision,
 					managementFence: management.fence,
 					workloadRevision: management.workloadRevision,
-					targetDesiredState: "stopped",
+					targetDesiredState: management.desiredState,
 				},
 			};
 			await transaction`update platform.outbox_items
@@ -270,6 +291,7 @@ async function lockedContext(
 					resourceFence: Number(allocation.resource_fence),
 					lifecycle,
 					observation: allocation.resource_observation,
+					archivedWorkspace,
 					generationBarrierPending: pending.length > 0,
 					executions,
 				})

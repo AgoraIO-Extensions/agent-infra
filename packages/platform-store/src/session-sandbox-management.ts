@@ -21,9 +21,15 @@ export async function persistSessionSandboxManagementIntents(
 	if (!plan.outboxIntent) return;
 	// Lock Conversation before either allocation or its outbox; creation also
 	// holds Agent authority, so an admitted Session cannot escape this fanout.
+	// Retention locks the same Agent first. An in-flight archive owns the stopped
+	// fence until it commits, and a permanent expiry must never be restarted.
 	const sessions = await transaction.execute<{ id: string }>(sql`
 		select id from platform.conversations where agent_id = ${plan.state.agentId}
-        and not exists(select 1 from platform.audit_events reclaimed where reclaimed.target_type = 'conversation' and reclaimed.target_id = platform.conversations.id and reclaimed.action = 'conversation.workspace.reclamation.started')
+        and not exists(select 1 from platform.audit_events reclaimed
+          where reclaimed.target_type='conversation' and reclaimed.target_id=platform.conversations.id
+          and reclaimed.action in ('conversation.workspace.reclamation.started','conversation.workspace.checkpoint.expiration.started'))
+        and not exists(select 1 from platform.session_sandbox_allocations archive
+          where archive.conversation_id=platform.conversations.id and archive.checkpoint_state ? 'archive')
         order by id for update`);
 	for (const { id } of sessions) {
 		const [row] = await transaction.execute<{

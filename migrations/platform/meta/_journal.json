@@ -820,6 +820,13 @@
       "when": 1796420114742,
       "tag": "0120_wecom_native_stream_window",
       "breakpoints": true
+    },
+    {
+      "idx": 121,
+      "version": "7",
+      "when": 1796584412955,
+      "tag": "0121_session_workspace_retention_read",
+      "breakpoints": true
     }
   ]
 }

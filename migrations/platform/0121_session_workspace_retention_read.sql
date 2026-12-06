@@ -1,0 +1,137 @@
+-- Keep operator retention previews aligned with the Worker without granting access to
+-- checkpoint chains, raw lifecycle payloads, or principal identifiers.
+CREATE FUNCTION platform_reclamation_read.checkpoint_fact(value jsonb)
+RETURNS jsonb
+LANGUAGE sql IMMUTABLE STRICT
+SET search_path = pg_catalog
+AS $$
+  SELECT CASE WHEN jsonb_typeof(value) = 'object' THEN (
+    SELECT coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
+    FROM jsonb_each(value)
+    WHERE key IN ('schemaVersion', 'podUid', 'sequence', 'outcome', 'operationId', 'intentId', 'expiredAt')
+      AND jsonb_typeof(value) IN ('string', 'number', 'boolean', 'null')
+  ) ELSE 'null'::jsonb END;
+$$;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION platform_reclamation_read.identity(value jsonb)
+RETURNS jsonb
+LANGUAGE sql IMMUTABLE STRICT
+SET search_path = pg_catalog
+AS $$
+  SELECT CASE WHEN jsonb_typeof(value) = 'object' THEN (SELECT coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
+    FROM jsonb_each(CASE WHEN jsonb_typeof(value) = 'object' THEN value ELSE '{}'::jsonb END)
+    WHERE key IN ('kind', 'namespace', 'name', 'uid', 'resourceVersion', 'controllerUid', 'sdkTextOnly')
+      AND jsonb_typeof(value) IN ('string', 'number', 'boolean', 'null'))
+    || CASE WHEN jsonb_typeof(value->'controllerUid') IN ('object', 'array')
+      THEN '{"controllerUid":null}'::jsonb ELSE '{}'::jsonb END
+  ELSE 'null'::jsonb END;
+$$;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION platform_reclamation_read.stop_receipt(value jsonb)
+RETURNS jsonb
+LANGUAGE sql IMMUTABLE STRICT
+SET search_path = pg_catalog
+AS $$
+  SELECT CASE WHEN jsonb_typeof(value) = 'object' THEN
+    (SELECT coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
+    FROM jsonb_each(CASE WHEN jsonb_typeof(value) = 'object' THEN value ELSE '{}'::jsonb END)
+    WHERE key IN ('schemaVersion', 'sandboxId', 'sessionId', 'sourceGeneration', 'sourceResourceFence', 'targetGeneration', 'targetResourceFence')
+      AND jsonb_typeof(value) IN ('string', 'number', 'boolean', 'null'))
+    || jsonb_build_object(
+      'retainedPVC', platform_reclamation_read.identity(value->'retainedPVC'),
+      'removed', CASE WHEN jsonb_typeof(value->'removed') = 'array' THEN (
+        SELECT coalesce(jsonb_agg(jsonb_build_object(
+          'resource', platform_reclamation_read.identity(item->'resource'),
+          'preconditions', platform_reclamation_read.identity(item->'preconditions'),
+          'absence', platform_reclamation_read.identity(item->'absence')
+        ) ORDER BY ord), '[]'::jsonb)
+        FROM jsonb_array_elements(value->'removed') WITH ORDINALITY AS e(item, ord)
+      ) ELSE 'null'::jsonb END
+    )
+    || CASE WHEN value ? 'checkpoint' THEN jsonb_build_object('checkpoint', platform_reclamation_read.checkpoint_fact(value->'checkpoint')) ELSE '{}'::jsonb END
+  ELSE 'null'::jsonb END;
+$$;
+--> statement-breakpoint
+CREATE OR REPLACE VIEW platform_reclamation_read.allocations WITH (security_barrier = true) AS
+SELECT a.session_generation, a.resource_fence, a.agent_id, a.conversation_id, a.sandbox_id,
+       a.resource_name, a.status, a.desired_state,
+       platform_reclamation_read.observation(a.resource_observation) AS resource_observation,
+       a.workspace_storage,
+       coalesce(a.checkpoint_state ? 'archive', false) AS archive_pending,
+       coalesce(a.checkpoint_state #>> '{archivedSource,resourceFence}' = a.resource_fence::text, false) AS converted,
+       platform_reclamation_read.observation(a.checkpoint_state #> '{archivedSource,observation}') AS archived_observation,
+       a.resource_policy->>'namespace' AS policy_namespace,
+       a.checkpoint_state #>> '{profile,namespace}' AS checkpoint_namespace,
+       (c.personal_runtime_target IS NULL AND c.actor_id = a.actor_id
+         AND c.principal_type = a.principal_type AND c.channel_id = a.channel_id) AS matches_platform_session
+FROM platform.session_sandbox_allocations a
+JOIN platform.conversations c ON c.id = a.conversation_id
+WHERE a.status = 'stopped' AND a.desired_state = 'stopped';
+--> statement-breakpoint
+CREATE OR REPLACE VIEW platform_reclamation_read.outbox_items WITH (security_barrier = true) AS
+SELECT id, scope_type, scope_id, operation, status, lease_owner, updated_at,
+       jsonb_build_object('lifecycle', jsonb_build_object(
+         'source', jsonb_build_object(
+           'sandbox', jsonb_build_object(
+             'agentId', platform_reclamation_read.scalar(payload #> '{lifecycle,source,sandbox,agentId}'),
+             'sessionId', platform_reclamation_read.scalar(payload #> '{lifecycle,source,sandbox,sessionId}'),
+             'sandboxId', platform_reclamation_read.scalar(payload #> '{lifecycle,source,sandbox,sandboxId}'),
+             'generation', platform_reclamation_read.scalar(payload #> '{lifecycle,source,sandbox,generation}'),
+             'resourceName', platform_reclamation_read.scalar(payload #> '{lifecycle,source,sandbox,resourceName}')
+           ),
+           'resourceFence', platform_reclamation_read.scalar(payload #> '{lifecycle,source,resourceFence}'),
+           'policy', CASE WHEN nullif(payload #> '{lifecycle,source,policy}', 'null') IS NOT NULL
+             THEN jsonb_build_object('namespace', platform_reclamation_read.scalar(payload #> '{lifecycle,source,policy,namespace}'))
+               || CASE WHEN nullif(payload #> '{lifecycle,source,policy,workspaceCheckpoint}', 'null') IS NOT NULL
+                 THEN '{"workspaceCheckpoint":true}'::jsonb ELSE '{}'::jsonb END END,
+           'observation', platform_reclamation_read.observation(payload #> '{lifecycle,source,observation}'),
+           'deployment', CASE WHEN nullif(payload #> '{lifecycle,source,deployment}', 'null') IS NOT NULL THEN true END,
+           'modelProjection', CASE WHEN nullif(payload #> '{lifecycle,source,modelProjection}', 'null') IS NOT NULL THEN true END
+         ),
+         'authority', jsonb_build_object('managementFence', platform_reclamation_read.scalar(payload #> '{lifecycle,authority,managementFence}')),
+         'stopReceipt', CASE WHEN EXISTS (
+           SELECT 1 FROM platform.session_sandbox_allocations a
+           WHERE a.sandbox_id = payload #>> '{lifecycle,stopReceipt,sandboxId}'
+             AND a.conversation_id = scope_id
+             AND (a.resource_observation->'sourceStop' = payload #> '{lifecycle,stopReceipt}'
+               OR (a.checkpoint_state #>> '{archivedSource,resourceFence}' = a.resource_fence::text
+                 AND a.checkpoint_state #> '{archivedSource,observation,sourceStop}' = payload #> '{lifecycle,stopReceipt}'))
+         ) THEN platform_reclamation_read.stop_receipt(payload #> '{lifecycle,stopReceipt}') END,
+         'preparation', CASE WHEN nullif(payload #> '{lifecycle,preparation}', 'null') IS NOT NULL THEN true END,
+         'resumeRequested', CASE WHEN nullif(payload #> '{lifecycle,resumeRequested}', 'null') <> 'false' THEN true END
+       ) || CASE WHEN (payload->'lifecycle') ? 'deletionProgress'
+            THEN jsonb_build_object('deletionProgress',
+              platform_reclamation_read.deletion_progress(payload #> '{lifecycle,deletionProgress}'))
+            ELSE '{}'::jsonb END
+         || CASE WHEN payload->'lifecycle' ? 'checkpointDeletion' THEN
+              jsonb_build_object('checkpointDeletion', platform_reclamation_read.checkpoint_fact(payload #> '{lifecycle,checkpointDeletion}'))
+            ELSE '{}'::jsonb END) AS payload,
+       (payload #>> '{lifecycle,source,modelProjection,standardTemplateBinding,templateId}' = 'pi'
+         AND payload #>> '{lifecycle,source,modelProjection,standardTemplateBinding,driver}' = 'pi'
+         AND payload #>> '{lifecycle,source,modelProjection,standardTemplateBinding,imageDigest}' =
+             payload #>> '{lifecycle,source,policy,imageDigest}') AS pi_source
+FROM platform.outbox_items
+WHERE scope_type = 'conversation' AND operation = 'conversation.sandbox.reconcile.v1'
+  AND status = 'succeeded' AND lease_owner IS NULL;
+--> statement-breakpoint
+CREATE VIEW platform_reclamation_read.workspace_state WITH (security_barrier = true) AS
+SELECT a.conversation_id, a.sandbox_id, a.agent_id,
+       coalesce(a.resource_policy->>'namespace', a.resource_observation #>> '{sourceStop,retainedPVC,namespace}') AS namespace,
+       c.status AS conversation_status, a.status AS sandbox_status, a.workspace_storage,
+       a.checkpoint_state #>> '{archive,phase}' AS archive_phase,
+       a.checkpoint_state #>> '{archive,result,outcome}' AS archive_copy_outcome,
+       a.checkpoint_state #>> '{expiration,id}' AS expiration, ch.released, ch.compute_released
+FROM platform.session_sandbox_allocations a
+JOIN platform.conversations c ON c.id = a.conversation_id
+LEFT JOIN platform.session_sandbox_resource_charges ch ON ch.sandbox_id = a.sandbox_id;
+--> statement-breakpoint
+CREATE VIEW platform_reclamation_read.workspace_journal WITH (security_barrier = true) AS
+SELECT id, target_id, agent_id, details->>'sandboxId' AS sandbox_id, details->>'namespace' AS namespace,
+       action, request_id, occurred_at
+FROM platform.audit_events
+WHERE target_type = 'conversation' AND action IN (
+  'conversation.workspace.reclamation.started', 'conversation.workspace.reclamation.completed',
+  'conversation.workspace.archive.started', 'conversation.workspace.archive.delete_authorized',
+  'conversation.workspace.archive.completed', 'conversation.workspace.checkpoint.expiration.started',
+  'conversation.workspace.checkpoint.expiration.completed'
+);

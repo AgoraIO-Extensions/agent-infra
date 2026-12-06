@@ -37,7 +37,9 @@ BEGIN
   FOREACH view_row IN ARRAY ARRAY[
     'platform_reclamation_read.allocations'::regclass,
     'platform_reclamation_read.outbox_items'::regclass,
-    'platform_reclamation_read.stopped_audit'::regclass
+    'platform_reclamation_read.stopped_audit'::regclass,
+    'platform_reclamation_read.workspace_state'::regclass,
+    'platform_reclamation_read.workspace_journal'::regclass
   ] LOOP
     SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) INTO STRICT columns
     FROM pg_attribute WHERE attrelid = view_row AND attnum > 0 AND NOT attisdropped;
@@ -92,7 +94,9 @@ DECLARE
   readable_views constant oid[] := ARRAY[
     'platform_reclamation_read.allocations'::regclass::oid,
     'platform_reclamation_read.outbox_items'::regclass::oid,
-    'platform_reclamation_read.stopped_audit'::regclass::oid
+    'platform_reclamation_read.stopped_audit'::regclass::oid,
+    'platform_reclamation_read.workspace_state'::regclass::oid,
+    'platform_reclamation_read.workspace_journal'::regclass::oid
   ];
   -- The 2026-11-19 decisions permit only these existing PUBLIC grants.
   public_execute_exceptions constant oid[] := ARRAY[

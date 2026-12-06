@@ -199,6 +199,11 @@ export async function archiveRetainedPiWorkspace(input: {
 				await configureFixture(podUid, true);
 				intent = { ...current, podUid };
 			},
+			async releasePvcArchivePod(current, podUid) {
+				expect(current.podUid).toBe(podUid);
+				const { podUid: _previous, ...unbound } = current;
+				intent = unbound;
+			},
 			async prepareArchivedPvcDeletion(current, podUid) {
 				expect(current.podUid).toBe(podUid);
 				expect(current.result?.outcome).toBe("saved");

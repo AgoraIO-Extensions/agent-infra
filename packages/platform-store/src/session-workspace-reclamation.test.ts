@@ -18,6 +18,7 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
+import { persistSessionRestartFixture } from "./session-sandbox.fixture.js";
 import { PostgresSessionWorkspaceReclamationStoreV1 } from "./session-workspace-reclamation.js";
 
 let db: PostgresTestDatabase;
@@ -254,7 +255,34 @@ describe("real PostgreSQL storage reclamation and Kubernetes fake", () => {
 			expect(candidates).toMatchObject([{ sessionId: target.sessionId }]);
 			const [candidate] = candidates;
 			if (!candidate) throw new Error("Expected checkpoint candidate");
-			await store.prepareCheckpointExpiration(candidate);
+			await prepareReaderTestDatabase();
+			const scopedStore = new PostgresSessionWorkspaceReclamationStoreV1(
+				await loginTestReader(),
+				policy,
+				"deployment-owner",
+			);
+			try {
+				expect(await scopedStore.previewRetention([target.name])).toEqual({
+					archive: [],
+					pvc: [],
+					checkpoint: [candidate],
+				});
+				await store.prepareCheckpointExpiration(candidate);
+				expect(await scopedStore.inspectRetention(target)).toMatchObject({
+					state: {
+						conversation_status: "unavailable",
+						workspace_storage: "checkpoint",
+					},
+					journal: [
+						{ action: "conversation.workspace.checkpoint.expiration.started" },
+					],
+				});
+			} finally {
+				await scopedStore.close();
+				await sql`alter role agent_infra_reclamation_ro nologin`;
+				await sql.unsafe(await dropRoleSql);
+			}
+			await persistSessionRestartFixture(db.databaseUrl, target.agentId);
 			expect(
 				(await sql`select status from platform.conversations`)[0]?.status,
 			).toBe("unavailable");
@@ -441,6 +469,41 @@ describe("real PostgreSQL storage reclamation and Kubernetes fake", () => {
 					},
 				});
 				expect(await api.dryRun([target.name])).toEqual([target]);
+				const { resourceVersion: _version, ...pvcCandidate } = target;
+				expect(await scopedStore.previewRetention([target.name])).toEqual({
+					archive: [],
+					pvc: [pvcCandidate],
+					checkpoint: [],
+				});
+				await sql`update platform.session_sandbox_allocations set checkpoint_state='{"archive":{"phase":"copy"}}'::jsonb where sandbox_id=${target.sandboxId}`;
+				expect(await scopedStore.previewRetention([target.name])).toEqual({
+					archive: [],
+					pvc: [],
+					checkpoint: [],
+				});
+				expect(await api.dryRun([target.name])).toEqual([]);
+				await sql`update platform.session_sandbox_allocations set checkpoint_state=null where sandbox_id=${target.sandboxId}`;
+				await sql`update platform.conversations set personal_runtime_target='{"fixture":true}'::jsonb where id=${target.sessionId}`;
+				expect(await api.dryRun([target.name])).toEqual([]);
+				await sql`update platform.conversations set personal_runtime_target=null where id=${target.sessionId}`;
+				await sql`update platform.outbox_items set payload=jsonb_set(payload,
+					'{lifecycle,source,modelProjection,standardTemplateBinding}',
+					${sql.json({ templateId: "pi", driver: "pi", imageDigest: lifecycle.source.policy.imageDigest })})`;
+				const archiveReader = new PostgresSessionWorkspaceReclamationStoreV1(
+					databaseUrl,
+					{ ...policy, minimumStoppedMs: 180000 },
+					"deployment-owner",
+					60000,
+				);
+				try {
+					expect(await archiveReader.previewRetention([target.name])).toEqual({
+						archive: [pvcCandidate],
+						pvc: [],
+						checkpoint: [],
+					});
+				} finally {
+					await archiveReader.close();
+				}
 				const [row] =
 					await reader`select payload from platform_reclamation_read.outbox_items`;
 				expect(row?.payload.lifecycle.source.modelProjection).toBe(true);
@@ -752,6 +815,8 @@ describe("real PostgreSQL storage reclamation and Kubernetes fake", () => {
 			);
 		});
 		const folder = await mkdtemp(join(tmpdir(), "reclamation-cli-"));
+		await prepareReaderTestDatabase();
+		const readerUrl = await loginTestReader();
 		try {
 			server.listen(0, "127.0.0.1");
 			await once(server, "listening");
@@ -790,14 +855,14 @@ describe("real PostgreSQL storage reclamation and Kubernetes fake", () => {
 			const worker = fileURLToPath(
 				new URL("../../../apps/platform-worker/", import.meta.url),
 			);
-			const run = (...args: string[]) =>
+			const run = (mode: "dry-run" | "plan", ...args: string[]) =>
 				promisify(execFile)(
 					process.execPath,
 					[
 						"--import",
 						"tsx",
 						"src/session-workspace-reclamation-cli.ts",
-						"dry-run",
+						mode,
 						policyFile,
 						...args,
 					],
@@ -805,23 +870,37 @@ describe("real PostgreSQL storage reclamation and Kubernetes fake", () => {
 						cwd: worker,
 						env: {
 							...process.env,
-							PLATFORM_DATABASE_URL: db.databaseUrl,
+							PLATFORM_DATABASE_URL: readerUrl,
 							DEPLOYMENT_OWNER: "fixture",
 							KUBECONFIG: kubeconfig,
 						},
 					},
 				);
-			await expect(run()).rejects.toMatchObject({ code: 1 });
+			await expect(run("dry-run")).rejects.toMatchObject({ code: 1 });
 			expect(requests).toEqual([]);
-			const { stdout } = await run(namesFile);
+			const { stdout } = await run("dry-run", namesFile);
 			expect(JSON.parse(stdout)).toEqual({
 				schemaVersion: 1,
 				mode: "dry-run",
 				result: [target],
 			});
 			expect(requests).toEqual([`GET ${base}/${target.name}`]);
+			const plan = await run("plan", namesFile);
+			expect(JSON.parse(plan.stdout)).toEqual({
+				schemaVersion: 1,
+				mode: "plan",
+				archives: { candidates: [] },
+				pvc: { candidates: [target] },
+				checkpoints: { candidates: [] },
+			});
+			expect(requests).toEqual([
+				`GET ${base}/${target.name}`,
+				`GET ${base}/${target.name}`,
+			]);
 		} finally {
 			server.close();
+			await sql`alter role agent_infra_reclamation_ro nologin`;
+			await sql.unsafe(await dropRoleSql);
 			await rm(folder, { recursive: true, force: true });
 		}
 	}, 30000);

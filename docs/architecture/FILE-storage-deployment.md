@@ -200,8 +200,9 @@ ACK 由部署方设置 `sessionWorkspaceRetention`。提供此对象后，Helm �
 
 同目录的 `sessionWorkspaceReclamation.mjs` 提供 `plan` 和 `inspect-retention`。两者只读。
 `plan` 使用相同部署策略的 namespace、`minimumStoppedMs`、`archiveMinimumStoppedMs` 和保留名单。
-输入 JSON 字符串 `""` 从首页开始，后续可分别按各类候选的 `next` 读取。PVC 候选带 Kubernetes
-实际 UID 和 resourceVersion。转换还会在登记意图前复核当前获准的 Harness 配置和未挂载状态。
+输入使用获准的精确 Sandbox 名称数组，与 [operator 权限](SESSION-workspace-reclamation-deployment.md#生产-dry-run-数据库身份)
+一致。PVC 候选带 Kubernetes 实际 UID 和 resourceVersion。转换登记意图前复核当前获准的 Harness
+配置和未挂载状态。
 `inspect-retention` 输入具名 Agent、Session、Sandbox 和 namespace，读取状态及审计。
 
 ## Worker 与恢复

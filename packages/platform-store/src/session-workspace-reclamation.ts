@@ -9,6 +9,7 @@ import {
 	type SessionWorkspaceReclamationStoreV1,
 	type SessionWorkspaceReclamationTargetV1,
 	type SessionWorkspaceRetentionPolicyV1,
+	validateWorkspaceReclamationApprovedNamesV1,
 	validateWorkspaceRetentionPolicyV1,
 } from "@agent-infra/platform-core";
 import type { Transaction } from "./conversation-execution-common.js";
@@ -122,16 +123,18 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 		>`
    select a.session_generation::float8 as "sessionGeneration", a.resource_fence::float8 as "resourceFence", a.agent_id as "agentId", a.conversation_id as "sessionId", a.sandbox_id as "sandboxId", ${this.policy.namespace}::text as namespace, a.resource_name as name, o.payload->'lifecycle' as lifecycle,
      ${
-				!operatorPreview && storage === "checkpoint"
-					? tx`case when a.checkpoint_state->'archivedSource'->>'resourceFence'=a.resource_fence::text
+				storage === "checkpoint" && operatorPreview
+					? tx`case when a.converted then a.archived_observation else a.resource_observation end`
+					: storage === "checkpoint"
+						? tx`case when a.checkpoint_state->'archivedSource'->>'resourceFence'=a.resource_fence::text
        then a.checkpoint_state->'archivedSource'->'observation' else a.resource_observation end`
-					: tx`a.resource_observation`
+						: tx`a.resource_observation`
 } as observation,
-     ${!operatorPreview && storage === "checkpoint" ? tx`coalesce(a.checkpoint_state->'archivedSource'->>'resourceFence'=a.resource_fence::text, false)` : tx`false`} as converted
+     ${storage !== "checkpoint" ? tx`false` : operatorPreview ? tx`a.converted` : tx`coalesce(a.checkpoint_state->'archivedSource'->>'resourceFence'=a.resource_fence::text, false)`} as converted
    from ${allocations} a join platform.conversations c on c.id=a.conversation_id
    left join platform.session_sandbox_resource_charges ch on ch.sandbox_id=a.sandbox_id
    join lateral (
-     select oi.payload
+     select oi.payload ${operatorPreview ? tx`, oi.pi_source` : tx``}
      from ${outbox} oi
      where oi.scope_type='conversation' and oi.scope_id=c.id and oi.operation='conversation.sandbox.reconcile.v1'
        and oi.status='succeeded' and oi.lease_owner is null
@@ -145,12 +148,14 @@ export class PostgresSessionWorkspaceReclamationStoreV1
    ${
 			storage === "pvc"
 				? tx`and exists(select 1 from jsonb_array_elements(case when jsonb_typeof(a.resource_observation->'resources') = 'array' then a.resource_observation->'resources' end) r where r->>'kind'='PersistentVolumeClaim' and r->>'namespace'=${this.policy.namespace} and r->>'name'=a.resource_name)`
-				: tx`and a.resource_policy->>'namespace'=${this.policy.namespace}
+				: operatorPreview
+					? tx`and a.policy_namespace=${this.policy.namespace} and a.checkpoint_namespace=${this.policy.namespace}`
+					: tx`and a.resource_policy->>'namespace'=${this.policy.namespace}
 			and a.checkpoint_state->'profile'->>'namespace'=${this.policy.namespace}`
 }
    ${
 			operatorPreview
-				? tx``
+				? tx`and a.workspace_storage=${storage} and a.matches_platform_session and not a.archive_pending`
 				: tx`and a.workspace_storage=${storage}
 		and c.personal_runtime_target is null and not coalesce(a.checkpoint_state ? 'archive', false)
 		and c.actor_id=a.actor_id and c.principal_type=a.principal_type and c.channel_id=a.channel_id`
@@ -180,7 +185,9 @@ export class PostgresSessionWorkspaceReclamationStoreV1
    )
    ${
 			minimumStoppedMs !== this.policy.minimumStoppedMs
-				? tx`
+				? operatorPreview
+					? tx`and o.pi_source`
+					: tx`
      and o.payload->'lifecycle'->'source'->'modelProjection'->'standardTemplateBinding'->>'templateId'='pi'
      and o.payload->'lifecycle'->'source'->'modelProjection'->'standardTemplateBinding'->>'driver'='pi'
      and o.payload->'lifecycle'->'source'->'modelProjection'->'standardTemplateBinding'->>'imageDigest'
@@ -250,7 +257,9 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 
 	private async eligibleCheckpoints(
 		tx: Transaction,
-		scope: { sandboxId: string } | { afterSandboxId: string },
+		scope: Parameters<
+			PostgresSessionWorkspaceReclamationStoreV1["stoppedRows"]
+		>[1],
 	) {
 		const checked = await this.stoppedRows(tx, scope, "checkpoint");
 		return {
@@ -263,6 +272,27 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 						: [],
 			),
 		};
+	}
+
+	async previewRetention(approvedNames: unknown) {
+		const approvedPvcNames =
+			validateWorkspaceReclamationApprovedNamesV1(approvedNames);
+		const scope = { approvedPvcNames };
+		return this.sql.begin(
+			"isolation level repeatable read read only",
+			async (raw) => {
+				const tx = raw as unknown as Transaction;
+				const archive =
+					this.archiveMinimumStoppedMs === undefined
+						? []
+						: (await this.eligible(tx, scope, this.archiveMinimumStoppedMs))
+								.candidates;
+				const pvc = (await this.eligible(tx, scope)).candidates;
+				const checkpoint = (await this.eligibleCheckpoints(tx, scope))
+					.candidates;
+				return { archive, pvc, checkpoint };
+			},
+		);
 	}
 
 	async dueCheckpointCandidates(afterSandboxId: string) {
@@ -475,6 +505,17 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 		});
 	}
 
+	async releasePvcArchivePod(intent: ArchiveIntent, podUid: string) {
+		return this.locked(intent.target, async (tx) => {
+			const row = await this.archiveState(tx, intent);
+			if (row.archive.phase !== "copy" || row.archive.podUid !== podUid)
+				throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
+			await tx`update platform.session_sandbox_allocations
+				set checkpoint_state=checkpoint_state #- '{archive,podUid}'
+				where sandbox_id=${intent.target.sandboxId}`;
+		});
+	}
+
 	async prepareArchivedPvcDeletion(intent: ArchiveIntent, podUid: string) {
 		return this.locked(intent.target, async (tx) => {
 			const row = await this.archiveState(tx, intent);
@@ -517,7 +558,7 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 				set resources=resources || '{"storageBytes":0}'::jsonb
 				where sandbox_id=${t.sandboxId} and namespace=${t.namespace} and not released`;
 			await tx`update platform.session_sandbox_allocations set workspace_storage='checkpoint',
-				checkpoint_state=(checkpoint_state-'archive') || jsonb_build_object('current',checkpoint_state->'archive'->'candidate') || ${tx.json({ archivedSource: { resourceFence: t.resourceFence, observation: row.observation } } as unknown as Parameters<typeof tx.json>[0])},
+				checkpoint_state=(checkpoint_state-'archive') || jsonb_build_object('current',checkpoint_state->'archive'->'candidate') || ${tx.json({ archivedSource: { resourceFence: t.resourceFence, sequence: intent.sequence, observation: row.observation } } as unknown as Parameters<typeof tx.json>[0])},
 				resource_observation=jsonb_set(resource_observation,'{resources}','[]'),
 				resource_policy=coalesce(resource_policy, '{}'::jsonb) || ${tx.json({ namespace: t.namespace, workspaceCheckpoint: row.archive.profile })},
 				updated_at=clock_timestamp()
@@ -585,22 +626,17 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 	) {
 		if (t.namespace !== this.policy.namespace)
 			throw new Error("WORKSPACE_SCOPE_CONFLICT");
-		const [state] = await this
-			.sql`select c.status as conversation_status,a.status as sandbox_status,
-				a.workspace_storage,a.checkpoint_state->'archive'->>'phase' as archive_phase,
-				a.checkpoint_state->'archive'->'result'->>'outcome' as archive_copy_outcome,
-				a.checkpoint_state->'expiration'->>'id' as expiration,
-				ch.released,ch.compute_released
-			from platform.conversations c join platform.session_sandbox_allocations a on a.conversation_id=c.id
-			left join platform.session_sandbox_resource_charges ch on ch.sandbox_id=a.sandbox_id
-			where c.id=${t.sessionId} and a.sandbox_id=${t.sandboxId} and a.agent_id=${t.agentId}
-				and (a.resource_policy->>'namespace'=${t.namespace}
-					or a.resource_observation->'sourceStop'->'retainedPVC'->>'namespace'=${t.namespace})`;
-		const journal = await this.sql`select action, request_id, occurred_at
-			from platform.audit_events where target_type='conversation' and target_id=${t.sessionId} and agent_id=${t.agentId}
-			  and details->>'sandboxId'=${t.sandboxId} and details->>'namespace'=${t.namespace}
-			  and action like 'conversation.workspace.%'
-			order by occurred_at, id`;
+		const [state] = await this.sql`select conversation_status,sandbox_status,
+			workspace_storage,archive_phase,archive_copy_outcome,expiration,released,compute_released
+			from platform_reclamation_read.workspace_state
+			where conversation_id=${t.sessionId} and sandbox_id=${t.sandboxId}
+				and agent_id=${t.agentId} and namespace=${t.namespace}`;
+		const journal = await this.sql`select action,request_id,occurred_at
+			from platform_reclamation_read.workspace_journal
+			where target_id=${t.sessionId} and agent_id=${t.agentId}
+				and sandbox_id=${t.sandboxId} and namespace=${t.namespace}
+			order by occurred_at,id`;
+
 		return { state: state ?? null, journal };
 	}
 

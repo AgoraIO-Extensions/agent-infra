@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import { ConversationProjectionV1Schema } from "@agent-infra/contracts/pilot";
 import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
@@ -14,6 +14,7 @@ import {
 	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxReserveConfigurationV1,
 	type SessionSandboxReserveOperationInputV1,
+	sessionSandboxArchiveTokenV1,
 	sessionSandboxReserveDigestV1,
 	sessionSandboxReserveResourceKindsV1,
 	type TaskUserDirectoryV1,
@@ -51,6 +52,7 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
+import { persistSessionRestartFixture } from "./session-sandbox.fixture.js";
 import { requestSessionSandboxResume } from "./session-sandbox.js";
 import {
 	claimSandboxReconciliation,
@@ -845,8 +847,8 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			expect((await retention.pendingPvcArchives("")).targets).toMatchObject([
 				{ operationId: intent.operationId, target: t },
 			]);
-			const podUid = "09876543-6e22-4d4a-8434-335643003456";
-			const access = {
+			let podUid = "09876543-6e22-4d4a-8434-335643003456";
+			let access = {
 				sessionId,
 				purpose: "archive",
 				operationId: intent.operationId,
@@ -854,6 +856,112 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				authorize: () => true,
 			} as const;
 			expect(await checkpoints.isCurrent(access)).toBe(false);
+			await retention.authorizePvcArchiveCopy(intent, podUid);
+			const serviceToken = "test-archive-credential";
+			const sourceBinding = {
+				namespace: t.namespace,
+				sandboxId: t.sandboxId,
+				generation: 1,
+				resourceFence: 2,
+			};
+			const sourceToken = sessionSandboxArchiveTokenV1(
+				serviceToken,
+				sourceBinding,
+				intent.operationId,
+			);
+			await sql`insert into platform.agents(id,current_configuration_revision,authorization_revision) values('second-agent',1,'user-1')`;
+			for (const [agentId, actorId] of [
+				["agent", "other-user"],
+				["second-agent", "user-a"],
+			] as const) {
+				const otherSession = randomUUID();
+				const otherSandbox = randomUUID();
+				const otherName = `sandbox-${otherSandbox}`;
+				const otherUid = randomUUID();
+				const otherTarget = {
+					...t,
+					sessionId: otherSession,
+					sandboxId: otherSandbox,
+					name: otherName,
+					uid: otherUid,
+					agentId,
+				};
+				await sql`insert into platform.conversations (id,agent_id,actor_id,channel_id,status,session_generation,authorization_revision)
+					values (${otherSession},${agentId},${actorId},'web','ready',1,'user-1')`;
+				const state = {
+					profile,
+					archive: {
+						...intent,
+						target: otherTarget,
+						sessionId: otherSession,
+						sandboxId: otherSandbox,
+						uid: otherUid,
+						namespace: t.namespace,
+						generation: 1,
+						resourceFence: 2,
+						podUid,
+					},
+				};
+				const otherObservation = {
+					...stopped,
+					sourceStop: {
+						...stopReceipt,
+						retainedPVC: { ...pvc, uid: otherUid, name: otherName },
+					},
+				};
+				await sql`insert into platform.session_sandbox_allocations (sandbox_id,conversation_id,agent_id,actor_id,principal_type,channel_id,session_generation,resource_name,workspace_scope,status,desired_state,resource_fence,resource_observation,checkpoint_state,created_at,updated_at)
+					values (${otherSandbox},${otherSession},${agentId},${actorId},'user','web',1,${otherName},${otherSandbox},'stopped','stopped',2,${sql.json(otherObservation)},${sql.json(state)},now(),now())`;
+				const authorize =
+					(
+						token: string,
+					): Parameters<typeof checkpoints.isCurrent>[0]["authorize"] =>
+					(binding) =>
+						sessionSandboxArchiveTokenV1(
+							serviceToken,
+							binding,
+							intent.operationId,
+						) === token;
+				const unauthenticated = {
+					...access,
+					sessionId: otherSession,
+					authorize: authorize(sourceToken),
+				};
+				const ownToken = sessionSandboxArchiveTokenV1(
+					serviceToken,
+					{ ...sourceBinding, sandboxId: otherSandbox },
+					intent.operationId,
+				);
+				expect(
+					await checkpoints.isCurrent({
+						...unauthenticated,
+						authorize: authorize(ownToken),
+					}),
+				).toBe(true);
+				expect(
+					await checkpoints.reserve(
+						unauthenticated,
+						{
+							kind: "full",
+							baseSequence: 0,
+							workspaceBytes: 1,
+							parts: [{ sizeBytes: 1, sha256: "f".repeat(64) }],
+						},
+						{ maxPartBytes: 10, maxDeltas: 3, maxDeltaBytes: 30 },
+					),
+				).toBeUndefined();
+				expect(
+					await checkpoints.confirm(unauthenticated, async () => true),
+				).toBeUndefined();
+			}
+			const retiredPod = "09876543-6e22-4d4a-8434-335643003458";
+			await retention.releasePvcArchivePod(intent, podUid);
+			expect(await checkpoints.isCurrent(access)).toBe(false);
+			await retention.authorizePvcArchiveCopy(intent, retiredPod);
+			expect(await checkpoints.isCurrent(access)).toBe(false);
+			expect(
+				await checkpoints.isCurrent({ ...access, archivePodUid: retiredPod }),
+			).toBe(true);
+			await retention.releasePvcArchivePod(intent, retiredPod);
 			await retention.authorizePvcArchiveCopy(intent, podUid);
 			const wrongPod = "09876543-6e22-4d4a-8434-335643003457";
 			expect(
@@ -886,6 +994,30 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					mediaType: "application/octet-stream",
 				}),
 			).toBe(true);
+			await retention.releasePvcArchivePod(intent, podUid);
+			expect(
+				await checkpoints.confirm(access, async () => true),
+			).toBeUndefined();
+			podUid = randomUUID();
+			await retention.authorizePvcArchiveCopy(intent, podUid);
+			access = { ...access, archivePodUid: podUid };
+			expect(
+				await checkpoints.reserve(
+					access,
+					{
+						kind: "full",
+						baseSequence: 0,
+						workspaceBytes: 5,
+						parts: [{ sizeBytes: 5, sha256 }],
+					},
+					{ maxPartBytes: 128, maxDeltas: 3, maxDeltaBytes: 256 },
+				),
+			).toMatchObject({
+				outcome: "upload",
+				intent: {
+					parts: [{ objectRef: part.objectRef, stored: { version: "1" } }],
+				},
+			});
 			expect(
 				await checkpoints.confirm(access, async () => false),
 			).toMatchObject({ outcome: "incomplete" });
@@ -918,6 +1050,10 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				"UNCONFIRMED",
 			);
 			await retention.prepareArchivedPvcDeletion(intent, podUid);
+			await persistSessionRestartFixture(database.databaseUrl, t.agentId);
+			expect(
+				await sql`select resource_fence, status from platform.session_sandbox_allocations where sandbox_id=${t.sandboxId}`,
+			).toEqual([{ resource_fence: "2", status: "stopped" }]);
 			await retention.completePvcArchive(intent);
 			await retention.completePvcArchive(intent);
 			expect(
@@ -929,8 +1065,80 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					desired_state: "stopped",
 				},
 			]);
-			expect((await retention.pendingPvcArchives("")).targets).toEqual([]);
+			expect(
+				(await retention.pendingPvcArchives("")).targets.some(
+					(entry) =>
+						entry.operationId === intent.operationId &&
+						entry.target.sandboxId === t.sandboxId,
+				),
+			).toBe(false);
 			expect(await checkpoints.isCurrent(access)).toBe(false);
+			expect(
+				await sql.begin((tx) =>
+					requestSessionSandboxResume(tx, sessionId, new Date()),
+				),
+			).toBe(true);
+			const [item] =
+				await sql`select id from platform.outbox_items where scope_id=${sessionId} and operation='conversation.sandbox.reconcile.v1'`;
+			const waits: string[] = [];
+			const workerPolicy = {
+				namespace: config.namespace,
+				resourceConfigurationHash: resourceHash,
+			};
+			const claim = await sql.begin((tx) =>
+				claimSandboxReconciliation(
+					tx,
+					{
+						itemId: item?.id,
+						workerId: "archive-restore-worker",
+						leaseDurationMs: 30000,
+						onWait: (reason) => waits.push(reason),
+					},
+					workerPolicy,
+					directory,
+				),
+			);
+			expect(waits).toEqual([]);
+			expect(claim).toMatchObject({
+				sandbox: { sandboxId: t.sandboxId, sessionId },
+				purpose: "prepare",
+				policy: { workspaceCheckpoint: profile },
+			});
+			if (!claim) throw new Error("Expected archived Session preparation");
+			expect(
+				await sql.begin((tx) =>
+					prepareSandboxReconciliation(
+						tx,
+						claim,
+						30000,
+						workerPolicy,
+						directory,
+					),
+				),
+			).toBe(true);
+			const restore = await checkpoints.authorizeRestore(claim);
+			expect(restore).toMatchObject({
+				sequence: 1,
+				chainSha256: expect.any(String),
+			});
+			if (!restore) throw new Error("Expected archived Session restore");
+			expect(
+				await checkpoints.restore({
+					sessionId,
+					purpose: "restore",
+					operationId: restore.operationId,
+					authorize: () => true,
+				}),
+			).toMatchObject({
+				sequence: 1,
+				chain: [
+					{
+						parts: [
+							{ sha256, stored: expect.objectContaining({ version: "1" }) },
+						],
+					},
+				],
+			});
 		} finally {
 			await Promise.all([checkpoints.close(), retention.close()]);
 		}

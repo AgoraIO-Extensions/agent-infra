@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
-import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
+import {
+	type WorkspaceCheckpointPodProfileV1,
+	WorkspaceCheckpointPodProfileV1Schema,
+} from "@agent-infra/contracts/files";
 import {
 	type SessionWorkspacePvcPortV1,
 	sessionSandboxArchiveTokenV1,
@@ -36,6 +39,7 @@ export function createSessionWorkspaceArchiver(input: {
 		| "duePvcArchives"
 		| "preparePvcArchive"
 		| "authorizePvcArchiveCopy"
+		| "releasePvcArchivePod"
 		| "prepareArchivedPvcDeletion"
 		| "completePvcArchive"
 	>;
@@ -45,12 +49,12 @@ export function createSessionWorkspaceArchiver(input: {
 	profile: WorkspaceCheckpointPodProfileV1;
 	serviceToken: string;
 }) {
-	const { store, pvc, client, profile, policy } = input;
+	const { store, pvc, client, profile: admissionProfile, policy } = input;
 	const origin = policy.runtimeAuth?.fileExchangeOrigin;
 	if (
 		!origin ||
 		!policy.fileExchangeEgress?.length ||
-		client.namespace !== profile.namespace
+		client.namespace !== admissionProfile.namespace
 	)
 		throw new Error("WORKSPACE_ARCHIVE_CONFIGURATION_INVALID");
 	const egress = workloadEgressRulesV1({
@@ -89,7 +93,11 @@ export function createSessionWorkspaceArchiver(input: {
 
 	async function reconcile(intent: Intent) {
 		const { target, operationId } = intent;
-		if (!isDeepStrictEqual(intent.profile, profile))
+		const profile = WorkspaceCheckpointPodProfileV1Schema.parse(intent.profile);
+		if (
+			profile.namespace !== target.namespace ||
+			target.namespace !== client.namespace
+		)
 			throw new Error("WORKSPACE_ARCHIVE_PROFILE_CONFLICT");
 		const name = `${target.name}-cold-archive`;
 		const labels = { "agent-infra.agora.io/workspace-archive": operationId };
@@ -183,15 +191,24 @@ export function createSessionWorkspaceArchiver(input: {
 
 		if (intent.result?.outcome === "over_limit")
 			throw new Error("WORKSPACE_ARCHIVE_COPY_FAILED");
-		if (pod?.status?.phase === "Failed") {
-			// Before admission a failed launcher can be retried with the same copy intent.
-			// Once admitted, an absent or replaced copy Pod is not a valid source proof.
-			if (intent.podUid) throw new Error("WORKSPACE_ARCHIVE_COPY_FAILED");
+		if (intent.phase === "copy" && pod?.status?.phase === "Failed") {
+			await requireOriginal();
 			await client.delete(pod);
 			return;
 		}
-
-		if (intent.result?.outcome !== "saved") {
+		if (intent.phase === "copy" && !pod && intent.podUid) {
+			if (!(await isUnmounted(target)))
+				throw new Error("WORKSPACE_ARCHIVE_SOURCE_MOUNTED");
+			await requireOriginal();
+			// A departed Pod cannot keep its upload authority. A new Pod must
+			// independently prove it mounted the same protected source.
+			await store.releasePvcArchivePod(intent, intent.podUid);
+			return;
+		}
+		if (
+			intent.phase === "copy" &&
+			(intent.result?.outcome !== "saved" || pod?.status?.phase !== "Succeeded")
+		) {
 			if (pod) {
 				if (
 					!podUid ||
@@ -367,24 +384,23 @@ export function createSessionWorkspaceArchiver(input: {
 		await store.completePvcArchive(intent);
 	}
 
+	async function resume(intent: Intent, signal: AbortSignal) {
+		await store.withPvcArchiveLock(intent.operationId, async () => {
+			const current = await store.readPvcArchive(intent.target.sandboxId);
+			if (!signal.aborted && current?.operationId === intent.operationId)
+				await reconcile(current);
+		});
+	}
+
 	return {
 		async runOnce(signal: AbortSignal) {
 			const pending = await store.pendingPvcArchives(afterIntent);
 			afterIntent = pending.next;
 			for (const entry of pending.targets) {
 				if (signal.aborted) return;
-				await store
-					.withPvcArchiveLock(entry.operationId, async () => {
-						const current = await store.readPvcArchive(entry.target.sandboxId);
-						if (!signal.aborted && current?.operationId === entry.operationId)
-							await reconcile(current);
-					})
-					.catch(() =>
-						console.warn(
-							"WORKSPACE_ARCHIVE_UNCONFIRMED",
-							entry.target.sandboxId,
-						),
-					);
+				await resume(entry, signal).catch(() =>
+					console.warn("WORKSPACE_ARCHIVE_UNCONFIRMED", entry.target.sandboxId),
+				);
 			}
 			const due = await store.duePvcArchives(afterCandidate);
 			afterCandidate = due.next;
@@ -402,19 +418,9 @@ export function createSessionWorkspaceArchiver(input: {
 					) {
 						const initial = await store.preparePvcArchive(
 							{ ...candidate, resourceVersion: current.resourceVersion },
-							profile,
+							admissionProfile,
 						);
-						if (initial)
-							await store.withPvcArchiveLock(initial.operationId, async () => {
-								const current = await store.readPvcArchive(
-									initial.target.sandboxId,
-								);
-								if (
-									!signal.aborted &&
-									current?.operationId === initial.operationId
-								)
-									await reconcile(current);
-							});
+						if (initial) await resume(initial, signal);
 					}
 				} catch {
 					console.warn("WORKSPACE_ARCHIVE_NOT_STARTED", candidate.sandboxId);

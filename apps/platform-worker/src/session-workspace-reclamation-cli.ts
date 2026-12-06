@@ -63,14 +63,8 @@ async function main() {
 	});
 	try {
 		if (mode === "plan") {
-			if (typeof input !== "string")
-				throw new Error("WORKSPACE_COMMAND_INVALID");
-			const [archives, pvc, checkpoints] = await Promise.all([
-				store.duePvcArchives(input),
-				store.duePvcCandidates(input),
-				store.dueCheckpointCandidates(input),
-			]);
-			const matchPvc = async (candidates: typeof pvc.candidates) => {
+			const plan = await store.previewRetention(input);
+			const matchPvc = async (candidates: typeof plan.pvc) => {
 				const results = await Promise.all(
 					candidates.map(async (entry) => {
 						const found = await client.read(
@@ -89,12 +83,9 @@ async function main() {
 				`${JSON.stringify({
 					schemaVersion: 1,
 					mode,
-					archives: {
-						...archives,
-						candidates: await matchPvc(archives.candidates),
-					},
-					pvc: { ...pvc, candidates: await matchPvc(pvc.candidates) },
-					checkpoints,
+					archives: { candidates: await matchPvc(plan.archive) },
+					pvc: { candidates: await matchPvc(plan.pvc) },
+					checkpoints: { candidates: plan.checkpoint },
 				})}\n`,
 			);
 			return;
