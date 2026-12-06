@@ -93,22 +93,39 @@ function referencedSecrets(value) {
   );
 }
 
+function validatePrAgentModelBindings(errors, workflows) {
+  const reviewSteps = workflows["pr-agent-review.yml"]?.jobs?.review?.steps ?? [];
+  const pinnedSteps = Object.values(workflows)
+    .flatMap((workflow) => Object.values(workflow.jobs ?? {}))
+    .flatMap((job) => job.steps ?? [])
+    .filter((step) => step.uses === PR_AGENT_ACTION);
+  const [step] = pinnedSteps;
+  if (pinnedSteps.length !== 1 || !reviewSteps.includes(step)) {
+    errors.push("PR-Agent must use exactly one pinned Action step in the review job");
+  }
+  if (
+    step?.env?.CONFIG__MODEL !== "${{ secrets.PR_AGENT_MODEL }}" ||
+    step?.env?.CONFIG__NO_TEMPERATURE_MODELS !==
+      "${{ format('[{0}]', toJSON(secrets.PR_AGENT_MODEL)) }}"
+  ) {
+    errors.push("PR_AGENT_MODEL must use the two approved environment bindings");
+  }
+
+  // JSON serialization escapes whitespace that can separate expression tokens.
+  const modelReferences = JSON.stringify(workflows)
+    .replace(/\\[nrt]/g, " ")
+    .match(/\bsecrets\s*(?:\.\s*PR_AGENT_MODEL\b|\[\s*'PR_AGENT_MODEL'\s*\])/gi);
+  if (modelReferences?.length !== 2) {
+    errors.push("PR_AGENT_MODEL must have exactly two references across workflows");
+  }
+}
+
 function validateStepSecrets(errors, workflowName, jobName, step) {
   const secrets = referencedSecrets(step);
   const isPrAgentReviewStep =
     workflowName === "pr-agent-review.yml" &&
     jobName === "review" &&
     step.uses === PR_AGENT_ACTION;
-  if (
-    isPrAgentReviewStep &&
-    (step.env?.CONFIG__NO_TEMPERATURE_MODELS !==
-      "${{ format('[{0}]', toJSON(secrets.PR_AGENT_MODEL)) }}" ||
-      secrets.filter((secret) => secret === "PR_AGENT_MODEL").length !== 2)
-  ) {
-    errors.push(
-      `${workflowName}/${jobName}: PR_AGENT_MODEL is allowed only in the pinned PR-Agent Action`,
-    );
-  }
   for (const secret of secrets) {
     const occurrences = secrets.filter(
       (reference) => reference === secret,
@@ -450,6 +467,7 @@ export function validateWorkflowDocuments(workflows) {
   if (Object.keys(workflows).sort().join("\0") !== REQUIRED_WORKFLOWS.join("\0")) {
     errors.push(`Expected workflows: ${REQUIRED_WORKFLOWS.join(", ")}`);
   }
+  validatePrAgentModelBindings(errors, workflows);
   const ci = workflows["ci.yml"];
   if (ci?.name !== "CI" || ci.jobs?.ci?.name !== "CI") {
     errors.push("CI workflow and required check must keep the fixed CI name");

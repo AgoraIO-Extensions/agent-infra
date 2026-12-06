@@ -204,11 +204,37 @@ test("requires exactly the two approved PR-Agent model Secret bindings", async (
     mutate(modified["pr-agent-review.yml"].jobs.review.steps[0].env);
     assert.ok(
       validateWorkflowDocuments(modified).some((error) =>
-        error.includes("PR_AGENT_MODEL is allowed only in the pinned PR-Agent Action"),
+        error.includes("PR_AGENT_MODEL"),
       ),
       name,
     );
   }
+});
+
+test("rejects extra PR-Agent model Secret references in bracket notation", async () => {
+  const workflows = await actualWorkflows();
+  for (const [workflowName, jobName, reference] of [
+    ["pr-agent-review.yml", "review", "${{ secrets['PR_AGENT_MODEL'] }}"],
+    ["ci.yml", "ci", "${{ secrets\n [ 'pr_agent_model' ] }}"],
+  ]) {
+    const modified = structuredClone(workflows);
+    const step = modified[workflowName].jobs[jobName].steps[0];
+    step.env = { ...step.env, EXTRA_MODEL: reference };
+    const errors = validateWorkflowDocuments(modified);
+    assert.ok(errors.includes("PR_AGENT_MODEL must have exactly two references across workflows"), workflowName);
+  }
+});
+
+test("rejects a duplicate pinned PR-Agent review Action", async () => {
+  const workflows = await actualWorkflows();
+  const steps = workflows["pr-agent-review.yml"].jobs.review.steps;
+  steps.push(structuredClone(steps[0]));
+
+  assert.ok(
+    validateWorkflowDocuments(workflows).includes(
+      "PR-Agent must use exactly one pinned Action step in the review job",
+    ),
+  );
 });
 
 test("rejects an untrusted PR checkout in PR Gates", async () => {
