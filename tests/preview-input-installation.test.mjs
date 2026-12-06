@@ -1003,6 +1003,8 @@ switch (basename(process.argv[1])) {
 			if (reviewed) {
 				assert.deepEqual(args, ["ls-remote", "--exit-code", "reviewed-source", "refs/heads/main"]);
 				const { PATH, ...gitEnv } = process.env;
+				// macOS can add this variable when launching the fixture interpreter.
+				if (process.platform === "darwin") delete gitEnv.__CF_USER_TEXT_ENCODING;
 				assert.equal(PATH, ${JSON.stringify(tools)});
 				assert.deepEqual(gitEnv, {
 					GIT_CONFIG_NOSYSTEM: "1",
