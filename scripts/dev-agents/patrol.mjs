@@ -1039,11 +1039,15 @@ export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
 		(number) => Number.isInteger(number) && number > 0,
 	);
 	const issues = new Map();
-	for (let start = 0; start < valid.length; start += ISSUES_PER_READ)
-		for (const item of issueBatch(
-			valid.slice(start, start + ISSUES_PER_READ),
-			run,
-		)) {
+	for (let start = 0; start < valid.length; start += ISSUES_PER_READ) {
+		const batch = valid.slice(start, start + ISSUES_PER_READ);
+		const items = issueBatch(batch, run);
+		// A number GitHub did not resolve (deleted, transferred, or never an
+		// Issue here) has nothing to route to: it counts as not open.
+		const answered = new Set(items.map((item) => item.number));
+		for (const number of batch)
+			if (!answered.has(number)) issues.set(number, { open: false });
+		for (const item of items) {
 			const open = item.state === "OPEN";
 			if (!open || item.comments === undefined) {
 				issues.set(item.number, { open });
@@ -1061,6 +1065,7 @@ export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
 				}),
 			});
 		}
+	}
 	return issues;
 }
 
