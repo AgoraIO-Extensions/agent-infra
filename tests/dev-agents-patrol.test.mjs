@@ -645,7 +645,9 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			"--slurp",
 			"repos/AgoraIO-Extensions/agent-infra/issues/4666/comments?per_page=100",
 		]);
-		assert.deepEqual([...read.keys()].sort(), [4423, 4666, 5254]);
+		// 9999999 did not resolve, so it counts as not open.
+		assert.deepEqual([...read.keys()].sort(), [4423, 4666, 5254, 9999999]);
+		assert.deepEqual(read.get(9999999), { open: false });
 		assert.deepEqual(read.get(4423), { open: false });
 		assert.deepEqual(read.get(5254), { open: true });
 		assert.deepEqual(read.get(4666), {
