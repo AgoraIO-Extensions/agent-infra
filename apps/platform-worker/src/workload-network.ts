@@ -37,6 +37,7 @@ export function nativeEgressPolicyAnnotationsV1(
 export function hasAdditionalEgressPolicyV1(
 	policies: readonly V1NetworkPolicy[],
 	expected: V1NetworkPolicy,
+	podLabels?: Readonly<Record<string, string>>,
 ) {
 	const labels = expected.spec?.podSelector?.matchLabels ?? {};
 	return policies.some((policy) => {
@@ -50,8 +51,11 @@ export function hasAdditionalEgressPolicyV1(
 		)
 			return false;
 		if (policy.spec.podSelector?.matchExpressions?.length) return true;
-		return !Object.entries(policy.spec.podSelector?.matchLabels ?? {}).some(
-			([key, value]) => Object.hasOwn(labels, key) && labels[key] !== value,
+		return Object.entries(policy.spec.podSelector?.matchLabels ?? {}).every(
+			([key, value]) =>
+				podLabels
+					? podLabels[key] === value
+					: !Object.hasOwn(labels, key) || labels[key] === value,
 		);
 	});
 }

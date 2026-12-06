@@ -164,6 +164,14 @@ export function createSessionWorkspaceArchiver(input: {
 				if (!(await isUnmounted(target, name)))
 					throw new Error("WORKSPACE_ARCHIVE_SOURCE_MOUNTED");
 				await requireOriginal();
+				if (
+					hasAdditionalEgressPolicyV1(
+						await client.list<V1NetworkPolicy>("NetworkPolicy", ""),
+						{ metadata },
+						pod.metadata?.labels,
+					)
+				)
+					throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
 				await store.authorizePvcArchiveCopy(intent, podUid);
 				return;
 			}
@@ -187,13 +195,19 @@ export function createSessionWorkspaceArchiver(input: {
 			);
 			if (networkLive) {
 				assertOwned(networkLive, metadata);
-				if (!isDeepStrictEqual(networkLive.spec, network.spec))
+				if (
+					!isDeepStrictEqual(
+						{ ...networkLive.spec, ingress: networkLive.spec?.ingress ?? [] },
+						network.spec,
+					)
+				)
 					throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
 			} else await client.create(network);
 			if (
 				hasAdditionalEgressPolicyV1(
 					await client.list<V1NetworkPolicy>("NetworkPolicy", ""),
 					network,
+					labels,
 				)
 			)
 				throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
