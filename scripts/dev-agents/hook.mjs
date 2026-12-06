@@ -4,8 +4,9 @@
 // sessions outside agent-infra checkouts and fails open on internal errors.
 
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	evaluateIssueGate,
@@ -13,7 +14,15 @@ import {
 } from "../../.github/scripts/pr-gates.mjs";
 import { evaluate } from "./guard.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
-import { renderNotices, stateDir, takeNotices, taskCard } from "./state.mjs";
+import {
+	ASK_REASONS,
+	renderNotices,
+	stateDir,
+	takeNotices,
+	taskCard,
+	userAsks,
+	utcNow,
+} from "./state.mjs";
 
 const REPOSITORY = "AgoraIO-Extensions/agent-infra";
 const MAX_BEHIND = 20;
@@ -202,7 +211,10 @@ function workflowPathOfRun(runId) {
 
 // Fast-forward a clean, detached checkout to the latest main; keep it as is when
 // it is on a branch, dirty, diverged or offline.
-export function refreshDetachedCheckout(root) {
+export function refreshDetachedCheckout(
+	root,
+	{ fetchTimeout = 12_000, checkoutTimeout = 20_000 } = {},
+) {
 	try {
 		run("git", ["-C", root, "symbolic-ref", "-q", "HEAD"], { timeout: 5_000 });
 		return;
@@ -215,7 +227,9 @@ export function refreshDetachedCheckout(root) {
 			""
 		)
 			return;
-		if (!fetchMain(root, run, undefined, { attempts: 1, timeout: 12_000 }))
+		if (
+			!fetchMain(root, run, undefined, { attempts: 1, timeout: fetchTimeout })
+		)
 			return;
 		run(
 			"git",
@@ -223,14 +237,125 @@ export function refreshDetachedCheckout(root) {
 			{ timeout: 5_000 },
 		);
 		run("git", ["-C", root, "checkout", "-q", "--detach", "origin/main"], {
-			timeout: 20_000,
+			timeout: checkoutTimeout,
 		});
 	} catch {
 		// Keep the current checkout when it is dirty, diverged or offline.
 	}
 }
 
-export async function handle(payload, { dir = stateDir() } = {}) {
+// Files a main session reads its rules from; a change to any of them is
+// announced so the session rereads them instead of following an old copy.
+export const RULE_PATHS = [
+	"AGENTS.md",
+	".agents",
+	".codex",
+	"CODING_STANDARDS.md",
+	"docs/architecture/SPEC-ai-native-development-workflow.md",
+];
+export const REFRESH_MINUTES = 10;
+
+const headOf = (root) => run("git", ["-C", root, "rev-parse", "HEAD"]);
+const rulesChanged = (root, from, to) =>
+	run("git", ["-C", root, "diff", "--name-only", from, to, "--", ...RULE_PATHS])
+		.split("\n")
+		.filter(Boolean);
+
+// refreshRules() keeps a long-running main session on the current rules: at
+// most every 10 minutes it fast-forwards a clean detached checkout (with
+// timeouts that fit the hook's 30 seconds) and names the rule files that
+// changed.
+export function refreshRules(
+	root,
+	{
+		dir = stateDir(),
+		now = new Date(),
+		refresh = (path) =>
+			refreshDetachedCheckout(path, {
+				fetchTimeout: 8_000,
+				checkoutTimeout: 8_000,
+			}),
+		head = headOf,
+		changed = rulesChanged,
+	} = {},
+) {
+	const folder = join(dir, "refresh");
+	const marker = join(
+		folder,
+		`${createHash("sha256").update(root).digest("hex").slice(0, 16)}.json`,
+	);
+	let last = {};
+	try {
+		last = JSON.parse(readFileSync(marker, "utf8"));
+	} catch {
+		last = {};
+	}
+	if (now.getTime() - Date.parse(last.at ?? "") < REFRESH_MINUTES * 60_000)
+		return "";
+	const save = (value) => {
+		mkdirSync(folder, { recursive: true, mode: 0o700 });
+		writeFileSync(marker, `${JSON.stringify({ at: utcNow(now), ...value })}\n`);
+	};
+	// The check is rate-limited before any git work, so a slow or killed hook
+	// does not retry every turn; the announced head is kept until the change
+	// has been announced, so a failure is retried next time instead of lost.
+	let before;
+	try {
+		before = last.head ?? head(root);
+	} catch {
+		save({ head: last.head });
+		return "";
+	}
+	save({ head: before });
+	try {
+		refresh(root);
+		const after = head(root);
+		if (!before || before === after) {
+			save({ head: after });
+			return "";
+		}
+		const files = changed(root, before, after);
+		save({ head: after });
+		return files.length
+			? `规则已更新（${before.slice(0, 9)} → ${after.slice(0, 9)}）：${files.join("、")}。继续之前先重读这些文件，按新规则处理。`
+			: "";
+	} catch {
+		return "";
+	}
+}
+
+const ASKING =
+	/需要你|等你|待你|请你|由你|你来决定|你决定|你确认|你回复|你答复|你的确认|你的授权|你的选择|发送授权|授权仍待|请用户|由用户|等用户|待用户|用户确认|用户决定|用户授权/g;
+
+// asksUser() tells whether a reply waits for the user, ignoring negations
+// such as「无需你操作」or「不需要你确认」.
+export function asksUser(text) {
+	const reply = String(text ?? "");
+	for (const match of reply.matchAll(ASKING)) {
+		const before = reply.slice(Math.max(0, match.index - 2), match.index);
+		if (!/(?:不|无|没|毋)$/.test(before)) return true;
+	}
+	return false;
+}
+
+// waitingOnUser() catches a main session that stops to wait for the user
+// without a registered person's task, so the wait would reach nobody.
+export function waitingOnUser(payload, { dir = stateDir() } = {}) {
+	if (!asksUser(payload?.last_assistant_message)) return "";
+	const { owned, asks } = userAsks(payload.session_id, { dir });
+	if (owned.length === 0 || asks.length > 0) return "";
+	return [
+		"你本轮在等用户，但本会话负责的 Issue 没有登记由用户处理的人工事项，用户不会收到这件事。",
+		`只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。`,
+		`属于其中一种：\`node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> --who user --action "<做什么>" --reason irreversible|identity|scope\`（外部方用 \`--who <外部方> --reason external\`），巡检会推送给用户。`,
+		"不属于：自己继续处理，不要停下来等人；需要其他会话做的，用 `node scripts/dev-agents/state.mjs notify <issue> <内容> --from <本会话 ID>` 交给它。",
+	].join("\n");
+}
+
+export async function handle(
+	payload,
+	{ dir = stateDir(), rules = (root) => refreshRules(root, { dir }) } = {},
+) {
 	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
 	const root = repositoryRoot(cwd);
 	if (!root) return null;
@@ -264,7 +389,13 @@ export async function handle(payload, { dir = stateDir() } = {}) {
 	}
 	if (event === "UserPromptSubmit" || event === "Stop") {
 		if (event === "Stop" && payload.stop_hook_active) return null;
-		const text = renderNotices(takeNotices(payload.session_id, { dir }));
+		const text = [
+			rules(root),
+			renderNotices(takeNotices(payload.session_id, { dir })),
+			event === "Stop" ? waitingOnUser(payload, { dir }) : "",
+		]
+			.filter(Boolean)
+			.join("\n\n");
 		if (!text) return null;
 		return event === "Stop"
 			? { decision: "block", reason: text }

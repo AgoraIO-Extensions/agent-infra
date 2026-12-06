@@ -35,7 +35,7 @@ const CI_JOB_CONDITIONS = {
 const FULL_SHA_ACTION = /^[^@]+@[0-9a-f]{40}$/;
 
 const PR_AGENT_ACTION =
-  "docker://pragent/pr-agent@sha256:548b760b81ab4b3f729182428695ccc1194bbf87528c2b1e2b2b07e5223af7b6";
+  "docker://pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db";
 
 const PR_AGENT_SECRETS = [
   "PR_AGENT_API_KEY",
@@ -93,9 +93,64 @@ function referencedSecrets(value) {
   );
 }
 
+function prAgentSecretKeys(value, condition = false) {
+  if (value && typeof value === "object") {
+    return Object.entries(value).flatMap(([key, entry]) => [
+      ...prAgentSecretKeys(key),
+      ...prAgentSecretKeys(entry, key === "if"),
+    ]);
+  }
+  if (typeof value !== "string") return [];
+
+  const expressions = [...value.matchAll(/\$\{\{((?:'[^']*'|[^'])*?)\}\}/g)]
+    .map(([, expression]) => expression);
+  if (condition && expressions.length === 0) expressions.push(value);
+
+  return expressions.flatMap((expression) => {
+    // Skip string literals and properties of other contexts. Only plain keys prove a specific Secret is read.
+    const accesses = expression.replace(/\u0085/g, " ").matchAll(
+      /'[^']*'|\.\s*secrets(?![\w-])|(?<![\w-])(secrets)(?![\w-])\s*(?:\.\s*([a-z_]\w*)(?![\w-])|\[\s*'([a-z_]\w*)'\s*\])?/gi,
+    );
+    return [...accesses].filter(([, context]) => context)
+      .map(([, , property, index]) => property ?? index);
+  });
+}
+
+function validatePrAgentModelBindings(errors, workflows) {
+  const reviewSteps = workflows["pr-agent-review.yml"]?.jobs?.review?.steps ?? [];
+  const pinnedSteps = Object.values(workflows)
+    .flatMap((workflow) => Object.values(workflow.jobs ?? {}))
+    .flatMap((job) => job.steps ?? [])
+    .filter((step) => step.uses === PR_AGENT_ACTION);
+  const [step] = pinnedSteps;
+  if (pinnedSteps.length !== 1 || !reviewSteps.includes(step)) {
+    errors.push("PR-Agent must use exactly one pinned Action step in the review job");
+  }
+  if (
+    step?.env?.CONFIG__MODEL !== "${{ secrets.PR_AGENT_MODEL }}" ||
+    step?.env?.CONFIG__NO_TEMPERATURE_MODELS !==
+      "${{ format('[{0}]', toJSON(secrets.PR_AGENT_MODEL)) }}"
+  ) {
+    errors.push("PR_AGENT_MODEL must use the two approved environment bindings");
+  }
+
+  const keys = prAgentSecretKeys(workflows);
+  if (keys.includes(undefined)) {
+    errors.push("Secret access must use a static key to verify PR_AGENT_MODEL bindings");
+  }
+  if (keys.filter((key) => key?.toUpperCase() === "PR_AGENT_MODEL").length !== 2) {
+    errors.push("PR_AGENT_MODEL must have exactly two references across workflows");
+  }
+}
+
 function validateStepSecrets(errors, workflowName, jobName, step) {
-  for (const secret of referencedSecrets(step)) {
-    const occurrences = referencedSecrets(step).filter(
+  const secrets = referencedSecrets(step);
+  const isPrAgentReviewStep =
+    workflowName === "pr-agent-review.yml" &&
+    jobName === "review" &&
+    step.uses === PR_AGENT_ACTION;
+  for (const secret of secrets) {
+    const occurrences = secrets.filter(
       (reference) => reference === secret,
     ).length;
     if (secret === "CONNECTION_E2E_TOKEN") {
@@ -138,11 +193,9 @@ function validateStepSecrets(errors, workflowName, jobName, step) {
         PR_AGENT_MODEL: "CONFIG__MODEL",
       }[secret];
       if (
-        workflowName !== "pr-agent-review.yml" ||
-        jobName !== "review" ||
-        step.uses !== PR_AGENT_ACTION ||
+        !isPrAgentReviewStep ||
         step.env?.[envName] !== reference ||
-        occurrences !== 1
+        (secret !== "PR_AGENT_MODEL" && occurrences !== 1)
       ) {
         errors.push(
           `${workflowName}/${jobName}: ${secret} is allowed only in the pinned PR-Agent Action`,
@@ -205,6 +258,7 @@ const DEPLOY_STEPS = {
       ...DEPLOY_INPUT_ENV,
       PLANNED_DEPLOY_IDENTITY: "${{ needs.plan.outputs.deploy_identity }}",
       PLANNED_RELEASE: "${{ needs.plan.outputs.release_identity }}",
+      PLANNED_SESSION_RECOVERY: "${{ needs.plan.outputs.session_recovery }}",
       PLANNED_PUBLICATION_RESUME: "${{ needs.plan.outputs.publication_resume }}",
       PLANNED_PUBLICATION_PREPARE: "${{ needs.plan.outputs.publication_prepare }}",
       PLANNED_PUBLICATION_FORWARD: "${{ needs.plan.outputs.publication_forward }}",
@@ -445,6 +499,7 @@ export function validateWorkflowDocuments(workflows) {
   if (Object.keys(workflows).sort().join("\0") !== REQUIRED_WORKFLOWS.join("\0")) {
     errors.push(`Expected workflows: ${REQUIRED_WORKFLOWS.join(", ")}`);
   }
+  validatePrAgentModelBindings(errors, workflows);
   const ci = workflows["ci.yml"];
   if (ci?.name !== "CI" || ci.jobs?.ci?.name !== "CI") {
     errors.push("CI workflow and required check must keep the fixed CI name");
