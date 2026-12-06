@@ -207,6 +207,7 @@ const DEPLOY_STEPS = {
       ...DEPLOY_INPUT_ENV,
       PLANNED_DEPLOY_IDENTITY: "${{ needs.plan.outputs.deploy_identity }}",
       PLANNED_RELEASE: "${{ needs.plan.outputs.release_identity }}",
+      PLANNED_SESSION_RECOVERY: "${{ needs.plan.outputs.session_recovery }}",
       PLANNED_PUBLICATION_RESUME: "${{ needs.plan.outputs.publication_resume }}",
       PLANNED_PUBLICATION_PREPARE: "${{ needs.plan.outputs.publication_prepare }}",
       PLANNED_PUBLICATION_FORWARD: "${{ needs.plan.outputs.publication_forward }}",
