@@ -356,10 +356,13 @@ export function createSessionWorkspaceArchiver(input: {
 			assertOwned(secret, metadata);
 			await client.delete({ ...secret, kind: "Secret", apiVersion: "v1" });
 		}
-		const network = await client.read<V1NetworkPolicy>("NetworkPolicy", name);
-		if (network) {
-			assertOwned(network, metadata);
-			await client.delete(network);
+		const existingNetwork = await client.read<V1NetworkPolicy>(
+			"NetworkPolicy",
+			name,
+		);
+		if (existingNetwork) {
+			assertOwned(existingNetwork, metadata);
+			await client.delete(existingNetwork);
 		}
 		await store.completePvcArchive(intent);
 	}
