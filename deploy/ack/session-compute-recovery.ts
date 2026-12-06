@@ -6,7 +6,6 @@ import {
 	parseWorkloadExecutionCapacityV1,
 	workloadResourceConfigurationHashV1,
 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
-import { activeWorkerSpecs } from "./active-codex-trial.ts";
 import { configurationMount } from "./configuration-mount.ts";
 import {
 	admittedSessionComputes,
@@ -118,34 +117,6 @@ export function sdkSessionRecoveryMeasurement(input: {
 	const compute = { agent: deployment.agent, session } as const;
 	const policy = { ...base, ...(session === "acs" && { sessionRuntimePlacement: acsPlacement }) };
 	return { compute, policy, resourceConfigurationHash: workloadResourceConfigurationHashV1(policy) };
-}
-
-export function retainedAcsSessions(
-	configuration: RecoveryConfiguration,
-	namespace: string,
-	kubectl: (args: string[]) => string,
-) {
-	const get = (...args: string[]) => JSON.parse(kubectl([...args, "-o", "json"]));
-	const workers = get("get", "pods,deployments,replicasets", "-l", "app.kubernetes.io/component=platform-worker");
-	assert(Array.isArray(workers.items));
-	const specs = activeWorkerSpecs(workers.items);
-	// Live ACS writers can create an allocation after the read-only query.
-	if (specs.some(spec => codexAcsPlacementV1({ metadata: { namespace }, spec: { template: { spec } } }, namespace)?.session === "acs"))
-		return true;
-	const database = get("get", "statefulset", "agent-infra-postgres");
-	const pod = get("get", "pod", "agent-infra-postgres-0");
-	assert(database.metadata?.uid && pod.metadata?.ownerReferences?.some((ref: {uid: string; controller?: boolean; kind: string}) =>
-		ref.uid === database.metadata.uid && ref.controller === true && ref.kind === "StatefulSet") &&
-		pod.status?.conditions?.some((condition: {type: string; status: string}) => condition.type === "Ready" && condition.status === "True"));
-	const original = workloadResourceConfigurationHashV1({ ...configuration.policy, sessionRuntimePlacement: acsPlacement });
-	assert(/^[a-f0-9]{64}$/u.test(original));
-	const output = kubectl(["exec", "agent-infra-postgres-0", "-c", "postgres", "--",
-		"psql", "-U", "agent_infra_admin", "-d", "agent_infra_platform", "-XqAt", "-v", "ON_ERROR_STOP=1",
-		"-c", "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = '6s'; " +
-			"SELECT EXISTS (SELECT 1 FROM platform.session_sandbox_allocations " +
-			`WHERE resource_policy->>'resourceConfigurationHash' = '${original}'); COMMIT;`]).trim();
-	assert(output === "t" || output === "f");
-	return output === "t";
 }
 
 /** Both entries share a release digest. Their original resource hashes and evidence remain independent. */

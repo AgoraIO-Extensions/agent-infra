@@ -494,6 +494,7 @@
         "adminSecret": {"type": "string"},
         "initializationSecret": {"type": "string"},
         "dashboardTlsKeyOnVolume": {"type": "boolean"},
+        "requireRoleInitialization": {"type": "boolean"},
         "tlsSecretRef": {
           "type": ["object", "null"],
           "additionalProperties": false,

@@ -17,7 +17,7 @@ fi
 
 tools="${RUNNER_TEMP:?}/deploy-tools"
 mkdir -p "$tools/bin" "$tools/download"
-if [[ "$profile" != directory-tls ]]; then
+if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then
 	mkdir -p "$tools/helm-plugins"
 fi
 
@@ -38,7 +38,7 @@ if [[ "$profile" == kubectl ]]; then
 	exit 0
 fi
 
-if [[ "$profile" != directory-tls ]]; then
+if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then
 	fetch https://api.github.com/repos/cli/cli/releases/assets/679195621 \
 		4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d "$tools/download/gh.tgz"
 	tar -xzf "$tools/download/gh.tgz" -C "$tools/bin" --strip-components=2 gh_2.103.3_linux_amd64/bin/gh
@@ -61,6 +61,6 @@ chmod 0755 "$tools/bin/pnpm"
 
 rm -rf "$tools/download"
 echo "$tools/bin" >> "${GITHUB_PATH:?}"
-if [[ "$profile" != directory-tls ]]; then
+if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then
 	echo "HELM_PLUGINS=$tools/helm-plugins" >> "${GITHUB_ENV:?}"
 fi

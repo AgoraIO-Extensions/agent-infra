@@ -106,7 +106,25 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom: {secretKeyRef: {name: {{ $secret }}, key: password}}
           resources: {{ toYaml .Values.resources.postgres | nindent 12 }}
+          {{- if .Values.postgres.requireRoleInitialization }}
+          {{- if not (and .Values.postgres.initializationSecret .Values.postgres.bootstrapInstallationId) }}
+          {{- fail "required PostgreSQL role initialization needs an installation ID and Secret" }}
+          {{- end }}
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  export PGPASSWORD="$POSTGRES_PASSWORD"
+                  installed=$(psql -XwqAt -h 127.0.0.1 -U "$POSTGRES_USER" -d postgres \
+                    -c 'SELECT installation_id FROM agent_infra_preview_bootstrap.roles' 2>/dev/null)
+                  test "$installed" = {{ .Values.postgres.bootstrapInstallationId | quote }}
+            failureThreshold: 60
+            periodSeconds: 5
+          {{- else }}
           startupProbe: {exec: {command: [pg_isready, -h, "127.0.0.1", -U, {{ $admin | quote }}, -d, {{ $database | quote }}]}, failureThreshold: 60, periodSeconds: 5}
+          {{- end }}
           livenessProbe: {exec: {command: [pg_isready, -h, "127.0.0.1", -U, {{ $admin | quote }}, -d, {{ $database | quote }}]}, initialDelaySeconds: 20, periodSeconds: 10}
           readinessProbe: {exec: {command: [pg_isready, -h, "127.0.0.1", -U, {{ $admin | quote }}, -d, {{ $database | quote }}]}, initialDelaySeconds: 5, periodSeconds: 5}
           volumeMounts:

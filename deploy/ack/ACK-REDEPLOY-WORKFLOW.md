@@ -1388,11 +1388,39 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 
 #### 固定恢复候选的发布顺序
 
-发布 Agent 为原安装具名回执目标授予下述最小权限，向原维护供给加入
-`codex-recovery-job.json`，再从受保护 main 执行 `qualify-codex-recovery`。
-该 job 继续引用原资格用途凭据，镜像绑定来自固定恢复修复的官方发布
-`46897568586/1`。App 与原活动 Codex 继续沿 `maintenance.json` 独立核对。
-具名回执先登记本次测量操作；已有登记时应沿原操作核实，不能重新发起测量。
+1. 开资格窗口前，发布 Agent 复核原安装、已停止的 C1、原 PVC、r30 指纹和 r31 缺失情况。
+   原私有供给维护者预置下述具名回执 Secret。仅在确认没有既有登记时，生成一次 UUIDv4
+   `owner`。五类临时对象共用 `ack-preflight-codex-` 加 owner 前 8 位十六进制的物理名称，
+   与冻结 RuntimeHost 从 Pod 名派生的 Agent ID 一致。归属标签和 scope 摘要使用完整 UUID。
+   发现同名对象时在登记前停止，交原操作核对。
+2. 在 `maintenance.json` 的 `recoveryQualification` 中登记 `schemaVersion: 1`、
+   `owner`、ACK 映射后的具名 OIDC `actor`（上述主体加 `github:` 前缀）、
+   `target`（含相同安装/namespace/集群 UID 和候选的 `sourceCommit`）、
+   官方发布 `46897568586/1` 中核实的 `imageDigest`、`architecture: "linux/amd64"`、
+   原具名回执的 `receiptUid` 与本窗口的 Unix 毫秒 `expiresAt`。在同一具名供给保留
+   `codex-recovery-job.json` 及原用途材料。scope 由受保护供给提供，派发输入只选择命令。
+3. 用含该 scope 的私有 JSON 文件运行
+   `node deploy/ack/isolated-recovery-qualification.ts <scope-file>` 生成窗口对象。
+   原安装者先安装 ValidatingAdmissionPolicy 及 Deny binding，等 observedGeneration 匹配且
+   typeChecking 无警告，再安装输出内的 Role/RoleBinding 和针对该策略对的具名只读授权。
+   CREATE 的 Role 只覆盖五种资源，由准入限制身份、namespace UID、owner 和名称。
+   临时 Secret 只按名称 get/delete，Pod/临时 PVC/ServiceAccount/NetworkPolicy 的
+   list/watch 使用 `metadata.name`，Pod exec/portforward 也限该名称。
+   保留上述原安装只读权限，资格窗口无需 Event 列表。执行器通过 SelfSubjectRulesReview
+   检查当前身份在原 namespace 的有效规则，只接受上述原维护权限、身份自查和本窗定义的授权。
+   不完整结果、额外具名读取及超出范围的列表或写权限都会阻止登记。
+4. 从受保护 main 派发一次 `qualify-codex-recovery`。执行器复核原权限、原生策略状态，
+   对五类对象执行允许名称和拒绝名称的服务端 dry-run，只有确认为同一策略对拒绝才继续。
+   合成 Pod dry-run 用无需挂载令牌的 `default` ServiceAccount，因为真实具名账号此时尚未创建。
+   执行器用原具名回执 CAS 锁定本次 run/attempt 后才解码、落盘或使用原模型用途材料。
+   子进程复读同一 scope 和原登记，使用五个具名对象测量。原对象 UID/RV 条件删除并逐一
+   确认不存在后，原登记才可 CAS 成功回执。
+5. 失败、未确认或超时时，从原私有渠道按回执 UID、`binding.operation` 和
+   `binding.qualificationScope.owner` 回读具名回执及原五个对象。保留该登记和原名称，
+   交原发布者按 UID/RV 核对残留；未确认的对象归属不能用于删除，也不能重派测量或换名。
+6. 成功、失败、未确认或超时均须收口资格窗口。先撤窗口 RoleBinding 和相关临时写权限，
+   确认这些授权已撤回，再撤下资格 Deny binding、policy、仅用于核验该策略的授权和供给中的
+   scope。保留原安装及具名回执。只有确认成功回执和资格窗口已收口后，才进入 r31 采用。
 
 在原安装的 [r30 首次装配](./ISOLATED-PUBLICATION-ASSEMBLY.md)完成后，发布者通过原私有
 供给在 `ack4405-maintenance` 加入具名

@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
 import { agentApiCreationIdsV1 } from "../../packages/platform-core/src/agent-api-creation-ids.ts";
 import { provisionAgents } from "./provision-agents.ts";
@@ -41,6 +42,38 @@ export function acceptanceAgentBinding({
 	return { agentId, idempotencyKey };
 }
 
+function requireAcceptanceAgentBody(
+	templateId: TemplateId,
+	value: unknown,
+	invalid = "TASK_ACCEPTANCE_PROVISION_INPUT_INVALID",
+) {
+	const body = value as {
+		schemaVersion?: number;
+		source?: { kind?: string; templateId?: string };
+	};
+	if (
+		body?.schemaVersion !== 3 ||
+		body.source?.kind !== "standard" ||
+		body.source.templateId !== templateId
+	)
+		throw new Error(invalid);
+	return body;
+}
+
+export function requirePreviewAcceptanceAgentBody(templateId: TemplateId, value: unknown, invalid: string, prepare?: () => void) {
+	const body = requireAcceptanceAgentBody(templateId, value, invalid);
+	try {
+		prepare?.();
+		const require = createRequire(import.meta.url);
+		const { AgentApiCreationRequestV1Schema }: typeof import("../../packages/contracts/src/pilot/browser.ts") =
+			require("../../packages/contracts/src/pilot/browser.ts");
+		if (AgentApiCreationRequestV1Schema.safeParse(body).success) return body;
+	} catch {
+		// Runner dependency and schema errors must not include the protected input.
+	}
+	throw new Error(invalid);
+}
+
 /** Provision only the deployment-selected acceptance Agents. Rechecks call readback only. */
 export async function provisionAcceptanceAgents({
 	inputFile,
@@ -64,16 +97,7 @@ export async function provisionAcceptanceAgents({
 
 	const token = application?.credential ?? credential;
 	const requests = selected.map((templateId) => {
-		const body = structuredClone(bodies[templateId]) as {
-			schemaVersion?: number;
-			source?: { kind?: string; templateId?: string };
-		};
-		if (
-			body?.schemaVersion !== 3 ||
-			body.source?.kind !== "standard" ||
-			body.source.templateId !== templateId
-		)
-			throw new Error("TASK_ACCEPTANCE_PROVISION_INPUT_INVALID");
+		const body = requireAcceptanceAgentBody(templateId, structuredClone(bodies[templateId]));
 		const binding = acceptanceAgentBinding({
 			templateId,
 			principalId: application?.id ?? ownerId,

@@ -70,6 +70,8 @@ it("requires the selected Node TAP subtest to pass", async () => {
 for (const [scenario, timeout] of [
 	["through signed API and real Store", 690_000],
 	["with an unconfirmed original outbox", 510_000],
+	["with divergent post-write readbacks", 510_000],
+	["with a processing original target", 510_000],
 ] as const) {
 	it(
 		`runs the protected forward production CLI ${scenario}`,
