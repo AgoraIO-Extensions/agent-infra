@@ -5,12 +5,15 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { stringify } from "yaml";
+import { parseAllDocuments, stringify } from "yaml";
 import {
 	bootstrapInputs,
 	checkExistingInputs,
+	prepareBootstrapInputs,
 	requiredInputs,
 } from "../deploy/ack/bootstrap-inputs.ts";
+import { productionChartValues } from "./fixtures/ack-chart-values.ts";
+import { renderAckChart } from "./support/ack-chart.ts";
 import { writeNetworkPolicyEvidence } from "./support/networkpolicy-evidence.mjs";
 
 const clusterUid = "11111111-1111-1111-1111-111111111111";
@@ -129,6 +132,225 @@ test("dependency discovery uses rendered Secret/ConfigMap names and required key
 	assert.deepEqual(
 		[...dependencies.find((item) => item.name === "renamed-tls").keys],
 		["tls.crt", "tls.key"],
+	);
+});
+
+test("deployment checks read the dedicated file Secret without admitting it to bootstrap material", async () => {
+	const f = await fixture();
+	const name = "fixture-file-storage";
+	const files = { enabled: true, storageCredentialsSecretRef: { name } };
+	const { configuration } = productionChartValues();
+	const rendered = renderAckChart({ configuration, files });
+	assert.equal(rendered.status, 0, rendered.stderr);
+	const manifests = parseAllDocuments(rendered.stdout)
+		.map((doc) => doc.toJSON())
+		.filter(Boolean);
+	const api = manifests.find(
+		(doc) =>
+			doc.kind === "Deployment" && doc.metadata.name === "agent-infra-api",
+	);
+	const worker = manifests.find(
+		(doc) =>
+			doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker",
+	);
+	const inputs = requiredInputs(rendered.stdout, f.config.namespace);
+	const storage = inputs.find((entry) => entry.name === name);
+	assert.equal(storage.externalStorageCredentials, true);
+	const read = (args) => {
+		const [, namespace, , kind, requested] = args;
+		if (requested === name) {
+			assert.equal(kind, "secret");
+			assert(args.at(-1).startsWith("go-template="));
+			return `Secret\n${namespace}\n${requested}\nready`;
+		}
+		const entry = inputs.find(
+			(item) => item.kind === kind && item.name === requested,
+		);
+		assert(entry);
+		return JSON.stringify({
+			kind,
+			metadata: { name: requested, namespace },
+			data: Object.fromEntries([...entry.keys].map((key) => [key, "fixture"])),
+		});
+	};
+	assert.equal(
+		checkExistingInputs(rendered.stdout, read, f.config.namespace).objectCount,
+		inputs.length,
+	);
+	assert.throws(() =>
+		checkExistingInputs(
+			rendered.stdout,
+			(args) =>
+				args.includes(name) ? '{"kind":"Secret","data":{}}' : read(args),
+			f.config.namespace,
+		),
+	);
+	for (const additional of [
+		{
+			...worker,
+			spec: {
+				template: { spec: { volumes: [{ secret: { secretName: name } }] } },
+			},
+		},
+		{ kind: "Secret", metadata: { name }, data: {} },
+	]) {
+		assert.throws(
+			() =>
+				requiredInputs(
+					[stringify(api), stringify(additional)],
+					f.config.namespace,
+				),
+			/FILE_STORAGE_CREDENTIALS_ALIAS/,
+		);
+	}
+	f.config.objects.unshift({
+		kind: "Secret",
+		name,
+		files: { "file-api-credentials.json": "/not-read" },
+	});
+	await assert.rejects(
+		prepareBootstrapInputs(f.config, stringify(api)),
+		/FILE_STORAGE_CREDENTIALS_ALIAS/,
+	);
+});
+
+test("rendered input discovery scopes dynamic file credential aliases to the Worker namespace", () => {
+	const name = "fixture-file-storage";
+	const namespace = "fixture-workload";
+	const projected = renderAckChart(
+		{
+			configuration: productionChartValues().configuration,
+			files: { enabled: true, storageCredentialsSecretRef: { name } },
+		},
+		namespace,
+	);
+	assert.equal(projected.status, 0, projected.stderr);
+	const connection = productionChartValues({
+		manual: {
+			hostTlsSecretRef: {
+				name,
+				certKey: "file-api-credentials.json",
+				keyKey: "checkpoint-api-credentials.json",
+			},
+		},
+	});
+	for (const workloadNamespace of [namespace, "other-workload"]) {
+		const consumer = renderAckChart({ ...connection, workloadNamespace });
+		assert.equal(consumer.status, 0, consumer.stderr);
+		const check = () =>
+			requiredInputs([projected.stdout, consumer.stdout], namespace);
+		if (workloadNamespace === namespace)
+			assert.throws(check, /FILE_STORAGE_CREDENTIALS_ALIAS/);
+		else assert.doesNotThrow(check);
+	}
+});
+
+test("preflight rejects a Session OAuth alias before checking live inputs", () => {
+	const name = "fixture-file-storage";
+	const namespace = "fixture-workload";
+	const worker = `const callback = { name: ${JSON.stringify(name)}, key: "file-api-credentials.json" };
+const bundle = { callbackAuthSecretRef: callback };
+export { bundle as connectionOAuthProvisioning };`;
+	const config = productionChartValues({ manual: { enabled: false }, worker });
+	const files = { enabled: true, storageCredentialsSecretRef: { name } };
+	const aliased = renderAckChart({ ...config, files }, namespace);
+	assert.equal(aliased.status, 0, aliased.stderr);
+	let reads = 0;
+	assert.throws(
+		() =>
+			checkExistingInputs(
+				aliased.stdout,
+				() => {
+					reads++;
+					return "";
+				},
+				namespace,
+			),
+		/FILE_STORAGE_CREDENTIALS_ALIAS/,
+	);
+	assert.equal(reads, 0);
+	const other = renderAckChart(
+		{ ...config, workloadNamespace: "other-workload" },
+		namespace,
+	);
+	const projected = renderAckChart(
+		{ configuration: productionChartValues().configuration, files },
+		namespace,
+	);
+	assert.equal(other.status, 0, other.stderr);
+	assert.equal(projected.status, 0, projected.stderr);
+	assert.doesNotThrow(() =>
+		requiredInputs([projected.stdout, other.stdout], namespace),
+	);
+});
+
+test("first bootstrap creates the namespace before independent file credentials are supplied", async () => {
+	const f = await fixture();
+	const name = "fixture-file-storage";
+	const chart = renderAckChart({
+		files: { enabled: true, storageCredentialsSecretRef: { name } },
+	});
+	assert.equal(chart.status, 0, chart.stderr);
+	const api = parseAllDocuments(chart.stdout)
+		.map((doc) => doc.toJSON())
+		.find(
+			(doc) =>
+				doc?.kind === "Deployment" && doc.metadata.name === "agent-infra-api",
+		);
+	const pod = api.spec.template.spec;
+	pod.volumes = pod.volumes.filter(
+		(volume) => volume.name === "file-storage-credentials",
+	);
+	pod.initContainers = [];
+	pod.containers = pod.containers.filter(
+		(container) => container.name === "platform-api",
+	);
+	const [container] = pod.containers;
+	container.volumeMounts = container.volumeMounts.filter(
+		(mount) => mount.name === "file-storage-credentials",
+	);
+	container.env = container.env.filter(
+		(entry) => entry.name === "PLATFORM_API_FILE_STORAGE_CREDENTIALS_PROJECTED",
+	);
+	delete pod.imagePullSecrets;
+	const rendered = f.rendered + "---\n" + stringify(api);
+	const reads = [];
+	const kubectl = (args, input) => {
+		if (args.includes("get")) reads.push(args);
+		if (args.includes(name)) {
+			assert(args.at(-1).startsWith("go-template="));
+			const secret = f.objects.get("Secret/" + name);
+			if (!secret) throw new Error("missing");
+			const ready =
+				secret.data["file-api-credentials.json"] &&
+				secret.data["checkpoint-api-credentials.json"];
+			return `Secret\n${f.config.namespace}\n${name}\n${ready ? "ready" : ""}`;
+		}
+		return f.kubectl(args, input);
+	};
+
+	await bootstrapInputs(f.config, rendered, kubectl, true);
+	assert.equal(f.writes[0], "namespace/rebuild-test");
+	assert(!reads.some((args) => args.includes(name)));
+	assert(!f.writes.includes("Secret/" + name));
+	assert.throws(
+		() => checkExistingInputs(rendered, kubectl, f.config.namespace),
+		/missing/,
+	);
+
+	const secret = {
+		kind: "Secret",
+		metadata: { name, namespace: f.config.namespace },
+		data: { "file-api-credentials.json": "fixture" },
+	};
+	f.objects.set("Secret/" + name, secret);
+	assert.throws(() =>
+		checkExistingInputs(rendered, kubectl, f.config.namespace),
+	);
+	secret.data["checkpoint-api-credentials.json"] = "fixture";
+	assert.equal(
+		checkExistingInputs(rendered, kubectl, f.config.namespace).objectCount,
+		5,
 	);
 });
 

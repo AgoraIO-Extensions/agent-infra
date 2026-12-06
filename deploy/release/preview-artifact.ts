@@ -14,9 +14,10 @@ export function previewArtifactReader(env: NodeJS.ProcessEnv, token: string | un
 			timeout: 60_000, maxBuffer, stdio: ["ignore", "pipe", "pipe"],
 		});
 	const json = (path: string, paginate = false) => JSON.parse(api(path, paginate ? ["--paginate", "--slurp"] : []).toString());
+	const jobLog = (id: number) => api(`actions/jobs/${id}/logs`, ["--allow-escape-sequences"]).toString();
 
 	// Only an empty run-scoped listing means the producer may still be uploading.
-	function read(runId: number, name: string, member: string): string | undefined {
+	function readVerified(runId: number, name: string, member: string) {
 		const { artifacts, total_count } = json(`actions/runs/${runId}/artifacts?name=${name}&per_page=2`);
 		assert(Array.isArray(artifacts) && (total_count === undefined || total_count === artifacts.length), "PREVIEW_ARTIFACT_INVALID");
 		if (artifacts.length === 0) return;
@@ -35,10 +36,10 @@ export function previewArtifactReader(env: NodeJS.ProcessEnv, token: string | un
 				env: { PATH: env.PATH }, timeout: 10_000, maxBuffer: receiptLimit, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
 			});
 			assert(unzip("-Z1", file) === member + "\n", "PREVIEW_ARTIFACT_INVALID");
-			return unzip("-p", file, member);
+			return { text: unzip("-p", file, member), id: artifact.id as number, digest: artifact.digest as string, run: artifact.workflow_run };
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}
-	return { json, read };
+	return { json, readVerified, jobLog, read: (runId: number, name: string, member: string) => readVerified(runId, name, member)?.text };
 }

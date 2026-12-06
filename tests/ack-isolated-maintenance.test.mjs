@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
@@ -10,11 +11,20 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
+import {
+	candidateReceiptName,
+	recoveryPublication,
+} from "../deploy/ack/isolated-recovery-candidate.ts";
+import {
+	modelToken,
+	relayKey,
+} from "./support/ack-recovery-qualification-api.mjs";
 import {
 	networkPolicyDeploymentConfig,
 	renderedEnforcementManifest,
@@ -208,6 +218,7 @@ function maintenanceFixture(
 		staleFingerprint = false,
 		apiPilotDrift,
 		qualificationWaitSeconds,
+		recoveryWindow,
 		childError = false,
 		changeAtWrite,
 		changeInDryRun = false,
@@ -227,6 +238,15 @@ function maintenanceFixture(
 		installationId: "22222222-2222-4222-8222-222222222222",
 		clusterUid: "33333333-3333-4333-8333-333333333333",
 	};
+	const boundRevision = recoveryWindow ? 30 : 29;
+	const recoveryDigest = recoveryWindow?.scope.imageDigest;
+	const grant =
+		recoveryWindow &&
+		generateKeyPairSync("ed25519")
+			.privateKey.export({ type: "pkcs8", format: "pem" })
+			.toString();
+	const boundHistory = `sh.helm.release.v1.${release}.v${boundRevision}`;
+	const nextHistory = `sh.helm.release.v1.${release}.v${boundRevision + 1}`;
 	const stamp = { uid: "fixture", resourceVersion: "1" };
 	const workerConfiguration =
 		`const runtimeDigest = "${newDigest}";\nif(runtimeDigest!=="${newDigest}")throw Error("wrong digest");\n// ${privateMarker}\n` +
@@ -262,7 +282,7 @@ function maintenanceFixture(
 	workerSpec.volumes = [
 		{ name: "worker-config", secret: { secretName: configSecret } },
 	];
-	if (action === "qualify-codex") {
+	if (action === "qualify-codex" || recoveryWindow) {
 		declared[1].spec.template.spec.containers[0].env.push({
 			name: "PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE",
 			value: namespace,
@@ -299,7 +319,7 @@ function maintenanceFixture(
 			JSON.stringify({
 				name: release,
 				namespace,
-				version: 29,
+				version: boundRevision,
 				info: { status: boundStatus },
 				chart,
 				config: { images: { runtimeHost: { digest: oldDigest } } },
@@ -355,7 +375,11 @@ function maintenanceFixture(
 	const supply = {
 		schemaVersion: 1,
 		release,
-		target,
+		target:
+			recoveryWindow?.mode === "target-drift"
+				? { ...target, installationId: "different-installation" }
+				: target,
+		...(recoveryWindow && { recoveryQualification: recoveryWindow.scope }),
 		app: publication,
 		codex: publication,
 		workerConfiguration: {
@@ -363,7 +387,7 @@ function maintenanceFixture(
 			sha256: hash(workerConfiguration),
 		},
 		repair: {
-			revision: 29,
+			revision: boundRevision,
 			...(helmHistoryRetained === null ? {} : { helmHistoryRetained }),
 			releaseSha256: staleFingerprint ? codeDigest : hash(encoded),
 			previousDigest: oldDigest,
@@ -372,18 +396,22 @@ function maintenanceFixture(
 	};
 	const marker = "published-indexes";
 	const platformMarker = "published-platform-indexes";
-	const artifact = (name) => `${name}-${source}-1`;
-	const rows = (names) =>
+	const artifact = (name, sha = source) => `${name}-${sha}-1`;
+	const rows = (names, sha = source) =>
 		names
 			.map((name) =>
 				JSON.stringify({
-					commitSha: source,
-					reference: `${ghcr}/${name}:release-${source}`,
+					commitSha: sha,
+					reference: `${ghcr}/${name}:release-${sha}`,
 					digest: newDigest,
 					indexDigest: newDigest,
 					platformDigests: {
 						"linux/amd64":
-							name === "agent-runtime-codex" ? codeDigest : newDigest,
+							name === "agent-runtime-codex"
+								? sha === source
+									? codeDigest
+									: recoveryDigest
+								: newDigest,
 					},
 				}),
 			)
@@ -418,6 +446,27 @@ function maintenanceFixture(
 			},
 		],
 	};
+	if (recoveryWindow) {
+		const prefix = `actions/runs/${recoveryPublication.run}`;
+		responses[`${prefix}/attempts/1`] = {
+			...responses["actions/runs/10/attempts/1"],
+			id: Number(recoveryPublication.run),
+			display_title: `workflow_dispatch | publish-images | main | ${recoveryPublication.source}`,
+		};
+		responses[`compare/${recoveryPublication.source}...${source}`] = {
+			status: "ahead",
+		};
+		responses[`${prefix}/artifacts?per_page=100`] = [
+			{
+				artifacts: [
+					{
+						name: artifact(marker, recoveryPublication.source),
+						size_in_bytes: 50,
+					},
+				],
+			},
+		];
+	}
 	const stdout = [];
 	const stderr = [];
 	const writes = [];
@@ -425,7 +474,25 @@ function maintenanceFixture(
 	const secretReads = [];
 	const qualificationRuns = [];
 	let dryRunCompleted = false;
+	let childCompleted = false;
+	let candidateClaimWritten = false;
 	const run = (file, args, options) => {
+		if (file === process.execPath && recoveryWindow) {
+			recoveryWindow.childStarted = true;
+			const result = execFileSync(file, args, {
+				...options,
+				env: {
+					...options.env,
+					KUBECACHEDIR: join(directory, "kube-cache"),
+					PATH: process.env.PATH,
+				},
+				encoding: "utf8",
+				stdio: ["pipe", "pipe", "pipe"],
+				timeout: 30_000,
+			});
+			childCompleted = true;
+			return result;
+		}
 		if (file === process.execPath) {
 			assert.ok(args[0].endsWith("/template-model-preflight.mjs"));
 			qualificationRuns.push({
@@ -456,12 +523,77 @@ function maintenanceFixture(
 					];
 			writeFileSync(
 				join(destination, `${platform ? platformMarker : marker}.jsonl`),
-				rows(names),
+				rows(
+					names,
+					args[2] === recoveryPublication.run
+						? recoveryPublication.source
+						: source,
+				),
 			);
 			return "";
 		}
 		const [verb, kind, name] = args.slice(5);
 		assert.equal(file, "kubectl");
+		if (recoveryWindow) {
+			// Fake only the original published installation and GitHub provenance.
+			// The scoped path and the actual child use the native client against loopback.
+			if (recoveryWindow.kubeconfig !== args[1]) {
+				writeFileSync(
+					args[1],
+					JSON.stringify({
+						apiVersion: "v1",
+						kind: "Config",
+						clusters: [
+							{ name: "fixture", cluster: { server: recoveryWindow.url } },
+						],
+						contexts: [
+							{
+								name: "fixture",
+								context: { cluster: "fixture", user: "fixture" },
+							},
+						],
+						"current-context": "fixture",
+						users: [{ name: "fixture", user: {} }],
+					}),
+				);
+				recoveryWindow.kubeconfig = args[1];
+			}
+			if (
+				verb === "auth" ||
+				verb === "create" ||
+				kind.startsWith("ValidatingAdmission") ||
+				name === candidateReceiptName ||
+				name === recoveryWindow.name
+			) {
+				if (verb === "patch" && name === candidateReceiptName) {
+					const operations = JSON.parse(
+						readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
+					);
+					const status = JSON.parse(
+						Buffer.from(operations.at(-1).value["receipt.json"], "base64"),
+					).status;
+					if (status === "claimed") {
+						candidateClaimWritten = true;
+						for (const key of ["grant-key", "service-token", "relay-key"])
+							assert(!existsSync(join(args[1], "..", key)));
+					}
+				}
+				const result = execFileSync(file, args, {
+					...options,
+					env: { ...process.env, KUBECACHEDIR: join(directory, "kube-cache") },
+					encoding: "utf8",
+					stdio: ["pipe", "pipe", "pipe"],
+					timeout: 10_000,
+				});
+				if (
+					verb === "get" &&
+					name === candidateReceiptName &&
+					candidateClaimWritten
+				)
+					recoveryWindow.afterCandidateRead?.(childCompleted);
+				return result;
+			}
+		}
 		if (verb === "rollout") {
 			const annotations = live.get("agent-infra-worker").metadata.annotations;
 			if (rolloutRevision) annotations[deploymentRevision] = rolloutRevision;
@@ -500,13 +632,17 @@ function maintenanceFixture(
 		assert.equal(verb, "get");
 		if (kind === "namespace")
 			return JSON.stringify({
+				kind: "Namespace",
 				metadata:
 					name === "kube-system"
-						? { ...stamp, uid: target.clusterUid }
+						? { ...stamp, name, uid: target.clusterUid }
 						: {
 								...stamp,
 								name: namespace,
 								uid: target.namespaceUid,
+								...(recoveryWindow?.mode === "terminating-namespace" && {
+									deletionTimestamp: "2026-12-05T06:00:00Z",
+								}),
 								labels: {
 									"agent-infra.agora.io/bootstrap-id": target.installationId,
 								},
@@ -531,7 +667,7 @@ function maintenanceFixture(
 			return JSON.stringify({ items: [] });
 		assert.equal(kind, "secret");
 		secretReads.push(name);
-		if (name === successorSecret) {
+		if (name === nextHistory) {
 			assert.equal(args[args.indexOf("-o") + 1], "name");
 			let observed = successor;
 			if (dryRunCompleted && successorAfterDryRun)
@@ -562,39 +698,59 @@ function maintenanceFixture(
 			qualificationWaitSeconds === undefined
 				? {}
 				: {
-						"codex-job.json": JSON.stringify({
-							schemaVersion: 1,
-							scope: "isolated-template-real-model",
-							namespace,
-							sourceCommit: source,
-							templateId: "codex",
-							driver: "codex",
-							protocol: "openai-responses-v1",
-							transport: "paseo-sdk-pod",
-							operatorApprovalRef: "fixture-approval",
-							imageReference: codex.get("agent-runtime-codex").source,
-							imageDigest: codeDigest,
-							modelId: "fixture",
-							modelOptionId: "fixture",
-							reasoningLevel: "high",
-							configurationRevision: "fixture",
-							runtimeConfigVersion: "fixture",
-							approvedRelayOrigin: "https://relay.example.test",
-							expectedResourceLimits: { cpu: "1", memory: "2Gi" },
-							placement: { nodeSelector: { type: "virtual-kubelet" } },
-							podReadyTimeoutSeconds: qualificationWaitSeconds,
-							resourceProfileRef: "small",
-							storageSize: "1Gi",
-							storageClassName: "test-essd",
-							modelEgress: [
-								{ destination: { ip: "198.51.100.10" }, port: 443 },
-							],
-							dnsEgress: [{ ip: "198.51.100.53" }],
-							validationContext: { ...target, sourceCommit: source },
-						}),
-						"grant-key": "synthetic-key",
-						"service-token": "synthetic-token",
-						"relay-key": "synthetic-relay",
+						[recoveryWindow ? "codex-recovery-job.json" : "codex-job.json"]:
+							JSON.stringify({
+								schemaVersion: 1,
+								scope: "isolated-template-real-model",
+								namespace,
+								sourceCommit: recoveryWindow
+									? recoveryPublication.source
+									: source,
+								templateId: "codex",
+								driver: "codex",
+								protocol: "openai-responses-v1",
+								transport: "paseo-sdk-pod",
+								operatorApprovalRef: "fixture-approval",
+								imageReference: recoveryWindow
+									? `${ghcr}/agent-runtime-codex@${recoveryDigest}`
+									: codex.get("agent-runtime-codex").source,
+								imageDigest: recoveryDigest ?? codeDigest,
+								modelId: recoveryWindow ? "fixture-model" : "fixture",
+								modelOptionId: recoveryWindow ? "fixture-option" : "fixture",
+								reasoningLevel: "high",
+								configurationRevision: "fixture",
+								runtimeConfigVersion: recoveryWindow
+									? "fixture-config"
+									: "fixture",
+								approvedRelayOrigin: "https://relay.example.test",
+								expectedResourceLimits: { cpu: "1", memory: "2Gi" },
+								placement: {
+									nodeSelector: {
+										type: "virtual-kubelet",
+										...(recoveryWindow && { "kubernetes.io/arch": "amd64" }),
+									},
+								},
+								podReadyTimeoutSeconds: qualificationWaitSeconds,
+								resourceProfileRef: "small",
+								storageSize: "1Gi",
+								storageClassName: "test-essd",
+								modelEgress: [
+									{ destination: { ip: "198.51.100.10" }, port: 443 },
+								],
+								dnsEgress: [{ ip: "198.51.100.53" }],
+								validationContext: {
+									...target,
+									sourceCommit: recoveryWindow
+										? recoveryPublication.source
+										: source,
+								},
+							}),
+						"grant-key":
+							recoveryWindow?.mode === "expired-claim"
+								? ""
+								: (grant ?? "synthetic-key"),
+						"service-token": recoveryWindow ? modelToken : "synthetic-token",
+						"relay-key": recoveryWindow ? relayKey : "synthetic-relay",
 					};
 		const secrets = {
 			"ack4405-maintenance": {
@@ -606,14 +762,14 @@ function maintenanceFixture(
 			[configSecret]: {
 				data: seal({ "configuration.mjs": workerConfiguration }),
 			},
-			[`sh.helm.release.v1.${release}.v29`]: {
+			[boundHistory]: {
 				type: "helm.sh/release.v1",
 				data: { release: encoded },
 				metadata: {
 					labels: {
 						name: release,
 						status: boundStatus,
-						version: "29",
+						version: String(boundRevision),
 						owner: "helm",
 					},
 				},
@@ -645,6 +801,12 @@ function maintenanceFixture(
 					ACK_4405_COMMAND: action,
 					KUBERNETES_OIDC_AUDIENCE: "fixture",
 					RUNNER_TEMP: directory,
+					...(recoveryWindow && {
+						GITHUB_RUN_ID: "10101",
+						GITHUB_RUN_ATTEMPT: "1",
+						GITHUB_REPOSITORY_OWNER_ID: "10",
+						GITHUB_REPOSITORY_ID: "20",
+					}),
 				},
 				{
 					stdout: (value) => stdout.push(value),
@@ -985,3 +1147,268 @@ test("the protected maintenance entry distinguishes a recovery candidate from th
 	assert.deepEqual(fixture.qualificationRuns, []);
 	assert.deepEqual(fixture.writes, []);
 });
+
+async function resetFixturePortForward(port, name) {
+	const socket = createConnection(port, "127.0.0.1");
+	try {
+		await once(socket, "connect");
+		socket.write(
+			[
+				`POST /api/v1/namespaces/${namespace}/pods/${name}/portforward HTTP/1.1`,
+				"Host: 127.0.0.1",
+				"Connection: Upgrade",
+				"Upgrade: SPDY/3.1",
+				"X-Stream-Protocol-Version: portforward.k8s.io",
+				"",
+				"",
+			].join("\r\n"),
+		);
+		const [response] = await once(socket, "data");
+		assert.match(response.toString(), /^HTTP\/1\.1 101 /u);
+		socket.resetAndDestroy();
+	} finally {
+		socket.destroy();
+	}
+}
+
+const extraQualificationPermissions = [
+	"extra-permission",
+	"extra-serviceaccount-get",
+	"extra-serviceaccount-list-watch",
+];
+for (const mode of [
+	"named-success",
+	"foreign-resource",
+	"claim-changed",
+	"occupied",
+	"name-collision",
+	"wrong-guard-owner",
+	"terminating-namespace",
+	"target-drift",
+	...extraQualificationPermissions,
+	"dry-run-pod-drift",
+	"expired-claim",
+	"expired-publication",
+]) {
+	test(`protected maintenance uses one scoped recovery claim with native clients: ${mode}`, {
+		timeout: 60_000,
+	}, async (t) => {
+		if (
+			spawnSync("kubectl", ["version", "--client"], { stdio: "ignore" })
+				.status !== 0
+		) {
+			t.skip("kubectl is unavailable");
+			return;
+		}
+		const owner = "93a7edb2-f14a-488a-a214-a775c5dd2888";
+		const scope = {
+			schemaVersion: 1,
+			owner,
+			architecture: "linux/amd64",
+			actor:
+				"github:repo:AgoraIO-Extensions@10/agent-infra@20:environment:ack-4405-maintenance",
+			target: {
+				namespace,
+				namespaceUid: "11111111-1111-4111-8111-111111111111",
+				installationId: "22222222-2222-4222-8222-222222222222",
+				clusterUid: "33333333-3333-4333-8333-333333333333",
+				sourceCommit: recoveryPublication.source,
+			},
+			imageDigest: "sha256:" + "d".repeat(64),
+			receiptUid: "581d789e-7dd0-4d7b-91ba-b4aa852ea01f",
+			expiresAt: Date.now() + 60_000,
+		};
+		const child = spawn(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`
+			import { readQualificationScope } from "./deploy/ack/isolated-recovery-qualification.ts";
+			import { apiFixture } from "./tests/support/ack-recovery-qualification-api.mjs";
+			const port = await apiFixture({ after() {} }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2]);
+			console.log(port);
+		`,
+				JSON.stringify(scope),
+				codex.get("agent-runtime-codex").source,
+				mode,
+			],
+			{ stdio: ["ignore", "pipe", "pipe"] },
+		);
+		t.after(() => child.kill("SIGTERM"));
+		const port = await Promise.race([
+			once(child.stdout, "data").then(([bytes]) => Number(bytes.toString())),
+			once(child, "exit").then(([code]) =>
+				assert.fail(`Synthetic API exited before startup: ${code}`),
+			),
+		]);
+		assert(Number.isSafeInteger(port) && port > 0);
+		const actualNow = Date.now.bind(Date);
+		let clock;
+		if (mode === "expired-claim" || mode === "expired-publication")
+			t.mock.method(Date, "now", () => clock ?? actualNow());
+		const recoveryWindow = {
+			scope,
+			mode,
+			afterCandidateRead: (childCompleted) => {
+				if (
+					(mode === "expired-claim" && !childCompleted) ||
+					(mode === "expired-publication" && childCompleted)
+				)
+					clock = scope.expiresAt;
+			},
+			name: "ack-preflight-codex-93a7edb2",
+			url: `http://127.0.0.1:${port}`,
+		};
+		const fixture = maintenanceFixture(t, {
+			action: "qualify-codex-recovery",
+			qualificationWaitSeconds: 60,
+			liveDigest: newDigest,
+			recoveryWindow,
+		});
+		if (mode === "named-success")
+			await resetFixturePortForward(port, recoveryWindow.name);
+		const result = await fixture.start();
+		const snapshot = async () =>
+			await fetch(recoveryWindow.url + "/_fixture").then((value) =>
+				value.json(),
+			);
+		const facts = await snapshot();
+		const logs = [...fixture.stdout, ...fixture.stderr].join("\n");
+		assert(!logs.includes(modelToken) && !logs.includes(relayKey));
+		assert.equal(result, mode === "named-success" ? 0 : 1, logs);
+		assert.equal(
+			facts.submitCount,
+			["named-success", "foreign-resource", "expired-publication"].includes(
+				mode,
+			)
+				? 1
+				: 0,
+		);
+		const beforeClaim = [
+			"occupied",
+			"name-collision",
+			"wrong-guard-owner",
+			"terminating-namespace",
+			"target-drift",
+			...extraQualificationPermissions,
+			"dry-run-pod-drift",
+		];
+		const expectedStatus = beforeClaim.includes(mode)
+			? null
+			: mode === "named-success"
+				? "passed"
+				: "claimed";
+		assert.equal(facts.receiptStatus, expectedStatus);
+		const expectedWrites = {
+			occupied: [],
+			"name-collision": [],
+			"wrong-guard-owner": [],
+			"terminating-namespace": [],
+			"target-drift": [],
+			...Object.fromEntries(
+				extraQualificationPermissions.map((mode) => [mode, []]),
+			),
+			"dry-run-pod-drift": [],
+			"claim-changed": ["patch"],
+			"expired-claim": ["patch"],
+			"expired-publication": [
+				"patch",
+				...Array(5).fill("create"),
+				...Array(5).fill("delete"),
+			],
+			"foreign-resource": ["patch", ...Array(5).fill("create")],
+			"named-success": [
+				"patch",
+				...Array(5).fill("create"),
+				...Array(5).fill("delete"),
+				"patch",
+			],
+		};
+		assert.deepEqual(
+			facts.writes.map(([verb]) => verb),
+			expectedWrites[mode],
+		);
+		assert(
+			facts.writes
+				.filter(([verb]) => verb !== "patch")
+				.every(([, , name]) => name === recoveryWindow.name),
+		);
+		if (mode === "terminating-namespace")
+			assert.deepEqual(fixture.secretReads, []);
+		if (["occupied", "name-collision", "wrong-guard-owner"].includes(mode)) {
+			assert.match(
+				logs,
+				mode === "wrong-guard-owner"
+					? /ACK_4405_QUALIFICATION_GUARD_UNVERIFIED/u
+					: /ACK_4405_QUALIFICATION_RESOURCE_OCCUPIED/u,
+			);
+			assert.equal(recoveryWindow.childStarted, undefined);
+			assert(!facts.calls.some((call) => call.verb === "create"));
+		}
+		if (mode === "target-drift") {
+			assert.deepEqual(fixture.secretReads, ["ack4405-maintenance"]);
+			assert.match(logs, /ACK_4405_TARGET_MISMATCH/u);
+			assert.equal(recoveryWindow.childStarted, undefined);
+		}
+		if (extraQualificationPermissions.includes(mode)) {
+			assert.match(logs, /ACK_4405_QUALIFICATION_PERMISSION_UNVERIFIED/u);
+			assert.equal(recoveryWindow.childStarted, undefined);
+			assert(!facts.calls.some((call) => call.verb === "create"));
+		}
+		if (mode === "dry-run-pod-drift")
+			assert.match(logs, /ACK_4405_QUALIFICATION_GUARD_UNVERIFIED/u);
+		if (mode === "expired-claim" || mode === "expired-publication")
+			assert.match(logs, /ACK_4405_QUALIFICATION_WINDOW_EXPIRED/u);
+		if (mode === "expired-claim")
+			assert.equal(recoveryWindow.childStarted, undefined);
+		if (beforeClaim.includes(mode)) return;
+		if (mode === "named-success") {
+			assert.deepEqual(facts.runtimeStartup, {
+				rendered: "accepted",
+				fullUuid: "RUNTIME_CONFIGURATION_INVALID",
+				wrongAgent: "RUNTIME_CONFIGURATION_INVALID",
+			});
+			assert.equal(
+				JSON.parse(fixture.stdout[0]).qualification.receipt,
+				"delivered",
+			);
+			assert(
+				facts.calls.some(
+					(call) =>
+						call.resource === "pods/exec" && call.name === recoveryWindow.name,
+				),
+			);
+			assert(
+				facts.calls.filter(
+					(call) =>
+						call.resource === "pods/portforward" &&
+						call.name === recoveryWindow.name,
+				).length >= 2,
+				"the reset probe and the native client each use the approved Pod",
+			);
+			assert(
+				facts.calls.some(
+					(call) =>
+						call.resource === "pods" &&
+						call.selector === `metadata.name=${recoveryWindow.name}`,
+				),
+			);
+			assert(
+				!facts.calls.some(
+					(call) =>
+						call.resource === "secrets" &&
+						["list", "watch"].includes(call.verb),
+				),
+			);
+		}
+		if (mode === "expired-claim" || mode === "expired-publication")
+			clock = scope.expiresAt - 30_000;
+		assert.equal(await fixture.start(), 1);
+		assert(
+			fixture.stderr.includes("ACK_4405_CANDIDATE_OPERATION_EXISTS"),
+			fixture.stderr.join("\n"),
+		);
+		assert.deepEqual((await snapshot()).writes, facts.writes);
+	});
+}

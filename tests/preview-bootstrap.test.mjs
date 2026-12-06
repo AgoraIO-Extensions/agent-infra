@@ -23,15 +23,21 @@ test("the protected preview CLI reaches its command guard from a cold source arc
 	const root = fileURLToPath(new URL("../", import.meta.url));
 	const work = mkdtempSync(join(tmpdir(), "preview-writer-cold-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
-	const archive = execFileSync(
+	const archive = join(work, "source.tar");
+	execFileSync(
 		"git",
-		["archive", "HEAD", "deploy", "packages", "package.json"],
-		{
-			cwd: root,
-			maxBuffer: 32 * 1024 * 1024,
-		},
+		[
+			"archive",
+			"--output",
+			archive,
+			"HEAD",
+			"deploy",
+			"packages",
+			"package.json",
+		],
+		{ cwd: root },
 	);
-	execFileSync("tar", ["-x", "-C", work], { input: archive });
+	execFileSync("tar", ["-xf", archive, "-C", work]);
 	for (const args of [[], ["plan-destroy"]]) {
 		const result = spawnSync(
 			process.execPath,

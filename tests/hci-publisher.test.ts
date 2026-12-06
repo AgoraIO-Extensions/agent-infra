@@ -9,6 +9,7 @@ import {
 	type PublisherRuntime,
 	publish,
 	type Site,
+	verifySupplierVacancy,
 } from "../deploy/hci/publisher.ts";
 
 import { runWorkflow } from "../deploy/hci/workflow.ts";
@@ -251,6 +252,68 @@ test("Portal occupancy on a later page rejects before task creation", async () =
 	assert.equal(requests.length, 0);
 });
 
+test("prepare cannot treat an unidentifiable Portal task as its own task", async () => {
+	const { input, runtime, requests } = publicationFixture();
+	const candidate = await runtime.approvedCandidate(input.privateCommit);
+	const site = await runtime.readSite(candidate);
+	const own = "00000000-0000-4000-8000-000000000001";
+	const withTask = (task_id: unknown, status: string) => ({
+		...runtime,
+		portal: {
+			...runtime.portal,
+			page: async () => ({
+				page_number: 1,
+				page_size: 50,
+				count: 1,
+				data_set: [
+					{
+						project_id: candidate.projectId,
+						env_id: candidate.envId,
+						release_id: candidate.releaseId,
+						clusters: [target.cluster],
+						task_id,
+						status,
+					},
+				],
+			}),
+		},
+	});
+	for (const id of [null, undefined, "", "  ", 42]) {
+		for (const status of ["dryrun-running", "canceled"] as const) {
+			await assert.rejects(
+				verifySupplierVacancy(withTask(id, status), candidate, null, site),
+				{
+					message: "PORTAL_OCCUPANCY_UNKNOWN",
+				},
+			);
+		}
+	}
+	await assert.rejects(
+		verifySupplierVacancy(withTask(own, "unknown"), candidate, own, site),
+		{
+			message: "PORTAL_TASK_MODIFIED_OR_UNKNOWN",
+		},
+	);
+	await assert.rejects(
+		verifySupplierVacancy(
+			withTask(own, "dryrun-running"),
+			candidate,
+			null,
+			site,
+		),
+		{
+			message: "SUPPLIER_RELEASE_OCCUPIED",
+		},
+	);
+	await verifySupplierVacancy(
+		withTask(own, "dryrun-running"),
+		candidate,
+		own,
+		site,
+	);
+	assert.deepEqual(requests, []);
+});
+
 test("a failed Portal task blocks the next candidate until its prior window is authoritatively closed", async () => {
 	for (const status of ["committed-failed", "deployed-failed"] as const) {
 		const {
@@ -377,8 +440,8 @@ function publicationFixture(
 		name: target.release,
 		commit: chartCommit,
 		chart_path: "agents-anywhere",
-		always_use_default_service_artifacts: options.lockedArtifacts,
-		disabled_change_default_service_artifacts: options.lockedArtifacts,
+		always_use_default_service_artifacts: options.lockedArtifacts ?? false,
+		disabled_change_default_service_artifacts: options.lockedArtifacts ?? false,
 	};
 	const settings = { release: target.release, settings: { fixture: 1 } };
 	const workflow = [

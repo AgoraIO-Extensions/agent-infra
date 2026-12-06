@@ -208,10 +208,10 @@ test("ACK scopes both Session admission objects to one namespace and managed Pod
 	assert.match(policy.spec.mutations[0].jsonPatch.expression, /value:"arm64"/);
 });
 
-test("platform-owned Session placement preserves the Worker configuration", () => {
+test("platform-owned ECI admission projects placement for Worker reconciliation", () => {
 	const settings = [
 		"--set",
-		"agentWorkloadScheduling.enabled=true,sessionRuntimeScheduling.enabled=true",
+		"agentWorkloadScheduling.enabled=true,sessionRuntimeScheduling.enabled=true,worker.piSessionPlacement=false",
 	];
 	const managed = render("1.36.0", ...settings);
 	const external = render(
@@ -255,6 +255,10 @@ test("platform-owned Session placement preserves the Worker configuration", () =
 	).env;
 	const placement = env.find(
 		(entry) => entry.name === "AGENT_INFRA_PI_SESSION_ECI_PLACEMENT",
+	);
+	assert.ok(
+		placement,
+		"Worker must receive the same placement as Session admission",
 	);
 	assert.deepEqual(JSON.parse(placement.value), {
 		architecture: "amd64",

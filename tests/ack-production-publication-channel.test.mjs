@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { stringify } from "yaml";
 import {
+	matchesDeploymentTemplate,
 	publicationChannel,
 	publicationMaterial,
 	recoverPublicationChannel,
@@ -180,6 +181,41 @@ test("rollback recovery tolerates known Kubernetes defaulted fields", () => {
 	f.resources[2].spec.sessionAffinity = "None";
 	recoverPublicationChannel(f.cluster, 153);
 	assert.equal(f.resources[2].spec.ports.length, 2);
+});
+
+test("recovery accepts the Kubernetes service account alias and rejects conflicting aliases", () => {
+	const expected = fixture().resources[1];
+	expected.spec.template.spec.serviceAccountName = "production-worker";
+	const actual = structuredClone(expected);
+	actual.spec.template.spec.serviceAccount = "production-worker";
+	actual.spec.template.spec.schedulerName = "default-scheduler";
+	assert.equal(matchesDeploymentTemplate(actual, expected), true);
+	actual.spec.template.spec.serviceAccount = "other-worker";
+	assert.equal(matchesDeploymentTemplate(actual, expected), false);
+});
+
+test("default-like names in arbitrary Pod template mappings remain deployment input", () => {
+	const expected = fixture().resources[1];
+	const spec = expected.spec.template.spec;
+	spec.nodeSelector = { "agora.io/compute": "eci" };
+	spec.containers[0].resources = { requests: { cpu: "100m" } };
+	expected.spec.template.metadata = { labels: { app: "worker" } };
+	for (const mutate of [
+		(actual) => {
+			actual.spec.template.spec.nodeSelector.schedulerName =
+				"default-scheduler";
+		},
+		(actual) => {
+			actual.spec.template.spec.containers[0].resources.requests.priority = 0;
+		},
+		(actual) => {
+			actual.spec.template.metadata.labels.apiVersion = "v1";
+		},
+	]) {
+		const actual = structuredClone(expected);
+		mutate(actual);
+		assert.equal(matchesDeploymentTemplate(actual, expected), false);
+	}
 });
 
 test("rollback recovery tolerates the dedicated Helm history owner namespace", () => {

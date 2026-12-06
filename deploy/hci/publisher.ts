@@ -223,11 +223,11 @@ function dryrunDigest(value: unknown) {
 	return digest({ state, workflow });
 }
 
-async function assertUnoccupied(
+export async function verifySupplierVacancy(
 	runtime: PublisherRuntime,
 	candidate: Candidate,
-	ownId: string,
-	site: Site,
+	ownId: string | null,
+	site: Pick<Site, "namespaceUid" | "revision" | "reservation">,
 ) {
 	const { portal } = runtime;
 	let seen = 0;
@@ -265,21 +265,29 @@ async function assertUnoccupied(
 					Array.isArray(task.clusters),
 				"PORTAL_OCCUPANCY_UNKNOWN",
 			);
-			if (task.task_id === ownId || !task.clusters.includes(target.cluster))
-				continue;
-			const status = portalStatus(task);
-			if (status === "canceled" || status === "deployed-successful") continue;
+			if (!task.clusters.includes(target.cluster)) continue;
+			const taskId = task.task_id;
 			rejectUnless(
-				typeof task.task_id === "string" &&
-					(status === "dryrun-failed" ||
-						status === "committed-failed" ||
-						status === "deployed-failed"),
+				typeof taskId === "string" && taskId.trim().length > 0,
+				"PORTAL_OCCUPANCY_UNKNOWN",
+			);
+			const status = portalStatus(task);
+			if (
+				(ownId && taskId === ownId) ||
+				status === "canceled" ||
+				status === "deployed-successful"
+			)
+				continue;
+			rejectUnless(
+				status === "dryrun-failed" ||
+					status === "committed-failed" ||
+					status === "deployed-failed",
 				"SUPPLIER_RELEASE_OCCUPIED",
 			);
-			const closed = await runtime.readClosedFailure(task.task_id);
+			const closed = await runtime.readClosedFailure(taskId);
 			rejectUnless(
 				closed &&
-					closed.taskId === task.task_id &&
+					closed.taskId === taskId &&
 					closed.status === status &&
 					closed.projectId === candidate.projectId &&
 					closed.envId === candidate.envId &&
@@ -299,7 +307,10 @@ async function assertUnoccupied(
 	}
 }
 
-async function readPortal(portal: PortalClient, approved: Candidate) {
+export async function verifyPortalRegistration(
+	portal: PortalClient,
+	approved: Candidate,
+) {
 	const [identity, rawClusters, rawRelease, values] = await Promise.all([
 		portal.identity(),
 		portal.clusters(),
@@ -418,9 +429,9 @@ export async function publish(
 				sha256.test(site.materials),
 			"SITE_EVIDENCE_MISSING",
 		);
-		await readPortal(portal, candidate);
+		await verifyPortalRegistration(portal, candidate);
 		const taskId = randomUUID();
-		await assertUnoccupied(supplier, candidate, taskId, site);
+		await verifySupplierVacancy(supplier, candidate, taskId, site);
 		await persist({
 			phase: "reserved",
 			taskId,
@@ -451,8 +462,8 @@ export async function publish(
 	async function checkSite() {
 		const site = await supplier.readSite(candidate);
 		rejectUnless(digest(site) === plan.siteDigest, "SITE_DRIFT");
-		const lockedArtifacts = await readPortal(portal, candidate);
-		await assertUnoccupied(supplier, candidate, plan.taskId, site);
+		const lockedArtifacts = await verifyPortalRegistration(portal, candidate);
+		await verifySupplierVacancy(supplier, candidate, plan.taskId, site);
 		return lockedArtifacts;
 	}
 	function receipt(
