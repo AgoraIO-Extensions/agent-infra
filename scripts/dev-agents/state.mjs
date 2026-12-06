@@ -185,7 +185,7 @@ function readJson(path, fallback) {
 }
 
 export function owner(value, { dir = stateDir() } = {}) {
-	return readJson(join(dir, "owners.json"), {})[issueNumber(value)] ?? null;
+	return readOwners({ dir })[issueNumber(value)] ?? null;
 }
 
 export function own(
@@ -295,10 +295,30 @@ export function sessionStatus(id, sessions, now = new Date()) {
 		: "active";
 }
 
+// readOwners() is the cached owner of each Issue.
+export function readOwners({ dir = stateDir() } = {}) {
+	return readJson(join(dir, "owners.json"), {});
+}
+
+// markBlocked() records on each listed session's rollout entry whether the
+// service has blocked it; a rollout that cannot be read counts as not blocked.
+export function markBlocked(sessions, ids, blocked = sessionBlocked) {
+	for (const id of ids) {
+		const entry = sessions.get(id);
+		if (!entry || entry.archived || entry.blocked !== undefined) continue;
+		try {
+			entry.blocked = blocked(entry.path);
+		} catch {
+			entry.blocked = false;
+		}
+	}
+	return sessions;
+}
+
 // ownedBy() lists the Issues the cache records for a session.
 export function ownedBy(session, { dir = stateDir() } = {}) {
 	if (!session) return [];
-	return Object.entries(readJson(join(dir, "owners.json"), {}))
+	return Object.entries(readOwners({ dir }))
 		.filter(([, value]) => value?.session === session)
 		.map(([number]) => Number(number));
 }
@@ -310,15 +330,7 @@ export function ownerStatus(
 ) {
 	const record = owner(value, { dir });
 	if (!record) return null;
-	const sessions = codexSessions(home);
-	const entry = sessions.get(record.session);
-	if (entry && !entry.archived) {
-		try {
-			entry.blocked = sessionBlocked(entry.path);
-		} catch {
-			entry.blocked = false;
-		}
-	}
+	const sessions = markBlocked(codexSessions(home), [record.session]);
 	return { ...record, status: sessionStatus(record.session, sessions, now) };
 }
 

@@ -40,6 +40,8 @@ import {
 	codexSessions,
 	IDLE_SESSION_HOURS,
 	listBlockers,
+	markBlocked,
+	readOwners,
 	reconcileOwners,
 	sessionBlocked,
 	sessionStatus,
@@ -1088,7 +1090,9 @@ export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
 
 // claimComments() returns an Issue's §5.3 claim comments. They are read in
 // full through REST only when the comment count changed since the last read,
-// and cached in the state directory.
+// and cached in the state directory. An edit that keeps the count is not seen
+// until the count changes; §5.3 ignores edited claims, and the Issue Gate
+// still checks them on every PR.
 function claimComments(number, count, { run, dir }) {
 	const path = join(dir, "cache", `claims-${number}.json`);
 	const cached = readJson(path, null);
@@ -1190,6 +1194,7 @@ function ownershipIssues(cache, snapshot, now) {
 			for (const issue of record.waiting ?? []) numbers.add(Number(issue));
 	}
 	for (const pull of snapshot.pulls ?? []) {
+		if (!pull.labels.some((label) => label.startsWith("agent:"))) continue;
 		const primary = extractPrimaryIssueNumbers(pull.body);
 		if (primary.length === 1) numbers.add(primary[0]);
 	}
@@ -1248,7 +1253,7 @@ export async function patrol({
 		github ??= await githubAdapter({ dir });
 		codex ??= codexDesktopAdapter();
 		const errors = [];
-		const cache = readJson(join(dir, "owners.json"), {});
+		const cache = readOwners({ dir });
 		const snapshot = {
 			owners: cache,
 			sessions: codex.sessions(),
@@ -1295,23 +1300,15 @@ export async function patrol({
 			...Object.values(cache).map((item) => item?.session),
 			...[...(claims?.values() ?? [])].map((item) => item.claim),
 		]);
-		for (const session of owning) {
-			const entry = snapshot.sessions.get(session);
-			if (!entry || entry.archived || entry.blocked !== undefined) continue;
-			try {
-				entry.blocked = codex.blocked(entry.path);
-			} catch {
-				entry.blocked = false;
-			}
-		}
+		markBlocked(snapshot.sessions, owning, codex.blocked);
 		// With the Issues read, routing uses only open Issues and their §5.3
 		// owners; without them, the cache as it is.
-		const owners = claims ? reconcileOwners(cache, claims, status) : null;
-		if (owners) snapshot.owners = owners.owners;
+		const reconciled = claims ? reconcileOwners(cache, claims, status) : null;
+		if (reconciled) snapshot.owners = reconciled.owners;
 		const takeoverPath = join(dir, "patrol", "takeover.json");
 		let takeover = null;
 		let blocked = null;
-		if (owners) {
+		if (reconciled) {
 			try {
 				const lost = Object.values(snapshot.owners).filter((owner) =>
 					isLost(status(owner?.session)),
@@ -1351,10 +1348,14 @@ export async function patrol({
 			);
 		}
 		const outcome = evaluate(snapshot, now);
-		if (owners) {
-			outcome.findings.push(...claimFindings(owners.mismatches));
+		if (reconciled) {
+			outcome.findings.push(...claimFindings(reconciled.mismatches));
 			outcome.evaluated.push("claims");
-			if (!dryRun) applyOwners(owners, { dir, now });
+			if (!dryRun) {
+				applyOwners(reconciled, { dir, now });
+				for (const issue of reconciled.closed)
+					rmSync(join(dir, "cache", `claims-${issue}.json`), { force: true });
+			}
 		}
 		if (blocked) {
 			outcome.findings.push(...blocked);
@@ -1382,7 +1383,7 @@ export async function patrol({
 			: listBlockers({ dir });
 		const wakes = { woken: [], errors: [] };
 		// Wake-ups go only to owners of open Issues, so they wait for the read.
-		if (wakeSessions && owners) {
+		if (wakeSessions && reconciled) {
 			const options = {
 				owners: snapshot.owners,
 				sessionStatus: status,
@@ -1424,11 +1425,11 @@ export async function patrol({
 					...(dispatchedAt ? { dispatchedAt, thread } : {}),
 				}),
 			),
-			owners: owners
+			owners: reconciled
 				? {
-						corrected: owners.corrections.map((item) => item.issue),
-						mismatched: owners.mismatches.map((item) => item.issue),
-						closed: owners.closed,
+						corrected: reconciled.corrections.map((item) => item.issue),
+						mismatched: reconciled.mismatches.map((item) => item.issue),
+						closed: reconciled.closed,
 					}
 				: null,
 			evaluated: outcome.evaluated,

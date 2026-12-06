@@ -123,6 +123,7 @@ function harness(world = {}) {
 
 const GONE = "33333333-3333-4333-8333-333333333333";
 const KEEPER = "44444444-4444-4444-8444-444444444444";
+const BANNED = "66666666-6666-4666-8666-666666666666";
 const IDLER = "55555555-5555-4555-8555-555555555555";
 
 const provenance = (session) =>
@@ -325,30 +326,53 @@ test("an Issue routes to its §5.3 claimed session, while a session that still w
 	}
 });
 
-test("closed Issues leave routing: no broadcast, takeover or wake-up for them, and the cache drops them", async () => {
+test("closed Issues leave routing: no notice, broadcast, blocked report, takeover or wake-up for them, and the cache drops them", async () => {
 	const recent = Date.now() - HOUR;
 	const run = harness({
 		sessions: {
 			[OWNER]: { mtimeMs: recent },
 			[OTHER]: { mtimeMs: recent },
 			[GONE]: { mtimeMs: recent, archived: true },
+			[BANNED]: { mtimeMs: recent, blocked: true },
 		},
-		closed: [302, 303],
+		closed: [302, 303, 304],
 		freeBytes: 10 * GIB,
 		prs: {
 			56: { repository: {}, pullRequest: { number: 56, state: "MERGED" } },
+		},
+		deploy: {
+			p1: {
+				target: "p1",
+				status: "chain-failed",
+				active: [],
+				failure: { run: 77 },
+				findings: [{ kind: "chain-failed", detail: "最近一次写入 77 失败。" }],
+			},
 		},
 	});
 	try {
 		run.state("own", "301", "--session", OWNER);
 		run.state("own", "302", "--session", OTHER);
 		run.state("own", "303", "--session", GONE);
+		run.state("own", "304", "--session", BANNED);
 		run.state(
 			...["blocker", "open", "pr-56", "--agent", "reviewer", "--issue", "302"],
 		);
+		run.state(
+			...[
+				"blocker",
+				"open",
+				"deploy-p1",
+				"--agent",
+				"releaser",
+				"--issue",
+				"302",
+			],
+		);
 		const report = await run.round();
 		assert.deepEqual(report.errors, []);
-		// The low-disk notice reaches only the owner of an open Issue.
+		// The low-disk notice reaches only the owner of an open Issue, and the
+		// failing deploy chain nobody, since only a closed Issue waits on it.
 		assert.deepEqual(
 			run.notices(OWNER).map((item) => item.key),
 			["disk"],
@@ -356,8 +380,14 @@ test("closed Issues leave routing: no broadcast, takeover or wake-up for them, a
 		assert.deepEqual(run.notices(OTHER), []);
 		assert.deepEqual(run.codex.queued, []);
 		assert.deepEqual(run.takeover(), {});
+		// A blocked session that owns only a closed Issue is not reported.
+		assert.equal(
+			report.findings.some((item) => item.key.startsWith("blocked-")),
+			false,
+		);
+		assert.doesNotMatch(run.messages.join("\n"), /封禁/);
 		assert.deepEqual(Object.keys(run.owners()), ["301"]);
-		assert.deepEqual(report.owners.closed, [302, 303]);
+		assert.deepEqual(report.owners.closed, [302, 303, 304]);
 	} finally {
 		run.close();
 	}
