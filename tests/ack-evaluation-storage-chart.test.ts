@@ -6,6 +6,7 @@ import { parseAllDocuments } from "yaml";
 import { atomicRolloutPeerV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 import {
 	readProductionEvaluationInput,
+	renderProductionEvaluationStorage,
 	requireProductionEvaluationRender,
 } from "../deploy/ack/production-evaluation-input.ts";
 import { productionChartValues } from "./fixtures/ack-chart-values.ts";
@@ -119,6 +120,31 @@ process.stdout.write(JSON.stringify(values));
 		assert.equal(result.status, 0, result.stderr);
 		requireProductionEvaluationRender(checked, result.stdout, namespace);
 	}
+});
+
+test("the production workload renderer rejects both legacy inputs without a declaration", () => {
+	const { staging, enabled } = values();
+	const source = { kubeconfig: "unused-fixture" };
+	const manifest = { items: {} };
+	assert.throws(
+		() =>
+			renderProductionEvaluationStorage(staging, manifest, namespace, source),
+		/EVALUATION_LEGACY_MATERIAL/u,
+	);
+	const ordinary = { ...staging, chartSecrets: { items: {} } };
+	assert.throws(
+		() =>
+			renderProductionEvaluationStorage(
+				{ ...ordinary, configuration: enabled.configuration },
+				manifest,
+				namespace,
+				source,
+			),
+		/EVALUATION_LEGACY_MATERIAL/u,
+	);
+	const retained = structuredClone(ordinary);
+	renderProductionEvaluationStorage(ordinary, manifest, namespace, source);
+	assert.deepEqual(ordinary, retained);
 });
 
 test("Eval reuses the existing MinIO workload and prepares storage ahead of the consumers", () => {

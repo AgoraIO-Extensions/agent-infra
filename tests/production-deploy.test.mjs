@@ -3423,6 +3423,63 @@ test("production Eval Apply rejects material drift after Plan and source drift a
 	assert.ok(!h.calls().includes("deploy.sh prod deploy"));
 });
 
+test("production Eval rejects both legacy role file layouts before baseline publication", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const roles = ["config/api", `release-config/${sourceSha}/worker`];
+	for (const prefix of roles) {
+		const path = join(h.baseline, prefix, "evaluation-storage-runtime.json");
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, evaluationRuntime);
+		for (const declared of [false, true]) {
+			if (declared) declareEvaluation(h);
+			for (const phase of ["plan", "apply"]) {
+				assert.equal(h.run(phase, deployApply), 1, `${phase}: ${prefix}`);
+				assert.match(h.receipt().error, /EVALUATION_LEGACY_MATERIAL/u);
+				assert.ok(!existsSync(h.clusterBaseline));
+			}
+		}
+		writeFileSync(join(h.baseline, "secrets.json"), materialManifest);
+		rmSync(path);
+	}
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/evaluation-storage-runtime-v1|--field-manager=secret-baseline/u,
+	);
+});
+
+test("production Eval refuses a legacy staged Secret without the protected declaration", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const path = join(h.baseline, "material", "legacy-runtime");
+	writeFileSync(path, evaluationRuntime);
+	const original = JSON.parse(materialManifest);
+	const baseline = join(h.baseline, "secrets.json");
+	writeFileSync(
+		baseline,
+		JSON.stringify({
+			items: {
+				...original.items,
+				"legacy-storage": {
+					keys: { "runtime.json": "material/legacy-runtime" },
+				},
+			},
+		}),
+	);
+	for (const phase of ["plan", "apply"]) {
+		assert.equal(h.run(phase, deployApply), 1);
+		assert.match(h.receipt().error, /EVALUATION_LEGACY_MATERIAL/u);
+	}
+	assert.ok(!existsSync(h.clusterBaseline));
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/evaluation-storage-runtime-v1|--field-manager=secret-baseline/u,
+	);
+
+	writeFileSync(path, '{"type":"unrelated-runtime-settings"}');
+	assert.equal(h.run("plan", deployApply), 0, h.receipt().error);
+});
+
 test("production Eval retains baseline path restrictions and rollback reads stored Helm inputs", (t) => {
 	const h = harness();
 	t.after(h.cleanup);
@@ -3447,6 +3504,51 @@ test("production Eval retains baseline path restrictions and rollback reads stor
 	);
 	assert.doesNotMatch(h.kubeCalls(), /evaluation-storage-runtime-v1/u);
 	assert.ok(h.calls().includes("deploy.sh prod rollback 111 --check"));
+});
+
+test("production Eval Apply rolls back the stored runtime bytes with the current source unavailable", (t) => {
+	const runtime = Buffer.from(
+		evaluationRuntime.replace("A".repeat(43), "C".repeat(42) + "A"),
+	).toString("base64");
+	const manifest = JSON.stringify({
+		apiVersion: "v1",
+		kind: "Secret",
+		metadata: {
+			name: evaluationReference.runtimeSecretName,
+			namespace: "agent-infra",
+		},
+		type: "Opaque",
+		data: { "runtime.json": runtime },
+	});
+	const target = { values: {}, manifest };
+	const h = harness({
+		rollbackHistory: { 111: target, 112: { values: {}, manifest: "" } },
+		rollbackReadback: "verbatim",
+	});
+	t.after(h.cleanup);
+	declareEvaluation(h);
+	const inputs = {
+		DEPLOY_COMMAND: "rollback",
+		DEPLOY_REVISION: "111",
+		PLANNED_HELM_COMMIT: helmSha,
+		APPROVAL_RESULT: "success",
+		EVAL_DENIED: "1",
+	};
+	assert.equal(h.run("plan", inputs), 0, h.receipt().error);
+	const planned = h.output().match(/^release_identity=(.+)$/mu)[1];
+	assert.equal(
+		h.run("apply", { ...inputs, PLANNED_RELEASE: planned }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().revisionAfter, 113);
+	assert.equal(
+		JSON.parse(readFileSync(join(h.root, "manifest-113.yaml"))).data[
+			"runtime.json"
+		],
+		runtime,
+	);
+	assert.doesNotMatch(h.kubeCalls(), /evaluation-storage-runtime-v1/u);
 });
 
 test("a native recovery-only Plan cannot deploy if preflight cache becomes ready", (t) => {

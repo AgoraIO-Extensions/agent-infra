@@ -16,7 +16,7 @@ import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretB
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
-import { productionEvaluationReference, readProductionEvaluationInput, requireProductionEvaluationRender,
+import { legacyProductionEvaluationMaterial, productionEvaluationReference, readProductionEvaluationInput, requireProductionEvaluationRender,
 	requireStagedProductionEvaluation, type ProductionEvaluationReceipt, type ProductionEvaluationReference } from "./production-evaluation-input.ts";
 import type { ForwardReceipt } from "./production-publication-forward.ts";
 import type { AdministratorPublicationState } from "./production-publication-admin-prepare.ts";
@@ -1479,7 +1479,13 @@ function readEvaluationInput(context: Context, reference: ProductionEvaluationRe
 
 function prepareEvaluationInput(context: Context, verifiedPlan?: Receipt) {
 	const root = join(context.helm, "agent-infra", ".secrets", "prod");
-	const files = baselineFiles(root);
+	let files: ReturnType<typeof baselineFiles>;
+	try {
+		files = baselineFiles(root);
+	} catch (error) {
+		if (error instanceof Error && error.message === legacyProductionEvaluationMaterial) evaluationFailure(error);
+		throw error;
+	}
 	try {
 		const reference = productionEvaluationReference(JSON.parse(Buffer.from(files["secrets.json"]!, "base64").toString("utf8")));
 		const input = reference && readEvaluationInput(context, reference);

@@ -35,11 +35,13 @@
 | `enabled` | 首次发布为 `false`，第二次为 `true` |
 
 执行器从已有保护身份读取材料，通过 stdin 传给生产渲染器。Plan 回执只记声明和
-来源对象 UID，Apply 在首次部署写入前复核。私有渲染入口调用
+来源对象 UID，Apply 在首次部署写入前复核。私有渲染入口对每次生产渲染调用
 `renderProductionEvaluationStorage(values, manifest, lane.namespace, { executorStdin: true })`，
-其中模块路径来自受保护执行器设置的 `AGENT_INFRA_EVALUATION_RENDERER_MODULE`。
-生成精确工作负载准入的入口从已固定的受保护公共源码使用同一函数，传既有
-`{ kubeconfig }` 读取固定字段。渲染临时 Helm 文件留在现有受保护发布进程的私有目录，
+从已固定的受保护公共源码加载模块。执行器提供
+`AGENT_INFRA_EVALUATION_RENDERER_MODULE` 时可以直接使用该模块路径。
+生成精确工作负载准入的入口调用同一函数，传既有 `{ kubeconfig }`。
+两条入口都会拒绝旧 `items` 或角色文件中的 Eval 材料。无 Eval 声明的普通渲染无需读取保护来源。
+渲染临时 Helm 文件留在现有受保护发布进程的私有目录，
 执行器留存的预检清单和日志脱敏，凭据不进入版本库、基准归档或下载工件。
 
 首次启用通过两次[受保护生产发布](./PRODUCTION-DEPLOY.md)完成：

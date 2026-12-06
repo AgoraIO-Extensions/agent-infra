@@ -4,7 +4,7 @@ import { brotliCompressSync, brotliDecompressSync, constants as zlib, gzipSync, 
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 
 import { adoptionKeys, profileKey } from "./preflight-results.ts";
-import { productionEvaluationReference } from "./production-evaluation-input.ts";
+import { isLegacyProductionEvaluationRuntime, legacyProductionEvaluationMaterial, productionEvaluationReference } from "./production-evaluation-input.ts";
 
 type Files = Record<string, string>;
 type ChangedFile = { path: string; sha256: string };
@@ -40,27 +40,32 @@ export function baselineFiles(root: string): Files {
 		}
 	}
 	visit("");
-	validateMaterials(files);
+	validateMaterials(files, true);
 	return files;
 }
 
-function validateMaterials(files: Files): void {
+function validateMaterials(files: Files, forward = false): void {
 	// The Helm renderer reads every material reference in this manifest. Each path must
 	// resolve to a file that we will replace with its verified cluster bytes.
+	let legacy = forward && Object.keys(files).some(path =>
+		/^(?:config|release-config\/[a-f0-9]{40})\/(?:api|worker)\/evaluation-storage-(?:binding|runtime\.json)$/u.test(path));
 	try {
 		const manifest = JSON.parse(Buffer.from(files["secrets.json"]!, "base64").toString("utf8"));
-		if (productionEvaluationReference(manifest) &&
-			Object.keys(files).some(path => /^(?:release-config\/[a-f0-9]{40}\/)?config\/(?:api|worker)\/evaluation-storage-(?:binding|runtime\.json)$/u.test(path)))
-			throw new Error();
-		for (const item of Object.values(manifest.items) as { keys: Record<string, unknown> }[]) {
+		productionEvaluationReference(manifest);
+		for (const [name, item] of Object.entries(manifest.items) as [string, { keys: Record<string, string> }][]) {
 			for (const path of Object.values(item.keys)) {
 				if (typeof path !== "string" || isAbsolute(path) || !Object.hasOwn(files, normalize(path)))
 					throw new Error();
 			}
+			const runtime = item.keys["runtime.json"];
+			if (forward && isLegacyProductionEvaluationRuntime(name, runtime && files[normalize(runtime)]))
+				legacy = true;
 		}
 	} catch {
 		throw new Error("secret baseline manifest or material reference is invalid");
 	}
+	// Historic Verify can restore the original files. A new baseline can only use the protected input.
+	if (legacy) throw new Error(legacyProductionEvaluationMaterial);
 }
 
 function baselineHash(files: Files): string {

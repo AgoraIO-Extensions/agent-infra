@@ -49,6 +49,19 @@ export function productionEvaluationReference(manifest: unknown): ProductionEval
 	return { namespace, runtimeSecretName, bindingId: value.bindingId, enabled: value.enabled, sha256: value.sha256 };
 }
 
+export const legacyProductionEvaluationMaterial = "DEPLOY_EVALUATION_LEGACY_MATERIAL";
+
+export function isLegacyProductionEvaluationRuntime(name: string, encoded: string | undefined) {
+	if (name === runtimeSecretName) return true;
+	if (!encoded) return false;
+	try {
+		const value: unknown = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+		return object(value) && typeof value.accessKeyId === "string" && value.accessKeyId.startsWith("eval-");
+	} catch {
+		return false;
+	}
+}
+
 function verifyInput(reference: ProductionEvaluationReference, encoded: string) {
 	if (!encoded) throw new Error("DEPLOY_EVALUATION_INPUT_MISSING");
 	try {
@@ -113,12 +126,14 @@ type RenderValues = {
 /** Called by the protected deployment and workload admission values renderer. */
 export function renderProductionEvaluationStorage(values: RenderValues, manifest: unknown, laneNamespace: string,
 	source: { executorStdin: true } | { kubeconfig: string }) {
-	const reference = productionEvaluationReference(manifest);
-	if (!reference) return;
-	if (laneNamespace !== namespace || Object.hasOwn(values.chartSecrets.items, runtimeSecretName) ||
+	if (Object.entries(values.chartSecrets.items).some(([name, item]) =>
+		isLegacyProductionEvaluationRuntime(name, item.data[runtimeKey])) ||
 		[values.configuration.api, values.configuration.worker].some(role =>
 			Object.hasOwn(role, bindingFile) || Object.hasOwn(role, runtimeFile)))
-		throw new Error("DEPLOY_EVALUATION_REFERENCE_INVALID");
+		throw new Error(legacyProductionEvaluationMaterial);
+	const reference = productionEvaluationReference(manifest);
+	if (!reference) return;
+	if (laneNamespace !== namespace) throw new Error("DEPLOY_EVALUATION_REFERENCE_INVALID");
 
 	const { runtime } = "executorStdin" in source ? verifyInput(reference, readExecutorInput()) :
 		readProductionEvaluationInput(reference, (args, maxBuffer) => {
