@@ -20,25 +20,23 @@
 
 `/deliver daily`：
 
-1. **冒烟**：`node deploy/release/queue-status.mjs --target production` 显示没有进行中或排队的写入，且
-   `gh run list --workflow deploy-production.yml --json displayTitle,conclusion,createdAt` 中最近一次成功的 `deploy` 之后没有成功的
-   `accept` 时，派 verifier 执行一次生产 `accept` 冒烟（派单写明「生产 accept 冒烟」）。队列不空闲时本轮跳过冒烟并在汇总里写明。
-2. **待验项**：`gh issue list --state closed --label acceptance:pending --limit 200 --json number,title,body,closedAt`。
+1. **冒烟**：`gh run list --workflow deploy-production.yml --json status -q '[.[] | select(.status != "completed")] | length'`
+   为 0 时，派 verifier 执行一次生产 `accept` 冒烟（派单写明「生产 accept 冒烟」）。不为 0 时本轮跳过冒烟，避免替换
+   排队中的写入，并在汇总里写明。
+2. **待验 AC**：`gh issue list --state closed --label acceptance:pending --limit 200 --json number,title,body,closedAt`。
    每个 Issue 的待验 AC 是标为 `（现场）`、未勾选、也没有标「失败，转 #」的 AC。
 3. **分组**：按 [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)读生产和 p1 的实际运行版本，
-   把每个 Issue 分到下列一组：
-   - **未就绪**：Issue 仍有未关闭的前置 Issue（`gh api repos/{owner}/{repo}/issues/<n>/dependencies/blocked_by`），
-     或 AC 可在生产验证但生产版本还不包含所需提交。下一轮再看；
+   把每条待验 AC 分到下列一组。Issue 有交付 PR 时，「所需提交」是它的合入提交；没有交付 PR 时，以 AC 写明的版本为准，
+   没写的不受版本限制。
    - **生产**：AC 可在生产验证，且生产版本已包含所需提交；
-   - **p1**：AC 只能在预览验证。
-4. **准备**：p1 组里有 Issue 而 p1 版本不包含所需提交时，派 releaser 把 main 部署到 p1。AC 要求部署写操作才能取证时
-   （例如回滚演练、销毁后重建），派 releaser 执行；不可逆的操作先写进本轮汇总请用户确认，确认后下一轮执行。
-   releaser 交回时操作已完成，就在本轮继续验证这些 Issue；仍未完成的留到下一轮。
-5. **验证**：为生产组和已就绪的 p1 组的每个 Issue 派 verifier，按 acceptance skill 验证。
+   - **p1**：AC 只能在预览验证，且 p1 版本已包含所需提交；
+   - **未部署**：所需提交尚未部署到 AC 要求的环境。
+4. **p1 部署**：未部署组里有只能在预览验证的 AC 时，派 releaser 把 main 部署到 p1。这些 AC 在部署完成后的下一轮验证。
+5. **验证**：按 Issue 为生产组和 p1 组派 verifier，派单写 Issue 链接，按 acceptance skill 验证。
 6. **失败**：verifier 报告失败时，按 [SKILL.md 第 6 步](SKILL.md#6-新工作)的格式新开 Issue，正文链接原 Issue、部署版本和失败证据，
    按 §10.2 确定优先级；原 Issue 有所属地图时挂到同一地图。然后把原 Issue 的该 AC 标为「失败，转 #新 Issue」，原 Issue 不重开。
-   原 Issue 不再有待验 AC 时，移除 `acceptance:pending`。
-7. **汇总**：用用户级共享信息里给人的发送命令发一条消息，列出冒烟结果，本轮通过、失败（附新 Issue）、未就绪的数量，
+   原 Issue 不再有待验 AC 时，移除 `acceptance:pending`。verifier 报告未就绪的 AC 不算失败，下一轮再验。
+7. **汇总**：用用户级共享信息里给人的发送命令发一条消息，列出冒烟结果，本轮通过、失败（附新 Issue）、未部署和未就绪的数量，
    以及每个需要用户参与的步骤：做什么、在哪做、截止时间。这些步骤不登记为卡点。
 
-完成条件：每个待验项都有通过、失败转出、未就绪或等用户之一的结果，用户已收到本轮汇总。
+完成条件：每条待验 AC 都有通过、失败转出、未部署、未就绪或等用户之一的结果，用户已收到本轮汇总。
