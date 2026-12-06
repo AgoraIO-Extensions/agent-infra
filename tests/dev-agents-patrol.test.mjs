@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
 	chmodSync,
 	mkdirSync,
@@ -16,6 +17,7 @@ import test from "node:test";
 import {
 	asksUser,
 	handle,
+	refreshDetachedCheckout,
 	refreshRules,
 	waitingOnUser,
 } from "../scripts/dev-agents/hook.mjs";
@@ -686,7 +688,7 @@ test("prompt submit and stop hooks inject unread notices once", async () =>
 	withDir(async (dir) => {
 		const cwd = process.cwd();
 		const hook = (payload) =>
-			handle({ session_id: ACTIVE, cwd, ...payload }, { dir });
+			handle({ session_id: ACTIVE, cwd, ...payload }, { dir, rules: () => "" });
 		addNotice(
 			ACTIVE,
 			{
@@ -1333,47 +1335,104 @@ test("a main session's rules follow main at most every ten minutes", () =>
 	withDir((dir) => {
 		let head = "a".repeat(40);
 		let refreshed = 0;
-		const options = (
-			at,
-			files = ["AGENTS.md", ".codex/agents/reviewer.toml"],
-		) => ({
-			dir,
-			now: at,
-			head: () => head,
-			refresh: () => {
-				refreshed += 1;
-				head = "b".repeat(40);
-			},
-			changed: (_root, from, to) => (from === to ? [] : files),
-		});
-		const first = refreshRules("/checkout", options(now));
+		let files = ["AGENTS.md", ".codex/agents/reviewer.toml"];
+		let broken = false;
+		const run = (at, root = "/checkout") =>
+			refreshRules(root, {
+				dir,
+				now: at,
+				head: () => head,
+				refresh: () => {
+					refreshed += 1;
+				},
+				changed: (_root, from, to) => {
+					if (broken) throw new Error("git diff failed");
+					return from === to ? [] : files;
+				},
+			});
+		const minutes = (n) => new Date(now.getTime() + n * 60_000);
+		// First check: nothing moved.
+		assert.equal(run(now), "");
 		assert.equal(refreshed, 1);
+		// Within ten minutes nothing is checked.
+		head = "b".repeat(40);
+		assert.equal(run(minutes(9)), "");
+		assert.equal(refreshed, 1);
+		// Later the move is announced with the rule files that changed.
 		assert.equal(
-			first,
+			run(minutes(11)),
 			"规则已更新（aaaaaaaaa → bbbbbbbbb）：AGENTS.md、.codex/agents/reviewer.toml。继续之前先重读这些文件，按新规则处理。",
 		);
-		// Within ten minutes nothing is checked.
-		assert.equal(
-			refreshRules("/checkout", options(new Date(now.getTime() + 9 * 60_000))),
-			"",
-		);
-		assert.equal(refreshed, 1);
-		// Later, an unchanged head or a change outside the rules says nothing.
-		const later = new Date(now.getTime() + 11 * 60_000);
-		assert.equal(
-			refreshRules("/checkout", { ...options(later), refresh: () => {} }),
-			"",
-		);
+		// A move outside the rules says nothing.
 		head = "c".repeat(40);
-		const other = refreshRules("/checkout", {
-			...options(new Date(later.getTime() + 11 * 60_000), []),
-			refresh: () => {
-				head = "d".repeat(40);
-			},
-		});
-		assert.equal(other, "");
+		files = [];
+		assert.equal(run(minutes(22)), "");
+		// A failure while comparing is retried later instead of lost.
+		head = "d".repeat(40);
+		files = ["AGENTS.md"];
+		broken = true;
+		assert.equal(run(minutes(33)), "");
+		broken = false;
+		assert.match(
+			run(minutes(44)),
+			/^规则已更新（ccccccccc → ddddddddd）：AGENTS\.md。/,
+		);
 		// Each checkout keeps its own schedule.
-		assert.match(refreshRules("/other", options(later)), /规则已更新/);
+		assert.equal(run(minutes(45), "/other"), "");
+		assert.equal(refreshed, 6);
+	}));
+
+test("only a clean detached checkout is fast-forwarded to main", () =>
+	withDir((dir) => {
+		const git = (cwd, ...args) =>
+			execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+		const origin = join(dir, "origin.git");
+		const seed = join(dir, "seed");
+		execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+		execFileSync("git", ["init", "-q", "-b", "main", seed]);
+		const commit = (message) => {
+			writeFileSync(join(seed, "AGENTS.md"), `${message}\n`);
+			git(seed, "add", "AGENTS.md");
+			git(
+				seed,
+				"-c",
+				"user.name=t",
+				"-c",
+				"user.email=t@t",
+				"commit",
+				"-q",
+				"-m",
+				message,
+			);
+			git(seed, "push", "-q", origin, "main");
+			return git(seed, "rev-parse", "HEAD");
+		};
+		const first = commit("one");
+		const clone = (name) => {
+			const path = join(dir, name);
+			execFileSync("git", ["clone", "-q", origin, path]);
+			git(path, "checkout", "-q", "--detach", first);
+			return path;
+		};
+		const clean = clone("clean");
+		const dirty = clone("dirty");
+		const branch = clone("branch");
+		const offline = clone("offline");
+		writeFileSync(join(dirty, "AGENTS.md"), "local edit\n");
+		git(branch, "switch", "-q", "-c", "work");
+		git(offline, "remote", "set-url", "origin", join(dir, "missing.git"));
+		const second = commit("two");
+		for (const path of [clean, dirty, branch, offline])
+			refreshDetachedCheckout(path, {
+				fetchTimeout: 5_000,
+				checkoutTimeout: 5_000,
+			});
+		assert.equal(git(clean, "rev-parse", "HEAD"), second);
+		assert.equal(git(dirty, "rev-parse", "HEAD"), first);
+		assert.equal(git(dirty, "status", "--porcelain"), "M AGENTS.md");
+		assert.equal(git(branch, "rev-parse", "HEAD"), first);
+		assert.equal(git(branch, "symbolic-ref", "--short", "HEAD"), "work");
+		assert.equal(git(offline, "rev-parse", "HEAD"), first);
 	}));
 
 test("a reply that waits for the user needs a registered task for the user", () =>
@@ -1382,6 +1441,7 @@ test("a reply that waits for the user needs a registered task for the user", () 
 		assert.equal(asksUser("发送授权仍待回复"), true);
 		assert.equal(asksUser("当前不重复重跑，无需你操作。"), false);
 		assert.equal(asksUser("暂不需要你确认，继续推进。"), false);
+		assert.equal(asksUser("不过需要你确认删除 PVC。"), true);
 		writeFileSync(
 			join(dir, "owners.json"),
 			JSON.stringify({ 4405: { session: ACTIVE }, 4455: { session: IDLE } }),

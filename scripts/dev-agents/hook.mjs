@@ -284,22 +284,38 @@ export function refreshRules(
 		folder,
 		`${createHash("sha256").update(root).digest("hex").slice(0, 16)}.json`,
 	);
-	let last;
+	let last = {};
 	try {
-		last = JSON.parse(readFileSync(marker, "utf8")).at;
+		last = JSON.parse(readFileSync(marker, "utf8"));
 	} catch {
-		last = undefined;
+		last = {};
 	}
-	if (now.getTime() - Date.parse(last ?? "") < REFRESH_MINUTES * 60_000)
+	if (now.getTime() - Date.parse(last.at ?? "") < REFRESH_MINUTES * 60_000)
 		return "";
-	mkdirSync(folder, { recursive: true, mode: 0o700 });
-	writeFileSync(marker, `${JSON.stringify({ at: utcNow(now) })}\n`);
+	const save = (value) => {
+		mkdirSync(folder, { recursive: true, mode: 0o700 });
+		writeFileSync(marker, `${JSON.stringify({ at: utcNow(now), ...value })}\n`);
+	};
+	// The check is rate-limited before any git work, so a slow or killed hook
+	// does not retry every turn; the announced head is kept until the change
+	// has been announced, so a failure is retried next time instead of lost.
+	let before;
 	try {
-		const before = head(root);
+		before = last.head ?? head(root);
+	} catch {
+		save({ head: last.head });
+		return "";
+	}
+	save({ head: before });
+	try {
 		refresh(root);
 		const after = head(root);
-		if (!before || before === after) return "";
+		if (!before || before === after) {
+			save({ head: after });
+			return "";
+		}
 		const files = changed(root, before, after);
+		save({ head: after });
 		return files.length
 			? `规则已更新（${before.slice(0, 9)} → ${after.slice(0, 9)}）：${files.join("、")}。继续之前先重读这些文件，按新规则处理。`
 			: "";
@@ -317,7 +333,7 @@ export function asksUser(text) {
 	const reply = String(text ?? "");
 	for (const match of reply.matchAll(ASKING)) {
 		const before = reply.slice(Math.max(0, match.index - 2), match.index);
-		if (!/[不无没毋]/.test(before)) return true;
+		if (!/(?:不|无|没|毋)$/.test(before)) return true;
 	}
 	return false;
 }
@@ -336,7 +352,10 @@ export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 	].join("\n");
 }
 
-export async function handle(payload, { dir = stateDir() } = {}) {
+export async function handle(
+	payload,
+	{ dir = stateDir(), rules = (root) => refreshRules(root, { dir }) } = {},
+) {
 	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
 	const root = repositoryRoot(cwd);
 	if (!root) return null;
@@ -371,7 +390,7 @@ export async function handle(payload, { dir = stateDir() } = {}) {
 	if (event === "UserPromptSubmit" || event === "Stop") {
 		if (event === "Stop" && payload.stop_hook_active) return null;
 		const text = [
-			refreshRules(root, { dir }),
+			rules(root),
 			renderNotices(takeNotices(payload.session_id, { dir })),
 			event === "Stop" ? waitingOnUser(payload, { dir }) : "",
 		]

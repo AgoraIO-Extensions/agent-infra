@@ -102,8 +102,11 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 - 全局：GitHub 凭证失效或配额用尽，磁盘剩余不足 50 GiB，macOS 的 launchd 环境设置了 `CODEX_CLI_PATH`
   （第三方 bridge 借它接管 Desktop 的 app-server，`codex_app` 工具和 Chrome 扩展会失效）。
 
-发现按 `owners.json` 中 Issue 的负责主会话写成通知。只有人工事项、封禁提示、全局条件，以及负责会话已归档或找不到且
-没有接替请求的 PR，才合成一条消息经 `--notify` 命令发给人，消息从 stdin 传入。会话按 rollout 文件名中的线程 ID 识别，续写分段
+发现按 `owners.json` 中 Issue 的负责主会话写成通知。只有以下几类合成一条消息，经 `--notify` 命令发给人，消息从 stdin 传入：
+
+- 人工事项、封禁提示和全局条件。
+- PR 的负责会话已归档或找不到且没有接替请求，或超过 24 小时没有活动。
+- 接替没有生效：请求或对话超时，或者同一 Issue 24 小时内第二次需要接替。会话按 rollout 文件名中的线程 ID 识别，续写分段
 （`<线程 ID>_<分段 ID>.jsonl`）和压缩的 `.jsonl.zst` 都算，活动时间取其中最近的修改时间。同一事项同一状态对每个会话、对人都只送达一次，状态变化或
 消失后再出现时重新送达；GitHub 仍在计算可合并状态（`UNKNOWN`）的 PR 本轮跳过，已送达记录保留；这期间 PR 卡点也不会被判为已解除。最近一次结果写在本地状态目录的 `patrol/last.json`。
 
