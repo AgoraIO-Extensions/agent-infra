@@ -225,6 +225,24 @@ test("rejects extra PR-Agent model Secret references in bracket notation", async
   }
 });
 
+test("rejects Secret access that cannot be ruled out of the PR-Agent model bindings", async (t) => {
+  const workflows = await actualWorkflows();
+  for (const [name, reference] of [
+    ["grouped key", "${{ secrets[('FIXTURE_KEY')] }}"],
+    ["computed key", "${{ secrets[inputs.fixture_key] }}"],
+    ["whole context", "${{ secrets }}"],
+  ]) {
+    await t.test(name, () => {
+      const modified = structuredClone(workflows);
+      const step = modified["ci.yml"].jobs.ci.steps[0];
+      step.env = { ...step.env, FIXTURE: reference };
+      assert.ok(validateWorkflowDocuments(modified).includes(
+        "Secret access must use a static key to verify PR_AGENT_MODEL bindings",
+      ));
+    });
+  }
+});
+
 test("rejects a duplicate pinned PR-Agent review Action", async () => {
   const workflows = await actualWorkflows();
   const steps = workflows["pr-agent-review.yml"].jobs.review.steps;

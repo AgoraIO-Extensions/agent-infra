@@ -93,6 +93,29 @@ function referencedSecrets(value) {
   );
 }
 
+function prAgentSecretKeys(value, condition = false) {
+  if (value && typeof value === "object") {
+    return Object.entries(value).flatMap(([key, entry]) => [
+      ...prAgentSecretKeys(key),
+      ...prAgentSecretKeys(entry, key === "if"),
+    ]);
+  }
+  if (typeof value !== "string") return [];
+
+  const expressions = [...value.matchAll(/\$\{\{((?:'[^']*'|[^'])*?)\}\}/g)]
+    .map(([, expression]) => expression);
+  if (condition && expressions.length === 0) expressions.push(value);
+
+  return expressions.flatMap((expression) => {
+    // Skip string literals and properties of other contexts. Only plain keys prove a specific Secret is read.
+    const accesses = expression.replace(/\u0085/g, " ").matchAll(
+      /'[^']*'|\.\s*secrets(?![\w-])|(?<![\w-])(secrets)(?![\w-])\s*(?:\.\s*([a-z_]\w*)(?![\w-])|\[\s*'([a-z_]\w*)'\s*\])?/gi,
+    );
+    return [...accesses].filter(([, context]) => context)
+      .map(([, , property, index]) => property ?? index);
+  });
+}
+
 function validatePrAgentModelBindings(errors, workflows) {
   const reviewSteps = workflows["pr-agent-review.yml"]?.jobs?.review?.steps ?? [];
   const pinnedSteps = Object.values(workflows)
@@ -111,11 +134,11 @@ function validatePrAgentModelBindings(errors, workflows) {
     errors.push("PR_AGENT_MODEL must use the two approved environment bindings");
   }
 
-  // JSON serialization escapes whitespace that can separate expression tokens.
-  const modelReferences = JSON.stringify(workflows)
-    .replace(/\\[nrt]/g, " ")
-    .match(/\bsecrets\s*(?:\.\s*PR_AGENT_MODEL\b|\[\s*'PR_AGENT_MODEL'\s*\])/gi);
-  if (modelReferences?.length !== 2) {
+  const keys = prAgentSecretKeys(workflows);
+  if (keys.includes(undefined)) {
+    errors.push("Secret access must use a static key to verify PR_AGENT_MODEL bindings");
+  }
+  if (keys.filter((key) => key?.toUpperCase() === "PR_AGENT_MODEL").length !== 2) {
     errors.push("PR_AGENT_MODEL must have exactly two references across workflows");
   }
 }
