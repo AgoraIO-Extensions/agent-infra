@@ -110,7 +110,7 @@ type ApiDeployment = {
 const catalogEnvironment = (container: { env?: Array<{ name: string }> }) =>
 	(container.env ?? []).filter(entry => ["PLATFORM_DATABASE_URL", "PLATFORM_API_CONFIGURATION_MODULE"].includes(entry.name));
 
-function verifyRecoveryWorkloads(cluster: Cluster, manifest: string): ApiDeployment {
+export function verifyRecoveryWorkloads(cluster: Cluster, manifest: string): ApiDeployment {
 	const definitions = parseAllDocuments(manifest, { logLevel: "silent" }).map(document => document.toJSON());
 	let api: ApiDeployment | undefined;
 	for (const name of ["agent-infra-api", "agent-infra-worker", "agent-infra-web"]) {
@@ -180,7 +180,9 @@ async function signedPhase(cluster: Cluster, release: Release, phase: string, it
 	return JSON.stringify(await runPublicationPhase(phase, targets, request));
 }
 
-async function signedRequest(cluster: Cluster, release: Release, items: PublicationPlanItem[]) {
+export async function signedRequest(cluster: Cluster, release: Release, items: PublicationPlanItem[],
+	pin?: { bindingHashes: ReadonlyMap<string, string>; authorityFileSha256: string },
+) {
 	if (publicationChannel(cluster, release, false) !== "tls") throw new Error();
 	const material = publicationMaterial(cluster, release);
 	const [{ createApiPublicationConfiguration, publicationFetchWithCa }, { createTemplatePublicationServiceTransportV1 }, { TemplatePublicationStatusV1Schema }] =
@@ -195,8 +197,22 @@ async function signedRequest(cluster: Cluster, release: Release, items: Publicat
 		file: undefined,
 		read: () => Promise<string>,
 	) => ReturnType<typeof createApiPublicationConfiguration>;
+	const config = configure(undefined, async () => {
+		const authority = await material.readAuthority();
+		if (pin && createHash("sha256").update(authority).digest("hex") !== pin.authorityFileSha256)
+			throw new Error("protected authority changed after adoption");
+		return authority;
+	});
 	const request = publicationPhaseRequest({
-		config: configure(undefined, material.readAuthority),
+		config: {
+			...config,
+			loadBinding: async (id: string) => {
+				const binding = await config.loadBinding(id);
+				if (pin && pin.bindingHashes.get(id) !== createHash("sha256").update(JSON.stringify(binding)).digest("hex"))
+					throw new Error("mounted authority differs from the approved publication");
+				return binding;
+			},
+		},
 		publicationFetch: async () => fetch,
 		createTransport: createTemplatePublicationServiceTransportV1,
 		parseStatus: (payload: unknown) => TemplatePublicationStatusV1Schema.parse(payload),

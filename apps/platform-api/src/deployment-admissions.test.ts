@@ -17,10 +17,12 @@ import { FakeAgentConfigurationTransactionV1 } from "@agent-infra/platform-core/
 import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
 import { stringify as stringifyYaml } from "yaml";
+import { administratorAdmissionReference } from "../../../deploy/ack/production-publication-admin-read.ts";
 import {
 	createDeploymentAdmissionsV1,
 	createDeploymentConfigurationProjectionV2,
 	type DeploymentAdmissionInputV1,
+	readTemplateReadiness,
 } from "./deployment-admissions.js";
 import { deploymentDiagnosticV1 } from "./deployment-diagnostic.js";
 import { createDeploymentIdentityScope } from "./deployment-identity.js";
@@ -227,6 +229,71 @@ function fixture(
 		templateRevision,
 	};
 }
+
+it("derives administrator preparation from the actual SDK admission instead of the legacy five-field binding", async () => {
+	const original = fixture().input.templates[0];
+	if (!original?.loadValidation || !original.modelBinding)
+		throw new Error("Missing validation fixture");
+	const now = Date.now();
+	const validationContext = {
+		sourceCommit: "a".repeat(40),
+		clusterUid: "cluster-a",
+		namespace: "ack-test",
+		namespaceUid: "namespace-a",
+		installationId: "installation-a",
+	};
+	const validation = adoptTemplateValidationV2({
+		candidate: {
+			...((await original.loadValidation(AbortSignal.timeout(1000))) as object),
+			sourceCommit: validationContext.sourceCommit,
+		},
+		context: validationContext,
+		adoptedAt: now,
+		candidateFileSha256: "b".repeat(64),
+		preflightFileSha256: "c".repeat(64),
+	});
+	const fiveFields = {
+		...original.modelBinding,
+		imageRepository: "registry.example.test/codex",
+	};
+	const projected = { ...fiveFields, transport: "paseo-sdk-pod" as const };
+	const reuse = {
+		...original,
+		validationContext,
+		loadValidation: async () => validation,
+	};
+	const actual = await readTemplateReadiness({
+		...reuse,
+		modelBinding: projected,
+	});
+	const legacy = await readTemplateReadiness({
+		...reuse,
+		modelBinding: fiveFields,
+	});
+	expect(actual.state).toBe("ready");
+	expect(legacy.state).toBe("ready");
+	expect(actual.revision).not.toBe(legacy.revision);
+	const evidence = {
+		templateId: original.templateId,
+		imageDigest: original.imageDigest,
+		configurationRevision: original.configurationRevision,
+		validation,
+		validationContext,
+		now,
+	};
+	expect(
+		administratorAdmissionReference(
+			{ ...evidence, binding: projected },
+			standardTemplateReadinessV1,
+		),
+	).toBe(actual.revision);
+	expect(
+		administratorAdmissionReference(
+			{ ...evidence, binding: fiveFields },
+			standardTemplateReadinessV1,
+		),
+	).toBe(legacy.revision);
+});
 
 function modelInput(replaceCredential = true): AgentConfigurationModelInputV1 {
 	return {

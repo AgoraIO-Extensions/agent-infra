@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 import { parseAllDocuments } from "yaml";
+import { atomicRolloutPeerV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 import { productionChartValues } from "./fixtures/ack-chart-values.ts";
 import { renderAckChart } from "./support/ack-chart.ts";
 
@@ -210,4 +211,31 @@ test("Eval rejects incomplete, inconsistent, or unpinned protected inputs before
 		assert.ok(!result.stderr.includes(b64(material)));
 		assert.equal(result.stdout, "");
 	}
+});
+
+test("Eval initialization cannot consume the Platform API's dedicated file credentials", () => {
+	const { enabled } = values();
+	const name = "fixture-file-storage";
+	const input = {
+		...enabled,
+		files: { enabled: true, storageCredentialsSecretRef: { name } },
+	};
+	const dedicated = renderAckChart(input, namespace);
+	assert.equal(dedicated.status, 0, dedicated.stderr);
+	assert.doesNotThrow(() => atomicRolloutPeerV1(dedicated.stdout, namespace));
+
+	const aliased = renderAckChart(
+		{
+			...input,
+			skillHub: {
+				...input.skillHub,
+				objectStorage: { ...input.skillHub.objectStorage, secretName: name },
+			},
+		},
+		namespace,
+	);
+	assert.equal(aliased.status, 0, aliased.stderr);
+	assert.throws(() => atomicRolloutPeerV1(aliased.stdout, namespace), {
+		code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+	});
 });

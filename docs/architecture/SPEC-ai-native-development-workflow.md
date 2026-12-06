@@ -384,8 +384,9 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   runner namespace 的 NetworkPolicy 放行集群 DNS、Kubernetes API Server 与公网地址（Helm 部署仓库、
   GitHub、Registry 和工具下载源都在公网）。标准模板自动发布另放行 `agent-infra-runners` 中
   `agent-infra-deploy` runner 到 `agent-infra` 中由原发布 Service selector 选中的 API Pod，
-  仅允许发布 TLS 专用端口。该端口复用原发布 Service、TLS 证书与 CA，只接收 `GET status-automatic` 和
-  `POST activate-automatic`。原 Worker 发布端口、其他 Pod 端口、节点、VPC 内服务和云元数据服务继续拒绝。
+  仅允许发布 TLS 专用端口。该端口复用原发布 Service、TLS 证书与 CA，现行操作为 `GET status-automatic` 和
+  `POST activate-automatic`。实现下述 Session 算力恢复投影时，仅在同一端口增加该用途的具名只读操作。
+  原 Worker 发布端口、其他 Pod 端口、节点、VPC 内服务和云元数据服务继续拒绝。
   CI 的 ECI 机池不与它共用 namespace 或标签。
   执行器属于 [§10.1](#101-ack-镜像缓存部署) 所说的受控 ACK 运维身份。
 - **凭据**：runner Pod 不挂载 kubeconfig、ServiceAccount token 或任何生产 Secret。job 向 GitHub
@@ -411,6 +412,13 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   且仍使用第一期 OIDC 身份时，才沿原 `exec` 路径核对既有记录。部署后从新 revision 核对专用端口，
   验证生产 runner 能访问该端口且无法访问 Worker 发布端口，普通 PR 和 fork 无法读取材料，再切专用身份。
   专用身份只走 TLS 路径。端口已声明时，网络或认证失败须终止发布操作。
+- **Session 算力恢复存量**按[工程 Spec 只读投影](SPEC-agent-infra-M1-engineering-architecture.md#生产-session-算力恢复存量只读投影)
+  增加专用 TLS 操作。沿原生产调用身份、具名读取、计划绑定及适用的原审批，限制到原计划的受影响资源。
+  专用身份仍禁止 `pods/exec`，不得转交凭据、借用管理员身份或扩展 RBAC 和网络访问范围。
+  Plan 只读，Apply 在原队列中写入前重查；原生回滚及失败恢复同样核对实际目标。只有两项权威空存量
+  结论在实际移除时仍有效，才能撤去所涉及的恢复条件；不可读、跨副本不一致或漂移按工程合同处理。
+  原审批理由和生产写入队列保持不变，审批无法代替存量事实。实现和采用在后续受保护源完成，本规则
+  交付的是工程合同，接口、私有配对、生产测量、ACS 发布及现场验收各有独立证据。
 - **部署后发布续做**。已有 `deploy` 支持按原正式运行 ID 和 attempt 恢复已应用 Helm、
   已通过 smoke、在模板发布阶段失败的运行。Plan 从 GitHub 回读同 attempt 成功准入的
   Candidate、Plan、Apply 和原审批结果，核对制品完整性及原执行身份。原制品未保存逐模板计划时，
@@ -456,7 +464,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   分支、旧提交或不匹配的提交一律拒绝。部署仓库变更合入 `main` 前按该仓库规则完成独立评审，
   合入即批准日常配置部署。本仓库的 `version` 只接受 `vX.Y.Z`：tag source 必须在 main，
   且成功的同 attempt `Publish images` 回执完整、可读，所有渲染镜像均已同步到内部 Registry。
-  创建正式 tag 即批准日常版本发布，以下三类变更另经审批 Environment。空版本从生产已部署 revision 的
+  创建正式 tag 即批准日常版本发布，符合下方审批条件的变更另经审批 Environment。空版本从生产已部署 revision 的
   `deploymentRelease` 读回版本与镜像；旧 release 首次迁移须逐镜像核对现场与迁移回执一致，
   不从 `lane.json` 推断版本。较新的 failed/pending revision 须先由部署 owner 处置。
   计划绑定生产 revision 与发布回执，Apply 重新解析且必须一致。
@@ -466,7 +474,11 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   migration Hooks。部署计划读取该环境在集群中保存的模板验证与容量结果，核对发布来源、目标环境、
   模板及保留镜像的 digest、完整容量配置和证据内容。已有生产结果须与当前 revision 的实装配置匹配方可导入。
   Apply 在既有审批后补齐缺失或失效的测量，重新核对门禁并执行完整 diff 后才部署。
-  运行期间产生的模板验证与容量结果由集群持久保存。
+  运行期间的真实补测须按[工程 Spec 测量提交与恢复](SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
+  在既有受保护 `preflight-results` 提交前持久保存意图，以 CAS 约束并发并保存原结果。
+  切换时按工程合同在受保护提交边界确认旧发送资格已失效，并对账可能已提交的旧测量。
+  新 Plan 或 workflow 须先检查原意图与切换对账结果。仍未知时沿原尝试查证或保持未知状态，重试按工程合同执行。
+  真实验证、容量采用与适用网络证据沿原门禁。
 - **部署仓库目录**：本仓库在 Helm 部署仓库只使用顶层目录 `agent-infra/`；集群内 runner 与监控的部署输入分别位于
   `agent-infra/runners/` 与 `agent-infra/observability/`。`environments/` 与 `.secrets/`
   只含 `prod` 与 preview 槽位 `p1`–`p5`；测试 namespace、探针和一次性验收 lane 的输入不提交到部署仓库。
@@ -496,10 +508,11 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   预检证据、已采纳的模板验证与实测容量结果独立保存。同步回执只列变化的相对路径和 SHA-256，
   删除项记录原内容摘要。
 - **命令**：只开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟和 `rollback`。
+  `deploy` 的管理员准备和前进发布适用 [§10.3.3](#1033-标准模板发布的管理员准备与前进发布)。
   `destroy` 继续由部署负责人人工执行。其余运维命令（`publication-status`、`publication-resume`、
   `reconcile-status`、`scanner`、`warm-nodes`、`cache-plan`、`test`）同样由部署负责人人工执行，
   迁入本仓库后也不加入执行器。
-- **审批模式**按开发和正式发版阶段配置。以下三种情况都经过 `production-approval`。开发阶段
+- **审批模式**按开发和正式发版阶段配置。以下情况都经过 `production-approval`。开发阶段
   将 required reviewers 留空，正式发版前将部署负责人配置为 required reviewer。两个 Environment 都只允许 `main`。
   批准后、写入前重新做只读检查；出现计划阶段没有、因而未获批准的新情况时拒绝写入：
   1. 本次部署的 App source 含数据库尚未应用的迁移，或数据库已应用的迁移比该 source 新；
@@ -507,6 +520,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
      完成后在部署仓库 revert 对应提交；
   3. 本次部署会滚动 API 或 Worker，且部署前只读检查到进行中（submitted 或 processing）的会话执行。
      检查只报告数量，不输出 Session 或 Execution 标识；检查失败按需要批准处理。
+  4. [§10.3.3](#1033-标准模板发布的管理员准备与前进发布) 的管理员准备或前进发布。
 - **并发**：同一时间只允许一次部署运行，后续运行排队，不并行写集群。
 - **回执**：每次运行把 Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
@@ -555,6 +569,52 @@ Environment、准入、RBAC 和集群内专用合成材料。保护边界由受�
 回读。清理以原创建 UID 为限，再回读原共享路由。执行器没有 namespace、配额、
 PVC 或数据库写权限。
 固定对象、装配门禁和交接见[专用接收端恢复清单](../../deploy/ack/external-service-acceptance/README.md)。
+
+#### 10.3.3 标准模板发布的管理员准备与前进发布
+
+原 `resume` 仅接续原获批运行中同一批发布记录。原绑定与实际准入引用不一致时，`resume` 在首次激活前拒绝。
+此时可先准备新发布 ID，再另行批准前进发布。两阶段分别从受保护 `main` 运行正式 Plan、审批、Apply 和
+只读 `verify`，使用 `production` Environment、`production-approval`、原生产写入队列和各环节既有身份。
+计划绑定具名、独立评审的环境声明、执行器及部署仓库来源、原运行与制品、当前实装 revision、发布状态和本阶段允许的差异。
+批准后在首笔写入前重新核对来源、身份、原数据和完整渲染差异。缺证、漂移、差异超范围或身份不可用即停止。
+执行器仅接受具名用途及声明的目标。历史 `resume` 继续用原历史源码与制品重建计划，普通部署沿原发布门禁。
+
+**管理员准备。** 适用于 Helm 已应用、原批次至少有一项绑定错误且无法沿原 ID 激活的生产部署。
+部署沿[工程 Spec §4.1.1](SPEC-agent-infra-M1-engineering-architecture.md#411-正式-helm-native-部署单元) 的固定 Helm 入口。
+Helm 值、正式渲染及实装对象的允许差异仅限具名发布 ID 对应的 Web 管理员入口和必要的发布元数据。
+Plan 冻结实际写入的对象、操作及预期副作用，Apply 在首笔写入前复核升级和原子回退的执行路径及其完整写集。
+部署写入限于上述入口、对应 Web 滚动及必要的 Helm revision 记录。外管授权追加和新 ID 准备各沿下文具名入口执行。
+禁止执行迁移 Hook、通用 Apply 的补测或其他越界写入。即使渲染差异符合范围，仍须在写前拒绝无法确认或超出计划的副作用。
+入口沿现有 origin、TLS 主机与证书校验、源 CIDR 和 POST 约束，路径必须是该 ID 的 `prepare-automatic` 或
+`revoke-automatic` Exact 路径。可用新 ID 替换已完成项的管理员槽位，保留待处理原记录的精确入口。
+逐项核对四个自动执行选择、原授权和执行材料、App source/镜像及 SDK digest、模型和运行配置、算力、预算与 PVC 相等。
+Plan 冻结原四项的状态、批准绑定和请求摘要、实际目录、激活与 outbox 计数。首写前及准备完成后逐项只读复核，
+写后每项每字段均与冻结基线相等才可报告成功。原绑定错误项按冻结的持久记录比较，回执保留其引用偏差和未激活状态。
+新绑定独立核对实际准入。原 `resume` 仍要求原绑定与实际准入一致。
+此阶段禁止迁移目录、请求 `activate-automatic` 或 `run-automatic`、启动验收任务或补测模型。
+只有来源、实际运行配置、容量及验证均相等且证据仍有效时才能复用原测量，否则停止。
+
+沿已评审的正式渲染入口取完成 SDK 投影的 API 配置，以对应 App 的实际 admission 算法和有效验证规范计算授权引用。
+Codex SDK 的绑定含实际 transport。原始配置 AST 的五字段计算不能作为授权来源。
+根据冻结的实装 revision 核对 API Deployment 身份、Pod 模板及预期副本数，本例为两个。
+沿现有只读验证能力逐个核对归属该部署且就绪的预期副本，以实际装载配置与独立计算的准入引用比对。
+缺少任一预期副本、归属或修订偏差、无法读取或引用不一致时，拒绝批准新绑定。
+原外管发布授权维护方仅为已登记且未使用的新 ID 追加该绑定，保留原材料及旧绑定。
+原真实 active 系统管理员以当前发布资格通过已实装的 Exact 入口准备新记录，沿现有受保护渠道核对用途、身份、授权期限和审计。
+部署执行身份保持原权限。准备响应不明时只按同一 ID 查询，直至确认实际状态或记录待核实。
+成功回执须记录实装 revision、Exact 路径、新 ID 的 prepared 状态及引用与实际 API 一致，以及旧四项回查结果。
+同时核对新 ID 未被选中、无激活和 outbox，如实记录 WorkerReady。回执记录所复用的测量及写后验证结果。
+
+**前进发布。** 独立 Plan 绑定已完成的管理员准备回执、实装 revision 及原运行，分别记录当前 Helm 选择、
+实际 DB 目录前序和新批准目标。Plan 与 Apply 首写前逐项核对全批状态、绑定及实际目录。
+新声明只允许切换已准备的新 ID 的自动执行选择及必要发布元数据，其余选择和上述运行边界逐项比对。
+实装 API 与 Worker 接受相同绑定后，以实际目录为前序按
+[工程 Spec §10.4.2](SPEC-agent-infra-M1-engineering-architecture.md#1042-标准模板自动发布) 执行 CAS 激活。
+同批其他待续做项沿原 ID 执行，已完成项只读回查，原错误项保持不动，待切换确认后才可沿保留的 Exact 入口撤销。
+中断后按各自原 ID 核实实际状态、目录和操作进度。回执记录逐项执行、未完成项及最终验证结果。
+
+两阶段的公开回执绑定实际运行、attempt、源码、计划制品及其摘要。签名、批准材料、凭据、原始渲染与实际配置
+沿原受保护渠道处理。准备、激活和业务验收分别留证，独立现场验收按 [§10.2](#102-现场-ac-签收与版本回归) 签收。
 
 ### 10.4 标准镜像同步
 
