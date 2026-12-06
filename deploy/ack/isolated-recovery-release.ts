@@ -31,7 +31,7 @@ export function assertRecoveryExecutorSource(approved: string, env = process.env
 /** Use the catalog controller's mounted, deployment-bound publication identity. */
 export async function runRecoveryCatalogPhase({
 	phase, run, manifest, candidateSource, operation, publicationFile, targetFile, templateImages,
-	assertExecutor = assertRecoveryExecutorSource,
+	assertExecutor = assertRecoveryExecutorSource, readCandidate,
 }: {
 	phase: "check" | "activate" | "status";
 	run: Kubectl;
@@ -42,6 +42,7 @@ export async function runRecoveryCatalogPhase({
 	targetFile: string;
 	templateImages: string;
 	assertExecutor?: (approved: string) => void;
+	readCandidate?: Parameters<typeof readRecoveryCandidate>[0];
 }) {
 	assert(candidateSource === recoveryPublication.source);
 	const target = templateValidationContextV1Schema.parse(await privateJson(targetFile));
@@ -84,7 +85,7 @@ export async function runRecoveryCatalogPhase({
 	try {
 		if (privateDirectory) {
 			const candidate = await readRecoveryCandidate(
-				() => get("secret", candidateReceiptName), target, operation, image.digest, privateDirectory,
+				readCandidate ?? (() => get("secret", candidateReceiptName)), target, operation, image.digest, privateDirectory,
 			);
 			assert(candidate.expected.templates[0]?.configurationRevision === publication.catalogRevision);
 			candidate.assertCurrent();
@@ -105,6 +106,7 @@ export async function runRecoveryCatalogPhase({
 				livePolicy.publicationIds?.codex === publication.publicationId);
 		}
 		const tool = await readFile(new URL("./template-publication-deploy.ts", import.meta.url), "utf8");
+		if (phase !== "status") readCandidate?.();
 		let response;
 		try {
 			response = JSON.parse(run(["-n", recoveryNamespace, "exec", "-i", "deployment/agent-infra-api",

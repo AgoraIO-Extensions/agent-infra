@@ -91,9 +91,9 @@ GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 本仓库不适用要求后台 implementer/merger subagent、无人值守修复或自动合并的通用开发 skill。
 例外是仓库 `.codex/agents/` 定义的四个 Codex Agent：它们由人发起的主会话派出，按
 [ADR-0059](../adr/0059-repository-codex-agents-guarded-by-hooks.md) 的边界工作，评审 Agent 按
-[§9](#9-合并) 执行原生合入。主会话失效（已归档、找不到或被服务端封禁）时，用户执行 `/deliver setup` 登记的巡检
+[§9](#9-合并) 执行原生合入。主会话失效（已归档或找不到）时，用户执行 `/deliver setup` 登记的巡检
 heartbeat 为它开出的接替会话视同由人发起的主会话：它沿用原会话的 goal，按 [§5.3](#53-issue-认领与交接) 交接认领原会话负责的
-Issue，不扩大范围（2026-12-05 负责人确认，#5175）。其他例外必须先更新本 Spec 并取得负责人确认；skill 的默认行为
+Issue，不扩大范围（2026-12-05 负责人确认，#5175）。被服务端封禁的主会话不接替，巡检只提示用户（#5226）。其他例外必须先更新本 Spec 并取得负责人确认；skill 的默认行为
 不能改变本仓库的 Issue → 实现与验证 → PR 流程。
 
 ## 7. Pull Request
@@ -298,24 +298,37 @@ Harness、kind 和 fixture 用于开发验证。
 Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该次部署的 Helm revision。
 
 维护者从受保护的 `main` 手动运行 `Deploy preview`。`deploy` 接受本仓具名分支中已合入 main 的 exact SHA，
-在 GitHub 托管 runner 上准备并验证镜像。受保护的 `preview-inputs` 身份投递私有 main 的 p1 配置，
-`preview` 身份读取本次运行的配置包，用 main 上的执行器完成 bootstrap、模板预检、部署和回读。
+在 GitHub 托管 runner 上准备并验证镜像。受保护的 `preview-inputs` 身份投递私有 main 中所选槽位的配置与部署材料，
+`preview` 身份读取本次运行的配置包，用 main 上同一公有执行器完成 bootstrap、模板预检、部署和回读。
+空槽可先选择 `prepare-namespace`，填写同样的分支和 exact SHA。来源通过只读验证后，既有输入 publisher
+只投递所选槽位的 lane 和安装身份。执行器持同槽位写锁，只创建具名 namespace 或回读同一安装，
+并用真实 namespace UID 写入准备回执。此阶段不触发镜像构建、替换或销毁，不部署业务、数据库或 PVC。
+准备回执和 `status` 的 `incomplete` / `namespacePrepared` 表示此槽位尚不能验收。
+随后由部署负责人按现有网络探针流程采集该 UID 的新鲜证据，提供给正常 `deploy`。
+部署重新校验集群、namespace UID、证据有效期及适用的网络行为。证据缺失、过期或绑定不符时停止业务写入。
+
 配置包绑定运行编号和 attempt。部署失败或已记录销毁目标后失败，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。若首次尝试在保存 `preview-destroy-target` 之前失败，重新发起一次显式销毁以确认当前目标。
 运行摘要记录 source SHA、Helm revision 和日志分片数，完整命令输出保存在槽位专用的集群日志 Secret。
+新槽位的[非 Git 部署材料](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md)由获准的预览输入装配身份
+投递到具名控制 Secret。部署 writer 在核实本次归档后读取原值，只投影该槽位批准的文件和版本。
+镜像 Prepare 和输入 publisher 不读取该源。企微消息和 Connection 关闭时，
+部署按所选配置实际启用的功能取材，仍校验 OIDC、身份映射、权威目录和基础安装凭据。
 私有安装材料显式固定 namespace UID 时，部署只接受该 UID 对应的现场 namespace。槽位已销毁时，配置所有者须先更新或移除固定值。省略 UID 的槽位沿用正常的重建和证书恢复流程。
-同一分支再次部署会原地升级并保留数据。其他分支占用 p1 时默认拒绝。首装未留下 Helm revision 时，读取 namespace 创建时登记的分支指纹。旧安装仅登记创建运行时，从该运行的受保护 Prepare 回执恢复指纹，原运行重试也可用固定的派发输入确认分支。无法确认归属时，部署在写入前停止。首装在初始化期间中断时，同分支或显式替换可在原 UID 上补齐部署身份读取 Helm 历史所需的 RoleBinding。显式替换经核实无历史且状态 Secret 缺失时，先补建该 UID 的首装状态记录，再按既有销毁流程处理。维护者在 `deploy` 勾选 `replace` 后，执行器核对保留的 Helm 历史，将本次运行绑定到旧 namespace UID，按原销毁流程保存证书和清空旧数据，再重新 bootstrap。私有材料固定 UID 时须先更新配置。重复运行只能续做已绑定的销毁；首次尝试未绑定或槽位已经换人时，须重新核对占用并发起新的部署。
+同一分支再次部署会原地升级并保留数据。其他分支占用所选槽位时默认拒绝。首装未留下 Helm revision 时，读取 namespace 创建时登记的分支指纹。旧安装仅登记创建运行时，从该运行的受保护 Prepare 回执恢复指纹，原运行重试也可用固定的派发输入确认分支。无法确认归属时，部署在写入前停止。首装在初始化期间中断时，同分支或显式替换可在原 UID 上补齐部署身份读取 Helm 历史所需的 RoleBinding。显式替换经核实无历史且状态 Secret 缺失时，先补建该 UID 的首装状态记录，再按既有销毁流程处理。维护者在 `deploy` 对不同分支勾选 `replace` 后，执行器核对旧目标 UID、归属和 Helm 历史，将本次替换绑定到旧 UID、安装 ID 及已批准的新分支和 source。按原销毁流程保存证书和清空旧数据后，先创建空 namespace 并输出 `replacement-prepared` 和新 UID。此时 `status` 为 `incomplete`，待取证期间不装配业务资源。维护者取得新 UID 的有效网络证据并投递新私有配置后，从同一分支和 source 发起新的 `deploy`，不再勾选 `replace`。只有原替换运行可续做已绑定的旧 UID 销毁或凭旧销毁回执补建空 namespace。替换清理或补建期间不要求为旧 UID 重新采集网络证据。首次尝试未绑定、材料仍固定旧 UID 或槽位已经换人时，须重新核对目标。
 
-维护者选择 `accept` 后，执行器读取 p1 当前已部署的 Helm revision 与来源运行，核对原部署 attempt
+维护者选择 `accept` 后，执行器读取所选槽位当前已部署的 Helm revision 与来源运行，核对原部署 attempt
 的公开镜像制品，再由槽位配置的一名具名、已授权的主验收主体执行四模板业务验收。
 主体验证须匹配槽位的实际 OIDC origin 和已部署的身份。
 逐模板核对正式 Task 的原业务主体、Agent Owner 与当前权限、
 模型完成及持久化回复、实际运行镜像与发布 digest；主体、Owner、版本绑定或任一模板业务结果缺失时验收失败。
-「新建 Agent」是额外覆盖路径，不替代上述四模板核验。在 p1 记录本次可靠受理的新 Agent 及后续
-执行证据，并在回执中绑定槽位 p1、source SHA 和 Helm revision。
-使用既有的 `agent-infra-preview-control/p1-input-source` Secret 投递验收输入。
+「新建 Agent」是额外覆盖路径，不替代上述四模板核验。记录本次可靠受理的新 Agent 及后续
+执行证据，回执绑定所选槽位、source SHA 和 Helm revision。
+使用既有的 `agent-infra-preview-control/<slot>-input-source` Secret 投递验收输入。
 `oidc-acceptance.json` 与 `task-acceptance.json` 分别写入归档中的
-`environments/p1/oidc-acceptance.json` 与 `.secrets/p1/material/task-acceptance.json`。
-Secret 中提供的键优先，省略的键沿用对应的私有 main 文件。保留原 Task 的定位信息只存入本次安装的具名 Secret。
+`environments/<slot>/oidc-acceptance.json` 与 `.secrets/<slot>/material/task-acceptance.json`。
+Secret 中提供的键优先。p1 保留历史私有 main Task 输入回退。p2–p5 的 Task 输入须通过具名控制 Secret 提供，
+OIDC 样本可来自所选槽位的受保护配置。缺 Task 输入、OIDC 样本或所选证书数据时，在建立验收 claim 前拒绝。
+保留原 Task 的定位信息只存入本次安装的具名 Secret。
 每收到一项受理回执，执行器即在该 Secret 中登记原 Task。同一运行重试或通过受保护输入
 `recheck.run` 和 `recheck.attempt` 复核时，只读取已有样本；缺少受理记录的模板保留未验收。
 公开回执记录源码、revision、实际业务主体数、通过的模板数和四模板结论；业务主体计数与 Owner
@@ -330,9 +343,9 @@ Secret 中提供的键优先，省略的键沿用对应的私有 main 文件。�
 在同一 TLS 连接上按服务 DNS 完成 `verify-full` 后使用专用角色做 SCRAM 认证。
 省略摘要时继续原四模板验收或原样本只读复核。
 
-维护者选择 `destroy` 并输入 `p1` 确认后，执行器按现场 namespace UID 销毁该槽位。
+维护者选择 `destroy` 并输入所选槽位名确认后，执行器按现场 namespace UID 销毁该槽位。
 
-`status` 根据 `slot` 读取 p1–p5 中选定的槽位，默认 p1。查询身份缺少所选槽位的读取权限时报告失败。当前受保护写入入口执行 p1 的部署、验收与销毁。其他槽位可独立准备镜像，写入需所选槽位的执行器与受保护环境材料就绪。配置投递和读取核对所选槽位、运行编号、attempt、私有提交和归档摘要。槽位 namespace 不存在时返回
+`status` 根据 `slot` 读取 p1–p5 中选定的槽位，默认 p1。查询身份缺少所选槽位的读取权限时报告失败。p1–p5 共用受保护的部署、验收与销毁入口。所选命令需要的槽位配置、身份权限、Registry、证书、OIDC 或业务材料缺失时，工作流报告该槽位未就绪。配置投递和读取核对所选槽位、运行编号、attempt、私有提交和归档摘要。槽位 namespace 不存在时返回
 `empty`；部署完成后返回占用分支名的 SHA-256 指纹、source SHA、提交与来源部署运行链接、Helm revision、
 创建时间和控制器的就绪副本数。维护者可用 `printf '%s' "$branch" | shasum -a 256` 核对分支。
 部署写入期间、最新 Helm 尝试未完成或槽位初始化中返回 `incomplete`，销毁中的 namespace 返回 `terminating`。
@@ -490,7 +503,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   验收用的 `acceptance-display.sh` 与 `accept-viewer.sh` 可保持 shell，`verify-source.mjs` 与 `scripts/vendor/` 随自带 chart 删除。
   迁入的代码，以及本仓库 `preview-*.ts` 与 chart 中的同类字面量，不写域名、namespace、IngressClass、Registry 前缀或
   预览槽位等环境取值，改从部署仓库的环境数据读取，p1–p5 都能配置。执行器访问部署仓库所需的凭据位置、执行器身份，
-  以及用来核对部署仓库声明的生产目标，仍固定在受保护代码中。生产与 p1 只渲染本仓库的 chart，回滚使用 Helm 存储的 manifest。
+  以及用来核对部署仓库声明的生产目标，仍固定在受保护代码中。生产与各预览槽位均渲染本仓库的 chart，回滚使用 Helm 存储的 manifest。
   - **迁移**按命令分批进行，依次为渲染输入、只读命令、写命令、预检和验收、手工运维命令，最后删除部署仓库入口与
     自带 chart，并迁移 runner 与监控。每批先在 p1 跑通，再在生产成功运行一次，然后删除部署仓库中的旧代码。不设新旧
     双跑期，渲染以离线逐字节对比证明新旧一致。迁移完成前，尚未迁移的命令与安装步骤仍由部署仓库
@@ -507,7 +520,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   逐文件核对集群回读与基准字节一致后，正式渲染读取回读副本。独立验证按 Helm revision 记录的基准摘要与目录布局读取集群副本，同时恢复该次部署来源的环境配置。专用 Secret 保存当前及可回滚 revision 的基准。
   预检证据、已采纳的模板验证与实测容量结果独立保存。同步回执只列变化的相对路径和 SHA-256，
   删除项记录原内容摘要。
-- **命令**：只开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟和 `rollback`。
+- **命令**：开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟、`rollback` 及以下具名预检退场入口。
   `deploy` 的管理员准备和前进发布适用 [§10.3.3](#1033-标准模板发布的管理员准备与前进发布)。
   `destroy` 继续由部署负责人人工执行。其余运维命令（`publication-status`、`publication-resume`、
   `reconcile-status`、`scanner`、`warm-nodes`、`cache-plan`、`test`）同样由部署负责人人工执行，
@@ -521,7 +534,13 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   3. 本次部署会滚动 API 或 Worker，且部署前只读检查到进行中（submitted 或 processing）的会话执行。
      检查只报告数量，不输出 Session 或 Execution 标识；检查失败按需要批准处理。
   4. [§10.3.3](#1033-标准模板发布的管理员准备与前进发布) 的管理员准备或前进发布。
-- **并发**：同一时间只允许一次部署运行，后续运行排队，不并行写集群。
+- **具名旧预检接收者退场**仅覆盖 #5209 固定的两项 Pod UID。独立 `retirement-plan` 只读验证现行安装、
+  目标、保留依赖和原证据，通过原生制品呈现未决状态。发布负责人取得用户对该具体制品的明确确认后，
+  单独触发 `retirement-apply` 并经过 `production-approval`。Apply 同时回读已确认制品、当前源码、
+  私有环境提交、原生产身份和权限。在原预检结果库保留未决范围及证据指针后，使用 UID 和资源版本
+  前置条件删除具名 Pod。API 响应未知时只回读原 UID，禁止重发。保留其卷、凭据对象、
+  ServiceAccount、NetworkPolicy 和已有证据。独立验收核对退场和保留情况，原操作和原读状态仍未决。
+- **并发**：同一时间只允许一次生产写入运行。部署、回滚、验收和具名退场 Apply 使用同一队列。
 - **回执**：每次运行把 Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
@@ -640,7 +659,7 @@ Codex SDK 的绑定含实际 transport。原始配置 AST 的五字段计算不�
 旧无槽位回执使用原仓库，已有 p1 专仓回执使用 p1 专仓。写锁内补齐使用当次配置归档的前缀指纹。
 新部署在修改槽位前使用私有拉取身份逐一核对目标仓库的十个 manifest digest。
 已安装版本按当次发布回执恢复。生产、保留模板与 PostgreSQL 等共享基础镜像使用原仓库。
-预览构建的自动同步、按运行号补同步以及 p1 镜像回收共用 Registry 写入队列。槽位写手取得部署队列后按准入回执重新核对十个镜像，补齐排队期间被销毁回收的 manifest，再执行 Apply。
+预览构建的自动同步、按运行号补同步以及各槽位的镜像回收共用 Registry 写入队列。槽位写手取得部署队列后按准入回执重新核对十个镜像，补齐排队期间被销毁回收的 manifest，再执行 Apply。
 
 同步 job 运行在 [§10.3](#103-生产部署执行器) 同一 runner controller 管理的另一组临时
 self-hosted runner scale set 上，以固定标签 `agent-infra-mirror` 与部署执行器区分。
@@ -660,14 +679,14 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 
 - 复制必须逐字节保留 manifest，复制后回读 digest 与发布回执一致；会改写 manifest 或重新包装
   index 的工具不能使用。
-- 单个 project 的 Registry 机器账号保存在受保护 Environment Secret 中，只传给镜像复制、写锁内的 p1 镜像补齐和显式销毁后的 p1 清理步骤。
-  复制和补齐需要拉取与推送。清理需要读取及删除目标仓库中具名的 Harbor artifact，执行器将删除目标限定在 p1 专仓和当次安装的 digest。
+- 单个 project 的 Registry 机器账号保存在受保护 Environment Secret 中，只传给镜像复制、写锁内所选槽位的镜像补齐和显式销毁后的清理步骤。
+  复制和补齐需要拉取与推送。清理需要读取及删除目标仓库中具名的 Harbor artifact，执行器将删除目标限定在所选槽位专仓和当次安装的 digest。
   它是本仓库 GitHub 侧唯一的生产相关凭据；同步 workflow 不取得 kubeconfig 或集群 Secret，
   GHCR 只用 workflow 自身的只读 token。
 - 生产 lane 的标准镜像从内部 Registry 按同一 digest 拉取。部署执行器在 `diff` 前核对本次渲染引用的
   每个 digest 都已存在于内部 Registry，缺失即失败，不回退到 GHCR。Custom Agent 镜像的 Registry
   准入不在本节范围。
-- 显式销毁 p1 时，首次尝试在写入前记录当次安装及其保留的 Helm 成功版本实际采用的镜像。清理端核对安装时的物理仓库前缀指纹、镜像名和摘要。重试核对原目标。确认 namespace 已移除后，执行器持有槽位写锁，按该安装的仓库和 digest 回收仅带自身摘要标签的 manifest，并逐项回读。缺少已安装的 p1 专仓引用时，镜像清理为空。生产、保留模板和其他槽位使用各自的仓库。分支替换只清理原槽位的数据。
+- 显式销毁预览槽位时，首次尝试在写入前记录当次安装及其保留的 Helm 成功版本实际采用的镜像。清理端核对安装时的物理仓库前缀指纹、镜像名和摘要。重试核对原目标。确认 namespace 已移除后，执行器持有槽位写锁，按该安装的仓库和 digest 回收仅带自身摘要标签的 manifest，并逐项回读。缺少已安装版本的所选槽位专仓引用时，镜像清理为空。生产、保留模板和其他槽位使用各自的仓库。分支替换只清理原槽位的数据。
 
 ### 10.5 Agents Anywhere HCI 供应方发布
 

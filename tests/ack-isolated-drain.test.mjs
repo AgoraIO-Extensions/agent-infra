@@ -1048,10 +1048,33 @@ test("the maintenance entry reads the adopted catalog using only the supplied Re
 		status: "deployed",
 		version: "31",
 	};
+	const validUntil = Date.now() + 600_000;
+	const candidateTarget = {
+		...target,
+		sourceCommit: recoveryPublication.source,
+	};
 	const candidate = secret(
 		"ack4405-codex-candidate-receipt",
 		"candidate-receipt-uid",
-		{ "receipt.json": b64("{}") },
+		{
+			"receipt.json": b64(
+				JSON.stringify({
+					schemaVersion: 1,
+					status: "passed",
+					architecture: "linux/amd64",
+					binding: {
+						target: candidateTarget,
+						operation: { run: "123", attempt: "1" },
+						imageReference: sdkImage,
+						imageDigest,
+						activeImage: sdkImage.replace(/a{64}$/u, "c".repeat(64)),
+					},
+					modelId: "fixture-model",
+					configurationRevision: "original-catalog",
+					validUntil,
+				}),
+			),
+		},
 	);
 	candidate.data["recovery-adoption.json"] = b64(
 		JSON.stringify({
@@ -1062,12 +1085,12 @@ test("the maintenance entry reads the adopted catalog using only the supplied Re
 			operation: adoption.candidateOperation,
 			requestSha256: digest(JSON.stringify(adoption)),
 			baselineRevision: 30,
-			target: { ...target, sourceCommit: recoveryPublication.source },
+			target: candidateTarget,
 			imageDigest,
 			validationRef,
 			receiptUid: candidate.metadata.uid,
 			receiptSha256: digest(candidate.data["receipt.json"]),
-			validUntil: Date.now() + 600_000,
+			validUntil,
 			manifestSha256: renderedHash(releaseObject.manifest),
 		}),
 	);

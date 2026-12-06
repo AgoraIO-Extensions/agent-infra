@@ -17,8 +17,9 @@ node --test tests/ack-*.test.ts
 
 `worker.executorInstanceStartupApprovedImages` 由环境提供精确 Digest 清单；每条启动批准仍需
 `verificationRef`，清单之外的批准不能渲染。默认空清单不会批准任何镜像。
-`worker.piSessionPlacement` 与 `worker.nativeMetadataGateway.agentCallbacks` 默认保留公共 chart
-已有的 Pi 放置声明与 Agent 回调策略；旧 Worker 环境须显式记录兼容取值，不能据此宣称运行时已升级。
+启用 Session ECI 调度时，chart 使用同一架构配置生成准入策略与 Worker 的放置期望；
+由平台单独维护准入策略的环境也向 Worker 投影该配置。`worker.piSessionPlacement` 仅用于读取旧 values。
+`worker.nativeMetadataGateway.agentCallbacks` 默认保留公共 chart 的 Agent 回调策略，旧 Worker 环境须显式记录兼容取值。
 迁移 Job 可显式提供 deadline 与通用 resources，未提供 resources 时使用对应组件的资源声明。
 
 ## 生产 release 等价核对

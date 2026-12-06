@@ -10,6 +10,7 @@ import {
 import { dirname, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
+import type { MeasurementTuple } from "./preflight-attempts.ts";
 
 type Files = Record<string, string>;
 export type ResultSnapshot = { source: string; capacity: string; files: Files; codexOnly?: true };
@@ -20,6 +21,8 @@ export type ResultStatus = {
 	releaseScoped: boolean;
 	capacityInputSha256: string;
 	files: Files;
+	measurementTuples?: MeasurementTuple[];
+	protectedToolProtocolVersion?: 1;
 	codexOnly?: true;
 };
 
@@ -33,6 +36,8 @@ export function preflightCapacityInputSha256(bytes: Uint8Array, compute?: { agen
 const digest = /^[a-f0-9]{64}$/u;
 const resultFile =
 	/^(?:api\/template-validation-(?:claude|codex|opencode|pi)\.json|worker\/execution-capacity-profiles\.json|evidence\/template-validation\/(?:claude|codex|opencode|pi)\/(?:candidate|preflight)\.json|evidence\/capacity\/[0-9a-f]{64}\.json)$/u;
+// Round up from the 103-tuple compatible ECI plan. The Secret byte limits still apply.
+export const maxPreflightMeasurementBatch = 128;
 const maxSecretBytes = 1024 * 1024;
 const maxUnpackedBytes = 64 * 1024 * 1024;
 
@@ -44,6 +49,8 @@ export function parseStatus(raw: string): ResultStatus {
 		typeof status.retained !== "boolean" ||
 		typeof status.releaseScoped !== "boolean" ||
 		(status.codexOnly !== undefined && status.codexOnly !== true) ||
+		(status.protectedToolProtocolVersion !== undefined && status.protectedToolProtocolVersion !== 1) ||
+		(status.measurementTuples !== undefined && (!Array.isArray(status.measurementTuples) || status.measurementTuples.length > maxPreflightMeasurementBatch)) ||
 		!digest.test(status.capacityInputSha256) ||
 		!status.files ||
 		Array.isArray(status.files) ||
@@ -102,6 +109,7 @@ export function pack(
 	snapshot: ResultSnapshot,
 	previous: ResultSnapshot[],
 	active?: ResultSnapshot,
+	byteLimit = maxSecretBytes,
 ): string {
 	validateSnapshot(snapshot);
 	const keep =
@@ -119,7 +127,7 @@ export function pack(
 		const body = Buffer.from(JSON.stringify(snapshots));
 		if (body.length <= maxUnpackedBytes) {
 			const bytes = gzipSync(body);
-			if (bytes.length <= maxSecretBytes) return bytes.toString("base64");
+			if (bytes.length <= byteLimit) return bytes.toString("base64");
 		}
 		snapshots.pop();
 	}

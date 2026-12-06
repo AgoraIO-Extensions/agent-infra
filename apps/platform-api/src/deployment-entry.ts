@@ -442,6 +442,8 @@ const fileDeployment =
 	await createProductionPlatformFileDeploymentFromEnvironmentV1({
 		resolveActor: (actorId) => browser.resolveCurrentIdentity(actorId),
 	});
+export const previewFileSdkCredentialsVerified =
+	fileDeployment?.previewFileSdkCredentialsVerified === true;
 
 function assembleManualStandardTemplateReleaseApp() {
 	if (standardTemplateReleaseInput === undefined) return undefined;

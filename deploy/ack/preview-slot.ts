@@ -8,3 +8,11 @@ export function previewSlot(value: unknown = "p1"): PreviewSlot {
 	if (isPreviewSlot(value)) return value;
 	throw new Error("PREVIEW_SLOT_INVALID");
 }
+
+export function previewNamespace(slot: PreviewSlot) {
+	return "agent-infra-preview-" + slot;
+}
+
+export function matchesInstalledPreviewSlot(value: unknown, slot: PreviewSlot) {
+	return value === slot || (slot === "p1" && value === undefined);
+}

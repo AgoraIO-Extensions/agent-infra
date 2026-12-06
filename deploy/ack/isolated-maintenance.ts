@@ -18,8 +18,11 @@ import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
 
 import {
-	candidateReceiptName, recoveryAdoptionAttemptKey, claimRecoveryCandidate, publishRecoveryCandidate, RecoveryCandidateError, recoveryPublication,
+	candidateReceiptName, recoveryAdoptionAttemptKey, assertRecoveryCandidateVacant, claimRecoveryCandidate, publishRecoveryCandidate, RecoveryCandidateError, recoveryPublication,
+	type RecoveryQualificationIntent,
 } from "./isolated-recovery-candidate.ts";
+
+import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, readQualificationScope, verifyQualificationWindow } from "./isolated-recovery-qualification.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const namespace = "ack-community-m1-4405";
@@ -54,6 +57,8 @@ type Inputs = {
 	app: Publication;
 	codex: Publication;
 	workerConfiguration: { name: string; sha256: string };
+	recoveryQualification?: Record<string, unknown>;
+	recoveryQualificationIntent?: RecoveryQualificationIntent;
 	repair: {
 		revision: number;
 		helmHistoryRetained?: boolean;
@@ -360,15 +365,32 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			"--kubeconfig", kubeconfig, "--namespace", namespace, "--request-timeout=30s", ...args,
 		], { timeout });
 		const get = (...args: string[]) => JSON.parse(kube(["get", ...args, "-o", "json"]));
+		const recovery = selected === "qualify-codex-recovery";
+		const cluster = recovery ? get("namespace", "kube-system") : undefined;
+		const installed = recovery ? get("namespace", namespace) : undefined;
+		if (recovery) requireValue(
+			cluster?.kind === "Namespace" && cluster.metadata?.name === "kube-system" &&
+			typeof cluster.metadata.uid === "string" && cluster.metadata.uid.length > 0 && !cluster.metadata.deletionTimestamp &&
+			installed?.kind === "Namespace" && installed.metadata?.name === namespace &&
+			typeof installed.metadata.uid === "string" && installed.metadata.uid.length > 0 && !installed.metadata.deletionTimestamp &&
+			typeof installed.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === "string" &&
+			installed.metadata.labels["agent-infra.agora.io/bootstrap-id"].length > 0, "TARGET_MISMATCH");
 		const secret = get("secret", inputSecret);
 		requireValue(secret.metadata?.namespace === namespace && secret.metadata.name === inputSecret, "PRIVATE_INPUT_UNAVAILABLE");
 		const inputs = parseInputs(secretBytes(secret, "maintenance.json"));
-		const recovery = selected === "qualify-codex-recovery";
+		let recoveryImages: ReturnType<typeof officialPublication> | undefined;
+		const readRecoveryImages = () => recoveryImages ??=
+			officialPublication(recoveryPublication, mkdtempSync(join(directory, "recovery-publication-")), run);
+		const officialCandidateDigest = async () => {
+			const image = (await readRecoveryImages()).get("agent-runtime-codex");
+			requireValue(image && image.source === `${ghcr}/agent-runtime-codex@${image.digest}`, "RECOVERY_IMAGE_MISMATCH");
+			return image.digest;
+		};
 		const recoveryJob = recovery && secret.data?.["codex-recovery-job.json"];
 		const operation = { run: env.GITHUB_RUN_ID ?? "", attempt: env.GITHUB_RUN_ATTEMPT ?? "" };
 		if (recovery) requireValue(recoveryJob && numberPattern.test(operation.run) && numberPattern.test(operation.attempt),
 			"RECOVERY_INPUT_INVALID");
-		assertTarget(inputs.target, inputs.codex.source, get("namespace", "kube-system"), get("namespace", namespace));
+		assertTarget(inputs.target, inputs.codex.source, cluster ?? get("namespace", "kube-system"), installed ?? get("namespace", namespace));
 		if (drain) {
 			const { assertCoreDrainPublication, coreDrainCatalogReader, readCoreDrainSupply, runCoreDrain } = await import("./isolated-core-drain.ts");
 			const scope = (args: string[], input?: string, timeout?: number) => run("kubectl", [
@@ -396,7 +418,8 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 					const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"));
 					const adopted = await originalCodexRecoveryStatus({
 						request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
-						successorState: "present", installed: baseline,
+						approvedIntent: inputs.recoveryQualificationIntent, officialCandidateDigest,
+						observeSuccessor: () => ({ successorState: "present", installed: baseline }),
 						get: (...args) => args[0] === "secret" && args[1] === candidateReceiptName ? receipt : get(...args),
 						kubectl: coreDrainCatalogReader(secretBytes(secret, "core-drain-catalog-pod.json"), get, scope),
 					}).catch(error => {
@@ -407,7 +430,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 					assertCoreDrainPublication(adopted.status);
 					requireValue("observedRevision" in adopted && adopted.observedRevision === baseline.record.version, "DRAIN_ADOPTION_DRIFT");
 					const app = await officialPublication(inputs.app, directory, run);
-					const codex = await officialPublication(recoveryPublication, mkdtempSync(join(directory, "drain-publication-")), run);
+					const codex = await readRecoveryImages();
 					const declared = documents(baseline.record.manifest);
 					const live = Object.values(deployments).map(([name]) => get("deployment", name));
 					const binding = assertMaintenanceImages(inputs, app, codex, declared, live);
@@ -424,10 +447,13 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		if (selected === "codex-recovery-status") {
 			const { originalCodexRecoveryStatus, readRecoveryAdoptionRequest } = await import("./isolated-recovery-adoption.ts");
 			const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"));
-			const successorState = readHelmSuccessor(kube, 30);
 			report.stdout(JSON.stringify(await originalCodexRecoveryStatus({
-				request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory, successorState,
-				installed: successorState === "present" ? readStoredRevision(get, 31) : undefined,
+				request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
+				approvedIntent: inputs.recoveryQualificationIntent, officialCandidateDigest,
+				observeSuccessor: () => {
+					const successorState = readHelmSuccessor(kube, 30);
+					return { successorState, installed: successorState === "present" ? readStoredRevision(get, 31) : undefined };
+				},
 				get, kubectl: (args, input) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], { input, timeout: 330_000 }),
 			})));
 			return;
@@ -523,7 +549,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		}
 		const adopting = selected === "plan-codex-recovery" || selected === "adopt-codex-recovery";
 		const candidate = recovery || adopting
-			? (await officialPublication(recoveryPublication, mkdtempSync(join(directory, "recovery-publication-")), run)).get("agent-runtime-codex")
+			? (await readRecoveryImages()).get("agent-runtime-codex")
 			: initial.codexImage;
 		requireValue(candidate && candidate.source === `${ghcr}/agent-runtime-codex@${candidate.digest}` &&
 			(!recovery || candidate.digest !== initial.codexImage.digest), "RECOVERY_IMAGE_MISMATCH");
@@ -539,6 +565,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 				const result = await recoverOriginalCodex({
 					operation: selected === "plan-codex-recovery" ? "plan" : "adopt",
 					executorSource: env.GITHUB_SHA!, request, target, directory, imageDigest: candidate.digest, activeImage: initial.codexImage.source,
+					approvedIntent: inputs.recoveryQualificationIntent,
 					previous: readRelease(30), get, readRelease,
 					kubectl: (args, input) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], { input, timeout: 330_000 }),
 					helm: (dryRun, values, expectedHash) => JSON.parse(run("helm", [
@@ -584,34 +611,77 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			schemaVersion: 1, commitSha: target.sourceCommit, platform: "linux/amd64",
 			images: { codex: { repository: ghcr + "/agent-runtime-codex", digest: candidate.digest } },
 		}));
-		const jobPath = privateFile("codex-job.json", JSON.stringify({
+		const grantPrivateKeyFile = join(directory, "grant-key");
+		const runtimeServiceTokenFile = join(directory, "service-token");
+		const relayKeyFile = join(directory, "relay-key");
+		const preflightJob = {
 			...JSON.parse(secretBytes(secret, recovery ? "codex-recovery-job.json" : "codex-job.json").toString("utf8")), kubeconfig,
-			worktree: root, outputDirectory: directory,
-			grantPrivateKeyFile: privateFile("grant-key", secretBytes(secret, "grant-key")),
-			runtimeServiceTokenFile: privateFile("service-token", secretBytes(secret, "service-token")),
-			relayKeyFile: privateFile("relay-key", secretBytes(secret, "relay-key")),
-		}));
+			worktree: root, outputDirectory: directory, grantPrivateKeyFile, runtimeServiceTokenFile, relayKeyFile,
+		};
+		const readCandidateReceipt = () => get("secret", candidateReceiptName);
+		let candidateWrites = 0;
+		const writeCandidatePatch = (patch: unknown) => void kube(["patch", "secret", candidateReceiptName, "--type=json",
+			"--patch-file", privateFile(`receipt-patch-${++candidateWrites}.json`, JSON.stringify(patch)), "-o", "name"]);
+		const qualificationKube = (args: string[], input?: string) => run("kubectl", [
+			"--kubeconfig", kubeconfig, "--namespace", namespace, "--request-timeout=30s", ...args,
+		], { input });
+		const qualificationScope = recovery ? readQualificationScope(inputs.recoveryQualification!) : undefined;
+		const candidateBinding = {
+			target, operation, imageReference: candidate.source, imageDigest: candidate.digest,
+			activeImage: initial.codexImage.source, qualificationScope: qualificationScope?.binding, intent: inputs.recoveryQualificationIntent,
+		};
+		let scopeFile: string | undefined;
+		let claim: ReturnType<typeof claimRecoveryCandidate> | undefined;
+		let guardStamps: string[][] | undefined;
+		const materializeCredentials = () => {
+			privateFile("grant-key", secretBytes(secret, "grant-key"));
+			privateFile("service-token", secretBytes(secret, "service-token"));
+			privateFile("relay-key", secretBytes(secret, "relay-key"));
+		};
+		if (!qualificationScope) materializeCredentials();
+		else {
+			const { approved } = qualificationScope;
+			requireValue(approved.actor === qualificationActor(env) && isDeepStrictEqual(approved.target, target) &&
+				qualificationScope.imageReference === candidate.source, "QUALIFICATION_SCOPE_INVALID");
+			assertRecoveryCandidateVacant(readCandidateReceipt, candidateBinding, approved.receiptUid);
+		}
+		const { qualificationDryRunObjects } = await import("./template-model-preflight.mjs");
+		const qualification = qualificationScope && {
+			scope: qualificationScope,
+			beforeCredentialRead: (validatedJob: RecordValue) => {
+				const { approved } = qualificationScope;
+				guardStamps = verifyQualificationWindow(qualificationScope, qualificationKube,
+					qualificationDryRunObjects(validatedJob, qualificationScope), {
+						secrets: [inputSecret, inputs.workerConfiguration.name, historyName(initial.boundRevision), historyName(initial.boundRevision + 1)],
+						deployments: Object.values(deployments).map(([name]) => name),
+					});
+				assertSuccessorNotFound(assertCurrent(initial));
+				assertQualificationJob(qualificationScope, validatedJob);
+				requireValue(isDeepStrictEqual(qualificationGuardStamps(qualificationScope, qualificationKube), guardStamps), "QUALIFICATION_GUARD_UNVERIFIED");
+				qualificationAbsence(qualificationScope, qualificationKube);
+				claim = claimRecoveryCandidate({
+					...candidateBinding, expectedUid: approved.receiptUid,
+					read: readCandidateReceipt, patch: writeCandidatePatch, beforePatch: () => assertQualificationFresh(qualificationScope),
+				});
+				assertQualificationFresh(qualificationScope);
+				scopeFile = privateFile("qualification-scope.json", JSON.stringify({ approved, claim, guardStamps }));
+				materializeCredentials();
+			},
+		};
+		const jobPath = privateFile("codex-job.json", JSON.stringify(preflightJob));
 		const list = privateFile("template-jobs.json", JSON.stringify({ schemaVersion: 1, jobs: [jobPath] }));
 		const { prepareTemplatePreflight } = await import("./prepare-template-preflight.ts");
 		const [job] = await prepareTemplatePreflight(list, templateManifest, directory, root, target.sourceCommit,
-			kubeconfig, namespace, targetFile, { trustedTrialTarget: targetFile }, initial.manifest);
-		requireValue(job, "QUALIFICATION_INPUT");
+			kubeconfig, namespace, targetFile, { trustedTrialTarget: targetFile, qualification }, initial.manifest);
+		requireValue(job && (!recovery || scopeFile && claim), "QUALIFICATION_INPUT");
 
 		assertSuccessorNotFound(assertCurrent(initial));
-		const readCandidateReceipt = () => get("secret", candidateReceiptName);
-		const writeCandidatePatch = (patch: unknown) => void kube(["patch", "secret", candidateReceiptName, "--type=json",
-			"--patch-file", privateFile(`receipt-patch-${++candidateWrites}.json`, JSON.stringify(patch)), "-o", "name"]);
-		let candidateWrites = 0;
-		const claim = recovery ? claimRecoveryCandidate({
-			target, operation, imageReference: candidate.source, imageDigest: candidate.digest,
-			activeImage: initial.codexImage.source, read: readCandidateReceipt, patch: writeCandidatePatch,
-		}) : undefined;
 		run(process.execPath, [fileURLToPath(new URL("./template-model-preflight.mjs", import.meta.url)), job,
 			recovery ? "--codex-recovery-candidate" : "--codex-trial"], {
 			// The template tool owns readiness, measurement and cleanup deadlines.
 			timeout: 0,
 			env: { ...env, ACK_SOURCE_SHA: target.sourceCommit, ACK_TRUSTED_TRIAL_TARGET_FILE: targetFile, ACK_TEMPLATE_IMAGE_MANIFEST: templateManifest,
-				...(recovery && { ACK_4405_ACTIVE_CODEX_IMAGE: initial.codexImage.source }) },
+				...(recovery && { ACK_4405_ACTIVE_CODEX_IMAGE: initial.codexImage.source, ACK_4405_QUALIFICATION_SCOPE_FILE: scopeFile }) },
 		});
 		const result = recovery ? assertCurrent(initial) : read();
 		if (recovery) assertSuccessorNotFound(result);
@@ -627,9 +697,15 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			Number.isSafeInteger(measurement.modelOperationCount) && measurement.modelOperationCount > 0 &&
 			Number.isSafeInteger(measurement.completedAt) && Number.isSafeInteger(measurement.submittedAt) &&
 			measurement.completedAt >= measurement.submittedAt, "QUALIFICATION_READBACK");
-		if (claim) await publishRecoveryCandidate({
-			claim, job: measuredJob, read: readCandidateReceipt, patch: writeCandidatePatch,
-		});
+		if (claim && qualificationScope) {
+			assertQualificationJob(qualificationScope, measuredJob);
+			requireValue(isDeepStrictEqual(qualificationGuardStamps(qualificationScope, qualificationKube), guardStamps), "QUALIFICATION_GUARD_UNVERIFIED");
+			qualificationAbsence(qualificationScope, qualificationKube);
+			await publishRecoveryCandidate({
+				claim, job: measuredJob, read: readCandidateReceipt, patch: writeCandidatePatch,
+				beforePatch: () => assertQualificationFresh(qualificationScope),
+			});
+		}
 		safeReceipt(report, env, selected, inputs, result, observeSuccessor(result), {
 			...(claim && { candidateSource: target.sourceCommit, candidateDigest: candidate.digest, receipt: "delivered" }),
 			modelOperationCount: measurement.modelOperationCount, durationMs: measurement.completedAt - measurement.submittedAt,
@@ -651,7 +727,9 @@ export async function runMaintenance(
 		// Child errors and malformed private input may contain credentials or resource bodies.
 		const safeDrainError = error instanceof Error && coreDrainCommands.has(env.ACK_4405_COMMAND ?? "") &&
 			/^ACK_4405_(?:DRAIN_|BASELINE_OBJECT_)[A-Z_]+$/u.test(error.message);
-		report.stderr(error instanceof MaintenanceError || error instanceof RecoveryCandidateError || safeDrainError
+		const safeQualificationError = error instanceof Error && env.ACK_4405_COMMAND === "qualify-codex-recovery" &&
+			/^ACK_4405_(?:QUALIFICATION_(?:SCOPE_INVALID|WINDOW_EXPIRED|RESOURCE_OCCUPIED|GUARD_UNVERIFIED|PERMISSION_UNVERIFIED)|CANDIDATE_(?:SLOT_(?:INVALID|CHANGED)|INTENT_INVALID))$/u.test(error.message);
+		report.stderr(error instanceof MaintenanceError || error instanceof RecoveryCandidateError || safeDrainError || safeQualificationError
 			? error.message : "ACK_4405_MAINTENANCE_FAILED");
 		return 1;
 	}
