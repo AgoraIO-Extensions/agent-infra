@@ -216,6 +216,19 @@ function pullFinding(pull, context, now, { blocker, diagnosis } = {}) {
 	};
 }
 
+// registrarSessions() is who hears about a failing deploy chain: the session
+// that registered the blocker when it owns an open Issue (a dispatched Agent
+// does not), otherwise the owner of the first Issue that waits on it.
+function registrarSessions(record, context) {
+	const live = (id) => ["active", "idle"].includes(context.sessionStatus(id));
+	const owning = Object.values(context.owners).some(
+		(item) => item?.session === record.session,
+	);
+	if (record.session && owning && live(record.session)) return [record.session];
+	const first = context.owners[(record.waiting ?? [])[0]]?.session;
+	return first && live(first) ? [first] : [];
+}
+
 function waiterSessions(record, context) {
 	const sessions = new Set();
 	for (const issue of record.waiting ?? []) {
@@ -431,7 +444,7 @@ function blockerFinding(record, context, now) {
 					`发布 Agent 按 \`node deploy/release/queue-status.mjs --target ${target}\` 的结论修复部署链`,
 				],
 			),
-			sessions,
+			sessions: registrarSessions(record, context),
 			human: false,
 		};
 	}
