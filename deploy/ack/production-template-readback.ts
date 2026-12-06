@@ -259,13 +259,26 @@ export function observeOriginalCleanup(
 
 type Readback = { observed?: OriginalObservation; cleanup?: string; cleanupPending?: true };
 
-/** An eligible later Plan can observe the original without writing or retiring it. */
-export function hasOriginalRecoverableEvidence(attempt: PreflightAttempt, read: (attempt: PreflightAttempt, retire: boolean) => Readback) {
-	if (attempt.receiverProbe?.terminal) return false;
-	const evidence = read(attempt, false);
-	if (!attempt.submission && attempt.receiverProbe && !attempt.receiverProbe.denialSha256) return !!evidence.observed;
-	return Boolean(attempt.submission && (evidence.cleanup || evidence.cleanupPending || evidence.observed?.success ||
-		evidence.observed?.status === "failed" || evidence.observed?.status === "cancelled"));
+type OriginalAction = { kind: "ready" | "unknown" | "failed" } |
+	{ kind: "probe"; actual: SubmissionIdentity; observed: OriginalObservation } |
+	{ kind: "measurement"; submission: NonNullable<PreflightAttempt["submission"]>; readback: Readback };
+
+function originalAction(attempt: PreflightAttempt, read: (attempt: PreflightAttempt, retire: boolean) => Readback,
+	phase: "plan" | "apply"): OriginalAction {
+	const { submission, receiverProbe } = attempt;
+	const terminal = submission?.terminal ?? receiverProbe?.terminal;
+	if (terminal?.outcome === "failed" || terminal?.outcome === "cancelled") return { kind: "failed" };
+	if (receiverProbe?.terminal) return { kind: "unknown" };
+	if (attempt.preSubmitFailure || submission?.cleanup) return { kind: "ready" };
+	if (submission) {
+		const readback = read(attempt, phase === "apply" && !!submission.evidence);
+		return { kind: "measurement", submission, readback };
+	}
+	if (receiverProbe && !receiverProbe.denialSha256) {
+		const { observed } = read(attempt, false);
+		if (observed) return { kind: "probe", actual: receiverProbe.actual, observed };
+	}
+	return { kind: "unknown" };
 }
 
 type BatchResult = "ready" | "original-failed" | "original-unknown" | "legacy-unconfirmed" | "reconcile-only";
@@ -281,21 +294,27 @@ export async function reconcileProductionPreflightBatch(input: {
 	const unverified: MeasurementTuple[] = [];
 	let unresolved: BatchResult | undefined;
 	let canRecover = false;
-	for (const tuple of tuples) {
-		const result = await store.read(tuple);
-		if (result.status === "legacy-unverified") unverified.push(tuple);
-		if (result.status === "legacy-unknown") unresolved ??= "legacy-unconfirmed";
-		if (result.status !== "existing") continue;
-		const { attempt } = result;
-		if (attempt.submission?.terminal?.outcome === "failed" || attempt.submission?.terminal?.outcome === "cancelled" || attempt.receiverProbe?.terminal) {
-			unresolved = "original-failed";
-			continue;
-		}
-		if (attempt.preSubmitFailure || attempt.submission?.cleanup) continue;
+	// Decode and validate the whole protected snapshot before reading any original Runtime.
+	for (const { tuple, record } of await store.readBatch(tuples)) {
+		if (record.status === "legacy-unverified") unverified.push(tuple);
+		if (record.status === "legacy-unknown") unresolved ??= phase === "plan" ? "original-unknown" : "legacy-unconfirmed";
+		if (record.status !== "existing") continue;
+		const { attempt } = record;
 		const read = (original: PreflightAttempt, retire: boolean) => input.read(tuple, original, retire);
 		if (phase === "plan") {
-			if (hasOriginalRecoverableEvidence(attempt, read)) canRecover = true;
-			else unresolved ??= "original-unknown";
+			const action = originalAction(attempt, read, phase);
+			if (action.kind === "probe") {
+				canRecover = true;
+				unresolved ??= "original-unknown";
+			}
+			if (action.kind === "failed") unresolved = "original-failed";
+			if (action.kind === "unknown") unresolved ??= "original-unknown";
+			if (action.kind === "measurement") {
+				const { observed, cleanup, cleanupPending } = action.readback;
+				if (cleanup || cleanupPending || observed?.success || observed?.status === "failed" ||
+					observed?.status === "cancelled") canRecover = true;
+				else unresolved ??= "original-unknown";
+			}
 		} else {
 			const state = await reconcileOriginalMeasurement(input.appDirectory, tuple, attempt, store, read);
 			if (state === "failed") unresolved = "original-failed";
@@ -316,25 +335,20 @@ export async function reconcileOriginalMeasurement(
 	appDirectory: string, tuple: MeasurementTuple, attempt: PreflightAttempt, store: ReturnType<typeof createPreflightAttemptStore>,
 	read: (attempt: PreflightAttempt, retire: boolean) => Readback,
 ) {
-	const submission = attempt.submission;
-	if (!submission) {
-		const probe = attempt.receiverProbe;
-		if (!probe || probe.denialSha256) return "unknown";
-		if (probe.terminal) return "failed";
-		const { observed } = read(attempt, false);
-		if (!observed) return "unknown";
-		const { actual } = probe;
+	const action = originalAction(attempt, read, "apply");
+	if (action.kind === "probe") {
+		const { actual, observed } = action;
 		const evidenceSha256 = createHash("sha256").update(JSON.stringify([actual.podUid, actual.operationId,
 			actual.requestDigest, actual.recovery?.runtimeOperationDigest, observed.hostSessionRef])).digest("hex");
-		const terminal = observed.status === "failed" || observed.status === "cancelled" ? {
+		const terminal = observed.status === "running" ? undefined : {
 			outcome: observed.status, evidenceRef: "terminal-probe-result", evidenceSha256: originalObservationDigest(observed, actual),
-		} : undefined;
+		};
 		await store.recordOriginalProbeObservation(tuple, attempt.reservationRef, actual,
 			{ hostSessionRef: observed.hostSessionRef, evidenceSha256 }, terminal);
-		return terminal ? "failed" : "unknown";
+		return terminal && terminal.outcome !== "completed" ? "failed" : "unknown";
 	}
-	if (submission.terminal?.outcome === "failed" || submission.terminal?.outcome === "cancelled") return "failed";
-	const readback = read(attempt, !!submission.evidence);
+	if (action.kind !== "measurement") return action.kind;
+	const { submission, readback } = action;
 	if (readback.cleanup) {
 		await store.recordCleanupEvidence(tuple, submission.ref, readback.cleanup);
 		return "ready";

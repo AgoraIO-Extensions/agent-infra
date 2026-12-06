@@ -83,7 +83,8 @@ type Submission = {
 	evidence?: MeasurementEvidence; cleanup?: string; failure?: string; terminal?: FailedSubmission | CompletedSubmission;
 };
 type PreSubmitFailure = { authorityRef: string; evidenceSha256: string };
-type ReceiverProbe = { actual: SubmissionIdentity; denialSha256?: string; accepted?: Acceptance; terminal?: FailedSubmission };
+type ProbeTerminal = FailedSubmission | Omit<CompletedSubmission, "archiveSha256">;
+type ReceiverProbe = { actual: SubmissionIdentity; denialSha256?: string; accepted?: Acceptance; terminal?: ProbeTerminal };
 export type PreflightAttempt = { reservationRef: string; origin: Origin; receiverProbe?: ReceiverProbe; submission?: Submission; preSubmitFailure?: PreSubmitFailure };
 type Attempt = PreflightAttempt;
 export type LegacyMeasurementEvidence = {
@@ -253,6 +254,11 @@ function validateTerminalFailure(value: FailedSubmission) {
 	assert(Object.keys(value).length === 3, "PREFLIGHT_ATTEMPT_TERMINAL_INVALID");
 }
 
+function validateProbeTerminal(value: ProbeTerminal) {
+	validFields(value, { outcome: /^(?:completed|failed|cancelled)$/u, evidenceRef: reference, evidenceSha256: sha256 });
+	assert(Object.keys(value).length === 3, "PREFLIGHT_ATTEMPT_TERMINAL_INVALID");
+}
+
 function validateCompletion(value: CompletedSubmission) {
 	validFields(value, { outcome: /^completed$/u, evidenceRef: reference, evidenceSha256: sha256 });
 	if (value.archiveSha256 !== undefined) validFields(value, { archiveSha256: sha256 });
@@ -287,7 +293,7 @@ function validateAttempt(attempt: Attempt) {
 			(denialSha256 === undefined || sha256.test(denialSha256)) &&
 			(!(submission || preSubmitFailure) || denialSha256), "PREFLIGHT_ATTEMPT_STORE_INVALID");
 		if (accepted) validateAcceptance(accepted);
-		if (terminal) validateTerminalFailure(terminal);
+		if (terminal) validateProbeTerminal(terminal);
 	}
 	if (preSubmitFailure) validatePreSubmitFailure(preSubmitFailure);
 	if (submission) {
@@ -434,6 +440,10 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 		async read(tuple: MeasurementTuple) {
 			return lookup((await load()).records, measurementTupleKey(tuple), tuple);
 		},
+		async readBatch(tuples: MeasurementTuple[]) {
+			const { records } = await load();
+			return tuples.map(tuple => ({ tuple, record: lookup(records, measurementTupleKey(tuple), tuple) }));
+		},
 		async archivedMeasurements() { return unpack((await load()).data["results.gz"]); },
 		async recordLegacyCutover(bindings: { tuple: MeasurementTuple; evidence: LegacyResolution }[],
 			ranges: { scope: UnknownRange; evidence: Pick<LegacyResolution, "boundaryRef" | "evidenceSha256" | "history"> }[]) {
@@ -547,9 +557,9 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 			});
 		},
 		async recordOriginalProbeObservation(tuple: MeasurementTuple, reservationRef: string, actual: SubmissionIdentity,
-			accepted: Acceptance, terminal?: FailedSubmission) {
+			accepted: Acceptance, terminal?: ProbeTerminal) {
 			validateAcceptance(accepted);
-			if (terminal) validateTerminalFailure(terminal);
+			if (terminal) validateProbeTerminal(terminal);
 			await mutate(measurementTupleKey(tuple), record => {
 				const probe = record?.attempt?.receiverProbe;
 				assert(record?.attempt?.reservationRef === reservationRef && probe && isDeepStrictEqual(probe.actual, actual) &&

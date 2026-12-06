@@ -1010,7 +1010,8 @@ function readOriginalProductionMeasurement(context: Context, tuple: MeasurementT
 		}
 		return { observed: observeOriginalMeasurement(reader, kube, tuple, attempt) } as const;
 	} catch {
-		throw new DeployError("DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED", "the original protected measurement cannot be read under its original binding");
+		// This read belongs to one verified CAS record. Storage and CAS failures are handled outside it.
+		return {};
 	}
 }
 

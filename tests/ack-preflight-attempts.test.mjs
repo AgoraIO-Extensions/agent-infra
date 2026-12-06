@@ -31,9 +31,9 @@ import {
 	protectedRuntimeAuthorization,
 } from "../deploy/ack/production-template-measurement.ts";
 import {
-	hasOriginalRecoverableEvidence,
 	observeOriginalMeasurement,
 	reconcileOriginalMeasurement,
+	reconcileProductionPreflightBatch,
 } from "../deploy/ack/production-template-readback.ts";
 import {
 	measurementTupleForPreflightJob,
@@ -630,7 +630,7 @@ test("a legacy attempt with a known origin keeps its pointer for read-only recon
 	});
 });
 
-for (const outcome of ["failed", "cancelled"])
+for (const outcome of ["failed", "cancelled", "completed"])
 	test(`original probe acceptance and ${outcome} survive a lost CAS response`, async () => {
 		const fixture = secret();
 		const first = createPreflightAttemptStore(fixture.request);
@@ -663,7 +663,16 @@ for (const outcome of ["failed", "cancelled"])
 			assert.deepEqual(original.receiverProbe.actual, actual);
 			return { observed: { hostSessionRef: "verified-original-host", status } };
 		};
-		assert.equal(hasOriginalRecoverableEvidence(before, read("running")), true);
+		const plan = (readback) =>
+			reconcileProductionPreflightBatch({
+				phase: "plan",
+				tuples: [tuple],
+				appDirectory: "unused",
+				store: workflow,
+				read: (_, attempt, retire) => readback(attempt, retire),
+				checkCutover: () => assert.fail("cannot verify new sends here"),
+			});
+		assert.equal(await plan(read("running")), "reconcile-only");
 		assert.deepEqual((await workflow.read(tuple)).attempt, before);
 		assert.equal(
 			await reconcileOriginalMeasurement(
@@ -680,6 +689,7 @@ for (const outcome of ["failed", "cancelled"])
 			accepted.receiverProbe.accepted.hostSessionRef,
 			"verified-original-host",
 		);
+		const outcomeResult = outcome === "completed" ? "unknown" : "failed";
 		fixture.loseNextPatchResponse();
 		assert.equal(
 			await reconcileOriginalMeasurement(
@@ -689,7 +699,7 @@ for (const outcome of ["failed", "cancelled"])
 				workflow,
 				read(outcome),
 			),
-			"failed",
+			outcomeResult,
 		);
 		const settled = (await workflow.read(tuple)).attempt;
 		assert.equal(settled.receiverProbe.terminal.outcome, outcome);
@@ -707,8 +717,15 @@ for (const outcome of ["failed", "cancelled"])
 				workflow,
 				() => assert.fail("known terminal needs no new authorization"),
 			),
-			"failed",
+			outcomeResult,
 		);
+		assert.equal(
+			await plan(() =>
+				assert.fail("terminal fact does not require original authorization"),
+			),
+			outcome === "completed" ? "original-unknown" : "original-failed",
+		);
+		assert.deepEqual((await workflow.read(tuple)).attempt, settled);
 		assert.equal(
 			(
 				await workflow.prepare(tuple, {
@@ -1555,8 +1572,18 @@ test(
 	(t) => exerciseKindRecovery(t, "cancelled", false),
 );
 
-async function exerciseKindRecovery(t, status, withOldReceiver) {
-	const probeOnly = status !== "completed";
+test(
+	"protected Apply saves original probe completion without authorizing adoption or another send",
+	kindRecoveryOptions,
+	(t) => exerciseKindRecovery(t, "completed", false, true),
+);
+
+async function exerciseKindRecovery(
+	t,
+	status,
+	withOldReceiver,
+	probeOnly = status !== "completed",
+) {
 	const proofDirectory = realpathSync(
 		mkdtempSync(join(tmpdir(), "mixed-preflight-plan-")),
 	);
@@ -1956,16 +1983,36 @@ async function exerciseKindRecovery(t, status, withOldReceiver) {
 	);
 	const beforePlan = version();
 	if (probeOnly) {
-		assert.equal((await child("plan")).stdout, "ready");
+		assert.equal((await child("plan")).stdout, "reconcile-only");
 		assert.equal(version(), beforePlan);
-		assert.equal((await child("apply")).stdout, "original-failed");
+		const blocked =
+			status === "completed" ? "original-unknown" : "original-failed";
+		assert.equal((await child("apply", true)).stdout, blocked);
 		const after = (await durable.read(target)).attempt;
 		assert.equal(after.receiverProbe.accepted.hostSessionRef, hostSessionRef);
 		assert.equal(after.receiverProbe.terminal.outcome, status);
 		assert.equal(after.submission, undefined);
 		const afterApply = version();
-		assert.equal((await child("plan")).stdout, "original-failed");
+		kube([
+			"exec",
+			name,
+			"--",
+			"node",
+			"-e",
+			`const fs = require('node:fs');
+			const file = process.argv[1] + '/host.json';
+			const host = JSON.parse(fs.readFileSync(file));
+			const authority = host.sessions[process.argv[2]].executionAuthorities[process.argv[3]];
+			authority.expiresAt = Date.now() - 1;
+			fs.writeFileSync(file, JSON.stringify(host));`,
+			directory,
+			hostSessionRef,
+			operationId,
+		]);
+		assert.equal((await child("plan")).stdout, blocked);
+		assert.equal((await child("plan")).stdout, blocked);
 		assert.equal(version(), afterApply);
+		assert.deepEqual((await durable.read(target)).attempt, after);
 		assert.equal(requests, 1);
 		return;
 	}
@@ -2205,6 +2252,20 @@ test("a full or unreadable Secret yields no new intent or send authority", async
 		unreadable.prepare(tuple, origin),
 		/credentials unavailable/u,
 	);
+	for (const phase of ["plan", "apply"])
+		await assert.rejects(
+			reconcileProductionPreflightBatch({
+				phase,
+				tuples: [tuple],
+				appDirectory: "unused",
+				store: unreadable,
+				read: () =>
+					assert.fail("cannot read originals without the protected ledger"),
+				checkCutover: () =>
+					assert.fail("cannot open eligibility without the protected ledger"),
+			}),
+			/credentials unavailable/u,
+		);
 });
 
 test("an eligible target reserves final evidence space before starting its worker", async () => {

@@ -46,6 +46,7 @@ import {
 	sourceNeeds,
 	summaryMarkdown,
 } from "../deploy/ack/production-deploy.ts";
+import { protectedRuntimeAuthorization } from "../deploy/ack/production-template-measurement.ts";
 import {
 	restoreSecretBaseline,
 	syncSecretBaseline,
@@ -627,7 +628,7 @@ const retained = ${
 		};
 console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync(new URL("../.current", import.meta.url)), current, retained,
   capacityInputSha256: "${preflightCapacityInputSha256(Buffer.from(capacity), acsSession ? { agent: "eci", session: "acs" } : undefined)}", ...(${acsSession} && {codexOnly:true}), releaseScoped: false, files,
-  protectedToolProtocolVersion: 1, measurementTuples: ${JSON.stringify([fixtureMeasurementTuple])} }));
+  protectedToolProtocolVersion: 1, measurementTuples: process.env.ORIGINAL_PROBE_TUPLES ? JSON.parse(process.env.ORIGINAL_PROBE_TUPLES) : ${JSON.stringify([fixtureMeasurementTuple])} }));
 `,
 	);
 	const liveConfiguration = {
@@ -970,6 +971,11 @@ case "$*" in
     if [[ "\${CORRUPT_BASELINE_READBACK:-}" == 1 ]]; then node -e 'const fs=require("node:fs"), f=process.argv[1], s=JSON.parse(fs.readFileSync(f)); s.data["files.gz"]=require("node:zlib").gzipSync("{}").toString("base64"); fs.writeFileSync(f,JSON.stringify(s));' ${JSON.stringify(clusterBaseline)}; fi ;;
 
   *"auth whoami -o json"*) printf '%s' '{"status":{"userInfo":{"username":"fixture-deployer","groups":["fixture-deploy"]}}}' ;;
+  *"auth can-i get pods/fixture-original-"*|*"auth can-i create pods/fixture-original-"*) echo yes ;;
+  *"get pod fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-probe-pod.json ;;
+  *"get pod fixture-original-unavailable -o json"*) exit 1 ;;
+  *"get secret fixture-original-readable -o jsonpath="*) printf '%s' original-secret-uid ;;
+  *"exec -i fixture-original-readable"*) cat >/dev/null; printf '%s' '{"hostSessionRef":"original-host","status":"completed"}' ;;
   *"get secret production-preflight-results"*) node -e 'const fs=require("node:fs"),file=process.argv[1];
     const s=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):{metadata:{resourceVersion:"1"}};
     s.metadata.name="production-preflight-results";s.metadata.uid="fixture-results";s.data??={};
@@ -1139,6 +1145,8 @@ fi
   node -e 'process.stdout.write(JSON.stringify({artifacts:[require(process.argv[1])]}))' ${JSON.stringify(root)}/plan-artifact-"$run".json ;;
 *"actions/artifacts/"*"/zip") path="\${@: -1}"; id="\${path#*actions/artifacts/}"; cat ${JSON.stringify(root)}/"\${id%%/*}".zip ;;
 *"run download"*) dest="\${@: -1}"; if [[ "\${EXECUTION_DURING_DOWNLOAD:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi; while [[ "$1" != --name ]]; do shift; done; stem="\${2%-${sourceSha}-1}"; mkdir -p "$dest"; test ! -e "$dest/$stem.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/"$stem.jsonl" "$dest/" ;;
+*"actions/workflows/deploy-production.yml") printf '%s' '{"id":2,"path":".github/workflows/deploy-production.yml"}' ;;
+*"actions/runs/41/attempts/1") printf '%s' '{"id":41,"run_attempt":1,"workflow_id":2,"head_sha":"${executorSha}","head_branch":"main","event":"workflow_dispatch"}' ;;
 *"/artifacts"*) if [[ "\${EXECUTION_DURING_METADATA:-}" == 1 ]]; then
     if test -f ${JSON.stringify(join(root, "metadata-read"))}; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
     touch ${JSON.stringify(join(root, "metadata-read"))}
@@ -2332,6 +2340,223 @@ test("Plan fixes the protected tool separately from a published App without an I
 	assert.ok(h.calls().includes("deploy.sh prod preflight"));
 });
 
+for (const order of ["alone", "unavailable-first", "unavailable-last"]) {
+	test(`production CLI recovers an original probe with changed baseline (${order})`, (t) => {
+		const h = harness({ acceptance: true, preflightReady: false });
+		t.after(h.cleanup);
+		const target = fixtureMeasurementTuple;
+		const unavailable = { ...target, configurationHash: "f".repeat(64) };
+		const tuples =
+			order === "alone"
+				? [target]
+				: order === "unavailable-first"
+					? [unavailable, target]
+					: [target, unavailable];
+		const env = {
+			...deployApply,
+			ORIGINAL_PROBE_TUPLES: JSON.stringify(tuples),
+		};
+		const baseline = JSON.stringify({
+			type: "Opaque",
+			metadata: { resourceVersion: "7" },
+			data: {
+				"files.json": Buffer.from(
+					JSON.stringify({
+						"config/api/key": syntheticSecret.toString("base64"),
+						"material/key": "b2xk",
+						"secrets.json": encodedManifest,
+					}),
+				).toString("base64"),
+			},
+		});
+		writeFileSync(h.clusterBaseline, baseline);
+		const tool = {
+			sourceSha: executorSha,
+			treeSha: executorTree,
+			protocolVersion: 1,
+		};
+		const originalPlan = join(h.env().RUNNER_TEMP, "deploy-receipt.json");
+		writeFileSync(
+			originalPlan,
+			JSON.stringify({
+				kind: "agent-infra-production-deploy",
+				schemaVersion: 1,
+				phase: "plan",
+				command: "deploy",
+				passed: true,
+				run: { id: "41", attempt: "1" },
+				sourceSha,
+				preflightTool: tool,
+				preflightMeasurementKeys: tuples.map(measurementTupleKey),
+				approval: { required: false, reasons: [] },
+			}),
+		);
+		const prior = h.uploadAdministratorPlan(41, originalPlan);
+		const podName = "fixture-original-readable";
+		const podUid = "original-pod-uid";
+		const configuration = JSON.stringify({
+			configVersion: "fixture-runtime-config",
+		});
+		const publicKey = "fixture-public-key";
+		const dataDirectory = "/var/lib/agent-runtime";
+		writeFileSync(
+			join(h.root, "original-probe-pod.json"),
+			JSON.stringify({
+				metadata: {
+					name: podName,
+					uid: podUid,
+					namespace: "agent-infra",
+					labels: {
+						"agent-infra.validation-source": sourceSha,
+						"agent-infra.validation-scope": "isolated-template-real-model",
+					},
+				},
+				spec: {
+					containers: [
+						{
+							name: "runtime",
+							image: `runtime@${target.imageDigest}`,
+							env: [
+								{ name: "AGENT_INFRA_RUNTIME_DATA_DIR", value: dataDirectory },
+								{
+									name: "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY",
+									value: publicKey,
+								},
+								{
+									name: "AGENT_INFRA_RUNTIME_MODEL_CONFIG",
+									value: configuration,
+								},
+								{
+									name: "AGENT_INFRA_RUNTIME_SERVICE_TOKEN",
+									valueFrom: {
+										secretKeyRef: { name: podName, key: "service-token" },
+									},
+								},
+							],
+						},
+					],
+				},
+				status: {
+					containerStatuses: [
+						{
+							name: "runtime",
+							imageID: `runtime@${target.imageDigest}`,
+							ready: true,
+							restartCount: 0,
+						},
+					],
+				},
+			}),
+		);
+		const record = (readable) => ({
+			legacy: {
+				boundaryRef: "fixture-cutover",
+				evidenceSha256: "3".repeat(64),
+				outcome: "no-prior-attempt",
+			},
+			attempt: {
+				reservationRef: readable ? "readable-probe" : "unavailable-probe",
+				origin: {
+					run: "41",
+					attempt: "1",
+					planSha256: prior.PLANNED_ARTIFACT_DIGEST,
+					principalRef: "fixture",
+					authorizationRevision: createHash("sha256")
+						.update(JSON.stringify(["fixture-deployer", ["fixture-deploy"]]))
+						.digest("hex"),
+					validationId: "original-validation",
+					approvalRef: null,
+					evidenceRef: "original-evidence",
+					tool,
+				},
+				receiverProbe: {
+					actual: {
+						podName: readable ? podName : "fixture-original-unavailable",
+						podUid,
+						validationSessionId: "original-session",
+						operationId: "original-probe",
+						requestDigest: "4".repeat(64),
+						recovery: {
+							principalId: "original-principal",
+							agentId: "original-agent",
+							turnId: "original-turn",
+							generation: 1,
+							authorizationRecordId: "original-authority",
+							runtimeOperationDigest: "a".repeat(43),
+							authorizationSha256: protectedRuntimeAuthorization({
+								podUid,
+								podName,
+								secretUid: "original-secret-uid",
+								dataDirectory,
+								publicKey,
+								configuration,
+							}),
+						},
+					},
+				},
+			},
+		});
+		const dataField = "measurement-attempts.v1.gz";
+		const records = Object.fromEntries(
+			tuples.map((tuple) => [
+				measurementTupleKey(tuple),
+				record(tuple === target),
+			]),
+		);
+		writeFileSync(
+			join(h.root, "cache.json"),
+			JSON.stringify({
+				metadata: { resourceVersion: "1" },
+				data: {
+					[dataField]: gzipSync(
+						JSON.stringify({ schemaVersion: 1, records }),
+					).toString("base64"),
+				},
+			}),
+		);
+		assert.equal(h.run("plan", env), 0, h.receipt().error);
+		assert.equal(h.receipt().preflightReconcileOnly, true);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/patch secret production-preflight-results/u,
+		);
+		const artifact = h.uploadAdministratorPlan();
+		assert.equal(h.run("apply", { ...env, ...artifact }), 1);
+		assert.equal(h.receipt().preflightReconcileOnly, true);
+		assert.equal(readFileSync(h.clusterBaseline, "utf8"), baseline);
+		assert.doesNotMatch(h.kubeCalls(), /--field-manager=secret-baseline/u);
+		assert.equal(
+			h.kubeCalls().match(/patch secret production-preflight-results/gu)
+				?.length,
+			1,
+		);
+		assert.ok(
+			!h
+				.calls()
+				.some((call) =>
+					/ prod (?:deploy|preflight(?:-retained)?)$/u.test(call),
+				),
+		);
+		const stored = JSON.parse(
+			gunzipSync(Buffer.from(h.resultSecret().data[dataField], "base64")),
+		);
+		const probe =
+			stored.records[measurementTupleKey(target)].attempt.receiverProbe;
+		assert.equal(probe.accepted.hostSessionRef, "original-host");
+		assert.equal(probe.terminal.outcome, "completed");
+		assert.equal(
+			stored.records[measurementTupleKey(target)].attempt.submission,
+			undefined,
+		);
+		if (order !== "alone") {
+			assert.match(h.kubeCalls(), /get pod fixture-original-unavailable/u);
+			assert.deepEqual(
+				stored.records[measurementTupleKey(unavailable)],
+				records[measurementTupleKey(unavailable)],
+			);
+		}
+	});
+}
 test("a native recovery-only Plan cannot deploy if preflight cache becomes ready", (t) => {
 	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
