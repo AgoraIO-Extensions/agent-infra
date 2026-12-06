@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parse, parseAllDocuments } from "yaml";
 import {
 	bootstrapPreviewInstallation,
 	prepareReplacementNamespace,
@@ -55,7 +56,9 @@ test("the protected preview CLI reaches its command guard from a cold source arc
 	}
 });
 
-function fixture(t, id) {
+const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
+
+function fixture(t, id, { realHelm = false } = {}) {
 	const work = mkdtempSync(join(tmpdir(), "preview-bootstrap-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
 	const namespace = "agent-infra-preview-" + id;
@@ -177,7 +180,24 @@ function fixture(t, id) {
 			.map((object) => JSON.stringify(object))
 			.join("\n---\n"),
 	);
-	const helm = config("helm", '#!/bin/sh\ncat "$PREVIEW_TEST_RENDERED"\n');
+	if (realHelm) {
+		config(`values-${id}.yaml`, {
+			agentWorkloadScheduling: { enabled: true, architecture: "arm64" },
+			configuration: { enabled: true },
+			automaticTemplatePublication: { enabled: true },
+		});
+		config(`values-generic-chart-${id}.yaml`, {
+			agentWorkloadScheduling: {
+				architecture: "amd64",
+				manageAdmissionPolicy: false,
+			},
+		});
+	} else {
+		chmodSync(
+			config("helm", '#!/bin/sh\ncat "$PREVIEW_TEST_RENDERED"\n'),
+			0o700,
+		);
+	}
 	const kubectl = config(
 		"kubectl",
 		`#!/bin/sh
@@ -198,12 +218,14 @@ case "$*" in
 esac
 `,
 	);
-	for (const file of [helm, kubectl]) chmodSync(file, 0o700);
+	chmodSync(kubectl, 0o700);
 	const calls = [];
+	const admission = new Map();
 	let live;
 	let status;
 	function kube(args, input) {
-		if (args[0] === "create" && args.includes("--dry-run=client")) return input;
+		if (args[0] === "create" && args.includes("--dry-run=client"))
+			return JSON.stringify(parse(input));
 		if (args[0] === "get") {
 			if (args[2] === "kube-system") return "cluster-uid";
 			if (args[1] === "namespace" && args[2] === namespace)
@@ -211,6 +233,8 @@ esac
 			if (args[1] === "secret" && args[2] === "preview-slot-status")
 				return status ? JSON.stringify(status) : "";
 			const kind = args[1].split(".")[0];
+			const object = admission.get(`${kind}/${args[2]}`);
+			if (object) return JSON.stringify(object);
 			const expected = clusterRoles.get(args[2] + kind);
 			if (!expected) return "";
 			return JSON.stringify({
@@ -271,16 +295,18 @@ esac
 					change.value;
 			else live.metadata[part] = change.value;
 		}
-		calls.push("ready namespace");
+		calls.push(
+			patch.some(({ path }) => path.endsWith("~1preview-status"))
+				? "ready namespace"
+				: "hold namespace",
+		);
 		return "";
 	}
 	const env = {
 		...process.env,
 		PATH: work + ":" + process.env.PATH,
 		AGENT_INFRA_KUBECONFIG: kubecfg,
-		AGENT_INFRA_CHART_DIR: fileURLToPath(
-			new URL("../deploy/ack/chart", import.meta.url),
-		),
+		AGENT_INFRA_CHART_DIR: chart,
 		AGENT_INFRA_RELEASE_FILE: release,
 		PREVIEW_TEST_RENDERED: rendered,
 		GITHUB_EVENT_PATH: event,
@@ -295,6 +321,7 @@ esac
 	};
 	return {
 		accessFile,
+		admission,
 		installFile,
 		calls,
 		uid,
@@ -310,6 +337,150 @@ esac
 			),
 	};
 }
+
+function platformAgentPair(namespace) {
+	const manifest = execFileSync(
+		"helm",
+		[
+			"template",
+			"agent-infra",
+			chart,
+			"--namespace",
+			namespace,
+			"--kube-version",
+			"1.36.0",
+			"--show-only",
+			"templates/agent-workload-eci.yaml",
+			"--set",
+			"agentWorkloadScheduling.enabled=true",
+		],
+		{ encoding: "utf8" },
+	);
+	const objects = parseAllDocuments(manifest)
+		.map((doc) => doc.toJSON())
+		.filter(Boolean);
+	assert.deepEqual(
+		objects.map(({ kind }) => kind),
+		["ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"],
+	);
+	for (const { metadata } of objects) {
+		metadata.annotations = { "agent-infra.agora.io/p1-platform": "p1" };
+		metadata.labels["app.kubernetes.io/managed-by"] =
+			"agent-infra-preview-installer";
+	}
+	return objects;
+}
+
+function registerAdmission(f, objects) {
+	for (const object of objects)
+		f.admission.set(
+			`${object.kind.toLowerCase()}/${object.metadata.name}`,
+			object,
+		);
+}
+
+test("p1 bootstrap accepts the chart-validated platform Agent Admission pair", async (t) => {
+	const f = fixture(t, "p1", { realHelm: true });
+	assert.equal(await f.main(), f.uid);
+	f.calls.length = 0;
+	const objects = platformAgentPair("agent-infra-preview-p1");
+	registerAdmission(f, objects);
+	const original = JSON.stringify([...f.admission]);
+
+	assert.equal(await f.main(), f.uid);
+	assert.deepEqual(f.calls, [
+		"hold namespace",
+		"deploy access",
+		"status access",
+		"ready namespace",
+	]);
+	assert.equal(JSON.stringify([...f.admission]), original);
+});
+
+const helmOwner = {
+	"meta.helm.sh/release-namespace": "agent-infra-preview-p1",
+	"meta.helm.sh/release-name": "agent-infra",
+};
+
+test("bootstrap retains the Helm-owned Admission path", async (t) => {
+	const f = fixture(t, "p1");
+	const objects = platformAgentPair("agent-infra-preview-p1");
+	for (const { metadata } of objects) {
+		metadata.annotations = helmOwner;
+		metadata.labels["app.kubernetes.io/managed-by"] = "Helm";
+	}
+	registerAdmission(f, objects);
+
+	assert.equal(await f.main(), f.uid);
+	assert.deepEqual(f.calls, [
+		"create namespace",
+		"deploy access",
+		"status access",
+		"create status",
+		"ready namespace",
+	]);
+});
+
+test("bootstrap rejects unproven platform Admission before writes", async (t) => {
+	const namespace = "agent-infra-preview-p1";
+	const pair = platformAgentPair(namespace);
+	for (const [name, configure] of [
+		[
+			"damaged policy",
+			([policy]) => {
+				policy.spec.validations.pop();
+			},
+		],
+		[
+			"binding targeting another namespace",
+			([, binding]) => {
+				binding.spec.matchResources.namespaceSelector.matchLabels[
+					"kubernetes.io/metadata.name"
+				] = "agent-infra-preview-p2";
+			},
+		],
+		[
+			"missing binding",
+			(objects) => {
+				objects.pop();
+			},
+		],
+		[
+			"mixed owners",
+			([policy]) => {
+				policy.metadata.annotations = helmOwner;
+			},
+		],
+		[
+			"forged platform marker",
+			([policy]) => {
+				delete policy.metadata.labels["app.kubernetes.io/managed-by"];
+			},
+		],
+		[
+			"another foreign object",
+			(objects) => {
+				const extra = structuredClone(objects[0]);
+				extra.metadata.name = `${namespace}-session-image-cache`;
+				objects.push(extra);
+			},
+		],
+	]) {
+		await t.test(name, async (t) => {
+			const f = fixture(t, "p1", { realHelm: true });
+			const objects = structuredClone(pair);
+			configure(objects);
+			registerAdmission(f, objects);
+
+			await assert.rejects(f.main, /PREVIEW_BOOTSTRAP_FOREIGN_OBJECT/);
+			assert.deepEqual(f.calls, []);
+			assert.equal(
+				JSON.parse(readFileSync(f.installFile)).namespaceUid,
+				undefined,
+			);
+		});
+	}
+});
 
 for (const slot of ["p2", "p5"]) {
 	test(`${slot} bootstrap creates, binds, and marks ready only the selected installation`, async (t) => {

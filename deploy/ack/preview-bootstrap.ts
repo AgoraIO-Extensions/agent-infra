@@ -65,18 +65,27 @@ export function validatePreviewRoleBindings(slot: PreviewInstallationSlot, kube:
 
 function verifyClusterObjects(namespace: string, release: string, kube: Client) {
 	const maintenance = "maintenance-" + createHash("sha256").update(namespace + "/" + release).digest("hex").slice(0, 24);
+	const agentAdmissionName = namespace + "-agent-workload-eci";
+	const platformAgentObjects = new Map<string, string>();
+	const foreign = "PREVIEW_BOOTSTRAP_FOREIGN_OBJECT";
 	for (const kind of ["mutatingadmissionpolicy", "mutatingadmissionpolicybinding", "validatingadmissionpolicy", "validatingadmissionpolicybinding"]) {
 		const names = kind.startsWith("mutating") ? [namespace + "-session-image-cache"]
-			: [namespace + "-session-image-cache", namespace + "-agent-workload-eci", maintenance];
+			: [namespace + "-session-image-cache", agentAdmissionName, maintenance];
 		for (const name of names) {
 			const raw = kube(["get", kind + ".admissionregistration.k8s.io", name, "--ignore-not-found", "-o", "json"]);
 			if (!raw) continue;
 			const { metadata } = JSON.parse(raw) as { metadata: Metadata };
-			assert(metadata?.name === name && !metadata.deletionTimestamp &&
-				metadata.annotations?.["meta.helm.sh/release-namespace"] === namespace &&
-				metadata.annotations["meta.helm.sh/release-name"] === release, "PREVIEW_BOOTSTRAP_FOREIGN_OBJECT");
+			assert(metadata?.name === name && !metadata.deletionTimestamp, foreign);
+			if (metadata.annotations?.["meta.helm.sh/release-namespace"] === namespace &&
+				metadata.annotations["meta.helm.sh/release-name"] === release) continue;
+			assert(namespace === "agent-infra-preview-p1" && name === agentAdmissionName, foreign);
+			const resource = kind === "validatingadmissionpolicy" ? "validatingadmissionpolicies" : "validatingadmissionpolicybindings";
+			platformAgentObjects.set(resource, raw);
 		}
 	}
+	if (!platformAgentObjects.size) return;
+	assert(platformAgentObjects.size === 2, foreign);
+	return platformAgentObjects;
 }
 
 function installation(slot: PreviewInstallationSlot, selected: string, namespace: string) {
@@ -187,8 +196,8 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 	const { deployAccess, statusAccess } = validatePreviewRoleBindings(slot, kube);
 	runPreviewCertificate(["check", selected, namespace, certificate], env);
 	assert(env.AGENT_INFRA_CHART_DIR, invalid);
-	await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, env.AGENT_INFRA_CHART_DIR, work, env, kube);
-	verifyClusterObjects(namespace, release, kube);
+	const platformAgentObjects = verifyClusterObjects(namespace, release, kube);
+	await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, env.AGENT_INFRA_CHART_DIR, work, env, kube, platformAgentObjects);
 
 	const read = () => readNamespaceMetadata(kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]), installed);
 	let metadata = read();

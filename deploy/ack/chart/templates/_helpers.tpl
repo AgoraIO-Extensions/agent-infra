@@ -50,3 +50,14 @@ tolerations:
 {{- printf "\n  namespace: %s" (. | quote) -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "ack.agentWorkloadPlacementEnv" -}}
+{{- if .Values.agentWorkloadScheduling.enabled -}}
+{{- $placement := dict "architecture" .Values.agentWorkloadScheduling.architecture "legacyUnplaced" .Values.agentWorkloadScheduling.legacyUnplaced -}}
+{{- if eq .Values.agentWorkloadScheduling.compute "acs" -}}
+{{- $_ := set $placement "compute" "acs" -}}
+{{- end -}}
+- name: AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT
+  value: {{ $placement | toJson | quote }}
+{{- end -}}
+{{- end -}}

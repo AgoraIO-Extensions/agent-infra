@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { readPreviewInput } from "./preview-render-values.ts";
 import type { PreviewSlot } from "./preview-slot.ts";
@@ -26,6 +27,25 @@ type PlatformObject = {
 	};
 };
 
+// Render only the Worker's Agent placement. Full configuration requires the installed namespace UID.
+const workerPlacement = `{{- if not .Values.bootstrap.databaseOnly -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-infra-worker
+  namespace: {{ include "ack.workloadNamespace" . | quote }}
+spec:
+  template:
+    metadata:
+      labels: {app.kubernetes.io/component: platform-worker}
+    spec:
+      containers:
+        - name: platform-worker
+          {{- with include "ack.agentWorkloadPlacementEnv" . }}
+          env: {{- . | nindent 12 }}
+          {{- end }}
+{{- end }}`;
+
 function contents(object: PlatformObject) {
 	if (object.kind === "ClusterRole") return { rules: object.rules, aggregationRule: object.aggregationRule };
 	if (object.kind === "ClusterRoleBinding") return { roleRef: object.roleRef, subjects: object.subjects };
@@ -44,6 +64,7 @@ export async function verifyPreviewPlatformAccess(
 	work: string,
 	env: NodeJS.ProcessEnv,
 	kube: (args: string[], input?: string) => string,
+	platformAgentObjects?: ReadonlyMap<string, string>,
 ) {
 	const { id, namespace, laneRoot } = target;
 	const operationsName = namespace + "-operations";
@@ -55,15 +76,18 @@ export async function verifyPreviewPlatformAccess(
 	]);
 	const projection = mkdtempSync(join(work, "preview-platform-chart-"));
 	let objects: PlatformObject[];
+	let manifest = "";
 	let clusterReads = false;
 	try {
 		mkdirSync(join(projection, "templates"));
 		for (const file of ["Chart.yaml", "values.yaml", "templates/_helpers.tpl",
-			"templates/session-eci-placement.yaml", "templates/operations.yaml"]) {
+			"templates/session-eci-placement.yaml", "templates/operations.yaml",
+			...(platformAgentObjects ? ["templates/agent-workload-eci.yaml"] : [])]) {
 			copyFileSync(join(chart, file), join(projection, file));
 		}
+		if (platformAgentObjects) writeFileSync(join(projection, "templates", "worker-placement.yaml"), workerPlacement);
 		const render = (renderClusterRoles: boolean): PlatformObject[] => {
-			const rendered = execFileSync("helm", [
+			manifest = execFileSync("helm", [
 				"template", "agent-infra", projection, "-n", namespace, "--kube-version", "1.36.0",
 				"-f", join(laneRoot, `values-${id}.yaml`), "-f", join(laneRoot, `values-generic-chart-${id}.yaml`),
 				"-f", join(laneRoot, "environments", id, "certificate.json"),
@@ -71,7 +95,7 @@ export async function verifyPreviewPlatformAccess(
 				"--set", "operations.configurationSecret=unused",
 				"--set", "operations.clusterReads=" + renderClusterRoles,
 			], { env, encoding: "utf8", timeout: 60_000, maxBuffer: 2 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
-			return rendered.split(/^---[ \t]*$/mu).filter(part => part.trim()).map(part =>
+			return manifest.split(/^---[ \t]*$/mu).filter(part => part.trim()).map(part =>
 				JSON.parse(kube(["create", "--dry-run=client", "--validate=false", "-f", "-", "-o", "json"], part)));
 		};
 		objects = render(false);
@@ -97,6 +121,18 @@ export async function verifyPreviewPlatformAccess(
 		}
 	} finally {
 		rmSync(projection, { recursive: true, force: true });
+	}
+	if (platformAgentObjects) {
+		const foreign = "PREVIEW_BOOTSTRAP_FOREIGN_OBJECT";
+		const worker = objects.find(object => object.kind === "Deployment" && object.metadata?.name === "agent-infra-worker");
+		assert(worker?.metadata.namespace === namespace, foreign);
+		// The executor starts from a cold archive. The protected checkout has the deployment dependencies.
+		const { readPlatformAgentAdmissionV1 } = await import(pathToFileURL(join(chart, "../networkpolicy-enforcement.mjs")).href);
+		try {
+			assert(readPlatformAgentAdmissionV1(manifest, namespace, ([, resource]: string[]) => platformAgentObjects.get(resource) ?? ""), foreign);
+		} catch {
+			throw new Error(foreign);
+		}
 	}
 	const resources = objects.filter(object => expected.has(object.kind));
 	const kinds = new Set(resources.map(object => object.kind));
