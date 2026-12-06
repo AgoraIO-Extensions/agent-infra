@@ -71,6 +71,7 @@ function isUploadFence(
 export function createS3ObjectStorageV1(
 	options: S3ObjectStorageOptionsV1,
 ): ObjectStorageDataV1 & {
+	verifyCredentials(): Promise<void>;
 	close(): void;
 	createReadUrl(
 		input: ObjectStorageReadUrlV1,
@@ -210,6 +211,20 @@ export function createS3ObjectStorageV1(
 		}
 	}
 	return {
+		async verifyCredentials() {
+			try {
+				const credentials = await client.config.credentials();
+				if (
+					!credentials.accessKeyId ||
+					!credentials.secretAccessKey ||
+					(credentials.expiration &&
+						credentials.expiration.getTime() <= Date.now())
+				)
+					throw new ObjectStorageError("unavailable");
+			} catch {
+				throw new ObjectStorageError("unavailable");
+			}
+		},
 		inspect,
 		async fenceUpload(objectRef) {
 			try {

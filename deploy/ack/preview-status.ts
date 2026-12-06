@@ -7,10 +7,10 @@ import { oidcKubeconfig } from "./github-oidc-credential.ts";
 
 import { previewDeployments, reviewPreviewAccess } from "./preview-access.ts";
 
-import { previewSlot } from "./preview-slot.ts";
+import { matchesInstalledPreviewSlot, previewNamespace, previewSlot } from "./preview-slot.ts";
 const secretName = "preview-slot-status";
 
-type ObjectMetadata = { name?: string; namespace?: string; uid?: string; resourceVersion?: string; creationTimestamp?: string; deletionTimestamp?: string; labels?: Record<string, string>; generation?: number };
+type ObjectMetadata = { name?: string; namespace?: string; uid?: string; resourceVersion?: string; creationTimestamp?: string; deletionTimestamp?: string; labels?: Record<string, string>; annotations?: Record<string, string>; generation?: number };
 type Resource = { metadata: ObjectMetadata; data?: Record<string, string>; spec?: { replicas?: number }; status?: { readyReplicas?: number; observedGeneration?: number } };
 
 export function previewSource(branch: unknown, sourceSha: unknown): { branch: string; sourceSha: string } {
@@ -28,7 +28,7 @@ export function previewRun(runId: unknown, attempt: unknown): { runId: string; a
 
 export function main(phase: string, env: NodeJS.ProcessEnv) {
 	const slot = previewSlot(env.PREVIEW_SLOT);
-	const namespace = "agent-infra-preview-" + slot;
+	const namespace = previewNamespace(slot);
 	const audience = env.KUBERNETES_OIDC_AUDIENCE;
 	if ((phase !== "status" && phase !== "access") || !audience || !/^[\w.:-]{1,128}$/u.test(audience) || !env.RUNNER_TEMP)
 		throw new Error("PREVIEW_STATUS_CONFIGURATION_INVALID");
@@ -51,8 +51,15 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		if (current === undefined) return { slot, state: "empty" };
 		if (current.name !== namespace || !current.uid || current.labels?.["agent-infra.agora.io/environment"] !== slot) throw new Error();
 		if (current.deletionTimestamp) return { slot, state: "terminating" };
-		if (current.labels["agent-infra.agora.io/preview-status"] !== "ready")
-			return { slot, state: "incomplete" };
+		const namespacePhase = current.labels["agent-infra.agora.io/preview-status"];
+		if (namespacePhase !== "ready") {
+			const prepared = /^[a-f0-9]{40}$/u.test(current.annotations?.[`agent-infra.agora.io/${slot}-prepared-source`] ?? "") &&
+				!current.annotations?.[`agent-infra.agora.io/${slot}-bootstrap-attempt`];
+			return { slot, state: "incomplete", ...(namespacePhase === "initializing" && prepared ? {
+				namespacePrepared: true,
+				...(current.annotations?.[`agent-infra.agora.io/${slot}-previous-uid`] ? { replacementPrepared: true } : {}),
+			} : {}) };
+		}
 		function namespaceTransition(): "terminating" | "empty" | "incomplete" | undefined {
 			const live = readNamespace();
 			if (!live) return "empty";
@@ -76,7 +83,16 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		if (!first.object) return { slot, state: first.state };
 		const marker = first.object;
 		if (marker.metadata.name !== secretName || marker.metadata.namespace !== namespace || !marker.metadata.resourceVersion) throw new Error();
-		const field = (key: string) => Buffer.from(marker.data?.[key] ?? "", "base64").toString("utf8");
+		function markerField(marker: Resource, key: string) {
+			return Buffer.from(marker.data?.[key] ?? "", "base64").toString("utf8");
+		}
+		function matchesMarker(object: Resource) {
+			const markerUid = markerField(object, "namespaceUid");
+			return matchesInstalledPreviewSlot(markerField(object, "slot") || undefined, slot) &&
+				((slot === "p1" && !markerUid) || markerUid === current?.uid);
+		}
+		if (!matchesMarker(marker)) throw new Error();
+		const field = (key: string) => markerField(marker, key);
 		if (["changing", "initializing"].includes(field("state"))) return { slot, state: "incomplete" };
 		const revision = Number(field("revision"));
 		const createdAt = current.creationTimestamp;
@@ -106,7 +122,7 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		const transition = namespaceTransition();
 		if (transition) return { slot, state: transition };
 		const finalMarker = last.object;
-		if (finalMarker.metadata.name !== secretName || finalMarker.metadata.namespace !== namespace) throw new Error();
+		if (finalMarker.metadata.name !== secretName || finalMarker.metadata.namespace !== namespace || !matchesMarker(finalMarker)) throw new Error();
 		if (marker.metadata.resourceVersion !== finalMarker.metadata.resourceVersion) {
 			const state = Buffer.from(finalMarker.data?.state ?? "", "base64").toString("utf8");
 			if (["initializing", "changing"].includes(state)) return { slot, state: "incomplete" };

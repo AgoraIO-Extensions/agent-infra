@@ -1,0 +1,1016 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { parseAllDocuments } from "yaml";
+import {
+	databaseInitialization,
+	previewDatabaseInitializationScript,
+} from "../deploy/ack/database-initialization.ts";
+import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
+import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
+import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
+import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
+
+const chart = fileURLToPath(new URL("../deploy/ack/chart/", import.meta.url));
+const sha = "b".repeat(40);
+const digest = "sha256:" + "a".repeat(64);
+const uid = "12345678-abcd-1234-abcd-123456abcdef";
+const installationId = "abcd1234-abcd-1234-abcd-123456abcdef";
+const templateIds = ["codex", "claude", "opencode", "pi"];
+function fixture(t, id) {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "preview-render-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const namespace = "agent-infra-preview-" + id;
+	const base = "registry.example/preview-project/agent-infra";
+	const target = base + "/preview/" + id;
+	const config = (path, value) => {
+		const file = join(root, path);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(
+			file,
+			typeof value === "string" ? value : JSON.stringify(value),
+			{ mode: 0o600 },
+		);
+		return file;
+	};
+	const material = (path, value) =>
+		config(".secrets/" + id + "/" + path, value);
+	const lane = {
+		environment: id,
+		namespace,
+		release: "agent-infra",
+		cluster: { kubeSystemUid: uid },
+		images: {
+			pullPrefix: base,
+			releasePullPrefix: target,
+			pullSecret: "registry-creds",
+			retainedTemplateReleases: [],
+		},
+		standardTemplateRegistry: {
+			repositories: templateIds.map(
+				(template) => "preview-project/agent-infra/agent-runtime-" + template,
+			),
+		},
+	};
+	const setLane = (value) => config("environments/" + id + "/lane.json", value);
+	setLane(lane);
+	const installation = {
+		schemaVersion: 1,
+		environment: id,
+		namespace,
+		namespaceUid: uid,
+		installationId,
+	};
+	const release = {
+		source: {
+			repository: "AgoraIO-Extensions/agent-infra",
+			sha,
+			previewSlot: id,
+		},
+		manifests: Object.fromEntries(
+			Object.entries({
+				"platform-amd64": {
+					web: "web",
+					platformApi: "platform-api",
+					platformWorker: "platform-worker",
+					enterpriseDirectorySync: "enterprise-directory-sync",
+				},
+				"runtime-host": {
+					runtimeHost: "agent-runtime-host",
+					customBase: "custom-agent-base",
+				},
+				"templates-amd64": Object.fromEntries(
+					templateIds.map((name) => [name, "agent-runtime-" + name]),
+				),
+			}).map(([family, images]) => [
+				family,
+				{
+					schemaVersion: 1,
+					commitSha: sha,
+					platform: "linux/amd64",
+					images: Object.fromEntries(
+						Object.entries(images).map(([role, name]) => [
+							role,
+							{
+								repository: "ghcr.io/agoraio-extensions/agent-infra/" + name,
+								digest,
+							},
+						]),
+					),
+				},
+			]),
+		),
+	};
+	material("material/installation.json", installation);
+	material("secrets.json", {
+		items: { "slot-marker": { keys: { value: "material/marker" } } },
+	});
+	material("material/marker", id);
+	for (const role of ["api", "worker"]) {
+		material("config/" + role + "/oidc.json", {
+			corporationId: "fixture-corporation",
+		});
+		const configured = templateIds
+			.map(
+				(template) =>
+					"const " +
+					template +
+					' = "@@IMAGE_' +
+					template.toUpperCase() +
+					'_DIGEST@@";',
+			)
+			.join("\n");
+		const worker =
+			role === "worker"
+				? "\nconst templateModelBindings=" +
+					JSON.stringify(
+						templateIds.map((templateId) => ({
+							templateId,
+							imageRepository:
+								base + "@@IMAGE_PREVIEW_PATH@@/agent-runtime-" + templateId,
+							imageDigest: "@@IMAGE_" + templateId.toUpperCase() + "_DIGEST@@",
+						})),
+					) +
+					';\nconst runtime = "@@IMAGE_RUNTIME_HOST_DIGEST@@";\nconst worker = {skillDeliveryImage:"' +
+					base +
+					'@@IMAGE_PREVIEW_PATH@@/platform-worker@@@IMAGE_WORKER_DIGEST@@"};'
+				: "";
+		material(
+			"config/" + role + "/configuration.mjs",
+			configured + worker + '\nconst id = "@@AGENT_INFRA_NAMESPACE_UID@@";\n',
+		);
+	}
+	const slot = { laneRoot: root, id, kubeconfig: join(root, "kubeconfig") };
+	return {
+		config,
+		installation,
+		lane,
+		material,
+		namespace,
+		release,
+		root,
+		setLane,
+		slot,
+		target,
+	};
+}
+
+test("render keeps the selected preview's images, validation and installation material together for every slot", async (t) => {
+	for (const id of ["p1", "p2", "p3", "p4", "p5"]) {
+		const f = fixture(t, id);
+		const result = await renderPreviewValues(f.slot, f.release, chart);
+		assert.equal(result.prefix, f.target);
+		assert.equal(result.values.images.web, f.target + "/web@" + digest);
+		assert.equal(
+			result.values.postgres.bootstrapInstallationId,
+			installationId,
+		);
+		assert.equal(result.values.directory.corpId, "fixture-corporation");
+		assert.equal(
+			Buffer.from(
+				result.values.chartSecrets.items["slot-marker"].data.value,
+				"base64",
+			).toString(),
+			id,
+		);
+		assert.equal(result.values.imageCaches.groups.length, 4);
+		assert.ok(
+			result.values.standardTemplateRegistry.repositories.every((value) =>
+				value.includes("/preview/" + id + "/"),
+			),
+		);
+		assert.match(
+			Buffer.from(
+				result.values.configuration.worker["configuration.mjs"],
+				"base64",
+			).toString(),
+			new RegExp(uid, "u"),
+		);
+	}
+});
+
+test("render refuses other slots' release, UID material, Registry path and manifest file", async (t) => {
+	const f = fixture(t, "p2");
+	await assert.rejects(
+		renderPreviewValues(
+			f.slot,
+			{ ...f.release, source: { ...f.release.source, previewSlot: "p3" } },
+			chart,
+		),
+		/PREVIEW_RENDER_SOURCE_INVALID/,
+	);
+	f.setLane({
+		...f.lane,
+		images: {
+			...f.lane.images,
+			releasePullPrefix: f.lane.images.pullPrefix + "/preview/p3",
+		},
+	});
+	await assert.rejects(
+		renderPreviewValues(f.slot, f.release, chart),
+		/PREVIEW_RENDER_REGISTRY_INVALID/,
+	);
+	f.setLane(f.lane);
+	f.material("material/installation.json", {
+		...f.installation,
+		namespace: "agent-infra",
+	});
+	await assert.rejects(
+		renderPreviewValues(f.slot, f.release, chart),
+		/PREVIEW_RENDER_INSTALLATION_INVALID/,
+	);
+	f.material("material/installation.json", f.installation);
+	f.material("secrets.json", {
+		items: { value: { keys: { value: "material/foreign" } } },
+	});
+	const foreign = f.config(".secrets/p3/material/marker", "do not import");
+	symlinkSync(foreign, join(f.root, ".secrets/p2/material/foreign"));
+	await assert.rejects(
+		renderPreviewValues(f.slot, f.release, chart),
+		/PREVIEW_RENDER_PATH_INVALID/,
+	);
+});
+
+test("render keeps an unscoped p1 installation on the original shared pull prefix", async (t) => {
+	const f = fixture(t, "p1");
+	delete f.release.source.previewSlot;
+	const result = await renderPreviewValues(f.slot, f.release, chart, {
+		expectedUid: uid,
+	});
+	assert.equal(result.prefix, f.lane.images.pullPrefix);
+	assert.ok(
+		result.releaseReferences.every((ref) => !ref.includes("/preview/p1/")),
+	);
+	await assert.rejects(
+		renderPreviewValues(f.slot, f.release, chart, {
+			expectedUid: installationId,
+		}),
+		/PREVIEW_RENDER_INSTALLATION_INVALID/,
+	);
+});
+
+test("ordinary Web rendering does not require a private Skill delivery image literal", async (t) => {
+	const f = fixture(t, "p2");
+	const worker = join(f.root, ".secrets/p2/config/worker/configuration.mjs");
+	writeFileSync(
+		worker,
+		readFileSync(worker, "utf8").replace(/^const worker = .*;\n/mu, ""),
+	);
+	const result = await renderPreviewValues(f.slot, f.release, chart);
+	assert.equal(
+		result.values.images.worker,
+		f.target + "/platform-worker@" + digest,
+	);
+});
+
+test("the p2 Helm render uses its protected overlays and blocks production and cross-slot objects", async (t) => {
+	const f = fixture(t, "p2");
+	const host = "preview-p2.example.test";
+	const tlsSecret = "preview-p2-tls";
+	const ingressClassName = "p2-approved-nginx";
+	const ingress = {
+		apiVersion: "networking.k8s.io/v1",
+		kind: "Ingress",
+		metadata: { name: "agent-infra-web", namespace: f.namespace },
+		spec: {
+			ingressClassName,
+			rules: [{ host }],
+			tls: [{ secretName: tlsSecret, hosts: [host] }],
+		},
+	};
+	f.setLane({
+		...f.lane,
+		productionHosts: ["prod.example.test"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "registry-reader",
+				key: "credentials.json",
+			},
+		},
+	});
+	const values = f.config(
+		"values-p2.yaml",
+		"publicOrigin: https://" + host + "\n",
+	);
+	const generic = f.config(
+		"values-generic-chart-p2.yaml",
+		"ingress: {enabled: true, className: " + ingressClassName + "}\n",
+	);
+	const overlay = f.config("environments/p2/certificate.json", {
+		publicOrigin: "https://" + host,
+		ingress: { host, tlsSecret },
+		certificates: [
+			{
+				name: tlsSecret,
+				dnsNames: [host],
+				secretName: tlsSecret,
+				clusterIssuer: "fixture-issuer",
+			},
+		],
+	});
+	const helmCalls = [];
+	let mutateRendered = () => {};
+	let postgresInitializationSecret;
+	const render = () =>
+		renderPreviewChart({
+			slot: f.slot,
+			release: f.release,
+			chart,
+			work: f.root,
+			ingressClassName,
+			skillHubEnabled: false,
+			postgresInitializationSecret,
+			options: { expectedUid: uid, pending: true },
+			helm: (args) => {
+				helmCalls.push(args);
+				if (args[0] !== "template") return "";
+				if (!postgresInitializationSecret) return JSON.stringify(ingress);
+				const actual = execFileSync(
+					"helm",
+					[
+						...args,
+						...["postgres", "chart-secrets", "migrations", "directory"].flatMap(
+							(name) => ["--show-only", "templates/" + name + ".yaml"],
+						),
+					],
+					{ encoding: "utf8" },
+				);
+				const objects = parseAllDocuments(actual).map((document) =>
+					document.toJSON(),
+				);
+				mutateRendered(objects);
+				return [ingress, ...objects]
+					.map((object) => JSON.stringify(object))
+					.join("\n---\n");
+			},
+			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+		});
+	const result = await render();
+	assert.equal(result.values.prefix, f.target);
+	assert.deepEqual(
+		helmCalls.map(([action]) => action),
+		["lint", "template"],
+	);
+	assert.ok(
+		helmCalls.every((args) =>
+			[values, generic, overlay, f.namespace, "v1.36.0"].every((path) =>
+				args.includes(path),
+			),
+		),
+	);
+	assert.ok(
+		helmCalls.every((args) =>
+			args.includes('automaticTemplatePublication={"enabled":false}'),
+		),
+	);
+	ingress.spec.ingressClassName = "wrong-nginx";
+	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
+	ingress.spec.ingressClassName = ingressClassName;
+	ingress.metadata.namespace = "agent-infra-preview-p3";
+	await assert.rejects(render(), /PREVIEW_CHART_MANIFEST_INVALID/);
+	ingress.metadata.namespace = f.namespace;
+	ingress.spec.rules[0].host = "prod.example.test";
+	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
+	ingress.spec.rules[0].host = host;
+
+	postgresInitializationSecret = "approved-postgres-init";
+	const sqlPath = "material/postgres-initialization.sql";
+	const initFile = "01-roles.sql";
+	const adminRole = "agent_infra";
+	const pg = "agent-infra-postgres";
+	const runtimeRole = "directory_runtime";
+	const platformUrl =
+		"postgresql://platform:fixture-platform-password@" + pg + "/platform";
+	const directoryMigrationUrl =
+		"postgresql://directory_migration:fixture-migration%40password%25@" +
+		pg +
+		"/directory";
+	const directoryUrl =
+		"postgresql://" +
+		runtimeRole +
+		":fixture-runtime-password@" +
+		pg +
+		"." +
+		f.namespace +
+		".svc/directory";
+	const { sql } = databaseInitialization({
+		namespace: f.namespace,
+		installationId,
+		adminRole,
+		platformUrl,
+		directoryMigrationUrl,
+		directoryUrl,
+	});
+	const generated = previewDatabaseInitializationScript(
+		sql,
+		installationId,
+		adminRole,
+	);
+	const adminSecret = "fixture-db-admin";
+	const database = "fixture-db-platform";
+	const directoryDatabase = "fixture-db-directory";
+	const directoryMigrationDatabase = "fixture-db-directory-migration";
+	f.config("values-generic-chart-p2.yaml", {
+		ingress: { enabled: true, className: ingressClassName },
+		chartSecrets: { enabled: true },
+		postgres: {
+			enabled: true,
+			adminUser: adminRole,
+			adminSecret,
+			initializationSecret: postgresInitializationSecret,
+		},
+		migrations: { enabled: true },
+		secrets: { database, directoryDatabase, directoryMigrationDatabase },
+		directory: { runtimeDatabaseRole: runtimeRole },
+	});
+	f.config("environments/p2/deploy-materials.json", {
+		files: { [sqlPath]: "role-passwords" },
+	});
+	const materials = [
+		[postgresInitializationSecret, initFile, sqlPath, generated],
+		[adminSecret, "password", "material/db-admin", "fixture-admin-password"],
+		[database, "url", "material/db-platform", platformUrl],
+		[directoryDatabase, "url", "material/db-directory", directoryUrl],
+		[
+			directoryMigrationDatabase,
+			"url",
+			"material/db-directory-migration",
+			directoryMigrationUrl,
+		],
+	];
+	f.material("secrets.json", {
+		items: Object.fromEntries(
+			materials.map(([secret, key, path]) => [
+				secret,
+				{ keys: { [key]: path } },
+			]),
+		),
+	});
+	for (const [, , path, value] of materials) f.material(path, value);
+
+	await assert.doesNotReject(render);
+	for (const [index, [kind, name, key, value]] of [
+		["Secret", adminSecret, "password", "fixture-admin-password\n"],
+		["Secret", adminSecret, "password", "\ufefffixture-admin-password"],
+		["Secret", directoryMigrationDatabase, "url", " " + directoryMigrationUrl],
+		[
+			"Secret",
+			directoryMigrationDatabase,
+			"url",
+			directoryMigrationUrl.replace(/\/directory$/u, "/%64irectory"),
+		],
+		[
+			"Secret",
+			database,
+			"url",
+			platformUrl.replace(/\/platform$/u, "/%70latform"),
+		],
+		[
+			"Secret",
+			directoryDatabase,
+			"url",
+			directoryUrl.replace(/\/directory$/u, "/%64irectory"),
+		],
+		[
+			"Secret",
+			database,
+			"url",
+			platformUrl.replace("platform:", "wrong_role:"),
+		],
+		[
+			"Secret",
+			directoryMigrationDatabase,
+			"url",
+			directoryMigrationUrl.replace(/\/directory$/u, "/wrong_db"),
+		],
+		[
+			"Secret",
+			directoryDatabase,
+			"url",
+			directoryUrl.replace(
+				"fixture-runtime-password",
+				"fixture-wrong-password",
+			),
+		],
+		[
+			"Secret",
+			directoryDatabase,
+			"url",
+			directoryUrl.replace(f.namespace, "agent-infra-preview-p3"),
+		],
+		["Secret", database, "url", platformUrl.replace(pg, pg + ":5433")],
+		[
+			"Secret",
+			database,
+			"url",
+			platformUrl.replace(pg, pg + ",agent-infra-preview-p3"),
+		],
+		[
+			"Job",
+			"agent-infra-directory-migration",
+			"DIRECTORY_RUNTIME_DATABASE_ROLE",
+			"wrong_runtime_role",
+		],
+		["StatefulSet", pg, "POSTGRES_USER", "wrong_admin_role"],
+		[
+			"Secret",
+			postgresInitializationSecret,
+			initFile,
+			"fixture-chart-overlay-replacement",
+		],
+	].entries()) {
+		mutateRendered = (objects) => {
+			const object = objects.find(
+				(item) => item.kind === kind && item.metadata.name === name,
+			);
+			if (kind === "Secret")
+				object.data[key] = Buffer.from(value).toString("base64");
+			else
+				object.spec.template.spec.containers[0].env.find(
+					(item) => item.name === key,
+				).value = value;
+		};
+		await assert.rejects(
+			render,
+			{
+				message: "PREVIEW_POSTGRES_INITIALIZATION_INVALID",
+			},
+			"invalid rendered database case " + index,
+		);
+	}
+	mutateRendered = (objects) => {
+		const postgres = objects.find(
+			(item) => item.kind === "StatefulSet" && item.metadata.name === pg,
+		);
+		postgres.spec.template.spec.volumes
+			.find((item) => item.name === "initialization")
+			.secret.items.push({ key: "02-extra.sh", path: "02-extra.sh" });
+	};
+	await assert.rejects(render, /PREVIEW_POSTGRES_INITIALIZATION_INVALID/);
+});
+
+test("preview Helm retains Operations consumption while leaving approved cluster reads to the installer", async (t) => {
+	const f = fixture(t, "p2");
+	const host = "preview-p2.example.test";
+	const ingressClassName = "p2-approved-nginx";
+	f.setLane({
+		...f.lane,
+		productionHosts: ["prod.example.test"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "registry-reader",
+				key: "credentials.json",
+			},
+		},
+	});
+	const protectedValues = {
+		ingress: { enabled: true, className: ingressClassName },
+		configuration: { enabled: true },
+		operations: {
+			enabled: true,
+			clusterReads: true,
+			namespacePrefixedRoleName: true,
+		},
+	};
+	f.config("values-p2.yaml", protectedValues);
+	f.config("values-generic-chart-p2.yaml", {});
+	const overlay = {
+		publicOrigin: "https://" + host,
+		ingress: { host, tlsSecret: "preview-tls" },
+		certificates: [
+			{
+				name: "preview-tls",
+				dnsNames: [host],
+				secretName: "preview-tls",
+				clusterIssuer: "test-issuer",
+			},
+		],
+	};
+	const overlayPath = "environments/p2/certificate.json";
+	f.config(overlayPath, overlay);
+	f.material("config/operations/configuration.json", {
+		schemaVersion: 2,
+		enabled: true,
+		readCluster: true,
+		scope: { namespace: f.namespace, clusterId: "test-cluster" },
+	});
+	let mutateOperationsPod;
+	const render = () =>
+		renderPreviewChart({
+			slot: f.slot,
+			release: f.release,
+			chart,
+			work: f.root,
+			ingressClassName,
+			skillHubEnabled: false,
+			options: { expectedUid: uid },
+			helm: (args) => {
+				const output = execFileSync("helm", args, {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+				if (!mutateOperationsPod || args[0] !== "template") return output;
+				return parseAllDocuments(output)
+					.map((document) => {
+						const object = document.toJSON();
+						if (
+							object?.kind === "Deployment" &&
+							object.metadata.name === "agent-infra-worker"
+						) {
+							mutateOperationsPod(object.spec.template.spec);
+						}
+						return JSON.stringify(object);
+					})
+					.join("\n---\n");
+			},
+			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+		});
+	const result = await render();
+	assert.deepEqual(
+		result.documents
+			.filter((item) => item.metadata.name === "agent-infra-operations")
+			.map((item) => item.kind)
+			.sort(),
+		["Role", "RoleBinding"],
+	);
+	assert.ok(
+		!result.documents.some(
+			(item) => item.metadata.name === f.namespace + "-operations",
+		),
+	);
+	const worker = result.documents.find(
+		(item) =>
+			item.kind === "Deployment" && item.metadata.name === "agent-infra-worker",
+	).spec.template.spec;
+	const main = worker.containers.find(
+		(container) => container.name === "platform-worker",
+	);
+	assert.equal(
+		main.env.find(({ name }) => name === "AGENT_INFRA_OPERATIONS_CONFIG_FILE")
+			.value,
+		"/var/run/agent-infra/operations/configuration.json",
+	);
+	assert.equal(
+		worker.volumes.find(({ name }) => name === "operations-configuration")
+			.secret.secretName,
+		result.values.values.operations.configurationSecret,
+	);
+	for (const [setting, identity, mountedSecret] of [
+		["prometheusCredentialsSecret", "fixture-ops-basic", "fixture-ops-basic"],
+		[
+			"prometheusTLSSecretPrefix",
+			"fixture-ops-mtls",
+			"fixture-ops-mtls-worker",
+		],
+	]) {
+		await t.test(
+			"retains the Operations projection with " + setting,
+			async () => {
+				f.config("values-p2.yaml", {
+					...protectedValues,
+					operations: { ...protectedValues.operations, [setting]: identity },
+				});
+				const rendered = await render();
+				const worker = rendered.documents.find(
+					(object) =>
+						object.kind === "Deployment" &&
+						object.metadata.name === "agent-infra-worker",
+				);
+				const volume = worker.spec.template.spec.volumes.find(
+					(item) => item.name === "operations-configuration",
+				);
+				const [config, auth] = volume.projected.sources;
+				assert.equal(
+					config.secret.name,
+					rendered.values.values.operations.configurationSecret,
+				);
+				assert.equal(auth.secret.name, mountedSecret);
+				mutateOperationsPod = (pod) => {
+					const volume = pod.volumes.find(
+						(item) => item.name === "operations-configuration",
+					);
+					volume.projected.sources[1].secret.items[0].path =
+						"./configuration.json";
+				};
+				try {
+					await assert.rejects(
+						render,
+						/PREVIEW_OPERATIONS_CONFIGURATION_INVALID/,
+					);
+				} finally {
+					mutateOperationsPod = undefined;
+				}
+			},
+		);
+	}
+	f.config("values-p2.yaml", protectedValues);
+	f.config(overlayPath, {
+		...overlay,
+		configuration: {
+			operations: {
+				"configuration.json":
+					Buffer.from('{"enabled":false}').toString("base64"),
+			},
+		},
+	});
+	await assert.rejects(render, /PREVIEW_OPERATIONS_CONFIGURATION_INVALID/);
+	f.config(overlayPath, {
+		...overlay,
+		operations: { configurationSecret: "foreign-ops" },
+	});
+	await assert.rejects(render, /PREVIEW_OPERATIONS_CONFIGURATION_INVALID/);
+	f.config(overlayPath, overlay);
+	protectedValues.operations.enabled = false;
+	f.config("values-p2.yaml", protectedValues);
+	await assert.rejects(render, (error) =>
+		/operations[\s\S]*enabled/.test(error.stdout ?? ""),
+	);
+});
+
+test("Worker readback compares the deployed class with the protected projection", async (t) => {
+	const f = fixture(t, "p2");
+	const ingressClassName = "approved-p2-nginx";
+	const capacity = {
+		schemaVersion: 1,
+		resourceProfileRef: "fixture",
+		resources: {
+			requests: { cpu: "500m", memory: "1Gi" },
+			limits: { cpu: "1", memory: "2Gi" },
+		},
+		storageSize: "2Gi",
+		storageClassName: "fixture-storage",
+	};
+	const profiles = [
+		{
+			imageDigest: digest,
+			resourceProfileRef: "fixture",
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(capacity),
+		},
+	];
+	f.material("config/worker/session-capacity.json", capacity);
+	f.material("config/worker/execution-capacity-profiles.json", { profiles });
+	const spec = {
+		containers: [
+			{
+				name: "platform-worker",
+				image: f.target + "/platform-worker@" + digest,
+			},
+		],
+	};
+	const manifest = JSON.stringify({
+		kind: "Deployment",
+		metadata: { name: "agent-infra-worker", namespace: f.namespace },
+		spec: { template: { spec } },
+	});
+	let liveClass = ingressClassName;
+	const kube = (args) => {
+		if (args[1] === "namespace") return uid;
+		if (args[1] === "pods")
+			return JSON.stringify({
+				items: [
+					{
+						metadata: { name: "one", namespace: f.namespace },
+						spec,
+						status: { conditions: [{ type: "Ready", status: "True" }] },
+					},
+				],
+			});
+		assert.equal(args[0], "exec");
+		return JSON.stringify({
+			...capacity,
+			namespace: f.namespace,
+			ingressClassName: liveClass,
+			profiles,
+		});
+	};
+	const verify = () =>
+		verifyPreviewWorkers(
+			f.slot,
+			f.release,
+			uid,
+			manifest,
+			ingressClassName,
+			kube,
+		);
+	assert.equal((await verify()).workerCount, 1);
+	liveClass = "unexpected-nginx";
+	await assert.rejects(verify, /PREVIEW_LIVE_WORKER_MISMATCH/);
+});
+
+test("the selected preview projects only the directory snapshot key into the API", () => {
+	const secretName = "selected-directory-runtime";
+	const volumeName = "directory-snapshot-token";
+	for (const [namespace, oidc, expected] of [
+		["agent-infra-preview-p2", true, true],
+		["agent-infra-preview-p2", false, false],
+		["agent-infra", true, false],
+	]) {
+		const manifest = execFileSync(
+			"helm",
+			[
+				"template",
+				"agent-infra",
+				chart,
+				"--namespace",
+				namespace,
+				"--kube-version",
+				"1.36.6",
+				"--set",
+				`secrets.directoryRuntime=${secretName}`,
+				"--set",
+				"worker.nativeMetadataGateway.enabled=false",
+				...(oidc
+					? [
+							"--set",
+							"platformApi.oidcClientSecretRef.name=selected-oidc,platformApi.oidcClientSecretRef.key=client-secret",
+						]
+					: []),
+			],
+			{ encoding: "utf8" },
+		);
+		const workloads = parseAllDocuments(manifest)
+			.map((doc) => doc.toJSON())
+			.filter((doc) => doc?.spec?.template?.spec);
+		const users = workloads
+			.filter(({ spec }) =>
+				spec.template.spec.volumes?.some(
+					(volume) => volume.secret?.secretName === secretName,
+				),
+			)
+			.map(({ metadata }) => metadata.name)
+			.sort();
+		assert.deepEqual(
+			users,
+			expected
+				? ["agent-infra-api", "agent-infra-directory"]
+				: ["agent-infra-directory"],
+		);
+		const pod = workloads.find((doc) => doc.metadata.name === "agent-infra-api")
+			.spec.template.spec;
+		assert.equal(
+			pod.volumes.some(
+				(volume) => volume.name === "native-metadata-worker-token",
+			),
+			false,
+		);
+		if (!expected) continue;
+		assert.deepEqual(
+			pod.volumes.filter((volume) => volume.secret?.secretName === secretName),
+			[
+				{
+					name: volumeName,
+					secret: {
+						secretName,
+						defaultMode: 0o440,
+						items: [{ key: "read-token", path: "read-token" }],
+					},
+				},
+			],
+		);
+		const containers = [...pod.containers, ...(pod.initContainers ?? [])];
+		assert.deepEqual(
+			containers.flatMap(({ name, volumeMounts }) =>
+				(volumeMounts ?? [])
+					.filter((mount) => mount.name === volumeName)
+					.map((mount) => [name, mount]),
+			),
+			[
+				[
+					"platform-api",
+					{
+						name: volumeName,
+						mountPath: "/var/run/agent-infra/directory-snapshot",
+						readOnly: true,
+					},
+				],
+			],
+		);
+	}
+});
+
+test("SDK startup credential resolution is scoped to the preview API", () => {
+	for (const [namespace, expected] of [
+		["agent-infra", false],
+		["agent-infra-preview-p2", true],
+	]) {
+		const manifest = execFileSync(
+			"helm",
+			[
+				"template",
+				"fixture",
+				chart,
+				"--namespace",
+				namespace,
+				"--set",
+				"files.enabled=true",
+				"--set",
+				"postgres.bootstrapInstallationId=" + installationId,
+				"--show-only",
+				"templates/api.yaml",
+			],
+			{ encoding: "utf8" },
+		);
+		assert.equal(
+			manifest.includes("PLATFORM_API_VERIFY_FILE_SDK_CREDENTIALS"),
+			expected,
+		);
+	}
+});
+
+test("the rendered preview probe rejects an old SDK image and still accepts an old fixed-file image", async (t) => {
+	const manifest = execFileSync(
+		"helm",
+		[
+			"template",
+			"fixture",
+			chart,
+			"--namespace",
+			"agent-infra-preview-p5",
+			"--set",
+			"files.enabled=true",
+			"--set",
+			"postgres.bootstrapInstallationId=" + installationId,
+			"--show-only",
+			"templates/api.yaml",
+		],
+		{ encoding: "utf8" },
+	);
+	const deployment = parseAllDocuments(manifest)
+		.map((doc) => doc.toJSON())
+		.find((doc) => doc.kind === "Deployment");
+	const [command, ...args] =
+		deployment.spec.template.spec.containers[0].readinessProbe.exec.command;
+	assert.equal(command, "node");
+	const work = mkdtempSync(join(tmpdir(), "preview-file-probe-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	let verified = false;
+	const requests = [];
+	const server = createServer((request, response) => {
+		requests.push(request.url);
+		if (verified)
+			response.setHeader("x-agent-infra-file-sdk-credentials", "verified");
+		response.end("healthy");
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	t.after(() => new Promise((resolve) => server.close(resolve)));
+	const port = server.address().port;
+	const config = join(work, "file-deployment.json");
+	const fixed = { storage: { credentialsFile: "/opaque/static-path" } };
+	const sdk = { storage: {} };
+	const sdkCheckpoints = { ...fixed, checkpoints: {} };
+	for (const [files, marker, expected] of [
+		[fixed, false, 0],
+		[sdk, false, 1],
+		[sdk, true, 0],
+		[sdkCheckpoints, false, 1],
+		[sdkCheckpoints, true, 0],
+	]) {
+		verified = marker;
+		writeFileSync(config, JSON.stringify(files));
+		const child = spawn(process.execPath, args, {
+			env: {
+				PORT: String(port),
+				PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE: config,
+			},
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		const errors = [];
+		child.stderr.on("data", (chunk) => errors.push(chunk.toString()));
+		const [exit] = await once(child, "close");
+		assert.equal(exit, expected);
+		assert.equal(
+			errors.join(""),
+			expected ? "PREVIEW_FILE_STORAGE_NOT_READY\n" : "",
+		);
+	}
+	assert.deepEqual(requests, Array(5).fill("/healthz"));
+});

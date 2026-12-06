@@ -130,6 +130,8 @@ test("status reads only the selected slot and rejects a differently labelled nam
 		live.metadata.labels["agent-infra.agora.io/environment"] = slot;
 		const marker = structuredClone(secret);
 		marker.metadata.namespace = target;
+		marker.data.slot = field(slot);
+		marker.data.namespaceUid = field(live.metadata.uid);
 		const { result, calls } = run(
 			t,
 			{ namespace: live, secret: marker, names },
@@ -147,6 +149,26 @@ test("status reads only the selected slot and rejects a differently labelled nam
 	);
 	assert.throws(() => run(t, {}, false, "prod"), /PREVIEW_SLOT_INVALID/);
 });
+test("a p2 status marker rejects another slot and stale installation UID", (t) => {
+	const live = structuredClone(namespace);
+	live.metadata.name = "agent-infra-preview-p2";
+	live.metadata.labels["agent-infra.agora.io/environment"] = "p2";
+	const marker = structuredClone(secret);
+	marker.metadata.namespace = live.metadata.name;
+	marker.data.slot = field("p2");
+	marker.data.namespaceUid = field("old-installation");
+	assert.throws(
+		() => run(t, { namespace: live, secret: marker, names }, false, "p2"),
+		/STATUS_UNAVAILABLE/,
+	);
+	marker.data.namespaceUid = field(live.metadata.uid);
+	marker.data.slot = field("p3");
+	assert.throws(
+		() => run(t, { namespace: live, secret: marker, names }, false, "p2"),
+		/STATUS_UNAVAILABLE/,
+	);
+});
+
 test("status reports the deployed source, active revision and live ready replica counts without raw data", (t) => {
 	const { result, calls } = run(t, { namespace, secret, names });
 	assert.deepEqual(result, {
