@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
+import type { WorkspaceRetentionStatusV1 } from "@agent-infra/contracts/pilot";
 import {
 	type NativeMetadataObjectScopeV1,
 	NativeMetadataObjectScopeV1Schema,
@@ -42,6 +43,7 @@ import {
 	sessionSandboxResumableSql,
 	sessionSandboxUpgradingSql,
 	webConversationContinuableSql,
+	workspaceRetentionStatusSql,
 } from "./session-sandbox.js";
 import { decodePersistedWorkloadStateV1 } from "./workload-reconciliation.js";
 
@@ -73,6 +75,7 @@ export interface ConversationQueryProjectionV1 {
 	readonly sandboxUpdating?: true;
 	/** 空闲回收后等待新消息恢复（#2239）；Web 据此允许发送下一条消息。 */
 	readonly sandboxResumable?: true;
+	readonly workspaceRetentionStatus?: WorkspaceRetentionStatusV1;
 	readonly workspaceCheckpointStatus?:
 		| "over_limit"
 		| "discarded"
@@ -335,6 +338,7 @@ interface ConversationRow {
 	/** Selected only by the Conversation detail/list reads. */
 	readonly sandbox_upgrading?: boolean | null;
 	readonly sandbox_resumable?: boolean | null;
+	readonly workspace_retention_status?: WorkspaceRetentionStatusV1 | null;
 	readonly workspace_checkpoint_status?:
 		| "over_limit"
 		| "discarded"
@@ -775,6 +779,9 @@ function projection(row: ConversationRow): ConversationQueryProjectionV1 {
 				}),
 		status: row.status,
 		sandboxReady,
+		...(row.workspace_retention_status && {
+			workspaceRetentionStatus: row.workspace_retention_status,
+		}),
 		...(row.workspace_checkpoint_status && {
 			workspaceCheckpointStatus: row.workspace_checkpoint_status,
 		}),
@@ -852,12 +859,13 @@ function event(row: EventRow): ConversationQueryEventV1 {
 
 const conversationSelection = (additionalFilter = "") => `
  select id, agent_id, status, title, last_conversation_cursor, created_at, updated_at,
-   sandbox_id, resource_name, workspace_scope, sandbox_status, sandbox_desired_state, sandbox_resource_fence, sandbox_observation_status, sandbox_upgrading, sandbox_resumable, workspace_checkpoint_status, actor_id, principal_type, channel_id, session_generation
+   sandbox_id, resource_name, workspace_scope, sandbox_status, sandbox_desired_state, sandbox_resource_fence, sandbox_observation_status, sandbox_upgrading, sandbox_resumable, workspace_checkpoint_status, workspace_retention_status, actor_id, principal_type, channel_id, session_generation
  from (select c.*, s.sandbox_id, s.resource_name, s.workspace_scope,
    s.status as sandbox_status, s.desired_state as sandbox_desired_state,
    s.resource_fence as sandbox_resource_fence, s.resource_observation->>'status' as sandbox_observation_status,
    ${sessionSandboxUpgradingSql} as sandbox_upgrading,
    ${sessionSandboxResumableSql} as sandbox_resumable,
+   ${workspaceRetentionStatusSql} as workspace_retention_status,
    case when s.workspace_storage = 'checkpoint' then case
      when s.resource_observation->>'failureCode' = 'workspace.checkpoint_restore' then 'restore_failed'
      when s.checkpoint_state ? 'overLimitSince' then 'over_limit'

@@ -7484,6 +7484,91 @@ function findBreakingChanges(previousValue, currentValue) {
 	}
 }
 
+// #4983 also admits the private archive writer using the existing upload contract.
+function normalizeWorkspaceArchiveWrite(previous, current) {
+	const root =
+		"/internal/v1/files/conversations/{conversationId}/checkpoints/{purpose}";
+	const operations = [
+		[root, "post"],
+		[`${root}/parts/{part}`, "put"],
+		[`${root}/confirm`, "post"],
+	];
+	const purposes = (doc, path, method) =>
+		doc.paths?.[path]?.[method]?.parameters?.find(
+			(parameter) => parameter.in === "path" && parameter.name === "purpose",
+		)?.schema;
+	if (
+		!operations.every(
+			([path, method]) =>
+				isDeepStrictEqual(purposes(previous, path, method)?.enum, [
+					"round",
+					"lifecycle",
+				]) &&
+				isDeepStrictEqual(purposes(current, path, method)?.enum, [
+					"round",
+					"lifecycle",
+					"archive",
+				]),
+		)
+	)
+		return current;
+	const normalized = structuredClone(current);
+	for (const [path, method] of operations)
+		purposes(normalized, path, method).enum.pop();
+	return normalized;
+}
+
+// #4983: old Web clients still receive the strict list shape when they omit the header.
+function normalizeWebWorkspaceRetention(previous, current) {
+	const name = "x-platform-workspace-retention";
+	const field = "workspaceRetentionStatus";
+	const schema = (get) =>
+		get?.responses?.["200"]?.content?.["application/json"]?.schema?.properties
+			?.items;
+	for (const path of [
+		"/api/v1/agents/{agentId}/conversations",
+		"/api/v2/me/conversations/recent",
+	]) {
+		const before = previous.paths?.[path]?.get;
+		const after = current.paths?.[path]?.get;
+		const list = schema(after);
+		if (
+			!before ||
+			before.parameters?.some((parameter) => parameter.name === name) ||
+			schema(before)?.items?.properties?.[field] ||
+			!isDeepStrictEqual(
+				after?.parameters?.filter((parameter) => parameter.name === name),
+				[{ in: "header", name, schema: { const: "1", type: "string" } }],
+			) ||
+			list?.items?.required?.includes(field) ||
+			!isDeepStrictEqual(list?.items?.properties?.[field], {
+				enum: ["archived", "restoring"],
+				type: "string",
+			})
+		)
+			continue;
+		const normalized = structuredClone(current);
+		const operation = normalized.paths[path].get;
+		operation.parameters = operation.parameters.filter(
+			(parameter) => parameter.name !== name,
+		);
+		const normalizedList = schema(operation);
+		delete normalizedList.items.properties[field];
+		if (
+			path.startsWith("/api/v1/") &&
+			isDeepStrictEqual(
+				normalizedList.items,
+				current.components?.schemas?.ConversationProjectionV1,
+			)
+		)
+			normalizedList.items = {
+				$ref: "#/components/schemas/ConversationProjectionV1",
+			};
+		return normalized;
+	}
+	return current;
+}
+
 function normalizeWebConversationTitle4980(previous, current) {
 	const titlePath = "/api/v1/conversations/{conversationId}/title";
 	const title = current.paths?.[titlePath];
@@ -8766,6 +8851,18 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 	);
 	if (nativeLookup !== originalCurrent)
 		return findBreakingChanges(originalPrevious, nativeLookup);
+	const workspaceArchive = normalizeWorkspaceArchiveWrite(
+		originalPrevious,
+		originalCurrent,
+	);
+	if (workspaceArchive !== originalCurrent)
+		return findBreakingChanges(originalPrevious, workspaceArchive);
+	const workspaceRetention = normalizeWebWorkspaceRetention(
+		originalPrevious,
+		originalCurrent,
+	);
+	if (workspaceRetention !== originalCurrent)
+		return findBreakingChanges(originalPrevious, workspaceRetention);
 	const webConversationTitle = normalizeWebConversationTitle4980(
 		originalPrevious,
 		originalCurrent,

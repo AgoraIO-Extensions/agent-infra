@@ -338,6 +338,7 @@ export const pilotOperationOpenApiPathsV2 = {
 				"Current personal Web conversation metadata ordered by updatedAt DESC, id DESC after authorization filtering",
 			security: personalConversationSecurity,
 			requestParams: {
+				header: conversationList.requestParams.header,
 				query: conversationList.requestParams.query.extend({
 					limit: conversationList.requestParams.query.shape.limit.default(50),
 				}),

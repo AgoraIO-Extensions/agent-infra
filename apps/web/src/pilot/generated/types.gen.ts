@@ -2298,6 +2298,9 @@ export type UpdateAgentConfigurationResponse = UpdateAgentConfigurationResponses
 
 export type ListConversationsData = {
     body?: never;
+    headers?: {
+        'x-platform-workspace-retention'?: '1';
+    };
     path: {
         agentId: string;
     };
@@ -2347,7 +2350,19 @@ export type ListConversationsResponses = {
      * Conversation history
      */
     200: {
-        items: Array<ConversationProjectionV1>;
+        items: Array<{
+            agentId: string;
+            conversationId: string;
+            createdAt: string;
+            lastConversationCursor: string | null;
+            schemaVersion: 1;
+            selectedModelOptionId: string | null;
+            selectedReasoningLevel: string | null;
+            status: 'ready' | 'active' | 'unavailable';
+            title: string | null;
+            updatedAt: string;
+            workspaceRetentionStatus?: 'archived' | 'restoring';
+        }>;
         nextCursor: string | null;
     };
 };

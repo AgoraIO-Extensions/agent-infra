@@ -17,6 +17,7 @@ import {
 	ObjectStorageError,
 } from "@agent-infra/object-storage";
 import {
+	sessionSandboxArchiveTokenV1,
 	sessionSandboxFileExchangeTokenV1,
 	sessionSandboxTransportTokenV1,
 } from "@agent-infra/platform-core";
@@ -93,7 +94,9 @@ export function registerWorkspaceCheckpointRoutesV1(
 			authorization.length > 4096 ||
 			(direction === "restore"
 				? purpose !== "restore"
-				: purpose !== "round" && purpose !== "lifecycle")
+				: purpose !== "round" &&
+					purpose !== "lifecycle" &&
+					purpose !== "archive")
 		)
 			return fail(context);
 		const presented = createHash("sha256")
@@ -107,10 +110,10 @@ export function registerWorkspaceCheckpointRoutesV1(
 				let matched = false;
 				for (const service of dependencies.services) {
 					if (!service.agentIds.includes(scope.agentId)) continue;
-					const expected = sessionSandboxFileExchangeTokenV1(
-						service.token,
-						scope,
-					);
+					const expected =
+						purpose === "archive"
+							? sessionSandboxArchiveTokenV1(service.token, scope, operationId)
+							: sessionSandboxFileExchangeTokenV1(service.token, scope);
 					matched =
 						timingSafeEqual(
 							presented,

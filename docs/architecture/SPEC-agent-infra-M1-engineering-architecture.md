@@ -1126,14 +1126,30 @@ fence 下直接重建。没有执行占用该 Sandbox 时，Store 写入与空�
 Pod 记为 absent，再在原 Sandbox 按所选存储形态替换准备。仍有活跃或待核实的执行时保持
 占用，沿原执行核实及恢复路径处理。同名但身份不同的 Pod 仍按冲突处理。
 
-**已停止 Session 的 PVC 工作区回收。** 部署 owner 可按部署数据政策显式回收 PVC 形态的工作区；
-这不是用户删除会话功能，也不适用于检查点、Agent 级 PVC、Postgres 或平台存储。正式入口先 dry-run 列候选，再按候选中的显式 Session/Sandbox ID
-及 PVC UID/resourceVersion 执行。资格必须同时满足：Sandbox 与期望状态均为 stopped，当前 generation/resourceFence
-的 stopReceipt 已确认，计算资源已按该证明释放，全部执行终态且没有 active、waiting、unknown 执行或未完成调谐，
-停止时间超过部署配置阈值，并且不在部署保留名单中。保留名单按 Agent、Session、Sandbox 精确身份配置，
-至少保护 #2857 AC-7/AC-8、#3054、#3230、#4109 当前验收样本；#3874 合成样本默认保留，单独确认后才能移出名单。
+**已停止 Session 的工作区保留。** 部署数据政策定义归档期限 N 天（默认 7）及最终删除期限 M 天
+（默认 90），且 M 大于 N。阈值由受信部署配置提供，按当前停止代次及 fence 的停止时间计算。
+只处理平台管理的会话独占工作区。用户没有删除入口，Agent 级卷、Postgres、平台存储和自管工作区
+均不在该政策范围。
 
-执行先按 Agent → Conversation → Sandbox allocation → 调谐 outbox 的锁顺序重新核对资格，持久记录原 PVC 身份和
+两个期限各自核对资格。Sandbox 与期望状态均为 stopped，当前 generation/resourceFence 的 stopReceipt
+已确认，计算资源已按该证明释放，全部执行终态且没有 active、waiting、unknown 执行或未完成调谐。
+保留名单按 Agent、Session、Sandbox 精确身份配置，至少保护 #2857 AC-7/AC-8、#3054、#3230、#4109
+当前验收样本；#3874 合成样本默认保留，单独确认后才能移出名单。dry-run 和 inspect 按同一资格及证据
+报告候选、持久意图与结果。
+
+- **超过 N 天。** 只转换已获准以检查点运行及恢复的 Harness。Worker 固定原 PVC 的 UID、
+  resourceVersion、Session、Sandbox、代次与 fence，持久登记转换意图，再通过平台文件数据面保存
+  适用工作区、原生会话和执行侧记录的完整检查点。源卷以只读方式挂载，归档按 Runtime HLD 的数据范围
+  排除凭据。确认固定对象版本的内容和恢复链、停止转换读取者后，按原 PVC 身份条件删除；回读证明旧卷
+  已不存在后才切换到检查点形态并释放旧卷存储占用。转换中断、对象替换、读写结果不明或检查失败时保留
+  原卷及其记账，并沿同一持久意图核实。未获准转换的 Harness 继续使用原卷；扩大检查点适用范围须
+  通过原 Pi 试点推广门槛并逐模板验证。
+- **超过 M 天。** 按部署策略自动最终回收。既有 PVC 和检查点分别按其归属证明处理，缺少检查点编码
+  本身不构成 PVC 最终回收的豁免。有未决转换或对象归属不明时，先核实原意图及原对象。释放前持久
+  登记最终回收意图并使会话只读。检查点按固定版本清除完整恢复链及待清理对象，确认后写完成审计；
+  不清理平台消息、授权映射、权威附件及结果文件。
+
+PVC 最终回收先按 Agent → Conversation → Sandbox allocation → 调谐 outbox 的锁顺序重新核对资格，持久记录原 PVC 身份和
 回收意图，并将 Conversation 与 Sandbox 标为 unavailable、保持停止。已有 charge 的目标还须确认同 namespace、
 compute_released=true 且 released=false。合法冷路径没有 charge、也没有该 Sandbox 的 reserve 来源记录时，
 记账项为不适用，不因此排除候选，也不补写 charge。预期应有 charge 的 reserve 来源缺记录时仍拒绝。
@@ -1161,7 +1177,7 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
 历史 Agent 共享 PVC 不能直接标记为新 Sandbox 已隔离。迁移须先停止旧业务准入，核实并排空
 旧执行源；unknown 或归属不明时保持隔离维护，不自动复制共享历史、补造主体或新建 Session。
 只有逐 Session 证明原映射、数据归属和独占资源，才可在原事务/fence 下切换；原证据按政策保留。
-本契约不授予数据删除或破坏性迁移权限。历史与实施交接见
+此存量共享卷处理规则不授予数据删除或破坏性迁移权限。历史与实施交接见
 [ADR: Session-owned Sandbox](../adr/0017-session-owned-sandbox-isolation.md)。
 
 ##### 生产 Session 算力恢复存量只读投影

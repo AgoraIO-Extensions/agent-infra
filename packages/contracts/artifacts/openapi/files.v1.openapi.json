@@ -1488,7 +1488,8 @@
             "schema": {
               "enum": [
                 "round",
-                "lifecycle"
+                "lifecycle",
+                "archive"
               ],
               "type": "string"
             }
@@ -1697,7 +1698,8 @@
             "schema": {
               "enum": [
                 "round",
-                "lifecycle"
+                "lifecycle",
+                "archive"
               ],
               "type": "string"
             }
@@ -1839,7 +1841,8 @@
             "schema": {
               "enum": [
                 "round",
-                "lifecycle"
+                "lifecycle",
+                "archive"
               ],
               "type": "string"
             }

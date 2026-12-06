@@ -74,6 +74,26 @@ const titles = () =>
 		.map((link) => link.querySelector("strong")?.textContent);
 
 describe("RecentConversationHistory continuation", () => {
+	it("labels archived and restoring workspaces in the recent conversation list", async () => {
+		setup(() =>
+			Response.json({
+				items: [
+					{ ...item("archived"), workspaceRetentionStatus: "archived" },
+					{ ...item("restoring"), workspaceRetentionStatus: "restoring" },
+					item("ready"),
+				],
+				nextCursor: null,
+			}),
+		);
+		await screen.findByRole("link", { name: /最近对话 archived.*已归档/ });
+		expect(
+			screen.getByRole("link", { name: /最近对话 restoring.*恢复中/ }),
+		).toBeTruthy();
+		expect(
+			screen.getByRole("link", { name: /最近对话 ready/ }).textContent,
+		).not.toMatch(/已归档|恢复中/);
+	});
+
 	it("reads 50 per page and appends the continuation from the opaque cursor", async () => {
 		const { requests } = setup((request) => {
 			const cursor = new URL(request.url).searchParams.get("cursor");

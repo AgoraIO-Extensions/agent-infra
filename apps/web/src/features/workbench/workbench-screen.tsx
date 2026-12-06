@@ -24,7 +24,7 @@ import { cjkSpaced } from "@/lib/cjk-spacing";
 import { statusTone } from "@/lib/status-tone";
 import type {
 	AgentProjectionV2,
-	ConversationDetailProjectionV2,
+	ListRecentPersonalConversationsV2Response,
 } from "../../pilot/generated-v2/types.gen.js";
 import type { AdminAgentsState } from "../admin-agents/admin-agents.js";
 import type { PendingAgentApplicationsState } from "../agent-administration/agent-administration.js";
@@ -44,7 +44,10 @@ import type {
 	CollectionReadUnavailable,
 } from "../collection-read-failure.js";
 import { conversationDisplayTitle } from "../conversation/conversation-display-title.js";
-import { ConversationReadOnlyToggle } from "../conversation/conversation-history-item.js";
+import {
+	ConversationReadOnlyToggle,
+	workspaceRetentionLabels,
+} from "../conversation/conversation-history-item.js";
 import type { MyAgentApplicationsState } from "../my-agents/my-agent-applications.js";
 import { ReloginButton } from "../page-state-card.js";
 import { RecoveryButton } from "../recovery-button.js";
@@ -64,7 +67,7 @@ export type WorkbenchRecentState =
 	| Unavailable
 	| {
 			kind: "ready";
-			conversations: ConversationDetailProjectionV2["conversation"][];
+			conversations: ListRecentPersonalConversationsV2Response["items"];
 			nextCursor: string | null;
 			/** 已读取各页中渠道资格无法确认、对话未列出的 Agent（#3379）；缺省为没有。 */
 			unavailableAgentIds?: readonly string[];
@@ -288,6 +291,15 @@ function RecentConversations({
 										/>
 									) : (
 										<Badge tone="gray">状态暂时无法确认</Badge>
+									)}
+									{conversation.workspaceRetentionStatus && (
+										<Badge tone="gray">
+											{
+												workspaceRetentionLabels[
+													conversation.workspaceRetentionStatus
+												]
+											}
+										</Badge>
 									)}
 								</div>
 								<h3>{title}</h3>

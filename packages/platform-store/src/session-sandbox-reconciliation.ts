@@ -94,6 +94,7 @@ interface AllocationRow {
 	resource_policy: SessionSandboxVerifiedPolicyV1 | null;
 	resource_observation: SessionSandboxObservationV1 | null;
 	workspace_storage: "pvc" | "checkpoint";
+	archive_pending: boolean;
 	checkpoint_profile:
 		| SessionSandboxVerifiedPolicyV1["workspaceCheckpoint"]
 		| null;
@@ -186,9 +187,11 @@ async function lockedContext(
 	const [allocation] = await transaction<
 		AllocationRow[]
 	>`select resource_fence, desired_state, status, resource_policy, resource_observation,
-		workspace_storage, checkpoint_state->'profile' as checkpoint_profile
+		workspace_storage, checkpoint_state->'profile' as checkpoint_profile,
+		coalesce(checkpoint_state ? 'archive', false) as archive_pending
 		from platform.session_sandbox_allocations where sandbox_id = ${sandbox.sandboxId} for update`;
 	if (!allocation) return waiting("intent_mismatch");
+	if (allocation.archive_pending) return waiting("configuration_pending");
 	if (
 		allocation.workspace_storage === "checkpoint" &&
 		allocation.checkpoint_profile?.namespace !== policy.namespace

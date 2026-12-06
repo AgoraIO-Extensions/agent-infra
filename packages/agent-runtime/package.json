@@ -9,6 +9,10 @@
 		".": {
 			"types": "./dist/index.d.mts",
 			"import": "./dist/index.mjs"
+		},
+		"./workspace-checkpoint": {
+			"types": "./dist/workspace-checkpoint.d.mts",
+			"import": "./dist/workspace-checkpoint.mjs"
 		}
 	},
 	"files": [
@@ -36,7 +40,8 @@
 		"mdast-util-from-markdown": "2.0.3",
 		"playwright-core": "1.63.0",
 		"yaml": "2.8.3",
-		"zod": "catalog:"
+		"zod": "catalog:",
+		"tar-stream": "3.2.1"
 	},
 	"devDependencies": {
 		"@agent-infra/config": "workspace:*",

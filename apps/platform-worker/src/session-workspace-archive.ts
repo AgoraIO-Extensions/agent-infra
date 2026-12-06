@@ -1,0 +1,339 @@
+import { isDeepStrictEqual } from "node:util";
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
+import {
+	type SessionWorkspacePvcPortV1,
+	sessionSandboxArchiveTokenV1,
+} from "@agent-infra/platform-core";
+import type { PostgresSessionWorkspaceReclamationStoreV1 } from "@agent-infra/platform-store";
+import type {
+	KubernetesObject,
+	V1NetworkPolicy,
+	V1Pod,
+	V1Secret,
+} from "@kubernetes/client-node";
+import { agentWorkloadPodPlacementV1 } from "./agent-workload-placement.js";
+import type { WorkerKubernetesClientV1 } from "./kubernetes-client.js";
+import type { KubernetesWorkloadPolicyV1 } from "./kubernetes-runtime-adapter.js";
+import {
+	hasAdditionalEgressPolicyV1,
+	workloadEgressRulesV1,
+} from "./workload-network.js";
+
+type Intent = NonNullable<
+	Awaited<
+		ReturnType<PostgresSessionWorkspaceReclamationStoreV1["readPvcArchive"]>
+	>
+>;
+
+export function createSessionWorkspaceArchiver(input: {
+	store: PostgresSessionWorkspaceReclamationStoreV1;
+	pvc: SessionWorkspacePvcPortV1;
+	client: WorkerKubernetesClientV1;
+	policy: KubernetesWorkloadPolicyV1;
+	profile: WorkspaceCheckpointPodProfileV1;
+	serviceToken: string;
+}) {
+	const { store, pvc, client, profile, policy } = input;
+	const origin = policy.runtimeAuth?.fileExchangeOrigin;
+	if (
+		!origin ||
+		!policy.fileExchangeEgress?.length ||
+		client.namespace !== profile.namespace
+	)
+		throw new Error("WORKSPACE_ARCHIVE_CONFIGURATION_INVALID");
+	const egress = workloadEgressRulesV1({
+		fileExchangeEgress: policy.fileExchangeEgress,
+		dnsEgress: policy.dnsEgress,
+	});
+	let afterCandidate = "";
+	let afterIntent = "";
+
+	function assertOwned(
+		resource: KubernetesObject,
+		metadata: NonNullable<KubernetesObject["metadata"]>,
+	) {
+		if (
+			resource.metadata?.name !== metadata.name ||
+			resource.metadata?.namespace !== metadata.namespace ||
+			!resource.metadata?.uid ||
+			!resource.metadata.resourceVersion ||
+			Object.entries(metadata.labels ?? {}).some(
+				([key, value]) => resource.metadata?.labels?.[key] !== value,
+			)
+		)
+			throw new Error("WORKSPACE_ARCHIVE_RESOURCE_CONFLICT");
+	}
+
+	async function isUnmounted(target: Intent["target"], converter?: string) {
+		const pods = await client.list<V1Pod>("Pod", "");
+		return pods.every(
+			(pod) =>
+				pod.metadata?.name === converter ||
+				!pod.spec?.volumes?.some(
+					(volume) => volume.persistentVolumeClaim?.claimName === target.name,
+				),
+		);
+	}
+
+	async function reconcile(intent: Intent) {
+		const { target, operationId } = intent;
+		if (!isDeepStrictEqual(intent.profile, profile))
+			throw new Error("WORKSPACE_ARCHIVE_PROFILE_CONFLICT");
+		const name = `${target.name}-cold-archive`;
+		const labels = { "agent-infra.agora.io/workspace-archive": operationId };
+		const metadata = { name, namespace: target.namespace, labels };
+		const requireOriginal = async () => {
+			const current = await pvc.read(target.name);
+			if (
+				current?.uid !== target.uid ||
+				current.resourceVersion !== target.resourceVersion
+			)
+				throw new Error("WORKSPACE_ARCHIVE_PVC_IDENTITY_CONFLICT");
+		};
+
+		const pod = await client.read<V1Pod>("Pod", name);
+		if (pod) {
+			assertOwned(pod, metadata);
+			if (
+				pod.spec?.volumes?.find((volume) => volume.name === "source")
+					?.persistentVolumeClaim?.claimName !== target.name ||
+				pod.spec?.containers.length !== 1 ||
+				pod.spec.containers[0]?.image !== profile.initImage
+			)
+				throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
+		}
+
+		if (intent.result?.outcome === "over_limit")
+			throw new Error("WORKSPACE_ARCHIVE_COPY_FAILED");
+		if (pod?.status?.phase === "Failed") {
+			// A successor recreates the converter with the same copy intent.
+			await client.delete(pod);
+			return;
+		}
+		if (intent.result?.outcome !== "saved") {
+			await requireOriginal();
+			if (pod) return;
+			if (!(await isUnmounted(target)))
+				throw new Error("WORKSPACE_ARCHIVE_SOURCE_MOUNTED");
+			const network: V1NetworkPolicy = {
+				apiVersion: "networking.k8s.io/v1",
+				kind: "NetworkPolicy",
+				metadata,
+				spec: {
+					podSelector: { matchLabels: labels },
+					policyTypes: ["Ingress", "Egress"],
+					ingress: [],
+					egress,
+				},
+			};
+			const networkLive = await client.read<V1NetworkPolicy>(
+				"NetworkPolicy",
+				name,
+			);
+			if (networkLive) {
+				assertOwned(networkLive, metadata);
+				if (!isDeepStrictEqual(networkLive.spec, network.spec))
+					throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
+			} else await client.create(network);
+			if (
+				hasAdditionalEgressPolicyV1(
+					await client.list<V1NetworkPolicy>("NetworkPolicy", ""),
+					network,
+				)
+			)
+				throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
+
+			const currentSecret = await client.readMetadata?.("Secret", name);
+			if (currentSecret) assertOwned(currentSecret, metadata);
+			else {
+				const token = sessionSandboxArchiveTokenV1(
+					input.serviceToken,
+					{
+						namespace: target.namespace,
+						sandboxId: target.sandboxId,
+						generation: target.sessionGeneration,
+						resourceFence: target.resourceFence,
+					},
+					operationId,
+				);
+				await client.create<V1Secret>({
+					apiVersion: "v1",
+					kind: "Secret",
+					metadata,
+					immutable: true,
+					stringData: { token },
+				});
+			}
+			await requireOriginal();
+			await client.create<V1Pod>({
+				apiVersion: "v1",
+				kind: "Pod",
+				metadata,
+				spec: {
+					...agentWorkloadPodPlacementV1(policy.piSessionPlacement),
+					restartPolicy: "OnFailure",
+					activeDeadlineSeconds: 3600,
+					automountServiceAccountToken: false,
+					enableServiceLinks: false,
+					...(policy.imagePullSecretName && {
+						imagePullSecrets: [{ name: policy.imagePullSecretName }],
+					}),
+					securityContext: {
+						runAsNonRoot: true,
+						runAsUser: 1000,
+						runAsGroup: 1000,
+						seccompProfile: { type: "RuntimeDefault" },
+					},
+					containers: [
+						{
+							name: "archive",
+							image: profile.initImage,
+							command: ["node", "/app/dist/workspaceCheckpointArchive.mjs"],
+							securityContext: {
+								allowPrivilegeEscalation: false,
+								readOnlyRootFilesystem: true,
+								capabilities: { drop: ["ALL"] },
+							},
+							resources: {
+								requests: {
+									cpu: "100m",
+									memory: "128Mi",
+									"ephemeral-storage": String(profile.ephemeralStorageBytes),
+								},
+								limits: {
+									memory: "512Mi",
+									"ephemeral-storage": String(profile.ephemeralStorageBytes),
+								},
+							},
+							env: [
+								{
+									name: "PLATFORM_CHECKPOINT_SESSION",
+									value: target.sessionId,
+								},
+
+								{ name: "PLATFORM_CHECKPOINT_AGENT", value: target.agentId },
+								{
+									name: "PLATFORM_CHECKPOINT_GENERATION",
+									value: String(target.sessionGeneration),
+								},
+								{ name: "PLATFORM_CHECKPOINT_OPERATION", value: operationId },
+								{ name: "PLATFORM_CHECKPOINT_ORIGIN", value: origin },
+							],
+							volumeMounts: [
+								{
+									name: "source",
+									mountPath: "/archive-source",
+									readOnly: true,
+								},
+								{ name: "scratch", mountPath: "/archive-scratch" },
+								{
+									name: "token",
+									mountPath: "/archive-credentials",
+									readOnly: true,
+								},
+							],
+						},
+					],
+					volumes: [
+						{
+							name: "source",
+							persistentVolumeClaim: { claimName: target.name, readOnly: true },
+						},
+						{
+							name: "scratch",
+							emptyDir: { sizeLimit: String(profile.volumeBytes) },
+						},
+						{ name: "token", secret: { secretName: name } },
+					],
+				},
+			});
+			return;
+		}
+
+		if (pod) {
+			if (pod.status?.phase !== "Succeeded") return;
+			await client.delete(pod);
+			return;
+		}
+		if (!(await isUnmounted(target)))
+			throw new Error("WORKSPACE_ARCHIVE_SOURCE_MOUNTED");
+		const currentPvc = await pvc.read(target.name);
+		if (currentPvc?.uid !== target.uid && currentPvc !== null)
+			throw new Error("WORKSPACE_ARCHIVE_PVC_IDENTITY_CONFLICT");
+		if (intent.phase === "copy") await requireOriginal();
+		await store.prepareArchivedPvcDeletion(intent);
+		if (currentPvc) {
+			await requireOriginal();
+			await pvc.delete(target);
+		}
+		if (await pvc.read(target.name)) return;
+		// Remove only the exact converter resources. The confirmed object remains durably referenced.
+		const secret = await client.readMetadata?.("Secret", name);
+		if (secret) {
+			assertOwned(secret, metadata);
+			await client.delete({ ...secret, kind: "Secret", apiVersion: "v1" });
+		}
+		const network = await client.read<V1NetworkPolicy>("NetworkPolicy", name);
+		if (network) {
+			assertOwned(network, metadata);
+			await client.delete(network);
+		}
+		await store.completePvcArchive(intent);
+	}
+
+	return {
+		async runOnce(signal: AbortSignal) {
+			const pending = await store.pendingPvcArchives(afterIntent);
+			afterIntent = pending.next;
+			for (const entry of pending.targets) {
+				if (signal.aborted) return;
+				await store
+					.withPvcArchiveLock(entry.operationId, async () => {
+						const current = await store.readPvcArchive(entry.target.sandboxId);
+						if (!signal.aborted && current?.operationId === entry.operationId)
+							await reconcile(current);
+					})
+					.catch(() =>
+						console.warn(
+							"WORKSPACE_ARCHIVE_UNCONFIRMED",
+							entry.target.sandboxId,
+						),
+					);
+			}
+			const due = await store.duePvcArchives(afterCandidate);
+			afterCandidate = due.next;
+			for (const candidate of due.candidates) {
+				if (signal.aborted) return;
+				try {
+					const current = await pvc.read(candidate.name);
+					if (
+						current?.uid === candidate.uid &&
+						!signal.aborted &&
+						(await isUnmounted({
+							...candidate,
+							resourceVersion: current.resourceVersion,
+						}))
+					) {
+						const initial = await store.preparePvcArchive(
+							{ ...candidate, resourceVersion: current.resourceVersion },
+							profile,
+						);
+						if (initial)
+							await store.withPvcArchiveLock(initial.operationId, async () => {
+								const current = await store.readPvcArchive(
+									initial.target.sandboxId,
+								);
+								if (
+									!signal.aborted &&
+									current?.operationId === initial.operationId
+								)
+									await reconcile(current);
+							});
+					}
+				} catch {
+					console.warn("WORKSPACE_ARCHIVE_NOT_STARTED", candidate.sandboxId);
+				}
+			}
+		},
+	};
+}

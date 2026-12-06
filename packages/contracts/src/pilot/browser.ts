@@ -1106,8 +1106,20 @@ const agentPage = z.strictObject({
 	items: z.array(AgentProjectionV1Schema),
 	nextCursor: OpaqueCursorV1Schema.nullable(),
 });
+export const WORKSPACE_RETENTION_HEADER = "x-platform-workspace-retention";
+export const WorkspaceRetentionStatusV1Schema = z.enum([
+	"archived",
+	"restoring",
+]);
+export type WorkspaceRetentionStatusV1 = z.infer<
+	typeof WorkspaceRetentionStatusV1Schema
+>;
 export const ConversationPageV1Schema = z.strictObject({
-	items: z.array(ConversationProjectionV1Schema),
+	items: z.array(
+		ConversationProjectionV1Schema.extend({
+			workspaceRetentionStatus: WorkspaceRetentionStatusV1Schema.optional(),
+		}),
+	),
 	nextCursor: OpaqueCursorV1Schema.nullable(),
 });
 const applicationPageV2 = applicationPage.extend({
@@ -1595,6 +1607,9 @@ export const pilotBrowserHttpOpenApiPathsV1 = {
 			operationId: "listConversations",
 			requestParams: {
 				path: agentPath,
+				header: z.object({
+					[WORKSPACE_RETENTION_HEADER]: z.literal("1").optional(),
+				}),
 				query: pageQuery.extend({ includeReadOnly: z.boolean().optional() }),
 			},
 			responses: {

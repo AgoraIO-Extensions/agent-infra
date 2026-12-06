@@ -57,3 +57,16 @@ export function sessionSandboxFileExchangeTokenV1(
 		)
 		.digest("base64url");
 }
+
+/** Purpose-bound credential used only by the stopped-volume converter. */
+export function sessionSandboxArchiveTokenV1(
+	deploymentServiceToken: string,
+	binding: SessionSandboxFileExchangeBindingV1,
+	operationId: string,
+): string {
+	return createHmac("sha256", deploymentServiceToken)
+		.update(
+			`session-sandbox-workspace-archive-v1\0${binding.namespace}\0${binding.sandboxId}\0${binding.generation}\0${binding.resourceFence}\0${operationId}`,
+		)
+		.digest("base64url");
+}

@@ -4,7 +4,6 @@ import { mkdir, open, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { DurableJsonFile } from "@agent-infra/agent-runtime";
 import {
 	WorkspaceCheckpointReserveResultV1Schema,
 	type WorkspaceCheckpointUploadV1,
@@ -12,6 +11,7 @@ import {
 	type WorkspaceCheckpointWriteResultV1,
 	workspaceCheckpointLimitBytesV1,
 } from "@agent-infra/contracts/files";
+import { DurableJsonFile } from "./durable-json.js";
 import {
 	archiveWorkspaceCheckpoint,
 	checkpointUnavailable,
@@ -99,13 +99,15 @@ export class WorkspaceCheckpointWriter {
 	constructor(
 		private readonly options: {
 			workspace: string;
+			staging?: string;
 			origin: string;
 			serviceToken: string;
 			sessionId: string;
 			fetch?: typeof fetch;
 		},
 	) {
-		this.staging = join(options.workspace, ".runtime-checkpoint");
+		this.staging =
+			options.staging ?? join(options.workspace, ".runtime-checkpoint");
 	}
 
 	async initialize(sequence: number) {
@@ -136,7 +138,7 @@ export class WorkspaceCheckpointWriter {
 	}
 
 	async save(
-		purpose: "round" | "lifecycle",
+		purpose: "round" | "lifecycle" | "archive",
 		binding: Omit<CheckpointWrite, "baseSequence"> & { baseSequence?: number },
 	) {
 		const previous = this.queue;
@@ -158,7 +160,7 @@ export class WorkspaceCheckpointWriter {
 	}
 
 	private async saveOnce(
-		purpose: "round" | "lifecycle",
+		purpose: "round" | "lifecycle" | "archive",
 		write: CheckpointWrite,
 	) {
 		const { baseSequence, operationId, sequence } = write;

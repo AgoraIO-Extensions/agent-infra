@@ -371,10 +371,14 @@ export async function requestSessionSandboxResume(
 		row.status === "succeeded" || row.status === "retry_scheduled";
 	if (!reopened && !["pending", "processing"].includes(row.status))
 		return false;
-	await reserveSessionSandboxResumeBudgetV1(
-		transaction,
-		lifecycle.source.sandbox.sandboxId,
-	);
+	const [archive] =
+		await transaction`select 1 from platform.session_sandbox_allocations
+		where sandbox_id=${lifecycle.source.sandbox.sandboxId} and checkpoint_state ? 'archive'`;
+	if (!archive)
+		await reserveSessionSandboxResumeBudgetV1(
+			transaction,
+			lifecycle.source.sandbox.sandboxId,
+		);
 	const updated = await transaction`
 		update platform.outbox_items
 		set payload = payload || ${transaction.json({
@@ -429,6 +433,24 @@ export const sessionSandboxResumableSql = `exists (
    )
 )`;
 
+// List facts read the current allocation, never the previous fence's restore receipt.
+const restorableWorkspaceSql = `
+ s.workspace_storage = 'checkpoint' and c.status <> 'unavailable'
+ and s.checkpoint_state->'current'->'chain'->0 is not null
+`;
+const restoringWorkspaceSql = `
+ ${restorableWorkspaceSql}
+ and s.desired_state = 'running' and s.status in ('applying', 'observed')
+ and s.checkpoint_state->'restore'->'generation' = to_jsonb(s.session_generation)
+ and s.checkpoint_state->'restore'->'resourceFence' = to_jsonb(s.resource_fence)
+ and s.checkpoint_state->'restore'->'expected'->'sequence' = s.checkpoint_state->'current'->'sequence'
+`;
+export const workspaceRetentionStatusSql = `case
+ when ${restorableWorkspaceSql} and s.status = 'stopped' and s.desired_state = 'stopped'
+   and s.resource_observation->>'status' = 'stopped' then 'archived'
+ when ${restoringWorkspaceSql} then 'restoring'
+end`;
+
 /** Current Web admission facts for history lists. Aliases: c = Conversation, s = Sandbox, a = Agent application. */
 export const webConversationContinuableSql = `
  a.status = 'available' and c.status <> 'unavailable'
@@ -439,7 +461,7 @@ export const webConversationContinuableSql = `
      and platform.current_personal_runtime(c.agent_id) is null and c.personal_runtime_target is null
      and ((s.status = 'ready' and s.desired_state = 'running'
        and s.resource_fence between 1 and 9007199254740991 and s.resource_observation->>'status' = 'ready')
-       or (${sessionSandboxResumableSql})))
+       or (${sessionSandboxResumableSql}) or (${restoringWorkspaceSql})))
    or (s.sandbox_id is null and c.personal_runtime_target is not null
      and platform.personal_runtime_admission_allowed(
        platform.current_personal_runtime(c.agent_id), c.agent_id, c.actor_id, c.principal_type, c.channel_id, c.id))

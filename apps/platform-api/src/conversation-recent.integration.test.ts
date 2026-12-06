@@ -267,6 +267,60 @@ beforeEach(async () => {
 });
 
 describe("recent generated client → production assembly/HTTP/Core → PostgreSQL", () => {
+	it("projects confirmed checkpoint states to both opted-in Web lists", async () => {
+		for (const [id, actor] of [
+			["checkpoint", "owner"],
+			["another-user", "other"],
+		] as const) {
+			await seedConversation(id, "a", "2026-09-05T00:00:00Z", actor);
+			await seedSessionSandboxFixture(sql, id);
+			await sql`update platform.session_sandbox_allocations set
+				workspace_storage='checkpoint', checkpoint_last_sequence=1,
+				checkpoint_state='{"current":{"sequence":1,"chain":[{"sequence":1,"kind":"full"}]}}',
+				status='stopped', desired_state='stopped', resource_observation='{"status":"stopped"}'
+				where conversation_id=${id}`;
+		}
+		await sql`insert into platform.outbox_items (id, scope_type, scope_id, operation, payload, status, trace_id)
+			values ('checkpoint-stop', 'conversation', 'checkpoint', 'conversation.sandbox.reconcile.v1',
+				'{"lifecycle":{"reason":"idle_reclaim","authority":{"targetDesiredState":"running"},"stopReceipt":{}}}', 'succeeded', 'trace-fixture')`;
+		const list = async (path: string, optIn = true) => {
+			const response = await fetch(origin + path, {
+				headers: {
+					Cookie: "fixture-session=owner",
+					...(optIn && { "x-platform-workspace-retention": "1" }),
+				},
+			});
+			expect(response.status).toBe(200);
+			return RecentPersonalConversationPageV2Schema.parse(await response.json())
+				.items;
+		};
+		const lists = [recentPath, "/api/v1/agents/a/conversations"];
+		for (const path of lists) {
+			expect(await list(path)).toMatchObject([
+				{ conversationId: "checkpoint", workspaceRetentionStatus: "archived" },
+			]);
+			expect((await list(path, false))[0]).not.toHaveProperty(
+				"workspaceRetentionStatus",
+			);
+		}
+		await sql`update platform.session_sandbox_allocations set status='applying', desired_state='running', resource_fence=2,
+			checkpoint_state=checkpoint_state || '{"restore":{"generation":1,"resourceFence":2,"expected":{"sequence":1}}}'::jsonb
+			where conversation_id='checkpoint'`;
+		for (const path of lists) {
+			expect(await list(path)).toMatchObject([
+				{ conversationId: "checkpoint", workspaceRetentionStatus: "restoring" },
+			]);
+		}
+		await sql`update platform.session_sandbox_allocations set resource_fence=3 where conversation_id='checkpoint'`;
+		for (const path of lists) {
+			expect(await list(path + "?includeReadOnly=true")).toMatchObject([
+				{ conversationId: "checkpoint" },
+			]);
+			expect(
+				(await list(path + "?includeReadOnly=true"))[0],
+			).not.toHaveProperty("workspaceRetentionStatus");
+		}
+	});
 	it("omits legacy read-only rows by default before applying either Web list limit", async () => {
 		await seedConversation("z-ready", "a", "2026-09-05T00:00:00Z");
 		await seedSessionSandboxFixture(sql, "z-ready");

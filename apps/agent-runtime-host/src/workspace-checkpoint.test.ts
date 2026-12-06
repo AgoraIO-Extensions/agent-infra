@@ -13,6 +13,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	collectWorkspaceCheckpoint,
+	WorkspaceCheckpointWriter,
+} from "@agent-infra/agent-runtime/workspace-checkpoint";
+import {
 	canonicalWorkspaceCheckpointChainV1,
 	type WorkspaceCheckpointRestoreV1,
 	type WorkspaceCheckpointUploadV1,
@@ -21,8 +25,6 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { restoreWorkspaceCheckpointV1 } from "../../platform-worker/src/workspace-checkpoint-init.js";
 import { openRuntimeWorkspaceCheckpoint } from "./workspace-checkpoint.js";
-import { collectWorkspaceCheckpoint } from "./workspace-checkpoint-archive.js";
-import { WorkspaceCheckpointWriter } from "./workspace-checkpoint-write.js";
 
 describe("Pi workspace checkpoint", () => {
 	it("measures recoverable file bytes including native state and excluding caches", async () => {

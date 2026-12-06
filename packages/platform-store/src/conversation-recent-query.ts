@@ -1,3 +1,4 @@
+import type { WorkspaceRetentionStatusV1 } from "@agent-infra/contracts/pilot";
 import {
 	type AgentManagementStateV1,
 	parseCurrentTaskUserV1,
@@ -14,6 +15,7 @@ import type { ConversationQueryProjectionV1 } from "./conversation-query.js";
 import {
 	conversationSandboxReadBindingSql,
 	webConversationContinuableSql,
+	workspaceRetentionStatusSql,
 } from "./session-sandbox.js";
 import { decodePersistedWorkloadStateV1 } from "./workload-reconciliation.js";
 
@@ -23,6 +25,7 @@ interface Row {
 	readonly sandbox_desired_state: string | null;
 	readonly sandbox_resource_fence: number | string | null;
 	readonly sandbox_observation_status: string | null;
+	readonly workspace_retention_status: WorkspaceRetentionStatusV1 | null;
 	readonly sandbox_id: string | null;
 	readonly resource_name: string | null;
 	readonly workspace_scope: string | null;
@@ -175,6 +178,7 @@ function readPage(
 					s.sandbox_id, s.resource_name, s.workspace_scope,
 					s.status as sandbox_status, s.desired_state as sandbox_desired_state,
                     s.resource_fence as sandbox_resource_fence, s.resource_observation->>'status' as sandbox_observation_status,
+					${workspaceRetentionStatusSql} as workspace_retention_status,
 					c.selected_model_option_id, c.selected_reasoning_level,
 					c.last_conversation_cursor, c.created_at, c.updated_at,
 					to_char(c.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as exact_updated_at,

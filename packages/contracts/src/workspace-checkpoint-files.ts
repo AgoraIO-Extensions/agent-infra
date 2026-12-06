@@ -252,7 +252,7 @@ const security = [{ WorkspaceCheckpointBearer: [] }];
 const operationHeader = {
 	"X-Platform-Checkpoint-Operation": WorkspaceCheckpointOperationIdV1Schema,
 };
-const writePurpose = z.enum(["round", "lifecycle"]);
+const writePurpose = z.enum(["round", "lifecycle", "archive"]);
 const restorePurpose = z.literal("restore");
 const path = (purpose: z.ZodType, parts = {}) =>
 	z.strictObject({

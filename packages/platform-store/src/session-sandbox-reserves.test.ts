@@ -66,6 +66,7 @@ import {
 	reserveSessionSandboxPreparationBudgetV1,
 } from "./session-sandbox-reserves.js";
 import { persistSessionSandboxUpgradeIntents } from "./session-sandbox-upgrade.js";
+import { PostgresSessionWorkspaceReclamationStoreV1 } from "./session-workspace-reclamation.js";
 import { PostgresWorkspaceCheckpointStoreV1 } from "./workspace-checkpoint-store.js";
 
 const imageDigest = `sha256:${"a".repeat(64)}`;
@@ -718,6 +719,201 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 		}
 	});
 
+	it("keeps the PVC bound until the same confirmed legacy Pi archive can replace it", async () => {
+		const repository = "registry.example.test/runtime/pi";
+		await seedReserveAgent("pi", true, false, repository);
+		const created = await create(execution(null));
+		if (created.outcome !== "accepted")
+			throw new Error("Expected created Session");
+		const sessionId = created.result.conversationId;
+		const [a] =
+			await sql`select sandbox_id, resource_name from platform.session_sandbox_allocations where conversation_id=${sessionId}`;
+		const t = {
+			sessionId,
+			agentId: "agent",
+			sandboxId: String(a?.sandbox_id),
+			name: String(a?.resource_name),
+			namespace: config.namespace,
+			sessionGeneration: 1,
+			resourceFence: 2,
+			uid: "original-pvc",
+			resourceVersion: "4",
+		};
+		const pvc = {
+			kind: "PersistentVolumeClaim",
+			namespace: config.namespace,
+			name: t.name,
+			uid: t.uid,
+			resourceVersion: "3",
+		};
+		const stopReceipt = {
+			schemaVersion: 1,
+			sandboxId: t.sandboxId,
+			sessionId,
+			sourceGeneration: 1,
+			sourceResourceFence: 1,
+			targetGeneration: 1,
+			targetResourceFence: 2,
+			removed: [],
+			retainedPVC: pvc,
+		};
+		const stopped = {
+			status: "stopped",
+			resources: [pvc],
+			sourceStop: stopReceipt,
+		};
+		const sourcePolicy = {
+			namespace: config.namespace,
+			resourceConfigurationHash: resourceHash,
+			configurationRevision: 1,
+			workloadRevision: 1,
+			managementFence: 1,
+			imageDigest,
+		};
+		const lifecycle = {
+			schemaVersion: 1,
+			reason: "idle_reclaim",
+			authority: {
+				kind: "management",
+				applicationId: "application",
+				managementRevision: 1,
+				managementFence: 1,
+				workloadRevision: 1,
+				targetDesiredState: "running",
+			},
+			source: {
+				sandbox: {
+					schemaVersion: 1,
+					sandboxId: t.sandboxId,
+					sessionId,
+					agentId: "agent",
+					principal: { kind: "user", id: "user-a" },
+					channelId: "web",
+					generation: 1,
+					resourceName: t.name,
+					workspaceScope: t.sandboxId,
+				},
+				resourceFence: 1,
+				policy: sourcePolicy,
+				observation: { status: "stopped", resources: [pvc] },
+				modelProjection: {
+					standardTemplateBinding: {
+						templateId: "pi",
+						driver: "pi",
+						imageDigest,
+					},
+				},
+			},
+			stopReceipt,
+		};
+		await sql`update platform.session_sandbox_allocations set status='stopped',desired_state='stopped',resource_fence=2,
+			resource_observation=${sql.json(stopped)},resource_policy=${sql.json(sourcePolicy)} where conversation_id=${sessionId}`;
+		await sql`update platform.outbox_items set status='succeeded', payload=payload || ${sql.json({ lifecycle })} where scope_id=${sessionId}`;
+		await sql`insert into platform.conversation_audit_events(id,conversation_id,agent_id,actor_id,action,trace_id,request_id,occurred_at,details)
+			values('stopped-proof',${sessionId},'agent','user-a','conversation.sandbox.observed','trace','request',now()-interval '8 days',
+				${sql.json({ sandboxId: t.sandboxId, sessionGeneration: 1, resourceFence: 2, status: "stopped" })})`;
+		const profile = {
+			namespace: config.namespace,
+			templateImage: `${repository}@${imageDigest}`,
+			initImage: `registry.example.test/worker@${imageDigest}`,
+			volumeBytes: 16 * 1024 ** 3,
+			ephemeralStorageBytes: 20 * 1024 ** 3,
+		};
+		const retention = new PostgresSessionWorkspaceReclamationStoreV1(
+			database.databaseUrl,
+			{
+				namespace: config.namespace,
+				minimumStoppedMs: 90 * 86_400_000,
+				retainedAgentIds: [],
+				retainedSessionIds: [],
+				retainedSandboxIds: [],
+			},
+			"deployment-retention-policy",
+			7 * 86_400_000,
+		);
+		const checkpoints = new PostgresWorkspaceCheckpointStoreV1(
+			database.databaseUrl,
+		);
+		try {
+			expect((await retention.duePvcCandidates("")).candidates).toEqual([]);
+			expect((await retention.duePvcArchives("")).candidates).toMatchObject([
+				{ sandboxId: t.sandboxId },
+			]);
+			const intent = await retention.preparePvcArchive(t, profile);
+			if (!intent) throw new Error("Expected archive operation");
+			expect(await retention.preparePvcArchive(t, profile)).toBeUndefined();
+			expect((await retention.pendingPvcArchives("")).targets).toMatchObject([
+				{ operationId: intent.operationId, target: t },
+			]);
+			await expect(
+				retention.prepareArchivedPvcDeletion(intent),
+			).rejects.toThrow("UNCONFIRMED");
+			const access = {
+				sessionId,
+				purpose: "archive",
+				operationId: intent.operationId,
+				authorize: () => true,
+			} as const;
+			const sha256 = "d".repeat(64);
+			const reserved = await checkpoints.reserve(
+				access,
+				{
+					kind: "full",
+					baseSequence: 0,
+					workspaceBytes: 5,
+					parts: [{ sizeBytes: 5, sha256 }],
+				},
+				{ maxPartBytes: 128, maxDeltas: 3, maxDeltaBytes: 256 },
+			);
+			if (reserved?.outcome !== "upload")
+				throw new Error("Expected archive upload binding");
+			const [part] = reserved.intent.parts;
+			if (!part) throw new Error("Expected archive part");
+			expect(
+				await checkpoints.recordPart(access, 0, part.objectRef, {
+					version: "1",
+					etag: "archive",
+					sha256,
+					sizeBytes: 5,
+					mediaType: "application/octet-stream",
+				}),
+			).toBe(true);
+			expect(
+				await checkpoints.confirm(access, async () => false),
+			).toMatchObject({ outcome: "incomplete" });
+			await expect(
+				retention.prepareArchivedPvcDeletion(intent),
+			).rejects.toThrow("UNCONFIRMED");
+			expect(await checkpoints.confirm(access, async () => true)).toMatchObject(
+				{ outcome: "saved", sequence: 1 },
+			);
+			await sql`update platform.session_sandbox_allocations set resource_observation=jsonb_set(resource_observation,
+				'{sourceStop,retainedPVC,uid}', '"replacement-pvc"') where sandbox_id=${t.sandboxId}`;
+			await expect(
+				retention.prepareArchivedPvcDeletion(intent),
+			).rejects.toThrow("INTENT_CONFLICT");
+			await sql`update platform.session_sandbox_allocations set resource_observation=${sql.json(stopped)} where sandbox_id=${t.sandboxId}`;
+			await expect(retention.completePvcArchive(intent)).rejects.toThrow(
+				"UNCONFIRMED",
+			);
+			await retention.prepareArchivedPvcDeletion(intent);
+			await retention.completePvcArchive(intent);
+			await retention.completePvcArchive(intent);
+			expect(
+				await sql`select sandbox_id, workspace_storage, desired_state from platform.session_sandbox_allocations where sandbox_id=${t.sandboxId}`,
+			).toEqual([
+				{
+					sandbox_id: t.sandboxId,
+					workspace_storage: "checkpoint",
+					desired_state: "stopped",
+				},
+			]);
+			expect((await retention.pendingPvcArchives("")).targets).toEqual([]);
+			expect(await checkpoints.isCurrent(access)).toBe(false);
+		} finally {
+			await Promise.all([checkpoints.close(), retention.close()]);
+		}
+	});
 	it.each([false, true])(
 		"admits a nonempty Pi restore and commits its observation (ready: %s)",
 		async (ready) => {

@@ -8,6 +8,7 @@ export default defineConfig({
 		"./src/pi-skill-read.ts",
 		"./src/opencode-workspace-read-plugin.ts",
 		"./src/native-shell.ts",
+		"./src/workspace-checkpoint.ts",
 	],
 	format: "esm",
 	outDir: "./dist",

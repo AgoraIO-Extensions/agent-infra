@@ -1,5 +1,8 @@
 import { OpaqueCursorV1Schema } from "@agent-infra/contracts";
-import { RecentPersonalConversationPageV2Schema } from "@agent-infra/contracts/pilot";
+import {
+	RecentPersonalConversationPageV2Schema,
+	WORKSPACE_RETENTION_HEADER,
+} from "@agent-infra/contracts/pilot";
 import type { Client } from "../../pilot/generated-v2/client/index.js";
 import { listRecentPersonalConversationsV2 } from "../../pilot/generated-v2/sdk.gen.js";
 import type { ListRecentPersonalConversationsV2Response } from "../../pilot/generated-v2/types.gen.js";
@@ -51,6 +54,7 @@ export async function loadRecentPersonalConversationsPage({
 	try {
 		const result = await listRecentPersonalConversationsV2({
 			client,
+			headers: { [WORKSPACE_RETENTION_HEADER]: "1" },
 			query: {
 				limit,
 				...(includeReadOnly === undefined ? {} : { includeReadOnly }),
