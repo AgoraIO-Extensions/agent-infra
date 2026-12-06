@@ -244,7 +244,7 @@ function kubeSpdyForward(websocket, targetPort) {
 	});
 }
 
-export async function apiFixture(t, scope, mode, activeImage) {
+export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 	const namespace = recoveryNamespace;
 	const { approved } = scope;
 	const { target, actor } = approved;
@@ -258,6 +258,7 @@ export async function apiFixture(t, scope, mode, activeImage) {
 	const calls = [];
 	const writes = [];
 	let runtimeStartup;
+	let unavailableReadback = false;
 	let submitCount = 0;
 	let claimReadbacks = 0;
 	let version = 20;
@@ -331,7 +332,7 @@ export async function apiFixture(t, scope, mode, activeImage) {
 			.filter((item) => ["Role", "ClusterRole"].includes(item.kind))
 			.map((item) => [item.kind, item.rules]),
 	);
-	if (mode === "extra-permission")
+	if (mode === "extra-permission" || mode === "intent-extra-permission")
 		roles.Role.push({
 			apiGroups: [""],
 			resources: ["secrets"],
@@ -433,6 +434,11 @@ export async function apiFixture(t, scope, mode, activeImage) {
 				calls,
 				submitCount,
 				runtimeStartup,
+				intentData: originalReceipt
+					? objects.get(candidateReceiptName).data
+					: undefined,
+				receiptVersion:
+					objects.get(candidateReceiptName).metadata.resourceVersion,
 				receiptStatus: objects.get(candidateReceiptName)?.data?.["receipt.json"]
 					? JSON.parse(
 							Buffer.from(
@@ -635,7 +641,7 @@ export async function apiFixture(t, scope, mode, activeImage) {
 					capacity: object.spec.resources.requests,
 				};
 			if (resource === "pods") {
-				if (mode === "named-success")
+				if (mode === "named-success" || mode === "intent-success")
 					runtimeStartup = recoveryRuntimeStartup(object);
 				object.spec.nodeName = "virtual-kubelet-fixture";
 				object.metadata.annotations = {
@@ -667,6 +673,10 @@ export async function apiFixture(t, scope, mode, activeImage) {
 		if (name === candidateReceiptName) {
 			const receipt = objects.get(candidateReceiptName);
 			if (verb === "get") {
+				if (unavailableReadback) {
+					unavailableReadback = false;
+					return reply(403, status(403, "receipt readback unavailable"));
+				}
 				if (
 					mode === "claim-changed" &&
 					receipt.data?.["receipt.json"] &&
@@ -676,14 +686,41 @@ export async function apiFixture(t, scope, mode, activeImage) {
 				return reply(200, receipt);
 			}
 			const patch = await readJson(request);
+			const write = patch.at(-1);
+			const data =
+				write.path === "/data"
+					? write.value
+					: { ...receipt.data, "recovery-intent.json": write.value };
+			if (originalReceipt && mode === "intent-original-drift") {
+				receipt.data["receipt.json"] += "=";
+				receipt.metadata.resourceVersion = String(++version);
+			}
+			if (originalReceipt && mode === "intent-cas-conflict") {
+				receipt.data = data;
+				receipt.metadata.resourceVersion = String(++version);
+			}
 			if (
 				patch[0].value !== receipt.metadata.uid ||
-				patch[1].value !== receipt.metadata.resourceVersion
+				patch[1].value !== receipt.metadata.resourceVersion ||
+				patch.some(
+					(op) =>
+						op.op === "test" &&
+						op.path === "/data" &&
+						JSON.stringify(op.value) !== JSON.stringify(receipt.data),
+				)
 			)
 				return reply(409, status(409, "receipt conflict"));
-			receipt.data = patch.at(-1).value;
+			receipt.data = data;
 			receipt.metadata.resourceVersion = String(++version);
 			writes.push([verb, resource, name, receipt.metadata.uid]);
+			if (
+				mode === "intent-lost-response" ||
+				(mode === "intent-pass-lost-response" &&
+					JSON.parse(Buffer.from(data["recovery-intent.json"], "base64"))
+						.status === "passed")
+			)
+				return request.socket.destroy();
+			if (mode === "intent-unconfirmed") unavailableReadback = true;
 			return reply(200, receipt);
 		}
 		const stored = objects.get(resource);
@@ -798,10 +835,21 @@ export async function apiFixture(t, scope, mode, activeImage) {
 		apiVersion: "v1",
 		kind: "Secret",
 		type: "Opaque",
+		...(originalReceipt && {
+			data: {
+				"receipt.json": originalReceipt,
+				...(mode === "intent-adoption-exists" && {
+					"recovery-adoption.json": "fixture-marker",
+				}),
+			},
+		}),
 		metadata: {
 			namespace,
 			name: candidateReceiptName,
-			uid: approved.receiptUid,
+			uid:
+				mode === "intent-wrong-uid"
+					? "fixture-unapproved-slot-uid"
+					: approved.receiptUid,
 			resourceVersion: "4",
 			labels: { "agent-infra.agora.io/bootstrap-id": target.installationId },
 		},

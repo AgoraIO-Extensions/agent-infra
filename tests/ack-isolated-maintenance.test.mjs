@@ -21,6 +21,7 @@ import {
 	candidateReceiptName,
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
+import { readQualificationScope } from "../deploy/ack/isolated-recovery-qualification.ts";
 import {
 	modelToken,
 	relayKey,
@@ -379,7 +380,10 @@ function maintenanceFixture(
 			recoveryWindow?.mode === "target-drift"
 				? { ...target, installationId: "different-installation" }
 				: target,
-		...(recoveryWindow && { recoveryQualification: recoveryWindow.scope }),
+		...(recoveryWindow && {
+			recoveryQualification: recoveryWindow.scope,
+			recoveryQualificationIntent: recoveryWindow.intent,
+		}),
 		app: publication,
 		codex: publication,
 		workerConfiguration: {
@@ -569,8 +573,14 @@ function maintenanceFixture(
 					const operations = JSON.parse(
 						readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
 					);
+					const write = operations.at(-1);
 					const status = JSON.parse(
-						Buffer.from(operations.at(-1).value["receipt.json"], "base64"),
+						Buffer.from(
+							write.path === "/data"
+								? write.value["receipt.json"]
+								: write.value,
+							"base64",
+						),
 					).status;
 					if (status === "claimed") {
 						candidateClaimWritten = true;
@@ -668,6 +678,10 @@ function maintenanceFixture(
 		assert.equal(kind, "secret");
 		secretReads.push(name);
 		if (name === nextHistory) {
+			assert(
+				!recoveryWindow?.statusOperation,
+				"qualification status touched the successor",
+			);
 			assert.equal(args[args.indexOf("-o") + 1], "name");
 			let observed = successor;
 			if (dryRunCompleted && successorAfterDryRun)
@@ -755,7 +769,21 @@ function maintenanceFixture(
 		const secrets = {
 			"ack4405-maintenance": {
 				data: seal({
-					"maintenance.json": JSON.stringify(supply),
+					"maintenance.json": JSON.stringify(
+						recoveryWindow?.statusOperation
+							? { ...supply, recoveryQualification: undefined }
+							: supply,
+					),
+					...(recoveryWindow?.statusOperation && {
+						"codex-recovery-adoption.json": JSON.stringify({
+							schemaVersion: 1,
+							executorSource: source,
+							candidateOperation: recoveryWindow.statusOperation,
+							publicationId: "fixture-approved",
+							capacity: { schemaVersion: 1 },
+							pvc: { name: "original-pvc", uid: "fixture-pvc" },
+						}),
+					}),
 					...qualification,
 				}),
 			},
@@ -789,7 +817,7 @@ function maintenanceFixture(
 		secretReads,
 		qualificationRuns,
 		live,
-		start: () =>
+		start: (selected = action) =>
 			runMaintenance(
 				{
 					GITHUB_REPOSITORY: repository,
@@ -798,12 +826,12 @@ function maintenanceFixture(
 					GITHUB_REF_PROTECTED: "true",
 					GITHUB_SHA: source,
 					GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/maintain-ack-4405.yml@refs/heads/main`,
-					ACK_4405_COMMAND: action,
+					ACK_4405_COMMAND: selected,
 					KUBERNETES_OIDC_AUDIENCE: "fixture",
 					RUNNER_TEMP: directory,
 					...(recoveryWindow && {
-						GITHUB_RUN_ID: "10101",
-						GITHUB_RUN_ATTEMPT: "1",
+						GITHUB_RUN_ID: recoveryWindow.run ?? "10101",
+						GITHUB_RUN_ATTEMPT: recoveryWindow.attempt ?? "1",
 						GITHUB_REPOSITORY_OWNER_ID: "10",
 						GITHUB_REPOSITORY_ID: "20",
 					}),
@@ -1176,6 +1204,22 @@ const extraQualificationPermissions = [
 	"extra-serviceaccount-get",
 	"extra-serviceaccount-list-watch",
 ];
+const intentFailures = {
+	"intent-missing": "CANDIDATE_OPERATION_EXISTS",
+	"intent-adoption-exists": "CANDIDATE_OPERATION_EXISTS",
+	"intent-already-passed": "CANDIDATE_INTENT_INVALID",
+	"intent-old-run": "CANDIDATE_INTENT_INVALID",
+	"intent-rerun": "CANDIDATE_INTENT_INVALID",
+	"intent-wrong-uid": "CANDIDATE_SLOT_CHANGED",
+	"intent-wrong-scope": "CANDIDATE_INTENT_INVALID",
+	"intent-extra-permission": "QUALIFICATION_PERMISSION_UNVERIFIED",
+	"intent-original-drift": "CANDIDATE_DELIVERY_UNCONFIRMED",
+	"intent-cas-conflict": "CANDIDATE_DELIVERY_UNCONFIRMED",
+	"intent-lost-response": "CANDIDATE_DELIVERY_UNCONFIRMED",
+	"intent-pass-lost-response": "CANDIDATE_DELIVERY_UNCONFIRMED",
+	"intent-unconfirmed": "CANDIDATE_DELIVERY_UNCONFIRMED",
+	"intent-expired": "QUALIFICATION_WINDOW_EXPIRED",
+};
 for (const mode of [
 	"named-success",
 	"foreign-resource",
@@ -1189,6 +1233,8 @@ for (const mode of [
 	"dry-run-pod-drift",
 	"expired-claim",
 	"expired-publication",
+	"intent-success",
+	...Object.keys(intentFailures),
 ]) {
 	test(`protected maintenance uses one scoped recovery claim with native clients: ${mode}`, {
 		timeout: 60_000,
@@ -1218,6 +1264,34 @@ for (const mode of [
 			receiptUid: "581d789e-7dd0-4d7b-91ba-b4aa852ea01f",
 			expiresAt: Date.now() + 60_000,
 		};
+		const originalReceipt = mode.startsWith("intent-")
+			? Buffer.from(
+					JSON.stringify({
+						schemaVersion: 1,
+						status: mode === "intent-already-passed" ? "passed" : "claimed",
+						...(mode === "intent-already-passed" && {
+							validUntil: scope.expiresAt,
+							architecture: scope.architecture,
+						}),
+						binding: {
+							target: readQualificationScope(scope).approved.target,
+							imageReference: codex
+								.get("agent-runtime-codex")
+								.source.replace(
+									/@sha256:[a-f0-9]{64}$/u,
+									"@" + scope.imageDigest,
+								),
+							imageDigest: scope.imageDigest,
+							activeImage: codex.get("agent-runtime-codex").source,
+							operation: { run: "10001", attempt: "1" },
+							qualificationScope: {
+								owner: "fd161c3a-6bfa-4967-aa18-7f176bc503e0",
+								sha256: "7".repeat(64),
+							},
+						},
+					}),
+				).toString("base64")
+			: undefined;
 		const child = spawn(
 			process.execPath,
 			[
@@ -1226,12 +1300,13 @@ for (const mode of [
 				`
 			import { readQualificationScope } from "./deploy/ack/isolated-recovery-qualification.ts";
 			import { apiFixture } from "./tests/support/ack-recovery-qualification-api.mjs";
-			const port = await apiFixture({ after() {} }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2]);
+			const port = await apiFixture({ after() {} }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4]);
 			console.log(port);
 		`,
 				JSON.stringify(scope),
 				codex.get("agent-runtime-codex").source,
 				mode,
+				...(originalReceipt ? [originalReceipt] : []),
 			],
 			{ stdio: ["ignore", "pipe", "pipe"] },
 		);
@@ -1245,14 +1320,38 @@ for (const mode of [
 		assert(Number.isSafeInteger(port) && port > 0);
 		const actualNow = Date.now.bind(Date);
 		let clock;
-		if (mode === "expired-claim" || mode === "expired-publication")
+		if (
+			["expired-claim", "expired-publication", "intent-expired"].includes(mode)
+		)
 			t.mock.method(Date, "now", () => clock ?? actualNow());
 		const recoveryWindow = {
 			scope,
 			mode,
+			run:
+				mode === "intent-old-run" || mode === "intent-rerun"
+					? "10001"
+					: undefined,
+			attempt: mode === "intent-rerun" ? "2" : undefined,
+			intent:
+				originalReceipt && mode !== "intent-missing"
+					? {
+							schemaVersion: 1,
+							originalOperation: "10001/1",
+							originalReceiptSha256: createHash("sha256")
+								.update(originalReceipt)
+								.digest("hex"),
+							receiptUid: scope.receiptUid,
+							scopeOwner: owner,
+							scopeSha256:
+								mode === "intent-wrong-scope"
+									? "0".repeat(64)
+									: readQualificationScope(scope).binding.sha256,
+						}
+					: undefined,
 			afterCandidateRead: (childCompleted) => {
 				if (
-					(mode === "expired-claim" && !childCompleted) ||
+					(["expired-claim", "intent-expired"].includes(mode) &&
+						!childCompleted) ||
 					(mode === "expired-publication" && childCompleted)
 				)
 					clock = scope.expiresAt;
@@ -1276,6 +1375,88 @@ for (const mode of [
 		const facts = await snapshot();
 		const logs = [...fixture.stdout, ...fixture.stderr].join("\n");
 		assert(!logs.includes(modelToken) && !logs.includes(relayKey));
+		if (originalReceipt) {
+			const success = mode === "intent-success";
+			const measured = success || mode === "intent-pass-lost-response";
+			assert.equal(result, success ? 0 : 1, logs);
+			assert.equal(
+				facts.receiptStatus,
+				mode === "intent-already-passed" ? "passed" : "claimed",
+			);
+			assert.equal(
+				facts.intentData["receipt.json"],
+				originalReceipt + (mode === "intent-original-drift" ? "=" : ""),
+			);
+			assert.equal(facts.submitCount, measured ? 1 : 0);
+			const persisted = facts.intentData["recovery-intent.json"];
+			if (measured) {
+				assert.equal(
+					JSON.parse(Buffer.from(persisted, "base64")).status,
+					"passed",
+				);
+				if (success)
+					assert.deepEqual(facts.runtimeStartup, {
+						rendered: "accepted",
+						fullUuid: "RUNTIME_CONFIGURATION_INVALID",
+						wrongAgent: "RUNTIME_CONFIGURATION_INVALID",
+					});
+				assert.deepEqual(
+					facts.writes.map(([verb]) => verb),
+					[
+						"patch",
+						...Array(5).fill("create"),
+						...Array(5).fill("delete"),
+						"patch",
+					],
+				);
+				if (!success) {
+					assert.match(logs, /ACK_4405_CANDIDATE_DELIVERY_UNCONFIRMED/u);
+					assert.deepEqual(fixture.stdout, []);
+					const readStatus = async (candidateOperation) => {
+						recoveryWindow.statusOperation = candidateOperation;
+						try {
+							assert.equal(
+								await fixture.start("codex-recovery-status"),
+								0,
+								fixture.stderr.join("\n"),
+							);
+							return JSON.parse(fixture.stdout.at(-1));
+						} finally {
+							delete recoveryWindow.statusOperation;
+						}
+					};
+					assert.equal((await readStatus("10001/1")).submission, "unknown");
+					const confirmed = await readStatus("10101/1");
+					assert.equal(confirmed.candidateStatus, "passed");
+					assert.equal(
+						confirmed.receiptSha256,
+						createHash("sha256").update(persisted).digest("hex"),
+					);
+				}
+			} else {
+				assert.match(logs, new RegExp("ACK_4405_" + intentFailures[mode]));
+				assert.equal(recoveryWindow.childStarted, undefined);
+				assert(
+					!facts.writes.some(
+						([verb]) => verb === "create" || verb === "delete",
+					),
+				);
+			}
+			if (persisted) {
+				assert.notEqual(facts.receiptVersion, "4");
+				if (!measured)
+					assert.equal(
+						JSON.parse(Buffer.from(persisted, "base64")).status,
+						"claimed",
+					);
+				clock = scope.expiresAt - 30_000;
+				assert.equal(await fixture.start(), 1);
+				assert(fixture.stderr.includes("ACK_4405_CANDIDATE_OPERATION_EXISTS"));
+				assert.deepEqual((await snapshot()).writes, facts.writes);
+				assert.equal((await snapshot()).submitCount, facts.submitCount);
+			}
+			return;
+		}
 		assert.equal(result, mode === "named-success" ? 0 : 1, logs);
 		assert.equal(
 			facts.submitCount,
