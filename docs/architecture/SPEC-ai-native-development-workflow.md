@@ -520,7 +520,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   逐文件核对集群回读与基准字节一致后，正式渲染读取回读副本。独立验证按 Helm revision 记录的基准摘要与目录布局读取集群副本，同时恢复该次部署来源的环境配置。专用 Secret 保存当前及可回滚 revision 的基准。
   预检证据、已采纳的模板验证与实测容量结果独立保存。同步回执只列变化的相对路径和 SHA-256，
   删除项记录原内容摘要。
-- **命令**：只开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟和 `rollback`。
+- **命令**：开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟、`rollback` 及以下具名预检退场入口。
   `deploy` 的管理员准备和前进发布适用 [§10.3.3](#1033-标准模板发布的管理员准备与前进发布)。
   `destroy` 继续由部署负责人人工执行。其余运维命令（`publication-status`、`publication-resume`、
   `reconcile-status`、`scanner`、`warm-nodes`、`cache-plan`、`test`）同样由部署负责人人工执行，
@@ -534,7 +534,13 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   3. 本次部署会滚动 API 或 Worker，且部署前只读检查到进行中（submitted 或 processing）的会话执行。
      检查只报告数量，不输出 Session 或 Execution 标识；检查失败按需要批准处理。
   4. [§10.3.3](#1033-标准模板发布的管理员准备与前进发布) 的管理员准备或前进发布。
-- **并发**：同一时间只允许一次部署运行，后续运行排队，不并行写集群。
+- **具名旧预检接收者退场**仅覆盖 #5209 固定的两项 Pod UID。独立 `retirement-plan` 只读验证现行安装、
+  目标、保留依赖和原证据，通过原生制品呈现未决状态。发布负责人取得用户对该具体制品的明确确认后，
+  单独触发 `retirement-apply` 并经过 `production-approval`。Apply 同时回读已确认制品、当前源码、
+  私有环境提交、原生产身份和权限。在原预检结果库保留未决范围及证据指针后，使用 UID 和资源版本
+  前置条件删除具名 Pod。API 响应未知时只回读原 UID，禁止重发。保留其卷、凭据对象、
+  ServiceAccount、NetworkPolicy 和已有证据。独立验收核对退场和保留情况，原操作和原读状态仍未决。
+- **并发**：同一时间只允许一次生产写入运行。部署、回滚、验收和具名退场 Apply 使用同一队列。
 - **回执**：每次运行把 Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、

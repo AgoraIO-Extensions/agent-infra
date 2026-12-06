@@ -529,6 +529,8 @@ function harness({
 	publicationAdministrator = false,
 	publicationForward = false,
 	evaluationStaged = false,
+	retirementSource = executorSha,
+	retirementFixture,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -1165,6 +1167,15 @@ if [[ -f ${JSON.stringify(restored)} && "$1 $2 $3 $4" == "--request-timeout=30s 
   if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
 fi
 case "$*" in
+  ${
+		retirementFixture
+			? `
+  *"get namespace kube-system -o json") printf '%s' '${JSON.stringify(retirementFixture.system)}' ;;
+  *"get namespace agent-infra -o json") printf '%s' '${JSON.stringify(retirementFixture.namespace)}' ;;
+  *"auth whoami -o json"*) printf '%s' '{"status":{"userInfo":{"username":"github:repo:AgoraIO-Extensions@99/agent-infra@1000:environment:production"}}}' ;;
+  *"get pod ack-preflight-opencode-cb3df379 -o json") printf '%s' '${JSON.stringify(retirementFixture.pod)}' ;;`
+			: ""
+	}
   *"get namespace kube-system"*) printf '%s' test-cluster ;;
   *"get namespace agent-infra -o json") printf '%s' '{"metadata":{"uid":"11111111-1111-4111-8111-111111111111","labels":{"agent-infra.agora.io/environment":"prod","agent-infra.agora.io/bootstrap-id":"fixture"}}}' ;;
   *"version -o json"*) printf '%s' '{"serverVersion":{"gitVersion":"v1.36.0"}}' ;;
@@ -1449,6 +1460,7 @@ fi
   node -e 'process.stdout.write(JSON.stringify({artifacts:[require(process.argv[1])]}))' ${JSON.stringify(root)}/plan-artifact-"$run".json ;;
 *"actions/artifacts/"*"/zip") path="\${@: -1}"; id="\${path#*actions/artifacts/}"; cat ${JSON.stringify(root)}/"\${id%%/*}".zip ;;
 *"run download"*) dest="\${@: -1}"; if [[ "\${EXECUTION_DURING_DOWNLOAD:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi; while [[ "$1" != --name ]]; do shift; done; stem="\${2%-${sourceSha}-1}"; mkdir -p "$dest"; test ! -e "$dest/$stem.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/"$stem.jsonl" "$dest/" ;;
+*"git/ref/heads/main") printf '%s' '{"object":{"type":"commit","sha":"${retirementSource}"}}' ;;
 *"actions/workflows/deploy-production.yml") printf '%s' '{"id":2,"path":".github/workflows/deploy-production.yml"}' ;;
 *"actions/runs/41/attempts/1") printf '%s' '{"id":41,"run_attempt":1,"workflow_id":2,"head_sha":"${executorSha}","head_branch":"main","event":"workflow_dispatch"}' ;;
 *"/artifacts"*) if [[ "\${EXECUTION_DURING_METADATA:-}" == 1 ]]; then
@@ -1476,7 +1488,13 @@ esac`,
   --no-replace-objects) case "$4" in
         cat-file) [[ "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]] ;;
         ls-tree) if [[ "\${TEST_APP_COMPANION_MISSING:-}" != 1 ]]; then echo tracked; fi ;;
-        show) [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
+        show) ${
+					retirementFixture
+						? `if [[ "$5" == "${remoteMain}:agent-infra/environments/prod/legacy-preflight-retirement.json" ]]; then
+                printf '%s' '${JSON.stringify(retirementFixture.installation)}'; exit 0; fi`
+						: ""
+				}
+              [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
               if [[ "\${TEST_APP_COMPANION_EMPTY:-}" == 1 ]]; then exit 0; fi
               printf 'export const appPublication = true;\\n' ;;
         *) exit 5 ;;
@@ -1690,6 +1708,106 @@ const deployApply = {
 	PLANNED_HELM_COMMIT: helmSha,
 	APPROVAL_RESULT: "skipped",
 };
+
+test("the production CLI refuses retirement before mutation when approval or executor source is missing", (t) => {
+	const h = harness({ logStorage: true, retirementSource: otherSha });
+	t.after(h.cleanup);
+	const env = {
+		...deployApply,
+		DEPLOY_COMMAND: "retirement-apply",
+		DEPLOY_RETIREMENT_PLAN: `41/1/141/${"b".repeat(64)}`,
+		GITHUB_REPOSITORY_ID: "1000",
+		GITHUB_REPOSITORY_OWNER_ID: "99",
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_WORKFLOW_REF:
+			"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+	};
+	assert.equal(h.run("apply", env), 1);
+	assert.match(h.receipt().error, /RETIREMENT_APPROVAL_REQUIRED/u);
+	assert.equal(h.run("plan", env), 1);
+	assert.match(h.receipt().error, /RETIREMENT_EXECUTOR_CHANGED/u);
+	assert.deepEqual(h.calls(), []);
+	assert.equal(h.toolCalls(), "");
+	assert.doesNotMatch(h.kubeCalls(), / (?:apply|patch|delete|exec) /u);
+	assert.equal(h.logCalls(), "");
+});
+
+test("the production Plan CLI rejects a different running image with the approved image in Pod spec", (t) => {
+	const installation = {
+		clusterUid: "11111111-1111-4111-8111-111111111111",
+		namespaceUid: "22222222-2222-4222-8222-222222222222",
+		installationId: "33333333-3333-4333-8333-333333333333",
+	};
+	const namespace = (name, uid) => ({
+		kind: "Namespace",
+		metadata: {
+			name,
+			uid,
+			resourceVersion: "1",
+			labels: {
+				"agent-infra.agora.io/bootstrap-id": installation.installationId,
+			},
+		},
+	});
+	const h = harness({
+		retirementFixture: {
+			installation,
+			system: namespace("kube-system", installation.clusterUid),
+			namespace: namespace("agent-infra", installation.namespaceUid),
+			pod: {
+				kind: "Pod",
+				metadata: {
+					name: "ack-preflight-opencode-cb3df379",
+					namespace: "agent-infra",
+					uid: "47d9b405-5897-4340-9419-c7e81b54108c",
+					resourceVersion: "1",
+					labels: {
+						"agent-infra.validation-owner":
+							"cb3df379-df23-4797-9c95-bd07990116bd",
+						"agent-infra.validation-source":
+							"c6620f15744df7c2be01cdb2d0b142521b6df0f7",
+						"agent-infra.validation-scope": "isolated-template-real-model",
+					},
+				},
+				spec: {
+					containers: [
+						{
+							name: "runtime",
+							image:
+								"example.invalid/runtime@sha256:b2a2d645952e48f91622ed3f0db256dcbba2a8d88e2e3f2ded0d2d8131cc164c",
+						},
+					],
+				},
+				status: {
+					containerStatuses: [
+						{
+							name: "runtime",
+							ready: true,
+							state: { running: {} },
+							imageID: `example.invalid/runtime@sha256:${"f".repeat(64)}`,
+						},
+					],
+				},
+			},
+		},
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "retirement-plan",
+			DEPLOY_RETIREMENT_TARGET: "opencode",
+			GITHUB_REPOSITORY_ID: "1000",
+			GITHUB_REPOSITORY_OWNER_ID: "99",
+			GITHUB_EVENT_NAME: "workflow_dispatch",
+			GITHUB_WORKFLOW_REF:
+				"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /RETIREMENT_IMAGE_UNCONFIRMED/u);
+	assert.doesNotMatch(h.kubeCalls(), / (?:apply|patch|delete|exec) /u);
+	assert.deepEqual(h.calls(), []);
+});
 
 test("the real deploy CLI refuses recovery with missing original evidence before any deployment steps", (t) => {
 	const h = harness({ acceptance: true, liveVersion: "v1.2.3" });

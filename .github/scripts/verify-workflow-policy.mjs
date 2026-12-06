@@ -224,8 +224,8 @@ const DEPLOY_RUNNER = "agent-infra-deploy";
 const DEPLOY_JOB_PERMISSIONS = {contents: "read", actions: "read", "id-token": "write"};
 const DEPLOY_ADMISSION = "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'";
 const DEPLOY_CANDIDATE_ADMISSION = "inputs.command == 'deploy' && inputs.resume == '' && !inputs.publication_prepare && !inputs.publication_forward";
-const DEPLOY_PLAN_HANDOFF = `((${DEPLOY_CANDIDATE_ADMISSION} && needs.candidate.result == 'success') || ((inputs.command == 'rollback' || (inputs.command == 'deploy' && ((inputs.resume != '' && needs.plan.outputs.publication_resume != '') || (inputs.publication_prepare && needs.plan.outputs.publication_prepare != '') || (inputs.publication_forward && needs.plan.outputs.publication_forward != '')))) && needs.candidate.result == 'skipped'))`;
-const DEPLOY_APPLY_ADMISSION = `!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' && ${DEPLOY_PLAN_HANDOFF} && (needs.approve.result == 'success' || (needs.approve.result == 'skipped' && !inputs.publication_prepare && !inputs.publication_forward && needs.plan.outputs.approval_required == 'false'))`;
+const DEPLOY_PLAN_HANDOFF = `((${DEPLOY_CANDIDATE_ADMISSION} && needs.candidate.result == 'success') || ((inputs.command == 'rollback' || inputs.command == 'retirement-apply' || (inputs.command == 'deploy' && ((inputs.resume != '' && needs.plan.outputs.publication_resume != '') || (inputs.publication_prepare && needs.plan.outputs.publication_prepare != '') || (inputs.publication_forward && needs.plan.outputs.publication_forward != '')))) && needs.candidate.result == 'skipped'))`;
+const DEPLOY_APPLY_ADMISSION = `!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' && ${DEPLOY_PLAN_HANDOFF} && (needs.approve.result == 'success' || (needs.approve.result == 'skipped' && inputs.command != 'retirement-apply' && !inputs.publication_prepare && !inputs.publication_forward && needs.plan.outputs.approval_required == 'false'))`;
 const DEPLOY_INPUT_ENV = {
   GH_TOKEN: "${{ github.token }}",
   DEPLOY_VERSION: "${{ inputs.version }}",
@@ -235,6 +235,8 @@ const DEPLOY_INPUT_ENV = {
   DEPLOY_RESUME: "${{ inputs.resume }}",
   DEPLOY_PUBLICATION_PREPARE: "${{ inputs.publication_prepare }}",
   DEPLOY_PUBLICATION_FORWARD: "${{ inputs.publication_forward }}",
+  DEPLOY_RETIREMENT_PLAN: "${{ inputs.retirement_plan }}",
+  DEPLOY_RETIREMENT_TARGET: "${{ inputs.retirement_target }}",
   KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
   PRODUCTION_DEPLOY_IDENTITY: "${{ vars.PRODUCTION_DEPLOY_IDENTITY }}",
 };
@@ -455,13 +457,15 @@ function validateDeployProduction(errors, workflows) {
     JSON.stringify(job?.steps ?? []) === JSON.stringify(DEPLOY_STEPS[phase]);
   if (deploy?.name !== "Deploy production" ||
       Object.keys(deploy?.on ?? {}).join() !== "workflow_dispatch" ||
-      Object.keys(inputs).sort().join() !== "command,helm_commit,publication_forward,publication_prepare,resume,revision,version" ||
+      Object.keys(inputs).sort().join() !== "command,helm_commit,publication_forward,publication_prepare,resume,retirement_plan,retirement_target,revision,version" ||
+      ![inputs.retirement_plan, inputs.retirement_target].every(input =>
+        input?.type === "string" && input.required === false && input.default === "") ||
       inputs.publication_forward?.type !== "boolean" || inputs.publication_forward?.default !== false ||
       inputs.publication_prepare?.type !== "boolean" || inputs.publication_prepare?.default !== false ||
-      JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback"]) ||
+      JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply"]) ||
       !sameObject(deploy?.permissions, {}) ||
       !sameObject(deploy?.concurrency, {
-        group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
+        group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept' || inputs.command == 'retirement-apply') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
         "cancel-in-progress": false,
       }) ||
       Object.values(jobs).some(job => job.concurrency !== undefined) ||
