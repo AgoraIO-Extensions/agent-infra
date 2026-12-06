@@ -205,6 +205,7 @@ test("the explicit recovery intent appends one claim without rewriting the origi
 				.update(original)
 				.digest("hex"),
 			receiptUid: slot.secret.metadata.uid,
+			scopeOwner: qualificationScope.owner,
 			scopeSha256: qualificationScope.sha256,
 		},
 	};

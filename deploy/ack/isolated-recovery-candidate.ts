@@ -29,6 +29,7 @@ export type RecoveryQualificationIntent = {
 	originalOperation: string;
 	originalReceiptSha256: string;
 	receiptUid: string;
+	scopeOwner: string;
 	scopeSha256: string;
 };
 type Binding = {
@@ -89,9 +90,10 @@ function readReceipt(encoded: unknown) {
 function assertIndependentIntent(slot: Secret, binding: Binding) {
 	const { intent, qualificationScope, operation, target, imageDigest, imageReference, activeImage } = binding;
 	const error = "ACK_4405_CANDIDATE_INTENT_INVALID";
-	assert(intent && Object.keys(intent).sort().join(",") === "originalOperation,originalReceiptSha256,receiptUid,schemaVersion,scopeSha256" &&
+	assert(intent && Object.keys(intent).sort().join(",") === "originalOperation,originalReceiptSha256,receiptUid,schemaVersion,scopeOwner,scopeSha256" &&
 		intent.schemaVersion === 1 && typeof intent.originalOperation === "string" && operationPattern.test(intent.originalOperation) &&
-		qualificationScope && intent.scopeSha256 === qualificationScope.sha256 && intent.receiptUid === slot.metadata.uid &&
+		qualificationScope && intent.scopeOwner === qualificationScope.owner && intent.scopeSha256 === qualificationScope.sha256 &&
+		intent.receiptUid === slot.metadata.uid &&
 		operation.attempt === "1", error);
 	const original = readReceipt(slot.data?.[receiptKey]);
 	const previous = original.binding;
@@ -197,7 +199,9 @@ export async function publishRecoveryCandidate({
 	updateSlot(slot, binding.target, before, binding.intent === undefined ? receiptKey : intentKey, value);
 }
 
-export function readRecoveryCandidateEvidence(read: Slot["read"], target: Target, operation: string) {
+export function readRecoveryCandidateEvidence(
+	read: Slot["read"], target: Target, operation: string, approval?: { intent?: RecoveryQualificationIntent },
+) {
 	if (!operationPattern.test(operation)) throw new Error("ACK_4405_CANDIDATE_OPERATION_INVALID");
 	const secret = readSlot(read, target);
 	if (!Object.hasOwn(secret.data ?? {}, receiptKey)) return undefined;
@@ -205,14 +209,21 @@ export function readRecoveryCandidateEvidence(read: Slot["read"], target: Target
 	assert(original.binding.intent === undefined, "ACK_4405_CANDIDATE_BINDING_INVALID");
 	const matches = ({ run, attempt }: Binding["operation"]) => operation === `${run}/${attempt}`;
 	let evidence = original;
+	let originalOnly = false;
 	if (Object.hasOwn(secret.data, intentKey)) {
-		const next = readReceipt(secret.data[intentKey]);
-		assertIndependentIntent(secret, next.binding);
-		if (!matches(original.binding.operation)) evidence = next;
+		if (matches(original.binding.operation)) {
+			assert(original.value.status === "claimed", "ACK_4405_CANDIDATE_INTENT_INVALID");
+			originalOnly = true;
+		} else {
+			evidence = readReceipt(secret.data[intentKey]);
+			assertIndependentIntent(secret, evidence.binding);
+			if (approval)
+				assert(isDeepStrictEqual(approval.intent, evidence.binding.intent), "ACK_4405_CANDIDATE_INTENT_INVALID");
+		}
 	}
 	assert(matches(evidence.binding.operation) && isDeepStrictEqual(evidence.binding.target, target),
 		"ACK_4405_CANDIDATE_BINDING_INVALID");
-	return { ...evidence, secret, receiptSha256: sha256(evidence.encoded) };
+	return { ...evidence, secret, originalOnly, receiptSha256: sha256(evidence.encoded) };
 }
 
 /** Materialize the selected original bytes into the publisher's private directory. */

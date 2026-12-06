@@ -17,7 +17,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
-import { originalCodexRecoveryStatus } from "../deploy/ack/isolated-recovery-adoption.ts";
 import {
 	candidateReceiptName,
 	recoveryPublication,
@@ -679,6 +678,10 @@ function maintenanceFixture(
 		assert.equal(kind, "secret");
 		secretReads.push(name);
 		if (name === nextHistory) {
+			assert(
+				!recoveryWindow?.statusOperation,
+				"qualification status touched the successor",
+			);
 			assert.equal(args[args.indexOf("-o") + 1], "name");
 			let observed = successor;
 			if (dryRunCompleted && successorAfterDryRun)
@@ -766,7 +769,21 @@ function maintenanceFixture(
 		const secrets = {
 			"ack4405-maintenance": {
 				data: seal({
-					"maintenance.json": JSON.stringify(supply),
+					"maintenance.json": JSON.stringify(
+						recoveryWindow?.statusOperation
+							? { ...supply, recoveryQualification: undefined }
+							: supply,
+					),
+					...(recoveryWindow?.statusOperation && {
+						"codex-recovery-adoption.json": JSON.stringify({
+							schemaVersion: 1,
+							executorSource: source,
+							candidateOperation: recoveryWindow.statusOperation,
+							publicationId: "fixture-approved",
+							capacity: { schemaVersion: 1 },
+							pvc: { name: "original-pvc", uid: "fixture-pvc" },
+						}),
+					}),
 					...qualification,
 				}),
 			},
@@ -800,7 +817,7 @@ function maintenanceFixture(
 		secretReads,
 		qualificationRuns,
 		live,
-		start: () =>
+		start: (selected = action) =>
 			runMaintenance(
 				{
 					GITHUB_REPOSITORY: repository,
@@ -809,7 +826,7 @@ function maintenanceFixture(
 					GITHUB_REF_PROTECTED: "true",
 					GITHUB_SHA: source,
 					GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/maintain-ack-4405.yml@refs/heads/main`,
-					ACK_4405_COMMAND: action,
+					ACK_4405_COMMAND: selected,
 					KUBERNETES_OIDC_AUDIENCE: "fixture",
 					RUNNER_TEMP: directory,
 					...(recoveryWindow && {
@@ -1324,6 +1341,7 @@ for (const mode of [
 								.update(originalReceipt)
 								.digest("hex"),
 							receiptUid: scope.receiptUid,
+							scopeOwner: owner,
 							scopeSha256:
 								mode === "intent-wrong-scope"
 									? "0".repeat(64)
@@ -1394,34 +1412,19 @@ for (const mode of [
 				if (!success) {
 					assert.match(logs, /ACK_4405_CANDIDATE_DELIVERY_UNCONFIRMED/u);
 					assert.deepEqual(fixture.stdout, []);
-					const directory = mkdtempSync(join(tmpdir(), "ack-intent-status-"));
-					t.after(() => rmSync(directory, { recursive: true, force: true }));
-					const readStatus = (candidateOperation) =>
-						originalCodexRecoveryStatus({
-							request: {
-								candidateOperation,
-								publicationId: "fixture-approved",
-							},
-							executorSource: source,
-							target: readQualificationScope(scope).approved.target,
-							directory,
-							successorState: "not-found",
-							get: () => ({
-								kind: "Secret",
-								type: "Opaque",
-								data: facts.intentData,
-								metadata: {
-									uid: scope.receiptUid,
-									resourceVersion: facts.receiptVersion,
-									name: candidateReceiptName,
-									namespace,
-									labels: {
-										"agent-infra.agora.io/bootstrap-id":
-											scope.target.installationId,
-									},
-								},
-							}),
-						});
+					const readStatus = async (candidateOperation) => {
+						recoveryWindow.statusOperation = candidateOperation;
+						try {
+							assert.equal(
+								await fixture.start("codex-recovery-status"),
+								0,
+								fixture.stderr.join("\n"),
+							);
+							return JSON.parse(fixture.stdout.at(-1));
+						} finally {
+							delete recoveryWindow.statusOperation;
+						}
+					};
 					assert.equal((await readStatus("10001/1")).submission, "unknown");
 					const confirmed = await readStatus("10101/1");
 					assert.equal(confirmed.candidateStatus, "passed");

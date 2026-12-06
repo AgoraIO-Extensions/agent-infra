@@ -5085,6 +5085,7 @@ for (const outcome of [
 		const initialSlot = f.cluster.get(`secret/${candidateReceiptName}`);
 		let originalReceipt;
 		let selectedReceipt;
+		let approvedIntent;
 		if (independent) {
 			const passed = JSON.parse(
 				Buffer.from(initialSlot.data["receipt.json"], "base64"),
@@ -5108,15 +5109,17 @@ for (const outcome of [
 				owner: "fd161c3a-6bfa-4967-aa18-7f176bc503e0",
 				sha256: "b".repeat(64),
 			};
-			passed.binding.intent = {
+			approvedIntent = {
 				schemaVersion: 1,
 				originalOperation: "986/1",
 				originalReceiptSha256: createHash("sha256")
 					.update(originalReceipt)
 					.digest("hex"),
 				receiptUid: initialSlot.metadata.uid,
+				scopeOwner: passed.binding.qualificationScope.owner,
 				scopeSha256: passed.binding.qualificationScope.sha256,
 			};
+			passed.binding.intent = approvedIntent;
 			selectedReceipt = Buffer.from(JSON.stringify(passed) + "\n").toString(
 				"base64",
 			);
@@ -5695,6 +5698,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			directory: join(directory, "adopt"),
 			target: trusted,
 			imageDigest: entry.imageDigest,
+			approvedIntent,
 			activeImage,
 			previous,
 			get,
@@ -5765,6 +5769,51 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		const planDir = join(directory, "plan");
 		await mkdir(planDir, { mode: 0o700 });
 		await mkdir(adoption.directory, { mode: 0o700 });
+		if (outcome === "adopted-independent-intent") {
+			const before = [...order];
+			const status = {
+				request,
+				executorSource: statusExecutorSource,
+				target: trusted,
+				get,
+				directory,
+				approvedIntent,
+				officialCandidateDigest: async () => entry.imageDigest,
+				observeSuccessor: () =>
+					assert.fail("unconfirmed candidate read successor"),
+				kubectl,
+			};
+			await assert.rejects(
+				originalCodexRecoveryStatus({
+					...status,
+					officialCandidateDigest: async () => activeImage.split("@")[1],
+				}),
+				/ACK_4405_CANDIDATE_BINDING_INVALID/u,
+			);
+			const altered = JSON.parse(Buffer.from(selectedReceipt, "base64"));
+			altered.binding.qualificationScope.owner =
+				"be971af4-a882-4ff9-b13b-ddc6c32104e1";
+			altered.binding.intent.scopeOwner =
+				altered.binding.qualificationScope.owner;
+			initialSlot.data["recovery-intent.json"] = Buffer.from(
+				JSON.stringify(altered),
+			).toString("base64");
+			await assert.rejects(
+				originalCodexRecoveryStatus(status),
+				/ACK_4405_CANDIDATE_INTENT_INVALID/u,
+			);
+			await assert.rejects(
+				recoverOriginalCodex({
+					...adoption,
+					operation: "plan",
+					executorSource: planExecutorSource,
+					directory: planDir,
+				}),
+				/ACK_4405_CANDIDATE_INTENT_INVALID/u,
+			);
+			assert.deepEqual(order, before);
+			initialSlot.data["recovery-intent.json"] = selectedReceipt;
+		}
 		await assert.rejects(
 			recoverOriginalCodex({
 				...adoption,
@@ -5805,11 +5854,13 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				frozen.receiptSha256,
 				createHash("sha256").update(selectedReceipt).digest("hex"),
 			);
+			const liveSlot = f.cluster.get(`secret/${candidateReceiptName}`);
+			liveSlot.data["recovery-intent.json"] = "invalid candidate";
 			const old = await originalCodexRecoveryStatus({
 				request: { ...request, candidateOperation: "986/1" },
 				executorSource: statusExecutorSource,
 				target: trusted,
-				successorState: "not-found",
+				observeSuccessor: () => assert.fail("old status read successor"),
 				get,
 				directory,
 				kubectl,
@@ -5818,6 +5869,30 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			assert.equal(old.candidateStatus, "claimed");
 			assert.equal(old.submission, "unknown");
 			assert.equal(old.validationRef, undefined);
+			assert.equal(old.successorState, undefined);
+			const newer = JSON.parse(Buffer.from(selectedReceipt, "base64"));
+			liveSlot.data["recovery-intent.json"] = Buffer.from(
+				JSON.stringify({
+					schemaVersion: 1,
+					status: "claimed",
+					binding: newer.binding,
+				}),
+			).toString("base64");
+			await assert.rejects(
+				originalCodexRecoveryStatus({
+					request,
+					executorSource: statusExecutorSource,
+					target: trusted,
+					approvedIntent,
+					observeSuccessor: () =>
+						assert.fail("status read successor for a stale plan"),
+					get,
+					directory,
+					kubectl,
+				}),
+				/ACK_4405_ADOPTION_PLAN_DRIFT/u,
+			);
+			liveSlot.data["recovery-intent.json"] = selectedReceipt;
 			if (outcome === "independent-original-drift")
 				initialSlot.data["receipt.json"] += "=";
 		}
@@ -5837,7 +5912,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 import { readFileSync } from "node:fs";
 import { originalCodexRecoveryStatus } from "./deploy/ack/isolated-recovery-adoption.ts";
 const { slot, request, executorSource, target } = JSON.parse(readFileSync(process.argv[1]));
-const result = await originalCodexRecoveryStatus({ request, executorSource, target, get: () => slot, successorState: "not-found" });
+const result = await originalCodexRecoveryStatus({ request, executorSource, target, get: () => slot, observeSuccessor: () => ({ successorState: "not-found" }) });
 process.stdout.write(JSON.stringify(result));
 `,
 					snapshot,
@@ -5951,8 +6026,12 @@ process.stdout.write(JSON.stringify(result));
 			executorSource: statusExecutorSource,
 			target: trusted,
 			directory,
-			successorState: successor ? "present" : "not-found",
-			installed: successor,
+			approvedIntent,
+			officialCandidateDigest: async () => entry.imageDigest,
+			observeSuccessor: () => ({
+				successorState: successor ? "present" : "not-found",
+				installed: successor,
+			}),
 			get,
 			kubectl,
 		};

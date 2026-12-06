@@ -378,6 +378,14 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		const secret = get("secret", inputSecret);
 		requireValue(secret.metadata?.namespace === namespace && secret.metadata.name === inputSecret, "PRIVATE_INPUT_UNAVAILABLE");
 		const inputs = parseInputs(secretBytes(secret, "maintenance.json"));
+		let recoveryImages: ReturnType<typeof officialPublication> | undefined;
+		const readRecoveryImages = () => recoveryImages ??=
+			officialPublication(recoveryPublication, mkdtempSync(join(directory, "recovery-publication-")), run);
+		const officialCandidateDigest = async () => {
+			const image = (await readRecoveryImages()).get("agent-runtime-codex");
+			requireValue(image && image.source === `${ghcr}/agent-runtime-codex@${image.digest}`, "RECOVERY_IMAGE_MISMATCH");
+			return image.digest;
+		};
 		const recoveryJob = recovery && secret.data?.["codex-recovery-job.json"];
 		const operation = { run: env.GITHUB_RUN_ID ?? "", attempt: env.GITHUB_RUN_ATTEMPT ?? "" };
 		if (recovery) requireValue(recoveryJob && numberPattern.test(operation.run) && numberPattern.test(operation.attempt),
@@ -410,7 +418,8 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 					const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"));
 					const adopted = await originalCodexRecoveryStatus({
 						request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
-						successorState: "present", installed: baseline,
+						approvedIntent: inputs.recoveryQualificationIntent, officialCandidateDigest,
+						observeSuccessor: () => ({ successorState: "present", installed: baseline }),
 						get: (...args) => args[0] === "secret" && args[1] === candidateReceiptName ? receipt : get(...args),
 						kubectl: coreDrainCatalogReader(secretBytes(secret, "core-drain-catalog-pod.json"), get, scope),
 					}).catch(error => {
@@ -421,7 +430,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 					assertCoreDrainPublication(adopted.status);
 					requireValue("observedRevision" in adopted && adopted.observedRevision === baseline.record.version, "DRAIN_ADOPTION_DRIFT");
 					const app = await officialPublication(inputs.app, directory, run);
-					const codex = await officialPublication(recoveryPublication, mkdtempSync(join(directory, "drain-publication-")), run);
+					const codex = await readRecoveryImages();
 					const declared = documents(baseline.record.manifest);
 					const live = Object.values(deployments).map(([name]) => get("deployment", name));
 					const binding = assertMaintenanceImages(inputs, app, codex, declared, live);
@@ -438,10 +447,13 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		if (selected === "codex-recovery-status") {
 			const { originalCodexRecoveryStatus, readRecoveryAdoptionRequest } = await import("./isolated-recovery-adoption.ts");
 			const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"));
-			const successorState = readHelmSuccessor(kube, 30);
 			report.stdout(JSON.stringify(await originalCodexRecoveryStatus({
-				request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory, successorState,
-				installed: successorState === "present" ? readStoredRevision(get, 31) : undefined,
+				request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
+				approvedIntent: inputs.recoveryQualificationIntent, officialCandidateDigest,
+				observeSuccessor: () => {
+					const successorState = readHelmSuccessor(kube, 30);
+					return { successorState, installed: successorState === "present" ? readStoredRevision(get, 31) : undefined };
+				},
 				get, kubectl: (args, input) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], { input, timeout: 330_000 }),
 			})));
 			return;
@@ -537,7 +549,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		}
 		const adopting = selected === "plan-codex-recovery" || selected === "adopt-codex-recovery";
 		const candidate = recovery || adopting
-			? (await officialPublication(recoveryPublication, mkdtempSync(join(directory, "recovery-publication-")), run)).get("agent-runtime-codex")
+			? (await readRecoveryImages()).get("agent-runtime-codex")
 			: initial.codexImage;
 		requireValue(candidate && candidate.source === `${ghcr}/agent-runtime-codex@${candidate.digest}` &&
 			(!recovery || candidate.digest !== initial.codexImage.digest), "RECOVERY_IMAGE_MISMATCH");
@@ -553,6 +565,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 				const result = await recoverOriginalCodex({
 					operation: selected === "plan-codex-recovery" ? "plan" : "adopt",
 					executorSource: env.GITHUB_SHA!, request, target, directory, imageDigest: candidate.digest, activeImage: initial.codexImage.source,
+					approvedIntent: inputs.recoveryQualificationIntent,
 					previous: readRelease(30), get, readRelease,
 					kubectl: (args, input) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], { input, timeout: 330_000 }),
 					helm: (dryRun, values, expectedHash) => JSON.parse(run("helm", [

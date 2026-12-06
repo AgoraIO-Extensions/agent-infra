@@ -6,7 +6,10 @@ import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
 import { codexTrialImageDigest, codexTrialRepository } from "./active-codex-trial.ts";
 import { configurationMount, rebindRecoveryConfiguration } from "./configuration-source-preflight.ts";
-import { candidateReceiptName, readRecoveryCandidate, readRecoveryCandidateEvidence, recoveryAdoptionAttemptKey, recoveryNamespace, recoveryPublication } from "./isolated-recovery-candidate.ts";
+import {
+	candidateReceiptName, readRecoveryCandidate, readRecoveryCandidateEvidence, recoveryAdoptionAttemptKey, recoveryNamespace, recoveryPublication,
+	type RecoveryQualificationIntent,
+} from "./isolated-recovery-candidate.ts";
 import { verifyManagedReleaseObjects } from "./isolated-publication-drift.ts";
 import { renderedHash } from "./isolated-publication-assembly.ts";
 import { runRecoveryCatalogPhase } from "./isolated-recovery-release.ts";
@@ -20,6 +23,7 @@ const components = ["api", "worker"] as const;
 type Component = typeof components[number];
 type Resource = Record<string, any>;
 type Inventory = { record: Resource; secret: Resource };
+type SuccessorObservation = { successorState: "present" | "not-found" | "unavailable"; installed?: Inventory };
 type Target = Parameters<typeof readRecoveryCandidate>[1];
 type Get = (...args: string[]) => Resource;
 type AdoptionRequest = {
@@ -115,7 +119,7 @@ export function assertRecoverySuccessorManifest(previous: string, next: string, 
 }
 
 export async function recoverOriginalCodex({
-	operation, executorSource, request, directory, target, imageDigest, activeImage, previous, get, kubectl, helm, verifyTransition, beforeWrite, readRelease, claim, afterWrite,
+	operation, executorSource, request, directory, target, imageDigest, approvedIntent, activeImage, previous, get, kubectl, helm, verifyTransition, beforeWrite, readRelease, claim, afterWrite,
 }: {
 	operation: "plan" | "adopt";
 	executorSource: string;
@@ -123,6 +127,7 @@ export async function recoverOriginalCodex({
 	directory: string;
 	target: Target;
 	imageDigest: string;
+	approvedIntent?: RecoveryQualificationIntent;
 	activeImage: string;
 	previous: Inventory;
 	get: Get;
@@ -162,7 +167,7 @@ export async function recoverOriginalCodex({
 			typeof planned.receiptVersion === "string" && /^template-[a-f0-9]{64}$/u.test(planned.validationRef) &&
 			typeof planned.validation === "string", "ACK_4405_ADOPTION_PLAN_DRIFT");
 	}
-	const evidence = readRecoveryCandidateEvidence(() => initialSlot, target, request.candidateOperation);
+	const evidence = readRecoveryCandidateEvidence(() => initialSlot, target, request.candidateOperation, { intent: approvedIntent });
 	assert(evidence?.value.status === "passed", "ACK_4405_CANDIDATE_UNAVAILABLE");
 	const approvalIdentity = { ...approvalContext, receiptSha256: evidence.receiptSha256 };
 	if (planned) assert.equal(planned.receiptSha256, evidence.receiptSha256, "ACK_4405_ADOPTION_PLAN_DRIFT");
@@ -367,37 +372,46 @@ export async function recoverOriginalCodex({
 }
 
 export async function originalCodexRecoveryStatus({
-	request, executorSource, target, directory, successorState, installed, get, kubectl,
+	request, executorSource, target, directory, approvedIntent, officialCandidateDigest, observeSuccessor, get, kubectl,
 }: {
 	request: AdoptionRequest;
 	executorSource: string;
 	target: Target;
 	directory: string;
-	successorState: "present" | "not-found" | "unavailable";
-	installed?: Inventory;
+	approvedIntent?: RecoveryQualificationIntent;
+	officialCandidateDigest?: () => Promise<string>;
+	observeSuccessor: () => SuccessorObservation;
 	get: Get;
 	kubectl: Parameters<typeof publishRuntimeInputs>[3];
 }) {
 	assert(sourceShaPattern.test(executorSource), "ACK_4405_ADOPTION_EXECUTOR_SOURCE_INVALID");
 	const slot = get("secret", candidateReceiptName);
-	const evidence = readRecoveryCandidateEvidence(() => slot, target, request.candidateOperation);
-	const report = { kind: "ack-4405-recovery-adoption-status", candidateOperation: request.candidateOperation,
-		publicationId: request.publicationId, successorState, statusExecutorSource: executorSource, businessVerified: false };
+	const evidence = readRecoveryCandidateEvidence(() => slot, target, request.candidateOperation, { intent: approvedIntent });
+	const identity = { kind: "ack-4405-recovery-adoption-status", candidateOperation: request.candidateOperation,
+		publicationId: request.publicationId, statusExecutorSource: executorSource, businessVerified: false };
 	const raw = slot.data?.[recoveryAdoptionAttemptKey];
-	if (evidence?.value.status === "claimed")
-		return { ...report, status: "not-attempted", candidateStatus: "claimed", submission: "unknown" };
-	if (raw === undefined) {
-		if (!evidence?.binding.intent) return { ...report, status: "not-attempted" };
-		const validUntil = evidence.value.validUntil as number;
-		if (validUntil <= Date.now()) return { ...report, status: "not-attempted", candidateStatus: "expired" };
-		const candidateDirectory = join(directory, "status-candidate");
-		await mkdir(candidateDirectory, { mode: 0o700 });
-		const candidate = await readRecoveryCandidate(() => get("secret", candidateReceiptName),
-			target, request.candidateOperation, evidence.binding.imageDigest, candidateDirectory);
-		assert.equal(candidate.receiptSha256, evidence.receiptSha256, "ACK_4405_CANDIDATE_SLOT_CHANGED");
-		candidate.assertCurrent();
-		return { ...report, status: "not-attempted", candidateStatus: "passed", validUntil, receiptSha256: evidence.receiptSha256 };
+	if (evidence?.value.status === "claimed") {
+		assert(raw === undefined || evidence.originalOnly, "ACK_4405_ADOPTION_PLAN_DRIFT");
+		return { ...identity, status: "not-attempted", candidateStatus: "claimed", submission: "unknown" };
 	}
+	if (evidence?.binding.intent) {
+		const approvedDigest = await officialCandidateDigest?.();
+		assert(approvedDigest && approvedDigest === evidence.binding.imageDigest, "ACK_4405_CANDIDATE_BINDING_INVALID");
+		if (raw === undefined) {
+			const validUntil = evidence.value.validUntil as number;
+			if (validUntil <= Date.now()) return { ...identity, status: "not-attempted", candidateStatus: "expired" };
+			const candidateDirectory = join(directory, "status-candidate");
+			await mkdir(candidateDirectory, { mode: 0o700 });
+			const candidate = await readRecoveryCandidate(() => get("secret", candidateReceiptName),
+				target, request.candidateOperation, approvedDigest, candidateDirectory);
+			assert.equal(candidate.receiptSha256, evidence.receiptSha256, "ACK_4405_CANDIDATE_SLOT_CHANGED");
+			candidate.assertCurrent();
+			return { ...identity, status: "not-attempted", candidateStatus: "passed", validUntil, receiptSha256: evidence.receiptSha256 };
+		}
+	}
+	const { successorState, installed } = observeSuccessor();
+	const report = { ...identity, successorState };
+	if (raw === undefined) return { ...report, status: "not-attempted" };
 	assert(evidence?.value.status === "passed");
 	const attempt = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
 	assert(attempt.schemaVersion === 1 && attempt.operation === request.candidateOperation &&
