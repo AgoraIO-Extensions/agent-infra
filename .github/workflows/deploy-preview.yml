@@ -60,7 +60,8 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - name: Download trusted executor code
+      - &trusted_executor
+        name: Download trusted executor code
         env:
           EXECUTOR_SOURCE_SHA: ${{ github.sha }}
         run: |
@@ -88,7 +89,8 @@ jobs:
           runner_node=/home/runner/externals/node24/bin
           "$runner_node/node" -e 'if(process.versions.node.split(".")[0]!=="24")process.exit(1)'
           echo "$runner_node" >> "$GITHUB_PATH"
-      - name: Install kubectl
+      - &install_kubectl
+        name: Install kubectl
         run: bash deploy/ack/install-deploy-tools.sh kubectl
       - name: Read preview slot status or check access
         env:
@@ -96,7 +98,25 @@ jobs:
           PREVIEW_SLOT: ${{ inputs.slot || 'p1' }}
           PREVIEW_QUERY: ${{ inputs.check_access && 'access' || 'status' }}
         run: exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"
+  precheck_browser_site:
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') && inputs.command == 'deploy'
+    runs-on: agent-infra-deploy
+    environment: preview-inputs
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    outputs:
+      site_precheck: ${{ steps.site.outputs.site_precheck }}
+    steps:
+      - *trusted_executor
+      - *install_kubectl
+      - name: Check the selected browser site before preparing images
+        id: site
+        env:
+          KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
+        run: exec node deploy/ack/preview-deployment-inputs.ts precheck
   prepare:
+    needs: precheck_browser_site
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') && inputs.command == 'deploy'
     runs-on: ubuntu-24.04
     timeout-minutes: 110
@@ -105,6 +125,7 @@ jobs:
       actions: write
     outputs:
       release: ${{ steps.images.outputs.release }}
+      site_precheck: ${{ needs.precheck_browser_site.outputs.site_precheck }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,6 +139,7 @@ jobs:
       - name: Freeze parent source
         env:
           GH_TOKEN: ${{ github.token }}
+          PREVIEW_SITE_PRECHECK: ${{ needs.precheck_browser_site.outputs.site_precheck }}
         run: node deploy/ack/preview-release.ts prepare "$RUNNER_TEMP/preview-parent-source.json"
       - name: Upload parent source receipt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
@@ -129,6 +151,7 @@ jobs:
         id: images
         env:
           GH_TOKEN: ${{ github.token }}
+          PREVIEW_SITE_PRECHECK: ${{ needs.precheck_browser_site.outputs.site_precheck }}
         run: |
           set -euo pipefail
           node deploy/ack/preview-release.ts "$RUNNER_TEMP/preview-release.json"
@@ -178,6 +201,7 @@ jobs:
     uses: ./.github/workflows/preview-writer.yml
     with:
       release: ${{ needs.prepare.outputs.release }}
+      site_precheck: ${{ needs.prepare.outputs.site_precheck }}
     secrets: inherit
     permissions:
       actions: read

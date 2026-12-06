@@ -351,6 +351,18 @@ OIDC 样本可来自所选槽位的受保护配置。缺 Task 输入、OIDC 样�
 部署写入期间、最新 Helm 尝试未完成或槽位初始化中返回 `incomplete`，销毁中的 namespace 返回 `terminating`。
 OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述字段。
 
+受保护预览部署可为已授权的浏览器候选安装[具名合成验收站点](../../deploy/ack/PREVIEW-BROWSER-ACCEPTANCE.md)。
+所选槽位的私有配置和集群中独立的 host 登记须一致。站点与 Platform/OIDC 路由分别校验，站点只接收
+登记的 Sandbox 和 operator 来源地址，仅暴露具名 run 路径。槽位 writer 复用同次发布中已验证的
+Node 24 API 镜像摘要，并投影受保护执行器源码的固定程序。具名站点随同一次槽位写入部署和销毁，
+从同一 Helm chart 渲染，仅绑定实际通过校验的 Platform revision。Platform 的 Helm 历史只保存
+Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 和具名资源所有权退役旧站点及读权限；
+当前登记仍有效且 Platform 完成验证后，才装配本次站点。失败恢复继续核对已验证 Platform 的来源、UID 和
+历史快照；回滚不会重新安装旧站点、旧接入规则或旧 operator 权限。过期或撤销的站点不能提供新证据。
+写入完成前验证实际 namespace UID、容器与程序、HTTPS、路由和实例；任一校验失败须保留未完成状态。
+验收人员按槽位读取具名合成证据，槽位状态、公开日志和 Summary
+不承载证据全文。真实 Sandbox 浏览器结果仍按[工程 Spec §11.5](SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)验收。
+
 生产验收用部署配置中登记的专用应用主体，经正式 API 创建 Agent 和提交任务。每个标准模板首次预置一个
 固定验收 Agent，按同一主体、请求和模板专属的固定 `Idempotency-Key` 重放，记录原 Agent ID。
 后续验收复用原 Agent。验收前通过

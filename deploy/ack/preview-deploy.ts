@@ -9,6 +9,7 @@ import { assertSourceOnMain } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import type { PreviewAcceptance } from "./preview-accept.ts";
+import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { bootstrapPreviewInstallation, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
@@ -353,6 +354,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 					input, env, encoding: "utf8", timeout: 55 * 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 				});
 				const assertMaterialsCurrent = await projectPreviewDeployMaterials(slot, original, kube);
+				const liveUid = () => kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]) || undefined;
+				const browserSite = await readPreviewBrowserSite(slot, liveUid);
+				const fixtureUid = browserSite && precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube);
 				validatePreviewRoleBindings(slot, kube);
 				const { verifyPreviewSlotMaterial, verifyPreviewMaterialProjection } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-material.ts")).href);
 				const { verifyPreviewPullImages } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-registry-pull.ts")).href);
@@ -381,6 +385,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				}
 				assertMaterialsCurrent?.();
 				assertEvidenceCurrent();
+				if (browserSite) assert(precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube) === fixtureUid, "PREVIEW_BROWSER_SITE_INVALID");
 				let replacement: PreviewReplacement | undefined;
 				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, writer, uid => {
 					assertMaterialsCurrent?.();
@@ -389,7 +394,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 					replacement = record.reserve({ slot: inputs.slot, namespace, oldUid: uid, installationId: installed.installationId,
 						branchSha256: branchHash(inputs.branch), sourceSha: inputs.sourceSha, ...writer });
 					destroy(uid);
-				}, (runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot));
+				}, (runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot), fixtureUid);
 				if (replacement) {
 					prepareReplacement(replacement);
 					return;
@@ -402,9 +407,10 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				appendFileSync(fd, "bootstrap\n");
 				assertMaterialsCurrent?.();
 				const uid = await bootstrapPreviewInstallation(slot, work, env, kube);
+				assert(fixtureUid === undefined || fixtureUid === uid, "PREVIEW_BROWSER_SITE_INVALID");
 				assertEvidenceCurrent();
 				persistPreviewMaterial(slot, prepared);
-				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, assertMaterialsCurrent });
+				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent });
 				const after = previewStatus("status", env);
 				assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
 					after.branchSha256 === branchHash(inputs.branch) && after.revision === rollout.revision && after.sourceRun ===

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import type { BrowserSiteEvidence } from "./preview-browser-acceptance-evidence.ts";
 import { matchesInstalledPreviewSlot, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { previewRun, previewSource } from "./preview-status.ts";
 
@@ -49,7 +50,7 @@ function withPrivateJson<T>(value: unknown, use: (path: string) => T): T {
 	}
 }
 
-export function updateSlot(phase: string, namespace: string, release: string, env: NodeJS.ProcessEnv, run: Execute = execute, expectedVersion?: string, verifiedRevision?: number) {
+export function updateSlot(phase: string, namespace: string, release: string, env: NodeJS.ProcessEnv, run: Execute = execute, expectedVersion?: string, verifiedRevision?: number, browserSite?: BrowserSiteEvidence) {
 	const writer = hostedWriter(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
 	const selected = previewSlot(inputs?.slot);
@@ -135,10 +136,13 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 			...previewSource(field("branch"), field("sourceSha")), ...previewRun(field("runId"), field("attempt")),
 			revision: Number(field("revision")),
 		}) : field("previousDeployment");
+		const siteExpected = Boolean(marker.data?.browserSite) || field("browserSiteExpected") === "true" ||
+			env.AGENT_INFRA_PREVIEW_BROWSER_SITE_EXPECTED === "true";
 		const inventory = Object.fromEntries(["plannedObjects", "inventoryComplete"].filter(key => marker.data?.[key]).map(key => [key, field(key)]));
 		function patch(stringData: Record<string, string>) {
 			return withPrivateJson({ metadata: { uid, resourceVersion: version }, data: null, stringData: { ...inventory, ...stringData,
 				...(stringData.state === "changing" && previousDeployment ? { previousDeployment } : {}),
+				...(stringData.state === "changing" && siteExpected ? { browserSiteExpected: "true" } : {}),
 				...((selected !== "p1" || field("namespaceUid")) ? { slot: selected, namespaceUid: expectedUid! } : {}) } },
 				path => client("kubectl", ["patch", ...target, "--type=merge", "--patch-file", path, "-o", "jsonpath={.metadata.resourceVersion}"]).trim());
 		}
@@ -200,8 +204,17 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 				if (expectedVersion && field("freshDestroy") === "true") patch({ state: "changing", ...writer, freshDestroy: "false" });
 				return;
 			}
+			if (siteExpected) {
+				if (expectedVersion) patch({ state: "changing", ...writer, recoveredPlatformRevision: String(revision), freshDestroy: "false" });
+				return;
+			}
 		}
-		patch({ state: "deployed", ...source, ...installedWriter, revision: String(revision) });
+		if (browserSite && (verifiedRevision !== revision || browserSite.binding.slot !== selected ||
+			browserSite.binding.namespace !== namespace || browserSite.binding.namespaceUid !== expectedUid ||
+			browserSite.binding.revision !== revision || browserSite.binding.sourceSha !== source.sourceSha ||
+			browserSite.binding.executorSha !== env.GITHUB_SHA)) throw new Error();
+		patch({ state: "deployed", ...source, ...installedWriter, revision: String(revision),
+			...(browserSite ? { browserSite: JSON.stringify(browserSite) } : {}) });
 	} catch {
 		throw new Error("PREVIEW_STATE_UNAVAILABLE");
 	}
