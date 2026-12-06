@@ -70,6 +70,14 @@ export type Receipt = {
 	history?: Array<{ revision: number; status: string; updated: string }>;
 	changes?: string[];
 	secretBaseline?: BaselineReceipt;
+	sessionRecovery?: {
+		revision: number;
+		manifestSha256: string;
+		archiveSha256: string;
+		writes: Array<{ kind: string; name: string; sha256: string }>;
+		binding: string;
+		restored?: boolean;
+	};
 	approval?: { required: boolean; reasons: string[]; approved?: boolean };
 	gate?: { rolls: string[]; activeExecutions: number | null; migrations: Record<string, MigrationState> };
 	accept?: AcceptanceResult;
@@ -436,6 +444,12 @@ export function summaryMarkdown(receipt: Receipt): string {
 		lines.push(`| Administrator revocation | ${stage.revocation} |`);
 		lines.push(`| Forward verify | ${stage.verify} |`);
 	}
+	if (receipt.sessionRecovery) {
+		const { revision, writes, restored } = receipt.sessionRecovery;
+		lines.push(`| Session recovery target | revision ${revision}, ${writes.length} bound objects |`);
+		if (receipt.phase === "apply" && (receipt.command === "rollback" || !receipt.passed))
+			lines.push(`| Session recovery readback | ${restored === undefined ? "unconfirmed" : restored ? "restored" : "different revision"} |`);
+	}
 	for (const entry of receipt.history ?? []) lines.push(`| Revision ${entry.revision} | ${entry.status} ${entry.updated} |`);
 	for (const step of receipt.steps) lines.push(`| Step ${step.name} | exit ${step.exitCode}, ${step.seconds}s |`);
 	if (receipt.command === "rollback" && receipt.phase === "apply" && receipt.passed)
@@ -484,6 +498,8 @@ type Context = {
 	liveEnvironmentCommit?: string;
 	tagPublication?: { proof: string; release: DeploymentRelease };
 	livePreflight?: Record<string, string>;
+	liveValues?: any;
+	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
 	lane?: ProductionLane;
@@ -672,6 +688,254 @@ function bindReleasePlan(context: Context, revision: number, release: Deployment
 	context.selectedRevision = revision;
 }
 
+function releaseManifest(context: Context, revision: number): string {
+	const lane = context.lane!;
+	return capture(context, "helm", ["get", "manifest", lane.release, "-n", lane.helmHistoryNamespace ?? lane.namespace,
+		"--revision", String(revision)], { secret: true });
+}
+
+async function prepareRollback(context: Context): Promise<void> {
+	const { current, target, failedHistory } = context.rollbackValues!;
+	const needsSdkRecovery = (values: any) => selectsAcsSessions(values) || carriesAcsSessions(values);
+	if (!failedHistory && !usesAcsAgentWithSessionScheduling(current) && !needsSdkRecovery(current) && !selectsAcsSessions(target)) {
+		recordSessionRecovery(context);
+		return;
+	}
+	const namespace = context.lane!.namespace;
+	const recovery = await import("./session-compute-recovery.ts");
+	const restored = releaseManifest(context, context.inputs.revision!);
+	const restoredDeployment = recovery.sessionRecoveryDeployment(restored, namespace);
+	const acceptsAcs = restoredDeployment?.admission?.includes("acs");
+	const latest = { revision: context.selectedRevision!, values: current };
+	const sources: (typeof latest & { manifest?: string; sdkRecovery: boolean })[] = [];
+	if (failedHistory) {
+		// Helm still reports the failed attempt as latest. The deployed revision
+		// and any intervening attempts can also have left recoverable allocations.
+		const lastSuccess = failedHistory.findLast(entry => entry.status === "deployed" || entry.status === "superseded");
+		const deployed = failedHistory.find(entry => entry.status === "deployed");
+		const first = deployed?.revision ?? lastSuccess?.revision;
+		if (first === undefined)
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot identify a successful Helm rollback source");
+		const implicated = failedHistory.filter(entry => entry.revision >= first);
+		if (implicated.at(-1)?.revision !== latest.revision ||
+			implicated.some((entry, index) => entry.revision !== first + index || entry.status === "unknown"))
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot verify the successful and failed Helm rollback sources");
+		const lane = context.lane!;
+		for (const { revision } of implicated) {
+			const values = revision === latest.revision ? current : JSON.parse(capture(context, "helm",
+				["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(revision), "-o", "json"], { secret: true }));
+			const manifest = releaseManifest(context, revision);
+			const source = recovery.sessionRecoveryDeployment(manifest, namespace);
+			if (!source)
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot verify the Session admission of a Helm rollback source");
+			const carriesAcs = source.session === "acs" || source.admission?.includes("acs") ||
+				needsSdkRecovery(values) || (usesAcsAgentWithSessionScheduling(values) && values.sessionRuntimeScheduling.compute === "acs");
+			if (!source.admission && (carriesAcs || !recovery.hasVerifiedPlatformEciAdmission(manifest, namespace, args =>
+				capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true }))))
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot verify the Session admission of a Helm rollback source");
+			if (carriesAcs && (!acceptsAcs || (source.agent === "acs" && restoredDeployment?.agent !== "acs")))
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
+			sources.push({ revision, values, manifest, sdkRecovery: carriesAcs && source.agent === "eci" });
+		}
+	} else {
+		protectAcsAgentSessionAdmission(context, recovery, current, restoredDeployment?.admission);
+		sources.push({ ...latest, sdkRecovery: needsSdkRecovery(current) });
+	}
+	const approvals = sources.filter(source => source.sdkRecovery);
+	if (!approvals.length && selectsAcsSessions(target)) approvals.push(sources.at(-1)!);
+	if (approvals.length) {
+		if (!acceptsAcs && !selectsAcsSessions(current) && carriesAcsSessions(current))
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
+		if (!acceptsAcs)
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_ADMISSION_MISSING", "the stored Helm target denies creation of retained ACS Sessions");
+		try {
+			const verify = await sdkSessionRecoveryAdoptionVerifier(context);
+			const planned = recovery.storedSdkSessionRecovery(restored, target, namespace, validateDeploymentRelease(target.deploymentRelease), verify);
+			const previous = approvals.map(({ revision, values, manifest }) => {
+				const source = recovery.storedSdkSessionRecovery(manifest ?? releaseManifest(context, revision), values, namespace,
+					validateDeploymentRelease(values.deploymentRelease), verify);
+				recovery.assertSameSdkSessionRecovery(source.configuration, planned.configuration);
+				recovery.assertSameSdkSessionRecoveryBudget(source.capacity, planned.capacity);
+				return { revision, manifestSha256: source.manifestSha256, archiveSha256: source.archiveSha256 };
+			});
+			const sourceBinding = failedHistory
+				? createHash("sha256").update(JSON.stringify([sources.map(({ revision, manifest }) =>
+					[revision, createHash("sha256").update(manifest!).digest("hex")]), previous])).digest("hex")
+				: previous[0]!.manifestSha256;
+			recordSessionRecovery(context, context.inputs.revision!, planned, sourceBinding);
+		} catch (error) {
+			if (error instanceof DeployError && error.code === "DEPLOY_SESSION_RECOVERY_MOVED") throw error;
+			appendFileSync(context.log, `\nSession recovery verification: ${error instanceof Error ? error.stack : "unknown" }\n`);
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN", "the stored Helm target must contain both original SDK capacity approvals");
+		}
+	} else {
+		recordSessionRecovery(context);
+	}
+}
+
+async function sdkSessionRecoveryAdoptionVerifier(context: Context): Promise<import("./session-compute-recovery.ts").VerifySdkSessionRecoveryAdoption> {
+	// The selected protected source already builds the model catalog for preflight.
+	const { parseAdoptedTemplateValidationV2 } = await import(pathToFileURL(join(context.source, "packages/model-catalog/dist/index.mjs")).href);
+	const namespace = context.lane!.namespace;
+	const get = (name: string, format: string) => capture(context, "kubectl", [
+		"--request-timeout=30s", "get", "namespace", name, "-o", format,
+	], { secret: true });
+	const clusterUid = get("kube-system", "jsonpath={.metadata.uid}").trim();
+	const live = JSON.parse(get(namespace, "json"));
+	return (sourceCommit, files, sdkDigest) => {
+		const decode = (key: string) => Buffer.from(files[key]!, "base64");
+		const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+		const adopted = parseAdoptedTemplateValidationV2(JSON.parse(decode("api/template-validation-codex.json").toString("utf8")), {
+			sourceCommit, clusterUid, namespace, namespaceUid: live.metadata.uid,
+			installationId: live.metadata.labels?.["agent-infra.agora.io/bootstrap-id"],
+		}, Date.now());
+		const candidate = decode("evidence/template-validation/codex/candidate.json");
+		const preflight = decode("evidence/template-validation/codex/preflight.json");
+		const receipt = JSON.parse(preflight.toString("utf8"));
+		if (adopted.candidate.templateId !== "codex" || adopted.candidate.imageDigest !== sdkDigest ||
+			adopted.candidate.status !== "passed" || adopted.candidate.evidenceKind !== "real-runtime-model" ||
+			!isDeepStrictEqual(JSON.parse(candidate.toString("utf8")), adopted.candidate) ||
+			adopted.adoption.provenance.candidateFileSha256 !== sha256(candidate) ||
+			adopted.adoption.provenance.preflightFileSha256 !== sha256(preflight) ||
+			receipt.executionId !== adopted.candidate.executionId || receipt.terminalStatus !== "completed" ||
+			receipt.validatedAt !== adopted.candidate.validatedAt || receipt.transport !== "paseo-sdk-pod" ||
+			!isDeepStrictEqual(receipt.validationTarget, adopted.adoption.target))
+			throw new Error("SESSION_RECOVERY_MODEL_EVIDENCE_DRIFT");
+	};
+}
+
+function eciAgentSessionScheduling(values: any) {
+	const agent = values?.agentWorkloadScheduling;
+	const sessions = values?.sessionRuntimeScheduling;
+	if (agent?.enabled === true && agent.compute === "acs") return;
+	if (sessions?.enabled === true) return sessions;
+}
+
+function selectsAcsSessions(values: any) {
+	return eciAgentSessionScheduling(values)?.compute === "acs";
+}
+
+function carriesAcsSessions(values: any) {
+	return eciAgentSessionScheduling(values)?.retainBothComputes === true;
+}
+
+function usesAcsAgentWithSessionScheduling(values: any) {
+	return values?.agentWorkloadScheduling?.enabled === true && values.agentWorkloadScheduling.compute === "acs" &&
+		values.sessionRuntimeScheduling?.enabled === true;
+}
+
+function protectAcsAgentSessionAdmission(
+	context: Context,
+	recovery: typeof import("./session-compute-recovery.ts"),
+	current: any,
+	admission: readonly string[] | undefined,
+) {
+	if (admission?.includes("acs") || !usesAcsAgentWithSessionScheduling(current)) return;
+	if (current.sessionRuntimeScheduling.compute !== "acs") {
+		const previous = releaseManifest(context, context.selectedRevision!);
+		const previousAdmission = recovery.sessionRecoveryDeployment(previous, context.lane!.namespace)?.admission;
+		if (previousAdmission?.includes("eci") && !previousAdmission.includes("acs")) return;
+	}
+	throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
+}
+
+function recordSessionRecovery(
+	context: Context,
+	revision?: number,
+	target?: Pick<NonNullable<Receipt["sessionRecovery"]>, "archiveSha256" | "manifestSha256" | "writes">,
+	candidate?: string,
+) {
+	const binding = target ? createHash("sha256").update(JSON.stringify([revision, target.manifestSha256,
+		target.archiveSha256, target.writes, candidate])).digest("hex") : "";
+	if (context.phase === "apply" && (context.env.PLANNED_SESSION_RECOVERY ?? "") !== binding)
+		throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "Session recovery requirements changed after Plan");
+	if (target && revision !== undefined) {
+		const { manifestSha256, archiveSha256, writes } = target;
+		context.receipt.sessionRecovery = { revision, manifestSha256, archiveSha256, writes, binding };
+		output(context, "session_recovery", binding);
+	}
+}
+
+async function prepareDeploySessionRecovery(context: Context, manifest: string) {
+	const recovery = await import("./session-compute-recovery.ts");
+	const namespace = context.lane!.namespace;
+	const candidateManifest = readFileSync(manifest, "utf8");
+	const candidate = recovery.sessionRecoveryDeployment(candidateManifest, namespace);
+	const current = context.liveValues;
+	protectAcsAgentSessionAdmission(context, recovery, current, candidate?.admission);
+	const fromAcs = selectsAcsSessions(current) || carriesAcsSessions(current);
+	const scopedCandidate = candidate?.agent === "eci" &&
+		(candidate.session === "acs" || candidate.admission?.includes("acs"));
+	if (!fromAcs && !scopedCandidate) {
+		recordSessionRecovery(context);
+		return;
+	}
+	if (!scopedCandidate && !selectsAcsSessions(current) && carriesAcsSessions(current))
+		throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
+	if (!candidate?.admission?.includes("acs") || !candidate.admission.includes("eci") || candidate.agent !== "eci")
+		throw new DeployError("DEPLOY_SESSION_RECOVERY_ADMISSION_MISSING", "the candidate must retain both Session compute admissions");
+	const release = validateDeploymentRelease(JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8")));
+	const revision = context.selectedRevision!;
+	const prove = <T>(operation: () => T): T => {
+		try {
+			return operation();
+		} catch (error) {
+			if (error instanceof DeployError) throw error;
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN", "the selected release needs matching measured SDK capacity on ECI and ACS");
+		}
+	};
+	const configuration = prove(() => recovery.readSdkSessionRecoveryConfiguration(candidate, namespace, release));
+	const verifyAdoption = await sdkSessionRecoveryAdoptionVerifier(context);
+	const baseline = () => {
+		if (candidate.session === "eci" && !fromAcs) return;
+		if (!revision)
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_BASELINE_MISSING", "deploy the measured ECI recovery revision before enabling ACS Sessions");
+		const manifest = releaseManifest(context, revision);
+		const deployment = recovery.sessionRecoveryDeployment(manifest, namespace);
+		if (!deployment?.admission?.includes("acs") || !deployment.admission.includes("eci"))
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_BASELINE_MISSING", "the atomic Helm target must admit recovery on ECI and ACS");
+		return prove(() => {
+			const lane = context.lane!;
+			const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace ?? lane.namespace,
+				"--revision", String(revision), "-o", "json"], { secret: true }));
+			const measured = recovery.storedSdkSessionRecovery(manifest, values, namespace, validateDeploymentRelease(values.deploymentRelease), verifyAdoption);
+			recovery.assertSameSdkSessionRecovery(configuration, measured.configuration);
+			return measured;
+		});
+	};
+	const initial = baseline();
+	const candidateIdentity = createHash("sha256").update(JSON.stringify([candidate.session, configuration.source,
+		configuration.sdkDigest, configuration.workerDigest, configuration.declaration.toString("base64"), candidate.writes])).digest("hex");
+	if (initial) recordSessionRecovery(context, revision, initial, candidateIdentity);
+	else {
+		// This establishes the ECI recovery revision. Its atomic target can only
+		// have admitted ECI allocations, and remains the ordinary Helm baseline.
+		const plan = context.env.PLANNED_SESSION_RECOVERY ?? "";
+		if (context.phase === "apply" && plan !== candidateIdentity)
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "the planned ECI recovery revision inputs changed");
+		output(context, "session_recovery", candidateIdentity);
+	}
+	return {
+		confirm() {
+			const current = baseline();
+			if (!isDeepStrictEqual(initial, current))
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "the stored atomic recovery revision changed");
+		},
+		verify(rendered: string, snapshot: ResultSnapshot) {
+			prove(() => {
+				const deployment = recovery.sessionRecoveryDeployment(rendered, namespace);
+				if (!deployment || deployment.session !== candidate.session || deployment.agent !== candidate.agent ||
+					!isDeepStrictEqual(deployment.writes, candidate.writes))
+					throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "the final Session deployment differs from the planned placement and admission");
+				const mounted = recovery.readSdkSessionRecoveryConfiguration(deployment, namespace, release);
+				recovery.assertSameSdkSessionRecovery(configuration, mounted);
+				const approved = recovery.approvedSdkSessionRecoveryCapacity(mounted, snapshot, candidate.session, verifyAdoption);
+				if (initial) recovery.assertSameSdkSessionRecoveryBudget(approved, initial.capacity);
+			});
+		},
+	};
+}
+
 function prepareRelease(context: Context, lane: ProductionLane): void {
 	const command = context.inputs.command;
 
@@ -692,12 +956,16 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "the migrated production Helm history lacks the requested revision");
 	if (command === "status" || command === "rollback") {
 		if (command === "rollback") {
-			// Rollback renders nothing, so it gets the chart for its publication check but no release receipt.
+			// Rollback uses Helm's stored manifest. The chart is supplied for the publication check only.
 			context.env.AGENT_INFRA_CHART_DIR = executorChart;
-			const revision = history.at(-1)?.revision;
+			const latest = history.at(-1);
+			const revision = latest?.revision;
 			if (!revision) throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "cannot bind rollback to the current Helm revision");
-			bindReleasePlan(context, revision, { rollbackTo: context.inputs.revision! });
 			const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(revision), "-o", "json"]));
+			const target = context.inputs.revision!;
+			const targetValues = active && JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(target), "-o", "json"], { secret: true }));
+			context.rollbackValues = { current: values, target: targetValues, failedHistory: latest?.status === "failed" ? history : undefined };
+			bindReleasePlan(context, revision, { rollbackTo: target });
 			if (values.deploymentRelease) {
 				const release = validateDeploymentRelease(values.deploymentRelease);
 				context.receipt.sourceSha = release.source.sha;
@@ -724,6 +992,7 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	if (!active || (active.revision !== 0 && active.revision !== history.at(-1)?.revision))
 		throw new DeployError("DEPLOY_RELEASE_NOT_SETTLED", "production release needs its deployment owner's disposition");
 	const live = active.revision > 0 ? JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(active.revision), "-o", "json"])) : {};
+	context.liveValues = live;
 	const capacity = live.configuration?.worker?.["session-capacity.json"];
 	if (typeof capacity === "string") {
 		const selected = (setting?: {enabled?: boolean; compute?: string}) => setting?.enabled === true && setting.compute === "acs" ? "acs" : "eci";
@@ -806,6 +1075,7 @@ function resolveLogNamespace(context: Context): string {
 }
 
 function prepareNetworkPolicyVerifier(context: Context): void {
+	if (context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE) return;
 	// Both jobs have verified this archive against github.sha before they run the executor.
 	const workspace = context.env.GITHUB_WORKSPACE;
 	const metadata = JSON.parse(readFileSync(join(context.env.RUNNER_TEMP!, "executor-commit.json"), "utf8"));
@@ -828,6 +1098,14 @@ function prepareNetworkPolicyVerifier(context: Context): void {
 			context.env[name] = file;
 		}
 	}
+}
+
+function buildExecutorVerifierDependencies(context: Context): void {
+	const cwd = context.env.GITHUB_WORKSPACE!;
+	const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
+	const packages = ["--filter", "@agent-infra/contracts", "--filter", "@agent-infra/platform-core"];
+	capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...packages], { env, cwd });
+	capture(context, "pnpm", [...packages, "run", "build"], { env, cwd });
 }
 
 function connect(context: Context): void {
@@ -887,13 +1165,7 @@ function connect(context: Context): void {
 	if (readsNetworkEvidence)
 		context.networkEvidence = Object.fromEntries(Object.values(networkEvidenceFiles).map(key => [key, value(key)]));
 	if (ordinaryDeploy || context.inputs.command === "rollback") prepareNetworkPolicyVerifier(context);
-	if (writes(context.inputs.command)) {
-		const workspace = context.env.GITHUB_WORKSPACE!;
-		const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
-		const packages = ["--filter", "@agent-infra/contracts", "--filter", "@agent-infra/platform-core"];
-		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...packages], { env, cwd: workspace });
-		capture(context, "pnpm", [...packages, "run", "build"], { env, cwd: workspace });
-	}
+	if (writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
@@ -1200,6 +1472,16 @@ function preparation(context: Context) {
 	} else {
 		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true });
 	}
+	// Select the dependency from the chart's actual rendered CREATE validation,
+	// including when diff is proposing a dual-compute candidate over a single-compute
+	// release. The recovery helper independently verifies the policy and binding.
+	const rendered = readFileSync(manifest, "utf8");
+	const dualSessionAdmission = rendered.includes(`${context.lane!.namespace}-session-network-compute`) &&
+		rendered.includes(') in ["eci","acs"]');
+	if (!context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE && dualSessionAdmission) {
+		prepareNetworkPolicyVerifier(context);
+		if (!writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
+	}
 	const status = () => parseStatus(capture(context, process.execPath, [
 		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status", "--rendered", manifest,
 	], { secret: true }));
@@ -1243,7 +1525,15 @@ function preparation(context: Context) {
 		adoptionsMatch = matchingCapacity && matchesLive(mounted, snapshotAdoptionKeys(checked));
 	}
 	const current = profilesMatch && adoptionsMatch && checked.current;
-	const retained = profilesMatch && checked.retained;
+	// A default-compute switch changes the aggregate key. Only the active,
+	// same-installation ECI archive with unchanged resource inputs may seed it.
+	const declaration = context.liveValues?.configuration?.worker?.["session-capacity.json"];
+	const usesActiveRecoveryProfiles = dualSessionAdmission && carriesAcsSessions(context.liveValues) &&
+		!selectsAcsSessions(context.liveValues) && selected !== undefined && selected === active &&
+		selected.source === source && checked.sameInstallation && typeof declaration === "string" &&
+		checked.capacityInputSha256 === preflightCapacityInputSha256(Buffer.from(declaration, "base64"), { agent: "eci", session: "acs" });
+	const remeasureRetained = !profilesMatch && !usesActiveRecoveryProfiles;
+	const retained = !remeasureRetained && checked.retained;
 	context.receipt.preflight = current && retained ? (selected ? "reuse" : "import") : "required";
 	const measurementTuples = checked.measurementTuples ?? [];
 	if (context.inputs.command === "deploy" && !verifying && (!current || !retained)) {
@@ -1265,6 +1555,7 @@ function preparation(context: Context) {
 		ready: current && retained,
 		manifest,
 		measurementTuples,
+		snapshot: () => exportSnapshot(root, source, checked),
 		releaseScoped: checked.releaseScoped,
 		finish(admitMeasurement: () => void) {
 			if (!current || !retained) {
@@ -1276,12 +1567,12 @@ function preparation(context: Context) {
 				capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
 					"--filter", "@agent-infra/platform-worker...", "--filter", "@agent-infra/model-catalog..."], { env, cwd });
 				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "--filter", "@agent-infra/model-catalog...", "run", "build"], { env, cwd });
-				if (!profilesMatch) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
+				if (remeasureRetained) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
 				if (!current) {
 					admitMeasurement();
 					required(context, "template preflight", ["preflight"]);
 				}
-				if (!profilesMatch || !status().retained) {
+				if (remeasureRetained || !status().retained) {
 					admitMeasurement();
 					required(context, "retained capacity preflight", ["preflight-retained"]);
 				}
@@ -1291,12 +1582,12 @@ function preparation(context: Context) {
 				context.receipt.preflight = "measured";
 			}
 		},
-		async publish(checkDiff: () => void, admitResultWrite: () => void): Promise<boolean> {
+		async publish(checkDiff: (snapshot: ResultSnapshot) => void, admitResultWrite: () => void): Promise<boolean> {
 			const snapshot = exportSnapshot(root, source, checked);
 			const archiveFile = join(context.work, "revision-preflight-results");
 			writeFileSync(archiveFile, pack(snapshot, []), { mode: 0o600 });
 			context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE = archiveFile;
-			checkDiff();
+			checkDiff(snapshot);
 			if (context.receipt.preflight === "measured") {
 				const confirmed = status();
 				if (!confirmed.sameInstallation || !confirmed.current || !confirmed.retained ||
@@ -2495,12 +2786,15 @@ async function plan(context: Context): Promise<void> {
 	if (command === "deploy") {
 		if (preflight?.measurementTuples.length && context.receipt.preflight === "required")
 			await recoverProductionMeasurements(context, preflight.measurementTuples);
-		const history = await historyReceiptVerifier(context, preflight!.manifest);
+		const reconcileOnly = context.receipt.preflightReconcileOnly;
+		const history = reconcileOnly ? undefined : await historyReceiptVerifier(context, preflight!.manifest);
+		const sessionRecovery = reconcileOnly ? undefined : await prepareDeploySessionRecovery(context, preflight!.manifest);
 		reasons = gate(context,!preflight?.ready);
 		if (preflight?.ready) {
-			if (history) {
+			if (history || sessionRecovery) {
 				const full = captureProductionDiff(context);
-				history.verify(full.rendered);
+				history?.verify(full.rendered);
+				sessionRecovery?.verify(full.rendered, preflight.snapshot());
 				context.receipt.changes = diffChanges(full.output);
 			} else {
 				context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
@@ -2509,6 +2803,7 @@ async function plan(context: Context): Promise<void> {
 		if (history) output(context, "history_receipt_plan", history.binding);
 	}
 	if (command === "rollback") {
+		await prepareRollback(context);
 		required(context, "rollback check", ["rollback", String(context.inputs.revision), "--check"]);
 		reasons = publicationRollback(context);
 		context.receipt.history = readHistory(context, 10);
@@ -2557,9 +2852,11 @@ async function apply(context: Context): Promise<void> {
 	const approved = context.env.APPROVAL_RESULT === "success";
 	const plannedReasons = (context.env.PLANNED_REASONS ?? "").split(",").filter(Boolean);
 	context.receipt.revisionBefore = currentRevision(context);
+	let sessionRecovery: Awaited<ReturnType<typeof prepareDeploySessionRecovery>>;
 	const admitWrite = (pending = false) => {
 		if (command === "deploy") prepareRelease(context, context.lane!);
 		const currentReasons = command === "deploy" ? gate(context, pending) : publicationRollback(context);
+		sessionRecovery?.confirm();
 		context.receipt.approval = { ...planApproval(command, currentReasons), approved };
 		const refused = admissionError({ command, approved, plannedReasons, currentReasons });
 		if (refused) throw new DeployError("DEPLOY_APPROVAL_REQUIRED", refused);
@@ -2582,9 +2879,11 @@ async function apply(context: Context): Promise<void> {
 	};
 	try {
 		if (command === "rollback") {
+			await prepareRollback(context);
 			admitWrite();
 			context.env.AGENT_INFRA_ROLLBACK_FROM = String(context.selectedRevision);
 			required(context, "rollback", ["rollback", String(context.inputs.revision)]);
+			await confirmSessionRecoveryReadback(context);
 			if (context.receipt.approval?.reasons.includes("publication-channel-recovery")) {
 				throw new DeployError("DEPLOY_PUBLICATION_CHANNEL_RECOVERY_REQUIRED", "rollback completed; restore and verify its publication channel in this change window");
 			}
@@ -2599,6 +2898,7 @@ async function apply(context: Context): Promise<void> {
 			const verifiedPlan = readProductionMeasurementPlan(context, true);
 			if (verifiedPlan?.preflightReconcileOnly) context.receipt.preflightReconcileOnly = true;
 			const history = verifiedPlan?.preflightReconcileOnly ? undefined : await historyReceiptVerifier(context, preflight.manifest);
+			sessionRecovery = verifiedPlan?.preflightReconcileOnly ? undefined : await prepareDeploySessionRecovery(context, preflight.manifest);
 			// Reconcile the bound originals before any baseline write, even when Plan observed success.
 			if (verifiedPlan?.preflightRecheckOriginal) context.receipt.preflightRecheckOriginal = true;
 			if (!preflight.ready || verifiedPlan?.preflightRecheckOriginal || verifiedPlan?.preflightReconcileOnly) {
@@ -2608,10 +2908,11 @@ async function apply(context: Context): Promise<void> {
 					throw new DeployError("DEPLOY_PREFLIGHT_RECONCILE_ONLY", "deployment is outside this recovery Plan");
 			}
 			let fullManifest: string | undefined;
-			const diff = () => {
-				if (history) {
+			const diff = (snapshot?: ResultSnapshot) => {
+				if (history || sessionRecovery) {
 					const full = captureProductionDiff(context);
-					history.verify(full.rendered);
+					history?.verify(full.rendered);
+					if (sessionRecovery) sessionRecovery.verify(full.rendered, snapshot ?? preflight.snapshot());
 					fullManifest = full.rendered;
 					context.receipt.changes = diffChanges(full.output);
 				} else {
@@ -2659,9 +2960,31 @@ async function apply(context: Context): Promise<void> {
 		} catch {
 			appendFileSync(context.log, "\nFinal production Helm revision readback also failed.\n");
 		}
+		if (context.receipt.sessionRecovery && context.receipt.steps.some(step => step.name === (command === "rollback" ? "rollback" : "deploy")))
+			await confirmSessionRecoveryReadback(context, false);
 		throw error;
 	}
 	context.receipt.revisionAfter ??= currentRevision(context);
+}
+
+async function confirmSessionRecoveryReadback(context: Context, requireRestored = true) {
+	const recovery = context.receipt.sessionRecovery;
+	if (!recovery) return;
+	try {
+		const latest = readHistory(context, 1)?.at(-1);
+		if (latest?.status === "deployed") {
+			const deployed = releaseManifest(context, latest.revision);
+			const namespace = context.lane!.namespace;
+			const { confirmLiveSdkSessionRecovery } = await import("./session-compute-recovery.ts");
+			if (createHash("sha256").update(deployed).digest("hex") === recovery.manifestSha256) {
+				confirmLiveSdkSessionRecovery(deployed, namespace, args =>
+					capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true }));
+				recovery.restored = true;
+			} else recovery.restored = false;
+		}
+	} catch { /* An unreadable target stays unconfirmed. */ }
+	if (requireRestored && recovery.restored !== true)
+		throw new DeployError("DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN", "Helm did not confirm the planned recovery manifest");
 }
 
 function output(context: Context, name: string, value: string): void {

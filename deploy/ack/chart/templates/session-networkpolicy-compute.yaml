@@ -2,6 +2,7 @@
 {{- if and $s.enabled $s.manageAdmissionPolicy .Values.agentWorkloadScheduling.enabled (not $s.runtimeClassName) (not (and (eq .Values.sigCorePilot "new") .Values.sigCoreSdkTrialImage)) (not .Values.bootstrap.databaseOnly) }}
 {{- $computes := list ($s.compute | default "eci") }}
 {{- $acsCompatible := and (eq $s.architecture "amd64") (not $s.protectedRuntime.enabled) (not $s.imageCache.required) (empty $s.imageCache.entries) }}
+{{/* retainBothComputes preserves creation admission for stored allocations in an ECI recovery revision. Worker defaults and capacity come from their own deployment inputs. */}}
 {{- if and $acsCompatible (or $s.retainBothComputes (ne ($s.compute | default "eci") (.Values.agentWorkloadScheduling.compute | default "eci"))) }}
 {{- $computes = list "eci" "acs" }}
 {{- end }}
