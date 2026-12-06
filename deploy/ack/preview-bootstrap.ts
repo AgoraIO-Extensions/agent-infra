@@ -78,7 +78,7 @@ function verifyClusterObjects(namespace: string, release: string, kube: Client) 
 			assert(metadata?.name === name && !metadata.deletionTimestamp, foreign);
 			if (metadata.annotations?.["meta.helm.sh/release-namespace"] === namespace &&
 				metadata.annotations["meta.helm.sh/release-name"] === release) continue;
-			assert(namespace === "agent-infra-preview-p1" && name === agentAdmissionName, foreign);
+			assert(name === agentAdmissionName, foreign);
 			const resource = kind === "validatingadmissionpolicy" ? "validatingadmissionpolicies" : "validatingadmissionpolicybindings";
 			platformAgentObjects.set(resource, raw);
 		}

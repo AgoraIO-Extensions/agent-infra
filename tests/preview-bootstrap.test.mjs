@@ -338,7 +338,7 @@ esac
 	};
 }
 
-function platformAgentPair(namespace) {
+function platformAgentPair(slot) {
 	const manifest = execFileSync(
 		"helm",
 		[
@@ -346,7 +346,7 @@ function platformAgentPair(namespace) {
 			"agent-infra",
 			chart,
 			"--namespace",
-			namespace,
+			`agent-infra-preview-${slot}`,
 			"--kube-version",
 			"1.36.0",
 			"--show-only",
@@ -364,7 +364,7 @@ function platformAgentPair(namespace) {
 		["ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"],
 	);
 	for (const { metadata } of objects) {
-		metadata.annotations = { "agent-infra.agora.io/p1-platform": "p1" };
+		metadata.annotations = { [`agent-infra.agora.io/${slot}-platform`]: slot };
 		metadata.labels["app.kubernetes.io/managed-by"] =
 			"agent-infra-preview-installer";
 	}
@@ -383,7 +383,7 @@ test("p1 bootstrap accepts the chart-validated platform Agent Admission pair", a
 	const f = fixture(t, "p1", { realHelm: true });
 	assert.equal(await f.main(), f.uid);
 	f.calls.length = 0;
-	const objects = platformAgentPair("agent-infra-preview-p1");
+	const objects = platformAgentPair("p1");
 	registerAdmission(f, objects);
 	const original = JSON.stringify([...f.admission]);
 
@@ -404,7 +404,7 @@ const helmOwner = {
 
 test("bootstrap retains the Helm-owned Admission path", async (t) => {
 	const f = fixture(t, "p1");
-	const objects = platformAgentPair("agent-infra-preview-p1");
+	const objects = platformAgentPair("p1");
 	for (const { metadata } of objects) {
 		metadata.annotations = helmOwner;
 		metadata.labels["app.kubernetes.io/managed-by"] = "Helm";
@@ -423,7 +423,7 @@ test("bootstrap retains the Helm-owned Admission path", async (t) => {
 
 test("bootstrap rejects unproven platform Admission before writes", async (t) => {
 	const namespace = "agent-infra-preview-p1";
-	const pair = platformAgentPair(namespace);
+	const pair = platformAgentPair("p1");
 	for (const [name, configure] of [
 		[
 			"damaged policy",
@@ -480,6 +480,15 @@ test("bootstrap rejects unproven platform Admission before writes", async (t) =>
 			);
 		});
 	}
+});
+
+test("p2 rejects a locally named platform Agent Admission pair before writes", async (t) => {
+	const f = fixture(t, "p2", { realHelm: true });
+	registerAdmission(f, platformAgentPair("p2"));
+
+	await assert.rejects(f.main, /PREVIEW_BOOTSTRAP_FOREIGN_OBJECT/);
+	assert.deepEqual(f.calls, []);
+	assert.equal(JSON.parse(readFileSync(f.installFile)).namespaceUid, undefined);
 });
 
 for (const slot of ["p2", "p5"]) {
