@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { isAbsolute } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { browserSiteAdmissionName, browserSiteControlNamespace, browserSiteName, browserSiteWriter, parsePreviewBrowserSite, retireBrowserSite, type PreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { approvedPreviewConfig } from "./preview-deploy-materials.ts";
+import { isPreviewInputStorageClass, parsePreviewInputDescriptor, previewInputVolumeValidation, type InputSlot } from "./preview-input-guards.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { privateBytes } from "./private-input.ts";
 
@@ -12,6 +15,8 @@ const group = "rbac.authorization.k8s.io";
 const admission = "admissionregistration.k8s.io";
 const ownership = "agent-infra.agora.io/browser-acceptance-control";
 const sourceAnnotation = "agent-infra.agora.io/browser-acceptance-source";
+const storageClassKey = "input-storage-class";
+const storageClassAnnotation = "agent-infra.agora.io/browser-acceptance-input-storage-class";
 const registrationUidAnnotation = "agent-infra.agora.io/browser-acceptance-registration-uid";
 const privateCommit = /^[a-f0-9]{40}$/u;
 const reader = browserSiteName + "-reader";
@@ -96,9 +101,12 @@ function policy(site: SiteIdentity, pin: string | undefined, receipt: string) {
 	})) };
 }
 
-function controls(site: SiteIdentity & { namespaceUid?: string }, registration: any, source: string, registrationUid?: string) {
+function controls(site: SiteIdentity & { namespaceUid?: string }, registration: any, source: string, storageClass?: string, registrationUid?: string) {
 	const { slot, namespace, host } = site;
-	const owner: Record<string, string> = { [ownership]: slot, [sourceAnnotation]: source };
+	const owner: Record<string, string> = {
+		[ownership]: slot, [sourceAnnotation]: source,
+		...(storageClass && { [storageClassAnnotation]: storageClass }),
+	};
 	const named = (kind: string, name: string, content: object, ns?: string, apiVersion = group + "/v1") => ({
 		apiVersion, kind, metadata: { name, ...(ns && { namespace: ns }), annotations: owner }, ...content,
 	});
@@ -136,7 +144,7 @@ function controls(site: SiteIdentity & { namespaceUid?: string }, registration: 
 		ingress.metadata.annotations = { ...owner, [registrationUidAnnotation]: registrationUid };
 	}
 	return { controls, record: named("ConfigMap", browserSiteAdmissionName(host), {
-		immutable: true, data: { "registration.json": receipt },
+		immutable: true, data: { "registration.json": receipt, ...(storageClass && { [storageClassKey]: storageClass }) },
 	}, browserSiteControlNamespace, "v1") };
 }
 
@@ -280,7 +288,9 @@ export function verifyRegisteredBrowserSiteControls(
 	const fixed = registrationPin(site, registration);
 	assert((namespaceUid === undefined || namespaceUid === target?.metadata.uid) &&
 		(fixed === undefined || fixed === target?.metadata.uid), invalid);
-	const desired = controls(site, registration, source, recordUid);
+	const storageClass = record.data?.[storageClassKey];
+	assert(slot === "p1" ? storageClass === undefined : isPreviewInputStorageClass(storageClass), invalid);
+	const desired = controls(site, registration, source, storageClass, recordUid);
 	for (const object of desired.controls) {
 		const live = managed(object, kube);
 		assert(live && uuid.test(live.metadata.uid), invalid);
@@ -294,10 +304,10 @@ export function verifyRegisteredBrowserSiteControls(
 	const current = managed(desired.record, kube);
 	assert(current?.metadata.uid === record.metadata.uid &&
 		current.metadata.resourceVersion === record.metadata.resourceVersion, invalid);
-	return site;
+	return { site, source, storageClass: storageClass as string | undefined };
 }
 
-export function configurePreviewBrowserSite(site: SiteIdentity & { namespaceUid?: string }, registration: any, operation: "configure" | "revoke", kube: Kube, source: string) {
+export function configurePreviewBrowserSite(site: SiteIdentity & { namespaceUid?: string }, registration: any, operation: "configure" | "revoke", kube: Kube, source: string, inputStorageClass?: string) {
 	const { slot, namespace, clusterUid, namespaceUid } = site;
 	assert(privateCommit.test(source), invalid);
 	const fixed = registrationPin(site, registration);
@@ -312,7 +322,22 @@ export function configurePreviewBrowserSite(site: SiteIdentity & { namespaceUid?
 	const binding = get("validatingadmissionpolicybinding", name, kube);
 	const boundUid = binding?.metadata.annotations?.[registrationUidAnnotation];
 	assert(boundUid === undefined || typeof boundUid === "string" && uuid.test(boundUid), invalid);
-	const desired = controls(site, registration, source, boundUid);
+	const firstPolicy = get("validatingadmissionpolicy", name, kube);
+	const recordedClass = firstPolicy?.metadata.annotations?.[storageClassAnnotation];
+	const storageClass = operation === "configure" ? inputStorageClass : recordedClass;
+	if (slot === "p1") {
+		assert(storageClass === undefined, invalid);
+	} else if (operation === "configure") {
+		assert(isPreviewInputStorageClass(storageClass), invalid);
+		const resourcePolicy = get("validatingadmissionpolicy", namespace + "-resource-scope", kube);
+		const volume = previewInputVolumeValidation(slot, storageClass);
+		const validations = resourcePolicy?.spec?.validations?.filter((entry: any) => entry.message === volume.message);
+		assert(resourcePolicy?.apiVersion === admission + "/v1" && resourcePolicy.kind === "ValidatingAdmissionPolicy" &&
+			isDeepStrictEqual(validations, [volume]), invalid);
+	} else {
+		assert(isPreviewInputStorageClass(storageClass) || !firstPolicy && !binding && !update.length, invalid);
+	}
+	const desired = controls(site, registration, source, storageClass, boundUid);
 	const saved = managed(desired.record, kube);
 	assert(!boundUid || (saved ? saved.metadata.uid === boundUid : operation === "revoke"), invalid);
 	for (const object of desired.controls) managed(object, kube);
@@ -359,14 +384,43 @@ export function configurePreviewBrowserSite(site: SiteIdentity & { namespaceUid?
 	}
 }
 
+async function approvedInputStorageClass(slot: InputSlot, descriptorPath: string, laneRoot: string, source: string, kube: Kube) {
+	const inbox = realpathSync(join(homedir(), ".local/state/agent-infra/private/inbox"));
+	const directory = lstatSync(inbox);
+	assert(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0 &&
+		isAbsolute(descriptorPath) && descriptorPath.startsWith(inbox + "/") &&
+		realpathSync(descriptorPath) === descriptorPath, invalid);
+	const file = lstatSync(descriptorPath);
+	assert(file.isFile() && file.nlink === 1 && (file.mode & 0o777) === 0o600, invalid);
+	for (let parent = dirname(descriptorPath); parent !== inbox; parent = dirname(parent)) {
+		const info = lstatSync(parent);
+		assert(info.isDirectory() && info.uid === process.getuid?.() && (info.mode & 0o077) === 0, invalid);
+	}
+	const parsed = parsePreviewInputDescriptor(JSON.parse((await privateBytes(descriptorPath)).toString("utf8")), slot);
+	assert(parsed?.host === "git.agoralab.co", invalid);
+	const { descriptor } = parsed;
+	if (descriptor.privateSource !== source) {
+		const history = execFileSync("git", ["--no-replace-objects", "-C", laneRoot, "rev-list", "--first-parent", source], {
+			encoding: "utf8", timeout: 15_000, maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
+		});
+		assert(history.split("\n").includes(descriptor.privateSource), invalid);
+	}
+	assert(uuid.test(descriptor.controlUid) && uuid.test(descriptor.legacyUid) &&
+		get("namespace", browserSiteControlNamespace, kube)?.metadata.uid === descriptor.controlUid &&
+		get("validatingadmissionpolicy", "agent-infra-preview-p1-deploy-scope", kube)?.metadata.uid === descriptor.legacyUid, invalid);
+	return descriptor.storageClass;
+}
+
 if (import.meta.main) {
 	try {
-		const [operation, slotName, laneRoot, privateCommit, recordPath] = process.argv.slice(2);
+		const [operation, slotName, laneRoot, privateCommit, recordPath, descriptorPath] = process.argv.slice(2);
 		const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG;
-		assert(process.argv.length === 7 && (operation === "configure" || operation === "revoke") &&
+		assert((operation === "configure" || operation === "revoke") &&
 			slotName && laneRoot && isAbsolute(laneRoot) && privateCommit &&
 			recordPath && isAbsolute(recordPath) && kubeconfig && isAbsolute(kubeconfig), invalid);
 		const slot = previewSlot(slotName);
+		const needsDescriptor = operation === "configure" && slot !== "p1";
+		assert(process.argv.length === (needsDescriptor ? 8 : 7) && (!needsDescriptor || descriptorPath), invalid);
 		const approved = approvedPreviewConfig(slot, laneRoot, privateCommit, operation === "revoke");
 		const base = `environments/${slot}/`;
 		const lane = JSON.parse(approved(base + "lane.json").toString("utf8"));
@@ -379,7 +433,8 @@ if (import.meta.main) {
 		const kube: Kube = (args, input) => execFileSync("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=20s", ...args], {
 			input, encoding: "utf8", timeout: 25_000, maxBuffer: 2 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 		});
-		configurePreviewBrowserSite(site, registration, operation, kube, privateCommit);
+		const storageClass = needsDescriptor ? await approvedInputStorageClass(slot, descriptorPath!, laneRoot, privateCommit, kube) : undefined;
+		configurePreviewBrowserSite(site, registration, operation, kube, privateCommit, storageClass);
 		console.log(operation === "configure" ? "PREVIEW_BROWSER_SITE_CONFIGURED" : "PREVIEW_BROWSER_SITE_REVOKED");
 	} catch {
 		console.error(invalid);

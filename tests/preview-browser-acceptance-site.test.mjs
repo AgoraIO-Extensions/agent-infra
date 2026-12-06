@@ -830,6 +830,10 @@ test("the installer admits a registered fixture, grants only named access, and r
 	const site = { ...f.site, namespaceUid: undefined };
 	const namespace = site.namespace;
 	const privateSource = "b".repeat(40);
+	const storageClass = "p2-preview-storage";
+	const { previewInputVolumeValidation } = await import(
+		"../deploy/ack/preview-input-guards.ts"
+	);
 	const control = "agent-infra-preview-control";
 	const alias = "agent-infra-preview-p2";
 	const registration = {
@@ -872,7 +876,10 @@ test("the installer admits a registered fixture, grants only named access, and r
 			spec: {
 				failurePolicy: "Fail",
 				matchConditions: [{ name: "slot-scope", expression: "original" }],
-				validations: [{ message: "P2_INGRESS_SCOPE", expression: "original" }],
+				validations: [
+					{ message: "P2_INGRESS_SCOPE", expression: "original" },
+					previewInputVolumeValidation("p2", storageClass),
+				],
 			},
 		},
 	);
@@ -950,6 +957,7 @@ test("the installer admits a registered fixture, grants only named access, and r
 				"configure",
 				kube,
 				privateSource,
+				storageClass,
 			),
 		/CONTROL_INVALID/,
 	);
@@ -961,6 +969,19 @@ test("the installer admits a registered fixture, grants only named access, and r
 				"configure",
 				kube,
 				privateSource,
+				storageClass,
+			),
+		/CONTROL_INVALID/,
+	);
+	assert.throws(
+		() =>
+			configurePreviewBrowserSite(
+				site,
+				registration,
+				"configure",
+				kube,
+				privateSource,
+				"p5-storage",
 			),
 		/CONTROL_INVALID/,
 	);
@@ -971,6 +992,7 @@ test("the installer admits a registered fixture, grants only named access, and r
 		"configure",
 		kube,
 		privateSource,
+		storageClass,
 	);
 	assert.deepEqual(changes.slice(-2), ["ConfigMap", "patch"]);
 	assert.equal(original.spec.matchConditions[0].expression, "original");
@@ -1008,6 +1030,7 @@ test("the installer admits a registered fixture, grants only named access, and r
 		"configure",
 		kube,
 		privateSource,
+		storageClass,
 	);
 	assert.equal(changes.length, before);
 	const target = put("Namespace", namespace, "", {

@@ -19,6 +19,7 @@ import {
 	deployValidations,
 	installationObjects,
 	namespaceFor,
+	parsePreviewInputDescriptor,
 	publisher,
 	writer,
 	type GuardProfile,
@@ -26,6 +27,8 @@ import {
 	type KubeObject,
 } from "./preview-input-guards.ts";
 import { isPreviewSlot, type PreviewSlot } from "./preview-slot.ts";
+
+export { isPreviewInputStorageClass, previewInputRepositoryHost } from "./preview-input-guards.ts";
 
 const codes = {
 	target: "PREVIEW_INPUT_INSTALLATION_TARGET_INVALID",
@@ -39,7 +42,6 @@ const prefix = "agent-infra.agora.io/";
 const routeAnnotation = prefix + "preview-deploy-scope-slots";
 const legacyName = "agent-infra-preview-p1-deploy-scope";
 const publicRemote = "https://github.com/AgoraIO-Extensions/agent-infra.git";
-const privateRepositoryPattern = /^ssh:\/\/git@([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)\/ai\/helm\.git$/u;
 const commit = /^[0-9a-f]{40}$/u;
 const uid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const name = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/u;
@@ -86,7 +88,7 @@ type Plan = Receipt & {
 type Adapter = {
 	kube: Kube;
 	legacy: [KubeObject, KubeObject];
-	profile: (slot: InputSlot) => GuardProfile;
+	profile: (slot: InputSlot, source?: string) => Omit<GuardProfile, "storageClass">;
 	browserSite: (slot: PreviewSlot, source: string) => PreviewBrowserSite | undefined;
 };
 
@@ -453,10 +455,11 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	const verifySite: VerifyBrowserSite = (siteSlot) => {
 		if (browserSites.has(siteSlot)) return;
 		try {
-			const site = verifyRegisteredBrowserSiteControls(siteSlot, io.browserSite, kube);
+			const { site, source, storageClass } = verifyRegisteredBrowserSiteControls(siteSlot, io.browserSite, kube);
 			requireValue(site.clusterUid === profile.clusterUid, codes.drift);
 			if (siteSlot !== "p1") {
-				const siteProfile = siteSlot === slot ? profile : io.profile(siteSlot);
+				requireValue(storageClass && (siteSlot !== slot || profile.storageClass === storageClass), codes.drift);
+				const siteProfile = { ...io.profile(siteSlot, source), storageClass };
 				const siteNamespace = namespaceFor(siteSlot);
 				const live = read(kube, namespaceRef(siteNamespace));
 				requireValue(
@@ -687,7 +690,7 @@ function privateCheckout(laneRoot: string, sha: string, repository: string, host
 		return git(["-C", root, "cat-file", "blob", object]);
 	};
 }
-function selectedProfile(slot: InputSlot, read: (path: string) => string, storageClass: string): GuardProfile {
+function selectedProfile(slot: InputSlot, read: (path: string) => string): Omit<GuardProfile, "storageClass"> {
 	const namespace = namespaceFor(slot);
 	const lane = JSON.parse(read("environments/" + slot + "/lane.json"));
 	const certificate = JSON.parse(read("environments/" + slot + "/certificate.json"));
@@ -742,7 +745,6 @@ function selectedProfile(slot: InputSlot, read: (path: string) => string, storag
 		pullSecret: image.pullSecret,
 		imagePrefix: image.pullPrefix,
 		releasePrefix: image.releasePullPrefix,
-		storageClass,
 	};
 }
 function selectedBrowserSite(slot: PreviewSlot, read: (path: string) => string) {
@@ -794,36 +796,10 @@ async function main(args: string[]) {
 		codes.target,
 	);
 	publicCheckout(publicSource);
-	const descriptor = JSON.parse((await protectedFile(descriptorFile)).toString("utf8"));
+	const parsed = parsePreviewInputDescriptor(JSON.parse((await protectedFile(descriptorFile)).toString("utf8")), slot);
+	requireValue(parsed, codes.source);
+	const { descriptor, host: privateHost } = parsed;
 	verifyProtectedParent(planFile);
-	const privateHost = privateRepositoryPattern.exec(descriptor.repository)?.[1];
-	const keys = [
-		"slot",
-		"privateSource",
-		"repository",
-		"installerSha256",
-		"installerGroupsSha256",
-		"controlUid",
-		"legacyUid",
-		"keyFile",
-		"knownHostsFile",
-		"keyFingerprint",
-		"storageClass",
-	];
-	requireValue(
-		Object.keys(descriptor).length === keys.length &&
-			keys.every((key) => typeof descriptor[key] === "string") &&
-			descriptor.slot === slot &&
-			privateHost &&
-			commit.test(descriptor.privateSource) &&
-			uid.test(descriptor.controlUid) &&
-			uid.test(descriptor.legacyUid) &&
-			/^[a-f0-9]{64}$/u.test(descriptor.installerSha256) &&
-			/^[a-f0-9]{64}$/u.test(descriptor.installerGroupsSha256) &&
-			/^SHA256:[A-Za-z0-9+/]{43}$/u.test(descriptor.keyFingerprint) &&
-			name.test(descriptor.storageClass),
-		codes.source,
-	);
 	const privateSource: string = descriptor.privateSource;
 	const repository: string = descriptor.repository;
 	const keyFile: string = descriptor.keyFile;
@@ -880,7 +856,8 @@ async function main(args: string[]) {
 			legacyDocuments[1]?.kind === "ValidatingAdmissionPolicyBinding",
 		codes.source,
 	);
-	const profile = (slot: InputSlot) => selectedProfile(slot, readPrivate, descriptor.storageClass);
+	const profile = (slot: InputSlot, source = privateSource) =>
+		selectedProfile(slot, (path) => readPrivate(path, source));
 	const sourceData = {
 		"helm-repository": Buffer.from(repository).toString("base64"),
 		"helm-deploy-key": key.toString("base64"),
@@ -907,7 +884,7 @@ async function main(args: string[]) {
 	const result = installPreviewInputs(
 		operation,
 		{
-			profile: profile(slot),
+			profile: { ...profile(slot), storageClass: descriptor.storageClass },
 			sourceData,
 			sourceTrustSha256,
 			publicSource,

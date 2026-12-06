@@ -381,7 +381,16 @@ async function fixture(slot) {
 		io: {
 			kube,
 			legacy: [policy, binding],
-			profile,
+			profile: (
+				slot,
+				source = options.approvedSource ?? target.privateSource,
+			) => ({
+				...profile(slot),
+				...(slot === "p2" &&
+					source !== target.privateSource && {
+						ingressClass: "unapplied-ingress",
+					}),
+			}),
 			browserSite: (
 				slot,
 				source = options.approvedSource ?? target.privateSource,
@@ -407,8 +416,9 @@ test("p2 browser registration preserves p2 readback and p5 installation", async 
 	const p5 = {
 		...target,
 		privateSource: nextSource,
-		profile: io.profile("p5"),
+		profile: { ...io.profile("p5"), storageClass: "p5-storage" },
 	};
+	assert.notEqual(target.profile.storageClass, p5.profile.storageClass);
 	const namespace = "agent-infra-preview-p2";
 	save(
 		{
@@ -472,6 +482,7 @@ test("p2 browser registration preserves p2 readback and p5 installation", async 
 		"configure",
 		io.kube,
 		target.privateSource,
+		target.profile.storageClass,
 	);
 	options.siteInstaller = false;
 
@@ -517,12 +528,29 @@ test("p2 browser registration preserves p2 readback and p5 installation", async 
 		"ValidatingAdmissionPolicy",
 		(name) => name === legacyName,
 	);
+	const p2Resource = find(
+		"ValidatingAdmissionPolicy",
+		(name) => name === `${namespace}-resource-scope`,
+	);
 	const deployer = find(
 		"ClusterRole",
 		(name) => name === `${namespace}-deployer`,
 	);
 	const ns = find("Namespace", (name) => name === namespace);
 	for (const [label, [key, original], mutate] of [
+		[
+			"p2 storage changed to selected p5 storage",
+			p2Resource,
+			(item) => {
+				const volume = item.spec.validations.find(
+					(entry) => entry.message === "P2_VOLUME_SCOPE",
+				);
+				volume.expression = volume.expression.replace(
+					target.profile.storageClass,
+					p5.profile.storageClass,
+				);
+			},
+		],
 		[
 			"registration owner",
 			record,
@@ -878,7 +906,7 @@ test("identity, foreign ownership, UID and permission errors stop before writes"
 });
 
 test("the cold CLI binds the protected key and exact public/private source without emitting raw diagnostics", async () => {
-	const { target, io, objects } = await fixture("p2");
+	const { target, io, objects, options } = await fixture("p2");
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "preview-input-cli-")));
 	try {
 		const inbox = join(root, ".local/state/agent-infra/private/inbox");
@@ -923,7 +951,7 @@ test("the cold CLI binds the protected key and exact public/private source witho
 		const fixtureScript = `#!${process.execPath}
 const { basename } = require("node:path");
 const { readFileSync, writeFileSync } = require("node:fs");
-const { root, target, legacy, key, slots, credentials, failure, repository, store } = JSON.parse(readFileSync(${JSON.stringify(join(root, "fixture.json"))}));
+const { root, target, legacy, key, slots, credentials, failure, repository, store, browser } = JSON.parse(readFileSync(${JSON.stringify(join(root, "fixture.json"))}));
 const args = process.argv.slice(2);
 const print = value => process.stdout.write(typeof value === "string" ? value : JSON.stringify(value));
 const find = name => args.indexOf(name);
@@ -945,16 +973,23 @@ switch (basename(process.argv[1])) {
 		else if (args.includes("HEAD")) print(args[2] === root ? target.privateSource : target.publicSource);
 		else if (args.includes("-t")) print("blob");
 		else if (args.includes("get-url")) print(mode === "wrong-origin" ? "ssh://git@other.fixture.example/ai/helm.git" : repository);
-		else {
+		else if (args.includes("rev-list") && browser) {
+			if (!args.includes("--first-parent") || args.at(-1) !== target.privateSource) throw new Error("wrong history request");
+			print(target.privateSource + (mode === "side-history" ? "" : "\\n" + browser.source));
+		} else {
 			const path = args.at(-1);
 			if (path.endsWith("preview-deploy-admission.yaml")) { print("policy\\n---\\nbinding"); break; }
 			const [, slot] = path.match(/\\/(p[25])\\//);
 			const profile = slots[slot];
 			const namespace = "agent-infra-preview-" + slot;
-			if (path.endsWith("lane.json")) print({
+			const registration = browser && slot === "p2"
+				? { ...browser.registration, ...(path.startsWith(browser.source) ? {} : { origin: "https://next-p2.example.test" }) }
+				: undefined;
+			if (path.endsWith("browser-acceptance-site.json")) print({ ...browser.config, origin: registration.origin });
+			else if (path.endsWith("lane.json")) print({
 				environment: slot, namespace, release: "agent-infra", cluster: { kubeSystemUid: profile.clusterUid },
 				previewCertificateBackup: { namespace: "agent-infra-preview-control", name: slot + "-certificate-backup" },
-				productionHosts: ["prod.example.test"],
+				productionHosts: ["prod.example.test"], browserAcceptanceSite: registration,
 				images: { pullSecret: profile.pullSecret, pullPrefix: profile.imagePrefix, releasePullPrefix: profile.releasePrefix },
 			});
 			else if (path.endsWith("certificate.json")) print({
@@ -1042,6 +1077,10 @@ switch (basename(process.argv[1])) {
 				join(root, "fixture.json"),
 				JSON.stringify({
 					...data,
+					target: {
+						...target,
+						privateSource: source.privateSource ?? target.privateSource,
+					},
 					repository: reviewedRepository,
 					key: reviewedKey.toString("base64"),
 					failure,
@@ -1053,6 +1092,8 @@ switch (basename(process.argv[1])) {
 				JSON.stringify({
 					...descriptor,
 					slot,
+					privateSource: source.privateSource ?? target.privateSource,
+					storageClass: source.storageClass ?? descriptor.storageClass,
 					repository: reviewedRepository,
 					keyFingerprint: `SHA256:${createHash("sha256").update(reviewedKey).digest("base64").replace(/=+$/u, "")}`,
 				}),
@@ -1123,6 +1164,97 @@ switch (basename(process.argv[1])) {
 			assert.equal(result.status, 1);
 			assert.equal(result.stdout, "");
 			assert.equal(result.stderr.trim(), `PREVIEW_INPUT_INSTALLATION_${error}`);
+		}
+		const { installPreviewInputs } = await import(entry);
+		const { configurePreviewBrowserSite } = await import(
+			"../deploy/ack/preview-browser-acceptance-control.ts"
+		);
+		installPreviewInputs(
+			"apply",
+			target,
+			io,
+			installPreviewInputs("plan", target, io),
+		);
+		const site = {
+			slot: "p2",
+			namespace: "agent-infra-preview-p2",
+			clusterUid: target.profile.clusterUid,
+			host: "browser-p2.example.test",
+			registration: {
+				origin: "https://browser-p2.example.test",
+				accessRule: "p2-browser",
+				controllerNamespace: "ingress-nginx",
+				issuer: "preview-issuer",
+				sandboxCidrs: ["192.0.2.0/24"],
+				operatorCidrs: ["198.51.100.0/24"],
+				operatorUser: "browser-operator",
+			},
+		};
+		options.siteInstaller = true;
+		configurePreviewBrowserSite(
+			site,
+			{
+				schemaVersion: 1,
+				slot: site.slot,
+				namespace: site.namespace,
+				clusterUid: site.clusterUid,
+				...site.registration,
+			},
+			"configure",
+			io.kube,
+			target.privateSource,
+			target.profile.storageClass,
+		);
+		const expiresAt = new Date(Date.now() + 3600_000)
+			.toISOString()
+			.replace(/\.\d{3}Z$/u, "Z");
+		data.browser = {
+			source: target.privateSource,
+			registration: site.registration,
+			config: {
+				schemaVersion: 1,
+				slot: site.slot,
+				accessRule: site.registration.accessRule,
+				expiresAt,
+				runs: [
+					{ template: "claude", id: uid(301), readDelayMs: 0 },
+					{ template: "opencode", id: uid(302), readDelayMs: 0 },
+				],
+			},
+		};
+		const selected = {
+			privateSource: "c".repeat(40),
+			storageClass: "p5-storage",
+		};
+		writeFileSync(
+			store,
+			JSON.stringify({ revision: 500, objects: Object.fromEntries(objects) }),
+		);
+		rmSync(planFile, { force: true });
+		const snapshot = readFileSync(store);
+		const side = launch("p5", "side-history", "plan", selected);
+		assert.equal(side.status, 1);
+		assert.equal(
+			side.stderr.trim(),
+			"PREVIEW_INPUT_INSTALLATION_OWNERSHIP_CHANGED",
+		);
+		assert.deepEqual(readFileSync(store), snapshot);
+		const planned = launch("p5", "", "plan", selected);
+		assert.equal(planned.status, 0, planned.stderr);
+		assert.equal(
+			JSON.parse(planned.stdout).privateSource,
+			selected.privateSource,
+		);
+		const applied = launch("p5", "", "apply", selected);
+		assert.equal(applied.status, 0, applied.stderr);
+		assert.equal(JSON.parse(applied.stdout).state, "installed");
+		const after = JSON.parse(readFileSync(store)).objects;
+		for (const [key, object] of objects) {
+			if (
+				object.kind !== "ValidatingAdmissionPolicy" ||
+				object.metadata.name !== legacyName
+			)
+				assert.deepEqual(after[key], object);
 		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });

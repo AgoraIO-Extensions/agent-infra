@@ -21,15 +21,19 @@ TLS 使用该命名空间的 `browser-acceptance-site-tls`；实际 DNS、证书
 
 ```bash
 AGENT_INFRA_KUBECONFIG=/absolute/path/authorized-kubeconfig node deploy/ack/preview-browser-acceptance-control.ts \
-  configure p2 /absolute/path/approved-private-config <private-commit> /absolute/path/registration.json
+  configure p2 /absolute/path/approved-private-config <private-commit> /absolute/path/registration.json \
+  /absolute/path/original-input-descriptor.json
 ```
 
+p2–p5 的 configure 引用[输入预装时使用的原 0600 描述文件](PREVIEW-INPUT-INSTALLATION.md#输入)。
+命令核对该槽位获准的 StorageClass 与实际资源策略，并将此值写入同一不可变登记。p1 沿用原参数。
 供应命令校验私有 main 提交、独立登记和现场集群。先安装并回读仅覆盖具名 fixture Ingress、Certificate 和
 RoleBinding 的准入与读权限，再配置同槽位既有准入的窄范围例外，最后发布
 `agent-infra-preview-control/browser-acceptance-<hostname-sha256-prefix>` 不可变 ConfigMap。
 名称后缀为 hostname UTF-8 SHA-256 前 40 字符。每个 host 只能绑定一个槽位。
 具名控制对象记录供应时获准的私有 main 提交，Ingress 准入绑定同时记录已发布登记的实际 UID。
-输入预装器沿该提交核对原登记及准入。其它槽位可继续使用当前 main 预装，包括私有 main 已前进到待执行的站点轮换时。
+输入预装器沿该提交和登记的 StorageClass 核对原槽位准入。其它槽位可沿当前 main 和各自的描述文件预装，
+包括私有 main 已前进到待执行的站点轮换时。
 主部署工作流在准备镜像前
 以只读方式核对登记与现场 UID；配置投递绑定同一 run、attempt 与获准站点配置，writer 写入前再次核对登记。
 配置或登记固定的 UID 都须与实际匹配，跨分支替换在销毁前拒绝。

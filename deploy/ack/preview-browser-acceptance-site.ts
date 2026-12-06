@@ -4,6 +4,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { isIP } from "node:net";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { isPreviewInputStorageClass } from "./preview-input-guards.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { readPreviewInput } from "./preview-render-values.ts";
 import { previewSlot } from "./preview-slot.ts";
@@ -111,7 +112,9 @@ export function verifyBrowserSiteAdmission(site: PreviewBrowserSite, namespaceUi
 	const object = JSON.parse(kube(["get", "configmap", name, "-n", browserSiteControlNamespace, "-o", "json"]));
 	const meta = object.metadata;
 	assert(object.apiVersion === "v1" && object.kind === "ConfigMap" && meta?.name === name && meta.namespace === browserSiteControlNamespace &&
-		meta.uid && !meta.deletionTimestamp && object.immutable === true && keys(object.data, ["registration.json"]) && !object.binaryData, invalid);
+		meta.uid && !meta.deletionTimestamp && object.immutable === true && keys(object.data, ["registration.json"], ["input-storage-class"]) && !object.binaryData &&
+		(!Object.hasOwn(object.data, "input-storage-class") ||
+			site.slot !== "p1" && isPreviewInputStorageClass(object.data["input-storage-class"])), invalid);
 	const admission = JSON.parse(object.data["registration.json"]);
 	const { namespaceUid: pinned, ...bound } = admission;
 	assert((site.namespaceUid === undefined || site.namespaceUid === namespaceUid) &&
