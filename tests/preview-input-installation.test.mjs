@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	existsSync,
@@ -914,8 +914,28 @@ test("the cold CLI binds the protected key and exact public/private source witho
 		const privateRepo = join(root, "helm");
 		const laneRoot = join(privateRepo, "agent-infra");
 		const tools = join(root, "bin");
-		for (const dir of [inbox, laneRoot, tools])
+		const ambientRepo = join(root, "ambient-repo");
+		const ambientTmp = join(ambientRepo, "tmp");
+		for (const dir of [inbox, laneRoot, tools, ambientTmp])
 			mkdirSync(dir, { recursive: true, mode: 0o700 });
+		execFileSync("git", ["init", "--quiet", ambientRepo]);
+		execFileSync("git", [
+			"-C",
+			ambientRepo,
+			"config",
+			"http.sslVersion",
+			"tlsv1.3",
+		]);
+		assert.equal(
+			execFileSync(
+				"git",
+				["-C", ambientTmp, "config", "--local", "--get", "http.sslVersion"],
+				{
+					encoding: "utf8",
+				},
+			).trim(),
+			"tlsv1.3",
+		);
 		const credentials = "fixture-ssh-secret-never-printed";
 		const keyFile = join(inbox, "input-key");
 		const knownHostsFile = join(inbox, "known-hosts");
@@ -938,6 +958,7 @@ test("the cold CLI binds the protected key and exact public/private source witho
 			...proxy,
 			http_proxy: "http://unsupported.fixture.test:8080",
 			HTTP_PROXY: "http://unsupported.fixture.test:8080",
+			GIT_DIR: join(ambientRepo, ".git"),
 			GIT_CONFIG_COUNT: "1",
 			GIT_CONFIG_KEY_0: "url.https://rewrite.fixture.test/.insteadOf",
 			GIT_CONFIG_VALUE_0: "https://github.com/",
@@ -982,6 +1003,7 @@ test("the cold CLI binds the protected key and exact public/private source witho
 		const fixtureScript = `#!${process.execPath}
 const { basename } = require("node:path");
 const { readFileSync, writeFileSync } = require("node:fs");
+const { spawnSync } = require("node:child_process");
 const { root, target, legacy, key, slots, credentials, failure, repository, store, browser, useProxy } = JSON.parse(readFileSync(${JSON.stringify(join(root, "fixture.json"))}));
 const proxy = ${JSON.stringify(proxy)};
 const args = process.argv.slice(2);
@@ -1002,11 +1024,24 @@ switch (basename(process.argv[1])) {
 			const isPublic = remote === publicRemote;
 			if (reviewed) {
 				assert.deepEqual(args, ["ls-remote", "--exit-code", "reviewed-source", "refs/heads/main"]);
+				if (isPublic && useProxy) {
+					const git = (command) => spawnSync("git", command, {
+						env: { ...process.env, PATH: ${JSON.stringify(process.env.PATH)} },
+						encoding: "utf8",
+					});
+					const settings = git(["config", "--get", "http.sslVersion"]);
+					assert.equal(settings.status, 1, "Git discovered the caller's repository config");
+					assert.equal(settings.stdout, "");
+					const resolved = git(["ls-remote", "--get-url", "reviewed-source"]);
+					assert.equal(resolved.status, 0, resolved.stderr);
+					assert.equal(resolved.stdout.trim(), publicRemote);
+				}
 				const { PATH, ...gitEnv } = process.env;
 				// macOS can add this variable when launching the fixture interpreter.
 				if (process.platform === "darwin") delete gitEnv.__CF_USER_TEXT_ENCODING;
 				assert.equal(PATH, ${JSON.stringify(tools)});
 				assert.deepEqual(gitEnv, {
+					GIT_DIR: "/dev/null",
 					GIT_CONFIG_NOSYSTEM: "1",
 					GIT_CONFIG_GLOBAL: "/dev/null",
 					GIT_TERMINAL_PROMPT: "0",
@@ -1215,6 +1250,7 @@ switch (basename(process.argv[1])) {
 					env: {
 						HOME: root,
 						PATH: tools,
+						TMPDIR: ambientTmp,
 						AGENT_INFRA_KUBECONFIG: join(root, "synthetic.ack"),
 						...(source.useProxy ? operatorEnv : {}),
 					},

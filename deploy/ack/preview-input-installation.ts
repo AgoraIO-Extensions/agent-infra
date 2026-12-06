@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -652,6 +652,8 @@ function git(args: string[]) {
 function upstream(remote: string, sha: string, ssh?: string) {
 	const env: NodeJS.ProcessEnv = {
 		PATH: process.env.PATH,
+		// ls-remote needs no local repository. Disable Git's repository discovery.
+		GIT_DIR: "/dev/null",
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_CONFIG_GLOBAL: "/dev/null",
 		GIT_TERMINAL_PROMPT: "0",
@@ -668,7 +670,7 @@ function upstream(remote: string, sha: string, ssh?: string) {
 	}
 	requireValue(
 		run("git", ["ls-remote", "--exit-code", "reviewed-source", "refs/heads/main"], undefined, {
-			cwd: tmpdir(),
+			cwd: "/",
 			env,
 		}) ===
 			sha + "\trefs/heads/main",
