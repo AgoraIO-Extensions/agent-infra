@@ -804,6 +804,84 @@ test("diagnosis items GitHub still has to settle reach nobody", async () => {
 	}
 });
 
+test("a PR whose diagnosis cannot be read this round keeps what was delivered", async () => {
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		pulls: [
+			agentPull(83, 621, {
+				mergeable: "CONFLICTING",
+				mergeStateStatus: "DIRTY",
+			}),
+		],
+		prs: {
+			83: openPull(83, {
+				mergeable: "CONFLICTING",
+				mergeStateStatus: "DIRTY",
+				threads: ["someone"],
+			}),
+		},
+	};
+	const run = harness(world);
+	try {
+		run.state("own", "621", "--session", OWNER);
+		run.state(
+			"blocker",
+			"open",
+			"pr-83",
+			"--agent",
+			"reviewer",
+			"--issue",
+			"621",
+		);
+		const now = new Date();
+		await run.round(now);
+		const read = world.prs[83];
+		world.prs[83] = undefined;
+		const failed = await run.round(new Date(now.getTime() + 60_000));
+		assert.equal(failed.errors.length, 1);
+		world.prs[83] = read;
+		const again = await run.round(new Date(now.getTime() + 120_000));
+		// The finding is the same as before the failed read, so it is not sent
+		// again.
+		assert.deepEqual(failed.delivery.notices, []);
+		assert.deepEqual(again.delivery.notices, []);
+		assert.deepEqual(
+			run.notices(OWNER).map((item) => item.key),
+			["pr-83"],
+		);
+	} finally {
+		run.close();
+	}
+});
+
+test("a blocker on a PR that is not an Agent PR still reaches the sessions waiting on it", async () => {
+	const run = harness({
+		sessions: { [OTHER]: { mtimeMs: Date.now() - HOUR } },
+		pulls: [agentPull(84, 631, { labels: [] })],
+		prs: { 84: openPull(84, { threads: ["someone"] }) },
+	});
+	try {
+		run.state("own", "632", "--session", OTHER);
+		run.state(
+			"blocker",
+			"open",
+			"pr-84",
+			"--agent",
+			"reviewer",
+			"--issue",
+			"632",
+		);
+		await run.round();
+		assert.deepEqual(
+			run.notices(OTHER).map((item) => item.key),
+			["pr-84"],
+		);
+		assert.match(run.notices(OTHER)[0].text, /其他作者的讨论未解决（user）/);
+	} finally {
+		run.close();
+	}
+});
+
 test("a failing deploy chain is told to the session that registered it, and every waiter is woken when it recovers", async () => {
 	const recent = Date.now() - HOUR;
 	const SUB = "77777777-7777-4777-8777-777777777777";
@@ -904,79 +982,6 @@ test("a failing deploy chain is told to the session that registered it, and ever
 			[OWNER, OTHER].sort(),
 		);
 		assert.deepEqual(run.messages, []);
-test("a PR whose diagnosis cannot be read this round keeps what was delivered", async () => {
-	const world = {
-		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
-		pulls: [
-			agentPull(83, 621, {
-				mergeable: "CONFLICTING",
-				mergeStateStatus: "DIRTY",
-			}),
-		],
-		prs: {
-			83: openPull(83, {
-				mergeable: "CONFLICTING",
-				mergeStateStatus: "DIRTY",
-				threads: ["someone"],
-			}),
-		},
-	};
-	const run = harness(world);
-	try {
-		run.state("own", "621", "--session", OWNER);
-		run.state(
-			"blocker",
-			"open",
-			"pr-83",
-			"--agent",
-			"reviewer",
-			"--issue",
-			"621",
-		);
-		const now = new Date();
-		await run.round(now);
-		const read = world.prs[83];
-		world.prs[83] = undefined;
-		const failed = await run.round(new Date(now.getTime() + 60_000));
-		assert.equal(failed.errors.length, 1);
-		world.prs[83] = read;
-		const again = await run.round(new Date(now.getTime() + 120_000));
-		// The finding is the same as before the failed read, so it is not sent
-		// again.
-		assert.deepEqual(failed.delivery.notices, []);
-		assert.deepEqual(again.delivery.notices, []);
-		assert.deepEqual(
-			run.notices(OWNER).map((item) => item.key),
-			["pr-83"],
-		);
-	} finally {
-		run.close();
-	}
-});
-
-test("a blocker on a PR that is not an Agent PR still reaches the sessions waiting on it", async () => {
-	const run = harness({
-		sessions: { [OTHER]: { mtimeMs: Date.now() - HOUR } },
-		pulls: [agentPull(84, 631, { labels: [] })],
-		prs: { 84: openPull(84, { threads: ["someone"] }) },
-	});
-	try {
-		run.state("own", "632", "--session", OTHER);
-		run.state(
-			"blocker",
-			"open",
-			"pr-84",
-			"--agent",
-			"reviewer",
-			"--issue",
-			"632",
-		);
-		await run.round();
-		assert.deepEqual(
-			run.notices(OTHER).map((item) => item.key),
-			["pr-84"],
-		);
-		assert.match(run.notices(OTHER)[0].text, /其他作者的讨论未解决（user）/);
 	} finally {
 		run.close();
 	}
