@@ -51,7 +51,8 @@
 
 `renderValues(appRoot, rendererArgs)` 中的 `appRoot` 是私有 Helm 仓库的
 `agent-infra/` 环境目录。它验证两份生产 values，通过原 stdin 协议向临时目录的
-同一渲染模块交付材料。Helm 使用准备结果中的 `chart` 路径，安装前调用
+同一渲染模块交付材料。安装器和子进程按明确路径使用原工具检出已安装的 `yaml`，
+依赖缺失会拒绝渲染。Helm 使用准备结果中的 `chart` 路径，安装前调用
 `requireUnchanged()` 复核原工具检出。安装器结束后清理临时目录。
 应用源码和镜像继续由原发布回执和冻结 App 工作树固定。旧 chart 的无 Eval
 默认缓存计划沿用原冻结输入。

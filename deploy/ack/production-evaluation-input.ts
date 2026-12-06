@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, readSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -94,10 +94,31 @@ function hasUnapprovedEvaluationValues(values: Record<string, unknown>) {
 		roles.some(role => object(role) && (Object.hasOwn(role, bindingFile) || Object.hasOwn(role, runtimeFile)));
 }
 
+const requireFromRenderer = createRequire(import.meta.url);
+const rendererDirectory = dirname(fileURLToPath(import.meta.url));
+
+function installerYamlEntry() {
+	try {
+		const entry = requireFromRenderer.resolve(realpathSync(join(rendererDirectory, "yaml")));
+		if (!statSync(entry).isFile()) throw new Error();
+		return entry;
+	} catch {
+		throw new Error("DEPLOY_EVALUATION_INSTALLER_YAML_UNAVAILABLE");
+	}
+}
+
+function evaluationYamlLocation() {
+	// Preserve the executor's existing resolution in its verified checkout. The
+	// installer copy must only load the package linked by the preparation step.
+	const inCheckout = rendererDirectory === resolve(rendererDirectory, "../../deploy/ack");
+	return inCheckout ? "yaml" : installerYamlEntry();
+}
+
 /** The generated values are the only Helm layer allowed to supply a production Eval binding. */
 export function requireProductionEvaluationEnvironmentValues(root: string) {
+	const yaml = evaluationYamlLocation();
 	try {
-		const { parseDocument }: typeof import("yaml") = createRequire(import.meta.url)("yaml");
+		const { parseDocument }: typeof import("yaml") = requireFromRenderer(yaml);
 		for (const file of ["values-prod.yaml", "values-generic-chart-prod.yaml"]) {
 			const doc = parseDocument(readFileSync(join(root, file), "utf8"), { version: "1.1", merge: true, logLevel: "silent" });
 			if (doc.errors.length) throw new Error();
@@ -216,7 +237,7 @@ export function prepareProductionEvaluationInstallation(directory: string, env: 
 			mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 			writeFileSync(file, bytes, { flag: "wx", mode: 0o400 });
 		}
-		symlinkSync(join(source.root, "node_modules"), join(directory, "node_modules"), "dir");
+		symlinkSync(join(source.root, "node_modules/yaml"), join(directory, "yaml"), "dir");
 	} catch {
 		throw new Error("DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID");
 	}
@@ -254,6 +275,7 @@ function renderProductionInstallationValues(root: string, args: readonly string[
 		throw new Error("DEPLOY_EVALUATION_REFERENCE_INVALID");
 	}
 	const input = reference && readInstallerInput(reference, env.AGENT_INFRA_KUBECONFIG, env);
+	installerYamlEntry();
 	const result = spawnSync(process.execPath, [join(root, "scripts/render-values.mjs"), ...args, "--env", "prod"], {
 		env: { ...env, AGENT_INFRA_CHART_DIR: source.chart, AGENT_INFRA_EVALUATION_RENDERER_MODULE: source.renderer },
 		input: input?.runtime, encoding: "utf8", timeout: 60_000, maxBuffer: 128 * 1024 * 1024,
@@ -328,7 +350,7 @@ export function requireStagedProductionEvaluation(input: ReturnType<typeof readP
 }
 
 function productionEvalRenderedSecrets(manifest: string, releaseNamespace: string) {
-	const { parseAllDocuments }: typeof import("yaml") = createRequire(import.meta.url)("yaml");
+	const { parseAllDocuments }: typeof import("yaml") = requireFromRenderer(evaluationYamlLocation());
 	return parseAllDocuments(manifest, { logLevel: "silent" }).flatMap(doc => {
 		if (doc.errors.length) throw new Error();
 		const resource = doc.toJS();

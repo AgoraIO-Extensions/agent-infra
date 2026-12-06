@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	cpSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -103,6 +105,9 @@ if [ -f "$EVAL_TEST_DRIFT_TRIGGER" ]; then
   printf '\n// local edit during source read\n' >> "$EVAL_TEST_ORIGINAL_RENDERER"
   printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: local-chart-edit-during-source-read\n' > "$EVAL_TEST_ORIGINAL_CHART/templates/local-chart.yaml"
 fi
+if [ -f "$EVAL_TEST_YAML_TRIGGER" ]; then
+  mv "$EVAL_TEST_ORIGINAL_YAML" "$EVAL_TEST_ORIGINAL_YAML-away"
+fi
 cat "$EVAL_TEST_FIXTURE"
 `,
 		{ mode: 0o700 },
@@ -116,12 +121,13 @@ cat "$EVAL_TEST_FIXTURE"
 		join(app, "scripts/render-values.mjs"),
 		`
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 const { values: flags } = parseArgs({ options: { env: {type:"string"}, "preflight-pending": {type:"boolean"} } });
 if (flags.env !== "prod") throw Error();
 writeFileSync(process.env.EVAL_TEST_RENDERER_LOG, process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE);
-const { renderProductionEvaluationStorage } = await import(pathToFileURL(process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE));
+const { requireProductionEvaluationEnvironmentValues, renderProductionEvaluationStorage } = await import(pathToFileURL(process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE));
+requireProductionEvaluationEnvironmentValues(fileURLToPath(new URL("..", import.meta.url)));
 const values = ${JSON.stringify(baseline)};
 const input = JSON.parse(readFileSync(new URL("../.secrets/prod/secrets.json", import.meta.url)));
 renderProductionEvaluationStorage(values, input, "agent-infra", { executorStdin: true });
@@ -170,6 +176,8 @@ process.stdout.write(JSON.stringify(values));
 		EVAL_TEST_DRIFT_TRIGGER: join(root, "drift-trigger"),
 		EVAL_TEST_ORIGINAL_RENDERER: renderer,
 		EVAL_TEST_ORIGINAL_CHART: chart,
+		EVAL_TEST_ORIGINAL_YAML: join(tools, "node_modules/yaml"),
+		EVAL_TEST_YAML_TRIGGER: join(root, "yaml-trigger"),
 		PATH: `${shell}:${process.env.PATH}`,
 	};
 	assert.equal(
@@ -262,15 +270,15 @@ process.stdout.write(JSON.stringify(values));
 		"",
 		"an ordinary installer must not read the protected source",
 	);
-	writeFileSync(
-		join(app, "values-generic-chart-prod.yaml"),
-		"evaluationStorage: { enabled: true }\n",
-	);
-	assert.throws(
-		() => renderValues(app, []),
-		/DEPLOY_EVALUATION_ENVIRONMENT_INVALID/u,
-	);
-	writeFileSync(join(app, "values-generic-chart-prod.yaml"), "{}\n");
+	for (const layer of ["values-prod.yaml", "values-generic-chart-prod.yaml"]) {
+		const path = join(app, layer);
+		writeFileSync(path, "evaluationStorage: { enabled: true }\n");
+		assert.throws(
+			() => renderValues(app, []),
+			/DEPLOY_EVALUATION_ENVIRONMENT_INVALID/u,
+		);
+		writeFileSync(path, "{}\n");
+	}
 
 	for (const [enabled, args] of [
 		[false, []],
@@ -345,6 +353,46 @@ process.stdout.write(JSON.stringify(values));
 		/^Error: DEPLOY_EVALUATION_INPUT_MISSING$/u,
 	);
 	writeFileSync(fixture, `6a6651b9-2bd9-4324-8138-3ce4ee9a5236\n${encoded}`);
+	mkdirSync(join(root, "node_modules"));
+	symlinkSync(
+		fileURLToPath(new URL("../node_modules/yaml", import.meta.url)),
+		join(root, "node_modules/yaml"),
+	);
+	rmSync(rendererLog);
+	writeFileSync(env.EVAL_TEST_YAML_TRIGGER, "");
+	assert.throws(
+		() => renderValues(app, []),
+		/^Error: DEPLOY_EVALUATION_INSTALLER_YAML_UNAVAILABLE$/u,
+	);
+	assert.equal(existsSync(rendererLog), false);
+	const rendererWithoutYaml = spawnSync(
+		process.execPath,
+		[join(app, "scripts/render-values.mjs"), "--env", "prod"],
+		{
+			env: {
+				...env,
+				AGENT_INFRA_CHART_DIR: prepared.chart,
+				AGENT_INFRA_EVALUATION_RENDERER_MODULE: join(
+					prepared.chart,
+					"..",
+					"production-evaluation-input.ts",
+				),
+			},
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		},
+	);
+	assert.equal(rendererWithoutYaml.status, 1);
+	assert.match(
+		rendererWithoutYaml.stderr,
+		/DEPLOY_EVALUATION_INSTALLER_YAML_UNAVAILABLE/u,
+	);
+	assert.equal(rendererWithoutYaml.stdout, "");
+	rmSync(env.EVAL_TEST_YAML_TRIGGER);
+	renameSync(
+		`${env.EVAL_TEST_ORIGINAL_YAML}-away`,
+		env.EVAL_TEST_ORIGINAL_YAML,
+	);
 	const afterLoadDrift = await prepare({ EVAL_TEST_TOOL_DRIFT: "1" });
 	assert.throws(
 		() => afterLoadDrift.renderValues(app, []),
