@@ -55,6 +55,17 @@ stdout 只列来源、目标、对象 UID 与状态。命令将原共享策略 U
 与同槽位对象。已有回执时一并传入，额外核对各个已安装对象的 UID。遇到 403、未知归属、UID 更替或
 无法读回时，由同一安装者检查原对象。命令按原名称检查未知写入，并保留 publisher 已投递的数据。
 
+升级已预装槽位时，从新公共 main 创建新的 0600 计划。现役 bootstrap ClusterRole 的规则、标签与本槽位安装标识均须匹配公开旧模板。
+符合条件时，计划中的 `bootstrapMigration` 会列出原 UID、resourceVersion、完整原规则和待追加的本槽位具名 namespace GET。
+由同一安装者检查计划及该具名 ClusterRole 的 patch 权限，再按以上 apply、readback 命令执行。
+apply 在写前重新核对旧角色，并在一个 JSON Patch 中测试原 UID、resourceVersion 和完整规则，只追加该条 GET。
+迁移后回读同一 UID、完整新规则与受保护 writer 的实际权限。
+
+若迁移结果未知，先用原计划运行 readback。若角色仍匹配计划的旧规则、UID 和 resourceVersion，
+readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 apply。
+已迁移的角色会在原计划的 apply 或 readback 中通过回读。遇到原角色归属、UID、resourceVersion、规则或标签漂移，
+停下本次计划并核对实际对象。原有输入归档与业务材料可继续使用。
+
 已登记的[浏览器验收站点](PREVIEW-BROWSER-ACCEPTANCE.md)可以与预装和回读共存。
 预装器沿已登记的私有 main 主线提交和原预装描述文件核验过的 StorageClass 回读同槽位准入。
 它核对实际 namespace UID、不可变登记 UID 和具名准入，并原样保留已验证的范围例外和权限。共享策略中的未登记、未完整落地或变宽的扩展视为漂移。
@@ -64,10 +75,10 @@ stdout 只列来源、目标、对象 UID 与状态。命令将原共享策略 U
 | 控制 namespace 内 `<slot>-input-source` | Opaque 含 `helm-repository`、`helm-deploy-key`、`known-hosts`。受保护 `preview-inputs` 具名 get |
 | 控制 namespace 内 `<slot>-deploy-input` | 预置空 Opaque。publisher 具名 get/patch，受保护 `preview` 具名 get |
 | 同槽位证书备份与独立日志 namespace | `preview` 可具名 get/update 备份 Secret，在日志 namespace 有 create-only Secret 权限 |
-| bootstrap、deployer 角色 | bootstrap 对本槽位具名授权。deployer RoleBinding 由后续正式 bootstrap 创建 |
+| bootstrap、deployer 角色 | bootstrap 授予本槽位 namespace 的具名 get、patch、delete。deployer RoleBinding 由后续正式 bootstrap 创建 |
 | creator、deploy-scope、resource-scope 与日志准入 | `Fail` 策略及 `Deny` binding。共享 p1 deploy-scope 保留原验证，逐条补入本槽位的完整有限判断 |
 
-回执 `installed` 对应已回读的安装对象和具名授权。若同槽位其它工作已启用业务材料供应，
+回执 `installed` 要求受保护 writer 的本槽位 namespace GET 通过有效授权回读，并验证 namespaces list/watch 被拒绝。若同槽位其它工作已启用业务材料供应，
 依旧按 `PREVIEW-DEPLOY-MATERIALS.md` 中的非 Git 材料入口供应。实际发布方接着用受保护
 `Deploy preview` 的 `prepare-namespace` 读取真实工作负载 namespace UID，再按候选计划供应
 Session ECI、网络证据和业务材料。现场安装证据与候选部署回执关联到实际发布 Issue。
