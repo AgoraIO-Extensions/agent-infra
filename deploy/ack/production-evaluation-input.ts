@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, readSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -151,7 +151,9 @@ export function requireProductionEvaluationInstallerSource(env: NodeJS.ProcessEn
 		if (!isAbsolute(chartPath) || !/^[a-f0-9]{40}$/u.test(sha)) throw new Error();
 		const chart = realpathSync(chartPath);
 		const root = resolve(chart, "../../..");
-		const renderer = join(root, "deploy/ack/production-evaluation-input.ts");
+		const chartSource = "deploy/ack/chart";
+		const rendererSource = "deploy/ack/production-evaluation-input.ts";
+		const renderer = join(root, rendererSource);
 		const git = (...args: string[]) => {
 			const result = spawnSync("git", ["--no-optional-locks", "--no-replace-objects", "-C", root, ...args], {
 				encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
@@ -159,15 +161,29 @@ export function requireProductionEvaluationInstallerSource(env: NodeJS.ProcessEn
 			if (result.status !== 0 || result.error) throw new Error();
 			return result.stdout.trim();
 		};
-		if (chart !== join(root, "deploy/ack/chart") || resolve(chartPath) !== chart ||
+		if (chart !== join(root, chartSource) || resolve(chartPath) !== chart ||
 			realpathSync(renderer) !== renderer ||
 			(env.AGENT_INFRA_EVALUATION_RENDERER_MODULE !== undefined &&
 				env.AGENT_INFRA_EVALUATION_RENDERER_MODULE !== renderer) ||
 			git("rev-parse", "--show-toplevel") !== root || git("rev-parse", "HEAD") !== sha ||
 			git("status", "--porcelain", "--untracked-files=all")) throw new Error();
 		git("merge-base", "--is-ancestor", sha, "refs/remotes/origin/main");
-		// A module must be tracked at this commit even if an ignored file exists at the same path.
-		if (!/^100(?:644|755) blob /u.test(git("ls-tree", sha, "--", "deploy/ack/production-evaluation-input.ts"))) throw new Error();
+		// Helm reads ignored files and follows symlinks. Bind its entire chart and the renderer to the approved tree.
+		if (git("ls-files", "--others", "--", chartSource)) throw new Error();
+		const files = git("ls-tree", "-rz", sha, "--", chartSource, rendererSource).split("\0").filter(Boolean);
+		const paths = new Set<string>();
+		for (const entry of files) {
+			const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/su.exec(entry);
+			if (!match) throw new Error();
+			const [, expected, path] = match;
+			const file = join(root, path!);
+			if (realpathSync(file) !== file || !lstatSync(file).isFile()) throw new Error();
+			const bytes = readFileSync(file);
+			const actual = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+			if (actual !== expected) throw new Error();
+			paths.add(path!);
+		}
+		if (!paths.has(rendererSource) || !paths.has(join(chartSource, "Chart.yaml"))) throw new Error();
 		return { chart, renderer, sha };
 	} catch {
 		throw new Error("DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID");

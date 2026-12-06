@@ -8,6 +8,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -75,7 +76,8 @@ test("the installer renderer uses the pinned tool checkout independently of the 
 	const app = join(root, "app");
 	const chart = join(tools, "deploy/ack/chart");
 	const renderer = join(chart, "..", "production-evaluation-input.ts");
-	mkdirSync(chart, { recursive: true });
+	mkdirSync(join(chart, "templates"), { recursive: true });
+	writeFileSync(join(tools, ".gitignore"), "node_modules/\nlocal-chart.yaml\n");
 	mkdirSync(join(app, "scripts"), { recursive: true });
 	mkdirSync(join(app, ".secrets/prod"), { recursive: true });
 	const shell = join(root, "bin");
@@ -175,6 +177,54 @@ process.stdout.write(JSON.stringify(values));
 			() => requireProductionEvaluationInstallerSource({ ...env, ...wrong }),
 			/^Error: DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID$/u,
 		);
+	const extra = join(chart, "templates/local-chart.yaml");
+	writeFileSync(
+		extra,
+		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: extra-local-chart-input\n",
+	);
+	assert.equal(
+		git(tools, "status", "--porcelain", "--untracked-files=all"),
+		"",
+	);
+	assert.match(
+		execFileSync("helm", ["template", "fixture", chart], { encoding: "utf8" }),
+		/name: extra-local-chart-input/u,
+	);
+	assert.throws(
+		() => requireProductionEvaluationInstallerSource(env),
+		/^Error: DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID$/u,
+	);
+	rmSync(extra);
+	const chartYaml = join(chart, "Chart.yaml");
+	const chartContents = readFileSync(chartYaml, "utf8");
+	git(
+		tools,
+		"update-index",
+		"--assume-unchanged",
+		"deploy/ack/chart/Chart.yaml",
+	);
+	writeFileSync(chartYaml, chartContents.replace("0.1.0", "0.2.0"));
+	assert.equal(
+		git(tools, "status", "--porcelain", "--untracked-files=all"),
+		"",
+	);
+	assert.throws(
+		() => requireProductionEvaluationInstallerSource(env),
+		/^Error: DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID$/u,
+	);
+	writeFileSync(chartYaml, chartContents);
+	git(
+		tools,
+		"update-index",
+		"--no-assume-unchanged",
+		"deploy/ack/chart/Chart.yaml",
+	);
+	mkdirSync(join(tools, "node_modules"));
+	writeFileSync(join(tools, "node_modules/fixture-dependency"), "");
+	assert.equal(
+		requireProductionEvaluationInstallerSource(env).renderer,
+		renderer,
+	);
 	writeFileSync(declaration, JSON.stringify({ items: {} }));
 	assert.deepEqual(
 		JSON.parse(renderProductionInstallationValues(app, [], env)),
@@ -285,6 +335,41 @@ process.stdout.write(JSON.stringify(values));
 	assert.throws(
 		() => requireProductionEvaluationInstallerSource(env),
 		/DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID/u,
+	);
+	git(tools, "restore", "deploy/ack/production-evaluation-input.ts");
+	const dependency = join(tools, "node_modules/fixture-dependency");
+	writeFileSync(
+		dependency,
+		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: linked-local-chart-input\n",
+	);
+	symlinkSync(dependency, join(chart, "templates/link.yaml"));
+	git(tools, "add", ".");
+	git(
+		tools,
+		"-c",
+		"user.name=Fixture",
+		"-c",
+		"user.email=fixture@example.invalid",
+		"commit",
+		"-m",
+		"linked input",
+	);
+	const linkedSha = git(tools, "rev-parse", "HEAD");
+	git(tools, "update-ref", "refs/remotes/origin/main", linkedSha);
+	assert.match(
+		execFileSync("helm", ["template", "fixture", chart], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		}),
+		/name: linked-local-chart-input/u,
+	);
+	assert.throws(
+		() =>
+			requireProductionEvaluationInstallerSource({
+				...env,
+				AGENT_INFRA_PRODUCTION_EXECUTOR_SHA: linkedSha,
+			}),
+		/^Error: DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID$/u,
 	);
 });
 

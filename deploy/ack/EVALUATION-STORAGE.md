@@ -46,7 +46,8 @@
 手工 `production-secrets`、`production-caches` 与 `production-workloads` 使用
 `renderProductionInstallationValues(appRoot, rendererArgs)`。从已核对的
 `AGENT_INFRA_CHART_DIR` 同目录加载该入口。它核对 `AGENT_INFRA_PRODUCTION_EXECUTOR_SHA`、
-工作树、chart 与渲染模块，验证两份生产 values，并通过原 stdin 协议向同一 renderer
+工作树、chart 与渲染模块的实际字节。Chart 目录内的未跟踪文件和符号链接会被拒绝。
+入口验证两份生产 values，并通过原 stdin 协议向同一 renderer
 交付材料。安装器使用 `requireProductionEvaluationInstallerSource()` 在授权写入前复核
 本次渲染所用的工具检出。应用源码与镜像仍由原发布回执和冻结 App 工作树固定。使用 Eval 的手工
 `cache-plan` 使用相同的受保护工具源码，旧 chart 的无 Eval 默认缓存计划沿原冻结输入运行。
