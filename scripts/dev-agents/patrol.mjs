@@ -476,6 +476,15 @@ function waitResolution(record, context) {
 	if (wait.kind === "pr") {
 		return pullResolution(context.pullDiagnosis(wait.pr), `PR #${wait.pr}`);
 	}
+	if (wait.kind === "deployed") {
+		// The Release Receipt of the last successful deploy names its source;
+		// an accept, an unknown receipt or an unmerged PR leaves this waiting.
+		const deployed = context.deployStatus(wait.target).deployed;
+		const merge = deployed?.sourceSha ? context.mergeCommit(wait.pr) : null;
+		return merge && context.includes(deployed.sourceSha, merge)
+			? `巡检：PR #${wait.pr} 已部署到 ${wait.target}（运行 ${deployed.run}，源提交 ${deployed.sourceSha.slice(0, 12)}）`
+			: null;
+	}
 	if (wait.kind === "issue")
 		return context.issueOpen(wait.issue) === false
 			? `巡检：Issue #${wait.issue} 已关闭`
@@ -562,6 +571,8 @@ export function evaluate(snapshot, now = new Date()) {
 		takingOver: (id) => !!id && (snapshot.takingOver?.has(id) ?? false),
 		pullDiagnosis: snapshot.pullDiagnosis,
 		pullsRead: Array.isArray(snapshot.pulls),
+		mergeCommit: snapshot.mergeCommit ?? (() => null),
+		includes: snapshot.includes ?? (() => false),
 		deployStatus: snapshot.deployStatus,
 		issueOpen: snapshot.issueOpen ?? (() => undefined),
 		blockerStatus: (key) =>
@@ -1339,6 +1350,25 @@ export async function githubAdapter({ dir = stateDir() } = {}) {
 		issues: (numbers) => readIssues(numbers, { dir }),
 		pullRequest: (number) => readPullRequest(REPOSITORY, number, { dir }),
 		deployStatus: (target) => queue.targetStatus(target),
+		// The merge commit of a merged PR, or null.
+		mergeCommit: (number) => {
+			const pull = JSON.parse(
+				gh(["api", `repos/${REPOSITORY}/pulls/${number}`]),
+			);
+			return pull.merged ? pull.merge_commit_sha : null;
+		},
+		// Whether `source` contains `commit` in its history.
+		includes: (source, commit) =>
+			["ahead", "identical"].includes(
+				JSON.parse(
+					gh([
+						"api",
+						`repos/${REPOSITORY}/compare/${commit}...${source}`,
+						"--jq",
+						"{status}",
+					]),
+				).status,
+			),
 	};
 }
 
@@ -1478,6 +1508,8 @@ export async function patrol({
 				return deploys.get(target);
 			};
 			snapshot.pullDiagnosis = (number) => diagnose(github.pullRequest(number));
+			snapshot.mergeCommit = (number) => github.mergeCommit(number);
+			snapshot.includes = (source, commit) => github.includes(source, commit);
 			snapshot.blockers = listBlockers({ dir });
 			snapshot.deployTargets = targets;
 			try {

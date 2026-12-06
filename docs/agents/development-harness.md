@@ -99,7 +99,8 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   - `deploy-<目标>` 记下登记它的会话（`CODEX_THREAD_ID`）。部署链失败只通知这个会话，失败的运行变化时再通知；它不负责任何
     未关闭 Issue（例如派出的发布 Agent）时，通知第一个等待 Issue 的负责会话。其他等待方只在卡点解除时被叫回。
   - 其他卡点按登记时声明的等待条件（`--wait`）复查：`pr:<n>`（只指本仓库的 PR，其他仓库的 PR 用 `event`）与 `pr-<n>` 同样判断，
-    `issue:<n>` 在 Issue 关闭时、`blocker:<key>` 在另一个卡点解除时标为 resolved。人工事项与 `event` 到复查时间（`--check-at`，
+    `deployed:<目标>:<PR>` 在目标最近一次成功 deploy 的 Release Receipt 源提交包含该 PR 的合入提交时（accept、回执未知或 PR 未合入都不算），
+    `issue:<n>` 在 Issue 关闭时、`blocker:<key>` 在另一个卡点解除时标为 resolved。等部署的 Issue 用 `deployed:`，不挂在 `deploy-<目标>` 上。人工事项与 `event` 到复查时间（`--check-at`，
     缺省登记后 24 小时）叫回负责会话核对，直到解除或重新登记；距上次叫回不足 24 小时不再叫。
   - 没有等待条件的卡点不推送给用户，每天唤醒一次它的负责会话补登记。
 - 人工事项（`human-*` 卡点，见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：

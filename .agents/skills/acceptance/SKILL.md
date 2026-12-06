@@ -22,7 +22,8 @@ description: 在预览槽位或生产环境按主 Issue 正文的 AC 验收：�
    - 生产：`gh workflow run deploy-production.yml -f command=status`，读版本与 Helm revision。
 3. 确认交付 PR 的合入提交在部署版本中：`git merge-base --is-ancestor <合入 SHA> <部署的 source SHA>`。
 
-完成条件：部署版本包含所需提交；如果不包含，把 Issue 的本地状态记为「等待部署 <目标>」，交回主会话。
+完成条件：部署版本包含所需提交；如果不包含，把 Issue 的本地状态记为「等待部署 <目标>」，交回主会话，由主会话登记
+`state.mjs blocker open <key> --agent main --issue <n> --wait deployed:<目标>:<交付 PR>`；巡检按 Release Receipt 判断已部署后叫回它。
 
 ## 3. 取证
 
