@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { readPreviewInput } from "./preview-render-values.ts";
-import type { PreviewSlot } from "./preview-slot.ts";
+import { previewNamespace, type PreviewSlot } from "./preview-slot.ts";
 
 type PlatformObject = {
 	apiVersion: string;
@@ -16,6 +16,7 @@ type PlatformObject = {
 		annotations?: Record<string, string>;
 		deletionTimestamp?: string;
 	};
+	data?: Record<string, string>;
 	rules?: unknown;
 	aggregationRule?: unknown;
 	roleRef?: unknown;
@@ -47,6 +48,9 @@ export async function verifyPreviewPlatformAccess(
 ) {
 	const { id, namespace, laneRoot } = target;
 	const operationsName = namespace + "-operations";
+	const agentAdmissionName = namespace + "-agent-workload-eci";
+	const p1 = id === "p1";
+	if (p1) assert(namespace === previewNamespace(id), "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 	const expected = new Map([
 		["MutatingAdmissionPolicy", namespace + "-session-eci"],
 		["MutatingAdmissionPolicyBinding", namespace + "-session-eci"],
@@ -56,11 +60,22 @@ export async function verifyPreviewPlatformAccess(
 	const projection = mkdtempSync(join(work, "preview-platform-chart-"));
 	let objects: PlatformObject[];
 	let clusterReads = false;
+	let externalAgentAdmission = false;
 	try {
 		mkdirSync(join(projection, "templates"));
 		for (const file of ["Chart.yaml", "values.yaml", "templates/_helpers.tpl",
 			"templates/session-eci-placement.yaml", "templates/operations.yaml"]) {
 			copyFileSync(join(chart, file), join(projection, file));
+		}
+		if (p1) {
+			// Read the effective value in Helm's overlay order without exposing the full values.
+			writeFileSync(join(projection, "templates", "agent-admission-ownership.yaml"), `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: preview-agent-admission-ownership
+data:
+  manageAdmissionPolicy: {{ .Values.agentWorkloadScheduling.manageAdmissionPolicy | toJson | quote }}
+`);
 		}
 		const render = (renderClusterRoles: boolean): PlatformObject[] => {
 			const rendered = execFileSync("helm", [
@@ -70,11 +85,24 @@ export async function verifyPreviewPlatformAccess(
 				"--set", "sessionRuntimeScheduling.manageAdmissionPolicy=true",
 				"--set", "operations.configurationSecret=unused",
 				"--set", "operations.clusterReads=" + renderClusterRoles,
+				...(externalAgentAdmission ? ["--set", "agentWorkloadScheduling.manageAdmissionPolicy=true"] : []),
 			], { env, encoding: "utf8", timeout: 60_000, maxBuffer: 2 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
 			return rendered.split(/^---[ \t]*$/mu).filter(part => part.trim()).map(part =>
 				JSON.parse(kube(["create", "--dry-run=client", "--validate=false", "-f", "-", "-o", "json"], part)));
 		};
 		objects = render(false);
+		if (p1) {
+			const ownership = objects.find(object =>
+				object.kind === "ConfigMap" && object.metadata?.name === "preview-agent-admission-ownership");
+			assert(typeof ownership?.data?.manageAdmissionPolicy === "string", "PREVIEW_PLATFORM_TEMPLATE_INVALID");
+			externalAgentAdmission = ownership.data.manageAdmissionPolicy === "false";
+			if (externalAgentAdmission) {
+				const file = "templates/agent-workload-eci.yaml";
+				copyFileSync(join(chart, file), join(projection, file));
+				expected.set("ValidatingAdmissionPolicy", agentAdmissionName);
+				expected.set("ValidatingAdmissionPolicyBinding", agentAdmissionName);
+			}
+		}
 		const operationsEnabled = objects.some(object => object.kind === "Role" && object.metadata?.name === "agent-infra-operations");
 		if (operationsEnabled) {
 			const invalid = "PREVIEW_OPERATIONS_CONFIGURATION_INVALID";
@@ -93,8 +121,8 @@ export async function verifyPreviewPlatformAccess(
 			} catch {
 				throw new Error(invalid);
 			}
-			if (clusterReads) objects = render(true);
 		}
+		if (clusterReads || externalAgentAdmission) objects = render(clusterReads);
 	} finally {
 		rmSync(projection, { recursive: true, force: true });
 	}
@@ -102,6 +130,8 @@ export async function verifyPreviewPlatformAccess(
 	const kinds = new Set(resources.map(object => object.kind));
 	assert(resources.length === kinds.size &&
 		kinds.has("MutatingAdmissionPolicy") === kinds.has("MutatingAdmissionPolicyBinding") &&
+		kinds.has("ValidatingAdmissionPolicy") === externalAgentAdmission &&
+		kinds.has("ValidatingAdmissionPolicyBinding") === externalAgentAdmission &&
 		kinds.has("ClusterRole") === clusterReads && kinds.has("ClusterRoleBinding") === clusterReads, "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 	// Disabling cluster reads cannot leave the installer grant attached to the reused Operations account.
 	if (!clusterReads) {
@@ -110,14 +140,22 @@ export async function verifyPreviewPlatformAccess(
 	}
 	for (const object of resources) {
 		assert(object.metadata.name === expected.get(object.kind) && !object.metadata.namespace, "PREVIEW_PLATFORM_TEMPLATE_INVALID");
+		const isAgentAdmission = object.metadata.name === agentAdmissionName;
+		if (isAgentAdmission) assert(object.apiVersion === "admissionregistration.k8s.io/v1", "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 		const api = object.apiVersion.split("/")[0];
 		const raw = kube(["get", object.kind + "." + api, object.metadata.name, "--ignore-not-found", "-o", "json"]);
 		const live: PlatformObject | undefined = raw ? JSON.parse(raw) : undefined;
-		assert(live?.kind === object.kind && live.metadata.name === object.metadata.name &&
+		if (isAgentAdmission) {
+			assert(live?.apiVersion === object.apiVersion &&
+				live.metadata?.annotations?.["meta.helm.sh/release-name"] === undefined &&
+				live.metadata?.annotations?.["meta.helm.sh/release-namespace"] === undefined, "PREVIEW_PLATFORM_ACCESS_INVALID");
+		}
+		assert(live?.kind === object.kind && live.metadata?.name === object.metadata.name &&
 			!live.metadata.namespace && !live.metadata.deletionTimestamp &&
 			live.metadata.annotations?.[`agent-infra.agora.io/${id}-platform`] === id &&
 			!live.metadata.annotations["meta.helm.sh/release-name"] &&
 			live.metadata.labels?.["app.kubernetes.io/managed-by"] === "agent-infra-preview-installer" &&
 			isDeepStrictEqual(contents(live), contents(object)), "PREVIEW_PLATFORM_ACCESS_INVALID");
 	}
+	return externalAgentAdmission;
 }
