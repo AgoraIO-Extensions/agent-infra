@@ -1,7 +1,11 @@
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { parseAllDocuments } from "yaml";
 import {
+	matchesDeploymentTemplate,
 	deployerOrigin,
 	publicationChannel,
 	publicationCluster,
@@ -14,6 +18,8 @@ import {
 	renderedPolicy,
 	runPublicationPhase,
 } from "./template-publication-deploy.ts";
+
+import { inspectPublicationResume, resumePublicationPhase, type PublicationObservation } from "./production-publication-resume.ts";
 
 const mountedEntry = new URL("./template-publication-deploy.ts", import.meta.url);
 
@@ -60,11 +66,122 @@ export async function main(args: string[], env = process.env) {
 	return signedPhase(cluster, release, phase, items);
 }
 
-async function signedPhase(
-	cluster: ReturnType<typeof publicationCluster>,
-	release: ReturnType<ReturnType<typeof publicationCluster>["readRelease"]>,
-	phase: string,
+type Cluster = ReturnType<typeof publicationCluster>;
+type Release = ReturnType<Cluster["readRelease"]>;
+
+export async function productionPublicationResume(
+	kubeconfig: string,
+	history: string,
+	expectedRevision: number,
+	expectedManifestSha256: string,
 	items: PublicationPlanItem[],
+	observe: (status: PublicationObservation) => void,
+	apply: boolean,
+) {
+	const cluster = publicationCluster(kubeconfig, history);
+	const release = cluster.readRelease();
+	if (release.version !== expectedRevision ||
+		createHash("sha256").update(release.manifest).digest("hex") !== expectedManifestSha256) throw new Error("deployed revision changed before publication");
+	const api = verifyRecoveryWorkloads(cluster, release.manifest);
+	const catalog = readRecoveryCatalog(cluster, api, items);
+	const candidates = items.map(item => ({
+		...item,
+		validationRef: catalog.get(item.publicationId)!.validationRef,
+		...(item.change && { expectedPreviousPublicationId: item.expectedPreviousPublicationId ?? null }),
+	}));
+	const { request, targets } = await signedRequest(cluster, release, candidates);
+	const verifyStatus = (item: PublicationPlanItem, result: Pick<PublicationObservation, "status">) => {
+		const expected = result.status === "prepared" ? item.expectedPreviousPublicationId ?? null : item.publicationId;
+		if (catalog.get(item.publicationId)?.catalogId !== expected)
+			throw new Error("deployed catalog differs from the original publication predecessor");
+	};
+	if (apply) await resumePublicationPhase(targets, request, observe, verifyStatus);
+	else await inspectPublicationResume(targets, request, observe, verifyStatus);
+}
+
+type ApiDeployment = {
+	replicas: number;
+	image: string;
+	catalogEnv: unknown[];
+	mount: { name: string; mountPath: string };
+	configuration: string;
+};
+
+const catalogEnvironment = (container: { env?: Array<{ name: string }> }) =>
+	(container.env ?? []).filter(entry => ["PLATFORM_DATABASE_URL", "PLATFORM_API_CONFIGURATION_MODULE"].includes(entry.name));
+
+export function verifyRecoveryWorkloads(cluster: Cluster, manifest: string): ApiDeployment {
+	const definitions = parseAllDocuments(manifest, { logLevel: "silent" }).map(document => document.toJSON());
+	let api: ApiDeployment | undefined;
+	for (const name of ["agent-infra-api", "agent-infra-worker", "agent-infra-web"]) {
+		const expected = definitions.filter(resource => resource?.kind === "Deployment" && resource.metadata?.name === name);
+		const [target] = expected;
+		const live = cluster.get("Deployment", name);
+		const replicas = target?.spec?.replicas;
+		if (expected.length !== 1 || !Number.isSafeInteger(replicas) || replicas < 1 ||
+			live.metadata?.namespace !== "agent-infra" || live.metadata?.deletionTimestamp ||
+			!Number.isSafeInteger(live.metadata.generation) || live.status?.observedGeneration !== live.metadata?.generation || live.status?.updatedReplicas !== replicas ||
+			live.status?.readyReplicas !== replicas || live.status?.replicas !== replicas ||
+			!matchesDeploymentTemplate(live, target))
+			throw new Error("production workload differs from the original Helm revision");
+		const component = name === "agent-infra-api" ? "api" : name === "agent-infra-worker" ? "worker" : undefined;
+		if (!component) continue;
+		const configuration = target.spec.template.spec.volumes?.find((volume: { name: string }) => volume.name === `${component}-configuration`)?.secret?.secretName;
+		const secrets = definitions.filter(resource => resource?.kind === "Secret" && resource.metadata?.name === configuration);
+		const [secret] = secrets;
+		if (secrets.length !== 1 || !configuration || secret.immutable !== true)
+			throw new Error("original Helm revision lacks immutable workload configuration");
+		const installed = cluster.get("Secret", configuration);
+		if (installed.immutable !== true || !isDeepStrictEqual(installed.data, secret.data))
+			throw new Error("production configuration differs from the original Helm revision");
+		if (component === "api") {
+			const container = target.spec.template.spec.containers.find((container: { name: string }) => container.name === "platform-api");
+			const mount = container?.volumeMounts?.find((mount: { name: string }) => mount.name === "api-configuration");
+			if (!mount || mount.mountPath !== "/app/deployment" || mount.readOnly !== true || typeof container.image !== "string")
+				throw new Error("original API mount is unverified");
+			const catalogEnv = catalogEnvironment(container);
+			if (catalogEnv.length !== 2 || new Set(catalogEnv.map(entry => entry.name)).size !== 2)
+				throw new Error("original API database and configuration sources are unverified");
+			api = { replicas, image: container.image, catalogEnv, mount, configuration };
+		}
+	}
+	if (!api) throw new Error("original API is unverified");
+	return api;
+}
+
+type CatalogRow = { publicationId: string; validationRef: string; catalogId: string | null };
+function readRecoveryCatalog(cluster: Cluster, api: ApiDeployment, items: PublicationPlanItem[]) {
+	const pins = JSON.stringify(items.map(({ publicationId, templateId, imageDigest, catalogRevision, deploymentRef }) =>
+		({ publicationId, templateId, imageDigest, catalogRevision, deploymentRef })));
+	const pods = cluster.readyApiPods();
+	if (pods.length !== api.replicas || new Set(pods.map(pod => pod.metadata.name)).size !== pods.length)
+		throw new Error("active API replicas differ from the original Helm revision");
+	let reference: CatalogRow[] | undefined;
+	for (const pod of pods) {
+		const container = pod.spec.containers.find(container => container.name === "platform-api");
+		const mounted = container?.volumeMounts?.find(mount => mount.name === api.mount.name);
+		const volume = pod.spec.volumes?.find(volume => volume.name === api.mount.name);
+		if (pod.metadata.namespace !== "agent-infra" || container?.image !== api.image ||
+			!isDeepStrictEqual(catalogEnvironment(container), api.catalogEnv) || !isDeepStrictEqual(mounted, api.mount) || volume?.secret?.secretName !== api.configuration)
+			throw new Error("active API replica image or mounted validation differs from the original Helm revision");
+		const rows = cluster.readPublicationCatalog(pod.metadata.name, pins) as CatalogRow[];
+		if (!Array.isArray(rows) || rows.length !== items.length || !items.every((item, index) =>
+			rows[index]?.publicationId === item.publicationId && /^template-[a-f0-9]{64}$/u.test(rows[index]!.validationRef) &&
+			(rows[index]!.catalogId === null || typeof rows[index]!.catalogId === "string")) ||
+			(reference && !isDeepStrictEqual(reference, rows)))
+			throw new Error("active API replicas disagree on current publication validation or catalog");
+		reference = rows;
+	}
+	return new Map(reference!.map(row => [row.publicationId, row]));
+}
+
+async function signedPhase(cluster: Cluster, release: Release, phase: string, items: PublicationPlanItem[]) {
+	const { request, targets } = await signedRequest(cluster, release, items);
+	return JSON.stringify(await runPublicationPhase(phase, targets, request));
+}
+
+export async function signedRequest(cluster: Cluster, release: Release, items: PublicationPlanItem[],
+	pin?: { bindingHashes: ReadonlyMap<string, string>; authorityFileSha256: string },
 ) {
 	if (publicationChannel(cluster, release, false) !== "tls") throw new Error();
 	const material = publicationMaterial(cluster, release);
@@ -75,15 +192,33 @@ async function signedPhase(
 			import("@agent-infra/contracts/pilot"),
 		]);
 	const fetch = await publicationFetchWithCa(deployerOrigin, material.ca);
+	// The pinned publication module reads the mounted authority as UTF-8.
+	const configure = createApiPublicationConfiguration as unknown as (
+		file: undefined,
+		read: () => Promise<string>,
+	) => ReturnType<typeof createApiPublicationConfiguration>;
+	const config = configure(undefined, async () => {
+		const authority = await material.readAuthority();
+		if (pin && createHash("sha256").update(authority).digest("hex") !== pin.authorityFileSha256)
+			throw new Error("protected authority changed after adoption");
+		return authority;
+	});
 	const request = publicationPhaseRequest({
-		config: createApiPublicationConfiguration(undefined, material.readAuthority),
+		config: {
+			...config,
+			loadBinding: async (id: string) => {
+				const binding = await config.loadBinding(id);
+				if (pin && pin.bindingHashes.get(id) !== createHash("sha256").update(JSON.stringify(binding)).digest("hex"))
+					throw new Error("mounted authority differs from the approved publication");
+				return binding;
+			},
+		},
 		publicationFetch: async () => fetch,
 		createTransport: createTemplatePublicationServiceTransportV1,
 		parseStatus: (payload: unknown) => TemplatePublicationStatusV1Schema.parse(payload),
 	});
 	if (items.some((item) => item.origin !== release.policy.origin)) throw new Error();
-	const results = await runPublicationPhase(phase, items.map((item) => ({ ...item, origin: deployerOrigin })), request);
-	return JSON.stringify(results);
+	return { request, targets: items.map((item) => ({ ...item, origin: deployerOrigin })) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

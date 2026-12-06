@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { bootstrapInputs, prepareBootstrapInputs } from "./bootstrap-inputs.ts";
 import { initializationFromResources } from "./database-initialization.ts";
+import { postgresHbaName } from "./postgres-hba.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 
 type Run = (args: string[], input?: string) => string;
@@ -35,7 +36,10 @@ async function databasePlan(input: any, rendered: string) {
 		desired.spec.volumeClaimTemplates[0]?.metadata.labels?.[ownerLabel] ===
 			input.installationId,
 	);
-	return { initialization, desired };
+		const hba = documents.find((item) =>
+		item.kind === "ConfigMap" && item.metadata.name === postgresHbaName &&
+		(item.metadata.namespace ?? input.namespace) === input.namespace);
+	return { initialization, desired, hba };
 }
 
 export async function bootstrapDatabase(
@@ -50,7 +54,7 @@ export async function bootstrapDatabase(
 	},
 ) {
 	assert(/^[a-z0-9][a-z0-9-]{0,62}$/u.test(options.release));
-	const { initialization, desired } = await databasePlan(input, rendered);
+	const { initialization, desired, hba } = await databasePlan(input, rendered);
 	assert(
 		(await bootstrapInputs(input, rendered, options.kubectl)).createCount === 0,
 	);
@@ -96,10 +100,14 @@ export async function bootstrapDatabase(
 			return doc.toJSON();
 		})
 		.filter(Boolean);
+	const previewHba = preview.filter((item) =>
+		item.kind === "ConfigMap" && item.metadata.name === postgresHbaName);
+	assert.deepEqual(previewHba, hba ? [hba] : []);
 	assert(
 		preview.every(
 			(item) =>
 				item.kind === "ResourceQuota" ||
+				item === previewHba[0] ||
 				(["Service", "StatefulSet"].includes(item.kind) &&
 					item.metadata.name === "agent-infra-postgres"),
 		),
