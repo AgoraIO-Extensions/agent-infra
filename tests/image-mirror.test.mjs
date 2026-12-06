@@ -1669,6 +1669,17 @@ test("copy CLI finishes a socket stream that exceeds the old command deadline", 
 	assert(durationMs >= 1_500);
 });
 
+test("copy CLI verifies a successful copy when proc I/O disappears before completion is reported", {
+	skip: process.platform !== "linux",
+}, async (t) => {
+	const { result, receipt, sources, destinationReads } =
+		await runStreamingCopyCli(t, { delayClose: true });
+	assert.equal(result.status, 0, JSON.stringify(receipt));
+	assert.equal(receipt.images[0].status, "copied");
+	assert.deepEqual(sources, ["first.example"]);
+	assert.equal(destinationReads, 2);
+});
+
 test("copy CLI reaps a stalled copy even when it logs and tries the next source", {
 	skip: process.platform !== "linux",
 }, async (t) => {
@@ -1735,7 +1746,12 @@ for (const mode of ["stdout", "stderr"]) {
 
 async function runStreamingCopyCli(
 	t,
-	{ budgetMs = 10_000, mode = "slow", progressUnreadable = false } = {},
+	{
+		budgetMs = 10_000,
+		mode = "slow",
+		progressUnreadable = false,
+		delayClose = false,
+	} = {},
 ) {
 	const directory = mkdtempSync(join(tmpdir(), "image-mirror-stream-"));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -1756,7 +1772,10 @@ async function runStreamingCopyCli(
 			images: [{ name: "web", digest, source: `${ghcr}/web@${digest}` }],
 		}),
 	);
-	writeFileSync(preload, shortMirrorClock(budgetMs, progressUnreadable));
+	writeFileSync(
+		preload,
+		shortMirrorClock(budgetMs, progressUnreadable, delayClose),
+	);
 	writeFileSync(
 		crane,
 		`#!${process.execPath}
@@ -1832,8 +1851,9 @@ if (action === "copy") {
 			env: {
 				CRANE_BIN: crane,
 				MIRROR_REPOSITORY_PREFIX: "registry.example/team/agent-infra",
-				MIRROR_SOURCE_PREFIXES:
-					"first.example/agent-infra second.example/agent-infra",
+				MIRROR_SOURCE_PREFIXES: delayClose
+					? "first.example/agent-infra"
+					: "first.example/agent-infra second.example/agent-infra",
 				PORT: String(server.address().port),
 				DESTINATION_READS: destinationReads,
 				COPY_PIDS: copyPids,
@@ -1865,8 +1885,9 @@ if (action === "copy") {
 	};
 }
 
-function shortMirrorClock(budgetMs, progressUnreadable) {
+function shortMirrorClock(budgetMs, progressUnreadable, delayClose = false) {
 	return `
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 if (${progressUnreadable}) {
@@ -1876,8 +1897,17 @@ if (${progressUnreadable}) {
 			throw Object.assign(new Error("fixture denies access to proc I/O"), { code: "EACCES" });
 		return read(path, ...args);
 	};
-	syncBuiltinESMExports();
 }
+if (${delayClose}) {
+	const execFile = childProcess.execFile;
+	childProcess.execFile = (file, args, options, callback) =>
+		execFile(file, args, options, (error, stdout, stderr) => {
+			// The real process has exited. Let the watchdog observe its missing proc entry before delivering success.
+			if (args[0] === "copy" && !error) setTimeout(callback, 200, error, stdout, stderr);
+			else callback(error, stdout, stderr);
+		});
+}
+syncBuiltinESMExports();
 registerHooks({ load(url, context, nextLoad) {
 	const loaded = nextLoad(url, context);
 	if (!url.endsWith("/deploy/release/image-mirror.ts")) return loaded;

@@ -404,7 +404,7 @@ function copyWithDeadline(crane: string, source: string, tag: string, env: NodeJ
 		}, (error, _stdout, stderr) => {
 			clearTimeout(timer);
 			if (timeout === "total") reject(new Error("MIRROR_TOTAL_TIMEOUT"));
-			else if (error || timeout) reject(new Error(copyFailureReason(stderr.toString("utf8"), targetHost, sourceHosts, timeout === "idle")));
+			else if (error) reject(new Error(copyFailureReason(stderr.toString("utf8"), targetHost, sourceHosts, timeout === "idle")));
 			else resolve();
 		});
 		child.stdin?.end();
