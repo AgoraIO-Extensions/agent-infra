@@ -36,7 +36,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    - **决策票**：正文没有 `AC-N`。只报告，留给 wayfinder。
    - **需先处理**：带 `needs-triage`（契约未补齐）或 `session-owned`（由原会话持有）标签。只报告。
    - **他人在推进**：§5.3 计算出的当前认领会话不是本会话，并且有在途 PR（`gh pr list --state open --search "<n> in:body"`），
-     或 `state.mjs owner <n>` 指向另一会话且 `state.mjs show <n>` 的 `updated` 在 24 小时内（与巡检判断会话空闲的阈值一致）。
+     或 `state.mjs owner <n>` 的 `session` 是另一会话且 `status` 为 `active`（与巡检的判断一致）。
      用户明确说明原会话已停止时不算。跳过并报告。
    - **卡住**：`state.mjs blocker list` 中有在等它的未解决卡点，或它的 PR 检查、部署运行仍在进行。本轮不派单。
    - **frontier**：其余交付票。
