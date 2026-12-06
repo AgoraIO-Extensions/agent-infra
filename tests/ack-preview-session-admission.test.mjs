@@ -146,7 +146,9 @@ exit 1
 test("approved placement produces only the two named objects accepted by the network probe", (t) => {
 	for (const slot of ["p2", "p5"]) {
 		const namespace = "agent-infra-preview-" + slot;
-		const { worker, objects } = chart(t, slot, { configuration: { enabled: true } });
+		const { worker, objects } = chart(t, slot, {
+			configuration: { enabled: true },
+		});
 		assert.deepEqual(
 			objects.map(({ apiVersion, kind, metadata }) => [
 				apiVersion,
