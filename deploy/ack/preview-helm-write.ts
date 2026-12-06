@@ -73,7 +73,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const namespaceArgs = ["-n", namespace];
 	assertMaterialsCurrent?.();
 	checkState();
-	await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, chart, work, env, kube);
+	const externalAgentAdmission = await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, chart, work, env, kube);
 	const live = JSON.parse(kube(["get", "ingress", ...namespaceArgs, "-o", "json"]));
 	assert(Array.isArray(live.items) && live.items.every((object: any) => object.metadata.namespace === namespace &&
 		(object.spec?.rules ?? []).every((rule: any) => !productionHosts.includes(rule.host)) &&
@@ -92,7 +92,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const gate = async (candidate: Awaited<ReturnType<typeof render>>) => {
 		await verifyRenderedPreviewRegistry(slot, target, candidate, kube);
 		await verifyPreviewPullImages(slot, target, { manifest: candidate.manifest, postgresImage: approved.postgresImage });
-		runPreviewNetworkPolicy({ slot, workspace, work, manifestPath: candidate.manifestPath, env, helm });
+		runPreviewNetworkPolicy({ slot, workspace, work, manifestPath: candidate.manifestPath, env, helm, externalAgentAdmission });
 		checkState();
 	};
 	report("preflight render");

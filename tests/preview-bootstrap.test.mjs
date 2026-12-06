@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parseDocument } from "yaml";
 import {
 	bootstrapPreviewInstallation,
 	prepareReplacementNamespace,
@@ -55,7 +56,7 @@ test("the protected preview CLI reaches its command guard from a cold source arc
 	}
 });
 
-function fixture(t, id) {
+function fixture(t, id, { agentAdmission = false } = {}) {
 	const work = mkdtempSync(join(tmpdir(), "preview-bootstrap-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
 	const namespace = "agent-infra-preview-" + id;
@@ -158,26 +159,78 @@ function fixture(t, id) {
 		["MutatingAdmissionPolicy", namespace + "-session-eci"],
 		["MutatingAdmissionPolicyBinding", namespace + "-session-eci"],
 	];
-	const clusterRoles = new Map(
+	const objectKey = (name, kind) => `${name}/${kind.toLowerCase()}`;
+	const ownedByPlatform = (object) => ({
+		...object,
+		metadata: {
+			...object.metadata,
+			annotations: { [`agent-infra.agora.io/${id}-platform`]: id },
+			labels: {
+				"app.kubernetes.io/managed-by": "agent-infra-preview-installer",
+			},
+		},
+	});
+	const clusterObjects = new Map(
 		keys.map(([kind, name]) => [
-			name + kind,
-			{
-				apiVersion: kind.startsWith("Cluster")
-					? "rbac.authorization.k8s.io/v1"
-					: "admissionregistration.k8s.io/v1",
+			objectKey(name, kind),
+			ownedByPlatform({
+				apiVersion: "admissionregistration.k8s.io/v1",
 				kind,
 				metadata: { name },
 				spec: { matchConstraints: {} },
-			},
+			}),
 		]),
 	);
 	const rendered = config(
 		"expected-manifest",
-		[...clusterRoles.values()]
+		[...clusterObjects.values()]
 			.map((object) => JSON.stringify(object))
 			.join("\n---\n"),
 	);
-	const helm = config("helm", '#!/bin/sh\ncat "$PREVIEW_TEST_RENDERED"\n');
+
+	const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
+	const agentValues = config(`values-${id}.yaml`, {
+		agentWorkloadScheduling: { enabled: true },
+	});
+	const genericValues = config(`values-generic-chart-${id}.yaml`, {
+		agentWorkloadScheduling: { manageAdmissionPolicy: false },
+	});
+	if (agentAdmission) {
+		clusterObjects.clear();
+		const installed = execFileSync(
+			"helm",
+			[
+				"template",
+				"agent-infra",
+				chart,
+				"-n",
+				namespace,
+				"--kube-version",
+				"1.36.0",
+				"-f",
+				agentValues,
+				"-f",
+				genericValues,
+				"--show-only",
+				"templates/agent-workload-eci.yaml",
+				"--set",
+				"agentWorkloadScheduling.manageAdmissionPolicy=true",
+			],
+			{ encoding: "utf8" },
+		);
+		for (const manifest of installed
+			.split(/^---[ \t]*$/mu)
+			.filter((part) => part.trim())) {
+			const object = parseDocument(manifest).toJSON();
+			const match = object.spec.matchConstraints ?? object.spec.matchResources;
+			match.matchPolicy = "Equivalent";
+			for (const rule of match.resourceRules ?? []) rule.scope = "*";
+			clusterObjects.set(
+				objectKey(object.metadata.name, object.kind),
+				ownedByPlatform(object),
+			);
+		}
+	}
 	const kubectl = config(
 		"kubectl",
 		`#!/bin/sh
@@ -198,12 +251,20 @@ case "$*" in
 esac
 `,
 	);
-	for (const file of [helm, kubectl]) chmodSync(file, 0o700);
+	chmodSync(kubectl, 0o700);
+	if (!agentAdmission)
+		chmodSync(
+			config("helm", '#!/bin/sh\ncat "$PREVIEW_TEST_RENDERED"\n'),
+			0o700,
+		);
 	const calls = [];
 	let live;
 	let status;
 	function kube(args, input) {
-		if (args[0] === "create" && args.includes("--dry-run=client")) return input;
+		if (args[0] === "create" && args.includes("--dry-run=client"))
+			return agentAdmission
+				? JSON.stringify(parseDocument(input).toJSON())
+				: input;
 		if (args[0] === "get") {
 			if (args[2] === "kube-system") return "cluster-uid";
 			if (args[1] === "namespace" && args[2] === namespace)
@@ -211,18 +272,10 @@ esac
 			if (args[1] === "secret" && args[2] === "preview-slot-status")
 				return status ? JSON.stringify(status) : "";
 			const kind = args[1].split(".")[0];
-			const expected = clusterRoles.get(args[2] + kind);
-			if (!expected) return "";
-			return JSON.stringify({
-				...expected,
-				metadata: {
-					...expected.metadata,
-					annotations: { [`agent-infra.agora.io/${id}-platform`]: id },
-					labels: {
-						"app.kubernetes.io/managed-by": "agent-infra-preview-installer",
-					},
-				},
-			});
+			if (agentAdmission && args[2] === `${namespace}-agent-workload-eci`)
+				calls.push(`get ${kind}`);
+			const object = clusterObjects.get(objectKey(args[2], kind));
+			return object ? JSON.stringify(object) : "";
 		}
 		if (args[0] === "create") {
 			const object = JSON.parse(input);
@@ -278,9 +331,7 @@ esac
 		...process.env,
 		PATH: work + ":" + process.env.PATH,
 		AGENT_INFRA_KUBECONFIG: kubecfg,
-		AGENT_INFRA_CHART_DIR: fileURLToPath(
-			new URL("../deploy/ack/chart", import.meta.url),
-		),
+		AGENT_INFRA_CHART_DIR: chart,
 		AGENT_INFRA_RELEASE_FILE: release,
 		PREVIEW_TEST_RENDERED: rendered,
 		GITHUB_EVENT_PATH: event,
@@ -295,6 +346,10 @@ esac
 	};
 	return {
 		accessFile,
+		genericValues,
+		clusterObjects,
+		objectKey,
+		namespace,
 		installFile,
 		calls,
 		uid,
@@ -325,6 +380,186 @@ for (const slot of ["p2", "p5"]) {
 		assert.equal(JSON.parse(readFileSync(f.installFile)).namespaceUid, f.uid);
 	});
 }
+
+test("p1 Bootstrap accepts the platform Agent ECI pair before any writes", async (t) => {
+	const f = fixture(t, "p1", { agentAdmission: true });
+	assert.equal(await f.main(), f.uid);
+	assert.deepEqual(f.calls, [
+		"get ValidatingAdmissionPolicy",
+		"get ValidatingAdmissionPolicyBinding",
+		"create namespace",
+		"deploy access",
+		"status access",
+		"create status",
+		"ready namespace",
+	]);
+});
+
+test("p1 Bootstrap rejects missing or drifted platform Agent ECI objects before writes", async (t) => {
+	const f = fixture(t, "p1", { agentAdmission: true });
+	const name = `${f.namespace}-agent-workload-eci`;
+	const keys = [
+		"ValidatingAdmissionPolicy",
+		"ValidatingAdmissionPolicyBinding",
+	].map((kind) => f.objectKey(name, kind));
+	const cases = [
+		["missing Policy", 0],
+		["missing Binding", 1],
+		[
+			"wrong kind",
+			0,
+			(o) => Object.assign(o, { kind: "MutatingAdmissionPolicy" }),
+		],
+		["wrong name", 1, (o) => Object.assign(o.metadata, { name: "foreign" })],
+		[
+			"wrong API version",
+			0,
+			(o) =>
+				Object.assign(o, {
+					apiVersion: "admissionregistration.k8s.io/v1beta1",
+				}),
+		],
+		[
+			"namespace-scoped object",
+			1,
+			(o) => Object.assign(o.metadata, { namespace: f.namespace }),
+		],
+		[
+			"wrong slot selector",
+			0,
+			(o) =>
+				Object.assign(o.spec.matchConstraints.namespaceSelector.matchLabels, {
+					"kubernetes.io/metadata.name": "agent-infra-preview-p2",
+				}),
+		],
+		[
+			"empty Binding namespace scope",
+			1,
+			(o) => delete o.spec.matchResources.namespaceSelector,
+		],
+		["missing installer marker", 1, (o) => delete o.metadata.annotations],
+		[
+			"wrong installer marker",
+			0,
+			(o) =>
+				Object.assign(o.metadata.annotations, {
+					"agent-infra.agora.io/p1-platform": "p2",
+				}),
+		],
+		[
+			"p1 marker without installer ownership",
+			1,
+			(o) =>
+				Object.assign(o.metadata.labels, {
+					"app.kubernetes.io/managed-by": "untrusted",
+				}),
+		],
+		[
+			"Helm release name present",
+			0,
+			(o) =>
+				Object.assign(o.metadata.annotations, {
+					"meta.helm.sh/release-name": "agent-infra",
+				}),
+		],
+		[
+			"Helm release namespace present",
+			1,
+			(o) =>
+				Object.assign(o.metadata.annotations, {
+					"meta.helm.sh/release-namespace": "",
+				}),
+		],
+		[
+			"deletion pending",
+			1,
+			(o) =>
+				Object.assign(o.metadata, {
+					deletionTimestamp: "2026-01-01T00:00:00Z",
+				}),
+		],
+		[
+			"wrong policy reference",
+			1,
+			(o) => Object.assign(o.spec, { policyName: "foreign" }),
+		],
+		[
+			"relaxed enforcement",
+			1,
+			(o) => Object.assign(o.spec, { validationActions: ["Warn"] }),
+		],
+		["policy expression drift", 0, (o) => o.spec.validations.pop()],
+	];
+	for (const [scenario, index, change] of cases) {
+		await t.test(scenario, async () => {
+			const key = keys[index];
+			const original = f.clusterObjects.get(key);
+			if (change) {
+				const modified = structuredClone(original);
+				change(modified);
+				f.clusterObjects.set(key, modified);
+			} else {
+				f.clusterObjects.delete(key);
+			}
+			try {
+				await assert.rejects(f.main, /PREVIEW_PLATFORM_ACCESS_INVALID/);
+				assert(f.calls.length > 0);
+				assert(f.calls.every((call) => call.startsWith("get ")));
+			} finally {
+				f.clusterObjects.set(key, original);
+				f.calls.length = 0;
+			}
+		});
+	}
+	writeFileSync(
+		f.genericValues,
+		JSON.stringify({
+			workloadNamespace: "agent-infra-preview-p2",
+			agentWorkloadScheduling: { manageAdmissionPolicy: false },
+		}),
+	);
+	await assert.rejects(f.main, /PREVIEW_PLATFORM_TEMPLATE_INVALID/);
+	assert.deepEqual(f.calls, []);
+});
+
+test("Bootstrap retains Helm ownership checks outside the verified p1 Agent ECI pair", async (t) => {
+	const f = fixture(t, "p1", { agentAdmission: true });
+	const foreign = f.objectKey(
+		`${f.namespace}-session-image-cache`,
+		"ValidatingAdmissionPolicy",
+	);
+	f.clusterObjects.set(foreign, {
+		metadata: { name: `${f.namespace}-session-image-cache` },
+	});
+	for (const values of [
+		{ agentWorkloadScheduling: { manageAdmissionPolicy: false } },
+		{},
+		{ agentWorkloadScheduling: { manageAdmissionPolicy: "false" } },
+		{ agentWorkloadScheduling: { manageAdmissionPolicy: true } },
+	]) {
+		writeFileSync(f.genericValues, JSON.stringify(values));
+		await assert.rejects(f.main, /PREVIEW_BOOTSTRAP_FOREIGN_OBJECT/);
+		assert(f.calls.every((call) => call.startsWith("get ")));
+		f.calls.length = 0;
+		f.clusterObjects.delete(foreign);
+	}
+	const otherSlot = fixture(t, "p2", { agentAdmission: true });
+	await assert.rejects(otherSlot.main, /PREVIEW_BOOTSTRAP_FOREIGN_OBJECT/);
+	assert.deepEqual(otherSlot.calls, ["get validatingadmissionpolicy"]);
+	for (const object of f.clusterObjects.values()) {
+		object.metadata.annotations = {
+			"meta.helm.sh/release-name": "agent-infra",
+			"meta.helm.sh/release-namespace": f.namespace,
+		};
+		object.metadata.labels["app.kubernetes.io/managed-by"] = "Helm";
+	}
+	assert.equal(await f.main(), f.uid);
+	assert.deepEqual(f.calls.slice(0, 3), [
+		"get validatingadmissionpolicy",
+		"get validatingadmissionpolicybinding",
+		"create namespace",
+	]);
+});
 
 test("a production RoleBinding cannot be applied by a prepared p2 bootstrap", async (t) => {
 	const f = fixture(t, "p2");

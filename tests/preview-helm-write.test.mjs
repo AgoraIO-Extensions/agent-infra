@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
 	closeSync,
 	mkdirSync,
@@ -11,10 +12,18 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { parseAllDocuments } from "yaml";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
+import { runPreviewNetworkPolicy } from "../deploy/ack/preview-networkpolicy.ts";
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import { main as previewStatus } from "../deploy/ack/preview-status.ts";
 import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
+import {
+	networkPolicyDeploymentConfig,
+	previewPlatformAdmission,
+	workerConfigurationSource,
+	writeNetworkPolicyEvidence,
+} from "./support/networkpolicy-evidence.mjs";
 
 function fixture(
 	t,
@@ -451,7 +460,7 @@ esac
 				PATH: `${work}:${process.env.PATH}`,
 				KUBERNETES_OIDC_AUDIENCE: "test-audience",
 			}),
-		run: () =>
+		run: (overrides = {}) =>
 			applyPreviewHelm(
 				{
 					slot,
@@ -481,10 +490,208 @@ esac
 							}
 						: undefined,
 				},
-				io,
+				{ ...io, ...overrides },
 			),
 	};
 }
+
+test("p1 external Agent ECI candidate and rollback clear the read-only gate before Helm upgrade", async (t) => {
+	const f = fixture(t, "p1", "fixture upgrade failure", undefined, "omitted");
+	const directory = mkdtempSync(join(tmpdir(), "preview-eci-gate-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const namespace = "agent-infra-preview-p1";
+	const chart = join(import.meta.dirname, "../deploy/ack/chart");
+	const configuration = workerConfigurationSource(
+		networkPolicyDeploymentConfig(),
+	);
+	const valuesFile = join(directory, "configuration.json");
+	writeFileSync(
+		valuesFile,
+		JSON.stringify({
+			configuration: {
+				enabled: true,
+				api: {
+					"configuration.mjs": Buffer.from("export {};").toString("base64"),
+				},
+				worker: {
+					"configuration.mjs": Buffer.from(configuration).toString("base64"),
+				},
+			},
+		}),
+	);
+	const render = (certificateWrites) =>
+		execFileSync(
+			"helm",
+			[
+				"template",
+				"agent-infra",
+				chart,
+				"-n",
+				namespace,
+				"--kube-version",
+				"1.36.0",
+				"--show-only",
+				"templates/worker.yaml",
+				"--show-only",
+				"templates/configuration-secrets.yaml",
+				"--set",
+				"agentWorkloadScheduling.enabled=true,agentWorkloadScheduling.legacyUnplaced=reject,agentWorkloadScheduling.manageAdmissionPolicy=false,sessionRuntimeScheduling.enabled=true,sessionRuntimeScheduling.manageAdmissionPolicy=false",
+				"-f",
+				valuesFile,
+				"--set",
+				`worker.certificateReconciliationWrites=${certificateWrites}`,
+			],
+			{ encoding: "utf8" },
+		);
+	const candidate = render(true);
+	const rollback = render(false);
+	assert.notEqual(candidate, rollback);
+	const documents = parseAllDocuments(candidate).map((doc) => doc.toJS());
+	assert(!documents.some((doc) => doc.kind.startsWith("ValidatingAdmission")));
+	const manifestPath = join(directory, "candidate.yaml");
+	writeFileSync(manifestPath, candidate);
+
+	const evidence = await writeNetworkPolicyEvidence(directory, {
+		namespace,
+		namespaceUid: "11111111-1111-4111-8111-111111111111",
+		kubeSystemNamespaceUid: "22222222-2222-4222-8222-222222222222",
+	});
+	for (const object of previewPlatformAdmission(namespace)) {
+		const resource =
+			object.kind.toLowerCase().replace(/policy$/u, "policie") + "s";
+		evidence.responses[`${resource}/${object.metadata.name}`] = object;
+	}
+	const reads = join(directory, "reads.log");
+	writeFileSync(reads, "");
+	const bin = join(directory, "bin");
+	mkdirSync(bin);
+	const responses = join(directory, "responses.json");
+	writeFileSync(responses, JSON.stringify(evidence.responses));
+	writeFileSync(
+		join(bin, "kubectl"),
+		`#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const i = args.indexOf("get");
+if (i < 0) process.exit(1);
+const key = args[i + 1] + "/" + args[i + 2];
+fs.appendFileSync(${JSON.stringify(reads)}, JSON.stringify([require("node:path").basename(process.env.ACK_RENDERED_MANIFEST_FILE), key]) + "\\n");
+const result = JSON.parse(fs.readFileSync(${JSON.stringify(responses)}, "utf8"))[key];
+if (result) process.stdout.write(JSON.stringify(result));
+else if (!args.includes("--ignore-not-found")) process.exit(1);
+`,
+		{ mode: 0o700 },
+	);
+	const workspace = join(directory, "executor");
+	const gate = join(workspace, "deploy/ack/networkpolicy-enforcement.mjs");
+	mkdirSync(dirname(gate), { recursive: true });
+	const realGate = join(
+		import.meta.dirname,
+		"../deploy/ack/networkpolicy-enforcement.mjs",
+	);
+	const diagnostic = join(directory, "gate-diagnostic.log");
+	writeFileSync(diagnostic, "");
+	writeFileSync(
+		gate,
+		`import { spawnSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
+const result = spawnSync(process.execPath, [${JSON.stringify(realGate)}, ...process.argv.slice(2)], { encoding: "utf8" });
+appendFileSync(${JSON.stringify(diagnostic)}, result.stderr ?? "");
+process.stdout.write(result.stdout ?? "");
+process.exitCode = result.status ?? 1;
+`,
+	);
+	const git = (...args) =>
+		execFileSync("git", ["-C", workspace, ...args], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	git("init");
+	git("add", ".");
+	git(
+		"-c",
+		"user.name=Fixture",
+		"-c",
+		"user.email=fixture@example.test",
+		"-c",
+		"commit.gpgsign=false",
+		"-c",
+		"core.hooksPath=/dev/null",
+		"commit",
+		"-m",
+		"fixture",
+	);
+
+	const apply = (externalAgentAdmission = true) =>
+		f.run({
+			verifyPreviewPlatformAccess: () => externalAgentAdmission,
+			renderPreviewChart: ({ release }) => ({
+				manifest: candidate,
+				manifestPath,
+				documents,
+				valuesArgs: ["-f", "values-p1.yaml"],
+				values: { values: { deploymentRelease: release } },
+			}),
+			runPreviewNetworkPolicy(args) {
+				return runPreviewNetworkPolicy({
+					...args,
+					workspace,
+					env: {
+						...args.env,
+						GITHUB_SHA: git("rev-parse", "HEAD").trim(),
+						PATH: `${bin}:${process.env.PATH}`,
+						AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE:
+							evidence.env.ACK_NETWORKPOLICY_EVIDENCE_FILE,
+						AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE: undefined,
+					},
+					helm([verb]) {
+						if (verb === "list") return "agent-infra";
+						if (verb === "history")
+							return '[{"revision":2,"status":"deployed"}]';
+						assert.equal(verb, "get");
+						return rollback;
+					},
+				});
+			},
+		});
+	await assert.rejects(
+		() => apply(false),
+		/PREVIEW_NETWORKPOLICY_ADMISSION_INVALID/,
+	);
+	assert.equal(readFileSync(reads, "utf8"), "");
+	assert(!f.phase.includes("upgrade workload"));
+	const binding = `validatingadmissionpolicybindings/${namespace}-agent-workload-eci`;
+	const drift = structuredClone(evidence.responses);
+	drift[binding].spec.validationActions = ["Warn"];
+	writeFileSync(responses, JSON.stringify(drift));
+	await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/);
+	assert.match(readFileSync(diagnostic, "utf8"), /AGENT_ADMISSION_UNPROVEN/);
+	assert(!f.phase.includes("upgrade workload"));
+	writeFileSync(responses, JSON.stringify(evidence.responses));
+	writeFileSync(reads, "");
+	writeFileSync(diagnostic, "");
+	await assert.rejects(apply, (error) => {
+		assert.equal(
+			error.message,
+			"fixture upgrade failure",
+			readFileSync(diagnostic, "utf8"),
+		);
+		return true;
+	});
+	assert(f.phase.includes("upgrade workload"));
+	const checked = readFileSync(reads, "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+	assert.deepEqual(
+		new Set(
+			checked
+				.filter(([, resource]) => resource === binding)
+				.map(([manifest]) => manifest),
+		),
+		new Set(["candidate.yaml", "atomic-peer.yaml"]),
+	);
+});
 
 for (const slot of ["p2", "p5"]) {
 	test(`${slot} Helm writes follow the same namespace-bound deployment and verification sequence`, async (t) => {

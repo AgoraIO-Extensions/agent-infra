@@ -6,12 +6,13 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { previewChartDocuments } from "./preview-chart.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
+import { previewNamespace } from "./preview-slot.ts";
 
 const gate = "deploy/ack/networkpolicy-enforcement.mjs";
 const placementEnv = "AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT";
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
-function workloadAdmission(documents: Record<string, any>[], namespace: string) {
+function workloadAdmission(documents: Record<string, any>[], namespace: string, externalAgentAdmission: boolean) {
 	const invalid = "PREVIEW_NETWORKPOLICY_ADMISSION_INVALID";
 	const name = namespace + "-agent-workload-eci";
 	const worker = documents.filter(doc => doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker");
@@ -21,16 +22,22 @@ function workloadAdmission(documents: Record<string, any>[], namespace: string) 
 	const bindings = documents.filter(doc => doc.kind === "ValidatingAdmissionPolicyBinding" &&
 		(doc.metadata.name === name || doc.spec?.policyName === name));
 	if (!entries.length && !policies.length && !bindings.length) return false;
-	assert(worker.length === 1 && entries.length === 1 && typeof entries[0].value === "string" && !entries[0].valueFrom &&
-		policies.length === 1 && bindings.length === 1, invalid);
+	assert(worker.length === 1 && entries.length === 1 && typeof entries[0].value === "string" && !entries[0].valueFrom, invalid);
 	const architecture = JSON.parse(entries[0].value)?.architecture;
+	assert(["amd64", "arm64"].includes(architecture), invalid);
+	if (externalAgentAdmission) {
+		// The enforcement command verifies the named live pair against this Worker placement.
+		assert(policies.length === 0 && bindings.length === 0, invalid);
+		return true;
+	}
+	assert(policies.length === 1 && bindings.length === 1, invalid);
 	const scope = {
 		namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": namespace } },
 		objectSelector: { matchExpressions: [{ key: "agent-infra.agora.io/agent", operator: "Exists" }] },
 	};
 	const policy = policies[0]!.spec;
 	const binding = bindings[0]!;
-	assert(["amd64", "arm64"].includes(architecture) && policy?.failurePolicy === "Fail" &&
+	assert(policy?.failurePolicy === "Fail" &&
 		isDeepStrictEqual(policy.matchConstraints, { ...scope, resourceRules: [{ apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE"], resources: ["pods"] }] }) &&
 		policy.validations?.length === 5 &&
 		policy.validations[0]?.expression?.includes(`{"type": "virtual-kubelet", "kubernetes.io/arch": "${architecture}"}`) &&
@@ -46,11 +53,13 @@ type GateArgs = {
 	env: NodeJS.ProcessEnv;
 	manifestPath: string;
 	helm: (args: string[]) => string;
+	externalAgentAdmission: boolean;
 };
 
-export function runPreviewNetworkPolicy({ slot, workspace, work, env, manifestPath, helm }: GateArgs) {
+export function runPreviewNetworkPolicy({ slot, workspace, work, env, manifestPath, helm, externalAgentAdmission }: GateArgs) {
 	const { namespace, release } = loadPreviewLane(slot);
 	const invalid = "PREVIEW_NETWORKPOLICY_VALIDATION_FAILED";
+	assert(!externalAgentAdmission || (slot.id === "p1" && namespace === previewNamespace("p1")), "PREVIEW_NETWORKPOLICY_ADMISSION_INVALID");
 	const verifier = realpathSync(workspace);
 	const git = (...args: string[]) => execFileSync("git", ["-C", verifier, ...args], {
 		env, encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "ignore"],
@@ -82,9 +91,9 @@ export function runPreviewNetworkPolicy({ slot, workspace, work, env, manifestPa
 	const check = (target: string, atomicPeer: string | undefined, rollback: boolean) => {
 		const text = readFileSync(target, "utf8");
 		const documents = previewChartDocuments(text, namespace);
-		const placement = workloadAdmission(documents, namespace);
+		const placement = workloadAdmission(documents, namespace, externalAgentAdmission);
 		const peerText = atomicPeer === undefined ? undefined : readFileSync(atomicPeer, "utf8");
-		if (peerText) workloadAdmission(previewChartDocuments(peerText, namespace), namespace);
+		if (peerText) workloadAdmission(previewChartDocuments(peerText, namespace), namespace, externalAgentAdmission);
 		const digest = sha256(text);
 		const peerDigest = peerText && sha256(peerText);
 		function run(rollout: boolean) {

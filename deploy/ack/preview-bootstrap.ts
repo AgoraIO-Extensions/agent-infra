@@ -63,11 +63,11 @@ export function validatePreviewRoleBindings(slot: PreviewInstallationSlot, kube:
 	};
 }
 
-function verifyClusterObjects(namespace: string, release: string, kube: Client) {
+function verifyClusterObjects(namespace: string, release: string, kube: Client, externalAgentAdmission: boolean) {
 	const maintenance = "maintenance-" + createHash("sha256").update(namespace + "/" + release).digest("hex").slice(0, 24);
 	for (const kind of ["mutatingadmissionpolicy", "mutatingadmissionpolicybinding", "validatingadmissionpolicy", "validatingadmissionpolicybinding"]) {
 		const names = kind.startsWith("mutating") ? [namespace + "-session-image-cache"]
-			: [namespace + "-session-image-cache", namespace + "-agent-workload-eci", maintenance];
+			: [namespace + "-session-image-cache", ...(externalAgentAdmission ? [] : [namespace + "-agent-workload-eci"]), maintenance];
 		for (const name of names) {
 			const raw = kube(["get", kind + ".admissionregistration.k8s.io", name, "--ignore-not-found", "-o", "json"]);
 			if (!raw) continue;
@@ -187,8 +187,8 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 	const { deployAccess, statusAccess } = validatePreviewRoleBindings(slot, kube);
 	runPreviewCertificate(["check", selected, namespace, certificate], env);
 	assert(env.AGENT_INFRA_CHART_DIR, invalid);
-	await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, env.AGENT_INFRA_CHART_DIR, work, env, kube);
-	verifyClusterObjects(namespace, release, kube);
+	const externalAgentAdmission = await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, env.AGENT_INFRA_CHART_DIR, work, env, kube);
+	verifyClusterObjects(namespace, release, kube, externalAgentAdmission);
 
 	const read = () => readNamespaceMetadata(kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]), installed);
 	let metadata = read();
