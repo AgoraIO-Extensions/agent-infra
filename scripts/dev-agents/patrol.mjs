@@ -48,6 +48,7 @@ import {
 	sessionBlocked,
 	sessionStatus,
 	stateDir,
+	TIMED_WAITS,
 	updateBlocker,
 	utcNow,
 	validAsk,
@@ -264,36 +265,41 @@ export function unclassifiedWakeups(
 	return due;
 }
 
+// A blocker's owner is woken for its check time at most this often.
+export const CHECK_REPEAT_HOURS = 24;
+
 // checkWakeups() is pure: a person's task or an event that reached its check
-// time wakes the owners of the Issues waiting on it, at most once a day per
-// blocker, until it is resolved or declared again with a new check time.
+// time wakes the owners of the Issues waiting on it, until it is resolved or
+// declared again with a later check time, and never twice within 24 hours.
 export function checkWakeups(
 	records,
 	{ owners, sessionStatus, woken = {}, now },
 ) {
-	const day = CHECK_HOURS * 3_600_000;
+	const repeat = CHECK_REPEAT_HOURS * 3_600_000;
 	const due = [];
 	for (const record of records) {
 		if (record.status === "resolved") continue;
 		const ask = record.key.startsWith("human-") ? validAsk(record.ask) : null;
 		const kind = ask ? "person" : record.wait?.kind;
-		if (kind !== "person" && kind !== "event") continue;
+		if (!TIMED_WAITS.has(kind)) continue;
 		const checkAt =
 			Date.parse(record.checkAt ?? "") ||
-			Date.parse(record.updatedAt ?? record.claimedAt ?? "") + day;
+			Date.parse(record.updatedAt ?? record.claimedAt ?? "") +
+				CHECK_HOURS * 3_600_000;
 		if (!(now.getTime() >= checkAt)) continue;
-		const period = utcNow(
-			new Date(checkAt + Math.floor((now.getTime() - checkAt) / day) * day),
-		);
 		const what =
 			kind === "person"
 				? `人工事项：${ask.action}`
 				: `自然触发：${String(record.conclusion ?? "").slice(0, 200)}`;
 		for (const session of ownerSessions(record, { owners, sessionStatus })) {
-			const id = `${session}|check-${record.key}|${period}`;
-			if (woken[id]) continue;
+			const prefix = `${session}|check-${record.key}|`;
+			const recent = Object.entries(woken).some(
+				([id, at]) =>
+					id.startsWith(prefix) && now.getTime() - Date.parse(at) < repeat,
+			);
+			if (recent) continue;
 			due.push({
-				id,
+				id: `${prefix}${utcNow(now)}`,
 				session,
 				key: record.key,
 				issues: record.waiting ?? [],
@@ -353,8 +359,9 @@ function blockerFinding(record, context, now) {
 		[...states, ...(expired.length ? [`expired:${record.claimedAt}`] : [])]
 			.sort()
 			.join(",");
-	// Only `pr-<number>` names a PR in this repository; a PR elsewhere (for
-	// example in the private deployment repository) declares a wait condition.
+	// Only `pr-<number>` names a PR in this repository; a blocker on a PR
+	// elsewhere (for example in the private deployment repository) declares an
+	// `event` wait condition.
 	if (/^pr-\d+$/.test(key)) {
 		const result = context.pullDiagnosis(Number(key.slice(3)));
 		const resolved = pullResolution(result);
@@ -415,11 +422,11 @@ function blockerFinding(record, context, now) {
 // pullResolution() says why a PR no longer blocks: it is merged or closed, or
 // its diagnosis has no blocker left. Blockers GitHub still has to settle (for
 // example mergeability being computed) keep it open.
-function pullResolution(result) {
+function pullResolution(result, subject = "PR") {
 	if (result.state && result.state !== "OPEN")
-		return `巡检：PR 已 ${result.state}`;
+		return `巡检：${subject} 已 ${result.state}`;
 	if (result.blockers.length === 0)
-		return `巡检：没有阻塞项（${result.summary}）`;
+		return `巡检：${subject} 没有阻塞项（${result.summary}）`;
 	return null;
 }
 
@@ -429,8 +436,7 @@ function pullResolution(result) {
 function waitResolution(record, context) {
 	const wait = record.wait;
 	if (wait.kind === "pr") {
-		const resolved = pullResolution(context.pullDiagnosis(wait.pr));
-		return resolved?.replace("巡检：PR", `巡检：PR #${wait.pr}`) ?? null;
+		return pullResolution(context.pullDiagnosis(wait.pr), `PR #${wait.pr}`);
 	}
 	if (wait.kind === "issue")
 		return context.issueOpen(wait.issue) === false

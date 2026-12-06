@@ -79,6 +79,12 @@ function harness(world = {}) {
 	const github = fakeGithub(world);
 	const codex = fakeDesktop(world);
 	const messages = [];
+	const env = {
+		...process.env,
+		DEV_AGENTS_STATE_DIR: dir,
+		CODEX_HOME: join(dir, "codex-home"),
+		CODEX_THREAD_ID: "",
+	};
 	return {
 		dir,
 		codex,
@@ -86,12 +92,7 @@ function harness(world = {}) {
 		state: (...args) =>
 			execFileSync(process.execPath, [STATE, ...args], {
 				encoding: "utf8",
-				env: {
-					...process.env,
-					DEV_AGENTS_STATE_DIR: dir,
-					CODEX_HOME: join(dir, "codex-home"),
-					CODEX_THREAD_ID: "",
-				},
+				env,
 			}),
 		round: (now = new Date()) =>
 			patrol({
@@ -114,11 +115,7 @@ function harness(world = {}) {
 				execFileSync(process.execPath, [STATE, ...args], {
 					encoding: "utf8",
 					stdio: ["ignore", "pipe", "pipe"],
-					env: {
-						...process.env,
-						DEV_AGENTS_STATE_DIR: dir,
-						CODEX_THREAD_ID: "",
-					},
+					env,
 				});
 			} catch (error) {
 				return String(error.stderr);
@@ -462,7 +459,7 @@ test("a blocker other than a built-in one must declare one wait condition", () =
 		);
 		assert.match(
 			run.rejects(...open, "--wait", "blocker:missing-501"),
-			/STATE_WAIT_BLOCKER_MISSING: 没有卡点 missing-501/,
+			/STATE_WAIT_BLOCKER_MISSING: 没有卡点 missing-501；可选 --wait pr:<n>\|issue:<n>\|blocker:<key>\|event/,
 		);
 		assert.match(
 			run.rejects(
@@ -614,7 +611,7 @@ test("a person's task or an event wakes its owner at the check time, at most onc
 			...["--reason", "identity", "--check-at", at(2).toISOString()],
 		);
 		const checked = [];
-		for (const hours of [1, 3, 4, 25, 26.5]) {
+		for (const hours of [1, 3, 4, 25, 26.5, 27.5]) {
 			await run.round(at(hours));
 			checked.push(
 				run.codex.queued
@@ -622,11 +619,14 @@ test("a person's task or an event wakes its owner at the check time, at most onc
 					.map((item) => item.message.match(/卡点 (\S+) 到了复查时间/)?.[1]),
 			);
 		}
+		// human-532 is due again from +26 h, but was woken at +3 h, so not
+		// before +27 h.
 		assert.deepEqual(checked, [
 			[],
 			["human-532"],
 			[],
 			["sample-531"],
+			[],
 			["human-532"],
 		]);
 		// The person's task itself reached the user once, in the first round.
