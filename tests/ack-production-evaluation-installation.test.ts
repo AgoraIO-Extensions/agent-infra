@@ -1,0 +1,418 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	cpSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { parseAllDocuments } from "yaml";
+import { productionChartValues } from "./fixtures/ack-chart-values.ts";
+import { renderAckChart } from "./support/ack-chart.ts";
+
+import * as installation from "../deploy/ack/production-evaluation-input.ts";
+
+const modulePath = new URL(
+	"../deploy/ack/production-evaluation-input.ts",
+	import.meta.url,
+);
+const namespace = "agent-infra";
+const runtimeSecretName = "agent-infra-evaluation-storage";
+const bindingId = "83cc63cf-9876-4413-82d1-e35dc40c5236";
+const raw = Buffer.from(
+	JSON.stringify(
+		{
+			schemaVersion: 1,
+			namespace,
+			bindingId,
+			accessKeyId: "eval-" + "1".repeat(32),
+			secretAccessKey: Buffer.alloc(32, 23).toString("base64url"),
+		},
+		null,
+		2,
+	) + "\n",
+);
+const encoded = raw.toString("base64");
+const reference = {
+	namespace,
+	runtimeSecretName,
+	bindingId,
+	enabled: false,
+	sha256: createHash("sha256").update(raw).digest("hex"),
+};
+const chartFixture = productionChartValues();
+const image = "fixture.invalid/scanner@sha256:" + "1".repeat(64);
+const baseline = {
+	...chartFixture,
+	agentVersion: "1.0.0",
+	images: { api: image },
+	configuration: {
+		...chartFixture.configuration,
+		operations: { "configuration.json": "e30=" },
+	},
+	workloadNamespace: namespace,
+	chartSecrets: { enabled: true, items: {} },
+	skillHub: {
+		enabled: true,
+		scannerImage: image,
+		objectStorage: { enabled: true },
+	},
+	operations: { enabled: true, configurationSecret: "fixture-operations" },
+};
+
+test("the installer renderer uses the pinned tool checkout independently of the frozen App", (t) => {
+	const root = realpathSync(
+		mkdtempSync(join(tmpdir(), "eval-install-source-")),
+	);
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const tools = join(root, "tools");
+	const app = join(root, "app");
+	const chart = join(tools, "deploy/ack/chart");
+	const renderer = join(chart, "..", "production-evaluation-input.ts");
+	mkdirSync(chart, { recursive: true });
+	mkdirSync(join(app, "scripts"), { recursive: true });
+	mkdirSync(join(app, ".secrets/prod"), { recursive: true });
+	const shell = join(root, "bin");
+	mkdirSync(shell);
+	const declaration = join(app, ".secrets/prod/secrets.json");
+	const queryLog = join(root, "reads");
+	const fixture = join(root, "fixture");
+	writeFileSync(queryLog, "");
+	writeFileSync(fixture, "6a6651b9-2bd9-4324-8138-3ce4ee9a5236\n" + encoded);
+	writeFileSync(
+		join(shell, "kubectl"),
+		`#!/bin/sh
+set -eu
+[ "$#" = 10 ] && [ "$1" = --kubeconfig ] && [ "$2" = fixture-kubeconfig ] &&
+[ "$4" = -n ] && [ "$5" = agent-infra-deployer ] &&
+[ "$6" = get ] && [ "$7" = secret ] && [ "$8" = production-deployer ] &&
+[ "$9" = -o ]
+case "\${10}" in *evaluation-storage-runtime-v1*) ;; *) exit 1 ;; esac
+printf 'read\n' >> "$EVAL_TEST_QUERY_LOG"
+cat "$EVAL_TEST_FIXTURE"
+`,
+		{ mode: 0o700 },
+	);
+	writeFileSync(join(app, "values-prod.yaml"), "{}\n");
+	writeFileSync(
+		join(app, "values-generic-chart-prod.yaml"),
+		"evaluationStorage: { enabled: false }\n",
+	);
+	writeFileSync(
+		join(app, "scripts/render-values.mjs"),
+		`
+import { appendFileSync, readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+const { values: flags } = parseArgs({ options: { env: {type:"string"}, "preflight-pending": {type:"boolean"} } });
+if (flags.env !== "prod") throw Error();
+const { renderProductionEvaluationStorage } = await import(pathToFileURL(process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE));
+const values = ${JSON.stringify(baseline)};
+const input = JSON.parse(readFileSync(new URL("../.secrets/prod/secrets.json", import.meta.url)));
+renderProductionEvaluationStorage(values, input, "agent-infra", { executorStdin: true });
+if (process.env.EVAL_TEST_TOOL_DRIFT) appendFileSync(process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE, "\\n// changed");
+if (process.env.EVAL_TEST_FAIL_RENDERER) { console.error(values); process.exit(3); }
+process.stdout.write(JSON.stringify(values));
+`,
+	);
+	cpSync(modulePath, renderer);
+	writeFileSync(
+		join(chart, "Chart.yaml"),
+		"apiVersion: v2\nname: fixture\nversion: 0.1.0\n",
+	);
+	const git = (dir: string, ...args: string[]) =>
+		execFileSync("git", ["-C", dir, ...args], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		}).trim();
+	for (const dir of [app, tools]) {
+		git(dir, "init");
+		git(dir, "add", ".");
+		git(
+			dir,
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.invalid",
+			"commit",
+			"--allow-empty",
+			"-m",
+			"fixture",
+		);
+	}
+	const sha = git(tools, "rev-parse", "HEAD");
+	git(tools, "update-ref", "refs/remotes/origin/main", sha);
+	const {
+		requireProductionEvaluationInstallerSource,
+		renderProductionInstallationValues,
+	} = installation;
+	const env = {
+		AGENT_INFRA_CHART_DIR: chart,
+		AGENT_INFRA_PRODUCTION_EXECUTOR_SHA: sha,
+		AGENT_INFRA_EVALUATION_RENDERER_MODULE: renderer,
+		AGENT_INFRA_SOURCE_WORKTREE: app,
+		AGENT_INFRA_KUBECONFIG: "fixture-kubeconfig",
+		EVAL_TEST_QUERY_LOG: queryLog,
+		EVAL_TEST_FIXTURE: fixture,
+		PATH: shell + ":" + process.env.PATH,
+	};
+	assert.equal(
+		requireProductionEvaluationInstallerSource(env).renderer,
+		renderer,
+	);
+	for (const wrong of [
+		{ AGENT_INFRA_CHART_DIR: undefined },
+		{ AGENT_INFRA_PRODUCTION_EXECUTOR_SHA: git(app, "rev-parse", "HEAD") },
+		{ AGENT_INFRA_EVALUATION_RENDERER_MODULE: modulePath.pathname },
+	])
+		assert.throws(
+			() => requireProductionEvaluationInstallerSource({ ...env, ...wrong }),
+			/^Error: DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID$/u,
+		);
+	writeFileSync(declaration, JSON.stringify({ items: {} }));
+	assert.deepEqual(
+		JSON.parse(renderProductionInstallationValues(app, [], env)),
+		baseline,
+	);
+	assert.equal(
+		readFileSync(queryLog, "utf8"),
+		"",
+		"an ordinary installer must not read the protected source",
+	);
+	writeFileSync(
+		join(app, "values-generic-chart-prod.yaml"),
+		"evaluationStorage: { enabled: true }\n",
+	);
+	assert.throws(
+		() => renderProductionInstallationValues(app, [], env),
+		/DEPLOY_EVALUATION_ENVIRONMENT_INVALID/u,
+	);
+	writeFileSync(join(app, "values-generic-chart-prod.yaml"), "{}\n");
+
+	for (const [enabled, args] of [
+		[false, []],
+		[true, ["--preflight-pending"]],
+		[true, []],
+	] as const) {
+		writeFileSync(
+			declaration,
+			JSON.stringify({
+				items: {},
+				evaluationStorageInput: { ...reference, enabled },
+			}),
+		);
+		const rendered = JSON.parse(
+			renderProductionInstallationValues(app, [...args], env),
+		);
+		assert.ok(
+			rendered.chartSecrets.items[runtimeSecretName].data["runtime.json"] ===
+				encoded,
+		);
+		for (const role of ["api", "worker"]) {
+			assert.equal(
+				Object.hasOwn(
+					rendered.configuration[role],
+					"evaluation-storage-runtime.json",
+				),
+				enabled,
+			);
+			if (enabled)
+				assert.ok(
+					rendered.configuration[role]["evaluation-storage-runtime.json"] ===
+						encoded,
+				);
+		}
+		const chartResult = renderAckChart(rendered, "agent-infra-helm-history");
+		assert.equal(chartResult.status, 0, chartResult.stderr);
+		assert.equal(
+			chartResult.stdout.includes("kind: Job") &&
+				chartResult.stdout.includes("EVALUATION_STORAGE"),
+			enabled,
+		);
+	}
+	assert.equal(readFileSync(queryLog, "utf8"), "read\n".repeat(3));
+	assert.throws(
+		() =>
+			renderProductionInstallationValues(app, [], {
+				...env,
+				EVAL_TEST_FAIL_RENDERER: "1",
+			}),
+		/^Error: DEPLOY_EVALUATION_INSTALLER_RENDER_FAILED$/u,
+	);
+	for (const [bad, code] of [
+		[{ ...reference, sha256: "0".repeat(64) }, "INPUT_INVALID"],
+		[
+			{ ...reference, bindingId: "96b2042a-c578-4349-b443-cbac87cb5236" },
+			"INPUT_INVALID",
+		],
+		[{ ...reference, namespace: "other" }, "REFERENCE_INVALID"],
+		[{ ...reference, runtimeSecretName: "unapproved" }, "REFERENCE_INVALID"],
+	] as const) {
+		writeFileSync(
+			declaration,
+			JSON.stringify({ items: {}, evaluationStorageInput: bad }),
+		);
+		assert.throws(
+			() => renderProductionInstallationValues(app, [], env),
+			new RegExp("^Error: DEPLOY_EVALUATION_" + code + "$", "u"),
+		);
+	}
+	writeFileSync(fixture, "6a6651b9-2bd9-4324-8138-3ce4ee9a5236\n");
+	writeFileSync(
+		declaration,
+		JSON.stringify({ items: {}, evaluationStorageInput: reference }),
+	);
+	assert.throws(
+		() => renderProductionInstallationValues(app, [], env),
+		/^Error: DEPLOY_EVALUATION_INPUT_MISSING$/u,
+	);
+	writeFileSync(fixture, "6a6651b9-2bd9-4324-8138-3ce4ee9a5236\n" + encoded);
+	assert.throws(
+		() =>
+			renderProductionInstallationValues(app, [], {
+				...env,
+				EVAL_TEST_TOOL_DRIFT: "1",
+			}),
+		/DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID/u,
+	);
+	writeFileSync(renderer, "dirty");
+	assert.throws(
+		() => requireProductionEvaluationInstallerSource(env),
+		/DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID/u,
+	);
+});
+
+test("rendered target and retained Helm values establish the same named Secret contract", () => {
+	const {
+		requireProductionEvaluationSecret,
+		requireProductionEvaluationLiveSecret,
+	} = installation;
+	const rendered = JSON.parse(
+		execFileSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"--eval",
+				`
+import { renderProductionEvaluationStorage } from ${JSON.stringify(modulePath.href)};
+const [values, approval] = process.argv.slice(1).map(JSON.parse);
+renderProductionEvaluationStorage(values, approval, "agent-infra", { executorStdin: true });
+process.stdout.write(JSON.stringify(values));
+`,
+				JSON.stringify(baseline),
+				JSON.stringify({ items: {}, evaluationStorageInput: reference }),
+			],
+			{ input: encoded, encoding: "utf8" },
+		),
+	);
+	const chart = renderAckChart(rendered, "agent-infra-helm-history");
+	assert.equal(chart.status, 0, chart.stderr);
+	const documents = parseAllDocuments(chart.stdout)
+		.map((doc) => doc.toJS())
+		.filter(Boolean);
+	const contract = {
+		key: runtimeSecretName,
+		type: "Opaque",
+		immutable: false,
+		keep: true,
+		sha256: reference.sha256,
+	};
+	assert.deepEqual(
+		requireProductionEvaluationSecret(documents, {
+			approvedManifest: { items: {}, evaluationStorageInput: reference },
+		}),
+		contract,
+	);
+	assert.deepEqual(
+		requireProductionEvaluationSecret(documents, { retainedValues: rendered }),
+		contract,
+	);
+	const secret = documents.find(
+		(document) => document.metadata?.name === runtimeSecretName,
+	);
+	const unrelated = documents.filter((document) => document !== secret);
+	assert.equal(
+		requireProductionEvaluationSecret(unrelated, {
+			approvedManifest: { items: {} },
+		}),
+		undefined,
+	);
+	assert.equal(
+		requireProductionEvaluationSecret(unrelated, { retainedValues: null }),
+		undefined,
+	);
+	assert.throws(
+		() => requireProductionEvaluationSecret(documents, { retainedValues: {} }),
+		/DEPLOY_EVALUATION_SECRET_CONTRACT_INVALID/u,
+	);
+	assert.throws(
+		() =>
+			requireProductionEvaluationSecret(unrelated, {
+				retainedValues: rendered,
+			}),
+		/DEPLOY_EVALUATION_SECRET_CONTRACT_INVALID/u,
+	);
+	assert.throws(
+		() =>
+			requireProductionEvaluationSecret([...documents, secret], {
+				retainedValues: rendered,
+			}),
+		/DEPLOY_EVALUATION_SECRET_CONTRACT_INVALID/u,
+	);
+	for (const update of [
+		(resource: typeof secret) => {
+			resource.metadata.namespace = "foreign";
+		},
+		(resource: typeof secret) => {
+			resource.type = "kubernetes.io/tls";
+		},
+		(resource: typeof secret) => {
+			delete resource.metadata.annotations["helm.sh/resource-policy"];
+		},
+		(resource: typeof secret) => {
+			resource.metadata.labels["app.kubernetes.io/managed-by"] = "foreign";
+		},
+		(resource: typeof secret) => {
+			resource.metadata.name += "-fake";
+		},
+		(resource: typeof secret) => {
+			resource.immutable = true;
+		},
+		(resource: typeof secret) => {
+			resource.data["runtime.json"] = Buffer.concat([
+				raw,
+				Buffer.from(" "),
+			]).toString("base64");
+		},
+	]) {
+		const changed = structuredClone(secret);
+		update(changed);
+		assert.throws(
+			() =>
+				requireProductionEvaluationSecret([...unrelated, changed], {
+					retainedValues: rendered,
+				}),
+			/^Error: DEPLOY_EVALUATION_SECRET_CONTRACT_INVALID$/u,
+		);
+	}
+	const live = structuredClone(secret);
+	live.metadata.annotations["meta.helm.sh/release-name"] = namespace;
+	live.metadata.annotations["meta.helm.sh/release-namespace"] =
+		"agent-infra-helm-history";
+	requireProductionEvaluationLiveSecret(undefined, [contract]);
+	requireProductionEvaluationLiveSecret(live, [contract]);
+	live.data["runtime.json"] = Buffer.concat([raw, Buffer.from(" ")]).toString(
+		"base64",
+	);
+	assert.throws(
+		() => requireProductionEvaluationLiveSecret(live, [contract]),
+		/^Error: DEPLOY_EVALUATION_SECRET_MOVED$/u,
+	);
+});
