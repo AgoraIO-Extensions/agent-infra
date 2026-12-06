@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
 import { readPlatformSessionAdmissionV1, renderedWorkloadPlacementV1 } from "./networkpolicy-enforcement.mjs";
 import { previewChartDocuments } from "./preview-chart.ts";
+import { previewReplacementRecord } from "./preview-replacement.ts";
+import { completedAttempt } from "./preview-slot-writer.ts";
+import { previewRun } from "./preview-status.ts";
 import { isPreviewSlot, previewNamespace, type PreviewSlot } from "./preview-slot.ts";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
@@ -22,13 +25,12 @@ const namespaceUidKey = key + "namespace-uid";
 const installationKey = key + "bootstrap-id";
 const planKey = key + "session-eci-plan";
 const publicRemote = "https://github.com/AgoraIO-Extensions/agent-infra.git";
-const privateRemote = "ssh://git@git.agoralab.co/ai/helm.git";
 const sha = /^[a-f0-9]{40}$/u;
 const digest = /^[a-f0-9]{64}$/u;
 const uid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const kinds = ["MutatingAdmissionPolicy", "MutatingAdmissionPolicyBinding"] as const;
 const resources = ["mutatingadmissionpolicies", "mutatingadmissionpolicybindings"] as const;
-const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
 type ObjectMeta = {
 	name: string;
@@ -50,12 +52,14 @@ type Request = {
 	privateSha: string;
 	namespaceUid: string;
 	installationId: string;
-	installer: string;
 	branch: string;
 	prepareAttempt: string;
 };
 type Revision = { uid: string; resourceVersion: string };
-type Plan = { request: Request; resources: (Revision | null)[]; clusterUid: string; predecessor: string | null; definitions: string; nonce: string };
+type Plan = {
+	request: Request; resources: (Revision | null)[]; clusterUid: string; predecessor: string | null;
+	definitions: string; nonce: string; installer: string; kubeconfigDigest: string; privateSource: string;
+};
 
 function record(value: unknown): Record<string, any> {
 	assert(value && typeof value === "object" && !Array.isArray(value), "SESSION_ECI_INPUT_INVALID");
@@ -68,13 +72,11 @@ function keys(value: Record<string, any>, expected: string[]) {
 
 function request(input: unknown): Request {
 	const value = record(input);
-	keys(value, ["slot", "executorSha", "sourceSha", "privateSha", "namespaceUid", "installationId", "installer", "branch", "prepareAttempt"]);
+	keys(value, ["slot", "executorSha", "sourceSha", "privateSha", "namespaceUid", "installationId", "branch", "prepareAttempt"]);
 	assert(Object.values(value).every(field => typeof field === "string") && isPreviewSlot(value.slot) &&
 		sha.test(value.executorSha) && sha.test(value.sourceSha) && sha.test(value.privateSha) &&
 		uid.test(value.namespaceUid) && uid.test(value.installationId) &&
-		/^[1-9][0-9]{0,15}\/[1-9][0-9]{0,8}$/u.test(value.prepareAttempt) &&
-		value.installer.trim() === value.installer && value.installer.length > 0 && value.installer.length <= 256 &&
-		!/^(github:|system:anonymous$)/u.test(value.installer), "SESSION_ECI_INPUT_INVALID");
+		/^[1-9][0-9]{0,15}\/[1-9][0-9]{0,8}$/u.test(value.prepareAttempt), "SESSION_ECI_INPUT_INVALID");
 	return value as Request;
 }
 
@@ -85,13 +87,20 @@ function revision(value: unknown): Revision {
 	return { uid: id, resourceVersion };
 }
 
+function installerName(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= 256 &&
+		value === value.trim() && !/^(github:|system:anonymous$)/u.test(value);
+}
+
 function parsePlan(text: string): Plan {
 	const value = record(JSON.parse(text));
-	keys(value, ["request", "resources", "clusterUid", "predecessor", "definitions", "nonce"]);
+	keys(value, ["request", "resources", "clusterUid", "predecessor", "definitions", "nonce", "installer", "kubeconfigDigest", "privateSource"]);
 	assert(typeof value.clusterUid === "string" && uid.test(value.clusterUid) &&
 		(value.predecessor === null || (typeof value.predecessor === "string" && uid.test(value.predecessor))) &&
 		typeof value.definitions === "string" && digest.test(value.definitions) &&
-		typeof value.nonce === "string" && uid.test(value.nonce) &&
+		typeof value.nonce === "string" && uid.test(value.nonce) && installerName(value.installer) &&
+		typeof value.kubeconfigDigest === "string" && digest.test(value.kubeconfigDigest) &&
+		typeof value.privateSource === "string" && digest.test(value.privateSource) &&
 		Array.isArray(value.resources) && value.resources.length === kinds.length, "SESSION_ECI_INPUT_INVALID");
 	return {
 		request: request(value.request),
@@ -99,6 +108,9 @@ function parsePlan(text: string): Plan {
 		predecessor: value.predecessor,
 		definitions: value.definitions,
 		nonce: value.nonce,
+		installer: value.installer,
+		kubeconfigDigest: value.kubeconfigDigest,
+		privateSource: value.privateSource,
 		resources: value.resources.map(object => {
 			if (object === null) return null;
 			keys(record(object), ["uid", "resourceVersion"]);
@@ -107,11 +119,11 @@ function parsePlan(text: string): Plan {
 	};
 }
 
-function privatePath(path: string, directory = false) {
+function privatePath(path: string, directory = false, journal = false) {
 	assert(isAbsolute(path) && realpathSync(path) === path, "SESSION_ECI_PRIVATE_PATH_INVALID");
 	const stat = lstatSync(path);
 	assert(stat.uid === process.getuid?.() && (stat.mode & 0o777) === (directory ? 0o700 : 0o600) &&
-		(directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1), "SESSION_ECI_PRIVATE_PATH_INVALID");
+		(directory ? stat.isDirectory() : stat.isFile() && (journal || stat.nlink === 1)), "SESSION_ECI_PRIVATE_PATH_INVALID");
 	return path;
 }
 
@@ -147,7 +159,7 @@ export function renderSessionAdmission(
 		if (agentWorkloadScheduling !== undefined) explicitAgent = { ...explicitAgent, ...record(agentWorkloadScheduling) };
 		if (sessionRuntimeScheduling !== undefined) explicitSession = { ...explicitSession, ...record(sessionRuntimeScheduling) };
 		const file = join(work, "placement-" + index + ".json");
-		writeFileSync(file, JSON.stringify({ agentWorkloadScheduling, sessionRuntimeScheduling }), { flag: "wx", mode: 0o600 });
+		writeFileSync(file, JSON.stringify(values), { flag: "wx", mode: 0o600 });
 		return ["-f", file];
 	});
 	const agent = record(explicitAgent);
@@ -156,7 +168,11 @@ export function renderSessionAdmission(
 		session.enabled === true && session.compute === "eci" && session.architecture === "amd64" && session.manageAdmissionPolicy === false &&
 		!session.retainBothComputes && !session.runtimeClassName && !session.protectedRuntime?.enabled, "SESSION_ECI_PLACEMENT_INVALID");
 
-	const base = ["template", "agent-infra", chart, "-n", namespace, "--kube-version", kubeVersion, ...files];
+	// Helm evaluates all templates with --show-only. These settings omit deployment-stage
+	// material from the placement render without changing any workload placement input.
+	const base = ["template", "agent-infra", chart, "-n", namespace, "--kube-version", kubeVersion, ...files,
+		"--set", "configuration.enabled=false", "--set", "operations.enabled=false",
+		"--set", "automaticTemplatePublication.enabled=false", "--set-json", "publicationAdminIngress=null"];
 	const worker = helm([...base, "--show-only", "templates/worker.yaml"]);
 	const rendered = helm([...base, "--show-only", "templates/session-eci-placement.yaml",
 		"--set", "sessionRuntimeScheduling.manageAdmissionPolicy=true"]);
@@ -176,14 +192,44 @@ export function renderSessionAdmission(
 
 type Command = (program: string, args: string[], input?: string) => string;
 
-function command(env: NodeJS.ProcessEnv): Command {
-	// Resolve the canonical remotes outside either checkout and without caller URL rewrites.
+function protectedFile(path: string) {
+	const stat = lstatSync(path);
+	assert(realpathSync(path) === path && stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() &&
+		!(stat.mode & 0o022), "SESSION_ECI_PRIVATE_PATH_INVALID");
+	return path;
+}
+
+function installationFiles(home: string, env: NodeJS.ProcessEnv) {
+	const state = join(home, ".local/state/agent-infra");
+	const ack = privatePath(join(state, "ack"), true);
+	const configs = readdirSync(ack).filter(name => /\.(?:config|kubeconfig)$/u.test(name));
+	assert(configs.length === 1, "SESSION_ECI_INSTALLER_UNVERIFIED");
+	const kubeconfig = privatePath(join(ack, configs[0]!));
+	const helmRoot = join(home, "helm");
+	assert((!env.AGENT_INFRA_KUBECONFIG || env.AGENT_INFRA_KUBECONFIG === kubeconfig) &&
+		(!env.AGENT_INFRA_HELM_ROOT || env.AGENT_INFRA_HELM_ROOT === helmRoot), "SESSION_ECI_INSTALLER_UNVERIFIED");
+	const deployer = privatePath(join(state, "deployer"), true);
+	return {
+		kubeconfig, helmRoot,
+		gitConfig: protectedFile(join(helmRoot, ".git/config")),
+		knownHosts: protectedFile(join(deployer, "known_hosts")),
+		deployKey: privatePath(join(deployer, "helm-deploy-key")),
+	};
+}
+
+function command(env: NodeJS.ProcessEnv, files: ReturnType<typeof installationFiles>): Command {
+	// Resolve the repositories without caller-supplied Git or SSH rewrites.
 	const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("GIT_")));
 	gitEnv.GIT_TERMINAL_PROMPT = "0";
-	const remoteEnv = { ...gitEnv, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+	gitEnv.GIT_CONFIG_NOSYSTEM = "1";
+	gitEnv.GIT_CONFIG_GLOBAL = "/dev/null";
+	const quote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'";
+	gitEnv.GIT_SSH_COMMAND = "ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none " +
+		"-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=" +
+		quote(files.knownHosts) + " -i " + quote(files.deployKey);
 	return (program, args, input) => {
 		const result = spawnSync(program, args, {
-			env: program === "git" ? (args[3] === "ls-remote" ? remoteEnv : gitEnv) : env,
+			env: program === "git" ? gitEnv : env,
 			encoding: "utf8", input, timeout: 60_000, maxBuffer: 4 * 1024 * 1024,
 			stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 		});
@@ -192,15 +238,29 @@ function command(env: NodeJS.ProcessEnv): Command {
 	};
 }
 
-function approvedSources(input: Request, privateRoot: string, run: Command) {
+function sshRemote(value: string) {
+	const scp = /^([a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+):([a-zA-Z0-9._/-]+)$/u.exec(value);
+	const remote = scp ? `ssh://${scp[1]}/${scp[2]}` : value;
+	assert(/^ssh:\/\/[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:\/[a-zA-Z0-9._-]+)+$/u.test(remote) &&
+		!remote.split("/").some(part => part === "." || part === ".."), "SESSION_ECI_SOURCE_UNVERIFIED");
+	return remote;
+}
+
+function approvedSources(input: Request, files: ReturnType<typeof installationFiles>, run: Command) {
 	const git = (directory: string, ...args: string[]) => run("git", ["--no-replace-objects", "-C", directory, ...args]);
 	const main = (remote: string) => {
 		const match = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(git("/", "ls-remote", "--exit-code", remote, "refs/heads/main").trim());
 		assert(match, "SESSION_ECI_SOURCE_UNVERIFIED");
 		return match[1]!;
 	};
-	const verifyPrivate = () => assert(main(privateRemote) === input.privateSha, "SESSION_ECI_SOURCE_UNVERIFIED");
 	const mainSha = main(publicRemote);
+	const readRemote = () => sshRemote(git("/", "config", "--no-includes", "--file",
+		protectedFile(files.gitConfig), "--get-all", "remote.origin.url").trimEnd());
+	const privateRemote = readRemote();
+	const hostsSha = () => hash(readFileSync(protectedFile(files.knownHosts)));
+	const trustedHosts = hostsSha();
+	const verifyPrivate = () => assert(readRemote() === privateRemote && hostsSha() === trustedHosts &&
+		main(privateRemote) === input.privateSha && hostsSha() === trustedHosts, "SESSION_ECI_SOURCE_UNVERIFIED");
 	assert(git(root, "rev-parse", "--show-toplevel").trim() === realpathSync(root) &&
 		git(root, "rev-parse", "HEAD").trim() === input.executorSha &&
 		git(root, "status", "--porcelain", "--untracked-files=all").trim() === "", "SESSION_ECI_SOURCE_UNVERIFIED");
@@ -210,9 +270,9 @@ function approvedSources(input: Request, privateRoot: string, run: Command) {
 	verifyPrivate();
 	const privateFile = (path: string) => {
 		const file = "agent-infra/" + path;
-		const entry = git(privateRoot, "ls-tree", input.privateSha, "--", file);
+		const entry = git(files.helmRoot, "ls-tree", input.privateSha, "--", file);
 		assert(/^100(?:644|755) blob /u.test(entry) && entry.trimEnd().endsWith("\t" + file), "SESSION_ECI_SOURCE_UNVERIFIED");
-		return git(privateRoot, "show", input.privateSha + ":" + file);
+		return git(files.helmRoot, "show", input.privateSha + ":" + file);
 	};
 	const slot = input.slot;
 	const lane = record(JSON.parse(privateFile(`environments/${slot}/lane.json`)));
@@ -226,12 +286,12 @@ function approvedSources(input: Request, privateRoot: string, run: Command) {
 		installation.installationId === input.installationId &&
 		(installation.namespaceUid === undefined || installation.namespaceUid === input.namespaceUid),
 	"SESSION_ECI_SOURCE_TARGET_MISMATCH");
-	const overlays = [`values-${slot}.yaml`, `values-generic-chart-${slot}.yaml`].map(file => {
+	const overlays = [`values-${slot}.yaml`, `values-generic-chart-${slot}.yaml`, `environments/${slot}/certificate.json`].map(file => {
 		const document = parseDocument(privateFile(file), { uniqueKeys: true, logLevel: "silent" });
 		assert(!document.errors.length && document.contents, "SESSION_ECI_VALUES_INVALID");
 		return document.toJS();
 	});
-	return { clusterUid: clusterUid as string, overlays, verifyPrivate };
+	return { clusterUid: clusterUid as string, overlays, verifyPrivate, privateSource: hash(JSON.stringify([privateRemote, trustedHosts])) };
 }
 
 function review(kube: Kube, api: string, kind: string, resource: string, spec?: object) {
@@ -241,7 +301,8 @@ function review(kube: Kube, api: string, kind: string, resource: string, spec?: 
 	return result.status;
 }
 
-function preparedTarget(input: Request, clusterUid: string, kube: Kube) {
+function preparedTarget(input: Request, clusterUid: string, kube: Kube, run: Command) {
+	let creatorVerified = false;
 	const verify = () => {
 		const system = kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]);
 		assert(system.trim() === clusterUid, "SESSION_ECI_CLUSTER_MISMATCH");
@@ -260,11 +321,22 @@ function preparedTarget(input: Request, clusterUid: string, kube: Kube) {
 			meta.annotations?.[prefix + "prepared-source"] === input.sourceSha, "SESSION_ECI_NAMESPACE_UNVERIFIED");
 		const predecessor = meta.annotations[prefix + "previous-uid"];
 		assert(!predecessor || (uid.test(predecessor) && predecessor !== input.namespaceUid), "SESSION_ECI_NAMESPACE_UNVERIFIED");
+		if (predecessor) {
+			const [runId, attempt] = input.prepareAttempt.split("/");
+			const creator = previewRun(runId, attempt);
+			const claim = previewReplacementRecord(input.slot, kube).read();
+			assert(claim && claim.newUid === input.namespaceUid && claim.oldUid === predecessor &&
+				claim.runId === creator.runId && Number(claim.attempt) <= Number(creator.attempt) &&
+				claim.sourceSha === input.sourceSha && claim.branchSha256 === hash(input.branch) &&
+				claim.installationId === input.installationId, "SESSION_ECI_REPLACEMENT_UNVERIFIED");
+			if (!creatorVerified) {
+				assert(completedAttempt(creator.runId, creator.attempt, run, input.slot, true), "SESSION_ECI_REPLACEMENT_UNVERIFIED");
+				creatorVerified = true;
+			}
+		}
 		return predecessor || undefined;
 	};
 	const predecessor = verify();
-	const identity = review(kube, "authentication.k8s.io/v1", "SelfSubjectReview", "selfsubjectreviews");
-	assert(identity.userInfo?.username === input.installer, "SESSION_ECI_INSTALLER_UNVERIFIED");
 	return {
 		predecessor,
 		verify() {
@@ -306,14 +378,25 @@ function authorize(kube: Kube, resource: (typeof resources)[number], verb: Exclu
 
 function progress(file: string, planId: string, objectUid?: string) {
 	const content = JSON.stringify({ planId, uid: objectUid }) + "\n";
+	let published = false;
 	if (!existsSync(file)) {
+		const work = mkdtempSync(join(dirname(file), ".journal-"));
 		try {
-			writeFileSync(file, content, { flag: "wx", mode: 0o600, flush: true });
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			const staged = join(work, "record");
+			writeFileSync(staged, content, { flag: "wx", mode: 0o600, flush: true });
+			try {
+				linkSync(staged, file);
+				published = true;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			}
+		} finally {
+			rmSync(work, { recursive: true, force: true });
 		}
 	}
-	assert(readFileSync(privatePath(file), "utf8") === content, "SESSION_ECI_OBJECT_CHANGED");
+	// An interrupted publisher can leave its private staging link alongside a complete record.
+	assert(readFileSync(privatePath(file, false, true), "utf8") === content, "SESSION_ECI_OBJECT_CHANGED");
+	return published;
 }
 
 function install(
@@ -341,7 +424,8 @@ function install(
 				progress(checkpoint, planId, current.uid);
 				return { current };
 			}
-			if (began && matchesPlan && current && (!before || before.uid === current.uid)) {
+			assert(!began || before, "SESSION_ECI_CREATE_UNKNOWN");
+			if (began && matchesPlan && current && before?.uid === current.uid) {
 				// The API can commit a write even when kubectl loses the reply.
 				progress(checkpoint, planId, current.uid);
 				return { current };
@@ -353,7 +437,7 @@ function install(
 	};
 	const initial = snapshot();
 	for (const [index, state] of initial.entries()) {
-		if (state.verb === "update") authorize(kube, resources[index]!, "update", objects[index]!.metadata.name);
+		if (state.verb) authorize(kube, resources[index]!, state.verb, state.verb === "update" ? objects[index]!.metadata.name : undefined);
 	}
 	for (const [index, object] of objects.entries()) {
 		verifyPrivate();
@@ -361,14 +445,20 @@ function install(
 		if (state.verb) {
 			authorize(kube, resources[index]!, state.verb, state.verb === "update" ? object.metadata.name : undefined);
 			target.verify();
-			progress(started(index), planId);
+			const began = progress(started(index), planId);
+			assert(state.verb !== "create" || began, "SESSION_ECI_CREATE_UNKNOWN");
 			const payload = state.current ? { ...object, metadata: { ...object.metadata, ...state.current } } : object;
-			const response = JSON.parse(kube([state.verb === "update" ? "replace" : "create", "--field-manager=" + manager, "-f", "-", "-o", "json"], JSON.stringify(payload)));
-			const identity = revision(response?.metadata);
-			assert(response.kind === object.kind && response.apiVersion === apiVersion && response.metadata.name === object.metadata.name &&
-				response.metadata.annotations?.[planKey] === planId &&
-				(!state.current || state.current.uid === identity.uid), "SESSION_ECI_OBJECT_CHANGED");
-			progress(receipt(index), planId, identity.uid);
+			try {
+				const response = JSON.parse(kube([state.verb === "update" ? "replace" : "create", "--field-manager=" + manager, "-f", "-", "-o", "json"], JSON.stringify(payload)));
+				const identity = revision(response?.metadata);
+				assert(response.kind === object.kind && response.apiVersion === apiVersion && response.metadata.name === object.metadata.name &&
+					response.metadata.annotations?.[planKey] === planId &&
+					(!state.current || state.current.uid === identity.uid), "SESSION_ECI_OBJECT_CHANGED");
+				progress(receipt(index), planId, identity.uid);
+			} catch (error) {
+				if (state.verb === "create" && !existsSync(receipt(index))) throw new Error("SESSION_ECI_CREATE_UNKNOWN", { cause: error });
+				throw error;
+			}
 		} else {
 			assert(state.current, "SESSION_ECI_OBJECT_CHANGED");
 			progress(receipt(index), planId, state.current.uid);
@@ -379,24 +469,31 @@ function install(
 	target.verify();
 }
 
-export function main(args: string[], env: NodeJS.ProcessEnv, run = command(env)) {
+export function main(args: string[], env: NodeJS.ProcessEnv, execute?: Command, installerHome = userInfo().homedir) {
 	const [action, arg, workDirOrDigest] = args;
 	assert(args.length === 3 && (action === "plan" || (action === "install" && digest.test(workDirOrDigest!))), "SESSION_ECI_INPUT_INVALID");
-	assert(!env.CI && !env.GITHUB_ACTIONS && !env.GITHUB_WORKFLOW_REF && !env.KUBERNETES_SERVICE_HOST &&
-		env.AGENT_INFRA_KUBECONFIG && env.AGENT_INFRA_HELM_ROOT, "SESSION_ECI_INSTALLER_UNVERIFIED");
+	assert(!env.CI && !env.GITHUB_ACTIONS && !env.GITHUB_WORKFLOW_REF && !env.KUBERNETES_SERVICE_HOST, "SESSION_ECI_INSTALLER_UNVERIFIED");
 	const directory = privatePath((action === "plan" ? workDirOrDigest : arg)!, true);
-	const kubeconfig = privatePath(env.AGENT_INFRA_KUBECONFIG);
-	const privateRoot = env.AGENT_INFRA_HELM_ROOT;
-	assert(isAbsolute(privateRoot) && realpathSync(privateRoot) === privateRoot, "SESSION_ECI_SOURCE_UNVERIFIED");
+	const files = installationFiles(installerHome, env);
+	const run = execute ?? command(env, files);
 	const planFile = join(directory, "session-eci-plan.json");
 	const planText = action === "install" ? readFileSync(privatePath(planFile), "utf8") : undefined;
 	if (planText !== undefined) assert(hash(planText) === workDirOrDigest, "SESSION_ECI_PLAN_CHANGED");
 	const plan = planText === undefined ? undefined : parsePlan(planText);
 	const input = plan?.request ?? request(JSON.parse(readFileSync(privatePath(arg!), "utf8")));
-	const source = approvedSources(input, privateRoot, run);
-	const kube: Kube = (command, bytes) => run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...command], bytes);
-	const target = preparedTarget(input, source.clusterUid, kube);
-	for (const resource of resources) authorize(kube, resource, "create");
+	const configDigest = () => hash(readFileSync(privatePath(files.kubeconfig)));
+	const kubeconfigDigest = configDigest();
+	assert(!plan || plan.kubeconfigDigest === kubeconfigDigest, "SESSION_ECI_INSTALLER_UNVERIFIED");
+	const kube: Kube = (command, bytes) => {
+		assert(configDigest() === kubeconfigDigest, "SESSION_ECI_INSTALLER_UNVERIFIED");
+		return run("kubectl", ["--kubeconfig", files.kubeconfig, "--request-timeout=30s", ...command], bytes);
+	};
+	const source = approvedSources(input, files, run);
+	assert(!plan || plan.privateSource === source.privateSource, "SESSION_ECI_SOURCE_UNVERIFIED");
+	const identity = review(kube, "authentication.k8s.io/v1", "SelfSubjectReview", "selfsubjectreviews");
+	const installer = identity.userInfo?.username;
+	assert(installerName(installer) && (!plan || plan.installer === installer), "SESSION_ECI_INSTALLER_UNVERIFIED");
+	const target = preparedTarget(input, source.clusterUid, kube, run);
 	const kubeVersion = JSON.parse(kube(["version", "-o", "json"])).serverVersion?.gitVersion;
 	assert(typeof kubeVersion === "string" && /^v\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(kubeVersion),
 		"SESSION_ECI_SERVER_VERSION_INVALID");
@@ -417,6 +514,7 @@ export function main(args: string[], env: NodeJS.ProcessEnv, run = command(env))
 		const approved: Plan = {
 			request: input, resources: live.map(object => object ? revision(object.metadata) : null),
 			clusterUid: source.clusterUid, predecessor: target.predecessor ?? null, definitions, nonce: randomUUID(),
+			installer, kubeconfigDigest, privateSource: source.privateSource,
 		};
 		const contents = JSON.stringify(approved) + "\n";
 		writeFileSync(planFile, contents, { flag: "wx", mode: 0o600, flush: true });

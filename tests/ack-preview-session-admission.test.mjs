@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import {
+import fs, {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -9,10 +9,10 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import {
 	readPlatformSessionAdmissionV1,
 	renderedWorkloadPlacementV1,
@@ -47,13 +47,37 @@ function chart(t, slot, overrides = {}) {
 	return renderSessionAdmission(slot, [approved, overrides], work, helm);
 }
 
+function protectedInstallation(home) {
+	const state = join(home, ".local/state/agent-infra");
+	const ack = join(state, "ack");
+	const deployer = join(state, "deployer");
+	const helm = join(home, "helm");
+	mkdirSync(ack, { recursive: true, mode: 0o700 });
+	mkdirSync(deployer, { mode: 0o700 });
+	mkdirSync(join(helm, ".git"), { recursive: true, mode: 0o700 });
+	const kubeconfig = join(ack, "test-installer.config");
+	const gitConfig = join(helm, ".git/config");
+	const knownHosts = join(deployer, "known_hosts");
+	writeFileSync(kubeconfig, "fixture config", { mode: 0o600 });
+	writeFileSync(
+		gitConfig,
+		'[remote "origin"]\nurl = git@deployment.example.invalid:team/helm.git\n',
+		{ mode: 0o600 },
+	);
+	writeFileSync(knownHosts, "fixture host trust", { mode: 0o600 });
+	writeFileSync(join(deployer, "helm-deploy-key"), "fixture key", {
+		mode: 0o600,
+	});
+	return { ack, kubeconfig, helm, gitConfig, knownHosts };
+}
+
 test("the CLI isolates canonical Git reads and redacts raw command failures", (t) => {
 	const work = realpathSync(mkdtempSync(join(tmpdir(), "preview-git-source-")));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
-	const kubeconfig = join(work, "installer.config");
+	const protectedFiles = protectedInstallation(work);
+	const { kubeconfig } = protectedFiles;
 	const approval = join(work, "approval.json");
 	const observed = join(work, "observed");
-	writeFileSync(kubeconfig, "", { mode: 0o600 });
 	writeFileSync(
 		approval,
 		JSON.stringify({
@@ -63,7 +87,6 @@ test("the CLI isolates canonical Git reads and redacts raw command failures", (t
 			privateSha: "c".repeat(40),
 			namespaceUid: randomUUID(),
 			installationId: randomUUID(),
-			installer: "approved-installer",
 			branch: "approved-candidate",
 			prepareAttempt: "6174177/1",
 		}),
@@ -81,10 +104,11 @@ exit 1
 	const result = spawnSync(
 		process.execPath,
 		[
-			fileURLToPath(
-				new URL("../deploy/ack/preview-session-admission.ts", import.meta.url),
-			),
-			"plan",
+			"--input-type=module",
+			"-e",
+			`import { main } from ${JSON.stringify(new URL("../deploy/ack/preview-session-admission.ts", import.meta.url).href)};
+			try { main(["plan", process.argv[1], process.argv[2]], process.env, undefined, process.argv[2]); }
+			catch (error) { console.error(error.message); process.exitCode = 1; }`,
 			approval,
 			work,
 		],
@@ -98,7 +122,7 @@ exit 1
 				GIT_CONFIG_VALUE_0: "https://github.com/",
 				SOURCE_TEST_OBSERVED: observed,
 				AGENT_INFRA_KUBECONFIG: kubeconfig,
-				AGENT_INFRA_HELM_ROOT: work,
+				AGENT_INFRA_HELM_ROOT: protectedFiles.helm,
 			},
 		},
 	);
@@ -122,7 +146,7 @@ exit 1
 test("approved placement produces only the two named objects accepted by the network probe", (t) => {
 	for (const slot of ["p2", "p5"]) {
 		const namespace = "agent-infra-preview-" + slot;
-		const { worker, objects } = chart(t, slot);
+		const { worker, objects } = chart(t, slot, { configuration: { enabled: true } });
 		assert.deepEqual(
 			objects.map(({ apiVersion, kind, metadata }) => [
 				apiVersion,
@@ -177,6 +201,27 @@ test("missing or contradictory Agent/Session placement and unknown fields stop t
 	}
 });
 
+test("the approved operations overlay cannot hide ACS maintenance from the Session parser", (t) => {
+	assert.throws(
+		() =>
+			chart(t, "p2", {
+				worker: { nativeMetadataGateway: { enabled: true } },
+				maintenanceTerminal: {
+					enabled: true,
+					compute: "acs",
+					image: "example.invalid/maintenance@sha256:" + "1".repeat(64),
+					storageClass: "rwx",
+					tokenSecretName: "maintenance",
+					consumerImage: "example.invalid/maintenance@sha256:" + "1".repeat(64),
+					publicOrigin: "https://maintenance.example.invalid",
+					sshHost: "maintenance.example.invalid",
+					sshHostKeySecretName: "maintenance-ssh",
+				},
+			}),
+		/SESSION_PLACEMENT_UNPROVEN/u,
+	);
+});
+
 const key = "agent-infra.agora.io/";
 const group = "admissionregistration.k8s.io";
 const resources = [
@@ -192,11 +237,11 @@ function installation(t, slot = "p2", scenario = {}) {
 	const out = join(work, "plan");
 	mkdirSync(out, { mode: 0o700 });
 	const approval = join(work, "approval.json");
-	const kubeconfig = join(work, "installer.config");
-	writeFileSync(kubeconfig, "", { mode: 0o600 });
+	const protectedFiles = protectedInstallation(work);
+	const { kubeconfig } = protectedFiles;
 	const env = {
 		AGENT_INFRA_KUBECONFIG: kubeconfig,
-		AGENT_INFRA_HELM_ROOT: work,
+		AGENT_INFRA_HELM_ROOT: protectedFiles.helm,
 	};
 	const request = {
 		slot,
@@ -205,7 +250,6 @@ function installation(t, slot = "p2", scenario = {}) {
 		privateSha: "c".repeat(40),
 		namespaceUid: randomUUID(),
 		installationId: randomUUID(),
-		installer: "approved-installer",
 		branch: "reviewed-candidate",
 		prepareAttempt: "6174177/1",
 		...scenario.request,
@@ -219,7 +263,8 @@ function installation(t, slot = "p2", scenario = {}) {
 	const name = namespace + "-session-eci";
 	const clusterUid = randomUUID();
 	const state = {
-		identity: request.installer,
+		identity: "approved-installer",
+		access: [],
 		remote: request.privateSha,
 		cluster: clusterUid,
 		writes: [],
@@ -264,12 +309,34 @@ function installation(t, slot = "p2", scenario = {}) {
 			installationId: request.installationId,
 		}),
 		[`agent-infra/values-${slot}.yaml`]: () => state.approvedValues,
-		[`agent-infra/values-generic-chart-${slot}.yaml`]: () => ({
-			secretFixture: "never print this input",
-		}),
+		[`agent-infra/values-generic-chart-${slot}.yaml`]: () => ({}),
+		[`agent-infra/environments/${slot}/certificate.json`]: () =>
+			state.certificate ?? {},
 	};
 	function run(program, args, input) {
 		if (program === "helm") return helm(args);
+		if (program === "gh") {
+			const [runId, attempt] = request.prepareAttempt.split("/");
+			assert.deepEqual(args, [
+				"api",
+				"--hostname",
+				"github.com",
+				`repos/AgoraIO-Extensions/agent-infra/actions/runs/${runId}/attempts/${attempt}`,
+			]);
+			const repository = { full_name: "AgoraIO-Extensions/agent-infra" };
+			return JSON.stringify({
+				status: "completed",
+				conclusion: state.prepareConclusion ?? "success",
+				id: Number(runId),
+				run_attempt: Number(attempt),
+				repository,
+				head_repository: repository,
+				path: ".github/workflows/deploy-preview.yml",
+				event: "workflow_dispatch",
+				head_branch: "main",
+				display_title: `deploy-preview | ${slot} | deploy`,
+			});
+		}
 		if (program === "git") {
 			const [replace, cd, root, op, ...rest] = args;
 			assert.deepEqual([replace, cd], ["--no-replace-objects", "-C"]);
@@ -283,8 +350,22 @@ function installation(t, slot = "p2", scenario = {}) {
 					) {
 						return "d".repeat(40) + "\trefs/heads/main\n";
 					}
-					assert.equal(rest[1], "ssh://git@git.agoralab.co/ai/helm.git");
+					assert.equal(
+						rest[1],
+						"ssh://git@deployment.example.invalid/team/helm.git",
+					);
 					return state.remote + "\trefs/heads/main\n";
+				case "config":
+					assert.deepEqual(rest, [
+						"--no-includes",
+						"--file",
+						protectedFiles.gitConfig,
+						"--get-all",
+						"remote.origin.url",
+					]);
+					return (
+						state.origin ?? "git@deployment.example.invalid:team/helm.git\n"
+					);
 				case "rev-parse":
 					return rest[0] === "HEAD" ? request.executorSha : realpathSync(root);
 				case "status":
@@ -331,6 +412,26 @@ function installation(t, slot = "p2", scenario = {}) {
 				assert(state.namespace, "NotFound");
 				return JSON.stringify(state.namespace);
 			}
+			if (resource === "secret") {
+				assert.equal(objectName, slot + "-certificate-backup");
+				assert.deepEqual(args.slice(6, 9), [
+					"-n",
+					"agent-infra-preview-control",
+					"-o",
+				]);
+				assert.match(args[9], /^go-template=/u);
+				return [
+					"Secret",
+					"Opaque",
+					clusterUid,
+					"8",
+					"",
+					slot,
+					state.replacement ? JSON.stringify(state.replacement) : "",
+				].join("|");
+			}
+			if (state.readUnavailable && state.writes.length)
+				throw new Error("readback unavailable");
 			assert(resources.map((value) => value + "." + group).includes(resource));
 			assert.equal(objectName, name);
 			const object = state.objects.get(resource.split(".")[0]);
@@ -349,9 +450,14 @@ function installation(t, slot = "p2", scenario = {}) {
 			assert.equal(attr.group, group);
 			assert(resources.includes(attr.resource));
 			assert.equal(attr.name, attr.verb === "update" ? name : undefined);
+			state.access.push(attr);
 			return JSON.stringify({
 				...object,
-				status: { allowed: attr.resource !== state.denied },
+				status: {
+					allowed:
+						attr.resource !== state.denied &&
+						!(state.denyCreate && attr.verb === "create"),
+				},
 			});
 		}
 		assert.deepEqual(args.slice(4), [
@@ -366,7 +472,6 @@ function installation(t, slot = "p2", scenario = {}) {
 		assert.equal(object.metadata.namespace, undefined);
 		const kind =
 			object.kind === "MutatingAdmissionPolicy" ? resources[0] : resources[1];
-		if (state.fail === kind) throw new Error("write did not commit");
 		if (verb === "replace") {
 			const previous = state.objects.get(kind);
 			assert.equal(object.metadata.uid, previous.metadata.uid);
@@ -392,17 +497,20 @@ function installation(t, slot = "p2", scenario = {}) {
 	return {
 		state,
 		request,
+		protectedFiles,
+		out,
 		plan() {
 			const planned = main(
 				["plan", approval, out],
 				{ ...env, ...scenario.env },
 				run,
+				work,
 			);
 			planDigest = planned.planSha256;
 			return planned;
 		},
 		install(explicitDigest = planDigest) {
-			return main(["install", out, explicitDigest], env, run);
+			return main(["install", out, explicitDigest], env, run, work);
 		},
 	};
 }
@@ -414,7 +522,10 @@ test("installs only the named pair and reads back the same plan without another 
 		assert.equal(prepared.state, "planned");
 		assert.deepEqual(state.writes, []);
 		assert.deepEqual(install(), { ...prepared, state: "supplied" });
+		state.denyCreate = true;
+		state.access.length = 0;
 		assert.deepEqual(install(), { ...prepared, state: "supplied" });
+		assert.deepEqual(state.access, []);
 		assert.deepEqual(
 			state.writes,
 			resources.map((resource) => ["create", resource]),
@@ -422,22 +533,97 @@ test("installs only the named pair and reads back the same plan without another 
 	}
 });
 
-test("retries a partial install with a lost policy reply and a failed binding", (t) => {
+test("resumes from an acknowledged policy after a read failure before binding", (t) => {
 	const { plan, install, state } = installation(t);
 	const approvedPlan = plan();
-	state.lose = resources[0];
-	assert.throws(install, /did not receive acknowledgment/u);
+	state.readUnavailable = true;
+	assert.throws(install, /readback unavailable/u);
 	assert.deepEqual(state.writes, [["create", resources[0]]]);
-	delete state.lose;
-	state.fail = resources[1];
-	assert.throws(install, /write did not commit/u);
-	assert.deepEqual(state.writes, [["create", resources[0]]]);
-	delete state.fail;
+	delete state.readUnavailable;
 	assert.deepEqual(install(), { ...approvedPlan, state: "supplied" });
 	assert.deepEqual(
 		state.writes,
 		resources.map((resource) => ["create", resource]),
 	);
+});
+
+test("an unconfirmed first create is never adopted or retried", (t) => {
+	for (const discovered of ["recreated", "missing"]) {
+		const { plan, install, state } = installation(t);
+		plan();
+		state.lose = resources[0];
+		assert.throws(install, /SESSION_ECI_CREATE_UNKNOWN/u);
+		delete state.lose;
+		if (discovered === "recreated") {
+			state.objects.get(resources[0]).metadata.uid = randomUUID();
+		} else {
+			state.objects.delete(resources[0]);
+		}
+		assert.throws(install, /SESSION_ECI_CREATE_UNKNOWN/u);
+		assert.deepEqual(state.writes, [["create", resources[0]]]);
+	}
+});
+
+test("an interrupted local publisher leaves a complete UID receipt or no receipt", (t) => {
+	for (const published of [false, true]) {
+		const { plan, install, out, state } = installation(t);
+		const approvedPlan = plan();
+		const target = join(out, resources[0] + ".uid");
+		const stagedLink = join(out, "interrupted-stage");
+		const original = fs.linkSync;
+		const interruption = new Error("local publisher interrupted");
+		const mock = t.mock.method(fs, "linkSync", (staged, destination) => {
+			if (destination !== target) return original(staged, destination);
+			assert.deepEqual(JSON.parse(readFileSync(staged, "utf8")), {
+				planId: approvedPlan.planSha256,
+				uid: state.objects.get(resources[0]).metadata.uid,
+			});
+			assert.equal(fs.existsSync(target), false);
+			if (published) {
+				original(staged, target);
+				original(staged, stagedLink);
+			}
+			throw interruption;
+		});
+		syncBuiltinESMExports();
+		try {
+			assert.throws(
+				install,
+				published ? interruption : /SESSION_ECI_CREATE_UNKNOWN/u,
+			);
+		} finally {
+			mock.mock.restore();
+			syncBuiltinESMExports();
+		}
+		assert.equal(fs.existsSync(target), published);
+		assert.deepEqual(state.writes, [["create", resources[0]]]);
+		if (published) {
+			assert.deepEqual(install(), { ...approvedPlan, state: "supplied" });
+		} else {
+			assert.throws(install, /SESSION_ECI_CREATE_UNKNOWN/u);
+			assert.deepEqual(state.writes, [["create", resources[0]]]);
+		}
+	}
+});
+
+test("the approved plan binds installer identity, kubeconfig and SSH trust on replay", (t) => {
+	for (const field of ["identity", "kubeconfig", "knownHosts", "ambiguous"]) {
+		const { plan, install, state, protectedFiles } = installation(t);
+		plan();
+		if (field === "identity") state.identity = "different-privileged-installer";
+		else if (field === "ambiguous")
+			writeFileSync(join(protectedFiles.ack, "another.config"), "", {
+				mode: 0o600,
+			});
+		else writeFileSync(protectedFiles[field], "changed input");
+		assert.throws(
+			install,
+			field === "knownHosts"
+				? /SESSION_ECI_SOURCE_UNVERIFIED/u
+				: /SESSION_ECI_INSTALLER_UNVERIFIED/u,
+		);
+		assert.deepEqual(state.writes, []);
+	}
 });
 
 test("rejects both writes when either object is unavailable to the installer", (t) => {
@@ -454,6 +640,21 @@ test("rejects wrong source, production, unknown request fields, unauthorized ide
 		[{ approval: { executorSha: "0".repeat(40) } }, {}, /SOURCE_UNVERIFIED/u],
 		[{ approval: { slot: "production" } }, {}, /INPUT_INVALID/u],
 		[{ approval: { manifest: {} } }, {}, /INPUT_INVALID/u],
+		[
+			{ approval: { installer: "unapproved-but-privileged" } },
+			{ identity: "unapproved-but-privileged" },
+			/INPUT_INVALID/u,
+		],
+		[
+			{ env: { AGENT_INFRA_KUBECONFIG: "/different/installer.config" } },
+			{},
+			/INSTALLER_UNVERIFIED/u,
+		],
+		[
+			{},
+			{ origin: "https://unapproved.example.invalid/helm.git" },
+			/SOURCE_UNVERIFIED/u,
+		],
 		[{ env: { GITHUB_ACTIONS: "true" } }, {}, /INSTALLER_UNVERIFIED/u],
 		[{}, { remote: "f".repeat(40) }, /SOURCE_UNVERIFIED/u],
 		[{}, { identity: "github:preview" }, /INSTALLER_UNVERIFIED/u],
@@ -477,7 +678,7 @@ test("an approved plan cannot follow a changed namespace predecessor", (t) => {
 	const { plan, install, state } = installation(t);
 	plan();
 	state.namespace.metadata.annotations[`${key}p2-previous-uid`] = randomUUID();
-	assert.throws(install, /SESSION_ECI_PLAN_CHANGED/u);
+	assert.throws(install, /SESSION_ECI_REPLACEMENT_UNVERIFIED/u);
 	assert.deepEqual(state.writes, []);
 });
 
@@ -514,6 +715,13 @@ test("rejects a same-slot binding with drifted admission rules before creating a
 	assert.deepEqual(state.writes, []);
 });
 
+test("a replacement namespace with no bound successor proof cannot authorize either write", (t) => {
+	const { plan, state } = installation(t);
+	state.namespace.metadata.annotations[key + "p2-previous-uid"] = randomUUID();
+	assert.throws(plan, /SESSION_ECI_REPLACEMENT_UNVERIFIED/u);
+	assert.deepEqual(state.writes, []);
+});
+
 test("a prepared replacement rebinds only the approved predecessor objects at their exact revision", (t) => {
 	const original = installation(t);
 	original.plan();
@@ -527,6 +735,24 @@ test("a prepared replacement rebinds only the approved predecessor objects at th
 	replacement.state.objects = structuredClone(original.state.objects);
 	replacement.state.namespace.metadata.annotations[key + "p2-previous-uid"] =
 		original.request.namespaceUid;
+	const { request, state } = replacement;
+	const [runId, attempt] = request.prepareAttempt.split("/");
+	state.replacement = {
+		slot: "p2",
+		namespace: state.namespace.metadata.name,
+		oldUid: original.request.namespaceUid,
+		installationId: request.installationId,
+		sourceSha: request.sourceSha,
+		branchSha256: createHash("sha256").update(request.branch).digest("hex"),
+		runId,
+		attempt,
+	};
+	assert.throws(replacement.plan, /SESSION_ECI_REPLACEMENT_UNVERIFIED/u);
+	state.replacement.newUid = request.namespaceUid;
+	state.prepareConclusion = "failure";
+	assert.throws(replacement.plan, /SESSION_ECI_REPLACEMENT_UNVERIFIED/u);
+	delete state.prepareConclusion;
+	state.denyCreate = true;
 	const approvedPlan = replacement.plan();
 
 	const originalVersion = replacement.state.objects.get(resources[1]).metadata
