@@ -53,9 +53,14 @@
 `agent-infra/` 环境目录。它验证两份生产 values，通过原 stdin 协议向临时目录的
 同一渲染模块交付材料。安装器和子进程按明确路径使用原工具检出已安装的 `yaml`，
 依赖缺失会拒绝渲染。Helm 使用准备结果中的 `chart` 路径，安装前调用
-`requireUnchanged()` 复核原工具检出。安装器结束后清理临时目录。
-应用源码和镜像继续由原发布回执和冻结 App 工作树固定。旧 chart 的无 Eval
-默认缓存计划沿用原冻结输入。
+`requireUnchanged()` 复核原工具检出和本次选择的 App。安装器结束后清理临时目录。
+
+自动发布已选择 publication ID 时，沿用 `AGENT_INFRA_RELEASE_FILE` 并通过
+`AGENT_INFRA_SOURCE_WORKTREE` 提供原发布回执所选的 App 检出。安装准备核对
+发布回执、App 的 `HEAD` 和工作树，从该提交的 Git blob 读取 Worker companion。
+它写入两份环境 values 之后的生成值，和正式执行器的保护层产生相同的 Worker 配置。
+使用通用 chart 的缓存计划从渲染结果读取 Worker 实际挂载的配置 Secret，用于核对采集器看到的文件。
+旧 chart 的无 Eval 默认缓存计划沿用原冻结输入。
 
 Secret 安装准入在原具名范围内额外核对专用对象。目标使用获准声明，每个保留 revision
 分别使用自身的 `helm get values` 和 `helm get manifest` 重建。对已存在的专用 Secret，

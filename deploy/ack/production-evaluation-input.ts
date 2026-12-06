@@ -13,6 +13,7 @@ const field = "evaluation-storage-runtime-v1";
 const runtimeKey = "runtime.json";
 const bindingFile = "evaluation-storage-binding";
 const runtimeFile = "evaluation-storage-runtime.json";
+const workerCompanion = "template-publication.mjs";
 const maxRuntimeBytes = 1024;
 const maxEncodedBytes = 4 * Math.ceil(maxRuntimeBytes / 3);
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
@@ -115,7 +116,7 @@ function evaluationYamlLocation() {
 }
 
 /** The generated values are the only Helm layer allowed to supply a production Eval binding. */
-export function requireProductionEvaluationEnvironmentValues(root: string) {
+export function requireProductionEvaluationEnvironmentValues(root: string, reserveWorkerCompanion = false) {
 	const yaml = evaluationYamlLocation();
 	try {
 		const { parseDocument }: typeof import("yaml") = requireFromRenderer(yaml);
@@ -125,6 +126,8 @@ export function requireProductionEvaluationEnvironmentValues(root: string) {
 			const values: unknown = doc.toJS();
 			if (values === null) continue;
 			if (!object(values) || hasUnapprovedEvaluationValues(values)) throw new Error();
+			if (reserveWorkerCompanion && object(values.configuration) && object(values.configuration.worker) &&
+				Object.hasOwn(values.configuration.worker, workerCompanion)) throw new Error();
 		}
 	} catch {
 		throw new Error("DEPLOY_EVALUATION_ENVIRONMENT_INVALID");
@@ -167,6 +170,47 @@ export function readProductionEvaluationInput(reference: ProductionEvaluationRef
 
 const chartSource = "deploy/ack/chart";
 const rendererSource = "deploy/ack/production-evaluation-input.ts";
+const workerCompanionSource = `${chartSource}/files/${workerCompanion}`;
+
+export function productionPublicationWorkerValues(bytes: Buffer | string) {
+	const encoded = (typeof bytes === "string" ? Buffer.from(bytes) : bytes).toString("base64");
+	return { configuration: { worker: { [workerCompanion]: encoded } } };
+}
+
+function installerGit(root: string, ...args: string[]) {
+	const result = spawnSync("git", ["--no-optional-locks", "--no-replace-objects", "-C", root, ...args], {
+		timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
+	});
+	if (result.status !== 0 || result.error) throw new Error();
+	return result.stdout;
+}
+
+function readInstallerPublicationApp(env: NodeJS.ProcessEnv) {
+	const root = env.AGENT_INFRA_SOURCE_WORKTREE;
+	const releaseFile = env.AGENT_INFRA_RELEASE_FILE;
+	// Legacy and unselected publication renders can use the chart without an App companion.
+	if (!root || !releaseFile) return;
+	try {
+		const release: unknown = JSON.parse(readFileSync(releaseFile, "utf8"));
+		if (!isAbsolute(root) || realpathSync(root) !== root || !object(release) || !object(release.source) ||
+			release.source.repository !== "AgoraIO-Extensions/agent-infra" || typeof release.source.sha !== "string" ||
+			!/^[a-f0-9]{40}$/u.test(release.source.sha)) throw new Error();
+		const sha = release.source.sha;
+		const git = (...args: string[]) => installerGit(root, ...args);
+		if (git("rev-parse", "--show-toplevel").toString().trim() !== root || git("rev-parse", "HEAD").toString().trim() !== sha ||
+			git("status", "--porcelain", "--untracked-files=all").length) throw new Error();
+		const entry = git("ls-tree", sha, "--", workerCompanionSource).toString().trim();
+		const file = join(root, workerCompanionSource);
+		if (!entry && !lstatSync(file, { throwIfNoEntry: false })) return { release };
+		const blob = /^100(?:644|755) blob ([a-f0-9]{40})\t/u.exec(entry)?.[1];
+		if (!blob || realpathSync(file) !== file || !lstatSync(file).isFile()) throw new Error();
+		const bytes = git("cat-file", "blob", blob);
+		if (!bytes.equals(readFileSync(file))) throw new Error();
+		return { release, bytes };
+	} catch {
+		throw new Error("DEPLOY_EVALUATION_INSTALLER_APP_SOURCE_INVALID");
+	}
+}
 
 function readProductionEvaluationInstallerSource(env: NodeJS.ProcessEnv) {
 	try {
@@ -176,13 +220,7 @@ function readProductionEvaluationInstallerSource(env: NodeJS.ProcessEnv) {
 		const chart = realpathSync(chartPath);
 		const root = resolve(chart, "../../..");
 		const renderer = join(root, rendererSource);
-		const git = (...args: string[]) => {
-			const result = spawnSync("git", ["--no-optional-locks", "--no-replace-objects", "-C", root, ...args], {
-				encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
-			});
-			if (result.status !== 0 || result.error) throw new Error();
-			return result.stdout.trim();
-		};
+		const git = (...args: string[]) => installerGit(root, ...args).toString().trim();
 		if (chart !== join(root, chartSource) || resolve(chartPath) !== chart ||
 			realpathSync(renderer) !== renderer ||
 			(env.AGENT_INFRA_EVALUATION_RENDERER_MODULE !== undefined &&
@@ -218,10 +256,43 @@ export function requireProductionEvaluationInstallerSource(env: NodeJS.ProcessEn
 	return { chart, renderer, sha };
 }
 
+type RenderedConfigurationSecret = {
+	apiVersion?: string;
+	kind?: string;
+	metadata?: { name?: string; namespace?: string };
+	type?: string;
+	immutable?: boolean;
+	data?: Record<string, string>;
+};
+type RenderedWorker = {
+	spec?: { template?: { spec?: {
+		containers?: Array<{ volumeMounts?: Array<{ name?: string; subPath?: string }> }>;
+		volumes?: Array<{ name?: string; secret?: { secretName?: string } }>;
+	} } };
+};
+
+function cachePlanWorkerConfiguration(documents: readonly (RenderedConfigurationSecret | null)[],
+	worker: RenderedWorker, namespace: string) {
+	const volumeName = "worker-configuration";
+	const pod = worker.spec?.template?.spec;
+	if (!pod?.containers?.some(container => container.volumeMounts?.some(mount =>
+		mount.name === volumeName && mount.subPath === workerCompanion))) return;
+	// The collector hashes mounted files, including Helm's generated publication configuration.
+	const name = pod.volumes?.find(volume => volume.name === volumeName)?.secret?.secretName;
+	const secrets = documents.filter(doc => doc?.apiVersion === "v1" && doc.kind === "Secret" &&
+		doc.metadata?.name === name && (doc.metadata?.namespace ?? namespace) === namespace);
+	const secret = secrets[0];
+	if (!name || secrets.length !== 1 || secret?.type !== "Opaque" || secret.immutable !== true ||
+		!secret.data?.[workerCompanion] || !secret.data["configuration.mjs"])
+		throw new Error("CACHE_WORKER_CONFIGURATION_CHANGED");
+	return secret.data;
+}
+
 /** The trusted installer must import this module from the private directory it prepared from Git. */
 export function prepareProductionEvaluationInstallation(directory: string, env: NodeJS.ProcessEnv = process.env) {
 	const sourceEnv = { ...env };
 	const source = readProductionEvaluationInstallerSource(sourceEnv);
+	const app = readInstallerPublicationApp(sourceEnv);
 	const renderer = join(directory, "production-evaluation-input.ts");
 	const chart = join(directory, "chart");
 	try {
@@ -241,12 +312,18 @@ export function prepareProductionEvaluationInstallation(directory: string, env: 
 	} catch {
 		throw new Error("DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID");
 	}
-	const requireUnchanged = () => requireProductionEvaluationInstallerSource(sourceEnv);
+	const requireUnchanged = () => {
+		const tools = requireProductionEvaluationInstallerSource(sourceEnv);
+		if (!isDeepStrictEqual(readInstallerPublicationApp(sourceEnv), app))
+			throw new Error("DEPLOY_EVALUATION_INSTALLER_APP_SOURCE_INVALID");
+		return tools;
+	};
 	return {
 		chart,
+		cachePlanWorkerConfiguration,
 		renderValues(appRoot: string, args: readonly string[]) {
 			requireUnchanged();
-			return renderProductionInstallationValues(appRoot, args, { chart, renderer }, sourceEnv, requireUnchanged);
+			return renderProductionInstallationValues(appRoot, args, { chart, renderer }, sourceEnv, requireUnchanged, app);
 		},
 		requireUnchanged,
 	};
@@ -265,8 +342,9 @@ function readInstallerInput(reference: ProductionEvaluationReference, kubeconfig
 
 /** The existing installer and cache-plan renderers receive the same stdin protocol as Plan/Apply. */
 function renderProductionInstallationValues(root: string, args: readonly string[],
-	source: { chart: string; renderer: string }, env: NodeJS.ProcessEnv, requireUnchanged: () => void) {
-	requireProductionEvaluationEnvironmentValues(root);
+	source: { chart: string; renderer: string }, env: NodeJS.ProcessEnv, requireUnchanged: () => void,
+	app: ReturnType<typeof readInstallerPublicationApp>) {
+	requireProductionEvaluationEnvironmentValues(root, !app?.bytes?.length);
 	let reference: ProductionEvaluationReference | undefined;
 	try {
 		const manifest = JSON.parse(readFileSync(join(root, ".secrets/prod/secrets.json"), "utf8"));
@@ -293,6 +371,14 @@ function renderProductionInstallationValues(root: string, args: readonly string[
 				role[bindingFile] === binding && role[runtimeFile] === input?.runtime)) throw new Error();
 		} else if (roles.some(role => object(role) && (Object.hasOwn(role, bindingFile) || Object.hasOwn(role, runtimeFile)))) throw new Error();
 		if (!reference && hasUnapprovedEvaluationValues(values)) throw new Error();
+		if (app && !isDeepStrictEqual(values.deploymentRelease, app.release)) throw new Error();
+		const worker = roles[1];
+		if (app?.bytes?.length) {
+			if (!object(worker)) throw new Error();
+			Object.assign(worker, productionPublicationWorkerValues(app.bytes).configuration.worker);
+			return `${JSON.stringify(values)}\n`;
+		}
+		if (object(worker) && Object.hasOwn(worker, workerCompanion)) throw new Error();
 	} catch {
 		throw new Error("DEPLOY_EVALUATION_INSTALLER_RENDER_FAILED");
 	}

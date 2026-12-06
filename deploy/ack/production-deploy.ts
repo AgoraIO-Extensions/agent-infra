@@ -17,7 +17,7 @@ import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretB
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
-import { legacyProductionEvaluationMaterial, productionEvaluationReference, readProductionEvaluationInput, requireProductionEvaluationEnvironmentValues, requireProductionEvaluationRender,
+import { legacyProductionEvaluationMaterial, productionEvaluationReference, productionPublicationWorkerValues, readProductionEvaluationInput, requireProductionEvaluationEnvironmentValues, requireProductionEvaluationRender,
 	requireStagedProductionEvaluation, type ProductionEvaluationReceipt, type ProductionEvaluationReference } from "./production-evaluation-input.ts";
 import type { ForwardReceipt } from "./production-publication-forward.ts";
 import type { AdministratorPublicationState } from "./production-publication-admin-prepare.ts";
@@ -1277,9 +1277,7 @@ function connect(context: Context): void {
 			const publication = git(["show", checkoutSha + ":" + path]);
 			if (publication) {
 				const values = join(context.work, "publication-worker-values.json");
-				writeFileSync(values, JSON.stringify({
-					configuration: { worker: { "template-publication.mjs": Buffer.from(publication).toString("base64") } },
-				}), { mode: 0o600 });
+				writeFileSync(values, JSON.stringify(productionPublicationWorkerValues(publication)), { mode: 0o600 });
 				context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = values;
 			}
 		}
