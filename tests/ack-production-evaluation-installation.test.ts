@@ -14,10 +14,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { parseAllDocuments } from "yaml";
+import * as installation from "../deploy/ack/production-evaluation-input.ts";
 import { productionChartValues } from "./fixtures/ack-chart-values.ts";
 import { renderAckChart } from "./support/ack-chart.ts";
-
-import * as installation from "../deploy/ack/production-evaluation-input.ts";
 
 const modulePath = new URL(
 	"../deploy/ack/production-evaluation-input.ts",
@@ -27,17 +26,17 @@ const namespace = "agent-infra";
 const runtimeSecretName = "agent-infra-evaluation-storage";
 const bindingId = "83cc63cf-9876-4413-82d1-e35dc40c5236";
 const raw = Buffer.from(
-	JSON.stringify(
+	`${JSON.stringify(
 		{
 			schemaVersion: 1,
 			namespace,
 			bindingId,
-			accessKeyId: "eval-" + "1".repeat(32),
+			accessKeyId: `eval-${"1".repeat(32)}`,
 			secretAccessKey: Buffer.alloc(32, 23).toString("base64url"),
 		},
 		null,
 		2,
-	) + "\n",
+	)}\n`,
 );
 const encoded = raw.toString("base64");
 const reference = {
@@ -48,7 +47,7 @@ const reference = {
 	sha256: createHash("sha256").update(raw).digest("hex"),
 };
 const chartFixture = productionChartValues();
-const image = "fixture.invalid/scanner@sha256:" + "1".repeat(64);
+const image = `fixture.invalid/scanner@sha256:${"1".repeat(64)}`;
 const baseline = {
 	...chartFixture,
 	agentVersion: "1.0.0",
@@ -85,7 +84,7 @@ test("the installer renderer uses the pinned tool checkout independently of the 
 	const queryLog = join(root, "reads");
 	const fixture = join(root, "fixture");
 	writeFileSync(queryLog, "");
-	writeFileSync(fixture, "6a6651b9-2bd9-4324-8138-3ce4ee9a5236\n" + encoded);
+	writeFileSync(fixture, `6a6651b9-2bd9-4324-8138-3ce4ee9a5236\n${encoded}`);
 	writeFileSync(
 		join(shell, "kubectl"),
 		`#!/bin/sh
@@ -161,7 +160,7 @@ process.stdout.write(JSON.stringify(values));
 		AGENT_INFRA_KUBECONFIG: "fixture-kubeconfig",
 		EVAL_TEST_QUERY_LOG: queryLog,
 		EVAL_TEST_FIXTURE: fixture,
-		PATH: shell + ":" + process.env.PATH,
+		PATH: `${shell}:${process.env.PATH}`,
 	};
 	assert.equal(
 		requireProductionEvaluationInstallerSource(env).renderer,
@@ -261,7 +260,7 @@ process.stdout.write(JSON.stringify(values));
 		);
 		assert.throws(
 			() => renderProductionInstallationValues(app, [], env),
-			new RegExp("^Error: DEPLOY_EVALUATION_" + code + "$", "u"),
+			new RegExp(`^Error: DEPLOY_EVALUATION_${code}$`, "u"),
 		);
 	}
 	writeFileSync(fixture, "6a6651b9-2bd9-4324-8138-3ce4ee9a5236\n");
@@ -273,7 +272,7 @@ process.stdout.write(JSON.stringify(values));
 		() => renderProductionInstallationValues(app, [], env),
 		/^Error: DEPLOY_EVALUATION_INPUT_MISSING$/u,
 	);
-	writeFileSync(fixture, "6a6651b9-2bd9-4324-8138-3ce4ee9a5236\n" + encoded);
+	writeFileSync(fixture, `6a6651b9-2bd9-4324-8138-3ce4ee9a5236\n${encoded}`);
 	assert.throws(
 		() =>
 			renderProductionInstallationValues(app, [], {
