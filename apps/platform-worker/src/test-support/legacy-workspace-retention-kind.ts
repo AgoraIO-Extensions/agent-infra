@@ -43,7 +43,7 @@ export async function seedRetainedWorkspaceFromRuntime(input: {
 			resources: { requests: { storage: "1Gi" } },
 		},
 	});
-	const pod = await client.create<V1Pod>({
+	await client.create<V1Pod>({
 		apiVersion: "v1",
 		kind: "Pod",
 		metadata: { namespace: allocation.namespace, name: seedPod },
@@ -109,7 +109,9 @@ export async function seedRetainedWorkspaceFromRuntime(input: {
 		child.stdin.on("error", reject);
 		child.stdin.end(stdout);
 	});
-	await client.delete(pod);
+	const seeded = await client.read<V1Pod>("Pod", seedPod);
+	assert(seeded);
+	await client.delete(seeded);
 	await execFile("kubectl", [
 		...kubeArgs,
 		"wait",
