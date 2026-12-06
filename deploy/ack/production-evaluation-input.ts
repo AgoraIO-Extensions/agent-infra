@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
 const namespace = "agent-infra";
@@ -143,16 +144,16 @@ export function readProductionEvaluationInput(reference: ProductionEvaluationRef
 	return { ...verifyInput(reference, encoded), receipt: { ...reference, sourceUid } };
 }
 
-/** The manual production tools use the approved checkout, independently of the frozen App. */
-export function requireProductionEvaluationInstallerSource(env: NodeJS.ProcessEnv = process.env) {
+const chartSource = "deploy/ack/chart";
+const rendererSource = "deploy/ack/production-evaluation-input.ts";
+
+function readProductionEvaluationInstallerSource(env: NodeJS.ProcessEnv) {
 	try {
 		const chartPath = env.AGENT_INFRA_CHART_DIR ?? "";
 		const sha = env.AGENT_INFRA_PRODUCTION_EXECUTOR_SHA ?? "";
 		if (!isAbsolute(chartPath) || !/^[a-f0-9]{40}$/u.test(sha)) throw new Error();
 		const chart = realpathSync(chartPath);
 		const root = resolve(chart, "../../..");
-		const chartSource = "deploy/ack/chart";
-		const rendererSource = "deploy/ack/production-evaluation-input.ts";
 		const renderer = join(root, rendererSource);
 		const git = (...args: string[]) => {
 			const result = spawnSync("git", ["--no-optional-locks", "--no-replace-objects", "-C", root, ...args], {
@@ -171,7 +172,7 @@ export function requireProductionEvaluationInstallerSource(env: NodeJS.ProcessEn
 		// Helm reads ignored files and follows symlinks. Bind its entire chart and the renderer to the approved tree.
 		if (git("ls-files", "--others", "--", chartSource)) throw new Error();
 		const files = git("ls-tree", "-rz", sha, "--", chartSource, rendererSource).split("\0").filter(Boolean);
-		const paths = new Set<string>();
+		const contents = new Map<string, Buffer>();
 		for (const entry of files) {
 			const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/su.exec(entry);
 			if (!match) throw new Error();
@@ -181,13 +182,53 @@ export function requireProductionEvaluationInstallerSource(env: NodeJS.ProcessEn
 			const bytes = readFileSync(file);
 			const actual = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 			if (actual !== expected) throw new Error();
-			paths.add(path!);
+			contents.set(path!, bytes);
 		}
-		if (!paths.has(rendererSource) || !paths.has(join(chartSource, "Chart.yaml"))) throw new Error();
-		return { chart, renderer, sha };
+		if (!contents.has(rendererSource) || !contents.has(join(chartSource, "Chart.yaml"))) throw new Error();
+		return { root, chart, renderer, sha, contents };
 	} catch {
 		throw new Error("DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID");
 	}
+}
+
+/** Check the manual tools' approved checkout independently of the frozen App. */
+export function requireProductionEvaluationInstallerSource(env: NodeJS.ProcessEnv = process.env) {
+	const { chart, renderer, sha } = readProductionEvaluationInstallerSource(env);
+	return { chart, renderer, sha };
+}
+
+/** The trusted installer must import this module from the private directory it prepared from Git. */
+export function prepareProductionEvaluationInstallation(directory: string, env: NodeJS.ProcessEnv = process.env) {
+	const sourceEnv = { ...env };
+	const source = readProductionEvaluationInstallerSource(sourceEnv);
+	const renderer = join(directory, "production-evaluation-input.ts");
+	const chart = join(directory, "chart");
+	try {
+		const location = lstatSync(directory);
+		const module = lstatSync(renderer);
+		if (!location.isDirectory() || (location.mode & 0o077) !== 0 || realpathSync(directory) !== directory ||
+			fileURLToPath(import.meta.url) !== renderer || !module.isFile() || (module.mode & 0o077) !== 0 ||
+			!readFileSync(renderer).equals(source.contents.get(rendererSource)!)) throw new Error();
+		mkdirSync(chart, { mode: 0o700 });
+		for (const [path, bytes] of source.contents) {
+			if (path === rendererSource) continue;
+			const file = join(chart, path.slice(chartSource.length + 1));
+			mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+			writeFileSync(file, bytes, { flag: "wx", mode: 0o400 });
+		}
+		symlinkSync(join(source.root, "node_modules"), join(directory, "node_modules"), "dir");
+	} catch {
+		throw new Error("DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID");
+	}
+	const requireUnchanged = () => requireProductionEvaluationInstallerSource(sourceEnv);
+	return {
+		chart,
+		renderValues(appRoot: string, args: readonly string[]) {
+			requireUnchanged();
+			return renderProductionInstallationValues(appRoot, args, { chart, renderer }, sourceEnv, requireUnchanged);
+		},
+		requireUnchanged,
+	};
 }
 
 function readInstallerInput(reference: ProductionEvaluationReference, kubeconfig: string | undefined, env = process.env) {
@@ -202,8 +243,8 @@ function readInstallerInput(reference: ProductionEvaluationReference, kubeconfig
 }
 
 /** The existing installer and cache-plan renderers receive the same stdin protocol as Plan/Apply. */
-export function renderProductionInstallationValues(root: string, args: string[], env: NodeJS.ProcessEnv = process.env) {
-	const source = requireProductionEvaluationInstallerSource(env);
+function renderProductionInstallationValues(root: string, args: readonly string[],
+	source: { chart: string; renderer: string }, env: NodeJS.ProcessEnv, requireUnchanged: () => void) {
 	requireProductionEvaluationEnvironmentValues(root);
 	let reference: ProductionEvaluationReference | undefined;
 	try {
@@ -218,7 +259,7 @@ export function renderProductionInstallationValues(root: string, args: string[],
 		input: input?.runtime, encoding: "utf8", timeout: 60_000, maxBuffer: 128 * 1024 * 1024,
 		stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
 	});
-	requireProductionEvaluationInstallerSource(env);
+	requireUnchanged();
 	try {
 		if (result.status !== 0 || result.error) throw new Error();
 		const values: unknown = JSON.parse(result.stdout);

@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import * as installation from "../deploy/ack/production-evaluation-input.ts";
 import { productionChartValues } from "./fixtures/ack-chart-values.ts";
@@ -67,7 +68,7 @@ const baseline = {
 	operations: { enabled: true, configurationSecret: "fixture-operations" },
 };
 
-test("the installer renderer uses the pinned tool checkout independently of the frozen App", (t) => {
+test("the installer renderer uses the pinned tool checkout independently of the frozen App", async (t) => {
 	const root = realpathSync(
 		mkdtempSync(join(tmpdir(), "eval-install-source-")),
 	);
@@ -84,6 +85,7 @@ test("the installer renderer uses the pinned tool checkout independently of the 
 	mkdirSync(shell);
 	const declaration = join(app, ".secrets/prod/secrets.json");
 	const queryLog = join(root, "reads");
+	const rendererLog = join(root, "renderer-path");
 	const fixture = join(root, "fixture");
 	writeFileSync(queryLog, "");
 	writeFileSync(fixture, `6a6651b9-2bd9-4324-8138-3ce4ee9a5236\n${encoded}`);
@@ -97,6 +99,10 @@ set -eu
 [ "$9" = -o ]
 case "\${10}" in *evaluation-storage-runtime-v1*) ;; *) exit 1 ;; esac
 printf 'read\n' >> "$EVAL_TEST_QUERY_LOG"
+if [ -f "$EVAL_TEST_DRIFT_TRIGGER" ]; then
+  printf '\n// local edit during source read\n' >> "$EVAL_TEST_ORIGINAL_RENDERER"
+  printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: local-chart-edit-during-source-read\n' > "$EVAL_TEST_ORIGINAL_CHART/templates/local-chart.yaml"
+fi
 cat "$EVAL_TEST_FIXTURE"
 `,
 		{ mode: 0o700 },
@@ -109,16 +115,17 @@ cat "$EVAL_TEST_FIXTURE"
 	writeFileSync(
 		join(app, "scripts/render-values.mjs"),
 		`
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 const { values: flags } = parseArgs({ options: { env: {type:"string"}, "preflight-pending": {type:"boolean"} } });
 if (flags.env !== "prod") throw Error();
+writeFileSync(process.env.EVAL_TEST_RENDERER_LOG, process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE);
 const { renderProductionEvaluationStorage } = await import(pathToFileURL(process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE));
 const values = ${JSON.stringify(baseline)};
 const input = JSON.parse(readFileSync(new URL("../.secrets/prod/secrets.json", import.meta.url)));
 renderProductionEvaluationStorage(values, input, "agent-infra", { executorStdin: true });
-if (process.env.EVAL_TEST_TOOL_DRIFT) appendFileSync(process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE, "\\n// changed");
+if (process.env.EVAL_TEST_TOOL_DRIFT) appendFileSync(process.env.EVAL_TEST_ORIGINAL_RENDERER, "\\n// changed");
 if (process.env.EVAL_TEST_FAIL_RENDERER) { console.error(values); process.exit(3); }
 process.stdout.write(JSON.stringify(values));
 `,
@@ -150,10 +157,7 @@ process.stdout.write(JSON.stringify(values));
 	}
 	const sha = git(tools, "rev-parse", "HEAD");
 	git(tools, "update-ref", "refs/remotes/origin/main", sha);
-	const {
-		requireProductionEvaluationInstallerSource,
-		renderProductionInstallationValues,
-	} = installation;
+	const { requireProductionEvaluationInstallerSource } = installation;
 	const env = {
 		AGENT_INFRA_CHART_DIR: chart,
 		AGENT_INFRA_PRODUCTION_EXECUTOR_SHA: sha,
@@ -162,6 +166,10 @@ process.stdout.write(JSON.stringify(values));
 		AGENT_INFRA_KUBECONFIG: "fixture-kubeconfig",
 		EVAL_TEST_QUERY_LOG: queryLog,
 		EVAL_TEST_FIXTURE: fixture,
+		EVAL_TEST_RENDERER_LOG: rendererLog,
+		EVAL_TEST_DRIFT_TRIGGER: join(root, "drift-trigger"),
+		EVAL_TEST_ORIGINAL_RENDERER: renderer,
+		EVAL_TEST_ORIGINAL_CHART: chart,
 		PATH: `${shell}:${process.env.PATH}`,
 	};
 	assert.equal(
@@ -221,15 +229,34 @@ process.stdout.write(JSON.stringify(values));
 	);
 	mkdirSync(join(tools, "node_modules"));
 	writeFileSync(join(tools, "node_modules/fixture-dependency"), "");
+	symlinkSync(
+		fileURLToPath(new URL("../node_modules/yaml", import.meta.url)),
+		join(tools, "node_modules/yaml"),
+	);
+	const prepare = async (extraEnv = {}) => {
+		const directory = mkdtempSync(join(root, "pinned-"));
+		const pinnedRenderer = join(directory, "production-evaluation-input.ts");
+		const bytes = execFileSync("git", [
+			"-C",
+			tools,
+			"show",
+			`${sha}:deploy/ack/production-evaluation-input.ts`,
+		]);
+		writeFileSync(pinnedRenderer, bytes, { mode: 0o400, flag: "wx" });
+		const pinned = await import(pathToFileURL(pinnedRenderer).href);
+		return pinned.prepareProductionEvaluationInstallation(directory, {
+			...env,
+			...extraEnv,
+		});
+	};
+	const prepared = await prepare();
+	const { renderValues } = prepared;
 	assert.equal(
 		requireProductionEvaluationInstallerSource(env).renderer,
 		renderer,
 	);
 	writeFileSync(declaration, JSON.stringify({ items: {} }));
-	assert.deepEqual(
-		JSON.parse(renderProductionInstallationValues(app, [], env)),
-		baseline,
-	);
+	assert.deepEqual(JSON.parse(renderValues(app, [])), baseline);
 	assert.equal(
 		readFileSync(queryLog, "utf8"),
 		"",
@@ -240,7 +267,7 @@ process.stdout.write(JSON.stringify(values));
 		"evaluationStorage: { enabled: true }\n",
 	);
 	assert.throws(
-		() => renderProductionInstallationValues(app, [], env),
+		() => renderValues(app, []),
 		/DEPLOY_EVALUATION_ENVIRONMENT_INVALID/u,
 	);
 	writeFileSync(join(app, "values-generic-chart-prod.yaml"), "{}\n");
@@ -257,9 +284,7 @@ process.stdout.write(JSON.stringify(values));
 				evaluationStorageInput: { ...reference, enabled },
 			}),
 		);
-		const rendered = JSON.parse(
-			renderProductionInstallationValues(app, [...args], env),
-		);
+		const rendered = JSON.parse(renderValues(app, args));
 		assert.ok(
 			rendered.chartSecrets.items[runtimeSecretName].data["runtime.json"] ===
 				encoded,
@@ -287,12 +312,9 @@ process.stdout.write(JSON.stringify(values));
 		);
 	}
 	assert.equal(readFileSync(queryLog, "utf8"), "read\n".repeat(3));
+	const failingRenderer = await prepare({ EVAL_TEST_FAIL_RENDERER: "1" });
 	assert.throws(
-		() =>
-			renderProductionInstallationValues(app, [], {
-				...env,
-				EVAL_TEST_FAIL_RENDERER: "1",
-			}),
+		() => failingRenderer.renderValues(app, []),
 		/^Error: DEPLOY_EVALUATION_INSTALLER_RENDER_FAILED$/u,
 	);
 	for (const [bad, code] of [
@@ -309,7 +331,7 @@ process.stdout.write(JSON.stringify(values));
 			JSON.stringify({ items: {}, evaluationStorageInput: bad }),
 		);
 		assert.throws(
-			() => renderProductionInstallationValues(app, [], env),
+			() => renderValues(app, []),
 			new RegExp(`^Error: DEPLOY_EVALUATION_${code}$`, "u"),
 		);
 	}
@@ -319,18 +341,44 @@ process.stdout.write(JSON.stringify(values));
 		JSON.stringify({ items: {}, evaluationStorageInput: reference }),
 	);
 	assert.throws(
-		() => renderProductionInstallationValues(app, [], env),
+		() => renderValues(app, []),
 		/^Error: DEPLOY_EVALUATION_INPUT_MISSING$/u,
 	);
 	writeFileSync(fixture, `6a6651b9-2bd9-4324-8138-3ce4ee9a5236\n${encoded}`);
+	const afterLoadDrift = await prepare({ EVAL_TEST_TOOL_DRIFT: "1" });
 	assert.throws(
-		() =>
-			renderProductionInstallationValues(app, [], {
-				...env,
-				EVAL_TEST_TOOL_DRIFT: "1",
-			}),
+		() => afterLoadDrift.renderValues(app, []),
 		/DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID/u,
 	);
+	git(tools, "restore", "deploy/ack/production-evaluation-input.ts");
+	writeFileSync(env.EVAL_TEST_DRIFT_TRIGGER, "");
+	assert.throws(
+		() => renderValues(app, []),
+		/^Error: DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID$/u,
+	);
+	const pinnedRenderer = join(
+		prepared.chart,
+		"..",
+		"production-evaluation-input.ts",
+	);
+	assert.equal(readFileSync(rendererLog, "utf8"), pinnedRenderer);
+	assert.notDeepEqual(readFileSync(renderer), readFileSync(pinnedRenderer));
+	assert.match(
+		execFileSync("helm", ["template", "fixture", chart], { encoding: "utf8" }),
+		/name: local-chart-edit-during-source-read/u,
+	);
+	assert.doesNotMatch(
+		execFileSync("helm", ["template", "fixture", prepared.chart], {
+			encoding: "utf8",
+		}),
+		/name: local-chart-edit-during-source-read/u,
+	);
+	assert.throws(
+		prepared.requireUnchanged,
+		/^Error: DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID$/u,
+	);
+	rmSync(env.EVAL_TEST_DRIFT_TRIGGER);
+	rmSync(extra);
 	writeFileSync(renderer, "dirty");
 	assert.throws(
 		() => requireProductionEvaluationInstallerSource(env),

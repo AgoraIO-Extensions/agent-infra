@@ -43,14 +43,18 @@
 这两个文件只可省略 Eval 或保留默认关闭，生成的 JSON 负责提供部署绑定。旧 `items`、
 角色文件和基准中遗留的完整旧材料均拒绝。无 Eval 声明的普通渲染无需读取保护来源。
 
-手工 `production-secrets`、`production-caches` 与 `production-workloads` 使用
-`renderProductionInstallationValues(appRoot, rendererArgs)`。从已核对的
-`AGENT_INFRA_CHART_DIR` 同目录加载该入口。它核对 `AGENT_INFRA_PRODUCTION_EXECUTOR_SHA`、
-工作树、chart 与渲染模块的实际字节。Chart 目录内的未跟踪文件和符号链接会被拒绝。
-入口验证两份生产 values，并通过原 stdin 协议向同一 renderer
-交付材料。安装器使用 `requireProductionEvaluationInstallerSource()` 在授权写入前复核
-本次渲染所用的工具检出。应用源码与镜像仍由原发布回执和冻结 App 工作树固定。使用 Eval 的手工
-`cache-plan` 使用相同的受保护工具源码，旧 chart 的无 Eval 默认缓存计划沿原冻结输入运行。
+手工 `production-secrets`、`production-caches`、`production-workloads` 与显式使用
+受保护工具的 `cache-plan` 从原批准 Git 提交取出渲染模块，在安装器的私有临时目录
+内首次载入，然后调用 `prepareProductionEvaluationInstallation(directory)`。
+该入口核对 `AGENT_INFRA_PRODUCTION_EXECUTOR_SHA`、工作树及实际字节，拒绝 chart
+内的未跟踪文件和符号链接，并将已核准的 chart 字节复制到同一临时目录。
+
+`renderValues(appRoot, rendererArgs)` 中的 `appRoot` 是私有 Helm 仓库的
+`agent-infra/` 环境目录。它验证两份生产 values，通过原 stdin 协议向临时目录的
+同一渲染模块交付材料。Helm 使用准备结果中的 `chart` 路径，安装前调用
+`requireUnchanged()` 复核原工具检出。安装器结束后清理临时目录。
+应用源码和镜像继续由原发布回执和冻结 App 工作树固定。旧 chart 的无 Eval
+默认缓存计划沿用原冻结输入。
 
 Secret 安装准入在原具名范围内额外核对专用对象。目标使用获准声明，每个保留 revision
 分别使用自身的 `helm get values` 和 `helm get manifest` 重建。对已存在的专用 Secret，
