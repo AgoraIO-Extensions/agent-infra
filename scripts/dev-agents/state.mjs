@@ -426,9 +426,99 @@ export function blockerExpired(record, now = new Date()) {
 	return now.getTime() - Date.parse(record.claimedAt) > ttl * 60_000;
 }
 
+// Built-in blockers carry their condition in the key: `pr-<n>` waits on that
+// PR, `deploy-<target>` is the releaser's record of a failing deploy chain,
+// and `disk` and `github` are global conditions. Every other blocker declares
+// one wait condition (ADR-0062).
+export function builtinBlocker(key) {
+	return (
+		/^pr-\d+$/.test(key) ||
+		/^deploy-(?:production|p[1-5])$/.test(key) ||
+		key === "disk" ||
+		key === "github"
+	);
+}
+
+export const WAIT_CONDITIONS = [
+	"pr:<n>",
+	"issue:<n>",
+	"blocker:<key>",
+	"event",
+];
+// The conditions the patrol cannot read; their owner checks them at checkAt.
+export const TIMED_WAITS = new Set(["person", "event"]);
+// A person's task or an event is first checked this long after it was
+// registered, unless --check-at says otherwise.
+export const CHECK_HOURS = 24;
+const WAIT_HELP = `--wait ${WAIT_CONDITIONS.join("|")}（pr 只指本仓库的 PR，其他仓库的 PR 用 event；event 用 --conclusion 写明在等什么，可加 --check-at <ISO 时间>）`;
+
+// parseWait() reads one --wait value, or returns null when it is none.
+export function parseWait(text) {
+	const value = String(text ?? "").trim();
+	const numbered = /^(pr|issue):#?([1-9]\d*)$/.exec(value);
+	if (numbered)
+		return { kind: numbered[1], [numbered[1]]: Number(numbered[2]) };
+	const blocker = /^blocker:([a-z0-9][a-z0-9._-]{0,80})$/.exec(value);
+	if (blocker) return { kind: "blocker", key: blocker[1] };
+	return value === "event" ? { kind: "event" } : null;
+}
+
+// blockerCondition() is the wait condition a registration declares: none for
+// a built-in key, `person` for a person's task, otherwise the --wait value.
+function blockerCondition(key, { task, wait, conclusion, checkAt, dir }) {
+	const reject = (code, text) => {
+		throw new Error(`${code}: ${text}`);
+	};
+	let condition = null;
+	if (builtinBlocker(key)) {
+		if (wait)
+			reject("STATE_WAIT_BUILTIN", `${key} 的等待条件由 key 决定，不带 --wait`);
+	} else if (task) {
+		if (wait)
+			reject(
+				"STATE_WAIT_PERSON",
+				"人工事项的等待条件是人做完这件事，不带 --wait",
+			);
+		condition = { kind: "person" };
+	} else {
+		condition = parseWait(wait);
+		if (!condition)
+			reject(
+				"STATE_WAIT_INVALID",
+				`${key} 需要 ${WAIT_HELP}；只有 pr-<n>、deploy-<目标>、disk、github 不带 --wait`,
+			);
+		if (condition.kind === "blocker") {
+			if (condition.key === key)
+				reject("STATE_WAIT_INVALID", `${key} 不能等它自己`);
+			if (!existsSync(blockerPath(dir, condition.key)))
+				reject(
+					"STATE_WAIT_BLOCKER_MISSING",
+					`没有卡点 ${condition.key}；可选 ${WAIT_HELP}`,
+				);
+		}
+		if (condition.kind === "event" && !String(conclusion ?? "").trim())
+			reject("STATE_WAIT_INVALID", 'event 需要 --conclusion "<在等什么>"');
+	}
+	if (checkAt === undefined) return condition;
+	if (!TIMED_WAITS.has(condition?.kind))
+		reject("STATE_CHECK_AT_UNUSED", "只有人工事项和 event 带 --check-at");
+	if (!Number.isFinite(Date.parse(checkAt)))
+		reject("STATE_CHECK_AT_INVALID", `${checkAt} 不是 ISO 时间`);
+	return condition;
+}
+
 export function openBlocker(
 	key,
-	{ agent, issue, ask, dir = stateDir(), now = new Date() } = {},
+	{
+		agent,
+		issue,
+		ask,
+		wait,
+		checkAt,
+		conclusion,
+		dir = stateDir(),
+		now = new Date(),
+	} = {},
 ) {
 	ensureDir(join(dir, "blockers"));
 	const path = blockerPath(dir, key);
@@ -442,24 +532,52 @@ export function openBlocker(
 			);
 		assertRedacted(`${task.who} ${task.action}`);
 	}
+	if (conclusion) assertRedacted(conclusion);
+	const condition = blockerCondition(key, {
+		task,
+		wait,
+		conclusion,
+		checkAt,
+		dir,
+	});
+	// A declared condition replaces the previous one; a person's task and an
+	// event are checked again at checkAt.
+	const declared = condition
+		? {
+				wait: condition,
+				status: "waiting",
+				updatedAt: utcNow(now),
+				...(task ? { ask: task } : {}),
+				...(conclusion ? { conclusion } : {}),
+				...(TIMED_WAITS.has(condition.kind)
+					? {
+							checkAt: utcNow(
+								checkAt === undefined
+									? new Date(now.getTime() + CHECK_HOURS * 3_600_000)
+									: new Date(checkAt),
+							),
+						}
+					: {}),
+			}
+		: {};
 	return withLock(dir, `blocker-${key}`, () => {
 		const record = readJson(path, null);
 		const waiter = issue ? issueNumber(issue) : null;
 		if (
 			record &&
 			record.status !== "resolved" &&
-			(task || !blockerExpired(record, now))
+			(condition || !blockerExpired(record, now))
 		) {
 			if (waiter && !record.waiting.includes(waiter))
 				record.waiting.push(waiter);
-			if (task) Object.assign(record, { ask: task, updatedAt: utcNow(now) });
+			Object.assign(record, declared);
 			writeAtomic(path, `${JSON.stringify(record, null, 2)}\n`);
 			return { investigate: false, record };
 		}
 		const next = {
 			key,
 			kind: blockerKind(key),
-			status: task ? "waiting" : "investigating",
+			status: "investigating",
 			investigator: agent || "unknown",
 			claimedAt: utcNow(now),
 			conclusion:
@@ -467,10 +585,10 @@ export function openBlocker(
 			waiting: [
 				...new Set([...(record?.waiting ?? []), ...(waiter ? [waiter] : [])]),
 			],
-			...(task ? { ask: task, updatedAt: utcNow(now) } : {}),
+			...declared,
 		};
 		writeAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
-		return { investigate: !task, record: next };
+		return { investigate: !condition, record: next };
 	});
 }
 
@@ -698,9 +816,13 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs own <issue> --session <id> [--force]            登记负责的主会话
   state.mjs owner <issue>                                   查看负责的主会话及其状态（active、idle、blocked、gone、unknown）
   state.mjs card [--session <id>] [--cwd <dir>]             输出任务卡
-  state.mjs blocker open <key> --agent <name> [--issue <n>] 开始排查或登记在等（key 以 pr-、deploy- 开头，其余为全局卡点）
-  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<做什么>" --reason <irreversible|identity|scope|external>
-                                                            登记人工事项；只有这四种原因可以等人，巡检会推送给用户
+  state.mjs blocker open <pr-<n>|deploy-<目标>|disk|github> --agent <name> [--issue <n>]
+                                                            开始排查或登记在等内置卡点，等待条件由 key 决定
+  state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <ISO 时间>]
+                                                            其余卡点必须声明一个等待条件；pr 只指本仓库的 PR，其他仓库的 PR 用 event；
+                                                            event 要写 --conclusion，到复查时间（缺省 24 小时后）巡检叫回负责会话
+  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<做什么>" --reason <irreversible|identity|scope|external> [--check-at <ISO 时间>]
+                                                            登记人工事项；只有这四种原因可以等人，巡检会推送给用户，并在复查时间叫回负责会话
   state.mjs blocker update <key> <located|waiting|resolved> [--conclusion <text>]
   state.mjs blocker list
   state.mjs notify <issue> <text> [--from <本会话 ID>]        把消息交给该 Issue 的负责会话（代替会话间消息工具；默认取 CODEX_THREAD_ID）`;
@@ -726,6 +848,8 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 		reason: option(args, "--reason"),
 	};
 	const from = option(args, "--from");
+	const wait = option(args, "--wait");
+	const checkAt = option(args, "--check-at");
 	const force = args.includes("--force");
 	const rest = args.filter((value) => value !== "--force");
 	const [command, ...params] = rest;
@@ -752,7 +876,18 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 	else if (command === "card")
 		out(taskCard({ session, cwd: cwd ?? process.cwd() }) || "（无任务卡）");
 	else if (command === "blocker" && params[0] === "open")
-		out(JSON.stringify(openBlocker(params[1], { agent, issue, ask })));
+		out(
+			JSON.stringify(
+				openBlocker(params[1], {
+					agent,
+					issue,
+					ask,
+					wait,
+					checkAt,
+					conclusion,
+				}),
+			),
+		);
 	else if (command === "blocker" && params[0] === "update") {
 		out(
 			JSON.stringify(

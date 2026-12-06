@@ -90,8 +90,13 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 
 - 本仓库的 open PR：超过 12 小时没有动静的 Draft、与 main 冲突或落后超过 20 个提交、正文或评论写明已被替代却未关闭、
   负责会话已归档或找不到。
-- 本地状态中未解决的卡点：PR 卡点按 `pr-blockers.mjs` 重新诊断，部署卡点按 `queue-status.mjs --target` 重新读取。
-  PR 已关闭或没有阻塞项、部署目标最近一次写入成功且没有进行中的写入时标为 resolved；排查超时的提醒等待它的会话。
+- 本地状态中未解决的卡点（见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
+  - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 按 `queue-status.mjs --target` 重新读取，`disk`、`github`
+    按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入成功且没有进行中的写入时标为 resolved；排查超时的提醒等待它的会话。
+  - 其他卡点按登记时声明的等待条件（`--wait`）复查：`pr:<n>`（只指本仓库的 PR，其他仓库的 PR 用 `event`）与 `pr-<n>` 同样判断，
+    `issue:<n>` 在 Issue 关闭时、`blocker:<key>` 在另一个卡点解除时标为 resolved。人工事项与 `event` 到复查时间（`--check-at`，
+    缺省登记后 24 小时）叫回负责会话核对，直到解除或重新登记；距上次叫回不足 24 小时不再叫。
+  - 没有等待条件的卡点不推送给用户，每天唤醒一次它的负责会话补登记。
 - 人工事项（`human-*` 卡点，见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
   - 用户本人的，推送一次。
   - 外部方的，首次推送一次，之后每 72 小时没有更新再推送一次。
