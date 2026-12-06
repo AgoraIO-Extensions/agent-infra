@@ -976,7 +976,15 @@ case "$*" in
     if [[ "\${CORRUPT_BASELINE_READBACK:-}" == 1 ]]; then node -e 'const fs=require("node:fs"), f=process.argv[1], s=JSON.parse(fs.readFileSync(f)); s.data["files.gz"]=require("node:zlib").gzipSync("{}").toString("base64"); fs.writeFileSync(f,JSON.stringify(s));' ${JSON.stringify(clusterBaseline)}; fi ;;
 
   *"auth whoami -o json"*) printf '%s' '{"status":{"userInfo":{"username":"fixture-deployer","groups":["fixture-deploy"]}}}' ;;
-  *"auth can-i get pods/fixture-original-"*|*"auth can-i create pods/fixture-original-"*) echo yes ;;
+  *"auth can-i get pods/fixture-original-"*|*"auth can-i create pods/fixture-original-"*|*"auth can-i get secrets/fixture-original-readable"*) echo yes ;;
+  *"get pods fixture-original-readable --ignore-not-found"*)
+    if [[ ! -f ${JSON.stringify(join(root, "original-pod-removed"))} ]]; then printf 'original-pod-uid\t1\tfixture-original-readable'; fi ;;
+  *"get secrets fixture-original-readable --ignore-not-found"*)
+    if [[ ! -f ${JSON.stringify(join(root, "original-secret-removed"))} ]]; then printf 'original-secret-uid\t1\tfixture-original-readable'; fi ;;
+  *"delete --raw /api/v1/namespaces/agent-infra/pods/fixture-original-readable -f -"*)
+    cat >/dev/null; touch ${JSON.stringify(join(root, "original-pod-removed"))} ;;
+  *"delete --raw /api/v1/namespaces/agent-infra/secrets/fixture-original-readable -f -"*)
+    cat >/dev/null; touch ${JSON.stringify(join(root, "original-secret-removed"))} ;;
   *"get pod fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-probe-pod.json ;;
   *"get pod fixture-original-unavailable -o json"*) exit 1 ;;
   *"get secret fixture-original-readable -o jsonpath="*) printf '%s' original-secret-uid ;;
@@ -2360,6 +2368,8 @@ for (const scenario of [
 	"cancelled",
 	"running",
 	"success-revoked",
+	"history-changed",
+	"history-valid",
 ]) {
 	test(`production CLI guards changed baseline while recovering an original operation (${scenario})`, (t) => {
 		const probeOnly = [
@@ -2368,7 +2378,16 @@ for (const scenario of [
 			"unavailable-last",
 		].includes(scenario);
 		const revokeAfterPlan = scenario === "success-revoked";
-		const h = harness({ acceptance: true, preflightReady: false });
+		const withHistory = scenario.startsWith("history-");
+		const successful = withHistory || revokeAfterPlan;
+		const h = harness({
+			acceptance: true,
+			preflightReady: false,
+			...(withHistory && {
+				historyInput: historyEnvelope,
+				historyManifest: renderHistory(),
+			}),
+		});
 		t.after(h.cleanup);
 		const target = fixtureMeasurementTuple;
 		const unavailable = { ...target, configurationHash: "f".repeat(64) };
@@ -2538,7 +2557,7 @@ for (const scenario of [
 				]),
 			),
 		});
-		const ownership = encode({
+		const ownershipJournal = {
 			schemaVersion: 1,
 			kind: "ack-template-owned-resources",
 			namespace: "agent-infra",
@@ -2553,7 +2572,8 @@ for (const scenario of [
 				["ServiceAccount", resources.account.metadata.uid],
 				["NetworkPolicy", resources.network.metadata.uid],
 			].map(([kind, uid]) => ({ kind, uid, name: podName, state: "created" })),
-		});
+		};
+		const ownership = encode(ownershipJournal);
 		for (const [kind, resource] of Object.entries(resources))
 			writeFileSync(
 				join(h.root, `original-${kind}.json`),
@@ -2561,8 +2581,8 @@ for (const scenario of [
 			);
 		const observation = {
 			hostSessionRef: "original-host",
-			status: probeOnly || revokeAfterPlan ? "completed" : scenario,
-			...(revokeAfterPlan && {
+			status: probeOnly || successful ? "completed" : scenario,
+			...(successful && {
 				success: {
 					completedAt,
 					cursorSha256: "3".repeat(64),
@@ -2613,7 +2633,7 @@ for (const scenario of [
 							generation: 1,
 							authorizationRecordId: "original-authority",
 							runtimeOperationDigest: "a".repeat(43),
-							...(revokeAfterPlan && {
+							...(successful && {
 								success: {
 									configurationRevision: "fixture-revision",
 									modelId: "fixture-model",
@@ -2656,6 +2676,47 @@ for (const scenario of [
 						ref: "original-submission",
 					};
 				}
+				if (withHistory) {
+					const { submission } = entry.attempt;
+					submission.accepted = {
+						hostSessionRef: observation.hostSessionRef,
+						evidenceSha256: "6".repeat(64),
+					};
+					const candidate = encode({
+						sourceCommit: target.appSource,
+						imageDigest: target.imageDigest,
+						executionId: submission.actual.operationId,
+						status: "passed",
+						validUntil: Date.now() + 60_000,
+					});
+					const terminalCapacity = encode({
+						...JSON.parse(Buffer.from(capacity, "base64")),
+						terminalStatus: "completed",
+						submittedAt,
+						completedAt,
+						maximumConcurrentExecutions: 1,
+						modelOperationCount: 1,
+						replyMatched: true,
+					});
+					submission.evidence = {
+						candidate,
+						capacity: terminalCapacity,
+						model: encode({
+							schemaVersion: 1,
+							scope: "isolated-template-real-model",
+							terminalStatus: "completed",
+						}),
+						validation: encode({
+							schemaVersion: 3,
+							executionId: submission.actual.operationId,
+							status: "passed",
+						}),
+						ownership: encode({
+							...ownershipJournal,
+							resources: ownershipJournal.resources.slice(0, 2),
+						}),
+					};
+				}
 				return [measurementTupleKey(tuple), entry];
 			}),
 		);
@@ -2673,11 +2734,11 @@ for (const scenario of [
 		assert.equal(h.run("plan", env), 0, h.receipt().error);
 		assert.equal(
 			h.receipt().preflightReconcileOnly,
-			revokeAfterPlan ? undefined : true,
+			successful ? undefined : true,
 		);
 		assert.equal(
 			h.receipt().preflightRecheckOriginal,
-			revokeAfterPlan ? true : undefined,
+			successful ? true : undefined,
 		);
 		if (revokeAfterPlan)
 			assert.match(
@@ -2688,6 +2749,58 @@ for (const scenario of [
 			h.kubeCalls(),
 			/patch secret production-preflight-results/u,
 		);
+		if (withHistory) {
+			const planned = h.output().match(/^history_receipt_plan=(.*)$/mu)?.[1];
+			assert(planned);
+			const artifact = h.uploadAdministratorPlan();
+			const priorCalls = h.kubeCalls().length;
+			const before = h.resultSecret();
+			const changed = scenario === "history-changed";
+			if (changed) writeFileSync(h.historyMaterial, `${historyEnvelope} `);
+			assert.equal(
+				h.run("apply", {
+					...env,
+					...artifact,
+					PLANNED_HISTORY_RECEIPT: planned,
+					...(changed ? {} : { FAIL_BASELINE_WRITE: "1" }),
+				}),
+				1,
+			);
+			const applyCalls = h.kubeCalls().slice(priorCalls);
+			assert.equal(readFileSync(h.clusterBaseline, "utf8"), baseline);
+			assert.equal(existsSync(h.historyConfigMap), false);
+			assert.ok(
+				!h
+					.calls()
+					.some((call) =>
+						/ prod (?:deploy|preflight(?:-retained)?)$/u.test(call),
+					),
+			);
+			if (changed) {
+				assert.match(h.receipt().error, /DEPLOY_HISTORY_RECEIPT_INVALID/u);
+				assert.doesNotMatch(
+					applyCalls,
+					/delete --raw [^\n]*fixture-original-readable|--field-manager=secret-baseline|patch secret production-preflight-results/u,
+				);
+				assert.deepEqual(h.resultSecret(), before);
+			} else {
+				assert.match(
+					applyCalls,
+					/connection-historical-revocation-receipt-bundle-v1[\s\S]*delete --raw [^\n]*fixture-original-readable[\s\S]*patch secret production-preflight-results[\s\S]*--field-manager=secret-baseline/u,
+				);
+				const saved = JSON.parse(
+					gunzipSync(Buffer.from(h.resultSecret().data[dataField], "base64")),
+				);
+				const cleanup =
+					saved.records[measurementTupleKey(target)].attempt.submission.cleanup;
+				assert.ok(
+					JSON.parse(Buffer.from(cleanup, "base64")).resources.every(
+						(resource) => resource.state === "absent",
+					),
+				);
+			}
+			return;
+		}
 		const artifact = h.uploadAdministratorPlan();
 		assert.equal(
 			h.run("apply", {

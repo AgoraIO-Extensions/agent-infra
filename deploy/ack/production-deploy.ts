@@ -2598,6 +2598,7 @@ async function apply(context: Context): Promise<void> {
 			const preflight = preparation(context);
 			const verifiedPlan = readProductionMeasurementPlan(context, true);
 			if (verifiedPlan?.preflightReconcileOnly) context.receipt.preflightReconcileOnly = true;
+			const history = verifiedPlan?.preflightReconcileOnly ? undefined : await historyReceiptVerifier(context, preflight.manifest);
 			// Reconcile the bound originals before any baseline write, even when Plan observed success.
 			if (verifiedPlan?.preflightRecheckOriginal) context.receipt.preflightRecheckOriginal = true;
 			if (!preflight.ready || verifiedPlan?.preflightRecheckOriginal || verifiedPlan?.preflightReconcileOnly) {
@@ -2606,7 +2607,6 @@ async function apply(context: Context): Promise<void> {
 				if (verifiedPlan?.preflightReconcileOnly)
 					throw new DeployError("DEPLOY_PREFLIGHT_RECONCILE_ONLY", "deployment is outside this recovery Plan");
 			}
-			const history = await historyReceiptVerifier(context, preflight.manifest);
 			let fullManifest: string | undefined;
 			const diff = () => {
 				if (history) {
