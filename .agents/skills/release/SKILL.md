@@ -61,12 +61,11 @@ node scripts/dev-agents/state.mjs blocker list
 
 ## 5. 部署完成后
 
-1. `queue-status --target` 显示最近一次写入成功后，把这次部署覆盖的未关闭 Issue 逐个更新为
-   `state.mjs set <issue> waiting="验收 <目标>" --agent releaser`。带 `acceptance:pending` 关闭的 Issue 不用记，
-   由 Daily 验收会话处理。
+1. `queue-status --target` 显示最近一次写入成功后，把这次部署覆盖的、交付物本身是现场操作的未关闭 Issue 逐个更新为
+   `state.mjs set <issue> waiting="验收 <目标>" --agent releaser`。其他 Issue 的现场 AC 由 Daily 验收会话处理，不用记。
 2. 有卡点记录时执行 `state.mjs blocker update deploy-<目标> resolved --conclusion "<运行编号> 成功"`。
 3. 生产部署或回滚后，用共享信息里的企业微信命令通知用户：版本号、运行编号、覆盖的 Issue。
-4. 交回主会话：列出待验收的未关闭 Issue，由主会话派验收 Agent。
+4. 交回主会话：列出第 1 条记下的 Issue，由主会话派验收 Agent。
 
 ## helm 部署仓库
 

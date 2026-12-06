@@ -29,7 +29,7 @@ Skills 只能细化这些约束。发现需求冲突或验收不明确时，先�
 ## 4. 身份与配置
 
 - `CODEOWNERS` 使用 `@AgoraIO-Extensions/agent-infra-owners` 进行责任路由。人工 Approve 不是
-  合并前置条件，需要的外部验收由对应 owner 完成。
+  合并前置条件；现场 AC 由 Daily 验收会话验证，见 [§10.2](#102-现场-ac-签收与版本回归)。
 - Issue Gate 直接使用 GitHub Actions 原生 job 结果，不调用 Check Run 写接口。
 - `main` 唯一的 required status check 是 GitHub Actions App `15368` 的 `PR Gate`。
   GitHub 另行要求所有 review thread 已解决。看到 `All comments must be resolved` 时，处理并解决相应讨论。
@@ -212,8 +212,8 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
 
 ### 7.4 人工处理标记
 
-自动化不能覆盖真实环境、视觉、权限或外部系统验收时，在 PR 正文写清内容并添加
-`ready-for-human`。该标签表示事后人工处理或验证的可见标记，不触发 workflow，不产生 required
+自动化不能覆盖真实环境、视觉、权限或外部系统验收时，写成主 Issue 的现场 AC（[§5.1](#51-issue-创建与确认)），
+由 Daily 验收会话验证；需要人工处理时在 PR 正文写清内容并添加 `ready-for-human`。该标签表示事后人工处理或验证的可见标记，不触发 workflow，不产生 required
 check，也不会因添加、移除或新 commit 阻塞合并。事后复核记录不改变人工 Approve 的可选性质。
 
 ## 8. 失败处理
@@ -305,10 +305,10 @@ Daily 验收会话是负责人开启、专门执行现场验收的主会话，�
 
 1. 查询 `is:issue is:closed label:acceptance:pending`，回读生产和 p1 的实际运行版本，选出部署版本已包含
    交付提交的现场 AC。
-2. 在生产执行一次 `accept` 冒烟，再派非实现者的验收 Agent 逐项验证。只能在预览验证的现场 AC 在同一轮用 p1
-   验证；p1 未包含所需提交时，先派发布 Agent 部署 main。
+2. 生产当前版本还没有成功的 `accept` 运行、且生产部署队列空闲时，执行一次 `accept` 冒烟；再派非实现者的验收
+   Agent 逐项验证。只能在预览验证的现场 AC 在同一轮用 p1 验证；p1 未包含所需提交时，先派发布 Agent 部署 main。
 3. 通过的 AC 勾选并附证据。失败的 AC 标为「失败，转 #<新 Issue>」：新 Issue 链接原 Issue、部署版本和失败证据，
-   优先级按影响确定，涉及跨用户、跨 Agent 或跨 Connection 隔离时为 `priority:P0`；原 Issue 不重开，
+   优先级按影响确定，涉及隔离、凭据或权限的安全类现场 AC 失败时为 `priority:P0`；原 Issue 不重开，
    是否回滚按[失败处理](#8-失败处理)和 [§10.3](#103-生产部署执行器) 决定。
 4. Issue 的现场 AC 均已通过或转出新 Issue 后，移除 `acceptance:pending`。
 5. 验收中需要人参与的步骤汇总成一条消息发给负责人，写明做什么、在哪做、截止时间。现场 AC 不阻塞任何
@@ -498,7 +498,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   App source 的已验证签名提交从 GitHub API 取得原始签名 payload，重建 commit object 后必须匹配
   请求 SHA；归档索引生成的完整 Git tree 必须匹配该 commit 的 tree，再进入迁移检查与验证。
   不具备可验证签名 payload 的 source 沿用 Git fetch 和 exact HEAD 核对；任何校验失败均拒绝采用。
-  生产 Apply 写入、执行 `verify` 并回读已部署的 Helm revision。业务验收由负责 AC 的主会话单独发起。
+  生产 Apply 写入、执行 `verify` 并回读已部署的 Helm revision。业务验收按 [§10.2](#102-现场-ac-签收与版本回归) 单独发起。
   独立 `accept` 使用当前 deployed revision 的源码和发布回执。生产按 [§10.2](#102-现场-ac-签收与版本回归)
   在 OpenCode、Codex、Claude Code 和 Pi 的固定验收 Agent 上验收。应用身份绑定存于私有部署配置。
   通过正式 API 和已授权审计回读核对 Task 的原应用主体、当前权限、模型完成、持久化回复以及实际运行镜像与发布 digest。

@@ -113,7 +113,7 @@ export function acceptanceCriteriaNotPassed(
 	for (const line of String(issueBody).split("\n")) {
 		const match = /^\s*- \[([ xX])\] \*\*AC-(\d+)/.exec(line);
 		if (!match) continue;
-		if (/^\s*- \[[ xX]\] \*\*AC-\d+[^*]*\*\*\s*（现场）/.test(line)) continue;
+		if (/^\s*- \[[ xX]\] \*\*AC-\d+:\*\*\s*（现场）/.test(line)) continue;
 		const id = Number(match[2]);
 		const passed = status.has(id)
 			? status.get(id) === "pass"

@@ -12,8 +12,9 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 
 读主 Issue 正文的每条 `AC-N`，确定要验哪些、各在什么环境：
 
-- 已关闭、带 `acceptance:pending` 的 Issue：只验标为 `（现场）` 且未勾选的 AC。
+- 已关闭、带 `acceptance:pending` 的 Issue：只验标为 `（现场）`、未勾选、也没有标「失败，转 #」的 AC。
 - 未关闭的 Issue（交付物本身是现场操作）：验全部未勾选的 AC。
+- 派单写明「生产 accept 冒烟」时没有 Issue：跳到第 3 步执行一次生产 `accept`，把运行编号和结论交回主会话。
 
 能在预览槽位验证的用槽位，明确要求生产的用生产。
 
@@ -25,7 +26,8 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 2. 读实际运行版本：
    - 预览：`gh workflow run deploy-preview.yml -f slot=p1 -f command=status`，在运行结果里读 source SHA 与 Helm revision。
    - 生产：`gh workflow run deploy-production.yml -f command=status`，读版本与 Helm revision。
-3. 确认交付 PR 的合入提交在部署版本中：`git merge-base --is-ancestor <合入 SHA> <部署的 source SHA>`。
+3. 有交付 PR 时，确认它的合入提交在部署版本中：`git merge-base --is-ancestor <合入 SHA> <部署的 source SHA>`。
+   没有交付 PR 时（只做现场验证或现场操作的 Issue），按 AC 写明的版本要求核对；AC 没写版本的，以当前部署版本验证并记录版本。
 
 完成条件：部署版本包含所需提交；如果不包含，把 Issue 的本地状态记为「等待部署 <目标>」，交回主会话。
 

@@ -20,16 +20,23 @@
 
 `/deliver daily`：
 
-1. 列出待验项：`gh issue list --state closed --label acceptance:pending --limit 200 --json number,title,body,closedAt`。
-   没有待验项时汇报一句并结束。
-2. 读实际运行版本：按 [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)读生产和 p1。
-   逐项找出交付 PR 的合入提交，分成「生产已包含」「只能在 p1 验且 p1 已包含」「尚未部署」三组。
-3. p1 组里有 Issue 而 p1 不包含所需提交：派 releaser 把 main 部署到 p1，记下运行编号，本轮按已包含的部分继续。
-4. 先派 verifier 在生产执行一次 `accept` 冒烟，再为前两组的每个 Issue 派 verifier，按 acceptance skill 验证。
-5. verifier 报告失败时：按 [SKILL.md 第 6 步](SKILL.md#6-新工作)的格式新开 Issue，正文链接原 Issue、部署版本和失败证据，
-   优先级按影响确定，涉及跨用户、跨 Agent 或跨 Connection 隔离时为 `priority:P0`；原 Issue 有所属地图时挂到同一地图。
-   然后把原 Issue 的该 AC 标为「失败，转 #新 Issue」，原 Issue 不重开。
-6. 汇总给用户：用用户级共享信息里给人的发送命令发一条消息，列出本轮通过、失败（附新 Issue）、尚未部署的数量，
+1. **冒烟**：`node deploy/release/queue-status.mjs --target production` 显示没有进行中或排队的写入，且
+   `gh run list --workflow deploy-production.yml --json displayTitle,conclusion,createdAt` 中最近一次成功的 `deploy` 之后没有成功的
+   `accept` 时，派 verifier 执行一次生产 `accept` 冒烟（派单写明「生产 accept 冒烟」）。队列不空闲时本轮跳过冒烟并在汇总里写明。
+2. **待验项**：`gh issue list --state closed --label acceptance:pending --limit 200 --json number,title,body,closedAt`。
+   每个 Issue 的待验 AC 是标为 `（现场）`、未勾选、也没有标「失败，转 #」的 AC。
+3. **分组**：按 [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)读生产和 p1 的实际运行版本，
+   把每个 Issue 分到下列一组：
+   - **生产**：AC 可在生产验证，且生产版本已包含所需提交；
+   - **p1**：AC 只能在预览验证；
+   - **未部署**：AC 可在生产验证，但生产版本还不包含所需提交。下一轮再看。
+4. **p1 准备**：p1 组里有 Issue 而 p1 版本不包含所需提交时，派 releaser 把 main 部署到 p1。releaser 交回时部署已完成，
+   就在本轮继续验证这些 Issue；仍未完成的留到下一轮。
+5. **验证**：为生产组和已就绪的 p1 组的每个 Issue 派 verifier，按 acceptance skill 验证。
+6. **失败**：verifier 报告失败时，按 [SKILL.md 第 6 步](SKILL.md#6-新工作)的格式新开 Issue，正文链接原 Issue、部署版本和失败证据，
+   按 §10.2 确定优先级；原 Issue 有所属地图时挂到同一地图。然后把原 Issue 的该 AC 标为「失败，转 #新 Issue」，原 Issue 不重开。
+   原 Issue 不再有待验 AC 时，移除 `acceptance:pending`。
+7. **汇总**：用用户级共享信息里给人的发送命令发一条消息，列出冒烟结果，本轮通过、失败（附新 Issue）、未部署的数量，
    以及每个需要用户参与的步骤：做什么、在哪做、截止时间。这些步骤不登记为卡点。
 
 完成条件：每个待验项都有通过、失败转出、等部署或等用户之一的结果，用户已收到本轮汇总。
