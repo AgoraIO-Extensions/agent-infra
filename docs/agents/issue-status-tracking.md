@@ -60,7 +60,7 @@
 
 1. 所有权须结合实际 Issue/PR/文件与负责人直接回复二次核查。历史 Session ID、空 assignee、idle、clean 状态均不释放写权。
 2. session-owned 范围（#3747/#3786）只由原 session 继续；#3553 不在本轮分派、验收或清理中。
-3. 完整开发范围完成后关闭开发 Issue；部分 PR 合入不足以关闭整票。开发 AC 按同版本实际证据勾选，真实外部验收留在明确后续票；父票还需检查自身未完成范围。
+3. 完整开发范围完成后关闭开发 Issue；部分 PR 合入不足以关闭整票。开发 AC 按同版本实际证据勾选，现场 AC 按[工作流 Spec §10.2](../architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)随 Issue 带 `acceptance:pending` 关闭；父票还需检查自身未完成范围。
 4. PR 创建后使用专属后台 watcher。合入后只由一方派发该 PR 的 cleanup，确认活动进程退出并明确交接后再清理；未合入或额外提交保留。
 5. 失败、未运行、环境缺口、诊断通过与正式通过分别记录。受控测试不代签部署、真实 Token、Provider、LDAP、企微或生产 SLO。
 
