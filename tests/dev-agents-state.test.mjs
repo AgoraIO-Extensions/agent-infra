@@ -366,6 +366,18 @@ test("a person blocker must say who does what and why no Agent can", () =>
 
 test("notify hands a message to the owning session, or keeps it as a notice", () =>
 	withDir((dir) => {
+		// The test may itself run inside a Codex session; start without one.
+		const outer = process.env.CODEX_THREAD_ID;
+		delete process.env.CODEX_THREAD_ID;
+		try {
+			notifyCases(dir);
+		} finally {
+			if (outer !== undefined) process.env.CODEX_THREAD_ID = outer;
+		}
+	}));
+
+function notifyCases(dir) {
+	{
 		const target = "11111111-1111-4111-8111-111111111111";
 		const from = "22222222-2222-4222-8222-222222222222";
 		writeFileSync(
@@ -453,4 +465,5 @@ test("notify hands a message to the owning session, or keeps it as a notice", ()
 			() => notifyOwner(4666, "x", { from: "bad id!", dir, send: () => true }),
 			/STATE_NOTIFY_FROM_INVALID/,
 		);
-	}));
+	}
+}
