@@ -1141,3 +1141,42 @@ test("a deployed wait condition is met only when the last deploy's receipt conta
 		run.close();
 	}
 });
+
+test("a failing chain registered by a dispatched Agent reaches the owner of an Issue waiting for that target", async () => {
+	const SUB = "88888888-8888-4888-8888-888888888888";
+	const run = harness({
+		sessions: {
+			[OWNER]: { mtimeMs: Date.now() - HOUR },
+			[SUB]: { mtimeMs: Date.now() - HOUR },
+		},
+		deploy: {
+			p1: {
+				target: "p1",
+				status: "chain-failed",
+				active: [],
+				lastWrite: { run: 77, conclusion: "failure" },
+				failure: { run: 77 },
+				findings: [{ kind: "chain-failed", detail: "最近一次写入 77 失败。" }],
+				deployed: { unknown: "没有成功的 deploy 运行" },
+			},
+		},
+	});
+	try {
+		run.state("own", "811", "--session", OWNER);
+		// The releaser registered the chain without an Issue; #811 waits for
+		// its PR to reach p1.
+		run.stateAs(SUB, "blocker", "open", "deploy-p1", "--agent", "releaser");
+		run.state(
+			...["blocker", "open", "accept-811", "--agent", "main", "--issue", "811"],
+			...["--wait", "deployed:p1:57"],
+		);
+		await run.round();
+		assert.deepEqual(
+			run.notices(OWNER).map((item) => item.key),
+			["blocker-deploy-p1"],
+		);
+		assert.deepEqual(run.messages, []);
+	} finally {
+		run.close();
+	}
+});

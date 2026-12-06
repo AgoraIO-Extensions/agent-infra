@@ -217,15 +217,22 @@ function pullFinding(pull, context, now, { blocker, diagnosis } = {}) {
 
 // registrarSessions() is who hears about a failing deploy chain: the session
 // that registered the blocker when it owns an open Issue, otherwise (a
-// dispatched Agent owns none) the owner of the Issue it registered it for.
+// dispatched Agent owns none) the owner of the Issue it registered it for,
+// otherwise the owner of the first Issue waiting for a PR to reach that target
+// (`deployed:`), so a broken chain always reaches someone who waits on it.
 function registrarSessions(record, context) {
 	const live = (id) => ["active", "idle"].includes(context.sessionStatus(id));
 	const owning = Object.values(context.owners).some(
 		(item) => item?.session === record.session,
 	);
 	if (record.session && owning && live(record.session)) return [record.session];
-	const owner = context.owners[record.registeredFor]?.session;
-	return owner && live(owner) ? [owner] : [];
+	const target = record.key.slice("deploy-".length);
+	const candidates = [
+		record.registeredFor,
+		...context.deployWaiters(target),
+	].map((issue) => context.owners[issue]?.session);
+	const owner = candidates.find((id) => id && live(id));
+	return owner ? [owner] : [];
 }
 
 function waiterSessions(record, context) {
@@ -573,6 +580,17 @@ export function evaluate(snapshot, now = new Date()) {
 		pullsRead: Array.isArray(snapshot.pulls),
 		mergeCommit: snapshot.mergeCommit ?? (() => null),
 		includes: snapshot.includes ?? (() => false),
+		// Issues waiting for a PR to reach a target, oldest blocker first.
+		deployWaiters: (target) =>
+			(snapshot.blockers ?? [])
+				.filter(
+					(record) =>
+						record.status !== "resolved" &&
+						record.wait?.kind === "deployed" &&
+						record.wait.target === target,
+				)
+				.sort((a, b) => Date.parse(a.claimedAt) - Date.parse(b.claimedAt))
+				.flatMap((record) => record.waiting ?? []),
 		deployStatus: snapshot.deployStatus,
 		issueOpen: snapshot.issueOpen ?? (() => undefined),
 		blockerStatus: (key) =>
@@ -1508,8 +1526,8 @@ export async function patrol({
 				return deploys.get(target);
 			};
 			snapshot.pullDiagnosis = (number) => diagnose(github.pullRequest(number));
-			snapshot.mergeCommit = (number) => github.mergeCommit(number);
-			snapshot.includes = (source, commit) => github.includes(source, commit);
+			snapshot.mergeCommit = github.mergeCommit;
+			snapshot.includes = github.includes;
 			snapshot.blockers = listBlockers({ dir });
 			snapshot.deployTargets = targets;
 			try {
