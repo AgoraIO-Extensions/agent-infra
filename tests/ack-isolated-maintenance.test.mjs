@@ -1181,6 +1181,8 @@ for (const mode of [
 	"foreign-resource",
 	"claim-changed",
 	"occupied",
+	"name-collision",
+	"wrong-guard-owner",
 	"terminating-namespace",
 	"target-drift",
 	...extraQualificationPermissions,
@@ -1255,7 +1257,7 @@ for (const mode of [
 				)
 					clock = scope.expiresAt;
 			},
-			name: "ack-preflight-codex-" + owner,
+			name: "ack-preflight-codex-93a7edb2",
 			url: `http://127.0.0.1:${port}`,
 		};
 		const fixture = maintenanceFixture(t, {
@@ -1285,6 +1287,8 @@ for (const mode of [
 		);
 		const beforeClaim = [
 			"occupied",
+			"name-collision",
+			"wrong-guard-owner",
 			"terminating-namespace",
 			"target-drift",
 			...extraQualificationPermissions,
@@ -1298,6 +1302,8 @@ for (const mode of [
 		assert.equal(facts.receiptStatus, expectedStatus);
 		const expectedWrites = {
 			occupied: [],
+			"name-collision": [],
+			"wrong-guard-owner": [],
 			"terminating-namespace": [],
 			"target-drift": [],
 			...Object.fromEntries(
@@ -1330,6 +1336,16 @@ for (const mode of [
 		);
 		if (mode === "terminating-namespace")
 			assert.deepEqual(fixture.secretReads, []);
+		if (["occupied", "name-collision", "wrong-guard-owner"].includes(mode)) {
+			assert.match(
+				logs,
+				mode === "wrong-guard-owner"
+					? /ACK_4405_QUALIFICATION_GUARD_UNVERIFIED/u
+					: /ACK_4405_QUALIFICATION_RESOURCE_OCCUPIED/u,
+			);
+			assert.equal(recoveryWindow.childStarted, undefined);
+			assert(!facts.calls.some((call) => call.verb === "create"));
+		}
 		if (mode === "target-drift") {
 			assert.deepEqual(fixture.secretReads, ["ack4405-maintenance"]);
 			assert.match(logs, /ACK_4405_TARGET_MISMATCH/u);
@@ -1348,6 +1364,11 @@ for (const mode of [
 			assert.equal(recoveryWindow.childStarted, undefined);
 		if (beforeClaim.includes(mode)) return;
 		if (mode === "named-success") {
+			assert.deepEqual(facts.runtimeStartup, {
+				rendered: "accepted",
+				fullUuid: "RUNTIME_CONFIGURATION_INVALID",
+				wrongAgent: "RUNTIME_CONFIGURATION_INVALID",
+			});
 			assert.equal(
 				JSON.parse(fixture.stdout[0]).qualification.receipt,
 				"delivered",
