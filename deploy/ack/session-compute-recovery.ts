@@ -1,0 +1,232 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { parseAllDocuments } from "yaml";
+import {
+	parseWorkloadExecutionCapacityV1,
+	workloadResourceConfigurationHashV1,
+} from "../../packages/platform-core/src/workload-resource-configuration.ts";
+import { configurationMount } from "./configuration-mount.ts";
+import {
+	admittedSessionComputes,
+	codexAcsPlacementV1,
+	observedSessionComputes,
+	readPlatformSessionAdmissionV1,
+	renderedWorkloadPlacementV1,
+} from "./networkpolicy-enforcement.mjs";
+import { matchesTemplateDriverProtocol } from "./paseo-template.mjs";
+import { preflightCapacityInputSha256, profileKey, unpack, type ResultSnapshot } from "./preflight-results.ts";
+import { validateCapacityBindings } from "./workload-capacity.ts";
+
+const profileFile = "execution-capacity-profiles.json";
+const configurationFile = "session-capacity.json";
+const acsPlacement = { compute: "acs", architecture: "amd64" } as const;
+const computePolicy = "-session-network-compute";
+
+function resources(manifest: string) {
+	return parseAllDocuments(manifest).flatMap(document => {
+		assert.equal(document.errors.length, 0);
+		const resource = document.toJSON();
+		return resource?.kind ? [resource] : [];
+	});
+}
+
+const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
+
+/** Use the image and capacity inputs the stored Deployment actually mounts. */
+export function sessionRecoveryDeployment(manifest: string, namespace: string) {
+	const documents = resources(manifest);
+	const workers = documents.filter(doc => doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker");
+	if (workers.length === 0) return;
+	assert.equal(workers.length, 1);
+	const worker = workers[0];
+	const placement = codexAcsPlacementV1(worker, namespace);
+	const session = (placement?.session ?? "eci") as "eci" | "acs";
+	const agent = (placement?.agent ?? "eci") as "eci" | "acs";
+	const admission = admittedSessionComputes(documents, namespace);
+	const writes = documents.filter(doc => [
+		"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding",
+	].includes(doc.kind) && doc.metadata?.name === namespace + computePolicy);
+	return { documents, worker, agent, session, admission, writes };
+}
+
+type SessionDeployment = NonNullable<ReturnType<typeof sessionRecoveryDeployment>>;
+
+export function hasVerifiedPlatformEciAdmission(manifest: string, namespace: string, kubectl: (args: string[]) => string) {
+	try {
+		const admission = readPlatformSessionAdmissionV1(manifest, namespace, kubectl);
+		if (!admission || !isDeepStrictEqual(observedSessionComputes(admission, namespace), ["eci"])) return false;
+		const placement = renderedWorkloadPlacementV1(manifest, namespace, admission);
+		return isDeepStrictEqual(placement.sessionAdmission, ["eci"]);
+	} catch {
+		return false;
+	}
+}
+type ImmutableRelease = {
+	source: { sha: string };
+	manifests: Record<string, { images: Record<string, { digest: string }> }>;
+};
+
+export function readSdkSessionRecoveryConfiguration(
+	deployment: SessionDeployment,
+	namespace: string,
+	release: ImmutableRelease,
+) {
+	const source = release.source.sha;
+	const sdkDigest = release.manifests["templates-amd64"]?.images.codex?.digest;
+	const workerDigest = release.manifests["platform-amd64"]?.images.platformWorker?.digest;
+	assert(/^[a-f0-9]{40}$/u.test(source) && /^sha256:[a-f0-9]{64}$/u.test(sdkDigest ?? ""));
+	assert(/^sha256:[a-f0-9]{64}$/u.test(workerDigest ?? ""));
+	const spec = deployment.worker.spec.template.spec;
+	const workers = spec.containers.filter((candidate: {name: string}) => candidate.name === "platform-worker");
+	assert(workers.length === 1 && workers[0].image.endsWith("/platform-worker@" + workerDigest));
+	const inspected = workerCapacityMount(spec);
+	const secrets = deployment.documents.filter(doc => doc.kind === "Secret" && doc.metadata?.name === inspected.name &&
+		(!doc.metadata.namespace || doc.metadata.namespace === namespace));
+	assert(secrets.length === 1 && secrets[0].immutable === true);
+	const secret = secrets[0];
+	const declaration = Buffer.from(secret.data[configurationFile] ?? "", "base64");
+	assert(declaration.length && declaration.toString("base64") === secret.data[configurationFile]);
+	const policy = JSON.parse(declaration.toString("utf8"));
+	assert(policy.schemaVersion === 1 && !policy.sessionRuntimePlacement && !policy.codexSessionExecutor);
+	return { source, sdkDigest: sdkDigest!, workerDigest, policy, declaration, secret };
+}
+
+function workerCapacityMount(spec: any) {
+	const workers = spec.containers.filter((candidate: {name: string}) => candidate.name === "platform-worker");
+	assert(workers.length === 1);
+	const mount = workers[0].volumeMounts.filter((candidate: {mountPath: string}) => candidate.mountPath === "/var/run/agent-infra/deployment");
+	assert(mount.length === 1 && mount[0].readOnly === true && !mount[0].subPath && !mount[0].subPathExpr);
+	const mounted = spec.volumes.filter((candidate: {name: string}) => candidate.name === mount[0].name);
+	const inspected = configurationMount(spec, "worker");
+	assert(mounted.length === 1 && mounted[0].secret?.secretName === inspected.name && !mounted[0].secret.items &&
+		mounted[0].secret.optional !== true, "SESSION_RECOVERY_MOUNT_DRIFT");
+	return inspected;
+}
+
+type RecoveryConfiguration = ReturnType<typeof readSdkSessionRecoveryConfiguration>;
+
+export type VerifySdkSessionRecoveryAdoption = (source: string, files: ResultSnapshot["files"], sdkDigest: string) => void;
+
+/** Add one preflight target with the same SDK and the opposite permitted Session compute. */
+export function sdkSessionRecoveryMeasurement(input: {
+	manifest: string;
+	namespace: string;
+	release: ImmutableRelease;
+	releaseBinding: { templateId: string; imageDigest: string; driver: string; protocol: string; transport?: string };
+	workerBindings: readonly { templateId: string; imageDigest: string; driver: string; protocol: string; transport?: string }[];
+}) {
+	const { manifest, namespace, release, releaseBinding, workerBindings } = input;
+	const deployment = sessionRecoveryDeployment(manifest, namespace);
+	if (deployment?.agent !== "eci" || !deployment.admission?.includes("eci") ||
+		!deployment.admission.includes("acs")) return;
+	const { policy: base, sdkDigest } = readSdkSessionRecoveryConfiguration(deployment, namespace, release);
+	const candidates = workerBindings.filter(binding => binding.templateId === "codex" && binding.imageDigest === sdkDigest);
+	assert(releaseBinding?.templateId === "codex" && releaseBinding.imageDigest === sdkDigest &&
+		releaseBinding.transport === "paseo-sdk-pod" && matchesTemplateDriverProtocol(releaseBinding) &&
+		candidates.length === 1 && candidates[0]?.transport === releaseBinding.transport &&
+		matchesTemplateDriverProtocol(candidates[0]),
+		"SESSION_RECOVERY_RELEASE_DRIFT");
+	const session = deployment.session === "acs" ? "eci" : "acs";
+	const compute = { agent: deployment.agent, session } as const;
+	const policy = { ...base, ...(session === "acs" && { sessionRuntimePlacement: acsPlacement }) };
+	return { compute, policy, resourceConfigurationHash: workloadResourceConfigurationHashV1(policy) };
+}
+
+/** Both entries share a release digest. Their original resource hashes and evidence remain independent. */
+export function approvedSdkSessionRecoveryCapacity(
+	configuration: RecoveryConfiguration,
+	snapshot: ResultSnapshot,
+	session: "eci" | "acs",
+	verifyAdoption: VerifySdkSessionRecoveryAdoption,
+) {
+	const { source, sdkDigest, policy, declaration, secret } = configuration;
+	assert.equal(snapshot.source, source);
+	assert.equal(snapshot.capacity, preflightCapacityInputSha256(declaration, { agent: "eci", session }));
+	verifyAdoption(source, snapshot.files, sdkDigest);
+	const profilesBytes = snapshot.files[profileKey]!;
+	assert.equal(profilesBytes, secret.data[profileFile], "SESSION_RECOVERY_MOUNT_DRIFT");
+	const contents = JSON.parse(Buffer.from(profilesBytes, "base64").toString("utf8"));
+	assert(contents.schemaVersion === 1 && contents.sourceSha === source && Array.isArray(contents.profiles));
+	const profiles = contents.profiles.map(parseWorkloadExecutionCapacityV1) as ReturnType<typeof parseWorkloadExecutionCapacityV1>[];
+	return Object.fromEntries((["eci", "acs"] as const).map(compute => {
+		const selected = { ...policy, sourceSha: source, ...(compute === "acs" && { sessionRuntimePlacement: acsPlacement }) };
+		const resourceConfigurationHash = workloadResourceConfigurationHashV1(selected);
+		const profile = profiles.find(row => row.imageDigest === sdkDigest &&
+			row.resourceProfileRef === selected.resourceProfileRef &&
+			row.resourceConfigurationHash === resourceConfigurationHash);
+		assert(profile, "SESSION_RECOVERY_CAPACITY_MISSING");
+		const encoded = snapshot.files[`evidence/capacity/${profile.conformanceEvidenceHash}.json`];
+		assert(encoded, "SESSION_RECOVERY_CAPACITY_MISSING");
+		const bytes = Buffer.from(encoded, "base64");
+		validateCapacityBindings([{ source: { kind: "standard", templateId: "codex" } }],
+			[{ templateId: "codex", imageDigest: sdkDigest, transport: "paseo-sdk-pod" }],
+			selected, profiles, new Map([[sdkDigest, bytes]]), compute);
+		const measured = JSON.parse(bytes.toString("utf8"));
+		assert(measured.completedAt <= Date.now(), "SESSION_RECOVERY_CAPACITY_CLOCK_INVALID");
+		if (compute === session) {
+			const preflight = JSON.parse(Buffer.from(snapshot.files["evidence/template-validation/codex/preflight.json"]!, "base64").toString("utf8"));
+			assert(measured.completedAt === preflight.validatedAt && measured.modelOperationCount === preflight.modelOperationCount,
+				"SESSION_RECOVERY_MODEL_EVIDENCE_DRIFT");
+		}
+		return [compute, profile];
+	})) as Record<"eci" | "acs", ReturnType<typeof parseWorkloadExecutionCapacityV1>>;
+}
+
+export function storedSdkSessionRecovery(
+	manifest: string, values: { deploymentPreflightResults?: string }, namespace: string, release: ImmutableRelease,
+	verifyAdoption: VerifySdkSessionRecoveryAdoption,
+) {
+	const deployment = sessionRecoveryDeployment(manifest, namespace);
+	assert(deployment?.admission?.includes("acs") && deployment.admission.includes("eci"));
+	const configuration = readSdkSessionRecoveryConfiguration(deployment, namespace, release);
+	const [snapshot, extra] = unpack(values.deploymentPreflightResults);
+	assert(snapshot && !extra, "SESSION_RECOVERY_CAPACITY_MISSING");
+	const capacity = approvedSdkSessionRecoveryCapacity(configuration, snapshot, deployment.session, verifyAdoption);
+	const writes = [...deployment.writes, configuration.secret, deployment.worker].map(resource =>
+		({ kind: resource.kind as string, name: resource.metadata.name as string, sha256: sha256(JSON.stringify(resource)) }));
+	return { configuration, capacity, writes, manifestSha256: sha256(manifest), archiveSha256: sha256(values.deploymentPreflightResults!) };
+}
+
+export function confirmLiveSdkSessionRecovery(
+	manifest: string,
+	namespace: string,
+	kubectl: (args: string[]) => string,
+) {
+	const expected = sessionRecoveryDeployment(manifest, namespace);
+	assert(expected);
+	const get = (kind: string, name: string) => JSON.parse(kubectl(["get", kind, name, "-o", "json"]));
+	const policy = get("validatingadmissionpolicy", namespace + computePolicy);
+	const binding = get("validatingadmissionpolicybinding", namespace + computePolicy);
+	assert.deepEqual(admittedSessionComputes([policy, binding], namespace), expected.admission);
+	const namedWorker = get("deployment", expected.worker.metadata.name);
+	const expectedSpec = expected.worker.spec.template.spec;
+	const actualSpec = namedWorker.spec.template.spec;
+	assert.deepEqual(codexAcsPlacementV1(namedWorker, namespace), codexAcsPlacementV1(expected.worker, namespace));
+	const mount = workerCapacityMount(expectedSpec);
+	assert.deepEqual(workerCapacityMount(actualSpec), mount);
+	const target = expected.documents.find(doc => doc.kind === "Secret" && doc.metadata.name === mount.name);
+	const secret = get("secret", mount.name);
+	assert(target?.immutable === true && secret.immutable === true);
+	assert.equal(secret.data[profileFile], target.data[profileFile]);
+	assert.equal(secret.data[configurationFile], target.data[configurationFile]);
+}
+
+export function assertSameSdkSessionRecovery(
+	left: RecoveryConfiguration,
+	right: RecoveryConfiguration,
+) {
+	assert(left.source === right.source && left.workerDigest === right.workerDigest && left.sdkDigest === right.sdkDigest &&
+		isDeepStrictEqual(left.policy, right.policy), "SESSION_RECOVERY_RELEASE_DRIFT");
+}
+
+export function assertSameSdkSessionRecoveryBudget(
+	left: ReturnType<typeof approvedSdkSessionRecoveryCapacity>,
+	right: ReturnType<typeof approvedSdkSessionRecoveryCapacity>,
+) {
+	for (const compute of ["eci", "acs"] as const) {
+		const { conformanceEvidenceHash: _leftEvidence, ...expected } = left[compute];
+		const { conformanceEvidenceHash: _rightEvidence, ...actual } = right[compute];
+		assert.deepEqual(actual, expected, "SESSION_RECOVERY_CAPACITY_DRIFT");
+	}
+}
