@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -913,8 +914,28 @@ test("the cold CLI binds the protected key and exact public/private source witho
 		const privateRepo = join(root, "helm");
 		const laneRoot = join(privateRepo, "agent-infra");
 		const tools = join(root, "bin");
-		for (const dir of [inbox, laneRoot, tools])
+		const ambientRepo = join(root, "ambient-repo");
+		const ambientTmp = join(ambientRepo, "tmp");
+		for (const dir of [inbox, laneRoot, tools, ambientTmp])
 			mkdirSync(dir, { recursive: true, mode: 0o700 });
+		execFileSync("git", ["init", "--quiet", ambientRepo]);
+		execFileSync("git", [
+			"-C",
+			ambientRepo,
+			"config",
+			"http.sslVersion",
+			"tlsv1.3",
+		]);
+		assert.equal(
+			execFileSync(
+				"git",
+				["-C", ambientTmp, "config", "--local", "--get", "http.sslVersion"],
+				{
+					encoding: "utf8",
+				},
+			).trim(),
+			"tlsv1.3",
+		);
 		const credentials = "fixture-ssh-secret-never-printed";
 		const keyFile = join(inbox, "input-key");
 		const knownHostsFile = join(inbox, "known-hosts");
@@ -924,6 +945,35 @@ test("the cold CLI binds the protected key and exact public/private source witho
 		const reviewedRegistration = join(inbox, "registration");
 		const repository = "ssh://git@git.agoralab.co/ai/helm.git";
 		const store = join(root, "objects.json");
+		const proxyAuth = "fixture-user:fixture-proxy-secret";
+		const proxy = {
+			https_proxy: `http://${proxyAuth}@lower.fixture.test:8080`,
+			HTTPS_PROXY: "http://upper.fixture.test:8080",
+			all_proxy: "http://fallback-lower.fixture.test:8080",
+			ALL_PROXY: "http://fallback-upper.fixture.test:8080",
+			no_proxy: "lower-bypass.fixture.test",
+			NO_PROXY: "upper-bypass.fixture.test",
+		};
+		const operatorEnv = {
+			...proxy,
+			http_proxy: "http://unsupported.fixture.test:8080",
+			HTTP_PROXY: "http://unsupported.fixture.test:8080",
+			GIT_DIR: join(ambientRepo, ".git"),
+			GIT_CONFIG_COUNT: "1",
+			GIT_CONFIG_KEY_0: "url.https://rewrite.fixture.test/.insteadOf",
+			GIT_CONFIG_VALUE_0: "https://github.com/",
+			GIT_CONFIG_PARAMETERS: "ambient-git-config",
+			GIT_CONFIG_GLOBAL: join(root, "ambient-git-config"),
+			GIT_CONFIG_NOSYSTEM: "0",
+			GIT_TERMINAL_PROMPT: "1",
+			GIT_SSL_NO_VERIFY: "1",
+			GIT_SSL_CAINFO: join(root, "ambient-ca"),
+			CURL_CA_BUNDLE: join(root, "ambient-ca"),
+			GIT_ASKPASS: "ambient-askpass",
+			SSH_ASKPASS: "ambient-askpass",
+			GIT_SSH_COMMAND: "ambient-ssh",
+			GIT_TRACE_CURL: "1",
+		};
 		const key = Buffer.from("fixture-public-key");
 		const data = {
 			root: privateRepo,
@@ -953,7 +1003,9 @@ test("the cold CLI binds the protected key and exact public/private source witho
 		const fixtureScript = `#!${process.execPath}
 const { basename } = require("node:path");
 const { readFileSync, writeFileSync } = require("node:fs");
-const { root, target, legacy, key, slots, credentials, failure, repository, store, browser } = JSON.parse(readFileSync(${JSON.stringify(join(root, "fixture.json"))}));
+const { spawnSync } = require("node:child_process");
+const { root, target, legacy, key, slots, credentials, failure, repository, store, browser, useProxy } = JSON.parse(readFileSync(${JSON.stringify(join(root, "fixture.json"))}));
+const proxy = ${JSON.stringify(proxy)};
 const args = process.argv.slice(2);
 const print = value => process.stdout.write(typeof value === "string" ? value : JSON.stringify(value));
 const find = name => args.indexOf(name);
@@ -964,12 +1016,55 @@ switch (basename(process.argv[1])) {
 		break;
 	case "git": {
 		if (args[0] === "ls-remote") {
-			const remote = args[2] === "reviewed-source" ? process.env.GIT_CONFIG_VALUE_0 : args[2];
-			if (!["reviewed-source", "ssh://git@git.agoralab.co/ai/helm.git"].includes(args[2]))
-				throw new Error("unexpected source");
-			if (remote.startsWith("ssh:") && remote !== repository) throw new Error("wrong SSH source");
-			const sha = remote.startsWith("https:") ? target.publicSource : target.privateSource;
-			print((mode === "wrong-ref" && remote.startsWith("ssh:") ? "0".repeat(40) : sha) + "\\trefs/heads/main");
+			const assert = require("node:assert/strict");
+			const publicRemote = "https://github.com/AgoraIO-Extensions/agent-infra.git";
+			const reviewed = args[2] === "reviewed-source";
+			const remote = reviewed ? process.env.GIT_CONFIG_VALUE_0 : args[2];
+			assert.ok(remote === publicRemote || remote === repository);
+			const isPublic = remote === publicRemote;
+			if (reviewed) {
+				assert.deepEqual(args, ["ls-remote", "--exit-code", "reviewed-source", "refs/heads/main"]);
+				if (isPublic && useProxy) {
+					const git = (command) => spawnSync("git", command, {
+						env: { ...process.env, PATH: ${JSON.stringify(process.env.PATH)} },
+						encoding: "utf8",
+					});
+					const settings = git(["config", "--get", "http.sslVersion"]);
+					assert.equal(settings.status, 1, "Git discovered the caller's repository config");
+					assert.equal(settings.stdout, "");
+					const resolved = git(["ls-remote", "--get-url", "reviewed-source"]);
+					assert.equal(resolved.status, 0, resolved.stderr);
+					assert.equal(resolved.stdout.trim(), publicRemote);
+				}
+				const { PATH, ...gitEnv } = process.env;
+				// macOS can add this variable when launching the fixture interpreter.
+				if (process.platform === "darwin") delete gitEnv.__CF_USER_TEXT_ENCODING;
+				assert.equal(PATH, ${JSON.stringify(tools)});
+				assert.deepEqual(gitEnv, {
+					GIT_DIR: "/dev/null",
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_CONFIG_GLOBAL: "/dev/null",
+					GIT_TERMINAL_PROMPT: "0",
+					GIT_CONFIG_COUNT: "1",
+					GIT_CONFIG_KEY_0: "remote.reviewed-source.url",
+					GIT_CONFIG_VALUE_0: remote,
+					...(isPublic && useProxy ? proxy : {}),
+					...(!isPublic ? {
+						GIT_SSH_COMMAND: ${JSON.stringify(
+							"ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes" +
+								" -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null" +
+								` -o UserKnownHostsFile='${knownHostsFile}' -i '${keyFile}'`,
+						)},
+					} : {}),
+				});
+			}
+			if (isPublic && mode === "proxy-failure") {
+				process.stderr.write("fixture proxy diagnostics " + process.env.https_proxy);
+				process.exit(1);
+			}
+			const wrong = isPublic ? mode === "wrong-public-ref" : mode === "wrong-ref";
+			const sha = isPublic ? target.publicSource : target.privateSource;
+			print((wrong ? "0".repeat(40) : sha) + "\\trefs/heads/main");
 		} else if (args.includes("status")) {
 			print(mode === "dirty" ? " M deploy/ack/preview-input-installation.ts" : "");
 		} else if (args.includes("--show-toplevel")) print(root);
@@ -1123,6 +1218,7 @@ switch (basename(process.argv[1])) {
 					repository: reviewedRepository,
 					key: reviewedKey.toString("base64"),
 					failure,
+					useProxy: source.useProxy,
 				}),
 				{ mode: 0o600 },
 			);
@@ -1154,7 +1250,9 @@ switch (basename(process.argv[1])) {
 					env: {
 						HOME: root,
 						PATH: tools,
+						TMPDIR: ambientTmp,
 						AGENT_INFRA_KUBECONFIG: join(root, "synthetic.ack"),
+						...(source.useProxy ? operatorEnv : {}),
 					},
 				},
 			);
@@ -1167,7 +1265,7 @@ switch (basename(process.argv[1])) {
 				JSON.stringify({ revision: 100, objects: Object.fromEntries(objects) }),
 			);
 			rmSync(planFile, { force: true });
-			const result = launch(slot, "");
+			const result = launch(slot, "", "plan", { useProxy: slot === "p2" });
 			assert.equal(result.status, 0, result.stderr);
 			assert.equal(JSON.parse(result.stdout).slot, slot);
 			assert.equal(result.stdout.includes(credentials), false);
@@ -1176,12 +1274,21 @@ switch (basename(process.argv[1])) {
 			assert.equal(result.stdout.includes("sourceTrustSha256"), false);
 			if (slot === "p2") {
 				const original = readFileSync(store);
+				const approved = readFileSync(planFile);
+				for (const value of [...Object.values(proxy), proxyAuth]) {
+					assert.ok(!result.stdout.includes(value));
+					assert.ok(!approved.includes(value));
+				}
+				assert.equal(result.stderr, "");
 				for (const newSource of [
 					{ repository: "ssh://git@new.fixture.example/ai/helm.git" },
 					{ knownHosts: "new-fixture-host-record" },
 					{ key: Buffer.from("new-fixture-public-key") },
 				]) {
-					const rejected = launch(slot, "", "apply", newSource);
+					const rejected = launch(slot, "", "apply", {
+						...newSource,
+						useProxy: true,
+					});
 					assert.equal(rejected.status, 1);
 					assert.equal(rejected.stdout, "");
 					assert.equal(
@@ -1189,10 +1296,14 @@ switch (basename(process.argv[1])) {
 						"PREVIEW_INPUT_INSTALLATION_SOURCE_INVALID",
 					);
 					assert.deepEqual(readFileSync(store), original);
+					assert.deepEqual(readFileSync(planFile), approved);
 				}
-				const installed = launch(slot, "", "apply");
+				const installed = launch(slot, "", "apply", { useProxy: true });
 				assert.equal(installed.status, 0, installed.stderr);
 				assert.equal(JSON.parse(installed.stdout).state, "installed");
+				assert.equal(installed.stderr, "");
+				for (const value of [...Object.values(proxy), proxyAuth])
+					assert.ok(!installed.stdout.includes(value));
 				p2Installed = readFileSync(store);
 				p2Plan = readFileSync(planFile);
 				writeFileSync(originalDescriptor, readFileSync(descriptorFile), {
@@ -1200,16 +1311,22 @@ switch (basename(process.argv[1])) {
 				});
 			}
 		}
+		const beforeFailures = readFileSync(store);
+		rmSync(planFile);
 		for (const [failure, error] of [
+			["wrong-public-ref", "SOURCE_INVALID"],
+			["proxy-failure", "SOURCE_INVALID"],
 			["wrong-ref", "SOURCE_INVALID"],
 			["wrong-origin", "SOURCE_INVALID"],
 			["dirty", "SOURCE_INVALID"],
 			["forbidden", "ACCESS_DENIED"],
 		]) {
-			const result = launch("p2", failure);
+			const result = launch("p2", failure, "plan", { useProxy: true });
 			assert.equal(result.status, 1);
 			assert.equal(result.stdout, "");
 			assert.equal(result.stderr.trim(), `PREVIEW_INPUT_INSTALLATION_${error}`);
+			assert.deepEqual(readFileSync(store), beforeFailures);
+			assert.equal(existsSync(planFile), false);
 		}
 		const site = {
 			slot: "p2",
@@ -1255,7 +1372,7 @@ switch (basename(process.argv[1])) {
 			},
 		};
 		writeFileSync(store, p2Installed);
-		writeFileSync(planFile, p2Plan);
+		writeFileSync(planFile, p2Plan, { mode: 0o600 });
 		writeFileSync(join(root, "fixture.json"), JSON.stringify(data), {
 			mode: 0o600,
 		});
