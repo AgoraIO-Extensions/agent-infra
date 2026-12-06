@@ -21,7 +21,7 @@ node scripts/dev-agents/state.mjs blocker list
 
 - `queued` 或 `running`：不触发、不取消、不重跑。给在等的 Issue 记一条
   `state.mjs log <issue> "等待 <目标> 下一次部署" --agent releaser`，交回主会话。
-- `chain-failed`：执行 `state.mjs blocker open deploy-<目标> --agent releaser`。返回 `investigate: false` 说明已有人在查，登记后交回；否则进入第 3 步。
+- `chain-failed`：执行 `state.mjs blocker open deploy-<目标> --agent releaser --issue <派你来的 Issue>`；部署链失败由巡检通知派你的主会话。返回 `investigate: false` 说明已有人在查，登记后交回；否则进入第 3 步。
 - `idle` 且有未部署的已合入 PR：进入第 4 步。
 - 最近一次写入成功且还有 Issue 在等：进入第 5 步。
 
