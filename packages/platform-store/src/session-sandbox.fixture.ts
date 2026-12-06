@@ -1,6 +1,7 @@
 import type { AgentManagementWritePlanV1 } from "@agent-infra/platform-core";
 import { drizzle } from "drizzle-orm/postgres-js";
-import postgres from "postgres";
+import type postgres from "postgres";
+import observedPostgres from "./observed-postgres.js";
 import { persistSessionSandboxManagementIntents } from "./session-sandbox-management.js";
 
 export async function persistSessionRestartFixture(
@@ -57,7 +58,7 @@ export async function persistSessionRestartFixture(
 		},
 		idempotency: { key: "restart", requestDigest: "fixture-restart" },
 	};
-	const client = postgres(databaseUrl, { max: 1 });
+	const client = observedPostgres(databaseUrl, { max: 1 });
 	try {
 		await drizzle(client).transaction((tx) =>
 			persistSessionSandboxManagementIntents(tx, plan),

@@ -371,13 +371,16 @@ export async function requestSessionSandboxResume(
 		row.status === "succeeded" || row.status === "retry_scheduled";
 	if (!reopened && !["pending", "processing"].includes(row.status))
 		return false;
-	const [archive] =
-		await transaction`select 1 from platform.session_sandbox_allocations
-		where sandbox_id=${lifecycle.source.sandbox.sandboxId} and checkpoint_state ? 'archive'`;
-	if (!archive)
+	// Older idle-reclaim receipts may only carry the generation. Use the bound allocation.
+	const [allocation] = await transaction<
+		{ sandbox_id: string; archive_pending: boolean }[]
+	>`
+		select sandbox_id, coalesce(checkpoint_state ? 'archive', false) as archive_pending
+		from platform.session_sandbox_allocations where conversation_id=${conversationId}`;
+	if (allocation && !allocation.archive_pending)
 		await reserveSessionSandboxResumeBudgetV1(
 			transaction,
-			lifecycle.source.sandbox.sandboxId,
+			allocation.sandbox_id,
 		);
 	const updated = await transaction`
 		update platform.outbox_items

@@ -28,8 +28,6 @@ export async function persistSessionSandboxManagementIntents(
         and not exists(select 1 from platform.audit_events reclaimed
           where reclaimed.target_type='conversation' and reclaimed.target_id=platform.conversations.id
           and reclaimed.action in ('conversation.workspace.reclamation.started','conversation.workspace.checkpoint.expiration.started'))
-        and not exists(select 1 from platform.session_sandbox_allocations archive
-          where archive.conversation_id=platform.conversations.id and archive.checkpoint_state ? 'archive')
         order by id for update`);
 	for (const { id } of sessions) {
 		const [row] = await transaction.execute<{
@@ -46,9 +44,10 @@ export async function persistSessionSandboxManagementIntents(
 			resource_policy: SessionSandboxSourceV1["policy"];
 			resource_observation: SessionSandboxSourceV1["observation"];
 		}>(
-			sql`select * from platform.session_sandbox_allocations where conversation_id = ${id} for update`,
+			sql`select * from platform.session_sandbox_allocations where conversation_id = ${id}
+				and not coalesce(checkpoint_state ? 'archive', false) for update`,
 		);
-		if (!row) continue; // Never backfill historical Sessions during management.
+		if (!row) continue; // Preserve the in-flight archive or an unallocated historical Session.
 		const sandbox = parseSessionSandboxBindingV1({
 			schemaVersion: 1,
 			sandboxId: row.sandbox_id,
