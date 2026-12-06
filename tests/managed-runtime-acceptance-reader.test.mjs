@@ -184,10 +184,11 @@ test("PostgreSQL snapshots bind scope and registration and cover every accepted 
 	await assert.rejects(readManagedRuntime(reader, scope), /SCOPE_MISMATCH/u);
 	await admin`delete from platform.agent_owners where owner_id = 'second_owner'`;
 
+	let scopeReads = 0;
 	const ownershipChanges = {
 		begin: async (mode, query) => {
 			const result = await reader.begin(mode, query);
-			if (result.current) {
+			if (++scopeReads === 1) {
 				await admin`update platform.agent_owners set owner_id = 'owner_other' where agent_id = ${scope.agentId}`;
 			}
 			return result;
