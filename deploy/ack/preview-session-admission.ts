@@ -449,8 +449,12 @@ function createRejection(error: unknown, resource: string) {
 	const { status, stderr } = error.cause as { status?: unknown; stderr?: unknown };
 	if (status !== 1 || typeof stderr !== "string") return;
 	const responses = [...stderr.matchAll(/^I\d{4} [^\n]*?round_trippers\.go:\d+\] "Response" verb="([^"\n]*)" url=("[^\n]*?") status="([^"\n]*)" headers=</gmu)];
-	const bodies = [...stderr.matchAll(/^I\d{4} [^\n]*?create\.go:\d+\] "Response Body" body=("[^\n]+")$/gmu)];
+	const bodies = [...stderr.matchAll(/^I\d{4} [^\n]*?create\.go:\d+\] "Response Body" body=/gmu)];
 	if (responses.length !== 1 || bodies.length !== 1 || responses[0]!.index >= bodies[0]!.index) return;
+	const entry = bodies[0]!;
+	// The default JSON encoder ends its response with LF, so klog emits a tab-indented block.
+	const body = /^(?:("[^\n]+")|<\n((?:\t[^\n]*\n)+) >)(?=\n|$)/u.exec(stderr.slice(entry.index + entry[0].length));
+	if (!body) return;
 	const [, verb, requestUrl, statusText] = responses[0]!;
 	const code = Number(/^(\d{3}) /u.exec(statusText ?? "")?.[1]);
 	const reason = createRejections.get(code);
@@ -458,7 +462,8 @@ function createRejection(error: unknown, resource: string) {
 	try {
 		const request = new URL(JSON.parse(requestUrl!));
 		if (request.pathname + "?fieldManager=" + request.searchParams.get("fieldManager") !== rawCreate(resource)) return;
-		const result = JSON.parse(JSON.parse(bodies[0]![1]!));
+		const statusBody = body[1] === undefined ? body[2]!.replace(/^\t/gmu, "") : JSON.parse(body[1]);
+		const result = JSON.parse(statusBody);
 		if (result?.apiVersion === "v1" && result.kind === "Status" && result.status === "Failure" &&
 			result.code === code && (result.reason === undefined || result.reason === "" || result.reason === reason)) return code;
 	} catch {

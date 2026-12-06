@@ -665,6 +665,7 @@ async function nativeCreateFailure(
 	bodyCode = httpCode,
 	reason = "Forbidden",
 	message = "fixture API rejected create",
+	trailingLf = true,
 ) {
 	const endpoint =
 		"/apis/" +
@@ -686,7 +687,7 @@ async function nativeCreateFailure(
 					...(reason === null ? {} : { reason }),
 					code: bodyCode,
 					message,
-				}),
+				}) + (trailingLf ? "\n" : ""),
 			);
 		});
 	});
@@ -746,8 +747,15 @@ async function nativeCreateFailure(
 	}
 }
 
-async function assertBindingResumable(t, code, reason, message) {
-	const failure = await nativeCreateFailure(t, code, code, reason, message);
+async function assertBindingResumable(t, code, reason, message, trailingLf) {
+	const failure = await nativeCreateFailure(
+		t,
+		code,
+		code,
+		reason,
+		message,
+		trailingLf,
+	);
 	const { plan, install, state, out } = installation(t);
 	const approvedPlan = plan();
 	state.rejection = { resource: resources[1], error: failure };
@@ -771,6 +779,10 @@ async function assertBindingResumable(t, code, reason, message) {
 }
 test("an API-confirmed binding rejection leaves the same installation plan resumable", async (t) => {
 	await assertBindingResumable(t, 403);
+});
+
+test("a compact quoted API failure body remains resumable", async (t) => {
+	await assertBindingResumable(t, 403, "Forbidden", "compact fixture", false);
 });
 
 test("an admission HTTP 400 without optional reason leaves the same plan resumable", async (t) => {
@@ -798,15 +810,27 @@ test("a verified AlreadyExists response never adopts a same-name foreign binding
 	assert.deepEqual(state.writes, [["create", resources[0]]]);
 });
 
-test("mismatched HTTP and Kubernetes status cannot clear an unknown create", async (t) => {
-	const failure = await nativeCreateFailure(t, 502, 403);
-	const { plan, install, state } = installation(t);
+async function assertBindingRemainsUnknown(t, httpCode, bodyCode) {
+	const failure = await nativeCreateFailure(t, httpCode, bodyCode, null);
+	const { plan, install, state, out } = installation(t);
 	plan();
 	state.rejection = { resource: resources[1], error: failure };
 	assert.throws(install, /SESSION_ECI_CREATE_UNKNOWN/u);
+	assert.equal(
+		fs.existsSync(join(out, resources[1] + ".create-1.rejected")),
+		false,
+	);
 	delete state.rejection;
 	assert.throws(install, /SESSION_ECI_CREATE_UNKNOWN/u);
 	assert.deepEqual(state.writes, [["create", resources[0]]]);
+}
+
+test("an ineligible HTTP 502 cannot clear an unknown create", async (t) => {
+	await assertBindingRemainsUnknown(t, 502, 403);
+});
+
+test("an eligible HTTP 403 with Kubernetes Status 400 cannot clear an unknown create", async (t) => {
+	await assertBindingRemainsUnknown(t, 403, 400);
 });
 
 test("a replacement kubeconfig and its privileged identity cannot authorize a first plan", (t) => {
