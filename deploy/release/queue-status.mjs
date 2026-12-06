@@ -126,7 +126,9 @@ const defaultReader = () => previewArtifactReader(process.env, process.env.GH_TO
 const failedRead = (what, error) => `${what} 读取失败：${String(error instanceof Error ? error.message : error).split("\n")[0].slice(0, 200)}`;
 
 // The readback a preview writer prints as one JSON line at the end of its job
-// log. A run that only prepared a replacement prints no source and no pass.
+// log after reading the deployment back. A run that only prepared a
+// replacement namespace prints a `state` and no Helm revision; it deployed
+// nothing.
 export function previewReadback(text = "") {
 	let found = null;
 	for (const raw of String(text).split("\n")) {
@@ -134,7 +136,8 @@ export function previewReadback(text = "") {
 		if (!line.startsWith("{") || !line.includes('"sourceSha"')) continue;
 		try {
 			const value = JSON.parse(line);
-			if (value.passed === true && /^[0-9a-f]{40}$/.test(value.sourceSha ?? "")) found = value;
+			if (value.passed === true && value.command === "deploy" && value.state === undefined &&
+				Number.isSafeInteger(value.revision) && /^[0-9a-f]{40}$/.test(value.sourceSha ?? "")) found = value;
 		} catch {
 			// Not the readback line.
 		}

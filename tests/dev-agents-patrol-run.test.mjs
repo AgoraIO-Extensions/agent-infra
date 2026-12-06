@@ -985,7 +985,8 @@ test("a failing deploy chain is told to the session that registered it, and ever
 			"--issue",
 			"703",
 		);
-		// A dispatched Agent owns no Issue, so the first waiter's owner hears.
+		// A dispatched Agent owns no Issue, so the owner of the Issue it
+		// registered the chain for hears.
 		run.stateAs(
 			SUB,
 			"blocker",
