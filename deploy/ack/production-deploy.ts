@@ -1170,6 +1170,8 @@ function connect(context: Context): void {
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE;
+	delete context.env.AGENT_INFRA_PREFLIGHT_FORCE_CURRENT;
+	delete context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED;
 	if (readsAcceptance) {
 		const acceptance = value("acceptance.json");
 		if (acceptance) {
@@ -1482,9 +1484,13 @@ function preparation(context: Context) {
 		prepareNetworkPolicyVerifier(context);
 		if (!writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
 	}
-	const status = () => parseStatus(capture(context, process.execPath, [
+	const status = (forceCurrent = false, forceRetained = false) => parseStatus(capture(context, process.execPath, [
 		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status", "--rendered", manifest,
-	], { secret: true }));
+	], { secret: true, env: {
+		...context.env,
+		AGENT_INFRA_PREFLIGHT_FORCE_CURRENT: forceCurrent ? "1" : "0",
+		AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: forceRetained ? "1" : "0",
+	} }));
 	const verifying = context.inputs.command === "verify" || Boolean(context.inputs.resume || context.inputs.publicationPrepare || context.inputs.publicationForward);
 	const archived = unpack(context.livePreflightArchive);
 	const live = context.livePreflight ?? {};
@@ -1535,20 +1541,34 @@ function preparation(context: Context) {
 	const remeasureRetained = !profilesMatch && !usesActiveRecoveryProfiles;
 	const retained = !remeasureRetained && checked.retained;
 	context.receipt.preflight = current && retained ? (selected ? "reuse" : "import") : "required";
-	const measurementTuples = checked.measurementTuples ?? [];
+	const { measurementTuples: ordinaryTuples = [], ...checkedBinding } = checked;
+	let measurementTuples = ordinaryTuples;
 	if (context.inputs.command === "deploy" && !verifying && (!current || !retained)) {
 		const toolSource = context.env.GITHUB_SHA;
 		const toolTree = context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE;
 		if (!toolSource || !sha40.test(toolSource) || !toolTree || !sha40.test(toolTree) ||
-			checked.protectedToolProtocolVersion !== productionPreflightProtocolVersion || !measurementTuples.length)
+			checked.protectedToolProtocolVersion !== productionPreflightProtocolVersion)
 			throw new DeployError("DEPLOY_PREFLIGHT_SOURCE_UNSUPPORTED", "the selected deployment inputs do not bind a protected measurement tool");
+
+		// Local cache validity can survive a change in the independent archive or adoption binding.
+		const { measurementTuples: projectedTuples, ...projectedBinding } = status(!current, remeasureRetained);
+		if (!isDeepStrictEqual(projectedBinding, checkedBinding))
+			throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the measurement projection changed the selected preflight binding");
+		if (!projectedTuples?.length)
+			throw new DeployError("DEPLOY_PREFLIGHT_SOURCE_UNSUPPORTED", "the selected deployment inputs do not bind any protected measurements");
+		measurementTuples = projectedTuples;
 		context.receipt.preflightTool = { sourceSha: toolSource, treeSha: toolTree, protocolVersion: productionPreflightProtocolVersion };
 		const keys = measurementTuples.map(tuple => {
 			if (tuple.appSource !== source) throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "a planned measurement is outside the selected published App");
 			return measurementTupleKey(tuple);
 		}).sort();
-		if (new Set(keys).size !== keys.length)
+		const ordinaryKeys = ordinaryTuples.map(measurementTupleKey);
+		const keySet = new Set(keys);
+		if (keySet.size !== keys.length || new Set(ordinaryKeys).size !== ordinaryKeys.length)
 			throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "duplicate planned measurements");
+		if (ordinaryKeys.some(key => !keySet.has(key)) ||
+			(current && !remeasureRetained && keys.length !== ordinaryKeys.length))
+			throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the measurement projection changed the ordinary selection");
 		context.receipt.preflightMeasurementKeys = keys;
 	}
 	return {
@@ -1567,14 +1587,14 @@ function preparation(context: Context) {
 				capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
 					"--filter", "@agent-infra/platform-worker...", "--filter", "@agent-infra/model-catalog..."], { env, cwd });
 				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "--filter", "@agent-infra/model-catalog...", "run", "build"], { env, cwd });
-				if (remeasureRetained) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
 				if (!current) {
 					admitMeasurement();
 					required(context, "template preflight", ["preflight"]);
 				}
 				if (remeasureRetained || !status().retained) {
 					admitMeasurement();
-					required(context, "retained capacity preflight", ["preflight-retained"]);
+					const retainedEnv = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained ? "1" : "0" };
+					required({ ...context, env: retainedEnv }, "retained capacity preflight", ["preflight-retained"]);
 				}
 				checked = status();
 				if (!checked.sameInstallation || !checked.current || !checked.retained)
