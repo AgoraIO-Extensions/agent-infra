@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 import { parseAllDocuments } from "yaml";
 import { atomicRolloutPeerV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
+import {
+	readProductionEvaluationInput,
+	requireProductionEvaluationRender,
+} from "../deploy/ack/production-evaluation-input.ts";
 import { productionChartValues } from "./fixtures/ack-chart-values.ts";
 import { renderAckChart } from "./support/ack-chart.ts";
 
@@ -71,6 +76,50 @@ function render(input: unknown) {
 		documents.map((doc) => [`${doc.kind}/${doc.metadata.name}`, doc]),
 	);
 }
+
+test("the protected renderer's two phases produce valid Helm resources from one raw input", () => {
+	const { staging, enabled, material } = values();
+	delete (staging.chartSecrets.items as Record<string, unknown>)[
+		runtimeSecretName
+	];
+	const renderer = new URL(
+		"../deploy/ack/production-evaluation-input.ts",
+		import.meta.url,
+	).href;
+	for (const phase of [false, true]) {
+		const reference = {
+			namespace,
+			runtimeSecretName: "agent-infra-evaluation-storage",
+			bindingId: enabled.evaluationStorage.bindingId,
+			sha256: createHash("sha256").update(material).digest("hex"),
+			enabled: phase,
+		} as const;
+		const checked = readProductionEvaluationInput(
+			reference,
+			() => `12345678-1234-4234-8234-123456789010\n${b64(material)}`,
+		);
+		const rendered = execFileSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"--eval",
+				`
+const { renderProductionEvaluationStorage } = await import(process.argv[1]);
+const [values, evaluationStorageInput] = process.argv.slice(2).map(JSON.parse);
+renderProductionEvaluationStorage(values, { items: {}, evaluationStorageInput }, "agent-infra", { executorStdin: true });
+process.stdout.write(JSON.stringify(values));
+`,
+				renderer,
+				JSON.stringify(staging),
+				JSON.stringify(reference),
+			],
+			{ input: b64(material), encoding: "utf8" },
+		);
+		const result = renderAckChart(JSON.parse(rendered), namespace);
+		assert.equal(result.status, 0, result.stderr);
+		requireProductionEvaluationRender(checked, result.stdout, namespace);
+	}
+});
 
 test("Eval reuses the existing MinIO workload and prepares storage ahead of the consumers", () => {
 	const { staging, enabled, material } = values();

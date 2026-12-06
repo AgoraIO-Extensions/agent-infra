@@ -4,6 +4,7 @@ import { brotliCompressSync, brotliDecompressSync, constants as zlib, gzipSync, 
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 
 import { adoptionKeys, profileKey } from "./preflight-results.ts";
+import { productionEvaluationReference } from "./production-evaluation-input.ts";
 
 type Files = Record<string, string>;
 type ChangedFile = { path: string; sha256: string };
@@ -48,6 +49,9 @@ function validateMaterials(files: Files): void {
 	// resolve to a file that we will replace with its verified cluster bytes.
 	try {
 		const manifest = JSON.parse(Buffer.from(files["secrets.json"]!, "base64").toString("utf8"));
+		if (productionEvaluationReference(manifest) &&
+			Object.keys(files).some(path => /^(?:release-config\/[a-f0-9]{40}\/)?config\/(?:api|worker)\/evaluation-storage-(?:binding|runtime\.json)$/u.test(path)))
+			throw new Error();
 		for (const item of Object.values(manifest.items) as { keys: Record<string, unknown> }[]) {
 			for (const path of Object.values(item.keys)) {
 				if (typeof path !== "string" || isAbsolute(path) || !Object.hasOwn(files, normalize(path)))

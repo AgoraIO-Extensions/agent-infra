@@ -15,20 +15,45 @@
 `secretAccessKey`。namespace 和绑定 ID 必须与 Helm 一致。访问 ID 由 `eval-` 和
 16 字节随机数的小写十六进制编码组成。密钥是 32 字节随机数的无填充 base64url 编码。
 由发布者通过现有私有凭据供应链准备这份资料。Hook 用这些材料创建此前不存在
-的专用 MinIO IAM 用户。环境 values 声明 Secret 名称与部署绑定，现有受保护渲染器为每次发布注入材料。
+的专用 MinIO IAM 用户。
+
+## 生产材料与两阶段启用
+
+现有部署材料维护者通过原受保护入口提供
+`agent-infra-deployer/production-deployer` 的固定字段
+`data.evaluation-storage-runtime-v1`。该字段按 Kubernetes 约定保存标准 Base64，
+解码后是原 `runtime.json` 字节，最大 1024 字节。GET 权限仍在整个 Secret 对象上，
+执行器仅处理该固定字段及对象 UID。私有部署仓库的 `.secrets/prod/secrets.json`
+在 `items` 同级保存 `evaluationStorageInput`，字段为：
+
+| 字段 | 值 |
+| --- | --- |
+| `namespace` | `agent-infra` |
+| `runtimeSecretName` | `agent-infra-evaluation-storage` |
+| `bindingId` | 已批准的部署绑定 UUID v4 |
+| `sha256` | 原 `runtime.json` 字节的已批准 SHA-256，64 位小写十六进制 |
+| `enabled` | 首次发布为 `false`，第二次为 `true` |
+
+执行器从已有保护身份读取材料，通过 stdin 传给生产渲染器。Plan 回执只记声明和
+来源对象 UID，Apply 在首次部署写入前复核。私有渲染入口调用
+`renderProductionEvaluationStorage(values, manifest, lane.namespace, { executorStdin: true })`，
+其中模块路径来自受保护执行器设置的 `AGENT_INFRA_EVALUATION_RENDERER_MODULE`。
+生成精确工作负载准入的入口从已固定的受保护公共源码使用同一函数，传既有
+`{ kubeconfig }` 读取固定字段。渲染临时 Helm 文件留在现有受保护发布进程的私有目录，
+执行器留存的预检清单和日志脱敏，凭据不进入版本库、基准归档或下载工件。
 
 首次启用通过两次[受保护生产发布](./PRODUCTION-DEPLOY.md)完成：
 
-1. 在私有部署仓库的 `.secrets/prod/secrets.json` 为专用 Opaque Secret 注册
-   `runtime.json` 及其私有材料路径。保持 Eval 关闭，使用正常发布先应用
-   `chartSecrets` 中的专用 Secret，并确保已有 Skill MinIO 可用。渲染器从私有
-   材料读取字节，生成仅供当次发布使用的配置。
-2. 保留同一 Secret。通过现有 API 和 Worker 私有配置目录投放两份文件：
-   `evaluation-storage-binding` 声明同一个经评审的 UUID，须匹配 Helm 的 `bindingId`；
-   `evaluation-storage-runtime.json` 的字节须与暂存 Secret 的 `runtime.json` 相同。
-   启用 Eval 后再运行正常发布，现有 MinIO 初始化 Job 在应用新的消费者配置前供给 Eval。
-   更新该 Job 的精确发布准入形状后，方可使用启用后的清单。该阶段使用当前已有的
-   Skill MinIO 和已暂存的 Secret。
+1. `enabled: false` 时只生成具名、保留的 Opaque Secret，内含唯一的 `runtime.json`。
+   使用正常发布暂存该材料，确保已有 Skill MinIO 可用。
+2. 保持声明与已采用 Helm revision 的暂存 Secret 一致，将 `enabled` 改为 `true`。
+   渲染器为现有 API 和 Worker 分别加入 `evaluation-storage-binding` 和
+   `evaluation-storage-runtime.json`，后者使用与暂存 Secret 相同的字节。
+   现有 MinIO 初始化 Job 在新消费者上线前核对实际挂载材料并供给存储。
+   更新该 Job 的精确发布准入形状后，方可使用启用后的清单。
+
+生产发布的私有渲染采用、真实材料供应和 Job 准入由发布负责人接续。回滚使用目标 Helm
+revision 已保存的材料，原基准和历史保护继续生效。
 
 启用后的 Job 仅投影两项 MinIO 管理材料和专用 Secret 的 `runtime.json`。
 它从 Pod 元数据取得实际 namespace、部署绑定及目标材料的摘要。Chart 从受保护输入计算
