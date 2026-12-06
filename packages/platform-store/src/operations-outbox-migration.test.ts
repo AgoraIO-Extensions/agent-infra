@@ -6,6 +6,42 @@ import { expect, it } from "vitest";
 import { migratePlatformDatabase } from "./migrate.js";
 import { startPostgresTestDatabase } from "./postgres-test.js";
 
+it("applies the full migration history when this transaction creates the outbox", async () => {
+	const db = await startPostgresTestDatabase("outbox-index-initialization");
+	const sql = postgres(db.databaseUrl, { max: 1 });
+	const folder = await mkdtemp(join(tmpdir(), "outbox-index-initialization-"));
+	try {
+		await cp(
+			resolve(import.meta.dirname, "../../../migrations/platform"),
+			folder,
+			{ recursive: true },
+		);
+		const journal = JSON.parse(
+			await readFile(join(folder, "meta/_journal.json"), "utf8"),
+		);
+		const targetFile = join(folder, "0089_operations_outbox_scope.sql");
+		const original = await readFile(targetFile, "utf8");
+		await writeFile(
+			targetFile,
+			original + "\n--> statement-breakpoint\nselect pg_sleep(0.75);".repeat(3),
+		);
+
+		await migratePlatformDatabase({
+			databaseUrl: db.databaseUrl,
+			migrationsFolder: folder,
+		});
+		const [index] = await sql`select indisvalid from pg_index
+				where indexrelid='platform.outbox_scope_operation_idx'::regclass`;
+		expect(index?.indisvalid).toBe(true);
+		const history = await sql`select id from platform_migrations.history`;
+		expect(history).toHaveLength(journal.entries.length);
+	} finally {
+		await sql.end();
+		await db.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+}, 120_000);
+
 it.each(["lock", "build", "remaining-transaction"] as const)(
 	"rolls back the outbox index and history on %s expiry and allows retry",
 	async (fault) => {

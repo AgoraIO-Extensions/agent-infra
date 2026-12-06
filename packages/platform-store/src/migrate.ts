@@ -120,7 +120,15 @@ export async function migratePlatformDatabase({
 			) {
 				throw new Error("Invalid Platform migration history");
 			}
-			// Bound the entire remaining transaction once the hot outbox index starts.
+			const [outbox] =
+				history.length === 0
+					? await transaction<{ exists: boolean }[]>`
+						select to_regclass('platform.outbox_items') is not null as exists
+					`
+					: [];
+			let createdOutbox = false;
+			// An outbox created here is invisible until commit. Apply the index
+			// budget whenever the migration could hold locks on an existing outbox.
 			let outboxIndexDeadline: number | undefined;
 			const setRemainingBudget = async () => {
 				if (outboxIndexDeadline === undefined) return;
@@ -134,12 +142,21 @@ export async function migratePlatformDatabase({
 			for (const migration of missing) {
 				for (const statement of migration.sql) {
 					if (
+						!createdOutbox &&
 						outboxIndexDeadline === undefined &&
 						statement.includes('CREATE INDEX "outbox_scope_operation_idx"')
 					)
 						outboxIndexDeadline = Date.now() + 2000;
 					await setRemainingBudget();
 					await transaction.unsafe(statement);
+					if (
+						outbox?.exists === false &&
+						migration === migrations[0] &&
+						statement
+							.trimStart()
+							.startsWith('CREATE TABLE "platform"."outbox_items" (')
+					)
+						createdOutbox = true;
 				}
 				await setRemainingBudget();
 				await transaction`insert into platform_migrations.history (hash, created_at)
