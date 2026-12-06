@@ -1117,7 +1117,7 @@ export function openPulls(run = gh) {
 	};
 }
 
-// readIssues() reads the given Issues for ownership in one GraphQL request:
+// readIssues() reads the given Issues for ownership, 50 to a GraphQL request:
 // whether each is open and, for an open Issue, its body, its author and its
 // §5.3 claim comments. gh exits non-zero when one number does not resolve but
 // still prints the rest, so that partial answer is used.
@@ -1125,9 +1125,37 @@ export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
 	const valid = [...new Set(numbers.map(Number))].filter(
 		(number) => Number.isInteger(number) && number > 0,
 	);
-	if (valid.length === 0) return new Map();
+	const issues = new Map();
+	for (let start = 0; start < valid.length; start += ISSUES_PER_READ)
+		for (const item of issueBatch(
+			valid.slice(start, start + ISSUES_PER_READ),
+			run,
+		)) {
+			const open = item.state === "OPEN";
+			if (!open || item.comments === undefined) {
+				issues.set(item.number, { open });
+				continue;
+			}
+			issues.set(item.number, {
+				open,
+				issue: {
+					body: item.body ?? "",
+					user: { type: item.author?.__typename, id: item.author?.databaseId },
+				},
+				comments: claimComments(item.number, item.comments.totalCount, {
+					run,
+					dir,
+				}),
+			});
+		}
+	return issues;
+}
+
+const ISSUES_PER_READ = 50;
+
+function issueBatch(numbers, run) {
 	const [owner, name] = REPOSITORY.split("/");
-	const fields = valid
+	const fields = numbers
 		.map(
 			(number) =>
 				`i${number}:issueOrPullRequest(number:${number}){... on Issue{number state body author{__typename ... on User{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
@@ -1143,7 +1171,16 @@ export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
 		]);
 	} catch (error) {
 		output = error?.stdout?.toString?.() ?? "";
-		if (!output.trim()) throw error;
+		// The command line holds the whole query; report what gh said instead.
+		if (!output.trim())
+			throw new Error(
+				`Issue 读取失败：${
+					String(error?.stderr ?? error?.message ?? error)
+						.split("\n")
+						.find(Boolean)
+						?.slice(0, 200) ?? ""
+				}`,
+			);
 	}
 	// An error body (5xx, secondary rate limit) has no repository; treating it
 	// as "nothing is open" would drop every owner, takeover and wake-up.
@@ -1152,27 +1189,9 @@ export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
 		throw new Error(
 			`Issue 状态读取失败：${String(output).split("\n")[0].slice(0, 200)}`,
 		);
-	const issues = new Map();
-	for (const item of Object.values(repository)) {
-		if (!Number.isInteger(item?.number)) continue;
-		const open = item.state === "OPEN";
-		if (!open || item.comments === undefined) {
-			issues.set(item.number, { open });
-			continue;
-		}
-		issues.set(item.number, {
-			open,
-			issue: {
-				body: item.body ?? "",
-				user: { type: item.author?.__typename, id: item.author?.databaseId },
-			},
-			comments: claimComments(item.number, item.comments.totalCount, {
-				run,
-				dir,
-			}),
-		});
-	}
-	return issues;
+	return Object.values(repository).filter((item) =>
+		Number.isInteger(item?.number),
+	);
 }
 
 // claimComments() returns an Issue's §5.3 claim comments. They are read in

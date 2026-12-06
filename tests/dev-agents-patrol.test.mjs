@@ -672,12 +672,29 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			() =>
 				readIssues([1], {
 					run: () => {
-						throw new Error("network");
+						const error = new Error(
+							"Command failed: gh api graphql -f query=…",
+						);
+						error.stderr = "\nHTTP 502: Bad Gateway\n";
+						throw error;
 					},
 					dir,
 				}),
-			/network/,
+			/^Error: Issue 读取失败：HTTP 502: Bad Gateway$/,
 		);
+		// Many Issues are read 50 to a request.
+		const sizes = [];
+		readIssues(
+			Array.from({ length: 120 }, (_, index) => index + 1),
+			{
+				run: (args) => {
+					sizes.push(args[3].match(/issueOrPullRequest/g).length);
+					return JSON.stringify({ data: { repository: {} } });
+				},
+				dir,
+			},
+		);
+		assert.deepEqual(sizes, [50, 50, 20]);
 		// An error body is not an answer: nothing may be treated as closed.
 		for (const body of [
 			{ message: "Server Error" },
