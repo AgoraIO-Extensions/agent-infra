@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
+import { compileFunction } from "node:vm";
 import { createDeflate, constants as zlibConstants } from "node:zlib";
 import { WebSocketServer } from "ws";
 import {
 	candidateReceiptName,
 	recoveryNamespace,
+	recoveryPublication,
 } from "../../deploy/ack/isolated-recovery-candidate.ts";
 import {
 	qualificationResources,
 	qualificationWindow,
+	readQualificationScope,
 } from "../../deploy/ack/isolated-recovery-qualification.ts";
 
 export function fixtureAdmits(scope, object, dryRun) {
@@ -46,6 +50,80 @@ export function fixtureAdmits(scope, object, dryRun) {
 			),
 		)
 	);
+}
+
+function recoveryRuntimeStartup(pod) {
+	// The deployed Host follows the frozen release, even when main changes.
+	const source = execFileSync(
+		"git",
+		[
+			"show",
+			recoveryPublication.source + ":apps/agent-runtime-host/src/index.ts",
+		],
+		{ encoding: "utf8", cwd: new URL("../..", import.meta.url) },
+	);
+	const check =
+		/^\tconst validationPod =.*?(?=^\tconst candidateValidation =)/msu.exec(
+			source,
+		)?.[0];
+	assert.ok(check);
+	const validate = compileFunction(check + "return templateValidation;", [
+		"environment",
+		"binding",
+		"transport",
+		"sessionScope",
+		"readinessBinding",
+		"runtimeWorkerId",
+		"expectedIssuer",
+		"runtimeConfigurationInvalid",
+	]);
+	const entries = pod.spec.containers.find(
+		(entry) => entry.name === "runtime",
+	).env;
+	const environment = Object.fromEntries(
+		entries.map((entry) => [
+			entry.name,
+			entry.valueFrom?.fieldRef
+				? pod.metadata[entry.valueFrom.fieldRef.fieldPath.split(".")[1]]
+				: entry.value,
+		]),
+	);
+	const verdict = (environment) => {
+		try {
+			assert.equal(
+				validate(
+					environment,
+					environment.AGENT_INFRA_RUNTIME_DRIVER,
+					environment.AGENT_INFRA_RUNTIME_TRANSPORT,
+					environment.AGENT_INFRA_RUNTIME_SESSION_SCOPE,
+					environment.AGENT_INFRA_RUNTIME_READINESS_BINDING,
+					environment.AGENT_INFRA_RUNTIME_WORKER_ID,
+					environment.AGENT_INFRA_RUNTIME_GRANT_ISSUER,
+					() => {
+						throw new Error("RUNTIME_CONFIGURATION_INVALID");
+					},
+				),
+				true,
+			);
+			return "accepted";
+		} catch (error) {
+			if (error.message !== "RUNTIME_CONFIGURATION_INVALID") throw error;
+			return error.message;
+		}
+	};
+	return {
+		rendered: verdict(environment),
+		fullUuid: verdict({
+			...environment,
+			AGENT_INFRA_RUNTIME_TEMPLATE_VALIDATION_POD:
+				"ack-preflight-codex-" +
+				pod.metadata.labels["agent-infra.validation-owner"],
+		}),
+		wrongAgent: verdict({
+			...environment,
+			AGENT_INFRA_RUNTIME_AGENT_ID: "template-validation-agent-codex-00000000",
+		}),
+	};
 }
 
 function status(code, message) {
@@ -170,9 +248,16 @@ export async function apiFixture(t, scope, mode, activeImage) {
 	const namespace = recoveryNamespace;
 	const { approved } = scope;
 	const { target, actor } = approved;
+	const collidingScope = ["name-collision", "wrong-guard-owner"].includes(mode)
+		? readQualificationScope({
+				...approved,
+				owner: "93a7edb2-ef1a-4854-b13f-effc57f82731",
+			})
+		: undefined;
 	const objects = new Map();
 	const calls = [];
 	const writes = [];
+	let runtimeStartup;
 	let submitCount = 0;
 	let claimReadbacks = 0;
 	let version = 20;
@@ -237,6 +322,10 @@ export async function apiFixture(t, scope, mode, activeImage) {
 	});
 	const runtimePort = await listen(t, runtime);
 	const { items } = qualificationWindow(scope);
+	const guards =
+		mode === "wrong-guard-owner"
+			? qualificationWindow(collidingScope).items
+			: items;
 	const roles = Object.fromEntries(
 		items
 			.filter((item) => ["Role", "ClusterRole"].includes(item.kind))
@@ -343,6 +432,7 @@ export async function apiFixture(t, scope, mode, activeImage) {
 				writes,
 				calls,
 				submitCount,
+				runtimeStartup,
 				receiptStatus: objects.get(candidateReceiptName)?.data?.["receipt.json"]
 					? JSON.parse(
 							Buffer.from(
@@ -505,7 +595,7 @@ export async function apiFixture(t, scope, mode, activeImage) {
 		if (!authorized({ resource, group, name: mentioned, verb, namespace: ns }))
 			return reply(403, status(403, "fixture denies outside the named grant"));
 		if (group === "admissionregistration.k8s.io") {
-			const guard = items.find((item) => item.kind === kind);
+			const guard = guards.find((item) => item.kind === kind);
 			return reply(200, {
 				...guard,
 				metadata: {
@@ -545,6 +635,8 @@ export async function apiFixture(t, scope, mode, activeImage) {
 					capacity: object.spec.resources.requests,
 				};
 			if (resource === "pods") {
+				if (mode === "named-success")
+					runtimeStartup = recoveryRuntimeStartup(object);
 				object.spec.nodeName = "virtual-kubelet-fixture";
 				object.metadata.annotations = {
 					"k8s.aliyun.com/eci-instance-id": "eci-fixture",
@@ -594,7 +686,9 @@ export async function apiFixture(t, scope, mode, activeImage) {
 			writes.push([verb, resource, name, receipt.metadata.uid]);
 			return reply(200, receipt);
 		}
-		const object = objects.get(resource);
+		const stored = objects.get(resource);
+		const object =
+			!mentioned || stored?.metadata.name === mentioned ? stored : undefined;
 		if (verb === "list") return reply(200, list(object ? [object] : []));
 		if (verb === "watch" && object) {
 			response.writeHead(200, { "content-type": "application/json" });
@@ -712,15 +806,20 @@ export async function apiFixture(t, scope, mode, activeImage) {
 			labels: { "agent-infra.agora.io/bootstrap-id": target.installationId },
 		},
 	});
-	if (mode === "occupied") {
+	if (mode === "occupied" || mode === "name-collision") {
 		objects.set("secrets", {
 			apiVersion: "v1",
 			kind: "Secret",
 			metadata: {
-				name: scope.name,
+				name: collidingScope?.name ?? scope.name,
 				namespace,
 				uid: "fixture-foreign-existing",
 				resourceVersion: "5",
+				...(collidingScope && {
+					labels: {
+						"agent-infra.validation-owner": collidingScope.approved.owner,
+					},
+				}),
 			},
 		});
 	}
