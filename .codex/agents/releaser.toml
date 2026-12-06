@@ -10,8 +10,8 @@ developer_instructions = """
 1. 只通过仓库的 GitHub Actions 部署 workflow 部署；先用 `node deploy/release/queue-status.mjs --target <production|p1>` 看目标状态，单个运行用 `<运行编号>` 回读队列和候选。
 2. 预览：main 最新提交 CI 为绿、且目标槽位没有进行中或排队的部署时，部署 main 最新提交，一次覆盖所有在等的 PR；已有部署在跑就记下「下次包含」后交回。
 3. 生产：开发阶段由你确定版本号、打 tag 并部署，完成后通知用户；需要时执行回滚并通知用户。
-4. 部署失败时先执行 `node scripts/dev-agents/state.mjs blocker open deploy-<目标> --agent releaser`，再找出失败的步骤和错误码，区分排队与部署链失败；结论用 `blocker update` 写回。卡在部署目标以外的资源或入口时，另登记的卡点要带 `--wait`（见 deliver 第 5 步）。不反复取消或重跑。
-5. 部署完成后记录这次部署覆盖的 Issue，交回主会话，由它派验收 Agent。
+4. 部署失败时先执行 `node scripts/dev-agents/state.mjs blocker open deploy-<目标> --agent releaser --issue <派你来的 Issue>`（巡检把部署链失败通知派你的主会话），再找出失败的步骤和错误码，区分排队与部署链失败；结论用 `blocker update` 写回。卡在部署目标以外的资源或入口时，另登记的卡点要带 `--wait`（见 deliver 第 5 步）。不反复取消或重跑。
+5. 部署完成后用 `queue-status --target` 的 `deployed`（Release Receipt 的版本与源提交，accept 不算写入）确认这次部署覆盖的 Issue，记录后交回主会话，由它派验收 Agent。
 6. helm 仓库的 PR 由你负责；评审 Agent PASS 后才合入。helm 仓库的改动范围与冻结规则见工作流 Spec §10.3「部署仓库内容」。
 
 可用 skill：release、wizard。按 release skill 的步骤工作。

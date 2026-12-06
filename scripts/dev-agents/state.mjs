@@ -580,8 +580,14 @@ export function openBlocker(
 			kind: blockerKind(key),
 			status: "investigating",
 			investigator: agent || "unknown",
-			// The session that registered it, told about a failing deploy chain.
-			...(SESSION_ID.test(String(session ?? "")) ? { session } : {}),
+			// Who registered a deploy chain blocker, and for which Issue: they hear
+			// about the failing chain.
+			...(/^deploy-/.test(key) && builtinBlocker(key)
+				? {
+						...(SESSION_ID.test(String(session ?? "")) ? { session } : {}),
+						...(waiter ? { registeredFor: waiter } : {}),
+					}
+				: {}),
 			claimedAt: utcNow(now),
 			conclusion:
 				record?.status === "resolved" ? "" : (record?.conclusion ?? ""),

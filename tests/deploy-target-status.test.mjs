@@ -205,7 +205,7 @@ test("an accept is not a write: a failed deploy before it still fails the chain"
 	const result = targetStatus("production", {
 		api,
 		logs: () => "DEPLOY_STEP_FAILED",
-		receipts: { read: () => undefined },
+		receipts: noReceipts,
 		now,
 	});
 	assert.deepEqual(result.lastWrite, { run: 11, conclusion: "failure" });
@@ -257,21 +257,37 @@ test("the last successful deploy reports the version and source its receipt reco
 			.unknown,
 		/没有已通过的源提交/,
 	);
-	// A preview slot records its source in the admitted release candidate.
-	const preview = fakeApi({
-		preview: [run(30, "deploy-preview | p1 | deploy", "completed", "success")],
+	// A preview slot's receipt is the readback its writer prints at the end of
+	// the write job log.
+	const write = (logs) =>
+		targetStatus("p1", {
+			api: fakeApi({
+				preview: [
+					run(30, "deploy-preview | p1 | deploy", "completed", "success"),
+				],
+				jobs: [
+					{ id: 4, name: "prepare", conclusion: "success" },
+					{ id: 3, name: "write / publish_inputs", conclusion: "success" },
+					{ id: 5, name: "write / apply", conclusion: "success" },
+				],
+			}),
+			logs: (id) => (id === 5 ? logs : ""),
+			receipts: noReceipts,
+			now,
+		}).deployed;
+	assert.deepEqual(
+		write(
+			`2026-12-02T05:00:00Z bootstrap\n2026-12-02T05:10:00Z {"slot":"p1","revision":7,"sourceSha":"${sourceSha}","passed":true}`,
+		),
+		{ run: 30, version: null, sourceSha, revision: 7, receipt: "job 5 回读" },
+	);
+	// A run that only prepared a replacement wrote no business resources.
+	assert.deepEqual(write('2026-12-02T05:10:00Z {"slot":"p1"}'), {
+		run: 30,
+		unknown: "运行 30 的写入 job 没有已通过的回读",
 	});
 	assert.deepEqual(
-		targetStatus("p1", {
-			api: preview,
-			receipts: receipts(JSON.stringify({ target: "p1", sourceSha })),
-			now,
-		}).deployed,
-		{ run: 30, version: null, sourceSha, receipt: "release-candidate-p1-1" },
-	);
-	assert.deepEqual(
-		targetStatus("p1", { api: fakeApi(), receipts: receipts(undefined), now })
-			.deployed,
+		targetStatus("p1", { api: fakeApi(), receipts: noReceipts, now }).deployed,
 		{ unknown: "没有成功的 deploy 运行" },
 	);
 });
