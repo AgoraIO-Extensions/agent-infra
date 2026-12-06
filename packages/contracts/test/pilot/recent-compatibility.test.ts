@@ -54,7 +54,8 @@ describe("recent personal conversation additive compatibility", () => {
 			try {
 				await writeFile(previousPath, JSON.stringify(previous));
 				await writeFile(currentPath, JSON.stringify(current));
-				expect(compare().status).toBe(0);
+				const compatible = compare();
+				expect(compatible.status, compatible.stderr).toBe(0);
 				for (const [name, mutate] of [
 					[
 						"operation",
@@ -107,6 +108,26 @@ describe("recent personal conversation additive compatibility", () => {
 						"required-limit",
 						(d: typeof document) => {
 							d.paths[path].get.parameters[1].required = true;
+						},
+					],
+					[
+						"required-retention-header",
+						(d: typeof document) => {
+							const header = d.paths[path].get.parameters.find(
+								(parameter: { name: string }) =>
+									parameter.name === "x-platform-workspace-retention",
+							);
+							header.required = true;
+						},
+					],
+					[
+						"required-retention-status",
+						(d: typeof document) => {
+							d.paths[path].get.responses[200].content[
+								"application/json"
+							].schema.properties.items.items.required.push(
+								"workspaceRetentionStatus",
+							);
 						},
 					],
 					[

@@ -153,7 +153,7 @@ it("isolates a converter's upload credential from the Runtime and restore purpos
 		token: string,
 		purpose: "archive" | "lifecycle" | "restore",
 		operation = operationId,
-		pod = podUid,
+		pod: string | null = podUid,
 	) {
 		return app.request(
 			`/internal/v1/files/conversations/${sessionId}/checkpoints/${purpose}/confirm`,
@@ -162,7 +162,7 @@ it("isolates a converter's upload credential from the Runtime and restore purpos
 				headers: {
 					authorization: `Bearer ${token}`,
 					"x-platform-checkpoint-operation": operation,
-					"x-platform-archive-pod-uid": pod,
+					...(pod !== null && { "x-platform-archive-pod-uid": pod }),
 				},
 			},
 		);
@@ -173,6 +173,8 @@ it("isolates a converter's upload credential from the Runtime and restore purpos
 		operationId,
 		podUid,
 	);
+	expect((await send(token, "archive", operationId, null)).status).toBe(404);
+	expect(confirm).not.toHaveBeenCalled();
 	expect(
 		(await send(sessionSandboxFileExchangeTokenV1(service, scope), "archive"))
 			.status,

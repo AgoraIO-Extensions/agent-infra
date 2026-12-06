@@ -7545,19 +7545,21 @@ function normalizeWorkspaceArchiveWrite(previous, current) {
 function normalizeWebWorkspaceRetention(previous, current) {
 	const name = "x-platform-workspace-retention";
 	const field = "workspaceRetentionStatus";
+	const recentPath = "/api/v2/me/conversations/recent";
 	const schema = (get) =>
 		get?.responses?.["200"]?.content?.["application/json"]?.schema?.properties
 			?.items;
-	for (const path of [
-		"/api/v1/agents/{agentId}/conversations",
-		"/api/v2/me/conversations/recent",
-	]) {
+	for (const path of ["/api/v1/agents/{agentId}/conversations", recentPath]) {
 		const before = previous.paths?.[path]?.get;
 		const after = current.paths?.[path]?.get;
 		const list = schema(after);
+		// Let the original #1052 fingerprint verify a first publication after
+		// removing the two exact, opt-in retention additions.
+		const firstRecentPublication =
+			path === recentPath && previous.paths?.[path] === undefined;
 		if (
-			!before ||
-			before.parameters?.some((parameter) => parameter.name === name) ||
+			(!before && !firstRecentPublication) ||
+			before?.parameters?.some((parameter) => parameter.name === name) ||
 			schema(before)?.items?.properties?.[field] ||
 			!isDeepStrictEqual(
 				after?.parameters?.filter((parameter) => parameter.name === name),
