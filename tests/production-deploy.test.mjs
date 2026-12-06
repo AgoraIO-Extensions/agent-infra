@@ -514,6 +514,7 @@ function harness({
 	publicationRecovery = false,
 	publicationAdministrator = false,
 	publicationForward = false,
+	retirementSource = executorSha,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -1165,6 +1166,7 @@ fi
   node -e 'process.stdout.write(JSON.stringify({artifacts:[require(process.argv[1])]}))' ${JSON.stringify(root)}/plan-artifact-"$run".json ;;
 *"actions/artifacts/"*"/zip") path="\${@: -1}"; id="\${path#*actions/artifacts/}"; cat ${JSON.stringify(root)}/"\${id%%/*}".zip ;;
 *"run download"*) dest="\${@: -1}"; if [[ "\${EXECUTION_DURING_DOWNLOAD:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi; while [[ "$1" != --name ]]; do shift; done; stem="\${2%-${sourceSha}-1}"; mkdir -p "$dest"; test ! -e "$dest/$stem.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/"$stem.jsonl" "$dest/" ;;
+*"git/ref/heads/main") printf '%s' '{"object":{"type":"commit","sha":"${retirementSource}"}}' ;;
 *"actions/workflows/deploy-production.yml") printf '%s' '{"id":2,"path":".github/workflows/deploy-production.yml"}' ;;
 *"actions/runs/41/attempts/1") printf '%s' '{"id":41,"run_attempt":1,"workflow_id":2,"head_sha":"${executorSha}","head_branch":"main","event":"workflow_dispatch"}' ;;
 *"/artifacts"*) if [[ "\${EXECUTION_DURING_METADATA:-}" == 1 ]]; then
@@ -1405,6 +1407,29 @@ const deployApply = {
 	PLANNED_HELM_COMMIT: helmSha,
 	APPROVAL_RESULT: "skipped",
 };
+
+test("the production CLI refuses retirement before mutation when approval or executor source is missing", (t) => {
+	const h = harness({ logStorage: true, retirementSource: otherSha });
+	t.after(h.cleanup);
+	const env = {
+		...deployApply,
+		DEPLOY_COMMAND: "retirement-apply",
+		DEPLOY_RETIREMENT_PLAN: `41/1/141/${"b".repeat(64)}`,
+		GITHUB_REPOSITORY_ID: "1000",
+		GITHUB_REPOSITORY_OWNER_ID: "99",
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_WORKFLOW_REF:
+			"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+	};
+	assert.equal(h.run("apply", env), 1);
+	assert.match(h.receipt().error, /RETIREMENT_APPROVAL_REQUIRED/u);
+	assert.equal(h.run("plan", env), 1);
+	assert.match(h.receipt().error, /RETIREMENT_EXECUTOR_CHANGED/u);
+	assert.deepEqual(h.calls(), []);
+	assert.equal(h.toolCalls(), "");
+	assert.doesNotMatch(h.kubeCalls(), / (?:apply|patch|delete|exec) /u);
+	assert.equal(h.logCalls(), "");
+});
 
 test("the real deploy CLI refuses recovery with missing original evidence before any deployment steps", (t) => {
 	const h = harness({ acceptance: true, liveVersion: "v1.2.3" });

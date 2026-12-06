@@ -133,7 +133,7 @@ export async function recordProtectedLegacyCutover(input: unknown, executorSha: 
 		const didNotReachApply = receipt.phase === "plan" && !jobs.jobs.some((job: { name?: string; conclusion?: string }) =>
 			job.name === "Apply" && job.conclusion !== "skipped");
 		const originalCommand = original.command;
-		const hasNoCapacityMeasurement = ["diff", "status", "verify", "rollback", "accept"].includes(originalCommand);
+		const hasNoCapacityMeasurement = ["diff", "status", "verify", "rollback", "accept", "retirement-plan", "retirement-apply"].includes(originalCommand);
 		const noMeasurementStep = Array.isArray(original.steps) && original.steps.every((step: { name?: string }) =>
 			typeof step.name === "string" && !step.name.includes("preflight"));
 		const reused = originalCommand === "deploy" && receipt.phase === "apply" && noMeasurementStep &&
