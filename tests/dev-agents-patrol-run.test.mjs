@@ -70,7 +70,6 @@ function harness(world = {}) {
 	const messages = [];
 	return {
 		dir,
-		world,
 		codex,
 		messages,
 		state: (...args) =>

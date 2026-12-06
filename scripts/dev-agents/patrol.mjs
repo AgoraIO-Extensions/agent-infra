@@ -285,13 +285,13 @@ function askFinding(record, ask, now) {
 	const since = record.updatedAt ?? record.claimedAt;
 	const hours = Math.floor(hoursSince(since, now));
 	const own = ask.who === "user";
-	const round = Math.floor(hours / EXTERNAL_REMINDER_HOURS);
+	const reminders = Math.floor(hours / EXTERNAL_REMINDER_HOURS);
 	return {
 		key: `ask-${record.key}`,
-		state: own ? "user" : `external:${round}`,
+		state: own ? "user" : `external:${reminders}`,
 		text: own
 			? `需要你：${ask.action}（${list}；${ASK_REASONS[ask.reason]}）。`
-			: `需要外部方 ${ask.who}：${ask.action}（${list}；${round === 0 ? "新登记" : `已等 ${hours} 小时没有更新，可以去催一下`}）。`,
+			: `需要外部方 ${ask.who}：${ask.action}（${list}；${reminders === 0 ? "新登记" : `已等 ${hours} 小时没有更新，可以去催一下`}）。`,
 		sessions: [],
 		human: true,
 	};
@@ -1180,21 +1180,22 @@ function acquireLock(dir) {
 
 // githubAdapter() is everything one patrol round reads from GitHub. Tests pass
 // a fake with the same methods.
-export async function githubAdapter({ dir = stateDir(), run = gh } = {}) {
+export async function githubAdapter({ dir = stateDir() } = {}) {
 	const queue = await import("../../deploy/release/queue-status.mjs");
 	return {
-		status: () => githubStatus(run),
-		pulls: () => openPulls(run),
-		openIssues: (numbers) => openIssues(numbers, run),
+		status: () => githubStatus(),
+		pulls: () => openPulls(),
+		openIssues: (numbers) => openIssues(numbers),
 		pullRequest: (number) => readPullRequest(REPOSITORY, number, { dir }),
 		deployStatus: (target) => queue.targetStatus(target),
 	};
 }
 
-// codexDesktop() is everything one patrol round reads from or sends to this
+// codexDesktopAdapter() is everything one patrol round reads from or sends to this
 // machine's Codex Desktop: rollouts, goals, the launchd environment, free disk
 // space and `codex queue`. Tests pass a fake with the same methods.
-export function codexDesktop(home = codexHome()) {
+export function codexDesktopAdapter() {
+	const home = codexHome();
 	return {
 		sessions: () => codexSessions(home),
 		blocked: (path) => sessionBlocked(path),
@@ -1237,14 +1238,14 @@ export async function patrol({
 	const release = acquireLock(dir);
 	if (!release) return { skipped: "上一轮巡检仍在运行" };
 	try {
-		const hub = github ?? (await githubAdapter({ dir }));
-		const desktop = codex ?? codexDesktop();
+		github ??= await githubAdapter({ dir });
+		codex ??= codexDesktopAdapter();
 		const errors = [];
 		const snapshot = {
 			owners: readJson(join(dir, "owners.json"), {}),
-			sessions: desktop.sessions(),
+			sessions: codex.sessions(),
 			deployTargets: [],
-			codexCliPath: desktop.cliPath(),
+			codexCliPath: codex.cliPath(),
 			errors,
 		};
 		// Only owner sessions are taken over, so only their rollouts are read.
@@ -1252,18 +1253,18 @@ export async function patrol({
 			const entry = snapshot.sessions.get(owner?.session);
 			if (!entry || entry.archived || entry.blocked !== undefined) continue;
 			try {
-				entry.blocked = desktop.blocked(entry.path);
+				entry.blocked = codex.blocked(entry.path);
 			} catch {
 				entry.blocked = false;
 			}
 		}
-		snapshot.disk = { freeBytes: desktop.freeBytes(diskPath) };
-		snapshot.github = hub.status();
+		snapshot.disk = { freeBytes: codex.freeBytes(diskPath) };
+		snapshot.github = github.status();
 		if (snapshot.github.error === "network")
 			errors.push(`github: ${snapshot.github.detail}`);
 		if (!snapshot.github.error) {
 			try {
-				Object.assign(snapshot, hub.pulls());
+				Object.assign(snapshot, github.pulls());
 			} catch (error) {
 				errors.push(
 					`pulls: ${error instanceof Error ? error.message : String(error)}`,
@@ -1271,10 +1272,10 @@ export async function patrol({
 			}
 			const cache = new Map();
 			snapshot.deployStatus = (target) => {
-				if (!cache.has(target)) cache.set(target, hub.deployStatus(target));
+				if (!cache.has(target)) cache.set(target, github.deployStatus(target));
 				return cache.get(target);
 			};
-			snapshot.pullDiagnosis = (number) => diagnose(hub.pullRequest(number));
+			snapshot.pullDiagnosis = (number) => diagnose(github.pullRequest(number));
 			snapshot.blockers = listBlockers({ dir });
 			snapshot.deployTargets = targets;
 		}
@@ -1290,7 +1291,7 @@ export async function patrol({
 				const lost = unavailable.filter(([, owner]) =>
 					isLost(status(owner?.session)),
 				);
-				const open = hub.openIssues(unavailable.map(([issue]) => issue));
+				const open = github.openIssues(unavailable.map(([issue]) => issue));
 				blocked = blockedFindings(snapshot.owners, {
 					sessionStatus: status,
 					isOpen: (issue) => open.has(issue),
@@ -1298,10 +1299,7 @@ export async function patrol({
 				const objectives = new Map();
 				for (const [, owner] of lost)
 					if (!objectives.has(owner.session))
-						objectives.set(
-							owner.session,
-							await desktop.objective(owner.session),
-						);
+						objectives.set(owner.session, await codex.objective(owner.session));
 				takeover = takeovers(snapshot.owners, {
 					sessionStatus: status,
 					isOpen: (issue) => open.has(issue),
@@ -1368,7 +1366,7 @@ export async function patrol({
 				const waited = wakeups(blockers, options).flatMap(
 					(item) => item.issues,
 				);
-				const open = hub.openIssues(waited);
+				const open = github.openIssues(waited);
 				Object.assign(
 					wakes,
 					wake(
@@ -1379,7 +1377,7 @@ export async function patrol({
 							}),
 							...unclassifiedWakeups(outcome.unclassified, options),
 						],
-						{ dir, now, dryRun, run: desktop.queue },
+						{ dir, now, dryRun, run: codex.queue },
 					),
 				);
 			} catch (error) {
