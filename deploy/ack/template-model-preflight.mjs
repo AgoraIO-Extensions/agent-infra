@@ -25,6 +25,9 @@ import { effectiveTemplatePreflightRuntimeInputs, prepareProtectedMeasurement, p
 import { createProductionPreflightSigningKey, prepareProtectedSuccessWitness, protectedTemplateLifecycle, runProtectedDeployedTemplate, runProtectedTemplateRuntime } from "./template-preflight-production.ts";
 import { capacityLayoutSha256, projectTemplateCapacity, readCapacityResources } from "./template-preflight-capacity.ts";
 
+import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-recovery-candidate.ts";
+import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
+
 const runner = join(import.meta.dirname, "template-model-preflight-runner.mts");
 export { productionPreflightProtocolVersion } from "./production-template-measurement.ts";
 const templates = new Set(["codex", "claude", "opencode", "pi"]);
@@ -116,9 +119,9 @@ export function projectPodStartupReceipt({ job: input, expectedPod, pod, events 
 	};
 }
 
-async function writePodStartupReceipt(job, expectedPod, pod) {
+async function writePodStartupReceipt(job, expectedPod, pod, qualification) {
 	let events;
-	try {
+	if (!qualification) try {
 		const value = JSON.parse(run([
 			"--kubeconfig", job.kubeconfig, "-n", job.namespace, "get", "events",
 			"--field-selector", `involvedObject.uid=${pod.metadata.uid}`, "-o", "json",
@@ -380,7 +383,7 @@ export function prepareDeployedTemplatePreflightJob({ job, compute, releaseBindi
  */
 export async function runDeployedTemplatePreflightJob(input) {
 	const { job } = prepareDeployedTemplatePreflightJob(input);
-	await runTemplatePreflight(job, false, false, undefined, undefined, input.compute?.agent);
+	await runTemplatePreflight(job, false, false, undefined, { agentCompute: input.compute?.agent });
 	return templatePreflightPassed(job);
 }
 
@@ -523,7 +526,7 @@ async function runRetainedNativePreflight(job) {
 		job: { ...job, sessionRuntimePlacement: policy.sessionRuntimePlacement }, trustedPolicy: policy,
 	});
 	assert(prepared.job.retainedNativeEci === true, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
-	await runTemplatePreflight(prepared.job, false, false, undefined, undefined, compute?.agent);
+	await runTemplatePreflight(prepared.job, false, false, undefined, { agentCompute: compute?.agent });
 	return templatePreflightPassed(prepared.job);
 }
 
@@ -611,10 +614,14 @@ export async function runTemplateRunnerWithPortForwardRecovery({
 
 
 /** The independent capacity probe shares the production binding and fixed image entrypoint. */
-export function renderTemplatePreflightPod({ job: input, owner, publicKey, modelConfig, serviceToken, textOnly = false }) {
+export function renderTemplatePreflightPod({ job: input, owner, publicKey, modelConfig, serviceToken, textOnly = false, qualificationScope }) {
 	const job = validateTemplatePreflightJob(input);
 	if (!/^[a-z0-9-]{1,64}$/.test(owner)) throw new Error("PREFLIGHT_OWNER_INVALID");
-	const name = usesExecutor(job) ? `sandbox-preflight-${owner}` : `ack-preflight-${job.templateId}-${owner.slice(0, 8)}`;
+	if (qualificationScope) {
+		assertQualificationJob(qualificationScope, job);
+		assert.equal(owner, qualificationScope.approved.owner, "PREFLIGHT_OWNER_INVALID");
+	}
+	const name = qualificationScope?.name ?? (usesExecutor(job) ? `sandbox-preflight-${owner}` : `ack-preflight-${job.templateId}-${owner.slice(0, 8)}`);
 	const secretName = name;
 	const pod = {
 		apiVersion: "v1",
@@ -747,6 +754,17 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 		pod.metadata.annotations = { ...pod.metadata.annotations, "k8s.aliyun.com/eci-auto-imc": "false", ...imageCacheAnnotations };
 	}
 	return { pod, binding, pvc, serviceAccount, networkPolicy, attestation };
+}
+
+export function qualificationDryRunObjects(job, scope) {
+	const { pod, pvc, serviceAccount, networkPolicy } = renderTemplatePreflightPod({
+		job, owner: scope.approved.owner, qualificationScope: scope, textOnly: true,
+		publicKey: "dry-run", modelConfig: "{}", serviceToken: "dry-run",
+	});
+	// The API looks up a Pod's ServiceAccount during admission, even on server dry-run.
+	pod.spec.serviceAccountName = "default";
+	const secret = { apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: structuredClone(pod.metadata) };
+	return [pod, secret, pvc, serviceAccount, networkPolicy];
 }
 
 function assertProjection(actual, expected) {
@@ -944,7 +962,9 @@ export function measurementTupleForPreflightJob(job, target, agentCompute) {
 	return projectProductionMeasurement(job, target, templatePreflightJobCapacityPolicy(job), agentCompute);
 }
 
-async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, recoveryActiveImage, agentCompute, productionApp) {
+async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, {
+	recoveryActiveImage, qualification, agentCompute, productionApp,
+} = {}) {
 	assert(job.namespace !== "agent-infra" || productionApp, "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
 	const trialImage = activeCodexTrialImage(job.namespace, job.kubeconfig);
 	if (trialRequested) assert(trialImage, "PREFLIGHT_TRIAL_WORKER_INVALID");
@@ -961,8 +981,9 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	await mkdir(job.outputDirectory, { recursive: true, mode: 0o700 });
 	const outputInfo = await lstat(job.outputDirectory);
 	if (!outputInfo.isDirectory() || outputInfo.isSymbolicLink() || outputInfo.uid !== process.getuid?.() || (outputInfo.mode & 0o077) !== 0) throw new Error("PREFLIGHT_OUTPUT_NOT_PRIVATE");
-	const owner = randomUUID();
-	const name = usesExecutor(job) ? `sandbox-preflight-${owner}` : `ack-preflight-${job.templateId}-${owner.slice(0, 8)}`;
+	const scope = qualification?.scope;
+	const owner = scope?.approved.owner ?? randomUUID();
+	const name = scope?.name ?? (usesExecutor(job) ? `sandbox-preflight-${owner}` : `ack-preflight-${job.templateId}-${owner.slice(0, 8)}`);
 	if (!namePattern.test(name)) throw new Error("POD_NAME_INVALID");
 	const secretName = name;
 	const owned = new Map();
@@ -972,6 +993,20 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		JSON.parse(run([...kubeArgs, "get", "namespace", "kube-system", "-o", "json"])),
 		JSON.parse(run([...kubeArgs, "get", "namespace", job.namespace, "-o", "json"])));
 	const validationTarget = readValidationTarget();
+	const scopedKube = (args, input) => run([...kubeArgs, "--request-timeout=30s", ...args], input);
+	const assertQualificationClaim = () => {
+		if (!scope) return;
+		assertQualificationJob(scope, job);
+		assert.deepEqual(qualificationGuardStamps(scope, scopedKube), qualification.guardStamps, "ACK_4405_QUALIFICATION_GUARD_UNVERIFIED");
+		assertRecoveryCandidateClaim(() => JSON.parse(scopedKube(["get", "secret", candidateReceiptName, "-o", "json"])), qualification.claim);
+		assertQualificationFresh(scope);
+	};
+	if (scope) {
+		assertQualificationClaim();
+		qualificationAbsence(scope, scopedKube);
+		assertQualificationFresh(scope);
+	}
+	const forName = (resource) => scope ? [resource, "--field-selector", `metadata.name=${name}`] : [`${resource}/${name}`];
 	const protectedMeasurement = await prepareProtectedMeasurement(job, validationTarget, templatePreflightJobCapacityPolicy(job),
 		agentCompute, name, (args, input) => run([
 			"--kubeconfig", job.kubeconfig, "-n", "agent-infra-deployer", "--request-timeout=30s", ...args,
@@ -1003,7 +1038,10 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			reasoningLevels: [job.reasoningLevel, "high"].filter((value, index, values) => values.indexOf(value) === index),
 		}],
 	});
-	const rendered = (productionApp?.render ?? renderTemplatePreflightPod)({ job, owner, publicKey, modelConfig, serviceToken, textOnly: Boolean(trialImage) });
+	const rendered = (productionApp?.render ?? renderTemplatePreflightPod)({
+		job, owner, publicKey, modelConfig, serviceToken, textOnly: Boolean(trialImage),
+		...(scope && { qualificationScope: scope }),
+	});
 	const { pod, binding, pvc, serviceAccount, networkPolicy, attestation } = rendered;
 	let portForward;
 	const identityFile = join(job.outputDirectory, "owned-resource-identities.json");
@@ -1031,8 +1069,12 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			const createOwned = async (object) => {
 				identities.set(object.kind, { kind: object.kind, name, uid: null, state: "create-attempted" });
 				await persistIdentities();
-				const created = JSON.parse(run([...kubeArgs, "create", "-f", "-", "-o", "json"], JSON.stringify(object)));
-				assert(created.metadata?.uid && created.metadata.name === name && created.metadata.labels?.["agent-infra.validation-owner"] === owner, "PREFLIGHT_RESOURCE_CREATE_INVALID");
+				const resource = scope && qualificationResources.find(entry => entry.kind === object.kind);
+				const collection = resource && `${resource.group ? "/apis/" : "/api/"}${resource.apiVersion}/namespaces/${job.namespace}/${resource.resource}`;
+				const created = JSON.parse(collection
+					? scopedKube(["create", "--raw", collection, "-f", "-"], JSON.stringify(object))
+					: run([...kubeArgs, "create", "-f", "-", "-o", "json"], JSON.stringify(object)));
+				assert(created.metadata?.uid && (!scope || created.metadata.resourceVersion && created.metadata.namespace === job.namespace) && created.metadata.name === name && created.metadata.labels?.["agent-infra.validation-owner"] === owner, "PREFLIGHT_RESOURCE_CREATE_INVALID");
 				owned.set(object.kind, created.metadata.uid);
 				identities.set(object.kind, { kind: object.kind, name, uid: created.metadata.uid, state: "created" });
 				await persistIdentities();
@@ -1041,6 +1083,13 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			const secretObject = JSON.parse(secret);
 			secretObject.metadata = { name, namespace: job.namespace, labels: pod.metadata.labels };
 			if (claimPublication && !await claimPublication()) return false;
+			if (scope) {
+				secretObject.type = "Opaque";
+				readValidationTarget();
+				assertQualificationClaim();
+				qualificationAbsence(scope, scopedKube);
+				assertQualificationFresh(scope);
+			}
 			await createOwned(secretObject);
 			if (pvc) {
 				for (const resource of [serviceAccount, networkPolicy, pvc]) {
@@ -1055,7 +1104,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			run([...kubeArgs, "create", "-f", "-"], JSON.stringify(pod));
 		}
 		try {
-			run([...kubeArgs, "wait", "--for=condition=Ready", `pod/${name}`, `--timeout=${job.podReadyTimeoutSeconds}s`]);
+			run([...kubeArgs, "wait", "--for=condition=Ready", ...forName("pods"), `--timeout=${job.podReadyTimeoutSeconds}s`]);
 		} catch {
 			const phases = new Set(["Pending", "Running", "Succeeded", "Failed", "Unknown"]);
 			const reasons = new Set(["ContainerCreating", "PodInitializing", "ErrImagePull", "ImagePullBackOff", "CrashLoopBackOff", "CreateContainerConfigError", "CreateContainerError", "RunContainerError", "InvalidImageName"]);
@@ -1080,7 +1129,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		readValidationTarget();
 		const computeInstance = observedPreflightComputeInstance(job, measurementPod);
 		const readNode = (pod) => inheritsPlacement(job) ? JSON.parse(run([...kubeArgs, "get", "node", pod.spec.nodeName, "-o", "json"])) : undefined;
-		await writePodStartupReceipt(job, { name, owner }, measurementPod);
+		await writePodStartupReceipt(job, { name, owner }, measurementPod, scope);
 		const protectedCapacity = Boolean(protectedMeasurement && job.transport === "paseo-sdk-pod");
 		const readCapacityResource = (args) => run([...kubeArgs, ...args]);
 		const readLayout = (observed) => {
@@ -1108,6 +1157,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		};
 		if (recoveryActiveImage !== undefined)
 			assertCodexPreflightPurpose(job, activeCodexTrialImage(job.namespace, job.kubeconfig), recoveryActiveImage);
+		assertQualificationClaim();
 		const runnerJob = {
 			schemaVersion: 1, scope: job.scope, kubeconfig: job.kubeconfig, namespace: job.namespace,
 			templateId: job.templateId, driver: job.driver, protocol: job.protocol,
@@ -1239,8 +1289,10 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 					const object = JSON.parse(raw);
 					assert.equal(object.metadata?.uid, owned.get(kind), "PREFLIGHT_CLEANUP_IDENTITY_DRIFT");
 					assert.equal(object.metadata?.labels?.["agent-infra.validation-owner"], owner, "PREFLIGHT_CLEANUP_OWNER_DRIFT");
+					if (scope) assert(object.metadata.name === name && object.metadata.namespace === job.namespace && object.metadata.resourceVersion, "PREFLIGHT_CLEANUP_IDENTITY_DRIFT");
 					run([...kubeArgs, "delete", "--raw", `${kind === "NetworkPolicy" ? "/apis/networking.k8s.io/v1" : "/api/v1"}/namespaces/${job.namespace}/${plural}/${name}`, "-f", "-"], JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid: object.metadata.uid, resourceVersion: object.metadata.resourceVersion } }));
-					if (kind !== "Secret" || singleAgent) run([...kubeArgs, "wait", "--for=delete", `${plural}/${name}`, "--timeout=60s"], undefined, 65_000);
+					if (kind !== "Secret" || singleAgent) run([...kubeArgs, "wait", "--for=delete", ...forName(plural), "--timeout=60s"], undefined, 65_000);
+					if (scope) assert(!scopedKube(["get", plural, name, "--ignore-not-found", "-o", "json"]).trim(), "PREFLIGHT_CLEANUP_IDENTITY_DRIFT");
 					identities.get(kind).state = "deleted";
 					await persistIdentities();
 				} catch {
@@ -1271,7 +1323,7 @@ async function runCli() {
 			validate: validateTemplatePreflightJob, prepare: prepareDeployedTemplatePreflightJob,
 			render: renderTemplatePreflightPod,
 			async execute(job, agentCompute, app) {
-				await runTemplatePreflight(job, false, false, undefined, undefined, agentCompute, app);
+				await runTemplatePreflight(job, false, false, undefined, { agentCompute, productionApp: app });
 				return templatePreflightPassed(job);
 			},
 		});
@@ -1288,12 +1340,26 @@ async function runCli() {
 				"PREFLIGHT_TRIAL_JOB_INVALID");
 		}
 		const job = validateTemplatePreflightJob(JSON.parse(await privateFile(path, "JOB")));
+		let qualification;
+		if (recovery) {
+			const { approved, claim, guardStamps } = JSON.parse(await privateFile(process.env.ACK_4405_QUALIFICATION_SCOPE_FILE, "QUALIFICATION_SCOPE"));
+			const approvedScope = readQualificationScope(approved);
+			assert(approved.actor === qualificationActor(process.env) && claim.uid === approved.receiptUid &&
+				claim.binding?.operation?.run === process.env.GITHUB_RUN_ID && claim.binding.operation.attempt === process.env.GITHUB_RUN_ATTEMPT &&
+				claim.binding.imageReference === approvedScope.imageReference && claim.binding.imageDigest === approved.imageDigest &&
+				claim.binding.activeImage === process.env.ACK_4405_ACTIVE_CODEX_IMAGE, "ACK_4405_QUALIFICATION_SCOPE_INVALID");
+			assert.deepEqual(claim.binding.target, approvedScope.approved.target, "ACK_4405_QUALIFICATION_SCOPE_INVALID");
+			assert.deepEqual(claim.binding.qualificationScope, approvedScope.binding, "ACK_4405_QUALIFICATION_SCOPE_INVALID");
+			qualification = { scope: approvedScope, claim, guardStamps };
+		}
 		assert(job.retainedNativeEci === undefined, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
 		let result;
 		if (scope === "--retained-native-eci") result = await runRetainedNativePreflight(job);
 		else {
-			await runTemplatePreflight(job, scope !== undefined, false, undefined,
-				recovery ? process.env.ACK_4405_ACTIVE_CODEX_IMAGE : undefined);
+			await runTemplatePreflight(job, scope !== undefined, false, undefined, {
+				recoveryActiveImage: recovery ? process.env.ACK_4405_ACTIVE_CODEX_IMAGE : undefined,
+				qualification,
+			});
 			result = templatePreflightPassed(job);
 		}
 		process.stdout.write(JSON.stringify(result) + "\n");
