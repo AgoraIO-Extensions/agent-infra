@@ -303,8 +303,10 @@ describe("recent generated client → production assembly/HTTP/Core → PostgreS
 				"workspaceRetentionStatus",
 			);
 		}
+		await sql`update platform.outbox_items set status='retry_scheduled',
+			payload=payload || '{"sessionGeneration":1}'::jsonb where id='checkpoint-stop'`;
 		await sql`update platform.session_sandbox_allocations set status='applying', desired_state='running', resource_fence=2,
-			checkpoint_state=checkpoint_state || '{"restore":{"generation":1,"resourceFence":2,"expected":{"sequence":1}}}'::jsonb
+			checkpoint_state=checkpoint_state || '{"restore":{"generation":1,"resourceFence":2,"itemId":"checkpoint-stop","expected":{"sequence":1}}}'::jsonb
 			where conversation_id='checkpoint'`;
 		for (const path of lists) {
 			expect(await list(path)).toMatchObject([
@@ -313,11 +315,11 @@ describe("recent generated client → production assembly/HTTP/Core → PostgreS
 		}
 		await sql`update platform.session_sandbox_allocations set resource_fence=3 where conversation_id='checkpoint'`;
 		for (const path of lists) {
-			expect(await list(path + "?includeReadOnly=true")).toMatchObject([
+			expect(await list(`${path}?includeReadOnly=true`)).toMatchObject([
 				{ conversationId: "checkpoint" },
 			]);
 			expect(
-				(await list(path + "?includeReadOnly=true"))[0],
+				(await list(`${path}?includeReadOnly=true`))[0],
 			).not.toHaveProperty("workspaceRetentionStatus");
 		}
 	});

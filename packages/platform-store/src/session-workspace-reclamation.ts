@@ -558,6 +558,33 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 		};
 	}
 
+	async inspectRetention(
+		t: Pick<
+			WorkspaceTarget,
+			"sessionId" | "sandboxId" | "agentId" | "namespace"
+		>,
+	) {
+		if (t.namespace !== this.policy.namespace)
+			throw new Error("WORKSPACE_SCOPE_CONFLICT");
+		const [state] = await this
+			.sql`select c.status as conversation_status,a.status as sandbox_status,
+				a.workspace_storage,a.checkpoint_state->'archive'->>'phase' as archive_phase,
+				a.checkpoint_state->'archive'->'result'->>'outcome' as archive_copy_outcome,
+				a.checkpoint_state->'expiration'->>'id' as expiration,
+				ch.released,ch.compute_released
+			from platform.conversations c join platform.session_sandbox_allocations a on a.conversation_id=c.id
+			left join platform.session_sandbox_resource_charges ch on ch.sandbox_id=a.sandbox_id
+			where c.id=${t.sessionId} and a.sandbox_id=${t.sandboxId} and a.agent_id=${t.agentId}
+				and (a.resource_policy->>'namespace'=${t.namespace}
+					or a.resource_observation->'sourceStop'->'retainedPVC'->>'namespace'=${t.namespace})`;
+		const journal = await this.sql`select action, request_id, occurred_at
+			from platform.audit_events where target_type='conversation' and target_id=${t.sessionId} and agent_id=${t.agentId}
+			  and details->>'sandboxId'=${t.sandboxId} and details->>'namespace'=${t.namespace}
+			  and action like 'conversation.workspace.%'
+			order by occurred_at, id`;
+		return { state: state ?? null, journal };
+	}
+
 	async inspect(t: SessionWorkspaceReclamationTargetV1) {
 		if (t.namespace !== this.policy.namespace)
 			throw new Error("WORKSPACE_SCOPE_CONFLICT");

@@ -444,6 +444,14 @@ const restoringWorkspaceSql = `
  and s.checkpoint_state->'restore'->'generation' = to_jsonb(s.session_generation)
  and s.checkpoint_state->'restore'->'resourceFence' = to_jsonb(s.resource_fence)
  and s.checkpoint_state->'restore'->'expected'->'sequence' = s.checkpoint_state->'current'->'sequence'
+ and exists (
+   select 1 from platform.outbox_items restore
+   where restore.id = s.checkpoint_state->'restore'->>'itemId'
+     and restore.scope_type = 'conversation' and restore.scope_id = c.id
+     and restore.operation = 'conversation.sandbox.reconcile.v1'
+     and restore.status in ('processing', 'retry_scheduled')
+     and restore.payload->>'sessionGeneration' = s.session_generation::text
+ )
 `;
 export const workspaceRetentionStatusSql = `case
  when ${restorableWorkspaceSql} and s.status = 'stopped' and s.desired_state = 'stopped'

@@ -46,13 +46,16 @@ async function main() {
 			agentId?: string;
 			conversationId?: string;
 			sessionGeneration?: number;
+			nativeSessionRef?: string;
 		}[];
 		if (
 			host.schemaVersion !== 1 ||
 			!sessions.some((row) => row.sessionGeneration === generation) ||
 			sessions.some(
 				(row) => row.agentId !== agentId || row.conversationId !== sessionId,
-			)
+			) ||
+			(sessions.some((row) => row.nativeSessionRef) &&
+				!candidate.entries.has("runtime/pi-driver"))
 		)
 			throw new Error("WORKSPACE_ARCHIVE_SOURCE_UNAVAILABLE");
 	} finally {
