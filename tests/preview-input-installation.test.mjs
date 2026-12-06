@@ -76,12 +76,17 @@ const resourceKinds = {
 	validatingadmissionpolicybindings: "validatingadmissionpolicybinding",
 };
 function limitedInstall(attributes) {
-	return attributes.verb === "create"
-		? Object.hasOwn(resourceKinds, attributes.resource)
-		: attributes.verb === "patch" &&
-				attributes.group === admission &&
-				attributes.resource === "validatingadmissionpolicies" &&
-				attributes.name === legacyName;
+	if (attributes.verb === "create")
+		return Object.hasOwn(resourceKinds, attributes.resource);
+	return (
+		attributes.verb === "patch" &&
+		((attributes.group === admission &&
+			attributes.resource === "validatingadmissionpolicies" &&
+			attributes.name === legacyName) ||
+			(attributes.group === "rbac.authorization.k8s.io" &&
+				attributes.resource === "clusterroles" &&
+				/^agent-infra-preview-p[2-5]-bootstrap$/u.test(attributes.name)))
+	);
 }
 
 function applyRecordedPatch(object, operations) {
@@ -94,6 +99,7 @@ function applyRecordedPatch(object, operations) {
 		const leaf = keys.pop();
 		const parent = keys.reduce((current, key) => current[key], next);
 		if (op === "test") assert.deepEqual(parent[leaf], value);
+		else if (op === "add" && path === "/rules/-") parent.push(value);
 		else {
 			assert.ok(
 				(op === "replace" &&
@@ -196,7 +202,15 @@ async function fixture(slot) {
 		apiVersion: `${rbac}/v1`,
 		kind: "ClusterRole",
 		metadata: { name: "p1-baseline" },
-		rules: [{ apiGroups: [""], resources: ["namespaces"], verbs: ["create"] }],
+		rules: [
+			{ apiGroups: [""], resources: ["namespaces"], verbs: ["create"] },
+			{
+				apiGroups: [""],
+				resources: ["namespaces"],
+				verbs: ["get"],
+				resourceNames: ["kube-system", "agent-infra-preview-p1"],
+			},
+		],
 	});
 	save({
 		apiVersion: `${rbac}/v1`,
@@ -1124,6 +1138,15 @@ switch (basename(process.argv[1])) {
 			return saved;
 		};
 		const request = () => JSON.parse(readFileSync(0, "utf8"));
+		const allowed = (user, a) => Object.values(state.objects).some(binding => {
+			if (!binding.roleRef || !binding.subjects.some(subject => subject.name === user)) return false;
+			const { namespace } = binding.metadata;
+			if (namespace && namespace !== a.namespace) return false;
+			const role = state.objects[id(binding.roleRef.kind, binding.roleRef.name, namespace)];
+			const contains = (list, value) => list.includes("*") || list.includes(value);
+			return role?.rules.some(rule => contains(rule.apiGroups, a.group) && contains(rule.resources, a.resource) &&
+				contains(rule.verbs, a.verb) && (!rule.resourceNames || rule.resourceNames.includes(a.name)));
+		});
 		if (args.includes("wait")) {
 			const [, generation, name, timeout] = args.slice(find("wait"));
 			const policy = state.objects[id("validatingadmissionpolicy", name.split("/")[1])];
@@ -1136,7 +1159,12 @@ switch (basename(process.argv[1])) {
 		} else if (args.includes("get")) {
 			const [kind, name] = args.slice(find("get") + 1);
 			const object = state.objects[id(kind, name, args.includes("-n") ? args[find("-n") + 1] : undefined)];
-			if (mode === "forbidden" && kind === "secrets") {
+			const user = args.find(arg => arg.startsWith("--as="))?.slice(5);
+			if (mode === "bootstrap-readback-lost" && name === "agent-infra-preview-p2-bootstrap" &&
+				object?.rules?.at(-1)?.resources.includes("namespaces")) {
+				process.exitCode = 1;
+			} else if ((user && !allowed(user, { group: "", resource: kind, verb: "get", name })) ||
+				(mode === "forbidden" && kind === "secrets")) {
 				process.stderr.write("Error from server (Forbidden): " + credentials);
 				process.exitCode = 1;
 			} else if (object) {
@@ -1144,15 +1172,9 @@ switch (basename(process.argv[1])) {
 			}
 		} else if (args.includes("--raw")) {
 			const { apiVersion, kind, spec: { user, resourceAttributes: a } } = request();
-			const allowed = user ? Object.values(state.objects).some(binding => {
-				if (!binding.roleRef || !binding.subjects.some(subject => subject.name === user)) return false;
-				const { namespace } = binding.metadata;
-				if (namespace && namespace !== a.namespace) return false;
-				const role = state.objects[id(binding.roleRef.kind, binding.roleRef.name, namespace)];
-				return role?.rules.some(rule => rule.apiGroups.includes(a.group) && rule.resources.includes(a.resource) &&
-					rule.verbs.includes(a.verb) && (!rule.resourceNames || rule.resourceNames.includes(a.name)));
-			}) : limitedInstall(a);
-			print({ apiVersion, kind, status: { allowed } });
+			const denied = mode === "deny-namespace-get" && a.resource === "namespaces" &&
+				a.verb === "get" && a.name === "agent-infra-preview-p2";
+			print({ apiVersion, kind, status: { allowed: user ? !denied && allowed(user, a) : limitedInstall(a) } });
 		} else if (args.includes("patch")) {
 			const [kind, name] = args.slice(find("patch") + 1);
 			const previous = state.objects[id(kind, name)];
@@ -1177,7 +1199,19 @@ switch (basename(process.argv[1])) {
 				save(previous, previous.metadata.uid);
 			} else {
 				assert.ok(limitedInstall({ resource: kind.split(".")[0], group: kind.split(".").slice(1).join("."), verb: "patch", name }));
-				save(applyRecordedPatch(previous, request()), previous.metadata.uid);
+				const patch = request();
+				if (kind.startsWith("clusterroles.")) {
+					assert.deepEqual(patch.map(({ op, path }) => [op, path]), [
+						["test", "/metadata/uid"], ["test", "/metadata/resourceVersion"],
+						["test", "/rules"], ["add", "/rules/-"],
+					]);
+					if (mode === "bootstrap-patch-lost") {
+						process.exitCode = 1;
+						break;
+					}
+					if (mode === "bootstrap-rv-race") save(previous, previous.metadata.uid);
+				}
+				save(applyRecordedPatch(state.objects[id(kind, name)], patch), previous.metadata.uid);
 			}
 			print(name);
 		} else if (args.includes("create")) {
@@ -1257,6 +1291,20 @@ switch (basename(process.argv[1])) {
 				},
 			);
 		};
+		const writerGet = (namespace) =>
+			spawnSync(
+				join(tools, "kubectl"),
+				[
+					`--as=${deployed}`,
+					"get",
+					"namespaces",
+					namespace,
+					"--ignore-not-found",
+					"-o",
+					"json",
+				],
+				{ encoding: "utf8" },
+			);
 		let p2Installed;
 		let p2Plan;
 		for (const slot of ["p2", "p5"]) {
@@ -1302,6 +1350,8 @@ switch (basename(process.argv[1])) {
 				assert.equal(installed.status, 0, installed.stderr);
 				assert.equal(JSON.parse(installed.stdout).state, "installed");
 				assert.equal(installed.stderr, "");
+				const preflight = writerGet("agent-infra-preview-p2");
+				assert.equal(preflight.status, 0, preflight.stderr);
 				for (const value of [...Object.values(proxy), proxyAuth])
 					assert.ok(!installed.stdout.includes(value));
 				p2Installed = readFileSync(store);
@@ -1309,8 +1359,187 @@ switch (basename(process.argv[1])) {
 				writeFileSync(originalDescriptor, readFileSync(descriptorFile), {
 					mode: 0o600,
 				});
+			} else {
+				const installed = launch(slot, "", "apply");
+				assert.equal(installed.status, 0, installed.stderr);
+				assert.equal(JSON.parse(installed.stdout).state, "installed");
+				assert.equal(writerGet("agent-infra-preview-p5").status, 0);
 			}
 		}
+		const afterP5 = readFileSync(store);
+		writeFileSync(store, p2Installed);
+		writeFileSync(planFile, p2Plan, { mode: 0o600 });
+		for (const namespace of [
+			"kube-system",
+			"agent-infra-preview-p1",
+			"agent-infra-preview-p2",
+		])
+			assert.equal(writerGet(namespace).status, 0);
+		for (const namespace of ["agent-infra-preview-p4", "agent-infra"])
+			assert.equal(writerGet(namespace).status, 1);
+		const assertRefused = (result, code) => {
+			assert.equal(result.status, 1);
+			assert.equal(result.stdout, "");
+			assert.equal(result.stderr.trim(), `PREVIEW_INPUT_INSTALLATION_${code}`);
+		};
+		assertRefused(
+			launch("p2", "deny-namespace-get", "readback"),
+			"ACCESS_DENIED",
+		);
+		assert.deepEqual(readFileSync(store), p2Installed);
+
+		const old = JSON.parse(p2Installed);
+		const bootstrapId = "clusterrole//agent-infra-preview-p2-bootstrap";
+		const role = old.objects[bootstrapId];
+		const grant = {
+			apiGroups: [""],
+			resources: ["namespaces"],
+			verbs: ["get"],
+			resourceNames: ["agent-infra-preview-p2"],
+		};
+		assert.deepEqual(role.rules.pop(), grant);
+		assert.deepEqual(role.rules[0], { ...grant, verbs: ["patch", "delete"] });
+		const input = old.objects[`secret/${control}/p2-deploy-input`];
+		input.data = {
+			"inputs.gz": "uploaded-archive",
+			"binding.json": "published-binding",
+		};
+		const material = {
+			apiVersion: "v1",
+			kind: "Secret",
+			metadata: {
+				name: "p2-deploy-material-source",
+				namespace: control,
+				uid: uid(60),
+				resourceVersion: "60",
+			},
+			data: Object.fromEntries(
+				Array.from({ length: 27 }, (_, index) => [
+					`material-${index}`,
+					`synthetic-${index}`,
+				]),
+			),
+		};
+		old.objects[`secret/${control}/p2-deploy-material-source`] = material;
+		const baseline = JSON.stringify(old);
+		writeFileSync(store, baseline);
+		assert.equal(writerGet("agent-infra-preview-p2").status, 1);
+		assertRefused(launch("p2", "", "apply"), "OWNERSHIP_CHANGED");
+
+		rmSync(planFile);
+		const migration = launch("p2", "", "plan");
+		assert.equal(migration.status, 0, migration.stderr);
+		assert.equal(JSON.parse(migration.stdout).bootstrapMigration, undefined);
+		assert.equal(readFileSync(store, "utf8"), baseline);
+		const migrationPlan = JSON.parse(readFileSync(planFile));
+		assert.deepEqual(migrationPlan.bootstrapMigration, {
+			name: role.metadata.name,
+			uid: role.metadata.uid,
+			resourceVersion: role.metadata.resourceVersion,
+			rules: role.rules,
+			add: grant,
+		});
+		assertRefused(launch("p2", "", "readback"), "INCOMPLETE");
+		for (const change of [
+			(role) => {
+				role.metadata.uid = uid(61);
+			},
+			(role) => {
+				role.metadata.resourceVersion = "unexpected";
+			},
+			(role) => {
+				role.metadata.annotations[
+					"agent-infra.agora.io/preview-input-installation"
+				] = uid(61);
+			},
+			(role) => {
+				role.rules[0].verbs.push("list");
+			},
+			(role) => {
+				role.rules[0].resourceNames.push("agent-infra-preview-p5");
+			},
+			(role) => {
+				role.rules[0].resourceNames = ["agent-infra-preview-p5"];
+			},
+		]) {
+			const drifted = structuredClone(old);
+			change(drifted.objects[bootstrapId]);
+			const snapshot = JSON.stringify(drifted);
+			writeFileSync(store, snapshot);
+			assertRefused(launch("p2", "", "apply"), "OWNERSHIP_CHANGED");
+			assert.equal(readFileSync(store, "utf8"), snapshot);
+		}
+		writeFileSync(store, baseline);
+		assertRefused(launch("p5", "", "apply"), "OWNERSHIP_CHANGED");
+		assert.equal(readFileSync(store, "utf8"), baseline);
+		assertRefused(
+			launch("p2", "bootstrap-rv-race", "apply"),
+			"OWNERSHIP_CHANGED",
+		);
+		const raced = JSON.parse(readFileSync(store));
+		assert.notEqual(
+			raced.objects[bootstrapId].metadata.resourceVersion,
+			role.metadata.resourceVersion,
+		);
+		raced.objects[bootstrapId].metadata.resourceVersion =
+			role.metadata.resourceVersion;
+		assert.deepEqual(raced.objects, old.objects);
+
+		writeFileSync(store, baseline);
+		assertRefused(
+			launch("p2", "bootstrap-patch-lost", "apply"),
+			"READBACK_UNKNOWN",
+		);
+		assert.equal(readFileSync(store, "utf8"), baseline);
+		assertRefused(
+			launch("p2", "bootstrap-readback-lost", "apply"),
+			"READBACK_UNKNOWN",
+		);
+		const upgraded = readFileSync(store);
+		const upgradedObjects = JSON.parse(upgraded).objects;
+		const updatedRole = upgradedObjects[bootstrapId];
+		assert.notEqual(
+			updatedRole.metadata.resourceVersion,
+			role.metadata.resourceVersion,
+		);
+		assert.deepEqual(updatedRole, {
+			...role,
+			metadata: {
+				...role.metadata,
+				resourceVersion: updatedRole.metadata.resourceVersion,
+			},
+			rules: [...role.rules, grant],
+		});
+		assert.deepEqual({ ...upgradedObjects, [bootstrapId]: role }, old.objects);
+		assert.equal(writerGet("agent-infra-preview-p2").status, 0);
+		for (const operation of ["readback", "apply"]) {
+			const result = launch("p2", "", operation);
+			assert.equal(result.status, 0, result.stderr);
+			assert.equal(JSON.parse(result.stdout).state, "installed");
+			assert.deepEqual(readFileSync(store), upgraded);
+		}
+		writeFileSync(store, baseline);
+		const appliedMigration = launch("p2", "", "apply");
+		assert.equal(appliedMigration.status, 0, appliedMigration.stderr);
+		assert.deepEqual(readFileSync(store), upgraded);
+		const migrationReadback = launch("p2", "", "readback");
+		assert.equal(migrationReadback.status, 0, migrationReadback.stderr);
+		assert.deepEqual(
+			JSON.parse(migrationReadback.stdout),
+			JSON.parse(appliedMigration.stdout),
+		);
+
+		rmSync(planFile);
+		const settled = launch("p2", "", "plan");
+		assert.equal(settled.status, 0, settled.stderr);
+		assert.equal(
+			JSON.parse(readFileSync(planFile)).bootstrapMigration,
+			undefined,
+		);
+		const repeated = launch("p2", "", "apply");
+		assert.equal(repeated.status, 0, repeated.stderr);
+		assert.deepEqual(readFileSync(store), upgraded);
+		writeFileSync(store, afterP5);
 		const beforeFailures = readFileSync(store);
 		rmSync(planFile);
 		for (const [failure, error] of [
@@ -1472,6 +1701,9 @@ switch (basename(process.argv[1])) {
 		const applied = launch("p5", "", "apply", selected);
 		assert.equal(applied.status, 0, applied.stderr);
 		assert.equal(JSON.parse(applied.stdout).state, "installed");
+		assert.equal(writerGet("agent-infra-preview-p2").status, 0);
+		assert.equal(writerGet("agent-infra-preview-p5").status, 0);
+		assert.equal(writerGet("agent-infra-preview-p4").status, 1);
 		const after = JSON.parse(readFileSync(store)).objects;
 		for (const [key, object] of Object.entries(JSON.parse(snapshot).objects)) {
 			if (

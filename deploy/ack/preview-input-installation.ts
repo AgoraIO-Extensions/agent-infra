@@ -14,6 +14,7 @@ import { parsePreviewBrowserSite, type PreviewBrowserSite } from "./preview-brow
 import { privateBytes } from "./private-input.ts";
 import {
 	admission,
+	bootstrapNamespaceGet,
 	control,
 	deployMatch,
 	deployValidations,
@@ -67,6 +68,13 @@ type ObjectReference = {
 };
 type LegacyPredicates = { route: string; expressions: string[] };
 type LegacyBaseline = LegacyPredicates & { resourceVersion: string };
+type BootstrapMigration = {
+	name: string;
+	uid: string;
+	resourceVersion: string;
+	rules: NonNullable<KubeObject["rules"]>;
+	add: ReturnType<typeof bootstrapNamespaceGet>;
+};
 type Receipt = {
 	slot: InputSlot;
 	namespace: string;
@@ -84,6 +92,7 @@ type Plan = Receipt & {
 	sourceTrustSha256: string;
 	legacyBaseline: LegacyBaseline;
 	proposed: LegacyPredicates;
+	bootstrapMigration?: BootstrapMigration;
 };
 type Adapter = {
 	kube: Kube;
@@ -352,19 +361,14 @@ function verifyGrant(kube: Kube, slot: InputSlot) {
 		checkSecret(principal, "get", "agent-infra-deployer", false, "production-deployer");
 		checkSecret(principal, "create", "agent-infra", false);
 	}
-	review(kube, writer, { group: "", resource: "namespaces", verb: "create" }, true);
-	review(
-		kube,
-		writer,
-		{
-			group: "",
-			resource: "namespaces",
-			verb: "patch",
-			name: namespaceFor(slot),
-		},
-		true,
-	);
-	review(kube, writer, { group: "", resource: "namespaces", verb: "patch", name: "agent-infra" }, false);
+	const checkNamespace = (verb: string, allow: boolean, name?: string) =>
+		review(kube, writer, { group: "", resource: "namespaces", verb, ...(name ? { name } : {}) }, allow);
+	checkNamespace("create", true);
+	checkNamespace("get", true, namespaceFor(slot));
+	checkNamespace("patch", true, namespaceFor(slot));
+	checkNamespace("patch", false, "agent-infra");
+	checkNamespace("list", false);
+	checkNamespace("watch", false);
 }
 function resourceAccess(kube: Kube, object: KubeObject, verb: "create" | "patch") {
 	const { group, resource } = apiResource(object);
@@ -407,8 +411,20 @@ function patchLegacy(kube: Kube, shared: KubeObject, baseline: LegacyBaseline, d
 	);
 }
 
+function patchBootstrap(kube: Kube, role: KubeObject, migration: BootstrapMigration) {
+	kube(
+		["patch", ...locator(role), "--type=json", "--patch-file=/dev/stdin", "-o", "name"],
+		JSON.stringify([
+			{ op: "test", path: "/metadata/uid", value: migration.uid },
+			{ op: "test", path: "/metadata/resourceVersion", value: migration.resourceVersion },
+			{ op: "test", path: "/rules", value: migration.rules },
+			{ op: "add", path: "/rules/-", value: migration.add },
+		]),
+	);
+}
+
 function toReceipt(plan: Plan): Receipt {
-	const { legacyBaseline, proposed, sourceTrustSha256, ...receipt } = plan;
+	const { legacyBaseline, proposed, sourceTrustSha256, bootstrapMigration, ...receipt } = plan;
 	return receipt;
 }
 
@@ -499,7 +515,26 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		if (found) verifyOwned(found, object, slot, verifySite);
 		return found;
 	};
-	const receipts = desired.map((object) => reference(object, readOwned(object)));
+	const bootstrap = desired.find((object) =>
+		object.kind === "ClusterRole" && object.metadata.name === namespace + "-bootstrap");
+	requireValue(bootstrap?.rules, codes.drift);
+	const add = bootstrapNamespaceGet(slot);
+	const rules = bootstrap.rules.filter((rule) => !isDeepStrictEqual(rule, add));
+	const previousBootstrap = { ...bootstrap, rules };
+	const foundBootstrap = read(kube, bootstrap);
+	const legacyBootstrap = foundBootstrap && isDeepStrictEqual(foundBootstrap.rules, rules);
+	if (foundBootstrap)
+		verifyOwned(foundBootstrap, legacyBootstrap ? previousBootstrap : bootstrap, slot, verifySite);
+	const bootstrapSnapshot = (current: KubeObject, resourceVersion = current.metadata.resourceVersion!): BootstrapMigration => ({
+		name: bootstrap.metadata.name,
+		uid: current.metadata.uid!,
+		resourceVersion,
+		rules,
+		add,
+	});
+	const bootstrapMigration = legacyBootstrap ? bootstrapSnapshot(foundBootstrap) : undefined;
+	const receipts = desired.map((object) =>
+		reference(object, object === bootstrap ? foundBootstrap : readOwned(object)));
 	const share = legacyState(target, io, verifySite);
 	const header = {
 		slot,
@@ -519,6 +554,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		sourceTrustSha256,
 		legacyBaseline: share.baseline,
 		proposed: share.proposed,
+		...(bootstrapMigration ? { bootstrapMigration } : {}),
 	};
 	if (operation === "plan") return plan;
 	requireValue(
@@ -541,6 +577,21 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		codes.drift,
 	);
 
+	const approvedMigration = approved.bootstrapMigration;
+	requireValue(
+		approvedMigration
+			? foundBootstrap &&
+				typeof approvedMigration.resourceVersion === "string" &&
+				approvedMigration.resourceVersion.length > 0 &&
+				isDeepStrictEqual(approvedMigration, bootstrapSnapshot(foundBootstrap, approvedMigration.resourceVersion)) &&
+				(bootstrapMigration
+					? bootstrapMigration.resourceVersion === approvedMigration.resourceVersion
+					: foundBootstrap.metadata.resourceVersion !== approvedMigration.resourceVersion)
+			: !bootstrapMigration,
+		codes.drift,
+	);
+	if (operation === "readback") requireValue(!bootstrapMigration, codes.incomplete);
+
 	const alreadyInstalled =
 		share.active &&
 		receipts.every((entry) => entry.uid) &&
@@ -561,6 +612,31 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	if (operation === "apply" && !alreadyInstalled) {
 		for (const [index, object] of desired.entries()) if (!receipts[index]!.uid) resourceAccess(kube, object, "create");
 		if (!share.active) resourceAccess(kube, share.current, "patch");
+	}
+	if (operation === "apply" && bootstrapMigration) {
+		resourceAccess(kube, bootstrap, "patch");
+		requireValue(fence() === namespaceUid, codes.drift);
+		const before = read(kube, bootstrap);
+		requireValue(
+			before?.metadata.uid === bootstrapMigration.uid &&
+				before.metadata.resourceVersion === bootstrapMigration.resourceVersion,
+			codes.drift,
+		);
+		verifyOwned(before, previousBootstrap, slot, verifySite);
+		let failure: unknown;
+		try {
+			patchBootstrap(kube, before, bootstrapMigration);
+		} catch (error) {
+			failure = error;
+		}
+		const after = read(kube, bootstrap);
+		if (failure instanceof InstallationError && failure.message === codes.denied) throw failure;
+		requireValue(after?.metadata.uid === bootstrapMigration.uid, codes.drift);
+		if (failure && after.metadata.resourceVersion === bootstrapMigration.resourceVersion) throw failure;
+		requireValue(after.metadata.resourceVersion !== bootstrapMigration.resourceVersion, codes.drift);
+		verifyOwned(after, bootstrap, slot, verifySite);
+	}
+	if (operation === "apply" && !alreadyInstalled) {
 		for (const [index, object] of desired.entries()) {
 			requireValue(fence() === namespaceUid, codes.drift);
 			const before = readOwned(object);
@@ -626,6 +702,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		sourceTrustSha256,
 		legacyBaseline: applied.baseline,
 		proposed: applied.proposed,
+		...(approvedMigration ? { bootstrapMigration: approvedMigration } : {}),
 	};
 }
 
