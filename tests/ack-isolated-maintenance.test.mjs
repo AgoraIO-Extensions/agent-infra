@@ -23,6 +23,8 @@ import {
 } from "../deploy/ack/isolated-recovery-candidate.ts";
 import { readQualificationScope } from "../deploy/ack/isolated-recovery-qualification.ts";
 import {
+	fixtureAdmissionDenial,
+	fixtureAdmits,
 	modelToken,
 	relayKey,
 } from "./support/ack-recovery-qualification-api.mjs";
@@ -513,6 +515,22 @@ function maintenanceFixture(
 				stdio: ["pipe", "pipe", "pipe"],
 			});
 		} catch (error) {
+			// These deliberate dry-run denials prove the fixture's admission boundary.
+			if (
+				file === "kubectl" &&
+				args[5] === "create" &&
+				args[6] === "--raw" &&
+				args[7].endsWith("?dryRun=All") &&
+				error.status === 1 &&
+				error.stderr?.trim() ===
+					`Error from server (Forbidden): ${fixtureAdmissionDenial}` &&
+				!fixtureAdmits(
+					readQualificationScope(recoveryWindow.scope),
+					JSON.parse(options.input),
+					true,
+				)
+			)
+				throw error;
 			nativeDiagnostics.push(nativeExit(stage, error));
 			if (options.detached && error.code === "ETIMEDOUT" && error.pid > 0) {
 				try {
@@ -1480,7 +1498,7 @@ for (const mode of [
 		if (mode === "forward-failed")
 			assert.match(
 				logs,
-				/native template preflight: status=1 signal=none code=none error=PORT_FORWARD_FAILED/u,
+				/^native template preflight: status=1 signal=none code=none error=PORT_FORWARD_FAILED/u,
 			);
 		if (originalReceipt) {
 			const success = mode === "intent-success";

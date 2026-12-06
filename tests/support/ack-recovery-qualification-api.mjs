@@ -171,6 +171,8 @@ const discovery = [
 ];
 export const modelToken = "synthetic-probe-auth-token-never-published";
 export const relayKey = "synthetic-probe-relay-key-never-published";
+export const fixtureAdmissionDenial =
+	"ValidatingAdmissionPolicy 'ack4405-recovery-qualification' with binding 'ack4405-recovery-qualification' denied request: ACK_4405_QUALIFICATION_CREATE_OUTSIDE_SCOPE";
 
 async function listen(t, server) {
 	server.listen(0, "127.0.0.1");
@@ -632,13 +634,7 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 			const object = await readJson(request);
 			const dry = searchParams.get("dryRun") === "All";
 			if (!fixtureAdmits(scope, object, dry))
-				return reply(
-					403,
-					status(
-						403,
-						"ValidatingAdmissionPolicy 'ack4405-recovery-qualification' with binding 'ack4405-recovery-qualification' denied request: ACK_4405_QUALIFICATION_CREATE_OUTSIDE_SCOPE",
-					),
-				);
+				return reply(403, status(403, fixtureAdmissionDenial));
 			if (dry) {
 				if (mode === "dry-run-pod-drift" && object.kind === "Pod")
 					object.spec.nodeSelector.type = "ordinary";
