@@ -214,21 +214,26 @@ export async function archiveRetainedPiWorkspace(input: {
 				expect(await pvc.read(pvcName)).toBeNull();
 				intent = undefined;
 			},
+			async completePvcArchiveOverLimit() {
+				throw new Error("Expected the legacy Pi archive to fit");
+			},
 		},
 		client,
 		pvc,
-		profile,
-		policy: {
-			...workloadTestPolicy,
-			namespace,
-			runtimeAuth: {
-				...sessionSandboxRuntimeAuthFixture,
-				fileExchangeOrigin: origin,
+		admission: {
+			profile,
+			policy: {
+				...workloadTestPolicy,
+				namespace,
+				runtimeAuth: {
+					...sessionSandboxRuntimeAuthFixture,
+					fileExchangeOrigin: origin,
+				},
+				dnsEgress: allocation.egress.dnsEgress,
+				fileExchangeEgress: allocation.egress.fileExchangeEgress,
 			},
-			dnsEgress: allocation.egress.dnsEgress,
-			fileExchangeEgress: allocation.egress.fileExchangeEgress,
+			serviceToken: sessionSandboxDeploymentTokenFixture,
 		},
-		serviceToken: sessionSandboxDeploymentTokenFixture,
 	});
 	const signal = AbortSignal.timeout(180_000);
 	let interruptedPodUid: string | undefined;

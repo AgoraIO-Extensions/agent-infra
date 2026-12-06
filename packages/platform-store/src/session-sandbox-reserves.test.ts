@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
+import { readFile } from "node:fs/promises";
+import {
+	type WorkspaceCheckpointPodProfileV1,
+	workspaceCheckpointLimitBytesV1,
+} from "@agent-infra/contracts/files";
 import { ConversationProjectionV1Schema } from "@agent-infra/contracts/pilot";
 import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import {
@@ -11,6 +15,7 @@ import {
 	createAgentManagementV1,
 	createConversationExecutionUseCaseV1,
 	createConversationTaskAdmissionUseCaseV1,
+	createSessionWorkspaceReclamationV1,
 	decodeAgentConfigurationRecordV3,
 	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxReserveConfigurationV1,
@@ -39,6 +44,8 @@ import {
 } from "../../../apps/platform-worker/src/kubernetes.fixture.js";
 import { createSessionSandboxReserveAdapterV1 } from "../../../apps/platform-worker/src/session-reserve-adapter.js";
 import { createPlatformSessionReserveWorkerV1 } from "../../../apps/platform-worker/src/session-reserve-worker.js";
+import { createSessionWorkspaceArchiver } from "../../../apps/platform-worker/src/session-workspace-archive.js";
+import { sessionWorkspacePvcPort } from "../../../apps/platform-worker/src/session-workspace-retention.js";
 import {
 	sessionSandboxDeploymentTokenFixture,
 	sessionSandboxRuntimeAuthFixture,
@@ -729,8 +736,13 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			| "expire"
 			| "expire-after-resume-request"
 			| "expire-after-restart"
-			| "stop-after-prepare",
+			| "stop-after-prepare"
+			| "expire-over-limit"
+			| "retry-over-limit-new-stop",
 	) {
+		const overLimit =
+			scenario === "expire-over-limit" ||
+			scenario === "retry-over-limit-new-stop";
 		const repository = "registry.example.test/runtime/pi";
 		await seedReserveAgent("pi", true, false, repository);
 		const created = await create(execution(null));
@@ -873,6 +885,11 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			"deployment-retention-policy",
 			7 * 86_400_000,
 		);
+		if (overLimit) {
+			await sql`insert into platform.session_sandbox_resource_charges(sandbox_id,namespace,resources,compute_released)
+				values(${t.sandboxId},${t.namespace},${sql.json(resources)},true)
+				on conflict (sandbox_id) do update set resources=excluded.resources,compute_released=true`;
+		}
 		const checkpoints = new PostgresWorkspaceCheckpointStoreV1(
 			database.databaseUrl,
 		);
@@ -897,6 +914,286 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			} as const;
 			expect(await checkpoints.isCurrent(access)).toBe(false);
 			await retention.authorizePvcArchiveCopy(intent, podUid);
+			if (overLimit) {
+				const policy = {
+					namespace: t.namespace,
+					minimumStoppedMs: 90 * 86_400_000,
+					retainedAgentIds: [],
+					retainedSessionIds: [],
+					retainedSandboxIds: [],
+				};
+				await sql`revoke all on database platform_test from public`;
+				const [readerRole] =
+					await sql`select 1 from pg_roles where rolname='agent_infra_reclamation_ro'`;
+				if (!readerRole) {
+					const roleConnection = postgres(database.databaseUrl, { max: 1 });
+					try {
+						await roleConnection.unsafe(
+							await readFile(
+								new URL(
+									"../../../deploy/ack/operator/session-workspace-reclamation-db-ro.sql",
+									import.meta.url,
+								),
+								"utf8",
+							),
+						);
+						await roleConnection`alter role agent_infra_reclamation_ro login password 'archive-preview-fixture'`;
+					} finally {
+						await roleConnection.end();
+					}
+				}
+				const readerUrl = new URL(database.databaseUrl);
+				readerUrl.username = "agent_infra_reclamation_ro";
+				readerUrl.password = "archive-preview-fixture";
+				const previewStore = new PostgresSessionWorkspaceReclamationStoreV1(
+					readerUrl.toString(),
+					policy,
+					"archive-preview-fixture",
+					7 * 86_400_000,
+				);
+				const preview = () => previewStore.previewRetention([t.name]);
+				const age = (
+					days: number,
+				) => sql`update platform.conversation_audit_events set
+					occurred_at=now()-${days} * interval '1 day' where id='stopped-proof' and conversation_id=${sessionId}`;
+				try {
+					await age(91);
+					expect((await retention.duePvcCandidates("")).candidates).toEqual([]);
+					expect((await preview()).pvc).toEqual([]);
+					await age(8);
+					const report = {
+						kind: "over_limit",
+						baseSequence: 0,
+						workspaceBytes: workspaceCheckpointLimitBytesV1 + 1,
+					} as const;
+					expect(
+						await checkpoints.reserve(access, report, {
+							maxPartBytes: 128,
+							maxDeltas: 3,
+							maxDeltaBytes: 256,
+						}),
+					).toEqual({ outcome: "over_limit", sequence: 1 });
+					const cluster = fakeKubernetesApi();
+					const client = { ...cluster.client, namespace: t.namespace };
+					const volume = sessionWorkspacePvcPort(client);
+					const originalPvc = {
+						apiVersion: "v1",
+						kind: "PersistentVolumeClaim",
+						metadata: {
+							name: t.name,
+							namespace: t.namespace,
+							uid: t.uid,
+							resourceVersion: t.resourceVersion,
+							finalizers: ["kubernetes.io/pvc-protection"],
+						},
+						spec: { volumeName: "original-volume" },
+						status: { phase: "Bound" },
+					};
+					cluster.seed(originalPvc);
+					const archiver = createSessionWorkspaceArchiver({
+						client,
+						pvc: volume,
+						store: retention,
+						admission: {
+							profile,
+							policy: {
+								...workloadTestPolicy,
+								namespace: t.namespace,
+								runtimeAuth: {
+									...sessionSandboxRuntimeAuthFixture,
+									fileExchangeOrigin: `http://platform-api.${t.namespace}.svc:3000`,
+								},
+								fileExchangeEgress: [
+									{
+										destination: {
+											namespace: t.namespace,
+											podLabels: { component: "platform-api" },
+										},
+										port: 3000,
+									},
+								],
+							},
+							serviceToken: sessionSandboxDeploymentTokenFixture,
+						},
+					});
+					const signal = new AbortController().signal;
+					const archiveWithoutAdmission = createSessionWorkspaceArchiver({
+						client,
+						pvc: volume,
+						store: retention,
+					});
+					for (const identity of [
+						{ uid: "replacement-uid" },
+						{ resourceVersion: "99" },
+					]) {
+						cluster.seed({
+							...originalPvc,
+							metadata: { ...originalPvc.metadata, ...identity },
+						});
+						await archiveWithoutAdmission.runOnce(signal);
+						expect(
+							(await retention.readPvcArchive(t.sandboxId))?.result?.outcome,
+						).toBe("over_limit");
+						expect(await volume.read(t.name)).toMatchObject(identity);
+					}
+					cluster.seed(originalPvc);
+					const otherReader = {
+						apiVersion: "v1",
+						kind: "Pod",
+						metadata: {
+							name: "fixture-reader",
+							namespace: t.namespace,
+							uid: "fixture-reader-uid",
+							resourceVersion: "7",
+						},
+						spec: {
+							volumes: [
+								{
+									name: "source",
+									persistentVolumeClaim: { claimName: t.name },
+								},
+							],
+						},
+					};
+					cluster.seed(otherReader);
+					await archiveWithoutAdmission.runOnce(signal);
+					expect(
+						(await retention.readPvcArchive(t.sandboxId))?.result?.outcome,
+					).toBe("over_limit");
+					await client.delete(otherReader);
+					await archiveWithoutAdmission.runOnce(signal);
+					expect(await retention.readPvcArchive(t.sandboxId)).toBeUndefined();
+					expect(await checkpoints.isCurrent(access)).toBe(false);
+					await archiver.runOnce(signal);
+					await archiver.runOnce(signal);
+					expect(cluster.writes).toEqual([]);
+					expect((await retention.duePvcArchives("")).candidates).toEqual([]);
+					expect((await retention.duePvcCandidates("")).candidates).toEqual([]);
+					expect(await preview()).toEqual({
+						archive: [],
+						pvc: [],
+						checkpoint: [],
+					});
+					expect(await volume.read(t.name)).toEqual({
+						uid: t.uid,
+						resourceVersion: t.resourceVersion,
+					});
+					const charges =
+						() => sql`select released, resources->>'storageBytes' as storage
+					from platform.session_sandbox_resource_charges where sandbox_id=${t.sandboxId}`;
+					expect(await charges()).toEqual([
+						{ released: false, storage: String(resources.storageBytes) },
+					]);
+					expect(await previewStore.inspectRetention(t)).toMatchObject({
+						state: {
+							workspace_storage: "pvc",
+							archive_phase: "failed",
+							archive_copy_outcome: "over_limit",
+							released: false,
+						},
+						journal: [
+							{ action: "conversation.workspace.archive.started" },
+							{ action: "conversation.workspace.archive.over_limit" },
+						],
+					});
+					if (scenario === "retry-over-limit-new-stop") {
+						const nextFence = t.resourceFence + 1;
+						const receipt = {
+							...stopReceipt,
+							sourceResourceFence: t.resourceFence,
+							targetResourceFence: nextFence,
+						};
+						await sql`update platform.session_sandbox_allocations set resource_fence=${nextFence},
+							resource_observation=${sql.json({ ...stopped, sourceStop: receipt })}
+							where sandbox_id=${t.sandboxId}`;
+						await sql`update platform.outbox_items set payload=jsonb_set(payload,'{lifecycle}',
+							${sql.json({ ...lifecycle, source: { ...lifecycle.source, resourceFence: t.resourceFence }, stopReceipt: receipt })})
+							where scope_id=${sessionId}`;
+						await sql`insert into platform.conversation_audit_events(id,conversation_id,agent_id,actor_id,action,trace_id,request_id,occurred_at,details)
+							values('next-stopped-proof',${sessionId},'agent','user-a','conversation.sandbox.observed','trace','request',now()-interval '8 days',
+								${sql.json({ sandboxId: t.sandboxId, sessionGeneration: 1, resourceFence: nextFence, status: "stopped" })})`;
+						const { resourceVersion: _version, ...fresh } = {
+							...t,
+							resourceFence: nextFence,
+						};
+						expect((await preview()).archive).toEqual([fresh]);
+						expect((await retention.duePvcArchives("")).candidates).toEqual([
+							fresh,
+						]);
+						expect(
+							await retention.preparePvcArchive(
+								{ ...fresh, resourceVersion: t.resourceVersion },
+								profile,
+							),
+						).toMatchObject({
+							operationId: expect.not.stringMatching(intent.operationId),
+							target: { resourceFence: nextFence, uid: t.uid },
+						});
+						return;
+					}
+					await age(91);
+					const { resourceVersion: _version, ...candidate } = t;
+					expect({
+						worker: (await retention.duePvcCandidates("")).candidates,
+						preview: (await preview()).pvc,
+					}).toEqual({ worker: [candidate], preview: [candidate] });
+					const protecting = new PostgresSessionWorkspaceReclamationStoreV1(
+						database.databaseUrl,
+						{ ...policy, retainedSessionIds: [sessionId] },
+						"archive-protected-fixture",
+					);
+					try {
+						expect((await protecting.duePvcCandidates("")).candidates).toEqual(
+							[],
+						);
+					} finally {
+						await protecting.close();
+					}
+					const reclamation = createSessionWorkspaceReclamationV1(
+						retention,
+						volume,
+					);
+					cluster.seed({
+						...originalPvc,
+						metadata: { ...originalPvc.metadata, uid: "m-replacement" },
+					});
+					await expect(reclamation.execute(t)).rejects.toThrow(
+						"WORKSPACE_PVC_IDENTITY_CONFLICT",
+					);
+					expect(await volume.read(t.name)).toMatchObject({
+						uid: "m-replacement",
+					});
+					cluster.seed(originalPvc);
+					cluster.loseNextDelete("PersistentVolumeClaim", t.name);
+					await expect(reclamation.execute(t)).rejects.toThrow();
+					expect(await charges()).toEqual([
+						{ released: false, storage: String(resources.storageBytes) },
+					]);
+					expect(await previewStore.inspectRetention(t)).toMatchObject({
+						state: { conversation_status: "unavailable" },
+					});
+					await cluster.completeDeferredDelete();
+					expect(await reclamation.execute(t)).toBe("completed");
+					expect(await reclamation.execute(t)).toBe("completed");
+					expect(await volume.read(t.name)).toBeNull();
+					expect(await charges()).toEqual([
+						{ released: true, storage: String(resources.storageBytes) },
+					]);
+					expect(
+						(await previewStore.inspectRetention(t)).journal.map(
+							({ action }) => action,
+						),
+					).toEqual([
+						"conversation.workspace.archive.started",
+						"conversation.workspace.archive.over_limit",
+						"conversation.workspace.reclamation.started",
+						"conversation.workspace.reclamation.completed",
+					]);
+				} finally {
+					await previewStore.close();
+				}
+				return;
+			}
 			const serviceToken = "test-archive-credential";
 			const sourceBinding = {
 				namespace: t.namespace,
@@ -1368,6 +1665,8 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 		"expire-after-resume-request",
 		"expire-after-restart",
 		"stop-after-prepare",
+		"expire-over-limit",
+		"retry-over-limit-new-stop",
 	] as const)(
 		"keeps the PVC bound until the same confirmed legacy Pi archive can replace it (%s)",
 		verifyLegacyArchive,

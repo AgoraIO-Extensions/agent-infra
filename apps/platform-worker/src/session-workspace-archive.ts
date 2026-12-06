@@ -44,25 +44,31 @@ export function createSessionWorkspaceArchiver(input: {
 		| "releasePvcArchivePod"
 		| "prepareArchivedPvcDeletion"
 		| "completePvcArchive"
+		| "completePvcArchiveOverLimit"
 	>;
 	pvc: SessionWorkspacePvcPortV1;
 	client: WorkerKubernetesClientV1;
-	policy: KubernetesWorkloadPolicyV1;
-	profile: WorkspaceCheckpointPodProfileV1;
-	serviceToken: string;
+	admission?: {
+		policy: KubernetesWorkloadPolicyV1;
+		profile: WorkspaceCheckpointPodProfileV1;
+		serviceToken: string;
+	};
 }) {
-	const { store, pvc, client, profile: admissionProfile, policy } = input;
-	const origin = policy.runtimeAuth?.fileExchangeOrigin;
+	const { store, pvc, client, admission } = input;
+	const origin = admission?.policy.runtimeAuth?.fileExchangeOrigin;
 	if (
-		!origin ||
-		!policy.fileExchangeEgress?.length ||
-		client.namespace !== admissionProfile.namespace
+		admission &&
+		(!origin ||
+			!admission.policy.fileExchangeEgress?.length ||
+			client.namespace !== admission.profile.namespace)
 	)
 		throw new Error("WORKSPACE_ARCHIVE_CONFIGURATION_INVALID");
-	const egress = workloadEgressRulesV1({
-		fileExchangeEgress: policy.fileExchangeEgress,
-		dnsEgress: policy.dnsEgress,
-	});
+	const egress =
+		admission &&
+		workloadEgressRulesV1({
+			fileExchangeEgress: admission.policy.fileExchangeEgress,
+			dnsEgress: admission.policy.dnsEgress,
+		});
 	let afterCandidate = "";
 	let afterIntent = "";
 
@@ -123,44 +129,11 @@ export function createSessionWorkspaceArchiver(input: {
 				throw new Error("WORKSPACE_ARCHIVE_PVC_IDENTITY_CONFLICT");
 		};
 
-		const network: V1NetworkPolicy = {
-			apiVersion: "networking.k8s.io/v1",
-			kind: "NetworkPolicy",
-			metadata,
-			spec: {
-				podSelector: { matchLabels: labels },
-				policyTypes: ["Ingress", "Egress"],
-				ingress: [],
-				egress,
-			},
-		};
-		const ensureNetwork = async (
-			podLabels: Readonly<Record<string, string>>,
-			launch = false,
-		) => {
+		const removeNetwork = async () => {
 			const current = await client.read<V1NetworkPolicy>("NetworkPolicy", name);
-			if (current) {
-				assertOwned(current, metadata);
-				if (
-					!matchesNetworkPolicySpec(
-						current.spec && {
-							...current.spec,
-							ingress: current.spec.ingress ?? [],
-						},
-						network.spec,
-					)
-				)
-					throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
-			} else if (launch) await client.create(network);
-			else throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
-			if (
-				hasAdditionalEgressPolicyV1(
-					await client.list<V1NetworkPolicy>("NetworkPolicy", ""),
-					network,
-					podLabels,
-				)
-			)
-				throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
+			if (!current) return;
+			assertOwned(current, metadata);
+			await client.delete(current);
 		};
 
 		const pod = await client.read<V1Pod>("Pod", name);
@@ -212,8 +185,61 @@ export function createSessionWorkspaceArchiver(input: {
 				throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
 		}
 
-		if (intent.result?.outcome === "over_limit")
-			throw new Error("WORKSPACE_ARCHIVE_COPY_FAILED");
+		if (intent.result?.outcome === "over_limit") {
+			await requireOriginal();
+			if (pod) {
+				await client.delete(pod);
+				return;
+			}
+			if (!(await isUnmounted(target)))
+				throw new Error("WORKSPACE_ARCHIVE_SOURCE_MOUNTED");
+			await removeNetwork();
+			await store.completePvcArchiveOverLimit(intent);
+			return;
+		}
+		if (!admission || !origin || !egress) return;
+		const { policy, serviceToken } = admission;
+
+		const network: V1NetworkPolicy = {
+			apiVersion: "networking.k8s.io/v1",
+			kind: "NetworkPolicy",
+			metadata,
+			spec: {
+				podSelector: { matchLabels: labels },
+				policyTypes: ["Ingress", "Egress"],
+				ingress: [],
+				egress,
+			},
+		};
+		const ensureNetwork = async (
+			podLabels: Readonly<Record<string, string>>,
+			launch = false,
+		) => {
+			const current = await client.read<V1NetworkPolicy>("NetworkPolicy", name);
+			if (current) {
+				assertOwned(current, metadata);
+				if (
+					!matchesNetworkPolicySpec(
+						current.spec && {
+							...current.spec,
+							ingress: current.spec.ingress ?? [],
+						},
+						network.spec,
+					)
+				)
+					throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
+			} else if (launch) await client.create(network);
+			else throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
+			if (
+				hasAdditionalEgressPolicyV1(
+					await client.list<V1NetworkPolicy>("NetworkPolicy", ""),
+					network,
+					podLabels,
+				)
+			)
+				throw new Error("WORKSPACE_ARCHIVE_NETWORK_CONFLICT");
+		};
+
 		if (intent.phase === "copy" && pod?.status?.phase === "Failed") {
 			await requireOriginal();
 			await client.delete(pod);
@@ -261,7 +287,7 @@ export function createSessionWorkspaceArchiver(input: {
 					// Kubernetes assigns the UID at creation and starts the container
 					// only after this mandatory, Pod-bound Secret can be mounted.
 					const token = sessionSandboxArchiveTokenV1(
-						input.serviceToken,
+						serviceToken,
 						{
 							namespace: target.namespace,
 							sandboxId: target.sandboxId,
@@ -413,14 +439,7 @@ export function createSessionWorkspaceArchiver(input: {
 		}
 		if (await pvc.read(target.name)) return;
 		// A converter's Secret is collected by its Kubernetes Pod owner reference.
-		const existingNetwork = await client.read<V1NetworkPolicy>(
-			"NetworkPolicy",
-			name,
-		);
-		if (existingNetwork) {
-			assertOwned(existingNetwork, metadata);
-			await client.delete(existingNetwork);
-		}
+		await removeNetwork();
 		await store.completePvcArchive(intent);
 	}
 
@@ -438,10 +457,12 @@ export function createSessionWorkspaceArchiver(input: {
 			afterIntent = pending.next;
 			for (const entry of pending.targets) {
 				if (signal.aborted) return;
+				if (!admission && entry.result?.outcome !== "over_limit") continue;
 				await resume(entry, signal).catch(() =>
 					console.warn("WORKSPACE_ARCHIVE_UNCONFIRMED", entry.target.sandboxId),
 				);
 			}
+			if (!admission) return;
 			const due = await store.duePvcArchives(afterCandidate);
 			afterCandidate = due.next;
 			for (const candidate of due.candidates) {
@@ -458,7 +479,7 @@ export function createSessionWorkspaceArchiver(input: {
 					) {
 						const initial = await store.preparePvcArchive(
 							{ ...candidate, resourceVersion: current.resourceVersion },
-							admissionProfile,
+							admission.profile,
 						);
 						if (initial) await resume(initial, signal);
 					}

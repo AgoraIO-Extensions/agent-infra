@@ -102,6 +102,10 @@ SELECT a.session_generation, a.resource_fence, a.agent_id, a.conversation_id, a.
        platform_reclamation_read.observation(a.resource_observation) AS resource_observation,
        a.workspace_storage,
        coalesce(a.checkpoint_state ? 'archive', false) AS archive_pending,
+       (a.checkpoint_last_sequence = 0 AND NOT coalesce(
+         a.checkpoint_state #>> '{archiveFailure,sessionGeneration}' = a.session_generation::text
+         AND a.checkpoint_state #>> '{archiveFailure,resourceFence}' = a.resource_fence::text
+         AND a.checkpoint_state #>> '{archiveFailure,uid}' = a.resource_observation #>> '{sourceStop,retainedPVC,uid}', false)) AS archive_unattempted,
        CASE WHEN coalesce(a.checkpoint_state #>> '{archivedSource,settledFence}', a.checkpoint_state #>> '{archivedSource,resourceFence}') = a.resource_fence::text
          AND a.resource_observation->'resources' = '[]'::jsonb
          AND a.resource_observation->'sourceStop' = a.checkpoint_state #> '{archivedSource,observation,sourceStop}'
@@ -165,8 +169,10 @@ CREATE VIEW platform_reclamation_read.workspace_state WITH (security_barrier = t
 SELECT a.conversation_id, a.sandbox_id, a.agent_id,
        coalesce(a.resource_policy->>'namespace', a.resource_observation #>> '{sourceStop,retainedPVC,namespace}') AS namespace,
        c.status AS conversation_status, a.status AS sandbox_status, a.workspace_storage,
-       a.checkpoint_state #>> '{archive,phase}' AS archive_phase,
-       a.checkpoint_state #>> '{archive,result,outcome}' AS archive_copy_outcome,
+       coalesce(a.checkpoint_state #>> '{archive,phase}',
+         CASE WHEN a.checkpoint_state #>> '{archiveFailure,outcome}' = 'over_limit' THEN 'failed' END) AS archive_phase,
+       coalesce(a.checkpoint_state #>> '{archive,result,outcome}',
+         CASE WHEN a.checkpoint_state #>> '{archiveFailure,outcome}' = 'over_limit' THEN 'over_limit' END) AS archive_copy_outcome,
        a.checkpoint_state #>> '{expiration,id}' AS expiration, ch.released, ch.compute_released
 FROM platform.session_sandbox_allocations a
 JOIN platform.conversations c ON c.id = a.conversation_id
@@ -179,6 +185,7 @@ FROM platform.audit_events
 WHERE target_type = 'conversation' AND action IN (
   'conversation.workspace.reclamation.started', 'conversation.workspace.reclamation.completed',
   'conversation.workspace.archive.started', 'conversation.workspace.archive.delete_authorized',
-  'conversation.workspace.archive.completed', 'conversation.workspace.checkpoint.expiration.started',
+  'conversation.workspace.archive.completed', 'conversation.workspace.archive.over_limit',
+  'conversation.workspace.checkpoint.expiration.started',
   'conversation.workspace.checkpoint.expiration.completed'
 );

@@ -195,8 +195,13 @@ export class PostgresSessionWorkspaceReclamationStoreV1
    ${
 			minimumStoppedMs !== this.policy.minimumStoppedMs
 				? operatorPreview
-					? tx`and o.pi_source`
+					? tx`and o.pi_source and a.archive_unattempted`
 					: tx`
+     and a.checkpoint_last_sequence=0
+     and not coalesce(
+       a.checkpoint_state #>> '{archiveFailure,sessionGeneration}' = a.session_generation::text
+       and a.checkpoint_state #>> '{archiveFailure,resourceFence}' = a.resource_fence::text
+       and a.checkpoint_state #>> '{archiveFailure,uid}' = a.resource_observation #>> '{sourceStop,retainedPVC,uid}', false)
      and o.payload->'lifecycle'->'source'->'modelProjection'->'standardTemplateBinding'->>'templateId'='pi'
      and o.payload->'lifecycle'->'source'->'modelProjection'->'standardTemplateBinding'->>'driver'='pi'
      and o.payload->'lifecycle'->'source'->'modelProjection'->'standardTemplateBinding'->>'imageDigest'
@@ -463,10 +468,14 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 			{
 				archive: ArchiveIntent;
 				sequence: string | null;
+				hasCheckpointState: boolean;
+				lastSequence: string;
 				observation: SessionSandboxObservationV1;
 			}[]
 		>`
 			select a.checkpoint_state->'archive' as archive, a.checkpoint_state->'archive'->'candidate'->>'sequence' as sequence,
+				a.checkpoint_last_sequence::text as "lastSequence",
+				coalesce(a.checkpoint_state ?| array['pending','current','previous'], false) as "hasCheckpointState",
 				a.resource_observation as observation
 			from platform.session_sandbox_allocations a join platform.conversations c on c.id=a.conversation_id
 			where a.sandbox_id=${t.sandboxId} and a.workspace_storage='pvc' and a.status='stopped' and a.desired_state='stopped'
@@ -479,7 +488,7 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 		`;
 		if (
 			!row ||
-			row.archive.operationId !== intent.operationId ||
+			row.archive?.operationId !== intent.operationId ||
 			!isDeepStrictEqual(row.archive.target, t)
 		)
 			throw new Error("WORKSPACE_ARCHIVE_INTENT_CONFLICT");
@@ -584,14 +593,41 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 		});
 	}
 
+	/** The Worker has removed the converter and checked that the original PVC is unmounted. */
+	async completePvcArchiveOverLimit(intent: ArchiveIntent) {
+		return this.locked(intent.target, async (tx) => {
+			const { archive, hasCheckpointState, lastSequence, sequence } =
+				await this.archiveState(tx, intent);
+			if (
+				archive.phase !== "copy" ||
+				archive.result?.outcome !== "over_limit" ||
+				!archive.podUid ||
+				hasCheckpointState ||
+				sequence !== null ||
+				Number(lastSequence) !== archive.sequence
+			)
+				throw new Error("WORKSPACE_ARCHIVE_UNCONFIRMED");
+			const { sandboxId, sessionGeneration, resourceFence, uid } =
+				intent.target;
+			// This intent reserved a sequence but produced no checkpoint. A new
+			// stop can archive again after receiving its own intent and credential.
+			await tx`update platform.session_sandbox_allocations
+				set checkpoint_state=(checkpoint_state-'archive'-'overLimitSince')
+					|| jsonb_build_object('archiveFailure', ${tx.json({ outcome: "over_limit", sessionGeneration, resourceFence, uid })}::jsonb),
+					checkpoint_last_sequence=0, updated_at=clock_timestamp()
+				where sandbox_id=${sandboxId}`;
+			await this.auditArchive(tx, archive, "over_limit");
+		});
+	}
+
 	private async auditArchive(
 		tx: Transaction,
 		intent: ArchiveIntent,
-		phase: "started" | "delete_authorized" | "completed",
+		phase: "started" | "delete_authorized" | "completed" | "over_limit",
 	) {
 		const t = intent.target;
 		await tx`insert into platform.audit_events(id,target_id,target_type,agent_id,actor_id,actor_type,outcome,action,trace_id,request_id,occurred_at,details)
-			values(${randomUUID()},${t.sessionId},'conversation',${t.agentId},${this.owner},'system','succeeded',
+			values(${randomUUID()},${t.sessionId},'conversation',${t.agentId},${this.owner},'system',${phase === "over_limit" ? "failed" : "succeeded"},
 				${`conversation.workspace.archive.${phase}`},${intent.operationId},${intent.operationId},clock_timestamp(),${tx.json({ ...t, sequence: intent.sequence })})`;
 	}
 

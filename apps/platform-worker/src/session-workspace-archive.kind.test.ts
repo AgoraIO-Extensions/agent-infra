@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { workspaceCheckpointLimitBytesV1 } from "@agent-infra/contracts/files";
 import { FakeObjectStorageV1 } from "@agent-infra/object-storage";
 import {
 	migratePlatformDatabase,
@@ -146,6 +147,51 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 				{ timeout: 30_000, interval: 200 },
 			);
 		}
+		const converterClient: WorkerKubernetesClientV1 = {
+			...client,
+			create: (resource) => {
+				// Run the production Pods and Secret issuance. Replace only the
+				// image's archive script with a test process that holds the mount.
+				if (resource.kind === "Pod") {
+					const pod = resource as V1Pod;
+					if (pod.spec) pod.spec.terminationGracePeriodSeconds = 0;
+					pod.spec?.containers[0]?.volumeMounts?.push({
+						name: "fixture",
+						mountPath: "/app/dist",
+					});
+					pod.spec?.volumes?.push({
+						name: "fixture",
+						configMap: { name: "mount-observer" },
+					});
+				}
+				return client.create(resource);
+			},
+		};
+		const archiveIntentFixture = (
+			target: {
+				namespace: string;
+				uid: string;
+				sandboxId: string;
+				sessionId: string;
+				resourceFence: number;
+				sessionGeneration: number;
+			},
+			operationId = randomUUID(),
+			chargeApplicable = true,
+		) => ({
+			target,
+			operationId,
+			phase: "copy",
+			sequence: 1,
+			chargeApplicable,
+			namespace: target.namespace,
+			sessionId: target.sessionId,
+			sandboxId: target.sandboxId,
+			resourceFence: target.resourceFence,
+			generation: target.sessionGeneration,
+			uid: target.uid,
+		});
+
 		const signal = new AbortController().signal;
 		await root.createNamespace({ body: { metadata: { name: namespace } } });
 		try {
@@ -237,18 +283,8 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 					sourceStop: { retainedPVC: stoppedPvc },
 				};
 				const archive = {
-					target,
-					operationId,
+					...archiveIntentFixture(target, operationId, false),
 					profile,
-					phase: "copy",
-					sequence: 1,
-					chargeApplicable: false,
-					namespace,
-					sessionId: target.sessionId,
-					sandboxId,
-					resourceFence: target.resourceFence,
-					generation: target.sessionGeneration,
-					uid: original.uid,
 				};
 				await archiveSql`insert into platform.agents(id,current_configuration_revision,authorization_revision)
 				values (${target.agentId},1,'auth')`;
@@ -260,36 +296,18 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 				const release = vi.spyOn(archives, "releasePvcArchivePod");
 				const authorize = vi.spyOn(archives, "authorizePvcArchiveCopy");
 				const serviceToken = "fixture-only-authentication-material";
-				const converterClient: WorkerKubernetesClientV1 = {
-					...client,
-					create: (resource) => {
-						// Run the production Pods and Secret issuance. Replace only the
-						// image's archive script with a test process that holds the mount.
-						if (resource.kind === "Pod") {
-							const pod = resource as V1Pod;
-							if (pod.spec) pod.spec.terminationGracePeriodSeconds = 0;
-							pod.spec?.containers[0]?.volumeMounts?.push({
-								name: "fixture",
-								mountPath: "/app/dist",
-							});
-							pod.spec?.volumes?.push({
-								name: "fixture",
-								configMap: { name: "mount-observer" },
-							});
-						}
-						return client.create(resource);
-					},
-				};
 				const archiver = createSessionWorkspaceArchiver({
 					store: archives,
 					client: converterClient,
-					profile: {
-						...profile,
-						initImage: `registry.example.test/worker@sha256:${"0".repeat(64)}`,
+					admission: {
+						profile: {
+							...profile,
+							initImage: `registry.example.test/worker@sha256:${"0".repeat(64)}`,
+						},
+						pvc,
+						policy,
+						serviceToken,
 					},
-					pvc,
-					policy,
-					serviceToken,
 				});
 				const app = createPlatformHealthApp();
 				registerWorkspaceCheckpointRoutesV1(app, {
@@ -575,17 +593,117 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 						values (${sample.sessionId},${sample.sessionId},'agent','user','conversation.sandbox.observed','trace','request',now()-interval '91 days',
 						${sql.json({ sandboxId: sample.sandboxId, sessionGeneration: 1, resourceFence: 2, status: "stopped" })})`;
 				}
+				const expiredTarget = {
+					...expired,
+					namespace,
+					name: expiredName,
+					sandboxId: expiredSandbox,
+					sessionId: "expired",
+					agentId: "agent",
+					sessionGeneration: 1,
+					resourceFence: 2,
+				};
+				const oversized = {
+					...archiveIntentFixture(expiredTarget),
+					profile,
+				};
+				await sql`update platform.session_sandbox_allocations set checkpoint_last_sequence=1,
+					checkpoint_state=${sql.json({ profile, archive: oversized })} where sandbox_id=${expiredSandbox}`;
+				const retentionPolicy = {
+					namespace,
+					minimumStoppedMs: 90 * 86_400_000,
+					retainedAgentIds: [],
+					retainedSessionIds: ["protected"],
+					retainedSandboxIds: [],
+				};
+				const archiveStore = new PostgresSessionWorkspaceReclamationStoreV1(
+					database.databaseUrl,
+					retentionPolicy,
+					"converter-fixture",
+				);
+				const checkpoints = new PostgresWorkspaceCheckpointStoreV1(
+					database.databaseUrl,
+				);
+				try {
+					const launcher = createSessionWorkspaceArchiver({
+						store: archiveStore,
+						client: converterClient,
+						pvc,
+						admission: {
+							profile,
+							policy,
+							serviceToken: "fixture-only-archive-token",
+						},
+					});
+					const podUid = await vi.waitFor(
+						async () => {
+							await launcher.runOnce(signal);
+							const uid = (await archiveStore.readPvcArchive(expiredSandbox))
+								?.podUid;
+							if (!uid) throw new Error("Expected converter authorization");
+							return uid;
+						},
+						{ timeout: 90_000, interval: 250 },
+					);
+					const expiredConverterName = `${expiredName}-cold-archive`;
+					expect(
+						(await client.read<V1Pod>("Pod", expiredConverterName))?.metadata
+							?.uid,
+					).toBe(podUid);
+					expect(
+						await checkpoints.reserve(
+							{
+								sessionId: expiredTarget.sessionId,
+								purpose: "archive",
+								operationId: oversized.operationId,
+								archivePodUid: podUid,
+								authorize: () => true,
+							},
+							{
+								kind: "over_limit",
+								baseSequence: 0,
+								workspaceBytes: workspaceCheckpointLimitBytesV1 + 1,
+							},
+							{
+								maxPartBytes: 1024,
+								maxDeltaBytes: 1024,
+								maxDeltas: 2,
+							},
+						),
+					).toEqual({ outcome: "over_limit", sequence: 1 });
+					const mOnly = createSessionWorkspaceArchiver({
+						store: archiveStore,
+						client,
+						pvc,
+					});
+					await vi.waitFor(
+						async () => {
+							await mOnly.runOnce(signal);
+							expect(await client.read("Pod", expiredConverterName)).toBeNull();
+							expect(
+								await archiveStore.readPvcArchive(expiredSandbox),
+							).toBeUndefined();
+						},
+						{ timeout: 60_000, interval: 250 },
+					);
+					expect(await pvc.read(expiredName)).toMatchObject({
+						uid: expired.uid,
+					});
+					expect(
+						await sql`select released from platform.session_sandbox_resource_charges where sandbox_id=${expiredSandbox}`,
+					).toEqual([{ released: false }]);
+					expect(
+						await sql`select outcome from platform.audit_events where action='conversation.workspace.archive.over_limit'`,
+					).toEqual([{ outcome: "failed" }]);
+				} finally {
+					await Promise.all([archiveStore.close(), checkpoints.close()]);
+				}
+
 				const retention = startSessionWorkspaceRetention({
 					databaseUrl: database.databaseUrl,
 					client,
 					signal,
-					policy: {
-						namespace,
-						minimumStoppedMs: 90 * 86_400_000,
-						retainedAgentIds: [],
-						retainedSessionIds: ["protected"],
-						retainedSandboxIds: [],
-					},
+					policy: retentionPolicy,
 				});
 				try {
 					await vi.waitFor(

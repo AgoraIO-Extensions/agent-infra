@@ -48,12 +48,9 @@ export function startSessionWorkspaceRetention(input: {
 	policy: SessionWorkspaceRetentionPolicyV1;
 	client: WorkerKubernetesClientV1;
 	signal: AbortSignal;
-	archive?: Omit<
-		Parameters<typeof createSessionWorkspaceArchiver>[0],
-		"store" | "pvc" | "client"
-	> & {
-		minimumStoppedMs: number;
-	};
+	archive?: NonNullable<
+		Parameters<typeof createSessionWorkspaceArchiver>[0]["admission"]
+	> & { minimumStoppedMs: number };
 }) {
 	if (input.policy.namespace !== input.client.namespace)
 		throw new Error("WORKSPACE_RETENTION_NAMESPACE_INVALID");
@@ -64,14 +61,12 @@ export function startSessionWorkspaceRetention(input: {
 		input.archive?.minimumStoppedMs,
 	);
 	const pvc = sessionWorkspacePvcPort(input.client);
-	const archiver =
-		input.archive &&
-		createSessionWorkspaceArchiver({
-			...input.archive,
-			client: input.client,
-			pvc,
-			store,
-		});
+	const archiver = createSessionWorkspaceArchiver({
+		admission: input.archive,
+		client: input.client,
+		pvc,
+		store,
+	});
 	const reclamation = createSessionWorkspaceReclamationV1(store, pvc);
 	let dueAfter = "";
 	let pendingAfter = "";
@@ -130,8 +125,7 @@ export function startSessionWorkspaceRetention(input: {
 				);
 			});
 		}
-		if (!stopped && !input.signal.aborted)
-			await archiver?.runOnce(input.signal);
+		if (!stopped && !input.signal.aborted) await archiver.runOnce(input.signal);
 	}
 
 	function schedule() {
