@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
 import { readPlatformSessionAdmissionV1, renderedWorkloadPlacementV1 } from "./networkpolicy-enforcement.mjs";
 import { previewChartDocuments } from "./preview-chart.ts";
+import { isPreviewInputStorageClass, previewInputRepositoryHost } from "./preview-input-installation.ts";
 import { previewReplacementRecord } from "./preview-replacement.ts";
 import { completedAttempt } from "./preview-slot-writer.ts";
 import { previewRun } from "./preview-status.ts";
@@ -229,10 +230,10 @@ function installationFiles(home: string, env: NodeJS.ProcessEnv, descriptorPath:
 	keys(value, ["slot", "privateSource", "repository", "installerSha256", "installerGroupsSha256", "controlUid",
 		"legacyUid", "keyFile", "knownHostsFile", "keyFingerprint", "storageClass"]);
 	assert(Object.values(value).every(item => typeof item === "string") &&
-		/^ssh:\/\/git@[a-z0-9][a-z0-9.-]*\/ai\/helm\.git$/u.test(value.repository) &&
+		previewInputRepositoryHost(value.repository) &&
 		sha.test(value.privateSource) && uid.test(value.controlUid) && uid.test(value.legacyUid) &&
 		digest.test(value.installerSha256) && digest.test(value.installerGroupsSha256) &&
-		/^SHA256:[A-Za-z0-9+/]{43}$/u.test(value.keyFingerprint) && /^[a-z0-9][a-z0-9.-]*$/u.test(value.storageClass),
+		/^SHA256:[A-Za-z0-9+/]{43}$/u.test(value.keyFingerprint) && isPreviewInputStorageClass(value.storageClass),
 	"SESSION_ECI_DESCRIPTOR_UNVERIFIED");
 	const descriptor = value as InputDescriptor;
 	return {
@@ -264,7 +265,7 @@ function command(env: NodeJS.ProcessEnv, files: ReturnType<typeof installationFi
 		});
 		if (result.status !== 0) {
 			const api = program === "kubectl" && args[3] === "create" && args[4] === "--raw" &&
-				resources.some(resource => args[5] === rawCreate(resource)) && args.at(-1) === "--v=8";
+				resources.some(resource => args[5] === rawCreate(resource)) && args.at(-1) === createDiagnostics;
 			throw new Error("SESSION_ECI_COMMAND_FAILED", api ? { cause: { status: result.status, stderr: result.stderr } } : undefined);
 		}
 		return result.stdout;
@@ -437,21 +438,29 @@ function authorize(kube: Kube, resource: (typeof resources)[number], verb: Exclu
 
 // A raw POST avoids a discovery request being mistaken for rejection of the create itself.
 const rawCreate = (resource: string) => "/apis/" + apiVersion + "/" + resource + "?fieldManager=" + manager;
+// Client-go truncates bodies at lower levels. Capture this diagnostic only in the bounded
+// subprocess buffer for these two POSTs. Callers receive only a verified rejection code.
+const createDiagnostics = "--v=10";
 const createRejections = new Map([[400, "BadRequest"], [401, "Unauthorized"], [403, "Forbidden"],
 	[409, "AlreadyExists"], [422, "Invalid"]]);
 
-function createRejection(error: unknown) {
+function createRejection(error: unknown, resource: string) {
 	if (!(error instanceof Error) || !error.cause || typeof error.cause !== "object") return;
 	const { status, stderr } = error.cause as { status?: unknown; stderr?: unknown };
 	if (status !== 1 || typeof stderr !== "string") return;
-	const responses = [...stderr.matchAll(/^I\d{4} [^\n]*?round_trippers\.go:\d+\] "Response" status="(\d{3}) [^"\n]+" headers=</gmu)];
-	const bodies = [...stderr.matchAll(/^I\d{4} [^\n]*?create\.go:\d+\] "Response Body" body=("(?:[^"\\\n]|\\.)*")$/gmu)];
+	const responses = [...stderr.matchAll(/^I\d{4} [^\n]*?round_trippers\.go:\d+\] "Response" verb="([^"\n]*)" url=("[^\n]*?") status="([^"\n]*)" headers=</gmu)];
+	const bodies = [...stderr.matchAll(/^I\d{4} [^\n]*?create\.go:\d+\] "Response Body" body=("[^\n]+")$/gmu)];
 	if (responses.length !== 1 || bodies.length !== 1 || responses[0]!.index >= bodies[0]!.index) return;
-	const code = Number(responses[0]![1]);
+	const [, verb, requestUrl, statusText] = responses[0]!;
+	const code = Number(/^(\d{3}) /u.exec(statusText ?? "")?.[1]);
+	const reason = createRejections.get(code);
+	if (verb !== "POST" || !reason) return;
 	try {
+		const request = new URL(JSON.parse(requestUrl!));
+		if (request.pathname + "?fieldManager=" + request.searchParams.get("fieldManager") !== rawCreate(resource)) return;
 		const result = JSON.parse(JSON.parse(bodies[0]![1]!));
-		if (createRejections.get(code) && result?.apiVersion === "v1" && result.kind === "Status" &&
-			result.status === "Failure" && result.code === code && result.reason === createRejections.get(code)) return code;
+		if (result?.apiVersion === "v1" && result.kind === "Status" && result.status === "Failure" &&
+			result.code === code && (result.reason === undefined || result.reason === "" || result.reason === reason)) return code;
 	} catch {
 		// An incomplete body cannot prove a negative result.
 	}
@@ -548,7 +557,7 @@ function install(
 			const payload = state.current ? { ...object, metadata: { ...object.metadata, ...state.current } } : object;
 			try {
 				const args = create
-					? ["create", "--raw", rawCreate(resources[index]!), "-f", "-", "--v=8"]
+					? ["create", "--raw", rawCreate(resources[index]!), "-f", "-", createDiagnostics]
 					: ["replace", "--field-manager=" + manager, "-f", "-", "-o", "json"];
 				const response = JSON.parse(kube(args, JSON.stringify(payload)));
 				const identity = revision(response?.metadata);
@@ -558,7 +567,7 @@ function install(
 				progress(receipt(index), planId, { uid: identity.uid });
 			} catch (error) {
 				if (create && !existsSync(receipt(index))) {
-					const rejected = createRejection(error);
+					const rejected = createRejection(error, resources[index]!);
 					if (rejected) {
 						progress(create.rejected, planId, { rejected });
 						throw new Error("SESSION_ECI_CREATE_REJECTED");

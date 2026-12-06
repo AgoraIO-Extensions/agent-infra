@@ -12,8 +12,9 @@ import fs, {
 import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	readPlatformSessionAdmissionV1,
 	renderedWorkloadPlacementV1,
@@ -418,7 +419,8 @@ function installation(t, slot = "p2", scenario = {}) {
 					}
 					assert.equal(
 						rest[1],
-						"ssh://git@deployment.example.invalid/ai/helm.git",
+						state.expectedOrigin ??
+							"ssh://git@deployment.example.invalid/ai/helm.git",
 					);
 					return state.remote + "\trefs/heads/main\n";
 				case "config":
@@ -579,7 +581,7 @@ function installation(t, slot = "p2", scenario = {}) {
 					"?fieldManager=agent-infra-preview-installer",
 				"-f",
 				"-",
-				"--v=8",
+				"--v=10",
 			]);
 			if (state.rejection?.resource === kind) throw state.rejection.error;
 			object.metadata.uid = randomUUID();
@@ -662,6 +664,7 @@ async function nativeCreateFailure(
 	httpCode,
 	bodyCode = httpCode,
 	reason = "Forbidden",
+	message = "fixture API rejected create",
 ) {
 	const endpoint =
 		"/apis/" +
@@ -680,9 +683,9 @@ async function nativeCreateFailure(
 					apiVersion: "v1",
 					kind: "Status",
 					status: "Failure",
-					reason,
+					...(reason === null ? {} : { reason }),
 					code: bodyCode,
-					message: "fixture API rejected create",
+					message,
 				}),
 			);
 		});
@@ -723,7 +726,7 @@ async function nativeCreateFailure(
 					endpoint,
 					"-f",
 					"-",
-					"--v=8",
+					"--v=10",
 				],
 				(error, stdout, stderr) => {
 					if (!error || error.code !== 1)
@@ -743,8 +746,8 @@ async function nativeCreateFailure(
 	}
 }
 
-test("an API-confirmed binding rejection leaves the same installation plan resumable", async (t) => {
-	const failure = await nativeCreateFailure(t, 403);
+async function assertBindingResumable(t, code, reason, message) {
+	const failure = await nativeCreateFailure(t, code, code, reason, message);
 	const { plan, install, state, out } = installation(t);
 	const approvedPlan = plan();
 	state.rejection = { resource: resources[1], error: failure };
@@ -756,7 +759,7 @@ test("an API-confirmed binding rejection leaves the same installation plan resum
 		),
 		{
 			planId: approvedPlan.planSha256,
-			rejected: 403,
+			rejected: code,
 		},
 	);
 	delete state.rejection;
@@ -764,6 +767,22 @@ test("an API-confirmed binding rejection leaves the same installation plan resum
 	assert.deepEqual(
 		state.writes,
 		resources.map((resource) => ["create", resource]),
+	);
+}
+test("an API-confirmed binding rejection leaves the same installation plan resumable", async (t) => {
+	await assertBindingResumable(t, 403);
+});
+
+test("an admission HTTP 400 without optional reason leaves the same plan resumable", async (t) => {
+	await assertBindingResumable(t, 400, null);
+});
+
+test("an intact long API 403 response leaves the same plan resumable", async (t) => {
+	await assertBindingResumable(
+		t,
+		403,
+		"Forbidden",
+		"controlled diagnosis ".repeat(700),
 	);
 });
 
@@ -873,6 +892,76 @@ test("the approved plan binds installer identity, kubeconfig and SSH trust on re
 				? /SESSION_ECI_SOURCE_UNVERIFIED/u
 				: /SESSION_ECI_INSTALLER_UNVERIFIED/u,
 		);
+		assert.deepEqual(state.writes, []);
+	}
+});
+
+test("both installation entries reject the same noncanonical input descriptor", (t) => {
+	for (const defect of [
+		{ storageClass: "dedicated-" },
+		{ repository: "ssh://git@deployment.example.invalid./ai/helm.git" },
+		{ repository: "ssh://git@deployment.example.invalid-/ai/helm.git" },
+	]) {
+		const { plan, protectedFiles, state, request } = installation(t, "p2", {
+			descriptor: defect,
+		});
+		if (defect.repository) {
+			state.origin = defect.repository;
+			state.expectedOrigin = defect.repository;
+		}
+		const home = dirname(protectedFiles.helm);
+		const called = join(home, "fixture-calls");
+		const toolPath = join(home, "bin");
+		mkdirSync(toolPath);
+		const fixture = String.raw`#!${process.execPath}
+const { appendFileSync } = require("node:fs");
+const { basename } = require("node:path");
+const args = process.argv.slice(2);
+const name = basename(process.argv[1]);
+const trace = ${JSON.stringify(called)};
+const source = ${JSON.stringify(request.executorSha)};
+const log = value => appendFileSync(trace, value + "\n");
+if (name === "git" && args.includes("HEAD")) process.stdout.write(source);
+else if (name === "git" && args.includes("status")) process.stdout.write("");
+else if (name === "git" && args[0] === "ls-remote" && process.env.GIT_CONFIG_VALUE_0.startsWith("https://github.com/")) {
+	log("checked public main");
+	process.stdout.write(source + "\trefs/heads/main");
+} else {
+	log("unexpected " + name);
+	process.exit(1);
+}
+`;
+		for (const tool of ["git", "ssh-keygen", "kubectl"])
+			writeFileSync(join(toolPath, tool), fixture, { mode: 0o700 });
+		const input = spawnSync(
+			process.execPath,
+			[
+				fileURLToPath(
+					new URL(
+						"../deploy/ack/preview-input-installation.ts",
+						import.meta.url,
+					),
+				),
+				"plan",
+				"p2",
+				join(protectedFiles.helm, "agent-infra"),
+				request.executorSha,
+				protectedFiles.descriptor,
+				join(dirname(protectedFiles.descriptor), "input-plan"),
+			],
+			{
+				encoding: "utf8",
+				env: {
+					HOME: home,
+					PATH: toolPath + ":/usr/bin:/bin",
+					AGENT_INFRA_KUBECONFIG: protectedFiles.kubeconfig,
+				},
+			},
+		);
+		assert.equal(input.status, 1);
+		assert.equal(input.stderr, "PREVIEW_INPUT_INSTALLATION_SOURCE_INVALID\n");
+		assert.equal(readFileSync(called, "utf8"), "checked public main\n");
+		assert.throws(plan, /SESSION_ECI_DESCRIPTOR_UNVERIFIED/u);
 		assert.deepEqual(state.writes, []);
 	}
 });

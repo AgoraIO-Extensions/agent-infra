@@ -60,7 +60,8 @@ main、控制 namespace UID 和现役共享准入 policy UID。
    和 resourceVersion 围栏更新。对象删除重建、归属未知、定义漂移或槽位切换会使执行停止。
    原对象与受保护替换记录的旧 namespace UID 和 installation ID 一致时，才可更新其归属。
    已保留 UID 的步骤可在同一排他窗口用原摘要续做。若 API 对本次创建返回明确拒绝，入口
-   原子记录对应的 HTTP/Kubernetes 状态并返回 `SESSION_ECI_CREATE_REJECTED`。纠正拒绝原因后，
+   确认同一次 POST 的 HTTP 状态码与完整 Kubernetes Failure Status 相符后，入口原子记录
+   拒绝码并返回 `SESSION_ECI_CREATE_REJECTED`。原始诊断只在有界内存中读取。纠正拒绝原因后，
    可按原计划重试尚未创建的对象。缺少可信写入或拒绝回执时，状态保持未知，入口返回
    `SESSION_ECI_CREATE_UNKNOWN` 并停止后续写入。此时保留原目录及现场，由原安装者核对。
 5. 随后由发布负责人在新回读的 namespace UID 上运行原网络探针的 render/assemble，
