@@ -20,6 +20,8 @@ const group = "admissionregistration.k8s.io";
 const apiVersion = group + "/v1";
 const key = "agent-infra.agora.io/";
 const manager = "agent-infra-preview-installer";
+const controlNamespace = "agent-infra-preview-control";
+const legacyPolicy = "agent-infra-preview-p1-deploy-scope";
 const managedBy = "app.kubernetes.io/managed-by";
 const namespaceUidKey = key + "namespace-uid";
 const installationKey = key + "bootstrap-id";
@@ -55,10 +57,14 @@ type Request = {
 	branch: string;
 	prepareAttempt: string;
 };
+type InputDescriptor = {
+	slot: PreviewSlot; privateSource: string; repository: string; installerSha256: string; installerGroupsSha256: string;
+	controlUid: string; legacyUid: string; keyFile: string; knownHostsFile: string; keyFingerprint: string; storageClass: string;
+};
 type Revision = { uid: string; resourceVersion: string };
 type Plan = {
 	request: Request; resources: (Revision | null)[]; clusterUid: string; predecessor: string | null;
-	definitions: string; nonce: string; installer: string; kubeconfigDigest: string; privateSource: string;
+	definitions: string; nonce: string; descriptorDigest: string; kubeconfigDigest: string; privateSource: string;
 };
 
 function record(value: unknown): Record<string, any> {
@@ -73,7 +79,7 @@ function keys(value: Record<string, any>, expected: string[]) {
 function request(input: unknown): Request {
 	const value = record(input);
 	keys(value, ["slot", "executorSha", "sourceSha", "privateSha", "namespaceUid", "installationId", "branch", "prepareAttempt"]);
-	assert(Object.values(value).every(field => typeof field === "string") && isPreviewSlot(value.slot) &&
+	assert(Object.values(value).every(field => typeof field === "string") && isPreviewSlot(value.slot) && value.slot !== "p1" &&
 		sha.test(value.executorSha) && sha.test(value.sourceSha) && sha.test(value.privateSha) &&
 		uid.test(value.namespaceUid) && uid.test(value.installationId) &&
 		/^[1-9][0-9]{0,15}\/[1-9][0-9]{0,8}$/u.test(value.prepareAttempt), "SESSION_ECI_INPUT_INVALID");
@@ -89,16 +95,16 @@ function revision(value: unknown): Revision {
 
 function installerName(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0 && value.length <= 256 &&
-		value === value.trim() && !/^(github:|system:anonymous$)/u.test(value);
+		value === value.trim() && !/^(github:|system:serviceaccount:|system:anonymous$)/u.test(value);
 }
 
 function parsePlan(text: string): Plan {
 	const value = record(JSON.parse(text));
-	keys(value, ["request", "resources", "clusterUid", "predecessor", "definitions", "nonce", "installer", "kubeconfigDigest", "privateSource"]);
+	keys(value, ["request", "resources", "clusterUid", "predecessor", "definitions", "nonce", "descriptorDigest", "kubeconfigDigest", "privateSource"]);
 	assert(typeof value.clusterUid === "string" && uid.test(value.clusterUid) &&
 		(value.predecessor === null || (typeof value.predecessor === "string" && uid.test(value.predecessor))) &&
 		typeof value.definitions === "string" && digest.test(value.definitions) &&
-		typeof value.nonce === "string" && uid.test(value.nonce) && installerName(value.installer) &&
+		typeof value.nonce === "string" && uid.test(value.nonce) && typeof value.descriptorDigest === "string" && digest.test(value.descriptorDigest) &&
 		typeof value.kubeconfigDigest === "string" && digest.test(value.kubeconfigDigest) &&
 		typeof value.privateSource === "string" && digest.test(value.privateSource) &&
 		Array.isArray(value.resources) && value.resources.length === kinds.length, "SESSION_ECI_INPUT_INVALID");
@@ -108,7 +114,7 @@ function parsePlan(text: string): Plan {
 		predecessor: value.predecessor,
 		definitions: value.definitions,
 		nonce: value.nonce,
-		installer: value.installer,
+		descriptorDigest: value.descriptorDigest,
 		kubeconfigDigest: value.kubeconfigDigest,
 		privateSource: value.privateSource,
 		resources: value.resources.map(object => {
@@ -199,7 +205,15 @@ function protectedFile(path: string) {
 	return path;
 }
 
-function installationFiles(home: string, env: NodeJS.ProcessEnv) {
+function inboxFile(inbox: string, path: string) {
+	assert(path.startsWith(inbox + "/"), "SESSION_ECI_DESCRIPTOR_UNVERIFIED");
+	privatePath(path);
+	for (let parent = dirname(path); parent !== inbox; parent = dirname(parent))
+		privatePath(parent, true);
+	return path;
+}
+
+function installationFiles(home: string, env: NodeJS.ProcessEnv, descriptorPath: string) {
 	const state = join(home, ".local/state/agent-infra");
 	const ack = privatePath(join(state, "ack"), true);
 	const configs = readdirSync(ack).filter(name => /\.(?:config|kubeconfig)$/u.test(name));
@@ -208,12 +222,27 @@ function installationFiles(home: string, env: NodeJS.ProcessEnv) {
 	const helmRoot = join(home, "helm");
 	assert((!env.AGENT_INFRA_KUBECONFIG || env.AGENT_INFRA_KUBECONFIG === kubeconfig) &&
 		(!env.AGENT_INFRA_HELM_ROOT || env.AGENT_INFRA_HELM_ROOT === helmRoot), "SESSION_ECI_INSTALLER_UNVERIFIED");
-	const deployer = privatePath(join(state, "deployer"), true);
+	const inbox = privatePath(join(state, "private/inbox"), true);
+	const readDescriptor = () => readFileSync(inboxFile(inbox, descriptorPath), "utf8");
+	const bytes = readDescriptor();
+	const value = record(JSON.parse(bytes));
+	keys(value, ["slot", "privateSource", "repository", "installerSha256", "installerGroupsSha256", "controlUid",
+		"legacyUid", "keyFile", "knownHostsFile", "keyFingerprint", "storageClass"]);
+	assert(Object.values(value).every(item => typeof item === "string") &&
+		/^ssh:\/\/git@[a-z0-9][a-z0-9.-]*\/ai\/helm\.git$/u.test(value.repository) &&
+		sha.test(value.privateSource) && uid.test(value.controlUid) && uid.test(value.legacyUid) &&
+		digest.test(value.installerSha256) && digest.test(value.installerGroupsSha256) &&
+		/^SHA256:[A-Za-z0-9+/]{43}$/u.test(value.keyFingerprint) && /^[a-z0-9][a-z0-9.-]*$/u.test(value.storageClass),
+	"SESSION_ECI_DESCRIPTOR_UNVERIFIED");
+	const descriptor = value as InputDescriptor;
 	return {
-		kubeconfig, helmRoot,
+		kubeconfig, helmRoot, descriptor, descriptorDigest: hash(bytes),
+		verifyDescriptor() {
+			assert(readDescriptor() === bytes, "SESSION_ECI_DESCRIPTOR_UNVERIFIED");
+		},
 		gitConfig: protectedFile(join(helmRoot, ".git/config")),
-		knownHosts: protectedFile(join(deployer, "known_hosts")),
-		deployKey: privatePath(join(deployer, "helm-deploy-key")),
+		knownHosts: inboxFile(inbox, descriptor.knownHostsFile),
+		deployKey: inboxFile(inbox, descriptor.keyFile),
 	};
 }
 
@@ -233,7 +262,11 @@ function command(env: NodeJS.ProcessEnv, files: ReturnType<typeof installationFi
 			encoding: "utf8", input, timeout: 60_000, maxBuffer: 4 * 1024 * 1024,
 			stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 		});
-		assert(result.status === 0, "SESSION_ECI_COMMAND_FAILED");
+		if (result.status !== 0) {
+			const api = program === "kubectl" && args[3] === "create" && args[4] === "--raw" &&
+				resources.some(resource => args[5] === rawCreate(resource)) && args.at(-1) === "--v=8";
+			throw new Error("SESSION_ECI_COMMAND_FAILED", api ? { cause: { status: result.status, stderr: result.stderr } } : undefined);
+		}
 		return result.stdout;
 	};
 }
@@ -257,10 +290,22 @@ function approvedSources(input: Request, files: ReturnType<typeof installationFi
 	const readRemote = () => sshRemote(git("/", "config", "--no-includes", "--file",
 		protectedFile(files.gitConfig), "--get-all", "remote.origin.url").trimEnd());
 	const privateRemote = readRemote();
+	const { descriptor } = files;
+	assert(descriptor.slot === input.slot && descriptor.privateSource === input.privateSha &&
+		descriptor.repository === privateRemote, "SESSION_ECI_DESCRIPTOR_UNVERIFIED");
+	const keyFingerprint = () => {
+		const key = run("ssh-keygen", ["-y", "-P", "", "-f", privatePath(files.deployKey)]).trim().split(/\s+/u)[1];
+		assert(key && "SHA256:" + createHash("sha256").update(Buffer.from(key, "base64")).digest("base64").replace(/=+$/u, "") === descriptor.keyFingerprint,
+			"SESSION_ECI_DESCRIPTOR_UNVERIFIED");
+	};
 	const hostsSha = () => hash(readFileSync(protectedFile(files.knownHosts)));
 	const trustedHosts = hostsSha();
-	const verifyPrivate = () => assert(readRemote() === privateRemote && hostsSha() === trustedHosts &&
-		main(privateRemote) === input.privateSha && hostsSha() === trustedHosts, "SESSION_ECI_SOURCE_UNVERIFIED");
+	const verifyPrivate = () => {
+		files.verifyDescriptor();
+		keyFingerprint();
+		assert(readRemote() === privateRemote && hostsSha() === trustedHosts &&
+			main(privateRemote) === input.privateSha && hostsSha() === trustedHosts, "SESSION_ECI_SOURCE_UNVERIFIED");
+	};
 	assert(git(root, "rev-parse", "--show-toplevel").trim() === realpathSync(root) &&
 		git(root, "rev-parse", "HEAD").trim() === input.executorSha &&
 		git(root, "status", "--porcelain", "--untracked-files=all").trim() === "", "SESSION_ECI_SOURCE_UNVERIFIED");
@@ -280,7 +325,8 @@ function approvedSources(input: Request, files: ReturnType<typeof installationFi
 	const namespace = previewNamespace(slot);
 	const clusterUid = lane.cluster?.kubeSystemUid;
 	assert(lane.namespace === namespace && lane.release === "agent-infra" &&
-		(lane.environment === slot || (slot === "p1" && lane.environment === undefined)) &&
+		lane.environment === slot && lane.previewCertificateBackup?.namespace === controlNamespace &&
+		lane.previewCertificateBackup?.name === slot + "-certificate-backup" &&
 		typeof clusterUid === "string" && uid.test(clusterUid) &&
 		installation.schemaVersion === 1 && installation.namespace === namespace && installation.environment === slot &&
 		installation.installationId === input.installationId &&
@@ -291,7 +337,7 @@ function approvedSources(input: Request, files: ReturnType<typeof installationFi
 		assert(!document.errors.length && document.contents, "SESSION_ECI_VALUES_INVALID");
 		return document.toJS();
 	});
-	return { clusterUid: clusterUid as string, overlays, verifyPrivate, privateSource: hash(JSON.stringify([privateRemote, trustedHosts])) };
+	return { clusterUid: clusterUid as string, overlays, verifyPrivate, privateSource: hash(JSON.stringify([privateRemote, descriptor.keyFingerprint, trustedHosts])) };
 }
 
 function review(kube: Kube, api: string, kind: string, resource: string, spec?: object) {
@@ -301,11 +347,17 @@ function review(kube: Kube, api: string, kind: string, resource: string, spec?: 
 	return result.status;
 }
 
-function preparedTarget(input: Request, clusterUid: string, kube: Kube, run: Command) {
+function preparedTarget(input: Request, clusterUid: string, descriptor: InputDescriptor, kube: Kube, run: Command) {
 	let creatorVerified = false;
 	const verify = () => {
 		const system = kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]);
 		assert(system.trim() === clusterUid, "SESSION_ECI_CLUSTER_MISMATCH");
+		const controls = JSON.parse(kube(["get", "namespace", controlNamespace, "-o", "json"]));
+		const legacy = JSON.parse(kube(["get", "validatingadmissionpolicies." + group, legacyPolicy, "-o", "json"]));
+		assert(controls?.kind === "Namespace" && controls.apiVersion === "v1" && controls.metadata?.name === controlNamespace &&
+			controls.metadata.uid === descriptor.controlUid && !controls.metadata.deletionTimestamp &&
+			legacy?.kind === "ValidatingAdmissionPolicy" && legacy.apiVersion === apiVersion && legacy.metadata?.name === legacyPolicy &&
+			legacy.metadata.uid === descriptor.legacyUid && !legacy.metadata.deletionTimestamp, "SESSION_ECI_DESCRIPTOR_UNVERIFIED");
 		const namespace = previewNamespace(input.slot);
 		const object = JSON.parse(kube(["get", "namespace", namespace, "-o", "json"]));
 		const meta = object?.metadata as ObjectMeta | undefined;
@@ -330,7 +382,14 @@ function preparedTarget(input: Request, clusterUid: string, kube: Kube, run: Com
 				claim.sourceSha === input.sourceSha && claim.branchSha256 === hash(input.branch) &&
 				claim.installationId === input.installationId, "SESSION_ECI_REPLACEMENT_UNVERIFIED");
 			if (!creatorVerified) {
-				assert(completedAttempt(creator.runId, creator.attempt, run, input.slot, true), "SESSION_ECI_REPLACEMENT_UNVERIFIED");
+				assert(completedAttempt(creator.runId, creator.attempt, run, input.slot), "SESSION_ECI_REPLACEMENT_UNVERIFIED");
+				const current = JSON.parse(run("gh", ["api", "--hostname", "github.com",
+					"repos/AgoraIO-Extensions/agent-infra/actions/runs/" + creator.runId]));
+				const latest = previewRun(creator.runId, String(current.run_attempt));
+				assert(String(current.id) === creator.runId && current.status === "completed" &&
+					Number(latest.attempt) >= Number(creator.attempt) &&
+					(latest.attempt === creator.attempt || completedAttempt(latest.runId, latest.attempt, run, input.slot)),
+				"SESSION_ECI_REPLACEMENT_UNVERIFIED");
 				creatorVerified = true;
 			}
 		}
@@ -376,8 +435,30 @@ function authorize(kube: Kube, resource: (typeof resources)[number], verb: Exclu
 	assert(status.allowed === true && status.denied !== true && !status.evaluationError, "SESSION_ECI_INSTALLER_DENIED");
 }
 
-function progress(file: string, planId: string, objectUid?: string) {
-	const content = JSON.stringify({ planId, uid: objectUid }) + "\n";
+// A raw POST avoids a discovery request being mistaken for rejection of the create itself.
+const rawCreate = (resource: string) => "/apis/" + apiVersion + "/" + resource + "?fieldManager=" + manager;
+const createRejections = new Map([[400, "BadRequest"], [401, "Unauthorized"], [403, "Forbidden"],
+	[409, "AlreadyExists"], [422, "Invalid"]]);
+
+function createRejection(error: unknown) {
+	if (!(error instanceof Error) || !error.cause || typeof error.cause !== "object") return;
+	const { status, stderr } = error.cause as { status?: unknown; stderr?: unknown };
+	if (status !== 1 || typeof stderr !== "string") return;
+	const responses = [...stderr.matchAll(/^I\d{4} [^\n]*?round_trippers\.go:\d+\] "Response" status="(\d{3}) [^"\n]+" headers=</gmu)];
+	const bodies = [...stderr.matchAll(/^I\d{4} [^\n]*?create\.go:\d+\] "Response Body" body=("(?:[^"\\\n]|\\.)*")$/gmu)];
+	if (responses.length !== 1 || bodies.length !== 1 || responses[0]!.index >= bodies[0]!.index) return;
+	const code = Number(responses[0]![1]);
+	try {
+		const result = JSON.parse(JSON.parse(bodies[0]![1]!));
+		if (createRejections.get(code) && result?.apiVersion === "v1" && result.kind === "Status" &&
+			result.status === "Failure" && result.code === code && result.reason === createRejections.get(code)) return code;
+	} catch {
+		// An incomplete body cannot prove a negative result.
+	}
+}
+
+function progress(file: string, planId: string, proof: { uid?: string; rejected?: number } = {}) {
+	const content = JSON.stringify({ planId, ...proof }) + "\n";
 	let published = false;
 	if (!existsSync(file)) {
 		const work = mkdtempSync(join(dirname(file), ".journal-"));
@@ -409,6 +490,21 @@ function install(
 	const journal = (index: number, suffix: string) => join(directory, resources[index] + "." + suffix);
 	const started = (index: number) => journal(index, "started");
 	const receipt = (index: number) => journal(index, "uid");
+	const createAttempt = (index: number) => {
+		for (let attempt = 1; ; attempt++) {
+			const begin = journal(index, "create-" + attempt);
+			const rejected = begin + ".rejected";
+			if (!existsSync(begin)) {
+				assert(!existsSync(rejected), "SESSION_ECI_OBJECT_CHANGED");
+				return { begin, rejected };
+			}
+			progress(begin, planId);
+			assert(existsSync(rejected), "SESSION_ECI_CREATE_UNKNOWN");
+			const proof = JSON.parse(readFileSync(privatePath(rejected, false, true), "utf8"));
+			assert(createRejections.has(proof?.rejected), "SESSION_ECI_OBJECT_CHANGED");
+			progress(rejected, planId, { rejected: proof.rejected });
+		}
+	};
 	const snapshot = () => {
 		target.verify();
 		return livePair(kube, input, worker, objects, target.predecessor).map((live, index) => {
@@ -420,19 +516,19 @@ function install(
 			const isCurrent = live?.metadata.annotations?.[namespaceUidKey] === input.namespaceUid;
 			const matchesPlan = isCurrent && live?.metadata.annotations?.[planKey] === planId;
 			if (existsSync(checkpoint)) {
-				assert(current && isCurrent && (!began || matchesPlan), "SESSION_ECI_OBJECT_CHANGED");
-				progress(checkpoint, planId, current.uid);
+				assert(current && isCurrent && (!(began || before === null) || matchesPlan), "SESSION_ECI_OBJECT_CHANGED");
+				progress(checkpoint, planId, { uid: current.uid });
 				return { current };
 			}
-			assert(!began || before, "SESSION_ECI_CREATE_UNKNOWN");
+			const pendingCreate = before === null ? createAttempt(index) : undefined;
 			if (began && matchesPlan && current && before?.uid === current.uid) {
 				// The API can commit a write even when kubectl loses the reply.
-				progress(checkpoint, planId, current.uid);
+				progress(checkpoint, planId, { uid: current.uid });
 				return { current };
 			}
 			assert(isDeepStrictEqual(current ?? null, before), "SESSION_ECI_OBJECT_CHANGED");
 			const verb: Mutation = current ? (isCurrent ? undefined : "update") : "create";
-			return { current, verb };
+			return { current, verb, pendingCreate };
 		});
 	};
 	const initial = snapshot();
@@ -445,23 +541,35 @@ function install(
 		if (state.verb) {
 			authorize(kube, resources[index]!, state.verb, state.verb === "update" ? object.metadata.name : undefined);
 			target.verify();
-			const began = progress(started(index), planId);
-			assert(state.verb !== "create" || began, "SESSION_ECI_CREATE_UNKNOWN");
+			const create = state.pendingCreate;
+			assert(state.verb !== "create" || create, "SESSION_ECI_OBJECT_CHANGED");
+			const began = progress(create?.begin ?? started(index), planId);
+			assert(!create || began, "SESSION_ECI_CREATE_UNKNOWN");
 			const payload = state.current ? { ...object, metadata: { ...object.metadata, ...state.current } } : object;
 			try {
-				const response = JSON.parse(kube([state.verb === "update" ? "replace" : "create", "--field-manager=" + manager, "-f", "-", "-o", "json"], JSON.stringify(payload)));
+				const args = create
+					? ["create", "--raw", rawCreate(resources[index]!), "-f", "-", "--v=8"]
+					: ["replace", "--field-manager=" + manager, "-f", "-", "-o", "json"];
+				const response = JSON.parse(kube(args, JSON.stringify(payload)));
 				const identity = revision(response?.metadata);
 				assert(response.kind === object.kind && response.apiVersion === apiVersion && response.metadata.name === object.metadata.name &&
 					response.metadata.annotations?.[planKey] === planId &&
 					(!state.current || state.current.uid === identity.uid), "SESSION_ECI_OBJECT_CHANGED");
-				progress(receipt(index), planId, identity.uid);
+				progress(receipt(index), planId, { uid: identity.uid });
 			} catch (error) {
-				if (state.verb === "create" && !existsSync(receipt(index))) throw new Error("SESSION_ECI_CREATE_UNKNOWN", { cause: error });
+				if (create && !existsSync(receipt(index))) {
+					const rejected = createRejection(error);
+					if (rejected) {
+						progress(create.rejected, planId, { rejected });
+						throw new Error("SESSION_ECI_CREATE_REJECTED");
+					}
+					throw new Error("SESSION_ECI_CREATE_UNKNOWN");
+				}
 				throw error;
 			}
 		} else {
 			assert(state.current, "SESSION_ECI_OBJECT_CHANGED");
-			progress(receipt(index), planId, state.current.uid);
+			progress(receipt(index), planId, { uid: state.current.uid });
 		}
 	}
 	verifyPrivate();
@@ -470,11 +578,11 @@ function install(
 }
 
 export function main(args: string[], env: NodeJS.ProcessEnv, execute?: Command, installerHome = userInfo().homedir) {
-	const [action, arg, workDirOrDigest] = args;
-	assert(args.length === 3 && (action === "plan" || (action === "install" && digest.test(workDirOrDigest!))), "SESSION_ECI_INPUT_INVALID");
+	const [action, arg, workDirOrDigest, descriptorPath] = args;
+	assert(args.length === 4 && (action === "plan" || (action === "install" && digest.test(workDirOrDigest!))), "SESSION_ECI_INPUT_INVALID");
 	assert(!env.CI && !env.GITHUB_ACTIONS && !env.GITHUB_WORKFLOW_REF && !env.KUBERNETES_SERVICE_HOST, "SESSION_ECI_INSTALLER_UNVERIFIED");
 	const directory = privatePath((action === "plan" ? workDirOrDigest : arg)!, true);
-	const files = installationFiles(installerHome, env);
+	const files = installationFiles(installerHome, env, descriptorPath!);
 	const run = execute ?? command(env, files);
 	const planFile = join(directory, "session-eci-plan.json");
 	const planText = action === "install" ? readFileSync(privatePath(planFile), "utf8") : undefined;
@@ -484,6 +592,7 @@ export function main(args: string[], env: NodeJS.ProcessEnv, execute?: Command, 
 	const configDigest = () => hash(readFileSync(privatePath(files.kubeconfig)));
 	const kubeconfigDigest = configDigest();
 	assert(!plan || plan.kubeconfigDigest === kubeconfigDigest, "SESSION_ECI_INSTALLER_UNVERIFIED");
+	assert(!plan || plan.descriptorDigest === files.descriptorDigest, "SESSION_ECI_DESCRIPTOR_UNVERIFIED");
 	const kube: Kube = (command, bytes) => {
 		assert(configDigest() === kubeconfigDigest, "SESSION_ECI_INSTALLER_UNVERIFIED");
 		return run("kubectl", ["--kubeconfig", files.kubeconfig, "--request-timeout=30s", ...command], bytes);
@@ -491,9 +600,11 @@ export function main(args: string[], env: NodeJS.ProcessEnv, execute?: Command, 
 	const source = approvedSources(input, files, run);
 	assert(!plan || plan.privateSource === source.privateSource, "SESSION_ECI_SOURCE_UNVERIFIED");
 	const identity = review(kube, "authentication.k8s.io/v1", "SelfSubjectReview", "selfsubjectreviews");
-	const installer = identity.userInfo?.username;
-	assert(installerName(installer) && (!plan || plan.installer === installer), "SESSION_ECI_INSTALLER_UNVERIFIED");
-	const target = preparedTarget(input, source.clusterUid, kube, run);
+	const { username, groups } = identity.userInfo ?? {};
+	assert(installerName(username) && hash(username) === files.descriptor.installerSha256 &&
+		Array.isArray(groups) && groups.every(value => typeof value === "string") &&
+		hash(JSON.stringify([...groups].sort())) === files.descriptor.installerGroupsSha256, "SESSION_ECI_INSTALLER_UNVERIFIED");
+	const target = preparedTarget(input, source.clusterUid, files.descriptor, kube, run);
 	const kubeVersion = JSON.parse(kube(["version", "-o", "json"])).serverVersion?.gitVersion;
 	assert(typeof kubeVersion === "string" && /^v\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(kubeVersion),
 		"SESSION_ECI_SERVER_VERSION_INVALID");
@@ -514,7 +625,7 @@ export function main(args: string[], env: NodeJS.ProcessEnv, execute?: Command, 
 		const approved: Plan = {
 			request: input, resources: live.map(object => object ? revision(object.metadata) : null),
 			clusterUid: source.clusterUid, predecessor: target.predecessor ?? null, definitions, nonce: randomUUID(),
-			installer, kubeconfigDigest, privateSource: source.privateSource,
+			descriptorDigest: files.descriptorDigest, kubeconfigDigest, privateSource: source.privateSource,
 		};
 		const contents = JSON.stringify(approved) + "\n";
 		writeFileSync(planFile, contents, { flag: "wx", mode: 0o600, flush: true });

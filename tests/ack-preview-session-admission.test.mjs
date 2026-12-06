@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs, {
 	mkdirSync,
@@ -9,6 +9,7 @@ import fs, {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,28 +48,67 @@ function chart(t, slot, overrides = {}) {
 	return renderSessionAdmission(slot, [approved, overrides], work, helm);
 }
 
-function protectedInstallation(home) {
+const approvedIdentity = "approved-installer";
+const approvedGroups = ["system:authenticated", "installation-owner"];
+const fixtureKey = Buffer.from("test public key");
+const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+function protectedInstallation(home, input = {}) {
 	const state = join(home, ".local/state/agent-infra");
 	const ack = join(state, "ack");
-	const deployer = join(state, "deployer");
+	const inbox = join(state, "private/inbox");
 	const helm = join(home, "helm");
 	mkdirSync(ack, { recursive: true, mode: 0o700 });
-	mkdirSync(deployer, { mode: 0o700 });
+	mkdirSync(inbox, { recursive: true, mode: 0o700 });
 	mkdirSync(join(helm, ".git"), { recursive: true, mode: 0o700 });
 	const kubeconfig = join(ack, "test-installer.config");
 	const gitConfig = join(helm, ".git/config");
-	const knownHosts = join(deployer, "known_hosts");
+	const knownHosts = join(inbox, "known_hosts");
+	const keyFile = join(inbox, "read-only-key");
+	const descriptor = join(inbox, "approved-input.json");
+	const controlUid = randomUUID();
+	const legacyUid = randomUUID();
 	writeFileSync(kubeconfig, "fixture config", { mode: 0o600 });
 	writeFileSync(
 		gitConfig,
-		'[remote "origin"]\nurl = git@deployment.example.invalid:team/helm.git\n',
+		'[remote "origin"]\nurl = git@deployment.example.invalid:ai/helm.git\n',
 		{ mode: 0o600 },
 	);
 	writeFileSync(knownHosts, "fixture host trust", { mode: 0o600 });
-	writeFileSync(join(deployer, "helm-deploy-key"), "fixture key", {
-		mode: 0o600,
-	});
-	return { ack, kubeconfig, helm, gitConfig, knownHosts };
+	writeFileSync(keyFile, "fixture key", { mode: 0o600 });
+	writeFileSync(
+		descriptor,
+		JSON.stringify({
+			slot: "p2",
+			privateSource: "c".repeat(40),
+			repository: "ssh://git@deployment.example.invalid/ai/helm.git",
+			installerSha256: sha256(approvedIdentity),
+			installerGroupsSha256: sha256(JSON.stringify([...approvedGroups].sort())),
+			controlUid,
+			legacyUid,
+			keyFile,
+			knownHostsFile: knownHosts,
+			keyFingerprint:
+				"SHA256:" +
+				createHash("sha256")
+					.update(fixtureKey)
+					.digest("base64")
+					.replace(/=+$/u, ""),
+			storageClass: "rwx",
+			...input,
+		}),
+		{ mode: 0o600 },
+	);
+	return {
+		ack,
+		kubeconfig,
+		helm,
+		gitConfig,
+		knownHosts,
+		keyFile,
+		descriptor,
+		controlUid,
+		legacyUid,
+	};
 }
 
 test("the CLI isolates canonical Git reads and redacts raw command failures", (t) => {
@@ -107,10 +147,11 @@ exit 1
 			"--input-type=module",
 			"-e",
 			`import { main } from ${JSON.stringify(new URL("../deploy/ack/preview-session-admission.ts", import.meta.url).href)};
-			try { main(["plan", process.argv[1], process.argv[2]], process.env, undefined, process.argv[2]); }
+			try { main(["plan", process.argv[1], process.argv[2], process.argv[3]], process.env, undefined, process.argv[2]); }
 			catch (error) { console.error(error.message); process.exitCode = 1; }`,
 			approval,
 			work,
+			protectedFiles.descriptor,
 		],
 		{
 			encoding: "utf8",
@@ -239,7 +280,10 @@ function installation(t, slot = "p2", scenario = {}) {
 	const out = join(work, "plan");
 	mkdirSync(out, { mode: 0o700 });
 	const approval = join(work, "approval.json");
-	const protectedFiles = protectedInstallation(work);
+	const protectedFiles = protectedInstallation(work, {
+		slot,
+		...scenario.descriptor,
+	});
 	const { kubeconfig } = protectedFiles;
 	const env = {
 		AGENT_INFRA_KUBECONFIG: kubeconfig,
@@ -265,7 +309,8 @@ function installation(t, slot = "p2", scenario = {}) {
 	const name = namespace + "-session-eci";
 	const clusterUid = randomUUID();
 	const state = {
-		identity: "approved-installer",
+		identity: approvedIdentity,
+		groups: [...approvedGroups],
 		access: [],
 		remote: request.privateSha,
 		cluster: clusterUid,
@@ -303,6 +348,10 @@ function installation(t, slot = "p2", scenario = {}) {
 			namespace,
 			release: "agent-infra",
 			cluster: { kubeSystemUid: clusterUid },
+			previewCertificateBackup: {
+				namespace: "agent-infra-preview-control",
+				name: slot + "-certificate-backup",
+			},
 		}),
 		[`agent-infra/.secrets/${slot}/material/installation.json`]: () => ({
 			schemaVersion: 1,
@@ -317,20 +366,35 @@ function installation(t, slot = "p2", scenario = {}) {
 	};
 	function run(program, args, input) {
 		if (program === "helm") return helm(args);
+		if (program === "ssh-keygen") {
+			assert.deepEqual(args, ["-y", "-P", "", "-f", protectedFiles.keyFile]);
+			return "ssh-ed25519 " + fixtureKey.toString("base64") + "\n";
+		}
 		if (program === "gh") {
 			const [runId, attempt] = request.prepareAttempt.split("/");
-			assert.deepEqual(args, [
-				"api",
-				"--hostname",
-				"github.com",
-				`repos/AgoraIO-Extensions/agent-infra/actions/runs/${runId}/attempts/${attempt}`,
-			]);
+			const runApi = `repos/AgoraIO-Extensions/agent-infra/actions/runs/${runId}`;
+			const currentAttempt =
+				state.completedRetry || state.retryInProgress
+					? Number(attempt) + 1
+					: Number(attempt);
+			assert.deepEqual(args.slice(0, 3), ["api", "--hostname", "github.com"]);
+			const path = args[3];
+			assert(
+				[
+					runApi,
+					`${runApi}/attempts/${attempt}`,
+					`${runApi}/attempts/${currentAttempt}`,
+				].includes(path),
+			);
+			const newer =
+				currentAttempt !== Number(attempt) &&
+				path !== `${runApi}/attempts/${attempt}`;
 			const repository = { full_name: "AgoraIO-Extensions/agent-infra" };
 			return JSON.stringify({
-				status: "completed",
-				conclusion: state.prepareConclusion ?? "success",
+				status: newer && state.retryInProgress ? "in_progress" : "completed",
+				conclusion: newer ? "success" : (state.prepareConclusion ?? "success"),
 				id: Number(runId),
-				run_attempt: Number(attempt),
+				run_attempt: newer ? currentAttempt : Number(attempt),
 				repository,
 				head_repository: repository,
 				path: ".github/workflows/deploy-preview.yml",
@@ -354,7 +418,7 @@ function installation(t, slot = "p2", scenario = {}) {
 					}
 					assert.equal(
 						rest[1],
-						"ssh://git@deployment.example.invalid/team/helm.git",
+						"ssh://git@deployment.example.invalid/ai/helm.git",
 					);
 					return state.remote + "\trefs/heads/main\n";
 				case "config":
@@ -365,9 +429,7 @@ function installation(t, slot = "p2", scenario = {}) {
 						"--get-all",
 						"remote.origin.url",
 					]);
-					return (
-						state.origin ?? "git@deployment.example.invalid:team/helm.git\n"
-					);
+					return state.origin ?? "git@deployment.example.invalid:ai/helm.git\n";
 				case "rev-parse":
 					return rest[0] === "HEAD" ? request.executorSha : realpathSync(root);
 				case "status":
@@ -410,10 +472,28 @@ function installation(t, slot = "p2", scenario = {}) {
 		if (verb === "get") {
 			if (resource === "namespace") {
 				if (objectName === "kube-system") return state.cluster;
+				if (objectName === "agent-infra-preview-control")
+					return JSON.stringify({
+						apiVersion: "v1",
+						kind: "Namespace",
+						metadata: {
+							name: objectName,
+							uid: state.controlUid ?? protectedFiles.controlUid,
+						},
+					});
 				assert.equal(objectName, namespace);
 				assert(state.namespace, "NotFound");
 				return JSON.stringify(state.namespace);
 			}
+			if (resource === "validatingadmissionpolicies." + group)
+				return JSON.stringify({
+					apiVersion: group + "/v1",
+					kind: "ValidatingAdmissionPolicy",
+					metadata: {
+						name: "agent-infra-preview-p1-deploy-scope",
+						uid: state.legacyUid ?? protectedFiles.legacyUid,
+					},
+				});
 			if (resource === "secret") {
 				assert.equal(objectName, slot + "-certificate-backup");
 				assert.deepEqual(args.slice(6, 9), [
@@ -440,12 +520,17 @@ function installation(t, slot = "p2", scenario = {}) {
 			return object ? JSON.stringify(object) : "";
 		}
 		const object = JSON.parse(input);
-		if (resource === "--raw") {
+		if (
+			resource === "--raw" &&
+			!objectName.startsWith("/apis/" + group + "/")
+		) {
 			assert.equal(verb, "create");
 			if (object.kind === "SelfSubjectReview")
 				return JSON.stringify({
 					...object,
-					status: { userInfo: { username: state.identity } },
+					status: {
+						userInfo: { username: state.identity, groups: state.groups },
+					},
 				});
 			assert.equal(object.kind, "SelfSubjectAccessReview");
 			const attr = object.spec.resourceAttributes;
@@ -462,13 +547,14 @@ function installation(t, slot = "p2", scenario = {}) {
 				},
 			});
 		}
-		assert.deepEqual(args.slice(4), [
-			"--field-manager=agent-infra-preview-installer",
-			"-f",
-			"-",
-			"-o",
-			"json",
-		]);
+		if (verb === "replace")
+			assert.deepEqual(args.slice(4), [
+				"--field-manager=agent-infra-preview-installer",
+				"-f",
+				"-",
+				"-o",
+				"json",
+			]);
 		assert.equal(object.apiVersion, group + "/v1");
 		assert.equal(object.metadata.name, name);
 		assert.equal(object.metadata.namespace, undefined);
@@ -484,6 +570,18 @@ function installation(t, slot = "p2", scenario = {}) {
 		} else {
 			assert.equal(verb, "create");
 			assert(!state.objects.has(kind));
+			assert.deepEqual(args.slice(4), [
+				"--raw",
+				"/apis/" +
+					group +
+					"/v1/" +
+					kind +
+					"?fieldManager=agent-infra-preview-installer",
+				"-f",
+				"-",
+				"--v=8",
+			]);
+			if (state.rejection?.resource === kind) throw state.rejection.error;
 			object.metadata.uid = randomUUID();
 		}
 		object.metadata.resourceVersion = String(100 + state.writes.length);
@@ -503,7 +601,12 @@ function installation(t, slot = "p2", scenario = {}) {
 		out,
 		plan() {
 			const planned = main(
-				["plan", approval, out],
+				[
+					"plan",
+					approval,
+					out,
+					scenario.descriptorPath ?? protectedFiles.descriptor,
+				],
 				{ ...env, ...scenario.env },
 				run,
 				work,
@@ -512,7 +615,12 @@ function installation(t, slot = "p2", scenario = {}) {
 			return planned;
 		},
 		install(explicitDigest = planDigest) {
-			return main(["install", out, explicitDigest], env, run, work);
+			return main(
+				["install", out, explicitDigest, protectedFiles.descriptor],
+				env,
+				run,
+				work,
+			);
 		},
 	};
 }
@@ -547,6 +655,147 @@ test("resumes from an acknowledged policy after a read failure before binding", 
 		state.writes,
 		resources.map((resource) => ["create", resource]),
 	);
+});
+
+async function nativeCreateFailure(
+	t,
+	httpCode,
+	bodyCode = httpCode,
+	reason = "Forbidden",
+) {
+	const endpoint =
+		"/apis/" +
+		group +
+		"/v1/" +
+		resources[1] +
+		"?fieldManager=agent-infra-preview-installer";
+	const server = createServer((req, res) => {
+		assert.equal(req.method, "POST");
+		assert.equal(req.url, endpoint + "&timeout=3s");
+		req.resume();
+		req.on("end", () => {
+			res.writeHead(httpCode, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					apiVersion: "v1",
+					kind: "Status",
+					status: "Failure",
+					reason,
+					code: bodyCode,
+					message: "fixture API rejected create",
+				}),
+			);
+		});
+	});
+	server.listen(0, "127.0.0.1");
+	await new Promise((resolve) => server.once("listening", resolve));
+	const work = mkdtempSync(join(tmpdir(), "preview-native-kube-status-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	const config = join(work, "fixture.config");
+	writeFileSync(
+		config,
+		JSON.stringify({
+			apiVersion: "v1",
+			kind: "Config",
+			"current-context": "fixture",
+			clusters: [
+				{
+					name: "fixture",
+					cluster: { server: "http://127.0.0.1:" + server.address().port },
+				},
+			],
+			contexts: [
+				{ name: "fixture", context: { cluster: "fixture", user: "fixture" } },
+			],
+			users: [{ name: "fixture", user: {} }],
+		}),
+	);
+	try {
+		return await new Promise((resolve, reject) => {
+			const child = execFile(
+				"kubectl",
+				[
+					"--kubeconfig",
+					config,
+					"--request-timeout=3s",
+					"create",
+					"--raw",
+					endpoint,
+					"-f",
+					"-",
+					"--v=8",
+				],
+				(error, stdout, stderr) => {
+					if (!error || error.code !== 1)
+						reject(new Error("fixture must receive an API rejection"));
+					else
+						resolve(
+							new Error("SESSION_ECI_COMMAND_FAILED", {
+								cause: { status: error.code, stderr },
+							}),
+						);
+				},
+			);
+			child.stdin.end("{}");
+		});
+	} finally {
+		server.close();
+	}
+}
+
+test("an API-confirmed binding rejection leaves the same installation plan resumable", async (t) => {
+	const failure = await nativeCreateFailure(t, 403);
+	const { plan, install, state, out } = installation(t);
+	const approvedPlan = plan();
+	state.rejection = { resource: resources[1], error: failure };
+	assert.throws(install, /SESSION_ECI_CREATE_REJECTED/u);
+	assert.deepEqual(state.writes, [["create", resources[0]]]);
+	assert.deepEqual(
+		JSON.parse(
+			readFileSync(join(out, resources[1] + ".create-1.rejected"), "utf8"),
+		),
+		{
+			planId: approvedPlan.planSha256,
+			rejected: 403,
+		},
+	);
+	delete state.rejection;
+	assert.deepEqual(install(), { ...approvedPlan, state: "supplied" });
+	assert.deepEqual(
+		state.writes,
+		resources.map((resource) => ["create", resource]),
+	);
+});
+
+test("a verified AlreadyExists response never adopts a same-name foreign binding", async (t) => {
+	const failure = await nativeCreateFailure(t, 409, 409, "AlreadyExists");
+	const { plan, install, state } = installation(t);
+	plan();
+	state.rejection = { resource: resources[1], error: failure };
+	assert.throws(install, /SESSION_ECI_CREATE_REJECTED/u);
+	delete state.rejection;
+	state.objects.set(resources[1], chart(t, "p2").objects[1]);
+	assert.throws(install, /SESSION_ECI_OBJECT_UNOWNED/u);
+	assert.deepEqual(state.writes, [["create", resources[0]]]);
+});
+
+test("mismatched HTTP and Kubernetes status cannot clear an unknown create", async (t) => {
+	const failure = await nativeCreateFailure(t, 502, 403);
+	const { plan, install, state } = installation(t);
+	plan();
+	state.rejection = { resource: resources[1], error: failure };
+	assert.throws(install, /SESSION_ECI_CREATE_UNKNOWN/u);
+	delete state.rejection;
+	assert.throws(install, /SESSION_ECI_CREATE_UNKNOWN/u);
+	assert.deepEqual(state.writes, [["create", resources[0]]]);
+});
+
+test("a replacement kubeconfig and its privileged identity cannot authorize a first plan", (t) => {
+	const { plan, protectedFiles, state } = installation(t);
+	writeFileSync(protectedFiles.kubeconfig, "other privileged kubeconfig");
+	state.identity = "different-privileged-installer";
+	assert.throws(plan, /SESSION_ECI_INSTALLER_UNVERIFIED/u);
+	assert.deepEqual(state.writes, []);
 });
 
 test("an unconfirmed first create is never adopted or retried", (t) => {
@@ -626,6 +875,33 @@ test("the approved plan binds installer identity, kubeconfig and SSH trust on re
 		);
 		assert.deepEqual(state.writes, []);
 	}
+});
+
+test("the original input descriptor binds slot, private source, control UID and effective groups", (t) => {
+	for (const [scenario, changed] of [
+		[{ descriptor: { slot: "p5" } }, {}],
+		[{ descriptor: { privateSource: "0".repeat(40) } }, {}],
+		[{}, { controlUid: randomUUID() }],
+		[{}, { legacyUid: randomUUID() }],
+		[{}, { groups: [...approvedGroups, "a-different-group"] }],
+	]) {
+		const { plan, state } = installation(t, "p2", scenario);
+		Object.assign(state, changed);
+		assert.throws(plan, /SESSION_ECI_(DESCRIPTOR|INSTALLER)_UNVERIFIED/u);
+		assert.deepEqual(state.writes, []);
+	}
+	const { plan, state, install, protectedFiles } = installation(t);
+	state.groups.reverse();
+	plan();
+	const descriptor = JSON.parse(
+		readFileSync(protectedFiles.descriptor, "utf8"),
+	);
+	writeFileSync(
+		protectedFiles.descriptor,
+		JSON.stringify({ ...descriptor, storageClass: "another" }),
+	);
+	assert.throws(install, /SESSION_ECI_DESCRIPTOR_UNVERIFIED/u);
+	assert.deepEqual(state.writes, []);
 });
 
 test("rejects both writes when either object is unavailable to the installer", (t) => {
@@ -752,8 +1028,10 @@ test("a prepared replacement rebinds only the approved predecessor objects at th
 	assert.throws(replacement.plan, /SESSION_ECI_REPLACEMENT_UNVERIFIED/u);
 	state.replacement.newUid = request.namespaceUid;
 	state.prepareConclusion = "failure";
+	state.retryInProgress = true;
 	assert.throws(replacement.plan, /SESSION_ECI_REPLACEMENT_UNVERIFIED/u);
-	delete state.prepareConclusion;
+	delete state.retryInProgress;
+	state.completedRetry = true;
 	state.denyCreate = true;
 	const approvedPlan = replacement.plan();
 
