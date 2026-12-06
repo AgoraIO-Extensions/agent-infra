@@ -18,10 +18,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { parseAllDocuments, stringify } from "yaml";
+import { requiredInputs } from "../deploy/ack/bootstrap-inputs.ts";
 import {
 	acsRolloutBackends,
 	assertCodexTrialNetworkConfiguration,
 	assertSessionEciAdmissionRenderedV1,
+	atomicRolloutPeerV1,
 	deriveNetworkPolicyDeploymentConfigV1,
 	eciPlacementFieldsV1,
 	labelsSatisfySelectorV1,
@@ -30,12 +32,15 @@ import {
 	renderedWorkloadPlacementV1,
 	validateNetworkPolicyEnforcementV1,
 } from "../deploy/ack/networkpolicy-enforcement.mjs";
+import { runtimeOAuthConfigurationFingerprintV1 } from "../packages/contracts/src/runtime/oauth-installation-node.ts";
 import {
 	networkPolicyEvidenceSha256V1,
 	networkPolicySpecV1,
 	networkPolicyTemplateDigestsV1,
 } from "../packages/platform-core/src/workload-network-policy.ts";
 import { acsPodMetadataV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
+import { productionChartValues } from "./fixtures/ack-chart-values.ts";
+import { renderAckChart } from "./support/ack-chart.ts";
 import {
 	networkPolicyDeploymentConfig,
 	previewPlatformAdmission,
@@ -2196,6 +2201,643 @@ else if (a[0] !== "diff" || !a.includes("--quiet")) process.exit(1);
 	}
 });
 
+test("protected preview deploy rejects aliases before Kubernetes reads and verifies only the two dedicated keys", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "p1-file-secret-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const preview = "agent-infra-preview-p1";
+	const name = "fixture-file-storage";
+	const manifest = join(dir, "manifest.yaml");
+	const calls = join(dir, "calls");
+	const peer = join(dir, "peer.yaml");
+	const kube = join(dir, "kubectl");
+	await writeFile(
+		kube,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");
+if (args.includes(${JSON.stringify(name)})) {
+ if (!process.env.TEST_STORAGE_SEEN) process.exit(1);
+ process.stdout.write(process.env.TEST_STORAGE_SEEN);
+} else if (!args.includes("--ignore-not-found")) {
+ process.stdout.write(JSON.stringify({items: []}));
+}
+`,
+		{ mode: 0o700 },
+	);
+	const { configuration } = productionChartValues();
+	configuration.operations = {
+		"configuration.json": Buffer.from("{}").toString("base64"),
+	};
+	const run = async (overrides = {}, seen = "", recovery = "") => {
+		const rendered = renderAckChart(
+			{
+				files: { enabled: true, storageCredentialsSecretRef: { name } },
+				configuration,
+				...overrides,
+			},
+			preview,
+		);
+		assert.equal(rendered.status, 0, rendered.stderr);
+		await writeFile(manifest, rendered.stdout);
+		await writeFile(calls, "");
+		if (recovery) await writeFile(peer, recovery);
+		const checked = spawnSync(
+			process.execPath,
+			[
+				join(
+					import.meta.dirname,
+					"../deploy/ack/networkpolicy-enforcement.mjs",
+				),
+				"--acs-rollout",
+			],
+			{
+				encoding: "utf8",
+				env: {
+					...process.env,
+					ACK_NAMESPACE: preview,
+					ACK_RENDERED_MANIFEST_FILE: manifest,
+					KUBECTL_BIN: kube,
+					ACK_ATOMIC_PEER_MANIFEST_FILE: recovery ? peer : "",
+					ACK_NETWORKPOLICY_EVIDENCE_FILE: "",
+					TEST_STORAGE_SEEN: seen,
+				},
+			},
+		);
+		return {
+			code: checked.stderr
+				? JSON.parse(checked.stderr).code
+				: JSON.parse(checked.stdout).reason,
+			requests: (await readFile(calls, "utf8"))
+				.split("\n")
+				.filter(Boolean)
+				.map(JSON.parse),
+		};
+	};
+	for (const alias of [
+		{ operations: { enabled: true, configurationSecret: name } },
+		{
+			operations: {
+				enabled: true,
+				configurationSecret: name,
+				prometheusCredentialsSecret: "fixture-prometheus",
+			},
+		},
+		{
+			personalRelayKeyMetadataSecretRef: {
+				name,
+				key: "checkpoint-api-credentials.json",
+			},
+		},
+		{
+			agentVersion: "1.0.0",
+			skillHub: {
+				enabled: true,
+				objectStorage: { enabled: true, secretName: name },
+			},
+		},
+	]) {
+		assert.deepEqual(await run(alias), {
+			code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+			requests: [],
+		});
+	}
+	const aliasedPeer = renderAckChart(
+		{
+			files: { enabled: true, storageCredentialsSecretRef: { name } },
+			configuration,
+			operations: { enabled: true, configurationSecret: name },
+		},
+		preview,
+	).stdout;
+	assert.throws(() => atomicRolloutPeerV1(aliasedPeer, preview), {
+		code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+	});
+	const oldWorkerAlias = renderAckChart(
+		{
+			operations: { enabled: true, configurationSecret: name },
+		},
+		preview,
+	).stdout;
+	assert.deepEqual(await run({}, "", oldWorkerAlias), {
+		code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+		requests: [],
+	});
+	for (const seen of ["", `Secret\n${preview}\n${name}\n`]) {
+		const rejected = await run({}, seen);
+		assert.equal(rejected.code, "FILE_STORAGE_CREDENTIALS_UNAVAILABLE");
+		assert.equal(rejected.requests.length, 1);
+		const [request] = rejected.requests;
+		assert(request.includes(name));
+		assert(request.at(-1).startsWith("go-template="));
+		assert.match(request.at(-1), /file-api-credentials\.json/);
+		assert.match(request.at(-1), /checkpoint-api-credentials\.json/);
+	}
+	const ordinary = await run({
+		files: { enabled: false },
+		configuration: { enabled: false },
+	});
+	assert.equal(ordinary.code, "NO_ACS_ROLLOUT");
+	assert(!ordinary.requests.some((request) => request.includes(name)));
+
+	const projectedPeer = renderAckChart(
+		{
+			files: { enabled: true, storageCredentialsSecretRef: { name } },
+			configuration,
+		},
+		preview,
+	).stdout;
+	const missingRecovery = await run(
+		{ files: { enabled: false } },
+		"",
+		projectedPeer,
+	);
+	assert.equal(missingRecovery.code, "FILE_STORAGE_CREDENTIALS_UNAVAILABLE");
+	assert.equal(missingRecovery.requests.length, 1);
+	assert(missingRecovery.requests[0].includes(name));
+
+	const connection = productionChartValues();
+	const readyReceipt = `Secret\n${preview}\n${name}\nready`;
+	const runtimeAuthWorker = (secretName) =>
+		productionChartValues({
+			manual: { enabled: false },
+			worker: `const serviceTokenSecret = {name: ${JSON.stringify(secretName)}, key: "file-api-credentials.json"};
+const policy = { namespace: ${JSON.stringify(preview)}, runtimeAuth: {serviceTokenSecret} };
+const worker = {policy};
+export { worker as workloadInput };`,
+		});
+	for (const direction of ["candidate", "recovery"]) {
+		await t.test(`Workload runtime auth in ${direction}`, async () => {
+			const runtimeAuth = {
+				...runtimeAuthWorker(name),
+				files: { enabled: false },
+			};
+			const asPeer = renderAckChart(runtimeAuth, preview);
+			assert.equal(asPeer.status, 0, asPeer.stderr);
+			const result =
+				direction === "candidate"
+					? await run(runtimeAuth, readyReceipt, projectedPeer)
+					: await run({}, readyReceipt, asPeer.stdout);
+			assert.deepEqual(result, {
+				code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+				requests: [],
+			});
+		});
+	}
+	assert.equal(
+		(await run(runtimeAuthWorker("runtime-transport"), readyReceipt)).code,
+		"NO_ACS_ROLLOUT",
+	);
+	await t.test(
+		"the ACK chart reserves explicit Connection approval for the paired Helm inputs",
+		() => {
+			const inputs = productionChartValues();
+			const explicit = productionChartValues({
+				manual: { enabled: false },
+				worker: `export const connectionConsistencyExceptionApproval = ${JSON.stringify(inputs.connectionManualInstallation.exceptionApproval)};`,
+			});
+			const checked = renderAckChart(explicit, preview);
+			assert.notEqual(checked.status, 0);
+			assert.match(
+				checked.stderr,
+				/the exception route is set only by connectionManualInstallation/,
+			);
+		},
+	);
+	await t.test(
+		"Workload image pulls cannot claim the API file storage Secret",
+		async () => {
+			const config = productionChartValues({
+				manual: { enabled: false },
+				worker: `export const workloadInput = {policy: {imagePullSecretName: ${JSON.stringify(name)}}};`,
+			});
+			assert.deepEqual(await run(config, readyReceipt), {
+				code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+				requests: [],
+			});
+		},
+	);
+	const deployedWorker = ({
+		pull = "fixture-image-pull",
+		suffix = "",
+		inline = false,
+	} = {}) =>
+		productionChartValues({
+			manual: { enabled: false },
+			worker: `import { readFileSync } from "node:fs";
+const capacity = JSON.parse(readFileSync("/fixture/capacity.json", "utf8"));
+const { sessionPolicy } = capacity;
+const runtimeAuth = { serviceTokenSecret: { name: "fixture-transport", key: "token" } };
+const policy = { ...sessionPolicy, namespace: ${JSON.stringify(preview)}, runtimeAuth${inline ? `, imagePullSecretName: ${JSON.stringify(pull)}` : ""} };
+const deployed = { policy };
+export const workloadInput = deployed;
+${inline ? "" : `workloadInput.policy.imagePullSecretName = ${JSON.stringify(pull)};`}
+${suffix}`,
+		});
+	await t.test(
+		"documented Workload assembly has the same credential boundary as inline configuration",
+		async () => {
+			const files = { enabled: true, storageCredentialsSecretRef: { name } };
+			const baseline = renderAckChart(
+				{ ...deployedWorker({ inline: true }), files },
+				preview,
+			);
+			assert.equal(baseline.status, 0, baseline.stderr);
+			const identities = (manifest) =>
+				requiredInputs(manifest, preview).filter(
+					(ref) => ref.externalStorageCredentials,
+				);
+			for (const suffix of [
+				`workloadInput.policy.fileExchangeEgress = [{ destination: { ip: "192.0.2.10" }, port: 443 }];`,
+				`workloadInput.policy.runtimeAuth.fileExchangeOrigin = "https://platform-api.example.internal";`,
+				`policy.fileExchangeEgress = [{ destination: { ip: "192.0.2.10" }, port: 443 }];
+runtimeAuth.fileExchangeOrigin = "https://platform-api.example.internal";`,
+			]) {
+				const values = deployedWorker({ suffix });
+				const rendered = renderAckChart({ ...values, files }, preview);
+				assert.equal(rendered.status, 0, rendered.stderr);
+				assert.deepEqual(
+					identities(rendered.stdout),
+					identities(baseline.stdout),
+				);
+				assert.doesNotThrow(() =>
+					atomicRolloutPeerV1(rendered.stdout, preview),
+				);
+				const recovery = renderAckChart(
+					{ ...values, files: { enabled: false } },
+					preview,
+				);
+				assert.equal(recovery.status, 0, recovery.stderr);
+				assert.equal(
+					(await run(values, readyReceipt, projectedPeer)).code,
+					"NO_ACS_ROLLOUT",
+				);
+				assert.equal(
+					(await run({}, readyReceipt, recovery.stdout)).code,
+					"NO_ACS_ROLLOUT",
+				);
+			}
+		},
+	);
+	await t.test(
+		"the deployed Workload pull assignment is checked across candidate and rollback",
+		async () => {
+			const values = deployedWorker({ pull: name });
+			const recovery = renderAckChart(
+				{ ...values, files: { enabled: false } },
+				preview,
+			);
+			assert.equal(recovery.status, 0, recovery.stderr);
+			for (const result of [
+				await run(values, readyReceipt, projectedPeer),
+				await run({}, readyReceipt, recovery.stdout),
+			]) {
+				assert.deepEqual(result, {
+					code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+					requests: [],
+				});
+			}
+		},
+	);
+	await t.test(
+		"indeterminate writes through Workload references stop before Kubernetes reads",
+		async () => {
+			for (const suffix of [
+				"if (capacity.update) workloadInput.policy.imagePullSecretName = capacity.imagePullSecretName;",
+				`workloadInput.policy.imagePullSecretName = "another-pull";`,
+				"const alias = policy.runtimeAuth; alias.serviceTokenSecret = capacity.reference;",
+				"runtimeAuth.serviceTokenSecret.name = capacity.reference;",
+				"workloadInput.policy[capacity.field] = capacity.reference;",
+				"workloadInput.policy.runtimeAuth = capacity.runtimeAuth;",
+				"workloadInput.policy.namespace = capacity.namespace;",
+			])
+				assert.deepEqual(await run(deployedWorker({ suffix }), readyReceipt), {
+					code: "FILE_STORAGE_CREDENTIALS_INVALID",
+					requests: [],
+				});
+		},
+	);
+	const opaque = renderAckChart({ files: { enabled: false } }, preview);
+	assert.equal(opaque.status, 0, opaque.stderr);
+	await t.test(
+		"external Worker configurations cannot prove the reserved Secret boundary",
+		async () => {
+			for (const result of [
+				await run(
+					{ configuration: { enabled: false } },
+					readyReceipt,
+					projectedPeer,
+				),
+				await run({}, readyReceipt, opaque.stdout),
+			]) {
+				assert.deepEqual(result, {
+					code: "FILE_STORAGE_CREDENTIALS_INVALID",
+					requests: [],
+				});
+			}
+		},
+	);
+	await t.test(
+		"dynamic declarations cannot prove the reserved Secret boundary",
+		async () => {
+			for (const worker of [
+				"export const connectionOAuthProvisioning = pickOperatorBundle();",
+				`const ref = {name: "distinct"};
+export const workloadInput = {policy: {runtimeAuth: {serviceTokenSecret: ref}}};
+ref.name = ${JSON.stringify(name)};`,
+			]) {
+				const dynamic = productionChartValues({
+					manual: { enabled: false },
+					worker,
+				});
+				assert.deepEqual(await run(dynamic, readyReceipt), {
+					code: "FILE_STORAGE_CREDENTIALS_INVALID",
+					requests: [],
+				});
+			}
+		},
+	);
+	for (const [mode, files] of [
+		["retained", { enabled: false, storageCredentialsSecretRef: { name } }],
+		["removed", { enabled: false }],
+	]) {
+		for (const [field, secretRef] of [
+			[
+				"hostTlsSecretRef",
+				{
+					name,
+					certKey: "file-api-credentials.json",
+					keyKey: "checkpoint-api-credentials.json",
+				},
+			],
+			["workerCaSecretRef", { name, key: "checkpoint-api-credentials.json" }],
+		]) {
+			const aliased = {
+				...connection,
+				files,
+				connectionManualInstallation: {
+					...connection.connectionManualInstallation,
+					[field]: secretRef,
+				},
+			};
+			for (const direction of ["candidate", "recovery"]) {
+				await t.test(
+					`${mode} reference, ${field} in ${direction}`,
+					async () => {
+						const old = renderAckChart(aliased, preview);
+						assert.equal(old.status, 0, old.stderr);
+						const result =
+							direction === "candidate"
+								? await run(aliased, readyReceipt, projectedPeer)
+								: await run({}, readyReceipt, old.stdout);
+						assert.deepEqual(result, {
+							code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+							requests: [],
+						});
+					},
+				);
+			}
+		}
+	}
+	const imageDigest = `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@sha256:${"a".repeat(64)}`;
+	const wrapped = {
+		...connection,
+		files: { enabled: false },
+		worker: {
+			executorDrain: { enabled: true, startupTimeoutMs: 120000 },
+			executorInstanceStartupApprovals: [
+				{ schemaVersion: 2, imageDigest, verificationRef: "fixture" },
+			],
+			executorInstanceStartupApprovedImages: [imageDigest],
+		},
+		connectionManualInstallation: {
+			...connection.connectionManualInstallation,
+			workerCaSecretRef: { name, key: "checkpoint-api-credentials.json" },
+		},
+	};
+	await t.test(
+		"mounted executor approval wrapper follows the Connection declaration",
+		async () => {
+			assert.deepEqual(await run(wrapped, readyReceipt, projectedPeer), {
+				code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+				requests: [],
+			});
+		},
+	);
+
+	const oauthConfiguration = {
+		schemaVersion: 1,
+		ref: "fixture-oauth",
+		revision: "r1",
+		clientId: "fixture-client",
+		issuer: "https://connection.example.test/",
+		authorizationEndpoint: "https://connection.example.test/oauth/authorize",
+		tokenEndpoint: "https://connection.example.test/oauth/token",
+		revocationEndpoint: "https://connection.example.test/oauth/revoke",
+		callbackUrl: "https://platform.example.test/callback",
+		runtimeOrigin: `https://fixture-sandbox.${preview}.svc:3443/`,
+		resource: "https://connection.example.test/mcp",
+		scope: "mcp",
+		configFingerprint: "a".repeat(64),
+		source: { ref: "fixture-approved", revision: "r1" },
+	};
+	const oauthWorker = (refs) => {
+		const values = productionChartValues({
+			manual: { enabled: false },
+			worker: `export const connectionOAuthProvisioning = ${JSON.stringify(
+				{
+					schemaVersion: 1,
+					agentId: "fixture-agent",
+					sessionId: "fixture-session",
+					sandboxId: "fixture-sandbox",
+					sessionGeneration: 1,
+					principal: { kind: "user", id: "fixture-user" },
+					configuration: oauthConfiguration,
+					tlsSecretRef: {
+						name: "fixture-session-tls",
+						certKey: "tls.crt",
+						keyKey: "tls.key",
+					},
+					callbackAuthSecretRef: {
+						name: "fixture-session-callback",
+						key: "callback.auth",
+					},
+					apiSelector: { component: "platform-api" },
+					...refs,
+				},
+				null,
+				2,
+			)};`,
+		});
+		return { ...values, files: { enabled: false } };
+	};
+	for (const [label, refs] of [
+		[
+			"Host TLS",
+			{
+				tlsSecretRef: {
+					name,
+					certKey: "file-api-credentials.json",
+					keyKey: "checkpoint-api-credentials.json",
+				},
+			},
+		],
+		[
+			"callback",
+			{ callbackAuthSecretRef: { name, key: "file-api-credentials.json" } },
+		],
+		[
+			"EP-1060",
+			{
+				bindingRead: {
+					descriptor: {
+						schemaVersion: 1,
+						registrationKey: "fixture-registration",
+						clientName: "Fixture installation",
+						clientId: "fixture-client",
+						instanceId: "fixture-instance",
+						configurationFingerprint:
+							runtimeOAuthConfigurationFingerprintV1(oauthConfiguration),
+						serviceRef: "connection",
+						contract: {
+							ref: "fixture-contract",
+							revision: "r1",
+							serverInfo: { name: "connection", version: "1.0.0" },
+							tools: [
+								{
+									name: "view_fixture",
+									succeededResultSchema: { type: "object" },
+								},
+							],
+						},
+					},
+					serviceAuthSecretRef: {
+						name,
+						key: "checkpoint-api-credentials.json",
+					},
+				},
+			},
+		],
+	]) {
+		const oauth = oauthWorker(refs);
+		const asPeer = renderAckChart(oauth, preview);
+		assert.equal(asPeer.status, 0, asPeer.stderr);
+		for (const direction of ["candidate", "recovery"]) {
+			await t.test(`Session OAuth ${label} in ${direction}`, async () => {
+				const result =
+					direction === "candidate"
+						? await run(oauth, readyReceipt, projectedPeer)
+						: await run({}, readyReceipt, asPeer.stdout);
+				assert.deepEqual(result, {
+					code: "FILE_STORAGE_CREDENTIALS_ALIAS",
+					requests: [],
+				});
+			});
+		}
+	}
+	const approvedOAuth = await run(oauthWorker({}), readyReceipt, projectedPeer);
+	assert.equal(approvedOAuth.code, "NO_ACS_ROLLOUT");
+
+	// Each revision declares the same mounted configuration Secret. The gate
+	// extracts the literal references without running the module.
+	const staticOnly = productionChartValues({
+		worker: 'throw new Error("The fixture configuration must not execute");',
+	});
+	const sameWorker = renderAckChart(
+		{
+			...staticOnly,
+			files: { enabled: true, storageCredentialsSecretRef: { name } },
+		},
+		preview,
+	);
+	assert.equal(sameWorker.status, 0, sameWorker.stderr);
+	const distinct = await run(staticOnly, readyReceipt, sameWorker.stdout);
+	assert.equal(distinct.code, "NO_ACS_ROLLOUT");
+	assert.equal(
+		distinct.requests.filter((request) => request.includes(name)).length,
+		1,
+	);
+
+	const ready = await run({}, `Secret\n${preview}\n${name}\nready`);
+	assert.equal(ready.code, "NO_ACS_ROLLOUT");
+	assert(ready.requests[0].includes(name));
+});
+
+test("the rollout gate accepts only the chart's PostgreSQL TLS bootstrap shape", () => {
+	const namespace = "agent-infra";
+	const values = {
+		bootstrap: { databaseOnly: true },
+		postgres: {
+			enabled: true,
+			dashboardTlsKeyOnVolume: true,
+			initializationSecret: "db-init",
+			tlsSecretRef: { name: "db-tls" },
+		},
+	};
+	const readOnly = { user: "preview_reader", database: "platform_test" };
+	for (const postgres of [
+		{ tlsReadOnly: null },
+		{ tlsReadOnly: readOnly },
+		{
+			tlsReadOnly: readOnly,
+			requireRoleInitialization: true,
+			bootstrapInstallationId: "2d63543f-7f29-4132-828a-cb9a319e62bb",
+		},
+	]) {
+		const rendered = renderAckChart(
+			{
+				...values,
+				postgres: { ...values.postgres, ...postgres },
+			},
+			namespace,
+		);
+		assert.equal(rendered.status, 0, rendered.stderr);
+		assert.deepEqual(
+			atomicRolloutPeerV1(rendered.stdout, namespace).requiredComputes,
+			[],
+		);
+		if (!postgres.tlsReadOnly || postgres.requireRoleInitialization) continue;
+		const documents = parseAllDocuments(rendered.stdout).map((doc) =>
+			doc.toJSON(),
+		);
+		for (const mutate of [
+			(_hba, _pod, pg) => pg.args.push("-c", "ssl=off"),
+			(_hba, _pod, pg) => {
+				pg.command = ["/bin/sh"];
+			},
+			(_hba, pod) => {
+				pod.initContainers[0].args = ["exit 0"];
+			},
+			(_hba, pod) => {
+				pod.initContainers.push({ name: "unrelated-init" });
+			},
+			(_hba, pod) => {
+				pod.volumes.find((v) => v.name === "postgres-tls").secret.defaultMode =
+					0o644;
+			},
+			(_hba, _pod, pg) => {
+				pg.volumeMounts.push({ name: "data", mountPath: "/outside" });
+			},
+			(hba) => {
+				hba.data["pg_hba.conf"] = hba.data["pg_hba.conf"].replace(
+					"hostssl",
+					"host",
+				);
+			},
+		]) {
+			const candidate = structuredClone(documents);
+			const hba = candidate.find((doc) => doc.kind === "ConfigMap");
+			const pod = candidate.find((doc) => doc.kind === "StatefulSet").spec
+				.template.spec;
+			mutate(hba, pod, pod.containers[0]);
+			const manifest = candidate.map((doc) => stringify(doc)).join("---\n");
+			assert.throws(() => atomicRolloutPeerV1(manifest, namespace), {
+				code: "RENDERED_MANIFEST_INVALID",
+			});
+		}
+	}
+});
+
 test("published historical Workers pass explicit and atomic rollback without a Docker daemon", async (t) => {
 	const directory = await realpath(
 		await mkdtemp(join(tmpdir(), "acs-published-worker-")),
@@ -2210,6 +2852,9 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const real = [
 		gate,
 		"deploy/ack/networkpolicy-evidence.ts",
+		"deploy/ack/postgres-hba.ts",
+		"deploy/ack/file-storage-secret.ts",
+		"deploy/ack/configuration-mount.ts",
 		policy,
 		"packages/platform-core/src/maintenance-network-evidence.ts",
 		"apps/platform-worker/Dockerfile",
@@ -2663,6 +3308,9 @@ test("a headless executor archive must match the real release checkout and its o
 		"packages",
 		"deploy/ack/active-codex-trial.ts",
 		"deploy/ack/private-input.ts",
+		"deploy/ack/postgres-hba.ts",
+		"deploy/ack/file-storage-secret.ts",
+		"deploy/ack/configuration-mount.ts",
 		"deploy/ack/configuration-source-preflight.ts",
 	])
 		await symlink(join(root, path), join(target, path));

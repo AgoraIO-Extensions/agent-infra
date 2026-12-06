@@ -4,7 +4,7 @@ import { matchesComputeLabelsV1 } from "../../packages/platform-core/src/workloa
 
 export const uidPattern =
 	/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-const namePattern = /^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/;
+export const namePattern = /^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/;
 
 export class NetworkPolicyEnforcementError extends Error {
 	readonly code: string;

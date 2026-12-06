@@ -22,6 +22,9 @@ import type { PlatformFileDeploymentV1 } from "./file-assembly.js";
 export const PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_FILE =
 	"PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE";
 const VERIFY_FILE_SDK_CREDENTIALS = "PLATFORM_API_VERIFY_FILE_SDK_CREDENTIALS";
+const STORAGE_CREDENTIALS_PROJECTED =
+	"PLATFORM_API_FILE_STORAGE_CREDENTIALS_PROJECTED";
+const PROJECTED_CREDENTIALS_DIRECTORY = "/var/run/agent-infra/file-storage";
 const MAX_CHECKPOINT_PART_BYTES = 1024 ** 3;
 
 const CONFIGURATION_INVALID = "PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_INVALID";
@@ -46,6 +49,7 @@ export interface ProductionPlatformFileDeploymentOptionsV1 {
 	/** Test/deployment seam; defaults to `node:fs/promises` readFile. */
 	readonly readFile?: ReadTextFile;
 	readonly verifySdkCredentials?: boolean;
+	readonly storageCredentialsProjected?: boolean;
 }
 
 function invalid(field?: string): never {
@@ -199,9 +203,25 @@ function endpoint(value: unknown, field: string): string {
 	return endpoint;
 }
 
+function storageCredentialPath(
+	value: unknown,
+	field: "storage.credentialsFile" | "checkpoints.credentialsFile",
+	projected: boolean | undefined,
+	projectedFile: string,
+) {
+	const path = value === undefined ? undefined : absolutePath(value, field);
+	if (
+		projected &&
+		path !== `${PROJECTED_CREDENTIALS_DIRECTORY}/${projectedFile}`
+	)
+		invalid(field);
+	return path;
+}
+
 async function credentials(
 	read: ReadTextFile,
 	path: string,
+	field: "storage.credentialsFile" | "checkpoints.credentialsFile",
 ): Promise<{
 	accessKeyId: string;
 	secretAccessKey: string;
@@ -209,36 +229,30 @@ async function credentials(
 }> {
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(
-			await secretText(read, path, "storage.credentialsFile"),
-		);
+		parsed = JSON.parse(await secretText(read, path, field));
 	} catch (error) {
 		if (
 			error instanceof Error &&
 			error.message.startsWith(CONFIGURATION_INVALID)
 		)
 			throw error;
-		invalid("storage.credentialsFile");
+		invalid(field);
 	}
 	const value = strictRecord(
 		parsed,
 		["accessKeyId", "secretAccessKey"],
 		["sessionToken"],
 	);
-	const accessKeyId = text(
-		value.accessKeyId,
-		512,
-		"storage.credentialsFile.accessKeyId",
-	);
+	const accessKeyId = text(value.accessKeyId, 512, field + ".accessKeyId");
 	const secretAccessKey = text(
 		value.secretAccessKey,
 		1024,
-		"storage.credentialsFile.secretAccessKey",
+		field + ".secretAccessKey",
 	);
 	const sessionToken =
 		value.sessionToken === undefined
 			? undefined
-			: text(value.sessionToken, 4096, "storage.credentialsFile.sessionToken");
+			: text(value.sessionToken, 4096, field + ".sessionToken");
 	return {
 		accessKeyId,
 		secretAccessKey,
@@ -313,10 +327,12 @@ export async function createProductionPlatformFileDeploymentV1(
 		600_000,
 		"storage.timeoutMs",
 	);
-	const storageCredentialsPath =
-		storage.credentialsFile === undefined
-			? undefined
-			: absolutePath(storage.credentialsFile, "storage.credentialsFile");
+	const storageCredentialsPath = storageCredentialPath(
+		storage.credentialsFile,
+		"storage.credentialsFile",
+		options.storageCredentialsProjected,
+		"file-api-credentials.json",
+	);
 
 	const signing = strictRecord(root.signing, [
 		"issuer",
@@ -466,7 +482,11 @@ export async function createProductionPlatformFileDeploymentV1(
 	const storageCredentials =
 		storageCredentialsPath === undefined
 			? undefined
-			: await credentials(read, storageCredentialsPath);
+			: await credentials(
+					read,
+					storageCredentialsPath,
+					"storage.credentialsFile",
+				);
 	let objectStorage: ReturnType<typeof createS3ObjectStorageV1>;
 	try {
 		objectStorage = createS3ObjectStorageV1({
@@ -534,15 +554,19 @@ export async function createProductionPlatformFileDeploymentV1(
 						source.endpoint === undefined
 							? undefined
 							: endpoint(source.endpoint, "checkpoints.endpoint");
+					const credentialsPath = storageCredentialPath(
+						source.credentialsFile,
+						"checkpoints.credentialsFile",
+						options.storageCredentialsProjected,
+						"checkpoint-api-credentials.json",
+					);
 					const keys =
-						source.credentialsFile === undefined
+						credentialsPath === undefined
 							? undefined
 							: await credentials(
 									read,
-									absolutePath(
-										source.credentialsFile,
-										"checkpoints.credentialsFile",
-									),
+									credentialsPath,
+									"checkpoints.credentialsFile",
 								);
 					const maxPartBytes = integer(
 						source.maxPartBytes,
@@ -642,11 +666,16 @@ export async function createProductionPlatformFileDeploymentFromEnvironmentV1(in
 	const environment = input.environment ?? process.env;
 	const configurationFile =
 		environment[PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_FILE];
-	if (configurationFile === undefined || configurationFile === "")
+	const storageCredentialsProjected =
+		environment[STORAGE_CREDENTIALS_PROJECTED] === "true";
+	if (configurationFile === undefined || configurationFile === "") {
+		if (storageCredentialsProjected) invalid("configurationFile");
 		return undefined;
+	}
 	return createProductionPlatformFileDeploymentV1({
 		configurationFile,
 		verifySdkCredentials: environment[VERIFY_FILE_SDK_CREDENTIALS] === "true",
+		storageCredentialsProjected,
 		resolveActor: input.resolveActor,
 		...(input.readFile ? { readFile: input.readFile } : {}),
 	});

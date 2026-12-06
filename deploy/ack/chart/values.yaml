@@ -137,13 +137,15 @@ certManager:
 files:
   enabled: false
   configurationFile: /app/deployment/file-deployment.json
+  # Requires inspectable chart-managed Worker configuration in candidate and rollback manifests.
+  storageCredentialsSecretRef: null
 wecom:
   enabled: false
 encryption:
   keyVersion: key-v1
 worker:
   keyVersions: key-v1
-  # Disable only for an environment still running a Worker without Pi placement support.
+  # Accepted for compatibility with historical values. Session placement uses sessionRuntimeScheduling.
   piSessionPlacement: true
   # Open only after a healthy release can take over the persisted state.
   certificateReconciliationWrites: false
@@ -171,6 +173,8 @@ worker:
     enabled: false
 # API and Worker configuration modules consume the same fixed Skill Agent Version.
 agentVersion: ""
+evaluationStorage:
+  enabled: false
 skillHub:
   enabled: false
   scannerImage: ""
@@ -293,6 +297,8 @@ bootstrap:
 postgres:
   enabled: false
   dashboardTlsKeyOnVolume: false
+  tlsSecretRef: null
+  tlsReadOnly: null
   # Fresh bootstrap supplies a separate administrator and generated initialization Secret.
   adminUser: agent_infra
   initialDatabase: postgres
