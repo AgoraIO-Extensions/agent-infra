@@ -35,7 +35,7 @@
    - **未部署**：所需提交尚未部署到 AC 要求的环境。
 4. **p1 部署**：未部署组里有只能在预览验证的 AC 时，派 releaser 把 main 部署到 p1。这些 AC 在部署完成后的下一轮验证。
 5. **验证**：按 Issue 为生产组和 p1 组派 verifier，派单写 Issue 链接，以及本轮要验的 AC 编号和各自的环境，按 acceptance skill 验证。
-   生产组逐个派发，上一个交回后再派下一个。verifier 报告某个生产写入运行被 `accept` 替换时，派 releaser 按原输入重新提交该写入。
+   生产组逐个派发，上一个交回后再派下一个。
 6. **失败**：verifier 报告失败时，按 [SKILL.md 第 6 步](SKILL.md#6-新工作)的格式新开 Issue，正文链接原 Issue、部署版本和失败证据，
    按 §10.2 确定优先级；原 Issue 有所属地图时挂到同一地图。然后把原 Issue 的该 AC 标为「失败，转 #新 Issue」，原 Issue 不重开。
    原 Issue 不再有待验 AC 时，移除 `acceptance:pending`。verifier 报告未就绪的 AC 不算失败，下一轮再验。
