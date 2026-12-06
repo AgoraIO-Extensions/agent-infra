@@ -81,13 +81,14 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
    ```bash
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait pr:<PR>        # 本仓库的 PR 合入、关闭或不再受阻
+   node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait deployed:<目标>:<PR>  # PR 已部署到 production 或 p1–p5
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait issue:<Issue>  # Issue 关闭
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait blocker:<key>  # 另一个卡点解除
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait event \
      --conclusion "<在等什么>" [--check-at <ISO 时间>]                                                 # 自然触发
    ```
 
-   其他仓库的 PR 用 `event`。自然触发到复查时间时巡检叫回本会话核对（规则见
+   其他仓库的 PR 用 `event`。等部署的 Issue 登记 `deployed:`，不挂在 `deploy-<目标>` 上：后者只是发布 Agent 排查部署链的记录。自然触发到复查时间时巡检叫回本会话核对（规则见
    [开发 Harness](../../../docs/agents/development-harness.md#codex-hooks)）：已发生就 resolved，仍在等就带新的 `--check-at` 重新登记。
    说不出等待条件的不是卡点，由本会话继续处理。
 3. 人工事项：只有 AGENTS.md「何时停下来问人」的四种原因可以等人。登记时写明谁、做什么、原因：

@@ -45,6 +45,9 @@ function fakeGithub(world) {
 				]),
 			),
 		pullRequest: (number) => world.prs?.[number],
+		mergeCommit: (number) => world.merges?.[number] ?? null,
+		includes: (source, commit) =>
+			(world.histories?.[source] ?? []).includes(commit),
 		deployStatus: (target) =>
 			world.deploy?.[target] ?? {
 				target,
@@ -457,7 +460,7 @@ test("a blocker other than a built-in one must declare one wait condition", () =
 		];
 		assert.match(
 			run.rejects(...open),
-			/STATE_WAIT_INVALID: relay-501 需要 --wait pr:<n>\|issue:<n>\|blocker:<key>\|event/,
+			/STATE_WAIT_INVALID: relay-501 需要 --wait pr:<n>\|deployed:<production\|p1-p5>:<PR>\|issue:<n>\|blocker:<key>\|event/,
 		);
 		assert.match(
 			run.rejects(...open, "--wait", "pr:abc"),
@@ -469,7 +472,7 @@ test("a blocker other than a built-in one must declare one wait condition", () =
 		);
 		assert.match(
 			run.rejects(...open, "--wait", "blocker:missing-501"),
-			/STATE_WAIT_BLOCKER_MISSING: 没有卡点 missing-501；可选 --wait pr:<n>\|issue:<n>\|blocker:<key>\|event/,
+			/STATE_WAIT_BLOCKER_MISSING: 没有卡点 missing-501；可选 --wait pr:<n>\|deployed:<production\|p1-p5>:<PR>\|issue:<n>\|blocker:<key>\|event/,
 		);
 		assert.match(
 			run.rejects(
@@ -675,7 +678,7 @@ test("a blocker without a wait condition goes back to its owner once a day, neve
 		assert.equal(texts.length, 2);
 		assert.match(
 			texts[0],
-			/卡点 sdk-codex-tools 没有等待条件.*--wait pr:<n>\|issue:<n>\|blocker:<key>\|event/,
+			/卡点 sdk-codex-tools 没有等待条件.*--wait pr:<n>\|deployed:<production\|p1-p5>:<PR>\|issue:<n>\|blocker:<key>\|event/,
 		);
 		assert.equal(run.blocker("sdk-codex-tools").status, "located");
 	} finally {
@@ -1030,6 +1033,148 @@ test("a failing deploy chain is told to the session that registered it, and ever
 				.map((item) => item.session)
 				.sort(),
 			[OWNER, OTHER].sort(),
+		);
+		assert.deepEqual(run.messages, []);
+	} finally {
+		run.close();
+	}
+});
+
+test("a deployed wait condition names a deploy target and a PR", () => {
+	const run = harness();
+	try {
+		const open = [
+			"blocker",
+			"open",
+			"accept-801",
+			"--agent",
+			"main",
+			"--issue",
+			"801",
+		];
+		run.state(...open, "--wait", "deployed:p1:57");
+		assert.deepEqual(run.blocker("accept-801").wait, {
+			kind: "deployed",
+			target: "p1",
+			pr: 57,
+		});
+		for (const wait of [
+			"deployed:staging:57",
+			"deployed:p1:x",
+			"deployed:p6:57",
+			"deployed:p1",
+		])
+			assert.match(run.rejects(...open, "--wait", wait), /STATE_WAIT_INVALID/);
+	} finally {
+		run.close();
+	}
+});
+
+test("a deployed wait condition is met only when the last deploy's receipt contains the PR's merge commit", async () => {
+	const source = "5".repeat(40);
+	const merge = (digit) => digit.repeat(40);
+	const deployed = (fields) => ({
+		target: "p1",
+		status: "idle",
+		active: [],
+		lastWrite: { run: 90, conclusion: "success" },
+		findings: [],
+		deployed: fields,
+	});
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		merges: { 57: merge("a"), 58: merge("b") },
+		histories: { [source]: [merge("a")] },
+		deploy: {
+			p1: deployed({
+				run: 90,
+				version: null,
+				sourceSha: source,
+				receipt: "release-candidate-p1-1",
+			}),
+			production: deployed({
+				run: 91,
+				unknown: "运行 91 没有 deploy-apply-receipt-1",
+			}),
+		},
+	};
+	const run = harness(world);
+	const declare = (key, wait) =>
+		run.state(
+			"blocker",
+			"open",
+			key,
+			"--agent",
+			"main",
+			"--issue",
+			"801",
+			"--wait",
+			wait,
+		);
+	try {
+		run.state("own", "801", "--session", OWNER);
+		declare("p1-has-57", "deployed:p1:57");
+		declare("p1-lacks-58", "deployed:p1:58");
+		declare("p1-unmerged-59", "deployed:p1:59");
+		declare("production-unknown-57", "deployed:production:57");
+		const report = await run.round();
+		assert.deepEqual(report.errors, []);
+		assert.deepEqual(report.resolutions, [
+			{
+				key: "p1-has-57",
+				conclusion: `巡检：PR #57 已部署到 p1（运行 90，源提交 ${source.slice(0, 12)}）`,
+			},
+		]);
+		for (const key of [
+			"p1-lacks-58",
+			"p1-unmerged-59",
+			"production-unknown-57",
+		])
+			assert.equal(run.blocker(key).status, "waiting");
+		assert.deepEqual(
+			run.codex.queued.map(
+				(item) => item.message.match(/卡点 (\S+) 已解除/)[1],
+			),
+			["p1-has-57"],
+		);
+		assert.deepEqual(run.messages, []);
+	} finally {
+		run.close();
+	}
+});
+
+test("a failing chain registered by a dispatched Agent reaches the owner of an Issue waiting for that target", async () => {
+	const SUB = "88888888-8888-4888-8888-888888888888";
+	const run = harness({
+		sessions: {
+			[OWNER]: { mtimeMs: Date.now() - HOUR },
+			[SUB]: { mtimeMs: Date.now() - HOUR },
+		},
+		deploy: {
+			p1: {
+				target: "p1",
+				status: "chain-failed",
+				active: [],
+				lastWrite: { run: 77, conclusion: "failure" },
+				failure: { run: 77 },
+				findings: [{ kind: "chain-failed", detail: "最近一次写入 77 失败。" }],
+				deployed: { unknown: "没有成功的 deploy 运行" },
+			},
+		},
+	});
+	try {
+		run.state("own", "811", "--session", OWNER);
+		// The releaser registered the chain without an Issue; #811 waits for
+		// its PR to reach p1.
+		run.stateAs(SUB, "blocker", "open", "deploy-p1", "--agent", "releaser");
+		run.state(
+			...["blocker", "open", "accept-811", "--agent", "main", "--issue", "811"],
+			...["--wait", "deployed:p1:57"],
+		);
+		await run.round();
+		assert.deepEqual(
+			run.notices(OWNER).map((item) => item.key),
+			["blocker-deploy-p1"],
 		);
 		assert.deepEqual(run.messages, []);
 	} finally {

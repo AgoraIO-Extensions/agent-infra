@@ -441,6 +441,7 @@ export function builtinBlocker(key) {
 
 export const WAIT_CONDITIONS = [
 	"pr:<n>",
+	"deployed:<production|p1-p5>:<PR>",
 	"issue:<n>",
 	"blocker:<key>",
 	"event",
@@ -458,6 +459,9 @@ export function parseWait(text) {
 	const numbered = /^(pr|issue):#?([1-9]\d*)$/.exec(value);
 	if (numbered)
 		return { kind: numbered[1], [numbered[1]]: Number(numbered[2]) };
+	const deployed = /^deployed:(production|p[1-5]):#?([1-9]\d*)$/.exec(value);
+	if (deployed)
+		return { kind: "deployed", target: deployed[1], pr: Number(deployed[2]) };
 	const blocker = /^blocker:([a-z0-9][a-z0-9._-]{0,80})$/.exec(value);
 	if (blocker) return { kind: "blocker", key: blocker[1] };
 	return value === "event" ? { kind: "event" } : null;
@@ -827,7 +831,7 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs card [--session <id>] [--cwd <dir>]             输出任务卡
   state.mjs blocker open <pr-<n>|deploy-<目标>|disk|github> --agent <name> [--issue <n>]
                                                             开始排查或登记在等内置卡点，等待条件由 key 决定
-  state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <ISO 时间>]
+  state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|deployed:<目标>:<PR>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <ISO 时间>]
                                                             其余卡点必须声明一个等待条件；pr 只指本仓库的 PR，其他仓库的 PR 用 event；
                                                             event 要写 --conclusion，到复查时间（缺省 24 小时后）巡检叫回负责会话
   state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<做什么>" --reason <irreversible|identity|scope|external> [--check-at <ISO 时间>]

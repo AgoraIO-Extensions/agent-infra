@@ -217,16 +217,22 @@ function pullFinding(pull, context, now, { blocker, diagnosis } = {}) {
 
 // registrarSessions() is who hears about a failing deploy chain: the session
 // that registered the blocker when it owns an open Issue, otherwise (a
-// dispatched Agent owns none) the owner of the Issue it registered it for. A
-// record from before registrars were kept names neither and goes to the owner
-// of the first Issue waiting on it, so a broken chain still reaches someone.
+// dispatched Agent owns none) the owner of the Issue it registered it for,
+// then the owner of the first Issue waiting for a PR to reach that target
+// (`deployed:`), and for a record from before registrars were kept, the owner
+// of the first Issue waiting on it, so a broken chain always reaches someone.
 function registrarSessions(record, context) {
 	const live = (id) => ["active", "idle"].includes(context.sessionStatus(id));
 	const owning = Object.values(context.owners).some(
 		(item) => item?.session === record.session,
 	);
 	if (record.session && owning && live(record.session)) return [record.session];
-	const owner = [record.registeredFor, ...(record.waiting ?? [])]
+	const target = record.key.slice("deploy-".length);
+	const owner = [
+		record.registeredFor,
+		...context.deployWaiters(target),
+		...(record.waiting ?? []),
+	]
 		.map((issue) => context.owners[issue]?.session)
 		.find((id) => id && live(id));
 	return owner ? [owner] : [];
@@ -480,6 +486,15 @@ function waitResolution(record, context) {
 	if (wait.kind === "pr") {
 		return pullResolution(context.pullDiagnosis(wait.pr), `PR #${wait.pr}`);
 	}
+	if (wait.kind === "deployed") {
+		// The Release Receipt of the last successful deploy names its source;
+		// an accept, an unknown receipt or an unmerged PR leaves this waiting.
+		const deployed = context.deployStatus(wait.target).deployed;
+		const merge = deployed?.sourceSha ? context.mergeCommit(wait.pr) : null;
+		return merge && context.includes(deployed.sourceSha, merge)
+			? `巡检：PR #${wait.pr} 已部署到 ${wait.target}（运行 ${deployed.run}，源提交 ${deployed.sourceSha.slice(0, 12)}）`
+			: null;
+	}
 	if (wait.kind === "issue")
 		return context.issueOpen(wait.issue) === false
 			? `巡检：Issue #${wait.issue} 已关闭`
@@ -566,6 +581,19 @@ export function evaluate(snapshot, now = new Date()) {
 		takingOver: (id) => !!id && (snapshot.takingOver?.has(id) ?? false),
 		pullDiagnosis: snapshot.pullDiagnosis,
 		pullsRead: Array.isArray(snapshot.pulls),
+		mergeCommit: snapshot.mergeCommit ?? (() => null),
+		includes: snapshot.includes ?? (() => false),
+		// Issues waiting for a PR to reach a target, oldest blocker first.
+		deployWaiters: (target) =>
+			(snapshot.blockers ?? [])
+				.filter(
+					(record) =>
+						record.status !== "resolved" &&
+						record.wait?.kind === "deployed" &&
+						record.wait.target === target,
+				)
+				.sort((a, b) => Date.parse(a.claimedAt) - Date.parse(b.claimedAt))
+				.flatMap((record) => record.waiting ?? []),
 		deployStatus: snapshot.deployStatus,
 		issueOpen: snapshot.issueOpen ?? (() => undefined),
 		blockerStatus: (key) =>
@@ -1348,6 +1376,25 @@ export async function githubAdapter({ dir = stateDir() } = {}) {
 		issues: (numbers) => readIssues(numbers, { dir }),
 		pullRequest: (number) => readPullRequest(REPOSITORY, number, { dir }),
 		deployStatus: (target) => queue.targetStatus(target),
+		// The merge commit of a merged PR, or null.
+		mergeCommit: (number) => {
+			const pull = JSON.parse(
+				gh(["api", `repos/${REPOSITORY}/pulls/${number}`]),
+			);
+			return pull.merged ? pull.merge_commit_sha : null;
+		},
+		// Whether `source` contains `commit` in its history.
+		includes: (source, commit) =>
+			["ahead", "identical"].includes(
+				JSON.parse(
+					gh([
+						"api",
+						`repos/${REPOSITORY}/compare/${commit}...${source}`,
+						"--jq",
+						"{status}",
+					]),
+				).status,
+			),
 	};
 }
 
@@ -1487,6 +1534,8 @@ export async function patrol({
 				return deploys.get(target);
 			};
 			snapshot.pullDiagnosis = (number) => diagnose(github.pullRequest(number));
+			snapshot.mergeCommit = github.mergeCommit;
+			snapshot.includes = github.includes;
 			snapshot.blockers = listBlockers({ dir });
 			snapshot.deployTargets = targets;
 			try {
