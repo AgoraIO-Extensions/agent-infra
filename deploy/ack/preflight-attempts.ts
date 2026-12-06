@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { pack, unpack, type ResultSnapshot } from "./preflight-results.ts";
+import { maxPreflightMeasurementBatch, pack, unpack, type ResultSnapshot } from "./preflight-results.ts";
 
 export const preflightResultSecret = "production-preflight-results";
 const attemptsDataField = "measurement-attempts.v1.gz";
@@ -630,7 +630,7 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 			});
 		},
 		async completeMeasurements(bindings: Adoption[], snapshot: ResultSnapshot, active?: ResultSnapshot) {
-			assert(bindings.length > 0 && bindings.length <= 64, "PREFLIGHT_ATTEMPT_ARCHIVE_UNCONFIRMED");
+			assert(bindings.length > 0 && bindings.length <= maxPreflightMeasurementBatch, "PREFLIGHT_ATTEMPT_ARCHIVE_UNCONFIRMED");
 			const entries = bindings.map(({ tuple, submissionRef }) => {
 				assert(snapshot.source === tuple.appSource, "PREFLIGHT_ATTEMPT_ARCHIVE_SOURCE_MISMATCH");
 				return [measurementTupleKey(tuple), submissionRef] as const;

@@ -36,6 +36,8 @@ export function preflightCapacityInputSha256(bytes: Uint8Array, compute?: { agen
 const digest = /^[a-f0-9]{64}$/u;
 const resultFile =
 	/^(?:api\/template-validation-(?:claude|codex|opencode|pi)\.json|worker\/execution-capacity-profiles\.json|evidence\/template-validation\/(?:claude|codex|opencode|pi)\/(?:candidate|preflight)\.json|evidence\/capacity\/[0-9a-f]{64}\.json)$/u;
+// Round up from the 103-tuple compatible ECI plan. The Secret byte limits still apply.
+export const maxPreflightMeasurementBatch = 128;
 const maxSecretBytes = 1024 * 1024;
 const maxUnpackedBytes = 64 * 1024 * 1024;
 
@@ -48,7 +50,7 @@ export function parseStatus(raw: string): ResultStatus {
 		typeof status.releaseScoped !== "boolean" ||
 		(status.codexOnly !== undefined && status.codexOnly !== true) ||
 		(status.protectedToolProtocolVersion !== undefined && status.protectedToolProtocolVersion !== 1) ||
-		(status.measurementTuples !== undefined && (!Array.isArray(status.measurementTuples) || status.measurementTuples.length > 64)) ||
+		(status.measurementTuples !== undefined && (!Array.isArray(status.measurementTuples) || status.measurementTuples.length > maxPreflightMeasurementBatch)) ||
 		!digest.test(status.capacityInputSha256) ||
 		!status.files ||
 		Array.isArray(status.files) ||
