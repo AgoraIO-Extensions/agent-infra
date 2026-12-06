@@ -10,14 +10,10 @@
 
 import { execFileSync, spawnSync } from "node:child_process";
 import {
-	closeSync,
 	existsSync,
-	fstatSync,
 	mkdirSync,
-	openSync,
 	readdirSync,
 	readFileSync,
-	readSync,
 	renameSync,
 	rmSync,
 	statfsSync,
@@ -30,20 +26,33 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	extractAgentSessionId,
 	extractPrimaryIssueNumbers,
+	resolveIssueClaim,
 } from "../../.github/scripts/pr-gates.mjs";
 import { refreshDetachedCheckout, repositoryRoot } from "./hook.mjs";
 import { diagnose, readPullRequest } from "./pr-blockers.mjs";
 import {
 	ASK_REASONS,
 	addNotice,
+	applyOwners,
 	blockerExpired,
+	builtinBlocker,
+	CHECK_HOURS,
 	codexHome,
 	codexQueue,
+	codexSessions,
+	IDLE_SESSION_HOURS,
 	listBlockers,
+	markBlocked,
+	readOwners,
+	reconcileOwners,
+	sessionBlocked,
+	sessionStatus,
 	stateDir,
+	TIMED_WAITS,
 	updateBlocker,
 	utcNow,
 	validAsk,
+	WAIT_CONDITIONS,
 } from "./state.mjs";
 
 export { codexHome, codexQueue };
@@ -51,7 +60,6 @@ export { codexHome, codexQueue };
 export const REPOSITORY = "AgoraIO-Extensions/agent-infra";
 export const STALE_DRAFT_HOURS = 12;
 export const MAX_BEHIND = 20;
-export const IDLE_SESSION_HOURS = 24;
 export const WAKE_WINDOW_HOURS = 24;
 export const TAKEOVER_TIMEOUT_MINUTES = 60;
 export const TAKEOVER_REPEAT_HOURS = 24;
@@ -61,7 +69,6 @@ const QUEUED_ALERT_MINUTES = 60;
 const RUNNING_ALERT_MINUTES = 90;
 const LOCK_STALE_MINUTES = 30;
 const GIB = 1024 ** 3;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const PULLS_QUERY = `query($owner:String!,$name:String!){viewer{login}
 repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
@@ -89,83 +96,6 @@ export function supersededBy(texts) {
 		}
 	}
 	return null;
-}
-
-const ROLLOUT =
-	/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jsonl(?:\.zst)?$/i;
-
-// A Codex thread has one or more rollout files: a continued thread writes
-// `<thread>_<segment>.jsonl` and older segments may be compressed to `.zst`.
-// The thread is as recent as its newest file; archiving moves files out of
-// sessions/, so archived only counts when no live file remains.
-export function codexSessions(codexHome) {
-	const found = new Map();
-	const walk = (folder, archived) => {
-		if (!existsSync(folder)) return;
-		for (const entry of readdirSync(folder, { withFileTypes: true })) {
-			const path = join(folder, entry.name);
-			if (entry.isDirectory()) walk(path, archived);
-			else {
-				const match = ROLLOUT.exec(entry.name);
-				if (!match) continue;
-				const known = found.get(match[1]);
-				if (known && archived) continue;
-				const mtimeMs = statSync(path).mtimeMs;
-				if (!known || mtimeMs > known.mtimeMs)
-					found.set(match[1], { archived, mtimeMs, path });
-			}
-		}
-	};
-	walk(join(codexHome, "sessions"), false);
-	walk(join(codexHome, "archived_sessions"), true);
-	return found;
-}
-
-// The service ends every turn of a session it has blocked with this error and
-// asks for a new session; the session cannot continue.
-const SESSION_BLOCKED = /会话已被网络安全策略屏蔽|session is blocked by cyber/i;
-const TAIL_BYTES = 1024 * 1024;
-
-function tail(path, bytes = TAIL_BYTES) {
-	const fd = openSync(path, "r");
-	try {
-		const size = fstatSync(fd).size;
-		const length = Math.min(size, bytes);
-		const buffer = Buffer.alloc(length);
-		readSync(fd, buffer, 0, length, size - length);
-		return buffer.toString("utf8");
-	} finally {
-		closeSync(fd);
-	}
-}
-
-// sessionBlocked() reads the end of a rollout: the session is blocked when its
-// last finished turn ended with the service's block error.
-export function sessionBlocked(path, read = tail) {
-	if (!path?.endsWith(".jsonl")) return false;
-	const lines = read(path).split("\n");
-	for (let index = lines.length - 1; index >= 0; index -= 1) {
-		if (!lines[index].includes('"task_complete"')) continue;
-		try {
-			const payload = JSON.parse(lines[index]).payload ?? {};
-			if (payload.type !== "task_complete") continue;
-			return SESSION_BLOCKED.test(String(payload.error?.message ?? ""));
-		} catch {
-			// A line cut at the start of the tail or not an event: keep looking.
-		}
-	}
-	return false;
-}
-
-export function sessionStatus(id, sessions, now = new Date()) {
-	if (!id) return "missing";
-	if (!UUID.test(id)) return "unknown";
-	const entry = sessions.get(id);
-	if (!entry || entry.archived) return "gone";
-	if (entry.blocked) return "blocked";
-	return now.getTime() - entry.mtimeMs > IDLE_SESSION_HOURS * 3_600_000
-		? "idle"
-		: "active";
 }
 
 // A lost session is gone for good and gets a takeover. A session blocked by
@@ -285,21 +215,30 @@ function askFinding(record, ask, now) {
 	const since = record.updatedAt ?? record.claimedAt;
 	const hours = Math.floor(hoursSince(since, now));
 	const own = ask.who === "user";
+	const reminders = Math.floor(hours / EXTERNAL_REMINDER_HOURS);
 	return {
 		key: `ask-${record.key}`,
-		state: own
-			? "user"
-			: `external:${Math.floor(hours / EXTERNAL_REMINDER_HOURS)}`,
+		state: own ? "user" : `external:${reminders}`,
 		text: own
 			? `需要你：${ask.action}（${list}；${ASK_REASONS[ask.reason]}）。`
-			: `需要外部方 ${ask.who}：${ask.action}（${list}；已等 ${hours} 小时，可以去催一下）。`,
+			: `需要外部方 ${ask.who}：${ask.action}（${list}；${reminders === 0 ? "新登记" : `已等 ${hours} 小时没有更新，可以去催一下`}）。`,
 		sessions: [],
 		human: true,
 	};
 }
 
-// unclassifiedWakeups() asks the owner of each older person blocker, once a
-// day, to register it with who, what and why, or to handle it itself.
+// The live sessions that own the Issues a blocker waits on.
+function ownerSessions(record, { owners, sessionStatus }) {
+	return new Set(
+		(record.waiting ?? [])
+			.map((issue) => owners[issue]?.session)
+			.filter((id) => ["active", "idle"].includes(sessionStatus(id))),
+	);
+}
+
+// unclassifiedWakeups() asks, once a day, the owner of each blocker the patrol
+// cannot check to declare it again: an older person's task without who, what
+// and why, or a blocker without a wait condition.
 export function unclassifiedWakeups(
 	records,
 	{ owners, sessionStatus, woken = {}, now },
@@ -307,21 +246,64 @@ export function unclassifiedWakeups(
 	const day = `${utcNow(now).slice(0, 10)}T00:00:00Z`;
 	const due = [];
 	for (const record of records) {
-		const sessions = new Set(
-			(record.waiting ?? [])
-				.map((issue) => owners[issue]?.session)
-				.filter((id) => ["active", "idle"].includes(sessionStatus(id))),
-		);
-		for (const session of sessions) {
+		for (const session of ownerSessions(record, { owners, sessionStatus })) {
 			const id = `${session}|unclassified-${record.key}|${day}`;
 			if (woken[id]) continue;
 			const issue = (record.waiting ?? [])[0] ?? "<n>";
+			const resolve = `处理完 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\``;
 			due.push({
 				id,
 				session,
 				key: record.key,
 				issues: record.waiting ?? [],
-				text: `巡检：卡点 ${record.key} 没有写明谁、做什么、为什么只能由人做，巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}\` 重新登记；不属于就自己处理，处理完 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\`。`,
+				text: record.key.startsWith("human-")
+					? `巡检：卡点 ${record.key} 没有写明谁、做什么、为什么只能由人做，巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}\` 重新登记；不属于就自己处理，${resolve}。`
+					: `巡检：卡点 ${record.key} 没有等待条件，巡检判断不了它何时解除，也不会推送给用户。用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --wait ${WAIT_CONDITIONS.join("|")}\` 补登记（event 加 \`--conclusion "<在等什么>"\`，可加 \`--check-at <ISO 时间>\`）；已不需要就${resolve}。`,
+			});
+		}
+	}
+	return due;
+}
+
+// A blocker's owner is woken for its check time at most this often.
+export const CHECK_REPEAT_HOURS = 24;
+
+// checkWakeups() is pure: a person's task or an event that reached its check
+// time wakes the owners of the Issues waiting on it, until it is resolved or
+// declared again with a later check time, and never twice within 24 hours.
+export function checkWakeups(
+	records,
+	{ owners, sessionStatus, woken = {}, now },
+) {
+	const repeat = CHECK_REPEAT_HOURS * 3_600_000;
+	const due = [];
+	for (const record of records) {
+		if (record.status === "resolved") continue;
+		const ask = record.key.startsWith("human-") ? validAsk(record.ask) : null;
+		const kind = ask ? "person" : record.wait?.kind;
+		if (!TIMED_WAITS.has(kind)) continue;
+		const checkAt =
+			Date.parse(record.checkAt ?? "") ||
+			Date.parse(record.updatedAt ?? record.claimedAt ?? "") +
+				CHECK_HOURS * 3_600_000;
+		if (!(now.getTime() >= checkAt)) continue;
+		const what =
+			kind === "person"
+				? `人工事项：${ask.action}`
+				: `自然触发：${String(record.conclusion ?? "").slice(0, 200)}`;
+		for (const session of ownerSessions(record, { owners, sessionStatus })) {
+			const prefix = `${session}|check-${record.key}|`;
+			const recent = Object.entries(woken).some(
+				([id, at]) =>
+					id.startsWith(prefix) && now.getTime() - Date.parse(at) < repeat,
+			);
+			if (recent) continue;
+			due.push({
+				id: `${prefix}${utcNow(now)}`,
+				session,
+				key: record.key,
+				issues: record.waiting ?? [],
+				text: `巡检：卡点 ${record.key} 到了复查时间（${what}）。本会话负责的 ${issueList(record.waiting ?? [])} 在等它。核对后：已满足就 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\`；仍在等就按原方式重新登记，并用 \`--check-at <ISO 时间>\` 写下次复查时间。`,
 			});
 		}
 	}
@@ -377,17 +359,16 @@ function blockerFinding(record, context, now) {
 		[...states, ...(expired.length ? [`expired:${record.claimedAt}`] : [])]
 			.sort()
 			.join(",");
-	// Only `pr-<number>` names a PR in this repository; other PR blockers (for
-	// example in the private deployment repository) are handled like global ones.
-	if (record.kind === "pr" && /^pr-\d+$/.test(key)) {
+	// Only `pr-<number>` names a PR in this repository; a blocker on a PR
+	// elsewhere (for example in the private deployment repository) declares an
+	// `event` wait condition.
+	if (/^pr-\d+$/.test(key)) {
 		const result = context.pullDiagnosis(Number(key.slice(3)));
-		if (result.state && result.state !== "OPEN")
-			return { resolve: `巡检：PR 已 ${result.state}` };
+		const resolved = pullResolution(result);
+		if (resolved) return { resolve: resolved };
 		const actionable = result.blockers.filter(
 			(item) => item.owner !== "github",
 		);
-		if (result.blockers.length === 0)
-			return { resolve: `巡检：没有阻塞项（${result.summary}）` };
 		if (actionable.length === 0) return null;
 		return {
 			key: `blocker-${key}`,
@@ -435,16 +416,38 @@ function blockerFinding(record, context, now) {
 		const cleared = !context.globalKeys.has(key);
 		return cleared ? { resolve: "巡检：条件已恢复" } : null;
 	}
-	if (expired.length === 0) return null;
-	return {
-		key: `blocker-${key}`,
-		state: withExpiry([]),
-		text: line(subject, expired, [
-			"在主会话中确认卡点是否仍存在，仍存在则重新登记排查",
-		]),
-		sessions,
-		human: false,
-	};
+	return null;
+}
+
+// pullResolution() says why a PR no longer blocks: it is merged or closed, or
+// its diagnosis has no blocker left. Blockers GitHub still has to settle (for
+// example mergeability being computed) keep it open.
+function pullResolution(result, subject = "PR") {
+	if (result.state && result.state !== "OPEN")
+		return `巡检：${subject} 已 ${result.state}`;
+	if (result.blockers.length === 0)
+		return `巡检：${subject} 没有阻塞项（${result.summary}）`;
+	return null;
+}
+
+// waitResolution() checks the wait condition a blocker declared. A person's
+// task and an event have no condition the patrol can read; their owners are
+// woken at the check time instead (checkWakeups).
+function waitResolution(record, context) {
+	const wait = record.wait;
+	if (wait.kind === "pr") {
+		return pullResolution(context.pullDiagnosis(wait.pr), `PR #${wait.pr}`);
+	}
+	if (wait.kind === "issue")
+		return context.issueOpen(wait.issue) === false
+			? `巡检：Issue #${wait.issue} 已关闭`
+			: null;
+	if (wait.kind === "blocker") {
+		const status = context.blockerStatus(wait.key);
+		if (status === undefined) return `巡检：卡点 ${wait.key} 已不存在`;
+		return status === "resolved" ? `巡检：卡点 ${wait.key} 已解除` : null;
+	}
+	return null;
 }
 
 function globalFindings(snapshot, activeSessions) {
@@ -522,6 +525,9 @@ export function evaluate(snapshot, now = new Date()) {
 		takingOver: (id) => !!id && (snapshot.takingOver?.has(id) ?? false),
 		pullDiagnosis: snapshot.pullDiagnosis,
 		deployStatus: snapshot.deployStatus,
+		issueOpen: snapshot.issueOpen ?? (() => undefined),
+		blockerStatus: (key) =>
+			(snapshot.blockers ?? []).find((record) => record.key === key)?.status,
 	};
 	const activeSessions = [
 		...new Set(
@@ -568,7 +574,19 @@ export function evaluate(snapshot, now = new Date()) {
 				else unclassified.push(record);
 				continue;
 			}
+			// A blocker without a wait condition goes back to its owner to declare
+			// one; it does not reach the user (ADR-0062).
+			if (!record.wait && !builtinBlocker(record.key)) {
+				unclassified.push(record);
+				continue;
+			}
 			try {
+				if (record.wait) {
+					const resolved = waitResolution(record, context);
+					if (resolved)
+						resolutions.push({ key: record.key, conclusion: resolved });
+					continue;
+				}
 				const result = blockerFinding(record, context, now);
 				if (result?.resolve)
 					resolutions.push({ key: record.key, conclusion: result.resolve });
@@ -642,9 +660,11 @@ const scopeOf = (key) =>
 				? "takeover"
 				: key.startsWith("ask-")
 					? "asks"
-					: key.startsWith("blocked-")
-						? "blocked"
-						: key;
+					: key.startsWith("claim-")
+						? "claims"
+						: key.startsWith("blocked-")
+							? "blocked"
+							: key;
 
 // deliver() sends each (channel, key, state) once. Sessions get a notice in
 // local state; human items are batched into one message through `notify`.
@@ -736,14 +756,7 @@ export function deliver(
 // resolved the blocker itself. A resolution already woken is skipped.
 export function wakeups(
 	blockers,
-	{
-		owners,
-		sessionStatus,
-		lastActive = () => undefined,
-		isOpen = () => true,
-		woken = {},
-		now,
-	},
+	{ owners, sessionStatus, lastActive = () => undefined, woken = {}, now },
 ) {
 	const due = [];
 	for (const record of blockers) {
@@ -752,7 +765,6 @@ export function wakeups(
 		if (!(now.getTime() - at <= WAKE_WINDOW_HOURS * 3_600_000)) continue;
 		const issues = new Map();
 		for (const issue of record.waiting ?? []) {
-			if (!isOpen(issue)) continue;
 			const session = owners[issue]?.session;
 			if (!["active", "idle"].includes(sessionStatus(session))) continue;
 			if (lastActive(session) >= at) continue;
@@ -859,19 +871,12 @@ export function takeoverPrompt({
 // takeover of the same Issue within a day, goes to a human instead.
 export function takeovers(
 	owners,
-	{
-		sessionStatus,
-		isOpen = () => true,
-		previous = {},
-		objective = () => null,
-		checkout,
-		now,
-	},
+	{ sessionStatus, previous = {}, objective = () => null, checkout, now },
 ) {
 	const lost = new Map();
 	for (const [issue, owner] of Object.entries(owners)) {
 		const status = sessionStatus(owner?.session);
-		if (!isLost(status) || !isOpen(Number(issue))) continue;
+		if (!isLost(status)) continue;
 		const entry = lost.get(owner.session) ?? { reason: status, issues: [] };
 		entry.issues.push(Number(issue));
 		lost.set(owner.session, entry);
@@ -962,14 +967,10 @@ export function takeovers(
 
 // blockedFindings() tells the user once about each session the service has
 // blocked, with the open Issues it owns; nothing else is done for it.
-export function blockedFindings(
-	owners,
-	{ sessionStatus, isOpen = () => true },
-) {
+export function blockedFindings(owners, { sessionStatus }) {
 	const sessions = new Map();
 	for (const [issue, owner] of Object.entries(owners)) {
 		if (sessionStatus(owner?.session) !== "blocked") continue;
-		if (!isOpen(Number(issue))) continue;
 		sessions.set(owner.session, [
 			...(sessions.get(owner.session) ?? []),
 			Number(issue),
@@ -1122,19 +1123,53 @@ export function openPulls(run = gh) {
 	};
 }
 
-// openIssues() reads which of the given numbers are open Issues or PRs in one
-// GraphQL request. gh exits non-zero when one number does not resolve but
+// readIssues() reads the given Issues for ownership, 50 to a GraphQL request:
+// whether each is open and, for an open Issue, its body, its author and its
+// §5.3 claim comments. gh exits non-zero when one number does not resolve but
 // still prints the rest, so that partial answer is used.
-export function openIssues(numbers, run = gh) {
+export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
 	const valid = [...new Set(numbers.map(Number))].filter(
 		(number) => Number.isInteger(number) && number > 0,
 	);
-	if (valid.length === 0) return new Set();
+	const issues = new Map();
+	for (let start = 0; start < valid.length; start += ISSUES_PER_READ) {
+		const batch = valid.slice(start, start + ISSUES_PER_READ);
+		const items = issueBatch(batch, run);
+		// A number GitHub did not resolve (deleted, transferred, or never an
+		// Issue here) has nothing to route to: it counts as not open.
+		const answered = new Set(items.map((item) => item.number));
+		for (const number of batch)
+			if (!answered.has(number)) issues.set(number, { open: false });
+		for (const item of items) {
+			const open = item.state === "OPEN";
+			if (!open || item.comments === undefined) {
+				issues.set(item.number, { open });
+				continue;
+			}
+			issues.set(item.number, {
+				open,
+				issue: {
+					body: item.body ?? "",
+					user: { type: item.author?.__typename, id: item.author?.databaseId },
+				},
+				comments: claimComments(item.number, item.comments.totalCount, {
+					run,
+					dir,
+				}),
+			});
+		}
+	}
+	return issues;
+}
+
+const ISSUES_PER_READ = 50;
+
+function issueBatch(numbers, run) {
 	const [owner, name] = REPOSITORY.split("/");
-	const fields = valid
+	const fields = numbers
 		.map(
 			(number) =>
-				`i${number}:issueOrPullRequest(number:${number}){... on Issue{number state} ... on PullRequest{number state}}`,
+				`i${number}:issueOrPullRequest(number:${number}){... on Issue{number state body author{__typename ... on User{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
 		)
 		.join(" ");
 	let output;
@@ -1147,20 +1182,59 @@ export function openIssues(numbers, run = gh) {
 		]);
 	} catch (error) {
 		output = error?.stdout?.toString?.() ?? "";
-		if (!output.trim()) throw error;
+		// The command line holds the whole query; report what gh said instead.
+		if (!output.trim())
+			throw new Error(
+				`Issue 读取失败：${
+					String(error?.stderr ?? error?.message ?? error)
+						.split("\n")
+						.find(Boolean)
+						?.slice(0, 200) ?? ""
+				}`,
+			);
 	}
 	// An error body (5xx, secondary rate limit) has no repository; treating it
-	// as "nothing is open" would close every takeover and skip every wake-up.
+	// as "nothing is open" would drop every owner, takeover and wake-up.
 	const repository = JSON.parse(output).data?.repository;
 	if (!repository || typeof repository !== "object")
 		throw new Error(
 			`Issue 状态读取失败：${String(output).split("\n")[0].slice(0, 200)}`,
 		);
-	return new Set(
-		Object.values(repository)
-			.filter((item) => item?.state === "OPEN")
-			.map((item) => item.number),
+	return Object.values(repository).filter((item) =>
+		Number.isInteger(item?.number),
 	);
+}
+
+// claimComments() returns an Issue's §5.3 claim comments. They are read in
+// full through REST only when the comment count changed since the last read,
+// and cached in the state directory. An edit that keeps the count is not seen
+// until the count changes; §5.3 ignores edited claims, and the Issue Gate
+// still checks them on every PR.
+function claimComments(number, count, { run, dir }) {
+	const path = join(dir, "cache", `claims-${number}.json`);
+	const cached = readJson(path, null);
+	if (cached?.count === count) return cached.comments;
+	const pages = JSON.parse(
+		run([
+			"api",
+			"--paginate",
+			"--slurp",
+			`repos/${REPOSITORY}/issues/${number}/comments?per_page=100`,
+		]),
+	);
+	const comments = pages
+		.flat()
+		.filter((comment) => String(comment?.body ?? "").includes("agent-claim:"))
+		.map((comment) => ({
+			body: comment.body,
+			author_association: comment.author_association,
+			user: { type: comment.user?.type, id: comment.user?.id },
+			created_at: comment.created_at,
+			updated_at: comment.updated_at,
+		}));
+	mkdirSync(join(dir, "cache"), { recursive: true, mode: 0o700 });
+	writeJson(path, { count, comments });
+	return comments;
 }
 
 function acquireLock(dir) {
@@ -1179,6 +1253,37 @@ function acquireLock(dir) {
 	return () => rmSync(lock, { recursive: true, force: true });
 }
 
+// githubAdapter() is everything one patrol round reads from GitHub. Tests pass
+// a fake with the same methods.
+export async function githubAdapter({ dir = stateDir() } = {}) {
+	const queue = await import("../../deploy/release/queue-status.mjs");
+	return {
+		status: () => githubStatus(),
+		pulls: () => openPulls(),
+		issues: (numbers) => readIssues(numbers, { dir }),
+		pullRequest: (number) => readPullRequest(REPOSITORY, number, { dir }),
+		deployStatus: (target) => queue.targetStatus(target),
+	};
+}
+
+// codexDesktopAdapter() is everything one patrol round reads from or sends to this
+// machine's Codex Desktop: rollouts, goals, the launchd environment, free disk
+// space and `codex queue`. Tests pass a fake with the same methods.
+export function codexDesktopAdapter() {
+	const home = codexHome();
+	return {
+		sessions: () => codexSessions(home),
+		blocked: (path) => sessionBlocked(path),
+		objective: (id) => threadObjective(home, id),
+		cliPath: () => launchdCodexCliPath(),
+		freeBytes: (path) => {
+			const free = statfsSync(path);
+			return free.bavail * free.bsize;
+		},
+		queue: codexQueue({ home }),
+	};
+}
+
 export function shellNotifier(command) {
 	if (!command) return null;
 	return (message) => {
@@ -1193,89 +1298,149 @@ export function shellNotifier(command) {
 	};
 }
 
+// ownershipIssues() lists the Issues a round reads: those in the cache, those
+// blockers wait on (unresolved, or resolved recently enough to wake their
+// waiters), those an `issue:` wait condition names, and the primary Issue of
+// each open Agent PR.
+function ownershipIssues(cache, snapshot, now) {
+	const numbers = new Set(Object.keys(cache).map(Number));
+	for (const record of snapshot.blockers ?? []) {
+		const recent =
+			hoursSince(record.updatedAt ?? record.claimedAt, now) <=
+			WAKE_WINDOW_HOURS;
+		if (record.status !== "resolved" || recent)
+			for (const issue of record.waiting ?? []) numbers.add(Number(issue));
+		if (record.status !== "resolved" && record.wait?.kind === "issue")
+			numbers.add(record.wait.issue);
+	}
+	for (const pull of snapshot.pulls ?? []) {
+		if (!pull.labels.some((label) => label.startsWith("agent:"))) continue;
+		const primary = extractPrimaryIssueNumbers(pull.body);
+		if (primary.length === 1) numbers.add(primary[0]);
+	}
+	return [...numbers];
+}
+
+// issueClaims() turns the Issues read from GitHub into whether each is open
+// and its §5.3 claimed session.
+function issueClaims(issues) {
+	return new Map(
+		[...issues].map(([number, item]) => [
+			number,
+			{
+				open: item.open,
+				claim: item.issue ? resolveIssueClaim(item.issue, item.comments) : null,
+			},
+		]),
+	);
+}
+
+// claimFindings() asks the session that keeps an Issue against its §5.3
+// claim to post the handoff comment.
+function claimFindings(mismatches) {
+	return mismatches.map(({ issue, claimed, status, cached }) => ({
+		key: `claim-${issue}`,
+		state: `${claimed}:${status}`,
+		text: line(
+			`Issue #${issue}`,
+			[
+				`§5.3 认领的会话是 ${claimed}（${status}），本地记录的负责会话是本会话。巡检暂按本地记录发通知，不发起接替`,
+			],
+			[
+				`仍由本会话推进就按 deliver 第 3 步发交接评论（\`Handoff-From: ${claimed}\`，\`Claimed-By-Session\` 填本会话 ID）；已交给对方就忽略本条`,
+			],
+		),
+		sessions: [cached],
+		human: false,
+	}));
+}
+
 export async function patrol({
 	dir = stateDir(),
-	codexHome: home = codexHome(),
+	github = null,
+	codex = null,
 	checkout = repositoryRoot(fileURLToPath(new URL("../..", import.meta.url))),
 	diskPath = homedir(),
 	targets = DEPLOY_TARGETS,
 	notify = null,
-	wake: send = null,
+	wake: wakeSessions = false,
 	dryRun = false,
 	now = new Date(),
 } = {}) {
 	const release = acquireLock(dir);
 	if (!release) return { skipped: "上一轮巡检仍在运行" };
 	try {
+		github ??= await githubAdapter({ dir });
+		codex ??= codexDesktopAdapter();
 		const errors = [];
+		const cache = readOwners({ dir });
 		const snapshot = {
-			owners: readJson(join(dir, "owners.json"), {}),
-			sessions: codexSessions(home),
+			owners: cache,
+			sessions: codex.sessions(),
 			deployTargets: [],
-			codexCliPath: launchdCodexCliPath(),
+			codexCliPath: codex.cliPath(),
 			errors,
 		};
-		// Only owner sessions are taken over, so only their rollouts are read.
-		for (const owner of Object.values(snapshot.owners)) {
-			const entry = snapshot.sessions.get(owner?.session);
-			if (!entry || entry.archived || entry.blocked !== undefined) continue;
-			try {
-				entry.blocked = sessionBlocked(entry.path);
-			} catch {
-				entry.blocked = false;
-			}
-		}
-		const free = statfsSync(diskPath);
-		snapshot.disk = { freeBytes: free.bavail * free.bsize };
-		snapshot.github = githubStatus();
+		const status = (id) => sessionStatus(id, snapshot.sessions, now);
+		snapshot.disk = { freeBytes: codex.freeBytes(diskPath) };
+		snapshot.github = github.status();
 		if (snapshot.github.error === "network")
 			errors.push(`github: ${snapshot.github.detail}`);
+		let claims = null;
 		if (!snapshot.github.error) {
 			try {
-				Object.assign(snapshot, openPulls());
+				Object.assign(snapshot, github.pulls());
 			} catch (error) {
 				errors.push(
 					`pulls: ${error instanceof Error ? error.message : String(error)}`,
 				);
 			}
-			const queue = await import("../../deploy/release/queue-status.mjs");
-			const cache = new Map();
+			const deploys = new Map();
 			snapshot.deployStatus = (target) => {
-				if (!cache.has(target)) cache.set(target, queue.targetStatus(target));
-				return cache.get(target);
+				if (!deploys.has(target))
+					deploys.set(target, github.deployStatus(target));
+				return deploys.get(target);
 			};
-			snapshot.pullDiagnosis = (number) =>
-				diagnose(readPullRequest(REPOSITORY, number, { dir }));
+			snapshot.pullDiagnosis = (number) => diagnose(github.pullRequest(number));
 			snapshot.blockers = listBlockers({ dir });
 			snapshot.deployTargets = targets;
+			try {
+				claims = issueClaims(
+					github.issues(ownershipIssues(cache, snapshot, now)),
+				);
+			} catch (error) {
+				errors.push(
+					`owners: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+				);
+			}
 		}
+		// Only owner sessions are taken over or told apart as blocked, so only
+		// their rollouts are read.
+		const owning = new Set([
+			...Object.values(cache).map((item) => item?.session),
+			...[...(claims?.values() ?? [])].map((item) => item.claim),
+		]);
+		markBlocked(snapshot.sessions, owning, codex.blocked);
+		// With the Issues read, routing uses only open Issues and their §5.3
+		// owners; without them, the cache as it is.
+		const reconciled = claims ? reconcileOwners(cache, claims, status) : null;
+		if (reconciled) snapshot.owners = reconciled.owners;
+		snapshot.issueOpen = (issue) => claims?.get(Number(issue))?.open;
 		const takeoverPath = join(dir, "patrol", "takeover.json");
 		let takeover = null;
 		let blocked = null;
-		if (!snapshot.github.error) {
+		if (reconciled) {
 			try {
-				const status = (id) => sessionStatus(id, snapshot.sessions, now);
-				const unavailable = Object.entries(snapshot.owners).filter(
-					([, owner]) => ["gone", "blocked"].includes(status(owner?.session)),
-				);
-				const lost = unavailable.filter(([, owner]) =>
+				const lost = Object.values(snapshot.owners).filter((owner) =>
 					isLost(status(owner?.session)),
 				);
-				const open = openIssues(unavailable.map(([issue]) => issue));
-				blocked = blockedFindings(snapshot.owners, {
-					sessionStatus: status,
-					isOpen: (issue) => open.has(issue),
-				});
+				blocked = blockedFindings(snapshot.owners, { sessionStatus: status });
 				const objectives = new Map();
-				for (const [, owner] of lost)
+				for (const owner of lost)
 					if (!objectives.has(owner.session))
-						objectives.set(
-							owner.session,
-							await threadObjective(home, owner.session),
-						);
+						objectives.set(owner.session, await codex.objective(owner.session));
 				takeover = takeovers(snapshot.owners, {
 					sessionStatus: status,
-					isOpen: (issue) => open.has(issue),
 					previous: readJson(takeoverPath, {}),
 					objective: (id) => objectives.get(id),
 					checkout,
@@ -1285,23 +1450,34 @@ export async function patrol({
 					pendingTakeovers(takeover.requests).map((item) => item.session),
 				);
 			} catch (error) {
-				// Keep the requests already in progress so a failed read neither
-				// completes them nor sends their findings to a human.
-				let previous = {};
-				try {
-					previous = readJson(takeoverPath, {});
-				} catch {
-					// A corrupt file leaves nothing in progress.
-				}
-				snapshot.takingOver = new Set(
-					pendingTakeovers(previous).map((item) => item.session),
-				);
 				errors.push(
 					`takeover: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
 				);
 			}
 		}
+		if (!takeover) {
+			// Keep the requests already in progress so a failed read neither
+			// completes them nor sends their findings to a human.
+			let previous = {};
+			try {
+				previous = readJson(takeoverPath, {});
+			} catch {
+				// A corrupt file leaves nothing in progress.
+			}
+			snapshot.takingOver = new Set(
+				pendingTakeovers(previous).map((item) => item.session),
+			);
+		}
 		const outcome = evaluate(snapshot, now);
+		if (reconciled) {
+			outcome.findings.push(...claimFindings(reconciled.mismatches));
+			outcome.evaluated.push("claims");
+			if (!dryRun) {
+				applyOwners(reconciled, { dir, now });
+				for (const issue of reconciled.closed)
+					rmSync(join(dir, "cache", `claims-${issue}.json`), { force: true });
+			}
+		}
 		if (blocked) {
 			outcome.findings.push(...blocked);
 			outcome.evaluated.push("blocked");
@@ -1327,37 +1503,26 @@ export async function patrol({
 			? withResolutions(listBlockers({ dir }), outcome.resolutions, now)
 			: listBlockers({ dir });
 		const wakes = { woken: [], errors: [] };
-		if (send) {
+		// Wake-ups go only to owners of open Issues, so they wait for the read.
+		if (wakeSessions && reconciled) {
 			const options = {
 				owners: snapshot.owners,
-				sessionStatus: (id) => sessionStatus(id, snapshot.sessions, now),
+				sessionStatus: status,
 				lastActive: (id) => snapshot.sessions.get(id)?.mtimeMs,
 				woken: readJson(join(dir, "patrol", "woken.json"), {}),
 				now,
 			};
-			try {
-				const waited = wakeups(blockers, options).flatMap(
-					(item) => item.issues,
-				);
-				const open = openIssues(waited);
-				Object.assign(
-					wakes,
-					wake(
-						[
-							...wakeups(blockers, {
-								...options,
-								isOpen: (issue) => open.has(Number(issue)),
-							}),
-							...unclassifiedWakeups(outcome.unclassified, options),
-						],
-						{ dir, now, dryRun, run: send },
-					),
-				);
-			} catch (error) {
-				wakes.errors.push(
-					`wake: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
-				);
-			}
+			Object.assign(
+				wakes,
+				wake(
+					[
+						...wakeups(blockers, options),
+						...unclassifiedWakeups(outcome.unclassified, options),
+						...checkWakeups(blockers, options),
+					],
+					{ dir, now, dryRun, run: codex.queue },
+				),
+			);
 		}
 		const report = {
 			at: utcNow(now),
@@ -1382,6 +1547,13 @@ export async function patrol({
 					...(dispatchedAt ? { dispatchedAt, thread } : {}),
 				}),
 			),
+			owners: reconciled
+				? {
+						corrected: reconciled.corrections.map((item) => item.issue),
+						mismatched: reconciled.mismatches.map((item) => item.issue),
+						closed: reconciled.closed,
+					}
+				: null,
 			evaluated: outcome.evaluated,
 			errors: [...outcome.errors, ...(delivery.errors ?? []), ...wakes.errors],
 		};
@@ -1406,6 +1578,15 @@ export function formatReport(report) {
 	}
 	for (const item of report.resolutions)
 		lines.push(`- 已解决卡点 ${item.key}：${item.conclusion}`);
+	const owners = report.owners;
+	if (
+		owners &&
+		owners.corrected.length + owners.mismatched.length + owners.closed.length >
+			0
+	)
+		lines.push(
+			`- 负责关系：按 §5.3 修正 ${owners.corrected.length} 个（${issueList(owners.corrected) || "无"}），待补交接评论 ${owners.mismatched.length} 个（${issueList(owners.mismatched) || "无"}），移出已关闭 Issue ${owners.closed.length} 个`,
+		);
 	for (const item of report.wakes ?? [])
 		lines.push(
 			`- ${report.dryRun ? "将唤醒" : "已唤醒"}会话 ${item.session}：卡点 ${item.key} 已解除（${issueList(item.issues)}）`,
@@ -1468,7 +1649,7 @@ export async function main(argv = process.argv.slice(2), out = console.log) {
 		.filter(Boolean);
 	const report = await patrol({
 		notify: shellNotifier(value("--notify")),
-		wake: argv.includes("--wake") ? codexQueue() : null,
+		wake: argv.includes("--wake"),
 		targets: targets ?? DEPLOY_TARGETS,
 		dryRun: argv.includes("--dry-run"),
 	});
