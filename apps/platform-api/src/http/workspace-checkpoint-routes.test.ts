@@ -5,6 +5,7 @@ import {
 } from "@agent-infra/contracts/files";
 import type { ObjectStorageDataV1 } from "@agent-infra/object-storage";
 import {
+	sessionSandboxArchiveTokenV1,
 	sessionSandboxFileExchangeTokenV1,
 	sessionSandboxTransportTokenV1,
 } from "@agent-infra/platform-core";
@@ -112,4 +113,69 @@ it("admits a checkpoint control only for the original signed action and Sandbox 
 			)
 		).status,
 	).toBe(404);
+});
+
+it("isolates a converter's upload credential from the Runtime and restore purposes", async () => {
+	const service = "synthetic-checkpoint-service";
+	const scope = {
+		sandboxId: randomUUID(),
+		generation: 1,
+		resourceFence: 2,
+		namespace: "platform-test",
+		agentId: "agent-one",
+		actorId: "actor-one",
+	};
+	const sessionId = randomUUID();
+	const operationId = randomUUID();
+	const podUid = randomUUID();
+	const confirm = vi.fn<PostgresWorkspaceCheckpointStoreV1["confirm"]>(
+		async (request) =>
+			request.authorize(scope) &&
+			request.purpose === "archive" &&
+			request.archivePodUid === podUid
+				? { outcome: "saved", sequence: 1 }
+				: undefined,
+	);
+	const app = new Hono();
+	app.onError((_error, context) => context.json({}, 404));
+	registerWorkspaceCheckpointRoutesV1(app, {
+		storage: {} as ObjectStorageDataV1,
+		store: { confirm } as unknown as PostgresWorkspaceCheckpointStoreV1,
+		services: [{ token: service, agentIds: [scope.agentId] }],
+		maxDeltas: 2,
+		maxDeltaBytes: 32,
+		maxPartBytes: 1024,
+		maxConcurrentTransfers: 1,
+		timeoutMs: 1500,
+	});
+	function send(
+		token: string,
+		purpose: "archive" | "lifecycle" | "restore",
+		operation = operationId,
+		pod = podUid,
+	) {
+		return app.request(
+			`/internal/v1/files/conversations/${sessionId}/checkpoints/${purpose}/confirm`,
+			{
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${token}`,
+					"x-platform-checkpoint-operation": operation,
+					"x-platform-archive-pod-uid": pod,
+				},
+			},
+		);
+	}
+	const token = sessionSandboxArchiveTokenV1(service, scope, operationId);
+	expect(
+		(await send(sessionSandboxFileExchangeTokenV1(service, scope), "archive"))
+			.status,
+	).toBe(404);
+	expect((await send(token, "archive", randomUUID())).status).toBe(404);
+	expect((await send(token, "archive", operationId, randomUUID())).status).toBe(
+		404,
+	);
+	expect((await send(token, "lifecycle")).status).toBe(404);
+	expect((await send(token, "restore")).status).toBe(404);
+	expect((await send(token, "archive")).status).toBe(200);
 });

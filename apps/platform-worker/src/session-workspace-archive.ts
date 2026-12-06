@@ -8,6 +8,7 @@ import type { PostgresSessionWorkspaceReclamationStoreV1 } from "@agent-infra/pl
 import type {
 	KubernetesObject,
 	V1NetworkPolicy,
+	V1PersistentVolumeClaim,
 	V1Pod,
 	V1Secret,
 } from "@kubernetes/client-node";
@@ -26,7 +27,17 @@ type Intent = NonNullable<
 >;
 
 export function createSessionWorkspaceArchiver(input: {
-	store: PostgresSessionWorkspaceReclamationStoreV1;
+	store: Pick<
+		PostgresSessionWorkspaceReclamationStoreV1,
+		| "pendingPvcArchives"
+		| "withPvcArchiveLock"
+		| "readPvcArchive"
+		| "duePvcArchives"
+		| "preparePvcArchive"
+		| "authorizePvcArchiveCopy"
+		| "prepareArchivedPvcDeletion"
+		| "completePvcArchive"
+	>;
 	pvc: SessionWorkspacePvcPortV1;
 	client: WorkerKubernetesClientV1;
 	policy: KubernetesWorkloadPolicyV1;
@@ -83,22 +94,48 @@ export function createSessionWorkspaceArchiver(input: {
 		const labels = { "agent-infra.agora.io/workspace-archive": operationId };
 		const metadata = { name, namespace: target.namespace, labels };
 		const requireOriginal = async () => {
-			const current = await pvc.read(target.name);
+			const current = await client.read<V1PersistentVolumeClaim>(
+				"PersistentVolumeClaim",
+				target.name,
+			);
 			if (
-				current?.uid !== target.uid ||
-				current.resourceVersion !== target.resourceVersion
+				current?.metadata?.uid !== target.uid ||
+				current.metadata.resourceVersion !== target.resourceVersion ||
+				current.metadata.deletionTimestamp ||
+				!current.metadata.finalizers?.includes(
+					"kubernetes.io/pvc-protection",
+				) ||
+				current.status?.phase !== "Bound" ||
+				!current.spec?.volumeName
 			)
 				throw new Error("WORKSPACE_ARCHIVE_PVC_IDENTITY_CONFLICT");
 		};
 
 		const pod = await client.read<V1Pod>("Pod", name);
+		let podUid: string | undefined;
 		if (pod) {
 			assertOwned(pod, metadata);
+			podUid = pod.metadata?.uid;
+			const volume = pod.spec?.volumes?.find(
+				(volume) => volume.name === "source",
+			)?.persistentVolumeClaim;
+			const container = pod.spec?.containers[0];
 			if (
-				pod.spec?.volumes?.find((volume) => volume.name === "source")
-					?.persistentVolumeClaim?.claimName !== target.name ||
+				volume?.claimName !== target.name ||
+				volume.readOnly !== true ||
 				pod.spec?.containers.length !== 1 ||
-				pod.spec.containers[0]?.image !== profile.initImage
+				container?.image !== profile.initImage ||
+				!isDeepStrictEqual(container.command, [
+					"node",
+					"/app/dist/workspaceCheckpointArchive.mjs",
+				]) ||
+				!container.volumeMounts?.some(
+					(mount) =>
+						mount.name === "source" &&
+						mount.mountPath === "/archive-source" &&
+						mount.readOnly === true,
+				) ||
+				(intent.podUid && intent.podUid !== podUid)
 			)
 				throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
 		}
@@ -106,13 +143,31 @@ export function createSessionWorkspaceArchiver(input: {
 		if (intent.result?.outcome === "over_limit")
 			throw new Error("WORKSPACE_ARCHIVE_COPY_FAILED");
 		if (pod?.status?.phase === "Failed") {
-			// A successor recreates the converter with the same copy intent.
+			// Before admission a failed launcher can be retried with the same copy intent.
+			// Once admitted, an absent or replaced copy Pod is not a valid source proof.
+			if (intent.podUid) throw new Error("WORKSPACE_ARCHIVE_COPY_FAILED");
 			await client.delete(pod);
 			return;
 		}
+
 		if (intent.result?.outcome !== "saved") {
-			await requireOriginal();
-			if (pod) return;
+			if (pod) {
+				if (
+					!podUid ||
+					!pod.status?.containerStatuses?.some(
+						(status) => status.name === "archive" && status.state?.running,
+					)
+				)
+					return;
+				// Kubernetes starts the process only after the read-only mount exists.
+				// The protected bound claim cannot be replaced while this Pod mounts it.
+				if (!(await isUnmounted(target, name)))
+					throw new Error("WORKSPACE_ARCHIVE_SOURCE_MOUNTED");
+				await requireOriginal();
+				await store.authorizePvcArchiveCopy(intent, podUid);
+				return;
+			}
+			if (intent.podUid) throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
 			if (!(await isUnmounted(target)))
 				throw new Error("WORKSPACE_ARCHIVE_SOURCE_MOUNTED");
 			const network: V1NetworkPolicy = {
@@ -207,6 +262,10 @@ export function createSessionWorkspaceArchiver(input: {
 							},
 							env: [
 								{
+									name: "PLATFORM_CHECKPOINT_POD_UID",
+									valueFrom: { fieldRef: { fieldPath: "metadata.uid" } },
+								},
+								{
 									name: "PLATFORM_CHECKPOINT_SESSION",
 									value: target.sessionId,
 								},
@@ -250,6 +309,14 @@ export function createSessionWorkspaceArchiver(input: {
 			return;
 		}
 
+		if (intent.phase === "copy") {
+			if (!pod || !podUid || pod.status?.phase !== "Succeeded")
+				throw new Error("WORKSPACE_ARCHIVE_COPY_UNCONFIRMED");
+			if (!(await isUnmounted(target, name)))
+				throw new Error("WORKSPACE_ARCHIVE_SOURCE_MOUNTED");
+			await requireOriginal();
+			await store.prepareArchivedPvcDeletion(intent, podUid);
+		}
 		if (pod) {
 			if (pod.status?.phase !== "Succeeded") return;
 			await client.delete(pod);
@@ -260,8 +327,8 @@ export function createSessionWorkspaceArchiver(input: {
 		const currentPvc = await pvc.read(target.name);
 		if (currentPvc?.uid !== target.uid && currentPvc !== null)
 			throw new Error("WORKSPACE_ARCHIVE_PVC_IDENTITY_CONFLICT");
-		if (intent.phase === "copy") await requireOriginal();
-		await store.prepareArchivedPvcDeletion(intent);
+		if (!intent.podUid) throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
+		await store.prepareArchivedPvcDeletion(intent, intent.podUid);
 		if (currentPvc) {
 			await requireOriginal();
 			await pvc.delete(target);

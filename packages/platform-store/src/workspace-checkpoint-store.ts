@@ -31,6 +31,7 @@ export interface WorkspaceCheckpointAccessV1 {
 	readonly sessionId: string;
 	readonly purpose: "round" | "lifecycle" | "restore" | "archive";
 	readonly operationId: string;
+	readonly archivePodUid?: string;
 	readonly authorize: (scope: WorkspaceCheckpointScopeV1) => boolean;
 }
 
@@ -128,6 +129,8 @@ type PvcArchiveAdmission = {
 	readonly namespace: string;
 	readonly uid: string;
 	readonly phase: "copy" | "delete";
+	readonly podUid?: string;
+	readonly candidate?: Checkpoint;
 	readonly result?: Result;
 };
 type CheckpointExpiration = {
@@ -174,6 +177,7 @@ type Allocation = {
 	desired_state: string;
 	observation: string | null;
 	pod_uid: string | null;
+	retained_pvc_uid: string | null;
 	state: State | null;
 };
 type Operation = {
@@ -250,6 +254,7 @@ async function allocation(
 				from jsonb_array_elements(a.resource_observation->'resources') r
 				where r->>'kind'='Pod' and r->>'name'=a.resource_name
 					and r->>'namespace'=a.resource_policy->>'namespace') as pod_uid,
+			a.resource_observation->'sourceStop'->'retainedPVC'->>'uid' as retained_pvc_uid,
 			a.checkpoint_state as state
 		from platform.session_sandbox_allocations a
 		join platform.conversations c on c.id=a.conversation_id and c.agent_id=a.agent_id
@@ -471,6 +476,9 @@ async function operation(
 			!archive ||
 			archive.phase !== "copy" ||
 			archive.operationId !== request.operationId ||
+			!archive.podUid ||
+			archive.podUid !== request.archivePodUid ||
+			archive.uid !== row.retained_pvc_uid ||
 			archive.generation !== generation ||
 			archive.resourceFence !== resourceFence ||
 			archive.sessionId !== request.sessionId ||
@@ -1420,6 +1428,21 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 				overLimitSince: _overLimitSince,
 				...retained
 			} = state;
+			if (context.pvcArchive && state.archive) {
+				await writeState(transaction, context.allocation.sandbox_id, {
+					...retained,
+					archive: {
+						...state.archive,
+						candidate: current,
+						result: {
+							outcome: "saved",
+							requestDigest: requestDigest(pending.upload),
+							sequence,
+						},
+					},
+				});
+				return { outcome: "saved", sequence } as const;
+			}
 			await writeResult(
 				transaction,
 				context,

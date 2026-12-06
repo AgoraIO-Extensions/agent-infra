@@ -1,5 +1,4 @@
 import { Buffer } from "node:buffer";
-import type { WorkspaceRetentionStatusV1 } from "@agent-infra/contracts/pilot";
 import {
 	type AgentManagementStateV1,
 	isAgentAccessAllowedV1,
@@ -17,7 +16,7 @@ export interface RecentPersonalConversationProjectionV1 {
 	readonly conversationId: string;
 	readonly agentId: string;
 	readonly status: "ready" | "active" | "unavailable";
-	readonly workspaceRetentionStatus?: WorkspaceRetentionStatusV1;
+	readonly workspaceRetentionStatus?: "archived" | "restoring";
 	readonly selectedModelOptionId: string | null;
 	readonly selectedReasoningLevel: string | null;
 	readonly lastConversationCursor: string | null;

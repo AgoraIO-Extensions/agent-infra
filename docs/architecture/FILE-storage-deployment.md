@@ -190,7 +190,6 @@ OSS 的 `NoncurrentDays` 按对象变为非当前版本的时间计算。配置�
 当前和上一个检查点恢复链的版本，再回读生效范围与保留期限。
 [OSS 生命周期配置](https://www.alibabacloud.com/help/en/oss/developer-reference/putbucketlifecycle)
 
-
 ### 停止会话的工作区保留
 
 ACK 由部署方设置 `sessionWorkspaceRetention`。提供此对象后，Helm 将策略投影到 Worker 配置，

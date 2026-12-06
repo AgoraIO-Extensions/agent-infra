@@ -27,6 +27,7 @@ type ArchiveIntent = {
 	readonly result?: { readonly outcome: "saved" | "over_limit" };
 	readonly profile: WorkspaceCheckpointPodProfileV1;
 	readonly chargeApplicable: boolean;
+	readonly podUid?: string;
 };
 type WorkspaceTarget = Omit<
 	SessionWorkspaceReclamationTargetV1,
@@ -419,7 +420,7 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 				observation: SessionSandboxObservationV1;
 			}[]
 		>`
-			select a.checkpoint_state->'archive' as archive, a.checkpoint_state->'current'->>'sequence' as sequence,
+			select a.checkpoint_state->'archive' as archive, a.checkpoint_state->'archive'->'candidate'->>'sequence' as sequence,
 				a.resource_observation as observation
 			from platform.session_sandbox_allocations a join platform.conversations c on c.id=a.conversation_id
 			where a.sandbox_id=${t.sandboxId} and a.workspace_storage='pvc' and a.status='stopped' and a.desired_state='stopped'
@@ -458,11 +459,29 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 		}
 	}
 
-	async prepareArchivedPvcDeletion(intent: ArchiveIntent) {
+	async authorizePvcArchiveCopy(intent: ArchiveIntent, podUid: string) {
+		return this.locked(intent.target, async (tx) => {
+			const row = await this.archiveState(tx, intent);
+			if (
+				!podUid ||
+				row.archive.phase !== "copy" ||
+				(row.archive.podUid && row.archive.podUid !== podUid)
+			)
+				throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
+			if (row.archive.podUid) return;
+			await tx`update platform.session_sandbox_allocations
+				set checkpoint_state=jsonb_set(checkpoint_state,'{archive,podUid}',to_jsonb(${podUid}::text))
+				where sandbox_id=${intent.target.sandboxId}`;
+		});
+	}
+
+	async prepareArchivedPvcDeletion(intent: ArchiveIntent, podUid: string) {
 		return this.locked(intent.target, async (tx) => {
 			const row = await this.archiveState(tx, intent);
 			await tx`select pg_advisory_xact_lock(hashtextextended('session-sandbox:deployment-budget', 0))`;
 			await this.assertArchiveCharge(tx, row.archive);
+			if (!podUid || row.archive.podUid !== podUid)
+				throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
 			if (
 				row.archive.result?.outcome !== "saved" ||
 				Number(row.sequence) !== intent.sequence
@@ -498,7 +517,7 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 				set resources=resources || '{"storageBytes":0}'::jsonb
 				where sandbox_id=${t.sandboxId} and namespace=${t.namespace} and not released`;
 			await tx`update platform.session_sandbox_allocations set workspace_storage='checkpoint',
-				checkpoint_state=(checkpoint_state-'archive') || ${tx.json({ archivedSource: { resourceFence: t.resourceFence, observation: row.observation } } as unknown as Parameters<typeof tx.json>[0])},
+				checkpoint_state=(checkpoint_state-'archive') || jsonb_build_object('current',checkpoint_state->'archive'->'candidate') || ${tx.json({ archivedSource: { resourceFence: t.resourceFence, observation: row.observation } } as unknown as Parameters<typeof tx.json>[0])},
 				resource_observation=jsonb_set(resource_observation,'{resources}','[]'),
 				resource_policy=coalesce(resource_policy, '{}'::jsonb) || ${tx.json({ namespace: t.namespace, workspaceCheckpoint: row.archive.profile })},
 				updated_at=clock_timestamp()

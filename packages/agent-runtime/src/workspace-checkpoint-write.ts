@@ -100,6 +100,7 @@ export class WorkspaceCheckpointWriter {
 		private readonly options: {
 			workspace: string;
 			staging?: string;
+			archivePodUid?: string;
 			origin: string;
 			serviceToken: string;
 			sessionId: string;
@@ -175,6 +176,10 @@ export class WorkspaceCheckpointWriter {
 		const headers = {
 			authorization: `Bearer ${this.options.serviceToken}`,
 			"x-platform-checkpoint-operation": operationId,
+			...(purpose === "archive" &&
+				this.options.archivePodUid && {
+					"x-platform-archive-pod-uid": this.options.archivePodUid,
+				}),
 		};
 		const request = (suffix: string, options: RequestInit = {}) =>
 			fetcher(root + suffix, {

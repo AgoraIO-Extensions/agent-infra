@@ -84,12 +84,16 @@ export function registerWorkspaceCheckpointRoutesV1(
 		const sessionId = context.req.param("conversationId");
 		const purpose = context.req.param("purpose");
 		const operationId = context.req.header("X-Platform-Checkpoint-Operation");
+		const archivePodUid = context.req.header("X-Platform-Archive-Pod-Uid");
 		const authorization = context.req.header("Authorization");
 		if (
 			!sessionId ||
 			sessionId.length > 256 ||
 			!operationId ||
 			!WorkspaceCheckpointOperationIdV1Schema.safeParse(operationId).success ||
+			(purpose === "archive" &&
+				!WorkspaceCheckpointOperationIdV1Schema.safeParse(archivePodUid)
+					.success) ||
 			!authorization?.startsWith("Bearer ") ||
 			authorization.length > 4096 ||
 			(direction === "restore"
@@ -106,6 +110,7 @@ export function registerWorkspaceCheckpointRoutesV1(
 			sessionId,
 			operationId,
 			purpose: purpose as WorkspaceCheckpointAccessV1["purpose"],
+			...(purpose === "archive" && { archivePodUid }),
 			authorize(scope) {
 				let matched = false;
 				for (const service of dependencies.services) {

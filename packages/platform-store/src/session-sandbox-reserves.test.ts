@@ -845,15 +845,23 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			expect((await retention.pendingPvcArchives("")).targets).toMatchObject([
 				{ operationId: intent.operationId, target: t },
 			]);
-			await expect(
-				retention.prepareArchivedPvcDeletion(intent),
-			).rejects.toThrow("UNCONFIRMED");
+			const podUid = "09876543-6e22-4d4a-8434-335643003456";
 			const access = {
 				sessionId,
 				purpose: "archive",
 				operationId: intent.operationId,
+				archivePodUid: podUid,
 				authorize: () => true,
 			} as const;
+			expect(await checkpoints.isCurrent(access)).toBe(false);
+			await retention.authorizePvcArchiveCopy(intent, podUid);
+			const wrongPod = "09876543-6e22-4d4a-8434-335643003457";
+			expect(
+				await checkpoints.isCurrent({ ...access, archivePodUid: wrongPod }),
+			).toBe(false);
+			await expect(
+				retention.authorizePvcArchiveCopy(intent, wrongPod),
+			).rejects.toThrow("POD_CONFLICT");
 			const sha256 = "d".repeat(64);
 			const reserved = await checkpoints.reserve(
 				access,
@@ -882,21 +890,34 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				await checkpoints.confirm(access, async () => false),
 			).toMatchObject({ outcome: "incomplete" });
 			await expect(
-				retention.prepareArchivedPvcDeletion(intent),
+				retention.prepareArchivedPvcDeletion(intent, podUid),
 			).rejects.toThrow("UNCONFIRMED");
+			await sql`update platform.session_sandbox_allocations set resource_observation=jsonb_set(resource_observation,
+				'{sourceStop,retainedPVC,uid}', '"replacement-pvc"') where sandbox_id=${t.sandboxId}`;
+			expect(
+				await checkpoints.confirm(access, async () => true),
+			).toBeUndefined();
+			expect(
+				await sql`select checkpoint_state ? 'current' as adopted from platform.session_sandbox_allocations where sandbox_id=${t.sandboxId}`,
+			).toEqual([{ adopted: false }]);
+			await expect(
+				retention.prepareArchivedPvcDeletion(intent, podUid),
+			).rejects.toThrow("INTENT_CONFLICT");
+			await sql`update platform.session_sandbox_allocations set resource_observation=${sql.json(stopped)} where sandbox_id=${t.sandboxId}`;
 			expect(await checkpoints.confirm(access, async () => true)).toMatchObject(
 				{ outcome: "saved", sequence: 1 },
 			);
-			await sql`update platform.session_sandbox_allocations set resource_observation=jsonb_set(resource_observation,
-				'{sourceStop,retainedPVC,uid}', '"replacement-pvc"') where sandbox_id=${t.sandboxId}`;
+			expect(
+				await sql`select checkpoint_state ? 'current' as adopted from platform.session_sandbox_allocations where sandbox_id=${t.sandboxId}`,
+			).toEqual([{ adopted: false }]);
 			await expect(
-				retention.prepareArchivedPvcDeletion(intent),
-			).rejects.toThrow("INTENT_CONFLICT");
-			await sql`update platform.session_sandbox_allocations set resource_observation=${sql.json(stopped)} where sandbox_id=${t.sandboxId}`;
+				retention.prepareArchivedPvcDeletion(intent, wrongPod),
+			).rejects.toThrow("POD_CONFLICT");
+
 			await expect(retention.completePvcArchive(intent)).rejects.toThrow(
 				"UNCONFIRMED",
 			);
-			await retention.prepareArchivedPvcDeletion(intent);
+			await retention.prepareArchivedPvcDeletion(intent, podUid);
 			await retention.completePvcArchive(intent);
 			await retention.completePvcArchive(intent);
 			expect(

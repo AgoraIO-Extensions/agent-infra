@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
 import { open, readFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import {
 	collectWorkspaceCheckpoint,
 	WorkspaceCheckpointWriter,
@@ -24,6 +25,32 @@ async function main() {
 		origin.pathname !== "/"
 	)
 		throw new Error("WORKSPACE_ARCHIVE_CONFIGURATION_INVALID");
+	const archivePodUid = WorkspaceCheckpointOperationIdV1Schema.parse(
+		process.env.PLATFORM_CHECKPOINT_POD_UID,
+	);
+	const serviceToken = await readFile("/archive-credentials/token", "utf8");
+	// A mounted claim name alone is insufficient. The same confirm operation
+	// returns 404 until the Worker binds this mounted Pod to the original UID.
+	const check = `${origin.origin}/internal/v1/files/conversations/${encodeURIComponent(sessionId)}/checkpoints/archive/confirm`;
+	const cutoff = Date.now() + 180_000;
+	for (;;) {
+		const response = await fetch(check, {
+			method: "POST",
+			credentials: "omit",
+			redirect: "error",
+			headers: {
+				authorization: `Bearer ${serviceToken}`,
+				"x-platform-checkpoint-operation": operationId,
+				"x-platform-archive-pod-uid": archivePodUid,
+			},
+			signal: AbortSignal.timeout(10_000),
+		});
+		await response.body?.cancel();
+		if (response.status === 200 || response.status === 409) break;
+		if (response.status !== 404 || Date.now() >= cutoff)
+			throw new Error("WORKSPACE_ARCHIVE_UNCONFIRMED");
+		await delay(2000);
+	}
 	const workspace = "/archive-source";
 	const agentId = process.env.PLATFORM_CHECKPOINT_AGENT;
 	const generation = Number(process.env.PLATFORM_CHECKPOINT_GENERATION);
@@ -65,7 +92,8 @@ async function main() {
 		workspace,
 		staging: "/archive-scratch",
 		origin: origin.origin,
-		serviceToken: await readFile("/archive-credentials/token", "utf8"),
+		serviceToken,
+		archivePodUid,
 		sessionId,
 	});
 	await writer.initialize(0);

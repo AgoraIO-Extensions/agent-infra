@@ -7493,28 +7493,51 @@ function normalizeWorkspaceArchiveWrite(previous, current) {
 		[`${root}/parts/{part}`, "put"],
 		[`${root}/confirm`, "post"],
 	];
-	const purposes = (doc, path, method) =>
-		doc.paths?.[path]?.[method]?.parameters?.find(
-			(parameter) => parameter.in === "path" && parameter.name === "purpose",
-		)?.schema;
+	const archiveHeader = "X-Platform-Archive-Pod-Uid";
+	const parameters = (doc, path, method) =>
+		doc.paths?.[path]?.[method]?.parameters ?? [];
+	const named = (values, where, name) =>
+		values.filter(
+			(parameter) => parameter.in === where && parameter.name === name,
+		);
 	if (
-		!operations.every(
-			([path, method]) =>
-				isDeepStrictEqual(purposes(previous, path, method)?.enum, [
+		!operations.every(([path, method]) => {
+			const before = parameters(previous, path, method);
+			const after = parameters(current, path, method);
+			const [purposeBefore] = named(before, "path", "purpose");
+			const [purposeAfter] = named(after, "path", "purpose");
+			const [operation] = named(
+				before,
+				"header",
+				"X-Platform-Checkpoint-Operation",
+			);
+			return (
+				isDeepStrictEqual(purposeBefore?.schema?.enum, [
 					"round",
 					"lifecycle",
 				]) &&
-				isDeepStrictEqual(purposes(current, path, method)?.enum, [
+				isDeepStrictEqual(purposeAfter?.schema?.enum, [
 					"round",
 					"lifecycle",
 					"archive",
-				]),
-		)
+				]) &&
+				named(before, "header", archiveHeader).length === 0 &&
+				operation &&
+				isDeepStrictEqual(named(after, "header", archiveHeader), [
+					{ in: "header", name: archiveHeader, schema: operation.schema },
+				])
+			);
+		})
 	)
 		return current;
 	const normalized = structuredClone(current);
-	for (const [path, method] of operations)
-		purposes(normalized, path, method).enum.pop();
+	for (const [path, method] of operations) {
+		const values = parameters(normalized, path, method);
+		named(values, "path", "purpose")[0].schema.enum.pop();
+		normalized.paths[path][method].parameters = values.filter(
+			(p) => p.name !== archiveHeader,
+		);
+	}
 	return normalized;
 }
 
