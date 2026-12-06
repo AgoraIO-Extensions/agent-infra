@@ -102,7 +102,8 @@ function pullRequestAcceptanceStatus(pullRequestBody) {
 
 // Closes is allowed when every AC in the Issue body is either marked `pass` in
 // the PR body's acceptance table or, without a row there, already ticked in the
-// Issue by an earlier delivery.
+// Issue by an earlier delivery. Field ACs (`**AC-N:** （现场）…`) are verified
+// after the Issue closes, so they do not hold Closes back.
 export function acceptanceCriteriaNotPassed(
 	issueBody = "",
 	pullRequestBody = "",
@@ -112,6 +113,7 @@ export function acceptanceCriteriaNotPassed(
 	for (const line of String(issueBody).split("\n")) {
 		const match = /^\s*- \[([ xX])\] \*\*AC-(\d+)/.exec(line);
 		if (!match) continue;
+		if (/^\s*- \[[ xX]\] \*\*AC-\d+[^*]*\*\*\s*（现场）/.test(line)) continue;
 		const id = Number(match[2]);
 		const passed = status.has(id)
 			? status.get(id) === "pass"

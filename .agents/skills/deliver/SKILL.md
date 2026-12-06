@@ -1,6 +1,6 @@
 ---
 name: deliver
-description: 推进一个 Issue 或一张地图到合入、部署与验收，或只列出推进计划；`/deliver setup` 为本机启用巡检定时任务与 hooks。主会话收到 `/deliver #N`、「处理 #N」或 `/deliver setup` 时使用。
+description: 推进一个 Issue 或一张地图到合入、部署与验收，或只列出推进计划；`/deliver setup` 为本机启用巡检定时任务与 hooks；`/deliver daily` 执行每日现场验收。主会话收到 `/deliver #N`、「处理 #N」、`/deliver setup` 或 `/deliver daily` 时使用。
 ---
 
 # 交付
@@ -13,6 +13,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 - **计划模式**：用户要求只列计划时（例如 `/deliver #N 只列计划`），只执行第 1、2 步并输出结果，全程只读 GitHub 与本地状态。
 - **续跑**：compact 后或新会话从第 1 步重新执行，以 GitHub 当前状态为准。
 - **设置**：`/deliver setup` 按 [SETUP.md](SETUP.md) 为本机启用巡检定时任务与 hooks，不执行下面的步骤。
+- **Daily 验收**：`/deliver daily` 和 `/deliver daily setup` 按 [DAILY.md](DAILY.md) 执行，不执行下面的步骤。
+- 现场 AC 不阻塞关闭和依赖：交付票的代码合入、非现场 AC 有证据后即关闭，未验的现场 AC 由 Daily 验收会话处理，本流程不等它们。
 
 ## 1. 身份与入口
 
@@ -61,7 +63,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 ## 4. 推进
 
 1. 按 AGENTS.md「Codex Agents」的表，为本批每个子 Issue 派出它所处阶段的下一个 Agent。
-   sub-issue 全部关闭的下层地图：AC 已由子项证据覆盖时派 verifier，还需要自身改动时从 implementer 开始。
+   sub-issue 全部关闭的下层地图：非现场 AC 已由子项证据覆盖时关闭它，仍有未勾选的现场 AC 时先加 `acceptance:pending`；
+   还需要自身改动时从 implementer 开始。
 2. Agent 交回后，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态，回到第 2 步重新计算并派出下一批。
    reviewer 第 2 轮后仍不通过时，主会话自己决定：剩余问题在本 Issue 的 AC 内就再派 implementer 修；PR 过大时按第 6 步
    拆出子 Issue，本 PR 缩到已通过的部分。只有需要改 AC 或产品范围时才问用户。
@@ -83,6 +86,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    ```
 
    缺项或原因不符时登记被拒，这件事由本会话自己处理。巡检把登记的事项推送给用户，不需要本会话另行汇报。
+   现场 AC 的人工步骤不登记，由 Daily 验收会话汇总给用户。
    处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
 3. 需要其他会话做的事，用 `state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue 的负责会话。
 4. 仍有未关闭子项却没有 frontier 时，用 `state.mjs log <N> "卡点：<清单>" --agent main` 记下每个卡点和处理后从哪一步继续，

@@ -1,6 +1,6 @@
 ---
 name: acceptance
-description: 在预览槽位或生产环境按主 Issue 正文的 AC 验收：确认部署版本，取证，勾选 AC，全部通过后关闭 Issue；失败只报告。验收 Agent 收到部署已完成的 Issue 时使用。
+description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收：确认部署版本，取证，勾选 AC，更新 `acceptance:pending` 或关闭 Issue；失败只报告。验收 Agent 收到 Daily 验收会话或主会话派来的 Issue 时使用。
 ---
 
 # 验收
@@ -10,7 +10,12 @@ description: 在预览槽位或生产环境按主 Issue 正文的 AC 验收：�
 
 ## 1. 读 AC 与环境
 
-读主 Issue 正文的每条 `AC-N`，确定它要求的环境：能在预览槽位验证的用槽位，明确要求生产的用生产。
+读主 Issue 正文的每条 `AC-N`，确定要验哪些、各在什么环境：
+
+- 已关闭、带 `acceptance:pending` 的 Issue：只验标为 `（现场）` 且未勾选的 AC。
+- 未关闭的 Issue（交付物本身是现场操作）：验全部未勾选的 AC。
+
+能在预览槽位验证的用槽位，明确要求生产的用生产。
 
 完成条件：每条待验收 AC 都对应到一个环境。
 
@@ -28,15 +33,18 @@ description: 在预览槽位或生产环境按主 Issue 正文的 AC 验收：�
 
 - 按 AC 写明的方式验证，保存可回读的结果：请求与响应摘要、Session 或 Execution 标识、截图、日志位置。
 - 需要业务验收时使用部署 workflow 的 `accept` 命令：`gh workflow run deploy-preview.yml -f slot=p1 -f command=accept`，或 `deploy-production.yml -f command=accept`。
-- 需要用户本人登录或扫码时，交回主会话按 deliver 第 5 步登记人工事项（`--who user --reason identity`），写清打开哪个页面、做哪一步；巡检会推送给用户，用户完成后继续。
+- 需要用户本人登录或扫码时，写清打开哪个页面、做哪一步，交回主会话。现场 AC 由 Daily 验收会话写进当天给用户的汇总；
+  其他 Issue 由主会话按 deliver 第 5 步登记人工事项（`--who user --reason identity`）。用户完成后继续。
 - 证据只写脱敏内容；敏感细节记在本地状态，不写进 GitHub。
 
-完成条件：每条 AC 都有通过或失败的证据。
+完成条件：每条 AC 都有通过或失败的证据，或已交回主会话等用户的一步。
 
 ## 4. 记录结果
 
 - 通过的 AC：在 Issue 正文勾选，并在旁边附证据链接。正文与他人共用，编辑前重新读取，只替换对应的一行，改完回读。
-- 失败的 AC：不修代码、不重跑部署。写一条 Issue 评论，包含脱敏结论、证据链接、部署版本与 Helm revision，然后交回主会话。
-- 全部 AC 通过：关闭 Issue，评论里写明部署版本与证据位置。
+- 失败的 AC：不修代码、不重跑部署。写一条 Issue 评论，包含脱敏结论、证据链接、部署版本与 Helm revision，然后交回主会话；
+  主会话新开 Issue 后，把该 AC 标为「失败，转 #新 Issue」。
+- 已关闭的 Issue：现场 AC 均已通过或转出新 Issue 后，`gh issue edit <n> --remove-label acceptance:pending`。
+- 未关闭的 Issue：全部 AC 通过后关闭，评论里写明部署版本与证据位置。
 
-完成条件：Issue 正文的勾选与评论和实际结果一致。
+完成条件：Issue 正文的勾选、标签与评论和实际结果一致。

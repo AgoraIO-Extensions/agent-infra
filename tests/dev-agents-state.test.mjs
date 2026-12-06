@@ -250,6 +250,13 @@ test("pull request creation is checked against main and the Issue Gate rules", a
 		),
 		["AC-1", "AC-2"],
 	);
+	assert.deepEqual(
+		acceptanceCriteriaNotPassed(
+			"- [ ] **AC-1:** a\n- [ ] **AC-2:** （现场）生产回读\n- [ ] **AC-3:** b（现场）\n- [ ] **AC-4:** （现场）p1",
+			"| AC-1 | pass | test |\n| AC-2 | pending | later |\n| AC-3 | pending | later |",
+		),
+		["AC-3"],
+	);
 });
 
 test("fetching main is retried before the PR check gives up", async () => {
