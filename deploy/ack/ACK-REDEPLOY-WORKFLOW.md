@@ -1390,7 +1390,9 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 
 1. 开资格窗口前，发布 Agent 复核原安装、已停止的 C1、原 PVC、r30 指纹和 r31 缺失情况。
    原私有供给维护者预置下述具名回执 Secret。仅在确认没有既有登记时，生成一次 UUIDv4
-   `owner`，并保留五类对象共同使用的名称 `ack-preflight-codex-<owner>`。
+   `owner`。五类临时对象共用 `ack-preflight-codex-` 加 owner 前 8 位十六进制的物理名称，
+   与冻结 RuntimeHost 从 Pod 名派生的 Agent ID 一致。归属标签和 scope 摘要使用完整 UUID。
+   发现同名对象时在登记前停止，交原操作核对。
 2. 在 `maintenance.json` 的 `recoveryQualification` 中登记 `schemaVersion: 1`、
    `owner`、ACK 映射后的具名 OIDC `actor`（上述主体加 `github:` 前缀）、
    `target`（含相同安装/namespace/集群 UID 和候选的 `sourceCommit`）、
