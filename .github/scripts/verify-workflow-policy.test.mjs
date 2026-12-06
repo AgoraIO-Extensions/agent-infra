@@ -187,6 +187,30 @@ test("keeps PR-Agent Secrets only in the pinned review Action", async () => {
   );
 });
 
+test("requires exactly the two approved PR-Agent model Secret bindings", async () => {
+  const workflows = await actualWorkflows();
+  for (const [name, mutate] of [
+    ["missing list", (env) => { delete env.CONFIG__NO_TEMPERATURE_MODELS; }],
+    ["missing both bindings", (env) => {
+      delete env.CONFIG__MODEL;
+      delete env.CONFIG__NO_TEMPERATURE_MODELS;
+    }],
+    ["different list expression", (env) => {
+      env.CONFIG__NO_TEMPERATURE_MODELS = "${{ secrets.PR_AGENT_MODEL }}";
+    }],
+    ["additional reference", (env) => { env.EXTRA_MODEL = "${{ secrets.PR_AGENT_MODEL }}"; }],
+  ]) {
+    const modified = structuredClone(workflows);
+    mutate(modified["pr-agent-review.yml"].jobs.review.steps[0].env);
+    assert.ok(
+      validateWorkflowDocuments(modified).some((error) =>
+        error.includes("PR_AGENT_MODEL is allowed only in the pinned PR-Agent Action"),
+      ),
+      name,
+    );
+  }
+});
+
 test("rejects an untrusted PR checkout in PR Gates", async () => {
   const workflows = await actualWorkflows();
   const checkout = workflows["pr-gates.yml"].jobs.issue.steps.find((step) => step.uses);

@@ -35,7 +35,7 @@ const CI_JOB_CONDITIONS = {
 const FULL_SHA_ACTION = /^[^@]+@[0-9a-f]{40}$/;
 
 const PR_AGENT_ACTION =
-  "docker://pragent/pr-agent@sha256:548b760b81ab4b3f729182428695ccc1194bbf87528c2b1e2b2b07e5223af7b6";
+  "docker://pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db";
 
 const PR_AGENT_SECRETS = [
   "PR_AGENT_API_KEY",
@@ -94,8 +94,23 @@ function referencedSecrets(value) {
 }
 
 function validateStepSecrets(errors, workflowName, jobName, step) {
-  for (const secret of referencedSecrets(step)) {
-    const occurrences = referencedSecrets(step).filter(
+  const secrets = referencedSecrets(step);
+  const isPrAgentReviewStep =
+    workflowName === "pr-agent-review.yml" &&
+    jobName === "review" &&
+    step.uses === PR_AGENT_ACTION;
+  if (
+    isPrAgentReviewStep &&
+    (step.env?.CONFIG__NO_TEMPERATURE_MODELS !==
+      "${{ format('[{0}]', toJSON(secrets.PR_AGENT_MODEL)) }}" ||
+      secrets.filter((secret) => secret === "PR_AGENT_MODEL").length !== 2)
+  ) {
+    errors.push(
+      `${workflowName}/${jobName}: PR_AGENT_MODEL is allowed only in the pinned PR-Agent Action`,
+    );
+  }
+  for (const secret of secrets) {
+    const occurrences = secrets.filter(
       (reference) => reference === secret,
     ).length;
     if (secret === "CONNECTION_E2E_TOKEN") {
@@ -138,11 +153,9 @@ function validateStepSecrets(errors, workflowName, jobName, step) {
         PR_AGENT_MODEL: "CONFIG__MODEL",
       }[secret];
       if (
-        workflowName !== "pr-agent-review.yml" ||
-        jobName !== "review" ||
-        step.uses !== PR_AGENT_ACTION ||
+        !isPrAgentReviewStep ||
         step.env?.[envName] !== reference ||
-        occurrences !== 1
+        (secret !== "PR_AGENT_MODEL" && occurrences !== 1)
       ) {
         errors.push(
           `${workflowName}/${jobName}: ${secret} is allowed only in the pinned PR-Agent Action`,
