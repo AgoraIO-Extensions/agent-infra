@@ -52,7 +52,7 @@ export function fixtureAdmits(scope, object, dryRun) {
 	);
 }
 
-function recoveryRuntimeStartup(pod) {
+function loadRecoveryRuntimeValidator() {
 	// The deployed Host follows the frozen release, even when main changes.
 	const source = execFileSync(
 		"git",
@@ -60,14 +60,18 @@ function recoveryRuntimeStartup(pod) {
 			"show",
 			recoveryPublication.source + ":apps/agent-runtime-host/src/index.ts",
 		],
-		{ encoding: "utf8", cwd: new URL("../..", import.meta.url) },
+		{
+			encoding: "utf8",
+			cwd: new URL("../..", import.meta.url),
+			env: { ...process.env, GIT_NO_LAZY_FETCH: "1" },
+		},
 	);
 	const check =
 		/^\tconst validationPod =.*?(?=^\tconst candidateValidation =)/msu.exec(
 			source,
 		)?.[0];
 	assert.ok(check);
-	const validate = compileFunction(check + "return templateValidation;", [
+	return compileFunction(check + "return templateValidation;", [
 		"environment",
 		"binding",
 		"transport",
@@ -77,6 +81,9 @@ function recoveryRuntimeStartup(pod) {
 		"expectedIssuer",
 		"runtimeConfigurationInvalid",
 	]);
+}
+
+function recoveryRuntimeStartup(pod, validate) {
 	const entries = pod.spec.containers.find(
 		(entry) => entry.name === "runtime",
 	).env;
@@ -164,6 +171,8 @@ const discovery = [
 ];
 export const modelToken = "synthetic-probe-auth-token-never-published";
 export const relayKey = "synthetic-probe-relay-key-never-published";
+export const fixtureAdmissionDenial =
+	"ValidatingAdmissionPolicy 'ack4405-recovery-qualification' with binding 'ack4405-recovery-qualification' denied request: ACK_4405_QUALIFICATION_CREATE_OUTSIDE_SCOPE";
 
 async function listen(t, server) {
 	server.listen(0, "127.0.0.1");
@@ -245,6 +254,14 @@ function kubeSpdyForward(websocket, targetPort) {
 }
 
 export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
+	let validateRuntimeStartup;
+	if (mode === "named-success" || mode === "intent-success") {
+		try {
+			validateRuntimeStartup = loadRecoveryRuntimeValidator();
+		} catch {
+			throw new Error("FIXTURE_FROZEN_RUNTIME_SOURCE_UNAVAILABLE");
+		}
+	}
 	const namespace = recoveryNamespace;
 	const { approved } = scope;
 	const { target, actor } = approved;
@@ -258,6 +275,7 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 	const calls = [];
 	const writes = [];
 	let runtimeStartup;
+	let portForwardRejection;
 	let unavailableReadback = false;
 	let submitCount = 0;
 	let claimReadbacks = 0;
@@ -434,6 +452,7 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 				calls,
 				submitCount,
 				runtimeStartup,
+				portForwardRejection,
 				intentData: originalReceipt
 					? objects.get(candidateReceiptName).data
 					: undefined,
@@ -617,13 +636,7 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 			const object = await readJson(request);
 			const dry = searchParams.get("dryRun") === "All";
 			if (!fixtureAdmits(scope, object, dry))
-				return reply(
-					403,
-					status(
-						403,
-						"ValidatingAdmissionPolicy 'ack4405-recovery-qualification' with binding 'ack4405-recovery-qualification' denied request: ACK_4405_QUALIFICATION_CREATE_OUTSIDE_SCOPE",
-					),
-				);
+				return reply(403, status(403, fixtureAdmissionDenial));
 			if (dry) {
 				if (mode === "dry-run-pod-drift" && object.kind === "Pod")
 					object.spec.nodeSelector.type = "ordinary";
@@ -641,8 +654,11 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 					capacity: object.spec.resources.requests,
 				};
 			if (resource === "pods") {
-				if (mode === "named-success" || mode === "intent-success")
-					runtimeStartup = recoveryRuntimeStartup(object);
+				if (validateRuntimeStartup)
+					runtimeStartup = recoveryRuntimeStartup(
+						object,
+						validateRuntimeStartup,
+					);
 				object.spec.nodeName = "virtual-kubelet-fixture";
 				object.metadata.annotations = {
 					"k8s.aliyun.com/eci-instance-id": "eci-fixture",
@@ -750,7 +766,12 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 		if (verb === "get") return reply(200, object);
 		if (verb === "delete") {
 			const { preconditions } = await readJson(request);
-			if (mode === "foreign-resource" && resource === "pods")
+			if (
+				["foreign-resource", "foreign-resource-forward-failed"].includes(
+					mode,
+				) &&
+				resource === "pods"
+			)
 				object.metadata.uid = "foreign-fixture-pod";
 			if (
 				preconditions.uid !== object.metadata.uid ||
@@ -785,10 +806,21 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 				name: resourceName,
 			})
 		) {
+			if (channel === "portforward") portForwardRejection ??= 403;
 			socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
 			return;
 		}
 		calls.push({ verb, resource: "pods/" + channel, name: resourceName });
+		if (
+			channel === "portforward" &&
+			["forward-failed", "foreign-resource-forward-failed"].includes(mode)
+		) {
+			portForwardRejection ??= 503;
+			socket.end(
+				"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+			);
+			return;
+		}
 		if (channel === "portforward" && request.method === "POST") {
 			socket.on("error", (error) => {
 				if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;

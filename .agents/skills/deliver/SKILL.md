@@ -36,7 +36,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    - **决策票**：正文没有 `AC-N`。只报告，留给 wayfinder。
    - **需先处理**：带 `needs-triage`（契约未补齐）或 `session-owned`（由原会话持有）标签。只报告。
    - **他人在推进**：§5.3 计算出的当前认领会话不是本会话，并且有在途 PR（`gh pr list --state open --search "<n> in:body"`），
-     或 `state.mjs owner <n>` 指向另一会话且 `state.mjs show <n>` 的 `updated` 在 24 小时内（与巡检判断会话空闲的阈值一致）。
+     或 `state.mjs owner <n>` 的 `session` 是另一会话且 `status` 为 `active`（与巡检的判断一致）。
      用户明确说明原会话已停止时不算。跳过并报告。
    - **卡住**：`state.mjs blocker list` 中有在等它的未解决卡点，或它的 PR 检查、部署运行仍在进行。本轮不派单。
    - **frontier**：其余交付票。
@@ -73,7 +73,21 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 ## 5. 卡住
 
 1. PR 合不进去交 reviewer，部署卡点交 releaser，它们按各自的定义登记和排查卡点。
-2. 人工事项：只有 AGENTS.md「何时停下来问人」的四种原因可以等人。登记时写明谁、做什么、原因：
+2. 其他卡点登记时声明一个等待条件（[ADR-0062](../../../docs/adr/0062-blockers-declare-a-wait-condition.md)），巡检按它复查，
+   满足时解除并叫回本会话：
+
+   ```bash
+   node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait pr:<PR>        # 本仓库的 PR 合入、关闭或不再受阻
+   node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait issue:<Issue>  # Issue 关闭
+   node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait blocker:<key>  # 另一个卡点解除
+   node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait event \
+     --conclusion "<在等什么>" [--check-at <ISO 时间>]                                                 # 自然触发
+   ```
+
+   其他仓库的 PR 用 `event`。自然触发到复查时间时巡检叫回本会话核对（规则见
+   [开发 Harness](../../../docs/agents/development-harness.md#codex-hooks)）：已发生就 resolved，仍在等就带新的 `--check-at` 重新登记。
+   说不出等待条件的不是卡点，由本会话继续处理。
+3. 人工事项：只有 AGENTS.md「何时停下来问人」的四种原因可以等人。登记时写明谁、做什么、原因：
 
    ```bash
    node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> \
@@ -82,13 +96,13 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
      --who "<外部方>" --action "<外部方要交付或回复什么>" --reason external
    ```
 
-   缺项或原因不符时登记被拒，这件事由本会话自己处理。巡检把登记的事项推送给用户，不需要本会话另行汇报。
-   处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
-3. 需要其他会话做的事，用 `state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue 的负责会话。
-4. 仍有未关闭子项却没有 frontier 时，用 `state.mjs log <N> "卡点：<清单>" --agent main` 记下每个卡点和处理后从哪一步继续，
+   缺项或原因不符时登记被拒，这件事由本会话自己处理。巡检把登记的事项推送给用户，不需要本会话另行汇报；到复查时间
+   （可用 `--check-at` 指定）叫回本会话核对。处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
+4. 需要其他会话做的事，用 `state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue 的负责会话。
+5. 仍有未关闭子项却没有 frontier 时，用 `state.mjs log <N> "卡点：<清单>" --agent main` 记下每个卡点和处理后从哪一步继续，
    然后结束本轮。卡点标为 resolved 后，巡检的 `--wake` 会把本会话叫回来。
 
-完成条件：每个卡住的子 Issue 都有卡点记录，需要人的都已登记为人工事项。
+完成条件：每个卡住的子 Issue 都有带等待条件的卡点记录，需要人的都已登记为人工事项。
 
 ## 6. 新工作
 

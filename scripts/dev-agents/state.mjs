@@ -6,10 +6,14 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+	closeSync,
 	existsSync,
+	fstatSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
+	readSync,
 	realpathSync,
 	renameSync,
 	rmSync,
@@ -181,7 +185,7 @@ function readJson(path, fallback) {
 }
 
 export function owner(value, { dir = stateDir() } = {}) {
-	return readJson(join(dir, "owners.json"), {})[issueNumber(value)] ?? null;
+	return readOwners({ dir })[issueNumber(value)] ?? null;
 }
 
 export function own(
@@ -208,6 +212,203 @@ export function own(
 	});
 }
 
+// Ownership: which main session owns each Issue and whether that session can
+// still work. The §5.3 claim chain on GitHub decides the owner; owners.json
+// caches it, and the patrol reconciles the cache every round.
+
+export const IDLE_SESSION_HOURS = 24;
+
+const ROLLOUT =
+	/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jsonl(?:\.zst)?$/i;
+
+// A Codex thread has one or more rollout files: a continued thread writes
+// `<thread>_<segment>.jsonl` and older segments may be compressed to `.zst`.
+// The thread is as recent as its newest file; archiving moves files out of
+// sessions/, so archived only counts when no live file remains.
+export function codexSessions(codexHome) {
+	const found = new Map();
+	const walk = (folder, archived) => {
+		if (!existsSync(folder)) return;
+		for (const entry of readdirSync(folder, { withFileTypes: true })) {
+			const path = join(folder, entry.name);
+			if (entry.isDirectory()) walk(path, archived);
+			else {
+				const match = ROLLOUT.exec(entry.name);
+				if (!match) continue;
+				const known = found.get(match[1]);
+				if (known && archived) continue;
+				const mtimeMs = statSync(path).mtimeMs;
+				if (!known || mtimeMs > known.mtimeMs)
+					found.set(match[1], { archived, mtimeMs, path });
+			}
+		}
+	};
+	walk(join(codexHome, "sessions"), false);
+	walk(join(codexHome, "archived_sessions"), true);
+	return found;
+}
+
+// The service ends every turn of a session it has blocked with this error and
+// asks for a new session; the session cannot continue.
+const SESSION_BLOCKED = /会话已被网络安全策略屏蔽|session is blocked by cyber/i;
+const TAIL_BYTES = 1024 * 1024;
+
+function tail(path, bytes = TAIL_BYTES) {
+	const fd = openSync(path, "r");
+	try {
+		const size = fstatSync(fd).size;
+		const length = Math.min(size, bytes);
+		const buffer = Buffer.alloc(length);
+		readSync(fd, buffer, 0, length, size - length);
+		return buffer.toString("utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+// sessionBlocked() reads the end of a rollout: the session is blocked when its
+// last finished turn ended with the service's block error.
+export function sessionBlocked(path, read = tail) {
+	if (!path?.endsWith(".jsonl")) return false;
+	const lines = read(path).split("\n");
+	for (let index = lines.length - 1; index >= 0; index -= 1) {
+		if (!lines[index].includes('"task_complete"')) continue;
+		try {
+			const payload = JSON.parse(lines[index]).payload ?? {};
+			if (payload.type !== "task_complete") continue;
+			return SESSION_BLOCKED.test(String(payload.error?.message ?? ""));
+		} catch {
+			// A line cut at the start of the tail or not an event: keep looking.
+		}
+	}
+	return false;
+}
+
+export function sessionStatus(id, sessions, now = new Date()) {
+	if (!id) return "missing";
+	if (!UUID.test(id)) return "unknown";
+	const entry = sessions.get(id);
+	if (!entry || entry.archived) return "gone";
+	if (entry.blocked) return "blocked";
+	return now.getTime() - entry.mtimeMs > IDLE_SESSION_HOURS * 3_600_000
+		? "idle"
+		: "active";
+}
+
+// readOwners() is the cached owner of each Issue.
+export function readOwners({ dir = stateDir() } = {}) {
+	return readJson(join(dir, "owners.json"), {});
+}
+
+// markBlocked() records on each listed session's rollout entry whether the
+// service has blocked it; a rollout that cannot be read counts as not blocked.
+export function markBlocked(sessions, ids, blocked = sessionBlocked) {
+	for (const id of ids) {
+		const entry = sessions.get(id);
+		if (!entry || entry.archived || entry.blocked !== undefined) continue;
+		try {
+			entry.blocked = blocked(entry.path);
+		} catch {
+			entry.blocked = false;
+		}
+	}
+	return sessions;
+}
+
+// ownedBy() lists the Issues the cache records for a session.
+export function ownedBy(session, { dir = stateDir() } = {}) {
+	if (!session) return [];
+	return Object.entries(readOwners({ dir }))
+		.filter(([, value]) => value?.session === session)
+		.map(([number]) => Number(number));
+}
+
+// ownerStatus() is the owner of an Issue with the state of its session.
+export function ownerStatus(
+	value,
+	{ dir = stateDir(), home = codexHome(), now = new Date() } = {},
+) {
+	const record = owner(value, { dir });
+	if (!record) return null;
+	const sessions = markBlocked(codexSessions(home), [record.session]);
+	return { ...record, status: sessionStatus(record.session, sessions, now) };
+}
+
+// How able a session is to work: an active one more than an idle one, and an
+// idle one more than one that is blocked, gone or not a Codex session.
+const ABILITY = { active: 2, idle: 1 };
+const ability = (status) => ABILITY[status] ?? 0;
+
+// reconcileOwners() is pure. `issues` maps the Issues GitHub answered for to
+// { open, claim }, claim being the §5.3 claimed session. An open Issue routes
+// to its claimed session, and the cache follows, except while the cached
+// session can work and is more able to than the claimed one (it took the Issue
+// over without posting the handoff comment): the cached session then keeps
+// the Issue and is asked to post the comment, so no second writer is started.
+// Closed Issues leave routing and the cache; Issues GitHub did not answer for
+// keep their cached owner.
+export function reconcileOwners(cache, issues, status) {
+	const owners = {};
+	const corrections = [];
+	const mismatches = [];
+	const closed = [];
+	const numbers = new Set([
+		...Object.keys(cache).map(Number),
+		...[...issues.keys()].map(Number),
+	]);
+	for (const number of [...numbers].sort((a, b) => a - b)) {
+		const cached = cache[number];
+		const read = issues.get(number);
+		if (!read) {
+			if (cached) owners[number] = cached;
+			continue;
+		}
+		if (!read.open) {
+			if (cached) closed.push(number);
+			continue;
+		}
+		const claimed = read.claim;
+		if (!claimed || claimed === cached?.session) {
+			if (cached) owners[number] = cached;
+			continue;
+		}
+		const kept = ability(status(cached?.session));
+		if (kept > 0 && kept > ability(status(claimed))) {
+			owners[number] = cached;
+			mismatches.push({
+				issue: number,
+				claimed,
+				status: status(claimed),
+				cached: cached.session,
+			});
+			continue;
+		}
+		owners[number] = { session: claimed };
+		corrections.push({ issue: number, from: cached?.session, to: claimed });
+	}
+	return { owners, corrections, mismatches, closed };
+}
+
+// applyOwners() writes a reconciliation back to the cache. A correction is
+// skipped when the entry changed since it was read, for example because a
+// session claimed the Issue in the meantime.
+export function applyOwners(
+	{ corrections, closed },
+	{ dir = stateDir(), now = new Date() } = {},
+) {
+	if (corrections.length === 0 && closed.length === 0) return;
+	ensureDir(dir);
+	withLock(dir, "owners", () => {
+		const path = join(dir, "owners.json");
+		const owners = readJson(path, {});
+		for (const number of closed) delete owners[number];
+		for (const { issue, from, to } of corrections)
+			if (owners[issue]?.session === from)
+				owners[issue] = { session: to, since: utcNow(now) };
+		writeAtomic(path, `${JSON.stringify(owners, null, 2)}\n`);
+	});
+}
+
 function blockerPath(dir, key) {
 	if (!/^[a-z0-9][a-z0-9._-]{0,80}$/.test(key))
 		throw new Error(`STATE_BLOCKER_KEY_INVALID: ${key}`);
@@ -225,9 +426,99 @@ export function blockerExpired(record, now = new Date()) {
 	return now.getTime() - Date.parse(record.claimedAt) > ttl * 60_000;
 }
 
+// Built-in blockers carry their condition in the key: `pr-<n>` waits on that
+// PR, `deploy-<target>` is the releaser's record of a failing deploy chain,
+// and `disk` and `github` are global conditions. Every other blocker declares
+// one wait condition (ADR-0062).
+export function builtinBlocker(key) {
+	return (
+		/^pr-\d+$/.test(key) ||
+		/^deploy-(?:production|p[1-5])$/.test(key) ||
+		key === "disk" ||
+		key === "github"
+	);
+}
+
+export const WAIT_CONDITIONS = [
+	"pr:<n>",
+	"issue:<n>",
+	"blocker:<key>",
+	"event",
+];
+// The conditions the patrol cannot read; their owner checks them at checkAt.
+export const TIMED_WAITS = new Set(["person", "event"]);
+// A person's task or an event is first checked this long after it was
+// registered, unless --check-at says otherwise.
+export const CHECK_HOURS = 24;
+const WAIT_HELP = `--wait ${WAIT_CONDITIONS.join("|")}（pr 只指本仓库的 PR，其他仓库的 PR 用 event；event 用 --conclusion 写明在等什么，可加 --check-at <ISO 时间>）`;
+
+// parseWait() reads one --wait value, or returns null when it is none.
+export function parseWait(text) {
+	const value = String(text ?? "").trim();
+	const numbered = /^(pr|issue):#?([1-9]\d*)$/.exec(value);
+	if (numbered)
+		return { kind: numbered[1], [numbered[1]]: Number(numbered[2]) };
+	const blocker = /^blocker:([a-z0-9][a-z0-9._-]{0,80})$/.exec(value);
+	if (blocker) return { kind: "blocker", key: blocker[1] };
+	return value === "event" ? { kind: "event" } : null;
+}
+
+// blockerCondition() is the wait condition a registration declares: none for
+// a built-in key, `person` for a person's task, otherwise the --wait value.
+function blockerCondition(key, { task, wait, conclusion, checkAt, dir }) {
+	const reject = (code, text) => {
+		throw new Error(`${code}: ${text}`);
+	};
+	let condition = null;
+	if (builtinBlocker(key)) {
+		if (wait)
+			reject("STATE_WAIT_BUILTIN", `${key} 的等待条件由 key 决定，不带 --wait`);
+	} else if (task) {
+		if (wait)
+			reject(
+				"STATE_WAIT_PERSON",
+				"人工事项的等待条件是人做完这件事，不带 --wait",
+			);
+		condition = { kind: "person" };
+	} else {
+		condition = parseWait(wait);
+		if (!condition)
+			reject(
+				"STATE_WAIT_INVALID",
+				`${key} 需要 ${WAIT_HELP}；只有 pr-<n>、deploy-<目标>、disk、github 不带 --wait`,
+			);
+		if (condition.kind === "blocker") {
+			if (condition.key === key)
+				reject("STATE_WAIT_INVALID", `${key} 不能等它自己`);
+			if (!existsSync(blockerPath(dir, condition.key)))
+				reject(
+					"STATE_WAIT_BLOCKER_MISSING",
+					`没有卡点 ${condition.key}；可选 ${WAIT_HELP}`,
+				);
+		}
+		if (condition.kind === "event" && !String(conclusion ?? "").trim())
+			reject("STATE_WAIT_INVALID", 'event 需要 --conclusion "<在等什么>"');
+	}
+	if (checkAt === undefined) return condition;
+	if (!TIMED_WAITS.has(condition?.kind))
+		reject("STATE_CHECK_AT_UNUSED", "只有人工事项和 event 带 --check-at");
+	if (!Number.isFinite(Date.parse(checkAt)))
+		reject("STATE_CHECK_AT_INVALID", `${checkAt} 不是 ISO 时间`);
+	return condition;
+}
+
 export function openBlocker(
 	key,
-	{ agent, issue, ask, dir = stateDir(), now = new Date() } = {},
+	{
+		agent,
+		issue,
+		ask,
+		wait,
+		checkAt,
+		conclusion,
+		dir = stateDir(),
+		now = new Date(),
+	} = {},
 ) {
 	ensureDir(join(dir, "blockers"));
 	const path = blockerPath(dir, key);
@@ -241,24 +532,52 @@ export function openBlocker(
 			);
 		assertRedacted(`${task.who} ${task.action}`);
 	}
+	if (conclusion) assertRedacted(conclusion);
+	const condition = blockerCondition(key, {
+		task,
+		wait,
+		conclusion,
+		checkAt,
+		dir,
+	});
+	// A declared condition replaces the previous one; a person's task and an
+	// event are checked again at checkAt.
+	const declared = condition
+		? {
+				wait: condition,
+				status: "waiting",
+				updatedAt: utcNow(now),
+				...(task ? { ask: task } : {}),
+				...(conclusion ? { conclusion } : {}),
+				...(TIMED_WAITS.has(condition.kind)
+					? {
+							checkAt: utcNow(
+								checkAt === undefined
+									? new Date(now.getTime() + CHECK_HOURS * 3_600_000)
+									: new Date(checkAt),
+							),
+						}
+					: {}),
+			}
+		: {};
 	return withLock(dir, `blocker-${key}`, () => {
 		const record = readJson(path, null);
 		const waiter = issue ? issueNumber(issue) : null;
 		if (
 			record &&
 			record.status !== "resolved" &&
-			(task || !blockerExpired(record, now))
+			(condition || !blockerExpired(record, now))
 		) {
 			if (waiter && !record.waiting.includes(waiter))
 				record.waiting.push(waiter);
-			if (task) Object.assign(record, { ask: task, updatedAt: utcNow(now) });
+			Object.assign(record, declared);
 			writeAtomic(path, `${JSON.stringify(record, null, 2)}\n`);
 			return { investigate: false, record };
 		}
 		const next = {
 			key,
 			kind: blockerKind(key),
-			status: task ? "waiting" : "investigating",
+			status: "investigating",
 			investigator: agent || "unknown",
 			claimedAt: utcNow(now),
 			conclusion:
@@ -266,10 +585,10 @@ export function openBlocker(
 			waiting: [
 				...new Set([...(record?.waiting ?? []), ...(waiter ? [waiter] : [])]),
 			],
-			...(task ? { ask: task, updatedAt: utcNow(now) } : {}),
+			...declared,
 		};
 		writeAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
-		return { investigate: !task, record: next };
+		return { investigate: !condition, record: next };
 	});
 }
 
@@ -382,10 +701,7 @@ export function takeNotices(session, { dir = stateDir() } = {}) {
 // userAsks() lists the open person's tasks for the user that wait on Issues
 // the session owns.
 export function userAsks(session, { dir = stateDir() } = {}) {
-	const owners = readJson(join(dir, "owners.json"), {});
-	const owned = Object.entries(owners)
-		.filter(([, value]) => session && value?.session === session)
-		.map(([number]) => Number(number));
+	const owned = ownedBy(session, { dir });
 	const asks = listBlockers({ dir }).filter(
 		(record) =>
 			record.status !== "resolved" &&
@@ -416,7 +732,7 @@ export function notifyOwner(
 		throw new Error(`STATE_NOTIFY_FROM_MISMATCH: 本会话是 ${self}`);
 	if (!String(text ?? "").trim()) throw new Error("STATE_NOTIFY_EMPTY");
 	assertRedacted(text);
-	const target = readJson(join(dir, "owners.json"), {})[number]?.session;
+	const target = owner(number, { dir })?.session;
 	if (!target) throw new Error(`STATE_OWNER_MISSING: #${number} 没有负责会话`);
 	if (from && target === from)
 		throw new Error(`STATE_NOTIFY_SELF: #${number} 由本会话负责`);
@@ -462,12 +778,7 @@ function branchIssue(cwd) {
 }
 
 export function taskCard({ session, cwd, dir = stateDir() } = {}) {
-	const owners = readJson(join(dir, "owners.json"), {});
-	const issues = new Set(
-		Object.entries(owners)
-			.filter(([, value]) => session && value.session === session)
-			.map(([number]) => Number(number)),
-	);
+	const issues = new Set(ownedBy(session, { dir }));
 	const fromBranch = cwd ? branchIssue(cwd) : null;
 	if (fromBranch) issues.add(fromBranch);
 	const lines = [];
@@ -503,11 +814,15 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs log <issue> <text> --agent <name>               追加一条日志
   state.mjs show <issue>                                    查看当前状态与日志
   state.mjs own <issue> --session <id> [--force]            登记负责的主会话
-  state.mjs owner <issue>                                   查看负责的主会话
+  state.mjs owner <issue>                                   查看负责的主会话及其状态（active、idle、blocked、gone、unknown）
   state.mjs card [--session <id>] [--cwd <dir>]             输出任务卡
-  state.mjs blocker open <key> --agent <name> [--issue <n>] 开始排查或登记在等（key 以 pr-、deploy- 开头，其余为全局卡点）
-  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<做什么>" --reason <irreversible|identity|scope|external>
-                                                            登记人工事项；只有这四种原因可以等人，巡检会推送给用户
+  state.mjs blocker open <pr-<n>|deploy-<目标>|disk|github> --agent <name> [--issue <n>]
+                                                            开始排查或登记在等内置卡点，等待条件由 key 决定
+  state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <ISO 时间>]
+                                                            其余卡点必须声明一个等待条件；pr 只指本仓库的 PR，其他仓库的 PR 用 event；
+                                                            event 要写 --conclusion，到复查时间（缺省 24 小时后）巡检叫回负责会话
+  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<做什么>" --reason <irreversible|identity|scope|external> [--check-at <ISO 时间>]
+                                                            登记人工事项；只有这四种原因可以等人，巡检会推送给用户，并在复查时间叫回负责会话
   state.mjs blocker update <key> <located|waiting|resolved> [--conclusion <text>]
   state.mjs blocker list
   state.mjs notify <issue> <text> [--from <本会话 ID>]        把消息交给该 Issue 的负责会话（代替会话间消息工具；默认取 CODEX_THREAD_ID）`;
@@ -533,6 +848,8 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 		reason: option(args, "--reason"),
 	};
 	const from = option(args, "--from");
+	const wait = option(args, "--wait");
+	const checkAt = option(args, "--check-at");
 	const force = args.includes("--force");
 	const rest = args.filter((value) => value !== "--force");
 	const [command, ...params] = rest;
@@ -555,11 +872,22 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 		out(JSON.stringify(readIssue(params[0]), null, 2));
 	else if (command === "own")
 		out(JSON.stringify(own(params[0], session, { force })));
-	else if (command === "owner") out(JSON.stringify(owner(params[0])));
+	else if (command === "owner") out(JSON.stringify(ownerStatus(params[0])));
 	else if (command === "card")
 		out(taskCard({ session, cwd: cwd ?? process.cwd() }) || "（无任务卡）");
 	else if (command === "blocker" && params[0] === "open")
-		out(JSON.stringify(openBlocker(params[1], { agent, issue, ask })));
+		out(
+			JSON.stringify(
+				openBlocker(params[1], {
+					agent,
+					issue,
+					ask,
+					wait,
+					checkAt,
+					conclusion,
+				}),
+			),
+		);
 	else if (command === "blocker" && params[0] === "update") {
 		out(
 			JSON.stringify(
