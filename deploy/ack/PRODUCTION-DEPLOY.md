@@ -40,6 +40,19 @@ Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment �
 它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
 回执显示已验证的实际主体数、通过的模板数及四模板业务结论。
 
+## 退场具名旧预检接收者
+
+发布负责人在私有 Helm 仓库当前 main 的 `agent-infra/environments/prod/legacy-preflight-retirement.json`
+声明 `clusterUid`、`namespaceUid` 和 `installationId` 三项 UUID。此入口使用现行直接 OIDC
+身份。运行 `retirement-plan` 时，`retirement_target` 留空检查两项，或指定 `opencode`、`pi`
+检查其中一项。读取该运行的 `deploy-plan-receipt-1`，向用户呈现具体目标、保留对象、原运行证据和风险。
+
+用户确认该制品后，发布负责人单独派发 `retirement-apply`，将 `retirement_plan` 设为
+`run/attempt/artifact-id/sha256-hex`，其中摘要为原生制品 SHA-256 的 64 位十六进制值。
+Apply 继续走 `production-approval`。若当前代码、环境提交或现场状态漂移，需要生成新 Plan 并重新确认。
+如果删除响应未知，以 Apply 回执和原 UID 回读为准。预检结果库中的同一 UID 记录拒绝后续重复删除。
+如果同批另一项尚未开始，可用独立的只读 Plan 核对该项。验收负责人复核原 UID 与保留证据。
+
 ## 续做已应用部署的模板发布
 
 原正式运行在 Helm upgrade 和 smoke 成功后中断于激活时，部署负责人可按原运行续做。
