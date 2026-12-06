@@ -1389,7 +1389,7 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 #### 固定恢复候选的发布顺序
 
 1. 开资格窗口前，发布 Agent 复核原安装、已停止的 C1、原 PVC、r30 指纹和 r31 缺失情况。
-   原私有供给维护者预置下述具名回执 Secret。仅在确认没有既有登记时，生成一次 UUIDv4
+   首次资格由私有供给维护者预置下述具名回执 Secret。确认槽没有既有登记后，生成一次 UUIDv4
    `owner`。五类临时对象共用 `ack-preflight-codex-` 加 owner 前 8 位十六进制的物理名称，
    与冻结 RuntimeHost 从 Pod 名派生的 Agent ID 一致。归属标签和 scope 摘要使用完整 UUID。
    发现同名对象时在登记前停止，交原操作核对。
@@ -1422,6 +1422,27 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
    确认这些授权已撤回，再撤下资格 Deny binding、policy、仅用于核验该策略的授权和供给中的
    scope。保留原安装及具名回执。只有确认成功回执和资格窗口已收口后，才进入 r31 采用。
 
+原操作以 `claimed` 结束且模型提交 unknown 时，继续按该 operation 对账。经明确授权开启一次
+独立新资格前，原发布者复用步骤 1 的安装检查，确认旧窗口已收口，并核对原回执原值与槽
+UID。原私有供给保留该槽与旧登记，生成新的完整 UUID owner 后从步骤 2 接续开窗。
+通过原私有渠道在 `maintenance.json` 设置 `recoveryQualificationIntent`，字段为
+`schemaVersion: 1`、`originalOperation`（旧 `run/attempt`）、`originalReceiptSha256`
+（旧 `data["receipt.json"]` Base64 字符串的 SHA-256 十六进制小写值）、`receiptUid`、
+`scopeOwner`（本次完整 UUID）和 `scopeSha256`（本次 `recoveryQualification` 生成的准入注解
+`agent-infra.agora.io/qualification-scope`）。设置本次完整 UUID owner 和截止时间。原安装、
+官方 amd64 候选和具名槽保持绑定。只有不同于旧 run 的新 workflow 首次 attempt 可登记。
+
+新登记写同一 Secret 的固定键 `recovery-intent.json`，CAS 同时核对槽 UID、资源版本和原始
+data。原 `receipt.json` 始终保留原值。新键占用后停止再次派发，包含登记或交付响应不明的
+情形。登记写和回读确认后才能交付用途材料。测量通过并确认本次资源已清理后才写成功证据。
+交付响应不明时，在原受保护 `codex-recovery-adoption.json` 中按下述要求设置
+`candidateOperation` 为待查的新 `run/attempt`，然后派发 `codex-recovery-status`。该查询
+复核原回执、新记录原字节、已批准 scope、官方候选摘要和有效期。确认耐久 passed 后才可考虑采用。
+按步骤 6 撤回权限，并从原供给移除活动 scope。保留 `recoveryQualificationIntent` 供查询
+和采用时核对授权，也保留两条记录，用各自
+`binding.operation` 查询。旧 operation 只反馈旧 claimed/unknown。原 C1 操作也继续按原
+unknown 证据对账。
+
 在原安装的 [r30 首次装配](./ISOLATED-PUBLICATION-ASSEMBLY.md)完成后，发布者通过原私有
 供给在 `ack4405-maintenance` 加入具名
 `codex-recovery-adoption.json`。该文件包含 `schemaVersion: 1`、`executorSource`（制定计划时
@@ -1433,7 +1454,8 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 发布者确认原 C1 停止，原 PVC 绑定仍一致，开窗期间协调其他原目标写入者。
 
 1. 在受保护 main 派发 `maintain-ack-4405.yml` 的 `plan-codex-recovery`。执行器确认
-   r30 仍为部署基线，r31 明确缺失，现场对象与 r30 清单一致。从具名候选回执复核原字节，
+   r30 仍为部署基线，r31 明确缺失，现场对象与 r30 清单一致。按 `candidateOperation`
+   选择成功的资格记录并复核该记录原字节。
    `runtime-inputs` 用真实时钟生成拟采用的 schema v2 记录和候选容量。原 API 镜像使用实际
    model binding 计算候选 readiness 引用。计划通过候选 Secret 的 CAS 锁定同一候选、
    采用字节、`validationRef` 和 r31 渲染指纹，回执状态为 `planned`。

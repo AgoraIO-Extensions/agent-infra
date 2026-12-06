@@ -5059,6 +5059,10 @@ for (const outcome of [
 	"adopted-empty",
 	"adopted-old",
 	"adopted-original-api",
+	"adopted-independent-intent",
+	"independent-original-drift",
+	"after-helm-receipt-drift",
+	"before-catalog-receipt-drift",
 	"receipt-drift",
 	"stale-mount",
 	"activation-unknown",
@@ -5076,6 +5080,58 @@ for (const outcome of [
 	}, async (t) => {
 		const { f, namespace, trusted, entry, activeImage, sourceBytes } =
 			await recoveryFixture(t);
+		const independent = [
+			"adopted-independent-intent",
+			"independent-original-drift",
+			"after-helm-receipt-drift",
+			"before-catalog-receipt-drift",
+		].includes(outcome);
+		const initialSlot = f.cluster.get(`secret/${candidateReceiptName}`);
+		let originalReceipt;
+		let selectedReceipt;
+		let approvedIntent;
+		if (independent) {
+			const passed = JSON.parse(
+				Buffer.from(initialSlot.data["receipt.json"], "base64"),
+			);
+			const original = {
+				schemaVersion: 1,
+				status: "claimed",
+				binding: {
+					...passed.binding,
+					operation: { run: "986", attempt: "1" },
+					qualificationScope: {
+						owner: "93a7edb2-f14a-488a-a214-a775c5dd2888",
+						sha256: "a".repeat(64),
+					},
+				},
+			};
+			originalReceipt = Buffer.from(JSON.stringify(original) + "\n").toString(
+				"base64",
+			);
+			passed.binding.qualificationScope = {
+				owner: "fd161c3a-6bfa-4967-aa18-7f176bc503e0",
+				sha256: "b".repeat(64),
+			};
+			approvedIntent = {
+				schemaVersion: 1,
+				originalOperation: "986/1",
+				originalReceiptSha256: createHash("sha256")
+					.update(originalReceipt)
+					.digest("hex"),
+				receiptUid: initialSlot.metadata.uid,
+				scopeOwner: passed.binding.qualificationScope.owner,
+				scopeSha256: passed.binding.qualificationScope.sha256,
+			};
+			passed.binding.intent = approvedIntent;
+			selectedReceipt = Buffer.from(JSON.stringify(passed) + "\n").toString(
+				"base64",
+			);
+			initialSlot.data = {
+				"receipt.json": originalReceipt,
+				"recovery-intent.json": selectedReceipt,
+			};
+		}
 		let database;
 		if (outcome === "adopted-original-api") {
 			const { openPostgresTestClient, startPostgresTestDatabase } =
@@ -5639,6 +5695,19 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		);
 		let planning = true;
 		let frozenValidation;
+		const driftCandidate = () => {
+			const slot = f.cluster.get(`secret/${candidateReceiptName}`);
+			const value = JSON.parse(
+				Buffer.from(slot.data["recovery-intent.json"], "base64"),
+			);
+			value.binding.qualificationScope.owner =
+				"be971af4-a882-4ff9-b13b-ddc6c32104e1";
+			value.binding.intent.scopeOwner = value.binding.qualificationScope.owner;
+			slot.data["recovery-intent.json"] = Buffer.from(
+				JSON.stringify(value),
+			).toString("base64");
+			slot.metadata.resourceVersion += "drift";
+		};
 		const adoption = {
 			operation: "adopt",
 			executorSource: adoptionExecutorSource,
@@ -5646,6 +5715,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			directory: join(directory, "adopt"),
 			target: trusted,
 			imageDigest: entry.imageDigest,
+			approvedIntent,
 			activeImage,
 			previous,
 			get,
@@ -5704,6 +5774,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					order.push("helm");
 					successor = { record: rendered };
 					applyManifest(rendered.manifest, 31);
+					if (outcome === "after-helm-receipt-drift") driftCandidate();
 				}
 				return rendered;
 			},
@@ -5711,11 +5782,59 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				assert.equal(revision, 31);
 				return successor;
 			},
-			afterWrite: () => {},
+			afterWrite: (phase) => {
+				if (phase === "activate" && outcome === "before-catalog-receipt-drift")
+					driftCandidate();
+			},
 		};
 		const planDir = join(directory, "plan");
 		await mkdir(planDir, { mode: 0o700 });
 		await mkdir(adoption.directory, { mode: 0o700 });
+		if (outcome === "adopted-independent-intent") {
+			const before = [...order];
+			const status = {
+				request,
+				executorSource: statusExecutorSource,
+				target: trusted,
+				get,
+				directory,
+				approvedIntent,
+				officialCandidateDigest: async () => entry.imageDigest,
+				observeSuccessor: () =>
+					assert.fail("unconfirmed candidate read successor"),
+				kubectl,
+			};
+			await assert.rejects(
+				originalCodexRecoveryStatus({
+					...status,
+					officialCandidateDigest: async () => activeImage.split("@")[1],
+				}),
+				/ACK_4405_CANDIDATE_BINDING_INVALID/u,
+			);
+			const altered = JSON.parse(Buffer.from(selectedReceipt, "base64"));
+			altered.binding.qualificationScope.owner =
+				"be971af4-a882-4ff9-b13b-ddc6c32104e1";
+			altered.binding.intent.scopeOwner =
+				altered.binding.qualificationScope.owner;
+			initialSlot.data["recovery-intent.json"] = Buffer.from(
+				JSON.stringify(altered),
+			).toString("base64");
+			await assert.rejects(
+				originalCodexRecoveryStatus(status),
+				/ACK_4405_CANDIDATE_INTENT_INVALID/u,
+			);
+			await assert.rejects(
+				recoverOriginalCodex({
+					...adoption,
+					operation: "plan",
+					executorSource: planExecutorSource,
+					directory: planDir,
+				}),
+				/ACK_4405_CANDIDATE_INTENT_INVALID/u,
+			);
+			assert.deepEqual(order, before);
+			initialSlot.data["recovery-intent.json"] = selectedReceipt;
+		}
 		await assert.rejects(
 			recoverOriginalCodex({
 				...adoption,
@@ -5745,9 +5864,59 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		);
 		await rm(planDir, { recursive: true });
 		const slot = get("secret", candidateReceiptName);
-		frozenValidation = JSON.parse(
+		const frozen = JSON.parse(
 			Buffer.from(slot.data[recoveryAdoptionAttemptKey], "base64"),
-		).validation;
+		);
+		frozenValidation = frozen.validation;
+		if (independent) {
+			assert.equal(slot.data["receipt.json"], originalReceipt);
+			assert.equal(slot.data["recovery-intent.json"], selectedReceipt);
+			assert.equal(
+				frozen.receiptSha256,
+				createHash("sha256").update(selectedReceipt).digest("hex"),
+			);
+			const liveSlot = f.cluster.get(`secret/${candidateReceiptName}`);
+			liveSlot.data["recovery-intent.json"] = "invalid candidate";
+			const old = await originalCodexRecoveryStatus({
+				request: { ...request, candidateOperation: "986/1" },
+				executorSource: statusExecutorSource,
+				target: trusted,
+				observeSuccessor: () => assert.fail("old status read successor"),
+				get,
+				directory,
+				kubectl,
+			});
+			assert.equal(old.status, "not-attempted");
+			assert.equal(old.candidateStatus, "claimed");
+			assert.equal(old.submission, "unknown");
+			assert.equal(old.validationRef, undefined);
+			assert.equal(old.successorState, undefined);
+			const newer = JSON.parse(Buffer.from(selectedReceipt, "base64"));
+			liveSlot.data["recovery-intent.json"] = Buffer.from(
+				JSON.stringify({
+					schemaVersion: 1,
+					status: "claimed",
+					binding: newer.binding,
+				}),
+			).toString("base64");
+			await assert.rejects(
+				originalCodexRecoveryStatus({
+					request,
+					executorSource: statusExecutorSource,
+					target: trusted,
+					approvedIntent,
+					observeSuccessor: () =>
+						assert.fail("status read successor for a stale plan"),
+					get,
+					directory,
+					kubectl,
+				}),
+				/ACK_4405_ADOPTION_PLAN_DRIFT/u,
+			);
+			liveSlot.data["recovery-intent.json"] = selectedReceipt;
+			if (outcome === "independent-original-drift")
+				initialSlot.data["receipt.json"] += "=";
+		}
 		if (database) {
 			const snapshot = await f.save(join(directory, "named-slot.json"), {
 				slot,
@@ -5764,7 +5933,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 import { readFileSync } from "node:fs";
 import { originalCodexRecoveryStatus } from "./deploy/ack/isolated-recovery-adoption.ts";
 const { slot, request, executorSource, target } = JSON.parse(readFileSync(process.argv[1]));
-const result = await originalCodexRecoveryStatus({ request, executorSource, target, get: () => slot, successorState: "not-found" });
+const result = await originalCodexRecoveryStatus({ request, executorSource, target, get: () => slot, observeSuccessor: () => ({ successorState: "not-found" }) });
 process.stdout.write(JSON.stringify(result));
 `,
 					snapshot,
@@ -5846,6 +6015,18 @@ process.stdout.write(JSON.stringify(result));
 					/Expected values to be strictly deep-equal/u,
 					["check"],
 				],
+				"independent-original-drift": [
+					/ACK_4405_CANDIDATE_INTENT_INVALID/u,
+					[],
+				],
+				"after-helm-receipt-drift": [
+					/ACK_4405_ADOPTION_RECEIPT_DRIFT/u,
+					["check", "claim", "check", "helm"],
+				],
+				"before-catalog-receipt-drift": [
+					/ACK_4405_ADOPTION_RECEIPT_DRIFT/u,
+					["check", "claim", "check", "helm", "api", "api", "worker"],
+				],
 				"stale-mount": [
 					/RUNTIME_INPUT_TRIAL_CONSUMER_INVALID/u,
 					["check", "claim", "check", "helm", "api", "api"],
@@ -5874,16 +6055,30 @@ process.stdout.write(JSON.stringify(result));
 			executorSource: statusExecutorSource,
 			target: trusted,
 			directory,
-			successorState: successor ? "present" : "not-found",
-			installed: successor,
+			approvedIntent,
+			officialCandidateDigest: async () => entry.imageDigest,
+			observeSuccessor: () => ({
+				successorState: successor ? "present" : "not-found",
+				installed: successor,
+			}),
 			get,
 			kubectl,
 		};
-		if (outcome === "tampered-plan-source") {
+		if (
+			outcome === "tampered-plan-source" ||
+			outcome === "independent-original-drift" ||
+			outcome === "after-helm-receipt-drift" ||
+			outcome === "before-catalog-receipt-drift"
+		) {
 			await assert.rejects(originalCodexRecoveryStatus(statusInput));
 			return;
 		}
 		const status = await originalCodexRecoveryStatus(statusInput);
+		if (independent) {
+			const current = get("secret", candidateReceiptName);
+			assert.equal(current.data["receipt.json"], originalReceipt);
+			assert.equal(current.data["recovery-intent.json"], selectedReceipt);
+		}
 		assert.equal(status.planExecutorSource, planExecutorSource);
 		assert.equal(status.statusExecutorSource, statusExecutorSource);
 		if (successor)
