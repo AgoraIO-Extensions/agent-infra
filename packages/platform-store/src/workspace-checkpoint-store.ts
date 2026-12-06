@@ -78,6 +78,7 @@ type Pending = {
 	readonly sequence: number;
 	readonly upload: Upload;
 	readonly parts: readonly ReservedPart[];
+	readonly archivePodUid?: string;
 };
 type Archive = {
 	readonly sequence: number;
@@ -132,6 +133,7 @@ type PvcArchiveAdmission = {
 	readonly podUid?: string;
 	readonly candidate?: Checkpoint;
 	readonly result?: Result;
+	readonly confirmedPodUid?: string;
 };
 type CheckpointExpiration = {
 	readonly id: string;
@@ -478,6 +480,8 @@ async function operation(
 			archive.operationId !== request.operationId ||
 			!archive.podUid ||
 			archive.podUid !== request.archivePodUid ||
+			(archive.result?.outcome === "saved" &&
+				archive.confirmedPodUid !== archive.podUid) ||
 			archive.uid !== row.retained_pvc_uid ||
 			archive.generation !== generation ||
 			archive.resourceFence !== resourceFence ||
@@ -605,9 +609,74 @@ async function writeResult(
 	);
 }
 
+/** Release a copy Pod under the allocation lock, preserving the original fixed object versions. */
+export async function releaseWorkspaceArchivePod(
+	transaction: Transaction,
+	sandboxId: string,
+	podUid: string,
+) {
+	const [row] = await transaction<{ state: State }[]>`
+		select checkpoint_state as state from platform.session_sandbox_allocations
+		where sandbox_id=${sandboxId}`;
+	const state = row?.state;
+	const archive = state?.archive;
+	if (
+		!state ||
+		!archive ||
+		archive.phase !== "copy" ||
+		archive.podUid !== podUid
+	)
+		throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
+
+	const { podUid: _boundPod, ...unbound } = archive;
+	if (archive.result?.outcome !== "saved") {
+		await writeState(transaction, sandboxId, { ...state, archive: unbound });
+		return;
+	}
+
+	const { candidate, result, confirmedPodUid, ...admission } = unbound;
+	const [entry] = candidate?.chain ?? [];
+	if (
+		confirmedPodUid !== podUid ||
+		state.pending ||
+		candidate?.sequence !== admission.sequence ||
+		candidate.chain.length !== 1 ||
+		entry?.kind !== "full" ||
+		entry.sequence !== admission.sequence ||
+		entry.generation !== admission.generation ||
+		entry.resourceFence !== admission.resourceFence ||
+		entry.parts.length === 0 ||
+		!entry.parts.every(confirmed)
+	)
+		throw new Error("WORKSPACE_ARCHIVE_UNCONFIRMED");
+	const upload = {
+		kind: "full",
+		baseSequence: 0,
+		workspaceBytes: entry.workspaceBytes,
+		parts: entry.parts.map(({ sizeBytes, sha256 }) => ({ sizeBytes, sha256 })),
+	} as const;
+	if (result?.requestDigest !== requestDigest(upload))
+		throw new Error("WORKSPACE_ARCHIVE_UNCONFIRMED");
+	// The replacement must reserve its own source digest before confirmation
+	// can verify the stored bytes. A bare confirmation cannot reuse this copy.
+	await writeState(transaction, sandboxId, {
+		...state,
+		archive: admission,
+		pending: {
+			operationId: admission.operationId,
+			generation: admission.generation,
+			resourceFence: admission.resourceFence,
+			sequence: admission.sequence,
+			upload,
+			parts: entry.parts,
+		},
+	});
+}
+
 function pendingFor(context: Operation, request: WorkspaceCheckpointAccessV1) {
 	const pending = context.state.pending;
 	return pending?.operationId === request.operationId &&
+		(!context.pvcArchive || pending.archivePodUid === request.archivePodUid) &&
 		pending.generation === Number(context.allocation.session_generation) &&
 		pending.resourceFence === Number(context.allocation.resource_fence) &&
 		pending.sequence === context.sequence &&
@@ -1077,10 +1146,22 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 				state,
 			);
 			if (cleared.pending) {
-				return cleared.pending.operationId === request.operationId &&
-					isDeepStrictEqual(cleared.pending.upload, upload)
-					? ({ outcome: "upload", intent: cleared.pending } as const)
-					: ({ outcome: "conflict" } as const);
+				const pending = cleared.pending;
+				if (
+					pending.operationId !== request.operationId ||
+					!isDeepStrictEqual(pending.upload, upload)
+				)
+					return { outcome: "conflict" } as const;
+				const intent =
+					context.pvcArchive && pending.archivePodUid !== request.archivePodUid
+						? { ...pending, archivePodUid: request.archivePodUid }
+						: pending;
+				if (intent !== pending)
+					await writeState(transaction, context.allocation.sandbox_id, {
+						...cleared,
+						pending: intent,
+					});
+				return { outcome: "upload", intent } as const;
 			}
 			if (
 				!validUpload(upload, limits) ||
@@ -1131,6 +1212,7 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 				resourceFence: Number(context.allocation.resource_fence),
 				sequence,
 				upload,
+				...(context.pvcArchive && { archivePodUid: request.archivePodUid }),
 				parts: upload.parts.map((part) => ({
 					...part,
 					objectRef: randomUUID(),
@@ -1434,6 +1516,7 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 					archive: {
 						...state.archive,
 						candidate: current,
+						confirmedPodUid: request.archivePodUid,
 						result: {
 							outcome: "saved",
 							requestDigest: requestDigest(pending.upload),

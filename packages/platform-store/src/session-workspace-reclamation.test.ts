@@ -316,6 +316,143 @@ describe("real PostgreSQL storage reclamation and Kubernetes fake", () => {
 			await cleanup.close();
 		}
 	});
+	it.each(["checkpoint", "sig-pvc"] as const)(
+		"previews a formerly ready %s through the production reader using the same stop proof as the Worker",
+		async (shape) => {
+			const checkpoint = shape === "checkpoint";
+			const profile = { namespace: target.namespace };
+			const controllerUid = "sig-controller";
+			const podUid = "ready-pod";
+			const resources = [
+				{
+					...pvcIdentity,
+					kind: "Pod",
+					uid: podUid,
+					...(!checkpoint && { controllerUid }),
+				},
+				...["Service", "ServiceAccount", "Secret", "NetworkPolicy"].map(
+					(kind) => ({
+						...pvcIdentity,
+						kind,
+						uid: kind,
+					}),
+				),
+				...(!checkpoint
+					? [
+							{ ...pvcIdentity, kind: "Sandbox", uid: controllerUid },
+							pvcIdentity,
+						]
+					: []),
+			];
+			const removed = resources
+				.filter(({ kind }) => kind !== "PersistentVolumeClaim")
+				.map((resource) => ({
+					resource,
+					preconditions: {
+						uid: resource.uid,
+						resourceVersion: resource.resourceVersion,
+					},
+					absence: {
+						kind: resource.kind,
+						namespace: resource.namespace,
+						name: resource.name,
+					},
+				}));
+			const lastCheckpoint = { podUid, outcome: "pod_lost", sequence: 1 };
+			const restore = {
+				schemaVersion: 1,
+				podUid,
+				sequence: 1,
+				chainSha256: "a".repeat(64),
+			};
+			const receipt = {
+				...stopReceipt,
+				removed,
+				retainedPVC: checkpoint ? null : pvcIdentity,
+				...(checkpoint && { checkpoint: lastCheckpoint }),
+			};
+			const sourcePolicy = {
+				...lifecycle.source.policy,
+				...(checkpoint
+					? { workspaceCheckpoint: profile }
+					: { podController: "sig-core-v1.0.12" }),
+			};
+			await sql`update platform.session_sandbox_allocations set
+				workspace_storage=${checkpoint ? "checkpoint" : "pvc"}, checkpoint_state=${checkpoint ? sql.json({ profile }) : null},
+				resource_policy=${sql.json(sourcePolicy)}, resource_observation=${sql.json(
+					{
+						status: "stopped",
+						resources: checkpoint ? [] : [pvcIdentity],
+						sourceStop: receipt,
+					},
+				)}`;
+			await sql`update platform.outbox_items set payload=${sql.json({
+				lifecycle: {
+					...lifecycle,
+					source: {
+						...lifecycle.source,
+						policy: sourcePolicy,
+						observation: {
+							status: "ready",
+							resources,
+							...(checkpoint && { workspaceCheckpointRestore: restore }),
+						},
+					},
+					stopReceipt: receipt,
+					...(checkpoint && { checkpointDeletion: lastCheckpoint }),
+					deletionProgress: removed.map((entry) => ({
+						...entry,
+						schemaVersion: 1,
+						state: "absent",
+						deleteAttemptId: "fixture",
+						deleteAttempted: true,
+						deleteCallResult: "acknowledged",
+						sourceGeneration: 1,
+						resourceFence: 1,
+						managementFence: 1,
+					})),
+				},
+			})}`;
+			const actual = checkpoint
+				? (await store.dueCheckpointCandidates("")).candidates
+				: (await store.duePvcCandidates("")).candidates;
+			expect(actual).toMatchObject([{ sandboxId: target.sandboxId }]);
+			await prepareReaderTestDatabase();
+			const readerUrl = await loginTestReader();
+			const reader = postgres(readerUrl);
+			const preview = new PostgresSessionWorkspaceReclamationStoreV1(
+				readerUrl,
+				policy,
+				"deployment-owner",
+			);
+			try {
+				const planned = await preview.previewRetention([target.name]);
+				expect(checkpoint ? planned.checkpoint : planned.pvc).toEqual(actual);
+				const [record] =
+					await reader`select payload from platform_reclamation_read.outbox_items`;
+				if (!record) throw new Error("Expected stopped lifecycle projection");
+				const projected = record.payload.lifecycle.source;
+				expect(projected.policy).toEqual(
+					checkpoint
+						? { namespace: target.namespace, workspaceCheckpoint: true }
+						: {
+								namespace: target.namespace,
+								podController: "sig-core-v1.0.12",
+							},
+				);
+				if (checkpoint)
+					expect(projected.observation.workspaceCheckpointRestore).toEqual(
+						restore,
+					);
+			} finally {
+				await preview.close();
+				await reader.end();
+				await sql`alter role agent_infra_reclamation_ro nologin`;
+				await sql.unsafe(await dropRoleSql);
+			}
+		},
+	);
+
 	it("scans due PVCs under the deployment policy and resumes only its own frozen target", async () => {
 		await seedStoppedSandbox({
 			...target,

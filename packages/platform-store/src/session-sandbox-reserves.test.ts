@@ -8,6 +8,7 @@ import {
 } from "@agent-infra/model-catalog";
 import {
 	type ConversationExecutionAuthorityV1,
+	createAgentManagementV1,
 	createConversationExecutionUseCaseV1,
 	createConversationTaskAdmissionUseCaseV1,
 	decodeAgentConfigurationRecordV3,
@@ -46,6 +47,7 @@ import { workloadResourceConfigurationHashV1 } from "../../../apps/platform-work
 import { workloadSkillFixtureV1 } from "../../../tests/fixtures/workload-skill.js";
 import { catalogFixture } from "../../model-catalog/src/catalog.fixture.js";
 import { PostgresAgentConfigurationQueryV1 } from "./agent-configuration.query.js";
+import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
 import { migratePlatformDatabase } from "./migrate.js";
 import {
@@ -721,7 +723,9 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 		}
 	});
 
-	it("keeps the PVC bound until the same confirmed legacy Pi archive can replace it", async () => {
+	async function verifyLegacyArchive(
+		scenario: "resume" | "expire" | "expire-after-resume-request",
+	) {
 		const repository = "registry.example.test/runtime/pi";
 		await seedReserveAgent("pi", true, false, repository);
 		const created = await create(execution(null));
@@ -809,11 +813,11 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			stopReceipt,
 		};
 		await sql`update platform.session_sandbox_allocations set status='stopped',desired_state='stopped',resource_fence=2,
-			resource_observation=${sql.json(stopped)},resource_policy=${sql.json(sourcePolicy)} where conversation_id=${sessionId}`;
+		resource_observation=${sql.json(stopped)},resource_policy=${sql.json(sourcePolicy)} where conversation_id=${sessionId}`;
 		await sql`update platform.outbox_items set status='succeeded', payload=payload || ${sql.json({ lifecycle })} where scope_id=${sessionId}`;
 		await sql`insert into platform.conversation_audit_events(id,conversation_id,agent_id,actor_id,action,trace_id,request_id,occurred_at,details)
-			values('stopped-proof',${sessionId},'agent','user-a','conversation.sandbox.observed','trace','request',now()-interval '8 days',
-				${sql.json({ sandboxId: t.sandboxId, sessionGeneration: 1, resourceFence: 2, status: "stopped" })})`;
+		values('stopped-proof',${sessionId},'agent','user-a','conversation.sandbox.observed','trace','request',now()-interval '8 days',
+			${sql.json({ sandboxId: t.sandboxId, sessionGeneration: 1, resourceFence: 2, status: "stopped" })})`;
 		const profile = {
 			namespace: config.namespace,
 			templateImage: `${repository}@${imageDigest}`,
@@ -887,7 +891,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					agentId,
 				};
 				await sql`insert into platform.conversations (id,agent_id,actor_id,channel_id,status,session_generation,authorization_revision)
-					values (${otherSession},${agentId},${actorId},'web','ready',1,'user-1')`;
+				values (${otherSession},${agentId},${actorId},'web','ready',1,'user-1')`;
 				const state = {
 					profile,
 					archive: {
@@ -910,7 +914,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					},
 				};
 				await sql`insert into platform.session_sandbox_allocations (sandbox_id,conversation_id,agent_id,actor_id,principal_type,channel_id,session_generation,resource_name,workspace_scope,status,desired_state,resource_fence,resource_observation,checkpoint_state,created_at,updated_at)
-					values (${otherSandbox},${otherSession},${agentId},${actorId},'user','web',1,${otherName},${otherSandbox},'stopped','stopped',2,${sql.json(otherObservation)},${sql.json(state)},now(),now())`;
+				values (${otherSandbox},${otherSession},${agentId},${actorId},'user','web',1,${otherName},${otherSandbox},'stopped','stopped',2,${sql.json(otherObservation)},${sql.json(state)},now(),now())`;
 				const authorize =
 					(
 						token: string,
@@ -1025,7 +1029,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				retention.prepareArchivedPvcDeletion(intent, podUid),
 			).rejects.toThrow("UNCONFIRMED");
 			await sql`update platform.session_sandbox_allocations set resource_observation=jsonb_set(resource_observation,
-				'{sourceStop,retainedPVC,uid}', '"replacement-pvc"') where sandbox_id=${t.sandboxId}`;
+			'{sourceStop,retainedPVC,uid}', '"replacement-pvc"') where sandbox_id=${t.sandboxId}`;
 			expect(
 				await checkpoints.confirm(access, async () => true),
 			).toBeUndefined();
@@ -1045,6 +1049,61 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			await expect(
 				retention.prepareArchivedPvcDeletion(intent, wrongPod),
 			).rejects.toThrow("POD_CONFLICT");
+
+			const confirmedByOriginal = access;
+			await retention.releasePvcArchivePod(intent, podUid);
+			podUid = randomUUID();
+			await retention.authorizePvcArchiveCopy(intent, podUid);
+			access = { ...access, archivePodUid: podUid };
+			const readVersions = vi.fn(async () => true);
+			expect(
+				await checkpoints.confirm(confirmedByOriginal, readVersions),
+			).toBeUndefined();
+			expect(await checkpoints.confirm(access, readVersions)).toEqual({
+				outcome: "incomplete",
+			});
+			expect(readVersions).not.toHaveBeenCalled();
+			await expect(
+				retention.prepareArchivedPvcDeletion(intent, podUid),
+			).rejects.toThrow("UNCONFIRMED");
+			const copiedSource = {
+				kind: "full",
+				baseSequence: 0,
+				workspaceBytes: 5,
+				parts: [{ sizeBytes: 5, sha256 }],
+			} as const;
+			const limits = { maxPartBytes: 128, maxDeltas: 3, maxDeltaBytes: 256 };
+			expect(
+				await checkpoints.reserve(
+					access,
+					{ ...copiedSource, workspaceBytes: 6 },
+					limits,
+				),
+			).toEqual({ outcome: "conflict" });
+			expect(
+				await checkpoints.reserve(access, copiedSource, limits),
+			).toMatchObject({
+				outcome: "upload",
+				intent: {
+					parts: [{ objectRef: part.objectRef, stored: { version: "1" } }],
+				},
+			});
+			expect(await checkpoints.confirm(access, async () => false)).toEqual({
+				outcome: "incomplete",
+			});
+			await expect(
+				retention.prepareArchivedPvcDeletion(intent, podUid),
+			).rejects.toThrow("UNCONFIRMED");
+			expect(await checkpoints.confirm(access, readVersions)).toEqual({
+				outcome: "saved",
+				sequence: 1,
+			});
+			expect(readVersions).toHaveBeenCalledExactlyOnceWith([
+				expect.objectContaining({
+					objectRef: part.objectRef,
+					stored: expect.objectContaining({ version: "1" }),
+				}),
+			]);
 
 			await expect(retention.completePvcArchive(intent)).rejects.toThrow(
 				"UNCONFIRMED",
@@ -1073,6 +1132,93 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				),
 			).toBe(false);
 			expect(await checkpoints.isCurrent(access)).toBe(false);
+			if (scenario !== "resume") {
+				const executionId = "archive-history-execution";
+				await sql`insert into platform.conversation_executions (execution_id, conversation_id, agent_id, actor_id, channel_id, turn_id, status, session_generation, delivery_fence, authorization_revision, created_at, updated_at)
+				values (${executionId},${sessionId},'agent','user-a','web','archived-turn','completed',1,1,'agent-1',now(),now())`;
+				await sql`insert into platform.conversation_messages (message_id,conversation_id,actor_id,role,text,execution_id,status,created_at)
+				values ('archive-history-message',${sessionId},'user-a','user','retained history',${executionId},'submitted',now())`;
+				if (scenario === "expire-after-resume-request")
+					expect(
+						await sql.begin((tx) =>
+							requestSessionSandboxResume(tx, sessionId, new Date()),
+						),
+					).toBe(true);
+				const manager = new PostgresAgentManagementTransactionV1({
+					databaseUrl: database.databaseUrl,
+				});
+				try {
+					expect(
+						await createAgentManagementV1(manager).executeManagementCommand(
+							{
+								schemaVersion: 1,
+								command: "stop_agent",
+								agentId: t.agentId,
+								expectedRevision: 1,
+								idempotencyKey: "stop-archived-agent",
+								requestId: "stop-archived-agent",
+								traceId: "archive-stop",
+							},
+							{
+								schemaVersion: 1,
+								userId: "user-a",
+								accountStatus: "active",
+								organizationIds: [],
+								isAdministrator: false,
+							},
+						),
+					).toMatchObject({ outcome: "accepted" });
+				} finally {
+					await manager.close();
+				}
+				await sql`update platform.conversation_audit_events set occurred_at=now()-interval '91 days'
+				where id='stopped-proof' and conversation_id=${sessionId}`;
+				await sql`update platform.session_sandbox_allocations
+				set checkpoint_state=jsonb_set(checkpoint_state,'{cleanup}',${sql.json([
+					{
+						objectRef: "old-part",
+						sizeBytes: 1,
+						sha256,
+						stored: { version: "old-version" },
+					},
+				])})
+				where sandbox_id=${t.sandboxId}`;
+				const { candidates } = await retention.dueCheckpointCandidates("");
+				expect(candidates).toMatchObject([
+					{ sessionId, resourceFence: t.resourceFence },
+				]);
+				const [candidate] = candidates;
+				if (!candidate) throw new Error("Expected converted Session to expire");
+				await retention.prepareCheckpointExpiration(candidate);
+				const removed: string[] = [];
+				expect(
+					await checkpoints.cleanupPending({
+						async fenceUpload() {
+							return { version: "fence" };
+						},
+						async scan() {
+							return { objects: [], cursor: null };
+						},
+						async remove(objectRef, version) {
+							removed.push(`${objectRef}:${version}`);
+						},
+					}),
+				).toBe(true);
+				expect(removed.sort()).toEqual(
+					[`${part.objectRef}:1`, "old-part:old-version"].sort(),
+				);
+				expect(
+					await sql`select status from platform.conversations where id=${sessionId}`,
+				).toEqual([{ status: "unavailable" }]);
+				expect(
+					await sql`select text from platform.conversation_messages where conversation_id=${sessionId}`,
+				).toEqual([{ text: "retained history" }]);
+				expect(
+					await sql`select action from platform.audit_events where target_id=${sessionId}
+				and action='conversation.workspace.checkpoint.expiration.completed'`,
+				).toHaveLength(1);
+				return;
+			}
 			expect(
 				await sql.begin((tx) =>
 					requestSessionSandboxResume(tx, sessionId, new Date()),
@@ -1142,7 +1288,12 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 		} finally {
 			await Promise.all([checkpoints.close(), retention.close()]);
 		}
-	});
+	}
+
+	it.each(["resume", "expire", "expire-after-resume-request"] as const)(
+		"keeps the PVC bound until the same confirmed legacy Pi archive can replace it (%s)",
+		verifyLegacyArchive,
+	);
 	it.each([false, true])(
 		"admits a nonempty Pi restore and commits its observation (ready: %s)",
 		async (ready) => {

@@ -15,7 +15,10 @@ import {
 import type { Transaction } from "./conversation-execution-common.js";
 import postgres from "./observed-postgres.js";
 import { readApprovedWorkspaceCheckpointProfile } from "./workspace-checkpoint-profile.js";
-import { prepareWorkspaceCheckpointExpiration } from "./workspace-checkpoint-store.js";
+import {
+	prepareWorkspaceCheckpointExpiration,
+	releaseWorkspaceArchivePod,
+} from "./workspace-checkpoint-store.js";
 
 const started = "conversation.workspace.reclamation.started";
 const completed = "conversation.workspace.reclamation.completed";
@@ -29,6 +32,7 @@ type ArchiveIntent = {
 	readonly profile: WorkspaceCheckpointPodProfileV1;
 	readonly chargeApplicable: boolean;
 	readonly podUid?: string;
+	readonly confirmedPodUid?: string;
 };
 type WorkspaceTarget = Omit<
 	SessionWorkspaceReclamationTargetV1,
@@ -510,9 +514,7 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 			const row = await this.archiveState(tx, intent);
 			if (row.archive.phase !== "copy" || row.archive.podUid !== podUid)
 				throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
-			await tx`update platform.session_sandbox_allocations
-				set checkpoint_state=checkpoint_state #- '{archive,podUid}'
-				where sandbox_id=${intent.target.sandboxId}`;
+			await releaseWorkspaceArchivePod(tx, intent.target.sandboxId, podUid);
 		});
 	}
 
@@ -525,6 +527,7 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 				throw new Error("WORKSPACE_ARCHIVE_POD_CONFLICT");
 			if (
 				row.archive.result?.outcome !== "saved" ||
+				row.archive.confirmedPodUid !== row.archive.podUid ||
 				Number(row.sequence) !== intent.sequence
 			)
 				throw new Error("WORKSPACE_ARCHIVE_UNCONFIRMED");
@@ -547,7 +550,9 @@ export class PostgresSessionWorkspaceReclamationStoreV1
 			const row = await this.archiveState(tx, intent);
 			if (
 				row.archive.phase !== "delete" ||
+				!row.archive.podUid ||
 				row.archive.result?.outcome !== "saved" ||
+				row.archive.confirmedPodUid !== row.archive.podUid ||
 				Number(row.sequence) !== intent.sequence
 			)
 				throw new Error("WORKSPACE_ARCHIVE_UNCONFIRMED");

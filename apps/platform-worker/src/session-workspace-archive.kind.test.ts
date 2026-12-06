@@ -233,16 +233,32 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 				sessionGeneration: 1,
 				resourceFence: 2,
 			};
-			let intent = {
+			type FixtureArchive = NonNullable<
+				Awaited<
+					ReturnType<
+						Parameters<
+							typeof createSessionWorkspaceArchiver
+						>[0]["store"]["readPvcArchive"]
+					>
+				>
+			>;
+			let intent: FixtureArchive = {
 				target,
 				operationId,
 				profile,
 				phase: "copy",
 				sequence: 1,
 				chargeApplicable: false,
-				podUid: undefined as string | undefined,
-			} as const;
-			const release = vi.fn(async () => undefined);
+			};
+			const release = vi.fn(async () => {
+				const {
+					podUid: _pod,
+					confirmedPodUid: _confirmed,
+					result: _saved,
+					...unbound
+				} = intent;
+				intent = unbound;
+			});
 			const authorize = vi.fn(async () => undefined);
 			const unexpected = async () => {
 				throw new Error("Unexpected write after a read-only mount");
@@ -260,7 +276,10 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 					completePvcArchive: unexpected,
 				},
 				client,
-				profile,
+				profile: {
+					...profile,
+					initImage: `registry.example.test/worker@sha256:${"0".repeat(64)}`,
+				},
 				pvc,
 				policy,
 				serviceToken: "fixture-only-authentication-material",
@@ -291,9 +310,32 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 				{ timeout: 60_000, interval: 250 },
 			);
 			const retiredPodUid = originalPod.metadata?.uid;
-			intent = { ...intent, podUid: retiredPodUid };
+			const abandonedResult = {
+				...intent,
+				podUid: retiredPodUid,
+				confirmedPodUid: retiredPodUid,
+				result: { outcome: "saved" as const },
+			};
+			intent = abandonedResult;
 			await archiver.runOnce(signal);
-			expect(release).toHaveBeenCalledExactlyOnceWith(intent, retiredPodUid);
+			expect(release).toHaveBeenCalledExactlyOnceWith(
+				abandonedResult,
+				retiredPodUid,
+			);
+
+			const retryPod = await mountClaim();
+			authorize.mockClear();
+			await archiver.runOnce(signal);
+			expect(authorize).toHaveBeenCalledExactlyOnceWith(
+				intent,
+				retryPod.metadata?.uid,
+			);
+			expect(await pvc.read(name)).toMatchObject({ uid: original.uid });
+			await client.delete(retryPod);
+			await vi.waitFor(
+				async () => expect(await client.read("Pod", converter)).toBeNull(),
+				{ timeout: 60_000, interval: 250 },
+			);
 			await pvc.delete(target);
 			await vi.waitFor(async () => expect(await pvc.read(name)).toBeNull(), {
 				timeout: 60_000,

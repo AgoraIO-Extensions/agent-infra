@@ -52,6 +52,50 @@ AS $$
   ELSE 'null'::jsonb END;
 $$;
 --> statement-breakpoint
+CREATE OR REPLACE FUNCTION platform_reclamation_read.observation(value jsonb)
+RETURNS jsonb
+LANGUAGE sql IMMUTABLE STRICT
+SET search_path = pg_catalog
+AS $$
+  SELECT CASE WHEN jsonb_typeof(value) = 'object' THEN
+    (SELECT coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
+    FROM jsonb_each(CASE WHEN jsonb_typeof(value) = 'object' THEN value ELSE '{}'::jsonb END)
+    WHERE key = 'status'
+      AND jsonb_typeof(value) IN ('string', 'number', 'boolean', 'null'))
+    -- Keep malformed field presence as JSON null so Core rejects it without seeing its contents.
+    || CASE WHEN value ? 'failureCode' THEN jsonb_build_object('failureCode',
+      platform_reclamation_read.scalar(value->'failureCode')) ELSE '{}'::jsonb END
+    || jsonb_build_object('resources', CASE WHEN jsonb_typeof(value->'resources') = 'array' THEN (
+      SELECT coalesce(jsonb_agg(platform_reclamation_read.identity(item) ORDER BY ord), '[]'::jsonb)
+      FROM jsonb_array_elements(value->'resources') WITH ORDINALITY AS e(item, ord)
+    ) ELSE 'null'::jsonb END)
+    || CASE WHEN value ? 'sourceStop' THEN jsonb_build_object('sourceStop', platform_reclamation_read.stop_receipt(value->'sourceStop')) ELSE '{}'::jsonb END
+    || CASE WHEN value ? 'deletionProgress' THEN jsonb_build_object('deletionProgress', platform_reclamation_read.deletion_progress(value->'deletionProgress')) ELSE '{}'::jsonb END
+    || CASE WHEN value ? 'workspaceCheckpointRestore' THEN jsonb_build_object('workspaceCheckpointRestore', (
+      SELECT CASE WHEN value->'workspaceCheckpointRestore' = projected THEN projected ELSE 'null'::jsonb END
+      FROM (
+        SELECT coalesce(jsonb_object_agg(e.key, e.value), '{}'::jsonb) AS projected
+        FROM jsonb_each(CASE WHEN jsonb_typeof(value->'workspaceCheckpointRestore') = 'object'
+          THEN value->'workspaceCheckpointRestore' ELSE '{}'::jsonb END) AS e
+        WHERE (e.key = 'schemaVersion' AND e.value = '1'::jsonb)
+           OR (e.key = 'sequence' AND jsonb_typeof(e.value) = 'number')
+           OR (e.key = 'podUid' AND jsonb_typeof(e.value) = 'string')
+           OR (e.key = 'chainSha256' AND e.value #>> '{}' ~ '^[a-f0-9]{64}$')
+      ) restore
+    )) ELSE '{}'::jsonb END
+    || CASE WHEN value ? 'workspaceSnapshot' THEN jsonb_build_object('workspaceSnapshot', (
+      SELECT CASE WHEN value->'workspaceSnapshot' = projected THEN projected ELSE 'null'::jsonb END
+      FROM (
+        SELECT coalesce(jsonb_object_agg(e.key, e.value), '{}'::jsonb) AS projected
+        FROM jsonb_each(CASE WHEN jsonb_typeof(value->'workspaceSnapshot') = 'object'
+          THEN value->'workspaceSnapshot' ELSE '{}'::jsonb END) AS e
+        WHERE e.key IN ('podUid', 'imageDigest', 'outcome', 'attempt', 'durationMs')
+          AND jsonb_typeof(e.value) IN ('string', 'number', 'boolean', 'null')
+      ) snapshot
+    )) ELSE '{}'::jsonb END
+  ELSE 'null'::jsonb END;
+$$;
+--> statement-breakpoint
 CREATE OR REPLACE VIEW platform_reclamation_read.allocations WITH (security_barrier = true) AS
 SELECT a.session_generation, a.resource_fence, a.agent_id, a.conversation_id, a.sandbox_id,
        a.resource_name, a.status, a.desired_state,
@@ -83,7 +127,9 @@ SELECT id, scope_type, scope_id, operation, status, lease_owner, updated_at,
            'policy', CASE WHEN nullif(payload #> '{lifecycle,source,policy}', 'null') IS NOT NULL
              THEN jsonb_build_object('namespace', platform_reclamation_read.scalar(payload #> '{lifecycle,source,policy,namespace}'))
                || CASE WHEN nullif(payload #> '{lifecycle,source,policy,workspaceCheckpoint}', 'null') IS NOT NULL
-                 THEN '{"workspaceCheckpoint":true}'::jsonb ELSE '{}'::jsonb END END,
+                 THEN '{"workspaceCheckpoint":true}'::jsonb ELSE '{}'::jsonb END
+               || CASE WHEN payload #>> '{lifecycle,source,policy,podController}' = 'sig-core-v1.0.12'
+                 THEN '{"podController":"sig-core-v1.0.12"}'::jsonb ELSE '{}'::jsonb END END,
            'observation', platform_reclamation_read.observation(payload #> '{lifecycle,source,observation}'),
            'deployment', CASE WHEN nullif(payload #> '{lifecycle,source,deployment}', 'null') IS NOT NULL THEN true END,
            'modelProjection', CASE WHEN nullif(payload #> '{lifecycle,source,modelProjection}', 'null') IS NOT NULL THEN true END

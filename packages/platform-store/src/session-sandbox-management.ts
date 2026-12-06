@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
 	type AgentManagementWritePlanV1,
 	parseSessionSandboxBindingV1,
@@ -43,8 +44,16 @@ export async function persistSessionSandboxManagementIntents(
 			status: string;
 			resource_policy: SessionSandboxSourceV1["policy"];
 			resource_observation: SessionSandboxSourceV1["observation"];
+			archive_stop_receipt: SessionSandboxLifecycleV1["stopReceipt"];
 		}>(
-			sql`select * from platform.session_sandbox_allocations where conversation_id = ${id}
+			sql`select a.*,
+				case when workspace_storage='checkpoint' and status='stopped' and desired_state='stopped'
+					and checkpoint_state #>> '{archivedSource,resourceFence}' = resource_fence::text
+					and checkpoint_state #>> '{archivedSource,sequence}' = checkpoint_state #>> '{current,sequence}'
+					and resource_observation->>'status'='stopped' and resource_observation->'resources'='[]'::jsonb
+					and resource_observation->'sourceStop' = checkpoint_state #> '{archivedSource,observation,sourceStop}'
+					then resource_observation->'sourceStop' end as archive_stop_receipt
+				from platform.session_sandbox_allocations a where conversation_id = ${id}
 				and not coalesce(checkpoint_state ? 'archive', false) for update`,
 		);
 		if (!row) continue; // Preserve the in-flight archive or an unallocated historical Session.
@@ -79,6 +88,30 @@ export async function persistSessionSandboxManagementIntents(
 		if (intents.length > 1)
 			throw new Error("Ambiguous original Sandbox intent");
 		const intent = intents[0];
+		const previous = intent?.payload.lifecycle;
+		if (
+			plan.state.desiredState === "stopped" &&
+			intent &&
+			previous &&
+			!previous.preparation &&
+			row.archive_stop_receipt?.retainedPVC &&
+			isDeepStrictEqual(row.archive_stop_receipt, previous.stopReceipt)
+		) {
+			// The archive already proved the stopped Session has no resources.
+			// Preserve that fence and its original stop time for expiry.
+			if (intent.status !== "succeeded" || previous.resumeRequested) {
+				await transaction.execute(sql`update platform.outbox_items set status='succeeded',
+					payload=jsonb_set(payload,'{lifecycle,resumeRequested}','false'),
+					lease_owner=null, lease_expires_at=null, updated_at=${plan.outboxIntent.occurredAt.toISOString()}
+					where id=${intent.id}`);
+				await transaction.execute(
+					sql`select pg_advisory_xact_lock(hashtextextended('session-sandbox:deployment-budget', 0))`,
+				);
+				await transaction.execute(sql`update platform.session_sandbox_resource_charges set compute_released=true
+					where sandbox_id=${sandbox.sandboxId} and not released and not compute_released`);
+			}
+			continue;
+		}
 		const next = planSessionSandboxManagementTransitionV1({
 			plan,
 			status: row.status,
@@ -90,7 +123,7 @@ export async function persistSessionSandboxManagementIntents(
 				deployment: intent?.payload.deployment ?? null,
 				modelProjection: intent?.payload.modelProjection ?? null,
 			},
-			previous: intent?.payload.lifecycle ?? null,
+			previous: previous ?? null,
 			sourceSnapshot: intent?.payload.sourceSnapshot,
 			originalIntent:
 				intent &&
