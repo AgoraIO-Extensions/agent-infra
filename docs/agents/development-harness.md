@@ -98,7 +98,8 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
     随所在卡点的发现一起发：open Agent PR 的 `pr-<n>` 卡点并入该 PR 的发现，`deploy-<目标>` 随部署链发现，其他卡点发给等待它的会话。
   - `deploy-<目标>` 记下登记它的会话（`CODEX_THREAD_ID`）和登记时的 `--issue`。部署链失败只通知这个会话，失败的运行变化时再通知；
     它不负责任何未关闭 Issue（例如派出的发布 Agent）时，通知登记时那个 Issue 的负责会话；那个会话也不在时，通知最早用
-    `deployed:<目标>:*` 等这个目标的 Issue 的负责会话。其他等待方只在卡点解除时被叫回。
+    `deployed:<目标>:*` 等这个目标的 Issue 的负责会话；更早登记、没有记下这两项的卡点，再退到第一个等待 Issue 的负责会话。
+    其他等待方只在卡点解除时被叫回。
   - 其他卡点按登记时声明的等待条件（`--wait`）复查：`pr:<n>`（只指本仓库的 PR，其他仓库的 PR 用 `event`）与 `pr-<n>` 同样判断，
     `deployed:<目标>:<PR>` 在目标最近一次成功 deploy 的 Release Receipt 源提交包含该 PR 的合入提交时（accept、回执未知或 PR 未合入都不算），
     `issue:<n>` 在 Issue 关闭时、`blocker:<key>` 在另一个卡点解除时标为 resolved。等部署的 Issue 用 `deployed:`，不挂在 `deploy-<目标>` 上。人工事项与 `event` 到复查时间（`--check-at`，

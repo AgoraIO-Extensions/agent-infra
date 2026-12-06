@@ -277,15 +277,20 @@ test("the last successful deploy reports the version and source its receipt reco
 		}).deployed;
 	assert.deepEqual(
 		write(
-			`2026-12-02T05:00:00Z bootstrap\n2026-12-02T05:10:00Z {"slot":"p1","revision":7,"sourceSha":"${sourceSha}","passed":true}`,
+			`2026-12-02T05:00:00Z bootstrap\n2026-12-02T05:10:00Z {"slot":"p1","command":"deploy","passed":true,"revision":7,"sourceSha":"${sourceSha}","logParts":1}`,
 		),
 		{ run: 30, version: null, sourceSha, revision: 7, receipt: "job 5 回读" },
 	);
 	// A run that only prepared a replacement wrote no business resources.
-	assert.deepEqual(write('2026-12-02T05:10:00Z {"slot":"p1"}'), {
-		run: 30,
-		unknown: "运行 30 的写入 job 没有已通过的回读",
-	});
+	assert.deepEqual(
+		write(
+			`2026-12-02T05:10:00Z {"slot":"p1","command":"deploy","state":"replacement-prepared","namespace":"agent-infra-p1","namespaceUid":"u","sourceSha":"${sourceSha}","passed":true}`,
+		),
+		{
+			run: 30,
+			unknown: "运行 30 的写入 job 没有已通过的回读",
+		},
+	);
 	assert.deepEqual(
 		targetStatus("p1", { api: fakeApi(), receipts: noReceipts, now }).deployed,
 		{ unknown: "没有成功的 deploy 运行" },

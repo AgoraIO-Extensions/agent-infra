@@ -218,8 +218,9 @@ function pullFinding(pull, context, now, { blocker, diagnosis } = {}) {
 // registrarSessions() is who hears about a failing deploy chain: the session
 // that registered the blocker when it owns an open Issue, otherwise (a
 // dispatched Agent owns none) the owner of the Issue it registered it for,
-// otherwise the owner of the first Issue waiting for a PR to reach that target
-// (`deployed:`), so a broken chain always reaches someone who waits on it.
+// then the owner of the first Issue waiting for a PR to reach that target
+// (`deployed:`), and for a record from before registrars were kept, the owner
+// of the first Issue waiting on it, so a broken chain always reaches someone.
 function registrarSessions(record, context) {
 	const live = (id) => ["active", "idle"].includes(context.sessionStatus(id));
 	const owning = Object.values(context.owners).some(
@@ -227,11 +228,13 @@ function registrarSessions(record, context) {
 	);
 	if (record.session && owning && live(record.session)) return [record.session];
 	const target = record.key.slice("deploy-".length);
-	const candidates = [
+	const owner = [
 		record.registeredFor,
 		...context.deployWaiters(target),
-	].map((issue) => context.owners[issue]?.session);
-	const owner = candidates.find((id) => id && live(id));
+		...(record.waiting ?? []),
+	]
+		.map((issue) => context.owners[issue]?.session)
+		.find((id) => id && live(id));
 	return owner ? [owner] : [];
 }
 
