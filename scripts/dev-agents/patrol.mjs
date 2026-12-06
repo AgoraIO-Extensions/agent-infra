@@ -35,6 +35,8 @@ import {
 	addNotice,
 	applyOwners,
 	blockerExpired,
+	builtinBlocker,
+	CHECK_HOURS,
 	codexHome,
 	codexQueue,
 	codexSessions,
@@ -47,6 +49,7 @@ import {
 	updateBlocker,
 	utcNow,
 	validAsk,
+	WAIT_CONDITIONS,
 } from "./state.mjs";
 
 export { codexHome, codexQueue };
@@ -221,8 +224,18 @@ function askFinding(record, ask, now) {
 	};
 }
 
-// unclassifiedWakeups() asks the owner of each older person blocker, once a
-// day, to register it with who, what and why, or to handle it itself.
+// The live sessions that own the Issues a blocker waits on.
+function ownerSessions(record, { owners, sessionStatus }) {
+	return new Set(
+		(record.waiting ?? [])
+			.map((issue) => owners[issue]?.session)
+			.filter((id) => ["active", "idle"].includes(sessionStatus(id))),
+	);
+}
+
+// unclassifiedWakeups() asks, once a day, the owner of each blocker the patrol
+// cannot check to declare it again: an older person's task without who, what
+// and why, or a blocker without a wait condition.
 export function unclassifiedWakeups(
 	records,
 	{ owners, sessionStatus, woken = {}, now },
@@ -230,21 +243,59 @@ export function unclassifiedWakeups(
 	const day = `${utcNow(now).slice(0, 10)}T00:00:00Z`;
 	const due = [];
 	for (const record of records) {
-		const sessions = new Set(
-			(record.waiting ?? [])
-				.map((issue) => owners[issue]?.session)
-				.filter((id) => ["active", "idle"].includes(sessionStatus(id))),
-		);
-		for (const session of sessions) {
+		for (const session of ownerSessions(record, { owners, sessionStatus })) {
 			const id = `${session}|unclassified-${record.key}|${day}`;
 			if (woken[id]) continue;
 			const issue = (record.waiting ?? [])[0] ?? "<n>";
+			const resolve = `处理完 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\``;
 			due.push({
 				id,
 				session,
 				key: record.key,
 				issues: record.waiting ?? [],
-				text: `巡检：卡点 ${record.key} 没有写明谁、做什么、为什么只能由人做，巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}\` 重新登记；不属于就自己处理，处理完 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\`。`,
+				text: record.key.startsWith("human-")
+					? `巡检：卡点 ${record.key} 没有写明谁、做什么、为什么只能由人做，巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}\` 重新登记；不属于就自己处理，${resolve}。`
+					: `巡检：卡点 ${record.key} 没有等待条件，巡检判断不了它何时解除，也不会推送给用户。用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --wait ${WAIT_CONDITIONS.join("|")}\` 补登记（event 加 \`--conclusion "<在等什么>"\`，可加 \`--check-at <ISO 时间>\`）；已不需要就${resolve}。`,
+			});
+		}
+	}
+	return due;
+}
+
+// checkWakeups() is pure: a person's task or an event that reached its check
+// time wakes the owners of the Issues waiting on it, at most once a day per
+// blocker, until it is resolved or declared again with a new check time.
+export function checkWakeups(
+	records,
+	{ owners, sessionStatus, woken = {}, now },
+) {
+	const day = CHECK_HOURS * 3_600_000;
+	const due = [];
+	for (const record of records) {
+		if (record.status === "resolved") continue;
+		const ask = record.key.startsWith("human-") ? validAsk(record.ask) : null;
+		const kind = ask ? "person" : record.wait?.kind;
+		if (kind !== "person" && kind !== "event") continue;
+		const checkAt =
+			Date.parse(record.checkAt ?? "") ||
+			Date.parse(record.updatedAt ?? record.claimedAt ?? "") + day;
+		if (!(now.getTime() >= checkAt)) continue;
+		const period = utcNow(
+			new Date(checkAt + Math.floor((now.getTime() - checkAt) / day) * day),
+		);
+		const what =
+			kind === "person"
+				? `人工事项：${ask.action}`
+				: `自然触发：${String(record.conclusion ?? "").slice(0, 200)}`;
+		for (const session of ownerSessions(record, { owners, sessionStatus })) {
+			const id = `${session}|check-${record.key}|${period}`;
+			if (woken[id]) continue;
+			due.push({
+				id,
+				session,
+				key: record.key,
+				issues: record.waiting ?? [],
+				text: `巡检：卡点 ${record.key} 到了复查时间（${what}）。本会话负责的 ${issueList(record.waiting ?? [])} 在等它。核对后：已满足就 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\`；仍在等就按原方式重新登记，并用 \`--check-at <ISO 时间>\` 写下次复查时间。`,
 			});
 		}
 	}
@@ -300,17 +351,15 @@ function blockerFinding(record, context, now) {
 		[...states, ...(expired.length ? [`expired:${record.claimedAt}`] : [])]
 			.sort()
 			.join(",");
-	// Only `pr-<number>` names a PR in this repository; other PR blockers (for
-	// example in the private deployment repository) are handled like global ones.
-	if (record.kind === "pr" && /^pr-\d+$/.test(key)) {
+	// Only `pr-<number>` names a PR in this repository; a PR elsewhere (for
+	// example in the private deployment repository) declares a wait condition.
+	if (/^pr-\d+$/.test(key)) {
 		const result = context.pullDiagnosis(Number(key.slice(3)));
-		if (result.state && result.state !== "OPEN")
-			return { resolve: `巡检：PR 已 ${result.state}` };
+		const resolved = pullResolution(result);
+		if (resolved) return { resolve: resolved };
 		const actionable = result.blockers.filter(
 			(item) => item.owner !== "github",
 		);
-		if (result.blockers.length === 0)
-			return { resolve: `巡检：没有阻塞项（${result.summary}）` };
 		if (actionable.length === 0) return null;
 		return {
 			key: `blocker-${key}`,
@@ -358,16 +407,39 @@ function blockerFinding(record, context, now) {
 		const cleared = !context.globalKeys.has(key);
 		return cleared ? { resolve: "巡检：条件已恢复" } : null;
 	}
-	if (expired.length === 0) return null;
-	return {
-		key: `blocker-${key}`,
-		state: withExpiry([]),
-		text: line(subject, expired, [
-			"在主会话中确认卡点是否仍存在，仍存在则重新登记排查",
-		]),
-		sessions,
-		human: false,
-	};
+	return null;
+}
+
+// pullResolution() says why a PR no longer blocks: it is merged or closed, or
+// its diagnosis has no blocker left. Blockers GitHub still has to settle (for
+// example mergeability being computed) keep it open.
+function pullResolution(result) {
+	if (result.state && result.state !== "OPEN")
+		return `巡检：PR 已 ${result.state}`;
+	if (result.blockers.length === 0)
+		return `巡检：没有阻塞项（${result.summary}）`;
+	return null;
+}
+
+// waitResolution() checks the wait condition a blocker declared. A person's
+// task and an event have no condition the patrol can read; their owners are
+// woken at the check time instead (checkWakeups).
+function waitResolution(record, context) {
+	const wait = record.wait;
+	if (wait.kind === "pr") {
+		const resolved = pullResolution(context.pullDiagnosis(wait.pr));
+		return resolved?.replace("巡检：PR", `巡检：PR #${wait.pr}`) ?? null;
+	}
+	if (wait.kind === "issue")
+		return context.issueOpen(wait.issue) === false
+			? `巡检：Issue #${wait.issue} 已关闭`
+			: null;
+	if (wait.kind === "blocker") {
+		const status = context.blockerStatus(wait.key);
+		if (status === undefined) return `巡检：卡点 ${wait.key} 已不存在`;
+		return status === "resolved" ? `巡检：卡点 ${wait.key} 已解除` : null;
+	}
+	return null;
 }
 
 function globalFindings(snapshot, activeSessions) {
@@ -445,6 +517,9 @@ export function evaluate(snapshot, now = new Date()) {
 		takingOver: (id) => !!id && (snapshot.takingOver?.has(id) ?? false),
 		pullDiagnosis: snapshot.pullDiagnosis,
 		deployStatus: snapshot.deployStatus,
+		issueOpen: snapshot.issueOpen ?? (() => undefined),
+		blockerStatus: (key) =>
+			(snapshot.blockers ?? []).find((record) => record.key === key)?.status,
 	};
 	const activeSessions = [
 		...new Set(
@@ -491,7 +566,19 @@ export function evaluate(snapshot, now = new Date()) {
 				else unclassified.push(record);
 				continue;
 			}
+			// A blocker without a wait condition goes back to its owner to declare
+			// one; it does not reach the user (ADR-0062).
+			if (!record.wait && !builtinBlocker(record.key)) {
+				unclassified.push(record);
+				continue;
+			}
 			try {
+				if (record.wait) {
+					const resolved = waitResolution(record, context);
+					if (resolved)
+						resolutions.push({ key: record.key, conclusion: resolved });
+					continue;
+				}
 				const result = blockerFinding(record, context, now);
 				if (result?.resolve)
 					resolutions.push({ key: record.key, conclusion: result.resolve });
@@ -1177,9 +1264,10 @@ export function shellNotifier(command) {
 	};
 }
 
-// ownershipIssues() lists the Issues whose owner a round needs: those in the
-// cache, those blockers wait on (unresolved, or resolved recently enough to
-// wake their waiters), and the primary Issue of each open Agent PR.
+// ownershipIssues() lists the Issues a round reads: those in the cache, those
+// blockers wait on (unresolved, or resolved recently enough to wake their
+// waiters), those an `issue:` wait condition names, and the primary Issue of
+// each open Agent PR.
 function ownershipIssues(cache, snapshot, now) {
 	const numbers = new Set(Object.keys(cache).map(Number));
 	for (const record of snapshot.blockers ?? []) {
@@ -1188,6 +1276,8 @@ function ownershipIssues(cache, snapshot, now) {
 			WAKE_WINDOW_HOURS;
 		if (record.status !== "resolved" || recent)
 			for (const issue of record.waiting ?? []) numbers.add(Number(issue));
+		if (record.status !== "resolved" && record.wait?.kind === "issue")
+			numbers.add(record.wait.issue);
 	}
 	for (const pull of snapshot.pulls ?? []) {
 		const primary = extractPrimaryIssueNumbers(pull.body);
@@ -1308,6 +1398,7 @@ export async function patrol({
 		// owners; without them, the cache as it is.
 		const owners = claims ? reconcileOwners(cache, claims, status) : null;
 		if (owners) snapshot.owners = owners.owners;
+		snapshot.issueOpen = (issue) => claims?.get(Number(issue))?.open;
 		const takeoverPath = join(dir, "patrol", "takeover.json");
 		let takeover = null;
 		let blocked = null;
@@ -1396,6 +1487,7 @@ export async function patrol({
 					[
 						...wakeups(blockers, options),
 						...unclassifiedWakeups(outcome.unclassified, options),
+						...checkWakeups(blockers, options),
 					],
 					{ dir, now, dryRun, run: codex.queue },
 				),

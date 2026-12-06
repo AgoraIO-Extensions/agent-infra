@@ -223,14 +223,13 @@ function snapshot() {
 }
 
 test("the patrol reports each kind of finding and routes it to its owner", () => {
-	const { findings, resolutions, evaluated, errors } = evaluate(
+	const { findings, resolutions, evaluated, errors, unclassified } = evaluate(
 		snapshot(),
 		now,
 	);
 	const byKey = Object.fromEntries(findings.map((item) => [item.key, item]));
 	assert.deepEqual(errors, []);
 	assert.deepEqual(Object.keys(byKey).sort(), [
-		"blocker-deploy-4519-cold-start",
 		"blocker-deploy-p1",
 		"blocker-pr-50",
 		"deploy-production",
@@ -261,15 +260,12 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 	assert.deepEqual(byKey["blocker-pr-50"].sessions, [ACTIVE]);
 	assert.equal(byKey["blocker-pr-50"].human, false);
 	assert.equal(byKey["blocker-deploy-p1"].state, "chain-failed:77");
-	assert.equal(
-		byKey["blocker-deploy-4519-cold-start"].state,
-		`expired:${hoursAgo(3)}`,
+	// Blockers without a built-in key or a wait condition go back to their
+	// owners to declare one, instead of timing out.
+	assert.deepEqual(
+		unclassified.map((item) => item.key),
+		["pr-connector-453", "deploy-4519-cold-start"],
 	);
-	assert.match(
-		byKey["blocker-deploy-4519-cold-start"].text,
-		/排查者 verifier 已超时未更新/,
-	);
-	assert.deepEqual(byKey["blocker-deploy-4519-cold-start"].sessions, [ACTIVE]);
 	assert.equal(byKey["deploy-production"].state, "cancelled:88");
 	assert.equal(byKey["deploy-production"].human, true);
 	assert.equal(byKey.disk.human, true);
@@ -1304,12 +1300,11 @@ test("only a person's task goes to the user, and an older one goes back to its o
 	);
 	assert.deepEqual(
 		first.unclassified.map((item) => item.key),
-		["human-4988"],
+		["human-4988", "acs-4539-environment"],
 	);
-	// An expired custom blocker with no live waiter no longer goes to the user.
+	// A blocker without a wait condition does not reach the user.
 	assert.equal(
-		first.findings.find((item) => item.key === "blocker-acs-4539-environment")
-			?.human ?? false,
+		first.findings.some((item) => item.key.includes("acs-4539-environment")),
 		false,
 	);
 	assert.ok(first.evaluated.includes("asks"));
@@ -1330,6 +1325,7 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		now,
 	};
 	const due = unclassifiedWakeups(first.unclassified, options);
+	// #104 has no owner, so acs-4539-environment wakes nobody here.
 	assert.deepEqual(
 		due.map((item) => [item.session, item.key]),
 		[[ACTIVE, "human-4988"]],
