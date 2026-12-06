@@ -168,11 +168,10 @@ export function sessionStatus(id, sessions, now = new Date()) {
 		: "active";
 }
 
-// A lost session can no longer work: archived, gone from disk or blocked.
 // A lost session is gone for good and gets a takeover. A session blocked by
 // the service is only reported to the user, who decides what to do.
 const isLost = (status) => status === "gone";
-const LOST_REASON = { blocked: "已被服务端封禁", gone: "已归档或找不到" };
+const LOST_REASON = { gone: "已归档或找不到" };
 const issueList = (issues) => issues.map((issue) => `#${issue}`).join("、");
 
 const line = (subject, problems, next) =>
@@ -404,7 +403,9 @@ function blockerFinding(record, context, now) {
 				actionable.map((item) => item.next.replace(/。$/, "")),
 			),
 			sessions,
-			human: actionable.some((item) => item.owner === "user"),
+			// Only a registered person's task goes to the user (ADR-0062); the
+			// waiting session registers one when a step needs the user.
+			human: false,
 		};
 	}
 	const target = key.slice("deploy-".length);

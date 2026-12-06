@@ -416,4 +416,41 @@ test("notify hands a message to the owning session, or keeps it as a notice", ()
 			() => notifyOwner(4666, " ", { from, dir, send: () => true }),
 			/STATE_NOTIFY_EMPTY/,
 		);
+		// Two fallbacks in the same second are both kept.
+		const fail = () => "codex queue 退出码 1";
+		const second = new Date("2026-12-06T05:00:00Z");
+		notifyOwner(4666, "第一条", { from, dir, now: second, send: fail });
+		notifyOwner(4666, "第二条", { from, dir, now: second, send: fail });
+		assert.deepEqual(
+			takeNotices(target, { dir }).map((item) => item.text.split("] ")[1]),
+			["第一条", "第二条"],
+		);
+		// The sender is the calling Codex session.
+		const previous = process.env.CODEX_THREAD_ID;
+		process.env.CODEX_THREAD_ID = from;
+		try {
+			assert.match(
+				notifyOwner(4666, "默认发送方", {
+					dir,
+					send: (s, m) => {
+						sent.push([s, m]);
+						return true;
+					},
+				}).session,
+				/^1{8}-/,
+			);
+			assert.match(sent.at(-1)[1], /^\[来自会话 2{8}-/);
+			assert.throws(
+				() =>
+					notifyOwner(4666, "冒充", { from: target, dir, send: () => true }),
+				/STATE_NOTIFY_FROM_MISMATCH/,
+			);
+		} finally {
+			if (previous === undefined) delete process.env.CODEX_THREAD_ID;
+			else process.env.CODEX_THREAD_ID = previous;
+		}
+		assert.throws(
+			() => notifyOwner(4666, "x", { from: "bad id!", dir, send: () => true }),
+			/STATE_NOTIFY_FROM_INVALID/,
+		);
 	}));

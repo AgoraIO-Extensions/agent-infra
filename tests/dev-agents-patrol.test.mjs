@@ -1346,7 +1346,7 @@ test("a main session's rules follow main at most every ten minutes", () =>
 			},
 			changed: (_root, from, to) => (from === to ? [] : files),
 		});
-		const first = refreshRules("/lane", options(now));
+		const first = refreshRules("/checkout", options(now));
 		assert.equal(refreshed, 1);
 		assert.equal(
 			first,
@@ -1354,18 +1354,18 @@ test("a main session's rules follow main at most every ten minutes", () =>
 		);
 		// Within ten minutes nothing is checked.
 		assert.equal(
-			refreshRules("/lane", options(new Date(now.getTime() + 9 * 60_000))),
+			refreshRules("/checkout", options(new Date(now.getTime() + 9 * 60_000))),
 			"",
 		);
 		assert.equal(refreshed, 1);
 		// Later, an unchanged head or a change outside the rules says nothing.
 		const later = new Date(now.getTime() + 11 * 60_000);
 		assert.equal(
-			refreshRules("/lane", { ...options(later), refresh: () => {} }),
+			refreshRules("/checkout", { ...options(later), refresh: () => {} }),
 			"",
 		);
 		head = "c".repeat(40);
-		const other = refreshRules("/lane", {
+		const other = refreshRules("/checkout", {
 			...options(new Date(later.getTime() + 11 * 60_000), []),
 			refresh: () => {
 				head = "d".repeat(40);

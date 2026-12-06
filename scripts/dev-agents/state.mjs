@@ -4,6 +4,7 @@
 // directory is outside the repository and holds redacted text only.
 
 import { execFileSync, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -342,8 +343,10 @@ export function validAsk(ask) {
 	return { who, action, reason };
 }
 
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
+
 function noticePath(dir, session) {
-	if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(String(session ?? "")))
+	if (!SESSION_ID.test(String(session ?? "")))
 		throw new Error(`STATE_SESSION_INVALID: ${session}`);
 	return join(dir, "notices", `${session}.json`);
 }
@@ -397,21 +400,36 @@ export function userAsks(session, { dir = stateDir() } = {}) {
 export function notifyOwner(
 	issue,
 	text,
-	{ from, dir = stateDir(), now = new Date(), send = codexQueue() } = {},
+	{
+		from = process.env.CODEX_THREAD_ID,
+		dir = stateDir(),
+		now = new Date(),
+		send = codexQueue(),
+	} = {},
 ) {
 	const number = issueNumber(issue);
+	// The sender is the calling session: a Codex session cannot name another.
+	const self = process.env.CODEX_THREAD_ID;
+	if (!SESSION_ID.test(String(from ?? "")))
+		throw new Error(`STATE_NOTIFY_FROM_INVALID: ${from}`);
+	if (self && from !== self)
+		throw new Error(`STATE_NOTIFY_FROM_MISMATCH: 本会话是 ${self}`);
 	if (!String(text ?? "").trim()) throw new Error("STATE_NOTIFY_EMPTY");
 	assertRedacted(text);
 	const target = readJson(join(dir, "owners.json"), {})[number]?.session;
 	if (!target) throw new Error(`STATE_OWNER_MISSING: #${number} 没有负责会话`);
 	if (from && target === from)
 		throw new Error(`STATE_NOTIFY_SELF: #${number} 由本会话负责`);
-	const message = `[来自会话 ${from || "未知"}，关于 #${number}] ${text}`;
+	const message = `[来自会话 ${from}，关于 #${number}] ${text}`;
 	const outcome = UUID.test(target) ? send(target, message) : "不是 Codex 会话";
 	if (outcome === true) return { delivered: "queue", session: target };
 	addNotice(
 		target,
-		{ key: `notify-${utcNow(now)}`, state: "notify", text: message },
+		{
+			key: `notify-${utcNow(now)}-${randomUUID().slice(0, 8)}`,
+			state: "notify",
+			text: message,
+		},
 		{ dir, now },
 	);
 	return { delivered: "notice", session: target, error: String(outcome) };
@@ -492,7 +510,7 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
                                                             登记人工事项；只有这四种原因可以等人，巡检会推送给用户
   state.mjs blocker update <key> <located|waiting|resolved> [--conclusion <text>]
   state.mjs blocker list
-  state.mjs notify <issue> <text> --from <本会话 ID>          把消息交给该 Issue 的负责会话（代替会话间消息工具）`;
+  state.mjs notify <issue> <text> [--from <本会话 ID>]        把消息交给该 Issue 的负责会话（代替会话间消息工具；默认取 CODEX_THREAD_ID）`;
 
 function option(args, name) {
 	const index = args.indexOf(name);
@@ -553,7 +571,7 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 	else if (command === "notify")
 		out(
 			JSON.stringify(
-				notifyOwner(params[0], params.slice(1).join(" "), { from }),
+				notifyOwner(params[0], params.slice(1).join(" "), from ? { from } : {}),
 			),
 		);
 	else {

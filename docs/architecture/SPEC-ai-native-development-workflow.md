@@ -91,9 +91,9 @@ GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 本仓库不适用要求后台 implementer/merger subagent、无人值守修复或自动合并的通用开发 skill。
 例外是仓库 `.codex/agents/` 定义的四个 Codex Agent：它们由人发起的主会话派出，按
 [ADR-0059](../adr/0059-repository-codex-agents-guarded-by-hooks.md) 的边界工作，评审 Agent 按
-[§9](#9-合并) 执行原生合入。主会话失效（已归档、找不到或被服务端封禁）时，用户执行 `/deliver setup` 登记的巡检
+[§9](#9-合并) 执行原生合入。主会话失效（已归档或找不到）时，用户执行 `/deliver setup` 登记的巡检
 heartbeat 为它开出的接替会话视同由人发起的主会话：它沿用原会话的 goal，按 [§5.3](#53-issue-认领与交接) 交接认领原会话负责的
-Issue，不扩大范围（2026-12-05 负责人确认，#5175）。其他例外必须先更新本 Spec 并取得负责人确认；skill 的默认行为
+Issue，不扩大范围（2026-12-05 负责人确认，#5175）。被服务端封禁的主会话不接替，巡检只提示用户（#5226）。其他例外必须先更新本 Spec 并取得负责人确认；skill 的默认行为
 不能改变本仓库的 Issue → 实现与验证 → PR 流程。
 
 ## 7. Pull Request
