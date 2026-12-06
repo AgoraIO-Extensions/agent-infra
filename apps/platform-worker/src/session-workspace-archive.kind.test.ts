@@ -299,12 +299,12 @@ it.skipIf(process.env.WORKSPACE_RETENTION_KIND_TEST !== "1")(
 				const archiver = createSessionWorkspaceArchiver({
 					store: archives,
 					client: converterClient,
+					pvc,
 					admission: {
 						profile: {
 							...profile,
 							initImage: `registry.example.test/worker@sha256:${"0".repeat(64)}`,
 						},
-						pvc,
 						policy,
 						serviceToken,
 					},
