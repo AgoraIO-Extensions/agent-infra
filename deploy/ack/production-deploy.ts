@@ -1260,7 +1260,7 @@ function preparation(context: Context) {
 		manifest,
 		measurementTuples,
 		releaseScoped: checked.releaseScoped,
-		async finish(admitMeasurement: () => void, verifiedPlan?: Receipt) {
+		finish(admitMeasurement: () => void) {
 			if (!current || !retained) {
 				if (!context.env.AGENT_INFRA_RELAY_KEY_FILE)
 					throw new DeployError("DEPLOY_PREFLIGHT_RELAY_MISSING", "preflight needs its protected Relay key");
@@ -1271,16 +1271,12 @@ function preparation(context: Context) {
 					"--filter", "@agent-infra/platform-worker...", "--filter", "@agent-infra/model-catalog..."], { env, cwd });
 				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "--filter", "@agent-infra/model-catalog...", "run", "build"], { env, cwd });
 				if (!profilesMatch) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
-				const admitProtectedMeasurement = async () => {
-					admitMeasurement();
-				if (!context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE) await bindProductionMeasurement(context, measurementTuples, verifiedPlan);
-				};
 				if (!current) {
-					await admitProtectedMeasurement();
+					admitMeasurement();
 					required(context, "template preflight", ["preflight"]);
-			}
+				}
 				if (!profilesMatch || !status().retained) {
-					await admitProtectedMeasurement();
+					admitMeasurement();
 					required(context, "retained capacity preflight", ["preflight-retained"]);
 				}
 				checked = status();
@@ -2595,11 +2591,13 @@ async function apply(context: Context): Promise<void> {
 			context.env.AGENT_INFRA_DEPLOY_APPROVAL_FILE = approvalFile;
 			const preflight = preparation(context);
 			const verifiedPlan = readProductionMeasurementPlan(context, true);
-			if (verifiedPlan?.preflightReconcileOnly) {
-				context.receipt.preflightReconcileOnly = true;
+			if (verifiedPlan?.preflightReconcileOnly) context.receipt.preflightReconcileOnly = true;
+			// Reconcile the bound originals before any baseline write, even when Plan observed success.
+			if (!preflight.ready || verifiedPlan?.preflight === "required" || verifiedPlan?.preflightReconcileOnly) {
 				admitWrite(true);
 				await bindProductionMeasurement(context, preflight.measurementTuples, verifiedPlan);
-				throw new DeployError("DEPLOY_PREFLIGHT_RECONCILE_ONLY", "deployment is outside this recovery Plan");
+				if (verifiedPlan?.preflightReconcileOnly)
+					throw new DeployError("DEPLOY_PREFLIGHT_RECONCILE_ONLY", "deployment is outside this recovery Plan");
 			}
 			const history = await historyReceiptVerifier(context, preflight.manifest);
 			let fullManifest: string | undefined;
@@ -2624,7 +2622,7 @@ async function apply(context: Context): Promise<void> {
 				admitWrite(pending);
 				baseline.confirm();
 			};
-			await preflight.finish(() => beforeWrite(true), verifiedPlan);
+			preflight.finish(() => beforeWrite(true));
 			const measured = context.receipt.preflight === "measured";
 			// Fresh measurements supply evidence for preparing the publication checked by the full gate.
 			const resultPublished = await preflight.publish(diff, () => beforeWrite(measured));

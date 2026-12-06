@@ -261,7 +261,7 @@ type Readback = { observed?: OriginalObservation; cleanup?: string; cleanupPendi
 
 type OriginalAction = { kind: "ready" | "unknown" | "failed" } |
 	{ kind: "probe"; actual: SubmissionIdentity; observed: OriginalObservation } |
-	{ kind: "measurement"; submission: NonNullable<PreflightAttempt["submission"]>; readback: Readback };
+	{ kind: "success" | "observation"; submission: NonNullable<PreflightAttempt["submission"]>; readback: Readback };
 
 function originalAction(attempt: PreflightAttempt, read: (attempt: PreflightAttempt, retire: boolean) => Readback,
 	phase: "plan" | "apply"): OriginalAction {
@@ -272,7 +272,9 @@ function originalAction(attempt: PreflightAttempt, read: (attempt: PreflightAtte
 	if (attempt.preSubmitFailure || submission?.cleanup) return { kind: "ready" };
 	if (submission) {
 		const readback = read(attempt, phase === "apply" && !!submission.evidence);
-		return { kind: "measurement", submission, readback };
+		if (readback.cleanup || readback.cleanupPending || readback.observed?.success)
+			return { kind: "success", submission, readback };
+		if (readback.observed) return { kind: "observation", submission, readback };
 	}
 	if (receiverProbe && !receiverProbe.denialSha256) {
 		const { observed } = read(attempt, false);
@@ -303,17 +305,21 @@ export async function reconcileProductionPreflightBatch(input: {
 		const read = (original: PreflightAttempt, retire: boolean) => input.read(tuple, original, retire);
 		if (phase === "plan") {
 			const action = originalAction(attempt, read, phase);
-			if (action.kind === "probe") {
-				canRecover = true;
-				unresolved ??= "original-unknown";
-			}
-			if (action.kind === "failed") unresolved = "original-failed";
-			if (action.kind === "unknown") unresolved ??= "original-unknown";
-			if (action.kind === "measurement") {
-				const { observed, cleanup, cleanupPending } = action.readback;
-				if (cleanup || cleanupPending || observed?.success || observed?.status === "failed" ||
-					observed?.status === "cancelled") canRecover = true;
-				else unresolved ??= "original-unknown";
+			switch (action.kind) {
+				case "probe":
+				case "observation":
+					unresolved ??= "original-unknown";
+					canRecover = true;
+					break;
+				case "success":
+					canRecover = true;
+					break;
+				case "failed":
+					unresolved = "original-failed";
+					break;
+				case "unknown":
+					unresolved ??= "original-unknown";
+					break;
 			}
 		} else {
 			const state = await reconcileOriginalMeasurement(input.appDirectory, tuple, attempt, store, read);
@@ -347,7 +353,7 @@ export async function reconcileOriginalMeasurement(
 			{ hostSessionRef: observed.hostSessionRef, evidenceSha256 }, terminal);
 		return terminal && terminal.outcome !== "completed" ? "failed" : "unknown";
 	}
-	if (action.kind !== "measurement") return action.kind;
+	if (!("submission" in action)) return action.kind;
 	const { submission, readback } = action;
 	if (readback.cleanup) {
 		await store.recordCleanupEvidence(tuple, submission.ref, readback.cleanup);

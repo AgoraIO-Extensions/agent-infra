@@ -515,7 +515,9 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 				const submission = original?.submission;
 				if (submission?.ref !== previousSubmissionRef || hasUnknownRange(records, tuple))
 					return { result: lookup(records, key, tuple) };
-				assert(record && original && submission.accepted && (!submission.terminal || submission.terminal.outcome === "completed") &&
+				const previousTerminal = submission.terminal;
+				const verifiedCompletion = previousTerminal?.outcome === "completed" ? previousTerminal : undefined;
+				assert(record && original && submission.accepted && (!previousTerminal || verifiedCompletion) &&
 					submission.cleanup && submission.evidence && original.origin.authorizationRevision === origin.authorizationRevision &&
 					original.origin.validationId !== origin.validationId,
 					"PREFLIGHT_ATTEMPT_RENEWAL_UNCONFIRMED");
@@ -527,9 +529,11 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 				// A crash before batch adoption can leave fully verified but unarchived capacity.
 				// Preserve that exact measurement without inventing an adoption archive.
 				const evidenceSha256 = createHash("sha256").update(Buffer.from(submission.evidence.capacity, "base64")).digest("hex");
-				const terminal = submission.terminal ?? { outcome: "completed" as const, evidenceRef: `capacity-${evidenceSha256}`, evidenceSha256 };
-				const completion = { reservationRef: original.reservationRef, origin: original.origin, submissionRef: submission.ref,
-					terminal, validUntil, ...(priorAttempt && { priorAttempt }) };
+				const completion: ExpiredCompletion = {
+					reservationRef: original.reservationRef, origin: original.origin, submissionRef: submission.ref,
+					terminal: verifiedCompletion ?? { outcome: "completed", evidenceRef: `capacity-${evidenceSha256}`, evidenceSha256 },
+					validUntil, ...(priorAttempt && { priorAttempt }),
+				};
 				return { result: { status: "prepared", attempt }, next: { ...retained, attempt, priorCompletions: [...(record.priorCompletions ?? []), completion] } };
 			});
 			if (prepared.status === "prepared") preparedHere.add(attempt.reservationRef);

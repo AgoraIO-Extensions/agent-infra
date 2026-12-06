@@ -46,11 +46,16 @@ import {
 	sourceNeeds,
 	summaryMarkdown,
 } from "../deploy/ack/production-deploy.ts";
-import { protectedRuntimeAuthorization } from "../deploy/ack/production-template-measurement.ts";
+import {
+	preflightRuntimePodHash,
+	protectedRuntimeAuthorization,
+	templatePreflightExpectedReply,
+} from "../deploy/ack/production-template-measurement.ts";
 import {
 	restoreSecretBaseline,
 	syncSecretBaseline,
 } from "../deploy/ack/secret-baseline.ts";
+import { capacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
 
 import {
 	createRecoveryFixture,
@@ -628,7 +633,7 @@ const retained = ${
 		};
 console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync(new URL("../.current", import.meta.url)), current, retained,
   capacityInputSha256: "${preflightCapacityInputSha256(Buffer.from(capacity), acsSession ? { agent: "eci", session: "acs" } : undefined)}", ...(${acsSession} && {codexOnly:true}), releaseScoped: false, files,
-  protectedToolProtocolVersion: 1, measurementTuples: process.env.ORIGINAL_PROBE_TUPLES ? JSON.parse(process.env.ORIGINAL_PROBE_TUPLES) : ${JSON.stringify([fixtureMeasurementTuple])} }));
+  protectedToolProtocolVersion: 1, measurementTuples: process.env.ORIGINAL_PREFLIGHT_TUPLES ? JSON.parse(process.env.ORIGINAL_PREFLIGHT_TUPLES) : ${JSON.stringify([fixtureMeasurementTuple])} }));
 `,
 	);
 	const liveConfiguration = {
@@ -975,7 +980,13 @@ case "$*" in
   *"get pod fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-probe-pod.json ;;
   *"get pod fixture-original-unavailable -o json"*) exit 1 ;;
   *"get secret fixture-original-readable -o jsonpath="*) printf '%s' original-secret-uid ;;
-  *"exec -i fixture-original-readable"*) cat >/dev/null; printf '%s' '{"hostSessionRef":"original-host","status":"completed"}' ;;
+  *"get node fixture-original-node -o json"*) cat ${JSON.stringify(root)}/original-node.json ;;
+  *"get pvc fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-pvc.json ;;
+  *"get serviceaccount fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-account.json ;;
+  *"get networkpolicy fixture-original-readable -o json"*) cat ${JSON.stringify(root)}/original-network.json ;;
+  *"exec -i fixture-original-readable"*) cat >/dev/null
+    if [[ "\${ORIGINAL_READBACK_UNAVAILABLE:-}" == 1 ]]; then exit 1; fi
+    cat ${JSON.stringify(root)}/original-readback.json ;;
   *"get secret production-preflight-results"*) node -e 'const fs=require("node:fs"),file=process.argv[1];
     const s=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):{metadata:{resourceVersion:"1"}};
     s.metadata.name="production-preflight-results";s.metadata.uid="fixture-results";s.data??={};
@@ -989,6 +1000,7 @@ case "$*" in
         current.metadata.annotations={writer:"concurrent"};delete current.data["measurement-attempts.v1.gz"];fs.writeFileSync(file,JSON.stringify(current));process.exit(1);
       }
       current.data=changes[2].value;fs.writeFileSync(file,JSON.stringify(current));' ${JSON.stringify(join(root, "cache.json"))} || exit 1
+    if [[ "\${ORIGINAL_CAS_REPLY_LOST:-}" == 1 ]]; then exit 1; fi
     if [[ "\${EXECUTION_AFTER_RESULTS:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi ;;
   *"patch secret production-preflight-results"*)
     while [[ "$1" != "--patch-file" ]]; do shift; done
@@ -2340,21 +2352,35 @@ test("Plan fixes the protected tool separately from a published App without an I
 	assert.ok(h.calls().includes("deploy.sh prod preflight"));
 });
 
-for (const order of ["alone", "unavailable-first", "unavailable-last"]) {
-	test(`production CLI recovers an original probe with changed baseline (${order})`, (t) => {
+for (const scenario of [
+	"probe",
+	"unavailable-first",
+	"unavailable-last",
+	"failed",
+	"cancelled",
+	"running",
+	"success-revoked",
+]) {
+	test(`production CLI guards changed baseline while recovering an original operation (${scenario})`, (t) => {
+		const probeOnly = [
+			"probe",
+			"unavailable-first",
+			"unavailable-last",
+		].includes(scenario);
+		const revokeAfterPlan = scenario === "success-revoked";
 		const h = harness({ acceptance: true, preflightReady: false });
 		t.after(h.cleanup);
 		const target = fixtureMeasurementTuple;
 		const unavailable = { ...target, configurationHash: "f".repeat(64) };
 		const tuples =
-			order === "alone"
-				? [target]
-				: order === "unavailable-first"
-					? [unavailable, target]
-					: [target, unavailable];
+			scenario === "unavailable-first"
+				? [unavailable, target]
+				: scenario === "unavailable-last"
+					? [target, unavailable]
+					: [target];
 		const env = {
 			...deployApply,
-			ORIGINAL_PROBE_TUPLES: JSON.stringify(tuples),
+			ORIGINAL_PREFLIGHT_TUPLES: JSON.stringify(tuples),
 		};
 		const baseline = JSON.stringify({
 			type: "Opaque",
@@ -2399,54 +2425,158 @@ for (const order of ["alone", "unavailable-first", "unavailable-last"]) {
 		});
 		const publicKey = "fixture-public-key";
 		const dataDirectory = "/var/lib/agent-runtime";
-		writeFileSync(
-			join(h.root, "original-probe-pod.json"),
-			JSON.stringify({
-				metadata: {
-					name: podName,
-					uid: podUid,
-					namespace: "agent-infra",
-					labels: {
-						"agent-infra.validation-source": sourceSha,
-						"agent-infra.validation-scope": "isolated-template-real-model",
+		const labels = {
+			"agent-infra.validation-source": sourceSha,
+			"agent-infra.validation-scope": "isolated-template-real-model",
+			"agent-infra.validation-owner": podName,
+		};
+		const pod = {
+			metadata: {
+				name: podName,
+				uid: podUid,
+				namespace: "agent-infra",
+				labels,
+			},
+			spec: {
+				nodeName: "fixture-original-node",
+				containers: [
+					{
+						name: "runtime",
+						image: `runtime@${target.imageDigest}`,
+						env: [
+							{ name: "AGENT_INFRA_RUNTIME_DATA_DIR", value: dataDirectory },
+							{
+								name: "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY",
+								value: publicKey,
+							},
+							{
+								name: "AGENT_INFRA_RUNTIME_MODEL_CONFIG",
+								value: configuration,
+							},
+							{
+								name: "AGENT_INFRA_RUNTIME_SERVICE_TOKEN",
+								valueFrom: {
+									secretKeyRef: { name: podName, key: "service-token" },
+								},
+							},
+						],
 					},
-				},
+				],
+			},
+			status: {
+				containerStatuses: [
+					{
+						name: "runtime",
+						imageID: `runtime@${target.imageDigest}`,
+						ready: true,
+						restartCount: 0,
+					},
+				],
+			},
+		};
+		writeFileSync(join(h.root, "original-probe-pod.json"), JSON.stringify(pod));
+		const submittedAt = Date.now() - 100;
+		const completedAt = submittedAt + 50;
+		const resources = {
+			node: { metadata: { name: pod.spec.nodeName, uid: "original-node-uid" } },
+			pvc: {
+				metadata: { ...pod.metadata, uid: "original-pvc-uid" },
 				spec: {
-					containers: [
-						{
-							name: "runtime",
-							image: `runtime@${target.imageDigest}`,
-							env: [
-								{ name: "AGENT_INFRA_RUNTIME_DATA_DIR", value: dataDirectory },
-								{
-									name: "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY",
-									value: publicKey,
-								},
-								{
-									name: "AGENT_INFRA_RUNTIME_MODEL_CONFIG",
-									value: configuration,
-								},
-								{
-									name: "AGENT_INFRA_RUNTIME_SERVICE_TOKEN",
-									valueFrom: {
-										secretKeyRef: { name: podName, key: "service-token" },
-									},
-								},
-							],
-						},
-					],
+					accessModes: ["ReadWriteOnce"],
+					storageClassName: "standard",
+					volumeName: "original-volume",
+					resources: { requests: { storage: "1Gi" } },
 				},
-				status: {
-					containerStatuses: [
-						{
-							name: "runtime",
-							imageID: `runtime@${target.imageDigest}`,
-							ready: true,
-							restartCount: 0,
-						},
-					],
+				status: { phase: "Bound", capacity: { storage: "1Gi" } },
+			},
+			account: {
+				metadata: { ...pod.metadata, uid: "original-account-uid" },
+				automountServiceAccountToken: false,
+			},
+			network: {
+				metadata: { ...pod.metadata, uid: "original-network-uid" },
+				spec: { podSelector: { matchLabels: labels } },
+			},
+		};
+		const limits = { cpu: "100m", memory: "64Mi" };
+		const containerResources = {
+			requests: { cpu: "10m", memory: "32Mi" },
+			limits,
+		};
+		const encode = (value) =>
+			Buffer.from(JSON.stringify(value)).toString("base64");
+		const capacity = encode({
+			schemaVersion: 1,
+			scope: "ack-runtime-capacity",
+			sourceCommit: target.appSource,
+			imageDigest: target.imageDigest,
+			resourceConfigurationHash: target.resourceHash,
+			transport: target.transport,
+			computeInstanceId: "eci-fixture-original",
+			observedResources: containerResources,
+			observedContainerResources: ["runtime", "pi-paseo"].map((name) => ({
+				name,
+				resources: containerResources,
+			})),
+			storageClassName: "standard",
+			storageSize: "1Gi",
+			networkDataplaneVerified: false,
+			resourceCosts: {
+				cpuMillis: 100,
+				memoryBytes: 67108864,
+				storageBytes: 1073741824,
+			},
+			...Object.fromEntries(
+				Object.entries({
+					pvcUidSha256: resources.pvc.metadata.uid,
+					serviceAccountUidSha256: resources.account.metadata.uid,
+					networkPolicyUidSha256: resources.network.metadata.uid,
+					networkPolicySpecSha256: JSON.stringify(resources.network.spec),
+				}).map(([key, value]) => [
+					key,
+					createHash("sha256").update(value).digest("hex"),
+				]),
+			),
+		});
+		const ownership = encode({
+			schemaVersion: 1,
+			kind: "ack-template-owned-resources",
+			namespace: "agent-infra",
+			templateId: target.templateId,
+			sourceCommit: target.appSource,
+			imageDigest: target.imageDigest,
+			owner: podName,
+			resources: [
+				["Pod", podUid],
+				["Secret", "original-secret-uid"],
+				["PersistentVolumeClaim", resources.pvc.metadata.uid],
+				["ServiceAccount", resources.account.metadata.uid],
+				["NetworkPolicy", resources.network.metadata.uid],
+			].map(([kind, uid]) => ({ kind, uid, name: podName, state: "created" })),
+		});
+		for (const [kind, resource] of Object.entries(resources))
+			writeFileSync(
+				join(h.root, `original-${kind}.json`),
+				JSON.stringify(resource),
+			);
+		const observation = {
+			hostSessionRef: "original-host",
+			status: probeOnly || revokeAfterPlan ? "completed" : scenario,
+			...(revokeAfterPlan && {
+				success: {
+					completedAt,
+					cursorSha256: "3".repeat(64),
+					replySha256: createHash("sha256")
+						.update(templatePreflightExpectedReply)
+						.digest("hex"),
+					modelOperationRefs: ["5".repeat(64)],
+					nativeTelemetryModelIds: ["fixture-model"],
 				},
 			}),
+		};
+		writeFileSync(
+			join(h.root, "original-readback.json"),
+			JSON.stringify(observation),
 		);
 		const record = (readable) => ({
 			legacy: {
@@ -2483,6 +2613,21 @@ for (const order of ["alone", "unavailable-first", "unavailable-last"]) {
 							generation: 1,
 							authorizationRecordId: "original-authority",
 							runtimeOperationDigest: "a".repeat(43),
+							...(revokeAfterPlan && {
+								success: {
+									configurationRevision: "fixture-revision",
+									modelId: "fixture-model",
+									modelOptionId: "fixture:model",
+									reasoningLevel: "high",
+									runtimeConfigVersion: "fixture-runtime-config",
+									submittedAt,
+									podSha256: preflightRuntimePodHash(pod),
+									capacityLayoutSha256: capacityLayoutSha256(pod, resources),
+									runtimeModuleSha256: "0".repeat(64),
+									capacity,
+									ownership,
+								},
+							}),
 							authorizationSha256: protectedRuntimeAuthorization({
 								podUid,
 								podName,
@@ -2498,10 +2643,21 @@ for (const order of ["alone", "unavailable-first", "unavailable-last"]) {
 		});
 		const dataField = "measurement-attempts.v1.gz";
 		const records = Object.fromEntries(
-			tuples.map((tuple) => [
-				measurementTupleKey(tuple),
-				record(tuple === target),
-			]),
+			tuples.map((tuple) => {
+				const entry = record(tuple === target);
+				if (!probeOnly) {
+					const { actual } = entry.attempt.receiverProbe;
+					entry.attempt.receiverProbe = {
+						actual: { ...actual, operationId: "rejected-probe" },
+						denialSha256: "7".repeat(64),
+					};
+					entry.attempt.submission = {
+						actual: { ...actual, operationId: "original-measurement" },
+						ref: "original-submission",
+					};
+				}
+				return [measurementTupleKey(tuple), entry];
+			}),
 		);
 		writeFileSync(
 			join(h.root, "cache.json"),
@@ -2515,20 +2671,39 @@ for (const order of ["alone", "unavailable-first", "unavailable-last"]) {
 			}),
 		);
 		assert.equal(h.run("plan", env), 0, h.receipt().error);
-		assert.equal(h.receipt().preflightReconcileOnly, true);
+		assert.equal(
+			h.receipt().preflightReconcileOnly,
+			revokeAfterPlan ? undefined : true,
+		);
+		if (revokeAfterPlan)
+			assert.match(
+				h.kubeCalls(),
+				/get networkpolicy fixture-original-readable/u,
+			);
 		assert.doesNotMatch(
 			h.kubeCalls(),
 			/patch secret production-preflight-results/u,
 		);
 		const artifact = h.uploadAdministratorPlan();
-		assert.equal(h.run("apply", { ...env, ...artifact }), 1);
-		assert.equal(h.receipt().preflightReconcileOnly, true);
+		assert.equal(
+			h.run("apply", {
+				...env,
+				...artifact,
+				...(revokeAfterPlan && { ORIGINAL_READBACK_UNAVAILABLE: "1" }),
+				...(scenario === "running" && { ORIGINAL_CAS_REPLY_LOST: "1" }),
+			}),
+			1,
+		);
+		assert.equal(
+			h.receipt().preflightReconcileOnly,
+			revokeAfterPlan ? undefined : true,
+		);
 		assert.equal(readFileSync(h.clusterBaseline, "utf8"), baseline);
 		assert.doesNotMatch(h.kubeCalls(), /--field-manager=secret-baseline/u);
 		assert.equal(
 			h.kubeCalls().match(/patch secret production-preflight-results/gu)
 				?.length,
-			1,
+			revokeAfterPlan ? undefined : probeOnly || scenario === "running" ? 1 : 2,
 		);
 		assert.ok(
 			!h
@@ -2540,15 +2715,21 @@ for (const order of ["alone", "unavailable-first", "unavailable-last"]) {
 		const stored = JSON.parse(
 			gunzipSync(Buffer.from(h.resultSecret().data[dataField], "base64")),
 		);
-		const probe =
-			stored.records[measurementTupleKey(target)].attempt.receiverProbe;
-		assert.equal(probe.accepted.hostSessionRef, "original-host");
-		assert.equal(probe.terminal.outcome, "completed");
-		assert.equal(
-			stored.records[measurementTupleKey(target)].attempt.submission,
-			undefined,
-		);
-		if (order !== "alone") {
+		const attempt = stored.records[measurementTupleKey(target)].attempt;
+		if (revokeAfterPlan) {
+			assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED/u);
+			assert.deepEqual(attempt, records[measurementTupleKey(target)].attempt);
+		} else {
+			const original = probeOnly ? attempt.receiverProbe : attempt.submission;
+			assert.equal(original.accepted.hostSessionRef, "original-host");
+			assert.equal(
+				original.terminal?.outcome,
+				scenario === "running" ? undefined : observation.status,
+			);
+			if (probeOnly) assert.equal(attempt.submission, undefined);
+			else assert.equal(attempt.submission.evidence, undefined);
+		}
+		if (tuples.length > 1) {
 			assert.match(h.kubeCalls(), /get pod fixture-original-unavailable/u);
 			assert.deepEqual(
 				stored.records[measurementTupleKey(unavailable)],
