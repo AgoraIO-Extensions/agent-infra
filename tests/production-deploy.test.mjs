@@ -505,6 +505,7 @@ function harness({
 	rollbackEvidence,
 	rollbackHistory,
 	rollbackReadback,
+	platformSessionAdmission = [],
 	bridgeMeasurement,
 	sessionRecoveryManifest,
 	networkConfig,
@@ -797,6 +798,14 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 			writeFileSync(join(root, `manifest-${revision}.yaml`), manifest);
 		}
 	const restored = join(root, "restored");
+	for (const object of platformSessionAdmission) {
+		const resource =
+			object.kind.toLowerCase().replace(/policy$/u, "policie") + "s";
+		writeFileSync(
+			join(root, `platform-${resource}-${object.metadata.name}.json`),
+			JSON.stringify(object),
+		);
+	}
 	if (rollbackReadback) {
 		for (const doc of parseAllDocuments(rollbackHistory[111].manifest)) {
 			const resource = doc.toJSON();
@@ -1118,6 +1127,10 @@ process.stdout.write(fields.map(field => {
 	stub(
 		"kubectl",
 		`echo "$*" >> ${JSON.stringify(kubeCalls)}
+if [[ "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
+  object=${JSON.stringify(root)}/platform-"$5-$6.json"
+  if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
+fi
 if [[ -f ${JSON.stringify(restored)} && "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
   object=${JSON.stringify(root)}/"$5-$6.json"
   if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
@@ -1274,9 +1287,15 @@ esac`,
 			},
 		}),
 	);
+	const platformHelm = platformSessionAdmission.length
+		? execFileSync("/bin/sh", ["-c", "command -v helm"], {
+				encoding: "utf8",
+			}).trim()
+		: undefined;
 	stub(
 		"helm",
 		`if [[ "$1" == template ]]; then
+  ${platformHelm ? `if [[ "$*" == *templates/session-eci-placement.yaml* ]]; then exec ${JSON.stringify(platformHelm)} "$@"; fi` : ""}
   if [[ "$HISTORY_TEST_HELM_FAILURE" == status && "$*" != *publicationAdminIngress=null* ]]; then echo synthetic-helm-failure >&2; exit 41; fi
   if [[ "$HISTORY_TEST_HELM_FAILURE" == TERM || "$HISTORY_TEST_HELM_FAILURE" == PIPE ]] && [[ "$*" != *publicationAdminIngress=null* ]]; then
     kill -s "$HISTORY_TEST_HELM_FAILURE" "$$"
@@ -4565,6 +4584,7 @@ function sessionHistorySnapshot(
 	compute,
 	{
 		retainBoth = true,
+		manageAdmissionPolicy = true,
 		agentCompute = "eci",
 		providers = ["eci", "acs"],
 		observedAt = 10,
@@ -4733,6 +4753,7 @@ function sessionHistorySnapshot(
 			enabled: true,
 			compute,
 			retainBothComputes: retainBoth,
+			manageAdmissionPolicy,
 		},
 		configuration: {
 			enabled: true,
@@ -4852,6 +4873,77 @@ test("a failed ECI attempt cannot hide ACS allocations from protected rollback",
 	assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u);
 	assert.equal(h.receipt().revisionBefore, 113);
 	assert.deepEqual(h.calls(), []);
+	assert.doesNotMatch(h.kubeCalls(), /\bexec\b|patch secret production-/u);
+});
+
+test("failed ECI rollback accepts verified platform-owned Session admission", (t) => {
+	const eci = { retainBoth: false, providers: ["eci"] };
+	const platform = sessionHistorySnapshot("eci", {
+		...eci,
+		manageAdmissionPolicy: false,
+	});
+	const managed = sessionHistorySnapshot("eci", eci);
+	const live = parseAllDocuments(managed.manifest)
+		.map((document) => document.toJSON())
+		.filter((object) =>
+			[
+				"agent-infra-session-eci",
+				"agent-infra-session-network-compute",
+			].includes(object?.metadata?.name),
+		);
+	assert.equal(live.length, 4);
+	for (const object of live) {
+		Object.assign(object.metadata, {
+			labels: { "app.kubernetes.io/managed-by": "Helm" },
+			annotations: {
+				"meta.helm.sh/release-name": "agent-infra",
+				"meta.helm.sh/release-namespace": "agent-infra",
+			},
+			generation: 2,
+		});
+		object.status = { observedGeneration: 2 };
+	}
+	const inputs = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	const h = harness({
+		rollbackHistory: {
+			111: platform,
+			112: platform,
+			113: { ...platform, status: "failed" },
+		},
+		rollbackReadback: "mounted",
+		platformSessionAdmission: live,
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", inputs), 0, h.receipt().error);
+	const identity = h.output().match(/^release_identity=(.+)$/mu)[1];
+	const apply = {
+		...inputs,
+		PLANNED_HELM_COMMIT: helmSha,
+		PLANNED_RELEASE: identity,
+		APPROVAL_RESULT: "success",
+	};
+	const policyPath = join(
+		h.root,
+		"platform-validatingadmissionpolicies-agent-infra-session-network-compute.json",
+	);
+	const proof = readFileSync(policyPath, "utf8");
+	rmSync(policyPath);
+	assert.equal(h.run("apply", apply), 1);
+	assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u);
+	const unobserved = JSON.parse(proof);
+	unobserved.status.observedGeneration = 1;
+	writeFileSync(policyPath, JSON.stringify(unobserved));
+	assert.equal(h.run("apply", apply), 1);
+	assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u);
+	assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111 --check"]);
+	writeFileSync(policyPath, proof);
+	assert.equal(h.run("apply", apply), 0, h.receipt().error);
+	assert.equal(h.receipt().revisionAfter, 114);
+	assert.equal(h.receipt().sessionRecovery, undefined);
+	assert.deepEqual(h.calls(), [
+		"deploy.sh prod rollback 111 --check",
+		"deploy.sh prod rollback 111",
+	]);
 	assert.doesNotMatch(h.kubeCalls(), /\bexec\b|patch secret production-/u);
 });
 

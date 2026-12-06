@@ -10,6 +10,9 @@ import { configurationMount } from "./configuration-mount.ts";
 import {
 	admittedSessionComputes,
 	codexAcsPlacementV1,
+	observedSessionComputes,
+	readPlatformSessionAdmissionV1,
+	renderedWorkloadPlacementV1,
 } from "./networkpolicy-enforcement.mjs";
 import { matchesTemplateDriverProtocol } from "./paseo-template.mjs";
 import { preflightCapacityInputSha256, profileKey, unpack, type ResultSnapshot } from "./preflight-results.ts";
@@ -48,6 +51,17 @@ export function sessionRecoveryDeployment(manifest: string, namespace: string) {
 }
 
 type SessionDeployment = NonNullable<ReturnType<typeof sessionRecoveryDeployment>>;
+
+export function hasVerifiedPlatformEciAdmission(manifest: string, namespace: string, kubectl: (args: string[]) => string) {
+	try {
+		const admission = readPlatformSessionAdmissionV1(manifest, namespace, kubectl);
+		if (!admission || !isDeepStrictEqual(observedSessionComputes(admission, namespace), ["eci"])) return false;
+		const placement = renderedWorkloadPlacementV1(manifest, namespace, admission);
+		return isDeepStrictEqual(placement.sessionAdmission, ["eci"]);
+	} catch {
+		return false;
+	}
+}
 type ImmutableRelease = {
 	source: { sha: string };
 	manifests: Record<string, { images: Record<string, { digest: string }> }>;

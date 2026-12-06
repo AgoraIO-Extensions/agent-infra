@@ -726,10 +726,13 @@ async function prepareRollback(context: Context): Promise<void> {
 				["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(revision), "-o", "json"], { secret: true }));
 			const manifest = releaseManifest(context, revision);
 			const source = recovery.sessionRecoveryDeployment(manifest, namespace);
-			if (!source?.admission)
+			if (!source)
 				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot verify the Session admission of a Helm rollback source");
-			const carriesAcs = source.session === "acs" || source.admission.includes("acs") ||
+			const carriesAcs = source.session === "acs" || source.admission?.includes("acs") ||
 				needsSdkRecovery(values) || (usesAcsAgentWithSessionScheduling(values) && values.sessionRuntimeScheduling.compute === "acs");
+			if (!source.admission && (carriesAcs || !recovery.hasVerifiedPlatformEciAdmission(manifest, namespace, args =>
+				capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true }))))
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot verify the Session admission of a Helm rollback source");
 			if (carriesAcs && (!acceptsAcs || (source.agent === "acs" && restoredDeployment?.agent !== "acs")))
 				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
 			sources.push({ revision, values, manifest, sdkRecovery: carriesAcs && source.agent === "eci" });
