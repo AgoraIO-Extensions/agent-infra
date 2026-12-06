@@ -49,6 +49,7 @@ type Target = {
 	installerSha256: string;
 	installerGroupsSha256: string;
 	sourceData: Record<string, string>;
+	sourceTrustSha256: string;
 };
 type ObjectReference = {
 	kind: string;
@@ -71,7 +72,11 @@ type Receipt = {
 	state: "planned" | "installed";
 	objects: ObjectReference[];
 };
-type Plan = Receipt & { legacyBaseline: LegacyBaseline; proposed: LegacyPredicates };
+type Plan = Receipt & {
+	sourceTrustSha256: string;
+	legacyBaseline: LegacyBaseline;
+	proposed: LegacyPredicates;
+};
 type Adapter = {
 	kube: Kube;
 	legacy: [KubeObject, KubeObject];
@@ -350,7 +355,7 @@ function patchLegacy(kube: Kube, shared: KubeObject, baseline: LegacyBaseline, d
 }
 
 function toReceipt(plan: Plan): Receipt {
-	const { legacyBaseline, proposed, ...receipt } = plan;
+	const { legacyBaseline, proposed, sourceTrustSha256, ...receipt } = plan;
 	return receipt;
 }
 
@@ -358,6 +363,12 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	const { profile, controlUid, legacyUid, installerSha256, installerGroupsSha256, publicSource, privateSource } =
 		target;
 	const slot = inputSlot(profile.slot);
+	const { sourceTrustSha256 } = target;
+	requireValue(
+		/^[a-f0-9]{64}$/u.test(sourceTrustSha256) &&
+			(operation === "plan" || approved?.sourceTrustSha256 === sourceTrustSha256),
+		codes.source,
+	);
 	const namespace = namespaceFor(slot);
 	const kube = io.kube;
 	const identity = json<{
@@ -417,6 +428,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		...header,
 		state: "planned",
 		objects: receipts,
+		sourceTrustSha256,
 		legacyBaseline: share.baseline,
 		proposed: share.proposed,
 	};
@@ -520,6 +532,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		...header,
 		state: "installed",
 		objects: receipts,
+		sourceTrustSha256,
 		legacyBaseline: applied.baseline,
 		proposed: applied.proposed,
 	};
@@ -739,6 +752,12 @@ async function main(args: string[]) {
 			fingerprint === descriptor.keyFingerprint,
 		codes.source,
 	);
+	// Bind the source before using the deploy key. Its private bytes are never part of the plan.
+	const sourceTrustSha256 = createHash("sha256")
+		.update(JSON.stringify([repository, fingerprint, knownHosts.toString("base64")]))
+		.digest("hex");
+	const approved = operation === "plan" ? undefined : json<Plan>((await protectedFile(planFile)).toString("utf8"));
+	requireValue(operation === "plan" || approved?.sourceTrustSha256 === sourceTrustSha256, codes.source);
 	const ssh =
 		"ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes" +
 		" -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=" +
@@ -774,7 +793,6 @@ async function main(args: string[]) {
 		"helm-deploy-key": key.toString("base64"),
 		"known-hosts": knownHosts.toString("base64"),
 	};
-	const approved = operation === "plan" ? undefined : json<Plan>((await protectedFile(planFile)).toString("utf8"));
 	if (receiptFile && approved) {
 		const { objects, state, ...scope } = json<Receipt>(readFileSync(receiptFile, "utf8"));
 		const { objects: plannedObjects, state: plannedState, ...plannedScope } = toReceipt(approved);
@@ -798,6 +816,7 @@ async function main(args: string[]) {
 		{
 			profile: profile(slot),
 			sourceData,
+			sourceTrustSha256,
 			publicSource,
 			privateSource,
 			controlUid: descriptor.controlUid,

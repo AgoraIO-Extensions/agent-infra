@@ -40,8 +40,9 @@ node deploy/ack/preview-input-installation.ts readback "$slot" "$helm_root" "$pu
 ```
 
 stdout 只列来源、目标、对象 UID 与状态。命令将原共享策略 UID、resourceVersion、完整受影响表达式及
-拟议表达式保存在 inbox 的 0600 计划文件中。执行前复核原计划及安装者权限，在同槽位独立准入和 binding
-已完整回读后，用具名 JSON Patch 测试原 UID、resourceVersion 和表达式再更新共享策略。
+拟议表达式保存在 inbox 的 0600 计划文件中。计划同样保存获准仓库、公钥指纹和 `known_hosts` 的
+合并摘要。任一材料变化后先重新核对来源，再创建新计划。执行前复核原计划及安装者权限，在同槽位
+独立准入和 binding 已完整回读后，用具名 JSON Patch 测试原 UID、resourceVersion 和表达式再更新共享策略。
 
 中断后沿原计划恢复。若 apply 输出回执丢失，readback 可以只带原计划路径，核对已完整落地的拟议表达式
 与同槽位对象。已有回执时一并传入，额外核对各个已安装对象的 UID。遇到 403、未知归属、UID 更替或

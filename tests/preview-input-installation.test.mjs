@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	writeFileSync,
@@ -307,6 +308,7 @@ async function fixture(slot) {
 		installerGroupsSha256: hash('["system:authenticated"]'),
 		publicSource: "a".repeat(40),
 		privateSource: "b".repeat(40),
+		sourceTrustSha256: hash("fixture-source-identity"),
 		sourceData: {
 			"helm-repository": "fake-repository",
 			"helm-deploy-key": "fake-private-key",
@@ -540,7 +542,6 @@ test("the cold CLI binds the protected key and exact public/private source witho
 			store,
 		};
 		writeFileSync(keyFile, credentials, { mode: 0o600 });
-		writeFileSync(knownHostsFile, "fixture-host-record", { mode: 0o600 });
 		const descriptor = {
 			slot: "p2",
 			privateSource: target.privateSource,
@@ -551,7 +552,6 @@ test("the cold CLI binds the protected key and exact public/private source witho
 			legacyUid: target.legacyUid,
 			keyFile,
 			knownHostsFile,
-			keyFingerprint: `SHA256:${createHash("sha256").update(key).digest("base64url").replaceAll("-", "+").replaceAll("_", "/")}`,
 			storageClass: "preview-storage",
 		};
 		const fixtureScript = `#!${process.execPath}
@@ -664,15 +664,34 @@ switch (basename(process.argv[1])) {
 		});
 		for (const tool of ["git", "kubectl", "ssh-keygen"])
 			writeFileSync(join(tools, tool), fixtureScript, { mode: 0o700 });
-		const launch = (slot, failure, operation = "plan") => {
+		const launch = (slot, failure, operation = "plan", source = {}) => {
+			const reviewedRepository = source.repository ?? repository;
+			const reviewedKey = source.key ?? key;
 			writeFileSync(
-				join(root, "fixture.json"),
-				JSON.stringify({ ...data, failure }),
+				knownHostsFile,
+				source.knownHosts ?? "fixture-host-record",
 				{ mode: 0o600 },
 			);
-			writeFileSync(descriptorFile, JSON.stringify({ ...descriptor, slot }), {
-				mode: 0o600,
-			});
+			writeFileSync(
+				join(root, "fixture.json"),
+				JSON.stringify({
+					...data,
+					repository: reviewedRepository,
+					key: reviewedKey.toString("base64"),
+					failure,
+				}),
+				{ mode: 0o600 },
+			);
+			writeFileSync(
+				descriptorFile,
+				JSON.stringify({
+					...descriptor,
+					slot,
+					repository: reviewedRepository,
+					keyFingerprint: `SHA256:${createHash("sha256").update(reviewedKey).digest("base64").replace(/=+$/u, "")}`,
+				}),
+				{ mode: 0o600 },
+			);
 			return spawnSync(
 				process.execPath,
 				[
@@ -706,7 +725,23 @@ switch (basename(process.argv[1])) {
 			assert.equal(result.stdout.includes(credentials), false);
 			assert.equal(result.stdout.includes("expressions"), false);
 			assert.equal(result.stdout.includes(repository), false);
+			assert.equal(result.stdout.includes("sourceTrustSha256"), false);
 			if (slot === "p2") {
+				const original = readFileSync(store);
+				for (const newSource of [
+					{ repository: "ssh://git@new.fixture.example/ai/helm.git" },
+					{ knownHosts: "new-fixture-host-record" },
+					{ key: Buffer.from("new-fixture-public-key") },
+				]) {
+					const rejected = launch(slot, "", "apply", newSource);
+					assert.equal(rejected.status, 1);
+					assert.equal(rejected.stdout, "");
+					assert.equal(
+						rejected.stderr.trim(),
+						"PREVIEW_INPUT_INSTALLATION_SOURCE_INVALID",
+					);
+					assert.deepEqual(readFileSync(store), original);
+				}
 				const installed = launch(slot, "", "apply");
 				assert.equal(installed.status, 0, installed.stderr);
 				assert.equal(JSON.parse(installed.stdout).state, "installed");
