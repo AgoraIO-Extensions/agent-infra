@@ -510,21 +510,27 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		browserSites.set(siteSlot, verified);
 		return verified;
 	};
-	const readOwned = (object: KubeObject) => {
-		const found = read(kube, object);
-		if (found) verifyOwned(found, object, slot, verifySite);
-		return found;
-	};
 	const bootstrap = desired.find((object) =>
 		object.kind === "ClusterRole" && object.metadata.name === namespace + "-bootstrap");
 	requireValue(bootstrap?.rules, codes.drift);
+	const verifyBootstrap = (actual: KubeObject, expected: KubeObject) => {
+		// Extra labels can select this ClusterRole for aggregation into other roles.
+		requireValue(isDeepStrictEqual(actual.metadata.labels ?? {}, expected.metadata.labels ?? {}), codes.drift);
+		verifyOwned(actual, expected, slot, verifySite);
+	};
+	const readOwned = (object: KubeObject) => {
+		const found = read(kube, object);
+		if (found && object === bootstrap) verifyBootstrap(found, object);
+		else if (found) verifyOwned(found, object, slot, verifySite);
+		return found;
+	};
 	const add = bootstrapNamespaceGet(slot);
 	const rules = bootstrap.rules.filter((rule) => !isDeepStrictEqual(rule, add));
 	const previousBootstrap = { ...bootstrap, rules };
 	const foundBootstrap = read(kube, bootstrap);
 	const legacyBootstrap = foundBootstrap && isDeepStrictEqual(foundBootstrap.rules, rules);
 	if (foundBootstrap)
-		verifyOwned(foundBootstrap, legacyBootstrap ? previousBootstrap : bootstrap, slot, verifySite);
+		verifyBootstrap(foundBootstrap, legacyBootstrap ? previousBootstrap : bootstrap);
 	const bootstrapSnapshot = (current: KubeObject, resourceVersion = current.metadata.resourceVersion!): BootstrapMigration => ({
 		name: bootstrap.metadata.name,
 		uid: current.metadata.uid!,
@@ -622,7 +628,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 				before.metadata.resourceVersion === bootstrapMigration.resourceVersion,
 			codes.drift,
 		);
-		verifyOwned(before, previousBootstrap, slot, verifySite);
+		verifyBootstrap(before, previousBootstrap);
 		let failure: unknown;
 		try {
 			patchBootstrap(kube, before, bootstrapMigration);
@@ -634,7 +640,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		requireValue(after?.metadata.uid === bootstrapMigration.uid, codes.drift);
 		if (failure && after.metadata.resourceVersion === bootstrapMigration.resourceVersion) throw failure;
 		requireValue(after.metadata.resourceVersion !== bootstrapMigration.resourceVersion, codes.drift);
-		verifyOwned(after, bootstrap, slot, verifySite);
+		verifyBootstrap(after, bootstrap);
 	}
 	if (operation === "apply" && !alreadyInstalled) {
 		for (const [index, object] of desired.entries()) {

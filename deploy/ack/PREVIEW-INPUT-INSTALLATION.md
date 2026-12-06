@@ -55,15 +55,15 @@ stdout 只列来源、目标、对象 UID 与状态。命令将原共享策略 U
 与同槽位对象。已有回执时一并传入，额外核对各个已安装对象的 UID。遇到 403、未知归属、UID 更替或
 无法读回时，由同一安装者检查原对象。命令按原名称检查未知写入，并保留 publisher 已投递的数据。
 
-升级已预装槽位时，从新公共 main 创建新的 0600 计划。若现役 bootstrap ClusterRole 精确匹配旧规则并带本槽位安装标识，
-计划中的 `bootstrapMigration` 会列出原 UID、resourceVersion、完整原规则和待追加的本槽位具名 namespace GET。
+升级已预装槽位时，从新公共 main 创建新的 0600 计划。现役 bootstrap ClusterRole 的规则、标签与本槽位安装标识均须匹配公开旧模板。
+符合条件时，计划中的 `bootstrapMigration` 会列出原 UID、resourceVersion、完整原规则和待追加的本槽位具名 namespace GET。
 由同一安装者检查计划及该具名 ClusterRole 的 patch 权限，再按以上 apply、readback 命令执行。
 apply 在写前重新核对旧角色，并在一个 JSON Patch 中测试原 UID、resourceVersion 和完整规则，只追加该条 GET。
 迁移后回读同一 UID、完整新规则与受保护 writer 的实际权限。
 
 若迁移结果未知，先用原计划运行 readback。若角色仍匹配计划的旧规则、UID 和 resourceVersion，
 readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 apply。
-已迁移的角色会在原计划的 apply 或 readback 中通过回读。遇到原角色归属、UID、resourceVersion 或规则漂移，
+已迁移的角色会在原计划的 apply 或 readback 中通过回读。遇到原角色归属、UID、resourceVersion、规则或标签漂移，
 停下本次计划并核对实际对象。原有输入归档与业务材料可继续使用。
 
 已登记的[浏览器验收站点](PREVIEW-BROWSER-ACCEPTANCE.md)可以与预装和回读共存。

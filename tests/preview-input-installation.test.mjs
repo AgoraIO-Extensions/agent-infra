@@ -1426,7 +1426,21 @@ switch (basename(process.argv[1])) {
 		assert.equal(writerGet("agent-infra-preview-p2").status, 1);
 		assertRefused(launch("p2", "", "apply"), "OWNERSHIP_CHANGED");
 
+		const addAggregationLabel = (role) => {
+			role.metadata.labels = {
+				"rbac.authorization.k8s.io/aggregate-to-view": "true",
+			};
+		};
+		const taggedLegacy = structuredClone(old);
+		addAggregationLabel(taggedLegacy.objects[bootstrapId]);
+		const taggedLegacySnapshot = JSON.stringify(taggedLegacy);
+		writeFileSync(store, taggedLegacySnapshot);
 		rmSync(planFile);
+		assertRefused(launch("p2", "", "plan"), "OWNERSHIP_CHANGED");
+		assert.equal(existsSync(planFile), false);
+		assert.equal(readFileSync(store, "utf8"), taggedLegacySnapshot);
+		writeFileSync(store, baseline);
+
 		const migration = launch("p2", "", "plan");
 		assert.equal(migration.status, 0, migration.stderr);
 		assert.equal(JSON.parse(migration.stdout).bootstrapMigration, undefined);
@@ -1452,6 +1466,7 @@ switch (basename(process.argv[1])) {
 					"agent-infra.agora.io/preview-input-installation"
 				] = uid(61);
 			},
+			addAggregationLabel,
 			(role) => {
 				role.rules[0].verbs.push("list");
 			},
@@ -1528,6 +1543,14 @@ switch (basename(process.argv[1])) {
 			JSON.parse(migrationReadback.stdout),
 			JSON.parse(appliedMigration.stdout),
 		);
+
+		const taggedUpgrade = JSON.parse(upgraded);
+		addAggregationLabel(taggedUpgrade.objects[bootstrapId]);
+		const taggedUpgradeSnapshot = JSON.stringify(taggedUpgrade);
+		writeFileSync(store, taggedUpgradeSnapshot);
+		assertRefused(launch("p2", "", "readback"), "OWNERSHIP_CHANGED");
+		assert.equal(readFileSync(store, "utf8"), taggedUpgradeSnapshot);
+		writeFileSync(store, upgraded);
 
 		rmSync(planFile);
 		const settled = launch("p2", "", "plan");
