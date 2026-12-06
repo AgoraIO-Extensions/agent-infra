@@ -304,8 +304,8 @@ Issue（例如运维清理、部署配置）在操作完成并取证后关闭，
 Daily 验收会话是负责人开启、专门执行现场验收的主会话，由该对话上的 Codex Desktop 定时任务每天叫醒一次，
 设置见 [deliver](../../.agents/skills/deliver/DAILY.md)。每轮：
 
-1. 生产部署 workflow 没有进行中或排队的运行时，执行一次 `accept` 冒烟；否则本轮跳过冒烟。之后每次运行 `accept` 前同样核对，
-   避免替换排队中的部署或回滚。
+1. 生产部署 workflow 没有进行中或排队的写入运行时，执行一次 `accept` 冒烟；否则本轮跳过冒烟。生产写入共用一个并发组且不排队，
+   之后每次运行生产 `accept` 前同样核对，提交后回读；有写入因此被替换时，由发布 Agent 按原输入重新提交。
 2. 查询 `is:issue is:closed label:acceptance:pending`，回读生产和 p1 的实际运行版本，选出 AC 要求的环境已部署
    所需提交（Issue 及其 sub-issue 的交付 PR 合入提交）的现场 AC，派非实现者的验收 Agent 逐项验证。只能在预览验证的现场 AC 用 p1
    验证；p1 未包含所需提交时，先派发布 Agent 部署 main，部署完成后的下一轮验证。环境或前置能力未就绪、无法取证的

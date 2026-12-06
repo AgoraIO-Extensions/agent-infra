@@ -26,6 +26,8 @@ node scripts/dev-agents/state.mjs blocker list
 - 最近一次写入成功且还有 Issue 在等：进入第 5 步。
 - 主会话为交付物本身是现场操作的 Issue 派来一个具体写操作（例如回滚演练、销毁后重建）：目标 `idle` 时按该 Issue 的 AC
   运行对应的部署 workflow 命令，不可逆的操作须在 Issue 中有用户的明确批准；然后进入第 5 步。
+- 主会话报告某个生产写入运行在排队时被 `accept` 替换（结论为 cancelled）：用 `gh run view <编号>` 读出原命令和输入，按原输入重新提交一次，
+  记下新运行编号后交回。
 
 ## 3. 排查部署链失败
 

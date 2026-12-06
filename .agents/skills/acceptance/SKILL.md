@@ -13,7 +13,7 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 读主 Issue 正文的每条 `AC-N`，确定要验哪些、各在什么环境：
 
 - 已关闭、带 `acceptance:pending` 的 Issue：只验标为 `（现场）`、未勾选、也没有标「失败，转 #」的 AC。
-- 未关闭的 Issue（交付物本身是现场操作）：验全部未勾选的 AC。
+- 未关闭的现场 Issue（交付物是现场操作，或为下游取证而保持开放）：验全部未勾选的 AC。
 - 派单写明「生产 accept 冒烟」时没有 Issue：跳到第 3 步执行一次生产 `accept`，把运行编号和结论交回主会话。
 
 派单写了 AC 编号和环境时，只验这些 AC，按派单的环境；没写时，能在预览槽位验证的用槽位，明确要求生产的用生产。
@@ -26,7 +26,8 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 2. 读实际运行版本：
    - 预览：`gh workflow run deploy-preview.yml -f slot=p1 -f command=status`，在运行结果里读 source SHA 与 Helm revision。
    - 生产：`gh workflow run deploy-production.yml -f command=status`，读版本与 Helm revision。
-3. Issue 或其 sub-issue 有交付 PR 时，确认每个合入提交都在部署版本中：`git merge-base --is-ancestor <合入 SHA> <部署的 source SHA>`。
+3. Issue 或其 sub-issue 有交付 PR 时，确认每个合入提交都已部署：本仓库的提交用 `git merge-base --is-ancestor <合入 SHA> <部署的 source SHA>`；
+   部署仓库的提交与目标环境部署回执记录的部署仓库提交核对。
    没有交付 PR 时（只做现场验证或现场操作的 Issue），按 AC 写明的版本要求核对；AC 没写版本的，以当前部署版本验证并记录版本。
 
 完成条件：部署版本包含所需提交；如果不包含，把 Issue 的本地状态记为「等待部署 <目标>」，交回主会话。
@@ -35,9 +36,10 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 
 - 按 AC 写明的方式验证，保存可回读的结果：请求与响应摘要、Session 或 Execution 标识、截图、日志位置。
 - 需要业务验收时使用部署 workflow 的 `accept` 命令：`gh workflow run deploy-preview.yml -f slot=p1 -f command=accept`，或 `deploy-production.yml -f command=accept`。
-  运行前对 `queued`、`in_progress`、`waiting`、`pending`、`requested` 逐个执行
-  `gh run list --workflow <该 workflow 文件> --status <状态> --json databaseId -q length`；任一不为 0 时不运行，该 AC 记为未就绪，
-  避免替换排队中的部署或回滚。
+  预览 workflow 按槽位排队，不会替换排队中的运行。生产 workflow 的写入共用一个并发组且不排队，新提交会替换排队中的运行：
+  运行生产 `accept` 前按 [Daily 第 1 步](../deliver/DAILY.md#每日一轮)的命令核对，有进行中或排队的写入时不运行，该 AC 记为未就绪；
+  提交后用 `gh run list --workflow deploy-production.yml --status cancelled --created ">=<提交时间>" --json databaseId,displayTitle`
+  回读，有写入运行因此被取消时，把它的编号和命令交回主会话。
 - 需要用户本人登录或扫码时，写清打开哪个页面、做哪一步，交回主会话。已关闭且带 `acceptance:pending` 的 Issue 由 Daily 验收会话
   写进当天给用户的汇总；未关闭的 Issue 由主会话按 deliver 第 5 步登记人工事项（`--who user --reason identity`）。用户完成后继续。
 - 证据只写脱敏内容；敏感细节记在本地状态，不写进 GitHub。

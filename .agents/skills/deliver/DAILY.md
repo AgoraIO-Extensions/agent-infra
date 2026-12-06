@@ -21,8 +21,9 @@
 `/deliver daily`：
 
 1. **冒烟**：对 `queued`、`in_progress`、`waiting`、`pending`、`requested` 逐个运行
-   `gh run list --workflow deploy-production.yml --status <状态> --json databaseId -q length`。全部为 0 时，派 verifier 执行一次
-   生产 `accept` 冒烟（派单写明「生产 accept 冒烟」）；否则本轮跳过冒烟，避免替换排队中的写入，并在汇总里写明。
+   `gh run list --workflow deploy-production.yml --status <状态> --json displayTitle -q '[.[] | select(.displayTitle | test("\\| (deploy|rollback|accept|retirement-apply)$"))] | length'`。
+   全部为 0 时，派 verifier 执行一次生产 `accept` 冒烟（派单写明「生产 accept 冒烟」）；否则本轮跳过冒烟，避免替换排队中的写入，
+   并在汇总里写明。
 2. **待验 AC**：读取全部分页结果
    `gh api --paginate 'repos/{owner}/{repo}/issues?state=closed&labels=acceptance%3Apending&per_page=100' --jq '.[] | select(.pull_request == null) | {number, title, body, closed_at}'`。
    每个 Issue 的待验 AC 是标为 `（现场）`、未勾选、也没有标「失败，转 #」的 AC。
@@ -34,7 +35,7 @@
    - **未部署**：所需提交尚未部署到 AC 要求的环境。
 4. **p1 部署**：未部署组里有只能在预览验证的 AC 时，派 releaser 把 main 部署到 p1。这些 AC 在部署完成后的下一轮验证。
 5. **验证**：按 Issue 为生产组和 p1 组派 verifier，派单写 Issue 链接，以及本轮要验的 AC 编号和各自的环境，按 acceptance skill 验证。
-   生产组逐个派发，上一个交回后再派下一个；verifier 运行生产 `accept` 前按第 1 步的命令核对队列，不空闲时把该 AC 记为未就绪。
+   生产组逐个派发，上一个交回后再派下一个。verifier 报告某个生产写入运行被 `accept` 替换时，派 releaser 按原输入重新提交该写入。
 6. **失败**：verifier 报告失败时，按 [SKILL.md 第 6 步](SKILL.md#6-新工作)的格式新开 Issue，正文链接原 Issue、部署版本和失败证据，
    按 §10.2 确定优先级；原 Issue 有所属地图时挂到同一地图。然后把原 Issue 的该 AC 标为「失败，转 #新 Issue」，原 Issue 不重开。
    原 Issue 不再有待验 AC 时，移除 `acceptance:pending`。verifier 报告未就绪的 AC 不算失败，下一轮再验。
