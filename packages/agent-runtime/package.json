@@ -39,9 +39,9 @@
 		"eventsource-parser": "3.1.0",
 		"mdast-util-from-markdown": "2.0.3",
 		"playwright-core": "1.63.0",
+		"tar-stream": "3.2.1",
 		"yaml": "2.8.3",
-		"zod": "catalog:",
-		"tar-stream": "3.2.1"
+		"zod": "catalog:"
 	},
 	"devDependencies": {
 		"@agent-infra/config": "workspace:*",
