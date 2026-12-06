@@ -29,7 +29,12 @@ import {
 	resolveIssueClaim,
 } from "../../.github/scripts/pr-gates.mjs";
 import { refreshDetachedCheckout, repositoryRoot } from "./hook.mjs";
-import { branchBlockers, diagnose, readPullRequest } from "./pr-blockers.mjs";
+import {
+	BRANCH_KINDS,
+	branchBlockers,
+	diagnose,
+	readPullRequest,
+} from "./pr-blockers.mjs";
 import {
 	ASK_REASONS,
 	addNotice,
@@ -69,9 +74,9 @@ const RUNNING_ALERT_MINUTES = 90;
 const LOCK_STALE_MINUTES = 30;
 const GIB = 1024 ** 3;
 
-const PULLS_QUERY = `query($owner:String!,$name:String!){viewer{login}
+const PULLS_QUERY = `query($owner:String!,$name:String!){
 repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
-number title url isDraft updatedAt mergeable mergeStateStatus baseRefName body author{login}
+number title url isDraft updatedAt mergeable mergeStateStatus baseRefName body
 labels(first:20){nodes{name}}
 headRef{compare(headRef:"main"){aheadBy}}
 comments(last:30){nodes{body}}}}}}`;
@@ -106,13 +111,17 @@ const issueList = (issues) => issues.map((issue) => `#${issue}`).join("、");
 const line = (subject, problems, next) =>
 	`${subject}：${problems.join("；")}。下一步：${next.join("；")}。`;
 
-// Kinds of branchBlockers() the PR scan reports itself.
-const BRANCH_KINDS = new Set([
-	"draft",
-	"conflict",
-	"behind",
-	"mergeability-unknown",
-]);
+const agentPull = (pull) =>
+	pull.labels.some((label) => label.startsWith("agent:"));
+
+// The PR number a built-in `pr-<n>` blocker names, or null.
+function pullNumber(key) {
+	const match = /^pr-(\d+)$/.exec(key);
+	return match ? Number(match[1]) : null;
+}
+
+// A diagnosis sentence as one clause of a finding.
+const clause = (text) => String(text).replace(/。$/, "");
 
 // pullFinding() is the one finding for an open Agent PR: how it stands against
 // its base, whether it is superseded or its owner is lost, and, while a
@@ -120,8 +129,7 @@ const BRANCH_KINDS = new Set([
 // owning session of the PR's primary Issue and none to the user (ADR-0062);
 // items GitHub still has to settle go nowhere.
 function pullFinding(pull, context, now, { blocker, diagnosis } = {}) {
-	const agent = pull.labels.some((label) => label.startsWith("agent:"));
-	if (!agent) return null;
+	if (!agentPull(pull)) return null;
 	const problems = [];
 	const add = (kind, text, next) => problems.push({ kind, text, next });
 	const idle = Math.floor(hoursSince(pull.updatedAt, now));
@@ -134,28 +142,19 @@ function pullFinding(pull, context, now, { blocker, diagnosis } = {}) {
 					`Draft 已 ${idle} 小时没有动静`,
 					"代码写完就 `gh pr ready`，不再需要就关闭",
 				);
-			else if (blocker)
-				add(
-					"draft",
-					item.detail.replace(/。$/, ""),
-					item.next.replace(/。$/, ""),
-				);
+			else if (blocker) add("draft", clause(item.detail), clause(item.next));
 			continue;
 		}
 		// Conflict and behind share one state: GitHub computes mergeability
 		// lazily, so a PR can flip between them without anything changing.
-		add(
-			"base",
-			item.detail.replace(/。$/, ""),
-			`实现 Agent ${item.next.replace(/。$/, "")}`,
-		);
+		add("base", clause(item.detail), `实现 Agent ${clause(item.next)}`);
 	}
 	for (const item of diagnosis?.blockers ?? []) {
 		if (BRANCH_KINDS.has(item.kind) || item.owner === "github") continue;
 		add(
 			item.kind,
-			`${item.detail.replace(/。$/, "")}（${item.owner}）`,
-			item.next.replace(/。$/, ""),
+			`${clause(item.detail)}（${item.owner}）`,
+			clause(item.next),
 		);
 	}
 	if (blocker?.status === "investigating" && blockerExpired(blocker, now))
@@ -362,17 +361,17 @@ function deployProblems(result) {
 		if (finding.kind === "chain-failed")
 			problems.push({
 				state: `chain-failed:${result.failure?.run ?? ""}`,
-				text: finding.detail.replace(/。$/, ""),
+				text: clause(finding.detail),
 			});
 		else if (finding.kind === "cancelled")
 			problems.push({
 				state: `cancelled:${result.lastWrite?.run ?? ""}`,
-				text: finding.detail.replace(/。$/, ""),
+				text: clause(finding.detail),
 			});
 		else if (finding.kind === "mirror")
 			problems.push({
 				state: `mirror:${result.images?.run ?? ""}:${result.images?.mirror ?? ""}`,
-				text: finding.detail.replace(/。$/, ""),
+				text: clause(finding.detail),
 			});
 	}
 	return problems;
@@ -396,8 +395,8 @@ function blockerFinding(record, context, now) {
 	// Only `pr-<number>` names a PR in this repository; a blocker on a PR
 	// elsewhere (for example in the private deployment repository) declares an
 	// `event` wait condition.
-	if (/^pr-\d+$/.test(key)) {
-		const result = context.pullDiagnosis(Number(key.slice(3)));
+	if (pullNumber(key) !== null) {
+		const result = context.pullDiagnosis(pullNumber(key));
 		const resolved = pullResolution(result);
 		if (resolved) return { resolve: resolved };
 		const actionable = result.blockers.filter(
@@ -413,11 +412,11 @@ function blockerFinding(record, context, now) {
 				subject,
 				[
 					...actionable.map(
-						(item) => `${item.detail.replace(/。$/, "")}（${item.owner}）`,
+						(item) => `${clause(item.detail)}（${item.owner}）`,
 					),
 					...expired,
 				],
-				actionable.map((item) => item.next.replace(/。$/, "")),
+				actionable.map((item) => clause(item.next)),
 			),
 			sessions,
 			// Only a registered person's task goes to the user (ADR-0062); the
@@ -555,7 +554,6 @@ function globalFindings(snapshot, activeSessions) {
 export function evaluate(snapshot, now = new Date()) {
 	const sessions = snapshot.sessions ?? new Map();
 	const context = {
-		viewer: snapshot.viewer,
 		owners: snapshot.owners ?? {},
 		sessionStatus: (id) => sessionStatus(id, sessions, now),
 		takingOver: (id) => !!id && (snapshot.takingOver?.has(id) ?? false),
@@ -582,20 +580,21 @@ export function evaluate(snapshot, now = new Date()) {
 	if (snapshot.github && snapshot.github.error !== "network")
 		evaluated.add("github");
 	const resolutions = [];
-	// A `pr-<n>` blocker on an open PR joins that PR's one finding.
+	// A `pr-<n>` blocker on an open Agent PR joins that PR's one finding.
 	const pullBlockers = new Map(
 		(snapshot.blockers ?? [])
 			.filter(
-				(record) => record.status !== "resolved" && /^pr-\d+$/.test(record.key),
+				(record) =>
+					record.status !== "resolved" && pullNumber(record.key) !== null,
 			)
-			.map((record) => [Number(record.key.slice(3)), record]),
+			.map((record) => [pullNumber(record.key), record]),
 	);
 	const handled = new Set();
 	let diagnosed = true;
 	if (snapshot.pulls) {
 		evaluated.add("pulls");
 		for (const pull of snapshot.pulls) {
-			const blocker = pullBlockers.get(pull.number);
+			const blocker = agentPull(pull) ? pullBlockers.get(pull.number) : null;
 			if (blocker) handled.add(blocker.key);
 			// GitHub computes mergeability lazily and answers UNKNOWN meanwhile.
 			// Such a PR is skipped this round and keeps what was delivered, so a
@@ -614,10 +613,14 @@ export function evaluate(snapshot, now = new Date()) {
 						diagnosis = null;
 					}
 				} catch (error) {
+					// Without the diagnosis the finding is incomplete; skip it this
+					// round and keep what was delivered, as for UNKNOWN.
 					diagnosed = false;
+					unsettled.push(`pr-${pull.number}`);
 					errors.push(
 						`${blocker.key}: ${error instanceof Error ? error.message : String(error)}`,
 					);
+					continue;
 				}
 			const finding = pullFinding(pull, context, now, {
 				blocker: diagnosis ? blocker : undefined,
@@ -659,6 +662,7 @@ export function evaluate(snapshot, now = new Date()) {
 				else if (result) findings.push(result);
 			} catch (error) {
 				complete = false;
+				if (pullNumber(record.key) !== null) unsettled.push(record.key);
 				errors.push(
 					`${record.key}: ${error instanceof Error ? error.message : String(error)}`,
 				);
@@ -1169,7 +1173,6 @@ export function openPulls(run = gh) {
 		]),
 	).data;
 	return {
-		viewer: data.viewer.login,
 		pulls: data.repository.pullRequests.nodes.map((pull) => ({
 			number: pull.number,
 			title: pull.title,
@@ -1180,7 +1183,6 @@ export function openPulls(run = gh) {
 			mergeStateStatus: pull.mergeStateStatus,
 			baseRefName: pull.baseRefName,
 			body: pull.body ?? "",
-			author: pull.author?.login ?? "",
 			labels: pull.labels.nodes.map((label) => label.name),
 			behindBy:
 				pull.baseRefName === "main" ? (pull.headRef?.compare?.aheadBy ?? 0) : 0,
