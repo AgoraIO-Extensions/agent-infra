@@ -906,7 +906,7 @@ test("identity, foreign ownership, UID and permission errors stop before writes"
 });
 
 test("the cold CLI binds the protected key and exact public/private source without emitting raw diagnostics", async () => {
-	const { target, io, objects, options } = await fixture("p2");
+	const { target, io, objects } = await fixture("p2");
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "preview-input-cli-")));
 	try {
 		const inbox = join(root, ".local/state/agent-infra/private/inbox");
@@ -920,7 +920,9 @@ test("the cold CLI binds the protected key and exact public/private source witho
 		const knownHostsFile = join(inbox, "known-hosts");
 		const descriptorFile = join(inbox, "descriptor");
 		const planFile = join(inbox, "plan");
-		const repository = "ssh://git@git.fixture.example/ai/helm.git";
+		const originalDescriptor = join(inbox, "original-p2-descriptor");
+		const reviewedRegistration = join(inbox, "registration");
+		const repository = "ssh://git@git.agoralab.co/ai/helm.git";
 		const store = join(root, "objects.json");
 		const key = Buffer.from("fixture-public-key");
 		const data = {
@@ -962,15 +964,16 @@ switch (basename(process.argv[1])) {
 		break;
 	case "git": {
 		if (args[0] === "ls-remote") {
-			if (args[2] !== "reviewed-source") throw new Error("secret URL passed as argv");
-			const remote = process.env.GIT_CONFIG_VALUE_0;
+			const remote = args[2] === "reviewed-source" ? process.env.GIT_CONFIG_VALUE_0 : args[2];
+			if (!["reviewed-source", "ssh://git@git.agoralab.co/ai/helm.git"].includes(args[2]))
+				throw new Error("unexpected source");
 			if (remote.startsWith("ssh:") && remote !== repository) throw new Error("wrong SSH source");
 			const sha = remote.startsWith("https:") ? target.publicSource : target.privateSource;
 			print((mode === "wrong-ref" && remote.startsWith("ssh:") ? "0".repeat(40) : sha) + "\\trefs/heads/main");
 		} else if (args.includes("status")) {
 			print(mode === "dirty" ? " M deploy/ack/preview-input-installation.ts" : "");
 		} else if (args.includes("--show-toplevel")) print(root);
-		else if (args.includes("HEAD")) print(args[2] === root ? target.privateSource : target.publicSource);
+		else if (args.includes("HEAD")) print([root, root + "/agent-infra"].includes(args[2]) ? target.privateSource : target.publicSource);
 		else if (args.includes("-t")) print("blob");
 		else if (args.includes("get-url")) print(mode === "wrong-origin" ? "ssh://git@other.fixture.example/ai/helm.git" : repository);
 		else if (args.includes("rev-list") && browser) {
@@ -982,15 +985,16 @@ switch (basename(process.argv[1])) {
 			const [, slot] = path.match(/\\/(p[25])\\//);
 			const profile = slots[slot];
 			const namespace = "agent-infra-preview-" + slot;
+			const pendingRotation = browser && slot === "p2" && !path.startsWith(browser.source);
 			const registration = browser && slot === "p2"
-				? { ...browser.registration, ...(path.startsWith(browser.source) ? {} : { origin: "https://next-p2.example.test" }) }
+				? { ...browser.registration, ...(pendingRotation ? { origin: "https://next-p2.example.test" } : {}) }
 				: undefined;
 			if (path.endsWith("browser-acceptance-site.json")) print({ ...browser.config, origin: registration.origin });
 			else if (path.endsWith("lane.json")) print({
 				environment: slot, namespace, release: "agent-infra", cluster: { kubeSystemUid: profile.clusterUid },
 				previewCertificateBackup: { namespace: "agent-infra-preview-control", name: slot + "-certificate-backup" },
 				productionHosts: ["prod.example.test"], browserAcceptanceSite: registration,
-				images: { pullSecret: profile.pullSecret, pullPrefix: profile.imagePrefix, releasePullPrefix: profile.releasePrefix },
+				images: { pullSecret: pendingRotation ? "p2-next-pull" : profile.pullSecret, pullPrefix: profile.imagePrefix, releasePullPrefix: profile.releasePrefix },
 			});
 			else if (path.endsWith("certificate.json")) print({
 				ingress: { enabled: true, host: profile.host, className: profile.ingressClass, tlsSecret: "fixture-tls" },
@@ -1016,12 +1020,21 @@ switch (basename(process.argv[1])) {
 			const saved = { ...object, metadata: { ...metadata,
 				uid: uid ?? String(state.revision).padStart(8, "0") + "-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
 				resourceVersion: String(state.revision) } };
+			if (object.kind === "ValidatingAdmissionPolicy") {
+				saved.metadata.generation = (metadata.generation ?? 0) + 1;
+				saved.status = { observedGeneration: saved.metadata.generation, typeChecking: {} };
+			}
 			state.objects[id(object.kind, metadata.name, metadata.namespace)] = saved;
 			writeFileSync(store, JSON.stringify(state));
 			return saved;
 		};
 		const request = () => JSON.parse(readFileSync(0, "utf8"));
-		if (args.includes("--dry-run=client")) {
+		if (args.includes("wait")) {
+			const [, generation, name, timeout] = args.slice(find("wait"));
+			const policy = state.objects[id("validatingadmissionpolicy", name.split("/")[1])];
+			assert.equal(generation, "--for=jsonpath={.status.observedGeneration}=" + policy.status.observedGeneration);
+			assert.equal(timeout, "--timeout=18s");
+		} else if (args.includes("--dry-run=client")) {
 			print(legacy[readFileSync(0, "utf8").trim() === "policy" ? 0 : 1]);
 		} else if (args.includes("whoami")) {
 			print({ kind: "SelfSubjectReview", status: { userInfo: { username: "authorized-installer", groups: ["system:authenticated"] } } });
@@ -1031,7 +1044,9 @@ switch (basename(process.argv[1])) {
 			if (mode === "forbidden" && kind === "secrets") {
 				process.stderr.write("Error from server (Forbidden): " + credentials);
 				process.exitCode = 1;
-			} else if (object) print(object);
+			} else if (object) {
+				print(args.includes("jsonpath={.metadata.uid}") ? object.metadata.uid : object);
+			}
 		} else if (args.includes("--raw")) {
 			const { apiVersion, kind, spec: { user, resourceAttributes: a } } = request();
 			const allowed = user ? Object.values(state.objects).some(binding => {
@@ -1045,14 +1060,38 @@ switch (basename(process.argv[1])) {
 			print({ apiVersion, kind, status: { allowed } });
 		} else if (args.includes("patch")) {
 			const [kind, name] = args.slice(find("patch") + 1);
-			assert.ok(limitedInstall({ resource: kind.split(".")[0], group: kind.split(".").slice(1).join("."), verb: "patch", name }));
 			const previous = state.objects[id(kind, name)];
-			save(applyRecordedPatch(previous, request()), previous.metadata.uid);
+			if (args.includes("-p")) {
+				const [owned, version, patch] = JSON.parse(args[find("-p") + 1]);
+				assert.deepEqual(owned, { op: "test", path: "/metadata/uid", value: previous.metadata.uid });
+				assert.deepEqual(version, { op: "test", path: "/metadata/resourceVersion", value: previous.metadata.resourceVersion });
+				assert.equal(patch.op, "add");
+				if (kind === "validatingadmissionpolicy" &&
+					[legacyName, "agent-infra-preview-p2-deploy-scope", "agent-infra-preview-p2-resource-scope"].includes(name)) {
+					assert.equal(patch.path, "/spec/matchConditions");
+					previous.spec.matchConditions = patch.value;
+				} else if (kind === "clusterrole" && name === "agent-infra-preview-p2-deployer") {
+					assert.equal(patch.path, "/rules");
+					previous.rules = patch.value;
+				} else {
+					assert.equal(kind, "validatingadmissionpolicybinding");
+					assert.equal(name, "agent-infra-preview-p2-browser-acceptance-ingress");
+					assert.equal(patch.path, "/metadata/annotations");
+					previous.metadata.annotations = patch.value;
+				}
+				save(previous, previous.metadata.uid);
+			} else {
+				assert.ok(limitedInstall({ resource: kind.split(".")[0], group: kind.split(".").slice(1).join("."), verb: "patch", name }));
+				save(applyRecordedPatch(previous, request()), previous.metadata.uid);
+			}
 			print(name);
 		} else if (args.includes("create")) {
 			const body = request();
 			assert.equal(Object.values(resourceKinds).includes(body.kind.toLowerCase()), true);
 			assert.equal(state.objects[id(body.kind, body.metadata.name, body.metadata.namespace)], undefined);
+			if (args.at(-1) === "name") {
+				assert.match(body.metadata.name, /^(?:agent-infra-preview-p2-browser-acceptance(?:-|$)|browser-acceptance-[a-f0-9]{40}$)/u);
+			}
 			print(save(body));
 		} else throw new Error("unknown fixture command");
 		break;
@@ -1120,6 +1159,8 @@ switch (basename(process.argv[1])) {
 				},
 			);
 		};
+		let p2Installed;
+		let p2Plan;
 		for (const slot of ["p2", "p5"]) {
 			writeFileSync(
 				store,
@@ -1152,6 +1193,11 @@ switch (basename(process.argv[1])) {
 				const installed = launch(slot, "", "apply");
 				assert.equal(installed.status, 0, installed.stderr);
 				assert.equal(JSON.parse(installed.stdout).state, "installed");
+				p2Installed = readFileSync(store);
+				p2Plan = readFileSync(planFile);
+				writeFileSync(originalDescriptor, readFileSync(descriptorFile), {
+					mode: 0o600,
+				});
 			}
 		}
 		for (const [failure, error] of [
@@ -1165,16 +1211,6 @@ switch (basename(process.argv[1])) {
 			assert.equal(result.stdout, "");
 			assert.equal(result.stderr.trim(), `PREVIEW_INPUT_INSTALLATION_${error}`);
 		}
-		const { installPreviewInputs } = await import(entry);
-		const { configurePreviewBrowserSite } = await import(
-			"../deploy/ack/preview-browser-acceptance-control.ts"
-		);
-		installPreviewInputs(
-			"apply",
-			target,
-			io,
-			installPreviewInputs("plan", target, io),
-		);
 		const site = {
 			slot: "p2",
 			namespace: "agent-infra-preview-p2",
@@ -1190,20 +1226,16 @@ switch (basename(process.argv[1])) {
 				operatorUser: "browser-operator",
 			},
 		};
-		options.siteInstaller = true;
-		configurePreviewBrowserSite(
-			site,
-			{
+		writeFileSync(
+			reviewedRegistration,
+			JSON.stringify({
 				schemaVersion: 1,
 				slot: site.slot,
 				namespace: site.namespace,
 				clusterUid: site.clusterUid,
 				...site.registration,
-			},
-			"configure",
-			io.kube,
-			target.privateSource,
-			target.profile.storageClass,
+			}),
+			{ mode: 0o600 },
 		);
 		const expiresAt = new Date(Date.now() + 3600_000)
 			.toISOString()
@@ -1222,14 +1254,68 @@ switch (basename(process.argv[1])) {
 				],
 			},
 		};
+		writeFileSync(store, p2Installed);
+		writeFileSync(planFile, p2Plan);
+		writeFileSync(join(root, "fixture.json"), JSON.stringify(data), {
+			mode: 0o600,
+		});
+		const registrationCLI = new URL(
+			"../deploy/ack/preview-browser-acceptance-control.ts",
+			import.meta.url,
+		);
+		const configure = (path) =>
+			spawnSync(
+				process.execPath,
+				[
+					registrationCLI.pathname,
+					"configure",
+					"p2",
+					laneRoot,
+					target.privateSource,
+					reviewedRegistration,
+					path,
+				],
+				{
+					encoding: "utf8",
+					env: {
+						HOME: root,
+						PATH: tools,
+						AGENT_INFRA_KUBECONFIG: join(root, "synthetic.ack"),
+					},
+				},
+			);
+		const savedDescriptor = JSON.parse(readFileSync(originalDescriptor));
+		const invalidDescriptor = join(inbox, "invalid-descriptor");
+		for (const incorrect of [
+			{ slot: "p5" },
+			{ storageClass: "p5-storage" },
+			{ controlUid: uid(996) },
+			{ legacyUid: uid(997) },
+			{ privateSource: "d".repeat(40) },
+		]) {
+			writeFileSync(
+				invalidDescriptor,
+				JSON.stringify({ ...savedDescriptor, ...incorrect }),
+				{ mode: 0o600 },
+			);
+			const rejected = configure(invalidDescriptor);
+			assert.equal(rejected.status, 1, rejected.stdout);
+			assert.equal(
+				rejected.stderr.trim(),
+				"PREVIEW_BROWSER_SITE_CONTROL_INVALID",
+			);
+			assert.deepEqual(readFileSync(store), p2Installed);
+		}
+		const configured = configure(originalDescriptor);
+		assert.equal(configured.status, 0, configured.stderr);
+		assert.equal(configured.stdout.trim(), "PREVIEW_BROWSER_SITE_CONFIGURED");
+		const readback = launch("p2", "", "readback");
+		assert.equal(readback.status, 0, readback.stderr);
+		assert.equal(JSON.parse(readback.stdout).state, "installed");
 		const selected = {
 			privateSource: "c".repeat(40),
 			storageClass: "p5-storage",
 		};
-		writeFileSync(
-			store,
-			JSON.stringify({ revision: 500, objects: Object.fromEntries(objects) }),
-		);
 		rmSync(planFile, { force: true });
 		const snapshot = readFileSync(store);
 		const side = launch("p5", "side-history", "plan", selected);
@@ -1245,16 +1331,49 @@ switch (basename(process.argv[1])) {
 			JSON.parse(planned.stdout).privateSource,
 			selected.privateSource,
 		);
+		const changed = JSON.parse(snapshot);
+		const shared = changed.objects[`validatingadmissionpolicy//${legacyName}`];
+		const predicate = shared.spec.validations.find(
+			({ message }) => message === "P1_IMAGE_CACHE_SCOPE",
+		);
+		assert.ok(predicate.expression.includes("agent-infra-preview-p2:p2-pull"));
+		predicate.expression = predicate.expression.replaceAll(
+			"agent-infra-preview-p2:p2-pull",
+			"agent-infra-preview-p2:p2-next-pull",
+		);
+		const unexpected = JSON.stringify(changed);
+		writeFileSync(store, unexpected);
+		const inconsistent = launch("p5", "", "apply", selected);
+		assert.equal(inconsistent.status, 1);
+		assert.equal(
+			inconsistent.stderr.trim(),
+			"PREVIEW_INPUT_INSTALLATION_OWNERSHIP_CHANGED",
+		);
+		assert.equal(readFileSync(store, "utf8"), unexpected);
+		writeFileSync(store, snapshot);
+
 		const applied = launch("p5", "", "apply", selected);
 		assert.equal(applied.status, 0, applied.stderr);
 		assert.equal(JSON.parse(applied.stdout).state, "installed");
 		const after = JSON.parse(readFileSync(store)).objects;
-		for (const [key, object] of objects) {
+		for (const [key, object] of Object.entries(JSON.parse(snapshot).objects)) {
 			if (
-				object.kind !== "ValidatingAdmissionPolicy" ||
-				object.metadata.name !== legacyName
-			)
+				object.kind === "ValidatingAdmissionPolicy" &&
+				object.metadata.name === legacyName
+			) {
+				assert.equal(after[key].metadata.uid, object.metadata.uid);
+				assert.deepEqual(
+					after[key].spec.matchConditions,
+					object.spec.matchConditions,
+				);
+				for (const [index, rule] of object.spec.validations.entries()) {
+					const proposed = after[key].spec.validations[index].expression;
+					assert.ok(proposed.startsWith("(" + rule.expression + ") || "));
+					assert.ok(!proposed.includes("p2-next-pull"));
+				}
+			} else {
 				assert.deepEqual(after[key], object);
+			}
 		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });

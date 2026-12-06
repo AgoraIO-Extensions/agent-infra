@@ -177,6 +177,7 @@ function contents(object: KubeObject) {
 	return payload;
 }
 type VerifyBrowserSite = (slot: PreviewSlot) => void;
+type VerifiedBrowserSiteProfile = (slot: PreviewSlot) => GuardProfile | undefined;
 
 function policyContents(object: KubeObject, verifySite: VerifyBrowserSite) {
 	const actual = contents(object);
@@ -241,7 +242,7 @@ function routeLegacy(base: KubeObject, slots: InputSlot[], profile: Adapter["pro
 function predicates(policy: KubeObject, route: string): LegacyPredicates {
 	return { route, expressions: policy.spec!.validations!.map(({ expression }) => expression) };
 }
-function legacyState(target: Target, io: Adapter, verifySite: VerifyBrowserSite) {
+function legacyState(target: Target, io: Adapter, verifySite: VerifiedBrowserSiteProfile) {
 	const [base, binding] = io.legacy;
 	const current = read(io.kube, base);
 	const liveBinding = read(io.kube, binding);
@@ -254,11 +255,18 @@ function legacyState(target: Target, io: Adapter, verifySite: VerifyBrowserSite)
 	const active = current.metadata.annotations?.[routeAnnotation];
 	const slots = active === undefined ? [] : active.split(",").map(inputSlot);
 	requireValue(slots.join(",") === [...new Set(slots)].sort().join(","), codes.drift);
-	const profile = (slot: InputSlot) => (slot === target.profile.slot ? target.profile : io.profile(slot));
+	const registered = new Map<InputSlot, GuardProfile>();
 	const actual = policyContents(current, (slot) => {
 		requireValue(slot === "p1" || slots.includes(slot), codes.drift);
-		verifySite(slot);
+		const profile = verifySite(slot);
+		if (slot !== "p1") {
+			requireValue(profile?.slot === slot, codes.drift);
+			registered.set(slot, profile);
+		}
 	});
+	// A pending private-main change cannot alter another slot's installed predicates.
+	const profile = (slot: InputSlot) =>
+		slot === target.profile.slot ? target.profile : registered.get(slot) ?? io.profile(slot);
 	requireValue(isDeepStrictEqual(actual, contents(routeLegacy(base, slots, profile))), codes.drift);
 	const selected = [...new Set([...slots, target.profile.slot])].sort();
 	return {
@@ -451,9 +459,10 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	}
 	const namespaceUid = fence();
 	const desired = installationObjects(profile, target.sourceData);
-	const browserSites = new Set<PreviewSlot>();
-	const verifySite: VerifyBrowserSite = (siteSlot) => {
-		if (browserSites.has(siteSlot)) return;
+	const browserSites = new Map<PreviewSlot, GuardProfile | undefined>();
+	const verifySite: VerifiedBrowserSiteProfile = (siteSlot) => {
+		if (browserSites.has(siteSlot)) return browserSites.get(siteSlot);
+		let verified: GuardProfile | undefined;
 		try {
 			const { site, source, storageClass } = verifyRegisteredBrowserSiteControls(siteSlot, io.browserSite, kube);
 			requireValue(site.clusterUid === profile.clusterUid, codes.drift);
@@ -476,12 +485,14 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 					requireValue(live, codes.drift);
 					verifyOwned(live, expected, siteSlot, (boundSlot) => requireValue(boundSlot === siteSlot, codes.drift));
 				}
+				verified = siteProfile;
 			}
 		} catch (error) {
 			if (error instanceof InstallationError && error.message !== codes.source) throw error;
 			throw new InstallationError(codes.drift);
 		}
-		browserSites.add(siteSlot);
+		browserSites.set(siteSlot, verified);
+		return verified;
 	};
 	const readOwned = (object: KubeObject) => {
 		const found = read(kube, object);
