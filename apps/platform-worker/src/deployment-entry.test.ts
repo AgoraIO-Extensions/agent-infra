@@ -328,6 +328,7 @@ beforeAll(async () => {
 		"browser-handoff-page",
 		"maintenance-session-view",
 		"maintenance-terminal-gateway",
+		"session-workspace-retention",
 	]) {
 		await build({
 			entryPoints: [new URL("./" + name + ".ts", import.meta.url).pathname],
