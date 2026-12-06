@@ -75,6 +75,7 @@ export type KubeObject = {
 		observedGeneration?: number;
 		typeChecking?: { expressionWarnings?: unknown[] };
 	};
+	rules?: ReturnType<typeof permission>[];
 	type?: string;
 	immutable?: boolean;
 	data?: Fields;
@@ -346,6 +347,10 @@ const permission = (group: string, resources: string[], verbs: string[], resourc
 	...(resourceNames ? { resourceNames } : {}),
 });
 
+export function bootstrapNamespaceGet(slot: InputSlot) {
+	return permission("", ["namespaces"], ["get"], [namespaceFor(slot)]);
+}
+
 export function installationObjects(profile: GuardProfile, sourceData: Fields): KubeObject[] {
 	const { slot, installationId } = profile;
 	const namespace = namespaceFor(slot);
@@ -468,6 +473,7 @@ export function installationObjects(profile: GuardProfile, sourceData: Fields): 
 					namespace + "-session-network-compute",
 				],
 			),
+			bootstrapNamespaceGet(slot),
 		]),
 		binding(slot + "-input-publisher", control, publisher),
 		binding(slot + "-input-reader", control, writer),

@@ -29,7 +29,7 @@ Skills 只能细化这些约束。发现需求冲突或验收不明确时，先�
 ## 4. 身份与配置
 
 - `CODEOWNERS` 使用 `@AgoraIO-Extensions/agent-infra-owners` 进行责任路由。人工 Approve 不是
-  合并前置条件，需要的外部验收由对应 owner 完成。
+  合并前置条件；现场 AC 由 Daily 验收会话验证，见 [§10.2](#102-现场-ac-签收与版本回归)。
 - Issue Gate 直接使用 GitHub Actions 原生 job 结果，不调用 Check Run 写接口。
 - `main` 唯一的 required status check 是 GitHub Actions App `15368` 的 `PR Gate`。
   GitHub 另行要求所有 review thread 已解决。看到 `All comments must be resolved` 时，处理并解决相应讨论。
@@ -42,6 +42,8 @@ Skills 只能细化这些约束。发现需求冲突或验收不明确时，先�
 
 Implementation Issue 包含唯一的 `Problem`、`Scope`、`Acceptance criteria`、`Validation` 和
 `Blocked by` 二级标题。验收标准使用唯一且稳定的 `AC-N`，写清可观察结果和验证方式。
+只能在已部署环境、真实账号或外部系统上取证的 AC 是现场 AC，写成
+`- [ ] **AC-N:** （现场）…`；现场 AC 不是关闭条件，验证规则见 [§10.2](#102-现场-ac-签收与版本回归)。
 负责人确认内容后再实现。
 
 ### 5.2 实现标签
@@ -77,7 +79,9 @@ Handoff-From: <当前认领会话 ID 或 none>
 ### 5.4 依赖
 
 GitHub native issue dependencies 是依赖权威，正文 `Blocked by` 作为投影。负责人和本地 Agent
-维护依赖，确认前置任务完成后再开始实现；不再运行后台依赖图协调器或恢复授权。
+维护依赖，确认前置任务完成后再开始实现；不再运行后台依赖图协调器或恢复授权。前置 Issue 关闭即满足依赖，
+其未验证的现场 AC 不阻塞下游。下游的设计取决于只有现场才能得到的事实时，把该事实单列为
+`wayfinder:research` Issue，或保留为未关闭的验收 Issue，照常作为前置。
 
 ## 6. 本地实现与验证
 
@@ -100,8 +104,8 @@ Issue，不扩大范围（2026-12-05 负责人确认，#5175）。被服务端�
 
 ### 7.1 PR 内容
 
-PR 正文包含唯一的主 Issue 引用：完整交付并可关闭时使用 `Closes #<primary issue>`；仅交付部分能力、
-仍待外部验收时使用 `Refs #<primary issue>`，合并不关闭 Issue。两种写法均通过相同的 Issue Gate，
+PR 正文包含唯一的主 Issue 引用：非现场 AC 均有证据时使用 `Closes #<primary issue>`，合并即关闭 Issue；
+仅交付部分代码时使用 `Refs #<primary issue>`，合并不关闭 Issue。两种写法均通过相同的 Issue Gate，
 说明问题、最终改动、AC evidence、验证结果和必要的人工验证。primary Issue 必须在 PR 之前创建；
 Issue 可以在 PR 创建前后处于 open 或 closed，
 只要它仍是有效的非 `wontfix` Issue。一个 Issue 可以由多个 PR 交付，后续 PR 继续引用同一 primary
@@ -208,8 +212,8 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
 
 ### 7.4 人工处理标记
 
-自动化不能覆盖真实环境、视觉、权限或外部系统验收时，在 PR 正文写清内容并添加
-`ready-for-human`。该标签表示事后人工处理或验证的可见标记，不触发 workflow，不产生 required
+自动化不能覆盖真实环境、视觉、权限或外部系统验收时，写成主 Issue 的现场 AC（[§5.1](#51-issue-创建与确认)），
+由 Daily 验收会话验证；需要人工处理时在 PR 正文写清内容并添加 `ready-for-human`。该标签表示事后人工处理或验证的可见标记，不触发 workflow，不产生 required
 check，也不会因添加、移除或新 commit 阻塞合并。事后复核记录不改变人工 Approve 的可选性质。
 
 ## 8. 失败处理
@@ -226,6 +230,7 @@ CI 或实现验证失败时由负责人、本地 Agent 查看原生日志和评�
 required checks 尚未通过时，主会话等待并在检查通过后唤醒同一评审 Agent。等待期间不登记 auto-merge。
 评审 Agent 合入前回读当前完整 head、评审 PASS、讨论状态和全部 required checks。确认条件均满足后，
 执行 `gh pr merge <PR> --squash --match-head-commit <已评审的完整 head SHA>`。
+PR 写 `Closes` 且主 Issue 仍有未勾选的现场 AC 时，评审 Agent 在执行合入命令前给主 Issue 加 `acceptance:pending`。
 GitHub 校验 expected head、required checks 和 required conversation resolution。head 变更时按新 head 复核。
 
 主会话与评审 Agent 可用 `gh pr merge <PR> --disable-auto` 撤销已有 auto-merge。
@@ -289,10 +294,32 @@ Custom 最终镜像与 init 容器组合由原部署入口生成有界不可变�
 
 ### 10.2 现场 AC 签收与版本回归
 
-负责 Issue 的主会话安排非实现者按 AC 指定的环境验证并签收。可在正式预览槽位验证的 AC，凭该槽位的
-部署与验收回执签收。全部 AC 签收后即可关闭 Issue。明确要求生产部署、生产数据或生产运行结果的
+现场 AC（[§5.1](#51-issue-创建与确认)）不是 Issue 的关闭条件，也不阻塞依赖（[§5.4](#54-依赖)）。
+代码合入且非现场 AC 均有证据时关闭 Issue；此时仍有未验证的现场 AC，Issue 带 `acceptance:pending` 关闭。
+PR 合入时由评审 Agent 添加（[§9](#9-合并)），手动关闭时由关闭者添加。交付物本身就是现场操作、没有代码改动的
+Issue（例如运维清理、部署配置）在操作完成并取证后关闭，不使用该标签；需要部署写操作（例如回滚演练、销毁后重建）
+才能取证的验证也按这类 Issue 处理。这类 Issue 与为下游取证而保持开放的验收 Issue（[§5.4](#54-依赖)）统称未关闭的现场 Issue，
+由负责会话派验收 Agent 验证。不新建只做现场验收的 Issue，现场 AC 写在交付该能力的 Issue 中。
+
+Daily 验收会话是负责人开启、专门执行现场验收的主会话，由该对话上的 Codex Desktop 定时任务每天叫醒一次，
+设置见 [deliver](../../.agents/skills/deliver/DAILY.md)。每轮：
+
+1. 生产部署 workflow 没有进行中或排队的写入运行时，执行一次 `accept` 冒烟；否则本轮跳过冒烟。之后每次运行生产 `accept` 前同样核对。
+   核对后仍被新请求取代的尚未开始的运行，按上文 Release Queue 规则由原请求方从取消原因回读后重新提交。
+2. 查询 `is:issue is:closed label:acceptance:pending`，回读生产和 p1 的实际运行版本，选出 AC 要求的环境已部署
+   所需提交（Issue 及其 sub-issue 的交付 PR 合入提交）的现场 AC，派非实现者的验收 Agent 逐项验证。只能在预览验证的现场 AC 用 p1
+   验证；p1 未包含所需提交时，先派发布 Agent 部署 main，部署完成后的下一轮验证。环境或前置能力未就绪、无法取证的
+   AC 记为未就绪，下一轮再验，不算失败。
+3. 通过的 AC 勾选并附证据。失败的 AC 标为「失败，转 #<新 Issue>」：新 Issue 链接原 Issue、部署版本和失败证据，
+   优先级按影响确定，安全类现场 AC 失败时为 `priority:P0`；原 Issue 不重开，
+   是否回滚按[失败处理](#8-失败处理)和 [§10.3](#103-生产部署执行器) 决定。
+4. Issue 的现场 AC 均已通过或转出新 Issue 后，移除 `acceptance:pending`。
+5. 本轮验收中需要人参与的步骤汇总成一条消息发给负责人，写明做什么、在哪做、截止时间。已关闭 Issue 上的现场 AC
+   不阻塞任何 Issue，不登记为卡点；其他卡点的人工事项仍按 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md) 推送。
+
+可在正式预览槽位验证的现场 AC，凭该槽位的部署与验收回执签收。明确要求生产部署、生产数据或生产运行结果的
 AC，在 ACK 生产 lane（namespace/release 均为 `agent-infra`）验证。CI、单元测试、本地
-Harness、kind 和 fixture 用于开发验证。
+Harness、kind 和 fixture 用于开发验证。决定见 [ADR-0063](../adr/0063-field-acceptance-does-not-block-closing.md)。
 
 验收前回读部署回执与实际运行版本，核对目标提交包含所需修复。生产验收记录具名正式版本与
 Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该次部署的 Helm revision。
@@ -474,7 +501,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   App source 的已验证签名提交从 GitHub API 取得原始签名 payload，重建 commit object 后必须匹配
   请求 SHA；归档索引生成的完整 Git tree 必须匹配该 commit 的 tree，再进入迁移检查与验证。
   不具备可验证签名 payload 的 source 沿用 Git fetch 和 exact HEAD 核对；任何校验失败均拒绝采用。
-  生产 Apply 写入、执行 `verify` 并回读已部署的 Helm revision。业务验收由负责 AC 的主会话单独发起。
+  生产 Apply 写入、执行 `verify` 并回读已部署的 Helm revision。业务验收按 [§10.2](#102-现场-ac-签收与版本回归) 单独发起。
   独立 `accept` 使用当前 deployed revision 的源码和发布回执。生产按 [§10.2](#102-现场-ac-签收与版本回归)
   在 OpenCode、Codex、Claude Code 和 Pi 的固定验收 Agent 上验收。应用身份绑定存于私有部署配置。
   通过正式 API 和已授权审计回读核对 Task 的原应用主体、当前权限、模型完成、持久化回复以及实际运行镜像与发布 digest。

@@ -127,7 +127,7 @@ export function branchBlockers(pr, behindBy = 0) {
 			"draft",
 			"PR 仍是 Draft；Draft 只表示代码未完成。",
 			"implementer",
-			"代码写完后执行 `gh pr ready`；等待现场验收请改用 Refs 并转为非 Draft。",
+			"代码写完后执行 `gh pr ready`；现场 AC 不影响转为非 Draft，也不影响写 `Closes`。",
 		);
 	if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
 		add(
