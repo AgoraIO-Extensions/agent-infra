@@ -778,6 +778,14 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 			join(root, "session-recovery-manifest"),
 			sessionRecoveryManifest,
 		);
+	const storedHistory =
+		rollbackHistory &&
+		Object.entries(rollbackHistory).map(([revision, entry]) => ({
+			revision: Number(revision),
+			status: entry.status ?? (revision === "112" ? "deployed" : "superseded"),
+		}));
+	const rollbackFrom = storedHistory?.at(-1)?.revision ?? 112;
+	const restoredRevision = rollbackFrom + 1;
 	if (rollbackHistory)
 		for (const [revision, { values, manifest }] of Object.entries(
 			rollbackHistory,
@@ -937,11 +945,11 @@ if [[ -n "\${EXPECT_HISTORY_NAMESPACE:-}" ]]; then
   [[ "\${AGENT_INFRA_HELM_HISTORY_NAMESPACE:-}" == "$EXPECT_HISTORY_NAMESPACE" ]] || exit 15
 fi
 echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
-if [[ "$2" == rollback && "$4" != --check ]]; then test "$AGENT_INFRA_ROLLBACK_FROM" = 112 || exit 7; fi
+if [[ "$2" == rollback && "$4" != --check ]]; then test "$AGENT_INFRA_ROLLBACK_FROM" = ${rollbackFrom} || exit 7; fi
 if [[ "$2" == rollback ]]; then test -d "$AGENT_INFRA_SOURCE_WORKTREE" && test "$AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE" = "${executorTree}"; fi
 if [[ "$2" == rollback && "$4" != --check && "${Boolean(rollbackReadback)}" == true ]]; then
-  cp ${JSON.stringify(root)}/manifest-"$3".yaml ${JSON.stringify(root)}/manifest-113.yaml
-  cp ${JSON.stringify(root)}/values-"$3".json ${JSON.stringify(root)}/values-113.json
+  cp ${JSON.stringify(root)}/manifest-"$3".yaml ${JSON.stringify(root)}/manifest-${restoredRevision}.yaml
+  cp ${JSON.stringify(root)}/values-"$3".json ${JSON.stringify(root)}/values-${restoredRevision}.json
   touch ${JSON.stringify(restored)}
 fi
 if [[ "$2" == gate ]]; then
@@ -1287,8 +1295,8 @@ if [[ "$1" == "history" && "$2" != "agent-infra" ]]; then exit 1; fi
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
 if [[ "$1" == history && "${Boolean(rollbackHistory)}" == true ]]; then
-  if [[ -f ${JSON.stringify(restored)} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
-  printf '%s' '[{"revision":111,"status":"superseded"},{"revision":112,"status":"deployed"}]'; exit 0
+  if [[ -f ${JSON.stringify(restored)} ]]; then printf '%s' '[{"revision":${restoredRevision},"status":"deployed"}]'; exit 0; fi
+  printf '%s' '${JSON.stringify(storedHistory)}'; exit 0
 fi
 if [[ "$1" == get && "${Boolean(rollbackHistory)}" == true ]]; then
   operation="$2"
@@ -4812,6 +4820,91 @@ test("production keeps an ordinary ECI rollback and refuses to narrow a recovery
 			);
 			assert.deepEqual(h.calls(), []);
 		}
+	}
+});
+
+test("a failed ECI attempt cannot hide ACS allocations from protected rollback", (t) => {
+	const eci = sessionHistorySnapshot("eci", {
+		retainBoth: false,
+		providers: ["eci"],
+	});
+	const acs = sessionHistorySnapshot("acs", {
+		agentCompute: "acs",
+		retainBoth: false,
+		providers: ["acs"],
+	});
+	const h = harness({
+		rollbackHistory: { 111: eci, 112: acs, 113: { ...eci, status: "failed" } },
+	});
+	t.after(h.cleanup);
+	const inputs = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	const planned = h.run("plan", inputs);
+	const planError = h.receipt().error;
+	const approval = h.output().match(/^release_identity=(.+)$/mu)[1];
+	const applied = h.run("apply", {
+		...inputs,
+		PLANNED_HELM_COMMIT: helmSha,
+		PLANNED_RELEASE: approval,
+		APPROVAL_RESULT: "success",
+	});
+	assert.deepEqual([planned, applied], [1, 1], h.calls().join("\n"));
+	assert.match(planError, /DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u);
+	assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN/u);
+	assert.equal(h.receipt().revisionBefore, 113);
+	assert.deepEqual(h.calls(), []);
+	assert.doesNotMatch(h.kubeCalls(), /\bexec\b|patch secret production-/u);
+});
+
+test("failed rollback keeps the writer on latest Helm while verifying applicable recovery revisions", (t) => {
+	const eci = sessionHistorySnapshot("eci", {
+		retainBoth: false,
+		providers: ["eci"],
+	});
+	const compatible = sessionHistorySnapshot("eci");
+	const acs = sessionHistorySnapshot("acs");
+	const inputs = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	for (const history of [
+		{ 111: eci, 112: eci, 113: { ...eci, status: "failed" } },
+		{ 111: compatible, 112: acs, 113: { ...eci, status: "failed" } },
+	]) {
+		const h = harness({
+			rollbackHistory: history,
+			rollbackReadback: "mounted",
+		});
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", inputs), 0, h.receipt().error);
+		const recovery = h.receipt().sessionRecovery;
+		const approval = h.output().match(/^release_identity=(.+)$/mu)[1];
+		assert.equal(h.receipt().revisionBefore, 113);
+		const applyInputs = {
+			...inputs,
+			PLANNED_HELM_COMMIT: helmSha,
+			PLANNED_RELEASE: approval,
+			PLANNED_SESSION_RECOVERY: recovery?.binding ?? "",
+			APPROVAL_RESULT: "success",
+		};
+		if (history[111] === compatible) {
+			assert.ok(recovery);
+			const manifest = join(h.root, "manifest-112.yaml");
+			writeFileSync(
+				manifest,
+				history[112].manifest + "\n# changed after Plan\n",
+			);
+			assert.equal(h.run("apply", applyInputs), 1);
+			assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_MOVED/u);
+			assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111 --check"]);
+			writeFileSync(manifest, history[112].manifest);
+		}
+		assert.equal(h.run("apply", applyInputs), 0, h.receipt().error);
+		assert.equal(h.receipt().revisionAfter, 114);
+		assert.deepEqual(h.calls(), [
+			"deploy.sh prod rollback 111 --check",
+			"deploy.sh prod rollback 111",
+		]);
+		assert.equal(
+			h.receipt().sessionRecovery?.restored,
+			history[111] === compatible ? true : undefined,
+		);
 	}
 });
 

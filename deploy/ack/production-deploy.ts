@@ -499,7 +499,7 @@ type Context = {
 	tagPublication?: { proof: string; release: DeploymentRelease };
 	livePreflight?: Record<string, string>;
 	liveValues?: any;
-	rollbackValues?: { current: any; target: any };
+	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
 	lane?: ProductionLane;
@@ -695,30 +695,71 @@ function releaseManifest(context: Context, revision: number): string {
 }
 
 async function prepareRollback(context: Context): Promise<void> {
-	const { current, target } = context.rollbackValues!;
-	if (usesAcsAgentWithSessionScheduling(current)) {
-		const recovery = await import("./session-compute-recovery.ts");
-		const restored = releaseManifest(context, context.inputs.revision!);
-		protectAcsAgentSessionAdmission(context, recovery, current,
-			recovery.sessionRecoveryDeployment(restored, context.lane!.namespace)?.admission);
+	const { current, target, failedHistory } = context.rollbackValues!;
+	const needsSdkRecovery = (values: any) => selectsAcsSessions(values) || carriesAcsSessions(values);
+	if (!failedHistory && !usesAcsAgentWithSessionScheduling(current) && !needsSdkRecovery(current) && !selectsAcsSessions(target)) {
+		recordSessionRecovery(context);
+		return;
 	}
-	if (selectsAcsSessions(current) || selectsAcsSessions(target) || carriesAcsSessions(current)) {
-		const namespace = context.lane!.namespace;
-		const departing = releaseManifest(context, context.selectedRevision!);
-		const restored = releaseManifest(context, context.inputs.revision!);
-		const recovery = await import("./session-compute-recovery.ts");
-		const acceptsAcs = recovery.sessionRecoveryDeployment(restored, namespace)?.admission?.includes("acs");
+	const namespace = context.lane!.namespace;
+	const recovery = await import("./session-compute-recovery.ts");
+	const restored = releaseManifest(context, context.inputs.revision!);
+	const restoredDeployment = recovery.sessionRecoveryDeployment(restored, namespace);
+	const acceptsAcs = restoredDeployment?.admission?.includes("acs");
+	const latest = { revision: context.selectedRevision!, values: current };
+	const sources: (typeof latest & { manifest?: string; sdkRecovery: boolean })[] = [];
+	if (failedHistory) {
+		// Helm still reports the failed attempt as latest. The deployed revision
+		// and any intervening attempts can also have left recoverable allocations.
+		const lastSuccess = failedHistory.findLast(entry => entry.status === "deployed" || entry.status === "superseded");
+		const deployed = failedHistory.find(entry => entry.status === "deployed");
+		const first = deployed?.revision ?? lastSuccess?.revision;
+		if (first === undefined)
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot identify a successful Helm rollback source");
+		const implicated = failedHistory.filter(entry => entry.revision >= first);
+		if (implicated.at(-1)?.revision !== latest.revision ||
+			implicated.some((entry, index) => entry.revision !== first + index || entry.status === "unknown"))
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot verify the successful and failed Helm rollback sources");
+		const lane = context.lane!;
+		for (const { revision } of implicated) {
+			const values = revision === latest.revision ? current : JSON.parse(capture(context, "helm",
+				["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(revision), "-o", "json"], { secret: true }));
+			const manifest = releaseManifest(context, revision);
+			const source = recovery.sessionRecoveryDeployment(manifest, namespace);
+			if (!source?.admission)
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot verify the Session admission of a Helm rollback source");
+			const carriesAcs = source.session === "acs" || source.admission.includes("acs") ||
+				needsSdkRecovery(values) || (usesAcsAgentWithSessionScheduling(values) && values.sessionRuntimeScheduling.compute === "acs");
+			if (carriesAcs && (!acceptsAcs || (source.agent === "acs" && restoredDeployment?.agent !== "acs")))
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
+			sources.push({ revision, values, manifest, sdkRecovery: carriesAcs && source.agent === "eci" });
+		}
+	} else {
+		protectAcsAgentSessionAdmission(context, recovery, current, restoredDeployment?.admission);
+		sources.push({ ...latest, sdkRecovery: needsSdkRecovery(current) });
+	}
+	const approvals = sources.filter(source => source.sdkRecovery);
+	if (!approvals.length && selectsAcsSessions(target)) approvals.push(sources.at(-1)!);
+	if (approvals.length) {
 		if (!acceptsAcs && !selectsAcsSessions(current) && carriesAcsSessions(current))
 			throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
 		if (!acceptsAcs)
 			throw new DeployError("DEPLOY_SESSION_RECOVERY_ADMISSION_MISSING", "the stored Helm target denies creation of retained ACS Sessions");
 		try {
 			const verify = await sdkSessionRecoveryAdoptionVerifier(context);
-			const previous = recovery.storedSdkSessionRecovery(departing, current, namespace, validateDeploymentRelease(current.deploymentRelease), verify);
 			const planned = recovery.storedSdkSessionRecovery(restored, target, namespace, validateDeploymentRelease(target.deploymentRelease), verify);
-			recovery.assertSameSdkSessionRecovery(previous.configuration, planned.configuration);
-			recovery.assertSameSdkSessionRecoveryBudget(previous.capacity, planned.capacity);
-			recordSessionRecovery(context, context.inputs.revision!, planned, previous.manifestSha256);
+			const previous = approvals.map(({ revision, values, manifest }) => {
+				const source = recovery.storedSdkSessionRecovery(manifest ?? releaseManifest(context, revision), values, namespace,
+					validateDeploymentRelease(values.deploymentRelease), verify);
+				recovery.assertSameSdkSessionRecovery(source.configuration, planned.configuration);
+				recovery.assertSameSdkSessionRecoveryBudget(source.capacity, planned.capacity);
+				return { revision, manifestSha256: source.manifestSha256, archiveSha256: source.archiveSha256 };
+			});
+			const sourceBinding = failedHistory
+				? createHash("sha256").update(JSON.stringify([sources.map(({ revision, manifest }) =>
+					[revision, createHash("sha256").update(manifest!).digest("hex")]), previous])).digest("hex")
+				: previous[0]!.manifestSha256;
+			recordSessionRecovery(context, context.inputs.revision!, planned, sourceBinding);
 		} catch (error) {
 			if (error instanceof DeployError && error.code === "DEPLOY_SESSION_RECOVERY_MOVED") throw error;
 			appendFileSync(context.log, `\nSession recovery verification: ${error instanceof Error ? error.stack : "unknown" }\n`);
@@ -914,12 +955,13 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		if (command === "rollback") {
 			// Rollback uses Helm's stored manifest. The chart is supplied for the publication check only.
 			context.env.AGENT_INFRA_CHART_DIR = executorChart;
-			const revision = history.at(-1)?.revision;
+			const latest = history.at(-1);
+			const revision = latest?.revision;
 			if (!revision) throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "cannot bind rollback to the current Helm revision");
 			const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(revision), "-o", "json"]));
 			const target = context.inputs.revision!;
 			const targetValues = active && JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(target), "-o", "json"], { secret: true }));
-			context.rollbackValues = { current: values, target: targetValues };
+			context.rollbackValues = { current: values, target: targetValues, failedHistory: latest?.status === "failed" ? history : undefined };
 			bindReleasePlan(context, revision, { rollbackTo: target });
 			if (values.deploymentRelease) {
 				const release = validateDeploymentRelease(values.deploymentRelease);
