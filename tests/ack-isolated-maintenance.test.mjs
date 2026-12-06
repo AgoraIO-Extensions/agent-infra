@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
-import { tmpdir } from "node:os";
+import { constants as osConstants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
@@ -62,6 +62,30 @@ const source = "a".repeat(40);
 const { assertMaintenanceImages, assertTarget, runMaintenance } = await import(
 	"../deploy/ack/isolated-maintenance.ts"
 );
+
+const nativeFixtureErrors = new Set([
+	"ACK_TEMPLATE_PREFLIGHT_FAILED",
+	"FIXTURE_FROZEN_RUNTIME_SOURCE_UNAVAILABLE",
+	"FIXTURE_SYNTHETIC_API_START_FAILED",
+	"PORT_FORWARD_FAILED",
+	"PORT_FORWARD_TIMEOUT",
+	"PREFLIGHT_CLEANUP_FAILED",
+	"PREFLIGHT_PRIVATE_CLEANUP_FAILED",
+	"TEMPLATE_POD_READINESS_FAILED",
+	"TEMPLATE_PREFLIGHT_FAILED",
+]);
+
+function nativeExit(stage, { status, signal, code, stderr }) {
+	const fixedError = stderr
+		?.split(/\r?\n/u)
+		.find((line) => nativeFixtureErrors.has(line));
+	return [
+		`${stage}: status=${Number.isInteger(status) ? status : "none"}`,
+		`signal=${Object.hasOwn(osConstants.signals, signal) ? signal : "none"}`,
+		`code=${typeof code === "string" && /^E[A-Z_]+$/u.test(code) ? code : "none"}`,
+		`error=${fixedError ?? "none"}`,
+	].join(" ");
+}
 
 test("the isolated namespace UID and bootstrap installation are mandatory", () => {
 	const target = {
@@ -473,6 +497,7 @@ function maintenanceFixture(
 	}
 	const stdout = [];
 	const stderr = [];
+	const nativeDiagnostics = [];
 	const writes = [];
 	const patches = [];
 	const secretReads = [];
@@ -480,19 +505,43 @@ function maintenanceFixture(
 	let dryRunCompleted = false;
 	let childCompleted = false;
 	let candidateClaimWritten = false;
+	const runNative = (stage, file, args, options) => {
+		try {
+			return execFileSync(file, args, {
+				...options,
+				encoding: "utf8",
+				stdio: ["pipe", "pipe", "pipe"],
+			});
+		} catch (error) {
+			nativeDiagnostics.push(nativeExit(stage, error));
+			if (options.detached && error.code === "ETIMEDOUT" && error.pid > 0) {
+				try {
+					process.kill(-error.pid, "SIGKILL");
+				} catch (cleanupError) {
+					if (cleanupError.code !== "ESRCH")
+						nativeDiagnostics.push(
+							nativeExit("native preflight teardown", cleanupError),
+						);
+				}
+			}
+			throw error;
+		}
+	};
 	const run = (file, args, options) => {
 		if (file === process.execPath && recoveryWindow) {
 			recoveryWindow.childStarted = true;
-			const result = execFileSync(file, args, {
+			const result = runNative("native template preflight", file, args, {
 				...options,
 				env: {
 					...options.env,
 					KUBECACHEDIR: join(directory, "kube-cache"),
 					PATH: process.env.PATH,
 				},
-				encoding: "utf8",
-				stdio: ["pipe", "pipe", "pipe"],
-				timeout: 30_000,
+				// Give the native 30s port-forward wait room for fixture setup and teardown.
+				// The 60s test deadline and the qualification expiry are separate bounds.
+				timeout: 45_000,
+				detached: true,
+				killSignal: "SIGKILL",
 			});
 			childCompleted = true;
 			return result;
@@ -588,11 +637,9 @@ function maintenanceFixture(
 							assert(!existsSync(join(args[1], "..", key)));
 					}
 				}
-				const result = execFileSync(file, args, {
+				const result = runNative("native scoped kubectl", file, args, {
 					...options,
 					env: { ...process.env, KUBECACHEDIR: join(directory, "kube-cache") },
-					encoding: "utf8",
-					stdio: ["pipe", "pipe", "pipe"],
 					timeout: 10_000,
 				});
 				if (
@@ -812,6 +859,7 @@ function maintenanceFixture(
 	return {
 		stdout,
 		stderr,
+		nativeDiagnostics,
 		writes,
 		patches,
 		secretReads,
@@ -1176,10 +1224,10 @@ test("the protected maintenance entry distinguishes a recovery candidate from th
 	assert.deepEqual(fixture.writes, []);
 });
 
-async function resetFixturePortForward(port, name) {
+async function resetFixturePortForward(port, name, signal) {
 	const socket = createConnection(port, "127.0.0.1");
 	try {
-		await once(socket, "connect");
+		await once(socket, "connect", { signal });
 		socket.write(
 			[
 				`POST /api/v1/namespaces/${namespace}/pods/${name}/portforward HTTP/1.1`,
@@ -1191,7 +1239,7 @@ async function resetFixturePortForward(port, name) {
 				"",
 			].join("\r\n"),
 		);
-		const [response] = await once(socket, "data");
+		const [response] = await once(socket, "data", { signal });
 		assert.match(response.toString(), /^HTTP\/1\.1 101 /u);
 		socket.resetAndDestroy();
 	} finally {
@@ -1223,6 +1271,7 @@ const intentFailures = {
 for (const mode of [
 	"named-success",
 	"foreign-resource",
+	"forward-failed",
 	"claim-changed",
 	"occupied",
 	"name-collision",
@@ -1300,8 +1349,15 @@ for (const mode of [
 				`
 			import { readQualificationScope } from "./deploy/ack/isolated-recovery-qualification.ts";
 			import { apiFixture } from "./tests/support/ack-recovery-qualification-api.mjs";
-			const port = await apiFixture({ after() {} }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4]);
-			console.log(port);
+			try {
+				const port = await apiFixture({ after() {} }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4]);
+				console.log(port);
+			} catch (error) {
+				const code = error?.message === "FIXTURE_FROZEN_RUNTIME_SOURCE_UNAVAILABLE"
+					? error.message : "FIXTURE_SYNTHETIC_API_START_FAILED";
+				process.stderr.write(code + "\\n");
+				process.exitCode = 1;
+			}
 		`,
 				JSON.stringify(scope),
 				codex.get("agent-runtime-codex").source,
@@ -1310,14 +1366,40 @@ for (const mode of [
 			],
 			{ stdio: ["ignore", "pipe", "pipe"] },
 		);
-		t.after(() => child.kill("SIGTERM"));
+		const closed = new Promise((resolve) =>
+			child.once("close", (status, signal) => resolve({ status, signal })),
+		);
+		t.after(async () => {
+			child.kill("SIGKILL");
+			await closed;
+		});
+		let startupError;
+		child.stderr.setEncoding("utf8").on("data", (value) => {
+			if (nativeFixtureErrors.has(value.trim())) startupError = value.trim();
+		});
 		const port = await Promise.race([
-			once(child.stdout, "data").then(([bytes]) => Number(bytes.toString())),
-			once(child, "exit").then(([code]) =>
-				assert.fail(`Synthetic API exited before startup: ${code}`),
+			once(child.stdout, "data", { signal: t.signal }).then(([bytes]) =>
+				Number(bytes.toString()),
 			),
-		]);
-		assert(Number.isSafeInteger(port) && port > 0);
+			closed.then((exit) =>
+				assert.fail(
+					nativeExit("synthetic API startup", {
+						...exit,
+						stderr: startupError,
+					}),
+				),
+			),
+			once(child, "error").then(([error]) => {
+				throw error;
+			}),
+		]).catch((error) => {
+			if (error instanceof assert.AssertionError) throw error;
+			assert.fail(nativeExit("synthetic API startup", error));
+		});
+		assert(
+			Number.isSafeInteger(port) && port > 0,
+			"synthetic API startup: invalid port",
+		);
 		const actualNow = Date.now.bind(Date);
 		let clock;
 		if (
@@ -1366,15 +1448,40 @@ for (const mode of [
 			recoveryWindow,
 		});
 		if (mode === "named-success")
-			await resetFixturePortForward(port, recoveryWindow.name);
+			await resetFixturePortForward(port, recoveryWindow.name, t.signal);
 		const result = await fixture.start();
-		const snapshot = async () =>
-			await fetch(recoveryWindow.url + "/_fixture").then((value) =>
-				value.json(),
-			);
+		const snapshot = async () => {
+			try {
+				const response = await fetch(recoveryWindow.url + "/_fixture", {
+					signal: t.signal,
+				});
+				return await response.json();
+			} catch (error) {
+				assert.fail(
+					[
+						...fixture.nativeDiagnostics,
+						nativeExit("synthetic API snapshot", {
+							status: child.exitCode,
+							signal: child.signalCode,
+							code: error.cause?.code ?? error.code,
+						}),
+					].join("\n"),
+				);
+			}
+		};
 		const facts = await snapshot();
-		const logs = [...fixture.stdout, ...fixture.stderr].join("\n");
-		assert(!logs.includes(modelToken) && !logs.includes(relayKey));
+		const logs = [...fixture.nativeDiagnostics, ...fixture.stderr].join("\n");
+		assert(
+			[...fixture.stdout, logs].every(
+				(value) => !value.includes(modelToken) && !value.includes(relayKey),
+			),
+			"maintenance output contains a fixture credential",
+		);
+		if (mode === "forward-failed")
+			assert.match(
+				logs,
+				/native template preflight: status=1 signal=none code=none error=PORT_FORWARD_FAILED/u,
+			);
 		if (originalReceipt) {
 			const success = mode === "intent-success";
 			const measured = success || mode === "intent-pass-lost-response";
@@ -1387,7 +1494,7 @@ for (const mode of [
 				facts.intentData["receipt.json"],
 				originalReceipt + (mode === "intent-original-drift" ? "=" : ""),
 			);
-			assert.equal(facts.submitCount, measured ? 1 : 0);
+			assert.equal(facts.submitCount, measured ? 1 : 0, logs);
 			const persisted = facts.intentData["recovery-intent.json"];
 			if (measured) {
 				assert.equal(
@@ -1465,6 +1572,7 @@ for (const mode of [
 			)
 				? 1
 				: 0,
+			logs,
 		);
 		const beforeClaim = [
 			"occupied",
@@ -1499,6 +1607,11 @@ for (const mode of [
 				...Array(5).fill("delete"),
 			],
 			"foreign-resource": ["patch", ...Array(5).fill("create")],
+			"forward-failed": [
+				"patch",
+				...Array(5).fill("create"),
+				...Array(5).fill("delete"),
+			],
 			"named-success": [
 				"patch",
 				...Array(5).fill("create"),

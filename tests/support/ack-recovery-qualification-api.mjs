@@ -52,7 +52,7 @@ export function fixtureAdmits(scope, object, dryRun) {
 	);
 }
 
-function recoveryRuntimeStartup(pod) {
+function loadRecoveryRuntimeValidator() {
 	// The deployed Host follows the frozen release, even when main changes.
 	const source = execFileSync(
 		"git",
@@ -60,14 +60,18 @@ function recoveryRuntimeStartup(pod) {
 			"show",
 			recoveryPublication.source + ":apps/agent-runtime-host/src/index.ts",
 		],
-		{ encoding: "utf8", cwd: new URL("../..", import.meta.url) },
+		{
+			encoding: "utf8",
+			cwd: new URL("../..", import.meta.url),
+			env: { ...process.env, GIT_NO_LAZY_FETCH: "1" },
+		},
 	);
 	const check =
 		/^\tconst validationPod =.*?(?=^\tconst candidateValidation =)/msu.exec(
 			source,
 		)?.[0];
 	assert.ok(check);
-	const validate = compileFunction(check + "return templateValidation;", [
+	return compileFunction(check + "return templateValidation;", [
 		"environment",
 		"binding",
 		"transport",
@@ -77,6 +81,9 @@ function recoveryRuntimeStartup(pod) {
 		"expectedIssuer",
 		"runtimeConfigurationInvalid",
 	]);
+}
+
+function recoveryRuntimeStartup(pod, validate) {
 	const entries = pod.spec.containers.find(
 		(entry) => entry.name === "runtime",
 	).env;
@@ -245,6 +252,14 @@ function kubeSpdyForward(websocket, targetPort) {
 }
 
 export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
+	let validateRuntimeStartup;
+	if (mode === "named-success" || mode === "intent-success") {
+		try {
+			validateRuntimeStartup = loadRecoveryRuntimeValidator();
+		} catch {
+			throw new Error("FIXTURE_FROZEN_RUNTIME_SOURCE_UNAVAILABLE");
+		}
+	}
 	const namespace = recoveryNamespace;
 	const { approved } = scope;
 	const { target, actor } = approved;
@@ -641,8 +656,11 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 					capacity: object.spec.resources.requests,
 				};
 			if (resource === "pods") {
-				if (mode === "named-success" || mode === "intent-success")
-					runtimeStartup = recoveryRuntimeStartup(object);
+				if (validateRuntimeStartup)
+					runtimeStartup = recoveryRuntimeStartup(
+						object,
+						validateRuntimeStartup,
+					);
 				object.spec.nodeName = "virtual-kubelet-fixture";
 				object.metadata.annotations = {
 					"k8s.aliyun.com/eci-instance-id": "eci-fixture",
@@ -789,6 +807,12 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 			return;
 		}
 		calls.push({ verb, resource: "pods/" + channel, name: resourceName });
+		if (channel === "portforward" && mode === "forward-failed") {
+			socket.end(
+				"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+			);
+			return;
+		}
 		if (channel === "portforward" && request.method === "POST") {
 			socket.on("error", (error) => {
 				if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
