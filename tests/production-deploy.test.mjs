@@ -608,6 +608,8 @@ function harness({
 	);
 	writeFileSync(settings, "adopted settings");
 	const lane = join(fixture, "agent-infra");
+	for (const file of ["values-prod.yaml", "values-generic-chart-prod.yaml"])
+		writeFileSync(join(lane, file), "{}\n");
 	const files = {
 		"worker/execution-capacity-profiles.json":
 			"config/worker/execution-capacity-profiles.json",
@@ -3478,6 +3480,98 @@ test("production Eval refuses a legacy staged Secret without the protected decla
 
 	writeFileSync(path, '{"type":"unrelated-runtime-settings"}');
 	assert.equal(h.run("plan", deployApply), 0, h.receipt().error);
+});
+
+test("production Eval rejects a custom staged Secret with truncated material from the actual Helm overlays", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const app = join(h.baseline, "../..");
+	const name = "arbitrary-runtime-stage";
+	const truncated = Buffer.from(evaluationRuntime.slice(0, -12)).toString(
+		"base64",
+	);
+	const base = join(app, "values-prod.yaml");
+	const generic = join(app, "values-generic-chart-prod.yaml");
+	const generated = join(h.root, "generated.json");
+	writeFileSync(
+		base,
+		JSON.stringify({
+			evaluationStorage: {
+				enabled: false,
+				bindingId: evaluationReference.bindingId,
+			},
+		}),
+	);
+	writeFileSync(
+		generic,
+		`evaluationStorage:\n  <<: &binding { runtimeSecretName: ${name} }\n`,
+	);
+	writeFileSync(
+		generated,
+		JSON.stringify({
+			chartSecrets: {
+				enabled: true,
+				items: { [name]: { data: { "runtime.json": truncated } } },
+			},
+		}),
+	);
+	const candidate = execFileSync(
+		"helm",
+		[
+			"template",
+			"agent-infra",
+			new URL("../deploy/ack/chart", import.meta.url).pathname,
+			"-n",
+			"agent-infra-helm-history",
+			"--kube-version",
+			"v1.36.1",
+			"-f",
+			base,
+			"-f",
+			generic,
+			"-f",
+			generated,
+			"--set-string",
+			"workloadNamespace=agent-infra",
+		],
+		{ encoding: "utf8" },
+	);
+	assert.ok(
+		parseAllDocuments(candidate).some((doc) => {
+			const value = doc.toJS();
+			return (
+				value?.kind === "Secret" &&
+				value.metadata?.name === name &&
+				value.data?.["runtime.json"] === truncated
+			);
+		}),
+	);
+	writeFileSync(join(h.root, "history-manifest"), candidate);
+	const originalBase = readFileSync(base);
+	writeFileSync(base, "{}");
+	assert.equal(h.run("plan", deployApply), 1);
+	assert.match(h.receipt().error, /DEPLOY_EVALUATION_ENVIRONMENT_INVALID/u);
+	writeFileSync(base, originalBase);
+	writeFileSync(generic, "{}");
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.match(h.receipt().error, /DEPLOY_EVALUATION_ENVIRONMENT_INVALID/u);
+	assert.ok(!existsSync(h.clusterBaseline));
+	assert.ok(!h.calls().includes("deploy.sh prod deploy"));
+});
+
+test("production Eval refuses an orphaned old runtime file before archiving the candidate baseline", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	declareEvaluation(h);
+	writeFileSync(
+		join(h.baseline, "material", "old-unused-name"),
+		evaluationRuntime,
+	);
+	for (const phase of ["plan", "apply"]) {
+		assert.equal(h.run(phase, deployApply), 1);
+		assert.match(h.receipt().error, /DEPLOY_EVALUATION_LEGACY_MATERIAL/u);
+		assert.ok(!existsSync(h.clusterBaseline));
+	}
 });
 
 test("production Eval retains baseline path restrictions and rollback reads stored Helm inputs", (t) => {

@@ -40,7 +40,10 @@
 从已固定的受保护公共源码加载模块。执行器提供
 `AGENT_INFRA_EVALUATION_RENDERER_MODULE` 时可以直接使用该模块路径。
 生成精确工作负载准入的入口调用同一函数，传既有 `{ kubeconfig }`。
-两条入口都会拒绝旧 `items` 或角色文件中的 Eval 材料。无 Eval 声明的普通渲染无需读取保护来源。
+两条入口都先调用 `requireProductionEvaluationEnvironmentValues(root)`，检查实际传给 Helm 的
+`values-prod.yaml` 和 `values-generic-chart-prod.yaml`。这两个文件只可省略 Eval 或保留默认关闭，
+生成的 JSON 负责提供部署绑定。旧 `items`、角色文件和基准中遗留的完整旧材料均拒绝。
+无 Eval 声明的普通渲染无需读取保护来源。
 渲染临时 Helm 文件留在现有受保护发布进程的私有目录，
 执行器留存的预检清单和日志脱敏，凭据不进入版本库、基准归档或下载工件。
 

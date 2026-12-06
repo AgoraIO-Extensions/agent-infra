@@ -47,8 +47,9 @@ export function baselineFiles(root: string): Files {
 function validateMaterials(files: Files, forward = false): void {
 	// The Helm renderer reads every material reference in this manifest. Each path must
 	// resolve to a file that we will replace with its verified cluster bytes.
-	let legacy = forward && Object.keys(files).some(path =>
-		/^(?:config|release-config\/[a-f0-9]{40})\/(?:api|worker)\/evaluation-storage-(?:binding|runtime\.json)$/u.test(path));
+	let legacy = forward && Object.entries(files).some(([path, bytes]) =>
+		/^(?:config|release-config\/[a-f0-9]{40})\/(?:api|worker)\/evaluation-storage-(?:binding|runtime\.json)$/u.test(path) ||
+		isLegacyProductionEvaluationRuntime("", bytes));
 	try {
 		const manifest = JSON.parse(Buffer.from(files["secrets.json"]!, "base64").toString("utf8"));
 		productionEvaluationReference(manifest);
@@ -57,8 +58,7 @@ function validateMaterials(files: Files, forward = false): void {
 				if (typeof path !== "string" || isAbsolute(path) || !Object.hasOwn(files, normalize(path)))
 					throw new Error();
 			}
-			const runtime = item.keys["runtime.json"];
-			if (forward && isLegacyProductionEvaluationRuntime(name, runtime && files[normalize(runtime)]))
+			if (forward && isLegacyProductionEvaluationRuntime(name, undefined))
 				legacy = true;
 		}
 	} catch {

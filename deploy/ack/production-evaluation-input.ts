@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readSync } from "node:fs";
+import { readFileSync, readSync } from "node:fs";
 import { createRequire } from "node:module";
+import { join } from "node:path";
 
 const namespace = "agent-infra";
 const runtimeSecretName = "agent-infra-evaluation-storage";
@@ -51,14 +52,58 @@ export function productionEvaluationReference(manifest: unknown): ProductionEval
 
 export const legacyProductionEvaluationMaterial = "DEPLOY_EVALUATION_LEGACY_MATERIAL";
 
-export function isLegacyProductionEvaluationRuntime(name: string, encoded: string | undefined) {
+function parseRuntime(bytes: Buffer) {
+	if (bytes.length > maxRuntimeBytes) throw new Error();
+	const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+	const runtime = flatJson(text, 5);
+	if (runtime.schemaVersion !== 1 ||
+		typeof runtime.namespace !== "string" || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(runtime.namespace) ||
+		typeof runtime.bindingId !== "string" || !uuid.test(runtime.bindingId) ||
+		typeof runtime.accessKeyId !== "string" || !/^eval-[a-f0-9]{32}$/u.test(runtime.accessKeyId) ||
+		typeof runtime.secretAccessKey !== "string" || !/^[a-zA-Z0-9_-]{43}$/u.test(runtime.secretAccessKey) ||
+		Buffer.from(runtime.secretAccessKey, "base64url").toString("base64url") !== runtime.secretAccessKey)
+		throw new Error();
+	return {
+		text, namespace: runtime.namespace, bindingId: runtime.bindingId,
+		accessKeyId: runtime.accessKeyId, secretAccessKey: runtime.secretAccessKey,
+	};
+}
+
+export function isLegacyProductionEvaluationRuntime(name: string, encoded: unknown) {
 	if (name === runtimeSecretName) return true;
-	if (!encoded) return false;
+	if (typeof encoded !== "string" || !encoded || encoded.length > maxEncodedBytes) return false;
 	try {
-		const value: unknown = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
-		return object(value) && typeof value.accessKeyId === "string" && value.accessKeyId.startsWith("eval-");
+		parseRuntime(Buffer.from(encoded, "base64"));
+		return true;
 	} catch {
 		return false;
+	}
+}
+
+function hasUnapprovedEvaluationValues(values: Record<string, unknown>) {
+	const evaluation = values.evaluationStorage;
+	if (evaluation !== undefined && (!object(evaluation) ||
+		Object.entries(evaluation).some(([key, value]) => key !== "enabled" || value !== false))) return true;
+	const items = object(values.chartSecrets) && values.chartSecrets.items;
+	const roles = object(values.configuration) ? [values.configuration.api, values.configuration.worker] : [];
+	return (object(items) && Object.entries(items).some(([name, item]) =>
+		isLegacyProductionEvaluationRuntime(name, object(item) && object(item.data) && item.data[runtimeKey]))) ||
+		roles.some(role => object(role) && (Object.hasOwn(role, bindingFile) || Object.hasOwn(role, runtimeFile)));
+}
+
+/** The generated values are the only Helm layer allowed to supply a production Eval binding. */
+export function requireProductionEvaluationEnvironmentValues(root: string) {
+	try {
+		const { parseDocument }: typeof import("yaml") = createRequire(import.meta.url)("yaml");
+		for (const file of ["values-prod.yaml", "values-generic-chart-prod.yaml"]) {
+			const doc = parseDocument(readFileSync(join(root, file), "utf8"), { version: "1.1", merge: true, logLevel: "silent" });
+			if (doc.errors.length) throw new Error();
+			const values: unknown = doc.toJS();
+			if (values === null) continue;
+			if (!object(values) || hasUnapprovedEvaluationValues(values)) throw new Error();
+		}
+	} catch {
+		throw new Error("DEPLOY_EVALUATION_ENVIRONMENT_INVALID");
 	}
 }
 
@@ -67,16 +112,10 @@ function verifyInput(reference: ProductionEvaluationReference, encoded: string) 
 	try {
 		if (encoded.length > maxEncodedBytes) throw new Error();
 		const bytes = Buffer.from(encoded, "base64");
-		if (bytes.length > maxRuntimeBytes || bytes.toString("base64") !== encoded || digest(bytes) !== reference.sha256)
-			throw new Error();
-		const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-		const runtime = flatJson(text, 5);
-		if (runtime.schemaVersion !== 1 || runtime.namespace !== reference.namespace || runtime.bindingId !== reference.bindingId ||
-			typeof runtime.accessKeyId !== "string" || !/^eval-[a-f0-9]{32}$/u.test(runtime.accessKeyId) ||
-			typeof runtime.secretAccessKey !== "string" || !/^[a-zA-Z0-9_-]{43}$/u.test(runtime.secretAccessKey) ||
-			Buffer.from(runtime.secretAccessKey, "base64url").toString("base64url") !== runtime.secretAccessKey)
-			throw new Error();
-		return { runtime: encoded, sensitive: [encoded, text, runtime.accessKeyId, runtime.secretAccessKey] };
+		if (bytes.toString("base64") !== encoded || digest(bytes) !== reference.sha256) throw new Error();
+		const material = parseRuntime(bytes);
+		if (material.namespace !== reference.namespace || material.bindingId !== reference.bindingId) throw new Error();
+		return { runtime: encoded, sensitive: [encoded, material.text, material.accessKeyId, material.secretAccessKey] };
 	} catch {
 		throw new Error("DEPLOY_EVALUATION_INPUT_INVALID");
 	}
@@ -126,11 +165,7 @@ type RenderValues = {
 /** Called by the protected deployment and workload admission values renderer. */
 export function renderProductionEvaluationStorage(values: RenderValues, manifest: unknown, laneNamespace: string,
 	source: { executorStdin: true } | { kubeconfig: string }) {
-	if (Object.entries(values.chartSecrets.items).some(([name, item]) =>
-		isLegacyProductionEvaluationRuntime(name, item.data[runtimeKey])) ||
-		[values.configuration.api, values.configuration.worker].some(role =>
-			Object.hasOwn(role, bindingFile) || Object.hasOwn(role, runtimeFile)))
-		throw new Error(legacyProductionEvaluationMaterial);
+	if (hasUnapprovedEvaluationValues(values)) throw new Error(legacyProductionEvaluationMaterial);
 	const reference = productionEvaluationReference(manifest);
 	if (!reference) return;
 	if (laneNamespace !== namespace) throw new Error("DEPLOY_EVALUATION_REFERENCE_INVALID");

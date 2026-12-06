@@ -16,7 +16,7 @@ import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretB
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
-import { legacyProductionEvaluationMaterial, productionEvaluationReference, readProductionEvaluationInput, requireProductionEvaluationRender,
+import { legacyProductionEvaluationMaterial, productionEvaluationReference, readProductionEvaluationInput, requireProductionEvaluationEnvironmentValues, requireProductionEvaluationRender,
 	requireStagedProductionEvaluation, type ProductionEvaluationReceipt, type ProductionEvaluationReference } from "./production-evaluation-input.ts";
 import type { ForwardReceipt } from "./production-publication-forward.ts";
 import type { AdministratorPublicationState } from "./production-publication-admin-prepare.ts";
@@ -1478,7 +1478,14 @@ function readEvaluationInput(context: Context, reference: ProductionEvaluationRe
 }
 
 function prepareEvaluationInput(context: Context, verifiedPlan?: Receipt) {
-	const root = join(context.helm, "agent-infra", ".secrets", "prod");
+	const app = join(context.helm, "agent-infra");
+	try {
+		if (context.inputs.command === "diff") buildExecutorVerifierDependencies(context);
+		requireProductionEvaluationEnvironmentValues(app);
+	} catch (error) {
+		evaluationFailure(error);
+	}
+	const root = join(app, ".secrets", "prod");
 	let files: ReturnType<typeof baselineFiles>;
 	try {
 		files = baselineFiles(root);
@@ -1494,7 +1501,6 @@ function prepareEvaluationInput(context: Context, verifiedPlan?: Receipt) {
 			throw new Error("DEPLOY_EVALUATION_INPUT_MOVED");
 		if (!input) return;
 		requireStagedProductionEvaluation(input, context.liveValues);
-		if (context.inputs.command === "diff") buildExecutorVerifierDependencies(context);
 		context.evaluationInput = input;
 		context.receipt.evaluationStorageInput = input.receipt;
 		context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE = fileURLToPath(new URL("./production-evaluation-input.ts", import.meta.url));
