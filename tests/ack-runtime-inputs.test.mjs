@@ -5059,6 +5059,8 @@ for (const outcome of [
 	"adopted-empty",
 	"adopted-old",
 	"adopted-original-api",
+	"adopted-independent-intent",
+	"independent-original-drift",
 	"receipt-drift",
 	"stale-mount",
 	"activation-unknown",
@@ -5076,6 +5078,53 @@ for (const outcome of [
 	}, async (t) => {
 		const { f, namespace, trusted, entry, activeImage, sourceBytes } =
 			await recoveryFixture(t);
+		const independent = [
+			"adopted-independent-intent",
+			"independent-original-drift",
+		].includes(outcome);
+		const initialSlot = f.cluster.get(`secret/${candidateReceiptName}`);
+		let originalReceipt;
+		let selectedReceipt;
+		if (independent) {
+			const passed = JSON.parse(
+				Buffer.from(initialSlot.data["receipt.json"], "base64"),
+			);
+			const original = {
+				schemaVersion: 1,
+				status: "claimed",
+				binding: {
+					...passed.binding,
+					operation: { run: "986", attempt: "1" },
+					qualificationScope: {
+						owner: "93a7edb2-f14a-488a-a214-a775c5dd2888",
+						sha256: "a".repeat(64),
+					},
+				},
+			};
+			originalReceipt = Buffer.from(JSON.stringify(original) + "\n").toString(
+				"base64",
+			);
+			passed.binding.qualificationScope = {
+				owner: "fd161c3a-6bfa-4967-aa18-7f176bc503e0",
+				sha256: "b".repeat(64),
+			};
+			passed.binding.intent = {
+				schemaVersion: 1,
+				originalOperation: "986/1",
+				originalReceiptSha256: createHash("sha256")
+					.update(originalReceipt)
+					.digest("hex"),
+				receiptUid: initialSlot.metadata.uid,
+				scopeSha256: passed.binding.qualificationScope.sha256,
+			};
+			selectedReceipt = Buffer.from(JSON.stringify(passed) + "\n").toString(
+				"base64",
+			);
+			initialSlot.data = {
+				"receipt.json": originalReceipt,
+				"recovery-intent.json": selectedReceipt,
+			};
+		}
 		let database;
 		if (outcome === "adopted-original-api") {
 			const { openPostgresTestClient, startPostgresTestDatabase } =
@@ -5745,9 +5794,33 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		);
 		await rm(planDir, { recursive: true });
 		const slot = get("secret", candidateReceiptName);
-		frozenValidation = JSON.parse(
+		const frozen = JSON.parse(
 			Buffer.from(slot.data[recoveryAdoptionAttemptKey], "base64"),
-		).validation;
+		);
+		frozenValidation = frozen.validation;
+		if (independent) {
+			assert.equal(slot.data["receipt.json"], originalReceipt);
+			assert.equal(slot.data["recovery-intent.json"], selectedReceipt);
+			assert.equal(
+				frozen.receiptSha256,
+				createHash("sha256").update(selectedReceipt).digest("hex"),
+			);
+			const old = await originalCodexRecoveryStatus({
+				request: { ...request, candidateOperation: "986/1" },
+				executorSource: statusExecutorSource,
+				target: trusted,
+				successorState: "not-found",
+				get,
+				directory,
+				kubectl,
+			});
+			assert.equal(old.status, "not-attempted");
+			assert.equal(old.candidateStatus, "claimed");
+			assert.equal(old.submission, "unknown");
+			assert.equal(old.validationRef, undefined);
+			if (outcome === "independent-original-drift")
+				initialSlot.data["receipt.json"] += "=";
+		}
 		if (database) {
 			const snapshot = await f.save(join(directory, "named-slot.json"), {
 				slot,
@@ -5846,6 +5919,10 @@ process.stdout.write(JSON.stringify(result));
 					/Expected values to be strictly deep-equal/u,
 					["check"],
 				],
+				"independent-original-drift": [
+					/ACK_4405_CANDIDATE_INTENT_INVALID/u,
+					[],
+				],
 				"stale-mount": [
 					/RUNTIME_INPUT_TRIAL_CONSUMER_INVALID/u,
 					["check", "claim", "check", "helm", "api", "api"],
@@ -5879,11 +5956,19 @@ process.stdout.write(JSON.stringify(result));
 			get,
 			kubectl,
 		};
-		if (outcome === "tampered-plan-source") {
+		if (
+			outcome === "tampered-plan-source" ||
+			outcome === "independent-original-drift"
+		) {
 			await assert.rejects(originalCodexRecoveryStatus(statusInput));
 			return;
 		}
 		const status = await originalCodexRecoveryStatus(statusInput);
+		if (independent) {
+			const current = get("secret", candidateReceiptName);
+			assert.equal(current.data["receipt.json"], originalReceipt);
+			assert.equal(current.data["recovery-intent.json"], selectedReceipt);
+		}
 		assert.equal(status.planExecutorSource, planExecutorSource);
 		assert.equal(status.statusExecutorSource, statusExecutorSource);
 		if (successor)

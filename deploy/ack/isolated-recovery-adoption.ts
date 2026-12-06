@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
 import { codexTrialImageDigest, codexTrialRepository } from "./active-codex-trial.ts";
 import { configurationMount, rebindRecoveryConfiguration } from "./configuration-source-preflight.ts";
-import { candidateReceiptName, readRecoveryCandidate, recoveryAdoptionAttemptKey, recoveryNamespace, recoveryPublication } from "./isolated-recovery-candidate.ts";
+import { candidateReceiptName, readRecoveryCandidate, readRecoveryCandidateEvidence, recoveryAdoptionAttemptKey, recoveryNamespace, recoveryPublication } from "./isolated-recovery-candidate.ts";
 import { verifyManagedReleaseObjects } from "./isolated-publication-drift.ts";
 import { renderedHash } from "./isolated-publication-assembly.ts";
 import { runRecoveryCatalogPhase } from "./isolated-recovery-release.ts";
@@ -151,17 +151,21 @@ export async function recoverOriginalCodex({
 		assert(planned?.state !== "attempted", "ACK_4405_ADOPTION_ALREADY_ATTEMPTED");
 		assert(planned?.state === "planned", "ACK_4405_ADOPTION_PLAN_REQUIRED");
 	}
-	const approvalIdentity = {
+	const approvalContext = {
 		schemaVersion: 1, operation: request.candidateOperation, executorSource: request.executorSource,
 		baselineRevision, publicationId: request.publicationId, imageDigest, target,
 		baselineSha256: digest(previous.record.manifest), requestSha256: digest(JSON.stringify(request)),
-		receiptUid: initialSlot.metadata.uid, receiptSha256: digest(initialSlot.data["receipt.json"]),
+		receiptUid: initialSlot.metadata.uid,
 	};
 	if (planned) {
-		assert(Object.entries(approvalIdentity).every(([key, value]) => isDeepStrictEqual(planned[key], value)) &&
+		assert(Object.entries(approvalContext).every(([key, value]) => isDeepStrictEqual(planned[key], value)) &&
 			typeof planned.receiptVersion === "string" && /^template-[a-f0-9]{64}$/u.test(planned.validationRef) &&
 			typeof planned.validation === "string", "ACK_4405_ADOPTION_PLAN_DRIFT");
 	}
+	const evidence = readRecoveryCandidateEvidence(() => initialSlot, target, request.candidateOperation);
+	assert(evidence?.value.status === "passed", "ACK_4405_CANDIDATE_UNAVAILABLE");
+	const approvalIdentity = { ...approvalContext, receiptSha256: evidence.receiptSha256 };
+	if (planned) assert.equal(planned.receiptSha256, evidence.receiptSha256, "ACK_4405_ADOPTION_PLAN_DRIFT");
 	const old = objects(previous.record.manifest);
 	const baseline = configPair(old);
 	const currentStamps = () => verifyManagedReleaseObjects(old, names => {
@@ -183,6 +187,7 @@ export async function recoverOriginalCodex({
 	const candidateDirectory = join(directory, "candidate");
 	await mkdir(candidateDirectory, { mode: 0o700 });
 	const candidate = await readRecoveryCandidate(getSlot, target, request.candidateOperation, imageDigest, candidateDirectory);
+	assert.equal(candidate.receiptSha256, approvalIdentity.receiptSha256, "ACK_4405_ADOPTION_PLAN_DRIFT");
 	assert.equal(candidate.binding.activeImage, activeImage);
 	const revision = candidate.expected.templates[0]!.configurationRevision;
 	const previousDigest = codexTrialImageDigest(activeImage)!;
@@ -375,19 +380,32 @@ export async function originalCodexRecoveryStatus({
 }) {
 	assert(sourceShaPattern.test(executorSource), "ACK_4405_ADOPTION_EXECUTOR_SOURCE_INVALID");
 	const slot = get("secret", candidateReceiptName);
-	assert(slot.kind === "Secret" && slot.metadata.name === candidateReceiptName && slot.metadata.namespace === target.namespace &&
-		slot.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === target.installationId &&
-		!slot.metadata.deletionTimestamp);
+	const evidence = readRecoveryCandidateEvidence(() => slot, target, request.candidateOperation);
 	const report = { kind: "ack-4405-recovery-adoption-status", candidateOperation: request.candidateOperation,
 		publicationId: request.publicationId, successorState, statusExecutorSource: executorSource, businessVerified: false };
 	const raw = slot.data?.[recoveryAdoptionAttemptKey];
-	if (raw === undefined) return { ...report, status: "not-attempted" };
+	if (evidence?.value.status === "claimed")
+		return { ...report, status: "not-attempted", candidateStatus: "claimed", submission: "unknown" };
+	if (raw === undefined) {
+		if (!evidence?.binding.intent) return { ...report, status: "not-attempted" };
+		const validUntil = evidence.value.validUntil as number;
+		if (validUntil <= Date.now()) return { ...report, status: "not-attempted", candidateStatus: "expired" };
+		const candidateDirectory = join(directory, "status-candidate");
+		await mkdir(candidateDirectory, { mode: 0o700 });
+		const candidate = await readRecoveryCandidate(() => get("secret", candidateReceiptName),
+			target, request.candidateOperation, evidence.binding.imageDigest, candidateDirectory);
+		assert.equal(candidate.receiptSha256, evidence.receiptSha256, "ACK_4405_CANDIDATE_SLOT_CHANGED");
+		candidate.assertCurrent();
+		return { ...report, status: "not-attempted", candidateStatus: "passed", validUntil, receiptSha256: evidence.receiptSha256 };
+	}
+	assert(evidence?.value.status === "passed");
 	const attempt = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
 	assert(attempt.schemaVersion === 1 && attempt.operation === request.candidateOperation &&
 		attempt.executorSource === request.executorSource && attempt.publicationId === request.publicationId &&
 		attempt.requestSha256 === digest(JSON.stringify(request)) && attempt.baselineRevision === baselineRevision && /^sha256:[0-9a-f]{64}$/u.test(attempt.imageDigest));
 	assert(/^template-[a-f0-9]{64}$/u.test(attempt.validationRef) && isDeepStrictEqual(attempt.target, target) &&
-		attempt.receiptUid === slot.metadata.uid && attempt.receiptSha256 === digest(slot.data["receipt.json"]) &&
+		attempt.receiptUid === slot.metadata.uid && attempt.receiptSha256 === evidence.receiptSha256 &&
+		attempt.imageDigest === evidence.binding.imageDigest && attempt.validUntil === evidence.value.validUntil &&
 		Number.isSafeInteger(attempt.validUntil));
 	const planExecutorSource = attempt.executorSource as string;
 	if (attempt.state === "planned") return { ...report, planExecutorSource,

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -153,7 +154,12 @@ function slotFixture({ conflict = false, lostResponse = false } = {}) {
 						item.value === secret.metadata.uid,
 				),
 			);
-			secret.data = structuredClone(ops.at(-1).value);
+			const write = ops.at(-1);
+			if (write.path === "/data") secret.data = structuredClone(write.value);
+			else {
+				assert.equal(write.path, "/data/recovery-intent.json");
+				secret.data["recovery-intent.json"] = write.value;
+			}
 			secret.metadata.resourceVersion = String(
 				Number(secret.metadata.resourceVersion) + 1,
 			);
@@ -169,6 +175,46 @@ const candidate = {
 	imageDigest,
 	activeImage,
 };
+
+test("the explicit recovery intent appends one claim without rewriting the original receipt", () => {
+	const slot = slotFixture();
+	const oldScope = {
+		owner: "c0d91f83-9f27-4a19-8191-ae73c60ddba0",
+		sha256: "a".repeat(64),
+	};
+	claimRecoveryCandidate({
+		...slot,
+		...candidate,
+		qualificationScope: oldScope,
+	});
+	const original = slot.secret.data["receipt.json"];
+	const qualificationScope = {
+		owner: "fd161c3a-6bfa-4967-aa18-7f176bc503e0",
+		sha256: "b".repeat(64),
+	};
+	const newRun = {
+		...slot,
+		...candidate,
+		operation: { run: "12", attempt: "1" },
+		expectedUid: slot.secret.metadata.uid,
+		qualificationScope,
+		intent: {
+			schemaVersion: 1,
+			originalOperation: "11/1",
+			originalReceiptSha256: createHash("sha256")
+				.update(original)
+				.digest("hex"),
+			receiptUid: slot.secret.metadata.uid,
+			scopeSha256: qualificationScope.sha256,
+		},
+	};
+	const added = claimRecoveryCandidate(newRun);
+	assert.equal(slot.secret.data["receipt.json"], original);
+	assert.equal(slot.secret.data["recovery-intent.json"], added.claimed);
+	assert.equal(added.uid, slot.secret.metadata.uid);
+	assert.equal(added.resourceVersion, "2");
+	assert.throws(() => claimRecoveryCandidate(newRun), /OPERATION_EXISTS/);
+});
 test("wrong source or install and an unconfirmed claim cannot start model work", async (t) => {
 	const unused = await mkdtemp(join(tmpdir(), "ack-recovery-unavailable-"));
 	t.after(() => rm(unused, { recursive: true, force: true }));

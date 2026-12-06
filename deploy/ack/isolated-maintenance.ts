@@ -19,6 +19,7 @@ import { decodeHelmRelease } from "./copy-helm-history.ts";
 
 import {
 	candidateReceiptName, recoveryAdoptionAttemptKey, assertRecoveryCandidateVacant, claimRecoveryCandidate, publishRecoveryCandidate, RecoveryCandidateError, recoveryPublication,
+	type RecoveryQualificationIntent,
 } from "./isolated-recovery-candidate.ts";
 
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, readQualificationScope, verifyQualificationWindow } from "./isolated-recovery-qualification.ts";
@@ -57,6 +58,7 @@ type Inputs = {
 	codex: Publication;
 	workerConfiguration: { name: string; sha256: string };
 	recoveryQualification?: Record<string, unknown>;
+	recoveryQualificationIntent?: RecoveryQualificationIntent;
 	repair: {
 		revision: number;
 		helmHistoryRetained?: boolean;
@@ -611,6 +613,10 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			"--kubeconfig", kubeconfig, "--namespace", namespace, "--request-timeout=30s", ...args,
 		], { input });
 		const qualificationScope = recovery ? readQualificationScope(inputs.recoveryQualification!) : undefined;
+		const candidateBinding = {
+			target, operation, imageReference: candidate.source, imageDigest: candidate.digest,
+			activeImage: initial.codexImage.source, qualificationScope: qualificationScope?.binding, intent: inputs.recoveryQualificationIntent,
+		};
 		let scopeFile: string | undefined;
 		let claim: ReturnType<typeof claimRecoveryCandidate> | undefined;
 		let guardStamps: string[][] | undefined;
@@ -624,7 +630,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			const { approved } = qualificationScope;
 			requireValue(approved.actor === qualificationActor(env) && isDeepStrictEqual(approved.target, target) &&
 				qualificationScope.imageReference === candidate.source, "QUALIFICATION_SCOPE_INVALID");
-			assertRecoveryCandidateVacant(readCandidateReceipt, target, approved.receiptUid);
+			assertRecoveryCandidateVacant(readCandidateReceipt, candidateBinding, approved.receiptUid);
 		}
 		const { qualificationDryRunObjects } = await import("./template-model-preflight.mjs");
 		const qualification = qualificationScope && {
@@ -641,8 +647,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 				requireValue(isDeepStrictEqual(qualificationGuardStamps(qualificationScope, qualificationKube), guardStamps), "QUALIFICATION_GUARD_UNVERIFIED");
 				qualificationAbsence(qualificationScope, qualificationKube);
 				claim = claimRecoveryCandidate({
-					target, operation, imageReference: candidate.source, imageDigest: candidate.digest,
-					activeImage: initial.codexImage.source, qualificationScope: qualificationScope.binding, expectedUid: approved.receiptUid,
+					...candidateBinding, expectedUid: approved.receiptUid,
 					read: readCandidateReceipt, patch: writeCandidatePatch, beforePatch: () => assertQualificationFresh(qualificationScope),
 				});
 				assertQualificationFresh(qualificationScope);
@@ -710,7 +715,7 @@ export async function runMaintenance(
 		const safeDrainError = error instanceof Error && coreDrainCommands.has(env.ACK_4405_COMMAND ?? "") &&
 			/^ACK_4405_(?:DRAIN_|BASELINE_OBJECT_)[A-Z_]+$/u.test(error.message);
 		const safeQualificationError = error instanceof Error && env.ACK_4405_COMMAND === "qualify-codex-recovery" &&
-			/^ACK_4405_(?:QUALIFICATION_(?:SCOPE_INVALID|WINDOW_EXPIRED|RESOURCE_OCCUPIED|GUARD_UNVERIFIED|PERMISSION_UNVERIFIED)|CANDIDATE_SLOT_(?:INVALID|CHANGED))$/u.test(error.message);
+			/^ACK_4405_(?:QUALIFICATION_(?:SCOPE_INVALID|WINDOW_EXPIRED|RESOURCE_OCCUPIED|GUARD_UNVERIFIED|PERMISSION_UNVERIFIED)|CANDIDATE_(?:SLOT_(?:INVALID|CHANGED)|INTENT_INVALID))$/u.test(error.message);
 		report.stderr(error instanceof MaintenanceError || error instanceof RecoveryCandidateError || safeDrainError || safeQualificationError
 			? error.message : "ACK_4405_MAINTENANCE_FAILED");
 		return 1;
