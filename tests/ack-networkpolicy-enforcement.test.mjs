@@ -2774,14 +2774,20 @@ test("the rollout gate accepts only the chart's PostgreSQL TLS bootstrap shape",
 			tlsSecretRef: { name: "db-tls" },
 		},
 	};
-	for (const tlsReadOnly of [
-		null,
-		{ user: "preview_reader", database: "platform_test" },
+	const readOnly = { user: "preview_reader", database: "platform_test" };
+	for (const postgres of [
+		{ tlsReadOnly: null },
+		{ tlsReadOnly: readOnly },
+		{
+			tlsReadOnly: readOnly,
+			requireRoleInitialization: true,
+			bootstrapInstallationId: "2d63543f-7f29-4132-828a-cb9a319e62bb",
+		},
 	]) {
 		const rendered = renderAckChart(
 			{
 				...values,
-				postgres: { ...values.postgres, tlsReadOnly },
+				postgres: { ...values.postgres, ...postgres },
 			},
 			namespace,
 		);
@@ -2790,7 +2796,7 @@ test("the rollout gate accepts only the chart's PostgreSQL TLS bootstrap shape",
 			atomicRolloutPeerV1(rendered.stdout, namespace).requiredComputes,
 			[],
 		);
-		if (!tlsReadOnly) continue;
+		if (!postgres.tlsReadOnly || postgres.requireRoleInitialization) continue;
 		const documents = parseAllDocuments(rendered.stdout).map((doc) =>
 			doc.toJSON(),
 		);

@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
-import { fail, instant, NetworkPolicyEnforcementError, parseNetworkPolicyEvidence, record, text, uidPattern, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
+import { fail, instant, namePattern, NetworkPolicyEnforcementError, parseNetworkPolicyEvidence, record, text, uidPattern, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import { fileStorageSecrets, verifyFileStorageSecret } from "./file-storage-secret.ts";
 import { postgresHbaName, postgresHbaVolume } from "./postgres-hba.ts";
 import { privateJson } from "./private-input.ts";
