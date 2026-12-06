@@ -62,7 +62,11 @@ async function fixture(t) {
 		create table platform.runtime_target_registrations (agent_id text, source text,
 			registration jsonb, primary key (agent_id, source));
 		create table platform.conversation_executions (agent_id text, actor_id text,
-			channel_id text, principal_type text, status text, input text);
+			channel_id text, principal_type text, status text, input text,
+			execution_id text, conversation_id text, session_generation bigint);
+		create table platform.conversation_generation_tombstones (execution_id text,
+			conversation_id text, session_generation bigint, status text,
+			primary key (conversation_id, session_generation));
 		create table platform.conversations (id text primary key, agent_id text,
 			channel_id text, principal_type text);
 		create table platform.outbox_items (scope_type text, scope_id text, operation text, status text, payload jsonb);
@@ -85,6 +89,7 @@ async function fixture(t) {
 			('agent_approved', 'wecom_user', 'wecom_app:binding', 'user', 'completed', ''),
 			('agent_approved', 'wecom_legacy', 'wecom', 'user', 'waiting', ''),
 			('agent_approved', 'eval_app', 'eval', 'application', 'processing', ''),
+			('agent_approved', 'eval_user', 'eval', 'user', 'waiting', ''),
 			('agent_approved', 'other', 'api:user', 'user', 'future_state', ''),
 			('agent_approved', 'opaque', 'future-channel-marker', 'user', 'submitted', ''),
 			('agent_approved', 'any', 'web', 'user', 'failed', ''),
@@ -162,7 +167,7 @@ test("PostgreSQL snapshots bind scope and registration and cover every accepted 
 		wecom_legacy: { waiting: 1, active: 0, unknown: 0 },
 		wecom_bot: { waiting: 0, active: 0, unknown: 1 },
 		wecom_app: { waiting: 0, active: 0, unknown: 0 },
-		eval: { waiting: 0, active: 1, unknown: 0 },
+		eval: { waiting: 1, active: 1, unknown: 0 },
 		unknown: { waiting: 0, active: 0, unknown: 1 },
 	});
 	assert.deepEqual(snapshot.inFlight.supplements.wecom_app, {
@@ -203,11 +208,30 @@ test("PostgreSQL snapshots bind scope and registration and cover every accepted 
 	await admin`delete from platform.runtime_target_registrations where agent_id = ${scope.agentId}`;
 	await admin`delete from platform.conversation_executions where agent_id = ${scope.agentId}`;
 	await admin`delete from platform.outbox_items where scope_id = 't'`;
+	await admin`insert into platform.conversation_executions values
+		(${scope.agentId}, 'wecom_user', 'wecom_app:binding', 'user', 'completed', '',
+			'execution-with-pending-isolation', 't', 1),
+		('agent_other', 'other_user', 'wecom_app:other', 'user', 'completed', '',
+			'other-execution-with-pending-isolation', 'other_t', 1)`;
+	await admin`insert into platform.outbox_items values
+		('conversation', 't', 'conversation.turn.submit.v1', 'succeeded', '{}')`;
+	await admin`insert into platform.conversation_generation_tombstones values
+		('execution-with-pending-isolation', 't', 1, 'pending'),
+		('other-execution-with-pending-isolation', 'other_t', 1, 'pending')`;
+	const isolationPending = await readManagedRuntime(reader, scope);
+	assert.equal(isolationPending.inFlight.complete, false);
+	assert.deepEqual(isolationPending.inFlight.executions.wecom_app, {
+		waiting: 0,
+		active: 0,
+		unknown: 1,
+	});
+	await admin`update platform.conversation_generation_tombstones set status = 'confirmed'
+		where conversation_id = 't'`;
 	const empty = await readManagedRuntime(reader, scope);
 	assert.equal(empty.registration, null);
 	assert.equal(empty.workload.podUid, podUid);
 	assert.equal(empty.inFlight.complete, true);
-	assert.deepEqual(empty.inFlight.executions.web, {
+	assert.deepEqual(empty.inFlight.executions.wecom_app, {
 		waiting: 0,
 		active: 0,
 		unknown: 0,

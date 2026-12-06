@@ -223,11 +223,18 @@ async function readScope(sql: Sql, scope: Scope) {
 async function readInFlight(sql: Sql, agentId: string) {
 	// All accepted turns land in conversation_executions. A durable supplement can
 	// wait in outbox before it is delivered or atomically promoted to its own Execution.
+	// A terminal Execution can still hold capacity until its old generation is isolated.
 	const rows = await sql<LedgerRow[]>`
 		with executions as (
-			select 'execution' as kind, channel_id, principal_type, status::text
-			from platform.conversation_executions where agent_id = ${agentId}
-				and (status is null or status::text not in ('completed', 'failed', 'cancelled'))
+			select 'execution' as kind, e.channel_id, e.principal_type,
+				case when e.status::text is distinct from 'processing' and t.execution_id is not null
+					then 'unknown' else e.status::text end as status
+			from platform.conversation_executions e
+			left join platform.conversation_generation_tombstones t
+				on t.conversation_id = e.conversation_id and t.session_generation = e.session_generation
+				and t.execution_id = e.execution_id and t.status is distinct from 'confirmed'
+			where e.agent_id = ${agentId}
+				and (t.execution_id is not null or e.status is null or e.status::text not in ('completed', 'failed', 'cancelled'))
 			limit ${rowLimit + 1}
 		), supplements as (
 			select 'supplement' as kind, c.channel_id, c.principal_type, o.status::text
@@ -245,7 +252,7 @@ async function readInFlight(sql: Sql, agentId: string) {
 				when channel_id = 'wecom' and principal_type = 'user' then 'wecom_legacy'
 				when channel_id ~ '^wecom_bot:.+$' and principal_type = 'user' then 'wecom_bot'
 				when channel_id ~ '^wecom_app:.+$' and principal_type = 'user' then 'wecom_app'
-				when channel_id = 'eval' and principal_type = 'application' then 'eval'
+				when channel_id = 'eval' and principal_type in ('user', 'application') then 'eval'
 				else 'unknown'
 			end as channel, count(*)::int as count
 		from (select * from executions union all select * from supplements) ledger

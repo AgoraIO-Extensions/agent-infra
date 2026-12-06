@@ -1,6 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { isAbsolute } from "node:path";
+import { validatePublicationRun } from "../release/image-mirror.ts";
+import { previewArtifactReader } from "../release/preview-artifact.ts";
 import {
 	digest,
 	projectSnapshot,
@@ -14,6 +17,11 @@ import {
 const namespace = "agent-infra";
 const deployment = "agent-infra-api";
 const container = "platform-api";
+const repository = "AgoraIO-Extensions/agent-infra";
+const repositoryId = 1316991471;
+const productionWorkflow = ".github/workflows/deploy-production.yml";
+const statusTitle = "workflow_dispatch | deploy-production | status";
+const readCommands = /^workflow_dispatch \| deploy-production \| (status|verify|diff)$/u;
 const maximumPinAgeMs = 15 * 60_000;
 const apiName = /^agent-infra-api-[a-z0-9-]{1,46}$/u;
 const configurationName = /^[a-z0-9][a-z0-9.-]{0,240}-[a-f0-9]{10}$/u;
@@ -21,13 +29,15 @@ const imageId = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[\w./:-]+@)?sha256:[a-f0-9]{64}$
 const image = /^[\w./:@-]{1,253}$/u;
 
 // Usage: node managed-runtime-acceptance-readback.ts --kubeconfig /existing/reader < verified-pins.json
-// Pin the deployment from its verified production receipt and read-only metadata;
+// Provide the existing production status run/attempt and pin the deployment and read-only metadata;
 // the Agent, unique Owner and template come from the original Owner's API receipt.
 type Pins = Scope & {
 	verifiedAt: string;
 	sourceSha: string;
 	version: string;
 	helmRevision: number;
+	statusRun: number;
+	statusAttempt: number;
 	namespaceUid: string;
 	deploymentUid: string;
 	deploymentGeneration: number;
@@ -42,6 +52,8 @@ const failures = [
 	...readerFailures,
 	"MANAGED_RUNTIME_INPUT_INVALID",
 	"MANAGED_RUNTIME_KUBERNETES_READ_FAILED",
+	"MANAGED_RUNTIME_RELEASE_UNAVAILABLE",
+	"MANAGED_RUNTIME_RELEASE_CHANGED",
 	"MANAGED_RUNTIME_READER_IDENTITY_MISMATCH",
 	"MANAGED_RUNTIME_REPLICA_READ_FAILED",
 	"MANAGED_RUNTIME_REPLICA_EXEC_DENIED",
@@ -73,7 +85,7 @@ function readPins(): Pins {
 		if (!validScope(pins) || !fresh(pins) ||
 			!matches(pins.sourceSha, /^[a-f0-9]{40}$/u) ||
 			!matches(pins.version, /^v\d+\.\d+\.\d+$/u) ||
-			![pins.helmRevision, pins.deploymentGeneration].every(positive) ||
+			![pins.helmRevision, pins.statusRun, pins.statusAttempt, pins.deploymentGeneration].every(positive) ||
 			![pins.namespaceUid, pins.deploymentUid, pins.podUid].every(value => matches(value, uid)) ||
 			!matches(pins.podName, apiName) || !matches(pins.apiImage, image) ||
 			!matches(pins.apiImageId, imageId) ||
@@ -82,6 +94,86 @@ function readPins(): Pins {
 		return pins;
 	} catch {
 		throw inputInvalid();
+	}
+}
+
+function verifiedRelease(pins: Pins) {
+	const reader = previewArtifactReader(process.env, process.env.GH_TOKEN, tmpdir());
+	const { statusRun, statusAttempt } = pins;
+	const trustedRun = (run: { repository?: { id?: number; full_name?: string }; head_repository?: { id?: number } }) =>
+		run?.repository?.id === repositoryId && run.repository.full_name === repository &&
+		run.head_repository?.id === repositoryId;
+	const readArtifact = (run: number, name: string, member: string, head: string, branch: string) => {
+		const artifact = reader.readVerified(run, name, member);
+		const origin = artifact?.run;
+		if (!artifact || origin?.id !== run || origin.repository_id !== repositoryId ||
+			origin.head_repository_id !== repositoryId || origin.head_sha !== head || origin.head_branch !== branch)
+			throw sourceMismatch();
+		return artifact;
+	};
+	const current = (startedAt: number) => startedAt <= Date.now() && Date.now() - startedAt <= maximumPinAgeMs;
+	try {
+		const run = reader.json(`actions/runs/${statusRun}/attempts/${statusAttempt}`);
+		const start = Date.parse(run.run_started_at);
+		if (!trustedRun(run) || run.id !== statusRun || run.run_attempt !== statusAttempt ||
+			run.path?.split("@", 1)[0] !== productionWorkflow || run.event !== "workflow_dispatch" ||
+			run.head_branch !== "main" || !matches(run.head_sha, /^[a-f0-9]{40}$/u) ||
+			run.display_title !== statusTitle || run.status !== "completed" || run.conclusion !== "success" || !current(start))
+			throw sourceMismatch();
+		const status = readArtifact(statusRun, `deploy-plan-receipt-${statusAttempt}`, "deploy-receipt.json", run.head_sha, "main");
+		const record = JSON.parse(status.text);
+		const revision = Array.isArray(record.history) && record.history.at(-1);
+		const { sourceSha, version, publication } = record;
+		if (record.kind !== "agent-infra-production-deploy" || record.schemaVersion !== 1 ||
+			record.command !== "status" || record.phase !== "plan" || record.passed !== true ||
+			record.run?.id !== String(statusRun) || record.run?.attempt !== String(statusAttempt) ||
+			revision?.status !== "deployed" || revision.revision !== record.revisionBefore ||
+			revision.revision !== pins.helmRevision || sourceSha !== pins.sourceSha || version !== pins.version ||
+			!positive(publication?.runId) || !positive(publication?.attempt))
+			throw sourceMismatch();
+
+		const { runId, attempt } = publication;
+		const producer = reader.json(`actions/runs/${runId}/attempts/${attempt}`);
+		if (!trustedRun(producer) || producer.event !== "push" || producer.head_branch !== version ||
+			producer.head_sha !== sourceSha || validatePublicationRun(producer, String(runId), String(attempt)) !== sourceSha)
+			throw sourceMismatch();
+		const indexes = readArtifact(runId, `published-platform-indexes-${sourceSha}-${attempt}`,
+			"published-platform-indexes.jsonl", sourceSha, version);
+		const [apiImage, ...duplicates] = indexes.text.trim().split("\n").map(line => JSON.parse(line))
+			.filter(row => row.reference === `ghcr.io/agoraio-extensions/agent-infra/platform-api:${version}` && row.sourceTag === undefined);
+		const apiDigest = apiImage?.platformDigests?.["linux/amd64"];
+		if (!apiImage || duplicates.length > 0 || apiImage.commitSha !== sourceSha ||
+			apiImage.digest !== apiImage.indexDigest || !matches(apiImage.indexDigest, /^sha256:[a-f0-9]{64}$/u) ||
+			!matches(apiDigest, /^sha256:[a-f0-9]{64}$/u) || !pins.apiImage.endsWith(`/platform-api@${apiDigest}`))
+			throw sourceMismatch();
+
+		// Recheck both sides of the sample. The status workflow independently reads
+		// Helm, while the protected write queue identifies possible later changes.
+		const confirmStable = () => {
+			try {
+				const { workflow_runs: runs } = reader.json(
+					"actions/workflows/deploy-production.yml/runs?branch=main&event=workflow_dispatch&per_page=100",
+				);
+				if (!current(start) || !Array.isArray(runs) || !runs.some(candidate =>
+					candidate.id === statusRun && candidate.run_attempt === statusAttempt && candidate.head_sha === run.head_sha &&
+					candidate.status === "completed" && candidate.conclusion === "success") ||
+					runs.some(candidate => !readCommands.test(candidate.display_title ?? "") &&
+						(candidate.status !== "completed" || !(Date.parse(candidate.updated_at) < start))))
+					throw new ReadbackError("MANAGED_RUNTIME_RELEASE_CHANGED");
+			} catch (error) {
+				if (error instanceof ReadbackError) throw error;
+				throw new ReadbackError("MANAGED_RUNTIME_RELEASE_UNAVAILABLE");
+			}
+		};
+		return {
+			confirmStable, sourceSha, version, helmRevision: revision.revision,
+			statusRun, statusAttempt, statusReceiptDigest: status.digest,
+			publicationRun: runId, publicationAttempt: attempt, publicationReceiptDigest: indexes.digest,
+			apiIndexDigest: apiImage.indexDigest, apiImageDigest: apiDigest,
+		};
+	} catch (error) {
+		if (error instanceof ReadbackError) throw error;
+		throw new ReadbackError("MANAGED_RUNTIME_RELEASE_UNAVAILABLE");
 	}
 }
 
@@ -163,6 +255,8 @@ function readerIdentity(kubeconfig: string) {
 }
 
 function collect(kubeconfig: string, pins: Pins) {
+	const { confirmStable, ...release } = verifiedRelease(pins);
+	confirmStable();
 	const readerIdentitySha256 = readerIdentity(kubeconfig);
 	verifyReplica(kubeconfig, pins);
 	if (runKubectl(kubeconfig, ["auth", "can-i", "create", `pods/${pins.podName}`,
@@ -178,12 +272,13 @@ function collect(kubeconfig: string, pins: Pins) {
 	verifyReplica(kubeconfig, pins);
 	if (readerIdentity(kubeconfig) !== readerIdentitySha256)
 		throw new ReadbackError("MANAGED_RUNTIME_READER_IDENTITY_MISMATCH");
+	confirmStable();
 	return {
 		schemaVersion: 1,
 		agentId,
 		source: {
 			namespace,
-			sourceSha: pins.sourceSha, version: pins.version, helmRevision: pins.helmRevision,
+			...release,
 			pinsVerifiedAt: pins.verifiedAt, readerSha256: sha256(script), readerIdentitySha256,
 			namespaceUid: pins.namespaceUid, deploymentUid: pins.deploymentUid,
 			deploymentGeneration: pins.deploymentGeneration, apiPodUid: pins.podUid,
