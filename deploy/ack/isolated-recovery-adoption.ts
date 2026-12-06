@@ -289,10 +289,10 @@ export async function recoverOriginalCodex({
 	assert(/^template-[a-f0-9]{64}$/u.test(validationRef), "ACK_4405_VALIDATION_REF_INVALID");
 	if (planned) assert.equal(validationRef, planned.validationRef, "ACK_4405_ADOPTION_PLAN_DRIFT");
 	const publicationFile = await json("adoption-catalog.json", { ...catalogApproval, validationRef });
-	const catalog = (phase: "check" | "activate", manifest: string) => runRecoveryCatalogPhase({
+	const catalog = (phase: "check" | "activate", manifest: string, readCandidate?: typeof getSlot) => runRecoveryCatalogPhase({
 		phase, run: kubectl, manifest, candidateSource: target.sourceCommit, operation: request.candidateOperation,
 		publicationFile, targetFile: baseFiles.trustedTrialTarget, templateImages: baseFiles.templateImages,
-		assertExecutor: approved => assert.equal(approved, executorSource),
+		assertExecutor: approved => assert.equal(approved, executorSource), readCandidate,
 	});
 	const encoded = JSON.stringify(values);
 	const prepared = helm(true, encoded);
@@ -335,25 +335,35 @@ export async function recoverOriginalCodex({
 		state: planned ? "attempted" : "planned",
 		...(planned && { adoptionExecutorSource: executorSource }),
 	})).toString("base64");
+	const attemptedData = { ...latest.data, [recoveryAdoptionAttemptKey]: record };
 	afterWrite("claim");
 	claim(latest, record);
 	const confirmed = getSlot();
 	assert(confirmed.metadata.uid === latest.metadata.uid &&
-		isDeepStrictEqual(confirmed.data, { ...latest.data, [recoveryAdoptionAttemptKey]: record }), "ACK_4405_ADOPTION_CLAIM_UNKNOWN");
+		isDeepStrictEqual(confirmed.data, attemptedData), "ACK_4405_ADOPTION_CLAIM_UNKNOWN");
 	if (!planned) return { kind: "ack-4405-recovery-adoption-plan", status: "planned",
 		publicationId: request.publicationId, candidateOperation: request.candidateOperation, validationRef,
 		planExecutorSource: request.executorSource, businessVerified: false };
-	await catalog("check", prepared.manifest);
+	// The attempt CAS changed the resource version while preserving the approved candidate bytes.
+	const attemptedStamp = stamp(confirmed);
+	const readAdoptionCandidate = () => {
+		const slot = getSlot();
+		assert(isDeepStrictEqual(stamp(slot), attemptedStamp) && isDeepStrictEqual(slot.data, attemptedData),
+			"ACK_4405_ADOPTION_RECEIPT_DRIFT");
+		assertValidity();
+		return slot;
+	};
+	await catalog("check", prepared.manifest, readAdoptionCandidate);
 	assertBaseline();
-	assertValidity();
 	assertPredecessors();
-	assert.deepEqual(stamp(getSlot()), stamp(confirmed));
+	readAdoptionCandidate();
 	afterWrite("helm");
 	helm(false, encoded, manifestSha256);
 	const installed = readRelease(baselineRevision + 1).record;
 	assert(installed.version === baselineRevision + 1 && installed.info.status === "deployed" &&
 		isDeepStrictEqual(installed.config, values) && renderedHash(installed.manifest) === manifestSha256);
 	afterWrite("consumer-readback");
+	readAdoptionCandidate();
 	for (const component of components) {
 		const name = `agent-infra-${component}`;
 		const current = get("deployment", name);
@@ -361,12 +371,15 @@ export async function recoverOriginalCodex({
 		assert.equal(current.metadata.uid, currentConsumers[component].metadata.uid);
 		assert.equal(configurationMount(current.spec.template.spec, component).name, proposed[component].metadata.name);
 	}
+	const candidateReadArgs = ["-n", recoveryNamespace, "get", "secret", candidateReceiptName, "-o", "json"];
 	await publishRuntimeInputs(await stage("successor", proposed), installed.manifest, target.sourceCommit,
-		kubectl, false, undefined, { successor: true, recoverySuccessorReadback: true, recoveryValidationRef: validationRef });
+		(args, input) => isDeepStrictEqual(args, candidateReadArgs) ? JSON.stringify(readAdoptionCandidate()) : kubectl(args, input),
+		false, undefined, { successor: true, recoverySuccessorReadback: true, recoveryValidationRef: validationRef });
 	const endPvc = get("pvc", request.pvc.name);
 	assert(endPvc.metadata.uid === pvc.metadata.uid && endPvc.status.phase === "Bound");
 	afterWrite("activate");
-	const activated = await catalog("activate", installed.manifest);
+	const activated = await catalog("activate", installed.manifest, readAdoptionCandidate);
+	readAdoptionCandidate();
 	return { ...activated, candidateOperation: request.candidateOperation, observedRevision: installed.version,
 		planExecutorSource: request.executorSource, adoptionExecutorSource: executorSource };
 }

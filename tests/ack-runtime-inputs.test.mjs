@@ -5061,6 +5061,8 @@ for (const outcome of [
 	"adopted-original-api",
 	"adopted-independent-intent",
 	"independent-original-drift",
+	"after-helm-receipt-drift",
+	"before-catalog-receipt-drift",
 	"receipt-drift",
 	"stale-mount",
 	"activation-unknown",
@@ -5081,6 +5083,8 @@ for (const outcome of [
 		const independent = [
 			"adopted-independent-intent",
 			"independent-original-drift",
+			"after-helm-receipt-drift",
+			"before-catalog-receipt-drift",
 		].includes(outcome);
 		const initialSlot = f.cluster.get(`secret/${candidateReceiptName}`);
 		let originalReceipt;
@@ -5691,6 +5695,19 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		);
 		let planning = true;
 		let frozenValidation;
+		const driftCandidate = () => {
+			const slot = f.cluster.get(`secret/${candidateReceiptName}`);
+			const value = JSON.parse(
+				Buffer.from(slot.data["recovery-intent.json"], "base64"),
+			);
+			value.binding.qualificationScope.owner =
+				"be971af4-a882-4ff9-b13b-ddc6c32104e1";
+			value.binding.intent.scopeOwner = value.binding.qualificationScope.owner;
+			slot.data["recovery-intent.json"] = Buffer.from(
+				JSON.stringify(value),
+			).toString("base64");
+			slot.metadata.resourceVersion += "drift";
+		};
 		const adoption = {
 			operation: "adopt",
 			executorSource: adoptionExecutorSource,
@@ -5757,6 +5774,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					order.push("helm");
 					successor = { record: rendered };
 					applyManifest(rendered.manifest, 31);
+					if (outcome === "after-helm-receipt-drift") driftCandidate();
 				}
 				return rendered;
 			},
@@ -5764,7 +5782,10 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				assert.equal(revision, 31);
 				return successor;
 			},
-			afterWrite: () => {},
+			afterWrite: (phase) => {
+				if (phase === "activate" && outcome === "before-catalog-receipt-drift")
+					driftCandidate();
+			},
 		};
 		const planDir = join(directory, "plan");
 		await mkdir(planDir, { mode: 0o700 });
@@ -5998,6 +6019,14 @@ process.stdout.write(JSON.stringify(result));
 					/ACK_4405_CANDIDATE_INTENT_INVALID/u,
 					[],
 				],
+				"after-helm-receipt-drift": [
+					/ACK_4405_ADOPTION_RECEIPT_DRIFT/u,
+					["check", "claim", "check", "helm"],
+				],
+				"before-catalog-receipt-drift": [
+					/ACK_4405_ADOPTION_RECEIPT_DRIFT/u,
+					["check", "claim", "check", "helm", "api", "api", "worker"],
+				],
 				"stale-mount": [
 					/RUNTIME_INPUT_TRIAL_CONSUMER_INVALID/u,
 					["check", "claim", "check", "helm", "api", "api"],
@@ -6037,7 +6066,9 @@ process.stdout.write(JSON.stringify(result));
 		};
 		if (
 			outcome === "tampered-plan-source" ||
-			outcome === "independent-original-drift"
+			outcome === "independent-original-drift" ||
+			outcome === "after-helm-receipt-drift" ||
+			outcome === "before-catalog-receipt-drift"
 		) {
 			await assert.rejects(originalCodexRecoveryStatus(statusInput));
 			return;
