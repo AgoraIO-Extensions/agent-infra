@@ -275,6 +275,7 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 	const calls = [];
 	const writes = [];
 	let runtimeStartup;
+	let portForwardRejection;
 	let unavailableReadback = false;
 	let submitCount = 0;
 	let claimReadbacks = 0;
@@ -451,6 +452,7 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 				calls,
 				submitCount,
 				runtimeStartup,
+				portForwardRejection,
 				intentData: originalReceipt
 					? objects.get(candidateReceiptName).data
 					: undefined,
@@ -764,7 +766,12 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 		if (verb === "get") return reply(200, object);
 		if (verb === "delete") {
 			const { preconditions } = await readJson(request);
-			if (mode === "foreign-resource" && resource === "pods")
+			if (
+				["foreign-resource", "foreign-resource-forward-failed"].includes(
+					mode,
+				) &&
+				resource === "pods"
+			)
 				object.metadata.uid = "foreign-fixture-pod";
 			if (
 				preconditions.uid !== object.metadata.uid ||
@@ -799,11 +806,16 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 				name: resourceName,
 			})
 		) {
+			if (channel === "portforward") portForwardRejection ??= 403;
 			socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
 			return;
 		}
 		calls.push({ verb, resource: "pods/" + channel, name: resourceName });
-		if (channel === "portforward" && mode === "forward-failed") {
+		if (
+			channel === "portforward" &&
+			["forward-failed", "foreign-resource-forward-failed"].includes(mode)
+		) {
+			portForwardRejection ??= 503;
 			socket.end(
 				"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
 			);

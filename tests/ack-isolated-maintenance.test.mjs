@@ -14,6 +14,7 @@ import {
 import { createConnection } from "node:net";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
@@ -507,7 +508,8 @@ function maintenanceFixture(
 	let dryRunCompleted = false;
 	let childCompleted = false;
 	let candidateClaimWritten = false;
-	const runNative = (stage, file, args, options) => {
+	const admittedDryRuns = new Set();
+	const runNative = (stage, file, args, options, denialProbe = false) => {
 		try {
 			return execFileSync(file, args, {
 				...options,
@@ -517,18 +519,10 @@ function maintenanceFixture(
 		} catch (error) {
 			// These deliberate dry-run denials prove the fixture's admission boundary.
 			if (
-				file === "kubectl" &&
-				args[5] === "create" &&
-				args[6] === "--raw" &&
-				args[7].endsWith("?dryRun=All") &&
+				denialProbe &&
 				error.status === 1 &&
 				error.stderr?.trim() ===
-					`Error from server (Forbidden): ${fixtureAdmissionDenial}` &&
-				!fixtureAdmits(
-					readQualificationScope(recoveryWindow.scope),
-					JSON.parse(options.input),
-					true,
-				)
+					`Error from server (Forbidden): ${fixtureAdmissionDenial}`
 			)
 				throw error;
 			nativeDiagnostics.push(nativeExit(stage, error));
@@ -548,21 +542,27 @@ function maintenanceFixture(
 	const run = (file, args, options) => {
 		if (file === process.execPath && recoveryWindow) {
 			recoveryWindow.childStarted = true;
-			const result = runNative("native template preflight", file, args, {
-				...options,
-				env: {
-					...options.env,
-					KUBECACHEDIR: join(directory, "kube-cache"),
-					PATH: process.env.PATH,
-				},
-				// Give the native 30s port-forward wait room for fixture setup and teardown.
-				// The 60s test deadline and the qualification expiry are separate bounds.
-				timeout: 45_000,
-				detached: true,
-				killSignal: "SIGKILL",
-			});
-			childCompleted = true;
-			return result;
+			const nativeTemp = mkdtempSync(join(directory, "preflight-"));
+			try {
+				const result = runNative("native template preflight", file, args, {
+					...options,
+					env: {
+						...options.env,
+						KUBECACHEDIR: join(directory, "kube-cache"),
+						PATH: process.env.PATH,
+						TMPDIR: nativeTemp,
+					},
+					// Give the native 30s port-forward wait room for fixture setup and teardown.
+					// The 60s test deadline and qualification expiry are separate bounds.
+					timeout: 45_000,
+					detached: true,
+					killSignal: "SIGKILL",
+				});
+				childCompleted = true;
+				return result;
+			} finally {
+				rmSync(nativeTemp, { force: true, recursive: true });
+			}
 		}
 		if (file === process.execPath) {
 			assert.ok(args[0].endsWith("/template-model-preflight.mjs"));
@@ -655,11 +655,39 @@ function maintenanceFixture(
 							assert(!existsSync(join(args[1], "..", key)));
 					}
 				}
-				const result = runNative("native scoped kubectl", file, args, {
+				const nativeOptions = {
 					...options,
 					env: { ...process.env, KUBECACHEDIR: join(directory, "kube-cache") },
 					timeout: 10_000,
-				});
+				};
+				const dryRun =
+					verb === "create" && kind === "--raw" && name.endsWith("?dryRun=All");
+				const positive = dryRun && !admittedDryRuns.has(name);
+				const probe = dryRun && JSON.parse(options.input);
+				if (
+					positive &&
+					recoveryWindow.mode === "dry-run-pod-denied" &&
+					probe.kind === "Pod"
+				) {
+					probe.spec.nodeSelector.type = "ordinary";
+					nativeOptions.input = JSON.stringify(probe);
+				}
+				const denialProbe =
+					dryRun &&
+					!positive &&
+					!fixtureAdmits(
+						readQualificationScope(recoveryWindow.scope),
+						probe,
+						true,
+					);
+				const result = runNative(
+					positive ? "native positive dry-run" : "native scoped kubectl",
+					file,
+					args,
+					nativeOptions,
+					denialProbe,
+				);
+				if (positive) admittedDryRuns.add(name);
 				if (
 					verb === "get" &&
 					name === candidateReceiptName &&
@@ -883,8 +911,9 @@ function maintenanceFixture(
 		secretReads,
 		qualificationRuns,
 		live,
-		start: (selected = action) =>
-			runMaintenance(
+		start: (selected = action) => {
+			admittedDryRuns.clear();
+			return runMaintenance(
 				{
 					GITHUB_REPOSITORY: repository,
 					GITHUB_EVENT_NAME: "workflow_dispatch",
@@ -907,7 +936,8 @@ function maintenanceFixture(
 					stderr: (value) => stderr.push(value),
 				},
 				{ run, caExists: () => true },
-			),
+			);
+		},
 	};
 }
 
@@ -1289,6 +1319,7 @@ const intentFailures = {
 for (const mode of [
 	"named-success",
 	"foreign-resource",
+	"foreign-resource-forward-failed",
 	"forward-failed",
 	"claim-changed",
 	"occupied",
@@ -1298,6 +1329,7 @@ for (const mode of [
 	"target-drift",
 	...extraQualificationPermissions,
 	"dry-run-pod-drift",
+	"dry-run-pod-denied",
 	"expired-claim",
 	"expired-publication",
 	"intent-success",
@@ -1367,14 +1399,16 @@ for (const mode of [
 				`
 			import { readQualificationScope } from "./deploy/ack/isolated-recovery-qualification.ts";
 			import { apiFixture } from "./tests/support/ack-recovery-qualification-api.mjs";
+			const cleanup = [];
 			try {
-				const port = await apiFixture({ after() {} }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4]);
+				const port = await apiFixture({ after(close) { cleanup.unshift(close); } }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4]);
 				console.log(port);
 			} catch (error) {
 				const code = error?.message === "FIXTURE_FROZEN_RUNTIME_SOURCE_UNAVAILABLE"
 					? error.message : "FIXTURE_SYNTHETIC_API_START_FAILED";
 				process.stderr.write(code + "\\n");
 				process.exitCode = 1;
+				for (const close of cleanup) close();
 			}
 		`,
 				JSON.stringify(scope),
@@ -1392,13 +1426,12 @@ for (const mode of [
 			await closed;
 		});
 		let startupError;
-		child.stderr.setEncoding("utf8").on("data", (value) => {
-			if (nativeFixtureErrors.has(value.trim())) startupError = value.trim();
+		createInterface({ input: child.stderr }).on("line", (value) => {
+			if (nativeFixtureErrors.has(value)) startupError = value;
 		});
+		const ready = createInterface({ input: child.stdout });
 		const port = await Promise.race([
-			once(child.stdout, "data", { signal: t.signal }).then(([bytes]) =>
-				Number(bytes.toString()),
-			),
+			once(ready, "line", { signal: t.signal }).then(([line]) => Number(line)),
 			closed.then((exit) =>
 				assert.fail(
 					nativeExit("synthetic API startup", {
@@ -1488,7 +1521,15 @@ for (const mode of [
 			}
 		};
 		const facts = await snapshot();
-		const logs = [...fixture.nativeDiagnostics, ...fixture.stderr].join("\n");
+		const logs = [
+			...([403, 503].includes(facts.portForwardRejection)
+				? [
+						`synthetic port-forward upgrade: status=${facts.portForwardRejection}`,
+					]
+				: []),
+			...fixture.nativeDiagnostics,
+			...fixture.stderr,
+		].join("\n");
 		assert(
 			[...fixture.stdout, logs].every(
 				(value) => !value.includes(modelToken) && !value.includes(relayKey),
@@ -1498,7 +1539,12 @@ for (const mode of [
 		if (mode === "forward-failed")
 			assert.match(
 				logs,
-				/^native template preflight: status=1 signal=none code=none error=PORT_FORWARD_FAILED/u,
+				/^synthetic port-forward upgrade: status=503\nnative template preflight: status=1 signal=none code=none error=PORT_FORWARD_FAILED/u,
+			);
+		if (mode === "foreign-resource-forward-failed")
+			assert.match(
+				logs,
+				/^synthetic port-forward upgrade: status=503\nnative template preflight: status=1 signal=none code=none error=PREFLIGHT_CLEANUP_FAILED/u,
 			);
 		if (originalReceipt) {
 			const success = mode === "intent-success";
@@ -1600,6 +1646,7 @@ for (const mode of [
 			"target-drift",
 			...extraQualificationPermissions,
 			"dry-run-pod-drift",
+			"dry-run-pod-denied",
 		];
 		const expectedStatus = beforeClaim.includes(mode)
 			? null
@@ -1617,6 +1664,7 @@ for (const mode of [
 				extraQualificationPermissions.map((mode) => [mode, []]),
 			),
 			"dry-run-pod-drift": [],
+			"dry-run-pod-denied": [],
 			"claim-changed": ["patch"],
 			"expired-claim": ["patch"],
 			"expired-publication": [
@@ -1625,6 +1673,7 @@ for (const mode of [
 				...Array(5).fill("delete"),
 			],
 			"foreign-resource": ["patch", ...Array(5).fill("create")],
+			"foreign-resource-forward-failed": ["patch", ...Array(5).fill("create")],
 			"forward-failed": [
 				"patch",
 				...Array(5).fill("create"),
@@ -1670,6 +1719,13 @@ for (const mode of [
 		}
 		if (mode === "dry-run-pod-drift")
 			assert.match(logs, /ACK_4405_QUALIFICATION_GUARD_UNVERIFIED/u);
+		if (mode === "dry-run-pod-denied") {
+			assert.match(
+				logs,
+				/^native positive dry-run: status=1 signal=none code=none error=none\nACK_4405_QUALIFICATION_GUARD_UNVERIFIED$/u,
+			);
+			assert.equal(recoveryWindow.childStarted, undefined);
+		}
 		if (mode === "expired-claim" || mode === "expired-publication")
 			assert.match(logs, /ACK_4405_QUALIFICATION_WINDOW_EXPIRED/u);
 		if (mode === "expired-claim")
