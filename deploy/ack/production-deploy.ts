@@ -76,6 +76,7 @@ export type Receipt = {
 	preflight?: "reuse" | "import" | "required" | "measured";
 	preflightMeasurementKeys?: string[];
 	preflightReconcileOnly?: true;
+	preflightRecheckOriginal?: true;
 	preflightTool?: PreflightToolSource;
 	preflightCutoverSha256?: string;
 	recovery?: {
@@ -1100,7 +1101,8 @@ function readProductionMeasurementPlan(context: Context, optional = false): Rece
 	const plan = JSON.parse(artifact.text) as Receipt;
 	if (plan.kind !== "agent-infra-production-deploy" || plan.schemaVersion !== 1 || plan.phase !== "plan" ||
 		plan.command !== "deploy" || !plan.passed || !isDeepStrictEqual(plan.run, run) || plan.helmCommit !== context.receipt.helmCommit ||
-		(plan.preflightReconcileOnly !== undefined && plan.preflightReconcileOnly !== true))
+		(plan.preflightReconcileOnly !== undefined && plan.preflightReconcileOnly !== true) ||
+		(plan.preflightRecheckOriginal !== undefined && plan.preflightRecheckOriginal !== true))
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the native production Plan receipt could not be verified");
 	return plan;
 }
@@ -1114,6 +1116,10 @@ async function recoverProductionMeasurements(context: Context, tuples: Measureme
 	});
 	if (result === "reconcile-only") {
 		context.receipt.preflightReconcileOnly = true;
+		return;
+	}
+	if (result === "recheck-original") {
+		context.receipt.preflightRecheckOriginal = true;
 		return;
 	}
 	if (result === "original-failed")
@@ -2593,7 +2599,8 @@ async function apply(context: Context): Promise<void> {
 			const verifiedPlan = readProductionMeasurementPlan(context, true);
 			if (verifiedPlan?.preflightReconcileOnly) context.receipt.preflightReconcileOnly = true;
 			// Reconcile the bound originals before any baseline write, even when Plan observed success.
-			if (!preflight.ready || verifiedPlan?.preflight === "required" || verifiedPlan?.preflightReconcileOnly) {
+			if (verifiedPlan?.preflightRecheckOriginal) context.receipt.preflightRecheckOriginal = true;
+			if (!preflight.ready || verifiedPlan?.preflightRecheckOriginal || verifiedPlan?.preflightReconcileOnly) {
 				admitWrite(true);
 				await bindProductionMeasurement(context, preflight.measurementTuples, verifiedPlan);
 				if (verifiedPlan?.preflightReconcileOnly)

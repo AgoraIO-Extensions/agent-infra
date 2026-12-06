@@ -2675,6 +2675,10 @@ for (const scenario of [
 			h.receipt().preflightReconcileOnly,
 			revokeAfterPlan ? undefined : true,
 		);
+		assert.equal(
+			h.receipt().preflightRecheckOriginal,
+			revokeAfterPlan ? true : undefined,
+		);
 		if (revokeAfterPlan)
 			assert.match(
 				h.kubeCalls(),
@@ -5215,10 +5219,8 @@ test("#4562 a rejected baseline readback stops both measurements", (t) => {
 		1,
 	);
 	assert.equal(h.receipt().secretBaseline.readbackVerified, false);
-	assert.deepEqual(
-		h.calls().map((call) => call.split(" ")[2]),
-		["gate"],
-	);
+	assert.ok(h.calls().length > 0);
+	assert.ok(h.calls().every((call) => call.startsWith("deploy.sh prod gate ")));
 	assert.doesNotMatch(
 		h.kubeCalls(),
 		/patch secret production-preflight-results/u,

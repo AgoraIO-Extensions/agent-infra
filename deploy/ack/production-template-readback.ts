@@ -283,7 +283,7 @@ function originalAction(attempt: PreflightAttempt, read: (attempt: PreflightAtte
 	return { kind: "unknown" };
 }
 
-type BatchResult = "ready" | "original-failed" | "original-unknown" | "legacy-unconfirmed" | "reconcile-only";
+type BatchResult = "ready" | "recheck-original" | "original-failed" | "original-unknown" | "legacy-unconfirmed" | "reconcile-only";
 
 /** Resolve original operations before the legacy gate decides eligibility for new ones. */
 export async function reconcileProductionPreflightBatch(input: {
@@ -334,7 +334,7 @@ export async function reconcileProductionPreflightBatch(input: {
 		const { status } = await store.read(tuple);
 		if (status === "legacy-unverified" || status === "legacy-unknown") return "legacy-unconfirmed";
 	}
-	return "ready";
+	return phase === "plan" && canRecover ? "recheck-original" : "ready";
 }
 
 export async function reconcileOriginalMeasurement(

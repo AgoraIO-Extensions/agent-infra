@@ -2029,7 +2029,7 @@ async function exerciseKindRecovery(
 	await assert.rejects(child("plan"), /PREFLIGHT_TERMINAL_CAPACITY_DRIFT/u);
 	assert.equal(version(), beforePlan);
 	editNetwork([]);
-	assert.equal((await child("plan")).stdout, "ready");
+	assert.equal((await child("plan")).stdout, "recheck-original");
 	assert.equal(version(), beforePlan);
 	assert.equal((await durable.read(fresh)).status, "legacy-unverified");
 	let old;
