@@ -45,6 +45,10 @@ import {
 	requireForeignRuntimeGrantDenied,
 	requireProtectedRuntimeV4,
 } from "../deploy/ack/template-preflight-submit.ts";
+import {
+	measurementAppSource,
+	measurementBatch,
+} from "./support/preflight-measurement-batch.mjs";
 
 const tuple = {
 	schemaVersion: 1,
@@ -394,6 +398,7 @@ function secret() {
 		metadata: { name, uid: "secret-1", resourceVersion: "13" },
 		data: {},
 	};
+	let conflictNextPatch = false;
 	let dropNextPatchResponse = false;
 	const request = async (args, input) => {
 		assert.equal(args[2], name);
@@ -401,6 +406,12 @@ function secret() {
 		assert.equal(args[0], "patch");
 		await new Promise((resolve) => setImmediate(resolve));
 		const patch = JSON.parse(input);
+		if (conflictNextPatch) {
+			conflictNextPatch = false;
+			object.metadata.resourceVersion = String(
+				Number(object.metadata.resourceVersion) + 1,
+			);
+		}
 		for (const part of patch) {
 			if (part.op === "test") {
 				const key = part.path.split("/").at(-1);
@@ -423,6 +434,9 @@ function secret() {
 		request,
 		archive() {
 			return unpack(object.data["results.gz"]);
+		},
+		conflictOnNextPatch() {
+			conflictNextPatch = true;
 		},
 		loseNextPatchResponse() {
 			dropNextPatchResponse = true;
@@ -2340,6 +2354,303 @@ test("an expired verified measurement can renew even when adoption was interrupt
 		"prepared",
 	);
 	assert.deepEqual(fixture.archive(), []);
+});
+
+test("protected archive admission reads the original record for supported batch sizes", async (t) => {
+	for (const count of [27, 64, 65, 102, 103, 128, 129]) {
+		await t.test(`${count} distinct bindings`, async () => {
+			const commands = [];
+			const fixture = secret();
+			const store = createPreflightAttemptStore((args, input) => {
+				commands.push(args[0]);
+				return fixture.request(args, input);
+			});
+			const bindings = measurementBatch(
+				count,
+				count === 27 ? "acs" : "eci",
+			).map((tuple, index) => ({
+				tuple,
+				submissionRef: `original-${index + 1}`,
+			}));
+			assert.equal(
+				new Set(bindings.map(({ tuple }) => measurementTupleKey(tuple))).size,
+				count,
+			);
+			await assert.rejects(
+				store.completeMeasurements(bindings, {
+					source: measurementAppSource,
+					capacity: "2".repeat(64),
+					files: {},
+				}),
+				(error) => {
+					assert.deepEqual(
+						{ message: error.message, commands },
+						count === 129
+							? {
+									message: "PREFLIGHT_ATTEMPT_ARCHIVE_UNCONFIRMED",
+									commands: [],
+								}
+							: {
+									message: "PREFLIGHT_ATTEMPT_ACCEPTANCE_UNCONFIRMED",
+									commands: ["get"],
+								},
+					);
+					return true;
+				},
+			);
+		});
+	}
+});
+
+test("complete capacity batches archive atomically and replay the original measurements", async (t) => {
+	const encode = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	for (const count of [102, 103, 128]) {
+		await t.test(`${count} complete bindings`, async () => {
+			const fixture = secret();
+			const commands = [];
+			const request = (args, input) => {
+				commands.push(args[0]);
+				return fixture.request(args, input);
+			};
+			const store = createPreflightAttemptStore(request);
+			const batch = measurementBatch(count);
+			const legacy = { ...cutover, outcome: "no-prior-attempt" };
+			await store.recordLegacyCutover(
+				batch.map((tuple) => ({ tuple, evidence: legacy })),
+				[],
+			);
+			const snapshot = {
+				source: measurementAppSource,
+				capacity: "2".repeat(64),
+				files: {
+					"worker/execution-capacity-profiles.json": encode(
+						batch.map(({ templateId, resourceHash, sessionCompute }) => ({
+							templateId,
+							resourceHash,
+							sessionCompute,
+						})),
+					),
+				},
+			};
+			const bindings = [];
+			const capacityDigests = [];
+			const rejectArchive = async (adoptions, result, error, expectedCalls) => {
+				commands.length = 0;
+				await assert.rejects(
+					store.completeMeasurements(adoptions, result),
+					error,
+				);
+				assert.deepEqual(commands, expectedCalls);
+				assert.deepEqual(fixture.archive(), []);
+			};
+			for (const [index, measured] of batch.entries()) {
+				const id = index + 1;
+				const lastOfCompatibilityBatch = count === 103 && id === count;
+				const rejectIncomplete = (submissionRef) =>
+					rejectArchive(
+						[...bindings, { tuple: measured, submissionRef }],
+						snapshot,
+						/PREFLIGHT_ATTEMPT_ACCEPTANCE_UNCONFIRMED/u,
+						["get"],
+					);
+				const operationId = `original-operation-${id}`;
+				const original = {
+					...origin,
+					validationId: operationId,
+					evidenceRef: `run-123-attempt-1:pod-${id}`,
+					tool: {
+						sourceSha: "b".repeat(40),
+						treeSha: "c".repeat(40),
+						protocolVersion: 1,
+					},
+				};
+				const prepared = await store.prepare(measured, original);
+				assert.equal(prepared.status, "prepared");
+				if (lastOfCompatibilityBatch)
+					await rejectIncomplete("missing-submission");
+				const actual = {
+					podName: `batch-pod-${id}`,
+					podUid: `pod-${id}`,
+					validationSessionId: `session-${id}`,
+					operationId,
+					requestDigest: createHash("sha256").update(operationId).digest("hex"),
+				};
+				const registered = await store.registerSubmission(
+					measured,
+					prepared.attempt.reservationRef,
+					actual,
+				);
+				assert.equal(registered.status, "send");
+				const ref = registered.submission.ref;
+				if (lastOfCompatibilityBatch) await rejectIncomplete(ref);
+				const hostSessionRef = `host-${id}`;
+				const outcome = {
+					...measured,
+					executionId: operationId,
+					podUid: actual.podUid,
+					hostSessionRef,
+					status: "completed",
+				};
+				await store.recordAcceptance(measured, ref, {
+					hostSessionRef,
+					evidenceSha256: createHash("sha256")
+						.update(hostSessionRef)
+						.digest("hex"),
+				});
+				if (lastOfCompatibilityBatch) await rejectIncomplete(ref);
+				const evidence = {
+					candidate: encode({
+						...outcome,
+						sourceCommit: measured.appSource,
+						validUntil: 2_000_000_000_000,
+					}),
+					model: encode({ ...outcome, modelId: "batch-model" }),
+					validation: encode({ ...outcome, passed: true }),
+					capacity: encode({ ...outcome, capacityObserved: true }),
+					ownership: encode({ podName: actual.podName, podUid: actual.podUid }),
+				};
+				const digest = createHash("sha256")
+					.update(Buffer.from(evidence.capacity, "base64"))
+					.digest("hex");
+				await store.recordEvidence(measured, ref, evidence);
+				const capacityPath = `evidence/capacity/${digest}.json`;
+				snapshot.files[capacityPath] = evidence.capacity;
+				if (lastOfCompatibilityBatch) await rejectIncomplete(ref);
+				await store.recordCleanupEvidence(
+					measured,
+					ref,
+					encode({ podUid: actual.podUid, cleanup: "confirmed" }),
+				);
+				if (index < 4) {
+					const templateId = measured.templateId;
+					snapshot.files[`api/template-validation-${templateId}.json`] =
+						evidence.validation;
+					snapshot.files[
+						`evidence/template-validation/${templateId}/candidate.json`
+					] = evidence.candidate;
+					snapshot.files[
+						`evidence/template-validation/${templateId}/preflight.json`
+					] = evidence.model;
+				}
+				bindings.push({ tuple: measured, submissionRef: ref });
+				capacityDigests.push(digest);
+			}
+			const originals = await store.readBatch(batch);
+			assert.equal(new Set(capacityDigests).size, count);
+			assert(
+				originals.every(
+					({ record }) =>
+						record.status === "existing" && !record.attempt.submission.terminal,
+				),
+			);
+			if (count === 103) {
+				const last = bindings.at(-1);
+				const earlier = bindings.slice(0, -1);
+				const archiveUnconfirmed = /PREFLIGHT_ATTEMPT_ARCHIVE_UNCONFIRMED/u;
+				await rejectArchive(
+					[...earlier, bindings[0]],
+					snapshot,
+					archiveUnconfirmed,
+					[],
+				);
+				await rejectArchive(
+					[
+						...earlier,
+						{ ...last, tuple: { ...last.tuple, appSource: "f".repeat(40) } },
+					],
+					snapshot,
+					/PREFLIGHT_ATTEMPT_ARCHIVE_SOURCE_MISMATCH/u,
+					[],
+				);
+				await rejectArchive(
+					[...earlier, { ...last, submissionRef: "foreign-submission" }],
+					snapshot,
+					/PREFLIGHT_ATTEMPT_ACCEPTANCE_UNCONFIRMED/u,
+					["get"],
+				);
+				const incomplete = structuredClone(snapshot);
+				delete incomplete.files[
+					`evidence/capacity/${capacityDigests.at(-1)}.json`
+				];
+				await rejectArchive(bindings, incomplete, archiveUnconfirmed, ["get"]);
+				assert.deepEqual(await store.readBatch(batch), originals);
+
+				const unknown = measurementBatch(104).at(-1);
+				await store.recordLegacyResolution(unknown, {
+					...cutover,
+					outcome: "unknown",
+					original: origin,
+				});
+				assert.deepEqual(await store.prepare(unknown, origin), {
+					status: "legacy-unknown",
+					original: origin,
+				});
+				fixture.conflictOnNextPatch();
+				fixture.loseNextPatchResponse();
+			}
+
+			commands.length = 0;
+			await store.completeMeasurements(bindings, snapshot);
+			assert.deepEqual(
+				commands,
+				count === 103
+					? ["get", "patch", "get", "patch", "get"]
+					: ["get", "patch", "get"],
+			);
+
+			const restarted = createPreflightAttemptStore(request);
+			assert.deepEqual(await restarted.archivedMeasurements(), [snapshot]);
+			const completed = await restarted.readBatch(batch);
+			const archivePointers = new Set();
+			for (const [index, { tuple: measured, record }] of completed.entries()) {
+				const original = originals[index].record.attempt;
+				const {
+					submission: { terminal, ...submission },
+					...attempt
+				} = record.attempt;
+				const digest = capacityDigests[index];
+				assert.equal(record.status, "existing");
+				assert.deepEqual(measured, bindings[index].tuple);
+				assert.deepEqual({ ...attempt, submission }, original);
+				assert.equal(submission.ref, bindings[index].submissionRef);
+				const { archiveSha256, ...terminalEvidence } = terminal;
+				assert.deepEqual(terminalEvidence, {
+					outcome: "completed",
+					evidenceRef: `capacity-${digest}`,
+					evidenceSha256: digest,
+				});
+				assert.match(archiveSha256, /^[a-f0-9]{64}$/u);
+				archivePointers.add(archiveSha256);
+			}
+			assert.equal(archivePointers.size, 1);
+
+			commands.length = 0;
+			await restarted.completeMeasurements(bindings, snapshot);
+			assert.deepEqual(commands, ["get"]);
+			assert.deepEqual(await restarted.readBatch(batch), completed);
+			const lastAttempt = completed.at(-1).record.attempt;
+			assert.deepEqual(
+				await restarted.prepare(batch.at(-1), { ...origin, run: "124" }),
+				{ status: "existing", attempt: lastAttempt },
+			);
+			assert.deepEqual(
+				await restarted.registerSubmission(
+					batch.at(-1),
+					lastAttempt.reservationRef,
+					lastAttempt.submission.actual,
+				),
+				{ status: "existing" },
+			);
+			if (count === 103) {
+				const unknown = measurementBatch(104).at(-1);
+				assert.deepEqual(await restarted.read(unknown), {
+					status: "legacy-unknown",
+					original: origin,
+				});
+			}
+		});
+	}
 });
 
 test("both terminal tuples and their shared archive survive an interrupted adoption together", async () => {
