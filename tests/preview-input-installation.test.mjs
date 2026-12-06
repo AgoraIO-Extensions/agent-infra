@@ -1336,7 +1336,7 @@ switch (basename(process.argv[1])) {
 			},
 		};
 		writeFileSync(store, p2Installed);
-		writeFileSync(planFile, p2Plan);
+		writeFileSync(planFile, p2Plan, { mode: 0o600 });
 		writeFileSync(join(root, "fixture.json"), JSON.stringify(data), {
 			mode: 0o600,
 		});
