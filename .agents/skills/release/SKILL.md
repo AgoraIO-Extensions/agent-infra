@@ -56,8 +56,7 @@ node scripts/dev-agents/state.mjs blocker list
   一次部署覆盖所有在等的已合入 PR。
 
 - **生产**：开发阶段由你确定版本号。
-  1. Daily 派来的提交：同一提交会被重复派单，每次按当前状态续做。先重新核对：最近一次成功的版本变更（deploy 或 rollback）是
-     `rollback`，或生产版本已包含该提交时，不部署，交回主会话。然后 `git fetch --tags`，用 `git tag --points-at <提交> 'v*'` 找版本。
+  1. Daily 派来的提交：同一提交会被重复派单，每次按当前状态续做。`git fetch --tags` 后用 `git tag --points-at <提交> 'v*'` 找版本。
      - 没有 tag：确定版本号，在该提交上打 tag 并推送，交回主会话等镜像。
      - 有 tag：读该 tag 最近一次发布运行
        `gh run list --workflow publish-images.yml --branch <tag> --limit 1 --json databaseId,attempt,status,conclusion,updatedAt`。
@@ -66,6 +65,8 @@ node scripts/dev-agents/state.mjs blocker list
        发布 attempt 的运行：自动同步的标题以 `| <发布运行编号>` 结尾、且创建时间不早于发布运行的 `updatedAt`；手动补同步的标题以
        `| <发布运行编号> | <attempt>` 结尾。其中有成功的就部署该版本；有仍在运行的，或发布刚成功、还没有对应同步运行时，交回主会话；
        只有失败的同步运行时按第 3 步排查该运行。不用 `queue-status` 的 `images`，它只描述最近一次发布。
+     - 提交部署命令前最后一次核对，任一项不满足就不部署、交回主会话：没有生产写入进行中或排队（命令见 Daily 验收轮第 1 步），
+       最近一次成功的版本变更（deploy 或 rollback）不是 `rollback`，生产版本仍不包含该提交。
   2. 紧急修复：已有发布且镜像同步成功的版本（`queue-status` 的 `images.mirror` 为 `succeeded`）包含修复时直接部署；否则在包含修复的
      main 最新提交上打 `vX.Y.Z` 并推送 tag，等 Publish images 与 Mirror images 成功后再部署。
 
