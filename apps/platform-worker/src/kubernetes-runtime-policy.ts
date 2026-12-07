@@ -222,6 +222,17 @@ export function createKubernetesWorkloadPolicyHelpersV1(dependencies: {
 				))
 		)
 			throw new WorkloadKubernetesError("policy");
+		const nativeCodex =
+			standardTemplateBinding !== undefined &&
+			injection !== undefined &&
+			!policy.sigCoreSdkTrialImage &&
+			runtimeDriver === "codex" &&
+			templateBinding?.transport === undefined;
+		if (
+			(nativeCodex && policy.codexContainerBoundaryEnabled !== true) ||
+			templateBinding?.transport === "paseo-sdk"
+		)
+			throw new WorkloadKubernetesError("policy");
 		const runtimeAuth =
 			value.runtimeManifest.interactionMode === "platform-adapter" &&
 			policy.runtimeAuth
@@ -270,13 +281,7 @@ export function createKubernetesWorkloadPolicyHelpersV1(dependencies: {
 				? [{ name: "AGENT_INFRA_RUNTIME_DRIVER", value: runtimeDriver }]
 				: []),
 			...codexContainerBoundaryEnvironmentV1({
-				enabled:
-					standardTemplateBinding !== undefined &&
-					injection !== undefined &&
-					!policy.sigCoreSdkTrialImage &&
-					runtimeDriver === "codex" &&
-					!templateBinding?.transport &&
-					policy.codexContainerBoundaryEnabled === true,
+				enabled: nativeCodex,
 				serviceToken: dependencies.containerBoundaryServiceToken,
 				scope: value.agentId,
 			}),

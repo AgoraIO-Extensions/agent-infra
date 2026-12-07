@@ -175,8 +175,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const authorizationRecordId = resume?.authorizationRecordId ?? `isolated-validation-${randomUUID()}`;
 	const principal = { kind: "application", id: `isolated-validation-${randomUUID()}` };
 	const agentId = c.agentId;
-	// The SDK Pod attests its name as the preflight conversation.
-	const boundConversationId = executorBinding?.conversationId ?? (companionMode ? c.containerName : undefined);
+	// Use the Session named by the Worker-issued preflight scope.
+	const boundConversationId = executorBinding?.conversationId ?? (companionMode || c.driver === "codex" ? c.containerName : undefined);
 	const frozen = resume?.frozen ?? {
 		requestId: randomUUID(), traceId: randomUUID(), principal,
 		executionSource: "eval", channelId: "isolated-template-validation",

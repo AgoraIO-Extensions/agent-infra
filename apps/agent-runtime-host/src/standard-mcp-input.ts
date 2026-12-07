@@ -71,10 +71,7 @@ export async function createProtectedStandardMcpInput(options: {
 		options.delivery?.status === "available"
 			? new Set(options.delivery.installationKeys)
 			: undefined;
-	// Place Host material inside the Bridge's existing shared deny tree. Its
-	// Landlock allow() rejects every external PATH/program/system directory that
-	// overlaps this boundary in either direction; only each 64-hex Conversation's
-	// home/workspace is allowed. This non-Conversation child is never allowed.
+	// Keep credential delivery under Host-owned state, outside the model workspace.
 	const base = join(
 		dataDirectory,
 		"codex-driver.json.native",

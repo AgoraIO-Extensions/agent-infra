@@ -58,10 +58,7 @@ import {
 } from "./claude-installation.js";
 import type { claudeQuery } from "./claude-query.js";
 import { readClaudeSessionHistory } from "./claude-session-history.js";
-import {
-	claudeShellAvailable,
-	claudeShellEnvironment,
-} from "./claude-shell.js";
+
 import type { createClaudeStandardMcpServer } from "./claude-standard-mcp.js";
 import {
 	type ClaudeToolOperationCallbacks,
@@ -2539,13 +2536,6 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			(reads || deployment?.conflictingNames.length)
 		);
 		try {
-			const shellAvailable = await claudeShellAvailable(workspace);
-			const workspaceOperations = shellAvailable
-				? {
-						...toolOperations,
-						authorizeShell: () => claudeShellAvailable(workspace),
-					}
-				: toolOperations;
 			const skillLaunchOptions = claudeNativeSkillLaunchOptions(
 				this.options.skillDirectory,
 			);
@@ -2613,7 +2603,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				workspace,
 				join(directory, "memory"),
 				{
-					...workspaceOperations,
+					...toolOperations,
 					...(deployment
 						? {
 								skillAllowed: (name: string) => {
@@ -2687,7 +2677,6 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 						CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
 						ANTHROPIC_SMALL_FAST_MODEL: option.model,
 						ANTHROPIC_DEFAULT_HAIKU_MODEL: option.model,
-						...(shellAvailable ? claudeShellEnvironment(workspace) : {}),
 					},
 					sandbox: { enabled: false },
 					...claudeNativeQuerySettings(),

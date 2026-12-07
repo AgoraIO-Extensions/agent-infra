@@ -6407,28 +6407,28 @@ function isRuntimeSkillReadGrantCommandOpenApiAddition(previous, current) {
 	return sameValue(previous, normalized);
 }
 
-// #4405 adds the isolated Core admission endpoint to the readiness document.
-function isCorePodAdmissionOpenApiAddition(previous, current) {
+// #5290 permits removal of exactly the retired Core Native endpoint and scheme.
+function isRetiredCoreEndpointRemoval(previous, current) {
 	const path = "/internal/runtime/v1/core-pod-admission";
 	const scheme = "CorePodChallengeBearer";
-	const operation = current.paths?.[path];
+	const operation = previous.paths?.[path];
 	if (
-		previous.info?.title !== "Agent Infra Workload Readiness Contract" ||
-		previous.paths?.[path] !== undefined ||
-		previous.components?.securitySchemes?.[scheme] !== undefined ||
+		current.info?.title !== "Agent Infra Workload Readiness Contract" ||
+		current.paths?.[path] !== undefined ||
+		current.components?.securitySchemes?.[scheme] !== undefined ||
 		operation === undefined ||
 		createHash("sha256").update(JSON.stringify(operation)).digest("hex") !==
 			"1cf27d60696ceb7b7a5a70ba4f33cde025dc31bc11ab030c379d035bb63a98f4" ||
-		!sameValue(current.components?.securitySchemes?.[scheme], {
+		!sameValue(previous.components?.securitySchemes?.[scheme], {
 			scheme: "bearer",
 			type: "http",
 		})
 	)
 		return false;
-	const normalized = structuredClone(current);
+	const normalized = structuredClone(previous);
 	delete normalized.paths[path];
 	delete normalized.components.securitySchemes[scheme];
-	return sameValue(previous, normalized);
+	return sameValue(current, normalized);
 }
 
 // #4629 adds the same optional release scope to the readiness request, claims and response.
@@ -9353,7 +9353,7 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 			!isRuntimeSkillCapabilityOpenApiAddition(previous, current) &&
 			!isRuntimeSkillHostReadOpenApiAddition(previous, current) &&
 			!isRuntimeSkillReadGrantCommandOpenApiAddition(previous, current) &&
-			!isCorePodAdmissionOpenApiAddition(previous, current) &&
+			!isRetiredCoreEndpointRemoval(previous, current) &&
 			!isRuntimeBrowserEvidenceOpenApiAddition(previous, current) &&
 			!isBrowserReleaseReadinessAddition(previous, current) &&
 			!isRuntimeBrowserOperationFactOpenApiAddition(previous, current) &&
