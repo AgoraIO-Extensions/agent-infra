@@ -80,7 +80,9 @@ Connection 尚未发布原 OAuth 事务回读合同时，Platform 的动态手�
 用 EP-1060 实例回读和一致性约束代替主体映射核对；Connection 侧的行为和检查不变。该例外以
 Connection 实例绑定不变式为外部前提：DEVICE 实例只接受首个批准它的 Principal。该前提不在
 EP-1060 已发布合同中，核实范围、证据、对 Connection 新提交的只读比对和不成立时的处理见该例外第 1 项；
-Connection 的发版和部署不因该例外受限。
+Connection 的发版和部署不因该例外受限。旧安装封闭后按同一身份重新授权的 Platform 条件见
+[工程 Spec §13.5.7 同主体重新授权](SPEC-agent-infra-M1-engineering-architecture.md#同主体重新授权)。
+Connection 继续独立校验新实例、凭据和当前 Grant。
 
 Platform 会话授权入口及授权后可用时机遵循 [Platform PRD §9.1](../prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth)；
 安装命令的会话级受信投递、期限和隔离遵循[工程 Spec §13.5.6–§13.5.7](SPEC-agent-infra-M1-engineering-architecture.md#1356-标准-oauth-安装供应)。
