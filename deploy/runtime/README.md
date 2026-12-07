@@ -92,6 +92,9 @@ BUILDX_BUILDER=your-owned-builder PLATFORM=linux/amd64 \
 
 以下 `AGENT_INFRA_*` 输入只能由受信部署装配。Owner 与 HTTP 请求不能选择 Driver、原生路径、
 endpoint 或 credential。`AGENT_INFRA_RUNTIME_DRIVER=codex` 是固定模板绑定；`fake` 仅用于独立测试。
+Linux Codex Native 须显式选择已准入的执行边界，适用模式以
+[工程 Spec §11.2](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#112-adapter-部署与-registry-边界)
+为准；模式、专属资源或 Worker 签名绑定缺失时拒绝启动。
 
 | 环境变量 | 内容 |
 | --- | --- |
@@ -101,6 +104,7 @@ endpoint 或 credential。`AGENT_INFRA_RUNTIME_DRIVER=codex` 是固定模板绑�
 | `AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_*` | 每个 active 选项的运行凭证，由配置中的保留环境变量名精确引用 |
 | `AGENT_INFRA_RUNTIME_WORKER_ID` | 受信 Worker 身份；Codex 必填，或由下述 readiness binding 提供 |
 | `AGENT_INFRA_RUNTIME_READINESS_BINDING` | 可选的 `WorkloadReadinessBindingV1` JSON，精确绑定 Worker、Agent、revision、fence 与镜像 Digest |
+| `AGENT_INFRA_RUNTIME_ISOLATION_MODE` | Linux Codex Native 必填。标准专属 Pod 使用 Worker 签发、Host 校验的 `container-boundary` 与 Provider `workspace-write`；独立业务 Session 的 `session-executor` 使用 §11.2.1 的独立签名和启动准入。SDK Pod 使用自身的签名作用域。 |
 | `AGENT_INFRA_RUNTIME_SERVICE_TOKEN` | Worker 到 RuntimeHost 的服务认证凭证 |
 | `AGENT_INFRA_RUNTIME_GRANT_KEY_ID` | 已批准的 Grant 签名公钥标识 |
 | `AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY` | Ed25519 PEM 公钥 |
@@ -182,10 +186,10 @@ Agent 数据目录、Grant issuer 和 readiness binding，并设置
 
 ## 镜像验证
 
-```bash
-pnpm docker:build
-node deploy/release/runtime-probe.mjs agent-infra-agent-runtime-host:latest /tmp/codex-runtime-probe.json
-```
+`deploy/release/runtime-probe.mjs` 的 Codex 正向装配随退役实现迁移。迁移后以受支持的签名
+边界验证正式 Host 启动；旧默认装配不得作为正向回执。新增负例覆盖已停用模式、缺失边界及签名
+无效时在原生进程启动前拒绝。适用范围见
+[工程 Spec §11.2](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#112-adapter-部署与-registry-边界)。
 
 probe 以镜像内容 ID 启动 non-root 容器，根文件系统只读且外部网络关闭，在容器内通过正式环境
 入口、HTTP/SSE 和真实 pinned Codex 访问合成模型替身。验证默认与 Execution 模型选择、授权、

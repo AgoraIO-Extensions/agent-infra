@@ -5,7 +5,7 @@
 架构方案已按 #4085 评审合入，关联 #3054；独立部署模式默认关闭，实际启用与目标环境验收另行完成。
 完整执行边界以[工程 Spec §11.2.1](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1121-codex-session-独立-executor提案)
 为准，协议接线见 [Runtime HLD §10.3](../architecture/HLD-agent-runtime-M1.md#103-codex-session-独立-executor-提案)。
-本提案不修改现有模式的 Landlock、Provider sandbox 或凭据保护门禁。
+本模式适用独立部署门禁，现有 Provider sandbox 和凭据保护见工程 Spec §11.2。
 
 [#4248](https://github.com/AgoraIO-Extensions/agent-infra/issues/4248) 将该布局补入标准 Codex 预留路径。
 双容器在建 Pod 时固定，可信启动按实际 Pod UID 建立实例身份，原 Pod 留给领取后的业务晋升。
@@ -15,7 +15,7 @@
 
 ## 问题
 
-目标 ACK 环境缺少完整 Landlock ABI V5 和 Codex bwrap 所需 namespace 能力。
+目标 ACK 环境的 Codex bwrap 所需 namespace 能力仍须独立核实。
 [ADR-0035](0035-codex-container-boundary-mode.md) 的专属 Pod 模式仍要求 Provider
 `workspace-write`，因此仅有 Pod ready 不能证明原生 shell 可用。
 
@@ -51,7 +51,7 @@ local fallback。标准 native 事件和平台授权/持久化边界保持，不
 
 1. 工程 Spec/HLD 与本方案已按 #4085 评审合入；文档和代码合入均不代替真实业务验收。
 2. 贯通 Worker 资源渲染/比较与容量回执、Host 绑定验证、Bridge remote-only 启动和 Driver Turn
-   policy，保留默认 Landlock 与现有 `container-boundary` 路径。
+   policy；`container-boundary` 继续按工程 Spec §11.2 独立准入。
 3. 验证真实固定 Codex 的本人读写、shell、patch、图片与搜索；用合成 marker 证明控制侧凭据、
    文件、进程、FD、兄弟会话和路径别名不可达，并证明 executor 故障时不会本地执行。
 4. 在目标 ACK 新 Session 上完成实际容器/挂载/网络/资源回读、真实模型、Web/企微、取消和

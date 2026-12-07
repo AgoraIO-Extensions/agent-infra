@@ -1,20 +1,15 @@
 # ACK Runtime 隔离预检
 
 M1 的 Paseo SDK 轻量路径遵循 [ADR-0056](../../docs/adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)。
-Shell、Landlock、NetworkPolicy 分别报告能力；以下 Native/隔离预检只约束适用模式，
-不能作为全部 SDK 对话或原生命令的共同前置。ACS 的 SDK 部署选择见
-[ADR-0058](../../docs/adr/0058-add-explicit-acs-placement-for-codex.md)。
-
-Worker 可运行在 ECI。Runtime 的系统要求按 Driver 单独确认；Codex 默认需要镜像中包含新版
-`setpriv`，并由目标内核实际安装 Landlock ABI 5 的 `ioctl-dev` 规则。容器镜像不能补齐
-宿主内核缺失的能力。经 ADR-0035 评审的标准 Runtime Pod 可使用 Worker-owned
-`container-boundary` 模式，由专属 Pod/PVC/NetworkPolicy 和 Codex `workspace-write` 承担
-边界；该模式必须单独做 Pod 安全上下文、跨 Session 负例和真实工具验收，不能用 Landlock
-预检结果冒充。Pi 等 Messages Driver 不能替 Codex 通过任一检查。
+Shell 和 NetworkPolicy 分别记录实测能力。标准 Codex Native 依
+[工程 Spec §11.2](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#112-adapter-部署与-registry-边界)
+核对目标 Pod 的已选模式、专属资源和 Pod 安全上下文。对 `container-boundary` 核对 Worker 签发、
+Host 验证的 HMAC scope、同一 Workload 的 signed readiness 及 Provider `workspace-write`。
+缺少边界输入时拒绝启动。验收仍需真实 Codex 工具、本人正向及跨 Session 负向证据。
 
 ## Session 独立 executor
 
-当目标环境缺少 namespace/Landlock 能力时，标准 Codex 业务 Session 可以选择
+标准 Codex 业务 Session 可以显式选择
 [独立 executor](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#1121-codex-session-独立-executor提案)。
 它复用现有 Session Pod，由独立无凭据容器执行命令与文件 I/O；不需要 RAM 登录或新增节点池。
 在 Worker 私有部署模块的 `policy` 中显式增加以下配置，旧 `codexContainerBoundaryEnabled`
@@ -93,7 +88,7 @@ Host Secret/PVC 根/历史或模型凭据，不共享 PID，只有固定 loopbac
 
 采用前须在目标同版本镜像上完成真实 shell/patch/图片与搜索、凭据/进程/文件/跨 Session 负向、
 取消/后台进程/重启恢复，以及 Web/企微和 PNG/PDF 字节/hash 验收。配置、Pod Ready 和离线
-模型替身均不能代签。未启用时原 Landlock、`container-boundary` 与 RuntimeClass 路径保持。
+模型替身均不能代签。其他模式按各自准入要求验收。
 
 ## Cluster-provided RuntimeClass
 
@@ -113,9 +108,9 @@ Sandbox 选择一个由集群管理员提供的 `RuntimeClass`（例如 ACK Sand
 该模式的独立探针使用同一 pinned image 和安全上下文创建短生命周期 Pod：设置
 `ACK_RUNTIME_CLASS=<cluster-runtime-class>` 后运行
 `node deploy/ack/runtime-isolation-preflight.mjs`，脚本会执行
-`bwrap --unshare-user --unshare-pid --unshare-net ... /bin/true`。未设置该环境变量时，脚本
-保持默认的 Landlock ABI V5 `setpriv` 探针；两种结果不能互相代签。探针只验证 namespace
-能力，不注入模型凭证，也不代表真实业务回合通过。
+受限的 bwrap namespace 探针。该探针必须指向明确的 RuntimeClass 目标，只验证该实际
+Pod 的 namespace 能力，不注入模型凭证。原 Session 的 namespace 失败保留为失败，
+直至在原验收范围取得可核实的成功回执。
 
 该模式仍使用 Worker-owned `container-boundary`、专属 PVC/ServiceAccount/Secret、non-root、
 只读 rootfs、drop ALL、no-new-privileges 和 RuntimeDefault。启用前必须用相同 pinned Runtime
@@ -130,24 +125,17 @@ index 或临时简化的 Dockerfile。每个模板仍需同一 image/Driver/conf
 模型验证记录；模型端点和 Key 通过已有私有配置及 Secret 交付。
 
 在仓库外的环境文件设置 `ACK_KUBECONFIG`、`ACK_RUNTIME_IMAGE`（完整 `repository@sha256:…`）
-与 `ACK_NAMESPACE`。私有镜像可设置 `ACK_IMAGE_PULL_SECRET`。需要指定节点时，设置
+与 `ACK_NAMESPACE`，并将 `runtime_class` 设为本次验证的 RuntimeClass。私有镜像可设置 `ACK_IMAGE_PULL_SECRET`。需要指定节点时，设置
 `ACK_RUNTIME_PLACEMENT_FILE` 指向仓库外 JSON；它只接受 `labels`、`annotations`、
 `nodeSelector`、`tolerations`，内容须与待部署 Runtime 的实际调度条件一致。
 
 ```bash
-ACK_RUNTIME_DRIVER=codex node deploy/ack/runtime-isolation-preflight.mjs
+ACK_RUNTIME_CLASS="$runtime_class" ACK_RUNTIME_DRIVER=codex node deploy/ack/runtime-isolation-preflight.mjs
 ```
 
-脚本创建唯一命名的无凭证 Pod，按 non-root、read-only rootfs、禁提权、drop ALL 和
-RuntimeDefault seccomp 执行真实规则安装。调度、拉取、工具或内核失败均返回非零；结束前
-核对 ownership 再清理。namespace 应预留 1 CPU / 2 GiB limits 配额。它只验证该目标的
-Codex 隔离能力，不验证网络、模型或用户业务流程。
-
-预检回执记录实际 Pod UID、节点、可读的内核版本和失败阶段。本段的 Landlock 规则安装要求适用于
-使用 Landlock 的 Native 路径；安装返回 `landlock_unavailable` 时，应先落实支持所需 ABI 的运行环境，
-再进行该路径的业务准入。#4405 的轻量 RuntimeHost/Paseo SDK 试验按
-[Core 冷启动契约](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#隔离环境的-sig-core-冷启动试验)
-核对业务就绪与可选加固边界，不以本段的原生规则安装作为普通 SDK 消息的前置。
+脚本使用与目标 Runtime 相同的安全上下文运行 namespace 探针。调度、拉取、工具或内核
+失败均返回非零；结束前核对 ownership 再清理。namespace 应预留 1 CPU / 2 GiB limits 配额。
+回执记录实际 Pod UID、节点、可读的内核版本和失败阶段。网络、模型和用户业务流程单独验收。
 
 ECI 的 NetworkPolicy 需要 ACK 的 Poseidon 支持，ECS 的 Terway 配置不能替 ECI 生效。
 部署方须按[阿里云 ECI NetworkPolicy 文档](https://www.alibabacloud.com/help/en/ack/serverless-kubernetes/user-guide/using-the-network-policy-networkpolicy)
@@ -355,7 +343,7 @@ Worker 创建 Session Pod/PVC、实际回复和 SSE 回读。组件 readiness �
 ## ACS 证据绑定
 
 以下网络成功证据流程约束需要该能力的旧 Native 模式。SDK 轻量模式报告实际探针状态，
-不以网络或 Landlock 成功作为全部业务的共同前置；容量与算力身份仍须精确绑定。
+网络证据按业务实际依赖核对；容量与算力身份仍须精确绑定。
 
 ACS 的配置和采用顺序见 [部署说明](ACK-E2E-DEPLOYMENT.md#codex-的-acs-算力配置)。
 为 `--atomic` 升级取证时，`render` 和 `assemble` 均通过 `ACK_ATOMIC_PEER_MANIFEST_FILE` 读取同一份恢复清单。探针计划涵盖恢复版本可能使用的算力，组装回执时再次核对清单摘要。
