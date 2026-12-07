@@ -19,6 +19,8 @@ import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
 	ASK_REASONS,
+	consumeWake,
+	NOTICE_WAKE_PREFIX,
 	renderNotices,
 	stateDir,
 	takeNotices,
@@ -346,6 +348,12 @@ export async function handle(
 	}
 	if (event === "UserPromptSubmit" || event === "Stop") {
 		if (event === "Stop" && payload.stop_hook_active) return null;
+		// A queued wake-up that starts this turn has left the Codex queue.
+		if (
+			event === "UserPromptSubmit" &&
+			String(payload.prompt ?? "").startsWith(NOTICE_WAKE_PREFIX)
+		)
+			consumeWake(payload.session_id, { dir });
 		const text = [
 			rules(root),
 			renderNotices(takeNotices(payload.session_id, { dir })),

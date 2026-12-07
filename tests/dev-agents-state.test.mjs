@@ -15,15 +15,20 @@ import { acceptanceCriteriaNotPassed } from "../.github/scripts/pr-gates.mjs";
 import {
 	checkPullRequestCreate,
 	fetchMain,
+	handle,
 } from "../scripts/dev-agents/hook.mjs";
 import {
+	addNotice,
+	consumeWake,
 	logIssue,
+	NOTICE_WAKE_PREFIX,
 	notifyOwner,
 	openBlocker,
 	own,
 	owner,
 	peekNotices,
 	readIssue,
+	sessionInTurn,
 	setIssue,
 	takeNotices,
 	taskCard,
@@ -405,6 +410,8 @@ function notifyCases(dir) {
 				5: { session: from },
 				6: { session: "sess_kiro" },
 				8: { session: archived },
+				11: { session: target },
+				12: { session: target },
 			}),
 		);
 		const base = Date.parse("2026-12-07T02:04:00Z");
@@ -416,7 +423,14 @@ function notifyCases(dir) {
 		};
 		const status = (id) => (id === archived ? "gone" : "active");
 		const notify = (issue, text, options = {}) =>
-			notifyOwner(issue, text, { from, dir, send, status, ...options });
+			notifyOwner(issue, text, {
+				from,
+				dir,
+				send,
+				status,
+				inTurn: () => false,
+				...options,
+			});
 		const texts = (items) => items.map((item) => item.text.split("] ")[1]);
 
 		// 2026-12-07: one session sent 23 status updates about #4666 to an
@@ -430,6 +444,8 @@ function notifyCases(dir) {
 		assert.equal(sent.length, 1);
 		assert.equal(sent[0][0], target);
 		assert.doesNotMatch(sent[0][1], /状态/);
+		assert.ok(sent[0][1].startsWith(NOTICE_WAKE_PREFIX), sent[0][1]);
+		assert.match(sent[0][1], /入队时有 1 条未读通知/);
 		assert.deepEqual(texts(peekNotices(target, { dir, now: at(24) })), [
 			"状态 23",
 		]);
@@ -449,18 +465,41 @@ function notifyCases(dir) {
 		]);
 		assert.equal(sent.length, 1);
 
-		// The owner runs a turn: the hook takes the notices once, and a later
-		// notice may wake it again.
+		// The owner's hook takes the notices once, but the wake-up is still in
+		// the Codex queue: a later notice queues no second one until that
+		// wake-up starts a turn.
 		assert.equal(takeNotices(target, { dir, now: at(30) }).length, 3);
 		assert.deepEqual(takeNotices(target, { dir, now: at(30) }), []);
 		notify(4666, "状态 24", { now: at(31) });
+		assert.equal(sent.length, 1);
+		assert.equal(consumeWake(target, { dir }), true);
+		notify(4666, "状态 25", { now: at(32) });
 		assert.equal(sent.length, 2);
+		assert.match(sent[1][1], /入队时有 1 条未读通知/);
 
 		// A notice past its time to live is dropped.
-		notify(4666, "一小时内有效", { from: other, ttl: 1, now: at(32) });
-		assert.deepEqual(texts(takeNotices(target, { dir, now: at(93) })), [
-			"状态 24",
+		notify(4666, "一小时内有效", { from: other, ttl: 1, now: at(33) });
+		assert.deepEqual(texts(takeNotices(target, { dir, now: at(94) })), [
+			"状态 25",
 		]);
+
+		// A wake-up nobody consumed within two hours (the user removed it from
+		// the queue) counts as lost, and the next notice queues another.
+		notify(4666, "状态 26", { now: at(32 + 119) });
+		assert.equal(sent.length, 2);
+		notify(4666, "状态 27", { now: at(32 + 121) });
+		assert.equal(sent.length, 3);
+		consumeWake(target, { dir });
+
+		// A session running a turn gets no wake-up: its Stop hook injects the
+		// notice.
+		const running = notify(4666, "运行中", {
+			now: at(160),
+			inTurn: () => true,
+		});
+		assert.equal(running.woke, false);
+		assert.match(running.reason, /正在跑回合/);
+		assert.equal(sent.length, 3);
 
 		// An archived owner, or one that is not a Codex session, keeps the
 		// notice without anything queued into a thread that will not run.
@@ -477,21 +516,78 @@ function notifyCases(dir) {
 
 		// A wake that fails is retried with the next notice.
 		const failed = notify(4666, "第一次", {
-			now: at(100),
+			now: at(200),
 			send: () => "codex queue 退出码 1",
 		});
 		assert.equal(failed.woke, false);
 		assert.equal(failed.reason, "codex queue 退出码 1");
-		notify(4666, "第二次", { now: at(101) });
-		assert.equal(sent.length, 3);
+		notify(4666, "第二次", { now: at(201) });
+		assert.equal(sent.length, 4);
+		consumeWake(target, { dir });
+
+		// A send that fails after its wake-up was consumed and a newer one was
+		// queued leaves the newer marker alone, so the next notice queues none.
+		const late = notify(4666, "慢的一次", {
+			now: at(210),
+			send: () => {
+				consumeWake(target, { dir });
+				notify(4666, "插队的一次", { from: other, now: at(211) });
+				return "codex queue 退出码 1";
+			},
+		});
+		assert.equal(late.woke, false);
+		assert.equal(sent.length, 5);
+		assert.equal(notify(4666, "之后的一次", { now: at(212) }).woke, false);
+		assert.equal(sent.length, 5);
+		consumeWake(target, { dir });
+
+		// A notice while another send is in flight does not send a second one.
+		const nested = [];
+		notify(4666, "外层", {
+			now: at(220),
+			send: (session, message) => {
+				nested.push(notify(4666, "内层", { from: other, now: at(220) }));
+				return send(session, message);
+			},
+		});
+		assert.match(nested[0].reason, /正在排唤醒/);
+		assert.equal(sent.length, 6);
+		consumeWake(target, { dir });
+
+		// Sender IDs may contain ":", so (sender, Issue, topic) combinations
+		// that would join to the same text keep separate notices.
+		notify(12, "甲", { from: "x:11", now: at(230) });
+		notify(11, "乙", { from: "x", key: "12", now: at(230) });
+		const both = texts(peekNotices(target, { dir, now: at(231) }));
+		assert.ok(both.includes("甲") && both.includes("乙"), both.join("、"));
+		consumeWake(target, { dir });
+
+		// Wake-up markers share no path with any session's notices.
+		const lookalike = `${target}.wake`;
+		addNotice(
+			lookalike,
+			{ key: "k", state: "s", text: "给另一个会话" },
+			{ dir, now: at(240) },
+		);
+		assert.equal(notify(4666, "再一次", { now: at(240) }).woke, true);
+		assert.equal(peekNotices(lookalike, { dir, now: at(241) }).length, 1);
+		consumeWake(target, { dir });
+		assert.equal(peekNotices(lookalike, { dir, now: at(241) }).length, 1);
 
 		assert.throws(() => notify(5, "自己"), /STATE_NOTIFY_SELF/);
 		assert.throws(() => notify(7, "无人"), /STATE_OWNER_MISSING/);
 		assert.throws(() => notify(4666, " "), /STATE_NOTIFY_EMPTY/);
-		assert.throws(
-			() => notify(4666, "x", { key: "带 空格" }),
-			/STATE_NOTIFY_KEY_INVALID/,
-		);
+		// A topic is stored and printed, so it is checked like the text, and
+		// a rejected one is not echoed back.
+		const credential = `ghp_${"a".repeat(36)}`;
+		for (const [topic, code] of [
+			[credential, /STATE_SECRET_REJECTED/],
+			["带 空格", /STATE_NOTIFY_KEY_INVALID/],
+		])
+			assert.throws(
+				() => notify(4666, "x", { key: topic }),
+				(error) => code.test(error.message) && !error.message.includes(topic),
+			);
 		assert.throws(
 			() => notify(4666, "x", { ttl: 0 }),
 			/STATE_NOTIFY_TTL_INVALID/,
@@ -506,7 +602,12 @@ function notifyCases(dir) {
 		process.env.CODEX_THREAD_ID = from;
 		try {
 			assert.equal(
-				notifyOwner(4666, "默认发送方", { dir, send, status }).session,
+				notifyOwner(4666, "默认发送方", {
+					dir,
+					send,
+					status,
+					inTurn: () => false,
+				}).session,
 				target,
 			);
 			assert.match(
@@ -546,7 +647,8 @@ test("state.mjs notify and inbox work from the command line", () =>
 		const bin = join(dir, "fake-codex");
 		writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' "$6" >> '${log}'\nexit 0\n`);
 		chmodSync(bin, 0o755);
-		const cli = (...args) => {
+		const cli = (...args) => cliAs(undefined, ...args);
+		const cliAs = (session, ...args) => {
 			const env = {
 				...process.env,
 				DEV_AGENTS_STATE_DIR: state,
@@ -554,21 +656,95 @@ test("state.mjs notify and inbox work from the command line", () =>
 				CODEX_BIN: bin,
 			};
 			delete env.CODEX_THREAD_ID;
+			if (session) env.CODEX_THREAD_ID = session;
 			return execFileSync(
 				process.execPath,
 				["scripts/dev-agents/state.mjs", ...args],
 				{ encoding: "utf8", env },
 			).trim();
 		};
-		for (const text of ["CI 排队", "CI 运行中", "CI 通过，可以部署"])
-			cli("notify", "4666", text, "--from", from);
+		// The 2026-12-07 replay through the command: 23 status updates from one
+		// sender about #4666 leave the latest, and queue one wake-up.
+		for (let n = 1; n <= 23; n += 1)
+			cli("notify", "4666", `状态 ${n}`, "--from", from);
 		cli("notify", "4666", "p1 空闲", "--from", from, "--key", "preview");
 		const inbox = JSON.parse(cli("inbox", "--session", target));
 		assert.deepEqual(
 			inbox.map((item) => item.text.split("] ")[1]),
-			["CI 通过，可以部署", "p1 空闲"],
+			["状态 23", "p1 空闲"],
 		);
-		assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 1);
-		// Reading the inbox does not consume it.
-		assert.equal(JSON.parse(cli("inbox", "--session", target)).length, 2);
+		const queued = readFileSync(log, "utf8").trim().split("\n");
+		assert.equal(queued.length, 1);
+		assert.match(queued[0], /入队时有 1 条未读通知/);
+		// Reading the inbox does not consume it, and inside a Codex session it
+		// defaults to that session.
+		assert.equal(JSON.parse(cliAs(target, "inbox")).length, 2);
+		assert.throws(() => cli("inbox"), /STATE_SESSION_REQUIRED/);
 	}));
+
+test("a session is in a turn when its rollout's last turn event is a start", () =>
+	withDir((dir) => {
+		const path = join(dir, "rollout.jsonl");
+		const event = (type) =>
+			JSON.stringify({ type: "event_msg", payload: { type } });
+		const write = (...lines) => writeFileSync(path, `${lines.join("\n")}\n`);
+		write(
+			event("task_started"),
+			event("task_complete"),
+			event("task_started"),
+			JSON.stringify({ type: "response_item", payload: { type: "message" } }),
+		);
+		assert.equal(sessionInTurn(path), true);
+		write(event("task_started"), event("task_complete"));
+		assert.equal(sessionInTurn(path), false);
+		write(event("task_started"), event("turn_aborted"));
+		assert.equal(sessionInTurn(path), false);
+		write("");
+		assert.equal(sessionInTurn(path), false);
+		assert.equal(sessionInTurn(undefined), false);
+	}));
+
+test("the wake-up starting a turn lets the next notice wake the session again", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "dev-agents-state-"));
+	const outer = process.env.CODEX_THREAD_ID;
+	delete process.env.CODEX_THREAD_ID;
+	try {
+		const target = "11111111-1111-4111-8111-111111111111";
+		const from = "sess_kiro-notify";
+		writeFileSync(
+			join(dir, "owners.json"),
+			JSON.stringify({ 4666: { session: target } }),
+		);
+		const sent = [];
+		const notify = (text) =>
+			notifyOwner(4666, text, {
+				from,
+				dir,
+				send: (session, message) => sent.push(message) > 0,
+				status: () => "active",
+				inTurn: () => false,
+			});
+		const hook = (payload) =>
+			handle(
+				{ session_id: target, cwd: process.cwd(), ...payload },
+				{ dir, rules: () => "" },
+			);
+		notify("状态 1");
+		// A prompt the user types, or the Stop hook, leaves the queued
+		// wake-up in place.
+		await hook({ hook_event_name: "UserPromptSubmit", prompt: "继续" });
+		await hook({ hook_event_name: "Stop", stop_hook_active: false });
+		notify("状态 2");
+		assert.equal(sent.length, 1);
+		const turn = await hook({
+			hook_event_name: "UserPromptSubmit",
+			prompt: sent[0],
+		});
+		assert.match(turn.hookSpecificOutput.additionalContext, /状态 2/);
+		notify("状态 3");
+		assert.equal(sent.length, 2);
+	} finally {
+		if (outer !== undefined) process.env.CODEX_THREAD_ID = outer;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
