@@ -484,14 +484,18 @@ export function sessionRecoveryConversationAdmissionsV1(
 			const key = JSON.stringify([binding.templateId, binding.imageDigest]);
 			if (selected.has(key)) continue;
 			selected.add(key);
-			const capacity = resolveNewSessionCapacityV1(
-				workload,
-				binding.imageDigest,
-				binding,
-				bindings,
-			);
-			if (capacity)
-				results.push(sessionSandboxReserveDigestV1([capacity, binding]));
+			try {
+				const capacity = resolveNewSessionCapacityV1(
+					workload,
+					binding.imageDigest,
+					binding,
+					bindings,
+				);
+				if (capacity)
+					results.push(sessionSandboxReserveDigestV1([capacity, binding]));
+			} catch {
+				// Invalid or ambiguous capacity provides no observation evidence.
+			}
 		}
 		return results.sort();
 	};

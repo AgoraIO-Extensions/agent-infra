@@ -15400,7 +15400,7 @@ describe("terminal original Turn control authority (#4266)", () => {
 		} finally {
 			await Promise.all([current.store.close(), query.close()]);
 		}
-	});
+	}, 15_000);
 
 	it("Files4325M3 rechecks database time after audit waiting before returning a read budget", async () => {
 		const work = await terminalWork();

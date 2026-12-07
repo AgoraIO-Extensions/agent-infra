@@ -730,7 +730,10 @@ export const workloadInput = {
 						select process_id, store_id, lease_owner
 						from platform.session_recovery_writer_observations
 						where pod_uid = ${workerPod} and store_id <> ${original.store_id}
-							and sequence >= 2 and accepting`;
+							and sequence >= 2 and accepting
+							and not exists (
+								select 1 from platform.session_recovery_writer_observations
+								where store_id = ${original.store_id} and expires_at > clock_timestamp())`;
 						expect(row, errors.join("").slice(0, 2000)).toBeDefined();
 						expect(row?.process_id).not.toBe(original.process_id);
 						expect(row?.lease_owner).not.toBe(original.lease_owner);
