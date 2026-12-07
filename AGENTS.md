@@ -57,7 +57,8 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
   写「Daily 生产发版 <提交>」，排查生产部署链时写「Daily 排查生产部署链」，都不带 Issue；派 releaser 部署 p1 时照常写在等的 Issue。
 - 同一个 Issue 同一时间只由一个主会话负责；跨会话的结论写进 Issue 评论、HLD 或 ADR。
 - 要其他会话做事或知道某件事，用 `node scripts/dev-agents/state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue
-  的负责会话，不用 Codex 的会话间消息工具，也不等用户授权。
+  的负责会话，不用 Codex 的会话间消息工具，也不等用户授权。内容写当前完整状态，不写增量：同一发送方关于同一 Issue 只保留
+  最新一条未读通知，同一 Issue 上的不同事情用 `--key <话题>` 区分；通知缺省 24 小时过期。
 - 不同 Issue 的会话可以改同一个文件：各自在独立 worktree 从最新 main 开发，冲突由后合入方 `git merge origin/main` 解决。
   会话之间不申请、授予或等待文件写窗口。
 - 进度、Issue 负责关系和卡点记录写进本地状态（`node scripts/dev-agents/state.mjs --help`）；compact 后的任务卡来自这里，巡检通知也按负责关系送到主会话。卡点的登记与排查按 [deliver](.agents/skills/deliver/SKILL.md#5-卡住)。

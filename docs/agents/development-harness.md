@@ -142,6 +142,12 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 Issue，解除后已有活动的会话（它已经知道，常常就是它自己解除的），以及已归档、找不到或不是 Codex 线程 ID 的会话；发送失败时记入本轮错误，
 下一轮重试。
 
+主会话之间用 `state.mjs notify` 传话，消息也写成负责会话的本地通知，不直接排进 Codex 线程：key 由发送方、Issue 和可选的
+`--key <话题>` 组成，同 key 的未读通知被新的替换，缺省 24 小时（`--ttl <小时>`，最长 168）后过期丢弃。负责会话停着时，
+用 `codex queue --resume` 排一条不带通知内容的固定唤醒，它跑过一个回合（hook 取走通知）之前不再排第二条；内容在那个回合
+由 hook 注入，因此排队期间状态变了也不会送达旧内容。负责会话已归档、找不到或不是 Codex 会话时不排唤醒，通知留在本地。
+`state.mjs inbox --session <id>` 列出某会话未读、未过期的通知。已经排进 Codex 队列的旧消息由用户在 Codex Desktop 处理。
+
 负责会话失效（已归档或找不到）且仍负责未关闭 Issue 时，巡检把
 接替请求写进 `patrol/takeover.json`：原会话、原因、Issue 列表，以及给新会话的完整 prompt（沿用原会话的 goal，接手方式按
 [deliver](../../.agents/skills/deliver/SKILL.md#3-接手)）。heartbeat 按请求用 `create_thread` 新开对话，再执行

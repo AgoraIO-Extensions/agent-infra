@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,6 +22,7 @@ import {
 	openBlocker,
 	own,
 	owner,
+	peekNotices,
 	readIssue,
 	setIssue,
 	takeNotices,
@@ -371,7 +380,7 @@ test("a person blocker must say who does what and why no Agent can", () =>
 		);
 	}));
 
-test("notify hands a message to the owning session, or keeps it as a notice", () =>
+test("notify keeps one current notice per sender and Issue, and wakes a stopped session once", () =>
 	withDir((dir) => {
 		// The test may itself run inside a Codex session; start without one.
 		const outer = process.env.CODEX_THREAD_ID;
@@ -387,81 +396,125 @@ function notifyCases(dir) {
 	{
 		const target = "11111111-1111-4111-8111-111111111111";
 		const from = "22222222-2222-4222-8222-222222222222";
+		const other = "33333333-3333-4333-8333-333333333333";
+		const archived = "44444444-4444-4444-8444-444444444444";
 		writeFileSync(
 			join(dir, "owners.json"),
 			JSON.stringify({
 				4666: { session: target },
 				5: { session: from },
 				6: { session: "sess_kiro" },
+				8: { session: archived },
 			}),
 		);
+		const base = Date.parse("2026-12-07T02:04:00Z");
+		const at = (minutes) => new Date(base + minutes * 60_000);
 		const sent = [];
-		const queued = notifyOwner(4666, "交接清单见 #4981 评论", {
-			from,
-			dir,
-			send: (session, message) => {
-				sent.push([session, message]);
-				return true;
-			},
-		});
-		assert.deepEqual(queued, { delivered: "queue", session: target });
+		const send = (session, message) => {
+			sent.push([session, message]);
+			return true;
+		};
+		const status = (id) => (id === archived ? "gone" : "active");
+		const notify = (issue, text, options = {}) =>
+			notifyOwner(issue, text, { from, dir, send, status, ...options });
+		const texts = (items) => items.map((item) => item.text.split("] ")[1]);
+
+		// 2026-12-07: one session sent 23 status updates about #4666 to an
+		// owner that was not running. Only the latest is kept, and the owner is
+		// woken once, with a message that carries no stale content.
+		for (let n = 1; n <= 23; n += 1)
+			assert.deepEqual(
+				notify(4666, `状态 ${n}`, { now: at(n) }).session,
+				target,
+			);
+		assert.equal(sent.length, 1);
 		assert.equal(sent[0][0], target);
+		assert.doesNotMatch(sent[0][1], /状态/);
+		assert.deepEqual(texts(peekNotices(target, { dir, now: at(24) })), [
+			"状态 23",
+		]);
 		assert.match(
-			sent[0][1],
-			/^\[来自会话 2{8}-.*，关于 #4666\] 交接清单见 #4981 评论$/,
+			peekNotices(target, { dir, now: at(24) })[0].text,
+			/^\[来自会话 2{8}-.*，关于 #4666\] 状态 23$/,
 		);
-		const kept = notifyOwner("#4666", "再看一下", {
-			from,
-			dir,
+
+		// Another sender, or the same sender on another topic, is kept apart.
+		notify(4666, "评审 PASS", { from: other, now: at(25) });
+		notify(4666, "部署链已修好", { key: "deploy", now: at(26) });
+		notify(4666, "部署链已修好，回执已核对", { key: "deploy", now: at(27) });
+		assert.deepEqual(texts(peekNotices(target, { dir, now: at(28) })), [
+			"状态 23",
+			"评审 PASS",
+			"部署链已修好，回执已核对",
+		]);
+		assert.equal(sent.length, 1);
+
+		// The owner runs a turn: the hook takes the notices once, and a later
+		// notice may wake it again.
+		assert.equal(takeNotices(target, { dir, now: at(30) }).length, 3);
+		assert.deepEqual(takeNotices(target, { dir, now: at(30) }), []);
+		notify(4666, "状态 24", { now: at(31) });
+		assert.equal(sent.length, 2);
+
+		// A notice past its time to live is dropped.
+		notify(4666, "一小时内有效", { from: other, ttl: 1, now: at(32) });
+		assert.deepEqual(texts(takeNotices(target, { dir, now: at(93) })), [
+			"状态 24",
+		]);
+
+		// An archived owner, or one that is not a Codex session, keeps the
+		// notice without anything queued into a thread that will not run.
+		const kept = notify(8, "给已归档会话", {
+			send: () => assert.fail("archived"),
+		});
+		assert.equal(kept.woke, false);
+		assert.match(kept.reason, /已归档或找不到/);
+		assert.equal(peekNotices(archived, { dir }).length, 1);
+		assert.equal(
+			notify(6, "给 Kiro", { send: () => assert.fail("not Codex") }).woke,
+			false,
+		);
+
+		// A wake that fails is retried with the next notice.
+		const failed = notify(4666, "第一次", {
+			now: at(100),
 			send: () => "codex queue 退出码 1",
 		});
-		assert.equal(kept.delivered, "notice");
-		assert.equal(kept.error, "codex queue 退出码 1");
-		assert.match(takeNotices(target, { dir })[0].text, /再看一下/);
-		assert.equal(
-			notifyOwner(6, "x y", { from, dir, send: () => assert.fail("not Codex") })
-				.delivered,
-			"notice",
+		assert.equal(failed.woke, false);
+		assert.equal(failed.reason, "codex queue 退出码 1");
+		notify(4666, "第二次", { now: at(101) });
+		assert.equal(sent.length, 3);
+
+		assert.throws(() => notify(5, "自己"), /STATE_NOTIFY_SELF/);
+		assert.throws(() => notify(7, "无人"), /STATE_OWNER_MISSING/);
+		assert.throws(() => notify(4666, " "), /STATE_NOTIFY_EMPTY/);
+		assert.throws(
+			() => notify(4666, "x", { key: "带 空格" }),
+			/STATE_NOTIFY_KEY_INVALID/,
 		);
 		assert.throws(
-			() => notifyOwner(5, "自己", { from, dir, send: () => true }),
-			/STATE_NOTIFY_SELF/,
+			() => notify(4666, "x", { ttl: 0 }),
+			/STATE_NOTIFY_TTL_INVALID/,
 		);
 		assert.throws(
-			() => notifyOwner(7, "无人", { from, dir, send: () => true }),
-			/STATE_OWNER_MISSING/,
+			() => notify(4666, "x", { ttl: 24 * 8 }),
+			/STATE_NOTIFY_TTL_INVALID/,
 		);
-		assert.throws(
-			() => notifyOwner(4666, " ", { from, dir, send: () => true }),
-			/STATE_NOTIFY_EMPTY/,
-		);
-		// Two fallbacks in the same second are both kept.
-		const fail = () => "codex queue 退出码 1";
-		const second = new Date("2026-12-06T05:00:00Z");
-		notifyOwner(4666, "第一条", { from, dir, now: second, send: fail });
-		notifyOwner(4666, "第二条", { from, dir, now: second, send: fail });
-		assert.deepEqual(
-			takeNotices(target, { dir }).map((item) => item.text.split("] ")[1]),
-			["第一条", "第二条"],
-		);
+
 		// The sender is the calling Codex session.
 		const previous = process.env.CODEX_THREAD_ID;
 		process.env.CODEX_THREAD_ID = from;
 		try {
-			assert.match(
-				notifyOwner(4666, "默认发送方", {
-					dir,
-					send: (s, m) => {
-						sent.push([s, m]);
-						return true;
-					},
-				}).session,
-				/^1{8}-/,
+			assert.equal(
+				notifyOwner(4666, "默认发送方", { dir, send, status }).session,
+				target,
 			);
-			assert.match(sent.at(-1)[1], /^\[来自会话 2{8}-/);
+			assert.match(
+				peekNotices(target, { dir }).at(-1).text,
+				/^\[来自会话 2{8}-/,
+			);
 			assert.throws(
-				() =>
-					notifyOwner(4666, "冒充", { from: target, dir, send: () => true }),
+				() => notifyOwner(4666, "冒充", { from: target, dir, send, status }),
 				/STATE_NOTIFY_FROM_MISMATCH/,
 			);
 		} finally {
@@ -469,8 +522,53 @@ function notifyCases(dir) {
 			else process.env.CODEX_THREAD_ID = previous;
 		}
 		assert.throws(
-			() => notifyOwner(4666, "x", { from: "bad id!", dir, send: () => true }),
+			() => notifyOwner(4666, "x", { from: "bad id!", dir, send, status }),
 			/STATE_NOTIFY_FROM_INVALID/,
 		);
 	}
 }
+
+test("state.mjs notify and inbox work from the command line", () =>
+	withDir((dir) => {
+		const target = "11111111-1111-4111-8111-111111111111";
+		const from = "sess_kiro-notify";
+		const state = join(dir, "state");
+		const home = join(dir, "codex");
+		const day = join(home, "sessions", "2026", "12", "07");
+		mkdirSync(state);
+		mkdirSync(day, { recursive: true });
+		writeFileSync(join(day, `rollout-2026-12-07T08-00-00-${target}.jsonl`), "");
+		writeFileSync(
+			join(state, "owners.json"),
+			JSON.stringify({ 4666: { session: target } }),
+		);
+		const log = join(dir, "queued.txt");
+		const bin = join(dir, "fake-codex");
+		writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' "$6" >> '${log}'\nexit 0\n`);
+		chmodSync(bin, 0o755);
+		const cli = (...args) => {
+			const env = {
+				...process.env,
+				DEV_AGENTS_STATE_DIR: state,
+				CODEX_HOME: home,
+				CODEX_BIN: bin,
+			};
+			delete env.CODEX_THREAD_ID;
+			return execFileSync(
+				process.execPath,
+				["scripts/dev-agents/state.mjs", ...args],
+				{ encoding: "utf8", env },
+			).trim();
+		};
+		for (const text of ["CI 排队", "CI 运行中", "CI 通过，可以部署"])
+			cli("notify", "4666", text, "--from", from);
+		cli("notify", "4666", "p1 空闲", "--from", from, "--key", "preview");
+		const inbox = JSON.parse(cli("inbox", "--session", target));
+		assert.deepEqual(
+			inbox.map((item) => item.text.split("] ")[1]),
+			["CI 通过，可以部署", "p1 空闲"],
+		);
+		assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 1);
+		// Reading the inbox does not consume it.
+		assert.equal(JSON.parse(cli("inbox", "--session", target)).length, 2);
+	}));

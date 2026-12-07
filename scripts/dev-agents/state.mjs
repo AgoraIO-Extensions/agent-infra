@@ -4,7 +4,6 @@
 // directory is outside the repository and holds redacted text only.
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
@@ -683,11 +682,12 @@ function noticePath(dir, session) {
 	return join(dir, "notices", `${session}.json`);
 }
 
-// Notices are written by the patrol for one main session and read once by
-// that session's hooks. A newer notice for the same key replaces an unread one.
+// Notices are written for one main session (by the patrol or another session)
+// and read once by that session's hooks. A newer notice for the same key
+// replaces an unread one; a notice past `expiresAt` is dropped unread.
 export function addNotice(
 	session,
-	{ key, state, text },
+	{ key, state, text, expiresAt },
 	{ dir = stateDir(), now = new Date() } = {},
 ) {
 	assertRedacted(text);
@@ -695,20 +695,77 @@ export function addNotice(
 	ensureDir(join(dir, "notices"));
 	return withLock(dir, `notices-${session}`, () => {
 		const notices = readJson(path, []).filter((item) => item.key !== key);
-		notices.push({ key, state, text, at: utcNow(now) });
+		notices.push({
+			key,
+			state,
+			text,
+			at: utcNow(now),
+			...(expiresAt ? { expiresAt } : {}),
+		});
 		writeAtomic(path, `${JSON.stringify(notices, null, 2)}\n`);
 		return notices.length;
 	});
 }
 
-export function takeNotices(session, { dir = stateDir() } = {}) {
+const current = (now) => (item) =>
+	!item.expiresAt || Date.parse(item.expiresAt) > now.getTime();
+
+// peekNotices() lists a session's unread notices without consuming them.
+export function peekNotices(
+	session,
+	{ dir = stateDir(), now = new Date() } = {},
+) {
+	return readJson(noticePath(dir, session), []).filter(current(now));
+}
+
+// takeNotices() hands a session its unread notices once. It runs when the
+// session runs a turn, so it also clears the pending wake-up: the next notice
+// may queue one again.
+export function takeNotices(
+	session,
+	{ dir = stateDir(), now = new Date() } = {},
+) {
 	const path = noticePath(dir, session);
-	if (!existsSync(path)) return [];
+	const wake = wakePath(dir, session);
+	if (!existsSync(path) && !existsSync(wake)) return [];
 	return withLock(dir, `notices-${session}`, () => {
+		rmSync(wake, { force: true });
 		const notices = readJson(path, []);
 		if (notices.length > 0) writeAtomic(path, "[]\n");
-		return notices;
+		return notices.filter(current(now));
 	});
+}
+
+function wakePath(dir, session) {
+	return `${noticePath(dir, session).slice(0, -".json".length)}.wake.json`;
+}
+
+// The wake-up carries no content: the hook injects the notices current at the
+// turn, so a wake-up that waited in the queue cannot deliver a stale state.
+export const NOTICE_WAKE =
+	"[agent-infra] 有新的通知，由 hook 在本回合注入；本回合没有注入通知，说明已在上一回合送达，忽略本条。";
+
+// wakeForNotices() queues at most one wake-up for a session until it runs a
+// turn. Archived or missing threads and non-Codex sessions get none: nothing
+// would run them, and the notice waits for their next owner.
+function wakeForNotices(session, { dir, now, send, status }) {
+	if (!UUID.test(session)) return { woke: false, reason: "不是 Codex 会话" };
+	const state = status(session);
+	if (!["active", "idle"].includes(state))
+		return { woke: false, reason: `会话已归档或找不到（${state}）` };
+	const path = wakePath(dir, session);
+	// The marker is written before sending so the lock is not held while
+	// codex runs; a failed send removes it, so the next notice retries.
+	const pending = withLock(dir, `notices-${session}`, () => {
+		if (existsSync(path)) return true;
+		writeAtomic(path, `${JSON.stringify({ at: utcNow(now) })}\n`);
+		return false;
+	});
+	if (pending) return { woke: false, reason: "已排过唤醒，等它跑过一个回合" };
+	const outcome = send(session, NOTICE_WAKE);
+	if (outcome === true) return { woke: true };
+	rmSync(path, { force: true });
+	return { woke: false, reason: String(outcome) };
 }
 
 // userAsks() lists the open person's tasks for the user that wait on Issues
@@ -724,16 +781,26 @@ export function userAsks(session, { dir = stateDir() } = {}) {
 	return { owned, asks };
 }
 
-// notifyOwner() hands a message to the main session that owns an Issue:
-// queued into a Codex thread right away, or kept as a notice its hooks show.
+// notifyOwner() hands a message to the main session that owns an Issue as a
+// notice its hooks inject. The latest message from one sender about one Issue
+// (and topic) replaces an unread earlier one, and expires after `ttl` hours;
+// a stopped owner gets one content-free wake-up until it runs a turn.
+export const NOTIFY_TTL_HOURS = 24;
+const NOTIFY_MAX_TTL_HOURS = 168;
+const TOPIC = /^[A-Za-z0-9._-]{1,40}$/;
+
 export function notifyOwner(
 	issue,
 	text,
 	{
 		from = process.env.CODEX_THREAD_ID,
+		key: topic,
+		ttl = NOTIFY_TTL_HOURS,
 		dir = stateDir(),
 		now = new Date(),
 		send = codexQueue(),
+		status = (id) =>
+			sessionStatus(id, markBlocked(codexSessions(codexHome()), [id]), now),
 	} = {},
 ) {
 	const number = issueNumber(issue);
@@ -744,30 +811,41 @@ export function notifyOwner(
 	if (self && from !== self)
 		throw new Error(`STATE_NOTIFY_FROM_MISMATCH: 本会话是 ${self}`);
 	if (!String(text ?? "").trim()) throw new Error("STATE_NOTIFY_EMPTY");
+	if (topic !== undefined && !TOPIC.test(String(topic)))
+		throw new Error(
+			`STATE_NOTIFY_KEY_INVALID: ${topic}（只用字母、数字、. _ -，最长 40）`,
+		);
+	const hours = Number(ttl);
+	if (!(hours > 0 && hours <= NOTIFY_MAX_TTL_HOURS))
+		throw new Error(
+			`STATE_NOTIFY_TTL_INVALID: ${ttl}（小时，0 到 ${NOTIFY_MAX_TTL_HOURS} 之间）`,
+		);
 	assertRedacted(text);
 	const target = owner(number, { dir })?.session;
 	if (!target) throw new Error(`STATE_OWNER_MISSING: #${number} 没有负责会话`);
 	if (from && target === from)
 		throw new Error(`STATE_NOTIFY_SELF: #${number} 由本会话负责`);
-	const message = `[来自会话 ${from}，关于 #${number}] ${text}`;
-	const outcome = UUID.test(target) ? send(target, message) : "不是 Codex 会话";
-	if (outcome === true) return { delivered: "queue", session: target };
 	addNotice(
 		target,
 		{
-			key: `notify-${utcNow(now)}-${randomUUID().slice(0, 8)}`,
+			key: `notify:${from}:${number}${topic ? `:${topic}` : ""}`,
 			state: "notify",
-			text: message,
+			text: `[来自会话 ${from}，关于 #${number}] ${text}`,
+			expiresAt: utcNow(new Date(now.getTime() + hours * 3_600_000)),
 		},
 		{ dir, now },
 	);
-	return { delivered: "notice", session: target, error: String(outcome) };
+	return {
+		delivered: "notice",
+		session: target,
+		...wakeForNotices(target, { dir, now, send, status }),
+	};
 }
 
 export function renderNotices(notices) {
 	if (notices.length === 0) return "";
 	return [
-		"巡检通知（来自 `node scripts/dev-agents/patrol.mjs`，每条只送达一次）：",
+		"未读通知（来自巡检 `node scripts/dev-agents/patrol.mjs` 或其他主会话的 `state.mjs notify`，每条只送达一次，同一来源只保留最新一条）：",
 		...notices.map((item) => `- ${item.text}`),
 		"按每条的「下一步」处理：需要 Agent 的派给对应 Agent，需要人的告诉用户；不处理时说明原因。",
 	].join("\n");
@@ -838,7 +916,11 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
                                                             登记人工事项；只有这四种原因可以等人，巡检会推送给用户，并在复查时间叫回负责会话
   state.mjs blocker update <key> <located|waiting|resolved> [--conclusion <text>]
   state.mjs blocker list
-  state.mjs notify <issue> <text> [--from <本会话 ID>]        把消息交给该 Issue 的负责会话（代替会话间消息工具；默认取 CODEX_THREAD_ID）`;
+  state.mjs notify <issue> <text> [--from <本会话 ID>] [--key <话题>] [--ttl <小时>]
+                                                            把消息交给该 Issue 的负责会话（代替会话间消息工具；默认取 CODEX_THREAD_ID）。
+                                                            同一发送方关于同一 Issue（和话题）只保留最新一条，内容写当前完整状态；
+                                                            缺省 ${NOTIFY_TTL_HOURS} 小时过期；负责会话停着时只排一条不带内容的唤醒
+  state.mjs inbox --session <id>                            列出该会话未读、未过期的通知（不标记已读）`;
 
 function option(args, name) {
 	const index = args.indexOf(name);
@@ -861,6 +943,8 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 		reason: option(args, "--reason"),
 	};
 	const from = option(args, "--from");
+	const topic = option(args, "--key");
+	const ttl = option(args, "--ttl");
 	const wait = option(args, "--wait");
 	const checkAt = option(args, "--check-at");
 	const force = args.includes("--force");
@@ -912,10 +996,18 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 	else if (command === "notify")
 		out(
 			JSON.stringify(
-				notifyOwner(params[0], params.slice(1).join(" "), from ? { from } : {}),
+				notifyOwner(params[0], params.slice(1).join(" "), {
+					...(from ? { from } : {}),
+					...(topic !== undefined ? { key: topic } : {}),
+					...(ttl !== undefined ? { ttl } : {}),
+				}),
 			),
 		);
-	else {
+	else if (command === "inbox") {
+		if (!session)
+			throw new Error("STATE_SESSION_REQUIRED: inbox 需要 --session <id>");
+		out(JSON.stringify(peekNotices(session), null, 2));
+	} else {
 		out(usage);
 		return command === "--help" || command === "help" || command === undefined
 			? 0
