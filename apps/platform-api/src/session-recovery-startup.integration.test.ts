@@ -41,6 +41,7 @@ import {
 	recoveryReserveAgentId,
 	renderedRecoveryDeployment,
 	renderedRecoverySecretValue,
+	type StartupRecoveryRequest,
 	seedStartupRecoveryReserve,
 	startupRecoveryManifests,
 } from "./session-recovery-startup.fixture.js";
@@ -51,9 +52,11 @@ async function withRenderedProductionProxy(
 	folder: string,
 	apiPort: number,
 	exercise: (
-		post: () => Promise<{ status: number; body: string }>,
+		post: (
+			replay?: StartupRecoveryRequest,
+		) => Promise<{ status: number; body: string }>,
 	) => Promise<void>,
-	fixture: { body: string; token: string },
+	createRequest: () => Promise<StartupRecoveryRequest>,
 ) {
 	const instance = `agent-infra-recovery-proxy-${randomUUID()}`;
 	const bridge = createTcpServer((socket) => {
@@ -143,7 +146,7 @@ async function withRenderedProductionProxy(
 		const mapped = await docker(["port", instance, "8444/tcp"]);
 		const port = Number(mapped.stdout.trim().split(":").at(-1));
 		const ca = await readFile(join(certFolder, "tls.crt"), "utf8");
-		const post = () =>
+		const send = (body: string, token: string) =>
 			new Promise<{ status: number; body: string }>((resolve, reject) => {
 				const outgoing = secureRequest(
 					{
@@ -155,7 +158,7 @@ async function withRenderedProductionProxy(
 						path: "/internal/ops/session-compute-recovery",
 						headers: {
 							"Content-Type": "application/json",
-							Authorization: `Bearer ${fixture.token}`,
+							Authorization: `Bearer ${token}`,
 						},
 						signal: AbortSignal.timeout(8_000),
 					},
@@ -171,11 +174,15 @@ async function withRenderedProductionProxy(
 					},
 				);
 				outgoing.once("error", reject);
-				outgoing.end(fixture.body);
+				outgoing.end(body);
 			});
-		await exercise(async () => {
+		await exercise(async (replay) => {
 			for (let i = 0; i < 10; i++) {
-				const response = await post().catch(() => undefined);
+				const evidence = replay ?? (await createRequest());
+				const token = await evidence.sign();
+				const response = await send(evidence.body, token).catch(
+					() => undefined,
+				);
 				if (response?.status) return response;
 				await delay(150);
 			}
@@ -647,7 +654,8 @@ export const workloadInput = {
 						{ cause: error },
 					);
 				}
-				const response = await post();
+				const originalRequest = await fixture.createRequest();
+				const response = await post(originalRequest);
 				expect(response.status, response.body).toBe(200);
 				const projection = SessionRecoveryProjectionV1Schema.parse(
 					JSON.parse(response.body),
@@ -740,10 +748,24 @@ export const workloadInput = {
 					},
 					{ timeout: 10_000, interval: 100 },
 				);
+				// Bind a fresh JWT to the original registered request so rejection
+				// exercises the production readback deadline rather than JWT expiry.
+				await delay(
+					Math.max(
+						0,
+						Date.parse(originalRequest.observedAt) + 31_000 - Date.now(),
+					),
+				);
+				const expired = await post(originalRequest);
+				expect(expired.status, expired.body).toBe(403);
 				const afterRestart = await post();
 				expect(afterRestart.status, afterRestart.body).toBe(200);
 				const recovered = SessionRecoveryProjectionV1Schema.parse(
 					JSON.parse(afterRestart.body),
+				);
+				expect(recovered.requestSha256).not.toBe(projection.requestSha256);
+				expect(recovered.configurationSha256).toBe(
+					draining.configurationSha256,
 				);
 				expect(recovered.observationSha256).not.toBe(
 					draining.observationSha256,
@@ -753,7 +775,7 @@ export const workloadInput = {
 					writer: "absent",
 				});
 			},
-			fixture,
+			fixture.createRequest,
 		);
 		const entered = once(app.server, "request", {
 			signal: AbortSignal.timeout(3_000),
