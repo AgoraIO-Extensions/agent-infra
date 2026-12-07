@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -13,10 +13,12 @@ import {
 	stat,
 	writeFile,
 } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { cacheIdForTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
 import { publishSingleAgentTemplateValidation } from "../deploy/ack/runtime-inputs.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
@@ -1677,11 +1679,10 @@ test("template preflight accepts only an explicit local forwarding port in its r
 		assert.throws(() => preflightLocalPort(value), /PREFLIGHT_PORT_INVALID/u);
 });
 
-async function availableFixtureForwardPort() {
+async function listenOnFixtureForwardPort(server) {
 	const start = preflightLocalPort() - 35000;
 	for (let offset = 0; offset < 1000; offset++) {
 		const port = 35000 + ((start + offset) % 1000);
-		const server = createServer((socket) => socket.destroy());
 		server.listen(port, "127.0.0.1");
 		try {
 			await once(server, "listening");
@@ -1689,9 +1690,7 @@ async function availableFixtureForwardPort() {
 			if (error?.code !== "EADDRINUSE") throw error;
 			continue;
 		}
-		server.close();
-		await once(server, "close");
-		return String(port);
+		return port;
 	}
 	throw new Error("No loopback port available for the preflight fixture");
 }
@@ -1703,6 +1702,8 @@ for (const scenario of [
 	"readback-failed",
 	"identity-drift",
 	"ready-continues",
+	"ready-forward-occupied",
+	"ready-forward-interrupted",
 	"ready-hash-mismatch",
 	"ready-events-unavailable",
 	"ready-events-other-pod",
@@ -1775,8 +1776,16 @@ if(args.includes('exec')){
  process.exit(0);
 }
 if(args.includes('port-forward')){
- if(scenario!=='ready-continues'){console.error(secret);process.exit(1);}
  const port=Number(args.at(-1).split(':')[0]);
+ if(scenario==='ready-forward-occupied'){
+  setTimeout(()=>process.exit(1), 1000);
+  return;
+ }
+ if(scenario==='ready-forward-interrupted'){
+  require('node:net').createServer().listen(port,'127.0.0.1',()=>process.kill(process.pid,'SIGINT'));
+  return;
+ }
+ if(scenario!=='ready-continues'){console.error(secret);process.exit(1);}
  const retry=fs.existsSync(state+'.forwarded');
  fs.writeFileSync(state+'.forwarded','yes');
  let requests=0;
@@ -1785,25 +1794,72 @@ if(args.includes('port-forward')){
   if(!retry && ++requests===2)process.exit(1);
   res.writeHead(req.method==='POST'?503:200,{'content-type':'application/json'});
   res.end('{}');
- }).listen(port,'127.0.0.1');
+ }).listen(port,'127.0.0.1',()=>console.log('Forwarding from 127.0.0.1:'+port+' -> 3003'));
 }
 
 `,
 			{ mode: 0o700 },
 		);
-		const result = spawnSync(process.execPath, [script, file], {
+		const occupied = scenario === "ready-forward-occupied";
+		const interrupted = scenario === "ready-forward-interrupted";
+		let foreignRequests = 0;
+		let port;
+		if (occupied || interrupted || scenario === "ready-continues") {
+			const listener = occupied
+				? createHttpServer((_req, res) => {
+						foreignRequests++;
+						res.end("{}");
+					})
+				: createServer();
+			port = await listenOnFixtureForwardPort(listener);
+			if (occupied) {
+				t.after(() => {
+					listener.close();
+					listener.closeAllConnections();
+				});
+			} else {
+				listener.close();
+				await once(listener, "close");
+			}
+		}
+		const result = await promisify(execFile)(process.execPath, [script, file], {
 			encoding: "utf8",
 			timeout: 15_000,
 			env: {
 				...process.env,
 				PATH: `${bin}:${process.env.PATH}`,
-				...(scenario === "ready-continues"
-					? { AGENT_INFRA_PREFLIGHT_PORT: await availableFixtureForwardPort() }
-					: {}),
+				...(port === undefined
+					? {}
+					: { AGENT_INFRA_PREFLIGHT_PORT: String(port) }),
 			},
-		});
-		assert.equal(result.status, 1);
+		}).catch((error) => error);
+		assert.equal(result.code, 1);
 		assert.equal(`${result.stdout}${result.stderr}`.includes(secret), false);
+		if (occupied) {
+			assert.equal(
+				foreignRequests,
+				0,
+				"the unrelated listener received a request",
+			);
+			const health = await fetch(`http://127.0.0.1:${port}/healthz`, {
+				signal: AbortSignal.timeout(1_000),
+			});
+			assert.equal(health.status, 200);
+			await health.body.cancel();
+		}
+		if (occupied || interrupted) {
+			assert.match(result.stderr, /^PORT_FORWARD_FAILED\n$/u);
+			await assert.rejects(stat(join(output, "submit-intent.json")), {
+				code: "ENOENT",
+			});
+		}
+		if (port !== undefined && !occupied) {
+			const probe = createServer();
+			probe.listen(port, "127.0.0.1");
+			await once(probe, "listening");
+			probe.close();
+			await once(probe, "close");
+		}
 		if (scenario === "invalid-budget") {
 			await assert.rejects(readFile(log), { code: "ENOENT" });
 			assert.match(result.stderr, /POD_READY_TIMEOUT_INVALID/u);
@@ -1843,6 +1899,7 @@ if(args.includes('port-forward')){
 				}
 				if (args.includes("port-forward")) {
 					assert(args.includes(`pod/${pod.metadata.name}`));
+					assert.equal(args[args.indexOf("--address") + 1], "127.0.0.1");
 					return ["forward"];
 				}
 				if (args[0] === "GET" || args[0] === "POST") return [args[0]];
