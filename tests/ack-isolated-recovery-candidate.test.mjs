@@ -5,10 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+	assertRecoveryCandidateClaim,
 	candidateReceiptName,
 	claimRecoveryCandidate,
 	publishRecoveryCandidate,
 	readRecoveryCandidate,
+	readRecoveryCandidateEvidence,
 	recoveryNamespace,
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
@@ -138,27 +140,24 @@ function slotFixture({ conflict = false, lostResponse = false } = {}) {
 		read: () => structuredClone(secret),
 		patch(ops) {
 			if (conflict) throw new Error("changed resourceVersion");
-			assert.ok(
-				ops.some(
-					(item) =>
-						item.op === "test" &&
-						item.path === "/metadata/resourceVersion" &&
-						item.value === secret.metadata.resourceVersion,
-				),
-			);
-			assert.ok(
-				ops.some(
-					(item) =>
-						item.op === "test" &&
-						item.path === "/metadata/uid" &&
-						item.value === secret.metadata.uid,
-				),
-			);
+			assert.deepEqual(ops.slice(0, -1), [
+				{ op: "test", path: "/metadata/uid", value: secret.metadata.uid },
+				{
+					op: "test",
+					path: "/metadata/resourceVersion",
+					value: secret.metadata.resourceVersion,
+				},
+				{ op: "test", path: "/data", value: secret.data },
+			]);
 			const write = ops.at(-1);
 			if (write.path === "/data") secret.data = structuredClone(write.value);
 			else {
-				assert.equal(write.path, "/data/recovery-intent.json");
-				secret.data["recovery-intent.json"] = write.value;
+				assert.equal(write.op, "add");
+				assert.match(
+					write.path,
+					/^\/data\/recovery-(?:intent|follow-up)\.json$/u,
+				);
+				secret.data[write.path.slice("/data/".length)] = write.value;
 			}
 			secret.metadata.resourceVersion = String(
 				Number(secret.metadata.resourceVersion) + 1,
@@ -175,6 +174,277 @@ const candidate = {
 	imageDigest,
 	activeImage,
 };
+
+const followUpKey = "recovery-follow-up.json";
+const hashEncoded = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+function followUpFixture() {
+	const slot = slotFixture();
+	const binding = {
+		...candidate,
+		qualificationScope: {
+			owner: "c0d91f83-9f27-4a19-8191-ae73c60ddba0",
+			sha256: "a".repeat(64),
+		},
+	};
+	claimRecoveryCandidate({ ...slot, ...binding });
+	const original = slot.secret.data["receipt.json"];
+	const previousScope = {
+		owner: "fd161c3a-6bfa-4967-aa18-7f176bc503e0",
+		sha256: "b".repeat(64),
+	};
+	const originalIntent = {
+		originalOperation: "11/1",
+		originalReceiptSha256: hashEncoded(original),
+		receiptUid: slot.secret.metadata.uid,
+	};
+	claimRecoveryCandidate({
+		...slot,
+		...binding,
+		operation: { run: "12", attempt: "1" },
+		qualificationScope: previousScope,
+		intent: {
+			...originalIntent,
+			schemaVersion: 1,
+			scopeOwner: previousScope.owner,
+			scopeSha256: previousScope.sha256,
+		},
+	});
+	const previous = structuredClone(slot.secret.data);
+	const qualificationScope = {
+		owner: "8da8f0e0-49de-45a5-9a4c-3ed73a1ee236",
+		sha256: "c".repeat(64),
+	};
+	return {
+		slot,
+		previous,
+		followUp: {
+			...binding,
+			operation: { run: "13", attempt: "1" },
+			qualificationScope,
+			expectedUid: slot.secret.metadata.uid,
+			intent: {
+				...originalIntent,
+				schemaVersion: 2,
+				scopeOwner: qualificationScope.owner,
+				scopeSha256: qualificationScope.sha256,
+				previousIntentOperation: "12/1",
+				previousIntentSha256: hashEncoded(previous["recovery-intent.json"]),
+			},
+		},
+	};
+}
+
+test("the follow-up claims only its fixed key and keeps both earlier operations claimed", () => {
+	const { slot, previous, followUp } = followUpFixture();
+	const prior = readRecoveryCandidateEvidence(slot.read, target, "12/1", {
+		intent: followUp.intent,
+	});
+	assert.equal(prior.value.status, "claimed");
+	assert.equal(prior.encoded, previous["recovery-intent.json"]);
+	const claim = claimRecoveryCandidate({ ...slot, ...followUp });
+	assert.equal(slot.secret.metadata.uid, followUp.expectedUid);
+	assert.deepEqual(slot.secret.data, {
+		...previous,
+		[followUpKey]: claim.claimed,
+	});
+	for (const [operation, key] of [
+		["11/1", "receipt.json"],
+		["12/1", "recovery-intent.json"],
+		["13/1", followUpKey],
+	]) {
+		const evidence = readRecoveryCandidateEvidence(
+			slot.read,
+			target,
+			operation,
+			{ intent: followUp.intent },
+		);
+		assert.equal(evidence.value.status, "claimed");
+		assert.equal(evidence.encoded, slot.secret.data[key]);
+	}
+	assert.throws(
+		() => readRecoveryCandidateEvidence(slot.read, target, "14/1"),
+		/CANDIDATE_BINDING_INVALID/u,
+	);
+	assert.throws(
+		() => claimRecoveryCandidate({ ...slot, ...followUp }),
+		/CANDIDATE_OPERATION_EXISTS/u,
+	);
+});
+
+test("the follow-up rejects changed predecessors, slot, scope, target or operation before any write", () => {
+	const rejects = [
+		[
+			"missing predecessor",
+			(slot) => delete slot.secret.data["recovery-intent.json"],
+		],
+		[
+			"encoded predecessor drift",
+			(slot) => {
+				slot.secret.data["recovery-intent.json"] += "=";
+			},
+		],
+		[
+			"encoded original drift",
+			(slot) => {
+				slot.secret.data["receipt.json"] += "=";
+			},
+		],
+		[
+			"extra slot key",
+			(slot) => {
+				slot.secret.data["arbitrary-intent.json"] = "fixture";
+			},
+		],
+		[
+			"changed slot UID",
+			(slot) => {
+				slot.secret.metadata.uid = "receipt-2";
+			},
+		],
+		[
+			"extra predecessor field",
+			(_slot, binding) => {
+				binding.intent.extra = "fixture";
+			},
+		],
+		[
+			"missing predecessor digest",
+			(_slot, binding) => {
+				delete binding.intent.previousIntentSha256;
+			},
+		],
+		[
+			"wrong predecessor operation",
+			(_slot, binding) => {
+				binding.intent.previousIntentOperation = "12/2";
+			},
+		],
+		[
+			"wrong original operation",
+			(_slot, binding) => {
+				binding.intent.originalOperation = "11/2";
+			},
+		],
+		[
+			"wrong scope hash",
+			(_slot, binding) => {
+				binding.intent.scopeSha256 = "d".repeat(64);
+			},
+		],
+		[
+			"reused scope owner",
+			(_slot, binding) => {
+				binding.qualificationScope.owner = binding.intent.scopeOwner =
+					"fd161c3a-6bfa-4967-aa18-7f176bc503e0";
+			},
+		],
+		[
+			"reused predecessor run",
+			(_slot, binding) => {
+				binding.operation.run = "12";
+			},
+		],
+		[
+			"reused original run",
+			(_slot, binding) => {
+				binding.operation.run = "11";
+			},
+		],
+		[
+			"second attempt",
+			(_slot, binding) => {
+				binding.operation.attempt = "2";
+			},
+		],
+		[
+			"different namespace UID",
+			(_slot, binding) => {
+				binding.target.namespaceUid = "ns-2";
+			},
+		],
+		[
+			"different active image",
+			(_slot, binding) => {
+				binding.activeImage = repository + "@sha256:" + "d".repeat(64);
+			},
+		],
+		[
+			"different candidate",
+			(_slot, binding) => {
+				binding.imageDigest = "sha256:" + "e".repeat(64);
+				binding.imageReference = `${repository}@${binding.imageDigest}`;
+			},
+		],
+	];
+	for (const [name, change] of rejects) {
+		const { slot, followUp } = followUpFixture();
+		const binding = structuredClone(followUp);
+		change(slot, binding);
+		let writes = 0;
+		assert.throws(
+			() =>
+				claimRecoveryCandidate({
+					...slot,
+					...binding,
+					patch: () => {
+						writes++;
+					},
+				}),
+			/ACK_4405_CANDIDATE_/u,
+			name,
+		);
+		assert.equal(writes, 0, name);
+	}
+});
+
+test("two follow-up callers with the same snapshot cannot both confirm a claim", () => {
+	const { slot, previous, followUp } = followUpFixture();
+	let winner;
+	assert.throws(
+		() =>
+			claimRecoveryCandidate({
+				...slot,
+				...followUp,
+				beforePatch() {
+					winner = claimRecoveryCandidate({ ...slot, ...followUp });
+				},
+			}),
+		/CANDIDATE_DELIVERY_UNCONFIRMED/u,
+	);
+	assert.equal(winner.binding.operation.run, "13");
+	assert.doesNotThrow(() => assertRecoveryCandidateClaim(slot.read, winner));
+	assert.deepEqual(slot.secret.data, {
+		...previous,
+		[followUpKey]: winner.claimed,
+	});
+	const previousEvidence = readRecoveryCandidateEvidence(
+		slot.read,
+		target,
+		"12/1",
+	);
+	assert.throws(
+		() =>
+			assertRecoveryCandidateClaim(slot.read, {
+				...winner,
+				binding: previousEvidence.binding,
+				claimed: previousEvidence.encoded,
+			}),
+		/CANDIDATE_SLOT_CHANGED/u,
+	);
+	const newOwner = "3d7068b3-35f9-48cf-8c7f-e8982d68df00";
+	assert.throws(
+		() =>
+			claimRecoveryCandidate({
+				...slot,
+				...followUp,
+				operation: { run: "14", attempt: "1" },
+				qualificationScope: { ...followUp.qualificationScope, owner: newOwner },
+				intent: { ...followUp.intent, scopeOwner: newOwner },
+			}),
+		/CANDIDATE_OPERATION_EXISTS/u,
+	);
+});
 
 test("the explicit recovery intent appends one claim without rewriting the original receipt", () => {
 	const slot = slotFixture();

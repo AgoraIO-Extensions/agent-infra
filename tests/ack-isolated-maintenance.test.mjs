@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomInt } from "node:crypto";
 import { once } from "node:events";
-import {
+import fs, {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -11,11 +11,13 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createConnection, createServer } from "node:net";
 import { constants as osConstants, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
 import {
@@ -505,9 +507,30 @@ function maintenanceFixture(
 	const patches = [];
 	const secretReads = [];
 	const qualificationRuns = [];
+	const credentialEvents = [];
+	const credentialFiles = ["grant-key", "service-token", "relay-key"];
+	const observeFollowUp = recoveryWindow?.mode.startsWith("follow-up:");
+	if (observeFollowUp) {
+		// Observe completed writes without collecting the data passed to the filesystem.
+		const actualWrite = fs.writeFileSync;
+		fs.writeFileSync = (file, ...args) => {
+			const result = actualWrite(file, ...args);
+			if (typeof file === "string" && dirname(dirname(file)) === directory) {
+				const name = basename(file);
+				if (credentialFiles.includes(name)) credentialEvents.push(name);
+			}
+			return result;
+		};
+		t.after(() => {
+			fs.writeFileSync = actualWrite;
+			syncBuiltinESMExports();
+		});
+		syncBuiltinESMExports();
+	}
 	let dryRunCompleted = false;
 	let childCompleted = false;
 	let candidateClaimWritten = false;
+	let acknowledgedClaim;
 	const admittedDryRuns = new Set();
 	const runNative = (stage, file, args, options, denialProbe = false) => {
 		try {
@@ -541,6 +564,7 @@ function maintenanceFixture(
 	};
 	const run = (file, args, options) => {
 		if (file === process.execPath && recoveryWindow) {
+			if (observeFollowUp) credentialEvents.push("preflight");
 			recoveryWindow.childStarted = true;
 			if (recoveryWindow.preflightFailure) {
 				assert.ok(args[0].endsWith("/template-model-preflight.mjs"));
@@ -655,6 +679,7 @@ function maintenanceFixture(
 				name === candidateReceiptName ||
 				name === recoveryWindow.name
 			) {
+				let claimPatch;
 				if (verb === "patch" && name === candidateReceiptName) {
 					const operations = JSON.parse(
 						readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
@@ -670,8 +695,11 @@ function maintenanceFixture(
 					).status;
 					if (status === "claimed") {
 						candidateClaimWritten = true;
-						for (const key of ["grant-key", "service-token", "relay-key"])
+						claimPatch = operations;
+						for (const key of credentialFiles)
 							assert(!existsSync(join(args[1], "..", key)));
+					} else if (observeFollowUp && status === "passed") {
+						credentialEvents.push("passed-patch");
 					}
 				}
 				const nativeOptions = {
@@ -706,13 +734,30 @@ function maintenanceFixture(
 					nativeOptions,
 					denialProbe,
 				);
+				if (observeFollowUp && claimPatch) acknowledgedClaim = claimPatch;
 				if (positive) admittedDryRuns.add(name);
 				if (
 					verb === "get" &&
 					name === candidateReceiptName &&
 					candidateClaimWritten
-				)
+				) {
+					if (acknowledgedClaim) {
+						const [uid, version, data, write] = acknowledgedClaim;
+						const observed = JSON.parse(result);
+						const key = write.path.slice("/data/".length);
+						if (
+							observed.metadata.uid === uid.value &&
+							observed.metadata.resourceVersion !== version.value &&
+							isDeepStrictEqual(observed.data, {
+								...data.value,
+								[key]: write.value,
+							})
+						)
+							credentialEvents.push("claim-readback");
+						acknowledgedClaim = undefined;
+					}
 					recoveryWindow.afterCandidateRead?.(childCompleted);
+				}
 				return result;
 			}
 		}
@@ -930,9 +975,11 @@ function maintenanceFixture(
 		patches,
 		secretReads,
 		qualificationRuns,
+		credentialEvents,
 		live,
 		start: (selected = action) => {
 			admittedDryRuns.clear();
+			acknowledgedClaim = undefined;
 			return runMaintenance(
 				{
 					GITHUB_REPOSITORY: repository,
@@ -1390,6 +1437,8 @@ const intentFailures = {
 	"intent-lost-response": "CANDIDATE_DELIVERY_UNCONFIRMED",
 	"intent-pass-lost-response": "CANDIDATE_DELIVERY_UNCONFIRMED",
 	"intent-unconfirmed": "CANDIDATE_DELIVERY_UNCONFIRMED",
+	"intent-readback-mismatch": "CANDIDATE_DELIVERY_UNCONFIRMED",
+	"intent-predecessor-mismatch": "CANDIDATE_INTENT_INVALID",
 	"intent-expired": "QUALIFICATION_WINDOW_EXPIRED",
 };
 const preflightFailures = {
@@ -1444,7 +1493,20 @@ for (const mode of [
 	"expired-claim",
 	"expired-publication",
 	"intent-success",
-	...Object.keys(intentFailures),
+	...Object.keys(intentFailures).filter(
+		(mode) =>
+			!["intent-readback-mismatch", "intent-predecessor-mismatch"].includes(
+				mode,
+			),
+	),
+	...[
+		"intent-success",
+		"intent-cas-conflict",
+		"intent-lost-response",
+		"intent-pass-lost-response",
+		"intent-readback-mismatch",
+		"intent-predecessor-mismatch",
+	].map((mode) => `follow-up:${mode}`),
 ]) {
 	test(`protected maintenance uses one scoped recovery claim with native clients: ${mode}`, {
 		timeout: 60_000,
@@ -1474,7 +1536,9 @@ for (const mode of [
 			receiptUid: "581d789e-7dd0-4d7b-91ba-b4aa852ea01f",
 			expiresAt: Date.now() + 60_000,
 		};
-		const originalReceipt = mode.startsWith("intent-")
+		const followUp = mode.startsWith("follow-up:");
+		const apiMode = followUp ? mode.slice("follow-up:".length) : mode;
+		const originalReceipt = apiMode.startsWith("intent-")
 			? Buffer.from(
 					JSON.stringify({
 						schemaVersion: 1,
@@ -1502,6 +1566,31 @@ for (const mode of [
 					}),
 				).toString("base64")
 			: undefined;
+		const hashEncoded = (encoded) =>
+			createHash("sha256").update(encoded).digest("hex");
+		const previousIntent = followUp
+			? (() => {
+					const previous = JSON.parse(Buffer.from(originalReceipt, "base64"));
+					previous.binding.operation = { run: "10002", attempt: "1" };
+					const scopeOwner = "8da8f0e0-49de-45a5-9a4c-3ed73a1ee236";
+					const scopeSha256 = "8".repeat(64);
+					previous.binding.qualificationScope = {
+						owner: scopeOwner,
+						sha256: scopeSha256,
+					};
+					previous.binding.intent = {
+						schemaVersion: 1,
+						originalOperation: "10001/1",
+						originalReceiptSha256: hashEncoded(originalReceipt),
+						receiptUid: scope.receiptUid,
+						scopeOwner,
+						scopeSha256,
+					};
+					return Buffer.from(JSON.stringify(previous) + "\n").toString(
+						"base64",
+					);
+				})()
+			: undefined;
 		const child = spawn(
 			process.execPath,
 			[
@@ -1512,7 +1601,7 @@ for (const mode of [
 			import { apiFixture } from "./tests/support/ack-recovery-qualification-api.mjs";
 			const cleanup = [];
 			try {
-				const port = await apiFixture({ after(close) { cleanup.unshift(close); } }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4]);
+				const port = await apiFixture({ after(close) { cleanup.unshift(close); } }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4], process.argv[5]);
 				console.log(port);
 			} catch (error) {
 				const code = error?.message === "FIXTURE_FROZEN_RUNTIME_SOURCE_UNAVAILABLE"
@@ -1524,8 +1613,9 @@ for (const mode of [
 		`,
 				JSON.stringify(scope),
 				codex.get("agent-runtime-codex").source,
-				mode,
+				apiMode,
 				...(originalReceipt ? [originalReceipt] : []),
+				...(previousIntent ? [previousIntent] : []),
 			],
 			{ stdio: ["ignore", "pipe", "pipe"] },
 		);
@@ -1582,7 +1672,7 @@ for (const mode of [
 			intent:
 				originalReceipt && mode !== "intent-missing"
 					? {
-							schemaVersion: 1,
+							schemaVersion: followUp ? 2 : 1,
 							originalOperation: "10001/1",
 							originalReceiptSha256: createHash("sha256")
 								.update(originalReceipt)
@@ -1593,6 +1683,14 @@ for (const mode of [
 								mode === "intent-wrong-scope"
 									? "0".repeat(64)
 									: readQualificationScope(scope).binding.sha256,
+							...(followUp && {
+								previousIntentOperation: "10002/1",
+								previousIntentSha256: hashEncoded(
+									apiMode === "intent-predecessor-mismatch"
+										? previousIntent + "="
+										: previousIntent,
+								),
+							}),
 						}
 					: undefined,
 			afterCandidateRead: (childCompleted) => {
@@ -1678,8 +1776,8 @@ for (const mode of [
 				/^synthetic port-forward upgrade: status=503\nnative template preflight: status=1 signal=none code=none error=PREFLIGHT_CLEANUP_FAILED/u,
 			);
 		if (originalReceipt) {
-			const success = mode === "intent-success";
-			const measured = success || mode === "intent-pass-lost-response";
+			const success = apiMode === "intent-success";
+			const measured = success || apiMode === "intent-pass-lost-response";
 			assert.equal(result, success ? 0 : 1, logs);
 			assert.equal(
 				facts.receiptStatus,
@@ -1690,7 +1788,47 @@ for (const mode of [
 				originalReceipt + (mode === "intent-original-drift" ? "=" : ""),
 			);
 			assert.equal(facts.submitCount, measured ? 1 : 0, logs);
-			const persisted = facts.intentData["recovery-intent.json"];
+			const key = followUp ? "recovery-follow-up.json" : "recovery-intent.json";
+			const persisted = facts.intentData[key];
+			const credentialSequence = measured
+				? [
+						"claim-readback",
+						"grant-key",
+						"service-token",
+						"relay-key",
+						"preflight",
+						"passed-patch",
+					]
+				: [];
+			if (followUp) {
+				assert.deepEqual(fixture.credentialEvents, credentialSequence);
+				assert.equal(facts.receiptUid, scope.receiptUid);
+				assert.equal(facts.intentData["recovery-intent.json"], previousIntent);
+				assert.equal(
+					facts.receiptPatches.length,
+					measured ? 2 : apiMode === "intent-predecessor-mismatch" ? 0 : 1,
+				);
+				if (facts.receiptPatches.length) {
+					const [claimPatch, passedPatch] = facts.receiptPatches;
+					const oldData = {
+						"receipt.json": originalReceipt,
+						"recovery-intent.json": previousIntent,
+					};
+					assert.deepEqual(claimPatch.slice(0, 3), [
+						{ op: "test", path: "/metadata/uid", value: scope.receiptUid },
+						{ op: "test", path: "/metadata/resourceVersion", value: "4" },
+						{ op: "test", path: "/data", value: oldData },
+					]);
+					assert.equal(claimPatch[3].path, `/data/${key}`);
+					if (passedPatch) {
+						assert.equal(passedPatch[3].path, `/data/${key}`);
+						assert.deepEqual(passedPatch[2].value, {
+							...oldData,
+							[key]: claimPatch[3].value,
+						});
+					}
+				}
+			}
 			if (measured) {
 				assert.equal(
 					JSON.parse(Buffer.from(persisted, "base64")).status,
@@ -1728,6 +1866,8 @@ for (const mode of [
 						}
 					};
 					assert.equal((await readStatus("10001/1")).submission, "unknown");
+					if (followUp)
+						assert.equal((await readStatus("10002/1")).submission, "unknown");
 					const confirmed = await readStatus("10101/1");
 					assert.equal(confirmed.candidateStatus, "passed");
 					assert.equal(
@@ -1736,7 +1876,7 @@ for (const mode of [
 					);
 				}
 			} else {
-				assert.match(logs, new RegExp("ACK_4405_" + intentFailures[mode]));
+				assert.match(logs, new RegExp("ACK_4405_" + intentFailures[apiMode]));
 				assert.equal(recoveryWindow.childStarted, undefined);
 				assert(
 					!facts.writes.some(
@@ -1757,6 +1897,8 @@ for (const mode of [
 				assert.deepEqual((await snapshot()).writes, facts.writes);
 				assert.equal((await snapshot()).submitCount, facts.submitCount);
 			}
+			if (followUp)
+				assert.deepEqual(fixture.credentialEvents, credentialSequence);
 			return;
 		}
 		assert.equal(result, mode === "named-success" ? 0 : 1, logs);
