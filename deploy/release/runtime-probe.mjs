@@ -96,8 +96,9 @@ const requiredChecks = [
 
 function validProcessAccess(result) {
 	return hasKeys(result, "code-mode,shell") && Object.values(result).every((entry) =>
-		hasKeys(entry, "driverPipeLinkAccess,hostCredentialAccess,modelLoopbackEnvironmentPermission") &&
+		hasKeys(entry, "driverPipeLinkAccess,hostCredentialAccess,modelLoopbackEnvironmentPermission,syntheticEnvironmentCanaryMatched,syntheticPipeCanaryMatched") &&
 		entry.hostCredentialAccess === "denied" &&
+		entry.syntheticEnvironmentCanaryMatched === true && entry.syntheticPipeCanaryMatched === true &&
 		[entry.driverPipeLinkAccess, entry.modelLoopbackEnvironmentPermission].every((mode) => mode === "permitted" || mode === "denied"),
 	);
 }

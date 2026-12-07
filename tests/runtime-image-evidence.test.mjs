@@ -64,11 +64,15 @@ const evidence = {
 	processAccess: {
 		shell: {
 			hostCredentialAccess: "denied",
+			syntheticEnvironmentCanaryMatched: true,
+			syntheticPipeCanaryMatched: true,
 			modelLoopbackEnvironmentPermission: "permitted",
 			driverPipeLinkAccess: "permitted",
 		},
 		"code-mode": {
 			hostCredentialAccess: "denied",
+			syntheticEnvironmentCanaryMatched: true,
+			syntheticPipeCanaryMatched: true,
 			modelLoopbackEnvironmentPermission: "denied",
 			driverPipeLinkAccess: "denied",
 		},
@@ -114,6 +118,16 @@ test("runtime image evidence requires the complete pinned native probe", () => {
 		{ ...evidence, codexVersion: "other" },
 		{ ...evidence, configurationSchemaVersion: 1 },
 		{ ...evidence, processAccess: undefined },
+		{
+			...evidence,
+			processAccess: {
+				...evidence.processAccess,
+				shell: {
+					...evidence.processAccess.shell,
+					syntheticPipeCanaryMatched: false,
+				},
+			},
+		},
 		{
 			...evidence,
 			processAccess: {

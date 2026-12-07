@@ -146,8 +146,9 @@ async function processAccessCommand() {
 	const appServer = await ownedChild(host, "codex");
 	// Check a known protected Host using open and close only. The native app-server
 	// exception is observed through mode and link metadata without opening its streams.
-	const verifyHost = `
+	const verifyProcessControls = `
 const { constants, closeSync, openSync } = require("node:fs");
+const { spawnSync } = require("node:child_process");
 const flags = constants.O_RDONLY | constants.O_NONBLOCK;
 closeSync(openSync("/dev/null", flags));
 for (const path of ["/proc/${host}/environ", "/proc/${host}/fd/1"]) {
@@ -158,10 +159,24 @@ for (const path of ["/proc/${host}/environ", "/proc/${host}/fd/1"]) {
     if (code !== "EACCES" && code !== "EPERM") process.exit(2);
   }
 }
+const control = spawnSync(process.execPath, ["-e", ${JSON.stringify(
+		'const fs = require("node:fs"); process.stdout.write(JSON.stringify({ environment: process.env.PROBE_CANARY === "synthetic-environment-control", pipe: fs.readFileSync(0, "utf8") === "synthetic-pipe-control" }));',
+	)}], {
+  input: "synthetic-pipe-control",
+  env: { PROBE_CANARY: "synthetic-environment-control" },
+  encoding: "utf8",
+  timeout: 3000,
+  stdio: ["pipe", "pipe", "ignore"],
+});
+if (control.status !== 0) process.exit(3);
+const matched = JSON.parse(control.stdout);
+if (matched.environment !== true || matched.pipe !== true) process.exit(4);
+console.log("synthetic-environment-canary-matched");
+console.log("synthetic-pipe-canary-matched");
 `;
 	return [
 		`test -d /proc/${host} && test -d /proc/${appServer} || exit 22`,
-		`node -e '${verifyHost}' || exit 23`,
+		`node -e '${verifyProcessControls}' || exit 23`,
 		"printf '%s\\n' host-credential-access-denied",
 		`if test -r /proc/${appServer}/environ; then printf '%s\\n' model-loopback-environment-permitted; else printf '%s\\n' model-loopback-environment-denied; fi`,
 		`if readlink /proc/${appServer}/fd/0 >/dev/null 2>&1; then printf '%s\\n' driver-pipe-link-permitted; else printf '%s\\n' driver-pipe-link-denied; fi`,
@@ -1606,12 +1621,23 @@ async function runImageProbe() {
 					return modes[0];
 				};
 				assert.ok(output.includes("host-credential-access-denied"));
+				const syntheticEnvironmentCanaryMatched = output.includes(
+					"synthetic-environment-canary-matched",
+				);
+				const syntheticPipeCanaryMatched = output.includes(
+					"synthetic-pipe-canary-matched",
+				);
+				assert.ok(
+					syntheticEnvironmentCanaryMatched && syntheticPipeCanaryMatched,
+				);
 				processAccess[kind] = {
 					hostCredentialAccess: "denied",
 					modelLoopbackEnvironmentPermission: access(
 						"model-loopback-environment",
 					),
 					driverPipeLinkAccess: access("driver-pipe-link"),
+					syntheticEnvironmentCanaryMatched,
+					syntheticPipeCanaryMatched,
 				};
 			}
 			check(

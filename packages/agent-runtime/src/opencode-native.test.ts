@@ -613,11 +613,15 @@ describe.each(["Pi", ...(process.env.OPENCODE_EXECUTABLE ? ["OpenCode"] : [])])(
 				"bash",
 				(marker: string) => `(printf background > ./${marker}) & wait`,
 			],
-			[
-				"fallback",
-				"shell",
-				(marker: string) => `printf fallback > ./${marker}`,
-			],
+			...(runtime === "OpenCode"
+				? ([
+						[
+							"ACP execute",
+							"bash",
+							(marker: string) => `printf fallback > ./${marker}`,
+						],
+					] as const)
+				: []),
 		] as const)(
 			"rejects a native shell %s before launching a process",
 			async (scenario, tool, command) => {
@@ -625,6 +629,33 @@ describe.each(["Pi", ...(process.env.OPENCODE_EXECUTABLE ? ["OpenCode"] : [])])(
 					"./messages-runtime-driver.test-support.js"
 				);
 				const processModule = await import("./native-process.js");
+				const acpModule = await import("./acp-session.js");
+				const exerciseAcpPermission = scenario === "ACP execute";
+				const decisions: {
+					kind: string | null | undefined;
+					allowed: boolean;
+				}[] = [];
+				const originalOpen = acpModule.openAcpSession;
+				const nativePermission = exerciseAcpPermission
+					? vi
+							.spyOn(acpModule, "openAcpSession")
+							.mockImplementation((options) =>
+								originalOpen({
+									...options,
+									launch: {
+										...options.launch,
+										authorize: async (tool) => {
+											const allowed = await options.launch.authorize?.(tool);
+											decisions.push({
+												kind: tool.kind,
+												allowed: allowed === true,
+											});
+											return allowed ?? false;
+										},
+									},
+								}),
+							)
+					: undefined;
 				const path = await mkdtemp(join(tmpdir(), "native-shell-denial-"));
 				const runtimeState = join(path, "runtime");
 				await mkdir(runtimeState);
@@ -677,23 +708,27 @@ syncBuiltinESMExports();
 				const original = processModule.spawnNativeProcess;
 				const launch = vi
 					.spyOn(processModule, "spawnNativeProcess")
-					.mockImplementation((directory, cwd, options, ownerVariable) =>
-						original(
-							directory,
-							cwd,
-							{
-								...options,
-								env: {
-									...options.env,
-									SHELL: shell,
-									...(runtime === "Pi"
-										? { NODE_OPTIONS: `--require=${nodeHook}` }
-										: {}),
-								},
-							},
-							ownerVariable,
-						),
-					);
+					.mockImplementation((directory, cwd, options, ownerVariable) => {
+						const env = {
+							...options.env,
+							SHELL: shell,
+							...(runtime === "Pi"
+								? { NODE_OPTIONS: `--require=${nodeHook}` }
+								: {}),
+						};
+						if (exerciseAcpPermission) {
+							// In this synthetic launch require the real ACP callback before a shell can run.
+							const config = JSON.parse(
+								options.env?.OPENCODE_CONFIG_CONTENT ?? "{}",
+							);
+							expect(config.permission.bash).toBe("deny");
+							config.permission.bash = "ask";
+							Object.assign(env, {
+								OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+							});
+						}
+						return original(directory, cwd, { ...options, env }, ownerVariable);
+					});
 				let fixture:
 					| Awaited<
 							ReturnType<typeof openMessagesRuntimeDriverConformanceFixture>
@@ -728,22 +763,48 @@ syncBuiltinESMExports();
 						},
 					});
 					expect(submitted.result.outcome).toBe("accepted");
-					await vi.waitFor(() => expect(f.modelRequests()).toHaveLength(2), {
-						timeout: 15_000,
-					});
-					expect(f.modelRequests()[1]?.messages).toEqual(
-						expect.arrayContaining([
-							expect.objectContaining({
-								content: expect.arrayContaining([
-									expect.objectContaining({
-										type: "tool_result",
-										is_error: true,
-									}),
+					if (exerciseAcpPermission) {
+						await vi.waitFor(
+							() =>
+								expect(decisions).toEqual([
+									{ kind: "execute", allowed: false },
 								]),
+							{ timeout: 15_000 },
+						);
+						await f.completeStopAsCompleted();
+						expect(f.modelRequests()).toHaveLength(1);
+						expect(
+							await f.driver.replayEvents(
+								submitted.nativeSessionRef,
+								"shell-denial-execution",
+							),
+						).toContainEqual(
+							expect.objectContaining({
+								type: "tool",
+								payload: expect.objectContaining({
+									name: "Bash",
+									phase: "failed",
+								}),
 							}),
-						]),
-					);
-					await f.completeStopAsCompleted();
+						);
+					} else {
+						await vi.waitFor(() => expect(f.modelRequests()).toHaveLength(2), {
+							timeout: 15_000,
+						});
+						expect(f.modelRequests()[1]?.messages).toEqual(
+							expect.arrayContaining([
+								expect.objectContaining({
+									content: expect.arrayContaining([
+										expect.objectContaining({
+											type: "tool_result",
+											is_error: true,
+										}),
+									]),
+								}),
+							]),
+						);
+						await f.completeStopAsCompleted();
+					}
 					expect(launch).toHaveBeenCalledOnce();
 					await expect(access(launchReceipt)).rejects.toMatchObject({
 						code: "ENOENT",
@@ -754,6 +815,7 @@ syncBuiltinESMExports();
 				} finally {
 					await fixture?.close();
 					launch.mockRestore();
+					nativePermission?.mockRestore();
 					await rm(path, { recursive: true, force: true });
 				}
 			},
