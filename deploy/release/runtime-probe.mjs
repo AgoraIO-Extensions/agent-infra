@@ -94,6 +94,14 @@ const requiredChecks = [
 	"personal-configuration-isolated",
 ];
 
+function validProcessAccess(result) {
+	return hasKeys(result, "code-mode,shell") && Object.values(result).every((entry) =>
+		hasKeys(entry, "driverPipeDirectoryAccess,hostCredentialAccess,modelLoopbackEnvironmentAccess") &&
+		entry.hostCredentialAccess === "denied" &&
+		[entry.driverPipeDirectoryAccess, entry.modelLoopbackEnvironmentAccess].every((mode) => mode === "permitted" || mode === "denied"),
+	);
+}
+
 export function validateRuntimeProbe(result, releaseBytes, architecture) {
 	let release;
 	try {
@@ -108,7 +116,7 @@ export function validateRuntimeProbe(result, releaseBytes, architecture) {
 		result.status !== "passed" ||
 		result.capability !== "official-model-only" ||
 		Object.keys(result).sort().join(",") !==
-			"capability,checks,codexVersion,configVersion,configurationSchemaVersion,installation,schemaVersion,status" ||
+			"capability,checks,codexVersion,configVersion,configurationSchemaVersion,installation,processAccess,schemaVersion,status" ||
 		result.codexVersion !== release.provenance.codexVersion ||
 		!hasKeys(
 			result.installation,
@@ -121,6 +129,7 @@ export function validateRuntimeProbe(result, releaseBytes, architecture) {
 		result.installation.executableSha256 !== artifact.executableSha256 ||
 		result.configurationSchemaVersion !== 2 ||
 		result.configVersion !== "synthetic-active-v2" ||
+		!validProcessAccess(result.processAccess) ||
 		!Array.isArray(result.checks) ||
 		result.checks.length !== requiredChecks.length ||
 		!requiredChecks.every((check) => result.checks.includes(check))
@@ -477,11 +486,12 @@ export async function probeRuntimeImage({
 	}
 	const role = runtimeImageRole(inspection.Config?.Labels);
 	const labels = sessionLabels();
-	const run = (mounts = [], args = []) =>
+	const run = (mounts = [], args = [], detached = false) =>
 		command(
 			[
 				"run",
 				"--rm",
+				...(detached ? ["--detach"] : []),
 				...labels,
 				"--pull=never",
 				"--network=none",
@@ -509,19 +519,31 @@ export async function probeRuntimeImage({
 					);
 			},
 		);
-	const peer = JSON.parse(run([], ["--peer-workspace"]));
-	if (!hasKeys(peer, "check,status") || peer.check !== "peer-workspace" || peer.status !== "passed")
-		throw new Error("Independent Runtime workspace probe failed");
+	const peerId = run([], ["--peer-hold"], true);
+	if (!/^[a-f0-9]{64}$/.test(peerId))
+		throw new Error("Independent Runtime workspace container is invalid");
+	const checkPeer = (operation) => {
+		const proof = JSON.parse(command(
+			["exec", peerId, "node", "/probe/runtime-image-probe.mjs", operation],
+			"Independent Runtime workspace readback",
+		));
+		if (!hasKeys(proof, "check,status") || proof.check !== "peer-workspace" || proof.status !== "passed")
+			throw new Error("Independent Runtime workspace probe failed");
+	};
 	let result;
 	try {
+		checkPeer("--peer-workspace");
 		result = validateRuntimeProbe(
 			JSON.parse(run()),
 			releaseBytes,
 			inspection.Architecture,
 		);
+		checkPeer("--verify-peer-workspace");
 	} catch (error) {
 		if (error instanceof RuntimeProbeFailure) throw error;
 		throw new Error("Native Codex HTTP/SSE image probe failed");
+	} finally {
+		command(["rm", "--force", peerId], "Independent Runtime workspace cleanup");
 	}
 	try {
 		const rejection = JSON.parse(

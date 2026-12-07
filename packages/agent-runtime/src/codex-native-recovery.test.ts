@@ -21,6 +21,7 @@ import {
 	CodexAppServerBridge,
 	codexConversationKey,
 } from "./codex-app-server-bridge.js";
+import { syntheticCodexContainerBoundary } from "./codex-container-boundary.test-support.js";
 import { CodexRuntimeDriver } from "./codex-runtime-driver.js";
 import type { RuntimeDriverCommand } from "./driver.js";
 import { FileRuntimeStore } from "./file-runtime-store.js";
@@ -178,7 +179,10 @@ const recoveryConversationKey = codexConversationKey({
 async function nativeClient(path: string, experimentalApi = false) {
 	const bridge = await CodexAppServerBridge.open({
 		...(process.platform === "linux"
-			? { isolationMode: "container-boundary" as const }
+			? {
+					isolationMode: "container-boundary" as const,
+					containerBoundary: syntheticCodexContainerBoundary(),
+				}
 			: {}),
 		dataDirectory: path,
 		conversationKey: recoveryConversationKey,
@@ -414,7 +418,10 @@ function driverOptions(path: string) {
 	return {
 		path,
 		...(process.platform === "linux"
-			? { isolationMode: "container-boundary" as const }
+			? {
+					isolationMode: "container-boundary" as const,
+					containerBoundary: syntheticCodexContainerBoundary(),
+				}
 			: {}),
 		launchPath: provider.launchPath,
 		authorizeExternalAction: async () => {},

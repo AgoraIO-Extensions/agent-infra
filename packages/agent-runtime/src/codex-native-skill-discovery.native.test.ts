@@ -16,6 +16,7 @@ import {
 	CodexAppServerBridge,
 	type CodexAppServerFrame,
 } from "./codex-app-server-bridge.js";
+import { syntheticCodexContainerBoundary } from "./codex-container-boundary.test-support.js";
 import {
 	CODEX_PILOT_EXECUTABLE,
 	verifyCodexPilotInstallation,
@@ -199,6 +200,8 @@ describe.skipIf(process.env.AGENT_INFRA_CODEX_NATIVE_TEST !== "1")(
 				driver = await ObservedNativeSkillDriver.openObserved(
 					{
 						path: seeded.path,
+						isolationMode: "container-boundary",
+						containerBoundary: syntheticCodexContainerBoundary(),
 						nativeLane: "official-model-only",
 						configVersion: "config-1",
 						defaultModelOptionId: "primary",

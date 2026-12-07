@@ -215,6 +215,8 @@ export function validateTemplatePreflightJob(value) {
 			value.imageReference.split("@")[0] !== "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex"))
 			throw new Error("EXECUTOR_CAPACITY_IMAGE_INVALID");
 	}
+	if (value.driver === "codex" && value.transport === undefined && value.resourceProfileRef === undefined)
+		throw new Error("CODEX_NATIVE_RESOURCE_PROFILE_REQUIRED");
 	if (value.resourceProfileRef !== undefined) {
 		if (typeof value.resourceProfileRef !== "string" || !value.resourceProfileRef || typeof value.storageSize !== "string" || typeof value.storageClassName !== "string" || !/^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/.test(value.storageClassName)) throw new Error("CAPACITY_INPUT_INVALID");
 		const resources = controlResources(value);

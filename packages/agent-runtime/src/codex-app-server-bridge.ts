@@ -29,6 +29,10 @@ import { isDeepStrictEqual, TextDecoder } from "node:util";
 import nativeBarrier from "../../../deploy/runtime/vendor/codex/native-barrier-v1.json" with {
 	type: "json",
 };
+import {
+	type CodexContainerBoundaryAdmissionV1,
+	isCodexContainerBoundaryAdmissionV1,
+} from "./codex-container-boundary.js";
 import release from "./codex-release.json" with { type: "json" };
 import {
 	codexModelToolConfig,
@@ -164,6 +168,7 @@ export function codexDeploymentProjectDirectory(conversationKey: string) {
 export interface CodexAppServerBridgeOptions {
 	/** Deployment-owned isolation boundary for the Linux native process. */
 	readonly isolationMode?: "container-boundary" | "session-executor";
+	readonly containerBoundary?: CodexContainerBoundaryAdmissionV1;
 	readonly sessionExecutor?: CodexSessionExecutorAdmissionV1;
 	/** Fixed installed-Skill launch policy, only for a new official-lane process. */
 	readonly disableBundledSkills?: true;
@@ -480,6 +485,7 @@ function validateOptions(input: unknown): ValidatedOptions {
 	if (!isPlainRecord(input)) configurationInvalid();
 	const allowedKeys = [
 		"isolationMode",
+		"containerBoundary",
 		"sessionExecutor",
 		"disableBundledSkills",
 		"officialLane",
@@ -535,6 +541,12 @@ function validateOptions(input: unknown): ValidatedOptions {
 			? isolationMode !== "container-boundary" &&
 				isolationMode !== "session-executor"
 			: platform !== "darwin" || isolationMode !== undefined
+	)
+		configurationInvalid();
+	if (
+		isolationMode === "container-boundary"
+			? !isCodexContainerBoundaryAdmissionV1(input.containerBoundary)
+			: input.containerBoundary !== undefined
 	)
 		configurationInvalid();
 	const sessionExecutor =

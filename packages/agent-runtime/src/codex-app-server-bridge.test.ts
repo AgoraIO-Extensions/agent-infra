@@ -103,7 +103,7 @@ vi.mock("node:process", async (importOriginal) => ({
 vi.mock("node:crypto", async (importOriginal) => {
 	const original = await importOriginal<typeof import("node:crypto")>();
 	return {
-		randomUUID: original.randomUUID,
+		...original,
 		createHash: () => {
 			let value = "";
 			return {
@@ -127,6 +127,7 @@ import {
 	CodexAppServerBridge,
 	validateModelAccess,
 } from "./codex-app-server-bridge.js";
+import { syntheticCodexContainerBoundary } from "./codex-container-boundary.test-support.js";
 import {
 	type CodexSessionExecutorAdmissionV1,
 	createCodexSessionExecutorBindingV1,
@@ -246,6 +247,10 @@ function options(overrides: Record<string, unknown> = {}) {
 		dataDirectory: join(directory, "native"),
 		conversationKey: testConversationKey,
 		isolationMode: "container-boundary" as const,
+		...(!overrides.isolationMode ||
+		overrides.isolationMode === "container-boundary"
+			? { containerBoundary: syntheticCodexContainerBoundary() }
+			: {}),
 		model: "gpt-5.3-codex",
 		reasoningEffort: "high",
 		provenance: CODEX_APP_SERVER_V2_PROVENANCE,
@@ -521,6 +526,27 @@ describe.sequential("Codex app-server v2 bridge", () => {
 					...fixture.configuration,
 					...override,
 				} as Parameters<typeof CodexAppServerBridge.open>[0]),
+			).rejects.toMatchObject({
+				code: "CODEX_APP_SERVER_CONFIGURATION_INVALID",
+			});
+			await expect(readFile(capturePath)).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+		},
+	);
+
+	it.each([
+		undefined,
+		{
+			agentId: "synthetic-agent",
+			scope: "synthetic-agent:synthetic-conversation",
+		},
+	])(
+		"rejects an absent or unverified container binding before spawn",
+		async (containerBoundary) => {
+			const { capturePath } = await installFakeCodex("echo");
+			await expect(
+				CodexAppServerBridge.open(options({ containerBoundary })),
 			).rejects.toMatchObject({
 				code: "CODEX_APP_SERVER_CONFIGURATION_INVALID",
 			});

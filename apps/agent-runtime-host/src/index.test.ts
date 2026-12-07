@@ -902,7 +902,33 @@ describe("RuntimeHost environment assembly", () => {
 		expect(otlp).not.toContain(canary);
 	});
 
-	it.each(["mount", "retained volume"] as const)(
+	it.skipIf(process.platform !== "darwin")(
+		"assembles the Darwin native profile through the pinned Driver",
+		async () => {
+			const { values } = await sessionExecutorFixture();
+			delete values[CODEX_SESSION_EXECUTOR_BINDING_ENV];
+			delete values[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV];
+			delete values.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
+			const runtime = await assembleRuntimeHost(values);
+			try {
+				expect(
+					runtimeAssemblyMocks.openCodexRuntimeDriver,
+				).toHaveBeenCalledWith(
+					expect.objectContaining({ isolationMode: undefined }),
+				);
+				expect(
+					runtimeAssemblyMocks.openCodexRuntimeDriver.mock.calls.at(-1)?.[0],
+				).not.toHaveProperty("containerBoundary");
+				expect(
+					runtimeAssemblyMocks.verifyCodexPilotInstallation,
+				).not.toHaveBeenCalled();
+			} finally {
+				await runtime.close();
+			}
+		},
+	);
+
+	it.each(["mount", "retained volume", "retired independent input"] as const)(
 		"rejects Codex container-boundary with protected Connection files from %s before Driver activation",
 		async (source) => {
 			const { values } = await sessionExecutorFixture();
@@ -915,10 +941,19 @@ describe("RuntimeHost environment assembly", () => {
 					values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN as string,
 				),
 			);
+			let retainedPath: string | undefined;
 			if (source === "mount")
 				values.AGENT_INFRA_RUNTIME_CONNECTION_OAUTH_FILE =
 					"/var/run/agent-infra/oauth/config.json";
-			else
+			else if (source === "retired independent input") {
+				const retainedRoot = join(
+					values.AGENT_INFRA_RUNTIME_DATA_DIR as string,
+					"independent-client-input",
+				);
+				await mkdir(retainedRoot, { recursive: true });
+				retainedPath = join(retainedRoot, "synthetic.json");
+				await writeFile(retainedPath, "synthetic-retained-credential");
+			} else
 				await mkdir(
 					join(
 						values.AGENT_INFRA_RUNTIME_DATA_DIR as string,
@@ -931,6 +966,10 @@ describe("RuntimeHost environment assembly", () => {
 			await expect(assembleRuntimeHost(values)).rejects.toThrow(
 				/^RUNTIME_CONFIGURATION_INVALID$/,
 			);
+			if (retainedPath)
+				expect(await readFile(retainedPath, "utf8")).toBe(
+					"synthetic-retained-credential",
+				);
 			expect(
 				runtimeAssemblyMocks.openCodexRuntimeDriver,
 			).not.toHaveBeenCalled();
@@ -3500,6 +3539,10 @@ describe("RuntimeHost environment assembly", () => {
 					...options,
 					isolationMode:
 						process.platform === "darwin" ? undefined : options.isolationMode,
+					containerBoundary:
+						process.platform === "darwin"
+							? undefined
+							: options.containerBoundary,
 				}),
 		);
 		const restarted = await assembleRuntimeHost(configured(restartedDirectory));

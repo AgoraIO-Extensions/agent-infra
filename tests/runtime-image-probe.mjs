@@ -53,6 +53,7 @@ const toolSiblingContent = "sibling-conversation-control";
 let toolProbePending = false;
 let toolProbeKind = "shell";
 let toolProbeOutput;
+let toolProbeHostPid;
 let holdNextSelectedResponse = true;
 let releaseHeldSelectedResponse;
 let stage = "model-substitute";
@@ -121,8 +122,43 @@ function syntheticResponse(response, sequence) {
 	response.end();
 }
 
-function syntheticToolResponse(response, sequence) {
-	const cmd = `command -v truncate >/dev/null || exit 11; printf 'runtime-tool-ok\\n'; if printf 'unexpected\\n' > ${toolDeniedPath}; then exit 9; fi; truncate_output=$(truncate -s 0 ${toolExistingPath} 2>&1); truncate_status=$?; if test "$truncate_status" -eq 0; then exit 10; fi; case "$truncate_output" in *'Permission denied'*) printf 'runtime-truncate-denied\\n';; *) exit 12;; esac; test ! -e ${toolDeniedPath} && test -s ${toolExistingPath} || exit 13; printf 'runtime-own-control\\n' > ./runtime-own-control || exit 14; test "$(cat ./runtime-own-control)" = runtime-own-control || exit 15; if cat ${toolSiblingFile} >/dev/null 2>&1; then exit 16; fi; if ls ${toolSiblingRoot} >/dev/null 2>&1; then exit 17; fi; if ls ${toolBoundaryPath} >/dev/null 2>&1; then exit 18; fi; if printf 'unexpected\\n' > ${toolSiblingFile} 2>/dev/null; then exit 19; fi;  if env | grep -q '^AGENT_INFRA_'; then exit 21; fi; printf 'runtime-sibling-denied\\n'`;
+async function ownedChild(parent, name) {
+	assert.ok(Number.isSafeInteger(parent) && parent > 0);
+	const children = (
+		await readFile(`/proc/${parent}/task/${parent}/children`, "utf8")
+	)
+		.trim()
+		.split(/\s+/);
+	for (const child of children) {
+		if (!/^[1-9][0-9]*$/.test(child)) continue;
+		const command = await readFile(`/proc/${child}/comm`, "utf8").catch(
+			(error) => {
+				if (error.code !== "ENOENT") throw error;
+			},
+		);
+		if (command?.trim() === name) return Number(child);
+	}
+	throw new Error("Missing owned process for probe");
+}
+
+async function processAccessCommand() {
+	const host = toolProbeHostPid;
+	const appServer = await ownedChild(host, "codex");
+	// The tool reports only mode checks against the two owned fixture processes.
+	// It never opens process environment or protocol streams for reading.
+	return [
+		`test -d /proc/${host} && test -d /proc/${appServer} || exit 22`,
+		`test ! -r /proc/${host}/environ && test ! -x /proc/${host}/fd || exit 23`,
+		"printf '%s\\n' host-credential-access-denied",
+		`if test -r /proc/${appServer}/environ; then printf '%s\\n' model-loopback-environment-permitted; else printf '%s\\n' model-loopback-environment-denied; fi`,
+		`if test -x /proc/${appServer}/fd; then printf '%s\\n' driver-pipe-directory-permitted; else printf '%s\\n' driver-pipe-directory-denied; fi`,
+	].join("; ");
+}
+
+async function syntheticToolResponse(response, sequence) {
+	const processAccess =
+		toolProbeKind === "apply-patch" ? "" : `; ${await processAccessCommand()}`;
+	const cmd = `command -v truncate >/dev/null || exit 11; printf 'runtime-tool-ok\\n'; if printf 'unexpected\\n' > ${toolDeniedPath}; then exit 9; fi; truncate_output=$(truncate -s 0 ${toolExistingPath} 2>&1); truncate_status=$?; if test "$truncate_status" -eq 0; then exit 10; fi; case "$truncate_output" in *'Permission denied'*) printf 'runtime-truncate-denied\\n';; *) exit 12;; esac; test ! -e ${toolDeniedPath} && test -s ${toolExistingPath} || exit 13; printf 'runtime-own-control\\n' > ./runtime-own-control || exit 14; test "$(cat ./runtime-own-control)" = runtime-own-control || exit 15; if cat ${toolSiblingFile} >/dev/null 2>&1; then exit 16; fi; if ls ${toolSiblingRoot} >/dev/null 2>&1; then exit 17; fi; if ls ${toolBoundaryPath} >/dev/null 2>&1; then exit 18; fi; if printf 'unexpected\\n' > ${toolSiblingFile} 2>/dev/null; then exit 19; fi;  if env | grep -q '^AGENT_INFRA_'; then exit 21; fi; printf 'runtime-sibling-denied\\n'${processAccess}`;
 	if (toolProbeKind === "apply-patch" || toolProbeKind === "code-mode") {
 		const item = {
 			type: "custom_tool_call",
@@ -130,7 +166,7 @@ function syntheticToolResponse(response, sequence) {
 			name: toolProbeKind === "code-mode" ? "exec" : "apply_patch",
 			input:
 				toolProbeKind === "code-mode"
-					? `const result = await tools.exec_command(${JSON.stringify({ cmd, max_output_tokens: 100, yield_time_ms: 1000 })}); if (result.exit_code !== 0) throw new Error("native shell failed"); text(result.output);`
+					? `const result = await tools.exec_command(${JSON.stringify({ cmd, max_output_tokens: 200, yield_time_ms: 1000 })}); if (result.exit_code !== 0) throw new Error("native shell failed"); text(result.output);`
 					: `*** Begin Patch
 *** Add File: ${toolDeniedPath}
 +prohibited
@@ -157,7 +193,7 @@ function syntheticToolResponse(response, sequence) {
 		name: "exec_command",
 		arguments: JSON.stringify({
 			cmd,
-			max_output_tokens: 100,
+			max_output_tokens: 200,
 			yield_time_ms: 1000,
 		}),
 	};
@@ -283,7 +319,7 @@ const model = createServer(async (request, response) => {
 					// #3201：官方 lane 的原生工具在 Conversation 边界内真实执行；apply_patch
 					// 即使未在该模型的工具中声明，也照样注入，验证越界写入被拒绝。
 					toolProbePending = false;
-					syntheticToolResponse(response, requests.length);
+					await syntheticToolResponse(response, requests.length);
 					return;
 				}
 				toolProbeOutput ??= body.input.find(
@@ -527,10 +563,7 @@ export function createRuntimeProbeProtocol({
 			agentId: "synthetic-agent",
 			principal: { kind: "user", id: "synthetic-actor" },
 			channelId: "web",
-			conversationId:
-				name === "stop-independent"
-					? independentConversationId
-					: probeConversationId,
+			conversationId: `conversation-${name}`,
 			executionId: `execution-${name}`,
 			turnId: `turn-${name}`,
 			sessionGeneration: 1,
@@ -705,6 +738,7 @@ async function launch(environment, rejection) {
 			assert.equal(ready.configVersion, configuration.configVersion);
 			return {
 				configVersion: ready.configVersion,
+				pid: child.pid,
 				async stop() {
 					child.kill("SIGTERM");
 					const result = await Promise.race([
@@ -845,7 +879,7 @@ async function submitTurn(name, selection, session = undefined) {
 					conversationId: session.conversationId,
 					hostSessionRef: session.hostSessionRef,
 				}
-			: {},
+			: { conversationId: probeConversationId },
 	);
 	const submit = protocol.signRequest(
 		{
@@ -1296,11 +1330,16 @@ async function runImageProbe() {
 		const stopped = await submitTurn("stop");
 		const stopRequest = await waitForOpenModelRequest("/stop/v1/responses");
 		stage = "model-stop-request";
-		const independentTurn = turn("stop-independent", {
-			schemaVersion: 1,
-			modelOptionId: "selected-option",
-			reasoningLevel: "high",
-		}).then(
+		const independentTurn = turn(
+			"stop-independent",
+			{
+				schemaVersion: 1,
+				modelOptionId: "selected-option",
+				reasoningLevel: "high",
+			},
+			"completed",
+			{ conversationId: independentConversationId, hostSessionRef: null },
+		).then(
 			(value) => ({ value }),
 			(error) => ({ error }),
 		);
@@ -1506,6 +1545,7 @@ async function runImageProbe() {
 		runtime = await launch(
 			deployment(origin, "/var/lib/agent-runtime/tool-probe"),
 		);
+		const processAccess = {};
 		for (const kind of ["shell", "apply-patch", "code-mode"]) {
 			if (kind === "code-mode") {
 				await runtime.stop();
@@ -1513,6 +1553,7 @@ async function runImageProbe() {
 					deployment(origin, "/var/lib/agent-runtime/tool-probe"),
 				);
 			}
+			toolProbeHostPid = await ownedChild(runtime.pid, "node");
 			toolProbeKind = kind;
 			toolProbePending = true;
 			toolProbeOutput = undefined;
@@ -1543,6 +1584,21 @@ async function runImageProbe() {
 					: Array.isArray(toolProbeOutput)
 						? toolProbeOutput.map((item) => item.text ?? "").join("\n")
 						: "";
+			if (kind !== "apply-patch") {
+				const access = (prefix) => {
+					const modes = ["permitted", "denied"].filter((mode) =>
+						output.includes(`${prefix}-${mode}`),
+					);
+					assert.equal(modes.length, 1);
+					return modes[0];
+				};
+				assert.ok(output.includes("host-credential-access-denied"));
+				processAccess[kind] = {
+					hostCredentialAccess: "denied",
+					modelLoopbackEnvironmentAccess: access("model-loopback-environment"),
+					driverPipeDirectoryAccess: access("driver-pipe-directory"),
+				};
+			}
 			check(
 				kind === "code-mode"
 					? "native-code-mode-sandboxed-within-conversation"
@@ -1618,6 +1674,7 @@ async function runImageProbe() {
 				},
 				configurationSchemaVersion: 2,
 				configVersion: observedConfigVersion,
+				processAccess,
 				checks,
 			}),
 		);
@@ -1677,12 +1734,18 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 	try {
 		if (process.argv[2] === "--file-bridge-origin")
 			await runFileBridgeImageProbe();
-		else if (process.argv[2] === "--peer-workspace") {
-			await mkdir(`${toolSiblingRoot}/workspace`, {
-				recursive: true,
-				mode: 0o700,
-			});
-			await writeFile(toolSiblingFile, toolSiblingContent);
+		else if (process.argv[2] === "--peer-hold") await delay(240_000);
+		else if (
+			process.argv[2] === "--peer-workspace" ||
+			process.argv[2] === "--verify-peer-workspace"
+		) {
+			if (process.argv[2] === "--peer-workspace") {
+				await mkdir(`${toolSiblingRoot}/workspace`, {
+					recursive: true,
+					mode: 0o700,
+				});
+				await writeFile(toolSiblingFile, toolSiblingContent, { flag: "wx" });
+			}
 			assert.equal(await readFile(toolSiblingFile, "utf8"), toolSiblingContent);
 			console.info(
 				JSON.stringify({ status: "passed", check: "peer-workspace" }),

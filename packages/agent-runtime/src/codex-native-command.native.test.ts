@@ -11,6 +11,7 @@ import {
 	type CodexAppServerFrame,
 	codexConversationKey,
 } from "./codex-app-server-bridge.js";
+import { syntheticCodexContainerBoundary } from "./codex-container-boundary.test-support.js";
 import { verifyCodexPilotInstallation } from "./codex-installation.js";
 import { seedNativeCommandState } from "./codex-native-command.test-support.js";
 import { CodexRuntimeDriver } from "./codex-runtime-driver.js";
@@ -26,6 +27,8 @@ class ObservedNativeDriver extends CodexRuntimeDriver {
 		return ObservedNativeDriver.openWithBridge(
 			{
 				path,
+				isolationMode: "container-boundary",
+				containerBoundary: syntheticCodexContainerBoundary(),
 				nativeLane: "official-model-only",
 				configVersion: "config-1",
 				defaultModelOptionId: "primary",

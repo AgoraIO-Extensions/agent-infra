@@ -87,6 +87,10 @@ import {
 	isCodexConnectionRequest,
 } from "./codex-connection-client.js";
 import {
+	type CodexContainerBoundaryAdmissionV1,
+	isCodexContainerBoundaryAdmissionV1,
+} from "./codex-container-boundary.js";
+import {
 	codexBundledSkillNames,
 	openCodexDeploymentSkills,
 } from "./codex-deployment-skills.js";
@@ -770,6 +774,7 @@ export interface CodexRuntimeDriverOptions {
 	) => void;
 	/** Deployment-owned native isolation boundary. */
 	readonly isolationMode?: "container-boundary" | "session-executor";
+	readonly containerBoundary?: CodexContainerBoundaryAdmissionV1;
 	readonly sessionExecutor?: CodexSessionExecutorAdmissionV1;
 	/** Deployment-owned verified Browser projection; never selected by a wire command. */
 	readonly browserCapability?:
@@ -6611,6 +6616,12 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 				: platform !== "darwin" || options.isolationMode !== undefined)
 		)
 			configurationInvalid();
+		if (
+			options.isolationMode === "container-boundary"
+				? !isCodexContainerBoundaryAdmissionV1(options.containerBoundary)
+				: options.containerBoundary !== undefined
+		)
+			configurationInvalid();
 		return CodexRuntimeDriver.openWithBridge(
 			{ ...options, nativeLane: "official-model-only" },
 			CodexAppServerBridge.open,
@@ -6843,6 +6854,9 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			}
 			return openBridge({
 				isolationMode: options.isolationMode,
+				...(options.containerBoundary
+					? { containerBoundary: options.containerBoundary }
+					: {}),
 				...(sessionExecutor ? { sessionExecutor } : {}),
 				dataDirectory: `${options.path}.native`,
 				conversationKey,
@@ -6930,6 +6944,9 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 				signal.throwIfAborted();
 				bridge = await openBridge({
 					isolationMode: options.isolationMode,
+					...(options.containerBoundary
+						? { containerBoundary: options.containerBoundary }
+						: {}),
 					dataDirectory: directory,
 					conversationKey: probeKey,
 					...(options.launchPath ? { launchPath: options.launchPath } : {}),

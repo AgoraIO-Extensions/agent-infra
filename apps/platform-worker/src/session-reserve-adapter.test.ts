@@ -60,6 +60,7 @@ function fixture(
 	driver: "codex" | "claude" | "acp" | "pi" = "codex",
 	overrides: {
 		readonly policy?: Partial<WorkloadRuntimeOptionsV1["policy"]>;
+		readonly transport?: "paseo-sdk";
 		readonly connectionDeliveryCurrent?: WorkloadRuntimeOptionsV1["connectionDeliveryCurrent"];
 		readonly reserve?: Pick<
 			Parameters<typeof createSessionSandboxReserveAdapterV1>[0],
@@ -77,6 +78,7 @@ function fixture(
 		driver,
 		configurationRevision: 1,
 		imageDigest: deployment.imageDigest,
+		transport: overrides.transport,
 	});
 	const { fingerprint: _fingerprint, ...content } = initialProjection;
 	content.standardTemplateBinding = {
@@ -87,6 +89,7 @@ function fixture(
 		imageRepository: `registry.example.test/templates/${driver}`,
 		driver: content.standardTemplateBinding.driver,
 		protocol: content.standardTemplateBinding.protocol,
+		...(overrides.transport ? { transport: overrides.transport } : {}),
 	};
 	const projection = validateRuntimeModelProjectionV4({
 		...content,
@@ -97,6 +100,7 @@ function fixture(
 	const policy = {
 		...workloadTestPolicy,
 		runtimeAuth: sessionSandboxRuntimeAuthFixture,
+		codexContainerBoundaryEnabled: true,
 		...overrides.policy,
 	};
 	const objects = new Map<string, KubernetesObject>();
@@ -285,6 +289,27 @@ function fixture(
 	};
 }
 describe("Session reserve resource adapter", () => {
+	it.each([
+		[
+			"Codex without a container boundary",
+			() =>
+				fixture("codex", { policy: { codexContainerBoundaryEnabled: false } }),
+		],
+		[
+			"Pi with the retired local transport",
+			() => fixture("pi", { transport: "paseo-sdk" }),
+		],
+	] as const)(
+		"refuses to create a reserve for %s",
+		async (_name, makeFixture) => {
+			const f = makeFixture();
+			await expect(
+				f.adapter.create(f.claim, { apiVersion: "v1", kind: "Pod" }),
+			).rejects.toMatchObject({ code: "policy" });
+			expect(f.create).not.toHaveBeenCalled();
+		},
+	);
+
 	it("uses the deployment pull Secret for reserves and rejects changed references before bootstrap", async () => {
 		const f = fixture();
 		Object.assign(f.options.workload.policy, {
@@ -366,7 +391,7 @@ describe("Session reserve resource adapter", () => {
 			expect(f.remove).not.toHaveBeenCalled();
 		},
 	);
-	it("keeps reserves undeclared and declares on the cold Session once publication opens (#4199 C2)", async () => {
+	it("keeps protected Connection clients disabled on reserved and cold container-boundary Sessions", async () => {
 		const configuration = {
 			schemaVersion: 1 as const,
 			publicOrigin: "https://connection.example.test",
@@ -434,8 +459,7 @@ describe("Session reserve resource adapter", () => {
 				associated: async () => associated,
 			},
 		});
-		// A reserve prepared while publication was closed: the empty receiver only, with the
-		// Worker's proof that this Host declares nothing. Reserves never carry a contract.
+		// Neither a reserve nor a cold Session mounts protected receiver credentials.
 		const f = fixture("codex", {
 			reserve: {
 				connectionInstallBootstrap: bootstrapFor(workloadTestPolicy.namespace),
@@ -450,18 +474,16 @@ describe("Session reserve resource adapter", () => {
 			reservePod.metadata?.annotations?.[
 				"agent-infra.agora.io/connection-publication-proof"
 			],
-		).toMatch(/^[A-Za-z0-9_-]{43}$/);
+		).toBeUndefined();
 		expect((await f.adapter.bootstrap(f.claim, resources)).bootstrapReady).toBe(
 			true,
 		);
-		// Publication opens on the same image and the Agent is associated: the Store no longer
-		// offers this reserve (session-sandbox-reserves.test.ts), so the new Session is cold
-		// and its Host declares the contract at its first thread/start.
+		// An open publication or a changed association cannot reactivate the receiver.
 		const cold = fixture("codex");
 		for (let retry = 0; retry < 2; retry += 1)
 			await prepareNormalSession(cold, undefined, receiverFor(true));
-		expect(hostContract(cold)).toBe(contract);
-		expect(builderTools(hostContract(cold))).toEqual(["list_actions"]);
+		expect(hostContract(cold)).toBeUndefined();
+		expect(builderTools(hostContract(cold))).toBeUndefined();
 		// A reserve claimed before the association, with the association committed before
 		// this claim: the reserve's proven "none" stays, nothing is created or added.
 		const identities = resources.map(f.identity);
@@ -475,8 +497,7 @@ describe("Session reserve resource adapter", () => {
 			});
 		expect(f.create).not.toHaveBeenCalled();
 		expect(builderTools(hostContract(f))).toBeUndefined();
-		// Cold Sessions through the same production receiver: the first render decides,
-		// later renders after the association ends or starts keep that Pod as created.
+		// Association changes leave the existing resource identities intact.
 		for (const [first, later] of [
 			[true, false],
 			[false, true],
@@ -493,7 +514,7 @@ describe("Session reserve resource adapter", () => {
 			};
 			const created = await prepareNormalSession(f, undefined, receiver);
 			expect(created).toMatchObject({ status: "observed" });
-			expect(hostContract(f)).toBe(first ? contract : undefined);
+			expect(hostContract(f)).toBeUndefined();
 			const pod = f.objects.get(`Pod/sandbox-${f.claim.sandboxId}`) as V1Pod;
 			pod.status = {
 				phase: "Running",
@@ -510,7 +531,7 @@ describe("Session reserve resource adapter", () => {
 					resources: expect.arrayContaining(previous),
 				});
 			expect(f.create).not.toHaveBeenCalled();
-			expect(hostContract(f)).toBe(first ? contract : undefined);
+			expect(hostContract(f)).toBeUndefined();
 		}
 	});
 	it("preserves the verified read-only Skill generation used by normal Sessions", async () => {

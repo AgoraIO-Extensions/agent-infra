@@ -440,6 +440,49 @@ console.log(JSON.stringify({metadata:{uid:"other-cluster"}}));`,
 	}
 });
 
+test("Codex Native preflight requires isolated resources before signing", () => {
+	const job = {
+		...baseJob,
+		templateId: "codex",
+		driver: "codex",
+		protocol: "openai-responses-v1",
+	};
+	const render = (input) =>
+		renderTemplatePreflightPod({
+			job: input,
+			owner: "codex-native-test",
+			publicKey: "public",
+			modelConfig: "{}",
+			serviceToken: "synthetic",
+		});
+	assert.throws(() => render(job), /CODEX_NATIVE_RESOURCE_PROFILE_REQUIRED/);
+	const { pod, serviceAccount, networkPolicy, pvc } = render({
+		...job,
+		resourceProfileRef: "native-fixture",
+		storageClassName: "disk",
+		storageSize: "20Gi",
+		modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
+	});
+	assert.equal(pod.spec.serviceAccountName, serviceAccount.metadata.name);
+	assert.equal(pod.spec.automountServiceAccountToken, false);
+	assert.equal(pod.spec.shareProcessNamespace, false);
+	assert.deepEqual(
+		networkPolicy.spec.podSelector.matchLabels,
+		pod.metadata.labels,
+	);
+	assert.equal(
+		pod.spec.volumes[0].persistentVolumeClaim.claimName,
+		pvc.metadata.name,
+	);
+	assert.equal(
+		pod.spec.containers[0].env.find(
+			({ name }) => name === "AGENT_INFRA_RUNTIME_ISOLATION_MODE",
+		).value,
+		"container-boundary",
+	);
+});
+
 test("Codex SDK preflight uses Responses and its private Codex companion", () => {
 	const job = {
 		...baseJob,

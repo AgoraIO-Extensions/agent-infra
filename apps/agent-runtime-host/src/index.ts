@@ -81,7 +81,6 @@ import {
 	readCodexInstalledSkillDeployment,
 	readCodexIsolationMode,
 	readCodexPilotConfiguration,
-	readCodexSessionExecutorBindingV1,
 	readRuntimeFileExchangeOptions,
 	readRuntimeModelConfigurationV3,
 	readRuntimeModelConfigurationV4,
@@ -569,10 +568,27 @@ export async function assembleRuntimeHost(
 		binding === "codex" && !paseoSdk
 			? readCodexPilotConfiguration(environment)
 			: undefined;
-	const codexIsolationMode =
-		binding === "codex" && !paseoSdk
+	const nativeCodex = binding === "codex" && !paseoSdk;
+	const darwinLocal =
+		nativeCodex &&
+		process.platform === "darwin" &&
+		environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE === undefined;
+	if (
+		darwinLocal &&
+		Object.keys(environment).some(
+			(name) =>
+				environment[name] !== undefined &&
+				(name.startsWith("AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_") ||
+					name === CODEX_SESSION_EXECUTOR_BINDING_ENV ||
+					name === CODEX_SESSION_EXECUTOR_ATTESTATION_ENV),
+		)
+	)
+		runtimeConfigurationInvalid();
+	const codexIsolation =
+		nativeCodex && !darwinLocal
 			? readCodexIsolationMode(environment, serviceToken)
 			: undefined;
+	const codexIsolationMode = codexIsolation?.mode;
 	if (
 		Object.keys(environment).some(
 			(key) =>
@@ -590,10 +606,7 @@ export async function assembleRuntimeHost(
 			dataDirectory,
 			environment,
 		);
-	const sessionExecutorBinding =
-		codexIsolationMode === "session-executor"
-			? readCodexSessionExecutorBindingV1(environment, serviceToken)
-			: undefined;
+	const sessionExecutorBinding = codexIsolation?.sessionExecutorBinding;
 	if (
 		binding !== "codex" &&
 		environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE === "session-executor"
@@ -671,7 +684,9 @@ export async function assembleRuntimeHost(
 		environment.AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION;
 	const claudeSdk = binding === "claude" && paseoSdk;
 	const supportsProtectedStandardMcp =
-		(binding === "codex" && codexIsolationMode !== "container-boundary") ||
+		(binding === "codex" &&
+			codexIsolationMode !== "container-boundary" &&
+			!darwinLocal) ||
 		(binding === "claude" && !paseoSdk) ||
 		(binding === "acp" &&
 			environment.AGENT_INFRA_RUNTIME_ACP_MCP_BRIDGE === "verified-v1" &&
@@ -802,7 +817,7 @@ export async function assembleRuntimeHost(
 				configuration.configVersion,
 			)
 		: undefined;
-	if (configuration && !installedSkill) {
+	if (configuration && !installedSkill && !darwinLocal) {
 		await verifyCodexPilotInstallation();
 	}
 	let assembledHost: RuntimeHost | undefined;
@@ -949,7 +964,11 @@ export async function assembleRuntimeHost(
 			logDiagnostic: (entry) => console.warn(JSON.stringify(entry)),
 		});
 		await legacyMigration?.apply(store);
-		if (!claudeSdk && codexIsolationMode !== "container-boundary") {
+		if (
+			!claudeSdk &&
+			codexIsolationMode !== "container-boundary" &&
+			!darwinLocal
+		) {
 			oauth = await prepareRuntimeOAuth({
 				environment,
 				dataDirectory,
@@ -1076,6 +1095,9 @@ export async function assembleRuntimeHost(
 						});
 					},
 					isolationMode: codexIsolationMode,
+					...(codexIsolation?.containerBoundary
+						? { containerBoundary: codexIsolation.containerBoundary }
+						: {}),
 					...(sessionExecutor ? { sessionExecutor } : {}),
 					browserCapability: verifiedBrowserCapability,
 					...(skillDirectory ? { skillDirectory } : {}),

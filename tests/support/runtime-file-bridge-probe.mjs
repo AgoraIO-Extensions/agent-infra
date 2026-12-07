@@ -57,7 +57,12 @@ export function fileBridgeProbeRequiredChecks(driver) {
 		"session-sandbox-result-write",
 		"session-sandbox-derived-token-only",
 		"agent-workload-origin-startup",
-		"agent-workload-attachment-round-trip",
+		...(driver === "codex"
+			? [
+					"agent-workload-business-denied",
+					"container-boundary-session-attachment-round-trip",
+				]
+			: ["agent-workload-attachment-round-trip"]),
 		"exchange-rejection-fails-closed",
 		"exchange-redirect-not-followed",
 		"content-redirect-not-followed",
@@ -155,6 +160,7 @@ export function fileBridgeProbeEnvironment({
 	imageDigest,
 	fileExchange,
 	sessionExecutor,
+	containerBoundaryConversationId,
 }) {
 	if (!fileBridgeProbeDrivers.includes(driver))
 		throw new Error("File bridge probe driver is invalid");
@@ -184,10 +190,29 @@ export function fileBridgeProbeEnvironment({
 				name === "AGENT_INFRA_RUNTIME_INSTALLED_SKILL",
 		),
 	);
+	const containerBoundaryEnvironment = (scope, token) => ({
+		AGENT_INFRA_RUNTIME_ISOLATION_MODE: "container-boundary",
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED: "worker-v1",
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE: scope,
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION: createHmac(
+			"sha256",
+			token,
+		)
+			.update(`agent-infra-container-boundary-v1\0${scope}`)
+			.digest("base64url"),
+	});
+	if (
+		containerBoundaryConversationId &&
+		(assembly !== "session-sandbox" || driver !== "codex" || sessionExecutor)
+	)
+		throw new Error("File bridge probe boundary is invalid");
 	if (assembly === "session-sandbox") {
 		const tokens = sessionSandboxProbeTokens({
 			deploymentServiceToken,
 			namespace,
+			...(containerBoundaryConversationId && {
+				sandbox: `probe-${containerBoundaryConversationId}`,
+			}),
 		});
 		return {
 			environment: {
@@ -196,6 +221,12 @@ export function fileBridgeProbeEnvironment({
 				AGENT_INFRA_RUNTIME_WORKER_ID: workerId,
 				AGENT_INFRA_RUNTIME_SERVICE_TOKEN: tokens.transport,
 				...exchange(tokens.fileExchange),
+				...(containerBoundaryConversationId
+					? containerBoundaryEnvironment(
+							`${agentId}:${containerBoundaryConversationId}`,
+							tokens.transport,
+						)
+					: {}),
 				// session-workload-adapter.ts: the Codex Session executor binding is
 				// attested with this Sandbox's transport token.
 				...(sessionExecutor
@@ -235,17 +266,7 @@ export function fileBridgeProbeEnvironment({
 				...exchange(deploymentServiceToken),
 				// workload-runtime-auth.ts codexContainerBoundaryEnvironmentV1.
 				...(driver === "codex"
-					? {
-							AGENT_INFRA_RUNTIME_ISOLATION_MODE: "container-boundary",
-							AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED: "worker-v1",
-							AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE: agentId,
-							AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION: createHmac(
-								"sha256",
-								deploymentServiceToken,
-							)
-								.update(`agent-infra-container-boundary-v1\0${agentId}`)
-								.digest("base64url"),
-						}
+					? containerBoundaryEnvironment(agentId, deploymentServiceToken)
 					: {}),
 			},
 			transportToken: deploymentServiceToken,
@@ -1714,20 +1735,104 @@ export async function runFileBridgeOriginProbe({
 				}),
 			);
 
-		// An Agent Workload serves many Conversations; each rejected input uses
-		// its own Conversation, so one failure cannot mask the next.
 		const workload = assemble("agent-workload");
 		hostProcess = await probeStep("file-bridge-agent-startup", () =>
 			launch(workload.environment),
 		);
 		check("agent-workload-origin-startup", true);
+		const codex = driver === "codex";
+		let agentStop;
+		if (codex) {
+			await probeStep("file-bridge-agent-readiness-only", async () => {
+				const binding = JSON.parse(
+					workload.environment.AGENT_INFRA_RUNTIME_READINESS_BINDING,
+				);
+				const request = contracts.WorkloadReadinessRequestBindingV1Schema.parse(
+					{
+						...binding,
+						schemaVersion: 1,
+						requestId: randomUUID(),
+						traceId: randomHex(16),
+					},
+				);
+				const now = Date.now();
+				const header = Buffer.from(
+					JSON.stringify({
+						alg: "EdDSA",
+						kid: grantKeyId,
+						typ: "workload-readiness+jws",
+					}),
+				).toString("base64url");
+				const claims = contracts.WorkloadReadinessGrantClaimsV1Schema.parse({
+					...request,
+					issuer: grantIssuer,
+					audience: "runtime_host_readiness",
+					purpose: "readiness.read",
+					grantId: randomUUID(),
+					issuedAt: now,
+					expiresAt: now + 30_000,
+				});
+				const unsigned = `${header}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}`;
+				const signature = sign(
+					null,
+					Buffer.from(unsigned, "ascii"),
+					privateKey,
+				).toString("base64url");
+				const readiness = await host(
+					"v1/readiness",
+					{
+						...request,
+						grant: {
+							schemaVersion: 1,
+							format: "workload-readiness-jws",
+							token: `${unsigned}.${signature}`,
+						},
+					},
+					workload.transportToken,
+				);
+				assert.equal(readiness.status, 200);
+				assert.equal(
+					contracts.WorkloadReadinessResponseV1Schema.parse(readiness.json)
+						.core,
+					"passed",
+				);
+				const denied = await fileTurn("agent-business-denied", workload, "ok");
+				assert.equal(denied.accepted.status, 403);
+				assert.equal(denied.accepted.json?.code, "RUNTIME_GRANT_INVALID");
+				assert.equal(denied.delta.total, 0);
+				assert.equal(denied.modelRequests, 0);
+			});
+			check("agent-workload-business-denied", true);
+			agentStop = await probeStep("file-bridge-agent-stop", () =>
+				hostProcess.stop(),
+			);
+		}
+
+		async function qualificationTurn(name, mode) {
+			if (!codex) return fileTurn(name, workload, mode);
+			const conversationId = `conversation-${name}`;
+			const bounded = assemble("session-sandbox", {
+				sessionExecutor: undefined,
+				containerBoundaryConversationId: conversationId,
+				dataDirectory: `/var/lib/agent-runtime/${conversationId}`,
+			});
+			const session = await launch(bounded.environment);
+			const turn = await fileTurn(name, bounded, mode, conversationId);
+			await session.stop();
+			return turn;
+		}
 		const agentTurn = await probeStep("file-bridge-agent-round-trip", () =>
-			fileTurn("agent-positive", workload, "ok"),
+			qualificationTurn("agent-positive", "ok"),
 		);
 		await probeStep("file-bridge-agent-round-trip", () =>
 			assertRoundTrip(agentTurn),
 		);
-		check("agent-workload-attachment-round-trip", true);
+		check(
+			codex
+				? "container-boundary-session-attachment-round-trip"
+				: "agent-workload-attachment-round-trip",
+			true,
+		);
 		for (const [mode, name, expected] of [
 			["exchange-rejected", "exchange-rejection-fails-closed", 0],
 			["exchange-redirect", "exchange-redirect-not-followed", 0],
@@ -1736,14 +1841,14 @@ export async function runFileBridgeOriginProbe({
 			["content-digest", "content-digest-mismatch-rejected", 1],
 		]) {
 			const turn = await probeStep(`file-bridge-${mode}`, () =>
-				fileTurn(`agent-${mode}`, workload, mode),
+				qualificationTurn(`agent-${mode}`, mode),
 			);
 			await probeStep(`file-bridge-${mode}`, () =>
 				assertFailedClosed(turn, { contentRead: expected }),
 			);
 			check(name, true);
 		}
-		const agentStop = await probeStep("file-bridge-agent-stop", () =>
+		agentStop ??= await probeStep("file-bridge-agent-stop", () =>
 			hostProcess.stop(),
 		);
 

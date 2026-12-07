@@ -5,6 +5,7 @@ import {
 	access,
 	mkdir,
 	mkdtemp,
+	readdir,
 	readFile,
 	realpath,
 	rm,
@@ -600,6 +601,64 @@ describe.each(["Pi", ...(process.env.OPENCODE_EXECUTABLE ? ["OpenCode"] : [])])(
 	(runtime) => {
 		const openNative = (options: OpenCodeRuntimeOptions) =>
 			runtime === "Pi" ? openPiRuntime(options) : openOpenCodeRuntime(options);
+		it("rejects a native shell tool before creating an owned canary", async () => {
+			const { openMessagesRuntimeDriverConformanceFixture } = await import(
+				"./messages-runtime-driver.test-support.js"
+			);
+			const path = await mkdtemp(join(tmpdir(), "native-shell-denial-"));
+			const marker = `shell-launch-${randomUUID()}`;
+			const f = await openMessagesRuntimeDriverConformanceFixture(
+				path,
+				false,
+				runtime === "Pi" ? "pi" : "opencode",
+			);
+			try {
+				f.nextTool("bash", {
+					command: `printf shell-executed > ./${marker}`,
+					description: "Synthetic shell admission check",
+					timeout: 1_000,
+				});
+				const submitted = await f.driver.execute({
+					schemaVersion: 2,
+					kind: "submit-turn",
+					agentId: "agent-a",
+					conversationId: "conversation-a",
+					sessionGeneration: 1,
+					executionId: "shell-denial-execution",
+					turnId: "shell-denial-turn",
+					operationId: "shell-denial-operation",
+					input: { text: "Check retired shell admission", attachments: [] },
+					selection: {
+						schemaVersion: 1,
+						modelOptionId: "model-option-primary",
+						reasoningLevel: "high",
+					},
+				});
+				expect(submitted.result.outcome).toBe("accepted");
+				await vi.waitFor(() => expect(f.modelRequests()).toHaveLength(2), {
+					timeout: 15_000,
+				});
+				expect(f.modelRequests()[1]?.messages).toEqual(
+					expect.arrayContaining([
+						expect.objectContaining({
+							content: expect.arrayContaining([
+								expect.objectContaining({
+									type: "tool_result",
+									is_error: true,
+								}),
+							]),
+						}),
+					]),
+				);
+				await f.completeStopAsCompleted();
+				expect(await readdir(path, { recursive: true })).not.toContainEqual(
+					expect.stringContaining(marker),
+				);
+			} finally {
+				await f.close();
+				await rm(path, { recursive: true, force: true });
+			}
+		}, 30_000);
 		it.each(["http", "content-type", "stream"] as const)(
 			"persists trusted Messages diagnostics from the real native caller: %s",
 			async (failure) => {

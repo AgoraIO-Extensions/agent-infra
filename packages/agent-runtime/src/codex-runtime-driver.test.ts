@@ -119,6 +119,7 @@ import {
 	type CodexModelAccess,
 	codexConversationKey,
 } from "./codex-app-server-bridge.js";
+import { syntheticCodexContainerBoundary } from "./codex-container-boundary.test-support.js";
 import {
 	type CodexArchivedJournalV1,
 	codexJournalArchiveRoot,
@@ -795,6 +796,7 @@ function productionDriverOptions(path: string) {
 	return {
 		...options,
 		isolationMode: "container-boundary" as const,
+		containerBoundary: syntheticCodexContainerBoundary(),
 		authorizeExternalAction: async () => {},
 		modelOptions: options.modelOptions.map((option) => ({
 			...option,
@@ -11947,6 +11949,29 @@ describe("Codex Runtime Driver", () => {
 		vi
 			.spyOn(CodexAppServerBridge, "open")
 			.mockRejectedValue(new Error("unexpected native launch"));
+	it.skipIf(process.platform !== "linux")(
+		"rejects missing and unverified container scope before opening the Native bridge",
+		async () => {
+			const path = join(await runtimeDirectory(), "driver.json");
+			const options = productionDriverOptions(path);
+			const launch = spyNativeLaunch();
+			try {
+				for (const containerBoundary of [
+					undefined,
+					{ agentId: "agent-a", scope: "agent-a:conversation-a" },
+				]) {
+					await expect(
+						CodexRuntimeDriver.open({ ...options, containerBoundary }),
+					).rejects.toThrow();
+				}
+				expect(launch).not.toHaveBeenCalled();
+				await nativeStorageAbsent(path);
+			} finally {
+				launch.mockRestore();
+			}
+		},
+	);
+
 	/**
 	 * 生产 Driver 按需启动原生进程；启动永不完成即模拟 RuntimeHost 在创建 `.native`
 	 * 之前被杀，启动被拒绝即模拟原生启动在创建存储之前失败。返回被杀那一刻 PVC 上

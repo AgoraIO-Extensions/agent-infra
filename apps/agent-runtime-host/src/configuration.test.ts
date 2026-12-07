@@ -86,7 +86,7 @@ function sessionExecutorEnvironment() {
 describe("Runtime deployment configuration", () => {
 	it("accepts a keyless Session executor only with its own signed Pod binding", () => {
 		const { values, binding, serviceToken } = sessionExecutorEnvironment();
-		expect(readCodexIsolationMode(values, serviceToken)).toBe(
+		expect(readCodexIsolationMode(values, serviceToken).mode).toBe(
 			"session-executor",
 		);
 		expect(readCodexSessionExecutorBindingV1(values, serviceToken)).toEqual(
@@ -177,13 +177,14 @@ describe("Runtime deployment configuration", () => {
 		expect(
 			readCodexIsolationMode(
 				{
+					AGENT_INFRA_RUNTIME_AGENT_ID: scope,
 					AGENT_INFRA_RUNTIME_ISOLATION_MODE: "container-boundary",
 					AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED: "worker-v1",
 					AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE: scope,
 					AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION: attestation,
 				},
 				serviceToken,
-			),
+			).mode,
 		).toBe("container-boundary");
 		expect(() =>
 			readCodexIsolationMode(

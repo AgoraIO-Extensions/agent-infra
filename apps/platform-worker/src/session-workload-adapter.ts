@@ -192,6 +192,25 @@ export interface SessionSandboxRuntimeInputV1 {
 	};
 }
 
+/** Apply only to new/running resources. Historical render and cleanup still use the original inputs. */
+export function assertSessionSandboxRuntimeForCreateV1(
+	allocation: SessionSandboxResourceInputV1,
+) {
+	if (allocation.desiredState !== "running") return;
+	const runtime = allocation.runtime;
+	if (!runtime || runtime.transport === "paseo-sdk")
+		throw new WorkloadKubernetesError("policy");
+	if (
+		runtime.driver === "codex" &&
+		!runtime.transport &&
+		!runtime.sessionExecutor &&
+		(runtime.codexContainerBoundaryEnabled !== true ||
+			allocation.oauthProvisioning ||
+			allocation.connectionInstallBootstrap)
+	)
+		throw new WorkloadKubernetesError("policy");
+}
+
 export interface SessionSandboxCustomSecretMaterializationV1 {
 	/** Plaintext exists only during the Worker -> Session Secret write. */
 	readonly data: Readonly<Record<string, string>>;
@@ -3640,10 +3659,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 		) {
 			if (options.client.namespace !== allocation.namespace)
 				throw new WorkloadKubernetesError("policy");
-			// 只有排空（stopped）允许 runtime 为 null；运行中的 allocation 缺 runtime 会建出
-			// 缺 Secret / env 的 Pod，必须在任何写入之前拒绝（#2885）。
-			if (allocation.desiredState === "running" && allocation.runtime === null)
-				throw new WorkloadKubernetesError("policy");
+			assertSessionSandboxRuntimeForCreateV1(allocation);
 			if (
 				allocation.podController &&
 				(allocation.namespace !== "ack-community-m1-4405" ||
@@ -3655,26 +3671,6 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					allocation.codexSessionExecutor ||
 					allocation.runtime.sessionExecutor ||
 					allocation.workspaceSnapshotProjection)
-			)
-				throw new WorkloadKubernetesError("policy");
-			const runtime = allocation.runtime;
-			if (
-				allocation.desiredState === "running" &&
-				(runtime?.transport === "paseo-sdk" ||
-					(runtime?.driver === "codex" &&
-						!runtime.transport &&
-						!runtime.sessionExecutor &&
-						runtime.codexContainerBoundaryEnabled !== true))
-			)
-				throw new WorkloadKubernetesError("policy");
-			// The Host and native tools share a UID in this mode. Provisioning
-			// would put protected material into the tools' filesystem view.
-			if (
-				allocation.desiredState === "running" &&
-				runtime?.driver === "codex" &&
-				!runtime.transport &&
-				!runtime.sessionExecutor &&
-				(allocation.oauthProvisioning || allocation.connectionInstallBootstrap)
 			)
 				throw new WorkloadKubernetesError("policy");
 			const resources = sessionSandboxResourcesV1(allocation);

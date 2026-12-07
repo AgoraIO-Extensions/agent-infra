@@ -6,6 +6,7 @@ import {
 	CODEX_SESSION_EXECUTOR_BINDING_ENV,
 	type CodexRuntimeModelOption,
 	validateCodexModelAccess,
+	verifyCodexContainerBoundaryAdmissionV1,
 	verifyCodexSessionExecutorBindingV1,
 } from "@agent-infra/agent-runtime";
 import {
@@ -39,47 +40,35 @@ export function readCodexIsolationMode(
 	serviceToken?: string,
 ) {
 	const value = environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
-	if (value !== "container-boundary" && value !== "session-executor")
-		runtimeConfigurationInvalid();
 	if (value === "session-executor")
-		readCodexSessionExecutorBindingV1(environment, serviceToken);
-	else if (
-		environment[CODEX_SESSION_EXECUTOR_BINDING_ENV] !== undefined ||
-		environment[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV] !== undefined
-	)
-		runtimeConfigurationInvalid();
+		return {
+			mode: value,
+			sessionExecutorBinding: readCodexSessionExecutorBindingV1(
+				environment,
+				serviceToken,
+			),
+		};
 	if (
-		value === "container-boundary" &&
-		(environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED !==
-			"worker-v1" ||
-			!serviceToken ||
-			!environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE ||
-			!environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION)
+		value !== "container-boundary" ||
+		environment[CODEX_SESSION_EXECUTOR_BINDING_ENV] !== undefined ||
+		environment[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV] !== undefined ||
+		environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED !== "worker-v1"
 	)
 		runtimeConfigurationInvalid();
-	if (value === "container-boundary") {
-		const scope =
-			environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE as string;
-		const agentId = environment.AGENT_INFRA_RUNTIME_AGENT_ID;
-		if (
-			!/^[\x21-\x7e]{1,256}$/.test(scope) ||
-			(agentId !== undefined &&
-				scope !== agentId &&
-				!scope.startsWith(`${agentId}:`))
-		)
-			runtimeConfigurationInvalid();
-		const expected = createHmac("sha256", serviceToken as string)
-			.update(`agent-infra-container-boundary-v1\0${scope}`)
-			.digest("base64url");
-		const actual =
-			environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION as string;
-		if (
-			!/^[A-Za-z0-9_-]{43}$/.test(actual) ||
-			!timingSafeEqual(Buffer.from(expected), Buffer.from(actual))
-		)
-			runtimeConfigurationInvalid();
+	try {
+		return {
+			mode: value,
+			containerBoundary: verifyCodexContainerBoundaryAdmissionV1({
+				agentId: environment.AGENT_INFRA_RUNTIME_AGENT_ID ?? "",
+				scope: environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE ?? "",
+				attestation:
+					environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION ?? "",
+				serviceToken: serviceToken ?? "",
+			}),
+		};
+	} catch {
+		runtimeConfigurationInvalid();
 	}
-	return value;
 }
 
 /**
@@ -102,6 +91,13 @@ export async function assertCodexContainerBoundaryCredentialFilesAbsent(
 		)
 	)
 		runtimeConfigurationInvalid();
+	const retiredInput = await lstat(
+		join(dataDirectory, "independent-client-input"),
+	).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return undefined;
+		return runtimeConfigurationInvalid();
+	});
+	if (retiredInput) runtimeConfigurationInvalid();
 	const stateRoot = join(dataDirectory, "codex-driver.json.native");
 	const conversations = join(stateRoot, "conversations");
 	for (const directory of [dataDirectory, stateRoot, conversations]) {

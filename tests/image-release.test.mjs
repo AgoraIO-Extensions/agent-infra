@@ -122,6 +122,12 @@ if (args[0] === "manifest" && args[1] === "inspect") {
   console.log(JSON.stringify({ Descriptor: { digest } }));
   process.exit(0);
 }
+if (args[0] === "exec" && args[1] === "d".repeat(64)) {
+  if (!["--peer-workspace", "--verify-peer-workspace"].includes(args.at(-1))) process.exit(1);
+  console.log(JSON.stringify({status:"passed",check:"peer-workspace"}));
+  process.exit(0);
+}
+if (args[0] === "rm" && args[1] === "--force" && args[2] === "d".repeat(64)) process.exit(0);
 if (args[0] === "run") {
   const web = args.findIndex((arg) => arg.includes("/web:"));
   if (web >= 0 && !args.includes("--entrypoint")) {
@@ -135,11 +141,10 @@ if (args[0] === "run") {
     process.exit(result.status ?? 1);
   }
   if (args.includes("/probe/runtime-image-probe.mjs")) {
+    if (args.includes("--peer-hold")) { console.log("d".repeat(64)); process.exit(0); }
     if (process.env.FAKE_RUNTIME_PROBE_FAIL) { console.error(process.env.FAKE_RUNTIME_PROBE_STDERR ?? "synthetic-credential-do-not-log"); process.exit(42); }
     const context = args.find((arg) => arg.endsWith("dst=/probe/runtime-image-probe.mjs,readonly")).split("src=")[1].split(",dst=")[0].slice(0, -"tests/runtime-image-probe.mjs".length);
-    if (args.includes("--peer-workspace")) {
-  console.log(JSON.stringify({status:"passed",check:"peer-workspace"}));
- } else if (args.includes("--file-bridge-origin")) {
+    if (args.includes("--file-bridge-origin")) {
       const { syntheticFileBridgeResult } = await import(${JSON.stringify(pathToFileURL(resolve(repositoryRoot, "tests/support/runtime-file-bridge-evidence.mjs")).href)});
       const driver = args[args.indexOf("--file-bridge-origin") + 1];
       console.log(JSON.stringify(syntheticFileBridgeResult(driver, { architecture: process.env.PLATFORM.split("/")[1], releaseBytes: readFileSync(join(context, "packages/agent-runtime/src/codex-release.json")) })));
@@ -149,7 +154,7 @@ if (args[0] === "run") {
       const release = JSON.parse(bytes);
       const architecture = process.env.PLATFORM.split("/")[1];
       const artifact = release.artifacts[architecture];
-      console.log(JSON.stringify({ schemaVersion: 1, status: "passed", capability: "official-model-only", codexVersion: release.provenance.codexVersion, installation: { platform: "linux", architecture, releaseSha256: "sha256:" + createHash("sha256").update(bytes).digest("hex"), archiveSha256: artifact.archiveSha256, executableSha256: artifact.executableSha256 }, configurationSchemaVersion: 2, configVersion: "synthetic-active-v2", checks: ["configuration-fail-closed", "native-active-default-model", "native-execution-selection", "submit-idempotency", "selection-conflict", "grant-and-agent-binding", "persistent-runtime-restart", "http-failures-redacted", "stream-failures-redacted", "cancellation-aborts-upstream", "native-shell-sandboxed-within-conversation", "native-code-mode-sandboxed-within-conversation", "native-apply-patch-no-outside-effects", "recursive-native-storage-redacted", "personal-configuration-isolated"] }));
+      console.log(JSON.stringify({ schemaVersion: 1, status: "passed", capability: "official-model-only", codexVersion: release.provenance.codexVersion, installation: { platform: "linux", architecture, releaseSha256: "sha256:" + createHash("sha256").update(bytes).digest("hex"), archiveSha256: artifact.archiveSha256, executableSha256: artifact.executableSha256 }, configurationSchemaVersion: 2, configVersion: "synthetic-active-v2", processAccess: Object.fromEntries(["shell", "code-mode"].map((kind) => [kind, { hostCredentialAccess: "denied", modelLoopbackEnvironmentAccess: "permitted", driverPipeDirectoryAccess: "permitted" }])), checks: ["configuration-fail-closed", "native-active-default-model", "native-execution-selection", "submit-idempotency", "selection-conflict", "grant-and-agent-binding", "persistent-runtime-restart", "http-failures-redacted", "stream-failures-redacted", "cancellation-aborts-upstream", "native-shell-sandboxed-within-conversation", "native-code-mode-sandboxed-within-conversation", "native-apply-patch-no-outside-effects", "recursive-native-storage-redacted", "personal-configuration-isolated"] }));
     }
     process.exit(0);
   }
@@ -335,7 +340,7 @@ test("image build validates reproducibility and read-only non-root execution", a
 		// The shared image also provisions an independent peer for the Codex probe.
 		assert.equal(nativeProbes.length, 7);
 		assert.equal(
-			nativeProbes.filter((args) => args.includes("--peer-workspace")).length,
+			nativeProbes.filter((args) => args.includes("--peer-hold")).length,
 			1,
 		);
 		assert.deepEqual(

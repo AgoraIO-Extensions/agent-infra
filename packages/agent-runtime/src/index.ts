@@ -20,6 +20,10 @@ export {
 	validateModelAccess as validateCodexModelAccess,
 } from "./codex-app-server-bridge.js";
 export { isCodexConnectionClientConfiguration } from "./codex-connection-client.js";
+export {
+	type CodexContainerBoundaryAdmissionV1,
+	verifyCodexContainerBoundaryAdmissionV1,
+} from "./codex-container-boundary.js";
 export * from "./codex-driver-state-init.js";
 export * from "./codex-executor-bootstrap.js";
 export * from "./codex-executor-control.js";
