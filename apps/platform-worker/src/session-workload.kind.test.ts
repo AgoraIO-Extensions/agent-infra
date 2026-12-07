@@ -64,6 +64,12 @@ import {
 	verifyKindExecutorNativeTools,
 } from "./test-support/codex-executor-kind.js";
 import {
+	classifyKindReadinessFailure,
+	kindRuntimeLoopbackProbe,
+	readKindLoopbackHealth,
+	readKindRuntimeStartup,
+} from "./test-support/codex-executor-kind-startup.js";
+import {
 	controllerCanaryReadback,
 	parseExecutorProcessIsolation,
 } from "./test-support/codex-executor-process-probe.js";
@@ -711,6 +717,34 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					rows.every((row) => row.status === "ready"),
 			).catch(async (error) => {
 				if (executor) {
+					const diagnosticKubectl = (...args: string[]) =>
+						execFile("kubectl", [...kubeArgs(), "-n", kindNamespace, ...args], {
+							timeout: 5_000,
+							maxBuffer: 128 * 1024,
+						});
+					const runtimeLoopbackHealth = async (
+						podName: string,
+						podUid: string,
+					) => {
+						try {
+							const { stdout } = await diagnosticKubectl(
+								"exec",
+								podName,
+								"-c",
+								"runtime",
+								"--",
+								"node",
+								"-e",
+								kindRuntimeLoopbackProbe,
+							);
+							const pod = await client.read<V1Pod>("Pod", podName);
+							if (pod?.metadata?.uid === podUid)
+								return readKindLoopbackHealth(stdout);
+						} catch {
+							// The diagnostic must not replace the convergence failure.
+						}
+						return "unavailable";
+					};
 					const diagnostics = await Promise.allSettled([
 						sql`select status, resource_fence, resource_observation->>'failureCode' as failure_code
 							from platform.session_sandbox_allocations where conversation_id in ${sql(sessionIds)}`,
@@ -719,45 +753,115 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 						sql`select details->'state'->>'phase' as phase
 							from platform.conversation_audit_events where conversation_id in ${sql(sessionIds)} and details->>'checkpoint' = 'executor-instance-v2'
 							order by occurred_at desc limit 6`,
-						client.list<V1Pod>("Pod", "").then((pods) =>
-							pods.map(({ metadata, status }) => ({
-								name: metadata?.name,
-								phase: status?.phase,
-								conditions: status?.conditions?.map(
-									({ type, status, reason }) => ({
-										type,
-										status,
-										reason,
+						client
+							.list<V1Pod>(
+								"Pod",
+								"agent-infra.agora.io/managed=session-sandbox-v1",
+							)
+							.then((pods) =>
+								Promise.all(
+									pods.map(async ({ metadata, status }) => {
+										const name = metadata?.name;
+										const runtime = status?.containerStatuses?.find(
+											(container) => container.name === "runtime",
+										);
+										const [runtimeLogs, loopbackHealth] = await Promise.all([
+											name
+												? Promise.all(
+														[
+															"current",
+															...(runtime?.restartCount ? ["previous"] : []),
+														].map(async (source) => ({
+															source,
+															startup: await diagnosticKubectl(
+																"logs",
+																name,
+																"-c",
+																"runtime",
+																"--tail=20",
+																...(source === "previous"
+																	? ["--previous"]
+																	: []),
+															)
+																.then(({ stdout }) =>
+																	readKindRuntimeStartup(stdout),
+																)
+																.catch(() => undefined),
+														})),
+													)
+												: [],
+											name && metadata?.uid && runtime?.state?.running
+												? runtimeLoopbackHealth(name, metadata.uid)
+												: undefined,
+										]);
+										return {
+											name,
+											phase: status?.phase,
+											conditions: status?.conditions?.map(
+												({ type, status, reason }) => ({
+													type,
+													status,
+													reason,
+												}),
+											),
+											containers: [
+												...(status?.initContainerStatuses ?? []),
+												...(status?.containerStatuses ?? []),
+											].map(
+												({ name, ready, state, lastState, restartCount }) => ({
+													name,
+													ready,
+													restartCount,
+													reason:
+														state?.waiting?.reason ?? state?.terminated?.reason,
+													exitCode: state?.terminated?.exitCode,
+													lastExitCode: lastState?.terminated?.exitCode,
+												}),
+											),
+											runtimeLogs,
+											loopbackHealth,
+										};
 									}),
 								),
-								containers: [
-									...(status?.initContainerStatuses ?? []),
-									...(status?.containerStatuses ?? []),
-								].map(({ name, ready, state }) => ({
-									name,
-									ready,
-									reason: state?.waiting?.reason ?? state?.terminated?.reason,
-									exitCode: state?.terminated?.exitCode,
-								})),
-							})),
-						),
-						execFile(
-							"kubectl",
-							[
-								...kubeArgs(),
-								"-n",
-								kindNamespace,
-								"get",
-								"events",
-								"--field-selector",
-								"involvedObject.kind=Pod",
-								"-o",
-								'jsonpath={range .items[*]}{.reason}{"\\n"}{end}',
-							],
-							{ timeout: 5_000 },
-						).then(({ stdout }) => [...new Set(stdout.trim().split("\n"))]),
+							),
+						diagnosticKubectl(
+							"get",
+							"events",
+							"--field-selector",
+							"involvedObject.kind=Pod",
+							"-o",
+							"json",
+						).then(({ stdout }) => {
+							const { items } = JSON.parse(stdout) as {
+								items: { reason?: string; message?: string }[];
+							};
+							return {
+								reasons: [
+									...new Set(
+										items.map(({ reason }) =>
+											reason &&
+											/^(?:Scheduled|Pulled|Pulling|Created|Started|Unhealthy|Killing|Failed|FailedScheduling|FailedMount|BackOff)$/.test(
+												reason,
+											)
+												? reason
+												: "Other",
+										),
+									),
+								],
+								readinessFailures: [
+									...new Set(
+										items
+											.filter(({ reason }) => reason === "Unhealthy")
+											.map(({ message }) =>
+												classifyKindReadinessFailure(message ?? ""),
+											)
+											.filter((failure) => failure !== undefined),
+									),
+								],
+							};
+						}),
 					]);
-					const [allocations, outbox, instancePhases, pods, podEventReasons] =
+					const [allocations, outbox, instancePhases, pods, podEvents] =
 						diagnostics.map((result) =>
 							result.status === "fulfilled" ? result.value : undefined,
 						);
@@ -769,7 +873,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 							outbox,
 							instancePhases,
 							pods,
-							podEventReasons,
+							podEvents,
 						}),
 					);
 				}

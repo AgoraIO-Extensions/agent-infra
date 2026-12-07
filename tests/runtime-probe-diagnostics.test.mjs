@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { runCommand } from "../deploy/release/run-command.mjs";
 import { safeRuntimeProbeFailure } from "../deploy/release/runtime-probe.mjs";
+import { workspaceWriteQualification } from "./runtime-image-probe.mjs";
 import {
 	ProbeStepFailure,
 	probeStep,
@@ -184,6 +185,63 @@ test("native probe runner reports one sanitized failure after stage progress", (
 			httpStatus: 503,
 		},
 	);
+});
+
+test("native probe timeout retains the actual qualification failure and cleanup progress", () => {
+	assert.deepEqual(
+		safeRuntimeProbeReport({
+			outcome: "timeout",
+			stderr: [
+				runtimeProbeProgressRecord("native-workspace-write-qualification"),
+				JSON.stringify({
+					status: "failed",
+					stage: "native-workspace-write-qualification",
+					qualificationOutcome: "unexpected-exit",
+				}),
+				runtimeProbeProgressRecord("probe-cleanup"),
+			].join("\n"),
+		}),
+		{
+			runnerOutcome: "timeout",
+			status: "failed",
+			stage: "native-workspace-write-qualification",
+			qualificationOutcome: "unexpected-exit",
+			lastProgressStage: "probe-cleanup",
+		},
+	);
+	assert.equal(
+		JSON.parse(
+			safeRuntimeProbeFailure(
+				JSON.stringify({
+					status: "failed",
+					stage: "native-workspace-write-qualification",
+					qualificationOutcome: "synthetic-private-qualification-output",
+				}),
+			),
+		).qualificationOutcome,
+		undefined,
+	);
+});
+
+test("workspace-write qualification distinguishes observed denial from other child outcomes", () => {
+	const marker = "synthetic-provider-workspace-write-ready";
+	for (const [result, outcome] of [
+		[{ status: 0, stdout: marker }, "available"],
+		[
+			{ status: 1, stderr: "bwrap: No permissions to create new namespace" },
+			"namespace-denied",
+		],
+		[
+			{ error: { code: "ETIMEDOUT" }, status: null, signal: "SIGKILL" },
+			"timeout",
+		],
+		[{ error: { code: "ENOENT" } }, "command-error"],
+		[{ status: null, signal: "SIGKILL" }, "signal"],
+		[{ status: 1, stderr: "synthetic-private-output" }, "unexpected-exit"],
+		[{ status: 0, stdout: "synthetic-private-output" }, "unexpected-output"],
+	]) {
+		assert.equal(workspaceWriteQualification(result, marker), outcome);
+	}
 });
 
 test("cancellation diagnostic distinguishes order from terminal result without copying arbitrary status", () => {

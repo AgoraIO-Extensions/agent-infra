@@ -71,6 +71,7 @@ let httpStatus;
 let responseCode;
 let resultStatus;
 let isolationFileKind;
+let qualificationOutcome;
 const checks = [];
 
 function setProbeStage(next) {
@@ -200,6 +201,20 @@ console.log("synthetic-pipe-canary-matched");
 	].join("; ");
 }
 
+export function workspaceWriteQualification(result, marker) {
+	if (result.error?.code === "ETIMEDOUT") return "timeout";
+	if (result.error) return "command-error";
+	if (result.signal) return "signal";
+	if (result.status === 0)
+		return result.stdout === marker ? "available" : "unexpected-output";
+	if (
+		result.status === 1 &&
+		result.stderr?.includes("bwrap: No permissions to create new namespace")
+	)
+		return "namespace-denied";
+	return "unexpected-exit";
+}
+
 async function qualifyContainerWorkspaceWrite() {
 	const home = "/var/lib/agent-runtime/provider-workspace-write-probe";
 	await mkdir(home, { mode: 0o700 });
@@ -224,15 +239,14 @@ async function qualifyContainerWorkspaceWrite() {
 			},
 			encoding: "utf8",
 			timeout: 10_000,
+			killSignal: "SIGKILL",
 			stdio: ["ignore", "pipe", "pipe"],
 		},
 	);
-	if (result.status === 0 && result.stdout === marker) return "available";
-	if (
-		result.status === 1 &&
-		result.stderr.includes("bwrap: No permissions to create new namespace")
-	)
-		return "namespace-denied";
+	const qualification = workspaceWriteQualification(result, marker);
+	if (qualification === "available" || qualification === "namespace-denied")
+		return qualification;
+	qualificationOutcome = qualification;
 	throw new Error("Native Provider workspace-write qualification failed");
 }
 
@@ -837,7 +851,7 @@ async function launch(environment, rejection) {
 					child.kill("SIGTERM");
 					const result = await Promise.race([
 						exit,
-						delay(10_000).then(() => "timeout"),
+						delay(10_000, "timeout", { ref: false }),
 					]);
 					assert.equal(result, 0);
 					assertRedacted(output);
@@ -1623,8 +1637,13 @@ async function runImageProbe() {
 		);
 		await runtime.stop();
 
-		setProbeStage("native-sandbox-tools");
+		startupCode = undefined;
+		httpStatus = undefined;
+		responseCode = undefined;
+		resultStatus = undefined;
+		setProbeStage("native-workspace-write-qualification");
 		const workspaceWrite = await qualifyContainerWorkspaceWrite();
+		setProbeStage("native-sandbox-controls");
 		await writeFile(toolDeniedPath, "owner-write-control");
 		await unlink(toolDeniedPath);
 		await writeFile(toolExistingPath, "owner-truncate-control");
@@ -1637,9 +1656,11 @@ async function runImageProbe() {
 		// The peer probe proves the marker in a different Runtime state mount.
 		// The current container must neither read nor create files in that tree.
 		await assert.rejects(readFile(toolSiblingFile, "utf8"), { code: "ENOENT" });
+		setProbeStage("native-sandbox-host-start");
 		runtime = await launch(
 			deployment(origin, "/var/lib/agent-runtime/tool-probe"),
 		);
+		setProbeStage("native-sandbox-host-protection");
 		await observeHostProtection(await ownedChild(runtime.pid, "node"));
 		checks.push("host-protected-open-denied");
 		const processAccess = workspaceWrite === "available" ? {} : null;
@@ -1647,11 +1668,13 @@ async function runImageProbe() {
 			? ["shell", "apply-patch", "code-mode"]
 			: []) {
 			if (kind === "code-mode") {
+				setProbeStage("native-sandbox-host-restart");
 				await runtime.stop();
 				runtime = await launch(
 					deployment(origin, "/var/lib/agent-runtime/tool-probe"),
 				);
 			}
+			setProbeStage(`tool-probe-${kind}`);
 			toolProbeHostPid = await ownedChild(runtime.pid, "node");
 			toolProbeKind = kind;
 			toolProbePending = true;
@@ -1731,6 +1754,7 @@ async function runImageProbe() {
 							].every((marker) => output.includes(marker)))),
 			);
 		}
+		setProbeStage("native-sandbox-host-stop");
 		await runtime.stop();
 
 		setProbeStage("recursive-native-storage-redaction");
@@ -1885,6 +1909,7 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 							responseCode,
 							resultStatus,
 							isolationFileKind,
+							qualificationOutcome,
 							modelRequests: requests.length,
 						},
 			),
@@ -1898,6 +1923,9 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 			} catch {
 				child.kill("SIGKILL");
 			}
+			// A descendant can outlive the pipe owner during a failed stop.
+			child.stdout?.destroy();
+			child.stderr?.destroy();
 		}
 		model.closeAllConnections();
 		await new Promise((resolve) => model.close(resolve));

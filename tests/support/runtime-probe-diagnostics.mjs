@@ -24,6 +24,15 @@ const probeStages = new Set([
 	"model-cancellation-status",
 	"model-cancellation-restart",
 	"native-sandbox-tools",
+	"native-workspace-write-qualification",
+	"native-sandbox-controls",
+	"native-sandbox-host-start",
+	"native-sandbox-host-protection",
+	"native-sandbox-host-restart",
+	"native-sandbox-host-stop",
+	"tool-probe-shell",
+	"tool-probe-apply-patch",
+	"tool-probe-code-mode",
 	"recursive-native-storage-redaction",
 	"probe-cleanup",
 	// #3230：FileBridge origin 资格的固定阶段名。
@@ -68,6 +77,9 @@ const probeStages = new Set([
 		"extra-error",
 		"nested-error",
 		"credential-echo",
+		"tool-probe-shell",
+		"tool-probe-apply-patch",
+		"tool-probe-code-mode",
 	].flatMap((name) =>
 		["submit", "events", "status", "failure", "stream-failure"].map(
 			(suffix) => `${name}-${suffix}`,
@@ -126,6 +138,7 @@ export function safeRuntimeProbeFailure(stderr) {
 					"responseCode",
 					"resultStatus",
 					"isolationFileKind",
+					"qualificationOutcome",
 					"modelRequests",
 					"fileBridgeRequests",
 					"authenticated",
@@ -135,6 +148,17 @@ export function safeRuntimeProbeFailure(stderr) {
 		return;
 	const safe = { status: "failed" };
 	if (probeStages.has(value.stage)) safe.stage = value.stage;
+	if (
+		value.stage === "native-workspace-write-qualification" &&
+		[
+			"timeout",
+			"command-error",
+			"signal",
+			"unexpected-exit",
+			"unexpected-output",
+		].includes(value.qualificationOutcome)
+	)
+		safe.qualificationOutcome = value.qualificationOutcome;
 	if (typeof value.authenticated === "boolean")
 		safe.authenticated = value.authenticated;
 	if (
@@ -198,7 +222,15 @@ export function safeRuntimeProbeReport({ outcome, exitStatus, stderr }) {
 		} else details.push(line);
 	}
 	const failure = safeRuntimeProbeFailure(details.join("\n"));
-	return failure ? { ...report, ...JSON.parse(failure) } : report;
+	if (!failure) return report;
+	const diagnostic = JSON.parse(failure);
+	return {
+		...report,
+		...diagnostic,
+		...(report.stage && diagnostic.stage && report.stage !== diagnostic.stage
+			? { lastProgressStage: report.stage }
+			: {}),
+	};
 }
 
 export class ProbeStepFailure extends Error {
