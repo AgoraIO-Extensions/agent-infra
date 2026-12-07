@@ -918,6 +918,12 @@ export async function apiFixture(
 	api.on("upgrade", async (request, socket, head) => {
 		const [, resourceName, channel] =
 			/\/pods\/([^/]+)\/(exec|portforward)(?:\?|$)/u.exec(request.url) ?? [];
+		if (channel === "portforward") {
+			socket.on("error", (error) => {
+				if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
+				socket.destroy();
+			});
+		}
 		const verb = request.method === "GET" ? "get" : "create";
 		if (
 			!authorized({
@@ -942,12 +948,6 @@ export async function apiFixture(
 				"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
 			);
 			return;
-		}
-		if (channel === "portforward") {
-			socket.on("error", (error) => {
-				if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
-				socket.destroy();
-			});
 		}
 		if (channel === "portforward" && request.method === "POST") {
 			if (
