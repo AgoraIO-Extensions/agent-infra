@@ -13,8 +13,8 @@ if (
 	!kubeconfig || driver !== "codex" ||
 	!/^[a-z0-9][a-z0-9.-]*(?:\/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$/.test(image) ||
 	!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(namespace) ||
-	(runtimeClassName !== "" && (runtimeClassName.length > 253 || !/^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/.test(runtimeClassName)))
-) throw new Error("Set ACK_KUBECONFIG, ACK_RUNTIME_IMAGE to a manifest Digest and ACK_RUNTIME_DRIVER=codex; ACK_RUNTIME_CLASS must be a valid RuntimeClass name when set");
+	runtimeClassName.length > 253 || !/^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/.test(runtimeClassName)
+) throw new Error("Set ACK_KUBECONFIG, ACK_RUNTIME_IMAGE to a manifest Digest and ACK_RUNTIME_DRIVER=codex; ACK_RUNTIME_CLASS must be a valid RuntimeClass name");
 
 const placement = process.env.ACK_RUNTIME_PLACEMENT_FILE
 	? JSON.parse(readFileSync(process.env.ACK_RUNTIME_PLACEMENT_FILE, "utf8"))
@@ -29,8 +29,8 @@ const kubectl = (args, input, timeout = 190_000) => execFileSync(process.env.KUB
 ], { encoding: "utf8", input, timeout, stdio: ["pipe", "pipe", "pipe"] });
 let stage = "create";
 const facts = {};
-const scope = runtimeClassName ? "codex-native-namespace" : "codex-landlock-installation";
-console.log(JSON.stringify({ scope, probePod: name, ...(runtimeClassName ? { runtimeClassName } : {}) }));
+const scope = "codex-native-namespace";
+console.log(JSON.stringify({ scope, probePod: name, runtimeClassName }));
 try {
 	const pod = {
 		apiVersion: "v1", kind: "Pod",
@@ -38,7 +38,7 @@ try {
 		spec: {
 			restartPolicy: "Never", automountServiceAccountToken: false,
 			nodeSelector: placement.nodeSelector, tolerations: placement.tolerations,
-			...(runtimeClassName ? { runtimeClassName } : {}),
+			runtimeClassName,
 			imagePullSecrets: process.env.ACK_IMAGE_PULL_SECRET ? [{ name: process.env.ACK_IMAGE_PULL_SECRET }] : [],
 			securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: "RuntimeDefault" } },
 			containers: [{ name: "probe", image, command: ["/bin/sh", "-c", "sleep 180"],
@@ -51,7 +51,7 @@ try {
 	stage = "scheduling-and-pull";
 	kubectl(["wait", "--for=condition=Ready", `pod/${name}`, "--timeout=120s"]);
 	const createdPod = JSON.parse(kubectl(["get", "pod", name, "-o", "json"]));
-	if (createdPod.metadata.labels[ownershipLabel] !== owner || createdPod.spec.containers[0].image !== image || createdPod.spec.runtimeClassName !== (runtimeClassName || undefined))
+	if (createdPod.metadata.labels[ownershipLabel] !== owner || createdPod.spec.containers[0].image !== image || createdPod.spec.runtimeClassName !== runtimeClassName)
 		throw new Error("Probe ownership or image changed");
 	if (/^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/.test(createdPod.spec.nodeName ?? "")) facts.node = createdPod.spec.nodeName;
 	if (/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(createdPod.metadata.uid ?? "")) facts.podUid = createdPod.metadata.uid;
@@ -59,23 +59,16 @@ try {
 		const release = kubectl(["exec", name, "--", "uname", "-r"], undefined, 5_000).trim();
 		if (release.length <= 256 && /^\d+\.\d+\.\d+(?:[-+.][a-zA-Z0-9._+-]+)*$/.test(release)) facts.kernelRelease = release;
 	} catch {
-		// Kernel diagnostics must not replace the actual isolation installation.
+		// Kernel diagnostics must not replace the actual namespace probe.
 	}
-	stage = runtimeClassName ? "native-namespace" : "landlock-installation";
-	const command = runtimeClassName
-		? ["bwrap", "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "/bin/true"]
-		: ["setpriv", "--no-new-privs", "--landlock-access", "fs:ioctl-dev", "--", "/bin/true"];
-	kubectl(["exec", name, "--", ...command]);
+	stage = "native-namespace";
+	kubectl(["exec", name, "--", "bwrap", "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "/bin/true"]);
 	console.log(JSON.stringify({ status: "passed", scope, image, ...facts,
 		businessConversationVerified: false, networkIsolationVerified: false }));
 } catch (error) {
-	const landlockUnavailable = stage === "landlock-installation" && typeof error?.stderr === "string" &&
-		/(?:^|\n)(?:setpriv: )?landlock_create_ruleset failed: Function not implemented(?:\r?\n|$)/.test(error.stderr);
 	console.error(JSON.stringify({ status: "failed", stage, probePod: name, ...facts,
 		...(Number.isInteger(error?.status) ? { exitCode: error.status } : {}),
-		...(landlockUnavailable ? { reason: "landlock_unavailable" } : {}), hint: runtimeClassName
-		? "Check RuntimeClass handler/node pool, image pull and bwrap user/mount/pid namespace support; Pod health alone is insufficient"
-		: "Check scheduling/image pull, setpriv and enforceable Landlock ABI 5; Pod health alone is insufficient" }));
+		hint: "Check RuntimeClass handler/node pool, image pull and bwrap user/mount/pid namespace support; Pod health alone is insufficient" }));
 	process.exitCode = 1;
 } finally {
 	// A create request that timed out or lost its response may still have persisted the

@@ -6,7 +6,6 @@ import {
 	createCodexSessionExecutorBindingV1,
 	discoverRuntimeBrowserCapabilityV1,
 	registeredSessionPodToken,
-	requestCorePodAdmission,
 	selectProviderDeploymentBinding,
 	supportsPaseoSessionBrowser,
 } from "@agent-infra/agent-runtime";
@@ -258,7 +257,7 @@ function usesPaseoSdkRuntime(modelProjection: unknown): boolean {
 		return false;
 	return (
 		validateRuntimeModelProjectionV4(modelProjection).standardTemplateBinding
-			.transport !== undefined
+			.transport === "paseo-sdk-pod"
 	);
 }
 
@@ -436,7 +435,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 		workload.policy.connectionInstallationRevision !== undefined ||
 		workload.policy.connectionConsumerSnapshotsByAgent !== undefined ||
 		workload.policy.connectionInstallationRevisionsByAgent !== undefined;
-	const sessionTransport = async (
+	const sessionTransport = (
 		name: string,
 		namespace: string,
 		port: number,
@@ -444,7 +443,6 @@ export function createProductionConversationRuntimeResolverV2(options: {
 		nativeCore: boolean,
 		podUid: string | undefined,
 		registeredUid: string | undefined,
-		signal: AbortSignal,
 	) => {
 		const baseUrl = `http://${name}.${namespace}.svc:${port}`;
 		const key = sessionSandboxServiceTokenV1(
@@ -454,26 +452,14 @@ export function createProductionConversationRuntimeResolverV2(options: {
 		);
 		if (registeredUid !== undefined && registeredUid !== podUid)
 			throw new Error("Session target replaced");
-		if (!nativeCore)
-			return {
-				baseUrl,
-				// 独立 TLS OAuth listener 沿用已受理安装的原授权。
-				...(registeredUid ? { oauthServiceToken: key } : {}),
-				serviceToken: registeredUid
-					? registeredSessionPodToken(key, registeredUid)
-					: key,
-			};
-		if (!podUid) throw new Error("Missing Core Pod identity");
+		if (nativeCore) throw new Error("Runtime isolation mode is unavailable");
 		return {
 			baseUrl,
-			corePodAdmission: true as const,
-			serviceToken: await requestCorePodAdmission(
-				baseUrl,
-				key,
-				podUid,
-				workload.fetch ?? fetch,
-				signal,
-			),
+			// 独立 TLS OAuth listener 沿用已受理安装的原授权。
+			...(registeredUid ? { oauthServiceToken: key } : {}),
+			serviceToken: registeredUid
+				? registeredSessionPodToken(key, registeredUid)
+				: key,
 		};
 	};
 	async function archiveOwnerEnvironmentNames(
@@ -704,11 +690,12 @@ export function createProductionConversationRuntimeResolverV2(options: {
 							),
 						await archiveOwnerEnvironmentNames(allocation, sourceDeployment),
 					);
+					input.signal.throwIfAborted();
 					if (observed.status !== "ready")
 						throw new Error("Original Session resources are unavailable");
 					observedResources = observed.resources;
 				}
-				const target = await sessionTransport(
+				const target = sessionTransport(
 					service.name,
 					service.namespace,
 					sourceDeployment.service.port,
@@ -717,7 +704,6 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						!usesPaseoSdkRuntime(controlSource.modelProjection),
 					observedResources?.find((r) => r.kind === "Pod")?.uid,
 					input.registeredRuntime?.sessionPodUid,
-					input.signal,
 				);
 				return {
 					...target,
@@ -1068,7 +1054,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					if (observed.status !== "ready") throw new Error();
 					if (input.archiveRecovery) observedResources = observed.resources;
 				}
-				const target = await sessionTransport(
+				const target = sessionTransport(
 					service.name,
 					service.namespace,
 					deployment.service.port,
@@ -1081,7 +1067,6 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						),
 					observedResources?.find((r) => r.kind === "Pod")?.uid,
 					input.registeredRuntime?.sessionPodUid,
-					input.signal,
 				);
 				if (
 					sessionBrowser &&
@@ -1583,7 +1568,14 @@ export function createSessionSandboxResourceInputResolverV1(
 						corePlacement: workload.policy.agentWorkloadPlacement,
 					}
 				: {}),
-			...(install && runtime && templateBinding && !runtime.custom
+			...(install &&
+			runtime &&
+			templateBinding &&
+			!runtime.custom &&
+			(!requireCurrentTemplateTrust ||
+				runtime.driver !== "codex" ||
+				runtime.transport !== undefined ||
+				runtime.sessionExecutor)
 				? {
 						connectionInstallBootstrap: {
 							port: install.port,
@@ -2056,6 +2048,14 @@ function createSessionSandboxAllocationResolverV1(
 			requireCurrentTemplateTrust,
 			retainedTextOnly,
 		);
+		if (
+			selectedProvisioning &&
+			requireCurrentTemplateTrust &&
+			resource.runtime?.driver === "codex" &&
+			!resource.runtime.transport &&
+			!resource.runtime.sessionExecutor
+		)
+			throw new WorkloadKubernetesError("policy");
 		if (desiredState === "running" && requireCurrentTemplateTrust) {
 			let omitConnection = false;
 			if (resource.connectionInstallBootstrap) {
@@ -2801,22 +2801,10 @@ export function createProductionSessionSandboxReceiverV1(
 							),
 						);
 					if (
-						refreshed.status !== "unknown" &&
-						sameResourceSet &&
 						sourceAllocation.podController &&
-						sourceAllocation.runtime?.transport === undefined
-					) {
-						const pod = refreshed.resources.find((r) => r.kind === "Pod");
-						if (!pod || !sourceAllocation.runtime)
-							throw new WorkloadKubernetesError("conflict");
-						await requestCorePodAdmission(
-							`http://${sourceAllocation.serviceName}.${sourceAllocation.namespace}.svc:${sourceAllocation.containerPort}`,
-							sourceAllocation.runtime.serviceToken,
-							pod.uid,
-							workload.fetch ?? fetch,
-							signal,
-						);
-					}
+						sourceAllocation.runtime?.transport !== "paseo-sdk-pod"
+					)
+						throw new WorkloadKubernetesError("conflict");
 					if (refreshed.status !== "unknown" && sameResourceSet)
 						return {
 							status: "observed" as const,

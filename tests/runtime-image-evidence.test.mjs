@@ -54,13 +54,35 @@ const installation = (architecture) => ({
 	executableSha256: release.artifacts[architecture].executableSha256,
 });
 const evidence = {
-	schemaVersion: 1,
+	schemaVersion: 2,
 	status: "passed",
 	capability: "official-model-only",
+	containerBoundaryTools: {
+		environment: "docker",
+		mode: "container-boundary",
+		policy: "workspace-write",
+		status: "passed",
+	},
 	codexVersion: release.provenance.codexVersion,
 	installation: installation("amd64"),
 	configurationSchemaVersion: 2,
 	configVersion: "synthetic-active-v2",
+	processAccess: {
+		shell: {
+			hostCredentialAccess: "denied",
+			syntheticEnvironmentCanaryMatched: true,
+			syntheticPipeCanaryMatched: true,
+			modelLoopbackEnvironmentPermission: "permitted",
+			driverPipeLinkAccess: "permitted",
+		},
+		"code-mode": {
+			hostCredentialAccess: "denied",
+			syntheticEnvironmentCanaryMatched: true,
+			syntheticPipeCanaryMatched: true,
+			modelLoopbackEnvironmentPermission: "denied",
+			driverPipeLinkAccess: "denied",
+		},
+	},
 	checks: [
 		"configuration-fail-closed",
 		"native-active-default-model",
@@ -72,6 +94,7 @@ const evidence = {
 		"http-failures-redacted",
 		"stream-failures-redacted",
 		"cancellation-aborts-upstream",
+		"host-protected-open-denied",
 		"native-shell-sandboxed-within-conversation",
 		"native-code-mode-sandboxed-within-conversation",
 		"native-apply-patch-no-outside-effects",
@@ -101,6 +124,27 @@ test("runtime image evidence requires the complete pinned native probe", () => {
 		},
 		{ ...evidence, codexVersion: "other" },
 		{ ...evidence, configurationSchemaVersion: 1 },
+		{ ...evidence, processAccess: undefined },
+		{
+			...evidence,
+			processAccess: {
+				...evidence.processAccess,
+				shell: {
+					...evidence.processAccess.shell,
+					syntheticPipeCanaryMatched: false,
+				},
+			},
+		},
+		{
+			...evidence,
+			processAccess: {
+				...evidence.processAccess,
+				shell: {
+					...evidence.processAccess.shell,
+					hostCredentialAccess: "permitted",
+				},
+			},
+		},
 		{ ...evidence, checks: ["healthz"] },
 		{
 			...evidence,
@@ -319,12 +363,19 @@ if (args[0] === "image") {
  appendFileSync(${JSON.stringify(join(directory, "calls.jsonl"))}, JSON.stringify(args) + "\\n");
  writeFileSync(marker, "done");
  if (mutation === "pin-drift") appendFileSync(${JSON.stringify(join(directory, releasePath))}, " ");
- if (args.includes("--file-bridge-origin")) {
+ if (args.includes("--peer-hold")) {
+  console.log("d".repeat(64));
+ } else if (args.includes("--file-bridge-origin")) {
   const driver = args[args.indexOf("--file-bridge-origin") + 1];
   if (mutation === "file-bridge-failure") { console.error(JSON.stringify({ status: "failed", stage: "file-bridge-session-round-trip", httpStatus: 503, fileBridgeRequests: 2, startupCode: "synthetic-credential-do-not-log" })); process.exit(1); }
   console.log(JSON.stringify(syntheticFileBridgeResult(driver, { architecture: inspection.Architecture })));
  } else if (args.includes("--provenance-rejection")) console.log(JSON.stringify({status:"passed",check:"provenance-fail-closed"}));
  else console.log(JSON.stringify(${JSON.stringify(evidence)}));
+ } else if (args[0] === "exec" && args[1] === "d".repeat(64) && ["--peer-workspace", "--verify-peer-workspace"].includes(args.at(-1))) {
+ appendFileSync(${JSON.stringify(join(directory, "calls.jsonl"))}, JSON.stringify(args) + "\\n");
+ console.log(JSON.stringify({status:"passed",check:"peer-workspace"}));
+} else if (args[0] === "rm" && args[1] === "--force" && args[2] === "d".repeat(64)) {
+ appendFileSync(${JSON.stringify(join(directory, "calls.jsonl"))}, JSON.stringify(args) + "\\n");
 } else process.exit(1);
 `,
 	);
@@ -363,9 +414,17 @@ test("probe retains inspected image and Git tree identity with the complete offi
 		.map(JSON.parse);
 	// Codex model-only probe, provenance rejection, then one FileBridge origin
 	// qualification per Driver the shared RuntimeHost image carries.
-	assert.equal(calls.length, 6);
-	assert.ok(calls[1].includes("--provenance-rejection"));
-	for (const args of calls) {
+	assert.equal(calls.length, 10);
+	assert.deepEqual(
+		calls.slice(0, 5).map((args) => args[0]),
+		["run", "exec", "run", "exec", "rm"],
+	);
+	assert.ok(calls[0].includes("--peer-hold"));
+	assert.ok(calls[0].includes("--detach"));
+	assert.ok(calls[1].includes("--peer-workspace"));
+	assert.ok(calls[3].includes("--verify-peer-workspace"));
+	assert.ok(calls[5].includes("--provenance-rejection"));
+	for (const args of calls.filter((args) => args[0] === "run")) {
 		assert.ok(args.includes("--read-only"));
 		assert.ok(args.includes("--network=none"));
 		assert.ok(args.includes("--cap-drop=ALL"));
@@ -381,7 +440,7 @@ test("probe retains inspected image and Git tree identity with the complete offi
 			),
 		);
 	}
-	const bridges = calls.slice(2);
+	const bridges = calls.filter((args) => args.includes("--file-bridge-origin"));
 	assert.deepEqual(
 		bridges.map((args) => args[args.indexOf("--file-bridge-origin") + 1]),
 		["codex", "claude", "acp", "pi"],

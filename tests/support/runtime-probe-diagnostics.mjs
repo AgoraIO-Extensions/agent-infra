@@ -1,4 +1,5 @@
 const probeStages = new Set([
+	"orphan-process-reaping",
 	"model-substitute",
 	"provenance-rejection",
 	"entrypoint-configuration-rejections",
@@ -22,7 +23,20 @@ const probeStages = new Set([
 	"model-cancellation-result",
 	"model-cancellation-status",
 	"model-cancellation-restart",
+	"native-sandbox-tools",
+	"native-workspace-write-qualification",
+	"native-sandbox-controls",
+	"native-sandbox-host-start",
+	"native-sandbox-host-identity",
+	"native-sandbox-host-protection",
+	"native-sandbox-host-liveness",
+	"native-sandbox-host-restart",
+	"native-sandbox-host-stop",
+	"tool-probe-shell",
+	"tool-probe-apply-patch",
+	"tool-probe-code-mode",
 	"recursive-native-storage-redaction",
+	"probe-cleanup",
 	// #3230：FileBridge origin 资格的固定阶段名。
 	"file-bridge-origin",
 	"file-bridge-origin-resolution",
@@ -65,12 +79,16 @@ const probeStages = new Set([
 		"extra-error",
 		"nested-error",
 		"credential-echo",
+		"tool-probe-shell",
+		"tool-probe-apply-patch",
+		"tool-probe-code-mode",
 	].flatMap((name) =>
 		["submit", "events", "status", "failure", "stream-failure"].map(
 			(suffix) => `${name}-${suffix}`,
 		),
 	),
 ]);
+const progressPrefix = "RUNTIME_PROBE_STAGE ";
 const probeCodes = new Set([
 	"RUNTIME_CONFIGURATION_INVALID",
 	"RUNTIME_CODEX_CONFIGURATION_INVALID",
@@ -122,6 +140,7 @@ export function safeRuntimeProbeFailure(stderr) {
 					"responseCode",
 					"resultStatus",
 					"isolationFileKind",
+					"qualificationOutcome",
 					"modelRequests",
 					"fileBridgeRequests",
 					"authenticated",
@@ -131,6 +150,17 @@ export function safeRuntimeProbeFailure(stderr) {
 		return;
 	const safe = { status: "failed" };
 	if (probeStages.has(value.stage)) safe.stage = value.stage;
+	if (
+		value.stage === "native-workspace-write-qualification" &&
+		[
+			"timeout",
+			"command-error",
+			"signal",
+			"unexpected-exit",
+			"unexpected-output",
+		].includes(value.qualificationOutcome)
+	)
+		safe.qualificationOutcome = value.qualificationOutcome;
 	if (typeof value.authenticated === "boolean")
 		safe.authenticated = value.authenticated;
 	if (
@@ -167,6 +197,42 @@ export function safeRuntimeProbeFailure(stderr) {
 	)
 		safe.isolationFileKind = value.isolationFileKind;
 	return JSON.stringify(safe);
+}
+
+export function runtimeProbeProgressRecord(stage) {
+	if (probeStages.has(stage)) return `${progressPrefix}${stage}`;
+}
+
+export function safeRuntimeProbeReport({ outcome, exitStatus, stderr }) {
+	const report = {};
+	if (["timeout", "startup", "signal", "exit"].includes(outcome))
+		report.runnerOutcome = outcome;
+	if (
+		outcome === "exit" &&
+		Number.isInteger(exitStatus) &&
+		exitStatus > 0 &&
+		exitStatus <= 255
+	)
+		report.exitStatus = exitStatus;
+	if (typeof stderr !== "string" || Buffer.byteLength(stderr) > 16384)
+		return report;
+	const details = [];
+	for (const line of stderr.trim().split("\n")) {
+		if (line.startsWith(progressPrefix)) {
+			const stage = line.slice(progressPrefix.length);
+			if (probeStages.has(stage)) report.stage = stage;
+		} else details.push(line);
+	}
+	const failure = safeRuntimeProbeFailure(details.join("\n"));
+	if (!failure) return report;
+	const diagnostic = JSON.parse(failure);
+	return {
+		...report,
+		...diagnostic,
+		...(report.stage && diagnostic.stage && report.stage !== diagnostic.stage
+			? { lastProgressStage: report.stage }
+			: {}),
+	};
 }
 
 export class ProbeStepFailure extends Error {

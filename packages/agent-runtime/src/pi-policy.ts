@@ -13,7 +13,6 @@ import {
 	type ReadOperations,
 } from "@earendil-works/pi-coding-agent";
 import { createPiWorkspaceReadTool } from "./pi-image-read.js";
-import { createPiNativeShellTool } from "./pi-shell.js";
 import {
 	piProjectReadTitle,
 	piPublishedReadPath,
@@ -306,7 +305,6 @@ export default async function piWorkspacePolicy(pi: ExtensionAPI) {
 	if (!workspace) throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	const memory = join(workspace, ".memory");
 	const tools = createPiWorkspaceTools(workspace);
-	const shell = await createPiNativeShellTool(workspace);
 	const connectionMcp = piConnectionMcpConfiguration();
 	const browserMcp = piBrowserMcpConfiguration();
 	if (process.env.AGENT_INFRA_PI_PROJECT_INSTRUCTIONS === "true") {
@@ -342,7 +340,6 @@ export default async function piWorkspacePolicy(pi: ExtensionAPI) {
 	pi.registerTool(tools.find);
 	pi.registerTool(tools.grep);
 	pi.registerTool(tools.ls);
-	if (shell) pi.registerTool(shell);
 	if (connectionMcp)
 		pi.registerMcpServer("agent-infra-connection", connectionMcp);
 	if (browserMcp) pi.registerMcpServer("agent-infra-browser", browserMcp);

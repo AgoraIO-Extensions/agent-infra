@@ -1,7 +1,6 @@
 import type { KeyObject } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
-import { hasCorePodAdmissionSendMargin } from "@agent-infra/agent-runtime";
 import type { ApprovedConnectionConsumerTargetV1 } from "@agent-infra/contracts/connection-consumer-profile";
 import type {
 	RuntimeBrowserHandoffRequestV3,
@@ -227,7 +226,6 @@ export interface ConversationRuntimeOptionsV2 {
 		readonly archiveRecovery?: true;
 	}) => Promise<{
 		readonly baseUrl: string;
-		readonly corePodAdmission?: true;
 		readonly archiveTarget?: ConversationArchiveTargetProofV1;
 		readonly sessionBrowserFacts?: true;
 		readonly oauthServiceToken?: string;
@@ -1209,18 +1207,6 @@ export function createConversationRuntimeV2(
 		const claim = prepared.context.claim;
 		return createWorkerRuntimeHostClientV4({
 			...prepared.target,
-			...(prepared.target.corePodAdmission
-				? {
-						assertCoreAdmissionSendMargin: () => {
-							if (!hasCorePodAdmissionSendMargin(prepared.target.serviceToken))
-								throw new ConversationRuntimeHostError(
-									"RUNTIME_UNAVAILABLE",
-									true,
-									{ notSent: true },
-								);
-						},
-					}
-				: {}),
 			nativeToolTemplate: prepared.nativeToolTemplate,
 			fetch: options.fetch,
 			verifyGrant: signV4.verify,

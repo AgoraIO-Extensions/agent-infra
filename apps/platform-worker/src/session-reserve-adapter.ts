@@ -32,6 +32,7 @@ import {
 } from "./kubernetes-runtime-comparison.js";
 import { createSessionReserveExecutorOperationsV1 } from "./session-reserve-executor-adapter.js";
 import {
+	assertSessionSandboxRuntimeForCreateV1,
 	hasSessionSandboxIdentityV1,
 	type SessionSandboxResourceInputV1,
 	sessionSandboxExecutorReserveResourcesV1,
@@ -539,6 +540,7 @@ function assembleReserveAdapter(
 				claim.deliveryFence < 1
 			)
 				throw new WorkloadKubernetesError("conflict");
+			assertSessionSandboxRuntimeForCreateV1(inputFor(claim));
 			const expected = (await render(claim)).find(
 				(entry) => entry.kind === object.kind,
 			);

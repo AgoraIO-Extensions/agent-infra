@@ -84,6 +84,11 @@ async function fixture(t) {
 			runtimeServiceTokenFile: material,
 			relayKeyFile: material,
 			expectedResourceLimits: { cpu: "1", memory: "2Gi" },
+			resourceProfileRef: "native-fixture",
+			storageClassName: "disk",
+			storageSize: "20Gi",
+			modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+			dnsEgress: [{ ip: "192.0.2.2" }],
 			placement: { nodeSelector: { type: "virtual-kubelet" } },
 		});
 		jobs.push(file);
