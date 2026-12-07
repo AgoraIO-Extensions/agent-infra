@@ -1267,7 +1267,7 @@ async function assembleConnectionInstallReceiver(
 		// installation's Host copies erased. An unconfirmed revoke never gets here.
 		if (body.command === "revoke") await eraseRevokedInstallation(template);
 		const confirmed = await readbackOutcome(
-			body.command === "prepare" && receipt
+			receipt
 				? { ...readbackInput, purpose: "registration_result" }
 				: readbackInput,
 		);

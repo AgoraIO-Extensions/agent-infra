@@ -4,6 +4,7 @@ import {
 	resolveApprovedConnectionSystemAccessV1,
 } from "@agent-infra/contracts/connection-consumer-profile";
 import {
+	type ConnectionInstallReadbackRequestV1,
 	type ConnectionManualConfirmCandidateV1,
 	type ConnectionRegistrationReceiptV1,
 	type ConnectionRegistrationTemplateV1,
@@ -5057,22 +5058,95 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 		expect((await begin("bob", "bob")).status).toBe("awaiting_confirmation");
 	});
 
-	it.each([false, true])(
-		"separates the original registration result from prepare admission after expiry (swept=%s)",
-		async (swept) => {
+	it.each([
+		["prepare", false],
+		["prepare", true],
+		["status", false],
+		["status", true],
+	] as const)(
+		"separates the original registration result from %s admission after expiry (swept=%s)",
+		async (command, swept) => {
 			const run = await prepareDelivered();
-			expect(await manual.readback(run.commandReadback)).toBe("allowed");
+			let readback: ConnectionInstallReadbackRequestV1 = run.commandReadback;
+			if (command === "status") {
+				expect(
+					await manual.settleRegistration({
+						commandId: run.prepare.item.commandId,
+						attemptId: run.prepare.attemptId,
+						attemptOwner: "worker-a",
+						command: "prepare",
+						authorizationId: run.authorizationId,
+					}),
+				).toBe("unknown");
+				await use.executeInstallation({
+					userId: "alice",
+					identityRevision: "identity-r1",
+					command: "status",
+					authorizationId: run.authorizationId,
+					requestId: "request",
+					traceId: "trace",
+				});
+				const status = await claimFirst("status");
+				const attempt = {
+					commandId: status.item.commandId,
+					attemptId: status.attemptId,
+					attemptOwner: "worker-a",
+					command,
+				};
+				const digest = connectionInstallCommandDigestV1({
+					schemaVersion: 1,
+					...attempt,
+					template: run.template,
+					registrationKey: run.registrationKey,
+					supplyAttemptId: run.supplyAttemptId,
+				});
+				expect(
+					await manual.commitDelivery({
+						...attempt,
+						authorizationId: run.authorizationId,
+						deliveryDigest: digest,
+					}),
+				).toBe(true);
+				readback = {
+					...readback,
+					command: {
+						...attempt,
+						requestDigest: digest,
+						registrationKeyHash: run.template.registration.registrationKeyHash,
+					},
+				};
+			}
+			expect(await manual.readback(readback)).toBe("allowed");
 			await expireAlicePin();
 			if (swept) await admin.sweep();
-			expect(await manual.readback(run.commandReadback)).toBe("denied");
+			expect(await manual.readback(readback)).toBe("denied");
+			const result = {
+				...readback,
+				purpose: "registration_result" as const,
+			};
+			const originalAttempt = readback.command;
+			if (!originalAttempt) throw new Error("missing original command");
 			expect(
 				await manual.readback({
-					...run.commandReadback,
-					purpose: "registration_result",
+					...result,
+					command: { ...originalAttempt, requestDigest: "0".repeat(64) },
 				}),
-			).toBe("allowed");
+			).toBe("denied");
+			expect(await manual.readback(result)).toBe("allowed");
 			const receipt = receiptFor(run.template, run.registrationKey);
-			expect(await settlePrepared(run, receipt)).toBe("unknown");
+			expect(
+				await manual.settleRegistration({
+					...originalAttempt,
+					command,
+					authorizationId: run.authorizationId,
+					response: {
+						schemaVersion: 1,
+						outcome: "registered",
+						commandId: originalAttempt.commandId,
+						receipt,
+					},
+				}),
+			).toBe("unknown");
 			const [installation] =
 				await client`select client_id, instance_id, registration_state, revoke_state from platform.connection_manual_installations where authorization_id=${run.authorizationId}`;
 			expect(installation).toMatchObject({
@@ -5085,6 +5159,7 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 				await client`select command from platform.connection_installation_commands where authorization_id=${run.authorizationId} and command in ('begin','revoke')`,
 			).toEqual([{ command: "revoke" }]);
 		},
+		15_000,
 	);
 
 	it("compensates the original client when the pin expires during the settlement write", async () => {
@@ -5430,6 +5505,107 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 		await admin.sweep();
 		expect(await pinOf("alice")).toMatchObject({ released: true });
 	});
+
+	it.each(["rejected", "unknown"] as const)(
+		"settles release after reauthorization expiry according to the prepare outcome (%s)",
+		async (outcome) => {
+			const old = await pinned();
+			await finish(old);
+			const pin = await pinOf("alice");
+			expect(await admin.requestRelease(record(pin?.id, 1))).toMatchObject({
+				outcome: "recorded",
+			});
+			const fresh = await prepareDelivered("alice", "b");
+			const commandId = fresh.prepare.item.commandId;
+			expect(
+				await manual.settleRegistration({
+					commandId,
+					attemptId: fresh.prepare.attemptId,
+					attemptOwner: "worker-a",
+					command: "prepare",
+					authorizationId: fresh.authorizationId,
+					...(outcome === "rejected"
+						? { response: { schemaVersion: 1, outcome, commandId } }
+						: {}),
+				}),
+			).toBe(outcome === "rejected" ? "failed" : "unknown");
+			expect(await revoke(old)).toBe("revoked");
+			await client`update platform.connection_installation_authorizations
+				set expires_at=clock_timestamp()-interval '1 millisecond' where id=${fresh.authorizationId}`;
+			await manual.listPending(1, []);
+			await admin.sweep();
+			const [row] =
+				await client`select a.status, m.registration_state, m.revoke_state
+				from platform.connection_installation_authorizations a
+				join platform.connection_manual_installations m on m.authorization_id=a.id
+				where a.id=${fresh.authorizationId}`;
+			expect(row).toEqual({
+				status: outcome === "rejected" ? "expired" : "preparing",
+				registration_state: outcome === "rejected" ? "failed" : "unknown",
+				revoke_state: "not_required",
+			});
+			expect(await pinOf("alice")).toMatchObject({
+				released: outcome === "rejected",
+			});
+		},
+		15_000,
+	);
+
+	it.each([
+		"result after sweep",
+		"result before sweep",
+		"lost attempt",
+	] as const)(
+		"settles in-flight supply at reauthorization expiry without rewriting the terminal record (%s)",
+		async (scenario) => {
+			await expireAlicePin();
+			const fresh = await fixSupply();
+			const attempt = {
+				commandId: fresh.prepare.item.commandId,
+				attemptId: fresh.prepare.attemptId,
+				attemptOwner: "worker-a",
+				command: "prepare" as const,
+				authorizationId: fresh.authorizationId,
+				supplyAttemptId: fresh.supplyAttemptId,
+			};
+			await client`update platform.connection_installation_authorizations
+				set expires_at=clock_timestamp()-interval '1 millisecond' where id=${fresh.authorizationId}`;
+			const expireAttempt =
+				() => client`update platform.connection_installation_commands
+				set attempt_expires_at=clock_timestamp()-interval '1 millisecond' where id=${attempt.commandId}`;
+			if (scenario === "lost attempt") await expireAttempt();
+			if (scenario === "result before sweep") {
+				expect(
+					await manual.settleSupply({ ...attempt, outcome: "confirmed" }),
+				).toBe(false);
+			}
+			await manual.listPending(1, []);
+			const installation = async () =>
+				(
+					await client`select a.status, m.supply_state,
+				m.registration_state, m.revoke_state, m.revision from platform.connection_manual_installations m
+				join platform.connection_installation_authorizations a on a.id=m.authorization_id
+				where a.id=${fresh.authorizationId}`
+				)[0];
+			const terminal = await installation();
+			expect(terminal).toMatchObject({
+				status: "expired",
+				supply_state: "unknown",
+				registration_state: "closed",
+				revoke_state: "not_required",
+			});
+			if (scenario === "result after sweep") {
+				expect(
+					await manual.settleSupply({ ...attempt, outcome: "confirmed" }),
+				).toBe(false);
+				await expireAttempt();
+			}
+			await manual.listPending(1, []);
+			await manual.listPending(1, []);
+			expect(await installation()).toEqual(terminal);
+		},
+		15_000,
+	);
 
 	it("keeps the pin while a revoke result is unknown and never re-sends it", async () => {
 		const flow = await pinned();

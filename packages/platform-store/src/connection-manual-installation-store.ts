@@ -299,27 +299,27 @@ export class PostgresConnectionManualInstallationStoreV1 {
 	}
 
 	/**
-	 * Close manual authorizations whose delivery deadline has passed. A lost
-	 * supply stays unknown forever once the authorization can no longer be
-	 * recovered. A fresh prepare that never sent is closed without a revoke.
-	 * A registered client uses the original key's revoke command.
+	 * Close expired authorizations. For a fresh reauthorization, the prepare
+	 * delivery commit distinguishes remote registration from Host-only supply.
+	 * A lost supply remains unknown even if registration is known to be unsent.
 	 */
 	async #expireManualInstallations() {
 		await this.#transaction(async (tx) => {
 			const expiredPreparations = await tx.execute(sql`
-				select a.id, m.supply_state
+				select a.id
 				from platform.connection_installation_authorizations a
 				join platform.connection_manual_installations m on m.authorization_id=a.id
 				where a.status='preparing' and a.expires_at <= clock_timestamp()
-					and m.registration_state='pending'
-					and (m.supply_state='unknown' or (m.reauthorization is not null and not exists (
-						select 1 from platform.connection_installation_commands c
-						where c.authorization_id=a.id and c.command='prepare'
-							and (c.delivery_digest is not null or c.status in ('sending','unknown','completed')))))
+					and ((m.reauthorization is null and m.registration_state='pending' and m.supply_state='unknown')
+						or (m.reauthorization is not null and (m.registration_state='failed'
+							or (m.registration_state='pending' and not exists (
+								select 1 from platform.connection_installation_commands c
+								where c.authorization_id=a.id and c.command='prepare'
+									and (c.delivery_digest is not null or c.status in ('sending','completed')))))))
 				order by a.id limit 64
 				for update of a, m skip locked
 			`);
-			for (const { id, supply_state } of expiredPreparations) {
+			for (const { id } of expiredPreparations) {
 				const authorizationId = id as string;
 				await tx.execute(sql`
 					update platform.connection_installation_authorizations
@@ -328,9 +328,11 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				`);
 				await tx.execute(sql`
 					update platform.connection_manual_installations
-					set registration_state=${supply_state === "unknown" ? "unknown" : "closed"},
+					set registration_state=case when registration_state='failed' then 'failed'
+							when reauthorization is null then 'unknown' else 'closed' end,
+						supply_state=case when supply_state='sending' then 'unknown' else supply_state end,
 						revision=revision+1, updated_at=clock_timestamp()
-					where authorization_id=${authorizationId} and registration_state='pending'
+					where authorization_id=${authorizationId}
 				`);
 				await tx.execute(sql`
 					update platform.connection_installation_commands
@@ -2463,10 +2465,11 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				 * rechecked at the database clock. Only the template's own claim and
 				 * fence count; another live claim of the same Execution never does.
 				 */
+				const registrationResult = request.purpose === "registration_result";
 				const permit = async (commandId?: string) => {
-					// Compensation and results of an already-sent prepare cannot open a new installation.
+					// Compensation and already-sent registration results only resolve the original attempt.
 					const cleanup =
-						request.purpose === "registration_result" ||
+						registrationResult ||
 						request.command?.command === "revoke" ||
 						(request.purpose === "supply" && row.revoke_state === "sending");
 					if (!cleanup)
@@ -2502,8 +2505,9 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				const command = request.command;
 				if (
 					!command ||
-					(request.purpose === "registration_result" &&
-						command.command !== "prepare")
+					(registrationResult &&
+						command.command !== "prepare" &&
+						command.command !== "status")
 				)
 					return "denied";
 				const supplyStatus = command.command === "supply_status";
@@ -2531,20 +2535,16 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				const allowed = () => permit(command.commandId);
 				switch (command.command) {
 					case "prepare":
+					case "status":
 						return (row.status === "preparing" ||
-							(request.purpose === "registration_result" &&
-								row.status === "revoked")) &&
-							row.registration_state === "sending"
+							(registrationResult && row.status === "revoked")) &&
+							row.registration_state ===
+								(command.command === "prepare" ? "sending" : "unknown")
 							? allowed()
 							: "denied";
 					case "supply_status":
 						return row.status === "preparing" &&
 							row.registration_state === "pending"
-							? allowed()
-							: "denied";
-					case "status":
-						return row.status === "preparing" &&
-							row.registration_state === "unknown"
 							? allowed()
 							: "denied";
 					case "revoke":
