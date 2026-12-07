@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { github } from "./pr-gate-receipt.mjs";
+import { completeListing, github } from "./pr-gate-receipt.mjs";
 import { previewArtifactReader } from "./preview-artifact.ts";
 
 export function queueState(run, reasons = []) {
@@ -77,7 +77,10 @@ export function errorCodes(text = "") {
 
 function targetRuns(target, api) {
 	const file = target === "production" ? "deploy-production.yml" : "deploy-preview.yml";
-	const runs = api(`actions/workflows/${file}/runs?branch=main&per_page=30`).workflow_runs;
+	const pages = api(`actions/workflows/${file}/runs?branch=main&per_page=100`, ["--paginate", "--slurp"]);
+	const runs = completeListing(pages, "workflow_runs", "Deployment workflow run listing is incomplete");
+	// GitHub caps branch-filtered searches at 1,000; a full window cannot prove completeness.
+	assert(runs.length < 1_000, "Deployment workflow run listing reached GitHub's 1,000-result limit");
 	return runs
 		.filter((run) => target === "production" || run.display_title?.startsWith(`deploy-preview | ${target} |`))
 		.filter((run) => WRITE_COMMAND.test(run.display_title ?? ""));

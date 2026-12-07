@@ -18,6 +18,22 @@ const run = (
 	created_at,
 });
 
+function workflowRuns(path, options, runs) {
+	const query = new URLSearchParams(path.split("?")[1]);
+	assert.equal(query.get("branch"), "main");
+	const perPage = Number(query.get("per_page"));
+	const page = (offset) => ({
+		total_count: runs.length,
+		workflow_runs: runs.slice(offset, offset + perPage),
+	});
+	if (!options.includes("--paginate") || !options.includes("--slurp"))
+		return page(0);
+	return Array.from(
+		{ length: Math.max(1, Math.ceil(runs.length / perPage)) },
+		(_, index) => page(index * perPage),
+	);
+}
+
 function fakeApi({
 	production = [],
 	preview = [],
@@ -26,11 +42,11 @@ function fakeApi({
 	pulls = [],
 	jobs = [],
 } = {}) {
-	return (path) => {
+	return (path, options = []) => {
 		if (path.startsWith("actions/workflows/deploy-production.yml/runs"))
-			return { workflow_runs: production };
+			return workflowRuns(path, options, production);
 		if (path.startsWith("actions/workflows/deploy-preview.yml/runs"))
-			return { workflow_runs: preview };
+			return workflowRuns(path, options, preview);
 		if (path.startsWith("actions/workflows/publish-images.yml/runs"))
 			return { workflow_runs: publish };
 		if (path.startsWith("actions/workflows/mirror-images.yml/runs"))
@@ -294,5 +310,116 @@ test("the last successful deploy reports the version and source its receipt reco
 	assert.deepEqual(
 		targetStatus("p1", { api: fakeApi(), receipts: noReceipts, now }).deployed,
 		{ unknown: "没有成功的 deploy 运行" },
+	);
+});
+
+function readOnlyHistory(title) {
+	return Array.from({ length: 100 }, (_, index) =>
+		run(200 - index, title, "completed", "success"),
+	);
+}
+
+test("production finds failed writes and the successful deploy receipt after read-only pages", () => {
+	const failed = {
+		...run(11, "deploy-production | v0.4.2 | deploy", "completed", "failure"),
+		run_attempt: 2,
+	};
+	const deployed = {
+		...run(10, "deploy-production | v0.4.1 | deploy", "completed", "success"),
+		run_attempt: 3,
+	};
+	const api = fakeApi({
+		production: [
+			...readOnlyHistory("deploy-production | status"),
+			failed,
+			deployed,
+		],
+	});
+	const sourceSha = "a".repeat(40);
+	const result = targetStatus("production", {
+		api: (path, options) => {
+			if (path.startsWith("actions/runs/11/attempts/2/jobs?"))
+				return [{ jobs: [{ id: 15, name: "Apply", conclusion: "failure" }] }];
+			return api(path, options);
+		},
+		logs: () => "DEPLOY_STEP_FAILED",
+		receipts: {
+			read: (id, name, member) => {
+				assert.deepEqual(
+					[id, name, member],
+					[10, "deploy-apply-receipt-3", "deploy-receipt.json"],
+				);
+				return JSON.stringify({ passed: true, version: "v0.4.1", sourceSha });
+			},
+		},
+		now,
+	});
+	assert.equal(result.status, "chain-failed");
+	assert.deepEqual(result.lastWrite, { run: 11, conclusion: "failure" });
+	assert.deepEqual(result.failure.codes, ["DEPLOY_STEP_FAILED"]);
+	assert.deepEqual(result.deployed, {
+		run: 10,
+		version: "v0.4.1",
+		sourceSha,
+		receipt: "deploy-apply-receipt-3",
+	});
+});
+
+test("preview finds later queued and running writes for the requested slot", () => {
+	const api = fakeApi({
+		preview: [
+			...readOnlyHistory("deploy-preview | p1 | status"),
+			run(11, "deploy-preview | p2 | deploy", "in_progress", null),
+			run(10, "deploy-preview | p1 | deploy", "queued", null),
+		],
+	});
+	const read = (slot) => targetStatus(slot, { api, receipts: noReceipts, now });
+	const p1 = read("p1");
+	assert.equal(p1.status, "queued");
+	assert.deepEqual(
+		p1.active.map(({ run, state }) => [run, state]),
+		[[10, "queued"]],
+	);
+	const p2 = read("p2");
+	assert.equal(p2.status, "running");
+	assert.deepEqual(
+		p2.active.map(({ run, state }) => [run, state]),
+		[[11, "running"]],
+	);
+});
+
+test("a failed or incomplete later page prevents an idle status", () => {
+	const api = fakeApi({
+		production: [
+			...readOnlyHistory("deploy-production | status"),
+			run(10, "deploy-production | v0.4.1 | deploy", "queued", null),
+		],
+	});
+	const read = (afterFirstPage) =>
+		targetStatus("production", {
+			api: (path, options) => {
+				const pages = api(path, options);
+				if (
+					path.startsWith("actions/workflows/deploy-production.yml/runs") &&
+					Array.isArray(pages) &&
+					pages.length > 1
+				)
+					return afterFirstPage(pages[0]);
+				return pages;
+			},
+			receipts: noReceipts,
+			now,
+		});
+	const pageError = new Error("GitHub workflow runs page 2 failed");
+	assert.throws(
+		() =>
+			read(() => {
+				throw pageError;
+			}),
+		pageError,
+	);
+	assert.throws(
+		() => read((firstPage) => [firstPage]),
+		/Deployment workflow run listing is incomplete/,
 	);
 });

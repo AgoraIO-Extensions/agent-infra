@@ -32,7 +32,7 @@ function readJobs(run, api) {
   return completeListing(pages, "jobs", "Latest Actions jobs listing is incomplete");
 }
 
-function completeListing(pages, key, message) {
+export function completeListing(pages, key, message) {
   assert(Array.isArray(pages) && pages.length > 0 && pages.every(page => Array.isArray(page?.[key])), message);
   const items = pages.flatMap(page => page[key]);
   assert(pages.every(page => page.total_count === items.length) && new Set(items.map(item => item.id)).size === items.length, message);
