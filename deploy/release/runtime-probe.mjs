@@ -9,7 +9,10 @@ import {
 	fileBridgeProbeOrigin,
 	fileBridgeProbeRequiredChecks,
 } from "../../tests/support/runtime-file-bridge-probe.mjs";
-import { safeRuntimeProbeFailure } from "../../tests/support/runtime-probe-diagnostics.mjs";
+import {
+	safeRuntimeProbeFailure,
+	safeRuntimeProbeReport,
+} from "../../tests/support/runtime-probe-diagnostics.mjs";
 export { safeRuntimeProbeFailure } from "../../tests/support/runtime-probe-diagnostics.mjs";
 
 import { runCommand } from "./run-command.mjs";
@@ -523,12 +526,10 @@ export async function probeRuntimeImage({
 			],
 			"Native Codex HTTP/SSE image probe",
 			180_000,
-			(stderr) => {
-				const detail = safeRuntimeProbeFailure(stderr);
-				if (detail)
-					throw new RuntimeProbeFailure(
-						`Native Codex HTTP/SSE image probe failed: ${detail}`,
-					);
+			(_stderr, failure) => {
+				throw new RuntimeProbeFailure(
+					`Native Codex HTTP/SSE image probe failed: ${JSON.stringify(safeRuntimeProbeReport(failure))}`,
+				);
 			},
 		);
 	const peerId = run([], ["--peer-hold"], true);
@@ -543,17 +544,18 @@ export async function probeRuntimeImage({
 			throw new Error("Independent Runtime workspace probe failed");
 	};
 	let result;
+	let stage = "peer-workspace";
 	try {
 		checkPeer("--peer-workspace");
-		result = validateRuntimeProbe(
-			JSON.parse(run()),
-			releaseBytes,
-			inspection.Architecture,
-		);
+		stage = "native-http-sse-run";
+		const nativeOutput = run([], ["--report-progress"]);
+		stage = "native-evidence-validation";
+		result = validateRuntimeProbe(JSON.parse(nativeOutput), releaseBytes, inspection.Architecture);
+		stage = "peer-workspace-readback";
 		checkPeer("--verify-peer-workspace");
 	} catch (error) {
 		if (error instanceof RuntimeProbeFailure) throw error;
-		throw new Error("Native Codex HTTP/SSE image probe failed");
+		throw new Error(`Native Codex HTTP/SSE image probe failed: ${stage}`);
 	} finally {
 		command(["rm", "--force", peerId], "Independent Runtime workspace cleanup");
 	}

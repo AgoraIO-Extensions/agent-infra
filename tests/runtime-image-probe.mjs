@@ -26,6 +26,7 @@ import { runFileBridgeOriginProbe } from "./support/runtime-file-bridge-probe.mj
 import {
 	ProbeStepFailure,
 	probeStep as runProbeStep,
+	runtimeProbeProgressRecord,
 } from "./support/runtime-probe-diagnostics.mjs";
 
 const probeStep = (name, operation, details = () => ({})) =>
@@ -71,6 +72,13 @@ let responseCode;
 let resultStatus;
 let isolationFileKind;
 const checks = [];
+
+function setProbeStage(next) {
+	stage = next;
+	if (process.argv[2] !== "--report-progress") return;
+	const record = runtimeProbeProgressRecord(stage);
+	if (record) console.error(record);
+}
 
 function check(name, condition) {
 	assert.ok(condition);
@@ -1144,9 +1152,9 @@ assert(!existsSync('/proc/' + pid));`,
 }
 
 async function runImageProbe() {
-	stage = "orphan-process-reaping";
+	setProbeStage("orphan-process-reaping");
 	verifyRuntimeOrphanReaping();
-	stage = "model-substitute";
+	setProbeStage("model-substitute");
 	runtimeRequest = createRuntimeProbeTransport({
 		serviceDnsName: runtimeServiceDnsName,
 	});
@@ -1179,14 +1187,14 @@ async function runImageProbe() {
 	await writeFile("/tmp/personal/config.toml", personalConfig);
 	const env = deployment(origin, "/var/lib/agent-runtime/success");
 	if (process.argv[2] === "--provenance-rejection") {
-		stage = "provenance-rejection";
+		setProbeStage("provenance-rejection");
 		await launch(env, "RUNTIME_CODEX_PROVENANCE_MISMATCH");
 		assert.equal(requests.length, 0);
 		console.info(
 			JSON.stringify({ status: "passed", check: "provenance-fail-closed" }),
 		);
 	} else {
-		stage = "entrypoint-configuration-rejections";
+		setProbeStage("entrypoint-configuration-rejections");
 		for (const patch of [
 			{ AGENT_INFRA_RUNTIME_DRIVER: "arbitrary-driver" },
 			{ AGENT_INFRA_RUNTIME_ISOLATION_MODE: "" },
@@ -1197,7 +1205,7 @@ async function runImageProbe() {
 		])
 			await launch({ ...env, ...patch }, "RUNTIME_CONFIGURATION_INVALID");
 		checks.push("configuration-fail-closed");
-		stage = "default-turn";
+		setProbeStage("default-turn");
 		let runtime = await launch(env);
 		const observedConfigVersion = runtime.configVersion;
 		const defaultTurn = await turn("default");
@@ -1212,7 +1220,7 @@ async function runImageProbe() {
 				!requests[0].claimsGpt5 &&
 				requests[0].input,
 		);
-		stage = "execution-selection";
+		setProbeStage("execution-selection");
 		const selected = await submitTurn(
 			"selected",
 			{
@@ -1261,7 +1269,7 @@ async function runImageProbe() {
 			"selection-conflict",
 			conflicting.status === 409 && requests.length === 2,
 		);
-		stage = "grant-rejections";
+		setProbeStage("grant-rejections");
 		const freshSubmission = protocol.signRequest(
 			selected.submit,
 			"turn.submit",
@@ -1313,7 +1321,7 @@ async function runImageProbe() {
 		// A control recovery query changes authority. Exercise business replay
 		// first, then verify current status before restarting the process.
 		await assertTurnStatus("selected", selected, "completed");
-		stage = "process-restart";
+		setProbeStage("process-restart");
 		await runtime.stop();
 		runtime = await launch(env);
 		const restored = await request("v3/status", protocol.status(selected));
@@ -1356,7 +1364,7 @@ async function runImageProbe() {
 				],
 			),
 		]) {
-			stage = `${name}-failure`;
+			setProbeStage(`${name}-failure`);
 			runtime = await launch({
 				...env,
 				...changes,
@@ -1381,7 +1389,7 @@ async function runImageProbe() {
 			"nested-error",
 			"credential-echo",
 		]) {
-			stage = `${name}-stream-failure`;
+			setProbeStage(`${name}-stream-failure`);
 			runtime = await launch({
 				...env,
 				AGENT_INFRA_RUNTIME_DATA_DIR: `/var/lib/agent-runtime/${name}`,
@@ -1396,7 +1404,7 @@ async function runImageProbe() {
 		}
 		checks.push("stream-failures-redacted");
 
-		stage = "model-stop";
+		setProbeStage("model-stop");
 		const stopEnvironment = {
 			...env,
 			AGENT_INFRA_RUNTIME_DATA_DIR: "/var/lib/agent-runtime/stop",
@@ -1415,7 +1423,7 @@ async function runImageProbe() {
 		});
 		const stopped = await submitTurn("stop");
 		const stopRequest = await waitForOpenModelRequest("/stop/v1/responses");
-		stage = "model-stop-request";
+		setProbeStage("model-stop-request");
 		const independentTurn = turn(
 			"stop-independent",
 			{
@@ -1511,7 +1519,7 @@ async function runImageProbe() {
 		);
 		await runtime.stop();
 
-		stage = "model-cancellation";
+		setProbeStage("model-cancellation");
 		const cancellationEnvironment = {
 			...env,
 			AGENT_INFRA_RUNTIME_DATA_DIR: "/var/lib/agent-runtime/cancel",
@@ -1526,7 +1534,7 @@ async function runImageProbe() {
 		const cancellationRequest = await waitForOpenModelRequest(
 			"/cancel/v1/responses",
 		);
-		stage = "model-cancellation-request";
+		setProbeStage("model-cancellation-request");
 		await probeStep(
 			"model-cancellation-request-closed",
 			() => assert.equal(cancellationRequest.closed, false),
@@ -1534,7 +1542,7 @@ async function runImageProbe() {
 		);
 		httpStatus = undefined;
 		responseCode = undefined;
-		stage = "model-cancellation-close-before-confirmation";
+		setProbeStage("model-cancellation-close-before-confirmation");
 		const cancelConfirmation = request(
 			"v3/generations/cancel",
 			protocol.signRequest(
@@ -1576,7 +1584,7 @@ async function runImageProbe() {
 				resultStatus: JSON.parse(cancelResult.text).result?.status,
 			}),
 		);
-		stage = "model-cancellation-status";
+		setProbeStage("model-cancellation-status");
 		const cancelledStatus = await request(
 			"v3/status",
 			protocol.status(cancellation, "generation_isolation"),
@@ -1586,7 +1594,7 @@ async function runImageProbe() {
 			protocol.signRequest(cancellation.submit, "turn.submit"),
 		);
 		await runtime.stop();
-		stage = "model-cancellation-restart";
+		setProbeStage("model-cancellation-restart");
 		runtime = await launch(cancellationEnvironment);
 		const restartedCancelledStatus = await request(
 			"v3/status",
@@ -1615,7 +1623,7 @@ async function runImageProbe() {
 		);
 		await runtime.stop();
 
-		stage = "native-sandbox-tools";
+		setProbeStage("native-sandbox-tools");
 		const workspaceWrite = await qualifyContainerWorkspaceWrite();
 		await writeFile(toolDeniedPath, "owner-write-control");
 		await unlink(toolDeniedPath);
@@ -1725,7 +1733,7 @@ async function runImageProbe() {
 		}
 		await runtime.stop();
 
-		stage = "recursive-native-storage-redaction";
+		setProbeStage("recursive-native-storage-redaction");
 		await assertNoSensitiveDataOnDisk("/var/lib/agent-runtime");
 		checks.push("recursive-native-storage-redacted");
 		check(
@@ -1883,6 +1891,7 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 		);
 		process.exitCode = 1;
 	} finally {
+		setProbeStage("probe-cleanup");
 		for (const child of processes) {
 			try {
 				process.kill(-child.pid, "SIGKILL");

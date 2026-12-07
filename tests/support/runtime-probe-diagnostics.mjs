@@ -1,4 +1,5 @@
 const probeStages = new Set([
+	"orphan-process-reaping",
 	"model-substitute",
 	"provenance-rejection",
 	"entrypoint-configuration-rejections",
@@ -22,7 +23,9 @@ const probeStages = new Set([
 	"model-cancellation-result",
 	"model-cancellation-status",
 	"model-cancellation-restart",
+	"native-sandbox-tools",
 	"recursive-native-storage-redaction",
+	"probe-cleanup",
 	// #3230：FileBridge origin 资格的固定阶段名。
 	"file-bridge-origin",
 	"file-bridge-origin-resolution",
@@ -71,6 +74,7 @@ const probeStages = new Set([
 		),
 	),
 ]);
+const progressPrefix = "RUNTIME_PROBE_STAGE ";
 const probeCodes = new Set([
 	"RUNTIME_CONFIGURATION_INVALID",
 	"RUNTIME_CODEX_CONFIGURATION_INVALID",
@@ -167,6 +171,34 @@ export function safeRuntimeProbeFailure(stderr) {
 	)
 		safe.isolationFileKind = value.isolationFileKind;
 	return JSON.stringify(safe);
+}
+
+export function runtimeProbeProgressRecord(stage) {
+	if (probeStages.has(stage)) return `${progressPrefix}${stage}`;
+}
+
+export function safeRuntimeProbeReport({ outcome, exitStatus, stderr }) {
+	const report = {};
+	if (["timeout", "startup", "signal", "exit"].includes(outcome))
+		report.runnerOutcome = outcome;
+	if (
+		outcome === "exit" &&
+		Number.isInteger(exitStatus) &&
+		exitStatus > 0 &&
+		exitStatus <= 255
+	)
+		report.exitStatus = exitStatus;
+	if (typeof stderr !== "string" || Buffer.byteLength(stderr) > 16384)
+		return report;
+	const details = [];
+	for (const line of stderr.trim().split("\n")) {
+		if (line.startsWith(progressPrefix)) {
+			const stage = line.slice(progressPrefix.length);
+			if (probeStages.has(stage)) report.stage = stage;
+		} else details.push(line);
+	}
+	const failure = safeRuntimeProbeFailure(details.join("\n"));
+	return failure ? { ...report, ...JSON.parse(failure) } : report;
 }
 
 export class ProbeStepFailure extends Error {

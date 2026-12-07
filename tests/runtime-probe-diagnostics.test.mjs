@@ -5,6 +5,8 @@ import { safeRuntimeProbeFailure } from "../deploy/release/runtime-probe.mjs";
 import {
 	ProbeStepFailure,
 	probeStep,
+	runtimeProbeProgressRecord,
+	safeRuntimeProbeReport,
 } from "./support/runtime-probe-diagnostics.mjs";
 
 test("probe diagnostic only retains bounded permitted fields", () => {
@@ -132,6 +134,56 @@ test("command timeout and startup failures retain bounded runner diagnostics", (
 		/Startup command could not start/,
 	);
 	assert.match(startupDiagnostic, /ENOENT/);
+});
+
+test("native probe timeout retains the last permitted stage without copying stderr", () => {
+	let detail;
+	assert.throws(
+		() =>
+			runCommand(
+				process.execPath,
+				[
+					"-e",
+					'console.error("RUNTIME_PROBE_STAGE default-turn");console.error("RUNTIME_PROBE_STAGE synthetic-credential");setTimeout(() => {}, 10000)',
+				],
+				{
+					name: "Native command",
+					timeoutMs: 1000,
+					onFailure: (_stderr, failure) => {
+						detail = safeRuntimeProbeReport(failure);
+					},
+				},
+			),
+		/Native command timed out/,
+	);
+	assert.deepEqual(detail, { runnerOutcome: "timeout", stage: "default-turn" });
+});
+
+test("native probe runner reports one sanitized failure after stage progress", () => {
+	assert.equal(runtimeProbeProgressRecord("synthetic-credential"), undefined);
+	assert.deepEqual(
+		safeRuntimeProbeReport({
+			outcome: "exit",
+			exitStatus: 1,
+			stderr: [
+				runtimeProbeProgressRecord("default-turn"),
+				runtimeProbeProgressRecord("native-sandbox-tools"),
+				JSON.stringify({
+					status: "failed",
+					stage: "native-sandbox-tools",
+					responseCode: "synthetic-credential",
+					httpStatus: 503,
+				}),
+			].join("\n"),
+		}),
+		{
+			runnerOutcome: "exit",
+			exitStatus: 1,
+			status: "failed",
+			stage: "native-sandbox-tools",
+			httpStatus: 503,
+		},
+	);
 });
 
 test("cancellation diagnostic distinguishes order from terminal result without copying arbitrary status", () => {
