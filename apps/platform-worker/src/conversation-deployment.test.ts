@@ -2566,6 +2566,7 @@ async function executorInstanceFixtureV2() {
 		volumeStatus: 200,
 		loseRetirementAcknowledgement: false,
 		interruptPrepareRetirement: false,
+		interruptAfterPreparePodAbsence: false,
 	};
 	let sampledPodResourceVersion: string | undefined;
 	const ledger = async (mutation: ExecutorInstanceMutationV2) => {
@@ -2618,6 +2619,16 @@ async function executorInstanceFixtureV2() {
 		if (!result) return null;
 		state = result.state;
 		history.push(structuredClone(state));
+		if (
+			behavior.interruptAfterPreparePodAbsence &&
+			!drainLifecycle &&
+			mutation.kind === "retirement-progress" &&
+			mutation.progress.resource.kind === "Pod" &&
+			mutation.progress.state === "absent"
+		) {
+			behavior.interruptAfterPreparePodAbsence = false;
+			throw new Error("Worker stopped after committing original Pod absence");
+		}
 		if (drainLifecycle && mutation.kind === "retirement-progress") {
 			const { resource, deleteAttemptId, callResult, state } =
 				mutation.progress;
@@ -2943,53 +2954,98 @@ describe("production SessionSandbox resource receiver", () => {
 		},
 	);
 
-	it("rejects a same-name replacement while taking over prepare retirement with only a PVC", async () => {
-		const f = await executorInstanceFixtureV2();
-		const clock = Date.now;
-		try {
-			const first = await f.run();
-			const original = f.state();
-			const name = f.claim.sandbox.resourceName;
-			const pod = await f.client.read<V1Pod>("Pod", name);
-			if (!original || !pod) throw new Error("Expected prepared Pod");
-			Date.now = () => original.expiresAt + 1;
-			f.behavior.interruptPrepareRetirement = true;
-			await expect(f.run(first)).rejects.toThrow(
-				"Worker stopped before committing executor retirement",
-			);
-			Date.now = clock;
-			const replacement = await f.client.create(pod);
-			expect(replacement.metadata?.uid).not.toBe(original.podUid);
-			const deleteResult = vi.spyOn(f.client, "deleteResult");
-			const source: SessionSandboxObservationV1 = {
-				status: "unknown",
-				resources: first.resources.filter(
-					(entry) => entry.kind === "PersistentVolumeClaim",
-				),
-			};
+	it.each(["remaining Service", "absent Service"] as const)(
+		"rejects a same-name replacement during prepare retirement takeover with a %s",
+		async (serviceState) => {
+			const f = await executorInstanceFixtureV2();
+			const clock = Date.now;
+			try {
+				const first = await f.run();
+				const original = f.state();
+				const name = f.claim.sandbox.resourceName;
+				const pod = await f.client.read<V1Pod>("Pod", name);
+				if (!original || !pod) throw new Error("Expected prepared Pod");
+				Date.now = () => original.expiresAt + 1;
+				const serviceRemains = serviceState === "remaining Service";
+				f.behavior.interruptPrepareRetirement = !serviceRemains;
+				f.behavior.interruptAfterPreparePodAbsence = serviceRemains;
+				await expect(f.run(first)).rejects.toThrow(
+					serviceRemains
+						? "Worker stopped after committing original Pod absence"
+						: "Worker stopped before committing executor retirement",
+				);
+				Date.now = clock;
+				const originalAttempt = f
+					.state()
+					?.retirement.find((entry) => entry.resource.kind === "Pod");
+				if (!originalAttempt)
+					throw new Error("Expected original Pod deletion attempt");
+				expect(originalAttempt.state).toBe("absent");
+				expect(await f.client.read("Pod", name)).toBeNull();
+				expect((await f.client.read("Service", name)) !== null).toBe(
+					serviceRemains,
+				);
+				const replacement = await f.client.create(pod);
+				expect(replacement.metadata?.uid).not.toBe(original.podUid);
+				const deleteResult = vi.spyOn(f.client, "deleteResult");
+				const source: SessionSandboxObservationV1 = {
+					status: "unknown",
+					resources: first.resources.filter(
+						(entry) => entry.kind === "PersistentVolumeClaim",
+					),
+				};
 
-			await expect(async () => {
-				const readback = await f.drain(source, "stop", vi.fn());
-				expect(readback.resources.map((entry) => entry.uid)).not.toContain(
+				await expect(async () => {
+					const readback = await f.drain(source, "stop", vi.fn());
+					expect(readback.resources.map((entry) => entry.uid)).not.toContain(
+						replacement.metadata?.uid,
+					);
+					await f.drain(readback, "stop", vi.fn());
+				}).rejects.toMatchObject({ code: "conflict" });
+				expect(f.state()?.phase).toBe("closing");
+				expect(
+					f.deletionProgress().some((entry) => entry.resource.kind === "Pod"),
+				).toBe(false);
+				expect(
+					deleteResult.mock.calls.map(([resource]) => resource.kind),
+				).not.toContain("Pod");
+				expect((await f.client.read("Pod", name))?.metadata?.uid).toBe(
 					replacement.metadata?.uid,
 				);
-				await f.drain(readback, "stop", vi.fn());
-			}).rejects.toMatchObject({ code: "conflict" });
-			expect(f.state()?.phase).toBe("closing");
-			expect(
-				f.deletionProgress().some((entry) => entry.resource.kind === "Pod"),
-			).toBe(false);
-			expect(
-				deleteResult.mock.calls.map(([resource]) => resource.kind),
-			).not.toContain("Pod");
-			expect((await f.client.read("Pod", name))?.metadata?.uid).toBe(
-				replacement.metadata?.uid,
-			);
-		} finally {
-			Date.now = clock;
-			await f.close();
-		}
-	});
+
+				await f.client.delete(replacement);
+				f.restartWorker();
+				const observed = await f.drain(source, "stop", vi.fn());
+				expect(observed.status).toBe("observed");
+				const stopped = await f.drain(observed, "stop", vi.fn());
+				expect(stopped).toMatchObject({
+					status: "stopped",
+					resources: source.resources,
+				});
+				expect(stopped.sourceStop?.removed).toContainEqual(
+					expect.objectContaining({
+						resource: originalAttempt.resource,
+						preconditions: {
+							uid: originalAttempt.resource.uid,
+							resourceVersion: originalAttempt.resource.resourceVersion,
+						},
+					}),
+				);
+				expect(f.deletionProgress()).toContainEqual(
+					expect.objectContaining({
+						deleteAttemptId: originalAttempt.deleteAttemptId,
+						state: "absent",
+					}),
+				);
+				expect(
+					deleteResult.mock.calls.map(([resource]) => resource.kind),
+				).not.toContain("Pod");
+			} finally {
+				Date.now = clock;
+				await f.close();
+			}
+		},
+	);
 
 	it("resumes Sandbox stop after the Pod DELETE outcome was lost before persistence", async () => {
 		const f = await executorInstanceFixtureV2();

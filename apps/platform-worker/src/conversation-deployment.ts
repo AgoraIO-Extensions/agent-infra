@@ -2120,6 +2120,29 @@ export function createProductionSessionSandboxReceiverV1(
 				};
 			let sourceResources = source.observation?.resources ?? [];
 			let deletionProgress = lifecycle.deletionProgress;
+			const observeSource = async (
+				previous: readonly SessionSandboxResourceIdentityV1[],
+			) => {
+				const observed = await adapter.observe(
+					sourceAllocation,
+					previous,
+					"control",
+				);
+				signal.throwIfAborted();
+				if (
+					sourceInstance?.state.resources.some((original) =>
+						observed.resources.some(
+							(current) =>
+								current.kind === original.kind &&
+								current.namespace === original.namespace &&
+								current.name === original.name &&
+								current.uid !== original.uid,
+						),
+					)
+				)
+					throw new WorkloadKubernetesError("conflict");
+				return observed;
+			};
 			const hasRetirementAbsence = (
 				entry: ExecutorInstanceStateV2["retirement"][number],
 				progress: readonly SessionSandboxDeletionProgressV1[] | undefined,
@@ -2219,11 +2242,7 @@ export function createProductionSessionSandboxReceiverV1(
 				)
 					return held;
 				if (pod) {
-					const observed = await adapter.observe(
-						sourceAllocation,
-						sourceResources,
-						"control",
-					);
+					const observed = await observeSource(sourceResources);
 					if (
 						observed.status === "unknown" ||
 						!observed.resources.some(
@@ -2367,12 +2386,7 @@ export function createProductionSessionSandboxReceiverV1(
 				// 该 fence），但观测没来得及提交，来源仍是上一轮的停止观测。读到这些归属资源、且仍包含
 				// 记录的同一 PVC 时，交给 Core 补全来源证据（只是证据，不是停止证明），下一次按完整或
 				// 部分来源逐个删除。fence 不符、不归属本沙箱的同名资源不算，仍由下面失败关闭。
-				const owned = await adapter.observe(
-					sourceAllocation,
-					sourceResources,
-					"control",
-				);
-				signal.throwIfAborted();
+				const owned = await observeSource(sourceResources);
 				if (
 					owned.resources.some(
 						(resource) => resource.kind !== "PersistentVolumeClaim",
@@ -2432,12 +2446,7 @@ export function createProductionSessionSandboxReceiverV1(
 					sourceResources.some((resource) => resource.kind === kind),
 				);
 			if (!completeSource) {
-				const observed = await adapter.observe(
-					sourceAllocation,
-					sourceResources,
-					"control",
-				);
-				signal.throwIfAborted();
+				const observed = await observeSource(sourceResources);
 				// #2918：准备中断留下的部分来源（未就绪、只记录了部分资源）。
 				if (
 					source.observation &&
@@ -2457,18 +2466,6 @@ export function createProductionSessionSandboxReceiverV1(
 									(item.resourceVersion === right.resourceVersion &&
 										item.sdkTextOnly === right.sdkTextOnly)),
 						);
-					if (
-						sourceInstance?.state.resources.some((original) =>
-							observed.resources.some(
-								(current) =>
-									current.kind === original.kind &&
-									current.namespace === original.namespace &&
-									current.name === original.name &&
-									current.uid !== original.uid,
-							),
-						)
-					)
-						throw new WorkloadKubernetesError("conflict");
 					// Keep identities with existing retirement evidence through partial readback.
 					// The receiver rereads the name and checks the original attempt before using it.
 					const readbackResources = [
@@ -2569,26 +2566,13 @@ export function createProductionSessionSandboxReceiverV1(
 			// version. Refresh the captured source once before the first delete;
 			// the Store refines it and the next attempt deletes (#1523).
 			if (!lifecycle.deletionProgress?.length) {
-				const observed = await adapter.observe(
-					sourceAllocation,
-					sourceResources,
-					"control",
-				);
-				signal.throwIfAborted();
-				// A same-name replacement can be created by the formal lifecycle
-				// recovery path after the captured source Pod was removed. The
-				// allocation identity (labels/annotations and policy) is still the
-				// authority, while the old UID is only a stale observation. Re-read
-				// without the stale resource identities so ownership/spec checks can
-				// refresh the source before cleanup; foreign or drifted resources still
-				// remain unknown because the adapter keeps its ownership/spec guards.
+				const observed = await observeSource(sourceResources);
+				// A controller can recreate a Pod during formal recovery. Re-read
+				// without the previous snapshot so the adapter can check ownership
+				// and policy and the Store can verify the new controller-owned UID.
+				// An executor's persisted identity still pins the original UID.
 				if (observed.status === "unknown") {
-					const refreshed = await adapter.observe(
-						sourceAllocation,
-						[],
-						"control",
-					);
-					signal.throwIfAborted();
+					const refreshed = await observeSource([]);
 					const sameResourceSet =
 						refreshed.resources.length === sourceResources.length &&
 						refreshed.resources.every((resource) =>
