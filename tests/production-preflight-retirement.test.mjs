@@ -57,6 +57,24 @@ test("a lost DELETE result reads the original name once and leaves a replacement
 	assert.deepEqual(calls, ["delete", "get"]);
 });
 
+test("an unconfirmed reservation stops retirement before revalidation or DELETE", async () => {
+	const { retireApprovedLegacyReceiver } = await import(
+		"../deploy/ack/production-preflight-retirement.ts"
+	);
+	await assert.rejects(
+		retireApprovedLegacyReceiver(
+			"agent-infra",
+			{ name: "fixture", uid: "original", resourceVersion: "42" },
+			() => assert.fail("kubectl called after an unconfirmed reservation"),
+			async () => {
+				throw new Error("PREFLIGHT_ATTEMPT_WRITE_UNCONFIRMED");
+			},
+			() => assert.fail("revalidated after an unconfirmed reservation"),
+		),
+		/PREFLIGHT_ATTEMPT_WRITE_UNCONFIRMED/u,
+	);
+});
+
 test("an Apply checks the reviewed Plan and delete permission before crossing the write boundary", async () => {
 	const { applyLegacyRetirement } = await import(
 		"../deploy/ack/production-preflight-retirement.ts"
