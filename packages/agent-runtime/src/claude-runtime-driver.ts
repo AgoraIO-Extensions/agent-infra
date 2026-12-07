@@ -1697,6 +1697,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				option.reasoningLevels.includes(selection.reasoningLevel),
 		);
 		if (!option) {
+			if (compactV2) throw new RuntimeNativeCommandNotSubmittedError();
 			if (command.kind === "native-command" || command.schemaVersion === 1)
 				unavailable();
 			return this.resolve(file, command, {
@@ -1749,7 +1750,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				before.turns.at(-1)?.configVersion !== this.options.configVersion ||
 				!this.handles.has(ref)
 			)
-				nativeSkillUnsupported();
+				throw new RuntimeNativeCommandNotSubmittedError();
 			await revalidateCompact();
 		}
 		const nativeCommandInput =
@@ -1877,10 +1878,22 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 					join(directory, "workspace"),
 					join(directory, "config"),
 				);
+				// A confirmed pre-send refusal has a receipt but no SDK history item.
+				const unsubmitted = new Set(
+					before.operations.flatMap(({ key, record }) =>
+						record?.schemaVersion === 2 &&
+						record.kind === "native-command" &&
+						record.result.outcome === "rejected" &&
+						record.result.code === "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED"
+							? [key]
+							: [],
+					),
+				);
 				if (
 					before.turns.some(
 						(turn) =>
 							terminal(turn.status) &&
+							!unsubmitted.has(turn.operationKey) &&
 							!history.users.includes(turn.userMessageId),
 					)
 				)
@@ -2791,8 +2804,8 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				await this.status(file, command.executionId, "failed");
 				return this.resolve(file, command, {
 					outcome: "rejected",
-					code: "RUNTIME_AUTHORIZATION_DENIED",
-					message: "Native command authorization is no longer current",
+					code: "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
+					message: "Native command was not submitted",
 					retryable: false,
 				});
 			}

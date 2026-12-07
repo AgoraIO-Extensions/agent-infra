@@ -200,7 +200,11 @@ it("projects Claude Native compact as a V2 state-changing command on the origina
 	}
 }, 30_000);
 
-it.each(["completed", "revoked-before-send"] as const)(
+it.each([
+	"completed",
+	"revoked-before-send",
+	"revoked-after-admission",
+] as const)(
 	"binds Claude Native V2 compact to the original frozen selection and authority (%s)",
 	async (mode) => {
 		const fixture = await claudeNativeFixture(true);
@@ -293,6 +297,39 @@ it.each(["completed", "revoked-before-send"] as const)(
 					state: "missing",
 				});
 				expect(fixture.calls).toHaveLength(callsBefore);
+				return;
+			}
+			if (mode === "revoked-after-admission") {
+				let confirmations = 0;
+				let assertionsAfterConfirmation = 0;
+				const afterAdmission = {
+					nativeCommand: {
+						...context.nativeCommand,
+						assertCurrent: () => {
+							if (confirmations === 2 && ++assertionsAfterConfirmation === 2)
+								throw new Error("revoked");
+							return authority;
+						},
+						revalidate: async () => {
+							confirmations++;
+							return authority;
+						},
+					},
+				};
+				await expect(
+					fixture.driver.execute(command, afterAdmission),
+				).resolves.toMatchObject({
+					result: {
+						outcome: "rejected",
+						code: "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
+					},
+				});
+				expect(fixture.calls).toHaveLength(callsBefore);
+				await fixture.restart();
+				const next = claudeCommand("after-refused-compact");
+				const resumed = await fixture.driver.execute(next);
+				expect(resumed.nativeSessionRef).toBe(nativeSessionRef);
+				await fixture.settled(nativeSessionRef, next.executionId);
 				return;
 			}
 			const first = await fixture.driver.execute(
