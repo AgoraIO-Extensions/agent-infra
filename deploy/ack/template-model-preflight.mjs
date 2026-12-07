@@ -13,6 +13,7 @@ import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { isIP } from "node:net";
 import { isAbsolute, join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CODEX_SESSION_EXECUTOR_ATTESTATION_ENV, CODEX_SESSION_EXECUTOR_BINDING_ENV, codexSessionExecutorAttestationV1, createCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
 import { acsPodMetadataV1, observedComputeInstanceIdV1, validateSessionRuntimePlacementV1, withoutAcsStorageDefaultV1, workloadResourceConfigurationHashV1, validateCodexSessionExecutorResourcePolicyV1, validateWorkloadControlResourcesV1, sessionSandboxResourceCostsV1, resourceQuantityEqualsV1, workloadResourcesEqualV1, workloadControlResourcesEqualV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
@@ -29,6 +30,7 @@ import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-r
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
 
 const runner = join(import.meta.dirname, "template-model-preflight-runner.mts");
+const preflightLoopback = "127.0.0.1";
 export { productionPreflightProtocolVersion } from "./production-template-measurement.ts";
 const templates = new Set(["codex", "claude", "opencode", "pi"]);
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
@@ -588,14 +590,16 @@ export function preflightNetworkEgress(job) {
 	}), ...job.dnsEgress.map((destination) => ({ to: [dnsPeer(destination)], ports: [{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }] }))];
 }
 
-async function waitForPort(port, child, failed = () => child.exitCode !== null || child.signalCode !== null) {
+async function waitForPort(port, state) {
 	const deadline = Date.now() + 30_000;
 	while (Date.now() < deadline) {
-		if (failed()) throw new Error("PORT_FORWARD_FAILED");
-		try {
-			const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1_000) });
-			if (response.status === 200) return;
-		} catch {}
+		if (state.failed) throw new Error("PORT_FORWARD_FAILED");
+		if (state.bound) {
+			try {
+				const response = await fetch(`http://${preflightLoopback}:${port}/healthz`, { signal: AbortSignal.timeout(1_000) });
+				if (response.status === 200 && !state.failed) return;
+			} catch {}
+		}
 		await new Promise((resolve) => setTimeout(resolve, 250));
 	}
 	throw new Error("PORT_FORWARD_TIMEOUT");
@@ -1143,16 +1147,25 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const actualModuleHash = run([...kubeArgs, "exec", name, "-c", "runtime", "--", "node", "-e", "console.log(require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync('/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs')).digest('hex'))"]).trim();
 		const port = preflightLocalPort();
 		const startPortForward = async () => {
-			const next = spawn("kubectl", [...kubeArgs, "port-forward", `pod/${name}`, `${port}:3003`], { stdio: ["ignore", "pipe", "pipe"] });
-			const state = { child: next, failed: false };
+			const next = spawn("kubectl", [...kubeArgs, "port-forward", "--address", preflightLoopback, `pod/${name}`, `${port}:3003`], { stdio: ["ignore", "pipe", "pipe"] });
+			const state = { child: next, bound: false, failed: false };
 			next.once("error", () => { state.failed = true; });
 			next.once("exit", () => { state.failed = true; });
+			next.stderr.resume();
+			// A healthy response before kubectl binds could come from an unrelated listener.
+			const output = createInterface({ input: next.stdout });
+			output.on("line", (line) => {
+				if (line === `Forwarding from ${preflightLoopback}:${port} -> 3003`) state.bound = true;
+			});
 			try {
-				await waitForPort(port, next, () => state.failed);
+				await waitForPort(port, state);
 				return state;
 			} catch (error) {
 				next.kill("SIGTERM");
 				throw error;
+			} finally {
+				output.close();
+				next.stdout.resume();
 			}
 		};
 		if (recoveryActiveImage !== undefined)
@@ -1163,7 +1176,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			templateId: job.templateId, driver: job.driver, protocol: job.protocol,
 			operatorApprovalRef: job.operatorApprovalRef, worktree: job.worktree, sourceCommit: job.sourceCommit,
 			containerName: name, imageReference: job.imageReference, imageDigest: job.imageDigest,
-			runtimeBaseUrl: `http://127.0.0.1:${port}/`, agentId: `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`,
+			runtimeBaseUrl: `http://${preflightLoopback}:${port}/`, agentId: `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`,
 			approvedRelayOrigin: job.approvedRelayOrigin, modelId: job.modelId, modelOptionId: job.modelOptionId,
 			reasoningLevel: job.reasoningLevel, runtimeConfigVersion: job.runtimeConfigVersion,
 			configurationRevision: job.configurationRevision, grantIssuer: "ack-template-validation",
