@@ -651,7 +651,7 @@ describe("Session reserve Worker", () => {
 
 	it("does not report a reserve write when stopping during read-only render", async () => {
 		const f = fixture();
-		const render = Promise.withResolvers<readonly KubernetesObject[]>();
+		const render = Promise.withResolvers<typeof f.desired>();
 		f.adapter.render.mockImplementationOnce(() => render.promise);
 		f.worker.start();
 		const reconciliation = f.worker.reconcile();

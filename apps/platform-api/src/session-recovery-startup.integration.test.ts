@@ -532,20 +532,27 @@ export const workloadInput = {
 		const workerDist = fileURLToPath(
 			new URL("../../platform-worker/dist/", import.meta.url),
 		);
-		workerDirectory = await mkdtemp(
+		const deployedWorkerDirectory = await mkdtemp(
 			join(workerDist, "session-recovery-fixture-"),
 		);
+		workerDirectory = deployedWorkerDirectory;
 		for (const name of await readdir(workerDist)) {
 			if (name.endsWith(".mjs"))
-				await copyFile(join(workerDist, name), join(workerDirectory, name));
+				await copyFile(
+					join(workerDist, name),
+					join(deployedWorkerDirectory, name),
+				);
 		}
-		await writeFile(join(workerDirectory, "configuration.mjs"), work.contents);
+		await writeFile(
+			join(deployedWorkerDirectory, "configuration.mjs"),
+			work.contents,
+		);
 		for (const key of [
 			"session-capacity.json",
 			"execution-capacity-profiles.json",
 			"session-reserves.json",
 		]) {
-			await writeFile(join(workerDirectory, key), work.value(key));
+			await writeFile(join(deployedWorkerDirectory, key), work.value(key));
 		}
 		for (const [key, value] of Object.entries(api.environment))
 			vi.stubEnv(key, value);
@@ -595,11 +602,11 @@ export const workloadInput = {
 							...work.environment,
 							PLATFORM_WORKER_NAMESPACE: "agent-infra",
 							PLATFORM_WORKER_SESSION_RESERVES_FILE: join(
-								workerDirectory,
+								deployedWorkerDirectory,
 								"session-reserves.json",
 							),
 							PLATFORM_WORKER_DEPLOYMENT_MODULE: pathToFileURL(
-								join(workerDirectory, "deployment.mjs"),
+								join(deployedWorkerDirectory, "deployment.mjs"),
 							).href,
 							PORT: "0",
 						},

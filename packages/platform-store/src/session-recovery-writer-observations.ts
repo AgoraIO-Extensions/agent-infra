@@ -98,6 +98,7 @@ export function createSessionRecoveryWriterObserverV1(
 			const attempt = publicationId;
 			const previous = confirmed;
 			const sequence = previous + 1n;
+			const previousSequence = previous.toString();
 			let nativeSettled = false;
 			let waitSettled = false;
 			const release = () => {
@@ -127,22 +128,22 @@ export function createSessionRecoveryWriterObserverV1(
 					select ${storeId}, ${writerProcessId}, ${attempt}, ${writer.podUid}, ${writer.component},
 						${writer.leaseOwner ?? null}, ${writer.configurationSha256}, ${writer.scopedConfigurationSha256 ?? null},
 						${state.accepting}, ${state.continuing}, ${state.conversationClaims ?? null}::text[],
-						${state.reserveState ? tx.json(state.reserveState) : null}::jsonb, ${sequence}::bigint, stamp.at,
+						${state.reserveState ? tx.json(state.reserveState) : null}::jsonb, ${sequence.toString()}::bigint, stamp.at,
 						stamp.at + (${observationLifetimeMs}::integer * interval '1 millisecond')
-					from stamp where ${previous}::bigint = 0 or exists (
+					from stamp where ${previousSequence}::bigint = 0 or exists (
 						select 1 from platform.session_recovery_writer_observations where store_id = ${storeId})
 					on conflict (store_id) do update set
 						publication_id = excluded.publication_id, sequence = excluded.sequence,
 						accepting = excluded.accepting, continuing = excluded.continuing,
 						conversation_claims = excluded.conversation_claims, reserve_state = excluded.reserve_state,
-						previous_at = case when ${previous}::bigint = 0 then null else prior.last_at end,
+						previous_at = case when ${previousSequence}::bigint = 0 then null else prior.last_at end,
 						last_at = excluded.last_at, expires_at = excluded.expires_at
 					where prior.process_id = excluded.process_id and prior.pod_uid = excluded.pod_uid
 						and prior.component = excluded.component and prior.lease_owner is not distinct from excluded.lease_owner
 						and prior.configuration_sha256 = excluded.configuration_sha256
 						and prior.scoped_configuration_sha256 is not distinct from excluded.scoped_configuration_sha256
-						and (${previous}::bigint = 0 or (prior.publication_id = excluded.publication_id
-							and prior.sequence = ${previous}::bigint and prior.last_at < excluded.last_at))
+						and (${previousSequence}::bigint = 0 or (prior.publication_id = excluded.publication_id
+							and prior.sequence = ${previousSequence}::bigint and prior.last_at < excluded.last_at))
 					returning store_id`;
 					if (rows.length !== 1)
 						throw new Error("RECOVERY_WRITER_PREDECESSOR_UNAVAILABLE");
