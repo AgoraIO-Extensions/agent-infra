@@ -8602,6 +8602,60 @@ function normalizeConversationArchive4266(document) {
 	return { document: copy, found, leaves, invalid };
 }
 
+// #5286 adds only the authenticated, versioned archive recovery route.
+function normalizeArchiveRecovery5286(document) {
+	const path =
+		"/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery";
+	const operation = document.paths?.[path];
+	if (operation === undefined) return { document, found: false };
+	const invalid =
+		document.openapi !== "3.1.0" ||
+		document.info?.title !== "Agent Infra Pilot Browser Audit API" ||
+		document.info.version !== "2.0.0" ||
+		createHash("sha256").update(JSON.stringify(operation)).digest("hex") !==
+			"190fb800add8ab6ddf1efc06b708ad00f756f0757d54dc9dc30ecfcf91e6f604";
+	const paths = { ...document.paths };
+	delete paths[path];
+	return { document: { ...document, paths }, found: true, invalid };
+}
+
+// Only the common optional signed observation marker is additive for readiness.
+function normalizeArchiveReadiness5286(document) {
+	if (
+		document.openapi !== "3.1.0" ||
+		document.info?.title !== "Agent Infra Workload Readiness Contract" ||
+		document.info.version !== "1.0.0"
+	)
+		return { document, found: false };
+	const copy = structuredClone(document);
+	const schemas = [
+		"WorkloadReadinessRequestV1",
+		"WorkloadReadinessGrantClaimsV1",
+		"WorkloadReadinessResponseV1",
+	];
+	const marked = schemas.filter(
+		(name) =>
+			copy.components?.schemas?.[name]?.properties?.observationOnly !==
+			undefined,
+	);
+	if (!marked.length) return { document, found: false };
+	const invalid =
+		marked.length !== schemas.length ||
+		marked.some((name) => {
+			const schema = copy.components.schemas[name];
+			return (
+				schema.required?.includes("observationOnly") ||
+				!isDeepStrictEqual(schema.properties.observationOnly, {
+					const: true,
+					type: "boolean",
+				})
+			);
+		});
+	for (const name of marked)
+		delete copy.components.schemas[name].properties.observationOnly;
+	return { document: copy, found: true, invalid };
+}
+
 // #4515/#4518 adds only the authenticated lookup of the original V3 request.
 function normalizeNativeCapabilityLookupAddition(previous, current) {
 	const path =
@@ -8869,6 +8923,19 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 		}
 		if (isDeepStrictEqual(originalPrevious, priorSurface)) return [];
 		return ["changed single-Agent template release OpenAPI contract"];
+	}
+	for (const normalize of [
+		normalizeArchiveRecovery5286,
+		normalizeArchiveReadiness5286,
+	]) {
+		const before = normalize(originalPrevious);
+		const after = normalize(originalCurrent);
+		if (before.invalid || after.invalid || (before.found && !after.found))
+			return [
+				"removed or changed published original Turn archive recovery contract",
+			];
+		if (after.found)
+			return findBreakingChanges(before.document, after.document);
 	}
 	const nativeLookup = normalizeNativeCapabilityLookupAddition(
 		originalPrevious,

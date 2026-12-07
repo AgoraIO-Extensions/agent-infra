@@ -36,6 +36,38 @@ it("admits only the pinned negotiated archive and checkpoint additions and prese
 	try {
 		expect(await compare(before, after)).toBe(0);
 		expect(await compare(after, after)).toBe(0);
+		const archivePath =
+			"/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery";
+		const unsigned = structuredClone(after);
+		unsigned.paths[archivePath].post.security = [];
+		expect(await compare(after, unsigned)).toBe(1);
+		const withoutArchive = structuredClone(after);
+		delete withoutArchive.paths[archivePath];
+		expect(await compare(withoutArchive, after)).toBe(0);
+		expect(await compare(after, withoutArchive)).toBe(1);
+		const readiness = JSON.parse(
+			await readFile(
+				join(
+					repo,
+					"packages/contracts/artifacts/openapi/runtime-readiness.v1.openapi.json",
+				),
+				"utf8",
+			),
+		);
+		const oldReadiness = structuredClone(readiness);
+		for (const name of [
+			"WorkloadReadinessRequestV1",
+			"WorkloadReadinessGrantClaimsV1",
+			"WorkloadReadinessResponseV1",
+		])
+			delete oldReadiness.components.schemas[name].properties.observationOnly;
+		expect(await compare(oldReadiness, readiness)).toBe(0);
+		expect(await compare(readiness, oldReadiness)).toBe(1);
+		const required = structuredClone(readiness);
+		required.components.schemas.WorkloadReadinessRequestV1.required.push(
+			"observationOnly",
+		);
+		expect(await compare(oldReadiness, required)).toBe(1);
 		for (const mutate of [
 			(v: typeof after) => {
 				delete v.components.schemas.ExecutionDetailProjectionV2.oneOf[0]
