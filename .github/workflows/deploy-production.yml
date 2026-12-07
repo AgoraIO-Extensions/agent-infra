@@ -160,7 +160,7 @@ jobs:
       ((inputs.command == 'rollback' || inputs.command == 'retirement-apply' || (inputs.command == 'deploy' && ((inputs.resume != '' && needs.plan.outputs.publication_resume != '') ||
       (inputs.publication_prepare && needs.plan.outputs.publication_prepare != '') || (inputs.publication_forward && needs.plan.outputs.publication_forward != '')))) && needs.candidate.result == 'skipped')) &&
       needs.plan.outputs.approval_required == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: agent-infra-deploy
     environment: production-approval
     timeout-minutes: 5
     permissions: {}
