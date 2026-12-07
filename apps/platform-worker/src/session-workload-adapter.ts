@@ -13,7 +13,6 @@ import {
 	piPodPaths,
 	providerEvidenceEnv,
 	providerImageEnv,
-	requestCorePodAdmission,
 	resolveProviderRegistration,
 	supportsPaseoSessionBrowser,
 	verifyCodexSessionExecutorBindingV1,
@@ -191,6 +190,25 @@ export interface SessionSandboxRuntimeInputV1 {
 	readonly custom?: {
 		readonly secretRefs: readonly AgentWorkloadDesiredV1["secretRefs"][number][];
 	};
+}
+
+/** Apply only to new/running resources. Historical render and cleanup still use the original inputs. */
+export function assertSessionSandboxRuntimeForCreateV1(
+	allocation: SessionSandboxResourceInputV1,
+) {
+	if (allocation.desiredState !== "running") return;
+	const runtime = allocation.runtime;
+	if (!runtime || runtime.transport === "paseo-sdk")
+		throw new WorkloadKubernetesError("policy");
+	if (
+		runtime.driver === "codex" &&
+		!runtime.transport &&
+		!runtime.sessionExecutor &&
+		(runtime.codexContainerBoundaryEnabled !== true ||
+			allocation.oauthProvisioning ||
+			allocation.connectionInstallBootstrap)
+	)
+		throw new WorkloadKubernetesError("policy");
 }
 
 export interface SessionSandboxCustomSecretMaterializationV1 {
@@ -1533,23 +1551,6 @@ function renderSessionSandboxResourcesV1(
 		},
 	};
 	if (allocation.podController && pod.spec) {
-		if (allocation.runtime?.transport === undefined)
-			pod.spec.containers[0]?.env?.push(
-				{
-					name: "AGENT_INFRA_CORE_POD_UID",
-					valueFrom: {
-						fieldRef: { apiVersion: "v1", fieldPath: "metadata.uid" },
-					},
-				},
-				{
-					name: "AGENT_INFRA_CORE_CONVERSATION_KEY",
-					value: codexConversationKey({
-						agentId: allocation.agentId,
-						conversationId: allocation.sessionId,
-						sessionGeneration: allocation.generation,
-					}),
-				},
-			);
 		if (!allocation.corePlacement) throw new WorkloadKubernetesError("policy");
 		Object.assign(
 			pod.spec,
@@ -3658,15 +3659,13 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 		) {
 			if (options.client.namespace !== allocation.namespace)
 				throw new WorkloadKubernetesError("policy");
-			// 只有排空（stopped）允许 runtime 为 null；运行中的 allocation 缺 runtime 会建出
-			// 缺 Secret / env 的 Pod，必须在任何写入之前拒绝（#2885）。
-			if (allocation.desiredState === "running" && allocation.runtime === null)
-				throw new WorkloadKubernetesError("policy");
+			assertSessionSandboxRuntimeForCreateV1(allocation);
 			if (
 				allocation.podController &&
 				(allocation.namespace !== "ack-community-m1-4405" ||
 					allocation.desiredState !== "running" ||
 					allocation.runtime?.driver !== "codex" ||
+					allocation.runtime.transport !== "paseo-sdk-pod" ||
 					allocation.runtime.custom ||
 					allocation.runtime.codexContainerBoundaryEnabled ||
 					allocation.codexSessionExecutor ||
@@ -4289,24 +4288,9 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			if (
 				core &&
 				status === "ready" &&
-				purpose === "business" &&
-				allocation.runtime?.transport === undefined
-			) {
-				const pod = resources.find((resource) => resource.kind === "Pod");
-				if (!pod || !allocation.runtime) status = "unknown";
-				else {
-					try {
-						await requestCorePodAdmission(
-							`http://${allocation.serviceName}.${allocation.namespace}.svc:${allocation.containerPort}`,
-							allocation.runtime.serviceToken,
-							pod.uid,
-							options.fetch ?? fetch,
-						);
-					} catch {
-						status = "unknown";
-					}
-				}
-			}
+				allocation.runtime?.transport !== "paseo-sdk-pod"
+			)
+				status = "unknown";
 			if (
 				status === "ready" &&
 				purpose === "business" &&

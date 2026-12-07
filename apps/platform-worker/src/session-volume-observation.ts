@@ -1,8 +1,5 @@
 import { setTimeout } from "node:timers/promises";
-import {
-	registeredSessionPodToken,
-	requestCorePodAdmission,
-} from "@agent-infra/agent-runtime";
+import { registeredSessionPodToken } from "@agent-infra/agent-runtime";
 import {
 	SessionVolumeUsageV1Schema,
 	sessionVolumeMountPath,
@@ -53,18 +50,9 @@ export async function collectSessionVolumeUsageV1(input: {
 		signal.throwIfAborted();
 		const base = `http://${allocation.serviceName}.${allocation.namespace}.svc:${allocation.containerPort}`;
 		failureStep = "workspace.volume.runtime_unavailable";
-		const token =
-			allocation.podController &&
-			runtime.driver === "codex" &&
-			runtime.transport === undefined
-				? await requestCorePodAdmission(
-						base,
-						runtime.serviceToken,
-						pod.uid,
-						input.fetch,
-						signal,
-					)
-				: registeredSessionPodToken(runtime.serviceToken, pod.uid);
+		if (allocation.podController && runtime.transport !== "paseo-sdk-pod")
+			return;
+		const token = registeredSessionPodToken(runtime.serviceToken, pod.uid);
 		signal.throwIfAborted();
 		const response = await input.fetch(new URL(sessionVolumeUsagePath, base), {
 			redirect: "error",

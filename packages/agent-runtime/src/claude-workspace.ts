@@ -16,7 +16,6 @@ export type ClaudeToolOperationCallbacks = Readonly<{
 		durationMs?: number,
 	) => Promise<void>;
 	authorize?: () => Promise<boolean>;
-	authorizeShell?: () => Promise<boolean>;
 	authorizeNetwork?: (
 		toolUseId: string,
 		tool: "WebFetch" | "WebSearch",
@@ -41,17 +40,15 @@ export const claudeWorkspaceToolNames: readonly string[] = Object.freeze([
 	"Glob",
 	"Grep",
 	"TodoWrite",
-	"Bash",
 ]);
 
-/** Complete built-in catalog for Claude SDK 0.3.246/native 2.1.246. */
+/** Built-in tools with a supported execution boundary in the pinned SDK. */
 export const claudeNativeToolNames: readonly string[] = Object.freeze([
 	"Read",
 	"Write",
 	"Edit",
 	"Glob",
 	"Grep",
-	"Bash",
 	"WebFetch",
 	"WebSearch",
 	"TodoWrite",
@@ -143,16 +140,8 @@ export function claudeWorkspaceTools(
 				? record
 				: undefined;
 		}
+		if (name === "Bash") return undefined;
 		if (name === "TodoWrite") return record;
-		if (name === "Bash") {
-			if (
-				typeof record.command !== "string" ||
-				record.command.includes("\0") ||
-				!(await onToolOperation?.authorizeShell?.())
-			)
-				return undefined;
-			return record;
-		}
 		if (name === "Glob" || name === "Grep") {
 			// 未给出 path 时，原生工具在 cwd（本 Conversation 工作区）内搜索。
 			if (

@@ -20,6 +20,10 @@ export {
 	validateModelAccess as validateCodexModelAccess,
 } from "./codex-app-server-bridge.js";
 export { isCodexConnectionClientConfiguration } from "./codex-connection-client.js";
+export {
+	type CodexContainerBoundaryAdmissionV1,
+	verifyCodexContainerBoundaryAdmissionV1,
+} from "./codex-container-boundary.js";
 export * from "./codex-driver-state-init.js";
 export * from "./codex-executor-bootstrap.js";
 export * from "./codex-executor-control.js";
@@ -33,7 +37,6 @@ export {
 	connectionInstallServerExporterV1,
 	requestOverConnectionInstallTlsV1,
 } from "./connection-install-tls.js";
-export * from "./core-pod-admission.js";
 export * from "./driver.js";
 export { DurableJsonFile } from "./durable-json.js";
 export * from "./dynamic-connection.js";
@@ -53,7 +56,6 @@ export * from "./native-metadata-telemetry.js";
 export * from "./opencode-bootstrap.js";
 export * from "./opencode-installation.js";
 export * from "./paseo-codex-runtime.js";
-export * from "./paseo-daemon.js";
 export {
 	assertPiCompanionQuiescentV1,
 	piPodPaths,
@@ -65,6 +67,7 @@ export * from "./pi-installation.js";
 export * from "./pi-native-command.js";
 export * from "./provider-registry.js";
 export * from "./readiness.js";
+export * from "./registered-session-pod-token.js";
 export type { RuntimeOriginalExecutionRef } from "./runtime-authorization.js";
 export * from "./runtime-control-observation.js";
 export * from "./runtime-file-bridge.js";
