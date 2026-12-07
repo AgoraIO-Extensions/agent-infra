@@ -158,6 +158,50 @@ async function ownedChild(parent, name) {
 	throw new Error("Missing owned process for probe");
 }
 
+export async function ownedRuntimeHost(
+	parent,
+	{ previous, read = readFile } = {},
+) {
+	const invalid = "Invalid owned Runtime Host identity";
+	assert.ok(Number.isSafeInteger(parent) && parent > 0, invalid);
+	const children = (
+		await read(`/proc/${parent}/task/${parent}/children`, "utf8")
+	)
+		.trim()
+		.split(/\s+/);
+	assert.ok(
+		children.length === 1 && /^[1-9][0-9]*$/.test(children[0]),
+		invalid,
+	);
+	const pid = Number(children[0]);
+	assert.ok(Number.isSafeInteger(pid) && pid !== parent, invalid);
+	const [stat, argv] = await Promise.all([
+		read(`/proc/${pid}/stat`, "utf8"),
+		read(`/proc/${pid}/cmdline`, "utf8"),
+	]);
+	// Node may name its main thread MainThread; the fixed Host launch is the identity.
+	const commandEnd = stat.lastIndexOf(") ");
+	assert.ok(stat.startsWith(`${pid} (`) && commandEnd > 0, invalid);
+	const fields = stat
+		.slice(commandEnd + 2)
+		.trim()
+		.split(/\s+/);
+	const startTicks = fields[19];
+	assert.ok(
+		/^[RSDTtI]$/.test(fields[0]) &&
+			fields[1] === String(parent) &&
+			/^[1-9][0-9]*$/.test(startTicks) &&
+			argv ===
+				["/usr/local/bin/node", "--disable-sigusr1", "dist/index.mjs", ""].join(
+					"\0",
+				) &&
+			(!previous ||
+				(previous.pid === pid && previous.startTicks === startTicks)),
+		invalid,
+	);
+	return { pid, startTicks };
+}
+
 async function processAccessCommand() {
 	const host = toolProbeHostPid;
 	const appServer = await ownedChild(host, "codex");
@@ -1660,8 +1704,12 @@ async function runImageProbe() {
 		runtime = await launch(
 			deployment(origin, "/var/lib/agent-runtime/tool-probe"),
 		);
+		setProbeStage("native-sandbox-host-identity");
+		let host = await ownedRuntimeHost(runtime.pid);
 		setProbeStage("native-sandbox-host-protection");
-		await observeHostProtection(await ownedChild(runtime.pid, "node"));
+		await observeHostProtection(host.pid);
+		setProbeStage("native-sandbox-host-liveness");
+		await ownedRuntimeHost(runtime.pid, { previous: host });
 		checks.push("host-protected-open-denied");
 		const processAccess = workspaceWrite === "available" ? {} : null;
 		for (const kind of processAccess
@@ -1673,9 +1721,13 @@ async function runImageProbe() {
 				runtime = await launch(
 					deployment(origin, "/var/lib/agent-runtime/tool-probe"),
 				);
+				setProbeStage("native-sandbox-host-identity");
+				host = await ownedRuntimeHost(runtime.pid);
 			}
+			setProbeStage("native-sandbox-host-liveness");
+			await ownedRuntimeHost(runtime.pid, { previous: host });
+			toolProbeHostPid = host.pid;
 			setProbeStage(`tool-probe-${kind}`);
-			toolProbeHostPid = await ownedChild(runtime.pid, "node");
 			toolProbeKind = kind;
 			toolProbePending = true;
 			toolProbeOutput = undefined;

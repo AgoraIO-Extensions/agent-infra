@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { runCommand } from "../deploy/release/run-command.mjs";
 import { safeRuntimeProbeFailure } from "../deploy/release/runtime-probe.mjs";
-import { workspaceWriteQualification } from "./runtime-image-probe.mjs";
+import {
+	ownedRuntimeHost,
+	workspaceWriteQualification,
+} from "./runtime-image-probe.mjs";
 import {
 	ProbeStepFailure,
 	probeStep,
@@ -241,6 +244,60 @@ test("workspace-write qualification distinguishes observed denial from other chi
 		[{ status: 0, stdout: "synthetic-private-output" }, "unexpected-output"],
 	]) {
 		assert.equal(workspaceWriteQualification(result, marker), outcome);
+	}
+});
+
+test("identifies a MainThread Host by its unique parent, fixed argv and start tick", async () => {
+	const parent = 700;
+	const pid = 731;
+	const argv = [
+		"/usr/local/bin/node",
+		"--disable-sigusr1",
+		"dist/index.mjs",
+		"",
+	].join("\0");
+	const proc =
+		({
+			candidatePid = pid,
+			children = String(candidatePid),
+			parentPid = parent,
+			startTicks = "93521",
+			state = "S",
+			command = argv,
+		} = {}) =>
+		async (path) => {
+			const fields = Array(20).fill("0");
+			fields[0] = state;
+			fields[1] = String(parentPid);
+			fields[19] = startTicks;
+			const files = {
+				[`/proc/${parent}/task/${parent}/children`]: children,
+				[`/proc/${candidatePid}/stat`]: `${candidatePid} (MainThread) ${fields.join(" ")}\n`,
+				[`/proc/${candidatePid}/cmdline`]: command,
+			};
+			assert.ok(path in files);
+			return files[path];
+		};
+	const previous = await ownedRuntimeHost(parent, { read: proc() });
+	assert.deepEqual(previous, { pid, startTicks: "93521" });
+	assert.deepEqual(
+		await ownedRuntimeHost(parent, { previous, read: proc() }),
+		previous,
+	);
+	for (const options of [
+		{ children: "" },
+		{ children: `${pid} 732` },
+		{ candidatePid: 732 },
+		{ parentPid: 701 },
+		{ startTicks: "93522" },
+		{ state: "Z" },
+		{ command: argv.replace("/usr/local/bin/node", "/tmp/node") },
+		{ command: argv.replace("dist/index.mjs", "other.mjs") },
+	]) {
+		await assert.rejects(
+			ownedRuntimeHost(parent, { previous, read: proc(options) }),
+			/owned Runtime Host identity/i,
+		);
 	}
 });
 
