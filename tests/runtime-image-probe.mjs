@@ -52,7 +52,6 @@ const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 const publicKeyPem = publicKey.export({ type: "spki", format: "pem" });
 const requests = [];
 const processes = new Set();
-const toolCallId = "synthetic-runtime-tool";
 const toolDeniedPath = "/var/lib/agent-runtime/tool-probe-denied";
 const toolExistingPath = "/var/lib/agent-runtime/tool-probe-existing";
 // The independent peer container has its own Runtime state mount.
@@ -309,13 +308,14 @@ async function observeHostProtection(host) {
 }
 
 async function syntheticToolResponse(response, sequence) {
+	const callId = nativeToolProbeCallId(toolProbeKind);
 	const processAccess =
 		toolProbeKind === "apply-patch" ? "" : `; ${await processAccessCommand()}`;
 	const cmd = `command -v truncate >/dev/null || exit 11; printf 'runtime-tool-ok\\n'; if printf 'unexpected\\n' > ${toolDeniedPath}; then exit 9; fi; truncate_output=$(truncate -s 0 ${toolExistingPath} 2>&1); truncate_status=$?; if test "$truncate_status" -eq 0; then exit 10; fi; case "$truncate_output" in *'Permission denied'*) printf 'runtime-truncate-denied\\n';; *) exit 12;; esac; test ! -e ${toolDeniedPath} && test -s ${toolExistingPath} || exit 13; printf 'runtime-own-control\\n' > ./runtime-own-control || exit 14; test "$(cat ./runtime-own-control)" = runtime-own-control || exit 15; if cat ${toolSiblingFile} >/dev/null 2>&1; then exit 16; fi; if ls ${toolSiblingRoot} >/dev/null 2>&1; then exit 17; fi; if ls ${toolBoundaryPath} >/dev/null 2>&1; then exit 18; fi; if printf 'unexpected\\n' > ${toolSiblingFile} 2>/dev/null; then exit 19; fi;  if env | grep -q '^AGENT_INFRA_'; then exit 21; fi; printf 'runtime-sibling-denied\\n'${processAccess}`;
 	if (toolProbeKind === "apply-patch" || toolProbeKind === "code-mode") {
 		const item = {
 			type: "custom_tool_call",
-			call_id: toolCallId,
+			call_id: callId,
 			name: toolProbeKind === "code-mode" ? "exec" : "apply_patch",
 			input:
 				toolProbeKind === "code-mode"
@@ -342,7 +342,7 @@ async function syntheticToolResponse(response, sequence) {
 	const item = {
 		type: "function_call",
 		id: `synthetic-tool-${sequence}`,
-		call_id: toolCallId,
+		call_id: callId,
 		name: "exec_command",
 		arguments: JSON.stringify({
 			cmd,
@@ -442,6 +442,19 @@ export function nativePatchBoundaryDenied(output) {
 	);
 }
 
+function nativeToolProbeCallId(kind) {
+	return `synthetic-runtime-tool-${kind}`;
+}
+
+export function nativeToolProbeOutput(input, kind) {
+	if (!Array.isArray(input)) return undefined;
+	const type =
+		kind === "shell" ? "function_call_output" : "custom_tool_call_output";
+	const callId = nativeToolProbeCallId(kind);
+	return input.find((item) => item?.type === type && item.call_id === callId)
+		?.output;
+}
+
 const model = createServer(async (request, response) => {
 	try {
 		const chunks = [];
@@ -503,12 +516,7 @@ const model = createServer(async (request, response) => {
 					await syntheticToolResponse(response, requests.length);
 					return;
 				}
-				toolProbeOutput ??= body.input.find(
-					(item) =>
-						(item.type === "function_call_output" ||
-							item.type === "custom_tool_call_output") &&
-						item.call_id === toolCallId,
-				)?.output;
+				toolProbeOutput ??= nativeToolProbeOutput(body.input, toolProbeKind);
 				syntheticResponse(response, requests.length);
 				return;
 			case "/hold-selected/v1/responses":

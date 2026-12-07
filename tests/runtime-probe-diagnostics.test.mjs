@@ -5,6 +5,7 @@ import { safeRuntimeProbeFailure } from "../deploy/release/runtime-probe.mjs";
 import {
 	nativePatchBoundaryDenied,
 	nativePatchToolOffered,
+	nativeToolProbeOutput,
 	ownedRuntimeHost,
 	workspaceWriteQualification,
 } from "./runtime-image-probe.mjs";
@@ -40,6 +41,60 @@ test("native image patch proof requires the advertised custom tool and a filesys
 		"Success. Updated the following files:",
 	])
 		assert.equal(nativePatchBoundaryDenied(output), false);
+});
+
+test("native image probe uses only the current tool call's result type and ID", () => {
+	const oldDenial =
+		"patch rejected: writing outside of the project; rejected by user approval settings";
+	const history = [
+		{
+			type: "function_call_output",
+			call_id: "synthetic-runtime-tool",
+			output: "historical shell",
+		},
+		{
+			type: "custom_tool_call_output",
+			call_id: "synthetic-runtime-tool-old-patch",
+			output: oldDenial,
+		},
+		{
+			type: "function_call_output",
+			call_id: "synthetic-runtime-tool-apply-patch",
+			output: oldDenial,
+		},
+	];
+	assert.equal(nativeToolProbeOutput(history, "apply-patch"), undefined);
+	const present = [
+		...history,
+		{
+			type: "custom_tool_call_output",
+			call_id: "synthetic-runtime-tool-apply-patch",
+			output: "unsupported custom tool call: apply_patch",
+		},
+		{
+			type: "function_call_output",
+			call_id: "synthetic-runtime-tool-shell",
+			output: "current shell",
+		},
+		{
+			type: "custom_tool_call_output",
+			call_id: "synthetic-runtime-tool-code-mode",
+			output: "current code-mode",
+		},
+	];
+	assert.equal(
+		nativeToolProbeOutput(present, "apply-patch"),
+		"unsupported custom tool call: apply_patch",
+	);
+	assert.equal(
+		nativePatchBoundaryDenied(nativeToolProbeOutput(present, "apply-patch")),
+		false,
+	);
+	assert.equal(nativeToolProbeOutput(present, "shell"), "current shell");
+	assert.equal(
+		nativeToolProbeOutput(present, "code-mode"),
+		"current code-mode",
+	);
 });
 
 test("probe diagnostic only retains bounded permitted fields", () => {
