@@ -361,8 +361,11 @@ async function nativeEvidence(
 		run_id: 101,
 		run_attempt: 1,
 		head_sha: executor,
-		started_at: name === "Plan" ? instant(-60_000) : instant(1_000),
-		completed_at: status === "completed" ? instant(500) : null,
+		started_at: instant(
+			name === "Plan" ? -60_000 : name === "Apply" ? 1_000 : 600,
+		),
+		completed_at:
+			status === "completed" ? instant(name === "Plan" ? 500 : 800) : null,
 		steps: name === "Approve" ? [{ name: "Record approval", conclusion }] : [],
 	});
 	const jobs =
@@ -685,7 +688,7 @@ it("checks the original final ZIP64 Plan, approval scope and projection against 
 		apply.finalPlanArchive,
 	);
 	expect((await call(apply, { check_run_id: "212" })).status).toBe(403);
-	await nativeEvidence(
+	const ordered = await nativeEvidence(
 		"apply",
 		true,
 		planSha256,
@@ -693,6 +696,114 @@ it("checks the original final ZIP64 Plan, approval scope and projection against 
 		apply.finalPlanArchive,
 	);
 	expect((await call(apply, { check_run_id: "212" })).status).toBe(200);
+	const approveCompleted = ordered.jobs.find(
+		({ name }) => name === "Approve",
+	)?.completed_at;
+	if (!approveCompleted) throw new Error("Missing approval completion fixture");
+	await writeNativeCollection(
+		"jobs",
+		ordered.jobs.map((row) =>
+			row.name === "Plan" ? { ...row, completed_at: approveCompleted } : row,
+		),
+	);
+	expect(
+		(await call(apply, { check_run_id: "212" })).status,
+		"Approve ran before Plan completed, after the final registration",
+	).toBe(403);
+	const handoffAt = new Date(Math.floor(Date.now() / 1_000) * 1_000)
+		.toISOString()
+		.replace(".000Z", "Z");
+	const atHandoff = await nativeEvidence(
+		"apply",
+		true,
+		planSha256,
+		undefined,
+		apply.finalPlanArchive,
+		request,
+		{ applyStarted: handoffAt, planCompleted: handoffAt },
+	);
+	expect(
+		(await call(apply, { check_run_id: "212" })).status,
+		"final Plan registered in the same recorded second as Apply",
+	).toBe(200);
+	await writeNativeCollection(
+		"artifacts",
+		atHandoff.artifacts.map((artifact) => ({
+			...artifact,
+			created_at: handoffAt,
+		})),
+	);
+	expect(
+		(await call(apply, { check_run_id: "212" })).status,
+		"query and final Plan registered in the same recorded second as Apply",
+	).toBe(200);
+	const workflow = ".github/workflows/deploy-production.yml";
+	const trustedWorkflow = await readFile(
+		new URL(`../../../${workflow}`, import.meta.url),
+		"utf8",
+	);
+	const independentApproval = trustedWorkflow.replace(
+		"    needs: [plan, candidate]",
+		"    needs: []",
+	);
+	expect(independentApproval).not.toBe(trustedWorkflow);
+	workflowOverrides.set(workflow, Buffer.from(independentApproval));
+	try {
+		expect((await call(apply, { check_run_id: "212" })).status).toBe(403);
+	} finally {
+		workflowOverrides.delete(workflow);
+	}
+	const earlier = new Date(Date.parse(handoffAt) - 1_000).toISOString();
+	const candidate = atHandoff.jobs.find(({ name }) => name === "candidate");
+	if (!candidate) throw new Error("Missing skipped candidate fixture");
+	const skippedStartedEarlier = atHandoff.jobs.map((row) =>
+		row.id === candidate.id ? { ...row, started_at: earlier } : row,
+	);
+	await writeNativeCollection("jobs", skippedStartedEarlier);
+	expect(
+		(await call(apply, { check_run_id: "212" })).status,
+		"a completed skipped candidate did not execute at its recorded start",
+	).toBe(200);
+	for (const jobs of [
+		atHandoff.jobs.map((row) =>
+			row.name === "Approve" ? { ...row, started_at: earlier } : row,
+		),
+		atHandoff.jobs.map((row) =>
+			row.name === "Plan" ? { ...row, completed_at: earlier } : row,
+		),
+		skippedStartedEarlier.map((row) =>
+			row.id === candidate.id ? { ...row, completed_at: earlier } : row,
+		),
+		[
+			...atHandoff.jobs,
+			{
+				...candidate,
+				id: 999,
+				name: "Unrelated active job",
+				status: "in_progress",
+				conclusion: null,
+				started_at: null,
+				completed_at: null,
+			},
+		],
+	]) {
+		await writeNativeCollection("jobs", jobs);
+		expect((await call(apply, { check_run_id: "212" })).status).toBe(403);
+	}
+	await writeNativeCollection("jobs", atHandoff.jobs);
+	const later = new Date(Date.parse(handoffAt) + 1_000).toISOString();
+	await writeNativeCollection(
+		"artifacts",
+		atHandoff.artifacts.map((artifact) => ({
+			...artifact,
+			created_at: artifact.id === 201 ? later : handoffAt,
+		})),
+	);
+	expect(
+		(await call(apply, { check_run_id: "212" })).status,
+		"query registered after final Plan",
+	).toBe(403);
+	await writeNativeCollection("artifacts", atHandoff.artifacts);
 	expect(
 		(
 			await call(
@@ -838,9 +949,9 @@ async function applyAtNativeHandoff(
 	archive.addBuffer(Buffer.from(planned.body), planned.entry);
 	archive.end();
 	const bytes = await content;
-	const planCompleted = new Date().toISOString();
-	const applyStart =
-		Math.floor(Date.parse(planCompleted) / 1_000) * 1_000 + 1_000;
+	const planCompletedAt = Math.floor(Date.now() / 1_000) * 1_000;
+	const planCompleted = new Date(planCompletedAt).toISOString();
+	const applyStart = planCompletedAt + 1_000;
 	await delay(Math.max(0, applyStart - Date.now()));
 	const writerReadback = freshReadback();
 	const finalPlanArchive = bytes.toString("base64");
@@ -1017,6 +1128,31 @@ it("uses native current and rolling writer readback with an independently instal
 		const applyClaims = { check_run_id: "212" };
 		const applied = await call(sameSecond.apply, applyClaims);
 		expect(applied.status, await applied.text()).toBe(200);
+		const handoffAt = sameSecond.jobs.find(
+			({ name }) => name === "Apply",
+		)?.started_at;
+		if (!handoffAt) throw new Error("Missing Apply handoff fixture");
+		await writeNativeCollection(
+			"jobs",
+			sameSecond.jobs.map((row) =>
+				row.name === "Plan" ? { ...row, completed_at: handoffAt } : row,
+			),
+		);
+		for (const atHandoff of [[202], [201, 202]]) {
+			await writeNativeCollection(
+				"artifacts",
+				sameSecond.artifacts.map((artifact) =>
+					atHandoff.includes(artifact.id)
+						? { ...artifact, created_at: handoffAt }
+						: artifact,
+				),
+			);
+			expect(
+				(await call(sameSecond.apply, applyClaims)).status,
+				"Plan registrations at the approved writer readback handoff",
+			).toBe(200);
+		}
+		await writeNativeCollection("artifacts", sameSecond.artifacts);
 		const candidate = sameSecond.jobs.find(({ name }) => name === "candidate");
 		if (!candidate || !candidate.completed_at)
 			throw new Error("Missing candidate handoff fixture");
@@ -1173,11 +1309,17 @@ it("uses native current and rolling writer readback with an independently instal
 		const skippedApprovalAt = previousSecond(approve.completed_at);
 		await writeNativeCollection(
 			"jobs",
-			deployment.jobs.map((row) =>
-				row.id === approve.id
-					? { ...row, completed_at: skippedApprovalAt }
-					: row,
-			),
+			deployment.jobs.map((row) => {
+				if (row.id === approve.id)
+					return { ...row, completed_at: skippedApprovalAt };
+				if (row.name === "candidate / candidate")
+					return {
+						...row,
+						started_at: skippedApprovalAt,
+						completed_at: skippedApprovalAt,
+					};
+				return row;
+			}),
 		);
 		const throughTls = await readRecoveryOverTls(
 			deployment.apply,

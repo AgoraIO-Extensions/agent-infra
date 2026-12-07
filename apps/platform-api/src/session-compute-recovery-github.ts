@@ -94,6 +94,10 @@ const productionJobsSchema = z.object({
 		approve: z.object({
 			name: z.literal("Approve"),
 			uses: z.never().optional(),
+			needs: z
+				.array(z.enum(["plan", "candidate"]))
+				.length(2)
+				.refine((needs) => new Set(needs).size === 2),
 		}),
 		apply: z.object({
 			name: z.literal("Apply"),
@@ -213,14 +217,15 @@ export async function verifyNativeRecoveryPlan(
 	)
 		throw new RecoveryDenied();
 
-	// Only Plan can run before its registration. Any other job in the
-	// protected workflow starts after Plan, and cannot supply either artifact.
 	const planStarted = Date.parse(plan.started_at);
-	const firstOtherJob = Math.min(
-		...jobEvidence.jobs
-			.filter((row) => row.id !== plan.id && row.started_at !== null)
-			.map((row) => Date.parse(row.started_at ?? "")),
-	);
+	const planRegistrationDeadline =
+		query.phase === "plan"
+			? Math.min(
+					...jobEvidence.jobs
+						.filter((row) => row.id !== plan.id && row.started_at !== null)
+						.map((row) => Date.parse(row.started_at ?? "")),
+				)
+			: Number.POSITIVE_INFINITY;
 	function registeredArtifact(name: string, started: number, finished: number) {
 		const matches = artifactEvidence.artifacts.filter(
 			(artifact) => artifact.name === name,
@@ -246,20 +251,22 @@ export async function verifyNativeRecoveryPlan(
 		registeredArtifact(
 			sessionRecoveryArtifactNameV1(kind, attempt, query.planSha256),
 			planStarted,
-			firstOtherJob,
+			planRegistrationDeadline,
 		);
 	const registration = planArtifact("query");
+	let applyPlanCompletedAt: number | undefined;
 	let finalPlan: SessionRecoveryFinalPlanV1 | undefined;
 	if (query.phase === "apply") {
 		const approval = job("Approve");
 		const artifact = planArtifact("plan");
+		const planRegisteredThrough = Date.parse(artifact.created_at);
 		const archive = Buffer.from(query.finalPlanArchive, "base64");
 		if (
 			plan.status !== "completed" ||
 			plan.conclusion !== "success" ||
 			!plan.completed_at ||
-			Date.parse(artifact.created_at) > Date.parse(plan.completed_at) ||
-			Date.parse(registration.created_at) > Date.parse(artifact.created_at) ||
+			planRegisteredThrough > Date.parse(plan.completed_at) ||
+			Date.parse(registration.created_at) > planRegisteredThrough ||
 			artifact.digest !== `sha256:${query.finalPlanSha256}` ||
 			createHash("sha256").update(archive).digest("hex") !==
 				query.finalPlanSha256 ||
@@ -273,6 +280,7 @@ export async function verifyNativeRecoveryPlan(
 				: approval.conclusion !== "skipped")
 		)
 			throw new RecoveryDenied();
+		applyPlanCompletedAt = Date.parse(plan.completed_at);
 		try {
 			finalPlan = SessionRecoveryFinalPlanV1Schema.parse(
 				await readSessionRecoveryPlanArchive(archive),
@@ -290,20 +298,19 @@ export async function verifyNativeRecoveryPlan(
 				!isDeepStrictEqual(plannedBindings, query.plan.bindings) ||
 				Date.parse(finalPlan.projection.observedAt) < planStarted ||
 				Date.parse(finalPlan.projection.observedAt) >
-					Date.parse(artifact.created_at) + 999
+					planRegisteredThrough + 999
 			)
 				throw new RecoveryDenied();
 		} catch {
 			throw new RecoveryDenied();
 		}
 	}
-	if (query.writerReadback) {
-		const writerSha = createHash("sha256")
-			.update(JSON.stringify(query.writerReadback))
-			.digest("hex");
-		const started = Date.parse(current.started_at);
-		const observed = Date.parse(query.writerReadback.observedAt);
-		if (observed < started) throw new RecoveryDenied();
+	const started = Date.parse(current.started_at);
+	const observed = query.writerReadback
+		? Date.parse(query.writerReadback.observedAt)
+		: undefined;
+	if (observed !== undefined && observed < started) throw new RecoveryDenied();
+	if (query.phase === "apply" || query.writerReadback) {
 		const now = Date.now();
 		const overlapping = jobEvidence.jobs.filter((row) => {
 			if (row.id === current.id) return false;
@@ -326,8 +333,26 @@ export async function verifyNativeRecoveryPlan(
 				(jobEnd === null || jobEnd >= started)
 			);
 		});
-		if (overlapping.length) {
-			if (query.phase !== "apply") throw new RecoveryDenied();
+		// The final registration is bounded by Plan completion. If another job's
+		// timestamps touch that boundary, require the fixed workflow's ordering.
+		const planCompletedAt = applyPlanCompletedAt;
+		const handoffConflicts =
+			planCompletedAt === undefined
+				? []
+				: jobEvidence.jobs.filter((row) => {
+						if (row.id === plan.id) return false;
+						return (
+							(row.started_at === null
+								? row.status === "completed" || row.status === "in_progress"
+								: Date.parse(row.started_at) <= planCompletedAt) ||
+							(row.status === "completed" &&
+								row.conclusion === "skipped" &&
+								(!row.completed_at ||
+									Date.parse(row.completed_at) <= planCompletedAt))
+						);
+					});
+		if (overlapping.length || handoffConflicts.length) {
+			if (planCompletedAt === undefined) throw new RecoveryDenied();
 			const approval = job("Approve");
 			const candidateRows = jobEvidence.jobs.filter(
 				({ name }) => name === "candidate" || name === "candidate / candidate",
@@ -337,25 +362,30 @@ export async function verifyNativeRecoveryPlan(
 				throw new RecoveryDenied();
 			const candidate = job(candidateRow.name);
 			const ranCandidate = candidate.name === "candidate / candidate";
-			const predecessors = [plan, approval, candidate];
+			const predecessors = [plan, candidate, approval];
 
-			// The exact workflow establishes prerequisite order. GitHub may give a
-			// skipped prerequisite a start timestamp even though it never ran.
 			if (
 				(ranCandidate && command !== "deploy") ||
 				candidate.conclusion !== (ranCandidate ? "success" : "skipped") ||
-				predecessors.some(
-					({ status, conclusion, started_at, completed_at }) =>
-						status !== "completed" ||
-						!completed_at ||
-						Date.parse(completed_at) > started ||
-						(conclusion !== "skipped" &&
-							(!started_at ||
-								Date.parse(started_at) > Date.parse(completed_at))),
-				) ||
-				overlapping.some((row) => !predecessors.includes(row))
+				overlapping.some((row) => !predecessors.includes(row)) ||
+				handoffConflicts.some(
+					(row) => row !== current && !predecessors.includes(row),
+				)
 			)
 				throw new RecoveryDenied();
+			let predecessorCompletedAt = planCompletedAt;
+			for (const prerequisite of [candidate, approval]) {
+				const { status, conclusion, started_at, completed_at } = prerequisite;
+				if (status !== "completed" || !completed_at) throw new RecoveryDenied();
+				const completed = Date.parse(completed_at);
+				// GitHub may assign a synthetic start to a completed skipped job.
+				const began =
+					conclusion === "skipped" ? completed : Date.parse(started_at ?? "");
+				if (!(predecessorCompletedAt <= began && began <= completed))
+					throw new RecoveryDenied();
+				predecessorCompletedAt = completed;
+			}
+			if (predecessorCompletedAt > started) throw new RecoveryDenied();
 			const [workflow, called] = await Promise.all([
 				readWorkflow(recoveryWorkflowPath, executorSha, read),
 				ranCandidate
@@ -368,6 +398,11 @@ export async function verifyNativeRecoveryPlan(
 			)
 				throw new RecoveryDenied();
 		}
+	}
+	if (query.writerReadback && observed !== undefined) {
+		const writerSha = createHash("sha256")
+			.update(JSON.stringify(query.writerReadback))
+			.digest("hex");
 		registeredArtifact(
 			sessionRecoveryWriterArtifactNameV1(
 				query.phase,
