@@ -1370,18 +1370,18 @@ it("wires a replacement identity adapter's independent archive port and never fa
 		organizationIds: [],
 		authorizationRevision: "fresh",
 	};
-	const withoutFresh = `${original}\nexport const directory = { resolveUser: async () => ${JSON.stringify(ordinary)} };\n`;
+	const withoutFresh = `${original}\nexport const directory = { resolveUser: async () => (${JSON.stringify(ordinary)}) };\n`;
 	try {
 		await writeFile(path, withoutFresh);
 		const missing = run({ RUN_ARCHIVE_DIRECTORY: "true" });
-		expect(missing.status, missing.stderr).toBe(0);
+		expect(missing.status, missing.stderr || missing.stdout).toBe(0);
 		expect(JSON.parse(missing.stdout)).toEqual({ ordinary, archive: null });
 		await writeFile(
 			path,
-			`${withoutFresh}export const archiveUserDirectory = { resolveUser: async () => ${JSON.stringify(archive)} };\n`,
+			`${withoutFresh}export const archiveUserDirectory = { resolveUser: async () => (${JSON.stringify(archive)}) };\n`,
 		);
 		const provided = run({ RUN_ARCHIVE_DIRECTORY: "true" });
-		expect(provided.status, provided.stderr).toBe(0);
+		expect(provided.status, provided.stderr || provided.stdout).toBe(0);
 		expect(JSON.parse(provided.stdout)).toEqual({ ordinary, archive });
 	} finally {
 		await writeFile(path, original);
