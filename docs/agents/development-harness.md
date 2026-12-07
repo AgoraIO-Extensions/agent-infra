@@ -31,6 +31,9 @@ node scripts/dev-preflight.mjs plan
 输出包含 `sourceSha`、`required` 和 `skipped`。`skipped` 每项必须带 reason；跳过不是通过，
 receipt 只表示选择结果。命令复用仓库已有检查，不删除安全、类型、测试、构建或部署门禁。
 
+本机 Node 主版本与 `.node-version` 不一致时，receipt 多一个 `node` 字段（期望与实际版本、切换方式），stderr 同时提示。
+CI 用 `.node-version` 的版本；带 `node` 字段时的本机检查结果不能记为通过，先切换版本再重跑。
+
 ## Secret 扫描
 
 - 本地提交前（可选、推荐）：执行 `git config core.hooksPath .githooks` 为当前 clone 启用

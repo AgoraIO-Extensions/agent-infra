@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { validationPlan, verifyWorktree } from "../scripts/dev-preflight.mjs";
+import {
+	nodeVersionMismatch,
+	validationPlan,
+	verifyWorktree,
+} from "../scripts/dev-preflight.mjs";
 
 const sourceSha = "a".repeat(40);
 
@@ -137,4 +141,32 @@ test("worktree verification rejects a stale HEAD", async () => {
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
+});
+
+test("the plan flags a Node major version other than .node-version", () => {
+	assert.equal(nodeVersionMismatch("24.21.0", "24\n"), null);
+	assert.deepEqual(nodeVersionMismatch("26.12.1", "24\n"), {
+		expected: "24",
+		actual: "26.12.1",
+		fix: "本机验证要用 Node 24：安装后放到 PATH 最前（例如 `fnm use` 或 `nvm use 24`），再重跑；版本不一致时的本机结果不能记为通过",
+	});
+	// The receipt names the mismatch for the running Node, and only then.
+	const plan = JSON.parse(
+		execFileSync(
+			process.execPath,
+			[
+				"scripts/dev-preflight.mjs",
+				"plan",
+				"docs/agents/development-harness.md",
+			],
+			{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+		),
+	);
+	if (process.versions.node.split(".")[0] === "24")
+		assert.equal(plan.node, undefined);
+	else
+		assert.deepEqual(
+			[plan.node.actual, plan.node.expected],
+			[process.versions.node, "24"],
+		);
 });

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 const repositoryRoot = resolve(import.meta.dirname, "..");
 const gitBin = "git";
@@ -130,6 +130,19 @@ export function validationPlan(files, sourceSha) {
 	return { sourceSha, files: names, required: [...required], skipped };
 }
 
+// nodeVersionMismatch() compares the running Node with the major version the
+// repository pins in .node-version; CI runs that version, so local results
+// from another one do not count.
+export function nodeVersionMismatch(actual, expectedFile) {
+	const expected = String(expectedFile ?? "").trim();
+	if (!expected || actual.split(".")[0] === expected.split(".")[0]) return null;
+	return {
+		expected,
+		actual,
+		fix: `本机验证要用 Node ${expected}：安装后放到 PATH 最前（例如 \`fnm use\` 或 \`nvm use ${expected}\`），再重跑；版本不一致时的本机结果不能记为通过`,
+	};
+}
+
 function main() {
 	const [action, ...args] = process.argv.slice(2);
 	if (action === "worktree") {
@@ -143,16 +156,20 @@ function main() {
 	}
 	if (action === "plan") {
 		const sourceSha = runGit(["rev-parse", "HEAD"]);
-		console.log(
-			JSON.stringify(
-				validationPlan(
-					args.length ? args : changedFiles("origin/main"),
-					sourceSha,
-				),
-				null,
-				2,
-			),
+		const plan = validationPlan(
+			args.length ? args : changedFiles("origin/main"),
+			sourceSha,
 		);
+		const versionFile = join(repositoryRoot, ".node-version");
+		const node = nodeVersionMismatch(
+			process.versions.node,
+			existsSync(versionFile) ? readFileSync(versionFile, "utf8") : "",
+		);
+		console.log(JSON.stringify(node ? { ...plan, node } : plan, null, 2));
+		if (node)
+			console.error(
+				`Node ${node.actual} 与 .node-version（${node.expected}）不一致：${node.fix}`,
+			);
 		return;
 	}
 	fail("Usage: dev-preflight.mjs <worktree|verify|plan> ...");
