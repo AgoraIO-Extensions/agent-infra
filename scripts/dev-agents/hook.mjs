@@ -19,8 +19,11 @@ import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
 	ASK_REASONS,
+	codexQueue,
 	consumeWake,
 	NOTICE_WAKE_PREFIX,
+	peekNotices,
+	queueWake,
 	renderNotices,
 	stateDir,
 	takeNotices,
@@ -313,7 +316,12 @@ export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 
 export async function handle(
 	payload,
-	{ dir = stateDir(), rules = (root) => refreshRules(root, { dir }) } = {},
+	{
+		dir = stateDir(),
+		rules = (root) => refreshRules(root, { dir }),
+		// The Stop hook has 30 seconds, so its wake-up gives codex 20.
+		wake = codexQueue({ timeout: 20_000 }),
+	} = {},
 ) {
 	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
 	const root = repositoryRoot(cwd);
@@ -347,7 +355,15 @@ export async function handle(
 			: null;
 	}
 	if (event === "UserPromptSubmit" || event === "Stop") {
-		if (event === "Stop" && payload.stop_hook_active) return null;
+		// The Stop hook already asked for another round in this turn, so it does
+		// not ask again. A notice that arrived meanwhile queued no wake-up (the
+		// session was running), so one is queued now and starts the next turn.
+		if (event === "Stop" && payload.stop_hook_active) {
+			const unread = peekNotices(payload.session_id, { dir }).length;
+			if (unread > 0)
+				queueWake(payload.session_id, { dir, send: wake, unread });
+			return null;
+		}
 		// A queued wake-up that starts this turn has left the Codex queue.
 		if (
 			event === "UserPromptSubmit" &&

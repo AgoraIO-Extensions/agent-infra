@@ -483,11 +483,25 @@ function notifyCases(dir) {
 			"状态 25",
 		]);
 
-		// A wake-up nobody consumed within two hours (the user removed it from
-		// the queue) counts as lost, and the next notice queues another.
-		notify(4666, "状态 26", { now: at(32 + 119) });
+		// A queued wake-up stays marked until it starts a turn, however long
+		// that takes, so the thread never holds two.
+		notify(4666, "状态 26", { now: at(32 + 121) });
+		notify(4666, "状态 27", { now: at(32 + 60 * 48) });
 		assert.equal(sent.length, 2);
-		notify(4666, "状态 27", { now: at(32 + 121) });
+		consumeWake(target, { dir });
+		// Only a marker a dead process left "sending" counts as lost, after
+		// five minutes.
+		writeFileSync(
+			join(dir, "notice-wakes", `${target}.json`),
+			JSON.stringify({
+				token: "dead",
+				state: "sending",
+				at: at(300).toISOString(),
+			}),
+		);
+		notify(4666, "状态 28", { now: at(303) });
+		assert.equal(sent.length, 2);
+		notify(4666, "状态 29", { now: at(306) });
 		assert.equal(sent.length, 3);
 		consumeWake(target, { dir });
 
@@ -702,6 +716,28 @@ test("a session is in a turn when its rollout's last turn event is a start", () 
 		write("");
 		assert.equal(sessionInTurn(path), false);
 		assert.equal(sessionInTurn(undefined), false);
+		// A long turn: its start lies more than 1 MiB before the end.
+		const filler = JSON.stringify({
+			type: "response_item",
+			payload: { type: "message", text: "x".repeat(1000) },
+		});
+		write(
+			event("task_complete"),
+			event("task_started"),
+			...Array.from({ length: 2000 }, () => filler),
+		);
+		assert.equal(sessionInTurn(path), true);
+		// More than 64 MiB without a turn event is taken as still running; a
+		// shorter file without one has never run a turn.
+		const noEvents = () => filler;
+		assert.equal(
+			sessionInTurn(path, noEvents, () => 200 * 1024 * 1024),
+			true,
+		);
+		assert.equal(
+			sessionInTurn(path, noEvents, () => 1024),
+			false,
+		);
 	}));
 
 test("the wake-up starting a turn lets the next notice wake the session again", async () => {
@@ -743,6 +779,55 @@ test("the wake-up starting a turn lets the next notice wake the session again", 
 		assert.match(turn.hookSpecificOutput.additionalContext, /状态 2/);
 		notify("状态 3");
 		assert.equal(sent.length, 2);
+
+		// A notice that arrives after the Stop hook asked for another round
+		// is not lost: the repeated Stop queues a wake-up for the next turn.
+		await hook({ hook_event_name: "UserPromptSubmit", prompt: sent[1] });
+		const running = (text) =>
+			notifyOwner(4666, text, {
+				from,
+				dir,
+				send: (session, message) => sent.push(message) > 0,
+				status: () => "active",
+				inTurn: () => true,
+			});
+		running("状态 4");
+		const first = await hook({
+			hook_event_name: "Stop",
+			stop_hook_active: false,
+		});
+		assert.match(first.reason, /状态 4/);
+		running("状态 5");
+		const woken = [];
+		const again = await handle(
+			{
+				session_id: target,
+				cwd: process.cwd(),
+				hook_event_name: "Stop",
+				stop_hook_active: true,
+			},
+			{ dir, rules: () => "", wake: (...args) => woken.push(args) > 0 },
+		);
+		assert.equal(again, null);
+		assert.equal(woken.length, 1);
+		assert.equal(woken[0][0], target);
+		assert.match(woken[0][1], /入队时有 1 条未读通知/);
+		// That wake-up is queued: no second one until it starts a turn, and a
+		// repeated Stop with nothing unread queues none.
+		notify("状态 6");
+		assert.equal(sent.length, 2);
+		const none = [];
+		await hook({ hook_event_name: "UserPromptSubmit", prompt: woken[0][1] });
+		await handle(
+			{
+				session_id: target,
+				cwd: process.cwd(),
+				hook_event_name: "Stop",
+				stop_hook_active: true,
+			},
+			{ dir, rules: () => "", wake: (...args) => none.push(args) > 0 },
+		);
+		assert.equal(none.length, 0);
 	} finally {
 		if (outer !== undefined) process.env.CODEX_THREAD_ID = outer;
 		rmSync(dir, { recursive: true, force: true });

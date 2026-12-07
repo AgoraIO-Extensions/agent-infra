@@ -87,7 +87,7 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   - 距上次检查不少于 10 分钟时，把干净的 detached checkout 快进到最新 main。`AGENTS.md`、`.agents/`、`.codex/`、
     `CODING_STANDARDS.md` 或工作流 Spec 有变化时，注入一句提示和变化的文件，请主会话重读。
   - `Stop` 时，本轮最后一条回复像是在等用户，而本会话负责的 Issue 没有登记由用户处理的人工事项，就提示它登记或自己继续。
-  - `Stop` 有上述任一内容时请求再跑一轮，`stop_hook_active` 为真时不再请求。
+  - `Stop` 有上述任一内容时请求再跑一轮，`stop_hook_active` 为真时不再请求；这时仍有未读通知就排一条唤醒（见下文）。
 
 巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
 只写本地状态，`--wake` 时另给会话发唤醒消息；不派单、不触发部署：
@@ -146,8 +146,10 @@ Issue，解除后已有活动的会话（它已经知道，常常就是它自己
 `--key <话题>` 组成，同 key 的未读通知被新的替换，缺省 24 小时（`--ttl <小时>`，最长 168）后过期丢弃，因此内容按
 [AGENTS.md「Codex Agents」](../../AGENTS.md#codex-agents)写当前完整状态，不写增量。话题与内容一样经凭证检查才写入本地状态。
 负责会话停着时，用 `codex queue --resume` 排一条不带通知内容的固定唤醒，写明入队时有几条未读通知；这条唤醒开始一个回合
-（hook 在 `UserPromptSubmit` 看到它）之前不再排第二条，用户输入、`Stop` 取走通知都不算；排了 2 小时仍没开始回合的唤醒
-视为已被移除，下一条通知可以再排。负责会话正在跑回合时不排唤醒，回合结束时由 `Stop` 注入。内容在回合里由 hook 注入，
+（hook 在 `UserPromptSubmit` 看到它）之前不再排第二条，不论等多久，用户输入、`Stop` 取走通知都不算；只有发送中途进程退出
+留下、超过 5 分钟的发送标记视为丢失。负责会话正在跑回合（rollout 末尾最多读 64 MiB，最后的回合事件是开始；更长的回合按
+仍在运行处理）时不排唤醒，回合结束时由 `Stop` 注入；`Stop` 已请求过再跑一轮（`stop_hook_active`）时不再请求，若其间又有
+未读通知，就排一条唤醒，在下一回合注入。内容在回合里由 hook 注入，
 因此排队期间状态变了也不会送达旧内容。负责会话已归档、找不到或不是 Codex 会话时不排唤醒，通知留在本地。
 `state.mjs inbox [--session <id>]` 列出某会话未读、未过期的通知，在 Codex 会话里省略时取本会话。已经排进 Codex 队列的旧消息
 由用户在 Codex Desktop 处理。

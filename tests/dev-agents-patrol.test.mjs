@@ -746,8 +746,12 @@ test("wake-ups are queued through codex on the Desktop control socket", () =>
 test("prompt submit and stop hooks inject unread notices once", async () =>
 	withDir(async (dir) => {
 		const cwd = process.cwd();
+		const woken = [];
 		const hook = (payload) =>
-			handle({ session_id: ACTIVE, cwd, ...payload }, { dir, rules: () => "" });
+			handle(
+				{ session_id: ACTIVE, cwd, ...payload },
+				{ dir, rules: () => "", wake: (...args) => woken.push(args) > 0 },
+			);
 		addNotice(
 			ACTIVE,
 			{
@@ -766,9 +770,14 @@ test("prompt submit and stop hooks inject unread notices once", async () =>
 			{ key: "disk", state: "low", text: "磁盘：剩余 31 GiB。" },
 			{ dir, now },
 		);
+		// A repeated Stop does not ask again; it queues one wake-up instead.
 		assert.equal(
 			await hook({ hook_event_name: "Stop", stop_hook_active: true }),
 			null,
+		);
+		assert.deepEqual(
+			woken.map(([session]) => session),
+			[ACTIVE],
 		);
 		const stop = await hook({
 			hook_event_name: "Stop",
