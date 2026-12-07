@@ -30,6 +30,7 @@ import {
 import type {
 	RuntimeExternalActionAuthorization,
 	RuntimeNativeCommandCommandV1,
+	RuntimeNativeCommandCommandV2,
 	RuntimeNativeMetadataReadContextV1,
 	RuntimeNativeSkillCommandV1,
 } from "./driver.js";
@@ -164,6 +165,140 @@ it("enables Claude native Skill loading only after the Applied root verifies", a
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+it("projects Claude Native compact as a V2 state-changing command on the original loaded Session", async () => {
+	const fixture = await claudeNativeFixture();
+	try {
+		await fixture.restart({
+			...fixture.options,
+			authorizeModelAction: async () => ({
+				relayKey: "synthetic-frozen-relay-key",
+			}),
+		});
+		const execution = claudeCommand("v2-catalog");
+		const accepted = await fixture.driver.execute(execution);
+		await fixture.settled(accepted.nativeSessionRef, execution.executionId);
+		expect(
+			await fixture.driver.readNativeMetadataV2(
+				"commands",
+				metadataRead(accepted.nativeSessionRef),
+			),
+		).toMatchObject({
+			selector: "commands",
+			projectionVersion: 2,
+			capabilities: [
+				{
+					schemaVersion: 2,
+					name: "compact",
+					effect: "state_changing",
+					parameters: [],
+				},
+			],
+		});
+	} finally {
+		await fixture.close();
+	}
+}, 30_000);
+
+it("executes a Claude Native V2 compact through the frozen original selection and journals it once", async () => {
+	const fixture = await claudeNativeFixture(true);
+	try {
+		const seed = claudeCommand("compact-seed");
+		const accepted = await fixture.driver.execute(seed);
+		const nativeSessionRef = accepted.nativeSessionRef;
+		await fixture.settled(nativeSessionRef, seed.executionId);
+		const selected = await fixture.driver.readNativeMetadataV2(
+			"commands",
+			metadataRead(nativeSessionRef),
+		);
+		const compact = selected.capabilities.find(
+			(entry) => entry.name === "compact",
+		);
+		if (!compact) throw new Error("Missing compact capability");
+		const command: RuntimeNativeCommandCommandV2 = {
+			schemaVersion: 2,
+			kind: "native-command",
+			agentId: seed.agentId,
+			conversationId: seed.conversationId,
+			sessionGeneration: seed.sessionGeneration,
+			executionId: "execution-v2-compact",
+			turnId: "turn-v2-compact",
+			operationId: "execution-v2-compact",
+			nativeSessionRef,
+			capabilityId: compact.id,
+			directoryRevision: selected.revision,
+			capabilityName: compact.name,
+			capabilitySourceVersion: compact.source.version,
+			parameters: "",
+			parametersDigest: createHash("sha256").update("").digest("hex"),
+			effect: "state_changing",
+			selection: seed.selection,
+			keyBinding: {
+				purpose: "agent-default",
+				subjectId: seed.agentId,
+				ciphertextRef: "synthetic-frozen-relay-key-reference",
+				version: 2,
+			},
+			authorizationRecordId: "compact-grant",
+		};
+		const authority = {
+			principal: { kind: "user" as const, id: "reader-1" },
+			scope: {
+				agentId: command.agentId,
+				conversationId: command.conversationId,
+				executionId: command.executionId,
+				sessionGeneration: command.sessionGeneration,
+			},
+		};
+		const context = {
+			nativeCommand: {
+				...metadataRead(nativeSessionRef),
+				assertCurrent: () => authority,
+				revalidate: async () => authority,
+			},
+		};
+		const callsBefore = fixture.calls.length;
+		await expect(
+			fixture.driver.execute(
+				{
+					...command,
+					selection: { ...command.selection, modelOptionId: "option-two" },
+				},
+				context,
+			),
+		).rejects.toMatchObject({ code: "RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED" });
+		expect(fixture.calls).toHaveLength(callsBefore);
+		const first = await fixture.driver.execute(
+			fixture.driver.createNativeCommandCommandV2(command),
+			context,
+		);
+		expect(first).toMatchObject({
+			schemaVersion: 2,
+			keyBinding: command.keyBinding,
+			selection: command.selection,
+			nativeSessionRef,
+			result: { outcome: "accepted" },
+		});
+		await fixture.settled(nativeSessionRef, command.executionId);
+		const callsAfter = fixture.calls.length;
+		await fixture.restart();
+		await expect(
+			fixture.driver.lookupOperation(command),
+		).resolves.toMatchObject({
+			state: "found",
+			record: { schemaVersion: 2, keyBinding: command.keyBinding },
+		});
+		await expect(
+			fixture.driver.execute(command, context),
+		).resolves.toMatchObject({
+			schemaVersion: 2,
+			result: { outcome: "accepted" },
+		});
+		expect(fixture.calls).toHaveLength(callsAfter);
+	} finally {
+		await fixture.close();
+	}
+}, 30_000);
 
 it("returns an empty Hub directory for a live Claude Native Session without an Applied binding", async () => {
 	const fixture = await claudeNativeFixture();

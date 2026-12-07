@@ -26,9 +26,9 @@ import {
 	type NativeMetadataSelectorV1,
 	RuntimeCapabilitiesV1Schema,
 	RuntimeDriverCommandV1Schema,
+	RuntimeDriverCommandV2Schema,
 	RuntimeDriverOperationRecordV1Schema,
-	RuntimeDriverSubmitTurnCommandV2Schema,
-	RuntimeDriverSubmitTurnOperationRecordV2Schema,
+	RuntimeDriverOperationRecordV2Schema,
 	type RuntimeEvent,
 	RuntimeEventSchema,
 	type RuntimeEventV1,
@@ -90,6 +90,7 @@ import type {
 	RuntimeExternalActionAuthorizer,
 	RuntimeModelDirectory,
 	RuntimeNativeCommandCommandV1,
+	RuntimeNativeCommandCommandV2,
 	RuntimeNativeMetadataReadContextV1,
 	RuntimeNativeSkillBindingRequestV1,
 	RuntimeNativeSkillCommandV1,
@@ -105,13 +106,17 @@ import {
 	type DynamicConnectionClientV1,
 	openDynamicConnectionV1,
 } from "./dynamic-connection.js";
-import { RuntimeHostError } from "./errors.js";
+import {
+	RuntimeHostError,
+	RuntimeNativeCommandNotSubmittedError,
+} from "./errors.js";
 import {
 	openRuntimeMessagesTransport,
 	type RuntimeMessagesTransportDiagnostic,
 } from "./messages-model-transport.js";
 import {
 	projectNativeMetadataCommandsV1,
+	projectNativeMetadataCommandsV2,
 	projectNativeMetadataSkillsV1,
 	uninstalledSkillHubGenerationV1,
 } from "./native-metadata-projection.js";
@@ -472,6 +477,14 @@ function unavailable(): never {
 		"unavailable",
 	);
 }
+function nativeMetadataSessionNotLoaded(): never {
+	throw new RuntimeHostError(
+		"RUNTIME_NATIVE_METADATA_SESSION_NOT_LOADED",
+		"Original native Session is not loaded",
+		409,
+	);
+}
+
 function nativeMetadataUnsupported(): never {
 	throw new RuntimeHostError(
 		"RUNTIME_NATIVE_METADATA_UNSUPPORTED",
@@ -641,6 +654,25 @@ function projectClaudeNativeCommands(input: {
 				)
 				.map((command) => ({ ...command, source: "claude" })),
 		},
+	});
+}
+
+function projectClaudeNativeCompactV2(input: {
+	readonly nativeSessionRef: string;
+	readonly configVersion: string;
+	readonly commands: readonly ClaudeNativeCommandV1[];
+}) {
+	return projectNativeMetadataCommandsV2({
+		nativeSessionRef: input.nativeSessionRef,
+		configVersion: input.configVersion,
+		source: { name: "Claude", version: CLAUDE_NATIVE_PROVENANCE.nativeVersion },
+		directory: {
+			commands: input.commands
+				.filter((command) => command.name === "compact")
+				.map((command) => ({ ...command, source: "claude" })),
+		},
+		effect: "state_changing",
+		argumentHint: "",
 	});
 }
 
@@ -880,7 +912,9 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 		};
 	}
 
-	createNativeCommandCommand(command: RuntimeNativeCommandCommandV1) {
+	private assertNativeCommandDefinition(
+		command: RuntimeNativeCommandCommandV1 | RuntimeNativeCommandCommandV2,
+	) {
 		if (
 			command.capabilitySourceVersion !==
 				CLAUDE_NATIVE_PROVENANCE.nativeVersion ||
@@ -898,6 +932,23 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			)
 		)
 			nativeSkillUnsupported();
+	}
+
+	createNativeCommandCommand(command: RuntimeNativeCommandCommandV1) {
+		this.assertNativeCommandDefinition(command);
+		return command;
+	}
+
+	createNativeCommandCommandV2(command: RuntimeNativeCommandCommandV2) {
+		if (
+			!this.options.authorizeModelAction ||
+			command.capabilityName !== "compact" ||
+			command.effect !== "state_changing" ||
+			command.operationId !== command.executionId ||
+			command.parameters !== ""
+		)
+			nativeSkillUnsupported();
+		this.assertNativeCommandDefinition(command);
 		return command;
 	}
 
@@ -1147,7 +1198,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 					if (operation.record) {
 						const record = (
 							operation.record.schemaVersion === 2
-								? RuntimeDriverSubmitTurnOperationRecordV2Schema
+								? RuntimeDriverOperationRecordV2Schema
 								: RuntimeDriverOperationRecordV1Schema
 						).parse(operation.record);
 						if (
@@ -1525,7 +1576,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 	): Promise<RuntimeDriverOperationRecord> {
 		const command = (
 			value.schemaVersion === 2
-				? RuntimeDriverSubmitTurnCommandV2Schema
+				? RuntimeDriverCommandV2Schema
 				: RuntimeDriverCommandV1Schema
 		).parse(value);
 		if (this.closed) unavailable();
@@ -1550,7 +1601,14 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 					context?.fileBridge,
 					context?.browser,
 				);
-			if (command.kind === "native-command") return this.submit(file, command);
+			if (command.kind === "native-command")
+				return this.submit(
+					file,
+					command,
+					undefined,
+					undefined,
+					context?.nativeCommand,
+				);
 			if (command.kind === "supplement")
 				return this.resolve(file, command, { outcome: "busy" });
 			const turn = file
@@ -1606,6 +1664,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 		command: Submit | NativeCommand,
 		fileBridge?: RuntimeFileBridgePortV1,
 		browser?: RuntimeDriverExecutionContextV1["browser"],
+		authority?: RuntimeNativeMetadataReadContextV1,
 	) {
 		const before = file.read();
 		const ref = before.binding.ref;
@@ -1617,20 +1676,21 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 		)
 			unavailable();
 		if (before.cancelled) unavailable();
+		const compactV2 =
+			command.kind === "native-command" && command.schemaVersion === 2
+				? command
+				: undefined;
+		const priorSelection = before.turns.at(-1)?.selection;
 		const selection =
-			command.kind === "submit-turn" && command.schemaVersion === 2
+			compactV2?.selection ??
+			(command.kind === "submit-turn" && command.schemaVersion === 2
 				? command.selection
-				: command.kind === "native-command"
-					? (before.turns.at(-1)?.selection ?? {
-							schemaVersion: 1 as const,
-							modelOptionId: this.options.defaultModelOptionId,
-							reasoningLevel: this.options.defaultReasoningLevel,
-						})
-					: {
-							schemaVersion: 1 as const,
-							modelOptionId: this.options.defaultModelOptionId,
-							reasoningLevel: this.options.defaultReasoningLevel,
-						};
+				: ((command.kind === "native-command" ? priorSelection : undefined) ?? {
+						schemaVersion: 1 as const,
+						modelOptionId: this.options.defaultModelOptionId,
+						reasoningLevel: this.options.defaultReasoningLevel,
+					}));
+
 		const option = this.options.modelOptions.find(
 			(option) =>
 				option.modelOptionId === selection.modelOptionId &&
@@ -1656,6 +1716,37 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			)
 		)
 			conflict();
+		const assertCompactCurrent = () => {
+			if (!compactV2) return;
+			if (
+				!authority ||
+				authority.signal.aborted ||
+				authority.expiresAt <= Date.now() ||
+				this.closed
+			)
+				runtimeAuthorizationDenied();
+			const scope = authority.assertCurrent().scope;
+			if (
+				authority.nativeSessionRef !== ref ||
+				scope.agentId !== compactV2.agentId ||
+				scope.conversationId !== compactV2.conversationId ||
+				scope.executionId !== compactV2.executionId ||
+				scope.sessionGeneration !== compactV2.sessionGeneration
+			)
+				runtimeAuthorizationDenied();
+		};
+		if (compactV2) {
+			this.createNativeCommandCommandV2(compactV2);
+			if (
+				priorSelection?.modelOptionId !== selection.modelOptionId ||
+				priorSelection.reasoningLevel !== selection.reasoningLevel ||
+				before.turns.at(-1)?.configVersion !== this.options.configVersion ||
+				!this.handles.has(ref)
+			)
+				nativeSkillUnsupported();
+			await authority?.revalidate();
+			assertCompactCurrent();
+		}
 		const nativeCommandInput =
 			command.kind === "native-command"
 				? `/${command.capabilityName}${
@@ -2635,25 +2726,39 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			return result(command, ref, unknownResult);
 		}
 		if (command.kind === "native-command") {
+			const closeBeforeSend = async () => {
+				await native.close().catch(() => {});
+				if (standardMcp) await standardMcp.close().catch(() => {});
+				browserAbortController.abort();
+				await transport.close();
+			};
 			try {
+				assertCompactCurrent();
 				const skillNames = verifiedClaudeNativeSkillNames(
 					this.options.skillDirectory,
 				);
 				const current = parseClaudeNativeCommands(
 					selectClaudeNativeCommandRecords(
 						await boundedNativeCommandRead(native.query.supportedCommands(), {
-							signal: AbortSignal.timeout(30_000),
-							expiresAt: Date.now() + 30_000,
+							signal: compactV2
+								? (authority?.signal ?? AbortSignal.abort())
+								: AbortSignal.timeout(30_000),
+							expiresAt: compactV2
+								? (authority?.expiresAt ?? 0)
+								: Date.now() + 30_000,
 						}),
 						skillNames,
 					),
 				);
-				const projection = projectClaudeNativeCommands({
+				const projectionInput = {
 					nativeSessionRef: command.nativeSessionRef,
 					configVersion: this.options.configVersion,
 					commands: current,
 					...(skillNames ? { skillNames } : {}),
-				});
+				};
+				const projection = compactV2
+					? projectClaudeNativeCompactV2(projectionInput)
+					: projectClaudeNativeCommands(projectionInput);
 				if (
 					projection.selector !== "commands" ||
 					projection.revision !== command.directoryRevision ||
@@ -2665,22 +2770,30 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 					)
 				)
 					throw new Error("RUNTIME_NATIVE_CAPABILITY_STALE");
+				if (compactV2) {
+					await authority?.revalidate();
+					assertCompactCurrent();
+				}
 			} catch {
-				await native.close().catch(() => {});
-				if (standardMcp) await standardMcp.close().catch(() => {});
-				browserAbortController.abort();
-				await transport.close();
-				await file.update((state) => {
-					state.operations = state.operations.filter(
-						(entry) => entry.key !== operationKey(command),
-					);
-					state.turns = state.turns.filter(
-						(entry) => entry.executionId !== command.executionId,
-					);
-				});
+				await closeBeforeSend();
+				const discarded = await discardUnsubmittedTurn();
+				if (compactV2 && discarded)
+					throw new RuntimeNativeCommandNotSubmittedError();
 				nativeSkillUnsupported();
 			}
 			await admit();
+			try {
+				assertCompactCurrent();
+			} catch {
+				await closeBeforeSend();
+				await this.status(file, command.executionId, "failed");
+				return this.resolve(file, command, {
+					outcome: "rejected",
+					code: "RUNTIME_AUTHORIZATION_DENIED",
+					message: "Native command authorization is no longer current",
+					retryable: false,
+				});
+			}
 			native.send(initialMessage);
 		}
 		handle = {
@@ -3078,11 +3191,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			!this.closed &&
 			!this.handles.has(read.nativeSessionRef)
 		)
-			throw new RuntimeHostError(
-				"RUNTIME_NATIVE_METADATA_SESSION_NOT_LOADED",
-				"Original native Session is not loaded",
-				409,
-			);
+			nativeMetadataSessionNotLoaded();
 		const nativeRead: ClaudeNativeCommandReadContext = {
 			nativeSessionRef: read.nativeSessionRef,
 			signal: read.signal,
@@ -3116,6 +3225,42 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			});
 		}
 		nativeMetadataUnsupported();
+	}
+
+	async readNativeMetadataV2(
+		_selector: "commands",
+		read: RuntimeNativeMetadataReadContextV1,
+	) {
+		read.assertCurrent();
+		if (!this.options.authorizeModelAction) nativeMetadataUnsupported();
+		const handle = this.handles.get(read.nativeSessionRef);
+		if (!this.closed && !handle) nativeMetadataSessionNotLoaded();
+		const assertCurrent = () => {
+			if (
+				this.closed ||
+				!handle ||
+				handle.retiring ||
+				this.handles.get(read.nativeSessionRef) !== handle
+			)
+				runtimeAuthorizationDenied();
+			read.assertCurrent();
+		};
+		const revalidate = async () => {
+			await read.revalidate();
+			assertCurrent();
+		};
+		const commands = await this.discoverNativeCommands({
+			...read,
+			assertCurrent,
+			revalidate,
+		});
+		const projection = projectClaudeNativeCompactV2({
+			nativeSessionRef: read.nativeSessionRef,
+			configVersion: this.options.configVersion,
+			commands,
+		});
+		await revalidate();
+		return projection;
 	}
 
 	async discoverNativeCommands(

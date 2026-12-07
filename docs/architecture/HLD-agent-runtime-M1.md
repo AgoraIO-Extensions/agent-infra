@@ -377,11 +377,11 @@ finalizer 不得返回 Promise/thenable、执行工具/模型/业务或写持久
 | 默认 Driver | Web V2 可调用能力 | 受限原因 |
 | --- | --- | --- |
 | Codex app-server | `thread/read`（查看原生会话状态）、`thread/compact/start`（压缩） | 压缩按执行授权与原 Session 的模型配置复核 |
-| Claude Native | 无 V2 命令 | SDK 能发现 `compact`，旧 Driver 可执行，但尚缺 V2 目录及有状态准入，Web 不把它降级成只读命令 |
+| Claude Native | `compact`（有状态，无参数） | 只接受原 SDK 发现的条目。复用 V6 冻结的模型选择和 Key，经已授权的原会话 resume 发送 SDK 原生命令。缺少逐次模型授权时显示协议限制 |
 | OpenCode ACP | 无 V2 命令 | ACP 有命令目录通知和原生调用路径，默认 Driver 尚缺 V2 目录及受限操作映射。Paseo 的 `review` 映射独立保留 |
 | Pi RPC | 无 V2 命令 | `get_commands` 发现扩展、模板与 Skill，`compact` 是独立 RPC。默认 Driver 尚缺 V2 目录及有状态准入。Paseo 的仅展示发现独立保留 |
 
-三种尚未接入 V2 的默认协议继续使用相同原会话，Web 显示协议限制。Skill Hub 目录另外读取。
+两种尚未接入 V2 的默认协议继续使用相同原会话，Web 显示协议限制。Skill Hub 目录另外读取。
 Worker 冻结装配的 Hub 绑定为空且该原生会话仍可读取时，Hub 投影明确为空。非空绑定仍校验
 Applied 与受控挂载，Agent 自有来源维持 §7.1.1 的独立绑定。
 
