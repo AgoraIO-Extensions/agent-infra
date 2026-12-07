@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { resolveApprovedConnectionSystemAccessV1 } from "@agent-infra/contracts/connection-consumer-profile";
 import {
 	type WorkspaceCheckpointPodProfileV1,
@@ -1188,6 +1189,31 @@ export function assemblePlatformApi(
 				channelId,
 			});
 			if (!taskBoundary) return { outcome: "denied" };
+			if (request.operation === "conversation.read") {
+				// The SQL reads above may wait in independent pools. Only use the
+				// authorization they derived if its directory facts are still current.
+				const latestUser = await resolveCurrentTaskUser(
+					input.identity,
+					identity.userId,
+					randomUUID(),
+				);
+				if (!latestUser) return { outcome: "unavailable" };
+				if (latestUser.accountStatus !== "active")
+					return { outcome: "revoked" };
+				if (
+					!isDeepStrictEqual(
+						{
+							...latestUser,
+							organizationIds: latestUser.organizationIds.toSorted(),
+						},
+						{
+							...currentUser,
+							organizationIds: currentUser.organizationIds.toSorted(),
+						},
+					)
+				)
+					return { outcome: "denied" };
+			}
 			return {
 				outcome: "allowed",
 				authority: {

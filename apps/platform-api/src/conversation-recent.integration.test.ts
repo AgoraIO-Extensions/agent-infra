@@ -1,6 +1,9 @@
 import { Buffer } from "node:buffer";
 import { once } from "node:events";
-import { RecentPersonalConversationPageV2Schema } from "@agent-infra/contracts/pilot";
+import {
+	ConversationArchiveRecoveryReceiptV1Schema,
+	RecentPersonalConversationPageV2Schema,
+} from "@agent-infra/contracts/pilot";
 import type {
 	AgentConfigurationRecordV2,
 	WorkloadReconciliationStateV1,
@@ -8,10 +11,19 @@ import type {
 import {
 	migratePlatformDatabase,
 	PostgresConversationQueryV1,
+	PostgresTaskAuthorizationStoreV1,
 } from "@agent-infra/platform-store";
 import { serve } from "@hono/node-server";
 import postgres from "postgres";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+	afterAll,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 import { agentConfigurationConformanceRecordV1 } from "../../../packages/platform-core/src/agent-configuration.conformance.js";
 import {
 	type PostgresTestDatabase,
@@ -214,25 +226,31 @@ beforeAll(async () => {
 	const unused = async () => {
 		throw new Error("unused fixture adapter");
 	};
-	assembly = assemblePlatformApi({
-		taskAdmissionPolicy: {
-			maximumWaitingTasksPerAgent: 2,
-			waitingTimeoutMs: 60_000,
-		},
-		databaseUrl: database.databaseUrl,
-		identity,
-		admissions: {
-			authorizationAdmission: { authorize: unused },
-			imageAdmission: { admitImage: unused },
-			modelAdmission: { admitModels: unused },
-			secretAdmission: { admitSecrets: unused },
-			channelAdmission: { admitChannels: unused },
-		},
-		allocateApplicationIds: unused,
-		prepareApplicationSecrets: unused,
-		prepareConfigurationSecrets: unused,
-		presentAgent: unused,
-	});
+	vi.stubEnv("PLATFORM_ORIGINAL_TURN_ARCHIVE_RECOVERY_WRITE", "true");
+	try {
+		assembly = assemblePlatformApi({
+			taskAdmissionPolicy: {
+				maximumWaitingTasksPerAgent: 2,
+				waitingTimeoutMs: 60_000,
+			},
+			databaseUrl: database.databaseUrl,
+			identity,
+			admissions: {
+				authorizationAdmission: { authorize: unused },
+				imageAdmission: { admitImage: unused },
+				modelAdmission: { admitModels: unused },
+				secretAdmission: { admitSecrets: unused },
+				channelAdmission: { admitChannels: unused },
+			},
+			allocateApplicationIds: unused,
+			prepareApplicationSecrets: unused,
+			prepareConfigurationSecrets: unused,
+			presentAgent: unused,
+		});
+	} finally {
+		vi.unstubAllEnvs();
+	}
+
 	server = serve({
 		fetch: createPlatformApp(assembly.dependencies).fetch,
 		hostname: "127.0.0.1",
@@ -267,6 +285,138 @@ beforeEach(async () => {
 });
 
 describe("recent generated client → production assembly/HTTP/Core → PostgreSQL", () => {
+	it("rejects new and same-key archive requests if the directory changes during the final platform query", async () => {
+		const conversationId = "archive-wait";
+		const executionId = "archive-execution";
+		const itemId = "conversation:turn:archive-execution";
+		const relayKeyId = "archive-http-key";
+		await seedConversation(
+			conversationId,
+			"a",
+			"2026-09-05T00:00:00Z",
+			"other",
+		);
+		await seedSessionSandboxFixture(sql, conversationId);
+		await sql`update platform.conversations set host_session_ref='fixture-original-host' where id=${conversationId}`;
+		await sql`insert into platform.relay_key_subjects (purpose,subject_id,last_version,current_version)
+			values ('personal','other',1,1)`;
+		await sql`insert into platform.relay_key_versions (purpose,subject_id,key_version,key_id,ciphertext)
+			values ('personal','other',1,${relayKeyId},${sql.json({ purpose: "personal", subjectId: "other", keyVersion: 1, keyId: relayKeyId })})`;
+		await sql`insert into platform.conversation_executions (
+			execution_id,conversation_id,agent_id,actor_id,channel_id,turn_id,status,session_generation,delivery_fence,
+			authorization_revision,created_at,updated_at,sandbox_id,execution_source,relay_key_purpose,relay_key_subject_id,relay_key_id,
+			relay_key_version,runtime_submit_protocol,original_operation_digest,accepted_original_host_session_ref)
+			select ${executionId},conversation_id,'a','other','web','archive-turn','completed',1,1,'old-grants',now(),now(),
+				sandbox_id,'web','personal','other',${relayKeyId},1,'v4',${"a".repeat(43)},'fixture-original-host'
+			from platform.session_sandbox_allocations where conversation_id=${conversationId}`;
+		await sql`insert into platform.outbox_items (id,scope_type,scope_id,operation,payload,status,trace_id,request_id)
+			values (${itemId},'conversation',${conversationId},'conversation.turn.submit.v1',
+				${sql.json({ schemaVersion: 1, conversationId, executionId, messageId: "archive-message", turnId: "archive-turn", sessionGeneration: 1 })},
+				'failed','trace-fixture','request-fixture')`;
+		await sql`insert into platform.audit_events (id,trace_id,actor_type,actor_id,action,target_type,target_id,outcome,request_id,agent_id,details)
+			values (${`conversation.archive:${executionId}:0000000000000001`},'trace-fixture','system','worker-fixture','conversation.archive.observed',
+				'execution',${executionId},'failed','request-fixture','a',
+				${sql.json({ archive: { schemaVersion: 1, ref: "original-failure", revision: 1, status: "unavailable", startedAtMs: 1000, deadlineAtMs: 2000, lastProgressAtMs: null, cursor: null, acknowledgedCursor: null } })})`;
+		const post = (key: string) =>
+			fetch(
+				`${origin}/api/v2/conversations/${conversationId}/executions/${executionId}/archive-recovery`,
+				{
+					method: "POST",
+					headers: {
+						Cookie: "fixture-session=other",
+						"Content-Type": "application/json",
+						"Idempotency-Key": key,
+					},
+					body: JSON.stringify({
+						schemaVersion: 1,
+						kind: "original-turn-archive",
+						failureRef: "original-failure",
+						failureRevision: 1,
+					}),
+				},
+			);
+		const initial = await post("archive-existing-01");
+		expect(initial.status, await initial.clone().text()).toBe(202);
+		const { outcome, recoveryRef } =
+			ConversationArchiveRecoveryReceiptV1Schema.parse(await initial.json());
+		expect(outcome).toBe("scheduled");
+		// A settled intent remains replayable and leaves room to exercise a new write.
+		await sql`update platform.outbox_items set status='succeeded' where id=${recoveryRef}`;
+		const saved = () => sql`
+			select id, 'intent' as kind from platform.outbox_items where scope_id=${itemId} and operation='conversation.archive.recovery.v1'
+			union all select id, 'audit' as kind from platform.audit_events where target_id=${executionId} and action='conversation.archive.recovery.v1'
+			order by kind,id`;
+		const before = await saved();
+		expect(before).toHaveLength(2);
+		const capture =
+			PostgresTaskAuthorizationStoreV1.prototype.captureUserBoundary;
+		for (const [key, finalCheck] of [
+			["archive-new-01", 3],
+			["archive-existing-01", 2],
+		] as const) {
+			for (const failure of ["revoked", "unavailable"] as const) {
+				const release = Promise.withResolvers<void>();
+				const locked = Promise.withResolvers<void>();
+				let blocker: Promise<unknown> | undefined;
+				let blockerPid: number | undefined;
+				let checks = 0;
+				const spy = vi
+					.spyOn(
+						PostgresTaskAuthorizationStoreV1.prototype,
+						"captureUserBoundary",
+					)
+					.mockImplementation(async function (
+						this: PostgresTaskAuthorizationStoreV1,
+						input,
+					) {
+						if (++checks === finalCheck) {
+							blocker = sql.begin(async (tx) => {
+								const [row] = await tx<
+									{ pid: number }[]
+								>`select pg_backend_pid() as pid`;
+								await tx`lock table platform.agent_availability in access exclusive mode`;
+								blockerPid = row?.pid;
+								locked.resolve();
+								await release.promise;
+							});
+							void blocker.catch(locked.reject);
+							await locked.promise;
+						}
+						return capture.call(this, input);
+					});
+				const pending = post(key);
+				try {
+					await expect
+						.poll(
+							async () =>
+								blockerPid === undefined
+									? 0
+									: (
+											await sql`select 1 from pg_stat_activity where ${blockerPid} = any(pg_blocking_pids(pid))
+							and query like '%agent_availability%'`
+										).length,
+							{ timeout: 3000, interval: 10 },
+						)
+						.toBeGreaterThan(0);
+					if (failure === "revoked") organizations = [];
+					else directoryFails = true;
+					release.resolve();
+					const response = await pending;
+					expect(response.status).toBe(failure === "revoked" ? 404 : 503);
+					expect(await response.text()).not.toContain(recoveryRef);
+					expect(await saved()).toEqual(before);
+				} finally {
+					release.resolve();
+					await blocker;
+					await pending;
+					spy.mockRestore();
+					organizations = ["team"];
+					directoryFails = false;
+				}
+			}
+		}
+	}, 30_000);
+
 	it("projects confirmed checkpoint states to both opted-in Web lists", async () => {
 		for (const [id, actor] of [
 			["checkpoint", "owner"],

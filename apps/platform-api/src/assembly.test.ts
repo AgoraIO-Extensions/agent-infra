@@ -11,6 +11,7 @@ import { runtimeOAuthConfigurationRevisionV1 } from "@agent-infra/contracts/runt
 import * as telemetryModule from "@agent-infra/observability";
 import {
 	PostgresAgentManagementQueryV1,
+	PostgresConversationExecutionTransactionV1,
 	PostgresConversationQueryV1,
 	PostgresTaskAuthorizationStoreV1,
 } from "@agent-infra/platform-store";
@@ -420,6 +421,139 @@ describe("Platform API production assembly", () => {
 			}),
 		).toThrow("PLATFORM_NATIVE_CAPABILITY_METADATA_DUPLICATE");
 	});
+
+	it.each([
+		["revoked", 404],
+		["unavailable", 503],
+	] as const)(
+		"withholds a same-key archive receipt when the production boundary query waits and the directory becomes %s",
+		async (failure, status) => {
+			const identity = {
+				schemaVersion: 1 as const,
+				userId: "user-1",
+				displayName: "Ada",
+				accountStatus: "active" as const,
+				organizationIds: ["org-1"],
+				roles: ["employee" as const],
+				authorizationRevision: "browser-snapshot",
+			};
+			const directoryUser = {
+				schemaVersion: 1 as const,
+				userId: identity.userId,
+				accountStatus: "active" as const,
+				organizationIds: identity.organizationIds,
+				authorizationRevision: "directory-1",
+			};
+			const waiting = Promise.withResolvers<void>();
+			const finishQuery = Promise.withResolvers<void>();
+			const unused = async (): Promise<never> => {
+				throw new Error("unused fixture adapter");
+			};
+			let changed = false;
+			const resolveUser = vi.fn(async () => {
+				if (!changed) return directoryUser;
+				if (failure === "unavailable")
+					throw new Error("private directory error");
+				return { ...directoryUser, organizationIds: [] };
+			});
+			vi.spyOn(
+				PostgresConversationQueryV1.prototype,
+				"getAuthorizationTarget",
+			).mockResolvedValue({ agentId: "agent-1" });
+			vi.spyOn(
+				PostgresAgentManagementQueryV1.prototype,
+				"getAgent",
+			).mockResolvedValue({ agentId: "agent-1" } as Awaited<
+				ReturnType<PostgresAgentManagementQueryV1["getAgent"]>
+			>);
+			let boundaryReads = 0;
+			const boundary = vi
+				.spyOn(
+					PostgresTaskAuthorizationStoreV1.prototype,
+					"captureUserBoundary",
+				)
+				.mockImplementation(async (input) => {
+					if (++boundaryReads === 2) {
+						waiting.resolve();
+						await finishQuery.promise;
+					}
+					return {
+						schemaVersion: 1,
+						principal: { kind: "user", id: input.user.userId },
+						agentId: input.agentId,
+						channelId: input.channelId,
+						identityRevision: input.user.authorizationRevision,
+						agentAuthorizationRevision: "agent-scope",
+						accessSources: [{ kind: "organization", organizationId: "org-1" }],
+					};
+				});
+			const reveal = vi.fn(() => ({
+				outcome: "coalesced" as const,
+				recoveryRef: "private-intent",
+			}));
+			vi.spyOn(
+				PostgresConversationExecutionTransactionV1.prototype,
+				"requestArchiveRecovery",
+			).mockImplementation(async (_request, finalRead) =>
+				(await finalRead()) ? reveal() : { outcome: "denied" },
+			);
+			const assembly = assemblePlatformApi({
+				taskAdmissionPolicy: {
+					maximumWaitingTasksPerAgent: 2,
+					waitingTimeoutMs: 60_000,
+				},
+				databaseUrl: "postgres://invalid:invalid@127.0.0.1:1/invalid",
+				identity: {
+					resolve: async () => identity,
+					resolveUser,
+					hydrateUsers: async () => [],
+				},
+				admissions: {
+					authorizationAdmission: { authorize: unused },
+					imageAdmission: { admitImage: unused },
+					modelAdmission: { admitModels: unused },
+					secretAdmission: { admitSecrets: unused },
+					channelAdmission: { admitChannels: unused },
+				},
+				allocateApplicationIds: unused,
+				prepareApplicationSecrets: unused,
+				prepareConfigurationSecrets: unused,
+				presentAgent: unused,
+			});
+			try {
+				const app = createPlatformApp(assembly.dependencies);
+				const pending = app.request(
+					"/api/v2/conversations/conversation-1/executions/execution-1/archive-recovery",
+					{
+						method: "POST",
+						headers: {
+							"content-type": "application/json",
+							"Idempotency-Key": "archive-key-01",
+						},
+						body: JSON.stringify({
+							schemaVersion: 1,
+							kind: "original-turn-archive",
+							failureRef: "original-failure",
+							failureRevision: 1,
+						}),
+					},
+				);
+				await waiting.promise;
+				const readsBeforeRelease = resolveUser.mock.calls.length;
+				changed = true;
+				finishQuery.resolve();
+				const response = await pending;
+				expect(response.status).toBe(status);
+				expect(await response.text()).not.toContain("private");
+				expect(boundary).toHaveBeenCalledTimes(2);
+				expect(resolveUser).toHaveBeenCalledTimes(readsBeforeRelease + 1);
+				expect(reveal).not.toHaveBeenCalled();
+			} finally {
+				finishQuery.resolve();
+				await assembly.close();
+			}
+		},
+	);
 
 	it("passes a deployment-owned custom Agent gateway into PlatformAppDependencies", async () => {
 		const identity = {
