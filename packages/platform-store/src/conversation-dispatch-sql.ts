@@ -74,6 +74,7 @@ export async function lockOutbox(
 	transaction: Transaction,
 	itemId: string,
 	expectedConversationId?: string,
+	mode: "lock" | "snapshot" = "lock",
 ): Promise<OutboxRow | undefined> {
 	// The unlocked row only locates the mutex; never use it as authority.
 	const [location] = await transaction<
@@ -89,7 +90,7 @@ export async function lockOutbox(
 		return undefined;
 	// Recovery and control already hold Conversation before their original Outbox.
 	// Separate statements enforce the same order for claim/read/renew/finish.
-	if (!(await lockConversation(transaction, location.scope_id)))
+	if (!(await lockConversation(transaction, location.scope_id, mode)))
 		return undefined;
 	const rows = await transaction<OutboxRow[]>`
 		select id, scope_type, scope_id, operation, payload, status, attempt_count,
@@ -97,7 +98,8 @@ export async function lockOutbox(
 			available_at = 'infinity'::timestamptz as waiting_available,
 			lease_owner, lease_expires_at, delivery_fence::text,
 			trace_id, request_id, trace_parent, clock_timestamp() as decision_at
-		from platform.outbox_items where id = ${itemId} for update
+		from platform.outbox_items where id = ${itemId}
+		${transaction.unsafe(mode === "lock" ? "for update" : "")}
 	`;
 	const outbox = rows[0];
 	return outbox?.scope_type === location.scope_type &&
@@ -142,11 +144,13 @@ export async function lockUnleasedExecutionOutbox(
 export async function lockConversation(
 	transaction: Transaction,
 	conversationId: string,
+	mode: "lock" | "snapshot" = "lock",
 ): Promise<ConversationRow | undefined> {
 	const rows = await transaction<ConversationRow[]>`
 		select id, agent_id, actor_id, principal_type, channel_id, status, session_generation::text,
 			host_session_ref, authorization_revision, personal_runtime_target, created_at
-		from platform.conversations where id = ${conversationId} for update
+		from platform.conversations where id = ${conversationId}
+		${transaction.unsafe(mode === "lock" ? "for update" : "")}
 	`;
 	const row = rows[0];
 	if (!row) return undefined;

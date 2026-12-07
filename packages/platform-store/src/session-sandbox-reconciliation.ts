@@ -26,6 +26,7 @@ import {
 	isSessionSandboxDeletionProgressValidV1,
 	isSessionSandboxNormalStartupV1,
 	isTaskApiChannelV1,
+	PersonalApiCredentialErrorV1,
 	planSessionSandboxLostPodRecoveryTransitionV1,
 	resolveCurrentPersonalApiUserV1,
 	type SessionSandboxDeletionProgressV1,
@@ -107,18 +108,20 @@ interface AllocationRow {
 }
 
 /** Reuses current Platform authority and the original governance -> Agent -> outbox lock order. */
-async function lockedContext(
+async function reconciliationContext(
 	transaction: Transaction,
 	itemId: string,
 	policy: SessionSandboxWorkerPolicyV1,
 	directory: TaskUserDirectoryV1 | undefined,
 	wait: (reason: SessionSandboxClaimWaitReasonV1) => void = () => {},
+	mode: "lock" | "snapshot" = "lock",
 ) {
 	const waiting = (reason: SessionSandboxClaimWaitReasonV1) => {
 		wait(reason);
 		return null;
 	};
-	await transaction`select set_config('lock_timeout', '5s', true)`;
+	if (mode === "lock")
+		await transaction`select set_config('lock_timeout', '5s', true)`;
 	const [hint] = await transaction<
 		{ agent_id: string; actor_id: string; principal_type: string }[]
 	>`
@@ -126,9 +129,11 @@ async function lockedContext(
 		join platform.conversations c on c.id = o.scope_id
 		where o.id = ${itemId} and o.scope_type = 'conversation' and o.operation = 'conversation.sandbox.reconcile.v1'`;
 	if (!hint) return waiting("intent_mismatch");
-	await transaction`lock table platform.platform_user_disables in share mode`;
-	await transaction`select id from platform.platform_applications where id = ${hint.actor_id} and ${hint.principal_type} = 'application' for share`;
-	await transaction`select principal_id from platform.agent_principal_grants where agent_id = ${hint.agent_id} and principal_type = ${hint.principal_type} and principal_id = ${hint.actor_id} for share`;
+	if (mode === "lock") {
+		await transaction`lock table platform.platform_user_disables in share mode`;
+		await transaction`select id from platform.platform_applications where id = ${hint.actor_id} and ${hint.principal_type} = 'application' for share`;
+		await transaction`select principal_id from platform.agent_principal_grants where agent_id = ${hint.agent_id} and principal_type = ${hint.principal_type} and principal_id = ${hint.actor_id} for share`;
+	}
 	// Sandbox policy 绑定 Runtime 修订：只改渠道的配置修订不阻止新 Sandbox 准备（ADR-0028）。
 	const [agent] = await transaction<
 		{ authorization_revision: string; runtime_revision: string }[]
@@ -136,10 +141,12 @@ async function lockedContext(
 		select a.authorization_revision, coalesce((select cr.runtime_revision from platform.agent_configuration_revisions cr
 			where cr.agent_id = a.id and cr.revision = a.current_configuration_revision
 		), a.current_configuration_revision)::text as runtime_revision
-		from platform.agents a where a.id = ${hint.agent_id} for share of a`;
-	await transaction`select id from platform.agent_applications where agent_id = ${hint.agent_id} for share`;
-	await transaction`select owner_id from platform.agent_owners where agent_id = ${hint.agent_id} for share`;
-	await transaction`select target_id from platform.agent_availability where agent_id = ${hint.agent_id} for share`;
+		from platform.agents a where a.id = ${hint.agent_id} ${transaction.unsafe(mode === "lock" ? "for share of a" : "")}`;
+	if (mode === "lock") {
+		await transaction`select id from platform.agent_applications where agent_id = ${hint.agent_id} for share`;
+		await transaction`select owner_id from platform.agent_owners where agent_id = ${hint.agent_id} for share`;
+		await transaction`select target_id from platform.agent_availability where agent_id = ${hint.agent_id} for share`;
+	}
 	const [managementRow] = await transaction<
 		{ management: AgentManagementStateV1 }[]
 	>`
@@ -149,13 +156,17 @@ async function lockedContext(
 	const reclaimed =
 		await transaction`select 1 from platform.audit_events j join platform.outbox_items o on o.scope_id=j.target_id where o.id=${itemId} and j.target_type='conversation' and j.action in ('conversation.workspace.reclamation.started','conversation.workspace.checkpoint.expiration.started')`;
 	if (reclaimed.length) return waiting("intent_mismatch");
-	const outbox = await lockOutbox(transaction, itemId);
+	const outbox = await lockOutbox(transaction, itemId, undefined, mode);
 	if (
 		outbox?.operation !== "conversation.sandbox.reconcile.v1" ||
 		outbox.scope_type !== "conversation"
 	)
 		return waiting("intent_mismatch");
-	const conversation = await lockConversation(transaction, outbox.scope_id);
+	const conversation = await lockConversation(
+		transaction,
+		outbox.scope_id,
+		mode,
+	);
 	const sandbox = conversation?.sandbox;
 	if (
 		!conversation ||
@@ -197,7 +208,8 @@ async function lockedContext(
 		coalesce(checkpoint_state ? 'archive', false) as archive_pending,
 		checkpoint_state->'archivedSource' as archived_source,
 		checkpoint_state->'current'->>'sequence' as checkpoint_sequence
-		from platform.session_sandbox_allocations where sandbox_id = ${sandbox.sandboxId} for update`;
+		from platform.session_sandbox_allocations where sandbox_id = ${sandbox.sandboxId}
+		${transaction.unsafe(mode === "lock" ? "for update" : "")}`;
 	if (!allocation) return waiting("intent_mismatch");
 	if (allocation.archive_pending) return waiting("configuration_pending");
 	if (
@@ -229,6 +241,7 @@ async function lockedContext(
 				(management.desiredState === "stopped" &&
 					lifecycle.authority.targetDesiredState === "running"))
 		) {
+			if (mode === "snapshot") return waiting("lifecycle_stale");
 			lifecycle = {
 				...lifecycle,
 				authority: {
@@ -378,7 +391,8 @@ async function lockedContext(
 		return waiting("agent_not_running");
 	const [workload] = await transaction<
 		{ state: unknown }[]
-	>`select state from platform.workload_reconciliations where agent_id = ${sandbox.agentId} for share`;
+	>`select state from platform.workload_reconciliations where agent_id = ${sandbox.agentId}
+		${transaction.unsafe(mode === "lock" ? "for share" : "")}`;
 	const decoded = decodePersistedWorkloadStateV1(
 		workload?.state,
 		sandbox.agentId,
@@ -510,10 +524,14 @@ async function lockedContext(
 	};
 	let authorization: TaskAuthorizationBoundaryV1 | null;
 	if (sandbox.principal.kind === "application") {
-		const application = await readCurrentTaskApplicationV1(transaction, {
-			applicationId: sandbox.principal.id,
-			agentId: sandbox.agentId,
-		});
+		const application = await readCurrentTaskApplicationV1(
+			transaction,
+			{
+				applicationId: sandbox.principal.id,
+				agentId: sandbox.agentId,
+			},
+			mode,
+		);
 		authorization = application
 			? captureTaskApplicationAuthorizationBoundaryV1({
 					...common,
@@ -524,10 +542,17 @@ async function lockedContext(
 		const disabled =
 			await transaction`select user_id from platform.platform_user_disables where user_id = ${sandbox.principal.id}`;
 		if (disabled.length) return waiting("authorization_changed");
+		if (mode === "snapshot" && !directory)
+			return waiting("authorization_changed");
 		const user = await resolveCurrentPersonalApiUserV1(
 			directory,
 			sandbox.principal.id,
-		);
+		).catch((error) => {
+			if (mode === "snapshot" && error instanceof PersonalApiCredentialErrorV1)
+				return null;
+			throw error;
+		});
+		if (!user) return waiting("authorization_changed");
 		if (user.accountStatus !== "active")
 			return waiting("authorization_changed");
 		authorization = isTaskApiChannelV1(sandbox.channelId, sandbox.principal)
@@ -535,10 +560,14 @@ async function lockedContext(
 					...common,
 					channelId: sandbox.channelId as TaskApiChannelV1,
 					user,
-					useGrant: await readCurrentTaskApiUseGrantV1(transaction, {
-						principal: sandbox.principal,
-						agentId: sandbox.agentId,
-					}),
+					useGrant: await readCurrentTaskApiUseGrantV1(
+						transaction,
+						{
+							principal: sandbox.principal,
+							agentId: sandbox.agentId,
+						},
+						mode,
+					),
 				})
 			: captureTaskAuthorizationBoundaryV1({ ...common, user });
 	}
@@ -681,6 +710,120 @@ function reconciliationPolicyMatches(
 	return isDeepStrictEqual(persisted, policy);
 }
 
+async function reconciliationLeaseCurrent(
+	transaction: Transaction,
+	itemId: string,
+) {
+	// Directory resolution can outlast the original lease decision.
+	const [lease] = await transaction<{ current: boolean }[]>`
+		select lease_expires_at > clock_timestamp() as current
+		from platform.outbox_items where id = ${itemId}
+	`;
+	return lease?.current === true;
+}
+
+function claimPolicyCompatible(
+	context: NonNullable<Awaited<ReturnType<typeof reconciliationContext>>>,
+) {
+	const { allocation } = context;
+	return (
+		!allocation.resource_policy ||
+		reconciliationPolicyMatches(
+			allocation.resource_policy,
+			context.policy,
+			context.purpose,
+		) ||
+		(context.purpose === "prepare" &&
+			!!context.lifecycle?.stopReceipt &&
+			allocation.desired_state === "stopped")
+	);
+}
+
+/** Recheck the real preparation policy for a due delivery or the original live owner. */
+export async function readSessionSandboxPreparationClaimV1(
+	transaction: Transaction,
+	itemId: string,
+	policy: SessionSandboxWorkerPolicyV1,
+	directory: TaskUserDirectoryV1 | undefined,
+	selector: { mode: "due" } | { mode: "owned"; leaseOwner: string },
+) {
+	const context = await reconciliationContext(
+		transaction,
+		itemId,
+		policy,
+		directory,
+		undefined,
+		"snapshot",
+	);
+	if (!context || context.purpose !== "prepare") return undefined;
+	const { outbox, allocation, lifecycle, sandbox } = context;
+	const resourceFence = Number(allocation.resource_fence);
+	const deliveryFence = Number(outbox.delivery_fence);
+	if (selector.mode === "due") {
+		const due =
+			(["pending", "retry_scheduled"].includes(outbox.status) &&
+				outbox.available_now) ||
+			(outbox.status === "processing" &&
+				outbox.lease_expires_at &&
+				outbox.lease_expires_at <= outbox.decision_at);
+		if (
+			!due ||
+			!claimPolicyCompatible(context) ||
+			!Number.isSafeInteger(Math.max(1, resourceFence)) ||
+			!Number.isSafeInteger(deliveryFence + 1)
+		)
+			return undefined;
+		try {
+			await reserveSessionSandboxPreparationBudgetV1(
+				transaction,
+				sandbox.sandboxId,
+				context.policy,
+				"snapshot",
+			);
+		} catch (error) {
+			if (error instanceof SessionSandboxPreparationBudgetErrorV1)
+				return undefined;
+			throw error;
+		}
+		return {
+			policy: context.policy,
+			resourceFence: Math.max(1, resourceFence),
+			deliveryFence: deliveryFence + 1,
+		};
+	}
+	const payload = outbox.payload as {
+		deployment?: unknown;
+		modelProjection?: unknown;
+	};
+	if (
+		outbox.status !== "processing" ||
+		outbox.lease_owner !== selector.leaseOwner ||
+		!outbox.lease_expires_at ||
+		outbox.lease_expires_at <= outbox.decision_at ||
+		!Number.isSafeInteger(deliveryFence) ||
+		deliveryFence < 1 ||
+		Number(outbox.attempt_count) < 1 ||
+		!Number.isSafeInteger(resourceFence) ||
+		resourceFence < 1 ||
+		allocation.desired_state !== "running" ||
+		!["applying", "unknown"].includes(allocation.status) ||
+		(lifecycle?.preparation &&
+			(lifecycle.preparation.resourceFence !== resourceFence ||
+				lifecycle.preparation.generation !== sandbox.generation)) ||
+		!reconciliationPolicyMatches(
+			allocation.resource_policy,
+			context.policy,
+			context.purpose,
+		) ||
+		!isDeepStrictEqual(payload.deployment, context.deployment) ||
+		!isDeepStrictEqual(payload.modelProjection, context.modelProjection)
+	)
+		return undefined;
+	return (await reconciliationLeaseCurrent(transaction, itemId))
+		? { policy: context.policy, resourceFence, deliveryFence }
+		: undefined;
+}
+
 export async function claimSandboxReconciliation(
 	transaction: Transaction,
 	input: SandboxClaimRequest,
@@ -705,7 +848,7 @@ export async function claimSandboxReconciliation(
 		return null;
 	}
 	let waitingForWorkload = false;
-	const context = await lockedContext(
+	const context = await reconciliationContext(
 		transaction,
 		input.itemId,
 		policy,
@@ -739,19 +882,7 @@ export async function claimSandboxReconciliation(
 		wait("lease_ineligible");
 		return null;
 	}
-	if (
-		allocation.resource_policy &&
-		!reconciliationPolicyMatches(
-			allocation.resource_policy,
-			context.policy,
-			context.purpose,
-		) &&
-		!(
-			context.purpose === "prepare" &&
-			context.lifecycle?.stopReceipt &&
-			allocation.desired_state === "stopped"
-		)
-	) {
+	if (!claimPolicyCompatible(context)) {
 		wait("policy_changed");
 		return null;
 	}
@@ -857,7 +988,7 @@ async function ownedContext(
 		claim.execution !== null
 	)
 		return null;
-	const context = await lockedContext(
+	const context = await reconciliationContext(
 		transaction,
 		claim.itemId,
 		policy,
@@ -900,13 +1031,8 @@ async function ownedContext(
 		)
 	)
 		return null;
-	// Authority may require an external directory lookup after the outbox lock.
-	// Its original decision_at cannot authorize a write after that lease expires.
-	const [lease] = await transaction<{ current: boolean }[]>`
-		select lease_expires_at > clock_timestamp() as current
-		from platform.outbox_items where id = ${claim.itemId}
-	`;
-	if (!lease?.current) return null;
+	if (!(await reconciliationLeaseCurrent(transaction, claim.itemId)))
+		return null;
 	return context;
 }
 

@@ -57,6 +57,7 @@ import {
 export async function lockAgentConfiguration(
 	transaction: Transaction,
 	agentId: string,
+	mode: "lock" | "snapshot" = "lock",
 ): Promise<
 	| {
 			readonly authorizationRevision: string | null;
@@ -89,7 +90,7 @@ export async function lockAgentConfiguration(
 			and runtime.revision = configuration.runtime_revision
 		where agent.id = ${agentId}
 		limit 1
-		for share of agent
+		${mode === "lock" ? transaction`for share of agent` : transaction``}
 	`,
 	);
 	const row = rows[0];

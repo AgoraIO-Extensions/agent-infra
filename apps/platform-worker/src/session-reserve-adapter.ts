@@ -10,6 +10,8 @@ import {
 	type SessionSandboxReserveResourceKindV1,
 	type SessionSandboxResourceIdentityV1,
 	sessionSandboxReserveDigestV1,
+	standardSessionSandboxReserveFitsWorkloadV1,
+	standardSessionSandboxReserveSupportsDriverV1,
 } from "@agent-infra/platform-core";
 import type { SessionSandboxReserveWorkerClaimV1 } from "@agent-infra/platform-store";
 import type {
@@ -27,7 +29,6 @@ import type { KubernetesWorkloadPolicyV1 } from "./kubernetes-runtime-adapter.js
 import {
 	agentAnnotation,
 	ownerLabel,
-	quantityRatio,
 	workloadResourceNameV1,
 } from "./kubernetes-runtime-comparison.js";
 import { createSessionReserveExecutorOperationsV1 } from "./session-reserve-executor-adapter.js";
@@ -158,6 +159,15 @@ function resourceIdentity(object: KubernetesObject): {
 	};
 }
 
+function reserveTemplateBindingSha256s(
+	options: SessionSandboxReserveAdapterOptionsV1,
+	agentId: string,
+) {
+	return workerTemplateBindingsForAgentV1(options.workload, agentId).map(
+		(binding) => sessionSandboxReserveDigestV1([agentId, binding]),
+	);
+}
+
 function reserveResourceInput(
 	options: SessionSandboxReserveAdapterOptionsV1,
 	claim: SessionSandboxReserveObservationV1,
@@ -190,35 +200,15 @@ function reserveResourceInput(
 		throw new WorkloadKubernetesError("conflict");
 	const policy = options.workload.policy;
 	if (
-		policy.namespace !== claim.profile.policy.namespace ||
 		options.workload.client.namespace !== policy.namespace ||
-		workloadResourceConfigurationHashV1(policy) !==
-			claim.profile.policy.resourceConfigurationHash
+		!standardSessionSandboxReserveFitsWorkloadV1(
+			claim.profile,
+			reserveWorkloadResources(policy),
+		)
 	) {
 		throw new WorkloadKubernetesError("policy");
 	}
 	workloadEgressRulesV1(reserveEgressPolicy(policy));
-	const costs = [
-		[claim.profile.resources.cpuMillis, policy.resources.limits.cpu, 1000],
-		[claim.profile.resources.memoryBytes, policy.resources.limits.memory, 1],
-		[
-			claim.profile.resources.storageBytes,
-			claim.profile.policy.workspaceCheckpoint
-				? String(claim.profile.policy.workspaceCheckpoint.volumeBytes)
-				: policy.storageSize,
-			1,
-		],
-	] as const;
-	for (const [budget, quantity, scale] of costs) {
-		const ratio = quantityRatio(quantity);
-		if (
-			!Number.isSafeInteger(budget) ||
-			budget < 1 ||
-			!ratio ||
-			BigInt(budget) * ratio[1] < ratio[0] * BigInt(scale)
-		)
-			throw new WorkloadKubernetesError("policy");
-	}
 	const projection = validateRuntimeModelProjectionV4(claim.modelProjection);
 	const template = projection.standardTemplateBinding;
 	if (
@@ -227,10 +217,8 @@ function reserveResourceInput(
 		sessionSandboxReserveDigestV1(projection) !==
 			claim.profile.modelProjectionDigest ||
 		template.imageDigest !== deployment.imageDigest ||
-		!workerTemplateBindingsForAgentV1(options.workload, claim.agentId).some(
-			(item) =>
-				sessionSandboxReserveDigestV1(item) ===
-				sessionSandboxReserveDigestV1(template),
+		!reserveTemplateBindingSha256s(options, claim.agentId).includes(
+			sessionSandboxReserveDigestV1([claim.agentId, template]),
 		)
 	)
 		throw new WorkloadKubernetesError("policy");
@@ -270,6 +258,16 @@ function reserveResourceInput(
 	return { ...resources, maintenanceView: claim.profile.maintenanceView };
 }
 
+function reserveWorkloadResources(policy: KubernetesWorkloadPolicyV1) {
+	return {
+		namespace: policy.namespace,
+		resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+		cpuLimit: policy.resources.limits.cpu,
+		memoryLimit: policy.resources.limits.memory,
+		storageSize: policy.storageSize,
+	};
+}
+
 export function createSessionSandboxReserveResourceInputV1(
 	options: SessionSandboxReserveAdapterOptionsV1,
 	claim: SessionSandboxReserveObservationV1,
@@ -278,8 +276,10 @@ export function createSessionSandboxReserveResourceInputV1(
 	// Independent Codex executors require a business binding and promotion receipt.
 	// Replace this guard when the #4248 option B promotion contract is implemented.
 	if (
-		input.runtime?.driver === "codex" &&
-		options.workload.policy.codexSessionExecutor !== undefined
+		!standardSessionSandboxReserveSupportsDriverV1(
+			input.runtime?.driver,
+			options.workload.policy.codexSessionExecutor !== undefined,
+		)
 	)
 		throw new WorkloadKubernetesError("policy");
 	return input;
@@ -523,6 +523,19 @@ function assembleReserveAdapter(
 		: undefined;
 	return {
 		...(executor ? { executor } : {}),
+		...(!preparation && {
+			recoveryTemplateBindings: (agentIds: readonly string[]) =>
+				agentIds.flatMap((agentId) =>
+					reserveTemplateBindingSha256s(options, agentId),
+				),
+			recoveryPolicy: {
+				independentCodexExecutor:
+					options.workload.policy.codexSessionExecutor !== undefined,
+				...(client.namespace === options.workload.policy.namespace && {
+					workload: reserveWorkloadResources(options.workload.policy),
+				}),
+			},
+		}),
 		render,
 		read,
 		deliverable,
@@ -530,6 +543,7 @@ function assembleReserveAdapter(
 			claim: SessionSandboxReserveWorkerClaimV1,
 			object: KubernetesObject,
 			signal?: AbortSignal,
+			onDispatch?: () => void,
 		): Promise<KubernetesObject> {
 			signal?.throwIfAborted();
 			identityClaim(claim);
@@ -560,6 +574,8 @@ function assembleReserveAdapter(
 				throw new WorkloadKubernetesError("conflict");
 			if (expected.kind === "Pod" && inputFor(claim).maintenanceView)
 				await options.workload.maintenanceViews?.reserve(claim.agentId);
+			signal?.throwIfAborted();
+			onDispatch?.();
 			const result = await client.create(expected);
 			// Keep the actual response available even if cancellation follows it;
 			// controller must commit the original write outcome before stopping.

@@ -646,12 +646,21 @@ if (process.env.RUN_CAPTURE_REGISTERED_POLICY === 'true') {
 return { ...input, client: { namespace: input.policy.namespace } }; };
 `,
 	);
-	await writeFile(
-		join(directory, "workload-runtime.js"),
-		`export const workloadResourceConfigurationHashV1 = () => 'synthetic-hash';
-export const createSessionSandboxWorkerPolicyV1 = () => ({ namespace: 'worker-binding', resourceConfigurationHash: 'synthetic-hash' });
+	// Exercise the real admission projection while isolating unrelated runtime ports.
+	await build({
+		stdin: {
+			contents: `export { sessionRecoveryConversationAdmissionsV1 } from "./workload-runtime.ts";
+export const workloadResourceConfigurationHashV1 = () => ${JSON.stringify(workloadResourceConfigurationHashV1(workloadTestPolicy))};
+export const createSessionSandboxWorkerPolicyV1 = ({ policy }) => ({ namespace: policy.namespace, resourceConfigurationHash: workloadResourceConfigurationHashV1() });
 export const createWorkloadReadinessLedgerV1 = () => ({});`,
-	);
+			resolveDir: new URL(".", import.meta.url).pathname,
+		},
+		bundle: true,
+		packages: "external",
+		platform: "node",
+		format: "esm",
+		outfile: join(directory, "workload-runtime.js"),
+	});
 	await writeFile(
 		join(directory, "conversation-deployment.js"),
 		`

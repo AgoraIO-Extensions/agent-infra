@@ -15,10 +15,14 @@ import {
 	createConversationDispatchUseCaseV1,
 	createConversationEventUseCaseV1,
 	parseConversationPersistedEventPayloadV1,
+	type SessionRecoveryConversationAdmissionsV1,
+	type SessionRecoveryReserveWriterStateV1,
 	type SessionSandboxDeletionProgressV1,
 	type SessionSandboxObservationV1,
 	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxResourceIdentityV1,
+	sessionRecoveryClaimSha256V1,
+	sessionRecoveryWriterPodUidV1,
 	sessionSandboxRetryDelayMsV1,
 } from "@agent-infra/platform-core";
 import {
@@ -72,6 +76,15 @@ export interface PlatformConversationWorkerOptionsV2
 	readonly databaseUrl: string;
 	readonly externalServiceDecryptor?: import("@agent-infra/platform-core").SecretActivationDecryptorPortV1;
 	readonly maximumWaitingTasksPerAgent?: number;
+	readonly dispatchStore?: ReturnType<
+		typeof openPostgresConversationDispatchStoreV1
+	>;
+	readonly sessionRecoveryConfigurationSha256?: string;
+	readonly sessionRecoveryConversationAdmissions?: SessionRecoveryConversationAdmissionsV1;
+	readonly sessionRecoveryScopedConfigurationSha256?: string;
+	readonly readSessionRecoveryReserveState?: () =>
+		| SessionRecoveryReserveWriterStateV1
+		| undefined;
 	/** Default off: the acceptance window that enables reading Host safety evidence. */
 	readonly safetyEvidenceWindow?: import("@agent-infra/contracts/runtime").RuntimeSafetyEvidenceWindowV1;
 	/** Closes deployment-owned stores assembled outside the Worker process. */
@@ -329,13 +342,15 @@ export function createPlatformConversationWorkerV2(
 	const signal = options.signal
 		? AbortSignal.any([controller.signal, options.signal])
 		: controller.signal;
-	const store = openPostgresConversationDispatchStoreV1({
-		databaseUrl: options.databaseUrl,
-		userDirectory: options.directory,
-		evaluationPolicy: options.evaluationPolicy,
-		sandboxPolicy: options.sandboxPolicy,
-		maximumWaitingTasksPerAgent: options.maximumWaitingTasksPerAgent,
-	});
+	const store =
+		options.dispatchStore ??
+		openPostgresConversationDispatchStoreV1({
+			databaseUrl: options.databaseUrl,
+			userDirectory: options.directory,
+			evaluationPolicy: options.evaluationPolicy,
+			sandboxPolicy: options.sandboxPolicy,
+			maximumWaitingTasksPerAgent: options.maximumWaitingTasksPerAgent,
+		});
 	const externalServices = new ExternalServiceStore(options.databaseUrl);
 	const taskAuthorizationStore = new PostgresTaskAuthorizationStoreV1({
 		databaseUrl: options.databaseUrl,
@@ -735,7 +750,9 @@ export function createPlatformConversationWorkerV2(
 				? [Promise.resolve().then(() => runtimeForCleanup.close())]
 				: []),
 			Promise.resolve().then(() => transaction.close()),
-			Promise.resolve().then(() => store.close()),
+			Promise.resolve().then(() =>
+				options.dispatchStore ? undefined : store.close(),
+			),
 			Promise.resolve().then(() => taskAuthorizationStore.close()),
 			Promise.resolve().then(() => legacyControlStore.close()),
 			Promise.resolve().then(() => externalServices.close()),
@@ -751,6 +768,7 @@ export function createPlatformConversationWorkerV2(
 		string,
 		{ control: boolean; sandbox: boolean; promise: Promise<void> }
 	>();
+	const sandboxClaims = new Map<string, string>();
 	// #3089：Session Sandbox 准备任务认领等待的最近原因。同一任务每轮轮询都会重试认领，
 	// 只在原因变化时记录一次；记录只有固定标签，不含任务或会话 ID。
 	const sandboxWaits = new Map<string, SessionSandboxClaimWaitReasonV1>();
@@ -968,6 +986,10 @@ export function createPlatformConversationWorkerV2(
 			)
 				return;
 			let leaseLost = false;
+			sandboxClaims.set(
+				item.itemId,
+				sessionRecoveryClaimSha256V1(item.itemId, claim.deliveryFence),
+			);
 			renewal = setInterval(
 				() => {
 					void store
@@ -976,10 +998,14 @@ export function createPlatformConversationWorkerV2(
 							leaseDurationMs,
 						})
 						.then((held) => {
-							if (!held) leaseLost = true;
+							if (!held) {
+								leaseLost = true;
+								sandboxClaims.delete(item.itemId);
+							}
 						})
 						.catch(() => {
 							leaseLost = true;
+							sandboxClaims.delete(item.itemId);
 						});
 				},
 				Math.max(100, Math.floor(leaseDurationMs / 3)),
@@ -1090,6 +1116,10 @@ export function createPlatformConversationWorkerV2(
 			}))
 		)
 			return;
+		sandboxClaims.set(
+			item.itemId,
+			sessionRecoveryClaimSha256V1(item.itemId, claim.deliveryFence),
+		);
 		await store.recordSandboxObservation({ claim, observation });
 		if (!reconciliationFailed && observation.workspaceSnapshot)
 			observeSnapshot({
@@ -1337,6 +1367,7 @@ export function createPlatformConversationWorkerV2(
 				)
 				.finally(() => {
 					running.delete(item.itemId);
+					sandboxClaims.delete(item.itemId);
 					// #3378：因容量推迟的工作在槽位释放时立即重新发现，不等下一次轮询。
 					if (deferredForCapacity) {
 						deferredForCapacity = false;
@@ -1407,6 +1438,7 @@ export function createPlatformConversationWorkerV2(
 				NonNullable<PlatformConversationWorkerOptionsV2["workspaceRetention"]>
 		  >
 		| undefined;
+	let stopWriterObservation: (() => Promise<void>) | undefined;
 	return {
 		tick,
 		async browserHandoff(input: PlatformConversationBrowserHandoffInputV1) {
@@ -1428,6 +1460,26 @@ export function createPlatformConversationWorkerV2(
 			workspaceRetention = options.workspaceRetention?.(signal);
 			started = true;
 			lifecycleStatus = "running";
+			const podUid = sessionRecoveryWriterPodUidV1(process.env);
+			if (podUid && options.sessionRecoveryConfigurationSha256) {
+				stopWriterObservation = store.observeSessionComputeRecovery(
+					{
+						podUid,
+						leaseOwner: options.workerId,
+						configurationSha256: options.sessionRecoveryConfigurationSha256,
+						scopedConfigurationSha256:
+							options.sessionRecoveryScopedConfigurationSha256,
+					},
+					() => ({
+						accepting: !signal.aborted,
+						continuing: sandboxClaims.size > 0,
+						conversationClaims: [...sandboxClaims.values()].sort(),
+						conversationAdmissions:
+							options.sessionRecoveryConversationAdmissions,
+						reserveState: options.readSessionRecoveryReserveState?.(),
+					}),
+				);
+			}
 			log("CONVERSATION_DISPATCH_STARTED");
 			void poll();
 			sampleResources();
@@ -1458,9 +1510,14 @@ export function createPlatformConversationWorkerV2(
 					...[...running.values()].map((entry) => entry.promise),
 				]);
 				const closeResults = await Promise.allSettled([
+					Promise.resolve()
+						.then(() => stopWriterObservation?.())
+						.catch(() => undefined),
 					Promise.resolve().then(() => wakeups?.close()),
 					Promise.resolve().then(() => transaction.close()),
-					Promise.resolve().then(() => store.close()),
+					Promise.resolve().then(() =>
+						options.dispatchStore ? undefined : store.close(),
+					),
 					Promise.resolve().then(() => taskAuthorizationStore.close()),
 					Promise.resolve().then(() => legacyControlStore.close()),
 					Promise.resolve().then(() => externalServices.close()),

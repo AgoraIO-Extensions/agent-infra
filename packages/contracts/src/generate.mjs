@@ -73,6 +73,7 @@ import {
 	pilotTaskSchemasV1,
 	runtimeEvidenceOpenApiPathsV1,
 	runtimeEvidenceSchemasV1,
+	sessionComputeRecoveryOpenApiPathsV1,
 	skillHubAgentBindingOpenApiPathsV1,
 	skillHubAgentBindingSchemasV1,
 	skillHubImportOpenApiPathsV1,
@@ -243,6 +244,10 @@ const artifactPaths = {
 	standardTemplateReleaseOpenapi: resolve(
 		artifactRoot,
 		"openapi/standard-template-release.v1.openapi.json",
+	),
+	sessionComputeRecoveryOpenapiV1: resolve(
+		artifactRoot,
+		"openapi/session-compute-recovery.v1.openapi.json",
 	),
 	templatePublicationOpenapiV1: resolve(
 		artifactRoot,
@@ -1351,6 +1356,23 @@ function buildArtifacts() {
 			openapi: "3.1.0",
 			info: { title: "Standard template deployment release", version: "1.0.0" },
 			paths: standardTemplateReleaseOpenApiPathsV1,
+		}),
+		sessionComputeRecoveryOpenapiV1: createDocument({
+			openapi: "3.1.0",
+			info: {
+				title: "Production Session compute recovery inventory",
+				version: "1.0.0",
+			},
+			paths: sessionComputeRecoveryOpenApiPathsV1,
+			components: {
+				securitySchemes: {
+					productionDeploymentOidc: {
+						type: "http",
+						scheme: "bearer",
+						bearerFormat: "JWT",
+					},
+				},
+			},
 		}),
 		templatePublicationOpenapiV1: createDocument({
 			openapi: "3.1.0",

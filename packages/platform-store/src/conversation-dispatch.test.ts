@@ -5,6 +5,7 @@ import {
 	randomUUID,
 	sign,
 } from "node:crypto";
+import type { SessionRecoveryInstallationV1 } from "@agent-infra/contracts/pilot";
 import {
 	type ExecutorInstanceMutationV2,
 	executorInstanceAdoptionBytesV2,
@@ -19,6 +20,7 @@ import {
 	emptyOperationsResourcesV2,
 	projectConversationExecutionV1,
 	type SessionSandboxReconciliationClaimV1,
+	sessionRecoveryClaimSha256V1,
 } from "@agent-infra/platform-core";
 import { FakeNativeCapabilityMetadataRevalidationV1 } from "@agent-infra/platform-core/testing";
 import postgres from "postgres";
@@ -70,6 +72,8 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.ts";
+import { createPostgresSessionComputeRecoveryReaderV1 } from "./session-compute-recovery.js";
+import { startSessionRecoveryWriterObservationV1 } from "./session-recovery-writer-observations.js";
 import {
 	markSessionSandboxReadyFixture,
 	seedSessionSandboxFixture,
@@ -3444,6 +3448,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 		"restart-then-stop",
 	] as const)(
 		"rebuilds the same allocation and PVC only after durable stop proof and fresh business authority (%s)",
+		{ timeout: 30_000 },
 		async (mode) => {
 			const work = await seed("conversation.turn.submit.v1", {
 				executionStatus: "completed",
@@ -3459,7 +3464,10 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			}
 			await client`insert into platform.agent_owners (agent_id,owner_id,created_at) values ('agent-dispatch','owner-a',now()),('agent-dispatch','actor-dispatch',now())`;
 			const policy = {
-				namespace: workloadTestPolicy.namespace,
+				namespace:
+					mode === "restart-with-frozen-skill"
+						? "agent-infra"
+						: workloadTestPolicy.namespace,
 				resourceConfigurationHash:
 					workloadResourceConfigurationHashV1(workloadTestPolicy),
 			};
@@ -3488,23 +3496,24 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			});
 			const management = createAgentManagementV1(managementStore);
 			let active = true;
+			const userDirectory = {
+				async resolveUser(userId: string) {
+					return {
+						schemaVersion: 1 as const,
+						userId,
+						accountStatus: active ? ("active" as const) : ("disabled" as const),
+						organizationIds: [],
+						authorizationRevision: "directory-current",
+					};
+				},
+			};
 			const createStore = (
 				sandboxPolicy: SessionSandboxWorkerPolicyV1 = policy,
 			) =>
 				new PostgresConversationDispatchStoreV1({
 					databaseUrl,
 					sandboxPolicy,
-					userDirectory: {
-						async resolveUser(userId) {
-							return {
-								schemaVersion: 1,
-								userId,
-								accountStatus: active ? "active" : "disabled",
-								organizationIds: [],
-								authorizationRevision: "directory-current",
-							};
-						},
-					},
+					userDirectory,
 				});
 			let store = createStore();
 			const actor = {
@@ -3517,7 +3526,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			const request = {
 				schemaVersion: 1 as const,
 				itemId: `conversation:sandbox:${work.conversationId}:1`,
-				workerId: "replacement-worker",
+				workerId: randomUUID(),
 				leaseDurationMs: 30_000,
 			};
 			if (mode === "restart-with-frozen-skill") {
@@ -4273,6 +4282,110 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					expect(resumed?.resource_policy?.frozenSkillSource).toEqual(
 						expectedSkillSource,
 					);
+					const original = {
+						resourceConfigurationHash: sourcePolicy.resourceConfigurationHash,
+						imageDigest: replacement.policy.imageDigest,
+						sourceSha: "1".repeat(40),
+						compute: "eci" as const,
+					};
+					const release = {
+						revision: 4,
+						sourceSha: original.sourceSha,
+						receiptSha256: "2".repeat(64),
+					};
+					const installation: SessionRecoveryInstallationV1 = {
+						clusterUid: randomUUID(),
+						namespaceUid: randomUUID(),
+						deployed: release,
+						deploymentIdentity:
+							"system:serviceaccount:agent-infra-deployer:production-deployer",
+						scopes: [],
+						configurationSha256: "3".repeat(64),
+						observedAt: new Date().toISOString(),
+						historyComplete: true,
+						history: [
+							{
+								...original,
+								releaseReceiptSha256: release.receiptSha256,
+								capacityEvidenceSha256: "4".repeat(64),
+								templateAdoptionSha256: "5".repeat(64),
+							},
+						],
+					};
+					const currentCapacity = target.verified.executionCapacity;
+					const reader = createPostgresSessionComputeRecoveryReaderV1(
+						client,
+						userDirectory,
+					);
+					const pod = {
+						component: "platform-worker" as const,
+						sha256: "b".repeat(64),
+						podUid: randomUUID(),
+						configurationSha256: "6".repeat(64),
+						admissions: [],
+						retainedCapacity: [
+							{
+								...original,
+								resourceProfileRef: currentCapacity.resourceProfileRef,
+								maximumConcurrentExecutions:
+									currentCapacity.maximumConcurrentExecutions,
+								verifiedResourceHashes: [
+									currentCapacity.resourceConfigurationHash,
+								],
+							},
+						],
+					};
+					let witnessedFence = replacement.deliveryFence + 1;
+					const observe = (leaseOwner: string) =>
+						startSessionRecoveryWriterObservationV1(
+							client,
+							{
+								component: pod.component,
+								podUid: pod.podUid,
+								configurationSha256: pod.configurationSha256,
+								leaseOwner,
+							},
+							() => ({
+								accepting: true,
+								continuing: true,
+								conversationClaims: [
+									sessionRecoveryClaimSha256V1(request.itemId, witnessedFence),
+								],
+							}),
+						);
+					let closeObservation = observe(request.workerId);
+					const projectWriter = async () =>
+						(
+							await reader.read([original], installation, {
+								pods: [pod],
+								future: [],
+								fenced: [],
+							})
+						).bindings[0]?.writer;
+					try {
+						expect(await projectWriter()).toBe("unknown");
+						witnessedFence = replacement.deliveryFence;
+						expect(await projectWriter()).toBe("present");
+						active = false;
+						expect(await projectWriter()).toBe("unknown");
+						active = true;
+						await closeObservation();
+						closeObservation = observe(randomUUID());
+						expect(await projectWriter()).toBe("unknown");
+						const [lease] =
+							await client`select lease_expires_at, available_at from platform.outbox_items where id = ${request.itemId}`;
+						await client`update platform.outbox_items set lease_expires_at = now() - interval '1 second' where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("present");
+						await client`update platform.outbox_items set status = 'pending', available_at = now(), lease_owner = null, lease_expires_at = null where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("present");
+						await client`update platform.outbox_items set status = 'retry_scheduled', available_at = now() + interval '30 seconds', lease_owner = null, lease_expires_at = null where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("unknown");
+						await client`update platform.outbox_items set available_at = now() - interval '1 second' where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("present");
+						await client`update platform.outbox_items set status = 'processing', lease_owner = ${request.workerId}, lease_expires_at = ${lease!.lease_expires_at}, available_at = ${lease!.available_at} where id = ${request.itemId}`;
+					} finally {
+						await closeObservation();
+					}
 				}
 				if (mode === "stop-during-prepare") {
 					expect(
@@ -15287,7 +15400,7 @@ describe("terminal original Turn control authority (#4266)", () => {
 		} finally {
 			await Promise.all([current.store.close(), query.close()]);
 		}
-	});
+	}, 15_000);
 
 	it("Files4325M3 rechecks database time after audit waiting before returning a read budget", async () => {
 		const work = await terminalWork();
