@@ -1416,6 +1416,7 @@ for (const dropProbeResponse of [false, true])
 		assert.equal(artifact("capacity").terminalStatus, "completed");
 		assert.equal(artifact("capacity").computeInstanceId, "eci-fixture");
 		assert.ok(attempt.submission.cleanup);
+		assert.deepEqual(JSON.parse(readFileSync(state, "utf8")).resources, {});
 
 		const jobDigest = `sha256:${"7".repeat(64)}`;
 		const receiptDigest = `sha256:${"8".repeat(64)}`;
