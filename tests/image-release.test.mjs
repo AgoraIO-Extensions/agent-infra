@@ -841,18 +841,37 @@ test("standard template publication uses stable architecture tags and preserves 
 				.fileBridgeOrigin.role,
 			"codex",
 		);
-		const { probe } = JSON.parse(await readFile(`${manifestPath}.runtime-probe.json`, "utf8"));
+		const { probe } = JSON.parse(
+			await readFile(`${manifestPath}.runtime-probe.json`, "utf8"),
+		);
 		assert.equal(probe.status, "passed");
 		assert.deepEqual(probe.containerBoundaryTools, {
-			environment: "docker", mode: "container-boundary", policy: "workspace-write",
-			status: "unavailable", reason: "namespace-denied",
+			environment: "docker",
+			mode: "container-boundary",
+			policy: "workspace-write",
+			status: "unavailable",
+			reason: "namespace-denied",
 		});
 		assert.equal(probe.processAccess, null);
 		assert.ok(probe.checks.includes("host-protected-open-denied"));
-		const release = await readFile(join(repositoryRoot, "packages/agent-runtime/src/codex-release.json"));
-		assert.throws(() => validateRuntimeProbe({
-			...probe, checks: [...probe.checks, "native-shell-sandboxed-within-conversation"],
-		}, release, "amd64"), /image probe evidence is invalid/);
+		const release = await readFile(
+			join(repositoryRoot, "packages/agent-runtime/src/codex-release.json"),
+		);
+		assert.throws(
+			() =>
+				validateRuntimeProbe(
+					{
+						...probe,
+						checks: [
+							...probe.checks,
+							"native-shell-sandboxed-within-conversation",
+						],
+					},
+					release,
+					"amd64",
+				),
+			/image probe evidence is invalid/,
+		);
 		assert.ok(
 			!calls.some((args) => args[0] === "push" && args[1].includes(commitSha)),
 		);
