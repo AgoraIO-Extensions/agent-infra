@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import type {
+	ExecutorInstanceMutationV2,
+	ExecutorInstanceStateV2,
+} from "@agent-infra/contracts/runtime";
 import {
 	createAgentManagementV1,
 	type SessionSandboxReconciliationClaimV1,
@@ -229,6 +233,15 @@ async function fixture(
 			claim = await store.claimSandboxReconciliation(request);
 			if (!claim) throw Error("Expected refreshed source claim");
 		},
+		async executorMutation(mutation: ExecutorInstanceMutationV2) {
+			if (!claim) throw new Error("Expected active stop claim");
+			const result = await store.transitionSandboxExecutorInstance({
+				claim,
+				mutation,
+			});
+			if (result) claim = result.claim;
+			return result?.state;
+		},
 		get claim() {
 			return claim!;
 		},
@@ -238,6 +251,181 @@ async function fixture(
 		},
 	};
 }
+
+it.each(["current", "legacy-closing", "legacy-retired"] as const)(
+	"binds the %s executor DELETE attempt and stopped receipt to the original outbox",
+	async (history) => {
+		const f = await fixture();
+		try {
+			const source = f.claim.lifecycle?.source;
+			const pod = await f.fake.client.read<V1Pod>("Pod", f.allocation.podName);
+			if (!source || !pod)
+				throw new Error("Expected original Pod and stop source");
+			const live = await f.fake.client.replace(pod);
+			const recordedPod = f.resources.find(
+				(resource) => resource.kind === "Pod",
+			);
+			const { uid, resourceVersion } = live.metadata ?? {};
+			if (!recordedPod || !uid || !resourceVersion)
+				throw new Error("Expected Pod identity");
+			expect(resourceVersion).not.toBe(recordedPod.resourceVersion);
+			const progress = {
+				resource: {
+					kind: "Pod" as const,
+					namespace: f.allocation.namespace,
+					name: f.allocation.podName,
+					uid,
+					resourceVersion,
+				},
+				deleteAttemptId: randomUUID(),
+				state: "delete-requested" as const,
+				callResult: "not-attempted" as const,
+			};
+			const absent = {
+				...progress,
+				state: "absent" as const,
+				callResult: "unknown" as const,
+			};
+			const instance: ExecutorInstanceStateV2 = {
+				schemaVersion: 2,
+				revision: 10,
+				sequence: 10,
+				attemptId: randomUUID(),
+				startupRef: "executor-v2-fixture",
+				sandboxId: source.sandbox.sandboxId,
+				namespace: f.allocation.namespace,
+				podName: f.allocation.podName,
+				configurationRevision: 1,
+				configurationVersion: "fixture",
+				generation: source.sandbox.generation,
+				resourceFence: source.resourceFence,
+				bindingDigest: "a".repeat(64),
+				expiresAt: Date.now() + 120_000,
+				podUid: uid,
+				recordRef: randomUUID(),
+				phase: history === "legacy-retired" ? "retired" : "closing",
+				approval: {
+					schemaVersion: 2,
+					imageDigest: f.allocation.imageDigest,
+					verificationRef: "fixture",
+				},
+				delivery: null,
+				projection: null,
+				cleanup: "absent",
+				resources: [progress.resource],
+				adoption: null,
+				closureRef: randomUUID(),
+				retirement:
+					history === "current"
+						? []
+						: [history === "legacy-closing" ? progress : absent],
+			};
+			await sql`insert into platform.conversation_audit_events
+				(id, conversation_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
+				values (${randomUUID()}, ${f.sessionId}, ${f.agentId}, ${source.sandbox.principal.id},
+					'conversation.sandbox.observed', 'fixture', 'fixture', clock_timestamp(),
+					${sql.json({
+						checkpoint: "executor-instance-v2",
+						sandboxId: instance.sandboxId,
+						sessionGeneration: instance.generation,
+						resourceFence: instance.resourceFence,
+						state: instance,
+					})})`;
+			const intentIdentity = {
+				deleteAttemptId: progress.deleteAttemptId,
+				preconditions: { uid, resourceVersion },
+			};
+			if (history === "current") {
+				const armed = await f.executorMutation({
+					kind: "retirement-progress",
+					attemptId: instance.attemptId,
+					revision: instance.revision,
+					progress,
+				});
+				expect(armed?.retirement).toEqual([progress]);
+				const [outbox] =
+					await sql`select payload->'lifecycle'->'deletionProgress' as progress from platform.outbox_items where id=${f.request.itemId}`;
+				expect(outbox?.progress).toEqual([
+					expect.objectContaining({
+						...intentIdentity,
+						state: "delete-requested",
+						deleteCallResult: "not-attempted",
+					}),
+				]);
+			} else {
+				expect(f.claim.lifecycle?.deletionProgress).toBeUndefined();
+			}
+
+			await f.fake.client.delete(live);
+			await sql`update platform.outbox_items set lease_expires_at=clock_timestamp() - interval '1 second' where id=${f.request.itemId}`;
+			await f.reclaim();
+			const current = await f.executorMutation({ kind: "read" });
+			if (!current)
+				throw new Error("Expected original executor after claim takeover");
+			if (history === "current") {
+				expect(
+					await f.executorMutation({
+						kind: "retirement-progress",
+						attemptId: current.attemptId,
+						revision: instance.revision,
+						progress: absent,
+					}),
+				).toBeUndefined();
+				expect(f.claim.lifecycle?.deletionProgress).toEqual([
+					expect.objectContaining({
+						...intentIdentity,
+						state: "delete-requested",
+					}),
+				]);
+			}
+			const recovered = await f.executorMutation({
+				kind: "retirement-progress",
+				attemptId: current.attemptId,
+				revision: current.revision,
+				progress: absent,
+			});
+			expect(recovered?.retirement).toEqual([absent]);
+			expect(f.claim.lifecycle?.deletionProgress).toEqual([
+				expect.objectContaining({
+					...intentIdentity,
+					state: "absent",
+					deleteCallResult: "unknown",
+				}),
+			]);
+			if (recovered && recovered.phase !== "retired")
+				expect(
+					await f.executorMutation({
+						kind: "retired",
+						attemptId: recovered.attemptId,
+						revision: recovered.revision,
+					}),
+				).toMatchObject({ phase: "retired" });
+			const receipt = await f.cleanup();
+			expect(receipt.removed).toContainEqual(
+				expect.objectContaining({
+					resource: progress.resource,
+					preconditions: intentIdentity.preconditions,
+				}),
+			);
+			expect(
+				f.calls.filter((resource) => resource.kind === "Pod"),
+			).toHaveLength(0);
+			expect(
+				await f.store.recordSandboxObservation({
+					claim: f.claim,
+					observation: {
+						status: "stopped",
+						resources: receipt.retainedPVC ? [receipt.retainedPVC] : [],
+						sourceStop: receipt,
+					},
+				}),
+			).toBe("committed");
+		} finally {
+			await f.close();
+		}
+	},
+	30_000,
+);
 
 it("recovers a definitively failed same-UID delete after status RV drift and retains failed history", async () => {
 	const f = await fixture();

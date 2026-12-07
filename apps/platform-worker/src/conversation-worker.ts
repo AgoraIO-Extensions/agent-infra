@@ -1011,7 +1011,13 @@ export function createPlatformConversationWorkerV2(
 						mutation,
 					});
 					if (result) claim = result.claim as typeof claim;
-					return result ? { state: result.state, permit: result.permit } : null;
+					return result
+						? {
+								state: result.state,
+								permit: result.permit,
+								deletionProgress: result.claim.lifecycle?.deletionProgress,
+							}
+						: null;
 				},
 				observeVolumeUsage,
 			);

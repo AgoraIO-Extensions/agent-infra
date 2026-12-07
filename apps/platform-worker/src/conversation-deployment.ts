@@ -16,7 +16,6 @@ import {
 } from "@agent-infra/contracts/connection-consumer-profile";
 import type { BrowserCapabilityBindingV1 } from "@agent-infra/contracts/runtime";
 import {
-	type ExecutorInstanceMutationV2,
 	type ExecutorInstanceStateV2,
 	ExecutorInstanceStateV2Schema,
 	RuntimeCapabilitiesV1Schema,
@@ -80,7 +79,10 @@ import {
 	sessionScopeAttestationV1,
 } from "./container-boundary-attestation.js";
 import type { ConversationRuntimeOptionsV2 } from "./conversation-runtime.js";
-import { createExecutorInstanceControlV2 } from "./executor-instance-startup.js";
+import {
+	createExecutorInstanceControlV2,
+	type ExecutorInstanceLedgerV2,
+} from "./executor-instance-startup.js";
 import { WorkloadKubernetesError } from "./kubernetes-client.js";
 import { workloadResourceNameV1 } from "./kubernetes-runtime-adapter.js";
 import { skillHubRuntimeBindingV1 } from "./kubernetes-runtime-skill-mount.js";
@@ -2049,9 +2051,7 @@ export function createProductionSessionSandboxReceiverV1(
 			resources: readonly SessionSandboxResourceIdentityV1[],
 		) => Promise<readonly SessionSandboxResourceIdentityV1[] | null>,
 		readExecutorRetirement?: () => Promise<boolean>,
-		executorInstances?: (
-			mutation: ExecutorInstanceMutationV2,
-		) => Promise<{ state: ExecutorInstanceStateV2; permit: boolean } | null>,
+		executorInstances?: ExecutorInstanceLedgerV2,
 		observeVolumeUsage?: (event: OperationalEvent) => void,
 	): Promise<SessionSandboxObservationV1> => {
 		signal.throwIfAborted();
@@ -2118,11 +2118,34 @@ export function createProductionSessionSandboxReceiverV1(
 					executorStartupDeadline: sourceInstance.state.expiresAt,
 					executorInstance: sourceInstance.state,
 				};
+			const sourceResources = source.observation?.resources ?? [];
+			let deletionProgress = lifecycle.deletionProgress;
+			const hasRetirementAbsence = (
+				entry: ExecutorInstanceStateV2["retirement"][number],
+				progress: readonly SessionSandboxDeletionProgressV1[] | undefined,
+			) =>
+				progress?.some(
+					(recorded) =>
+						recorded.deleteAttemptId === entry.deleteAttemptId &&
+						recorded.state === "absent" &&
+						recorded.preconditions.uid === entry.resource.uid &&
+						recorded.preconditions.resourceVersion ===
+							entry.resource.resourceVersion,
+				) === true;
 			const closeSourceInstance = async (
 				collectVolumeUsage?: () => Promise<() => void>,
 			) => {
 				if (!sourceInstance) return;
-				if (sourceInstance.state.phase === "retired") {
+				const restoreDeletionProgress =
+					!lifecycle.stopReceipt &&
+					source.observation?.status !== "stopped" &&
+					sourceInstance.state.retirement.some(
+						(entry) => !hasRetirementAbsence(entry, deletionProgress),
+					);
+				if (
+					sourceInstance.state.phase === "retired" &&
+					!restoreDeletionProgress
+				) {
 					if (
 						!workload.client.readMetadata ||
 						(await workload.client.readMetadata(
@@ -2145,9 +2168,17 @@ export function createProductionSessionSandboxReceiverV1(
 					allocation: sourceAllocation,
 					ledger: executorInstances,
 					signal,
-				}).retire(collectVolumeUsage);
+				}).retire({ collectVolumeUsage, syncDeletionProgress: true });
+				const recorded = await executorInstances({ kind: "read" });
+				if (
+					recorded?.state.phase !== "retired" ||
+					recorded.state.retirement.some(
+						(entry) => !hasRetirementAbsence(entry, recorded.deletionProgress),
+					)
+				)
+					throw new WorkloadKubernetesError("unavailable");
+				deletionProgress = recorded.deletionProgress;
 			};
-			const sourceResources = source.observation?.resources ?? [];
 			if (sourceAllocation.checkpoint && !lifecycle.checkpointDeletion) {
 				const held = { status: "unknown" as const, resources: sourceResources };
 				const checkpoints = options.checkpoints;
@@ -2452,7 +2483,7 @@ export function createProductionSessionSandboxReceiverV1(
 								targetGeneration: claim.sandbox.generation,
 								targetResourceFence: claim.resourceFence,
 								managementFence: lifecycle.authority.managementFence,
-								deletionProgress: lifecycle.deletionProgress,
+								deletionProgress,
 								recordDeletionProgress,
 								collectVolumeUsage: collectBeforeCleanup,
 								partialSource: true,
@@ -2588,7 +2619,7 @@ export function createProductionSessionSandboxReceiverV1(
 				targetGeneration: claim.sandbox.generation,
 				targetResourceFence: claim.resourceFence,
 				managementFence: lifecycle.authority.managementFence,
-				deletionProgress: lifecycle.deletionProgress,
+				deletionProgress,
 				recordDeletionProgress,
 				collectVolumeUsage: collectBeforeCleanup,
 			});

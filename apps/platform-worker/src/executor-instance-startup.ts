@@ -17,6 +17,7 @@ import {
 	executorInstanceAdoptionBytesV2,
 	executorInstanceStartV2,
 } from "@agent-infra/contracts/runtime";
+import type { SessionSandboxDeletionProgressV1 } from "@agent-infra/platform-core";
 import type { V1Pod, V1Secret } from "@kubernetes/client-node";
 import {
 	type WorkerKubernetesClientV1,
@@ -29,7 +30,11 @@ import {
 
 export type ExecutorInstanceLedgerV2 = (
 	mutation: ExecutorInstanceMutationV2,
-) => Promise<{ state: ExecutorInstanceStateV2; permit: boolean } | null>;
+) => Promise<{
+	state: ExecutorInstanceStateV2;
+	permit: boolean;
+	deletionProgress?: readonly SessionSandboxDeletionProgressV1[];
+} | null>;
 const annotation = "agent-infra.agora.io/executor-instance-digest";
 const unavailable = (): never => {
 	throw new WorkloadKubernetesError("unavailable");
@@ -371,9 +376,16 @@ export function createExecutorInstanceControlV2(options: {
 				await cleanup();
 			}
 		},
-		async retire(collectVolumeUsage?: () => Promise<() => void>) {
+		async retire({
+			collectVolumeUsage,
+			syncDeletionProgress = false,
+		}: {
+			collectVolumeUsage?: () => Promise<() => void>;
+			syncDeletionProgress?: boolean;
+		} = {}) {
 			if (!state) return unavailable();
-			if (state.phase !== "closing") await mutate({ kind: "seal" });
+			if (state.phase !== "closing" && state.phase !== "retired")
+				await mutate({ kind: "seal" });
 			// Network sampling must finish before reading any delete precondition.
 			let publishVolumeUsage =
 				state.resources.length > 0 && state.retirement.length === 0
@@ -398,6 +410,7 @@ export function createExecutorInstanceControlV2(options: {
 					(current.metadata?.uid !== resource.uid ||
 						current.metadata.namespace !== resource.namespace ||
 						current.metadata.name !== resource.name ||
+						!current.metadata.resourceVersion ||
 						current.metadata.annotations?.["agent-infra.agora.io/fence"] !==
 							String(state.resourceFence) ||
 						!hasSessionSandboxIdentityV1(current, allocation))
@@ -408,6 +421,8 @@ export function createExecutorInstanceControlV2(options: {
 				}
 				if (progress?.state === "absent") {
 					if (current) pending = true;
+					else if (syncDeletionProgress)
+						await mutate({ kind: "retirement-progress", progress });
 					continue;
 				}
 				if (!progress) {
@@ -471,7 +486,7 @@ export function createExecutorInstanceControlV2(options: {
 			if (failure !== undefined) throw failure;
 			if (pending) return unavailable();
 			await cleanup();
-			await mutate({ kind: "retired" });
+			if (state.phase !== "retired") await mutate({ kind: "retired" });
 		},
 	};
 }
