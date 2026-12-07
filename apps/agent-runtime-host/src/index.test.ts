@@ -211,7 +211,7 @@ async function environment() {
 			.export({ type: "spki", format: "pem" })
 			.toString(),
 		AGENT_INFRA_RUNTIME_GRANT_ISSUER: "synthetic-platform",
-		AGENT_INFRA_RUNTIME_SERVICE_TOKEN: "synthetic-token",
+		AGENT_INFRA_RUNTIME_SERVICE_TOKEN: "synthetic-runtime-token",
 	};
 }
 
@@ -1497,7 +1497,7 @@ describe("RuntimeHost environment assembly", () => {
 					method: "POST",
 					body,
 					headers: {
-						authorization: "Bearer synthetic-token",
+						authorization: "Bearer synthetic-runtime-token",
 						"content-type": "application/json",
 						"x-agent-infra-connection-consumer": JSON.stringify(profile),
 					},
@@ -2804,7 +2804,7 @@ describe("RuntimeHost environment assembly", () => {
 		const post = (
 			workerId: string,
 			now = Date.now(),
-			token = "synthetic-token",
+			token = "synthetic-runtime-token",
 		) =>
 			fetch(`http://127.0.0.1:${address.port}/internal/runtime/v3/turns`, {
 				method: "POST",

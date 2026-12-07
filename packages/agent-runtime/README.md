@@ -37,6 +37,11 @@ Claude 使用已审核的 SDK 内部 MCP bridge；Host 只把受保护的 client
 
 ## 原生工具
 
+Linux Codex Native 使用 Worker 签配的 `container-boundary` 或经过验证的 `session-executor`。
+`container-boundary` 需要单一 Session 签名才能接收业务 Grant，Agent 级签名用于就绪检查。
+含受保护 Connection 凭据挂载或保留凭据树的卷需要经过验证的独立文件边界，
+Host 不会在同 UID 的 `container-boundary` 中启动 Native Driver。
+
 Claude、OpenCode 与 Pi 仅执行已经验证隔离的原生工具。依赖已停用 Shell 入口的调用须在
 启动子进程前拒绝。适用能力与负向验收见
 [工程 Spec §10.14](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#1014-标准模板-session-sandbox-原生工具)。

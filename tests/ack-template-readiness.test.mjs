@@ -561,6 +561,11 @@ test("OpenCode preflight renders the CPU split selected for that SDK image", () 
 test("Pi SDK preflight selects the same transport as its session Pod and keeps the model key execution scoped", () => {
 	const job = {
 		...baseJob,
+		resourceProfileRef: "pi-test",
+		storageClassName: "disk",
+		storageSize: "1Gi",
+		modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
 		templateId: "pi",
 		driver: "pi",
 		transport: "paseo-sdk-pod",
