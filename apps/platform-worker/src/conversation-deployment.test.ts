@@ -2393,30 +2393,116 @@ async function executorInstanceFixtureV2() {
 		verificationRef: "contract-verified-image",
 	});
 	let state: ExecutorInstanceStateV2 | null = null;
+	let drainLifecycle: NonNullable<
+		SessionSandboxReconciliationClaimV1["lifecycle"]
+	> | null = null;
+	let deletionProgress: SessionSandboxDeletionProgressV1[] = [];
+	const saveDeletionProgress = (progress: SessionSandboxDeletionProgressV1) => {
+		deletionProgress = [
+			...deletionProgress.filter(
+				(existing) => existing.resource.kind !== progress.resource.kind,
+			),
+			progress,
+		];
+	};
 	const history: ExecutorInstanceStateV2[] = [];
-	const behavior = { unresolved: false, volumeStatus: 200 };
+	const behavior = {
+		unresolved: false,
+		volumeStatus: 200,
+		loseRetirementAcknowledgement: false,
+		interruptPrepareRetirement: false,
+		interruptAfterPreparePodAbsence: false,
+	};
 	let sampledPodResourceVersion: string | undefined;
 	const ledger = async (mutation: ExecutorInstanceMutationV2) => {
-		const result = transitionExecutorInstanceV2({
-			state,
-			mutation,
-			authority: {
-				namespace: claim.policy.namespace,
-				podName: claim.sandbox.resourceName,
-				sandboxId: claim.sandbox.sandboxId,
-				generation: claim.sandbox.generation,
-				resourceFence: claim.resourceFence,
-				configurationRevision: claim.policy.configurationRevision,
-				imageDigest: claim.policy.imageDigest,
-				now: Date.now(),
-				hasUnresolvedExecution: behavior.unresolved,
-				proofVerified: true,
-			},
-		});
+		if (
+			behavior.interruptPrepareRetirement &&
+			!drainLifecycle &&
+			mutation.kind === "retired"
+		) {
+			behavior.interruptPrepareRetirement = false;
+			throw new Error("Worker stopped before committing executor retirement");
+		}
+		if (
+			behavior.loseRetirementAcknowledgement &&
+			mutation.kind === "retirement-progress" &&
+			mutation.progress.resource.kind === "Pod" &&
+			mutation.progress.callResult === "acknowledged"
+		) {
+			behavior.loseRetirementAcknowledgement = false;
+			throw new Error(
+				"Worker stopped before committing DELETE acknowledgement",
+			);
+		}
+		const previousState = state;
+		const replayingRetiredAbsence =
+			drainLifecycle !== null &&
+			mutation.kind === "retirement-progress" &&
+			previousState?.phase === "retired" &&
+			mutation.revision === previousState.revision &&
+			previousState.retirement.some((item) =>
+				isDeepStrictEqual(item, mutation.progress),
+			);
+		const result = replayingRetiredAbsence
+			? { state: previousState, permit: false }
+			: transitionExecutorInstanceV2({
+					state,
+					mutation,
+					authority: {
+						namespace: claim.policy.namespace,
+						podName: claim.sandbox.resourceName,
+						sandboxId: claim.sandbox.sandboxId,
+						generation: claim.sandbox.generation,
+						resourceFence: claim.resourceFence,
+						configurationRevision: claim.policy.configurationRevision,
+						imageDigest: claim.policy.imageDigest,
+						now: Date.now(),
+						hasUnresolvedExecution: behavior.unresolved,
+						proofVerified: true,
+					},
+				});
 		if (!result) return null;
 		state = result.state;
 		history.push(structuredClone(state));
-		return { state, permit: result.permit };
+		if (
+			behavior.interruptAfterPreparePodAbsence &&
+			!drainLifecycle &&
+			mutation.kind === "retirement-progress" &&
+			mutation.progress.resource.kind === "Pod" &&
+			mutation.progress.state === "absent"
+		) {
+			behavior.interruptAfterPreparePodAbsence = false;
+			throw new Error("Worker stopped after committing original Pod absence");
+		}
+		if (drainLifecycle && mutation.kind === "retirement-progress") {
+			const { resource, deleteAttemptId, callResult, state } =
+				mutation.progress;
+			saveDeletionProgress({
+				schemaVersion: 1,
+				state,
+				deleteAttemptId,
+				deleteAttempted: callResult !== "not-attempted",
+				deleteCallResult: callResult,
+				sourceGeneration: drainLifecycle.source.sandbox.generation,
+				resourceFence: drainLifecycle.source.resourceFence,
+				managementFence: drainLifecycle.authority.managementFence,
+				resource,
+				preconditions: {
+					uid: resource.uid,
+					resourceVersion: resource.resourceVersion,
+				},
+				...(state === "absent"
+					? {
+							absence: {
+								kind: resource.kind,
+								namespace: resource.namespace,
+								name: resource.name,
+							},
+						}
+					: {}),
+			});
+		}
+		return { state, permit: result.permit, deletionProgress };
 	};
 	const receiver = () =>
 		createProductionSessionSandboxReceiverV1(workload, {
@@ -2505,35 +2591,43 @@ async function executorInstanceFixtureV2() {
 		history,
 		binding,
 		run,
-		drain(
+		async drain(
 			ready: SessionSandboxObservationV1,
 			reason: "stop" | "idle_reclaim",
 			observe: NonNullable<Parameters<typeof receive>[7]>,
+			drainComputeAllowed = true,
 		) {
 			const claimToStop = drainClaim({ ...f, claim }, ready);
 			const lifecycle = claimToStop.lifecycle;
 			if (!lifecycle) throw new Error("Missing drain lifecycle");
-			return receive(
-				{
-					...claimToStop,
-					lifecycle: {
-						...lifecycle,
-						...(reason === "idle_reclaim" ? { reason } : {}),
-						authority: {
-							...lifecycle.authority,
-							targetDesiredState: "stopped",
-						},
-					},
+			drainLifecycle = {
+				...lifecycle,
+				...(reason === "idle_reclaim" ? { reason } : {}),
+				authority: {
+					...lifecycle.authority,
+					targetDesiredState: "stopped",
 				},
-				new AbortController().signal,
-				async () => "committed",
-				undefined,
-				undefined,
-				undefined,
-				ledger,
-				observe,
-			);
+				deletionProgress,
+			};
+			try {
+				return await receive(
+					{ ...claimToStop, drainComputeAllowed, lifecycle: drainLifecycle },
+					new AbortController().signal,
+					async (progress) => {
+						saveDeletionProgress(progress);
+						return "committed";
+					},
+					undefined,
+					undefined,
+					undefined,
+					ledger,
+					observe,
+				);
+			} finally {
+				drainLifecycle = null;
+			}
 		},
+		deletionProgress: () => deletionProgress,
 		state: () => state,
 		sampledVersion: () => sampledPodResourceVersion,
 		restartWorker() {
@@ -2603,6 +2697,302 @@ async function executorInstanceFixtureV2() {
 }
 
 describe("production SessionSandbox resource receiver", () => {
+	it.each([
+		"retired-pvc",
+		"closing-pvc",
+		"closing-pod-and-pvc",
+		"closing-pod-delete-ack-lost",
+	] as const)(
+		"uses prepare retirement evidence to stop a Sandbox with a %s source",
+		async (source) => {
+			const f = await executorInstanceFixtureV2();
+			const clock = Date.now;
+			try {
+				const first = await f.run();
+				const original = f.state();
+				if (!original) throw new Error("Expected prepared instance");
+				Date.now = () => original.expiresAt + 1;
+				const interrupted = source !== "retired-pvc";
+				const lostDelete = source === "closing-pod-delete-ack-lost";
+				if (lostDelete) {
+					f.behavior.loseRetirementAcknowledgement = true;
+					await expect(f.run(first)).rejects.toThrow(
+						"Worker stopped before committing DELETE acknowledgement",
+					);
+				} else if (interrupted) {
+					f.behavior.interruptPrepareRetirement = true;
+					await expect(f.run(first)).rejects.toThrow(
+						"Worker stopped before committing executor retirement",
+					);
+				} else {
+					await expect(f.run(first)).resolves.toMatchObject({
+						status: "unknown",
+					});
+				}
+				Date.now = clock;
+				const previous = f.state();
+				expect(previous?.phase).toBe(interrupted ? "closing" : "retired");
+				expect(
+					previous?.retirement.map((entry) => entry.resource.kind).sort(),
+				).toEqual(lostDelete ? ["Pod"] : ["Pod", "Service"]);
+				if (lostDelete)
+					expect(previous?.retirement[0]).toMatchObject({
+						state: "delete-requested",
+						callResult: "not-attempted",
+					});
+				const pvc = first.resources.find(
+					(resource) => resource.kind === "PersistentVolumeClaim",
+				);
+				if (!pvc) throw new Error("Expected prepared PVC");
+				const capturesPod = source === "closing-pod-and-pvc" || lostDelete;
+				const sourceObservation: SessionSandboxObservationV1 = {
+					status: "unknown",
+					resources: first.resources.filter(
+						(resource) =>
+							resource.kind === "PersistentVolumeClaim" ||
+							(capturesPod && resource.kind === "Pod"),
+					),
+				};
+				expect(sourceObservation.resources).toHaveLength(capturesPod ? 2 : 1);
+				expect(f.deletionProgress()).toEqual([]);
+				const deleteResult = vi.spyOn(f.client, "deleteResult");
+				const retireDelete = vi.spyOn(f.client, "delete");
+				const observed = await f.drain(sourceObservation, "stop", vi.fn());
+				expect(observed.status).toBe("observed");
+				const stopped = await f.drain(observed, "stop", vi.fn());
+				expect(stopped).toMatchObject({
+					status: "stopped",
+					resources: [pvc],
+				});
+				for (const entry of previous?.retirement ?? []) {
+					expect(stopped.sourceStop?.removed).toContainEqual(
+						expect.objectContaining({
+							resource: entry.resource,
+							preconditions: {
+								uid: entry.resource.uid,
+								resourceVersion: entry.resource.resourceVersion,
+							},
+						}),
+					);
+					expect(f.deletionProgress()).toContainEqual(
+						expect.objectContaining({
+							deleteAttemptId: entry.deleteAttemptId,
+							state: "absent",
+						}),
+					);
+				}
+				expect(
+					deleteResult.mock.calls.map(([resource]) => resource.kind),
+				).not.toContain("Pod");
+				expect(
+					deleteResult.mock.calls.map(([resource]) => resource.kind),
+				).not.toContain("Service");
+				expect(
+					retireDelete.mock.calls
+						.map(([resource]) => resource.kind)
+						.filter((kind) => kind === "Pod" || kind === "Service"),
+				).toEqual(lostDelete ? ["Service"] : []);
+			} finally {
+				Date.now = clock;
+				await f.close();
+			}
+		},
+	);
+
+	it.each(["remaining Service", "absent Service"] as const)(
+		"rejects a same-name replacement during prepare retirement takeover with a %s",
+		async (serviceState) => {
+			const f = await executorInstanceFixtureV2();
+			const clock = Date.now;
+			try {
+				const first = await f.run();
+				const original = f.state();
+				const name = f.claim.sandbox.resourceName;
+				const pod = await f.client.read<V1Pod>("Pod", name);
+				if (!original || !pod) throw new Error("Expected prepared Pod");
+				Date.now = () => original.expiresAt + 1;
+				const serviceRemains = serviceState === "remaining Service";
+				f.behavior.interruptPrepareRetirement = !serviceRemains;
+				f.behavior.interruptAfterPreparePodAbsence = serviceRemains;
+				await expect(f.run(first)).rejects.toThrow(
+					serviceRemains
+						? "Worker stopped after committing original Pod absence"
+						: "Worker stopped before committing executor retirement",
+				);
+				Date.now = clock;
+				const originalAttempt = f
+					.state()
+					?.retirement.find((entry) => entry.resource.kind === "Pod");
+				if (!originalAttempt)
+					throw new Error("Expected original Pod deletion attempt");
+				expect(originalAttempt.state).toBe("absent");
+				expect(await f.client.read("Pod", name)).toBeNull();
+				expect((await f.client.read("Service", name)) !== null).toBe(
+					serviceRemains,
+				);
+				const replacement = await f.client.create(pod);
+				expect(replacement.metadata?.uid).not.toBe(original.podUid);
+				const deleteResult = vi.spyOn(f.client, "deleteResult");
+				const source: SessionSandboxObservationV1 = {
+					status: "unknown",
+					resources: first.resources.filter(
+						(entry) => entry.kind === "PersistentVolumeClaim",
+					),
+				};
+
+				await expect(async () => {
+					const readback = await f.drain(source, "stop", vi.fn());
+					expect(readback.resources.map((entry) => entry.uid)).not.toContain(
+						replacement.metadata?.uid,
+					);
+					await f.drain(readback, "stop", vi.fn());
+				}).rejects.toMatchObject({ code: "conflict" });
+				expect(f.state()?.phase).toBe("closing");
+				expect(
+					f.deletionProgress().some((entry) => entry.resource.kind === "Pod"),
+				).toBe(false);
+				expect(
+					deleteResult.mock.calls.map(([resource]) => resource.kind),
+				).not.toContain("Pod");
+				expect((await f.client.read("Pod", name))?.metadata?.uid).toBe(
+					replacement.metadata?.uid,
+				);
+
+				await f.client.delete(replacement);
+				f.restartWorker();
+				const observed = await f.drain(source, "stop", vi.fn());
+				expect(observed.status).toBe("observed");
+				const stopped = await f.drain(observed, "stop", vi.fn());
+				expect(stopped).toMatchObject({
+					status: "stopped",
+					resources: source.resources,
+				});
+				expect(stopped.sourceStop?.removed).toContainEqual(
+					expect.objectContaining({
+						resource: originalAttempt.resource,
+						preconditions: {
+							uid: originalAttempt.resource.uid,
+							resourceVersion: originalAttempt.resource.resourceVersion,
+						},
+					}),
+				);
+				expect(f.deletionProgress()).toContainEqual(
+					expect.objectContaining({
+						deleteAttemptId: originalAttempt.deleteAttemptId,
+						state: "absent",
+					}),
+				);
+				expect(
+					deleteResult.mock.calls.map(([resource]) => resource.kind),
+				).not.toContain("Pod");
+			} finally {
+				Date.now = clock;
+				await f.close();
+			}
+		},
+	);
+
+	it("resumes Sandbox stop after the Pod DELETE outcome was lost before persistence", async () => {
+		const f = await executorInstanceFixtureV2();
+		try {
+			const first = await f.run();
+			await f.boot();
+			const ready = await f.run(first);
+			const pod = ready.resources.find((r) => r.kind === "Pod");
+			const pvc = ready.resources.find(
+				(r) => r.kind === "PersistentVolumeClaim",
+			);
+			if (!pod || !pvc) throw new Error("Missing original Pod or PVC");
+			const name = f.claim.sandbox.resourceName;
+			const remove = f.client.delete;
+			const deletePod = vi
+				.spyOn(f.client, "delete")
+				.mockImplementation(async (resource) => {
+					if (resource.kind === "Pod")
+						expect(
+							f
+								.deletionProgress()
+								.find((entry) => entry.resource.kind === "Pod"),
+						).toMatchObject({
+							state: "delete-requested",
+							deleteCallResult: "not-attempted",
+							preconditions: {
+								uid: pod.uid,
+								resourceVersion: resource.metadata?.resourceVersion,
+							},
+						});
+					await remove(resource);
+				});
+			f.behavior.loseRetirementAcknowledgement = true;
+
+			await expect(f.drain(ready, "stop", vi.fn())).rejects.toThrow(
+				"Worker stopped before committing DELETE acknowledgement",
+			);
+			expect(await f.client.read("Pod", name)).toBeNull();
+			expect(f.state()?.phase).toBe("closing");
+			const intent = f
+				.state()
+				?.retirement.find((r) => r.resource.kind === "Pod");
+			expect(intent).toMatchObject({
+				state: "delete-requested",
+				callResult: "not-attempted",
+				resource: { uid: pod.uid },
+			});
+
+			f.restartWorker();
+			const held = await f.drain(ready, "stop", vi.fn(), false);
+			expect(held).toEqual({ status: "unknown", resources: ready.resources });
+			expect(f.state()?.retirement).toEqual([intent]);
+
+			const stopped = await f.drain(ready, "stop", vi.fn());
+			expect(stopped).toMatchObject({
+				status: "stopped",
+				sourceStop: { retainedPVC: { uid: pvc.uid } },
+			});
+			const actualPodDelete = deletePod.mock.calls.find(
+				([resource]) => resource.kind === "Pod",
+			)?.[0];
+			expect(actualPodDelete?.metadata?.resourceVersion).not.toBe(
+				pod.resourceVersion,
+			);
+			expect(
+				f.deletionProgress().find((entry) => entry.resource.kind === "Pod"),
+			).toMatchObject({
+				state: "absent",
+				deleteAttemptId: intent?.deleteAttemptId,
+				deleteCallResult: "unknown",
+				preconditions: {
+					uid: pod.uid,
+					resourceVersion: actualPodDelete?.metadata?.resourceVersion,
+				},
+			});
+			expect(
+				stopped.sourceStop?.removed.find(
+					(entry) => entry.resource.kind === "Pod",
+				)?.preconditions,
+			).toEqual({
+				uid: pod.uid,
+				resourceVersion: actualPodDelete?.metadata?.resourceVersion,
+			});
+			expect(f.state()?.phase).toBe("retired");
+			expect(
+				f.state()?.retirement.find((r) => r.resource.kind === "Pod"),
+			).toEqual({
+				...intent,
+				state: "absent",
+				callResult: "unknown",
+			});
+			expect(
+				deletePod.mock.calls.filter(([resource]) => resource.kind === "Pod"),
+			).toHaveLength(1);
+			expect(
+				(await f.client.read("PersistentVolumeClaim", name))?.metadata?.uid,
+			).toBe(pvc.uid);
+		} finally {
+			await f.close();
+		}
+	});
+
 	it.each([
 		["idle_reclaim", 200],
 		["stop", 503],
@@ -2934,9 +3324,15 @@ describe("production SessionSandbox resource receiver", () => {
 			await f.close();
 		}
 	});
-	it.each(["Pod", "Service"])(
-		"never deletes a replacement %s UID while closing other original resources",
-		async (kind) => {
+	it.each([
+		["Pod", "uid"],
+		["Service", "uid"],
+		["Pod", "generation"],
+		["Pod", "fence"],
+		["Service", "fence"],
+	])(
+		"never deletes a %s with mismatched %s while closing other original resources",
+		async (kind, drift) => {
 			const f = await executorInstanceFixtureV2();
 			const clock = Date.now;
 			const read = f.client.read;
@@ -2951,14 +3347,18 @@ describe("production SessionSandbox resource receiver", () => {
 					name: string,
 				): Promise<T | null> => {
 					const object = await read<T>(resourceKind, name);
-					return object &&
-						resourceKind === kind &&
-						f.state()?.phase === "closing"
-						? ({
-								...object,
-								metadata: { ...object.metadata, uid: "replacement-uid" },
-							} as T)
-						: object;
+					if (
+						!object?.metadata ||
+						resourceKind !== kind ||
+						f.state()?.phase !== "closing"
+					)
+						return object;
+					if (drift === "uid") object.metadata.uid = "replacement-uid";
+					else if (drift === "generation" && object.metadata.labels)
+						object.metadata.labels["agent-infra.agora.io/generation"] = "0";
+					else if (object.metadata.annotations)
+						object.metadata.annotations["agent-infra.agora.io/fence"] = "0";
+					return object;
 				};
 				f.client.delete = async (object) => {
 					deleted.push(object.kind ?? "");
