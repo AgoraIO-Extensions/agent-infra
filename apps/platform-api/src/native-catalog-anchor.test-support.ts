@@ -40,7 +40,6 @@ export async function readCatalogAnchorFixture(input: {
 	userId: string;
 	selector: "commands" | "skills";
 	sandboxPolicy: SessionSandboxPolicyV1;
-	readFromWeb?: (fetcher: typeof fetch) => Promise<Response>;
 }) {
 	const registry = createRuntimeNativeMetadataRequestRegistryV1();
 	const identity = {
@@ -156,13 +155,9 @@ export async function readCatalogAnchorFixture(input: {
 		reader,
 	});
 	try {
-		if (input.readFromWeb)
-			return await input.readFromWeb(async (request, init) =>
-				app.fetch(new Request(request, init)),
-			);
 		return await app.fetch(
 			new Request(
-				`http://anchor.invalid/api/v2/conversations/${input.conversationId}/executions/${input.executionId}/native-metadata?selector=${input.selector}${input.selector === "commands" ? "&projectionVersion=2" : ""}`,
+				`http://anchor.invalid/api/v2/conversations/${input.conversationId}/executions/${input.executionId}/native-metadata?selector=${input.selector}${input.selector === "commands" ? "&projectionVersion=2&includeDiscoveredCommands=true" : ""}`,
 			),
 		);
 	} finally {
