@@ -400,7 +400,7 @@ it("observes an already-started expired Skill read without an unhandled rejectio
 	});
 });
 
-it("keeps the Skill Hub directory unavailable when no binding is configured", async () => {
+it("returns an empty Skill Hub directory when no binding is configured", async () => {
 	const path = await mkdtemp(join(tmpdir(), "session-skill-binding-absent-"));
 	const observed: { skillDirectory?: RuntimeFilesystemSkillDirectoryV1 }[] = [];
 	const driver = await SessionRuntimeDriver.open({
@@ -457,8 +457,9 @@ it("keeps the Skill Hub directory unavailable when no binding is configured", as
 				assertCurrent: () => {},
 				revalidate: async () => {},
 			}),
-		).rejects.toMatchObject({
-			code: "RUNTIME_SKILL_DIRECTORY_UNAVAILABLE",
+		).resolves.toEqual({
+			generationId: expect.stringMatching(/^[a-f0-9]{64}$/u),
+			entries: [],
 		});
 	} finally {
 		await driver.close();
