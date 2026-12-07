@@ -40,7 +40,10 @@ import {
 	workloadRegistryFixture,
 	workloadTestPolicy,
 } from "./kubernetes.fixture.js";
-import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
+import {
+	createWorkerKubernetesClientV1,
+	WorkloadKubernetesError,
+} from "./kubernetes-client.js";
 import {
 	agentContainerSecurityContext,
 	agentPodSecurityContext,
@@ -585,6 +588,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 		const database = await startPostgresTestDatabase("session-sandbox-kind");
 		const sql = postgres(database.databaseUrl, { onnotice: () => undefined });
 		const controller = new AbortController();
+		const receiverFailures = new Set<string>();
 		let worker:
 			| ReturnType<typeof createPlatformConversationWorkerV2>
 			| undefined;
@@ -676,7 +680,23 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					resourceConfigurationHash:
 						workloadResourceConfigurationHashV1(policy),
 				},
-				receiveSandbox,
+				receiveSandbox: async (...args) => {
+					try {
+						return await receiveSandbox(...args);
+					} catch (error) {
+						if (executor) {
+							const code =
+								error instanceof WorkloadKubernetesError
+									? error.code
+									: error instanceof Error
+										? error.name
+										: "UnknownError";
+							if (/^[A-Za-z0-9_.-]{1,64}$/.test(code))
+								receiverFailures.add(code);
+						}
+						throw error;
+					}
+				},
 				signal: controller.signal,
 				pollIntervalMs: 100,
 				leaseDurationMs: 30_000,
@@ -689,7 +709,72 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 				(rows) =>
 					rows.length === sessionIds.length &&
 					rows.every((row) => row.status === "ready"),
-			);
+			).catch(async (error) => {
+				if (executor) {
+					const diagnostics = await Promise.allSettled([
+						sql`select status, resource_fence, resource_observation->>'failureCode' as failure_code
+							from platform.session_sandbox_allocations where conversation_id in ${sql(sessionIds)}`,
+						sql`select status, attempt_count
+							from platform.outbox_items where scope_id in ${sql(sessionIds)} and operation = 'conversation.sandbox.reconcile.v1'`,
+						sql`select details->'state'->>'phase' as phase
+							from platform.conversation_audit_events where conversation_id in ${sql(sessionIds)} and details->>'checkpoint' = 'executor-instance-v2'
+							order by occurred_at desc limit 6`,
+						client.list<V1Pod>("Pod", "").then((pods) =>
+							pods.map(({ metadata, status }) => ({
+								name: metadata?.name,
+								phase: status?.phase,
+								conditions: status?.conditions?.map(
+									({ type, status, reason }) => ({
+										type,
+										status,
+										reason,
+									}),
+								),
+								containers: [
+									...(status?.initContainerStatuses ?? []),
+									...(status?.containerStatuses ?? []),
+								].map(({ name, ready, state }) => ({
+									name,
+									ready,
+									reason: state?.waiting?.reason ?? state?.terminated?.reason,
+									exitCode: state?.terminated?.exitCode,
+								})),
+							})),
+						),
+						execFile(
+							"kubectl",
+							[
+								...kubeArgs(),
+								"-n",
+								kindNamespace,
+								"get",
+								"events",
+								"--field-selector",
+								"involvedObject.kind=Pod",
+								"-o",
+								'jsonpath={range .items[*]}{.reason}{"\\n"}{end}',
+							],
+							{ timeout: 5_000 },
+						).then(({ stdout }) => [...new Set(stdout.trim().split("\n"))]),
+					]);
+					const [allocations, outbox, instancePhases, pods, podEventReasons] =
+						diagnostics.map((result) =>
+							result.status === "fulfilled" ? result.value : undefined,
+						);
+					console.error(
+						JSON.stringify({
+							code: "KIND_EXECUTOR_CONVERGENCE_FAILED",
+							receiverFailures: [...receiverFailures],
+							allocations,
+							outbox,
+							instancePhases,
+							pods,
+							podEventReasons,
+						}),
+					);
+				}
+				throw error;
+			});
 			if (proof) {
 				const [row] = readyRows;
 				assert(row);
