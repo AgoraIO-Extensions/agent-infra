@@ -215,7 +215,7 @@ export async function verifyKindExecutorNativeTools(options: {
 		assert.equal(await options.workspace(`native-${mode}`), "present", mode);
 		assert.equal(
 			await options.workspace("../outside-tool-effect"),
-			false,
+			"absent",
 			mode,
 		);
 		assert.equal(await options.observedModelRequests(), (index + 1) * 2, mode);

@@ -54,9 +54,15 @@ const installation = (architecture) => ({
 	executableSha256: release.artifacts[architecture].executableSha256,
 });
 const evidence = {
-	schemaVersion: 1,
+	schemaVersion: 2,
 	status: "passed",
 	capability: "official-model-only",
+	containerBoundaryTools: {
+		environment: "docker",
+		mode: "container-boundary",
+		policy: "workspace-write",
+		status: "passed",
+	},
 	codexVersion: release.provenance.codexVersion,
 	installation: installation("amd64"),
 	configurationSchemaVersion: 2,
@@ -88,6 +94,7 @@ const evidence = {
 		"http-failures-redacted",
 		"stream-failures-redacted",
 		"cancellation-aborts-upstream",
+		"host-protected-open-denied",
 		"native-shell-sandboxed-within-conversation",
 		"native-code-mode-sandboxed-within-conversation",
 		"native-apply-patch-no-outside-effects",
