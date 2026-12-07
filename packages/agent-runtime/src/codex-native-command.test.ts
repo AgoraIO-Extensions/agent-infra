@@ -63,7 +63,6 @@ async function fixture(
 		? new CompactModelTransport()
 		: new MetadataTransport();
 	if (stateful) {
-		transport.status = { type: "idle" };
 		transport.threadId = randomUUID();
 		transport.compactTurnId = randomUUID();
 		transport.compactItemId = randomUUID();
