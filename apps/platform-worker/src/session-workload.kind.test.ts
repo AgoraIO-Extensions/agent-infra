@@ -88,6 +88,11 @@ import { observeWorkspaceCheckpointRestoreV1 } from "./workspace-checkpoint-pod.
 
 const execFile = promisify(execFileCallback);
 const enabled = process.env.WORKLOAD_KIND_SESSION_TEST === "1";
+// Use the existing ACK Native preflight resources for the real Host image.
+const kindRuntimeHostResources = {
+	requests: { cpu: "100m", memory: "128Mi" },
+	limits: { cpu: "1", memory: "2Gi" },
+};
 const namespace =
 	process.env.WORKLOAD_KIND_SESSION_NAMESPACE ??
 	`sandbox-${Date.now().toString(36)}-${process.pid}`;
@@ -463,6 +468,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 			imageRepository,
 			...(executor
 				? {
+						resources: kindRuntimeHostResources,
 						codexSessionExecutor: {
 							resources: {
 								requests: { cpu: "100m", memory: "128Mi" },
@@ -906,6 +912,9 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					"runtime",
 					"codex-session-executor",
 				]);
+				expect(pod.spec.containers[0]?.resources).toEqual(
+					kindRuntimeHostResources,
+				);
 				for (const container of pod.spec.containers)
 					expect(container.securityContext).toMatchObject({
 						allowPrivilegeEscalation: false,
