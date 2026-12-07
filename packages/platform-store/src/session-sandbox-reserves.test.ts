@@ -3554,6 +3554,12 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 		expect(await read(current)).toMatchObject({ kind: "reserve-lease" });
 		await sql`update platform.session_sandbox_reserves set status = 'unknown' where sandbox_id = ${sandboxId}`;
 		expect(await read(current)).toBeUndefined();
+		// A closeout can return the durable row to preparing while the Worker
+		// has only the rejected attempt left to retire.
+		await sql`update platform.session_sandbox_reserves set status = 'preparing',
+		operations = jsonb_set(operations, '{0,status}', '"rejected"')
+		where sandbox_id = ${sandboxId}`;
+		expect(await read(current)).toBeUndefined();
 	});
 
 	it("starts a first sample from zero minimum and clamps demand to the remaining deployment budget", async () => {

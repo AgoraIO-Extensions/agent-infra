@@ -1151,7 +1151,12 @@ export async function readRecoveryReserveWriterV1(
 			from platform.session_sandbox_reserves where
 			agent_id = ${profile.agentId} and profile_digest = ${current.profile.digest} and namespace = ${policy.namespace}
 			and retired_at is null and status = 'preparing' and expires_at > transaction_timestamp()
-			and ((${input.accepting} and (lease_expires_at is null or lease_expires_at <= transaction_timestamp()))
+			and not exists (select 1 from jsonb_array_elements(operations) op
+				where op->>'operation' = 'create' and op->>'status' = 'rejected')
+			and ((${input.accepting} and (lease_expires_at is null or lease_expires_at <= transaction_timestamp())
+				and not exists (select 1 from jsonb_array_elements(operations) op
+					where op->>'operation' = 'create'
+						and (op->>'writeCompletion' is distinct from 'response' or op->>'status' is distinct from 'confirmed')))
 				or (${Boolean(input.heldClaimSha256)} and lease_owner = ${input.leaseOwner} and delivery_fence > 0
 					and lease_expires_at > transaction_timestamp())) order by sandbox_id limit 64`;
 		const lease = leases.find(
