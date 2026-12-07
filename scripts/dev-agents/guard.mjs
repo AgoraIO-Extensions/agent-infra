@@ -6,9 +6,9 @@ import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { hasFlag, optionValues, simpleCommands } from "./shell.mjs";
+import { commandsWithEnv, hasFlag, optionValues } from "./shell.mjs";
 
-const STATE_SCRIPT = /(^|\/)scripts\/dev-agents\/state\.mjs$/;
+const STATE_SCRIPT = /\/scripts\/dev-agents\/state\.mjs$/;
 const OWN_STATE = fileURLToPath(new URL("./state.mjs", import.meta.url));
 
 export const AGENTS = new Set([
@@ -270,10 +270,13 @@ function codexRule(argv) {
 // A main session runs state.mjs from its own checkout, which can be behind
 // main for hours; the shared state directory is written only by the copy the
 // hooks run, so a fix there applies to every session as soon as it lands.
-function stateCopyRule(argv, cwd) {
+function stateCopyRule(argv, env, cwd) {
+	// A test or a dev copy pointed at its own state directory is not shared.
+	if (env.DEV_AGENTS_STATE_DIR) return null;
 	const script = argv.slice(1).find((word) => !word.startsWith("-"));
-	if (!script || !STATE_SCRIPT.test(script)) return null;
-	const path = resolve(cwd, script);
+	if (!script) return null;
+	const path = resolve(cwd, script.replace(/^~(?=\/|$)/, homedir()));
+	if (!STATE_SCRIPT.test(path)) return null;
 	try {
 		if (realpathSync(path) === realpathSync(OWN_STATE)) return null;
 		if (readFileSync(path).equals(readFileSync(OWN_STATE))) return null;
@@ -302,16 +305,13 @@ export async function evaluate(payload, context = {}) {
 		typeof payload?.agent_type === "string" ? payload.agent_type : "";
 	if (/spawn_agent$/.test(tool)) return spawnRule(input);
 	if (tool !== "Bash" || typeof input.command !== "string") return null;
-	// A test or a dev copy pointed at its own state directory is not shared.
-	const ownStateDir = input.command.includes("DEV_AGENTS_STATE_DIR=");
 	let cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
-	for (const argv of simpleCommands(input.command)) {
+	for (const { argv, env } of commandsWithEnv(input.command)) {
 		const program = argv[0].split("/").at(-1);
 		let reason = null;
 		if (program === "cd" && argv[1])
 			cwd = resolve(cwd, argv[1].replace(/^~(?=\/|$)/, homedir()));
-		else if (program === "node" && !ownStateDir)
-			reason = stateCopyRule(argv, cwd);
+		else if (program === "node") reason = stateCopyRule(argv, env, cwd);
 		else if (program === "git") reason = gitRule(argv);
 		else if (program === "gh") reason = await ghRule(argv, actor, context);
 		else if (program === "helm") reason = helmRule(argv, actor);

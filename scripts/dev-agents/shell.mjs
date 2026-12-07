@@ -70,32 +70,40 @@ const wrappers = new Set([
 ]);
 const prefixes = new Set(["env", "command", "exec", "nohup", "time", "sudo"]);
 
-function stripPrefixes(words) {
+// stripPrefixes() drops the assignments and wrappers in front of a command,
+// collecting the assignments: they set the environment of that command only.
+function stripPrefixes(words, env = {}) {
 	let rest = [...words];
 	while (rest.length > 0) {
-		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rest[0])) rest = rest.slice(1);
-		else if (prefixes.has(rest[0])) rest = rest.slice(1);
+		const assignment = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s.exec(rest[0]);
+		if (assignment) {
+			env[assignment[1]] = assignment[2];
+			rest = rest.slice(1);
+		} else if (prefixes.has(rest[0])) rest = rest.slice(1);
 		else break;
 	}
 	return rest;
 }
 
-export function simpleCommands(text, depth = 0) {
+// commandsWithEnv() is simpleCommands() with the variables assigned in front
+// of each command; a wrapped `sh -c` script inherits its wrapper's.
+export function commandsWithEnv(text, depth = 0, outer = {}) {
 	const commands = [];
 	let words = [];
 	const flush = () => {
-		const argv = stripPrefixes(words);
+		const env = { ...outer };
+		const argv = stripPrefixes(words, env);
 		words = [];
 		if (argv.length === 0) return;
 		const shell = argv[0].split("/").at(-1);
 		const flag = argv.findIndex((word) => /^-[a-z]*c[a-z]*$/.test(word));
 		if (wrappers.has(argv[0]) || wrappers.has(shell)) {
 			if (flag > 0 && argv[flag + 1] !== undefined && depth < 3) {
-				commands.push(...simpleCommands(argv[flag + 1], depth + 1));
+				commands.push(...commandsWithEnv(argv[flag + 1], depth + 1, env));
 				return;
 			}
 		}
-		commands.push(argv);
+		commands.push({ argv, env });
 	};
 	for (const token of lex(text)) {
 		if (token.op) flush();
@@ -103,6 +111,10 @@ export function simpleCommands(text, depth = 0) {
 	}
 	flush();
 	return commands;
+}
+
+export function simpleCommands(text) {
+	return commandsWithEnv(text).map((command) => command.argv);
 }
 
 export function optionValues(argv, names) {

@@ -11,7 +11,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { evaluate, isDeployWorkflow } from "../scripts/dev-agents/guard.mjs";
-import { simpleCommands } from "../scripts/dev-agents/shell.mjs";
+import {
+	commandsWithEnv,
+	simpleCommands,
+} from "../scripts/dev-agents/shell.mjs";
 
 const bash = (command, agent_type) => ({
 	tool_name: "Bash",
@@ -38,6 +41,16 @@ test("shell reading splits chains and unwraps sh -c", () => {
 	assert.deepEqual(simpleCommands(`git commit -m 'docs: a && b'`), [
 		["git", "commit", "-m", "docs: a && b"],
 	]);
+	// Assignments in front of a command set that command's environment only;
+	// a wrapped script inherits its wrapper's.
+	assert.deepEqual(
+		commandsWithEnv(`A=1 env B=2 node x && C=3 true; A=4 bash -c "D=5 node y"`),
+		[
+			{ argv: ["node", "x"], env: { A: "1", B: "2" } },
+			{ argv: ["true"], env: { C: "3" } },
+			{ argv: ["node", "y"], env: { A: "4", D: "5" } },
+		],
+	);
 });
 
 test("worktrees come from dev-preflight", async () => {
@@ -304,12 +317,40 @@ test("shared state is written only by the state.mjs the hooks run", async () => 
 			await evaluate(at(root, `cd stale && ${notify}`)),
 			/不能写共享状态目录/,
 		);
+		// From inside the scripts folder the file name alone is the same copy.
+		assert.match(
+			await evaluate(
+				at(join(stale, "scripts", "dev-agents"), "node state.mjs inbox"),
+			),
+			/不能写共享状态目录/,
+		);
+		assert.match(
+			await evaluate(
+				at(root, "cd stale/scripts/dev-agents && node ./state.mjs inbox"),
+			),
+			/不能写共享状态目录/,
+		);
+		// Only a non-empty state directory set on this very call is exempt: the
+		// name in the text, or an assignment for another command, is not.
+		const denied = /不能写共享状态目录/;
+		for (const command of [
+			`node scripts/dev-agents/state.mjs notify 4666 '设 DEV_AGENTS_STATE_DIR=/tmp/x 后重跑' --from x`,
+			`DEV_AGENTS_STATE_DIR=${root}/s true && ${notify}`,
+			`DEV_AGENTS_STATE_DIR= ${notify}`,
+		])
+			assert.match(await evaluate(at(stale, command)), denied, command);
 
 		assert.equal(await evaluate(at(same, notify)), null);
 		assert.equal(await evaluate(at(stale, `cd ${same} && ${notify}`)), null);
 		assert.equal(await evaluate(at(stale, `node ${own} renew`)), null);
 		assert.equal(
 			await evaluate(at(stale, `DEV_AGENTS_STATE_DIR=${root}/s ${notify}`)),
+			null,
+		);
+		assert.equal(
+			await evaluate(
+				at(stale, `env DEV_AGENTS_STATE_DIR=${root}/s bash -c "${notify}"`),
+			),
 			null,
 		);
 		assert.equal(await evaluate(at(root, notify)), null);
