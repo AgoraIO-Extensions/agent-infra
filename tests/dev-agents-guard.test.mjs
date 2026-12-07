@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
+import {
+	copyFileSync,
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { evaluate, isDeployWorkflow } from "../scripts/dev-agents/guard.mjs";
 import { simpleCommands } from "../scripts/dev-agents/shell.mjs";
 
@@ -263,6 +273,53 @@ test("other Codex sessions are not started from the shell", async () => {
 		/主会话派出/,
 	);
 	assert.equal(await evaluate(bash("codex --version")), null);
+});
+
+test("shared state is written only by the state.mjs the hooks run", async () => {
+	const own = fileURLToPath(
+		new URL("../scripts/dev-agents/state.mjs", import.meta.url),
+	);
+	const root = mkdtempSync(join(tmpdir(), "guard-state-"));
+	try {
+		const stale = join(root, "stale");
+		const same = join(root, "same");
+		for (const dir of [stale, same])
+			mkdirSync(join(dir, "scripts", "dev-agents"), { recursive: true });
+		const staleScript = join(stale, "scripts", "dev-agents", "state.mjs");
+		writeFileSync(staleScript, "// an older copy\n");
+		copyFileSync(own, join(same, "scripts", "dev-agents", "state.mjs"));
+		const at = (cwd, command) => ({ ...bash(command), cwd });
+		const notify =
+			"node scripts/dev-agents/state.mjs notify 4666 'PR 已通过' --from x";
+
+		const reason = await evaluate(at(stale, notify));
+		assert.match(reason, /不能写共享状态目录/);
+		assert.ok(reason.includes(staleScript), reason);
+		assert.ok(reason.includes(own), reason);
+		assert.match(
+			await evaluate(at(root, `node ${staleScript} inbox --session x`)),
+			/不能写共享状态目录/,
+		);
+		assert.match(
+			await evaluate(at(root, `cd stale && ${notify}`)),
+			/不能写共享状态目录/,
+		);
+
+		assert.equal(await evaluate(at(same, notify)), null);
+		assert.equal(await evaluate(at(stale, `cd ${same} && ${notify}`)), null);
+		assert.equal(await evaluate(at(stale, `node ${own} renew`)), null);
+		assert.equal(
+			await evaluate(at(stale, `DEV_AGENTS_STATE_DIR=${root}/s ${notify}`)),
+			null,
+		);
+		assert.equal(await evaluate(at(root, notify)), null);
+		assert.equal(
+			await evaluate(at(stale, "node --test tests/dev-agents-state.test.mjs")),
+			null,
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });
 
 test("repository Agents are dispatched with a fresh context", async () => {

@@ -81,6 +81,9 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文。写 `Closes #N` 时，主 Issue
   中除现场 AC（`**AC-N:** （现场）…`）外的每条 AC 都要在正文验收表中标为 `pass`；表中没有的 AC 须已在 Issue 中勾选。
   CI 的 Issue Gate 执行同一条检查（实现在 `.github/scripts/pr-gates.mjs`），不经过这个 hook 的会话同样受约束。
+  用 `node` 运行 `scripts/dev-agents/state.mjs` 时，若这份文件与 hook 所用的 `state.mjs` 内容不同，且命令没有设置
+  `DEV_AGENTS_STATE_DIR`，会被拒绝并给出 hook 所用文件的路径：共享状态目录只由 hook 所用的版本写入，main 上的修复
+  在 hook 所用的 checkout 更新后就对所有会话生效，不必等各会话自己的 checkout 更新。
 - `SessionStart`：输出本会话的任务卡；启动时，干净的 detached checkout 会快进到最新 main。
 - `UserPromptSubmit`、`Stop`：
   - 把巡检写给本会话的未读通知注入上下文，每条只送达一次。
