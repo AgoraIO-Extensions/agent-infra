@@ -1300,6 +1300,7 @@ test("cutover reconciles a protected deploy refusal before new measurement autho
 			{ preflightMeasurementKeys: [measurementTupleKey(tuple)] },
 		],
 		["different rejection", { error: "DEPLOY_FAILED" }],
+		["a forward publication phase", { forwardPublication: {} }],
 		["a possible earlier reservation", { preflightRecheckOriginal: true }],
 		[
 			"a possible send step",

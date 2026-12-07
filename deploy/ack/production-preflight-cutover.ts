@@ -114,7 +114,7 @@ function verifyPreProtectionRejection(reader: Reader, plan: ReturnType<typeof re
 	const cleanHistory = (receipt: Receipt) => receipt.preflightReconcileOnly === undefined &&
 		receipt.preflightRecheckOriginal === undefined && receipt.preflightCutoverSha256 === undefined &&
 		receipt.secretBaseline === undefined && receipt.recovery === undefined &&
-		receipt.administratorPreparation === undefined && receipt.publicationForward === undefined;
+		receipt.administratorPreparation === undefined && receipt.forwardPublication === undefined;
 	assert(nativeConclusion === "failure" && original.command === "deploy" && rejected.command === "deploy" &&
 		original.passed === true && rejected.passed === false &&
 		rejected.error === "DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED: legacy measurement eligibility is unknown for the planned target" &&
