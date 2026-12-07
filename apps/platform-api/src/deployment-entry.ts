@@ -54,6 +54,7 @@ import {
 } from "./index.js";
 import { createOidcEmployeeDirectory } from "./oidc-employee-directory.js";
 import { createSessionComputeRecoveryAppV1 } from "./session-compute-recovery.js";
+import { bindSessionComputeRecoveryDeploymentV1 } from "./session-compute-recovery-deployment.js";
 import { loadPlatformApiSessionReserveDeploymentV1 } from "./session-reserve-deployment.js";
 import { readCommittedTemplateModelBindingV1 } from "./template-release.js";
 import { createTrustedProxyVerifier } from "./trusted-proxy.js";
@@ -532,7 +533,10 @@ function assembleDeploymentOperationsApp() {
 	if (sessionComputeRecovery === undefined) return publication;
 	const recovery = createSessionComputeRecoveryAppV1(
 		configuredDatabaseUrl,
-		sessionComputeRecovery,
+		bindSessionComputeRecoveryDeploymentV1(
+			configurationModule,
+			sessionComputeRecovery,
+		),
 	);
 	if (!publication) return recovery;
 	publication.app.route("/", recovery.app);

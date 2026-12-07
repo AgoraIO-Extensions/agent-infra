@@ -68,6 +68,61 @@ async function readBody(request: Request) {
 	}
 }
 
+function verifyWriterReadback(
+	query: SessionRecoveryRequestV1,
+	expected: SessionRecoveryInstallationV1["scopes"][number]["writers"],
+) {
+	const observed = query.writerReadback;
+	if (!observed) return { admissions: [], fenced: [] };
+	const now = Date.now();
+	const at = Date.parse(observed.observedAt);
+	if (
+		observed.clusterUid !== query.plan.clusterUid ||
+		observed.namespaceUid !== query.plan.namespaceUid ||
+		!isDeepStrictEqual(observed.deployed, query.plan.deployed) ||
+		at > now + 1_000 ||
+		at < now - 30_000
+	)
+		throw new RecoveryDenied();
+	if (!expected) return { admissions: [], fenced: [] };
+
+	const hasBoth = (values: typeof observed.live) =>
+		new Set(values.map(({ component }) => component)).size === 2;
+	if (
+		!hasBoth(observed.live) ||
+		!hasBoth(observed.target) ||
+		!hasBoth(observed.atomicPeer) ||
+		!isDeepStrictEqual(observed.target, expected.target) ||
+		!isDeepStrictEqual(observed.atomicPeer, expected.atomicPeer)
+	)
+		throw new RecoveryDenied();
+
+	const resolve = (configuration: (typeof observed.live)[number]) => {
+		const matches = expected.configurations.filter(
+			(row) =>
+				row.component === configuration.component &&
+				row.sha256 === configuration.sha256,
+		);
+		return matches.length === 1 ? matches[0]?.admissions : undefined;
+	};
+	const live = observed.live.map(resolve);
+	const future = [...observed.target, ...observed.atomicPeer].map(resolve);
+	const admissions = live.flatMap((entry) => entry ?? []);
+	if ([...live, ...future].some((entry) => entry === undefined))
+		return { admissions, fenced: [] };
+	const couldWrite = [...admissions, ...future.flatMap((entry) => entry ?? [])];
+	const fenced = query.plan.bindings.filter(
+		(binding) =>
+			!couldWrite.some(
+				(writer) =>
+					writer.resourceConfigurationHash ===
+						binding.resourceConfigurationHash &&
+					writer.imageDigest === binding.imageDigest,
+			),
+	);
+	return { admissions, fenced };
+}
+
 export function createSessionComputeRecoveryAppV1(
 	databaseUrl: string,
 	deployment: SessionComputeRecoveryDeploymentV1,
@@ -158,12 +213,21 @@ export function createSessionComputeRecoveryAppV1(
 				const seen = Date.parse(installation.observedAt);
 				if (seen > now + 1_000 || seen < now - 15_000)
 					throw new Error("RECOVERY_READBACK_STALE");
+				const [scope, ...duplicateScopes] = installation.scopes.filter(
+					(scope) =>
+						scope.command === plan.command &&
+						isDeepStrictEqual(scope.target, plan.target) &&
+						isDeepStrictEqual(scope.approvalReasons, plan.approvalReasons) &&
+						isDeepStrictEqual(scope.bindings, plan.bindings),
+				);
 				if (
 					now >= expiresAt ||
 					installation.deploymentIdentity !== plan.deploymentIdentity ||
 					installation.clusterUid !== plan.clusterUid ||
 					installation.namespaceUid !== plan.namespaceUid ||
 					!isDeepStrictEqual(installation.deployed, plan.deployed) ||
+					!scope ||
+					duplicateScopes.length > 0 ||
 					plan.bindings.some(
 						(binding, index, bindings) =>
 							bindings
@@ -180,18 +244,25 @@ export function createSessionComputeRecoveryAppV1(
 				)
 					throw new RecoveryDenied();
 				signal.throwIfAborted();
-				return installation;
+				return {
+					installation,
+					writers: verifyWriterReadback(query, scope.writers),
+				};
 			};
 			const [before] = await Promise.all([
 				read(),
 				verifyNativeRecoveryPlan(query, checkRunId, signal, fetchMetadata),
 			]);
-			const snapshot = await store.read(plan.bindings, before);
+			const snapshot = await store.read(
+				plan.bindings,
+				before.installation,
+				before.writers,
+			);
 			const after = await read();
 			if (
 				!isDeepStrictEqual(
-					{ ...before, observedAt: undefined },
-					{ ...after, observedAt: undefined },
+					{ ...before.installation, observedAt: undefined },
+					{ ...after.installation, observedAt: undefined },
 				)
 			)
 				throw new Error("RECOVERY_READBACK_DRIFTED");
@@ -201,8 +272,12 @@ export function createSessionComputeRecoveryAppV1(
 				requestSha256,
 				configurationSha256: digest(
 					JSON.stringify({
-						...after,
+						...after.installation,
 						observedAt: undefined,
+						writerReadback: query.writerReadback && {
+							...query.writerReadback,
+							observedAt: undefined,
+						},
 					}),
 				),
 				...snapshot,

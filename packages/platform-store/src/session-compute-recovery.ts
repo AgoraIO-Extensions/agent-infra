@@ -20,6 +20,11 @@ const matchesPolicy = (
 	left.resourceConfigurationHash === right.resourceConfigurationHash &&
 	left.imageDigest === right.imageDigest;
 
+type WriterReadback = {
+	admissions: readonly SessionRecoveryBindingV1[];
+	fenced: readonly SessionRecoveryBindingV1[];
+};
+
 type PolicyFact = {
 	id: string;
 	version: string;
@@ -36,6 +41,7 @@ function project(
 	binding: SessionRecoveryBindingV1,
 	facts: PolicyFact[],
 	installation: SessionRecoveryInstallationV1,
+	writers: WriterReadback,
 	complete: boolean,
 ) {
 	const historicalSources = installation.history.filter((entry) =>
@@ -48,13 +54,18 @@ function project(
 		);
 	let allocation: SessionRecoveryConclusionV1 =
 		complete && installation.historyComplete ? "absent" : "unknown";
-	let writer: SessionRecoveryConclusionV1 = installation.writerAdmissions.some(
-		(entry) => sameSessionRecoveryBindingV1(entry, binding),
-	)
-		? "present"
-		: complete && installation.writerFenceSha256
-			? "absent"
-			: "unknown";
+	let writer: SessionRecoveryConclusionV1 =
+		knownSource &&
+		writers.admissions.some((entry) =>
+			sameSessionRecoveryBindingV1(entry, binding),
+		)
+			? "present"
+			: complete &&
+					writers.fenced.some((entry) =>
+						sameSessionRecoveryBindingV1(entry, binding),
+					)
+				? "absent"
+				: "unknown";
 	const seen: PolicyFact[] = [];
 	for (const fact of facts) {
 		const exactNamespace = fact.namespace === "agent-infra";
@@ -81,7 +92,8 @@ function project(
 			else if (allocation !== "present") allocation = "unknown";
 		}
 		if (matched && fact.live_claim) writer = "present";
-		else if (writer !== "present" && fact.intent) writer = "unknown";
+		else if (writer !== "present" && (fact.intent || fact.allocation))
+			writer = "unknown";
 	}
 	return { result: { ...binding, allocation, writer }, seen };
 }
@@ -95,6 +107,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 		async read(
 			bindings: SessionRecoveryBindingV1[],
 			installation: SessionRecoveryInstallationV1,
+			writers: WriterReadback,
 		) {
 			return client.begin(
 				"isolation level repeatable read read only",
@@ -114,7 +127,8 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 								and o.delivery_fence > 0 as live_claim,
 							o.payload->>'sessionGeneration' as generation,
 							o.payload#>>'{lifecycle,preparation,resourceFence}' as preparation_fence,
-							o.payload#>>'{lifecycle,source,resourceFence}' as saved_fence
+							o.payload#>>'{lifecycle,source,resourceFence}' as saved_fence,
+							o.payload->'sourceSnapshot' as isolated_source
 						from platform.outbox_items o where o.scope_type = 'conversation'
 							and o.operation = 'conversation.sandbox.reconcile.v1'
 					), policies as (
@@ -135,6 +149,22 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 						from current_intents o
 						left join platform.session_sandbox_allocations a on a.conversation_id = o.scope_id
 						where o.intent or o.saved_policy is not null
+						union all
+						select o.id, o.version || ':' || coalesce(a.xmin::text, ''),
+							o.isolated_source->'policy',
+							coalesce(
+								o.isolated_source#>>'{sandbox,sandboxId}' = a.sandbox_id and
+								o.isolated_source#>>'{sandbox,sessionId}' = a.conversation_id and
+								(case when o.isolated_source#>>'{sandbox,generation}' ~ '^[1-9][0-9]{0,15}$'
+									then (o.isolated_source#>>'{sandbox,generation}')::numeric end) < a.session_generation and
+								(case when o.isolated_source->>'resourceFence' ~ '^[1-9][0-9]{0,15}$'
+									then (o.isolated_source->>'resourceFence')::numeric end) < a.resource_fence, false
+							),
+							true, false, false
+						from current_intents o
+						left join platform.session_sandbox_allocations a
+							on a.conversation_id = o.scope_id
+						where o.isolated_source is not null
 						union all
 						select r.sandbox_id, r.xmin::text, r.profile->'policy',
 							r.delivery_fence > 0, false, true,
@@ -171,7 +201,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 					if (!snapshot) throw new Error("RECOVERY_SNAPSHOT_UNAVAILABLE");
 					const complete = facts.length <= 10000;
 					const projections = bindings.map((binding) =>
-						project(binding, facts, installation, complete),
+						project(binding, facts, installation, writers, complete),
 					);
 					return {
 						observedAt: snapshot.observed_at.toISOString(),

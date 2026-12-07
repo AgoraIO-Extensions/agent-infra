@@ -2,13 +2,16 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	type SessionRecoveryInstallationV1,
 	SessionRecoveryPlanV1Schema,
 	SessionRecoveryProjectionV1Schema,
 	type SessionRecoveryRequestV1,
+	type SessionRecoveryWriterReadbackV1,
 	sessionComputeRecoveryAudienceV1,
 	sessionComputeRecoveryPathV1,
+	sessionRecoveryWriterArtifactNameV1,
 } from "@agent-infra/contracts/pilot";
 import { migratePlatformDatabase } from "@agent-infra/platform-store";
 import { serve } from "@hono/node-server";
@@ -19,7 +22,11 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.js";
-import { createSessionComputeRecoveryAppV1 } from "./session-compute-recovery.js";
+import {
+	createSessionComputeRecoveryAppV1,
+	type SessionComputeRecoveryDeploymentV1,
+} from "./session-compute-recovery.js";
+import { bindSessionComputeRecoveryDeploymentV1 } from "./session-compute-recovery-deployment.js";
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -80,12 +87,18 @@ const baseReadback = () =>
 		clusterUid: plan.clusterUid,
 		namespaceUid: plan.namespaceUid,
 		deployed: plan.deployed,
+		scopes: [
+			{
+				command: plan.command,
+				target: plan.target,
+				bindings: plan.bindings,
+				approvalReasons: plan.approvalReasons,
+			},
+		],
 		observedAt: new Date().toISOString(),
 		configurationSha256: "a".repeat(64),
 		historyComplete: true,
 		history: [historical()],
-		writerAdmissions: [],
-		writerFenceSha256: "d".repeat(64),
 	}) satisfies SessionRecoveryInstallationV1;
 let db: PostgresTestDatabase;
 let sql: ReturnType<typeof postgres>;
@@ -93,6 +106,7 @@ let directory: string;
 let location: string;
 let key: Awaited<ReturnType<typeof generateKeyPair>>["privateKey"];
 let close: (() => Promise<void>) | undefined;
+let deployedReader: SessionComputeRecoveryDeploymentV1 | undefined;
 
 beforeAll(async () => {
 	db = await startPostgresTestDatabase("session-recovery-http");
@@ -104,8 +118,12 @@ beforeAll(async () => {
 	const mounted = createSessionComputeRecoveryAppV1(
 		db.databaseUrl,
 		{
-			readInstallation: () =>
-				readFile(join(directory, "installed.json"), "utf8").then(JSON.parse),
+			readInstallation: (signal) =>
+				deployedReader
+					? deployedReader.readInstallation(signal)
+					: readFile(join(directory, "installed.json"), "utf8").then(
+							JSON.parse,
+						),
 		},
 		createLocalJWKSet({ keys: [await exportJWK(keys.publicKey)] }),
 		async (input) => {
@@ -148,7 +166,12 @@ afterAll(async () => {
 	if (directory) await rm(directory, { recursive: true, force: true });
 });
 
-async function nativeEvidence(phase: "plan" | "apply", approved = false) {
+async function nativeEvidence(
+	phase: "plan" | "apply",
+	approved = false,
+	registeredPlanSha256 = planSha256,
+	writerReadback?: SessionRecoveryWriterReadbackV1,
+) {
 	const repo = { id: 1316991471, full_name: repository };
 	const run = {
 		id: 101,
@@ -191,7 +214,7 @@ async function nativeEvidence(phase: "plan" | "apply", approved = false) {
 				];
 	const artifact = {
 		id: 201,
-		name: `session-recovery-query-1-${planSha256}`,
+		name: `session-recovery-query-1-${registeredPlanSha256}`,
 		digest: `sha256:${finalPlanSha256}`,
 		expired: false,
 		created_at: "2026-01-02T00:00:20Z",
@@ -204,11 +227,23 @@ async function nativeEvidence(phase: "plan" | "apply", approved = false) {
 		},
 	};
 	const artifacts = [artifact];
+	if (writerReadback)
+		artifacts.push({
+			...artifact,
+			id: 203,
+			name: sessionRecoveryWriterArtifactNameV1(
+				phase,
+				"1",
+				registeredPlanSha256,
+				hash(JSON.stringify(writerReadback)),
+			),
+			created_at: new Date().toISOString(),
+		});
 	if (phase === "apply")
 		artifacts.push({
 			...artifact,
 			id: 202,
-			name: `session-recovery-plan-1-${planSha256}`,
+			name: `session-recovery-plan-1-${registeredPlanSha256}`,
 			created_at: "2026-01-02T00:00:29Z",
 		});
 	await Promise.all([
@@ -272,8 +307,8 @@ async function call(
 	});
 }
 
-async function states() {
-	const response = await call();
+async function states(query: SessionRecoveryRequestV1 = request) {
+	const response = await call(query);
 	expect(response.status).toBe(200);
 	const value = SessionRecoveryProjectionV1Schema.parse(await response.json());
 	expect(Object.keys(value).sort()).toEqual([
@@ -300,7 +335,7 @@ async function states() {
 
 it("binds the signed request to the installed scope and native Plan/Apply evidence", async () => {
 	await install();
-	expect(await states()).toEqual(["absent", "absent"]);
+	expect(await states()).toEqual(["absent", "unknown"]);
 	for (const claims of [
 		{ sub: "another-subject" },
 		{ aud: "kubernetes" },
@@ -352,9 +387,128 @@ it("binds the signed request to the installed scope and native Plan/Apply eviden
 	expect((await call()).status).toBe(403);
 });
 
+it("rejects a natively registered and signed plan outside the installed target or approval scope", async () => {
+	await install();
+	for (const altered of [
+		{ ...plan, target: { ...plan.target, sourceSha: "0".repeat(40) } },
+		{ ...plan, approvalReasons: ["rollback", "unrelated-approval"] },
+	]) {
+		const registered = hash(JSON.stringify(altered));
+		await nativeEvidence("plan", false, registered);
+		expect(
+			(await call({ ...request, plan: altered, planSha256: registered }))
+				.status,
+		).toBe(403);
+	}
+	await nativeEvidence("plan");
+});
+
+it("reads the deployment-pinned installation material and leaves writer unknown without a live fence", async () => {
+	const {
+		observedAt: _observedAt,
+		configurationSha256: _configurationSha256,
+		...installation
+	} = baseReadback();
+	const material = JSON.stringify({ schemaVersion: 1, ...installation });
+	const writerFenceSha256 = "d".repeat(64);
+	const file = join(directory, "session-compute-recovery.json");
+	const configurationModule = pathToFileURL(
+		join(directory, "configuration.mjs"),
+	).href;
+	deployedReader = bindSessionComputeRecoveryDeploymentV1(configurationModule, {
+		installationSha256: hash(material),
+	});
+	try {
+		await rm(file, { force: true });
+		expect((await call()).status).toBe(503);
+		await writeFile(file, material);
+		expect(await states()).toEqual(["absent", "unknown"]);
+		await writeFile(
+			file,
+			JSON.stringify({ ...JSON.parse(material), writerFenceSha256 }),
+		);
+		expect((await call()).status).toBe(503);
+
+		const forgedMaterial = JSON.stringify({
+			...JSON.parse(material),
+			writerFenceSha256,
+		});
+		deployedReader = bindSessionComputeRecoveryDeploymentV1(
+			configurationModule,
+			{
+				installationSha256: hash(forgedMaterial),
+			},
+		);
+		expect((await call()).status).toBe(503);
+	} finally {
+		deployedReader = undefined;
+	}
+});
+
+it("uses native current and rolling writer readback with an independently installed configuration catalogue", async () => {
+	const api = { component: "platform-api" as const, sha256: "a".repeat(64) };
+	const worker = {
+		component: "platform-worker" as const,
+		sha256: "b".repeat(64),
+	};
+	const rollingWorker = {
+		component: "platform-worker" as const,
+		sha256: "c".repeat(64),
+	};
+	const expected = {
+		target: [api, worker],
+		atomicPeer: [api, worker],
+		configurations: [
+			{ ...api, admissions: [] },
+			{ ...worker, admissions: [] },
+			{ ...rollingWorker, admissions: [binding] },
+		],
+	};
+	await install({
+		scopes: baseReadback().scopes.map((scope) => ({
+			...scope,
+			writers: expected,
+		})),
+	});
+	const readback = (
+		live: SessionRecoveryWriterReadbackV1["live"],
+	): SessionRecoveryWriterReadbackV1 => ({
+		observedAt: new Date().toISOString(),
+		boundarySha256: "f".repeat(64),
+		clusterUid: plan.clusterUid,
+		namespaceUid: plan.namespaceUid,
+		deployed: plan.deployed,
+		live,
+		target: expected.target,
+		atomicPeer: expected.atomicPeer,
+	});
+	const writerReadback = readback([api, worker]);
+	expect((await call({ ...request, writerReadback })).status).toBe(403);
+	await nativeEvidence("plan", false, planSha256, writerReadback);
+	expect(await states({ ...request, writerReadback })).toEqual([
+		"absent",
+		"absent",
+	]);
+	const rolled = readback([api, worker, rollingWorker]);
+	await nativeEvidence("plan", false, planSha256, rolled);
+	expect(await states({ ...request, writerReadback: rolled })).toEqual([
+		"absent",
+		"present",
+	]);
+	const unresolved = readback([
+		api,
+		worker,
+		{ ...rollingWorker, sha256: "0".repeat(64) },
+	]);
+	await nativeEvidence("plan", false, planSha256, unresolved);
+	expect(await states({ ...request, writerReadback: unresolved })).toEqual([
+		"absent",
+		"unknown",
+	]);
+	await nativeEvidence("plan");
+});
+
 it("reads stopped allocations and live fences from PostgreSQL and resolves only their original source", async () => {
-	await install({ writerAdmissions: [binding] });
-	expect(await states()).toEqual(["absent", "present"]);
 	await install();
 	const id = "controlled-stopped-session";
 	const sandbox = randomUUID();
@@ -376,7 +530,7 @@ it("reads stopped allocations and live fences from PostgreSQL and resolves only 
 		created_at, updated_at, resource_fence, desired_state, resource_policy)
 		values (${sandbox}, ${id}, 'controlled-agent', 'controlled-actor', 'user', 'web', 1,
 		${`sandbox-${sandbox}`}, ${sandbox}, 'stopped', now(), now(), 3, 'stopped', ${sql.json(policy)})`;
-	expect(await states()).toEqual(["present", "absent"]);
+	expect(await states()).toEqual(["present", "unknown"]);
 	const item = "controlled-prepare";
 	await sql`insert into platform.outbox_items (id, scope_type, scope_id, operation, payload, trace_id, request_id)
 		values (${item}, 'conversation', ${id}, 'conversation.sandbox.reconcile.v1',
@@ -395,6 +549,21 @@ it("reads stopped allocations and live fences from PostgreSQL and resolves only 
 	await install();
 	await sql`update platform.session_sandbox_allocations set resource_policy = null where sandbox_id = ${sandbox}`;
 	expect(await states()).toEqual(["unknown", "unknown"]);
+	await sql`update platform.session_sandbox_allocations set session_generation = 2,
+		resource_fence = 4, resource_policy = ${sql.json({
+			...policy,
+			resourceConfigurationHash: "a".repeat(64),
+		})} where sandbox_id = ${sandbox}`;
+	await sql`update platform.outbox_items set status = 'failed', lease_owner = null,
+		lease_expires_at = null, payload = ${sql.json({
+			sessionGeneration: 1,
+			sourceSnapshot: {
+				sandbox: { sandboxId: sandbox, sessionId: id, generation: 1 },
+				resourceFence: 3,
+				policy,
+			},
+		})} where id = ${item}`;
+	expect(await states()).toEqual(["present", "unknown"]);
 	await install({ observedAt: "2020-01-01T00:00:00.000Z" });
 	expect((await call()).status).toBe(503);
 });

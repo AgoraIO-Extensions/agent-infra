@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import {
 	type SessionRecoveryRequestV1,
 	sessionRecoveryArtifactNameV1,
+	sessionRecoveryWriterArtifactNameV1,
 } from "@agent-infra/contracts/pilot";
 import { z } from "zod";
 
@@ -130,6 +132,7 @@ export async function verifyNativeRecoveryPlan(
 	if (
 		String(current.id) !== checkRunId ||
 		current.status !== "in_progress" ||
+		!current.started_at ||
 		!plan.started_at
 	)
 		throw new RecoveryDenied();
@@ -142,8 +145,7 @@ export async function verifyNativeRecoveryPlan(
 			.filter((row) => row.id !== plan.id && row.started_at !== null)
 			.map((row) => Date.parse(row.started_at ?? "")),
 	);
-	function planArtifact(kind: "query" | "plan") {
-		const name = sessionRecoveryArtifactNameV1(kind, attempt, query.planSha256);
+	function registeredArtifact(name: string, started: number, finished: number) {
 		const matches = artifactEvidence.artifacts.filter(
 			(artifact) => artifact.name === name,
 		);
@@ -158,12 +160,18 @@ export async function verifyNativeRecoveryPlan(
 			artifact.workflow_run.head_branch !== "main" ||
 			artifact.workflow_run.repository_id !== recoveryRepositoryId ||
 			artifact.workflow_run.head_repository_id !== recoveryRepositoryId ||
-			Date.parse(artifact.created_at) < planStarted ||
-			Date.parse(artifact.created_at) >= firstOtherJob
+			Date.parse(artifact.created_at) < started ||
+			Date.parse(artifact.created_at) >= finished
 		)
 			throw new RecoveryDenied();
 		return artifact;
 	}
+	const planArtifact = (kind: "query" | "plan") =>
+		registeredArtifact(
+			sessionRecoveryArtifactNameV1(kind, attempt, query.planSha256),
+			planStarted,
+			firstOtherJob,
+		);
 	const registration = planArtifact("query");
 	if (query.phase === "apply") {
 		const approval = job("Approve");
@@ -185,5 +193,34 @@ export async function verifyNativeRecoveryPlan(
 				: approval.conclusion !== "skipped")
 		)
 			throw new RecoveryDenied();
+	}
+	if (query.writerReadback) {
+		const writerSha = createHash("sha256")
+			.update(JSON.stringify(query.writerReadback))
+			.digest("hex");
+		const started = Date.parse(current.started_at);
+		const observed = Date.parse(query.writerReadback.observedAt);
+		if (
+			observed < started ||
+			jobEvidence.jobs.some(
+				(row) =>
+					row.id !== current.id &&
+					row.started_at !== null &&
+					Date.parse(row.started_at) <= Date.now() &&
+					(row.completed_at === null ||
+						Date.parse(row.completed_at) >= started),
+			)
+		)
+			throw new RecoveryDenied();
+		registeredArtifact(
+			sessionRecoveryWriterArtifactNameV1(
+				query.phase,
+				attempt,
+				query.planSha256,
+				writerSha,
+			),
+			observed - 999,
+			Date.now() + 1_001,
+		);
 	}
 }

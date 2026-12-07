@@ -44,6 +44,13 @@ export function sameSessionRecoveryBindingV1(
 
 const bindings = z.array(SessionRecoveryBindingV1Schema).min(1).max(24);
 
+const recoveryScope = z.strictObject({
+	target: release,
+	command: z.enum(["deploy", "rollback"]),
+	bindings,
+	approvalReasons: reasons,
+});
+
 export const SessionRecoveryPlanV1Schema = z.strictObject({
 	run: id,
 	attempt: id,
@@ -52,17 +59,37 @@ export const SessionRecoveryPlanV1Schema = z.strictObject({
 	clusterUid: uid,
 	namespaceUid: uid,
 	deployed: release,
-	target: release,
-	command: z.enum(["deploy", "rollback"]),
-	bindings,
-	approvalReasons: reasons,
+	...recoveryScope.shape,
 });
 export type SessionRecoveryPlanV1 = z.infer<typeof SessionRecoveryPlanV1Schema>;
+
+const component = z.enum(["platform-api", "platform-worker"]);
+const writerConfiguration = z.strictObject({
+	component,
+	sha256: recoverySha256V1,
+});
+
+export const SessionRecoveryWriterReadbackV1Schema = z.strictObject({
+	observedAt: instant,
+	boundarySha256: recoverySha256V1,
+	clusterUid: uid,
+	namespaceUid: uid,
+	deployed: release,
+	// Each live Deployment, ReplicaSet or Pod that may still execute the writer.
+	live: z.array(writerConfiguration).min(2).max(48),
+	// Candidate and native fallback must be recognized by the adopted policy.
+	target: z.array(writerConfiguration).length(2),
+	atomicPeer: z.array(writerConfiguration).length(2),
+});
+export type SessionRecoveryWriterReadbackV1 = z.infer<
+	typeof SessionRecoveryWriterReadbackV1Schema
+>;
 
 const request = {
 	schemaVersion: z.literal(1),
 	plan: SessionRecoveryPlanV1Schema,
 	planSha256: recoverySha256V1,
+	writerReadback: SessionRecoveryWriterReadbackV1Schema.optional(),
 };
 export const SessionRecoveryRequestV1Schema = z.discriminatedUnion("phase", [
 	z.strictObject({ ...request, phase: z.literal("plan") }),
@@ -117,6 +144,27 @@ export const SessionRecoveryInstallationV1Schema = z.strictObject({
 	clusterUid: uid,
 	namespaceUid: uid,
 	deployed: release,
+	scopes: z
+		.array(
+			recoveryScope.extend({
+				writers: z
+					.strictObject({
+						configurations: z
+							.array(
+								writerConfiguration.extend({
+									admissions: z.array(bindings.element).max(24),
+								}),
+							)
+							.min(2)
+							.max(64),
+						target: z.array(writerConfiguration).length(2),
+						atomicPeer: z.array(writerConfiguration).length(2),
+					})
+					.optional(),
+			}),
+		)
+		.min(1)
+		.max(64),
 	// Effective API/Worker configuration and authorization, including rolling
 	// versions. The readback source must bind these to the live installation.
 	configurationSha256: recoverySha256V1,
@@ -131,11 +179,22 @@ export const SessionRecoveryInstallationV1Schema = z.strictObject({
 			}),
 		)
 		.max(256),
-	writerAdmissions: z.array(SessionRecoveryBindingV1Schema).max(256),
-	// Only present when authoritative writer admission and fencing cover the
-	// entire affected scope, including old instances and in-flight writes.
-	writerFenceSha256: recoverySha256V1.optional(),
 });
 export type SessionRecoveryInstallationV1 = z.infer<
 	typeof SessionRecoveryInstallationV1Schema
 >;
+
+/** Installation facts from the adopted, read-only deployment configuration. */
+export const SessionRecoveryInstallationMaterialV1Schema =
+	SessionRecoveryInstallationV1Schema.omit({
+		observedAt: true,
+		configurationSha256: true,
+	}).extend({ schemaVersion: z.literal(1) });
+
+export const sessionRecoveryWriterArtifactNameV1 = (
+	phase: "plan" | "apply",
+	attempt: string,
+	planSha256: string,
+	writerSha256: string,
+) =>
+	`session-recovery-writer-${phase}-${attempt}-${planSha256}-${writerSha256}`;
