@@ -733,9 +733,10 @@ Workload UID/generation/revision/Digest、当前 Pod 和精确路由。Worker �
 [§10.1.1](#1011-session-owned-sandbox-权威与资源绑定) 的原 allocation。PVC 形态核对原卷
 UID 与实际挂载；检查点形态核对当前 Pod UID 绑定的本地工作区及该 Pod 初始化时的恢复证据，
 包含适用的空基线。原执行证据缺失时，按 [Runtime HLD §7.3](HLD-agent-runtime-M1.md#73-重启恢复)
-报告并核实原执行状态。最终探测独立生成新的 readiness `requestId`/`grantId`，不扩展下述
-Workload Readiness Grant 的字段或用途；控制对象绑定继续由 control Grant 与既有 Store/Host
-校验完成。最终探测和其后的当前授权、租约及 fence 复核均通过后才可发送。任何探测失败、超时、不可达或绑定变化只结束本次 prepare，保留原
+报告并核实原执行状态。最终探测独立生成新的 readiness `requestId`/`grantId`；原 Turn 控制归档
+显式续接及该续接轮的每次完整准备使用 [§9.3.3](#933-原-turn-控制归档只读-readiness) 的独立
+只读合同。其他路径沿用现有 V1。控制对象绑定继续由 control Grant 与既有 Store/Host 校验完成。
+最终探测和其后的当前授权、租约及 fence 复核均通过后才可发送。任何探测失败、超时、不可达或绑定变化只结束本次 prepare，保留原
 stop intent、stop barrier 和 Session/Execution 占用，并按原 lease/CAS 条件进入重试或恢复，运行中停止进入 pending/unknown 并
 沿原执行恢复，未开始停止沿原未投递取消路径收敛；最终探测后到发送前若自然完成、generation
 tombstone 或 cancellation barrier 变化，保留实际终态/unknown，不以迟到 stop 覆盖；不能发
@@ -759,10 +760,10 @@ Workload 就绪检查不以业务 Conversation/Execution 为授权上下文，�
 Workload revision、fence、镜像 Digest 和 `readiness.read` 用途。Host 同时校验服务身份、签名、
 时效及部署注入的本机 Agent/revision/fence/Digest，并将已认证 Worker 与 Grant 绑定核对；
 缺失本机绑定或任何不匹配均拒绝。
-该接口仅执行无副作用的核心与 capability 读取，不创建 Session/Turn、不读会话或附件，
-不调用模型、工具或 Connection。它没有用户、Conversation、Execution 或 Action 字段，不能
-用于业务或控制命令；同一有效请求的重复只允许重复读取。Worker 必须按当前候选和 fence
-提交检查结果，迟到结果不能激活其他候选。该边界见
+V1（`POST /internal/runtime/v1/readiness`）执行核心与 capability 探测，保留既有 Browser
+装配语义。不创建 Session/Turn、不读会话或附件，不调用模型、工具或 Connection。它没有用户、
+Conversation、Execution 或 Action 字段，不能用于业务或控制命令。Worker 必须按当前候选和 fence
+提交检查结果，迟到结果不能激活其他候选。V1 请求、签名 Claims 和响应保持原合同。该边界见
 [ADR: 独立的 Workload 就绪授权](../adr/0010-separate-workload-readiness-authorization.md)。
 
 #### 9.3.1 原生元数据读取授权
@@ -882,6 +883,58 @@ Host 将原请求取消、固定 deadline、本机生命周期及当前确认失
 公开入口与字段编码由实现 primary 在本节约束内固定。实现时序见
 [Runtime HLD §8.5.6](HLD-agent-runtime-M1.md#856-安全验收证据的实现时序)，取舍见
 [ADR-0050](../adr/0050-export-fixed-safety-evidence-without-native-content-or-replay.md)。
+
+#### 9.3.3 原 Turn 控制归档只读 Readiness
+
+重开原 Turn 的控制归档前，以及该续接轮每次完整准备的最后一次路由解析，均使用独立的
+Workload Readiness V2，`POST /internal/runtime/v2/readiness`。它只核实当前精确路由上的 Host 核心可用性。V2 沿
+已验证的原 Workload 路由使用现有内部 Worker 服务认证及部署信任根。成功响应为同一受认证
+请求的 HTTP 200 JSON，禁止跟随重定向。该响应关联请求内的签名 Grant，沿受信原路由返回。
+
+以下对象均严格校验，所有列出字段必填，拒绝未列字段。公共绑定沿用 V1 对同名字段的约束。
+
+| 对象 | 字段 |
+| --- | --- |
+| 公共绑定 | `schemaVersion: 2`、`requestId`、`traceId`、`workerId`、`agentId`、`workloadRevision`、`fence`、`imageDigest` |
+| 请求 | 公共绑定和 `grant`，Grant 外壳为 `schemaVersion: 2`、`format: "workload-readiness-jws"`、`token` |
+| JWS Claims | 公共绑定和 `issuer`、`audience: "runtime_host_readiness_v2"`、`purpose: "readiness.read"`、`grantId`、`issuedAt`、`expiresAt` |
+| 成功响应 | 公共绑定、签名 Claims 中的 `grantId` 和 `core: "passed"` |
+
+`token` 沿用 V1 的 compact JWS 编码及受信头部（`alg: "EdDSA"`、`kid`、
+`typ: "workload-readiness+jws"`），由当前 Worker 以部署配置的 Ed25519 密钥签发。
+V1/V2 verifier 各自校验专用 audience 和版本，互不接受对方的 Grant。Host 在触及核心探测前
+核对受信签发方、`kid`、签名、用途、时间和请求与 Claims 的全量公共绑定，并将认证得到的
+Worker 身份及请求的 Worker、Agent、revision、fence、Digest 与本机受信部署绑定核对。
+Session Host 的本机绑定来自原 allocation 的受信部署输入，取已部署 Workload 修订、当前
+资源 fence 和实际镜像 Digest，不从调用参数、当前 Agent 配置或 Browser 装配推导。缺失
+本机绑定时拒绝。时间为 Unix 毫秒，仅在 `issuedAt <= now < expiresAt` 且期限不超过 30 秒
+时有效。Worker 为每次完整准备新建 `requestId`/`grantId`，只接收当次时限内返回且与请求
+公共绑定及已签 `grantId` 精确匹配的响应。同一有效请求的重复只允许重复只读探测。
+
+V2 不接收 Browser、用户、Conversation、Execution、Action 或 stop 字段。Host 只执行无副作用的
+核心探测，不刷新、撤销或清除 Browser 装配、执行上下文、发布时钟或回执。Worker 的路由及
+存储观测也只读，不装配或写入工作区 Secret。探测不创建 Session/Turn，不读正文或附件，不调用
+模型、工具或 Connection。Readiness 不授予业务或控制权限，也不证明原操作存在、终态、停止
+或排空；原目标证据、当前授权、原 control Grant 与 Worker/Store/Host 复核见
+[Runtime HLD §8.2](HLD-agent-runtime-M1.md#82-事件去重)。
+
+未知版本、请求与 Grant 或响应不符、签名无效、过期、目标漂移、超时及不可达都结束本次准备，
+保留原控制意图与失败事实。旧 Host 缺少 V2 路径或本机绑定时同样拒绝，不能回退到 V1、业务
+readiness 缓存或其他请求的结果。
+
+V2 要求与原控制意图及归档失败修订在同一续接轮中持久绑定，重开同一原 outbox 时一并提交。
+重启、重新认领、续读或 ACK 触发的完整准备均从该记录选择 V2，独立生成该次探测。兼容的 Store
+认领路径必须在发放 lease 前核对同一续接轮和受信 Worker 支持的版本。完成前，原 outbox 在
+旧版仍保持不可认领，包含轮询、指定 outbox 的直接认领和 lease 到期接管。只由兼容路径依据
+持久续接轮认领同一原 outbox，即使旧版使用旧 Store 也不能接管。续接轮版本缺失或未知，
+或不受该 Worker 支持时，拒绝认领和投递。旧 Worker 仍可处理旧路径的原有记录。
+
+按 [§21.2.1](#2121-正式-lane-发布流程) 先发布能处理已持久化 V2 续接轮、默认关闭新轮写入的
+兼容版本，并确认目标 Host 保留 V1 兼容且具备 V2 路径和本机绑定。核实旧 Worker 无法接管 V2
+轮后，下一次发布才启用新轮写入。回滚先关闭新轮写入，保留能继续处理未完成轮的兼容 Worker、
+Store 和目标 Host，Helm `--atomic` 回退目标也必须能处理已提交的 V2 状态。仍有未完成轮
+或相关租约、fence 尚未收敛时，只能回退到兼容版本。保留原意图、结果及义务，未完成轮不得
+清除版本要求、改投旧 Worker 或降级为 V1。
 
 ## 10. Agent Workload 与调谐
 
