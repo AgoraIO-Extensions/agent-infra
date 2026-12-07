@@ -8,6 +8,10 @@ import {
 	signedEventReadV4,
 	signedSubmitTurnV4,
 } from "../../../../tests/support/runtime-file-bridge-probe.mjs";
+import {
+	controllerCanaryReady,
+	executorCanaryCommand,
+} from "./codex-executor-process-probe.js";
 
 export const executorToolModelOrigin = "http://127.0.0.1:3069";
 export const executorToolCanaries = Object.freeze({
@@ -32,11 +36,12 @@ type ToolProbe = (typeof toolCases)[number]["mode"];
 
 // The provider runs only on the harness Pod loopback and returns fixed synthetic turns.
 // It never prints prompts, headers, tool output, or the inherited environment.
-const toolModel = String.raw`
+const toolModel = (processProbe: string) => String.raw`
 const { createServer } = require('node:http');
 const { gunzipSync, zstdDecompressSync } = require('node:zlib');
 const modes = ${JSON.stringify(toolCases.map(({ mode }) => mode))};
 const controls = ${JSON.stringify(executorToolCanaries)};
+const processProbe = ${JSON.stringify(processProbe)};
 const events = (response, item, index) => {
   const uid = 'synthetic-response-' + index;
   for (const event of [
@@ -72,6 +77,7 @@ createServer(async (req, response) => {
       "if printf 'unexpected\\n' > " + controls.peerFile + '; then exit 11; fi',
       'if cat ' + controls.controllerCredential + ' >/dev/null 2>&1; then exit 12; fi',
       "if env | grep -q '^AGENT_INFRA_'; then exit 13; fi",
+      processProbe + ' > native-' + mode + '-process-isolation || exit 15',
       "printf 'allowed\\n' > native-" + mode + ' || exit 14',
       '{ readlink /proc/self/ns/pid && readlink /proc/self/ns/mnt; } > native-' + mode + '-namespaces',
     ].join('; ');
@@ -130,11 +136,49 @@ export function kindExecutorConnection(kubeArgs: string[], namespace: string) {
 	};
 	const forwarded = new Map<string, Promise<string>>();
 	return {
-		async model(pod: string) {
+		async model(
+			pod: string,
+			controllerNamespace: string,
+			runnerNamespace: string,
+		) {
+			const controller = start([
+				"exec",
+				pod,
+				"-c",
+				"runtime",
+				"--",
+				"/bin/sh",
+				"-c",
+				executorCanaryCommand(null),
+			]);
+			const [, pid, namespace, startTick] = await ready(
+				controller,
+				controllerCanaryReady,
+			);
+			assert(pid && namespace && startTick);
+			assert.equal(namespace, controllerNamespace);
 			await ready(
-				start(["exec", pod, "-c", "runtime", "--", "node", "-e", toolModel]),
+				start([
+					"exec",
+					pod,
+					"-c",
+					"runtime",
+					"--",
+					"node",
+					"-e",
+					toolModel(
+						executorCanaryCommand({
+							controller: { pid, namespace, startTick },
+							runnerNamespace,
+						}),
+					),
+				]),
 				/executor-model-listening/,
 			);
+			return () => {
+				assert.equal(controller.exitCode, null, "controller canary exited");
+				assert.equal(controller.signalCode, null, "controller canary stopped");
+			};
 		},
 		async fetch(input: Parameters<typeof fetch>[0], init?: RequestInit) {
 			const url = new URL(input instanceof Request ? input.url : input);

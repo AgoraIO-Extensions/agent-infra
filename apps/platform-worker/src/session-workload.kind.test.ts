@@ -60,6 +60,7 @@ import {
 	kindExecutorConnection,
 	verifyKindExecutorNativeTools,
 } from "./test-support/codex-executor-kind.js";
+import { parseExecutorProcessIsolation } from "./test-support/codex-executor-process-probe.js";
 import {
 	sessionSandboxDeploymentTokenFixture,
 	sessionSandboxModelProjectionFixture,
@@ -764,6 +765,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					).stdout.trim();
 				const runIn = (container: string, source: string, ...args: string[]) =>
 					runInPod(row.resource_name, container, source, ...args);
+				const controllerNamespaces: string[] = [];
 				const runnerNamespaces: string[] = [];
 				for (const type of ["pid", "mnt"]) {
 					const read = `process.stdout.write(require("node:fs").readlinkSync("/proc/self/ns/" + process.argv[1]));`;
@@ -776,6 +778,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					expect(hostNamespace).toMatch(/^[a-z]+:\[\d+\]$/);
 					expect(runnerNamespace).toMatch(/^[a-z]+:\[\d+\]$/);
 					expect(runnerNamespace).not.toBe(hostNamespace);
+					controllerNamespaces.push(hostNamespace);
 					runnerNamespaces.push(runnerNamespace);
 				}
 				const peerName = "executor-tool-peer";
@@ -860,7 +863,14 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					expect(await runIn("runtime", readCanary, marker, original)).toBe(
 						"absent",
 					);
-				await proof.model(row.resource_name);
+				const [controllerPidNamespace] = controllerNamespaces;
+				const [runnerPidNamespace] = runnerNamespaces;
+				assert(controllerPidNamespace && runnerPidNamespace);
+				const assertControllerAlive = await proof.model(
+					row.resource_name,
+					controllerPidNamespace,
+					runnerPidNamespace,
+				);
 				const token = registeredSessionPodToken(
 					sessionSandboxServiceTokenV1(
 						sessionSandboxDeploymentTokenFixture,
@@ -921,6 +931,21 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 						);
 					},
 				});
+				const syntheticProcessIsolation = Object.fromEntries(
+					await Promise.all(
+						["shell", "code-mode"].map(async (tool) => [
+							tool,
+							parseExecutorProcessIsolation(
+								await runIn(
+									"codex-session-executor",
+									'process.stdout.write(require("node:fs").readFileSync(process.argv[1], "utf8"));',
+									`${binding.workspaceRoot}/native-${tool}-process-isolation`,
+								),
+							),
+						]),
+					),
+				);
+				assertControllerAlive();
 				for (const marker of [
 					controls.controllerFile,
 					controls.controllerCredential,
@@ -978,6 +1003,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 							mountNamespaces: "separate",
 							workspace: "exact-subpath",
 							checks: modes,
+							syntheticProcessIsolation,
 						},
 						null,
 						2,
