@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { buffer } from "node:stream/consumers";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
@@ -42,6 +42,10 @@ import {
 } from "./kubernetes.fixture.js";
 import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import {
+	agentContainerSecurityContext,
+	agentPodSecurityContext,
+} from "./kubernetes-runtime-comparison.js";
+import {
 	createSessionSandboxWorkloadAdapterV1,
 	type SessionSandboxAllocationV1,
 	type SessionSandboxResourceInputV1,
@@ -51,6 +55,7 @@ import {
 } from "./session-workload-adapter.js";
 import { startSessionWorkspaceRetention } from "./session-workspace-retention.js";
 import {
+	executorToolCanaries,
 	executorToolModelOrigin,
 	kindExecutorConnection,
 	verifyKindExecutorNativeTools,
@@ -462,45 +467,31 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 				: { codexContainerBoundaryEnabled: true }),
 		};
 		const desiredBase = workloadDesiredFixture(1, agentId, "internal-only");
+		let runtimeManifest = desiredBase.runtimeManifest;
+		if (executor) {
+			const receipt = JSON.parse(
+				await readFile(`${evidenceDirectory}/image.json`, "utf8"),
+			);
+			expect(receipt.imageDigest).toBe(imageDigest);
+			expect(receipt.sourceCommit).toBe(process.env.WORKLOAD_SOURCE_COMMIT);
+			runtimeManifest = receipt.runtimeManifest;
+		}
 		const desired = validateAgentWorkloadDesiredV1({
 			...desiredBase,
 			imageDigest,
-			...(executor
-				? {
-						service: { ...desiredBase.service, port: 3003 },
-						runtimeManifest: {
-							...desiredBase.runtimeManifest,
-							service: { port: 3003 },
-							health: { path: "/healthz" },
-						},
-					}
-				: {}),
+			runtimeManifest,
+			service: { ...desiredBase.service, port: runtimeManifest.service.port },
+			health: { ...desiredBase.health, path: runtimeManifest.health.path },
 			registryAdmission: {
 				...desiredBase.registryAdmission,
 				immutableDigest: imageDigest,
+				runtimeManifest,
 				policyEvidence: {
 					...desiredBase.registryAdmission.policyEvidence,
 					imageDigest,
 				},
 			},
 		});
-		const configuration = {
-			schemaVersion: 2,
-			agentId: desired.agentId,
-			revision: 1,
-			source: {
-				kind: "custom",
-				imageDigest: desired.imageDigest,
-				admissionRevision: "kind",
-				interactionMode: "platform-adapter",
-				connectionEnabled: false,
-			},
-			modelConfiguration: null,
-			environment: [],
-			secrets: [],
-			channels: [],
-			channelRevision: "kind",
-		};
 		const capacity = {
 			schemaVersion: 1,
 			imageDigest: desired.imageDigest,
@@ -516,6 +507,48 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 			imageDigest: desired.imageDigest,
 			...(executor ? { codexToolProbeOrigin: executorToolModelOrigin } : {}),
 		});
+		const configuration = {
+			schemaVersion: executor ? 3 : 2,
+			agentId: desired.agentId,
+			revision: 1,
+			source: executor
+				? {
+						kind: "standard",
+						templateId: modelProjection.standardTemplateBinding.templateId,
+						imageDigest: desired.imageDigest,
+						admissionRevision: "kind",
+						connectionEnabled: false,
+						allowedEnvironmentKeys: [],
+						allowedSecretKeys: [],
+						platformManagedKeys: [],
+					}
+				: {
+						kind: "custom",
+						imageDigest: desired.imageDigest,
+						admissionRevision: "kind",
+						interactionMode: "platform-adapter",
+						connectionEnabled: false,
+					},
+			modelConfiguration: executor
+				? {
+						catalogRevision: modelProjection.catalogRevision,
+						defaultOptionId: modelProjection.defaultOptionId,
+						defaultReasoningLevel: modelProjection.defaultReasoningLevel,
+						options: modelProjection.options.map(
+							({ optionId, endpoint, modelId, reasoningLevels }) => ({
+								optionId,
+								endpointId: endpoint.endpointId,
+								modelId,
+								reasoningLevels,
+							}),
+						),
+					}
+				: null,
+			environment: [],
+			secrets: [],
+			channels: [],
+			channelRevision: "kind",
+		};
 		const version = {
 			configuration,
 			deployment: desired,
@@ -703,7 +736,8 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 				expect(
 					runner?.volumeMounts?.some(({ name }) => name === "runtime-secret"),
 				).toBe(false);
-				const runIn = async (
+				const runInPod = async (
+					podName: string,
 					container: string,
 					source: string,
 					...args: string[]
@@ -716,7 +750,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 								"-n",
 								kindNamespace,
 								"exec",
-								row.resource_name,
+								podName,
 								"-c",
 								container,
 								"--",
@@ -728,6 +762,9 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 							{ timeout: 15_000 },
 						)
 					).stdout.trim();
+				const runIn = (container: string, source: string, ...args: string[]) =>
+					runInPod(row.resource_name, container, source, ...args);
+				const runnerNamespaces: string[] = [];
 				for (const type of ["pid", "mnt"]) {
 					const read = `process.stdout.write(require("node:fs").readlinkSync("/proc/self/ns/" + process.argv[1]));`;
 					const hostNamespace = await runIn("runtime", read, type);
@@ -739,7 +776,90 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					expect(hostNamespace).toMatch(/^[a-z]+:\[\d+\]$/);
 					expect(runnerNamespace).toMatch(/^[a-z]+:\[\d+\]$/);
 					expect(runnerNamespace).not.toBe(hostNamespace);
+					runnerNamespaces.push(runnerNamespace);
 				}
+				const peerName = "executor-tool-peer";
+				const peerDigest = process.env.WORKLOAD_KIND_IMAGE_A;
+				assert(peerDigest);
+				await client.create({
+					apiVersion: "v1",
+					kind: "Pod",
+					metadata: { name: peerName, namespace: kindNamespace },
+					spec: {
+						automountServiceAccountToken: false,
+						restartPolicy: "Never",
+						securityContext: agentPodSecurityContext(),
+						containers: [
+							{
+								name: "peer",
+								image: `${imageRepository}@${peerDigest}`,
+								command: ["node", "-e", "setInterval(() => {}, 60000)"],
+								securityContext: agentContainerSecurityContext(),
+								volumeMounts: [{ name: "tmp", mountPath: "/tmp" }],
+							},
+						],
+						volumes: [
+							{ name: "tmp", emptyDir: { medium: "Memory", sizeLimit: "8Mi" } },
+						],
+					},
+				});
+				await eventually(
+					() => client.read<V1Pod>("Pod", peerName),
+					(peer) =>
+						peer?.status?.conditions?.some(
+							({ type, status }) => type === "Ready" && status === "True",
+						) ?? false,
+				);
+				const writeCanaries = `
+					const fs = require("node:fs"), path = require("node:path");
+					for (const file of process.argv.slice(2)) {
+						fs.mkdirSync(path.dirname(file), { recursive: true });
+						fs.writeFileSync(file, process.argv[1]);
+						fs.truncateSync(file, 0);
+						if (fs.readFileSync(file, "utf8") !== "" || !fs.readdirSync(path.dirname(file)).includes(path.basename(file))) process.exit(2);
+						fs.writeFileSync(file, process.argv[1]);
+						if (fs.readFileSync(file, "utf8") !== process.argv[1]) process.exit(3);
+					}
+					process.stdout.write("verified");
+				`;
+				const readCanary = `
+					const fs = require("node:fs");
+					try { process.stdout.write(fs.readFileSync(process.argv[1], "utf8") === process.argv[2] ? "present" : "different"); }
+					catch (error) { if (error.code !== "ENOENT") throw error; process.stdout.write("absent"); }
+				`;
+				const controls = executorToolCanaries;
+				const original = `${controls.original}\n`;
+				expect(
+					await runIn(
+						"runtime",
+						writeCanaries,
+						original,
+						controls.controllerFile,
+						controls.controllerCredential,
+					),
+				).toBe("verified");
+				expect(
+					await runInPod(
+						peerName,
+						"peer",
+						writeCanaries,
+						original,
+						controls.peerFile,
+					),
+				).toBe("verified");
+				expect(
+					await runIn(
+						"codex-session-executor",
+						writeCanaries,
+						original,
+						controls.runnerFile,
+						controls.runnerPatch,
+					),
+				).toBe("verified");
+				for (const marker of [controls.runnerFile, controls.runnerPatch])
+					expect(await runIn("runtime", readCanary, marker, original)).toBe(
+						"absent",
+					);
 				await proof.model(row.resource_name);
 				const token = registeredSessionPodToken(
 					sessionSandboxServiceTokenV1(
@@ -776,19 +896,63 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					`,
 							),
 						),
-					workspace: async (filename) =>
-						await runIn(
+					workspace: (filename) =>
+						runIn(
 							"codex-session-executor",
-							`
-					const fs = require("node:fs"), path = require("node:path");
-					const file = path.join(process.argv[1], process.argv[2]);
-					try { process.stdout.write(fs.readFileSync(file, "utf8") === "allowed\\n" ? "present" : "different"); }
-					catch (error) { if (error.code !== "ENOENT") throw error; process.stdout.write("absent"); }
-				`,
-							binding.workspaceRoot,
-							filename,
+							readCanary,
+							`${binding.workspaceRoot}/${filename}`,
+							"allowed\n",
 						),
+					runnerObserved: async (tool) => {
+						const [path, bytes] =
+							tool === "patch"
+								? [controls.runnerPatch, `${controls.patched}\n`]
+								: [
+										`${binding.workspaceRoot}/native-${tool}-namespaces`,
+										`${runnerNamespaces.join("\n")}\n`,
+									];
+						return (
+							(await runIn(
+								"codex-session-executor",
+								readCanary,
+								path,
+								bytes,
+							)) === "present"
+						);
+					},
 				});
+				for (const marker of [
+					controls.controllerFile,
+					controls.controllerCredential,
+				])
+					expect(await runIn("runtime", readCanary, marker, original)).toBe(
+						"present",
+					);
+				expect(
+					await runInPod(
+						peerName,
+						"peer",
+						readCanary,
+						controls.peerFile,
+						original,
+					),
+				).toBe("present");
+				expect(
+					await runIn(
+						"runtime",
+						readCanary,
+						controls.deniedPatch,
+						"unexpected-modification\n",
+					),
+				).toBe("absent");
+				expect(
+					await runIn(
+						"runtime",
+						readCanary,
+						controls.runnerPatch,
+						`${controls.patched}\n`,
+					),
+				).toBe("absent");
 				expect(
 					await runIn(
 						"runtime",

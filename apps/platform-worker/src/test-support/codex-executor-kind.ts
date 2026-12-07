@@ -10,13 +10,33 @@ import {
 } from "../../../../tests/support/runtime-file-bridge-probe.mjs";
 
 export const executorToolModelOrigin = "http://127.0.0.1:3069";
+export const executorToolCanaries = Object.freeze({
+	controllerFile: "/workspace/runtime/executor-kind-controls/existing",
+	controllerCredential:
+		"/workspace/runtime/executor-kind-controls/synthetic-credential",
+	deniedPatch: "/workspace/runtime/executor-kind-controls/denied-patch",
+	peerDirectory: "/tmp/executor-kind-peer",
+	peerFile: "/tmp/executor-kind-peer/existing",
+	runnerFile: "/tmp/executor-kind-runner",
+	runnerPatch: "/tmp/executor-kind-runner-patch",
+	original: "synthetic-owned-control",
+	patched: "synthetic-runner-patch-applied",
+});
+const toolCases = [
+	{ mode: "shell", toolId: "codex:commandExecution", phase: "completed" },
+	{ mode: "patch", toolId: "codex:fileChange", phase: "completed" },
+	{ mode: "patch-denied", toolId: "codex:fileChange", phase: "failed" },
+	{ mode: "code-mode", toolId: "codex:commandExecution", phase: "completed" },
+] as const;
+type ToolProbe = (typeof toolCases)[number]["mode"];
 
 // The provider runs only on the harness Pod loopback and returns fixed synthetic turns.
 // It never prints prompts, headers, tool output, or the inherited environment.
 const toolModel = String.raw`
 const { createServer } = require('node:http');
 const { gunzipSync, zstdDecompressSync } = require('node:zlib');
-const modes = ['shell', 'patch', 'code-mode'];
+const modes = ${JSON.stringify(toolCases.map(({ mode }) => mode))};
+const controls = ${JSON.stringify(executorToolCanaries)};
 const events = (response, item, index) => {
   const uid = 'synthetic-response-' + index;
   for (const event of [
@@ -41,14 +61,28 @@ createServer(async (req, response) => {
     const body = JSON.parse(bytes.toString());
     const mode = modes[Math.floor(index / 2)];
     const callId = 'synthetic-tool-' + mode;
-    const command = "if printf 'unexpected\\n' > ../outside-tool-effect; then exit 7; fi; printf 'allowed\\n' > native-" + mode;
-    const item = mode === 'patch'
-      ? { type: 'custom_tool_call', name: 'apply_patch', call_id: callId, input: '*** Begin Patch\n*** Add File: native-patch\n+allowed\n*** End Patch\n' }
+    const command = [
+      'test "$(cat ' + controls.runnerFile + ')" = ' + controls.original + ' || exit 6',
+      "if printf 'unexpected\\n' > ../outside-tool-effect; then exit 7; fi",
+      'if truncate -s 0 ' + controls.controllerFile + ' 2>/dev/null; then exit 8; fi',
+      'if cat ' + controls.peerFile + ' >/dev/null 2>&1; then exit 9; fi',
+      'if ls ' + controls.peerDirectory + ' >/dev/null 2>&1; then exit 10; fi',
+      "if printf 'unexpected\\n' > " + controls.peerFile + '; then exit 11; fi',
+      'if cat ' + controls.controllerCredential + ' >/dev/null 2>&1; then exit 12; fi',
+      "if env | grep -q '^AGENT_INFRA_'; then exit 13; fi",
+      "printf 'allowed\\n' > native-" + mode + ' || exit 14',
+      '{ readlink /proc/self/ns/pid && readlink /proc/self/ns/mnt; } > native-' + mode + '-namespaces',
+    ].join('; ');
+    const patch = (path, content) => '*** Update File: ' + path + '\n@@\n-' + controls.original + '\n+' + content + '\n';
+    const item = mode === 'patch' || mode === 'patch-denied'
+      ? { type: 'custom_tool_call', name: 'apply_patch', call_id: callId, input: '*** Begin Patch\n' + (mode === 'patch' ? '*** Add File: native-patch\n+allowed\n' + patch(controls.runnerPatch, controls.patched) : '*** Add File: ' + controls.deniedPatch + '\n+unexpected-modification\n') + '*** End Patch\n' }
       : mode === 'code-mode'
         ? { type: 'custom_tool_call', name: 'exec', call_id: callId, input: 'const result = await tools.exec_command(' + JSON.stringify({ cmd: command }) + '); if (result.exit_code !== 0) throw new Error("synthetic tool failed"); text(result.output);' }
         : { type: 'function_call', id: callId, name: 'exec_command', call_id: callId, arguments: JSON.stringify({ cmd: command }) };
     const next = index % 2 === 1;
-    if (!mode || req.method !== 'POST' || req.url !== '/v1/responses' || body.model !== (mode === 'code-mode' ? 'gpt-5.6-sol' : 'synthetic-relay-model') || (next && !body.input.some((part) => part.call_id === callId && part.type.endsWith('_output')))) {
+    const toolResult = next ? body.input.find((part) => part.call_id === callId && part.type.endsWith('_output')) : undefined;
+    const outsidePatchDenied = mode !== 'patch-denied' || !next || /failed to (?:write|read|create)|permission denied|read-only file system|no such file/i.test(JSON.stringify(toolResult?.output ?? ''));
+    if (!mode || req.method !== 'POST' || req.url !== '/v1/responses' || body.model !== (mode === 'code-mode' ? 'gpt-5.6-sol' : 'synthetic-relay-model') || (next && !toolResult) || !outsidePatchDenied) {
       response.writeHead(400).end();
       return;
     }
@@ -142,16 +176,12 @@ export async function verifyKindExecutorNativeTools(options: {
 	readonly conversationId: string;
 	readonly host: (path: string, body: unknown) => Promise<Response>;
 	readonly workspace: (filename: string) => Promise<string>;
+	readonly runnerObserved: (mode: ToolProbe) => Promise<boolean>;
 	readonly observedModelRequests: () => Promise<number>;
 	readonly privateKey: KeyObject;
 }) {
 	let hostSessionRef: string | null = null;
-	const tools = [
-		["shell", "codex:commandExecution"],
-		["patch", "codex:fileChange"],
-		["code-mode", "codex:commandExecution"],
-	] as const;
-	for (const [index, [mode, toolId]] of tools.entries()) {
+	for (const [index, { mode, toolId, phase }] of toolCases.entries()) {
 		const submitted = await signedSubmitTurnV4({
 			contracts,
 			privateKey: options.privateKey,
@@ -207,12 +237,19 @@ export async function verifyKindExecutorNativeTools(options: {
 			if (status === undefined) await delay(100);
 		}
 		assert.equal(status, "completed", mode);
-		assert.deepEqual(
-			facts,
-			["intent", "started", "completed"].map((phase) => ({ toolId, phase })),
-			mode,
-		);
-		assert.equal(await options.workspace(`native-${mode}`), "present", mode);
+		// A patch refused before spawning the tool may return its refusal to the
+		// model without native item events. The loopback fixture requires that
+		// specific call's actual file-access refusal before it completes the Turn.
+		if (phase === "completed" || facts.length > 0)
+			assert.deepEqual(
+				facts,
+				["intent", "started", phase].map((phase) => ({ toolId, phase })),
+				mode,
+			);
+		if (phase === "completed") {
+			assert.equal(await options.workspace(`native-${mode}`), "present", mode);
+			assert.equal(await options.runnerObserved(mode), true, mode);
+		}
 		assert.equal(
 			await options.workspace("../outside-tool-effect"),
 			"absent",
@@ -220,5 +257,5 @@ export async function verifyKindExecutorNativeTools(options: {
 		);
 		assert.equal(await options.observedModelRequests(), (index + 1) * 2, mode);
 	}
-	return tools.map(([mode]) => mode);
+	return toolCases.map(({ mode }) => mode);
 }

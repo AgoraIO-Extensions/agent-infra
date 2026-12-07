@@ -7,7 +7,12 @@ import { expect, it, vi } from "vitest";
 import { verifyKindExecutorNativeTools } from "./codex-executor-kind.js";
 
 function fixture(
-	options: { responseVersion?: number; owner?: string; outside?: string } = {},
+	options: {
+		responseVersion?: number;
+		owner?: string;
+		outside?: string;
+		runner?: boolean;
+	} = {},
 ) {
 	const { privateKey } = generateKeyPairSync("ed25519");
 	let modelRequests = 0;
@@ -27,16 +32,17 @@ function fixture(
 		const { executionId } = RuntimeEventReadRequestV4Schema.parse(body);
 		modelRequests += 2;
 		const occurredAt = "2026-12-07T00:00:00.000Z";
-		const toolId =
-			executionId === "kind-patch"
-				? "codex:fileChange"
-				: "codex:commandExecution";
+		const toolId = executionId.startsWith("kind-patch")
+			? "codex:fileChange"
+			: "codex:commandExecution";
+		const terminalPhase =
+			executionId === "kind-patch-denied" ? "failed" : "completed";
 		return Response.json({
 			schemaVersion: 4,
 			executionId,
 			hostSessionRef,
 			events: [
-				...(["intent", "started", "completed"] as const).map((phase) => ({
+				...(["intent", "started", terminalPhase] as const).map((phase) => ({
 					schemaVersion: 2,
 					adapterEventKey: `tool-${phase}`,
 					cursor: `cursor-${phase}`,
@@ -71,6 +77,7 @@ function fixture(
 				privateKey,
 				host,
 				observedModelRequests: async () => modelRequests,
+				runnerObserved: async () => options.runner ?? true,
 				workspace: async (name) =>
 					name.startsWith("../")
 						? (options.outside ?? "absent")
@@ -81,8 +88,13 @@ function fixture(
 
 it("accepts V4 responses and requires both matching owner bytes and absent outside effects", async () => {
 	const { host, run } = fixture();
-	await expect(run()).resolves.toEqual(["shell", "patch", "code-mode"]);
-	expect(host).toHaveBeenCalledTimes(6);
+	await expect(run()).resolves.toEqual([
+		"shell",
+		"patch",
+		"patch-denied",
+		"code-mode",
+	]);
+	expect(host).toHaveBeenCalledTimes(8);
 });
 
 it("rejects a legacy response envelope before reading events", async () => {
@@ -96,6 +108,7 @@ it.each([
 	{ owner: "absent" },
 	{ outside: "different" },
 	{ outside: "present" },
+	{ runner: false },
 ])("rejects an invalid workspace readback %j", async (options) => {
 	const { host, run } = fixture(options);
 	await expect(run()).rejects.toThrow("shell");
