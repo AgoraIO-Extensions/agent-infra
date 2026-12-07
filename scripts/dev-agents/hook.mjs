@@ -166,18 +166,24 @@ function workflowPathOfRun(runId) {
 	return ghJson(["api", `repos/${REPOSITORY}/actions/runs/${runId}`]).path;
 }
 
-// Fast-forward a clean, detached checkout to the latest main; keep it as is when
-// it is on a branch, dirty, diverged or offline.
+// Refresh a clean checkout that is detached or on the local main: move it to
+// the latest main as a detached HEAD unless HEAD has commits of its own, then
+// fast-forward the local main when no worktree has it checked out. Codex
+// Desktop switches the checkout to the local main when a conversation is
+// created there. Other branches, local changes and fetch failures are kept.
 export function refreshDetachedCheckout(
 	root,
 	{ fetchTimeout = 12_000, checkoutTimeout = 20_000 } = {},
 ) {
+	let branch = null;
 	try {
-		run("git", ["-C", root, "symbolic-ref", "-q", "HEAD"], { timeout: 5_000 });
-		return;
+		branch = run("git", ["-C", root, "symbolic-ref", "-q", "HEAD"], {
+			timeout: 5_000,
+		});
 	} catch {
 		// Detached HEAD: continue.
 	}
+	if (branch && branch !== "refs/heads/main") return;
 	try {
 		if (
 			run("git", ["-C", root, "status", "--porcelain"], { timeout: 10_000 }) !==
@@ -188,6 +194,10 @@ export function refreshDetachedCheckout(
 			!fetchMain(root, run, undefined, { attempts: 1, timeout: fetchTimeout })
 		)
 			return;
+	} catch {
+		return;
+	}
+	try {
 		run(
 			"git",
 			["-C", root, "merge-base", "--is-ancestor", "HEAD", "origin/main"],
@@ -197,7 +207,27 @@ export function refreshDetachedCheckout(
 			timeout: checkoutTimeout,
 		});
 	} catch {
-		// Keep the current checkout when it is dirty, diverged or offline.
+		// Keep the current checkout when it is diverged or the checkout fails.
+	}
+	try {
+		const main = run(
+			"git",
+			["-C", root, "rev-parse", "-q", "--verify", "refs/heads/main"],
+			{ timeout: 5_000 },
+		);
+		const latest = run("git", ["-C", root, "rev-parse", "origin/main"], {
+			timeout: 5_000,
+		});
+		if (main === latest) return;
+		run("git", ["-C", root, "merge-base", "--is-ancestor", main, latest], {
+			timeout: 5_000,
+		});
+		// git refuses to move a branch that any worktree has checked out.
+		run("git", ["-C", root, "branch", "-f", "main", latest], {
+			timeout: 5_000,
+		});
+	} catch {
+		// Keep the local main when it is missing, has its own commits or is in use.
 	}
 }
 
@@ -219,8 +249,8 @@ const rulesChanged = (root, from, to) =>
 		.filter(Boolean);
 
 // refreshRules() keeps a long-running main session on the current rules: at
-// most every 10 minutes it fast-forwards a clean detached checkout (with
-// timeouts that fit the hook's 30 seconds) and names the rule files that
+// most every 10 minutes it refreshes the checkout (see refreshDetachedCheckout,
+// with timeouts that fit the hook's 30 seconds) and names the rule files that
 // changed.
 export function refreshRules(
 	root,

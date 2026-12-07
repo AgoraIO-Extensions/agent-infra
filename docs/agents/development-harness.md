@@ -81,13 +81,18 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文。写 `Closes #N` 时，主 Issue
   中除现场 AC（`**AC-N:** （现场）…`）外的每条 AC 都要在正文验收表中标为 `pass`；表中没有的 AC 须已在 Issue 中勾选。
   CI 的 Issue Gate 执行同一条检查（实现在 `.github/scripts/pr-gates.mjs`），不经过这个 hook 的会话同样受约束。
-- `SessionStart`：输出本会话的任务卡；启动时，干净的 detached checkout 会快进到最新 main。
+- `SessionStart`：输出本会话的任务卡；启动时按下文的刷新规则刷新 checkout。
 - `UserPromptSubmit`、`Stop`：
   - 把巡检写给本会话的未读通知注入上下文，每条只送达一次。
-  - 距上次检查不少于 10 分钟时，把干净的 detached checkout 快进到最新 main。`AGENTS.md`、`.agents/`、`.codex/`、
+  - 距上次检查不少于 10 分钟时按刷新规则刷新 checkout。`AGENTS.md`、`.agents/`、`.codex/`、
     `CODING_STANDARDS.md` 或工作流 Spec 有变化时，注入一句提示和变化的文件，请主会话重读。
   - `Stop` 时，本轮最后一条回复像是在等用户，而本会话负责的 Issue 没有登记由用户处理的人工事项，就提示它登记或自己继续。
   - `Stop` 有上述任一内容时请求再跑一轮，`stop_hook_active` 为真时不再请求。
+
+刷新规则（hooks 与 `patrol.mjs --refresh` 共用）只处理干净的、处于 detached HEAD 或停在本地 `main` 的 checkout。fetch 后，
+HEAD 没有 origin/main 之外的提交时切到最新 origin/main 的 detached HEAD；本地 `main` 落后 origin/main、且没有被任何
+worktree 检出时快进到 origin/main。停在其他分支、有未提交改动或 fetch 失败时不改动。Codex Desktop 在 checkout 所在项目
+新建对话时会把它切到本地 `main`，下一次刷新会把它恢复为最新 main 的 detached HEAD。
 
 巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
 只写本地状态，`--wake` 时另给会话发唤醒消息；不派单、不触发部署：

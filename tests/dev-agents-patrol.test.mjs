@@ -1436,7 +1436,7 @@ test("a main session's rules follow main at most every ten minutes", () =>
 		assert.equal(refreshed, 6);
 	}));
 
-test("only a clean detached checkout is fast-forwarded to main", () =>
+test("a clean detached checkout, or one on a local main without its own commits, moves to the latest main", () =>
 	withDir((dir) => {
 		const git = (cwd, ...args) =>
 			execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
@@ -1444,11 +1444,11 @@ test("only a clean detached checkout is fast-forwarded to main", () =>
 		const seed = join(dir, "seed");
 		execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
 		execFileSync("git", ["init", "-q", "-b", "main", seed]);
-		const commit = (message) => {
-			writeFileSync(join(seed, "AGENTS.md"), `${message}\n`);
-			git(seed, "add", "AGENTS.md");
+		const commitIn = (path, message) => {
+			writeFileSync(join(path, "AGENTS.md"), `${message}\n`);
+			git(path, "add", "AGENTS.md");
 			git(
-				seed,
+				path,
 				"-c",
 				"user.name=t",
 				"-c",
@@ -1458,35 +1458,80 @@ test("only a clean detached checkout is fast-forwarded to main", () =>
 				"-m",
 				message,
 			);
+			return git(path, "rev-parse", "HEAD");
+		};
+		const commit = (message) => {
+			const sha = commitIn(seed, message);
 			git(seed, "push", "-q", origin, "main");
-			return git(seed, "rev-parse", "HEAD");
+			return sha;
 		};
 		const first = commit("one");
-		const clone = (name) => {
+		const clone = (name, { detach = true } = {}) => {
 			const path = join(dir, name);
 			execFileSync("git", ["clone", "-q", origin, path]);
-			git(path, "checkout", "-q", "--detach", first);
+			if (detach) git(path, "checkout", "-q", "--detach", first);
 			return path;
 		};
 		const clean = clone("clean");
 		const dirty = clone("dirty");
 		const branch = clone("branch");
 		const offline = clone("offline");
+		const held = clone("held");
+		const onMain = clone("on-main", { detach: false });
+		const dirtyMain = clone("dirty-main", { detach: false });
+		const aheadMain = clone("ahead-main", { detach: false });
 		writeFileSync(join(dirty, "AGENTS.md"), "local edit\n");
+		writeFileSync(join(dirtyMain, "AGENTS.md"), "local edit\n");
+		const ahead = commitIn(aheadMain, "local");
 		git(branch, "switch", "-q", "-c", "work");
 		git(offline, "remote", "set-url", "origin", join(dir, "missing.git"));
+		git(held, "worktree", "add", "-q", join(dir, "held-main"), "main");
 		const second = commit("two");
-		for (const path of [clean, dirty, branch, offline])
+		for (const path of [
+			clean,
+			dirty,
+			branch,
+			offline,
+			held,
+			onMain,
+			dirtyMain,
+			aheadMain,
+		])
 			refreshDetachedCheckout(path, {
-				fetchTimeout: 5_000,
-				checkoutTimeout: 5_000,
+				// Generous limits: local git calls can take seconds on a busy machine.
+				fetchTimeout: 30_000,
+				checkoutTimeout: 30_000,
 			});
-		assert.equal(git(clean, "rev-parse", "HEAD"), second);
-		assert.equal(git(dirty, "rev-parse", "HEAD"), first);
+		const detachedAt = (path) => {
+			assert.throws(() => git(path, "symbolic-ref", "-q", "HEAD"));
+			return git(path, "rev-parse", "HEAD");
+		};
+		const localMain = (path) => git(path, "rev-parse", "refs/heads/main");
+		// Moved: a clean detached checkout and a clean one on a local main
+		// without its own commits; the local main follows when no worktree
+		// has it checked out.
+		assert.equal(detachedAt(clean), second);
+		assert.equal(localMain(clean), second);
+		assert.equal(detachedAt(onMain), second);
+		assert.equal(localMain(onMain), second);
+		assert.equal(detachedAt(held), second);
+		assert.equal(localMain(held), first);
+		assert.equal(git(join(dir, "held-main"), "rev-parse", "HEAD"), first);
+		// Kept: dirty, on another branch, offline, or a local main with its
+		// own commits.
+		assert.equal(detachedAt(dirty), first);
 		assert.equal(git(dirty, "status", "--porcelain"), "M AGENTS.md");
+		assert.equal(localMain(dirty), first);
 		assert.equal(git(branch, "rev-parse", "HEAD"), first);
 		assert.equal(git(branch, "symbolic-ref", "--short", "HEAD"), "work");
-		assert.equal(git(offline, "rev-parse", "HEAD"), first);
+		assert.equal(localMain(branch), first);
+		assert.equal(detachedAt(offline), first);
+		assert.equal(localMain(offline), first);
+		assert.equal(git(dirtyMain, "symbolic-ref", "--short", "HEAD"), "main");
+		assert.equal(git(dirtyMain, "rev-parse", "HEAD"), first);
+		assert.equal(git(dirtyMain, "status", "--porcelain"), "M AGENTS.md");
+		assert.equal(git(aheadMain, "symbolic-ref", "--short", "HEAD"), "main");
+		assert.equal(git(aheadMain, "rev-parse", "HEAD"), ahead);
 	}));
 
 test("a reply that waits for the user needs a registered task for the user", () =>
