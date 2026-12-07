@@ -124,7 +124,9 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 									or o.payload#>>'{lifecycle,resumeRequested}' = 'true') is true as intent,
 							o.status = 'processing' and o.lease_owner is not null
 								and o.lease_expires_at > transaction_timestamp()
-								and o.delivery_fence > 0 as live_claim,
+								and o.delivery_fence > 0
+							and o.payload->>'schemaVersion' = '1'
+							and o.payload->>'conversationId' = o.scope_id as live_claim,
 							o.payload->>'sessionGeneration' as generation,
 							o.payload#>>'{lifecycle,preparation,resourceFence}' as preparation_fence,
 							o.payload#>>'{lifecycle,source,resourceFence}' as saved_fence,

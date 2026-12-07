@@ -538,6 +538,12 @@ it("reads stopped allocations and live fences from PostgreSQL and resolves only 
 	expect(await states()).toEqual(["present", "unknown"]);
 	await sql`update platform.outbox_items set status = 'processing', lease_owner = 'old-worker',
 		lease_expires_at = now() + interval '1 minute', delivery_fence = 1 where id = ${item}`;
+	expect(await states()).toEqual(["present", "unknown"]);
+	await sql`update platform.outbox_items set payload = ${sql.json({
+		schemaVersion: 1,
+		conversationId: id,
+		sessionGeneration: 1,
+	})} where id = ${item}`;
 	expect(await states()).toEqual(["present", "present"]);
 	await install({
 		history: [
