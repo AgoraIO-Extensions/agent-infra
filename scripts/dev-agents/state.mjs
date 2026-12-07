@@ -216,7 +216,9 @@ export function own(
 // still work. The §5.3 claim chain on GitHub decides the owner; owners.json
 // caches it, and the patrol reconciles the cache every round.
 
-export const IDLE_SESSION_HOURS = 24;
+// A session whose lease (renewed by its hooks every turn) is older than this is
+// idle: another session may take over its Issues (ADR-0064).
+export const LEASE_HOURS = 2;
 
 const ROLLOUT =
 	/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jsonl(?:\.zst)?$/i;
@@ -286,13 +288,67 @@ export function sessionBlocked(path, read = tail) {
 
 export function sessionStatus(id, sessions, now = new Date()) {
 	if (!id) return "missing";
-	if (!UUID.test(id)) return "unknown";
 	const entry = sessions.get(id);
+	const fresh = (at) => now.getTime() - at <= LEASE_HOURS * 3_600_000;
+	// A non-Codex session (Kiro) is judged only by the lease it renews.
+	if (!UUID.test(id)) {
+		const renewed = Date.parse(entry?.renewedAt ?? "");
+		if (Number.isNaN(renewed)) return "unknown";
+		return fresh(renewed) ? "active" : "idle";
+	}
 	if (!entry || entry.archived) return "gone";
 	if (entry.blocked) return "blocked";
-	return now.getTime() - entry.mtimeMs > IDLE_SESSION_HOURS * 3_600_000
-		? "idle"
-		: "active";
+	// The lease is renewed by every hook event of a turn; a thread that only
+	// receives queued messages does not renew it. Threads from before leases
+	// fall back to their newest rollout write.
+	const renewed = Date.parse(entry.renewedAt ?? "");
+	return fresh(Number.isNaN(renewed) ? entry.mtimeMs : renewed)
+		? "active"
+		: "idle";
+}
+
+// Leases: each main session renews its lease from its hooks, at most every
+// few minutes. A session whose lease is older than LEASE_HOURS is idle.
+const LEASE_RENEW_MINUTES = 5;
+const LEASE_KEEP_DAYS = 7;
+
+export function readLeases({ dir = stateDir() } = {}) {
+	return readJson(join(dir, "leases.json"), {});
+}
+
+export function renewLease(
+	session,
+	{ dir = stateDir(), now = new Date() } = {},
+) {
+	if (!SESSION_ID.test(String(session ?? "")))
+		throw new Error(`STATE_SESSION_INVALID: ${session}`);
+	const last = Date.parse(readLeases({ dir })[session] ?? "");
+	if (now.getTime() - last < LEASE_RENEW_MINUTES * 60_000) return false;
+	ensureDir(dir);
+	return withLock(dir, "leases", () => {
+		const leases = {};
+		for (const [id, at] of Object.entries(readLeases({ dir })))
+			if (now.getTime() - Date.parse(at) < LEASE_KEEP_DAYS * 86_400_000)
+				leases[id] = at;
+		leases[session] = utcNow(now);
+		writeAtomic(
+			join(dir, "leases.json"),
+			`${JSON.stringify(leases, null, 2)}\n`,
+		);
+		return true;
+	});
+}
+
+// withLeases() adds each session's lease to a map of Codex sessions; a
+// non-Codex session appears with its lease only.
+export function withLeases(sessions, leases) {
+	const merged = new Map(sessions);
+	for (const [id, renewedAt] of Object.entries(leases ?? {})) {
+		const entry = merged.get(id);
+		if (entry) merged.set(id, { ...entry, renewedAt });
+		else if (!UUID.test(id)) merged.set(id, { renewedAt });
+	}
+	return merged;
 }
 
 // readOwners() is the cached owner of each Issue.
@@ -330,7 +386,10 @@ export function ownerStatus(
 ) {
 	const record = owner(value, { dir });
 	if (!record) return null;
-	const sessions = markBlocked(codexSessions(home), [record.session]);
+	const sessions = withLeases(
+		markBlocked(codexSessions(home), [record.session]),
+		readLeases({ dir }),
+	);
 	return { ...record, status: sessionStatus(record.session, sessions, now) };
 }
 
@@ -828,6 +887,7 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs show <issue>                                    查看当前状态与日志
   state.mjs own <issue> --session <id> [--force]            登记负责的主会话
   state.mjs owner <issue>                                   查看负责的主会话及其状态（active、idle、blocked、gone、unknown）
+  state.mjs renew --session <id>                            为非 Codex 主会话（例如 Kiro）续约；Codex 会话由 hook 续约
   state.mjs card [--session <id>] [--cwd <dir>]             输出任务卡
   state.mjs blocker open <pr-<n>|deploy-<目标>|disk|github> --agent <name> [--issue <n>]
                                                             开始排查或登记在等内置卡点，等待条件由 key 决定
@@ -886,6 +946,8 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 	else if (command === "own")
 		out(JSON.stringify(own(params[0], session, { force })));
 	else if (command === "owner") out(JSON.stringify(ownerStatus(params[0])));
+	else if (command === "renew")
+		out(JSON.stringify({ renewed: renewLease(session), session }));
 	else if (command === "card")
 		out(taskCard({ session, cwd: cwd ?? process.cwd() }) || "（无任务卡）");
 	else if (command === "blocker" && params[0] === "open")

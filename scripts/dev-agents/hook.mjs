@@ -20,6 +20,7 @@ import { hasFlag, optionValues } from "./shell.mjs";
 import {
 	ASK_REASONS,
 	renderNotices,
+	renewLease,
 	stateDir,
 	takeNotices,
 	taskCard,
@@ -317,6 +318,13 @@ export async function handle(
 	const root = repositoryRoot(cwd);
 	if (!root) return null;
 	const event = payload?.hook_event_name;
+	// Every hook event of a turn renews the session's lease (at most every few
+	// minutes), so a session that is working is never judged idle.
+	try {
+		renewLease(payload?.session_id, { dir });
+	} catch {
+		// No usable session ID: nothing to renew.
+	}
 	if (event === "PreToolUse") {
 		const reason = await evaluate(payload, {
 			workflowPathOfRun,

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { TAKEOVER_GRACE_MINUTES } from "../scripts/dev-agents/patrol.mjs";
 import {
 	agentPull,
 	BANNED,
@@ -156,6 +157,53 @@ test("the owner of an Issue is shown with the state of its session", () => {
 		assert.equal(JSON.parse(run.state("owner", "401")).status, "active");
 		assert.equal(JSON.parse(run.state("owner", "402")).status, "gone");
 		assert.equal(run.state("owner", "403").trim(), "null");
+	} finally {
+		run.close();
+	}
+});
+
+test("a lost owner's Issues are taken over only after a grace period, and not once a new session claims them", async () => {
+	const start = Date.now();
+	const minutes = (n) => new Date(start + n * 60_000);
+	const world = () => ({
+		sessions: {
+			[GONE]: { mtimeMs: start - HOUR, archived: true },
+			[OWNER]: { mtimeMs: start },
+		},
+		issues: { 210: issue(GONE) },
+	});
+	const waiting = (run) =>
+		JSON.parse(
+			readFileSync(join(run.dir, "patrol", "takeover-waiting.json"), "utf8"),
+		);
+	// Nobody steps in: the request waits out the grace period before the
+	// heartbeat may open a thread for it.
+	const alone = harness(world());
+	try {
+		alone.state("own", "210", "--session", GONE);
+		await alone.round(minutes(0));
+		assert.deepEqual(alone.takeover(), {});
+		assert.deepEqual(Object.keys(waiting(alone)), [GONE]);
+		await alone.round(minutes(TAKEOVER_GRACE_MINUTES + 1));
+		assert.deepEqual(Object.keys(alone.takeover()), [GONE]);
+		assert.deepEqual(waiting(alone), {});
+	} finally {
+		alone.close();
+	}
+	// 2026-12-07 00:14Z: the patrol opened a second session for #4959 and
+	// #5001 minutes after the user had opened one. Now the user's claim
+	// within the grace period drops the request.
+	const raced = world();
+	const run = harness(raced);
+	try {
+		run.state("own", "210", "--session", GONE);
+		await run.round(minutes(0));
+		raced.issues[210] = issue(GONE, OWNER);
+		run.state("own", "210", "--session", OWNER, "--force");
+		await run.round(minutes(TAKEOVER_GRACE_MINUTES + 1));
+		assert.deepEqual(run.takeover(), {});
+		assert.deepEqual(waiting(run), {});
+		assert.equal(run.owners()[210].session, OWNER);
 	} finally {
 		run.close();
 	}

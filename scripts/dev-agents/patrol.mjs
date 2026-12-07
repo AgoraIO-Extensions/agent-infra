@@ -45,9 +45,10 @@ import {
 	codexHome,
 	codexQueue,
 	codexSessions,
-	IDLE_SESSION_HOURS,
+	LEASE_HOURS,
 	listBlockers,
 	markBlocked,
+	readLeases,
 	readOwners,
 	reconcileOwners,
 	sessionBlocked,
@@ -58,6 +59,7 @@ import {
 	utcNow,
 	validAsk,
 	WAIT_CONDITIONS,
+	withLeases,
 } from "./state.mjs";
 
 export { codexHome, codexQueue };
@@ -67,6 +69,10 @@ export const STALE_DRAFT_HOURS = 12;
 export const WAKE_WINDOW_HOURS = 24;
 export const TAKEOVER_TIMEOUT_MINUTES = 60;
 export const TAKEOVER_REPEAT_HOURS = 24;
+// A session must stay lost this long before its replacement thread is opened,
+// so a user who has just opened a session to take the Issues over is not
+// raced by a second one (ADR-0064).
+export const TAKEOVER_GRACE_MINUTES = 30;
 export const MIN_FREE_GIB = 50;
 export const DEPLOY_TARGETS = ["production", "p1"];
 const QUEUED_ALERT_MINUTES = 60;
@@ -205,7 +211,9 @@ function pullFinding(pull, context, now, { blocker, diagnosis } = {}) {
 			[
 				...problems.map((item) => item.text),
 				...(status === "idle"
-					? [`负责会话 ${session} 已 ${IDLE_SESSION_HOURS} 小时以上没有活动`]
+					? [
+							`负责会话 ${session} 已 ${LEASE_HOURS} 小时以上没有回合（租约过期）`,
+						]
 					: []),
 			],
 			problems.map((item) => item.next),
@@ -1057,7 +1065,10 @@ export function takeovers(
 		});
 		requests[session] = request;
 		const since = request.dispatchedAt ?? request.listedAt;
-		if (hoursSince(since, now) * 60 < TAKEOVER_TIMEOUT_MINUTES) continue;
+		const allowed =
+			TAKEOVER_TIMEOUT_MINUTES +
+			(request.dispatchedAt ? 0 : TAKEOVER_GRACE_MINUTES);
+		if (hoursSince(since, now) * 60 < allowed) continue;
 		findings.push({
 			key: `takeover-${session}`,
 			state: request.dispatchedAt ? `stalled:${request.thread}` : "unopened",
@@ -1066,7 +1077,7 @@ export function takeovers(
 				[
 					request.dispatchedAt
 						? `已失效，接替对话 ${request.thread} 开出 ${TAKEOVER_TIMEOUT_MINUTES} 分钟后仍未接手 ${list}`
-						: `已失效，接替请求列出 ${TAKEOVER_TIMEOUT_MINUTES} 分钟后仍没有开出对话（${list}）`,
+						: `已失效，接替请求列出 ${TAKEOVER_GRACE_MINUTES + TAKEOVER_TIMEOUT_MINUTES} 分钟后仍没有开出对话（${list}）`,
 				],
 				[
 					request.dispatchedAt
@@ -1102,6 +1113,21 @@ export function blockedFindings(owners, { sessionStatus }) {
 			human: true,
 		};
 	});
+}
+
+// splitTakeovers() keeps requests listed less than the grace period out of
+// takeover.json, which the heartbeat opens threads for.
+export function splitTakeovers(requests, now) {
+	const ready = {};
+	const waiting = {};
+	for (const [session, request] of Object.entries(requests ?? {})) {
+		const fresh =
+			!request.dispatchedAt &&
+			!request.completedAt &&
+			hoursSince(request.listedAt, now) * 60 < TAKEOVER_GRACE_MINUTES;
+		(fresh ? waiting : ready)[session] = request;
+	}
+	return { ready, waiting };
 }
 
 const pendingTakeovers = (requests) =>
@@ -1509,7 +1535,7 @@ export async function patrol({
 		const cache = readOwners({ dir });
 		const snapshot = {
 			owners: cache,
-			sessions: codex.sessions(),
+			sessions: withLeases(codex.sessions(), readLeases({ dir })),
 			deployTargets: [],
 			codexCliPath: codex.cliPath(),
 			errors,
@@ -1562,6 +1588,11 @@ export async function patrol({
 		if (reconciled) snapshot.owners = reconciled.owners;
 		snapshot.issueOpen = (issue) => claims?.get(Number(issue))?.open;
 		const takeoverPath = join(dir, "patrol", "takeover.json");
+		const waitingPath = join(dir, "patrol", "takeover-waiting.json");
+		const readTakeovers = () => ({
+			...readJson(waitingPath, {}),
+			...readJson(takeoverPath, {}),
+		});
 		let takeover = null;
 		let blocked = null;
 		if (reconciled) {
@@ -1576,7 +1607,7 @@ export async function patrol({
 						objectives.set(owner.session, await codex.objective(owner.session));
 				takeover = takeovers(snapshot.owners, {
 					sessionStatus: status,
-					previous: readJson(takeoverPath, {}),
+					previous: readTakeovers(),
 					objective: (id) => objectives.get(id),
 					checkout,
 					now,
@@ -1595,7 +1626,7 @@ export async function patrol({
 			// completes them nor sends their findings to a human.
 			let previous = {};
 			try {
-				previous = readJson(takeoverPath, {});
+				previous = readTakeovers();
 			} catch {
 				// A corrupt file leaves nothing in progress.
 			}
@@ -1620,7 +1651,11 @@ export async function patrol({
 		if (takeover) {
 			outcome.findings.push(...takeover.findings);
 			outcome.evaluated.push("takeover");
-			if (!dryRun) writeJson(takeoverPath, takeover.requests);
+			if (!dryRun) {
+				const { ready, waiting } = splitTakeovers(takeover.requests, now);
+				writeJson(takeoverPath, ready);
+				writeJson(waitingPath, waiting);
+			}
 		}
 		if (!dryRun)
 			for (const item of outcome.resolutions)
