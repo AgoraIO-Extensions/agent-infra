@@ -38,7 +38,7 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 - 按 AC 写明的方式验证，保存可回读的结果：请求与响应摘要、Session 或 Execution 标识、截图、日志位置。
 - 需要业务验收时使用部署 workflow 的 `accept` 命令：`gh workflow run deploy-preview.yml -f slot=p1 -f command=accept`，或 `deploy-production.yml -f command=accept`。
   预览 workflow 按槽位排队，不会替换排队中的运行。生产 workflow 的写入共用一个并发组，新请求可以取代尚未开始的运行：
-  运行生产 `accept` 前按 [Daily 第 1 步](../deliver/DAILY.md#每日一轮)的命令核对，有进行中或排队的写入时不运行，该 AC 记为未就绪。
+  运行生产 `accept` 前按 [Daily 验收轮第 1 步](../deliver/DAILY.md#验收轮)的命令核对，有进行中或排队的写入时不运行，该 AC 记为未就绪。
 - 签收前用本次验收回执记录的 source SHA 与 Helm revision 重新核对第 2 步的所需提交；验收开始前槽位或生产已换成不包含
   所需提交的版本时，该 AC 记为未就绪，不算通过或失败。
 - 需要用户本人登录或扫码时，写清打开哪个页面、做哪一步，交回主会话。已关闭且带 `acceptance:pending` 的 Issue 由 Daily 验收会话
