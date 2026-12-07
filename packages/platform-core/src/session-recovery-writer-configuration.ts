@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { SessionSandboxReserveWorkloadV1 } from "./session-sandbox-reserves.js";
 import type { WorkloadExecutionCapacityV1 } from "./workload-resource-configuration.js";
 
 export type SessionRecoveryWriterTemplateV1 = {
@@ -11,7 +12,9 @@ export type SessionRecoveryWriterTemplateV1 = {
 export type SessionRecoveryReserveWriterStateV1 = {
 	accepting: boolean;
 	heldClaimSha256?: string;
+	createAttemptSha256?: string;
 	independentCodexExecutor?: boolean;
+	workload?: SessionSandboxReserveWorkloadV1;
 };
 
 /** Match a live loop to the exact delivery without persisting its raw resource ID. */

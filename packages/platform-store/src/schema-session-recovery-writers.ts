@@ -5,7 +5,6 @@ import {
 	boolean,
 	check,
 	index,
-	integer,
 	jsonb,
 	text,
 	timestamp,
@@ -16,17 +15,14 @@ import { platformSchema } from "./schema-common.js";
 export const sessionRecoveryWriterObservations = platformSchema.table(
 	"session_recovery_writer_observations",
 	{
-		connectionId: uuid("connection_id").primaryKey(),
+		storeId: uuid("store_id").primaryKey(),
 		processId: uuid("process_id").notNull(),
+		publicationId: uuid("publication_id").notNull(),
 		podUid: uuid("pod_uid").notNull(),
 		component: text("component").notNull(),
 		leaseOwner: uuid("lease_owner"),
 		configurationSha256: text("configuration_sha256").notNull(),
 		scopedConfigurationSha256: text("scoped_configuration_sha256"),
-		backendPid: integer("backend_pid").notNull(),
-		backendStartedAt: timestamp("backend_started_at", {
-			withTimezone: true,
-		}).notNull(),
 		accepting: boolean("accepting").notNull(),
 		continuing: boolean("continuing").notNull(),
 		conversationClaims: text("conversation_claims").array(),

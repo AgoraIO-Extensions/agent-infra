@@ -10,6 +10,7 @@ import {
 	type SessionSandboxReserveResourceKindV1,
 	type SessionSandboxResourceIdentityV1,
 	sessionSandboxReserveDigestV1,
+	standardSessionSandboxReserveFitsWorkloadV1,
 	standardSessionSandboxReserveSupportsDriverV1,
 } from "@agent-infra/platform-core";
 import type { SessionSandboxReserveWorkerClaimV1 } from "@agent-infra/platform-store";
@@ -28,7 +29,6 @@ import type { KubernetesWorkloadPolicyV1 } from "./kubernetes-runtime-adapter.js
 import {
 	agentAnnotation,
 	ownerLabel,
-	quantityRatio,
 	workloadResourceNameV1,
 } from "./kubernetes-runtime-comparison.js";
 import { createSessionReserveExecutorOperationsV1 } from "./session-reserve-executor-adapter.js";
@@ -190,35 +190,15 @@ function reserveResourceInput(
 		throw new WorkloadKubernetesError("conflict");
 	const policy = options.workload.policy;
 	if (
-		policy.namespace !== claim.profile.policy.namespace ||
 		options.workload.client.namespace !== policy.namespace ||
-		workloadResourceConfigurationHashV1(policy) !==
-			claim.profile.policy.resourceConfigurationHash
+		!standardSessionSandboxReserveFitsWorkloadV1(
+			claim.profile,
+			reserveWorkloadResources(policy),
+		)
 	) {
 		throw new WorkloadKubernetesError("policy");
 	}
 	workloadEgressRulesV1(reserveEgressPolicy(policy));
-	const costs = [
-		[claim.profile.resources.cpuMillis, policy.resources.limits.cpu, 1000],
-		[claim.profile.resources.memoryBytes, policy.resources.limits.memory, 1],
-		[
-			claim.profile.resources.storageBytes,
-			claim.profile.policy.workspaceCheckpoint
-				? String(claim.profile.policy.workspaceCheckpoint.volumeBytes)
-				: policy.storageSize,
-			1,
-		],
-	] as const;
-	for (const [budget, quantity, scale] of costs) {
-		const ratio = quantityRatio(quantity);
-		if (
-			!Number.isSafeInteger(budget) ||
-			budget < 1 ||
-			!ratio ||
-			BigInt(budget) * ratio[1] < ratio[0] * BigInt(scale)
-		)
-			throw new WorkloadKubernetesError("policy");
-	}
 	const projection = validateRuntimeModelProjectionV4(claim.modelProjection);
 	const template = projection.standardTemplateBinding;
 	if (
@@ -268,6 +248,16 @@ function reserveResourceInput(
 	if (claim.profile.maintenanceView && !resources.maintenanceView)
 		throw new WorkloadKubernetesError("policy");
 	return { ...resources, maintenanceView: claim.profile.maintenanceView };
+}
+
+function reserveWorkloadResources(policy: KubernetesWorkloadPolicyV1) {
+	return {
+		namespace: policy.namespace,
+		resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+		cpuLimit: policy.resources.limits.cpu,
+		memoryLimit: policy.resources.limits.memory,
+		storageSize: policy.storageSize,
+	};
 }
 
 export function createSessionSandboxReserveResourceInputV1(
@@ -529,6 +519,9 @@ function assembleReserveAdapter(
 			recoveryPolicy: {
 				independentCodexExecutor:
 					options.workload.policy.codexSessionExecutor !== undefined,
+				...(client.namespace === options.workload.policy.namespace && {
+					workload: reserveWorkloadResources(options.workload.policy),
+				}),
 			},
 		}),
 		render,
@@ -538,6 +531,7 @@ function assembleReserveAdapter(
 			claim: SessionSandboxReserveWorkerClaimV1,
 			object: KubernetesObject,
 			signal?: AbortSignal,
+			onDispatch?: () => void,
 		): Promise<KubernetesObject> {
 			signal?.throwIfAborted();
 			identityClaim(claim);
@@ -567,6 +561,8 @@ function assembleReserveAdapter(
 				throw new WorkloadKubernetesError("conflict");
 			if (expected.kind === "Pod" && inputFor(claim).maintenanceView)
 				await options.workload.maintenanceViews?.reserve(claim.agentId);
+			signal?.throwIfAborted();
+			onDispatch?.();
 			const result = await client.create(expected);
 			// Keep the actual response available even if cancellation follows it;
 			// controller must commit the original write outcome before stopping.

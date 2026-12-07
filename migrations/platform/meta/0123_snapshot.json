@@ -9010,14 +9010,20 @@
       "name": "session_recovery_writer_observations",
       "schema": "platform",
       "columns": {
-        "connection_id": {
-          "name": "connection_id",
+        "store_id": {
+          "name": "store_id",
           "type": "uuid",
           "primaryKey": true,
           "notNull": true
         },
         "process_id": {
           "name": "process_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "publication_id": {
+          "name": "publication_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
@@ -9051,18 +9057,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
-        },
-        "backend_pid": {
-          "name": "backend_pid",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "backend_started_at": {
-          "name": "backend_started_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
         },
         "accepting": {
           "name": "accepting",

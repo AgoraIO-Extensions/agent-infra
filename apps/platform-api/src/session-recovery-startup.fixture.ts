@@ -8,12 +8,116 @@ import {
 	sessionRecoveryArtifactNameV1,
 	sessionRecoveryWriterArtifactNameV1,
 } from "@agent-infra/contracts/pilot";
-import type {
-	WorkloadExecutionCapacityV1,
-	WorkloadResourceConfigurationV1,
+import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
+import {
+	createFakeModelCatalogAdapterV1,
+	projectRuntimeModelConfigurationV4,
+} from "@agent-infra/model-catalog";
+import {
+	decodeAgentConfigurationRecordV3,
+	type WorkloadExecutionCapacityV1,
+	type WorkloadResourceConfigurationV1,
 } from "@agent-infra/platform-core";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import type postgres from "postgres";
 import { z } from "zod";
+import { catalogFixture } from "../../../packages/model-catalog/src/catalog.fixture.js";
+import { workloadDesiredFixture } from "../../platform-worker/src/kubernetes.fixture.js";
+
+export const recoveryReserveAgentId = "recovery-reserve-agent";
+
+export async function seedStartupRecoveryReserve(
+	pg: postgres.Sql,
+	capacity: WorkloadExecutionCapacityV1,
+) {
+	const agentId = recoveryReserveAgentId;
+	const { imageDigest } = capacity;
+	const binding = {
+		templateId: "codex",
+		imageDigest,
+		driver: "codex" as const,
+		protocol: "openai-responses-v1" as const,
+	};
+	const configuration = decodeAgentConfigurationRecordV3({
+		schemaVersion: 3,
+		agentId,
+		revision: 1,
+		source: {
+			kind: "standard",
+			templateId: "codex",
+			imageDigest,
+			admissionRevision: "admitted",
+			allowedEnvironmentKeys: [],
+			allowedSecretKeys: [],
+			platformManagedKeys: [],
+			connectionEnabled: false,
+		},
+		modelConfiguration: {
+			catalogRevision: "catalog-a",
+			options: [
+				{
+					optionId: "primary",
+					endpointId: "endpoint-a",
+					modelId: "model-a",
+					reasoningLevels: ["high"],
+				},
+			],
+			defaultOptionId: "primary",
+			defaultReasoningLevel: "high",
+		},
+		environment: [],
+		secrets: [],
+		channels: [],
+		channelRevision: "channels-a",
+	});
+	const modelProjection = await projectRuntimeModelConfigurationV4({
+		configuration,
+		standardTemplateBinding: binding,
+		catalog: createFakeModelCatalogAdapterV1(catalogFixture()),
+		signal: AbortSignal.timeout(1000),
+	});
+	const desired = workloadDesiredFixture(1, agentId, "internal-only");
+	const deployment = validateAgentWorkloadDesiredV1({
+		...desired,
+		imageDigest,
+		registryAdmission: {
+			...desired.registryAdmission,
+			immutableDigest: imageDigest,
+			policyEvidence: {
+				...desired.registryAdmission.policyEvidence,
+				imageDigest,
+			},
+		},
+	});
+	const version = {
+		configuration,
+		deployment,
+		modelProjection,
+		executionCapacity: capacity,
+	};
+	const state = {
+		schemaVersion: 1,
+		agentId,
+		sourceConfigurationRevision: 1,
+		sourceLifecycleRevision: 1,
+		revision: 1,
+		fence: 1,
+		phase: "ready",
+		candidate: version,
+		verified: version,
+		verifiedRevision: 1,
+		identity: { uid: "workload-reserve-fixture", generation: 1 },
+		rollback: false,
+		failureCode: null,
+		attempts: 0,
+	};
+	await pg`insert into platform.agents(id,current_configuration_revision,authorization_revision) values(${agentId},1,'agent-1')`;
+	await pg`insert into platform.agent_configuration_revisions(agent_id,revision,runtime_revision,source_reference,created_at,configuration) values(${agentId},1,1,'codex',now(),${pg.json(configuration as unknown as postgres.JSONValue)})`;
+	await pg`insert into platform.agent_applications(id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,desired_state,service_availability,workload_revision,fence) values('application-reserve-fixture',${agentId},'fixture-owner','Agent','Synthetic','available','trace','request',now(),1,1,'running','ready',1,1)`;
+	await pg`insert into platform.agent_owners(agent_id,owner_id,created_at) values(${agentId},'fixture-owner',now())`;
+	await pg`insert into platform.workload_reconciliations(agent_id,revision,state,next_attempt_at) values(${agentId},1,${pg.json(state as unknown as postgres.JSONValue)},now())`;
+	return binding;
+}
 
 const manifest = z.looseObject({
 	kind: z.string(),
@@ -97,6 +201,12 @@ export async function createStartupRecoveryFixture(
 	podUids: readonly [string, string],
 	policy: WorkloadResourceConfigurationV1,
 	profiles: readonly WorkloadExecutionCapacityV1[],
+	reserveBinding?: {
+		imageDigest: string;
+		templateId: string;
+		driver: string;
+		protocol: string;
+	},
 ) {
 	const [current] = profiles;
 	if (!current) throw new Error("Missing fixture capacity");
@@ -121,6 +231,16 @@ export async function createStartupRecoveryFixture(
 			imageDigest: current.imageDigest,
 			compute: "eci",
 		},
+		...(reserveBinding
+			? [
+					{
+						resourceConfigurationHash: current.resourceConfigurationHash,
+						sourceSha: deployed.sourceSha,
+						imageDigest: reserveBinding.imageDigest,
+						compute: "eci",
+					},
+				]
+			: []),
 	];
 	const plan = SessionRecoveryPlanV1Schema.parse({
 		run: "101",
@@ -272,7 +392,11 @@ export async function createStartupRecoveryFixture(
 				},
 			},
 			plan.bindings,
-			{ ...policy, profiles, templateModelBindings: [] },
+			{
+				...policy,
+				profiles,
+				templateModelBindings: reserveBinding ? [reserveBinding] : [],
+			},
 		);
 	const installation = JSON.stringify(
 		SessionRecoveryInstallationMaterialV1Schema.parse({

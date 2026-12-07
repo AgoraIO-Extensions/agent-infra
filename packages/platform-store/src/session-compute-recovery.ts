@@ -137,8 +137,8 @@ function project(
 	return { result: { ...binding, allocation, writer }, seen };
 }
 
-/** Keep postgres fragments lazy and cancel nested snapshot queries when they execute. */
-function cancellableRecoverySnapshot(
+/** Keep postgres fragments lazy and stop awaiting at the request deadline. */
+function boundedRecoverySnapshot(
 	transaction: postgres.TransactionSql,
 	signal: AbortSignal,
 ) {
@@ -157,10 +157,7 @@ function cancellableRecoverySnapshot(
 				const work = new Promise(
 					(resolve, reject) => void original(resolve, reject),
 				);
-				return waitForRecoveryOperationV1(
-					Object.assign(work, { cancel: () => query.cancel() }),
-					signal,
-				).then(complete, fail);
+				return waitForRecoveryOperationV1(work, signal).then(complete, fail);
 			},
 		});
 		return query;
@@ -192,11 +189,13 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 			writers: WriterReadback,
 			callerSignal?: AbortSignal,
 		) {
+			if (client.options.host.length !== 1)
+				throw new Error("RECOVERY_WRITER_DATABASE_UNCERTAIN");
 			const timeout = AbortSignal.timeout(8_000);
 			const signal = callerSignal
 				? AbortSignal.any([callerSignal, timeout])
 				: timeout;
-			const run = <T>(work: PromiseLike<T> & { cancel?(): unknown }) =>
+			const run = <T>(work: PromiseLike<T>) =>
 				waitForRecoveryOperationV1(work, signal);
 			const uids = writers.pods.map(({ podUid }) => podUid);
 			const matchWriters = (
@@ -226,11 +225,18 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 					// outside the final snapshot to observe later commits.
 					for (;;) {
 						signal?.throwIfAborted();
-						const rows = await readSessionRecoveryWriterObservationsV1(
-							client,
-							uids,
-							cutoff,
-							signal,
+						const observedAfter = cutoff;
+						const rows = await run(
+							client.begin("read only", async (tx) => {
+								signal.throwIfAborted();
+								await tx`set local statement_timeout = '2000ms'`;
+								return readSessionRecoveryWriterObservationsV1(
+									tx,
+									uids,
+									observedAfter,
+									signal,
+								);
+							}),
 						);
 						if (
 							matchWriters(rows).length === uids.length ||
@@ -246,7 +252,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 					"isolation level repeatable read read only",
 					async (transaction) => {
 						signal.throwIfAborted();
-						const tx = cancellableRecoverySnapshot(transaction, signal);
+						const tx = boundedRecoverySnapshot(transaction, signal);
 						await run(tx`set local statement_timeout = '2000ms'`);
 						const [snapshot] = await run(tx<{ observed_at: Date }[]>`
 					select date_trunc('milliseconds', transaction_timestamp()) +
@@ -286,8 +292,10 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 												? accepting
 												: reserveState?.accepting === true,
 										heldClaimSha256: reserveState?.heldClaimSha256,
+										createAttemptSha256: reserveState?.createAttemptSha256,
 										independentCodexExecutor:
 											reserveState?.independentCodexExecutor,
+										workload: reserveState?.workload,
 										leaseOwner,
 										workspaceCheckpointProfile,
 										directory: directory && {
@@ -534,6 +542,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 									confirmedClaims.set(fact.claim_item, [
 										selector.mode,
 										worker.processId,
+										worker.storeId,
 										current.resourceFence,
 										current.deliveryFence,
 										current.policy.configurationRevision,

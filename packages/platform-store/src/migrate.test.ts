@@ -1052,6 +1052,7 @@ describe("Platform PostgreSQL migration foundation", () => {
 			// The §13.5.1 exception pins and their receipts hold only non-secret Principal ids
 			// and the Host's candidate facts; the §13.5.6 install permits hold only
 			// references, digests, the non-secret binding and their expiry.
+			// Recovery observations use Store and publication IDs. No connection identity is stored.
 			expect(forbiddenObjects.map((row) => row.object_name).sort()).toEqual([
 				"api_credential_delivery_grants",
 				"connection_association_generations",
@@ -3752,15 +3753,14 @@ describe("published Relay authority migration", () => {
 			const recoveryTable = "session_recovery_writer_observations";
 			expectedDelta.columns.push(
 				...[
-					"connection_id",
+					"store_id",
 					"process_id",
+					"publication_id",
 					"pod_uid",
 					"component",
 					"lease_owner",
 					"configuration_sha256",
 					"scoped_configuration_sha256",
-					"backend_pid",
-					"backend_started_at",
 					"accepting",
 					"continuing",
 					"conversation_claims",

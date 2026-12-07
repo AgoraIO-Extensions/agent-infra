@@ -3,7 +3,6 @@ import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
 	copyFile,
-	mkdir,
 	mkdtemp,
 	readdir,
 	readFile,
@@ -23,7 +22,10 @@ import {
 	type SessionSandboxReserveConfigurationV1,
 	workloadResourceConfigurationHashV1,
 } from "@agent-infra/platform-core";
-import { migratePlatformDatabase } from "@agent-infra/platform-store";
+import {
+	migratePlatformDatabase,
+	PostgresSessionSandboxReserveStoreV1,
+} from "@agent-infra/platform-store";
 import postgres from "postgres";
 import { expect, it, vi } from "vitest";
 import { parseAllDocuments } from "yaml";
@@ -36,16 +38,21 @@ import {
 } from "./index.js";
 import {
 	createStartupRecoveryFixture,
+	recoveryReserveAgentId,
 	renderedRecoveryDeployment,
 	renderedRecoverySecretValue,
+	seedStartupRecoveryReserve,
 	startupRecoveryManifests,
 } from "./session-recovery-startup.fixture.js";
 
 const command = promisify(execFile);
 
-async function readFromRenderedProductionProxy(
+async function withRenderedProductionProxy(
 	folder: string,
 	apiPort: number,
+	exercise: (
+		post: () => Promise<{ status: number; body: string }>,
+	) => Promise<void>,
 	fixture: { body: string; token: string },
 ) {
 	const instance = `agent-infra-recovery-proxy-${randomUUID()}`;
@@ -65,11 +72,10 @@ async function readFromRenderedProductionProxy(
 		process.platform === "darwin"
 			? "host.lima.internal"
 			: "host.docker.internal";
-	const certFolder = join(folder, "tls");
+	const certFolder = await mkdtemp(join(folder, "tls-"));
 	const docker = (args: string[]) =>
 		command("docker", args, { timeout: 35_000 });
 	try {
-		await mkdir(certFolder);
 		await command("openssl", [
 			"req",
 			"-x509",
@@ -167,19 +173,21 @@ async function readFromRenderedProductionProxy(
 				outgoing.once("error", reject);
 				outgoing.end(fixture.body);
 			});
-		for (let i = 0; i < 10; i++) {
-			const response = await post().catch(() => undefined);
-			if (response?.status) return response;
-			await delay(150);
-		}
-		throw new Error("The rendered 8444 proxy did not become reachable");
+		await exercise(async () => {
+			for (let i = 0; i < 10; i++) {
+				const response = await post().catch(() => undefined);
+				if (response?.status) return response;
+				await delay(150);
+			}
+			throw new Error("The rendered 8444 proxy did not become reachable");
+		});
 	} finally {
 		await docker(["rm", "--force", instance]).catch(() => {});
 		await new Promise<void>((resolve) => bridge.close(() => resolve()));
 	}
 }
 
-it("withdraws writer acceptance without treating a draining read as an active write", async () => {
+it("distinguishes reserve preparation and original CREATE through the production TLS read", async () => {
 	const database = await startPostgresTestDatabase(
 		"session-recovery-api-startup",
 	);
@@ -190,7 +198,68 @@ it("withdraws writer acceptance without treating a draining read as an active wr
 	let pending: ReturnType<typeof request> | undefined;
 	let worker: ChildProcess | undefined;
 	let workerDirectory: string | undefined;
-	const kube = createServer((_incoming, outgoing) => {
+	const reserveRead = Promise.withResolvers<void>();
+	const releaseRead = Promise.withResolvers<void>();
+	const reserveCreate = Promise.withResolvers<void>();
+	const releaseCreate = Promise.withResolvers<void>();
+	const kubeRequests: string[] = [];
+	const kube = createServer(async (incoming, outgoing) => {
+		const url = new URL(incoming.url ?? "/", "http://fixture").pathname;
+		if (kubeRequests.length < 12)
+			kubeRequests.push(`${incoming.method} ${url}`);
+		if (incoming.method === "GET" && url === "/api/v1") {
+			outgoing.writeHead(200, { "content-type": "application/json" });
+			outgoing.end(
+				JSON.stringify({
+					apiVersion: "v1",
+					kind: "APIResourceList",
+					groupVersion: "v1",
+					resources: [
+						{
+							name: "persistentvolumeclaims",
+							namespaced: true,
+							kind: "PersistentVolumeClaim",
+							verbs: ["get", "create"],
+						},
+					],
+				}),
+			);
+			return;
+		}
+		if (incoming.method === "GET" && /\/sandbox-[0-9a-f-]{36}$/u.test(url)) {
+			reserveRead.resolve();
+			await releaseRead.promise;
+			outgoing.writeHead(404, { "content-type": "application/json" });
+			outgoing.end(
+				JSON.stringify({
+					apiVersion: "v1",
+					kind: "Status",
+					status: "Failure",
+					reason: "NotFound",
+					code: 404,
+				}),
+			);
+			return;
+		}
+		if (incoming.method === "POST" && url.endsWith("/persistentvolumeclaims")) {
+			let body = "";
+			for await (const chunk of incoming) body += chunk.toString();
+			const resource = JSON.parse(body);
+			reserveCreate.resolve();
+			await releaseCreate.promise;
+			outgoing.writeHead(201, { "content-type": "application/json" });
+			outgoing.end(
+				JSON.stringify({
+					...resource,
+					metadata: {
+						...resource.metadata,
+						uid: randomUUID(),
+						resourceVersion: "1",
+					},
+				}),
+			);
+			return;
+		}
 		outgoing.writeHead(200, { "content-type": "application/json" });
 		outgoing.end(
 			JSON.stringify({
@@ -207,6 +276,10 @@ it("withdraws writer acceptance without treating a draining read as an active wr
 		await pg`grant usage on schema platform to recovery_startup_app`;
 		await pg`grant select, insert, update, delete on all tables in schema platform to recovery_startup_app`;
 		await pg`grant usage on all sequences in schema platform to recovery_startup_app`;
+		await pg`create function platform.test_assert_recovery_writer_role() returns trigger language plpgsql as
+			'begin if current_user <> ''recovery_startup_app'' then raise exception ''Unexpected recovery writer role''; end if; return new; end'`;
+		await pg`create trigger test_assert_recovery_writer_role before insert or update on platform.session_recovery_writer_observations
+			for each row execute function platform.test_assert_recovery_writer_role()`;
 		const appDatabase = new URL(database.databaseUrl);
 		appDatabase.username = "recovery_startup_app";
 		appDatabase.password = "test-only-startup";
@@ -248,7 +321,12 @@ export const apiInput = {
 				apiVersion: "v1",
 				kind: "Config",
 				"current-context": "test",
-				clusters: [{ name: "test", cluster: { server } }],
+				clusters: [
+					{
+						name: "test",
+						cluster: { server, "insecure-skip-tls-verify": true },
+					},
+				],
 				users: [{ name: "worker", user: { token: "controlled-fixture" } }],
 				contexts: [
 					{
@@ -294,33 +372,64 @@ export const apiInput = {
 				conformanceEvidenceHash: "b".repeat(64),
 			},
 		];
+		const [current] = profiles;
+		if (!current) throw new Error("Missing current capacity");
+		const reserveTemplate = await seedStartupRecoveryReserve(pg, {
+			...current,
+			imageDigest: `sha256:${"d".repeat(64)}`,
+		});
 		const workerConfiguration = `
 import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 export const signing = { workerId: "worker-transport", issuer:"worker-platform", keyId:"worker-key", privateKey:createPrivateKey(${JSON.stringify(signingPem)}) };
-export const serviceToken = "synthetic-runtime-token";
+export const serviceToken = "f".repeat(43);
 export const directory = { resolveUser: async () => null };
 export const workloadInput = {
 	policy: JSON.parse(readFileSync(new URL("./session-capacity.json", import.meta.url), "utf8")), kubernetes:{mode:"kubeconfig",path:${JSON.stringify(kubeconfig)},context:"test",expectedServer:${JSON.stringify(server)}},
 	registry:{endpoint:"https://registry.example.test",imageReferencePrefix:"registry.example.test",policy:{authorize:async()=>({status:"rejected"})}},
-	admissionPolicyRef:"policy",registrySubjectRef:"worker",templateModelBindings:[],executionCapacityProfiles:JSON.parse(readFileSync(new URL("./execution-capacity-profiles.json", import.meta.url), "utf8")).profiles,
+	admissionPolicyRef:"policy",registrySubjectRef:"worker",templateModelBindings:${JSON.stringify([reserveTemplate])},executionCapacityProfiles:JSON.parse(readFileSync(new URL("./execution-capacity-profiles.json", import.meta.url), "utf8")).profiles,
 	keyring:{keys:[{keyVersion:"key",privateKeyPkcs8DerBase64:${JSON.stringify(keyDer.toString("base64"))}}]},
 	modelCatalog:{load:async()=>({})},pollIntervalMs:100
 };`;
 		const databaseSecret = "agent-infra-platform-database";
+		const costs = {
+			cpuMillis: 100,
+			memoryBytes: 128 * 1024 ** 2,
+			storageBytes: 64 * 1024 ** 2,
+		};
 		const reserveConfiguration: SessionSandboxReserveConfigurationV1 = {
 			schemaVersion: 1,
-			enabled: false,
+			enabled: true,
 			revision: 1,
 			namespace: "agent-infra",
-			totalBudget: { cpuMillis: 1, memoryBytes: 1, storageBytes: 1 },
-			resourceCosts: [],
+			totalBudget: costs,
+			resourceCosts: [
+				{
+					resourceConfigurationHash: current.resourceConfigurationHash,
+					resources: costs,
+				},
+			],
 			maximumReserves: 1,
 			maximumConcurrentCreates: 1,
 			ttlMs: 60000,
 			cooldownMs: 1000,
 			failureBackoffMs: 1000,
-			profiles: [],
+			profiles: [
+				{
+					agentId: recoveryReserveAgentId,
+					templateId: reserveTemplate.templateId,
+					imageDigest: reserveTemplate.imageDigest,
+					resourceConfigurationHash: current.resourceConfigurationHash,
+					resources: costs,
+					storageConfigurationVersion: "storage-1",
+					networkPolicyVersion: "network-1",
+					signingConfigurationVersion: "signing-1",
+					transportConfigurationVersion: "transport-1",
+					connectionConfigurationVersion: "connection-1",
+					minimum: 0,
+					maximum: 1,
+				},
+			],
 		};
 		const encode = (value: unknown) =>
 			Buffer.from(JSON.stringify(value)).toString("base64");
@@ -404,6 +513,7 @@ export const workloadInput = {
 			[podUid, workerPod],
 			policy,
 			profiles,
+			reserveTemplate,
 		);
 		await writeFile(
 			join(folder, "session-compute-recovery.json"),
@@ -438,23 +548,28 @@ export const workloadInput = {
 			await writeFile(join(workerDirectory, key), work.value(key));
 		}
 		const errors: string[] = [];
-		worker = spawn(process.execPath, [join(workerDist, "index.mjs")], {
-			env: {
-				...process.env,
-				...work.environment,
-				PLATFORM_WORKER_NAMESPACE: "agent-infra",
-				PLATFORM_WORKER_SESSION_RESERVES_FILE: join(
-					workerDirectory,
-					"session-reserves.json",
-				),
-				PLATFORM_WORKER_DEPLOYMENT_MODULE: pathToFileURL(
-					join(workerDirectory, "deployment.mjs"),
-				).href,
-				PORT: "0",
+		const deployedWorker = spawn(
+			process.execPath,
+			[join(workerDist, "index.mjs")],
+			{
+				env: {
+					...process.env,
+					...work.environment,
+					PLATFORM_WORKER_NAMESPACE: "agent-infra",
+					PLATFORM_WORKER_SESSION_RESERVES_FILE: join(
+						workerDirectory,
+						"session-reserves.json",
+					),
+					PLATFORM_WORKER_DEPLOYMENT_MODULE: pathToFileURL(
+						join(workerDirectory, "deployment.mjs"),
+					).href,
+					PORT: "0",
+				},
+				stdio: ["ignore", "ignore", "pipe"],
 			},
-			stdio: ["ignore", "ignore", "pipe"],
-		});
-		worker.stderr?.on("data", (value) => {
+		);
+		worker = deployedWorker;
+		deployedWorker.stderr?.on("data", (value) => {
 			if (errors.length < 8) errors.push(String(value));
 		});
 		for (const [key, value] of Object.entries(api.environment))
@@ -488,38 +603,106 @@ export const workloadInput = {
 		const workerDeadline = performance.now() + 30_000;
 		while (
 			performance.now() < workerDeadline &&
-			worker.exitCode === null &&
+			deployedWorker.exitCode === null &&
 			!(await workerWitness())
 		)
 			await delay(100);
 		expect(await workerWitness(), errors.join("").slice(0, 2000)).toBe(true);
-		const clients = await pg<{ role: string; superuser: boolean }[]>`
-			select role.rolname as role, role.rolsuper as superuser
-			from platform.session_recovery_writer_observations as writer
-			join pg_stat_activity as backend on backend.pid = writer.backend_pid
-			join pg_roles as role on role.oid = backend.usesysid
-			where writer.pod_uid in (${podUid}, ${workerPod}) order by writer.component`;
-		expect(clients).toEqual(
-			Array.from({ length: 2 }, () => ({
-				role: "recovery_startup_app",
-				superuser: false,
-			})),
-		);
-		const response = await readFromRenderedProductionProxy(
+		await withRenderedProductionProxy(
 			folder,
 			port.port,
+			async (post) => {
+				const reserveStore = new PostgresSessionSandboxReserveStoreV1({
+					databaseUrl: appDatabase.toString(),
+					configuration: reserveConfiguration,
+				});
+				let sandboxId: string | null;
+				try {
+					sandboxId = await reserveStore.prepare(recoveryReserveAgentId);
+				} finally {
+					await reserveStore.close();
+				}
+				if (!sandboxId)
+					throw new Error("Fixture Agent did not qualify for a reserve");
+				try {
+					await Promise.race([
+						reserveRead.promise,
+						delay(10_000).then(() => {
+							throw new Error("Reserve never reached the real adapter read");
+						}),
+					]);
+				} catch (error) {
+					const [reserve] =
+						await pg`select status, delivery_fence::text, jsonb_array_length(operations) as attempts
+						from platform.session_sandbox_reserves where sandbox_id = ${sandboxId}`;
+					throw new Error(
+						`Reserve did not reach read phase: ${JSON.stringify(reserve)} ${kubeRequests.join(", ")} ${errors.join("").slice(0, 2000)}`,
+						{ cause: error },
+					);
+				}
+				const response = await post();
+				expect(response.status, response.body).toBe(200);
+				const projection = SessionRecoveryProjectionV1Schema.parse(
+					JSON.parse(response.body),
+				);
+				expect(
+					projection.bindings.map(({ allocation, writer }) => [
+						allocation,
+						writer,
+					]),
+				).toEqual([
+					["absent", "absent"],
+					["absent", "present"],
+					["absent", "unknown"],
+				]);
+				releaseRead.resolve();
+				await Promise.race([
+					reserveCreate.promise,
+					delay(10_000).then(() => {
+						throw new Error("Reserve never sent the actual CREATE");
+					}),
+				]);
+				expect(deployedWorker.kill("SIGTERM")).toBe(true);
+				await vi.waitFor(
+					async () => {
+						const [row] = await pg`select reserve_state as state
+				from platform.session_recovery_writer_observations where pod_uid = ${workerPod}`;
+						expect(row?.state).toMatchObject({
+							accepting: false,
+							createAttemptSha256: expect.stringMatching(/^[0-9a-f]{64}$/u),
+						});
+					},
+					{ timeout: 5_000, interval: 100 },
+				);
+				const drainingResponse = await post();
+				expect(drainingResponse.status, drainingResponse.body).toBe(200);
+				const draining = SessionRecoveryProjectionV1Schema.parse(
+					JSON.parse(drainingResponse.body),
+				);
+				expect(
+					draining.bindings.find(
+						(entry) => entry.imageDigest === reserveTemplate.imageDigest,
+					),
+				).toMatchObject({
+					allocation: "absent",
+					writer: "present",
+				});
+				releaseCreate.resolve();
+				await vi.waitFor(
+					async () => {
+						const [receipt] =
+							await pg`select operations->0->>'writeCompletion' as completion,
+				operations->0->>'status' as status from platform.session_sandbox_reserves where sandbox_id = ${sandboxId}`;
+						expect(receipt).toEqual({
+							completion: "response",
+							status: "confirmed",
+						});
+					},
+					{ timeout: 5_000, interval: 100 },
+				);
+			},
 			fixture,
 		);
-		expect(response.status, response.body).toBe(200);
-		const projection = SessionRecoveryProjectionV1Schema.parse(
-			JSON.parse(response.body),
-		);
-		expect(
-			projection.bindings.map(({ allocation, writer }) => [allocation, writer]),
-		).toEqual([
-			["absent", "absent"],
-			["absent", "present"],
-		]);
 		const entered = once(app.server, "request", {
 			signal: AbortSignal.timeout(3_000),
 		});
@@ -547,6 +730,8 @@ export const workloadInput = {
 			continuing: false,
 		});
 	} finally {
+		releaseRead.resolve();
+		releaseCreate.resolve();
 		pending?.destroy();
 		if (cleanup) await Promise.race([cleanup().catch(() => {}), delay(5_000)]);
 		if (worker?.exitCode === null) {
@@ -565,4 +750,4 @@ export const workloadInput = {
 		await database.stop();
 		await rm(folder, { recursive: true, force: true });
 	}
-}, 80_000);
+}, 120_000);

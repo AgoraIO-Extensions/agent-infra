@@ -2846,7 +2846,9 @@ export class PostgresConversationExecutionTransactionV1
 		// Caller abort does not settle SQL reads; join them before closing their pool.
 		await Promise.allSettled([...this.#acceptedKeyReads]);
 		try {
-			await this.#client?.end();
+			// The API drains its listener before closing the Store. Bound native pool
+			// teardown even if the server never returns an observation COMMIT response.
+			await this.#client?.end({ timeout: 5 });
 		} catch {
 			unavailable();
 		}

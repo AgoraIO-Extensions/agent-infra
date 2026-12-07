@@ -550,6 +550,7 @@ describe("platform-core package surface", () => {
 			"snapshotAgentRuntimePresentationExpectationV1",
 			"snapshotApplicationFoundationWritePlanV1",
 			"snapshotApplicationRevisionWritePlanV1",
+			"standardSessionSandboxReserveFitsWorkloadV1",
 			"standardSessionSandboxReserveSupportsDriverV1",
 			"summarizeEvaluationExperimentV1",
 			"summarizeTaskFeedbackV1",

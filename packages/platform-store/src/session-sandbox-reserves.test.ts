@@ -115,6 +115,13 @@ const config: SessionSandboxReserveConfigurationV1 = {
 		},
 	],
 };
+const recoveryWorkload = {
+	namespace: config.namespace,
+	resourceConfigurationHash: resourceHash,
+	cpuLimit: "1",
+	memoryLimit: "1Ki",
+	storageSize: "2Ki",
+};
 const directory: TaskUserDirectoryV1 = {
 	async resolveUser(userId) {
 		return {
@@ -3477,7 +3484,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			totalBudget: { cpuMillis: 1, memoryBytes: 1, storageBytes: 1 },
 		};
 		const owner = randomUUID();
-		const read = (value: typeof enabled) =>
+		const read = (value: typeof enabled, workload = recoveryWorkload) =>
 			sql.begin("isolation level repeatable read read only", (tx) =>
 				readRecoveryReserveWriterV1(tx, {
 					namespace: value.namespace,
@@ -3485,12 +3492,22 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					resourceHash: profile.resourceConfigurationHash,
 					imageDigest: profile.imageDigest,
 					accepting: true,
+					workload,
 					independentCodexExecutor: false,
 					leaseOwner: owner,
 				}),
 			);
 		await reserves(enabled).applyConfiguration();
 		expect(await read(enabled)).toMatchObject({ kind: "refill", target: 1 });
+		for (const mismatch of [
+			{ resourceConfigurationHash: "f".repeat(64) },
+			{ cpuLimit: "1001m" },
+			{ memoryLimit: "1025" },
+			{ storageSize: "2049" },
+		])
+			expect(
+				await read(enabled, { ...recoveryWorkload, ...mismatch }),
+			).toBeUndefined();
 		await reserves(exhausted).applyConfiguration();
 		expect(await read(exhausted)).toBeUndefined();
 		expect(await reserves(exhausted).reconcileCapacity("agent")).toMatchObject({
@@ -3540,6 +3557,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					accepting: false,
 					heldClaimSha256,
 					independentCodexExecutor,
+					workload: recoveryWorkload,
 					leaseOwner: lease.leaseOwner,
 				}),
 			);
@@ -3916,9 +3934,10 @@ it("keeps an unresolved CREATE bound to its original reserve lease after another
 		leaseDurationMs: 30_000,
 	});
 	if (!original) throw new Error("Missing original lease");
+	const attemptId = randomUUID();
 	expect(
 		await store.recordIntent(original, {
-			attemptId: randomUUID(),
+			attemptId,
 			operation: "create",
 			kind: "PersistentVolumeClaim",
 			name: `sandbox-${sandboxId}`,
@@ -3935,15 +3954,20 @@ it("keeps an unresolved CREATE bound to its original reserve lease after another
 				resourceHash: profile.resourceConfigurationHash,
 				imageDigest: profile.imageDigest,
 				accepting: false,
+				createAttemptSha256: sessionRecoveryClaimSha256V1(
+					attemptId,
+					claim.deliveryFence,
+				),
 				heldClaimSha256: sessionRecoveryClaimSha256V1(
 					sandboxId,
 					claim.deliveryFence,
 				),
 				independentCodexExecutor: false,
+				workload: recoveryWorkload,
 				leaseOwner: claim.leaseOwner,
 			}),
 		);
-	expect(await read(original)).toMatchObject({ kind: "reserve-lease" });
+	expect(await read(original)).toMatchObject({ kind: "reserve-create" });
 	await sql`update platform.session_sandbox_reserves set lease_expires_at = clock_timestamp() - interval '1 second' where sandbox_id = ${sandboxId}`;
 	const replacement = await store.claimLease({
 		sandboxId,
@@ -3953,6 +3977,22 @@ it("keeps an unresolved CREATE bound to its original reserve lease after another
 	if (!replacement) throw new Error("Missing replacement lease");
 	expect(replacement.deliveryFence).toBeGreaterThan(original.deliveryFence);
 	expect(await read(replacement)).toBeUndefined();
+	await store.retire(sandboxId);
+	expect(await read(original)).toMatchObject({ kind: "reserve-create" });
+	expect(
+		await store.recordCreateResponse(original, {
+			attemptId,
+			response: "created",
+			resource: {
+				kind: "PersistentVolumeClaim",
+				namespace: config.namespace,
+				name: `sandbox-${sandboxId}`,
+				uid: randomUUID(),
+				resourceVersion: "1",
+			},
+		}),
+	).toBe(true);
+	expect(await read(original)).toBeUndefined();
 });
 
 it("keeps a Session write in its witness while the actual COMMIT is waiting", async () => {

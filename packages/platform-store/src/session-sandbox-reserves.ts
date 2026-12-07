@@ -32,6 +32,7 @@ import {
 	type SessionSandboxReserveProfileV1,
 	type SessionSandboxReserveProjectionWriteV1,
 	type SessionSandboxReserveStatusV1,
+	type SessionSandboxReserveWorkloadV1,
 	type SessionSandboxResourceBudgetV1,
 	type SessionSandboxResourceIdentityV1,
 	type SessionSandboxVerifiedPolicyV1,
@@ -46,6 +47,7 @@ import {
 	sessionSandboxReserveRefV1,
 	sessionSandboxReserveResourceKindsV1,
 	sessionSandboxReserveTargetV1,
+	standardSessionSandboxReserveFitsWorkloadV1,
 	standardSessionSandboxReserveSupportsDriverV1,
 	type TaskUserDirectoryV1,
 	transitionExecutorInstanceV2,
@@ -1094,12 +1096,40 @@ export async function readRecoveryReserveWriterV1(
 		imageDigest: string;
 		accepting: boolean;
 		heldClaimSha256?: string;
+		createAttemptSha256?: string;
 		independentCodexExecutor?: boolean;
+		workload?: SessionSandboxReserveWorkloadV1;
 		leaseOwner: string | null;
 		workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 		directory?: TaskUserDirectoryV1;
 	},
 ) {
+	if (input.leaseOwner && input.createAttemptSha256) {
+		// A late response is authorized by its durable original attempt, including after takeover or retirement.
+		const attempts = await tx<
+			{ profile_digest: string; attempt_id: string; fence: string }[]
+		>`
+			select r.profile_digest, op->>'attemptId' as attempt_id, op#>>'{writer,fence}' as fence
+			from platform.session_sandbox_reserves r cross join lateral jsonb_array_elements(r.operations) op
+			where r.namespace = ${input.namespace} and r.retired_at is null
+			and r.status in ('preparing','unknown','retiring')
+			and r.profile#>>'{policy,resourceConfigurationHash}' = ${input.resourceHash}
+			and r.profile#>>'{policy,imageDigest}' = ${input.imageDigest}
+			and op->>'operation' = 'create' and op->>'writeCompletion' = 'pending'
+			and op->>'status' in ('pending','unknown') and op#>>'{writer,owner}' = ${input.leaseOwner}
+			order by r.updated_at desc, r.sandbox_id, op->>'attemptId' limit 64`;
+		const original = attempts.find(
+			({ attempt_id, fence }) =>
+				sessionRecoveryClaimSha256V1(attempt_id, fence) ===
+				input.createAttemptSha256,
+		);
+		if (original)
+			return {
+				kind: "reserve-create",
+				profileDigest: original.profile_digest,
+				attemptSha256: input.createAttemptSha256,
+			};
+	}
 	const [row] = await tx<{ configuration: StoredReservePolicy }[]>`
 		select configuration from platform.session_sandbox_budgets where namespace = ${input.namespace}`;
 	if (!row) return undefined;
@@ -1143,6 +1173,11 @@ export async function readRecoveryReserveWriterV1(
 			continue;
 		}
 		if (
+			!input.workload ||
+			!standardSessionSandboxReserveFitsWorkloadV1(
+				current.profile,
+				input.workload,
+			) ||
 			input.independentCodexExecutor === undefined ||
 			!standardSessionSandboxReserveSupportsDriverV1(
 				current.modelProjection.standardTemplateBinding?.driver,
@@ -1157,40 +1192,30 @@ export async function readRecoveryReserveWriterV1(
 				delivery_fence: string;
 				lease_owner: string | null;
 				due: boolean;
-				operations: SessionSandboxReserveOperationV1[];
 			}[]
 		>`
-			select sandbox_id, delivery_fence::text, lease_owner, operations,
+			select sandbox_id, delivery_fence::text, lease_owner,
 				(lease_expires_at is null or lease_expires_at <= transaction_timestamp()) as due
 			from platform.session_sandbox_reserves where
 			agent_id = ${profile.agentId} and profile_digest = ${current.profile.digest} and namespace = ${policy.namespace}
 			and retired_at is null and status = 'preparing' and expires_at > transaction_timestamp()
 			and executor_startup is null
-			and not exists (select 1 from jsonb_array_elements(operations) op
-				where op->>'operation' = 'create' and op->>'status' = 'rejected')
-			and ((${input.accepting} and (lease_expires_at is null or lease_expires_at <= transaction_timestamp())
-				and not exists (select 1 from jsonb_array_elements(operations) op
-					where op->>'operation' = 'create'
-						and (op->>'writeCompletion' is distinct from 'response' or op->>'status' is distinct from 'confirmed')))
+			and not exists (select 1 from jsonb_array_elements(operations) op where
+				op->>'operation' = 'create' and (op->>'writeCompletion' is distinct from 'response' or op->>'status' is distinct from 'confirmed'))
+			and ((${input.accepting} and (lease_expires_at is null or lease_expires_at <= transaction_timestamp()))
 				or (${Boolean(input.heldClaimSha256)} and lease_owner = ${input.leaseOwner} and delivery_fence > 0
-					and lease_expires_at > transaction_timestamp())) order by sandbox_id limit 64`;
-		const lease = leases.find((candidate) => {
-			if (candidate.due) return true;
-			if (
+					and lease_expires_at > transaction_timestamp() and
+					jsonb_array_length(operations) = ${sessionSandboxReserveResourceKindsV1.length}::integer -
+					(case when jsonb_typeof(profile#>'{policy,workspaceCheckpoint}') = 'object' then 1 else 0 end)))
+			order by sandbox_id limit 64`;
+		const lease = leases.find(
+			(candidate) =>
+				candidate.due ||
 				sessionRecoveryClaimSha256V1(
 					candidate.sandbox_id,
 					candidate.delivery_fence,
-				) !== input.heldClaimSha256
-			)
-				return false;
-			return candidate.operations.every(
-				(operation) =>
-					operation.operation !== "create" ||
-					operation.writeCompletion === "response" ||
-					(operation.writer.owner === candidate.lease_owner &&
-						String(operation.writer.fence) === candidate.delivery_fence),
-			);
-		});
+				) === input.heldClaimSha256,
+		);
 		if (lease)
 			return {
 				kind: "reserve-lease",
