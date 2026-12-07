@@ -1,6 +1,6 @@
 ---
 name: release
-description: 把 agent-infra 发布到预览槽位或生产。用于判断是否部署、执行部署、排查部署卡点，以及记录一次部署覆盖了哪些 Issue。发布 Agent 收到「等待部署」的 Issue 或 PR 时使用。
+description: 把 agent-infra 发布到预览槽位或生产。用于判断是否部署、执行部署、排查部署卡点，以及记录一次部署覆盖了哪些 Issue。发布 Agent 收到「等待部署」的 Issue 或 PR、「Daily 生产发版 <提交>」或紧急修复的派单时使用。
 ---
 
 # 发布
@@ -22,7 +22,10 @@ node scripts/dev-agents/state.mjs blocker list
 - `queued` 或 `running`：不触发、不取消、不重跑。给在等的 Issue 记一条
   `state.mjs log <issue> "等待 <目标> 下一次部署" --agent releaser`，交回主会话。
 - `chain-failed`：执行 `state.mjs blocker open deploy-<目标> --agent releaser --issue <派你来的 Issue>`；部署链失败由巡检通知派你的主会话。返回 `investigate: false` 说明已有人在查，登记后交回；否则进入第 3 步。
-- `idle` 且有未部署的已合入 PR：进入第 4 步。
+- 派单是「Daily 生产发版 <提交>」：生产为 `idle` 时进入第 4 步，为该提交发版。部署链失败时按 `chain-failed` 处理，登记卡点不带 `--issue`。
+- 生产只在收到「Daily 生产发版」或写明原因的紧急修复（生产故障、安全问题、修复阻塞 Daily 发版的部署链）时部署；其他生产部署请求
+  给在等的 Issue 记一条 `state.mjs log <issue> "等 Daily 发版" --agent releaser`，交回主会话。
+- 预览 `idle` 且有未部署的已合入 PR，或生产收到上一条允许的派单：进入第 4 步。
 - 最近一次写入成功且还有 Issue 在等：进入第 5 步。
 - 主会话为交付物本身是现场操作的 Issue 派来一个具体写操作（例如回滚演练、销毁后重建）：目标 `idle` 时按该 Issue 的 AC
   运行对应的部署 workflow 命令，不可逆的操作须在 Issue 中有用户的明确批准；然后进入第 5 步。
@@ -51,8 +54,10 @@ node scripts/dev-agents/state.mjs blocker list
   一次部署覆盖所有在等的已合入 PR。
 
 - **生产**：开发阶段由你确定版本号。
-  1. 已有发布且镜像同步成功的版本（`queue-status` 的 `images.mirror` 为 `succeeded`）：直接部署。
-  2. 需要新版本：在 main 的提交上打 `vX.Y.Z` 并推送 tag，等 Publish images 与 Mirror images 成功后再部署。
+  1. 已有发布且镜像同步成功的版本（`queue-status` 的 `images.mirror` 为 `succeeded`）：直接部署。Daily 派来的提交已有 `v*` tag
+     （`git tag --points-at <提交> 'v*'`）时部署该版本，不另打 tag。
+  2. 需要新版本：在 main 的提交上打 `vX.Y.Z` 并推送 tag，等 Publish images 与 Mirror images 成功后再部署。Daily 派来的发版用派单给出的
+     提交，紧急修复用包含修复的 main 最新提交。
 
   ```bash
   gh workflow run deploy-production.yml -f command=deploy -f version=<vX.Y.Z>

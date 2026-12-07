@@ -1,6 +1,6 @@
 # Daily 验收
 
-**Daily 验收会话**每天对已部署版本执行一轮 Field Acceptance，规则见
+**Daily 验收会话**每天先把最近一次通过 Daily Gate 的提交发到生产，再执行一轮 Field Acceptance，规则见
 [工作流 Spec §10.2](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
 它是主会话，按 [SKILL.md](SKILL.md) 的身份规则派 Agent，只处理带 `acceptance:pending` 的已关闭 Issue，不认领其他 Issue。
 
@@ -10,15 +10,28 @@
 
 1. 本对话 ID：`printenv CODEX_THREAD_ID`。本对话不能调用 `automation_update` 时停下，请用户在 Codex Desktop 新开对话再执行。
 2. 用 `automation_update` 查看是否已有名为 `agent-infra Daily 验收` 的任务；有则 `mode: "update"` 沿用原 id，否则 `mode: "create"`。
-   写入 `kind: "heartbeat"`、`destination: "thread"`、`targetThreadId` 为本对话 ID、`status: "ACTIVE"`，每天北京时间 10:00 运行一次，
-   prompt 为 `执行 /deliver daily`。
-3. 回读任务：状态 ACTIVE、目标为本对话，下次运行时间是北京时间 10:00。
+   写入 `kind: "heartbeat"`、`destination: "thread"`、`targetThreadId` 为本对话 ID、`status: "ACTIVE"`，在北京时间 10:00–22:00
+   每个整点运行（`rrule: "FREQ=HOURLY;BYHOUR=10,11,12,13,14,15,16,17,18,19,20,21,22;BYMINUTE=0;BYSECOND=0"`），prompt 为 `执行 /deliver daily`。
+3. 回读任务：状态 ACTIVE、目标为本对话，下次运行时间是北京时间 10:00–22:00 之间的下一个整点。
+4. 告诉用户：不要归档这个对话，归档会删除挂在它上面的定时任务。
 
 完成条件：回读一致，向用户汇报下次运行时间。
 
-## 每日一轮
+## 每次唤醒
 
-`/deliver daily`：
+`/deliver daily`：每小时被叫醒一次，按当前状态续做，不重复已完成的步骤。
+
+1. **读状态**：`node deploy/release/queue-status.mjs --target production` 给出生产状态和已部署的源提交。
+   `gh run list --workflow daily-gate.yml --branch main --status success --limit 1 --json displayTitle` 的标题末尾是最近一次成功的
+   Daily Gate 的受测提交，下称当日候选。
+2. **发版**：已部署的源提交不包含当日候选（`git merge-base --is-ancestor <当日候选> <源提交>` 不成立）、状态为 `idle`、且本对话
+   还没为这个候选派过发版时，派 releaser，派单写明「Daily 生产发版 <当日候选>」，然后结束本次。同一个候选只派一次。
+   状态为 `chain-failed` 时，派 releaser 按 release skill 排查，再进入第 4 步。
+3. **等待**：状态为 `queued` 或 `running` 时结束本次，下次唤醒再看。
+4. **验收**：本对话今天已在当前的生产版本上完成过验收轮时结束本次；否则执行下面的验收轮。当天发版失败时，在当前版本上照常验收，
+   并在汇总里写明发版结果。
+
+## 验收轮
 
 1. **冒烟**：对 `queued`、`in_progress`、`waiting`、`pending`、`requested` 逐个运行
    `gh run list --workflow deploy-production.yml --status <状态> --json displayTitle -q '[.[] | select(.displayTitle | test("\\| (deploy|rollback|accept|retirement-apply)$"))] | length'`。
@@ -33,13 +46,14 @@
    - **生产**：AC 可在生产验证，且生产版本已包含所需提交；
    - **p1**：AC 只能在预览验证，且 p1 版本已包含所需提交；
    - **未部署**：所需提交尚未部署到 AC 要求的环境。
-4. **p1 部署**：未部署组里有只能在预览验证的 AC 时，派 releaser 把 main 部署到 p1。这些 AC 在部署完成后的下一轮验证。
+4. **p1 部署**：未部署组里有只能在预览验证的 AC 时，派 releaser 把 main 部署到 p1。这些 AC 在部署完成后的下一次唤醒中验证。
 5. **验证**：按 Issue 为生产组和 p1 组派 verifier，派单写 Issue 链接，以及本轮要验的 AC 编号和各自的环境，按 acceptance skill 验证。
    生产组逐个派发，上一个交回后再派下一个。
 6. **失败**：verifier 报告失败时，按 [SKILL.md 第 6 步](SKILL.md#6-新工作)的格式新开 Issue，正文链接原 Issue、部署版本和失败证据，
    按 §10.2 确定优先级；原 Issue 有所属地图时挂到同一地图。然后把原 Issue 的该 AC 标为「失败，转 #新 Issue」，原 Issue 不重开。
-   原 Issue 不再有待验 AC 时，移除 `acceptance:pending`。verifier 报告未就绪的 AC 不算失败，下一轮再验。
-7. **汇总**：用用户级共享信息里给人的发送命令发一条消息，列出冒烟结果，本轮通过、失败（附新 Issue）、未部署和未就绪的数量，
+   原 Issue 不再有待验 AC 时，移除 `acceptance:pending`。verifier 报告未就绪的 AC 不算失败，下一次验收轮再验。
+7. **汇总**：用用户级共享信息里给人的发送命令发一条消息，列出当天的发版结果（版本与运行编号，或失败原因）、冒烟结果，
+   本轮通过、失败（附新 Issue）、未部署和未就绪的数量，
    以及每个需要用户参与的步骤：做什么、在哪做、截止时间。这些步骤不登记为卡点。
 
 完成条件：每条待验 AC 都有通过、失败转出、未部署、未就绪或等用户之一的结果，用户已收到本轮汇总。

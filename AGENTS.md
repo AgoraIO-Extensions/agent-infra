@@ -48,7 +48,7 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 | --- | --- |
 | `implementer` | 主 Issue 正文已有可验证的 `AC-N`，需要写代码并开 PR |
 | `reviewer` | PR 已开出，需要独立评审、处理 PR-Agent 讨论并按[工作流 Spec §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入 |
-| `releaser` | 已合入的 PR 在等预览或生产部署；部署写操作只由它执行 |
+| `releaser` | 预览槽位部署；Daily 验收会话的每日生产发版，或写明原因的紧急修复生产发版。部署写操作只由它执行 |
 | `verifier` | 需要在真实环境按现场 AC 取证：Daily 验收会话的每日一轮，或未关闭的现场 Issue（交付物是现场操作，或为下游取证而保持开放） |
 
 - 现场 AC 不阻塞 Issue 关闭和依赖，由 Daily 验收会话每天集中验证，见[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
