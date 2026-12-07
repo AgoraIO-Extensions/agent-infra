@@ -409,7 +409,12 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 			namespace,
 		]);
 		const client = createWorkerKubernetesClientV1(namespace, admin);
-		const policy = { ...workloadTestPolicy, namespace, imageRepository };
+		const policy = {
+			...workloadTestPolicy,
+			namespace,
+			imageRepository,
+			codexContainerBoundaryEnabled: true,
+		};
 		const desiredBase = workloadDesiredFixture(
 			1,
 			"agent-kind",
@@ -633,6 +638,21 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 						"agent-infra.agora.io/managed": "session-sandbox-v1",
 						"agent-infra.agora.io/fence": String(row.resource_fence),
 					});
+					if (identity.kind === "Pod") {
+						const pod = resource as V1Pod | undefined;
+						expect(pod?.spec?.containers[0]?.env).toEqual(
+							expect.arrayContaining([
+								{
+									name: "AGENT_INFRA_RUNTIME_ISOLATION_MODE",
+									value: "container-boundary",
+								},
+								{
+									name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE",
+									value: `${row.agent_id}:${row.conversation_id}`,
+								},
+							]),
+						);
+					}
 				}
 			}
 			const [a, b] = readyRows.map((row) => row.resource_name as string);

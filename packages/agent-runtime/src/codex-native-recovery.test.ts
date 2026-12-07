@@ -34,6 +34,10 @@ import { RuntimeHost } from "./runtime-host.js";
 const directories: string[] = [];
 const closers: (() => Promise<unknown>)[] = [];
 const enabled = process.env.AGENT_INFRA_CODEX_NATIVE_TEST === "1";
+const loopbackLaunchPath = (process.env.PATH ?? "")
+	.split(delimiter)
+	.filter(isAbsolute)
+	.join(delimiter);
 const modelProviders = new Map<
 	string,
 	{ endpoint: string; launchPath: string }
@@ -346,13 +350,11 @@ async function loopbackResponsesProvider(
 	}
 	modelProviders.set(root, {
 		endpoint: `http://127.0.0.1:${address.port}/v1`,
-		launchPath: (process.env.PATH ?? "")
-			.split(delimiter)
-			.filter(isAbsolute)
-			.join(delimiter),
+		launchPath: loopbackLaunchPath,
 	});
 	const nativeExecutable = execFileSync("which", ["codex"], {
 		encoding: "utf8",
+		env: { PATH: loopbackLaunchPath },
 	}).trim();
 	if (nativeExecutable.length === 0)
 		throw new Error("Expected pinned Codex binary");
@@ -424,7 +426,7 @@ async function crash() {
 		.toBe(true);
 }
 
-function driverOptions(path: string) {
+function driverOptions(path: string, conversation = recoveryConversation) {
 	const provider = modelProviders.get(dirname(path));
 	if (!provider) throw new Error("Expected controlled model provider");
 	return {
@@ -432,7 +434,10 @@ function driverOptions(path: string) {
 		...(process.platform === "linux"
 			? {
 					isolationMode: "container-boundary" as const,
-					containerBoundary: syntheticCodexContainerBoundary(),
+					containerBoundary: syntheticCodexContainerBoundary(
+						conversation.agentId,
+						conversation.conversationId,
+					),
 				}
 			: {}),
 		launchPath: provider.launchPath,
@@ -452,8 +457,10 @@ function driverOptions(path: string) {
 	};
 }
 
-async function nativeDriver(path: string) {
-	const driver = await CodexRuntimeDriver.open(driverOptions(path));
+async function nativeDriver(path: string, conversation = recoveryConversation) {
+	const driver = await CodexRuntimeDriver.open(
+		driverOptions(path, conversation),
+	);
 	closers.push(() => driver.close());
 	return driver;
 }
@@ -1302,10 +1309,26 @@ describe
 						JSON.stringify(accepted),
 				).toBe(true);
 				expect((await mapping(path)).threadId === original.threadId).toBe(true);
-				const healthy = await restored.execute({
-					...submit("synthetic-other"),
+				const otherConversation = {
+					...recoveryConversation,
 					conversationId: "synthetic-other-conversation",
-				});
+				};
+				const otherCommand = {
+					...submit("synthetic-other"),
+					...otherConversation,
+				};
+				if (process.platform === "linux") {
+					await expect(restored.execute(otherCommand)).rejects.toMatchObject({
+						code: "RUNTIME_CODEX_CONFIGURATION_INVALID",
+					});
+				}
+				const otherRoot = await directory();
+				await loopbackResponsesProvider(otherRoot, "text");
+				const independent = await nativeDriver(
+					join(otherRoot, "driver.json"),
+					otherConversation,
+				);
+				const healthy = await independent.execute(otherCommand);
 				expect(healthy.result.outcome).toBe("accepted");
 			},
 			90_000,
