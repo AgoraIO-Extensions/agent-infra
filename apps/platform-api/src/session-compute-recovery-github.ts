@@ -7,6 +7,7 @@ import {
 	sessionRecoveryArtifactNameV1,
 	sessionRecoveryWriterArtifactNameV1,
 } from "@agent-infra/contracts/pilot";
+import { parseDocument } from "yaml";
 import { z } from "zod";
 import { readSessionRecoveryPlanArchive } from "./session-compute-recovery-archive.js";
 
@@ -69,6 +70,75 @@ const artifactsSchema = z.object({
 	),
 });
 
+const candidateWorkflowPath = ".github/workflows/release-admission.yml";
+const workflowFileSchema = z.object({
+	path: text,
+	type: z.literal("file"),
+	encoding: z.literal("base64"),
+	sha: z.string().regex(/^[0-9a-f]{40}$/u),
+	size: z
+		.number()
+		.int()
+		.positive()
+		.max(64 * 1024),
+	content: z.string().max(96 * 1024),
+});
+const productionJobsSchema = z.object({
+	jobs: z.strictObject({
+		plan: z.object({ name: z.literal("Plan"), uses: z.never().optional() }),
+		candidate: z.object({
+			name: z.literal("candidate").optional(),
+			needs: z.literal("plan"),
+			uses: z.literal(`./${candidateWorkflowPath}`),
+		}),
+		approve: z.object({
+			name: z.literal("Approve"),
+			uses: z.never().optional(),
+		}),
+		apply: z.object({
+			name: z.literal("Apply"),
+			uses: z.never().optional(),
+			needs: z
+				.array(z.enum(["plan", "candidate", "approve"]))
+				.length(3)
+				.refine((needs) => new Set(needs).size === 3),
+		}),
+	}),
+});
+const candidateJobsSchema = z.object({
+	jobs: z.strictObject({
+		candidate: z.object({
+			name: z.literal("candidate").optional(),
+			uses: z.never().optional(),
+		}),
+	}),
+});
+
+async function readWorkflow(
+	path: string,
+	executorSha: string,
+	read: (path: string) => Promise<unknown>,
+) {
+	const file = workflowFileSchema.safeParse(
+		await read(`contents/${path}?ref=${executorSha}`),
+	);
+	if (!file.success || file.data.path !== path) throw new RecoveryDenied();
+	const bytes = Buffer.from(file.data.content, "base64");
+	const blobSha = createHash("sha1")
+		.update(`blob ${bytes.length}\0`)
+		.update(bytes)
+		.digest("hex");
+	if (bytes.length !== file.data.size || blobSha !== file.data.sha)
+		throw new RecoveryDenied();
+	try {
+		const document = parseDocument(bytes.toString("utf8"));
+		if (document.errors.length) throw new RecoveryDenied();
+		return document.toJS({ maxAliasCount: 0 }) as unknown;
+	} catch {
+		throw new RecoveryDenied();
+	}
+}
+
 export class RecoveryDenied extends Error {}
 
 export async function verifyNativeRecoveryPlan(
@@ -114,6 +184,8 @@ export async function verifyNativeRecoveryPlan(
 				repo.full_name !== recoveryRepository,
 		) ||
 		jobEvidence.total_count !== jobEvidence.jobs.length ||
+		new Set(jobEvidence.jobs.map(({ id }) => id)).size !==
+			jobEvidence.jobs.length ||
 		artifactEvidence.total_count !== artifactEvidence.artifacts.length
 	)
 		throw new RecoveryDenied();
@@ -231,18 +303,57 @@ export async function verifyNativeRecoveryPlan(
 			.digest("hex");
 		const started = Date.parse(current.started_at);
 		const observed = Date.parse(query.writerReadback.observedAt);
-		if (
-			observed < started ||
-			jobEvidence.jobs.some(
-				(row) =>
-					row.id !== current.id &&
-					row.started_at !== null &&
-					Date.parse(row.started_at) <= Date.now() &&
-					(row.completed_at === null ||
-						Date.parse(row.completed_at) >= started),
+		if (observed < started) throw new RecoveryDenied();
+		const now = Date.now();
+		const overlapping = jobEvidence.jobs.filter(
+			(row) =>
+				row.id !== current.id &&
+				(row.started_at === null
+					? row.status === "in_progress" || row.status === "completed"
+					: Date.parse(row.started_at) <= now) &&
+				(row.completed_at === null || Date.parse(row.completed_at) >= started),
+		);
+		if (overlapping.length) {
+			if (query.phase !== "apply") throw new RecoveryDenied();
+			const approval = job("Approve");
+			const candidateRows = jobEvidence.jobs.filter(
+				({ name }) => name === "candidate" || name === "candidate / candidate",
+			);
+			const [candidateRow] = candidateRows;
+			if (!candidateRow || candidateRows.length !== 1)
+				throw new RecoveryDenied();
+			const candidate = job(candidateRow.name);
+			const ranCandidate = candidate.name === "candidate / candidate";
+			const predecessors = [plan, approval, candidate];
+
+			// Only completed prerequisites can share Apply's start second.
+			// The exact protected workflow revision establishes the order.
+			if (
+				(ranCandidate && command !== "deploy") ||
+				candidate.conclusion !== (ranCandidate ? "success" : "skipped") ||
+				predecessors.some(
+					({ status, started_at, completed_at }) =>
+						status !== "completed" ||
+						!started_at ||
+						!completed_at ||
+						Date.parse(started_at) > Date.parse(completed_at) ||
+						Date.parse(completed_at) > started,
+				) ||
+				overlapping.some((row) => !predecessors.includes(row))
 			)
-		)
-			throw new RecoveryDenied();
+				throw new RecoveryDenied();
+			const [workflow, called] = await Promise.all([
+				readWorkflow(recoveryWorkflowPath, executorSha, read),
+				ranCandidate
+					? readWorkflow(candidateWorkflowPath, executorSha, read)
+					: undefined,
+			]);
+			if (
+				!productionJobsSchema.safeParse(workflow).success ||
+				(ranCandidate && !candidateJobsSchema.safeParse(called).success)
+			)
+				throw new RecoveryDenied();
+		}
 		registeredArtifact(
 			sessionRecoveryWriterArtifactNameV1(
 				query.phase,
@@ -250,7 +361,7 @@ export async function verifyNativeRecoveryPlan(
 				query.planSha256,
 				writerSha,
 			),
-			observed - 999,
+			Math.max(started, observed - 999),
 			Date.now() + 1_001,
 		);
 	}

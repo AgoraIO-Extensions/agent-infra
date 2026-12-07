@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { buffer } from "node:stream/consumers";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
 	type SessionRecoveryInstallationV1,
@@ -217,6 +218,7 @@ let key: Awaited<ReturnType<typeof generateKeyPair>>["privateKey"];
 let close: (() => Promise<void>) | undefined;
 let deployedReader: SessionComputeRecoveryDeploymentV1 | undefined;
 let recoveryListener: ReturnType<typeof getRequestListener>;
+const workflowOverrides = new Map<string, Buffer>();
 
 beforeAll(async () => {
 	db = await startPostgresTestDatabase("session-recovery-http");
@@ -241,6 +243,31 @@ beforeAll(async () => {
 		createLocalJWKSet({ keys: [await exportJWK(keys.publicKey)] }),
 		async (input) => {
 			const url = new URL(String(input));
+			const workflowPath = url.pathname.match(
+				/^\/repos\/AgoraIO-Extensions\/agent-infra\/contents\/(\.github\/workflows\/(?:deploy-production|release-admission)\.yml)$/u,
+			)?.[1];
+			if (
+				url.origin === "https://api.github.com" &&
+				workflowPath &&
+				url.searchParams.get("ref") === executor
+			) {
+				const contents =
+					workflowOverrides.get(workflowPath) ??
+					(await readFile(
+						new URL(`../../../${workflowPath}`, import.meta.url),
+					));
+				return Response.json({
+					path: workflowPath,
+					type: "file",
+					encoding: "base64",
+					sha: createHash("sha1")
+						.update(`blob ${contents.length}\0`)
+						.update(contents)
+						.digest("hex"),
+					size: contents.length,
+					content: contents.toString("base64"),
+				});
+			}
 			const filename = {
 				"/repos/AgoraIO-Extensions/agent-infra/actions/runs/101/attempts/1":
 					"run",
@@ -280,6 +307,16 @@ afterAll(async () => {
 	if (directory) await rm(directory, { recursive: true, force: true });
 });
 
+function writeNativeCollection(
+	kind: "jobs" | "artifacts",
+	rows: readonly unknown[],
+) {
+	return writeFile(
+		join(directory, `${kind}.json`),
+		JSON.stringify({ total_count: rows.length, [kind]: rows }),
+	);
+}
+
 async function nativeEvidence(
 	phase: "plan" | "apply",
 	approved = false,
@@ -289,6 +326,11 @@ async function nativeEvidence(
 	registeredQuery: SessionRecoveryRequestV1 = writerReadback
 		? { ...request, writerReadback }
 		: request,
+	handoff?: {
+		readonly applyStarted: string;
+		readonly planCompleted: string;
+		readonly ranCandidate?: boolean;
+	},
 ) {
 	const now = Date.now();
 	const instant = (offset: number) => new Date(now + offset).toISOString();
@@ -302,7 +344,7 @@ async function nativeEvidence(
 		workflow_id: 430114487,
 		status: "in_progress",
 		event: "workflow_dispatch",
-		display_title: "workflow_dispatch | deploy-production | rollback",
+		display_title: `workflow_dispatch | deploy-production | ${registeredQuery.plan.command}`,
 		repository: repo,
 		head_repository: repo,
 	};
@@ -327,9 +369,42 @@ async function nativeEvidence(
 		phase === "plan"
 			? [job(211, "Plan", "in_progress", null)]
 			: [
-					job(211, "Plan", "completed", "success"),
-					job(212, "Apply", "in_progress", null),
-					job(213, "Approve", "completed", approved ? "success" : "skipped"),
+					{
+						...job(211, "Plan", "completed", "success"),
+						completed_at: handoff?.planCompleted ?? instant(500),
+					},
+					{
+						...job(212, "Apply", "in_progress", null),
+						started_at: handoff?.applyStarted ?? instant(1_000),
+					},
+					{
+						...job(
+							213,
+							"Approve",
+							"completed",
+							approved ? "success" : "skipped",
+						),
+						...(handoff && {
+							started_at: handoff.applyStarted,
+							completed_at: handoff.applyStarted,
+						}),
+					},
+					...(handoff
+						? [
+								{
+									...job(
+										214,
+										handoff.ranCandidate
+											? "candidate / candidate"
+											: "candidate",
+										"completed",
+										handoff.ranCandidate ? "success" : "skipped",
+									),
+									started_at: handoff.applyStarted,
+									completed_at: handoff.applyStarted,
+								},
+							]
+						: []),
 				];
 	const artifact = {
 		id: 201,
@@ -364,19 +439,14 @@ async function nativeEvidence(
 			id: 202,
 			name: `session-recovery-plan-1-${registeredPlanSha256}`,
 			digest: `sha256:${hash(Buffer.from(finalPlanArchive ?? "", "base64"))}`,
-			created_at: instant(0),
+			created_at: handoff?.planCompleted ?? instant(0),
 		});
 	await Promise.all([
 		writeFile(join(directory, "run.json"), JSON.stringify(run)),
-		writeFile(
-			join(directory, "jobs.json"),
-			JSON.stringify({ total_count: jobs.length, jobs }),
-		),
-		writeFile(
-			join(directory, "artifacts.json"),
-			JSON.stringify({ total_count: artifacts.length, artifacts }),
-		),
+		writeNativeCollection("jobs", jobs),
+		writeNativeCollection("artifacts", artifacts),
 	]);
+	return { jobs, artifacts };
 }
 
 async function install(overrides: Partial<SessionRecoveryInstallationV1> = {}) {
@@ -484,7 +554,10 @@ async function readRecoveryOverTls(
 				...writerReadback,
 				observedAt: new Date().toISOString(),
 			}),
-			getOidcToken: (audience) => signRecoveryToken(audience),
+			getOidcToken: (audience) =>
+				signRecoveryToken(audience, {
+					check_run_id: query.phase === "apply" ? "212" : "211",
+				}),
 		});
 	} finally {
 		await new Promise<void>((resolve) => https.close(() => resolve()));
@@ -753,6 +826,47 @@ it("reads the deployment-pinned installation material and leaves writer unknown 
 	}
 });
 
+async function applyAtNativeHandoff(
+	query: SessionRecoveryRequestV1,
+	projection: ReturnType<typeof SessionRecoveryProjectionV1Schema.parse>,
+	freshReadback: () => SessionRecoveryWriterReadbackV1,
+	ranCandidate = false,
+) {
+	const planned = sessionRecoveryPlanArtifactV1(query, projection);
+	const archive = new ZipFile();
+	const content = buffer(archive.outputStream);
+	archive.addBuffer(Buffer.from(planned.body), planned.entry);
+	archive.end();
+	const bytes = await content;
+	const planCompleted = new Date().toISOString();
+	const applyStart =
+		Math.floor(Date.parse(planCompleted) / 1_000) * 1_000 + 1_000;
+	await delay(Math.max(0, applyStart - Date.now()));
+	const writerReadback = freshReadback();
+	const finalPlanArchive = bytes.toString("base64");
+	const apply = SessionRecoveryRequestV1Schema.parse({
+		...query,
+		phase: "apply",
+		writerReadback,
+		finalPlanSha256: hash(bytes),
+		finalPlanArchive,
+	});
+	const native = await nativeEvidence(
+		"apply",
+		query.plan.approvalReasons.length > 0,
+		query.planSha256,
+		writerReadback,
+		finalPlanArchive,
+		query,
+		{
+			applyStarted: new Date(applyStart).toISOString().replace(".000Z", "Z"),
+			planCompleted,
+			ranCandidate,
+		},
+	);
+	return { apply, writerReadback, ...native };
+}
+
 it("uses native current and rolling writer readback with an independently installed configuration catalogue", async () => {
 	const api = { component: "platform-api" as const, sha256: "a".repeat(64) };
 	const worker = {
@@ -863,16 +977,196 @@ it("uses native current and rolling writer readback with an independently instal
 		});
 	const observers = [start(0, apiConfig), start(1, workerConfig)];
 	try {
-		const writerReadback = readback([api, worker]);
+		let writerReadback = readback([api, worker]);
 		expect((await call({ ...request, writerReadback })).status).toBe(403);
-		await nativeEvidence("plan", false, planSha256, writerReadback);
-		const first = await call({ ...request, writerReadback });
+		const planQuery = SessionRecoveryRequestV1Schema.parse({
+			...request,
+			writerReadback,
+		});
+		const nativePlan = await nativeEvidence(
+			"plan",
+			false,
+			planSha256,
+			writerReadback,
+			undefined,
+			planQuery,
+		);
+		const first = await call(planQuery);
 		expect(first.status).toBe(200);
 		const idle = SessionRecoveryProjectionV1Schema.parse(await first.json());
 		expect(idle.bindings[0]).toMatchObject({
 			allocation: "absent",
 			writer: "absent",
 		});
+		const [planJob] = nativePlan.jobs;
+		if (!planJob) throw new Error("Missing Plan phase job");
+		await writeNativeCollection("jobs", [
+			...nativePlan.jobs,
+			{
+				...planJob,
+				id: 999,
+				name: "Concurrent with Plan",
+				started_at: writerReadback.observedAt,
+			},
+		]);
+		expect((await call(planQuery)).status).toBe(403);
+
+		const sameSecond = await applyAtNativeHandoff(planQuery, idle, () =>
+			readback([api, worker]),
+		);
+		const applyClaims = { check_run_id: "212" };
+		const applied = await call(sameSecond.apply, applyClaims);
+		expect(applied.status, await applied.text()).toBe(200);
+		const candidate = sameSecond.jobs.find(({ name }) => name === "candidate");
+		if (!candidate || !candidate.completed_at)
+			throw new Error("Missing candidate handoff fixture");
+		const late = new Date(
+			Date.parse(candidate.completed_at) + 1_000,
+		).toISOString();
+		for (const jobs of [
+			[...sameSecond.jobs, { ...candidate, id: 999, name: "Unrelated job" }],
+			[
+				...sameSecond.jobs,
+				{
+					...candidate,
+					id: 999,
+					name: "Concurrent job",
+					status: "in_progress",
+					conclusion: null,
+					completed_at: null,
+				},
+			],
+			[
+				...sameSecond.jobs,
+				{
+					...candidate,
+					id: 999,
+					name: "Concurrent job without a start time",
+					status: "in_progress",
+					conclusion: null,
+					started_at: null,
+					completed_at: null,
+				},
+			],
+			sameSecond.jobs.map((row) =>
+				row.id === candidate.id ? { ...row, completed_at: late } : row,
+			),
+			sameSecond.jobs.map((row) =>
+				row.id === candidate.id ? { ...row, run_attempt: 2 } : row,
+			),
+		]) {
+			await writeNativeCollection("jobs", jobs);
+			expect((await call(sameSecond.apply, applyClaims)).status).toBe(403);
+		}
+		await writeNativeCollection("jobs", sameSecond.jobs);
+		const workflow = ".github/workflows/deploy-production.yml";
+		const trustedWorkflow = await readFile(
+			new URL(`../../../${workflow}`, import.meta.url),
+			"utf8",
+		);
+		const withoutCandidate = trustedWorkflow.replace(
+			"needs: [plan, candidate, approve]",
+			"needs: [plan, approve]",
+		);
+		expect(withoutCandidate).not.toBe(trustedWorkflow);
+		workflowOverrides.set(workflow, Buffer.from(withoutCandidate));
+		try {
+			expect((await call(sameSecond.apply, applyClaims)).status).toBe(403);
+		} finally {
+			workflowOverrides.delete(workflow);
+		}
+		for (const artifacts of [
+			sameSecond.artifacts.map((artifact) =>
+				artifact.id === 203
+					? { ...artifact, workflow_run: { ...artifact.workflow_run, id: 999 } }
+					: artifact,
+			),
+			sameSecond.artifacts.map((artifact) =>
+				artifact.id === 203
+					? {
+							...artifact,
+							name: artifact.name.replace("-writer-apply-", "-writer-plan-"),
+						}
+					: artifact,
+			),
+			sameSecond.artifacts.map((artifact) =>
+				artifact.id === 202
+					? { ...artifact, workflow_run: { ...artifact.workflow_run, id: 999 } }
+					: artifact,
+			),
+		]) {
+			await writeNativeCollection("artifacts", artifacts);
+			expect((await call(sameSecond.apply, applyClaims)).status).toBe(403);
+		}
+
+		const deployPlan = SessionRecoveryPlanV1Schema.parse({
+			...plan,
+			command: "deploy",
+			approvalReasons: [],
+		});
+		await install({
+			scopes: [
+				...baseReadback().scopes.map((scope) => ({
+					...scope,
+					writers: expected,
+				})),
+				{
+					command: deployPlan.command,
+					target: deployPlan.target,
+					bindings: deployPlan.bindings,
+					approvalReasons: deployPlan.approvalReasons,
+					writers: expected,
+				},
+			],
+		});
+		const deployReadback = readback([api, worker]);
+		const deployQuery = SessionRecoveryRequestV1Schema.parse({
+			...request,
+			plan: deployPlan,
+			planSha256: hash(JSON.stringify(deployPlan)),
+			writerReadback: deployReadback,
+		});
+		await nativeEvidence(
+			"plan",
+			false,
+			deployQuery.planSha256,
+			deployReadback,
+			undefined,
+			deployQuery,
+		);
+		const deployProjection = await call(deployQuery);
+		expect(deployProjection.status).toBe(200);
+		const deployment = await applyAtNativeHandoff(
+			deployQuery,
+			SessionRecoveryProjectionV1Schema.parse(await deployProjection.json()),
+			() => readback([api, worker]),
+			true,
+		);
+		const throughTls = await readRecoveryOverTls(
+			deployment.apply,
+			pods[0]!.uid,
+			deployment.writerReadback,
+		);
+		expect(throughTls.bindings[0]).toMatchObject({
+			allocation: "absent",
+			writer: "absent",
+		});
+		const reusableWorkflow = ".github/workflows/release-admission.yml";
+		const reusable = await readFile(
+			new URL(`../../../${reusableWorkflow}`, import.meta.url),
+			"utf8",
+		);
+		const unrelatedLeaf = reusable.replace("  candidate:", "  unrelated:");
+		expect(unrelatedLeaf).not.toBe(reusable);
+		workflowOverrides.set(reusableWorkflow, Buffer.from(unrelatedLeaf));
+		try {
+			expect((await call(deployment.apply, applyClaims)).status).toBe(403);
+		} finally {
+			workflowOverrides.delete(reusableWorkflow);
+		}
+		await installWriters();
+		writerReadback = readback([api, worker]);
+		await nativeEvidence("plan", false, planSha256, writerReadback);
 		apiRequestInFlight = true;
 		const withRequest = await readRecoveryOverTls(
 			{ ...request, writerReadback },
