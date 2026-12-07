@@ -316,7 +316,7 @@ export class PostgresConnectionPrincipalPinAdministrationV1 {
 			`);
 			if (!updated) return { outcome: "stale" };
 			const closed = await closeConnectionExceptionInstallationsV1(tx, {
-				userId: pin.user_id as string,
+				pin: { id: request.pinId, boundary: "release" },
 				reason: "principal-pin-release",
 			});
 			const outstandingRevocations =
@@ -369,12 +369,14 @@ export class PostgresConnectionPrincipalPinAdministrationV1 {
 		return this.#transaction(async (tx) => {
 			const pin = await this.#lock(tx, request.pinId);
 			if (!pin || pin.released_at !== null) return { outcome: "not_found" };
+			const consistent = input.result === "consistent";
 			if (
 				Number(pin.rule_revision) !== request.expectedRuleRevision ||
-				pin.release_requested_at !== null
+				pin.verification_state === "mismatch" ||
+				(consistent && pin.release_requested_at !== null)
 			)
 				return { outcome: "stale" };
-			const consistent = input.result === "consistent";
+
 			const [updated] = consistent
 				? await tx.execute(sql`
 					update platform.connection_principal_pins
@@ -389,17 +391,19 @@ export class PostgresConnectionPrincipalPinAdministrationV1 {
 					update platform.connection_principal_pins
 					set verification_state='mismatch', verified_at=null,
 						verification_actor_id=${request.administratorId}, verification_reference=${request.reference},
-						release_requested_at=clock_timestamp(), release_reason='mismatch',
-						release_actor_id=${request.administratorId}, release_reference=${request.reference},
+						release_requested_at=coalesce(release_requested_at, clock_timestamp()),
+						release_reason=coalesce(release_reason, 'mismatch'),
+						release_actor_id=coalesce(release_actor_id, ${request.administratorId}),
+						release_reference=coalesce(release_reference, ${request.reference}),
 						rule_revision=rule_revision+1
 					where id=${request.pinId} and rule_revision=${request.expectedRuleRevision}
-						and released_at is null and release_requested_at is null
+						and released_at is null and verification_state <> 'mismatch'
 					returning rule_revision`);
 			if (!updated) return { outcome: "stale" };
 			const closed = consistent
 				? 0
 				: await closeConnectionExceptionInstallationsV1(tx, {
-						userId: pin.user_id as string,
+						pin: { id: request.pinId, boundary: "release" },
 						reason: "principal-verification-mismatch",
 					});
 			await insertConnectionPrincipalPinAuditV1(tx, {

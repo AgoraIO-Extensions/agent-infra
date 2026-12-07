@@ -165,6 +165,8 @@ export const connectionManualInstallations = platformSchema.table(
 			mode: "number",
 		}).notNull(),
 		connectionAgentId: varchar("connection_agent_id", { length: 80 }).notNull(),
+		/** Store-only pin and historical boundaries captured with a fresh authorization. */
+		reauthorization: jsonb("reauthorization"),
 		/** Original Execution/Sandbox/Pod/Host facts captured with the intent. */
 		preparation: jsonb("preparation").notNull(),
 		template: jsonb("template"),
@@ -416,7 +418,7 @@ export const connectionPrincipalPins = platformSchema.table(
 				and (${table.releaseReason} is null) = (${table.releaseActorId} is null)
 				and (${table.releaseActorId} is null) = (${table.releaseReference} is null)
 				and (${table.releaseReason} is null or ${table.releaseReason} in ('administrator', 'mismatch'))
-				and (${table.verificationState} <> 'mismatch' or ${table.releaseReason} = 'mismatch')
+				and (${table.verificationState} <> 'mismatch' or ${table.releaseRequestedAt} is not null)
 				and (${table.releasedAt} is null or ${table.releaseRequestedAt} is not null)
 				and ${table.ruleRevision} between 1 and 9007199254740991`,
 		),

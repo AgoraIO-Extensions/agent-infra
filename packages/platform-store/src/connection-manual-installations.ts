@@ -45,6 +45,7 @@ import { connectionCredentialAssociationUsableSqlV2 } from "./connection-manual-
 import {
 	connectionEmployeePinAllowsInstallationSql,
 	connectionManualExceptionLiveV1,
+	connectionReauthorizationScopeSql,
 	lockEmployeeConnectionPins,
 } from "./connection-principal-pin-rules.js";
 
@@ -389,10 +390,11 @@ export async function createConnectionManualInstallationV1(
 		unavailable();
 	// After `notAfter` the exception accepts no new installation (§13.5.1 item 8).
 	await lockEmployeeConnectionPins(tx, record.principal.id);
-	const [exception] = await tx.execute(
-		sql`select ${connectionManualExceptionLiveV1(policy)} as live,
-			${connectionEmployeePinAllowsInstallationSql(record.principal.id, policy)} as eligible`,
-	);
+	const [exception] = await tx.execute(sql`
+		select scope::text, ${connectionManualExceptionLiveV1(policy)} as live,
+			${connectionEmployeePinAllowsInstallationSql(sql`${record.principal.id}`, sql`scope`, policy)} as eligible
+		from (select ${connectionReauthorizationScopeSql(record.principal.id, policy)} as scope) entry
+	`);
 	if (exception?.live !== true)
 		throw new ConnectionInstallationErrorV1("denied");
 	if (exception.eligible !== true)
@@ -409,10 +411,11 @@ export async function createConnectionManualInstallationV1(
 	`);
 	await tx.execute(sql`
 		insert into platform.connection_manual_installations
-			(authorization_id, agent_id, user_id, execution_id, association_revision, connection_agent_id, preparation)
+			(authorization_id, agent_id, user_id, execution_id, association_revision, connection_agent_id, preparation, reauthorization)
 		values (${record.authorizationId}, ${record.reference.agentId}, ${record.principal.id},
 			${record.reference.executionId}, ${preparation.association.revision},
-			${preparation.association.connectionAgentId}, ${JSON.stringify(preparation)}::jsonb)
+			${preparation.association.connectionAgentId}, ${JSON.stringify(preparation)}::jsonb,
+			${exception.scope as string | null}::jsonb)
 	`);
 	await tx.execute(sql`
 		insert into platform.connection_installation_commands

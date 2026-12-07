@@ -5307,12 +5307,18 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 		const aliceA = await pinned();
 		await finish(aliceA);
 		const run = await prepareDelivered("alice", "b");
-		await client`update platform.connection_manual_installations set registration_state='unknown'
-			where authorization_id=${run.authorizationId}`;
+		const prepare = {
+			commandId: run.prepare.item.commandId,
+			attemptId: run.prepare.attemptId,
+			attemptOwner: "worker-a",
+			authorizationId: run.authorizationId,
+			command: "prepare" as const,
+		};
+		expect(await manual.settleRegistration(prepare)).toBe("unknown");
 		const pin = await pinOf("alice");
 		expect(await admin.requestRelease(record(pin?.id, 1))).toMatchObject({
 			outcome: "recorded",
-			closed: 1,
+			closed: 2,
 		});
 		expect(await revoke(aliceA)).toBe("revoked");
 		await admin.sweep();
@@ -5320,9 +5326,93 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 			releasing: true,
 			released: false,
 		});
+		expect(
+			await installation({ flow: { run, suffix: "b", worker: "worker-a" } }),
+		).toMatchObject({ status: "revoked", revoke_state: "not_required" });
+		expect(await manual.readback(run.commandReadback)).toBe("denied");
+		expect(await manual.settleRegistration(prepare)).toBe("stale");
+		expect(
+			(
+				await client`select status from platform.connection_installation_commands
+			where id=${prepare.commandId}`
+			)[0]?.status,
+		).toBe("unknown");
 		// Verified with the original key as never registered: nothing holds a client.
 		await client`update platform.connection_manual_installations set registration_state='failed'
 			where authorization_id=${run.authorizationId}`;
+		await admin.sweep();
+		expect(await pinOf("alice")).toMatchObject({ released: true });
+	});
+
+	it.each([
+		["principal-a", "pinned"],
+		["other-principal", "rejected"],
+	])(
+		"reauthorizes only the same Principal when an overdue registration is unknown (%s)",
+		async (principal, outcome) => {
+			const old = await pinned();
+			await finish(old);
+			const lost = await prepareDelivered("alice", "b");
+			expect(
+				await manual.settleRegistration({
+					commandId: lost.prepare.item.commandId,
+					attemptId: lost.prepare.attemptId,
+					attemptOwner: "worker-a",
+					authorizationId: lost.authorizationId,
+					command: "prepare",
+				}),
+			).toBe("unknown");
+			await client`update platform.connection_principal_pins
+			set verification_deadline=clock_timestamp()-interval '1 millisecond' where user_id='alice'`;
+			await admin.sweep();
+			const fresh = await confirmed("alice", "b");
+			const phase = await bindingReadback(fresh);
+			expect(
+				await manual.commitConfirmPin({
+					...phase,
+					candidate: await candidateFor(fresh, phase, principal),
+				}),
+			).toMatchObject({ outcome });
+			expect(await pinOf("alice")).toMatchObject({
+				overdue: true,
+				releasing: false,
+				released: false,
+			});
+			expect(
+				(
+					await client`select registration_state from platform.connection_manual_installations
+			where authorization_id=${lost.authorizationId}`
+				)[0]?.registration_state,
+			).toBe("unknown");
+		},
+	);
+
+	it("does not complete an old release across a fresh authorization with no registration", async () => {
+		const old = await pinned();
+		await finish(old);
+		const pin = await pinOf("alice");
+		expect(await admin.requestRelease(record(pin?.id, 1))).toMatchObject({
+			outcome: "recorded",
+		});
+		const [fresh] = await Promise.all([begin("alice", "b"), admin.sweep()]);
+		expect(fresh.authorizationId).not.toBe(old.flow.run.authorizationId);
+
+		expect(await revoke(old)).toBe("revoked");
+		await admin.sweep();
+		expect(await pinOf("alice")).toMatchObject({
+			releasing: true,
+			released: false,
+		});
+		const freshInstall = {
+			flow: { run: fresh, suffix: "b", worker: "worker-a" },
+		};
+		expect(await installation(freshInstall)).toMatchObject({
+			status: "preparing",
+		});
+
+		expect(
+			await associations.execute((tx) => tx.deleteManual("agent-b", 1)),
+		).toBe(true);
 		await admin.sweep();
 		expect(await pinOf("alice")).toMatchObject({ released: true });
 	});

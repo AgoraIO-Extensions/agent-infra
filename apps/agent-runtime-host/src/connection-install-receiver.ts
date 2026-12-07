@@ -1382,6 +1382,7 @@ async function assembleConnectionInstallReceiver(
 				},
 			},
 			authorizationExpiresAt: template.expiresAt,
+			manualInstallation: true,
 			...(machineFetch ? { fetch: machineFetch } : {}),
 			// §13.5.6: only the exception `exchange` phase publishes, with the
 			// dynamic publication its own confirm built from the pinned candidate.

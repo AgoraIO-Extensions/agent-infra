@@ -1904,6 +1904,110 @@ describe("first manual Owner EP-1060 install over real TLS, Store and Host (§13
 	}
 
 	it(
+		"reauthorizes the same Principal while the old overdue installation and release are unresolved",
+		async () => {
+			await withDynamicPublication(publicationContract, async () => {
+				const old = await permittedInstall();
+				const [pin] = await client`update platform.connection_principal_pins
+					set verification_deadline=clock_timestamp()-interval '1 millisecond'
+					where user_id='alice' returning id`;
+				const admin = new PostgresConnectionPrincipalPinAdministrationV1({
+					databaseUrl: database.databaseUrl,
+					policy,
+				});
+				try {
+					expect(
+						await admin.requestRelease({
+							pinId: pin?.id as string,
+							expectedRuleRevision: 1,
+							administratorId: "admin-1",
+							reference:
+								"https://github.com/AgoraIO-Extensions/agent-infra/issues/5282",
+							requestId: "request-admin",
+							traceId: "trace-admin",
+						}),
+					).toMatchObject({ outcome: "recorded", closed: 1 });
+					connection.loseDelete = true;
+					expect(await tick()).toBe(1);
+					connection.loseDelete = false;
+					expect(
+						connection.requests
+							.filter(({ method }) => method === "DELETE")
+							.map(({ path }) => path),
+					).toEqual([
+						`/connection/v1/agents/connection-agent-a/oauth-clients/${old.registrationKey}`,
+					]);
+
+					await expect(
+						dynamicReader().resolveInput(
+							aliceExecution,
+							new AbortController().signal,
+						),
+					).rejects.toThrow();
+					const fresh = await permittedInstall();
+					expect(fresh.registrationKey).not.toBe(old.registrationKey);
+					expect(tokenRequests()).toHaveLength(2);
+					await admin.sweep();
+					const input = await dynamicReader().resolveInput(
+						aliceExecution,
+						new AbortController().signal,
+					);
+					expect(input).toMatchObject({
+						instanceRef: (
+							connection.receipts.get(fresh.registrationKey) as {
+								instanceId: string;
+							}
+						).instanceId,
+					});
+					const [history] = await client`select a.status, m.revoke_state,
+						c.status as revoke_command, p.principal_id, p.user_id,
+						p.release_requested_at is not null as releasing, p.released_at is not null as released
+						from platform.connection_installation_authorizations a
+						join platform.connection_manual_installations m on m.authorization_id=a.id
+						join platform.connection_installation_commands c on c.authorization_id=a.id and c.command='revoke'
+						join platform.connection_principal_pins p on p.id=${pin?.id}
+						where a.id=${old.projection.authorizationId}`;
+					expect(history).toEqual({
+						status: "revoked",
+						revoke_state: "unknown",
+						revoke_command: "unknown",
+						principal_id: "principal-a",
+						user_id: "alice",
+						releasing: true,
+						released: false,
+					});
+					expect(
+						await admin.recordVerification({
+							pinId: pin?.id as string,
+							expectedRuleRevision: 2,
+							administratorId: "admin-1",
+							reference:
+								"https://github.com/AgoraIO-Extensions/agent-infra/issues/5282",
+							requestId: "request-mismatch",
+							traceId: "trace-mismatch",
+							result: "inconsistent",
+						}),
+					).toMatchObject({ outcome: "recorded", closed: 1 });
+					expect(await refusal()).toBe("authorization_required");
+					await expect(begin()).rejects.toMatchObject({ code: "pin_blocked" });
+					expect(
+						(
+							await client`select verification_state, release_reason from
+						platform.connection_principal_pins where id=${pin?.id}`
+						)[0],
+					).toEqual({
+						verification_state: "mismatch",
+						release_reason: "administrator",
+					});
+				} finally {
+					await admin.close();
+				}
+			});
+		},
+		confirmTimeout * 2,
+	);
+
+	it(
 		"publishes the exchange once from the pinned candidate and writes the permit from its evidence",
 		async () => {
 			await withDynamicPublication(publicationContract, async () => {

@@ -498,7 +498,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 						a.execution_id, m.template, m.template_digest, m.registration_key, m.registration_key_hash,
 						m.supply_attempt_id, m.supply_state, m.registration_state, m.receipt, m.configuration,
 						m.revoke_state, m.consumer_id, m.agent_id, m.association_revision, m.connection_agent_id,
-						m.descriptor, m.descriptor_digest, m.preparation,
+						m.descriptor, m.descriptor_digest, m.preparation, m.reauthorization,
 						a.expires_at > clock_timestamp() as live
 					from platform.connection_installation_authorizations a
 					join platform.connection_manual_installations m on m.authorization_id = a.id
@@ -509,7 +509,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 						a.execution_id, m.template, m.template_digest, m.registration_key, m.registration_key_hash,
 						m.supply_attempt_id, m.supply_state, m.registration_state, m.receipt, m.configuration,
 						m.revoke_state, m.consumer_id, m.agent_id, m.association_revision, m.connection_agent_id,
-						m.descriptor, m.descriptor_digest, m.preparation,
+						m.descriptor, m.descriptor_digest, m.preparation, m.reauthorization,
 						a.expires_at > clock_timestamp() as live
 					from platform.connection_installation_authorizations a
 					join platform.connection_manual_installations m on m.authorization_id = a.id
@@ -714,6 +714,11 @@ export class PostgresConnectionManualInstallationStoreV1 {
 			for update
 		`);
 		return row && (includeExpired || row.live === true) ? row : undefined;
+	}
+
+	#installationPinAllows() {
+		return sql`(${connectionManualExceptionLiveV1(this.#policy)}
+			and ${connectionEmployeePinAllowsInstallationSql(sql`a.user_id`, sql`m.reauthorization`, this.#policy)})`;
 	}
 
 	/** Recheck the DB clock and original Session after any audit/lock wait, before delivery. */
@@ -1019,22 +1024,22 @@ export class PostgresConnectionManualInstallationStoreV1 {
 			)
 				return false;
 			if (!row.associationLocked) return false;
-			if (input.command === "prepare")
+			if (input.command !== "revoke")
 				await lockEmployeeConnectionPins(tx, row.user_id as string);
 			// Commit point: attempt, authorization (revoke uses its own attempt) and installation Session binding.
 			const committed = await tx.execute(sql`
 				update platform.connection_installation_commands c set status='sending', delivery_digest=${input.deliveryDigest},
 					updated_at=clock_timestamp()
 				from platform.connection_installation_authorizations a
+				join platform.connection_manual_installations m on m.authorization_id=a.id
 				where c.id=${input.commandId} and c.delivery_digest is null
 					and c.attempt_id=${input.attemptId} and c.attempt_owner=${input.attemptOwner}
 					and c.attempt_expires_at > clock_timestamp()
 					and a.id=c.authorization_id and (c.command='revoke' or a.expires_at > clock_timestamp())
 					and ${
-						input.command === "prepare"
-							? sql`(${connectionManualExceptionLiveV1(this.#policy)}
-						and ${connectionEmployeePinAllowsInstallationSql(row.user_id as string, this.#policy)})`
-							: sql`true`
+						input.command === "revoke"
+							? sql`true`
+							: this.#installationPinAllows()
 					}
 					and ${templateSessionHolds(row.template)}
 				returning c.id
@@ -1124,12 +1129,15 @@ export class PostgresConnectionManualInstallationStoreV1 {
 			const template = ConnectionRegistrationTemplateV1Schema.parse(
 				row.template,
 			);
+			if (input.phase === "confirm_exchange")
+				await lockEmployeeConnectionPins(tx, row.user_id as string);
 			const [receipt] =
 				input.phase === "confirm_exchange"
 					? await tx.execute(sql`
 						select r.id, r.revision, r.candidate_digest from platform.connection_principal_pin_receipts r
+						join platform.connection_manual_installations m on m.authorization_id=r.authorization_id
 						join platform.connection_principal_pins pin on pin.id=r.pin_id and pin.revision=r.pin_revision
-							and pin.released_at is null and ${connectionPrincipalPinPermitsSql("pin", this.#policy)}
+							and ${connectionPrincipalPinPermitsSql(sql`pin`, sql`m.reauthorization`, this.#policy)}
 						join platform.connection_installation_commands b on b.authorization_id=r.authorization_id
 							and b.id=r.phase_command_id and b.command='confirm_binding_readback' and b.status='completed'
 						where r.confirm_command_id=${input.confirmCommandId} and r.authorization_id=${input.authorizationId}
@@ -1168,6 +1176,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 					and m.registration_state='registered' and m.supply_state='confirmed'
 					and m.revoke_state='not_required' and m.descriptor_digest is not null
 					and ${connectionManualExceptionLiveV1(this.#policy)}
+					and (${input.phase === "confirm_binding_readback"} or ${this.#installationPinAllows()})
 					and ${installationSessionHolds(template.reference, template.claim, template.target)}
 					and not exists (select 1 from platform.connection_installation_commands prior
 						where prior.authorization_id=c.authorization_id
@@ -1331,7 +1340,11 @@ export class PostgresConnectionManualInstallationStoreV1 {
 					);
 				const pins = await tx.execute(sql`
 					select id, revision, principal_id, user_id,
-						${connectionPrincipalPinPermitsSql("connection_principal_pins", this.#policy)} as permits
+						${connectionPrincipalPinPermitsSql(
+							sql`connection_principal_pins`,
+							sql`(select reauthorization from platform.connection_manual_installations where authorization_id=${input.authorizationId})`,
+							this.#policy,
+						)} as permits
 					from platform.connection_principal_pins
 					where issuer=${issuer} and released_at is null
 						and (principal_id=${principalId} or user_id=${userId})
@@ -1366,7 +1379,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 								else ${connectionPrincipalPinDeadlineSql(this.#policy)} end,
 							overdue_at=case when verification_state='pending' then overdue_at else null end,
 							rule_revision=rule_revision+1
-						where id=${holder.id as string} and released_at is null and release_requested_at is null
+						where id=${holder.id as string} and released_at is null and verification_state <> 'mismatch'
 							and ${holds}
 						returning id
 					`);
@@ -1384,12 +1397,13 @@ export class PostgresConnectionManualInstallationStoreV1 {
 					: await tx.execute(sql`
 						select count(*) >= ${exception.maximumPinnedPrincipals} as full
 						from platform.connection_principal_pins where released_at is null`);
-				// An own pin that no longer backs permits (overdue, inconsistent, being
-				// released or suspended, or past `notAfter`) accepts no new installation.
+				// The new authorization must still refer to the same pin and boundaries.
+				// A released pin may not turn its outstanding reauthorization into a first pin.
 				if (
 					conflict ||
 					capacity?.full === true ||
-					(own !== undefined && own.permits !== true)
+					(own !== undefined && own.permits !== true) ||
+					(own === undefined && row.reauthorization != null)
 				) {
 					if (!(await this.#rejectConfirm(tx, input, holds)))
 						throw uncommitted();
@@ -1421,7 +1435,9 @@ export class PostgresConnectionManualInstallationStoreV1 {
 					from platform.connection_installation_authorizations a
 					join platform.connection_principal_pins pin on pin.id=${pinId} and pin.released_at is null
 						and pin.issuer=${issuer} and pin.principal_id=${principalId} and pin.user_id=${userId}
+					join platform.connection_manual_installations m on m.authorization_id=a.id
 					where a.id=${input.authorizationId} and ${holds}
+						and ${connectionPrincipalPinPermitsSql(sql`pin`, sql`m.reauthorization`, this.#policy)}
 					returning id, revision
 				`);
 				const done = await tx.execute(sql`
@@ -1561,7 +1577,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 						and a.id=${input.authorizationId} and a.status='confirmed' and a.expires_at > clock_timestamp()
 						and m.registration_state='registered' and m.supply_state='confirmed'
 						and m.revoke_state='not_required' and m.descriptor_digest=${row.descriptor_digest as string}
-						and ${connectionManualExceptionLiveV1(this.#policy)}
+						and ${this.#installationPinAllows()}
 						and ${installationSessionHolds(template.reference, template.claim, template.target)})`;
 				// The receipt the exchange phase was opened with, still on its active pin.
 				const [source] = await tx.execute(sql`
@@ -1902,12 +1918,12 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				update platform.connection_installation_commands c
 				set status='completed', updated_at=clock_timestamp()
 				from platform.connection_installation_authorizations a
+				join platform.connection_manual_installations m on m.authorization_id=a.id
 				where c.id=${input.commandId} and a.id=c.authorization_id
 					and c.status='sending' and c.attempt_id=${input.attemptId} and c.attempt_owner=${input.attemptOwner}
 					and c.attempt_expires_at > clock_timestamp() and a.expires_at > clock_timestamp()
 					and ${installationSessionHolds(template.reference, template.claim, template.target)}
-				returning (${connectionManualExceptionLiveV1(this.#policy)}
-					and ${connectionEmployeePinAllowsInstallationSql(authorization.principal.id, this.#policy)}) as eligible
+				returning ${this.#installationPinAllows()} as eligible
 			`);
 			if (!settled) return unknown(receipt);
 			if (!bindable || settled.eligible !== true) {
@@ -2326,6 +2342,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 		)
 			return "denied";
 		// The directory read may have outlasted the permit or the current claim.
+		await lockEmployeeConnectionPins(tx, row.user_id as string);
 		const [final] = await tx.execute(sql`
 			select ${this.#permitUsable(permit.id, request.authorizationId)}
 				and ${installationSessionHolds(current.reference, current.claim, current.preparation)}
@@ -2362,7 +2379,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				and a.status='confirmed' and m.registration_state='registered'
 				and m.supply_state='confirmed' and m.revoke_state='not_required'
 				and m.descriptor_digest=t.descriptor_digest
-				and ${connectionManualExceptionLiveV1(this.#policy)})`;
+				and ${connectionPrincipalPinPermitsSql(sql`pin`, sql`m.reauthorization`, this.#policy, { readExisting: true })})`;
 	}
 
 	/**
@@ -2431,24 +2448,19 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				 * fence count; another live claim of the same Execution never does.
 				 */
 				const permit = async (commandId?: string) => {
-					const admitting =
-						request.purpose === "command" &&
-						request.command?.command === "prepare";
-					if (admitting)
+					const revoking = request.command?.command === "revoke";
+					if (!revoking)
 						await lockEmployeeConnectionPins(tx, authorization.principal.id);
 					const [final] = await tx.execute(sql`
 						select a.expires_at > clock_timestamp()
 							and ${installationSessionHolds(template.reference, template.claim, template.target)}
-							and ${
-								admitting
-									? sql`(${connectionManualExceptionLiveV1(this.#policy)}
-									and ${connectionEmployeePinAllowsInstallationSql(authorization.principal.id, this.#policy)})`
-									: sql`true`
-							}
+							and ${revoking ? sql`true` : this.#installationPinAllows()}
 							and (${commandId === undefined} or exists (select 1 from platform.connection_installation_commands c
 								where c.id=${commandId ?? null} and c.authorization_id=a.id and c.status='sending'
 									and c.attempt_expires_at > clock_timestamp())) as live
-						from platform.connection_installation_authorizations a where a.id=${request.authorizationId}
+						from platform.connection_installation_authorizations a
+						join platform.connection_manual_installations m on m.authorization_id=a.id
+						where a.id=${request.authorizationId}
 					`);
 					return final?.live === true ? "allowed" : "denied";
 				};
@@ -2559,7 +2571,8 @@ export class PostgresConnectionManualInstallationStoreV1 {
 								and r.claim_fence=${template.claim.fence} and r.expires_at > clock_timestamp()
 							join platform.connection_principal_pins pin on pin.id=r.pin_id
 								and pin.revision=r.pin_revision and pin.released_at is null
-								and ${connectionPrincipalPinPermitsSql("pin", this.#policy)}
+							join platform.connection_manual_installations m on m.authorization_id=r.authorization_id
+								and ${connectionPrincipalPinPermitsSql(sql`pin`, sql`m.reauthorization`, this.#policy)}
 							join platform.connection_installation_commands b on b.id=r.phase_command_id
 								and b.authorization_id=p.authorization_id and b.command='confirm_binding_readback'
 								and b.status='completed'
