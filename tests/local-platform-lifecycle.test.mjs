@@ -25,25 +25,25 @@ async function executable(directory, name, body) {
 	await chmod(path, 0o755);
 }
 
-// A free loopback port, or false when `port` is given and taken.
-function listenable(port = 0) {
+// Whether a TCP port is free to listen on.
+function listenable(port) {
 	return new Promise((resolve) => {
 		const server = createServer();
 		server.once("error", () => resolve(false));
-		server.listen(port, "0.0.0.0", () => {
-			const { port: bound } = server.address();
-			server.close(() => resolve(bound));
-		});
+		server.listen(port, "0.0.0.0", () => server.close(() => resolve(true)));
 	});
 }
 
 // platform.sh forwards the native metadata Worker on the configured port plus
 // one. A fixed pair fails every test while any process still listens on it, so
-// each fixture takes a free pair (#5273).
+// each fixture takes a free pair (#5273). The pair is drawn below the
+// ephemeral port ranges (macOS from 49152, Linux from 32768): ports there are
+// handed out in sequence, so the port after a fresh ephemeral port is soon
+// taken by some other connection.
 async function freePortPair() {
-	for (let attempt = 0; attempt < 20; attempt += 1) {
-		const port = await listenable();
-		if (port && port < 65535 && (await listenable(port + 1)))
+	for (let attempt = 0; attempt < 50; attempt += 1) {
+		const port = 20_000 + Math.floor(Math.random() * 12_000);
+		if ((await listenable(port)) && (await listenable(port + 1)))
 			return [port, port + 1];
 	}
 	throw new Error("native metadata fixture ports unavailable");
