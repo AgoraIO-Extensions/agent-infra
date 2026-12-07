@@ -172,6 +172,7 @@ type DeploymentConfiguration = (
 	};
 	readonly signing: ConversationRuntimeOptionsV2["signing"];
 	readonly directory: ConversationRuntimeOptionsV2["directory"];
+	readonly archiveUserDirectory?: ConversationRuntimeOptionsV2["directory"];
 	readonly wecom: unknown;
 	readonly connectionConsumerProfile?: unknown;
 	readonly connectionConsumerApproval?: unknown;
@@ -369,6 +370,7 @@ const {
 	workloadInput: configuredWorkloadInputFromModule,
 	signing,
 	directory: configuredDirectory,
+	archiveUserDirectory: configuredArchiveUserDirectory,
 	oidcEmployees,
 	wecom,
 	connectionConsumerProfile,
@@ -1520,7 +1522,9 @@ async function createPreparedOwning(
 			workerId: instanceId,
 			signing,
 			directory,
-			archiveUserDirectory: employeeAuthority?.archiveUserDirectory,
+			archiveUserDirectory:
+				employeeAuthority?.archiveUserDirectory ??
+				configuredArchiveUserDirectory,
 			...(authorizedInstallation
 				? { connectionInstallation: authorizedInstallation }
 				: {}),

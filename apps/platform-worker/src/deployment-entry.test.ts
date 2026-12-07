@@ -905,6 +905,14 @@ try {
    process.exit(0);
  }
 	const conversation = await entry.createPlatformConversationWorkerOptionsV2(signal);
+	if (process.env.RUN_ARCHIVE_DIRECTORY === 'true') {
+   const userId = 'actor-fixture';
+   const ordinary = await conversation.directory.resolveUser(userId);
+   const archive = await conversation.archiveUserDirectory?.resolveUser(userId);
+   console.log(JSON.stringify({ ordinary, archive: archive ?? null }));
+   await conversation.closeDeployment();
+   process.exit(0);
+ }
 	if (process.env.RUN_MANUAL_ENABLED) {
 	 const bootstrap = globalThis.manualBootstrap;
 	 try {
@@ -1345,6 +1353,39 @@ it("uses the selected deployment database for all Worker consumers and prepares 
 		},
 		installationConfigured: false,
 	});
+});
+
+it("wires a replacement identity adapter's independent archive port and never falls back to its ordinary directory", async () => {
+	const path = join(directory, "configuration.mjs");
+	const original = await readFile(path, "utf8");
+	const ordinary = {
+		schemaVersion: 1,
+		userId: "actor-fixture",
+		accountStatus: "active",
+		organizationIds: ["ordinary-team"],
+		authorizationRevision: "ordinary",
+	};
+	const archive = {
+		...ordinary,
+		organizationIds: [],
+		authorizationRevision: "fresh",
+	};
+	const withoutFresh = `${original}\nexport const directory = { resolveUser: async () => ${JSON.stringify(ordinary)} };\n`;
+	try {
+		await writeFile(path, withoutFresh);
+		const missing = run({ RUN_ARCHIVE_DIRECTORY: "true" });
+		expect(missing.status, missing.stderr).toBe(0);
+		expect(JSON.parse(missing.stdout)).toEqual({ ordinary, archive: null });
+		await writeFile(
+			path,
+			`${withoutFresh}export const archiveUserDirectory = { resolveUser: async () => ${JSON.stringify(archive)} };\n`,
+		);
+		const provided = run({ RUN_ARCHIVE_DIRECTORY: "true" });
+		expect(provided.status, provided.stderr).toBe(0);
+		expect(JSON.parse(provided.stdout)).toEqual({ ordinary, archive });
+	} finally {
+		await writeFile(path, original);
+	}
 });
 
 it("wires the Core replacement probe through the Worker assembly", () => {

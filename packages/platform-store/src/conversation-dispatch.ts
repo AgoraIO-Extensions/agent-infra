@@ -33,6 +33,7 @@ import {
 	archiveRecoveryOperation,
 	archiveRecoveryScope,
 	lockArchiveRecoveryGovernance,
+	readArchiveLeaseClock,
 	readBoundArchiveRecovery,
 } from "./conversation-archive-recovery.js";
 import {
@@ -217,7 +218,10 @@ export class PostgresConversationDispatchStoreV1
 		}
 		this.#userDirectory = options.userDirectory;
 		this.#archiveUserDirectory = options.archiveUserDirectory;
-		this.#archiveReadinessVersion = options.archiveReadinessVersion;
+		this.#archiveReadinessVersion =
+			typeof this.#archiveUserDirectory?.resolveUser === "function"
+				? options.archiveReadinessVersion
+				: undefined;
 		this.#maximumWaitingTasksPerAgent = options.maximumWaitingTasksPerAgent;
 		this.#evaluationPolicy = options.evaluationPolicy;
 		if (
@@ -538,6 +542,7 @@ export class PostgresConversationDispatchStoreV1
 			return false;
 		let reopened = false;
 		const committed = await transactionResult(this.#client, async (tx) => {
+			let archiveDeadline: number | undefined;
 			await lockArchiveRecoveryGovernance(tx, recovery.intentId);
 			const state = await this.#archivePreflightState(tx, claim);
 			const verified =
@@ -584,6 +589,7 @@ export class PostgresConversationDispatchStoreV1
 					}),
 					revision: last.archive.revision + 1,
 				};
+				archiveDeadline = archive.deadlineAtMs;
 				await tx`
 					insert into platform.audit_events (id,trace_id,actor_type,actor_id,action,
 						target_type,target_id,outcome,request_id,agent_id,details)
@@ -626,17 +632,27 @@ export class PostgresConversationDispatchStoreV1
 				returning id
 			`;
 			if (!settled) throw new StaleDispatchLease();
-			if (
-				verified &&
-				state &&
-				!(await archiveIntentAuthorityCurrent(
+			if (verified && state) {
+				if (
+					!(await archiveIntentAuthorityCurrent(
+						tx,
+						verified.intent.payload.boundary,
+						executionPrincipalProjection(state.execution),
+						this.#archiveUserDirectory,
+					))
+				)
+					throw new StaleDispatchLease();
+				const now = await readArchiveLeaseClock(
 					tx,
-					verified.intent.payload.boundary,
-					executionPrincipalProjection(state.execution),
-					this.#archiveUserDirectory,
-				))
-			)
-				throw new StaleDispatchLease();
+					verified.intent.lease_expires_at,
+				);
+				if (
+					now === undefined ||
+					archiveDeadline === undefined ||
+					now >= archiveDeadline
+				)
+					throw new StaleDispatchLease();
+			}
 		});
 		return committed && reopened;
 	}
@@ -2320,6 +2336,16 @@ export class PostgresConversationDispatchStoreV1
 				>`select exists(select 1 from platform.conversation_events
 				where execution_id=${claim.executionId} and conversation_id=${claim.conversationId} and source='runtime'
 				and event_type='execution.status' and event_payload->>'status'=${state.execution.status}) as found`;
+				// Timestamp new progress only after the first strict directory read.
+				const progressClock = currentRecovery
+					? await readArchiveLeaseClock(tx, state.outbox.lease_expires_at)
+					: clock.now;
+				if (
+					progressClock === undefined ||
+					(currentRecovery &&
+						progressClock >= currentRecovery.last.archive.deadlineAtMs)
+				)
+					return null;
 				const acknowledgedCursor =
 					input.acknowledgedCursor ?? previous?.acknowledgedCursor ?? null;
 				let pendingCursor =
@@ -2347,17 +2373,17 @@ export class PostgresConversationDispatchStoreV1
 					(committedAckBeforeDeadline ||
 						(input.complete &&
 							(!claim.archiveRecovery || currentRecovery !== undefined) &&
-							(!previous || clock.now < previous.deadlineAtMs)));
+							(!previous || progressClock < previous.deadlineAtMs)));
 				const sourceFacts = {
 					terminalSourceVerified: binding.terminalSourceRef !== null,
 					targetUnavailable,
 				};
-				let decisionAt = clock.now;
+				let decisionAt = progressClock;
 				let archive = advanceConversationArchiveV1({
 					...sourceFacts,
 					...(previous ? { previous } : {}),
 					ref: previous?.ref ?? randomUUID(),
-					nowMs: clock.now,
+					nowMs: progressClock,
 					budgetMs: input.budgetMs,
 					cursor: currentCursor,
 					...(input.acknowledgedCursor
@@ -2406,6 +2432,8 @@ export class PostgresConversationDispatchStoreV1
 				 exists(select 1 from platform.outbox_items where id=${claim.itemId} and status='processing' and lease_owner=${claim.leaseOwner}
 				 and delivery_fence=${claim.deliveryFence} and lease_expires_at>clock_timestamp()) as owned`;
 				if (!finalClock?.owned) throw new StaleDispatchLease();
+				if (currentRecovery && finalClock.now >= archive.deadlineAtMs)
+					throw new StaleDispatchLease();
 				decisionAt = finalClock.now;
 				const settled = advanceConversationArchiveV1({
 					...sourceFacts,
@@ -2447,22 +2475,30 @@ export class PostgresConversationDispatchStoreV1
 				}
 				// An ACK already committed in an earlier transaction can settle the
 				// round on restart. Accepting new progress still needs current authority.
-				if (
-					currentRecovery &&
-					!(await archiveIntentAuthorityCurrent(
+				if (currentRecovery) {
+					if (
+						!(await archiveIntentAuthorityCurrent(
+							tx,
+							currentRecovery.intent.payload.boundary,
+							executionPrincipalProjection(state.execution),
+							this.#archiveUserDirectory,
+						))
+					)
+						throw new StaleDispatchLease();
+					const now = await readArchiveLeaseClock(
 						tx,
-						currentRecovery.intent.payload.boundary,
-						executionPrincipalProjection(state.execution),
-						this.#archiveUserDirectory,
-					))
-				)
-					throw new StaleDispatchLease();
+						state.outbox.lease_expires_at,
+					);
+					if (now === undefined || now >= archive.deadlineAtMs)
+						throw new StaleDispatchLease();
+					decisionAt = now;
+				}
 				return {
 					status,
 					terminalSourceVerified: sourceFacts.terminalSourceVerified,
 					remainingMs:
 						status === "pending"
-							? Math.max(0, archive.deadlineAtMs - finalClock.now)
+							? Math.max(0, archive.deadlineAtMs - decisionAt)
 							: 0,
 				};
 			}),

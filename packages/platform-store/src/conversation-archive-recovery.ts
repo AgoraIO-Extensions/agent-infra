@@ -593,6 +593,19 @@ export async function archiveIntentAuthorityCurrent(
 	return true;
 }
 
+/** Sample the clock against the original locked lease, even after a settlement CAS. */
+export async function readArchiveLeaseClock(
+	tx: Transaction,
+	leaseExpiresAt: Date | null,
+): Promise<number | undefined> {
+	const [lease] = await tx<{ now_ms: number; active: boolean | null }[]>`
+		with sample as (select clock_timestamp() as observed_at)
+		select floor(extract(epoch from observed_at) * 1000)::float8 as now_ms,
+			${leaseExpiresAt}::timestamptz > observed_at as active from sample
+	`;
+	return lease?.active ? lease.now_ms : undefined;
+}
+
 export async function readBoundArchiveRecovery(
 	tx: Transaction,
 	state: DispatchState,
@@ -818,9 +831,7 @@ export async function readBoundArchiveRecovery(
 	const leaseExpiresAt = preflight
 		? intent.lease_expires_at
 		: outbox.lease_expires_at;
-	const [lease] = await tx<{ active: boolean | null }[]>`
-		select ${leaseExpiresAt}::timestamptz > clock_timestamp() as active
-	`;
-	if (!lease?.active) return undefined;
+	if ((await readArchiveLeaseClock(tx, leaseExpiresAt)) === undefined)
+		return undefined;
 	return { intent, last, priorBinding };
 }

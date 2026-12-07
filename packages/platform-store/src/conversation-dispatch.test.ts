@@ -57,6 +57,7 @@ import { createConversationExecutionUseCaseV1 } from "../../platform-core/src/co
 import { FakeConversationRuntimeHostV1 } from "../../platform-core/src/fake-conversation-runtime-host.ts";
 import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
 import { PostgresConversationDispatchStoreV1 } from "./conversation-dispatch.ts";
+import { StaleDispatchLease } from "./conversation-dispatch-common.js";
 import { PostgresConversationEventTransactionV1 } from "./conversation-events.ts";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.ts";
 import { PostgresConversationQueryV1 } from "./conversation-query.ts";
@@ -14480,6 +14481,11 @@ describe("terminal original Turn control authority (#4266)", () => {
 				archiveRecoveryWriteEnabled: false,
 			});
 			let directoryActive = true;
+			let pauseArchiveDirectory: ((read: number) => Promise<void>) | undefined;
+			let archiveReads = 0;
+			const waitPast = async (deadline: number) => {
+				await client`select pg_sleep(greatest(0, (${deadline + 25}::float8 / 1000) - extract(epoch from clock_timestamp())::float8))`;
+			};
 			const taskUser = (userId: string, active: boolean) => ({
 				schemaVersion: 1 as const,
 				userId,
@@ -14488,8 +14494,11 @@ describe("terminal original Turn control authority (#4266)", () => {
 				authorizationRevision: "identity-dispatch",
 			});
 			const archiveUserDirectory = {
-				resolveUser: async (userId: string) =>
-					taskUser(userId, directoryActive),
+				async resolveUser(userId: string) {
+					if (pauseArchiveDirectory)
+						await pauseArchiveDirectory(++archiveReads);
+					return taskUser(userId, directoryActive);
+				},
 			};
 			const eventsTransaction = new PostgresConversationEventTransactionV1({
 				databaseUrl,
@@ -14506,22 +14515,40 @@ describe("terminal original Turn control authority (#4266)", () => {
 			const legacyWorker = new PostgresConversationDispatchStoreV1({
 				databaseUrl,
 			});
+			const workerWithoutFreshDirectory =
+				new PostgresConversationDispatchStoreV1({
+					databaseUrl,
+					archiveReadinessVersion: 2,
+					userDirectory: {
+						resolveUser: async (userId) => taskUser(userId, true),
+					},
+				});
 			const legacyCannotClaim = async () => {
-				expect(
-					await legacyWorker.findDispatchable({ limit: 256 }),
-				).not.toContainEqual(expect.objectContaining({ itemId: work.itemId }));
-				const before = await dispatchState(work);
-				expect(
-					(
-						await legacyWorker.claim({
-							schemaVersion: 1,
-							itemId: work.itemId,
-							workerId: "legacy-worker",
-							leaseDurationMs: 30_000,
-						})
-					).outcome,
-				).not.toBe("claimed");
-				expect(await dispatchState(work)).toEqual(before);
+				const readLeases = () => client`
+					select id, status, attempt_count, delivery_fence, lease_owner, lease_expires_at
+					from platform.outbox_items where id=${work.itemId}
+						or (scope_id=${work.itemId} and operation='conversation.archive.recovery.v1')
+					order by id
+				`;
+				const before = await readLeases();
+				for (const worker of [legacyWorker, workerWithoutFreshDirectory]) {
+					expect(
+						await worker.findDispatchable({ limit: 256 }),
+					).not.toContainEqual(
+						expect.objectContaining({ itemId: work.itemId }),
+					);
+					expect(
+						(
+							await worker.claim({
+								schemaVersion: 1,
+								itemId: work.itemId,
+								workerId: "ineligible-worker",
+								leaseDurationMs: 30_000,
+							})
+						).outcome,
+					).not.toBe("claimed");
+				}
+				expect(await readLeases()).toEqual(before);
 			};
 			const readAuthority = {
 				schemaVersion: 1 as const,
@@ -14905,6 +14932,34 @@ describe("terminal original Turn control authority (#4266)", () => {
 				expect(await observe()).toEqual(history);
 				expect((await dispatchState(work))?.status).toBe("failed");
 				directoryActive = true;
+				for (const boundary of ["round", "intent-lease"] as const) {
+					const [leaseWindow] = await client<{ end_ms: number }[]>`
+						update platform.outbox_items set lease_expires_at=clock_timestamp()+interval '2 seconds'
+						where id=${scheduled[0]?.recoveryRef ?? ""}
+						returning floor(extract(epoch from lease_expires_at)*1000)::float8 as end_ms
+					`;
+					if (!leaseWindow) throw new Error("Missing preflight lease");
+					archiveReads = 0;
+					pauseArchiveDirectory = async (read) => {
+						if (read !== 2) return;
+						if (boundary === "intent-lease") await waitPast(leaseWindow.end_ms);
+						else await client`select pg_sleep(0.4)`;
+					};
+					try {
+						expect(
+							await store.settleArchiveRecoveryProof({
+								claim: lease.claim,
+								proof: archiveTarget,
+								budgetMs: boundary === "round" ? 300 : 10_000,
+							}),
+						).toBe(false);
+						expect(archiveReads).toBe(2);
+						expect(await observe()).toEqual(history);
+						expect((await dispatchState(work))?.status).toBe("failed");
+					} finally {
+						pauseArchiveDirectory = undefined;
+					}
+				}
 				await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second'
 				where id=${scheduled[0]?.recoveryRef ?? ""}`;
 				expect((await run("verify-original")).outcome).toBe("retry");
@@ -15035,14 +15090,61 @@ describe("terminal original Turn control authority (#4266)", () => {
 						(await observe()).at(-1)?.details.archive.acknowledgedCursor,
 					).toBeNull();
 					directoryActive = true;
-					expect(
-						await store.archiveOriginalTurn({
+					const ack = () =>
+						store.archiveOriginalTurn({
 							claim: original,
 							budgetMs: 10_000,
 							acknowledgedCursor: "explicit-recovery-cursor",
 							archiveTarget,
-						}),
-					).toMatchObject({ status: "pending" });
+						});
+					const last = (await observe()).at(-1)?.details.archive;
+					if (!last) throw new Error("Missing pending archive");
+					const lastAuditId = `conversation.archive:${work.executionId}:${String(last.revision).padStart(16, "0")}`;
+					for (const read of [1, 2] as const) {
+						const [window] = await client<{ end_ms: number }[]>`
+							update platform.audit_events set details=jsonb_set(details, '{archive,deadlineAtMs}',
+								to_jsonb(floor(extract(epoch from clock_timestamp())*1000)::bigint + 900))
+							where id=${lastAuditId}
+							returning (details->'archive'->>'deadlineAtMs')::float8 as end_ms
+						`;
+						if (!window) throw new Error("Missing observation");
+						const before = await observe();
+						archiveReads = 0;
+						pauseArchiveDirectory = async (attempt) => {
+							if (attempt === read) await waitPast(window.end_ms);
+						};
+						try {
+							if (read === 1) await expect(ack()).resolves.toBeNull();
+							else
+								await expect(ack()).rejects.toBeInstanceOf(StaleDispatchLease);
+							expect(archiveReads).toBe(read);
+							expect(await observe()).toEqual(before);
+						} finally {
+							pauseArchiveDirectory = undefined;
+							await client`update platform.audit_events set details=jsonb_set(details, '{archive,deadlineAtMs}',
+								to_jsonb(${last.deadlineAtMs}::bigint)) where id=${lastAuditId}`;
+						}
+					}
+					const [ackLease] = await client<{ end_ms: number }[]>`
+						update platform.outbox_items set lease_expires_at=clock_timestamp()+interval '1 second'
+						where id=${work.itemId}
+						returning floor(extract(epoch from lease_expires_at)*1000)::float8 as end_ms
+					`;
+					if (!ackLease) throw new Error("Missing open archive lease");
+					const beforeLateLease = await observe();
+					archiveReads = 0;
+					pauseArchiveDirectory = async (read) => {
+						if (read === 2) await waitPast(ackLease.end_ms);
+					};
+					try {
+						await expect(ack()).rejects.toBeInstanceOf(StaleDispatchLease);
+						expect(archiveReads).toBe(2);
+						expect(await observe()).toEqual(beforeLateLease);
+					} finally {
+						pauseArchiveDirectory = undefined;
+						await client`update platform.outbox_items set lease_expires_at=clock_timestamp()+interval '30 seconds' where id=${work.itemId}`;
+					}
+					expect(await ack()).toMatchObject({ status: "pending" });
 					expect(
 						(await observe()).at(-1)?.details.archive.acknowledgedCursor,
 					).toBe("explicit-recovery-cursor");
@@ -15079,6 +15181,7 @@ describe("terminal original Turn control authority (#4266)", () => {
 					store.close(),
 					executionTransaction.close(),
 					legacyWorker.close(),
+					workerWithoutFreshDirectory.close(),
 					suspendedWriter.close(),
 					eventsTransaction.close(),
 				]);
