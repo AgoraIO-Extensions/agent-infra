@@ -1,0 +1,246 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { patrol } from "../scripts/dev-agents/patrol.mjs";
+
+// Shared by the tests/dev-agents-patrol-run-*.test.mjs files. They drive whole
+// patrol rounds: state is written through the state.mjs command entry, GitHub
+// and Codex Desktop are fakes, and assertions look only at what reaches the
+// user, the sessions and the state files.
+
+const STATE = fileURLToPath(
+	new URL("../scripts/dev-agents/state.mjs", import.meta.url),
+);
+export const OWNER = "11111111-1111-4111-8111-111111111111";
+export const OTHER = "22222222-2222-4222-8222-222222222222";
+export const HOUR = 3_600_000;
+export const GIB = 1024 ** 3;
+
+export function fakeGithub(world) {
+	return {
+		status: () => world.status ?? {},
+		// `pulls: null` makes the open PR list read fail.
+		pulls: () => {
+			if (world.pulls === null) throw new Error("pulls read failed");
+			return { pulls: world.pulls ?? [] };
+		},
+		// Each Issue is open with no §5.3 claim unless the world says otherwise.
+		issues: (numbers) =>
+			new Map(
+				numbers.map((number) => [
+					number,
+					world.issues?.[number] ?? {
+						open: !(world.closed ?? []).includes(number),
+					},
+				]),
+			),
+		pullRequest: (number) => world.prs?.[number],
+		mergeCommit: (number) => world.merges?.[number] ?? null,
+		includes: (source, commit) =>
+			(world.histories?.[source] ?? []).includes(commit),
+		deployStatus: (target) =>
+			world.deploy?.[target] ?? {
+				target,
+				status: "idle",
+				active: [],
+				lastWrite: { run: 1, conclusion: "success" },
+				findings: [],
+			},
+	};
+}
+
+export function fakeDesktop(world) {
+	const queued = [];
+	return {
+		queued,
+		sessions: () =>
+			new Map(
+				Object.entries(world.sessions ?? {}).map(([id, entry]) => [
+					id,
+					{ archived: false, path: `${id}.jsonl`, ...entry },
+				]),
+			),
+		blocked: () => false,
+		objective: async () => null,
+		cliPath: () => undefined,
+		freeBytes: () => world.freeBytes ?? 500 * GIB,
+		queue: (session, message) => {
+			queued.push({ session, message });
+			return true;
+		},
+	};
+}
+
+export function harness(world = {}) {
+	const dir = mkdtempSync(join(tmpdir(), "dev-agents-run-"));
+	const github = fakeGithub(world);
+	const codex = fakeDesktop(world);
+	const messages = [];
+	const env = {
+		...process.env,
+		DEV_AGENTS_STATE_DIR: dir,
+		CODEX_HOME: join(dir, "codex-home"),
+		CODEX_THREAD_ID: "",
+	};
+	return {
+		dir,
+		github,
+		codex,
+		messages,
+		state: (...args) =>
+			execFileSync(process.execPath, [STATE, ...args], {
+				encoding: "utf8",
+				env,
+			}),
+		// A state.mjs command run from inside a Codex session.
+		stateAs: (session, ...args) =>
+			execFileSync(process.execPath, [STATE, ...args], {
+				encoding: "utf8",
+				env: { ...env, CODEX_THREAD_ID: session },
+			}),
+		round: (now = new Date()) =>
+			patrol({
+				dir,
+				github,
+				codex,
+				checkout: "/checkout",
+				diskPath: dir,
+				targets: [],
+				notify: (message) => {
+					messages.push(message);
+					return true;
+				},
+				wake: true,
+				now,
+			}),
+		// The error a rejected state.mjs command prints.
+		rejects: (...args) => {
+			try {
+				execFileSync(process.execPath, [STATE, ...args], {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "pipe"],
+					env,
+				});
+			} catch (error) {
+				return String(error.stderr);
+			}
+			assert.fail(`state.mjs ${args.join(" ")} was accepted`);
+		},
+		owners: () => JSON.parse(readFileSync(join(dir, "owners.json"), "utf8")),
+		takeover: () =>
+			JSON.parse(readFileSync(join(dir, "patrol", "takeover.json"), "utf8")),
+		notices: (session) => {
+			const path = join(dir, "notices", `${session}.json`);
+			return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : [];
+		},
+		blocker: (key) =>
+			JSON.parse(readFileSync(join(dir, "blockers", `${key}.json`), "utf8")),
+		close: () => rmSync(dir, { recursive: true, force: true }),
+	};
+}
+
+export const GONE = "33333333-3333-4333-8333-333333333333";
+export const KEEPER = "44444444-4444-4444-8444-444444444444";
+export const BANNED = "66666666-6666-4666-8666-666666666666";
+export const IDLER = "55555555-5555-4555-8555-555555555555";
+
+export const provenance = (session) =>
+	`<!-- agent-provenance:start -->\nAgent: codex\nAgent-Session-ID: ${session}\n<!-- agent-provenance:end -->`;
+
+// An Issue as GitHub answers it: created by `session`, then handed over by
+// each claim comment in turn (§5.3).
+export function issue(session, ...handoffs) {
+	const user = { type: "User", id: 7 };
+	let from = session;
+	return {
+		open: true,
+		issue: { body: provenance(session), user },
+		comments: handoffs.map((to, index) => {
+			const at = new Date(Date.UTC(2026, 11, 1, index)).toISOString();
+			const body = `<!-- agent-claim:start -->\nClaimed-By-Session: ${to}\nHandoff-From: ${from}\n<!-- agent-claim:end -->`;
+			from = to;
+			return {
+				body,
+				author_association: "MEMBER",
+				user,
+				created_at: at,
+				updated_at: at,
+			};
+		}),
+	};
+}
+
+export function agentPull(number, primary, fields = {}) {
+	return {
+		number,
+		title: `PR ${number}`,
+		url: `https://github.com/AgoraIO-Extensions/agent-infra/pull/${number}`,
+		isDraft: false,
+		updatedAt: new Date(Date.now() - HOUR).toISOString(),
+		mergeable: "MERGEABLE",
+		mergeStateStatus: "BLOCKED",
+		baseRefName: "main",
+		body: `Closes #${primary}`,
+		author: "owner",
+		labels: ["agent:codex"],
+		behindBy: 0,
+		comments: [],
+		...fields,
+	};
+}
+
+// The lines of the user's message after its timestamped heading.
+export const items = (message) => message.split("\n").slice(1);
+
+// The raw read pr-blockers diagnoses for an open PR.
+export function openPull(
+	number,
+	{ threads = [], pending = false, ...fields } = {},
+) {
+	return {
+		repository: {
+			branchProtectionRules: {
+				nodes: [{ pattern: "main", requiredStatusCheckContexts: ["PR Gate"] }],
+			},
+		},
+		pullRequest: {
+			number,
+			state: "OPEN",
+			isDraft: false,
+			baseRefName: "main",
+			mergeable: "MERGEABLE",
+			mergeStateStatus: "BLOCKED",
+			commits: {
+				nodes: [
+					{
+						commit: {
+							oid: "a".repeat(40),
+							statusCheckRollup: {
+								contexts: {
+									nodes: [
+										{
+											__typename: "StatusContext",
+											context: "PR Gate",
+											state: pending ? "PENDING" : "SUCCESS",
+											createdAt: new Date(Date.now() - 60_000).toISOString(),
+										},
+									],
+								},
+							},
+						},
+					},
+				],
+			},
+			reviewThreads: {
+				nodes: threads.map((login) => ({
+					isResolved: false,
+					comments: { nodes: [{ author: { login } }] },
+				})),
+			},
+			...fields,
+		},
+	};
+}

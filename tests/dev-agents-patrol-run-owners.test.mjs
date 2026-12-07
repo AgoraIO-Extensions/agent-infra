@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import {
+	agentPull,
+	BANNED,
+	GIB,
+	GONE,
+	HOUR,
+	harness,
+	IDLER,
+	issue,
+	KEEPER,
+	OTHER,
+	OWNER,
+} from "./dev-agents-patrol-harness.mjs";
+
+test("an Issue routes to its §5.3 claimed session, while a session that still works keeps an Issue claimed by a lost one", async () => {
+	const recent = Date.now() - HOUR;
+	const run = harness({
+		sessions: {
+			[OWNER]: { mtimeMs: recent },
+			[OTHER]: { mtimeMs: recent },
+			[KEEPER]: { mtimeMs: recent },
+			[GONE]: { mtimeMs: recent, archived: true },
+			[IDLER]: { mtimeMs: Date.now() - 30 * HOUR },
+		},
+		// OWNER handed #201 over to OTHER without `state.mjs own`. KEEPER took
+		// #202 and #203 over without the handoff comment, so §5.3 still names
+		// GONE (archived) and IDLER (idle for 30 hours).
+		issues: { 201: issue(OWNER, OTHER), 202: issue(GONE), 203: issue(IDLER) },
+		pulls: [agentPull(70, 201, { mergeable: "CONFLICTING" })],
+	});
+	try {
+		run.state("own", "201", "--session", OWNER);
+		run.state("own", "202", "--session", KEEPER);
+		run.state("own", "203", "--session", KEEPER);
+		const report = await run.round();
+		assert.deepEqual(report.errors, []);
+		assert.deepEqual(
+			run.notices(OTHER).map((item) => item.key),
+			["pr-70"],
+		);
+		assert.deepEqual(run.notices(OWNER), []);
+		assert.equal(run.owners()[201].session, OTHER);
+		// No second writer: KEEPER keeps both, is asked for the handoff comments,
+		// and no takeover is requested for GONE.
+		assert.equal(run.owners()[202].session, KEEPER);
+		assert.equal(run.owners()[203].session, KEEPER);
+		assert.deepEqual(
+			run.notices(KEEPER).map((item) => item.key),
+			["claim-202", "claim-203"],
+		);
+		assert.match(
+			run.notices(KEEPER)[0].text,
+			new RegExp(`Handoff-From: ${GONE}`),
+		);
+		assert.deepEqual(run.takeover(), {});
+		assert.deepEqual(report.owners, {
+			corrected: [201],
+			mismatched: [202, 203],
+			closed: [],
+		});
+		assert.deepEqual(run.messages, []);
+	} finally {
+		run.close();
+	}
+});
+
+test("closed Issues leave routing: no notice, broadcast, blocked report, takeover or wake-up for them, and the cache drops them", async () => {
+	const recent = Date.now() - HOUR;
+	const run = harness({
+		sessions: {
+			[OWNER]: { mtimeMs: recent },
+			[OTHER]: { mtimeMs: recent },
+			[GONE]: { mtimeMs: recent, archived: true },
+			[BANNED]: { mtimeMs: recent, blocked: true },
+		},
+		closed: [302, 303, 304],
+		freeBytes: 10 * GIB,
+		prs: {
+			56: { repository: {}, pullRequest: { number: 56, state: "MERGED" } },
+		},
+		deploy: {
+			p1: {
+				target: "p1",
+				status: "chain-failed",
+				active: [],
+				failure: { run: 77 },
+				findings: [{ kind: "chain-failed", detail: "最近一次写入 77 失败。" }],
+			},
+		},
+	});
+	try {
+		run.state("own", "301", "--session", OWNER);
+		run.state("own", "302", "--session", OTHER);
+		run.state("own", "303", "--session", GONE);
+		run.state("own", "304", "--session", BANNED);
+		run.state(
+			...["blocker", "open", "pr-56", "--agent", "reviewer", "--issue", "302"],
+		);
+		run.state(
+			...[
+				"blocker",
+				"open",
+				"deploy-p1",
+				"--agent",
+				"releaser",
+				"--issue",
+				"302",
+			],
+		);
+		const report = await run.round();
+		assert.deepEqual(report.errors, []);
+		// The low-disk notice reaches only the owner of an open Issue, and the
+		// failing deploy chain nobody, since only a closed Issue waits on it.
+		assert.deepEqual(
+			run.notices(OWNER).map((item) => item.key),
+			["disk"],
+		);
+		assert.deepEqual(run.notices(OTHER), []);
+		assert.deepEqual(run.codex.queued, []);
+		assert.deepEqual(run.takeover(), {});
+		// A blocked session that owns only a closed Issue is not reported.
+		assert.equal(
+			report.findings.some((item) => item.key.startsWith("blocked-")),
+			false,
+		);
+		assert.doesNotMatch(run.messages.join("\n"), /封禁/);
+		assert.deepEqual(Object.keys(run.owners()), ["301"]);
+		assert.deepEqual(report.owners.closed, [302, 303, 304]);
+	} finally {
+		run.close();
+	}
+});
+
+test("the owner of an Issue is shown with the state of its session", () => {
+	const run = harness();
+	try {
+		const sessions = join(
+			run.dir,
+			"codex-home",
+			"sessions",
+			"2026",
+			"12",
+			"06",
+		);
+		mkdirSync(sessions, { recursive: true });
+		writeFileSync(
+			join(sessions, `rollout-2026-12-06T00-00-00-${OWNER}.jsonl`),
+			"{}\n",
+		);
+		run.state("own", "401", "--session", OWNER);
+		run.state("own", "402", "--session", GONE);
+		assert.equal(JSON.parse(run.state("owner", "401")).status, "active");
+		assert.equal(JSON.parse(run.state("owner", "402")).status, "gone");
+		assert.equal(run.state("owner", "403").trim(), "null");
+	} finally {
+		run.close();
+	}
+});

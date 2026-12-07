@@ -1,0 +1,348 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { HOUR, harness, OWNER } from "./dev-agents-patrol-harness.mjs";
+
+test("a blocker other than a built-in one must declare one wait condition", () => {
+	const run = harness();
+	try {
+		const open = [
+			"blocker",
+			"open",
+			"relay-501",
+			"--agent",
+			"main",
+			"--issue",
+			"501",
+		];
+		assert.match(
+			run.rejects(...open),
+			/STATE_WAIT_INVALID: relay-501 需要 --wait pr:<n>\|deployed:<production\|p1-p5>:<PR>\|issue:<n>\|blocker:<key>\|event/,
+		);
+		assert.match(
+			run.rejects(...open, "--wait", "pr:abc"),
+			/STATE_WAIT_INVALID/,
+		);
+		assert.match(
+			run.rejects(...open, "--wait", "event"),
+			/event 需要 --conclusion/,
+		);
+		assert.match(
+			run.rejects(...open, "--wait", "blocker:missing-501"),
+			/STATE_WAIT_BLOCKER_MISSING: 没有卡点 missing-501；可选 --wait pr:<n>\|deployed:<production\|p1-p5>:<PR>\|issue:<n>\|blocker:<key>\|event/,
+		);
+		assert.match(
+			run.rejects(
+				...open,
+				"--wait",
+				"pr:57",
+				"--check-at",
+				"2026-12-08T00:00:00Z",
+			),
+			/STATE_CHECK_AT_UNUSED/,
+		);
+		assert.match(
+			run.rejects(
+				"blocker",
+				"open",
+				"pr-60",
+				"--agent",
+				"reviewer",
+				"--wait",
+				"pr:60",
+			),
+			/STATE_WAIT_BUILTIN/,
+		);
+		run.state(...open, "--wait", "issue:502");
+		assert.deepEqual(run.blocker("relay-501").wait, {
+			kind: "issue",
+			issue: 502,
+		});
+		assert.equal(run.blocker("relay-501").status, "waiting");
+		// Declaring again replaces the condition and keeps every waiter.
+		run.state(
+			"blocker",
+			"open",
+			"relay-501",
+			"--agent",
+			"main",
+			"--issue",
+			"503",
+			"--wait",
+			"pr:57",
+		);
+		assert.deepEqual(run.blocker("relay-501").wait, { kind: "pr", pr: 57 });
+		assert.deepEqual(run.blocker("relay-501").waiting, [501, 503]);
+		run.state(
+			...["blocker", "open", "sample-504", "--agent", "main", "--issue", "504"],
+			...["--wait", "event", "--conclusion", "生产出现符合条件的样本"],
+			...["--check-at", "2026-12-08T09:00:00+08:00"],
+		);
+		assert.deepEqual(run.blocker("sample-504").wait, { kind: "event" });
+		assert.equal(run.blocker("sample-504").checkAt, "2026-12-08T01:00:00Z");
+		assert.equal(
+			run.blocker("sample-504").conclusion,
+			"生产出现符合条件的样本",
+		);
+	} finally {
+		run.close();
+	}
+});
+
+test("pr, issue and blocker wait conditions are resolved by the patrol once met, and wake their waiters", async () => {
+	const open = (number, fields = {}) => ({
+		repository: { branchProtectionRules: { nodes: [] } },
+		pullRequest: {
+			number,
+			state: "OPEN",
+			isDraft: true,
+			baseRefName: "main",
+			mergeable: "MERGEABLE",
+			mergeStateStatus: "BLOCKED",
+			commits: { nodes: [] },
+			reviewThreads: { nodes: [] },
+			...fields,
+		},
+	});
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		prs: {
+			57: { repository: {}, pullRequest: { number: 57, state: "MERGED" } },
+			58: open(58),
+		},
+		closed: [520],
+	});
+	const declare = (key, wait) =>
+		run.state(
+			"blocker",
+			"open",
+			key,
+			"--agent",
+			"main",
+			"--issue",
+			"511",
+			"--wait",
+			wait,
+		);
+	try {
+		run.state("own", "511", "--session", OWNER);
+		declare("relay-511", "pr:57");
+		declare("issue-511", "issue:520");
+		declare("chain-511", "blocker:relay-511");
+		declare("draft-511", "pr:58");
+		declare("open-511", "issue:521");
+		const now = new Date();
+		const first = await run.round(now);
+		assert.deepEqual(first.errors, []);
+		assert.deepEqual(
+			first.resolutions.map((item) => [item.key, item.conclusion]),
+			[
+				["issue-511", "巡检：Issue #520 已关闭"],
+				["relay-511", "巡检：PR #57 已 MERGED"],
+			],
+		);
+		// The blocker waiting on relay-511 follows in the next round.
+		const second = await run.round(new Date(now.getTime() + 60_000));
+		assert.deepEqual(
+			second.resolutions.map((item) => item.key),
+			["chain-511"],
+		);
+		for (const key of ["draft-511", "open-511"])
+			assert.equal(run.blocker(key).status, "waiting");
+		assert.deepEqual(
+			run.codex.queued.map(
+				(item) => item.message.match(/卡点 (\S+) 已解除/)[1],
+			),
+			["issue-511", "relay-511", "chain-511"],
+		);
+		assert.deepEqual(run.notices(OWNER), []);
+		assert.deepEqual(run.messages, []);
+	} finally {
+		run.close();
+	}
+});
+
+test("a person's task or an event wakes its owner at the check time, at most once a day", async () => {
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+	});
+	try {
+		const now = new Date();
+		const at = (hours) => new Date(now.getTime() + hours * HOUR);
+		run.state("own", "531", "--session", OWNER);
+		run.state("own", "532", "--session", OWNER);
+		run.state(
+			...["blocker", "open", "sample-531", "--agent", "main", "--issue", "531"],
+			...["--wait", "event", "--conclusion", "生产出现符合条件的样本"],
+		);
+		run.state(
+			...["blocker", "open", "human-532", "--agent", "main", "--issue", "532"],
+			...["--who", "user", "--action", "在 Chrome 里点一次轮换并接收"],
+			...["--reason", "identity", "--check-at", at(2).toISOString()],
+		);
+		const checked = [];
+		for (const hours of [1, 3, 4, 25, 26.5, 27.5]) {
+			await run.round(at(hours));
+			checked.push(
+				run.codex.queued
+					.splice(0)
+					.map((item) => item.message.match(/卡点 (\S+) 到了复查时间/)?.[1]),
+			);
+		}
+		// human-532 is due again from +26 h, but was woken at +3 h, so not
+		// before +27 h.
+		assert.deepEqual(checked, [
+			[],
+			["human-532"],
+			[],
+			["sample-531"],
+			[],
+			["human-532"],
+		]);
+		// The person's task itself reached the user once, in the first round.
+		assert.equal(run.messages.length, 1);
+	} finally {
+		run.close();
+	}
+});
+
+test("a blocker without a wait condition goes back to its owner once a day, never to the user", async () => {
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+	});
+	try {
+		run.state("own", "541", "--session", OWNER);
+		mkdirSync(join(run.dir, "blockers"), { recursive: true });
+		writeFileSync(
+			join(run.dir, "blockers", "sdk-codex-tools.json"),
+			JSON.stringify({
+				key: "sdk-codex-tools",
+				kind: "global",
+				status: "located",
+				investigator: "root",
+				claimedAt: "2026-12-02T08:01:41Z",
+				conclusion: "等上游注册动态工具",
+				waiting: [541],
+			}),
+		);
+		// Rounds at 01:00 and 02:00 UTC one day, then 01:00 the next.
+		const day = new Date();
+		day.setUTCHours(25, 0, 0, 0);
+		for (const hours of [0, 1, 24])
+			await run.round(new Date(day.getTime() + hours * HOUR));
+		assert.deepEqual(run.messages, []);
+		const texts = run.codex.queued.map((item) => item.message);
+		assert.equal(texts.length, 2);
+		assert.match(
+			texts[0],
+			/卡点 sdk-codex-tools 没有等待条件.*--wait pr:<n>\|deployed:<production\|p1-p5>:<PR>\|issue:<n>\|blocker:<key>\|event/,
+		);
+		assert.equal(run.blocker("sdk-codex-tools").status, "located");
+	} finally {
+		run.close();
+	}
+});
+
+test("a deployed wait condition names a deploy target and a PR", () => {
+	const run = harness();
+	try {
+		const open = [
+			"blocker",
+			"open",
+			"accept-801",
+			"--agent",
+			"main",
+			"--issue",
+			"801",
+		];
+		run.state(...open, "--wait", "deployed:p1:57");
+		assert.deepEqual(run.blocker("accept-801").wait, {
+			kind: "deployed",
+			target: "p1",
+			pr: 57,
+		});
+		for (const wait of [
+			"deployed:staging:57",
+			"deployed:p1:x",
+			"deployed:p6:57",
+			"deployed:p1",
+		])
+			assert.match(run.rejects(...open, "--wait", wait), /STATE_WAIT_INVALID/);
+	} finally {
+		run.close();
+	}
+});
+
+test("a deployed wait condition is met only when the last deploy's receipt contains the PR's merge commit", async () => {
+	const source = "5".repeat(40);
+	const merge = (digit) => digit.repeat(40);
+	const deployed = (fields) => ({
+		target: "p1",
+		status: "idle",
+		active: [],
+		lastWrite: { run: 90, conclusion: "success" },
+		findings: [],
+		deployed: fields,
+	});
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		merges: { 57: merge("a"), 58: merge("b") },
+		histories: { [source]: [merge("a")] },
+		deploy: {
+			p1: deployed({
+				run: 90,
+				version: null,
+				sourceSha: source,
+				receipt: "release-candidate-p1-1",
+			}),
+			production: deployed({
+				run: 91,
+				unknown: "运行 91 没有 deploy-apply-receipt-1",
+			}),
+		},
+	};
+	const run = harness(world);
+	const declare = (key, wait) =>
+		run.state(
+			"blocker",
+			"open",
+			key,
+			"--agent",
+			"main",
+			"--issue",
+			"801",
+			"--wait",
+			wait,
+		);
+	try {
+		run.state("own", "801", "--session", OWNER);
+		declare("p1-has-57", "deployed:p1:57");
+		declare("p1-lacks-58", "deployed:p1:58");
+		declare("p1-unmerged-59", "deployed:p1:59");
+		declare("production-unknown-57", "deployed:production:57");
+		const report = await run.round();
+		assert.deepEqual(report.errors, []);
+		assert.deepEqual(report.resolutions, [
+			{
+				key: "p1-has-57",
+				conclusion: `巡检：PR #57 已部署到 p1（运行 90，源提交 ${source.slice(0, 12)}）`,
+			},
+		]);
+		for (const key of [
+			"p1-lacks-58",
+			"p1-unmerged-59",
+			"production-unknown-57",
+		])
+			assert.equal(run.blocker(key).status, "waiting");
+		assert.deepEqual(
+			run.codex.queued.map(
+				(item) => item.message.match(/卡点 (\S+) 已解除/)[1],
+			),
+			["p1-has-57"],
+		);
+		assert.deepEqual(run.messages, []);
+	} finally {
+		run.close();
+	}
+});
