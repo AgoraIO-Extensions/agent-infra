@@ -272,12 +272,14 @@ function multiServiceConfigurationFixture(): AgentConfigurationRecordV2 {
 function pendingSecretRecord(
 	overrides: {
 		readonly ownerId?: string;
+		readonly agentId?: string;
 		readonly configRevision?: number;
 		readonly name?: string;
 		readonly secretId?: string;
 	} = {},
 ): PlatformSecretRecordV1 {
 	const ownerId = overrides.ownerId ?? "owner-a";
+	const agentId = overrides.agentId ?? "agent-a";
 	const configRevision = overrides.configRevision ?? 1;
 	const name = overrides.name ?? "BOT_TOKEN";
 	const secretId = overrides.secretId ?? "secret-a";
@@ -286,7 +288,7 @@ function pendingSecretRecord(
 		secretId,
 		ownerType: "agent-owner",
 		ownerId,
-		agentId: "agent-a",
+		agentId,
 		name,
 		secretVersion: 1,
 		configRevision,
@@ -302,7 +304,7 @@ function pendingSecretRecord(
 				secretId,
 				ownerType: "agent-owner",
 				ownerId,
-				agentId: "agent-a",
+				agentId,
 				name,
 				secretVersion: 1,
 				configRevision,
@@ -8486,10 +8488,13 @@ it("keeps signed snapshot authorization out of persisted desired workload", asyn
 it.each([
 	{ target: "running", snapshotEnabled: false },
 	{ target: "retained", snapshotEnabled: true },
+	{ target: "custom running", snapshotEnabled: false },
+	{ target: "custom retained", snapshotEnabled: false },
 ])(
 	"prepares a $target original Session using only signed V2 and read-only observation",
-	async ({ snapshotEnabled }) => {
-		const retained = snapshotEnabled;
+	async ({ target, snapshotEnabled }) => {
+		const retained = target.endsWith("retained");
+		const ownerSecrets = target.startsWith("custom");
 		const { createWorkloadReadinessVerifierV2 } = await import(
 			"@agent-infra/agent-runtime"
 		);
@@ -8535,12 +8540,41 @@ it.each([
 		const workspaceSnapshotResolver = Object.assign(vi.fn(baseResolver), {
 			project,
 		});
-		const configuration = configurationFixture({ agentId: h.claim.agentId });
+		const pending = pendingSecretRecord({ agentId: h.claim.agentId });
+		const secretStorage = secretCleanupStore(pending, { activation: true });
+		const resolveOwner = vi.fn(async () => [secretStorage.record]);
+		const auditOwner = vi.fn(async () => undefined);
+		const decryptOwner = vi.fn(async () => ({
+			outcome: "decrypted" as const,
+			plaintext: new TextEncoder().encode("synthetic-owner-value"),
+		}));
+		const configuration = ownerSecrets
+			? secretConfiguration({ agentId: h.claim.agentId })
+			: configurationFixture({ agentId: h.claim.agentId });
+		const archiveConfigurationSecrets = vi.fn(
+			async (input: { agentId: string; configurationRevision: number }) => {
+				expect(input).toEqual({
+					agentId: configuration.agentId,
+					configurationRevision: configuration.revision,
+				});
+				return configuration.secrets;
+			},
+		);
 		assert(configuration.source.kind === "custom");
 		const f = fixture(
 			{
 				workerId: signing.workerId,
 				workspaceSnapshotResolver,
+				...(ownerSecrets
+					? {
+							sessionOwnerSecrets: {
+								resolve: resolveOwner,
+								auditDecryption: auditOwner,
+								archiveConfigurationSecrets,
+							},
+							decryptor: { decrypt: decryptOwner },
+						}
+					: {}),
 				policy: {
 					...workloadTestPolicy,
 					workspaceSnapshotEgress: [
@@ -8564,6 +8598,7 @@ it.each([
 				},
 			},
 			{
+				...(ownerSecrets ? { secrets: cleanupSecrets(secretStorage) } : {}),
 				configuration: {
 					...configuration,
 					source: {
@@ -8581,11 +8616,13 @@ it.each([
 		const deployment = validateAgentWorkloadDesiredV1(
 			ready.verified.deployment,
 		);
-		const modelProjection = sessionSandboxModelProjectionFixture({
-			agentId: ready.agentId,
-			configurationRevision: deployment.configRevision,
-			imageDigest: deployment.imageDigest,
-		});
+		const modelProjection = ownerSecrets
+			? null
+			: sessionSandboxModelProjectionFixture({
+					agentId: ready.agentId,
+					configurationRevision: deployment.configRevision,
+					imageDigest: deployment.imageDigest,
+				});
 		const workloadState = {
 			...ready,
 			verified: { ...ready.verified, modelProjection },
@@ -8693,6 +8730,48 @@ it.each([
 		createReadUrl.mockClear();
 		workspaceSnapshotResolver.mockClear();
 		project.mockClear();
+		if (ownerSecrets) {
+			expect(resolveOwner).toHaveBeenCalled();
+			expect(decryptOwner).toHaveBeenCalled();
+			expect(auditOwner).toHaveBeenCalled();
+		}
+		resolveOwner.mockClear();
+		decryptOwner.mockClear();
+		auditOwner.mockClear();
+		const readSecret = vi.fn();
+		let ownerMetadata: "live" | "missing" | "replaced" = "live";
+		const observeClient = ownerSecrets
+			? {
+					...api.client,
+					async read<T extends KubernetesObject>(
+						kind: Parameters<typeof api.client.read>[0],
+						name: string,
+					) {
+						if (kind === "Secret") {
+							readSecret(name);
+							throw new Error("Archive cannot open an Owner Secret");
+						}
+						return api.client.read<T>(kind, name);
+					},
+					async readMetadata(_kind: "Secret", name: string) {
+						const meta = api.resources.get(`Secret/${name}`)?.metadata;
+						if (
+							!meta ||
+							(name === sandbox.resourceName && ownerMetadata === "missing")
+						)
+							return null;
+						return {
+							metadata: {
+								...structuredClone(meta),
+								...(name === sandbox.resourceName &&
+								ownerMetadata === "replaced"
+									? { uid: "replacement" }
+									: {}),
+							},
+						};
+					},
+				}
+			: api.client;
 		const writes = api.writes.length;
 		const transport = vi.fn<typeof fetch>(async (url, init) => {
 			if (String(url).endsWith("/internal/runtime/v1/readiness"))
@@ -8721,6 +8800,7 @@ it.each([
 		const resolve = createProductionConversationRuntimeResolverV2({
 			workload: {
 				...baseOptions,
+				client: observeClient,
 				probeRuntime: createWorkloadRuntimeProbeV1({
 					namespace: policy.namespace,
 					workerId: signing.workerId,
@@ -8827,6 +8907,40 @@ it.each([
 							result.type === "return" && result.value.manifest === "",
 					),
 				).toBe(true);
+			}
+			if (ownerSecrets) {
+				const first = resolveRuntimeHost.mock.calls[0]?.[0];
+				assert(first);
+				const signedBefore = transport.mock.calls.length;
+				for (const state of ["missing", "replaced"] as const) {
+					ownerMetadata = state;
+					await expect(
+						resolve({ ...first, skipControlReadiness: undefined }),
+					).rejects.toMatchObject({
+						code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+					});
+				}
+				ownerMetadata = "live";
+				const live = api.resources.get(`Pod/${sandbox.resourceName}`) as V1Pod;
+				const actual = live.spec?.containers[0]?.env?.find(
+					(entry) => entry.name === "BOT_TOKEN",
+				);
+				assert(actual?.valueFrom?.secretKeyRef);
+				actual.name = "REWRITTEN_KEY";
+				actual.valueFrom.secretKeyRef.key = "REWRITTEN_KEY";
+				await expect(
+					resolve({ ...first, skipControlReadiness: undefined }),
+				).rejects.toMatchObject({
+					code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+				});
+				expect(transport.mock.calls).toHaveLength(signedBefore);
+				expect(readSecret).not.toHaveBeenCalled();
+				expect(resolveOwner).not.toHaveBeenCalled();
+				expect(decryptOwner).not.toHaveBeenCalled();
+				expect(auditOwner).not.toHaveBeenCalled();
+				expect(archiveConfigurationSecrets.mock.calls.length > 0).toBe(
+					retained,
+				);
 			}
 			expect(api.writes).toHaveLength(writes);
 		} finally {

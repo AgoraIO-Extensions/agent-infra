@@ -136,6 +136,18 @@ export type WorkloadBrowserBindingResolverV1 = (input: {
  * §10.1.1, #3938). It returns encrypted records only; the Worker decrypts.
  */
 export interface SessionOwnerSecretSourceV1 {
+	archiveConfigurationSecrets?(input: {
+		readonly agentId: string;
+		readonly configurationRevision: number;
+	}): Promise<
+		readonly {
+			readonly name: string;
+			readonly secretId: string;
+			readonly version: number;
+			readonly isSet: boolean;
+		}[]
+	>;
+
 	resolve(input: {
 		readonly agentId: string;
 		readonly references: readonly AgentWorkloadDesiredV1["secretRefs"][number][];
@@ -1194,6 +1206,7 @@ export function createWorkloadRuntimeV1(
 				? { connectionManualCurrent: options.connectionManualCurrent }
 				: {}),
 			onHealthDiagnostic: options.onHealthDiagnostic,
+			archiveReadOnly: readiness?.archiveReadOnly,
 			onWorkspaceSnapshot: readiness?.archiveReadOnly
 				? undefined
 				: options.onWorkspaceSnapshot,

@@ -162,6 +162,27 @@ export class PostgresSessionOwnerSecretStoreV1 {
 		}
 	}
 
+	/** Original configuration references only, independent of current Secret custody. */
+	async archiveConfigurationSecrets(input: {
+		readonly agentId: string;
+		readonly configurationRevision: number;
+	}) {
+		const { configurationRevision } = input;
+		if (
+			!Number.isSafeInteger(configurationRevision) ||
+			configurationRevision < 1
+		)
+			throw new SessionOwnerSecretStoreError();
+		return this.#client<
+			{ name: string; secretId: string; version: number; isSet: boolean }[]
+		>`
+			select secret->>'name' as name, secret->>'secretId' as "secretId",
+				secret->'version' as version, secret->'isSet' as "isSet"
+			from platform.agent_configuration_revisions c
+			cross join lateral jsonb_array_elements(c.configuration->'secrets') as secrets(secret)
+			where c.agent_id=${text(input.agentId)} and c.revision=${configurationRevision}`;
+	}
+
 	/** Same value-free `secret.decrypt` event as the Agent Workload path. */
 	async auditDecryption(input: {
 		readonly agentId: string;

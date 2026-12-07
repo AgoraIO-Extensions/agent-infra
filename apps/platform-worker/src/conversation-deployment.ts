@@ -476,6 +476,54 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			),
 		};
 	};
+	async function archiveOwnerEnvironmentNames(
+		allocation: SessionSandboxAllocationV1,
+		deployment: AgentWorkloadDesiredV1,
+		original?: {
+			readonly agentId: string;
+			readonly revision: number;
+			readonly secrets: readonly {
+				readonly name: string;
+				readonly secretId: string;
+				readonly version: number;
+				readonly isSet: boolean;
+			}[];
+		},
+	) {
+		const custom = allocation.runtime?.custom;
+		if (!custom) return undefined;
+		const metadata =
+			original?.agentId === deployment.agentId &&
+			original.revision === deployment.configRevision
+				? original.secrets
+				: await workload.sessionOwnerSecrets?.archiveConfigurationSecrets?.({
+						agentId: deployment.agentId,
+						configurationRevision: deployment.configRevision,
+					});
+		if (!metadata) throw new WorkloadKubernetesError("policy");
+		const names = custom.secretRefs.map((ref) => {
+			const matches = metadata.filter(
+				(secret) =>
+					secret.isSet === true &&
+					secret.secretId === ref.secretId &&
+					secret.version === ref.secretVersion,
+			);
+			const name = matches[0]?.name;
+			if (
+				matches.length !== 1 ||
+				!name ||
+				!ownerSecretNamePattern.test(name) ||
+				name.startsWith("AGENT_INFRA_") ||
+				sessionPlatformSecretKeys.has(name)
+			)
+				throw new WorkloadKubernetesError("policy");
+			return name;
+		});
+		if (new Set(names).size !== names.length)
+			throw new WorkloadKubernetesError("policy");
+		return names.toSorted();
+	}
+
 	async function probeArchiveTarget(
 		input: Parameters<ConversationRuntimeOptionsV2["resolveRuntimeHost"]>[0],
 		deployment: ReturnType<typeof validateAgentWorkloadDesiredV1>,
@@ -654,6 +702,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 								proof,
 								controlSource.observation?.workspaceCheckpointRestore,
 							),
+						await archiveOwnerEnvironmentNames(allocation, sourceDeployment),
 					);
 					if (observed.status !== "ready")
 						throw new Error("Original Session resources are unavailable");
@@ -944,10 +993,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					const sessionVersion = requireSandboxObservation
 						? state.verified
 						: state.candidate;
+					const sessionDeployment = verifiedSessionDeploymentV1(sessionVersion);
 					let observedAllocation = await allocationFor(
 						sandboxResource.sandbox,
 						sandboxResource.policy,
-						verifiedSessionDeploymentV1(sessionVersion),
+						sessionDeployment,
 						sessionVersion?.modelProjection,
 						"running",
 						sandboxResource.sandbox.generation,
@@ -1006,6 +1056,13 @@ export function createProductionConversationRuntimeResolverV2(options: {
 								proof,
 								sandboxResource.observation?.workspaceCheckpointRestore,
 							),
+						input.archiveRecovery
+							? await archiveOwnerEnvironmentNames(
+									observedAllocation,
+									sessionDeployment,
+									sessionVersion?.configuration,
+								)
+							: undefined,
 					);
 					input.signal.throwIfAborted();
 					if (observed.status !== "ready") throw new Error();
@@ -2030,19 +2087,26 @@ function createSessionSandboxAllocationResolverV1(
 				};
 			}
 		}
+		const allocationInput: SessionSandboxAllocationV1 = {
+			...(selectedProvisioning
+				? { oauthProvisioning: structuredClone(selectedProvisioning) }
+				: {}),
+			...(snapshotProjection
+				? { workspaceSnapshotProjection: snapshotProjection }
+				: {}),
+			...resource,
+			principal: binding.principal,
+			channelId: binding.channelId,
+		};
+		if (observation?.archiveReadOnly && resource.runtime?.custom) {
+			// The archive observer binds to the original Pod and Secret metadata.
+			if (observation.maintenanceBinding)
+				throw new WorkloadKubernetesError("policy");
+			return allocationInput;
+		}
 		const material: SessionSandboxAllocationV1 =
 			await withConnectionManualPublicationV1(
-				{
-					...(selectedProvisioning
-						? { oauthProvisioning: structuredClone(selectedProvisioning) }
-						: {}),
-					...(snapshotProjection
-						? { workspaceSnapshotProjection: snapshotProjection }
-						: {}),
-					...resource,
-					principal: binding.principal,
-					channelId: binding.channelId,
-				},
+				allocationInput,
 				options.connectionManualPublication,
 				{ desiredState, requireCurrentTemplateTrust },
 				() => {
