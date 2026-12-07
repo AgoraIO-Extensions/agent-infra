@@ -85,7 +85,6 @@ Workload 调谐还可以分别配置 `workloadInput.maximumApplyAttempts` 和
 `confirm-personal-key` 操作提交主体、授权修订、Key ID 和版本，企微长连接 Worker 调用同一确认逻辑。
 Worker 对照当前指针读取并短暂解密精确绑定，响应只含确认结果。配置缺失、拒绝或超时会拒绝新任务。
 
-
 Native metadata 的 Worker 网关还提供固定的当前确认入口
 `/internal/platform-worker/v1/native-metadata/current`。Runtime Host 使用固定 Worker origin；
 Session Sandbox 使用由当前 Store allocation、固定 Worker namespace 和
@@ -125,8 +124,8 @@ Codex 使用 `openai-responses-v1`；Claude、OpenCode（`acp`）与 Pi 使用
 `anthropic-messages-v1`。Worker 核对 Driver 与无凭证 V4 模型配置的协议，再将配置和派生的
 传输 Token 写入该 Session 自己的 Secret；未知 Driver、协议错配或模板信任撤销时拒绝创建。
 
-每个模板仍须通过自身的真实模型验证及目标节点上的隔离检查。Messages 模板可被装配，
-不代表它已通过真实用户对话验收，也不代替 Codex 的 Landlock 要求。
+每个模板仍须通过自身的真实模型验证及目标环境上的隔离检查。真实用户对话和执行边界
+按模板和实际部署模式分别验收。
 
 ## Skill 物化的 Agent Version
 
@@ -456,8 +455,7 @@ export const workloadInput = {
 - `policy.runtimeAuth` 的 Worker ID、issuer、key ID、公钥必须与 `signing` 匹配；其中只保存
   Kubernetes 内预置的 Runtime transport Secret 名称/键，不保存私钥或 Token 值。可选的
   `fileExchangeOrigin` 见 [Runtime 文件交换注入](#runtime-文件交换注入)。
-- Pi 的 SDK 试点在新发布的不可变镜像绑定中设置 `transport: "paseo-sdk"`，使用无凭据的 V4 模型投影。
-- 在 ECI 上使用支持 companion 的 Pi 镜像时，将新模板绑定设为 `transport: "paseo-sdk-pod"`。同一会话 Pod 的 RuntimeHost 保管执行授权，私有容器通过公开 Paseo SDK 接受调度。Pi 容器只挂载工作区、自己的状态目录、临时文件及本次启动需要的通信卷。该文本路径不调用原生 Shell 或 Landlock。
+- 在 ECI 上使用支持 companion 的 Pi 镜像时，将新模板绑定设为 `transport: "paseo-sdk-pod"`。同一会话 Pod 的 RuntimeHost 保管执行授权，私有容器通过公开 Paseo SDK 接受调度。Pi 容器只挂载工作区、自己的状态目录、临时文件及本次启动需要的通信卷。该文本路径只使用已准入的 SDK companion。
 - Codex 的 SDK 试点使用 `transport: "paseo-sdk-pod"` 和 Responses V4 模型投影，复用同一 companion 装配。Codex 只收到本地模型代理 token；每次模型请求由 Host 重新检查原 Execution 授权。此绑定不同时启用旧 Codex executor 或 container-boundary 模式。配置修订变化时，已有 Session 按原路由拒绝恢复并保持待核实，不能切换到当前默认模型。原生工具的实测状态与业务验收分别记录，采用范围见 [ADR-0056](../../docs/adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)。
 - 两个容器分摊原 CPU、内存和临时存储预算。发布输入和实测容量回执须匹配同一 transport 和镜像。已分配会话继续使用其固化的绑定。
 

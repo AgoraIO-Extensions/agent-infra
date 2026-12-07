@@ -79,7 +79,7 @@ ECI protectedRuntime 和严格 ImageCache 暂不支持；冲突输入直接失�
 上线顺序与边界见 [工程 Spec §10.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)
 和 [Runtime 隔离预检](RUNTIME-PREFLIGHT.md)。先核对 ACK / Virtual Node / ACS 服务前提、实际实例与存储归属。
 当前标准 Codex 的 ACS 采用 [SDK 轻量模式](../../docs/adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)，
-沿 RuntimeHost / SDK / companion 验真实对话、可调用原生命令和原资源恢复。Shell、Landlock、
+沿 RuntimeHost / SDK / companion 验真实对话、可调用原生命令和原资源恢复。Shell 和
 NetworkPolicy 按能力分别记录，不作为全部 SDK 业务的共同前置；旧 Native 的模式门禁保持。
 
 依赖网络隔离的旧 Native 模式仍按每个候选节点和实际 ECI / ACS 后端保存网络执行证据，
