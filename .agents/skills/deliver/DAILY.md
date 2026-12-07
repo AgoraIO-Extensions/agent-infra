@@ -19,24 +19,22 @@
 
 ## 每次唤醒
 
-`/deliver daily`：每小时被叫醒一次，按当前状态续做，不重复已完成的步骤。
+`/deliver daily`：每小时被叫醒一次，每次都按当前状态判断。发版和部署可以重复派单，由发布 Agent 按 release skill 续做。
 
 1. **读状态**：
    - 生产是否忙：按[验收轮第 1 步](#验收轮)的命令核对，任一生产写入（deploy、rollback、accept、retirement-apply）进行中或排队即为忙。
-   - 已部署的源提交：`node deploy/release/queue-status.mjs --target production` 的「已部署」，`chain-failed` 也从这里读。最近一次成功的
-     生产写入是 `rollback` 时，改用 [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)的 `status` 运行读到的版本。
+   - 部署链：`node deploy/release/queue-status.mjs --target production` 的状态是否为 `chain-failed`。
+   - 生产版本：在成功的 `deploy` 与 `rollback` 运行中取最近一次
+     （`gh run list --workflow deploy-production.yml --status success --limit 50 --json displayTitle,createdAt`）。它是 `deploy` 时取
+     `queue-status` 的「已部署」源提交；是 `rollback` 时改用 [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)的
+     `status` 运行读到的版本。
    - 当日候选：`gh run list --workflow daily-gate.yml --branch main --status success --limit 1 --json displayTitle` 标题末尾的提交。
-2. **等待**：生产忙时结束本次，下次唤醒再看。
-3. **发版**：已部署的源提交不包含当日候选（`git merge-base --is-ancestor <当日候选> <源提交>` 不成立）时：
-   - 本对话还没为这个候选派过发版：派 releaser，派单写「Daily 生产发版 <当日候选>」，然后结束本次。
-   - 已派过，这次发版还没有终态：再派 releaser 续做同一派单（等镜像或提交部署），然后结束本次。终态是该版本的生产 deploy 运行结束，
-     或 releaser 交回发版失败的结论。
-   - 已有终态：进入第 4 步。
-   - 状态为 `chain-failed` 时，派 releaser 排查，派单写「Daily 排查生产部署链」，同一个失败运行只派一次，然后进入第 4 步。
-4. **验收**：
-   - 本对话今天还没在当前的生产版本上完成验收轮：执行下面的验收轮。当天发版失败时照常验收，并在汇总里写明发版结果。
-   - 已完成：只续验此前记为未部署、只能在 p1 验证的 AC。p1 已包含所需提交时，按验收轮第 3、5–7 步只处理这些 AC，汇总只报这部分；
-     然后结束本次。
+2. **生产发版**（生产忙时跳过）：
+   - `chain-failed`：派 releaser，派单写「Daily 排查生产部署链」，同一个失败运行只派一次，不发版。
+   - 否则，生产版本不包含当日候选（`git merge-base --is-ancestor <当日候选> <生产源提交>` 不成立）时，派 releaser，派单写
+     「Daily 生产发版 <当日候选>」。之后的唤醒中候选仍未上生产就再派同一派单；候选换成更新的提交时改派新候选，它包含旧候选。
+3. **验收**：今天还没在当前生产版本上做过验收轮、且生产不忙时，执行验收轮；否则只执行验收轮中只能在预览验证的 AC 的部分。
+   发版失败或还没完成时，照常在当前版本上验收，并在汇总里写明发版进展。
 
 ## 验收轮
 
@@ -53,7 +51,8 @@
    - **生产**：AC 可在生产验证，且生产版本已包含所需提交；
    - **p1**：AC 只能在预览验证，且 p1 版本已包含所需提交；
    - **未部署**：所需提交尚未部署到 AC 要求的环境。
-4. **p1 部署**：未部署组里有只能在预览验证的 AC 时，派 releaser 把 main 部署到 p1。这些 AC 在部署完成后的下一次唤醒中验证。
+4. **p1 部署**：未部署组里有只能在预览验证的 AC、且 p1 没有进行中或排队的部署时，派 releaser 把 main 部署到 p1，派单写在等的 Issue。
+   p1 仍缺所需提交时，之后每次唤醒照此再派；部署完成后的唤醒中验证这些 AC。
 5. **验证**：按 Issue 为生产组和 p1 组派 verifier，派单写 Issue 链接，以及本轮要验的 AC 编号和各自的环境，按 acceptance skill 验证。
    生产组逐个派发，上一个交回后再派下一个。
 6. **失败**：verifier 报告失败时，按 [SKILL.md 第 6 步](SKILL.md#6-新工作)的格式新开 Issue，正文链接原 Issue、部署版本和失败证据，

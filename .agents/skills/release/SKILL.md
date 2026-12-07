@@ -55,11 +55,10 @@ node scripts/dev-agents/state.mjs blocker list
   一次部署覆盖所有在等的已合入 PR。
 
 - **生产**：开发阶段由你确定版本号。
-  1. Daily 派来的提交：`git fetch --tags` 后用 `git tag --points-at <提交> 'v*'` 找版本。
+  1. Daily 派来的提交：同一提交会被重复派单，每次按当前状态续做。`git fetch --tags` 后用 `git tag --points-at <提交> 'v*'` 找版本。
      - 没有 tag：确定版本号，在该提交上打 tag 并推送，交回主会话等镜像。
-     - 有 tag：读该 tag 的发布运行 `gh run list --workflow publish-images.yml --branch <tag> --json databaseId,status,conclusion`，
-       以及标题含该运行编号的同步运行 `gh run list --workflow mirror-images.yml --limit 50 --json displayTitle,status,conclusion`。
-       两者都成功时部署该版本；仍在运行时交回主会话；失败时按第 3 步排查。不用 `queue-status` 的 `images`，它只描述最近一次发布。
+     - 有 tag：`queue-status` 的 `images.tag` 是该 tag 且 `images.mirror` 为 `succeeded` 时部署该版本；`running` 或 `images.tag`
+       还不是该 tag 时交回主会话；`failed` 时按第 3 步排查。
   2. 紧急修复：已有发布且镜像同步成功的版本（`queue-status` 的 `images.mirror` 为 `succeeded`）包含修复时直接部署；否则在包含修复的
      main 最新提交上打 `vX.Y.Z` 并推送 tag，等 Publish images 与 Mirror images 成功后再部署。
 
