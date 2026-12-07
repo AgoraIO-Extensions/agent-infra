@@ -733,9 +733,10 @@ Workload UID/generation/revision/Digest、当前 Pod 和精确路由。Worker �
 [§10.1.1](#1011-session-owned-sandbox-权威与资源绑定) 的原 allocation。PVC 形态核对原卷
 UID 与实际挂载；检查点形态核对当前 Pod UID 绑定的本地工作区及该 Pod 初始化时的恢复证据，
 包含适用的空基线。原执行证据缺失时，按 [Runtime HLD §7.3](HLD-agent-runtime-M1.md#73-重启恢复)
-报告并核实原执行状态。最终探测独立生成新的 readiness `requestId`/`grantId`，不扩展下述
-Workload Readiness Grant 的字段或用途；控制对象绑定继续由 control Grant 与既有 Store/Host
-校验完成。最终探测和其后的当前授权、租约及 fence 复核均通过后才可发送。任何探测失败、超时、不可达或绑定变化只结束本次 prepare，保留原
+报告并核实原执行状态。最终探测独立生成新的 readiness `requestId`/`grantId`；原 Turn 控制归档
+显式续接及该续接轮的每次完整准备使用 [§9.3.3](#933-原-turn-控制归档只读-readiness) 的独立
+只读合同。其他路径沿用现有 V1。控制对象绑定继续由 control Grant 与既有 Store/Host 校验完成。
+最终探测和其后的当前授权、租约及 fence 复核均通过后才可发送。任何探测失败、超时、不可达或绑定变化只结束本次 prepare，保留原
 stop intent、stop barrier 和 Session/Execution 占用，并按原 lease/CAS 条件进入重试或恢复，运行中停止进入 pending/unknown 并
 沿原执行恢复，未开始停止沿原未投递取消路径收敛；最终探测后到发送前若自然完成、generation
 tombstone 或 cancellation barrier 变化，保留实际终态/unknown，不以迟到 stop 覆盖；不能发
@@ -759,10 +760,10 @@ Workload 就绪检查不以业务 Conversation/Execution 为授权上下文，�
 Workload revision、fence、镜像 Digest 和 `readiness.read` 用途。Host 同时校验服务身份、签名、
 时效及部署注入的本机 Agent/revision/fence/Digest，并将已认证 Worker 与 Grant 绑定核对；
 缺失本机绑定或任何不匹配均拒绝。
-该接口仅执行无副作用的核心与 capability 读取，不创建 Session/Turn、不读会话或附件，
-不调用模型、工具或 Connection。它没有用户、Conversation、Execution 或 Action 字段，不能
-用于业务或控制命令；同一有效请求的重复只允许重复读取。Worker 必须按当前候选和 fence
-提交检查结果，迟到结果不能激活其他候选。该边界见
+V1（`POST /internal/runtime/v1/readiness`）执行核心与 capability 探测，保留既有 Browser
+装配语义。不创建 Session/Turn、不读会话或附件，不调用模型、工具或 Connection。它没有用户、
+Conversation、Execution 或 Action 字段，不能用于业务或控制命令。Worker 必须按当前候选和 fence
+提交检查结果，迟到结果不能激活其他候选。V1 请求、签名 Claims 和响应保持原合同。该边界见
 [ADR: 独立的 Workload 就绪授权](../adr/0010-separate-workload-readiness-authorization.md)。
 
 #### 9.3.1 原生元数据读取授权
@@ -882,6 +883,58 @@ Host 将原请求取消、固定 deadline、本机生命周期及当前确认失
 公开入口与字段编码由实现 primary 在本节约束内固定。实现时序见
 [Runtime HLD §8.5.6](HLD-agent-runtime-M1.md#856-安全验收证据的实现时序)，取舍见
 [ADR-0050](../adr/0050-export-fixed-safety-evidence-without-native-content-or-replay.md)。
+
+#### 9.3.3 原 Turn 控制归档只读 Readiness
+
+重开原 Turn 的控制归档前，以及该续接轮每次完整准备的最后一次路由解析，均使用独立的
+Workload Readiness V2，`POST /internal/runtime/v2/readiness`。它只核实当前精确路由上的 Host 核心可用性。V2 沿
+已验证的原 Workload 路由使用现有内部 Worker 服务认证及部署信任根。成功响应为同一受认证
+请求的 HTTP 200 JSON，禁止跟随重定向。该响应关联请求内的签名 Grant，沿受信原路由返回。
+
+以下对象均严格校验，所有列出字段必填，拒绝未列字段。公共绑定沿用 V1 对同名字段的约束。
+
+| 对象 | 字段 |
+| --- | --- |
+| 公共绑定 | `schemaVersion: 2`、`requestId`、`traceId`、`workerId`、`agentId`、`workloadRevision`、`fence`、`imageDigest` |
+| 请求 | 公共绑定和 `grant`，Grant 外壳为 `schemaVersion: 2`、`format: "workload-readiness-jws"`、`token` |
+| JWS Claims | 公共绑定和 `issuer`、`audience: "runtime_host_readiness_v2"`、`purpose: "readiness.read"`、`grantId`、`issuedAt`、`expiresAt` |
+| 成功响应 | 公共绑定、签名 Claims 中的 `grantId` 和 `core: "passed"` |
+
+`token` 沿用 V1 的 compact JWS 编码及受信头部（`alg: "EdDSA"`、`kid`、
+`typ: "workload-readiness+jws"`），由当前 Worker 以部署配置的 Ed25519 密钥签发。
+V1/V2 verifier 各自校验专用 audience 和版本，互不接受对方的 Grant。Host 在触及核心探测前
+核对受信签发方、`kid`、签名、用途、时间和请求与 Claims 的全量公共绑定，并将认证得到的
+Worker 身份及请求的 Worker、Agent、revision、fence、Digest 与本机受信部署绑定核对。
+Session Host 的本机绑定来自原 allocation 的受信部署输入，取已部署 Workload 修订、当前
+资源 fence 和实际镜像 Digest，不从调用参数、当前 Agent 配置或 Browser 装配推导。缺失
+本机绑定时拒绝。时间为 Unix 毫秒，仅在 `issuedAt <= now < expiresAt` 且期限不超过 30 秒
+时有效。Worker 为每次完整准备新建 `requestId`/`grantId`，只接收当次时限内返回且与请求
+公共绑定及已签 `grantId` 精确匹配的响应。同一有效请求的重复只允许重复只读探测。
+
+V2 不接收 Browser、用户、Conversation、Execution、Action 或 stop 字段。Host 只执行无副作用的
+核心探测，不刷新、撤销或清除 Browser 装配、执行上下文、发布时钟或回执。Worker 的路由及
+存储观测也只读，不装配或写入工作区 Secret。探测不创建 Session/Turn，不读正文或附件，不调用
+模型、工具或 Connection。Readiness 不授予业务或控制权限，也不证明原操作存在、终态、停止
+或排空；原目标证据、当前授权、原 control Grant 与 Worker/Store/Host 复核见
+[Runtime HLD §8.2](HLD-agent-runtime-M1.md#82-事件去重)。
+
+未知版本、请求与 Grant 或响应不符、签名无效、过期、目标漂移、超时及不可达都结束本次准备，
+保留原控制意图与失败事实。旧 Host 缺少 V2 路径或本机绑定时同样拒绝，不能回退到 V1、业务
+readiness 缓存或其他请求的结果。
+
+V2 要求与原控制意图及归档失败修订在同一续接轮中持久绑定，重开同一原 outbox 时一并提交。
+重启、重新认领、续读或 ACK 触发的完整准备均从该记录选择 V2，独立生成该次探测。兼容的 Store
+认领路径必须在发放 lease 前核对同一续接轮和受信 Worker 支持的版本。完成前，原 outbox 在
+旧版仍保持不可认领，包含轮询、指定 outbox 的直接认领和 lease 到期接管。只由兼容路径依据
+持久续接轮认领同一原 outbox，即使旧版使用旧 Store 也不能接管。续接轮版本缺失或未知，
+或不受该 Worker 支持时，拒绝认领和投递。旧 Worker 仍可处理旧路径的原有记录。
+
+按 [§21.2.1](#2121-正式-lane-发布流程) 先发布能处理已持久化 V2 续接轮、默认关闭新轮写入的
+兼容版本，并确认目标 Host 保留 V1 兼容且具备 V2 路径和本机绑定。核实旧 Worker 无法接管 V2
+轮后，下一次发布才启用新轮写入。回滚先关闭新轮写入，保留能继续处理未完成轮的兼容 Worker、
+Store 和目标 Host，Helm `--atomic` 回退目标也必须能处理已提交的 V2 状态。仍有未完成轮
+或相关租约、fence 尚未收敛时，只能回退到兼容版本。保留原意图、结果及义务，未完成轮不得
+清除版本要求、改投旧 Worker 或降级为 V1。
 
 ## 10. Agent Workload 与调谐
 
@@ -1225,6 +1278,88 @@ Sandbox、授权、代次、fence 和卷或检查点。目标部署只决定新�
   包括滚动期间和原生 Helm 失败恢复目标。生产队列只串行部署，不能单独排除业务写入。若任一项为
   `present`，只允许保留原恢复能力的目标；若为 `unknown` 或错误，必须拒绝依赖空存量的路径。审批
   结果不能替代事实，原恢复路径自身的容量、准入与适用网络证据照常核对。
+
+###### 生效配置与运行进程
+
+Platform Store 的恢复投影模块接收已授权的具名绑定和部署读回，返回两项结论、观察时点及脱敏证据摘要。
+它在一个只读 `REPEATABLE READ` 事务中结合业务记录与进程观测。Platform API 沿原 8444 TLS 接口核验请求，
+每个就绪副本使用自身业务连接执行该读取。受保护执行器沿既有具名读取获取 API、Worker 和滚动中仍可能接单或
+持有写入的实例，核对 Pod UID、控制器归属、受保护发布 revision 及不可变的具名业务容器输入。缺项、冲突或漂移
+使相应事实不可证实。执行器对候选及原生失败恢复目标另核已采用的不可变发布输入。
+
+- **写入事实。** API 从实际装配的 Session reserve 配置取值。Worker 从实际调谐及补库存使用的计算默认值、
+  新分配准入、保留容量、reserve 和相关预算配置取值。进程直接从这些已解析对象生成非机密投影及摘要。
+  受保护发布材料绑定相同镜像、配置模块、挂载输入和生效覆盖值。若用具名制品保存预期投影，须由同一镜像的
+  配置解析和准入逻辑消费该次渲染的这些输入生成。只有运行进程从实际装配对象重算一致时才可引用制品，
+  请求声明、Pod 模板注解和手写指纹均不能建立生效事实。无法判定是否还有动态写入输入时保留 `unknown`。
+- **不可变部署来源。** 可使用 Kubernetes [Pod generation](https://kubernetes.io/docs/concepts/workloads/pods/#pod-generation)
+  证明 Pod 的写入相关 spec 自创建以来保持不变。受保护的采用流程先沿现有 API Server 读取核实目标集群支持并
+  强制启用该语义，再沿原发布流程创建新 revision，保留原恢复条件。Kubernetes v1.35 起锁定启用。对于采用该
+  上游语义且遵守 [API Server 版本偏差约定](https://kubernetes.io/releases/version-skew-policy/#kube-apiserver)的
+  控制面，受保护的 `v1.36` 或更新版本回读可证明当前服务端均支持该语义。受保护回执固定集群、namespace、能力核验的时间界、
+  随后创建的 revision 和 ReplicaSet UID，再用 API Server 的原生 Pod `creationTimestamp` 核实具名 Pod 在时间界
+  之后新建、由这次发布的 ReplicaSet 控制，且当前 `metadata.generation` 仍为 `1`。写入相关 spec 必须与受保护
+  的已采用输入核对，包含业务容器的不可变镜像摘要。升级前 generation 为 `0` 的 Pod 首次修改也可能变为 `1`，
+  该值单独不构成创建证明。能力、创建顺序或时钟误差无法核实、Pod spec 已变更或存在不受该语义覆盖的写入输入时
+  保留 `unknown`。
+  `PodStatus` 可滞后。同一 Pod UID 的新进程仍须走原配置与自身连接的观测核验，不能取得旧 `containerID`、
+  `startedAt`、`restartCount` 或 `imageID` 对应的进程身份。TLS 前后的具名读回比较已核实的部署来源和成员资格。
+- **观测发布。** API 与 Worker 在各自的写入路径装配后，使用该路径实际业务连接所属的同一 PostgreSQL
+  数据库发布短时观测。每条记录限角色、Downward API 提供的 Pod UID、进程及连接代次、经固定发布材料核实的
+  配置摘要、能否接新工作及续做已持有工作、最近两次发布的序号和数据库时间及有效期。Worker 记录传入实际 claim 的原随机
+  `lease_owner`。待启动、停止接单、在途续做和退出按实际循环状态发布。正常退出撤除观测，连接中断或进程退出时
+  旧观测到期失效。多进程争用同一 Pod 归属时保留 `unknown`。这些记录仅供投影，观测写入失败不影响业务接单、
+  续做或租约。按有效窗口限制记录数量和保留时间。
+- **实际数据库与活性。** 标准正向路径使用 PostgreSQL 直连。仓库现有 postgres.js 从业务连接池 `reserve()`
+  一个由本进程独占的会话，用新的随机连接代次设置该会话的 `application_name`，保持会话直至证据失效。
+  每次发布在同一会话核对连接代次、backend PID 和数据库原精度的 `backend_start`。归还、重连或发现后端复用
+  时失效，清除标记或关闭会话后才可退回普通连接池。跨次读取命中相同 PID 不足以证明事务池独占后端。
+  投影只在当前业务数据库中对已绑定观测逐项核对 `pg_stat_activity` 的数据库、角色、PID、
+  `backend_start` 和标记。标准 chart 中 API 与 Worker 经同一 bootstrap Secret 建立普通业务角色连接，
+  该角色可观察同角色会话的这些字段。核验以实际观测和会话匹配为准，同名数据库或引用不足以通过。
+  不读取 `query` 等命令内容，不需要管理员或 `pg_read_all_stats`，不读取数据库 Secret、Worker keyring 或
+  转交凭据。无法确保独占后端、字段不可见或两项观测无法匹配时保留 `unknown`。
+- **进程活性区间。** API 核验受保护读回后，在打开最终 `REPEATABLE READ` 快照前，用数据库时钟记录观察起点
+  并作有界等待。只接受同一 Pod UID、进程及独占连接代次的两次连续发布 `P1`、`P2`，两次数据库采样时间均须
+  晚于起点。发布方至多有一个事务在途，在进程收到 `P1` 的提交确认后才发送 `P2`。确认动作证明实际进程在
+  `[P1At, P2At]` 内曾活跃，`P2At` 仅为该区间上界。延迟登记、一次近期心跳、半开的数据库会话或仍在有效期的
+  租约均无法单独建立新区间。
+- **快照时点与失效。** 最终事务独立记录 `snapshotAt`，在该快照核对同一观测、会话标记和业务事实。
+  起点、`P1At`、`P2At` 须严格递增，`P2At` 不晚于 `snapshotAt`。判断与消费时的新鲜度均从 `P1At` 起算，受原
+  查询期限、新鲜度上限和记录有效期约束。区间后、快照前若发生尚不可见的断电，即使后端仍可见，结果也只能表达
+  该有效期内的区间证据。已知退出、代次或后端失配、时钟顺序不成立、超期或超时使对应路径保留 `unknown`。
+  只向执行器输出绑定到 Plan 的结论、证据时间和摘要，原始标记及持有者留在 Platform 内部。
+- **副本一致性。** 每个就绪 API 副本独立核实新鲜度。跨副本和写前复检比较已核实的实例归属、进程及连接代次、
+  有效配置、写入资格、原 `lease_owner`、实际 delivery／resource fence 和存量结论。观测发布序号、发布时间和
+  续期时点只用于局部核验，跨副本使用最早的活性区间下界判断整体新鲜度。观测行的 `xmin` 也不纳入一致性摘要。
+
+###### 认领判定与空存量
+
+- 对已到点的 `pending`、`retry_scheduled` 和租约已到期的 `processing`，只读判定沿用实际认领入口的到期条件、
+  原策略匹配、管理与主体授权、Worker 有效容量、预算配置和原代次／resource fence。仅当有可接单且已核实的
+  当前进程满足这些条件，才以该任务证明 `writer: present`。未到点的任务当前不可领，未来仍可能生效的意图必须
+  保留在排除检查内。只读判定复用业务判据，认领、预算记账和租约变更仍由实际写入路径办理。
+- 对未到期的 `processing`，须匹配原 `lease_owner` 对应的进程活性、有效配置、当前授权、delivery fence 和
+  resource fence。另一 Worker 就绪只能证明它能认领已可领的任务。同 Pod UID 下新进程使用自身 owner，旧租约仍
+  归原持有者。已知旧进程退出、断电、租约与有效区间无法配对或连接池破坏独占性时，该 claim 无法建立 `present`。
+  其他写入来源也无法得出确证时保留 `unknown`。撤权、预算不符等已核实条件只排除对应路径。缺少进程观测或进程
+  崩溃均不能推出空存量。
+- 投影空存量须结合当前真实可达状态和现有准入。现场、候选及原生失败恢复目标必须能证明各自的新分配入口不会
+  产生原绑定。对保留路径，使用同一快照排除仍可恢复的原分配、未决策略、reserve 及可延续的原 claim，并核实
+  原调谐只允许沿这些原始关系恢复。保留原批准容量可与 `absent` 并存，前提是其恢复入口在当前可达状态下
+  没有原关系可用且新分配无法生成这些关系。已可写、资料不全或原子恢复目标可能重新引入原写入路径时，按原规则
+  保留恢复条件。Apply 复检与实际移除之间须靠既有准入和 fence 持续排除新增原关系，任何受查事实变化须重新规划。
+  业务运行和观测失败均不新增准入门禁，原计算条件的提前移除不作为取证条件。
+
+###### 实现验证
+
+实现须用真实 Helm 渲染的标准 bootstrap Secret 形态启动实际 API／Worker，沿进程观测和原生产 TLS 操作读取真实
+PostgreSQL。应覆盖有权写入和可证空存量、同名异库、分立 Secret 保持不可读、旧持有者退出而新 Worker 已就绪、
+同 Pod UID 新进程完成两次发布但 `PodStatus` 始终显示旧容器、`P2` 后且最终快照前断电而旧后端仍可见、区间上下界及超时、
+旧 backend／PID 复用、延迟注册、可领与未到点的重试、撤权、预算不符及配置或副本漂移。还须覆盖 generation 缺失
+与升级前遗留的 `0` 首次变为 `1`。默认未启用该能力的 Kubernetes v1.33 只验证缺证时返回 `unknown`，正向验证
+使用已核实支持该语义的环境。用仓库标准驱动和普通业务角色验证独占与字段可读性。合同评审只确认规则，软件实现、
+实际采用及父发布验收分别取证。
 
 现有 TLS 发布查询仅核对具名模板发布记录。受保护部署执行器、Platform API 与 Store 须实现上述
 计划约束、只读投影与写前复检。先沿原发布流程采用具备该能力的版本，安装时保留原恢复条件；
