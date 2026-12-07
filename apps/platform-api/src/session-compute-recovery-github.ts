@@ -305,14 +305,27 @@ export async function verifyNativeRecoveryPlan(
 		const observed = Date.parse(query.writerReadback.observedAt);
 		if (observed < started) throw new RecoveryDenied();
 		const now = Date.now();
-		const overlapping = jobEvidence.jobs.filter(
-			(row) =>
-				row.id !== current.id &&
-				(row.started_at === null
+		const overlapping = jobEvidence.jobs.filter((row) => {
+			if (row.id === current.id) return false;
+			const jobStart =
+				row.started_at === null ? null : Date.parse(row.started_at);
+			const jobEnd =
+				row.completed_at === null ? null : Date.parse(row.completed_at);
+			// A recorded start through this job with an earlier completion still needs proof.
+			if (
+				jobStart !== null &&
+				jobStart >= started &&
+				jobEnd !== null &&
+				jobEnd < started
+			)
+				return true;
+			return (
+				(jobStart === null
 					? row.status === "in_progress" || row.status === "completed"
-					: Date.parse(row.started_at) <= now) &&
-				(row.completed_at === null || Date.parse(row.completed_at) >= started),
-		);
+					: jobStart <= now) &&
+				(jobEnd === null || jobEnd >= started)
+			);
+		});
 		if (overlapping.length) {
 			if (query.phase !== "apply") throw new RecoveryDenied();
 			const approval = job("Approve");
@@ -326,18 +339,19 @@ export async function verifyNativeRecoveryPlan(
 			const ranCandidate = candidate.name === "candidate / candidate";
 			const predecessors = [plan, approval, candidate];
 
-			// Only completed prerequisites can share Apply's start second.
-			// The exact protected workflow revision establishes the order.
+			// The exact workflow establishes prerequisite order. GitHub may give a
+			// skipped prerequisite a start timestamp even though it never ran.
 			if (
 				(ranCandidate && command !== "deploy") ||
 				candidate.conclusion !== (ranCandidate ? "success" : "skipped") ||
 				predecessors.some(
-					({ status, started_at, completed_at }) =>
+					({ status, conclusion, started_at, completed_at }) =>
 						status !== "completed" ||
-						!started_at ||
 						!completed_at ||
-						Date.parse(started_at) > Date.parse(completed_at) ||
-						Date.parse(completed_at) > started,
+						Date.parse(completed_at) > started ||
+						(conclusion !== "skipped" &&
+							(!started_at ||
+								Date.parse(started_at) > Date.parse(completed_at))),
 				) ||
 				overlapping.some((row) => !predecessors.includes(row))
 			)

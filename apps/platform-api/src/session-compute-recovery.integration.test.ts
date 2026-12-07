@@ -1020,11 +1020,36 @@ it("uses native current and rolling writer readback with an independently instal
 		const candidate = sameSecond.jobs.find(({ name }) => name === "candidate");
 		if (!candidate || !candidate.completed_at)
 			throw new Error("Missing candidate handoff fixture");
+		const previousSecond = (at: string) =>
+			new Date(Date.parse(at) - 1_000).toISOString().replace(".000Z", "Z");
+		const skippedCandidate = {
+			...candidate,
+			completed_at: previousSecond(candidate.completed_at),
+		};
+		await writeNativeCollection(
+			"jobs",
+			sameSecond.jobs.map((row) =>
+				row.id === candidate.id ? skippedCandidate : row,
+			),
+		);
+		const afterSkippedCandidate = await call(sameSecond.apply, applyClaims);
+		expect(afterSkippedCandidate.status, "Skipped candidate before Apply").toBe(
+			200,
+		);
 		const late = new Date(
 			Date.parse(candidate.completed_at) + 1_000,
 		).toISOString();
 		for (const jobs of [
 			[...sameSecond.jobs, { ...candidate, id: 999, name: "Unrelated job" }],
+			[
+				...sameSecond.jobs,
+				{ ...skippedCandidate, id: 999, name: "Unrelated skipped job" },
+			],
+			sameSecond.jobs.map((row) =>
+				row.name === "Approve"
+					? { ...row, completed_at: skippedCandidate.completed_at }
+					: row,
+			),
 			[
 				...sameSecond.jobs,
 				{
@@ -1141,6 +1166,18 @@ it("uses native current and rolling writer readback with an independently instal
 			SessionRecoveryProjectionV1Schema.parse(await deployProjection.json()),
 			() => readback([api, worker]),
 			true,
+		);
+		const approve = deployment.jobs.find(({ name }) => name === "Approve");
+		if (!approve?.completed_at || approve.conclusion !== "skipped")
+			throw new Error("Missing skipped approval fixture");
+		const skippedApprovalAt = previousSecond(approve.completed_at);
+		await writeNativeCollection(
+			"jobs",
+			deployment.jobs.map((row) =>
+				row.id === approve.id
+					? { ...row, completed_at: skippedApprovalAt }
+					: row,
+			),
 		);
 		const throughTls = await readRecoveryOverTls(
 			deployment.apply,
