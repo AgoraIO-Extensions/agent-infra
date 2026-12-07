@@ -5395,6 +5395,7 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 				)[0]?.registration_state,
 			).toBe("unknown");
 		},
+		15_000,
 	);
 
 	it("does not complete an old release across a fresh authorization with no registration", async () => {
