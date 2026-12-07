@@ -32,7 +32,6 @@ import {
 	runtimeRestoreExecutionKeyRequestDigestV4,
 } from "@agent-infra/contracts/runtime";
 import { afterEach, expect, it, vi } from "vitest";
-import { WorkspaceCheckpointWriter } from "../../../apps/agent-runtime-host/src/workspace-checkpoint-write.js";
 import { restoreWorkspaceCheckpointV1 } from "../../../apps/platform-worker/src/workspace-checkpoint-init.js";
 import { browserConformanceCapability } from "./browser-conformance.test-support.js";
 import { createBrowserHandoffControllerV1 } from "./browser-handoff.js";
@@ -69,6 +68,7 @@ import {
 	type RuntimeBrowserExecutionContextFactoryInputV1,
 	RuntimeHost,
 } from "./runtime-host.js";
+import { WorkspaceCheckpointWriter } from "./workspace-checkpoint-write.js";
 
 // These exercise the real Host/Store and signature validators with a controlled
 // Driver. They do not attest PostgreSQL, HTTP assembly or official native ACs.

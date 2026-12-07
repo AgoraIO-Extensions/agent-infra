@@ -111,3 +111,6 @@ export WORKLOAD_KIND_TEST=1
 pnpm --filter @agent-infra/platform-worker exec vitest run src/workload.kind.test.ts
 export WORKLOAD_KIND_SESSION_TEST=1
 pnpm --filter @agent-infra/platform-worker exec vitest run --maxWorkers=1 src/session-workload.kind.test.ts src/pi-workspace-checkpoint.kind.test.ts
+
+WORKSPACE_RETENTION_KIND_TEST=1 WORKSPACE_RETENTION_KIND_IMAGE="$WORKLOAD_KIND_REPOSITORY@$WORKLOAD_KIND_IMAGE_A" \
+  pnpm --filter @agent-infra/platform-worker exec vitest run src/session-workspace-archive.kind.test.ts

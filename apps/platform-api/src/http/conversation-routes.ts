@@ -31,6 +31,7 @@ import {
 	WithdrawalAcceptedProjectionV1Schema,
 	WithdrawCommandRequestV1Schema,
 	WORKSPACE_CHECKPOINT_EVENTS_HEADER,
+	WORKSPACE_RETENTION_HEADER,
 	WorkspaceCheckpointEventV2Schema,
 } from "@agent-infra/contracts/pilot";
 import {
@@ -589,6 +590,11 @@ function checkpointEventsRequested(context: Context) {
 	return context.req.header(WORKSPACE_CHECKPOINT_EVENTS_HEADER) === "1";
 }
 
+function workspaceRetentionRequested(context: Context) {
+	context.header("Vary", WORKSPACE_RETENTION_HEADER, { append: true });
+	return context.req.header(WORKSPACE_RETENTION_HEADER) === "1";
+}
+
 export function eventProjection(
 	input: ConversationQueryEventV1,
 	includeCheckpoint = false,
@@ -1113,25 +1119,28 @@ export function registerConversationRoutes(
 			if (!dependencies.recent)
 				return fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
 			const result = await dependencies.recent.list(identity.userId, page);
+			const includeRetention = workspaceRetentionRequested(context);
 			context.header("Cache-Control", "no-store");
 			return context.json(
 				project(
 					() =>
 						RecentPersonalConversationPageV2Schema.parse({
-							items: result.items.map((item) =>
-								ConversationProjectionV1Schema.parse({
-									schemaVersion: 1,
-									conversationId: item.conversationId,
-									agentId: item.agentId,
-									title: item.title ?? null,
-									status: item.status,
-									selectedModelOptionId: item.selectedModelOptionId,
-									selectedReasoningLevel: item.selectedReasoningLevel,
-									lastConversationCursor: item.lastConversationCursor,
-									createdAt: item.createdAt.toISOString(),
-									updatedAt: item.updatedAt.toISOString(),
-								}),
-							),
+							items: result.items.map((item) => ({
+								schemaVersion: 1,
+								conversationId: item.conversationId,
+								agentId: item.agentId,
+								title: item.title ?? null,
+								status: item.status,
+								selectedModelOptionId: item.selectedModelOptionId,
+								selectedReasoningLevel: item.selectedReasoningLevel,
+								lastConversationCursor: item.lastConversationCursor,
+								createdAt: item.createdAt.toISOString(),
+								updatedAt: item.updatedAt.toISOString(),
+								...(includeRetention &&
+									item.workspaceRetentionStatus && {
+										workspaceRetentionStatus: item.workspaceRetentionStatus,
+									}),
+							})),
 							nextCursor: result.nextCursor,
 							// Omitted when every Agent's Web channel eligibility is confirmed.
 							...(result.unavailableAgentIds.length > 0
@@ -1168,6 +1177,7 @@ export function registerConversationRoutes(
 			);
 			const useCase = dependencies.commands(identity);
 			const limit = createConcurrencyLimit(listProjectionConcurrency);
+			const includeRetention = workspaceRetentionRequested(context);
 			const items = await Promise.all(
 				result.items.map((item) =>
 					limit(async () => {
@@ -1177,7 +1187,14 @@ export function registerConversationRoutes(
 							metadata.traceId,
 						);
 						return project(
-							() => conversationProjection(item, effective),
+							() => ({
+								...conversationProjection(item, effective),
+								...(includeRetention &&
+									effective.conversation.status !== "unavailable" &&
+									item.workspaceRetentionStatus && {
+										workspaceRetentionStatus: item.workspaceRetentionStatus,
+									}),
+							}),
 							metadata.traceId,
 						);
 					}),

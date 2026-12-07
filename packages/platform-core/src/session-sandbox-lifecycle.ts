@@ -712,6 +712,8 @@ export function canPrepareSessionSandboxReplacementV1(input: {
 	readonly observation: SessionSandboxObservationV1 | null;
 	readonly executions: readonly { readonly status: string }[];
 	readonly generationBarrierPending: boolean;
+	/** Store matched the completed conversion to this original stop receipt. */
+	readonly archivedWorkspace?: boolean;
 }): boolean {
 	const { sandbox, resourceFence, lifecycle, observation } = input;
 	const receipt = lifecycle.stopReceipt;
@@ -769,7 +771,7 @@ export function canPrepareSessionSandboxReplacementV1(input: {
 		(resource) => resource.kind === "PersistentVolumeClaim",
 	);
 	// 没有保留 PVC（#2918）：准备按新建处理，当前观测里也不能出现 PVC。
-	if (!retained) return !pvc;
+	if (!retained || input.archivedWorkspace) return !pvc;
 	return (
 		!!pvc &&
 		pvc.namespace === retained.namespace &&

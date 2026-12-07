@@ -46,6 +46,7 @@ import {
 	sessionSandboxExecutorReserveResourcesV1,
 	sessionSandboxLabelsV1,
 } from "./session-workload-adapter.js";
+import { startSessionWorkspaceRetention } from "./session-workspace-retention.js";
 import {
 	sessionSandboxDeploymentTokenFixture,
 	sessionSandboxModelProjectionFixture,
@@ -905,6 +906,52 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 						row.resource_observation as { resources: Array<{ kind: string }> }
 					).resources.map((resource) => resource.kind),
 				).toEqual(["PersistentVolumeClaim"]);
+			}
+			// Expire the first legacy workspace via the production Worker loop while
+			// the second stopped workspace stays on the deployment retention list.
+			await sql`update platform.conversation_audit_events set occurred_at=clock_timestamp()-interval '91 days'
+				where action='conversation.sandbox.observed' and details->>'status'='stopped'`;
+			const retention = startSessionWorkspaceRetention({
+				databaseUrl: database.databaseUrl,
+				client,
+				policy: {
+					namespace,
+					minimumStoppedMs: 90 * 86_400_000,
+					retainedAgentIds: [],
+					retainedSessionIds: ["session-kind-b"],
+					retainedSandboxIds: [],
+				},
+				signal: controller.signal,
+			});
+			try {
+				await eventually(
+					() => sql`select target_id,action from platform.audit_events
+						where action='conversation.workspace.reclamation.completed'`,
+					(rows) =>
+						rows.length === 1 && rows[0]?.target_id === "session-kind-a",
+				);
+				const [expired, retained] = stoppedRows;
+				assert(expired && retained);
+				expect(
+					await client.read(
+						"PersistentVolumeClaim",
+						String(expired.resource_name),
+					),
+				).toBeNull();
+				expect(
+					await client.read(
+						"PersistentVolumeClaim",
+						String(retained.resource_name),
+					),
+				).not.toBeNull();
+				expect(
+					await sql`select id,status from platform.conversations order by id`,
+				).toEqual([
+					{ id: "session-kind-a", status: "unavailable" },
+					{ id: "session-kind-b", status: "ready" },
+				]);
+			} finally {
+				await retention.close();
 			}
 			await mkdir(evidenceDirectory, { recursive: true });
 			await writeFile(

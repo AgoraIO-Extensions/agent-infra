@@ -16,6 +16,7 @@ import {
 	parseSessionSandboxReserveConfigurationV1,
 	resolveWorkerEffectiveEgressV1,
 	type SessionSandboxReserveConfigurationV1,
+	type SessionWorkspaceRetentionPolicyV1,
 	sessionSandboxReserveDigestV1,
 } from "@agent-infra/platform-core";
 import {
@@ -90,6 +91,7 @@ import { createProductionSavedKeyCandidatesReaderV1 } from "./saved-key-candidat
 import { createWorkerSavedKeyCandidatesApp } from "./saved-key-candidates-service.js";
 import { createSavedPersonalKeyConfirmationV1 } from "./saved-personal-key-confirmation.js";
 import { isNativeMetadataWorkerOriginV1 } from "./session-workload-adapter.js";
+import { startSessionWorkspaceRetention } from "./session-workspace-retention.js";
 import { sigCoreSdkTrialImageFromDeployment } from "./sig-core-sdk-trial.js";
 import {
 	recoverWorkerTemplateReleasesV1,
@@ -144,6 +146,13 @@ type DeploymentConfiguration = (
 	readonly oidcEmployees?: WecomEmployeeConfiguration;
 	readonly maintenanceAcsNetworkEvidence?: import("./maintenance-terminal-workload.js").MaintenanceWorkloadOptions["maintenanceAcsNetworkEvidence"];
 	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
+	readonly sessionWorkspaceRetention?: Omit<
+		SessionWorkspaceRetentionPolicyV1,
+		"namespace" | "minimumStoppedMs"
+	> & {
+		readonly archiveAfterDays: number;
+		readonly finalDeleteAfterDays: number;
+	};
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 	readonly automaticTemplatePublications?: readonly import("./template-publication-worker.js").WorkerTemplatePublicationV1[];
 	readonly evaluationPolicy?: {
@@ -1451,6 +1460,38 @@ async function createPreparedOwning(
 	const checkpoints = new PostgresWorkspaceCheckpointStoreV1(
 		workload.databaseUrl,
 	);
+	const retention = configuration.sessionWorkspaceRetention;
+	if (
+		retention &&
+		(!Number.isSafeInteger(retention.archiveAfterDays) ||
+			!Number.isSafeInteger(retention.finalDeleteAfterDays) ||
+			retention.archiveAfterDays < 1 ||
+			retention.archiveAfterDays >= retention.finalDeleteAfterDays)
+	)
+		throw new Error("WORKSPACE_RETENTION_POLICY_INVALID");
+	const workspaceRetention =
+		retention &&
+		((signal: AbortSignal) =>
+			startSessionWorkspaceRetention({
+				databaseUrl: workload.databaseUrl,
+				client: workload.client,
+				policy: {
+					namespace: workload.policy.namespace,
+					minimumStoppedMs: retention.finalDeleteAfterDays * 86_400_000,
+					retainedAgentIds: retention.retainedAgentIds,
+					retainedSessionIds: retention.retainedSessionIds,
+					retainedSandboxIds: retention.retainedSandboxIds,
+				},
+				...(workspaceCheckpointProfile && {
+					archive: {
+						profile: workspaceCheckpointProfile,
+						policy: workload.policy,
+						serviceToken,
+						minimumStoppedMs: retention.archiveAfterDays * 86_400_000,
+					},
+				}),
+				signal,
+			}));
 	return {
 		confirmSavedPersonalRelayKey: savedPersonalKeyConfirmation?.confirm,
 		closeSharedDirectory,
@@ -1509,6 +1550,7 @@ async function createPreparedOwning(
 						Promise.resolve(false))
 					: wecomDeployment.channelAuthorizationCurrent(record, signal),
 			sandboxPolicy: createSessionSandboxWorkerPolicyV1(workload),
+			workspaceRetention,
 			isCoreSandboxPodReplaced: (
 				binding: import("@agent-infra/platform-store").CoreSandboxPodProbeV1,
 			) =>

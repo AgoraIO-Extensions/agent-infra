@@ -8,11 +8,13 @@ import { PostgresSessionWorkspaceReclamationStoreV1 } from "@agent-infra/platfor
 import { KubeConfig } from "@kubernetes/client-node";
 import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
 
-/** Operator-only entry, deliberately not an HTTP/user or Worker tick capability. */
+/** Deployment operator preview and inspection, plus the existing exact-target entry. */
 async function main() {
 	const [mode, policyFile, inputFile, ...extra] = process.argv.slice(2);
 	if (
-		!["dry-run", "execute", "inspect"].includes(mode ?? "") ||
+		!["dry-run", "execute", "inspect", "plan", "inspect-retention"].includes(
+			mode ?? "",
+		) ||
 		!policyFile ||
 		!inputFile ||
 		extra.length !== 0
@@ -20,7 +22,7 @@ async function main() {
 		throw new Error("WORKSPACE_COMMAND_INVALID");
 	const policy = JSON.parse(
 		readFileSync(policyFile, "utf8"),
-	) as SessionWorkspaceRetentionPolicyV1;
+	) as SessionWorkspaceRetentionPolicyV1 & { archiveMinimumStoppedMs?: number };
 	const input = JSON.parse(readFileSync(inputFile, "utf8"));
 	const databaseUrl = process.env.PLATFORM_DATABASE_URL;
 	const owner = process.env.DEPLOYMENT_OWNER;
@@ -34,6 +36,7 @@ async function main() {
 		databaseUrl,
 		policy,
 		owner,
+		policy.archiveMinimumStoppedMs,
 	);
 	const usecase = createSessionWorkspaceReclamationV1(store, {
 		async read(name) {
@@ -59,12 +62,46 @@ async function main() {
 		},
 	});
 	try {
+		if (mode === "plan") {
+			const plan = await store.previewRetention(input);
+			const matchPvc = async (candidates: typeof plan.pvc) => {
+				const results = await Promise.all(
+					candidates.map(async (entry) => {
+						const found = await client.read(
+							"PersistentVolumeClaim",
+							entry.name,
+						);
+						return found?.metadata?.uid === entry.uid &&
+							found.metadata.resourceVersion
+							? { ...entry, resourceVersion: found.metadata.resourceVersion }
+							: null;
+					}),
+				);
+				return results.filter((entry) => entry !== null);
+			};
+			process.stdout.write(
+				`${JSON.stringify({
+					schemaVersion: 1,
+					mode,
+					archives: { candidates: await matchPvc(plan.archive) },
+					pvc: { candidates: await matchPvc(plan.pvc) },
+					checkpoints: { candidates: plan.checkpoint },
+				})}\n`,
+			);
+			return;
+		}
 		const result =
-			mode === "inspect"
-				? await store.inspect(input as SessionWorkspaceReclamationTargetV1)
-				: mode === "dry-run"
-					? await usecase.dryRun(input)
-					: await usecase.execute(input as SessionWorkspaceReclamationTargetV1);
+			mode === "inspect-retention"
+				? await store.inspectRetention(
+						input as SessionWorkspaceReclamationTargetV1,
+					)
+				: mode === "inspect"
+					? await store.inspect(input as SessionWorkspaceReclamationTargetV1)
+					: mode === "dry-run"
+						? await usecase.dryRun(input)
+						: await usecase.execute(
+								input as SessionWorkspaceReclamationTargetV1,
+							);
 		const inspectedPvc =
 			mode === "inspect"
 				? await client.read(

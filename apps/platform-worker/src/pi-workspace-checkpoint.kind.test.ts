@@ -46,6 +46,10 @@ import {
 	sessionSandboxResourcesV1,
 } from "./session-workload-adapter.js";
 import {
+	archiveRetainedPiWorkspace,
+	seedRetainedWorkspaceFromRuntime,
+} from "./test-support/legacy-workspace-retention-kind.js";
+import {
 	keySentinel,
 	runtimeV4Harness,
 	signing,
@@ -655,8 +659,8 @@ it("drains a confirmed Pi Turn using the terminal recovery authority", async () 
 
 it
 	.skipIf(process.env.WORKLOAD_KIND_SESSION_TEST !== "1")
-	.each(["midturn", "after-confirm"] as const)(
-	"recovers a real Pi Turn after Pod loss %s",
+	.each(["midturn", "after-confirm", "legacy-retention"] as const)(
+	"recovers a real Pi Turn after replacing its workspace (%s)",
 	async (boundary) => {
 		const env = process.env;
 		const {
@@ -759,9 +763,11 @@ it
 				const value = (await response.json()) as {
 					modelRequests: number;
 					restore: unknown;
+					archiveSaved: boolean;
+					interruptedArchiveConfirms: number;
 				};
 				return {
-					modelRequests: value.modelRequests,
+					...value,
 					restore: WorkspaceCheckpointRestoreV1Schema.parse(value.restore),
 				};
 			};
@@ -1008,6 +1014,15 @@ it
 			}
 			const checkpointData = await stats();
 			expect(checkpointData.restore.sequence).toBe(1);
+			const retainedClaim =
+				boundary === "legacy-retention"
+					? await seedRetainedWorkspaceFromRuntime({
+							kubeArgs,
+							client,
+							allocation,
+							fixtureImage,
+						})
+					: undefined;
 			const requiredSequence = boundary === "midturn" ? 2 : 1;
 			expect(lost.h.state.requiredCheckpointSequence).toBe(requiredSequence);
 			const originalUid = original.podUid;
@@ -1022,11 +1037,22 @@ it
 			runtimeForward = undefined;
 			modelProxy?.kill();
 			modelProxy = undefined;
+			const converted = retainedClaim
+				? await archiveRetainedPiWorkspace({
+						client,
+						allocation,
+						claim: retainedClaim,
+						origin,
+						fixture: dataAddress,
+						readStatus: stats,
+					})
+				: undefined;
+			const checkpointMetadata = converted?.restore ?? checkpointData.restore;
 			const restore = {
 				operationId: restoreOperation,
-				sequence: checkpointData.restore.sequence,
+				sequence: checkpointMetadata.sequence,
 				chainSha256: createHash("sha256")
-					.update(canonicalWorkspaceCheckpointChainV1(checkpointData.restore))
+					.update(canonicalWorkspaceCheckpointChainV1(checkpointMetadata))
 					.digest("hex"),
 			};
 			const replacement = await startPod({
@@ -1107,6 +1133,11 @@ it
 						initImage,
 						originalUid,
 						replacementUid: replacement.podUid,
+						...(converted && {
+							originalPvcUid: converted.originalPvcUid,
+							archivePodUid: converted.archivePodUid,
+							interruptedArchiveConfirms: converted.interruptedArchiveConfirms,
+						}),
 						restoredSequence: restore.sequence,
 						confirmedHostRestore:
 							replacement.observation.workspaceCheckpointRestore,
@@ -1136,5 +1167,5 @@ it
 			await kubectl("delete", "namespace", namespace, "--wait=true");
 		}
 	},
-	360_000,
+	540_000,
 );

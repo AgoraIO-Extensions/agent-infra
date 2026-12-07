@@ -73,24 +73,32 @@ export interface SessionWorkspacePvcPortV1 {
 	read(name: string): Promise<{ uid: string; resourceVersion: string } | null>;
 	delete(target: SessionWorkspaceReclamationTargetV1): Promise<void>;
 }
+export function validateWorkspaceReclamationApprovedNamesV1(
+	approvedPvcNames: unknown,
+): readonly string[] {
+	if (
+		!Array.isArray(approvedPvcNames) ||
+		approvedPvcNames.length === 0 ||
+		approvedPvcNames.length > 1000 ||
+		!approvedPvcNames.every(
+			(name) =>
+				typeof name === "string" &&
+				/^sandbox-[a-z0-9](?:[a-z0-9-]{0,53}[a-z0-9])?$/.test(name),
+		)
+	)
+		throw new Error("WORKSPACE_APPROVED_PVCS_INVALID");
+	return approvedPvcNames;
+}
+
 export function createSessionWorkspaceReclamationV1(
 	store: SessionWorkspaceReclamationStoreV1,
 	pvc: SessionWorkspacePvcPortV1,
 ) {
 	return {
 		async dryRun(approvedPvcNames: unknown) {
-			if (
-				!Array.isArray(approvedPvcNames) ||
-				approvedPvcNames.length === 0 ||
-				approvedPvcNames.length > 1000 ||
-				!approvedPvcNames.every(
-					(name) =>
-						typeof name === "string" &&
-						/^sandbox-[a-z0-9](?:[a-z0-9-]{0,53}[a-z0-9])?$/.test(name),
-				)
-			)
-				throw new Error("WORKSPACE_APPROVED_PVCS_INVALID");
-			const approved = new Set<string>(approvedPvcNames);
+			const approved = new Set(
+				validateWorkspaceReclamationApprovedNamesV1(approvedPvcNames),
+			);
 			const result: SessionWorkspaceReclamationTargetV1[] = [];
 			for (const candidate of await store.candidates([...approved])) {
 				if (!approved.has(candidate.name)) continue;

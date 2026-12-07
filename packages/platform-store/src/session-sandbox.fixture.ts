@@ -1,4 +1,72 @@
+import type { AgentManagementWritePlanV1 } from "@agent-infra/platform-core";
+import { drizzle } from "drizzle-orm/postgres-js";
 import type postgres from "postgres";
+import observedPostgres from "./observed-postgres.js";
+import { persistSessionSandboxManagementIntents } from "./session-sandbox-management.js";
+
+export async function persistSessionRestartFixture(
+	databaseUrl: string,
+	agentId: string,
+) {
+	const occurredAt = new Date();
+	const plan: AgentManagementWritePlanV1 = {
+		schemaVersion: 1,
+		operation: "restart_agent",
+		subjectType: "agent",
+		subjectId: agentId,
+		expectedRevision: 1,
+		state: {
+			schemaVersion: 1,
+			agentId,
+			applicationId: "application",
+			applicantId: "owner",
+			status: "available",
+			revision: 2,
+			approvalRevision: null,
+			decisionReason: null,
+			serviceAvailability: null,
+			desiredState: "running",
+			workloadRevision: 2,
+			fence: 2,
+			ownerIds: ["owner"],
+			availability: [],
+			failureCode: null,
+		},
+		transition: { from: "available", to: "available", occurredAt },
+		outboxIntent: {
+			operation: "agent.workload.reconcile.v1",
+			traceId: "management",
+			requestId: "restart",
+			occurredAt,
+			payload: {
+				schemaVersion: 1,
+				agentId,
+				revision: 2,
+				workloadRevision: 2,
+				fence: 2,
+				desiredState: "running",
+			},
+		},
+		auditEvent: {
+			action: "agent.lifecycle.restarted",
+			actorId: "owner",
+			subjectType: "agent",
+			subjectId: agentId,
+			traceId: "management",
+			requestId: "restart",
+			occurredAt,
+		},
+		idempotency: { key: "restart", requestDigest: "fixture-restart" },
+	};
+	const client = observedPostgres(databaseUrl, { max: 1 });
+	try {
+		await drizzle(client).transaction((tx) =>
+			persistSessionSandboxManagementIntents(tx, plan),
+		);
+	} finally {
+		await client.end();
+	}
+}
 
 /** The frozen prepare payload and allocation policy used by the Worker for this Session. */
 export async function seedClaudeSessionDeploymentFixture(

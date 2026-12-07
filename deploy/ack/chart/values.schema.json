@@ -186,6 +186,16 @@
         "ephemeralStorageBytes": {"type": "integer", "minimum": 10737418242, "maximum": 9007199254740991}
       }
     },
+    "sessionWorkspaceRetention": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "properties": {
+        "archiveAfterDays": {"type":"integer","minimum":1,"maximum":36500},
+        "finalDeleteAfterDays": {"type":"integer","minimum":2,"maximum":36500},
+        "retainedAgentIds": {"type":"array","items":{"type":"string","minLength":1},"uniqueItems":true},
+        "retainedSessionIds": {"type":"array","items":{"type":"string","minLength":1},"uniqueItems":true},
+        "retainedSandboxIds": {"type":"array","items":{"type":"string","minLength":1},"uniqueItems":true}
+      }
+    },
     "automaticTemplatePublication": {
       "type": "object", "additionalProperties": false, "required": ["enabled"],
       "properties": {

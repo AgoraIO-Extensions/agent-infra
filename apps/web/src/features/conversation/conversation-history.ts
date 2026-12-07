@@ -2,6 +2,7 @@ import { OpaqueCursorV1Schema, OpaqueIdV1Schema } from "@agent-infra/contracts";
 import {
 	ConversationPageV1Schema,
 	PilotProtocolErrorV1Schema,
+	WORKSPACE_RETENTION_HEADER,
 } from "@agent-infra/contracts/pilot";
 import type { Client } from "../../pilot/generated/client/index.js";
 import { listConversations } from "../../pilot/generated/sdk.gen.js";
@@ -34,6 +35,7 @@ export async function loadConversationHistoryPage({
 	try {
 		const result = await listConversations({
 			client,
+			headers: { [WORKSPACE_RETENTION_HEADER]: "1" },
 			path: { agentId },
 			query: {
 				limit: 50,

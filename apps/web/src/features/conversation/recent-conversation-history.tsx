@@ -70,6 +70,7 @@ export function RecentConversationHistory({
 										conversationId={item.conversationId}
 										title={item.title}
 										updatedAt={item.updatedAt}
+										workspaceRetentionStatus={item.workspaceRetentionStatus}
 										current={current}
 										unavailable={item.status === "unavailable"}
 										onNavigate={() => {

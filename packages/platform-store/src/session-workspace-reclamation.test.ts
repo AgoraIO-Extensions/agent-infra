@@ -18,6 +18,7 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
+import { persistSessionRestartFixture } from "./session-sandbox.fixture.js";
 import { PostgresSessionWorkspaceReclamationStoreV1 } from "./session-workspace-reclamation.js";
 
 let db: PostgresTestDatabase;
@@ -181,6 +182,336 @@ async function loginTestReader() {
 }
 
 describe("real PostgreSQL storage reclamation and Kubernetes fake", () => {
+	it("expires a stopped checkpoint separately from PVC selection and records completion only after cleanup", async () => {
+		const { retainedPVC: _pvc, ...baseReceipt } = stopReceipt;
+		const checkpoint = { podUid: null, outcome: "pod_lost", sequence: 1 };
+		const receipt = { ...baseReceipt, checkpoint, retainedPVC: null };
+		const profile = {
+			namespace: target.namespace,
+			templateImage: `registry.example.test/pi@sha256:${"a".repeat(64)}`,
+			initImage: `registry.example.test/worker@sha256:${"b".repeat(64)}`,
+			volumeBytes: 16 * 1024 ** 3,
+			ephemeralStorageBytes: 20 * 1024 ** 3,
+		};
+		const stopped = { status: "stopped", resources: [], sourceStop: receipt };
+		const checkpointState = {
+			profile,
+			current: {
+				sequence: 1,
+				chain: [
+					{
+						sequence: 1,
+						kind: "full",
+						generation: 1,
+						resourceFence: 1,
+						workspaceBytes: 5,
+						parts: [
+							{
+								objectRef: "checkpoint-object",
+								sha256: "c".repeat(64),
+								sizeBytes: 5,
+								stored: { version: "fixed-version" },
+							},
+						],
+					},
+				],
+			},
+		};
+		await sql`update platform.session_sandbox_allocations set
+			workspace_storage='checkpoint', checkpoint_state=${sql.json(checkpointState)}, checkpoint_last_sequence=1,
+			resource_observation=${sql.json(stopped)}, resource_policy=${sql.json({ ...lifecycle.source.policy, workspaceCheckpoint: profile })}
+			where sandbox_id=${target.sandboxId}`;
+		await sql`update platform.outbox_items set payload=${sql.json({
+			lifecycle: {
+				...lifecycle,
+				source: {
+					...lifecycle.source,
+					observation: { status: "stopped", resources: [] },
+					policy: { ...lifecycle.source.policy, workspaceCheckpoint: profile },
+				},
+				stopReceipt: receipt,
+				checkpointDeletion: checkpoint,
+			},
+		})} where scope_id=${target.sessionId}`;
+		const { PostgresWorkspaceCheckpointStoreV1 } = await import(
+			"./workspace-checkpoint-store.js"
+		);
+		const cleanup = new PostgresWorkspaceCheckpointStoreV1(db.databaseUrl);
+		const removed: string[] = [];
+		const storage = {
+			async fenceUpload() {
+				return { version: "fence" };
+			},
+			async scan() {
+				return { objects: [], cursor: null };
+			},
+			async remove(ref: string, version: string) {
+				removed.push(`${ref}:${version}`);
+			},
+		};
+		try {
+			expect((await store.duePvcCandidates("")).candidates).toEqual([]);
+			const { candidates } = await store.dueCheckpointCandidates("");
+			expect(candidates).toMatchObject([{ sessionId: target.sessionId }]);
+			const [candidate] = candidates;
+			if (!candidate) throw new Error("Expected checkpoint candidate");
+			await prepareReaderTestDatabase();
+			const scopedStore = new PostgresSessionWorkspaceReclamationStoreV1(
+				await loginTestReader(),
+				policy,
+				"deployment-owner",
+			);
+			try {
+				expect(await scopedStore.previewRetention([target.name])).toEqual({
+					archive: [],
+					pvc: [],
+					checkpoint: [candidate],
+				});
+				await store.prepareCheckpointExpiration(candidate);
+				expect(await scopedStore.inspectRetention(target)).toMatchObject({
+					state: {
+						conversation_status: "unavailable",
+						workspace_storage: "checkpoint",
+					},
+					journal: [
+						{ action: "conversation.workspace.checkpoint.expiration.started" },
+					],
+				});
+			} finally {
+				await scopedStore.close();
+				await sql`alter role agent_infra_reclamation_ro nologin`;
+				await sql.unsafe(await dropRoleSql);
+			}
+			await persistSessionRestartFixture(db.databaseUrl, target.agentId);
+			expect(
+				(await sql`select status from platform.conversations`)[0]?.status,
+			).toBe("unavailable");
+			expect(
+				await sql`select action from platform.audit_events where action like 'conversation.workspace%'`,
+			).toEqual([
+				{ action: "conversation.workspace.checkpoint.expiration.started" },
+			]);
+			await cleanup.cleanupPending({
+				...storage,
+				async remove() {
+					throw new Error("unconfirmed");
+				},
+			});
+			expect(
+				await sql`select released from platform.session_sandbox_resource_charges`,
+			).toEqual([{ released: false }]);
+			await cleanup.cleanupPending(storage);
+			expect(removed).toEqual(["checkpoint-object:fixed-version"]);
+			expect(
+				await sql`select released from platform.session_sandbox_resource_charges`,
+			).toEqual([{ released: true }]);
+			expect(await cleanup.cleanupPending(storage)).toBe(false);
+			expect(
+				await sql`select action from platform.audit_events where action like 'conversation.workspace%' order by occurred_at`,
+			).toEqual([
+				{ action: "conversation.workspace.checkpoint.expiration.started" },
+				{ action: "conversation.workspace.checkpoint.expiration.completed" },
+			]);
+		} finally {
+			await cleanup.close();
+		}
+	});
+	it.each(["checkpoint", "sig-pvc"] as const)(
+		"previews a formerly ready %s through the production reader using the same stop proof as the Worker",
+		async (shape) => {
+			const checkpoint = shape === "checkpoint";
+			const profile = { namespace: target.namespace };
+			const controllerUid = "sig-controller";
+			const podUid = "ready-pod";
+			const resources = [
+				{
+					...pvcIdentity,
+					kind: "Pod",
+					uid: podUid,
+					...(!checkpoint && { controllerUid }),
+				},
+				...["Service", "ServiceAccount", "Secret", "NetworkPolicy"].map(
+					(kind) => ({
+						...pvcIdentity,
+						kind,
+						uid: kind,
+					}),
+				),
+				...(!checkpoint
+					? [
+							{ ...pvcIdentity, kind: "Sandbox", uid: controllerUid },
+							pvcIdentity,
+						]
+					: []),
+			];
+			const removed = resources
+				.filter(({ kind }) => kind !== "PersistentVolumeClaim")
+				.map((resource) => ({
+					resource,
+					preconditions: {
+						uid: resource.uid,
+						resourceVersion: resource.resourceVersion,
+					},
+					absence: {
+						kind: resource.kind,
+						namespace: resource.namespace,
+						name: resource.name,
+					},
+				}));
+			const lastCheckpoint = { podUid, outcome: "pod_lost", sequence: 1 };
+			const restore = {
+				schemaVersion: 1,
+				podUid,
+				sequence: 1,
+				chainSha256: "a".repeat(64),
+			};
+			const receipt = {
+				...stopReceipt,
+				removed,
+				retainedPVC: checkpoint ? null : pvcIdentity,
+				...(checkpoint && { checkpoint: lastCheckpoint }),
+			};
+			const sourcePolicy = {
+				...lifecycle.source.policy,
+				...(checkpoint
+					? { workspaceCheckpoint: profile }
+					: { podController: "sig-core-v1.0.12" }),
+			};
+			await sql`update platform.session_sandbox_allocations set
+				workspace_storage=${checkpoint ? "checkpoint" : "pvc"}, checkpoint_state=${checkpoint ? sql.json({ profile }) : null},
+				resource_policy=${sql.json(sourcePolicy)}, resource_observation=${sql.json(
+					{
+						status: "stopped",
+						resources: checkpoint ? [] : [pvcIdentity],
+						sourceStop: receipt,
+					},
+				)}`;
+			await sql`update platform.outbox_items set payload=${sql.json({
+				lifecycle: {
+					...lifecycle,
+					source: {
+						...lifecycle.source,
+						policy: sourcePolicy,
+						observation: {
+							status: "ready",
+							resources,
+							...(checkpoint && { workspaceCheckpointRestore: restore }),
+						},
+					},
+					stopReceipt: receipt,
+					...(checkpoint && { checkpointDeletion: lastCheckpoint }),
+					deletionProgress: removed.map((entry) => ({
+						...entry,
+						schemaVersion: 1,
+						state: "absent",
+						deleteAttemptId: "fixture",
+						deleteAttempted: true,
+						deleteCallResult: "acknowledged",
+						sourceGeneration: 1,
+						resourceFence: 1,
+						managementFence: 1,
+					})),
+				},
+			})}`;
+			const actual = checkpoint
+				? (await store.dueCheckpointCandidates("")).candidates
+				: (await store.duePvcCandidates("")).candidates;
+			expect(actual).toMatchObject([{ sandboxId: target.sandboxId }]);
+			await prepareReaderTestDatabase();
+			const readerUrl = await loginTestReader();
+			const reader = postgres(readerUrl);
+			const preview = new PostgresSessionWorkspaceReclamationStoreV1(
+				readerUrl,
+				policy,
+				"deployment-owner",
+			);
+			try {
+				const planned = await preview.previewRetention([target.name]);
+				expect(checkpoint ? planned.checkpoint : planned.pvc).toEqual(actual);
+				const [record] =
+					await reader`select payload from platform_reclamation_read.outbox_items`;
+				if (!record) throw new Error("Expected stopped lifecycle projection");
+				const projected = record.payload.lifecycle.source;
+				expect(projected.policy).toEqual(
+					checkpoint
+						? { namespace: target.namespace, workspaceCheckpoint: true }
+						: {
+								namespace: target.namespace,
+								podController: "sig-core-v1.0.12",
+							},
+				);
+				if (checkpoint)
+					expect(projected.observation.workspaceCheckpointRestore).toEqual(
+						restore,
+					);
+				// A replacement can stop at the same checkpoint fence. Its newer
+				// observation starts the retention clock over.
+				await sql`insert into platform.conversation_audit_events
+					(id,conversation_id,agent_id,actor_id,action,trace_id,request_id,occurred_at,details)
+					values ('latest-stop',${target.sessionId},${target.agentId},'user',
+						'conversation.sandbox.observed','trace','request',now(),${sql.json({
+							sandboxId: target.sandboxId,
+							sessionGeneration: target.sessionGeneration,
+							resourceFence: target.resourceFence,
+							status: "stopped",
+						})})`;
+				const refreshed = checkpoint
+					? (await store.dueCheckpointCandidates("")).candidates
+					: (await store.duePvcCandidates("")).candidates;
+				expect(refreshed).toEqual([]);
+				expect(await preview.previewRetention([target.name])).toEqual({
+					archive: [],
+					pvc: [],
+					checkpoint: [],
+				});
+			} finally {
+				await preview.close();
+				await reader.end();
+				await sql`alter role agent_infra_reclamation_ro nologin`;
+				await sql.unsafe(await dropRoleSql);
+			}
+		},
+	);
+
+	it("scans due PVCs under the deployment policy and resumes only its own frozen target", async () => {
+		await seedStoppedSandbox({
+			...target,
+			sessionId: "protected",
+			sandboxId: "5afe0000-0000-0000-0000-000000000001",
+			name: "sandbox-5afe0000-0000-0000-0000-000000000001",
+		});
+		const automatic = new PostgresSessionWorkspaceReclamationStoreV1(
+			db.databaseUrl,
+			{ ...policy, retainedSessionIds: ["protected"] },
+			"deployment-retention-policy",
+		);
+		try {
+			const { resourceVersion: _resourceVersion, ...candidate } = target;
+			expect(await automatic.duePvcCandidates("")).toMatchObject({
+				candidates: [candidate],
+			});
+			expect(await automatic.pendingPvcTargets("")).toMatchObject({
+				targets: [],
+			});
+			await automatic.prepare(target);
+			expect(await automatic.duePvcCandidates("")).toMatchObject({
+				candidates: [],
+			});
+			expect(await automatic.pendingPvcTargets("")).toMatchObject({
+				targets: [target],
+			});
+			expect(await store.pendingPvcTargets("")).toMatchObject({ targets: [] });
+			await automatic.complete(target);
+			expect(await automatic.pendingPvcTargets("")).toMatchObject({
+				targets: [],
+			});
+			expect(await automatic.inspect(target)).toMatchObject({
+				state: { released: true, conversation_status: "unavailable" },
+			});
+		} finally {
+			await automatic.close();
+		}
+	});
 	it("allows the exact PUBLIC logical message signatures without logical slots", async () => {
 		await prepareReaderTestDatabase();
 		// Exercise one explicit ACL and one built-in default ACL.
@@ -295,6 +626,41 @@ describe("real PostgreSQL storage reclamation and Kubernetes fake", () => {
 					},
 				});
 				expect(await api.dryRun([target.name])).toEqual([target]);
+				const { resourceVersion: _version, ...pvcCandidate } = target;
+				expect(await scopedStore.previewRetention([target.name])).toEqual({
+					archive: [],
+					pvc: [pvcCandidate],
+					checkpoint: [],
+				});
+				await sql`update platform.session_sandbox_allocations set checkpoint_state='{"archive":{"phase":"copy"}}'::jsonb where sandbox_id=${target.sandboxId}`;
+				expect(await scopedStore.previewRetention([target.name])).toEqual({
+					archive: [],
+					pvc: [],
+					checkpoint: [],
+				});
+				expect(await api.dryRun([target.name])).toEqual([]);
+				await sql`update platform.session_sandbox_allocations set checkpoint_state=null where sandbox_id=${target.sandboxId}`;
+				await sql`update platform.conversations set personal_runtime_target='{"fixture":true}'::jsonb where id=${target.sessionId}`;
+				expect(await api.dryRun([target.name])).toEqual([]);
+				await sql`update platform.conversations set personal_runtime_target=null where id=${target.sessionId}`;
+				await sql`update platform.outbox_items set payload=jsonb_set(payload,
+					'{lifecycle,source,modelProjection,standardTemplateBinding}',
+					${sql.json({ templateId: "pi", driver: "pi", imageDigest: lifecycle.source.policy.imageDigest })})`;
+				const archiveReader = new PostgresSessionWorkspaceReclamationStoreV1(
+					databaseUrl,
+					{ ...policy, minimumStoppedMs: 180000 },
+					"deployment-owner",
+					60000,
+				);
+				try {
+					expect(await archiveReader.previewRetention([target.name])).toEqual({
+						archive: [pvcCandidate],
+						pvc: [],
+						checkpoint: [],
+					});
+				} finally {
+					await archiveReader.close();
+				}
 				const [row] =
 					await reader`select payload from platform_reclamation_read.outbox_items`;
 				expect(row?.payload.lifecycle.source.modelProjection).toBe(true);
@@ -606,6 +972,8 @@ describe("real PostgreSQL storage reclamation and Kubernetes fake", () => {
 			);
 		});
 		const folder = await mkdtemp(join(tmpdir(), "reclamation-cli-"));
+		await prepareReaderTestDatabase();
+		const readerUrl = await loginTestReader();
 		try {
 			server.listen(0, "127.0.0.1");
 			await once(server, "listening");
@@ -644,14 +1012,14 @@ describe("real PostgreSQL storage reclamation and Kubernetes fake", () => {
 			const worker = fileURLToPath(
 				new URL("../../../apps/platform-worker/", import.meta.url),
 			);
-			const run = (...args: string[]) =>
+			const run = (mode: "dry-run" | "plan", ...args: string[]) =>
 				promisify(execFile)(
 					process.execPath,
 					[
 						"--import",
 						"tsx",
 						"src/session-workspace-reclamation-cli.ts",
-						"dry-run",
+						mode,
 						policyFile,
 						...args,
 					],
@@ -659,23 +1027,37 @@ describe("real PostgreSQL storage reclamation and Kubernetes fake", () => {
 						cwd: worker,
 						env: {
 							...process.env,
-							PLATFORM_DATABASE_URL: db.databaseUrl,
+							PLATFORM_DATABASE_URL: readerUrl,
 							DEPLOYMENT_OWNER: "fixture",
 							KUBECONFIG: kubeconfig,
 						},
 					},
 				);
-			await expect(run()).rejects.toMatchObject({ code: 1 });
+			await expect(run("dry-run")).rejects.toMatchObject({ code: 1 });
 			expect(requests).toEqual([]);
-			const { stdout } = await run(namesFile);
+			const { stdout } = await run("dry-run", namesFile);
 			expect(JSON.parse(stdout)).toEqual({
 				schemaVersion: 1,
 				mode: "dry-run",
 				result: [target],
 			});
 			expect(requests).toEqual([`GET ${base}/${target.name}`]);
+			const plan = await run("plan", namesFile);
+			expect(JSON.parse(plan.stdout)).toEqual({
+				schemaVersion: 1,
+				mode: "plan",
+				archives: { candidates: [] },
+				pvc: { candidates: [target] },
+				checkpoints: { candidates: [] },
+			});
+			expect(requests).toEqual([
+				`GET ${base}/${target.name}`,
+				`GET ${base}/${target.name}`,
+			]);
 		} finally {
 			server.close();
+			await sql`alter role agent_infra_reclamation_ro nologin`;
+			await sql.unsafe(await dropRoleSql);
 			await rm(folder, { recursive: true, force: true });
 		}
 	}, 30000);

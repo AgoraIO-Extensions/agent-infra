@@ -82,6 +82,7 @@ export function PersonalHistory({
 							conversationId={item.conversationId}
 							title={item.title}
 							updatedAt={item.updatedAt}
+							workspaceRetentionStatus={item.workspaceRetentionStatus}
 							current={current === item.conversationId}
 							onNavigate={() => {
 								onSelect(item.conversationId);

@@ -755,6 +755,46 @@ it.each([undefined, ["Egress"], ["Ingress"]])(
 	},
 );
 
+it("checks an archive Pod against the exact labels Kubernetes applies", () => {
+	const labels = { archive: "operation" };
+	const archive: V1NetworkPolicy = {
+		metadata: { name: "archive" },
+		spec: { podSelector: { matchLabels: labels } },
+	};
+	const workload: V1NetworkPolicy = {
+		metadata: { name: "session" },
+		spec: {
+			podSelector: { matchLabels: { session: "existing" } },
+			egress: [{}],
+		},
+	};
+	expect(hasAdditionalEgressPolicyV1([workload], archive)).toBe(true);
+	expect(hasAdditionalEgressPolicyV1([workload], archive, labels)).toBe(false);
+	expect(
+		hasAdditionalEgressPolicyV1(
+			[
+				{
+					...workload,
+					spec: {
+						podSelector: {
+							matchExpressions: [{ key: "session", operator: "Exists" }],
+						},
+						egress: [{}],
+					},
+				},
+			],
+			archive,
+			labels,
+		),
+	).toBe(false);
+	expect(
+		hasAdditionalEgressPolicyV1([workload], archive, {
+			...labels,
+			session: "existing",
+		}),
+	).toBe(true);
+});
+
 it("rejects arrays masquerading as native policy objects", () => {
 	const p = nativeEgressFixture();
 	for (const nativeEgress of [

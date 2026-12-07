@@ -77,6 +77,9 @@ export interface PlatformConversationWorkerOptionsV2
 	/** Closes deployment-owned stores assembled outside the Worker process. */
 	readonly closeDeployment?: () => Promise<void>;
 	readonly sandboxPolicy: SessionSandboxWorkerPolicyV1;
+	readonly workspaceRetention?: (signal: AbortSignal) => {
+		close(): Promise<void>;
+	};
 	readonly isCoreSandboxPodReplaced?: (
 		binding: CoreSandboxPodProbeV1,
 	) => Promise<boolean>;
@@ -1393,6 +1396,11 @@ export function createPlatformConversationWorkerV2(
 				void poll();
 			}, interval);
 	}
+	let workspaceRetention:
+		| ReturnType<
+				NonNullable<PlatformConversationWorkerOptionsV2["workspaceRetention"]>
+		  >
+		| undefined;
 	return {
 		tick,
 		async browserHandoff(input: PlatformConversationBrowserHandoffInputV1) {
@@ -1411,6 +1419,7 @@ export function createPlatformConversationWorkerV2(
 		},
 		start() {
 			if (started || stopped) return;
+			workspaceRetention = options.workspaceRetention?.(signal);
 			started = true;
 			lifecycleStatus = "running";
 			log("CONVERSATION_DISPATCH_STARTED");
@@ -1436,6 +1445,7 @@ export function createPlatformConversationWorkerV2(
 			closing = (async () => {
 				const runningResults = await Promise.allSettled([
 					runtimeClose,
+					Promise.resolve().then(() => workspaceRetention?.close()),
 					polling,
 					probing,
 					sampling,

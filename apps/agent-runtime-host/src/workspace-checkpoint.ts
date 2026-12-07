@@ -9,6 +9,7 @@ import {
 	RuntimeHostError,
 	type RuntimeHostOptions,
 } from "@agent-infra/agent-runtime";
+import { WorkspaceCheckpointWriter } from "@agent-infra/agent-runtime/workspace-checkpoint";
 import {
 	type WorkspaceCheckpointControlActionV1,
 	WorkspaceCheckpointControlAdmissionResultV1Schema,
@@ -19,7 +20,6 @@ import {
 	type WorkspaceCheckpointRoundBindingV1,
 	workspaceCheckpointControlAdmissionPathV1,
 } from "@agent-infra/contracts/files";
-import { WorkspaceCheckpointWriter } from "./workspace-checkpoint-write.js";
 
 type Scope = {
 	agentId: string;

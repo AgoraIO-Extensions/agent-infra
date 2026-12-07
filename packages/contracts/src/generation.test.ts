@@ -852,7 +852,7 @@ it("publishes checkpoint parameters as JSON Schema and requires sandbox bearer a
 					parameters: {
 						name: string;
 						in: string;
-						required: boolean;
+						required?: boolean;
 						schema: object;
 					}[];
 					security: unknown;
@@ -865,19 +865,40 @@ it("publishes checkpoint parameters as JSON Schema and requires sandbox bearer a
 		{ type: "http", scheme: "bearer" },
 	);
 	const ajv = new Ajv2020({ strict: true, validateFormats: false });
-	for (const [, path] of paths) {
-		for (const [method, operation] of Object.entries(path)) {
+	const archiveHeader = "X-Platform-Archive-Pod-Uid";
+	for (const [path, operations] of paths) {
+		for (const [method, operation] of Object.entries(operations)) {
+			const write = method !== "get";
 			expect(operation.security).toEqual([{ WorkspaceCheckpointBearer: [] }]);
 			expect(operation.parameters.map(({ name }) => name)).not.toContain(
 				"Authorization",
 			);
+			const expectedParameters = [
+				"conversationId",
+				"purpose",
+				"X-Platform-Checkpoint-Operation",
+				...(path.endsWith("/parts/{part}") ? ["part"] : []),
+				...(method === "put" ? ["Content-Length"] : []),
+				...(write ? [archiveHeader] : []),
+			];
+			expect(operation.parameters.map(({ name }) => name).sort()).toEqual(
+				expectedParameters.sort(),
+			);
 			for (const parameter of operation.parameters) {
-				expect(parameter.required).toBe(true);
 				const validate = ajv.compile(parameter.schema);
+				if (parameter.name === archiveHeader) {
+					expect(parameter.in).toBe("header");
+					expect([false, undefined]).toContain(parameter.required);
+					expect(validate("bad-pod-uid")).toBe(false);
+					expect(validate("8ff4bb2e-402a-4748-856d-467257d17e0b")).toBe(true);
+					continue;
+				}
+				expect(parameter.required).toBe(true);
 				if (parameter.name === "purpose") {
-					expect(validate("restore")).toBe(method === "get");
-					expect(validate("round")).toBe(method !== "get");
-					expect(validate("lifecycle")).toBe(method !== "get");
+					expect(validate("restore")).toBe(!write);
+					expect(validate("round")).toBe(write);
+					expect(validate("lifecycle")).toBe(write);
+					expect(validate("archive")).toBe(write);
 					expect(validate("unrecognized")).toBe(false);
 				}
 			}

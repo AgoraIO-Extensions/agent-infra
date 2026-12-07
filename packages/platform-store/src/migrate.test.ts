@@ -245,8 +245,14 @@ describe("Platform PostgreSQL migration foundation", () => {
 				})),
 			);
 			expect(
-				await client`select count(*)::int as count from pg_views where schemaname='platform_reclamation_read'`,
-			).toEqual([{ count: 3 }]);
+				await client`select viewname from pg_views where schemaname='platform_reclamation_read' order by viewname`,
+			).toEqual([
+				{ viewname: "allocations" },
+				{ viewname: "outbox_items" },
+				{ viewname: "stopped_audit" },
+				{ viewname: "workspace_journal" },
+				{ viewname: "workspace_state" },
+			]);
 		} finally {
 			await client.end();
 			await database.stop();
@@ -2389,6 +2395,7 @@ describe("published Relay authority migration", () => {
 			118,
 			119,
 			120,
+			121,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2614,9 +2621,13 @@ describe("published Relay authority migration", () => {
 			idx: 119,
 			tag: "0119_wecom_control_notices",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 120)).toMatchObject({
 			idx: 120,
 			tag: "0120_wecom_native_stream_window",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 121,
+			tag: "0121_session_workspace_retention_read",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2636,6 +2647,7 @@ describe("published Relay authority migration", () => {
 			"0118_snapshot.json",
 			"0119_snapshot.json",
 			"0120_snapshot.json",
+			"0121_snapshot.json",
 		]) {
 			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
 				await readFile(resolve(sourceFolder, "meta", name)),

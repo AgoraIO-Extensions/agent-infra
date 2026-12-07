@@ -217,6 +217,8 @@ it("fetches Secret metadata with strict content negotiation and no full-object f
 								? {
 										labels: {
 											"agent-infra.agora.io/sandbox-id": "reserve-sandbox",
+											"agent-infra.agora.io/workspace-archive":
+												"archive-operation",
 											"unrelated-label": "not-returned",
 										},
 									}
@@ -282,7 +284,10 @@ it("fetches Secret metadata with strict content negotiation and no full-object f
 		returnReserveFacts = true;
 		const reserve = await client.readMetadata?.("Secret", "agent-tls");
 		expect(reserve?.metadata).toMatchObject({
-			labels: { "agent-infra.agora.io/sandbox-id": "reserve-sandbox" },
+			labels: {
+				"agent-infra.agora.io/sandbox-id": "reserve-sandbox",
+				"agent-infra.agora.io/workspace-archive": "archive-operation",
+			},
 			annotations: {
 				"agent-infra.agora.io/agent-id": "reserve-agent",
 				"agent-infra.agora.io/executor-host-key-id": "public-key-id",

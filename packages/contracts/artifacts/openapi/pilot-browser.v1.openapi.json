@@ -10326,6 +10326,14 @@
             }
           },
           {
+            "in": "header",
+            "name": "x-platform-workspace-retention",
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          },
+          {
             "in": "query",
             "name": "cursor",
             "schema": {
@@ -10359,7 +10367,103 @@
                   "properties": {
                     "items": {
                       "items": {
-                        "$ref": "#/components/schemas/ConversationProjectionV1"
+                        "additionalProperties": false,
+                        "properties": {
+                          "agentId": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "conversationId": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "createdAt": {
+                            "format": "date-time",
+                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))[Tt](?:[01]\\d|2[0-3]):[0-5]\\d:(?:[0-5]\\d|60)(?:\\.\\d+)?(?:[Zz]|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+                            "type": "string"
+                          },
+                          "lastConversationCursor": {
+                            "anyOf": [
+                              {
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "schemaVersion": {
+                            "const": 1,
+                            "type": "number"
+                          },
+                          "selectedModelOptionId": {
+                            "anyOf": [
+                              {
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "selectedReasoningLevel": {
+                            "anyOf": [
+                              {
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "status": {
+                            "enum": [
+                              "ready",
+                              "active",
+                              "unavailable"
+                            ],
+                            "type": "string"
+                          },
+                          "title": {
+                            "anyOf": [
+                              {
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "updatedAt": {
+                            "format": "date-time",
+                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))[Tt](?:[01]\\d|2[0-3]):[0-5]\\d:(?:[0-5]\\d|60)(?:\\.\\d+)?(?:[Zz]|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+                            "type": "string"
+                          },
+                          "workspaceRetentionStatus": {
+                            "enum": [
+                              "archived",
+                              "restoring"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "schemaVersion",
+                          "conversationId",
+                          "agentId",
+                          "title",
+                          "status",
+                          "selectedModelOptionId",
+                          "selectedReasoningLevel",
+                          "lastConversationCursor",
+                          "createdAt",
+                          "updatedAt"
+                        ],
+                        "type": "object"
                       },
                       "type": "array"
                     },

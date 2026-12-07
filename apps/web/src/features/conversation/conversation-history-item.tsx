@@ -1,3 +1,4 @@
+import type { WorkspaceRetentionStatusV1 } from "@agent-infra/contracts/pilot";
 import { Link } from "@tanstack/react-router";
 import { type MouseEvent, useId } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -5,6 +6,14 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Timestamp } from "@/components/ui/timestamp";
 import { conversationDisplayTitle } from "./conversation-display-title.js";
+
+export const workspaceRetentionLabels: Record<
+	WorkspaceRetentionStatusV1,
+	string
+> = {
+	archived: "已归档",
+	restoring: "恢复中",
+};
 
 export function ConversationReadOnlyToggle({
 	checked,
@@ -58,6 +67,7 @@ export function ConversationHistoryLink({
 	updatedAt,
 	current,
 	unavailable,
+	workspaceRetentionStatus,
 	onNavigate,
 }: {
 	agentId: string;
@@ -66,6 +76,7 @@ export function ConversationHistoryLink({
 	updatedAt: string;
 	current: boolean;
 	unavailable?: boolean;
+	workspaceRetentionStatus?: WorkspaceRetentionStatusV1;
 	/** 普通左键点击时在页内切换；返回 false 时交给路由跳转。 */
 	onNavigate: () => boolean;
 }) {
@@ -94,6 +105,8 @@ export function ConversationHistoryLink({
 				<Timestamp value={updatedAt} />
 				{current && " · 当前"}
 				{unavailable && " · 会话不可用"}
+				{workspaceRetentionStatus &&
+					` · ${workspaceRetentionLabels[workspaceRetentionStatus]}`}
 			</small>
 		</Link>
 	);

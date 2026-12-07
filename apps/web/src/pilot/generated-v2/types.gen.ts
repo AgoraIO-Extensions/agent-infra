@@ -10346,6 +10346,9 @@ export type GetPersonalApiIdentityV2Response = GetPersonalApiIdentityV2Responses
 
 export type ListRecentPersonalConversationsV2Data = {
     body?: never;
+    headers?: {
+        'x-platform-workspace-retention'?: '1';
+    };
     path?: never;
     query?: {
         cursor?: string;
@@ -10404,6 +10407,7 @@ export type ListRecentPersonalConversationsV2Responses = {
             status: 'ready' | 'active' | 'unavailable';
             title: string | null;
             updatedAt: string;
+            workspaceRetentionStatus?: 'archived' | 'restoring';
         }>;
         nextCursor: string | null;
         unavailableAgentIds?: Array<string>;

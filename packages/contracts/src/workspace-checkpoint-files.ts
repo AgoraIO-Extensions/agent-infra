@@ -252,7 +252,11 @@ const security = [{ WorkspaceCheckpointBearer: [] }];
 const operationHeader = {
 	"X-Platform-Checkpoint-Operation": WorkspaceCheckpointOperationIdV1Schema,
 };
-const writePurpose = z.enum(["round", "lifecycle"]);
+const archivePodHeader = {
+	"X-Platform-Archive-Pod-Uid":
+		WorkspaceCheckpointOperationIdV1Schema.optional(),
+};
+const writePurpose = z.enum(["round", "lifecycle", "archive"]);
 const restorePurpose = z.literal("restore");
 const path = (purpose: z.ZodType, parts = {}) =>
 	z.strictObject({
@@ -262,7 +266,11 @@ const path = (purpose: z.ZodType, parts = {}) =>
 	});
 const requestParams = (purpose: z.ZodType) => ({
 	path: path(purpose),
-	header: z.strictObject(operationHeader),
+	header: z.strictObject(
+		purpose === writePurpose
+			? { ...operationHeader, ...archivePodHeader }
+			: operationHeader,
+	),
 });
 const bytes = {
 	"application/octet-stream": { schema: z.string().meta({ format: "binary" }) },
@@ -330,6 +338,7 @@ export const workspaceCheckpointFilePathsV1 = {
 				path: path(writePurpose, { part: size }),
 				header: z.strictObject({
 					...operationHeader,
+					...archivePodHeader,
 					"Content-Length": size,
 				}),
 			},

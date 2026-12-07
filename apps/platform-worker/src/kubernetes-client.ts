@@ -224,6 +224,7 @@ export function createWorkerKubernetesClientV1(
 								"session-ref",
 								"sandbox-id",
 								"generation",
+								"workspace-archive",
 							].map((name) => `agent-infra.agora.io/${name}`),
 						);
 						const annotations = select(

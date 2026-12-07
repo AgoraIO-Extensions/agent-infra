@@ -42,6 +42,8 @@ if (mode === "model-proxy") {
 } else {
 	const uploads = new Map();
 	let chain = [];
+	let archive;
+	let interruptedArchiveConfirms = 0;
 	let modelRequests = 0;
 	const json = (response, code, value) =>
 		response
@@ -60,7 +62,18 @@ if (mode === "model-proxy") {
 		try {
 			if (request.url === "/healthz") return response.end("ok");
 			if (request.url === "/fixture") {
-				return json(response, 200, { modelRequests, restore: metadata() });
+				return json(response, 200, {
+					modelRequests,
+					restore: metadata(),
+					interruptedArchiveConfirms,
+					archiveSaved: Boolean(
+						archive && uploads.get(archive.operationId)?.saved,
+					),
+				});
+			}
+			if (request.url === "/fixture/archive" && request.method === "POST") {
+				archive = JSON.parse(await buffer(request));
+				return response.writeHead(204).end();
 			}
 			if (request.url?.startsWith("/model/v1/messages")) {
 				request.resume();
@@ -109,13 +122,23 @@ if (mode === "model-proxy") {
 				return response.end();
 			}
 			const operation = request.headers["x-platform-checkpoint-operation"];
-			if (request.headers.authorization !== `Bearer ${token}` || !operation)
-				return response.writeHead(403).end();
+			if (!operation) return response.writeHead(403).end();
 			const prefix =
 				"/internal/v1/files/conversations/conversation/checkpoints/";
 			if (!request.url?.startsWith(prefix))
 				return response.writeHead(404).end();
 			const path = request.url.slice(prefix.length);
+			const archiving = path === "archive" || path.startsWith("archive/");
+			if (archiving) {
+				if (
+					!archive ||
+					request.headers.authorization !== `Bearer ${archive.token}` ||
+					request.headers["x-platform-archive-pod-uid"] !== archive.podUid ||
+					operation !== archive.operationId
+				)
+					return response.writeHead(404).end();
+			} else if (request.headers.authorization !== `Bearer ${token}`)
+				return response.writeHead(403).end();
 			if (operation === restoreOperation) {
 				if (path === "restore") return json(response, 200, metadata());
 				const slot = /^restore\/parts\/(\d+)$/.exec(path)?.[1];
@@ -126,7 +149,8 @@ if (mode === "model-proxy") {
 				if (bytes) return response.end(bytes);
 				return response.writeHead(404).end();
 			}
-			if (path === "round" && request.method === "POST") {
+			const uploadPath = archiving ? "archive" : "round";
+			if (path === uploadPath && request.method === "POST") {
 				const existing = uploads.get(operation);
 				if (existing?.saved)
 					return json(response, 200, {
@@ -137,7 +161,7 @@ if (mode === "model-proxy") {
 					await buffer(request),
 				);
 				if (
-					baseSequence !== metadata().sequence ||
+					baseSequence !== (archiving ? 0 : metadata().sequence) ||
 					!["full", "delta"].includes(kind)
 				)
 					return response.writeHead(409).end();
@@ -157,7 +181,7 @@ if (mode === "model-proxy") {
 			}
 			const upload = uploads.get(operation);
 			if (!upload) return response.writeHead(409).end();
-			const slot = /^round\/parts\/(\d+)$/.exec(path)?.[1];
+			const slot = /^(?:round|archive)\/parts\/(\d+)$/.exec(path)?.[1];
 			if (slot !== undefined && request.method === "PUT") {
 				const bytes = await buffer(request);
 				const part = upload.parts[Number(slot)];
@@ -171,10 +195,14 @@ if (mode === "model-proxy") {
 				return response.writeHead(204).end();
 			}
 			if (
-				path === "round/confirm" &&
+				path === `${uploadPath}/confirm` &&
 				request.method === "POST" &&
 				upload.data.every(Boolean)
 			) {
+				if (archiving && archive.hold) {
+					interruptedArchiveConfirms++;
+					return response.writeHead(503).end();
+				}
 				if (!upload.saved) {
 					chain = upload.kind === "full" ? [upload] : [...chain, upload];
 					upload.saved = true;

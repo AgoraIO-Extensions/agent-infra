@@ -407,6 +407,14 @@ paths, and its keyring is read from the 0440 Secret mount at import, never from 
 {{- $files := deepCopy (.Values.configuration.worker | default dict) -}}
 {{- include "agentInfra.addWorkspaceCheckpointProfile" (dict "root" . "files" $files) -}}
 {{- include "agentInfra.addBrowserReleaseConfiguration" (dict "root" . "files" $files "role" "worker") -}}
+{{- if kindIs "map" .Values.sessionWorkspaceRetention -}}
+{{- $retention := mergeOverwrite (dict "archiveAfterDays" 7 "finalDeleteAfterDays" 90 "retainedAgentIds" (list) "retainedSessionIds" (list) "retainedSandboxIds" (list)) .Values.sessionWorkspaceRetention -}}
+{{- if ge (int $retention.archiveAfterDays) (int $retention.finalDeleteAfterDays) -}}
+{{- fail "sessionWorkspaceRetention requires archiveAfterDays below finalDeleteAfterDays" -}}
+{{- end -}}
+{{- $module := required "sessionWorkspaceRetention requires Worker configuration.mjs" (index $files "configuration.mjs") | b64dec -}}
+{{- $_ := set $files "configuration.mjs" (printf "%s\nexport const sessionWorkspaceRetention=%s;\n" $module (toJson $retention) | b64enc) -}}
+{{- end -}}
 {{- $manual := .Values.connectionManualInstallation | default dict -}}
 {{- if eq ($manual.enabled | default false) true -}}
 {{- include "agentInfra.connectionManualInstallationPreflight" . -}}

@@ -2624,6 +2624,9 @@ export function createProductionSessionSandboxReceiverV1(
 			!preparedCheckpoint
 		)
 			throw new WorkloadKubernetesError("policy");
+		const retainedPVC = claim.lifecycle?.stopReceipt?.retainedPVC;
+		if (retainedPVC && preparedCheckpoint?.sequence === 0)
+			throw new WorkloadKubernetesError("policy");
 		const policy =
 			preparedCheckpoint && preparedCheckpoint.sequence > 0
 				? { ...claim.policy, workspaceCheckpointRestore: preparedCheckpoint }
@@ -2766,7 +2769,7 @@ export function createProductionSessionSandboxReceiverV1(
 					resources: previous.filter((r) => r.kind === "PersistentVolumeClaim"),
 				};
 			}
-			if (claim.lifecycle?.stopReceipt?.retainedPVC)
+			if (claim.lifecycle?.stopReceipt?.retainedPVC && !preparedCheckpoint)
 				await adapter.prepareRetainedPVC(allocation, claim.lifecycle, previous);
 			await adapter.apply(instanceAllocation, previous, control);
 			const current = control.current();
@@ -2876,7 +2879,7 @@ export function createProductionSessionSandboxReceiverV1(
 				};
 		}
 		// 没有保留 PVC 的回执（#2918）按新建准备；旧来源 UID 只在首次替换时排除。
-		if (claim.lifecycle?.stopReceipt?.retainedPVC) {
+		if (claim.lifecycle?.stopReceipt?.retainedPVC && !preparedCheckpoint) {
 			await adapter.prepareRetainedPVC(allocation, claim.lifecycle, previous);
 			signal.throwIfAborted();
 			previousForApply = preparedReplacement ? previous : [];

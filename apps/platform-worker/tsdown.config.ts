@@ -10,6 +10,7 @@ export default defineConfig({
 		deployment: "./src/deployment-entry.ts",
 		workspaceSnapshotInit: "./src/workspace-snapshot-init.ts",
 		workspaceCheckpointInit: "./src/workspace-checkpoint-init.ts",
+		workspaceCheckpointArchive: "./src/workspace-checkpoint-archive-cli.ts",
 		workspaceSnapshot: "./src/workspace-snapshot-resolver.ts",
 		skillHubInit: "./src/skill-hub-init.ts",
 		kubernetesClient: "./src/kubernetes-client.ts",

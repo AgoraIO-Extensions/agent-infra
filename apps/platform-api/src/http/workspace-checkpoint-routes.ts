@@ -17,6 +17,7 @@ import {
 	ObjectStorageError,
 } from "@agent-infra/object-storage";
 import {
+	sessionSandboxArchiveTokenV1,
 	sessionSandboxFileExchangeTokenV1,
 	sessionSandboxTransportTokenV1,
 } from "@agent-infra/platform-core";
@@ -83,17 +84,23 @@ export function registerWorkspaceCheckpointRoutesV1(
 		const sessionId = context.req.param("conversationId");
 		const purpose = context.req.param("purpose");
 		const operationId = context.req.header("X-Platform-Checkpoint-Operation");
+		const archivePodUid = context.req.header("X-Platform-Archive-Pod-Uid");
 		const authorization = context.req.header("Authorization");
 		if (
 			!sessionId ||
 			sessionId.length > 256 ||
 			!operationId ||
 			!WorkspaceCheckpointOperationIdV1Schema.safeParse(operationId).success ||
+			(purpose === "archive" &&
+				!WorkspaceCheckpointOperationIdV1Schema.safeParse(archivePodUid)
+					.success) ||
 			!authorization?.startsWith("Bearer ") ||
 			authorization.length > 4096 ||
 			(direction === "restore"
 				? purpose !== "restore"
-				: purpose !== "round" && purpose !== "lifecycle")
+				: purpose !== "round" &&
+					purpose !== "lifecycle" &&
+					purpose !== "archive")
 		)
 			return fail(context);
 		const presented = createHash("sha256")
@@ -103,14 +110,22 @@ export function registerWorkspaceCheckpointRoutesV1(
 			sessionId,
 			operationId,
 			purpose: purpose as WorkspaceCheckpointAccessV1["purpose"],
+			...(purpose === "archive" && { archivePodUid }),
 			authorize(scope) {
 				let matched = false;
 				for (const service of dependencies.services) {
 					if (!service.agentIds.includes(scope.agentId)) continue;
-					const expected = sessionSandboxFileExchangeTokenV1(
-						service.token,
-						scope,
-					);
+					const expected =
+						purpose === "archive"
+							? scope.archivePodUid &&
+								sessionSandboxArchiveTokenV1(
+									service.token,
+									scope,
+									operationId,
+									scope.archivePodUid,
+								)
+							: sessionSandboxFileExchangeTokenV1(service.token, scope);
+					if (!expected) return false;
 					matched =
 						timingSafeEqual(
 							presented,

@@ -190,6 +190,21 @@ OSS 的 `NoncurrentDays` 按对象变为非当前版本的时间计算。配置�
 当前和上一个检查点恢复链的版本，再回读生效范围与保留期限。
 [OSS 生命周期配置](https://www.alibabacloud.com/help/en/oss/developer-reference/putbucketlifecycle)
 
+### 停止会话的工作区保留
+
+ACK 由部署方设置 `sessionWorkspaceRetention`。提供此对象后，Helm 将策略投影到 Worker 配置，
+默认 `archiveAfterDays: 7` 和 `finalDeleteAfterDays: 90`。可按 Agent、Session、Sandbox ID
+分别在 `retainedAgentIds`、`retainedSessionIds`、`retainedSandboxIds` 中增补保留名单。
+启用前回读兼容该策略的 Worker 和 API，核对原保留名单并预演。归档还要求受信的
+`workspaceCheckpointProfile`、可用的文件交换路径及版控对象存储。
+
+同目录的 `sessionWorkspaceReclamation.mjs` 提供 `plan` 和 `inspect-retention`。两者只读。
+`plan` 使用相同部署策略的 namespace、`minimumStoppedMs`、`archiveMinimumStoppedMs` 和保留名单。
+输入使用获准的精确 Sandbox 名称数组，与 [operator 权限](SESSION-workspace-reclamation-deployment.md#生产-dry-run-数据库身份)
+一致。PVC 候选带 Kubernetes 实际 UID 和 resourceVersion。转换登记意图前复核当前获准的 Harness
+配置和未挂载状态。
+`inspect-retention` 输入具名 Agent、Session、Sandbox 和 namespace，读取状态及审计。
+
 ## Worker 与恢复
 
 ### Runtime 文件交换注入
