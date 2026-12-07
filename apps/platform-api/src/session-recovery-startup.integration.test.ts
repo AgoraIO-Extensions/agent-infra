@@ -14,6 +14,7 @@ import { request as secureRequest } from "node:https";
 import { createConnection, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -298,6 +299,85 @@ async function withRenderedProductionProxy(
 	}
 }
 
+function observeStartupWorker(child: ChildProcess) {
+	const failure = Promise.withResolvers<string>();
+	let reason: string | undefined;
+	const record = (code: string) => {
+		if (reason !== undefined) return;
+		reason = code;
+		failure.resolve(code);
+	};
+	if (child.stderr) {
+		const stderr = createInterface({ input: child.stderr });
+		stderr.on("line", (line) => {
+			if (line === "SESSION_RESERVE_RECONCILE_UNAVAILABLE") record(line);
+			if (
+				line ===
+				"Platform Worker failed to start; check deployment configuration"
+			)
+				record("PLATFORM_WORKER_STARTUP_FAILED");
+		});
+	}
+	child.once("error", () => record("WORKER_SPAWN_FAILED"));
+	child.once("close", (code, signal) =>
+		record(`WORKER_EXITED code=${code ?? "none"} signal=${signal ?? "none"}`),
+	);
+	return {
+		failure: failure.promise,
+		get reason() {
+			return reason;
+		},
+	};
+}
+
+async function waitForReserveStage(
+	observed: Promise<void>,
+	diagnostics: ReturnType<typeof observeStartupWorker>,
+	stage: "read" | "CREATE",
+	timeoutMessage: string,
+) {
+	const timer = new AbortController();
+	try {
+		await Promise.race([
+			observed,
+			diagnostics.failure.then((reason) => {
+				throw new Error(`Reserve ${stage} failed: ${reason}`);
+			}),
+			delay(10_000, undefined, { signal: timer.signal }).then(() => {
+				throw new Error(timeoutMessage);
+			}),
+		]);
+	} finally {
+		timer.abort();
+	}
+}
+
+it("reports the first reserve failure without copying Worker stderr", async () => {
+	const child = spawn(
+		process.execPath,
+		[
+			"-e",
+			'console.error("synthetic private detail"); console.error("SESSION_RESERVE_RECONCILE_UNAVAILABLE");',
+		],
+		{ stdio: ["ignore", "ignore", "pipe"] },
+	);
+	const closed = once(child, "close");
+	try {
+		await expect(
+			waitForReserveStage(
+				new Promise(() => {}),
+				observeStartupWorker(child),
+				"CREATE",
+				"timeout",
+			),
+		).rejects.toThrow(
+			/^Reserve CREATE failed: SESSION_RESERVE_RECONCILE_UNAVAILABLE$/u,
+		);
+	} finally {
+		await closed;
+	}
+});
+
 it("distinguishes reserve preparation and original CREATE through the production TLS read", async () => {
 	const database = await startPostgresTestDatabase(
 		"session-recovery-api-startup",
@@ -313,11 +393,8 @@ it("distinguishes reserve preparation and original CREATE through the production
 	const releaseRead = Promise.withResolvers<void>();
 	const reserveCreate = Promise.withResolvers<void>();
 	const releaseCreate = Promise.withResolvers<void>();
-	const kubeRequests: string[] = [];
 	const kube = createServer(async (incoming, outgoing) => {
 		const url = new URL(incoming.url ?? "/", "http://fixture").pathname;
-		if (kubeRequests.length < 12)
-			kubeRequests.push(`${incoming.method} ${url}`);
 		if (incoming.method === "GET" && url === "/api/v1") {
 			outgoing.writeHead(200, { "content-type": "application/json" });
 			outgoing.end(
@@ -462,6 +539,7 @@ export const apiInput = {
 		const policy = {
 			...workloadTestPolicy,
 			namespace: "agent-infra",
+			codexContainerBoundaryEnabled: true,
 			runtimeAuth: {
 				workerId: "worker-transport",
 				grantIssuer: "worker-platform",
@@ -658,6 +736,22 @@ export const workloadInput = {
 			join(deployedWorkerDirectory, "configuration.mjs"),
 			work.contents,
 		);
+		await writeFile(
+			join(deployedWorkerDirectory, "deployment-observed.mjs"),
+			`export * from "./deployment.mjs";
+import { createPlatformSessionReserveWorkerOptionsV1 as createReserveOptions } from "./deployment.mjs";
+export async function createPlatformSessionReserveWorkerOptionsV1(signal) {
+	const options = await createReserveOptions(signal);
+	if (!options) return options;
+	return {
+		...options,
+		log(code) {
+			options.log?.(code);
+			if (code === "SESSION_RESERVE_RECONCILE_UNAVAILABLE") process.stderr.write(code + "\\n");
+		},
+	};
+}`,
+		);
 		for (const key of [
 			"session-capacity.json",
 			"execution-capacity-profiles.json",
@@ -703,7 +797,6 @@ export const workloadInput = {
 				}
 				if (!sandboxId)
 					throw new Error("Fixture Agent did not qualify for a reserve");
-				const errors: string[] = [];
 				const startWorker = () =>
 					spawn(process.execPath, [join(workerDist, "index.mjs")], {
 						env: {
@@ -715,7 +808,7 @@ export const workloadInput = {
 								"session-reserves.json",
 							),
 							PLATFORM_WORKER_DEPLOYMENT_MODULE: pathToFileURL(
-								join(deployedWorkerDirectory, "deployment.mjs"),
+								join(deployedWorkerDirectory, "deployment-observed.mjs"),
 							).href,
 							PORT: "0",
 						},
@@ -723,9 +816,7 @@ export const workloadInput = {
 					});
 				const deployedWorker = startWorker();
 				worker = deployedWorker;
-				deployedWorker.stderr?.on("data", (value) => {
-					if (errors.length < 8) errors.push(String(value));
-				});
+				const diagnostics = observeStartupWorker(deployedWorker);
 				const workerWitness = async () =>
 					(
 						await pg`
@@ -735,26 +826,24 @@ export const workloadInput = {
 				const workerDeadline = performance.now() + 30_000;
 				while (
 					performance.now() < workerDeadline &&
-					deployedWorker.exitCode === null &&
+					diagnostics.reason === undefined &&
 					!(await workerWitness())
 				)
 					await delay(100);
-				expect(await workerWitness(), errors.join("").slice(0, 2000)).toBe(
-					true,
-				);
+				expect(await workerWitness(), diagnostics.reason).toBe(true);
 				try {
-					await Promise.race([
+					await waitForReserveStage(
 						reserveRead.promise,
-						delay(10_000).then(() => {
-							throw new Error("Reserve never reached the real adapter read");
-						}),
-					]);
+						diagnostics,
+						"read",
+						"Reserve never reached the real adapter read",
+					);
 				} catch (error) {
 					const [reserve] =
 						await pg`select status, delivery_fence::text, jsonb_array_length(operations) as attempts
 						from platform.session_sandbox_reserves where sandbox_id = ${sandboxId}`;
 					throw new Error(
-						`Reserve did not reach read phase: ${JSON.stringify(reserve)} ${kubeRequests.join(", ")} ${errors.join("").slice(0, 2000)}`,
+						`Reserve did not reach read phase: ${JSON.stringify(reserve)} ${diagnostics.reason ?? "WORKER_STILL_RUNNING"}`,
 						{ cause: error },
 					);
 				}
@@ -775,12 +864,12 @@ export const workloadInput = {
 					["absent", "unknown"],
 				]);
 				releaseRead.resolve();
-				await Promise.race([
+				await waitForReserveStage(
 					reserveCreate.promise,
-					delay(10_000).then(() => {
-						throw new Error("Reserve never sent the actual CREATE");
-					}),
-				]);
+					diagnostics,
+					"CREATE",
+					"Reserve never sent the actual CREATE",
+				);
 				const exited = once(deployedWorker, "exit");
 				expect(deployedWorker.kill("SIGTERM")).toBe(true);
 				await vi.waitFor(
@@ -829,9 +918,7 @@ export const workloadInput = {
 				await exited;
 				const replacement = startWorker();
 				worker = replacement;
-				replacement.stderr?.on("data", (value) => {
-					if (errors.length < 16) errors.push(String(value));
-				});
+				const replacementDiagnostics = observeStartupWorker(replacement);
 				// The protected readback supplied with every request keeps the original
 				// container status. Only the database witness changes on this Pod UID.
 				await vi.waitFor(
@@ -846,7 +933,7 @@ export const workloadInput = {
 							and not exists (
 								select 1 from platform.session_recovery_writer_observations
 								where store_id = ${original.store_id} and expires_at > clock_timestamp())`;
-						expect(row, errors.join("").slice(0, 2000)).toBeDefined();
+						expect(row, replacementDiagnostics.reason).toBeDefined();
 						expect(row?.process_id).not.toBe(original.process_id);
 						expect(row?.lease_owner).not.toBe(original.lease_owner);
 					},
