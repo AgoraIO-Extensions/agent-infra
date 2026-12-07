@@ -210,6 +210,30 @@ function latestProductionVersionWrite(runs) {
 	return others.every(({ updated }) => updated < latest.started) ? latest.run : undefined;
 }
 
+function productionVersionReadback(runs, latest, hasSuccessfulWrite) {
+	if (latest?.display_title.endsWith(" | rollback")) {
+		return { run: latest.id, unknown: `运行 ${latest.id} 已成功回滚，需通过 status 回读当前版本` };
+	}
+	const started = Date.parse(latest?.run_started_at);
+	const updated = Date.parse(latest?.updated_at);
+	const rollback = runs.find((run) => {
+		if (run.run_attempt === 1 || !run.display_title.endsWith(" | rollback")) return false;
+		if (run.status !== "completed") return true;
+		if (run.conclusion === "success") return false;
+		// The list omits older attempts. A later deploy must follow the entire rollback run.
+		const retryStarted = Date.parse(run.run_started_at);
+		const retryUpdated = Date.parse(run.updated_at);
+		return !(retryStarted <= retryUpdated && retryUpdated < started && started <= updated);
+	});
+	if (rollback) {
+		return { run: rollback.id, unknown: `运行 ${rollback.id} 的回滚历史无法确认，需通过 status 回读当前版本` };
+	}
+	if (!latest && hasSuccessfulWrite) {
+		return { unknown: "无法确认生产版本写入的执行顺序，需通过 status 回读当前版本" };
+	}
+	return null;
+}
+
 // targetStatus() answers "why is this target not moving": what is running or
 // queued, how the last write ended (an accept only checks a deployed version,
 // so it is not counted), which version is deployed, whether images
@@ -225,11 +249,7 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	const versionCommand = target === "production" ? / \| (deploy|rollback)$/ : / \| deploy$/;
 	const versionWrites = runs.filter((run) => run.status === "completed" && run.conclusion === "success" && versionCommand.test(run.display_title));
 	const lastVersionWrite = target === "production" ? latestProductionVersionWrite(versionWrites) : versionWrites[0];
-	const versionReadback = lastVersionWrite?.display_title.endsWith(" | rollback")
-		? { run: lastVersionWrite.id, unknown: `运行 ${lastVersionWrite.id} 已成功回滚，需通过 status 回读当前版本` }
-		: !lastVersionWrite && versionWrites.length > 0
-			? { unknown: "无法确认生产版本写入的执行顺序，需通过 status 回读当前版本" }
-			: null;
+	const versionReadback = target === "production" ? productionVersionReadback(runs, lastVersionWrite, versionWrites.length > 0) : null;
 	const findings = [];
 	const add = (kind, detail, owner, next) => findings.push({ kind, detail, owner, next });
 	for (const item of active) {

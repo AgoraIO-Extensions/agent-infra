@@ -258,6 +258,55 @@ test("production compares the executed attempts independently of run creation or
 	}
 });
 
+test("an unsuccessful rollback rerun can hide an earlier successful rollback", () => {
+	const deploy = completedAttempt(
+		42,
+		"deploy",
+		"04:00:00",
+		"04:00:00",
+		"04:10:00",
+	);
+	// The list only exposes attempt 2's failure. Attempt 1 might have rolled back the deploy.
+	const rollback = {
+		...completedAttempt(41, "rollback", "03:00:00", "05:00:00", "05:10:00"),
+		conclusion: "failure",
+	};
+	const sourceSha = "a".repeat(40);
+	const read = (production) =>
+		targetStatus("production", {
+			api: fakeApi({ production }),
+			receipts: {
+				read: () =>
+					JSON.stringify({ version: "v0.4.2", sourceSha, passed: true }),
+			},
+			now,
+		});
+	for (const retry of [
+		rollback,
+		{ ...rollback, status: "in_progress", conclusion: null },
+		{ ...rollback, updated_at: undefined },
+	]) {
+		const result = read([deploy, retry]);
+		assert.equal(result.deployed.run, rollback.id);
+		assert.match(result.deployed.unknown, /status/);
+		assert.equal(result.deployed.sourceSha, undefined);
+		assert.deepEqual(result.undeployed, []);
+		assert.ok(kinds(result).includes("status-readback:releaser"));
+	}
+
+	const laterDeploy = completedAttempt(
+		43,
+		"deploy",
+		"05:30:00",
+		"05:30:00",
+		"05:40:00",
+	);
+	assert.equal(
+		read([laterDeploy, deploy, rollback]).deployed.sourceSha,
+		sourceSha,
+	);
+});
+
 test("only a mirror bound to the selected publication attempt verifies a rerun", () => {
 	const automaticTitle = "workflow_run | mirror-images | main | 100";
 	const manualTitle = "workflow_dispatch | mirror-images | main | 100 |";
