@@ -1577,6 +1577,11 @@ describe("Connection machine registration commands", () => {
 		const status = await command(f, "status");
 		expect(status.body).toMatchObject({ outcome: "registered", receipt });
 		expect(
+			f.readback.calls
+				.filter((call) => call.command?.command === "status")
+				.map((call) => call.purpose),
+		).toEqual(["command", "registration_result"]);
+		expect(
 			f.connection.calls.map(({ method, url }) => ({ method, url })),
 		).toEqual([
 			{ method: "POST", url: f.template.registration.endpoint },
