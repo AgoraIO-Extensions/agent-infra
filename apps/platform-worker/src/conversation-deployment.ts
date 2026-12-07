@@ -2118,7 +2118,7 @@ export function createProductionSessionSandboxReceiverV1(
 					executorStartupDeadline: sourceInstance.state.expiresAt,
 					executorInstance: sourceInstance.state,
 				};
-			const sourceResources = source.observation?.resources ?? [];
+			let sourceResources = source.observation?.resources ?? [];
 			let deletionProgress = lifecycle.deletionProgress;
 			const hasRetirementAbsence = (
 				entry: ExecutorInstanceStateV2["retirement"][number],
@@ -2178,6 +2178,21 @@ export function createProductionSessionSandboxReceiverV1(
 				)
 					throw new WorkloadKubernetesError("unavailable");
 				deletionProgress = recorded.deletionProgress;
+				// The Store can recover original identities pruned by prepare retirement.
+				sourceResources = [
+					...sourceResources,
+					...(deletionProgress ?? [])
+						.filter(
+							(progress) =>
+								recorded.state.retirement.some(
+									(entry) => entry.deleteAttemptId === progress.deleteAttemptId,
+								) &&
+								!sourceResources.some(
+									(resource) => resource.kind === progress.resource.kind,
+								),
+						)
+						.map((progress) => progress.resource),
+				];
 			};
 			if (sourceAllocation.checkpoint && !lifecycle.checkpointDeletion) {
 				const held = { status: "unknown" as const, resources: sourceResources };
@@ -2442,13 +2457,32 @@ export function createProductionSessionSandboxReceiverV1(
 									(item.resourceVersion === right.resourceVersion &&
 										item.sdkTextOnly === right.sdkTextOnly)),
 						);
+					// A previously verified absence is kept as source identity for the receipt.
+					// Cleanup rereads the name, including possible replacements, before using it.
+					const readbackResources = [
+						...observed.resources,
+						...sourceResources.filter(
+							(resource) =>
+								!observed.resources.some(
+									(observed) => observed.kind === resource.kind,
+								) &&
+								deletionProgress?.some(
+									(progress) =>
+										progress.state === "absent" &&
+										progress.resource.kind === resource.kind &&
+										progress.resource.namespace === resource.namespace &&
+										progress.resource.name === resource.name &&
+										progress.resource.uid === resource.uid,
+								),
+						),
+					];
 					const keepsRecorded = sourceResources.every((resource) =>
-						same(observed.resources, resource, false),
+						same(readbackResources, resource, false),
 					);
 					const unchanged =
 						keepsRecorded &&
-						observed.resources.length === sourceResources.length &&
-						observed.resources.every((resource) =>
+						readbackResources.length === sourceResources.length &&
+						readbackResources.every((resource) =>
 							same(sourceResources, resource, true),
 						);
 					// 读到了新的归属资源，或记录的资源版本已前进：交给 Core 补全来源证据
@@ -2456,7 +2490,7 @@ export function createProductionSessionSandboxReceiverV1(
 					if (keepsRecorded && !unchanged)
 						return {
 							status: "observed" as const,
-							resources: observed.resources,
+							resources: readbackResources,
 						};
 					// 证据稳定：按记录的 UID 删除，未记录且不存在的种类视为从未创建。
 					if (unchanged) {

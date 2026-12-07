@@ -5,6 +5,7 @@ import type {
 } from "@agent-infra/contracts/runtime";
 import {
 	createAgentManagementV1,
+	type SessionSandboxDeletionProgressV1,
 	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxResourceIdentityV1,
 } from "@agent-infra/platform-core";
@@ -178,23 +179,27 @@ async function fixture(
 		},
 	});
 	const cleanup = () =>
-		adapter.cleanup(allocation, resources, {
-			sourceGeneration: 1,
-			sourceResourceFence: 1,
-			targetGeneration: claim!.sandbox.generation,
-			targetResourceFence: claim!.resourceFence,
-			managementFence: claim!.lifecycle!.authority.managementFence,
-			deletionProgress: claim!.lifecycle!.deletionProgress,
-			recordDeletionProgress: async (progress) => {
-				const recorded = await store.recordSandboxDeletionProgress({
-					claim: claim!,
-					progress,
-					leaseDurationMs: 30_000,
-				});
-				if (recorded.status === "committed") claim = recorded.claim;
-				return recorded.status;
+		adapter.cleanup(
+			allocation,
+			claim?.lifecycle?.source.observation?.resources ?? resources,
+			{
+				sourceGeneration: 1,
+				sourceResourceFence: 1,
+				targetGeneration: claim!.sandbox.generation,
+				targetResourceFence: claim!.resourceFence,
+				managementFence: claim!.lifecycle!.authority.managementFence,
+				deletionProgress: claim!.lifecycle!.deletionProgress,
+				recordDeletionProgress: async (progress) => {
+					const recorded = await store.recordSandboxDeletionProgress({
+						claim: claim!,
+						progress,
+						leaseDurationMs: 30_000,
+					});
+					if (recorded.status === "committed") claim = recorded.claim;
+					return recorded.status;
+				},
 			},
-		});
+		);
 	return {
 		allocation,
 		fake,
@@ -252,15 +257,24 @@ async function fixture(
 	};
 }
 
-it.each(["current", "legacy-closing", "legacy-retired"] as const)(
+it.each([
+	"current",
+	"legacy-closing",
+	"legacy-retired",
+	"legacy-second-intent",
+	"legacy-second-absence",
+	"legacy-conflicting-second-absence",
+	"prepare-retired-pvc-only",
+] as const)(
 	"binds the %s executor DELETE attempt and stopped receipt to the original outbox",
 	async (history) => {
 		const f = await fixture();
 		try {
-			const source = f.claim.lifecycle?.source;
+			const stop = f.claim.lifecycle;
 			const pod = await f.fake.client.read<V1Pod>("Pod", f.allocation.podName);
-			if (!source || !pod)
+			if (!stop || !pod)
 				throw new Error("Expected original Pod and stop source");
+			const { source } = stop;
 			const live = await f.fake.client.replace(pod);
 			const recordedPod = f.resources.find(
 				(resource) => resource.kind === "Pod",
@@ -286,6 +300,22 @@ it.each(["current", "legacy-closing", "legacy-retired"] as const)(
 				state: "absent" as const,
 				callResult: "unknown" as const,
 			};
+			const retired = history !== "current" && history !== "legacy-closing";
+			const service = await f.fake.client.read(
+				"Service",
+				f.allocation.serviceName,
+			);
+			const savedService = f.resources.find(
+				(resource) => resource.kind === "Service",
+			);
+			if (!service || !savedService)
+				throw new Error("Expected original Service");
+			const serviceAbsence = {
+				...absent,
+				resource: { ...savedService, kind: "Service" as const },
+				deleteAttemptId: randomUUID(),
+			};
+			const pvcOnly = history === "prepare-retired-pvc-only";
 			const instance: ExecutorInstanceStateV2 = {
 				schemaVersion: 2,
 				revision: 10,
@@ -303,7 +333,7 @@ it.each(["current", "legacy-closing", "legacy-retired"] as const)(
 				expiresAt: Date.now() + 120_000,
 				podUid: uid,
 				recordRef: randomUUID(),
-				phase: history === "legacy-retired" ? "retired" : "closing",
+				phase: retired ? "retired" : "closing",
 				approval: {
 					schemaVersion: 2,
 					imageDigest: f.allocation.imageDigest,
@@ -312,13 +342,17 @@ it.each(["current", "legacy-closing", "legacy-retired"] as const)(
 				delivery: null,
 				projection: null,
 				cleanup: "absent",
-				resources: [progress.resource],
+				resources: pvcOnly
+					? [progress.resource, serviceAbsence.resource]
+					: [progress.resource],
 				adoption: null,
 				closureRef: randomUUID(),
 				retirement:
 					history === "current"
 						? []
-						: [history === "legacy-closing" ? progress : absent],
+						: pvcOnly
+							? [absent, serviceAbsence]
+							: [retired ? absent : progress],
 			};
 			await sql`insert into platform.conversation_audit_events
 				(id, conversation_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
@@ -357,6 +391,50 @@ it.each(["current", "legacy-closing", "legacy-retired"] as const)(
 			}
 
 			await f.fake.client.delete(live);
+			let legacyProgress: SessionSandboxDeletionProgressV1 | undefined;
+			if (pvcOnly) {
+				await f.fake.client.delete(service);
+				// The preparation retirement cleared compute from the captured observation.
+				const observed = sql.json({
+					status: "unknown",
+					resources: f.resources.filter(
+						(entry) => entry.kind === "PersistentVolumeClaim",
+					),
+				} as unknown as Parameters<typeof sql.json>[0]);
+				await sql`update platform.session_sandbox_allocations set status='unknown', resource_observation=${observed} where conversation_id=${f.sessionId}`;
+				await sql`update platform.outbox_items set payload=jsonb_set(payload, '{lifecycle,source,observation}', ${observed}) where id=${f.request.itemId}`;
+			} else if (history.includes("second-")) {
+				const absentInOutbox = history !== "legacy-second-intent";
+				const resource =
+					history === "legacy-conflicting-second-absence"
+						? { ...recordedPod, uid: "replacement-uid" }
+						: recordedPod;
+				legacyProgress = {
+					schemaVersion: 1,
+					state: absentInOutbox ? "absent" : "delete-requested",
+					deleteAttemptId: randomUUID(),
+					deleteAttempted: absentInOutbox,
+					deleteCallResult: absentInOutbox ? "unknown" : "not-attempted",
+					sourceGeneration: source.sandbox.generation,
+					resourceFence: source.resourceFence,
+					managementFence: stop.authority.managementFence,
+					resource,
+					preconditions: {
+						uid: resource.uid,
+						resourceVersion: resource.resourceVersion,
+					},
+					...(absentInOutbox
+						? {
+								absence: {
+									kind: resource.kind,
+									namespace: resource.namespace,
+									name: resource.name,
+								},
+							}
+						: {}),
+				};
+				await sql`update platform.outbox_items set payload=jsonb_set(payload, '{lifecycle,deletionProgress}', ${sql.json([legacyProgress] as unknown as Parameters<typeof sql.json>[0])}) where id=${f.request.itemId}`;
+			}
 			await sql`update platform.outbox_items set lease_expires_at=clock_timestamp() - interval '1 second' where id=${f.request.itemId}`;
 			await f.reclaim();
 			const current = await f.executorMutation({ kind: "read" });
@@ -384,7 +462,25 @@ it.each(["current", "legacy-closing", "legacy-retired"] as const)(
 				revision: current.revision,
 				progress: absent,
 			});
-			expect(recovered?.retirement).toEqual([absent]);
+			if (history === "legacy-conflicting-second-absence") {
+				expect(recovered).toBeUndefined();
+				const [outbox] =
+					await sql`select payload->'lifecycle'->'deletionProgress' as progress
+					from platform.outbox_items where id=${f.request.itemId}`;
+				expect(outbox?.progress).toEqual([legacyProgress]);
+				return;
+			}
+			expect(recovered?.retirement).toContainEqual(absent);
+			if (legacyProgress) {
+				const [audit] =
+					await sql`select details from platform.conversation_audit_events
+					where conversation_id=${f.sessionId}
+						and details->>'checkpoint'='sandbox-deletion-attempt-replaced'`;
+				expect(audit?.details).toMatchObject({
+					previous: legacyProgress,
+					next: { ...intentIdentity, state: "absent" },
+				});
+			}
 			expect(f.claim.lifecycle?.deletionProgress).toEqual([
 				expect.objectContaining({
 					...intentIdentity,
@@ -400,7 +496,52 @@ it.each(["current", "legacy-closing", "legacy-retired"] as const)(
 						revision: recovered.revision,
 					}),
 				).toMatchObject({ phase: "retired" });
+			if (pvcOnly && recovered) {
+				expect(
+					await f.executorMutation({
+						kind: "retirement-progress",
+						attemptId: recovered.attemptId,
+						revision: recovered.revision,
+						progress: serviceAbsence,
+					}),
+				).toMatchObject({ phase: "retired" });
+				expect(f.claim.lifecycle?.source.observation?.resources).toEqual([
+					expect.objectContaining({ kind: "PersistentVolumeClaim" }),
+					absent.resource,
+					serviceAbsence.resource,
+				]);
+				// The receiver first captures whatever non-compute resources are still live.
+				expect(
+					await f.store.recordSandboxObservation({
+						claim: f.claim,
+						observation: {
+							status: "observed",
+							resources: [
+								...f.resources.filter(
+									(resource) =>
+										resource.kind !== "Pod" && resource.kind !== "Service",
+								),
+								absent.resource,
+								serviceAbsence.resource,
+							],
+						},
+					}),
+				).toBe("unknown");
+				await sql`update platform.outbox_items set available_at=clock_timestamp() where id=${f.request.itemId}`;
+				await f.reclaim();
+				expect(f.claim.lifecycle?.source.observation).toMatchObject({
+					status: "observed",
+					resources: expect.arrayContaining([
+						absent.resource,
+						serviceAbsence.resource,
+					]),
+				});
+			}
 			const receipt = await f.cleanup();
+			if (pvcOnly)
+				expect(receipt.removed).toContainEqual(
+					expect.objectContaining({ resource: serviceAbsence.resource }),
+				);
 			expect(receipt.removed).toContainEqual(
 				expect.objectContaining({
 					resource: progress.resource,
