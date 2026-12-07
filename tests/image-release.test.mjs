@@ -137,7 +137,9 @@ if (args[0] === "run") {
   if (args.includes("/probe/runtime-image-probe.mjs")) {
     if (process.env.FAKE_RUNTIME_PROBE_FAIL) { console.error(process.env.FAKE_RUNTIME_PROBE_STDERR ?? "synthetic-credential-do-not-log"); process.exit(42); }
     const context = args.find((arg) => arg.endsWith("dst=/probe/runtime-image-probe.mjs,readonly")).split("src=")[1].split(",dst=")[0].slice(0, -"tests/runtime-image-probe.mjs".length);
-    if (args.includes("--file-bridge-origin")) {
+    if (args.includes("--peer-workspace")) {
+  console.log(JSON.stringify({status:"passed",check:"peer-workspace"}));
+ } else if (args.includes("--file-bridge-origin")) {
       const { syntheticFileBridgeResult } = await import(${JSON.stringify(pathToFileURL(resolve(repositoryRoot, "tests/support/runtime-file-bridge-evidence.mjs")).href)});
       const driver = args[args.indexOf("--file-bridge-origin") + 1];
       console.log(JSON.stringify(syntheticFileBridgeResult(driver, { architecture: process.env.PLATFORM.split("/")[1], releaseBytes: readFileSync(join(context, "packages/agent-runtime/src/codex-release.json")) })));
@@ -330,9 +332,12 @@ test("image build validates reproducibility and read-only non-root execution", a
 			(args) =>
 				args[0] === "run" && args.includes("/probe/runtime-image-probe.mjs"),
 		);
-		// The shared RuntimeHost image is probed once for Codex, once for
-		// provenance rejection, then once per Driver for FileBridge origin.
-		assert.equal(nativeProbes.length, 6);
+		// The shared image also provisions an independent peer for the Codex probe.
+		assert.equal(nativeProbes.length, 7);
+		assert.equal(
+			nativeProbes.filter((args) => args.includes("--peer-workspace")).length,
+			1,
+		);
 		assert.deepEqual(
 			nativeProbes
 				.filter((args) => args.includes("--file-bridge-origin"))

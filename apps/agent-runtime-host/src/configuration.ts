@@ -1,4 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { lstat } from "node:fs/promises";
+import { join } from "node:path";
 import {
 	CODEX_SESSION_EXECUTOR_ATTESTATION_ENV,
 	CODEX_SESSION_EXECUTOR_BINDING_ENV,
@@ -31,17 +33,13 @@ export function readWorkloadReadinessBindingV1(environment: NodeJS.ProcessEnv) {
 
 export const CODEX_PILOT_CONFIGURATION_VERSION = 2;
 
-/** Worker-owned native isolation boundary. The secure default is Landlock. */
+/** Worker-owned native isolation boundary. Linux Codex requires an explicit mode. */
 export function readCodexIsolationMode(
 	environment: NodeJS.ProcessEnv,
 	serviceToken?: string,
 ) {
-	const value = environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE ?? "landlock";
-	if (
-		value !== "landlock" &&
-		value !== "container-boundary" &&
-		value !== "session-executor"
-	)
+	const value = environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
+	if (value !== "container-boundary" && value !== "session-executor")
 		runtimeConfigurationInvalid();
 	if (value === "session-executor")
 		readCodexSessionExecutorBindingV1(environment, serviceToken);
@@ -62,7 +60,13 @@ export function readCodexIsolationMode(
 	if (value === "container-boundary") {
 		const scope =
 			environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE as string;
-		if (!/^[\x21-\x7e]{1,256}(?:\0[\x21-\x7e]{1,256})?$/.test(scope))
+		const agentId = environment.AGENT_INFRA_RUNTIME_AGENT_ID;
+		if (
+			!/^[\x21-\x7e]{1,256}$/.test(scope) ||
+			(agentId !== undefined &&
+				scope !== agentId &&
+				!scope.startsWith(`${agentId}:`))
+		)
 			runtimeConfigurationInvalid();
 		const expected = createHmac("sha256", serviceToken as string)
 			.update(`agent-infra-container-boundary-v1\0${scope}`)
@@ -76,6 +80,53 @@ export function readCodexIsolationMode(
 			runtimeConfigurationInvalid();
 	}
 	return value;
+}
+
+/**
+ * Provider workspace-write does not protect same-UID Host credential files.
+ * Existing material stays on its original volume, and no native process starts
+ * while that volume or mounted Connection secrets would be visible to tools.
+ */
+export async function assertCodexContainerBoundaryCredentialFilesAbsent(
+	dataDirectory: string,
+	environment: NodeJS.ProcessEnv,
+) {
+	if (
+		Object.entries(environment).some(
+			([key, value]) =>
+				value !== undefined &&
+				(key.startsWith("AGENT_INFRA_RUNTIME_CONNECTION_INSTALL_") ||
+					(key.startsWith("AGENT_INFRA_RUNTIME_CONNECTION_OAUTH_") &&
+						key !== "AGENT_INFRA_RUNTIME_CONNECTION_OAUTH_PUBLICATION") ||
+					key === "AGENT_INFRA_RUNTIME_CONNECTION_PAT_BINDING_SECRET_FILE"),
+		)
+	)
+		runtimeConfigurationInvalid();
+	const stateRoot = join(dataDirectory, "codex-driver.json.native");
+	const conversations = join(stateRoot, "conversations");
+	for (const directory of [dataDirectory, stateRoot, conversations]) {
+		const entry = await lstat(directory).catch(
+			(error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT") return undefined;
+				return runtimeConfigurationInvalid();
+			},
+		);
+		if (!entry) return;
+		if (!entry.isDirectory()) runtimeConfigurationInvalid();
+	}
+	for (const name of [
+		"standard-mcp-input",
+		"standard-mcp-oauth",
+		"standard-mcp-export",
+	]) {
+		const entry = await lstat(join(conversations, name)).catch(
+			(error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT") return undefined;
+				return runtimeConfigurationInvalid();
+			},
+		);
+		if (entry) runtimeConfigurationInvalid();
+	}
 }
 
 /**

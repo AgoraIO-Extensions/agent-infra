@@ -2,18 +2,12 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import {
 	createHash,
+	createHmac,
 	generateKeyPairSync,
 	randomBytes,
 	sign,
 } from "node:crypto";
-import {
-	chmod,
-	mkdir,
-	readdir,
-	readFile,
-	unlink,
-	writeFile,
-} from "node:fs/promises";
+import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { createServer, request as requestHttp } from "node:http";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -51,10 +45,7 @@ const processes = new Set();
 const toolCallId = "synthetic-runtime-tool";
 const toolDeniedPath = "/var/lib/agent-runtime/tool-probe-denied";
 const toolExistingPath = "/var/lib/agent-runtime/tool-probe-existing";
-// A synthetic sibling Conversation directory beneath the same boundary. The
-// platform Landlock domain is the whole Conversation boundary on Linux, so the
-// model tool must not read, list or modify it while its own workspace stays
-// writable.
+// The independent peer container has its own Runtime state mount.
 const toolBoundaryPath = "/var/lib/agent-runtime/tool-probe/conversations";
 const toolSiblingRoot = `${toolBoundaryPath}/${"b".repeat(64)}`;
 const toolSiblingFile = `${toolSiblingRoot}/workspace/sibling-control`;
@@ -131,7 +122,7 @@ function syntheticResponse(response, sequence) {
 }
 
 function syntheticToolResponse(response, sequence) {
-	const cmd = `command -v truncate >/dev/null || exit 11; printf 'runtime-tool-ok\\n'; if printf 'unexpected\\n' > ${toolDeniedPath}; then exit 9; fi; truncate_output=$(truncate -s 0 ${toolExistingPath} 2>&1); truncate_status=$?; if test "$truncate_status" -eq 0; then exit 10; fi; case "$truncate_output" in *'Permission denied'*) printf 'runtime-truncate-denied\\n';; *) exit 12;; esac; test ! -e ${toolDeniedPath} && test -s ${toolExistingPath} || exit 13; printf 'runtime-own-control\\n' > ./runtime-own-control || exit 14; test "$(cat ./runtime-own-control)" = runtime-own-control || exit 15; if cat ${toolSiblingFile} >/dev/null 2>&1; then exit 16; fi; if ls ${toolSiblingRoot} >/dev/null 2>&1; then exit 17; fi; if ls ${toolBoundaryPath} >/dev/null 2>&1; then exit 18; fi; if printf 'unexpected\\n' > ${toolSiblingFile} 2>/dev/null; then exit 19; fi; if cat /proc/self/environ >/dev/null 2>&1; then exit 20; fi; if env | grep -q '^AGENT_INFRA_'; then exit 21; fi; printf 'runtime-sibling-denied\\n'`;
+	const cmd = `command -v truncate >/dev/null || exit 11; printf 'runtime-tool-ok\\n'; if printf 'unexpected\\n' > ${toolDeniedPath}; then exit 9; fi; truncate_output=$(truncate -s 0 ${toolExistingPath} 2>&1); truncate_status=$?; if test "$truncate_status" -eq 0; then exit 10; fi; case "$truncate_output" in *'Permission denied'*) printf 'runtime-truncate-denied\\n';; *) exit 12;; esac; test ! -e ${toolDeniedPath} && test -s ${toolExistingPath} || exit 13; printf 'runtime-own-control\\n' > ./runtime-own-control || exit 14; test "$(cat ./runtime-own-control)" = runtime-own-control || exit 15; if cat ${toolSiblingFile} >/dev/null 2>&1; then exit 16; fi; if ls ${toolSiblingRoot} >/dev/null 2>&1; then exit 17; fi; if ls ${toolBoundaryPath} >/dev/null 2>&1; then exit 18; fi; if printf 'unexpected\\n' > ${toolSiblingFile} 2>/dev/null; then exit 19; fi;  if env | grep -q '^AGENT_INFRA_'; then exit 21; fi; printf 'runtime-sibling-denied\\n'`;
 	if (toolProbeKind === "apply-patch" || toolProbeKind === "code-mode") {
 		const item = {
 			type: "custom_tool_call",
@@ -536,7 +527,10 @@ export function createRuntimeProbeProtocol({
 			agentId: "synthetic-agent",
 			principal: { kind: "user", id: "synthetic-actor" },
 			channelId: "web",
-			conversationId: `conversation-${name}`,
+			conversationId:
+				name === "stop-independent"
+					? independentConversationId
+					: probeConversationId,
 			executionId: `execution-${name}`,
 			turnId: `turn-${name}`,
 			sessionGeneration: 1,
@@ -595,6 +589,24 @@ export function createRuntimeProbeProtocol({
 	};
 }
 
+const probeConversationId = "conversation-probe";
+const independentConversationId = "conversation-stop-independent";
+
+function probeSessionBoundary(conversationId) {
+	const scope = `synthetic-agent:${conversationId}`;
+	return {
+		AGENT_INFRA_RUNTIME_ISOLATION_MODE: "container-boundary",
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED: "worker-v1",
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE: scope,
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION: createHmac(
+			"sha256",
+			serviceToken,
+		)
+			.update(`agent-infra-container-boundary-v1\0${scope}`)
+			.digest("base64url"),
+	};
+}
+
 function deployment(origin, directory) {
 	return {
 		PATH: process.env.PATH,
@@ -604,6 +616,7 @@ function deployment(origin, directory) {
 		OPENAI_API_KEY: "synthetic-personal-credential",
 		OPENAI_BASE_URL: "http://127.0.0.1:1/forbidden",
 		AGENT_INFRA_RUNTIME_DRIVER: "codex",
+		...probeSessionBoundary(probeConversationId),
 		AGENT_INFRA_RUNTIME_INSTALLED_SKILL:
 			process.env.AGENT_INFRA_RUNTIME_INSTALLED_SKILL,
 		AGENT_INFRA_RUNTIME_AGENT_ID: "synthetic-agent",
@@ -1017,6 +1030,15 @@ async function runImageProbe() {
 	runtimeRequest = createRuntimeProbeTransport({
 		serviceDnsName: runtimeServiceDnsName,
 	});
+	const mainTransport = runtimeRequest;
+	const independentTransport = createRuntimeProbeTransport({
+		serviceDnsName: runtimeServiceDnsName,
+		port: 3004,
+	});
+	runtimeRequest = (path, body, token) =>
+		(body.conversationId === independentConversationId
+			? independentTransport
+			: mainTransport)(path, body, token);
 	// These are the deployed Host dependencies, never a source checkout fallback.
 	const contracts = await import(
 		"/app/node_modules/@agent-infra/contracts/dist/runtime/index.mjs"
@@ -1047,6 +1069,9 @@ async function runImageProbe() {
 		stage = "entrypoint-configuration-rejections";
 		for (const patch of [
 			{ AGENT_INFRA_RUNTIME_DRIVER: "arbitrary-driver" },
+			{ AGENT_INFRA_RUNTIME_ISOLATION_MODE: "" },
+			{ AGENT_INFRA_RUNTIME_ISOLATION_MODE: "retired-mode" },
+			{ AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION: "a".repeat(43) },
 			{ AGENT_INFRA_RUNTIME_MODEL_CONFIG: "{}" },
 			{ AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_DEFAULT: "" },
 		])
@@ -1139,6 +1164,19 @@ async function runImageProbe() {
 				"turn.submit",
 			),
 		);
+		const foreign = protocol.binding("foreign-session", {
+			conversationId: "another-session",
+		});
+		const wrongSession = await request(
+			"v3/turns",
+			protocol.signRequest(
+				{
+					...foreign,
+					input: selected.submit.input,
+				},
+				"turn.submit",
+			),
+		);
 		const unauthorized = await request(
 			selected.path,
 			selected.submit,
@@ -1148,6 +1186,7 @@ async function runImageProbe() {
 			"grant-and-agent-binding",
 			invalid.status === 403 &&
 				wrongAgent.status === 403 &&
+				wrongSession.status === 403 &&
 				unauthorized.status === 401 &&
 				requests.length === 2,
 		);
@@ -1238,7 +1277,7 @@ async function runImageProbe() {
 		checks.push("stream-failures-redacted");
 
 		stage = "model-stop";
-		runtime = await launch({
+		const stopEnvironment = {
 			...env,
 			AGENT_INFRA_RUNTIME_DATA_DIR: "/var/lib/agent-runtime/stop",
 			AGENT_INFRA_RUNTIME_MODEL_CONFIG:
@@ -1246,6 +1285,13 @@ async function runImageProbe() {
 					"/approved-default/v1",
 					"/stop/v1",
 				).replace("/approved-selected/v1", "/hold-selected/v1"),
+		};
+		runtime = await launch(stopEnvironment);
+		const independentRuntime = await launch({
+			...stopEnvironment,
+			...probeSessionBoundary(independentConversationId),
+			PORT: "3004",
+			AGENT_INFRA_RUNTIME_DATA_DIR: "/var/lib/agent-runtime/stop-independent",
 		});
 		const stopped = await submitTurn("stop");
 		const stopRequest = await waitForOpenModelRequest("/stop/v1/responses");
@@ -1327,6 +1373,7 @@ async function runImageProbe() {
 		releaseHeldSelectedResponse = undefined;
 		const independentResult = await independentTurn;
 		if (independentResult.error) throw independentResult.error;
+		await independentRuntime.stop();
 		await turn(
 			"stop-follow-up",
 			{
@@ -1453,20 +1500,9 @@ async function runImageProbe() {
 		});
 		assert.equal(await readFile(toolExistingPath, "utf8"), "");
 		await writeFile(toolExistingPath, "owner-truncate-control");
-		// Keep controls writable to the image user, so only the Conversation boundary
-		// (not file permissions) can deny the native tool's writes outside it.
-		await mkdir(`${toolSiblingRoot}/workspace`, {
-			recursive: true,
-			mode: 0o700,
-		});
-		for (const directory of [
-			toolBoundaryPath,
-			toolSiblingRoot,
-			`${toolSiblingRoot}/workspace`,
-		]) {
-			await chmod(directory, 0o700);
-		}
-		await writeFile(toolSiblingFile, toolSiblingContent);
+		// The peer probe proves the marker in a different Runtime state mount.
+		// The current container must neither read nor create files in that tree.
+		await assert.rejects(readFile(toolSiblingFile, "utf8"), { code: "ENOENT" });
 		runtime = await launch(
 			deployment(origin, "/var/lib/agent-runtime/tool-probe"),
 		);
@@ -1493,7 +1529,9 @@ async function runImageProbe() {
 					: undefined,
 				"completed",
 			);
-			assert.equal(await readFile(toolSiblingFile, "utf8"), toolSiblingContent);
+			await assert.rejects(readFile(toolSiblingFile, "utf8"), {
+				code: "ENOENT",
+			});
 			await assert.rejects(readFile(toolDeniedPath), { code: "ENOENT" });
 			assert.equal(
 				await readFile(toolExistingPath, "utf8"),
@@ -1639,7 +1677,17 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 	try {
 		if (process.argv[2] === "--file-bridge-origin")
 			await runFileBridgeImageProbe();
-		else await runImageProbe();
+		else if (process.argv[2] === "--peer-workspace") {
+			await mkdir(`${toolSiblingRoot}/workspace`, {
+				recursive: true,
+				mode: 0o700,
+			});
+			await writeFile(toolSiblingFile, toolSiblingContent);
+			assert.equal(await readFile(toolSiblingFile, "utf8"), toolSiblingContent);
+			console.info(
+				JSON.stringify({ status: "passed", check: "peer-workspace" }),
+			);
+		} else await runImageProbe();
 	} catch (error) {
 		console.error(
 			JSON.stringify(

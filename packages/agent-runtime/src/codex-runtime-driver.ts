@@ -58,7 +58,6 @@ import {
 	codexConversationKey,
 	codexDeploymentProjectDirectory,
 	receiveCodexSessionExecutorAdmissionV1,
-	runCodexConnectionRecovery,
 	validateModelAccess,
 	validateModelEndpoint,
 } from "./codex-app-server-bridge.js";
@@ -86,7 +85,6 @@ import {
 	isCodexConnectionOriginalBinding,
 	isCodexConnectionRecoveryOriginal,
 	isCodexConnectionRequest,
-	validateCodexConnectionProfile,
 } from "./codex-connection-client.js";
 import {
 	codexBundledSkillNames,
@@ -749,8 +747,19 @@ export interface NativeCompactStageObservation {
 	readonly durationMs?: number;
 }
 
+export type CodexConnectionRecoveryOptions = {
+	launchPath?: string;
+	dataDirectory: string;
+	conversationKey: string;
+	profile: import("./codex-connection-client.js").CodexConnectionProfile;
+	authorizedConnectionService: CodexConnectionServiceAuthority;
+	signal: AbortSignal;
+	recovery: import("./codex-native-callback.js").CodexNativeConnectionRecoveryHandler;
+	evidence: import("./codex-native-callback.js").CodexNativeCallbackHandler;
+	nativeBarrierRequired?: boolean;
+};
+
 export interface CodexRuntimeDriverOptions {
-	readonly coreConversationKey?: string;
 	/** Best-effort operational metadata, never persisted as a Runtime fact. */
 	readonly observeModelTransportFailure?: (
 		event: ModelTransportFailureObservation,
@@ -759,11 +768,8 @@ export interface CodexRuntimeDriverOptions {
 	readonly observeNativeCompactStage?: (
 		event: NativeCompactStageObservation,
 	) => void;
-	/** Deployment-owned native isolation boundary; defaults to Landlock. */
-	readonly isolationMode?:
-		| "landlock"
-		| "container-boundary"
-		| "session-executor";
+	/** Deployment-owned native isolation boundary. */
+	readonly isolationMode?: "container-boundary" | "session-executor";
 	readonly sessionExecutor?: CodexSessionExecutorAdmissionV1;
 	/** Deployment-owned verified Browser projection; never selected by a wire command. */
 	readonly browserCapability?:
@@ -1040,16 +1046,6 @@ interface CodexRuntimeRequirements {
 	sessionExecutorBindingDigest?: string;
 	sessionExecutorResourceFence?: number;
 }
-
-// These are requirements of this Driver, not proof that an installed binary
-// provides the private lane. The Bridge must still verify the actual barrier.
-const privateRuntimeRequirements = {
-	schemaVersion: 1,
-	provenance: CODEX_APP_SERVER_V2_PROVENANCE,
-	artifacts: release.artifacts,
-	lane: "private-callback",
-	barrier: nativeBarrier,
-};
 
 const officialRuntimeRequirements: CodexRuntimeRequirements = {
 	schemaVersion: 1,
@@ -4746,12 +4742,6 @@ class CodexRpc {
 		return launch;
 	}
 
-	get liveCoreProcessId() {
-		return !this.failed && this.bridge instanceof CodexAppServerBridge
-			? this.bridge.liveCoreProcessId
-			: undefined;
-	}
-
 	async request<T>(
 		method: string,
 		params: Record<string, unknown>,
@@ -5149,16 +5139,6 @@ class CodexRpc {
 }
 
 export class CodexRuntimeDriver implements RuntimeDriver {
-	private coreProcess?: { key: string; rpc: CodexRpc };
-	get liveCoreProcessId() {
-		const pinned = this.coreProcess;
-		return !this.closed &&
-			pinned &&
-			this.conversationRpcs.get(pinned.key) === pinned.rpc
-			? pinned.rpc.liveCoreProcessId
-			: undefined;
-	}
-
 	private readonly deploymentSkills = new WeakMap<
 		CodexRpc,
 		Awaited<ReturnType<typeof openCodexDeploymentSkills>>
@@ -5531,7 +5511,9 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		) => Promise<RuntimeCapabilitiesV1>,
 		private readonly authorizeExternalAction?: RuntimeExternalActionAuthorizer,
 		private readonly connectionClientOptions?: CodexRuntimeDriverOptions["connectionClient"],
-		private readonly recoveryLaunch?: typeof runCodexConnectionRecovery,
+		private readonly recoveryLaunch?: (
+			options: CodexConnectionRecoveryOptions,
+		) => Promise<void>,
 		private readonly recoveryDirectory?: string,
 		private readonly recoveryLaunchPath?: string,
 		private readonly standardConnectionOptions?: StandardMcpClientOptions,
@@ -5641,9 +5623,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 	}
 
 	/** @internal Keep the private process separate from the app-server transport. */
-	protected launchConnectionRecovery(
-		options: Parameters<typeof runCodexConnectionRecovery>[0],
-	) {
+	protected launchConnectionRecovery(options: CodexConnectionRecoveryOptions) {
 		if (!this.recoveryLaunch) unavailable();
 		return this.recoveryLaunch(options);
 	}
@@ -6284,11 +6264,6 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		if (this.closed) unavailable();
 		this.assertRuntimeRequirements(this.session(nativeSessionRef));
 		const key = this.conversationKeyFor(nativeSessionRef);
-		if (this.coreProcess) {
-			if (key !== this.coreProcess.key || !this.liveCoreProcessId)
-				unavailable();
-			return this.coreProcess.rpc;
-		}
 		const existing = this.conversationRpcs.get(key);
 		// The real executor/current checks above cover this synchronous cache lookup.
 		if (existing) return existing;
@@ -6626,8 +6601,18 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			if (error instanceof RuntimeHostError) throw error;
 			stateInvalid();
 		}
+		if (
+			(options.nativeLane !== undefined &&
+				options.nativeLane !== "official-model-only") ||
+			options.connectionClient !== undefined ||
+			(platform === "linux"
+				? options.isolationMode !== "container-boundary" &&
+					options.isolationMode !== "session-executor"
+				: platform !== "darwin" || options.isolationMode !== undefined)
+		)
+			configurationInvalid();
 		return CodexRuntimeDriver.openWithBridge(
-			options,
+			{ ...options, nativeLane: "official-model-only" },
 			CodexAppServerBridge.open,
 		);
 	}
@@ -6671,15 +6656,17 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			)
 				configurationInvalid();
 		};
+		// The public entry point always uses the official policy. An injected
+		// scripted transport can exercise Driver state without a model server.
+		const officialLane =
+			options.nativeLane === "official-model-only" ||
+			options.isolationMode === "session-executor";
 		if (
-			options.nativeLane !== undefined &&
-			options.nativeLane !== "official-model-only" &&
-			options.nativeLane !== "private-callback"
+			(options.nativeLane !== undefined &&
+				options.nativeLane !== "official-model-only") ||
+			options.connectionClient !== undefined
 		)
 			configurationInvalid();
-		const privateLane =
-			options.nativeLane === "private-callback" ||
-			options.connectionClient !== undefined;
 		if (
 			options.observeModelTransportFailure !== undefined &&
 			typeof options.observeModelTransportFailure !== "function"
@@ -6712,7 +6699,6 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 						"authorizeExternalAction",
 						"observeModelTransportFailure",
 						"observeNativeCompactStage",
-						"connectionClient",
 					].includes(key),
 				)
 			)
@@ -6726,7 +6712,6 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			}
 			if (
 				platform !== "linux" ||
-				privateLane ||
 				sessionExecutor.binding.workspaceRoot !==
 					join(
 						`${options.path}.native`,
@@ -6739,14 +6724,8 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			await sessionExecutor.assertCurrent();
 		} else if (options.sessionExecutor !== undefined) configurationInvalid();
 		if (
-			options.nativeLane === "official-model-only" &&
-			options.connectionClient
-		)
-			configurationInvalid();
-		if (
 			options.standardConnectionClient &&
-			(privateLane ||
-				!isPlainRecord(options.standardConnectionClient) ||
+			(!isPlainRecord(options.standardConnectionClient) ||
 				typeof options.standardConnectionClient.resolveInput !== "function" ||
 				!hasOnlyKeys(options.standardConnectionClient, [
 					"target",
@@ -6764,8 +6743,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		const dynamic = options.dynamicConnectionClient;
 		if (
 			dynamic !== undefined &&
-			(privateLane ||
-				options.standardConnectionClient !== undefined ||
+			(options.standardConnectionClient !== undefined ||
 				!isPlainRecord(dynamic) ||
 				!hasOnlyKeys(dynamic, [
 					"declared",
@@ -6788,64 +6766,26 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 						...(dynamic.fetch ? { fetch: dynamic.fetch } : {}),
 					}
 				: undefined;
-		const requiredRuntime: CodexRuntimeRequirements = privateLane
-			? privateRuntimeRequirements
-			: {
-					...officialRuntimeRequirements,
-					...(sessionExecutor
-						? {
-								sessionExecutorBindingDigest:
-									codexSessionExecutorBindingDigestV1(sessionExecutor.binding),
-								sessionExecutorResourceFence:
-									sessionExecutor.binding.resourceFence,
-							}
-						: {}),
-				};
+		const requiredRuntime: CodexRuntimeRequirements = {
+			...officialRuntimeRequirements,
+			...(sessionExecutor
+				? {
+						sessionExecutorBindingDigest: codexSessionExecutorBindingDigestV1(
+							sessionExecutor.binding,
+						),
+						sessionExecutorResourceFence: sessionExecutor.binding.resourceFence,
+					}
+				: {}),
+		};
 		const requiredBridgeOptions = {
 			provenance: CODEX_APP_SERVER_V2_PROVENANCE,
-			nativeBarrierRequired: privateLane,
-			...(!privateLane ? { officialLane: true } : {}),
+			nativeBarrierRequired: false,
+			officialLane,
 		};
-		let connectionClient: CodexRuntimeDriverOptions["connectionClient"];
-		if (options.connectionClient !== undefined) {
-			if (
-				!isPlainRecord(options.connectionClient) ||
-				!hasOnlyKeys(options.connectionClient, [
-					"authorizedService",
-					"profile",
-					"resolveOriginalClient",
-					"resolveReadOnlyClient",
-				]) ||
-				typeof options.connectionClient.resolveOriginalClient !== "function" ||
-				(options.connectionClient.resolveReadOnlyClient !== undefined &&
-					typeof options.connectionClient.resolveReadOnlyClient !== "function")
-			)
-				configurationInvalid();
-			try {
-				connectionClient = {
-					authorizedService: structuredClone(
-						options.connectionClient.authorizedService,
-					),
-					profile: validateCodexConnectionProfile(
-						options.connectionClient.profile,
-						options.connectionClient.authorizedService,
-					),
-					resolveOriginalClient: options.connectionClient.resolveOriginalClient,
-					...(options.connectionClient.resolveReadOnlyClient
-						? {
-								resolveReadOnlyClient:
-									options.connectionClient.resolveReadOnlyClient,
-							}
-						: {}),
-				};
-			} catch {
-				configurationInvalid();
-			}
-		}
 		const configuredCapabilities = {
 			...capabilities,
 			connection:
-				connectionClient !== undefined || standardConnection !== undefined,
+				standardConnection !== undefined || dynamicConnection !== undefined,
 		};
 		const {
 			configured: modelOptions,
@@ -6853,7 +6793,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			routes,
 		} = configuredModelOptions(options);
 		if (
-			!privateLane &&
+			officialLane &&
 			(routes.length !== modelOptions.size ||
 				typeof options.authorizeExternalAction !== "function")
 		)
@@ -6872,7 +6812,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			modelTransport =
 				routes.length > 0
 					? await openCodexModelTransport(routes, {
-							officialLane: !privateLane,
+							officialLane,
 							beforeRequest: (context, signal) => {
 								if (!driver) unavailable();
 								return driver.prepareModelRequest(context, signal);
@@ -6886,7 +6826,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			throw error;
 		}
 		const containedConfiguration = {
-			officialLane: !privateLane,
+			officialLane,
 			model: defaultSelection.model,
 			reasoningEffort: defaultSelection.effort,
 			...(modelTransport
@@ -6902,9 +6842,6 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 				await sessionExecutor.assertCurrent();
 			}
 			return openBridge({
-				...(options.coreConversationKey
-					? { coreAdmission: true as const }
-					: {}),
 				isolationMode: options.isolationMode,
 				...(sessionExecutor ? { sessionExecutor } : {}),
 				dataDirectory: `${options.path}.native`,
@@ -6915,35 +6852,8 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 				model: defaultSelection.model,
 				reasoningEffort: defaultSelection.effort,
 				...requiredBridgeOptions,
-				...(!privateLane && (installedSkill || options.skillDirectory)
+				...(installedSkill || options.skillDirectory
 					? { disableBundledSkills: true }
-					: {}),
-				...(privateLane
-					? {
-							nativeCallback: (
-								request: CodexNativeCallbackRequest,
-								signal: AbortSignal,
-							) => {
-								if (!driver) unavailable();
-								return driver.handleNativeCallback(
-									conversationKey,
-									request,
-									signal,
-								);
-							},
-						}
-					: {}),
-				...(connectionClient
-					? {
-							connectionProfile: connectionClient.profile,
-							authorizedConnectionService: connectionClient.authorizedService,
-							nativeConnectionBootstrap: (request, signal) => {
-								if (!driver) unavailable();
-								return driver
-									.connectionClient(conversationKey)
-									.bootstrap(request, signal);
-							},
-						}
 					: {}),
 				...(modelTransport
 					? {
@@ -6978,11 +6888,8 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		};
 		const conversationContainedConfiguration = {
 			...containedConfiguration,
-			...(!privateLane && (installedSkill || options.skillDirectory)
+			...(installedSkill || options.skillDirectory
 				? { disableBundledSkills: true }
-				: {}),
-			...(connectionClient
-				? { connectionProfile: connectionClient.profile }
 				: {}),
 		};
 		const assertContainedNativeConfiguration = (
@@ -7105,8 +7012,8 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 				modelTransport?.revokeTurn,
 				probeNative,
 				options.authorizeExternalAction,
-				connectionClient,
-				runCodexConnectionRecovery,
+				undefined,
+				undefined,
 				`${options.path}.native`,
 				options.launchPath,
 				standardConnection,
@@ -7125,19 +7032,6 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			throw error;
 		}
 		try {
-			if (options.coreConversationKey !== undefined) {
-				if (
-					!/^[a-f0-9]{64}$/.test(options.coreConversationKey) ||
-					privateLane ||
-					options.isolationMode !== "landlock"
-				)
-					configurationInvalid();
-				const rpc = await driver.openConversationRpc(
-					options.coreConversationKey,
-				);
-				if (!rpc.liveCoreProcessId) unavailable();
-				driver.coreProcess = { key: options.coreConversationKey, rpc };
-			}
 			await driver.loadArchivedJournals(codexJournalArchiveRoot(options.path));
 			const executorRebound = await driver.receiveSessionExecutorReplacement();
 			// #3226：先沿已保存进度收敛中断的结果发布，再处理其他未确认操作。
@@ -11765,7 +11659,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			});
 	}
 
-	private handleNativeCallback(
+	protected handleNativeCallback(
 		conversationKey: string,
 		request: CodexNativeCallbackRequest,
 		signal: AbortSignal,

@@ -319,7 +319,9 @@ if (args[0] === "image") {
  appendFileSync(${JSON.stringify(join(directory, "calls.jsonl"))}, JSON.stringify(args) + "\\n");
  writeFileSync(marker, "done");
  if (mutation === "pin-drift") appendFileSync(${JSON.stringify(join(directory, releasePath))}, " ");
- if (args.includes("--file-bridge-origin")) {
+ if (args.includes("--peer-workspace")) {
+  console.log(JSON.stringify({status:"passed",check:"peer-workspace"}));
+ } else if (args.includes("--file-bridge-origin")) {
   const driver = args[args.indexOf("--file-bridge-origin") + 1];
   if (mutation === "file-bridge-failure") { console.error(JSON.stringify({ status: "failed", stage: "file-bridge-session-round-trip", httpStatus: 503, fileBridgeRequests: 2, startupCode: "synthetic-credential-do-not-log" })); process.exit(1); }
   console.log(JSON.stringify(syntheticFileBridgeResult(driver, { architecture: inspection.Architecture })));
@@ -363,8 +365,9 @@ test("probe retains inspected image and Git tree identity with the complete offi
 		.map(JSON.parse);
 	// Codex model-only probe, provenance rejection, then one FileBridge origin
 	// qualification per Driver the shared RuntimeHost image carries.
-	assert.equal(calls.length, 6);
-	assert.ok(calls[1].includes("--provenance-rejection"));
+	assert.equal(calls.length, 7);
+	assert.ok(calls[0].includes("--peer-workspace"));
+	assert.ok(calls[2].includes("--provenance-rejection"));
 	for (const args of calls) {
 		assert.ok(args.includes("--read-only"));
 		assert.ok(args.includes("--network=none"));
@@ -381,7 +384,7 @@ test("probe retains inspected image and Git tree identity with the complete offi
 			),
 		);
 	}
-	const bridges = calls.slice(2);
+	const bridges = calls.slice(3);
 	assert.deepEqual(
 		bridges.map((args) => args[args.indexOf("--file-bridge-origin") + 1]),
 		["codex", "claude", "acp", "pi"],

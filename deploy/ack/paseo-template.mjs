@@ -8,7 +8,7 @@ const sdkTemplates = new Map([
 /** The preflight must use the provider and protocol that actually serve this SDK route. */
 export function paseoTemplateBinding(template, transport) {
 	const binding = sdkTemplates.get(template);
-	if (!binding || (transport !== "paseo-sdk-pod" && !(template === "pi" && transport === "paseo-sdk")))
+	if (!binding || transport !== "paseo-sdk-pod")
 		throw new Error("PREFLIGHT_TRANSPORT_INVALID");
 	return binding;
 }
