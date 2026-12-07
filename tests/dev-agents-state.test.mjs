@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { acceptanceCriteriaNotPassed } from "../.github/scripts/pr-gates.mjs";
 import {
-	acceptanceCriteriaNotPassed,
 	checkPullRequestCreate,
 	fetchMain,
 } from "../scripts/dev-agents/hook.mjs";
