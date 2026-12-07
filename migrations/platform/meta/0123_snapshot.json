@@ -9076,6 +9076,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "conversation_admissions": {
+          "name": "conversation_admissions",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "reserve_state": {
           "name": "reserve_state",
           "type": "jsonb",

@@ -204,6 +204,7 @@ export type {
 	PendingSecretRecordExpectationV1,
 } from "./secret-record-attachments.js";
 export {
+	type SessionRecoveryConversationAdmissionsV1,
 	type SessionRecoveryReserveWriterStateV1,
 	sessionRecoveryClaimSha256V1,
 	sessionRecoveryEffectiveConfigurationSha256V1,

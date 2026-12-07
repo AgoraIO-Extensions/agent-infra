@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import type { SessionRecoveryReserveWriterStateV1 } from "@agent-infra/platform-core";
+import type {
+	SessionRecoveryConversationAdmissionsV1,
+	SessionRecoveryReserveWriterStateV1,
+} from "@agent-infra/platform-core";
 import type postgres from "./observed-postgres.js";
 
 export type SessionRecoveryWriterStateV1 = {
 	accepting: boolean;
 	continuing: boolean;
 	conversationClaims?: string[] | null;
+	conversationAdmissions?: SessionRecoveryConversationAdmissionsV1 | null;
 	reserveState?: SessionRecoveryReserveWriterStateV1 | null;
 };
 type Writer = {
@@ -124,10 +128,11 @@ export function createSessionRecoveryWriterObserverV1(
 					insert into platform.session_recovery_writer_observations as prior
 						(store_id, process_id, publication_id, pod_uid, component, lease_owner,
 						 configuration_sha256, scoped_configuration_sha256, accepting, continuing,
-						 conversation_claims, reserve_state, sequence, last_at, expires_at)
+						 conversation_claims, conversation_admissions, reserve_state, sequence, last_at, expires_at)
 					select ${storeId}, ${writerProcessId}, ${attempt}, ${writer.podUid}, ${writer.component},
 						${writer.leaseOwner ?? null}, ${writer.configurationSha256}, ${writer.scopedConfigurationSha256 ?? null},
 						${state.accepting}, ${state.continuing}, ${state.conversationClaims ?? null}::text[],
+						${state.conversationAdmissions ? tx.json(state.conversationAdmissions) : null}::jsonb,
 						${state.reserveState ? tx.json(state.reserveState) : null}::jsonb, ${sequence.toString()}::bigint, stamp.at,
 						stamp.at + (${observationLifetimeMs}::integer * interval '1 millisecond')
 					from stamp where ${previousSequence}::bigint = 0 or exists (
@@ -135,7 +140,8 @@ export function createSessionRecoveryWriterObserverV1(
 					on conflict (store_id) do update set
 						publication_id = excluded.publication_id, sequence = excluded.sequence,
 						accepting = excluded.accepting, continuing = excluded.continuing,
-						conversation_claims = excluded.conversation_claims, reserve_state = excluded.reserve_state,
+						conversation_claims = excluded.conversation_claims, conversation_admissions = excluded.conversation_admissions,
+						reserve_state = excluded.reserve_state,
 						previous_at = case when ${previousSequence}::bigint = 0 then null else prior.last_at end,
 						last_at = excluded.last_at, expires_at = excluded.expires_at
 					where prior.process_id = excluded.process_id and prior.pod_uid = excluded.pod_uid
@@ -145,6 +151,8 @@ export function createSessionRecoveryWriterObserverV1(
 						and (${previousSequence}::bigint = 0 or (prior.publication_id = excluded.publication_id
 							and prior.sequence = ${previousSequence}::bigint and prior.last_at < excluded.last_at))
 					returning store_id`;
+					// postgres.js sends COMMIT after this callback returns successfully.
+					requireCurrentAttempt();
 					if (rows.length !== 1)
 						throw new Error("RECOVERY_WRITER_PREDECESSOR_UNAVAILABLE");
 				})
@@ -221,7 +229,8 @@ export async function readSessionRecoveryWriterObservationsV1(
 		select component, pod_uid as "podUid", process_id as "processId", store_id as "storeId",
 			lease_owner as "leaseOwner", configuration_sha256 as "configurationSha256",
 			scoped_configuration_sha256 as "scopedConfigurationSha256", accepting, continuing,
-			conversation_claims as "conversationClaims", reserve_state as "reserveState",
+			conversation_claims as "conversationClaims", conversation_admissions as "conversationAdmissions",
+			reserve_state as "reserveState",
 			date_trunc('milliseconds', previous_at) as "p1At",
 			date_trunc('milliseconds', last_at)
 				+ (last_at > date_trunc('milliseconds', last_at))::int * interval '1 millisecond' as "p2At"

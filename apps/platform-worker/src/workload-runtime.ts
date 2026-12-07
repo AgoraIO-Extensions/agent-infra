@@ -49,6 +49,8 @@ import {
 	resolveWorkloadCapacityForTemplateV1,
 	type SecretActivationDecryptorPortV1,
 	type SecretActivationReferenceV1,
+	type SessionRecoveryConversationAdmissionsV1,
+	sessionSandboxReserveDigestV1,
 	workloadResourceConfigurationHashV1 as sharedWorkloadResourceConfigurationHashV1,
 	validateWorkloadSecretRecoverySourcesV1,
 	type WorkloadCapabilitiesV1,
@@ -469,6 +471,54 @@ export function createSessionSandboxWorkerPolicyV1(
 		retainedCapacityCurrent: (hash, verified) =>
 			isRetainedSessionCapacityCurrentV1(workload, hash, verified),
 	};
+}
+
+/** Only record exact capacity and template pairs accepted by the selected-capacity policy. */
+export function sessionRecoveryConversationAdmissionsV1(
+	workload: WorkerCapacityPolicy & WorkerTemplateBindingSourceV1,
+): SessionRecoveryConversationAdmissionsV1 | undefined {
+	const admissions = (bindings: readonly StandardTemplateModelBindingV1[]) => {
+		const selected = new Set<string>();
+		const results: string[] = [];
+		for (const binding of bindings) {
+			const key = JSON.stringify([binding.templateId, binding.imageDigest]);
+			if (selected.has(key)) continue;
+			selected.add(key);
+			const capacity = resolveNewSessionCapacityV1(
+				workload,
+				binding.imageDigest,
+				binding,
+				bindings,
+			);
+			if (capacity)
+				results.push(sessionSandboxReserveDigestV1([capacity, binding]));
+		}
+		return results.sort();
+	};
+	const agentIds = new Set(workload.committedTemplateReleases?.keys());
+	if (workload.singleAgentTemplateRelease)
+		agentIds.add(workload.singleAgentTemplateRelease.target.agentId);
+	const defaults = admissions(workload.templateModelBindings ?? []);
+	const scoped = Object.fromEntries(
+		[...agentIds]
+			.sort()
+			.map((agentId) => [
+				sessionSandboxReserveDigestV1(agentId),
+				admissions(workerTemplateBindingsForAgentV1(workload, agentId)),
+			]),
+	);
+	// Unbounded or unavailable proof cannot establish a current writer.
+	const counts = Object.values(scoped);
+	if (
+		counts.length +
+			counts.reduce(
+				(total, entries) => total + entries.length,
+				defaults.length,
+			) >
+		512
+	)
+		return undefined;
+	return { defaults, scoped };
 }
 
 function verifiedCapacityTemplateBinding(

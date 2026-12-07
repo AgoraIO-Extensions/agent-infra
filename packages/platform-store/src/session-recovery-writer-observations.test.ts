@@ -1,8 +1,12 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import type { SessionRecoveryInstallationV1 } from "@agent-infra/contracts/pilot";
 import postgres from "postgres";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { migratePlatformDatabase } from "./migrate.js";
 import { startPostgresTestDatabase } from "./postgres-test.js";
+import { createPostgresSessionComputeRecoveryReaderV1 } from "./session-compute-recovery.js";
 import {
 	createSessionRecoveryWriterObserverV1,
 	readSessionRecoveryWriterObservationsV1,
@@ -195,6 +199,207 @@ it("does not turn a committed but unacknowledged P1 into a fresh pair", async ()
 		loseAck.resolve();
 		observer.close();
 		await unconfirmed.catch(() => {});
+	}
+}, 15_000);
+
+it.each(["deadline", "shutdown"] as const)(
+	"rolls back P2 when its SQL response reaches the publisher after %s",
+	async (reason) => {
+		const executed = Promise.withResolvers<void>();
+		const deliver = Promise.withResolvers<void>();
+		const settled = Promise.withResolvers<void>();
+		const identity = writer();
+		const cutoff = await dbTime();
+		let calls = 0;
+		const observer = createSessionRecoveryWriterObserverV1(
+			{
+				begin: new Proxy(ordinary.begin, {
+					async apply(target, receiver, [callback]) {
+						if (++calls !== 2)
+							return Reflect.apply(target, receiver, [callback]);
+						try {
+							return await ordinary.begin((tx) =>
+								callback(
+									new Proxy(tx, {
+										apply(query, context, args) {
+											const result = Reflect.apply(query, context, args);
+											if (!args[0][0].includes("with stamp as")) return result;
+											return Promise.resolve(result).then(async (rows) => {
+												executed.resolve();
+												await deliver.promise;
+												return rows;
+											});
+										},
+									}),
+								),
+							);
+						} finally {
+							settled.resolve();
+						}
+					},
+				}),
+			},
+			identity,
+		);
+		await observer.publish(running);
+		const pending = observer.publish(running);
+		try {
+			await executed.promise;
+			if (reason === "shutdown") observer.close();
+			await expect(pending).rejects.toHaveProperty(
+				"name",
+				reason === "shutdown" ? "AbortError" : "TimeoutError",
+			);
+			deliver.resolve();
+			await settled.promise;
+			expect(
+				await readSessionRecoveryWriterObservationsV1(
+					ordinary,
+					[identity.podUid],
+					cutoff,
+				),
+			).toEqual([]);
+			const [row] = await ordinary<{ sequence: string }[]>`
+				select sequence::text from platform.session_recovery_writer_observations
+				where pod_uid = ${identity.podUid}`;
+			expect(row?.sequence).toBe("1");
+		} finally {
+			observer.close();
+			deliver.resolve();
+			await pending.catch(() => {});
+		}
+	},
+	10_000,
+);
+
+it("keeps an acknowledged P2 as an interval after process loss and stops relying on it once the exit is known", async () => {
+	const identity = writer();
+	const publish = `
+		import postgres from "postgres";
+		import { createSessionRecoveryWriterObserverV1 } from ${JSON.stringify(new URL("./session-recovery-writer-observations.ts", import.meta.url).href)};
+		const sql = postgres(process.env.TEST_RECOVERY_DATABASE);
+		const observer = createSessionRecoveryWriterObserverV1(sql, ${JSON.stringify(identity)});
+		process.once("message", async () => {
+			await observer.publish(() => ({ accepting: true, continuing: false }));
+			await observer.publish(() => ({ accepting: true, continuing: false }));
+			process.send("committed");
+		});
+		process.send("ready");
+	`;
+	const child = spawn(
+		process.execPath,
+		["--input-type=module", "--eval", publish],
+		{
+			env: { ...process.env, TEST_RECOVERY_DATABASE: ordinaryUrl.toString() },
+			stdio: ["ignore", "ignore", "inherit", "ipc"],
+		},
+	);
+	const exited = once(child, "exit");
+	const initialPoll = Promise.withResolvers<void>();
+	const finalRead = Promise.withResolvers<void>();
+	const openSnapshot = Promise.withResolvers<void>();
+	const client = new Proxy(sql, {
+		get(target, key, receiver) {
+			if (key !== "begin") return Reflect.get(target, key, receiver);
+			return new Proxy(target.begin, {
+				async apply(begin, context, args) {
+					if (args[0] === "read only") initialPoll.resolve();
+					if (args[0] === "isolation level repeatable read read only") {
+						finalRead.resolve();
+						await openSnapshot.promise;
+					}
+					return Reflect.apply(begin, context, args);
+				},
+			});
+		},
+	});
+	const binding = {
+		compute: "eci" as const,
+		sourceSha: "b".repeat(40),
+		resourceConfigurationHash: "a".repeat(64),
+		imageDigest: `sha256:${"c".repeat(64)}`,
+	};
+	const installation: SessionRecoveryInstallationV1 = {
+		configurationSha256: "d".repeat(64),
+		observedAt: new Date().toISOString(),
+		deploymentIdentity:
+			"system:serviceaccount:agent-infra-deployer:production-deployer",
+		clusterUid: randomUUID(),
+		namespaceUid: randomUUID(),
+		deployed: {
+			revision: 1,
+			sourceSha: binding.sourceSha,
+			receiptSha256: "b".repeat(64),
+		},
+		historyComplete: true,
+		history: [],
+		scopes: [],
+	};
+	const pod = { ...identity, sha256: "c".repeat(64), admissions: [] };
+	const read = (
+		reader: ReturnType<typeof createPostgresSessionComputeRecoveryReaderV1>,
+	) =>
+		reader.read([binding], installation, {
+			pods: [pod],
+			future: [pod],
+			fenced: [binding],
+		});
+	let pending: ReturnType<typeof read> | undefined;
+	try {
+		const [ready] = await once(child, "message", {
+			signal: AbortSignal.timeout(3_000),
+		});
+		expect(ready).toBe("ready");
+		pending = read(createPostgresSessionComputeRecoveryReaderV1(client));
+		void pending.catch(() => {});
+		await initialPoll.promise;
+		const published = once(child, "message", {
+			signal: AbortSignal.timeout(3_000),
+		});
+		child.send("publish");
+		const [committed] = await published;
+		expect(committed).toBe("committed");
+		await finalRead.promise;
+		expect(child.kill("SIGKILL")).toBe(true);
+		expect(await exited).toEqual([null, "SIGKILL"]);
+		openSnapshot.resolve();
+		const bounded = await pending;
+		expect(bounded.bindings[0]).toMatchObject({
+			allocation: "absent",
+			writer: "absent",
+		});
+		expect(bounded.writerObservedFrom).toBeDefined();
+		expect(bounded.writerObservedThrough).toBeDefined();
+		expect(Date.parse(bounded.writerObservedFrom ?? "")).toBeLessThan(
+			Date.parse(bounded.writerObservedThrough ?? ""),
+		);
+		expect(Date.parse(bounded.writerObservedThrough ?? "")).toBeLessThanOrEqual(
+			Date.parse(bounded.observedAt),
+		);
+
+		const reader = createPostgresSessionComputeRecoveryReaderV1(sql);
+		// The protected reader excludes the known exited Pod and has no full fence.
+		const knownExit = await reader.read([binding], installation, {
+			pods: [],
+			future: [pod],
+			fenced: [],
+		});
+		expect(knownExit).not.toHaveProperty("writerObservedFrom");
+		expect(knownExit.bindings[0]).toMatchObject({
+			allocation: "absent",
+			writer: "unknown",
+		});
+		const later = await read(reader);
+		expect(later).not.toHaveProperty("writerObservedFrom");
+		expect(later.bindings[0]).toMatchObject({
+			allocation: "absent",
+			writer: "unknown",
+		});
+	} finally {
+		openSnapshot.resolve();
+		if (child.exitCode === null && child.signalCode === null)
+			child.kill("SIGKILL");
+		await Promise.allSettled([exited, pending]);
 	}
 }, 15_000);
 

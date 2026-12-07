@@ -4,7 +4,10 @@ import {
 	type WorkspaceCheckpointPodProfileV1,
 	workspaceCheckpointLimitBytesV1,
 } from "@agent-infra/contracts/files";
-import { ConversationProjectionV1Schema } from "@agent-infra/contracts/pilot";
+import {
+	ConversationProjectionV1Schema,
+	type SessionRecoveryInstallationV1,
+} from "@agent-infra/contracts/pilot";
 import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import {
 	createFakeModelCatalogAdapterV1,
@@ -51,7 +54,10 @@ import {
 	sessionSandboxDeploymentTokenFixture,
 	sessionSandboxRuntimeAuthFixture,
 } from "../../../apps/platform-worker/src/test-support/session-sandbox-v4.js";
-import { workloadResourceConfigurationHashV1 } from "../../../apps/platform-worker/src/workload-runtime.js";
+import {
+	sessionRecoveryConversationAdmissionsV1,
+	workloadResourceConfigurationHashV1,
+} from "../../../apps/platform-worker/src/workload-runtime.js";
 import { workloadSkillFixtureV1 } from "../../../tests/fixtures/workload-skill.js";
 import { catalogFixture } from "../../model-catalog/src/catalog.fixture.js";
 import { PostgresAgentConfigurationQueryV1 } from "./agent-configuration.query.js";
@@ -62,7 +68,11 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
-import { readSessionRecoveryWriterObservationsV1 } from "./session-recovery-writer-observations.js";
+import { createPostgresSessionComputeRecoveryReaderV1 } from "./session-compute-recovery.js";
+import {
+	readSessionRecoveryWriterObservationsV1,
+	startSessionRecoveryWriterObservationV1,
+} from "./session-recovery-writer-observations.js";
 import { persistSessionRestartFixture } from "./session-sandbox.fixture.js";
 import { requestSessionSandboxResume } from "./session-sandbox.js";
 import {
@@ -3476,6 +3486,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 		]);
 	});
 	it("proves a reserve writer only when the current Agent and refill budget allow real work", async () => {
+		const { standardTemplateBinding } = await seedReserveAgent();
 		const profile = config.profiles[0]!;
 		const enabled = { ...config, profiles: [{ ...profile, minimum: 1 }] };
 		const exhausted = {
@@ -3493,6 +3504,9 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					imageDigest: profile.imageDigest,
 					accepting: true,
 					workload,
+					templateBindingSha256s: [
+						sessionSandboxReserveDigestV1(["agent", standardTemplateBinding]),
+					],
 					independentCodexExecutor: false,
 					leaseOwner: owner,
 				}),
@@ -3516,6 +3530,209 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 		});
 		expect(await reserves(exhausted).list()).toHaveLength(0);
 	});
+
+	it("matches the actual reserve adapter's full Agent template binding before proving a refill writer", async () => {
+		const repository = "registry.example.test/runtime/pi";
+		const policy = {
+			...workloadTestPolicy,
+			namespace: config.namespace,
+			imageRepository: repository,
+			runtimeAuth: sessionSandboxRuntimeAuthFixture,
+		};
+		const hash = workloadResourceConfigurationHashV1(policy);
+		const projection = await seedReserveAgent(
+			"claude",
+			false,
+			false,
+			repository,
+			hash,
+		);
+		const [base] = config.profiles;
+		if (!base) throw new Error("Missing reserve configuration");
+		const cost = {
+			cpuMillis: 100,
+			memoryBytes: 128 * 1024 ** 2,
+			storageBytes: 64 * 1024 ** 2,
+		};
+		const configuration = {
+			...config,
+			totalBudget: cost,
+			resourceCosts: [{ resourceConfigurationHash: hash, resources: cost }],
+			profiles: [
+				{
+					...base,
+					templateId: "claude",
+					resourceConfigurationHash: hash,
+					resources: cost,
+					minimum: 1,
+				},
+			],
+		};
+		const store = reserves(configuration);
+		await store.applyConfiguration();
+		const cluster = fakeKubernetesApi();
+		const matches = projection.standardTemplateBinding;
+		const adapter = (binding: typeof matches) =>
+			createSessionSandboxReserveAdapterV1({
+				workload: {
+					policy,
+					client: { ...cluster.client, namespace: policy.namespace },
+					templateModelBindings: [binding],
+				},
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			});
+		const matching = adapter(matches);
+		const drifted = adapter({
+			...matches,
+			imageRepository: repository + "-other",
+		});
+		const read = (candidate: typeof matching) =>
+			sql.begin("isolation level repeatable read read only", (tx) =>
+				readRecoveryReserveWriterV1(tx, {
+					namespace: configuration.namespace,
+					configurationSha256: sessionSandboxReserveDigestV1(configuration),
+					resourceHash: hash,
+					imageDigest,
+					accepting: true,
+					leaseOwner: randomUUID(),
+					...candidate.recoveryPolicy,
+					templateBindingSha256s: candidate.recoveryTemplateBindings?.([
+						"agent",
+					]),
+				}),
+			);
+		expect(await read(matching)).toMatchObject({ kind: "refill" });
+		expect(await read(drifted)).toBeUndefined();
+		const id = await store.prepare("agent");
+		if (!id) throw new Error("Expected reserve");
+		const claim = await store.claimLease({
+			sandboxId: id,
+			workerId: randomUUID(),
+			leaseDurationMs: 30_000,
+		});
+		if (!claim) throw new Error("Expected reserve claim");
+		await expect(matching.render(claim)).resolves.not.toHaveLength(0);
+		await expect(drifted.render(claim)).rejects.toThrow();
+	});
+
+	it("only promotes a cold admission when the real due work passes capacity and principal gates", async () => {
+		const policy = { ...workloadTestPolicy, namespace: "agent-infra" };
+		const resourceConfigurationHash =
+			workloadResourceConfigurationHashV1(policy);
+		const projection = await seedReserveAgent(
+			"codex",
+			false,
+			false,
+			undefined,
+			resourceConfigurationHash,
+		);
+		const capacity = {
+			schemaVersion: 1 as const,
+			imageDigest,
+			resourceProfileRef: policy.resourceProfileRef,
+			resourceConfigurationHash,
+			maximumConcurrentExecutions: 8,
+			conformanceEvidenceHash: "c".repeat(64),
+		};
+		const workload = {
+			policy,
+			executionCapacityProfiles: [capacity],
+			templateModelBindings: [projection.standardTemplateBinding],
+		};
+		const binding = {
+			compute: "eci" as const,
+			sourceSha: "d".repeat(40),
+			imageDigest,
+			resourceConfigurationHash,
+		};
+		const podUid = randomUUID();
+		const configurationSha256 = "e".repeat(64);
+		const receipt = {
+			revision: 1,
+			sourceSha: binding.sourceSha,
+			receiptSha256: "f".repeat(64),
+		};
+		const installation: SessionRecoveryInstallationV1 = {
+			configurationSha256: "d".repeat(64),
+			observedAt: new Date().toISOString(),
+			deploymentIdentity:
+				"system:serviceaccount:agent-infra-deployer:production-deployer",
+			clusterUid: randomUUID(),
+			namespaceUid: randomUUID(),
+			deployed: receipt,
+			historyComplete: true,
+			history: [
+				{
+					...binding,
+					releaseReceiptSha256: receipt.receiptSha256,
+					capacityEvidenceSha256: capacity.conformanceEvidenceHash,
+					templateAdoptionSha256: "1".repeat(64),
+				},
+			],
+			scopes: [],
+		};
+		let conversationAdmissions =
+			sessionRecoveryConversationAdmissionsV1(workload);
+		const close = startSessionRecoveryWriterObservationV1(
+			sql,
+			{
+				component: "platform-worker",
+				podUid,
+				configurationSha256,
+				leaseOwner: randomUUID(),
+			},
+			() => ({ accepting: true, continuing: false, conversationAdmissions }),
+		);
+		const reader = createPostgresSessionComputeRecoveryReaderV1(sql, directory);
+		const read = async () =>
+			(
+				await reader.read([binding], installation, {
+					pods: [
+						{
+							podUid,
+							configurationSha256,
+							sha256: configurationSha256,
+							component: "platform-worker",
+							admissions: [binding],
+						},
+					],
+					future: [],
+					fenced: [],
+				})
+			).bindings[0];
+		try {
+			expect(await read()).toMatchObject({
+				allocation: "absent",
+				writer: "unknown",
+			});
+			expect(await create(execution(null))).toMatchObject({
+				outcome: "accepted",
+			});
+			expect(await read()).toMatchObject({
+				allocation: "absent",
+				writer: "present",
+			});
+			conversationAdmissions = sessionRecoveryConversationAdmissionsV1({
+				...workload,
+				executionCapacityProfiles: [
+					{ ...capacity, conformanceEvidenceHash: "0".repeat(64) },
+				],
+			});
+			expect(await read()).toMatchObject({
+				allocation: "absent",
+				writer: "unknown",
+			});
+			conversationAdmissions =
+				sessionRecoveryConversationAdmissionsV1(workload);
+			await sql`delete from platform.agent_owners where owner_id = 'user-a'`;
+			expect(await read()).toMatchObject({
+				allocation: "absent",
+				writer: "unknown",
+			});
+		} finally {
+			await close();
+		}
+	}, 15_000);
 
 	it("withdraws a ready reserve's API writer when the Agent selects a personal Runtime", async () => {
 		const [profile] = config.profiles;
@@ -3544,6 +3761,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 	});
 
 	it("keeps a settled unknown reserve lease as a cleanup intent without positive writer evidence", async () => {
+		const { standardTemplateBinding } = await seedReserveAgent();
 		const [profile] = config.profiles;
 		if (!profile) throw new Error("Missing configured reserve profile");
 		const { sandboxId, lease } = await prepared();
@@ -3558,6 +3776,9 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					heldClaimSha256,
 					independentCodexExecutor,
 					workload: recoveryWorkload,
+					templateBindingSha256s: [
+						sessionSandboxReserveDigestV1(["agent", standardTemplateBinding]),
+					],
 					leaseOwner: lease.leaseOwner,
 				}),
 			);

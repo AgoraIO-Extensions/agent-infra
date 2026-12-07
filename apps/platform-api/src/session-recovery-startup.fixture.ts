@@ -292,7 +292,17 @@ export async function createStartupRecoveryFixture(
 	}));
 	const pods = replicaSets.map((replicaSet, index) => ({
 		kind: "Pod",
-		status: { phase: "Running" },
+		status: {
+			phase: "Running",
+			containerStatuses: [
+				{
+					name: components[index],
+					containerID: "containerd://original-container",
+					restartCount: 0,
+					state: { running: { startedAt: instant(-9_000) } },
+				},
+			],
+		},
 		spec: replicaSet.spec.template.spec,
 		metadata: {
 			...replicaSet.metadata,

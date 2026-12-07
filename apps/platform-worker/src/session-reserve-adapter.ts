@@ -158,6 +158,15 @@ function resourceIdentity(object: KubernetesObject): {
 	};
 }
 
+function reserveTemplateBindingSha256s(
+	options: SessionSandboxReserveAdapterOptionsV1,
+	agentId: string,
+) {
+	return workerTemplateBindingsForAgentV1(options.workload, agentId).map(
+		(binding) => sessionSandboxReserveDigestV1([agentId, binding]),
+	);
+}
+
 function reserveResourceInput(
 	options: SessionSandboxReserveAdapterOptionsV1,
 	claim: SessionSandboxReserveObservationV1,
@@ -207,10 +216,8 @@ function reserveResourceInput(
 		sessionSandboxReserveDigestV1(projection) !==
 			claim.profile.modelProjectionDigest ||
 		template.imageDigest !== deployment.imageDigest ||
-		!workerTemplateBindingsForAgentV1(options.workload, claim.agentId).some(
-			(item) =>
-				sessionSandboxReserveDigestV1(item) ===
-				sessionSandboxReserveDigestV1(template),
+		!reserveTemplateBindingSha256s(options, claim.agentId).includes(
+			sessionSandboxReserveDigestV1([claim.agentId, template]),
 		)
 	)
 		throw new WorkloadKubernetesError("policy");
@@ -516,6 +523,10 @@ function assembleReserveAdapter(
 	return {
 		...(executor ? { executor } : {}),
 		...(!preparation && {
+			recoveryTemplateBindings: (agentIds: readonly string[]) =>
+				agentIds.flatMap((agentId) =>
+					reserveTemplateBindingSha256s(options, agentId),
+				),
 			recoveryPolicy: {
 				independentCodexExecutor:
 					options.workload.policy.codexSessionExecutor !== undefined,

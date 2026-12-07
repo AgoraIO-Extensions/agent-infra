@@ -913,7 +913,7 @@ it("uses native current and rolling writer readback with an independently instal
 		await nativeEvidence("plan", false, planSha256, rolled);
 		expect(await states({ ...request, writerReadback: rolled })).toEqual([
 			"absent",
-			"present",
+			"unknown",
 		]);
 		const unresolved = readback([
 			api,

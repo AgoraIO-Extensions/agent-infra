@@ -7,8 +7,10 @@ import {
 	type SessionRecoveryRetainedCapacityV1,
 	sameSessionRecoveryBindingV1,
 } from "@agent-infra/contracts/pilot";
+import { validateRuntimeModelProjectionV4 } from "@agent-infra/model-catalog";
 import {
 	sessionRecoveryClaimSha256V1,
+	sessionSandboxReserveDigestV1,
 	type TaskUserDirectoryV1,
 } from "@agent-infra/platform-core";
 import type postgres from "./observed-postgres.js";
@@ -43,6 +45,7 @@ type WriterReadback = {
 		podUid: string;
 		configurationSha256: string;
 		admissions: readonly SessionRecoveryBindingV1[];
+		possibleAdmissions?: readonly SessionRecoveryBindingV1[];
 		reserveAdmissions?: readonly SessionRecoveryBindingV1[];
 		reserveConfigurationSha256?: string;
 		retainedCapacity?: readonly SessionRecoveryRetainedCapacityV1[];
@@ -69,7 +72,7 @@ type PolicyFact = {
 	allocation: boolean;
 	intent: boolean;
 	claim_item: string | null;
-	claim_state: "due" | "owned" | null;
+	claim_state: "due" | "owned" | "new" | null;
 	claim_owner: string | null;
 };
 
@@ -268,7 +271,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 									),
 								)
 							: [];
-						const activeReserveAdmissions: SessionRecoveryBindingV1[] = [];
+						const activeAdmissions: SessionRecoveryBindingV1[] = [];
 						const reserveEvidence: unknown[] = [];
 						for (const {
 							config,
@@ -296,6 +299,8 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 										independentCodexExecutor:
 											reserveState?.independentCodexExecutor,
 										workload: reserveState?.workload,
+										templateBindingSha256s:
+											reserveState?.templateBindingSha256s,
 										leaseOwner,
 										workspaceCheckpointProfile,
 										directory: directory && {
@@ -306,35 +311,13 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 								);
 								if (credible) {
 									reserveEvidence.push({ podUid, ...credible });
-									activeReserveAdmissions.push(binding);
+									activeAdmissions.push(binding);
 								}
 							}
 						}
-						const confirmedWriters: VerifiedWriters = {
-							admissions: [
-								...activeReserveAdmissions,
-								...active.flatMap((observer) =>
-									observer.accepting ? observer.config.admissions : [],
-								),
-							],
-							fenced:
-								active.length === uids.length &&
-								active.every(
-									(observer) => observer.accepting || observer.continuing,
-								) &&
-								writers.future.every((expected) =>
-									active.some(
-										({ config }) =>
-											config.component === expected.component &&
-											config.sha256 === expected.sha256,
-									),
-								)
-									? writers.fenced
-									: [],
-						};
 						const facts = await run(tx<PolicyFact[]>`
 					with new_cold as (
-						select a.conversation_id
+						select a.conversation_id, a.agent_id, o.id, o.status, o.available_at
 						from platform.session_sandbox_allocations a join platform.outbox_items o
 							on o.scope_type = 'conversation' and o.scope_id = a.conversation_id
 							and o.operation = 'conversation.sandbox.reconcile.v1'
@@ -391,6 +374,20 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 							and not exists(select 1 from permanently_reclaimed p where p.conversation_id = o.scope_id)
 							and not exists(select 1 from new_cold n where n.conversation_id = o.scope_id)
 					), policies as (
+						select n.id, n.status::text as version,
+							jsonb_build_object(
+								'namespace', 'agent-infra',
+								'resourceConfigurationHash', w.state#>>'{verified,executionCapacity,resourceConfigurationHash}',
+								'imageDigest', w.state#>>'{verified,executionCapacity,imageDigest}') as policy,
+							false as bound, false as allocation, false as intent, n.id as claim_item,
+							'new'::text as claim_state, null::text as claim_owner
+						from new_cold n join platform.workload_reconciliations w on w.agent_id = n.agent_id
+						where n.available_at <= transaction_timestamp()
+							and w.state#>>'{verified,executionCapacity,resourceConfigurationHash}' =
+								any(${bindings.map((entry) => entry.resourceConfigurationHash)}::text[])
+							and w.state#>>'{verified,executionCapacity,imageDigest}' =
+								any(${bindings.map((entry) => entry.imageDigest)}::text[])
+						union all
 						select a.sandbox_id as id, concat_ws(':', a.status, a.desired_state, a.session_generation, a.resource_fence) as version,
 							a.resource_policy as policy,
 							a.resource_fence > 0 as bound,
@@ -476,15 +473,23 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 						const candidates = facts.filter(
 							(fact) =>
 								fact.claim_item &&
-								fact.bound &&
+								(fact.bound || fact.claim_state === "new") &&
 								fact.namespace === "agent-infra",
 						);
 						for (const fact of candidates.slice(0, 48)) {
 							signal?.throwIfAborted();
 							if (!fact.claim_item || !fact.resource_hash) continue;
+							const cold = fact.claim_state === "new";
 							for (const worker of workers) {
+								const selected = (
+									worker.config.possibleAdmissions ?? worker.config.admissions
+								).filter(
+									(binding) =>
+										binding.resourceConfigurationHash === fact.resource_hash &&
+										binding.imageDigest === fact.image_digest,
+								);
 								const selector =
-									fact.claim_state === "due" && worker.accepting
+									(fact.claim_state === "due" || cold) && worker.accepting
 										? { mode: "due" as const }
 										: fact.claim_state === "owned" &&
 												worker.continuing &&
@@ -499,13 +504,50 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 												fact.resource_hash &&
 											capacity.imageDigest === fact.image_digest,
 									) ?? [];
-								if (!selector || !retained.length) continue;
+								if (
+									!selector ||
+									(cold
+										? selected.length === 0 || !worker.conversationAdmissions
+										: retained.length === 0)
+								)
+									continue;
 								const current = await readSessionSandboxPreparationClaimV1(
 									tx,
 									fact.claim_item,
 									{
 										namespace: "agent-infra",
 										resourceConfigurationHash: "",
+										selectedCapacityCurrent: (state) => {
+											const proof = worker.conversationAdmissions;
+											const verified = state.verified;
+											const capacity = verified?.executionCapacity;
+											if (
+												!cold ||
+												!proof ||
+												!verified ||
+												!capacity ||
+												verified.configuration.source.kind !== "standard"
+											)
+												return false;
+											try {
+												const model = validateRuntimeModelProjectionV4(
+													verified.modelProjection,
+													verified.configuration,
+												);
+												const catalog =
+													proof.scoped[
+														sessionSandboxReserveDigestV1(state.agentId)
+													] ?? proof.defaults;
+												return catalog.includes(
+													sessionSandboxReserveDigestV1([
+														capacity,
+														model.standardTemplateBinding,
+													]),
+												);
+											} catch {
+												return false;
+											}
+										},
 										retainedCapacityCurrent: (hash, verified) =>
 											retained.some(
 												(capacity) =>
@@ -539,6 +581,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 										fact.resource_hash &&
 									current.policy.imageDigest === fact.image_digest
 								) {
+									if (cold) activeAdmissions.push(...selected);
 									confirmedClaims.set(fact.claim_item, [
 										selector.mode,
 										worker.processId,
@@ -553,6 +596,23 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 								}
 							}
 						}
+						const confirmedWriters: VerifiedWriters = {
+							admissions: activeAdmissions,
+							fenced:
+								active.length === uids.length &&
+								active.every(
+									(observer) => observer.accepting || observer.continuing,
+								) &&
+								writers.future.every((expected) =>
+									active.some(
+										({ config }) =>
+											config.component === expected.component &&
+											config.sha256 === expected.sha256,
+									),
+								)
+									? writers.fenced
+									: [],
+						};
 						const projections = bindings.map((binding) =>
 							project(
 								binding,
@@ -587,6 +647,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 												config: _config,
 												reserveState: _reserveState,
 												conversationClaims: _claims,
+												conversationAdmissions: _admissions,
 												...stable
 											}) => ({
 												...stable,

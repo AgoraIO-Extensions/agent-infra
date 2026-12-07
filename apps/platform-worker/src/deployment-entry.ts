@@ -116,6 +116,7 @@ import {
 import {
 	createSessionSandboxWorkerPolicyV1,
 	createWorkloadReadinessLedgerV1,
+	sessionRecoveryConversationAdmissionsV1,
 	workloadResourceConfigurationHashV1,
 } from "./workload-runtime.js";
 
@@ -1536,6 +1537,8 @@ async function createPreparedOwning(
 						? sessionSandboxReserveDigestV1(sessionSandboxReserves)
 						: null,
 				}),
+			sessionRecoveryConversationAdmissions:
+				sessionRecoveryConversationAdmissionsV1(workload),
 			sessionRecoveryScopedConfigurationSha256:
 				sessionRecoveryScopedWriterConfigurationSha256V1(
 					new Map(

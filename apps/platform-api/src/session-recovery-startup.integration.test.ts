@@ -593,10 +593,8 @@ export const workloadInput = {
 				if (!sandboxId)
 					throw new Error("Fixture Agent did not qualify for a reserve");
 				const errors: string[] = [];
-				const deployedWorker = spawn(
-					process.execPath,
-					[join(workerDist, "index.mjs")],
-					{
+				const startWorker = () =>
+					spawn(process.execPath, [join(workerDist, "index.mjs")], {
 						env: {
 							...process.env,
 							...work.environment,
@@ -611,8 +609,8 @@ export const workloadInput = {
 							PORT: "0",
 						},
 						stdio: ["ignore", "ignore", "pipe"],
-					},
-				);
+					});
+				const deployedWorker = startWorker();
 				worker = deployedWorker;
 				deployedWorker.stderr?.on("data", (value) => {
 					if (errors.length < 8) errors.push(String(value));
@@ -661,7 +659,7 @@ export const workloadInput = {
 					]),
 				).toEqual([
 					["absent", "absent"],
-					["absent", "present"],
+					["absent", "unknown"],
 					["absent", "unknown"],
 				]);
 				releaseRead.resolve();
@@ -671,6 +669,7 @@ export const workloadInput = {
 						throw new Error("Reserve never sent the actual CREATE");
 					}),
 				]);
+				const exited = once(deployedWorker, "exit");
 				expect(deployedWorker.kill("SIGTERM")).toBe(true);
 				await vi.waitFor(
 					async () => {
@@ -709,6 +708,47 @@ export const workloadInput = {
 					},
 					{ timeout: 5_000, interval: 100 },
 				);
+				const [original] = await pg<
+					{ process_id: string; store_id: string; lease_owner: string }[]
+				>`
+					select process_id, store_id, lease_owner from platform.session_recovery_writer_observations
+					where pod_uid = ${workerPod}`;
+				if (!original) throw new Error("Missing original Worker attestation");
+				await exited;
+				const replacement = startWorker();
+				worker = replacement;
+				replacement.stderr?.on("data", (value) => {
+					if (errors.length < 16) errors.push(String(value));
+				});
+				// The protected readback supplied with every request keeps the original
+				// container status. Only the database witness changes on this Pod UID.
+				await vi.waitFor(
+					async () => {
+						const [row] = await pg<
+							{ process_id: string; store_id: string; lease_owner: string }[]
+						>`
+						select process_id, store_id, lease_owner
+						from platform.session_recovery_writer_observations
+						where pod_uid = ${workerPod} and store_id <> ${original.store_id}
+							and sequence >= 2 and accepting`;
+						expect(row, errors.join("").slice(0, 2000)).toBeDefined();
+						expect(row?.process_id).not.toBe(original.process_id);
+						expect(row?.lease_owner).not.toBe(original.lease_owner);
+					},
+					{ timeout: 10_000, interval: 100 },
+				);
+				const afterRestart = await post();
+				expect(afterRestart.status, afterRestart.body).toBe(200);
+				const recovered = SessionRecoveryProjectionV1Schema.parse(
+					JSON.parse(afterRestart.body),
+				);
+				expect(recovered.observationSha256).not.toBe(
+					draining.observationSha256,
+				);
+				expect(recovered.bindings[0]).toMatchObject({
+					allocation: "absent",
+					writer: "absent",
+				});
 			},
 			fixture,
 		);

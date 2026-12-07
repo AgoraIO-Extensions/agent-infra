@@ -3764,6 +3764,7 @@ describe("published Relay authority migration", () => {
 					"accepting",
 					"continuing",
 					"conversation_claims",
+					"conversation_admissions",
 					"reserve_state",
 					"sequence",
 					"last_at",

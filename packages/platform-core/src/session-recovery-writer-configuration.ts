@@ -9,12 +9,18 @@ export type SessionRecoveryWriterTemplateV1 = {
 	readonly transport?: string;
 };
 
+export type SessionRecoveryConversationAdmissionsV1 = {
+	readonly defaults: readonly string[];
+	readonly scoped: Readonly<Record<string, readonly string[]>>;
+};
+
 export type SessionRecoveryReserveWriterStateV1 = {
 	accepting: boolean;
 	heldClaimSha256?: string;
 	createAttemptSha256?: string;
 	independentCodexExecutor?: boolean;
 	workload?: SessionSandboxReserveWorkloadV1;
+	templateBindingSha256s?: readonly string[];
 };
 
 /** Match a live loop to the exact delivery without persisting its raw resource ID. */

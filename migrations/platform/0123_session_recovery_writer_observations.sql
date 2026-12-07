@@ -10,6 +10,7 @@ CREATE TABLE "platform"."session_recovery_writer_observations" (
 	"accepting" boolean NOT NULL,
 	"continuing" boolean NOT NULL,
 	"conversation_claims" text[],
+	"conversation_admissions" jsonb,
 	"reserve_state" jsonb,
 	"sequence" bigint DEFAULT 1 NOT NULL,
 	"last_at" timestamp with time zone NOT NULL,

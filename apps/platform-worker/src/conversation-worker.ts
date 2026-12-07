@@ -15,6 +15,7 @@ import {
 	createConversationDispatchUseCaseV1,
 	createConversationEventUseCaseV1,
 	parseConversationPersistedEventPayloadV1,
+	type SessionRecoveryConversationAdmissionsV1,
 	type SessionRecoveryReserveWriterStateV1,
 	type SessionSandboxDeletionProgressV1,
 	type SessionSandboxObservationV1,
@@ -79,6 +80,7 @@ export interface PlatformConversationWorkerOptionsV2
 		typeof openPostgresConversationDispatchStoreV1
 	>;
 	readonly sessionRecoveryConfigurationSha256?: string;
+	readonly sessionRecoveryConversationAdmissions?: SessionRecoveryConversationAdmissionsV1;
 	readonly sessionRecoveryScopedConfigurationSha256?: string;
 	readonly readSessionRecoveryReserveState?: () =>
 		| SessionRecoveryReserveWriterStateV1
@@ -1472,6 +1474,8 @@ export function createPlatformConversationWorkerV2(
 						accepting: !signal.aborted,
 						continuing: sandboxClaims.size > 0,
 						conversationClaims: [...sandboxClaims.values()].sort(),
+						conversationAdmissions:
+							options.sessionRecoveryConversationAdmissions,
 						reserveState: options.readSessionRecoveryReserveState?.(),
 					}),
 				);

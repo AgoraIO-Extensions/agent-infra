@@ -93,6 +93,7 @@ export interface SessionReserveExecutorAdapterV1 {
 }
 /** The adapter verifies current resource ownership/spec and never retries mutations. */
 export interface SessionReserveAdapterV1 {
+	readonly recoveryTemplateBindings?: (agentIds: readonly string[]) => string[];
 	readonly recoveryPolicy?: Pick<
 		SessionRecoveryReserveWriterStateV1,
 		"independentCodexExecutor" | "workload"
@@ -1170,7 +1171,14 @@ export function createPlatformSessionReserveWorkerV1(options: {
 	function start() {
 		if (stopped || started) return;
 		started = true;
+		const bindings = options.connectRecoveryState
+			? adapter.recoveryTemplateBindings?.(
+					configuration.profiles.map(({ agentId }) => agentId),
+				)
+			: undefined;
 		options.connectRecoveryState?.(() => ({
+			templateBindingSha256s:
+				bindings && bindings.length <= 512 ? bindings : undefined,
 			accepting: !stopped && configurationApplied && configuration.enabled,
 			heldClaimSha256,
 			createAttemptSha256,

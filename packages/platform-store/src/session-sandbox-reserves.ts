@@ -1099,6 +1099,7 @@ export async function readRecoveryReserveWriterV1(
 		createAttemptSha256?: string;
 		independentCodexExecutor?: boolean;
 		workload?: SessionSandboxReserveWorkloadV1;
+		templateBindingSha256s?: readonly string[];
 		leaseOwner: string | null;
 		workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 		directory?: TaskUserDirectoryV1;
@@ -1174,6 +1175,12 @@ export async function readRecoveryReserveWriterV1(
 		}
 		if (
 			!input.workload ||
+			!input.templateBindingSha256s?.includes(
+				sessionSandboxReserveDigestV1([
+					profile.agentId,
+					current.modelProjection.standardTemplateBinding,
+				]),
+			) ||
 			!standardSessionSandboxReserveFitsWorkloadV1(
 				current.profile,
 				input.workload,
