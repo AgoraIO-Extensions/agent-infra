@@ -31,7 +31,7 @@ import {
 import { getRequestListener, serve } from "@hono/node-server";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import postgres from "postgres";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 import { ZipFile } from "yazl";
 import {
 	readSessionComputeRecoveryV1,
@@ -297,8 +297,11 @@ beforeAll(async () => {
 		await transaction.close();
 	};
 	location = `http://127.0.0.1:${await listening.promise}${sessionComputeRecoveryPathV1}`;
-	await nativeEvidence("plan");
 }, 60_000);
+
+beforeEach(async () => {
+	await nativeEvidence("plan");
+});
 
 afterAll(async () => {
 	await close?.();
@@ -646,7 +649,6 @@ it("binds the signed request to the installed scope and native Plan/Apply eviden
 
 it("checks the original final ZIP64 Plan, approval scope and projection against current facts", async () => {
 	await install();
-	await nativeEvidence("plan");
 	const projected = await call();
 	expect(projected.status).toBe(200);
 	const final = {
@@ -867,7 +869,6 @@ it("checks the original final ZIP64 Plan, approval scope and projection against 
 	expect((await call(changedConclusion, { check_run_id: "212" })).status).toBe(
 		503,
 	);
-	await nativeEvidence("plan");
 }, 15_000);
 
 it("rejects a natively registered and signed plan outside the installed target or approval scope", async () => {
@@ -892,7 +893,6 @@ it("rejects a natively registered and signed plan outside the installed target o
 		);
 		expect((await call(registeredQuery)).status).toBe(403);
 	}
-	await nativeEvidence("plan");
 });
 
 it("reads the deployment-pinned installation material and leaves writer unknown without a live fence", async () => {
@@ -949,11 +949,19 @@ async function applyAtNativeHandoff(
 	archive.addBuffer(Buffer.from(planned.body), planned.entry);
 	archive.end();
 	const bytes = await content;
-	const planCompletedAt = Math.floor(Date.now() / 1_000) * 1_000;
+	const planCompletedAt =
+		Math.floor(Date.parse(projection.observedAt) / 1_000) * 1_000;
 	const planCompleted = new Date(planCompletedAt).toISOString();
 	const applyStart = planCompletedAt + 1_000;
-	await delay(Math.max(0, applyStart - Date.now()));
-	const writerReadback = freshReadback();
+	const signal = AbortSignal.timeout(2_000);
+	let writerReadback: SessionRecoveryWriterReadbackV1;
+	// A timer can fire before the recorded Apply second. Check the sample itself.
+	for (;;) {
+		writerReadback = freshReadback();
+		const remaining = applyStart - Date.parse(writerReadback.observedAt);
+		if (remaining <= 0) break;
+		await delay(remaining, undefined, { signal });
+	}
 	const finalPlanArchive = bytes.toString("base64");
 	const apply = SessionRecoveryRequestV1Schema.parse({
 		...query,
@@ -1070,9 +1078,10 @@ it("uses native current and rolling writer readback with an independently instal
 	await installWriters();
 	const readback = (
 		live: SessionRecoveryWriterReadbackV1["live"],
+		observedAt = new Date().toISOString(),
 	): SessionRecoveryWriterReadbackV1 =>
 		SessionRecoveryWriterReadbackV1Schema.parse({
-			observedAt: new Date().toISOString(),
+			observedAt,
 			boundarySha256: "f".repeat(64),
 			clusterUid: plan.clusterUid,
 			namespaceUid: plan.namespaceUid,
@@ -1122,9 +1131,16 @@ it("uses native current and rolling writer readback with an independently instal
 		]);
 		expect((await call(planQuery)).status).toBe(403);
 
-		const sameSecond = await applyAtNativeHandoff(planQuery, idle, () =>
-			readback([api, worker]),
-		);
+		const lastMillisecondOfPlan = new Date(idle.observedAt);
+		lastMillisecondOfPlan.setUTCMilliseconds(999);
+		// Simulate the first writer sample arriving a millisecond before Apply.
+		let earlyObservation: string | undefined =
+			lastMillisecondOfPlan.toISOString();
+		const sameSecond = await applyAtNativeHandoff(planQuery, idle, () => {
+			const value = readback([api, worker], earlyObservation);
+			earlyObservation = undefined;
+			return value;
+		});
 		const applyClaims = { check_run_id: "212" };
 		const applied = await call(sameSecond.apply, applyClaims);
 		expect(applied.status, await applied.text()).toBe(200);
@@ -1419,7 +1435,6 @@ it("uses native current and rolling writer readback with an independently instal
 			releaseLock.resolve();
 			await locker;
 		}
-		await nativeEvidence("plan");
 	} finally {
 		await Promise.all(observers.map((stop) => stop()));
 	}
