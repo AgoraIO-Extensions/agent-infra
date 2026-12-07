@@ -24,6 +24,13 @@ const prod = (id, command, status, conclusion) =>
 		status,
 		conclusion,
 	);
+const completedAttempt = (id, command, created, started, finished) => ({
+	...prod(id, command, "completed", "success"),
+	run_attempt: created === started ? 1 : 2,
+	created_at: `2026-12-02T${created}Z`,
+	run_started_at: `2026-12-02T${started}Z`,
+	updated_at: `2026-12-02T${finished}Z`,
+});
 
 function fakeApi({
 	production = [],
@@ -175,8 +182,8 @@ test("a successful production rollback requires a status readback", () => {
 		production: [
 			prod(25, "retirement-apply", "completed", "success"),
 			prod(24, "accept", "completed", "success"),
-			prod(23, "rollback", "completed", "success"),
-			prod(22, "deploy", "completed", "success"),
+			completedAttempt(23, "rollback", "04:00:00", "04:00:00", "04:10:00"),
+			completedAttempt(22, "deploy", "03:00:00", "03:00:00", "03:10:00"),
 		],
 		pulls: [{ number: 11, merged_at: "2026-12-02T05:20:00Z" }],
 	});
@@ -197,6 +204,58 @@ test("a successful production rollback requires a status readback", () => {
 	assert.equal(result.deployed.version, undefined);
 	assert.equal(result.deployed.sourceSha, undefined);
 	assert.deepEqual(result.undeployed, []);
+});
+
+test("production compares the executed attempts independently of run creation order", () => {
+	const deploy = completedAttempt(
+		32,
+		"deploy",
+		"04:00:00",
+		"04:00:00",
+		"04:10:00",
+	);
+	const rollback = completedAttempt(
+		31,
+		"rollback",
+		"03:00:00",
+		"05:00:00",
+		"05:10:00",
+	);
+	const sourceSha = "a".repeat(40);
+	const read = (production) =>
+		targetStatus("production", {
+			api: fakeApi({ production }),
+			receipts: {
+				read: () =>
+					JSON.stringify({ version: "v0.4.2", sourceSha, passed: true }),
+			},
+			now,
+		});
+
+	const latestRollback = read([deploy, rollback]);
+	assert.equal(latestRollback.deployed.run, 31);
+	assert.match(latestRollback.deployed.unknown, /status/);
+	assert.equal(latestRollback.deployed.sourceSha, undefined);
+	assert.ok(kinds(latestRollback).includes("status-readback:releaser"));
+
+	const latestDeploy = {
+		...deploy,
+		run_started_at: "2026-12-02T05:30:00Z",
+		updated_at: "2026-12-02T05:40:00Z",
+	};
+	assert.equal(read([latestDeploy, rollback]).deployed.sourceSha, sourceSha);
+
+	for (const uncertain of [
+		{ ...rollback, run_started_at: undefined },
+		{ ...rollback, run_started_at: deploy.run_started_at },
+		{ ...rollback, run_started_at: "2026-12-02T04:05:00Z" },
+	]) {
+		const result = read([deploy, uncertain]);
+		assert.match(result.deployed.unknown, /status/);
+		assert.equal(result.deployed.sourceSha, undefined);
+		assert.deepEqual(result.undeployed, []);
+		assert.ok(kinds(result).includes("status-readback:releaser"));
+	}
 });
 
 test("only a mirror bound to the selected publication attempt verifies a rerun", () => {

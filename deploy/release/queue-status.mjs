@@ -196,6 +196,20 @@ function deployedSource(target, run, { reader, api, logs }) {
 	}
 }
 
+function latestProductionVersionWrite(runs) {
+	if (runs.length < 2) return runs[0];
+	// The run list keeps the original creation order after a rerun. Workflow
+	// timestamps can only prove an order when the latest attempt does not overlap another.
+	const attempts = runs.map((run) => ({
+		run,
+		started: Date.parse(run.run_started_at),
+		updated: Date.parse(run.updated_at),
+	}));
+	if (attempts.some(({ started, updated }) => !(started <= updated))) return undefined;
+	const [latest, ...others] = attempts.sort((a, b) => b.started - a.started);
+	return others.every(({ updated }) => updated < latest.started) ? latest.run : undefined;
+}
+
 // targetStatus() answers "why is this target not moving": what is running or
 // queued, how the last write ended (an accept only checks a deployed version,
 // so it is not counted), which version is deployed, whether images
@@ -208,9 +222,14 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 		.filter((run) => run.status !== "completed")
 		.map((run) => ({ run: run.id, command: run.display_title.split(" | ").at(-1), state: queueState(run), minutes: Math.round((now - Date.parse(run.created_at)) / 60_000) }));
 	const last = runs.find((run) => run.status === "completed" && !/ \| accept$/.test(run.display_title));
-	const versionWrites = target === "production" ? / \| (deploy|rollback)$/ : / \| deploy$/;
-	const lastVersionWrite = runs.find((run) => run.status === "completed" && run.conclusion === "success" && versionWrites.test(run.display_title));
-	const rolledBack = lastVersionWrite?.display_title.endsWith(" | rollback");
+	const versionCommand = target === "production" ? / \| (deploy|rollback)$/ : / \| deploy$/;
+	const versionWrites = runs.filter((run) => run.status === "completed" && run.conclusion === "success" && versionCommand.test(run.display_title));
+	const lastVersionWrite = target === "production" ? latestProductionVersionWrite(versionWrites) : versionWrites[0];
+	const versionReadback = lastVersionWrite?.display_title.endsWith(" | rollback")
+		? { run: lastVersionWrite.id, unknown: `运行 ${lastVersionWrite.id} 已成功回滚，需通过 status 回读当前版本` }
+		: !lastVersionWrite && versionWrites.length > 0
+			? { unknown: "无法确认生产版本写入的执行顺序，需通过 status 回读当前版本" }
+			: null;
 	const findings = [];
 	const add = (kind, detail, owner, next) => findings.push({ kind, detail, owner, next });
 	for (const item of active) {
@@ -233,14 +252,15 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	if (images && images.mirror !== "succeeded") {
 		add("mirror", `最新发布 ${images.tag}（运行 ${images.run}）的镜像同步状态为 ${images.mirror}。`, "releaser", "镜像同步成功后再部署该版本。");
 	}
-	const undeployed = rolledBack ? [] : mergedSince(lastVersionWrite?.created_at, api);
+	if (versionReadback) {
+		add("status-readback", versionReadback.unknown, "releaser", "使用 Deploy production 的 status 回读 Helm 当前版本和源提交。");
+	}
+	const undeployed = versionReadback ? [] : mergedSince(lastVersionWrite?.created_at, api);
 	if (undeployed.length > 0 && active.length === 0) {
 		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "等 Daily 验收会话发版；紧急修复由主会话写明原因后派发布 Agent。" : "部署 main 最新提交，一次覆盖这些 PR。");
 	}
 	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
-	const deployed = rolledBack
-		? { run: lastVersionWrite.id, unknown: `运行 ${lastVersionWrite.id} 已成功回滚，需通过 status 回读当前版本` }
-		: deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
+	const deployed = versionReadback ?? deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
 	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null, deployed, failure, images, undeployed, findings };
 }
 
