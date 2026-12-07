@@ -15,6 +15,7 @@ import {
 	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
 import type { Transaction } from "./conversation-execution-common.js";
+import { noteSessionRecoveryWriteV1 } from "./session-recovery-write-transaction.js";
 import { reserveSessionSandboxResumeBudgetV1 } from "./session-sandbox-reserves.js";
 import {
 	decodePersistedWorkloadStateV1,
@@ -371,6 +372,7 @@ export async function requestSessionSandboxResume(
 		row.status === "succeeded" || row.status === "retry_scheduled";
 	if (!reopened && !["pending", "processing"].includes(row.status))
 		return false;
+	noteSessionRecoveryWriteV1(transaction);
 	// Older idle-reclaim receipts may only carry the generation. Use the bound allocation.
 	const [allocation] = await transaction<
 		{ sandbox_id: string; archive_pending: boolean }[]
@@ -573,6 +575,7 @@ export async function insertSessionSandboxBinding(
 	},
 ): Promise<void> {
 	const binding = parseSessionSandboxBindingV1(input);
+	noteSessionRecoveryWriteV1(transaction);
 	const maintenance = await readMaintenanceSourceAtAdmission(
 		transaction,
 		binding.agentId,

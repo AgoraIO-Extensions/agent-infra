@@ -286,6 +286,8 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 												? accepting
 												: reserveState?.accepting === true,
 										heldClaimSha256: reserveState?.heldClaimSha256,
+										independentCodexExecutor:
+											reserveState?.independentCodexExecutor,
 										leaseOwner,
 										workspaceCheckpointProfile,
 										directory: directory && {

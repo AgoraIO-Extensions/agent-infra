@@ -11,6 +11,7 @@ export type SessionRecoveryWriterTemplateV1 = {
 export type SessionRecoveryReserveWriterStateV1 = {
 	accepting: boolean;
 	heldClaimSha256?: string;
+	independentCodexExecutor?: boolean;
 };
 
 /** Match a live loop to the exact delivery without persisting its raw resource ID. */

@@ -3485,6 +3485,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					resourceHash: profile.resourceConfigurationHash,
 					imageDigest: profile.imageDigest,
 					accepting: true,
+					independentCodexExecutor: false,
 					leaseOwner: owner,
 				}),
 			);
@@ -3529,7 +3530,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 		const [profile] = config.profiles;
 		if (!profile) throw new Error("Missing configured reserve profile");
 		const { sandboxId, lease } = await prepared();
-		const read = (heldClaimSha256?: string) =>
+		const read = (heldClaimSha256?: string, independentCodexExecutor = false) =>
 			sql.begin("isolation level repeatable read read only", (tx) =>
 				readRecoveryReserveWriterV1(tx, {
 					namespace: config.namespace,
@@ -3538,6 +3539,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					imageDigest: profile.imageDigest,
 					accepting: false,
 					heldClaimSha256,
+					independentCodexExecutor,
 					leaseOwner: lease.leaseOwner,
 				}),
 			);
@@ -3552,6 +3554,19 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			),
 		).toBeUndefined();
 		expect(await read(current)).toMatchObject({ kind: "reserve-lease" });
+		expect(await read(current, true)).toBeUndefined();
+		for (const startup of [
+			{ deadlineMs: 1, consumption: null, projection: null },
+			{
+				deadlineMs: Date.now() + 30_000,
+				consumption: null,
+				projection: { create: { status: "rejected" } },
+			},
+		]) {
+			await sql`update platform.session_sandbox_reserves set executor_startup = ${sql.json(startup)} where sandbox_id = ${sandboxId}`;
+			expect(await read(current)).toBeUndefined();
+		}
+		await sql`update platform.session_sandbox_reserves set executor_startup = null where sandbox_id = ${sandboxId}`;
 		await sql`update platform.session_sandbox_reserves set status = 'unknown' where sandbox_id = ${sandboxId}`;
 		expect(await read(current)).toBeUndefined();
 		// A closeout can return the durable row to preparing while the Worker
@@ -3889,7 +3904,58 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 	});
 });
 
-it("keeps a Session write in its witness until the Store transaction settles", async () => {
+it("keeps an unresolved CREATE bound to its original reserve lease after another worker takes over", async () => {
+	const profile = config.profiles[0];
+	if (!profile) throw new Error("Missing reserve profile");
+	const store = reserves();
+	const sandboxId = await store.prepare("agent");
+	if (!sandboxId) throw new Error("Missing reserve");
+	const original = await store.claimLease({
+		sandboxId,
+		workerId: "worker-a",
+		leaseDurationMs: 30_000,
+	});
+	if (!original) throw new Error("Missing original lease");
+	expect(
+		await store.recordIntent(original, {
+			attemptId: randomUUID(),
+			operation: "create",
+			kind: "PersistentVolumeClaim",
+			name: `sandbox-${sandboxId}`,
+			status: "pending",
+			resource: null,
+			absent: false,
+		}),
+	).toBe(true);
+	const read = (claim: typeof original) =>
+		sql.begin("isolation level repeatable read read only", (tx) =>
+			readRecoveryReserveWriterV1(tx, {
+				namespace: config.namespace,
+				configurationSha256: sessionSandboxReserveDigestV1(config),
+				resourceHash: profile.resourceConfigurationHash,
+				imageDigest: profile.imageDigest,
+				accepting: false,
+				heldClaimSha256: sessionRecoveryClaimSha256V1(
+					sandboxId,
+					claim.deliveryFence,
+				),
+				independentCodexExecutor: false,
+				leaseOwner: claim.leaseOwner,
+			}),
+		);
+	expect(await read(original)).toMatchObject({ kind: "reserve-lease" });
+	await sql`update platform.session_sandbox_reserves set lease_expires_at = clock_timestamp() - interval '1 second' where sandbox_id = ${sandboxId}`;
+	const replacement = await store.claimLease({
+		sandboxId,
+		workerId: "worker-b",
+		leaseDurationMs: 30_000,
+	});
+	if (!replacement) throw new Error("Missing replacement lease");
+	expect(replacement.deliveryFence).toBeGreaterThan(original.deliveryFence);
+	expect(await read(replacement)).toBeUndefined();
+});
+
+it("keeps a Session write in its witness while the actual COMMIT is waiting", async () => {
 	const store = execution();
 	const recovery = store.sessionComputeRecovery;
 	if (!recovery) throw new Error("Missing Session Store");
@@ -3900,8 +3966,12 @@ it("keeps a Session write in its witness until the Store transaction settles", a
 	if (!clock) throw new Error("Missing database clock");
 	const locked = Promise.withResolvers<void>();
 	const unlock = Promise.withResolvers<void>();
+	await sql`create function platform.test_hold_recovery_commit() returns trigger language plpgsql as
+		'begin perform pg_advisory_xact_lock(10470497); return new; end'`;
+	await sql`create constraint trigger test_hold_recovery_commit after insert on platform.session_sandbox_allocations
+		deferrable initially deferred for each row execute function platform.test_hold_recovery_commit()`;
 	const locker = sql.begin(async (tx) => {
-		await tx`select id from platform.agents where id = 'agent' for update`;
+		await tx`select pg_advisory_xact_lock(10470497)`;
 		locked.resolve();
 		await unlock.promise;
 	});
@@ -3934,6 +4004,8 @@ it("keeps a Session write in its witness until the Store transaction settles", a
 	} finally {
 		unlock.resolve();
 		await Promise.allSettled([locker, writing, stop()]);
+		await sql`drop trigger test_hold_recovery_commit on platform.session_sandbox_allocations`;
+		await sql`drop function platform.test_hold_recovery_commit()`;
 	}
 });
 

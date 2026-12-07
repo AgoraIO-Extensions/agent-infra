@@ -253,6 +253,26 @@ export function sessionSandboxInstanceEvidenceShapeV1(
 	);
 }
 /** Every projection write has its original terminal response. */
+/** The deployed standard reserve adapter has no independent executor promotion authority. */
+export function standardSessionSandboxReserveSupportsDriverV1(
+	driver: string | undefined,
+	independentCodexExecutor: boolean,
+): boolean {
+	return driver !== "codex" || !independentCodexExecutor;
+}
+
+/** Shared terminal preparation reasons. Neither reason permits another CREATE. */
+export function sessionSandboxReserveExecutorPreparationProblemV1(
+	startup: SessionSandboxReserveExecutorStartupV1 | null | undefined,
+	now: number,
+): "expired" | "projection-rejected" | undefined {
+	if (!startup) return undefined;
+	if (startup.projection?.create.status === "rejected")
+		return "projection-rejected";
+	if (!startup.consumption && startup.deadlineMs <= now) return "expired";
+	return undefined;
+}
+
 export function sessionSandboxReserveExecutorSettledV1(
 	startup: SessionSandboxReserveExecutorStartupV1 | null | undefined,
 ): boolean {

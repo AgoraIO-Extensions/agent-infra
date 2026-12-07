@@ -10,6 +10,7 @@ import {
 	type SessionSandboxReserveResourceKindV1,
 	type SessionSandboxResourceIdentityV1,
 	sessionSandboxReserveDigestV1,
+	standardSessionSandboxReserveSupportsDriverV1,
 } from "@agent-infra/platform-core";
 import type { SessionSandboxReserveWorkerClaimV1 } from "@agent-infra/platform-store";
 import type {
@@ -277,8 +278,10 @@ export function createSessionSandboxReserveResourceInputV1(
 	// Independent Codex executors require a business binding and promotion receipt.
 	// Replace this guard when the #4248 option B promotion contract is implemented.
 	if (
-		input.runtime?.driver === "codex" &&
-		options.workload.policy.codexSessionExecutor !== undefined
+		!standardSessionSandboxReserveSupportsDriverV1(
+			input.runtime?.driver,
+			options.workload.policy.codexSessionExecutor !== undefined,
+		)
 	)
 		throw new WorkloadKubernetesError("policy");
 	return input;
@@ -522,6 +525,12 @@ function assembleReserveAdapter(
 		: undefined;
 	return {
 		...(executor ? { executor } : {}),
+		...(!preparation && {
+			recoveryPolicy: {
+				independentCodexExecutor:
+					options.workload.policy.codexSessionExecutor !== undefined,
+			},
+		}),
 		render,
 		read,
 		deliverable,

@@ -1114,6 +1114,10 @@ export function createPlatformConversationWorkerV2(
 			}))
 		)
 			return;
+		sandboxClaims.set(
+			item.itemId,
+			sessionRecoveryClaimSha256V1(item.itemId, claim.deliveryFence),
+		);
 		await store.recordSandboxObservation({ claim, observation });
 		if (!reconciliationFailed && observation.workspaceSnapshot)
 			observeSnapshot({
@@ -1466,10 +1470,8 @@ export function createPlatformConversationWorkerV2(
 					},
 					() => ({
 						accepting: !signal.aborted,
-						continuing: !signal.aborted && sandboxClaims.size > 0,
-						conversationClaims: signal.aborted
-							? []
-							: [...sandboxClaims.values()].sort(),
+						continuing: sandboxClaims.size > 0,
+						conversationClaims: [...sandboxClaims.values()].sort(),
 						reserveState: options.readSessionRecoveryReserveState?.(),
 					}),
 				);

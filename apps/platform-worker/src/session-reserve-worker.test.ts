@@ -613,7 +613,10 @@ describe("Session reserve Worker", () => {
 		const stopping = f.worker.stop();
 		expect(f.recoveryState()).toEqual({
 			accepting: false,
-			heldClaimSha256: undefined,
+			heldClaimSha256: sessionRecoveryClaimSha256V1(
+				f.claim.sandboxId,
+				f.claim.deliveryFence,
+			),
 		});
 		expect(f.store.close).not.toHaveBeenCalled();
 		pending.resolve({
@@ -625,6 +628,10 @@ describe("Session reserve Worker", () => {
 			},
 		});
 		await Promise.all([first, second, stopping]);
+		expect(f.recoveryState()).toEqual({
+			accepting: false,
+			heldClaimSha256: undefined,
+		});
 		expect(f.adapter.create).toHaveBeenCalledOnce();
 		expect(f.store.recordCreateResponse).toHaveBeenCalledOnce();
 		expect(f.store.close).toHaveBeenCalledOnce();

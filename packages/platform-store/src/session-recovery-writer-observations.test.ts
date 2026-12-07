@@ -23,7 +23,82 @@ beforeAll(async () => {
 	await sql`create role recovery_observer login password 'local-recovery-test'`;
 	await sql`grant usage on schema platform to recovery_observer`;
 	await sql`grant select, insert, update, delete on platform.session_recovery_writer_observations to recovery_observer`;
-}, 30_000);
+}, 120_000);
+
+it.each(["initial query timeout", "marker restoration failure"] as const)(
+	"returns business pool capacity after %s",
+	async (failure) => {
+		const pool = postgres(ordinaryUrl.toString(), { max: 2 });
+		const observed = new Proxy(pool, {
+			get(target, property, receiver) {
+				if (property !== "reserve")
+					return Reflect.get(target, property, receiver);
+				return async () => {
+					const session = await pool.reserve();
+					if (failure === "initial query timeout") {
+						void session`select pg_sleep(2)`.execute().catch(() => {});
+						return session;
+					}
+					return new Proxy(session, {
+						apply(target, receiver, args) {
+							const [source] = args;
+							if (
+								Array.isArray(source) &&
+								source
+									.join("")
+									.includes("select set_config('application_name'") &&
+								source
+									.join("")
+									.includes("and current_setting('application_name')")
+							)
+								return session`select 1 / 0`;
+							return Reflect.apply(target, receiver, args);
+						},
+					});
+				};
+			},
+		});
+		const observer = createSessionRecoveryWriterObserverV1(observed, {
+			component: "platform-api",
+			podUid: randomUUID(),
+			configurationSha256: "4".repeat(64),
+		});
+		const release = Promise.withResolvers<void>();
+		let first: Promise<unknown> | undefined;
+		try {
+			const publication = observer.publish({
+				accepting: true,
+				continuing: false,
+			});
+			if (failure === "initial query timeout")
+				await expect(publication).rejects.toHaveProperty(
+					"name",
+					"TimeoutError",
+				);
+			else await publication;
+			await observer.close();
+			const firstStarted = Promise.withResolvers<void>();
+			first = pool.begin(async (tx) => {
+				await tx`select 1`;
+				firstStarted.resolve();
+				await release.promise;
+			});
+			await firstStarted.promise;
+			const second = pool`select 1`.then(() => true);
+			expect(await Promise.race([second, delay(1_500, false)])).toBe(true);
+			release.resolve();
+			await first;
+			const shutdown = pool.end().then(() => true);
+			expect(await Promise.race([shutdown, delay(1_500, false)])).toBe(true);
+		} finally {
+			release.resolve();
+			await first?.catch(() => {});
+			await observer.close().catch(() => {});
+			await pool.end({ timeout: 1 });
+		}
+	},
+	15_000,
+);
 
 it("drops a disconnected witness without releasing the replacement business reservation", async () => {
 	const pool = postgres(ordinaryUrl.toString(), { max: 1 });

@@ -11,6 +11,7 @@ import {
 	type SessionSandboxReserveResourceKindV1,
 	type SessionSandboxResourceIdentityV1,
 	sessionRecoveryClaimSha256V1,
+	sessionSandboxReserveExecutorPreparationProblemV1,
 	sessionSandboxReserveExecutorSettledV1,
 	sessionSandboxReserveResourceKindsV1,
 } from "@agent-infra/platform-core";
@@ -92,6 +93,7 @@ export interface SessionReserveExecutorAdapterV1 {
 }
 /** The adapter verifies current resource ownership/spec and never retries mutations. */
 export interface SessionReserveAdapterV1 {
+	readonly recoveryPolicy?: { readonly independentCodexExecutor: boolean };
 	/** Preparation seam only; the production adapter's Codex admission guard stays closed. */
 	readonly executor?: SessionReserveExecutorAdapterV1;
 	render(claim: Claim): Promise<readonly KubernetesObject[]>;
@@ -298,7 +300,6 @@ export function createPlatformSessionReserveWorkerV1(options: {
 			if (stopped || !active) throw new LeaseLost();
 			if (!(await store.renewLease(claim, leaseDurationMs))) {
 				active = false;
-				heldClaimSha256 = undefined;
 				throw new LeaseLost();
 			}
 			if (stopped || !active) throw new LeaseLost();
@@ -309,7 +310,6 @@ export function createPlatformSessionReserveWorkerV1(options: {
 				heartbeat = renew()
 					.catch(() => {
 						active = false;
-						heldClaimSha256 = undefined;
 					})
 					.finally(() => {
 						heartbeat = undefined;
@@ -438,7 +438,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 			await port.readProjection(claim, abortController.signal);
 			return null;
 		}
-		if (projection.create.status === "rejected") {
+		if (sessionSandboxReserveExecutorPreparationProblemV1(startup, now())) {
 			await retire(claim);
 			return null;
 		}
@@ -629,9 +629,10 @@ export function createPlatformSessionReserveWorkerV1(options: {
 		for (const kind of kinds) {
 			await guard();
 			if (
-				claim.executorStartup &&
-				!claim.executorStartup.consumption &&
-				now() >= claim.executorStartup.deadlineMs
+				sessionSandboxReserveExecutorPreparationProblemV1(
+					claim.executorStartup,
+					now(),
+				)
 			) {
 				await retire(claim);
 				return;
@@ -1149,7 +1150,8 @@ export function createPlatformSessionReserveWorkerV1(options: {
 		started = true;
 		options.connectRecoveryState?.(() => ({
 			accepting: !stopped && configurationApplied && configuration.enabled,
-			heldClaimSha256: stopped ? undefined : heldClaimSha256,
+			heldClaimSha256,
+			...adapter.recoveryPolicy,
 		}));
 		const tick = async () => {
 			await reconcile();

@@ -46,6 +46,7 @@ import {
 	sessionSandboxReserveRefV1,
 	sessionSandboxReserveResourceKindsV1,
 	sessionSandboxReserveTargetV1,
+	standardSessionSandboxReserveSupportsDriverV1,
 	type TaskUserDirectoryV1,
 	transitionExecutorInstanceV2,
 } from "@agent-infra/platform-core";
@@ -57,6 +58,7 @@ import {
 } from "./conversation-execution-common.js";
 import { lockAgentConfiguration } from "./conversation-execution-sql.js";
 import postgres from "./observed-postgres.js";
+import { noteSessionRecoveryWriteV1 } from "./session-recovery-write-transaction.js";
 import { readMaintenanceSourceAtAdmission } from "./session-sandbox.js";
 import {
 	decodePersistedWorkloadStateV1,
@@ -594,6 +596,7 @@ export async function admitNewSessionSandboxV1(
 	configured?: SessionSandboxReserveConfigurationV1,
 	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
 ): Promise<SessionSandboxAdmissionV1> {
+	noteSessionRecoveryWriteV1(tx);
 	const current = configured
 		? await readCurrentSessionSandboxReserveProfileV1(
 				tx,
@@ -1091,6 +1094,7 @@ export async function readRecoveryReserveWriterV1(
 		imageDigest: string;
 		accepting: boolean;
 		heldClaimSha256?: string;
+		independentCodexExecutor?: boolean;
 		leaseOwner: string | null;
 		workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 		directory?: TaskUserDirectoryV1;
@@ -1138,19 +1142,30 @@ export async function readRecoveryReserveWriterV1(
 				return { kind: "api-ready", profileDigest: current.profile.digest };
 			continue;
 		}
+		if (
+			input.independentCodexExecutor === undefined ||
+			!standardSessionSandboxReserveSupportsDriverV1(
+				current.modelProjection.standardTemplateBinding?.driver,
+				input.independentCodexExecutor,
+			)
+		)
+			continue;
+		// The standard adapter never continues an independent executor startup.
 		const leases = await tx<
 			{
 				sandbox_id: string;
 				delivery_fence: string;
 				lease_owner: string | null;
 				due: boolean;
+				operations: SessionSandboxReserveOperationV1[];
 			}[]
 		>`
-			select sandbox_id, delivery_fence::text, lease_owner,
+			select sandbox_id, delivery_fence::text, lease_owner, operations,
 				(lease_expires_at is null or lease_expires_at <= transaction_timestamp()) as due
 			from platform.session_sandbox_reserves where
 			agent_id = ${profile.agentId} and profile_digest = ${current.profile.digest} and namespace = ${policy.namespace}
 			and retired_at is null and status = 'preparing' and expires_at > transaction_timestamp()
+			and executor_startup is null
 			and not exists (select 1 from jsonb_array_elements(operations) op
 				where op->>'operation' = 'create' and op->>'status' = 'rejected')
 			and ((${input.accepting} and (lease_expires_at is null or lease_expires_at <= transaction_timestamp())
@@ -1159,17 +1174,33 @@ export async function readRecoveryReserveWriterV1(
 						and (op->>'writeCompletion' is distinct from 'response' or op->>'status' is distinct from 'confirmed')))
 				or (${Boolean(input.heldClaimSha256)} and lease_owner = ${input.leaseOwner} and delivery_fence > 0
 					and lease_expires_at > transaction_timestamp())) order by sandbox_id limit 64`;
-		const lease = leases.find(
-			({ sandbox_id, delivery_fence, due }) =>
-				due ||
-				sessionRecoveryClaimSha256V1(sandbox_id, delivery_fence) ===
-					input.heldClaimSha256,
-		);
+		const lease = leases.find((candidate) => {
+			if (candidate.due) return true;
+			if (
+				sessionRecoveryClaimSha256V1(
+					candidate.sandbox_id,
+					candidate.delivery_fence,
+				) !== input.heldClaimSha256
+			)
+				return false;
+			return candidate.operations.every(
+				(operation) =>
+					operation.operation !== "create" ||
+					operation.writeCompletion === "response" ||
+					(operation.writer.owner === candidate.lease_owner &&
+						String(operation.writer.fence) === candidate.delivery_fence),
+			);
+		});
 		if (lease)
 			return {
 				kind: "reserve-lease",
 				profileDigest: current.profile.digest,
-				lease,
+				lease: {
+					sandbox_id: lease.sandbox_id,
+					delivery_fence: lease.delivery_fence,
+					lease_owner: lease.lease_owner,
+					due: lease.due,
+				},
 			};
 		if (input.accepting) {
 			const { target, active } = await readReserveRefillDecision(

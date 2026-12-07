@@ -172,6 +172,7 @@ import {
 	readRelayKeyVersionInTransaction,
 } from "./relay-key-versions.js";
 import { createPostgresSessionComputeRecoveryReaderV1 } from "./session-compute-recovery.js";
+import { observeSessionRecoveryTransactionV1 } from "./session-recovery-write-transaction.js";
 import {
 	type SessionRecoveryWriterStateV1,
 	startSessionRecoveryWriterObservationV1,
@@ -394,7 +395,7 @@ export class PostgresConversationExecutionTransactionV1
 		| undefined;
 	readonly #evaluationPolicy: EvaluationCurrentPolicyReaderV1 | undefined;
 	readonly #client: ReturnType<typeof postgres> | undefined;
-	#activeSessionAdmissionWrites = 0;
+	#activeSessionRecoveryWrites = 0;
 	readonly #existingTransaction: Transaction | undefined;
 	readonly #wecomBatchAuthority?: WecomAuthorityV1;
 	readonly #wecomReceivedText?: string;
@@ -478,7 +479,7 @@ export class PostgresConversationExecutionTransactionV1
 					},
 					(): SessionRecoveryWriterStateV1 => ({
 						accepting: isAccepting(),
-						continuing: this.#activeSessionAdmissionWrites > 0,
+						continuing: this.#activeSessionRecoveryWrites > 0,
 					}),
 				),
 		};
@@ -1385,7 +1386,7 @@ export class PostgresConversationExecutionTransactionV1
 		request: CreateRequest,
 		decide: CreateDecide,
 	): Promise<CreateConversationDecisionV1> {
-		return this.#sessionAdmissionTransaction(async (transaction) => {
+		return this.#transaction(async (transaction) => {
 			const authority = parseAuthority(request.authority);
 			if (request.command.agentId !== authority.agentId) {
 				return { outcome: "denied" };
@@ -2818,7 +2819,7 @@ export class PostgresConversationExecutionTransactionV1
 			ConversationTaskAdmissionTransactionPortV1["submitTask"]
 		>[1],
 	) {
-		return this.#sessionAdmissionTransaction((transaction) =>
+		return this.#transaction((transaction) =>
 			submitConversationTask(
 				transaction,
 				request,
@@ -2909,25 +2910,21 @@ export class PostgresConversationExecutionTransactionV1
 		});
 	}
 
-	async #sessionAdmissionTransaction<T>(
-		work: (transaction: Transaction) => Promise<T>,
-	): Promise<T> {
-		this.#activeSessionAdmissionWrites++;
-		try {
-			return await this.#transaction(work);
-		} finally {
-			this.#activeSessionAdmissionWrites--;
-		}
-	}
-
 	async #transaction<T>(
 		work: (transaction: Transaction) => Promise<T>,
 	): Promise<T> {
+		let marked = false;
+		let stopObserving: (() => void) | undefined;
 		try {
 			if (this.#existingTransaction)
 				return await work(this.#existingTransaction);
 			if (!this.#client) return unavailable();
 			return (await this.#client.begin(async (transaction) => {
+				stopObserving = observeSessionRecoveryTransactionV1(transaction, () => {
+					if (marked) return;
+					marked = true;
+					this.#activeSessionRecoveryWrites++;
+				});
 				await transaction`select set_config('lock_timeout', '5s', true)`;
 				return work(transaction);
 			})) as T;
@@ -2940,6 +2937,9 @@ export class PostgresConversationExecutionTransactionV1
 			if (error instanceof postgres.PostgresError && error.code === "55P03")
 				throw new ConversationExecutionError("unavailable", "55P03");
 			return unavailable();
+		} finally {
+			stopObserving?.();
+			if (marked) this.#activeSessionRecoveryWrites--;
 		}
 	}
 }

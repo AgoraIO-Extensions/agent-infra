@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { SessionRecoveryReserveWriterStateV1 } from "@agent-infra/platform-core";
 import type postgres from "./observed-postgres.js";
+import { postgresReservedOwnerProbeV1 } from "./postgres-reserved-owner.js";
 
 export type SessionRecoveryWriterStateV1 = {
 	accepting: boolean;
@@ -80,6 +81,7 @@ export function createSessionRecoveryWriterObserverV1(
 	let publishing: Promise<void> | undefined;
 	let closing: Promise<void> | undefined;
 	let closed = false;
+	let owner: { owns(): boolean; terminate(): void } | undefined;
 	let backend:
 		| {
 				state: { pid: number; secret: number };
@@ -123,7 +125,7 @@ export function createSessionRecoveryWriterObserverV1(
 			: await reservation;
 		session = reserved;
 		const identity = await boundedQuery(
-			reserved<
+			postgresReservedOwnerProbeV1<
 				{
 					pid: number;
 					started_at: string;
@@ -131,17 +133,22 @@ export function createSessionRecoveryWriterObserverV1(
 					statement_timeout: string;
 					lock_timeout: string;
 				}[]
-			>`select pid, backend_start::text as started_at, current_setting('application_name') as name,
+			>(
+				reserved,
+				`select pid, backend_start::text as started_at, current_setting('application_name') as name,
 				current_setting('statement_timeout') as statement_timeout,
 				current_setting('lock_timeout') as lock_timeout
 				from pg_catalog.pg_stat_activity where pid = pg_backend_pid()`,
+				(ownership) => {
+					owner = ownership;
+				},
+			),
 			1_500,
-			signal,
 		);
 		// BackendKeyData comes from this physical connection. A virtual cancel
 		// PID from a transaction pool cannot identify a reserved PG backend.
 		const [row] = identity;
-		if (!row || !row.started_at || identity.state.pid !== row.pid)
+		if (!owner?.owns() || !row?.started_at || identity.state.pid !== row.pid)
 			throw new Error("RECOVERY_WRITER_BACKEND_CHANGED");
 		backend = {
 			state: identity.state,
@@ -184,7 +191,7 @@ export function createSessionRecoveryWriterObserverV1(
 			if (closed) return Promise.reject(new Error("RECOVERY_WRITER_CLOSED"));
 			publishing = (async () => {
 				const reserved = session ?? (await open());
-				if (!backend || !sameProtocolBackend())
+				if (!owner?.owns() || !backend || !sameProtocolBackend())
 					throw new Error("RECOVERY_WRITER_BACKEND_CHANGED");
 				const result = await boundedQuery(
 					reserved`
@@ -224,10 +231,12 @@ export function createSessionRecoveryWriterObserverV1(
 			closing ??= (async () => {
 				await publishing?.catch(() => undefined);
 				if (!session) return;
-				// An inconclusive initial probe cannot be safely returned. Stop the
-				// observation loop so repeated failures cannot reserve the whole pool.
-				if (!backend) throw new Error("RECOVERY_WRITER_RELEASE_UNAVAILABLE");
-				if (!sameProtocolBackend()) return;
+				if (!owner) throw new Error("RECOVERY_WRITER_RELEASE_UNAVAILABLE");
+				if (!owner.owns()) return;
+				if (!backend || !sameProtocolBackend()) {
+					owner.terminate();
+					return;
+				}
 				const cleared = await boundedQuery(
 					session`select set_config('application_name', ${backend.name}, false),
 							set_config('statement_timeout', ${backend.statementTimeout}, false),
@@ -239,10 +248,9 @@ export function createSessionRecoveryWriterObserverV1(
 				).catch(() => undefined);
 				// postgres.js owns disconnected slots. Never release or terminate a
 				// backend that did not prove the exact original ownership.
-				if (!sameProtocolBackend()) return;
-				if (!cleared?.length)
-					throw new Error("RECOVERY_WRITER_RELEASE_UNAVAILABLE");
-				session.release();
+				if (!owner.owns()) return;
+				if (cleared?.length === 1 && sameProtocolBackend()) session.release();
+				else owner.terminate();
 			})();
 			return closing;
 		},
