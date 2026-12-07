@@ -15,6 +15,7 @@ export const recoveryPublication = {
 } as const;
 const receiptKey = "receipt.json";
 const intentKey = "recovery-intent.json";
+const followUpKey = "recovery-follow-up.json";
 export const recoveryAdoptionAttemptKey = "recovery-adoption.json";
 const operationPattern = /^[1-9][0-9]*\/[1-9][0-9]*$/u;
 const filenames = [
@@ -25,13 +26,17 @@ const filenames = [
 
 type Target = ReturnType<typeof templateValidationContextV1Schema.parse>;
 export type RecoveryQualificationIntent = {
-	schemaVersion: 1;
 	originalOperation: string;
 	originalReceiptSha256: string;
 	receiptUid: string;
 	scopeOwner: string;
 	scopeSha256: string;
-};
+} & ({ schemaVersion: 1 } | {
+	schemaVersion: 2;
+	previousIntentOperation: string;
+	previousIntentSha256: string;
+});
+type CandidateKey = typeof receiptKey | typeof intentKey | typeof followUpKey;
 type Binding = {
 	target: Target;
 	imageReference: string;
@@ -62,12 +67,14 @@ function validateBinding({ target, imageReference, imageDigest, activeImage, ope
 function readSlot(read: Slot["read"], target: Target) {
 	const secret = read();
 	const { metadata } = secret;
+	const data = secret.data ?? {};
 	assert(secret.kind === "Secret" && secret.type === "Opaque" && secret.immutable !== true &&
 		metadata?.namespace === recoveryNamespace && metadata.name === candidateReceiptName &&
 		metadata.uid && metadata.resourceVersion && !metadata.deletionTimestamp &&
 		metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === target.installationId &&
-		Object.keys(secret.data ?? {}).every(key => key === receiptKey ||
-			((key === intentKey || key === recoveryAdoptionAttemptKey) && typeof secret.data[receiptKey] === "string")),
+		Object.keys(data).every(key => key === receiptKey || typeof data[receiptKey] === "string" &&
+			(key === intentKey || key === recoveryAdoptionAttemptKey ||
+				key === followUpKey && typeof data[intentKey] === "string")),
 		"ACK_4405_CANDIDATE_SLOT_INVALID");
 	return secret;
 }
@@ -90,8 +97,11 @@ function readReceipt(encoded: unknown) {
 function assertIndependentIntent(slot: Secret, binding: Binding) {
 	const { intent, qualificationScope, operation, target, imageDigest, imageReference, activeImage } = binding;
 	const error = "ACK_4405_CANDIDATE_INTENT_INVALID";
-	assert(intent && Object.keys(intent).sort().join(",") === "originalOperation,originalReceiptSha256,receiptUid,schemaVersion,scopeOwner,scopeSha256" &&
-		intent.schemaVersion === 1 && typeof intent.originalOperation === "string" && operationPattern.test(intent.originalOperation) &&
+	assert(intent && (intent.schemaVersion === 1 || intent.schemaVersion === 2), error);
+	const fields = intent.schemaVersion === 2
+		? "originalOperation,originalReceiptSha256,previousIntentOperation,previousIntentSha256,receiptUid,schemaVersion,scopeOwner,scopeSha256"
+		: "originalOperation,originalReceiptSha256,receiptUid,schemaVersion,scopeOwner,scopeSha256";
+	assert(Object.keys(intent).sort().join(",") === fields &&
 		qualificationScope && intent.scopeOwner === qualificationScope.owner && intent.scopeSha256 === qualificationScope.sha256 &&
 		intent.receiptUid === slot.metadata.uid &&
 		operation.attempt === "1", error);
@@ -103,28 +113,44 @@ function assertIndependentIntent(slot: Secret, binding: Binding) {
 		operation.run !== previous.operation.run && previous.qualificationScope && qualificationScope.owner !== previous.qualificationScope.owner &&
 		isDeepStrictEqual(previous.target, target) && previous.imageDigest === imageDigest && previous.imageReference === imageReference &&
 		previous.activeImage === activeImage, error);
+	if (intent.schemaVersion === 2) {
+		const firstIntent = readReceipt(slot.data?.[intentKey]);
+		const firstBinding = firstIntent.binding;
+		assert(firstIntent.value.status === "claimed" && firstBinding.intent?.schemaVersion === 1, error);
+		assertIndependentIntent(slot, firstBinding);
+		assert(intent.previousIntentOperation === `${firstBinding.operation.run}/${firstBinding.operation.attempt}` &&
+			intent.previousIntentSha256 === sha256(firstIntent.encoded) &&
+			operation.run !== firstBinding.operation.run &&
+			qualificationScope.owner !== firstBinding.qualificationScope?.owner, error);
+	}
 }
 
-function updateSlot({ read, patch, beforePatch }: Slot, target: Target, before: Secret, key: string, value: string) {
+function candidateKey(intent: RecoveryQualificationIntent | undefined): CandidateKey {
+	if (intent === undefined) return receiptKey;
+	return intent.schemaVersion === 2 ? followUpKey : intentKey;
+}
+
+function updateSlot({ read, patch, beforePatch }: Slot, target: Target, before: Secret, key: CandidateKey, value: string) {
 	const { uid, resourceVersion } = before.metadata;
 	assert(!Object.hasOwn(before.data ?? {}, recoveryAdoptionAttemptKey), "ACK_4405_CANDIDATE_OPERATION_EXISTS");
 	const data = { ...before.data, [key]: value };
+	const append = key !== receiptKey;
 	beforePatch?.();
 	try {
 		patch([
 			{ op: "test", path: "/metadata/uid", value: uid },
 			{ op: "test", path: "/metadata/resourceVersion", value: resourceVersion },
 			...(before.data === undefined ? [] : [{ op: "test", path: "/data", value: before.data }]),
-			key === intentKey ? { op: "add", path: `/data/${intentKey}`, value } : { op: "add", path: "/data", value: data },
+			append ? { op: "add", path: `/data/${key}`, value } : { op: "add", path: "/data", value: data },
 		]);
 	} catch {
 		// A losing caller can see the winning caller's identical new claim.
-		if (key === intentKey) throw new RecoveryCandidateError("ACK_4405_CANDIDATE_DELIVERY_UNCONFIRMED");
+		if (append) throw new RecoveryCandidateError("ACK_4405_CANDIDATE_DELIVERY_UNCONFIRMED");
 	}
 	try {
 		const observed = readSlot(read, target);
 		assert(observed.metadata.uid === uid && isDeepStrictEqual(observed.data, data) &&
-			(key !== intentKey || observed.metadata.resourceVersion !== resourceVersion));
+			(!append || observed.metadata.resourceVersion !== resourceVersion));
 		return observed;
 	} catch {
 		throw new RecoveryCandidateError("ACK_4405_CANDIDATE_DELIVERY_UNCONFIRMED");
@@ -135,10 +161,10 @@ export function assertRecoveryCandidateVacant(read: Slot["read"], binding: Bindi
 	validateBinding(binding);
 	const before = readSlot(read, binding.target);
 	assert(expectedUid === undefined || before.metadata.uid === expectedUid, "ACK_4405_CANDIDATE_SLOT_CHANGED");
-	const key = binding.intent === undefined ? receiptKey : intentKey;
+	const key = candidateKey(binding.intent);
 	if (Object.hasOwn(before.data ?? {}, key) || Object.hasOwn(before.data ?? {}, recoveryAdoptionAttemptKey))
 		throw new RecoveryCandidateError("ACK_4405_CANDIDATE_OPERATION_EXISTS");
-	if (key === intentKey) assertIndependentIntent(before, binding);
+	if (key !== receiptKey) assertIndependentIntent(before, binding);
 	return before;
 }
 
@@ -147,15 +173,17 @@ export function claimRecoveryCandidate({ target, imageReference, imageDigest, ac
 	const binding = { target, imageReference, imageDigest, activeImage, operation, qualificationScope, intent };
 	const before = assertRecoveryCandidateVacant(slot.read, binding, expectedUid);
 	const claimed = encode({ schemaVersion: 1, status: "claimed", binding });
-	const observed = updateSlot(slot, target, before, intent === undefined ? receiptKey : intentKey, claimed);
+	const observed = updateSlot(slot, target, before, candidateKey(intent), claimed);
 	return { binding, claimed, uid: observed.metadata.uid as string, resourceVersion: observed.metadata.resourceVersion as string };
 }
 
 export function assertRecoveryCandidateClaim(read: Slot["read"], claim: ReturnType<typeof claimRecoveryCandidate>) {
 	validateBinding(claim.binding);
 	const before = readSlot(read, claim.binding.target);
-	const key = claim.binding.intent === undefined ? receiptKey : intentKey;
-	if (key === intentKey) assertIndependentIntent(before, claim.binding);
+	const key = candidateKey(claim.binding.intent);
+	assert((key !== receiptKey || !Object.hasOwn(before.data ?? {}, intentKey)) &&
+		(key === followUpKey || !Object.hasOwn(before.data ?? {}, followUpKey)), "ACK_4405_CANDIDATE_SLOT_CHANGED");
+	if (key !== receiptKey) assertIndependentIntent(before, claim.binding);
 	assert(before.metadata.uid === claim.uid && before.metadata.resourceVersion === claim.resourceVersion &&
 		!Object.hasOwn(before.data ?? {}, recoveryAdoptionAttemptKey) && before.data?.[key] === claim.claimed &&
 		claim.claimed === encode({ schemaVersion: 1, status: "claimed", binding: claim.binding }), "ACK_4405_CANDIDATE_SLOT_CHANGED");
@@ -196,7 +224,7 @@ export async function publishRecoveryCandidate({
 		modelId: job.modelId, configurationRevision: job.configurationRevision, validUntil: validation.candidate.validUntil,
 		files: content.map(bytes => ({ bytes: bytes.toString("base64"), sha256: sha256(bytes) })),
 	});
-	updateSlot(slot, binding.target, before, binding.intent === undefined ? receiptKey : intentKey, value);
+	updateSlot(slot, binding.target, before, candidateKey(binding.intent), value);
 }
 
 export function readRecoveryCandidateEvidence(
@@ -215,9 +243,25 @@ export function readRecoveryCandidateEvidence(
 			assert(original.value.status === "claimed", "ACK_4405_CANDIDATE_INTENT_INVALID");
 			originalOnly = true;
 		} else {
-			evidence = readReceipt(secret.data[intentKey]);
+			const firstIntent = readReceipt(secret.data[intentKey]);
+			assert(firstIntent.binding.intent?.schemaVersion === 1, "ACK_4405_CANDIDATE_INTENT_INVALID");
+			const hasFollowUp = Object.hasOwn(secret.data, followUpKey);
+			if (hasFollowUp && !matches(firstIntent.binding.operation)) {
+				evidence = readReceipt(secret.data[followUpKey]);
+				assert(evidence.binding.intent?.schemaVersion === 2, "ACK_4405_CANDIDATE_INTENT_INVALID");
+			} else {
+				evidence = firstIntent;
+				const approved = approval?.intent;
+				const approvedAsPredecessor = approved?.schemaVersion === 2 &&
+					approved.receiptUid === secret.metadata.uid && approved.previousIntentOperation === operation &&
+					approved.previousIntentSha256 === sha256(firstIntent.encoded);
+				if (hasFollowUp || approvedAsPredecessor) {
+					assert(evidence.value.status === "claimed", "ACK_4405_CANDIDATE_INTENT_INVALID");
+					originalOnly = true;
+				}
+			}
 			assertIndependentIntent(secret, evidence.binding);
-			if (approval)
+			if (approval && !originalOnly)
 				assert(isDeepStrictEqual(approval.intent, evidence.binding.intent), "ACK_4405_CANDIDATE_INTENT_INVALID");
 		}
 	}
