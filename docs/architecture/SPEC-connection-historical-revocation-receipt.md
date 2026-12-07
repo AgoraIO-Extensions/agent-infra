@@ -6,8 +6,9 @@
 [Connection HLD §5.2](HLD-connection-M1.md#52-consumer-与-instance)。
 两侧凭据与数据库仍按
 [工程 Spec §13.5.3](SPEC-agent-infra-M1-engineering-architecture.md#1353-secretref权威与交付边界)
-隔离。回执只用于已有的运维归档和解除固定检查。M1 不新增 Connection 查询 HTTP API、
-自动撤销流程或普通用户状态。
+隔离。回执只用于已有的运维归档和解除固定检查；适用
+[工程 Spec §13.5.7 同主体重新授权](SPEC-agent-infra-M1-engineering-architecture.md#同主体重新授权)
+的全新安装不消费历史回执。M1 不新增 Connection 查询 HTTP API、自动撤销流程或普通用户状态。
 
 ## 1. Connection 发布
 
