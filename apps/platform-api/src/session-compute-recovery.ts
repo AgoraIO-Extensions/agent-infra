@@ -8,7 +8,9 @@ import {
 	sameSessionRecoveryBindingV1,
 	sessionComputeRecoveryAudienceV1,
 	sessionComputeRecoveryPathV1,
+	sessionRecoveryMaximumRequestBytesV1,
 } from "@agent-infra/contracts/pilot";
+import type { TaskUserDirectoryV1 } from "@agent-infra/platform-core";
 import { createPostgresSessionComputeRecoveryReaderV1 } from "@agent-infra/platform-store";
 import { Hono } from "hono";
 import { createRemoteJWKSet, type JWTVerifyGetKey, jwtVerify } from "jose";
@@ -42,6 +44,7 @@ export type SessionComputeRecoveryDeploymentV1 = {
 	readInstallation: (
 		signal: AbortSignal,
 	) => Promise<SessionRecoveryInstallationV1>;
+	userDirectory?: TaskUserDirectoryV1;
 };
 
 async function readBody(request: Request) {
@@ -53,7 +56,7 @@ async function readBody(request: Request) {
 		const part = await stream.read();
 		if (part.done) break;
 		length += part.value.length;
-		if (length > 32_768) {
+		if (length > sessionRecoveryMaximumRequestBytesV1) {
 			void stream.cancel().catch(() => {});
 			throw new RecoveryDenied();
 		}
@@ -98,19 +101,29 @@ function verifyWriterReadback(
 		throw new RecoveryDenied();
 
 	const resolve = (configuration: (typeof observed.live)[number]) => {
+		if (configuration.complete === false) return undefined;
 		const matches = expected.configurations.filter(
 			(row) =>
 				row.component === configuration.component &&
-				row.sha256 === configuration.sha256,
+				row.sha256 === configuration.sha256 &&
+				row.complete !== false,
 		);
-		return matches.length === 1 ? matches[0]?.admissions : undefined;
+		return matches.length === 1 ? matches[0] : undefined;
 	};
 	const live = observed.live.map(resolve);
 	const future = [...observed.target, ...observed.atomicPeer].map(resolve);
-	const admissions = live.flatMap((entry) => entry ?? []);
+	const admissions = live.flatMap((entry) => entry?.admissions ?? []);
+	const retainedCapacity = live.flatMap((entry) =>
+		entry?.component === "platform-worker"
+			? (entry.retainedCapacity ?? [])
+			: [],
+	);
 	if ([...live, ...future].some((entry) => entry === undefined))
-		return { admissions, fenced: [] };
-	const couldWrite = [...admissions, ...future.flatMap((entry) => entry ?? [])];
+		return { admissions, retainedCapacity, fenced: [] };
+	const couldWrite = [
+		...admissions,
+		...future.flatMap((entry) => entry?.admissions ?? []),
+	];
 	const fenced = query.plan.bindings.filter(
 		(binding) =>
 			!couldWrite.some(
@@ -120,7 +133,7 @@ function verifyWriterReadback(
 					writer.imageDigest === binding.imageDigest,
 			),
 	);
-	return { admissions, fenced };
+	return { admissions, retainedCapacity, fenced };
 }
 
 export function createSessionComputeRecoveryAppV1(
@@ -132,7 +145,10 @@ export function createSessionComputeRecoveryAppV1(
 	if (typeof deployment?.readInstallation !== "function")
 		throw new Error("PLATFORM_SESSION_RECOVERY_CONFIGURATION_INVALID");
 	const subject = `repo:AgoraIO-Extensions@${recoveryOwnerId}/agent-infra@${recoveryRepositoryId}:environment:production`;
-	const store = createPostgresSessionComputeRecoveryReaderV1(databaseUrl);
+	const store = createPostgresSessionComputeRecoveryReaderV1(
+		databaseUrl,
+		deployment.userDirectory,
+	);
 	const app = new Hono();
 	app.post(sessionComputeRecoveryPathV1, async (context) => {
 		context.header("Cache-Control", "no-store");
@@ -255,6 +271,7 @@ export function createSessionComputeRecoveryAppV1(
 				plan.bindings,
 				before.installation,
 				before.writers,
+				signal,
 			);
 			const after = await read();
 			if (

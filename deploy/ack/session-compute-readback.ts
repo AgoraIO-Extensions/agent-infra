@@ -14,7 +14,11 @@ import {
 	parseSessionSandboxReserveConfigurationV1,
 	type SessionSandboxReserveConfigurationV1,
 } from "../../packages/platform-core/src/session-sandbox-reserves.ts";
-import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
+import {
+	openCodeCompanionResourceProfileRefV1,
+	parseWorkloadExecutionCapacityV1,
+	workloadResourceConfigurationHashV1,
+} from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import {
 	readSdkSessionRecoveryConfiguration,
 	sessionRecoveryDeployment,
@@ -64,16 +68,25 @@ export function sessionRecoveryWriterConfigurationV1(
 	assert(typeof runtime.image === "string" && /@sha256:[a-f0-9]{64}$/.test(runtime.image));
 	const role = component === "platform-api" ? "api" : "worker";
 	const primaryName = configurationMount(spec, role).name;
+	let complete = true;
 	const configuration = (kind: ConfigurationKind, name: string) => {
 		assert(typeof name === "string" && /^[a-z0-9][a-z0-9.-]{0,252}$/.test(name));
-		const source = loose(readConfiguration(name, kind));
+		// The mounted, release-bound configuration is already a named deployment
+		// input. A separate database credential, keyring or token is not.
+		const observed = kind === "Secret" && name !== primaryName
+			? undefined : readConfiguration(name, kind);
+		if (!observed) {
+			complete = false;
+			return undefined;
+		}
+		const source = loose(observed);
 		assert(source.kind === kind && source.metadata?.name === name &&
-			(!source.metadata?.namespace || source.metadata.namespace === namespace) &&
-			source.immutable === true);
+			(!source.metadata?.namespace || source.metadata.namespace === namespace));
+		if (source.immutable !== true) complete = false;
 		return source;
 	};
 	const primary = configuration("Secret", primaryName);
-	assert(typeof primary.data?.["configuration.mjs"] === "string");
+	if (typeof primary?.data?.["configuration.mjs"] !== "string") complete = false;
 	const valueFrom = (input: unknown) => {
 		const ref = loose(input);
 		assert.equal(Object.keys(ref).length, 1);
@@ -83,9 +96,9 @@ export function sessionRecoveryWriterConfigurationV1(
 			: { kind: "ConfigMap" as const, reference: ref.configMapKeyRef };
 		const { name, key, optional = false } = loose(reference);
 		assert(!optional && typeof key === "string");
-		const data = configuration(kind, name).data?.[key];
-		assert(typeof data === "string");
-		return { kind, name, key, contentSha256: sha(data) };
+		const data = configuration(kind, name)?.data?.[key];
+		if (typeof data !== "string") complete = false;
+		return { kind, name, key, ...(typeof data === "string" && { contentSha256: sha(data) }) };
 	};
 	const mount = (raw: any) => {
 		const volume = loose(spec.volumes?.find((item: any) => item.name === raw.name));
@@ -109,6 +122,7 @@ export function sessionRecoveryWriterConfigurationV1(
 		assert(!optional && !Object.keys(other).length);
 		const sourceName = kind === "Secret" ? secretName : name;
 		const source = configuration(kind, sourceName);
+		if (!source) return { mountPath, readOnly, subPath, kind, sourceName, items, defaultMode };
 		const data = { ...source.binaryData, ...source.data };
 		if (kind === "Secret" && sourceName === primaryName) {
 			delete data["session-compute-recovery.json"];
@@ -143,14 +157,12 @@ export function sessionRecoveryWriterConfigurationV1(
 		};
 	};
 	assert(!spec.serviceAccount || !spec.serviceAccountName || spec.serviceAccountName === spec.serviceAccount);
-	return {
-		component,
-		sha256: sha(stable({
-			runtime: effective(runtime),
-			init: (spec.initContainers ?? []).map(effective),
-			serviceAccount: spec.serviceAccountName ?? spec.serviceAccount ?? "default",
-		})),
-	};
+	const sha256 = sha(stable({
+		runtime: effective(runtime),
+		init: (spec.initContainers ?? []).map(effective),
+		serviceAccount: spec.serviceAccountName ?? spec.serviceAccount ?? "default",
+	}));
+	return complete ? { component, sha256 } : { component, sha256, complete: false };
 }
 
 function renderedWriter(
@@ -222,7 +234,7 @@ export function readSessionRecoveryRenderedWritersV1(
 	manifest: string,
 	release: SourceRelease,
 	bindings: readonly SessionRecoveryBindingV1[],
-	effectiveWorkerPolicy: Parameters<typeof assertWorkerCapacityPolicy>[0],
+	effectiveWorkerPolicy: Parameters<typeof assertWorkerCapacityPolicy>[0] & { profiles: unknown },
 	readExternal?: ReadConfiguration,
 ) {
 	const rendered = sessionRecoveryDeployment(manifest, namespace);
@@ -233,6 +245,28 @@ export function readSessionRecoveryRenderedWritersV1(
 		: workload.policy;
 	const selectedHash = workloadResourceConfigurationHashV1(declared);
 	assertWorkerCapacityPolicy(effectiveWorkerPolicy, declared, selectedHash);
+	const encodedProfiles = workload.secret.data["execution-capacity-profiles.json"];
+	assert(typeof encodedProfiles === "string");
+	const { schemaVersion, profiles } = JSON.parse(Buffer.from(encodedProfiles, "base64").toString("utf8"));
+	assert(schemaVersion === 1 && Array.isArray(profiles));
+	assert.deepEqual(profiles, effectiveWorkerPolicy.profiles);
+	const { sessionRuntimePlacement: _, ...base } = declared;
+	const verifiedResourceHashes = [
+		workloadResourceConfigurationHashV1(base),
+		workloadResourceConfigurationHashV1({ ...base, sessionRuntimePlacement: { compute: "acs", architecture: "amd64" } }),
+	];
+	const capacity = profiles.map(parseWorkloadExecutionCapacityV1);
+	const baseRef = declared.resourceProfileRef;
+	const profileRefs = [baseRef, openCodeCompanionResourceProfileRefV1(baseRef)];
+	const retainedCapacity = bindings.flatMap((binding) => {
+		if (!verifiedResourceHashes.includes(binding.resourceConfigurationHash)) return [];
+		return profileRefs.flatMap((ref) => {
+			const matches = capacity.filter((profile) => profile.resourceConfigurationHash === binding.resourceConfigurationHash &&
+				profile.imageDigest === binding.imageDigest && profile.resourceProfileRef === ref);
+			return matches.length === 1 ? [{ ...binding, resourceProfileRef: ref,
+				maximumConcurrentExecutions: matches[0].maximumConcurrentExecutions, verifiedResourceHashes }] : [];
+		});
+	});
 	return components.map((component) => {
 		const { spec, readConfiguration } = renderedWriter(rendered.documents, component, readExternal);
 		const configuration = sessionRecoveryWriterConfigurationV1(component, spec, readConfiguration);
@@ -256,6 +290,7 @@ export function readSessionRecoveryRenderedWritersV1(
 		assert.equal(reserves.namespace, namespace);
 		return {
 			...configuration,
+			...(component === "platform-worker" && { retainedCapacity }),
 			admissions: bindings.filter((binding) =>
 				(component === "platform-worker" &&
 					binding.resourceConfigurationHash === selectedHash &&
@@ -304,10 +339,16 @@ export async function readSessionRecoveryWriterReadbackV1(input: {
 	const rows = collect();
 	const dependencies = new Map<string, { kind: ConfigurationKind; name: string; digest: string }>();
 	const readConfiguration: ReadConfiguration = (name, kind) => {
-		const source = read(["get", kind.toLowerCase(), name, "-o", "json"]);
+		const key = kind + "/" + name;
+		let source: ReturnType<typeof read>;
+		try {
+			source = read(["get", kind.toLowerCase(), name, "-o", "json"]);
+		} catch {
+			assert(!dependencies.has(key));
+			return undefined;
+		}
 		assert(typeof source.metadata?.uid === "string" && typeof source.metadata?.resourceVersion === "string");
 		const digest = sha(stable([source.metadata.uid, source.metadata.resourceVersion, source.immutable, source.data, source.binaryData]));
-		const key = kind + "/" + name;
 		const previous = dependencies.get(key);
 		if (previous) assert.equal(previous.digest, digest);
 		dependencies.set(key, { kind, name, digest });
@@ -337,8 +378,10 @@ export async function readSessionRecoveryWriterReadbackV1(input: {
 		}
 		const spec = kind === "Pod" ? row.spec : row.spec?.template?.spec;
 		live.push(sessionRecoveryWriterConfigurationV1(component, spec, (name, kind) => {
-			const source = loose(readConfiguration(name, kind));
-			if (row.kind === "Pod") {
+			const observed = readConfiguration(name, kind);
+			if (!observed) return undefined;
+			const source = loose(observed);
+			if (row.kind === "Pod" && source.immutable === true) {
 				const podCreated = Date.parse(metadata.creationTimestamp);
 				const sourceCreated = Date.parse(source.metadata.creationTimestamp);
 				assert(Number.isFinite(podCreated) && Number.isFinite(sourceCreated) && sourceCreated < podCreated);
@@ -357,7 +400,7 @@ export async function readSessionRecoveryWriterReadbackV1(input: {
 		boundarySha256: sha([boundary(rows), [...dependencies.values()].sort((a, b) =>
 			(a.kind + "/" + a.name).localeCompare(b.kind + "/" + b.name))]),
 		...install,
-		live: [...new Map(live.map((row) => [row.component + row.sha256, row])).values()],
+		live: [...new Map(live.map((row) => [JSON.stringify(row), row])).values()],
 		target,
 		atomicPeer,
 	});

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { parseAllDocuments } from "yaml";
 import {
 	readSessionRecoveryWriterReadbackV1,
 	sessionRecoveryWriterConfigurationV1,
 } from "../deploy/ack/session-compute-readback.ts";
 import type { SessionRecoveryPlanV1 } from "../packages/contracts/src/pilot/session-compute-recovery.ts";
+import { renderAckChart } from "./support/ack-chart.ts";
 
 const namespace = "agent-infra";
 const selector = "app.kubernetes.io/component";
@@ -190,7 +192,7 @@ test("binds terminating Workers, current deployments and atomic targets to named
 	await assert.rejects(read());
 });
 
-test("live defaulted fieldRef matches Helm and mutable environment or mount input is refused", () => {
+test("live defaulted fieldRef matches Helm, known values drift, and unproven inputs stay incomplete", () => {
 	const worker = inputs("worker", "a");
 	const configuration = {
 		kind: "ConfigMap",
@@ -256,5 +258,115 @@ test("live defaulted fieldRef matches Helm and mutable environment or mount inpu
 	configuration.data.MODE = "acs";
 	assert.notDeepEqual(fingerprint(), first);
 	configuration.immutable = false;
-	assert.throws(fingerprint);
+	assert.equal(fingerprint().complete, false);
+});
+
+test("ordinary Secret refs remain unproven without a credential read", () => {
+	const worker = inputs("worker", "a");
+	const spec = structuredClone(worker.spec);
+	const runtime = spec.containers[0]!;
+	Object.assign(runtime, {
+		env: [
+			...runtime.env,
+			{
+				name: "PLATFORM_DATABASE_URL",
+				valueFrom: {
+					secretKeyRef: { name: "agent-infra-database", key: "url" },
+				},
+			},
+		],
+	});
+	Object.assign(runtime, {
+		volumeMounts: [
+			...runtime.volumeMounts,
+			{
+				name: "worker-keyring",
+				mountPath: "/var/run/keys",
+				readOnly: true,
+			},
+		],
+	});
+	Object.assign(spec, {
+		volumes: [
+			...spec.volumes,
+			{
+				name: "worker-keyring",
+				secret: { secretName: "agent-infra-worker-keyring" },
+			},
+		],
+	});
+	const reads: string[] = [];
+	const read = (name: string) => {
+		reads.push(name);
+		assert.equal(name, worker.secret.metadata.name);
+		return worker.secret;
+	};
+	const result = sessionRecoveryWriterConfigurationV1(
+		"platform-worker",
+		spec,
+		read,
+	);
+	assert.equal(result.complete, false);
+	assert(reads.length > 0);
+});
+
+test("reads both real chart writers with a mutable bootstrap database Secret", () => {
+	const databaseName = "agent-infra-platform-database";
+	const data = {
+		"configuration.mjs": Buffer.from("export const fixture = 1;").toString(
+			"base64",
+		),
+	};
+	const result = renderAckChart({
+		configuration: { enabled: true, api: data, worker: data },
+		chartSecrets: {
+			enabled: true,
+			items: {
+				[databaseName]: {
+					data: {
+						url: Buffer.from("postgres://fixture.invalid/database").toString(
+							"base64",
+						),
+					},
+				},
+			},
+		},
+	});
+	assert.equal(result.status, 0, result.stderr);
+	const documents = parseAllDocuments(result.stdout)
+		.map((document) => document.toJSON())
+		.filter(Boolean);
+	const database = documents.find(
+		(entry) => entry.kind === "Secret" && entry.metadata.name === databaseName,
+	);
+	assert(database && database.immutable !== true);
+	for (const role of ["api", "worker"] as const) {
+		const component = `platform-${role}` as const;
+		const deployment = documents.find(
+			(entry) =>
+				entry.kind === "Deployment" &&
+				entry.metadata.name === `agent-infra-${role}`,
+		);
+		const spec = deployment.spec.template.spec;
+		const runtime = spec.containers.find(
+			(container: { name: string }) => container.name === component,
+		);
+		assert.equal(
+			runtime.env.find(
+				(entry: { name: string }) => entry.name === "PLATFORM_DATABASE_URL",
+			).valueFrom.secretKeyRef.name,
+			databaseName,
+		);
+		const fingerprint = sessionRecoveryWriterConfigurationV1(
+			component,
+			spec,
+			(name, kind) => {
+				assert.notEqual(name, databaseName);
+				return documents.find(
+					(entry) => entry.kind === kind && entry.metadata.name === name,
+				);
+			},
+		);
+		assert.equal(fingerprint.complete, false);
+	}
 });

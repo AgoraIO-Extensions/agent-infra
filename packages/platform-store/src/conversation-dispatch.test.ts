@@ -5,6 +5,7 @@ import {
 	randomUUID,
 	sign,
 } from "node:crypto";
+import type { SessionRecoveryInstallationV1 } from "@agent-infra/contracts/pilot";
 import {
 	type ExecutorInstanceMutationV2,
 	executorInstanceAdoptionBytesV2,
@@ -70,6 +71,7 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.ts";
+import { createPostgresSessionComputeRecoveryReaderV1 } from "./session-compute-recovery.js";
 import {
 	markSessionSandboxReadyFixture,
 	seedSessionSandboxFixture,
@@ -3444,6 +3446,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 		"restart-then-stop",
 	] as const)(
 		"rebuilds the same allocation and PVC only after durable stop proof and fresh business authority (%s)",
+		{ timeout: 30_000 },
 		async (mode) => {
 			const work = await seed("conversation.turn.submit.v1", {
 				executionStatus: "completed",
@@ -3459,7 +3462,10 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			}
 			await client`insert into platform.agent_owners (agent_id,owner_id,created_at) values ('agent-dispatch','owner-a',now()),('agent-dispatch','actor-dispatch',now())`;
 			const policy = {
-				namespace: workloadTestPolicy.namespace,
+				namespace:
+					mode === "restart-with-frozen-skill"
+						? "agent-infra"
+						: workloadTestPolicy.namespace,
 				resourceConfigurationHash:
 					workloadResourceConfigurationHashV1(workloadTestPolicy),
 			};
@@ -3488,23 +3494,24 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			});
 			const management = createAgentManagementV1(managementStore);
 			let active = true;
+			const userDirectory = {
+				async resolveUser(userId: string) {
+					return {
+						schemaVersion: 1 as const,
+						userId,
+						accountStatus: active ? ("active" as const) : ("disabled" as const),
+						organizationIds: [],
+						authorizationRevision: "directory-current",
+					};
+				},
+			};
 			const createStore = (
 				sandboxPolicy: SessionSandboxWorkerPolicyV1 = policy,
 			) =>
 				new PostgresConversationDispatchStoreV1({
 					databaseUrl,
 					sandboxPolicy,
-					userDirectory: {
-						async resolveUser(userId) {
-							return {
-								schemaVersion: 1,
-								userId,
-								accountStatus: active ? "active" : "disabled",
-								organizationIds: [],
-								authorizationRevision: "directory-current",
-							};
-						},
-					},
+					userDirectory,
 				});
 			let store = createStore();
 			const actor = {
@@ -4273,6 +4280,72 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					expect(resumed?.resource_policy?.frozenSkillSource).toEqual(
 						expectedSkillSource,
 					);
+					const original = {
+						resourceConfigurationHash: sourcePolicy.resourceConfigurationHash,
+						imageDigest: replacement.policy.imageDigest,
+						sourceSha: "1".repeat(40),
+						compute: "eci" as const,
+					};
+					const release = {
+						revision: 4,
+						sourceSha: original.sourceSha,
+						receiptSha256: "2".repeat(64),
+					};
+					const installation: SessionRecoveryInstallationV1 = {
+						clusterUid: randomUUID(),
+						namespaceUid: randomUUID(),
+						deployed: release,
+						deploymentIdentity:
+							"system:serviceaccount:agent-infra-deployer:production-deployer",
+						scopes: [],
+						configurationSha256: "3".repeat(64),
+						observedAt: new Date().toISOString(),
+						historyComplete: true,
+						history: [
+							{
+								...original,
+								releaseReceiptSha256: release.receiptSha256,
+								capacityEvidenceSha256: "4".repeat(64),
+								templateAdoptionSha256: "5".repeat(64),
+							},
+						],
+					};
+					const currentCapacity = target.verified.executionCapacity;
+					const reader = createPostgresSessionComputeRecoveryReaderV1(
+						databaseUrl,
+						userDirectory,
+					);
+					const projectWriter = async () =>
+						(
+							await reader.read([original], installation, {
+								admissions: [],
+								fenced: [],
+								retainedCapacity: [
+									{
+										...original,
+										resourceProfileRef: currentCapacity.resourceProfileRef,
+										maximumConcurrentExecutions:
+											currentCapacity.maximumConcurrentExecutions,
+										verifiedResourceHashes: [
+											currentCapacity.resourceConfigurationHash,
+										],
+									},
+								],
+							})
+						).bindings[0]?.writer;
+					try {
+						expect(await projectWriter()).toBe("present");
+						active = false;
+						expect(await projectWriter()).toBe("unknown");
+						active = true;
+						const [lease] =
+							await client`select lease_expires_at from platform.outbox_items where id = ${request.itemId}`;
+						await client`update platform.outbox_items set lease_expires_at = now() - interval '1 second' where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("unknown");
+						await client`update platform.outbox_items set lease_expires_at = ${lease!.lease_expires_at} where id = ${request.itemId}`;
+					} finally {
+						await reader.close();
+					}
 				}
 				if (mode === "stop-during-prepare") {
 					expect(

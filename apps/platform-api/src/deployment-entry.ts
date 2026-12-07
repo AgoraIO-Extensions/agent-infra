@@ -531,13 +531,14 @@ function assembleStandardTemplateReleaseApp() {
 function assembleDeploymentOperationsApp(configurationModule: string) {
 	const publication = assembleStandardTemplateReleaseApp();
 	if (sessionComputeRecovery === undefined) return publication;
-	const recovery = createSessionComputeRecoveryAppV1(
-		configuredDatabaseUrl,
-		bindSessionComputeRecoveryDeploymentV1(
+	const resolveUser = browser.identity.resolveUser;
+	const recovery = createSessionComputeRecoveryAppV1(configuredDatabaseUrl, {
+		...bindSessionComputeRecoveryDeploymentV1(
 			configurationModule,
 			sessionComputeRecovery,
 		),
-	);
+		...(resolveUser && { userDirectory: { resolveUser } }),
+	});
 	if (!publication) return recovery;
 	publication.app.route("/", recovery.app);
 	return {

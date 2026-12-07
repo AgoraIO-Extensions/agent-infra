@@ -2,13 +2,18 @@ import { z } from "zod";
 
 export const sessionComputeRecoveryPathV1 =
 	"/internal/ops/session-compute-recovery";
+// The compact v1 Plan contains up to 24 binding pairs, 52 writer rows and 32
+// 128-byte reasons. Leave room for ZIP metadata and an uncompressed member.
+export const sessionRecoveryMaximumPlanBytesV1 = 32 * 1024;
+export const sessionRecoveryMaximumArchiveBytesV1 = 36 * 1024;
+export const sessionRecoveryMaximumRequestBytesV1 = 80 * 1024;
 export const sessionComputeRecoveryAudienceV1 = (hash: string) =>
 	`urn:agent-infra:session-compute-recovery:v1:${hash}`;
 export const recoverySha256V1 = z.string().regex(/^[a-f0-9]{64}$/);
 const sha40 = z.string().regex(/^[a-f0-9]{40}$/);
 const id = z.string().regex(/^[1-9][0-9]{0,19}$/);
 const uid = z.uuid();
-const instant = z.iso.datetime();
+const instant = z.iso.datetime().max(24);
 const revision = z.number().int().positive();
 const productionDeployer = z.literal(
 	"system:serviceaccount:agent-infra-deployer:production-deployer",
@@ -67,6 +72,8 @@ const component = z.enum(["platform-api", "platform-worker"]);
 const writerConfiguration = z.strictObject({
 	component,
 	sha256: recoverySha256V1,
+	// A partial readback is bound for drift, but cannot prove writer admission.
+	complete: z.literal(false).optional(),
 });
 
 export const SessionRecoveryWriterReadbackV1Schema = z.strictObject({
@@ -85,6 +92,15 @@ export type SessionRecoveryWriterReadbackV1 = z.infer<
 	typeof SessionRecoveryWriterReadbackV1Schema
 >;
 
+const retainedCapacity = SessionRecoveryBindingV1Schema.extend({
+	resourceProfileRef: z.string().regex(/^[\x21-\x7e]{1,256}$/),
+	maximumConcurrentExecutions: z.number().int().positive(),
+	verifiedResourceHashes: z.array(recoverySha256V1).min(1).max(2),
+});
+export type SessionRecoveryRetainedCapacityV1 = z.infer<
+	typeof retainedCapacity
+>;
+
 const request = {
 	schemaVersion: z.literal(1),
 	plan: SessionRecoveryPlanV1Schema,
@@ -101,7 +117,10 @@ export const SessionRecoveryRequestV1Schema = z.discriminatedUnion("phase", [
 		...request,
 		phase: z.literal("apply"),
 		finalPlanSha256: recoverySha256V1,
-		finalPlanArchive: z.base64().min(1).max(22_000),
+		finalPlanArchive: z
+			.base64()
+			.min(1)
+			.max(4 * Math.ceil(sessionRecoveryMaximumArchiveBytesV1 / 3)),
 	}),
 ]);
 export type SessionRecoveryRequestV1 = z.infer<
@@ -170,6 +189,10 @@ export const SessionRecoveryInstallationV1Schema = z.strictObject({
 							.array(
 								writerConfiguration.extend({
 									admissions: z.array(bindings.element).max(24),
+									retainedCapacity: z
+										.array(retainedCapacity)
+										.max(48)
+										.optional(),
 								}),
 							)
 							.min(2)

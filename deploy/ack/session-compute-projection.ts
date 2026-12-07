@@ -7,6 +7,8 @@ import {
 	sessionComputeRecoveryPathV1,
 	sessionRecoveryArtifactNameV1,
 	sessionRecoveryFinalPlanEntryV1,
+	sessionRecoveryMaximumPlanBytesV1,
+	sessionRecoveryMaximumRequestBytesV1,
 	SessionRecoveryFinalPlanV1Schema,
 	SessionRecoveryWriterReadbackV1Schema,
 	type SessionRecoveryWriterReadbackV1,
@@ -40,6 +42,7 @@ export function sessionRecoveryPlanArtifactV1(
 		query,
 		projection,
 	})) : queryBody;
+	if (Buffer.byteLength(body) > sessionRecoveryMaximumPlanBytesV1) throw unavailable();
 	return {
 		name: sessionRecoveryArtifactNameV1(projection ? "plan" : "query", query.plan.attempt, query.planSha256),
 		entry: projection ? sessionRecoveryFinalPlanEntryV1 : "session-compute-recovery-query.json",
@@ -146,6 +149,7 @@ export async function readSessionComputeRecoveryV1(input: {
 			return pods;
 		};
 		const body = JSON.stringify(query);
+		if (Buffer.byteLength(body) > sessionRecoveryMaximumRequestBytesV1) throw unavailable();
 		const hash = sha256(body);
 		const signal = AbortSignal.timeout(15_000);
 		const confirmWriters = async () => {

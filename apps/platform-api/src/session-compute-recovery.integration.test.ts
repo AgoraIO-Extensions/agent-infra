@@ -15,6 +15,8 @@ import {
 	sessionComputeRecoveryAudienceV1,
 	sessionComputeRecoveryPathV1,
 	sessionRecoveryFinalPlanEntryV1,
+	sessionRecoveryMaximumPlanBytesV1,
+	sessionRecoveryMaximumRequestBytesV1,
 	sessionRecoveryWriterArtifactNameV1,
 } from "@agent-infra/contracts/pilot";
 import { migratePlatformDatabase } from "@agent-infra/platform-store";
@@ -23,6 +25,7 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import postgres from "postgres";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { ZipFile } from "yazl";
+import { sessionRecoveryPlanArtifactV1 } from "../../../deploy/ack/session-compute-projection.ts";
 import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
@@ -31,6 +34,7 @@ import {
 	createSessionComputeRecoveryAppV1,
 	type SessionComputeRecoveryDeploymentV1,
 } from "./session-compute-recovery.js";
+import { readSessionRecoveryPlanArchive } from "./session-compute-recovery-archive.js";
 import { bindSessionComputeRecoveryDeploymentV1 } from "./session-compute-recovery-deployment.js";
 
 const hash = (text: string | Buffer) =>
@@ -73,6 +77,89 @@ const request = SessionRecoveryRequestV1Schema.parse({
 	phase: "plan",
 	plan,
 	planSha256,
+});
+
+it("round trips the maximum approved Plan, even as a stored ZIP64 member", async () => {
+	const bindings = Array.from({ length: 24 }, (_, index) => ({
+		...binding,
+		resourceConfigurationHash: hash(`resource-${index}`),
+		imageDigest: `sha256:${hash(`image-${index}`)}`,
+		sourceSha: hash(`source-${index}`).slice(0, 40),
+	}));
+	const writer = (index: number) => ({
+		component:
+			index === 0 || index === 48 || index === 50
+				? ("platform-api" as const)
+				: ("platform-worker" as const),
+		sha256: hash(`writer-${index}`),
+		complete: false as const,
+	});
+	const observedAt = new Date().toISOString();
+	const deployed = { ...plan.deployed, revision: Number.MAX_SAFE_INTEGER };
+	const maximalPlan = SessionRecoveryPlanV1Schema.parse({
+		...plan,
+		command: "deploy",
+		run: "9".repeat(20),
+		attempt: "8".repeat(20),
+		deployed,
+		target: { ...plan.target, revision: Number.MAX_SAFE_INTEGER },
+		bindings,
+		approvalReasons: Array.from({ length: 32 }, (_, index) =>
+			`reason-${index}`.padEnd(128, "a"),
+		),
+	});
+	const query = SessionRecoveryRequestV1Schema.parse({
+		...request,
+		plan: maximalPlan,
+		planSha256: hash(JSON.stringify(maximalPlan)),
+		writerReadback: {
+			observedAt,
+			boundarySha256: hash("boundary"),
+			clusterUid: plan.clusterUid,
+			namespaceUid: plan.namespaceUid,
+			deployed,
+			live: Array.from({ length: 48 }, (_, index) => writer(index)),
+			target: [writer(48), writer(49)],
+			atomicPeer: [writer(50), writer(51)],
+		},
+	});
+	const projection = SessionRecoveryProjectionV1Schema.parse({
+		schemaVersion: 1,
+		requestSha256: hash(JSON.stringify(query)),
+		observationSha256: hash("observation"),
+		configurationSha256: hash("configuration"),
+		observedAt,
+		bindings: bindings.map((entry) => ({
+			...entry,
+			allocation: "unknown",
+			writer: "unknown",
+		})),
+	});
+	const final = sessionRecoveryPlanArtifactV1(query, projection);
+	expect(Buffer.byteLength(final.body)).toBeGreaterThan(16_384);
+	const zip = new ZipFile();
+	const output = buffer(zip.outputStream);
+	zip.addReadStream(Readable.from([Buffer.from(final.body)]), final.entry, {
+		compress: false,
+		forceZip64Format: true,
+	});
+	zip.end({ comment: "", forceZip64Format: true });
+	const archive = await output;
+	expect(await readSessionRecoveryPlanArchive(archive)).toEqual({
+		schemaVersion: 1,
+		query,
+		projection,
+	});
+	const apply = SessionRecoveryRequestV1Schema.parse({
+		...query,
+		phase: "apply",
+		finalPlanSha256: hash(archive),
+		finalPlanArchive: archive.toString("base64"),
+	});
+	expect(Buffer.byteLength(JSON.stringify(apply))).toBeGreaterThan(32_768);
+	expect(Buffer.byteLength(JSON.stringify(apply))).toBeLessThan(
+		sessionRecoveryMaximumRequestBytesV1,
+	);
 });
 const historical = () => ({
 	...binding,
@@ -465,7 +552,7 @@ it("checks the original final ZIP64 Plan, approval scope and projection against 
 	for (const wrong of await Promise.all([
 		asApply(final, "different.json"),
 		asApply(final, undefined, true),
-		asApply({ ...final, extra: "x".repeat(16_384) }),
+		asApply({ ...final, extra: "x".repeat(sessionRecoveryMaximumPlanBytesV1) }),
 	])) {
 		await nativeEvidence(
 			"apply",
@@ -639,7 +726,7 @@ it("uses native current and rolling writer readback with an independently instal
 	const unresolved = readback([
 		api,
 		worker,
-		{ ...rollingWorker, sha256: "0".repeat(64) },
+		{ ...rollingWorker, complete: false },
 	]);
 	await nativeEvidence("plan", false, planSha256, unresolved);
 	expect(await states({ ...request, writerReadback: unresolved })).toEqual([
