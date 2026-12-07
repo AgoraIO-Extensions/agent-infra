@@ -3227,6 +3227,31 @@ else process.exit(1);`,
 		TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
 	});
 	assert.equal(withActive.status, 0, withActive.stderr);
+	// Selecting an immutable image whose caller is unknown cannot let it
+	// attest itself after the executor's Worker source drifts.
+	const selectedApp = join(directory, "selected-app");
+	git("worktree", "add", "--quiet", "--detach", selectedApp, current);
+	const executorPolicy = join(
+		verifier,
+		"apps/platform-worker/src/kubernetes-runtime-policy.ts",
+	);
+	const callerSource = await readFile(executorPolicy, "utf8");
+	await writeFile(
+		executorPolicy,
+		callerSource + "\n// executor caller drift\n",
+	);
+	commit();
+	const unreviewedApp = verify(1, true, {
+		AGENT_INFRA_RELEASE_FILE: currentReleaseFile,
+		AGENT_INFRA_SOURCE_WORKTREE: selectedApp,
+		TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
+		TEST_RENDERER_AVAILABLE: "1",
+	});
+	assert.equal(unreviewedApp.status, 2, unreviewedApp.stdout);
+	assert.equal(JSON.parse(unreviewedApp.stderr).stage, "worker-mapping");
+	await assert.rejects(readFile(dockerLog), { code: "ENOENT" });
+	await writeFile(executorPolicy, callerSource);
+	commit();
 	const overriddenWorker = JSON.parse(
 		verify(1, true, {
 			TEST_ACTIVE_WORKER: "1",

@@ -758,10 +758,13 @@ function workerProofFailure(code, stage, error) {
 
 // Evaluate the previous release's deployable network renderer when its Worker
 // image changes. Only the network projection goes to this local container.
-function imageNetworkTemplates(image, projected, environment) {
+function imageNetworkTemplates(image, projected, environment, candidateImage) {
 	const proof = publishedWorkerRelease(image);
 	if (!proof) workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "publication-source");
-	if (!proof.workerMappingMatches) workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "worker-mapping");
+	const selected = candidateImage && process.env.AGENT_INFRA_RELEASE_FILE &&
+		publishedWorkerRelease(candidateImage)?.selectedAppWorker;
+	if (!(selected ? sameWorkerSource(proof.worker, selected) : proof.workerMappingMatches))
+		workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "worker-mapping");
 	if (proof.rendererMatches)
 		return networkPolicyTemplateDigestsV1(effectiveWorkerNetworkConfig(projected, environment));
 	const script = `
@@ -825,7 +828,7 @@ function checkRolloutWorkerSources(rendered, observed, workerConfigurationSha256
 		const projected = projectWorkerNetworkInputs(networkBytes, environment, networkBytes !== source.bytes);
 		const templates = worker.image === candidate.image && targetMatchesSource
 			? networkPolicyTemplateDigestsV1(effectiveWorkerNetworkConfig(projected, environment))
-			: imageNetworkTemplates(worker.image, projected, environment);
+			: imageNetworkTemplates(worker.image, projected, environment, targetMatchesSource ? undefined : candidate.image);
 		if (!same(templates, expectedTemplates)) fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
 	}
 }
@@ -1970,14 +1973,27 @@ function workerNetworkBuildConfig(git, cwd, ref) {
 		.replace(/^\t\tworkspaceCheckpointArchive: "\.\/src\/workspace-checkpoint-archive-cli\.ts",\n/m, "");
 }
 
+function workerSourceProof(git, cwd, ref) {
+	const mapping = workerNetworkMapping(git, cwd, ref);
+	return mapping && { mapping, build: workerNetworkBuildConfig(git, cwd, ref) };
+}
+
+function sameWorkerSource(historical, current) {
+	return historical && current && historical.build === current.build &&
+		(historical.mapping === current.mapping ||
+			(historicalWorkerNetworkMappings.has(historical.mapping) && historicalWorkerNetworkMappings.has(current.mapping)));
+}
+
 // Resolve the exact amd64 image lazily. The selected release or Helm history
 // identifies the publication, and the verified Publish images artifact proves its digest.
 const provenPublishedWorkers = new Map();
 function publishedWorkerRelease(image) {
 	const revisionsFile = process.env.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS;
 	const tree = process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE;
+	const selectedReleaseFile = process.env.AGENT_INFRA_RELEASE_FILE;
+	const appCheckout = process.env.AGENT_INFRA_SOURCE_WORKTREE;
 	if (!revisionsFile || !/^[a-f0-9]{40}$/u.test(tree ?? "") || !/\/platform-worker@sha256:[a-f0-9]{64}$/u.test(image)) return;
-	const key = JSON.stringify([image, tree, revisionsFile, process.env.ACK_NAMESPACE]);
+	const key = JSON.stringify([image, tree, revisionsFile, process.env.ACK_NAMESPACE, selectedReleaseFile, appCheckout]);
 	if (provenPublishedWorkers.has(key)) return provenPublishedWorkers.get(key);
 	let scratch;
 	try {
@@ -1996,7 +2012,9 @@ function publishedWorkerRelease(image) {
 		const historyNamespace = scope.helmHistoryNamespace === undefined ? scope.namespace : scope.helmHistoryNamespace;
 		if (historyNamespace !== scope.namespace && !(scope.release === "agent-infra" && scope.namespace === "agent-infra" &&
 			historyNamespace === "agent-infra-helm-history")) return false;
-		let source = process.env.AGENT_INFRA_RELEASE_FILE && releaseWorkerSource(JSON.parse(readFileSync(process.env.AGENT_INFRA_RELEASE_FILE, "utf8")), image);
+		const selectedSource = selectedReleaseFile &&
+			releaseWorkerSource(JSON.parse(readFileSync(selectedReleaseFile, "utf8")), image);
+		let source = selectedSource;
 		for (const revision of scope.revisions) {
 			if (source) break;
 			const values = JSON.parse(run("helm", ["get", "values", scope.release, "-n", historyNamespace, "--revision", String(revision), "-o", "json"]));
@@ -2011,7 +2029,7 @@ function publishedWorkerRelease(image) {
 		const plan = JSON.parse(readFileSync(planFile, "utf8"));
 		if (plan.status !== "planned" || plan.sourceSha !== source.sha ||
 			!plan.images.some(item => item.name === "platform-worker" && item.digest === image.split("@")[1])) return false;
-		let checkout = process.env.AGENT_INFRA_SOURCE_WORKTREE || verifier;
+		let checkout = appCheckout || verifier;
 		try {
 			git(checkout, ["cat-file", "-e", source.sha + "^{commit}"]);
 		} catch {
@@ -2031,13 +2049,20 @@ function publishedWorkerRelease(image) {
 				{ timeout: 10_000, maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "ignore"] });
 		} catch { /* A release may predate the mounted companion. */ }
 		try {
-			const historical = workerNetworkMapping(git, checkout, source.sha);
-			const current = workerNetworkMapping(git, verifier, tree);
-			proved.workerMappingMatches = Boolean(historical && current &&
-				(historical === current ||
-					(historicalWorkerNetworkMappings.has(historical) && historicalWorkerNetworkMappings.has(current))) &&
-				workerNetworkBuildConfig(git, checkout, source.sha) === workerNetworkBuildConfig(git, verifier, tree));
+			proved.worker = workerSourceProof(git, checkout, source.sha);
+			const executorWorker = workerSourceProof(git, verifier, tree);
+			proved.workerMappingMatches = sameWorkerSource(proved.worker, executorWorker);
 			proved.rendererMatches = sameBlobs(rendererPaths);
+			// The executor can be newer than the frozen App. Use the selected,
+			// published Worker's audited caller as the comparison when its clean
+			// checkout still binds the release and its build mapping is proven.
+			if (selectedSource && appCheckout?.startsWith("/") && checkout === appCheckout && executorWorker &&
+				historicalWorkerNetworkMappings.has(proved.worker?.mapping) && proved.worker.build === executorWorker.build &&
+				git(appCheckout, ["rev-parse", "HEAD"]) === selectedSource.sha &&
+				realpathSync(git(appCheckout, ["rev-parse", "--show-toplevel"])) === realpathSync(appCheckout) &&
+				!git(appCheckout, ["diff", "--name-only", "HEAD", "--"]) &&
+				!git(appCheckout, ["ls-files", "--others", "--exclude-standard"]))
+				proved.selectedAppWorker = proved.worker;
 		} catch { /* Missing Worker mapping remains unproven. */ }
 		provenPublishedWorkers.set(key, proved);
 		return proved;
@@ -2177,7 +2202,7 @@ async function runGate() {
 		workerNetworkSource(target.worker.spec.template.spec, candidate);
 		if (!summary.requiredComputes.includes("acs")) fail("ACS_WORKER_PLACEMENT_UNPROVEN");
 		if (!targetMatchesSource &&
-			!same(imageNetworkTemplates(candidate.image, projected, environment), summary.networkPolicyTemplates))
+			!same(imageNetworkTemplates(candidate.image, projected, environment, candidate.image), summary.networkPolicyTemplates))
 			fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
 		if (atomicPeer?.worker && peerManifest !== renderedManifest && liveRolloutWorkerSpecs([atomicPeer.worker]).length) {
 			const { worker } = workerNetworkSource(atomicPeer.worker.spec.template.spec, candidate);
@@ -2187,7 +2212,8 @@ async function runGate() {
 			const sameRenderer = worker.image === candidate.image && targetMatchesSource;
 			const templates = sameRenderer || targetWorkerReleaseMatches(worker.image)
 				? networkPolicyTemplateDigestsV1(peerConfig.config)
-				: imageNetworkTemplates(worker.image, peerConfig.projected, peerConfig.environment);
+				: imageNetworkTemplates(worker.image, peerConfig.projected, peerConfig.environment,
+					targetMatchesSource ? undefined : candidate.image);
 			if (!same(templates, summary.networkPolicyTemplates)) fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
 		}
 	}
