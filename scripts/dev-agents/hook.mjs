@@ -9,6 +9,8 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+	acceptanceCriteriaNotPassed,
+	closesPrimaryIssue,
 	evaluateIssueGate,
 	extractPrimaryIssueNumbers,
 } from "../../.github/scripts/pr-gates.mjs";
@@ -82,54 +84,6 @@ export function fetchMain(
 	return false;
 }
 
-function withoutFencesAndComments(text) {
-	return String(text)
-		.replace(/```[\s\S]*?```/g, "")
-		.replace(/<!--[\s\S]*?-->/g, "");
-}
-
-function pullRequestAcceptanceStatus(pullRequestBody) {
-	const status = new Map();
-	for (const line of withoutFencesAndComments(pullRequestBody).split("\n")) {
-		const cells = /^\s*\|([^|]*)\|([^|]*)\|/.exec(line);
-		if (!cells) continue;
-		const value = cells[2].replace(/[`*]/g, "").trim().toLowerCase();
-		for (const [, id] of cells[1].matchAll(/\bAC-(\d+)\b/g))
-			status.set(Number(id), value);
-	}
-	return status;
-}
-
-// Closes is allowed when every AC in the Issue body is either marked `pass` in
-// the PR body's acceptance table or, without a row there, already ticked in the
-// Issue by an earlier delivery. Field ACs (`**AC-N:** （现场）…`) are verified
-// after the Issue closes, so they do not hold Closes back.
-export function acceptanceCriteriaNotPassed(
-	issueBody = "",
-	pullRequestBody = "",
-) {
-	const status = pullRequestAcceptanceStatus(pullRequestBody);
-	const missing = [];
-	for (const line of String(issueBody).split("\n")) {
-		const match = /^\s*- \[([ xX])\] \*\*AC-(\d+)/.exec(line);
-		if (!match) continue;
-		if (/^\s*- \[[ xX]\] \*\*AC-\d+:\*\*\s*（现场）/.test(line)) continue;
-		const id = Number(match[2]);
-		const passed = status.has(id)
-			? status.get(id) === "pass"
-			: match[1] !== " ";
-		if (!passed) missing.push(`AC-${id}`);
-	}
-	return missing;
-}
-
-function closesIssue(body, number) {
-	return new RegExp(
-		`^\\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#${number}\\b`,
-		"im",
-	).test(withoutFencesAndComments(body));
-}
-
 export async function checkPullRequestCreate(
 	argv,
 	root,
@@ -190,6 +144,12 @@ export async function checkPullRequestCreate(
 				.flat();
 		}
 	}
+	// The Issue Gate runs the same check in CI; here it fails before the PR exists.
+	if (numbers.length === 1 && closesPrimaryIssue(body, numbers[0])) {
+		const missing = acceptanceCriteriaNotPassed(issue?.body, body);
+		if (missing.length > 0)
+			return `主 Issue #${numbers[0]} 的 ${missing.join("、")} 在 PR 正文验收表中不是 pass（没有该行时看 Issue 是否已勾选）：补齐证据并标为 pass，或改写 \`Refs #${numbers[0]}\`。`;
+	}
 	const gate = evaluateIssueGate({
 		issueNumbers: numbers,
 		issue,
@@ -199,11 +159,6 @@ export async function checkPullRequestCreate(
 		issueComments: comments,
 	});
 	if (!gate.ok) return `PR 正文未通过 Issue Gate 规则：${gate.description}`;
-	if (closesIssue(body, numbers[0])) {
-		const missing = acceptanceCriteriaNotPassed(issue?.body, body);
-		if (missing.length > 0)
-			return `主 Issue #${numbers[0]} 的 ${missing.join("、")} 在 PR 正文验收表中不是 pass（没有该行时看 Issue 是否已勾选）：补齐证据并标为 pass，或改写 \`Refs #${numbers[0]}\`。`;
-	}
 	return null;
 }
 

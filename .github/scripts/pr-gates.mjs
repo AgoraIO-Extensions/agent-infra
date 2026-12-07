@@ -95,6 +95,48 @@ export function extractPrimaryIssueNumbers(body = "") {
   return [...withoutFences.matchAll(PRIMARY_ISSUE_KEYWORD)].map((match) => Number(match[1]));
 }
 
+function withoutFencesAndComments(text) {
+  return String(text ?? "")
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/<!--[\s\S]*?-->/g, "");
+}
+
+function pullRequestAcceptanceStatus(pullRequestBody) {
+  const status = new Map();
+  for (const line of withoutFencesAndComments(pullRequestBody).split("\n")) {
+    const cells = /^\s*\|([^|]*)\|([^|]*)\|/.exec(line);
+    if (!cells) continue;
+    const value = cells[2].replace(/[`*]/g, "").trim().toLowerCase();
+    for (const [, id] of cells[1].matchAll(/\bAC-(\d+)\b/g)) status.set(Number(id), value);
+  }
+  return status;
+}
+
+// Closes is allowed when every AC in the Issue body is either marked `pass` in
+// the PR body's acceptance table or, without a row there, already ticked in the
+// Issue by an earlier delivery. Field ACs (`**AC-N:** （现场）…`) are verified
+// after the Issue closes, so they do not hold Closes back.
+export function acceptanceCriteriaNotPassed(issueBody = "", pullRequestBody = "") {
+  const status = pullRequestAcceptanceStatus(pullRequestBody);
+  const missing = [];
+  for (const line of String(issueBody ?? "").split("\n")) {
+    const match = /^\s*- \[([ xX])\] \*\*AC-(\d+)/.exec(line);
+    if (!match) continue;
+    if (/^\s*- \[[ xX]\] \*\*AC-\d+:\*\*\s*（现场）/.test(line)) continue;
+    const id = Number(match[2]);
+    const passed = status.has(id) ? status.get(id) === "pass" : match[1] !== " ";
+    if (!passed) missing.push(`AC-${id}`);
+  }
+  return missing;
+}
+
+// GitHub closes an Issue for a closing keyword anywhere in the body, not only
+// at the start of a line.
+export function closesPrimaryIssue(body, number) {
+  return new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\\s+#${number}\\b`, "i")
+    .test(withoutFencesAndComments(body));
+}
+
 export function evaluateIssueGate({
   issueNumbers,
   issue,
@@ -144,6 +186,16 @@ export function evaluateIssueGate({
         ok: false,
         description:
           `Agent PR session does not match Issue #${number} claim (PR session ${pullSession ?? "none"}, Issue claim ${issueSession ?? "none"}); add a valid handoff comment with Handoff-From to transfer the claim${counts}`,
+      };
+    }
+  }
+  if (closesPrimaryIssue(pullRequestBody, number)) {
+    const missing = acceptanceCriteriaNotPassed(issue.body, pullRequestBody);
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        description:
+          `Closes #${number} needs every non-field AC to pass: ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not pass in the PR acceptance table nor ticked in the Issue; add the evidence and mark it pass, or use Refs #${number}`,
       };
     }
   }

@@ -80,6 +80,7 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 - `PreToolUse`：执行 [`guard.mjs`](../../scripts/dev-agents/guard.mjs) 的规则。`gh pr create` 前会 fetch main，
   检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文。写 `Closes #N` 时，主 Issue
   中除现场 AC（`**AC-N:** （现场）…`）外的每条 AC 都要在正文验收表中标为 `pass`；表中没有的 AC 须已在 Issue 中勾选。
+  CI 的 Issue Gate 执行同一条检查（实现在 `.github/scripts/pr-gates.mjs`），不经过这个 hook 的会话同样受约束。
 - `SessionStart`：输出本会话的任务卡；启动时，干净的 detached checkout 会快进到最新 main。
 - `UserPromptSubmit`、`Stop`：
   - 把巡检写给本会话的未读通知注入上下文，每条只送达一次。
