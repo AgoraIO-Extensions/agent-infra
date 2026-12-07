@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { maxPreflightMeasurementBatch, pack, unpack, type ResultSnapshot } from "./preflight-results.ts";
@@ -115,7 +118,7 @@ type SecretData = Record<string, string>;
 const existingArchiveSha256 = (data: SecretData) => createHash("sha256").update(Buffer.from(data["results.gz"] ?? "", "base64")).digest("hex");
 type ArchiveWrite = { snapshot: ResultSnapshot; active?: ResultSnapshot };
 type Adoption = { tuple: MeasurementTuple; submissionRef: string };
-type KubeCommand = (args: string[], input?: string) => Promise<string> | string;
+type KubeCommand = (args: string[]) => Promise<string> | string;
 type Lookup =
 	| { status: "legacy-unverified" | "available" }
 	| { status: "legacy-unknown"; original?: Origin }
@@ -430,7 +433,15 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 				{ op: "add", path: "/data", value: data },
 			];
 			try {
-				await kubectl(["patch", "secret", preflightResultSecret, "--type=json", "--patch-file=/dev/stdin", "-o", "name"], JSON.stringify(patch));
+				// kubectl reopens the path and Node child stdin on Linux is a socket.
+				const directory = await mkdtemp(join(tmpdir(), "preflight-attempt-patch-"));
+				try {
+					const file = join(directory, "patch.json");
+					await writeFile(file, JSON.stringify(patch), { mode: 0o600, flag: "wx" });
+					await kubectl(["patch", "secret", preflightResultSecret, "--type=json", "--patch-file", file, "-o", "name"]);
+				} finally {
+					await rm(directory, { recursive: true, force: true });
+				}
 			} catch {
 				// A failed response can follow a successful write. Read the original record before deciding.
 			}
