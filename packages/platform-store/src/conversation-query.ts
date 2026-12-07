@@ -881,13 +881,41 @@ type RunStatement = <T>(statement: Promise<T>) => Promise<T>;
 
 const runStatement: RunStatement = (statement) => statement;
 
-function cancellableStatements(signal: AbortSignal, terminate: () => void) {
+const retiringReads = new WeakMap<
+	ReturnType<typeof postgres>,
+	Map<number, () => void>
+>();
+
+function retireReadConnection(
+	client: ReturnType<typeof postgres>,
+	connection: { id: number; terminate(): void },
+): Promise<void> {
+	let retiring = retiringReads.get(client);
+	if (!retiring) {
+		const waiters = new Map<number, () => void>();
+		const onclose = client.options.onclose;
+		client.options.onclose = (id) => {
+			const notify = waiters.get(id);
+			waiters.delete(id);
+			notify?.();
+			onclose?.(id);
+		};
+		retiringReads.set(client, waiters);
+		retiring = waiters;
+	}
+	const closed = Promise.withResolvers<void>();
+	retiring.set(connection.id, closed.resolve);
+	connection.terminate();
+	return closed.promise;
+}
+
+function cancellableStatements(signal: AbortSignal, retire: () => void) {
 	let active = false;
 	let previous: Promise<unknown> = Promise.resolve();
 	const cancel = () => {
 		// postgres.js flushes the lazy query with setImmediate before Node 24's timer phase.
 		setTimeout(() => {
-			if (active) terminate();
+			if (active) retire();
 		}, 0);
 	};
 	signal.addEventListener("abort", cancel, { once: true });
@@ -1236,40 +1264,49 @@ export async function repeatableRead<T>(
 	signal?: AbortSignal,
 ): Promise<T> {
 	if (signal?.aborted) return unavailable();
-	const result = await client.begin(
-		"isolation level repeatable read read only",
-		async (transaction) => {
-			if (!signal) return read(transaction, runStatement);
-			if (signal.aborted) return unavailable();
-			let retire: (() => void) | undefined;
-			// Use the dispatch hook postgres.js 3.4.9 uses to reserve the transaction's
-			// connection. On abort, only this connection is retired. PostgreSQL checks
-			// for its disconnect even while the query is running.
-			const captureConnection = {
-				prepare: false,
-				onexecute(connection: { terminate(): void }) {
-					retire = () => connection.terminate();
-					return true;
-				},
-			};
-			await transaction.unsafe(
-				"set local client_connection_check_interval = '100ms'",
-				[],
-				captureConnection,
-			);
-			if (!retire || signal.aborted) return unavailable();
-			const statements = cancellableStatements(signal, retire);
-			try {
-				const value = await read(transaction, statements.run);
+	let retirement: Promise<void> | undefined;
+	try {
+		const result = await client.begin(
+			"isolation level repeatable read read only",
+			async (transaction) => {
+				if (!signal) return read(transaction, runStatement);
 				if (signal.aborted) return unavailable();
-				return value;
-			} finally {
-				statements.dispose();
-			}
-		},
-	);
-	if (signal?.aborted) return unavailable();
-	return result as T;
+				let retire: (() => void) | undefined;
+				// Use the dispatch hook postgres.js 3.4.9 uses to reserve the transaction's
+				// connection. On abort, only this connection is retired. PostgreSQL checks
+				// for its disconnect even while the query is running.
+				const captureConnection = {
+					prepare: false,
+					onexecute(connection: { id: number; terminate(): void }) {
+						retire = () => {
+							retirement = retireReadConnection(client, connection);
+						};
+						return true;
+					},
+				};
+				await transaction.unsafe(
+					"set local client_connection_check_interval = '100ms'",
+					[],
+					captureConnection,
+				);
+				if (!retire || signal.aborted) return unavailable();
+				const statements = cancellableStatements(signal, retire);
+				try {
+					const value = await read(transaction, statements.run);
+					if (signal.aborted) return unavailable();
+					return value;
+				} finally {
+					statements.dispose();
+				}
+			},
+		);
+		if (signal?.aborted) return unavailable();
+		return result as T;
+	} finally {
+		// Let begin reject and process the rollback before waiting for the socket
+		// close. A late rollback would move the already closed slot out of the pool.
+		if (retirement) await retirement;
+	}
 }
 
 function countResource(value: unknown): number {
@@ -2899,7 +2936,10 @@ export class PostgresConversationQueryV1 {
 
 	async close(): Promise<void> {
 		try {
-			await this.#client.end();
+			// A retired slot can retain driver query state until the pool reopens it.
+			await this.#client.end(
+				retiringReads.has(this.#client) ? { timeout: 5 } : undefined,
+			);
 		} catch {
 			return unavailable();
 		}
