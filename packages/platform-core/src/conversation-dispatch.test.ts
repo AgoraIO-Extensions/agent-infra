@@ -4864,8 +4864,15 @@ it.each(["conflict", "refusal"] as const)(
 			},
 		});
 		const finish = vi.spyOn(store, "finish");
-		const runtimeHost = new FakeConversationRuntimeHostV1();
-		runtimeHost.events = async function* () {
+		const runtimeHost: ConversationRuntimeHostPortV1 =
+			new FakeConversationRuntimeHostV1();
+		runtimeHost.events = async function* (_request, _signal, hooks) {
+			hooks?.archiveTarget?.({
+				podUid: "pod",
+				pvcUid: null,
+				resourceFence: 1,
+				sourceResourceFence: 1,
+			});
 			if (failure === "refusal")
 				throw new ConversationRuntimeHostError("RUNTIME_DRIVER_INVALID", false);
 			yield {

@@ -31,6 +31,7 @@ import { parseRuntimeOAuthConfigurationsByAgentAndPrincipalV1 } from "@agent-inf
 import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
 import { validateRuntimeModelProjectionV4 } from "@agent-infra/model-catalog";
 import {
+	type ConversationArchiveTargetProofV1,
 	type ConversationDispatchAuthorizationPortV1,
 	type ConversationDispatchClaimV1,
 	type ConversationRuntimeDispatchRequestV1,
@@ -223,14 +224,11 @@ export interface ConversationRuntimeOptionsV2 {
 		readonly skipControlReadiness?: true;
 		/** Require a fresh Session Sandbox resource receipt for a control route. */
 		readonly requireSandboxObservation?: true;
+		readonly archiveRecovery?: true;
 	}) => Promise<{
 		readonly baseUrl: string;
 		readonly corePodAdmission?: true;
-		readonly archiveTarget?: {
-			readonly podUid: string;
-			readonly pvcUid: string | null;
-			readonly resourceFence: number;
-		};
+		readonly archiveTarget?: ConversationArchiveTargetProofV1;
 		readonly sessionBrowserFacts?: true;
 		readonly oauthServiceToken?: string;
 		readonly serviceToken: string;
@@ -717,7 +715,10 @@ export function createConversationRuntimeV2(
 				sandboxResource: state.sandboxResource,
 				...executionPodBinding(state, command),
 				...(context.claim.archiveRecovery
-					? { requireSandboxObservation: true as const }
+					? {
+							requireSandboxObservation: true as const,
+							archiveRecovery: true as const,
+						}
 					: {}),
 				purpose: authority.purpose,
 				command,
@@ -778,7 +779,10 @@ export function createConversationRuntimeV2(
 				sandboxResource: state.sandboxResource,
 				...executionPodBinding(state, command),
 				...(context.claim.archiveRecovery
-					? { requireSandboxObservation: true as const }
+					? {
+							requireSandboxObservation: true as const,
+							archiveRecovery: true as const,
+						}
 					: {}),
 				purpose: finalRoute.authority.purpose,
 				command,
@@ -844,7 +848,10 @@ export function createConversationRuntimeV2(
 					sandboxResource: state.sandboxResource,
 					...executionPodBinding(state, command),
 					...(context.claim.archiveRecovery
-						? { requireSandboxObservation: true as const }
+						? {
+								requireSandboxObservation: true as const,
+								archiveRecovery: true as const,
+							}
 						: {}),
 					purpose: postTargetRoute.authority.purpose,
 					command,
@@ -1039,7 +1046,10 @@ export function createConversationRuntimeV2(
 					sandboxResource: state.sandboxResource,
 					...executionPodBinding(state, command),
 					...(prepared.context.claim.archiveRecovery
-						? { requireSandboxObservation: true as const }
+						? {
+								requireSandboxObservation: true as const,
+								archiveRecovery: true as const,
+							}
 						: {}),
 					purpose: decision.authority.purpose,
 					command,
@@ -1618,6 +1628,7 @@ export function createConversationRuntimeV2(
 	async function recover(
 		request: OriginalStatusRequest | ConversationRuntimeStatusRequestV2,
 		signal?: AbortSignal,
+		archiveTarget?: (proof: ConversationArchiveTargetProofV1) => void,
 	) {
 		const active = combined(signal);
 		const prepared = await prepare(request, "session.status", active);
@@ -1797,6 +1808,13 @@ export function createConversationRuntimeV2(
 			)
 				unavailable("RUNTIME_ROUTE_STALE");
 		}
+
+		if (
+			archiveTarget &&
+			response.outcome === "found" &&
+			prepared.target.archiveTarget
+		)
+			archiveTarget(prepared.target.archiveTarget);
 		if (response.outcome === "found" && !state.hostSessionRef)
 			return {
 				schemaVersion: 2 as const,
@@ -2172,7 +2190,7 @@ export function createConversationRuntimeV2(
 				active,
 			);
 		},
-		async acknowledge(request, signal) {
+		async acknowledge(request, signal, archiveTarget) {
 			const active = combined(signal);
 			const proven = drains.get(contextFor(request));
 			if (proven) {
@@ -2202,6 +2220,8 @@ export function createConversationRuntimeV2(
 					drains.set(prepared.context, prepared);
 					if (prepared.context.claim.archiveRecovery)
 						await assertCurrentPrepared(prepared, "events.ack", active);
+					if (prepared.target.archiveTarget)
+						archiveTarget?.(prepared.target.archiveTarget);
 					continueSafetyEvidence(prepared);
 					return;
 				} catch (error) {
@@ -2222,6 +2242,8 @@ export function createConversationRuntimeV2(
 					await acknowledgePrepared(prepared, request.confirmedCursor, active);
 					if (prepared.context.claim.archiveRecovery)
 						await assertCurrentPrepared(prepared, "events.ack", active);
+					if (prepared.target.archiveTarget)
+						archiveTarget?.(prepared.target.archiveTarget);
 					continueSafetyEvidence(prepared);
 					return;
 				} catch (error) {
@@ -2285,6 +2307,8 @@ export function createConversationRuntimeV2(
 									active,
 									true,
 								);
+							if (prepared.target.archiveTarget)
+								hooks?.archiveTarget?.(prepared.target.archiveTarget);
 							delivered++;
 							yield event;
 							if (event.type === "completed") terminal = true;

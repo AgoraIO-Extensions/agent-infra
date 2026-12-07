@@ -233,6 +233,11 @@ export interface WorkloadRuntimeOptionsV1 {
 		/** Store-owned Sandbox identifier supplied only after live Service identity verification. */
 		readonly sessionSandboxId?: string;
 		readonly registeredSessionPodUid?: string;
+		/** Original Session target and its live transport authentication, supplied by the archive resolver. */
+		readonly archiveSession?: {
+			readonly sandboxId: string;
+			readonly serviceToken: string;
+		};
 		readonly browserBinding?: {
 			readonly agentId: string;
 			readonly sessionId: string;

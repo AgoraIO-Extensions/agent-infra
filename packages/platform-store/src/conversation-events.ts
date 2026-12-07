@@ -891,6 +891,7 @@ async function currentDispatchLease(
 			(command.transition === undefined &&
 				row.execution_id === command.executionId &&
 				row.archive_recovery_intent === lockedArchiveIntent &&
+				command.dispatchLease.archiveTarget !== undefined &&
 				(await revalidateArchiveEvent(
 					transaction,
 					{
@@ -900,6 +901,7 @@ async function currentDispatchLease(
 						sessionGeneration: command.sessionGeneration,
 						deliveryFence: command.deliveryFence,
 						intentId: row.archive_recovery_intent,
+						archiveTarget: command.dispatchLease.archiveTarget,
 					},
 					directory,
 				)))) &&

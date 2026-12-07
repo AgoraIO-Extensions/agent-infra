@@ -145,7 +145,34 @@ it.each([
 			keyId: "archive-fixture",
 			privateKey: key.privateKey,
 		};
-		const probeRuntime = vi.fn(f.options.probeRuntime);
+		const fetchReadiness = vi.fn<typeof fetch>(async (_url, init) => {
+			const { grant, ...binding } = JSON.parse(String(init?.body));
+			expect(grant.token).toMatch(/^[^.]+[.][^.]+[.][^.]+$/);
+			expect(binding).not.toHaveProperty("browserBinding");
+			expect(binding.observationOnly).toBe(true);
+			return Response.json({
+				...binding,
+				core: "passed",
+				capabilities: {
+					modelSelection: false,
+					attachments: false,
+					resultFiles: false,
+					connection: false,
+					supplementaryInstruction: false,
+				},
+			});
+		});
+		const probeRuntime = vi.fn(
+			createWorkloadRuntimeProbeV1({
+				namespace: f.options.policy.namespace,
+				workerId: signing.workerId,
+				authorization: createWorkloadReadinessAuthorizationV1({
+					...signing,
+					serviceToken: sessionSandboxDeploymentTokenFixture,
+				}),
+				fetch: fetchReadiness,
+			}),
+		);
 		const workload = {
 			...f.options,
 			probeRuntime,
@@ -162,9 +189,12 @@ it.each([
 				},
 			},
 		};
-		const receive = createProductionSessionSandboxReceiverV1(workload, {
-			serviceToken: sessionSandboxDeploymentTokenFixture,
-		});
+		const receive = createProductionSessionSandboxReceiverV1(
+			{ ...workload, probeRuntime: f.options.probeRuntime },
+			{
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			},
+		);
 		await receive(f.claim, signal);
 		const pod = await f.client.read<V1Pod>("Pod", f.claim.sandbox.resourceName);
 		if (!pod?.metadata) throw new Error("Expected prepared Pod");
@@ -196,14 +226,13 @@ it.each([
 			resource.metadata.uid = "same-name-replacement";
 		}
 		if (change === "readiness")
-			probeRuntime.mockRejectedValue(
-				new Error("synthetic signed readiness rejection"),
-			);
+			fetchReadiness.mockResolvedValue(new Response(null, { status: 403 }));
 		const target = resolver({
 			signal,
 			purpose: "control",
 			command: "session.status",
 			requireSandboxObservation: true,
+			archiveRecovery: true,
 			agentId: f.claim.sandbox.agentId,
 			conversationId: f.claim.sandbox.sessionId,
 			principal: f.claim.sandbox.principal,
@@ -228,15 +257,20 @@ it.each([
 		});
 		if (change === "original") {
 			const verified = await target;
+			expect(fetchReadiness.mock.calls[0]?.[0]).toBe(
+				`${verified.baseUrl}/internal/runtime/v1/readiness`,
+			);
 			expect(verified.archiveTarget).toMatchObject({
-				resourceFence: f.claim.resourceFence,
+				resourceFence: f.claim.resourceFence + 1,
+				sourceResourceFence: f.claim.resourceFence,
 				podUid: expect.any(String),
 				pvcUid: expect.any(String),
 			});
 			expect(probeRuntime).toHaveBeenCalledExactlyOnceWith(
 				expect.objectContaining({
-					sessionSandboxId: f.claim.sandbox.sandboxId,
-					registeredSessionPodUid: verified.archiveTarget?.podUid,
+					archiveSession: expect.objectContaining({
+						sandboxId: f.claim.sandbox.sandboxId,
+					}),
 				}),
 			);
 		} else {

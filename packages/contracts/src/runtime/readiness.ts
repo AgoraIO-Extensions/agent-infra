@@ -33,6 +33,8 @@ export const WorkloadReadinessRequestBindingV1Schema =
 		schemaVersion: z.literal(1),
 		requestId: RequestIdV1Schema,
 		traceId: TraceIdV1Schema,
+		/** Control read only. This probe never refreshes or invalidates Browser assembly. */
+		observationOnly: z.literal(true).optional(),
 		browserDeclaration: BrowserCapabilityDeclarationV1Schema.optional(),
 		browserBinding: BrowserCapabilityBindingV1Schema.optional(),
 		browserRelease: z

@@ -4,6 +4,7 @@ import type {
 	AgentManagementStateV1,
 	ConversationArchiveRecoveryQueryV1,
 	ConversationArchiveRecoveryResultV1,
+	ConversationArchiveTargetProofV1,
 	ConversationDispatchClaimV1,
 	ConversationExecutionAuthorityV1,
 	TaskPrincipalV1,
@@ -14,6 +15,7 @@ import {
 	isTaskAuthorizationCurrentV1,
 	PersonalApiCredentialErrorV1,
 	parseConversationArchiveStateV1,
+	parseConversationArchiveTargetProofV1,
 	parseStoredTaskAuthorizationBoundaryV1,
 	parseTaskAuthorizationBoundaryV1,
 	resolveCurrentPersonalApiUserV1,
@@ -366,6 +368,7 @@ export async function revalidateArchiveEvent(
 		sessionGeneration: number;
 		deliveryFence: number;
 		intentId: string;
+		archiveTarget: ConversationArchiveTargetProofV1;
 	},
 	directory: TaskUserDirectoryV1 | undefined,
 ) {
@@ -407,6 +410,7 @@ export async function revalidateArchiveEvent(
 				archiveRecovery: { intentId: input.intentId },
 			},
 			directory,
+			input.archiveTarget,
 		),
 	);
 }
@@ -498,6 +502,7 @@ export async function readBoundArchiveRecovery(
 		| "archiveRecovery"
 	>,
 	directory: TaskUserDirectoryV1 | undefined,
+	archiveTarget?: ConversationArchiveTargetProofV1,
 ) {
 	const recovery = claim.archiveRecovery;
 	if (!recovery) return undefined;
@@ -559,10 +564,19 @@ export async function readBoundArchiveRecovery(
 			name: string;
 			namespace: string | null;
 			pvc: unknown;
+			desired_state: string;
+			observation: {
+				resources?: readonly {
+					kind: string;
+					uid: string;
+					name: string;
+					namespace: string;
+				}[];
+			} | null;
 			fence: string;
 		}[]
 	>`
-		select resource_name as name, resource_policy->>'namespace' as namespace, resource_fence::text as fence,
+		select desired_state, resource_observation as observation, resource_name as name, resource_policy->>'namespace' as namespace, resource_fence::text as fence,
 			(select jsonb_build_object('name',r->>'name','namespace',r->>'namespace','uid',r->>'uid')
 			 from jsonb_array_elements(resource_observation->'resources') r where r->>'kind'='PersistentVolumeClaim' limit 1) as pvc
 		from platform.session_sandbox_allocations
@@ -611,6 +625,64 @@ export async function readBoundArchiveRecovery(
 			requireSafeCounter(allocation.fence) !== claim.sandboxResourceFence)
 	)
 		return undefined;
+	if (archiveTarget) {
+		const proved = parseConversationArchiveTargetProofV1(archiveTarget);
+		if (proved.resourceFence !== requireSafeCounter(allocation.fence, 1))
+			return undefined;
+		if (proved.sourceResourceFence !== proved.resourceFence) {
+			const [source] = await tx<
+				{
+					source: {
+						resourceFence?: number;
+						sandbox?: unknown;
+						observation?: unknown;
+					};
+				}[]
+			>`
+				select payload->'lifecycle'->'source' as source from platform.outbox_items
+				where scope_type='conversation' and scope_id=${claim.conversationId}
+					and operation='conversation.sandbox.reconcile.v1'
+					and payload->'lifecycle'->>'stopReceipt' is null
+					and payload->'lifecycle'->>'preparation' is null limit 1 for share
+			`;
+			if (
+				allocation.desired_state !== "stopped" ||
+				source?.source?.resourceFence !== proved.sourceResourceFence ||
+				!isDeepStrictEqual(source.source.sandbox, conversation.sandbox) ||
+				!isDeepStrictEqual(source.source.observation, allocation.observation)
+			)
+				return undefined;
+		} else if (allocation.desired_state !== "running") return undefined;
+		const belongsToTarget = (
+			resource: { uid: string; name: string; namespace: string },
+			uid: string,
+		) =>
+			resource.uid === uid &&
+			resource.name === allocation.name &&
+			resource.namespace === allocation.namespace;
+		const pods =
+			allocation.observation?.resources?.filter(
+				(resource) => resource.kind === "Pod",
+			) ?? [];
+		const pvcs =
+			allocation.observation?.resources?.filter(
+				(resource) => resource.kind === "PersistentVolumeClaim",
+			) ?? [];
+		if (
+			pods.length !== 1 ||
+			!pods.every((resource) => belongsToTarget(resource, proved.podUid)) ||
+			(proved.pvcUid === null
+				? pvcs.length !== 0
+				: pvcs.length !== 1 ||
+					!pvcs.some(
+						(resource) =>
+							resource.uid === proved.pvcUid &&
+							resource.name === allocation.name &&
+							resource.namespace === allocation.namespace,
+					))
+		)
+			return undefined;
+	}
 	if (recovery.preflightFence !== undefined && outbox.status === "failed") {
 		if (
 			intent.status !== "processing" ||

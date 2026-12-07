@@ -330,6 +330,7 @@ describe("platform-core package surface", () => {
 			"parseConnectionConsumerRegistrationIntentV1",
 			"parseConnectionHistoricalRevocationReceiptV1",
 			"parseConversationArchiveStateV1",
+			"parseConversationArchiveTargetProofV1",
 			"parseConversationMetadataRecoveryV1",
 			"parseConversationOperationEventV2",
 			"parseConversationOperationFactV2",

@@ -301,6 +301,10 @@
           "minLength": 1,
           "type": "string"
         },
+        "observationOnly": {
+          "const": true,
+          "type": "boolean"
+        },
         "purpose": {
           "const": "readiness.read",
           "type": "string"
@@ -635,6 +639,10 @@
         "imageDigest": {
           "pattern": "^sha256:[a-f0-9]{64}$",
           "type": "string"
+        },
+        "observationOnly": {
+          "const": true,
+          "type": "boolean"
         },
         "requestId": {
           "minLength": 1,
@@ -1150,6 +1158,10 @@
         "imageDigest": {
           "pattern": "^sha256:[a-f0-9]{64}$",
           "type": "string"
+        },
+        "observationOnly": {
+          "const": true,
+          "type": "boolean"
         },
         "requestId": {
           "minLength": 1,

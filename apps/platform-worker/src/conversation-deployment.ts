@@ -477,9 +477,13 @@ export function createProductionConversationRuntimeResolverV2(options: {
 	async function probeArchiveTarget(
 		input: Parameters<ConversationRuntimeOptionsV2["resolveRuntimeHost"]>[0],
 		deployment: ReturnType<typeof validateAgentWorkloadDesiredV1>,
-		identity: { sandboxId: string; resourceFence: number },
+		identity: {
+			sandboxId: string;
+			resourceFence: number;
+			sourceResourceFence: number;
+		},
 		resources: readonly SessionSandboxResourceIdentityV1[],
-		baseUrl: string,
+		target: { baseUrl: string; serviceToken: string },
 	) {
 		const pods = resources.filter((resource) => resource.kind === "Pod");
 		const pod = pods[0];
@@ -489,12 +493,14 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			const probe = await workload.probeRuntime({
 				agentId: input.agentId,
 				workloadRevision: deployment.workloadRevision,
-				fence: identity.resourceFence,
+				fence: identity.sourceResourceFence,
 				imageDigest: deployment.imageDigest,
-				baseUrl,
+				baseUrl: target.baseUrl,
 				manifest: deployment.runtimeManifest,
-				sessionSandboxId: identity.sandboxId,
-				registeredSessionPodUid: pod.uid,
+				archiveSession: {
+					sandboxId: identity.sandboxId,
+					serviceToken: target.serviceToken,
+				},
 				signal: input.signal,
 			});
 			input.signal.throwIfAborted();
@@ -507,6 +513,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				resources.find((resource) => resource.kind === "PersistentVolumeClaim")
 					?.uid ?? null,
 			resourceFence: identity.resourceFence,
+			sourceResourceFence: identity.sourceResourceFence,
 		};
 	}
 	return async (input) => {
@@ -602,7 +609,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				)
 					throw new Error();
 				let observedResources = controlSource.observation?.resources;
-				if (input.requireSandboxObservation) {
+				if (input.archiveRecovery) {
 					if (
 						!input.principal ||
 						!isDeepStrictEqual(
@@ -633,7 +640,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					const observed = await sandboxAdapter.observe(
 						allocation,
 						observedResources,
-						input.recoverPreRegistrationPod ? "recover-original" : "business",
+						"archive-original",
 						async (proof) =>
 							isDeepStrictEqual(
 								proof,
@@ -657,17 +664,18 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				);
 				return {
 					...target,
-					...(input.requireSandboxObservation && observedResources
+					...(input.archiveRecovery && observedResources
 						? {
 								archiveTarget: await probeArchiveTarget(
 									input,
 									sourceDeployment,
 									{
 										sandboxId: controlSource.sandbox.sandboxId,
-										resourceFence: controlSource.resourceFence,
+										resourceFence: input.sandboxResource.resourceFence,
+										sourceResourceFence: controlSource.resourceFence,
 									},
 									observedResources,
-									target.baseUrl,
+									target,
 								),
 							}
 						: {}),
@@ -888,7 +896,8 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				let observedResources = sandboxResource.observation?.resources;
 				const requireSandboxObservation =
 					input.purpose === "control" &&
-					input.requireSandboxObservation === true;
+					(input.requireSandboxObservation === true ||
+						input.archiveRecovery === true);
 				const maintenanceBinding =
 					input.purpose === "business" || requireSandboxObservation
 						? ((await workload.readMaintenanceBinding?.(
@@ -972,7 +981,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					const observed = await sandboxAdapter.observe(
 						observedAllocation,
 						resources,
-						input.recoverPreRegistrationPod ? "recover-original" : "business",
+						input.archiveRecovery
+							? "archive-original"
+							: input.recoverPreRegistrationPod
+								? "recover-original"
+								: "business",
 						async (proof) =>
 							isDeepStrictEqual(
 								proof,
@@ -981,7 +994,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					);
 					input.signal.throwIfAborted();
 					if (observed.status !== "ready") throw new Error();
-					observedResources = observed.resources;
+					if (input.archiveRecovery) observedResources = observed.resources;
 				}
 				const target = await sessionTransport(
 					service.name,
@@ -1055,7 +1068,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				}
 				return {
 					...target,
-					...(requireSandboxObservation && observedResources
+					...(input.archiveRecovery && observedResources
 						? {
 								archiveTarget: await probeArchiveTarget(
 									input,
@@ -1063,9 +1076,10 @@ export function createProductionConversationRuntimeResolverV2(options: {
 									{
 										sandboxId: sandboxResource.sandbox.sandboxId,
 										resourceFence: sandboxResource.resourceFence,
+										sourceResourceFence: sandboxResource.resourceFence,
 									},
 									observedResources,
-									target.baseUrl,
+									target,
 								),
 							}
 						: {}),

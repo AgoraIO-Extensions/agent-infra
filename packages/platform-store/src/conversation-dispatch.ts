@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { ExecutorInstanceMutationV2 } from "@agent-infra/contracts/runtime";
+import type { ConversationArchiveTargetProofV1 } from "@agent-infra/platform-core";
 import {
 	advanceConversationArchiveV1,
 	type ConversationDispatchClaimDecisionV1,
@@ -533,9 +534,15 @@ export class PostgresConversationDispatchStoreV1
 			await lockArchiveRecoveryGovernance(tx, recovery.intentId);
 			const state = await this.#archivePreflightState(tx, claim);
 			const verified =
-				input.proof === "verified" &&
+				input.proof !== "refused" &&
 				state &&
-				(await readBoundArchiveRecovery(tx, state, claim, this.#userDirectory));
+				(await readBoundArchiveRecovery(
+					tx,
+					state,
+					claim,
+					this.#userDirectory,
+					input.proof,
+				));
 			if (verified && state) {
 				const { last, priorBinding } = verified;
 				const terminalSourceRef =
@@ -2115,6 +2122,7 @@ export class PostgresConversationDispatchStoreV1
 	async archiveOriginalTurn(input: {
 		claim: ConversationDispatchClaimV1;
 		budgetMs: number;
+		archiveTarget?: ConversationArchiveTargetProofV1;
 		acknowledgedCursor?: string;
 		pendingCursor?: string;
 		targetUnavailable?: boolean;
@@ -2155,21 +2163,6 @@ export class PostgresConversationDispatchStoreV1
 					return { status: "ineligible" as const, remainingMs: 0 };
 				const original = await originalOperationBinding(tx, state, claim);
 				if (!original || !original.originalOperationDigest) return null;
-				const hasNewProgress =
-					input.acknowledgedCursor !== undefined ||
-					input.pendingCursor !== undefined ||
-					input.complete === true;
-				let currentRecovery =
-					claim.archiveRecovery && hasNewProgress
-						? await readBoundArchiveRecovery(
-								tx,
-								state,
-								claim,
-								this.#userDirectory,
-							)
-						: undefined;
-				if (claim.archiveRecovery && hasNewProgress && !currentRecovery)
-					return null;
 				const [terminalProof] = await tx<
 					{ ref: string | null }[]
 				>`select coalesce(
@@ -2281,6 +2274,23 @@ export class PostgresConversationDispatchStoreV1
 				const previous = last
 					? parseConversationArchiveStateV1(last.details.archive)
 					: undefined;
+				const hasNewProgress =
+					(input.acknowledgedCursor !== undefined &&
+						input.acknowledgedCursor !== previous?.acknowledgedCursor) ||
+					(input.pendingCursor !== undefined &&
+						input.pendingCursor !== last?.details.pendingCursor);
+				const currentRecovery =
+					claim.archiveRecovery && hasNewProgress && input.archiveTarget
+						? await readBoundArchiveRecovery(
+								tx,
+								state,
+								claim,
+								this.#userDirectory,
+								input.archiveTarget,
+							)
+						: undefined;
+				if (claim.archiveRecovery && hasNewProgress && !currentRecovery)
+					return null;
 				const currentCursor = state.execution.last_runtime_cursor;
 				if (
 					input.acknowledgedCursor !== undefined &&
@@ -2316,20 +2326,11 @@ export class PostgresConversationDispatchStoreV1
 					previous?.lastProgressAtMs !== null &&
 					previous?.lastProgressAtMs !== undefined &&
 					previous.lastProgressAtMs < previous.deadlineAtMs;
-				let completionProven =
+				const completionProven =
 					completed &&
 					(committedAckBeforeDeadline ||
 						(input.complete &&
 							(!previous || clock.now < previous.deadlineAtMs)));
-				if (claim.archiveRecovery && completionProven && !currentRecovery) {
-					currentRecovery = await readBoundArchiveRecovery(
-						tx,
-						state,
-						claim,
-						this.#userDirectory,
-					);
-					completionProven = Boolean(currentRecovery);
-				}
 				const sourceFacts = {
 					terminalSourceVerified: binding.terminalSourceRef !== null,
 					targetUnavailable,

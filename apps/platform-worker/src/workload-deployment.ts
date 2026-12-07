@@ -352,9 +352,10 @@ export function createWorkloadRuntimeProbeV1(options: {
 	readonly log?: (message: string) => void;
 }): PlatformWorkloadWorkerOptionsV1["probeRuntime"] {
 	return async (input) => {
-		const timeoutMs = input.sessionSandboxId
-			? PI_BROWSER_SESSION_READINESS_TIMEOUT_MS
-			: 10_000;
+		const timeoutMs =
+			input.sessionSandboxId || input.archiveSession
+				? PI_BROWSER_SESSION_READINESS_TIMEOUT_MS
+				: 10_000;
 		const signal = AbortSignal.any([
 			input.signal,
 			AbortSignal.timeout(timeoutMs),
@@ -371,12 +372,23 @@ export function createWorkloadRuntimeProbeV1(options: {
 					signal.addEventListener("abort", abort, { once: true });
 				}),
 				(async () => {
-					const sandboxId = input.sessionSandboxId;
+					const archive = input.archiveSession;
+					const sandboxId = archive?.sandboxId ?? input.sessionSandboxId;
+					if (
+						archive &&
+						(input.sessionSandboxId !== undefined ||
+							input.registeredSessionPodUid !== undefined ||
+							input.browserBinding !== undefined ||
+							!/^[\x21-\x7e]{1,8192}$/.test(archive.serviceToken))
+					)
+						throw new Error();
+					const browser = archive
+						? undefined
+						: input.manifest.capabilities?.browser;
 					if (
 						sandboxId !== undefined &&
 						(!/^[a-z0-9](?:[a-z0-9-]{0,53}[a-z0-9])?$/.test(sandboxId) ||
-							!input.browserBinding ||
-							!input.manifest.capabilities?.browser)
+							(!archive && (!input.browserBinding || !browser)))
 					)
 						throw new Error();
 					const service = sandboxId
@@ -398,18 +410,17 @@ export function createWorkloadRuntimeProbeV1(options: {
 						workloadRevision: input.workloadRevision,
 						fence: input.fence,
 						imageDigest: input.imageDigest,
-						...(input.manifest.capabilities?.browser
-							? { browserDeclaration: input.manifest.capabilities.browser }
-							: {}),
-						...(input.manifest.capabilities?.browser && input.browserRelease
+						...(archive ? { observationOnly: true as const } : {}),
+						...(browser ? { browserDeclaration: browser } : {}),
+						...(browser && input.browserRelease
 							? { browserRelease: input.browserRelease }
 							: {}),
-						...(input.manifest.capabilities?.browser && input.browserBinding
+						...(browser && input.browserBinding
 							? { browserBinding: input.browserBinding }
 							: {}),
 					});
 					if (
-						input.manifest.capabilities?.browser &&
+						browser &&
 						(!input.browserBinding ||
 							input.browserBinding.agentId !== input.agentId ||
 							input.browserBinding.workloadRevision !==
@@ -455,7 +466,8 @@ export function createWorkloadRuntimeProbeV1(options: {
 					)
 						throw new Error();
 					let token = authorization.serviceToken;
-					if (sandboxId) {
+					if (archive) token = archive.serviceToken;
+					else if (sandboxId) {
 						token = sessionSandboxServiceTokenV1(
 							token,
 							options.namespace,

@@ -4002,14 +4002,22 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 		async observe(
 			allocation: SessionSandboxAllocationV1,
 			previous: readonly SessionSandboxResourceIdentityV1[] = [],
-			operation: "business" | "control" | "recover-original" = "business",
+			operation:
+				| "business"
+				| "control"
+				| "recover-original"
+				| "archive-original" = "business",
 			confirmRestore?: (
 				evidence: NonNullable<
 					SessionSandboxObservationV1["workspaceCheckpointRestore"]
 				>,
 			) => Promise<boolean>,
 		): Promise<SessionSandboxObservationV1> {
-			const purpose = operation === "recover-original" ? "business" : operation;
+			const archiveReadOnly = operation === "archive-original";
+			const purpose =
+				operation === "recover-original" || archiveReadOnly
+					? "business"
+					: operation;
 			if (options.client.namespace !== allocation.namespace)
 				throw new WorkloadKubernetesError("policy");
 			validateAllocation(
@@ -4051,7 +4059,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					expectedResources,
 					observed.find(({ kind }) => kind === "Pod")?.current,
 				);
-			if (operation === "recover-original") {
+			if (operation === "recover-original" || archiveReadOnly) {
 				// Reconstruct the original Pod spec only when the recorded Pod still exists.
 				// Core Sandbox podTemplate and every other field retain their strict checks.
 				const live = observed.find(({ kind }) => kind === "Pod")
@@ -4264,6 +4272,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				}
 			}
 			if (
+				!archiveReadOnly &&
 				status === "observed" &&
 				purpose === "business" &&
 				allocation.workspaceSnapshotProjection
@@ -4287,6 +4296,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			)
 				status = "observed";
 			if (
+				!archiveReadOnly &&
 				core &&
 				status === "ready" &&
 				purpose === "business" &&

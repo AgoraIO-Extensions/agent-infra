@@ -2343,7 +2343,12 @@ describe("explicit original Turn archive proof", () => {
 				baseUrl: "http://runtime.test",
 				serviceToken: "synthetic-transport-proof",
 				workerId: "transport",
-				archiveTarget: { podUid, pvcUid, resourceFence: 1 },
+				archiveTarget: {
+					podUid,
+					pvcUid,
+					resourceFence: 1,
+					sourceResourceFence: 1,
+				},
 			}));
 			h.fetcher.mockImplementation(async () => {
 				if (drift === "digest")
@@ -2421,6 +2426,7 @@ it("checks the archive authority again after the Runtime acknowledges a committe
 			podUid: "original-pod",
 			pvcUid: "original-pvc",
 			resourceFence: 1,
+			sourceResourceFence: 1,
 		},
 	});
 	h.fetcher.mockImplementation(async () => {

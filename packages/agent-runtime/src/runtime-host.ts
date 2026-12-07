@@ -3061,22 +3061,24 @@ export class RuntimeHost {
 				true,
 			);
 		const claims = verify(request, authenticatedWorkerId);
-		// A delayed, still-valid readiness call cannot restore a superseded release.
+		// Archive readiness never advances the Browser publication clock or composes business capabilities.
+		const observationOnly = claims.observationOnly === true;
 		const older = claims.issuedAt < this.browserReadinessIssuedAt;
-		this.browserReadinessIssuedAt = Math.max(
-			claims.issuedAt,
-			this.browserReadinessIssuedAt,
-		);
-		const browserAssemblyEpoch = older
-			? undefined
-			: ++this.browserAssemblyEpoch;
+		if (!observationOnly)
+			this.browserReadinessIssuedAt = Math.max(
+				claims.issuedAt,
+				this.browserReadinessIssuedAt,
+			);
+		const browserAssemblyEpoch =
+			observationOnly || older ? undefined : ++this.browserAssemblyEpoch;
 		const publishBrowserAssembly = (
 			input:
 				| ReadinessBrowserAssembly
 				| RuntimeBrowserCapabilityAssemblyFailureV1
 				| undefined,
 		) => {
-			if (browserAssemblyEpoch !== this.browserAssemblyEpoch) return;
+			if (observationOnly || browserAssemblyEpoch !== this.browserAssemblyEpoch)
+				return;
 			this.currentBrowserAssembly =
 				input && "binding" in input ? input : undefined;
 			this.browserExecutionContext =

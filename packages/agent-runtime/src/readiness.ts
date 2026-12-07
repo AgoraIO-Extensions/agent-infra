@@ -102,6 +102,11 @@ export function createWorkloadReadinessVerifierV1(options: {
 			if (
 				claims.requestId !== request.requestId ||
 				claims.traceId !== request.traceId ||
+				claims.observationOnly !== request.observationOnly ||
+				(request.observationOnly &&
+					(request.browserDeclaration !== undefined ||
+						request.browserBinding !== undefined ||
+						request.browserRelease !== undefined)) ||
 				!isDeepStrictEqual(
 					claims.browserDeclaration,
 					request.browserDeclaration,

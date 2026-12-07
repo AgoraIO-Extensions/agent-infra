@@ -1,3 +1,4 @@
+import type { ConversationArchiveTargetProofV1 } from "./conversation-archive.js";
 import {
 	parseAuthority,
 	parseClaim,
@@ -397,6 +398,7 @@ export function createConversationDispatchUseCaseV1(
 		]);
 		let archiveManaged = false;
 		let lastAcknowledgedCursor: string | undefined;
+		let lastAcknowledgedTarget: ConversationArchiveTargetProofV1 | undefined;
 		let targetUnavailable: boolean | undefined;
 		const archiveEligible = () =>
 			!claim.metadataRecovery &&
@@ -405,13 +407,16 @@ export function createConversationDispatchUseCaseV1(
 		const archiveCheckpoint = async (
 			complete = false,
 			pendingCursor?: string,
+			eventTarget?: ConversationArchiveTargetProofV1,
 		) => {
 			if (!archiveEligible() || !dependencies.store.archiveOriginalTurn)
 				return undefined;
 			const started = performance.now();
+			const archiveTarget = eventTarget ?? lastAcknowledgedTarget;
 			const result = await dependencies.store.archiveOriginalTurn({
 				claim,
 				budgetMs: recoveryBudgetMs,
+				...(archiveTarget ? { archiveTarget } : {}),
 				...(targetUnavailable !== undefined ? { targetUnavailable } : {}),
 				...(lastAcknowledgedCursor
 					? { acknowledgedCursor: lastAcknowledgedCursor }
@@ -574,17 +579,29 @@ export function createConversationDispatchUseCaseV1(
 		// bound on delivered but unacknowledged cursors.
 		let unacknowledgedCursor: string | undefined;
 		let unacknowledgedEvents = 0;
+		const acknowledgeArchiveCursor = async (confirmedCursor: string) => {
+			let archiveTarget: ConversationArchiveTargetProofV1 | undefined;
+			await dependencies.runtimeHost.acknowledge?.(
+				{ ...eventRequest, confirmedCursor },
+				archiveSignal,
+				claim.archiveRecovery
+					? (proof) => {
+							archiveTarget = proof;
+						}
+					: undefined,
+			);
+			if (claim.archiveRecovery && !archiveTarget)
+				throw new ConversationRuntimeHostError("RUNTIME_FENCE_STALE", true);
+			lastAcknowledgedCursor = confirmedCursor;
+			lastAcknowledgedTarget = archiveTarget;
+		};
 		const acknowledgeCommitted = async () => {
 			if (!unacknowledgedCursor || !dependencies.runtimeHost.acknowledge)
 				return;
 			const confirmedCursor = unacknowledgedCursor;
 			unacknowledgedCursor = undefined;
 			unacknowledgedEvents = 0;
-			await dependencies.runtimeHost.acknowledge(
-				{ ...eventRequest, confirmedCursor },
-				archiveSignal,
-			);
-			lastAcknowledgedCursor = confirmedCursor;
+			await acknowledgeArchiveCursor(confirmedCursor);
 			const checkpoint = await archiveCheckpoint();
 			if (claim.archiveRecovery && !checkpoint)
 				throw new ConversationRuntimeHostError("AUTHORIZATION_REVOKED", true);
@@ -681,11 +698,7 @@ export function createConversationDispatchUseCaseV1(
 			// Recover a committed event whose acknowledgement was lost, including
 			// the last metadata event when the remaining stream is empty.
 			if (claim.runtimeCursor && dependencies.runtimeHost.acknowledge) {
-				await dependencies.runtimeHost.acknowledge(
-					{ ...eventRequest, confirmedCursor: claim.runtimeCursor },
-					archiveSignal,
-				);
-				lastAcknowledgedCursor = claim.runtimeCursor;
+				await acknowledgeArchiveCursor(claim.runtimeCursor);
 				if (archiveManaged) {
 					const checkpoint = await archiveCheckpoint();
 					if (claim.archiveRecovery && !checkpoint)
@@ -698,6 +711,7 @@ export function createConversationDispatchUseCaseV1(
 				leaseOwner: claim.leaseOwner,
 				deliveryFence: claim.deliveryFence,
 			};
+			let eventTarget: ConversationArchiveTargetProofV1 | undefined;
 			const eventCommand = (
 				runtimeEvent: ReturnType<typeof parseRuntimeEvent>,
 				event: ReturnType<typeof normalizedEvent>,
@@ -722,7 +736,10 @@ export function createConversationDispatchUseCaseV1(
 					eventFinalStatus)
 					? { transition }
 					: {}),
-				dispatchLease,
+				dispatchLease: {
+					...dispatchLease,
+					...(eventTarget ? { archiveTarget: eventTarget } : {}),
+				},
 			});
 			// #3378：连续的正文与思考增量在一个事务内持久化，避免每个事件一次往返。批次在
 			// 遇到其他事件、达到上限、空闲 50 ms 或流结束时提交；提交后才确认游标。
@@ -780,13 +797,25 @@ export function createConversationDispatchUseCaseV1(
 					recoveryDeadline
 						? AbortSignal.any([archiveSignal, recoveryDeadline.signal])
 						: archiveSignal,
-					batching ? { beforeRead } : {},
+					{
+						...(batching ? { beforeRead } : {}),
+						...(claim.archiveRecovery
+							? {
+									archiveTarget: (proof: ConversationArchiveTargetProofV1) => {
+										eventTarget = proof;
+									},
+								}
+							: {}),
+					},
 				)
 				[Symbol.asyncIterator]();
 			let pending: Promise<IteratorResult<unknown>> | undefined;
 			try {
 				while (true) {
-					pending ??= iterator.next();
+					if (!pending) {
+						eventTarget = undefined;
+						pending = iterator.next();
+					}
 					let step: IteratorResult<unknown> | "idle";
 					try {
 						step =
@@ -825,6 +854,8 @@ export function createConversationDispatchUseCaseV1(
 					}
 					pending = undefined;
 					if (step.done) break;
+					if (claim.archiveRecovery && !eventTarget)
+						throw new ConversationRuntimeHostError("RUNTIME_FENCE_STALE", true);
 					const runtimeEvent = parseRuntimeEvent(step.value, claim);
 					const event = normalizedEvent(runtimeEvent);
 					const transition = transitionFromEvent(event);
@@ -884,6 +915,7 @@ export function createConversationDispatchUseCaseV1(
 						const obligation = await archiveCheckpoint(
 							false,
 							runtimeEvent.cursor,
+							eventTarget,
 						);
 						if (archiveManaged && !obligation)
 							return { schemaVersion: 1, outcome: "stale" };
@@ -1055,6 +1087,7 @@ export function createConversationDispatchUseCaseV1(
 		const recover = dependencies.runtimeHost.recoverOriginalStatus;
 		let authority: ConversationDispatchAuthorityV1 | undefined;
 		let verified = false;
+		let archiveTarget: ConversationArchiveTargetProofV1 | undefined;
 		try {
 			const decision = await dependencies.authorization.authorize({
 				claim,
@@ -1096,6 +1129,9 @@ export function createConversationDispatchUseCaseV1(
 							runtimeGrant: authority.runtimeGrant,
 						},
 						AbortSignal.timeout(leaseDurationMs),
+						(proof) => {
+							archiveTarget = proof;
+						},
 					),
 					claim,
 				);
@@ -1114,7 +1150,7 @@ export function createConversationDispatchUseCaseV1(
 				(await settle({
 					claim,
 					budgetMs: recoveryBudgetMs,
-					proof: verified ? "verified" : "refused",
+					proof: verified && archiveTarget ? archiveTarget : "refused",
 				}));
 			return reopened
 				? { schemaVersion: 1, outcome: "retry", retryScheduled: true }

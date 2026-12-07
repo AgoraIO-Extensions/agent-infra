@@ -57,12 +57,14 @@ function request(
 	browserDeclaration?: BrowserCapabilityDeclarationV1,
 	boundBrowser?: BrowserCapabilityBindingV1,
 	browserRelease?: WorkloadReadinessRequestV1["browserRelease"],
+	observationOnly?: true,
 ) {
 	const fields = {
 		schemaVersion: 1,
 		...binding,
 		requestId: "request-a",
 		traceId: "trace-a",
+		...(observationOnly ? { observationOnly } : {}),
 		...(browserDeclaration ? { browserDeclaration } : {}),
 		...(boundBrowser ? { browserBinding: boundBrowser } : {}),
 		...(browserRelease ? { browserRelease } : {}),
@@ -201,6 +203,49 @@ const post = (body: unknown, token = "transport-a") => ({
 });
 
 describe("HTTP Workload readiness", () => {
+	it("keeps the existing Browser assembly while a signed original Session observation checks readiness", async () => {
+		const probe = vi.fn(async () => ({ ...caps, browser: browserProbe }));
+		const h = await harness(probe);
+		const path = "/internal/runtime/v1/readiness";
+		const browser = () =>
+			h.app.request("/internal/runtime/v1/browser-capability?schemaVersion=1", {
+				headers: { authorization: "Bearer transport-a" },
+			});
+		expect(
+			(
+				await h.app.request(
+					path,
+					post(request(browserDeclaration, browserBinding, customRelease)),
+				)
+			).status,
+		).toBe(200);
+		expect(
+			BrowserCapabilityProjectionV1Schema.parse(await (await browser()).json())
+				.status,
+		).toBe("available");
+		const observation = await h.app.request(
+			path,
+			post(request(undefined, undefined, undefined, true)),
+		);
+		expect(observation.status).toBe(200);
+		expect(await observation.json()).toMatchObject({
+			core: "passed",
+			observationOnly: true,
+		});
+		expect(
+			BrowserCapabilityProjectionV1Schema.parse(await (await browser()).json())
+				.status,
+		).toBe("available");
+		const tampered = await h.app.request(
+			path,
+			post({ ...request(), observationOnly: true }),
+		);
+		expect(tampered.status).toBe(403);
+		expect(
+			BrowserCapabilityProjectionV1Schema.parse(await (await browser()).json())
+				.status,
+		).toBe("available");
+	});
 	it("assembles Browser availability only from signed declaration and local probe evidence", async () => {
 		const probe = vi.fn(async () => ({ ...caps, browser: browserProbe }));
 		const h = await harness(probe);
