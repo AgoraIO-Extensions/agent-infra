@@ -137,13 +137,15 @@ export function isSessionSandboxPolicyCurrentV1(input: {
 	);
 }
 
+const runStatement = <T>(statement: Promise<T>) => statement;
+
 /** Uses the caller's transaction. Dispatch callers hold the original outbox lease and Conversation lock. */
 export async function readSessionSandboxRuntimeState(
 	transaction: Transaction,
 	sandbox: SessionSandboxBindingV1,
 	workerPolicy: SessionSandboxWorkerPolicyV1,
 	originalExecutionRecovery = false,
-	run: <T>(statement: Promise<T>) => Promise<T> = (statement) => statement,
+	run = runStatement,
 ): Promise<SessionSandboxRuntimeStateV1 | null> {
 	const [row] = await run(transaction<
 		{
@@ -286,6 +288,7 @@ export async function readSessionSandboxRuntimeState(
 				sandbox,
 				resourceFence,
 				policy.namespace,
+				run,
 			)
 		: null;
 	return {
@@ -616,13 +619,14 @@ export async function readSessionExecutorInstanceStateV2(
 	sandbox: SessionSandboxBindingV1,
 	fence: number,
 	namespace: string,
+	run = runStatement,
 ) {
-	const [row] = await transaction<
+	const [row] = await run(transaction<
 		{ details: unknown }[]
 	>`select details->'state' as details from platform.conversation_audit_events
  where conversation_id=${sandbox.sessionId} and action='conversation.sandbox.observed' and details->>'checkpoint'='executor-instance-v2'
  and details->>'sandboxId'=${sandbox.sandboxId} and details->>'sessionGeneration'=${String(sandbox.generation)} and details->>'resourceFence'=${String(fence)}
- order by (details->'state'->>'sequence')::numeric desc limit 1`;
+ order by (details->'state'->>'sequence')::numeric desc limit 1`);
 	if (!row) return null;
 	const state = ExecutorInstanceStateV2Schema.parse(row.details);
 	if (

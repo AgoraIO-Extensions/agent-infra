@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
+import type { ExecutorInstanceStateV2 } from "@agent-infra/contracts/runtime";
 import {
 	projectConversationMessagesV1,
 	wecomChannelIdV1,
@@ -1791,20 +1792,89 @@ describe("PostgreSQL native metadata current Runtime target scope", () => {
 	it.each([
 		["Sandbox state", "platform.agent_applications"],
 		["Sandbox outbox", "platform.outbox_items"],
+		["Executor V2 audit", "platform.conversation_audit_events"],
 	] as const)(
 		"cancels Native Runtime target reads blocked on %s",
 		async (stage, relation) => {
-			await seedCurrentRuntimeTargetFixture();
+			const { allocation, policy } = await seedCurrentRuntimeTargetFixture();
+			const auditId = "audit-native-runtime-target-executor";
+			let executorInstance: ExecutorInstanceStateV2 | undefined;
 			const controller = new AbortController();
 			let read: Promise<void> | undefined;
 			try {
-				await client`update platform.session_sandbox_allocations
-					set desired_state='stopped', status='stopped'
-					where conversation_id='conversation-1'`;
+				if (stage === "Executor V2 audit") {
+					const pod = {
+						kind: "Pod" as const,
+						namespace: policy.namespace,
+						name: `sandbox-${allocation.sandbox_id}`,
+						uid: `${allocation.sandbox_id}-Pod`,
+						resourceVersion: "1",
+					};
+					executorInstance = {
+						schemaVersion: 2,
+						revision: 1,
+						sequence: 1,
+						attemptId: randomUUID(),
+						startupRef: "fixture-executor",
+						sandboxId: allocation.sandbox_id,
+						namespace: policy.namespace,
+						podName: pod.name,
+						configurationRevision: policy.configurationRevision,
+						configurationVersion: "fixture",
+						generation: 1,
+						resourceFence: 1,
+						bindingDigest: "a".repeat(64),
+						expiresAt: Date.now() + 120_000,
+						podUid: pod.uid,
+						recordRef: randomUUID(),
+						phase: "adopted",
+						approval: {
+							schemaVersion: 2,
+							imageDigest: policy.imageDigest,
+							verificationRef: "fixture",
+						},
+						delivery: null,
+						projection: null,
+						cleanup: "open",
+						resources: [pod],
+						adoption: {
+							epoch: randomUUID(),
+							pinDigest: "b".repeat(64),
+							confirmedAt: Date.now(),
+						},
+						closureRef: null,
+						retirement: [],
+					};
+					await client`update platform.session_sandbox_allocations
+						set resource_observation = resource_observation || ${client.json({
+							executorDrainRequired: true,
+							executorInstance: {
+								attemptId: executorInstance.attemptId,
+								startupRef: executorInstance.startupRef,
+								podUid: pod.uid,
+								epoch: executorInstance.adoption?.epoch,
+							},
+						})}
+						where conversation_id='conversation-1'`;
+					await client`insert into platform.conversation_audit_events
+						(id, conversation_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
+						values (${auditId}, 'conversation-1', 'agent-1', 'actor-1', 'conversation.sandbox.observed',
+							'trace-1', 'request-1', now(), ${client.json({
+								checkpoint: "executor-instance-v2",
+								sandboxId: executorInstance.sandboxId,
+								sessionGeneration: executorInstance.generation,
+								resourceFence: executorInstance.resourceFence,
+								state: executorInstance,
+							})})`;
+				} else {
+					await client`update platform.session_sandbox_allocations
+						set desired_state='stopped', status='stopped'
+						where conversation_id='conversation-1'`;
+				}
 				await client.begin(async (holder) => {
-					await holder`lock table platform.outbox_items in access exclusive mode`;
 					if (stage === "Sandbox state")
-						await holder`lock table platform.agent_applications in access exclusive mode`;
+						await holder`lock table platform.outbox_items in access exclusive mode`;
+					await holder`lock table ${holder(relation)} in access exclusive mode`;
 
 					let result: unknown;
 					read = query
@@ -1852,11 +1922,17 @@ describe("PostgreSQL native metadata current Runtime target scope", () => {
 				await expect(
 					query.readNativeMetadataRuntimeTargetScopeV1(request),
 				).resolves.toMatchObject({
-					sandboxResource: { status: "ready", desiredState: "running" },
+					sandboxResource: {
+						status: "ready",
+						desiredState: "running",
+						...(executorInstance ? { executorInstance } : {}),
+					},
 				});
 			} finally {
 				controller.abort();
 				await read;
+				if (executorInstance)
+					await client`delete from platform.conversation_audit_events where id = ${auditId}`;
 				await client`update platform.session_sandbox_allocations
 					set resource_policy=null, resource_observation=null, status='allocated',
 						desired_state='running', resource_fence=0 where conversation_id='conversation-1'`;
