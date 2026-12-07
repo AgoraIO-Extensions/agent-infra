@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomInt } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { createConnection } from "node:net";
+import { createConnection, createServer as createTcpServer } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import { compileFunction } from "node:vm";
 import { createDeflate, constants as zlibConstants } from "node:zlib";
@@ -185,6 +186,31 @@ async function listen(t, server) {
 	return server.address().port;
 }
 
+const firstPreflightPort = 35_000;
+const preflightPortCount = 1_000;
+
+export async function reserveFixtureForwardPort(
+	preferred = randomInt(
+		firstPreflightPort,
+		firstPreflightPort + preflightPortCount,
+	),
+) {
+	for (let offset = 0; offset < preflightPortCount; offset++) {
+		const port =
+			firstPreflightPort +
+			((preferred - firstPreflightPort + offset) % preflightPortCount);
+		const reservation = createTcpServer((socket) => socket.destroy());
+		reservation.listen(port, "127.0.0.1");
+		try {
+			await once(reservation, "listening");
+			return reservation;
+		} catch (error) {
+			if (error.code !== "EADDRINUSE") throw error;
+		}
+	}
+	throw new Error("FIXTURE_NO_AVAILABLE_FORWARD_PORT");
+}
+
 async function readJson(request) {
 	let data = "";
 	for await (const chunk of request) data += chunk;
@@ -288,6 +314,8 @@ export async function apiFixture(
 	const writes = [];
 	let runtimeStartup;
 	let portForwardRejection;
+	let portForwardHandoff;
+	let portForwardHandedOff = false;
 	let unavailableReadback = false;
 	let submitCount = 0;
 	let claimReadbacks = 0;
@@ -465,6 +493,7 @@ export async function apiFixture(
 				submitCount,
 				runtimeStartup,
 				portForwardRejection,
+				portForwardHandedOff,
 				intentData: originalReceipt
 					? objects.get(candidateReceiptName).data
 					: undefined,
@@ -829,7 +858,12 @@ export async function apiFixture(
 		for (const ws of streaming.clients) ws.terminate();
 		streaming.close();
 	});
-	api.on("upgrade", (request, socket, head) => {
+	const reservation = await reserveFixtureForwardPort();
+	const forwardPort = reservation.address().port;
+	t.after(() => {
+		if (reservation.listening) reservation.close();
+	});
+	api.on("upgrade", async (request, socket, head) => {
 		const [, resourceName, channel] =
 			/\/pods\/([^/]+)\/(exec|portforward)(?:\?|$)/u.exec(request.url) ?? [];
 		const verb = request.method === "GET" ? "get" : "create";
@@ -857,11 +891,39 @@ export async function apiFixture(
 			);
 			return;
 		}
-		if (channel === "portforward" && request.method === "POST") {
+		if (channel === "portforward") {
 			socket.on("error", (error) => {
 				if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
 				socket.destroy();
 			});
+			// Native kubectl binds its listener only after the upgrade succeeds.
+			// The early reset probe has no admitted Pod and keeps the reservation.
+			const protocol = request.headers.upgrade?.toLowerCase();
+			const isForwardUpgrade =
+				(request.method === "GET" &&
+					protocol === "websocket" &&
+					request.headers["sec-websocket-version"] === "13" &&
+					/^[+/A-Za-z0-9]{22}==$/u.test(
+						request.headers["sec-websocket-key"] ?? "",
+					)) ||
+				(request.method === "POST" &&
+					protocol === "spdy/3.1" &&
+					request.headers["x-stream-protocol-version"] ===
+						"portforward.k8s.io");
+			if (
+				isForwardUpgrade &&
+				objects.get("pods")?.metadata.name === resourceName &&
+				request.url.split("?")[0] ===
+					`/api/v1/namespaces/${namespace}/pods/${scope.name}/portforward`
+			) {
+				portForwardHandoff ??= new Promise((resolve) =>
+					reservation.close(resolve),
+				);
+				await portForwardHandoff;
+				portForwardHandedOff = true;
+			}
+		}
+		if (channel === "portforward" && request.method === "POST") {
 			socket.write(
 				"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n",
 			);
@@ -940,5 +1002,5 @@ export async function apiFixture(
 			},
 		});
 	}
-	return port;
+	return { port, forwardPort };
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync, randomInt } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import fs, {
 	existsSync,
@@ -30,6 +30,7 @@ import {
 	fixtureAdmits,
 	modelToken,
 	relayKey,
+	reserveFixtureForwardPort,
 } from "./support/ack-recovery-qualification-api.mjs";
 import {
 	networkPolicyDeploymentConfig,
@@ -1368,51 +1369,20 @@ test("the protected maintenance entry distinguishes a recovery candidate from th
 	assert.deepEqual(fixture.writes, []);
 });
 
-const firstPreflightPort = 35_000;
-const preflightPortCount = 1_000;
-
-async function availableFixtureForwardPort(
-	preferred = randomInt(
-		firstPreflightPort,
-		firstPreflightPort + preflightPortCount,
-	),
-) {
-	for (let offset = 0; offset < preflightPortCount; offset++) {
-		const port =
-			firstPreflightPort +
-			((preferred - firstPreflightPort + offset) % preflightPortCount);
-		const probe = createServer((socket) => socket.destroy());
-		probe.listen(port, "127.0.0.1");
-		try {
-			await once(probe, "listening");
-		} catch (error) {
-			if (error.code !== "EADDRINUSE") throw error;
-			continue;
-		}
-		// Release the probe before the native kubectl binds this port.
-		await new Promise((resolve) => probe.close(resolve));
-		return port;
-	}
-	throw new Error("FIXTURE_NO_AVAILABLE_FORWARD_PORT");
-}
-
-test("the maintenance fixture ignores inherited ports, skips occupied IPv4 ports and releases its probe", async (t) => {
-	const inheritedPort = process.env.AGENT_INFRA_PREFLIGHT_PORT;
-	process.env.AGENT_INFRA_PREFLIGHT_PORT = "invalid";
-	t.after(() => {
-		if (inheritedPort === undefined)
-			delete process.env.AGENT_INFRA_PREFLIGHT_PORT;
-		else process.env.AGENT_INFRA_PREFLIGHT_PORT = inheritedPort;
-	});
-	const preferred = await availableFixtureForwardPort();
-	const occupied = createServer();
+test("the maintenance fixture skips occupied IPv4 ports and releases its reservation", async (t) => {
+	const occupied = await reserveFixtureForwardPort();
 	t.after(() => new Promise((resolve) => occupied.close(resolve)));
-	occupied.listen(preferred, "127.0.0.1");
-	await once(occupied, "listening");
+	const preferred = occupied.address().port;
 
-	const selected = await availableFixtureForwardPort(preferred);
+	const reservation = await reserveFixtureForwardPort(preferred);
+	t.after(() => {
+		if (reservation.listening)
+			return new Promise((resolve) => reservation.close(resolve));
+	});
+	const selected = reservation.address().port;
 	assert.notEqual(selected, preferred);
 	assert(occupied.listening);
+	await new Promise((resolve) => reservation.close(resolve));
 
 	const forwarded = createServer();
 	t.after(() => new Promise((resolve) => forwarded.close(resolve)));
@@ -1647,8 +1617,8 @@ for (const mode of [
 			import { apiFixture } from "./tests/support/ack-recovery-qualification-api.mjs";
 			const cleanup = [];
 			try {
-				const port = await apiFixture({ after(close) { cleanup.unshift(close); } }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4], process.argv[5]);
-				console.log(port);
+				const ports = await apiFixture({ after(close) { cleanup.unshift(close); } }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4], process.argv[5]);
+				console.log(JSON.stringify(ports));
 			} catch (error) {
 				const code = error?.message === "FIXTURE_FROZEN_RUNTIME_SOURCE_UNAVAILABLE"
 					? error.message : "FIXTURE_SYNTHETIC_API_START_FAILED";
@@ -1677,8 +1647,10 @@ for (const mode of [
 			if (nativeFixtureErrors.has(value)) startupError = value;
 		});
 		const ready = createInterface({ input: child.stdout });
-		const port = await Promise.race([
-			once(ready, "line", { signal: t.signal }).then(([line]) => Number(line)),
+		const { port, forwardPort } = await Promise.race([
+			once(ready, "line", { signal: t.signal }).then(([line]) =>
+				JSON.parse(line),
+			),
 			closed.then((exit) =>
 				assert.fail(
 					nativeExit("synthetic API startup", {
@@ -1695,8 +1667,10 @@ for (const mode of [
 			assert.fail(nativeExit("synthetic API startup", error));
 		});
 		assert(
-			Number.isSafeInteger(port) && port > 0,
-			"synthetic API startup: invalid port",
+			[port, forwardPort].every(
+				(value) => Number.isSafeInteger(value) && value > 0,
+			),
+			"synthetic API startup: invalid ports",
 		);
 		const actualNow = Date.now.bind(Date);
 		let clock;
@@ -1706,7 +1680,7 @@ for (const mode of [
 			t.mock.method(Date, "now", () => clock ?? actualNow());
 		const preflightFailure = preflightFailures[mode];
 		const recoveryWindow = {
-			forwardPort: await availableFixtureForwardPort(),
+			forwardPort,
 			scope,
 			mode,
 			preflightFailure,
@@ -1756,8 +1730,21 @@ for (const mode of [
 			liveDigest: newDigest,
 			recoveryWindow,
 		});
-		if (mode === "named-success")
+		if (mode === "named-success") {
 			await resetFixturePortForward(port, recoveryWindow.name, t.signal);
+			const competitor = createServer();
+			t.after(() => {
+				if (competitor.listening)
+					return new Promise((resolve) => competitor.close(resolve));
+			});
+			const listening = once(competitor, "listening", { signal: t.signal });
+			competitor.listen(recoveryWindow.forwardPort, "127.0.0.1");
+			await assert.rejects(
+				listening,
+				{ code: "EADDRINUSE" },
+				"resetting a synthetic upgrade before the Pod exists must leave the native port reserved",
+			);
+		}
 		const result = await fixture.start();
 		const snapshot = async () => {
 			try {
@@ -1809,6 +1796,9 @@ for (const mode of [
 						`synthetic port-forward upgrade: status=${facts.portForwardRejection}`,
 					]
 				: []),
+			...(facts.portForwardHandedOff === true
+				? ["synthetic port-forward upgrade: reservation released"]
+				: []),
 			...fixture.nativeDiagnostics,
 			...fixture.stderr,
 		].join("\n");
@@ -1828,6 +1818,10 @@ for (const mode of [
 				logs,
 				/^synthetic port-forward upgrade: status=503\nnative template preflight: status=1 signal=none code=none error=PREFLIGHT_CLEANUP_FAILED/u,
 			);
+		if (["forward-failed", "foreign-resource-forward-failed"].includes(mode))
+			assert.equal(facts.portForwardHandedOff, false, logs);
+		if (facts.submitCount > 0)
+			assert.equal(facts.portForwardHandedOff, true, logs);
 		if (originalReceipt) {
 			const success = apiMode === "intent-success";
 			const measured = success || apiMode === "intent-pass-lost-response";
