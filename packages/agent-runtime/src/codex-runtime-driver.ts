@@ -88,7 +88,9 @@ import {
 } from "./codex-connection-client.js";
 import {
 	type CodexContainerBoundaryAdmissionV1,
+	type CodexContainerBoundaryConversationV1,
 	isCodexContainerBoundaryAdmissionV1,
+	matchesCodexContainerBoundaryConversationV1,
 } from "./codex-container-boundary.js";
 import {
 	codexBundledSkillNames,
@@ -4142,12 +4144,14 @@ function assertContainedConfiguration(
 				assertSessionFlagOrigin(origin);
 			}
 		}
-	} else if (
-		// #2978：只有官方 lane 加载随镜像固定的模型目录，其他 lane 沿用内置列表。
-		// 固定 Codex 把未设置的目录序列化为 null，且不记录 origin。
-		(value.config.model_catalog_json !== undefined &&
+	}
+	// 只在 Linux 官方 lane 加载随镜像固定的目录。没有目录时，固定 Codex
+	// 序列化为 null 且不记录来源。
+	if (
+		(!expected.officialLane || platform === "darwin") &&
+		((value.config.model_catalog_json !== undefined &&
 			value.config.model_catalog_json !== null) ||
-		ownRecordValue(value.origins, "model_catalog_json") !== undefined
+			ownRecordValue(value.origins, "model_catalog_json") !== undefined)
 	) {
 		configurationInvalid();
 	}
@@ -5468,6 +5472,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		private readonly file: DurableJsonFile<CodexDriverState>,
 		private readonly openConversationBridge: (
 			conversationKey: string,
+			binding?: CodexContainerBoundaryConversationV1,
 		) => Promise<CodexAppServerTransport>,
 		private readonly assertContainedNativeConfiguration: (
 			rpc: CodexRpc,
@@ -5538,6 +5543,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		private readonly observeModelTransportFailure?: CodexRuntimeDriverOptions["observeModelTransportFailure"],
 		private readonly observeNativeCompactStage?: CodexRuntimeDriverOptions["observeNativeCompactStage"],
 		private readonly dynamicConnectionOptions?: CodexDynamicConnectionClientV1,
+		private readonly containerBoundary?: CodexContainerBoundaryAdmissionV1,
 	) {
 		this.unsubscribeSessionExecutor = sessionExecutor?.onFailure(() =>
 			this.failSessionExecutor(),
@@ -6267,14 +6273,20 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		if (metadataRead) await metadataRead.revalidate();
 		assertCurrent?.();
 		if (this.closed) unavailable();
-		this.assertRuntimeRequirements(this.session(nativeSessionRef));
-		const key = this.conversationKeyFor(nativeSessionRef);
+		const binding = this.session(nativeSessionRef);
+		this.assertRuntimeRequirements(binding);
+		const key = codexConversationKey(binding);
 		const existing = this.conversationRpcs.get(key);
 		// The real executor/current checks above cover this synchronous cache lookup.
 		if (existing) return existing;
 		const inFlight = this.inFlightConversationRpcs.get(key);
 		if (inFlight) return metadataRead ? metadataRead.wait(inFlight) : inFlight;
-		const opening = this.openConversationRpc(key, assertCurrent, metadataRead);
+		const opening = this.openConversationRpc(
+			key,
+			assertCurrent,
+			metadataRead,
+			binding,
+		);
 		this.inFlightConversationRpcs.set(key, opening);
 		try {
 			return await (metadataRead?.wait(opening) ?? opening);
@@ -6289,6 +6301,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		conversationKey: string,
 		assertCurrent?: () => void,
 		metadataRead?: NativeMetadataReadBoundary,
+		binding?: CodexContainerBoundaryConversationV1,
 	) {
 		if (
 			this.sessionExecutor &&
@@ -6318,7 +6331,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		try {
 			if (metadataRead) await metadataRead.revalidate();
 			ownedOpening = this.inFlightConversationRpcs.get(conversationKey);
-			const pending = this.openConversationBridge(conversationKey);
+			const pending = this.openConversationBridge(conversationKey, binding);
 			void pending.then(
 				(transport) => {
 					resolvedBridge = transport;
@@ -6846,7 +6859,20 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		};
 		// Native storage stays a sibling of the Driver state on the Agent PVC; the
 		// bridge owns the per-Conversation layout beneath it.
-		const openConversationBridge = async (conversationKey: string) => {
+		const openConversationBridge = async (
+			conversationKey: string,
+			binding?: CodexContainerBoundaryConversationV1,
+		) => {
+			if (
+				options.containerBoundary &&
+				(!binding ||
+					!matchesCodexContainerBoundaryConversationV1(
+						options.containerBoundary,
+						binding,
+					) ||
+					codexConversationKey(binding) !== conversationKey)
+			)
+				configurationInvalid();
 			if (sessionExecutor) {
 				if (conversationKey !== sessionExecutor.binding.conversationKey)
 					unavailable();
@@ -6855,7 +6881,10 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			return openBridge({
 				isolationMode: options.isolationMode,
 				...(options.containerBoundary
-					? { containerBoundary: options.containerBoundary }
+					? {
+							containerBoundary: options.containerBoundary,
+							containerBoundaryUse: binding,
+						}
 					: {}),
 				...(sessionExecutor ? { sessionExecutor } : {}),
 				dataDirectory: `${options.path}.native`,
@@ -6945,7 +6974,10 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 				bridge = await openBridge({
 					isolationMode: options.isolationMode,
 					...(options.containerBoundary
-						? { containerBoundary: options.containerBoundary }
+						? {
+								containerBoundary: options.containerBoundary,
+								containerBoundaryUse: "readiness" as const,
+							}
 						: {}),
 					dataDirectory: directory,
 					conversationKey: probeKey,
@@ -7042,6 +7074,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 				options.observeModelTransportFailure,
 				options.observeNativeCompactStage,
 				dynamicConnection,
+				options.containerBoundary,
 			);
 		} catch (error) {
 			await modelTransport?.close().catch(() => {});
@@ -7098,6 +7131,14 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		command: RuntimeDriverCommand,
 		context?: RuntimeDriverExecutionContextV1,
 	) {
+		if (
+			this.containerBoundary &&
+			!matchesCodexContainerBoundaryConversationV1(
+				this.containerBoundary,
+				command,
+			)
+		)
+			configurationInvalid();
 		this.assertSessionExecutorBinding(command);
 		await this.assertSessionExecutorCurrent();
 		const key = operationKey(command);

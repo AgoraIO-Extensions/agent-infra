@@ -201,7 +201,10 @@ describe.skipIf(process.env.AGENT_INFRA_CODEX_NATIVE_TEST !== "1")(
 					{
 						path: seeded.path,
 						isolationMode: "container-boundary",
-						containerBoundary: syntheticCodexContainerBoundary(),
+						containerBoundary: syntheticCodexContainerBoundary(
+							"agent-1",
+							"conversation-1",
+						),
 						nativeLane: "official-model-only",
 						configVersion: "config-1",
 						defaultModelOptionId: "primary",

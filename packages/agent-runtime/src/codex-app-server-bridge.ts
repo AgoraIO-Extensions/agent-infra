@@ -31,7 +31,9 @@ import nativeBarrier from "../../../deploy/runtime/vendor/codex/native-barrier-v
 };
 import {
 	type CodexContainerBoundaryAdmissionV1,
+	type CodexContainerBoundaryConversationV1,
 	isCodexContainerBoundaryAdmissionV1,
+	matchesCodexContainerBoundaryConversationV1,
 } from "./codex-container-boundary.js";
 import release from "./codex-release.json" with { type: "json" };
 import {
@@ -134,8 +136,10 @@ export const CODEX_OFFICIAL_LANE_CONFIG = Object.freeze({
 	...codexSessionMemoryConfig,
 	"features.shell_snapshot": false,
 	// 固定 Codex 只用镜像内的上游内置目录，不向模型端点请求 /models；未内置的模型
-	// 使用 Codex 默认回退元数据（ADR-0029）。
-	model_catalog_json: CODEX_MODEL_CATALOG_PATH,
+	// 使用 Codex 默认回退元数据（ADR-0029）。Darwin 本地验收使用固定 CLI 的内置目录。
+	...(platform === "linux"
+		? { model_catalog_json: CODEX_MODEL_CATALOG_PATH }
+		: {}),
 });
 
 /**
@@ -169,6 +173,9 @@ export interface CodexAppServerBridgeOptions {
 	/** Deployment-owned isolation boundary for the Linux native process. */
 	readonly isolationMode?: "container-boundary" | "session-executor";
 	readonly containerBoundary?: CodexContainerBoundaryAdmissionV1;
+	readonly containerBoundaryUse?:
+		| "readiness"
+		| CodexContainerBoundaryConversationV1;
 	readonly sessionExecutor?: CodexSessionExecutorAdmissionV1;
 	/** Fixed installed-Skill launch policy, only for a new official-lane process. */
 	readonly disableBundledSkills?: true;
@@ -212,6 +219,7 @@ export class CodexAppServerBridgeError extends Error {
 }
 
 interface ValidatedOptions {
+	readonly readinessOnly: boolean;
 	readonly sessionExecutor?: CodexSessionExecutorAdmissionV1;
 	readonly disableBundledSkills: boolean;
 	officialLane: boolean;
@@ -486,6 +494,7 @@ function validateOptions(input: unknown): ValidatedOptions {
 	const allowedKeys = [
 		"isolationMode",
 		"containerBoundary",
+		"containerBoundaryUse",
 		"sessionExecutor",
 		"disableBundledSkills",
 		"officialLane",
@@ -543,12 +552,41 @@ function validateOptions(input: unknown): ValidatedOptions {
 			: platform !== "darwin" || isolationMode !== undefined
 	)
 		configurationInvalid();
-	if (
-		isolationMode === "container-boundary"
-			? !isCodexContainerBoundaryAdmissionV1(input.containerBoundary)
-			: input.containerBoundary !== undefined
-	)
+	if (isolationMode === "container-boundary") {
+		if (
+			input.officialLane !== true ||
+			!isCodexContainerBoundaryAdmissionV1(input.containerBoundary)
+		)
+			configurationInvalid();
+		const use = input.containerBoundaryUse;
+		if (use !== "readiness") {
+			if (
+				!isPlainRecord(use) ||
+				typeof use.agentId !== "string" ||
+				typeof use.conversationId !== "string" ||
+				typeof use.sessionGeneration !== "number"
+			)
+				configurationInvalid();
+			const binding = {
+				agentId: use.agentId,
+				conversationId: use.conversationId,
+				sessionGeneration: use.sessionGeneration,
+			};
+			if (
+				!matchesCodexContainerBoundaryConversationV1(
+					input.containerBoundary,
+					binding,
+				) ||
+				codexConversationKey(binding) !== input.conversationKey
+			)
+				configurationInvalid();
+		}
+	} else if (
+		input.containerBoundary !== undefined ||
+		input.containerBoundaryUse !== undefined
+	) {
 		configurationInvalid();
+	}
 	const sessionExecutor =
 		isolationMode === "session-executor"
 			? receiveCodexSessionExecutorAdmissionV1(input.sessionExecutor)
@@ -594,6 +632,7 @@ function validateOptions(input: unknown): ValidatedOptions {
 	}
 	return {
 		...(sessionExecutor ? { sessionExecutor } : {}),
+		readinessOnly: input.containerBoundaryUse === "readiness",
 		disableBundledSkills: input.disableBundledSkills === true,
 		...(input.launchPath !== undefined ? { launchPath: input.launchPath } : {}),
 		dataDirectory: input.dataDirectory,
@@ -1133,6 +1172,7 @@ export class CodexAppServerBridge {
 			conversationKey: string;
 			bundledSkillsDisabled: boolean;
 		},
+		private readonly readinessOnly: boolean,
 		private readonly sessionExecutor?: CodexSessionExecutorAdmissionV1,
 	) {
 		this.#process = process;
@@ -1169,11 +1209,12 @@ export class CodexAppServerBridge {
 	static async open(options: CodexAppServerBridgeOptions) {
 		const validated = validateOptions(options);
 		await validated.sessionExecutor?.assertCurrent();
-		const projectDirectory = validated.officialLane
-			? await canonicalDirectory(
-					codexDeploymentProjectDirectory(validated.conversationKey),
-				)
-			: undefined;
+		const projectDirectory =
+			validated.officialLane && !validated.readinessOnly
+				? await canonicalDirectory(
+						codexDeploymentProjectDirectory(validated.conversationKey),
+					)
+				: undefined;
 		const launchPath = validated.launchPath ?? env.PATH;
 		const executable = await resolveExecutable(launchPath, "codex");
 		const launchPolicy = await createIsolatedLaunchPolicy(launchPath);
@@ -1188,7 +1229,9 @@ export class CodexAppServerBridge {
 					launchPolicy,
 				);
 			nativeLaunchPolicy = await persistentLaunchPolicy(
-				validated.dataDirectory,
+				validated.readinessOnly
+					? join(launchPolicy.directory, "readiness")
+					: validated.dataDirectory,
 				validated.conversationKey,
 				launchPolicy,
 				validated.sessionExecutor !== undefined,
@@ -1278,6 +1321,7 @@ export class CodexAppServerBridge {
 				conversationKey: validated.conversationKey,
 				bundledSkillsDisabled: validated.disableBundledSkills,
 			},
+			validated.readinessOnly,
 			validated.sessionExecutor,
 		);
 		try {
@@ -1302,6 +1346,16 @@ export class CodexAppServerBridge {
 	async send(frame: CodexAppServerFrame) {
 		if (this.#closing || this.#isClosed || this.#failure) throw closed();
 		if (!isPlainRecord(frame)) throw invalidFrame();
+		if (
+			this.readinessOnly &&
+			frame.method !== "initialize" &&
+			frame.method !== "initialized" &&
+			(frame.method !== "config/read" ||
+				!isPlainRecord(frame.params) ||
+				Object.keys(frame.params).length !== 1 ||
+				frame.params.includeLayers !== false)
+		)
+			throw invalidFrame();
 		if (this.sessionExecutor) {
 			// These standalone app-server APIs are local-only in the pinned release.
 			if (

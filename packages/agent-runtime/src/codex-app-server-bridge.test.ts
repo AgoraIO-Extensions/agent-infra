@@ -21,6 +21,7 @@ import nativeBarrier from "../../../deploy/runtime/vendor/codex/native-barrier-v
 };
 
 const hubFilesystem = vi.hoisted(() => ({
+	nativePlatform: "linux" as "linux" | "darwin",
 	state: "missing" as "missing" | "mounted" | "symlink",
 	projectDirectory: undefined as string | undefined,
 	sessionRoot: undefined as string | undefined,
@@ -97,7 +98,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 // Exercise Linux admission on every test host; the helper itself is synthetic.
 vi.mock("node:process", async (importOriginal) => ({
 	...(await importOriginal<typeof import("node:process")>()),
-	platform: "linux",
+	get platform() {
+		return hubFilesystem.nativePlatform;
+	},
 }));
 
 vi.mock("node:crypto", async (importOriginal) => {
@@ -125,6 +128,7 @@ import {
 	CODEX_APP_SERVER_V2_PROVENANCE,
 	CODEX_OFFICIAL_LANE_CONFIG,
 	CodexAppServerBridge,
+	codexConversationKey,
 	validateModelAccess,
 } from "./codex-app-server-bridge.js";
 import { syntheticCodexContainerBoundary } from "./codex-container-boundary.test-support.js";
@@ -240,30 +244,49 @@ if (["shutdown-hangs", "schema-hangs", "version-hangs", "stdin-closed"].includes
 	return { capturePath };
 }
 
+const fixtureConversation = {
+	agentId: "synthetic-agent",
+	conversationId: "synthetic-conversation",
+	sessionGeneration: 1,
+};
+const testConversationKey = codexConversationKey(fixtureConversation);
+
 function options(overrides: Record<string, unknown> = {}) {
 	const directory = mkdtempSync(join(tmpdir(), "agent-runtime-codex-pvc-"));
 	directories.push(directory);
+	const linux =
+		Object.hasOwn(overrides, "isolationMode") ||
+		overrides.officialLane === true;
+	hubFilesystem.nativePlatform = linux ? "linux" : "darwin";
+	const containerBoundary =
+		linux &&
+		(overrides.isolationMode === undefined ||
+			overrides.isolationMode === "container-boundary");
 	return {
 		dataDirectory: join(directory, "native"),
 		conversationKey: testConversationKey,
-		isolationMode: "container-boundary" as const,
-		...(!overrides.isolationMode ||
-		overrides.isolationMode === "container-boundary"
-			? { containerBoundary: syntheticCodexContainerBoundary() }
+		...(containerBoundary
+			? {
+					isolationMode: "container-boundary" as const,
+					containerBoundary: syntheticCodexContainerBoundary(),
+					containerBoundaryUse: fixtureConversation,
+					officialLane: true,
+					modelAccess: {
+						endpoint: "http://127.0.0.1:8080",
+						credential: "synthetic-loopback-token",
+					},
+				}
 			: {}),
-		model: "gpt-5.3-codex",
+		model: containerBoundary ? "synthetic/gpt-5.3-codex" : "gpt-5.3-codex",
 		reasoningEffort: "high",
 		provenance: CODEX_APP_SERVER_V2_PROVENANCE,
 		startupTimeoutMs: 5_000,
 		shutdownTimeoutMs: 1_000,
-		// Exercise the optional barrier hook explicitly; production defaults to
-		// the current release manifest and does not require Wave 3 artifacts.
-		nativeBarrierRequired: true,
+		// The explicitly simulated local profile also exercises the optional barrier.
+		nativeBarrierRequired: !linux,
 		...overrides,
 	};
 }
-
-const testConversationKey = `${"9".repeat(63)}a`;
 
 // Native storage is one directory per Conversation beneath a shared boundary.
 function conversationRoot(dataDirectory: string) {
@@ -546,7 +569,9 @@ describe.sequential("Codex app-server v2 bridge", () => {
 		async (containerBoundary) => {
 			const { capturePath } = await installFakeCodex("echo");
 			await expect(
-				CodexAppServerBridge.open(options({ containerBoundary })),
+				CodexAppServerBridge.open(
+					options({ isolationMode: "container-boundary", containerBoundary }),
+				),
 			).rejects.toMatchObject({
 				code: "CODEX_APP_SERVER_CONFIGURATION_INVALID",
 			});
@@ -555,6 +580,87 @@ describe.sequential("Codex app-server v2 bridge", () => {
 			});
 		},
 	);
+
+	it.each([
+		[
+			"a different Conversation scope",
+			() => ({
+				containerBoundary: syntheticCodexContainerBoundary(
+					"synthetic-agent",
+					"other-conversation",
+				),
+			}),
+		],
+		[
+			"an Agent-only scope",
+			() => ({
+				containerBoundary: syntheticCodexContainerBoundary(
+					"synthetic-agent",
+					null,
+				),
+			}),
+		],
+		[
+			"a different Conversation key",
+			() => ({ conversationKey: "1".repeat(64) }),
+		],
+		["a non-official lane", () => ({ officialLane: false })],
+	] as const)(
+		"refuses %s before the Native process starts",
+		async (_name, overrides) => {
+			const { capturePath } = await installFakeCodex("echo");
+			await expect(
+				CodexAppServerBridge.open(
+					options({
+						isolationMode: "container-boundary",
+						...overrides(),
+					}),
+				),
+			).rejects.toMatchObject({
+				code: "CODEX_APP_SERVER_CONFIGURATION_INVALID",
+			});
+			await expect(readFile(capturePath)).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+		},
+	);
+
+	it("keeps an admitted Agent readiness bridge read-only", async () => {
+		await installFakeCodex("echo");
+		const configuration = options({
+			isolationMode: "container-boundary",
+			containerBoundary: syntheticCodexContainerBoundary(
+				"synthetic-agent",
+				null,
+			),
+			containerBoundaryUse: "readiness",
+		});
+		const bridge = await CodexAppServerBridge.open(configuration);
+		try {
+			await expect(lstat(configuration.dataDirectory)).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+			for (const frame of [
+				{ id: 1, method: "turn/start", params: {} },
+				{ id: 2, method: "config/read", params: { includeLayers: true } },
+			]) {
+				await expect(bridge.send(frame)).rejects.toMatchObject({
+					code: "CODEX_APP_SERVER_FRAME_INVALID",
+				});
+			}
+			const frame = {
+				id: 3,
+				method: "config/read",
+				params: { includeLayers: false },
+			};
+			await bridge.send(frame);
+			expect(
+				(await bridge.frames()[Symbol.asyncIterator]().next()).value,
+			).toEqual(frame);
+		} finally {
+			await bridge.close();
+		}
+	});
 
 	it("rejects persisted environment selection before a Session executor starts", async () => {
 		const { capturePath } = await installFakeCodex("echo");
@@ -1200,7 +1306,9 @@ describe.sequential("Codex app-server v2 bridge", () => {
 				"--config",
 				"features.plugins=false",
 				"--config",
-				'sandbox_mode="workspace-write"',
+				expect.stringMatching(/^permissions=/),
+				"--config",
+				expect.stringMatching(/^default_permissions=/),
 			]);
 		} finally {
 			await bridge.close();
@@ -1286,7 +1394,9 @@ describe.sequential("Codex app-server v2 bridge", () => {
 			"--config",
 			"features.plugins=false",
 			"--config",
-			'sandbox_mode="workspace-write"',
+			expect.stringMatching(/^permissions=/),
+			"--config",
+			expect.stringMatching(/^default_permissions=/),
 		]);
 		expect(captured.args).not.toContain("--session-source");
 		expect(bridge.provenance()).toEqual(CODEX_APP_SERVER_V2_PROVENANCE);

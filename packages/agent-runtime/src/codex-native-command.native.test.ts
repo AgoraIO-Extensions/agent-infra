@@ -28,7 +28,10 @@ class ObservedNativeDriver extends CodexRuntimeDriver {
 			{
 				path,
 				isolationMode: "container-boundary",
-				containerBoundary: syntheticCodexContainerBoundary(),
+				containerBoundary: syntheticCodexContainerBoundary(
+					"agent-1",
+					"conversation-1",
+				),
 				nativeLane: "official-model-only",
 				configVersion: "config-1",
 				defaultModelOptionId: "primary",

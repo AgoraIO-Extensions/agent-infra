@@ -4,9 +4,10 @@ import { verifyCodexContainerBoundaryAdmissionV1 } from "./codex-container-bound
 
 export function syntheticCodexContainerBoundary(
 	agentId = "synthetic-agent",
-	conversationId = "synthetic-conversation",
+	conversationId: string | null = "synthetic-conversation",
 ) {
-	const scope = `${agentId}:${conversationId}`;
+	const scope =
+		conversationId === null ? agentId : `${agentId}:${conversationId}`;
 	const serviceToken = "synthetic-worker-transport-token";
 	return verifyCodexContainerBoundaryAdmissionV1({
 		agentId,

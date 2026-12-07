@@ -170,11 +170,12 @@ async function directory() {
 
 // The seeded Session's native storage key; inspection must open the same
 // Conversation directory the Driver used.
-const recoveryConversationKey = codexConversationKey({
+const recoveryConversation = {
 	agentId: "synthetic-agent",
 	conversationId: "synthetic-conversation",
 	sessionGeneration: 1,
-});
+};
+const recoveryConversationKey = codexConversationKey(recoveryConversation);
 
 async function nativeClient(path: string, experimentalApi = false) {
 	const bridge = await CodexAppServerBridge.open({
@@ -187,6 +188,17 @@ async function nativeClient(path: string, experimentalApi = false) {
 		dataDirectory: path,
 		conversationKey: recoveryConversationKey,
 		model: "gpt-5.6-sol",
+		...(process.platform === "linux"
+			? {
+					containerBoundaryUse: recoveryConversation,
+					officialLane: true,
+					model: "synthetic/gpt-5.6-sol",
+					modelAccess: {
+						endpoint: "http://127.0.0.1:1",
+						credential: "synthetic-recovery-loopback",
+					},
+				}
+			: {}),
 		reasoningEffort: "low",
 		provenance: CODEX_APP_SERVER_V2_PROVENANCE,
 	});

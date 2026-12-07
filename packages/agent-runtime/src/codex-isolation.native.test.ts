@@ -1793,7 +1793,7 @@ it.skipIf(!process.env.CODEX_ISOLATION_BINARY || process.platform !== "darwin")(
 			);
 			driver = await CodexRuntimeDriver.open({
 				path: join(directory, "driver.json"),
-				launchPath: launcher.bin + delimiter + (process.env.PATH ?? ""),
+				launchPath: [launcher.bin, "/usr/bin", "/bin"].join(delimiter),
 				configVersion: "darwin-readiness-fixture",
 				defaultModelOptionId: "synthetic",
 				defaultReasoningLevel: "high",

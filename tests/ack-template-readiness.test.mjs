@@ -468,6 +468,13 @@ test("Codex Native preflight requires isolated resources before signing", () => 
 	assert.equal(pod.spec.automountServiceAccountToken, false);
 	assert.equal(pod.spec.shareProcessNamespace, false);
 	assert.deepEqual(
+		pod.spec.volumes.find(({ name }) => name === "tmp"),
+		{
+			name: "tmp",
+			emptyDir: { medium: "Memory", sizeLimit: "128Mi" },
+		},
+	);
+	assert.deepEqual(
 		networkPolicy.spec.podSelector.matchLabels,
 		pod.metadata.labels,
 	);

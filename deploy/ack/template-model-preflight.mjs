@@ -669,7 +669,12 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 				],
 				volumeMounts: [{ name: "data", mountPath: "/var/lib/agent-runtime" }, { name: "tmp", mountPath: "/tmp" }],
 			}],
-			volumes: [{ name: "data", emptyDir: {} }, { name: "tmp", emptyDir: {} }],
+			volumes: [{ name: "data", emptyDir: {} }, {
+				name: "tmp",
+				emptyDir: job.driver === "codex" && job.transport === undefined
+					? { medium: "Memory", sizeLimit: "128Mi" }
+					: {},
+			}],
 		},
 	};
 

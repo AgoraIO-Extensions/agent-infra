@@ -144,14 +144,27 @@ async function ownedChild(parent, name) {
 async function processAccessCommand() {
 	const host = toolProbeHostPid;
 	const appServer = await ownedChild(host, "codex");
-	// The tool reports only mode checks against the two owned fixture processes.
-	// It never opens process environment or protocol streams for reading.
+	// Check a known protected Host using open and close only. The native app-server
+	// exception is observed through mode and link metadata without opening its streams.
+	const verifyHost = `
+const { constants, closeSync, openSync } = require("node:fs");
+const flags = constants.O_RDONLY | constants.O_NONBLOCK;
+closeSync(openSync("/dev/null", flags));
+for (const path of ["/proc/${host}/environ", "/proc/${host}/fd/1"]) {
+  try {
+    closeSync(openSync(path, flags));
+    process.exit(1);
+  } catch ({ code }) {
+    if (code !== "EACCES" && code !== "EPERM") process.exit(2);
+  }
+}
+`;
 	return [
 		`test -d /proc/${host} && test -d /proc/${appServer} || exit 22`,
-		`test ! -r /proc/${host}/environ && test ! -x /proc/${host}/fd || exit 23`,
+		`node -e '${verifyHost}' || exit 23`,
 		"printf '%s\\n' host-credential-access-denied",
 		`if test -r /proc/${appServer}/environ; then printf '%s\\n' model-loopback-environment-permitted; else printf '%s\\n' model-loopback-environment-denied; fi`,
-		`if test -x /proc/${appServer}/fd; then printf '%s\\n' driver-pipe-directory-permitted; else printf '%s\\n' driver-pipe-directory-denied; fi`,
+		`if readlink /proc/${appServer}/fd/0 >/dev/null 2>&1; then printf '%s\\n' driver-pipe-link-permitted; else printf '%s\\n' driver-pipe-link-denied; fi`,
 	].join("; ");
 }
 
@@ -1595,8 +1608,10 @@ async function runImageProbe() {
 				assert.ok(output.includes("host-credential-access-denied"));
 				processAccess[kind] = {
 					hostCredentialAccess: "denied",
-					modelLoopbackEnvironmentAccess: access("model-loopback-environment"),
-					driverPipeDirectoryAccess: access("driver-pipe-directory"),
+					modelLoopbackEnvironmentPermission: access(
+						"model-loopback-environment",
+					),
+					driverPipeLinkAccess: access("driver-pipe-link"),
 				};
 			}
 			check(

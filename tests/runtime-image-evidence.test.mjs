@@ -64,13 +64,13 @@ const evidence = {
 	processAccess: {
 		shell: {
 			hostCredentialAccess: "denied",
-			modelLoopbackEnvironmentAccess: "permitted",
-			driverPipeDirectoryAccess: "permitted",
+			modelLoopbackEnvironmentPermission: "permitted",
+			driverPipeLinkAccess: "permitted",
 		},
 		"code-mode": {
 			hostCredentialAccess: "denied",
-			modelLoopbackEnvironmentAccess: "denied",
-			driverPipeDirectoryAccess: "denied",
+			modelLoopbackEnvironmentPermission: "denied",
+			driverPipeLinkAccess: "denied",
 		},
 	},
 	checks: [

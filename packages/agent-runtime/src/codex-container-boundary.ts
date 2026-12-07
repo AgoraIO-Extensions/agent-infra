@@ -41,3 +41,23 @@ export function isCodexContainerBoundaryAdmissionV1(
 ): value is CodexContainerBoundaryAdmissionV1 {
 	return !!value && typeof value === "object" && verifiedAdmissions.has(value);
 }
+
+export type CodexContainerBoundaryConversationV1 = Readonly<{
+	agentId: string;
+	conversationId: string;
+	sessionGeneration: number;
+}>;
+
+export function matchesCodexContainerBoundaryConversationV1(
+	admission: CodexContainerBoundaryAdmissionV1,
+	binding: CodexContainerBoundaryConversationV1,
+) {
+	return (
+		binding.agentId === admission.agentId &&
+		typeof binding.conversationId === "string" &&
+		binding.conversationId.length > 0 &&
+		admission.scope === `${binding.agentId}:${binding.conversationId}` &&
+		Number.isSafeInteger(binding.sessionGeneration) &&
+		binding.sessionGeneration > 0
+	);
+}

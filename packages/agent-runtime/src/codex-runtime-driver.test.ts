@@ -796,7 +796,10 @@ function productionDriverOptions(path: string) {
 	return {
 		...options,
 		isolationMode: "container-boundary" as const,
-		containerBoundary: syntheticCodexContainerBoundary(),
+		containerBoundary: syntheticCodexContainerBoundary(
+			"agent-codex",
+			"conversation-codex",
+		),
 		authorizeExternalAction: async () => {},
 		modelOptions: options.modelOptions.map((option) => ({
 			...option,
@@ -11949,24 +11952,46 @@ describe("Codex Runtime Driver", () => {
 		vi
 			.spyOn(CodexAppServerBridge, "open")
 			.mockRejectedValue(new Error("unexpected native launch"));
-	it.skipIf(process.platform !== "linux")(
-		"rejects missing and unverified container scope before opening the Native bridge",
-		async () => {
+	it("rejects missing and unverified container scope before opening the Native bridge", async () => {
+		const path = join(await runtimeDirectory(), "driver.json");
+		const options = productionDriverOptions(path);
+		const launch = spyNativeLaunch();
+		try {
+			for (const containerBoundary of [
+				undefined,
+				{ agentId: "agent-a", scope: "agent-a:conversation-a" },
+			]) {
+				await expect(
+					CodexRuntimeDriver.open({ ...options, containerBoundary }),
+				).rejects.toThrow();
+			}
+			expect(launch).not.toHaveBeenCalled();
+			await nativeStorageAbsent(path);
+		} finally {
+			launch.mockRestore();
+		}
+	});
+
+	it.each([
+		syntheticCodexContainerBoundary("agent-codex", null),
+		syntheticCodexContainerBoundary("agent-codex", "other-conversation"),
+	])(
+		"rejects a verified incompatible business scope before opening the Bridge",
+		async (containerBoundary) => {
 			const path = join(await runtimeDirectory(), "driver.json");
-			const options = productionDriverOptions(path);
 			const launch = spyNativeLaunch();
+			const driver = await CodexRuntimeDriver.open({
+				...productionDriverOptions(path),
+				containerBoundary,
+			});
 			try {
-				for (const containerBoundary of [
-					undefined,
-					{ agentId: "agent-a", scope: "agent-a:conversation-a" },
-				]) {
-					await expect(
-						CodexRuntimeDriver.open({ ...options, containerBoundary }),
-					).rejects.toThrow();
-				}
+				await expect(driver.execute(submitCommandV2())).rejects.toMatchObject({
+					code: "RUNTIME_CODEX_CONFIGURATION_INVALID",
+				});
 				expect(launch).not.toHaveBeenCalled();
 				await nativeStorageAbsent(path);
 			} finally {
+				await driver.close();
 				launch.mockRestore();
 			}
 		},
