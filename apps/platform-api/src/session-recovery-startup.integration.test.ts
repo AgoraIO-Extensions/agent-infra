@@ -426,7 +426,7 @@ export const workloadInput = {
 					signingConfigurationVersion: "signing-1",
 					transportConfigurationVersion: "transport-1",
 					connectionConfigurationVersion: "connection-1",
-					minimum: 0,
+					minimum: 1,
 					maximum: 1,
 				},
 			],
@@ -547,31 +547,6 @@ export const workloadInput = {
 		]) {
 			await writeFile(join(workerDirectory, key), work.value(key));
 		}
-		const errors: string[] = [];
-		const deployedWorker = spawn(
-			process.execPath,
-			[join(workerDist, "index.mjs")],
-			{
-				env: {
-					...process.env,
-					...work.environment,
-					PLATFORM_WORKER_NAMESPACE: "agent-infra",
-					PLATFORM_WORKER_SESSION_RESERVES_FILE: join(
-						workerDirectory,
-						"session-reserves.json",
-					),
-					PLATFORM_WORKER_DEPLOYMENT_MODULE: pathToFileURL(
-						join(workerDirectory, "deployment.mjs"),
-					).href,
-					PORT: "0",
-				},
-				stdio: ["ignore", "ignore", "pipe"],
-			},
-		);
-		worker = deployedWorker;
-		deployedWorker.stderr?.on("data", (value) => {
-			if (errors.length < 8) errors.push(String(value));
-		});
 		for (const [key, value] of Object.entries(api.environment))
 			vi.stubEnv(key, value);
 		vi.stubEnv("PLATFORM_API_CONFIGURATION_MODULE", pathToFileURL(module).href);
@@ -594,20 +569,6 @@ export const workloadInput = {
 		for (let i = 0; i < 50 && !(await witness())?.accepting; i++)
 			await delay(100);
 		expect(await witness()).toMatchObject({ accepting: true });
-		const workerWitness = async () =>
-			(
-				await pg`
-			select 1 from platform.session_recovery_writer_observations
-			where component = 'platform-worker' and pod_uid = ${workerPod} and sequence >= 2 and accepting`
-			).length === 1;
-		const workerDeadline = performance.now() + 30_000;
-		while (
-			performance.now() < workerDeadline &&
-			deployedWorker.exitCode === null &&
-			!(await workerWitness())
-		)
-			await delay(100);
-		expect(await workerWitness(), errors.join("").slice(0, 2000)).toBe(true);
 		await withRenderedProductionProxy(
 			folder,
 			port.port,
@@ -624,6 +585,47 @@ export const workloadInput = {
 				}
 				if (!sandboxId)
 					throw new Error("Fixture Agent did not qualify for a reserve");
+				const errors: string[] = [];
+				const deployedWorker = spawn(
+					process.execPath,
+					[join(workerDist, "index.mjs")],
+					{
+						env: {
+							...process.env,
+							...work.environment,
+							PLATFORM_WORKER_NAMESPACE: "agent-infra",
+							PLATFORM_WORKER_SESSION_RESERVES_FILE: join(
+								workerDirectory,
+								"session-reserves.json",
+							),
+							PLATFORM_WORKER_DEPLOYMENT_MODULE: pathToFileURL(
+								join(workerDirectory, "deployment.mjs"),
+							).href,
+							PORT: "0",
+						},
+						stdio: ["ignore", "ignore", "pipe"],
+					},
+				);
+				worker = deployedWorker;
+				deployedWorker.stderr?.on("data", (value) => {
+					if (errors.length < 8) errors.push(String(value));
+				});
+				const workerWitness = async () =>
+					(
+						await pg`
+					select 1 from platform.session_recovery_writer_observations
+					where component = 'platform-worker' and pod_uid = ${workerPod} and sequence >= 2 and accepting`
+					).length === 1;
+				const workerDeadline = performance.now() + 30_000;
+				while (
+					performance.now() < workerDeadline &&
+					deployedWorker.exitCode === null &&
+					!(await workerWitness())
+				)
+					await delay(100);
+				expect(await workerWitness(), errors.join("").slice(0, 2000)).toBe(
+					true,
+				);
 				try {
 					await Promise.race([
 						reserveRead.promise,

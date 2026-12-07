@@ -4,7 +4,7 @@ import type {
 	SessionSandboxResourceIdentityV1,
 	SessionSandboxVerifiedPolicyV1,
 } from "./session-sandbox-reconciliation.js";
-import { quantityRatioV1 } from "./workload-resource-configuration.js";
+import { quantityRatioV1 } from "./workload-resource-configuration.ts";
 
 export interface SessionSandboxResourceBudgetV1 {
 	readonly cpuMillis: number;
