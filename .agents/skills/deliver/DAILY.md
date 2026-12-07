@@ -28,9 +28,9 @@
      （`gh run list --workflow deploy-production.yml --status success --limit 50 --json displayTitle,createdAt`）。它是 `deploy` 时取
      `queue-status` 的「已部署」源提交；是 `rollback` 时改用 [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)的
      `status` 运行读到的版本。
-   - 当日候选：最近一次成功的定时 Daily Gate 的受测提交，即
-     `gh run list --workflow daily-gate.yml --branch main --event schedule --status success --limit 1 --json displayTitle` 标题末尾的提交。
-     它一天只变一次，手动触发的 Daily Gate 不改变当日候选。
+   - 当日候选：本对话当天第一次读状态时，取最近一次成功的定时 Daily Gate 的受测提交，即
+     `gh run list --workflow daily-gate.yml --branch main --event schedule --status success --limit 1 --json displayTitle` 标题末尾的提交，
+     并在回复里写明。当天之后的唤醒沿用它，即使又有 Daily Gate 通过，第二天再重新选。
 2. **发版**：生产忙时结束本次。否则按顺序取第一个符合的情况：
    - `chain-failed`：派 releaser，派单写「Daily 排查生产部署链」，同一个失败运行只派一次。本次发版记为失败，进入第 3 步。
    - 最近一次成功的版本变更是 `rollback`：不发版，等出现新的成功 `deploy`（例如紧急修复）。在汇总里写明，进入第 3 步。

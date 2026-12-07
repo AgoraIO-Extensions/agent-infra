@@ -302,8 +302,8 @@ Issue（例如运维清理、部署配置）在操作完成并取证后关闭，
 由负责会话派验收 Agent 验证。不新建只做现场验收的 Issue，现场 AC 写在交付该能力的 Issue 中。
 
 Daily 验收会话是负责人开启、专门执行现场验收的主会话，由该对话上的 Codex Desktop 定时任务在北京时间 10:00–22:00
-每小时叫醒一次，每次按当前状态判断，设置见 [deliver](../../.agents/skills/deliver/DAILY.md)。当日候选是最近一次成功的定时
-Daily Gate 的受测提交。任一生产写入（deploy、rollback、accept、retirement-apply）进行中或排队时本次结束。生产版本按最近一次成功的
+每小时叫醒一次，每次按当前状态判断，设置见 [deliver](../../.agents/skills/deliver/DAILY.md)。当日候选是当天第一次唤醒时最近一次
+成功的定时 Daily Gate 的受测提交，当天不再更换。任一生产写入（deploy、rollback、accept、retirement-apply）进行中或排队时本次结束。生产版本按最近一次成功的
 deploy 或 rollback 判断；不包含当日候选时，它派发布 Agent 为该提交发版，之后的唤醒中重复派单，由发布 Agent 续做，已有版本 tag 时
 不另打 tag。部署链失败或该版本发布、同步失败时派发布 Agent 排查，本次发版记为失败；最近一次版本变更是 rollback 时不发版，等出现新的
 成功 deploy。发版完成、失败、暂停，或到北京时间 18:00 仍未完成时，在当前生产版本上执行验收轮，同一生产版本每天一次；只能在预览
