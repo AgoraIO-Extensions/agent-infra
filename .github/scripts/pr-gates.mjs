@@ -130,8 +130,10 @@ export function acceptanceCriteriaNotPassed(issueBody = "", pullRequestBody = ""
   return missing;
 }
 
+// GitHub closes an Issue for a closing keyword anywhere in the body, not only
+// at the start of a line.
 export function closesPrimaryIssue(body, number) {
-  return new RegExp(`^\\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#${number}\\b`, "im")
+  return new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\\s+#${number}\\b`, "i")
     .test(withoutFencesAndComments(body));
 }
 

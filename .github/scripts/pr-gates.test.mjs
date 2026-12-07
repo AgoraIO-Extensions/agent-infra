@@ -396,6 +396,10 @@ test("Closes needs every non-field AC of the primary Issue to pass in the PR or 
   // Passing every non-field AC, or Refs, is accepted; a field AC never holds Closes back.
   assert.equal((await gate(`Closes #42\n\n${table(["| AC-2 | pass | test |", "| AC-3 | pass | run |"])}`)).ok, true);
   assert.equal((await gate(`Refs #42\n\n${table(["| AC-3 | pending | after merge |"])}`)).ok, true);
+  // GitHub also closes for a keyword inside prose.
+  const inline = await gate(`Refs #42\n\nThis closes #42.\n\n${table(["| AC-2 | pass | test |"])}`);
+  assert.match(inline.description, /AC-3 is not pass/);
+  assert.equal((await gate(`Refs #42\n\nFixes: #42\n\n${table(["| AC-2 | pass | test |"])}`)).ok, false);
   // Rows inside fences or comments do not count.
   assert.equal(
     (await gate("Closes #42\n\n```\n| AC-2 | pass |\n| AC-3 | pass |\n```\n<!-- | AC-2 | pass | -->")).ok,
