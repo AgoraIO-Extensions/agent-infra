@@ -677,6 +677,13 @@ execution/turn/digest 不匹配时整次拒绝。映射由部署提供受保护�
   引用尚未持久化时按 [§7.3](#73-重启恢复) 核实原 Execution。RuntimeHost 收到控制请求后，
   按 [§6](#6-数据归属与标识) 在自身边界内核对原生 Session 映射。原执行证据缺失按 §7.3
   处理。探测缺失、失败、超时、不可达或任一绑定变化只结束本次 prepare：按原 lease/CAS 条件进入重试或恢复，保留原 stop intent、stop barrier 和 Session/Execution 占用，运行中停止进入 pending/unknown 并按原执行恢复，未开始停止沿原未投递取消路径收敛；若最终探测后到发送前自然完成、generation tombstone 或 cancellation barrier 变化，保留实际终态/unknown，不以迟到 stop 覆盖；不得发 stopReceipt、释放占用、创建新 Session/Execution 或开始下一任务。续读与 ACK 仍仅按上一条的同认领、同状态和 2 秒实际路由观测边界复用已完成的准备；需要重新完整准备时，必须重新完成控制签名 readiness。并发控制请求各自满足这一门禁，不能合并为一次跨请求许可，也不能读取业务 readiness ledger。
+- [原 Turn 控制归档的显式续接](#821-已终态原-turn-的有界控制归档)沿用上述有界准备，
+  最终探测固定为 [工程 Spec §9.3.3](SPEC-agent-infra-M1-engineering-architecture.md#933-原-turn-控制归档只读-readiness)
+  的 `POST /internal/runtime/v2/readiness`。Worker 在原 allocation 的精确路由上核对实际
+  Pod UID、原 PVC UID 与挂载，或当前 Pod 的合法恢复证据，并读取当前资源 fence。前置观测及
+  最终探测都走只读路径，不能写工作区 Secret 或刷新、撤销、清除 Browser 装配、执行上下文、
+  发布时钟及回执。目标不支持 V2 或探测、绑定复核失败时保留原意图与失败事实，不能回退到
+  V1 或缓存。启用和回退遵循同一工程合同的版本兼容顺序。
 - Runtime 在事件读完前结束时，Host 不再续期原业务授权。Worker 以状态核实取得终态证明并在同一租约内持久化后，于同一次认领中改用控制用途 Grant 续读至终态事件，outbox 不重新排队（工程 Spec 9.3）；续期被拒但无法证明终态时，沿原恢复路径重新认领。每次认领在首个事件读取或确认前先续期一次业务授权：中断后重新认领时，原授权可能已过期，此时只续期仍在运行的原执行，并按上述规则处理续期被拒；业务授权已因停止或撤权失效时不续期，只经控制用途的状态核实闩住 Host，并用控制用途 Grant 续读；续期请求本身失败时重新认领，不把该 Turn 判为失败。
 - Worker 只能在上述事务提交后向 Runtime Host、Bridge 或原生 Runtime 确认已处理游标。Runtime 事件连接中断、Worker/Pod 重启或事件事务失败时，Adapter 从 Platform DB 最后已确认游标重放；事务已提交但 Runtime 确认前崩溃会产生可去重的重放，不能丢失事件。浏览器 SSE 连接状态不得推进该 Runtime 游标。确认是累计的：确认某个已提交游标即确认其前的全部事件，Worker 可以按批只确认最后已提交游标；Runtime 等待确认才继续的事实（如标准工具调用事实）和终态事件提交后立即确认，未确认事件数保持在 Host 上限以内。
 - 跨 Execution 或迟到的首次事件按实际持久化顺序追加。重复事件返回已有平台事件及原 `sequence` 和 `conversationCursor`，不能重新分配游标。
@@ -763,10 +770,14 @@ ACK 未持久事件、释放未证屏障、开放下一任务、重放模型/工
 一次显式续接以独立的持久控制意图及幂等键绑定原归档失败引用/修订；不生成新 Message、Execution、
 Turn 或提交键。原绑定、当前控制来源和新鲜的合法原目标证明全部核实后，Store 在与原归档失败
 互斥的锁/CAS 边界内，把同一原 outbox 重开为独立记录的一轮控制续接，并固定该轮预算；同意图
-重放返回原轮，不延长期限，不并行认领。新目标仍须经过本节的精确路由及签名 readiness，并由
-原 Host 持久映射核实同一操作；存储身份、恢复序号或 Pod Ready 均不能单独代替该证明。复核期间的每次等待后
-在提交前重验权限、绑定、lease/fence 和原失败修订；缺失、跨主体/Agent/Conversation、旧
-代次/fence、HostRef 或原存储绑定错配、无法核实原操作均拒绝，不改旧事实。
+重放返回原轮，不延长期限，不并行认领。合法原目标按 [§8.2](#82-事件去重) 核对精确路由及
+签名 V2 readiness，再凭独立的原 control Grant 由 Host 持久映射核实同一操作。存储身份、
+恢复序号、Pod Ready 和签名 readiness 均不能替代原操作、终态或停止证明。Worker 在每次等待后
+重验当前授权、原绑定和 lease/fence，将已核实的 Pod、原存储与当前资源 fence 带入 Store 提交
+边界。Store 在锁/CAS 内将该证据与当前 allocation 及原存储绑定核对，并复核当前授权、
+lease、原执行 fence 和原失败修订。Host 继续校验 control Grant、原操作及自身 fence。
+缺失、跨主体/Agent/Conversation、旧代次/fence、HostRef 或原存储绑定错配、
+无法核实原操作均拒绝，不改旧事实。
 
 续接只从原已持久游标读原 journal、去重保存并确认已保存事件；保留原 Execution fence 和请求
 摘要，不重发 submit、补充指令、模型或工具。每轮失败历史与缺口保留，后来取得真正终态与 ACK
@@ -791,6 +802,13 @@ Runtime 终态事件时，Execution 的 `finishedAt` 仍为 `null`，不得取�
 跨主体/Agent/Conversation/Sandbox、存储绑定、generation/fence/HostRef/请求摘要错配拒绝。每项证明
 没有 submit/模型/工具重放、未确认事件 ACK、屏障或占用的无证释放。源码测试不代替 ACK 原样本
 的持久结果验收。
+
+显式续接实现还须经生产 Worker 路由和 Host Handler 验证签名 V2 正常往返、未知版本、响应
+或 Grant 不匹配、过期、Pod/PVC 或资源 fence 在探测返回后到 Store 提交前漂移、超时和不可达。
+覆盖无 Browser 装配的 Session，从受信部署输入提供 V2 本机绑定。验证成功和拒绝路径均无资源或
+Secret 写入、Browser 装配和发布状态变化、Session/Turn 创建或业务调用。覆盖新 Worker/旧
+Host 拒绝续接、新 Host/旧 Worker 保有 V1 行为、跨版本 Grant 拒绝及无 V1/缓存回退。上述
+为后续实现测试要求，另按原保护样本现场 AC 取证。
 
 ### 8.3 SSE 补发
 
