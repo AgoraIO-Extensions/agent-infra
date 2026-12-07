@@ -460,6 +460,8 @@ export async function eraseRuntimeOAuthInstallationMaterials(
 export async function createProtectedRuntimeOAuthClient(options: {
 	dataDirectory: string;
 	authorizationExpiresAt?: number;
+	/** The receiver admits each dynamic manual begin with its own signed installation binding. */
+	manualInstallation?: true;
 	configuration: RuntimeOAuthConfigurationV1;
 	publicationRevision?: string;
 	/**
@@ -982,6 +984,17 @@ export async function createProtectedRuntimeOAuthClient(options: {
 				check(snapshot);
 				const key = keyFor(claims);
 				if (snapshot.command === "begin") {
+					const installation = standardMcpInstallationKey(
+						claims.principal,
+						claims.agentId,
+						target,
+					);
+					// Manual installations never share a pending marker with a previous
+					// authorization, even when the old remote revoke is still unknown.
+					const pendingKey = options.manualInstallation
+						? digest([key, claims.confirmationRevision])
+						: installation;
+					const pendingRecord = `current-${pendingKey}.json`;
 					let existing: Transaction | undefined;
 					try {
 						existing = await load(key);
@@ -994,14 +1007,9 @@ export async function createProtectedRuntimeOAuthClient(options: {
 						if (existing.requestDigest !== claims.requestDigest) unavailable();
 						record = existing;
 					} else {
-						const installation = standardMcpInstallationKey(
-							claims.principal,
-							claims.agentId,
-							target,
-						);
 						let pending: { key: string; expiresAt: number } | undefined;
 						try {
-							pending = JSON.parse(await read(`current-${installation}.json`));
+							pending = JSON.parse(await read(pendingRecord));
 						} catch (error) {
 							if ((error as NodeJS.ErrnoException).code !== "ENOENT")
 								throw error;
@@ -1083,14 +1091,9 @@ export async function createProtectedRuntimeOAuthClient(options: {
 					}
 					const result = response(record, true);
 					if (result.phase === "awaiting_callback") {
-						const installation = standardMcpInstallationKey(
-							record.principal,
-							record.scope.agentId,
-							target,
-						);
 						let pending: { key: string; expiresAt: number } | undefined;
 						try {
-							pending = JSON.parse(await read(`current-${installation}.json`));
+							pending = JSON.parse(await read(pendingRecord));
 						} catch (error) {
 							if ((error as NodeJS.ErrnoException).code !== "ENOENT")
 								throw error;
@@ -1108,7 +1111,7 @@ export async function createProtectedRuntimeOAuthClient(options: {
 							key,
 						);
 						check(snapshot, record);
-						await writeRecord(records, `current-${installation}.json`, {
+						await writeRecord(records, pendingRecord, {
 							key,
 							expiresAt: record.expiresAt,
 						});

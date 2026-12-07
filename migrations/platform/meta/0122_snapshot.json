@@ -1,5 +1,5 @@
 {
-  "id": "6d63dc16-0d23-4644-84e9-b153e0c9b074",
+  "id": "fa6d57bb-4599-4f1e-9e38-5f4e9f946967",
   "prevId": "5d9466a0-d89e-4d92-996b-75c206ae301a",
   "version": "7",
   "dialect": "postgresql",
@@ -3145,6 +3145,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "reauthorization": {
+          "name": "reauthorization",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "preparation": {
           "name": "preparation",
           "type": "jsonb",
@@ -3748,7 +3754,7 @@
         },
         "connection_principal_pin_rules": {
           "name": "connection_principal_pin_rules",
-          "value": "\"platform\".\"connection_principal_pins\".\"verification_state\" in ('pending', 'verified', 'mismatch')\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"verification_state\" = 'verified') = (\"platform\".\"connection_principal_pins\".\"verified_at\" is not null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"verification_state\" = 'pending') = (\"platform\".\"connection_principal_pins\".\"verification_actor_id\" is null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"verification_actor_id\" is null) = (\"platform\".\"connection_principal_pins\".\"verification_reference\" is null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"release_requested_at\" is null) = (\"platform\".\"connection_principal_pins\".\"release_reason\" is null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"release_reason\" is null) = (\"platform\".\"connection_principal_pins\".\"release_actor_id\" is null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"release_actor_id\" is null) = (\"platform\".\"connection_principal_pins\".\"release_reference\" is null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"release_reason\" is null or \"platform\".\"connection_principal_pins\".\"release_reason\" in ('administrator', 'mismatch'))\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"verification_state\" <> 'mismatch' or \"platform\".\"connection_principal_pins\".\"release_reason\" = 'mismatch')\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"released_at\" is null or \"platform\".\"connection_principal_pins\".\"release_requested_at\" is not null)\n\t\t\t\tand \"platform\".\"connection_principal_pins\".\"rule_revision\" between 1 and 9007199254740991"
+          "value": "\"platform\".\"connection_principal_pins\".\"verification_state\" in ('pending', 'verified', 'mismatch')\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"verification_state\" = 'verified') = (\"platform\".\"connection_principal_pins\".\"verified_at\" is not null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"verification_state\" = 'pending') = (\"platform\".\"connection_principal_pins\".\"verification_actor_id\" is null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"verification_actor_id\" is null) = (\"platform\".\"connection_principal_pins\".\"verification_reference\" is null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"release_requested_at\" is null) = (\"platform\".\"connection_principal_pins\".\"release_reason\" is null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"release_reason\" is null) = (\"platform\".\"connection_principal_pins\".\"release_actor_id\" is null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"release_actor_id\" is null) = (\"platform\".\"connection_principal_pins\".\"release_reference\" is null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"release_reason\" is null or \"platform\".\"connection_principal_pins\".\"release_reason\" in ('administrator', 'mismatch'))\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"verification_state\" <> 'mismatch' or \"platform\".\"connection_principal_pins\".\"release_requested_at\" is not null)\n\t\t\t\tand (\"platform\".\"connection_principal_pins\".\"released_at\" is null or \"platform\".\"connection_principal_pins\".\"release_requested_at\" is not null)\n\t\t\t\tand \"platform\".\"connection_principal_pins\".\"rule_revision\" between 1 and 9007199254740991"
         }
       },
       "isRLSEnabled": false
@@ -8996,154 +9002,6 @@
         "secret_key_rotation_completed_empty": {
           "name": "secret_key_rotation_completed_empty",
           "value": "\"platform\".\"secret_key_rotations\".\"state\" <> 'completed' or \"platform\".\"secret_key_rotations\".\"remaining_secrets\" = 0"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "platform.session_recovery_writer_observations": {
-      "name": "session_recovery_writer_observations",
-      "schema": "platform",
-      "columns": {
-        "connection_id": {
-          "name": "connection_id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "process_id": {
-          "name": "process_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "pod_uid": {
-          "name": "pod_uid",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "component": {
-          "name": "component",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "lease_owner": {
-          "name": "lease_owner",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "configuration_sha256": {
-          "name": "configuration_sha256",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "scoped_configuration_sha256": {
-          "name": "scoped_configuration_sha256",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "backend_pid": {
-          "name": "backend_pid",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "backend_started_at": {
-          "name": "backend_started_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "accepting": {
-          "name": "accepting",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "continuing": {
-          "name": "continuing",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "sequence": {
-          "name": "sequence",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "1"
-        },
-        "last_at": {
-          "name": "last_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "previous_at": {
-          "name": "previous_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "expires_at": {
-          "name": "expires_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {
-        "session_recovery_writer_pod_idx": {
-          "name": "session_recovery_writer_pod_idx",
-          "columns": [
-            {
-              "expression": "pod_uid",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "session_recovery_writer_expiry_idx": {
-          "name": "session_recovery_writer_expiry_idx",
-          "columns": [
-            {
-              "expression": "expires_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "session_recovery_writer_role": {
-          "name": "session_recovery_writer_role",
-          "value": "(\"platform\".\"session_recovery_writer_observations\".\"component\" = 'platform-worker' AND \"platform\".\"session_recovery_writer_observations\".\"lease_owner\" IS NOT NULL) OR (\"platform\".\"session_recovery_writer_observations\".\"component\" = 'platform-api' AND \"platform\".\"session_recovery_writer_observations\".\"lease_owner\" IS NULL)"
-        },
-        "session_recovery_writer_configuration": {
-          "name": "session_recovery_writer_configuration",
-          "value": "\"platform\".\"session_recovery_writer_observations\".\"configuration_sha256\" ~ '^[a-f0-9]{64}$'"
-        },
-        "session_recovery_writer_scoped_configuration": {
-          "name": "session_recovery_writer_scoped_configuration",
-          "value": "\"platform\".\"session_recovery_writer_observations\".\"scoped_configuration_sha256\" IS NULL OR \"platform\".\"session_recovery_writer_observations\".\"scoped_configuration_sha256\" ~ '^[a-f0-9]{64}$'"
         }
       },
       "isRLSEnabled": false
