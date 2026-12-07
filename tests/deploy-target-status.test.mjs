@@ -12,6 +12,7 @@ const run = (
 ) => ({
 	id,
 	run_attempt: 1,
+	head_branch: "main",
 	display_title: title,
 	status,
 	conclusion,
@@ -20,16 +21,20 @@ const run = (
 
 function workflowRuns(path, options, runs) {
 	const query = new URLSearchParams(path.split("?")[1]);
-	assert.equal(query.get("branch"), "main");
+	const branch = query.get("branch");
+	const matching = branch
+		? runs.filter((run) => run.head_branch === branch)
+		: runs;
+	const available = branch ? matching.slice(0, 1_000) : matching;
 	const perPage = Number(query.get("per_page"));
 	const page = (offset) => ({
-		total_count: runs.length,
-		workflow_runs: runs.slice(offset, offset + perPage),
+		total_count: matching.length,
+		workflow_runs: available.slice(offset, offset + perPage),
 	});
 	if (!options.includes("--paginate") || !options.includes("--slurp"))
 		return page(0);
 	return Array.from(
-		{ length: Math.max(1, Math.ceil(runs.length / perPage)) },
+		{ length: Math.max(1, Math.ceil(available.length / perPage)) },
 		(_, index) => page(index * perPage),
 	);
 }
@@ -422,4 +427,47 @@ test("a failed or incomplete later page prevents an idle status", () => {
 		() => read((firstPage) => [firstPage]),
 		/Deployment workflow run listing is incomplete/,
 	);
+});
+
+test("production reads beyond 1,000 runs and excludes writes from other branches", () => {
+	const sourceSha = "b".repeat(40);
+	const api = fakeApi({
+		production: [
+			{
+				...run(4_002, "deploy-production | deploy", "in_progress", null),
+				head_branch: "release/test",
+			},
+			{
+				...run(4_001, "deploy-production | deploy", "completed", "success"),
+				head_branch: "release/test",
+			},
+			...Array.from({ length: 1_000 }, (_, index) =>
+				run(
+					3_000 - index,
+					"deploy-production | status",
+					"completed",
+					"success",
+				),
+			),
+			run(11, "deploy-production | deploy", "queued", null),
+			run(10, "deploy-production | deploy", "completed", "success"),
+		],
+	});
+	const result = targetStatus("production", {
+		api,
+		receipts: {
+			read: (id) => {
+				assert.equal(id, 10);
+				return JSON.stringify({ passed: true, version: "v0.4.1", sourceSha });
+			},
+		},
+		now,
+	});
+	assert.equal(result.status, "queued");
+	assert.deepEqual(
+		result.active.map((item) => item.run),
+		[11],
+	);
+	assert.deepEqual(result.lastWrite, { run: 10, conclusion: "success" });
+	assert.equal(result.deployed.sourceSha, sourceSha);
 });
