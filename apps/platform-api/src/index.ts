@@ -1,9 +1,11 @@
 import { pathToFileURL } from "node:url";
+import { sessionComputeRecoveryPathV1 } from "@agent-infra/contracts/pilot";
 import {
 	type ObservabilityOptions,
 	startObservability,
 } from "@agent-infra/observability";
 import { recordHttpFailureContext } from "@agent-infra/observability/http";
+import { sessionRecoveryWriterPodUidV1 } from "@agent-infra/platform-core";
 import {
 	configureStorePoolMax,
 	configureStoreQueryObservability,
@@ -89,6 +91,9 @@ interface DeploymentStartOptions {
 
 interface PlatformApiDeploymentModule {
 	previewFileSdkCredentialsVerified?: boolean;
+	createDeploymentOperationsApp?: (
+		store: PlatformApiAssembly["sessionComputeRecovery"],
+	) => PlatformApiDeploymentModule["standardTemplateReleaseApp"];
 	createPlatformApiAssemblyInput():
 		| PlatformApiAssemblyInput
 		| Promise<PlatformApiAssemblyInput>;
@@ -103,6 +108,7 @@ interface PlatformApiDeploymentModule {
 
 interface LoadedPlatformApiAssembly extends PlatformApiAssembly {
 	previewFileSdkCredentialsVerified?: boolean;
+	observeSessionRecoveryWriterV1(isAccepting: () => boolean): void;
 	browserAuth?: BrowserAuthHandler;
 	standardTemplateReleaseApp?: StandardTemplateReleaseApp;
 }
@@ -207,6 +213,19 @@ export function startPlatformApi(options: StartOptions) {
 		bindings,
 	) => {
 		const path = new URL(request.url).pathname;
+		if (path === sessionComputeRecoveryPathV1) {
+			const peer = bindings.incoming.socket.remoteAddress;
+			if (
+				standardTemplateReleaseApp &&
+				(peer === "127.0.0.1" || peer === "::ffff:127.0.0.1") &&
+				request.headers.get("x-platform-recovery-proxy") === "1"
+			)
+				return standardTemplateReleaseApp.fetch(request);
+			return new Response(null, {
+				status: 404,
+				headers: { "Cache-Control": "no-store" },
+			});
+		}
 		if (path === releaseNamespace || path.startsWith(releasePrefix)) {
 			if (standardTemplateReleaseApp)
 				return standardTemplateReleaseApp.fetch(request);
@@ -301,6 +320,18 @@ export async function loadPlatformApiAssembly(
 			throw diagnostic ? withDeploymentDiagnosticV1(error, diagnostic) : error;
 		}
 		assembly = assemblePlatformApi(input);
+		if (deployment.createDeploymentOperationsApp) {
+			try {
+				standardTemplateReleaseApp = normalizeStandardTemplateReleaseAppV1(
+					deployment.createDeploymentOperationsApp(
+						assembly.sessionComputeRecovery,
+					),
+				);
+			} catch (error) {
+				await assembly.close().catch(() => undefined);
+				throw error;
+			}
+		}
 	} catch (error) {
 		try {
 			try {
@@ -313,19 +344,34 @@ export async function loadPlatformApiAssembly(
 		}
 		throw error;
 	}
+	let stopWriterObservation: (() => Promise<void>) | undefined;
 	return {
 		dependencies: assembly.dependencies,
 		readResourceSnapshot: assembly.readResourceSnapshot,
+		sessionComputeRecovery: assembly.sessionComputeRecovery,
 		browserAuth: deployment.browserAuth,
 		standardTemplateReleaseApp,
 		previewFileSdkCredentialsVerified:
 			deployment.previewFileSdkCredentialsVerified === true,
+		observeSessionRecoveryWriterV1(readState) {
+			try {
+				const uid = sessionRecoveryWriterPodUidV1(process.env);
+				if (uid)
+					stopWriterObservation ??= assembly.sessionComputeRecovery?.observe(
+						uid,
+						readState,
+					);
+			} catch {
+				// Recovery observation failure has no effect on API startup.
+			}
+		},
 		async close() {
 			try {
+				await stopWriterObservation?.().catch(() => undefined);
 				await assembly.close();
 			} finally {
 				try {
-					await deployment.standardTemplateReleaseApp?.close?.();
+					await standardTemplateReleaseApp?.close?.();
 				} finally {
 					await deployment.browserAuth?.close?.();
 				}
@@ -405,6 +451,8 @@ export async function startPlatformApiFromDeployment(
 			if (server?.listening) onListening();
 		});
 		if (!assembly) throw new Error("Platform API assembly is unavailable");
+		const listener = server;
+		assembly.observeSessionRecoveryWriterV1(() => listener.listening);
 		if (observability.status().enabled) {
 			resourceSampling = startPlatformResourceSampling(
 				assembly.readResourceSnapshot,

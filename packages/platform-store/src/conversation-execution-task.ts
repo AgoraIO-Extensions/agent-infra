@@ -21,6 +21,7 @@ import {
 	type Transaction,
 	text,
 	unavailable,
+	usesPersonalRuntimeAdmissionV1,
 } from "./conversation-execution-common.js";
 import {
 	type ConfirmSavedPersonalRelayKeyV1,
@@ -324,9 +325,10 @@ export async function submitConversationTask(
 		return { outcome: "replayed", result };
 	}
 	const agent = await readAgent(transaction, authority.agentId);
-	const [runtime] = await transaction<
-		{ personal: boolean }[]
-	>`select platform.current_personal_runtime(${authority.agentId}) is not null as personal`;
+	const personalRuntime = await usesPersonalRuntimeAdmissionV1(
+		transaction,
+		authority.agentId,
+	);
 	if (agent.authorizationRevision !== authority.authorizationRevision)
 		return { outcome: "denied", reason: "agent_unavailable" };
 	const conversation = request.command.conversationId
@@ -364,7 +366,7 @@ export async function submitConversationTask(
 	}
 	const state: ConversationTaskAdmissionStateV1 = {
 		...agent,
-		...(runtime?.personal ? { personalRuntime: true } : {}),
+		...(personalRuntime ? { personalRuntime: true } : {}),
 		// 任务续用已有会话时同样记录回退前的原选项显示名（G-07）。
 		modelConfiguration: conversation
 			? ((await withSelectedModelOption(
@@ -411,7 +413,7 @@ export async function submitConversationTask(
 	});
 	if (!reservationId) unavailable();
 	const admission =
-		!runtime?.personal && !conversation
+		!personalRuntime && !conversation
 			? await admitNewSessionSandboxV1(
 					transaction,
 					authority,
@@ -460,7 +462,7 @@ export async function submitConversationTask(
 		messageId: plan.messageId,
 	};
 	if (plan.createConversation) {
-		const binding = runtime?.personal
+		const binding = personalRuntime
 			? null
 			: parseSessionSandboxBindingV1(plan.sandbox);
 		if (
@@ -507,7 +509,7 @@ export async function submitConversationTask(
 			where id = ${plan.conversationId}
 		`;
 	}
-	if (!runtime?.personal)
+	if (!personalRuntime)
 		await requestSessionSandboxResume(
 			transaction,
 			plan.conversationId,
@@ -517,7 +519,7 @@ export async function submitConversationTask(
 		transaction,
 		plan.conversationId,
 	);
-	if (runtime?.personal ? committedSandbox !== undefined : !committedSandbox)
+	if (personalRuntime ? committedSandbox !== undefined : !committedSandbox)
 		unavailable();
 	await transaction`
 		insert into platform.conversation_executions

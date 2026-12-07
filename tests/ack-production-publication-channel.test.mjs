@@ -148,6 +148,12 @@ test("a legacy revision requires the existing OIDC staging path and a declared b
 test("rollback recovery restores the three fields in order and accepts a repeat readback", () => {
 	const f = fixture();
 	recoverPublicationChannel(f.cluster, 153);
+	assert.doesNotMatch(
+		f.cluster.get("ConfigMap", "agent-infra-publication-proxy").data[
+			"nginx.conf"
+		],
+		/session-compute-recovery/,
+	);
 	assert.deepEqual(f.calls, [
 		"dry-ConfigMap",
 		"dry-Deployment",

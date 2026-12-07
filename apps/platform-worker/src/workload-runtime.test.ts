@@ -122,6 +122,7 @@ import {
 	drainReadinessMaxAgeMs,
 	isWorkloadExecutionCapacityCurrentV1,
 	resolveWorkloadExecutionCapacityV1,
+	sessionRecoveryConversationAdmissionsV1,
 	type WorkloadRuntimeOptionsV1,
 	workloadResourceConfigurationHashV1,
 } from "./workload-runtime.js";
@@ -5811,6 +5812,19 @@ describe("full-key execution capacity", () => {
 		expect(() =>
 			resolveWorkloadExecutionCapacityV1(f.options, capacity.imageDigest),
 		).toThrow("ambiguous");
+		expect(
+			sessionRecoveryConversationAdmissionsV1({
+				...f.options,
+				templateModelBindings: [
+					{
+						templateId: "codex",
+						imageDigest: capacity.imageDigest,
+						driver: "codex",
+						protocol: "openai-responses-v1",
+					},
+				],
+			}),
+		).toEqual({ defaults: [], scoped: {} });
 		await f.tick(4);
 		expect(f.state?.phase).toBe("failed");
 		expect(f.state?.candidate.executionCapacity).toBeUndefined();

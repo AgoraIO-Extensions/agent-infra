@@ -1418,6 +1418,25 @@ async function resetFixturePortForward(
 	}
 }
 
+function portForwardFailureReceipt(facts, authorizedResetRequests) {
+	const authorizedUpgradeRequests = Array.isArray(facts.calls)
+		? facts.calls.filter((call) => call?.resource === "pods/portforward").length
+		: undefined;
+	const rejection = facts.portForwardRejection;
+	return `synthetic port-forward receipt: ${JSON.stringify({
+		authorizedResetRequests,
+		authorizedNativeUpgradeRequests:
+			authorizedUpgradeRequests === undefined ||
+			authorizedUpgradeRequests < authorizedResetRequests
+				? "unknown"
+				: authorizedUpgradeRequests - authorizedResetRequests,
+		// The snapshot does not count health requests to the synthetic RuntimeHost.
+		healthProbes: "unknown",
+		fixtureRejection:
+			rejection === 403 || rejection === 503 ? rejection : "unknown",
+	})}`;
+}
+
 const extraQualificationPermissions = [
 	"extra-permission",
 	"extra-serviceaccount-get",
@@ -1796,6 +1815,7 @@ for (const mode of [
 			]);
 			if (!originalReceipt) return;
 		}
+		const expectedResult = mode === "named-success" ? 0 : 1;
 		const logs = [
 			...([403, 503].includes(facts.portForwardRejection)
 				? [
@@ -1815,6 +1835,9 @@ for (const mode of [
 				: []),
 			...fixture.nativeDiagnostics,
 			...fixture.stderr,
+			...(!originalReceipt && result !== expectedResult
+				? [portForwardFailureReceipt(facts, mode === "named-success" ? 1 : 0)]
+				: []),
 		].join("\n");
 		assert(
 			[...fixture.stdout, logs].every(
@@ -1990,7 +2013,7 @@ for (const mode of [
 				assert.deepEqual(fixture.credentialEvents, credentialSequence);
 			return;
 		}
-		assert.equal(result, mode === "named-success" ? 0 : 1, logs);
+		assert.equal(result, expectedResult, logs);
 		assert.equal(
 			facts.submitCount,
 			["named-success", "foreign-resource", "expired-publication"].includes(

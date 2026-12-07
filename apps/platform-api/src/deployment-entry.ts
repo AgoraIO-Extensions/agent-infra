@@ -53,6 +53,8 @@ import {
 	createProductionSingleAgentTemplateReleaseAppV1,
 } from "./index.js";
 import { createOidcEmployeeDirectory } from "./oidc-employee-directory.js";
+import { createSessionComputeRecoveryAppV1 } from "./session-compute-recovery.js";
+import { bindSessionComputeRecoveryDeploymentV1 } from "./session-compute-recovery-deployment.js";
 import { loadPlatformApiSessionReserveDeploymentV1 } from "./session-reserve-deployment.js";
 import { readCommittedTemplateModelBindingV1 } from "./template-release.js";
 import { createTrustedProxyVerifier } from "./trusted-proxy.js";
@@ -110,6 +112,7 @@ const {
 	directorySearch,
 	standardTemplateReleaseInput,
 	automaticTemplatePublication,
+	sessionComputeRecovery,
 } = await import(configurationModule);
 
 const apiInput = {
@@ -536,7 +539,24 @@ function assembleStandardTemplateReleaseApp() {
 		},
 	};
 }
-export const standardTemplateReleaseApp = assembleStandardTemplateReleaseApp();
+
+export function createDeploymentOperationsApp(
+	recoveryStore: import("./assembly.js").PlatformApiAssembly["sessionComputeRecovery"],
+) {
+	const publication = assembleStandardTemplateReleaseApp();
+	if (sessionComputeRecovery === undefined) return publication;
+	if (!recoveryStore || !configurationModule)
+		throw new Error("PLATFORM_SESSION_RECOVERY_STORE_UNAVAILABLE");
+	const recovery = createSessionComputeRecoveryAppV1(recoveryStore, {
+		...bindSessionComputeRecoveryDeploymentV1(
+			configurationModule,
+			sessionComputeRecovery,
+		),
+	});
+	if (!publication) return recovery;
+	publication.app.route("/", recovery.app);
+	return publication;
+}
 
 if (
 	connectionRegistrationOwnerRead !== undefined &&

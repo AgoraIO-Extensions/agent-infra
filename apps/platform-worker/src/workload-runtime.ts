@@ -41,12 +41,16 @@ import {
 	immutableSecretNameV1,
 	inheritWorkloadSecretRecoveriesV1,
 	isRejectedWorkloadRouteClosedForCertificateV1,
+	matchingWorkloadExecutionCapacityV1,
 	openCodeCompanionResourceProfileRefV1,
-	parseWorkloadExecutionCapacityV1,
 	parseWorkloadSecretRecoveriesV1,
 	planMissingWorkloadSecretRecoveryV1,
+	resolveNewSessionCapacityV1,
+	resolveWorkloadCapacityForTemplateV1,
 	type SecretActivationDecryptorPortV1,
 	type SecretActivationReferenceV1,
+	type SessionRecoveryConversationAdmissionsV1,
+	sessionSandboxReserveDigestV1,
 	workloadResourceConfigurationHashV1 as sharedWorkloadResourceConfigurationHashV1,
 	validateWorkloadSecretRecoverySourcesV1,
 	type WorkloadCapabilitiesV1,
@@ -85,7 +89,6 @@ import {
 	isMultiService,
 	type MultiServiceDesired,
 } from "./multi-service-runtime.js";
-import { isOpenCodePaseoPodBinding } from "./pi-pod.js";
 import { runtimeFetch } from "./runtime-transport.js";
 import { matchesSigCoreSdkTrialBinding } from "./sig-core-sdk-trial.js";
 import {
@@ -397,41 +400,18 @@ export function resolveWorkloadExecutionCapacityV1(
 	imageDigest: string,
 	templateBinding?: StandardTemplateModelBindingV1,
 ): WorkloadExecutionCapacityV1 | undefined {
-	const baseRef = options.policy.resourceProfileRef;
-	const companionRef =
-		isOpenCodePaseoPodBinding(templateBinding) &&
-		templateBinding?.imageDigest === imageDigest
-			? openCodeCompanionResourceProfileRefV1(baseRef)
-			: undefined;
-	return matchingCapacity(options, imageDigest, [baseRef, companionRef]);
+	workloadResourceConfigurationHashV1(options.policy);
+	return resolveWorkloadCapacityForTemplateV1(
+		options,
+		imageDigest,
+		templateBinding,
+	);
 }
 
 type WorkerCapacityPolicy = Pick<
 	WorkloadRuntimeOptionsV1,
 	"policy" | "executionCapacityProfiles"
 >;
-
-function matchingCapacity(
-	options: WorkerCapacityPolicy,
-	imageDigest: string,
-	profileRefs: readonly (string | undefined)[],
-): WorkloadExecutionCapacityV1 | undefined {
-	const profiles = options.executionCapacityProfiles ?? [];
-	if (!Array.isArray(profiles))
-		throw new TypeError("Workload execution capacity is invalid");
-	const resourcesHash = workloadResourceConfigurationHashV1(options.policy);
-	const matches = profiles
-		.map(parseWorkloadExecutionCapacityV1)
-		.filter(
-			(profile) =>
-				profile.imageDigest === imageDigest &&
-				profileRefs.includes(profile.resourceProfileRef) &&
-				profile.resourceConfigurationHash === resourcesHash,
-		);
-	if (matches.length > 1)
-		throw new TypeError("Workload execution capacity is ambiguous");
-	return matches[0];
-}
 
 export function isRetainedSessionCapacityCurrentV1(
 	workload: WorkerCapacityPolicy,
@@ -456,7 +436,7 @@ export function isRetainedSessionCapacityCurrentV1(
 		return false;
 	// The verified Agent already binds the measured profile (including its
 	// companion class). Only the retained Session's resource hash can differ.
-	const approval = matchingCapacity(
+	const approval = matchingWorkloadExecutionCapacityV1(
 		{ ...workload, policy },
 		verified.imageDigest,
 		[verified.resourceProfileRef],
@@ -464,43 +444,6 @@ export function isRetainedSessionCapacityCurrentV1(
 	return (
 		!!approval &&
 		approval.maximumConcurrentExecutions >= verified.maximumConcurrentExecutions
-	);
-}
-
-function supportsAcsSession(binding: StandardTemplateModelBindingV1): boolean {
-	return (
-		binding.templateId === "codex" &&
-		binding.driver === "codex" &&
-		binding.transport === "paseo-sdk-pod"
-	);
-}
-
-function resolveNewSessionCapacity(
-	options: WorkerCapacityPolicy,
-	imageDigest: string,
-	binding: StandardTemplateModelBindingV1 | undefined,
-	deployedBindings: readonly StandardTemplateModelBindingV1[],
-): WorkloadExecutionCapacityV1 | undefined {
-	const { sessionRuntimePlacement, ...eciPolicy } = options.policy;
-	if (!sessionRuntimePlacement)
-		return resolveWorkloadExecutionCapacityV1(options, imageDigest, binding);
-	if (!binding || binding.imageDigest !== imageDigest) return undefined;
-	if (supportsAcsSession(binding))
-		return options.policy.codexSessionExecutor === undefined
-			? resolveWorkloadExecutionCapacityV1(options, imageDigest, binding)
-			: undefined;
-	if (
-		options.policy.agentWorkloadPlacement?.compute === "acs" ||
-		(binding.templateId === "codex" &&
-			!deployedBindings.some(supportsAcsSession))
-	)
-		return undefined;
-	// Select the ECI tuple before looking for capacity. An absent ACS approval
-	// for SDK never makes an ECI profile eligible.
-	return resolveWorkloadExecutionCapacityV1(
-		{ ...options, policy: eciPolicy },
-		imageDigest,
-		binding,
 	);
 }
 
@@ -534,7 +477,7 @@ export function createSessionSandboxWorkerPolicyV1(
 				return false;
 			return isDeepStrictEqual(
 				capacity,
-				resolveNewSessionCapacity(
+				resolveNewSessionCapacityV1(
 					workload,
 					capacity.imageDigest,
 					binding,
@@ -545,6 +488,58 @@ export function createSessionSandboxWorkerPolicyV1(
 		retainedCapacityCurrent: (hash, verified) =>
 			isRetainedSessionCapacityCurrentV1(workload, hash, verified),
 	};
+}
+
+/** Only record exact capacity and template pairs accepted by the selected-capacity policy. */
+export function sessionRecoveryConversationAdmissionsV1(
+	workload: WorkerCapacityPolicy & WorkerTemplateBindingSourceV1,
+): SessionRecoveryConversationAdmissionsV1 | undefined {
+	const admissions = (bindings: readonly StandardTemplateModelBindingV1[]) => {
+		const selected = new Set<string>();
+		const results: string[] = [];
+		for (const binding of bindings) {
+			const key = JSON.stringify([binding.templateId, binding.imageDigest]);
+			if (selected.has(key)) continue;
+			selected.add(key);
+			try {
+				const capacity = resolveNewSessionCapacityV1(
+					workload,
+					binding.imageDigest,
+					binding,
+					bindings,
+				);
+				if (capacity)
+					results.push(sessionSandboxReserveDigestV1([capacity, binding]));
+			} catch {
+				// Invalid or ambiguous capacity provides no observation evidence.
+			}
+		}
+		return results.sort();
+	};
+	const agentIds = new Set(workload.committedTemplateReleases?.keys());
+	if (workload.singleAgentTemplateRelease)
+		agentIds.add(workload.singleAgentTemplateRelease.target.agentId);
+	const defaults = admissions(workload.templateModelBindings ?? []);
+	const scoped = Object.fromEntries(
+		[...agentIds]
+			.sort()
+			.map((agentId) => [
+				sessionSandboxReserveDigestV1(agentId),
+				admissions(workerTemplateBindingsForAgentV1(workload, agentId)),
+			]),
+	);
+	// Unbounded or unavailable proof cannot establish a current writer.
+	const counts = Object.values(scoped);
+	if (
+		counts.length +
+			counts.reduce(
+				(total, entries) => total + entries.length,
+				defaults.length,
+			) >
+		512
+	)
+		return undefined;
+	return { defaults, scoped };
 }
 
 function verifiedCapacityTemplateBinding(
@@ -2607,7 +2602,7 @@ export function createWorkloadRuntimeV1(
 			)
 				throw new WorkloadPreflightRejectedErrorV1("desired-workload");
 			try {
-				const executionCapacity = resolveNewSessionCapacity(
+				const executionCapacity = resolveNewSessionCapacityV1(
 					options,
 					configuration.source.imageDigest,
 					templateBinding,
