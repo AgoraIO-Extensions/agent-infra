@@ -1486,6 +1486,15 @@ test("a clean detached checkout, or one on a local main without its own commits,
 		git(branch, "switch", "-q", "-c", "work");
 		git(offline, "remote", "set-url", "origin", join(dir, "missing.git"));
 		git(held, "worktree", "add", "-q", join(dir, "held-main"), "main");
+		const hidden = clone("hidden");
+		git(hidden, "config", "status.showUntrackedFiles", "no");
+		writeFileSync(join(hidden, "notes.txt"), "untracked\n");
+		const mainAhead = clone("main-ahead");
+		git(mainAhead, "switch", "-q", "main");
+		const mainOwn = commitIn(mainAhead, "local main");
+		git(mainAhead, "checkout", "-q", "--detach", first);
+		const switched = clone("switched", { detach: false });
+		const raced = clone("raced");
 		const second = commit("two");
 		for (const path of [
 			clean,
@@ -1496,12 +1505,61 @@ test("a clean detached checkout, or one on a local main without its own commits,
 			onMain,
 			dirtyMain,
 			aheadMain,
+			hidden,
+			mainAhead,
 		])
 			refreshDetachedCheckout(path, {
 				// Generous limits: local git calls can take seconds on a busy machine.
 				fetchTimeout: 30_000,
 				checkoutTimeout: 30_000,
 			});
+		// Another writer acts between two of the refresh's git calls.
+		const interleaved = (path, matches, act) =>
+			refreshDetachedCheckout(path, {
+				fetchTimeout: 30_000,
+				checkoutTimeout: 30_000,
+				git: (command, args, options = {}) => {
+					const call = () =>
+						execFileSync(command, args, {
+							encoding: "utf8",
+							stdio: ["ignore", "pipe", "pipe"],
+							timeout: options.timeout,
+						}).trim();
+					if (!matches(args)) return call();
+					if (act.before) act.before();
+					const output = call();
+					if (act.after) act.after();
+					return output;
+				},
+			});
+		const fetchesOrigin = (args) =>
+			args.includes("fetch") && args.includes("origin");
+		const fetchesMain = (args) => args.includes("fetch") && args.includes(".");
+		interleaved(switched, fetchesOrigin, {
+			after: () => {
+				git(switched, "switch", "-q", "-c", "work");
+				writeFileSync(join(switched, "notes.txt"), "untracked\n");
+			},
+		});
+		let racedCommit;
+		interleaved(raced, fetchesMain, {
+			before: () => {
+				racedCommit = git(
+					raced,
+					"-c",
+					"user.name=t",
+					"-c",
+					"user.email=t@t",
+					"commit-tree",
+					"-p",
+					first,
+					"-m",
+					"race",
+					`${first}^{tree}`,
+				);
+				git(raced, "update-ref", "refs/heads/main", racedCommit, first);
+			},
+		});
 		const detachedAt = (path) => {
 			assert.throws(() => git(path, "symbolic-ref", "-q", "HEAD"));
 			return git(path, "rev-parse", "HEAD");
@@ -1517,11 +1575,23 @@ test("a clean detached checkout, or one on a local main without its own commits,
 		assert.equal(detachedAt(held), second);
 		assert.equal(localMain(held), first);
 		assert.equal(git(join(dir, "held-main"), "rev-parse", "HEAD"), first);
-		// Kept: dirty, on another branch, offline, or a local main with its
-		// own commits.
+		// A local main with its own commits, including ones written just
+		// before the fast-forward, is never moved.
+		assert.equal(detachedAt(mainAhead), second);
+		assert.equal(localMain(mainAhead), mainOwn);
+		assert.equal(detachedAt(raced), second);
+		assert.equal(localMain(raced), racedCommit);
+		// Kept: dirty (also with untracked files hidden from status), on
+		// another branch (also when switched during the fetch), offline, or a
+		// local main with its own commits.
 		assert.equal(detachedAt(dirty), first);
 		assert.equal(git(dirty, "status", "--porcelain"), "M AGENTS.md");
 		assert.equal(localMain(dirty), first);
+		assert.equal(detachedAt(hidden), first);
+		assert.equal(localMain(hidden), first);
+		assert.equal(git(switched, "symbolic-ref", "--short", "HEAD"), "work");
+		assert.equal(git(switched, "rev-parse", "HEAD"), first);
+		assert.equal(localMain(switched), first);
 		assert.equal(git(branch, "rev-parse", "HEAD"), first);
 		assert.equal(git(branch, "symbolic-ref", "--short", "HEAD"), "work");
 		assert.equal(localMain(branch), first);

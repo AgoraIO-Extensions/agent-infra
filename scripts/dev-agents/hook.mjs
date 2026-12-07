@@ -173,59 +173,70 @@ function workflowPathOfRun(runId) {
 // created there. Other branches, local changes and fetch failures are kept.
 export function refreshDetachedCheckout(
 	root,
-	{ fetchTimeout = 12_000, checkoutTimeout = 20_000 } = {},
+	{ fetchTimeout = 12_000, checkoutTimeout = 20_000, git = run } = {},
 ) {
-	let branch = null;
+	// Read again after the fetch: the user may switch branches or edit files
+	// while it runs. Untracked files count even when status hides them.
+	const checkout = () => {
+		let branch = null;
+		try {
+			branch = git("git", ["-C", root, "symbolic-ref", "-q", "HEAD"], {
+				timeout: 5_000,
+			});
+		} catch {
+			// Detached HEAD.
+		}
+		const status = git(
+			"git",
+			["-C", root, "status", "--porcelain", "--untracked-files=all"],
+			{ timeout: 10_000 },
+		);
+		return status === "" && (branch === null || branch === "refs/heads/main")
+			? (branch ?? "detached")
+			: undefined;
+	};
 	try {
-		branch = run("git", ["-C", root, "symbolic-ref", "-q", "HEAD"], {
-			timeout: 5_000,
-		});
-	} catch {
-		// Detached HEAD: continue.
-	}
-	if (branch && branch !== "refs/heads/main") return;
-	try {
+		const before = checkout();
+		if (before === undefined) return;
 		if (
-			run("git", ["-C", root, "status", "--porcelain"], { timeout: 10_000 }) !==
-			""
+			!fetchMain(root, git, undefined, { attempts: 1, timeout: fetchTimeout })
 		)
 			return;
-		if (
-			!fetchMain(root, run, undefined, { attempts: 1, timeout: fetchTimeout })
-		)
-			return;
+		if (checkout() !== before) return;
 	} catch {
 		return;
 	}
 	try {
-		run(
+		git(
 			"git",
 			["-C", root, "merge-base", "--is-ancestor", "HEAD", "origin/main"],
 			{ timeout: 5_000 },
 		);
-		run("git", ["-C", root, "checkout", "-q", "--detach", "origin/main"], {
+		git("git", ["-C", root, "checkout", "-q", "--detach", "origin/main"], {
 			timeout: checkoutTimeout,
 		});
 	} catch {
 		// Keep the current checkout when it is diverged or the checkout fails.
 	}
 	try {
-		const main = run(
+		git("git", ["-C", root, "rev-parse", "-q", "--verify", "refs/heads/main"], {
+			timeout: 5_000,
+		});
+		// A local fetch updates the branch only as a fast-forward of the value
+		// it locks, and refuses a branch that any worktree has checked out.
+		git(
 			"git",
-			["-C", root, "rev-parse", "-q", "--verify", "refs/heads/main"],
+			[
+				"-C",
+				root,
+				"fetch",
+				"-q",
+				"--no-write-fetch-head",
+				".",
+				"refs/remotes/origin/main:refs/heads/main",
+			],
 			{ timeout: 5_000 },
 		);
-		const latest = run("git", ["-C", root, "rev-parse", "origin/main"], {
-			timeout: 5_000,
-		});
-		if (main === latest) return;
-		run("git", ["-C", root, "merge-base", "--is-ancestor", main, latest], {
-			timeout: 5_000,
-		});
-		// git refuses to move a branch that any worktree has checked out.
-		run("git", ["-C", root, "branch", "-f", "main", latest], {
-			timeout: 5_000,
-		});
 	} catch {
 		// Keep the local main when it is missing, has its own commits or is in use.
 	}

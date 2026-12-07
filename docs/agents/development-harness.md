@@ -89,10 +89,11 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   - `Stop` 时，本轮最后一条回复像是在等用户，而本会话负责的 Issue 没有登记由用户处理的人工事项，就提示它登记或自己继续。
   - `Stop` 有上述任一内容时请求再跑一轮，`stop_hook_active` 为真时不再请求。
 
-刷新规则（hooks 与 `patrol.mjs --refresh` 共用）只处理干净的、处于 detached HEAD 或停在本地 `main` 的 checkout。fetch 后，
-HEAD 没有 origin/main 之外的提交时切到最新 origin/main 的 detached HEAD；本地 `main` 落后 origin/main、且没有被任何
-worktree 检出时快进到 origin/main。停在其他分支、有未提交改动或 fetch 失败时不改动。Codex Desktop 在 checkout 所在项目
-新建对话时会把它切到本地 `main`，下一次刷新会把它恢复为最新 main 的 detached HEAD。
+刷新规则（hooks 与 `patrol.mjs --refresh` 共用）只处理干净的（未追踪文件也算改动）、处于 detached HEAD 或停在本地 `main` 的
+checkout，fetch 后重新核对一次，期间切了分支或有了改动就不再改动。HEAD 没有 origin/main 之外的提交时切到最新 origin/main 的
+detached HEAD；本地 `main` 落后 origin/main、且没有被任何 worktree 检出时只按快进更新到 origin/main。停在其他分支、有未提交
+改动或 fetch 失败时不改动。Codex Desktop 在 checkout 所在项目新建对话时会把它切到本地 `main`，下一次刷新会把它恢复为最新
+main 的 detached HEAD。
 
 巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
 只写本地状态，`--wake` 时另给会话发唤醒消息；不派单、不触发部署：
