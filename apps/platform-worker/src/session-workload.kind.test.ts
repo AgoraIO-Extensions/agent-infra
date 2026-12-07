@@ -60,7 +60,10 @@ import {
 	kindExecutorConnection,
 	verifyKindExecutorNativeTools,
 } from "./test-support/codex-executor-kind.js";
-import { parseExecutorProcessIsolation } from "./test-support/codex-executor-process-probe.js";
+import {
+	controllerCanaryReadback,
+	parseExecutorProcessIsolation,
+} from "./test-support/codex-executor-process-probe.js";
 import {
 	sessionSandboxDeploymentTokenFixture,
 	sessionSandboxModelProjectionFixture,
@@ -866,7 +869,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 				const [controllerPidNamespace] = controllerNamespaces;
 				const [runnerPidNamespace] = runnerNamespaces;
 				assert(controllerPidNamespace && runnerPidNamespace);
-				const assertControllerAlive = await proof.model(
+				const controllerCanary = await proof.model(
 					row.resource_name,
 					controllerPidNamespace,
 					runnerPidNamespace,
@@ -945,7 +948,6 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 						]),
 					),
 				);
-				assertControllerAlive();
 				for (const marker of [
 					controls.controllerFile,
 					controls.controllerCredential,
@@ -989,6 +991,13 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 				`,
 					),
 				).toBe("true");
+				expect(
+					await runIn(
+						"runtime",
+						controllerCanaryReadback,
+						controllerCanary.pid,
+					),
+				).toBe(controllerCanary.identity);
 				await writeFile(
 					`${evidenceDirectory}/codex-session-executor-native-tools.json`,
 					`${JSON.stringify(

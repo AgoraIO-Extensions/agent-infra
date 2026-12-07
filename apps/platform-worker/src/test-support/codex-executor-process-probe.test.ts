@@ -1,5 +1,20 @@
 import { expect, it } from "vitest";
-import { parseExecutorProcessIsolation } from "./codex-executor-process-probe.js";
+import {
+	controllerCanaryReady,
+	parseExecutorProcessIsolation,
+} from "./codex-executor-process-probe.js";
+
+it("waits for the complete controller identity line before accepting the start tick", () => {
+	const line = "executor-controller-canary 21 pid:[12345] 817349";
+	expect(controllerCanaryReady.exec(line.slice(0, -2))).toBeNull();
+	expect(controllerCanaryReady.exec(line)).toBeNull();
+	expect(controllerCanaryReady.exec(`${line} unexpected\n`)).toBeNull();
+	expect(controllerCanaryReady.exec(`${line}\n`)?.slice(1)).toEqual([
+		"21",
+		"pid:[12345]",
+		"817349",
+	]);
+});
 
 const result = {
 	selfEnvironment: true,

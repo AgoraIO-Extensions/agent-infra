@@ -151,7 +151,7 @@ export function kindExecutorConnection(kubeArgs: string[], namespace: string) {
 				"-c",
 				executorCanaryCommand(null),
 			]);
-			const [, pid, namespace, startTick] = await ready(
+			const [identity, pid, namespace, startTick] = await ready(
 				controller,
 				controllerCanaryReady,
 			);
@@ -175,10 +175,7 @@ export function kindExecutorConnection(kubeArgs: string[], namespace: string) {
 				]),
 				/executor-model-listening/,
 			);
-			return () => {
-				assert.equal(controller.exitCode, null, "controller canary exited");
-				assert.equal(controller.signalCode, null, "controller canary stopped");
-			};
+			return { pid, identity: identity.trimEnd() };
 		},
 		async fetch(input: Parameters<typeof fetch>[0], init?: RequestInit) {
 			const url = new URL(input instanceof Request ? input.url : input);
