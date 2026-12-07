@@ -4,8 +4,6 @@ import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { createPreflightAttemptStore } from "../../deploy/ack/preflight-attempts.ts";
-import { createRuntimeExecutionKeyDeliveryValidatorV4 } from "../../packages/agent-runtime/dist/index.mjs";
 
 const { directory, target, job, measured, dropProbeResponse } = JSON.parse(
 	process.env.PROTECTED_PREFLIGHT_FIXTURE,
@@ -154,6 +152,12 @@ if (command === "get" && kind === "namespace") {
 	assert.equal(address, "127.0.0.1");
 	const [localPort, remotePort] = mapping.split(":");
 	assert.equal(remotePort, "3003");
+	const { createPreflightAttemptStore } = await import(
+		"../../deploy/ack/preflight-attempts.ts"
+	);
+	const { createRuntimeExecutionKeyDeliveryValidatorV4 } = await import(
+		"../../packages/agent-runtime/dist/index.mjs"
+	);
 	const pod = state.resources[podRef.replace(/^pod\//u, "pods/")];
 	const publicKey = pod.spec.containers[0].env.find(
 		(row) => row.name === "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY",
