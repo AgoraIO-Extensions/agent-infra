@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
@@ -36,7 +37,6 @@ import { seedSessionSandboxFixture } from "./session-sandbox.fixture.ts";
 
 let databaseUrl = "";
 let client: ReturnType<typeof postgres>;
-let cancelClient: ReturnType<typeof postgres>;
 let database: PostgresTestDatabase | undefined;
 let query: PostgresConversationQueryV1;
 
@@ -44,7 +44,6 @@ beforeAll(async () => {
 	database = await startPostgresTestDatabase("conversation-query");
 	databaseUrl = database.databaseUrl;
 	client = postgres(databaseUrl, { max: 10 });
-	cancelClient = postgres(databaseUrl, { max: 1 });
 	await migratePlatformDatabase({ databaseUrl });
 	query = new PostgresConversationQueryV1({
 		databaseUrl,
@@ -200,7 +199,6 @@ beforeAll(async () => {
 afterAll(async () => {
 	await query?.close();
 	await client?.end();
-	await cancelClient?.end();
 	await database?.stop();
 });
 
@@ -2679,7 +2677,6 @@ describe("aborted reads release their transaction (#2664)", () => {
 			const controller = new AbortController();
 			const read = repeatableRead(
 				reader,
-				cancelClient,
 				async (transaction, run) => {
 					await run(transaction`select 1 as first`);
 					// 调用方在两条语句之间断开（例如浏览器关闭了标签页）。
@@ -2710,7 +2707,6 @@ describe("aborted reads release their transaction (#2664)", () => {
 			const controller = new AbortController();
 			const read = repeatableRead(
 				reader,
-				cancelClient,
 				(transaction, run) => {
 					const pending = run(transaction`select 1`);
 					queueMicrotask(() => controller.abort());
@@ -2732,7 +2728,6 @@ describe("aborted reads release their transaction (#2664)", () => {
 			const controller = new AbortController();
 			const read = repeatableRead(
 				reader,
-				cancelClient,
 				async (transaction, run) => {
 					const rows = await run(transaction`select 1 as value`);
 					queueMicrotask(() => controller.abort());
@@ -2781,7 +2776,6 @@ describe("aborted reads release their transaction (#2664)", () => {
 		try {
 			const read = repeatableRead(
 				reader,
-				cancelClient,
 				(transaction, run) =>
 					Promise.all([
 						run(transaction`select pg_sleep(${10})`),
@@ -2821,7 +2815,6 @@ describe("aborted reads release their transaction (#2664)", () => {
 			const seconds = 30;
 			const read = repeatableRead(
 				reader,
-				cancelClient,
 				async (transaction, run) => {
 					await Promise.all([
 						run(transaction`select pg_sleep(${seconds})`),
@@ -2845,6 +2838,51 @@ describe("aborted reads release their transaction (#2664)", () => {
 		}
 	});
 
+	it("reclaims an aborted read when its database role has no spare connection", async () => {
+		const applicationName = "conversation-abort-full-pool";
+		const roleName = "conversation_abort_reader";
+		const password = randomUUID();
+		const [role] = await client<{ command: string }[]>`
+			select format('create role %I login connection limit 1 password %L',
+				${roleName}::text, ${password}::text) as command
+		`;
+		await client.unsafe(role?.command ?? "");
+		const limitedUrl = new URL(databaseUrl);
+		limitedUrl.username = roleName;
+		limitedUrl.password = password;
+		const reader = postgres(limitedUrl.toString(), {
+			max: 1,
+			connection: { application_name: applicationName },
+		});
+		const control = postgres(limitedUrl.toString(), { max: 1 });
+		try {
+			const controller = new AbortController();
+			const read = repeatableRead(
+				reader,
+				(transaction, run) => run(transaction`select pg_sleep(30)`),
+				controller.signal,
+			);
+			await expect
+				.poll(async () => {
+					const [activity] = await client<{ waiting: boolean }[]>`
+					select exists(select from pg_stat_activity
+						where application_name = ${applicationName}
+							and wait_event = 'PgSleep') as waiting
+				`;
+					return activity?.waiting;
+				})
+				.toBe(true);
+			await expect(control`select 1`).rejects.toMatchObject({ code: "53300" });
+			controller.abort();
+			expect(await outcome(read, 2_000)).toBe("rejected");
+			expect(await outcome(reader`select 2`, 2_000)).toBe("resolved");
+			expect(await outcome(reader.end(), 2_000)).toBe("resolved");
+		} finally {
+			await reader.end({ timeout: 0 });
+			await control.end({ timeout: 0 });
+		}
+	}, 10_000);
+
 	it("ends a read aborted while later statements wait behind a running one", async () => {
 		const applicationName = "kiro-2664-queued";
 		const reader = postgres(databaseUrl, {
@@ -2855,7 +2893,6 @@ describe("aborted reads release their transaction (#2664)", () => {
 			const controller = new AbortController();
 			const read = repeatableRead(
 				reader,
-				cancelClient,
 				async (transaction, run) => {
 					await Promise.all([
 						run(transaction`select pg_sleep(30)`),

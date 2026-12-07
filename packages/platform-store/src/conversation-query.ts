@@ -1,6 +1,5 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 import { types } from "node:util";
 import type { WorkspaceRetentionStatusV1 } from "@agent-infra/contracts/pilot";
 import {
@@ -882,41 +881,14 @@ type RunStatement = <T>(statement: Promise<T>) => Promise<T>;
 
 const runStatement: RunStatement = (statement) => statement;
 
-interface ReadTransactionIdentity {
-	pid: number;
-	started_at: string;
-}
-
-async function cancelReadStatement(
-	control: Database,
-	backend: ReadTransactionIdentity,
-	active: () => boolean,
-) {
-	// A first parameterised query can still be between Describe and Execute.
-	// Keep checking the same transaction until the driver settles the statement.
-	while (active()) {
-		await control`
-			select pg_catalog.pg_cancel_backend(pid)
-			from pg_catalog.pg_stat_activity
-			where pid = ${backend.pid}
-				and xact_start = ${backend.started_at}::text::timestamptz
-				and state = 'active'
-		`.catch(() => undefined);
-		if (active()) await delay(10);
-	}
-}
-
-function cancellableStatements(
-	control: Database,
-	backend: ReadTransactionIdentity,
-	signal: AbortSignal,
-) {
+function cancellableStatements(signal: AbortSignal, terminate: () => void) {
 	let active = false;
-	let cancellation: Promise<void> | undefined;
 	let previous: Promise<unknown> = Promise.resolve();
 	const cancel = () => {
-		if (active)
-			cancellation = cancelReadStatement(control, backend, () => active);
+		// postgres.js flushes the lazy query with setImmediate before Node 24's timer phase.
+		setTimeout(() => {
+			if (active) terminate();
+		}, 0);
 	};
 	signal.addEventListener("abort", cancel, { once: true });
 	const run: RunStatement = (statement) => {
@@ -928,9 +900,7 @@ function cancellableStatements(
 				if (signal.aborted) return unavailable();
 				return value;
 			} finally {
-				// Keep the connection in this transaction until any cancellation has drained.
 				active = false;
-				await cancellation;
 			}
 		});
 		previous = result.catch(() => undefined);
@@ -1262,7 +1232,6 @@ async function isWithinReplayTimeWindow(
 /** Exported for tests only; not part of the package surface. */
 export async function repeatableRead<T>(
 	client: ReturnType<typeof postgres>,
-	control: Database,
 	read: (transaction: postgres.TransactionSql, run: RunStatement) => Promise<T>,
 	signal?: AbortSignal,
 ): Promise<T> {
@@ -1272,11 +1241,24 @@ export async function repeatableRead<T>(
 		async (transaction) => {
 			if (!signal) return read(transaction, runStatement);
 			if (signal.aborted) return unavailable();
-			const [backend] = await transaction<ReadTransactionIdentity[]>`
-				select pg_backend_pid() as pid, transaction_timestamp()::text as started_at
-			`;
-			if (!backend || signal.aborted) return unavailable();
-			const statements = cancellableStatements(control, backend, signal);
+			let retire: (() => void) | undefined;
+			// Use the dispatch hook postgres.js 3.4.9 uses to reserve the transaction's
+			// connection. On abort, only this connection is retired. PostgreSQL checks
+			// for its disconnect even while the query is running.
+			const captureConnection = {
+				prepare: false,
+				onexecute(connection: { terminate(): void }) {
+					retire = () => connection.terminate();
+					return true;
+				},
+			};
+			await transaction.unsafe(
+				"set local client_connection_check_interval = '100ms'",
+				[],
+				captureConnection,
+			);
+			if (!retire || signal.aborted) return unavailable();
+			const statements = cancellableStatements(signal, retire);
 			try {
 				const value = await read(transaction, statements.run);
 				if (signal.aborted) return unavailable();
@@ -1496,7 +1478,6 @@ export async function readPlatformQueueResourceSnapshot(
 export class PostgresConversationQueryV1 {
 	readonly #evaluationCurrent: PostgresConversationQueryOptionsV1["evaluationCurrent"];
 	readonly #client: ReturnType<typeof postgres>;
-	readonly #cancelClient: ReturnType<typeof postgres>;
 	readonly #replayWindow: number;
 	readonly #replayWindowMs: number;
 	readonly #eventWindow: number | undefined;
@@ -1530,13 +1511,6 @@ export class PostgresConversationQueryV1 {
 				PLATFORM_DATABASE_URL: options.databaseUrl,
 			});
 			this.#client = postgres(databaseUrl, { max: 10 });
-			// An aborted read may hold the last connection in the read pool.
-			this.#cancelClient = postgres(databaseUrl, {
-				max: 1,
-				connect_timeout: 1,
-				fetch_types: false,
-				connection: { statement_timeout: 1_000 },
-			});
 			this.#replayWindow = options.replayWindow ?? 100;
 			this.#replayWindowMs = options.replayWindowMs ?? defaultReplayWindowMs;
 			this.#eventWindow = options.eventWindow;
@@ -1593,7 +1567,6 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
-				this.#cancelClient,
 				async (transaction, run) => {
 					const rows = await run(
 						transaction<NativeMetadataObjectScopeRow[]>`
@@ -1690,7 +1663,6 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
-				this.#cancelClient,
 				async (transaction, run) => {
 					const rows = await run(
 						transaction<NativeCapabilityCurrentScopeRow[]>`
@@ -1797,7 +1769,6 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
-				this.#cancelClient,
 				async (transaction, run) => {
 					const rows = await run(
 						transaction<NativeMetadataRuntimeTargetScopeRow[]>`
@@ -2001,7 +1972,6 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
-				this.#cancelClient,
 				async (transaction, run) => {
 					const rows = await run(
 						transaction<NativeMetadataCallbackCredentialScopeRow[]>`
@@ -2118,7 +2088,6 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
-				this.#cancelClient,
 				async (transaction, run) => {
 					const rows = await run(
 						transaction<RuntimeFileExchangeCredentialScopeRow[]>`
@@ -2231,7 +2200,6 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
-				this.#cancelClient,
 				async (transaction, run) => {
 					const rows = await run(
 						transaction<RuntimeModelDirectoryDispatchRow[]>`
@@ -2479,7 +2447,6 @@ export class PostgresConversationQueryV1 {
 		return this.#readEvaluation(inputScope, conversationId, () =>
 			repeatableRead(
 				this.#client,
-				this.#cancelClient,
 				async (tx, run) => {
 					if (
 						!(await readConversation(
@@ -2621,7 +2588,6 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
-				this.#cancelClient,
 				async (transaction, run) => {
 					const row = await readConversation(
 						transaction,
@@ -2686,7 +2652,6 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
-				this.#cancelClient,
 				async (transaction, run) => {
 					const row = await readConversation(
 						transaction,
@@ -2713,26 +2678,18 @@ export class PostgresConversationQueryV1 {
 		const conversationId = requestText(conversationIdInput);
 		const executionId = requestText(executionIdInput);
 		try {
-			return await repeatableRead(
-				this.#client,
-				this.#cancelClient,
-				async (transaction) => {
-					if (
-						!(await readConversation(transaction, readScope, conversationId))
-					) {
-						return undefined;
-					}
-					const [executionItem, events] = await Promise.all([
-						readExecutions(transaction, conversationId, executionId).then(
-							(items) => items[0],
-						),
-						readEvents(transaction, conversationId, { executionId }),
-					]);
-					return executionItem
-						? { execution: executionItem, events }
-						: undefined;
-				},
-			);
+			return await repeatableRead(this.#client, async (transaction) => {
+				if (!(await readConversation(transaction, readScope, conversationId))) {
+					return undefined;
+				}
+				const [executionItem, events] = await Promise.all([
+					readExecutions(transaction, conversationId, executionId).then(
+						(items) => items[0],
+					),
+					readEvents(transaction, conversationId, { executionId }),
+				]);
+				return executionItem ? { execution: executionItem, events } : undefined;
+			});
 		} catch (error) {
 			if (error instanceof ConversationQueryError) throw error;
 			return unavailable();
@@ -2788,7 +2745,6 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
-				this.#cancelClient,
 				async (transaction, run) => {
 					const conversation = await readConversation(
 						transaction,
@@ -2943,11 +2899,7 @@ export class PostgresConversationQueryV1 {
 
 	async close(): Promise<void> {
 		try {
-			try {
-				await this.#client.end();
-			} finally {
-				await this.#cancelClient.end();
-			}
+			await this.#client.end();
 		} catch {
 			return unavailable();
 		}
