@@ -33,7 +33,8 @@ node scripts/dev-agents/state.mjs blocker list
 
 ## 3. 排查部署链失败
 
-1. 用 `queue-status` 给出的失败 job、步骤和错误码，在代码里找含义：`git grep -n <错误码> -- deploy .github`。
+1. 用 `queue-status` 给出的失败 job、步骤和错误码，在代码里找含义：`git grep -n <错误码> -- deploy .github`。Daily 发版中
+   失败的是候选 tag 的发布或同步运行时，用第 4 步找到的运行编号，`gh run view <运行编号> --log-failed` 读失败的 job、步骤和错误码。
 2. 按原因处理：
    - 输入问题（版本、Helm 提交、镜像未同步）：修正输入后回到第 4 步；
    - 需要改代码：交回主会话，写明错误码、失败位置和建议，由主会话派实现 Agent；
@@ -55,14 +56,16 @@ node scripts/dev-agents/state.mjs blocker list
   一次部署覆盖所有在等的已合入 PR。
 
 - **生产**：开发阶段由你确定版本号。
-  1. Daily 派来的提交：同一提交会被重复派单，每次按当前状态续做。`git fetch --tags` 后用 `git tag --points-at <提交> 'v*'` 找版本。
+  1. Daily 派来的提交：同一提交会被重复派单，每次按当前状态续做。先重新核对：最近一次成功的版本变更（deploy 或 rollback）是
+     `rollback`，或生产版本已包含该提交时，不部署，交回主会话。然后 `git fetch --tags`，用 `git tag --points-at <提交> 'v*'` 找版本。
      - 没有 tag：确定版本号，在该提交上打 tag 并推送，交回主会话等镜像。
      - 有 tag：读该 tag 最近一次发布运行
        `gh run list --workflow publish-images.yml --branch <tag> --limit 1 --json databaseId,attempt,status,conclusion,updatedAt`。
-       失败时按第 3 步排查，仍在运行时交回主会话。成功时读同步运行
-       `gh run list --workflow mirror-images.yml --limit 50 --json displayTitle,status,conclusion,createdAt`，只看标题以
-       `| <发布运行编号>` 结尾、且创建时间不早于该发布运行 `updatedAt` 的运行，它对应最近一次发布 attempt。同步成功时部署该版本，
-       仍在运行时交回主会话，失败或没有这样的运行时按第 3 步排查。不用 `queue-status` 的 `images`，它只描述最近一次发布。
+       失败时按第 3 步排查该运行，仍在运行时交回主会话。成功时读同步运行
+       `gh run list --workflow mirror-images.yml --limit 50 --json databaseId,displayTitle,status,conclusion,createdAt`，只看对应该次
+       发布 attempt 的运行：自动同步的标题以 `| <发布运行编号>` 结尾、且创建时间不早于发布运行的 `updatedAt`；手动补同步的标题以
+       `| <发布运行编号> | <attempt>` 结尾。其中有成功的就部署该版本；有仍在运行的，或发布刚成功、还没有对应同步运行时，交回主会话；
+       只有失败的同步运行时按第 3 步排查该运行。不用 `queue-status` 的 `images`，它只描述最近一次发布。
   2. 紧急修复：已有发布且镜像同步成功的版本（`queue-status` 的 `images.mirror` 为 `succeeded`）包含修复时直接部署；否则在包含修复的
      main 最新提交上打 `vX.Y.Z` 并推送 tag，等 Publish images 与 Mirror images 成功后再部署。
 
