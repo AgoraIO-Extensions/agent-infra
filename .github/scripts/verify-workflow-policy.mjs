@@ -393,6 +393,7 @@ function validateDeployProduction(errors, workflows) {
     for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
       const onDeployRunner = JSON.stringify(job["runs-on"] ?? "").includes(DEPLOY_RUNNER);
       const deployJob = name === "deploy-production.yml" && (jobName === "plan" || jobName === "apply");
+      const approvalJob = name === "deploy-production.yml" && jobName === "approve";
       const previewWorkflow = name === "deploy-preview.yml";
       const writer = name === "preview-writer.yml";
       const registryTarget = name === "prepare-preview-images.yml" && jobName === "registry_target";
@@ -416,7 +417,7 @@ function validateDeployProduction(errors, workflows) {
         errors.push(`${name}/${jobName}: only protected preview inputs and Registry target jobs may use the preview-inputs Environment`);
       if (typeof environment === "string" && environment.includes("${{"))
         errors.push(`${name}/${jobName}: protected deployment Environments require static names`);
-      if (onDeployRunner && !deployJob && !previewJob && !maintenanceJob && !assemblyJob && !receiverJob)
+      if (onDeployRunner && !deployJob && !approvalJob && !previewJob && !maintenanceJob && !assemblyJob && !receiverJob)
         errors.push(`${name}/${jobName}: only protected production, preview, isolated maintenance and isolated publication assembly jobs or the isolated receiver job may use the ${DEPLOY_RUNNER} runner`);
       if (environment === "production" && !deployJob)
         errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs may use the production Environment`);
@@ -486,12 +487,23 @@ function validateDeployProduction(errors, workflows) {
       jobs.plan?.outputs?.plan_artifact_digest !== "${{ steps.plan_receipt.outputs.artifact-digest }}" ||
       jobs.candidate?.if !== DEPLOY_CANDIDATE_ADMISSION ||
       !deployJobValid(jobs.plan, "plan") ||
-      JSON.stringify(jobs.approve?.needs) !== JSON.stringify(["plan", "candidate"]) ||
-      jobs.approve?.if !== `!cancelled() && needs.plan.result == 'success' && ${DEPLOY_PLAN_HANDOFF} && needs.plan.outputs.approval_required == 'true'` ||
-      jobs.approve?.["runs-on"] !== "ubuntu-24.04" ||
-      jobs.approve?.environment !== "production-approval" ||
-      !sameObject(jobs.approve?.permissions, {}) ||
-      (jobs.approve?.steps ?? []).some((step) => step.uses) ||
+      !isDeepStrictEqual(jobs.approve, {
+        name: "Approve",
+        needs: ["plan", "candidate"],
+        if: `!cancelled() && needs.plan.result == 'success' && ${DEPLOY_PLAN_HANDOFF} && needs.plan.outputs.approval_required == 'true'`,
+        "runs-on": DEPLOY_RUNNER,
+        environment: "production-approval",
+        "timeout-minutes": 5,
+        permissions: {},
+        steps: [{
+          name: "Record approval",
+          env: {
+            HELM_COMMIT: "${{ needs.plan.outputs.helm_commit }}",
+            REASONS: "${{ needs.plan.outputs.approval_reasons }}",
+          },
+          run: 'echo "Approved Helm deployment repository commit $HELM_COMMIT for $REASONS"',
+        }],
+      }) ||
       JSON.stringify(jobs.apply?.needs) !== JSON.stringify(["plan", "candidate", "approve"]) ||
       jobs.apply?.if?.replace(/\s+/gu, " ").trim() !== DEPLOY_APPLY_ADMISSION ||
       !deployJobValid(jobs.apply, "apply"))

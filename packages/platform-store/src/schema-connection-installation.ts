@@ -191,6 +191,8 @@ export const connectionManualInstallations = platformSchema.table(
 		/** §13.5.6 dynamic descriptor fixed with the configuration; the first begin binds it. */
 		descriptor: jsonb("descriptor"),
 		descriptorDigest: varchar("descriptor_digest", { length: 64 }),
+		/** Store-only pin and historical boundaries captured with a fresh authorization. */
+		reauthorization: jsonb("reauthorization"),
 	},
 	(table) => [
 		foreignKey({
@@ -416,7 +418,7 @@ export const connectionPrincipalPins = platformSchema.table(
 				and (${table.releaseReason} is null) = (${table.releaseActorId} is null)
 				and (${table.releaseActorId} is null) = (${table.releaseReference} is null)
 				and (${table.releaseReason} is null or ${table.releaseReason} in ('administrator', 'mismatch'))
-				and (${table.verificationState} <> 'mismatch' or ${table.releaseReason} = 'mismatch')
+				and (${table.verificationState} <> 'mismatch' or ${table.releaseRequestedAt} is not null)
 				and (${table.releasedAt} is null or ${table.releaseRequestedAt} is not null)
 				and ${table.ruleRevision} between 1 and 9007199254740991`,
 		),
