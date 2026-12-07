@@ -41,6 +41,7 @@ const codexImageEnv = "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE";
 const coreDrainCommands = new Set(["plan-core-drain", "drain-core", "core-drain-status"]);
 // Fixed diagnostic codes emitted by the template-model-preflight CLI.
 const recoveryPreflightFailureCodes = new Set([
+	"ACK_TEMPLATE_PREFLIGHT_FAILED",
 	"PREFLIGHT_TRIAL_JOB_INVALID",
 	"PREFLIGHT_TRIAL_WORKER_INVALID",
 	"PREFLIGHT_TARGET_INVALID",

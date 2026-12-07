@@ -1,4 +1,8 @@
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { readFile } from "node:fs/promises";
+import { createConnection, type Socket } from "node:net";
+import type { ExecutorInstanceStateV2 } from "@agent-infra/contracts/runtime";
 import {
 	projectConversationMessagesV1,
 	wecomChannelIdV1,
@@ -1784,6 +1788,165 @@ describe("PostgreSQL native metadata current Runtime target scope", () => {
 				where execution_id='execution-conversation-1'`;
 		}
 	});
+
+	it.each([
+		["Sandbox state", "platform.agent_applications"],
+		["Sandbox outbox", "platform.outbox_items"],
+		["Executor V2 audit", "platform.conversation_audit_events"],
+	] as const)(
+		"cancels Native Runtime target reads blocked on %s",
+		async (stage, relation) => {
+			const { allocation, policy } = await seedCurrentRuntimeTargetFixture();
+			const auditId = "audit-native-runtime-target-executor";
+			let executorInstance: ExecutorInstanceStateV2 | undefined;
+			const controller = new AbortController();
+			let read: Promise<void> | undefined;
+			try {
+				if (stage === "Executor V2 audit") {
+					const pod = {
+						kind: "Pod" as const,
+						namespace: policy.namespace,
+						name: `sandbox-${allocation.sandbox_id}`,
+						uid: `${allocation.sandbox_id}-Pod`,
+						resourceVersion: "1",
+					};
+					executorInstance = {
+						schemaVersion: 2,
+						revision: 1,
+						sequence: 1,
+						attemptId: randomUUID(),
+						startupRef: "fixture-executor",
+						sandboxId: allocation.sandbox_id,
+						namespace: policy.namespace,
+						podName: pod.name,
+						configurationRevision: policy.configurationRevision,
+						configurationVersion: "fixture",
+						generation: 1,
+						resourceFence: 1,
+						bindingDigest: "a".repeat(64),
+						expiresAt: Date.now() + 120_000,
+						podUid: pod.uid,
+						recordRef: randomUUID(),
+						phase: "adopted",
+						approval: {
+							schemaVersion: 2,
+							imageDigest: policy.imageDigest,
+							verificationRef: "fixture",
+						},
+						delivery: null,
+						projection: null,
+						cleanup: "open",
+						resources: [pod],
+						adoption: {
+							epoch: randomUUID(),
+							pinDigest: "b".repeat(64),
+							confirmedAt: Date.now(),
+						},
+						closureRef: null,
+						retirement: [],
+					};
+					await client`update platform.session_sandbox_allocations
+						set resource_observation = resource_observation || ${client.json({
+							executorDrainRequired: true,
+							executorInstance: {
+								attemptId: executorInstance.attemptId,
+								startupRef: executorInstance.startupRef,
+								podUid: pod.uid,
+								epoch: executorInstance.adoption?.epoch,
+							},
+						})}
+						where conversation_id='conversation-1'`;
+					await client`insert into platform.conversation_audit_events
+						(id, conversation_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
+						values (${auditId}, 'conversation-1', 'agent-1', 'actor-1', 'conversation.sandbox.observed',
+							'trace-1', 'request-1', now(), ${client.json({
+								checkpoint: "executor-instance-v2",
+								sandboxId: executorInstance.sandboxId,
+								sessionGeneration: executorInstance.generation,
+								resourceFence: executorInstance.resourceFence,
+								state: executorInstance,
+							})})`;
+				} else {
+					await client`update platform.session_sandbox_allocations
+						set desired_state='stopped', status='stopped'
+						where conversation_id='conversation-1'`;
+				}
+				await client.begin(async (holder) => {
+					if (stage === "Sandbox state")
+						await holder`lock table platform.outbox_items in access exclusive mode`;
+					await holder`lock table ${holder(relation)} in access exclusive mode`;
+
+					let result: unknown;
+					read = query
+						.readNativeMetadataRuntimeTargetScopeV1({
+							...request,
+							signal: controller.signal,
+						})
+						.then(
+							(value) => {
+								result = value;
+							},
+							(error: unknown) => {
+								result = error;
+							},
+						);
+					let backend: number | undefined;
+					await expect
+						.poll(async () => {
+							const [row] = await client<{ pid: number }[]>`
+							select pid from pg_locks where locktype = 'relation'
+								and relation = ${relation}::regclass and not granted
+						`;
+							backend = row?.pid;
+							return backend;
+						})
+						.toBeDefined();
+
+					controller.abort();
+					await expect
+						.poll(() => result, { timeout: 2_000 })
+						.toBeInstanceOf(ConversationQueryError);
+					// Both locks are still held in the state case, including the
+					// outbox lock that would block a follow-up statement.
+					await expect
+						.poll(
+							async () =>
+								client`select pid from pg_stat_activity where pid = ${backend ?? -1}`,
+						)
+						.toHaveLength(0);
+				});
+
+				await client`update platform.session_sandbox_allocations
+					set desired_state='running', status='ready'
+					where conversation_id='conversation-1'`;
+				await expect(
+					query.readNativeMetadataRuntimeTargetScopeV1(request),
+				).resolves.toMatchObject({
+					sandboxResource: {
+						status: "ready",
+						desiredState: "running",
+						...(executorInstance ? { executorInstance } : {}),
+					},
+				});
+			} finally {
+				controller.abort();
+				await read;
+				if (executorInstance)
+					await client`delete from platform.conversation_audit_events where id = ${auditId}`;
+				await client`update platform.session_sandbox_allocations
+					set resource_policy=null, resource_observation=null, status='allocated',
+						desired_state='running', resource_fence=0 where conversation_id='conversation-1'`;
+				await client`update platform.conversations set host_session_ref=null
+					where id='conversation-1'`;
+				await client`update platform.conversation_executions
+					set runtime_submit_protocol=null, original_operation_digest=null,
+						execution_source=null, relay_key_purpose=null, relay_key_subject_id=null,
+						relay_key_id=null, relay_key_version=null, original_submit_host_session_ref=null
+					where execution_id='execution-conversation-1'`;
+			}
+		},
+		10_000,
+	);
 });
 
 describe("PostgreSQL current model-directory dispatch scope", () => {
@@ -2694,6 +2857,111 @@ describe("aborted reads release their transaction (#2664)", () => {
 		}
 	});
 
+	it("returns the transaction when an abort interrupts lazy query dispatch", async () => {
+		const applicationName = "conversation-read-abort-dispatch";
+		const reader = postgres(databaseUrl, {
+			max: 1,
+			connection: { application_name: applicationName },
+		});
+		try {
+			const controller = new AbortController();
+			const read = repeatableRead(
+				reader,
+				(transaction, run) => {
+					const pending = run(transaction`select 1`);
+					queueMicrotask(() => controller.abort());
+					return pending;
+				},
+				controller.signal,
+			);
+			expect(await outcome(read, 2_000)).toBe("rejected");
+			expect(await idleInTransaction(applicationName)).toBe(0);
+			expect(await reader`select 2 as value`).toEqual([{ value: 2 }]);
+		} finally {
+			await reader.end({ timeout: 1 });
+		}
+	});
+
+	it("discards a completed read when the caller aborts before the transaction returns", async () => {
+		const reader = postgres(databaseUrl, { max: 1 });
+		try {
+			const controller = new AbortController();
+			const read = repeatableRead(
+				reader,
+				async (transaction, run) => {
+					const rows = await run(transaction`select 1 as value`);
+					queueMicrotask(() => controller.abort());
+					return rows;
+				},
+				controller.signal,
+			);
+			expect(await outcome(read)).toBe("rejected");
+			expect(await reader`select 2 as value`).toEqual([{ value: 2 }]);
+		} finally {
+			await reader.end({ timeout: 1 });
+		}
+	});
+
+	it("releases a read aborted before its first parameter description is received", async () => {
+		const applicationName = "conversation-read-abort-first-parameter";
+		const controller = new AbortController();
+		const address = new URL(databaseUrl);
+		let readerSocket: Socket | undefined;
+		let resumeTimer: ReturnType<typeof setTimeout> | undefined;
+		let secondStatementSent = false;
+		const connectionOptions = {
+			max: 1,
+			connection: { application_name: applicationName },
+			socket: async () => {
+				const socket = createConnection({
+					host: address.hostname,
+					port: Number(address.port),
+				});
+				if (!readerSocket) readerSocket = socket;
+				else socket.once("close", () => readerSocket?.resume());
+				await once(socket, "connect");
+				return socket;
+			},
+			debug: (_connection: number, sql: string) => {
+				if (sql.includes("select pg_sleep")) {
+					readerSocket?.pause();
+					controller.abort();
+					// Hold the description reply through the early native cancel.
+					resumeTimer = setTimeout(() => readerSocket?.resume(), 250);
+				}
+				if (sql.includes("as after_abort")) secondStatementSent = true;
+			},
+		};
+		const reader = postgres(databaseUrl, connectionOptions);
+		try {
+			const read = repeatableRead(
+				reader,
+				(transaction, run) =>
+					Promise.all([
+						run(transaction`select pg_sleep(${10})`),
+						run(transaction`select 1 as after_abort`),
+					]),
+				controller.signal,
+			);
+			expect(await outcome(read, 2_000)).toBe("rejected");
+			expect(controller.signal.aborted).toBe(true);
+			expect(secondStatementSent).toBe(false);
+			expect(await idleInTransaction(applicationName)).toBe(0);
+			expect(
+				await outcome(
+					reader`select 2 as value`.then((rows) => {
+						expect(rows).toEqual([{ value: 2 }]);
+					}),
+					1_000,
+				),
+			).toBe("resolved");
+		} finally {
+			clearTimeout(resumeTimer);
+			readerSocket?.resume();
+			await reader.end({ timeout: 1 });
+		}
+	}, 10_000);
+
 	it("ends a read aborted while parameterised statements queue behind a describe (#2664)", async () => {
 		// 新连接上第一次执行带参数的语句要先 describe，postgres-js 会把同一事务里随后的语句放进事务
 		// 本地队列，尚未交给连接；这正是线上会话读取（并行读取消息、执行和事件）的形状。
@@ -2729,6 +2997,51 @@ describe("aborted reads release their transaction (#2664)", () => {
 			await reader.end({ timeout: 1 });
 		}
 	});
+
+	it("reclaims an aborted read when its database role has no spare connection", async () => {
+		const applicationName = "conversation-abort-full-pool";
+		const roleName = "conversation_abort_reader";
+		const password = randomUUID();
+		const [role] = await client<{ command: string }[]>`
+			select format('create role %I login connection limit 1 password %L',
+				${roleName}::text, ${password}::text) as command
+		`;
+		await client.unsafe(role?.command ?? "");
+		const limitedUrl = new URL(databaseUrl);
+		limitedUrl.username = roleName;
+		limitedUrl.password = password;
+		const reader = postgres(limitedUrl.toString(), {
+			max: 1,
+			connection: { application_name: applicationName },
+		});
+		const control = postgres(limitedUrl.toString(), { max: 1 });
+		try {
+			const controller = new AbortController();
+			const read = repeatableRead(
+				reader,
+				(transaction, run) => run(transaction`select pg_sleep(30)`),
+				controller.signal,
+			);
+			await expect
+				.poll(async () => {
+					const [activity] = await client<{ waiting: boolean }[]>`
+					select exists(select from pg_stat_activity
+						where application_name = ${applicationName}
+							and wait_event = 'PgSleep') as waiting
+				`;
+					return activity?.waiting;
+				})
+				.toBe(true);
+			await expect(control`select 1`).rejects.toMatchObject({ code: "53300" });
+			controller.abort();
+			expect(await outcome(read, 2_000)).toBe("rejected");
+			expect(await outcome(reader`select 2`, 2_000)).toBe("resolved");
+			expect(await outcome(reader.end(), 2_000)).toBe("resolved");
+		} finally {
+			await reader.end({ timeout: 0 });
+			await control.end({ timeout: 0 });
+		}
+	}, 10_000);
 
 	it("ends a read aborted while later statements wait behind a running one", async () => {
 		const applicationName = "kiro-2664-queued";
