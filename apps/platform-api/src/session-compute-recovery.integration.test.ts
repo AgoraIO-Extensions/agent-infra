@@ -384,7 +384,7 @@ it("checks the original final ZIP64 Plan, approval scope and projection against 
 	const final = {
 		schemaVersion: 1,
 		query: request,
-		projection: await projected.json(),
+		projection: SessionRecoveryProjectionV1Schema.parse(await projected.json()),
 	};
 	const zip = (
 		data: unknown,

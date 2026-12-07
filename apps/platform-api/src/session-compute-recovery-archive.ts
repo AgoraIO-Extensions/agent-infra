@@ -37,6 +37,7 @@ export async function readSessionRecoveryPlanArchive(
 		const chunks: Buffer[] = [];
 		let length = 0;
 		for await (const chunk of stream) {
+			if (!Buffer.isBuffer(chunk)) throw invalid();
 			length += chunk.length;
 			if (length > maximumPlanBytes) throw invalid();
 			chunks.push(chunk);
