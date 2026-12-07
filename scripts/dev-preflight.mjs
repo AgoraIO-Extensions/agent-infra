@@ -139,7 +139,7 @@ export function nodeVersionMismatch(actual, expectedFile) {
 	return {
 		expected,
 		actual,
-		fix: `本机验证要用 Node ${expected}：安装后放到 PATH 最前（例如 \`fnm use\` 或 \`nvm use ${expected}\`），再重跑；版本不一致时的本机结果不能记为通过`,
+		fix: `Run local checks on Node ${expected}: put it first on PATH (for example \`fnm use\` or \`nvm use ${expected}\`) and rerun; local results from another major version do not count`,
 	};
 }
 
@@ -168,7 +168,7 @@ function main() {
 		console.log(JSON.stringify(node ? { ...plan, node } : plan, null, 2));
 		if (node)
 			console.error(
-				`Node ${node.actual} 与 .node-version（${node.expected}）不一致：${node.fix}`,
+				`Node ${node.actual} does not match .node-version (${node.expected}). ${node.fix}`,
 			);
 		return;
 	}

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -148,9 +149,10 @@ test("the plan flags a Node major version other than .node-version", () => {
 	assert.deepEqual(nodeVersionMismatch("26.12.1", "24\n"), {
 		expected: "24",
 		actual: "26.12.1",
-		fix: "本机验证要用 Node 24：安装后放到 PATH 最前（例如 `fnm use` 或 `nvm use 24`），再重跑；版本不一致时的本机结果不能记为通过",
+		fix: "Run local checks on Node 24: put it first on PATH (for example `fnm use` or `nvm use 24`) and rerun; local results from another major version do not count",
 	});
 	// The receipt names the mismatch for the running Node, and only then.
+	const expected = readFileSync(".node-version", "utf8").trim();
 	const plan = JSON.parse(
 		execFileSync(
 			process.execPath,
@@ -162,11 +164,11 @@ test("the plan flags a Node major version other than .node-version", () => {
 			{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
 		),
 	);
-	if (process.versions.node.split(".")[0] === "24")
+	if (process.versions.node.split(".")[0] === expected.split(".")[0])
 		assert.equal(plan.node, undefined);
 	else
 		assert.deepEqual(
 			[plan.node.actual, plan.node.expected],
-			[process.versions.node, "24"],
+			[process.versions.node, expected],
 		);
 });
