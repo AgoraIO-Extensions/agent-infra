@@ -6,6 +6,10 @@ import {
 	sameSessionRecoveryBindingV1,
 } from "@agent-infra/contracts/pilot";
 import postgres from "./observed-postgres.js";
+import {
+	workspaceReclamationCompleted,
+	workspaceReclamationStarted,
+} from "./session-workspace-reclamation.js";
 
 const matchesPolicy = (
 	left: Pick<
@@ -34,7 +38,6 @@ type PolicyFact = {
 	bound: boolean;
 	allocation: boolean;
 	intent: boolean;
-	live_claim: boolean;
 };
 
 function project(
@@ -91,8 +94,9 @@ function project(
 			if (matched) allocation = "present";
 			else if (allocation !== "present") allocation = "unknown";
 		}
-		if (matched && fact.live_claim) writer = "present";
-		else if (writer !== "present" && (fact.intent || fact.allocation))
+		// A lease by itself does not establish current admission, management
+		// authority or a still-effective instance.
+		if (writer !== "present" && (fact.intent || fact.allocation))
 			writer = "unknown";
 	}
 	return { result: { ...binding, allocation, writer }, seen };
@@ -116,38 +120,57 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 					const [snapshot] = await tx<{ observed_at: Date }[]>`
 					select transaction_timestamp() as observed_at`;
 					const facts = await tx<PolicyFact[]>`
-					with current_intents as (
+					with permanently_reclaimed as (
+						select a.conversation_id
+						from platform.session_sandbox_allocations a
+						join platform.conversations c on c.id = a.conversation_id
+							and c.agent_id = a.agent_id and c.session_generation = a.session_generation
+						join platform.audit_events finish on finish.target_id = c.id
+							and finish.target_type = 'conversation' and finish.agent_id = a.agent_id
+							and finish.action = ${workspaceReclamationCompleted}
+							and finish.actor_type = 'system' and finish.outcome = 'succeeded'
+						where a.status = 'unavailable' and c.status = 'unavailable' and a.desired_state = 'stopped'
+							and finish.details->>'sandboxId' = a.sandbox_id
+							and finish.details->>'sessionId' = c.id
+							and finish.details->>'agentId' = a.agent_id
+							and finish.details->>'namespace' = 'agent-infra'
+							and finish.details->>'sessionGeneration' = a.session_generation::text
+							and finish.details->>'resourceFence' = a.resource_fence::text
+							and exists (select 1 from platform.audit_events start
+								where start.target_id = c.id and start.target_type = 'conversation'
+								and start.action = ${workspaceReclamationStarted}
+								and start.actor_type = 'system' and start.outcome = 'succeeded'
+								and start.details = finish.details)
+							and not exists (select 1 from platform.outbox_items active
+								where active.scope_type = 'conversation' and active.scope_id = c.id
+								and active.operation = 'conversation.sandbox.reconcile.v1'
+								and active.status in ('pending', 'retry_scheduled', 'processing'))
+					), current_intents as (
 						select o.scope_id, o.id, o.xmin::text as version,
 							o.payload#>'{lifecycle,source,policy}' as saved_policy,
 							o.status in ('pending', 'retry_scheduled', 'processing') and
 								(o.payload#>>'{lifecycle,authority,targetDesiredState}' is distinct from 'stopped'
 									or o.payload#>>'{lifecycle,resumeRequested}' = 'true') is true as intent,
-							o.status = 'processing' and o.lease_owner is not null
-								and o.lease_expires_at > transaction_timestamp()
-								and o.delivery_fence > 0
-							and o.payload->>'schemaVersion' = '1'
-							and o.payload->>'conversationId' = o.scope_id as live_claim,
 							o.payload->>'sessionGeneration' as generation,
 							o.payload#>>'{lifecycle,preparation,resourceFence}' as preparation_fence,
 							o.payload#>>'{lifecycle,source,resourceFence}' as saved_fence,
 							o.payload->'sourceSnapshot' as isolated_source
 						from platform.outbox_items o where o.scope_type = 'conversation'
 							and o.operation = 'conversation.sandbox.reconcile.v1'
+							and not exists(select 1 from permanently_reclaimed p where p.conversation_id = o.scope_id)
 					), policies as (
 						select a.sandbox_id as id, a.xmin::text as version,
 							a.resource_policy as policy,
 							a.resource_fence > 0 as bound,
-							true as allocation, false as intent, false as live_claim
+							true as allocation, false as intent
 						from platform.session_sandbox_allocations a
+						where not exists(select 1 from permanently_reclaimed p where p.conversation_id = a.conversation_id)
 						union all
 						select o.id, o.version || ':' || coalesce(a.xmin::text, ''),
 							coalesce(o.saved_policy, a.resource_policy) as policy,
 							coalesce(a.resource_fence > 0 and a.session_generation::text = o.generation
 								and (o.saved_policy is null or coalesce(o.saved_fence, o.preparation_fence) = a.resource_fence::text), false),
-							true, o.intent,
-							coalesce(o.intent and o.live_claim and a.resource_fence > 0
-								and a.session_generation::text = o.generation
-								and (o.preparation_fence is null or o.preparation_fence = a.resource_fence::text), false)
+							true, o.intent
 						from current_intents o
 						left join platform.session_sandbox_allocations a on a.conversation_id = o.scope_id
 						where o.intent or o.saved_policy is not null
@@ -162,20 +185,19 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 								(case when o.isolated_source->>'resourceFence' ~ '^[1-9][0-9]{0,15}$'
 									then (o.isolated_source->>'resourceFence')::numeric end) < a.resource_fence, false
 							),
-							true, false, false
+							true, false
 						from current_intents o
 						left join platform.session_sandbox_allocations a
 							on a.conversation_id = o.scope_id
 						where o.isolated_source is not null
 						union all
 						select r.sandbox_id, r.xmin::text, r.profile->'policy',
-							r.delivery_fence > 0, false, true,
-							r.lease_owner is not null and coalesce(r.lease_expires_at > transaction_timestamp(), false)
-								and r.delivery_fence > 0 and r.status in ('preparing', 'unknown')
+							r.delivery_fence > 0, false, true
 						from platform.session_sandbox_reserves r
 						where r.namespace = 'agent-infra' and r.retired_at is null
-							and r.expires_at > transaction_timestamp()
-							and r.status in ('preparing', 'unknown', 'ready')
+							and (r.status <> 'claimed' or not exists(
+								select 1 from platform.session_sandbox_allocations a
+								where a.sandbox_id = r.sandbox_id and a.conversation_id = r.session_id))
 					)
 					select id, version,
 						case when jsonb_typeof(policy->'namespace') = 'string'
@@ -185,7 +207,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 						(bound and jsonb_typeof(policy->'configurationRevision') = 'number'
 							and jsonb_typeof(policy->'workloadRevision') = 'number'
 							and jsonb_typeof(policy->'managementFence') = 'number') is true as bound,
-						allocation, intent, live_claim
+						allocation, intent
 					from policies
 					where (
 						jsonb_typeof(policy->'namespace') is distinct from 'string'
@@ -198,7 +220,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 						(policy->>'imageDigest' ~ '^sha256:[a-f0-9]{64}$') is not true
 						or policy->>'imageDigest' = any(${bindings.map((entry) => entry.imageDigest)}::text[])
 					)
-					order by id, version, intent, live_claim
+					order by id, version, intent
 					limit 10001`;
 					if (!snapshot) throw new Error("RECOVERY_SNAPSHOT_UNAVAILABLE");
 					const complete = facts.length <= 10000;

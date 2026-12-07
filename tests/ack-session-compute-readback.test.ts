@@ -45,7 +45,13 @@ function inputs(role: "api" | "worker", version: string) {
 	const name = `${role}-configuration`;
 	const secret = {
 		kind: "Secret",
-		metadata: { name: `${name}-${version}`, namespace },
+		metadata: {
+			name: `${name}-${version}`,
+			namespace,
+			uid: randomUUID(),
+			resourceVersion: "9",
+			creationTimestamp: "2026-01-01T00:00:00Z",
+		},
 		immutable: true,
 		data: { "configuration.mjs": "dHJ1c3RlZA==" },
 	};
@@ -106,6 +112,7 @@ test("binds terminating Workers, current deployments and atomic targets to named
 			...replicaSet.metadata,
 			name: "private-worker-name",
 			uid: randomUUID(),
+			creationTimestamp: "2026-01-01T00:00:02Z",
 			deletionTimestamp: "2026-01-02T00:00:00Z",
 			ownerReferences: [
 				{ kind: "ReplicaSet", uid: replicaSet.metadata.uid, controller: true },
@@ -181,4 +188,73 @@ test("binds terminating Workers, current deployments and atomic targets to named
 	drift = true;
 	inventories = 0;
 	await assert.rejects(read());
+});
+
+test("live defaulted fieldRef matches Helm and mutable environment or mount input is refused", () => {
+	const worker = inputs("worker", "a");
+	const configuration = {
+		kind: "ConfigMap",
+		metadata: { name: "controlled-policy", namespace },
+		immutable: true,
+		data: { MODE: "eci", "scope.json": "initial" },
+	};
+	const startup = {
+		...worker.spec.containers[0]!,
+		env: [
+			...worker.spec.containers[0]!.env,
+			{
+				name: "POD_NAMESPACE",
+				valueFrom: { fieldRef: { fieldPath: "metadata.namespace" } },
+			},
+			{
+				name: "MODE",
+				valueFrom: {
+					configMapKeyRef: { name: "controlled-policy", key: "MODE" },
+				},
+			},
+		],
+		volumeMounts: [
+			...worker.spec.containers[0]!.volumeMounts,
+			{
+				name: "additional-policy",
+				mountPath: "/app/extra-policy",
+				readOnly: true,
+			},
+		],
+	};
+	const rendered = {
+		containers: [startup],
+		volumes: [
+			...worker.spec.volumes,
+			{
+				name: "additional-policy",
+				configMap: {
+					name: "controlled-policy",
+					items: [{ key: "scope.json", path: "scope.json" }],
+				},
+			},
+		],
+	};
+	const live = structuredClone(rendered);
+	Object.assign(live.containers[0]!.env[1]!.valueFrom!.fieldRef!, {
+		apiVersion: "v1",
+	});
+	Object.assign(live.volumes[1]!.configMap!, { defaultMode: 420 });
+	const read = (name: string) =>
+		name === configuration.metadata.name ? configuration : worker.secret;
+	const fingerprint = () =>
+		sessionRecoveryWriterConfigurationV1("platform-worker", live, read);
+	const first = sessionRecoveryWriterConfigurationV1(
+		"platform-worker",
+		rendered,
+		read,
+	);
+	assert.deepEqual(fingerprint(), first);
+	configuration.data["scope.json"] = "drifted";
+	assert.notDeepEqual(fingerprint(), first);
+	configuration.data["scope.json"] = "initial";
+	configuration.data.MODE = "acs";
+	assert.notDeepEqual(fingerprint(), first);
+	configuration.immutable = false;
+	assert.throws(fingerprint);
 });

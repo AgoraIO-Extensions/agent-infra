@@ -43,6 +43,7 @@ const artifactRelativePaths = [
 	"packages/contracts/artifacts/openapi/runtime-readiness.v1.openapi.json",
 	"packages/contracts/artifacts/openapi/standard-template-release.v1.openapi.json",
 	"packages/contracts/artifacts/openapi/standard-template-release.v2.openapi.json",
+	"packages/contracts/artifacts/openapi/session-compute-recovery.v1.openapi.json",
 ];
 const gitArtifactMaxBufferBytes = 16 * 1024 * 1024;
 

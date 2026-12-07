@@ -5,6 +5,11 @@ import { isDeepStrictEqual } from "node:util";
 import {
 	sessionComputeRecoveryAudienceV1,
 	sessionComputeRecoveryPathV1,
+	sessionRecoveryArtifactNameV1,
+	sessionRecoveryFinalPlanEntryV1,
+	SessionRecoveryFinalPlanV1Schema,
+	SessionRecoveryWriterReadbackV1Schema,
+	type SessionRecoveryWriterReadbackV1,
 	SessionRecoveryPlanV1Schema,
 	SessionRecoveryProjectionV1Schema,
 	type SessionRecoveryProjectionV1,
@@ -18,6 +23,28 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest("hex
 
 export function recoveryQueryPlanSha256(plan: SessionRecoveryRequestV1["plan"]) {
 	return sha256(JSON.stringify(SessionRecoveryPlanV1Schema.parse(plan)));
+}
+
+/** The Plan job packages the returned entry as its single-file native artifact. */
+export function sessionRecoveryPlanArtifactV1(
+	request: SessionRecoveryRequestV1,
+	projection?: SessionRecoveryProjectionV1,
+) {
+	const query = SessionRecoveryRequestV1Schema.parse(request);
+	if (query.phase !== "plan" || recoveryQueryPlanSha256(query.plan) !== query.planSha256)
+		throw unavailable();
+	const queryBody = JSON.stringify(query);
+	if (projection && projection.requestSha256 !== sha256(queryBody)) throw unavailable();
+	const body = projection ? JSON.stringify(SessionRecoveryFinalPlanV1Schema.parse({
+		schemaVersion: 1,
+		query,
+		projection,
+	})) : queryBody;
+	return {
+		name: sessionRecoveryArtifactNameV1(projection ? "plan" : "query", query.plan.attempt, query.planSha256),
+		entry: projection ? sessionRecoveryFinalPlanEntryV1 : "session-compute-recovery-query.json",
+		body,
+	};
 }
 
 export function requireRecoveryProjectionAgreement(
@@ -104,6 +131,7 @@ export async function readSessionComputeRecoveryV1(input: {
 	query: SessionRecoveryRequestV1;
 	ca: string;
 	readReadyApis: () => readonly ReadyApi[] | Promise<readonly ReadyApi[]>;
+	readWriterReadback?: (signal: AbortSignal) => Promise<SessionRecoveryWriterReadbackV1>;
 	getOidcToken?: typeof getSessionRecoveryOidcToken;
 }) {
 	try {
@@ -120,7 +148,19 @@ export async function readSessionComputeRecoveryV1(input: {
 		const body = JSON.stringify(query);
 		const hash = sha256(body);
 		const signal = AbortSignal.timeout(15_000);
+		const confirmWriters = async () => {
+			if (!query.writerReadback) return;
+			if (!input.readWriterReadback) throw unavailable();
+			const { observedAt: _, ...expected } = query.writerReadback;
+			const { observedAt, ...observed } = SessionRecoveryWriterReadbackV1Schema.parse(
+				await input.readWriterReadback(signal),
+			);
+			const at = Date.parse(observedAt);
+			if (at < Date.now() - 15_000 || at > Date.now() + 1_000 || !isDeepStrictEqual(observed, expected))
+				throw unavailable();
+		};
 		const replicas = await ready();
+		await confirmWriters();
 		const token = await (input.getOidcToken ?? getSessionRecoveryOidcToken)(
 			sessionComputeRecoveryAudienceV1(hash), signal,
 		);
@@ -133,7 +173,8 @@ export async function readSessionComputeRecoveryV1(input: {
 				throw unavailable();
 			return response;
 		}));
-		if (!isDeepStrictEqual(replicas, await ready())) throw unavailable();
+		const [after] = await Promise.all([ready(), confirmWriters()]);
+		if (!isDeepStrictEqual(replicas, after)) throw unavailable();
 		return requireRecoveryProjectionAgreement(projections);
 	} catch {
 		throw unavailable();

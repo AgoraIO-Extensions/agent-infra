@@ -91,12 +91,17 @@ const request = {
 	planSha256: recoverySha256V1,
 	writerReadback: SessionRecoveryWriterReadbackV1Schema.optional(),
 };
+const sessionRecoveryPlanQueryV1Schema = z.strictObject({
+	...request,
+	phase: z.literal("plan"),
+});
 export const SessionRecoveryRequestV1Schema = z.discriminatedUnion("phase", [
-	z.strictObject({ ...request, phase: z.literal("plan") }),
+	sessionRecoveryPlanQueryV1Schema,
 	z.strictObject({
 		...request,
 		phase: z.literal("apply"),
 		finalPlanSha256: recoverySha256V1,
+		finalPlanArchive: z.base64().min(1).max(22_000),
 	}),
 ]);
 export type SessionRecoveryRequestV1 = z.infer<
@@ -130,6 +135,18 @@ export const SessionRecoveryProjectionV1Schema = z.strictObject({
 });
 export type SessionRecoveryProjectionV1 = z.infer<
 	typeof SessionRecoveryProjectionV1Schema
+>;
+
+export const sessionRecoveryFinalPlanEntryV1 =
+	"session-compute-recovery-plan.json";
+/** The protected Plan job publishes the exact query and its projection together. */
+export const SessionRecoveryFinalPlanV1Schema = z.strictObject({
+	schemaVersion: z.literal(1),
+	query: sessionRecoveryPlanQueryV1Schema,
+	projection: SessionRecoveryProjectionV1Schema,
+});
+export type SessionRecoveryFinalPlanV1 = z.infer<
+	typeof SessionRecoveryFinalPlanV1Schema
 >;
 
 /** Registered by the protected Plan job before the read, and in the final Plan artifact after it. */
@@ -198,3 +215,45 @@ export const sessionRecoveryWriterArtifactNameV1 = (
 	writerSha256: string,
 ) =>
 	`session-recovery-writer-${phase}-${attempt}-${planSha256}-${writerSha256}`;
+
+export const SessionRecoveryErrorV1Schema = z.strictObject({
+	schemaVersion: z.literal(1),
+	code: z.literal("SESSION_COMPUTE_RECOVERY_UNAVAILABLE"),
+});
+
+export const sessionComputeRecoveryOpenApiPathsV1 = {
+	[sessionComputeRecoveryPathV1]: {
+		post: {
+			operationId: "readSessionComputeRecoveryV1",
+			summary:
+				"Project the inventory of the approved original Session compute bindings",
+			security: [{ productionDeploymentOidc: [] }],
+			requestBody: {
+				required: true,
+				content: {
+					"application/json": { schema: SessionRecoveryRequestV1Schema },
+				},
+			},
+			responses: {
+				200: {
+					description: "Read-only projection",
+					content: {
+						"application/json": { schema: SessionRecoveryProjectionV1Schema },
+					},
+				},
+				403: {
+					description: "Authorization or Plan evidence refused",
+					content: {
+						"application/json": { schema: SessionRecoveryErrorV1Schema },
+					},
+				},
+				503: {
+					description: "Projection unavailable or observations drifted",
+					content: {
+						"application/json": { schema: SessionRecoveryErrorV1Schema },
+					},
+				},
+			},
+		},
+	},
+};

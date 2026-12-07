@@ -1,10 +1,14 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
+	type SessionRecoveryFinalPlanV1,
+	SessionRecoveryFinalPlanV1Schema,
 	type SessionRecoveryRequestV1,
 	sessionRecoveryArtifactNameV1,
 	sessionRecoveryWriterArtifactNameV1,
 } from "@agent-infra/contracts/pilot";
 import { z } from "zod";
+import { readSessionRecoveryPlanArchive } from "./session-compute-recovery-archive.js";
 
 export const recoveryRepository = "AgoraIO-Extensions/agent-infra";
 export const recoveryRepositoryId = 1316991471;
@@ -173,9 +177,11 @@ export async function verifyNativeRecoveryPlan(
 			firstOtherJob,
 		);
 	const registration = planArtifact("query");
+	let finalPlan: SessionRecoveryFinalPlanV1 | undefined;
 	if (query.phase === "apply") {
 		const approval = job("Approve");
 		const artifact = planArtifact("plan");
+		const archive = Buffer.from(query.finalPlanArchive, "base64");
 		if (
 			plan.status !== "completed" ||
 			plan.conclusion !== "success" ||
@@ -183,6 +189,8 @@ export async function verifyNativeRecoveryPlan(
 			Date.parse(artifact.created_at) > Date.parse(plan.completed_at) ||
 			Date.parse(registration.created_at) > Date.parse(artifact.created_at) ||
 			artifact.digest !== `sha256:${query.finalPlanSha256}` ||
+			createHash("sha256").update(archive).digest("hex") !==
+				query.finalPlanSha256 ||
 			approval.status !== "completed" ||
 			(approvalReasons.length
 				? approval.conclusion !== "success" ||
@@ -193,6 +201,29 @@ export async function verifyNativeRecoveryPlan(
 				: approval.conclusion !== "skipped")
 		)
 			throw new RecoveryDenied();
+		try {
+			finalPlan = SessionRecoveryFinalPlanV1Schema.parse(
+				await readSessionRecoveryPlanArchive(archive),
+			);
+			const plannedBindings = finalPlan.projection.bindings.map(
+				({ allocation: _, writer: __, ...binding }) => binding,
+			);
+			if (
+				finalPlan.query.planSha256 !== query.planSha256 ||
+				!isDeepStrictEqual(finalPlan.query.plan, query.plan) ||
+				finalPlan.projection.requestSha256 !==
+					createHash("sha256")
+						.update(JSON.stringify(finalPlan.query))
+						.digest("hex") ||
+				!isDeepStrictEqual(plannedBindings, query.plan.bindings) ||
+				Date.parse(finalPlan.projection.observedAt) < planStarted ||
+				Date.parse(finalPlan.projection.observedAt) >
+					Date.parse(artifact.created_at) + 999
+			)
+				throw new RecoveryDenied();
+		} catch {
+			throw new RecoveryDenied();
+		}
 	}
 	if (query.writerReadback) {
 		const writerSha = createHash("sha256")
@@ -223,4 +254,5 @@ export async function verifyNativeRecoveryPlan(
 			Date.now() + 1_001,
 		);
 	}
+	return finalPlan;
 }

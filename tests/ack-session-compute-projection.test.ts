@@ -194,4 +194,51 @@ test("each Ready API is contacted on 8444 with the fixed service certificate", a
 		}),
 		/RECOVERY_PROJECTION_UNAVAILABLE/,
 	);
+	const currentWriters = [
+		{ component: "platform-api" as const, sha256: "a".repeat(64) },
+		{ component: "platform-worker" as const, sha256: "b".repeat(64) },
+	];
+	const writerReadback = {
+		observedAt: new Date().toISOString(),
+		boundarySha256: "c".repeat(64),
+		clusterUid: plan.clusterUid,
+		namespaceUid: plan.namespaceUid,
+		deployed: plan.deployed,
+		live: currentWriters,
+		target: currentWriters,
+		atomicPeer: currentWriters,
+	};
+	const writerQuery = { ...query, writerReadback };
+	contacted.clear();
+	await assert.rejects(
+		readSessionComputeRecoveryV1({ ...input, query: writerQuery }),
+	);
+	assert.equal(contacted.size, 0);
+	let writerReads = 0;
+	await assert.rejects(
+		readSessionComputeRecoveryV1({
+			...input,
+			query: writerQuery,
+			readWriterReadback: async () => {
+				if (++writerReads === 1) return writerReadback;
+				assert.equal(contacted.size, 2);
+				return { ...writerReadback, boundarySha256: "e".repeat(64) };
+			},
+		}),
+		/RECOVERY_PROJECTION_UNAVAILABLE/,
+	);
+	assert.equal(writerReads, 2);
+	assert.equal(
+		(
+			await readSessionComputeRecoveryV1({
+				...input,
+				query: writerQuery,
+				readWriterReadback: async () => ({
+					...writerReadback,
+					observedAt: new Date().toISOString(),
+				}),
+			})
+		).bindings[0]?.writer,
+		"absent",
+	);
 });

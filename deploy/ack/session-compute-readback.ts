@@ -35,65 +35,147 @@ type Component = typeof components[number];
 type WriterConfiguration = SessionRecoveryWriterReadbackV1["live"][number];
 
 
+type ConfigurationKind = "Secret" | "ConfigMap";
+type ReadConfiguration = (name: string, kind: ConfigurationKind) => unknown;
+
+function stable(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(stable);
+	if (!value || typeof value !== "object") return value;
+	return Object.fromEntries(Object.entries(value)
+		.sort(([left], [right]) => left.localeCompare(right))
+		.map(([key, entry]) => [key, stable(entry)]));
+}
+
+function fieldReference(input: unknown) {
+	const { apiVersion = "v1", fieldPath, ...other } = loose(input);
+	assert(apiVersion === "v1" && typeof fieldPath === "string" &&
+		/^metadata\.(?:uid|name|namespace)$/.test(fieldPath) && !Object.keys(other).length);
+	return { apiVersion, fieldPath };
+}
+
 /** Bind the effective command, immutable image, role and mounted startup inputs. */
 export function sessionRecoveryWriterConfigurationV1(
 	component: Component,
 	specification: unknown,
-	readSecret: (name: string) => unknown,
+	readConfiguration: ReadConfiguration,
 ): WriterConfiguration {
 	const spec = loose(specification);
 	const runtime = loose(spec.containers?.find((entry: any) => entry.name === component));
 	assert(typeof runtime.image === "string" && /@sha256:[a-f0-9]{64}$/.test(runtime.image));
-	assert(!runtime.envFrom?.length);
 	const role = component === "platform-api" ? "api" : "worker";
-	const name = role + "-configuration";
-	const reference = loose(spec.volumes?.find((item: any) => item.name === name)?.secret);
-	assert(!reference.optional && !reference.items && /^[a-z0-9][a-z0-9-]{0,252}$/.test(reference.secretName));
-	assert.equal(configurationMount(spec, role).name, reference.secretName);
-	const secret = loose(readSecret(reference.secretName));
-	assert(secret.kind === "Secret" && secret.metadata?.name === reference.secretName &&
-		(!secret.metadata?.namespace || secret.metadata.namespace === namespace) &&
-		secret.immutable === true && typeof secret.data?.["configuration.mjs"] === "string");
+	const primaryName = configurationMount(spec, role).name;
+	const configuration = (kind: ConfigurationKind, name: string) => {
+		assert(typeof name === "string" && /^[a-z0-9][a-z0-9.-]{0,252}$/.test(name));
+		const source = loose(readConfiguration(name, kind));
+		assert(source.kind === kind && source.metadata?.name === name &&
+			(!source.metadata?.namespace || source.metadata.namespace === namespace) &&
+			source.immutable === true);
+		return source;
+	};
+	const primary = configuration("Secret", primaryName);
+	assert(typeof primary.data?.["configuration.mjs"] === "string");
+	const valueFrom = (input: unknown) => {
+		const ref = loose(input);
+		assert.equal(Object.keys(ref).length, 1);
+		if (ref.fieldRef) return { fieldRef: fieldReference(ref.fieldRef) };
+		const { kind, reference } = ref.secretKeyRef
+			? { kind: "Secret" as const, reference: ref.secretKeyRef }
+			: { kind: "ConfigMap" as const, reference: ref.configMapKeyRef };
+		const { name, key, optional = false } = loose(reference);
+		assert(!optional && typeof key === "string");
+		const data = configuration(kind, name).data?.[key];
+		assert(typeof data === "string");
+		return { kind, name, key, contentSha256: sha(data) };
+	};
+	const mount = (raw: any) => {
+		const volume = loose(spec.volumes?.find((item: any) => item.name === raw.name));
+		const { mountPath, readOnly = false, subPath = "", subPathExpr = "", mountPropagation = "None" } = raw;
+		assert(typeof mountPath === "string" && mountPath.startsWith("/") && !subPathExpr && mountPropagation === "None");
+		// The kubelet injects this volume after rendering. Its identity is the
+		// already-bound ServiceAccount, not the rotating token.
+		if (/^kube-api-access-[a-z0-9]+$/.test(raw.name) && mountPath === "/var/run/secrets/kubernetes.io/serviceaccount") {
+			assert(readOnly && !subPath && Array.isArray(volume.projected?.sources));
+			const [token, ca, namespaceFile, ...extra] = volume.projected.sources;
+			assert(!extra.length && token?.serviceAccountToken?.path === "token" &&
+				ca?.configMap?.name === "kube-root-ca.crt" &&
+				namespaceFile?.downwardAPI?.items?.length === 1 &&
+				fieldReference(namespaceFile.downwardAPI.items[0].fieldRef).fieldPath === "metadata.namespace");
+			return undefined;
+		}
+		if (volume.emptyDir) return { mountPath, readOnly, subPath, emptyDir: volume.emptyDir };
+		const kind = volume.secret ? "Secret" : "ConfigMap";
+		const sourceRef = loose(volume.secret ?? volume.configMap);
+		const { secretName, name, items, optional = false, defaultMode = 420, ...other } = sourceRef;
+		assert(!optional && !Object.keys(other).length);
+		const sourceName = kind === "Secret" ? secretName : name;
+		const source = configuration(kind, sourceName);
+		const data = { ...source.binaryData, ...source.data };
+		if (kind === "Secret" && sourceName === primaryName) {
+			delete data["session-compute-recovery.json"];
+			delete data["session-compute-recovery.sha256"];
+		}
+		const files = items ? items.map(({ key, path, mode = defaultMode }: any) => {
+			assert(typeof data[key] === "string");
+			return { path, mode, contentSha256: sha(data[key]) };
+		}) : Object.entries(data).map(([path, content]) => ({ path, mode: defaultMode, contentSha256: sha(content) }));
+		return { mountPath, readOnly, subPath, kind, files: files.sort((a: any, b: any) => a.path.localeCompare(b.path)) };
+	};
+	const effective = (container: any) => {
+		assert(!container.envFrom?.length);
+		const environment = (container.env ?? []).map((entry: any) => {
+			const { name, value, valueFrom: source, ...other } = loose(entry);
+			assert(typeof name === "string" && !Object.keys(other).length);
+			if (source) {
+				assert(value === undefined);
+				return { name, valueFrom: valueFrom(source) };
+			}
+			assert(value === undefined || typeof value === "string");
+			return { name, value: value ?? "" };
+		});
+		return {
+			image: container.image,
+			command: container.command ?? [],
+			args: container.args ?? [],
+			workingDir: container.workingDir ?? "",
+			env: environment,
+			mounts: (container.volumeMounts ?? []).map(mount).filter(Boolean)
+				.sort((a: any, b: any) => a.mountPath.localeCompare(b.mountPath)),
+		};
+	};
+	assert(!spec.serviceAccount || !spec.serviceAccountName || spec.serviceAccountName === spec.serviceAccount);
 	return {
 		component,
-		sha256: sha({
-			image: runtime.image,
-			command: runtime.command ?? [],
-			args: runtime.args ?? [],
-			workingDir: runtime.workingDir ?? "",
-			env: runtime.env ?? [],
-			serviceAccount: spec.serviceAccountName ?? "default",
-			configurationMounts: runtime.volumeMounts
-				.filter((volume: any) => volume.name === name)
-				.sort((left: any, right: any) => left.mountPath.localeCompare(right.mountPath)),
-			startupFiles: Object.entries(secret.data)
-				.filter(([file]) => file !== "session-compute-recovery.json" && file !== "session-compute-recovery.sha256")
-				.sort(([left], [right]) => left.localeCompare(right)),
-		}),
+		sha256: sha(stable({
+			runtime: effective(runtime),
+			init: (spec.initContainers ?? []).map(effective),
+			serviceAccount: spec.serviceAccountName ?? spec.serviceAccount ?? "default",
+		})),
 	};
 }
 
 function renderedWriter(
 	resources: readonly unknown[],
 	component: Component,
+	readExternal?: ReadConfiguration,
 ) {
 	const workload = component === "platform-api" ? "agent-infra-api" : "agent-infra-worker";
 	const objects = resources.map(loose);
 	const [deployment, ...other] = objects.filter((item) => item.kind === "Deployment" && item.metadata?.name === workload);
 	assert(deployment && other.length === 0);
 	const spec = deployment.spec?.template?.spec;
-	const readSecret = (name: string) => {
-		const [secret, ...others] = objects.filter((item) => item.kind === "Secret" && item.metadata?.name === name);
-		assert(secret && others.length === 0);
-		return secret;
+	const readConfiguration: ReadConfiguration = (name, kind) => {
+		const [resource, ...others] = objects.filter((item) => item.kind === kind && item.metadata?.name === name
+			&& (!item.metadata?.namespace || item.metadata.namespace === namespace));
+		assert(others.length === 0);
+		return resource ?? readExternal?.(name, kind);
 	};
-	return { spec, readSecret };
+	return { spec, readConfiguration };
 }
 
-function renderWriters(resources: readonly unknown[]) {
+function renderWriters(resources: readonly unknown[], readExternal: ReadConfiguration) {
 	return components.map((component) => {
-		const { spec, readSecret } = renderedWriter(resources, component);
-		return sessionRecoveryWriterConfigurationV1(component, spec, readSecret);
+		const { spec, readConfiguration } = renderedWriter(resources, component, readExternal);
+		return sessionRecoveryWriterConfigurationV1(component, spec, readConfiguration);
 	});
 }
 
@@ -141,6 +223,7 @@ export function readSessionRecoveryRenderedWritersV1(
 	release: SourceRelease,
 	bindings: readonly SessionRecoveryBindingV1[],
 	effectiveWorkerPolicy: Parameters<typeof assertWorkerCapacityPolicy>[0],
+	readExternal?: ReadConfiguration,
 ) {
 	const rendered = sessionRecoveryDeployment(manifest, namespace);
 	assert(rendered);
@@ -151,8 +234,8 @@ export function readSessionRecoveryRenderedWritersV1(
 	const selectedHash = workloadResourceConfigurationHashV1(declared);
 	assertWorkerCapacityPolicy(effectiveWorkerPolicy, declared, selectedHash);
 	return components.map((component) => {
-		const { spec, readSecret } = renderedWriter(rendered.documents, component);
-		const configuration = sessionRecoveryWriterConfigurationV1(component, spec, readSecret);
+		const { spec, readConfiguration } = renderedWriter(rendered.documents, component, readExternal);
+		const configuration = sessionRecoveryWriterConfigurationV1(component, spec, readConfiguration);
 		const role = component === "platform-api" ? "api" : "worker";
 		const ref = spec.volumes.find((item: any) => item.name === role + "-configuration")?.secret?.secretName;
 		const runtime = spec.containers.find((entry: any) => entry.name === component);
@@ -163,7 +246,7 @@ export function readSessionRecoveryRenderedWritersV1(
 		const mounts = runtime.volumeMounts.filter((item: any) => item.mountPath === defaults);
 		assert(mounts.length === 1 && mounts[0].name === role + "-configuration" &&
 			mounts[0].readOnly === true && !mounts[0].subPath && !mounts[0].subPathExpr);
-		const bytes = readSecret(ref).data["session-reserves.json"];
+		const bytes = loose(readConfiguration(ref, "Secret")).data["session-reserves.json"];
 		// Without the explicit immutable file the startup module can choose the
 		// reserve policy on its own. That writer cannot be excluded.
 		assert(typeof bytes === "string");
@@ -219,6 +302,17 @@ export async function readSessionRecoveryWriterReadbackV1(input: {
 		return list.items.map(loose).sort((left: any, right: any) => String(left.metadata?.uid).localeCompare(String(right.metadata?.uid)));
 	};
 	const rows = collect();
+	const dependencies = new Map<string, { kind: ConfigurationKind; name: string; digest: string }>();
+	const readConfiguration: ReadConfiguration = (name, kind) => {
+		const source = read(["get", kind.toLowerCase(), name, "-o", "json"]);
+		assert(typeof source.metadata?.uid === "string" && typeof source.metadata?.resourceVersion === "string");
+		const digest = sha(stable([source.metadata.uid, source.metadata.resourceVersion, source.immutable, source.data, source.binaryData]));
+		const key = kind + "/" + name;
+		const previous = dependencies.get(key);
+		if (previous) assert.equal(previous.digest, digest);
+		dependencies.set(key, { kind, name, digest });
+		return source;
+	};
 	const deployments = components.map((component) => {
 		const name = component === "platform-api" ? "agent-infra-api" : "agent-infra-worker";
 		const deployments = rows.filter((row: any) => row.kind === "Deployment" && row.metadata?.name === name && row.metadata?.labels?.["app.kubernetes.io/component"] === component);
@@ -242,18 +336,30 @@ export async function readSessionRecoveryWriterReadbackV1(input: {
 			assert(kind === "Deployment" && row === deployment);
 		}
 		const spec = kind === "Pod" ? row.spec : row.spec?.template?.spec;
-		live.push(sessionRecoveryWriterConfigurationV1(component, spec, (name) => read(["get", "secret", name, "-o", "json"])));
+		live.push(sessionRecoveryWriterConfigurationV1(component, spec, (name, kind) => {
+			const source = loose(readConfiguration(name, kind));
+			if (row.kind === "Pod") {
+				const podCreated = Date.parse(metadata.creationTimestamp);
+				const sourceCreated = Date.parse(source.metadata.creationTimestamp);
+				assert(Number.isFinite(podCreated) && Number.isFinite(sourceCreated) && sourceCreated < podCreated);
+			}
+			return source;
+		}));
 	}
+	const target = renderWriters(input.target, readConfiguration);
+	const atomicPeer = renderWriters(input.atomicPeer, readConfiguration);
+	for (const { name, kind } of dependencies.values()) readConfiguration(name, kind);
 	assert.deepEqual(await readInstallation(), install);
 	const boundary = (items: any[]) => items.map((row) => [row.metadata.uid, row.metadata.resourceVersion]);
 	assert.deepEqual(boundary(collect()), boundary(rows));
 	const writerReadback = SessionRecoveryWriterReadbackV1Schema.parse({
 		observedAt: new Date().toISOString(),
-		boundarySha256: sha(boundary(rows)),
+		boundarySha256: sha([boundary(rows), [...dependencies.values()].sort((a, b) =>
+			(a.kind + "/" + a.name).localeCompare(b.kind + "/" + b.name))]),
 		...install,
 		live: [...new Map(live.map((row) => [row.component + row.sha256, row])).values()],
-		target: renderWriters(input.target),
-		atomicPeer: renderWriters(input.atomicPeer),
+		target,
+		atomicPeer,
 	});
 	return {
 		writerReadback,

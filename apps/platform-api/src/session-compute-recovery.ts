@@ -53,7 +53,7 @@ async function readBody(request: Request) {
 		const part = await stream.read();
 		if (part.done) break;
 		length += part.value.length;
-		if (length > 16_384) {
+		if (length > 32_768) {
 			void stream.cancel().catch(() => {});
 			throw new RecoveryDenied();
 		}
@@ -247,7 +247,7 @@ export function createSessionComputeRecoveryAppV1(
 					writers: verifyWriterReadback(query, scope.writers),
 				};
 			};
-			const [before] = await Promise.all([
+			const [before, finalPlan] = await Promise.all([
 				read(),
 				verifyNativeRecoveryPlan(query, checkRunId, signal, fetchMetadata),
 			]);
@@ -265,7 +265,7 @@ export function createSessionComputeRecoveryAppV1(
 			)
 				throw new Error("RECOVERY_READBACK_DRIFTED");
 
-			return context.json({
+			const projection = {
 				schemaVersion: 1,
 				requestSha256,
 				configurationSha256: digest(
@@ -279,7 +279,20 @@ export function createSessionComputeRecoveryAppV1(
 					}),
 				),
 				...snapshot,
-			});
+			};
+			if (
+				finalPlan &&
+				(finalPlan.projection.configurationSha256 !==
+					projection.configurationSha256 ||
+					finalPlan.projection.observationSha256 !==
+						projection.observationSha256 ||
+					!isDeepStrictEqual(
+						finalPlan.projection.bindings,
+						projection.bindings,
+					))
+			)
+				throw new Error("RECOVERY_PLAN_DRIFTED");
+			return context.json(projection);
 		} catch (error) {
 			return context.json(
 				{ schemaVersion: 1, code: "SESSION_COMPUTE_RECOVERY_UNAVAILABLE" },
