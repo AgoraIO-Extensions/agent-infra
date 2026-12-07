@@ -11,7 +11,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { createConnection } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -23,6 +23,7 @@ import {
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
 import { readQualificationScope } from "../deploy/ack/isolated-recovery-qualification.ts";
+import { preflightLocalPort } from "../deploy/ack/template-model-preflight.mjs";
 import {
 	fixtureAdmissionDenial,
 	fixtureAdmits,
@@ -548,6 +549,7 @@ function maintenanceFixture(
 					...options,
 					env: {
 						...options.env,
+						AGENT_INFRA_PREFLIGHT_PORT: String(recoveryWindow.forwardPort),
 						KUBECACHEDIR: join(directory, "kube-cache"),
 						PATH: process.env.PATH,
 						TMPDIR: nativeTemp,
@@ -1272,6 +1274,41 @@ test("the protected maintenance entry distinguishes a recovery candidate from th
 	assert.deepEqual(fixture.writes, []);
 });
 
+async function availableFixtureForwardPort(preferred = preflightLocalPort()) {
+	for (let offset = 0; offset < 1000; offset++) {
+		const port = 35000 + ((preferred - 35000 + offset) % 1000);
+		const probe = createServer();
+		probe.listen(port, "127.0.0.1");
+		try {
+			await once(probe, "listening");
+		} catch (error) {
+			if (error.code !== "EADDRINUSE") throw error;
+			continue;
+		}
+		// Release the probe before the native kubectl binds this port.
+		await new Promise((resolve) => probe.close(resolve));
+		return port;
+	}
+	throw new Error("FIXTURE_NO_AVAILABLE_FORWARD_PORT");
+}
+
+test("the maintenance fixture skips occupied IPv4 ports and releases its probe", async (t) => {
+	const preferred = await availableFixtureForwardPort();
+	const occupied = createServer();
+	t.after(() => new Promise((resolve) => occupied.close(resolve)));
+	occupied.listen(preferred, "127.0.0.1");
+	await once(occupied, "listening");
+
+	const selected = await availableFixtureForwardPort(preferred);
+	assert.notEqual(selected, preferred);
+	assert(occupied.listening);
+
+	const forwarded = createServer();
+	t.after(() => new Promise((resolve) => forwarded.close(resolve)));
+	forwarded.listen(selected, "127.0.0.1");
+	await once(forwarded, "listening");
+});
+
 async function resetFixturePortForward(port, name, signal) {
 	const socket = createConnection(port, "127.0.0.1");
 	try {
@@ -1345,6 +1382,7 @@ for (const mode of [
 			t.skip("kubectl is unavailable");
 			return;
 		}
+		const forwardPort = await availableFixtureForwardPort();
 		const owner = "93a7edb2-f14a-488a-a214-a775c5dd2888";
 		const scope = {
 			schemaVersion: 1,
@@ -1458,6 +1496,7 @@ for (const mode of [
 		)
 			t.mock.method(Date, "now", () => clock ?? actualNow());
 		const recoveryWindow = {
+			forwardPort,
 			scope,
 			mode,
 			run:
