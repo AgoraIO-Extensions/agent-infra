@@ -5060,6 +5060,8 @@ for (const outcome of [
 	"adopted-old",
 	"adopted-original-api",
 	"adopted-independent-intent",
+	"adopted-follow-up",
+	"follow-up-before-catalog-drift",
 	"independent-original-drift",
 	"after-helm-receipt-drift",
 	"before-catalog-receipt-drift",
@@ -5080,15 +5082,29 @@ for (const outcome of [
 	}, async (t) => {
 		const { f, namespace, trusted, entry, activeImage, sourceBytes } =
 			await recoveryFixture(t);
-		const independent = [
-			"adopted-independent-intent",
-			"independent-original-drift",
-			"after-helm-receipt-drift",
-			"before-catalog-receipt-drift",
+		const followUp = [
+			"adopted-follow-up",
+			"follow-up-before-catalog-drift",
 		].includes(outcome);
+		const beforeCatalogDrift = [
+			"before-catalog-receipt-drift",
+			"follow-up-before-catalog-drift",
+		].includes(outcome);
+		const selectedKey = followUp
+			? "recovery-follow-up.json"
+			: "recovery-intent.json";
+		const independent =
+			followUp ||
+			[
+				"adopted-independent-intent",
+				"independent-original-drift",
+				"after-helm-receipt-drift",
+				"before-catalog-receipt-drift",
+			].includes(outcome);
 		const initialSlot = f.cluster.get(`secret/${candidateReceiptName}`);
 		let originalReceipt;
 		let selectedReceipt;
+		let priorIntentReceipt;
 		let approvedIntent;
 		if (independent) {
 			const passed = JSON.parse(
@@ -5123,13 +5139,42 @@ for (const outcome of [
 				scopeOwner: passed.binding.qualificationScope.owner,
 				scopeSha256: passed.binding.qualificationScope.sha256,
 			};
+			if (followUp) {
+				const prior = {
+					schemaVersion: 1,
+					status: "claimed",
+					binding: {
+						...passed.binding,
+						operation: { run: "985", attempt: "1" },
+						intent: approvedIntent,
+					},
+				};
+				priorIntentReceipt = Buffer.from(JSON.stringify(prior) + "\n").toString(
+					"base64",
+				);
+				passed.binding.qualificationScope = {
+					owner: "8da8f0e0-49de-45a5-9a4c-3ed73a1ee236",
+					sha256: "c".repeat(64),
+				};
+				approvedIntent = {
+					...approvedIntent,
+					schemaVersion: 2,
+					previousIntentOperation: "985/1",
+					previousIntentSha256: createHash("sha256")
+						.update(priorIntentReceipt)
+						.digest("hex"),
+					scopeOwner: passed.binding.qualificationScope.owner,
+					scopeSha256: passed.binding.qualificationScope.sha256,
+				};
+			}
 			passed.binding.intent = approvedIntent;
 			selectedReceipt = Buffer.from(JSON.stringify(passed) + "\n").toString(
 				"base64",
 			);
 			initialSlot.data = {
 				"receipt.json": originalReceipt,
-				"recovery-intent.json": selectedReceipt,
+				...(followUp && { "recovery-intent.json": priorIntentReceipt }),
+				[selectedKey]: selectedReceipt,
 			};
 		}
 		let database;
@@ -5697,15 +5742,13 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		let frozenValidation;
 		const driftCandidate = () => {
 			const slot = f.cluster.get(`secret/${candidateReceiptName}`);
-			const value = JSON.parse(
-				Buffer.from(slot.data["recovery-intent.json"], "base64"),
-			);
+			const value = JSON.parse(Buffer.from(slot.data[selectedKey], "base64"));
 			value.binding.qualificationScope.owner =
 				"be971af4-a882-4ff9-b13b-ddc6c32104e1";
 			value.binding.intent.scopeOwner = value.binding.qualificationScope.owner;
-			slot.data["recovery-intent.json"] = Buffer.from(
-				JSON.stringify(value),
-			).toString("base64");
+			slot.data[selectedKey] = Buffer.from(JSON.stringify(value)).toString(
+				"base64",
+			);
 			slot.metadata.resourceVersion += "drift";
 		};
 		const adoption = {
@@ -5783,14 +5826,13 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				return successor;
 			},
 			afterWrite: (phase) => {
-				if (phase === "activate" && outcome === "before-catalog-receipt-drift")
-					driftCandidate();
+				if (phase === "activate" && beforeCatalogDrift) driftCandidate();
 			},
 		};
 		const planDir = join(directory, "plan");
 		await mkdir(planDir, { mode: 0o700 });
 		await mkdir(adoption.directory, { mode: 0o700 });
-		if (outcome === "adopted-independent-intent") {
+		if (outcome === "adopted-independent-intent" || followUp) {
 			const before = [...order];
 			const status = {
 				request,
@@ -5816,7 +5858,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				"be971af4-a882-4ff9-b13b-ddc6c32104e1";
 			altered.binding.intent.scopeOwner =
 				altered.binding.qualificationScope.owner;
-			initialSlot.data["recovery-intent.json"] = Buffer.from(
+			initialSlot.data[selectedKey] = Buffer.from(
 				JSON.stringify(altered),
 			).toString("base64");
 			await assert.rejects(
@@ -5833,7 +5875,60 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				/ACK_4405_CANDIDATE_INTENT_INVALID/u,
 			);
 			assert.deepEqual(order, before);
-			initialSlot.data["recovery-intent.json"] = selectedReceipt;
+			initialSlot.data[selectedKey] = selectedReceipt;
+			if (followUp) {
+				const planCandidate = (candidateOperation) =>
+					recoverOriginalCodex({
+						...adoption,
+						operation: "plan",
+						executorSource: planExecutorSource,
+						directory: planDir,
+						request: { ...request, candidateOperation },
+					});
+				for (const candidateOperation of ["986/1", "985/1"]) {
+					const historical = await originalCodexRecoveryStatus({
+						...status,
+						request: { ...request, candidateOperation },
+					});
+					assert.equal(historical.candidateStatus, "claimed");
+					assert.equal(historical.submission, "unknown");
+					await assert.rejects(
+						planCandidate(candidateOperation),
+						/ACK_4405_CANDIDATE_UNAVAILABLE/u,
+					);
+				}
+				await assert.rejects(
+					planCandidate("999/1"),
+					/ACK_4405_CANDIDATE_BINDING_INVALID/u,
+				);
+				for (const damage of [
+					(value) => {
+						value.validUntil = Date.now() - 1;
+					},
+					(value) => {
+						value.files.pop();
+					},
+					(value) => {
+						value.files[1].sha256 = "0".repeat(64);
+					},
+				]) {
+					const invalid = JSON.parse(Buffer.from(selectedReceipt, "base64"));
+					damage(invalid);
+					initialSlot.data[selectedKey] = Buffer.from(
+						JSON.stringify(invalid),
+					).toString("base64");
+					await assert.rejects(
+						planCandidate(request.candidateOperation),
+						/ACK_4405_CANDIDATE_(?:FILES_CHANGED|BINDING_INVALID)/u,
+					);
+					await rm(join(planDir, "candidate"), {
+						recursive: true,
+						force: true,
+					});
+				}
+				initialSlot.data[selectedKey] = selectedReceipt;
+				assert.deepEqual(order, before);
+			}
 		}
 		await assert.rejects(
 			recoverOriginalCodex({
@@ -5870,13 +5965,13 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		frozenValidation = frozen.validation;
 		if (independent) {
 			assert.equal(slot.data["receipt.json"], originalReceipt);
-			assert.equal(slot.data["recovery-intent.json"], selectedReceipt);
+			assert.equal(slot.data[selectedKey], selectedReceipt);
 			assert.equal(
 				frozen.receiptSha256,
 				createHash("sha256").update(selectedReceipt).digest("hex"),
 			);
 			const liveSlot = f.cluster.get(`secret/${candidateReceiptName}`);
-			liveSlot.data["recovery-intent.json"] = "invalid candidate";
+			liveSlot.data[selectedKey] = "invalid candidate";
 			const old = await originalCodexRecoveryStatus({
 				request: { ...request, candidateOperation: "986/1" },
 				executorSource: statusExecutorSource,
@@ -5892,7 +5987,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			assert.equal(old.validationRef, undefined);
 			assert.equal(old.successorState, undefined);
 			const newer = JSON.parse(Buffer.from(selectedReceipt, "base64"));
-			liveSlot.data["recovery-intent.json"] = Buffer.from(
+			liveSlot.data[selectedKey] = Buffer.from(
 				JSON.stringify({
 					schemaVersion: 1,
 					status: "claimed",
@@ -5913,7 +6008,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				}),
 				/ACK_4405_ADOPTION_PLAN_DRIFT/u,
 			);
-			liveSlot.data["recovery-intent.json"] = selectedReceipt;
+			liveSlot.data[selectedKey] = selectedReceipt;
 			if (outcome === "independent-original-drift")
 				initialSlot.data["receipt.json"] += "=";
 		}
@@ -6041,7 +6136,8 @@ process.stdout.write(JSON.stringify(result));
 				"web-drift": [/ACK_4405_BASELINE_OBJECT_DRIFT/u, []],
 				"web-reread-drift": [/ACK_4405_BASELINE_OBJECT_DRIFT/u, ["check"]],
 			};
-			const [error, steps] = failures[outcome];
+			const [error, steps] =
+				failures[beforeCatalogDrift ? "before-catalog-receipt-drift" : outcome];
 			await assert.rejects(result, error);
 			assert.deepEqual(order, steps);
 		}
@@ -6068,7 +6164,7 @@ process.stdout.write(JSON.stringify(result));
 			outcome === "tampered-plan-source" ||
 			outcome === "independent-original-drift" ||
 			outcome === "after-helm-receipt-drift" ||
-			outcome === "before-catalog-receipt-drift"
+			beforeCatalogDrift
 		) {
 			await assert.rejects(originalCodexRecoveryStatus(statusInput));
 			return;
@@ -6077,7 +6173,9 @@ process.stdout.write(JSON.stringify(result));
 		if (independent) {
 			const current = get("secret", candidateReceiptName);
 			assert.equal(current.data["receipt.json"], originalReceipt);
-			assert.equal(current.data["recovery-intent.json"], selectedReceipt);
+			assert.equal(current.data[selectedKey], selectedReceipt);
+			if (followUp)
+				assert.equal(current.data["recovery-intent.json"], priorIntentReceipt);
 		}
 		assert.equal(status.planExecutorSource, planExecutorSource);
 		assert.equal(status.statusExecutorSource, statusExecutorSource);

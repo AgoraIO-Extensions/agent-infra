@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import {
 	existsSync,
@@ -21,6 +21,7 @@ import { gzipSync } from "node:zlib";
 import {
 	createPreflightAttemptStore,
 	measurementTupleKey,
+	preflightResultSecret,
 } from "../deploy/ack/preflight-attempts.ts";
 import { unpack } from "../deploy/ack/preflight-results.ts";
 import { recordProtectedLegacyCutover } from "../deploy/ack/production-preflight-cutover.ts";
@@ -400,12 +401,14 @@ function secret() {
 	};
 	let conflictNextPatch = false;
 	let dropNextPatchResponse = false;
-	const request = async (args, input) => {
+	const request = async (args) => {
 		assert.equal(args[2], name);
 		if (args[0] === "get") return JSON.stringify(object);
 		assert.equal(args[0], "patch");
 		await new Promise((resolve) => setImmediate(resolve));
-		const patch = JSON.parse(input);
+		const patch = JSON.parse(
+			readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
+		);
 		if (conflictNextPatch) {
 			conflictNextPatch = false;
 			object.metadata.resourceVersion = String(
@@ -443,6 +446,68 @@ function secret() {
 		},
 	};
 }
+
+test("Linux kubectl locally consumes the complete preflight CAS patch", {
+	skip: process.platform !== "linux" && "requires Linux kubectl",
+}, async (t) => {
+	const kubectl = (args, input) =>
+		spawnSync("kubectl", ["--kubeconfig=/dev/null", ...args], {
+			encoding: "utf8",
+			env: { PATH: process.env.PATH },
+			input,
+			stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+		});
+	const client = kubectl(["version", "--client"]);
+	if (client.error?.code === "ENOENT") {
+		t.skip("kubectl client is unavailable");
+		return;
+	}
+	assert.equal(client.status, 0, client.stderr);
+
+	const directory = mkdtempSync(join(tmpdir(), "preflight-local-client-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const file = join(directory, "secret.json");
+	const retained = Buffer.alloc(128 * 1024, 0x61).toString("base64");
+	writeFileSync(
+		file,
+		JSON.stringify({
+			apiVersion: "v1",
+			kind: "Secret",
+			metadata: {
+				name: preflightResultSecret,
+				uid: "synthetic",
+				resourceVersion: "13",
+			},
+			data: { retained },
+		}),
+	);
+
+	let patchResult;
+	const store = createPreflightAttemptStore((args, input) => {
+		if (args[0] === "get") return readFileSync(file, "utf8");
+		patchResult = kubectl(
+			["patch", "--local", "-f", file, ...args.slice(3, -2), "-o", "json"],
+			input,
+		);
+		if (patchResult.status !== 0) throw new Error("local kubectl patch failed");
+		writeFileSync(file, patchResult.stdout);
+		return patchResult.stdout;
+	});
+	await store
+		.recordLegacyResolution(tuple, {
+			...cutover,
+			outcome: "no-prior-attempt",
+		})
+		.catch((error) => {
+			assert.equal(patchResult?.status, 0, patchResult?.stderr);
+			throw error;
+		});
+	assert.equal((await store.read(tuple)).status, "available");
+	const patched = JSON.parse(readFileSync(file, "utf8"));
+	assert.equal(patched.metadata.uid, "synthetic");
+	assert.equal(patched.metadata.resourceVersion, "13");
+	assert.ok(patched.data.retained === retained);
+});
 
 test("an empty Secret needs legacy reconciliation before either workflow can prepare a measurement", async () => {
 	const { request } = secret();
@@ -1351,6 +1416,7 @@ for (const dropProbeResponse of [false, true])
 		assert.equal(artifact("capacity").terminalStatus, "completed");
 		assert.equal(artifact("capacity").computeInstanceId, "eci-fixture");
 		assert.ok(attempt.submission.cleanup);
+		assert.deepEqual(JSON.parse(readFileSync(state, "utf8")).resources, {});
 
 		const jobDigest = `sha256:${"7".repeat(64)}`;
 		const receiptDigest = `sha256:${"8".repeat(64)}`;
