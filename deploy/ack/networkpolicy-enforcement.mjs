@@ -1915,6 +1915,9 @@ const workerNetworkSources = [
 	"packages/contracts/src/pilot/multi-service.ts",
 	"packages/contracts/src/workload/index.ts",
 	"packages/contracts/src/workload/kubernetes.ts",
+	"packages/platform-core/package.json",
+	"packages/platform-core/tsconfig.json",
+	"packages/platform-core/tsdown.config.ts",
 	"packages/platform-core/src/index.ts",
 	"packages/platform-core/src/workload-reconciliation.ts",
 	"packages/platform-core/src/workload-resource-configuration.ts",
@@ -1925,9 +1928,9 @@ const workerNetworkSources = [
 // plus dependency changes outside the network compiler. Any further caller
 // modification must match exactly before borrowing this equivalence.
 const historicalWorkerNetworkMappings = new Set([
-	"e00c50defc192e86fce1d8aba851d3683377332bed01395fcf68d5be760dccd8", // 0e07b0f8
-	"e6ef7d191dbee3ab2c9009533b4a2b5221a2fc58c01a55b6a9afaaef63694846", // a193b63d
-	"04d6b9b165361adc2ca9ca5f915e3dd7cd04e8732cf3a5966e33a3c383c5c95c", // 0a1e7aca / dbd7deb6
+	"5e4ccf759135dfd73abf154c424627e4ae36493a1f320764b502b9d0a0a7efdc", // 0e07b0f8
+	"ef1219a2eeb956eeab82a5b89473db9e33b6500ece38d213a95a318ac176f7fb", // a193b63d
+	"883ef6dfe2209b9b390a4d2c8ea1035fb771ad7116a54f07571fb363ebca65fe", // 0a1e7aca / dbd7deb6
 ]);
 
 function workerNetworkMapping(git, cwd, ref) {
@@ -2015,10 +2018,10 @@ function publishedWorkerRelease(image) {
 			checkout = join(scratch, "checkout");
 			run(process.execPath, [join(verifier, "deploy/ack/source-checkout.ts"), source.sha, checkout]);
 		}
-		// A library invocation can compare renderers only after proving how the
-		// Worker builds and supplies the single- and multi-service policy inputs.
-		const rendererPaths = ["packages/platform-core/package.json", "packages/platform-core/tsconfig.json", "packages/platform-core/tsdown.config.ts",
-			"packages/platform-core/src/workload-network-policy.ts", "packages/contracts/src/workload/public-network-ranges.ts"];
+		// The package root and its build must already be proven. The confined
+		// invocation compares policy rendering, not package export wiring.
+		const rendererPaths = ["packages/platform-core/src/workload-network-policy.ts",
+			"packages/contracts/src/workload/public-network-ranges.ts"];
 		const blobs = (cwd, ref, paths) => git(cwd, ["rev-parse", ...paths.map(path => ref + ":" + path)]);
 		const sameBlobs = paths => blobs(checkout, source.sha, paths) === blobs(verifier, tree, paths);
 		const proved = { workerMappingMatches: false, rendererMatches: false, publication: undefined };

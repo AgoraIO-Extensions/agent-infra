@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
 	copyFile,
 	cp,
@@ -3328,12 +3329,34 @@ else process.exit(1);`,
 			"\tcompileWorkloadEgressRulesV1,",
 			"\tnetworkPolicyVariantsV1 as compileWorkloadEgressRulesV1,",
 		],
+		[
+			join(verifier, "packages/platform-core/package.json"),
+			'"import": "./dist/index.mjs"',
+			'"import": "./dist/testing.mjs"',
+		],
+		[
+			join(verifier, "packages/platform-core/tsconfig.json"),
+			"../contracts/src/pilot/index.ts",
+			"../contracts/src/pilot/multi-service.ts",
+		],
+		[
+			join(verifier, "packages/platform-core/tsdown.config.ts"),
+			'outDir: "./dist"',
+			'outDir: "./other-dist"',
+		],
 	]) {
 		const source = await readFile(path, "utf8");
 		assert.ok(source.includes(before));
 		await writeFile(path, source.replace(before, after));
 		commit();
-		const changedCall = verify(0, true, { TEST_RENDERER_AVAILABLE: "1" });
+		const mappingRenderLog = join(
+			directory,
+			"renderer-" + changedMappings.length,
+		);
+		const changedCall = verify(0, true, {
+			TEST_RENDERER_AVAILABLE: "1",
+			TEST_DOCKER_LOG: mappingRenderLog,
+		});
 		changedMappings.push({
 			source: path.slice(verifier.length + 1),
 			status: changedCall.status,
@@ -3341,13 +3364,17 @@ else process.exit(1);`,
 				changedCall.status === 2
 					? JSON.parse(changedCall.stderr).stage
 					: undefined,
+			rendererCalled: existsSync(mappingRenderLog),
 		});
-		await assert.rejects(readFile(dockerLog), { code: "ENOENT" });
 		await writeFile(path, source);
 	}
 	assert.deepEqual(
-		changedMappings.map(({ status, stage }) => [status, stage]),
-		changedMappings.map(() => [2, "worker-mapping"]),
+		changedMappings.map(({ status, stage, rendererCalled }) => [
+			status,
+			stage,
+			rendererCalled,
+		]),
+		changedMappings.map(() => [2, "worker-mapping", false]),
 		JSON.stringify(changedMappings),
 	);
 	const compiler = join(verifier, policy);
