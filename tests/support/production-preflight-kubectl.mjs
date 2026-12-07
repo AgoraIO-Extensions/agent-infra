@@ -12,7 +12,8 @@ const { directory, target, job, measured, dropProbeResponse } = JSON.parse(
 );
 const args = process.argv.slice(2);
 const offset = args[4]?.startsWith("--request-timeout=") ? 5 : 4;
-const [command, kind, name] = args.slice(offset);
+const [command, ...operands] = args.slice(offset);
+const [kind, name] = operands;
 const stateFile = join(directory, "kube.json");
 const get = () => JSON.parse(readFileSync(stateFile, "utf8"));
 const save = (state) => writeFileSync(stateFile, JSON.stringify(state));
@@ -148,7 +149,12 @@ if (command === "get" && kind === "namespace") {
 		);
 	}
 } else if (command === "port-forward") {
-	const pod = state.resources[kind.replace(/^pod\//u, "pods/")];
+	const [addressFlag, address, podRef, mapping] = operands;
+	assert.equal(addressFlag, "--address");
+	assert.equal(address, "127.0.0.1");
+	const [localPort, remotePort] = mapping.split(":");
+	assert.equal(remotePort, "3003");
+	const pod = state.resources[podRef.replace(/^pod\//u, "pods/")];
 	const publicKey = pod.spec.containers[0].env.find(
 		(row) => row.name === "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY",
 	).value;
@@ -283,7 +289,9 @@ if (command === "get" && kind === "namespace") {
 				},
 			],
 		});
-	}).listen(Number(name.split(":")[0]), "127.0.0.1");
+	}).listen(Number(localPort), address, () => {
+		reply(`Forwarding from ${address}:${localPort} -> ${remotePort}\n`);
+	});
 } else {
 	throw new Error(`Unsupported isolated fixture command ${command} ${kind}`);
 }
