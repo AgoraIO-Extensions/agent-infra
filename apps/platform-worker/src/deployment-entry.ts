@@ -1520,6 +1520,7 @@ async function createPreparedOwning(
 			workerId: instanceId,
 			signing,
 			directory,
+			archiveUserDirectory: employeeAuthority?.archiveUserDirectory,
 			...(authorizedInstallation
 				? { connectionInstallation: authorizedInstallation }
 				: {}),

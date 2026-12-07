@@ -304,6 +304,7 @@ type ArchiveIntent = {
 	lease_owner: string | null;
 	fence: string;
 	fresh: boolean;
+	lease_expires_at: Date | null;
 	payload: {
 		schemaVersion?: number;
 		itemId: string;
@@ -319,7 +320,7 @@ type ArchiveIntent = {
 
 async function readIntent(tx: Transaction, itemId: string, intentId?: string) {
 	const [intent] = await tx<ArchiveIntent[]>`
-		select id,status,lease_owner,delivery_fence::text as fence,payload,
+		select id,status,lease_owner,delivery_fence::text as fence,payload,lease_expires_at,
 			lease_expires_at > clock_timestamp() as fresh
 		from platform.outbox_items
 		where scope_type=${archiveRecoveryScope} and scope_id=${itemId}
@@ -654,15 +655,6 @@ export async function readBoundArchiveRecovery(
 		boundary.channelId !== execution.channel_id
 	)
 		return undefined;
-	if (
-		!(await archiveIntentAuthorityCurrent(
-			tx,
-			intent.payload.boundary,
-			principal,
-			directory,
-		))
-	)
-		return undefined;
 	const last = await readLatestArchive(tx, claim.executionId, claim.agentId);
 	const binding = last?.binding;
 	if (
@@ -796,7 +788,9 @@ export async function readBoundArchiveRecovery(
 		)
 			return undefined;
 	}
-	if (recovery.preflightFence !== undefined && outbox.status === "failed") {
+	const preflight =
+		recovery.preflightFence !== undefined && outbox.status === "failed";
+	if (preflight) {
 		if (
 			intent.status !== "processing" ||
 			intent.lease_owner !== claim.leaseOwner ||
@@ -809,10 +803,24 @@ export async function readBoundArchiveRecovery(
 			last.archive.revision !== intent.payload.failureRevision
 		)
 			return undefined;
-		const [current] =
-			await tx`select 1 from platform.outbox_items where id=${intent.id} and lease_expires_at>clock_timestamp()`;
-		if (!current) return undefined;
 	} else if (!(await openArchiveRoundMatches(tx, intent, last, state)))
 		return undefined;
+	if (
+		!(await archiveIntentAuthorityCurrent(
+			tx,
+			intent.payload.boundary,
+			principal,
+			directory,
+		))
+	)
+		return undefined;
+	// Both lease rows are already locked. Check the clock without another table read.
+	const leaseExpiresAt = preflight
+		? intent.lease_expires_at
+		: outbox.lease_expires_at;
+	const [lease] = await tx<{ active: boolean | null }[]>`
+		select ${leaseExpiresAt}::timestamptz > clock_timestamp() as active
+	`;
+	if (!lease?.active) return undefined;
 	return { intent, last, priorBinding };
 }

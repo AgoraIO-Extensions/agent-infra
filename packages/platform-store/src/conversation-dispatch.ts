@@ -139,6 +139,7 @@ export interface PostgresConversationDispatchOptionsV1 {
 	readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 	readonly sandboxPolicy?: SessionSandboxWorkerPolicyV1;
 	readonly userDirectory?: TaskUserDirectoryV1;
+	readonly archiveUserDirectory?: TaskUserDirectoryV1;
 	readonly databaseUrl: string;
 }
 
@@ -205,6 +206,7 @@ export class PostgresConversationDispatchStoreV1
 	readonly #evaluationPolicy: EvaluationCurrentPolicyReaderV1 | undefined;
 	readonly #client: Client;
 	readonly #userDirectory: TaskUserDirectoryV1 | undefined;
+	readonly #archiveUserDirectory: TaskUserDirectoryV1 | undefined;
 	readonly #sandboxPolicy: SessionSandboxWorkerPolicyV1 | undefined;
 	readonly #maximumWaitingTasksPerAgent: number | undefined;
 	readonly #archiveReadinessVersion: 2 | undefined;
@@ -214,6 +216,7 @@ export class PostgresConversationDispatchStoreV1
 			throw new TypeError("Conversation dispatch Store options are invalid");
 		}
 		this.#userDirectory = options.userDirectory;
+		this.#archiveUserDirectory = options.archiveUserDirectory;
 		this.#archiveReadinessVersion = options.archiveReadinessVersion;
 		this.#maximumWaitingTasksPerAgent = options.maximumWaitingTasksPerAgent;
 		this.#evaluationPolicy = options.evaluationPolicy;
@@ -544,7 +547,7 @@ export class PostgresConversationDispatchStoreV1
 					tx,
 					state,
 					claim,
-					this.#userDirectory,
+					this.#archiveUserDirectory,
 					input.proof,
 				));
 			if (verified && state) {
@@ -594,15 +597,6 @@ export class PostgresConversationDispatchStoreV1
 							targetUnavailable: false,
 						} as unknown as Parameters<typeof tx.json>[0])})
 				`;
-				if (
-					!(await archiveIntentAuthorityCurrent(
-						tx,
-						verified.intent.payload.boundary,
-						executionPrincipalProjection(state.execution),
-						this.#userDirectory,
-					))
-				)
-					throw new StaleDispatchLease();
 				const rows = await tx`
 					update platform.outbox_items set status='pending', available_at=clock_timestamp(),
 						payload=payload || jsonb_build_object('archiveRecoveryIntentId',${recovery.intentId}::text,'archiveReadinessVersion',2),
@@ -632,6 +626,17 @@ export class PostgresConversationDispatchStoreV1
 				returning id
 			`;
 			if (!settled) throw new StaleDispatchLease();
+			if (
+				verified &&
+				state &&
+				!(await archiveIntentAuthorityCurrent(
+					tx,
+					verified.intent.payload.boundary,
+					executionPrincipalProjection(state.execution),
+					this.#archiveUserDirectory,
+				))
+			)
+				throw new StaleDispatchLease();
 		});
 		return committed && reopened;
 	}
@@ -654,17 +659,7 @@ export class PostgresConversationDispatchStoreV1
 					claim.archiveRecovery?.preflightFence !== undefined
 						? await this.#archivePreflightState(transaction, claim)
 						: await ownedState(transaction, claim, true);
-				if (
-					!state ||
-					(claim.archiveRecovery &&
-						!(await readBoundArchiveRecovery(
-							transaction,
-							state,
-							claim,
-							this.#userDirectory,
-						)))
-				)
-					return null;
+				if (!state) return null;
 				const payload = exactPayload(state.outbox.payload, claim.operation);
 				if (!payload) return null;
 				const [checkpoint] = await transaction<
@@ -719,7 +714,7 @@ export class PostgresConversationDispatchStoreV1
 						claim.executionStatus === "processing" ||
 						claim.executionStatus === "unknown" ||
 						claim.metadataRecovery !== undefined);
-				return {
+				const runtimeState = {
 					...(state.execution.registered_host_pod_uid &&
 					state.execution.registered_session_pod_uid
 						? {
@@ -779,6 +774,18 @@ export class PostgresConversationDispatchStoreV1
 							}
 						: {}),
 				};
+				// Status, event and ACK sends use this final read after route waits.
+				if (
+					claim.archiveRecovery &&
+					!(await readBoundArchiveRecovery(
+						transaction,
+						state,
+						claim,
+						this.#archiveUserDirectory,
+					))
+				)
+					return null;
+				return runtimeState;
 			}),
 		);
 	}
@@ -2294,7 +2301,7 @@ export class PostgresConversationDispatchStoreV1
 								tx,
 								state,
 								claim,
-								this.#userDirectory,
+								this.#archiveUserDirectory,
 								input.archiveTarget,
 							)
 						: undefined;
@@ -2339,6 +2346,7 @@ export class PostgresConversationDispatchStoreV1
 					completed &&
 					(committedAckBeforeDeadline ||
 						(input.complete &&
+							(!claim.archiveRecovery || currentRecovery !== undefined) &&
 							(!previous || clock.now < previous.deadlineAtMs)));
 				const sourceFacts = {
 					terminalSourceVerified: binding.terminalSourceRef !== null,
@@ -2420,16 +2428,6 @@ export class PostgresConversationDispatchStoreV1
 					written = true;
 				}
 				if (changed && !written) throw new StaleDispatchLease();
-				if (
-					currentRecovery &&
-					!(await archiveIntentAuthorityCurrent(
-						tx,
-						currentRecovery.intent.payload.boundary,
-						executionPrincipalProjection(state.execution),
-						this.#userDirectory,
-					))
-				)
-					throw new StaleDispatchLease();
 				const status = archive.status;
 				if (status === "unavailable" || status === "complete") {
 					if (claim.archiveRecovery)
@@ -2447,6 +2445,18 @@ export class PostgresConversationDispatchStoreV1
 							: undefined,
 					);
 				}
+				// An ACK already committed in an earlier transaction can settle the
+				// round on restart. Accepting new progress still needs current authority.
+				if (
+					currentRecovery &&
+					!(await archiveIntentAuthorityCurrent(
+						tx,
+						currentRecovery.intent.payload.boundary,
+						executionPrincipalProjection(state.execution),
+						this.#archiveUserDirectory,
+					))
+				)
+					throw new StaleDispatchLease();
 				return {
 					status,
 					terminalSourceVerified: sourceFacts.terminalSourceVerified,

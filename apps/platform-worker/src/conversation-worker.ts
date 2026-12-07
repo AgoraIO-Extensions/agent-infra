@@ -70,6 +70,8 @@ export interface PlatformConversationWorkerOptionsV2
 		| "resolveCurrentApiUseGrant"
 	> {
 	readonly databaseUrl: string;
+	/** Only the explicit original Turn archive uses independent directory reads. */
+	readonly archiveUserDirectory?: ConversationRuntimeOptionsV2["directory"];
 	readonly externalServiceDecryptor?: import("@agent-infra/platform-core").SecretActivationDecryptorPortV1;
 	readonly maximumWaitingTasksPerAgent?: number;
 	/** Default off: the acceptance window that enables reading Host safety evidence. */
@@ -333,6 +335,7 @@ export function createPlatformConversationWorkerV2(
 		databaseUrl: options.databaseUrl,
 		archiveReadinessVersion: 2,
 		userDirectory: options.directory,
+		archiveUserDirectory: options.archiveUserDirectory,
 		evaluationPolicy: options.evaluationPolicy,
 		sandboxPolicy: options.sandboxPolicy,
 		maximumWaitingTasksPerAgent: options.maximumWaitingTasksPerAgent,
@@ -346,7 +349,7 @@ export function createPlatformConversationWorkerV2(
 	});
 	const transaction = new PostgresConversationEventTransactionV1({
 		databaseUrl: options.databaseUrl,
-		userDirectory: options.directory,
+		archiveUserDirectory: options.archiveUserDirectory,
 	});
 	// Spec §18.5.1: a deployment-injected, default-off acceptance window. An invalid document
 	// keeps evidence off with one fixed code and never stops the Worker. The evidence records

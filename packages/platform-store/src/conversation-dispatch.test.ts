@@ -14480,26 +14480,27 @@ describe("terminal original Turn control authority (#4266)", () => {
 				archiveRecoveryWriteEnabled: false,
 			});
 			let directoryActive = true;
-			const userDirectory = {
-				async resolveUser(userId: string) {
-					return {
-						schemaVersion: 1 as const,
-						userId,
-						accountStatus: directoryActive
-							? ("active" as const)
-							: ("disabled" as const),
-						organizationIds: [],
-						authorizationRevision: "identity-dispatch",
-					};
-				},
+			const taskUser = (userId: string, active: boolean) => ({
+				schemaVersion: 1 as const,
+				userId,
+				accountStatus: active ? ("active" as const) : ("disabled" as const),
+				organizationIds: [],
+				authorizationRevision: "identity-dispatch",
+			});
+			const archiveUserDirectory = {
+				resolveUser: async (userId: string) =>
+					taskUser(userId, directoryActive),
 			};
 			const eventsTransaction = new PostgresConversationEventTransactionV1({
 				databaseUrl,
-				userDirectory,
+				archiveUserDirectory,
 			});
 			const store = new PostgresConversationDispatchStoreV1({
 				databaseUrl,
-				userDirectory,
+				userDirectory: {
+					resolveUser: async (userId) => taskUser(userId, true),
+				},
+				archiveUserDirectory,
 				archiveReadinessVersion: 2,
 			});
 			const legacyWorker = new PostgresConversationDispatchStoreV1({
@@ -14875,6 +14876,35 @@ describe("terminal original Turn control authority (#4266)", () => {
 					await client`drop trigger block_recovery_audit on platform.audit_events`;
 					await client`drop function platform.block_recovery_audit()`;
 				}
+				// The final outbox UPDATE waits even though its row was already
+				// locked. Revocation after that wait starts rolls back both writes.
+				let waitingReopen: Promise<boolean> | undefined;
+				await client.begin(async (blocker) => {
+					const [owner] = await blocker`select pg_backend_pid() as pid`;
+					await blocker`lock table platform.outbox_items in share mode`;
+					waitingReopen = store.settleArchiveRecoveryProof({
+						claim: lease.claim,
+						proof: archiveTarget,
+						budgetMs: 10_000,
+					});
+					void waitingReopen.catch(() => undefined);
+					await expect
+						.poll(
+							async () =>
+								(
+									await client`select 1 from pg_stat_activity
+									where ${owner?.pid} = any(pg_blocking_pids(pid))
+									and query like '%update platform.outbox_items set status=''pending''%'`
+								).length,
+							{ timeout: 2000, interval: 10 },
+						)
+						.toBeGreaterThan(0);
+					directoryActive = false;
+				});
+				await expect(waitingReopen).resolves.toBe(false);
+				expect(await observe()).toEqual(history);
+				expect((await dispatchState(work))?.status).toBe("failed");
+				directoryActive = true;
 				await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second'
 				where id=${scheduled[0]?.recoveryRef ?? ""}`;
 				expect((await run("verify-original")).outcome).toBe("retry");

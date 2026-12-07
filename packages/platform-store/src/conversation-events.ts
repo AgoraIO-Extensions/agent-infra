@@ -115,7 +115,7 @@ interface DispatchLeaseRow {
 
 export interface PostgresConversationEventOptionsV1 {
 	readonly databaseUrl: string;
-	readonly userDirectory?: TaskUserDirectoryV1;
+	readonly archiveUserDirectory?: TaskUserDirectoryV1;
 }
 
 function unavailable(): never {
@@ -906,11 +906,19 @@ async function currentDispatchLease(
 					row.operation === "conversation.turn.regenerate.v1") &&
 				command.deliveryFence === command.dispatchLease.deliveryFence)) &&
 		row.status === "processing" &&
-		(!row.archive_recovery_intent ||
+		(!row.metadata_recovery ||
+			(command.operationMetadataOnly === true &&
+				command.event.type === "execution.operation" &&
+				command.transition === undefined)) &&
+		row.lease_owner === command.dispatchLease.leaseOwner &&
+		safeInteger(row.delivery_fence, 1) ===
+			command.dispatchLease.deliveryFence &&
+		row.lease_active === true &&
+		row.archive_recovery_intent === (lockedArchiveIntent ?? null) &&
+		(!lockedArchiveIntent ||
 			(command.transition === undefined &&
 				row.archive_readiness_v2 === true &&
 				row.execution_id === command.executionId &&
-				row.archive_recovery_intent === lockedArchiveIntent &&
 				command.dispatchLease.archiveTarget !== undefined &&
 				(await revalidateArchiveEvent(
 					transaction,
@@ -920,30 +928,11 @@ async function currentDispatchLease(
 						executionId: command.executionId,
 						sessionGeneration: command.sessionGeneration,
 						deliveryFence: command.deliveryFence,
-						intentId: row.archive_recovery_intent,
+						intentId: lockedArchiveIntent,
 						archiveTarget: command.dispatchLease.archiveTarget,
 					},
 					directory,
-				)))) &&
-		(!row.metadata_recovery ||
-			(command.operationMetadataOnly === true &&
-				command.event.type === "execution.operation" &&
-				command.transition === undefined)) &&
-		row.lease_owner === command.dispatchLease.leaseOwner &&
-		safeInteger(row.delivery_fence, 1) ===
-			command.dispatchLease.deliveryFence &&
-		row.lease_active === true &&
-		(!lockedArchiveIntent ||
-			Boolean(
-				(
-					await transaction`
-			select 1 from platform.outbox_items where id=${row.id} and status='processing'
-				and lease_owner=${command.dispatchLease.leaseOwner}
-				and delivery_fence=${command.dispatchLease.deliveryFence}
-				and lease_expires_at > clock_timestamp()
-		`
-				)[0],
-			))
+				))))
 	);
 }
 
@@ -1003,11 +992,11 @@ export class PostgresConversationEventTransactionV1
 	implements ConversationEventTransactionPortV1
 {
 	readonly #client: ReturnType<typeof postgres>;
-	readonly #directory: TaskUserDirectoryV1 | undefined;
+	readonly #archiveUserDirectory: TaskUserDirectoryV1 | undefined;
 
 	constructor(options: PostgresConversationEventOptionsV1) {
 		this.#client = postgres(options.databaseUrl, { max: 10 });
-		this.#directory = options.userDirectory;
+		this.#archiveUserDirectory = options.archiveUserDirectory;
 	}
 
 	async persistEvent(
@@ -1030,7 +1019,7 @@ export class PostgresConversationEventTransactionV1
 				persistedRequest.command,
 				conversation?.personal === true,
 				lockedArchiveIntent,
-				this.#directory,
+				this.#archiveUserDirectory,
 			);
 			if (lockedArchiveIntent && !leaseCurrent)
 				return refuseEventWithoutCurrentLease(decide);
@@ -1224,7 +1213,7 @@ export class PostgresConversationEventTransactionV1
 					persistedRequest.command,
 					false,
 					lockedArchiveIntent,
-					this.#directory,
+					this.#archiveUserDirectory,
 				))
 			)
 				unavailable();
@@ -1290,7 +1279,7 @@ export class PostgresConversationEventTransactionV1
 				first.command,
 				false,
 				lockedArchiveIntent,
-				this.#directory,
+				this.#archiveUserDirectory,
 			);
 			if (lockedArchiveIntent && !leaseCurrent)
 				return requests.map((_item, index) =>
@@ -1389,7 +1378,7 @@ export class PostgresConversationEventTransactionV1
 					first.command,
 					false,
 					lockedArchiveIntent,
-					this.#directory,
+					this.#archiveUserDirectory,
 				))
 			)
 				unavailable();
