@@ -5,7 +5,15 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	fstatSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	readSync,
+	writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -19,11 +27,13 @@ import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
 	ASK_REASONS,
+	listBlockers,
+	ownedAsks,
+	ownedBy,
 	renderNotices,
 	stateDir,
 	takeNotices,
 	taskCard,
-	userAsks,
 	utcNow,
 } from "./state.mjs";
 
@@ -217,6 +227,32 @@ const rulesChanged = (root, from, to) =>
 	run("git", ["-C", root, "diff", "--name-only", from, to, "--", ...RULE_PATHS])
 		.split("\n")
 		.filter(Boolean);
+const ruleCommits = (root, from, to) =>
+	run("git", [
+		"-C",
+		root,
+		"log",
+		"--format=%s",
+		`${from}..${to}`,
+		"--",
+		...RULE_PATHS,
+	])
+		.split("\n")
+		.filter(Boolean);
+const LISTED_COMMITS = 5;
+
+// The announcement names the files and the commits that changed them, so a
+// session rereads the parts that matter to its current step.
+function rulesNotice(before, after, files, subjects) {
+	const listed = subjects.slice(0, LISTED_COMMITS).join("；");
+	const more =
+		subjects.length > LISTED_COMMITS ? ` 等 ${subjects.length} 个` : "";
+	return [
+		`规则已更新（${before.slice(0, 9)} → ${after.slice(0, 9)}）：${files.join("、")}。`,
+		subjects.length ? `改动的提交：${listed}${more}。` : "",
+		"继续之前重读其中与当前步骤相关的部分，按新规则处理。",
+	].join("");
+}
 
 // refreshRules() keeps a long-running main session on the current rules: at
 // most every 10 minutes it fast-forwards a clean detached checkout (with
@@ -234,6 +270,7 @@ export function refreshRules(
 			}),
 		head = headOf,
 		changed = rulesChanged,
+		commits = ruleCommits,
 	} = {},
 ) {
 	const folder = join(dir, "refresh");
@@ -273,9 +310,14 @@ export function refreshRules(
 		}
 		const files = changed(root, before, after);
 		save({ head: after });
-		return files.length
-			? `规则已更新（${before.slice(0, 9)} → ${after.slice(0, 9)}）：${files.join("、")}。继续之前先重读这些文件，按新规则处理。`
-			: "";
+		if (!files.length) return "";
+		let subjects = [];
+		try {
+			subjects = commits(root, before, after);
+		} catch {
+			subjects = [];
+		}
+		return rulesNotice(before, after, files, subjects);
 	} catch {
 		return "";
 	}
@@ -295,17 +337,100 @@ export function asksUser(text) {
 	return false;
 }
 
+// Codex's question tool shows the question in the thread itself, so a turn
+// that called it is not waiting silently.
+const QUESTION_TOOL = /^request_user_input/;
+const TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024;
+
+function readTail(path, bytes = TRANSCRIPT_TAIL_BYTES) {
+	const fd = openSync(path, "r");
+	try {
+		const size = fstatSync(fd).size;
+		const length = Math.min(size, bytes);
+		const buffer = Buffer.alloc(length);
+		readSync(fd, buffer, 0, length, size - length);
+		return buffer.toString("utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+// askedInTurn() tells whether the turn that is stopping called the question
+// tool. It reads the transcript backwards to the start of that turn; without a
+// readable transcript it answers no, so the reminder stays.
+export function askedInTurn(payload) {
+	const path = payload?.transcript_path;
+	if (typeof path !== "string" || !path.endsWith(".jsonl")) return false;
+	let lines;
+	try {
+		lines = readTail(path).split("\n");
+	} catch {
+		return false;
+	}
+	for (let index = lines.length - 1; index >= 0; index -= 1) {
+		if (!lines[index]) continue;
+		let item;
+		try {
+			item = JSON.parse(lines[index]);
+		} catch {
+			continue;
+		}
+		const body = item?.payload ?? {};
+		if (body.type === "function_call" && QUESTION_TOOL.test(body.name ?? ""))
+			return true;
+		if (body.type === "task_started") {
+			if (!payload.turn_id || body.turn_id === payload.turn_id) return false;
+		}
+	}
+	return false;
+}
+
 // waitingOnUser() catches a main session that stops to wait for the user
-// without a registered person's task, so the wait would reach nobody.
+// while nothing reaches the user: no open person's task on its Issues (the
+// patrol pushes those, the user's and external parties' alike) and no
+// question asked through Codex this turn.
 export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 	if (!asksUser(payload?.last_assistant_message)) return "";
-	const { owned, asks } = userAsks(payload.session_id, { dir });
+	const { owned, asks } = ownedAsks(payload.session_id, { dir });
 	if (owned.length === 0 || asks.length > 0) return "";
+	if (askedInTurn(payload)) return "";
 	return [
 		"你本轮在等用户，但本会话负责的 Issue 没有登记由用户处理的人工事项，用户不会收到这件事。",
 		`只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。`,
 		`属于其中一种：\`node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> --who user --action "<做什么>" --reason irreversible|identity|scope\`（外部方用 \`--who <外部方> --reason external\`），巡检会推送给用户。`,
 		"不属于：自己继续处理，不要停下来等人；需要其他会话做的，用 `node scripts/dev-agents/state.mjs notify <issue> <内容> --from <本会话 ID>` 交给它。",
+	].join("\n");
+}
+
+const RUN = "(?:CI|检查|测试|验证|部署|发布|运行|workflow|Actions|Plan|Apply)";
+const PENDING =
+	"(?:排队|进行中|运行中|仍在|还在|正在|等待|未完成|尚无(?:完整)?结果|pending|queued|in_progress)";
+const RUN_WAIT = new RegExp(
+	[
+		`${RUN}[^。\\n]{0,12}${PENDING}`,
+		`(?:等待|等|跟踪|监控)[^。\\n]{0,8}${RUN}`,
+		"监控(?:继续|仍在)",
+	].join("|"),
+	"i",
+);
+
+// waitingOnRun() catches a main session that ends its turn waiting on CI, a
+// deploy or another run without a blocker: nothing calls it back when the run
+// ends, so it would poll turn after turn instead.
+export function waitingOnRun(payload, { dir = stateDir() } = {}) {
+	const reply = String(payload?.last_assistant_message ?? "");
+	if (!RUN_WAIT.test(reply)) return "";
+	const owned = ownedBy(payload.session_id, { dir });
+	if (owned.length === 0) return "";
+	const covered = listBlockers({ dir }).some(
+		(record) =>
+			record.status !== "resolved" &&
+			(record.waiting ?? []).some((number) => owned.includes(number)),
+	);
+	if (covered) return "";
+	return [
+		"你本轮在等 CI、部署或运行结果，但本会话负责的 Issue 没有登记卡点，结果出来时巡检不会叫回你。",
+		'登记一个卡点后结束本轮，不在回合里轮询：等 PR 用 `node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait pr:<PR>`，等部署用 `--wait deployed:<目标>:<PR>`，等其他运行用 `--wait event --conclusion "<在等什么>" --check-at <ISO 时间>`。',
 	].join("\n");
 }
 
@@ -349,7 +474,9 @@ export async function handle(
 		const text = [
 			rules(root),
 			renderNotices(takeNotices(payload.session_id, { dir })),
-			event === "Stop" ? waitingOnUser(payload, { dir }) : "",
+			event === "Stop"
+				? waitingOnUser(payload, { dir }) || waitingOnRun(payload, { dir })
+				: "",
 		]
 			.filter(Boolean)
 			.join("\n\n");

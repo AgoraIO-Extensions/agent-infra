@@ -19,6 +19,7 @@ import {
 	handle,
 	refreshDetachedCheckout,
 	refreshRules,
+	waitingOnRun,
 	waitingOnUser,
 } from "../scripts/dev-agents/hook.mjs";
 import {
@@ -1390,6 +1391,7 @@ test("a main session's rules follow main at most every ten minutes", () =>
 		let head = "a".repeat(40);
 		let refreshed = 0;
 		let files = ["AGENTS.md", ".codex/agents/reviewer.toml"];
+		let subjects = ["docs(workflow): Daily releases the candidate"];
 		let broken = false;
 		const run = (at, root = "/checkout") =>
 			refreshRules(root, {
@@ -1403,6 +1405,7 @@ test("a main session's rules follow main at most every ten minutes", () =>
 					if (broken) throw new Error("git diff failed");
 					return from === to ? [] : files;
 				},
+				commits: () => subjects,
 			});
 		const minutes = (n) => new Date(now.getTime() + n * 60_000);
 		// First check: nothing moved.
@@ -1412,10 +1415,11 @@ test("a main session's rules follow main at most every ten minutes", () =>
 		head = "b".repeat(40);
 		assert.equal(run(minutes(9)), "");
 		assert.equal(refreshed, 1);
-		// Later the move is announced with the rule files that changed.
+		// Later the move is announced with the rule files and the commits
+		// that changed them, so the session rereads only what matters.
 		assert.equal(
 			run(minutes(11)),
-			"规则已更新（aaaaaaaaa → bbbbbbbbb）：AGENTS.md、.codex/agents/reviewer.toml。继续之前先重读这些文件，按新规则处理。",
+			"规则已更新（aaaaaaaaa → bbbbbbbbb）：AGENTS.md、.codex/agents/reviewer.toml。改动的提交：docs(workflow): Daily releases the candidate。继续之前重读其中与当前步骤相关的部分，按新规则处理。",
 		);
 		// A move outside the rules says nothing.
 		head = "c".repeat(40);
@@ -1427,13 +1431,27 @@ test("a main session's rules follow main at most every ten minutes", () =>
 		broken = true;
 		assert.equal(run(minutes(33)), "");
 		broken = false;
+		subjects = ["one", "two", "three", "four", "five", "six"];
+		const announced = run(minutes(44));
 		assert.match(
-			run(minutes(44)),
+			announced,
 			/^规则已更新（ccccccccc → ddddddddd）：AGENTS\.md。/,
 		);
+		// At most five commits are listed, newest first as git gives them.
+		assert.match(
+			announced,
+			/改动的提交：one；two；three；four；five 等 6 个。/,
+		);
+		// Without commit subjects the files alone are named.
+		head = "e".repeat(40);
+		subjects = [];
+		assert.match(
+			run(minutes(55)),
+			/：AGENTS\.md。继续之前重读其中与当前步骤相关的部分/,
+		);
 		// Each checkout keeps its own schedule.
-		assert.equal(run(minutes(45), "/other"), "");
-		assert.equal(refreshed, 6);
+		assert.equal(run(minutes(56), "/other"), "");
+		assert.equal(refreshed, 7);
 	}));
 
 test("only a clean detached checkout is fast-forwarded to main", () =>
@@ -1520,19 +1538,122 @@ test("a reply that waits for the user needs a registered task for the user", () 
 			now,
 		});
 		assert.equal(stop(IDLE, "等你确认 c7 三步批次。"), "");
-		// An external party's task does not cover a wait for the user.
+		// An external party's task reaches the user too (the patrol pushes it),
+		// so a reply about it is not a silent wait. These are the replies that
+		// drew the reminder on 2026-12-07 (#4664, #4425).
 		openBlocker("human-4405", {
 			agent: "main",
 			issue: 4405,
 			ask: {
-				who: "Relay 网关运行方",
-				action: "查两段请求的上游耗时",
+				who: "共享 SSO 发布方",
+				action: "上线已审合的两条 OIDC 路由",
 				reason: "external",
 			},
 			dir,
 			now,
 		});
+		assert.equal(
+			stop(
+				ACTIVE,
+				"当前阻点是共享 SSO 两条 OIDC 路由仍返回 302，需要你联系发布方上线已审合的路由更新。现有入口不覆盖共享 SSO，因此保留外部交付等待。",
+			),
+			"",
+		);
+		assert.equal(
+			stop(
+				ACTIVE,
+				"需要你帮忙取得两项信息或交付：Agents Anywhere 现在怎么发布、由谁发布？请原 ACK 集群安装者完成专用 A/B 验收接收端的安装。",
+			),
+			"",
+		);
+		// A resolved task no longer covers it.
+		updateBlocker("human-4405", {
+			status: "resolved",
+			conclusion: "路由已上线",
+			dir,
+			now,
+		});
 		assert.match(stop(ACTIVE, "需要你决定"), /没有登记由用户处理的人工事项/);
+	}));
+
+test("a question asked through the Codex question tool this turn is not a silent wait", () =>
+	withDir((dir) => {
+		writeFileSync(
+			join(dir, "owners.json"),
+			JSON.stringify({ 4539: { session: ACTIVE } }),
+		);
+		const transcript = join(dir, "rollout.jsonl");
+		const line = (type, payload) => JSON.stringify({ type, payload });
+		const started = (turn) =>
+			line("event_msg", { type: "task_started", turn_id: turn });
+		const asked = line("response_item", {
+			type: "function_call",
+			name: "request_user_input_async",
+			arguments: '{"questions":[{"title":"是否确认退场两个原验证 Pod？"}]}',
+		});
+		const reply = "是否确认按这份计划退场两个 Pod？等你确认后提交。";
+		const stop = (lines, turn = "turn-2") => {
+			writeFileSync(transcript, `${lines.join("\n")}\n`);
+			return waitingOnUser(
+				{
+					session_id: ACTIVE,
+					turn_id: turn,
+					transcript_path: transcript,
+					last_assistant_message: reply,
+				},
+				{ dir },
+			);
+		};
+		// Asked in this turn: the user sees the question in Codex.
+		assert.equal(stop([started("turn-1"), started("turn-2"), asked]), "");
+		// Asked only in an earlier turn: this turn's wait is still silent.
+		assert.match(
+			stop([started("turn-1"), asked, started("turn-2")]),
+			/没有登记由用户处理的人工事项/,
+		);
+		// No transcript to read: the reminder stays.
+		assert.match(
+			waitingOnUser(
+				{ session_id: ACTIVE, last_assistant_message: reply },
+				{ dir },
+			),
+			/没有登记由用户处理的人工事项/,
+		);
+	}));
+
+test("a reply that waits on CI or a deploy without a blocker is asked to register one", () =>
+	withDir((dir) => {
+		writeFileSync(
+			join(dir, "owners.json"),
+			JSON.stringify({ 5001: { session: ACTIVE }, 4983: { session: ACTIVE } }),
+		);
+		const stop = (text, session = ACTIVE) =>
+			waitingOnRun(
+				{ session_id: session, last_assistant_message: text },
+				{ dir },
+			);
+		// Replies from #5001 on 2026-12-07 that polled main CI turn after turn.
+		for (const text of [
+			"当前 CI 仍在排队，原监控继续运行。本次提交尚无测试结果或部署回执；#5001 目标保持进行中。",
+			"主线 CI 正等待前一轮 main CI 结束，我已开始持续跟踪现有运行。",
+			"六组验证仍在实际运行，尚无完整结果。现有监控继续，发布覆盖仍待确认。",
+		])
+			assert.match(stop(text), /没有登记卡点/, text);
+		// Finished runs and other work are not waits.
+		assert.equal(stop("CI 已通过，PR 已按评审通过的提交合入。"), "");
+		assert.equal(stop("已修复首轮评审阻断并推送新提交。"), "");
+		// A session that owns nothing is not checked.
+		assert.equal(stop("CI 仍在排队。", ARCHIVED), "");
+		// Any unresolved blocker on an owned Issue covers the wait.
+		openBlocker("preview-main-ci-4983", {
+			agent: "main",
+			issue: 4983,
+			wait: "event",
+			conclusion: "最新 main 的 CI 通过",
+			dir,
+			now,
+		});
+		assert.equal(stop("当前 CI 仍在排队，原监控继续运行。"), "");
 	}));
 
 test("a takeover request that was never opened leaves no history behind", () => {

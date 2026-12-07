@@ -711,14 +711,14 @@ export function takeNotices(session, { dir = stateDir() } = {}) {
 	});
 }
 
-// userAsks() lists the open person's tasks for the user that wait on Issues
-// the session owns.
-export function userAsks(session, { dir = stateDir() } = {}) {
+// ownedAsks() lists the open person's tasks (for the user or an external
+// party, both pushed to the user) that wait on Issues the session owns.
+export function ownedAsks(session, { dir = stateDir() } = {}) {
 	const owned = ownedBy(session, { dir });
 	const asks = listBlockers({ dir }).filter(
 		(record) =>
 			record.status !== "resolved" &&
-			validAsk(record.ask)?.who === "user" &&
+			validAsk(record.ask) &&
 			(record.waiting ?? []).some((number) => owned.includes(number)),
 	);
 	return { owned, asks };

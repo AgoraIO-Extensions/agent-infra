@@ -85,8 +85,11 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 - `UserPromptSubmit`、`Stop`：
   - 把巡检写给本会话的未读通知注入上下文，每条只送达一次。
   - 距上次检查不少于 10 分钟时，把干净的 detached checkout 快进到最新 main。`AGENTS.md`、`.agents/`、`.codex/`、
-    `CODING_STANDARDS.md` 或工作流 Spec 有变化时，注入一句提示和变化的文件，请主会话重读。
-  - `Stop` 时，本轮最后一条回复像是在等用户，而本会话负责的 Issue 没有登记由用户处理的人工事项，就提示它登记或自己继续。
+    `CODING_STANDARDS.md` 或工作流 Spec 有变化时，注入一句提示、变化的文件和改动它们的提交标题（最多 5 个），请主会话
+    重读其中与当前步骤相关的部分。
+  - `Stop` 时，本轮最后一条回复像是在等用户，而本会话负责的 Issue 没有未解决的人工事项（用户本人或外部方的，巡检都会推送
+    给用户），本轮也没有用 Codex 的提问工具问用户，就提示它登记或自己继续。回复在等 CI、部署或其他运行结果，而本会话负责的
+    Issue 没有任何未解决卡点时，提示它登记卡点后结束本轮。
   - `Stop` 有上述任一内容时请求再跑一轮，`stop_hook_active` 为真时不再请求。
 
 巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
