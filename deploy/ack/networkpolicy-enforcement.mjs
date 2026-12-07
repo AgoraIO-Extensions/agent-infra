@@ -2070,13 +2070,46 @@ function publishedWorkerRelease(image) {
 	finally { if (scratch) rmSync(scratch, { recursive: true, force: true }); }
 }
 
+// Production stages a verified executor archive without HEAD. The selected
+// App remains a separate, release-pinned checkout.
+function protectedOrdinaryRelease() {
+	const verifier = realpathSync(new URL("../../", import.meta.url));
+	const tree = process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE;
+	const app = process.env.AGENT_INFRA_SOURCE_WORKTREE;
+	const git = (cwd, args) => execFileSync("git", ["--no-optional-locks", "--no-replace-objects", "-C", cwd, ...args], {
+		encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"],
+	}).trim();
+	try {
+		if (!/^[a-f0-9]{40}$/u.test(tree ?? "") || realpathSync(process.env.GITHUB_WORKSPACE) !== verifier ||
+			realpathSync(git(verifier, ["rev-parse", "--show-toplevel"])) !== verifier ||
+			git(verifier, ["write-tree"]) !== tree || git(verifier, ["diff-files", "--name-only"]) ||
+			git(verifier, ["ls-files", "--others", "--exclude-standard"])) throw new Error();
+		git(verifier, ["ls-files", "--error-unmatch", "--", "deploy/ack/networkpolicy-enforcement.mjs"]);
+	} catch {
+		fail("DEPLOY_EXECUTOR_SOURCE_INVALID");
+	}
+	try {
+		const release = JSON.parse(readFileSync(process.env.AGENT_INFRA_RELEASE_FILE, "utf8"));
+		if (!app?.startsWith("/") || !/^[a-f0-9]{40}$/u.test(release?.source?.sha ?? "") ||
+			realpathSync(git(app, ["rev-parse", "--show-toplevel"])) !== realpathSync(app) ||
+			git(app, ["rev-parse", "HEAD"]) !== release.source.sha ||
+			git(app, ["status", "--porcelain", "--untracked-files=all"])) throw new Error();
+		return release;
+	} catch {
+		workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "selected-app");
+	}
+}
+
 async function runGate() {
 	const namespace = process.env.ACK_NAMESPACE ?? "agent-infra";
 	const evidenceFile = process.env.ACK_NETWORKPOLICY_EVIDENCE_FILE;
 	const args = process.argv.slice(2);
 	const trial = args.length === 1 && args[0] === "--codex-trial" && namespace === "ack-community-m1-4405";
 	const rollout = args.length === 1 && args[0] === "--acs-rollout";
-	if (args.length && !trial && !rollout) fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+	const protectedOrdinary = args.length === 1 && args[0] === "--production-ordinary" && namespace === "agent-infra";
+	if (args.length && !trial && !rollout && !protectedOrdinary) fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+	const ordinaryRelease = protectedOrdinary && protectedOrdinaryRelease();
+	const proveWorkerSources = rollout || protectedOrdinary;
 	const kubectl = (args) =>
 		execFileSync(
 			process.env.KUBECTL_BIN ?? "kubectl",
@@ -2093,7 +2126,7 @@ async function runGate() {
 		renderedManifest = process.env.ACK_RENDERED_MANIFEST_FILE
 			? readFileSync(process.env.ACK_RENDERED_MANIFEST_FILE, "utf8")
 			: undefined;
-		if (rollout && process.env.ACK_ATOMIC_PEER_MANIFEST_FILE)
+		if (proveWorkerSources && process.env.ACK_ATOMIC_PEER_MANIFEST_FILE)
 			peerManifest = readFileSync(process.env.ACK_ATOMIC_PEER_MANIFEST_FILE, "utf8");
 	} catch {
 		fail("RENDERED_MANIFEST_REQUIRED");
@@ -2162,7 +2195,7 @@ async function runGate() {
 		throw new NetworkPolicyEnforcementError("EVIDENCE_REQUIRED", facts);
 	}
 	if (!renderedManifest) fail("RENDERED_MANIFEST_REQUIRED");
-	const publicationCompanionForImage = rollout ? image => publishedWorkerRelease(image)?.publication : undefined;
+	const publicationCompanionForImage = proveWorkerSources ? image => publishedWorkerRelease(image)?.publication : undefined;
 	const { config: deploymentConfig, workerConfigurationSha256, projected, environment } =
 		await deriveNetworkPolicyDeploymentConfigV1({
 			bootstrapInputsFile: workloadManifest === renderedManifest ? process.env.ACK_BOOTSTRAP_INPUTS_FILE : undefined,
@@ -2178,7 +2211,9 @@ async function runGate() {
 	if (scope) assertCodexTrialNetworkConfiguration(projected);
 	const target = (!scope || evidenceFile) && renderedWorkloadPlacementV1(workloadManifest, namespace, platformSessionAdmission);
 	const candidate = target && target.worker.spec.template.spec.containers.find(container => container.name === "platform-worker");
-	const targetMatchesSource = !rollout || targetWorkerReleaseMatches(candidate.image);
+	if (protectedOrdinary && !releaseWorkerSource(ordinaryRelease, candidate.image))
+		workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "selected-app");
+	const targetMatchesSource = !proveWorkerSources || targetWorkerReleaseMatches(candidate.image);
 	const observed = scope && !evidenceFile ? undefined : collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer);
 	if (observed && projected.maintenanceAcsNetworkEvidence !== undefined) {
 		const account = JSON.parse(kubectl(["get", "serviceaccount", "agent-infra-worker", "-n", namespace, "-o", "json"]));
@@ -2198,9 +2233,9 @@ async function runGate() {
 		observed,
 		publicationCompanionForImage,
 	});
-	if (rollout) {
+	if (proveWorkerSources) {
 		workerNetworkSource(target.worker.spec.template.spec, candidate);
-		if (!summary.requiredComputes.includes("acs")) fail("ACS_WORKER_PLACEMENT_UNPROVEN");
+		if (rollout && !summary.requiredComputes.includes("acs")) fail("ACS_WORKER_PLACEMENT_UNPROVEN");
 		if (!targetMatchesSource &&
 			!same(imageNetworkTemplates(candidate.image, projected, environment, candidate.image), summary.networkPolicyTemplates))
 			fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
