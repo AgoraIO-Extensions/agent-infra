@@ -52,7 +52,7 @@ Agent / Client --Connection 独立身份--> Connection MCP/API --> External Prov
 
 四个标准模板的目标部署为现有 ACK 上每个会话独立的 ECI Pod 和工作区。Paseo daemon 管理 Harness 生命周期。RuntimeHost 绑定平台用户、Conversation、Execution 和上游 Agent，转发命令与事件，恢复时查询原操作。平台负责访问授权及执行凭据的按次交付。
 
-Web 对话、原生命令与恢复按模板验收。Shell、Landlock 和 NetworkPolicy 分别记录部署探针的结果。某项能力不可用时，依赖它的操作显示不可用；证据不足时显示待核实。会话归属、工作区和凭据隔离仍是业务验收条件。按模板将新会话切到 SDK。旧会话继续绑定原 Driver，空闲重连也沿用原路径。该模板在 ACK Web 通过 SDK 对话、原生命令、恢复、隔离和回退验收后，逐项移除 SDK 已接管的自研调度和重复 Provider 代码。退役前须确认旧会话已无依赖，在途操作已沿原路径收口。仍有调用方的适配按 §3.1 逐项替换。[四模板验收 #4462](https://github.com/AgoraIO-Extensions/agent-infra/issues/4462) · [ADR-0056](../adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)
+Web 对话、原生命令与恢复按模板验收。Shell 和 NetworkPolicy 分别记录部署探针的结果。某项能力不可用时，依赖它的操作显示不可用；证据不足时显示待核实。会话归属、工作区和凭据隔离仍是业务验收条件。按模板将新会话切到 SDK。旧会话与空闲重连沿原 Driver 和原资源恢复；绑定已停用时按 §10.1 拒绝执行，保留历史与原操作状态。该模板在 ACK Web 通过 SDK 对话、原生命令、恢复、隔离和回退验收后，逐项移除 SDK 已接管的自研调度和重复 Provider 代码。退役前须确认旧会话已无依赖，在途操作已沿原路径收口。仍有调用方的适配按 §3.1 逐项替换。[四模板验收 #4462](https://github.com/AgoraIO-Extensions/agent-infra/issues/4462) · [ADR-0056](../adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)
 
 部署显式选择 ACS 时，SDK 路径复用相同的 Session / workspace / credential 绑定；
 算力输入、实际实例回读及采用范围见[工程 Spec §10.1](SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)。
@@ -69,10 +69,10 @@ M1 Driver Registry 是平台维护的固定配置，不支持运行时 Provider 
 
 | 固定 Harness | `driver` | Paseo SDK Provider | SDK 原生命令与现场回执 | 保留路径、调用方与退役条件 |
 | --- | --- | --- | --- | --- |
-| Codex 0.153.0 | `codex` | 内置 Codex app-server | #4515 已验收员工 Web 真实对话、原线程 `/compact`、刷新回读、`/goal` 不可用、重启恢复和回退。Landlock ABI、NetworkPolicy 数据面及跨会话隔离按各自验收记录。[命令回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4515#issuecomment-7328460335) · [恢复与回退回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4515#issuecomment-7339247370) | Codex Native 服务原绑定会话及关闭新会话 SDK 分流后的请求。退役前须完成该模板的共同条件，并验证 SDK 原生 MCP 能替代 §11.2 的 app-server 动态工具。业务 SDK 的 Full Access 另见 §2.1。 |
+| Codex 0.153.0 | `codex` | 内置 Codex app-server | #4515 已验收员工 Web 真实对话、原线程 `/compact`、刷新回读、`/goal` 不可用、重启恢复和回退。原生 Shell、NetworkPolicy 数据面及跨会话隔离按各自验收记录。[命令回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4515#issuecomment-7328460335) · [恢复与回退回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4515#issuecomment-7339247370) | 受支持的 Codex Native 支持符合 §10.1 的原绑定会话及新会话。进一步退役前须完成该模板的共同条件，并验证 SDK 原生 MCP 能替代 §11.2 的 app-server 动态工具。业务 SDK 的 Full Access 另见 §2.1。 |
 | Claude Code 2.1.246 | `claude` | 内置 Claude | 员工 Web 已验证原会话 `/compact` 和刷新回读。上游将 `goal` 归为 Skill。[#4516 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4516#issuecomment-7244962442) | 四模板生产发布默认 Claude Native。受保护的 Connection 工具依赖 Claude Agent SDK 0.3.246 的进程内 MCP server 和 Host 授权回调。退役前须替换生产默认路径并验收原生工具和受保护的 Connection，随后满足共同条件。 |
 | OpenCode 1.19.6（ACP SDK 1.4.0） | `acp` | Generic ACP 启动 `opencode acp` | 当前锁定版本在 ACK 员工 Web 完成真实首轮和 `/review`，模拟受理响应丢失后按原键查回同一已完成执行，重登后可重放原结果。目录未提供 `/compact`，1.19.0 的新员工会话回退仍待验。1.19.0 的原会话 `/review` 回执保留为历史证据。[1.19.6 与回退记录](https://github.com/AgoraIO-Extensions/agent-infra/issues/4404#issuecomment-7340519463) · [1.19.0 历史回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4518#issuecomment-7194559706) | 直接 Generic ACP Driver 服务旧绑定、回退和 `acp-loopback-v1` 的受保护 Connection 工具。退役前须完成该模板共同条件并验证 SDK 原生 MCP 的等价授权与恢复。 |
-| Pi 0.99.0 | `pi` | 内置 Pi RPC | 员工 Web 已验证 `/autocompact off`，模型调用为零。`/compact` 仅供发现。[#4517 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4517#issuecomment-7153394430) | 直接 Pi JSONL RPC Driver 服务旧绑定、回退及 `pi-extension-loopback-v1` 的受保护 Connection 工具。单容器 SDK 仍用 Host 生成的启动配置。退役前须迁移各自调用方、完成共同条件，并验证 SDK 原生 MCP 的等价授权与恢复。 |
+| Pi 0.99.0 | `pi` | 内置 Pi RPC | 员工 Web 已验证 `/autocompact off`，模型调用为零。`/compact` 仅供发现。[#4517 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4517#issuecomment-7153394430) | 直接 Pi JSONL RPC Driver 服务旧绑定、回退及 `pi-extension-loopback-v1` 的受保护 Connection 工具。Pi SDK 仅走专属 Pod 的 companion；原同容器本地 daemon 入口停用。后续退役直接 Driver 前须完成共同条件并验证 SDK 原生 MCP 的等价授权与恢复。 |
 
 Registry 同时保存模板标识、当前镜像 Digest、Adapter 类型、Service/健康检查、capability 和 Owner 可配置的 env/Secret 键。每个模板的 `supplementaryInstruction` 只作为 capability 集合中的一个布尔键维护，不存在独立的第二声明源；缺失时按 `false` 处理，只有对应 Adapter 通过持久幂等 Conformance 后才能设为 `true`，不能按协议名称推断。补充指令按 Driver 分别开启：Codex 按 [§5](#5-platform-conversation-contract) 的 `turn/steer` 映射通过 Conformance 后首先开启；Claude、OpenCode、Pi 通过各自 Conformance 前保持 `false`，执行中消息按[工程 Spec §12.5](SPEC-agent-infra-M1-engineering-architecture.md#125-执行中消息的补充指令与排队)排队。Owner 不选择或覆盖标准模板的 Adapter，也不能提交 Registry 未声明的 env/Secret。
 
@@ -922,8 +922,8 @@ service token 或原对象引用；实际读取继续经过 8.5.1 的持久 inte
 静默扩大。实际浏览器正例须核对上传 fileId/内容 hash、所选 Skill source/package/version、
 真实工具回执和终态；操作员直接向 Pod/cwd 写文件只属于读取机制 fixture。
 
-以下屏障契约只适用于明确启用私有 FD callback、Connection bootstrap/recovery 或等价 native
-lane 的发布 target。私有 lane 只服务于平台中介调用，不是 Sandbox 内原生工具的启用前置（8.5.4）。部署 provenance 必须声明 lane、协议/schema 与工具覆盖，且在任何业务
+以下是私有 FD callback、Connection bootstrap/recovery 或等价 native lane 的屏障约束。
+依赖已停用边界的路径按 §10.1 拒绝；其原操作沿同一授权与事实合同核实。部署 provenance 必须声明 lane、协议/schema 与工具覆盖，且在任何业务
 副作用前验证不可由模型/Owner 关闭的 native barrier；缺失、错配、断连、过期或配置被关闭
 时 fail closed。该 lane 复用每个 Conversation 代次的原 native 进程、hook 关联及实际工具
 执行路径，在执行边界增加强制、可等待且失败关闭的回调。现有 session/turn/tool-use 关联可
@@ -1070,9 +1070,9 @@ before hook 提供 callID 本身不证明其与实际请求的关联；同参数
 | Driver | 启用的原生工具 | 审批与权限应答 | 工具事实来源 |
 | --- | --- | --- | --- |
 | Codex | 官方 lane 放行原生工具的声明与事件：命令执行、补丁与文件变更、列举与搜索、原生 Skill；供应商托管的 `web_search` 不作为 Sandbox 原生工具，随模型请求执行时按平台中介调用路径保存 intent、授权及结果或 unknown | 部署配置固定为不发起审批；若仍收到审批类 server request，只可能是越出 Sandbox 的提权请求，一律拒绝，不判为协议无效。`request_user_input` 的平台交互入口待接入，当前 Driver 回 JSON-RPC 错误，此结果记为能力缺口 | 原生 item 的开始与完成通知（命令执行、文件变更、搜索、MCP 调用等）；`web_search` 使用模型调用事实 |
-| Claude SDK0.3.246/native2.1.246 | 固定 SDK release 的完整 native tool 目录；Bash 通过固定 Landlock 子边界准入；网络 tool 沿下述独立模型传输路径启用 | 文件路径与 shell 准入沿既有策略；网络直接 GET 受部署出站约束，内容处理辅助模型与 provider 请求都须独立模型准入；未知 native identity 不因平台 allowlist 被隐藏 | 本地工具由已确认原生回报形成 `sandbox-local` 事实；实际 tool identity 原样保留 |
-| OpenCode1.19.0（ACP） | 固定 ACP release 公告的完整 native catalog；shell 通过固定子边界，网络 tool 使用部署批准的 provider；模型 id 含 `gpt-` 且非 `oss`/`gpt-4` 时用 `apply_patch` 代替 edit/write | 平台不提供 ACP `fs`/`terminal`；按实际 native tool identity 与参数校验批准本 Conversation 操作，所有 patch 路径都须通过；webfetch 是直接 GET，不携带外部账号凭证 | ACP `tool_call`/`tool_call_update` 按 call ID 保留公告身份与终态；未列入旧映射的 native tool 仍透传 |
-| Pi0.99.0 | 固定 CLI 的完整 builtin/extension native tool；Bash 由 launcher/ABI 子边界提供，当前 Linux 镜像未装 PowerShell 时不伪造该能力 | 固定工作区文件策略与 shell 子进程边界；扩展缺失不得回退未包装的 builtin Bash | `tool_execution_start`/`tool_execution_end`，显示实际 native tool identity |
+| Claude SDK0.3.246/native2.1.246 | 固定 SDK release 的完整 native tool 目录；依赖旧命令入口的 Bash 按工程 Spec §10.14 拒绝；网络 tool 沿下述独立模型传输路径启用 | 文件路径与其他可用工具沿各自的既有策略；网络直接 GET 受部署出站约束，内容处理辅助模型与 provider 请求都须独立模型准入；未知 native identity 不因平台 allowlist 被隐藏 | 本地工具由已确认原生回报形成 `sandbox-local` 事实；实际 tool identity 原样保留 |
+| OpenCode1.19.0（ACP） | 固定 ACP release 公告的完整 native catalog；依赖旧命令入口的 shell 按工程 Spec §10.14 拒绝，网络 tool 使用部署批准的 provider；模型 id 含 `gpt-` 且非 `oss`/`gpt-4` 时用 `apply_patch` 代替 edit/write | 平台不提供 ACP `fs`/`terminal`；按实际 native tool identity 与参数校验批准本 Conversation 操作，所有 patch 路径都须通过；webfetch 是直接 GET，不携带外部账号凭证 | ACP `tool_call`/`tool_call_update` 按 call ID 保留公告身份与终态；未列入旧映射的 native tool 仍透传 |
+| Pi0.99.0 | 固定 CLI 的完整 builtin/extension native tool；依赖旧命令入口的 Bash 按工程 Spec §10.14 拒绝 | 固定工作区文件策略；拒绝 builtin 和 extension 的普通 Bash 回退 | `tool_execution_start`/`tool_execution_end`，显示实际 native tool identity |
 
 网络工具与模型接线（#3664）按以下条件交付，不能仅增加 allowlist：
 
@@ -1297,8 +1297,8 @@ Agent 当前有效 token 只读查询原记录；不新建业务 Session/Turn、
 操作，也不建立第二调度循环。原 operation/attempt、终态、计数、outbox/游标/事务 ACK 与
 第 7.3 节代次屏障继续有效，不能用当前身份或另一真实调用补造丢失证据。
 
-若另行批准并启用私有 native callback/FD3 bootstrap/recovery，则只在该 lane 按 8.5.1
-验证 provenance、版本化输入、不可关闭的 native barrier、slot 绑定及持久结果确认。
+私有 native callback/FD3 bootstrap/recovery 的原操作核实仍按 8.5.1 核对
+provenance、版本化输入、native barrier、slot 绑定和持久结果；现有私有配置按 §10.1 拒绝启动。
 FD3 在任何子进程前关闭继承；token 只进入获准原 native HTTP 客户端内存，交付前验证
 native 与 Node Bridge 的同 UID 文件/内存读取隔离。Linux syscall 过滤与 Darwin Seatbelt
 均须通过最终产物的真实负向测试。私有 rmcp leaf 的 nonce/receipt 和只读恢复格式仅用于
@@ -1324,25 +1324,25 @@ Runtime 事件遵循工程 Spec 的[事件保存](SPEC-agent-infra-M1-engineerin
 
 ### 10.1 Codex Linux sandbox 启动准入
 
-Codex Native Bridge 默认在 Linux 由部署可信 `setpriv` 的 Landlock 边界承担全部文件约束，并把固定 Codex 版本的后端选择保持在 legacy Landlock（`features.use_legacy_landlock=true`），避免残留代码路径落到需要 namespace 权限的后端。经过 [ADR-0035](../adr/0035-codex-container-boundary-mode.md) 评审的专属 Runtime Pod 可以使用 `container-boundary` 模式，把专属 Pod/PVC/NetworkPolicy 与 Codex `workspace-write` 作为文件边界；Worker 可为标准 Agent-level Workload 和业务 Session Sandbox 注入该模式，自定义 Agent、共享 Pod、私有 lane 与请求字段不能选择或覆盖它。原生自身的文件 sandbox 在 Landlock 模式关闭，理由与代价见工程 Spec 的 [Codex 原生 Conversation 隔离边界](SPEC-agent-infra-M1-engineering-architecture.md#109-codex-原生-conversation-隔离边界)。部署支持范围以工程 Spec 的 [Adapter 部署与 Registry 边界](SPEC-agent-infra-M1-engineering-architecture.md#112-adapter-部署与-registry-边界)为准。
-
-Landlock 模式每次启动 `app-server` 前，Bridge 必须以相同运行身份和容器安全约束，在不含模型凭证的独立探针子进程中，通过部署提供的可信 `setpriv` 实际创建并应用处理 `fs:ioctl-dev` 的 Landlock 规则集，然后执行固定无副作用命令。该权限自 ABI V5 引入；安装过程必须直接要求该权限，不得屏蔽内核不支持的权限位。部署必须从受维护发行版安装 `setpriv`，通过固定可信 PATH 提供它，并以镜像权限及只读根文件系统保证运行用户不能替换它；其版本和包来源随最终镜像记录并纳入扫描。可信 PATH 属于部署装配，不能由用户请求或 Grant 覆写。
-
-`container-boundary` 模式不执行 Landlock 探针，而要求目标 Pod 已由 Worker 绑定唯一 Agent/Session、PVC、ServiceAccount、NetworkPolicy 和 Secret，并以同样的 non-root、只读根文件系统、drop ALL、no-new-privileges 与 RuntimeDefault 运行。Codex 在该模式使用 `workspace-write`，Provider 原生 sandbox 不能关闭；平台中介跨 Sandbox 调用仍使用现有授权屏障。
-
-Landlock 模式只有探针正常退出且退出码为 0，才允许启动 `app-server` 并向原生子进程注入受限模型传输凭证。工具缺失、无法安装或应用规则集、异常退出、非零退出和超时均拒绝启动，返回稳定且脱敏的错误；不回退到部分权限或 unrestricted 模式。`container-boundary` 模式只在 Worker-owned Pod 装配中启用，缺少专属资源或安全上下文时同样拒绝。该准入不改变 Agent Runtime Contract。
+Linux 的 Codex Native 按[工程 Spec §11.2](SPEC-agent-infra-M1-engineering-architecture.md#112-adapter-部署与-registry-边界)
+接收声明。标准专属 Runtime Pod 由 Worker 签发 Agent/Session 的 HMAC scope，Host 在打开 Driver
+前验证并绑定该 scope；Bridge 为 `container-boundary` 启动固定官方 app-server 并维持
+Provider `workspace-write`。独立 `session-executor` 使用其独立的签名绑定和执行准入。
+未识别模式、缺少边界或无效绑定先于原生子进程启动拒绝。依赖退役模式的原 Core Native、
+私有 callback/Connection 引导或恢复及本地 Pi SDK daemon 不再接收新的启动请求。
+命令能力不可用时按工程 Spec §10.14 在执行前拒绝，继续按原授权处理受支持的其余能力。
 
 ### 10.2 Codex 原生 Conversation 隔离
 
-Codex Driver 在所属 Sandbox 内按可信 Agent/Conversation/generation 派生的存储键，为每个 Conversation 代次运行独立的原生进程与持久目录。Landlock 模式在 Linux 由部署可信 `setpriv` 的 allowlist 单独施加、在 Darwin 由固定 Codex 版本自身的权限 profile 施加；`container-boundary` 模式由专属 Runtime Pod/PVC/NetworkPolicy 与 Provider `workspace-write` 共同承担。缺少所选模式的边界时平台拒绝启动。启动准入按进程执行，因此 Driver 打开时不再预启动原生进程。约束与验收要求以工程 Spec 的 [Codex 原生 Conversation 隔离边界](SPEC-agent-infra-M1-engineering-architecture.md#109-codex-原生-conversation-隔离边界)和 [ADR-0035](../adr/0035-codex-container-boundary-mode.md) 为准。
+Codex Driver 在所属 Sandbox 内按可信 Agent/Conversation/generation 派生存储键，为每个 Conversation 代次运行独立进程并绑定原持久目录。启动准入按进程执行；缺少所选模式的边界时拒绝启动。文件、凭据和恢复约束以[工程 Spec §10.9](SPEC-agent-infra-M1-engineering-architecture.md#109-codex-原生-conversation-隔离边界)与 [§11.2](SPEC-agent-infra-M1-engineering-architecture.md#112-adapter-部署与-registry-边界)为准。
 
 ### 10.2.1 SIG Core 与 SDK 会话
 
 [隔离 SIG Core 试验](SPEC-agent-infra-M1-engineering-architecture.md#隔离环境的-sig-core-冷启动试验)
 按工程 Spec 的轻量 SDK 边界接入 RuntimeHost。Worker 使用同一会话的既有服务认证与
 Execution 授权访问 RuntimeHost，RuntimeHost 通过 Paseo SDK 管理原 Harness 会话与结果。
-Core 资源身份用于 Pod/原卷归属和生命周期，普通 SDK 请求不换取旧 Native 路径的 Core
-原生进程传输票据。就绪、重连和失败从真实运行结果投影，恢复继续核实原操作。
+Core 资源身份继续用于 Pod/原卷归属和生命周期。SDK 请求校验 Worker 签发的 Session scope。
+就绪、重连和失败从真实运行结果投影，恢复继续核实原操作。
 本条不扩大其他运行路径的准入范围，也不代签可选隔离能力。
 试验的模板资格 Pod 和 Agent 候选修订验证 Workload 各自使用临时工作区。
 Worker 只将属于该业务 Session 的资源绑定交给 RuntimeHost 建立会话，具体准入范围见上述工程 Spec。
@@ -1801,15 +1801,15 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
 
 ### 11.2 Codex 与 Connection 接缝验收
 
-- 官方 Codex release 与启用私有 native lane 的 target 分别记录 provenance、协议/schema、sandbox、能力覆盖和准入结果；官方路径不把不存在的 vendor barrier 当作验收前置，私有 lane 缺少 barrier 或验证不可回读时 fail closed。
+- 官方 Codex release 记录 provenance、协议/schema、sandbox、能力覆盖和准入结果；停用的私有 native 配置须按 §10.1 在启动前拒绝。
 - 标准 MCP/OAuth/PAT 路径按 [§9.1](#91-codex-独立-connection-consumer-profile) 与 [Connection HLD §5.2](HLD-connection-M1.md#52-consumer-与-instance)、[§7](HLD-connection-M1.md#7-mcpapi-调用流程)、[§8](HLD-connection-M1.md#8-幂等与线性化) 和 [§13](HLD-connection-M1.md#13-pilot-验收与成功声明) 验证 token 当前主体/实例、user/application + Agent 选择、工具子进程不可读取、独立撤销、跨实例隔离、幂等和未知不重放；缺 token 不回退 Owner 或共享凭据。profile 明确要求 sender constraint 时另验持有证明，准备层或 token 签发通过不替代真实运行。
 - 可信关联另验同次实际请求/响应、服务端原调用、跨 Execution/attempt 替换、丢响应与只读核实；缺失保持未核实，标准 token 接入不能代签关联。
 - Driver 直接标准 MCP 路径另验固定官方 dynamicTools/server request 的真实等待、受保护 Host 的文件/内存/FD 与诊断拒绝、原安装选择、每次真实发送、结果保存及 ACK；结果保存失败、unknown WRITE 已保存但未核实或 stdio 断连，均不得释放原执行继续推理。覆盖同 UID 工具、旧修订、跨主体/Agent/Sandbox、未知 WRITE、崩溃、撤销与原操作只读恢复，fixture 与真实 Connection/Provider 证据分别记录；通过不外推 native MCP 或其他原生工具。
 - 四个模板的 Connection 验收各自独立，声明点见工程 Spec §13.5.4：Claude 验 SDK 进程内 MCP server 的真实
   tool 调用、原生 CLI 子进程环境与配置不含 Connection 材料、unknown WRITE 时原生 owner 被封闭；OpenCode
   与 Pi 验真实固定版本的 loopback bridge（bearer 过期与重放拒绝、无 bearer 拒绝、token 不进原生
-  配置或日志，Pi 另含工具子进程不继承 bearer 的 native-shell 用例，需 Linux 与
-  `AGENT_INFRA_NATIVE_SHELL_TEST=1`）。每个模板另验授权前固定拒绝、授权后同一会话可用，以及同一套
+  配置或日志，支持的工具子进程不继承 bearer，停用的 shell 在 spawn 前拒绝）。每个模板另验授权前
+  固定拒绝、授权后同一会话可用，以及同一套
   跨用户、跨 Agent、跨 Connection 负例；fixture 与真实证据分别记录。
 - 对已批准的 ADR-0025 ACP adapter，RuntimeHost 仍是 Connection 的直接标准 MCP
   consumer；loopback URL/bearer 只连接同一 Host 内的 adapter，不把 Connection token
@@ -1818,7 +1818,7 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
   result/unknown 和 ACK 屏障，跨 Execution 的 native Session 必须排空并重建；其
   provenance、native bearer 泄漏、close/replay/unknown WRITE 和 Linux 负例须在最终
   artifact 上独立验证，不能用 Codex 或 fixture 证据外推。
-- 明确启用的私有 FD callback、bootstrap 或 recovery 在 intent/permit/结果确认失败、断连、过期、跨代次或主体绑定不一致时，不得产生 Provider/工具副作用。该 lane 未通过不按普通 token 绕过；标准 MCP 路径按自己的获准合同验证，不要求具备未启用的私有接缝。
+- 私有 FD callback、bootstrap 或 recovery 的原执行只按原身份只读核实；保留 unknown 与 fence，无自动重放或改投官方/普通 token 路径。标准 MCP 按自己的获准合同验证。
 
 ### 外部服务验收
 

@@ -59,6 +59,10 @@ pnpm docker:build
 
 ### Codex 原生恢复验证
 
+Linux 原生运行先按[工程 Spec §11.2](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#112-adapter-部署与-registry-边界)
+核对目标 Pod 与配置签名。Darwin 本地验证使用固定上游的权限 profile；Linux 隔离验收使用实际
+受支持的 Pod 装配。
+
 Codex Driver 的部署端 `path` 必须位于当前 Agent PVC，Driver 使用其旁的
 `<path>.native/conversations/<key>/home` 保存原生 Session，同级 `workspace` 保存工作区；`<key>` 由服务端从 Agent、Conversation 与 sessionGeneration 派生。
 部署必须同时保留映射文件和这两个目录。进程退出仅清理临时 HOME、schema 与 scratch；
