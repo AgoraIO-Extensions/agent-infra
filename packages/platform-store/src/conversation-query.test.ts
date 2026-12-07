@@ -1,4 +1,6 @@
+import { once } from "node:events";
 import { readFile } from "node:fs/promises";
+import { createConnection, type Socket } from "node:net";
 import {
 	projectConversationMessagesV1,
 	wecomChannelIdV1,
@@ -34,6 +36,7 @@ import { seedSessionSandboxFixture } from "./session-sandbox.fixture.ts";
 
 let databaseUrl = "";
 let client: ReturnType<typeof postgres>;
+let cancelClient: ReturnType<typeof postgres>;
 let database: PostgresTestDatabase | undefined;
 let query: PostgresConversationQueryV1;
 
@@ -41,6 +44,7 @@ beforeAll(async () => {
 	database = await startPostgresTestDatabase("conversation-query");
 	databaseUrl = database.databaseUrl;
 	client = postgres(databaseUrl, { max: 10 });
+	cancelClient = postgres(databaseUrl, { max: 1 });
 	await migratePlatformDatabase({ databaseUrl });
 	query = new PostgresConversationQueryV1({
 		databaseUrl,
@@ -196,6 +200,7 @@ beforeAll(async () => {
 afterAll(async () => {
 	await query?.close();
 	await client?.end();
+	await cancelClient?.end();
 	await database?.stop();
 });
 
@@ -2674,6 +2679,7 @@ describe("aborted reads release their transaction (#2664)", () => {
 			const controller = new AbortController();
 			const read = repeatableRead(
 				reader,
+				cancelClient,
 				async (transaction, run) => {
 					await run(transaction`select 1 as first`);
 					// 调用方在两条语句之间断开（例如浏览器关闭了标签页）。
@@ -2704,6 +2710,7 @@ describe("aborted reads release their transaction (#2664)", () => {
 			const controller = new AbortController();
 			const read = repeatableRead(
 				reader,
+				cancelClient,
 				(transaction, run) => {
 					const pending = run(transaction`select 1`);
 					queueMicrotask(() => controller.abort());
@@ -2725,6 +2732,7 @@ describe("aborted reads release their transaction (#2664)", () => {
 			const controller = new AbortController();
 			const read = repeatableRead(
 				reader,
+				cancelClient,
 				async (transaction, run) => {
 					const rows = await run(transaction`select 1 as value`);
 					queueMicrotask(() => controller.abort());
@@ -2739,6 +2747,67 @@ describe("aborted reads release their transaction (#2664)", () => {
 		}
 	});
 
+	it("releases a read aborted before its first parameter description is received", async () => {
+		const applicationName = "conversation-read-abort-first-parameter";
+		const controller = new AbortController();
+		const address = new URL(databaseUrl);
+		let readerSocket: Socket | undefined;
+		let resumeTimer: ReturnType<typeof setTimeout> | undefined;
+		let secondStatementSent = false;
+		const connectionOptions = {
+			max: 1,
+			connection: { application_name: applicationName },
+			socket: async () => {
+				const socket = createConnection({
+					host: address.hostname,
+					port: Number(address.port),
+				});
+				if (!readerSocket) readerSocket = socket;
+				else socket.once("close", () => readerSocket?.resume());
+				await once(socket, "connect");
+				return socket;
+			},
+			debug: (_connection: number, sql: string) => {
+				if (sql.includes("select pg_sleep")) {
+					readerSocket?.pause();
+					controller.abort();
+					// Hold the description reply through the early native cancel.
+					resumeTimer = setTimeout(() => readerSocket?.resume(), 250);
+				}
+				if (sql.includes("as after_abort")) secondStatementSent = true;
+			},
+		};
+		const reader = postgres(databaseUrl, connectionOptions);
+		try {
+			const read = repeatableRead(
+				reader,
+				cancelClient,
+				(transaction, run) =>
+					Promise.all([
+						run(transaction`select pg_sleep(${10})`),
+						run(transaction`select 1 as after_abort`),
+					]),
+				controller.signal,
+			);
+			expect(await outcome(read, 2_000)).toBe("rejected");
+			expect(controller.signal.aborted).toBe(true);
+			expect(secondStatementSent).toBe(false);
+			expect(await idleInTransaction(applicationName)).toBe(0);
+			expect(
+				await outcome(
+					reader`select 2 as value`.then((rows) => {
+						expect(rows).toEqual([{ value: 2 }]);
+					}),
+					1_000,
+				),
+			).toBe("resolved");
+		} finally {
+			clearTimeout(resumeTimer);
+			readerSocket?.resume();
+			await reader.end({ timeout: 1 });
+		}
+	}, 10_000);
+
 	it("ends a read aborted while parameterised statements queue behind a describe (#2664)", async () => {
 		// 新连接上第一次执行带参数的语句要先 describe，postgres-js 会把同一事务里随后的语句放进事务
 		// 本地队列，尚未交给连接；这正是线上会话读取（并行读取消息、执行和事件）的形状。
@@ -2752,6 +2821,7 @@ describe("aborted reads release their transaction (#2664)", () => {
 			const seconds = 30;
 			const read = repeatableRead(
 				reader,
+				cancelClient,
 				async (transaction, run) => {
 					await Promise.all([
 						run(transaction`select pg_sleep(${seconds})`),
@@ -2785,6 +2855,7 @@ describe("aborted reads release their transaction (#2664)", () => {
 			const controller = new AbortController();
 			const read = repeatableRead(
 				reader,
+				cancelClient,
 				async (transaction, run) => {
 					await Promise.all([
 						run(transaction`select pg_sleep(30)`),

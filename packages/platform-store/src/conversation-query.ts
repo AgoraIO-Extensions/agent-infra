@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { types } from "node:util";
 import type { WorkspaceRetentionStatusV1 } from "@agent-infra/contracts/pilot";
 import {
@@ -877,50 +878,59 @@ const conversationSelection = (additionalFilter = "") => `
  ) as conversations
 `;
 
-/**
- * Runs one top-level statement of a read. Only executed statements go through
- * it: cancelling an unsent SQL fragment would reject a promise nobody awaits.
- */
-type RunStatement = <T>(
-	statement: Promise<T> & { cancel(): unknown },
-) => Promise<T>;
+type RunStatement = <T>(statement: Promise<T>) => Promise<T>;
 
 const runStatement: RunStatement = (statement) => statement;
 
-/**
- * Statements of one read that stop when the caller aborts (#1732): an aborted
- * browser read no longer keeps a pooled connection busy.
- *
- * postgres-js 只能安全地取消已经交给连接的语句（向 PostgreSQL 发取消请求）。对还没交给连接的语句
- * 调用 cancel()，它只是从连接池队列里移除、标记已取消并 reject，并不阻止之后的 then() 再把它交给
- * 事务连接；事务连接收到已取消的语句什么也不发，却把自己标成「流水线已满」，之后排队的语句和
- * 回滚都不会再发送，事务永远停在 idle in transaction，连接永不归还（#2664）。所以这里：
- * - 调用方已中止时直接失败，不再把新语句交给 postgres-js；
- * - 同一个读取里的语句按顺序一条一条交付，任何时候至多一条在途，中止时只取消这一条。
- */
-function cancellableStatements(signal: AbortSignal | undefined) {
-	if (!signal) return { run: runStatement, dispose: () => {} };
-	let current: { cancel(): unknown } | undefined;
+interface ReadTransactionIdentity {
+	pid: number;
+	started_at: string;
+}
+
+async function cancelReadStatement(
+	control: Database,
+	backend: ReadTransactionIdentity,
+	active: () => boolean,
+) {
+	// A first parameterised query can still be between Describe and Execute.
+	// Keep checking the same transaction until the driver settles the statement.
+	while (active()) {
+		await control`
+			select pg_catalog.pg_cancel_backend(pid)
+			from pg_catalog.pg_stat_activity
+			where pid = ${backend.pid}
+				and xact_start = ${backend.started_at}::text::timestamptz
+				and state = 'active'
+		`.catch(() => undefined);
+		if (active()) await delay(10);
+	}
+}
+
+function cancellableStatements(
+	control: Database,
+	backend: ReadTransactionIdentity,
+	signal: AbortSignal,
+) {
+	let active = false;
+	let cancellation: Promise<void> | undefined;
 	let previous: Promise<unknown> = Promise.resolve();
 	const cancel = () => {
-		const statement = current;
-		if (!statement) return;
-		// 惰性查询在微任务里交给 postgres-js，等它交付后再取消。
-		setImmediate(() => {
-			if (current === statement) statement.cancel();
-		});
+		if (active)
+			cancellation = cancelReadStatement(control, backend, () => active);
 	};
 	signal.addEventListener("abort", cancel, { once: true });
 	const run: RunStatement = (statement) => {
 		const result = previous.then(async () => {
 			if (signal.aborted) return unavailable();
-			current = statement;
+			active = true;
 			try {
 				const value = await statement;
 				if (signal.aborted) return unavailable();
 				return value;
 			} finally {
-				current = undefined;
+				// Keep the connection in this transaction until any cancellation has drained.
+				active = false;
+				await cancellation;
 			}
 		});
 		previous = result.catch(() => undefined);
@@ -1252,23 +1262,32 @@ async function isWithinReplayTimeWindow(
 /** Exported for tests only; not part of the package surface. */
 export async function repeatableRead<T>(
 	client: ReturnType<typeof postgres>,
+	control: Database,
 	read: (transaction: postgres.TransactionSql, run: RunStatement) => Promise<T>,
 	signal?: AbortSignal,
 ): Promise<T> {
 	if (signal?.aborted) return unavailable();
-	const statements = cancellableStatements(signal);
-	try {
-		const result = await client.begin(async (transaction) => {
-			await statements.run(
-				transaction`set transaction isolation level repeatable read read only`,
-			);
-			return read(transaction, statements.run);
-		});
-		if (signal?.aborted) return unavailable();
-		return result as T;
-	} finally {
-		statements.dispose();
-	}
+	const result = await client.begin(
+		"isolation level repeatable read read only",
+		async (transaction) => {
+			if (!signal) return read(transaction, runStatement);
+			if (signal.aborted) return unavailable();
+			const [backend] = await transaction<ReadTransactionIdentity[]>`
+				select pg_backend_pid() as pid, transaction_timestamp()::text as started_at
+			`;
+			if (!backend || signal.aborted) return unavailable();
+			const statements = cancellableStatements(control, backend, signal);
+			try {
+				const value = await read(transaction, statements.run);
+				if (signal.aborted) return unavailable();
+				return value;
+			} finally {
+				statements.dispose();
+			}
+		},
+	);
+	if (signal?.aborted) return unavailable();
+	return result as T;
 }
 
 function countResource(value: unknown): number {
@@ -1477,6 +1496,7 @@ export async function readPlatformQueueResourceSnapshot(
 export class PostgresConversationQueryV1 {
 	readonly #evaluationCurrent: PostgresConversationQueryOptionsV1["evaluationCurrent"];
 	readonly #client: ReturnType<typeof postgres>;
+	readonly #cancelClient: ReturnType<typeof postgres>;
 	readonly #replayWindow: number;
 	readonly #replayWindowMs: number;
 	readonly #eventWindow: number | undefined;
@@ -1506,12 +1526,17 @@ export class PostgresConversationQueryV1 {
 			) {
 				invalidRequest();
 			}
-			this.#client = postgres(
-				platformDatabaseUrlFromEnvironment({
-					PLATFORM_DATABASE_URL: options.databaseUrl,
-				}),
-				{ max: 10 },
-			);
+			const databaseUrl = platformDatabaseUrlFromEnvironment({
+				PLATFORM_DATABASE_URL: options.databaseUrl,
+			});
+			this.#client = postgres(databaseUrl, { max: 10 });
+			// An aborted read may hold the last connection in the read pool.
+			this.#cancelClient = postgres(databaseUrl, {
+				max: 1,
+				connect_timeout: 1,
+				fetch_types: false,
+				connection: { statement_timeout: 1_000 },
+			});
 			this.#replayWindow = options.replayWindow ?? 100;
 			this.#replayWindowMs = options.replayWindowMs ?? defaultReplayWindowMs;
 			this.#eventWindow = options.eventWindow;
@@ -1568,6 +1593,7 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
+				this.#cancelClient,
 				async (transaction, run) => {
 					const rows = await run(
 						transaction<NativeMetadataObjectScopeRow[]>`
@@ -1664,6 +1690,7 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
+				this.#cancelClient,
 				async (transaction, run) => {
 					const rows = await run(
 						transaction<NativeCapabilityCurrentScopeRow[]>`
@@ -1770,6 +1797,7 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
+				this.#cancelClient,
 				async (transaction, run) => {
 					const rows = await run(
 						transaction<NativeMetadataRuntimeTargetScopeRow[]>`
@@ -1973,6 +2001,7 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
+				this.#cancelClient,
 				async (transaction, run) => {
 					const rows = await run(
 						transaction<NativeMetadataCallbackCredentialScopeRow[]>`
@@ -2089,6 +2118,7 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
+				this.#cancelClient,
 				async (transaction, run) => {
 					const rows = await run(
 						transaction<RuntimeFileExchangeCredentialScopeRow[]>`
@@ -2201,6 +2231,7 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
+				this.#cancelClient,
 				async (transaction, run) => {
 					const rows = await run(
 						transaction<RuntimeModelDirectoryDispatchRow[]>`
@@ -2448,6 +2479,7 @@ export class PostgresConversationQueryV1 {
 		return this.#readEvaluation(inputScope, conversationId, () =>
 			repeatableRead(
 				this.#client,
+				this.#cancelClient,
 				async (tx, run) => {
 					if (
 						!(await readConversation(
@@ -2589,6 +2621,7 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
+				this.#cancelClient,
 				async (transaction, run) => {
 					const row = await readConversation(
 						transaction,
@@ -2653,6 +2686,7 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
+				this.#cancelClient,
 				async (transaction, run) => {
 					const row = await readConversation(
 						transaction,
@@ -2679,18 +2713,26 @@ export class PostgresConversationQueryV1 {
 		const conversationId = requestText(conversationIdInput);
 		const executionId = requestText(executionIdInput);
 		try {
-			return await repeatableRead(this.#client, async (transaction) => {
-				if (!(await readConversation(transaction, readScope, conversationId))) {
-					return undefined;
-				}
-				const [executionItem, events] = await Promise.all([
-					readExecutions(transaction, conversationId, executionId).then(
-						(items) => items[0],
-					),
-					readEvents(transaction, conversationId, { executionId }),
-				]);
-				return executionItem ? { execution: executionItem, events } : undefined;
-			});
+			return await repeatableRead(
+				this.#client,
+				this.#cancelClient,
+				async (transaction) => {
+					if (
+						!(await readConversation(transaction, readScope, conversationId))
+					) {
+						return undefined;
+					}
+					const [executionItem, events] = await Promise.all([
+						readExecutions(transaction, conversationId, executionId).then(
+							(items) => items[0],
+						),
+						readEvents(transaction, conversationId, { executionId }),
+					]);
+					return executionItem
+						? { execution: executionItem, events }
+						: undefined;
+				},
+			);
 		} catch (error) {
 			if (error instanceof ConversationQueryError) throw error;
 			return unavailable();
@@ -2746,6 +2788,7 @@ export class PostgresConversationQueryV1 {
 		try {
 			return await repeatableRead(
 				this.#client,
+				this.#cancelClient,
 				async (transaction, run) => {
 					const conversation = await readConversation(
 						transaction,
@@ -2900,7 +2943,11 @@ export class PostgresConversationQueryV1 {
 
 	async close(): Promise<void> {
 		try {
-			await this.#client.end();
+			try {
+				await this.#client.end();
+			} finally {
+				await this.#cancelClient.end();
+			}
 		} catch {
 			return unavailable();
 		}
