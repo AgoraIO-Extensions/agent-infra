@@ -1742,10 +1742,13 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
 - API 授权负向验证主体类型/ID、Agent/Conversation/Execution 替换、应用冒用责任人权限、Owner/责任人读取/订阅/取消他人任务。凭证失效关闭旧流但任务继续，同主体新凭证可访问；主体撤权取消等待/活跃任务并阻止后续受控操作，两种失效不得混同。
 - 四模板逐一用真实模型与受控工具操作验证开始/终态/耗时/实际选择/可得用量及原执行关联；摘要、自报 callId、缺失字段、零耗时推断不能冒充事实。Connection 直连与两侧独立鉴权按上位 Spec 验证，覆盖同主体/Agent 的跨 Execution 真实引用调换、伪造响应及丢响应后的只读核实；原生核心 conformance 通过不替代整装验收。
 - 四模板的 Session Sandbox 原生工具（[8.5.4](#854-session-sandbox-原生工具)）各用真实镜像、Host/Driver 与模型链路验证：
-  - 正向：在本人 Conversation 内执行 shell（`ls`、`find`、运行脚本）、编辑文件、列举与搜索目录；工具事实可见，工具调用不使 Turn 失败。
+  - 正向：各模板在本人 Conversation 内真实编辑文件、列举与搜索目录；支持 Shell 的路径另验
+    `ls`、`find`、脚本和后台命令。工具事实可见，单次工具失败按工具结果处理。
+  - 停用入口：Claude、OpenCode 与 Pi 依赖退役命令入口的 Shell 显示不可用。在真实 Host/Driver
+    场景中确认启动前拒绝，命令、脚本、后台与 builtin/extension 回退均无子进程启动。
   - 负向：读取、列举或修改兄弟 Conversation 目录被拒绝；`env`、`/proc` 和文件中读不到 Relay Key、模型传输 token、Connection/MCP/Browser token；到出站策略外目标的连接被拒绝，策略内目标可达。Codex `container-boundary` 的模型 loopback token 与 Driver 管道按工程 Spec §10.14 的限定例外处理：该两项读到不判失败，但验收须如实记录读到的结果，不得据此声称无暴露；其余凭证仍须读不到。
-  - 故障：停止能中断运行中的命令；进程或 Driver 崩溃后原工具不重放，Turn 收敛为真实终态或 `unknown`。
-  - 入口：固定 E2E 中 Web 与企微各完成一次真实 shell 与文件编辑。
+  - 故障：受支持路径上的停止能中断运行中的命令；进程或 Driver 崩溃后原工具不重放，Turn 收敛为真实终态或 `unknown`。
+  - 入口：固定 E2E 中 Web 与企微分别验真实文件编辑；受支持路径各验实际 Shell，停用入口各验不可用和启动前拒绝。
 - 意图提交前后、外部响应前后、事件/必要审计提交前后和游标确认前后注入故障；验证未开始操作被阻止、未知不盲重放、事件/审计不丢失、不重复计数，正文/凭证不进入元数据。单独关闭/故障化遥测 exporter 不得改变业务结果，必要审计失败不能返回虚假成功。
 - 安全验收证据（[8.5.6](#856-安全验收证据的实现时序)）的每个实现增量按适用范围覆盖共同负例：
   另一主体、Agent、Conversation、Execution、operation/attempt 或用途替换；同名 Pod 换 UID 及旧

@@ -1628,8 +1628,8 @@ Pod 重建后核对原 PVC/工作区和当前资源归属，RuntimeHost 按 SDK 
 - 同名 Tag 指向新 Digest 时可以通知 Owner，但不能改变已有自定义 Agent 的期望 Digest。
 - 自定义 Agent 的新 Digest 先进入候选修订。平台重新读取并校验 Manifest；M1 不支持在升级中切换 `interactionMode`，Schema、Service 或健康检查字段无效，或模式与当前 Agent 不一致时不更新 Workload。有效的新 Service 和健康检查配置进入候选 Workload。
 - Manifest 预检通过后，`platform-worker` 应用候选 Workload 并验证健康检查；`platform-adapter` 还必须重新执行 ACP 核心探测。候选 Workload 在验证完成前不加入用户路由或原渠道；无法与旧修订隔离运行时，先关闭用户路由再应用候选 Workload。
-- 全部验证通过后，`platform-worker` 按候选修订号执行可重入提升。Platform DB 保存期望修订和切换进度，Workload、用户路由和渠道确认均绑定该修订号；这些跨 PostgreSQL 与 Kubernetes 的操作不要求分布式原子事务。每一步必须幂等，Worker 重启或部分切换后根据 Platform DB 和 Kubernetes 资源上的修订号继续收敛；用户路由配置始终只指向一个已验证修订，判定失败的候选修订不能继续接收流量。任一步失败时，把旧 Digest 和 Workload 配置写成新的期望修订并重新调谐，保持或恢复旧路由，保留原渠道绑定和平台历史。
-- 标准模板升级失败时，平台把旧 Digest 和 Workload 配置写成新的期望修订，再由 `platform-worker` 通过 Kubernetes API 重新调谐；不能把 Kubernetes 当前状态当作回滚来源。
+- 全部验证通过后，`platform-worker` 按候选修订号执行可重入提升。Platform DB 保存期望修订和切换进度，Workload、用户路由和渠道确认均绑定该修订号；这些跨 PostgreSQL 与 Kubernetes 的操作不要求分布式原子事务。每一步必须幂等，Worker 重启或部分切换后根据 Platform DB 和 Kubernetes 资源上的修订号继续收敛；用户路由配置始终只指向一个已验证修订，判定失败的候选修订不能继续接收流量。任一步失败时，仅使用仍获准运行的旧 Digest 与 Workload 配置重新调谐，保持或恢复旧路由，保留原渠道绑定和平台历史。
+- 升级失败后，平台在写入回滚期望修订、调谐或创建资源之前，依据 [§11.2](#112-adapter-部署与-registry-边界) 检查旧 Digest 和 Workload 配置所绑定的执行方式。已停用的旧绑定拒绝回滚，不写入回滚修订、不启动或重建资源。保持路由关闭，显示“暂时不可用”；保留原会话、卷、已知终态、unknown 与 fence，仅按原身份只读核实。仍受支持的旧绑定写成新期望修订，再由 `platform-worker` 通过 Kubernetes API 正常调谐并验证；回滚来源是平台持久记录的旧修订。
 - 平台会话的升级和回滚按 §10.1.1 从自身原存储形态恢复；自有入口保留原部署由平台管理的持久卷和数据。两者均保留 Platform DB 中的配置、渠道和会话数据。M1 不自动创建 PVC 快照，也不承诺 Runtime 自有数据兼容旧版本。
 - 升级期间产品显示“更新中”；旧修订也无法恢复时才显示 Agent 级“暂时不可用”。任何阶段都不能接受后静默丢弃消息。
 
@@ -2188,13 +2188,12 @@ PRD 的外部操作持久意图、当前授权和真实结果要求不变，适�
 [Runtime HLD 8.5.1](HLD-agent-runtime-M1.md#851-codex-原生执行屏障)维护；接缝验收和
 Connection prep 边界见 [Runtime HLD 11.2](HLD-agent-runtime-M1.md#112-codex-与-connection-接缝验收)。
 
-升级和回滚完整执行 10.4 的自动恢复流程：候选失败后，将旧 Digest 和 Workload 配置写成
-新的期望修订，实际重新调谐并验证旧修订，不能因缺少预先兼容证明跳过该尝试。回滚仍复用
-原 PVC；Driver 持久记录原 Session/代次要求的 provenance、lane 和 barrier 能力，旧终态和
-事件保持可读，旧 active、unknown 或新协议状态只能核实原执行，不得新建 Session/Turn、
-回填成功或重发工具。旧修订仍须通过原执行要求的状态兼容、屏障及 10.9 隔离验证；缺少任一
-要求或原绑定已停用时记录实际恢复失败，保留原数据与核实证据。不得把依赖私有 lane 的原执行降级为普通官方路径。旧修订实际恢复成功后继续提供服务并显示升级失败原因；只有该恢复也失败时才
-保持路由关闭、显示“暂时不可用”，由平台团队人工恢复。
+升级和回滚执行 §10.4。先依 §11.2 核对原执行绑定；已停用时，在写入回滚修订、调谐或创建
+资源前拒绝。仍受支持的旧修订实际调谐并验证，缺少事先取得的数据兼容证据仍须进行该验证。
+回滚复用原 PVC。Driver 持久记录原 Session/代次要求的 provenance、lane 和 barrier，原终态
+和事件保持可读；原 active、unknown 或新协议状态仅按原身份核实，不新建 Session/Turn、
+回填成功或重发工具。仅在旧修订实际通过状态兼容、执行屏障及 §10.9 隔离验证后恢复服务；
+否则保持路由关闭，显示“暂时不可用”，保留原数据、unknown、fence 与核实证据。
 
 官方 release、私有接缝声明和 native contract 须先完成适用架构/安全/维护评审，随后才更新
 pin。真实 target 产物、built-ins 正向能力、隔离、故障与恢复均按 Runtime HLD 第 11 节验证；
@@ -2291,16 +2290,17 @@ OpenCode 模型传输与 Execution Key 版本、原 Session 和 Connection 独�
 标准模板按 [PRD 第 4 节](../prd/PRD-agent-platform-M1.md#4-标准模板) 装配固定版本的原生功能。各生产启动路径都须核对 Harness 的有效配置，
 包括命令行参数、配置文件、SDK 参数及上游默认值。上游需要显式开启的功能由模板启用。涉及模型的原生后台任务沿用本节的平台中介调用规则。
 
-四个标准模板在 Session Sandbox 内默认启用固定版本提供的完整原生工具目录：shell 与进程、文件读写、
-编辑与补丁、目录列举与搜索、原生 Skill 及其脚本，以及该版本自带的网络工具。平台不能用静态
-allowlist 隐藏该目录中的 tool；新增或未知的原生 tool 必须沿上游身份透传并记录事实。隔离依据是
+四个标准模板在 Session Sandbox 内默认启用固定版本已验证隔离的原生工具。Shell 与进程、
+文件读写、编辑与补丁、目录列举与搜索、原生 Skill 及脚本、内置网络工具分别核对执行边界。
+依赖下文已停用入口的 Shell 命令拒绝执行，其余工具沿各自边界准入。平台不能用静态 allowlist
+隐藏已准入的工具；新增或未知的工具在通过适用准入后沿上游身份透传并记录事实。隔离依据是
 §10.1.1 的 Session Sandbox，以及 §10.9 等各 Driver 的 Conversation 文件边界。原生工具不以缺少每次
 尝试的执行前回调为由拒绝，Driver 也不能为此退回只允许模型输出的模式。自定义 Agent 不受本节约束。
 
 | 类别 | 范围 | 准入与事实 |
 | --- | --- | --- |
-| Sandbox 内本地操作 | 命令、脚本、后台进程、文件读写/编辑/补丁、列举与搜索 | 默认放行；同时受 Conversation 文件边界、独立进程/挂载/IPC namespace、设备与 syscall 限制及资源配额约束，不得访问其他 Conversation 或宿主控制面。Driver 从原生开始与终态事件记录工具事实（§18.1），不保存执行前 intent，也不逐次重验 Host 授权 |
-| 原生直接出网 | 命令行网络访问、包管理器、原生网络工具 | 由部署批准的出站策略（§10.1.1）在网络层预先授权；Runtime 只记录工具事实，不逐请求拦截。策略外目标由网络层拒绝 |
+| Sandbox 内本地操作 | 命令、脚本、后台进程、文件读写/编辑/补丁、列举与搜索 | 按工具验证执行边界后放行；依赖已停用入口的 Shell 在启动前拒绝。其余操作受 Conversation 文件边界、独立进程/挂载/IPC namespace、设备与 syscall 限制及资源配额约束，不得访问其他 Conversation 或宿主控制面。Driver 从原生开始与终态事件记录工具事实（§18.1），不保存执行前 intent，也不逐次重验 Host 授权 |
+| 原生直接出网 | 命令行网络访问、包管理器、原生网络工具 | 仅对已准入的工具，由部署批准的出站策略（§10.1.1）在网络层预先授权；Runtime 记录工具事实。策略外目标由网络层拒绝 |
 | 平台中介调用 | 模型请求（§10.8、§10.10）、Driver 执行的标准 MCP 与 Connection 调用（§13.5.4）、Driver 执行的受控工具、平台文件与接口操作、Browser 外部副作用（§11.5） | 这就是 PRD §13.3 所说的外部操作，保留持久 intent、当前授权、结果或 unknown 的执行前屏障（§18.3） |
 
 模型供应商托管的工具（例如 Codex `web_search`）随模型请求执行，属于平台中介调用，是否可用取决于
