@@ -105,6 +105,15 @@ Platform 不能自动发现 blob 变化，前提可能因此未被及时复核�
 
 EP-1123 获批后另开后续 PR：接入事务回读、完成回溯核对并移除例外。
 
+## 增补：同主体重新授权独立于历史清理
+
+[#5281](https://github.com/AgoraIO-Extensions/agent-infra/issues/5281) 决定在限时例外内让同一用户
+以原 Connection 主体重新授权全新安装。取舍是保留旧失败和解除未决，可以让有当前授权的使用者继续工作。
+待核对状态仍存在，首次绑定按人工审计确认员工身份的局限仍适用。旧安装范围、拒绝条件与完成解除的门禁
+统一见[工程 Spec §13.5.7 同主体重新授权](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#同主体重新授权)。
+现场原记录见 [#4665](https://github.com/AgoraIO-Extensions/agent-infra/issues/4665#issuecomment-7400892845)
+和 [#5081](https://github.com/AgoraIO-Extensions/agent-infra/issues/5081)。
+
 ## 增补：批准绑定不变式源文件，不绑定 Connection 运行版本
 
 原做法把例外批准绑定到已核实的 Connection 版本，Connection 每次发版都要撤回并重新签批，
