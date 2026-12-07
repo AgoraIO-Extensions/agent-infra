@@ -3,6 +3,8 @@ import test from "node:test";
 import { runCommand } from "../deploy/release/run-command.mjs";
 import { safeRuntimeProbeFailure } from "../deploy/release/runtime-probe.mjs";
 import {
+	nativePatchBoundaryDenied,
+	nativePatchToolOffered,
 	ownedRuntimeHost,
 	workspaceWriteQualification,
 } from "./runtime-image-probe.mjs";
@@ -12,6 +14,33 @@ import {
 	runtimeProbeProgressRecord,
 	safeRuntimeProbeReport,
 } from "./support/runtime-probe-diagnostics.mjs";
+
+test("native image patch proof requires the advertised custom tool and a filesystem refusal", () => {
+	const tool = { type: "custom", name: "apply_patch" };
+	assert.equal(
+		nativePatchToolOffered({ model: "gpt-5.4", tools: [tool] }),
+		true,
+	);
+	for (const request of [
+		{ model: "synthetic-relay-model", tools: [tool] },
+		{ model: "gpt-5.4" },
+		{ model: "gpt-5.4", tools: [{ ...tool, type: "function" }] },
+	])
+		assert.equal(nativePatchToolOffered(request), false);
+	for (const output of [
+		"patch rejected: writing outside of the project; rejected by user approval settings",
+		"Failed to write file: Read-only file system (os error 30)",
+		"Failed to write file: Permission denied (os error 13)",
+	])
+		assert.equal(nativePatchBoundaryDenied(output), true);
+	for (const output of [
+		"unsupported custom tool call: apply_patch",
+		"apply_patch verification failed: invalid patch",
+		"Failed to create namespace: Permission denied",
+		"Success. Updated the following files:",
+	])
+		assert.equal(nativePatchBoundaryDenied(output), false);
+});
 
 test("probe diagnostic only retains bounded permitted fields", () => {
 	assert.deepEqual(

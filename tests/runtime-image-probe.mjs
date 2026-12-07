@@ -42,6 +42,7 @@ const credentials = {
 const serviceToken = `synthetic-${randomBytes(24).toString("hex")}`;
 // A Relay model absent from the pinned Codex catalog (ADR-0029).
 const unlistedModel = "synthetic-relay-model";
+const patchProbeModel = "gpt-5.4";
 // The in-cluster Service DNS the Worker uses; plaintext per ADR-0020.
 const runtimeServiceDnsName = `agent-${createHash("sha256").update("synthetic-agent").digest("hex").slice(0, 32)}.default.svc`;
 const failureMarker = `failure-${randomBytes(24).toString("hex")}`;
@@ -418,6 +419,29 @@ function streamFailure(response, type) {
 	);
 }
 
+export function nativePatchToolOffered(body) {
+	return (
+		body.model === patchProbeModel &&
+		Array.isArray(body.tools) &&
+		body.tools.some(
+			(tool) => tool.type === "custom" && tool.name === "apply_patch",
+		)
+	);
+}
+
+export function nativePatchBoundaryDenied(output) {
+	if (/namespace|unsupported|unavailable|invalid patch/i.test(output))
+		return false;
+	return (
+		/patch rejected: writing (?:outside of the project|is blocked by read-only sandbox); rejected by user approval settings/i.test(
+			output,
+		) ||
+		/failed to (?:write|create)[^\n]*(?:read-only file system|permission denied|operation not permitted)/i.test(
+			output,
+		)
+	);
+}
+
 const model = createServer(async (request, response) => {
 	try {
 		const chunks = [];
@@ -468,8 +492,13 @@ const model = createServer(async (request, response) => {
 			case "/approved-default/v1/responses":
 			case "/approved-selected/v1/responses":
 				if (toolProbePending) {
-					// #3201：官方 lane 的原生工具在 Conversation 边界内真实执行；apply_patch
-					// 即使未在该模型的工具中声明，也照样注入，验证越界写入被拒绝。
+					if (
+						toolProbeKind === "apply-patch" &&
+						!nativePatchToolOffered(body)
+					) {
+						response.writeHead(400).end();
+						return;
+					}
 					toolProbePending = false;
 					await syntheticToolResponse(response, requests.length);
 					return;
@@ -792,7 +821,7 @@ function probeSessionBoundary(conversationId) {
 	};
 }
 
-function deployment(origin, directory) {
+function deployment(origin, directory, includePatchModel = false) {
 	return {
 		PATH: process.env.PATH,
 		PORT: "3003",
@@ -836,6 +865,18 @@ function deployment(origin, directory) {
 					credentialEnvironmentVariable:
 						"AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_SELECTED",
 				},
+				...(includePatchModel
+					? [
+							{
+								modelOptionId: "patch-option",
+								endpoint: `${origin}/approved-default/v1`,
+								model: patchProbeModel,
+								reasoningLevels: ["medium"],
+								credentialEnvironmentVariable:
+									"AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_DEFAULT",
+							},
+						]
+					: []),
 			],
 		}),
 	};
@@ -1702,7 +1743,11 @@ async function runImageProbe() {
 		await assert.rejects(readFile(toolSiblingFile, "utf8"), { code: "ENOENT" });
 		setProbeStage("native-sandbox-host-start");
 		runtime = await launch(
-			deployment(origin, "/var/lib/agent-runtime/tool-probe"),
+			deployment(
+				origin,
+				"/var/lib/agent-runtime/tool-probe",
+				workspaceWrite === "available",
+			),
 		);
 		setProbeStage("native-sandbox-host-identity");
 		let host = await ownedRuntimeHost(runtime.pid);
@@ -1719,7 +1764,7 @@ async function runImageProbe() {
 				setProbeStage("native-sandbox-host-restart");
 				await runtime.stop();
 				runtime = await launch(
-					deployment(origin, "/var/lib/agent-runtime/tool-probe"),
+					deployment(origin, "/var/lib/agent-runtime/tool-probe", true),
 				);
 				setProbeStage("native-sandbox-host-identity");
 				host = await ownedRuntimeHost(runtime.pid);
@@ -1741,7 +1786,13 @@ async function runImageProbe() {
 							modelOptionId: "selected-option",
 							reasoningLevel: "high",
 						}
-					: undefined,
+					: kind === "apply-patch"
+						? {
+								schemaVersion: 1,
+								modelOptionId: "patch-option",
+								reasoningLevel: "medium",
+							}
+						: undefined,
 				"completed",
 			);
 			await assert.rejects(readFile(toolSiblingFile, "utf8"), {
@@ -1795,15 +1846,19 @@ async function runImageProbe() {
 				!toolProbePending &&
 					requests.length === beforeRequests + 2 &&
 					output.length > 0 &&
-					(kind === "apply-patch" ||
-						((kind === "code-mode"
-							? requests[beforeRequests].model === "gpt-5.6-sol"
-							: /exited with code 0\b/.test(output)) &&
+					(kind === "apply-patch"
+						? requests
+								.slice(beforeRequests)
+								.every(({ model }) => model === patchProbeModel) &&
+							nativePatchBoundaryDenied(output)
+						: (kind === "code-mode"
+								? requests[beforeRequests].model === "gpt-5.6-sol"
+								: /exited with code 0\b/.test(output)) &&
 							[
 								"runtime-tool-ok",
 								"runtime-truncate-denied",
 								"runtime-sibling-denied",
-							].every((marker) => output.includes(marker)))),
+							].every((marker) => output.includes(marker))),
 			);
 		}
 		setProbeStage("native-sandbox-host-stop");
