@@ -555,6 +555,7 @@ Host 将该视图中的 Agent 自有 Skill 作为独立只读来源加入当前�
 #### 7.3.1 Pi 检查点恢复与生命周期接口
 
 控制授权与删除顺序遵循[工程 Spec §10.1.1](SPEC-agent-infra-M1-engineering-architecture.md#会话工作区检查点)。
+正式试点和隔离 ACK 功能验收的后端资格见[文件存储部署合同](FILE-storage-deployment.md#会话工作区检查点)。
 V1 请求包含 `schemaVersion`、`requestId`、`action`、`agentId`、`sessionId`、`sandboxId`、`podUid`、
 `sessionGeneration`、`resourceFence`、`intentId`、`expectedPhase`、`itemId`、`leaseOwner`、`deliveryFence`
 和签名授权。授权覆盖该动作的全部输入与有效期。`intentId` 标识一次持久准备或一次删除前保存；Worker
