@@ -1443,6 +1443,23 @@ data。原 `receipt.json` 始终保留原值。新键占用后停止再次派发
 `binding.operation` 查询。旧 operation 只反馈旧 claimed/unknown。原 C1 操作也继续按原
 unknown 证据对账。
 
+在独立资格 `47736802747/1` 也以 claimed/unknown 结束并关窗后，
+[#4520 的新增授权](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520#issuecomment-7473480611)
+允许原发布者在同一安装再发送一次合成资格请求。沿用步骤 1 至 6 和原受保护维护入口。
+原资格 `47591911055/1`、第一追加 `47736802747/1`、具名 Secret UID 和两个 Base64 原值保持。
+
+在原 `recoveryQualificationIntent` 字段集合中使用 `schemaVersion: 2`，并增加
+`previousIntentOperation`（`47736802747/1`）与 `previousIntentSha256`
+（`data["recovery-intent.json"]` Base64 字符串的 SHA-256 十六进制小写值）。
+`originalOperation` 与 `originalReceiptSha256` 仍绑定 `receipt.json`，`receiptUid` 仍绑定原槽。
+使用与前两次均不同的完整 UUID owner 和新的 scope 摘要。安装、namespace UID、候选及活动镜像
+必须和两条旧记录相同。派发全新的 workflow run，仅允许 attempt 1。
+
+登记和交付只写固定键 `recovery-follow-up.json`，每次 CAS 核对槽 UID、资源版本和完整 data，
+写后回读核实。该键存在即停止派发。写响应不明、写后失配或执行失败时，仍按原步骤收口和对账。
+保留三条记录与当前批准描述，按各自 operation 查询。两条旧 operation 仍返回各自的
+claimed/unknown。只有本次 operation 返回绑定一致、证据齐全且有效的 passed 才可进入采用。
+
 在原安装的 [r30 首次装配](./ISOLATED-PUBLICATION-ASSEMBLY.md)完成后，发布者通过原私有
 供给在 `ack4405-maintenance` 加入具名
 `codex-recovery-adoption.json`。该文件包含 `schemaVersion: 1`、`executorSource`（制定计划时

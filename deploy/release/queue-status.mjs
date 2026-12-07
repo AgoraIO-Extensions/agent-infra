@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { github } from "./pr-gate-receipt.mjs";
+import { completeListing, github } from "./pr-gate-receipt.mjs";
 import { previewArtifactReader } from "./preview-artifact.ts";
 
 export function queueState(run, reasons = []) {
@@ -77,8 +77,14 @@ export function errorCodes(text = "") {
 
 function targetRuns(target, api) {
 	const file = target === "production" ? "deploy-production.yml" : "deploy-preview.yml";
-	const runs = api(`actions/workflows/${file}/runs?branch=main&per_page=30`).workflow_runs;
+	// Keep branch filtering local because GitHub caps filtered searches at 1,000 runs.
+	const pages = api(`actions/workflows/${file}/runs?per_page=100`, [
+		"--paginate", "--jq",
+		"{total_count, workflow_runs: [.workflow_runs[] | {id, head_branch, display_title, status, conclusion, created_at, run_attempt}]} | tojson",
+	]);
+	const runs = completeListing(pages, "workflow_runs", "Deployment workflow run listing is incomplete");
 	return runs
+		.filter((run) => run.head_branch === "main")
 		.filter((run) => target === "production" || run.display_title?.startsWith(`deploy-preview | ${target} |`))
 		.filter((run) => WRITE_COMMAND.test(run.display_title ?? ""));
 }
