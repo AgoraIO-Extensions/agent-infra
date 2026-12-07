@@ -376,7 +376,7 @@ finalizer 不得返回 Promise/thenable、执行工具/模型/业务或写持久
 
 | 默认 Driver | Web V2 可调用能力 | 受限原因 |
 | --- | --- | --- |
-| Codex app-server | `thread/read`（查看原生会话状态）、`thread/compact/start`（压缩） | 压缩按执行授权与原 Session 的模型配置复核 |
+| Codex app-server | `thread/read`（查看原生会话状态）、`thread/compact/start`（压缩） | 原线程未装载时，目录说明压缩不可用，保留只读状态查询。已装载时按执行授权与原 Session 的模型配置复核 |
 | Claude Native | `compact`（有状态，无参数） | 只接受原 SDK 发现的条目。复用 V6 冻结的模型选择和 Key，经已授权的原会话 resume 发送 SDK 原生命令。缺少逐次模型授权时显示协议限制 |
 | OpenCode ACP | 无 V2 命令 | ACP 有命令目录通知和原生调用路径，默认 Driver 尚缺 V2 目录及受限操作映射。Paseo 的 `review` 映射独立保留 |
 | Pi RPC | 无 V2 命令 | `get_commands` 发现扩展、模板与 Skill，`compact` 是独立 RPC。默认 Driver 尚缺 V2 目录及有状态准入。Paseo 的仅展示发现独立保留 |
@@ -396,6 +396,9 @@ Codex 的首个只读原生命令定义为“查看原生会话状态”：目�
 不发布完成；模型请求和原生内部 retry 的事实、授权与 unknown 处理沿 §8.5.2。
 旧 Host/Driver 只支持状态查询时继续明确表示压缩不可用；上述合同及真实调用未验收前，
 不能仅因官方存在该方法就把压缩列入可用命令目录。
+
+Claude Native V2 `/compact` 在同一已绑定的 SDK Query 中确认手动 `compact_boundary` 和成功终态后记录完成。
+SDK 明确报告历史不足时记录失败；只有通用成功结果时保留 unknown。
 
 有状态命令的公开 Invocation V3、持久计划 V2、Native V6 及 Key restore 版本边界统一见
 [工程 Spec §11.4.1](SPEC-agent-infra-M1-engineering-architecture.md#1141-有状态原生命令)。

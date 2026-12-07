@@ -5173,7 +5173,6 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		{
 			readonly revision: string;
 			readonly snapshot: string;
-			readonly conflictingNames?: readonly string[];
 		}
 	>();
 	private runtimeRequirementsMatch(session: CodexSession) {
@@ -7882,7 +7881,10 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		};
 	}
 
-	private nativeCommandDirectoryV2(binding: NativeCommandBinding) {
+	private nativeCommandDirectoryV2(
+		binding: NativeCommandBinding,
+		status?: ReturnType<typeof parseNativeCommandStatus>,
+	) {
 		const base = this.nativeCommandDirectory(binding);
 		const revision = createHash("sha256")
 			.update(
@@ -7916,20 +7918,36 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 					effect: "read_only",
 					availability: "available",
 				},
-				{
-					schemaVersion: 2,
-					id: createHash("sha256")
-						.update(`thread/compact/start:${revision}`)
-						.digest("hex"),
-					kind: "command",
-					name: "compact",
-					description: "通过 Codex 原生 thread/compact/start 压缩当前上下文",
-					source,
-					parameters: [],
-					effect: "state_changing",
-					availability: "available",
-				},
+				...(status === "not_loaded"
+					? []
+					: [
+							{
+								schemaVersion: 2,
+								id: createHash("sha256")
+									.update(`thread/compact/start:${revision}`)
+									.digest("hex"),
+								kind: "command",
+								name: "compact",
+								description:
+									"通过 Codex 原生 thread/compact/start 压缩当前上下文",
+								source,
+								parameters: [],
+								effect: "state_changing",
+								availability: "available",
+							},
+						]),
 			],
+			...(status === "not_loaded"
+				? {
+						discoveredCommands: [
+							{
+								name: "compact",
+								description: "原生会话尚未装载，无法压缩上下文。",
+								argumentHint: "",
+							},
+						],
+					}
+				: {}),
 		});
 	}
 
@@ -8005,12 +8023,6 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		const receipt = this.nativeSkillDirectoryReceipts.get(
 			command.nativeSessionRef,
 		);
-		if (receipt?.conflictingNames?.includes(command.capabilityName))
-			throw new RuntimeHostError(
-				"RUNTIME_SKILL_SOURCE_CONFLICT",
-				"RUNTIME_SKILL_SOURCE_CONFLICT",
-				409,
-			);
 		if (
 			!receipt ||
 			receipt.revision !== command.directoryRevision ||
@@ -8065,12 +8077,6 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		const receipt = this.nativeSkillDirectoryReceipts.get(
 			input.nativeSessionRef,
 		);
-		if (receipt?.conflictingNames?.includes(input.capabilityName))
-			throw new RuntimeHostError(
-				"RUNTIME_SKILL_SOURCE_CONFLICT",
-				"RUNTIME_SKILL_SOURCE_CONFLICT",
-				409,
-			);
 		if (
 			!receipt ||
 			receipt.revision !== input.directoryRevision ||
@@ -8154,7 +8160,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			binding,
 			metadataRead,
 			undefined,
-			() => this.nativeCommandDirectoryV2(binding),
+			({ status }) => this.nativeCommandDirectoryV2(binding, status),
 		);
 	}
 
@@ -8252,7 +8258,6 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			| {
 					revision: string;
 					snapshot: string;
-					conflictingNames?: readonly string[];
 			  }
 			| undefined;
 		return metadataRead.wait(
@@ -8269,21 +8274,25 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 					),
 				),
 				liveDeployment ?? this.readMountedDeploymentSkills(binding),
-			]),
-			([response, deployment]) => {
-				const conflicts = new Set(deployment.conflictingNames);
-				const availableDescriptor =
-					descriptor && !conflicts.has(descriptor.manifest.name)
-						? descriptor
-						: undefined;
-				const availableEntries = mountedEntries?.filter(
-					(entry) => !conflicts.has(entry.name),
-				);
+			]).then(([response, deployment]) => {
+				metadataRead.assertCurrent();
+				if (deployment.conflictingNames.length)
+					throw new RuntimeHostError(
+						"RUNTIME_SKILL_SOURCE_CONFLICT",
+						"RUNTIME_SKILL_SOURCE_CONFLICT",
+						409,
+					);
+				// skills/list provides metadata. Verify the Applied entry bytes on the mounted root.
+				if (mountedEntries?.length)
+					nativeSkillEntries(descriptor, this.skillDirectory);
+				return response;
+			}),
+			(response) => {
 				const approved = approveCombinedSkillResponse(
 					response,
 					process.launch.cwd,
-					liveDeployment ? availableDescriptor : descriptor,
-					liveDeployment ? availableEntries : mountedEntries,
+					descriptor,
+					mountedEntries,
 					liveDeployment?.ownerEntries,
 				);
 				assertMountedCurrent();
@@ -8309,27 +8318,26 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 					)
 					.digest("hex");
 				const capabilities = [
-					...(availableDescriptor
+					...(descriptor
 						? [
 								{
 									id: createHash("sha256")
 										.update(`installed-skill:${revision}`)
 										.digest("hex"),
 									kind: "skill" as const,
-									name: availableDescriptor.manifest.name,
+									name: descriptor.manifest.name,
 									description:
-										approved.descriptionByName.get(
-											availableDescriptor.manifest.name,
-										) ?? "",
+										approved.descriptionByName.get(descriptor.manifest.name) ??
+										"",
 									source: {
-										name: availableDescriptor.manifest.source.repository,
-										version: availableDescriptor.manifest.version,
+										name: descriptor.manifest.source.repository,
+										version: descriptor.manifest.version,
 									},
 									availability: "discovered" as const,
 								},
 							]
 						: []),
-					...(availableEntries ?? []).map((entry) => ({
+					...(mountedEntries ?? []).map((entry) => ({
 						id: createHash("sha256")
 							.update(`mounted-skill:${revision}:${entry.name}`)
 							.digest("hex"),
@@ -8352,9 +8360,6 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 				if (descriptor || mountedEntries) {
 					receipt = {
 						revision,
-						...(deployment?.conflictingNames.length
-							? { conflictingNames: deployment.conflictingNames }
-							: {}),
 						snapshot: nativeSkillSnapshot(
 							descriptor,
 							mountedGenerationId,
@@ -9486,12 +9491,6 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		const receipt = this.nativeSkillDirectoryReceipts.get(
 			nativeSessionRef ?? "",
 		);
-		if (receipt?.conflictingNames?.includes(command.nativeSkill.name))
-			throw new RuntimeHostError(
-				"RUNTIME_SKILL_SOURCE_CONFLICT",
-				"RUNTIME_SKILL_SOURCE_CONFLICT",
-				409,
-			);
 		if (
 			!receipt ||
 			receipt.revision !== command.nativeSkill.directoryRevision ||

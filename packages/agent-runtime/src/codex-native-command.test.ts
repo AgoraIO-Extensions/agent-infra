@@ -63,6 +63,7 @@ async function fixture(
 		? new CompactModelTransport()
 		: new MetadataTransport();
 	if (stateful) {
+		transport.status = { type: "idle" };
 		transport.threadId = randomUUID();
 		transport.compactTurnId = randomUUID();
 		transport.compactItemId = randomUUID();
@@ -329,6 +330,7 @@ describe("Codex native command result lifecycle", () => {
 
 	it("exposes compact only through the versioned state-changing directory", async () => {
 		const f = await fixture();
+		f.transport.status = { type: "idle" };
 		const projection = await f.driver.readNativeMetadataV2("commands", f.read);
 		expect(projection.capabilities).toEqual(
 			expect.arrayContaining([
@@ -349,8 +351,29 @@ describe("Codex native command result lifecycle", () => {
 		);
 	});
 
+	it("shows why compact is disabled for a cold thread and keeps its read-only command", async () => {
+		const f = await fixture();
+		const projection = await f.driver.readNativeMetadataV2("commands", f.read);
+		expect(projection.capabilities).toEqual([
+			expect.objectContaining({
+				name: "查看原生会话状态",
+				effect: "read_only",
+			}),
+		]);
+		expect(projection.discoveredCommands).toEqual([
+			expect.objectContaining({
+				name: "compact",
+				description: "原生会话尚未装载，无法压缩上下文。",
+			}),
+		]);
+		expect(f.transport.requests.map(({ method }) => method)).not.toContain(
+			"thread/resume",
+		);
+	});
+
 	it("fails closed before RPC when a stateful command lacks a V2 submit binding", async () => {
 		const f = await fixture();
+		f.transport.status = { type: "idle" };
 		const projection = await f.driver.readNativeMetadataV2("commands", f.read);
 		const compact = projection.capabilities.find(
 			(entry) => entry.name === "compact",

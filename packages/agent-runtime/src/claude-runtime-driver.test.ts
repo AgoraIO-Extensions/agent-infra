@@ -19,6 +19,7 @@ import {
 	claudeCommand,
 	claudeNativeFixture,
 } from "./claude-native.test-support.js";
+import * as claudeQueryModule from "./claude-query.js";
 import {
 	type ClaudeNativeCommandReadContext,
 	ClaudeRuntimeDriver,
@@ -36,6 +37,7 @@ import type {
 } from "./driver.js";
 import { DurableJsonFile } from "./durable-json.js";
 import { DynamicConnectionRefusalV1 } from "./dynamic-connection.js";
+import { runtimeAuthorizationDenied } from "./runtime-authorization.js";
 import {
 	type RuntimeFileBridgePortV1,
 	RuntimeFileInputRejectedError,
@@ -203,7 +205,13 @@ it("projects Claude Native compact as a V2 state-changing command on the origina
 
 it.each([
 	"completed",
+	"success-without-compaction-result",
+	"not-enough-history",
+	"auto-boundary",
 	"revoked-before-send",
+	"expired-before-send",
+	"expired-after-admission",
+	"expired-before-driver",
 	"revoked-after-admission",
 	"interrupted-after-terminal-write",
 ] as const)(
@@ -215,6 +223,13 @@ it.each([
 			const accepted = await fixture.driver.execute(seed);
 			const nativeSessionRef = accepted.nativeSessionRef;
 			await fixture.settled(nativeSessionRef, seed.executionId);
+			if (mode === "completed") {
+				for (let index = 0; index < 3; index++) {
+					const followUp = claudeCommand(`compact-history-${index}`);
+					await fixture.driver.execute(followUp);
+					await fixture.settled(nativeSessionRef, followUp.executionId);
+				}
+			}
 			const selected = await fixture.driver.readNativeMetadataV2(
 				"commands",
 				metadataRead(nativeSessionRef),
@@ -278,31 +293,75 @@ it.each([
 				code: "RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED",
 			});
 			expect(fixture.calls).toHaveLength(callsBefore);
-			if (mode === "revoked-before-send") {
+			if (mode === "expired-before-driver") {
+				const refusal = {
+					result: {
+						outcome: "rejected",
+						code: "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
+						reason: "authorization_expired",
+					},
+				};
+				await expect(
+					fixture.driver.recordExpiredNativeCommand(command),
+				).resolves.toMatchObject(refusal);
+				await fixture.restart();
+				await expect(
+					fixture.driver.lookupOperation(command),
+				).resolves.toMatchObject({
+					state: "found",
+					record: refusal,
+				});
+				expect(fixture.calls).toHaveLength(callsBefore);
+				return;
+			}
+			if (mode === "revoked-before-send" || mode === "expired-before-send") {
 				let confirmations = 0;
 				const beforeSend = {
 					nativeCommand: {
 						...context.nativeCommand,
 						revalidate: async () => {
-							if (++confirmations === 2) throw new Error("revoked");
+							if (++confirmations === 2) {
+								if (mode === "expired-before-send")
+									runtimeAuthorizationDenied("operation-business-expired");
+								runtimeAuthorizationDenied();
+							}
 							return authority;
 						},
 					},
 				};
-				await expect(
-					fixture.driver.execute(command, beforeSend),
-				).rejects.toMatchObject({
-					code: "RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED",
-				});
+				const refusal = {
+					result: {
+						outcome: "rejected",
+						code: "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
+					},
+				};
+				if (mode === "expired-before-send")
+					Object.assign(refusal.result, { reason: "authorization_expired" });
+				const execution = fixture.driver.execute(command, beforeSend);
+				await execution.catch(() => {});
 				expect(confirmations).toBe(2);
-				await expect(fixture.driver.lookupOperation(command)).resolves.toEqual({
-					state: "missing",
-				});
 				expect(fixture.calls).toHaveLength(callsBefore);
+				await fixture.restart();
+				expect(
+					await fixture.driver.getStatus(nativeSessionRef, seed.executionId),
+				).toBe("completed");
+				await expect(execution).resolves.toMatchObject(refusal);
+				await expect(
+					fixture.driver.lookupOperation(command),
+				).resolves.toMatchObject({
+					state: "found",
+					record: refusal,
+				});
+				const next = claudeCommand("after-early-refusal");
+				expect((await fixture.driver.execute(next)).nativeSessionRef).toBe(
+					nativeSessionRef,
+				);
+				await fixture.settled(nativeSessionRef, next.executionId);
 				return;
 			}
 			if (
 				mode === "revoked-after-admission" ||
+				mode === "expired-after-admission" ||
 				mode === "interrupted-after-terminal-write"
 			) {
 				let confirmations = 0;
@@ -312,7 +371,11 @@ it.each([
 						...context.nativeCommand,
 						assertCurrent: () => {
 							if (confirmations === 2 && ++assertionsAfterConfirmation === 2)
-								throw new Error("revoked");
+								runtimeAuthorizationDenied(
+									mode === "expired-after-admission"
+										? "operation-business-expired"
+										: undefined,
+								);
 							return authority;
 						},
 						revalidate: async () => {
@@ -327,6 +390,8 @@ it.each([
 						code: "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
 					},
 				};
+				if (mode === "expired-after-admission")
+					Object.assign(refusal.result, { reason: "authorization_expired" });
 				if (mode === "interrupted-after-terminal-write") {
 					const update = DurableJsonFile.prototype.update;
 					const spy = vi
@@ -379,6 +444,89 @@ it.each([
 				await fixture.settled(nativeSessionRef, next.executionId);
 				return;
 			}
+			if (
+				mode === "success-without-compaction-result" ||
+				mode === "not-enough-history" ||
+				mode === "auto-boundary"
+			) {
+				const originalQuery = claudeQueryModule.claudeQuery;
+				const query = vi
+					.spyOn(claudeQueryModule, "claudeQuery")
+					.mockImplementation((...args) => {
+						const native = originalQuery(...args);
+						const messages = native.query[Symbol.asyncIterator]();
+						const wrapMessages = vi
+							.spyOn(native.query, Symbol.asyncIterator)
+							.mockImplementation(async function* () {
+								for await (const message of messages) {
+									if (
+										message.type === "system" &&
+										message.subtype === "compact_boundary"
+									)
+										continue;
+									if (
+										message.type === "result" &&
+										message.subtype === "success"
+									) {
+										if (mode === "auto-boundary")
+											yield {
+												type: "system" as const,
+												subtype: "compact_boundary" as const,
+												uuid: message.uuid,
+												session_id: message.session_id,
+												compact_metadata: {
+													trigger: "auto" as const,
+													pre_tokens: 100,
+												},
+											};
+										yield {
+											...message,
+											result:
+												mode === "not-enough-history"
+													? "Not enough messages to compact."
+													: "",
+										};
+									} else yield message;
+								}
+							});
+						return {
+							...native,
+							close: async () => {
+								wrapMessages.mockRestore();
+								await native.close();
+							},
+						};
+					});
+				try {
+					await fixture.driver.execute(command, context);
+					const status = mode === "not-enough-history" ? "failed" : "unknown";
+					await vi.waitFor(async () => {
+						expect(
+							await fixture.driver.getStatus(
+								nativeSessionRef,
+								command.executionId,
+							),
+						).toBe(status);
+					});
+					await fixture.restart();
+					expect(
+						await fixture.driver.getStatus(
+							nativeSessionRef,
+							command.executionId,
+						),
+					).toBe(status);
+				} finally {
+					query.mockRestore();
+				}
+				if (mode === "not-enough-history") {
+					const next = claudeCommand("after-compact-no-op");
+					expect((await fixture.driver.execute(next)).nativeSessionRef).toBe(
+						nativeSessionRef,
+					);
+					await fixture.settled(nativeSessionRef, next.executionId);
+				}
+				return;
+			}
 			const first = await fixture.driver.execute(
 				fixture.driver.createNativeCommandCommandV2(command),
 				context,
@@ -406,6 +554,11 @@ it.each([
 				result: { outcome: "accepted" },
 			});
 			expect(fixture.calls).toHaveLength(callsAfter);
+			const next = claudeCommand("after-successful-compact");
+			expect((await fixture.driver.execute(next)).nativeSessionRef).toBe(
+				nativeSessionRef,
+			);
+			await fixture.settled(nativeSessionRef, next.executionId);
 		} finally {
 			await fixture.close();
 		}

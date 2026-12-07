@@ -128,7 +128,10 @@ import {
 	publishedDeploymentReadActions,
 	publishedDeploymentSkillInstructions,
 } from "./published-deployment-skills.js";
-import { runtimeAuthorizationDenied } from "./runtime-authorization.js";
+import {
+	isRuntimeAuthorizationDenial,
+	runtimeAuthorizationDenied,
+} from "./runtime-authorization.js";
 import {
 	declareRuntimeTurnNotSubmittedBeforeNativeSubmitV1,
 	type RuntimeFileBridgePortV1,
@@ -380,6 +383,7 @@ function validMessagesTransportDiagnostic(
 }
 
 interface Turn {
+	manualCompactionConfirmed?: true;
 	kind?: "submit-turn" | "native-command";
 	executionId: string;
 	turnId: string;
@@ -699,6 +703,25 @@ function verifiedClaudeNativeSkillNames(
 	return launchOptions.skills === undefined
 		? undefined
 		: new Set(launchOptions.skills);
+}
+
+function compactRefusal(
+	reason?: "authorization_expired",
+): RuntimeDriverOperationRecord["result"] {
+	return {
+		outcome: "rejected",
+		code: "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
+		message: "Native command was not submitted",
+		retryable: false,
+		...(reason ? { reason } : {}),
+	};
+}
+
+function isCompactAuthorizationExpired(error: unknown) {
+	return (
+		isRuntimeAuthorizationDenial(error) &&
+		error.diagnostic === "operation-business-expired"
+	);
 }
 
 async function boundedNativeCommandRead<T>(
@@ -1238,6 +1261,20 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 					)
 						unavailable();
 					if (
+						turn.manualCompactionConfirmed !== undefined &&
+						(turn.manualCompactionConfirmed !== true ||
+							turn.kind !== "native-command" ||
+							turn.status !== "completed" ||
+							!state.operations.some(
+								({ key, record }) =>
+									key === turn.operationKey &&
+									record?.schemaVersion === 2 &&
+									record.kind === "native-command" &&
+									record.result.outcome === "accepted",
+							))
+					)
+						unavailable();
+					if (
 						turn.modelResponse !== undefined &&
 						(!turn.modelResponse ||
 							!["sent", "completed", "failed", "unknown"].includes(
@@ -1719,12 +1756,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			conflict();
 		const assertCompactCurrent = () => {
 			if (!compactV2) return;
-			if (
-				!authority ||
-				authority.signal.aborted ||
-				authority.expiresAt <= Date.now() ||
-				this.closed
-			)
+			if (!authority || authority.signal.aborted || this.closed)
 				runtimeAuthorizationDenied();
 			const scope = authority.assertCurrent().scope;
 			if (
@@ -1732,7 +1764,8 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				scope.agentId !== compactV2.agentId ||
 				scope.conversationId !== compactV2.conversationId ||
 				scope.executionId !== compactV2.executionId ||
-				scope.sessionGeneration !== compactV2.sessionGeneration
+				scope.sessionGeneration !== compactV2.sessionGeneration ||
+				authority.expiresAt <= Date.now()
 			)
 				runtimeAuthorizationDenied();
 		};
@@ -1751,7 +1784,17 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				!this.handles.has(ref)
 			)
 				throw new RuntimeNativeCommandNotSubmittedError();
-			await revalidateCompact();
+			try {
+				await revalidateCompact();
+			} catch (error) {
+				if (isCompactAuthorizationExpired(error))
+					return this.resolve(
+						file,
+						command,
+						compactRefusal("authorization_expired"),
+					);
+				throw error;
+			}
 		}
 		const nativeCommandInput =
 			command.kind === "native-command"
@@ -1889,13 +1932,19 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 							: [],
 					),
 				);
+				// The SDK exposes only the active transcript after a manual compaction.
+				const lastCompaction = before.turns.findLastIndex(
+					(turn) => turn.manualCompactionConfirmed,
+				);
 				if (
-					before.turns.some(
-						(turn) =>
-							terminal(turn.status) &&
-							!unsubmitted.has(turn.operationKey) &&
-							!history.users.includes(turn.userMessageId),
-					)
+					before.turns
+						.slice(lastCompaction + 1)
+						.some(
+							(turn) =>
+								terminal(turn.status) &&
+								!unsubmitted.has(turn.operationKey) &&
+								!history.users.includes(turn.userMessageId),
+						)
 				)
 					unavailable();
 			} catch {
@@ -2119,6 +2168,25 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				return false;
 			}
 		};
+		const refuseCompactBeforeSend = async (error: unknown) => {
+			let expired = isCompactAuthorizationExpired(error);
+			if (!expired && authority) {
+				// A bounded SDK wait may have ended at the business deadline.
+				try {
+					assertCompactCurrent();
+				} catch (currentError) {
+					expired = isCompactAuthorizationExpired(currentError);
+				}
+			}
+			const refusal = result(
+				command,
+				ref,
+				compactRefusal(expired ? "authorization_expired" : undefined),
+			);
+			// Preserve the model intent cursor and close the Turn with the refusal.
+			await this.status(file, command.executionId, "failed", { refusal });
+			return refusal;
+		};
 		const browserCapability =
 			typeof this.options.browserCapability === "function"
 				? this.options.browserCapability()
@@ -2282,6 +2350,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			if (standardMcp) await standardMcp.close().catch(() => {});
 			browserAbortController.abort();
 			await transport.close();
+			if (compactV2) return refuseCompactBeforeSend(error);
 			// The Connection tools failed to set up before the first native Query
 			// message: nothing was sent. Roll the Turn back and declare it
 			// unsubmitted so the Worker can release the dispatch; when the rollback
@@ -2730,6 +2799,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			if (standardMcp) await standardMcp.close().catch(() => {});
 			browserAbortController.abort();
 			await transport.close();
+			if (compactV2 && !modelRequests) return refuseCompactBeforeSend(error);
 			if (
 				userMessageNotSent &&
 				!modelRequests &&
@@ -2789,27 +2859,25 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				)
 					throw new Error("RUNTIME_NATIVE_CAPABILITY_STALE");
 				if (compactV2) await revalidateCompact();
-			} catch {
+			} catch (error) {
+				if (compactV2) {
+					try {
+						return await refuseCompactBeforeSend(error);
+					} finally {
+						await closeBeforeSend();
+					}
+				}
 				await closeBeforeSend();
-				const discarded = await discardUnsubmittedTurn();
-				if (compactV2 && discarded)
-					throw new RuntimeNativeCommandNotSubmittedError();
+				await discardUnsubmittedTurn();
 				nativeSkillUnsupported();
 			}
-			await admit();
 			try {
+				await admit();
 				assertCompactCurrent();
-			} catch {
-				const refusal = result(command, ref, {
-					outcome: "rejected",
-					code: "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
-					message: "Native command was not submitted",
-					retryable: false,
-				});
+			} catch (error) {
 				try {
-					// Recovery must see the terminal state and its no-send receipt together.
-					await this.status(file, command.executionId, "failed", refusal);
-					return refusal;
+					if (compactV2) return await refuseCompactBeforeSend(error);
+					throw error;
 				} finally {
 					await closeBeforeSend();
 				}
@@ -2830,6 +2898,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 		handle.pump = (async () => {
 			const seen = new Map<string, string>();
 			const tools = new Map<string, string>();
+			let manualCompactionConfirmed = false;
 			try {
 				for await (const message of native.query) {
 					if (handle.retiring || this.handles.get(ref) !== handle) break;
@@ -2851,6 +2920,14 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 						}
 						seen.set(message.uuid, fingerprint);
 					}
+					// This resumed Query receives only the bound /compact prompt.
+					if (
+						compactV2 &&
+						message.type === "system" &&
+						message.subtype === "compact_boundary" &&
+						message.compact_metadata.trigger === "manual"
+					)
+						manualCompactionConfirmed = true;
 					if (message.type === "assistant" && message.error) {
 						await settleToolFacts();
 						await this.status(
@@ -2925,11 +3002,21 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 						});
 					if (message.type === "result") {
 						await settleToolFacts();
-						const status =
+						let status: RuntimeStatusV1 =
 							transport.failure() ??
 							(message.subtype === "success" && !message.is_error
 								? "completed"
 								: "failed");
+						if (
+							compactV2 &&
+							status === "completed" &&
+							!manualCompactionConfirmed
+						)
+							status =
+								message.subtype === "success" &&
+								message.result.trim() === "Not enough messages to compact."
+									? "failed"
+									: "unknown";
 						// #3226：SDK result 确认最终回答后、写终态前发布回答内 sandbox: 引用。
 						if (status === "completed" && !handle.retiring)
 							await this.publishTurnResults(
@@ -2938,7 +3025,14 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 								fileBridge,
 								workspace,
 							);
-						await this.status(file, command.executionId, status);
+						await this.status(
+							file,
+							command.executionId,
+							status,
+							manualCompactionConfirmed && status === "completed"
+								? { manualCompactionConfirmed: true }
+								: undefined,
+						);
 						break;
 					}
 				}
@@ -3119,22 +3213,31 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 		file: DurableJsonFile<Session>,
 		executionId: string,
 		status: RuntimeStatusV1,
-		operationRecord?: RuntimeDriverOperationRecord,
+		update?:
+			| { refusal: RuntimeDriverOperationRecord }
+			| { manualCompactionConfirmed: true },
 	) {
 		await file.update((state) => {
 			const turn = state.turns.find((turn) => turn.executionId === executionId);
 			if (!turn || terminal(turn.status)) {
-				if (operationRecord) unavailable();
+				if (update) unavailable();
 				return;
 			}
-			if (operationRecord) {
+			if (update && "refusal" in update) {
+				const operationRecord = update.refusal;
 				const operation = state.operations.find(
 					(entry) => entry.key === turn.operationKey,
 				);
-				if (operation?.record?.operationId !== operationRecord.operationId)
+				if (
+					!operation ||
+					(operation.record &&
+						operation.record.operationId !== operationRecord.operationId)
+				)
 					unavailable();
 				operation.record = operationRecord;
 			}
+			if (update && "manualCompactionConfirmed" in update)
+				turn.manualCompactionConfirmed = true;
 			state.sequence++;
 			turn.events.push(
 				RuntimeEventV1Schema.parse({
@@ -3178,6 +3281,28 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				for (const wake of values) wake();
 		})();
 		return this.closing;
+	}
+
+	async recordExpiredNativeCommand(command: RuntimeNativeCommandCommandV2) {
+		if (this.closed || command.capabilityName !== "compact") return;
+		const binding = await this.binding(command, false);
+		if (!binding || binding.ref !== command.nativeSessionRef) return;
+		return this.exclusive(binding.ref, async () => {
+			const file = await this.file(binding);
+			const state = file.read();
+			if (
+				this.closed ||
+				state.cancelled ||
+				state.operations.some((entry) => entry.key === operationKey(command)) ||
+				state.turns.some((turn) => turn.executionId === command.executionId)
+			)
+				return;
+			return this.resolve(
+				file,
+				command,
+				compactRefusal("authorization_expired"),
+			);
+		});
 	}
 
 	async lookupOperation(
