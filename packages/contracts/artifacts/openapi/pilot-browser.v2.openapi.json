@@ -34154,7 +34154,12 @@
             },
             "description": "Dependency is temporarily unavailable"
           }
-        }
+        },
+        "security": [
+          {
+            "PlatformSession": []
+          }
+        ]
       },
       "post": {
         "operationId": "requestOriginalTurnArchiveRecoveryV1",
@@ -34321,7 +34326,12 @@
             },
             "description": "Dependency is temporarily unavailable"
           }
-        }
+        },
+        "security": [
+          {
+            "PlatformSession": []
+          }
+        ]
       }
     },
     "/api/v2/conversations/{conversationId}/executions/{executionId}/native-metadata": {

@@ -991,9 +991,22 @@ export const streamConversationEventsV2 = <ThrowOnError extends boolean = false>
 
 export const getExecutionDetailV2 = <ThrowOnError extends boolean = false>(options: Options<GetExecutionDetailV2Data, ThrowOnError>): RequestResult<GetExecutionDetailV2Responses, GetExecutionDetailV2Errors, ThrowOnError> => (options.client ?? client).get<GetExecutionDetailV2Responses, GetExecutionDetailV2Errors, ThrowOnError>({ url: '/api/v2/conversations/{conversationId}/executions/{executionId}', ...options });
 
-export const readOriginalTurnArchiveFailureV1 = <ThrowOnError extends boolean = false>(options: Options<ReadOriginalTurnArchiveFailureV1Data, ThrowOnError>): RequestResult<ReadOriginalTurnArchiveFailureV1Responses, ReadOriginalTurnArchiveFailureV1Errors, ThrowOnError> => (options.client ?? client).get<ReadOriginalTurnArchiveFailureV1Responses, ReadOriginalTurnArchiveFailureV1Errors, ThrowOnError>({ url: '/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery', ...options });
+export const readOriginalTurnArchiveFailureV1 = <ThrowOnError extends boolean = false>(options: Options<ReadOriginalTurnArchiveFailureV1Data, ThrowOnError>): RequestResult<ReadOriginalTurnArchiveFailureV1Responses, ReadOriginalTurnArchiveFailureV1Errors, ThrowOnError> => (options.client ?? client).get<ReadOriginalTurnArchiveFailureV1Responses, ReadOriginalTurnArchiveFailureV1Errors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: '__Host-platform-session',
+            type: 'apiKey'
+        }],
+    url: '/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery',
+    ...options
+});
 
 export const requestOriginalTurnArchiveRecoveryV1 = <ThrowOnError extends boolean = false>(options: Options<RequestOriginalTurnArchiveRecoveryV1Data, ThrowOnError>): RequestResult<RequestOriginalTurnArchiveRecoveryV1Responses, RequestOriginalTurnArchiveRecoveryV1Errors, ThrowOnError> => (options.client ?? client).post<RequestOriginalTurnArchiveRecoveryV1Responses, RequestOriginalTurnArchiveRecoveryV1Errors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: '__Host-platform-session',
+            type: 'apiKey'
+        }],
     url: '/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery',
     ...options,
     headers: {

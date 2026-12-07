@@ -8613,7 +8613,7 @@ function normalizeArchiveRecovery5286(document) {
 		document.info?.title !== "Agent Infra Pilot Browser Audit API" ||
 		document.info.version !== "2.0.0" ||
 		createHash("sha256").update(JSON.stringify(operation)).digest("hex") !==
-			"190fb800add8ab6ddf1efc06b708ad00f756f0757d54dc9dc30ecfcf91e6f604";
+			"8f7541d1564bd6b3bb646aa53078fa4edf2fb4022a0f28e3c042bcaebbe17d57";
 	const paths = { ...document.paths };
 	delete paths[path];
 	return { document: { ...document, paths }, found: true, invalid };
