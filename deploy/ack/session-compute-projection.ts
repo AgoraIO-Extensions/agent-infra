@@ -78,8 +78,9 @@ export async function getSessionRecoveryOidcToken(audience: string, signal: Abor
 		redirect: "error", signal,
 	});
 	if (!response.ok) throw unavailable();
-	const content = await response.json();
-	if (typeof content?.value !== "string" || content.value.length > 8192) throw unavailable();
+	const content: unknown = await response.json();
+	if (!content || typeof content !== "object" || !("value" in content) ||
+		typeof content.value !== "string" || content.value.length > 8192) throw unavailable();
 	return content.value;
 }
 
