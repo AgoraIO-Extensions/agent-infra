@@ -542,6 +542,21 @@ function maintenanceFixture(
 	const run = (file, args, options) => {
 		if (file === process.execPath && recoveryWindow) {
 			recoveryWindow.childStarted = true;
+			if (recoveryWindow.preflightFailure) {
+				assert.ok(args[0].endsWith("/template-model-preflight.mjs"));
+				assert.equal(args[2], "--codex-recovery-candidate");
+				qualificationRuns.push(args[2]);
+				const { stderr } = recoveryWindow.preflightFailure;
+				return execFileSync(
+					process.execPath,
+					[
+						"-e",
+						"process.stdout.write('TEMPLATE_POD_READINESS_FAILED\\n'); process.stderr.write(process.argv[1]); process.exitCode = 1",
+						stderr,
+					],
+					{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+				);
+			}
 			const nativeTemp = mkdtempSync(join(directory, "preflight-"));
 			try {
 				const result = runNative("native template preflight", file, args, {
@@ -571,7 +586,10 @@ function maintenanceFixture(
 				podReadyTimeoutSeconds: JSON.parse(readFileSync(args[1], "utf8"))
 					.podReadyTimeoutSeconds,
 			});
-			throw new Error("TEMPLATE_POD_READINESS_FAILED");
+			throw Object.assign(new Error(privateMarker), {
+				status: 1,
+				stderr: "TEMPLATE_POD_READINESS_FAILED\n",
+			});
 		}
 		if (file === "gh") {
 			if (args[0] === "api")
@@ -798,8 +816,9 @@ function maintenanceFixture(
 		}
 		if (childError)
 			throw Object.assign(new Error(privateMarker), {
+				status: 1,
 				stdout: privateMarker,
-				stderr: privateMarker,
+				stderr: "TEMPLATE_POD_READINESS_FAILED\n",
 			});
 		const qualification =
 			qualificationWaitSeconds === undefined
@@ -950,10 +969,14 @@ test("an official run with a source different from the protected input is reject
 });
 
 test("private child output is suppressed at the command entry point", async (t) => {
-	const fixture = maintenanceFixture(t, { childError: true });
-	assert.equal(await fixture.start(), 1);
-	assert.deepEqual(fixture.stdout, []);
-	assert.deepEqual(fixture.stderr, ["ACK_4405_MAINTENANCE_FAILED"]);
+	for (const action of ["repair-runtime-host", "qualify-codex-recovery"]) {
+		const fixture = maintenanceFixture(t, { action, childError: true });
+		assert.equal(await fixture.start(), 1);
+		assert.deepEqual(fixture.stdout, []);
+		assert.deepEqual(fixture.stderr, ["ACK_4405_MAINTENANCE_FAILED"]);
+		assert.deepEqual(fixture.qualificationRuns, []);
+		assert.deepEqual(fixture.writes, []);
+	}
 });
 
 test("the repair writes a guarded Worker digest patch and reports the original Helm revision separately", async (t) => {
@@ -1316,7 +1339,42 @@ const intentFailures = {
 	"intent-unconfirmed": "CANDIDATE_DELIVERY_UNCONFIRMED",
 	"intent-expired": "QUALIFICATION_WINDOW_EXPIRED",
 };
+const preflightFailures = {
+	"preflight-readiness": {
+		stderr: "TEMPLATE_POD_READINESS_FAILED\n",
+		expected: "TEMPLATE_POD_READINESS_FAILED",
+	},
+	"preflight-measurement": {
+		stderr: "CAPACITY_MEASUREMENT_INVALID\n",
+		expected: "CAPACITY_MEASUREMENT_INVALID",
+	},
+	"preflight-runner-failure": {
+		stderr:
+			JSON.stringify({
+				status: "failed",
+				code: "TEMPLATE_REAL_MODEL_PREFLIGHT_FAILED",
+				stage: "actual-runtime-submit",
+				lastHttpStatus: 503,
+				lastProtocolCode: "RUNTIME_EXECUTION_FAILED",
+				errorName: "Error",
+			}) + "\nTEMPLATE_PREFLIGHT_FAILED\n",
+	},
+	"preflight-cleanup": {
+		stderr: "PREFLIGHT_CLEANUP_FAILED\n",
+		expected: "PREFLIGHT_CLEANUP_FAILED",
+	},
+	"preflight-unknown": { stderr: "UNRECOGNIZED_UPPERCASE_CODE\n" },
+	"preflight-oversized": { stderr: "A".repeat(4096) + "\n" },
+	"preflight-ambiguous": {
+		stderr: "TEMPLATE_POD_READINESS_FAILED\nPREFLIGHT_CLEANUP_FAILED\n",
+	},
+	"preflight-mixed": {
+		stderr: `TEMPLATE_POD_READINESS_FAILED\nAuthorization: Bearer ${privateMarker}\n/private/fixture/kubeconfig\n{"response":"synthetic upstream body"}\n`,
+	},
+	"preflight-stdout-only": { stderr: "" },
+};
 for (const mode of [
+	...Object.keys(preflightFailures),
 	"named-success",
 	"foreign-resource",
 	"foreign-resource-forward-failed",
@@ -1457,9 +1515,11 @@ for (const mode of [
 			["expired-claim", "expired-publication", "intent-expired"].includes(mode)
 		)
 			t.mock.method(Date, "now", () => clock ?? actualNow());
+		const preflightFailure = preflightFailures[mode];
 		const recoveryWindow = {
 			scope,
 			mode,
+			preflightFailure,
 			run:
 				mode === "intent-old-run" || mode === "intent-rerun"
 					? "10001"
@@ -1521,6 +1581,23 @@ for (const mode of [
 			}
 		};
 		const facts = await snapshot();
+		if (preflightFailure) {
+			assert.equal(result, 1);
+			assert.deepEqual(fixture.stdout, []);
+			assert.deepEqual(fixture.qualificationRuns, [
+				"--codex-recovery-candidate",
+			]);
+			assert.equal(facts.receiptStatus, "claimed");
+			assert.equal(facts.submitCount, 0);
+			assert.deepEqual(
+				facts.writes.map(([verb]) => verb),
+				["patch"],
+			);
+			assert.deepEqual(fixture.stderr, [
+				preflightFailure.expected ?? "ACK_4405_MAINTENANCE_FAILED",
+			]);
+			return;
+		}
 		const logs = [
 			...([403, 503].includes(facts.portForwardRejection)
 				? [
