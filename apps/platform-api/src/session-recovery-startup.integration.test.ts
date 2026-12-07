@@ -31,7 +31,12 @@ import {
 	createPlatformApiShutdown,
 	startPlatformApiFromDeployment,
 } from "./index.js";
-import { createStartupRecoveryFixture } from "./session-recovery-startup.fixture.js";
+import {
+	createStartupRecoveryFixture,
+	renderedRecoveryDeployment,
+	renderedRecoverySecretValue,
+	startupRecoveryManifests,
+} from "./session-recovery-startup.fixture.js";
 
 const command = promisify(execFile);
 
@@ -313,47 +318,42 @@ export const workloadInput = {
 			},
 		});
 		expect(rendered.status, rendered.stderr).toBe(0);
-		const manifests = parseAllDocuments(rendered.stdout)
-			.map((entry) => entry.toJSON())
-			.filter(Boolean);
+		const manifests = startupRecoveryManifests.parse(
+			parseAllDocuments(rendered.stdout)
+				.map((entry): unknown => entry.toJSON())
+				.filter(Boolean),
+		);
 		const workerPod = randomUUID();
 		function roleMaterial(role: "api" | "worker", uid: string) {
-			const deployment = manifests.find(
-				(entry) =>
-					entry.kind === "Deployment" &&
-					entry.metadata.name === `agent-infra-${role}`,
-			);
+			const deployment = renderedRecoveryDeployment(manifests, role);
 			const template = deployment.spec.template.spec;
 			const env = template.containers.find(
-				(container: { name: string }) => container.name === `platform-${role}`,
-			).env;
+				(container) => container.name === `platform-${role}`,
+			)?.env;
 			expect(
-				env.find(
-					(entry: { name: string }) =>
-						entry.name === "PLATFORM_SESSION_RECOVERY_WRITER_POD_UID",
-				).valueFrom.fieldRef.fieldPath,
+				env?.find(
+					(entry) => entry.name === "PLATFORM_SESSION_RECOVERY_WRITER_POD_UID",
+				)?.valueFrom?.fieldRef?.fieldPath,
 			).toBe("metadata.uid");
-			const ref = env.find(
-				(entry: { name: string }) => entry.name === "PLATFORM_DATABASE_URL",
-			).valueFrom.secretKeyRef;
-			expect(ref.name).toBe(databaseSecret);
-			const bootstrap = manifests.find(
-				(entry) => entry.kind === "Secret" && entry.metadata.name === ref.name,
-			);
-			const volume = template.volumes.find(
-				(entry: { name: string }) => entry.name === `${role}-configuration`,
-			);
-			const config = manifests.find(
-				(entry) =>
-					entry.kind === "Secret" &&
-					entry.metadata.name === volume.secret.secretName,
-			);
+			const ref = env?.find((entry) => entry.name === "PLATFORM_DATABASE_URL")
+				?.valueFrom?.secretKeyRef;
+			expect(ref?.name).toBe(databaseSecret);
+			const configName = template.volumes.find(
+				(entry) => entry.name === `${role}-configuration`,
+			)?.secret?.secretName;
+			if (!ref || !configName)
+				throw new Error("Missing rendered writer Secret");
 			return {
-				contents: Buffer.from(config.data["configuration.mjs"], "base64"),
+				contents: renderedRecoverySecretValue(
+					manifests,
+					configName,
+					"configuration.mjs",
+				),
 				environment: {
-					PLATFORM_DATABASE_URL: Buffer.from(
-						bootstrap.data[ref.key],
-						"base64",
+					PLATFORM_DATABASE_URL: renderedRecoverySecretValue(
+						manifests,
+						ref.name,
+						ref.key,
 					).toString("utf8"),
 					PLATFORM_SESSION_RECOVERY_WRITER_POD_UID: uid,
 				},

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
 	SessionRecoveryPlanV1Schema,
 	SessionRecoveryRequestV1Schema,
+	SessionRecoveryWriterReadbackV1Schema,
 	sessionComputeRecoveryAudienceV1,
 	sessionRecoveryArtifactNameV1,
 	sessionRecoveryWriterArtifactNameV1,
@@ -14,13 +15,86 @@ import {
 	workloadResourceConfigurationHashV1,
 } from "@agent-infra/platform-core";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
-import { readSessionRecoveryWriterReadbackV1 } from "../../../deploy/ack/session-compute-readback.js";
+import { z } from "zod";
+
+const manifest = z.looseObject({
+	kind: z.string(),
+	metadata: z.looseObject({
+		name: z.string(),
+		labels: z.record(z.string(), z.string()).optional(),
+	}),
+});
+const deployment = manifest.extend({
+	spec: z.looseObject({
+		template: z.looseObject({
+			spec: z.looseObject({
+				containers: z.array(
+					z.looseObject({
+						name: z.string(),
+						env: z
+							.array(
+								z.looseObject({
+									name: z.string(),
+									valueFrom: z
+										.looseObject({
+											fieldRef: z.object({ fieldPath: z.string() }).optional(),
+											secretKeyRef: z
+												.looseObject({ name: z.string(), key: z.string() })
+												.optional(),
+										})
+										.optional(),
+								}),
+							)
+							.optional(),
+					}),
+				),
+				volumes: z.array(
+					z.looseObject({
+						name: z.string(),
+						secret: z.looseObject({ secretName: z.string() }).optional(),
+					}),
+				),
+			}),
+		}),
+	}),
+});
+type Manifest = z.infer<typeof manifest>;
+
+export const startupRecoveryManifests = z.array(manifest);
+
+export function renderedRecoveryDeployment(
+	manifests: Manifest[],
+	role: "api" | "worker",
+) {
+	return deployment.parse(
+		manifests.find(
+			(entry) =>
+				entry.kind === "Deployment" &&
+				entry.metadata.name === `agent-infra-${role}`,
+		),
+	);
+}
+
+export function renderedRecoverySecretValue(
+	manifests: Manifest[],
+	name: string,
+	key: string,
+) {
+	const secret = manifest
+		.extend({ data: z.record(z.string(), z.string()) })
+		.parse(
+			manifests.find(
+				(entry) => entry.kind === "Secret" && entry.metadata.name === name,
+			),
+		);
+	return Buffer.from(z.string().parse(secret.data[key]), "base64");
+}
 
 const hash = (value: string) =>
 	createHash("sha256").update(value).digest("hex");
 
 export async function createStartupRecoveryFixture(
-	manifests: Record<string, any>[],
+	manifests: Manifest[],
 	podUids: readonly [string, string],
 	policy: WorkloadResourceConfigurationV1,
 	profiles: readonly WorkloadExecutionCapacityV1[],
@@ -67,12 +141,10 @@ export async function createStartupRecoveryFixture(
 	const now = Date.now();
 	const instant = (offset: number) => new Date(now + offset).toISOString();
 	const deployments = components.map((component) => {
-		const source = manifests.find(
-			(entry) =>
-				entry.kind === "Deployment" &&
-				entry.metadata.name === component.replace("platform", "agent-infra"),
+		const source = renderedRecoveryDeployment(
+			manifests,
+			component === "platform-api" ? "api" : "worker",
 		);
-		if (!source) throw new Error("Missing rendered fixture");
 		return {
 			...source,
 			metadata: {
@@ -120,43 +192,60 @@ export async function createStartupRecoveryFixture(
 			component: components[index]!,
 		})),
 	};
-	const { writerReadback } = await readSessionRecoveryWriterReadbackV1({
-		plan,
-		planSha256,
-		phase: "plan",
-		adoption,
-		target: manifests,
-		atomicPeer: manifests,
-		readDeployedRelease: async () => plan.deployed,
-		kubectl: (args) => {
-			if (args[3] === "--raw") return JSON.stringify({ gitVersion: "v1.36.1" });
-			if (args[3] === "namespace")
+	const readbackModule: unknown = await import(
+		new URL("../../../deploy/ack/session-compute-readback.ts", import.meta.url)
+			.href
+	);
+	if (
+		!readbackModule ||
+		typeof readbackModule !== "object" ||
+		!("readSessionRecoveryWriterReadbackV1" in readbackModule) ||
+		typeof readbackModule.readSessionRecoveryWriterReadbackV1 !== "function"
+	)
+		throw new Error("Missing deployment readback");
+	const result: unknown =
+		await readbackModule.readSessionRecoveryWriterReadbackV1({
+			plan,
+			planSha256,
+			phase: "plan",
+			adoption,
+			target: manifests,
+			atomicPeer: manifests,
+			readDeployedRelease: async () => plan.deployed,
+			kubectl: (args: string[]) => {
+				if (args[3] === "--raw")
+					return JSON.stringify({ gitVersion: "v1.36.1" });
+				if (args[3] === "namespace")
+					return JSON.stringify({
+						metadata: {
+							name: args[4],
+							uid: args[4] === namespace ? plan.namespaceUid : plan.clusterUid,
+						},
+					});
+				if (args[3] === "secret") {
+					const secret = manifests.find(
+						(entry) =>
+							entry.kind === "Secret" && entry.metadata.name === args[4],
+					);
+					if (!secret) throw new Error("Fixture Secret unavailable");
+					return JSON.stringify({
+						...secret,
+						metadata: {
+							...secret.metadata,
+							uid: secret.metadata.name,
+							resourceVersion: "1",
+							creationTimestamp: instant(-40_000),
+						},
+					});
+				}
 				return JSON.stringify({
-					metadata: {
-						name: args[4],
-						uid: args[4] === namespace ? plan.namespaceUid : plan.clusterUid,
-					},
+					items: [...deployments, ...replicaSets, ...pods],
 				});
-			if (args[3] === "secret") {
-				const secret = manifests.find(
-					(entry) => entry.kind === "Secret" && entry.metadata.name === args[4],
-				);
-				if (!secret) throw new Error("Fixture Secret unavailable");
-				return JSON.stringify({
-					...secret,
-					metadata: {
-						...secret.metadata,
-						uid: secret.metadata.name,
-						resourceVersion: "1",
-						creationTimestamp: instant(-40_000),
-					},
-				});
-			}
-			return JSON.stringify({
-				items: [...deployments, ...replicaSets, ...pods],
-			});
-		},
-	});
+			},
+		});
+	const { writerReadback } = z
+		.object({ writerReadback: SessionRecoveryWriterReadbackV1Schema })
+		.parse(result);
 	const admitted = plan.bindings.filter(
 		(binding) =>
 			resolveNewSessionCapacityV1(
