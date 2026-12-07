@@ -3317,7 +3317,7 @@ else process.exit(1);`,
 		[
 			join(verifier, policy),
 			"function networkPolicySpecV1",
-			"function networkPolicySpecV2",
+			"/* renderer source drift */ function networkPolicySpecV1",
 		],
 	]) {
 		const content = await readFile(source, "utf8");
