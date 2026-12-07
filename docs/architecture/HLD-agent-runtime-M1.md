@@ -1766,7 +1766,12 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
   - 离线 fixture 只证明 producer 与拒绝路径；现场证据由非实现方在获批窗口、固定版本与合法样本下
     取得。
 - Eval 以获授权固定集执行回答及受控工具样本，基线/候选保留实际执行引用与版本，取消/恢复复用任务路径；数据撤权阻止后续投递/读取，评分器故障不重放业务任务。自定义未验证能力和 self-managed 声明不能开放任务/观测/Eval。
-- Codex Linux 启动准入覆盖可信工具缺失、权限能力不足、安装失败、异常退出和超时，验证拒绝发生在 `app-server` 启动及向子进程注入模型凭证之前。正式镜像在工程 Spec 规定的容器安全约束下，通过真实 Host/Driver/Bridge 验证工具执行的退出码、stdout 与受限写入结果，并以预先存在的兄弟 Conversation 目录验证读取、列举与写入被拒绝而本人 workspace 写入成功；该兼容性检查不替代多用户隔离验收。
+- Codex Linux 按 [§10.1](#101-codex-linux-sandbox-启动准入) 验证启动准入。负例覆盖申请
+  已停用模式、缺少专属边界、Worker 签名或作用域不匹配，以及独立 executor 的绑定、隔离或
+  就绪不满足合同；验证在 `app-server` 启动和向子进程交付模型凭证前拒绝。正式镜像在工程
+  Spec 规定的容器安全约束下，通过真实 Host/Driver/Bridge 验证受支持模式的工具退出码、
+  stdout 和受限写入。本人 workspace 写入须成功，预置兄弟 Conversation 目录的读取、列举
+  和写入须被拒绝；多用户隔离仍单独验收。
 - Codex 多用户隔离验收使用真实 pinned Codex 与正式 Host/Driver/Bridge，为同一 Agent 的两个用户建立各自 Conversation，验证本人文件与运行上下文访问成功，而跨 Conversation 的读取、列举、搜索、修改、历史扫描与模型输入/结果均被该平台的文件边界拒绝；覆盖并发、进程重启与原 Session 恢复。工具普遍不可用或平台能力关闭都不构成通过。
 - 启用私有 native lane 的 Codex target 在真实最终镜像上验证：每个实际 spawn/write/dispatch 前能读回 intent，内部 retry 各有 attempt；intent/授权/协议失败时实际动作数为零，结果持久化失败不交付虚假完成。验证 provenance、协议/schema、私有 callback 和不可关闭的 barrier，覆盖 hook crash/timeout、approval cache、非空 stdin、后台退出、MCP 内部重试与 catalog 覆盖缺失，保留全部原 built-ins 的正向行为。普通官方 target 只按其已声明能力验收，不宣称私有 barrier conformance。
 - 启用私有 native lane 的 Codex 屏障故障注入覆盖双方在 permit 与结果确认前后重启、跨会话/重复/迟到 response、等待期间撤权/stop/fence、ACK 丢失和并发状态查询。证明原 Session/Turn/attempt 不重建、不重执行；旧终态仍可读，不兼容 active/unknown 及回滚目标拒绝准入，原 PVC 与核实证据保留。
