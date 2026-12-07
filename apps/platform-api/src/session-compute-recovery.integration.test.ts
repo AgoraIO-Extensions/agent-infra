@@ -1,8 +1,9 @@
-import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
+import { buffer } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
 import {
 	type SessionRecoveryInstallationV1,
@@ -21,6 +22,7 @@ import { serve } from "@hono/node-server";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import postgres from "postgres";
 import { afterAll, beforeAll, expect, it } from "vitest";
+import { ZipFile } from "yazl";
 import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
@@ -386,31 +388,23 @@ it("checks the original final ZIP64 Plan, approval scope and projection against 
 		query: request,
 		projection: SessionRecoveryProjectionV1Schema.parse(await projected.json()),
 	};
-	const zip = (
+	const asApply = async (
 		data: unknown,
 		name = sessionRecoveryFinalPlanEntryV1,
 		duplicate = false,
-	) =>
-		execFileSync(
-			"python3",
-			[
-				"-c",
-				`
-import sys, zipfile
-zipfile.ZIP64_LIMIT = 0
-with zipfile.ZipFile(sys.stdout.buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-    with archive.open(sys.argv[1], "w", force_zip64=True) as entry:
-        entry.write(sys.stdin.buffer.read())
-    if sys.argv[2] == "true":
-        archive.writestr("another.json", "{}")
-`,
-				name,
-				String(duplicate),
-			],
-			{ input: JSON.stringify(data) },
+	) => {
+		const archive = new ZipFile();
+		const content = buffer(archive.outputStream);
+		archive.addReadStream(
+			Readable.from([Buffer.from(JSON.stringify(data))]),
+			name,
+			{ forceZip64Format: true },
 		);
-	const asApply = (data: unknown, name?: string, duplicate?: boolean) => {
-		const bytes = zip(data, name, duplicate);
+		if (duplicate) archive.addBuffer(Buffer.from("{}"), "another.json");
+		archive.end({ comment: "", forceZip64Format: true });
+		const bytes = await content;
+		expect(bytes.readUInt16LE(6) & 8).toBe(8);
+		expect(bytes.includes(Buffer.from([0x50, 0x4b, 0x06, 0x06]))).toBe(true);
 		return {
 			...request,
 			phase: "apply" as const,
@@ -418,7 +412,7 @@ with zipfile.ZipFile(sys.stdout.buffer, "w", compression=zipfile.ZIP_DEFLATED) a
 			finalPlanSha256: hash(bytes),
 		};
 	};
-	const apply = asApply(final);
+	const apply = await asApply(final);
 	expect((await call(apply)).status).toBe(403);
 	await nativeEvidence(
 		"apply",
@@ -458,7 +452,7 @@ with zipfile.ZipFile(sys.stdout.buffer, "w", compression=zipfile.ZIP_DEFLATED) a
 			projection: { ...final.projection, requestSha256: "c".repeat(64) },
 		},
 	]) {
-		const wrong = asApply(altered);
+		const wrong = await asApply(altered);
 		await nativeEvidence(
 			"apply",
 			true,
@@ -468,11 +462,11 @@ with zipfile.ZipFile(sys.stdout.buffer, "w", compression=zipfile.ZIP_DEFLATED) a
 		);
 		expect((await call(wrong, { check_run_id: "212" })).status).toBe(403);
 	}
-	for (const wrong of [
+	for (const wrong of await Promise.all([
 		asApply(final, "different.json"),
 		asApply(final, undefined, true),
 		asApply({ ...final, extra: "x".repeat(16_384) }),
-	]) {
+	])) {
 		await nativeEvidence(
 			"apply",
 			true,
@@ -482,7 +476,7 @@ with zipfile.ZipFile(sys.stdout.buffer, "w", compression=zipfile.ZIP_DEFLATED) a
 		);
 		expect((await call(wrong, { check_run_id: "212" })).status).toBe(403);
 	}
-	const changedConclusion = asApply({
+	const changedConclusion = await asApply({
 		...final,
 		projection: {
 			...final.projection,
