@@ -15,6 +15,10 @@ export function queueState(run, reasons = []) {
 	return "failed";
 }
 
+function usesQueue(target, command) {
+	return ["deploy", "rollback", "accept", target === "production" ? "retirement-apply" : "destroy"].includes(command);
+}
+
 export function readQueue(id, api = github, reader = defaultReader()) {
 	assert(/^[1-9]\d*$/.test(id), "Expected an Actions run ID");
 	const run = api("actions/runs/" + id);
@@ -31,7 +35,7 @@ export function readQueue(id, api = github, reader = defaultReader()) {
 		}
 	}
 	const result = { run: run.id, attempt: run.run_attempt, target, command: run.display_title.split(" | ").at(-1), status: queueState(run, reasons) };
-	if (result.status === "running" && ["deploy", "rollback", "accept", "destroy"].includes(result.command)) {
+	if (result.status === "running" && usesQueue(target, result.command)) {
 		const pages = api(`actions/runs/${id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
 		const jobs = pages.flatMap(page => page.jobs);
 		const writes = jobs.filter(job => target === "production"
@@ -51,7 +55,6 @@ export function readQueue(id, api = github, reader = defaultReader()) {
 	return result;
 }
 
-const WRITE_COMMAND = /\| (deploy|rollback|accept|destroy)$/;
 const ERROR_CODE = /\b(?:DEPLOY|PREVIEW|ACK|MIRROR|RELEASE|EXECUTOR|CACHE)_[A-Z0-9_]{3,}\b/g;
 
 function ghText(path) {
@@ -80,7 +83,7 @@ function targetRuns(target, api) {
 	const runs = api(`actions/workflows/${file}/runs?branch=main&per_page=30`).workflow_runs;
 	return runs
 		.filter((run) => target === "production" || run.display_title?.startsWith(`deploy-preview | ${target} |`))
-		.filter((run) => WRITE_COMMAND.test(run.display_title ?? ""));
+		.filter((run) => usesQueue(target, run.display_title?.split(" | ").at(-1)));
 }
 
 function failureDetail(run, api, logs) {
@@ -101,9 +104,15 @@ function failureDetail(run, api, logs) {
 function publication(api) {
 	const publish = api("actions/workflows/publish-images.yml/runs?event=push&status=success&per_page=5").workflow_runs[0];
 	if (!publish) return null;
-	const mirrors = api("actions/workflows/mirror-images.yml/runs?per_page=50").workflow_runs.filter((run) =>
-		(run.display_title ?? "").split(" | ").includes(String(publish.id)),
-	);
+	const mirrorTitle = `mirror-images | main | ${publish.id}`;
+	const mirrors = api("actions/workflows/mirror-images.yml/runs?per_page=50").workflow_runs.filter((run) => {
+		if (run.display_title === `workflow_dispatch | ${mirrorTitle} | ${publish.run_attempt}`) return true;
+		if (run.display_title !== `workflow_run | ${mirrorTitle}`) return false;
+		// The automatic title omits the attempt. Only the first attempt cannot have an older mirror.
+		if (publish.run_attempt === 1) return true;
+		const { jobs } = api(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
+		return jobs.some((job) => job.name === `mirror publication ${publish.id} attempt ${publish.run_attempt}`);
+	});
 	const mirrored = mirrors.find((run) => run.status === "completed" && run.conclusion === "success");
 	const pending = mirrors.find((run) => run.status !== "completed");
 	return {
@@ -189,7 +198,7 @@ function deployedSource(target, run, { reader, api, logs }) {
 
 // targetStatus() answers "why is this target not moving": what is running or
 // queued, how the last write ended (an accept only checks a deployed version,
-// so it is not counted), what the last successful deploy wrote, whether images
+// so it is not counted), which version is deployed, whether images
 // are mirrored, and which merged PRs are still undeployed. Each finding names
 // who acts next.
 export function targetStatus(target, { api = github, logs = (id) => ghText(`actions/jobs/${id}/logs`), receipts, now = new Date() } = {}) {
@@ -199,7 +208,9 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 		.filter((run) => run.status !== "completed")
 		.map((run) => ({ run: run.id, command: run.display_title.split(" | ").at(-1), state: queueState(run), minutes: Math.round((now - Date.parse(run.created_at)) / 60_000) }));
 	const last = runs.find((run) => run.status === "completed" && !/ \| accept$/.test(run.display_title));
-	const lastDeploy = runs.find((run) => run.status === "completed" && run.conclusion === "success" && / \| deploy$/.test(run.display_title));
+	const versionWrites = target === "production" ? / \| (deploy|rollback)$/ : / \| deploy$/;
+	const lastVersionWrite = runs.find((run) => run.status === "completed" && run.conclusion === "success" && versionWrites.test(run.display_title));
+	const rolledBack = lastVersionWrite?.display_title.endsWith(" | rollback");
 	const findings = [];
 	const add = (kind, detail, owner, next) => findings.push({ kind, detail, owner, next });
 	for (const item of active) {
@@ -222,12 +233,14 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	if (images && images.mirror !== "succeeded") {
 		add("mirror", `最新发布 ${images.tag}（运行 ${images.run}）的镜像同步状态为 ${images.mirror}。`, "releaser", "镜像同步成功后再部署该版本。");
 	}
-	const undeployed = mergedSince(lastDeploy?.created_at, api);
+	const undeployed = rolledBack ? [] : mergedSince(lastVersionWrite?.created_at, api);
 	if (undeployed.length > 0 && active.length === 0) {
 		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "等 Daily 验收会话发版；紧急修复由主会话写明原因后派发布 Agent。" : "部署 main 最新提交，一次覆盖这些 PR。");
 	}
 	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
-	const deployed = deployedSource(target, lastDeploy, { reader: () => receipts ?? defaultReader(), api, logs });
+	const deployed = rolledBack
+		? { run: lastVersionWrite.id, unknown: `运行 ${lastVersionWrite.id} 已成功回滚，需通过 status 回读当前版本` }
+		: deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
 	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null, deployed, failure, images, undeployed, findings };
 }
 

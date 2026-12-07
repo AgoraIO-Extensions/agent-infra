@@ -17,6 +17,13 @@ const run = (
 	conclusion,
 	created_at,
 });
+const prod = (id, command, status, conclusion) =>
+	run(
+		id,
+		`workflow_dispatch | deploy-production | ${command}`,
+		status,
+		conclusion,
+	);
 
 function fakeApi({
 	production = [],
@@ -25,6 +32,7 @@ function fakeApi({
 	mirrors = [],
 	pulls = [],
 	jobs = [],
+	mirrorJobs = {},
 } = {}) {
 	return (path) => {
 		if (path.startsWith("actions/workflows/deploy-production.yml/runs"))
@@ -36,6 +44,9 @@ function fakeApi({
 		if (path.startsWith("actions/workflows/mirror-images.yml/runs"))
 			return { workflow_runs: mirrors };
 		if (path.startsWith("pulls?")) return pulls;
+		const mirror = /^actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(path);
+		const key = mirror && `${mirror[1]}/${mirror[2]}`;
+		if (Object.hasOwn(mirrorJobs, key)) return { jobs: mirrorJobs[key] };
 		if (/^actions\/runs\/\d+\/attempts\/1\/jobs/.test(path)) return [{ jobs }];
 		throw new Error(`unexpected ${path}`);
 	};
@@ -114,7 +125,7 @@ test("queued and running writes are reported as waits, not failures", () => {
 				"failure",
 			),
 		],
-		publish: [{ id: 100, head_branch: "v0.1.13" }],
+		publish: [{ id: 100, run_attempt: 1, head_branch: "v0.1.13" }],
 		mirrors: [
 			run(
 				200,
@@ -135,6 +146,101 @@ test("queued and running writes are reported as waits, not failures", () => {
 	assert.match(result.findings[0].detail, /已排队 30 分钟/);
 });
 
+test("retirement apply occupies the production queue", () => {
+	for (const [githubStatus, expected] of [
+		["queued", "queued"],
+		["in_progress", "running"],
+	]) {
+		const api = fakeApi({
+			production: [
+				prod(13, "retirement-plan", "in_progress", null),
+				prod(12, "retirement-apply", githubStatus, null),
+			],
+		});
+		const result = targetStatus("production", {
+			api,
+			receipts: noReceipts,
+			now,
+		});
+		assert.equal(result.status, expected);
+		assert.deepEqual(
+			result.active.map(({ run, command, state }) => ({ run, command, state })),
+			[{ run: 12, command: "retirement-apply", state: expected }],
+		);
+	}
+});
+
+test("a successful production rollback requires a status readback", () => {
+	const api = fakeApi({
+		production: [
+			prod(25, "retirement-apply", "completed", "success"),
+			prod(24, "accept", "completed", "success"),
+			prod(23, "rollback", "completed", "success"),
+			prod(22, "deploy", "completed", "success"),
+		],
+		pulls: [{ number: 11, merged_at: "2026-12-02T05:20:00Z" }],
+	});
+	const result = targetStatus("production", {
+		api,
+		receipts: {
+			read: () =>
+				JSON.stringify({
+					version: "v0.4.2",
+					sourceSha: "a".repeat(40),
+					passed: true,
+				}),
+		},
+		now,
+	});
+	assert.equal(result.deployed.run, 23);
+	assert.match(result.deployed.unknown, /status/);
+	assert.equal(result.deployed.version, undefined);
+	assert.equal(result.deployed.sourceSha, undefined);
+	assert.deepEqual(result.undeployed, []);
+});
+
+test("only a mirror bound to the selected publication attempt verifies a rerun", () => {
+	const automaticTitle = "workflow_run | mirror-images | main | 100";
+	const manualTitle = "workflow_dispatch | mirror-images | main | 100 |";
+	const oldMirrors = [
+		run(200, automaticTitle, "completed", "success"),
+		run(201, `${manualTitle} 1`, "completed", "success"),
+		run(202, automaticTitle, "completed", "success"),
+	];
+	const readImages = (...mirrors) =>
+		targetStatus("production", {
+			api: fakeApi({
+				publish: [{ id: 100, run_attempt: 2, head_branch: "v0.1.13" }],
+				mirrors: [...mirrors, ...oldMirrors],
+				mirrorJobs: {
+					"200/1": [{ name: "mirror" }],
+					"202/1": [{ name: "mirror publication 100 attempt 1" }],
+					"203/1": [{ name: "mirror publication 100 attempt 2" }],
+					"204/3": [{ name: "mirror publication 100 attempt 2" }],
+				},
+			}),
+			receipts: noReceipts,
+			now,
+		}).images;
+	assert.equal(readImages().mirror, "missing");
+	assert.equal(readImages().mirrorRun, null);
+	assert.equal(
+		readImages(run(203, automaticTitle, "queued", null)).mirror,
+		"running",
+	);
+	const automatic = readImages({
+		...run(204, automaticTitle, "completed", "success"),
+		run_attempt: 3,
+	});
+	assert.equal(automatic.mirror, "succeeded");
+	assert.equal(automatic.mirrorRun, 204);
+	const manual = readImages(
+		run(205, `${manualTitle} 2`, "completed", "success"),
+	);
+	assert.equal(manual.mirror, "succeeded");
+	assert.equal(manual.mirrorRun, 205);
+});
+
 test("missing mirrors and undeployed merges go to the releaser", () => {
 	const api = fakeApi({
 		production: [
@@ -153,7 +259,7 @@ test("missing mirrors and undeployed merges go to the releaser", () => {
 				"2026-12-02T01:00:00Z",
 			),
 		],
-		publish: [{ id: 100, head_branch: "v0.1.14" }],
+		publish: [{ id: 100, run_attempt: 1, head_branch: "v0.1.14" }],
 		mirrors: [
 			run(
 				201,
