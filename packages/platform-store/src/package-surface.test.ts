@@ -138,6 +138,7 @@ describe("platform-store package surface", () => {
 			"conversationEventWakeChannelV1",
 			"createGrafanaQueryStatusWriter",
 			"createPostgresOutboxStore",
+			"createPostgresSessionComputeRecoveryReaderV1",
 			"decideConnectionManualInstallationDeploymentV1",
 			"decodePlatformAuditRowV1",
 			"isConnectionManualClientNameV1",

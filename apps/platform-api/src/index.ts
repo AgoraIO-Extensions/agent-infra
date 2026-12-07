@@ -1,4 +1,5 @@
 import { pathToFileURL } from "node:url";
+import { sessionComputeRecoveryPathV1 } from "@agent-infra/contracts/pilot";
 import {
 	type ObservabilityOptions,
 	startObservability,
@@ -207,6 +208,19 @@ export function startPlatformApi(options: StartOptions) {
 		bindings,
 	) => {
 		const path = new URL(request.url).pathname;
+		if (path === sessionComputeRecoveryPathV1) {
+			const peer = bindings.incoming.socket.remoteAddress;
+			if (
+				standardTemplateReleaseApp &&
+				(peer === "127.0.0.1" || peer === "::ffff:127.0.0.1") &&
+				request.headers.get("x-platform-recovery-proxy") === "1"
+			)
+				return standardTemplateReleaseApp.fetch(request);
+			return new Response(null, {
+				status: 404,
+				headers: { "Cache-Control": "no-store" },
+			});
+		}
 		if (path === releaseNamespace || path.startsWith(releasePrefix)) {
 			if (standardTemplateReleaseApp)
 				return standardTemplateReleaseApp.fetch(request);
