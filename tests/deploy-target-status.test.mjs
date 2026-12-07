@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { errorCodes, targetStatus } from "../deploy/release/queue-status.mjs";
 
 const now = new Date("2026-12-02T06:00:00Z");
@@ -31,8 +36,7 @@ function workflowRuns(path, options, runs) {
 		total_count: matching.length,
 		workflow_runs: available.slice(offset, offset + perPage),
 	});
-	if (!options.includes("--paginate") || !options.includes("--slurp"))
-		return page(0);
+	if (!options.includes("--paginate")) return page(0);
 	return Array.from(
 		{ length: Math.max(1, Math.ceil(available.length / perPage)) },
 		(_, index) => page(index * perPage),
@@ -470,4 +474,92 @@ test("production reads beyond 1,000 runs and excludes writes from other branches
 	);
 	assert.deepEqual(result.lastWrite, { run: 10, conclusion: "success" });
 	assert.equal(result.deployed.sourceSha, sourceSha);
+});
+
+test("queue CLI reads large paginated history without buffering unused run fields", (t) => {
+	const directory = mkdtempSync(join(tmpdir(), "deploy-queue-gh-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const sourceSha = "c".repeat(40);
+	writeFileSync(
+		join(directory, "gh"),
+		`#!${process.execPath}
+const args = process.argv.slice(2);
+const path = args.at(-1);
+if (path.includes("/actions/workflows/deploy-preview.yml/runs?")) {
+	const runs = Array.from({ length: 1_200 }, (_, i) => ({
+		id: 1_200 - i,
+		head_branch: "main",
+		display_title: i === 0 || i === 1_199 ? "deploy-preview | p1 | deploy" : "deploy-preview | p1 | status",
+		status: i === 0 ? "queued" : "completed",
+		conclusion: i === 0 ? null : "success",
+		created_at: "2026-12-02T05:00:00Z",
+		run_attempt: 2,
+		repository: { description: "x".repeat(14 * 1024) },
+	}));
+	const pages = Array.from({ length: 12 }, (_, i) => ({
+		total_count: runs.length,
+		workflow_runs: runs.slice(i * 100, (i + 1) * 100),
+	}));
+	if (!args.includes("--paginate")) {
+		console.log(JSON.stringify(pages[0]));
+	} else if (args.includes("--jq")) {
+		const fields = args[args.indexOf("--jq") + 1].match(/workflow_runs:.*?[{]([^}]+)[}]/)[1]
+			.split(",").map((field) => field.trim());
+		for (const page of pages) {
+			page.workflow_runs = page.workflow_runs.map((run) =>
+				Object.fromEntries(fields.map((field) => [field, run[field]])));
+			console.log(JSON.stringify(page));
+			if (process.env.DEPLOY_QUEUE_TEST_FAIL_PAGE === "1") {
+				console.error("fixture: page 2 failed");
+				process.exit(1);
+			}
+		}
+	} else {
+		console.log(JSON.stringify(pages));
+	}
+} else if (path.includes("/actions/runs/1/attempts/2/jobs?")) {
+	console.log(JSON.stringify([{ jobs: [{ id: 42, name: "write / apply", conclusion: "success" }] }]));
+} else if (path.endsWith("/actions/jobs/42/logs")) {
+	console.log(JSON.stringify({ passed: true, command: "deploy", revision: 7, sourceSha: "${sourceSha}" }));
+} else if (path.includes("/pulls?")) {
+	console.log("[]");
+} else {
+	console.error("unexpected fixture endpoint");
+	process.exit(1);
+}
+`,
+		{ mode: 0o700 },
+	);
+	const script = fileURLToPath(
+		new URL("../deploy/release/queue-status.mjs", import.meta.url),
+	);
+	const read = (failPage) =>
+		spawnSync(process.execPath, [script, "--target", "p1", "--json"], {
+			encoding: "utf8",
+			env: {
+				...process.env,
+				PATH: `${directory}:${process.env.PATH}`,
+				DEPLOY_QUEUE_TEST_FAIL_PAGE: failPage,
+			},
+		});
+	const result = read("0");
+	assert.equal(result.status, 0, result.stderr?.slice(0, 1_200));
+	const status = JSON.parse(result.stdout);
+	assert.equal(status.status, "queued");
+	assert.deepEqual(
+		status.active.map((item) => item.run),
+		[1_200],
+	);
+	assert.deepEqual(status.deployed, {
+		run: 1,
+		version: null,
+		sourceSha,
+		revision: 7,
+		receipt: "job 42 回读",
+	});
+
+	const failed = read("1");
+	assert.equal(failed.status, 1);
+	assert.equal(failed.stdout, "");
+	assert.match(failed.stderr, /fixture: page 2 failed/);
 });

@@ -12,7 +12,12 @@ export function github(path, options = []) {
   const endpoint = path === "graphql" ? path : `repos/${repository}/${path}`;
   const output = execFileSync("gh", ["api", ...options, endpoint],
     { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
-  return output.trim() ? JSON.parse(output) : undefined;
+  const json = output.trim();
+  if (!json) return undefined;
+  // A paginated jq projection emits one JSON value per page without --slurp.
+  if (options.includes("--paginate") && options.includes("--jq"))
+    return json.split("\n").map((line) => JSON.parse(line));
+  return JSON.parse(json);
 }
 
 function temporaryJobsError(error) {

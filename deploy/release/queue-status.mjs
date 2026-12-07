@@ -78,7 +78,10 @@ export function errorCodes(text = "") {
 function targetRuns(target, api) {
 	const file = target === "production" ? "deploy-production.yml" : "deploy-preview.yml";
 	// Keep branch filtering local because GitHub caps filtered searches at 1,000 runs.
-	const pages = api(`actions/workflows/${file}/runs?per_page=100`, ["--paginate", "--slurp"]);
+	const pages = api(`actions/workflows/${file}/runs?per_page=100`, [
+		"--paginate", "--jq",
+		"{total_count, workflow_runs: [.workflow_runs[] | {id, head_branch, display_title, status, conclusion, created_at, run_attempt}]} | tojson",
+	]);
 	const runs = completeListing(pages, "workflow_runs", "Deployment workflow run listing is incomplete");
 	return runs
 		.filter((run) => run.head_branch === "main")
