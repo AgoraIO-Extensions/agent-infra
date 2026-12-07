@@ -364,3 +364,41 @@ test("the original-author exception still rejects edited, malformed and stale ha
     assert.match(result.description, new RegExp(`${invalid}:1`));
   }
 });
+
+test("Closes needs every non-field AC of the primary Issue to pass in the PR or be ticked", async () => {
+  const fixture = gateFixture();
+  const issue = {
+    number: 42,
+    state: "open",
+    labels: [],
+    created_at: "2026-10-01T00:00:00Z",
+    body: [
+      "- [x] **AC-1:** delivered earlier",
+      "- [ ] **AC-2:** code",
+      "- [ ] **AC-3:** receipt after merge",
+      "- [ ] **AC-4:** （现场）field check",
+    ].join("\n"),
+  };
+  const request = fixture.request;
+  fixture.request = async (apiPath, options) =>
+    apiPath === "/repos/example/repo/issues/42" ? structuredClone(issue) : request(apiPath, options);
+  const gate = async (body) => {
+    fixture.pr.body = body;
+    return runGate({ ...fixture, mode: "issue" });
+  };
+  const table = (rows) => ["| AC | Status | Evidence |", "| --- | --- | --- |", ...rows].join("\n");
+
+  const pending = await gate(`Closes #42\n\n${table(["| AC-2 | pass | test |", "| AC-3 | pending | after merge |"])}`);
+  assert.equal(pending.ok, false);
+  assert.match(pending.description, /Closes #42 needs every non-field AC to pass: AC-3 is not pass/);
+  const missing = await gate("Closes #42");
+  assert.match(missing.description, /AC-2, AC-3 are not pass/);
+  // Passing every non-field AC, or Refs, is accepted; a field AC never holds Closes back.
+  assert.equal((await gate(`Closes #42\n\n${table(["| AC-2 | pass | test |", "| AC-3 | pass | run |"])}`)).ok, true);
+  assert.equal((await gate(`Refs #42\n\n${table(["| AC-3 | pending | after merge |"])}`)).ok, true);
+  // Rows inside fences or comments do not count.
+  assert.equal(
+    (await gate("Closes #42\n\n```\n| AC-2 | pass |\n| AC-3 | pass |\n```\n<!-- | AC-2 | pass | -->")).ok,
+    false,
+  );
+});

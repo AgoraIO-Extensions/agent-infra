@@ -116,7 +116,7 @@ Issue。文档和普通代码 PR 使用同一规则。
 | 原生 job / required check | 条件 |
 | --- | --- |
 | `CI` | 确定性构建、静态检查和测试通过，或按 §7.2.1 明确豁免 |
-| `Issue Gate` | 唯一主 Issue 存在、非 wontfix，创建时间早于 PR；带 `agent:*` 标签的 PR 还必须使正文 provenance 的 `Agent-Session-ID` 与主 Issue 当前认领会话逐字一致 |
+| `Issue Gate` | 唯一主 Issue 存在、非 wontfix，创建时间早于 PR；带 `agent:*` 标签的 PR 还必须使正文 provenance 的 `Agent-Session-ID` 与主 Issue 当前认领会话逐字一致；写 `Closes` 时，主 Issue 中除现场 AC 外的每条 AC 在 PR 验收表中为 `pass`，表中没有的已在 Issue 中勾选（在 Issue 中勾选后编辑 PR 正文即可重跑） |
 | `PR Gate` | 汇总当前 PR head 的 CI、secret scan、适用的 Workload kind 和默认分支的 Issue Gate 认领检查。Summary 记录路径跳过或明确豁免的理由 |
 
 `ready-for-human` 仅作为需要人工处理或验证的 label，不生成 required check，也不阻塞合并。
