@@ -94,6 +94,14 @@ const principalId = "synthetic-file-owner";
 const sandboxId = "synthetic-sandbox-1";
 const attachmentName = "probe-input.csv";
 
+export const fileBridgeProbeRuntimeIdentity = Object.freeze({
+	workerId,
+	grantIssuer,
+	grantKeyId,
+	agentId,
+	principalId,
+});
+
 const sha256Hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const randomHex = (bytes) => randomBytes(bytes).toString("hex");
 
@@ -874,6 +882,7 @@ export async function signedSubmitTurnV4({
 	attachments,
 	selection,
 	relayKey,
+	hostSessionRef = null,
 	now = Date.now(),
 }) {
 	const request = {
@@ -888,7 +897,7 @@ export async function signedSubmitTurnV4({
 		executionId: binding.executionId,
 		turnId: binding.turnId,
 		sessionGeneration: 1,
-		hostSessionRef: null,
+		hostSessionRef,
 		operation: {
 			kind: "execution",
 			id: binding.executionId,
@@ -928,7 +937,7 @@ export async function signedSubmitTurnV4({
 		turnId: request.turnId,
 		sessionGeneration: 1,
 		traceId: request.traceId,
-		hostSessionRef: null,
+		hostSessionRef,
 		operation: request.operation,
 		requestDigest,
 		purpose: "business",
@@ -963,7 +972,7 @@ export async function signedSubmitTurnV4({
 				executionId: request.executionId,
 				turnId: request.turnId,
 				sessionGeneration: 1,
-				hostSessionRef: null,
+				hostSessionRef,
 				operation: request.operation,
 				keyBinding: request.keyBinding,
 			},

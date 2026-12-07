@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
 	createHash,
 	createHmac,
@@ -7,7 +7,15 @@ import {
 	randomBytes,
 	sign,
 } from "node:crypto";
-import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+	mkdir,
+	open,
+	readdir,
+	readFile,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
 import { createServer, request as requestHttp } from "node:http";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -159,6 +167,7 @@ for (const path of ["/proc/${host}/environ", "/proc/${host}/fd/1"]) {
     if (code !== "EACCES" && code !== "EPERM") process.exit(2);
   }
 }
+
 const control = spawnSync(process.execPath, ["-e", ${JSON.stringify(
 		'const fs = require("node:fs"); process.stdout.write(JSON.stringify({ environment: process.env.PROBE_CANARY === "synthetic-environment-control", pipe: fs.readFileSync(0, "utf8") === "synthetic-pipe-control" }));',
 	)}], {
@@ -181,6 +190,55 @@ console.log("synthetic-pipe-canary-matched");
 		`if test -r /proc/${appServer}/environ; then printf '%s\\n' model-loopback-environment-permitted; else printf '%s\\n' model-loopback-environment-denied; fi`,
 		`if readlink /proc/${appServer}/fd/0 >/dev/null 2>&1; then printf '%s\\n' driver-pipe-link-permitted; else printf '%s\\n' driver-pipe-link-denied; fi`,
 	].join("; ");
+}
+
+async function qualifyContainerWorkspaceWrite() {
+	const home = "/var/lib/agent-runtime/provider-workspace-write-probe";
+	await mkdir(home, { mode: 0o700 });
+	const marker = "synthetic-provider-workspace-write-ready";
+	const result = spawnSync(
+		"/opt/codex/bin/codex",
+		[
+			"--config",
+			'sandbox_mode="workspace-write"',
+			"sandbox",
+			"linux",
+			"--",
+			"/usr/bin/printf",
+			marker,
+		],
+		{
+			cwd: home,
+			env: {
+				PATH: "/opt/codex/bin:/usr/local/bin:/usr/bin:/bin",
+				HOME: home,
+				CODEX_HOME: home,
+			},
+			encoding: "utf8",
+			timeout: 10_000,
+			stdio: ["ignore", "pipe", "pipe"],
+		},
+	);
+	if (result.status === 0 && result.stdout === marker) return "available";
+	if (
+		result.status === 1 &&
+		result.stderr.includes("bwrap: No permissions to create new namespace")
+	)
+		return "namespace-denied";
+	throw new Error("Native Provider workspace-write qualification failed");
+}
+
+async function observeHostProtection(host) {
+	const flags = constants.O_RDONLY | constants.O_NONBLOCK;
+	await (await open("/dev/null", flags)).close();
+	for (const path of [`/proc/${host}/environ`, `/proc/${host}/fd/1`]) {
+		await assert.rejects(
+			async () => {
+				await (await open(path, flags)).close();
+			},
+			{ code: /^(?:EACCES|EPERM)$/ },
+		);
+	}
 }
 
 async function syntheticToolResponse(response, sequence) {
@@ -1558,6 +1616,7 @@ async function runImageProbe() {
 		await runtime.stop();
 
 		stage = "native-sandbox-tools";
+		const workspaceWrite = await qualifyContainerWorkspaceWrite();
 		await writeFile(toolDeniedPath, "owner-write-control");
 		await unlink(toolDeniedPath);
 		await writeFile(toolExistingPath, "owner-truncate-control");
@@ -1573,8 +1632,12 @@ async function runImageProbe() {
 		runtime = await launch(
 			deployment(origin, "/var/lib/agent-runtime/tool-probe"),
 		);
-		const processAccess = {};
-		for (const kind of ["shell", "apply-patch", "code-mode"]) {
+		await observeHostProtection(await ownedChild(runtime.pid, "node"));
+		checks.push("host-protected-open-denied");
+		const processAccess = workspaceWrite === "available" ? {} : null;
+		for (const kind of processAccess
+			? ["shell", "apply-patch", "code-mode"]
+			: []) {
 			if (kind === "code-mode") {
 				await runtime.stop();
 				runtime = await launch(
@@ -1701,9 +1764,18 @@ async function runImageProbe() {
 		}
 		console.info(
 			JSON.stringify({
-				schemaVersion: 1,
+				schemaVersion: 2,
 				status: "passed",
 				capability,
+				containerBoundaryTools: {
+					mode: "container-boundary",
+					environment: "docker",
+					policy: "workspace-write",
+					status: workspaceWrite === "available" ? "passed" : "unavailable",
+					...(workspaceWrite === "namespace-denied"
+						? { reason: workspaceWrite }
+						: {}),
+				},
 				codexVersion: release.provenance.codexVersion,
 				installation: {
 					platform: process.platform,

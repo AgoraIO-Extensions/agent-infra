@@ -10,6 +10,7 @@ import {
 	codexSessionExecutorBindingDigestV1,
 	createCodexSessionExecutorBindingV1,
 	issueExecutorStartIdentityV1,
+	registeredSessionPodToken,
 } from "@agent-infra/agent-runtime";
 import { canonicalWorkspaceCheckpointChainV1 } from "@agent-infra/contracts/files";
 import { executorInstanceStartV2 } from "@agent-infra/contracts/runtime";
@@ -27,10 +28,11 @@ import {
 } from "@kubernetes/client-node";
 import postgres from "postgres";
 import { pack } from "tar-stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { migratePlatformDatabase } from "../../../packages/platform-store/src/migrate.js";
 import { startPostgresTestDatabase } from "../../../packages/platform-store/src/postgres-test.js";
 import { seedSessionSandboxFixture } from "../../../packages/platform-store/src/session-sandbox.fixture.js";
+import { fileBridgeProbeRuntimeIdentity } from "../../../tests/support/runtime-file-bridge-probe.mjs";
 import { createProductionSessionSandboxReceiverV1 } from "./conversation-deployment.js";
 import { createPlatformConversationWorkerV2 } from "./conversation-worker.js";
 import {
@@ -45,8 +47,14 @@ import {
 	type SessionSandboxResourceInputV1,
 	sessionSandboxExecutorReserveResourcesV1,
 	sessionSandboxLabelsV1,
+	sessionSandboxServiceTokenV1,
 } from "./session-workload-adapter.js";
 import { startSessionWorkspaceRetention } from "./session-workspace-retention.js";
+import {
+	executorToolModelOrigin,
+	kindExecutorConnection,
+	verifyKindExecutorNativeTools,
+} from "./test-support/codex-executor-kind.js";
 import {
 	sessionSandboxDeploymentTokenFixture,
 	sessionSandboxModelProjectionFixture,
@@ -394,8 +402,26 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 		240_000,
 	);
 
-	it("reconciles two Store allocations through the Worker loop and proves isolation", async () => {
-		const imageDigest = process.env.WORKLOAD_KIND_IMAGE_A;
+	const reconcileAndVerify = async (
+		mode: "container-boundary" | "session-executor",
+	) => {
+		const executor = mode === "session-executor";
+		const kindNamespace = executor ? `${namespace}-tools` : namespace;
+		const sessionIds = executor
+			? ["session-kind-executor-tools"]
+			: ["session-kind-a", "session-kind-b"];
+		const { agentId, principalId, workerId, grantIssuer, grantKeyId } = executor
+			? fileBridgeProbeRuntimeIdentity
+			: {
+					agentId: "agent-kind",
+					principalId: undefined,
+					workerId: "kind-session-worker",
+					grantIssuer: "kind",
+					grantKeyId: "kind-key",
+				};
+		const imageDigest = executor
+			? process.env.WORKLOAD_KIND_HOST_IMAGE
+			: process.env.WORKLOAD_KIND_IMAGE_A;
 		const imageRepository = process.env.WORKLOAD_KIND_REPOSITORY;
 		const evidenceDirectory = process.env.WORKLOAD_KIND_EVIDENCE_DIR;
 		assert(imageDigest && imageRepository && evidenceDirectory);
@@ -406,23 +432,49 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 			...kubeArgs(),
 			"create",
 			"namespace",
-			namespace,
+			kindNamespace,
 		]);
-		const client = createWorkerKubernetesClientV1(namespace, admin);
+		const client = createWorkerKubernetesClientV1(kindNamespace, admin);
+		const proof = executor
+			? kindExecutorConnection(kubeArgs(), kindNamespace)
+			: undefined;
+		const keys = generateKeyPairSync("ed25519");
 		const policy = {
 			...workloadTestPolicy,
-			namespace,
+			namespace: kindNamespace,
 			imageRepository,
-			codexContainerBoundaryEnabled: true,
+			...(executor
+				? {
+						codexSessionExecutor: {
+							resources: {
+								requests: { cpu: "100m", memory: "128Mi" },
+								limits: { cpu: "1", memory: "1Gi" },
+							},
+						},
+						executorInstanceStartupApprovals: [
+							{
+								schemaVersion: 2 as const,
+								imageDigest: `${imageRepository}@${imageDigest}`,
+								verificationRef: `kind-${process.env.WORKLOAD_SOURCE_COMMIT}`,
+							},
+						],
+					}
+				: { codexContainerBoundaryEnabled: true }),
 		};
-		const desiredBase = workloadDesiredFixture(
-			1,
-			"agent-kind",
-			"internal-only",
-		);
+		const desiredBase = workloadDesiredFixture(1, agentId, "internal-only");
 		const desired = validateAgentWorkloadDesiredV1({
 			...desiredBase,
 			imageDigest,
+			...(executor
+				? {
+						service: { ...desiredBase.service, port: 3003 },
+						runtimeManifest: {
+							...desiredBase.runtimeManifest,
+							service: { port: 3003 },
+							health: { path: "/healthz" },
+						},
+					}
+				: {}),
 			registryAdmission: {
 				...desiredBase.registryAdmission,
 				immutableDigest: imageDigest,
@@ -462,6 +514,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 			agentId: desired.agentId,
 			configurationRevision: 1,
 			imageDigest: desired.imageDigest,
+			...(executor ? { codexToolProbeOrigin: executorToolModelOrigin } : {}),
 		});
 		const version = {
 			configuration,
@@ -500,23 +553,37 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 			| undefined;
 		try {
 			await migratePlatformDatabase({ databaseUrl: database.databaseUrl });
-			for (const sessionId of ["session-kind-a", "session-kind-b"]) {
-				await sql`insert into platform.conversations (id, agent_id, actor_id, principal_type, channel_id, status, session_generation, authorization_revision, created_at, updated_at) values (${sessionId}, 'agent-kind', ${`actor-${sessionId}`}, 'user', 'web', 'ready', 1, 'kind', now(), now())`;
+			for (const sessionId of sessionIds) {
+				await sql`insert into platform.conversations (id, agent_id, actor_id, principal_type, channel_id, status, session_generation, authorization_revision, created_at, updated_at) values (${sessionId}, ${agentId}, ${principalId ?? `actor-${sessionId}`}, 'user', 'web', 'ready', 1, 'kind', now(), now())`;
 				await seedSessionSandboxFixture(sql, sessionId);
 			}
-			await sql`insert into platform.agents (id, current_configuration_revision, authorization_revision) values ('agent-kind', 1, 'kind')`;
-			await sql`insert into platform.agent_owners (agent_id, owner_id, created_at) values ('agent-kind', 'actor-session-kind-a', now()), ('agent-kind', 'actor-session-kind-b', now())`;
-			await sql`insert into platform.agent_applications (id, agent_id, applicant_id, name, description, status, trace_id, request_id, submitted_at, management_revision, approval_revision, desired_state, service_availability, workload_revision, fence) values ('application-kind', 'agent-kind', 'kind-user', 'Kind Agent', 'Test', 'available', 'trace', 'request', now(), 1, 1, 'running', 'ready', 1, 1)`;
-			await sql`insert into platform.agent_configuration_revisions (agent_id, revision, source_reference, created_at, configuration) values ('agent-kind', 1, 'kind', now(), ${sql.json(configuration)})`;
-			await sql`insert into platform.workload_reconciliations (agent_id, revision, state, next_attempt_at) values ('agent-kind', 1, ${sql.json(state)}, now() + interval '1 hour')`;
+			await sql`insert into platform.agents (id, current_configuration_revision, authorization_revision) values (${agentId}, 1, 'kind')`;
+			for (const sessionId of sessionIds)
+				await sql`insert into platform.agent_owners (agent_id, owner_id, created_at) values (${agentId}, ${principalId ?? `actor-${sessionId}`}, now())`;
+			await sql`insert into platform.agent_applications (id, agent_id, applicant_id, name, description, status, trace_id, request_id, submitted_at, management_revision, approval_revision, desired_state, service_availability, workload_revision, fence) values ('application-kind', ${agentId}, 'kind-user', 'Kind Agent', 'Test', 'available', 'trace', 'request', now(), 1, 1, 'running', 'ready', 1, 1)`;
+			await sql`insert into platform.agent_configuration_revisions (agent_id, revision, source_reference, created_at, configuration) values (${agentId}, 1, 'kind', now(), ${sql.json(configuration)})`;
+			await sql`insert into platform.workload_reconciliations (agent_id, revision, state, next_attempt_at) values (${agentId}, 1, ${sql.json(state)}, now() + interval '1 hour')`;
 			// The fixture supplies only controlled admission. Store owns every lifecycle transition below.
-			await sql`update platform.session_sandbox_allocations set status = 'allocated', resource_observation = null, updated_at = now() where conversation_id in ('session-kind-a', 'session-kind-b')`;
-			await sql`update platform.outbox_items set status = 'pending', lease_owner = null, lease_expires_at = null, available_at = now(), updated_at = now() where scope_type = 'conversation' and scope_id in ('session-kind-a', 'session-kind-b') and operation = 'conversation.sandbox.reconcile.v1'`;
-			await sql`insert into platform.outbox_items (id, scope_type, scope_id, operation, payload, trace_id, request_id, available_at, created_at, updated_at, status) select 'conversation:sandbox:' || conversation_id || ':1', 'conversation', conversation_id, 'conversation.sandbox.reconcile.v1', jsonb_build_object('schemaVersion', 1, 'conversationId', conversation_id, 'sessionGeneration', 1), 'trace', 'request', now(), now(), now(), 'pending' from platform.session_sandbox_allocations where conversation_id in ('session-kind-a', 'session-kind-b') on conflict (id) do update set status = 'pending', available_at = now(), lease_owner = null, lease_expires_at = null`;
+			await sql`update platform.session_sandbox_allocations set status = 'allocated', resource_observation = null, updated_at = now() where conversation_id in ${sql(sessionIds)}`;
+			await sql`update platform.outbox_items set status = 'pending', lease_owner = null, lease_expires_at = null, available_at = now(), updated_at = now() where scope_type = 'conversation' and scope_id in ${sql(sessionIds)} and operation = 'conversation.sandbox.reconcile.v1'`;
+			await sql`insert into platform.outbox_items (id, scope_type, scope_id, operation, payload, trace_id, request_id, available_at, created_at, updated_at, status) select 'conversation:sandbox:' || conversation_id || ':1', 'conversation', conversation_id, 'conversation.sandbox.reconcile.v1', jsonb_build_object('schemaVersion', 1, 'conversationId', conversation_id, 'sessionGeneration', 1), 'trace', 'request', now(), now(), now(), 'pending' from platform.session_sandbox_allocations where conversation_id in ${sql(sessionIds)} on conflict (id) do update set status = 'pending', available_at = now(), lease_owner = null, lease_expires_at = null`;
 			const workload: WorkloadRuntimeOptionsV1 = {
-				workerId: "kind-session-worker",
+				workerId,
 				client,
-				policy: { ...policy, runtimeAuth: sessionSandboxRuntimeAuthFixture },
+				policy: {
+					...policy,
+					runtimeAuth: executor
+						? {
+								...sessionSandboxRuntimeAuthFixture,
+								workerId,
+								grantIssuer,
+								grantKeyId,
+								grantPublicKey: keys.publicKey
+									.export({ format: "pem", type: "spki" })
+									.toString(),
+							}
+						: sessionSandboxRuntimeAuthFixture,
+				},
 				registry: workloadRegistryFixture(),
 				admissionPolicyRef: "kind-policy",
 				registrySubjectRef: "kind-subject",
@@ -533,16 +600,24 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 			};
 			const receiveSandbox = createProductionSessionSandboxReceiverV1(
 				workload,
-				{ serviceToken: sessionSandboxDeploymentTokenFixture },
+				{
+					serviceToken: sessionSandboxDeploymentTokenFixture,
+					...(executor
+						? {
+								executorIdentityIssuer: keys.privateKey,
+								executorDrainStartupTimeoutMs: 120_000,
+							}
+						: {}),
+				},
 			);
-			const keys = generateKeyPairSync("ed25519");
+			if (proof) vi.stubGlobal("fetch", proof.fetch);
 			worker = createPlatformConversationWorkerV2({
 				databaseUrl: database.databaseUrl,
-				workerId: "kind-session-worker",
+				workerId,
 				signing: {
-					issuer: "kind",
-					workerId: "kind-session-worker",
-					keyId: "kind-key",
+					issuer: grantIssuer,
+					workerId,
+					keyId: grantKeyId,
 					privateKey: keys.privateKey,
 				},
 				directory: {
@@ -560,7 +635,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					workerId: "kind-session-worker",
 				}),
 				sandboxPolicy: {
-					namespace,
+					namespace: kindNamespace,
 					resourceConfigurationHash:
 						workloadResourceConfigurationHashV1(policy),
 				},
@@ -573,10 +648,180 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 			worker.start();
 			const readyRows = await eventually(
 				async () =>
-					sql`select sandbox_id, conversation_id, agent_id, resource_name, session_generation, resource_fence, status, resource_observation from platform.session_sandbox_allocations where conversation_id in ('session-kind-a', 'session-kind-b') order by conversation_id`,
+					sql`select sandbox_id, conversation_id, agent_id, resource_name, session_generation, resource_fence, status, resource_observation from platform.session_sandbox_allocations where conversation_id in ${sql(sessionIds)} order by conversation_id`,
 				(rows) =>
-					rows.length === 2 && rows.every((row) => row.status === "ready"),
+					rows.length === sessionIds.length &&
+					rows.every((row) => row.status === "ready"),
 			);
+			if (proof) {
+				const [row] = readyRows;
+				assert(row);
+				const pod = await client.read<V1Pod>("Pod", row.resource_name);
+				assert(pod?.metadata?.uid && pod.spec);
+				const [identity] = await sql<{ adopted: boolean }[]>`select exists (
+					select 1 from platform.conversation_audit_events
+					where conversation_id = ${row.conversation_id} and details->>'checkpoint' = 'executor-instance-v2'
+					  and details->'state'->>'podUid' = ${pod.metadata.uid}
+					  and jsonb_typeof(details->'state'->'adoption') = 'object'
+				) as adopted`;
+				expect(identity?.adopted).toBe(true);
+				const binding = createCodexSessionExecutorBindingV1({
+					namespace: kindNamespace,
+					podName: row.resource_name,
+					agentId,
+					conversationId: row.conversation_id,
+					sessionGeneration: 1,
+					sandboxId: row.sandbox_id,
+					resourceFence: Number(row.resource_fence),
+					imageDigest: `${imageRepository}@${imageDigest}`,
+				});
+				expect(pod.spec.shareProcessNamespace ?? false).toBe(false);
+				expect(pod.spec.containers.map((container) => container.name)).toEqual([
+					"runtime",
+					"codex-session-executor",
+				]);
+				for (const container of pod.spec.containers)
+					expect(container.securityContext).toMatchObject({
+						allowPrivilegeEscalation: false,
+						capabilities: { drop: ["ALL"] },
+						readOnlyRootFilesystem: true,
+						runAsNonRoot: true,
+						seccompProfile: { type: "RuntimeDefault" },
+					});
+				const runner = pod.spec.containers.find(
+					({ name }) => name === "codex-session-executor",
+				);
+				expect(
+					runner?.volumeMounts?.filter(({ name }) => name === "workspace"),
+				).toEqual([
+					{
+						name: "workspace",
+						mountPath: binding.workspaceRoot,
+						subPath: binding.workspaceSubPath,
+					},
+				]);
+				expect(
+					runner?.volumeMounts?.some(({ name }) => name === "runtime-secret"),
+				).toBe(false);
+				const runIn = async (
+					container: string,
+					source: string,
+					...args: string[]
+				) =>
+					(
+						await execFile(
+							"kubectl",
+							[
+								...kubeArgs(),
+								"-n",
+								kindNamespace,
+								"exec",
+								row.resource_name,
+								"-c",
+								container,
+								"--",
+								"node",
+								"-e",
+								source,
+								...args,
+							],
+							{ timeout: 15_000 },
+						)
+					).stdout.trim();
+				for (const type of ["pid", "mnt"]) {
+					const read = `process.stdout.write(require("node:fs").readlinkSync("/proc/self/ns/" + process.argv[1]));`;
+					const hostNamespace = await runIn("runtime", read, type);
+					const runnerNamespace = await runIn(
+						"codex-session-executor",
+						read,
+						type,
+					);
+					expect(hostNamespace).toMatch(/^[a-z]+:\[\d+\]$/);
+					expect(runnerNamespace).toMatch(/^[a-z]+:\[\d+\]$/);
+					expect(runnerNamespace).not.toBe(hostNamespace);
+				}
+				await proof.model(row.resource_name);
+				const token = registeredSessionPodToken(
+					sessionSandboxServiceTokenV1(
+						sessionSandboxDeploymentTokenFixture,
+						kindNamespace,
+						row.sandbox_id,
+					),
+					pod.metadata.uid,
+				);
+				const host = (path: string, body: unknown) =>
+					proof.fetch(
+						`http://${row.resource_name}.${kindNamespace}.svc:3003/internal/runtime/${path}`,
+						{
+							method: "POST",
+							headers: {
+								authorization: `Bearer ${token}`,
+								"content-type": "application/json",
+							},
+							body: JSON.stringify(body),
+							redirect: "error",
+							signal: AbortSignal.timeout(45_000),
+						},
+					);
+				const modes = await verifyKindExecutorNativeTools({
+					conversationId: row.conversation_id,
+					privateKey: keys.privateKey,
+					host,
+					observedModelRequests: async () =>
+						Number(
+							await runIn(
+								"runtime",
+								`
+						fetch(${JSON.stringify(`${executorToolModelOrigin}/fixture-count`)}).then(response => response.text()).then(value => process.stdout.write(value));
+					`,
+							),
+						),
+					workspace: async (filename) =>
+						await runIn(
+							"codex-session-executor",
+							`
+					const fs = require("node:fs"), path = require("node:path");
+					const file = path.join(process.argv[1], process.argv[2]);
+					try { process.stdout.write(fs.readFileSync(file, "utf8") === "allowed\\n" ? "present" : "different"); }
+					catch (error) { if (error.code !== "ENOENT") throw error; process.stdout.write("absent"); }
+				`,
+							binding.workspaceRoot,
+							filename,
+						),
+				});
+				expect(
+					await runIn(
+						"runtime",
+						`
+					const fs = require("node:fs");
+					const state = JSON.parse(fs.readFileSync("/workspace/runtime/codex-driver.json", "utf8"));
+					const sessions = Object.values(state.sessions);
+					process.stdout.write(String(sessions.length === 1 && sessions.every(({requiredRuntime}) => requiredRuntime.lane === "official-model-only" && requiredRuntime.barrier === undefined)));
+				`,
+					),
+				).toBe("true");
+				await writeFile(
+					`${evidenceDirectory}/codex-session-executor-native-tools.json`,
+					`${JSON.stringify(
+						{
+							schemaVersion: 1,
+							sourceCommit: process.env.WORKLOAD_SOURCE_COMMIT,
+							imageDigest,
+							mode,
+							environment: "kind",
+							podUid: pod.metadata.uid,
+							pidNamespaces: "separate",
+							mountNamespaces: "separate",
+							workspace: "exact-subpath",
+							checks: modes,
+						},
+						null,
+						2,
+					)}\n`,
+				);
+				return;
+			}
+
 			const observations = readyRows.map(
 				(row) =>
 					row.resource_observation as {
@@ -847,10 +1092,10 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 				]),
 			);
 			await sql`update platform.conversations
-				set updated_at = clock_timestamp() - interval '1 minute'
-				where id in ('session-kind-a', 'session-kind-b')`;
+			set updated_at = clock_timestamp() - interval '1 minute'
+			where id in ('session-kind-a', 'session-kind-b')`;
 			await sql`update platform.workload_reconciliations
-				set next_attempt_at = clock_timestamp() where agent_id = 'agent-kind'`;
+			set next_attempt_at = clock_timestamp() where agent_id = 'agent-kind'`;
 			const idleWorkloadStore = openPostgresWorkloadReconciliationStoreV1({
 				databaseUrl: database.databaseUrl,
 				retryDelayMs: 0,
@@ -930,7 +1175,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 			// Expire the first legacy workspace via the production Worker loop while
 			// the second stopped workspace stays on the deployment retention list.
 			await sql`update platform.conversation_audit_events set occurred_at=clock_timestamp()-interval '91 days'
-				where action='conversation.sandbox.observed' and details->>'status'='stopped'`;
+			where action='conversation.sandbox.observed' and details->>'status'='stopped'`;
 			const retention = startSessionWorkspaceRetention({
 				databaseUrl: database.databaseUrl,
 				client,
@@ -946,7 +1191,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 			try {
 				await eventually(
 					() => sql`select target_id,action from platform.audit_events
-						where action='conversation.workspace.reclamation.completed'`,
+					where action='conversation.workspace.reclamation.completed'`,
 					(rows) =>
 						rows.length === 1 && rows[0]?.target_id === "session-kind-a",
 				);
@@ -989,9 +1234,13 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 		} finally {
 			controller.abort();
 			if (worker) await worker.stop().catch(() => undefined);
-			await sql`delete from platform.session_sandbox_allocations where conversation_id in ('session-kind-a', 'session-kind-b')`;
-			await sql`delete from platform.conversation_audit_events where conversation_id in ('session-kind-a', 'session-kind-b')`;
-			await sql`delete from platform.conversations where id in ('session-kind-a', 'session-kind-b')`;
+			if (proof) {
+				proof.close();
+				vi.unstubAllGlobals();
+			}
+			await sql`delete from platform.session_sandbox_allocations where conversation_id in ${sql(sessionIds)}`;
+			await sql`delete from platform.conversation_audit_events where conversation_id in ${sql(sessionIds)}`;
+			await sql`delete from platform.conversations where id in ${sql(sessionIds)}`;
 			await sql.end();
 			await database.stop();
 			await execFile(
@@ -1000,7 +1249,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					...kubeArgs(),
 					"delete",
 					"namespace",
-					namespace,
+					kindNamespace,
 					"--ignore-not-found=true",
 					"--wait=true",
 				],
@@ -1009,7 +1258,17 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 				console.warn("SESSION_SANDBOX_NAMESPACE_CLEANUP_FAILED", error);
 			});
 		}
-	}, 600_000);
+	};
+	it(
+		"reconciles two Store allocations through the Worker loop and proves isolation",
+		() => reconcileAndVerify("container-boundary"),
+		600_000,
+	);
+	it(
+		"executes pinned Codex tools with a separate Session executor",
+		() => reconcileAndVerify("session-executor"),
+		600_000,
+	);
 
 	it("creates a two-container reserve with its Pod-owned projection and enforces real UID/RV deletion preconditions (#4248 B3b)", async () => {
 		const image = process.env.WORKLOAD_KIND_HOST_IMAGE;

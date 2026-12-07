@@ -15,6 +15,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
+import { validateRuntimeProbe } from "../deploy/release/runtime-probe.mjs";
 import { writeOciArchive } from "./support/oci-archive.mjs";
 
 const repositoryRoot = resolve(import.meta.dirname, "..");
@@ -154,7 +155,13 @@ if (args[0] === "run") {
       const release = JSON.parse(bytes);
       const architecture = process.env.PLATFORM.split("/")[1];
       const artifact = release.artifacts[architecture];
-      console.log(JSON.stringify({ schemaVersion: 1, status: "passed", capability: "official-model-only", codexVersion: release.provenance.codexVersion, installation: { platform: "linux", architecture, releaseSha256: "sha256:" + createHash("sha256").update(bytes).digest("hex"), archiveSha256: artifact.archiveSha256, executableSha256: artifact.executableSha256 }, configurationSchemaVersion: 2, configVersion: "synthetic-active-v2", processAccess: Object.fromEntries(["shell", "code-mode"].map((kind) => [kind, { hostCredentialAccess: "denied", syntheticEnvironmentCanaryMatched: true, syntheticPipeCanaryMatched: true, modelLoopbackEnvironmentPermission: "permitted", driverPipeLinkAccess: "permitted" }])), checks: ["configuration-fail-closed", "native-active-default-model", "native-execution-selection", "submit-idempotency", "selection-conflict", "grant-and-agent-binding", "persistent-runtime-restart", "http-failures-redacted", "stream-failures-redacted", "cancellation-aborts-upstream", "native-shell-sandboxed-within-conversation", "native-code-mode-sandboxed-within-conversation", "native-apply-patch-no-outside-effects", "recursive-native-storage-redacted", "personal-configuration-isolated"] }));
+      const evidence = { schemaVersion: 2, status: "passed", capability: "official-model-only", containerBoundaryTools: {environment:"docker", mode:"container-boundary", policy:"workspace-write", status:"passed"}, codexVersion: release.provenance.codexVersion, installation: { platform: "linux", architecture, releaseSha256: "sha256:" + createHash("sha256").update(bytes).digest("hex"), archiveSha256: artifact.archiveSha256, executableSha256: artifact.executableSha256 }, configurationSchemaVersion: 2, configVersion: "synthetic-active-v2", processAccess: Object.fromEntries(["shell", "code-mode"].map((kind) => [kind, { hostCredentialAccess: "denied", syntheticEnvironmentCanaryMatched: true, syntheticPipeCanaryMatched: true, modelLoopbackEnvironmentPermission: "permitted", driverPipeLinkAccess: "permitted" }])), checks: ["configuration-fail-closed", "native-active-default-model", "native-execution-selection", "submit-idempotency", "selection-conflict", "grant-and-agent-binding", "persistent-runtime-restart", "http-failures-redacted", "stream-failures-redacted", "cancellation-aborts-upstream", "host-protected-open-denied", "native-shell-sandboxed-within-conversation", "native-code-mode-sandboxed-within-conversation", "native-apply-patch-no-outside-effects", "recursive-native-storage-redacted", "personal-configuration-isolated"] };
+      if (process.env.FAKE_RUNTIME_TOOL_NAMESPACE_UNAVAILABLE === "1") {
+        evidence.containerBoundaryTools = { environment: "docker", mode: "container-boundary", policy: "workspace-write", status: "unavailable", reason: "namespace-denied" };
+        evidence.processAccess = null;
+        evidence.checks = evidence.checks.filter((name) => !name.startsWith("native-shell-") && !name.startsWith("native-code-mode-") && !name.startsWith("native-apply-patch-"));
+      }
+      console.log(JSON.stringify(evidence));
     }
     process.exit(0);
   }
@@ -786,7 +793,7 @@ test("standard template publication uses stable architecture tags and preserves 
 		const result = build(
 			manifestPath,
 			directory,
-			{ IMAGE_TAG: "main" },
+			{ IMAGE_TAG: "main", FAKE_RUNTIME_TOOL_NAMESPACE_UNAVAILABLE: "1" },
 			"registry.example/agent-infra",
 			["--images=codex,claude,opencode,pi"],
 		);
@@ -834,11 +841,18 @@ test("standard template publication uses stable architecture tags and preserves 
 				.fileBridgeOrigin.role,
 			"codex",
 		);
-		assert.equal(
-			JSON.parse(await readFile(`${manifestPath}.runtime-probe.json`, "utf8"))
-				.probe.status,
-			"passed",
-		);
+		const { probe } = JSON.parse(await readFile(`${manifestPath}.runtime-probe.json`, "utf8"));
+		assert.equal(probe.status, "passed");
+		assert.deepEqual(probe.containerBoundaryTools, {
+			environment: "docker", mode: "container-boundary", policy: "workspace-write",
+			status: "unavailable", reason: "namespace-denied",
+		});
+		assert.equal(probe.processAccess, null);
+		assert.ok(probe.checks.includes("host-protected-open-denied"));
+		const release = await readFile(join(repositoryRoot, "packages/agent-runtime/src/codex-release.json"));
+		assert.throws(() => validateRuntimeProbe({
+			...probe, checks: [...probe.checks, "native-shell-sandboxed-within-conversation"],
+		}, release, "amd64"), /image probe evidence is invalid/);
 		assert.ok(
 			!calls.some((args) => args[0] === "push" && args[1].includes(commitSha)),
 		);

@@ -87,11 +87,15 @@ const requiredChecks = [
 	"http-failures-redacted",
 	"stream-failures-redacted",
 	"cancellation-aborts-upstream",
+	"host-protected-open-denied",
+	"recursive-native-storage-redacted",
+	"personal-configuration-isolated",
+];
+
+const containerBoundaryToolChecks = [
 	"native-shell-sandboxed-within-conversation",
 	"native-code-mode-sandboxed-within-conversation",
 	"native-apply-patch-no-outside-effects",
-	"recursive-native-storage-redacted",
-	"personal-configuration-isolated",
 ];
 
 function validProcessAccess(result) {
@@ -112,12 +116,18 @@ export function validateRuntimeProbe(result, releaseBytes, architecture) {
 		throw new Error("Codex runtime image probe evidence is invalid");
 	}
 	const artifact = release.artifacts[architecture];
+	const tools = result?.containerBoundaryTools;
+	const passed = hasKeys(tools, "environment,mode,policy,status") &&
+		tools.status === "passed" && validProcessAccess(result.processAccess);
+	const unavailable = hasKeys(tools, "environment,mode,policy,reason,status") &&
+		tools.status === "unavailable" && tools.reason === "namespace-denied" && result.processAccess === null;
+	const expectedChecks = passed ? [...requiredChecks, ...containerBoundaryToolChecks] : requiredChecks;
 	if (
-		result?.schemaVersion !== 1 ||
+		result?.schemaVersion !== 2 ||
 		result.status !== "passed" ||
 		result.capability !== "official-model-only" ||
 		Object.keys(result).sort().join(",") !==
-			"capability,checks,codexVersion,configVersion,configurationSchemaVersion,installation,processAccess,schemaVersion,status" ||
+			"capability,checks,codexVersion,configVersion,configurationSchemaVersion,containerBoundaryTools,installation,processAccess,schemaVersion,status" ||
 		result.codexVersion !== release.provenance.codexVersion ||
 		!hasKeys(
 			result.installation,
@@ -130,10 +140,11 @@ export function validateRuntimeProbe(result, releaseBytes, architecture) {
 		result.installation.executableSha256 !== artifact.executableSha256 ||
 		result.configurationSchemaVersion !== 2 ||
 		result.configVersion !== "synthetic-active-v2" ||
-		!validProcessAccess(result.processAccess) ||
+		(!passed && !unavailable) ||
+		tools.mode !== "container-boundary" || tools.policy !== "workspace-write" || tools.environment !== "docker" ||
 		!Array.isArray(result.checks) ||
-		result.checks.length !== requiredChecks.length ||
-		!requiredChecks.every((check) => result.checks.includes(check))
+		result.checks.length !== expectedChecks.length ||
+		!expectedChecks.every((check) => result.checks.includes(check))
 	) {
 		throw new Error("Codex runtime image probe evidence is invalid");
 	}

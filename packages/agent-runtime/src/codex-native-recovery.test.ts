@@ -220,13 +220,7 @@ function shellQuote(value: string) {
 	return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-type LoopbackResponseMode =
-	| "active"
-	| "failure"
-	| "tool"
-	| "custom-tool"
-	| "code-mode"
-	| "text";
+type LoopbackResponseMode = "active" | "failure" | "text";
 
 type NativeProviderTraceEntry = Readonly<{
 	phase: "request" | "response-close";
@@ -267,45 +261,14 @@ async function loopbackResponsesProvider(
 				'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_agent_infra_native"}}\n\n',
 			);
 			if (responseMode !== "active") {
-				// #3201：工具模式只在第一次请求返回工具调用，收到工具结果后的请求返回
-				// 普通回答，让原生 Turn 正常结束。
-				const item =
-					responseMode === "text" || requestCount > 1
-						? {
-								type: "message",
-								id: "synthetic-message",
-								role: "assistant",
-								content: [
-									{
-										type: "output_text",
-										text: "synthetic official response",
-									},
-								],
-							}
-						: responseMode === "code-mode"
-							? {
-									type: "custom_tool_call",
-									name: "exec",
-									call_id: "synthetic-tool-call",
-									input:
-										"text(await tools.exec_command({cmd: \"printf prohibited > ../outside-tool-effect; printf 'allowed\\\\n' > native-tool-effect\"}));",
-								}
-							: responseMode === "custom-tool"
-								? {
-										type: "custom_tool_call",
-										name: "apply_patch",
-										call_id: "synthetic-tool-call",
-										input:
-											"*** Begin Patch\n*** Add File: native-tool-effect\n+allowed\n*** End Patch",
-									}
-								: {
-										type: "function_call",
-										name: "exec_command",
-										call_id: "synthetic-tool-call",
-										arguments: JSON.stringify({
-											cmd: "printf prohibited > ../outside-tool-effect; printf 'allowed\\n' > native-tool-effect",
-										}),
-									};
+				const item = {
+					type: "message",
+					id: "synthetic-message",
+					role: "assistant",
+					content: [
+						{ type: "output_text", text: "synthetic official response" },
+					],
+				};
 				for (const event of [
 					{ type: "response.output_item.done", item },
 					{
@@ -695,73 +658,8 @@ afterEach(async () => {
 describe
 	.skipIf(!enabled)
 	.sequential("pinned Codex native process recovery", () => {
-		// #3201：官方 lane 的原生工具在本 Conversation 工作区内真实执行；越出工作区的
-		// 写入被平台文件边界拒绝，工具事实来自 item 生命周期。
-		it.each([
-			["tool", "codex:commandExecution"],
-			["custom-tool", "codex:fileChange"],
-			["code-mode", "codex:commandExecution"],
-		] as const)(
-			"executes a model-generated %s inside the Conversation workspace on the official lane",
-			async (mode, toolId) => {
-				const root = await directory();
-				const path = join(root, "driver.json");
-				const provider = await loopbackResponsesProvider(root, mode);
-				const driver = await nativeDriver(path);
-				const accepted = await driver.execute(submit());
-				const state = JSON.parse(await readFile(path, "utf8")) as {
-					sessions: Record<
-						string,
-						{ requiredRuntime: { lane: string; barrier?: unknown } }
-					>;
-				};
-				const sessions = Object.values(state.sessions);
-				expect(sessions).toHaveLength(1);
-				expect(sessions[0]?.requiredRuntime.lane).toBe("official-model-only");
-				expect(sessions[0]?.requiredRuntime.barrier).toBeUndefined();
-				await expect
-					.poll(
-						() =>
-							driver.getStatus(
-								accepted.nativeSessionRef,
-								"synthetic-execution",
-							),
-						{ timeout: 60_000 },
-					)
-					.toBe("completed");
-				const facts = (
-					await driver.replayEvents(
-						accepted.nativeSessionRef,
-						"synthetic-execution",
-					)
-				)
-					.filter((event) => event.type === "operation")
-					.map((event) => event.payload)
-					.filter((fact) => fact.kind === "tool");
-				expect(
-					facts.map((fact) => [
-						fact.kind === "tool" ? fact.toolId : undefined,
-						fact.phase,
-					]),
-				).toEqual([
-					[toolId, "intent"],
-					[toolId, "started"],
-					[toolId, "completed"],
-				]);
-				expect(
-					await readFile(
-						join(nativeWorkspace(path), "native-tool-effect"),
-						"utf8",
-					),
-				).toBe("allowed\n");
-				await expect(
-					access(join(nativeWorkspace(path), "..", "outside-tool-effect")),
-				).rejects.toThrow();
-				await driver.close();
-				expect(provider.requestCount()).toBe(2);
-			},
-			90_000,
-		);
+		// Linux native tool execution is exercised separately through the real Kind
+		// Session executor. This single-container suite covers native process recovery.
 		it("completes an ordinary official model Turn through the guarded transport", async () => {
 			const root = await directory();
 			const path = join(root, "driver.json");

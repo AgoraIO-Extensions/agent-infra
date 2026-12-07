@@ -1,0 +1,224 @@
+import assert from "node:assert/strict";
+import { type ChildProcess, spawn } from "node:child_process";
+import type { KeyObject } from "node:crypto";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import * as contracts from "@agent-infra/contracts/runtime";
+import {
+	signedEventReadV4,
+	signedSubmitTurnV4,
+} from "../../../../tests/support/runtime-file-bridge-probe.mjs";
+
+export const executorToolModelOrigin = "http://127.0.0.1:3069";
+
+// The provider runs only on the harness Pod loopback and returns fixed synthetic turns.
+// It never prints prompts, headers, tool output, or the inherited environment.
+const toolModel = String.raw`
+const { createServer } = require('node:http');
+const { gunzipSync, zstdDecompressSync } = require('node:zlib');
+const modes = ['shell', 'patch', 'code-mode'];
+const events = (response, item, index) => {
+  const uid = 'synthetic-response-' + index;
+  for (const event of [
+    { type: 'response.created', response: { id: uid, status: 'in_progress', output: [] } },
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.completed', response: { id: uid, status: 'completed', output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+  ]) response.write('event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n');
+  response.end();
+};
+let index = 0;
+createServer(async (req, response) => {
+  try {
+    if (req.method === 'GET' && req.url === '/fixture-count') {
+      response.end(String(index));
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    let bytes = Buffer.concat(chunks);
+    if (req.headers['content-encoding'] === 'gzip') bytes = gunzipSync(bytes);
+    if (req.headers['content-encoding'] === 'zstd') bytes = zstdDecompressSync(bytes);
+    const body = JSON.parse(bytes.toString());
+    const mode = modes[Math.floor(index / 2)];
+    const callId = 'synthetic-tool-' + mode;
+    const command = "if printf 'unexpected\\n' > ../outside-tool-effect; then exit 7; fi; printf 'allowed\\n' > native-" + mode;
+    const item = mode === 'patch'
+      ? { type: 'custom_tool_call', name: 'apply_patch', call_id: callId, input: '*** Begin Patch\n*** Add File: native-patch\n+allowed\n*** End Patch\n' }
+      : mode === 'code-mode'
+        ? { type: 'custom_tool_call', name: 'exec', call_id: callId, input: 'const result = await tools.exec_command(' + JSON.stringify({ cmd: command }) + '); if (result.exit_code !== 0) throw new Error("synthetic tool failed"); text(result.output);' }
+        : { type: 'function_call', id: callId, name: 'exec_command', call_id: callId, arguments: JSON.stringify({ cmd: command }) };
+    const next = index % 2 === 1;
+    if (!mode || req.method !== 'POST' || req.url !== '/v1/responses' || body.model !== (mode === 'code-mode' ? 'gpt-5.6-sol' : 'synthetic-relay-model') || (next && !body.input.some((part) => part.call_id === callId && part.type.endsWith('_output')))) {
+      response.writeHead(400).end();
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    events(response, next ? { type: 'message', id: 'synthetic-answer-' + mode, role: 'assistant', content: [{ type: 'output_text', text: 'synthetic tool answer' }] } : item, ++index);
+  } catch {
+    if (!response.headersSent) response.writeHead(500);
+    response.end();
+  }
+}).listen(3069, '127.0.0.1', () => console.log('executor-model-listening'));
+`;
+
+async function ready(child: ChildProcess, output: RegExp) {
+	const matched = new Promise<RegExpExecArray>((resolve) => {
+		let lines = "";
+		child.stdout?.on("data", (bytes) => {
+			lines += bytes.toString();
+			const result = output.exec(lines);
+			if (result) resolve(result);
+		});
+	});
+	return await Promise.race([
+		matched,
+		once(child, "exit").then(() => {
+			throw new Error("Kind fixture exited before readiness");
+		}),
+		delay(30_000, null, { ref: false }).then(() => {
+			throw new Error("Kind fixture readiness timeout");
+		}),
+	]);
+}
+
+export function kindExecutorConnection(kubeArgs: string[], namespace: string) {
+	const originalFetch = globalThis.fetch;
+	const children = new Set<ChildProcess>();
+	const start = (args: string[]) => {
+		const child = spawn("kubectl", [...kubeArgs, "-n", namespace, ...args], {
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+		children.add(child);
+		child.once("exit", () => children.delete(child));
+		return child;
+	};
+	const forwarded = new Map<string, Promise<string>>();
+	return {
+		async model(pod: string) {
+			await ready(
+				start(["exec", pod, "-c", "runtime", "--", "node", "-e", toolModel]),
+				/executor-model-listening/,
+			);
+		},
+		async fetch(input: Parameters<typeof fetch>[0], init?: RequestInit) {
+			const url = new URL(input instanceof Request ? input.url : input);
+			if (url.port !== "3003" || !url.hostname.endsWith(`.${namespace}.svc`))
+				return originalFetch(input, init);
+			const name = url.hostname.split(".")[0];
+			assert(name);
+			assert.match(name, /^sandbox-[a-z0-9-]+$/);
+			let port = forwarded.get(name);
+			if (!port) {
+				const proxy = start([
+					"port-forward",
+					"--address=127.0.0.1",
+					`service/${name}`,
+					":3003",
+				]);
+				port = ready(proxy, /Forwarding from 127\.0\.0\.1:(\d+)/).then(
+					(result) => {
+						assert(result[1]);
+						return result[1];
+					},
+				);
+				forwarded.set(name, port);
+				void port.catch(() => {
+					forwarded.delete(name);
+					proxy.kill();
+				});
+			}
+			return originalFetch(
+				`http://127.0.0.1:${await port}${url.pathname}${url.search}`,
+				init,
+			);
+		},
+		close() {
+			for (const child of children) child.kill();
+		},
+	};
+}
+
+export async function verifyKindExecutorNativeTools(options: {
+	readonly conversationId: string;
+	readonly host: (path: string, body: unknown) => Promise<Response>;
+	readonly workspace: (filename: string) => Promise<string>;
+	readonly observedModelRequests: () => Promise<number>;
+	readonly privateKey: KeyObject;
+}) {
+	let hostSessionRef: string | null = null;
+	const tools = [
+		["shell", "codex:commandExecution"],
+		["patch", "codex:fileChange"],
+		["code-mode", "codex:commandExecution"],
+	] as const;
+	for (const [index, [mode, toolId]] of tools.entries()) {
+		const submitted = await signedSubmitTurnV4({
+			contracts,
+			privateKey: options.privateKey,
+			binding: {
+				conversationId: options.conversationId,
+				executionId: `kind-${mode}`,
+				turnId: `kind-${mode}-turn`,
+			},
+			attachments: [],
+			selection: {
+				schemaVersion: 1,
+				modelOptionId: mode === "code-mode" ? "code-mode" : "default",
+				reasoningLevel: "medium",
+			},
+			relayKey: "synthetic-kind-only-relay-key",
+			hostSessionRef,
+		});
+		const response = await options.host("v4/turns", submitted.transport);
+		assert.equal(response.status, 200);
+		const accepted = contracts.RuntimeOperationResponseV2Schema.parse(
+			await response.json(),
+		);
+		assert.equal(accepted.result.outcome, "accepted");
+		assert.equal(typeof accepted.hostSessionRef, "string");
+		hostSessionRef = accepted.hostSessionRef;
+		let cursor: string | null = null;
+		const facts: { toolId: string; phase: string }[] = [];
+		let status: string | undefined;
+		const deadline = Date.now() + 45_000;
+		while (status === undefined && Date.now() < deadline) {
+			const request = await signedEventReadV4({
+				contracts,
+				privateKey: options.privateKey,
+				submitted,
+				hostSessionRef,
+				afterCursor: cursor,
+			});
+			const result = await options.host("v4/events/read", request);
+			assert.equal(result.status, 200);
+			const page = contracts.RuntimeEventReplayResponseV4Schema.parse(
+				await result.json(),
+			);
+			for (const event of page.events) {
+				assert.equal(event.executionId, submitted.request.executionId);
+				cursor = event.cursor;
+				if (event.type === "operation" && event.payload.kind === "tool")
+					facts.push({
+						toolId: event.payload.toolId,
+						phase: event.payload.phase,
+					});
+				if (event.type === "completed") status = event.payload.status;
+			}
+			if (status === undefined) await delay(100);
+		}
+		assert.equal(status, "completed", mode);
+		assert.deepEqual(
+			facts,
+			["intent", "started", "completed"].map((phase) => ({ toolId, phase })),
+			mode,
+		);
+		assert.equal(await options.workspace(`native-${mode}`), "present", mode);
+		assert.equal(
+			await options.workspace("../outside-tool-effect"),
+			false,
+			mode,
+		);
+		assert.equal(await options.observedModelRequests(), (index + 1) * 2, mode);
+	}
+	return tools.map(([mode]) => mode);
+}
