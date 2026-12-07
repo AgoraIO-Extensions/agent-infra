@@ -85,11 +85,18 @@ export function sessionSandboxModelProjectionFixture(input: {
 	};
 	const options = [defaultOption];
 	if (input.codexToolProbeOrigin) {
-		options.push({
-			...defaultOption,
-			optionId: "code-mode",
-			modelId: "gpt-5.6-sol",
-		});
+		options.push(
+			{
+				...defaultOption,
+				optionId: "patch",
+				modelId: "gpt-5.4",
+			},
+			{
+				...defaultOption,
+				optionId: "code-mode",
+				modelId: "gpt-5.6-sol",
+			},
+		);
 	}
 	const content = {
 		schemaVersion: 4 as const,

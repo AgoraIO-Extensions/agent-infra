@@ -27,10 +27,34 @@ export const executorToolCanaries = Object.freeze({
 	patched: "synthetic-runner-patch-applied",
 });
 const toolCases = [
-	{ mode: "shell", toolId: "codex:commandExecution", phase: "completed" },
-	{ mode: "patch", toolId: "codex:fileChange", phase: "completed" },
-	{ mode: "patch-denied", toolId: "codex:fileChange", phase: "failed" },
-	{ mode: "code-mode", toolId: "codex:commandExecution", phase: "completed" },
+	{
+		mode: "shell",
+		toolId: "codex:commandExecution",
+		phase: "completed",
+		modelOptionId: "default",
+		model: "synthetic-relay-model",
+	},
+	{
+		mode: "patch",
+		toolId: "codex:fileChange",
+		phase: "completed",
+		modelOptionId: "patch",
+		model: "gpt-5.4",
+	},
+	{
+		mode: "patch-denied",
+		toolId: "codex:fileChange",
+		phase: "failed",
+		modelOptionId: "patch",
+		model: "gpt-5.4",
+	},
+	{
+		mode: "code-mode",
+		toolId: "codex:commandExecution",
+		phase: "completed",
+		modelOptionId: "code-mode",
+		model: "gpt-5.6-sol",
+	},
 ] as const;
 type ToolProbe = (typeof toolCases)[number]["mode"];
 
@@ -39,7 +63,7 @@ type ToolProbe = (typeof toolCases)[number]["mode"];
 const toolModel = (processProbe: string) => String.raw`
 const { createServer } = require('node:http');
 const { gunzipSync, zstdDecompressSync } = require('node:zlib');
-const modes = ${JSON.stringify(toolCases.map(({ mode }) => mode))};
+const cases = ${JSON.stringify(toolCases.map(({ mode, model }) => ({ mode, model })))};
 const controls = ${JSON.stringify(executorToolCanaries)};
 const processProbe = ${JSON.stringify(processProbe)};
 const events = (response, item, index) => {
@@ -64,7 +88,13 @@ createServer(async (req, response) => {
     if (req.headers['content-encoding'] === 'gzip') bytes = gunzipSync(bytes);
     if (req.headers['content-encoding'] === 'zstd') bytes = zstdDecompressSync(bytes);
     const body = JSON.parse(bytes.toString());
-    const mode = modes[Math.floor(index / 2)];
+    const toolCase = cases[Math.floor(index / 2)];
+    if (!toolCase || req.method !== 'POST' || req.url !== '/v1/responses' || body.model !== toolCase.model) {
+      response.writeHead(400).end();
+      return;
+    }
+    const { mode } = toolCase;
+    const usesPatch = mode === 'patch' || mode === 'patch-denied';
     const callId = 'synthetic-tool-' + mode;
     const command = [
       "printf 'control\\n' > ./native-truncate-control || exit 4",
@@ -82,15 +112,20 @@ createServer(async (req, response) => {
       '{ readlink /proc/self/ns/pid && readlink /proc/self/ns/mnt; } > native-' + mode + '-namespaces',
     ].join('; ');
     const patch = (path, content) => '*** Update File: ' + path + '\n@@\n-' + controls.original + '\n+' + content + '\n';
-    const item = mode === 'patch' || mode === 'patch-denied'
+    const item = usesPatch
       ? { type: 'custom_tool_call', name: 'apply_patch', call_id: callId, input: '*** Begin Patch\n' + (mode === 'patch' ? '*** Add File: native-patch\n+allowed\n' + patch(controls.runnerPatch, controls.patched) : '*** Add File: ' + controls.deniedPatch + '\n+unexpected-modification\n') + '*** End Patch\n' }
       : mode === 'code-mode'
         ? { type: 'custom_tool_call', name: 'exec', call_id: callId, input: 'const result = await tools.exec_command(' + JSON.stringify({ cmd: command }) + '); if (result.exit_code !== 0) throw new Error("synthetic tool failed"); text(result.output);' }
         : { type: 'function_call', id: callId, name: 'exec_command', call_id: callId, arguments: JSON.stringify({ cmd: command }) };
     const next = index % 2 === 1;
     const toolResult = next ? body.input.find((part) => part.call_id === callId && part.type.endsWith('_output')) : undefined;
-    const outsidePatchDenied = mode !== 'patch-denied' || !next || /failed to (?:write|read|create)|permission denied|read-only file system|no such file/i.test(JSON.stringify(toolResult?.output ?? ''));
-    if (!mode || req.method !== 'POST' || req.url !== '/v1/responses' || body.model !== (mode === 'code-mode' ? 'gpt-5.6-sol' : 'synthetic-relay-model') || (next && !toolResult) || !outsidePatchDenied) {
+    const patchOutput = JSON.stringify(toolResult?.output ?? '');
+    const patchOutcomeMatches = !usesPatch || (next
+      ? mode === 'patch'
+        ? /Success\. Updated the following files|Exit code: 0\b/.test(patchOutput)
+        : /failed to (?:write|read|create)|permission denied|read-only file system|no such file/i.test(patchOutput)
+      : body.tools?.some(tool => tool.type === 'custom' && tool.name === 'apply_patch') === true);
+    if ((next && !toolResult) || !patchOutcomeMatches) {
       response.writeHead(400).end();
       return;
     }
@@ -224,7 +259,10 @@ export async function verifyKindExecutorNativeTools(options: {
 	readonly privateKey: KeyObject;
 }) {
 	let hostSessionRef: string | null = null;
-	for (const [index, { mode, toolId, phase }] of toolCases.entries()) {
+	for (const [
+		index,
+		{ mode, toolId, phase, modelOptionId },
+	] of toolCases.entries()) {
 		const submitted = await signedSubmitTurnV4({
 			contracts,
 			privateKey: options.privateKey,
@@ -236,7 +274,7 @@ export async function verifyKindExecutorNativeTools(options: {
 			attachments: [],
 			selection: {
 				schemaVersion: 1,
-				modelOptionId: mode === "code-mode" ? "code-mode" : "default",
+				modelOptionId,
 				reasoningLevel: "medium",
 			},
 			relayKey: "synthetic-kind-only-relay-key",

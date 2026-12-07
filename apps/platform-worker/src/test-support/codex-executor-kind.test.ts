@@ -95,6 +95,15 @@ it("accepts V4 responses and requires both matching owner bytes and absent outsi
 		"code-mode",
 	]);
 	expect(host).toHaveBeenCalledTimes(8);
+	expect(
+		host.mock.calls
+			.filter(([path]) => path === "v4/turns")
+			.map(
+				([, body]) =>
+					RuntimeSubmitTurnTransportV4Schema.parse(body).businessRequest
+						.selection?.modelOptionId,
+			),
+	).toEqual(["default", "patch", "patch", "code-mode"]);
 });
 
 it("rejects a legacy response envelope before reading events", async () => {
