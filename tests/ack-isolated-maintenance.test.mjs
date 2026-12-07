@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import {
+import fs, {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -11,11 +11,13 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createConnection } from "node:net";
 import { constants as osConstants, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
 import {
@@ -505,9 +507,30 @@ function maintenanceFixture(
 	const patches = [];
 	const secretReads = [];
 	const qualificationRuns = [];
+	const credentialEvents = [];
+	const credentialFiles = ["grant-key", "service-token", "relay-key"];
+	const observeFollowUp = recoveryWindow?.mode.startsWith("follow-up:");
+	if (observeFollowUp) {
+		// Observe completed writes without collecting the data passed to the filesystem.
+		const actualWrite = fs.writeFileSync;
+		fs.writeFileSync = (file, ...args) => {
+			const result = actualWrite(file, ...args);
+			if (typeof file === "string" && dirname(dirname(file)) === directory) {
+				const name = basename(file);
+				if (credentialFiles.includes(name)) credentialEvents.push(name);
+			}
+			return result;
+		};
+		t.after(() => {
+			fs.writeFileSync = actualWrite;
+			syncBuiltinESMExports();
+		});
+		syncBuiltinESMExports();
+	}
 	let dryRunCompleted = false;
 	let childCompleted = false;
 	let candidateClaimWritten = false;
+	let acknowledgedClaim;
 	const admittedDryRuns = new Set();
 	const runNative = (stage, file, args, options, denialProbe = false) => {
 		try {
@@ -541,6 +564,7 @@ function maintenanceFixture(
 	};
 	const run = (file, args, options) => {
 		if (file === process.execPath && recoveryWindow) {
+			if (observeFollowUp) credentialEvents.push("preflight");
 			recoveryWindow.childStarted = true;
 			if (recoveryWindow.preflightFailure) {
 				assert.ok(args[0].endsWith("/template-model-preflight.mjs"));
@@ -654,6 +678,7 @@ function maintenanceFixture(
 				name === candidateReceiptName ||
 				name === recoveryWindow.name
 			) {
+				let claimPatch;
 				if (verb === "patch" && name === candidateReceiptName) {
 					const operations = JSON.parse(
 						readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
@@ -669,8 +694,11 @@ function maintenanceFixture(
 					).status;
 					if (status === "claimed") {
 						candidateClaimWritten = true;
-						for (const key of ["grant-key", "service-token", "relay-key"])
+						claimPatch = operations;
+						for (const key of credentialFiles)
 							assert(!existsSync(join(args[1], "..", key)));
+					} else if (observeFollowUp && status === "passed") {
+						credentialEvents.push("passed-patch");
 					}
 				}
 				const nativeOptions = {
@@ -705,13 +733,30 @@ function maintenanceFixture(
 					nativeOptions,
 					denialProbe,
 				);
+				if (observeFollowUp && claimPatch) acknowledgedClaim = claimPatch;
 				if (positive) admittedDryRuns.add(name);
 				if (
 					verb === "get" &&
 					name === candidateReceiptName &&
 					candidateClaimWritten
-				)
+				) {
+					if (acknowledgedClaim) {
+						const [uid, version, data, write] = acknowledgedClaim;
+						const observed = JSON.parse(result);
+						const key = write.path.slice("/data/".length);
+						if (
+							observed.metadata.uid === uid.value &&
+							observed.metadata.resourceVersion !== version.value &&
+							isDeepStrictEqual(observed.data, {
+								...data.value,
+								[key]: write.value,
+							})
+						)
+							credentialEvents.push("claim-readback");
+						acknowledgedClaim = undefined;
+					}
 					recoveryWindow.afterCandidateRead?.(childCompleted);
+				}
 				return result;
 			}
 		}
@@ -929,9 +974,11 @@ function maintenanceFixture(
 		patches,
 		secretReads,
 		qualificationRuns,
+		credentialEvents,
 		live,
 		start: (selected = action) => {
 			admittedDryRuns.clear();
+			acknowledgedClaim = undefined;
 			return runMaintenance(
 				{
 					GITHUB_REPOSITORY: repository,
@@ -1689,7 +1736,18 @@ for (const mode of [
 			assert.equal(facts.submitCount, measured ? 1 : 0, logs);
 			const key = followUp ? "recovery-follow-up.json" : "recovery-intent.json";
 			const persisted = facts.intentData[key];
+			const credentialSequence = measured
+				? [
+						"claim-readback",
+						"grant-key",
+						"service-token",
+						"relay-key",
+						"preflight",
+						"passed-patch",
+					]
+				: [];
 			if (followUp) {
+				assert.deepEqual(fixture.credentialEvents, credentialSequence);
 				assert.equal(facts.receiptUid, scope.receiptUid);
 				assert.equal(facts.intentData["recovery-intent.json"], previousIntent);
 				assert.equal(
@@ -1785,6 +1843,8 @@ for (const mode of [
 				assert.deepEqual((await snapshot()).writes, facts.writes);
 				assert.equal((await snapshot()).submitCount, facts.submitCount);
 			}
+			if (followUp)
+				assert.deepEqual(fixture.credentialEvents, credentialSequence);
 			return;
 		}
 		assert.equal(result, mode === "named-success" ? 0 : 1, logs);
