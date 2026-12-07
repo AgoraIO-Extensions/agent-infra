@@ -759,7 +759,10 @@ function workerProofFailure(code, stage, error) {
 // Evaluate the previous release's deployable network renderer when its Worker
 // image changes. Only the network projection goes to this local container.
 function imageNetworkTemplates(image, projected, environment) {
-	if (publishedWorkerRendererMatches(image))
+	const proof = publishedWorkerRelease(image);
+	if (!proof) workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "publication-source");
+	if (!proof.workerMappingMatches) workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "worker-mapping");
+	if (proof.rendererMatches)
 		return networkPolicyTemplateDigestsV1(effectiveWorkerNetworkConfig(projected, environment));
 	const script = `
 		const { networkPolicyTemplateDigestsV1, resolveWorkerEffectiveEgressV1 } = await import("@agent-infra/platform-core");
@@ -1882,6 +1885,8 @@ function workerNetworkMapping(git, cwd, ref) {
 	const entry = file("apps/platform-worker/src/deployment-entry.ts");
 	const policy = file("apps/platform-worker/src/kubernetes-runtime-policy.ts");
 	const adapter = file("apps/platform-worker/src/kubernetes-runtime-adapter.ts");
+	const runtime = file("apps/platform-worker/src/workload-runtime.ts");
+	const worker = file("apps/platform-worker/src/workload-worker.ts");
 	const index = file("packages/platform-core/src/index.ts");
 	const direct = (source, statement, module, names) => {
 		const declarations = [...source.matchAll(/^(import|export) \{([^{}]*)\} from "([^"]+)";/gm)];
@@ -1890,6 +1895,8 @@ function workerNetworkMapping(git, cwd, ref) {
 	};
 	if (!direct(entry, "import", "@agent-infra/platform-core", ["resolveWorkerEffectiveEgressV1"]) ||
 		!direct(policy, "import", "@agent-infra/platform-core", ["networkPolicySpecV1"]) ||
+		!direct(runtime, "import", "./multi-service-runtime.js", ["createMultiServiceRuntimeOperations"]) ||
+		!direct(worker, "import", "./workload-runtime.js", ["createWorkloadRuntimeV1"]) ||
 		!direct(index, "export", "./workload-network-policy.js", ["resolveWorkerEffectiveEgressV1", "networkPolicySpecV1", "networkPolicyTemplateDigestsV1"]))
 		throw new Error("worker network exports changed");
 	const one = (source, pattern) => {
@@ -1918,6 +1925,12 @@ function workerNetworkMapping(git, cwd, ref) {
 		one(entry, /^const effectiveWorkerEgress = [\s\S]*?^\}\);$/gm),
 		one(entry, /^const fileExchangeOrigin = [\s\S]*?^const certificateReconciliationWrites =/gm),
 		workload.replace("\n" + inlineScoring + "\n", "\n\t...configuredWorkload,\n"),
+		one(entry, /^\tconst productionWorkload = await createProductionWorkloadWorkerOptionsV1\([\s\S]*?^\t\);$/gm),
+		one(worker, /^\tconst runtime = createWorkloadRuntimeV1\(\{[\s\S]*?^\t\}\);$/gm),
+		one(runtime, /^\tconst multiServiceFor = [\s\S]*?^\t\t\}\);$/gm),
+		one(runtime, /^\tconst snapshotProjections = [\s\S]*?^\t\}$(?=\n\tconst observedCapabilities)/gm),
+		one(runtime, /^\t\tasync preflight\(input, state\) \{[\s\S]*?(?=^\t\t\t\/\/ 平台身份入口)/gm),
+		one(adapter, /^\tconst \{ client \} = options;[\s\S]*?^\tconst hostnameCertificates =/gm),
 		one(adapter, /^\s*const egress = workloadEgressRulesV1\([\s\S]*?^\s*\);$/gm),
 		one(adapter, /\} = createKubernetesWorkloadPolicyHelpersV1\(\{[\s\S]*?^\s*\}\);$/gm),
 		one(policy, /^\tfunction networkPolicy\([\s\S]*?^\t\}$/gm)];
@@ -1986,33 +1999,33 @@ function publishedWorkerRelease(image) {
 			checkout = join(scratch, "checkout");
 			run(process.execPath, [join(verifier, "deploy/ack/source-checkout.ts"), source.sha, checkout]);
 		}
-		// Compare the actual Worker image build, entry points, package exports,
-		// and the self-contained renderer that the image would import.
-		const paths = ["apps/platform-worker/Dockerfile", "apps/platform-worker/package.json",
-			"apps/platform-worker/src/hostname-route-configuration.ts",
-			"packages/platform-core/package.json", "packages/platform-core/tsdown.config.ts", "packages/platform-core/src/workload-network-policy.ts",
-			"packages/contracts/src/workload/public-network-ranges.ts"];
-		const blobs = (cwd, ref) => git(cwd, ["rev-parse", ...paths.map(path => ref + ":" + path)]);
-		const proved = { rendererMatches: false, publication: undefined };
+		// A library invocation can compare renderers only after proving how the
+		// Worker builds and supplies the single- and multi-service policy inputs.
+		const workerPaths = ["apps/platform-worker/Dockerfile", "apps/platform-worker/package.json",
+			"apps/platform-worker/src/hostname-route-configuration.ts", "apps/platform-worker/src/workload-deployment.ts",
+			"apps/platform-worker/src/multi-service-runtime.ts", "apps/platform-worker/src/workspace-snapshot-materializer.ts",
+			"apps/platform-worker/src/kubernetes-runtime-comparison.ts"];
+		const rendererPaths = ["packages/platform-core/package.json", "packages/platform-core/tsdown.config.ts",
+			"packages/platform-core/src/workload-network-policy.ts", "packages/contracts/src/workload/public-network-ranges.ts"];
+		const blobs = (cwd, ref, paths) => git(cwd, ["rev-parse", ...paths.map(path => ref + ":" + path)]);
+		const sameBlobs = paths => blobs(checkout, source.sha, paths) === blobs(verifier, tree, paths);
+		const proved = { workerMappingMatches: false, rendererMatches: false, publication: undefined };
 		try {
 			proved.publication = execFileSync("git", ["--no-replace-objects", "-C", checkout, "show",
 				source.sha + ":deploy/ack/chart/files/" + publicationFile],
 				{ timeout: 10_000, maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "ignore"] });
 		} catch { /* A release may predate the mounted companion. */ }
 		try {
-			proved.rendererMatches = blobs(checkout, source.sha) === blobs(verifier, tree) &&
+			proved.workerMappingMatches = sameBlobs(workerPaths) &&
 				workerNetworkBuildConfig(git, checkout, source.sha) === workerNetworkBuildConfig(git, verifier, tree) &&
 				workerNetworkRendererBlob(git, checkout, source.sha) === workerNetworkRendererBlob(git, verifier, tree) &&
 				same(workerNetworkMapping(git, checkout, source.sha), workerNetworkMapping(git, verifier, tree));
-		} catch { /* Keep the confined image renderer for differing releases. */ }
+			proved.rendererMatches = sameBlobs(rendererPaths);
+		} catch { /* Missing Worker mapping remains unproven. */ }
 		provenPublishedWorkers.set(key, proved);
 		return proved;
 	} catch { return false; }
 	finally { if (scratch) rmSync(scratch, { recursive: true, force: true }); }
-}
-
-function publishedWorkerRendererMatches(image) {
-	return publishedWorkerRelease(image)?.rendererMatches === true;
 }
 
 async function runGate() {
