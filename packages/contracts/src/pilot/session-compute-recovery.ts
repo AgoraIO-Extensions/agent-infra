@@ -212,6 +212,11 @@ export const SessionRecoveryInstallationV1Schema = z.strictObject({
 										.max(24)
 										.optional(),
 									processConfigurationSha256: recoverySha256V1.optional(),
+									reserveAdmissions: z
+										.array(bindings.element)
+										.max(24)
+										.optional(),
+									reserveConfigurationSha256: recoverySha256V1.optional(),
 									retainedCapacity: z
 										.array(retainedCapacity)
 										.max(48)

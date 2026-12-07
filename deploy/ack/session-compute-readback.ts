@@ -383,8 +383,9 @@ export function readSessionRecoveryRenderedWritersV1(
 				templateBindings: workerBindings,
 			}),
 			...(component === "platform-worker" && { retainedCapacity }),
-			admissions: bindings.filter((binding) => reserveAdmits(binding) ||
-				(component === "platform-worker" && admitsNew(binding, false))),
+			reserveConfigurationSha256: sessionSandboxReserveDigestV1(reserves),
+			reserveAdmissions: bindings.filter(reserveAdmits),
+			admissions: bindings.filter((binding) => component === "platform-worker" && admitsNew(binding, false)),
 			possibleAdmissions: bindings.filter((binding) => reserveAdmits(binding) ||
 				(component === "platform-worker" && admitsNew(binding, true))),
 		};

@@ -5,6 +5,7 @@ import {
 	startObservability,
 } from "@agent-infra/observability";
 import { recordHttpFailureContext } from "@agent-infra/observability/http";
+import { sessionRecoveryWriterPodUidV1 } from "@agent-infra/platform-core";
 import {
 	configureStorePoolMax,
 	configureStoreQueryObservability,
@@ -90,7 +91,9 @@ interface DeploymentStartOptions {
 
 interface PlatformApiDeploymentModule {
 	previewFileSdkCredentialsVerified?: boolean;
-	observeSessionRecoveryWriterV1?: () => (() => Promise<void>) | undefined;
+	createDeploymentOperationsApp?: (
+		store: PlatformApiAssembly["sessionComputeRecovery"],
+	) => PlatformApiDeploymentModule["standardTemplateReleaseApp"];
 	createPlatformApiAssemblyInput():
 		| PlatformApiAssemblyInput
 		| Promise<PlatformApiAssemblyInput>;
@@ -105,7 +108,9 @@ interface PlatformApiDeploymentModule {
 
 interface LoadedPlatformApiAssembly extends PlatformApiAssembly {
 	previewFileSdkCredentialsVerified?: boolean;
-	observeSessionRecoveryWriterV1(): void;
+	observeSessionRecoveryWriterV1(
+		readState: () => { accepting: boolean; continuing: boolean },
+	): void;
 	browserAuth?: BrowserAuthHandler;
 	standardTemplateReleaseApp?: StandardTemplateReleaseApp;
 }
@@ -317,6 +322,18 @@ export async function loadPlatformApiAssembly(
 			throw diagnostic ? withDeploymentDiagnosticV1(error, diagnostic) : error;
 		}
 		assembly = assemblePlatformApi(input);
+		if (deployment.createDeploymentOperationsApp) {
+			try {
+				standardTemplateReleaseApp = normalizeStandardTemplateReleaseAppV1(
+					deployment.createDeploymentOperationsApp(
+						assembly.sessionComputeRecovery,
+					),
+				);
+			} catch (error) {
+				await assembly.close().catch(() => undefined);
+				throw error;
+			}
+		}
 	} catch (error) {
 		try {
 			try {
@@ -333,13 +350,19 @@ export async function loadPlatformApiAssembly(
 	return {
 		dependencies: assembly.dependencies,
 		readResourceSnapshot: assembly.readResourceSnapshot,
+		sessionComputeRecovery: assembly.sessionComputeRecovery,
 		browserAuth: deployment.browserAuth,
 		standardTemplateReleaseApp,
 		previewFileSdkCredentialsVerified:
 			deployment.previewFileSdkCredentialsVerified === true,
-		observeSessionRecoveryWriterV1() {
+		observeSessionRecoveryWriterV1(readState) {
 			try {
-				stopWriterObservation ??= deployment.observeSessionRecoveryWriterV1?.();
+				const uid = sessionRecoveryWriterPodUidV1(process.env);
+				if (uid)
+					stopWriterObservation ??= assembly.sessionComputeRecovery?.observe(
+						uid,
+						readState,
+					);
 			} catch {
 				// Recovery observation failure has no effect on API startup.
 			}
@@ -350,7 +373,7 @@ export async function loadPlatformApiAssembly(
 				await assembly.close();
 			} finally {
 				try {
-					await deployment.standardTemplateReleaseApp?.close?.();
+					await standardTemplateReleaseApp?.close?.();
 				} finally {
 					await deployment.browserAuth?.close?.();
 				}
@@ -430,7 +453,22 @@ export async function startPlatformApiFromDeployment(
 			if (server?.listening) onListening();
 		});
 		if (!assembly) throw new Error("Platform API assembly is unavailable");
-		assembly.observeSessionRecoveryWriterV1();
+		let activeRequests = 0;
+		server.on("request", (_request, response) => {
+			activeRequests++;
+			const finished = () => {
+				response.off("finish", finished);
+				response.off("close", finished);
+				activeRequests--;
+			};
+			response.once("finish", finished);
+			response.once("close", finished);
+		});
+		const listener = server;
+		assembly.observeSessionRecoveryWriterV1(() => ({
+			accepting: listener.listening,
+			continuing: activeRequests > 0,
+		}));
 		if (observability.status().enabled) {
 			resourceSampling = startPlatformResourceSampling(
 				assembly.readResourceSnapshot,

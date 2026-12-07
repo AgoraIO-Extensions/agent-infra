@@ -23,6 +23,7 @@ import {
 } from "@agent-infra/platform-core";
 import {
 	decideConnectionManualInstallationDeploymentV1,
+	openPostgresConversationDispatchStoreV1,
 	PostgresAgentConfigurationQueryV1,
 	PostgresConnectionManualAssociationReaderV1,
 	PostgresEvaluationTaskAuthorityV1,
@@ -1642,10 +1643,23 @@ async function createPreparedOwning(
 	};
 }
 
+let sharedRecoveryDispatchStore:
+	| ReturnType<typeof openPostgresConversationDispatchStoreV1>
+	| undefined;
+
 async function createConversationPrepared(signal: AbortSignal) {
 	const deployment = await prepare(signal);
 	signal.throwIfAborted();
-	if (workloadInput.runtimeModelVersion !== 4) return deployment.conversation;
+	const base = deployment.conversation;
+	sharedRecoveryDispatchStore ??= openPostgresConversationDispatchStoreV1({
+		databaseUrl: base.databaseUrl,
+		userDirectory: base.directory,
+		evaluationPolicy: base.evaluationPolicy,
+		sandboxPolicy: base.sandboxPolicy,
+		maximumWaitingTasksPerAgent: base.maximumWaitingTasksPerAgent,
+	});
+	const conversation = { ...base, dispatchStore: sharedRecoveryDispatchStore };
+	if (workloadInput.runtimeModelVersion !== 4) return conversation;
 	let accepted:
 		| InstanceType<
 				typeof import("@agent-infra/platform-store")["PostgresConversationExecutionTransactionV1"]
@@ -1671,7 +1685,7 @@ async function createConversationPrepared(signal: AbortSignal) {
 		const ciphertextStore = ciphertext;
 		let closing: Promise<void> | undefined;
 		return {
-			...deployment.conversation,
+			...conversation,
 			executionKeys: {
 				readAcceptedExecution: (
 					request: Parameters<typeof acceptedStore.readAcceptedExecution>[0],
@@ -1722,7 +1736,10 @@ function prepare(signal: AbortSignal) {
 /** Shared authority remains available until the process has drained every Worker. */
 export async function closePlatformWorkerSharedDeploymentV1() {
 	const deployment = await prepared?.catch(() => undefined);
-	await deployment?.closeSharedDirectory?.();
+	await Promise.all([
+		deployment?.closeSharedDirectory?.(),
+		sharedRecoveryDispatchStore?.close(),
+	]);
 }
 
 /** Production reserve loop uses the same admitted workload inputs and keyless projection contract. */
@@ -1738,7 +1755,14 @@ export async function createPlatformSessionReserveWorkerOptionsV1(
 	signal.throwIfAborted();
 	if (sessionSandboxReserves.namespace !== deployment.workload.policy.namespace)
 		throw new Error("SESSION_RESERVE_DEPLOYMENT_CONFIGURATION_INVALID");
+	const conversation = await createPlatformConversationWorkerOptionsV2(signal);
 	return {
+		workerId: conversation.workerId,
+		store: conversation.dispatchStore.openSessionReserveStore({
+			databaseUrl: deployment.workload.databaseUrl,
+			configuration: sessionSandboxReserves,
+			workspaceCheckpointProfile,
+		}),
 		databaseUrl: deployment.workload.databaseUrl,
 		configuration: sessionSandboxReserves,
 		workspaceCheckpointProfile,
@@ -1773,7 +1797,12 @@ export async function createPlatformConversationWorkerOptionsV2(
 }
 
 export async function createPlatformWecomWorkerInstanceV1(signal: AbortSignal) {
-	return (await prepare(signal)).wecom.start(signal);
+	const deployment = await prepare(signal);
+	const { dispatchStore } =
+		await createPlatformConversationWorkerOptionsV2(signal);
+	return deployment.wecom.start(signal, (input) =>
+		dispatchStore.openWecomAdmissionStore(input),
+	);
 }
 
 export async function createPlatformNativeMetadataGatewayOptionsV1(

@@ -16,9 +16,6 @@ import { readOperationsConfigurationV2 } from "@agent-infra/observability/operat
 import {
 	captureConnectionConsumerRegistrationPolicyV1,
 	parseEvaluationAnalysisPolicyV1,
-	sessionRecoveryEffectiveConfigurationSha256V1,
-	sessionRecoveryWriterPodUidV1,
-	sessionSandboxReserveDigestV1,
 } from "@agent-infra/platform-core";
 import {
 	type ConnectionManualInstallationDeploymentV1,
@@ -27,7 +24,6 @@ import {
 	PostgresOidcIdentityStore,
 	PostgresPlatformUserDisablesV1,
 	readConnectionManualInstallationEnvironmentV1,
-	startSessionRecoveryWriterObservationV1,
 } from "@agent-infra/platform-store";
 import {
 	readConnectionConsumerEnvironmentConfigurationV1,
@@ -290,25 +286,6 @@ const deploymentAgentVersion = resolveDeploymentSkillAgentVersionV1(
 	process.env.AGENT_INFRA_AGENT_VERSION,
 );
 const configuredDatabaseUrl = databaseUrl;
-export function observeSessionRecoveryWriterV1() {
-	const podUid = sessionRecoveryWriterPodUidV1(process.env);
-	if (!podUid) return undefined;
-	const configuration = sessionReserveDeployment.configuration;
-	return startSessionRecoveryWriterObservationV1(
-		configuredDatabaseUrl,
-		{
-			component: "platform-api",
-			podUid,
-			configurationSha256: sessionRecoveryEffectiveConfigurationSha256V1({
-				component: "platform-api",
-				reserveSha256: configuration
-					? sessionSandboxReserveDigestV1(configuration)
-					: null,
-			}),
-		},
-		() => ({ accepting: true, continuing: true }),
-	);
-}
 if (!oidc || !directorySnapshot)
 	throw new Error("OIDC and directory snapshot configuration are required");
 if (typeof directorySearch !== "function")
@@ -551,27 +528,23 @@ function assembleStandardTemplateReleaseApp() {
 	};
 }
 
-function assembleDeploymentOperationsApp(configurationModule: string) {
+export function createDeploymentOperationsApp(
+	recoveryStore: import("./assembly.js").PlatformApiAssembly["sessionComputeRecovery"],
+) {
 	const publication = assembleStandardTemplateReleaseApp();
 	if (sessionComputeRecovery === undefined) return publication;
-	const recovery = createSessionComputeRecoveryAppV1(configuredDatabaseUrl, {
+	if (!recoveryStore || !configurationModule)
+		throw new Error("PLATFORM_SESSION_RECOVERY_STORE_UNAVAILABLE");
+	const recovery = createSessionComputeRecoveryAppV1(recoveryStore, {
 		...bindSessionComputeRecoveryDeploymentV1(
 			configurationModule,
 			sessionComputeRecovery,
 		),
-		userDirectory: { resolveUser: browser.identity.resolveUser },
 	});
 	if (!publication) return recovery;
 	publication.app.route("/", recovery.app);
-	return {
-		app: publication.app,
-		close: async () => {
-			await Promise.all([publication.close(), recovery.close()]);
-		},
-	};
+	return publication;
 }
-export const standardTemplateReleaseApp =
-	assembleDeploymentOperationsApp(configurationModule);
 
 if (
 	connectionRegistrationOwnerRead !== undefined &&

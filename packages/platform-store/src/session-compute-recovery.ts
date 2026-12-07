@@ -8,9 +8,13 @@ import {
 	sameSessionRecoveryBindingV1,
 } from "@agent-infra/contracts/pilot";
 import type { TaskUserDirectoryV1 } from "@agent-infra/platform-core";
-import postgres from "./observed-postgres.js";
-import { readSessionRecoveryWriterObservationsV1 } from "./session-recovery-writer-observations.js";
+import type postgres from "./observed-postgres.js";
+import {
+	readSessionRecoveryWriterObservationsV1,
+	waitForRecoveryOperationV1,
+} from "./session-recovery-writer-observations.js";
 import { readSessionSandboxPreparationClaimV1 } from "./session-sandbox-reconciliation.js";
+import { readRecoveryReserveWriterV1 } from "./session-sandbox-reserves.js";
 import {
 	workspaceReclamationCompleted,
 	workspaceReclamationStarted,
@@ -36,6 +40,8 @@ type WriterReadback = {
 		podUid: string;
 		configurationSha256: string;
 		admissions: readonly SessionRecoveryBindingV1[];
+		reserveAdmissions?: readonly SessionRecoveryBindingV1[];
+		reserveConfigurationSha256?: string;
 		retainedCapacity?: readonly SessionRecoveryRetainedCapacityV1[];
 	}[];
 	future: readonly {
@@ -128,19 +134,67 @@ function project(
 	return { result: { ...binding, allocation, writer }, seen };
 }
 
+/** Keep postgres fragments lazy and cancel nested snapshot queries when they execute. */
+function cancellableRecoverySnapshot(
+	transaction: postgres.TransactionSql,
+	signal: AbortSignal,
+) {
+	type Query = PromiseLike<unknown> & { cancel(): unknown };
+	const bind = (query: Query) => {
+		const original = query.then.bind(query);
+		// biome-ignore lint/suspicious/noThenProperty: a postgres tagged query must remain a native lazy fragment.
+		Object.defineProperty(query, "then", {
+			configurable: true,
+			value(
+				complete?: (value: unknown) => unknown,
+				fail?: (reason: unknown) => unknown,
+			) {
+				if (signal.aborted)
+					return Promise.reject(signal.reason).then(complete, fail);
+				const work = new Promise(
+					(resolve, reject) => void original(resolve, reject),
+				);
+				return waitForRecoveryOperationV1(
+					Object.assign(work, { cancel: () => query.cancel() }),
+					signal,
+				).then(complete, fail);
+			},
+		});
+		return query;
+	};
+	return new Proxy(transaction, {
+		apply(target, receiver, args) {
+			const value = Reflect.apply(target, receiver, args);
+			return typeof value?.cancel === "function" ? bind(value) : value;
+		},
+		get(target, property, receiver) {
+			if (property === "unsafe")
+				return (...args: Parameters<postgres.TransactionSql["unsafe"]>) =>
+					bind(target.unsafe(...args));
+			return Reflect.get(target, property, receiver);
+		},
+	});
+}
+
 /** Read only the persisted policy fields and reconciliation fences used by this projection. */
 export function createPostgresSessionComputeRecoveryReaderV1(
-	databaseUrl: string,
+	client: postgres.Sql,
 	directory?: TaskUserDirectoryV1,
+	workspaceCheckpointProfile?: import("@agent-infra/contracts/files").WorkspaceCheckpointPodProfileV1,
 ) {
-	const client = postgres(databaseUrl, { max: 2, connect_timeout: 5 });
 	return {
 		async read(
 			bindings: SessionRecoveryBindingV1[],
 			installation: SessionRecoveryInstallationV1,
 			writers: WriterReadback,
-			signal?: AbortSignal,
+			callerSignal?: AbortSignal,
 		) {
+			const timeout = AbortSignal.timeout(8_000);
+			const signal = callerSignal
+				? AbortSignal.any([callerSignal, timeout])
+				: timeout;
+			const run = <T>(work: PromiseLike<T> & { cancel?(): unknown }) =>
+				waitForRecoveryOperationV1(work, signal);
 			const uids = writers.pods.map(({ podUid }) => podUid);
 			const matchWriters = (
 				observations: Awaited<
@@ -159,9 +213,9 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 				});
 			let cutoff: string | undefined;
 			if (uids.length) {
-				const [start] = await client<
-					{ at: string }[]
-				>`select clock_timestamp()::text as at`;
+				const [start] = await run(
+					client<{ at: string }[]>`select clock_timestamp()::text as at`,
+				);
 				cutoff = start?.at;
 				if (cutoff) {
 					const deadline = performance.now() + 3_250;
@@ -173,6 +227,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 							client,
 							uids,
 							cutoff,
+							signal,
 						);
 						if (
 							matchWriters(rows).length === uids.length ||
@@ -183,39 +238,83 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 					}
 				}
 			}
-			return client.begin(
-				"isolation level repeatable read read only",
-				async (tx) => {
-					await tx`set local statement_timeout = '5000ms'`;
-					const [snapshot] = await tx<{ observed_at: Date }[]>`
+			return run(
+				client.begin(
+					"isolation level repeatable read read only",
+					async (transaction) => {
+						signal.throwIfAborted();
+						const tx = cancellableRecoverySnapshot(transaction, signal);
+						await run(tx`set local statement_timeout = '2000ms'`);
+						const [snapshot] = await run(tx<{ observed_at: Date }[]>`
 					select date_trunc('milliseconds', transaction_timestamp()) +
 						(transaction_timestamp() > date_trunc('milliseconds', transaction_timestamp()))::int *
-						interval '1 millisecond' as observed_at`;
-					const active = cutoff
-						? matchWriters(
-								await readSessionRecoveryWriterObservationsV1(tx, uids, cutoff),
-							)
-						: [];
-					const confirmedWriters: VerifiedWriters = {
-						admissions: active.flatMap((observer) =>
-							observer.accepting ? observer.config.admissions : [],
-						),
-						fenced:
-							active.length === uids.length &&
-							active.every(
-								(observer) => observer.accepting || observer.continuing,
-							) &&
-							writers.future.every((expected) =>
-								active.some(
-									({ config }) =>
-										config.component === expected.component &&
-										config.sha256 === expected.sha256,
+						interval '1 millisecond' as observed_at`);
+						const active = cutoff
+							? matchWriters(
+									await readSessionRecoveryWriterObservationsV1(
+										tx,
+										uids,
+										cutoff,
+										signal,
+									),
+								)
+							: [];
+						const activeReserveAdmissions: SessionRecoveryBindingV1[] = [];
+						const reserveEvidence: unknown[] = [];
+						for (const {
+							config,
+							podUid,
+							accepting,
+							continuing,
+							leaseOwner,
+						} of active) {
+							if (!config.reserveConfigurationSha256) continue;
+							for (const binding of config.reserveAdmissions ?? []) {
+								const credible = await run(
+									readRecoveryReserveWriterV1(tx, {
+										namespace: "agent-infra",
+										configurationSha256: config.reserveConfigurationSha256,
+										resourceHash: binding.resourceConfigurationHash,
+										imageDigest: binding.imageDigest,
+										accepting,
+										continuing,
+										leaseOwner,
+										workspaceCheckpointProfile,
+										directory: directory && {
+											resolveUser: (...args) =>
+												run(directory.resolveUser(...args)),
+										},
+									}),
+								);
+								if (credible) {
+									reserveEvidence.push({ podUid, ...credible });
+									activeReserveAdmissions.push(binding);
+								}
+							}
+						}
+						const confirmedWriters: VerifiedWriters = {
+							admissions: [
+								...activeReserveAdmissions,
+								...active.flatMap((observer) =>
+									observer.accepting ? observer.config.admissions : [],
 								),
-							)
-								? writers.fenced
-								: [],
-					};
-					const facts = await tx<PolicyFact[]>`
+							],
+							fenced:
+								active.length === uids.length &&
+								active.every(
+									(observer) => observer.accepting || observer.continuing,
+								) &&
+								writers.future.every((expected) =>
+									active.some(
+										({ config }) =>
+											config.component === expected.component &&
+											config.sha256 === expected.sha256,
+									),
+								)
+									? writers.fenced
+									: [],
+						};
+						const facts = await run(tx<PolicyFact[]>`
 					with new_cold as (
 						select a.conversation_id
 						from platform.session_sandbox_allocations a join platform.outbox_items o
@@ -348,118 +447,137 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 						or policy->>'imageDigest' = any(${bindings.map((entry) => entry.imageDigest)}::text[])
 					)
 					order by id, version, intent, claim_item, allocation, namespace, resource_hash, image_digest
-					limit 10001`;
-					if (!snapshot) throw new Error("RECOVERY_SNAPSHOT_UNAVAILABLE");
-					const complete = facts.length <= 10000;
-					const confirmedClaims = new Map<string, unknown>();
-					const workers = active.filter(
-						({ component, accepting, continuing }) =>
-							component === "platform-worker" && (accepting || continuing),
-					);
-					const candidates = facts.filter(
-						(fact) =>
-							fact.claim_item && fact.bound && fact.namespace === "agent-infra",
-					);
-					for (const fact of candidates.slice(0, 48)) {
-						signal?.throwIfAborted();
-						if (!fact.claim_item || !fact.resource_hash) continue;
-						for (const worker of workers) {
-							const selector =
-								fact.claim_state === "due" && worker.accepting
-									? { mode: "due" as const }
-									: fact.claim_state === "owned" &&
-											worker.continuing &&
-											fact.claim_owner &&
-											fact.claim_owner === worker.leaseOwner
-										? { mode: "owned" as const, leaseOwner: fact.claim_owner }
-										: undefined;
-							const retained =
-								worker.config.retainedCapacity?.filter(
-									(capacity) =>
-										capacity.resourceConfigurationHash === fact.resource_hash &&
-										capacity.imageDigest === fact.image_digest,
-								) ?? [];
-							if (!selector || !retained.length) continue;
-							const current = await readSessionSandboxPreparationClaimV1(
-								tx,
-								fact.claim_item,
-								{
-									namespace: "agent-infra",
-									resourceConfigurationHash: "",
-									retainedCapacityCurrent: (hash, verified) =>
-										retained.some(
-											(capacity) =>
-												capacity.resourceConfigurationHash === hash &&
-												capacity.imageDigest === verified.imageDigest &&
-												capacity.resourceProfileRef ===
-													verified.resourceProfileRef &&
-												capacity.verifiedResourceHashes.includes(
-													verified.resourceConfigurationHash,
-												) &&
-												capacity.maximumConcurrentExecutions >=
-													verified.maximumConcurrentExecutions,
-										),
-								},
-								directory,
-								selector,
-							);
-							if (
-								current &&
-								current.policy.resourceConfigurationHash ===
-									fact.resource_hash &&
-								current.policy.imageDigest === fact.image_digest
-							) {
-								confirmedClaims.set(fact.claim_item, [
-									selector.mode,
-									worker.processId,
-									current.resourceFence,
-									current.deliveryFence,
-									current.policy.configurationRevision,
-									current.policy.workloadRevision,
-									current.policy.managementFence,
-								]);
-								break;
+					limit 10001`);
+						if (!snapshot) throw new Error("RECOVERY_SNAPSHOT_UNAVAILABLE");
+						const complete = facts.length <= 10000;
+						const confirmedClaims = new Map<string, unknown>();
+						const workers = active.filter(
+							({ component, accepting, continuing }) =>
+								component === "platform-worker" && (accepting || continuing),
+						);
+						const candidates = facts.filter(
+							(fact) =>
+								fact.claim_item &&
+								fact.bound &&
+								fact.namespace === "agent-infra",
+						);
+						for (const fact of candidates.slice(0, 48)) {
+							signal?.throwIfAborted();
+							if (!fact.claim_item || !fact.resource_hash) continue;
+							for (const worker of workers) {
+								const selector =
+									fact.claim_state === "due" && worker.accepting
+										? { mode: "due" as const }
+										: fact.claim_state === "owned" &&
+												worker.continuing &&
+												fact.claim_owner &&
+												fact.claim_owner === worker.leaseOwner
+											? { mode: "owned" as const, leaseOwner: fact.claim_owner }
+											: undefined;
+								const retained =
+									worker.config.retainedCapacity?.filter(
+										(capacity) =>
+											capacity.resourceConfigurationHash ===
+												fact.resource_hash &&
+											capacity.imageDigest === fact.image_digest,
+									) ?? [];
+								if (!selector || !retained.length) continue;
+								const current = await readSessionSandboxPreparationClaimV1(
+									tx,
+									fact.claim_item,
+									{
+										namespace: "agent-infra",
+										resourceConfigurationHash: "",
+										retainedCapacityCurrent: (hash, verified) =>
+											retained.some(
+												(capacity) =>
+													capacity.resourceConfigurationHash === hash &&
+													capacity.imageDigest === verified.imageDigest &&
+													capacity.resourceProfileRef ===
+														verified.resourceProfileRef &&
+													capacity.verifiedResourceHashes.includes(
+														verified.resourceConfigurationHash,
+													) &&
+													capacity.maximumConcurrentExecutions >=
+														verified.maximumConcurrentExecutions,
+											),
+									},
+									directory && {
+										resolveUser: (...args) =>
+											run(directory.resolveUser(...args)),
+									},
+									selector,
+								);
+								if (
+									current &&
+									current.policy.resourceConfigurationHash ===
+										fact.resource_hash &&
+									current.policy.imageDigest === fact.image_digest
+								) {
+									confirmedClaims.set(fact.claim_item, [
+										selector.mode,
+										worker.processId,
+										current.resourceFence,
+										current.deliveryFence,
+										current.policy.configurationRevision,
+										current.policy.workloadRevision,
+										current.policy.managementFence,
+									]);
+									break;
+								}
 							}
 						}
-					}
-					const projections = bindings.map((binding) =>
-						project(
-							binding,
-							facts,
-							installation,
-							confirmedWriters,
-							complete,
-							confirmedClaims,
-						),
-					);
-					return {
-						observedAt: snapshot.observed_at.toISOString(),
-						...(active.length > 0 && {
-							writerObservedFrom: new Date(
-								Math.min(...active.map(({ p1At }) => p1At.getTime())),
-							).toISOString(),
-							writerObservedThrough: new Date(
-								Math.max(...active.map(({ p2At }) => p2At.getTime())),
-							).toISOString(),
-						}),
-						observationSha256: createHash("sha256")
-							.update(
-								JSON.stringify([
-									complete,
-									projections,
-									[...confirmedClaims],
-									active.map(
-										({ p1At: _p1, p2At: _p2, config: _config, ...stable }) =>
-											stable,
-									),
-								]),
-							)
-							.digest("hex"),
-						bindings: projections.map(({ result }) => result),
-					};
-				},
+						const projections = bindings.map((binding) =>
+							project(
+								binding,
+								facts,
+								installation,
+								confirmedWriters,
+								complete,
+								confirmedClaims,
+							),
+						);
+						return {
+							observedAt: snapshot.observed_at.toISOString(),
+							...(active.length > 0 && {
+								writerObservedFrom: new Date(
+									Math.min(...active.map(({ p1At }) => p1At.getTime())),
+								).toISOString(),
+								writerObservedThrough: new Date(
+									Math.max(...active.map(({ p2At }) => p2At.getTime())),
+								).toISOString(),
+							}),
+							observationSha256: createHash("sha256")
+								.update(
+									JSON.stringify([
+										complete,
+										projections,
+										[...confirmedClaims],
+										reserveEvidence,
+										active.map(
+											({
+												p1At: _p1,
+												p2At: _p2,
+												config: _config,
+												...stable
+											}) => ({
+												...stable,
+												// An accepting API's ordinary traffic does not change its writer eligibility.
+												continuing:
+													stable.component === "platform-api" &&
+													stable.accepting
+														? undefined
+														: stable.continuing,
+											}),
+										),
+									]),
+								)
+								.digest("hex"),
+							bindings: projections.map(({ result }) => result),
+						};
+					},
+				),
 			);
 		},
-		close: () => client.end({ timeout: 5 }),
 	};
 }

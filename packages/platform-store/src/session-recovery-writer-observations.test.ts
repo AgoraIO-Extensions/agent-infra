@@ -32,7 +32,7 @@ it("uses two acknowledged publications before the snapshot and drops a replaced 
 	const podUid = randomUUID();
 	const configurationSha256 = "1".repeat(64);
 	const recorder = (leaseOwner: string) =>
-		createSessionRecoveryWriterObserverV1(ordinaryUrl.toString(), {
+		createSessionRecoveryWriterObserverV1(ordinary, {
 			component: "platform-worker",
 			podUid,
 			configurationSha256,
@@ -89,14 +89,11 @@ it("checks a live backend only in the actual business database, even when a seco
 	const second = await startPostgresTestDatabase("same-name-recovery-database");
 	const secondClient = postgres(second.databaseUrl);
 	const podUid = randomUUID();
-	const observer = createSessionRecoveryWriterObserverV1(
-		ordinaryUrl.toString(),
-		{
-			component: "platform-api",
-			podUid,
-			configurationSha256: "2".repeat(64),
-		},
-	);
+	const observer = createSessionRecoveryWriterObserverV1(ordinary, {
+		component: "platform-api",
+		podUid,
+		configurationSha256: "2".repeat(64),
+	});
 	try {
 		await migratePlatformDatabase(second);
 		const [clock] = await ordinary<

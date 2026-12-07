@@ -90,7 +90,12 @@ export function createWecomDeploymentCoordinatorV1(options: {
 			// 其余渠道（WeCom、eval 等）由对应的渠道授权源决定，未知渠道保持 fail-closed。
 			return (await worker?.channelAuthorizationCurrent(record)) ?? false;
 		},
-		start(signal: AbortSignal): WecomLoop {
+		start(
+			signal: AbortSignal,
+			openAdmissionStore?: Parameters<
+				typeof createPlatformWecomWorkerV1
+			>[0]["openAdmissionStore"],
+		): WecomLoop {
 			signal.throwIfAborted();
 			if (worker)
 				throw new Error("WeCom Worker deployment dependencies are unavailable");
@@ -101,6 +106,7 @@ export function createWecomDeploymentCoordinatorV1(options: {
 			try {
 				const started = createPlatformWecomWorkerV1({
 					...configuration,
+					openAdmissionStore,
 					databaseUrl: options.databaseUrl,
 					sessionSandboxReserves: options.sessionSandboxReserves,
 					workspaceCheckpointProfile: options.workspaceCheckpointProfile,

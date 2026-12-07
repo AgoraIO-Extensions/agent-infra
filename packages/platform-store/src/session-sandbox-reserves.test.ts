@@ -73,6 +73,7 @@ import {
 } from "./session-sandbox-reconciliation.js";
 import {
 	PostgresSessionSandboxReserveStoreV1,
+	readRecoveryReserveWriterV1,
 	releaseSessionSandboxComputeBudgetV1,
 	reserveSessionSandboxPreparationBudgetV1,
 } from "./session-sandbox-reserves.js";
@@ -3465,6 +3466,38 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			}),
 		]);
 	});
+	it("proves a reserve writer only when the current Agent and refill budget allow real work", async () => {
+		const profile = config.profiles[0]!;
+		const enabled = { ...config, profiles: [{ ...profile, minimum: 1 }] };
+		const exhausted = {
+			...enabled,
+			revision: enabled.revision + 1,
+			totalBudget: { cpuMillis: 1, memoryBytes: 1, storageBytes: 1 },
+		};
+		const owner = randomUUID();
+		const read = (value: typeof enabled) =>
+			sql.begin("isolation level repeatable read read only", (tx) =>
+				readRecoveryReserveWriterV1(tx, {
+					namespace: value.namespace,
+					configurationSha256: sessionSandboxReserveDigestV1(value),
+					resourceHash: profile.resourceConfigurationHash,
+					imageDigest: profile.imageDigest,
+					accepting: true,
+					continuing: true,
+					leaseOwner: owner,
+				}),
+			);
+		await reserves(enabled).applyConfiguration();
+		expect(await read(enabled)).toMatchObject({ kind: "refill", target: 1 });
+		await reserves(exhausted).applyConfiguration();
+		expect(await read(exhausted)).toBeUndefined();
+		expect(await reserves(exhausted).reconcileCapacity("agent")).toMatchObject({
+			target: 0,
+			prepared: 0,
+		});
+		expect(await reserves(exhausted).list()).toHaveLength(0);
+	});
+
 	it("starts a first sample from zero minimum and clamps demand to the remaining deployment budget", async () => {
 		const bounded = {
 			...config,

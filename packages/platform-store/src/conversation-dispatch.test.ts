@@ -4313,7 +4313,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					};
 					const currentCapacity = target.verified.executionCapacity;
 					const reader = createPostgresSessionComputeRecoveryReaderV1(
-						databaseUrl,
+						client,
 						userDirectory,
 					);
 					const pod = {
@@ -4336,7 +4336,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					};
 					const observe = (leaseOwner: string) =>
 						startSessionRecoveryWriterObservationV1(
-							databaseUrl,
+							client,
 							{
 								component: pod.component,
 								podUid: pod.podUid,
@@ -4374,7 +4374,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 						expect(await projectWriter()).toBe("present");
 						await client`update platform.outbox_items set status = 'processing', lease_owner = ${request.workerId}, lease_expires_at = ${lease!.lease_expires_at}, available_at = ${lease!.available_at} where id = ${request.itemId}`;
 					} finally {
-						await Promise.all([reader.close(), closeObservation()]);
+						await closeObservation();
 					}
 				}
 				if (mode === "stop-during-prepare") {

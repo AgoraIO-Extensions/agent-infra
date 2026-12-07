@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import postgres from "./observed-postgres.js";
+import type postgres from "./observed-postgres.js";
 
-type WriterState = { accepting: boolean; continuing: boolean };
+export type SessionRecoveryWriterStateV1 = {
+	accepting: boolean;
+	continuing: boolean;
+};
+type WriterState = SessionRecoveryWriterStateV1;
 type Writer = {
 	podUid: string;
 	configurationSha256: string;
@@ -31,46 +35,101 @@ export type SessionRecoveryWriterObservationV1 = WriterState & {
 	p2At: Date;
 };
 
+/** Bounds the caller and cancels a submitted PostgreSQL query when available. */
+export async function waitForRecoveryOperationV1<T>(
+	work: PromiseLike<T> & { cancel?(): unknown },
+	signal: AbortSignal,
+): Promise<T> {
+	signal.throwIfAborted();
+	let cancel: (() => void) | undefined;
+	try {
+		const stopped = new Promise<never>((_, reject) => {
+			cancel = () => {
+				void Promise.resolve()
+					.then(() => work.cancel?.())
+					.catch(() => undefined);
+				reject(signal.reason);
+			};
+			signal.addEventListener("abort", cancel, { once: true });
+		});
+		const result = await Promise.race([work, stopped]);
+		signal.throwIfAborted();
+		return result;
+	} finally {
+		if (cancel) signal.removeEventListener("abort", cancel);
+	}
+}
+
 const markerPrefix = "session-recovery:";
 const publicationIntervalMs = 1_000;
 const observationLifetimeMs = 6_000;
 
-/** Use the actual business database. The dedicated single-slot client keeps its backend off ordinary pools. */
+/** Hold one backend from the writer's business pool exclusively until observation ends. */
 export function createSessionRecoveryWriterObserverV1(
-	databaseUrl: string,
+	client: postgres.Sql,
 	writer: Writer,
 	processId = randomUUID(),
+	signal?: AbortSignal,
 ) {
 	const connectionId = randomUUID();
 	const marker = `${markerPrefix}${connectionId}`;
-	const client = postgres(databaseUrl, {
-		max: 1,
-		connect_timeout: 2,
-		connection: { statement_timeout: 1_500, lock_timeout: 250 },
-	});
 	let session: postgres.ReservedSql | undefined;
 	let publishing: Promise<void> | undefined;
 	let closing: Promise<void> | undefined;
 	let closed = false;
 	let protocolPid: number | undefined;
+	let priorName: string | undefined;
+	const boundedQuery = <T>(
+		query: PromiseLike<T> & { cancel?(): unknown },
+		lifetime: number,
+		control?: AbortSignal,
+	) => {
+		const timeout = AbortSignal.timeout(lifetime);
+		return waitForRecoveryOperationV1(
+			query,
+			control ? AbortSignal.any([timeout, control]) : timeout,
+		);
+	};
 	async function open() {
-		const reserved = await client.reserve();
+		const reservation = client.reserve().then((reserved) => {
+			if (closed || signal?.aborted) {
+				reserved.release();
+				throw new Error("RECOVERY_WRITER_CLOSED");
+			}
+			return reserved;
+		});
+		const reserved = signal
+			? await waitForRecoveryOperationV1(reservation, signal)
+			: await reservation;
 		session = reserved;
-		const identity = await reserved<
-			{ pid: number }[]
-		>`select pg_backend_pid() as pid`;
+		const identity = await boundedQuery(
+			reserved<
+				{ pid: number; name: string }[]
+			>`select pg_backend_pid() as pid, current_setting('application_name') as name`,
+			1_500,
+			signal,
+		);
 		// BackendKeyData comes from this physical connection. A virtual cancel
 		// PID from a transaction pool cannot identify a reserved PG backend.
 		if (!identity[0] || identity.state.pid !== identity[0].pid)
 			throw new Error("RECOVERY_WRITER_BACKEND_CHANGED");
 		protocolPid = identity.state.pid;
-		await reserved`select set_config('application_name', ${marker}, false)`;
-		await reserved`delete from platform.session_recovery_writer_observations
+		priorName = identity[0].name;
+		await boundedQuery(
+			reserved`select set_config('application_name', ${marker}, false)`,
+			1_500,
+			signal,
+		);
+		await boundedQuery(
+			reserved`delete from platform.session_recovery_writer_observations
 			where connection_id in (
 				select connection_id from platform.session_recovery_writer_observations
 				where expires_at < clock_timestamp() order by expires_at limit 32
 				for update skip locked
-			)`;
+			)`,
+			1_500,
+			signal,
+		);
 		return reserved;
 	}
 	return {
@@ -79,7 +138,8 @@ export function createSessionRecoveryWriterObserverV1(
 			if (closed) return Promise.reject(new Error("RECOVERY_WRITER_CLOSED"));
 			publishing = (async () => {
 				const reserved = session ?? (await open());
-				const result = await reserved`
+				const result = await boundedQuery(
+					reserved`
 					with stamp as materialized (select clock_timestamp() as at)
 					insert into platform.session_recovery_writer_observations as prior
 							(connection_id, process_id, pod_uid, component, lease_owner, configuration_sha256, scoped_configuration_sha256,
@@ -97,7 +157,10 @@ export function createSessionRecoveryWriterObserverV1(
 						accepting = excluded.accepting, continuing = excluded.continuing
 					where prior.backend_pid = excluded.backend_pid and prior.backend_started_at = excluded.backend_started_at
 						and prior.last_at < excluded.last_at
-					returning connection_id`;
+					returning connection_id`,
+					1_500,
+					signal,
+				);
 				if (result.length !== 1 || result.state.pid !== protocolPid)
 					throw new Error("RECOVERY_WRITER_BACKEND_CHANGED");
 			})().finally(() => {
@@ -110,13 +173,23 @@ export function createSessionRecoveryWriterObserverV1(
 			closing ??= (async () => {
 				await publishing?.catch(() => undefined);
 				if (session) {
-					await session`delete from platform.session_recovery_writer_observations
-						where connection_id = ${connectionId} and backend_pid = pg_backend_pid()
-						and current_setting('application_name') = ${marker}`.catch(
-						() => undefined,
-					);
+					try {
+						await boundedQuery(
+							session`select set_config('application_name', ${priorName ?? ""}, false)
+							where current_setting('application_name') = ${marker}`,
+							1_500,
+						);
+					} catch {
+						// Quarantine the reservation if it cannot be cleared. A closed
+						// backend is replaced by the pool, never explicitly returned here.
+						await boundedQuery(
+							session`select pg_terminate_backend(pg_backend_pid())`,
+							1_500,
+						).catch(() => undefined);
+						throw new Error("RECOVERY_WRITER_RELEASE_UNAVAILABLE");
+					}
+					session.release();
 				}
-				await client.end({ timeout: 1 });
 			})();
 			return closing;
 		},
@@ -125,10 +198,12 @@ export function createSessionRecoveryWriterObserverV1(
 
 /** Observation failures stay outside the lifetime of the actual business loop. */
 export function startSessionRecoveryWriterObservationV1(
-	databaseUrl: string,
+	client: postgres.Sql,
 	writer: Writer,
 	readState: () => WriterState,
 ) {
+	// A one-connection pool cannot hold a dedicated witness without starving its writer.
+	if (client.options.max < 2) return async () => {};
 	const stop = new AbortController();
 	const processId = randomUUID();
 	const task = (async () => {
@@ -138,9 +213,10 @@ export function startSessionRecoveryWriterObservationV1(
 				| undefined;
 			try {
 				observer = createSessionRecoveryWriterObserverV1(
-					databaseUrl,
+					client,
 					writer,
 					processId,
+					stop.signal,
 				);
 				while (!stop.signal.aborted) {
 					await observer.publish(readState());
@@ -152,14 +228,14 @@ export function startSessionRecoveryWriterObservationV1(
 			} catch {
 				// A failed observation must neither stop a writer nor publish assertion errors.
 			} finally {
-				await observer?.close().catch(() => undefined);
+				await observer?.close();
 			}
 			await delay(publicationIntervalMs, undefined, {
 				signal: stop.signal,
 				ref: false,
 			}).catch(() => undefined);
 		}
-	})();
+	})().catch(() => undefined);
 	return async () => {
 		stop.abort();
 		await task;
@@ -170,9 +246,10 @@ export async function readSessionRecoveryWriterObservationsV1(
 	sql: postgres.Sql | postgres.TransactionSql,
 	podUids: readonly string[],
 	cutoff: string,
+	signal?: AbortSignal,
 ): Promise<SessionRecoveryWriterObservationV1[]> {
 	if (!podUids.length) return [];
-	return sql<SessionRecoveryWriterObservationV1[]>`
+	const rows = sql<SessionRecoveryWriterObservationV1[]>`
 		with current_writers as (
 			select o.*, count(*) over (partition by o.pod_uid) as occupants
 			from platform.session_recovery_writer_observations o
@@ -193,4 +270,5 @@ export async function readSessionRecoveryWriterObservationsV1(
 			and previous_at < last_at
 			and previous_at > transaction_timestamp() - (${observationLifetimeMs}::integer * interval '1 millisecond')
 		order by pod_uid, connection_id`;
+	return signal ? waitForRecoveryOperationV1(rows, signal) : rows;
 }

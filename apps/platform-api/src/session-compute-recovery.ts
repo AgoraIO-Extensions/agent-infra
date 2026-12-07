@@ -10,8 +10,7 @@ import {
 	sessionComputeRecoveryPathV1,
 	sessionRecoveryMaximumRequestBytesV1,
 } from "@agent-infra/contracts/pilot";
-import type { TaskUserDirectoryV1 } from "@agent-infra/platform-core";
-import { createPostgresSessionComputeRecoveryReaderV1 } from "@agent-infra/platform-store";
+import type { PostgresConversationExecutionTransactionV1 } from "@agent-infra/platform-store";
 import { Hono } from "hono";
 import { createRemoteJWKSet, type JWTVerifyGetKey, jwtVerify } from "jose";
 import {
@@ -44,7 +43,6 @@ export type SessionComputeRecoveryDeploymentV1 = {
 	readInstallation: (
 		signal: AbortSignal,
 	) => Promise<SessionRecoveryInstallationV1>;
-	userDirectory?: TaskUserDirectoryV1;
 };
 
 async function readBody(request: Request) {
@@ -161,7 +159,12 @@ function verifyWriterReadback(
 }
 
 export function createSessionComputeRecoveryAppV1(
-	databaseUrl: string,
+	store: Pick<
+		NonNullable<
+			PostgresConversationExecutionTransactionV1["sessionComputeRecovery"]
+		>,
+		"read"
+	>,
 	deployment: SessionComputeRecoveryDeploymentV1,
 	keys: JWTVerifyGetKey = productionKeys,
 	fetchMetadata: typeof fetch = fetch,
@@ -169,10 +172,6 @@ export function createSessionComputeRecoveryAppV1(
 	if (typeof deployment?.readInstallation !== "function")
 		throw new Error("PLATFORM_SESSION_RECOVERY_CONFIGURATION_INVALID");
 	const subject = `repo:AgoraIO-Extensions@${recoveryOwnerId}/agent-infra@${recoveryRepositoryId}:environment:production`;
-	const store = createPostgresSessionComputeRecoveryReaderV1(
-		databaseUrl,
-		deployment.userDirectory,
-	);
 	const app = new Hono();
 	app.post(sessionComputeRecoveryPathV1, async (context) => {
 		context.header("Cache-Control", "no-store");
@@ -341,5 +340,5 @@ export function createSessionComputeRecoveryAppV1(
 			);
 		}
 	});
-	return { app, close: store.close };
+	return { app, close: async () => {} };
 }

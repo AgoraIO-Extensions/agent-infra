@@ -546,6 +546,7 @@ export async function readSessionSandboxBinding(
 export async function readMaintenanceSourceAtAdmission(
 	transaction: Transaction,
 	agentId: string,
+	mode: "lock" | "snapshot" = "lock",
 ) {
 	const image = process.env.PLATFORM_MAINTENANCE_CONSUMER_IMAGE;
 	if (!image) return null;
@@ -553,7 +554,7 @@ export async function readMaintenanceSourceAtAdmission(
 		{ directory: string; active: boolean; state: unknown }[]
 	>`select a.maintenance_directory_id as directory, a.maintenance_activated_at is not null as active, w.state
 		from platform.agents a join platform.workload_reconciliations w on w.agent_id=a.id
-		where a.id=${agentId} for share of a,w`;
+		where a.id=${agentId} ${mode === "lock" ? transaction`for share of a,w` : transaction``}`;
 	if (!source || !supportsMaintenanceConsumerV1(source.state, agentId, image))
 		return null;
 	return { directory: source.directory, active: source.active };

@@ -275,12 +275,10 @@ export {
 	PostgresSecretKeyRotationStoreV1,
 	SecretKeyRotationStoreError,
 } from "./secret-key-rotation.ts";
-export { createPostgresSessionComputeRecoveryReaderV1 } from "./session-compute-recovery.js";
 export {
 	PostgresSessionOwnerSecretStoreV1,
 	type SessionOwnerSecretReferenceV1,
 } from "./session-owner-secrets.ts";
-export { startSessionRecoveryWriterObservationV1 } from "./session-recovery-writer-observations.js";
 export type { SessionSandboxWorkerPolicyV1 } from "./session-sandbox.js";
 export { requestSessionSandboxResume } from "./session-sandbox.js";
 export {

@@ -57,6 +57,8 @@ import {
 	parseTaskPrincipalV1,
 	planTaskSystemControlV1,
 	type SessionSandboxReserveConfigurationV1,
+	sessionRecoveryEffectiveConfigurationSha256V1,
+	sessionSandboxReserveDigestV1,
 	type TaskApiAuditPlanV1,
 	type TaskApiChannelV1,
 	type TaskUserDirectoryV1,
@@ -168,6 +170,11 @@ import {
 	type RelayKeyVersionCiphertextV1,
 	readRelayKeyVersionInTransaction,
 } from "./relay-key-versions.js";
+import { createPostgresSessionComputeRecoveryReaderV1 } from "./session-compute-recovery.js";
+import {
+	type SessionRecoveryWriterStateV1,
+	startSessionRecoveryWriterObservationV1,
+} from "./session-recovery-writer-observations.js";
 import {
 	insertSessionSandboxBinding,
 	requestSessionSandboxResume,
@@ -441,6 +448,38 @@ export class PostgresConversationExecutionTransactionV1
 		} catch {
 			unavailable();
 		}
+	}
+
+	/** Share the exact pool used by the API's admission transaction. */
+	get sessionComputeRecovery() {
+		const client = this.#client;
+		if (!client) return undefined;
+		const configuration = this.#sessionSandboxReserves;
+		return {
+			...createPostgresSessionComputeRecoveryReaderV1(
+				client,
+				this.#userDirectory,
+				this.#workspaceCheckpointProfile,
+			),
+			observe: (
+				podUid: string,
+				readState: () => SessionRecoveryWriterStateV1,
+			) =>
+				startSessionRecoveryWriterObservationV1(
+					client,
+					{
+						component: "platform-api",
+						podUid,
+						configurationSha256: sessionRecoveryEffectiveConfigurationSha256V1({
+							component: "platform-api",
+							reserveSha256: configuration
+								? sessionSandboxReserveDigestV1(configuration)
+								: null,
+						}),
+					},
+					readState,
+				),
+		};
 	}
 
 	async admitNativeCapability(

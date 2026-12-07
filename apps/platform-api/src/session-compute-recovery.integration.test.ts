@@ -25,7 +25,7 @@ import {
 import { sessionRecoveryEffectiveConfigurationSha256V1 } from "@agent-infra/platform-core";
 import {
 	migratePlatformDatabase,
-	startSessionRecoveryWriterObservationV1,
+	PostgresConversationExecutionTransactionV1,
 } from "@agent-infra/platform-store";
 import { getRequestListener, serve } from "@hono/node-server";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -40,6 +40,7 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.js";
+import { startSessionRecoveryWriterObservationV1 } from "../../../packages/platform-store/src/session-recovery-writer-observations.js";
 import {
 	createSessionComputeRecoveryAppV1,
 	type SessionComputeRecoveryDeploymentV1,
@@ -224,8 +225,11 @@ beforeAll(async () => {
 	directory = await mkdtemp(join(tmpdir(), "session-recovery-readback-"));
 	const keys = await generateKeyPair("RS256");
 	key = keys.privateKey;
+	const transaction = new PostgresConversationExecutionTransactionV1({
+		databaseUrl: db.databaseUrl,
+	});
 	const mounted = createSessionComputeRecoveryAppV1(
-		db.databaseUrl,
+		transaction.sessionComputeRecovery!,
 		{
 			readInstallation: (signal) =>
 				deployedReader
@@ -263,7 +267,7 @@ beforeAll(async () => {
 		await new Promise<void>((resolve, reject) =>
 			listener.close((error) => (error ? reject(error) : resolve())),
 		);
-		await mounted.close();
+		await transaction.close();
 	};
 	location = `http://127.0.0.1:${await listening.promise}${sessionComputeRecoveryPathV1}`;
 	await nativeEvidence("plan");
@@ -792,15 +796,18 @@ it("uses native current and rolling writer readback with an independently instal
 		adoptedReplicaSetUid: proof.replicaSets[index]!.uid,
 	}));
 	const accepting = () => ({ accepting: true, continuing: true });
+	let apiRequestInFlight = false;
 	const start = (index: number, configurationSha256: string) => {
 		const pod = pods[index]!;
 		const source = { podUid: pod.uid, configurationSha256 };
 		return startSessionRecoveryWriterObservationV1(
-			db.databaseUrl,
+			sql,
 			pod.component === "platform-api"
 				? { ...source, component: pod.component }
 				: { ...source, component: pod.component, leaseOwner: randomUUID() },
-			accepting,
+			pod.component === "platform-api"
+				? () => ({ accepting: true, continuing: apiRequestInFlight })
+				: accepting,
 		);
 	};
 	const expected = {
@@ -828,12 +835,14 @@ it("uses native current and rolling writer readback with an independently instal
 			},
 		],
 	};
-	await install({
-		scopes: baseReadback().scopes.map((scope) => ({
-			...scope,
-			writers: expected,
-		})),
-	});
+	const installWriters = () =>
+		install({
+			scopes: baseReadback().scopes.map((scope) => ({
+				...scope,
+				writers: expected,
+			})),
+		});
+	await installWriters();
 	const readback = (
 		live: SessionRecoveryWriterReadbackV1["live"],
 	): SessionRecoveryWriterReadbackV1 =>
@@ -857,19 +866,24 @@ it("uses native current and rolling writer readback with an independently instal
 		const writerReadback = readback([api, worker]);
 		expect((await call({ ...request, writerReadback })).status).toBe(403);
 		await nativeEvidence("plan", false, planSha256, writerReadback);
-		expect(await states({ ...request, writerReadback })).toEqual([
-			"absent",
-			"absent",
-		]);
-		expect(
-			(
-				await readRecoveryOverTls(
-					{ ...request, writerReadback },
-					pods[0]!.uid,
-					writerReadback,
-				)
-			).bindings[0],
-		).toMatchObject({ allocation: "absent", writer: "absent" });
+		const first = await call({ ...request, writerReadback });
+		expect(first.status).toBe(200);
+		const idle = SessionRecoveryProjectionV1Schema.parse(await first.json());
+		expect(idle.bindings[0]).toMatchObject({
+			allocation: "absent",
+			writer: "absent",
+		});
+		apiRequestInFlight = true;
+		const withRequest = await readRecoveryOverTls(
+			{ ...request, writerReadback },
+			pods[0]!.uid,
+			writerReadback,
+		);
+		expect(withRequest.bindings[0]).toMatchObject({
+			allocation: "absent",
+			writer: "absent",
+		});
+		expect(withRequest.observationSha256).toBe(idle.observationSha256);
 		const reserve = randomUUID();
 		await sql`insert into platform.agents (id, current_configuration_revision, authorization_revision)
 			values ('controlled-reserve-agent', 1, 'controlled-auth')`;
@@ -895,6 +909,7 @@ it("uses native current and rolling writer readback with an independently instal
 		]);
 		observers.push(start(2, rollingConfig));
 		const rolled = readback([api, worker, rollingWorker]);
+		await installWriters();
 		await nativeEvidence("plan", false, planSha256, rolled);
 		expect(await states({ ...request, writerReadback: rolled })).toEqual([
 			"absent",
@@ -910,6 +925,27 @@ it("uses native current and rolling writer readback with an independently instal
 			"absent",
 			"unknown",
 		]);
+		await installWriters();
+		const timeoutReadback = readback([api, worker, rollingWorker]);
+		await nativeEvidence("plan", false, planSha256, timeoutReadback);
+		const locked = Promise.withResolvers<void>();
+		const releaseLock = Promise.withResolvers<void>();
+		const locker = sql.begin(async (tx) => {
+			await tx`lock table platform.session_recovery_writer_observations in access exclusive mode`;
+			locked.resolve();
+			await releaseLock.promise;
+		});
+		await locked.promise;
+		try {
+			const started = performance.now();
+			expect(
+				(await call({ ...request, writerReadback: timeoutReadback })).status,
+			).toBe(503);
+			expect(performance.now() - started).toBeLessThan(10_000);
+		} finally {
+			releaseLock.resolve();
+			await locker;
+		}
 		await nativeEvidence("plan");
 	} finally {
 		await Promise.all(observers.map((stop) => stop()));

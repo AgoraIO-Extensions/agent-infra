@@ -35,7 +35,6 @@ import {
 	platformQueueResourceSnapshotTimeoutMs,
 	type SessionSandboxClaimWaitReasonV1,
 	type SessionSandboxWorkerPolicyV1,
-	startSessionRecoveryWriterObservationV1,
 } from "@agent-infra/platform-store";
 import {
 	type BrowserHandoffCommandInvocationV1,
@@ -74,6 +73,9 @@ export interface PlatformConversationWorkerOptionsV2
 	readonly databaseUrl: string;
 	readonly externalServiceDecryptor?: import("@agent-infra/platform-core").SecretActivationDecryptorPortV1;
 	readonly maximumWaitingTasksPerAgent?: number;
+	readonly dispatchStore?: ReturnType<
+		typeof openPostgresConversationDispatchStoreV1
+	>;
 	readonly sessionRecoveryConfigurationSha256?: string;
 	readonly sessionRecoveryScopedConfigurationSha256?: string;
 	/** Default off: the acceptance window that enables reading Host safety evidence. */
@@ -333,13 +335,15 @@ export function createPlatformConversationWorkerV2(
 	const signal = options.signal
 		? AbortSignal.any([controller.signal, options.signal])
 		: controller.signal;
-	const store = openPostgresConversationDispatchStoreV1({
-		databaseUrl: options.databaseUrl,
-		userDirectory: options.directory,
-		evaluationPolicy: options.evaluationPolicy,
-		sandboxPolicy: options.sandboxPolicy,
-		maximumWaitingTasksPerAgent: options.maximumWaitingTasksPerAgent,
-	});
+	const store =
+		options.dispatchStore ??
+		openPostgresConversationDispatchStoreV1({
+			databaseUrl: options.databaseUrl,
+			userDirectory: options.directory,
+			evaluationPolicy: options.evaluationPolicy,
+			sandboxPolicy: options.sandboxPolicy,
+			maximumWaitingTasksPerAgent: options.maximumWaitingTasksPerAgent,
+		});
 	const externalServices = new ExternalServiceStore(options.databaseUrl);
 	const taskAuthorizationStore = new PostgresTaskAuthorizationStoreV1({
 		databaseUrl: options.databaseUrl,
@@ -739,7 +743,9 @@ export function createPlatformConversationWorkerV2(
 				? [Promise.resolve().then(() => runtimeForCleanup.close())]
 				: []),
 			Promise.resolve().then(() => transaction.close()),
-			Promise.resolve().then(() => store.close()),
+			Promise.resolve().then(() =>
+				options.dispatchStore ? undefined : store.close(),
+			),
 			Promise.resolve().then(() => taskAuthorizationStore.close()),
 			Promise.resolve().then(() => legacyControlStore.close()),
 			Promise.resolve().then(() => externalServices.close()),
@@ -1435,10 +1441,8 @@ export function createPlatformConversationWorkerV2(
 			lifecycleStatus = "running";
 			const podUid = sessionRecoveryWriterPodUidV1(process.env);
 			if (podUid && options.sessionRecoveryConfigurationSha256) {
-				stopWriterObservation = startSessionRecoveryWriterObservationV1(
-					options.databaseUrl,
+				stopWriterObservation = store.observeSessionComputeRecovery(
 					{
-						component: "platform-worker",
 						podUid,
 						leaseOwner: options.workerId,
 						configurationSha256: options.sessionRecoveryConfigurationSha256,
@@ -1486,7 +1490,9 @@ export function createPlatformConversationWorkerV2(
 						.catch(() => undefined),
 					Promise.resolve().then(() => wakeups?.close()),
 					Promise.resolve().then(() => transaction.close()),
-					Promise.resolve().then(() => store.close()),
+					Promise.resolve().then(() =>
+						options.dispatchStore ? undefined : store.close(),
+					),
 					Promise.resolve().then(() => taskAuthorizationStore.close()),
 					Promise.resolve().then(() => legacyControlStore.close()),
 					Promise.resolve().then(() => externalServices.close()),

@@ -55,7 +55,12 @@ export interface WecomWorkerDeploymentV1 {
 
 /** Channel transport and replies; Runtime execution stays with the shared conversation Worker. */
 export function createPlatformWecomWorkerV1(
-	options: WecomWorkerDeploymentV1 & { readonly databaseUrl: string },
+	options: WecomWorkerDeploymentV1 & {
+		readonly databaseUrl: string;
+		readonly openAdmissionStore?: (
+			options: ConstructorParameters<typeof PostgresWecomChannelV1>[0],
+		) => PostgresWecomChannelV1;
+	},
 ) {
 	if (options.setup && !options.connections)
 		throw new Error("WeCom setup requires a connection deployment");
@@ -69,7 +74,10 @@ export function createPlatformWecomWorkerV1(
 	)
 		throw new Error("Invalid WeCom application reply Agent IDs");
 	const connectionHolderId = randomUUID();
-	const store = new PostgresWecomChannelV1({
+	const openAdmissionStore =
+		options.openAdmissionStore ??
+		((input) => new PostgresWecomChannelV1(input));
+	const store = openAdmissionStore({
 		connectionHolderId,
 		databaseUrl: options.databaseUrl,
 		sessionSandboxReserves: options.sessionSandboxReserves,
