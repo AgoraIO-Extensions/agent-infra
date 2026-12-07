@@ -18,8 +18,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { SessionRecoveryProjectionV1Schema } from "@agent-infra/contracts/pilot";
+import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import {
+	createFakeModelCatalogAdapterV1,
+	projectRuntimeModelConfigurationV4,
+} from "@agent-infra/model-catalog";
+import {
+	decodeAgentConfigurationRecordV3,
 	type SessionSandboxReserveConfigurationV1,
+	type WorkloadExecutionCapacityV1,
 	workloadResourceConfigurationHashV1,
 } from "@agent-infra/platform-core";
 import {
@@ -29,24 +36,121 @@ import {
 import postgres from "postgres";
 import { expect, it, vi } from "vitest";
 import { parseAllDocuments } from "yaml";
+import { catalogFixture } from "../../../packages/model-catalog/src/catalog.fixture.js";
 import { startPostgresTestDatabase } from "../../../packages/platform-store/src/postgres-test.js";
 import { renderAckChart } from "../../../tests/support/ack-chart.js";
-import { workloadTestPolicy } from "../../platform-worker/src/kubernetes.fixture.js";
+import {
+	workloadDesiredFixture,
+	workloadTestPolicy,
+} from "../../platform-worker/src/kubernetes.fixture.js";
 import {
 	createPlatformApiShutdown,
 	startPlatformApiFromDeployment,
 } from "./index.js";
 import {
 	createStartupRecoveryFixture,
-	recoveryReserveAgentId,
 	renderedRecoveryDeployment,
 	renderedRecoverySecretValue,
 	type StartupRecoveryRequest,
-	seedStartupRecoveryReserve,
 	startupRecoveryManifests,
 } from "./session-recovery-startup.fixture.js";
 
 const command = promisify(execFile);
+
+const recoveryReserveAgentId = "recovery-reserve-agent";
+
+async function seedStartupRecoveryReserve(
+	pg: postgres.Sql,
+	capacity: WorkloadExecutionCapacityV1,
+) {
+	const agentId = recoveryReserveAgentId;
+	const { imageDigest } = capacity;
+	const binding = {
+		templateId: "codex",
+		imageDigest,
+		driver: "codex" as const,
+		protocol: "openai-responses-v1" as const,
+	};
+	const configuration = decodeAgentConfigurationRecordV3({
+		schemaVersion: 3,
+		agentId,
+		revision: 1,
+		source: {
+			kind: "standard",
+			templateId: "codex",
+			imageDigest,
+			admissionRevision: "admitted",
+			allowedEnvironmentKeys: [],
+			allowedSecretKeys: [],
+			platformManagedKeys: [],
+			connectionEnabled: false,
+		},
+		modelConfiguration: {
+			catalogRevision: "catalog-a",
+			options: [
+				{
+					optionId: "primary",
+					endpointId: "endpoint-a",
+					modelId: "model-a",
+					reasoningLevels: ["high"],
+				},
+			],
+			defaultOptionId: "primary",
+			defaultReasoningLevel: "high",
+		},
+		environment: [],
+		secrets: [],
+		channels: [],
+		channelRevision: "channels-a",
+	});
+	const modelProjection = await projectRuntimeModelConfigurationV4({
+		configuration,
+		standardTemplateBinding: binding,
+		catalog: createFakeModelCatalogAdapterV1(catalogFixture()),
+		signal: AbortSignal.timeout(1000),
+	});
+	const desired = workloadDesiredFixture(1, agentId, "internal-only");
+	const deployment = validateAgentWorkloadDesiredV1({
+		...desired,
+		imageDigest,
+		registryAdmission: {
+			...desired.registryAdmission,
+			immutableDigest: imageDigest,
+			policyEvidence: {
+				...desired.registryAdmission.policyEvidence,
+				imageDigest,
+			},
+		},
+	});
+	const version = {
+		configuration,
+		deployment,
+		modelProjection,
+		executionCapacity: capacity,
+	};
+	const state = {
+		schemaVersion: 1,
+		agentId,
+		sourceConfigurationRevision: 1,
+		sourceLifecycleRevision: 1,
+		revision: 1,
+		fence: 1,
+		phase: "ready",
+		candidate: version,
+		verified: version,
+		verifiedRevision: 1,
+		identity: { uid: "workload-reserve-fixture", generation: 1 },
+		rollback: false,
+		failureCode: null,
+		attempts: 0,
+	};
+	await pg`insert into platform.agents(id,current_configuration_revision,authorization_revision) values(${agentId},1,'agent-1')`;
+	await pg`insert into platform.agent_configuration_revisions(agent_id,revision,runtime_revision,source_reference,created_at,configuration) values(${agentId},1,1,'codex',now(),${pg.json(configuration as unknown as postgres.JSONValue)})`;
+	await pg`insert into platform.agent_applications(id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,desired_state,service_availability,workload_revision,fence) values('application-reserve-fixture',${agentId},'fixture-owner','Agent','Synthetic','available','trace','request',now(),1,1,'running','ready',1,1)`;
+	await pg`insert into platform.agent_owners(agent_id,owner_id,created_at) values(${agentId},'fixture-owner',now())`;
+	await pg`insert into platform.workload_reconciliations(agent_id,revision,state,next_attempt_at) values(${agentId},1,${pg.json(state as unknown as postgres.JSONValue)},now())`;
+	return binding;
+}
 
 async function withRenderedProductionProxy(
 	folder: string,
