@@ -13,7 +13,6 @@ import {
 	piPodPaths,
 	providerEvidenceEnv,
 	providerImageEnv,
-	requestCorePodAdmission,
 	resolveProviderRegistration,
 	supportsPaseoSessionBrowser,
 	verifyCodexSessionExecutorBindingV1,
@@ -1533,23 +1532,6 @@ function renderSessionSandboxResourcesV1(
 		},
 	};
 	if (allocation.podController && pod.spec) {
-		if (allocation.runtime?.transport === undefined)
-			pod.spec.containers[0]?.env?.push(
-				{
-					name: "AGENT_INFRA_CORE_POD_UID",
-					valueFrom: {
-						fieldRef: { apiVersion: "v1", fieldPath: "metadata.uid" },
-					},
-				},
-				{
-					name: "AGENT_INFRA_CORE_CONVERSATION_KEY",
-					value: codexConversationKey({
-						agentId: allocation.agentId,
-						conversationId: allocation.sessionId,
-						sessionGeneration: allocation.generation,
-					}),
-				},
-			);
 		if (!allocation.corePlacement) throw new WorkloadKubernetesError("policy");
 		Object.assign(
 			pod.spec,
@@ -3667,11 +3649,32 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				(allocation.namespace !== "ack-community-m1-4405" ||
 					allocation.desiredState !== "running" ||
 					allocation.runtime?.driver !== "codex" ||
+					allocation.runtime.transport !== "paseo-sdk-pod" ||
 					allocation.runtime.custom ||
 					allocation.runtime.codexContainerBoundaryEnabled ||
 					allocation.codexSessionExecutor ||
 					allocation.runtime.sessionExecutor ||
 					allocation.workspaceSnapshotProjection)
+			)
+				throw new WorkloadKubernetesError("policy");
+			const runtime = allocation.runtime;
+			if (
+				allocation.desiredState === "running" &&
+				(runtime?.transport === "paseo-sdk" ||
+					(runtime?.driver === "codex" &&
+						!runtime.transport &&
+						!runtime.sessionExecutor &&
+						runtime.codexContainerBoundaryEnabled !== true))
+			)
+				throw new WorkloadKubernetesError("policy");
+			// The Host and native tools share a UID in this mode. Provisioning
+			// would put protected material into the tools' filesystem view.
+			if (
+				allocation.desiredState === "running" &&
+				runtime?.driver === "codex" &&
+				!runtime.transport &&
+				!runtime.sessionExecutor &&
+				(allocation.oauthProvisioning || allocation.connectionInstallBootstrap)
 			)
 				throw new WorkloadKubernetesError("policy");
 			const resources = sessionSandboxResourcesV1(allocation);
@@ -4289,24 +4292,9 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			if (
 				core &&
 				status === "ready" &&
-				purpose === "business" &&
-				allocation.runtime?.transport === undefined
-			) {
-				const pod = resources.find((resource) => resource.kind === "Pod");
-				if (!pod || !allocation.runtime) status = "unknown";
-				else {
-					try {
-						await requestCorePodAdmission(
-							`http://${allocation.serviceName}.${allocation.namespace}.svc:${allocation.containerPort}`,
-							allocation.runtime.serviceToken,
-							pod.uid,
-							options.fetch ?? fetch,
-						);
-					} catch {
-						status = "unknown";
-					}
-				}
-			}
+				allocation.runtime?.transport !== "paseo-sdk-pod"
+			)
+				status = "unknown";
 			if (
 				status === "ready" &&
 				purpose === "business" &&

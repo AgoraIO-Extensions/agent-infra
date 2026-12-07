@@ -622,6 +622,8 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 		assert.equal(owner, qualificationScope.approved.owner, "PREFLIGHT_OWNER_INVALID");
 	}
 	const name = qualificationScope?.name ?? (usesExecutor(job) ? `sandbox-preflight-${owner}` : `ack-preflight-${job.templateId}-${owner.slice(0, 8)}`);
+	const validationAgentId = `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`;
+	const validationScope = `${validationAgentId}:${name}`;
 	const secretName = name;
 	const pod = {
 		apiVersion: "v1",
@@ -651,7 +653,7 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 					{ name: "AGENT_INFRA_RUNTIME_DATA_DIR", value: "/var/lib/agent-runtime" },
 					{ name: "AGENT_INFRA_RUNTIME_DRIVER", value: job.driver },
 					...(job.transport ? [{ name: "AGENT_INFRA_RUNTIME_TRANSPORT", value: job.transport }] : []),
-					{ name: "AGENT_INFRA_RUNTIME_AGENT_ID", value: `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}` },
+					{ name: "AGENT_INFRA_RUNTIME_AGENT_ID", value: validationAgentId },
 					{ name: "AGENT_INFRA_RUNTIME_WORKER_ID", value: "ack-template-validator" },
 					{ name: "AGENT_INFRA_RUNTIME_GRANT_ISSUER", value: "ack-template-validation" },
 					{ name: "AGENT_INFRA_RUNTIME_GRANT_KEY_ID", value: "ack-validation-v1" },
@@ -659,7 +661,7 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 					{ name: "AGENT_INFRA_RUNTIME_MODEL_CONFIG", value: modelConfig },
 					{ name: "AGENT_INFRA_RUNTIME_ISOLATION_MODE", value: "container-boundary" },
 					{ name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED", value: "worker-v1" },
-					{ name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE", value: name },
+					{ name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE", value: validationScope },
 					{ name: "AGENT_INFRA_RUNTIME_SERVICE_TOKEN", valueFrom: { secretKeyRef: { name: secretName, key: "service-token" } } },
 					{ name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION", valueFrom: { secretKeyRef: { name: secretName, key: "attestation" } } },
 				],
@@ -742,7 +744,7 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 		}
 		addPiCompanion(pod.spec,"data",controlResources(job),job.templateId,job.companionCpuLimitPercent);
 	} else if (!binding) {
-		attestation = containerBoundaryAttestationV1(serviceToken, name);
+		attestation = containerBoundaryAttestationV1(serviceToken, validationScope);
 	}
 	if (job.transport && job.placement?.nodeSelector?.type === "virtual-kubelet" && !job.sessionRuntimePlacement) {
 		const imageCacheAnnotations = job.imageCacheId === undefined ? {} : {
@@ -1204,7 +1206,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				const readReceiver = () => JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 				await runProtectedTemplateRuntime({
 					generatedJob, privateKey, measurement: protectedMeasurement, podUid, podName: name,
-					conversationId: binding?.conversationId ?? (job.transport === "paseo-sdk-pod" ? name : undefined),
+					conversationId: binding?.conversationId ?? (job.transport === "paseo-sdk-pod" || job.driver === "codex" ? name : undefined),
 					authorizationSha256: protectedRuntimeAuthorization({
 						podUid, podName: name, secretUid: owned.get("Secret"), publicKey, configuration: modelConfig,
 						dataDirectory: runnerJob.runtimeDataDirectory ?? "/var/lib/agent-runtime",

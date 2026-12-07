@@ -561,9 +561,14 @@ test("OpenCode preflight renders the CPU split selected for that SDK image", () 
 test("Pi SDK preflight selects the same transport as its session Pod and keeps the model key execution scoped", () => {
 	const job = {
 		...baseJob,
+		resourceProfileRef: "pi-test",
+		storageClassName: "disk",
+		storageSize: "1Gi",
+		modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
 		templateId: "pi",
 		driver: "pi",
-		transport: "paseo-sdk",
+		transport: "paseo-sdk-pod",
 	};
 	const { pod } = renderTemplatePreflightPod({
 		job,
@@ -576,7 +581,7 @@ test("Pi SDK preflight selects the same transport as its session Pod and keeps t
 		pod.spec.containers[0].env.filter(
 			(e) => e.name === "AGENT_INFRA_RUNTIME_TRANSPORT",
 		),
-		[{ name: "AGENT_INFRA_RUNTIME_TRANSPORT", value: "paseo-sdk" }],
+		[{ name: "AGENT_INFRA_RUNTIME_TRANSPORT", value: "paseo-sdk-pod" }],
 	);
 	assert.equal(
 		pod.metadata.annotations["k8s.aliyun.com/eci-auto-imc"],
@@ -587,6 +592,10 @@ test("Pi SDK preflight selects the same transport as its session Pod and keeps t
 	);
 	assert.throws(() =>
 		validateTemplatePreflightJob({ ...job, protocol: "openai-responses-v1" }),
+	);
+	assert.throws(
+		() => validateTemplatePreflightJob({ ...job, transport: "paseo-sdk" }),
+		/PREFLIGHT_TRANSPORT_INVALID/u,
 	);
 });
 
@@ -1204,13 +1213,13 @@ test("Pi validation receipt keeps the execution and its verified SDK transport",
 	const measured = {
 		templateId: "pi",
 		executionId: "e",
-		transport: "paseo-sdk",
+		transport: "paseo-sdk-pod",
 		transportEvidence: "original-pi-driver-session",
 	};
 	const receipt = templatePreflightValidationReceipt(measured);
 	assert.equal(receipt.schemaVersion, 3);
 	assert.equal(receipt.executionId, "e");
-	assert.equal(receipt.transport, "paseo-sdk");
+	assert.equal(receipt.transport, "paseo-sdk-pod");
 	assert.equal(receipt.transportEvidence, measured.transportEvidence);
 	assert.throws(() =>
 		templatePreflightValidationReceipt({

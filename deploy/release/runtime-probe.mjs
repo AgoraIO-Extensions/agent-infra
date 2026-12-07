@@ -509,6 +509,9 @@ export async function probeRuntimeImage({
 					);
 			},
 		);
+	const peer = JSON.parse(run([], ["--peer-workspace"]));
+	if (!hasKeys(peer, "check,status") || peer.check !== "peer-workspace" || peer.status !== "passed")
+		throw new Error("Independent Runtime workspace probe failed");
 	let result;
 	try {
 		result = validateRuntimeProbe(

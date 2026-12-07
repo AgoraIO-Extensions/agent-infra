@@ -15,7 +15,6 @@ import type {
 	RuntimeHostOptions,
 } from "@agent-infra/agent-runtime";
 import {
-	admittedCorePod,
 	assertPiCompanionQuiescentV1,
 	assertRegisteredProvider,
 	ClaudeRuntimeDriver,
@@ -78,6 +77,7 @@ import { probeRuntimeBrowserCapabilityV1 } from "./browser-capability-probe.js";
 import { refreshBrowserReceiptAssemblyV1 } from "./browser-receipt-recovery.js";
 import { createSessionBrowserExecutionContextV1 } from "./browser-session-provider.js";
 import {
+	assertCodexContainerBoundaryCredentialFilesAbsent,
 	readCodexInstalledSkillDeployment,
 	readCodexIsolationMode,
 	readCodexPilotConfiguration,
@@ -89,10 +89,6 @@ import {
 	readWorkloadReadinessBindingV1,
 	runtimeConfigurationInvalid,
 } from "./configuration.js";
-import {
-	createIndependentConnectionClientInput,
-	readConnectionClientProfile,
-} from "./connection-client-input.js";
 import {
 	type RuntimeConnectionConsumerProfile,
 	readRuntimeConnectionConsumerProfile,
@@ -162,7 +158,6 @@ export { createRuntimeNativeMetadataProofVerifierV1 } from "./native-metadata-pr
 interface StartOptions {
 	checkpoint?: Awaited<ReturnType<typeof openRuntimeWorkspaceCheckpoint>>;
 	capacityEvidence?: RuntimeCapacityEvidenceV1;
-	corePod?: ReturnType<typeof admittedCorePod>;
 	registeredPodUid?: string;
 	sessionInstanceRead?: ReturnType<typeof createSessionInstanceReaderV1>;
 	executorInstanceRead?: (
@@ -509,11 +504,10 @@ export async function assembleRuntimeHost(
 	if (
 		transport !== undefined &&
 		transport !== "native" &&
-		transport !== "paseo-sdk" &&
 		transport !== "paseo-sdk-pod"
 	)
 		runtimeConfigurationInvalid();
-	const paseoSdk = transport === "paseo-sdk" || transport === "paseo-sdk-pod";
+	const paseoSdk = transport === "paseo-sdk-pod";
 	if (
 		paseoSdk &&
 		binding !== "pi" &&
@@ -579,27 +573,23 @@ export async function assembleRuntimeHost(
 		binding === "codex" && !paseoSdk
 			? readCodexIsolationMode(environment, serviceToken)
 			: undefined;
-	const coreUid = environment.AGENT_INFRA_CORE_POD_UID;
-	const coreConversationKey = environment.AGENT_INFRA_CORE_CONVERSATION_KEY;
 	if (
-		binding === "codex" &&
-		paseoSdk &&
-		(environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE !== undefined ||
-			environment[CODEX_SESSION_EXECUTOR_BINDING_ENV] !== undefined ||
-			environment[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV] !== undefined ||
-			coreUid !== undefined ||
-			coreConversationKey !== undefined)
+		Object.keys(environment).some(
+			(key) =>
+				key.startsWith("AGENT_INFRA_CORE_") && environment[key] !== undefined,
+		) ||
+		(binding === "codex" &&
+			paseoSdk &&
+			(environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE !== undefined ||
+				environment[CODEX_SESSION_EXECUTOR_BINDING_ENV] !== undefined ||
+				environment[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV] !== undefined))
 	)
 		runtimeConfigurationInvalid();
-	if (coreUid !== undefined || coreConversationKey !== undefined) {
-		if (
-			!coreUid ||
-			!coreConversationKey ||
-			process.platform !== "linux" ||
-			codexIsolationMode !== "landlock"
-		)
-			runtimeConfigurationInvalid();
-	}
+	if (codexIsolationMode === "container-boundary")
+		await assertCodexContainerBoundaryCredentialFilesAbsent(
+			dataDirectory,
+			environment,
+		);
 	const sessionExecutorBinding =
 		codexIsolationMode === "session-executor"
 			? readCodexSessionExecutorBindingV1(environment, serviceToken)
@@ -671,21 +661,17 @@ export async function assembleRuntimeHost(
 						}
 					: undefined,
 	);
-	const connectionProfile = readConnectionClientProfile(
-		environment.AGENT_INFRA_RUNTIME_CONNECTION_PROFILE,
-	);
-	if (connectionProfile && binding !== "codex") runtimeConfigurationInvalid();
+	if (environment.AGENT_INFRA_RUNTIME_CONNECTION_PROFILE !== undefined)
+		runtimeConfigurationInvalid();
 	let connectionConsumer = await readRuntimeConnectionConsumerProfile(
 		environment.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE,
 		environment.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION,
 	);
-	if (connectionProfile && connectionConsumer !== undefined)
-		runtimeConfigurationInvalid();
 	const installationRevision =
 		environment.AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION;
 	const claudeSdk = binding === "claude" && paseoSdk;
 	const supportsProtectedStandardMcp =
-		binding === "codex" ||
+		(binding === "codex" && codexIsolationMode !== "container-boundary") ||
 		(binding === "claude" && !paseoSdk) ||
 		(binding === "acp" &&
 			environment.AGENT_INFRA_RUNTIME_ACP_MCP_BRIDGE === "verified-v1" &&
@@ -963,7 +949,7 @@ export async function assembleRuntimeHost(
 			logDiagnostic: (entry) => console.warn(JSON.stringify(entry)),
 		});
 		await legacyMigration?.apply(store);
-		if (!claudeSdk) {
+		if (!claudeSdk && codexIsolationMode !== "container-boundary") {
 			oauth = await prepareRuntimeOAuth({
 				environment,
 				dataDirectory,
@@ -1090,31 +1076,11 @@ export async function assembleRuntimeHost(
 						});
 					},
 					isolationMode: codexIsolationMode,
-					...(coreConversationKey ? { coreConversationKey } : {}),
 					...(sessionExecutor ? { sessionExecutor } : {}),
 					browserCapability: verifiedBrowserCapability,
 					...(skillDirectory ? { skillDirectory } : {}),
 					...(standardConnectionClient ? { standardConnectionClient } : {}),
 					...(dynamicConnectionClient ? { dynamicConnectionClient } : {}),
-					...(connectionProfile && installationRevision === undefined
-						? {
-								connectionClient: createIndependentConnectionClientInput({
-									dataDirectory,
-									profile: connectionProfile,
-									// The deployment profile is the only configured service
-									// authority; native input cannot choose another service.
-									authorizedService: {
-										serviceRef: connectionProfile.serviceRef,
-										issuer: connectionProfile.issuer,
-										resource: connectionProfile.resource,
-									},
-									// The committed Store is ready before Host startup
-									// recovery invokes native bootstrap.
-									resolveOriginalBinding: (reference) =>
-										store.resolveOriginalExecutionBinding(reference, Date.now),
-								}),
-							}
-						: {}),
 					authorizeExternalAction: async (action) => {
 						if (!assembledHost)
 							throw new RuntimeHostError(
@@ -1302,6 +1268,18 @@ export async function assembleRuntimeHost(
 			return closingDriver;
 		};
 		await sessionExecutor?.assertCurrent();
+		const signedScope =
+			codexIsolationMode === "container-boundary"
+				? environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE
+				: undefined;
+		const matchesRuntimeScope = (claims: {
+			agentId: string;
+			conversationId?: string;
+		}) =>
+			(!agentId || claims.agentId === agentId) &&
+			(!signedScope ||
+				(claims.conversationId !== undefined &&
+					signedScope === `${claims.agentId}:${claims.conversationId}`));
 		const rawValidateV4 =
 			runtimeWorkerId && activeConfiguration?.schemaVersion === 4
 				? createRuntimeExecutionGrantValidatorV4(
@@ -1316,7 +1294,7 @@ export async function assembleRuntimeHost(
 			? async (request: unknown) => {
 					const verified = await rawValidateV4(request);
 					if (
-						(agentId && verified.claims.agentId !== agentId) ||
+						!matchesRuntimeScope(verified.claims) ||
 						(templateValidation &&
 							(verified.claims.channelId !== "isolated-template-validation" ||
 								verified.claims.executionSource !== "eval"))
@@ -1437,7 +1415,7 @@ export async function assembleRuntimeHost(
 		const validateRecoveryV4 = rawValidateRecoveryV4
 			? async (request: unknown) => {
 					const verified = await rawValidateRecoveryV4(request);
-					if (agentId && verified.claims.agentId !== agentId)
+					if (!matchesRuntimeScope(verified.claims))
 						throw new RuntimeHostError(
 							"RUNTIME_GRANT_INVALID",
 							"Runtime authorization does not match this deployment",
@@ -1459,7 +1437,7 @@ export async function assembleRuntimeHost(
 		const validateV5 = rawValidateV5
 			? async (request: unknown) => {
 					const verified = await rawValidateV5(request);
-					if (agentId && verified.claims.agentId !== agentId)
+					if (!matchesRuntimeScope(verified.claims))
 						throw new RuntimeHostError(
 							"RUNTIME_GRANT_INVALID",
 							"Runtime authorization does not match this deployment",
@@ -1481,7 +1459,7 @@ export async function assembleRuntimeHost(
 		const validateRecoveryV5 = rawValidateRecoveryV5
 			? async (request: unknown) => {
 					const verified = await rawValidateRecoveryV5(request);
-					if (agentId && verified.claims.agentId !== agentId)
+					if (!matchesRuntimeScope(verified.claims))
 						throw new RuntimeHostError(
 							"RUNTIME_GRANT_INVALID",
 							"Runtime authorization does not match this deployment",
@@ -1501,7 +1479,7 @@ export async function assembleRuntimeHost(
 			? async (request: unknown) => {
 					const verified = await rawValidateV6(request);
 					if (
-						(agentId && verified.claims.agentId !== agentId) ||
+						!matchesRuntimeScope(verified.claims) ||
 						verified.request.configVersion !==
 							activeConfiguration?.configVersion
 					)
@@ -1514,11 +1492,6 @@ export async function assembleRuntimeHost(
 				}
 			: undefined;
 		const podUid = environment.AGENT_INFRA_RUNTIME_POD_UID;
-		if (
-			coreUid &&
-			(!(driver instanceof CodexRuntimeDriver) || !driver.liveCoreProcessId)
-		)
-			runtimeConfigurationInvalid();
 		const checkpointEvidence =
 			environment.AGENT_INFRA_RUNTIME_CHECKPOINT_RESTORE;
 		const checkpoint =
@@ -1723,15 +1696,6 @@ export async function assembleRuntimeHost(
 							environment.AGENT_INFRA_REGISTERED_SESSION_POD_UID,
 					}
 				: {}),
-			...(coreUid && driver instanceof CodexRuntimeDriver
-				? {
-						corePod: admittedCorePod(
-							serviceToken,
-							coreUid,
-							() => driver.liveCoreProcessId,
-						),
-					}
-				: {}),
 			browserCapability: () => browserCapabilityAssembly,
 			...(connectionConsumer ? { connectionConsumer } : {}),
 			...(readinessBinding
@@ -1743,7 +1707,7 @@ export async function assembleRuntimeHost(
 						verifyGrantV2: (grant: RuntimeExecutionGrantV2) => {
 							const verified = verifyV2(grant);
 							if (
-								(agentId && verified.claims.agentId !== agentId) ||
+								!matchesRuntimeScope(verified.claims) ||
 								(templateValidation &&
 									verified.claims.channelId !==
 										"isolated-template-validation") ||
@@ -1793,7 +1757,7 @@ export async function assembleRuntimeHost(
 			close,
 			verifyGrant: (grant: ExecutionGrantV1) => {
 				const verified = verify(grant);
-				if (agentId && verified.claims.agentId !== agentId) {
+				if (!matchesRuntimeScope(verified.claims)) {
 					throw new RuntimeHostError(
 						"RUNTIME_GRANT_INVALID",
 						"Execution Grant is invalid or does not authorize this request",
@@ -1845,8 +1809,13 @@ export async function closeRuntimeHost(
 
 async function startFromEnvironment() {
 	// First, before any protected material or child process (ADR-0051).
-	protectCredentialHolderProcessV1();
+	const protectedHolder = protectCredentialHolderProcessV1();
 	assertRuntimeProcessProtection();
+	if (
+		process.env.AGENT_INFRA_RUNTIME_ISOLATION_MODE === "container-boundary" &&
+		!protectedHolder
+	)
+		runtimeConfigurationInvalid();
 	const runtime = await assembleRuntimeHost(process.env);
 	let server: ReturnType<typeof startRuntimeHost>;
 	try {

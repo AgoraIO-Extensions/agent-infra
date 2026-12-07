@@ -11,7 +11,6 @@ import type {
 } from "./driver.js";
 import type { DynamicConnectionClientV1 } from "./dynamic-connection.js";
 import { openRuntimeMessagesTransport } from "./messages-model-transport.js";
-import { launchPaseoDaemon } from "./paseo-daemon.js";
 import {
 	createPaseoModelAuthorizer,
 	paseoModelRequest,
@@ -34,7 +33,6 @@ import {
 	PiRuntimeDriver,
 	type PiRuntimeDriverOptions,
 } from "./pi-runtime-driver.js";
-import { piNativeShellAvailable, piNativeShellToolName } from "./pi-shell.js";
 import { piWorkspaceToolNames } from "./pi-tools.js";
 import { assertProviderRegistration } from "./provider-registry.js";
 import type { NativeSessionOptions } from "./session-runtime-driver.js";
@@ -102,6 +100,8 @@ export function piNativeSkillArguments(
 }
 
 export async function openPiRuntime(options: PiRuntimeOptions) {
+	if (Boolean(options.paseoSdk) !== Boolean(options.paseoCompanion))
+		throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	if (options.paseoSdk)
 		assertProviderRegistration("pi", "paseo-sdk", "pi-paseo-sdk");
 	else assertProviderRegistration("pi", "paseo-derived", "pi-jsonl-rpc");
@@ -251,14 +251,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 						sdkSession.workspaceRead,
 					);
 				const config = join(directory, "config");
-				const shellAvailable =
-					!sdkSession &&
-					(await piNativeShellAvailable(join(directory, "workspace")));
-				const nativeToolNames = piWorkspaceToolNames.filter(
-					(name) =>
-						(name !== piNativeShellToolName || shellAvailable) &&
-						(name !== "powershell" || process.platform === "win32"),
-				);
+				const nativeToolNames = [...piWorkspaceToolNames];
 				await writePiConfiguration(
 					config,
 					option.model,
@@ -413,9 +406,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							await browser?.close();
 							throw error;
 						});
-						let daemon:
-							| Awaited<ReturnType<typeof launchPaseoDaemon>>
-							| undefined;
+						let daemon: Awaited<ReturnType<typeof openPiPodDaemon>> | undefined;
 						let transport: PaseoTransport | undefined;
 						const close = async () => {
 							try {
@@ -429,25 +420,18 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							}
 						};
 						try {
-							daemon = options.paseoCompanion
-								? await openPiPodDaemon({
-										sessionRef: session.runtimeSessionRef,
-										model: option.model,
-										effort: session.selection.reasoningLevel,
-										levels: option.reasoningLevels,
-										endpoint: modelProxy.modelAccess.endpoint,
-										proxyToken: modelProxy.modelAccess.credential,
-										...(browser ? { browser: browser.permit } : {}),
-										piSkills: Boolean(deploymentSkills?.folders.length),
-										piWorkspaceRead: workspaceRead,
-										piWorkspaceFiles: workspaceRead,
-									})
-								: await launchPaseoDaemon({
-										directory: session.directory,
-										cwd: session.cwd,
-										launch: await modelProxy.launchLocal(),
-										provider: "pi",
-									});
+							daemon = await openPiPodDaemon({
+								sessionRef: session.runtimeSessionRef,
+								model: option.model,
+								effort: session.selection.reasoningLevel,
+								levels: option.reasoningLevels,
+								endpoint: modelProxy.modelAccess.endpoint,
+								proxyToken: modelProxy.modelAccess.credential,
+								...(browser ? { browser: browser.permit } : {}),
+								piSkills: Boolean(deploymentSkills?.folders.length),
+								piWorkspaceRead: workspaceRead,
+								piWorkspaceFiles: workspaceRead,
+							});
 							const model = `configured/${option.model}`;
 							const { PaseoTransport } = await import("./paseo-transport.js");
 							transport = new PaseoTransport({
