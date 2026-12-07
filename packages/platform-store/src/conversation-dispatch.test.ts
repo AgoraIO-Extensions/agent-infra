@@ -14712,6 +14712,7 @@ describe("terminal original Turn control authority (#4266)", () => {
 				async function stageAfterDirectoryChange(
 					query: typeof request,
 					change: "revoked" | "unavailable",
+					waitAt: "conversation" | "audit" = "conversation",
 				) {
 					let current: "active" | typeof change = "active";
 					const reads: string[] = [];
@@ -14745,7 +14746,10 @@ describe("terminal original Turn control authority (#4266)", () => {
 						| undefined;
 					await client.begin(async (blocker) => {
 						const [owner] = await blocker`select pg_backend_pid() as pid`;
-						await blocker`select id from platform.conversations where id=${work.conversationId} for update`;
+						if (waitAt === "audit")
+							await blocker`lock table platform.audit_events in share mode`;
+						else
+							await blocker`select id from platform.conversations where id=${work.conversationId} for update`;
 						pending = readAuthorization.requestMetadataRecovery(query);
 						void pending.catch(() => undefined);
 						await expect
@@ -14753,12 +14757,15 @@ describe("terminal original Turn control authority (#4266)", () => {
 								async () =>
 									(
 										await client`select 1 from pg_stat_activity
-								where ${owner?.pid} = any(pg_blocking_pids(pid))`
+								where ${owner?.pid} = any(pg_blocking_pids(pid))
+								and query like ${waitAt === "audit" ? "%insert into platform.audit_events%" : "%from platform.conversations%for update%"}`
 									).length,
 								{ timeout: 2000, interval: 10 },
 							)
 							.toBeGreaterThan(0);
-						expect(reads).toEqual(["active"]);
+						expect(reads).toEqual(
+							waitAt === "audit" ? ["active", "active"] : ["active"],
+						);
 						current = change;
 					});
 					if (change === "unavailable")
@@ -14766,11 +14773,17 @@ describe("terminal original Turn control authority (#4266)", () => {
 							code: "unavailable",
 						});
 					else await expect(pending).resolves.toEqual({ outcome: "denied" });
-					expect(reads).toEqual(["active", change]);
+					expect(reads).toEqual(
+						waitAt === "audit"
+							? ["active", "active", change]
+							: ["active", change],
+					);
 					expect(await observeIntent()).toEqual(priorIntents);
 				}
 				await stageAfterDirectoryChange(request, "revoked");
 				await stageAfterDirectoryChange(request, "unavailable");
+				await stageAfterDirectoryChange(request, "revoked", "audit");
+				await stageAfterDirectoryChange(request, "unavailable", "audit");
 				expect((await stage()).outcome).toBe("scheduled");
 				await stageAfterDirectoryChange(request, "revoked");
 				await stageAfterDirectoryChange(request, "unavailable");

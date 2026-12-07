@@ -117,6 +117,8 @@ export async function refuseInvalidArchiveIntents(
 	`;
 }
 
+class ArchiveRecoveryReadChanged extends Error {}
+
 export async function stageArchiveRecovery(
 	tx: Transaction,
 	query: ConversationArchiveRecoveryQueryV1,
@@ -179,23 +181,29 @@ export async function stageArchiveRecovery(
 	)
 		return { outcome: "denied" };
 
-	// Reauthorize after all original task locks, before inspecting an idempotency result.
-	const current = await revalidateRead();
-	const currentBoundary = current?.taskBoundary;
-	if (
-		!current ||
-		!currentBoundary ||
-		current.agentId !== execution.agent_id ||
-		current.actorId !== principal.id ||
-		current.channelId !== execution.channel_id ||
-		current.authorizationRevision !== agent.authorization_revision ||
-		currentBoundary.principal.kind !== principal.kind ||
-		currentBoundary.principal.id !== principal.id ||
-		currentBoundary.agentId !== execution.agent_id ||
-		currentBoundary.channelId !== execution.channel_id ||
-		currentBoundary.agentAuthorizationRevision !== agent.authorization_revision
-	)
-		return { outcome: "denied" };
+	const currentReadBoundary = async () => {
+		const current = await revalidateRead();
+		const fresh = current?.taskBoundary;
+		if (
+			!current ||
+			!fresh ||
+			current.agentId !== execution.agent_id ||
+			current.actorId !== principal.id ||
+			current.channelId !== execution.channel_id ||
+			current.authorizationRevision !== agent.authorization_revision ||
+			fresh.principal.kind !== principal.kind ||
+			fresh.principal.id !== principal.id ||
+			fresh.agentId !== execution.agent_id ||
+			fresh.channelId !== execution.channel_id ||
+			fresh.agentAuthorizationRevision !== agent.authorization_revision
+		)
+			return undefined;
+		return fresh;
+	};
+	const authorizedOutcome = async (
+		result: ConversationArchiveRecoveryResultV1,
+	): Promise<ConversationArchiveRecoveryResultV1> =>
+		(await currentReadBoundary()) ? result : { outcome: "denied" };
 
 	const { failureRef, failureRevision, idempotencyKey } = query.purpose;
 	const id = `conversation.archive.recovery:${createHash("sha256")
@@ -213,13 +221,15 @@ export async function stageArchiveRecovery(
 		where id=${id} and scope_type=${archiveRecoveryScope} and operation=${archiveRecoveryOperation}
 	`;
 	if (prior) {
-		return prior.payload.itemId === original.id &&
-			prior.payload.failureRef === failureRef &&
-			prior.payload.failureRevision === failureRevision
-			? { outcome: "coalesced", recoveryRef: id }
-			: { outcome: "conflict" };
+		return authorizedOutcome(
+			prior.payload.itemId === original.id &&
+				prior.payload.failureRef === failureRef &&
+				prior.payload.failureRevision === failureRevision
+				? { outcome: "coalesced", recoveryRef: id }
+				: { outcome: "conflict" },
+		);
 	}
-	if (!writeEnabled) return { outcome: "not_applicable" };
+	if (!writeEnabled) return authorizedOutcome({ outcome: "not_applicable" });
 
 	const last = await readLatestArchive(
 		tx,
@@ -237,19 +247,21 @@ export async function stageArchiveRecovery(
 		!last ||
 		last.archive.status !== "unavailable"
 	)
-		return { outcome: "not_applicable" };
+		return authorizedOutcome({ outcome: "not_applicable" });
 	if (
 		last.archive.ref !== failureRef ||
 		last.archive.revision !== failureRevision
 	)
-		return { outcome: "conflict" };
+		return authorizedOutcome({ outcome: "conflict" });
 	const [activeIntent] = await tx`
 		select 1 from platform.outbox_items
 		where scope_type=${archiveRecoveryScope} and scope_id=${original.id}
 			and operation=${archiveRecoveryOperation} and status in ('pending','processing')
 		limit 1
 	`;
-	if (activeIntent) return { outcome: "conflict" };
+	if (activeIntent) return authorizedOutcome({ outcome: "conflict" });
+	const currentBoundary = await currentReadBoundary();
+	if (!currentBoundary) return { outcome: "denied" };
 	const payload = {
 		schemaVersion: 1,
 		readinessVersion: 2,
@@ -261,17 +273,28 @@ export async function stageArchiveRecovery(
 		failedOutboxFence: requireSafeCounter(original.delivery_fence),
 		boundary: { ...currentBoundary },
 	};
-	await tx`
-		insert into platform.outbox_items (id, scope_type, scope_id, operation, payload, trace_id, request_id)
-		values (${id},${archiveRecoveryScope},${original.id},${archiveRecoveryOperation},${tx.json(payload as unknown as Parameters<typeof tx.json>[0])},${original.trace_id},${original.request_id})
-	`;
-	await tx`
-		insert into platform.audit_events
-			(id, trace_id, actor_type, actor_id, action, target_type, target_id, outcome, request_id, agent_id, details)
-		values (${id},${original.trace_id},${principal.kind},${principal.id},${archiveRecoveryOperation},
-			'execution',${execution.execution_id},'succeeded',${original.request_id},${execution.agent_id},
-			${tx.json({ itemId: original.id, failureRef, failureRevision })})
-	`;
+	try {
+		await tx.savepoint(async (write) => {
+			await write`
+				insert into platform.outbox_items (id, scope_type, scope_id, operation, payload, trace_id, request_id)
+				values (${id},${archiveRecoveryScope},${original.id},${archiveRecoveryOperation},${write.json(payload as unknown as Parameters<typeof write.json>[0])},${original.trace_id},${original.request_id})
+			`;
+			await write`
+				insert into platform.audit_events
+					(id, trace_id, actor_type, actor_id, action, target_type, target_id, outcome, request_id, agent_id, details)
+				values (${id},${original.trace_id},${principal.kind},${principal.id},${archiveRecoveryOperation},
+					'execution',${execution.execution_id},'succeeded',${original.request_id},${execution.agent_id},
+					${write.json({ itemId: original.id, failureRef, failureRevision })})
+			`;
+			// Both inserts can wait. A stale decision rolls back the intent and its audit together.
+			if (!isDeepStrictEqual(await currentReadBoundary(), currentBoundary))
+				throw new ArchiveRecoveryReadChanged();
+		});
+	} catch (error) {
+		if (error instanceof ArchiveRecoveryReadChanged)
+			return { outcome: "denied" };
+		throw error;
+	}
 	return { outcome: "scheduled", recoveryRef: id };
 }
 
