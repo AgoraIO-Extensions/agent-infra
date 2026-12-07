@@ -1267,7 +1267,7 @@ async function assembleConnectionInstallReceiver(
 		// installation's Host copies erased. An unconfirmed revoke never gets here.
 		if (body.command === "revoke") await eraseRevokedInstallation(template);
 		const confirmed = await readbackOutcome(
-			body.command === "prepare" && receipt
+			receipt
 				? { ...readbackInput, purpose: "registration_result" }
 				: readbackInput,
 		);
@@ -1382,6 +1382,7 @@ async function assembleConnectionInstallReceiver(
 				},
 			},
 			authorizationExpiresAt: template.expiresAt,
+			manualInstallation: true,
 			...(machineFetch ? { fetch: machineFetch } : {}),
 			// §13.5.6: only the exception `exchange` phase publishes, with the
 			// dynamic publication its own confirm built from the pinned candidate.
@@ -1817,6 +1818,8 @@ async function assembleConnectionInstallReceiver(
 		if (
 			typeof principalId !== "string" ||
 			!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(principalId) ||
+			(body.descriptor.principalMapping.pinnedPrincipalId !== null &&
+				principalId !== body.descriptor.principalMapping.pinnedPrincipalId) ||
 			registration.registrationKey !== body.registrationKey ||
 			registration.clientId !== body.descriptor.clientId ||
 			registration.instanceId !== body.descriptor.instanceId ||
@@ -1927,6 +1930,9 @@ async function assembleConnectionInstallReceiver(
 			pinned.authorizationId !== body.template.authorizationId ||
 			pinned.descriptorDigest !== descriptorDigest ||
 			pinned.verified.registrationKey !== body.registrationKey ||
+			(body.descriptor.principalMapping.pinnedPrincipalId !== null &&
+				pinned.verified.principalId !==
+					body.descriptor.principalMapping.pinnedPrincipalId) ||
 			!isDeepStrictEqual(pinned.principal, body.template.principal) ||
 			!isDeepStrictEqual(pinned.reference, body.template.reference) ||
 			!isDeepStrictEqual(pinned.target, body.template.target)

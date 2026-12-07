@@ -643,7 +643,7 @@ export const ConnectionInstallReadbackPurposeV1Schema = z.enum([
 	"supply",
 	"supply_delivery",
 	"command",
-	/** Return a verified result of the original prepare; never authorizes registration. */
+	/** Return a verified receipt from a sent prepare or original-key status GET. */
 	"registration_result",
 	/**
 	 * §13.5.6 已提交许可读取: a currently approved Execution of the same

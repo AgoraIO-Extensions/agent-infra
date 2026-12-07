@@ -45,6 +45,7 @@ import { connectionCredentialAssociationUsableSqlV2 } from "./connection-manual-
 import {
 	connectionEmployeePinAllowsInstallationSql,
 	connectionManualExceptionLiveV1,
+	connectionReauthorizationScopeSql,
 	lockEmployeeConnectionPins,
 } from "./connection-principal-pin-rules.js";
 
@@ -152,6 +153,7 @@ export async function readLockedManualConsumers(
 	agentId: string,
 	revision: number,
 	authorizationId: string,
+	options: { readonly currentRegistrationsOnly?: boolean } = {},
 ) {
 	const lock = JSON.stringify([
 		"connection-manual-consumer",
@@ -161,6 +163,14 @@ export async function readLockedManualConsumers(
 	await tx.execute(
 		sql`select pg_advisory_xact_lock(hashtextextended(${lock}, 0))`,
 	);
+	const registered = sql`
+		select consumer_id from platform.connection_manual_installations
+		where agent_id=${agentId} and association_revision=${revision}
+			and authorization_id<>${authorizationId} and consumer_id is not null`;
+	if (options.currentRegistrationsOnly) {
+		const rows = await tx.execute(registered);
+		return rows.map(({ consumer_id }) => consumer_id as string);
+	}
 	const locked = await lockHistoricalReceiptSources(
 		tx,
 		sql`
@@ -170,8 +180,7 @@ export async function readLockedManualConsumers(
 		where m.agent_id=${agentId} and m.association_revision=${revision} and m.authorization_id<>${authorizationId}`,
 	);
 	const rows = await tx.execute(sql`
-		select consumer_id from platform.connection_manual_installations
-		where agent_id=${agentId} and association_revision=${revision} and authorization_id<>${authorizationId} and consumer_id is not null
+		${registered}
 		union select case when ${trustedHistoricalReceipt(sql`r.evidence`, locked)}
 			then r.evidence->>'consumerId' end
 		from platform.connection_historical_revocation_receipts r
@@ -389,10 +398,11 @@ export async function createConnectionManualInstallationV1(
 		unavailable();
 	// After `notAfter` the exception accepts no new installation (§13.5.1 item 8).
 	await lockEmployeeConnectionPins(tx, record.principal.id);
-	const [exception] = await tx.execute(
-		sql`select ${connectionManualExceptionLiveV1(policy)} as live,
-			${connectionEmployeePinAllowsInstallationSql(record.principal.id, policy)} as eligible`,
-	);
+	const [exception] = await tx.execute(sql`
+		select scope::text, ${connectionManualExceptionLiveV1(policy)} as live,
+			${connectionEmployeePinAllowsInstallationSql(sql`${record.principal.id}`, sql`scope`, policy)} as eligible
+		from (select ${connectionReauthorizationScopeSql(record.principal.id, policy)} as scope) entry
+	`);
 	if (exception?.live !== true)
 		throw new ConnectionInstallationErrorV1("denied");
 	if (exception.eligible !== true)
@@ -409,10 +419,11 @@ export async function createConnectionManualInstallationV1(
 	`);
 	await tx.execute(sql`
 		insert into platform.connection_manual_installations
-			(authorization_id, agent_id, user_id, execution_id, association_revision, connection_agent_id, preparation)
+			(authorization_id, agent_id, user_id, execution_id, association_revision, connection_agent_id, preparation, reauthorization)
 		values (${record.authorizationId}, ${record.reference.agentId}, ${record.principal.id},
 			${record.reference.executionId}, ${preparation.association.revision},
-			${preparation.association.connectionAgentId}, ${JSON.stringify(preparation)}::jsonb)
+			${preparation.association.connectionAgentId}, ${JSON.stringify(preparation)}::jsonb,
+			${exception.scope as string | null}::jsonb)
 	`);
 	await tx.execute(sql`
 		insert into platform.connection_installation_commands
