@@ -70,40 +70,41 @@ const wrappers = new Set([
 ]);
 const prefixes = new Set(["env", "command", "exec", "nohup", "time", "sudo"]);
 
-// stripPrefixes() drops the assignments and wrappers in front of a command,
-// collecting the assignments: they set the environment of that command only.
-function stripPrefixes(words, env = {}) {
+function stripPrefixes(words) {
 	let rest = [...words];
 	while (rest.length > 0) {
-		const assignment = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s.exec(rest[0]);
-		if (assignment) {
-			env[assignment[1]] = assignment[2];
-			rest = rest.slice(1);
-		} else if (prefixes.has(rest[0])) rest = rest.slice(1);
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rest[0])) rest = rest.slice(1);
+		else if (prefixes.has(rest[0])) rest = rest.slice(1);
 		else break;
 	}
 	return rest;
 }
 
-// commandsWithEnv() is simpleCommands() with the variables assigned in front
-// of each command; a wrapped `sh -c` script inherits its wrapper's.
-export function commandsWithEnv(text, depth = 0, outer = {}) {
+// shellCommands() lists the simple commands of a command line in order. A
+// script run through `sh -c` is unwrapped; its commands carry a `scope` with
+// one entry per enclosing `sh -c`, so a caller can keep, for example, a `cd`
+// inside that shell from applying to the commands after it.
+export function shellCommands(text, scope = [], counter = { next: 1 }) {
 	const commands = [];
 	let words = [];
 	const flush = () => {
-		const env = { ...outer };
-		const argv = stripPrefixes(words, env);
+		const argv = stripPrefixes(words);
 		words = [];
 		if (argv.length === 0) return;
 		const shell = argv[0].split("/").at(-1);
 		const flag = argv.findIndex((word) => /^-[a-z]*c[a-z]*$/.test(word));
-		if (wrappers.has(argv[0]) || wrappers.has(shell)) {
-			if (flag > 0 && argv[flag + 1] !== undefined && depth < 3) {
-				commands.push(...commandsWithEnv(argv[flag + 1], depth + 1, env));
-				return;
-			}
+		if (
+			(wrappers.has(argv[0]) || wrappers.has(shell)) &&
+			flag > 0 &&
+			argv[flag + 1] !== undefined &&
+			scope.length < 3
+		) {
+			const nested = [...scope, counter.next];
+			counter.next += 1;
+			commands.push(...shellCommands(argv[flag + 1], nested, counter));
+			return;
 		}
-		commands.push({ argv, env });
+		commands.push({ argv, scope });
 	};
 	for (const token of lex(text)) {
 		if (token.op) flush();
@@ -114,7 +115,7 @@ export function commandsWithEnv(text, depth = 0, outer = {}) {
 }
 
 export function simpleCommands(text) {
-	return commandsWithEnv(text).map((command) => command.argv);
+	return shellCommands(text).map((command) => command.argv);
 }
 
 export function optionValues(argv, names) {

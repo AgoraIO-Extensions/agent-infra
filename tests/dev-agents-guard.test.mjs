@@ -11,10 +11,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { evaluate, isDeployWorkflow } from "../scripts/dev-agents/guard.mjs";
-import {
-	commandsWithEnv,
-	simpleCommands,
-} from "../scripts/dev-agents/shell.mjs";
+import { shellCommands, simpleCommands } from "../scripts/dev-agents/shell.mjs";
 
 const bash = (command, agent_type) => ({
 	tool_name: "Bash",
@@ -41,14 +38,15 @@ test("shell reading splits chains and unwraps sh -c", () => {
 	assert.deepEqual(simpleCommands(`git commit -m 'docs: a && b'`), [
 		["git", "commit", "-m", "docs: a && b"],
 	]);
-	// Assignments in front of a command set that command's environment only;
-	// a wrapped script inherits its wrapper's.
+	// Each unwrapped `sh -c` script gets its own scope.
 	assert.deepEqual(
-		commandsWithEnv(`A=1 env B=2 node x && C=3 true; A=4 bash -c "D=5 node y"`),
+		shellCommands(`cd a && bash -c "cd b && node x"; sh -c 'node y' && node z`),
 		[
-			{ argv: ["node", "x"], env: { A: "1", B: "2" } },
-			{ argv: ["true"], env: { C: "3" } },
-			{ argv: ["node", "y"], env: { A: "4", D: "5" } },
+			{ argv: ["cd", "a"], scope: [] },
+			{ argv: ["cd", "b"], scope: [1] },
+			{ argv: ["node", "x"], scope: [1] },
+			{ argv: ["node", "y"], scope: [2] },
+			{ argv: ["node", "z"], scope: [] },
 		],
 	);
 });
@@ -304,60 +302,49 @@ test("shared state is written only by the state.mjs the hooks run", async () => 
 		const at = (cwd, command) => ({ ...bash(command), cwd });
 		const notify =
 			"node scripts/dev-agents/state.mjs notify 4666 'PR 已通过' --from x";
+		const stalePath = /不能写共享状态目录/;
+		const unknown = /无法静态判断/;
 
 		const reason = await evaluate(at(stale, notify));
-		assert.match(reason, /不能写共享状态目录/);
+		assert.match(reason, stalePath);
 		assert.ok(reason.includes(staleScript), reason);
 		assert.ok(reason.includes(own), reason);
-		assert.match(
-			await evaluate(at(root, `node ${staleScript} inbox --session x`)),
-			/不能写共享状态目录/,
-		);
-		assert.match(
-			await evaluate(at(root, `cd stale && ${notify}`)),
-			/不能写共享状态目录/,
-		);
-		// From inside the scripts folder the file name alone is the same copy.
-		assert.match(
-			await evaluate(
-				at(join(stale, "scripts", "dev-agents"), "node state.mjs inbox"),
-			),
-			/不能写共享状态目录/,
-		);
-		assert.match(
-			await evaluate(
-				at(root, "cd stale/scripts/dev-agents && node ./state.mjs inbox"),
-			),
-			/不能写共享状态目录/,
-		);
-		// Only a non-empty state directory set on this very call is exempt: the
-		// name in the text, or an assignment for another command, is not.
-		const denied = /不能写共享状态目录/;
-		for (const command of [
-			`node scripts/dev-agents/state.mjs notify 4666 '设 DEV_AGENTS_STATE_DIR=/tmp/x 后重跑' --from x`,
-			`DEV_AGENTS_STATE_DIR=${root}/s true && ${notify}`,
-			`DEV_AGENTS_STATE_DIR= ${notify}`,
+		for (const [cwd, command] of [
+			[root, `node ${staleScript} inbox --session x`],
+			[root, `cd stale && ${notify}`],
+			// From inside the scripts folder the file name alone is the same copy.
+			[join(stale, "scripts", "dev-agents"), "node state.mjs inbox"],
+			[root, "cd stale/scripts/dev-agents && node ./state.mjs inbox"],
+			// A Node option with its own value is not the script.
+			[stale, `node --require ./preload.cjs ${notify.slice(5)}`],
+			// A nested shell's cd does not move the commands after it.
+			[stale, `bash -c 'cd ${root}' && ${notify}`],
+			[stale, `sh -c "cd ${same}"; ${notify}`],
+			// A state directory set for the call does not exempt an old copy.
+			[stale, `DEV_AGENTS_STATE_DIR=${root}/s ${notify}`],
+			[stale, `export DEV_AGENTS_STATE_DIR=${root}/s && ${notify}`],
 		])
-			assert.match(await evaluate(at(stale, command)), denied, command);
+			assert.match(await evaluate(at(cwd, command)), stalePath, command);
+		// Where the path cannot be read from the command, it is refused.
+		for (const [cwd, command] of [
+			[stale, "node $REPO/scripts/dev-agents/state.mjs inbox"],
+			[root, `(cd stale && ${notify})`],
+			[root, `cd - && ${notify}`],
+			[root, `pushd stale && ${notify}`],
+		])
+			assert.match(await evaluate(at(cwd, command)), unknown, command);
 
-		assert.equal(await evaluate(at(same, notify)), null);
-		assert.equal(await evaluate(at(stale, `cd ${same} && ${notify}`)), null);
-		assert.equal(await evaluate(at(stale, `node ${own} renew`)), null);
-		assert.equal(
-			await evaluate(at(stale, `DEV_AGENTS_STATE_DIR=${root}/s ${notify}`)),
-			null,
-		);
-		assert.equal(
-			await evaluate(
-				at(stale, `env DEV_AGENTS_STATE_DIR=${root}/s bash -c "${notify}"`),
-			),
-			null,
-		);
-		assert.equal(await evaluate(at(root, notify)), null);
-		assert.equal(
-			await evaluate(at(stale, "node --test tests/dev-agents-state.test.mjs")),
-			null,
-		);
+		for (const [cwd, command] of [
+			[same, notify],
+			[stale, `cd ${same} && ${notify}`],
+			[stale, `bash -c "cd ${same} && ${notify}"`],
+			[stale, `node ${own} renew`],
+			[stale, `(cd ${root} && node ${own} inbox)`],
+			[stale, `node --require ./preload.cjs ${own} inbox`],
+			[root, notify],
+			[stale, "node --test tests/dev-agents-state.test.mjs"],
+		])
+			assert.equal(await evaluate(at(cwd, command)), null, command);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

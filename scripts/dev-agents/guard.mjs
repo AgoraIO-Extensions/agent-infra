@@ -6,7 +6,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { commandsWithEnv, hasFlag, optionValues } from "./shell.mjs";
+import { hasFlag, optionValues, shellCommands } from "./shell.mjs";
 
 const STATE_SCRIPT = /\/scripts\/dev-agents\/state\.mjs$/;
 const OWN_STATE = fileURLToPath(new URL("./state.mjs", import.meta.url));
@@ -270,20 +270,46 @@ function codexRule(argv) {
 // A main session runs state.mjs from its own checkout, which can be behind
 // main for hours; the shared state directory is written only by the copy the
 // hooks run, so a fix there applies to every session as soon as it lands.
-function stateCopyRule(argv, env, cwd) {
-	// A test or a dev copy pointed at its own state directory is not shared.
-	if (env.DEV_AGENTS_STATE_DIR) return null;
-	const script = argv.slice(1).find((word) => !word.startsWith("-"));
-	if (!script) return null;
-	const path = resolve(cwd, script.replace(/^~(?=\/|$)/, homedir()));
-	if (!STATE_SCRIPT.test(path)) return null;
-	try {
-		if (realpathSync(path) === realpathSync(OWN_STATE)) return null;
-		if (readFileSync(path).equals(readFileSync(OWN_STATE))) return null;
-	} catch {
-		return null;
+// The rule reads the command statically: a state.mjs path it cannot pin down
+// (a variable, or a working directory after a `( … )` subshell, `pushd` or
+// `cd -`) is refused rather than guessed, and the hook's own absolute path is
+// always accepted.
+const STATE_NAME = /(^|\/)state\.mjs$/;
+const UNKNOWN_DIR = Symbol("unknown working directory");
+
+function stateCopyRule(argv, cwd) {
+	for (const raw of argv.slice(1)) {
+		const word = raw.replace(/^[({]+|[)};]+$/g, "");
+		if (!STATE_NAME.test(word)) continue;
+		if (/[$`]/.test(word)) return unknownStateReason();
+		const expanded = word.replace(/^~(?=\/|$)/, homedir());
+		const absolute = expanded.startsWith("/");
+		if (!absolute && cwd === UNKNOWN_DIR) return unknownStateReason();
+		const path = absolute ? expanded : resolve(cwd, expanded);
+		if (!STATE_SCRIPT.test(path)) continue;
+		try {
+			if (realpathSync(path) === realpathSync(OWN_STATE)) continue;
+			if (readFileSync(path).equals(readFileSync(OWN_STATE))) continue;
+		} catch {
+			// No such file: node fails on it without touching shared state.
+			continue;
+		}
+		return `${path} 与 hook 所用的 state.mjs 不同，不能写共享状态目录。把命令里的 state.mjs 换成 ${OWN_STATE}，其余参数不变，重新执行。`;
 	}
-	return `${path} 与 hook 所用的 state.mjs 不同，不能写共享状态目录。把命令里的 state.mjs 换成 ${OWN_STATE}，其余参数不变，重新执行。`;
+	return null;
+}
+
+const unknownStateReason = () =>
+	`命令里 state.mjs 的位置取决于 hook 无法静态判断的 shell 写法（变量、\`( … )\` 子 shell、pushd 或 cd -），不能确认用的是哪份副本。改用 ${OWN_STATE} 的绝对路径重新执行。`;
+
+// The working directory after a `cd`: unknown when it cannot be read from
+// the command itself.
+function changeDirectory(cwd, argv) {
+	const target = argv[1];
+	if (target === undefined) return homedir();
+	if (cwd === UNKNOWN_DIR || target === "-" || /[$`]/.test(target))
+		return UNKNOWN_DIR;
+	return resolve(cwd, target.replace(/^~(?=\/|$)/, homedir()));
 }
 
 export function spawnRule(input) {
@@ -305,13 +331,21 @@ export async function evaluate(payload, context = {}) {
 		typeof payload?.agent_type === "string" ? payload.agent_type : "";
 	if (/spawn_agent$/.test(tool)) return spawnRule(input);
 	if (tool !== "Bash" || typeof input.command !== "string") return null;
-	let cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
-	for (const { argv, env } of commandsWithEnv(input.command)) {
+	// Each nested `sh -c` starts in its parent's working directory, and its
+	// `cd` stays inside it.
+	const cwds = new Map([
+		["", typeof payload?.cwd === "string" ? payload.cwd : process.cwd()],
+	]);
+	for (const { argv, scope } of shellCommands(input.command)) {
+		const key = scope.join("/");
+		if (!cwds.has(key)) cwds.set(key, cwds.get(scope.slice(0, -1).join("/")));
 		const program = argv[0].split("/").at(-1);
 		let reason = null;
-		if (program === "cd" && argv[1])
-			cwd = resolve(cwd, argv[1].replace(/^~(?=\/|$)/, homedir()));
-		else if (program === "node") reason = stateCopyRule(argv, env, cwd);
+		if (/^[({]/.test(argv[0]) || ["pushd", "popd"].includes(program))
+			cwds.set(key, UNKNOWN_DIR);
+		if (program === "cd") cwds.set(key, changeDirectory(cwds.get(key), argv));
+		else if (program === "node" || program === "(node")
+			reason = stateCopyRule(argv, cwds.get(key));
 		else if (program === "git") reason = gitRule(argv);
 		else if (program === "gh") reason = await ghRule(argv, actor, context);
 		else if (program === "helm") reason = helmRule(argv, actor);
