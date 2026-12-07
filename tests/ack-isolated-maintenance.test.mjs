@@ -1345,8 +1345,19 @@ const preflightFailures = {
 		expected: "TEMPLATE_POD_READINESS_FAILED",
 	},
 	"preflight-measurement": {
-		stderr: "TEMPLATE_PREFLIGHT_FAILED\n",
-		expected: "TEMPLATE_PREFLIGHT_FAILED",
+		stderr: "CAPACITY_MEASUREMENT_INVALID\n",
+		expected: "CAPACITY_MEASUREMENT_INVALID",
+	},
+	"preflight-runner-failure": {
+		stderr:
+			JSON.stringify({
+				status: "failed",
+				code: "TEMPLATE_REAL_MODEL_PREFLIGHT_FAILED",
+				stage: "actual-runtime-submit",
+				lastHttpStatus: 503,
+				lastProtocolCode: "RUNTIME_EXECUTION_FAILED",
+				errorName: "Error",
+			}) + "\nTEMPLATE_PREFLIGHT_FAILED\n",
 	},
 	"preflight-cleanup": {
 		stderr: "PREFLIGHT_CLEANUP_FAILED\n",
