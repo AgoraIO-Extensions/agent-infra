@@ -430,8 +430,17 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 	) => {
 		const executor = mode === "session-executor";
 		const kindNamespace = executor ? `${namespace}-tools` : namespace;
+		// v0.153 compacts with the previous model when catalog comp_hash changes.
+		// Each suite keeps its own signed Session and normal model admission.
+		const executorSessions = [
+			{
+				conversationId: "session-kind-executor-tools",
+				suite: "shell-and-patch",
+			},
+			{ conversationId: "session-kind-executor-code-mode", suite: "code-mode" },
+		] as const;
 		const sessionIds = executor
-			? ["session-kind-executor-tools"]
+			? executorSessions.map(({ conversationId }) => conversationId)
 			: ["session-kind-a", "session-kind-b"];
 		const { agentId, principalId, workerId, grantIssuer, grantKeyId } = executor
 			? fileBridgeProbeRuntimeIdentity
@@ -611,8 +620,10 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 				await seedSessionSandboxFixture(sql, sessionId);
 			}
 			await sql`insert into platform.agents (id, current_configuration_revision, authorization_revision) values (${agentId}, 1, 'kind')`;
-			for (const sessionId of sessionIds)
-				await sql`insert into platform.agent_owners (agent_id, owner_id, created_at) values (${agentId}, ${principalId ?? `actor-${sessionId}`}, now())`;
+			for (const ownerId of new Set(
+				sessionIds.map((id) => principalId ?? `actor-${id}`),
+			))
+				await sql`insert into platform.agent_owners (agent_id, owner_id, created_at) values (${agentId}, ${ownerId}, now())`;
 			await sql`insert into platform.agent_applications (id, agent_id, applicant_id, name, description, status, trace_id, request_id, submitted_at, management_revision, approval_revision, desired_state, service_availability, workload_revision, fence) values ('application-kind', ${agentId}, 'kind-user', 'Kind Agent', 'Test', 'available', 'trace', 'request', now(), 1, 1, 'running', 'ready', 1, 1)`;
 			await sql`insert into platform.agent_configuration_revisions (agent_id, revision, source_reference, created_at, configuration) values (${agentId}, 1, 'kind', now(), ${sql.json(configuration)})`;
 			await sql`insert into platform.workload_reconciliations (agent_id, revision, state, next_attempt_at) values (${agentId}, 1, ${sql.json(state)}, now() + interval '1 hour')`;
@@ -885,8 +896,12 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 				}
 				throw error;
 			});
-			if (proof) {
-				const [row] = readyRows;
+			const sessionEvidence = [];
+			for (const { conversationId, suite } of proof ? executorSessions : []) {
+				assert(proof);
+				const row = readyRows.find(
+					(candidate) => candidate.conversation_id === conversationId,
+				);
 				assert(row);
 				const pod = await client.read<V1Pod>("Pod", row.resource_name);
 				assert(pod?.metadata?.uid && pod.spec);
@@ -982,7 +997,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					controllerNamespaces.push(hostNamespace);
 					runnerNamespaces.push(runnerNamespace);
 				}
-				const peerName = "executor-tool-peer";
+				const peerName = `executor-tool-peer-${suite}`;
 				const peerDigest = process.env.WORKLOAD_KIND_IMAGE_A;
 				assert(peerDigest);
 				await client.create({
@@ -1003,7 +1018,10 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 							},
 						],
 						volumes: [
-							{ name: "tmp", emptyDir: { medium: "Memory", sizeLimit: "8Mi" } },
+							{
+								name: "tmp",
+								emptyDir: { medium: "Memory", sizeLimit: "8Mi" },
+							},
 						],
 					},
 				});
@@ -1069,6 +1087,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 				assert(controllerPidNamespace && runnerPidNamespace);
 				const controllerCanary = await proof.model(
 					row.resource_name,
+					suite,
 					controllerPidNamespace,
 					runnerPidNamespace,
 				);
@@ -1096,6 +1115,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					);
 				const modes = await verifyKindExecutorNativeTools({
 					conversationId: row.conversation_id,
+					suite,
 					privateKey: keys.privateKey,
 					host,
 					observedModelRequests: async () =>
@@ -1134,16 +1154,18 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 				});
 				const syntheticProcessIsolation = Object.fromEntries(
 					await Promise.all(
-						["shell", "code-mode"].map(async (tool) => [
-							tool,
-							parseExecutorProcessIsolation(
-								await runIn(
-									"codex-session-executor",
-									'process.stdout.write(require("node:fs").readFileSync(process.argv[1], "utf8"));',
-									`${binding.workspaceRoot}/native-${tool}-process-isolation`,
+						modes
+							.filter((tool) => tool === "shell" || tool === "code-mode")
+							.map(async (tool) => [
+								tool,
+								parseExecutorProcessIsolation(
+									await runIn(
+										"codex-session-executor",
+										'process.stdout.write(require("node:fs").readFileSync(process.argv[1], "utf8"));',
+										`${binding.workspaceRoot}/native-${tool}-process-isolation`,
+									),
 								),
-							),
-						]),
+							]),
 					),
 				);
 				for (const marker of [
@@ -1196,21 +1218,30 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 						controllerCanary.pid,
 					),
 				).toBe(controllerCanary.identity);
+				sessionEvidence.push({
+					conversationId,
+					podUid: pod.metadata.uid,
+					pidNamespaces: "separate",
+					mountNamespaces: "separate",
+					workspace: "exact-subpath",
+					checks: modes,
+					syntheticProcessIsolation,
+				});
+			}
+			if (proof) {
+				expect(new Set(sessionEvidence.map(({ podUid }) => podUid)).size).toBe(
+					executorSessions.length,
+				);
 				await writeFile(
 					`${evidenceDirectory}/codex-session-executor-native-tools.json`,
 					`${JSON.stringify(
 						{
-							schemaVersion: 1,
+							schemaVersion: 2,
 							sourceCommit: process.env.WORKLOAD_SOURCE_COMMIT,
 							imageDigest,
 							mode,
 							environment: "kind",
-							podUid: pod.metadata.uid,
-							pidNamespaces: "separate",
-							mountNamespaces: "separate",
-							workspace: "exact-subpath",
-							checks: modes,
-							syntheticProcessIsolation,
+							sessions: sessionEvidence,
 						},
 						null,
 						2,

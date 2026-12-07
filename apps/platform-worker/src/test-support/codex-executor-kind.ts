@@ -57,13 +57,20 @@ const toolCases = [
 	},
 ] as const;
 type ToolProbe = (typeof toolCases)[number]["mode"];
+type ToolSuite = "shell-and-patch" | "code-mode";
+
+function casesForSuite(suite: ToolSuite) {
+	return toolCases.filter(
+		({ mode }) => (mode === "code-mode") === (suite === "code-mode"),
+	);
+}
 
 // The provider runs only on the harness Pod loopback and returns fixed synthetic turns.
 // It never prints prompts, headers, tool output, or the inherited environment.
-const toolModel = (processProbe: string) => String.raw`
+const toolModel = (suite: ToolSuite, processProbe: string) => String.raw`
 const { createServer } = require('node:http');
 const { gunzipSync, zstdDecompressSync } = require('node:zlib');
-const cases = ${JSON.stringify(toolCases.map(({ mode, model }) => ({ mode, model })))};
+const cases = ${JSON.stringify(casesForSuite(suite).map(({ mode, model }) => ({ mode, model })))};
 const controls = ${JSON.stringify(executorToolCanaries)};
 const processProbe = ${JSON.stringify(processProbe)};
 const events = (response, item, index) => {
@@ -173,6 +180,7 @@ export function kindExecutorConnection(kubeArgs: string[], namespace: string) {
 	return {
 		async model(
 			pod: string,
+			suite: ToolSuite,
 			controllerNamespace: string,
 			runnerNamespace: string,
 		) {
@@ -202,6 +210,7 @@ export function kindExecutorConnection(kubeArgs: string[], namespace: string) {
 					"node",
 					"-e",
 					toolModel(
+						suite,
 						executorCanaryCommand({
 							controller: { pid, namespace, startTick },
 							runnerNamespace,
@@ -252,17 +261,19 @@ export function kindExecutorConnection(kubeArgs: string[], namespace: string) {
 
 export async function verifyKindExecutorNativeTools(options: {
 	readonly conversationId: string;
+	readonly suite: ToolSuite;
 	readonly host: (path: string, body: unknown) => Promise<Response>;
 	readonly workspace: (filename: string) => Promise<string>;
 	readonly runnerObserved: (mode: ToolProbe) => Promise<boolean>;
 	readonly observedModelRequests: () => Promise<number>;
 	readonly privateKey: KeyObject;
 }) {
+	const cases = casesForSuite(options.suite);
 	let hostSessionRef: string | null = null;
 	for (const [
 		index,
 		{ mode, toolId, phase, modelOptionId },
-	] of toolCases.entries()) {
+	] of cases.entries()) {
 		const submitted = await signedSubmitTurnV4({
 			contracts,
 			privateKey: options.privateKey,
@@ -338,5 +349,5 @@ export async function verifyKindExecutorNativeTools(options: {
 		);
 		assert.equal(await options.observedModelRequests(), (index + 1) * 2, mode);
 	}
-	return toolCases.map(({ mode }) => mode);
+	return cases.map(({ mode }) => mode);
 }

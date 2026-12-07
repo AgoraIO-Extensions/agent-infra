@@ -12,9 +12,12 @@ function fixture(
 		owner?: string;
 		outside?: string;
 		runner?: boolean;
+		suite?: "shell-and-patch" | "code-mode";
 	} = {},
 ) {
 	const { privateKey } = generateKeyPairSync("ed25519");
+	const suite = options.suite ?? "shell-and-patch";
+	const conversationId = `fixture-tool-session-${suite}`;
 	let modelRequests = 0;
 	const hostSessionRef = "fixture-host-session";
 	const host = vi.fn(async (path: string, body: unknown) => {
@@ -73,7 +76,8 @@ function fixture(
 		host,
 		run: () =>
 			verifyKindExecutorNativeTools({
-				conversationId: "fixture-tool-session",
+				conversationId,
+				suite,
 				privateKey,
 				host,
 				observedModelRequests: async () => modelRequests,
@@ -86,25 +90,36 @@ function fixture(
 	};
 }
 
-it("accepts V4 responses and requires both matching owner bytes and absent outside effects", async () => {
-	const { host, run } = fixture();
-	await expect(run()).resolves.toEqual([
-		"shell",
-		"patch",
-		"patch-denied",
-		"code-mode",
-	]);
-	expect(host).toHaveBeenCalledTimes(8);
-	expect(
-		host.mock.calls
+it.each([
+	{
+		suite: "shell-and-patch",
+		modes: ["shell", "patch", "patch-denied"],
+		selections: ["default", "patch", "patch"],
+	},
+	{ suite: "code-mode", modes: ["code-mode"], selections: ["code-mode"] },
+] as const)(
+	"uses an independent signed Session and preserves V4 tool and workspace checks for $suite",
+	async ({ suite, modes, selections }) => {
+		const { host, run } = fixture({ suite });
+		await expect(run()).resolves.toEqual(modes);
+		expect(host).toHaveBeenCalledTimes(modes.length * 2);
+		const submissions = host.mock.calls
 			.filter(([path]) => path === "v4/turns")
 			.map(
 				([, body]) =>
-					RuntimeSubmitTurnTransportV4Schema.parse(body).businessRequest
-						.selection?.modelOptionId,
-			),
-	).toEqual(["default", "patch", "patch", "code-mode"]);
-});
+					RuntimeSubmitTurnTransportV4Schema.parse(body).businessRequest,
+			);
+		expect(submissions.map(({ conversationId }) => conversationId)).toEqual(
+			modes.map(() => `fixture-tool-session-${suite}`),
+		);
+		expect(submissions.map(({ hostSessionRef }) => hostSessionRef)).toEqual(
+			modes.map((_, index) => (index === 0 ? null : "fixture-host-session")),
+		);
+		expect(
+			submissions.map(({ selection }) => selection?.modelOptionId),
+		).toEqual(selections);
+	},
+);
 
 it("rejects a legacy response envelope before reading events", async () => {
 	const { host, run } = fixture({ responseVersion: 2 });

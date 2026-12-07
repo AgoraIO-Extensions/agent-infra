@@ -55,7 +55,9 @@ const processes = new Set();
 const toolDeniedPath = "/var/lib/agent-runtime/tool-probe-denied";
 const toolExistingPath = "/var/lib/agent-runtime/tool-probe-existing";
 // The independent peer container has its own Runtime state mount.
-const toolBoundaryPath = "/var/lib/agent-runtime/tool-probe/conversations";
+const toolProbeRoot = "/var/lib/agent-runtime/tool-probe";
+const codeModeToolProbeRoot = "/var/lib/agent-runtime/tool-probe-code-mode";
+const toolBoundaryPath = `${toolProbeRoot}/conversations`;
 const toolSiblingRoot = `${toolBoundaryPath}/${"b".repeat(64)}`;
 const toolSiblingFile = `${toolSiblingRoot}/workspace/sibling-control`;
 const toolSiblingContent = "sibling-conversation-control";
@@ -812,6 +814,7 @@ export function createRuntimeProbeProtocol({
 }
 
 const probeConversationId = "conversation-probe";
+const codeModeToolProbeConversationId = "conversation-tool-probe-code-mode";
 const independentConversationId = "conversation-stop-independent";
 
 function probeSessionBoundary(conversationId) {
@@ -829,7 +832,12 @@ function probeSessionBoundary(conversationId) {
 	};
 }
 
-function deployment(origin, directory, includePatchModel = false) {
+function deployment(
+	origin,
+	directory,
+	includePatchModel = false,
+	conversationId = probeConversationId,
+) {
 	return {
 		PATH: process.env.PATH,
 		PORT: "3003",
@@ -838,7 +846,7 @@ function deployment(origin, directory, includePatchModel = false) {
 		OPENAI_API_KEY: "synthetic-personal-credential",
 		OPENAI_BASE_URL: "http://127.0.0.1:1/forbidden",
 		AGENT_INFRA_RUNTIME_DRIVER: "codex",
-		...probeSessionBoundary(probeConversationId),
+		...probeSessionBoundary(conversationId),
 		AGENT_INFRA_RUNTIME_INSTALLED_SKILL:
 			process.env.AGENT_INFRA_RUNTIME_INSTALLED_SKILL,
 		AGENT_INFRA_RUNTIME_AGENT_ID: "synthetic-agent",
@@ -1751,11 +1759,7 @@ async function runImageProbe() {
 		await assert.rejects(readFile(toolSiblingFile, "utf8"), { code: "ENOENT" });
 		setProbeStage("native-sandbox-host-start");
 		runtime = await launch(
-			deployment(
-				origin,
-				"/var/lib/agent-runtime/tool-probe",
-				workspaceWrite === "available",
-			),
+			deployment(origin, toolProbeRoot, workspaceWrite === "available"),
 		);
 		setProbeStage("native-sandbox-host-identity");
 		let host = await ownedRuntimeHost(runtime.pid);
@@ -1772,7 +1776,12 @@ async function runImageProbe() {
 				setProbeStage("native-sandbox-host-restart");
 				await runtime.stop();
 				runtime = await launch(
-					deployment(origin, "/var/lib/agent-runtime/tool-probe", true),
+					deployment(
+						origin,
+						codeModeToolProbeRoot,
+						false,
+						codeModeToolProbeConversationId,
+					),
 				);
 				setProbeStage("native-sandbox-host-identity");
 				host = await ownedRuntimeHost(runtime.pid);
@@ -1802,6 +1811,12 @@ async function runImageProbe() {
 							}
 						: undefined,
 				"completed",
+				kind === "code-mode"
+					? {
+							conversationId: codeModeToolProbeConversationId,
+							hostSessionRef: null,
+						}
+					: undefined,
 			);
 			await assert.rejects(readFile(toolSiblingFile, "utf8"), {
 				code: "ENOENT",
