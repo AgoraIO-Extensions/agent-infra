@@ -19,7 +19,7 @@
 
 ## 每次唤醒
 
-`/deliver daily`：每小时被叫醒一次，每次都按当前状态判断。发版和部署可以重复派单，由发布 Agent 按 release skill 续做。
+`/deliver daily`：每小时被叫醒一次，每次都按当前状态判断。发版可以重复派单，由发布 Agent 按 release skill 续做。
 
 1. **读状态**：
    - 生产是否忙：按[验收轮第 1 步](#验收轮)的命令核对，任一生产写入（deploy、rollback、accept、retirement-apply）进行中或排队即为忙。
@@ -28,13 +28,18 @@
      （`gh run list --workflow deploy-production.yml --status success --limit 50 --json displayTitle,createdAt`）。它是 `deploy` 时取
      `queue-status` 的「已部署」源提交；是 `rollback` 时改用 [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)的
      `status` 运行读到的版本。
-   - 当日候选：`gh run list --workflow daily-gate.yml --branch main --status success --limit 1 --json displayTitle` 标题末尾的提交。
-2. **生产发版**（生产忙时跳过）：
-   - `chain-failed`：派 releaser，派单写「Daily 排查生产部署链」，同一个失败运行只派一次，不发版。
-   - 否则，生产版本不包含当日候选（`git merge-base --is-ancestor <当日候选> <生产源提交>` 不成立）时，派 releaser，派单写
-     「Daily 生产发版 <当日候选>」。之后的唤醒中候选仍未上生产就再派同一派单；候选换成更新的提交时改派新候选，它包含旧候选。
-3. **验收**：今天还没在当前生产版本上做过验收轮、且生产不忙时，执行验收轮；否则只执行验收轮中只能在预览验证的 AC 的部分。
-   发版失败或还没完成时，照常在当前版本上验收，并在汇总里写明发版进展。
+   - 当日候选：最近一次成功的定时 Daily Gate 的受测提交，即
+     `gh run list --workflow daily-gate.yml --branch main --event schedule --status success --limit 1 --json displayTitle` 标题末尾的提交。
+     它一天只变一次，手动触发的 Daily Gate 不改变当日候选。
+2. **发版**：生产忙时结束本次。否则按顺序取第一个符合的情况：
+   - `chain-failed`：派 releaser，派单写「Daily 排查生产部署链」，同一个失败运行只派一次。本次发版记为失败，进入第 3 步。
+   - 最近一次成功的版本变更是 `rollback`：不发版，等出现新的成功 `deploy`（例如紧急修复）。在汇总里写明，进入第 3 步。
+   - 生产版本包含当日候选（`git merge-base --is-ancestor <当日候选> <生产源提交>` 成立）：发版已完成，进入第 3 步。
+   - 当日候选的 tag 已发布或同步失败（按 [release skill 第 4 步](../release/SKILL.md#4-部署)读取）：派 releaser 按 release skill
+     第 3 步排查，同一个失败运行只派一次。本次发版记为失败，进入第 3 步。
+   - 其余情况：派 releaser，派单写「Daily 生产发版 <当日候选>」。北京时间 18:00 之前结束本次，等发版结束；18:00 之后进入第 3 步，
+     在当前版本上验收。
+3. **验收**：今天还没在当前生产版本上做过验收轮时执行验收轮；做过时只执行验收轮中只能在预览验证的 AC 的部分。汇总写明发版结果。
 
 ## 验收轮
 
