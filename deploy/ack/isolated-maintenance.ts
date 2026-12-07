@@ -39,6 +39,19 @@ const runtimeDigestEnv = "AGENT_INFRA_RUNTIME_IMAGE_DIGEST";
 const runtimeRepositoryEnv = "AGENT_INFRA_RUNTIME_IMAGE_REPOSITORY";
 const codexImageEnv = "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE";
 const coreDrainCommands = new Set(["plan-core-drain", "drain-core", "core-drain-status"]);
+// Fixed diagnostic codes emitted by the template-model-preflight CLI.
+const recoveryPreflightFailureCodes = new Set([
+	"PREFLIGHT_TRIAL_JOB_INVALID",
+	"PREFLIGHT_TRIAL_WORKER_INVALID",
+	"PREFLIGHT_TARGET_INVALID",
+	"TEMPLATE_POD_READINESS_FAILED",
+	"PORT_FORWARD_FAILED",
+	"PORT_FORWARD_TIMEOUT",
+	"TEMPLATE_PREFLIGHT_FAILED",
+	"CAPACITY_MEASUREMENT_INVALID",
+	"PREFLIGHT_CLEANUP_FAILED",
+	"PREFLIGHT_PRIVATE_CLEANUP_FAILED",
+]);
 const script = fileURLToPath(import.meta.url);
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const deployments = {
@@ -676,13 +689,21 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		requireValue(job && (!recovery || scopeFile && claim), "QUALIFICATION_INPUT");
 
 		assertSuccessorNotFound(assertCurrent(initial));
-		run(process.execPath, [fileURLToPath(new URL("./template-model-preflight.mjs", import.meta.url)), job,
-			recovery ? "--codex-recovery-candidate" : "--codex-trial"], {
-			// The template tool owns readiness, measurement and cleanup deadlines.
-			timeout: 0,
-			env: { ...env, ACK_SOURCE_SHA: target.sourceCommit, ACK_TRUSTED_TRIAL_TARGET_FILE: targetFile, ACK_TEMPLATE_IMAGE_MANIFEST: templateManifest,
-				...(recovery && { ACK_4405_ACTIVE_CODEX_IMAGE: initial.codexImage.source, ACK_4405_QUALIFICATION_SCOPE_FILE: scopeFile }) },
-		});
+		try {
+			run(process.execPath, [fileURLToPath(new URL("./template-model-preflight.mjs", import.meta.url)), job,
+				recovery ? "--codex-recovery-candidate" : "--codex-trial"], {
+				// The template tool owns readiness, measurement and cleanup deadlines.
+				timeout: 0,
+				env: { ...env, ACK_SOURCE_SHA: target.sourceCommit, ACK_TRUSTED_TRIAL_TARGET_FILE: targetFile, ACK_TEMPLATE_IMAGE_MANIFEST: templateManifest,
+					...(recovery && { ACK_4405_ACTIVE_CODEX_IMAGE: initial.codexImage.source, ACK_4405_QUALIFICATION_SCOPE_FILE: scopeFile }) },
+			});
+		} catch (error) {
+			if (!recovery) throw error;
+			const stderr = error instanceof Error && "status" in error && error.status === 1 &&
+				"stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
+			const code = stderr.length <= 64 && stderr.endsWith("\n") ? stderr.slice(0, -1) : "";
+			throw new MaintenanceError(recoveryPreflightFailureCodes.has(code) ? code : "ACK_4405_MAINTENANCE_FAILED");
+		}
 		const result = recovery ? assertCurrent(initial) : read();
 		if (recovery) assertSuccessorNotFound(result);
 		requireValue(result.boundReleaseStatus === "deployed" && result.boundRevision === initial.boundRevision &&
