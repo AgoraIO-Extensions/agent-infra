@@ -8,6 +8,21 @@ export type SessionRecoveryWriterTemplateV1 = {
 	readonly transport?: string;
 };
 
+export type SessionRecoveryReserveWriterStateV1 = {
+	accepting: boolean;
+	heldClaimSha256?: string;
+};
+
+/** Match a live loop to the exact delivery without persisting its raw resource ID. */
+export function sessionRecoveryClaimSha256V1(
+	id: string,
+	deliveryFence: number | string,
+) {
+	return createHash("sha256")
+		.update(JSON.stringify([id, String(deliveryFence)]))
+		.digest("hex");
+}
+
 type EffectiveWriterConfiguration = {
 	readonly reserveSha256: string | null;
 } & (

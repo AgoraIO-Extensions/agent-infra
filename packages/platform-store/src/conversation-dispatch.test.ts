@@ -20,6 +20,7 @@ import {
 	emptyOperationsResourcesV2,
 	projectConversationExecutionV1,
 	type SessionSandboxReconciliationClaimV1,
+	sessionRecoveryClaimSha256V1,
 } from "@agent-infra/platform-core";
 import { FakeNativeCapabilityMetadataRevalidationV1 } from "@agent-infra/platform-core/testing";
 import postgres from "postgres";
@@ -4334,6 +4335,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 							},
 						],
 					};
+					let witnessedFence = replacement.deliveryFence + 1;
 					const observe = (leaseOwner: string) =>
 						startSessionRecoveryWriterObservationV1(
 							client,
@@ -4343,7 +4345,13 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 								configurationSha256: pod.configurationSha256,
 								leaseOwner,
 							},
-							() => ({ accepting: true, continuing: true }),
+							() => ({
+								accepting: true,
+								continuing: true,
+								conversationClaims: [
+									sessionRecoveryClaimSha256V1(request.itemId, witnessedFence),
+								],
+							}),
 						);
 					let closeObservation = observe(request.workerId);
 					const projectWriter = async () =>
@@ -4355,6 +4363,8 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 							})
 						).bindings[0]?.writer;
 					try {
+						expect(await projectWriter()).toBe("unknown");
+						witnessedFence = replacement.deliveryFence;
 						expect(await projectWriter()).toBe("present");
 						active = false;
 						expect(await projectWriter()).toBe("unknown");

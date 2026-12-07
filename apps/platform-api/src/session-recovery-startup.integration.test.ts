@@ -19,7 +19,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { SessionRecoveryProjectionV1Schema } from "@agent-infra/contracts/pilot";
-import { workloadResourceConfigurationHashV1 } from "@agent-infra/platform-core";
+import {
+	type SessionSandboxReserveConfigurationV1,
+	workloadResourceConfigurationHashV1,
+} from "@agent-infra/platform-core";
 import { migratePlatformDatabase } from "@agent-infra/platform-store";
 import postgres from "postgres";
 import { expect, it, vi } from "vitest";
@@ -176,7 +179,7 @@ async function readFromRenderedProductionProxy(
 	}
 }
 
-it("withdraws acceptance while a production-entry HTTP request drains and preserves the active request witness", async () => {
+it("withdraws writer acceptance without treating a draining read as an active write", async () => {
 	const database = await startPostgresTestDatabase(
 		"session-recovery-api-startup",
 	);
@@ -200,6 +203,13 @@ it("withdraws acceptance while a production-entry HTTP request drains and preser
 	});
 	try {
 		await migratePlatformDatabase(database);
+		await pg`create role recovery_startup_app login password 'test-only-startup'`;
+		await pg`grant usage on schema platform to recovery_startup_app`;
+		await pg`grant select, insert, update, delete on all tables in schema platform to recovery_startup_app`;
+		await pg`grant usage on all sequences in schema platform to recovery_startup_app`;
+		const appDatabase = new URL(database.databaseUrl);
+		appDatabase.username = "recovery_startup_app";
+		appDatabase.password = "test-only-startup";
 		const module = join(folder, "configuration.mjs");
 		const proxy = join(folder, "proxy-token");
 		const publicKey = generateKeyPairSync("rsa", {
@@ -286,33 +296,60 @@ export const apiInput = {
 		];
 		const workerConfiguration = `
 import { createPrivateKey } from "node:crypto";
+import { readFileSync } from "node:fs";
 export const signing = { workerId: "worker-transport", issuer:"worker-platform", keyId:"worker-key", privateKey:createPrivateKey(${JSON.stringify(signingPem)}) };
 export const serviceToken = "synthetic-runtime-token";
 export const directory = { resolveUser: async () => null };
 export const workloadInput = {
-	policy: ${JSON.stringify(policy)}, kubernetes:{mode:"kubeconfig",path:${JSON.stringify(kubeconfig)},context:"test",expectedServer:${JSON.stringify(server)}},
+	policy: JSON.parse(readFileSync(new URL("./session-capacity.json", import.meta.url), "utf8")), kubernetes:{mode:"kubeconfig",path:${JSON.stringify(kubeconfig)},context:"test",expectedServer:${JSON.stringify(server)}},
 	registry:{endpoint:"https://registry.example.test",imageReferencePrefix:"registry.example.test",policy:{authorize:async()=>({status:"rejected"})}},
-	admissionPolicyRef:"policy",registrySubjectRef:"worker",templateModelBindings:[],executionCapacityProfiles:${JSON.stringify(profiles)},
+	admissionPolicyRef:"policy",registrySubjectRef:"worker",templateModelBindings:[],executionCapacityProfiles:JSON.parse(readFileSync(new URL("./execution-capacity-profiles.json", import.meta.url), "utf8")).profiles,
 	keyring:{keys:[{keyVersion:"key",privateKeyPkcs8DerBase64:${JSON.stringify(keyDer.toString("base64"))}}]},
 	modelCatalog:{load:async()=>({})},pollIntervalMs:100
 };`;
 		const databaseSecret = "agent-infra-platform-database";
+		const reserveConfiguration: SessionSandboxReserveConfigurationV1 = {
+			schemaVersion: 1,
+			enabled: false,
+			revision: 1,
+			namespace: "agent-infra",
+			totalBudget: { cpuMillis: 1, memoryBytes: 1, storageBytes: 1 },
+			resourceCosts: [],
+			maximumReserves: 1,
+			maximumConcurrentCreates: 1,
+			ttlMs: 60000,
+			cooldownMs: 1000,
+			failureBackoffMs: 1000,
+			profiles: [],
+		};
+		const encode = (value: unknown) =>
+			Buffer.from(JSON.stringify(value)).toString("base64");
+		const reserves = encode(reserveConfiguration);
 		const rendered = renderAckChart({
 			configuration: {
 				enabled: true,
 				api: {
 					"configuration.mjs": Buffer.from(apiConfiguration).toString("base64"),
+					"session-reserves.json": reserves,
 				},
 				worker: {
 					"configuration.mjs":
 						Buffer.from(workerConfiguration).toString("base64"),
+					"session-capacity.json": encode({ ...policy, schemaVersion: 1 }),
+					"execution-capacity-profiles.json": encode({
+						schemaVersion: 1,
+						profiles,
+					}),
+					"session-reserves.json": reserves,
 				},
 			},
 			chartSecrets: {
 				enabled: true,
 				items: {
 					[databaseSecret]: {
-						data: { url: Buffer.from(database.databaseUrl).toString("base64") },
+						data: {
+							url: Buffer.from(appDatabase.toString()).toString("base64"),
+						},
 					},
 				},
 			},
@@ -344,6 +381,8 @@ export const workloadInput = {
 			if (!ref || !configName)
 				throw new Error("Missing rendered writer Secret");
 			return {
+				value: (key: string) =>
+					renderedRecoverySecretValue(manifests, configName, key),
 				contents: renderedRecoverySecretValue(
 					manifests,
 					configName,
@@ -360,6 +399,7 @@ export const workloadInput = {
 			};
 		}
 		const fixture = await createStartupRecoveryFixture(
+			rendered.stdout,
 			manifests,
 			[podUid, workerPod],
 			policy,
@@ -377,6 +417,8 @@ export const workloadInput = {
 		const api = roleMaterial("api", podUid);
 		const work = roleMaterial("worker", workerPod);
 		await writeFile(module, api.contents);
+		const apiReserves = join(folder, "session-reserves.json");
+		await writeFile(apiReserves, api.value("session-reserves.json"));
 		const workerDist = fileURLToPath(
 			new URL("../../platform-worker/dist/", import.meta.url),
 		);
@@ -388,12 +430,23 @@ export const workloadInput = {
 				await copyFile(join(workerDist, name), join(workerDirectory, name));
 		}
 		await writeFile(join(workerDirectory, "configuration.mjs"), work.contents);
+		for (const key of [
+			"session-capacity.json",
+			"execution-capacity-profiles.json",
+			"session-reserves.json",
+		]) {
+			await writeFile(join(workerDirectory, key), work.value(key));
+		}
 		const errors: string[] = [];
 		worker = spawn(process.execPath, [join(workerDist, "index.mjs")], {
 			env: {
 				...process.env,
 				...work.environment,
 				PLATFORM_WORKER_NAMESPACE: "agent-infra",
+				PLATFORM_WORKER_SESSION_RESERVES_FILE: join(
+					workerDirectory,
+					"session-reserves.json",
+				),
 				PLATFORM_WORKER_DEPLOYMENT_MODULE: pathToFileURL(
 					join(workerDirectory, "deployment.mjs"),
 				).href,
@@ -407,6 +460,7 @@ export const workloadInput = {
 		for (const [key, value] of Object.entries(api.environment))
 			vi.stubEnv(key, value);
 		vi.stubEnv("PLATFORM_API_CONFIGURATION_MODULE", pathToFileURL(module).href);
+		vi.stubEnv("PLATFORM_API_SESSION_RESERVES_FILE", apiReserves);
 		vi.stubEnv("PLATFORM_API_PROXY_TOKEN_FILE", proxy);
 		const app = await startPlatformApiFromDeployment({
 			port: 0,
@@ -439,6 +493,18 @@ export const workloadInput = {
 		)
 			await delay(100);
 		expect(await workerWitness(), errors.join("").slice(0, 2000)).toBe(true);
+		const clients = await pg<{ role: string; superuser: boolean }[]>`
+			select role.rolname as role, role.rolsuper as superuser
+			from platform.session_recovery_writer_observations as writer
+			join pg_stat_activity as backend on backend.pid = writer.backend_pid
+			join pg_roles as role on role.oid = backend.usesysid
+			where writer.pod_uid in (${podUid}, ${workerPod}) order by writer.component`;
+		expect(clients).toEqual(
+			Array.from({ length: 2 }, () => ({
+				role: "recovery_startup_app",
+				superuser: false,
+			})),
+		);
 		const response = await readFromRenderedProductionProxy(
 			folder,
 			port.port,
@@ -478,7 +544,7 @@ export const workloadInput = {
 			await delay(100);
 		expect(await witness()).toMatchObject({
 			accepting: false,
-			continuing: true,
+			continuing: false,
 		});
 	} finally {
 		pending?.destroy();

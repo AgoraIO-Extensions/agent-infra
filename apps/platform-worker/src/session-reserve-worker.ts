@@ -3,12 +3,14 @@ import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/fil
 import type { ExecutorInstanceMutationV2 } from "@agent-infra/contracts/runtime";
 import {
 	parseSessionSandboxReserveConfigurationV1,
+	type SessionRecoveryReserveWriterStateV1,
 	type SessionSandboxInstanceEvidenceV1,
 	type SessionSandboxReserveConfigurationV1,
 	type SessionSandboxReserveOperationInputV1,
 	type SessionSandboxReserveOperationV1,
 	type SessionSandboxReserveResourceKindV1,
 	type SessionSandboxResourceIdentityV1,
+	sessionRecoveryClaimSha256V1,
 	sessionSandboxReserveExecutorSettledV1,
 	sessionSandboxReserveResourceKindsV1,
 } from "@agent-infra/platform-core";
@@ -212,6 +214,9 @@ export function createPlatformSessionReserveWorkerV1(options: {
 	readonly now?: () => number;
 	readonly signal?: AbortSignal;
 	readonly log?: (code: "SESSION_RESERVE_RECONCILE_UNAVAILABLE") => void;
+	readonly connectRecoveryState?: (
+		read: () => SessionRecoveryReserveWriterStateV1,
+	) => void;
 }) {
 	const configuration = parseSessionSandboxReserveConfigurationV1(
 		options.configuration,
@@ -264,6 +269,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let profileCursor = 0;
 	let configurationApplied = false;
+	let heldClaimSha256: string | undefined;
 	const backoff = new Map<string, number>();
 	const report = () => {
 		try {
@@ -292,6 +298,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 			if (stopped || !active) throw new LeaseLost();
 			if (!(await store.renewLease(claim, leaseDurationMs))) {
 				active = false;
+				heldClaimSha256 = undefined;
 				throw new LeaseLost();
 			}
 			if (stopped || !active) throw new LeaseLost();
@@ -302,6 +309,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 				heartbeat = renew()
 					.catch(() => {
 						active = false;
+						heldClaimSha256 = undefined;
 					})
 					.finally(() => {
 						heartbeat = undefined;
@@ -312,8 +320,14 @@ export function createPlatformSessionReserveWorkerV1(options: {
 		interval.unref?.();
 		try {
 			await renew();
+			if (claim.status === "preparing")
+				heldClaimSha256 = sessionRecoveryClaimSha256V1(
+					claim.sandboxId,
+					claim.deliveryFence,
+				);
 			await action(renew);
 		} finally {
+			heldClaimSha256 = undefined;
 			clearInterval(interval);
 			await heartbeat;
 		}
@@ -1133,6 +1147,10 @@ export function createPlatformSessionReserveWorkerV1(options: {
 	function start() {
 		if (stopped || started) return;
 		started = true;
+		options.connectRecoveryState?.(() => ({
+			accepting: !stopped && configurationApplied && configuration.enabled,
+			heldClaimSha256: stopped ? undefined : heldClaimSha256,
+		}));
 		const tick = async () => {
 			await reconcile();
 			if (!stopped) {

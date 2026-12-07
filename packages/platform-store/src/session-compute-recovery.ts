@@ -7,7 +7,10 @@ import {
 	type SessionRecoveryRetainedCapacityV1,
 	sameSessionRecoveryBindingV1,
 } from "@agent-infra/contracts/pilot";
-import type { TaskUserDirectoryV1 } from "@agent-infra/platform-core";
+import {
+	sessionRecoveryClaimSha256V1,
+	type TaskUserDirectoryV1,
+} from "@agent-infra/platform-core";
 import type postgres from "./observed-postgres.js";
 import {
 	readSessionRecoveryWriterObservationsV1,
@@ -264,11 +267,13 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 						for (const {
 							config,
 							podUid,
+							component,
 							accepting,
-							continuing,
 							leaseOwner,
+							reserveState,
 						} of active) {
 							if (!config.reserveConfigurationSha256) continue;
+							if (component === "platform-worker" && !reserveState) continue;
 							for (const binding of config.reserveAdmissions ?? []) {
 								const credible = await run(
 									readRecoveryReserveWriterV1(tx, {
@@ -276,8 +281,11 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 										configurationSha256: config.reserveConfigurationSha256,
 										resourceHash: binding.resourceConfigurationHash,
 										imageDigest: binding.imageDigest,
-										accepting,
-										continuing,
+										accepting:
+											component === "platform-api"
+												? accepting
+												: reserveState?.accepting === true,
+										heldClaimSha256: reserveState?.heldClaimSha256,
 										leaseOwner,
 										workspaceCheckpointProfile,
 										directory: directory && {
@@ -510,6 +518,13 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 								);
 								if (
 									current &&
+									(selector.mode === "due" ||
+										worker.conversationClaims?.includes(
+											sessionRecoveryClaimSha256V1(
+												fact.claim_item,
+												current.deliveryFence,
+											),
+										)) &&
 									current.policy.resourceConfigurationHash ===
 										fact.resource_hash &&
 									current.policy.imageDigest === fact.image_digest
@@ -559,15 +574,15 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 												p1At: _p1,
 												p2At: _p2,
 												config: _config,
+												reserveState: _reserveState,
+												conversationClaims: _claims,
 												...stable
 											}) => ({
 												...stable,
-												// An accepting API's ordinary traffic does not change its writer eligibility.
-												continuing:
-													stable.component === "platform-api" &&
-													stable.accepting
-														? undefined
-														: stable.continuing,
+												// Matched held claims are already in the binding-specific evidence.
+												continuing: stable.accepting
+													? undefined
+													: stable.continuing,
 											}),
 										),
 									]),

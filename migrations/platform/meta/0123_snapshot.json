@@ -1,5 +1,5 @@
 {
-  "id": "402f47a3-df3e-419d-bc89-382a6553126e",
+  "id": "577108a8-beed-4083-81c0-2d9bc5f12bfd",
   "prevId": "fa6d57bb-4599-4f1e-9e38-5f4e9f946967",
   "version": "7",
   "dialect": "postgresql",
@@ -9075,6 +9075,18 @@
           "type": "boolean",
           "primaryKey": false,
           "notNull": true
+        },
+        "conversation_claims": {
+          "name": "conversation_claims",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reserve_state": {
+          "name": "reserve_state",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         },
         "sequence": {
           "name": "sequence",

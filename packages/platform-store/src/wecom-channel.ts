@@ -422,7 +422,6 @@ export class PostgresWecomChannelV1
 		| undefined;
 	readonly #relayDirectory: ExternalServiceStore;
 	readonly #sql: ReturnType<typeof postgres>;
-	readonly #ownsClient: boolean;
 	readonly #databaseUrl: string;
 	readonly #workspaceCheckpointProfile:
 		| WorkspaceCheckpointPodProfileV1
@@ -441,21 +440,18 @@ export class PostgresWecomChannelV1
 		| WecomConnectionAuthorizationPortV1
 		| undefined;
 	readonly #observe: (status: WecomDeliveryStatusV1) => void;
-	constructor(
-		options: {
-			readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
-			readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
-			readonly databaseUrl: string;
-			readonly userDirectory?: TaskUserDirectoryV1;
-			readonly identity: WecomIdentityPortV1;
-			readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
-			readonly maximumWaitingTasksPerAgent?: number;
-			readonly connectionAuthorization?: WecomConnectionAuthorizationPortV1;
-			readonly connectionHolderId?: string;
-			readonly observe?: (status: WecomDeliveryStatusV1) => void;
-		},
-		borrowedClient?: ReturnType<typeof postgres>,
-	) {
+	constructor(options: {
+		readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
+		readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
+		readonly databaseUrl: string;
+		readonly userDirectory?: TaskUserDirectoryV1;
+		readonly identity: WecomIdentityPortV1;
+		readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
+		readonly maximumWaitingTasksPerAgent?: number;
+		readonly connectionAuthorization?: WecomConnectionAuthorizationPortV1;
+		readonly connectionHolderId?: string;
+		readonly observe?: (status: WecomDeliveryStatusV1) => void;
+	}) {
 		if (!options.identity) throw new Error("WeCom identity is required");
 		this.#sessionSandboxReserves = options.sessionSandboxReserves;
 		this.#workspaceCheckpointProfile = options.workspaceCheckpointProfile;
@@ -473,15 +469,14 @@ export class PostgresWecomChannelV1
 		};
 		this.#relayDirectory = new ExternalServiceStore(options.databaseUrl);
 		this.#confirmSavedPersonalRelayKey = options.confirmSavedPersonalRelayKey;
-		this.#ownsClient = !borrowedClient;
-		this.#sql = borrowedClient ?? postgres(options.databaseUrl, { max: 5 });
+		this.#sql = postgres(options.databaseUrl, { max: 5 });
 		this.#databaseUrl = options.databaseUrl;
 		this.#management = new PostgresAgentManagementTransactionV1(options);
 	}
 	async close() {
 		this.#closed = true;
 		const pools = await Promise.allSettled([
-			this.#ownsClient ? this.#sql.end() : undefined,
+			this.#sql.end(),
 			this.#relayDirectory.close(),
 			this.#management.close(),
 		]);

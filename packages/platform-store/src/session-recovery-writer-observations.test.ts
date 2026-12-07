@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import postgres from "postgres";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { migratePlatformDatabase } from "./migrate.js";
@@ -23,6 +24,54 @@ beforeAll(async () => {
 	await sql`grant usage on schema platform to recovery_observer`;
 	await sql`grant select, insert, update, delete on platform.session_recovery_writer_observations to recovery_observer`;
 }, 30_000);
+
+it("drops a disconnected witness without releasing the replacement business reservation", async () => {
+	const pool = postgres(ordinaryUrl.toString(), { max: 1 });
+	const podUid = randomUUID();
+	const observer = createSessionRecoveryWriterObserverV1(pool, {
+		component: "platform-api",
+		podUid,
+		configurationSha256: "3".repeat(64),
+	});
+	const [clock] = await ordinary<
+		{ cutoff: string }[]
+	>`select clock_timestamp()::text as cutoff`;
+	if (!clock) throw new Error("Missing database clock");
+	try {
+		const state = { accepting: true, continuing: false };
+		await observer.publish(state);
+		await observer.publish(state);
+		const [old] = await ordinary<
+			{ backend_pid: number }[]
+		>`select backend_pid from platform.session_recovery_writer_observations where pod_uid = ${podUid}`;
+		if (!old) throw new Error("Missing writer witness");
+		await sql`select pg_terminate_backend(${old.backend_pid}, 2000)`;
+		const business = await pool.reserve();
+		try {
+			const [next] = await business<
+				{ pid: number }[]
+			>`select pg_backend_pid() as pid`;
+			expect(next?.pid).not.toBe(old.backend_pid);
+			expect(
+				await readSessionRecoveryWriterObservationsV1(
+					ordinary,
+					[podUid],
+					clock.cutoff,
+				),
+			).toEqual([]);
+			await observer.close();
+			const other = pool`select 1`.then(() => "released");
+			expect(await Promise.race([other, delay(150, "still reserved")])).toBe(
+				"still reserved",
+			);
+		} finally {
+			business.release();
+		}
+	} finally {
+		await observer.close();
+		await pool.end({ timeout: 1 });
+	}
+}, 15_000);
 afterAll(async () => {
 	await Promise.all([sql.end(), ordinary.end()]);
 	await database.stop();

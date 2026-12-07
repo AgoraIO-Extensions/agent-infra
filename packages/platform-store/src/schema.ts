@@ -109,6 +109,7 @@ export {
 } from "./schema-operations-resources";
 export * from "./schema-template-publications.js";
 
+import { sessionRecoveryWriterObservations } from "./schema-session-recovery-writers.js";
 import {
 	sessionSandboxBudgets,
 	sessionSandboxExecutorPromotions,
@@ -310,6 +311,7 @@ export const platformInfrastructureTables = [
 	conversations,
 	conversationExecutions,
 	sessionSandboxAllocations,
+	sessionRecoveryWriterObservations,
 	sessionSandboxBudgets,
 	sessionSandboxReserves,
 	sessionSandboxResourceCharges,
@@ -372,6 +374,6 @@ export {
 	evaluationVersions,
 	taskFeedback,
 } from "./schema-evaluation.js";
-export { sessionRecoveryWriterObservations } from "./schema-session-recovery-writers.js";
 export * from "./schema-session-sandbox-reserves.js";
 export { sessionSandboxAllocations } from "./schema-session-sandboxes";
+export { sessionRecoveryWriterObservations };

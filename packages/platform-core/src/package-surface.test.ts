@@ -511,6 +511,7 @@ describe("platform-core package surface", () => {
 			"runtimeSafetyEvidenceReadAuditV1",
 			"sameWecomConnectionAuthorizationFactV1",
 			"scoreEvaluationRuleV1",
+			"sessionRecoveryClaimSha256V1",
 			"sessionRecoveryEffectiveConfigurationSha256V1",
 			"sessionRecoveryScopedWriterConfigurationSha256V1",
 			"sessionRecoveryWriterPodUidV1",

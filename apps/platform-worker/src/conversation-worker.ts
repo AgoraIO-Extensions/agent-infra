@@ -15,10 +15,12 @@ import {
 	createConversationDispatchUseCaseV1,
 	createConversationEventUseCaseV1,
 	parseConversationPersistedEventPayloadV1,
+	type SessionRecoveryReserveWriterStateV1,
 	type SessionSandboxDeletionProgressV1,
 	type SessionSandboxObservationV1,
 	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxResourceIdentityV1,
+	sessionRecoveryClaimSha256V1,
 	sessionRecoveryWriterPodUidV1,
 	sessionSandboxRetryDelayMsV1,
 } from "@agent-infra/platform-core";
@@ -78,6 +80,9 @@ export interface PlatformConversationWorkerOptionsV2
 	>;
 	readonly sessionRecoveryConfigurationSha256?: string;
 	readonly sessionRecoveryScopedConfigurationSha256?: string;
+	readonly readSessionRecoveryReserveState?: () =>
+		| SessionRecoveryReserveWriterStateV1
+		| undefined;
 	/** Default off: the acceptance window that enables reading Host safety evidence. */
 	readonly safetyEvidenceWindow?: import("@agent-infra/contracts/runtime").RuntimeSafetyEvidenceWindowV1;
 	/** Closes deployment-owned stores assembled outside the Worker process. */
@@ -761,6 +766,7 @@ export function createPlatformConversationWorkerV2(
 		string,
 		{ control: boolean; sandbox: boolean; promise: Promise<void> }
 	>();
+	const sandboxClaims = new Map<string, string>();
 	// #3089：Session Sandbox 准备任务认领等待的最近原因。同一任务每轮轮询都会重试认领，
 	// 只在原因变化时记录一次；记录只有固定标签，不含任务或会话 ID。
 	const sandboxWaits = new Map<string, SessionSandboxClaimWaitReasonV1>();
@@ -978,6 +984,10 @@ export function createPlatformConversationWorkerV2(
 			)
 				return;
 			let leaseLost = false;
+			sandboxClaims.set(
+				item.itemId,
+				sessionRecoveryClaimSha256V1(item.itemId, claim.deliveryFence),
+			);
 			renewal = setInterval(
 				() => {
 					void store
@@ -986,10 +996,14 @@ export function createPlatformConversationWorkerV2(
 							leaseDurationMs,
 						})
 						.then((held) => {
-							if (!held) leaseLost = true;
+							if (!held) {
+								leaseLost = true;
+								sandboxClaims.delete(item.itemId);
+							}
 						})
 						.catch(() => {
 							leaseLost = true;
+							sandboxClaims.delete(item.itemId);
 						});
 				},
 				Math.max(100, Math.floor(leaseDurationMs / 3)),
@@ -1347,6 +1361,7 @@ export function createPlatformConversationWorkerV2(
 				)
 				.finally(() => {
 					running.delete(item.itemId);
+					sandboxClaims.delete(item.itemId);
 					// #3378：因容量推迟的工作在槽位释放时立即重新发现，不等下一次轮询。
 					if (deferredForCapacity) {
 						deferredForCapacity = false;
@@ -1451,7 +1466,11 @@ export function createPlatformConversationWorkerV2(
 					},
 					() => ({
 						accepting: !signal.aborted,
-						continuing: !signal.aborted || running.size > 0,
+						continuing: !signal.aborted && sandboxClaims.size > 0,
+						conversationClaims: signal.aborted
+							? []
+							: [...sandboxClaims.values()].sort(),
+						reserveState: options.readSessionRecoveryReserveState?.(),
 					}),
 				);
 			}

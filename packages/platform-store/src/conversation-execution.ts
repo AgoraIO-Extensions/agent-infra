@@ -104,6 +104,7 @@ import {
 	type Transaction,
 	text,
 	unavailable,
+	usesPersonalRuntimeAdmissionV1,
 	type WithdrawDecide,
 	type WithdrawRequest,
 } from "./conversation-execution-common.js";
@@ -393,6 +394,7 @@ export class PostgresConversationExecutionTransactionV1
 		| undefined;
 	readonly #evaluationPolicy: EvaluationCurrentPolicyReaderV1 | undefined;
 	readonly #client: ReturnType<typeof postgres> | undefined;
+	#activeSessionAdmissionWrites = 0;
 	readonly #existingTransaction: Transaction | undefined;
 	readonly #wecomBatchAuthority?: WecomAuthorityV1;
 	readonly #wecomReceivedText?: string;
@@ -461,10 +463,7 @@ export class PostgresConversationExecutionTransactionV1
 				this.#userDirectory,
 				this.#workspaceCheckpointProfile,
 			),
-			observe: (
-				podUid: string,
-				readState: () => SessionRecoveryWriterStateV1,
-			) =>
+			observe: (podUid: string, isAccepting: () => boolean) =>
 				startSessionRecoveryWriterObservationV1(
 					client,
 					{
@@ -477,7 +476,10 @@ export class PostgresConversationExecutionTransactionV1
 								: null,
 						}),
 					},
-					readState,
+					(): SessionRecoveryWriterStateV1 => ({
+						accepting: isAccepting(),
+						continuing: this.#activeSessionAdmissionWrites > 0,
+					}),
 				),
 		};
 	}
@@ -1383,7 +1385,7 @@ export class PostgresConversationExecutionTransactionV1
 		request: CreateRequest,
 		decide: CreateDecide,
 	): Promise<CreateConversationDecisionV1> {
-		return this.#transaction(async (transaction) => {
+		return this.#sessionAdmissionTransaction(async (transaction) => {
 			const authority = parseAuthority(request.authority);
 			if (request.command.agentId !== authority.agentId) {
 				return { outcome: "denied" };
@@ -1426,9 +1428,10 @@ export class PostgresConversationExecutionTransactionV1
 				))
 			)
 				return { outcome: "denied" };
-			const [placement] = await transaction<
-				{ personal: boolean }[]
-			>`select platform.current_personal_runtime(${authority.agentId}) is not null as personal`;
+			const personalRuntime = await usesPersonalRuntimeAdmissionV1(
+				transaction,
+				authority.agentId,
+			);
 			let plan = validateCreatePlan(decide(), request);
 			const occurredAt = plan.conversation.createdAt;
 			const reservationId = await reserveIdempotency(transaction, {
@@ -1447,7 +1450,7 @@ export class PostgresConversationExecutionTransactionV1
 				await requireCreateReplay(transaction, result, authority);
 				return { outcome: "replayed", result };
 			}
-			const admission = placement?.personal
+			const admission = personalRuntime
 				? null
 				: await admitNewSessionSandboxV1(
 						transaction,
@@ -2815,7 +2818,7 @@ export class PostgresConversationExecutionTransactionV1
 			ConversationTaskAdmissionTransactionPortV1["submitTask"]
 		>[1],
 	) {
-		return this.#transaction((transaction) =>
+		return this.#sessionAdmissionTransaction((transaction) =>
 			submitConversationTask(
 				transaction,
 				request,
@@ -2904,6 +2907,17 @@ export class PostgresConversationExecutionTransactionV1
 					)
 			`;
 		});
+	}
+
+	async #sessionAdmissionTransaction<T>(
+		work: (transaction: Transaction) => Promise<T>,
+	): Promise<T> {
+		this.#activeSessionAdmissionWrites++;
+		try {
+			return await this.#transaction(work);
+		} finally {
+			this.#activeSessionAdmissionWrites--;
+		}
 	}
 
 	async #transaction<T>(

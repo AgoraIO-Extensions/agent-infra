@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+	SessionRecoveryInstallationMaterialV1Schema,
 	SessionRecoveryPlanV1Schema,
 	SessionRecoveryRequestV1Schema,
 	SessionRecoveryWriterReadbackV1Schema,
@@ -7,12 +8,9 @@ import {
 	sessionRecoveryArtifactNameV1,
 	sessionRecoveryWriterArtifactNameV1,
 } from "@agent-infra/contracts/pilot";
-import {
-	resolveNewSessionCapacityV1,
-	sessionRecoveryEffectiveConfigurationSha256V1,
-	type WorkloadExecutionCapacityV1,
-	type WorkloadResourceConfigurationV1,
-	workloadResourceConfigurationHashV1,
+import type {
+	WorkloadExecutionCapacityV1,
+	WorkloadResourceConfigurationV1,
 } from "@agent-infra/platform-core";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
@@ -94,6 +92,7 @@ const hash = (value: string) =>
 	createHash("sha256").update(value).digest("hex");
 
 export async function createStartupRecoveryFixture(
+	rendered: string,
 	manifests: Manifest[],
 	podUids: readonly [string, string],
 	policy: WorkloadResourceConfigurationV1,
@@ -200,7 +199,9 @@ export async function createStartupRecoveryFixture(
 		!readbackModule ||
 		typeof readbackModule !== "object" ||
 		!("readSessionRecoveryWriterReadbackV1" in readbackModule) ||
-		typeof readbackModule.readSessionRecoveryWriterReadbackV1 !== "function"
+		typeof readbackModule.readSessionRecoveryWriterReadbackV1 !== "function" ||
+		!("readSessionRecoveryRenderedWritersV1" in readbackModule) ||
+		typeof readbackModule.readSessionRecoveryRenderedWritersV1 !== "function"
 	)
 		throw new Error("Missing deployment readback");
 	const result: unknown =
@@ -246,61 +247,63 @@ export async function createStartupRecoveryFixture(
 	const { writerReadback } = z
 		.object({ writerReadback: SessionRecoveryWriterReadbackV1Schema })
 		.parse(result);
-	const admitted = plan.bindings.filter(
-		(binding) =>
-			resolveNewSessionCapacityV1(
-				{ policy, executionCapacityProfiles: profiles },
-				binding.imageDigest,
-				undefined,
-				[],
-			)?.resourceConfigurationHash === binding.resourceConfigurationHash,
-	);
-	const configurations = writerReadback.target.map((configuration) => ({
-		...configuration,
-		admissions: configuration.component === "platform-worker" ? admitted : [],
-		possibleAdmissions:
-			configuration.component === "platform-worker" ? admitted : [],
-		processConfigurationSha256: sessionRecoveryEffectiveConfigurationSha256V1(
-			configuration.component === "platform-api"
-				? { component: "platform-api", reserveSha256: null }
-				: {
-						component: "platform-worker",
-						reserveSha256: null,
-						selectedResourceHash: workloadResourceConfigurationHashV1(policy),
-						agentCompute: "eci",
-						profiles,
-						templateBindings: [],
-					},
-		),
-	}));
-	const installation = JSON.stringify({
-		schemaVersion: 1,
-		deploymentIdentity: plan.deploymentIdentity,
-		clusterUid: plan.clusterUid,
-		namespaceUid: plan.namespaceUid,
-		deployed: plan.deployed,
-		historyComplete: true,
-		history: plan.bindings.map((entry) => ({
-			...entry,
-			releaseReceiptSha256: deployed.receiptSha256,
-			capacityEvidenceSha256: "9".repeat(64),
-			templateAdoptionSha256: "a".repeat(64),
-		})),
-		scopes: [
+	const workerImage = z
+		.string()
+		.parse(
+			renderedRecoveryDeployment(
+				manifests,
+				"worker",
+			).spec.template.spec.containers.find(
+				({ name }) => name === "platform-worker",
+			)?.image,
+		);
+	const configurations: unknown =
+		readbackModule.readSessionRecoveryRenderedWritersV1(
+			rendered,
 			{
-				target: plan.target,
-				command: plan.command,
-				bindings: plan.bindings,
-				approvalReasons: plan.approvalReasons,
-				writers: {
-					adoption,
-					configurations,
-					target: writerReadback.target,
-					atomicPeer: writerReadback.atomicPeer,
+				source: { sha: deployed.sourceSha },
+				manifests: {
+					"platform-amd64": {
+						images: { platformWorker: { digest: workerImage.split("@")[1] } },
+					},
+					"templates-amd64": {
+						images: { codex: { digest: current.imageDigest } },
+					},
 				},
 			},
-		],
-	});
+			plan.bindings,
+			{ ...policy, profiles, templateModelBindings: [] },
+		);
+	const installation = JSON.stringify(
+		SessionRecoveryInstallationMaterialV1Schema.parse({
+			schemaVersion: 1,
+			deploymentIdentity: plan.deploymentIdentity,
+			clusterUid: plan.clusterUid,
+			namespaceUid: plan.namespaceUid,
+			deployed: plan.deployed,
+			historyComplete: true,
+			history: plan.bindings.map((entry) => ({
+				...entry,
+				releaseReceiptSha256: deployed.receiptSha256,
+				capacityEvidenceSha256: "9".repeat(64),
+				templateAdoptionSha256: "a".repeat(64),
+			})),
+			scopes: [
+				{
+					target: plan.target,
+					command: plan.command,
+					bindings: plan.bindings,
+					approvalReasons: plan.approvalReasons,
+					writers: {
+						adoption,
+						configurations,
+						target: writerReadback.target,
+						atomicPeer: writerReadback.atomicPeer,
+					},
+				},
+			],
+		}),
+	);
 	const body = JSON.stringify(
 		SessionRecoveryRequestV1Schema.parse({
 			schemaVersion: 1,

@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import type {
-	SessionSandboxReserveConfigurationV1,
-	SessionSandboxReserveOperationV1,
-	SessionSandboxResourceIdentityV1,
+import {
+	type SessionRecoveryReserveWriterStateV1,
+	type SessionSandboxReserveConfigurationV1,
+	type SessionSandboxReserveOperationV1,
+	type SessionSandboxResourceIdentityV1,
+	sessionRecoveryClaimSha256V1,
 } from "@agent-infra/platform-core";
 import type { SessionSandboxReserveWorkerClaimV1 } from "@agent-infra/platform-store";
 import type { KubernetesObject } from "@kubernetes/client-node";
@@ -259,6 +261,9 @@ function fixture(
 			businessStateAbsent: true,
 		})),
 	};
+	let readRecoveryState:
+		| (() => SessionRecoveryReserveWriterStateV1)
+		| undefined;
 	const worker = createPlatformSessionReserveWorkerV1({
 		databaseUrl: "postgres://unused",
 		configuration: options.configuration ?? configuration,
@@ -269,10 +274,14 @@ function fixture(
 		leaseDurationMs: 3000,
 		now: () => now,
 		log: options.log,
+		connectRecoveryState: (read) => {
+			readRecoveryState = read;
+		},
 	});
 	running.push(worker);
 	return {
 		worker,
+		recoveryState: () => readRecoveryState?.(),
 		store,
 		adapter,
 		claim,
@@ -590,10 +599,22 @@ describe("Session reserve Worker", () => {
 		const f = fixture();
 		const pending = Promise.withResolvers<KubernetesObject>();
 		f.adapter.create.mockImplementationOnce(() => pending.promise);
+		f.worker.start();
 		const first = f.worker.reconcile();
 		await vi.waitFor(() => expect(f.adapter.create).toHaveBeenCalledOnce());
+		expect(f.recoveryState()).toEqual({
+			accepting: true,
+			heldClaimSha256: sessionRecoveryClaimSha256V1(
+				f.claim.sandboxId,
+				f.claim.deliveryFence,
+			),
+		});
 		const second = f.worker.reconcile();
 		const stopping = f.worker.stop();
+		expect(f.recoveryState()).toEqual({
+			accepting: false,
+			heldClaimSha256: undefined,
+		});
 		expect(f.store.close).not.toHaveBeenCalled();
 		pending.resolve({
 			...f.desired[0],

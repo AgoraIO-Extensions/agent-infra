@@ -35,6 +35,7 @@ import {
 	type SessionSandboxResourceBudgetV1,
 	type SessionSandboxResourceIdentityV1,
 	type SessionSandboxVerifiedPolicyV1,
+	sessionRecoveryClaimSha256V1,
 	sessionSandboxAllocationRefV1,
 	sessionSandboxBudgetFitsV1,
 	sessionSandboxInstanceEvidenceShapeV1,
@@ -50,7 +51,10 @@ import {
 } from "@agent-infra/platform-core";
 import { agentManagementStateJsonSql } from "./agent-management-state-sql.js";
 import { hasCurrentConnectionManualAssociationV1 } from "./connection-manual-association-reader.js";
-import type { Transaction } from "./conversation-execution-common.js";
+import {
+	type Transaction,
+	usesPersonalRuntimeAdmissionV1,
+} from "./conversation-execution-common.js";
 import { lockAgentConfiguration } from "./conversation-execution-sql.js";
 import postgres from "./observed-postgres.js";
 import { readMaintenanceSourceAtAdmission } from "./session-sandbox.js";
@@ -1086,7 +1090,7 @@ export async function readRecoveryReserveWriterV1(
 		resourceHash: string;
 		imageDigest: string;
 		accepting: boolean;
-		continuing: boolean;
+		heldClaimSha256?: string;
 		leaseOwner: string | null;
 		workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 		directory?: TaskUserDirectoryV1;
@@ -1118,6 +1122,7 @@ export async function readRecoveryReserveWriterV1(
 			if (
 				input.accepting &&
 				input.directory &&
+				!(await usesPersonalRuntimeAdmissionV1(tx, profile.agentId)) &&
 				(await readClaimableReserve(
 					tx,
 					policy.namespace,
@@ -1133,19 +1138,28 @@ export async function readRecoveryReserveWriterV1(
 				return { kind: "api-ready", profileDigest: current.profile.digest };
 			continue;
 		}
-		const [lease] = await tx<
+		const leases = await tx<
 			{
 				sandbox_id: string;
 				delivery_fence: string;
 				lease_owner: string | null;
+				due: boolean;
 			}[]
 		>`
-			select sandbox_id, delivery_fence::text, lease_owner from platform.session_sandbox_reserves where
+			select sandbox_id, delivery_fence::text, lease_owner,
+				(lease_expires_at is null or lease_expires_at <= transaction_timestamp()) as due
+			from platform.session_sandbox_reserves where
 			agent_id = ${profile.agentId} and profile_digest = ${current.profile.digest} and namespace = ${policy.namespace}
-			and retired_at is null and status in ('preparing','unknown') and expires_at > transaction_timestamp()
+			and retired_at is null and status = 'preparing' and expires_at > transaction_timestamp()
 			and ((${input.accepting} and (lease_expires_at is null or lease_expires_at <= transaction_timestamp()))
-				or (${input.continuing} and lease_owner = ${input.leaseOwner} and delivery_fence > 0
-					and lease_expires_at > transaction_timestamp())) order by sandbox_id limit 1`;
+				or (${Boolean(input.heldClaimSha256)} and lease_owner = ${input.leaseOwner} and delivery_fence > 0
+					and lease_expires_at > transaction_timestamp())) order by sandbox_id limit 64`;
+		const lease = leases.find(
+			({ sandbox_id, delivery_fence, due }) =>
+				due ||
+				sessionRecoveryClaimSha256V1(sandbox_id, delivery_fence) ===
+					input.heldClaimSha256,
+		);
 		if (lease)
 			return {
 				kind: "reserve-lease",

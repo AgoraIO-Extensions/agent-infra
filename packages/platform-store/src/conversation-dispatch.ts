@@ -113,7 +113,6 @@ import {
 } from "./session-sandbox-reconciliation.js";
 import { PostgresSessionSandboxReserveStoreV1 } from "./session-sandbox-reserves.js";
 import { readLegacyControlRecoveryInTransaction } from "./task-authorization-migration.ts";
-import { PostgresWecomChannelV1 } from "./wecom-channel.js";
 import {
 	decodePersistedWorkloadStateV1,
 	verifiedSessionDeploymentV1,
@@ -234,12 +233,6 @@ export class PostgresConversationDispatchStoreV1
 		>[0],
 	) {
 		return new PostgresSessionSandboxReserveStoreV1(options, this.#client);
-	}
-
-	openWecomAdmissionStore(
-		options: ConstructorParameters<typeof PostgresWecomChannelV1>[0],
-	) {
-		return new PostgresWecomChannelV1(options, this.#client);
 	}
 
 	observeSessionComputeRecovery(

@@ -1646,6 +1646,9 @@ async function createPreparedOwning(
 let sharedRecoveryDispatchStore:
 	| ReturnType<typeof openPostgresConversationDispatchStoreV1>
 	| undefined;
+let readRecoveryReserveState:
+	| (() => import("@agent-infra/platform-core").SessionRecoveryReserveWriterStateV1)
+	| undefined;
 
 async function createConversationPrepared(signal: AbortSignal) {
 	const deployment = await prepare(signal);
@@ -1658,7 +1661,11 @@ async function createConversationPrepared(signal: AbortSignal) {
 		sandboxPolicy: base.sandboxPolicy,
 		maximumWaitingTasksPerAgent: base.maximumWaitingTasksPerAgent,
 	});
-	const conversation = { ...base, dispatchStore: sharedRecoveryDispatchStore };
+	const conversation = {
+		...base,
+		dispatchStore: sharedRecoveryDispatchStore,
+		readSessionRecoveryReserveState: () => readRecoveryReserveState?.(),
+	};
 	if (workloadInput.runtimeModelVersion !== 4) return conversation;
 	let accepted:
 		| InstanceType<
@@ -1758,6 +1765,11 @@ export async function createPlatformSessionReserveWorkerOptionsV1(
 	const conversation = await createPlatformConversationWorkerOptionsV2(signal);
 	return {
 		workerId: conversation.workerId,
+		connectRecoveryState: (
+			read: () => import("@agent-infra/platform-core").SessionRecoveryReserveWriterStateV1,
+		) => {
+			readRecoveryReserveState = read;
+		},
 		store: conversation.dispatchStore.openSessionReserveStore({
 			databaseUrl: deployment.workload.databaseUrl,
 			configuration: sessionSandboxReserves,
@@ -1797,12 +1809,7 @@ export async function createPlatformConversationWorkerOptionsV2(
 }
 
 export async function createPlatformWecomWorkerInstanceV1(signal: AbortSignal) {
-	const deployment = await prepare(signal);
-	const { dispatchStore } =
-		await createPlatformConversationWorkerOptionsV2(signal);
-	return deployment.wecom.start(signal, (input) =>
-		dispatchStore.openWecomAdmissionStore(input),
-	);
+	return (await prepare(signal)).wecom.start(signal);
 }
 
 export async function createPlatformNativeMetadataGatewayOptionsV1(

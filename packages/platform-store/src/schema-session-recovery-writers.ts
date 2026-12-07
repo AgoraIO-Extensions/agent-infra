@@ -1,3 +1,4 @@
+import type { SessionRecoveryReserveWriterStateV1 } from "@agent-infra/platform-core";
 import { sql } from "drizzle-orm";
 import {
 	bigint,
@@ -5,6 +6,7 @@ import {
 	check,
 	index,
 	integer,
+	jsonb,
 	text,
 	timestamp,
 	uuid,
@@ -27,6 +29,9 @@ export const sessionRecoveryWriterObservations = platformSchema.table(
 		}).notNull(),
 		accepting: boolean("accepting").notNull(),
 		continuing: boolean("continuing").notNull(),
+		conversationClaims: text("conversation_claims").array(),
+		reserveState:
+			jsonb("reserve_state").$type<SessionRecoveryReserveWriterStateV1>(),
 		sequence: bigint("sequence", { mode: "bigint" }).notNull().default(sql`1`),
 		lastAt: timestamp("last_at", { withTimezone: true }).notNull(),
 		previousAt: timestamp("previous_at", { withTimezone: true }),

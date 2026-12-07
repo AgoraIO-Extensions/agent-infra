@@ -108,9 +108,7 @@ interface PlatformApiDeploymentModule {
 
 interface LoadedPlatformApiAssembly extends PlatformApiAssembly {
 	previewFileSdkCredentialsVerified?: boolean;
-	observeSessionRecoveryWriterV1(
-		readState: () => { accepting: boolean; continuing: boolean },
-	): void;
+	observeSessionRecoveryWriterV1(isAccepting: () => boolean): void;
 	browserAuth?: BrowserAuthHandler;
 	standardTemplateReleaseApp?: StandardTemplateReleaseApp;
 }
@@ -453,22 +451,8 @@ export async function startPlatformApiFromDeployment(
 			if (server?.listening) onListening();
 		});
 		if (!assembly) throw new Error("Platform API assembly is unavailable");
-		let activeRequests = 0;
-		server.on("request", (_request, response) => {
-			activeRequests++;
-			const finished = () => {
-				response.off("finish", finished);
-				response.off("close", finished);
-				activeRequests--;
-			};
-			response.once("finish", finished);
-			response.once("close", finished);
-		});
 		const listener = server;
-		assembly.observeSessionRecoveryWriterV1(() => ({
-			accepting: listener.listening,
-			continuing: activeRequests > 0,
-		}));
+		assembly.observeSessionRecoveryWriterV1(() => listener.listening);
 		if (observability.status().enabled) {
 			resourceSampling = startPlatformResourceSampling(
 				assembly.readResourceSnapshot,
