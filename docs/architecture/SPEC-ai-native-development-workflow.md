@@ -252,7 +252,14 @@ GitHub 校验 expected head、required checks 和 required conversation resoluti
 
 后续合入按 §6、§9 的角色、guard 及其他门禁执行。
 [#4520](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520) 的实际资格、采用、恢复、回退与回收按原 AC 取证。
-旧资格和 C1 unknown 只按原操作查询，保留原记录、UID 与绑定。新资格沿用一次新测量的预算。
+旧资格和 C1 unknown 只按原操作查询，保留原记录、UID 与绑定。该历史处置沿用当时一次新测量的预算。
+
+[#4520 后续授权](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520#issuecomment-7473480611)
+另批准原发布者在同一具名隔离安装追加一次合成资格测量，前两次资格登记和 unknown 保留。
+原发布者在 [#5309](https://github.com/AgoraIO-Extensions/agent-infra/issues/5309) 正常交付、评审、
+合入及签收后，沿原受保护维护入口派发全新 run 的 attempt 1，至多发送一次请求，按
+[隔离安装操作说明](../../deploy/ack/ACK-REDEPLOY-WORKFLOW.md)收口。后续评审、合入角色以及
+隔离安装的身份与权限沿用现行规则。
 
 ## 10. 安全与验证
 
