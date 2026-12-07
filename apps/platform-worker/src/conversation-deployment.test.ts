@@ -133,6 +133,8 @@ it.each([
 	"replacement-pod",
 	"replacement-pvc",
 	"readiness",
+	"old-host",
+	"wrong-grant",
 ] as const)(
 	"checks the live retained archive target and session readiness (%s)",
 	async (change) => {
@@ -145,21 +147,27 @@ it.each([
 			keyId: "archive-fixture",
 			privateKey: key.privateKey,
 		};
-		const fetchReadiness = vi.fn<typeof fetch>(async (_url, init) => {
+		const fetchReadiness = vi.fn<typeof fetch>(async (url, init) => {
 			const { grant, ...binding } = JSON.parse(String(init?.body));
+			expect(String(url)).toMatch(/\/internal\/runtime\/v2\/readiness$/);
 			expect(grant.token).toMatch(/^[^.]+[.][^.]+[.][^.]+$/);
 			expect(binding).not.toHaveProperty("browserBinding");
-			expect(binding.observationOnly).toBe(true);
+			const verify = runtimeIdentity.createWorkloadReadinessVerifierV2({
+				binding: {
+					workerId: binding.workerId,
+					agentId: binding.agentId,
+					workloadRevision: binding.workloadRevision,
+					fence: binding.fence,
+					imageDigest: binding.imageDigest,
+				},
+				expectedIssuer: signing.issuer,
+				publicKeys: new Map([[signing.keyId, key.publicKey]]),
+			});
+			const { grantId } = verify({ ...binding, grant }, signing.workerId);
 			return Response.json({
 				...binding,
+				grantId: change === "wrong-grant" ? "another-grant" : grantId,
 				core: "passed",
-				capabilities: {
-					modelSelection: false,
-					attachments: false,
-					resultFiles: false,
-					connection: false,
-					supplementaryInstruction: false,
-				},
 			});
 		});
 		const probeRuntime = vi.fn(
@@ -198,6 +206,15 @@ it.each([
 		await receive(f.claim, signal);
 		const pod = await f.client.read<V1Pod>("Pod", f.claim.sandbox.resourceName);
 		if (!pod?.metadata) throw new Error("Expected prepared Pod");
+		const bindingVariable = pod.spec?.containers[0]?.env?.find(
+			(variable) =>
+				variable.name === "AGENT_INFRA_RUNTIME_ARCHIVE_READINESS_BINDING",
+		);
+		expect(JSON.parse(bindingVariable?.value ?? "{}")).toMatchObject({
+			agentId: f.claim.sandbox.agentId,
+			workerId: signing.workerId,
+			fence: f.claim.resourceFence,
+		});
 		pod.status = {
 			phase: "Running",
 			conditions: [{ type: "Ready", status: "True" }],
@@ -227,6 +244,8 @@ it.each([
 		}
 		if (change === "readiness")
 			fetchReadiness.mockResolvedValue(new Response(null, { status: 403 }));
+		if (change === "old-host")
+			fetchReadiness.mockResolvedValue(new Response(null, { status: 404 }));
 		const target = resolver({
 			signal,
 			purpose: "control",
@@ -258,7 +277,7 @@ it.each([
 		if (change === "original") {
 			const verified = await target;
 			expect(fetchReadiness.mock.calls[0]?.[0]).toBe(
-				`${verified.baseUrl}/internal/runtime/v1/readiness`,
+				`${verified.baseUrl}/internal/runtime/v2/readiness`,
 			);
 			expect(verified.archiveTarget).toMatchObject({
 				resourceFence: f.claim.resourceFence + 1,
@@ -277,9 +296,12 @@ it.each([
 			await expect(target).rejects.toMatchObject({
 				code: "RUNTIME_WORKLOAD_UNAVAILABLE",
 			});
-			expect(probeRuntime).toHaveBeenCalledTimes(
-				change === "readiness" ? 1 : 0,
-			);
+			expect(probeRuntime).toHaveBeenCalledTimes(resourceKind ? 0 : 1);
+			expect(fetchReadiness).toHaveBeenCalledTimes(resourceKind ? 0 : 1);
+			if (!resourceKind)
+				expect(String(fetchReadiness.mock.calls[0]?.[0])).toMatch(
+					/\/internal\/runtime\/v2\/readiness$/,
+				);
 		}
 	},
 );

@@ -1457,7 +1457,7 @@ export function createSessionSandboxResourceInputResolverV1(
 				`${workloadResourceNameV1(binding.agentId)}-data`
 		)
 			throw new WorkloadKubernetesError("policy");
-		const runtime = runtimeFor(
+		const runtimeInput = runtimeFor(
 			binding,
 			policy,
 			deployment,
@@ -1466,6 +1466,10 @@ export function createSessionSandboxResourceInputResolverV1(
 			generation,
 			resourceFence,
 		);
+		const runtime = runtimeInput && {
+			...runtimeInput,
+			archiveReadinessWorkloadRevision: deployment.workloadRevision,
+		};
 		const originalPolicy = originalSessionResourcePolicy(
 			workload.policy,
 			policy.resourceConfigurationHash,

@@ -331,6 +331,7 @@ export function createPlatformConversationWorkerV2(
 		: controller.signal;
 	const store = openPostgresConversationDispatchStoreV1({
 		databaseUrl: options.databaseUrl,
+		archiveReadinessVersion: 2,
 		userDirectory: options.directory,
 		evaluationPolicy: options.evaluationPolicy,
 		sandboxPolicy: options.sandboxPolicy,

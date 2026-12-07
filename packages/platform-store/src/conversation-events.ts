@@ -16,6 +16,7 @@ import {
 	isConfirmedResultFileV1,
 	isWorkspaceReferenceV1,
 	type PersistedRuntimeConversationEventV1,
+	parseConversationArchiveTargetProofV1,
 	parseConversationOperationEventV2,
 	parseConversationOperationFactV2,
 	parseConversationPersistedEventPayloadV1,
@@ -99,6 +100,7 @@ interface EventRow {
 
 interface DispatchLeaseRow {
 	readonly archive_recovery_intent: string | null;
+	readonly archive_readiness_v2: boolean | null;
 	readonly metadata_recovery: boolean;
 	readonly execution_id: string | null;
 	readonly operation: string;
@@ -391,18 +393,24 @@ function command(value: unknown): ConversationEventCommandV1 {
 			: eventTransition(input.transition, event);
 	const dispatchLease = (() => {
 		if (input.dispatchLease === undefined) return undefined;
-		const lease = exactRecord(input.dispatchLease, [
-			"schemaVersion",
-			"itemId",
-			"leaseOwner",
-			"deliveryFence",
-		]);
+		const lease = exactRecord(
+			input.dispatchLease,
+			["schemaVersion", "itemId", "leaseOwner", "deliveryFence"],
+			["archiveTarget"],
+		);
 		if (lease.schemaVersion !== 1) return unavailable();
 		return {
 			schemaVersion: 1 as const,
 			itemId: text(lease.itemId),
 			leaseOwner: text(lease.leaseOwner),
 			deliveryFence: safeInteger(lease.deliveryFence, 1),
+			...(lease.archiveTarget !== undefined
+				? {
+						archiveTarget: parseConversationArchiveTargetProofV1(
+							lease.archiveTarget,
+						),
+					}
+				: {}),
 		};
 	})();
 	return {
@@ -870,6 +878,7 @@ async function currentDispatchLease(
 	const rows = await transaction<DispatchLeaseRow[]>`
 		select id, scope_type, scope_id, status, lease_owner, operation, payload->>'executionId' as execution_id, payload ? 'metadataRecovery' as metadata_recovery,
 			payload->>'archiveRecoveryIntentId' as archive_recovery_intent,
+			payload->'archiveReadinessVersion' = '2'::jsonb as archive_readiness_v2,
 			delivery_fence::text,
 			lease_expires_at > clock_timestamp() as lease_active
 		from platform.outbox_items
@@ -889,6 +898,7 @@ async function currentDispatchLease(
 		row.status === "processing" &&
 		(!row.archive_recovery_intent ||
 			(command.transition === undefined &&
+				row.archive_readiness_v2 === true &&
 				row.execution_id === command.executionId &&
 				row.archive_recovery_intent === lockedArchiveIntent &&
 				command.dispatchLease.archiveTarget !== undefined &&

@@ -121,6 +121,7 @@ export async function stageArchiveRecovery(
 	tx: Transaction,
 	query: ConversationArchiveRecoveryQueryV1,
 	authority: ConversationExecutionAuthorityV1,
+	writeEnabled: boolean,
 ): Promise<ConversationArchiveRecoveryResultV1> {
 	if (!authority.taskBoundary) return { outcome: "denied" };
 	const boundary = parseTaskAuthorizationBoundaryV1(authority.taskBoundary);
@@ -199,6 +200,7 @@ export async function stageArchiveRecovery(
 			? { outcome: "coalesced", recoveryRef: id }
 			: { outcome: "conflict" };
 	}
+	if (!writeEnabled) return { outcome: "not_applicable" };
 
 	const last = await readLatestArchive(
 		tx,
@@ -231,6 +233,7 @@ export async function stageArchiveRecovery(
 	if (activeIntent) return { outcome: "conflict" };
 	const payload = {
 		schemaVersion: 1,
+		readinessVersion: 2,
 		itemId: original.id,
 		executionId: execution.execution_id,
 		conversationId: conversation.id,
@@ -265,6 +268,7 @@ type ArchiveIntent = {
 		conversationId: string;
 		failureRef: string;
 		failureRevision: number;
+		readinessVersion?: number;
 		failedOutboxFence: number;
 		boundary: unknown;
 	};
@@ -290,6 +294,7 @@ export async function hasPendingArchiveRecovery(
 	const [intent] = await tx`
 		select 1 from platform.outbox_items
 		where scope_type=${archiveRecoveryScope} and scope_id=${itemId} and operation=${archiveRecoveryOperation}
+			and payload->'readinessVersion' = '2'::jsonb
 			and status in ('pending','processing') limit 1
 	`;
 	return Boolean(intent);
@@ -302,7 +307,10 @@ export async function claimArchivePreflight(
 	leaseDurationMs: number,
 ) {
 	const intent = await readIntent(tx, original.id);
-	if (!intent || (intent.status === "processing" && intent.fresh))
+	if (
+		intent?.payload.readinessVersion !== 2 ||
+		(intent.status === "processing" && intent.fresh)
+	)
 		return undefined;
 	const [lease] = await tx<{ fence: string }[]>`
 		update platform.outbox_items
@@ -510,6 +518,7 @@ export async function readBoundArchiveRecovery(
 	const intent = await readIntent(tx, claim.itemId, recovery.intentId);
 	if (
 		!intent ||
+		intent.payload.readinessVersion !== 2 ||
 		intent.payload.executionId !== claim.executionId ||
 		intent.payload.conversationId !== claim.conversationId ||
 		intent.payload.itemId !== claim.itemId ||

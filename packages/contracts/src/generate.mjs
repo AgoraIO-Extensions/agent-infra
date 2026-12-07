@@ -169,8 +169,12 @@ import {
 	sessionVolumePodUidHeader,
 	sessionVolumeUsagePath,
 	WorkloadReadinessRequestV1Schema,
+	WorkloadReadinessRequestV2Schema,
 	WorkloadReadinessResponseV1Schema,
+	WorkloadReadinessResponseV2Schema,
 	WorkloadReadinessV1SchemaDefinitions,
+	WorkloadReadinessV2SchemaDefinitions,
+	workloadReadinessV2Path,
 } from "./runtime/index.ts";
 import {
 	ConnectionInstallationV1SchemaDefinitions,
@@ -295,6 +299,14 @@ const artifactPaths = {
 	readinessOpenapi: resolve(
 		artifactRoot,
 		"openapi/runtime-readiness.v1.openapi.json",
+	),
+	readinessV2JsonSchema: resolve(
+		artifactRoot,
+		"json-schema/runtime-readiness.v2.schema.json",
+	),
+	readinessV2Openapi: resolve(
+		artifactRoot,
+		"openapi/runtime-readiness.v2.openapi.json",
 	),
 	fileJsonSchema: resolve(artifactRoot, "json-schema/files.v1.schema.json"),
 	fileOpenapi: resolve(artifactRoot, "openapi/files.v1.openapi.json"),
@@ -1299,6 +1311,35 @@ function buildArtifacts() {
 					RuntimeServiceBearer: { type: "http", scheme: "bearer" },
 				},
 				schemas: WorkloadReadinessV1SchemaDefinitions,
+			},
+		}),
+		readinessV2JsonSchema: jsonSchemaDocument({
+			id: "https://github.com/AgoraIO-Extensions/agent-infra/schemas/runtime-readiness.v2.schema.json",
+			title: "Agent Infra Workload Readiness V2",
+			definitions: WorkloadReadinessV2SchemaDefinitions,
+		}),
+		readinessV2Openapi: createDocument({
+			openapi: "3.1.0",
+			info: {
+				title: "Agent Infra Workload Readiness Contract",
+				version: "2.0.0",
+			},
+			security: [{ RuntimeServiceBearer: [] }],
+			paths: {
+				[workloadReadinessV2Path]: {
+					post: postOperation(
+						"readWorkloadReadinessV2",
+						WorkloadReadinessRequestV2Schema,
+						WorkloadReadinessResponseV2Schema,
+						"application/json",
+					),
+				},
+			},
+			components: {
+				securitySchemes: {
+					RuntimeServiceBearer: { type: "http", scheme: "bearer" },
+				},
+				schemas: WorkloadReadinessV2SchemaDefinitions,
 			},
 		}),
 		fileJsonSchema: jsonSchemaDocument({

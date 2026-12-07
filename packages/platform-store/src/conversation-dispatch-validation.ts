@@ -56,6 +56,11 @@ export function exactPayload(
 	}
 	const archiveRecoveryIntentId = input.archiveRecoveryIntentId;
 	if (
+		(archiveRecoveryIntentId !== undefined) !==
+		(input.archiveReadinessVersion === 2)
+	)
+		return undefined;
+	if (
 		archiveRecoveryIntentId !== undefined &&
 		(!isTurn(operation) ||
 			metadataRecovery ||
@@ -97,7 +102,9 @@ export function exactPayload(
 						"sessionGeneration",
 						...(hasSelection ? selectionKeys : []),
 						...(metadataRecovery ? ["metadataRecovery"] : []),
-						...(archiveRecoveryIntentId ? ["archiveRecoveryIntentId"] : []),
+						...(archiveRecoveryIntentId
+							? ["archiveRecoveryIntentId", "archiveReadinessVersion"]
+							: []),
 					],
 	);
 	if (isBrowserHandoff) {

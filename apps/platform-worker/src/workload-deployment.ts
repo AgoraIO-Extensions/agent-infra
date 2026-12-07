@@ -10,11 +10,18 @@ import { registeredSessionPodToken } from "@agent-infra/agent-runtime";
 import {
 	PI_BROWSER_SESSION_READINESS_TIMEOUT_MS,
 	WorkloadReadinessGrantClaimsV1Schema,
+	WorkloadReadinessGrantClaimsV2Schema,
 	type WorkloadReadinessGrantV1,
+	type WorkloadReadinessGrantV2,
 	WorkloadReadinessRequestBindingV1Schema,
+	WorkloadReadinessRequestBindingV2Schema,
 	type WorkloadReadinessRequestV1,
 	WorkloadReadinessRequestV1Schema,
+	type WorkloadReadinessRequestV2,
+	WorkloadReadinessRequestV2Schema,
 	WorkloadReadinessResponseV1Schema,
+	WorkloadReadinessResponseV2Schema,
+	workloadReadinessV2Path,
 } from "@agent-infra/contracts/runtime";
 import { createOciImageRegistryAdapterV1 } from "@agent-infra/image-registry";
 import {
@@ -50,6 +57,7 @@ import type { WorkloadBrowserBindingResolverV1 } from "./workload-runtime.js";
 import type { PlatformWorkloadWorkerOptionsV1 } from "./workload-worker.js";
 
 type ProbeRequest = Omit<WorkloadReadinessRequestV1, "grant">;
+type ProbeRequestV2 = Omit<WorkloadReadinessRequestV2, "grant">;
 
 export interface WorkloadRuntimeProbeAuthorizationV1 {
 	/** The deployment signs only this probe, never a task or tool authorization. */
@@ -61,6 +69,13 @@ export interface WorkloadRuntimeProbeAuthorizationV1 {
 	): Promise<{
 		readonly serviceToken: string;
 		readonly grant: WorkloadReadinessGrantV1;
+	}>;
+	authorizeV2?(
+		input: { readonly request: ProbeRequestV2 },
+		signal: AbortSignal,
+	): Promise<{
+		readonly serviceToken: string;
+		readonly grant: WorkloadReadinessGrantV2;
 	}>;
 }
 
@@ -401,8 +416,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 						input.workloadRevision < 1
 					)
 						throw new Error();
-					const request = WorkloadReadinessRequestBindingV1Schema.parse({
-						schemaVersion: 1,
+					const common = {
 						requestId: randomUUID(),
 						traceId,
 						workerId: options.workerId,
@@ -410,15 +424,23 @@ export function createWorkloadRuntimeProbeV1(options: {
 						workloadRevision: input.workloadRevision,
 						fence: input.fence,
 						imageDigest: input.imageDigest,
-						...(archive ? { observationOnly: true as const } : {}),
-						...(browser ? { browserDeclaration: browser } : {}),
-						...(browser && input.browserRelease
-							? { browserRelease: input.browserRelease }
-							: {}),
-						...(browser && input.browserBinding
-							? { browserBinding: input.browserBinding }
-							: {}),
-					});
+					};
+					const request = archive
+						? WorkloadReadinessRequestBindingV2Schema.parse({
+								...common,
+								schemaVersion: 2,
+							})
+						: WorkloadReadinessRequestBindingV1Schema.parse({
+								...common,
+								schemaVersion: 1,
+								...(browser ? { browserDeclaration: browser } : {}),
+								...(browser && input.browserRelease
+									? { browserRelease: input.browserRelease }
+									: {}),
+								...(browser && input.browserBinding
+									? { browserBinding: input.browserBinding }
+									: {}),
+							});
 					if (
 						browser &&
 						(!input.browserBinding ||
@@ -430,17 +452,21 @@ export function createWorkloadRuntimeProbeV1(options: {
 					)
 						throw new Error();
 					phase = "authorization";
-					const authorization = await options.authorization.authorize(
-						{ request },
-						signal,
-					);
+					const authorization =
+						request.schemaVersion === 2
+							? await options.authorization.authorizeV2?.({ request }, signal)
+							: await options.authorization.authorize({ request }, signal);
 					signal.throwIfAborted();
 					if (
+						!authorization ||
 						typeof authorization.serviceToken !== "string" ||
 						!/^[\x21-\x7e]{1,8192}$/.test(authorization.serviceToken)
 					)
 						throw new Error();
-					const body = WorkloadReadinessRequestV1Schema.parse({
+					const bodySchema = archive
+						? WorkloadReadinessRequestV2Schema
+						: WorkloadReadinessRequestV1Schema;
+					const body = bodySchema.parse({
 						...request,
 						grant: authorization.grant,
 					});
@@ -452,7 +478,10 @@ export function createWorkloadRuntimeProbeV1(options: {
 						segments.some((part) => !/^[A-Za-z0-9_-]+$/.test(part))
 					)
 						throw new Error();
-					const claims = WorkloadReadinessGrantClaimsV1Schema.parse(
+					const claimsSchema = archive
+						? WorkloadReadinessGrantClaimsV2Schema
+						: WorkloadReadinessGrantClaimsV1Schema;
+					const claims = claimsSchema.parse(
 						JSON.parse(
 							Buffer.from(segments[1] ?? "", "base64url").toString("utf8"),
 						),
@@ -481,7 +510,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 					}
 					phase = "transport";
 					const response = await (options.fetch ?? inClusterRuntimeFetch)(
-						`${origin}/internal/runtime/v1/readiness`,
+						`${origin}${archive ? workloadReadinessV2Path : "/internal/runtime/v1/readiness"}`,
 						{
 							method: "POST",
 							redirect: "error",
@@ -514,6 +543,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 							);
 						if (
 							!response.ok ||
+							(archive && status !== 200) ||
 							!reader ||
 							Number(response.headers.get("content-length")) > 65_536
 						)
@@ -537,7 +567,9 @@ export function createWorkloadRuntimeProbeV1(options: {
 							),
 						);
 						phase = "response_schema";
-						const result = WorkloadReadinessResponseV1Schema.parse(value);
+						const result = archive
+							? WorkloadReadinessResponseV2Schema.parse(value)
+							: WorkloadReadinessResponseV1Schema.parse(value);
 						phase = "response_binding";
 						if (
 							Object.entries(request).some(
@@ -547,9 +579,16 @@ export function createWorkloadRuntimeProbeV1(options: {
 							)
 						)
 							throw new Error();
+						if (
+							result.schemaVersion === 2 &&
+							(result.grantId !== claims.grantId ||
+								Date.now() >= claims.expiresAt)
+						)
+							throw new Error();
 						return {
 							core: "passed" as const,
-							capabilities: result.capabilities,
+							capabilities:
+								result.schemaVersion === 1 ? result.capabilities : undefined,
 						};
 					} finally {
 						signal.removeEventListener("abort", cancelRead);
@@ -618,49 +657,73 @@ export function createWorkloadReadinessAuthorizationV1(options: {
 		throw new WorkloadDeploymentErrorV1("WORKER_CONFIGURATION_INVALID");
 	}
 	const { workerId, issuer, keyId, serviceToken } = options;
+	function signReadiness(
+		value: ProbeRequest | ProbeRequestV2,
+		signal: AbortSignal,
+	) {
+		try {
+			signal.throwIfAborted();
+			const request =
+				value.schemaVersion === 2
+					? WorkloadReadinessRequestBindingV2Schema.parse(value)
+					: WorkloadReadinessRequestBindingV1Schema.parse(value);
+			if (request.workerId !== workerId) throw new Error();
+			const now = (options.now ?? Date.now)();
+			const claimsSchema =
+				request.schemaVersion === 2
+					? WorkloadReadinessGrantClaimsV2Schema
+					: WorkloadReadinessGrantClaimsV1Schema;
+			const claims = claimsSchema.parse({
+				...request,
+				issuer,
+				audience:
+					request.schemaVersion === 2
+						? "runtime_host_readiness_v2"
+						: "runtime_host_readiness",
+				purpose: "readiness.read",
+				grantId: randomUUID(),
+				issuedAt: now,
+				expiresAt: now + 30_000,
+			});
+			const header = Buffer.from(
+				JSON.stringify({
+					alg: "EdDSA",
+					kid: keyId,
+					typ: "workload-readiness+jws",
+				}),
+			).toString("base64url");
+			const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
+			const unsigned = `${header}.${payload}`;
+			const signature = sign(
+				null,
+				Buffer.from(unsigned, "ascii"),
+				key,
+			).toString("base64url");
+			return `${unsigned}.${signature}`;
+		} catch {
+			throw new WorkloadDeploymentErrorV1("WORKER_RUNTIME_PROBE_FAILED");
+		}
+	}
 	return {
-		async authorize({ request: value }, signal) {
-			try {
-				signal.throwIfAborted();
-				const request = WorkloadReadinessRequestBindingV1Schema.parse(value);
-				if (request.workerId !== workerId) throw new Error();
-				const now = (options.now ?? Date.now)();
-				const claims = WorkloadReadinessGrantClaimsV1Schema.parse({
-					...request,
-					issuer,
-					audience: "runtime_host_readiness",
-					purpose: "readiness.read",
-					grantId: randomUUID(),
-					issuedAt: now,
-					expiresAt: now + 30_000,
-				});
-				const header = Buffer.from(
-					JSON.stringify({
-						alg: "EdDSA",
-						kid: keyId,
-						typ: "workload-readiness+jws",
-					}),
-				).toString("base64url");
-				const payload = Buffer.from(JSON.stringify(claims)).toString(
-					"base64url",
-				);
-				const unsigned = `${header}.${payload}`;
-				const signature = sign(
-					null,
-					Buffer.from(unsigned, "ascii"),
-					key,
-				).toString("base64url");
-				return {
-					serviceToken,
-					grant: {
-						schemaVersion: 1,
-						format: "workload-readiness-jws",
-						token: `${unsigned}.${signature}`,
-					},
-				};
-			} catch {
-				throw new WorkloadDeploymentErrorV1("WORKER_RUNTIME_PROBE_FAILED");
-			}
+		async authorize({ request }, signal) {
+			return {
+				serviceToken,
+				grant: {
+					schemaVersion: 1,
+					format: "workload-readiness-jws",
+					token: signReadiness(request, signal),
+				},
+			};
+		},
+		async authorizeV2({ request }, signal) {
+			return {
+				serviceToken,
+				grant: {
+					schemaVersion: 2,
+					format: "workload-readiness-jws",
+					token: signReadiness(request, signal),
+				},
+			};
 		},
 	};
 }

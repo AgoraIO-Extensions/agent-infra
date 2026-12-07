@@ -132,6 +132,7 @@ export async function claimWork(
 	},
 	userDirectory?: TaskUserDirectoryV1,
 	evaluationPolicy?: EvaluationCurrentPolicyReaderV1,
+	archiveReadinessVersion?: 2,
 ): Promise<ConversationDispatchClaimDecisionV1> {
 	// Application/use governance precedes the original Agent -> Conversation -> Outbox locks.
 	await lockWaitingTaskAuthority(transaction, input.itemId);
@@ -158,6 +159,7 @@ export async function claimWork(
 	if (!isolationWork && outbox.status === "succeeded")
 		return { outcome: "succeeded" };
 	const preflight =
+		archiveReadinessVersion === 2 &&
 		outbox.status === "failed" &&
 		payloadCanResume(outbox) &&
 		(await hasPendingArchiveRecovery(transaction, outbox.id));
@@ -179,6 +181,8 @@ export async function claimWork(
 			return { outcome: "failed" };
 		return { outcome: "stale" };
 	}
+	if (payload.archiveRecoveryIntentId && archiveReadinessVersion !== 2)
+		return { outcome: "stale" };
 	const execution = await lockExecution(
 		transaction,
 		payload.conversationId,

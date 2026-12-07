@@ -32,6 +32,7 @@ import {
 	createRuntimeExecutionKeyRecoveryValidatorV4,
 	createRuntimeExecutionKeyRecoveryValidatorV5,
 	createWorkloadReadinessVerifierV1,
+	createWorkloadReadinessVerifierV2,
 	discoverRuntimeBrowserCapabilityV1,
 	executorControlRequestV1,
 	executorRunnerControlOriginV1,
@@ -87,6 +88,7 @@ import {
 	readRuntimeModelConfigurationV4,
 	readSessionScopeAttestationV1,
 	readWorkloadReadinessBindingV1,
+	readWorkloadReadinessBindingV2,
 	runtimeConfigurationInvalid,
 } from "./configuration.js";
 import {
@@ -543,6 +545,7 @@ export async function assembleRuntimeHost(
 	}
 	const port = runtimePort(environment.PORT, 3003);
 	const readinessBinding = readWorkloadReadinessBindingV1(environment);
+	const archiveReadinessBinding = readWorkloadReadinessBindingV2(environment);
 	const runtimeWorkerId =
 		readinessBinding?.workerId ??
 		(binding === "codex"
@@ -555,6 +558,11 @@ export async function assembleRuntimeHost(
 	)
 		runtimeConfigurationInvalid();
 	if (runtimeWorkerId !== undefined && !runtimeWorkerId.trim())
+		runtimeConfigurationInvalid();
+	if (
+		archiveReadinessBinding &&
+		archiveReadinessBinding.workerId !== runtimeWorkerId
+	)
 		runtimeConfigurationInvalid();
 	const keyId = required("AGENT_INFRA_RUNTIME_GRANT_KEY_ID");
 	const serviceToken = required("AGENT_INFRA_RUNTIME_SERVICE_TOKEN");
@@ -1593,6 +1601,15 @@ export async function assembleRuntimeHost(
 						}),
 					}
 				: {}),
+			...(archiveReadinessBinding
+				? {
+						readinessVerifierV2: createWorkloadReadinessVerifierV2({
+							binding: archiveReadinessBinding,
+							expectedIssuer,
+							publicKeys: new Map([[keyId, publicKey]]),
+						}),
+					}
+				: {}),
 			store,
 			driver,
 			grantValidation: { expectedIssuer },
@@ -1736,6 +1753,9 @@ export async function assembleRuntimeHost(
 			...(connectionConsumer ? { connectionConsumer } : {}),
 			...(readinessBinding
 				? { readinessWorkerId: readinessBinding.workerId }
+				: {}),
+			...(archiveReadinessBinding
+				? { readinessWorkerIdV2: archiveReadinessBinding.workerId }
 				: {}),
 			...(runtimeWorkerId
 				? {

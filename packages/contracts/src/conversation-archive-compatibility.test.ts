@@ -54,20 +54,33 @@ it("admits only the pinned negotiated archive and checkpoint additions and prese
 				"utf8",
 			),
 		);
-		const oldReadiness = structuredClone(readiness);
+		const expandedV1 = structuredClone(readiness);
 		for (const name of [
 			"WorkloadReadinessRequestV1",
 			"WorkloadReadinessGrantClaimsV1",
 			"WorkloadReadinessResponseV1",
 		])
-			delete oldReadiness.components.schemas[name].properties.observationOnly;
-		expect(await compare(oldReadiness, readiness)).toBe(0);
-		expect(await compare(readiness, oldReadiness)).toBe(1);
-		const required = structuredClone(readiness);
-		required.components.schemas.WorkloadReadinessRequestV1.required.push(
-			"observationOnly",
+			expandedV1.components.schemas[name].properties.observationOnly = {
+				const: true,
+				type: "boolean",
+			};
+		expect(await compare(readiness, expandedV1)).toBe(1);
+		const readinessV2 = JSON.parse(
+			await readFile(
+				join(
+					repo,
+					"packages/contracts/artifacts/openapi/runtime-readiness.v2.openapi.json",
+				),
+				"utf8",
+			),
 		);
-		expect(await compare(oldReadiness, required)).toBe(1);
+		expect(Object.keys(readinessV2.paths)).toEqual([
+			"/internal/runtime/v2/readiness",
+		]);
+		expect(readinessV2.security).toEqual([{ RuntimeServiceBearer: [] }]);
+		expect(
+			readinessV2.components.schemas.WorkloadReadinessResponseV2.required,
+		).toContain("grantId");
 		for (const mutate of [
 			(v: typeof after) => {
 				delete v.components.schemas.ExecutionDetailProjectionV2.oneOf[0]

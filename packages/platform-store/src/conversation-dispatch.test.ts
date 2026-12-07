@@ -14475,6 +14475,10 @@ describe("terminal original Turn control authority (#4266)", () => {
 			};
 			const executionTransaction =
 				new PostgresConversationExecutionTransactionV1({ databaseUrl });
+			const suspendedWriter = new PostgresConversationExecutionTransactionV1({
+				databaseUrl,
+				archiveRecoveryWriteEnabled: false,
+			});
 			let directoryActive = true;
 			const userDirectory = {
 				async resolveUser(userId: string) {
@@ -14496,7 +14500,28 @@ describe("terminal original Turn control authority (#4266)", () => {
 			const store = new PostgresConversationDispatchStoreV1({
 				databaseUrl,
 				userDirectory,
+				archiveReadinessVersion: 2,
 			});
+			const legacyWorker = new PostgresConversationDispatchStoreV1({
+				databaseUrl,
+			});
+			const legacyCannotClaim = async () => {
+				expect(
+					await legacyWorker.findDispatchable({ limit: 256 }),
+				).not.toContainEqual(expect.objectContaining({ itemId: work.itemId }));
+				const before = await dispatchState(work);
+				expect(
+					(
+						await legacyWorker.claim({
+							schemaVersion: 1,
+							itemId: work.itemId,
+							workerId: "legacy-worker",
+							leaseDurationMs: 30_000,
+						})
+					).outcome,
+				).not.toBe("claimed");
+				expect(await dispatchState(work)).toEqual(before);
+			};
 			const readAuthority = {
 				schemaVersion: 1 as const,
 				actorId: "actor-dispatch",
@@ -14638,6 +14663,13 @@ describe("terminal original Turn control authority (#4266)", () => {
 				const stage = (query = request, authority = readAuthority) =>
 					executionTransaction.requestArchiveRecovery({ query, authority });
 				expect(
+					await suspendedWriter.requestArchiveRecovery({
+						query: request,
+						authority: readAuthority,
+					}),
+				).toEqual({ outcome: "not_applicable" });
+				expect(await observe()).toEqual(history);
+				expect(
 					await stage({ ...request, executionId: "wrong-execution" }),
 				).toEqual({ outcome: "denied" });
 				expect(
@@ -14704,7 +14736,17 @@ describe("terminal original Turn control authority (#4266)", () => {
 					"scheduled",
 				]);
 				expect(scheduled[0]?.recoveryRef).toBe(scheduled[1]?.recoveryRef);
+				expect(
+					await suspendedWriter.requestArchiveRecovery({
+						query: second,
+						authority: readAuthority,
+					}),
+				).toEqual({
+					outcome: "coalesced",
+					recoveryRef: scheduled[0]?.recoveryRef,
+				});
 				expect((await dispatchState(work))?.status).toBe("failed");
+				await legacyCannotClaim();
 				const lease = await store.claim({
 					schemaVersion: 1,
 					itemId: work.itemId,
@@ -14754,6 +14796,7 @@ describe("terminal original Turn control authority (#4266)", () => {
 					ref: scheduled[0]?.recoveryRef,
 					status: "pending",
 				});
+				await legacyCannotClaim();
 				expect((await stage(second)).outcome).toBe("coalesced");
 				expect((await observe()).at(-1)?.details.archive.deadlineAtMs).toBe(
 					opened.deadlineAtMs,
@@ -14771,6 +14814,7 @@ describe("terminal original Turn control authority (#4266)", () => {
 				directoryActive = true;
 				await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second'
 				where id=${work.itemId} and status='processing'`;
+				await legacyCannotClaim();
 				advanceFenceDuringEvent = true;
 				expect((await run("stale-resource-fence")).outcome).toBe("stale");
 				expect(acknowledgements).toEqual([]);
@@ -14870,6 +14914,8 @@ describe("terminal original Turn control authority (#4266)", () => {
 				await Promise.all([
 					store.close(),
 					executionTransaction.close(),
+					legacyWorker.close(),
+					suspendedWriter.close(),
 					eventsTransaction.close(),
 				]);
 			}

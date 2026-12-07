@@ -402,7 +402,7 @@ export const pilotOperationOpenApiPathsV2 = {
 		{
 			get: {
 				...executionRead,
-			security: personalConversationSecurity,
+				security: personalConversationSecurity,
 				operationId: "readOriginalTurnArchiveFailureV1",
 				responses: {
 					...executionRead.responses,
@@ -419,7 +419,7 @@ export const pilotOperationOpenApiPathsV2 = {
 			},
 			post: {
 				...executionRead,
-			security: personalConversationSecurity,
+				security: personalConversationSecurity,
 				operationId: "requestOriginalTurnArchiveRecoveryV1",
 				requestParams: {
 					...executionRead.requestParams,

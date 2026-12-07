@@ -33,8 +33,6 @@ export const WorkloadReadinessRequestBindingV1Schema =
 		schemaVersion: z.literal(1),
 		requestId: RequestIdV1Schema,
 		traceId: TraceIdV1Schema,
-		/** Control read only. This probe never refreshes or invalidates Browser assembly. */
-		observationOnly: z.literal(true).optional(),
 		browserDeclaration: BrowserCapabilityDeclarationV1Schema.optional(),
 		browserBinding: BrowserCapabilityBindingV1Schema.optional(),
 		browserRelease: z
@@ -89,4 +87,47 @@ export const WorkloadReadinessV1SchemaDefinitions = {
 	WorkloadReadinessGrantClaimsV1: WorkloadReadinessGrantClaimsV1Schema,
 	WorkloadReadinessRequestV1: WorkloadReadinessRequestV1Schema,
 	WorkloadReadinessResponseV1: WorkloadReadinessResponseV1Schema,
+};
+
+export const workloadReadinessV2Path = "/internal/runtime/v2/readiness";
+export const WorkloadReadinessRequestBindingV2Schema =
+	WorkloadReadinessBindingV1Schema.extend({
+		schemaVersion: z.literal(2),
+		requestId: RequestIdV1Schema,
+		traceId: TraceIdV1Schema,
+	});
+export const WorkloadReadinessGrantV2Schema =
+	WorkloadReadinessGrantV1Schema.extend({ schemaVersion: z.literal(2) });
+export const WorkloadReadinessGrantClaimsV2Schema =
+	WorkloadReadinessRequestBindingV2Schema.extend({
+		issuer: z.string().min(1).max(256),
+		audience: z.literal("runtime_host_readiness_v2"),
+		purpose: z.literal("readiness.read"),
+		grantId: OpaqueIdV1Schema,
+		issuedAt: z.number().int().positive().safe(),
+		expiresAt: z.number().int().positive().safe(),
+	});
+export const WorkloadReadinessRequestV2Schema =
+	WorkloadReadinessRequestBindingV2Schema.extend({
+		grant: WorkloadReadinessGrantV2Schema,
+	});
+export const WorkloadReadinessResponseV2Schema =
+	WorkloadReadinessRequestBindingV2Schema.extend({
+		grantId: OpaqueIdV1Schema,
+		core: z.literal("passed"),
+	});
+export type WorkloadReadinessGrantV2 = z.infer<
+	typeof WorkloadReadinessGrantV2Schema
+>;
+export type WorkloadReadinessRequestV2 = z.infer<
+	typeof WorkloadReadinessRequestV2Schema
+>;
+export type WorkloadReadinessResponseV2 = z.infer<
+	typeof WorkloadReadinessResponseV2Schema
+>;
+export const WorkloadReadinessV2SchemaDefinitions = {
+	WorkloadReadinessGrantV2: WorkloadReadinessGrantV2Schema,
+	WorkloadReadinessGrantClaimsV2: WorkloadReadinessGrantClaimsV2Schema,
+	WorkloadReadinessRequestV2: WorkloadReadinessRequestV2Schema,
+	WorkloadReadinessResponseV2: WorkloadReadinessResponseV2Schema,
 };

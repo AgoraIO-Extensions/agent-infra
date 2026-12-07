@@ -802,6 +802,8 @@ export function assemblePlatformApi(
 		};
 	const conversationTransaction =
 		new PostgresConversationExecutionTransactionV1({
+			archiveRecoveryWriteEnabled:
+				process.env.PLATFORM_ORIGINAL_TURN_ARCHIVE_RECOVERY_WRITE === "true",
 			relayDirectory: externalStore,
 			confirmSavedPersonalRelayKey:
 				savedKeyCandidatesTransport?.confirmSavedPersonalRelayKey,

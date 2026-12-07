@@ -360,6 +360,7 @@ function validateNativeAdmissionPlan(
 import type { RelayDirectoryReader } from "./personal-relay-selection.js";
 
 export interface PostgresConversationExecutionOptionsV1 {
+	readonly archiveRecoveryWriteEnabled?: boolean;
 	readonly relayDirectory?: RelayDirectoryReader;
 	readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
@@ -386,6 +387,7 @@ export class PostgresConversationExecutionTransactionV1
 		| SessionSandboxReserveConfigurationV1
 		| undefined;
 	readonly #evaluationPolicy: EvaluationCurrentPolicyReaderV1 | undefined;
+	readonly #archiveRecoveryWriteEnabled: boolean;
 	readonly #client: ReturnType<typeof postgres> | undefined;
 	readonly #existingTransaction: Transaction | undefined;
 	readonly #wecomBatchAuthority?: WecomAuthorityV1;
@@ -414,6 +416,9 @@ export class PostgresConversationExecutionTransactionV1
 					readonly signal?: AbortSignal;
 			  },
 	) {
+		this.#archiveRecoveryWriteEnabled =
+			!("transaction" in options) &&
+			options.archiveRecoveryWriteEnabled !== false;
 		this.#relayDirectory = options.relayDirectory;
 		this.#confirmSavedPersonalRelayKey = options.confirmSavedPersonalRelayKey;
 		this.#workspaceCheckpointProfile = options.workspaceCheckpointProfile;
@@ -1191,6 +1196,7 @@ export class PostgresConversationExecutionTransactionV1
 				transaction,
 				request.query,
 				parseAuthority(request.authority),
+				this.#archiveRecoveryWriteEnabled,
 			),
 		);
 	}
@@ -1237,7 +1243,7 @@ export class PostgresConversationExecutionTransactionV1
 						select 1 from platform.conversation_events terminal
 						where terminal.execution_id=e.execution_id and terminal.conversation_id=e.conversation_id
 							and terminal.source='runtime' and terminal.event_type='execution.status'
-							and terminal.event_payload->>'status'=e.status and terminal.runtime_cursor is not null
+							and terminal.event_payload->>'status'=e.status::text and terminal.runtime_cursor is not null
 					)
 					and (o.status in ('succeeded', 'failed') or o.payload ? 'metadataRecovery')
 					and not coalesce((select ar.details->'archive'->>'status' from platform.audit_events ar

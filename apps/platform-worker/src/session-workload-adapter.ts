@@ -52,6 +52,7 @@ import type {
 	V1PersistentVolumeClaim,
 	V1Pod,
 	V1PodSecurityContext,
+	V1PodSpec,
 	V1Secret,
 	V1Service,
 	V1ServiceAccount,
@@ -154,6 +155,7 @@ import { writeWorkspaceSnapshotSecretV1 } from "./workspace-snapshot-secret.js";
  */
 export interface SessionSandboxRuntimeInputV1 {
 	readonly browserWorkloadRevision?: number;
+	readonly archiveReadinessWorkloadRevision?: number;
 	readonly textOnly?: true;
 	readonly transport?: "paseo-sdk" | "paseo-sdk-pod";
 	readonly companionCpuLimitPercent?: 80;
@@ -912,6 +914,7 @@ const requiredRuntimeInputKeys = [
 ];
 const optionalRuntimeInputKeys = [
 	"browserWorkloadRevision",
+	"archiveReadinessWorkloadRevision",
 	"textOnly",
 	"transport",
 	"companionCpuLimitPercent",
@@ -938,6 +941,9 @@ function validateRuntimeInput(runtime: SessionSandboxRuntimeInputV1) {
 					!optionalRuntimeInputKeys.includes(key),
 			) ||
 			!["codex", "claude", "acp", "pi"].includes(runtime.driver) ||
+			(runtime.archiveReadinessWorkloadRevision !== undefined &&
+				(!Number.isSafeInteger(runtime.archiveReadinessWorkloadRevision) ||
+					runtime.archiveReadinessWorkloadRevision < 1)) ||
 			(runtime.browserWorkloadRevision !== undefined &&
 				(!Number.isSafeInteger(runtime.browserWorkloadRevision) ||
 					runtime.browserWorkloadRevision < 1 ||
@@ -1131,6 +1137,9 @@ function validateNativeMetadataWorkerEgressV1(
 }
 
 /** Runtime Host inputs; both credentials are references into this Sandbox's Secret. */
+const archiveReadinessBindingEnvironment =
+	"AGENT_INFRA_RUNTIME_ARCHIVE_READINESS_BINDING";
+
 function runtimeEnvironment(
 	allocation: SessionSandboxResourceInputV1,
 	custom?: SessionSandboxCustomSecretMaterializationV1,
@@ -1142,6 +1151,20 @@ function runtimeEnvironment(
 		secretKeyRef: { name: allocation.secretName, key, optional: false },
 	});
 	const platform = [
+		...(runtime.archiveReadinessWorkloadRevision
+			? [
+					{
+						name: archiveReadinessBindingEnvironment,
+						value: JSON.stringify({
+							workerId: runtime.workerId,
+							agentId: allocation.agentId,
+							workloadRevision: runtime.archiveReadinessWorkloadRevision,
+							fence: allocation.resourceFence,
+							imageDigest: allocation.imageDigest.split("@")[1],
+						}),
+					},
+				]
+			: []),
 		...(runtime.browserWorkloadRevision
 			? [
 					{
@@ -2326,6 +2349,38 @@ function volumeSourcePodMatches(current: V1Pod, expected: V1Pod) {
 	return podSpecMatches(current, expected);
 }
 
+function compatibleArchiveReadinessPodSpec(
+	current: V1PodSpec | undefined,
+	expected: V1PodSpec | undefined,
+) {
+	const liveHost = current?.containers.find(
+		({ name }) => name === sessionSandboxRuntimeContainerName,
+	);
+	if (
+		!expected ||
+		!liveHost ||
+		liveHost.env?.some(
+			({ name }) => name === archiveReadinessBindingEnvironment,
+		)
+	)
+		return expected;
+	// A retained pre-V2 Pod remains usable by existing operations. This
+	// allowance cannot produce a V2 proof because that needs the Host binding.
+	return {
+		...expected,
+		containers: expected.containers.map((container) =>
+			container.name === sessionSandboxRuntimeContainerName
+				? {
+						...container,
+						env: container.env?.filter(
+							({ name }) => name !== archiveReadinessBindingEnvironment,
+						),
+					}
+				: container,
+		),
+	};
+}
+
 function podSpecMatches(current: KubernetesObject, expected: V1Pod) {
 	const acs = expected.metadata?.labels?.["alibabacloud.com/acs"] === "true";
 	const annotations = current.metadata?.annotations;
@@ -2409,7 +2464,10 @@ function podSpecMatches(current: KubernetesObject, expected: V1Pod) {
 						: {}),
 				}
 			: originalSpec;
-	const expectedSpec = expected.spec;
+	const expectedSpec = compatibleArchiveReadinessPodSpec(
+		currentSpec,
+		expected.spec,
+	);
 	const restore = expectedSpec?.initContainers?.find(
 		({ name }) => name === checkpointRestoreContainerV1,
 	);
@@ -3332,7 +3390,13 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			current.spec.operatingMode !== "Running" ||
 			current.spec.volumeClaimTemplates?.length ||
 			stableJson(current.spec.podTemplate) !==
-				stableJson(expected.spec.podTemplate)
+				stableJson({
+					...expected.spec.podTemplate,
+					spec: compatibleArchiveReadinessPodSpec(
+						current.spec.podTemplate.spec,
+						expected.spec.podTemplate.spec,
+					),
+				})
 		)
 			throw new WorkloadKubernetesError("conflict");
 		return {

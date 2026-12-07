@@ -133,6 +133,8 @@ import {
 import { retireUnsentWorkspaceCheckpoint } from "./workspace-checkpoint-store.js";
 
 export interface PostgresConversationDispatchOptionsV1 {
+	/** This Worker has the signed V2 transport and can process an already written archive round. */
+	readonly archiveReadinessVersion?: 2;
 	readonly maximumWaitingTasksPerAgent?: number;
 	readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 	readonly sandboxPolicy?: SessionSandboxWorkerPolicyV1;
@@ -205,12 +207,14 @@ export class PostgresConversationDispatchStoreV1
 	readonly #userDirectory: TaskUserDirectoryV1 | undefined;
 	readonly #sandboxPolicy: SessionSandboxWorkerPolicyV1 | undefined;
 	readonly #maximumWaitingTasksPerAgent: number | undefined;
+	readonly #archiveReadinessVersion: 2 | undefined;
 
 	constructor(options: PostgresConversationDispatchOptionsV1) {
 		if (!options || typeof options !== "object") {
 			throw new TypeError("Conversation dispatch Store options are invalid");
 		}
 		this.#userDirectory = options.userDirectory;
+		this.#archiveReadinessVersion = options.archiveReadinessVersion;
 		this.#maximumWaitingTasksPerAgent = options.maximumWaitingTasksPerAgent;
 		this.#evaluationPolicy = options.evaluationPolicy;
 		if (
@@ -601,7 +605,7 @@ export class PostgresConversationDispatchStoreV1
 					throw new StaleDispatchLease();
 				const rows = await tx`
 					update platform.outbox_items set status='pending', available_at=clock_timestamp(),
-						payload=jsonb_set(payload,'{archiveRecoveryIntentId}',to_jsonb(${recovery.intentId}::text)),
+						payload=payload || jsonb_build_object('archiveRecoveryIntentId',${recovery.intentId}::text,'archiveReadinessVersion',2),
 						updated_at=clock_timestamp()
 					where id=${claim.itemId} and status='failed'
 						and delivery_fence=${verified.intent.payload.failedOutboxFence}
@@ -911,6 +915,9 @@ export class PostgresConversationDispatchStoreV1
 				select id, operation, trace_parent
 				from platform.outbox_items
 				where scope_type = 'conversation'
+					and (not (payload ? 'archiveRecoveryIntentId')
+						or (${this.#archiveReadinessVersion === 2}
+							and payload->'archiveReadinessVersion' = '2'::jsonb))
 					and (operation not in ('conversation.turn.submit.v1', 'conversation.turn.regenerate.v1') or not exists (
 						select 1 from platform.wecom_conversation_predecessors p
 						join platform.conversation_executions e on e.execution_id=p.predecessor_execution_id
@@ -928,10 +935,11 @@ export class PostgresConversationDispatchStoreV1
 					)
 					and (
 						(status in ('pending', 'retry_scheduled') and available_at <= now())
-						or (status = 'failed' and exists (
+						or (${this.#archiveReadinessVersion === 2} and status = 'failed' and exists (
 							select 1 from platform.outbox_items i
 							where i.scope_type=${archiveRecoveryScope} and i.scope_id=outbox_items.id
 								and i.operation=${archiveRecoveryOperation}
+								and i.payload->'readinessVersion' = '2'::jsonb
 								and (i.status='pending' or (i.status='processing' and i.lease_expires_at<=now()))
 						))
 						or (status = 'processing' and lease_expires_at <= now())
@@ -1140,6 +1148,7 @@ export class PostgresConversationDispatchStoreV1
 						input,
 						this.#userDirectory,
 						this.#evaluationPolicy,
+						this.#archiveReadinessVersion,
 					);
 				}),
 			);
@@ -2425,7 +2434,7 @@ export class PostgresConversationDispatchStoreV1
 				if (status === "unavailable" || status === "complete") {
 					if (claim.archiveRecovery)
 						await tx`
-						update platform.outbox_items set payload=payload-'archiveRecoveryIntentId'
+						update platform.outbox_items set payload=payload-'archiveRecoveryIntentId'-'archiveReadinessVersion'
 						where id=${claim.itemId} and delivery_fence=${claim.deliveryFence}
 					`;
 					await closeOutbox(

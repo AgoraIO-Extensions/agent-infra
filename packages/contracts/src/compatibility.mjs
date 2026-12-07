@@ -28,6 +28,7 @@ const artifactRelativePaths = [
 	"packages/contracts/artifacts/json-schema/runtime.v5.schema.json",
 	"packages/contracts/artifacts/json-schema/runtime.v6.schema.json",
 	"packages/contracts/artifacts/json-schema/runtime-readiness.v1.schema.json",
+	"packages/contracts/artifacts/json-schema/runtime-readiness.v2.schema.json",
 	"packages/contracts/artifacts/openapi/common.v1.openapi.json",
 	"packages/contracts/artifacts/openapi/browser-capability.v1.openapi.json",
 	"packages/contracts/artifacts/openapi/pilot-browser.v1.openapi.json",
@@ -41,6 +42,7 @@ const artifactRelativePaths = [
 	"packages/contracts/artifacts/openapi/runtime-host.v5.openapi.json",
 	"packages/contracts/artifacts/openapi/runtime-host.v6.openapi.json",
 	"packages/contracts/artifacts/openapi/runtime-readiness.v1.openapi.json",
+	"packages/contracts/artifacts/openapi/runtime-readiness.v2.openapi.json",
 	"packages/contracts/artifacts/openapi/standard-template-release.v1.openapi.json",
 	"packages/contracts/artifacts/openapi/standard-template-release.v2.openapi.json",
 ];
@@ -8619,43 +8621,6 @@ function normalizeArchiveRecovery5286(document) {
 	return { document: { ...document, paths }, found: true, invalid };
 }
 
-// Only the common optional signed observation marker is additive for readiness.
-function normalizeArchiveReadiness5286(document) {
-	if (
-		document.openapi !== "3.1.0" ||
-		document.info?.title !== "Agent Infra Workload Readiness Contract" ||
-		document.info.version !== "1.0.0"
-	)
-		return { document, found: false };
-	const copy = structuredClone(document);
-	const schemas = [
-		"WorkloadReadinessRequestV1",
-		"WorkloadReadinessGrantClaimsV1",
-		"WorkloadReadinessResponseV1",
-	];
-	const marked = schemas.filter(
-		(name) =>
-			copy.components?.schemas?.[name]?.properties?.observationOnly !==
-			undefined,
-	);
-	if (!marked.length) return { document, found: false };
-	const invalid =
-		marked.length !== schemas.length ||
-		marked.some((name) => {
-			const schema = copy.components.schemas[name];
-			return (
-				schema.required?.includes("observationOnly") ||
-				!isDeepStrictEqual(schema.properties.observationOnly, {
-					const: true,
-					type: "boolean",
-				})
-			);
-		});
-	for (const name of marked)
-		delete copy.components.schemas[name].properties.observationOnly;
-	return { document: copy, found: true, invalid };
-}
-
 // #4515/#4518 adds only the authenticated lookup of the original V3 request.
 function normalizeNativeCapabilityLookupAddition(previous, current) {
 	const path =
@@ -8924,10 +8889,7 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 		if (isDeepStrictEqual(originalPrevious, priorSurface)) return [];
 		return ["changed single-Agent template release OpenAPI contract"];
 	}
-	for (const normalize of [
-		normalizeArchiveRecovery5286,
-		normalizeArchiveReadiness5286,
-	]) {
+	for (const normalize of [normalizeArchiveRecovery5286]) {
 		const before = normalize(originalPrevious);
 		const after = normalize(originalCurrent);
 		if (before.invalid || after.invalid || (before.found && !after.found))
