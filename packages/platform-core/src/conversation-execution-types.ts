@@ -165,19 +165,22 @@ export const conversationAttachmentMergeWindowMsV1 = 800;
 export const conversationAttachmentMergeMaxCountV1 = 10;
 
 export interface ConversationExecutionAuthorizationPortV1 {
-	authorize(input: {
-		readonly schemaVersion: 1;
-		readonly operation:
-			| "conversation.read"
-			| "conversation.create"
-			| "message"
-			| "model.select"
-			| "regenerate"
-			| "stop"
-			| "withdraw";
-		readonly agentId?: string;
-		readonly conversationId?: string;
-	}): Promise<
+	authorize(
+		input: {
+			readonly schemaVersion: 1;
+			readonly operation:
+				| "conversation.read"
+				| "conversation.create"
+				| "message"
+				| "model.select"
+				| "regenerate"
+				| "stop"
+				| "withdraw";
+			readonly agentId?: string;
+			readonly conversationId?: string;
+		},
+		options?: { readonly revalidateOriginalTurnArchive?: true },
+	): Promise<
 		| {
 				readonly outcome: "allowed";
 				readonly authority: ConversationExecutionAuthorityV1;

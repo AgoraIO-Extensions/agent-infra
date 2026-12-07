@@ -297,11 +297,16 @@ if (!tokenFile?.startsWith("/")) {
 }
 const trustedProxyToken = await readFile(tokenFile, "utf8");
 const oidcStore = new PostgresOidcIdentityStore(databaseUrl);
+const employeeSnapshots = createDirectoryClient(directorySnapshot);
 const directory = createOidcEmployeeDirectory(
 	oidc,
 	oidcStore,
-	createDirectoryClient(directorySnapshot),
+	employeeSnapshots,
 );
+const freshDirectory = createOidcEmployeeDirectory(oidc, oidcStore, {
+	loadCurrent: employeeSnapshots.loadFresh,
+});
+
 const userGovernance = new PostgresPlatformUserDisablesV1(
 	databaseUrl,
 	async (userId) => {
@@ -326,6 +331,13 @@ const browser = createPostgresOidcBrowserDeployment({
 	isPlatformDisabled: userGovernance.isPlatformDisabled.bind(userGovernance),
 	organizationIds,
 	organizationAuthority,
+	freshTaskAuthority: {
+		currentByUserId: freshDirectory.currentByUserId,
+		organizationAuthority: createDirectoryOrganizationAuthorityResolverV1(
+			directorySnapshot,
+			true,
+		),
+	},
 	publicOrigin,
 	trustedProxyToken,
 });

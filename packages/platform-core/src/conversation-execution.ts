@@ -335,13 +335,12 @@ export function createConversationExecutionUseCaseV1(
 					},
 				};
 			}
-			const authorizeRead = () =>
-				authorize(dependencies.authorization, {
-					schemaVersion: 1,
-					operation: "conversation.read",
-					conversationId: query.conversationId,
-				});
-			const authority = await authorizeRead();
+			const read = {
+				schemaVersion: 1 as const,
+				operation: "conversation.read" as const,
+				conversationId: query.conversationId,
+			};
+			const authority = await authorize(dependencies.authorization, read);
 			if (!authority) return { outcome: "denied" };
 			try {
 				if (archiveQuery) {
@@ -349,7 +348,10 @@ export function createConversationExecutionUseCaseV1(
 						return unavailable();
 					return await dependencies.transaction.requestArchiveRecovery(
 						{ query: archiveQuery, authority },
-						authorizeRead,
+						() =>
+							authorize(dependencies.authorization, read, {
+								revalidateOriginalTurnArchive: true,
+							}),
 					);
 				}
 				return await dependencies.transaction.requestMetadataRecovery(

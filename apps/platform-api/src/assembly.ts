@@ -1102,9 +1102,14 @@ export function assemblePlatformApi(
 		presentAgent,
 		nativeMetadataAvailable: assembledNativeMetadata !== undefined,
 	});
-	const conversationAuthorization: ConversationAuthorization = {
+	const conversationAuthorization = {
 		// 浏览器与 API 只走 Web 渠道；执行期文件访问传入该执行已验签、已持久核对的渠道（#3432）。
-		async authorize(identity, request, channelId = "web") {
+		async authorize(
+			identity,
+			request,
+			channelId = "web",
+			revalidateOriginalTurnArchive?: true,
+		) {
 			const currentUser = await resolveCurrentTaskUser(
 				input.identity,
 				identity.userId,
@@ -1189,13 +1194,17 @@ export function assemblePlatformApi(
 				channelId,
 			});
 			if (!taskBoundary) return { outcome: "denied" };
-			if (request.operation === "conversation.read") {
+			if (
+				request.operation === "conversation.read" &&
+				revalidateOriginalTurnArchive
+			) {
 				// The SQL reads above may wait in independent pools. Only use the
 				// authorization they derived if its directory facts are still current.
 				const latestUser = await resolveCurrentTaskUser(
 					input.identity,
 					identity.userId,
 					randomUUID(),
+					true,
 				);
 				if (!latestUser) return { outcome: "unavailable" };
 				if (latestUser.accountStatus !== "active")
@@ -1227,7 +1236,7 @@ export function assemblePlatformApi(
 				},
 			};
 		},
-	};
+	} satisfies ConversationAuthorization;
 	const assembledNativeMetadataCurrent =
 		input.nativeMetadataCurrent ??
 		(nativeMetadataRequestRegistry && input.nativeMetadataWorker
@@ -2027,10 +2036,12 @@ export function assemblePlatformApi(
 					{
 						transaction: conversationTransaction,
 						authorization: {
-							async authorize(request) {
+							async authorize(request, options) {
 								const decision = await conversationAuthorization.authorize(
 									identity,
 									request,
+									"web",
+									options?.revalidateOriginalTurnArchive,
 								);
 								return decision.outcome === "unavailable" ||
 									decision.outcome === "revoked"

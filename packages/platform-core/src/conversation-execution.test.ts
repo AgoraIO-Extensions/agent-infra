@@ -1825,8 +1825,8 @@ describe("Original Turn archive recovery", () => {
 		const calls: unknown[] = [];
 		const useCase = createConversationExecutionUseCaseV1({
 			authorization: {
-				async authorize(request) {
-					calls.push(request);
+				async authorize(request, options) {
+					calls.push(options ? { request, options } : request);
 					return { outcome: "allowed", authority };
 				},
 			},
@@ -1857,9 +1857,12 @@ describe("Original Turn archive recovery", () => {
 			},
 			{ query, authority },
 			{
-				schemaVersion: 1,
-				operation: "conversation.read",
-				conversationId: query.conversationId,
+				request: {
+					schemaVersion: 1,
+					operation: "conversation.read",
+					conversationId: query.conversationId,
+				},
+				options: { revalidateOriginalTurnArchive: true },
 			},
 		]);
 	});

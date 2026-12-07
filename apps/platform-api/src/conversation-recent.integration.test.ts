@@ -32,7 +32,7 @@ import {
 import { seedSessionSandboxFixture } from "../../../packages/platform-store/src/session-sandbox.fixture.ts";
 import { createPlatformApp } from "./app.js";
 import { assemblePlatformApi, type PlatformApiAssembly } from "./assembly.js";
-import type { IdentityAdapter } from "./http/identity.js";
+import { type IdentityAdapter, resolveIdentity } from "./http/identity.js";
 
 const generated = await import(
 	new URL("../../web/src/pilot/generated-v2/sdk.gen.ts", import.meta.url).href
@@ -51,9 +51,33 @@ let disabled = false;
 let directoryFails = false;
 let browserFails = false;
 let organizations = ["team"];
+let changingPublication = false;
+let publicationSequence = 0;
 
 // Controlled cookie/directory subjects; this suite proves the production read path,
 // not a real employee directory or browser-session deployment.
+async function readDirectoryUser(userId: string) {
+	if (directoryFails) throw new Error("private directory detail");
+	return {
+		schemaVersion: 1,
+		userId,
+		accountStatus: disabled ? "disabled" : "active",
+		organizationIds: organizations,
+		authorizationRevision: "current-directory",
+		...(changingPublication
+			? {
+					directorySnapshotBinding: {
+						schemaVersion: 1,
+						source: "fixture-directory",
+						revision: `publication-${++publicationSequence}`,
+						fetchedAt: Date.now() - 1000,
+						validUntil: Date.now() + 60_000,
+					},
+				}
+			: {}),
+	};
+}
+
 const identity: IdentityAdapter = {
 	async resolve(request) {
 		if (browserFails) throw new Error("private identity detail");
@@ -71,16 +95,9 @@ const identity: IdentityAdapter = {
 			authorizationRevision: "browser-snapshot",
 		};
 	},
-	async resolveUser(userId) {
-		if (directoryFails) throw new Error("private directory detail");
-		return {
-			schemaVersion: 1,
-			userId,
-			accountStatus: disabled ? "disabled" : "active",
-			organizationIds: organizations,
-			authorizationRevision: "current-directory",
-		};
-	},
+	resolveUser: readDirectoryUser,
+	resolveFreshUser: readDirectoryUser,
+
 	async hydrateUsers() {
 		return [];
 	},
@@ -278,6 +295,8 @@ beforeEach(async () => {
 	directoryFails = false;
 	browserFails = false;
 	organizations = ["team"];
+	changingPublication = false;
+	publicationSequence = 0;
 	await sql`truncate platform.agents, platform.conversations cascade`;
 	await seedAgent("a");
 	await seedAgent("b");
@@ -285,6 +304,49 @@ beforeEach(async () => {
 });
 
 describe("recent generated client → production assembly/HTTP/Core → PostgreSQL", () => {
+	it("keeps ordinary GET, SSE and legacy metadata recovery available across directory publications", async () => {
+		await seedConversation("ordinary-read", "a", "2026-09-05T00:00:00Z");
+		await seedSessionSandboxFixture(sql, "ordinary-read");
+		changingPublication = true;
+		const authorization = vi.spyOn(identity, "resolveFreshUser");
+		try {
+			const headers = { Cookie: "fixture-session=owner" };
+			const detail = await fetch(
+				`${origin}/api/v2/conversations/ordinary-read`,
+				{ headers },
+			);
+			expect(detail.status).toBe(200);
+			const events = await fetch(
+				`${origin}/api/v2/conversations/ordinary-read/events`,
+				{
+					headers: { ...headers, "Last-Event-ID": "unknown-event" },
+					signal: AbortSignal.timeout(3000),
+				},
+			);
+			expect(events.status).toBe(200);
+			const stream = await events.text();
+			expect(stream).toContain("timeline.reload");
+			expect(stream).not.toContain("authorization.revoked");
+
+			const actor = await resolveIdentity(
+				identity,
+				new Request(origin, { headers }),
+				"fixture",
+			);
+			const commands = assembly.dependencies.conversation.commands(actor);
+			await expect(
+				commands.requestMetadataRecovery?.({
+					schemaVersion: 1,
+					conversationId: "ordinary-read",
+				}),
+			).resolves.toEqual({ outcome: "not_applicable" });
+			expect(publicationSequence).toBeGreaterThanOrEqual(3);
+			expect(authorization).not.toHaveBeenCalled();
+		} finally {
+			authorization.mockRestore();
+		}
+	});
+
 	it("rejects new and same-key archive requests if the directory changes during the final platform query", async () => {
 		const conversationId = "archive-wait";
 		const executionId = "archive-execution";
