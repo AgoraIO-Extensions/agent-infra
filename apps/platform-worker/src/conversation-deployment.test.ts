@@ -2565,9 +2565,18 @@ async function executorInstanceFixtureV2() {
 		unresolved: false,
 		volumeStatus: 200,
 		loseRetirementAcknowledgement: false,
+		interruptPrepareRetirement: false,
 	};
 	let sampledPodResourceVersion: string | undefined;
 	const ledger = async (mutation: ExecutorInstanceMutationV2) => {
+		if (
+			behavior.interruptPrepareRetirement &&
+			!drainLifecycle &&
+			mutation.kind === "retired"
+		) {
+			behavior.interruptPrepareRetirement = false;
+			throw new Error("Worker stopped before committing executor retirement");
+		}
 		if (
 			behavior.loseRetirementAcknowledgement &&
 			mutation.kind === "retirement-progress" &&
@@ -2832,60 +2841,150 @@ async function executorInstanceFixtureV2() {
 }
 
 describe("production SessionSandbox resource receiver", () => {
-	it("uses prepare retirement evidence to stop a Sandbox captured with only its PVC", async () => {
+	it.each([
+		"retired-pvc",
+		"closing-pvc",
+		"closing-pod-and-pvc",
+		"closing-pod-delete-ack-lost",
+	] as const)(
+		"uses prepare retirement evidence to stop a Sandbox with a %s source",
+		async (source) => {
+			const f = await executorInstanceFixtureV2();
+			const clock = Date.now;
+			try {
+				const first = await f.run();
+				const original = f.state();
+				if (!original) throw new Error("Expected prepared instance");
+				Date.now = () => original.expiresAt + 1;
+				const interrupted = source !== "retired-pvc";
+				const lostDelete = source === "closing-pod-delete-ack-lost";
+				if (lostDelete) {
+					f.behavior.loseRetirementAcknowledgement = true;
+					await expect(f.run(first)).rejects.toThrow(
+						"Worker stopped before committing DELETE acknowledgement",
+					);
+				} else if (interrupted) {
+					f.behavior.interruptPrepareRetirement = true;
+					await expect(f.run(first)).rejects.toThrow(
+						"Worker stopped before committing executor retirement",
+					);
+				} else {
+					await expect(f.run(first)).resolves.toMatchObject({
+						status: "unknown",
+					});
+				}
+				Date.now = clock;
+				const previous = f.state();
+				expect(previous?.phase).toBe(interrupted ? "closing" : "retired");
+				expect(
+					previous?.retirement.map((entry) => entry.resource.kind).sort(),
+				).toEqual(lostDelete ? ["Pod"] : ["Pod", "Service"]);
+				if (lostDelete)
+					expect(previous?.retirement[0]).toMatchObject({
+						state: "delete-requested",
+						callResult: "not-attempted",
+					});
+				const pvc = first.resources.find(
+					(resource) => resource.kind === "PersistentVolumeClaim",
+				);
+				if (!pvc) throw new Error("Expected prepared PVC");
+				const capturesPod = source === "closing-pod-and-pvc" || lostDelete;
+				const sourceObservation: SessionSandboxObservationV1 = {
+					status: "unknown",
+					resources: first.resources.filter(
+						(resource) =>
+							resource.kind === "PersistentVolumeClaim" ||
+							(capturesPod && resource.kind === "Pod"),
+					),
+				};
+				expect(sourceObservation.resources).toHaveLength(capturesPod ? 2 : 1);
+				expect(f.deletionProgress()).toEqual([]);
+				const deleteResult = vi.spyOn(f.client, "deleteResult");
+				const retireDelete = vi.spyOn(f.client, "delete");
+				const observed = await f.drain(sourceObservation, "stop", vi.fn());
+				expect(observed.status).toBe("observed");
+				const stopped = await f.drain(observed, "stop", vi.fn());
+				expect(stopped).toMatchObject({
+					status: "stopped",
+					resources: [pvc],
+				});
+				for (const entry of previous?.retirement ?? []) {
+					expect(stopped.sourceStop?.removed).toContainEqual(
+						expect.objectContaining({
+							resource: entry.resource,
+							preconditions: {
+								uid: entry.resource.uid,
+								resourceVersion: entry.resource.resourceVersion,
+							},
+						}),
+					);
+					expect(f.deletionProgress()).toContainEqual(
+						expect.objectContaining({
+							deleteAttemptId: entry.deleteAttemptId,
+							state: "absent",
+						}),
+					);
+				}
+				expect(
+					deleteResult.mock.calls.map(([resource]) => resource.kind),
+				).not.toContain("Pod");
+				expect(
+					deleteResult.mock.calls.map(([resource]) => resource.kind),
+				).not.toContain("Service");
+				expect(
+					retireDelete.mock.calls
+						.map(([resource]) => resource.kind)
+						.filter((kind) => kind === "Pod" || kind === "Service"),
+				).toEqual(lostDelete ? ["Service"] : []);
+			} finally {
+				Date.now = clock;
+				await f.close();
+			}
+		},
+	);
+
+	it("rejects a same-name replacement while taking over prepare retirement with only a PVC", async () => {
 		const f = await executorInstanceFixtureV2();
 		const clock = Date.now;
 		try {
 			const first = await f.run();
 			const original = f.state();
-			if (!original) throw new Error("Expected prepared instance");
+			const name = f.claim.sandbox.resourceName;
+			const pod = await f.client.read<V1Pod>("Pod", name);
+			if (!original || !pod) throw new Error("Expected prepared Pod");
 			Date.now = () => original.expiresAt + 1;
-			const retired = await f.run(first);
+			f.behavior.interruptPrepareRetirement = true;
+			await expect(f.run(first)).rejects.toThrow(
+				"Worker stopped before committing executor retirement",
+			);
 			Date.now = clock;
-			const previous = f.state();
-			expect(previous?.phase).toBe("retired");
-			expect(
-				previous?.retirement.map((entry) => entry.resource.kind).sort(),
-			).toEqual(["Pod", "Service"]);
-			const pvcOnly = {
-				...retired,
+			const replacement = await f.client.create(pod);
+			expect(replacement.metadata?.uid).not.toBe(original.podUid);
+			const deleteResult = vi.spyOn(f.client, "deleteResult");
+			const source: SessionSandboxObservationV1 = {
+				status: "unknown",
 				resources: first.resources.filter(
-					(resource) => resource.kind === "PersistentVolumeClaim",
+					(entry) => entry.kind === "PersistentVolumeClaim",
 				),
 			};
-			expect(pvcOnly.resources).toHaveLength(1);
-			expect(f.deletionProgress()).toEqual([]);
-			const deleteResult = vi.spyOn(f.client, "deleteResult");
-			const observed = await f.drain(pvcOnly, "stop", vi.fn());
-			expect(observed.status).toBe("observed");
-			const stopped = await f.drain(observed, "stop", vi.fn());
-			expect(stopped).toMatchObject({
-				status: "stopped",
-				resources: pvcOnly.resources,
-			});
-			for (const entry of previous?.retirement ?? []) {
-				expect(stopped.sourceStop?.removed).toContainEqual(
-					expect.objectContaining({
-						resource: entry.resource,
-						preconditions: {
-							uid: entry.resource.uid,
-							resourceVersion: entry.resource.resourceVersion,
-						},
-					}),
+
+			await expect(async () => {
+				const readback = await f.drain(source, "stop", vi.fn());
+				expect(readback.resources.map((entry) => entry.uid)).not.toContain(
+					replacement.metadata?.uid,
 				);
-				expect(f.deletionProgress()).toContainEqual(
-					expect.objectContaining({
-						deleteAttemptId: entry.deleteAttemptId,
-						state: "absent",
-					}),
-				);
-			}
+				await f.drain(readback, "stop", vi.fn());
+			}).rejects.toMatchObject({ code: "conflict" });
+			expect(f.state()?.phase).toBe("closing");
+			expect(
+				f.deletionProgress().some((entry) => entry.resource.kind === "Pod"),
+			).toBe(false);
 			expect(
 				deleteResult.mock.calls.map(([resource]) => resource.kind),
 			).not.toContain("Pod");
-			expect(
-				deleteResult.mock.calls.map(([resource]) => resource.kind),
-			).not.toContain("Service");
+			expect((await f.client.read("Pod", name))?.metadata?.uid).toBe(
+				replacement.metadata?.uid,
+			);
 		} finally {
 			Date.now = clock;
 			await f.close();

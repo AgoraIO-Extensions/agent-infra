@@ -265,6 +265,8 @@ it.each([
 	"legacy-second-absence",
 	"legacy-conflicting-second-absence",
 	"prepare-retired-pvc-only",
+	"prepare-closing-pvc-only",
+	"prepare-closing-pvc-and-pod",
 ] as const)(
 	"binds the %s executor DELETE attempt and stopped receipt to the original outbox",
 	async (history) => {
@@ -300,7 +302,12 @@ it.each([
 				state: "absent" as const,
 				callResult: "unknown" as const,
 			};
-			const retired = history !== "current" && history !== "legacy-closing";
+			const preparedRetirement = history.startsWith("prepare-");
+			const interruptedPrepare = history.startsWith("prepare-closing");
+			const retired =
+				history !== "current" &&
+				history !== "legacy-closing" &&
+				!interruptedPrepare;
 			const service = await f.fake.client.read(
 				"Service",
 				f.allocation.serviceName,
@@ -315,7 +322,8 @@ it.each([
 				resource: { ...savedService, kind: "Service" as const },
 				deleteAttemptId: randomUUID(),
 			};
-			const pvcOnly = history === "prepare-retired-pvc-only";
+			const capturesPod = history === "prepare-closing-pvc-and-pod";
+			const podInSource = capturesPod ? recordedPod : absent.resource;
 			const instance: ExecutorInstanceStateV2 = {
 				schemaVersion: 2,
 				revision: 10,
@@ -342,7 +350,7 @@ it.each([
 				delivery: null,
 				projection: null,
 				cleanup: "absent",
-				resources: pvcOnly
+				resources: preparedRetirement
 					? [progress.resource, serviceAbsence.resource]
 					: [progress.resource],
 				adoption: null,
@@ -350,7 +358,7 @@ it.each([
 				retirement:
 					history === "current"
 						? []
-						: pvcOnly
+						: preparedRetirement
 							? [absent, serviceAbsence]
 							: [retired ? absent : progress],
 			};
@@ -392,13 +400,15 @@ it.each([
 
 			await f.fake.client.delete(live);
 			let legacyProgress: SessionSandboxDeletionProgressV1 | undefined;
-			if (pvcOnly) {
+			if (preparedRetirement) {
 				await f.fake.client.delete(service);
-				// The preparation retirement cleared compute from the captured observation.
+				// The stop can capture only the PVC or a partial prepare observation with the original Pod.
 				const observed = sql.json({
 					status: "unknown",
 					resources: f.resources.filter(
-						(entry) => entry.kind === "PersistentVolumeClaim",
+						(entry) =>
+							entry.kind === "PersistentVolumeClaim" ||
+							(capturesPod && entry.kind === "Pod"),
 					),
 				} as unknown as Parameters<typeof sql.json>[0]);
 				await sql`update platform.session_sandbox_allocations set status='unknown', resource_observation=${observed} where conversation_id=${f.sessionId}`;
@@ -440,6 +450,14 @@ it.each([
 			const current = await f.executorMutation({ kind: "read" });
 			if (!current)
 				throw new Error("Expected original executor after claim takeover");
+			if (preparedRetirement) {
+				expect(f.claim.lifecycle?.deletionProgress).toBeUndefined();
+				expect(
+					f.claim.lifecycle?.source.observation?.resources.some(
+						(entry) => entry.kind === "Pod",
+					),
+				).toBe(capturesPod);
+			}
 			if (history === "current") {
 				expect(
 					await f.executorMutation({
@@ -488,15 +506,7 @@ it.each([
 					deleteCallResult: "unknown",
 				}),
 			]);
-			if (recovered && recovered.phase !== "retired")
-				expect(
-					await f.executorMutation({
-						kind: "retired",
-						attemptId: recovered.attemptId,
-						revision: recovered.revision,
-					}),
-				).toMatchObject({ phase: "retired" });
-			if (pvcOnly && recovered) {
+			if (preparedRetirement && recovered) {
 				expect(
 					await f.executorMutation({
 						kind: "retirement-progress",
@@ -504,10 +514,10 @@ it.each([
 						revision: recovered.revision,
 						progress: serviceAbsence,
 					}),
-				).toMatchObject({ phase: "retired" });
+				).toMatchObject({ phase: interruptedPrepare ? "closing" : "retired" });
 				expect(f.claim.lifecycle?.source.observation?.resources).toEqual([
 					expect.objectContaining({ kind: "PersistentVolumeClaim" }),
-					absent.resource,
+					podInSource,
 					serviceAbsence.resource,
 				]);
 				// The receiver first captures whatever non-compute resources are still live.
@@ -521,7 +531,7 @@ it.each([
 									(resource) =>
 										resource.kind !== "Pod" && resource.kind !== "Service",
 								),
-								absent.resource,
+								podInSource,
 								serviceAbsence.resource,
 							],
 						},
@@ -532,13 +542,22 @@ it.each([
 				expect(f.claim.lifecycle?.source.observation).toMatchObject({
 					status: "observed",
 					resources: expect.arrayContaining([
-						absent.resource,
+						podInSource,
 						serviceAbsence.resource,
 					]),
 				});
 			}
+			const beforeRetired = await f.executorMutation({ kind: "read" });
+			if (beforeRetired?.phase === "closing")
+				expect(
+					await f.executorMutation({
+						kind: "retired",
+						attemptId: beforeRetired.attemptId,
+						revision: beforeRetired.revision,
+					}),
+				).toMatchObject({ phase: "retired" });
 			const receipt = await f.cleanup();
-			if (pvcOnly)
+			if (preparedRetirement)
 				expect(receipt.removed).toContainEqual(
 					expect.objectContaining({ resource: serviceAbsence.resource }),
 				);

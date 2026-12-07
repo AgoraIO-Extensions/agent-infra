@@ -2457,24 +2457,41 @@ export function createProductionSessionSandboxReceiverV1(
 									(item.resourceVersion === right.resourceVersion &&
 										item.sdkTextOnly === right.sdkTextOnly)),
 						);
-					// A previously verified absence is kept as source identity for the receipt.
-					// Cleanup rereads the name, including possible replacements, before using it.
+					if (
+						sourceInstance?.state.resources.some((original) =>
+							observed.resources.some(
+								(current) =>
+									current.kind === original.kind &&
+									current.namespace === original.namespace &&
+									current.name === original.name &&
+									current.uid !== original.uid,
+							),
+						)
+					)
+						throw new WorkloadKubernetesError("conflict");
+					// Keep identities with existing retirement evidence through partial readback.
+					// The receiver rereads the name and checks the original attempt before using it.
 					const readbackResources = [
 						...observed.resources,
-						...sourceResources.filter(
-							(resource) =>
+						...sourceResources.filter((resource) => {
+							const matches = (original: SessionSandboxResourceIdentityV1) =>
+								original.kind === resource.kind &&
+								original.namespace === resource.namespace &&
+								original.name === resource.name &&
+								original.uid === resource.uid;
+							return (
 								!observed.resources.some(
-									(observed) => observed.kind === resource.kind,
+									(entry) => entry.kind === resource.kind,
 								) &&
-								deletionProgress?.some(
+								(deletionProgress?.some(
 									(progress) =>
-										progress.state === "absent" &&
-										progress.resource.kind === resource.kind &&
-										progress.resource.namespace === resource.namespace &&
-										progress.resource.name === resource.name &&
-										progress.resource.uid === resource.uid,
-								),
-						),
+										progress.state === "absent" && matches(progress.resource),
+								) ||
+									sourceInstance?.state.retirement.some((progress) =>
+										matches(progress.resource),
+									))
+							);
+						}),
 					];
 					const keepsRecorded = sourceResources.every((resource) =>
 						same(readbackResources, resource, false),

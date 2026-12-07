@@ -1089,11 +1089,19 @@ export async function transitionSandboxExecutorInstance(
 		const captured = observation?.resources.find(
 			(resource) => resource.kind === retirement.resource.kind,
 		);
-		// Prepare retirement cleared compute from the partial allocation observation.
-		// Only replay an exact, already retired executor fact after the Worker rechecks absence.
+		const recorded = state?.retirement.find(
+			(entry) => entry.resource.kind === retirement.resource.kind,
+		);
+		const matchesAttempt =
+			recorded?.deleteAttemptId === retirement.deleteAttemptId &&
+			isDeepStrictEqual(recorded.resource, retirement.resource);
+		// A prepare observation can omit resources already bound in the executor ledger.
+		// Reattach their original identity only when the Worker confirms absence for that attempt.
 		const restoreSource =
 			!captured &&
-			restoredRetiredProgress &&
+			(restoredRetiredProgress || state?.phase === "closing") &&
+			retirement.state === "absent" &&
+			matchesAttempt &&
 			(observation?.status === "unknown" ||
 				observation?.status === "observed") &&
 			!source?.policy?.workspaceCheckpoint &&
@@ -1130,15 +1138,7 @@ export async function transitionSandboxExecutorInstance(
 		const previous = existing.find(
 			(entry) => entry.resource.kind === original.kind,
 		);
-		const recorded = state.retirement.find(
-			(entry) => entry.resource.kind === original.kind,
-		);
-		if (
-			recorded &&
-			(recorded.deleteAttemptId !== retirement.deleteAttemptId ||
-				!isDeepStrictEqual(recorded.resource, retirement.resource))
-		)
-			return null;
+		if (recorded && !matchesAttempt) return null;
 		const duplicate =
 			previous && previous.deleteAttemptId !== retirement.deleteAttemptId;
 		// The legacy cleanup adapter could write an absence-only attempt after executor retirement.
