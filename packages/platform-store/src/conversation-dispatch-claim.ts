@@ -11,6 +11,7 @@ import {
 	archiveTurnCanBeResumed,
 	claimArchivePreflight,
 	hasPendingArchiveRecovery,
+	openArchiveRoundCanBeClaimed,
 	refuseInvalidArchiveIntents,
 } from "./conversation-archive-recovery.js";
 import {
@@ -188,6 +189,17 @@ export async function claimWork(
 		payload.conversationId,
 		payload.executionId,
 	);
+	if (
+		payload.archiveRecoveryIntentId &&
+		(!execution ||
+			isolation ||
+			!(await openArchiveRoundCanBeClaimed(
+				transaction,
+				{ outbox, conversation, execution },
+				payload.archiveRecoveryIntentId,
+			)))
+	)
+		return { outcome: "stale" };
 	const stop = execution
 		? await readStop(transaction, payload.executionId)
 		: undefined;

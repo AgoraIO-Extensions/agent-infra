@@ -14573,7 +14573,21 @@ describe("terminal original Turn control authority (#4266)", () => {
 					if (advanceFenceDuringEvent)
 						await client`update platform.session_sandbox_allocations set resource_fence=resource_fence+1
 						where conversation_id=${work.conversationId}`;
-					if (revokeDuringEvent) directoryActive = false;
+					if (revokeDuringEvent) {
+						directoryActive = false;
+						if (restartAfterDurableAck) {
+							yield {
+								schemaVersion: 1,
+								type: "text",
+								executionId: work.executionId,
+								adapterEventKey: "explicit-recovery-revoked-text",
+								cursor: "explicit-recovery-revoked-text-cursor",
+								occurredAt: "2026-11-20T10:06:21.000Z",
+								payload: { delta: "revoked text" },
+							};
+							hooks?.archiveTarget?.(archiveTarget);
+						}
+					}
 					yield {
 						schemaVersion: 1,
 						type: "completed",
@@ -14796,6 +14810,45 @@ describe("terminal original Turn control authority (#4266)", () => {
 					ref: scheduled[0]?.recoveryRef,
 					status: "pending",
 				});
+				const intentId = scheduled[0]?.recoveryRef;
+				if (!intentId) throw new Error("Missing persisted archive intent");
+				const observedLease = async () =>
+					(
+						await client`
+					select status, attempt_count, delivery_fence, lease_owner, lease_expires_at
+					from platform.outbox_items where id=${work.itemId}
+				`
+					)[0];
+				const untouched = await observedLease();
+				const assertStaleRound = async () => {
+					expect(
+						await store.claim({
+							schemaVersion: 1,
+							itemId: work.itemId,
+							workerId: "invalid-round",
+							leaseDurationMs: 30_000,
+						}),
+					).toEqual({ outcome: "stale" });
+					expect(await observedLease()).toEqual(untouched);
+				};
+				const missingIntentId = `conversation.archive.recovery:${"f".repeat(64)}`;
+				await client`update platform.outbox_items
+					set payload=jsonb_set(payload, '{archiveRecoveryIntentId}', to_jsonb(${missingIntentId}::text))
+					where id=${work.itemId}`;
+				await assertStaleRound();
+				// All copied intent fields match, but it is not the active round.
+				await client`insert into platform.outbox_items (id,scope_type,scope_id,operation,payload,status,trace_id,request_id)
+					select ${missingIntentId},scope_type,scope_id,operation,payload,status,trace_id,request_id
+					from platform.outbox_items where id=${intentId}`;
+				await assertStaleRound();
+				await client`update platform.outbox_items
+					set payload=jsonb_set(payload, '{archiveRecoveryIntentId}', to_jsonb(${intentId}::text))
+					where id=${work.itemId}`;
+				await client`update platform.outbox_items
+					set payload=jsonb_set(payload, '{readinessVersion}', '3'::jsonb) where id=${intentId}`;
+				await assertStaleRound();
+				await client`update platform.outbox_items
+					set payload=jsonb_set(payload, '{readinessVersion}', '2'::jsonb) where id=${intentId}`;
 				await legacyCannotClaim();
 				expect((await stage(second)).outcome).toBe("coalesced");
 				expect((await observe()).at(-1)?.details.archive.deadlineAtMs).toBe(
@@ -14803,6 +14856,7 @@ describe("terminal original Turn control authority (#4266)", () => {
 				);
 				revokeDuringEvent = true;
 				expect((await run("revoked-during-event")).outcome).toBe("stale");
+				expect(directoryActive).toBe(false);
 				expect(acknowledgements).toEqual([]);
 				expect(
 					await client`select 1 from platform.conversation_events where execution_id=${work.executionId}`,

@@ -8483,6 +8483,359 @@ it("keeps signed snapshot authorization out of persisted desired workload", asyn
 	expect(JSON.stringify(candidate)).not.toContain(snapshot.expiresAt);
 });
 
+it.each([
+	{ target: "running", snapshotEnabled: false },
+	{ target: "retained", snapshotEnabled: true },
+])(
+	"prepares a $target original Session using only signed V2 and read-only observation",
+	async ({ snapshotEnabled }) => {
+		const retained = snapshotEnabled;
+		const { createWorkloadReadinessVerifierV2 } = await import(
+			"@agent-infra/agent-runtime"
+		);
+		const {
+			createWorkloadReadinessAuthorizationV1,
+			createWorkloadRuntimeProbeV1,
+		} = await import("./workload-deployment.js");
+		const { createWorkspaceSnapshotResolverV1 } = await import(
+			"./workspace-snapshot-resolver.js"
+		);
+		const h = runtimeV4Harness();
+		const signing = h.options.signing;
+		const publicKey = createPublicKey(signing.privateKey);
+		const serviceToken = "synthetic-transport";
+		const snapshot = {
+			snapshotId: "snapshot-a",
+			name: "repo",
+			digest: `sha256:${"b".repeat(64)}`,
+			sizeBytes: 128,
+			objectRef: "object-a",
+			objectVersion: "version-a",
+		};
+		const createReadUrl = vi.fn(async () => ({
+			signedUrl: "https://objects.example.test/archive?signature=synthetic",
+			expiresAt: new Date(Date.now() + 60_000).toISOString(),
+		}));
+		const baseResolver = createWorkspaceSnapshotResolverV1({
+			read: async () => [snapshot],
+			createReadUrl,
+			allowedOrigins: ["https://objects.example.test"],
+			policy: {
+				imageDigest: `registry.example.test/worker@sha256:${"c".repeat(64)}`,
+				allowedOrigins: ["https://objects.example.test"],
+				cacheSizeLimit: "2Gi",
+				credentialSecretName: "snapshot-credentials",
+				resources: {
+					requests: { cpu: "100m", memory: "128Mi" },
+					limits: { cpu: "1", memory: "512Mi" },
+				},
+			},
+		});
+		const project = vi.fn(baseResolver.project);
+		const workspaceSnapshotResolver = Object.assign(vi.fn(baseResolver), {
+			project,
+		});
+		const configuration = configurationFixture({ agentId: h.claim.agentId });
+		assert(configuration.source.kind === "custom");
+		const f = fixture(
+			{
+				workerId: signing.workerId,
+				workspaceSnapshotResolver,
+				policy: {
+					...workloadTestPolicy,
+					workspaceSnapshotEgress: [
+						{
+							destination: {
+								namespace: "agent-infra-d-ac-1107",
+								podLabels: { app: "d-snapshot-storage" },
+							},
+							port: 9000,
+						},
+					],
+					runtimeAuth: {
+						workerId: signing.workerId,
+						grantIssuer: signing.issuer,
+						grantKeyId: signing.keyId,
+						grantPublicKey: publicKey
+							.export({ type: "spki", format: "pem" })
+							.toString(),
+						serviceTokenSecret: { name: "transport", key: "token" },
+					},
+				},
+			},
+			{
+				configuration: {
+					...configuration,
+					source: {
+						...configuration.source,
+						workspaceSnapshots: snapshotEnabled
+							? [{ snapshotId: snapshot.snapshotId, name: snapshot.name }]
+							: [],
+					},
+				},
+			},
+		);
+		await f.tick(10);
+		const ready = f.state;
+		assert(ready?.phase === "ready" && ready.verified);
+		const deployment = validateAgentWorkloadDesiredV1(
+			ready.verified.deployment,
+		);
+		const modelProjection = sessionSandboxModelProjectionFixture({
+			agentId: ready.agentId,
+			configurationRevision: deployment.configRevision,
+			imageDigest: deployment.imageDigest,
+		});
+		const workloadState = {
+			...ready,
+			verified: { ...ready.verified, modelProjection },
+		};
+		const sandboxId = "00000000-0000-4000-8000-000000000014";
+		if (snapshotEnabled) {
+			expect(createReadUrl).toHaveBeenCalled();
+			createReadUrl.mockClear();
+			workspaceSnapshotResolver.mockClear();
+			project.mockClear();
+			const writes = f.writes.length;
+			const probeRuntime = vi.fn(f.options.probeRuntime);
+			await expect(
+				createWorkloadRuntimeV1({
+					...f.options,
+					probeRuntime,
+				}).observeVerifiedArchiveRoute(workloadState),
+			).resolves.toBe("healthy");
+			expect(workspaceSnapshotResolver).not.toHaveBeenCalled();
+			expect(createReadUrl).not.toHaveBeenCalled();
+			expect(probeRuntime).not.toHaveBeenCalled();
+			expect(project).toHaveBeenCalledOnce();
+			expect(project.mock.results[0]?.value.manifest).toBe("");
+			expect(f.writes).toHaveLength(writes);
+		}
+		// An already retained Session can outlive the Agent Workload and its network policy.
+		const api = retained ? fakeKubernetesApi() : f;
+		const baseOptions = {
+			...f.options,
+			client: api.client,
+			templateModelBindings: [
+				sessionSandboxTemplateBindingFixture(deployment.imageDigest),
+			],
+		};
+		const sandbox = {
+			schemaVersion: 1 as const,
+			sandboxId,
+			sessionId: h.claim.conversationId,
+			agentId: h.claim.agentId,
+			principal: { kind: "user" as const, id: h.claim.actorId },
+			channelId: h.claim.channelId,
+			generation: h.claim.sessionGeneration,
+			resourceName: `sandbox-${sandboxId}`,
+			workspaceScope: sandboxId,
+		};
+		const policy = {
+			namespace: f.options.policy.namespace,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(
+				f.options.policy,
+			),
+			configurationRevision: ready.sourceConfigurationRevision,
+			workloadRevision: deployment.workloadRevision,
+			managementFence: 1,
+			imageDigest: deployment.imageDigest,
+		};
+		const claim: SessionSandboxReconciliationClaimV1 = {
+			schemaVersion: 1,
+			operation: "conversation.sandbox.reconcile.v1",
+			execution: null,
+			itemId: "archive-original-session",
+			leaseOwner: signing.workerId,
+			deliveryFence: 1,
+			resourceFence: 1,
+			resourceStatus: "applying",
+			desiredState: "running",
+			authorization: null,
+			purpose: "prepare",
+			drainComputeAllowed: false,
+			lifecycle: null,
+			sandbox,
+			policy,
+			deployment,
+			modelProjection,
+			previousObservation: null,
+		};
+		const receive = createProductionSessionSandboxReceiverV1(baseOptions, {
+			serviceToken,
+		});
+		const signal = new AbortController().signal;
+		await receive(claim, signal);
+		const pod = await api.client.read<V1Pod>("Pod", sandbox.resourceName);
+		assert(pod?.metadata);
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		if (snapshotEnabled) {
+			const image = pod.spec?.initContainers?.[0]?.image;
+			assert(image);
+			pod.status.initContainerStatuses = [
+				{
+					name: "workspace-snapshot-materializer",
+					image,
+					imageID: image,
+					ready: true,
+					restartCount: 0,
+					state: { terminated: { exitCode: 0 } },
+				},
+			];
+		}
+		await api.client.replace(pod);
+		const observation = await receive(claim, signal);
+		expect(observation.status).toBe("ready");
+		if (snapshotEnabled) expect(createReadUrl).toHaveBeenCalled();
+		createReadUrl.mockClear();
+		workspaceSnapshotResolver.mockClear();
+		project.mockClear();
+		const writes = api.writes.length;
+		const transport = vi.fn<typeof fetch>(async (url, init) => {
+			if (String(url).endsWith("/internal/runtime/v1/readiness"))
+				return new Response(null, { status: 403 });
+			expect(String(url)).toBe(
+				`http://${sandbox.resourceName}.${policy.namespace}.svc:${deployment.service.port}/internal/runtime/v2/readiness`,
+			);
+			const { grant, ...binding } = JSON.parse(String(init?.body));
+			const verify = createWorkloadReadinessVerifierV2({
+				binding: {
+					workerId: signing.workerId,
+					agentId: ready.agentId,
+					workloadRevision: deployment.workloadRevision,
+					fence: 1,
+					imageDigest: deployment.imageDigest,
+				},
+				expectedIssuer: signing.issuer,
+				publicKeys: new Map([[signing.keyId, publicKey]]),
+			});
+			return Response.json({
+				...binding,
+				core: "passed",
+				grantId: verify({ ...binding, grant }, signing.workerId).grantId,
+			});
+		});
+		const resolve = createProductionConversationRuntimeResolverV2({
+			workload: {
+				...baseOptions,
+				probeRuntime: createWorkloadRuntimeProbeV1({
+					namespace: policy.namespace,
+					workerId: signing.workerId,
+					fetch: transport,
+					authorization: createWorkloadReadinessAuthorizationV1({
+						...signing,
+						now: undefined,
+						serviceToken,
+					}),
+				}),
+			},
+			signing,
+			serviceToken,
+		});
+		const resolveRuntimeHost = vi.fn(
+			async (input: Parameters<typeof resolve>[0]) => {
+				const before = transport.mock.calls.length;
+				const target = await resolve(input);
+				expect(transport.mock.calls.length - before).toBe(
+					input.skipControlReadiness ? 0 : 1,
+				);
+				return target;
+			},
+		);
+		Object.assign(h.claim, {
+			archiveRecovery: { intentId: "archive-intent", preflightFence: 1 },
+			executionStatus: "completed",
+			stopPending: true,
+		});
+		Object.assign(h.state, {
+			executionStatus: "completed",
+			stopPending: true,
+			sandboxResource: retained
+				? {
+						sandbox,
+						policy,
+						resourceFence: 2,
+						desiredState: "stopped",
+						status: "applying",
+						observation,
+						controlSource: {
+							sandbox,
+							policy,
+							deployment,
+							modelProjection,
+							resourceFence: 1,
+							observation,
+						},
+					}
+				: {
+						sandbox,
+						policy,
+						resourceFence: 1,
+						desiredState: "running",
+						status: "ready",
+						observation,
+					},
+		});
+		h.setRecord({ ...h.record(), workload: retained ? null : workloadState });
+		h.fetcher.mockImplementation(async () => {
+			expect(
+				resolveRuntimeHost.mock.calls.map(
+					([call]) => call.skipControlReadiness === true,
+				),
+			).toEqual([true, true, false]);
+			expect(transport).toHaveBeenCalledTimes(1);
+			return Response.json({
+				schemaVersion: 3,
+				executionId: h.claim.executionId,
+				hostSessionRef: "host",
+				outcome: "found",
+				status: "completed",
+			});
+		});
+		const runtime = createConversationRuntimeV2({
+			...h.options,
+			resolveRuntimeHost,
+		});
+		try {
+			const authorization = await runtime.authorization.authorize({
+				...h.claim,
+				claim: h.claim,
+			});
+			assert(authorization.outcome === "allowed");
+			const targetProof = vi.fn();
+			await expect(
+				runtime.runtimeHost.recoverOriginalStatus?.(
+					{
+						...h.events(authorization.authority.runtimeGrant),
+						schemaVersion: 2,
+					},
+					signal,
+					targetProof,
+				),
+			).resolves.toMatchObject({ outcome: "found", status: "completed" });
+			expect(targetProof).toHaveBeenCalledOnce();
+			expect(workspaceSnapshotResolver).not.toHaveBeenCalled();
+			expect(createReadUrl).not.toHaveBeenCalled();
+			if (snapshotEnabled) {
+				expect(project).toHaveBeenCalled();
+				expect(
+					project.mock.results.every(
+						(result) =>
+							result.type === "return" && result.value.manifest === "",
+					),
+				).toBe(true);
+			}
+			expect(api.writes).toHaveLength(writes);
+		} finally {
+			runtime.close();
+			h.runtime.close();
+		}
+	},
+);
+
 it("restores snapshot projection after runtime recreation and refreshes signing", async () => {
 	const { projectWorkspaceSnapshotMaterializerV1 } = await import(
 		"./workspace-snapshot-materializer.js"

@@ -520,6 +520,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 	}
 	return async (input) => {
 		try {
+			if (
+				input.archiveRecovery &&
+				(input.purpose !== "control" || !input.conversationId)
+			)
+				throw new Error("Original Session control route is required");
 			const state = input.workload;
 			const ordinarySession =
 				input.purpose === "business" &&
@@ -632,6 +637,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						false,
 						observedResources.find((resource) => resource.kind === "Secret"),
 						{
+							archiveReadOnly: true,
 							maintenanceBinding:
 								(await workload.readMaintenanceBinding?.(
 									controlSource.sandbox,
@@ -779,23 +785,25 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			].includes(input.command)
 				? input.registeredRuntime?.hostPodUid
 				: undefined;
-			const health = await (input.purpose === "control"
-				? input.skipControlReadiness === true
-					? runtime.observeVerifiedControlRoute(state)
-					: runtime.observeVerifiedControl(state)
-				: isDrainPath
-					? runtime.observeForDrain(
-							state,
-							sessionBrowserBinding,
-							expectedHostPod,
-						)
-					: sessionBrowserBinding
-						? runtime.observeSession(
+			const health = await (input.archiveRecovery
+				? runtime.observeVerifiedArchiveRoute(state)
+				: input.purpose === "control"
+					? input.skipControlReadiness === true
+						? runtime.observeVerifiedControlRoute(state)
+						: runtime.observeVerifiedControl(state)
+					: isDrainPath
+						? runtime.observeForDrain(
 								state,
 								sessionBrowserBinding,
 								expectedHostPod,
 							)
-						: runtime.observe(state));
+						: sessionBrowserBinding
+							? runtime.observeSession(
+									state,
+									sessionBrowserBinding,
+									expectedHostPod,
+								)
+							: runtime.observe(state));
 			if (health !== "healthy") throw new Error();
 			if (input.purpose === "business" && input.command === "turn.submit") {
 				const capacity = state.verified?.executionCapacity;
@@ -947,7 +955,12 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						true,
 						// The recorded Session Secret is re-checked by identity (#3938).
 						resources?.find((resource) => resource.kind === "Secret"),
-						{ maintenanceBinding },
+						{
+							maintenanceBinding,
+							...(input.archiveRecovery
+								? { archiveReadOnly: true as const }
+								: {}),
+						},
 						resources?.find((resource) => resource.kind === "Sandbox"),
 					);
 					if (sandboxResource.executorInstance) {
@@ -1830,6 +1843,7 @@ function createSessionSandboxAllocationResolverV1(
 		/** Store-recorded identity of this Sandbox's Session Secret, if any. */
 		recordedSecret?: SessionSandboxResourceIdentityV1,
 		observation?: {
+			archiveReadOnly?: true;
 			maintenanceBinding: Awaited<
 				ReturnType<
 					NonNullable<WorkloadRuntimeOptionsV1["readMaintenanceBinding"]>
@@ -1887,7 +1901,8 @@ function createSessionSandboxAllocationResolverV1(
 		if (
 			snapshots.length &&
 			desiredState === "running" &&
-			requireCurrentTemplateTrust
+			requireCurrentTemplateTrust &&
+			!observation?.archiveReadOnly
 		) {
 			if (!workload.workspaceSnapshotResolver)
 				throw new WorkloadKubernetesError("policy");
@@ -1935,13 +1950,18 @@ function createSessionSandboxAllocationResolverV1(
 				),
 			};
 		}
-		if (snapshots.length && !requireCurrentTemplateTrust) {
+		if (
+			snapshots.length &&
+			(!requireCurrentTemplateTrust || observation?.archiveReadOnly)
+		) {
 			const project = workload.workspaceSnapshotResolver?.project;
 			if (!project) throw new WorkloadKubernetesError("policy");
 			const shape = project(snapshots, {
 				agentId: binding.agentId,
 				configurationRevision: deployment.configRevision,
 			});
+			if (observation?.archiveReadOnly && shape.manifest !== "")
+				throw new WorkloadKubernetesError("policy");
 			snapshotProjection = {
 				...shape,
 				volumes: shape.volumes.map((v) =>

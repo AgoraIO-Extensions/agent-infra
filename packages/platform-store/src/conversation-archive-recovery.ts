@@ -263,6 +263,7 @@ type ArchiveIntent = {
 	fence: string;
 	fresh: boolean;
 	payload: {
+		schemaVersion?: number;
 		itemId: string;
 		executionId: string;
 		conversationId: string;
@@ -285,6 +286,67 @@ async function readIntent(tx: Transaction, itemId: string, intentId?: string) {
 		order by id limit 1 for update
 	`;
 	return intent;
+}
+
+async function openArchiveRoundMatches(
+	tx: Transaction,
+	intent: ArchiveIntent | undefined,
+	last: Awaited<ReturnType<typeof readLatestArchive>>,
+	state: DispatchState,
+) {
+	const { outbox, conversation, execution } = state;
+	const payload = intent?.payload;
+	const binding = last?.binding;
+	if (
+		intent?.status !== "succeeded" ||
+		payload?.schemaVersion !== 1 ||
+		payload.readinessVersion !== 2 ||
+		payload.itemId !== outbox.id ||
+		payload.conversationId !== conversation.id ||
+		payload.executionId !== execution.execution_id ||
+		typeof payload.failureRef !== "string" ||
+		!payload.failureRef ||
+		!Number.isSafeInteger(payload.failureRevision) ||
+		payload.failureRevision < 1 ||
+		!last ||
+		!binding ||
+		typeof binding !== "object" ||
+		!("itemId" in binding) ||
+		binding.itemId !== outbox.id ||
+		!("executionId" in binding) ||
+		binding.executionId !== execution.execution_id ||
+		last.archive.status !== "pending" ||
+		last.archive.ref !== intent.id ||
+		last.archive.revision <= payload.failureRevision
+	)
+		return false;
+	const failureAuditId = `conversation.archive:${execution.execution_id}:${String(payload.failureRevision).padStart(16, "0")}`;
+	const [failedRound] = await tx`
+		select 1 from platform.audit_events
+		where id=${failureAuditId} and target_type='execution' and target_id=${execution.execution_id}
+			and agent_id=${execution.agent_id} and action='conversation.archive.observed'
+			and details->'archive'->>'ref'=${payload.failureRef}
+			and details->'archive'->>'status'='unavailable'
+			and details->'binding'->>'itemId'=${outbox.id}
+	`;
+	return Boolean(failedRound);
+}
+
+/** Claim must never consume a lease or fence for a stale or unsupported round. */
+export async function openArchiveRoundCanBeClaimed(
+	tx: Transaction,
+	state: DispatchState,
+	intentId: string,
+) {
+	if (!archiveTurnCanBeResumed(state.conversation, state.execution))
+		return false;
+	const intent = await readIntent(tx, state.outbox.id, intentId);
+	const last = await readLatestArchive(
+		tx,
+		state.execution.execution_id,
+		state.execution.agent_id,
+	);
+	return openArchiveRoundMatches(tx, intent, last, state);
 }
 
 export async function hasPendingArchiveRecovery(
@@ -708,19 +770,7 @@ export async function readBoundArchiveRecovery(
 		const [current] =
 			await tx`select 1 from platform.outbox_items where id=${intent.id} and lease_expires_at>clock_timestamp()`;
 		if (!current) return undefined;
-	} else {
-		if (intent.status !== "succeeded" || last.archive.ref !== intent.id)
-			return undefined;
-		const failureAuditId = `conversation.archive:${claim.executionId}:${String(intent.payload.failureRevision).padStart(16, "0")}`;
-		const [failedRound] = await tx`
-			select 1 from platform.audit_events
-			where id=${failureAuditId} and target_type='execution' and target_id=${claim.executionId}
-				and agent_id=${claim.agentId} and action='conversation.archive.observed'
-				and details->'archive'->>'ref'=${intent.payload.failureRef}
-				and details->'archive'->>'status'='unavailable'
-				and details->'binding'->>'itemId'=${claim.itemId}
-		`;
-		if (!failedRound) return undefined;
-	}
+	} else if (!(await openArchiveRoundMatches(tx, intent, last, state)))
+		return undefined;
 	return { intent, last, priorBinding };
 }

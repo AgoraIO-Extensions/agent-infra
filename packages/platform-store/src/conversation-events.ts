@@ -636,6 +636,16 @@ function validateDecision(
 	return { outcome: "replayed", event };
 }
 
+function refuseEventWithoutCurrentLease(decide: PersistDecide) {
+	// The Core must confirm the decision, with no access to an earlier event.
+	const state = {
+		conversation: undefined,
+		execution: undefined,
+		existingEvent: undefined,
+	};
+	return validateDecision(decide(state), state);
+}
+
 async function lockConversation(
 	transaction: Transaction,
 	conversationId: string,
@@ -1022,7 +1032,8 @@ export class PostgresConversationEventTransactionV1
 				lockedArchiveIntent,
 				this.#directory,
 			);
-			if (lockedArchiveIntent && !leaseCurrent) return { outcome: "stale" };
+			if (lockedArchiveIntent && !leaseCurrent)
+				return refuseEventWithoutCurrentLease(decide);
 			const existing = await readExistingEvent(
 				transaction,
 				persistedRequest.command.executionId,
@@ -1282,7 +1293,9 @@ export class PostgresConversationEventTransactionV1
 				this.#directory,
 			);
 			if (lockedArchiveIntent && !leaseCurrent)
-				return requests.map(() => ({ outcome: "stale" as const }));
+				return requests.map((_item, index) =>
+					refuseEventWithoutCurrentLease((state) => decide(index, state)),
+				);
 			const execution = conversation
 				? await readExecution(
 						transaction,
