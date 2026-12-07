@@ -113,6 +113,7 @@ import {
 import {
 	projectNativeMetadataCommandsV1,
 	projectNativeMetadataSkillsV1,
+	uninstalledSkillHubGenerationV1,
 } from "./native-metadata-projection.js";
 import { claudePodPrompt } from "./paseo-pod.js";
 import { piDeploymentFiles } from "./pi-deployment-skills.js";
@@ -3072,6 +3073,16 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 		read: RuntimeNativeMetadataReadContextV1,
 	): Promise<NativeMetadataProjectionV1> {
 		read.assertCurrent();
+		if (
+			selector !== "status" &&
+			!this.closed &&
+			!this.handles.has(read.nativeSessionRef)
+		)
+			throw new RuntimeHostError(
+				"RUNTIME_NATIVE_METADATA_SESSION_NOT_LOADED",
+				"Original native Session is not loaded",
+				409,
+			);
 		const nativeRead: ClaudeNativeCommandReadContext = {
 			nativeSessionRef: read.nativeSessionRef,
 			signal: read.signal,
@@ -3148,10 +3159,9 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 	async discoverNativeSkills(read: ClaudeNativeCommandReadContext) {
 		const handle = this.handles.get(read.nativeSessionRef);
 		const directory = this.options.skillDirectory;
-		if (!handle || handle.retiring || !directory)
-			throw new RuntimeSkillDirectoryErrorV1();
-		const generationId = directory.generationId;
-		const projectionSnapshot = JSON.stringify(directory.findSkills());
+		if (!handle || handle.retiring) throw new RuntimeSkillDirectoryErrorV1();
+		const generationId = directory?.generationId;
+		const projectionSnapshot = JSON.stringify(directory?.findSkills());
 		const assertCurrent = () => {
 			if (
 				read.signal.aborted ||
@@ -3161,8 +3171,8 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			)
 				throw new RuntimeSkillDirectoryErrorV1();
 			if (
-				directory.generationId !== generationId ||
-				JSON.stringify(directory.findSkills()) !== projectionSnapshot
+				directory?.generationId !== generationId ||
+				JSON.stringify(directory?.findSkills()) !== projectionSnapshot
 			)
 				throw new RuntimeSkillDirectoryErrorV1();
 			read.assertCurrent();
@@ -3177,10 +3187,15 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			assertCurrent();
 		};
 		await revalidate();
+		directory?.nativeSkillPaths?.();
 		handle.assertUnambiguousSkill?.();
-		const entries = directory.findSkills().map((entry) => ({ ...entry }));
+		const entries =
+			directory?.findSkills().map((entry) => ({ ...entry })) ?? [];
 		await revalidate();
-		return { generationId, entries };
+		return {
+			generationId: generationId ?? uninstalledSkillHubGenerationV1,
+			entries,
+		};
 	}
 
 	/** Read one deployment-owned Hub resource without creating a native Turn. */

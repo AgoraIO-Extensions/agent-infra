@@ -165,6 +165,23 @@ it("enables Claude native Skill loading only after the Applied root verifies", a
 	}
 });
 
+it("returns an empty Hub directory for a live Claude Native Session without an Applied binding", async () => {
+	const fixture = await claudeNativeFixture();
+	try {
+		const execution = claudeCommand("no-hub");
+		const accepted = await fixture.driver.execute(execution);
+		await fixture.settled(accepted.nativeSessionRef, execution.executionId);
+		await expect(
+			fixture.driver.readNativeMetadataV1(
+				"skills",
+				metadataRead(accepted.nativeSessionRef),
+			),
+		).resolves.toMatchObject({ selector: "skills", capabilities: [] });
+	} finally {
+		await fixture.close();
+	}
+}, 30_000);
+
 it("keeps an Applied Skill name out of Claude's command projection", async () => {
 	const root = await mkdtemp(join(tmpdir(), "claude-applied-command-dedupe-"));
 	const skillPath = join(root, ".agents/skills/compact/SKILL.md");

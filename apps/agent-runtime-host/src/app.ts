@@ -39,7 +39,7 @@ import {
 	RuntimeNativeCapabilityTransportV5Schema,
 	RuntimeNativeCapabilityTransportV6Schema,
 	RuntimeNativeMetadataReadRequestV1Schema,
-	RuntimeNativeMetadataReadResponseV1OrV2Schema,
+	RuntimeNativeMetadataReadResultV1Schema,
 	RuntimeReplayRequestV1Schema,
 	RuntimeRestoreExecutionKeyTransportV4Schema,
 	RuntimeRestoreExecutionKeyTransportV5Schema,
@@ -649,7 +649,7 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 			context.req.raw,
 			RuntimeNativeMetadataReadRequestV1Schema,
 		);
-		const response = RuntimeNativeMetadataReadResponseV1OrV2Schema.parse(
+		const response = RuntimeNativeMetadataReadResultV1Schema.parse(
 			await options.nativeMetadataRead(request, context.req.raw.signal),
 		);
 		return context.json(response);

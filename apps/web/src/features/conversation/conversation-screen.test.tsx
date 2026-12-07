@@ -1068,6 +1068,46 @@ describe("functional conversation screen", () => {
 		},
 	);
 
+	it("shows the original protocol limitation and keeps the installed Skill selectable", async () => {
+		const { requests } = setup((request) => {
+			const url = new URL(request.url);
+			if (url.pathname.endsWith("/native-metadata"))
+				return url.searchParams.get("selector") === "commands"
+					? Response.json(
+							{
+								schemaVersion: 1,
+								code: "ACTION_UNAVAILABLE",
+								message:
+									"The original Session protocol does not support this catalog projection.",
+								retryable: false,
+								traceId: "trace-catalog",
+							},
+							{ status: 409 },
+						)
+					: nativeCatalog(url);
+			if (url.pathname === "/api/v2/conversations/conversation-1")
+				return Response.json(idleHistory());
+		});
+		await composer();
+		fireEvent.click(screen.getByRole("button", { name: "选择命令或 Skill" }));
+		await screen.findByText("原会话的协议不支持读取命令目录。");
+		expect(
+			(
+				await screen.findByRole("option", { name: /workspace-summary/ })
+			).getAttribute("aria-disabled"),
+		).not.toBe("true");
+		const commandRequests = requests
+			.map((request) => new URL(request.url))
+			.filter(
+				(url) =>
+					url.pathname.endsWith("/native-metadata") &&
+					url.searchParams.get("selector") === "commands",
+			);
+		expect(commandRequests.map((url) => url.search)).toEqual([
+			"?selector=commands&projectionVersion=2&includeDiscoveredCommands=true",
+		]);
+	});
+
 	it.each([
 		["not integrated", false, 200, "当前模板尚未接入命令与 Skill。"],
 		["unreadable", true, 503, "目录读取失败"],

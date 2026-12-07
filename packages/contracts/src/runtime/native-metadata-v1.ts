@@ -347,6 +347,40 @@ export type RuntimeNativeMetadataReadResponseV1OrV2 = z.infer<
 	typeof RuntimeNativeMetadataReadResponseV1OrV2Schema
 >;
 
+export const RuntimeNativeMetadataUnavailableReasonV1Schema = z.enum([
+	"projection_unsupported",
+	"session_not_loaded",
+]);
+export type RuntimeNativeMetadataUnavailableReasonV1 = z.infer<
+	typeof RuntimeNativeMetadataUnavailableReasonV1Schema
+>;
+
+export const RuntimeNativeMetadataReadResultV1Schema = z.union([
+	RuntimeNativeMetadataReadResponseV1OrV2Schema,
+	z
+		.strictObject({
+			...readIdentity,
+			selector: z.enum(["commands", "skills"]),
+			originalHostScopeRef: OpaqueIdV1Schema,
+			unavailableReason: RuntimeNativeMetadataUnavailableReasonV1Schema,
+		})
+		.superRefine(validateReadLifetime),
+]);
+export type RuntimeNativeMetadataReadResultV1 = z.infer<
+	typeof RuntimeNativeMetadataReadResultV1Schema
+>;
+
+export function runtimeNativeMetadataReadResultBindingV1(
+	value: RuntimeNativeMetadataReadResultV1,
+): RuntimeNativeMetadataBindingResponseV1 {
+	if ("projection" in value) {
+		const { projection: _projection, ...binding } = value;
+		return binding;
+	}
+	const { unavailableReason: _unavailableReason, ...binding } = value;
+	return binding;
+}
+
 export interface RuntimeNativeMetadataProofClaimsValidationContextV1 {
 	readonly request: RuntimeNativeMetadataBindingResponseV1;
 	readonly expectedIssuer: string;

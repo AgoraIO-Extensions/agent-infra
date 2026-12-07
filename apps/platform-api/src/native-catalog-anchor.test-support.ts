@@ -10,6 +10,8 @@ import {
 import { createRuntimeNativeMetadataProofVerifierV1 } from "../../agent-runtime-host/src/native-metadata-proof.js";
 import { createWorkerRuntimeNativeMetadataGatewayV1 } from "../../platform-worker/src/runtime-native-metadata-gateway.js";
 import { createWorkerRuntimeNativeMetadataProofIssuerV1 } from "../../platform-worker/src/runtime-native-metadata-proof.js";
+import { createClient } from "../../web/src/pilot/generated-v2/client/index.js";
+import { readConversationNativeMetadataV1 } from "../../web/src/pilot/generated-v2/sdk.gen.js";
 import { registerNativeMetadataRoutes } from "./http/native-metadata-routes.js";
 import {
 	createRuntimeNativeMetadataCurrentCheckerV1,
@@ -22,8 +24,14 @@ import { createRuntimeNativeMetadataScopeResolverV1 } from "./runtime-native-met
 export async function readCatalogAnchorFixture(input: {
 	query: Pick<
 		PostgresConversationQueryV1,
-		"readNativeMetadataObjectScopeV1" | "readNativeMetadataRuntimeTargetScopeV1"
-	>;
+		"readNativeMetadataObjectScopeV1"
+	> & {
+		readNativeMetadataRuntimeTargetScopeV1(
+			request: Parameters<
+				PostgresConversationQueryV1["readNativeMetadataRuntimeTargetScopeV1"]
+			>[0],
+		): Promise<{ readonly originalHostScopeRef: string } | undefined>;
+	};
 	host: Pick<
 		RuntimeHost,
 		"readNativeMetadataV1" | "resolveNativeMetadataSessionRef"
@@ -149,11 +157,22 @@ export async function readCatalogAnchorFixture(input: {
 		reader,
 	});
 	try {
-		return await app.fetch(
-			new Request(
-				`http://anchor.invalid/api/v2/conversations/${input.conversationId}/executions/${input.executionId}/native-metadata?selector=${input.selector}${input.selector === "commands" ? "&projectionVersion=2" : ""}`,
-			),
-		);
+		return await readConversationNativeMetadataV1({
+			client: createClient({
+				baseUrl: "http://anchor.invalid",
+				fetch: async (input, init) => app.fetch(new Request(input, init)),
+			}),
+			path: {
+				conversationId: input.conversationId,
+				executionId: input.executionId,
+			},
+			query: {
+				selector: input.selector,
+				...(input.selector === "commands"
+					? { projectionVersion: 2, includeDiscoveredCommands: "true" }
+					: {}),
+			},
+		});
 	} finally {
 		registry.clear();
 	}

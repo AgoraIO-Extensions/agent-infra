@@ -14,6 +14,7 @@ import {
 	RuntimeHost,
 	type RuntimeHostNativeMetadataReadContextV1,
 } from "./index.js";
+import { PiRuntimeDriver } from "./pi-runtime-driver.js";
 
 const directories: string[] = [];
 
@@ -92,6 +93,77 @@ afterEach(async () => {
 	);
 });
 
+it("reports an unsupported Web V2 projection for the default Pi Driver", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "pi-metadata-host-"));
+	directories.push(directory);
+	const store = await FileRuntimeStore.open(join(directory, "host.json"));
+	const launch = vi.fn(async () => {
+		throw new Error("metadata must not launch Pi");
+	});
+	const driver = await PiRuntimeDriver.open({
+		path: join(directory, "driver"),
+		configVersion: "configuration-a",
+		defaultModelOptionId: "primary",
+		defaultReasoningLevel: "high",
+		modelOptions: [
+			{
+				modelOptionId: "primary",
+				nativeModelId: "configured/model",
+				reasoningLevels: ["high"],
+			},
+		],
+		launch,
+	});
+	const host = await RuntimeHost.open({
+		store,
+		driver,
+		grantValidation: { expectedIssuer: "agent-platform" },
+	});
+	const value = {
+		...request(Date.now()),
+		selector: "commands" as const,
+		projectionVersion: 2 as const,
+	};
+	try {
+		await expect(
+			host.readNativeMetadataV1(value, context(value)),
+		).resolves.toMatchObject({
+			readId: value.readId,
+			selector: "commands",
+			projectionVersion: 2,
+			scope: value.scope,
+			originalHostScopeRef: value.originalHostScopeRef,
+			unavailableReason: "projection_unsupported",
+		});
+		const read = context(value);
+		let confirmations = 0;
+		await expect(
+			host.readNativeMetadataV1(value, {
+				...read,
+				revalidate: async () => {
+					if (++confirmations === 2) throw new Error("revoked");
+					return read.assertCurrent();
+				},
+			}),
+		).rejects.toMatchObject({ httpStatus: 403 });
+		let now = value.readStartedAt + 1_000;
+		const expiring = context(value, { now: () => now });
+		let deadlineConfirmations = 0;
+		await expect(
+			host.readNativeMetadataV1(value, {
+				...expiring,
+				revalidate: async () => {
+					if (++deadlineConfirmations === 2) now = value.expiresAt;
+					return expiring.assertCurrent();
+				},
+			}),
+		).rejects.toMatchObject({ httpStatus: 403 });
+		expect(launch).not.toHaveBeenCalled();
+	} finally {
+		await host.close();
+	}
+});
+
 describe("RuntimeHost native metadata V1 receiver", () => {
 	it("validates the current/proof context and returns a strict status response", async () => {
 		const f = await fixture();
@@ -135,7 +207,7 @@ describe("RuntimeHost native metadata V1 receiver", () => {
 			const readNativeMetadataV1 = vi.fn().mockResolvedValue(projection);
 			Object.assign(f.driver, { readNativeMetadataV1 });
 			const response = await f.host.readNativeMetadataV1(value, context(value));
-			expect(response.projection).toEqual(projection);
+			expect(response).toMatchObject({ projection });
 			expect(readNativeMetadataV1).toHaveBeenCalledWith(
 				selector,
 				expect.anything(),
@@ -175,7 +247,7 @@ describe("RuntimeHost native metadata V1 receiver", () => {
 		Object.assign(f.driver, { readNativeMetadataV1, readNativeMetadataV2 });
 
 		const response = await f.host.readNativeMetadataV1(value, context(value));
-		expect(response.projection).toEqual(projection);
+		expect(response).toMatchObject({ projection });
 		expect(readNativeMetadataV2).toHaveBeenCalledWith(
 			"commands",
 			expect.anything(),

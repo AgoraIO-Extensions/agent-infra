@@ -19,8 +19,18 @@ const errors = {
 		PilotProtocolErrorV1Schema,
 	),
 	"404": response("Resource is unavailable", PilotProtocolErrorV1Schema),
+	"409": response(
+		"Original Session or projection is unavailable",
+		PilotProtocolErrorV1Schema,
+	),
 	"503": response("Native metadata is unavailable", PilotProtocolErrorV1Schema),
 };
+
+export const nativeMetadataUnavailableMessagesV1 = {
+	projection_unsupported:
+		"The original Session protocol does not support this catalog projection.",
+	session_not_loaded: "The original native Session is not loaded.",
+} as const;
 
 export const nativeMetadataOpenApiPathsV1 = {
 	"/api/v2/conversations/{conversationId}/executions/{executionId}/native-metadata":
