@@ -1537,11 +1537,12 @@ const stopHook =
 		)?.reason ?? "";
 
 // Replies that drew the reminder on 2026-12-07 although an external party's
-// task was registered for the Issue, verbatim except the local checkout path.
-// #4664 (thread 01a24dd7-a37a-7cd0-a0f4-4237c591660c, 00:17:07Z).
+// task was registered for the Issue: the reply text with the local checkout
+// path removed, and no session ID or time.
+// #4664.
 const REPLY_4664 =
 	"已接手 #4664，当前 **17/18 子项完成**，剩余 #5143 的 p2 实际部署。\n\nCI、镜像和 Daily 已通过。当前阻点是共享 SSO 两条 OIDC 路由仍返回 302，需要你联系发布方上线[已审合的路由更新 !23](https://bitbucket.agoralab.co/projects/AI/repos/static-spaces/pull-requests/23)。[最新回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/5143#issuecomment-7467769299)已记录恢复步骤。\n\n[release skill](<checkout>/.agents/skills/release/SKILL.md)规定“只通过本仓库的 GitHub Actions 部署 workflow 写环境”；现有入口不覆盖共享 SSO，因此保留外部交付等待。";
-// #4425 (thread 01a24dd7-d8c3-71f1-bc55-e0f9ca4f8e53, 02:11:11Z).
+// #4425.
 const REPLY_4425 =
 	"需要你帮忙取得两项信息或交付：\n\n1. **Agents Anywhere 现在怎么发布、由谁发布？**  \n   如果已有发布流水线，给我链接或操作文档；否则请现有发布负责人提供获准的发布入口和配置位置。对应 #5110。\n\n2. **请原 ACK 集群安装者完成专用 A/B 验收接收端的安装。**  \n   已审方案在 [#5122](https://github.com/AgoraIO-Extensions/agent-infra/issues/5122)，请对方按方案装配权限、认证和网络，并给安装完成回执，我再继续恢复验证。\n\n**不用发密码、Token 或 Key 明文。** 给现有入口、受保护配置的位置或完成回执即可。\n\n#5161 是取消逻辑修复和执行侧限制，**目前没有需要你补交的材料**。刚才把它和前两项一起列出，容易让你误以为三项都需要你处理。";
 
@@ -1675,12 +1676,19 @@ test("a reply that waits on CI or a deploy without a blocker is asked to registe
 			"主线 CI 正等待前一轮 main CI 结束，我已开始持续跟踪现有运行。",
 			"六组验证仍在实际运行，尚无完整结果。现有监控继续，发布覆盖仍待确认。",
 			"部署还没完成，完成后再核对回执。",
+			// A clause that starts with「等」waits.
+			"等 CI 通过再合入。",
+			"等部署完成后继续。",
+			"PR 已推送，先等 CI 结束。",
 		])
 			assert.match(await stop(ACTIVE, text), remind, text);
 		// Finished runs, negated waits and other work are not waits.
 		for (const text of [
 			"CI 已通过，PR 已按评审通过的提交合入。",
 			"CI 已通过，无需等待部署，可以继续下一步。",
+			"CI 无需等待，可以继续合入。",
+			"CI 已通过，不需要等待部署，可以继续下一步。",
+			"部署不用等待，直接核对回执。",
 			"CI、构建等检查已通过。",
 			"CI 已通过，尚未合入。",
 			"已修复首轮评审阻断并推送新提交。",

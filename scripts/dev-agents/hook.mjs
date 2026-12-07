@@ -383,31 +383,28 @@ export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 }
 
 const RUN = "(?:CI|检查|测试|验证|部署|发布|运行|workflow|Actions|Plan|Apply)";
-const PENDING =
-	"(?:排队|进行中|运行中|仍在|还在|正在|等待|未完成|没完成|未结束|没结束|尚未|还没|尚无(?:完整)?结果|pending|queued|in_progress)";
+// A wait word right after a negation is not a wait:「无需等待」「不需要等待部署」.
+const NOT =
+	"(?<!不|无|没|别|勿|无需|无须|不用|不必|不需|不需要|不再|没有|不会)";
+const PENDING = `${NOT}(?:排队|进行中|运行中|仍在|还在|正在|等待|未完成|没完成|未结束|没结束|尚未|还没|尚无(?:完整)?结果|pending|queued|in_progress)`;
 // One clause only: a comma or full stop ends the subject, so「CI 已通过，尚未
-// 合入」is not a wait. 「等」alone also means "and so on", so only the verbs
-// that mean waiting or watching count.
-const CLAUSE = "[^。，；,;\\n]";
+// 合入」is not a wait.「等」also means "and so on" (「CI、构建等检查已通过」), so
+// it counts as waiting only where it starts a clause:「等 CI 通过再合入」.
+const CLAUSE = "[^。，；,;！？!?\\n]";
 const RUN_WAIT = new RegExp(
 	[
 		`${RUN}${CLAUSE}{0,12}${PENDING}`,
-		`(?:等待|在等|等着|跟踪|监控)${CLAUSE}{0,8}${RUN}`,
+		`${NOT}(?:等待|在等|等着|跟踪|监控)${CLAUSE}{0,8}${RUN}`,
+		`(?:^|[。，；,;！？!?\\n])\\s*(?:我|先|再|会|还|就|要|需要|继续|仍)*等(?:到)?${CLAUSE}{0,8}${RUN}`,
 		"监控(?:继续|仍在)",
 	].join("|"),
-	"gi",
+	"i",
 );
-const NEGATED = /(?:不|无|没|无需|无须|不用|不必|不再|没有)$/;
 
 // waitsOnRun() tells whether a reply waits on CI, a deploy or another run,
 // ignoring negations such as「无需等待部署」.
 export function waitsOnRun(text) {
-	const reply = String(text ?? "");
-	for (const match of reply.matchAll(RUN_WAIT)) {
-		const before = reply.slice(Math.max(0, match.index - 2), match.index);
-		if (!NEGATED.test(before)) return true;
-	}
-	return false;
+	return RUN_WAIT.test(String(text ?? ""));
 }
 
 // waitingOnRun() catches a main session that ends its turn waiting on CI, a
