@@ -224,7 +224,7 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	}
 	const undeployed = mergedSince(lastDeploy?.created_at, api);
 	if (undeployed.length > 0 && active.length === 0) {
-		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "确定版本号后部署。" : "部署 main 最新提交，一次覆盖这些 PR。");
+		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "等 Daily 验收会话发版；紧急修复由主会话写明原因后派发布 Agent。" : "部署 main 最新提交，一次覆盖这些 PR。");
 	}
 	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
 	const deployed = deployedSource(target, lastDeploy, { reader: () => receipts ?? defaultReader(), api, logs });
