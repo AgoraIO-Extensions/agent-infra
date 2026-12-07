@@ -1832,8 +1832,9 @@ describe("Original Turn archive recovery", () => {
 			},
 			transaction: {
 				requestMetadataRecovery: unused,
-				async requestArchiveRecovery(request) {
+				async requestArchiveRecovery(request, revalidateRead) {
 					calls.push(request);
+					expect(await revalidateRead()).toEqual(authority);
 					return { outcome: "scheduled", recoveryRef: "intent_01" };
 				},
 				readConversation: unused,
@@ -1855,6 +1856,11 @@ describe("Original Turn archive recovery", () => {
 				conversationId: query.conversationId,
 			},
 			{ query, authority },
+			{
+				schemaVersion: 1,
+				operation: "conversation.read",
+				conversationId: query.conversationId,
+			},
 		]);
 	});
 });

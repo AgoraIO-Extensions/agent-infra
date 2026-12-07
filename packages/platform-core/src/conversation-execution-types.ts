@@ -868,10 +868,13 @@ export interface ConversationExecutionTransactionPortV1 {
 		readonly action: typeof conversationTitleRenamedActionV1;
 		readonly occurredAt: Date;
 	}): Promise<ConversationTitleRenameDecisionV1>;
-	requestArchiveRecovery?(request: {
-		readonly query: ConversationArchiveRecoveryQueryV1;
-		readonly authority: ConversationExecutionAuthorityV1;
-	}): Promise<ConversationArchiveRecoveryResultV1>;
+	requestArchiveRecovery?(
+		request: {
+			readonly query: ConversationArchiveRecoveryQueryV1;
+			readonly authority: ConversationExecutionAuthorityV1;
+		},
+		revalidateRead: () => Promise<ConversationExecutionAuthorityV1 | undefined>,
+	): Promise<ConversationArchiveRecoveryResultV1>;
 	requestMetadataRecovery(
 		request: {
 			readonly query: ConversationMetadataRecoveryQueryV1;

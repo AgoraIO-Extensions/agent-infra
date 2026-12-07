@@ -14675,12 +14675,15 @@ describe("terminal original Turn control authority (#4266)", () => {
 					},
 				};
 				const stage = (query = request, authority = readAuthority) =>
-					executionTransaction.requestArchiveRecovery({ query, authority });
+					executionTransaction.requestArchiveRecovery(
+						{ query, authority },
+						async () => authority,
+					);
 				expect(
-					await suspendedWriter.requestArchiveRecovery({
-						query: request,
-						authority: readAuthority,
-					}),
+					await suspendedWriter.requestArchiveRecovery(
+						{ query: request, authority: readAuthority },
+						async () => readAuthority,
+					),
 				).toEqual({ outcome: "not_applicable" });
 				expect(await observe()).toEqual(history);
 				expect(
@@ -14706,7 +14709,71 @@ describe("terminal original Turn control authority (#4266)", () => {
 						},
 					}),
 				).toEqual({ outcome: "conflict" });
+				async function stageAfterDirectoryChange(
+					query: typeof request,
+					change: "revoked" | "unavailable",
+				) {
+					let current: "active" | typeof change = "active";
+					const reads: string[] = [];
+					const readAuthorization = createConversationExecutionUseCaseV1({
+						transaction: executionTransaction,
+						authorization: {
+							async authorize(auth) {
+								expect(auth).toEqual({
+									schemaVersion: 1,
+									operation: "conversation.read",
+									conversationId: work.conversationId,
+								});
+								reads.push(current);
+								if (current === "unavailable")
+									throw new Error("Directory unavailable");
+								return current === "active"
+									? { outcome: "allowed", authority: readAuthority }
+									: { outcome: "denied" };
+							},
+						},
+					});
+					const observeIntent = () => client`
+						select id, 'outbox' as source from platform.outbox_items
+						where scope_id=${work.itemId} and operation='conversation.archive.recovery.v1'
+						union all select id, 'audit' as source from platform.audit_events
+						where target_id=${work.executionId} and action='conversation.archive.recovery.v1'
+						order by source,id`;
+					const priorIntents = await observeIntent();
+					let pending:
+						| ReturnType<typeof readAuthorization.requestMetadataRecovery>
+						| undefined;
+					await client.begin(async (blocker) => {
+						const [owner] = await blocker`select pg_backend_pid() as pid`;
+						await blocker`select id from platform.conversations where id=${work.conversationId} for update`;
+						pending = readAuthorization.requestMetadataRecovery(query);
+						void pending.catch(() => undefined);
+						await expect
+							.poll(
+								async () =>
+									(
+										await client`select 1 from pg_stat_activity
+								where ${owner?.pid} = any(pg_blocking_pids(pid))`
+									).length,
+								{ timeout: 2000, interval: 10 },
+							)
+							.toBeGreaterThan(0);
+						expect(reads).toEqual(["active"]);
+						current = change;
+					});
+					if (change === "unavailable")
+						await expect(pending).rejects.toMatchObject({
+							code: "unavailable",
+						});
+					else await expect(pending).resolves.toEqual({ outcome: "denied" });
+					expect(reads).toEqual(["active", change]);
+					expect(await observeIntent()).toEqual(priorIntents);
+				}
+				await stageAfterDirectoryChange(request, "revoked");
+				await stageAfterDirectoryChange(request, "unavailable");
 				expect((await stage()).outcome).toBe("scheduled");
+				await stageAfterDirectoryChange(request, "revoked");
+				await stageAfterDirectoryChange(request, "unavailable");
 				expect(await store.findDispatchable({ limit: 10 })).toContainEqual(
 					expect.objectContaining({ itemId: work.itemId }),
 				);
@@ -14751,10 +14818,10 @@ describe("terminal original Turn control authority (#4266)", () => {
 				]);
 				expect(scheduled[0]?.recoveryRef).toBe(scheduled[1]?.recoveryRef);
 				expect(
-					await suspendedWriter.requestArchiveRecovery({
-						query: second,
-						authority: readAuthority,
-					}),
+					await suspendedWriter.requestArchiveRecovery(
+						{ query: second, authority: readAuthority },
+						async () => readAuthority,
+					),
 				).toEqual({
 					outcome: "coalesced",
 					recoveryRef: scheduled[0]?.recoveryRef,

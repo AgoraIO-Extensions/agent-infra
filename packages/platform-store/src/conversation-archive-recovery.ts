@@ -122,6 +122,7 @@ export async function stageArchiveRecovery(
 	query: ConversationArchiveRecoveryQueryV1,
 	authority: ConversationExecutionAuthorityV1,
 	writeEnabled: boolean,
+	revalidateRead: () => Promise<ConversationExecutionAuthorityV1 | undefined>,
 ): Promise<ConversationArchiveRecoveryResultV1> {
 	if (!authority.taskBoundary) return { outcome: "denied" };
 	const boundary = parseTaskAuthorizationBoundaryV1(authority.taskBoundary);
@@ -175,6 +176,24 @@ export async function stageArchiveRecovery(
 		!bindingMatches(original, originalPayload, conversation, execution) ||
 		principal.kind !== boundary.principal.kind ||
 		principal.id !== boundary.principal.id
+	)
+		return { outcome: "denied" };
+
+	// Reauthorize after all original task locks, before inspecting an idempotency result.
+	const current = await revalidateRead();
+	const currentBoundary = current?.taskBoundary;
+	if (
+		!current ||
+		!currentBoundary ||
+		current.agentId !== execution.agent_id ||
+		current.actorId !== principal.id ||
+		current.channelId !== execution.channel_id ||
+		current.authorizationRevision !== agent.authorization_revision ||
+		currentBoundary.principal.kind !== principal.kind ||
+		currentBoundary.principal.id !== principal.id ||
+		currentBoundary.agentId !== execution.agent_id ||
+		currentBoundary.channelId !== execution.channel_id ||
+		currentBoundary.agentAuthorizationRevision !== agent.authorization_revision
 	)
 		return { outcome: "denied" };
 
@@ -240,7 +259,7 @@ export async function stageArchiveRecovery(
 		failureRef,
 		failureRevision,
 		failedOutboxFence: requireSafeCounter(original.delivery_fence),
-		boundary: { ...boundary },
+		boundary: { ...currentBoundary },
 	};
 	await tx`
 		insert into platform.outbox_items (id, scope_type, scope_id, operation, payload, trace_id, request_id)

@@ -14,7 +14,10 @@ import {
 	runtimeEvidenceOpenApiPathsV1,
 	TaskSseMessageV1Schema,
 } from "@agent-infra/contracts/pilot";
-import { ConversationExecutionError } from "@agent-infra/platform-core";
+import {
+	ConversationExecutionError,
+	createConversationExecutionUseCaseV1,
+} from "@agent-infra/platform-core";
 import { ConversationEventWakeHubV1 } from "@agent-infra/platform-store";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
@@ -399,6 +402,80 @@ describe("Conversation HTTP routes", () => {
 			},
 		});
 	});
+	it.each([
+		["revoked", 404],
+		["unavailable", 503],
+	] as const)(
+		"withholds an archive receipt if the current read becomes %s while the transaction waits",
+		async (state, status) => {
+			const entered = Promise.withResolvers<void>();
+			const lock = Promise.withResolvers<void>();
+			const unused = async (): Promise<never> => {
+				throw new Error("Unexpected transaction operation");
+			};
+			let refused = false;
+			const authorize = vi.fn(async (request: unknown) => {
+				expect(request).toEqual({
+					schemaVersion: 1,
+					operation: "conversation.read",
+					conversationId: conversation.conversationId,
+				});
+				if (!refused) return { outcome: "allowed" as const, authority };
+				if (state === "unavailable") throw new Error("Directory unavailable");
+				return { outcome: "denied" as const };
+			});
+			const receipt = vi.fn(() => ({
+				outcome: "coalesced" as const,
+				recoveryRef: "unreadable-intent",
+			}));
+			const { app } = testApp(
+				dependencies({
+					commands: () =>
+						createConversationExecutionUseCaseV1({
+							authorization: { authorize },
+							transaction: {
+								async requestArchiveRecovery(_request, revalidateRead) {
+									entered.resolve();
+									await lock.promise;
+									return (await revalidateRead())
+										? receipt()
+										: { outcome: "denied" };
+								},
+								requestMetadataRecovery: unused,
+								readConversation: unused,
+								createConversation: unused,
+								executeMessage: unused,
+								executeRegeneration: unused,
+								executeStop: unused,
+								executeModelSelection: unused,
+							},
+						}),
+				}),
+			);
+			const pending = app.request(
+				`/api/v2/conversations/${conversation.conversationId}/executions/execution-1/archive-recovery`,
+				{
+					method: "POST",
+					headers: commandHeaders,
+					body: JSON.stringify({
+						schemaVersion: 1,
+						kind: "original-turn-archive",
+						failureRef: "original-archive",
+						failureRevision: 2,
+					}),
+				},
+			);
+			await entered.promise;
+			refused = true;
+			lock.resolve();
+			const response = await pending;
+			expect(response.status).toBe(status);
+			expect(await response.text()).not.toContain("unreadable-intent");
+			expect(authorize).toHaveBeenCalledTimes(2);
+			expect(receipt).not.toHaveBeenCalled();
+		},
+	);
+
 	it("reads a stop-timeout fact and the subsequent terminal result from V2 history", async () => {
 		const input = dependencies();
 		const detail = await input.query.get(

@@ -1190,6 +1190,11 @@ export class PostgresConversationExecutionTransactionV1
 				ConversationExecutionTransactionPortV1["requestArchiveRecovery"]
 			>
 		>[0],
+		revalidateRead: Parameters<
+			NonNullable<
+				ConversationExecutionTransactionPortV1["requestArchiveRecovery"]
+			>
+		>[1],
 	) {
 		return this.#transaction((transaction) =>
 			stageArchiveRecovery(
@@ -1197,6 +1202,10 @@ export class PostgresConversationExecutionTransactionV1
 				request.query,
 				parseAuthority(request.authority),
 				this.#archiveRecoveryWriteEnabled,
+				async () => {
+					const current = await revalidateRead();
+					return current && parseAuthority(current);
+				},
 			),
 		);
 	}
