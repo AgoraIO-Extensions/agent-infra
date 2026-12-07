@@ -1133,24 +1133,207 @@ export async function transitionSandboxExecutorInstance(
 			}
 		}
 	}
-	const decision = transitionExecutorInstanceV2({
-		state,
-		mutation,
-		authority: {
-			namespace: verifiedPolicy.namespace,
-			podName: sandbox.resourceName,
-			sandboxId: sandbox.sandboxId,
-			generation: sandbox.generation,
-			resourceFence: fence,
-			configurationRevision: verifiedPolicy.configurationRevision,
-			imageDigest: verifiedPolicy.imageDigest,
-			now: clock.now,
-			hasUnresolvedExecution: clock.unresolved,
-			proofVerified,
-		},
-	});
+	const restoredRetiredProgress =
+		context.purpose === "drain" &&
+		mutation.kind === "retirement-progress" &&
+		mutation.progress.state === "absent" &&
+		state?.phase === "retired" &&
+		state.cleanup === "absent" &&
+		state.configurationRevision === verifiedPolicy.configurationRevision &&
+		mutation.attemptId === state.attemptId &&
+		mutation.revision === state.revision &&
+		state.retirement.some((entry) =>
+			isDeepStrictEqual(entry, mutation.progress),
+		);
+	const decision = restoredRetiredProgress
+		? { state, permit: false, clearReady: false }
+		: transitionExecutorInstanceV2({
+				state,
+				mutation,
+				authority: {
+					namespace: verifiedPolicy.namespace,
+					podName: sandbox.resourceName,
+					sandboxId: sandbox.sandboxId,
+					generation: sandbox.generation,
+					resourceFence: fence,
+					configurationRevision: verifiedPolicy.configurationRevision,
+					imageDigest: verifiedPolicy.imageDigest,
+					now: clock.now,
+					hasUnresolvedExecution: clock.unresolved,
+					proofVerified,
+				},
+			});
 	if (!decision) return null;
 	let currentClaim = claim;
+	if (context.purpose === "drain" && mutation.kind === "retirement-progress") {
+		const lifecycle = context.lifecycle;
+		const observation = source?.observation;
+		const retirement = mutation.progress;
+		const matchesResource = (resource: SessionSandboxResourceIdentityV1) =>
+			resource.kind === retirement.resource.kind &&
+			resource.namespace === retirement.resource.namespace &&
+			resource.name === retirement.resource.name &&
+			resource.uid === retirement.resource.uid;
+		const captured = observation?.resources.find(
+			(resource) => resource.kind === retirement.resource.kind,
+		);
+		const recorded = state?.retirement.find(
+			(entry) => entry.resource.kind === retirement.resource.kind,
+		);
+		const matchesAttempt =
+			recorded?.deleteAttemptId === retirement.deleteAttemptId &&
+			isDeepStrictEqual(recorded.resource, retirement.resource);
+		// A prepare observation can omit resources already bound in the executor ledger.
+		// Reattach their original identity only when the Worker confirms absence for that attempt.
+		const restoreSource =
+			!captured &&
+			(restoredRetiredProgress || state?.phase === "closing") &&
+			retirement.state === "absent" &&
+			matchesAttempt &&
+			(observation?.status === "unknown" ||
+				observation?.status === "observed") &&
+			!source?.policy?.workspaceCheckpoint &&
+			!source?.policy?.podController &&
+			retirement.resource.name === sandbox.resourceName &&
+			retirement.resource.namespace === verifiedPolicy.namespace &&
+			(retirement.resource.kind === "Service" ||
+				(retirement.resource.kind === "Pod" &&
+					retirement.resource.uid === state.podUid)) &&
+			state.resources.some(matchesResource);
+		const original =
+			captured ?? (restoreSource ? retirement.resource : undefined);
+		if (
+			!context.drainComputeAllowed ||
+			clock.unresolved ||
+			!lifecycle ||
+			lifecycle.stopReceipt ||
+			lifecycle.preparation ||
+			!observation ||
+			!original ||
+			!matchesResource(original) ||
+			state?.revision !== mutation.revision ||
+			!decision.state.retirement.some((entry) =>
+				isDeepStrictEqual(entry, retirement),
+			) ||
+			(source?.policy?.workspaceCheckpoint &&
+				(!lifecycle.checkpointDeletion ||
+					lifecycle.checkpointDeletion.podUid !==
+						(observation.resources.find((resource) => resource.kind === "Pod")
+							?.uid ?? null)))
+		)
+			return null;
+		const existing = lifecycle.deletionProgress ?? [];
+		const previous = existing.find(
+			(entry) => entry.resource.kind === original.kind,
+		);
+		if (recorded && !matchesAttempt) return null;
+		const duplicate =
+			previous && previous.deleteAttemptId !== retirement.deleteAttemptId;
+		// The legacy cleanup adapter could write an absence-only attempt after executor retirement.
+		// An ACK, failure, or different identity belongs to a separate operation and cannot be replaced.
+		if (
+			duplicate &&
+			(!restoredRetiredProgress ||
+				!captured ||
+				!isSessionSandboxDeletionProgressValidV1([previous]) ||
+				!isDeepStrictEqual(previous.resource, captured) ||
+				previous.sourceGeneration !== sandbox.generation ||
+				previous.resourceFence !== fence ||
+				previous.managementFence > lifecycle.authority.managementFence ||
+				!(
+					(previous.state === "delete-requested" &&
+						previous.deleteCallResult === "not-attempted") ||
+					(previous.state === "absent" &&
+						previous.deleteCallResult === "unknown")
+				))
+		)
+			return null;
+		const progression = (
+			entry: typeof retirement,
+		): SessionSandboxDeletionProgressV1 => ({
+			schemaVersion: 1,
+			state: entry.state,
+			deleteAttemptId: entry.deleteAttemptId,
+			deleteAttempted: entry.callResult !== "not-attempted",
+			deleteCallResult: entry.callResult,
+			sourceGeneration: sandbox.generation,
+			resourceFence: fence,
+			managementFence:
+				previous?.managementFence ?? lifecycle.authority.managementFence,
+			resource: {
+				...original,
+				resourceVersion: entry.resource.resourceVersion,
+			},
+			preconditions: {
+				uid: original.uid,
+				resourceVersion: entry.resource.resourceVersion,
+			},
+			...(entry.state === "absent"
+				? {
+						absence: {
+							kind: original.kind,
+							namespace: original.namespace,
+							name: original.name,
+						},
+					}
+				: {}),
+		});
+		const progress = progression(retirement);
+		// Older Workers persisted the exact attempt in the executor ledger only.
+		// The original audit fact anchors recovery when the outbox has no copy yet.
+		if (
+			!canAdvanceSessionSandboxDeletionProgressV1(
+				(duplicate ? undefined : previous) ??
+					(recorded && progression(recorded)),
+				progress,
+			)
+		)
+			return null;
+		const deletionProgress = [
+			...existing.filter((entry) => entry.resource.kind !== original.kind),
+			progress,
+		];
+		const sourceObservation = restoreSource
+			? { ...observation, resources: [...observation.resources, original] }
+			: observation;
+		const nextLifecycle = {
+			...lifecycle,
+			source: { ...lifecycle.source, observation: sourceObservation },
+			deletionProgress,
+		};
+		const updated = await transaction`update platform.outbox_items
+			set payload = jsonb_set(payload, '{lifecycle}',
+				${transaction.json(nextLifecycle as unknown as Parameters<typeof transaction.json>[0])}),
+				updated_at = clock_timestamp()
+			where id = ${claim.itemId} and status = 'processing'
+				and lease_owner = ${claim.leaseOwner} and delivery_fence = ${claim.deliveryFence}
+				and lease_expires_at > clock_timestamp()
+			returning id`;
+		if (updated.length !== 1) return null;
+		if (restoreSource) {
+			const allocation =
+				await transaction`update platform.session_sandbox_allocations
+				set resource_observation = ${transaction.json(sourceObservation as unknown as Parameters<typeof transaction.json>[0])},
+					updated_at = clock_timestamp()
+				where sandbox_id = ${sandbox.sandboxId} and resource_fence = ${claim.resourceFence}
+				returning sandbox_id`;
+			if (allocation.length !== 1)
+				throw new Error("Executor retirement source changed");
+		}
+		if (duplicate)
+			await recordDeletionAttemptReplacement(
+				transaction,
+				claim,
+				context.outbox,
+				previous,
+				progress,
+			);
+		currentClaim = {
+			...claim,
+			lifecycle: nextLifecycle,
+			previousObservation: sourceObservation,
+		};
+	}
 	if (
 		context.purpose === "prepare" &&
 		(decision.clearReady ||
@@ -1377,6 +1560,27 @@ export async function recordSandboxExecutorRetirement(
 	return resources;
 }
 
+async function recordDeletionAttemptReplacement(
+	transaction: Transaction,
+	claim: SessionSandboxReconciliationClaimV1,
+	outbox: { trace_id: string; request_id: string | null },
+	previous: SessionSandboxDeletionProgressV1,
+	progress: SessionSandboxDeletionProgressV1,
+) {
+	await transaction`insert into platform.conversation_audit_events
+            (id, conversation_id, execution_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
+            values (${randomUUID()}, ${claim.sandbox.sessionId}, null, ${claim.sandbox.agentId}, ${claim.sandbox.principal.id},
+                'conversation.sandbox.observed', ${outbox.trace_id}, ${outbox.request_id}, clock_timestamp(),
+                ${transaction.json({
+									checkpoint: "sandbox-deletion-attempt-replaced",
+									sandboxId: claim.sandbox.sandboxId,
+									sourceGeneration: progress.sourceGeneration,
+									resourceFence: progress.resourceFence,
+									previous,
+									next: progress,
+								} as unknown as Parameters<typeof transaction.json>[0])})`;
+}
+
 /** Persist the delete intent/attempt before or after the Kubernetes call and refresh the claim. */
 export async function recordSandboxDeletionProgress(
 	transaction: Transaction,
@@ -1467,21 +1671,14 @@ export async function recordSandboxDeletionProgress(
 			and lease_expires_at > clock_timestamp()
 		returning id`;
 	if (updated.length !== 1) return { status: "stale" };
-	if (previous && previous.deleteAttemptId !== progress.deleteAttemptId) {
-		// Keep the superseded failure in the same transaction as the new active intent.
-		await transaction`insert into platform.conversation_audit_events
-            (id, conversation_id, execution_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
-            values (${randomUUID()}, ${claim.sandbox.sessionId}, null, ${claim.sandbox.agentId}, ${claim.sandbox.principal.id},
-                'conversation.sandbox.observed', ${context.outbox.trace_id}, ${context.outbox.request_id}, clock_timestamp(),
-                ${transaction.json({
-									checkpoint: "sandbox-deletion-attempt-replaced",
-									sandboxId: claim.sandbox.sandboxId,
-									sourceGeneration: progress.sourceGeneration,
-									resourceFence: progress.resourceFence,
-									previous,
-									next: progress,
-								} as unknown as Parameters<typeof transaction.json>[0])})`;
-	}
+	if (previous && previous.deleteAttemptId !== progress.deleteAttemptId)
+		await recordDeletionAttemptReplacement(
+			transaction,
+			claim,
+			context.outbox,
+			previous,
+			progress,
+		);
 	return {
 		status: "committed",
 		claim: { ...claim, lifecycle },
