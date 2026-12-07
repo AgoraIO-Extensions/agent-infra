@@ -12,7 +12,12 @@ export function github(path, options = []) {
   const endpoint = path === "graphql" ? path : `repos/${repository}/${path}`;
   const output = execFileSync("gh", ["api", ...options, endpoint],
     { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
-  return output.trim() ? JSON.parse(output) : undefined;
+  const json = output.trim();
+  if (!json) return undefined;
+  // A paginated jq projection emits one JSON value per page without --slurp.
+  if (options.includes("--paginate") && options.includes("--jq"))
+    return json.split("\n").map((line) => JSON.parse(line));
+  return JSON.parse(json);
 }
 
 function temporaryJobsError(error) {
@@ -32,7 +37,7 @@ function readJobs(run, api) {
   return completeListing(pages, "jobs", "Latest Actions jobs listing is incomplete");
 }
 
-function completeListing(pages, key, message) {
+export function completeListing(pages, key, message) {
   assert(Array.isArray(pages) && pages.length > 0 && pages.every(page => Array.isArray(page?.[key])), message);
   const items = pages.flatMap(page => page[key]);
   assert(pages.every(page => page.total_count === items.length) && new Set(items.map(item => item.id)).size === items.length, message);
