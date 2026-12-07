@@ -1233,7 +1233,7 @@ deploy/ack/redeploy.sh destroy
 
 ## 从 session 记录沉淀的成功与失败
 
-原 session 早期记录过 Codex Landlock 失败，后续记录了四个标准模板的真实回复及完成终态；
+原 session 分别记录了早期 Codex 隔离启动失败，以及后续四个标准模板的真实回复及完成终态；
 自定义 ACP 的对话与自有多服务入口也分别留下成功证据。仍有历史自定义 Agent 创建失败，
 不能把已成功的目标扩写成所有记录都成功。
 Platform Ready、单次回复与多轮通过分别记录。后续其他 session 的 ACP 或多服务结果
@@ -1244,7 +1244,7 @@ Platform Ready、单次回复与多轮通过分别记录。后续其他 session 
 - main 在发布期间多次前进，导致“最新镜像”与部署/运行时绑定混用。脚本要求 `ACK_SOURCE_SHA == HEAD`，并把每次镜像和 Helm 回读放入同一 receipt。
 - Pod Ready、healthz、受控回显和旧会话不能证明业务成功。脚本强制四个新浏览器旅程，要求真实 SSE、落库终态、刷新回读和第二主体拒绝。
 - Pi 曾出现首轮成功、下一轮只返回一个字符、再失败。当前入口要求同一会话至少三轮，各轮验证独立 Execution 与期望回复；受控 Chromium 覆盖第二轮截断失败，真实结果按当前运行逐轮记录。
-- Codex 的 ECI/普通节点可能缺少可执行的 Landlock ABI，真实 `setpriv` 预检会失败。脚本不会用 Pi 或受控 fixture 替代 Codex；ACK 的标准 Runtime Pod 可在 `policy.codexContainerBoundaryEnabled=true` 且 Worker 注入匹配 HMAC attestation 时使用 reviewed `container-boundary` 模式。该模式必须先通过 [Runtime 预检](./RUNTIME-PREFLIGHT.md)，再对同一标准 Workload 做签名真实 readiness 和真实模型回合；缺少边界输入时仍应 fail closed，不能从历史 Landlock 失败或 Pod Ready 推断当前方案成功。
+- 标准 Codex Native 缺少 Worker 签名边界时拒绝启动。按 [Runtime 预检](./RUNTIME-PREFLIGHT.md) 核对同一标准 Workload 的装配、签名 readiness 和真实模型回合；原 namespace 失败与其他模板的证据分别记录。
 - Fresh 数据库会生成新的 canonical Platform user ID。`allowedPrincipals`、API subject 映射和 custom admission 不能写死历史 UUID；`bootstrap-login` 读取当前 session，`runtime-inputs` 发布已声明的身份候选并滚动 API/Worker，随后签发新 credential。
 - 标准 Workload 的 Codex boundary 输入由 Worker 在运行时根据当前 Agent ID 生成；私有 values 只打开部署策略开关。任何手工给 Agent Pod 加 `AGENT_INFRA_*` boundary 输入、复用旧 UID 或直接改 StatefulSet 都会破坏 ownership/attestation 验证。
 - 运行时绑定曾指向旧 Digest，旧 Sandbox 进入 `RUNTIME_CONFIGURATION_INVALID`。浏览器结果要与当前 Agent、Session Pod UID、imageID、配置来源及 Execution model facts 联合验证，不能只读页面 receipt 排除旧 Sandbox。
