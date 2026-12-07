@@ -1680,6 +1680,8 @@ test("a reply that waits on CI or a deploy without a blocker is asked to registe
 			"等 CI 通过再合入。",
 			"等部署完成后继续。",
 			"PR 已推送，先等 CI 结束。",
+			"下一步：\n- 等 CI 通过再合入。",
+			"1. 等部署完成后核对回执。",
 		])
 			assert.match(await stop(ACTIVE, text), remind, text);
 		// Finished runs, negated waits and other work are not waits.
@@ -1689,11 +1691,17 @@ test("a reply that waits on CI or a deploy without a blocker is asked to registe
 			"CI 无需等待，可以继续合入。",
 			"CI 已通过，不需要等待部署，可以继续下一步。",
 			"部署不用等待，直接核对回执。",
+			"CI 不用再等待，可以合入。",
+			"无需继续监控 CI。",
 			"CI、构建等检查已通过。",
 			"CI 已通过，尚未合入。",
 			"已修复首轮评审阻断并推送新提交。",
 		])
 			assert.equal(await stop(ACTIVE, text), "", text);
+		// Waiting on a person, with a run as the step after it, is not a wait
+		// on the run (a wait on the user gets the other reminder).
+		for (const text of ["等你确认后再部署。", "等评审通过后再部署。"])
+			assert.doesNotMatch(await stop(ACTIVE, text), remind, text);
 		// A reply that waits on both the user and CI gets both reminders.
 		const both = await stop(ACTIVE, "需要你决定是否继续；CI 仍在排队。");
 		assert.match(both, /没有登记由用户处理的人工事项/);

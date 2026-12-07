@@ -383,20 +383,27 @@ export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 }
 
 const RUN = "(?:CI|检查|测试|验证|部署|发布|运行|workflow|Actions|Plan|Apply)";
-// A wait word right after a negation is not a wait:「无需等待」「不需要等待部署」.
+// A wait word right after a negation, or a negation and「再」「继续」, is not a
+// wait:「无需等待」「不需要等待部署」「不用再等待」「无需继续监控」.
 const NOT =
-	"(?<!不|无|没|别|勿|无需|无须|不用|不必|不需|不需要|不再|没有|不会)";
+	"(?<!(?:不|无|没|别|勿|无需|无须|不用|不必|不需|不需要|不再|没有|不会)(?:再|继续|去)?)";
 const PENDING = `${NOT}(?:排队|进行中|运行中|仍在|还在|正在|等待|未完成|没完成|未结束|没结束|尚未|还没|尚无(?:完整)?结果|pending|queued|in_progress)`;
 // One clause only: a comma or full stop ends the subject, so「CI 已通过，尚未
 // 合入」is not a wait.「等」also means "and so on" (「CI、构建等检查已通过」), so
-// it counts as waiting only where it starts a clause:「等 CI 通过再合入」.
+// it counts as waiting only where it starts a clause or a list item and the
+// run is what it waits for:「等 CI 通过再合入」. A person after「等」, or a run
+// that comes after「后」「再」「才」, is the next step, not the wait:「等你确认后再
+// 部署」.
 const CLAUSE = "[^。，；,;！？!?\\n]";
+const CLAUSE_START =
+	"(?:^|[。，；,;！？!?\\n])\\s*(?:[-*+>]\\s+|\\d+[.)、]\\s*)?";
+const PERSON = "(?:你|您|用户|对方|他|她|人|大家|评审|reviewer)";
 const RUN_WAIT = new RegExp(
 	[
 		`${RUN}${CLAUSE}{0,12}${PENDING}`,
 		`${NOT}(?:等待|在等|等着|跟踪|监控)${CLAUSE}{0,8}${RUN}`,
-		`(?:^|[。，；,;！？!?\\n])\\s*(?:我|先|再|会|还|就|要|需要|继续|仍)*等(?:到)?${CLAUSE}{0,8}${RUN}`,
-		"监控(?:继续|仍在)",
+		`${CLAUSE_START}(?:我|先|再|会|还|就|要|需要|继续|仍)*等(?:到)?(?!\\s*${PERSON})[^。，；,;！？!?\\n后再才]{0,8}${RUN}`,
+		`${NOT}监控(?:继续|仍在)`,
 	].join("|"),
 	"i",
 );
