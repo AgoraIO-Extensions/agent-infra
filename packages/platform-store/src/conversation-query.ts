@@ -877,43 +877,58 @@ const conversationSelection = (additionalFilter = "") => `
  ) as conversations
 `;
 
-/**
- * Runs one top-level statement of a read. Only executed statements go through
- * it: cancelling an unsent SQL fragment would reject a promise nobody awaits.
- */
-type RunStatement = <T>(
-	statement: Promise<T> & { cancel(): unknown },
-) => Promise<T>;
+type RunStatement = <T>(statement: Promise<T>) => Promise<T>;
 
 const runStatement: RunStatement = (statement) => statement;
 
-/**
- * Statements of one read that stop when the caller aborts (#1732): an aborted
- * browser read no longer keeps a pooled connection busy.
- *
- * postgres-js 只能安全地取消已经交给连接的语句（向 PostgreSQL 发取消请求）。对还没交给连接的语句
- * 调用 cancel()，它只是从连接池队列里移除、标记已取消并 reject，并不阻止之后的 then() 再把它交给
- * 事务连接；事务连接收到已取消的语句什么也不发，却把自己标成「流水线已满」，之后排队的语句和
- * 回滚都不会再发送，事务永远停在 idle in transaction，连接永不归还（#2664）。所以这里：
- * - 调用方已中止时直接失败，不再把新语句交给 postgres-js；
- * - 同一个读取里的语句按顺序一条一条交付，任何时候至多一条在途，中止时只取消这一条。
- */
-function cancellableStatements(signal: AbortSignal | undefined) {
-	if (!signal) return { run: runStatement, dispose: () => {} };
-	let current: { cancel(): unknown } | undefined;
+const retiringReads = new WeakMap<
+	ReturnType<typeof postgres>,
+	Map<number, () => void>
+>();
+
+function retireReadConnection(
+	client: ReturnType<typeof postgres>,
+	connection: { id: number; terminate(): void },
+): Promise<void> {
+	let retiring = retiringReads.get(client);
+	if (!retiring) {
+		const waiters = new Map<number, () => void>();
+		const onclose = client.options.onclose;
+		client.options.onclose = (id) => {
+			const notify = waiters.get(id);
+			waiters.delete(id);
+			notify?.();
+			onclose?.(id);
+		};
+		retiringReads.set(client, waiters);
+		retiring = waiters;
+	}
+	const closed = Promise.withResolvers<void>();
+	retiring.set(connection.id, closed.resolve);
+	connection.terminate();
+	return closed.promise;
+}
+
+function cancellableStatements(signal: AbortSignal, retire: () => void) {
+	let active = false;
 	let previous: Promise<unknown> = Promise.resolve();
 	const cancel = () => {
-		current?.cancel();
+		// postgres.js flushes the lazy query with setImmediate before Node 24's timer phase.
+		setTimeout(() => {
+			if (active) retire();
+		}, 0);
 	};
 	signal.addEventListener("abort", cancel, { once: true });
 	const run: RunStatement = (statement) => {
 		const result = previous.then(async () => {
 			if (signal.aborted) return unavailable();
-			current = statement;
+			active = true;
 			try {
-				return await statement;
+				const value = await statement;
+				if (signal.aborted) return unavailable();
+				return value;
 			} finally {
-				current = undefined;
+				active = false;
 			}
 		});
 		previous = result.catch(() => undefined);
@@ -1249,16 +1264,48 @@ export async function repeatableRead<T>(
 	signal?: AbortSignal,
 ): Promise<T> {
 	if (signal?.aborted) return unavailable();
-	const statements = cancellableStatements(signal);
+	let retirement: Promise<void> | undefined;
 	try {
-		return (await client.begin(async (transaction) => {
-			await statements.run(
-				transaction`set transaction isolation level repeatable read read only`,
-			);
-			return read(transaction, statements.run);
-		})) as T;
+		const result = await client.begin(
+			"isolation level repeatable read read only",
+			async (transaction) => {
+				if (!signal) return read(transaction, runStatement);
+				if (signal.aborted) return unavailable();
+				let retire: (() => void) | undefined;
+				// Use the dispatch hook postgres.js 3.4.9 uses to reserve the transaction's
+				// connection. On abort, only this connection is retired. PostgreSQL checks
+				// for its disconnect even while the query is running.
+				const captureConnection = {
+					prepare: false,
+					onexecute(connection: { id: number; terminate(): void }) {
+						retire = () => {
+							retirement = retireReadConnection(client, connection);
+						};
+						return true;
+					},
+				};
+				await transaction.unsafe(
+					"set local client_connection_check_interval = '100ms'",
+					[],
+					captureConnection,
+				);
+				if (!retire || signal.aborted) return unavailable();
+				const statements = cancellableStatements(signal, retire);
+				try {
+					const value = await read(transaction, statements.run);
+					if (signal.aborted) return unavailable();
+					return value;
+				} finally {
+					statements.dispose();
+				}
+			},
+		);
+		if (signal?.aborted) return unavailable();
+		return result as T;
 	} finally {
-		statements.dispose();
+		// Let begin reject and process the rollback before waiting for the socket
+		// close. A late rollback would move the already closed slot out of the pool.
+		if (retirement) await retirement;
 	}
 }
 
@@ -1497,12 +1544,10 @@ export class PostgresConversationQueryV1 {
 			) {
 				invalidRequest();
 			}
-			this.#client = postgres(
-				platformDatabaseUrlFromEnvironment({
-					PLATFORM_DATABASE_URL: options.databaseUrl,
-				}),
-				{ max: 10 },
-			);
+			const databaseUrl = platformDatabaseUrlFromEnvironment({
+				PLATFORM_DATABASE_URL: options.databaseUrl,
+			});
+			this.#client = postgres(databaseUrl, { max: 10 });
 			this.#replayWindow = options.replayWindow ?? 100;
 			this.#replayWindowMs = options.replayWindowMs ?? defaultReplayWindowMs;
 			this.#eventWindow = options.eventWindow;
@@ -2891,7 +2936,10 @@ export class PostgresConversationQueryV1 {
 
 	async close(): Promise<void> {
 		try {
-			await this.#client.end();
+			// A retired slot can retain driver query state until the pool reopens it.
+			await this.#client.end(
+				retiringReads.has(this.#client) ? { timeout: 5 } : undefined,
+			);
 		} catch {
 			return unavailable();
 		}

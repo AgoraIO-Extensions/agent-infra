@@ -1,4 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { readFile } from "node:fs/promises";
+import { createConnection, type Socket } from "node:net";
 import {
 	projectConversationMessagesV1,
 	wecomChannelIdV1,
@@ -2694,6 +2697,111 @@ describe("aborted reads release their transaction (#2664)", () => {
 		}
 	});
 
+	it("returns the transaction when an abort interrupts lazy query dispatch", async () => {
+		const applicationName = "conversation-read-abort-dispatch";
+		const reader = postgres(databaseUrl, {
+			max: 1,
+			connection: { application_name: applicationName },
+		});
+		try {
+			const controller = new AbortController();
+			const read = repeatableRead(
+				reader,
+				(transaction, run) => {
+					const pending = run(transaction`select 1`);
+					queueMicrotask(() => controller.abort());
+					return pending;
+				},
+				controller.signal,
+			);
+			expect(await outcome(read, 2_000)).toBe("rejected");
+			expect(await idleInTransaction(applicationName)).toBe(0);
+			expect(await reader`select 2 as value`).toEqual([{ value: 2 }]);
+		} finally {
+			await reader.end({ timeout: 1 });
+		}
+	});
+
+	it("discards a completed read when the caller aborts before the transaction returns", async () => {
+		const reader = postgres(databaseUrl, { max: 1 });
+		try {
+			const controller = new AbortController();
+			const read = repeatableRead(
+				reader,
+				async (transaction, run) => {
+					const rows = await run(transaction`select 1 as value`);
+					queueMicrotask(() => controller.abort());
+					return rows;
+				},
+				controller.signal,
+			);
+			expect(await outcome(read)).toBe("rejected");
+			expect(await reader`select 2 as value`).toEqual([{ value: 2 }]);
+		} finally {
+			await reader.end({ timeout: 1 });
+		}
+	});
+
+	it("releases a read aborted before its first parameter description is received", async () => {
+		const applicationName = "conversation-read-abort-first-parameter";
+		const controller = new AbortController();
+		const address = new URL(databaseUrl);
+		let readerSocket: Socket | undefined;
+		let resumeTimer: ReturnType<typeof setTimeout> | undefined;
+		let secondStatementSent = false;
+		const connectionOptions = {
+			max: 1,
+			connection: { application_name: applicationName },
+			socket: async () => {
+				const socket = createConnection({
+					host: address.hostname,
+					port: Number(address.port),
+				});
+				if (!readerSocket) readerSocket = socket;
+				else socket.once("close", () => readerSocket?.resume());
+				await once(socket, "connect");
+				return socket;
+			},
+			debug: (_connection: number, sql: string) => {
+				if (sql.includes("select pg_sleep")) {
+					readerSocket?.pause();
+					controller.abort();
+					// Hold the description reply through the early native cancel.
+					resumeTimer = setTimeout(() => readerSocket?.resume(), 250);
+				}
+				if (sql.includes("as after_abort")) secondStatementSent = true;
+			},
+		};
+		const reader = postgres(databaseUrl, connectionOptions);
+		try {
+			const read = repeatableRead(
+				reader,
+				(transaction, run) =>
+					Promise.all([
+						run(transaction`select pg_sleep(${10})`),
+						run(transaction`select 1 as after_abort`),
+					]),
+				controller.signal,
+			);
+			expect(await outcome(read, 2_000)).toBe("rejected");
+			expect(controller.signal.aborted).toBe(true);
+			expect(secondStatementSent).toBe(false);
+			expect(await idleInTransaction(applicationName)).toBe(0);
+			expect(
+				await outcome(
+					reader`select 2 as value`.then((rows) => {
+						expect(rows).toEqual([{ value: 2 }]);
+					}),
+					1_000,
+				),
+			).toBe("resolved");
+		} finally {
+			clearTimeout(resumeTimer);
+			readerSocket?.resume();
+			await reader.end({ timeout: 1 });
+		}
+	}, 10_000);
+
 	it("ends a read aborted while parameterised statements queue behind a describe (#2664)", async () => {
 		// 新连接上第一次执行带参数的语句要先 describe，postgres-js 会把同一事务里随后的语句放进事务
 		// 本地队列，尚未交给连接；这正是线上会话读取（并行读取消息、执行和事件）的形状。
@@ -2729,6 +2837,51 @@ describe("aborted reads release their transaction (#2664)", () => {
 			await reader.end({ timeout: 1 });
 		}
 	});
+
+	it("reclaims an aborted read when its database role has no spare connection", async () => {
+		const applicationName = "conversation-abort-full-pool";
+		const roleName = "conversation_abort_reader";
+		const password = randomUUID();
+		const [role] = await client<{ command: string }[]>`
+			select format('create role %I login connection limit 1 password %L',
+				${roleName}::text, ${password}::text) as command
+		`;
+		await client.unsafe(role?.command ?? "");
+		const limitedUrl = new URL(databaseUrl);
+		limitedUrl.username = roleName;
+		limitedUrl.password = password;
+		const reader = postgres(limitedUrl.toString(), {
+			max: 1,
+			connection: { application_name: applicationName },
+		});
+		const control = postgres(limitedUrl.toString(), { max: 1 });
+		try {
+			const controller = new AbortController();
+			const read = repeatableRead(
+				reader,
+				(transaction, run) => run(transaction`select pg_sleep(30)`),
+				controller.signal,
+			);
+			await expect
+				.poll(async () => {
+					const [activity] = await client<{ waiting: boolean }[]>`
+					select exists(select from pg_stat_activity
+						where application_name = ${applicationName}
+							and wait_event = 'PgSleep') as waiting
+				`;
+					return activity?.waiting;
+				})
+				.toBe(true);
+			await expect(control`select 1`).rejects.toMatchObject({ code: "53300" });
+			controller.abort();
+			expect(await outcome(read, 2_000)).toBe("rejected");
+			expect(await outcome(reader`select 2`, 2_000)).toBe("resolved");
+			expect(await outcome(reader.end(), 2_000)).toBe("resolved");
+		} finally {
+			await reader.end({ timeout: 0 });
+			await control.end({ timeout: 0 });
+		}
+	}, 10_000);
 
 	it("ends a read aborted while later statements wait behind a running one", async () => {
 		const applicationName = "kiro-2664-queued";
