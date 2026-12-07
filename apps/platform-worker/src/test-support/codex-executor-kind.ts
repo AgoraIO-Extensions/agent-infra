@@ -171,7 +171,7 @@ export async function verifyKindExecutorNativeTools(options: {
 		});
 		const response = await options.host("v4/turns", submitted.transport);
 		assert.equal(response.status, 200);
-		const accepted = contracts.RuntimeOperationResponseV2Schema.parse(
+		const accepted = contracts.RuntimeOperationResponseV4Schema.parse(
 			await response.json(),
 		);
 		assert.equal(accepted.result.outcome, "accepted");
