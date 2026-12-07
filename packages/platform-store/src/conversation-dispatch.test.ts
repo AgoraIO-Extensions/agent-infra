@@ -14461,23 +14461,27 @@ describe("terminal original Turn control authority (#4266)", () => {
 		const executionTransaction = new PostgresConversationExecutionTransactionV1(
 			{ databaseUrl },
 		);
+		let directoryActive = true;
+		const userDirectory = {
+			async resolveUser(userId: string) {
+				return {
+					schemaVersion: 1 as const,
+					userId,
+					accountStatus: directoryActive
+						? ("active" as const)
+						: ("disabled" as const),
+					organizationIds: [],
+					authorizationRevision: "identity-dispatch",
+				};
+			},
+		};
 		const eventsTransaction = new PostgresConversationEventTransactionV1({
 			databaseUrl,
+			userDirectory,
 		});
-		let directoryActive = true;
 		const store = new PostgresConversationDispatchStoreV1({
 			databaseUrl,
-			userDirectory: {
-				async resolveUser(userId) {
-					return {
-						schemaVersion: 1,
-						userId,
-						accountStatus: directoryActive ? "active" : "disabled",
-						organizationIds: [],
-						authorizationRevision: "identity-dispatch",
-					};
-				},
-			},
+			userDirectory,
 		});
 		const readAuthority = {
 			schemaVersion: 1 as const,
@@ -14498,6 +14502,7 @@ describe("terminal original Turn control authority (#4266)", () => {
 		};
 		let proof = false;
 		let revokeWhileProving = false;
+		let revokeDuringEvent = false;
 		let submissions = 0;
 		const acknowledgements: string[] = [];
 		const runtimeHost = isolationHost(work, {
@@ -14523,6 +14528,7 @@ describe("terminal original Turn control authority (#4266)", () => {
 				throw new Error("Unexpected business dispatch");
 			},
 			async *events() {
+				if (revokeDuringEvent) directoryActive = false;
 				yield {
 					schemaVersion: 1,
 					type: "completed",
@@ -14648,6 +14654,17 @@ describe("terminal original Turn control authority (#4266)", () => {
 			revokeWhileProving = false;
 			directoryActive = true;
 
+			const invalid = await stage(newRequest("original-host-drift"));
+			expect(invalid.outcome).toBe("scheduled");
+			await client`update platform.conversations set host_session_ref='replacement-host'
+				where id=${work.conversationId}`;
+			expect((await run("stale-original")).outcome).toBe("rejected");
+			const [invalidIntent] =
+				await client`select status from platform.outbox_items where id=${invalid.recoveryRef ?? ""}`;
+			expect(invalidIntent?.status).toBe("failed");
+			expect(await observe()).toEqual(history);
+			await client`update platform.conversations set host_session_ref='original-host'
+				where id=${work.conversationId}`;
 			const second = {
 				...request,
 				purpose: { ...request.purpose, idempotencyKey: "recovery-key-002" },
@@ -14712,6 +14729,19 @@ describe("terminal original Turn control authority (#4266)", () => {
 			expect((await observe()).at(-1)?.details.archive.deadlineAtMs).toBe(
 				opened.deadlineAtMs,
 			);
+			revokeDuringEvent = true;
+			expect((await run("revoked-during-event")).outcome).toBe("stale");
+			expect(acknowledgements).toEqual([]);
+			expect(
+				await client`select 1 from platform.conversation_events where execution_id=${work.executionId}`,
+			).toHaveLength(0);
+			expect(
+				(await observe()).at(-1)?.details.archive.acknowledgedCursor,
+			).toBeNull();
+			revokeDuringEvent = false;
+			directoryActive = true;
+			await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second'
+				where id=${work.itemId} and status='processing'`;
 			expect((await run("continue-original")).outcome).toBe("accepted");
 			expect(acknowledgements).toEqual(["explicit-recovery-cursor"]);
 			expect(submissions).toBe(0);

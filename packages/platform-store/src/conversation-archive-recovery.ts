@@ -24,7 +24,9 @@ import {
 	readCurrentTaskApplicationV1,
 } from "./application-task-authorization.js";
 import {
+	type ConversationRow,
 	type DispatchState,
+	type ExecutionRow,
 	executionPrincipalProjection,
 	type OutboxRow,
 	requireSafeCounter,
@@ -73,6 +75,44 @@ export async function readLatestArchive(
 			archive: parseConversationArchiveStateV1(last.details.archive),
 		}
 	);
+}
+
+export function archiveTurnCanBeResumed(
+	conversation: ConversationRow,
+	execution: ExecutionRow,
+) {
+	return (
+		terminal(execution.status) &&
+		execution.runtime_submit_protocol === "v4" &&
+		Boolean(
+			conversation.sandbox &&
+				conversation.host_session_ref &&
+				execution.original_operation_digest,
+		) &&
+		execution.accepted_original_host_session_ref ===
+			conversation.host_session_ref
+	);
+}
+
+export async function refuseInvalidArchiveIntents(
+	tx: Transaction,
+	outbox: OutboxRow,
+	workerId: string,
+) {
+	await tx`
+		with refused as (
+			update platform.outbox_items set status='failed', lease_owner=null, lease_expires_at=null,
+				updated_at=clock_timestamp()
+			where scope_type=${archiveRecoveryScope} and scope_id=${outbox.id}
+				and operation=${archiveRecoveryOperation} and status in ('pending','processing')
+			returning id,payload,trace_id,request_id
+		)
+		insert into platform.audit_events(id,trace_id,actor_type,actor_id,action,target_type,target_id,
+			outcome,request_id,agent_id,details)
+		select id||':refused',trace_id,'system',${workerId},'conversation.archive.recovery.refused',
+			'execution',payload->>'executionId','failed',request_id,payload->'boundary'->>'agentId',
+			jsonb_build_object('intentId',id,'reason','ORIGINAL_BINDING_STALE') from refused
+	`;
 }
 
 export async function stageArchiveRecovery(
@@ -165,12 +205,12 @@ export async function stageArchiveRecovery(
 	);
 	if (
 		original.status !== "failed" ||
-		!terminal(execution.status) ||
-		!conversation.sandbox ||
-		!conversation.host_session_ref ||
-		execution.accepted_original_host_session_ref !==
-			conversation.host_session_ref ||
-		!execution.original_operation_digest ||
+		!archiveTurnCanBeResumed(conversation, execution) ||
+		(await readGenerationIsolation(
+			tx,
+			conversation.id,
+			requireSafeCounter(conversation.session_generation, 1),
+		)) ||
 		!last ||
 		last.archive.status !== "unavailable"
 	)
@@ -314,40 +354,61 @@ export async function lockArchiveEventGovernance(
 	`;
 	if (outbox?.intent_id)
 		await lockArchiveRecoveryGovernance(tx, outbox.intent_id);
+	return outbox?.intent_id ?? undefined;
 }
 
-export async function stillHasArchiveReadAuthority(
+export async function revalidateArchiveEvent(
 	tx: Transaction,
-	intentId: string,
-	executionId: string,
+	input: {
+		itemId: string;
+		conversationId: string;
+		executionId: string;
+		sessionGeneration: number;
+		deliveryFence: number;
+		intentId: string;
+	},
+	directory: TaskUserDirectoryV1 | undefined,
 ) {
-	const [allowed] = await tx`
-		select 1 from platform.outbox_items i
-		join platform.conversation_executions e on e.execution_id=${executionId}
-			and e.execution_id=i.payload->>'executionId'
-			and e.conversation_id=i.payload->>'conversationId'
-			and e.agent_id=i.payload->'boundary'->>'agentId'
-			and e.channel_id=i.payload->'boundary'->>'channelId'
-			and e.actor_id=i.payload->'boundary'->'principal'->>'id'
-			and e.principal_type=i.payload->'boundary'->'principal'->>'kind'
-		join platform.agents a on a.id=e.agent_id
-			and a.authorization_revision=i.payload->'boundary'->>'agentAuthorizationRevision'
-		where i.id=${intentId} and i.scope_type=${archiveRecoveryScope}
-			and i.operation=${archiveRecoveryOperation} and i.status='succeeded'
-			and case when e.principal_type='user' then not exists (
-				select 1 from platform.platform_user_disables d where d.user_id=e.actor_id
-			) else exists (
-				select 1 from platform.platform_applications app where app.id=e.actor_id and app.status='active'
-					and app.authorization_revision=i.payload->'boundary'->>'identityRevision'
-			) end
-			and (e.channel_id not in ('api:user','api:application','eval') or exists (
-				select 1 from platform.agent_principal_grants g where g.agent_id=e.agent_id
-					and g.principal_id=e.actor_id and g.principal_type=e.principal_type
-					and g.revoked_at is null and g.grant_type='use'
-					and g.authorization_revision=i.payload->'boundary'->'accessSources'->0->>'useGrantRevision'
-			))
-	`;
-	return Boolean(allowed);
+	const outbox = await lockOutbox(tx, input.itemId, input.conversationId);
+	const conversation = await lockConversation(tx, input.conversationId);
+	const execution = await lockExecution(
+		tx,
+		input.conversationId,
+		input.executionId,
+	);
+	if (
+		!outbox ||
+		!conversation ||
+		!execution ||
+		requireSafeCounter(conversation.session_generation, 1) !==
+			input.sessionGeneration ||
+		requireSafeCounter(execution.session_generation, 1) !==
+			input.sessionGeneration
+	)
+		return false;
+	return Boolean(
+		await readBoundArchiveRecovery(
+			tx,
+			{ outbox, conversation, execution },
+			{
+				itemId: input.itemId,
+				conversationId: input.conversationId,
+				executionId: input.executionId,
+				sessionGeneration: input.sessionGeneration,
+				executionDeliveryFence: input.deliveryFence,
+				agentId: execution.agent_id,
+				channelId: execution.channel_id,
+				turnId: execution.turn_id,
+				executionStatus: execution.status,
+				hostSessionRef: conversation.host_session_ref,
+				deliveryFence: requireSafeCounter(outbox.delivery_fence, 1),
+				leaseOwner: outbox.lease_owner ?? "",
+				sandbox: conversation.sandbox,
+				archiveRecovery: { intentId: input.intentId },
+			},
+			directory,
+		),
+	);
 }
 
 export async function archiveIntentAuthorityCurrent(
@@ -418,7 +479,24 @@ export async function archiveIntentAuthorityCurrent(
 export async function readBoundArchiveRecovery(
 	tx: Transaction,
 	state: DispatchState,
-	claim: ConversationDispatchClaimV1,
+	claim: Pick<
+		ConversationDispatchClaimV1,
+		| "itemId"
+		| "conversationId"
+		| "executionId"
+		| "sessionGeneration"
+		| "deliveryFence"
+		| "executionDeliveryFence"
+		| "agentId"
+		| "channelId"
+		| "turnId"
+		| "executionStatus"
+		| "hostSessionRef"
+		| "sandbox"
+		| "sandboxResourceFence"
+		| "leaseOwner"
+		| "archiveRecovery"
+	>,
 	directory: TaskUserDirectoryV1 | undefined,
 ) {
 	const recovery = claim.archiveRecovery;
@@ -549,7 +627,19 @@ export async function readBoundArchiveRecovery(
 		const [current] =
 			await tx`select 1 from platform.outbox_items where id=${intent.id} and lease_expires_at>clock_timestamp()`;
 		if (!current) return undefined;
-	} else if (intent.status !== "succeeded" || last.archive.ref !== intent.id)
-		return undefined;
+	} else {
+		if (intent.status !== "succeeded" || last.archive.ref !== intent.id)
+			return undefined;
+		const failureAuditId = `conversation.archive:${claim.executionId}:${String(intent.payload.failureRevision).padStart(16, "0")}`;
+		const [failedRound] = await tx`
+			select 1 from platform.audit_events
+			where id=${failureAuditId} and target_type='execution' and target_id=${claim.executionId}
+				and agent_id=${claim.agentId} and action='conversation.archive.observed'
+				and details->'archive'->>'ref'=${intent.payload.failureRef}
+				and details->'archive'->>'status'='unavailable'
+				and details->'binding'->>'itemId'=${claim.itemId}
+		`;
+		if (!failedRound) return undefined;
+	}
 	return { intent, last, priorBinding };
 }

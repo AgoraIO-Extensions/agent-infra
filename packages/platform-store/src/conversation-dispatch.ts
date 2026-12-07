@@ -490,8 +490,8 @@ export class PostgresConversationDispatchStoreV1
 		tx: Transaction,
 		claim: ConversationDispatchClaimV1,
 	) {
-		const outbox = await lockOutbox(tx, claim.itemId, claim.conversationId);
 		const conversation = await lockConversation(tx, claim.conversationId);
+		const outbox = await lockOutbox(tx, claim.itemId, claim.conversationId);
 		const execution = await lockExecution(
 			tx,
 			claim.conversationId,
@@ -2135,6 +2135,11 @@ export class PostgresConversationDispatchStoreV1
 		return databaseOperation(() =>
 			this.#client.begin(async (tx) => {
 				const claim = input.claim;
+				if (claim.archiveRecovery)
+					await lockArchiveRecoveryGovernance(
+						tx,
+						claim.archiveRecovery.intentId,
+					);
 				const state = await ownedState(tx, claim, true);
 				if (!state) return null;
 				if (
@@ -2150,6 +2155,21 @@ export class PostgresConversationDispatchStoreV1
 					return { status: "ineligible" as const, remainingMs: 0 };
 				const original = await originalOperationBinding(tx, state, claim);
 				if (!original || !original.originalOperationDigest) return null;
+				const hasNewProgress =
+					input.acknowledgedCursor !== undefined ||
+					input.pendingCursor !== undefined ||
+					input.complete === true;
+				let currentRecovery =
+					claim.archiveRecovery && hasNewProgress
+						? await readBoundArchiveRecovery(
+								tx,
+								state,
+								claim,
+								this.#userDirectory,
+							)
+						: undefined;
+				if (claim.archiveRecovery && hasNewProgress && !currentRecovery)
+					return null;
 				const [terminalProof] = await tx<
 					{ ref: string | null }[]
 				>`select coalesce(
@@ -2296,11 +2316,20 @@ export class PostgresConversationDispatchStoreV1
 					previous?.lastProgressAtMs !== null &&
 					previous?.lastProgressAtMs !== undefined &&
 					previous.lastProgressAtMs < previous.deadlineAtMs;
-				const completionProven =
+				let completionProven =
 					completed &&
 					(committedAckBeforeDeadline ||
 						(input.complete &&
 							(!previous || clock.now < previous.deadlineAtMs)));
+				if (claim.archiveRecovery && completionProven && !currentRecovery) {
+					currentRecovery = await readBoundArchiveRecovery(
+						tx,
+						state,
+						claim,
+						this.#userDirectory,
+					);
+					completionProven = Boolean(currentRecovery);
+				}
 				const sourceFacts = {
 					terminalSourceVerified: binding.terminalSourceRef !== null,
 					targetUnavailable,
@@ -2381,6 +2410,16 @@ export class PostgresConversationDispatchStoreV1
 					written = true;
 				}
 				if (changed && !written) throw new StaleDispatchLease();
+				if (
+					currentRecovery &&
+					!(await archiveIntentAuthorityCurrent(
+						tx,
+						currentRecovery.intent.payload.boundary,
+						executionPrincipalProjection(state.execution),
+						this.#userDirectory,
+					))
+				)
+					throw new StaleDispatchLease();
 				const status = archive.status;
 				if (status === "unavailable" || status === "complete") {
 					if (claim.archiveRecovery)
@@ -2418,6 +2457,10 @@ export class PostgresConversationDispatchStoreV1
 	}): Promise<boolean> {
 		requireClaim(input.claim);
 		requireTransition(input.transition);
+		if (input.claim.archiveRecovery)
+			throw new TypeError(
+				"Explicit archive work must settle in its archive transaction",
+			);
 		if (
 			input.claim.metadataRecovery &&
 			Object.keys(input.transition).length !== 0

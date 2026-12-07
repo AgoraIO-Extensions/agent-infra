@@ -128,6 +128,128 @@ const fileExchangeEgressFixture = [
 	},
 ];
 
+it.each([
+	"original",
+	"replacement-pod",
+	"replacement-pvc",
+	"readiness",
+] as const)(
+	"checks the live retained archive target and session readiness (%s)",
+	async (change) => {
+		const f = fixture();
+		const signal = new AbortController().signal;
+		const key = generateKeyPairSync("ed25519");
+		const signing = {
+			workerId: "worker-a",
+			issuer: "platform",
+			keyId: "archive-fixture",
+			privateKey: key.privateKey,
+		};
+		const probeRuntime = vi.fn(f.options.probeRuntime);
+		const workload = {
+			...f.options,
+			probeRuntime,
+			policy: {
+				...f.options.policy,
+				runtimeAuth: {
+					...sessionSandboxRuntimeAuthFixture,
+					workerId: signing.workerId,
+					grantIssuer: signing.issuer,
+					grantKeyId: signing.keyId,
+					grantPublicKey: key.publicKey
+						.export({ type: "spki", format: "pem" })
+						.toString(),
+				},
+			},
+		};
+		const receive = createProductionSessionSandboxReceiverV1(workload, {
+			serviceToken: sessionSandboxDeploymentTokenFixture,
+		});
+		await receive(f.claim, signal);
+		const pod = await f.client.read<V1Pod>("Pod", f.claim.sandbox.resourceName);
+		if (!pod?.metadata) throw new Error("Expected prepared Pod");
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		await f.client.replace(pod);
+		const observation = await receive(f.claim, signal);
+		expect(observation.status).toBe("ready");
+		probeRuntime.mockClear();
+		const resolver = createProductionConversationRuntimeResolverV2({
+			workload,
+			signing,
+			serviceToken: sessionSandboxDeploymentTokenFixture,
+		});
+		const resourceKind =
+			change === "replacement-pod"
+				? "Pod"
+				: change === "replacement-pvc"
+					? "PersistentVolumeClaim"
+					: undefined;
+		if (resourceKind) {
+			const resource = f.resources.get(
+				`${resourceKind}/${f.claim.sandbox.resourceName}`,
+			);
+			if (!resource?.metadata?.uid)
+				throw new Error("Expected original observed resource");
+			resource.metadata.uid = "same-name-replacement";
+		}
+		if (change === "readiness")
+			probeRuntime.mockRejectedValue(
+				new Error("synthetic signed readiness rejection"),
+			);
+		const target = resolver({
+			signal,
+			purpose: "control",
+			command: "session.status",
+			requireSandboxObservation: true,
+			agentId: f.claim.sandbox.agentId,
+			conversationId: f.claim.sandbox.sessionId,
+			principal: f.claim.sandbox.principal,
+			sessionGeneration: f.claim.sandbox.generation,
+			workload: null,
+			sandboxResource: {
+				sandbox: f.claim.sandbox,
+				policy: f.claim.policy,
+				observation,
+				resourceFence: f.claim.resourceFence + 1,
+				desiredState: "stopped",
+				status: "observed",
+				controlSource: {
+					sandbox: f.claim.sandbox,
+					policy: f.claim.policy,
+					observation,
+					resourceFence: f.claim.resourceFence,
+					deployment: f.claim.deployment,
+					modelProjection: f.claim.modelProjection,
+				},
+			},
+		});
+		if (change === "original") {
+			const verified = await target;
+			expect(verified.archiveTarget).toMatchObject({
+				resourceFence: f.claim.resourceFence,
+				podUid: expect.any(String),
+				pvcUid: expect.any(String),
+			});
+			expect(probeRuntime).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					sessionSandboxId: f.claim.sandbox.sandboxId,
+					registeredSessionPodUid: verified.archiveTarget?.podUid,
+				}),
+			);
+		} else {
+			await expect(target).rejects.toMatchObject({
+				code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+			});
+			expect(probeRuntime).toHaveBeenCalledTimes(
+				change === "readiness" ? 1 : 0,
+			);
+		}
+	},
+);
+
 function fixture() {
 	const api = fakeKubernetesApi();
 	let podReads = 0;

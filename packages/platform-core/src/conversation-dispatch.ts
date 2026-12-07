@@ -444,6 +444,26 @@ export function createConversationDispatchUseCaseV1(
 			}
 			return bounded;
 		};
+		async function settleArchiveFailure(
+			errorCode: string,
+		): Promise<ConversationDispatchDecisionV1> {
+			const archive = await archiveCheckpoint();
+			if (!archive) return { schemaVersion: 1, outcome: "stale" };
+			if (archive.status === "unavailable")
+				return { schemaVersion: 1, outcome: "rejected" };
+			if (archive.status === "complete")
+				return { schemaVersion: 1, outcome: "accepted" };
+			// Keep the same lease-bound archive pending until its fixed deadline. The
+			// next claim settles the round under the archive transaction and audit.
+			return retry(
+				dependencies.store,
+				claim,
+				archive.remainingMs,
+				errorCode,
+				"retry",
+				{},
+			);
+		}
 		// #4038: a Host that reports the original Turn as unknown (for example a
 		// Runtime-held Execution) may never end its event stream. The drain then
 		// keeps its lease, so the #3373 budget is never checked again. Stop
@@ -565,7 +585,9 @@ export function createConversationDispatchUseCaseV1(
 				archiveSignal,
 			);
 			lastAcknowledgedCursor = confirmedCursor;
-			await archiveCheckpoint();
+			const checkpoint = await archiveCheckpoint();
+			if (claim.archiveRecovery && !checkpoint)
+				throw new ConversationRuntimeHostError("AUTHORIZATION_REVOKED", true);
 		};
 		try {
 			const initialArchive = await archiveCheckpoint();
@@ -664,7 +686,11 @@ export function createConversationDispatchUseCaseV1(
 					archiveSignal,
 				);
 				lastAcknowledgedCursor = claim.runtimeCursor;
-				if (archiveManaged) await archiveCheckpoint();
+				if (archiveManaged) {
+					const checkpoint = await archiveCheckpoint();
+					if (claim.archiveRecovery && !checkpoint)
+						return { schemaVersion: 1, outcome: "stale" };
+				}
 			}
 			const dispatchLease = {
 				schemaVersion: 1 as const,
@@ -841,6 +867,8 @@ export function createConversationDispatchUseCaseV1(
 							eventFinalStatus &&
 							eventFinalStatus !== finalStatus)
 					) {
+						if (claim.archiveRecovery)
+							return settleArchiveFailure("RUNTIME_EVENT_CONFLICT");
 						const finished = await dependencies.store.finish({
 							claim,
 							status: "failed",
@@ -941,6 +969,13 @@ export function createConversationDispatchUseCaseV1(
 					{},
 				);
 			const failure = runtimeFailure(error);
+			if (
+				claim.archiveRecovery &&
+				!failure.retryable &&
+				failure.code !== "RUNTIME_GRANT_INVALID"
+			)
+				return settleArchiveFailure(failure.code);
+
 			// A refused event read/ACK does not prove the accepted Turn failed.
 			// Re-claim with fresh authority and resume only its committed cursor.
 			return failure.retryable || failure.code === "RUNTIME_GRANT_INVALID"
