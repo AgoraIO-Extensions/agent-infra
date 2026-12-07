@@ -728,8 +728,6 @@ async function boundedNativeCommandRead<T>(
 	pending: Promise<T>,
 	read: Pick<ClaudeNativeCommandReadContext, "signal" | "expiresAt">,
 ): Promise<T> {
-	if (read.signal.aborted || read.expiresAt <= Date.now())
-		runtimeAuthorizationDenied();
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let onAbort: (() => void) | undefined;
 	try {
@@ -739,6 +737,13 @@ async function boundedNativeCommandRead<T>(
 				if (onAbort) read.signal.removeEventListener("abort", onAbort);
 				work();
 			};
+			// The live deadline can throw after the SDK or authority read has started.
+			void pending.then(
+				(value) => finish(() => resolve(value)),
+				(error) => finish(() => reject(error)),
+			);
+			if (read.signal.aborted || read.expiresAt <= Date.now())
+				runtimeAuthorizationDenied();
 			onAbort = () => {
 				try {
 					runtimeAuthorizationDenied();
@@ -757,10 +762,6 @@ async function boundedNativeCommandRead<T>(
 				Math.max(0, read.expiresAt - Date.now()),
 			);
 			read.signal.addEventListener("abort", onAbort, { once: true });
-			void pending.then(
-				(value) => finish(() => resolve(value)),
-				(error) => finish(() => reject(error)),
-			);
 		});
 	} finally {
 		if (timer !== undefined) clearTimeout(timer);
@@ -2825,16 +2826,18 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				const skillNames = verifiedClaudeNativeSkillNames(
 					this.options.skillDirectory,
 				);
+				const commandRead = compactV2
+					? (authority ?? runtimeAuthorizationDenied())
+					: {
+							signal: AbortSignal.timeout(30_000),
+							expiresAt: Date.now() + 30_000,
+						};
 				const current = parseClaudeNativeCommands(
 					selectClaudeNativeCommandRecords(
-						await boundedNativeCommandRead(native.query.supportedCommands(), {
-							signal: compactV2
-								? (authority?.signal ?? AbortSignal.abort())
-								: AbortSignal.timeout(30_000),
-							expiresAt: compactV2
-								? (authority?.expiresAt ?? 0)
-								: Date.now() + 30_000,
-						}),
+						await boundedNativeCommandRead(
+							native.query.supportedCommands(),
+							commandRead,
+						),
 						skillNames,
 					),
 				);

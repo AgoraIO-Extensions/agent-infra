@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	access,
 	chmod,
@@ -14,6 +15,8 @@ import {
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { expect, it, vi } from "vitest";
 import {
 	claudeCommand,
@@ -200,6 +203,27 @@ it("projects Claude Native compact as a V2 state-changing command on the origina
 		});
 	} finally {
 		await fixture.close();
+	}
+}, 30_000);
+
+it("survives a live business deadline change and reads the unsent refusal after reopening", async () => {
+	const path = await mkdtemp(join(tmpdir(), "claude-compact-expiry-"));
+	try {
+		const { stdout } = await promisify(execFile)(
+			process.execPath,
+			[
+				"--unhandled-rejections=strict",
+				"--experimental-transform-types",
+				fileURLToPath(
+					new URL("./claude-compact-expiry.test-support.mjs", import.meta.url),
+				),
+				path,
+			],
+			{ timeout: 25_000 },
+		);
+		expect(stdout.trim()).toBe("recovered-unsent-expired-command");
+	} finally {
+		await rm(path, { recursive: true, force: true });
 	}
 }, 30_000);
 
@@ -472,7 +496,7 @@ it.each([
 											yield {
 												type: "system" as const,
 												subtype: "compact_boundary" as const,
-												uuid: message.uuid,
+												uuid: randomUUID(),
 												session_id: message.session_id,
 												compact_metadata: {
 													trigger: "auto" as const,
