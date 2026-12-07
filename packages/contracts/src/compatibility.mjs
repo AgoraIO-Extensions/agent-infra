@@ -4500,6 +4500,29 @@ function isNativeMetadataAndCapabilityOpenApiAddition(previous, current) {
 	);
 }
 
+// #5329 adds a terminal reason using the existing public protocol error schema.
+function normalizeNativeMetadataRefusalOpenApiAddition(previous, current) {
+	const path =
+		"/api/v2/conversations/{conversationId}/executions/{executionId}/native-metadata";
+	const status = "409";
+	const response = current.paths?.[path]?.get?.responses?.[status];
+	if (
+		previous.paths?.[path]?.get?.responses?.[status] !== undefined ||
+		!sameValue(response, {
+			content: {
+				"application/json": {
+					schema: { $ref: "#/components/schemas/PilotProtocolErrorV1" },
+				},
+			},
+			description: "Original Session or projection is unavailable",
+		})
+	)
+		return current;
+	const normalized = structuredClone(current);
+	delete normalized.paths[path].get.responses[status];
+	return normalized;
+}
+
 // #4517: only clients opting in to the bounded display rows receive them.
 function stripNegotiatedCommandDiscovery(document, previous) {
 	const path =
@@ -9229,6 +9252,7 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 	if (previous.openapi !== undefined) {
 		if (isRuntimeNativeCapabilityV3CommandExtension(previous, current))
 			return [];
+		current = normalizeNativeMetadataRefusalOpenApiAddition(previous, current);
 		if (stripNegotiatedCommandDiscovery(previous) === previous)
 			current = stripNegotiatedCommandDiscovery(current, previous);
 		previous = normalizeRuntimeConnectionAssociationOpenApiAddition(previous);

@@ -1,6 +1,17 @@
+import type { RuntimeNativeMetadataUnavailableReasonV1 } from "@agent-infra/contracts/runtime";
 import { useMemo } from "react";
 import type { CapabilityCatalog } from "./conversation-capability-menu.js";
 import { useConversationNativeMetadata } from "./use-conversation-native-metadata.js";
+
+function unavailableNotice(
+	reason: RuntimeNativeMetadataUnavailableReasonV1 | undefined,
+	label: string,
+) {
+	if (reason === "projection_unsupported")
+		return `原会话的协议不支持读取${label}目录。`;
+	if (reason === "session_not_loaded")
+		return "原生会话尚未装载，无法读取目录。";
+}
 
 /**
  * 把命令与 Skill 两个目录读取合成 composer 用的目录状态。契约只支持按 Execution 读取
@@ -54,14 +65,27 @@ export function useConversationCapabilityCatalog({
 		if (commands.available && skills.available)
 			return { status: "ready", capabilities };
 		if (commands.isPending || skills.isPending) return { status: "loading" };
+		const notices = [
+			...new Set(
+				[
+					unavailableNotice(commands.unavailableReason, "命令"),
+					unavailableNotice(skills.unavailableReason, " Skill "),
+				].filter((notice) => notice !== undefined),
+			),
+		];
 		if (commands.available || skills.available)
-			return { status: "partial", capabilities };
+			return { status: "partial", capabilities, notices };
 		return {
 			status: "error",
-			retry: () => {
-				void refetchCommands();
-				void refetchSkills();
-			},
+			notices,
+			...(commands.unavailableReason && skills.unavailableReason
+				? {}
+				: {
+						retry: () => {
+							if (!commands.unavailableReason) void refetchCommands();
+							if (!skills.unavailableReason) void refetchSkills();
+						},
+					}),
 		};
 	}, [
 		enabled,
@@ -71,7 +95,9 @@ export function useConversationCapabilityCatalog({
 		commands.available,
 		skills.available,
 		commands.isPending,
+		commands.unavailableReason,
 		skills.isPending,
+		skills.unavailableReason,
 		capabilities,
 		refetchCommands,
 		refetchSkills,

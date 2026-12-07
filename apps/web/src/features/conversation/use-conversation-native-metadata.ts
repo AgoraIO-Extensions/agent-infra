@@ -1,6 +1,8 @@
+import { nativeMetadataUnavailableMessagesV1 } from "@agent-infra/contracts/pilot";
 import {
 	NativeMetadataCommandsProjectionV2Schema,
 	NativeMetadataProjectionV1OrV2Schema,
+	type RuntimeNativeMetadataUnavailableReasonV1,
 } from "@agent-infra/contracts/runtime";
 import { useQuery } from "@tanstack/react-query";
 import type { Client } from "../../pilot/generated-v2/client/index.js";
@@ -10,6 +12,11 @@ import type { NativeMetadataProjectionV1OrV2 as GeneratedNativeMetadataProjectio
 import { readFailed } from "../background-read.js";
 import { collectionReadFailure } from "../collection-read-failure.js";
 import type { ConversationCapabilityV1 } from "./conversation-capability-picker.js";
+
+type NativeMetadataReadError = Error & {
+	readonly retryable?: boolean;
+	readonly unavailableReason?: RuntimeNativeMetadataUnavailableReasonV1;
+};
 
 export function nativeMetadataCapabilities(
 	projection: GeneratedNativeMetadataProjectionV1OrV2 | undefined,
@@ -102,10 +109,23 @@ export function useConversationNativeMetadata({
 				result = await read(false);
 				signal.throwIfAborted();
 			}
-			if (result.response?.status !== 200 || !result.data)
+			if (result.response?.status !== 200 || !result.data) {
+				const status = result.response?.status;
+				const message =
+					status === 409 && result.error?.code === "ACTION_UNAVAILABLE"
+						? result.error.message
+						: undefined;
+				const unavailableReason =
+					message === nativeMetadataUnavailableMessagesV1.projection_unsupported
+						? "projection_unsupported"
+						: message === nativeMetadataUnavailableMessagesV1.session_not_loaded
+							? "session_not_loaded"
+							: undefined;
 				throw Object.assign(new Error("Native metadata is unavailable"), {
-					retryable: collectionReadFailure(result.response?.status).retryable,
+					retryable: collectionReadFailure(status).retryable,
+					unavailableReason,
 				});
+			}
 			const parsed =
 				projectionVersion === 2
 					? NativeMetadataCommandsProjectionV2Schema.safeParse(result.data)
@@ -120,7 +140,7 @@ export function useConversationNativeMetadata({
 		enabled &&
 		!readFailed(
 			query,
-			(error) => (error as { retryable?: boolean } | null)?.retryable === true,
+			(error) => (error as NativeMetadataReadError | null)?.retryable === true,
 		)
 			? query.data
 			: undefined;
@@ -130,5 +150,7 @@ export function useConversationNativeMetadata({
 		isError: enabled && query.isError,
 		capabilities: nativeMetadataCapabilities(projection),
 		available: projection !== undefined,
+		unavailableReason: (query.error as NativeMetadataReadError | null)
+			?.unavailableReason,
 	};
 }
