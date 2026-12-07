@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
+import { isDeepStrictEqual } from "node:util";
 import { compileFunction } from "node:vm";
 import { createDeflate, constants as zlibConstants } from "node:zlib";
 import { WebSocketServer } from "ws";
@@ -253,7 +254,18 @@ function kubeSpdyForward(websocket, targetPort) {
 	});
 }
 
-export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
+export async function apiFixture(
+	t,
+	scope,
+	mode,
+	activeImage,
+	originalReceipt,
+	previousIntent,
+) {
+	const qualificationKey = previousIntent
+		? "recovery-follow-up.json"
+		: "recovery-intent.json";
+	const receiptPatches = [];
 	let validateRuntimeStartup;
 	if (mode === "named-success" || mode === "intent-success") {
 		try {
@@ -456,6 +468,8 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 				intentData: originalReceipt
 					? objects.get(candidateReceiptName).data
 					: undefined,
+				receiptUid: objects.get(candidateReceiptName).metadata.uid,
+				receiptPatches,
 				receiptVersion:
 					objects.get(candidateReceiptName).metadata.resourceVersion,
 				receiptStatus: objects.get(candidateReceiptName)?.data?.["receipt.json"]
@@ -703,10 +717,30 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 			}
 			const patch = await readJson(request);
 			const write = patch.at(-1);
+			if (previousIntent) {
+				receiptPatches.push(patch);
+				if (
+					!isDeepStrictEqual(patch, [
+						{ op: "test", path: "/metadata/uid", value: receipt.metadata.uid },
+						{
+							op: "test",
+							path: "/metadata/resourceVersion",
+							value: receipt.metadata.resourceVersion,
+						},
+						{ op: "test", path: "/data", value: receipt.data },
+						{
+							op: "add",
+							path: `/data/${qualificationKey}`,
+							value: write?.value,
+						},
+					])
+				)
+					return reply(422, status(422, "unexpected follow-up patch"));
+			}
 			const data =
 				write.path === "/data"
 					? write.value
-					: { ...receipt.data, "recovery-intent.json": write.value };
+					: { ...receipt.data, [qualificationKey]: write.value };
 			if (originalReceipt && mode === "intent-original-drift") {
 				receipt.data["receipt.json"] += "=";
 				receipt.metadata.resourceVersion = String(++version);
@@ -722,7 +756,7 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 					(op) =>
 						op.op === "test" &&
 						op.path === "/data" &&
-						JSON.stringify(op.value) !== JSON.stringify(receipt.data),
+						!isDeepStrictEqual(op.value, receipt.data),
 				)
 			)
 				return reply(409, status(409, "receipt conflict"));
@@ -732,11 +766,13 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 			if (
 				mode === "intent-lost-response" ||
 				(mode === "intent-pass-lost-response" &&
-					JSON.parse(Buffer.from(data["recovery-intent.json"], "base64"))
-						.status === "passed")
+					JSON.parse(Buffer.from(data[qualificationKey], "base64")).status ===
+						"passed")
 			)
 				return request.socket.destroy();
 			if (mode === "intent-unconfirmed") unavailableReadback = true;
+			if (mode === "intent-readback-mismatch")
+				receipt.data[qualificationKey] += "=";
 			return reply(200, receipt);
 		}
 		const stored = objects.get(resource);
@@ -870,6 +906,7 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 		...(originalReceipt && {
 			data: {
 				"receipt.json": originalReceipt,
+				...(previousIntent && { "recovery-intent.json": previousIntent }),
 				...(mode === "intent-adoption-exists" && {
 					"recovery-adoption.json": "fixture-marker",
 				}),
