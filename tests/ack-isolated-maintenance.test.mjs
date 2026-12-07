@@ -570,13 +570,38 @@ function maintenanceFixture(
 				assert.ok(args[0].endsWith("/template-model-preflight.mjs"));
 				assert.equal(args[2], "--codex-recovery-candidate");
 				qualificationRuns.push(args[2]);
-				const { stderr } = recoveryWindow.preflightFailure;
+				const {
+					missingJob,
+					stderr,
+					stdout = "TEMPLATE_POD_READINESS_FAILED\n",
+					status = 1,
+				} = recoveryWindow.preflightFailure;
+				if (missingJob) {
+					// Let the real CLI redact the filesystem error before maintenance sees it.
+					const missingPath = join(dirname(args[1]), privateMarker);
+					try {
+						return execFileSync(file, [args[0], missingPath, args[2]], {
+							env: options.env,
+							encoding: "utf8",
+							stdio: ["ignore", "pipe", "pipe"],
+						});
+					} catch (error) {
+						recoveryWindow.preflightExit = {
+							status: error.status,
+							stdout: error.stdout,
+							stderr: error.stderr,
+						};
+						throw error;
+					}
+				}
 				return execFileSync(
 					process.execPath,
 					[
 						"-e",
-						"process.stdout.write('TEMPLATE_POD_READINESS_FAILED\\n'); process.stderr.write(process.argv[1]); process.exitCode = 1",
+						"process.stdout.write(process.argv[1]); process.stderr.write(process.argv[2]); process.exitCode = Number(process.argv[3])",
+						stdout,
 						stderr,
+						String(status),
 					],
 					{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
 				);
@@ -1474,6 +1499,27 @@ const preflightFailures = {
 		stderr: `TEMPLATE_POD_READINESS_FAILED\nAuthorization: Bearer ${privateMarker}\n/private/fixture/kubeconfig\n{"response":"synthetic upstream body"}\n`,
 	},
 	"preflight-stdout-only": { stderr: "" },
+	"preflight-fallback-private": {
+		stderr: `ACK_TEMPLATE_PREFLIGHT_FAILED\n/private/fixture/${privateMarker}\n`,
+	},
+	"preflight-fallback-json": {
+		stderr: '{"status":"failed"}\nACK_TEMPLATE_PREFLIGHT_FAILED\n',
+	},
+	"preflight-fallback-multiple-codes": {
+		stderr: "ACK_TEMPLATE_PREFLIGHT_FAILED\nTEMPLATE_PREFLIGHT_FAILED\n",
+	},
+	"preflight-fallback-stdout-only": {
+		stdout: "ACK_TEMPLATE_PREFLIGHT_FAILED\n",
+		stderr: "",
+	},
+	"preflight-fallback-abnormal-exit": {
+		stderr: "ACK_TEMPLATE_PREFLIGHT_FAILED\n",
+		status: 2,
+	},
+	"follow-up:intent-preflight-fallback": {
+		missingJob: true,
+		expected: "ACK_TEMPLATE_PREFLIGHT_FAILED",
+	},
 };
 for (const mode of [
 	...Object.keys(preflightFailures),
@@ -1734,6 +1780,13 @@ for (const mode of [
 		};
 		const facts = await snapshot();
 		if (preflightFailure) {
+			if (preflightFailure.missingJob) {
+				assert.deepEqual(
+					recoveryWindow.preflightExit,
+					{ status: 1, stdout: "", stderr: "ACK_TEMPLATE_PREFLIGHT_FAILED\n" },
+					[...fixture.nativeDiagnostics, ...fixture.stderr].join("\n"),
+				);
+			}
 			assert.equal(result, 1);
 			assert.deepEqual(fixture.stdout, []);
 			assert.deepEqual(fixture.qualificationRuns, [
@@ -1748,7 +1801,7 @@ for (const mode of [
 			assert.deepEqual(fixture.stderr, [
 				preflightFailure.expected ?? "ACK_4405_MAINTENANCE_FAILED",
 			]);
-			return;
+			if (!originalReceipt) return;
 		}
 		const logs = [
 			...([403, 503].includes(facts.portForwardRejection)
@@ -1790,16 +1843,17 @@ for (const mode of [
 			assert.equal(facts.submitCount, measured ? 1 : 0, logs);
 			const key = followUp ? "recovery-follow-up.json" : "recovery-intent.json";
 			const persisted = facts.intentData[key];
-			const credentialSequence = measured
-				? [
-						"claim-readback",
-						"grant-key",
-						"service-token",
-						"relay-key",
-						"preflight",
-						"passed-patch",
-					]
-				: [];
+			const credentialSequence =
+				measured || preflightFailure
+					? [
+							"claim-readback",
+							"grant-key",
+							"service-token",
+							"relay-key",
+							"preflight",
+							...(measured ? ["passed-patch"] : []),
+						]
+					: [];
 			if (followUp) {
 				assert.deepEqual(fixture.credentialEvents, credentialSequence);
 				assert.equal(facts.receiptUid, scope.receiptUid);
@@ -1875,6 +1929,14 @@ for (const mode of [
 						createHash("sha256").update(persisted).digest("hex"),
 					);
 				}
+			} else if (preflightFailure) {
+				assert.ok(persisted);
+				assert.deepEqual(
+					JSON.parse(Buffer.from(persisted, "base64")).binding.operation,
+					{ run: "10101", attempt: "1" },
+				);
+				assert.deepEqual(fixture.writes, []);
+				assert.deepEqual(fixture.patches, []);
 			} else {
 				assert.match(logs, new RegExp("ACK_4405_" + intentFailures[apiMode]));
 				assert.equal(recoveryWindow.childStarted, undefined);
@@ -1894,8 +1956,17 @@ for (const mode of [
 				clock = scope.expiresAt - 30_000;
 				assert.equal(await fixture.start(), 1);
 				assert(fixture.stderr.includes("ACK_4405_CANDIDATE_OPERATION_EXISTS"));
-				assert.deepEqual((await snapshot()).writes, facts.writes);
-				assert.equal((await snapshot()).submitCount, facts.submitCount);
+				const retried = await snapshot();
+				assert.deepEqual(retried.writes, facts.writes);
+				assert.equal(retried.submitCount, facts.submitCount);
+				if (preflightFailure) {
+					assert.deepEqual(retried.intentData, facts.intentData);
+					assert.deepEqual(retried.receiptPatches, facts.receiptPatches);
+					assert.deepEqual(fixture.stdout, []);
+					assert.deepEqual(fixture.qualificationRuns, [
+						"--codex-recovery-candidate",
+					]);
+				}
 			}
 			if (followUp)
 				assert.deepEqual(fixture.credentialEvents, credentialSequence);
