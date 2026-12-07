@@ -66,7 +66,7 @@ node scripts/dev-agents/state.mjs blocker list
        `| <发布运行编号> | <attempt>` 结尾。其中有成功的就部署该版本；有仍在运行的，或发布刚成功、还没有对应同步运行时，交回主会话；
        只有失败的同步运行时按第 3 步排查该运行。不用 `queue-status` 的 `images`，它只描述最近一次发布。
      - 推送 tag 和提交部署命令之前各核对一次，任一项不满足就不执行、交回主会话：没有生产写入进行中或排队（命令见 Daily 验收轮第 1 步），
-       最近一次成功的版本变更（deploy 或 rollback）不是 `rollback`，生产版本仍不包含该提交。
+       最近一次成功的版本变更（deploy 或 rollback）不是 `rollback`，生产版本（读法见 Daily 每次唤醒第 1 步）仍不包含该提交。
   2. 紧急修复：已有发布且镜像同步成功的版本（`queue-status` 的 `images.mirror` 为 `succeeded`）包含修复时直接部署；否则在包含修复的
      main 最新提交上打 `vX.Y.Z` 并推送 tag，等 Publish images 与 Mirror images 成功后再部署。
 

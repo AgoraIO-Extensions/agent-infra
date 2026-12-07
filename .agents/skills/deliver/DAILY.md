@@ -24,10 +24,11 @@
 1. **读状态**：
    - 生产是否忙：按[验收轮第 1 步](#验收轮)的命令核对，任一生产写入（deploy、rollback、accept、retirement-apply）进行中或排队即为忙。
    - 部署链：`node deploy/release/queue-status.mjs --target production` 的状态是否为 `chain-failed`。
-   - 生产版本：在成功的 `deploy` 与 `rollback` 运行中取最近一次
-     （`gh run list --workflow deploy-production.yml --status success --limit 50 --json displayTitle,createdAt`）。它是 `deploy` 时取
-     `queue-status` 的「已部署」源提交；是 `rollback` 时改用 [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)的
-     `status` 运行读到的版本。
+   - 生产版本：在成功的运行中按标题末尾的命令取最近一次 `deploy` 或 `rollback`
+     （`gh run list --workflow deploy-production.yml --status success --limit 200 --json databaseId,attempt,displayTitle,createdAt`）。
+     它是 `deploy` 时读该运行的回执：`gh run download <运行编号> -n deploy-apply-receipt-<attempt> -D <临时目录>`，取
+     `deploy-receipt.json` 的 `sourceSha`（`passed` 不能为 `false`）。它是 `rollback`，或回执读不到时，改用
+     [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)的 `status` 运行读到的版本。
    - 当日候选：本对话当天第一次读状态时，取最近一次成功的定时 Daily Gate 的受测提交，即
      `gh run list --workflow daily-gate.yml --branch main --event schedule --status success --limit 1 --json displayTitle` 标题末尾的提交，
      并在回复里写明。当天之后的唤醒沿用它，即使又有 Daily Gate 通过，第二天再重新选。
