@@ -398,6 +398,8 @@ export function createExecutorInstanceControlV2(options: {
 					(current.metadata?.uid !== resource.uid ||
 						current.metadata.namespace !== resource.namespace ||
 						current.metadata.name !== resource.name ||
+						current.metadata.annotations?.["agent-infra.agora.io/fence"] !==
+							String(state.resourceFence) ||
 						!hasSessionSandboxIdentityV1(current, allocation))
 				) {
 					failure ??= new WorkloadKubernetesError("conflict");
@@ -455,7 +457,15 @@ export function createExecutorInstanceControlV2(options: {
 				}
 				await mutate({
 					kind: "retirement-progress",
-					progress: { ...progress, state: "absent" },
+					progress: {
+						...progress,
+						state: "absent",
+						// The Worker may have stopped after DELETE but before saving its result.
+						callResult:
+							progress.callResult === "not-attempted"
+								? "unknown"
+								: progress.callResult,
+					},
 				});
 			}
 			if (failure !== undefined) throw failure;
