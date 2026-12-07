@@ -1735,6 +1735,12 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			)
 				runtimeAuthorizationDenied();
 		};
+		const revalidateCompact = async () => {
+			assertCompactCurrent();
+			if (!authority) runtimeAuthorizationDenied();
+			await boundedNativeCommandRead(authority.revalidate(), authority);
+			assertCompactCurrent();
+		};
 		if (compactV2) {
 			this.createNativeCommandCommandV2(compactV2);
 			if (
@@ -1744,8 +1750,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				!this.handles.has(ref)
 			)
 				nativeSkillUnsupported();
-			await authority?.revalidate();
-			assertCompactCurrent();
+			await revalidateCompact();
 		}
 		const nativeCommandInput =
 			command.kind === "native-command"
@@ -2770,10 +2775,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 					)
 				)
 					throw new Error("RUNTIME_NATIVE_CAPABILITY_STALE");
-				if (compactV2) {
-					await authority?.revalidate();
-					assertCompactCurrent();
-				}
+				if (compactV2) await revalidateCompact();
 			} catch {
 				await closeBeforeSend();
 				const discarded = await discardUnsubmittedTurn();
@@ -3246,7 +3248,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			read.assertCurrent();
 		};
 		const revalidate = async () => {
-			await read.revalidate();
+			await boundedNativeCommandRead(read.revalidate(), read);
 			assertCurrent();
 		};
 		const commands = await this.discoverNativeCommands({
@@ -3254,6 +3256,8 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			assertCurrent,
 			revalidate,
 		});
+		if (commands.some((command) => command.name === "compact"))
+			handle?.assertUnambiguousSkill?.("compact");
 		const projection = projectClaudeNativeCompactV2({
 			nativeSessionRef: read.nativeSessionRef,
 			configVersion: this.options.configVersion,
