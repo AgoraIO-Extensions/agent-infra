@@ -338,49 +338,48 @@ export async function createStartupRecoveryFixture(
 		typeof readbackModule.readSessionRecoveryRenderedWritersV1 !== "function"
 	)
 		throw new Error("Missing deployment readback");
+	const readWriterReadback = readbackModule.readSessionRecoveryWriterReadbackV1;
 	const readWriter = async (plan: typeof basePlan) => {
 		const planSha256 = hash(JSON.stringify(plan));
-		const result: unknown =
-			await readbackModule.readSessionRecoveryWriterReadbackV1({
-				plan,
-				planSha256,
-				phase: "plan",
-				adoption,
-				target: manifests,
-				atomicPeer: manifests,
-				readDeployedRelease: async () => plan.deployed,
-				kubectl: (args: string[]) => {
-					if (args[3] === "--raw")
-						return JSON.stringify({ gitVersion: "v1.36.1" });
-					if (args[3] === "namespace")
-						return JSON.stringify({
-							metadata: {
-								name: args[4],
-								uid:
-									args[4] === namespace ? plan.namespaceUid : plan.clusterUid,
-							},
-						});
-					if (args[3] === "secret") {
-						const secret = manifests.find(
-							(entry) =>
-								entry.kind === "Secret" && entry.metadata.name === args[4],
-						);
-						if (!secret) throw new Error("Fixture Secret unavailable");
-						return JSON.stringify({
-							...secret,
-							metadata: {
-								...secret.metadata,
-								uid: secret.metadata.name,
-								resourceVersion: "1",
-								creationTimestamp: instant(-40_000),
-							},
-						});
-					}
+		const result: unknown = await readWriterReadback({
+			plan,
+			planSha256,
+			phase: "plan",
+			adoption,
+			target: manifests,
+			atomicPeer: manifests,
+			readDeployedRelease: async () => plan.deployed,
+			kubectl: (args: string[]) => {
+				if (args[3] === "--raw")
+					return JSON.stringify({ gitVersion: "v1.36.1" });
+				if (args[3] === "namespace")
 					return JSON.stringify({
-						items: [...deployments, ...replicaSets, ...pods],
+						metadata: {
+							name: args[4],
+							uid: args[4] === namespace ? plan.namespaceUid : plan.clusterUid,
+						},
 					});
-				},
-			});
+				if (args[3] === "secret") {
+					const secret = manifests.find(
+						(entry) =>
+							entry.kind === "Secret" && entry.metadata.name === args[4],
+					);
+					if (!secret) throw new Error("Fixture Secret unavailable");
+					return JSON.stringify({
+						...secret,
+						metadata: {
+							...secret.metadata,
+							uid: secret.metadata.name,
+							resourceVersion: "1",
+							creationTimestamp: instant(-40_000),
+						},
+					});
+				}
+				return JSON.stringify({
+					items: [...deployments, ...replicaSets, ...pods],
+				});
+			},
+		});
 		return {
 			planSha256,
 			...z
