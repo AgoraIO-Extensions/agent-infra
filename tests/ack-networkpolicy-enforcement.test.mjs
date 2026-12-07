@@ -2914,7 +2914,16 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const published = await readFile(join(root, companionPath), "utf8");
 	const olderCompanion = published + "\n// older App source\n";
 	await writeFile(join(verifier, companionPath), olderCompanion);
+	const buildConfig = join(verifier, "apps/platform-worker/tsdown.config.ts");
+	const currentBuild = await readFile(buildConfig, "utf8");
+	const historicalBuild = currentBuild.replace(
+		/^\t\t(?:agentVolumeReclamation|workspaceCheckpointArchive): .*\n/gm,
+		"",
+	);
+	assert.notEqual(historicalBuild, currentBuild);
+	await writeFile(buildConfig, historicalBuild);
 	const old = commit();
+	await writeFile(buildConfig, currentBuild);
 	await writeFile(join(verifier, companionPath), published);
 	for (const file of [
 		"apps/platform-worker/src/deployment-entry.ts",
@@ -3065,7 +3074,10 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		);
 	await stub(
 		"docker",
-		"fs.appendFileSync(process.env.TEST_DOCKER_LOG,'called\\n');process.exit(1)",
+		"fs.appendFileSync(process.env.TEST_DOCKER_LOG,'called\\n');" +
+			"console.error('private renderer detail');" +
+			"if(process.env.TEST_RENDERER_SIGNAL) process.kill(process.pid,'SIGTERM');" +
+			"process.exit(125)",
 	);
 	const active = parseAllDocuments(await readFile(paths[0].chart, "utf8"))
 		.map((doc) => doc.toJS())
@@ -3089,7 +3101,11 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		"kubectl",
 		`const i=a.indexOf("get"),r=${JSON.stringify(responses)}[a[i+1]+"/"+a[i+2]];
 if(process.env.TEST_ACTIVE_WORKER){
-if(a[i+1]==="pods,deployments,replicasets") { console.log(JSON.stringify({items:[${JSON.stringify(activeWorker)}]})); process.exit(0); }
+if(a[i+1]==="pods,deployments,replicasets") {
+	const worker=${JSON.stringify(activeWorker)};
+	if(process.env.TEST_WORKER_COMMAND) worker.spec.template.spec.containers[0].command=["node","different.mjs"];
+	console.log(JSON.stringify({items:[worker]})); process.exit(0);
+}
 if(a[i+1]==="secret" && a[i+2]==="np-gate-worker-config") { console.log(JSON.stringify(${JSON.stringify(activeSecret)})); process.exit(0); }
 }
 if(r) console.log(JSON.stringify(r)); else if(!a.includes("--ignore-not-found"))process.exit(1)`,
@@ -3201,6 +3217,15 @@ else process.exit(1);`,
 		TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
 	});
 	assert.equal(withActive.status, 0, withActive.stderr);
+	const overriddenWorker = JSON.parse(
+		verify(1, true, {
+			TEST_ACTIVE_WORKER: "1",
+			TEST_WORKER_COMMAND: "1",
+			TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
+		}).stderr,
+	);
+	assert.equal(overriddenWorker.code, "ACS_WORKER_SOURCE_UNPROVEN");
+	assert.equal(overriddenWorker.stage, "worker-source");
 	for (const helmHistoryNamespace of ["kube-system", "", null]) {
 		await writeFile(
 			scopeFile,
@@ -3228,10 +3253,11 @@ else process.exit(1);`,
 			JSON.parse(verify(0, true, extra).stderr).code,
 			"WORKER_CONFIGURATION_UNVERIFIABLE",
 		);
-	assert.equal(
-		JSON.parse(verify(0, true, { TEST_WRONG_DIGEST: "1" }).stderr).code,
-		"WORKER_CONFIGURATION_UNVERIFIABLE",
+	const wrongDigest = JSON.parse(
+		verify(0, true, { TEST_WRONG_DIGEST: "1" }).stderr,
 	);
+	assert.equal(wrongDigest.code, "WORKER_CONFIGURATION_UNVERIFIABLE");
+	assert.equal(wrongDigest.stage, "publication-source");
 	await writeFile(paths[0].chart, manifest(old, rendered, published));
 	assert.equal(
 		JSON.parse(verify(0, true).stderr).code,
@@ -3239,10 +3265,9 @@ else process.exit(1);`,
 	);
 	for (const code of [null, olderCompanion + "\n// changed bytes\n"]) {
 		await writeFile(paths[0].chart, manifest(old, rendered, code));
-		assert.equal(
-			JSON.parse(verify(0, true).stderr).code,
-			"WORKER_CONFIGURATION_UNVERIFIABLE",
-		);
+		const refusal = JSON.parse(verify(0, true).stderr);
+		assert.equal(refusal.code, "WORKER_CONFIGURATION_UNVERIFIABLE");
+		assert.equal(refusal.stage, "publication-companion");
 	}
 	await writeFile(paths[0].chart, manifest(old, rendered));
 	values[0].images.worker = ref(current);
@@ -3266,21 +3291,44 @@ else process.exit(1);`,
 		),
 	);
 	commit();
-	assert.equal(
-		JSON.parse(verify(0, true).stderr).code,
-		"ACS_WORKER_SOURCE_UNPROVEN",
+	const denied = verify(0, true);
+	assert.equal(denied.status, 2);
+	assert.doesNotMatch(denied.stderr, /private renderer detail/);
+	assert.deepEqual(JSON.parse(denied.stderr), {
+		status: "failed",
+		scope: "networkpolicy-enforcement",
+		code: "ACS_WORKER_SOURCE_UNPROVEN",
+		stage: "renderer",
+		childStatus: 125,
+	});
+	const killed = JSON.parse(
+		verify(0, true, { TEST_RENDERER_SIGNAL: "1" }).stderr,
 	);
+	assert.equal(killed.stage, "renderer");
+	assert.equal(killed.childSignal, "SIGTERM");
 	await writeFile(adapter, original);
-	await writeFile(
-		join(verifier, policy),
-		(await readFile(join(verifier, policy), "utf8")) +
-			"\n// another renderer\n",
+	const networkRanges = join(
+		verifier,
+		"packages/contracts/src/workload/public-network-ranges.ts",
 	);
-	commit();
-	assert.equal(
-		JSON.parse(verify(0, true).stderr).code,
-		"ACS_WORKER_SOURCE_UNPROVEN",
-	);
+	for (const [source, before, after] of [
+		[buildConfig, "./src/deployment-entry.ts", "./src/another-deployment.ts"],
+		[networkRanges, "0.0.0.0", "1.0.0.0"],
+		[
+			join(verifier, policy),
+			"function networkPolicySpecV1",
+			"/* renderer source drift */ function networkPolicySpecV1",
+		],
+	]) {
+		const content = await readFile(source, "utf8");
+		assert.ok(content.includes(before));
+		await writeFile(source, content.replace(before, after));
+		commit();
+		const result = JSON.parse(verify(0, true).stderr);
+		assert.equal(result.code, "ACS_WORKER_SOURCE_UNPROVEN");
+		assert.equal(result.stage, "renderer");
+		await writeFile(source, content);
+	}
 });
 
 test("a headless executor archive must match the real release checkout and its own files", async (t) => {
