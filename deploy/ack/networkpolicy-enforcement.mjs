@@ -1877,63 +1877,87 @@ export function targetWorkerReleaseMatches(image) {
 	} catch { return false; }
 }
 
-// The Worker imports the release's platform-core exports and supplies their
-// results to the Kubernetes NetworkPolicy. Compare those call sites separately
-// from unrelated Session placement, workload reconciliation and package exports.
+// Seal the source that passes mounted policy and snapshot inputs from Worker
+// startup through the single- and multi-service renderers. A same-source
+// proof must still resolve the public compiler imports to the shared library.
+const workerNetworkSources = [
+	"package.json",
+	"pnpm-lock.yaml",
+	"pnpm-workspace.yaml",
+	"turbo.json",
+	"apps/platform-worker/Dockerfile",
+	"apps/platform-worker/package.json",
+	"apps/platform-worker/tsconfig.json",
+	"apps/platform-worker/src/index.ts",
+	"apps/platform-worker/src/deployment-entry.ts",
+	"apps/platform-worker/src/workload-deployment.ts",
+	"apps/platform-worker/src/workload-worker.ts",
+	"apps/platform-worker/src/workload-runtime.ts",
+	"apps/platform-worker/src/kubernetes-runtime-adapter.ts",
+	"apps/platform-worker/src/kubernetes-runtime-policy.ts",
+	"apps/platform-worker/src/kubernetes-runtime-comparison.ts",
+	"apps/platform-worker/src/kubernetes-client.ts",
+	"apps/platform-worker/src/workload-network.ts",
+	"apps/platform-worker/src/workload-runtime-auth.ts",
+	"apps/platform-worker/src/multi-service-runtime.ts",
+	"apps/platform-worker/src/hostname-route-configuration.ts",
+	"apps/platform-worker/src/agent-workload-placement.ts",
+	"apps/platform-worker/src/agent-workload-desired.ts",
+	"apps/platform-worker/src/workload-public-route.ts",
+	"apps/platform-worker/src/workspace-snapshot-materializer.ts",
+	"apps/platform-worker/src/workspace-snapshot-resolver.ts",
+	"apps/platform-worker/src/workspace-snapshot-store-resolver.ts",
+	"packages/config/package.json",
+	"packages/config/tsconfig.base.json",
+	"packages/contracts/package.json",
+	"packages/contracts/tsdown.config.ts",
+	"packages/contracts/src/pilot/index.ts",
+	"packages/contracts/src/pilot/multi-service.ts",
+	"packages/contracts/src/workload/index.ts",
+	"packages/contracts/src/workload/kubernetes.ts",
+	"packages/platform-core/src/index.ts",
+	"packages/platform-core/src/workload-reconciliation.ts",
+	"packages/platform-core/src/workload-resource-configuration.ts",
+];
+
+// Audited source tuples from v0.1.22, the v0.1.24 App and its executor.
+// Their differences are startup/cleanup, evaluation, storage and readback,
+// plus dependency changes outside the network compiler. Any further caller
+// modification must match exactly before borrowing this equivalence.
+const historicalWorkerNetworkMappings = new Set([
+	"e00c50defc192e86fce1d8aba851d3683377332bed01395fcf68d5be760dccd8", // 0e07b0f8
+	"e6ef7d191dbee3ab2c9009533b4a2b5221a2fc58c01a55b6a9afaaef63694846", // a193b63d
+	"04d6b9b165361adc2ca9ca5f915e3dd7cd04e8732cf3a5966e33a3c383c5c95c", // 0a1e7aca / dbd7deb6
+]);
+
 function workerNetworkMapping(git, cwd, ref) {
 	const file = path => git(cwd, ["show", ref + ":" + path]);
-	const entry = file("apps/platform-worker/src/deployment-entry.ts");
-	const policy = file("apps/platform-worker/src/kubernetes-runtime-policy.ts");
-	const adapter = file("apps/platform-worker/src/kubernetes-runtime-adapter.ts");
-	const runtime = file("apps/platform-worker/src/workload-runtime.ts");
-	const worker = file("apps/platform-worker/src/workload-worker.ts");
-	const index = file("packages/platform-core/src/index.ts");
 	const direct = (source, statement, module, names) => {
 		const declarations = [...source.matchAll(/^(import|export) \{([^{}]*)\} from "([^"]+)";/gm)];
 		return names.every(name => declarations.filter(([_, type, bindings, from]) =>
 			type === statement && from === module && bindings.split(",").some(binding => binding.trim() === name)).length === 1);
 	};
-	if (!direct(entry, "import", "@agent-infra/platform-core", ["resolveWorkerEffectiveEgressV1"]) ||
-		!direct(policy, "import", "@agent-infra/platform-core", ["networkPolicySpecV1"]) ||
-		!direct(runtime, "import", "./multi-service-runtime.js", ["createMultiServiceRuntimeOperations"]) ||
-		!direct(worker, "import", "./workload-runtime.js", ["createWorkloadRuntimeV1"]) ||
-		!direct(index, "export", "./workload-network-policy.js", ["resolveWorkerEffectiveEgressV1", "networkPolicySpecV1", "networkPolicyTemplateDigestsV1"]))
-		throw new Error("worker network exports changed");
-	const one = (source, pattern) => {
-		const matches = [...source.matchAll(pattern)];
-		if (matches.length !== 1) throw new Error("worker network binding changed");
-		return matches[0][0];
-	};
-	const workload = one(entry, /^const workloadInput = \{[\s\S]*?^\};$/gm);
-	if (workload.includes("\n\t...configuredWorkload,\n"))
-		one(entry, /^const \{\n\tevaluationScoring: configuredEvaluationScoring,\n\t\.\.\.configuredWorkload\n\} = configuredWorkloadInput;$/gm);
-	const inlineScoring = [
-		"\t...configuredWorkloadInput,",
-		"\t...(configuredWorkloadInput.evaluationScoring",
-		"\t\t? {",
-		"\t\t\t\tevaluationScoring: {",
-		"\t\t\t\t\t...configuredWorkloadInput.evaluationScoring,",
-		"\t\t\t\t\tissueRelayAuthorization,",
-		"\t\t\t\t},",
-		"\t\t\t}",
-		"\t\t: {}),",
-	].join("\n");
-	const configured = one(entry, /^const configuredWorkloadInput = \{[\s\S]*?^\};$/gm)
-		.replace(/policy: \{\s*\.\.\.(bindHostnameRouteConfigurationV1\([^()]*\)),\s*\.\.\.\(sessionRuntimePlacement \? \{ sessionRuntimePlacement \} : \{\}\),\s*\},/u, "policy: $1,")
-		.replace(/\s+/gu, "");
-	return [configured,
-		one(entry, /^const effectiveWorkerEgress = [\s\S]*?^\}\);$/gm),
-		one(entry, /^const fileExchangeOrigin = [\s\S]*?^const certificateReconciliationWrites =/gm),
-		workload.replace("\n" + inlineScoring + "\n", "\n\t...configuredWorkload,\n"),
-		one(entry, /^\tconst productionWorkload = await createProductionWorkloadWorkerOptionsV1\([\s\S]*?^\t\);$/gm),
-		one(worker, /^\tconst runtime = createWorkloadRuntimeV1\(\{[\s\S]*?^\t\}\);$/gm),
-		one(runtime, /^\tconst multiServiceFor = [\s\S]*?^\t\t\}\);$/gm),
-		one(runtime, /^\tconst snapshotProjections = [\s\S]*?^\t\}$(?=\n\tconst observedCapabilities)/gm),
-		one(runtime, /^\t\tasync preflight\(input, state\) \{[\s\S]*?(?=^\t\t\t\/\/ 平台身份入口)/gm),
-		one(adapter, /^\tconst \{ client \} = options;[\s\S]*?^\tconst hostnameCertificates =/gm),
-		one(adapter, /^\s*const egress = workloadEgressRulesV1\([\s\S]*?^\s*\);$/gm),
-		one(adapter, /\} = createKubernetesWorkloadPolicyHelpersV1\(\{[\s\S]*?^\s*\}\);$/gm),
-		one(policy, /^\tfunction networkPolicy\([\s\S]*?^\t\}$/gm)];
+	const imports = [
+		["index.ts", "./workload-worker.js", "startPlatformWorkloadWorkerFromDeploymentV1"],
+		["deployment-entry.ts", "./workload-deployment.js", "createProductionWorkloadWorkerOptionsV1"],
+		["workload-worker.ts", "./workload-runtime.js", "createWorkloadRuntimeV1"],
+		["workload-runtime.ts", "./kubernetes-runtime-adapter.js", "createKubernetesRuntimeAdapterV1"],
+		["workload-runtime.ts", "./multi-service-runtime.js", "createMultiServiceRuntimeOperations"],
+		["deployment-entry.ts", "@agent-infra/platform-core", "resolveWorkerEffectiveEgressV1"],
+		["workload-network.ts", "@agent-infra/platform-core", "compileWorkloadEgressRulesV1"],
+		["kubernetes-runtime-policy.ts", "@agent-infra/platform-core", "networkPolicySpecV1"],
+		["multi-service-runtime.ts", "@agent-infra/platform-core", "networkPolicySpecV1"],
+	];
+	if (!imports.every(([path, module, name]) =>
+		direct(file("apps/platform-worker/src/" + path), "import", module, [name])) ||
+		!direct(file("packages/platform-core/src/index.ts"), "export", "./workload-network-policy.js",
+			["compileWorkloadEgressRulesV1", "resolveWorkerEffectiveEgressV1", "networkPolicySpecV1", "networkPolicyTemplateDigestsV1"]))
+		return undefined;
+	const entries = git(cwd, ["ls-tree", "-r", ref, "--", ...workerNetworkSources]);
+	const records = entries.split("\n");
+	if (records.length !== workerNetworkSources.length || records.some(record => !/^100644 blob [a-f0-9]{40}\t/u.test(record)))
+		return undefined;
+	return sha256(entries);
 }
 
 // These independently named CLIs do not replace a Worker or renderer entry.
@@ -1941,14 +1965,6 @@ function workerNetworkBuildConfig(git, cwd, ref) {
 	return git(cwd, ["show", ref + ":apps/platform-worker/tsdown.config.ts"])
 		.replace(/^\t\tagentVolumeReclamation: "\.\/src\/agent-volume-reclamation-cli\.ts",\n/m, "")
 		.replace(/^\t\tworkspaceCheckpointArchive: "\.\/src\/workspace-checkpoint-archive-cli\.ts",\n/m, "");
-}
-
-function workerNetworkRendererBlob(git, cwd, ref) {
-	const blob = git(cwd, ["rev-parse", ref + ":apps/platform-worker/src/workload-network.ts"]);
-	// The newer blob changes only the readback check for other policies. The
-	// compiler and the API spec conversion are byte-identical.
-	if (blob === "a2ce4d7d0a57bfd103fb89cf078462329c76576d") return "774de30ed64ce50cfa251ca52b6d6a3538cde9ce";
-	return blob;
 }
 
 // Resolve the exact amd64 image lazily. The selected release or Helm history
@@ -2001,11 +2017,7 @@ function publishedWorkerRelease(image) {
 		}
 		// A library invocation can compare renderers only after proving how the
 		// Worker builds and supplies the single- and multi-service policy inputs.
-		const workerPaths = ["apps/platform-worker/Dockerfile", "apps/platform-worker/package.json",
-			"apps/platform-worker/src/hostname-route-configuration.ts", "apps/platform-worker/src/workload-deployment.ts",
-			"apps/platform-worker/src/multi-service-runtime.ts", "apps/platform-worker/src/workspace-snapshot-materializer.ts",
-			"apps/platform-worker/src/kubernetes-runtime-comparison.ts"];
-		const rendererPaths = ["packages/platform-core/package.json", "packages/platform-core/tsdown.config.ts",
+		const rendererPaths = ["packages/platform-core/package.json", "packages/platform-core/tsconfig.json", "packages/platform-core/tsdown.config.ts",
 			"packages/platform-core/src/workload-network-policy.ts", "packages/contracts/src/workload/public-network-ranges.ts"];
 		const blobs = (cwd, ref, paths) => git(cwd, ["rev-parse", ...paths.map(path => ref + ":" + path)]);
 		const sameBlobs = paths => blobs(checkout, source.sha, paths) === blobs(verifier, tree, paths);
@@ -2016,10 +2028,12 @@ function publishedWorkerRelease(image) {
 				{ timeout: 10_000, maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "ignore"] });
 		} catch { /* A release may predate the mounted companion. */ }
 		try {
-			proved.workerMappingMatches = sameBlobs(workerPaths) &&
-				workerNetworkBuildConfig(git, checkout, source.sha) === workerNetworkBuildConfig(git, verifier, tree) &&
-				workerNetworkRendererBlob(git, checkout, source.sha) === workerNetworkRendererBlob(git, verifier, tree) &&
-				same(workerNetworkMapping(git, checkout, source.sha), workerNetworkMapping(git, verifier, tree));
+			const historical = workerNetworkMapping(git, checkout, source.sha);
+			const current = workerNetworkMapping(git, verifier, tree);
+			proved.workerMappingMatches = Boolean(historical && current &&
+				(historical === current ||
+					(historicalWorkerNetworkMappings.has(historical) && historicalWorkerNetworkMappings.has(current))) &&
+				workerNetworkBuildConfig(git, checkout, source.sha) === workerNetworkBuildConfig(git, verifier, tree));
 			proved.rendererMatches = sameBlobs(rendererPaths);
 		} catch { /* Missing Worker mapping remains unproven. */ }
 		provenPublishedWorkers.set(key, proved);

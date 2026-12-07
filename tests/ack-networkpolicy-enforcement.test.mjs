@@ -2848,6 +2848,30 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		"deploy/release/preview-artifact.ts",
 		"deploy/ack/preview-slot.ts",
 		"deploy/ack/source-checkout.ts",
+		"package.json",
+		"pnpm-lock.yaml",
+		"pnpm-workspace.yaml",
+		"turbo.json",
+		"apps/platform-worker/tsconfig.json",
+		"apps/platform-worker/src/index.ts",
+		"apps/platform-worker/src/kubernetes-client.ts",
+		"apps/platform-worker/src/workload-runtime-auth.ts",
+		"apps/platform-worker/src/agent-workload-placement.ts",
+		"apps/platform-worker/src/agent-workload-desired.ts",
+		"apps/platform-worker/src/workload-public-route.ts",
+		"apps/platform-worker/src/workspace-snapshot-resolver.ts",
+		"apps/platform-worker/src/workspace-snapshot-store-resolver.ts",
+		"packages/config/package.json",
+		"packages/config/tsconfig.base.json",
+		"packages/contracts/package.json",
+		"packages/contracts/tsdown.config.ts",
+		"packages/contracts/src/pilot/index.ts",
+		"packages/contracts/src/pilot/multi-service.ts",
+		"packages/contracts/src/workload/index.ts",
+		"packages/contracts/src/workload/kubernetes.ts",
+		"packages/platform-core/src/workload-reconciliation.ts",
+		"packages/platform-core/tsconfig.json",
+		"packages/platform-core/src/workload-resource-configuration.ts",
 	];
 	for (const file of real) {
 		await mkdir(join(verifier, file, ".."), { recursive: true });
@@ -2860,7 +2884,6 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		"deploy/ack/active-codex-trial.ts",
 		"deploy/ack/private-input.ts",
 		"deploy/ack/configuration-source-preflight.ts",
-		"packages/platform-core/src/workload-resource-configuration.ts",
 	]) {
 		await mkdir(join(verifier, file, ".."), { recursive: true });
 		await symlink(join(root, file), join(verifier, file));
@@ -2897,17 +2920,6 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const old = commit();
 	await writeFile(buildConfig, currentBuild);
 	await writeFile(join(verifier, companionPath), published);
-	for (const file of [
-		"apps/platform-worker/src/deployment-entry.ts",
-		"apps/platform-worker/src/kubernetes-runtime-policy.ts",
-		"apps/platform-worker/src/kubernetes-runtime-adapter.ts",
-		"packages/platform-core/src/index.ts",
-	])
-		await writeFile(
-			join(verifier, file),
-			(await readFile(join(verifier, file), "utf8")) +
-				"\nexport const unrelated = 1;\n",
-		);
 	await writeFile(join(verifier, "README.md"), "next release");
 	const current = commit();
 	const digests = {
@@ -3279,6 +3291,7 @@ else process.exit(1);`,
 		verifier,
 		"apps/platform-worker/src/kubernetes-runtime-policy.ts",
 	);
+	const changedMappings = [];
 	for (const [path, before, after] of [
 		[
 			adapter,
@@ -3295,17 +3308,48 @@ else process.exit(1);`,
 			"snapshotProjections.get(state) ?? options.workspaceSnapshotProjection,",
 			"undefined,",
 		],
+		[
+			join(verifier, "apps/platform-worker/src/deployment-entry.ts"),
+			"return (await prepare(signal)).workload;",
+			"const workload = (await prepare(signal)).workload;\n\treturn { ...workload, policy: { ...workload.policy, modelEgress: [] } };",
+		],
+		[
+			join(verifier, "apps/platform-worker/src/workload-runtime.ts"),
+			"(state && snapshotProjections.get(state)) ??\n\t\t\t\toptions.workspaceSnapshotProjection,",
+			"undefined,",
+		],
+		[
+			join(verifier, "apps/platform-worker/src/kubernetes-runtime-adapter.ts"),
+			'if (!templateBinding || policy.nativeEgress?.mode === "public-web")',
+			"if (true)",
+		],
+		[
+			join(verifier, "packages/platform-core/src/index.ts"),
+			"\tcompileWorkloadEgressRulesV1,",
+			"\tnetworkPolicyVariantsV1 as compileWorkloadEgressRulesV1,",
+		],
 	]) {
 		const source = await readFile(path, "utf8");
 		assert.ok(source.includes(before));
 		await writeFile(path, source.replace(before, after));
 		commit();
 		const changedCall = verify(0, true, { TEST_RENDERER_AVAILABLE: "1" });
-		assert.equal(changedCall.status, 2, changedCall.stdout);
-		assert.equal(JSON.parse(changedCall.stderr).stage, "worker-mapping");
+		changedMappings.push({
+			source: path.slice(verifier.length + 1),
+			status: changedCall.status,
+			stage:
+				changedCall.status === 2
+					? JSON.parse(changedCall.stderr).stage
+					: undefined,
+		});
 		await assert.rejects(readFile(dockerLog), { code: "ENOENT" });
 		await writeFile(path, source);
 	}
+	assert.deepEqual(
+		changedMappings.map(({ status, stage }) => [status, stage]),
+		changedMappings.map(() => [2, "worker-mapping"]),
+		JSON.stringify(changedMappings),
+	);
 	const compiler = join(verifier, policy);
 	const compilerSource = await readFile(compiler, "utf8");
 	await writeFile(
