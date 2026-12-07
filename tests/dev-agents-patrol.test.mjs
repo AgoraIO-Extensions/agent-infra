@@ -69,6 +69,16 @@ function withDir(action) {
 	}
 }
 
+// withDir() for an async action: the directory lives until it settles.
+async function withDirAsync(action) {
+	const dir = mkdtempSync(join(tmpdir(), "dev-agents-patrol-"));
+	try {
+		return await action(dir);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
 function pull(number, fields = {}) {
 	return {
 		number,
@@ -1507,8 +1517,36 @@ test("only a clean detached checkout is fast-forwarded to main", () =>
 		assert.equal(git(offline, "rev-parse", "HEAD"), first);
 	}));
 
+// The Stop hook as Codex calls it: the entry point, its payload, and the
+// reminder text it returns (empty when it lets the turn end).
+const stopHook =
+	(dir) =>
+	async (session, text, extra = {}) =>
+		(
+			await handle(
+				{
+					hook_event_name: "Stop",
+					stop_hook_active: false,
+					session_id: session,
+					cwd: process.cwd(),
+					last_assistant_message: text,
+					...extra,
+				},
+				{ dir, rules: () => "" },
+			)
+		)?.reason ?? "";
+
+// Replies that drew the reminder on 2026-12-07 although an external party's
+// task was registered for the Issue, verbatim except the local checkout path.
+// #4664 (thread 01a24dd7-a37a-7cd0-a0f4-4237c591660c, 00:17:07Z).
+const REPLY_4664 =
+	"已接手 #4664，当前 **17/18 子项完成**，剩余 #5143 的 p2 实际部署。\n\nCI、镜像和 Daily 已通过。当前阻点是共享 SSO 两条 OIDC 路由仍返回 302，需要你联系发布方上线[已审合的路由更新 !23](https://bitbucket.agoralab.co/projects/AI/repos/static-spaces/pull-requests/23)。[最新回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/5143#issuecomment-7467769299)已记录恢复步骤。\n\n[release skill](<checkout>/.agents/skills/release/SKILL.md)规定“只通过本仓库的 GitHub Actions 部署 workflow 写环境”；现有入口不覆盖共享 SSO，因此保留外部交付等待。";
+// #4425 (thread 01a24dd7-d8c3-71f1-bc55-e0f9ca4f8e53, 02:11:11Z).
+const REPLY_4425 =
+	"需要你帮忙取得两项信息或交付：\n\n1. **Agents Anywhere 现在怎么发布、由谁发布？**  \n   如果已有发布流水线，给我链接或操作文档；否则请现有发布负责人提供获准的发布入口和配置位置。对应 #5110。\n\n2. **请原 ACK 集群安装者完成专用 A/B 验收接收端的安装。**  \n   已审方案在 [#5122](https://github.com/AgoraIO-Extensions/agent-infra/issues/5122)，请对方按方案装配权限、认证和网络，并给安装完成回执，我再继续恢复验证。\n\n**不用发密码、Token 或 Key 明文。** 给现有入口、受保护配置的位置或完成回执即可。\n\n#5161 是取消逻辑修复和执行侧限制，**目前没有需要你补交的材料**。刚才把它和前两项一起列出，容易让你误以为三项都需要你处理。";
+
 test("a reply that waits for the user needs a registered task for the user", () =>
-	withDir((dir) => {
+	withDirAsync(async (dir) => {
 		assert.equal(asksUser("是否继续最小修复？需要你决定。"), true);
 		assert.equal(asksUser("发送授权仍待回复"), true);
 		assert.equal(asksUser("当前不重复重跑，无需你操作。"), false);
@@ -1516,19 +1554,19 @@ test("a reply that waits for the user needs a registered task for the user", () 
 		assert.equal(asksUser("不过需要你确认删除 PVC。"), true);
 		writeFileSync(
 			join(dir, "owners.json"),
-			JSON.stringify({ 4405: { session: ACTIVE }, 4455: { session: IDLE } }),
+			JSON.stringify({
+				4664: { session: ACTIVE },
+				4425: { session: LOST },
+				4455: { session: IDLE },
+			}),
 		);
-		const stop = (session, text) =>
-			waitingOnUser(
-				{ session_id: session, last_assistant_message: text },
-				{ dir },
-			);
-		const reminder = stop(ACTIVE, "待你决定是否允许同 PR 最小修复。");
+		const stop = stopHook(dir);
+		const reminder = await stop(ACTIVE, "待你决定是否允许同 PR 最小修复。");
 		assert.match(reminder, /没有登记由用户处理的人工事项/);
 		assert.match(reminder, /--reason irreversible\|identity\|scope/);
 		assert.match(reminder, /state\.mjs notify <issue>/);
 		// A session that owns nothing (for example a sub-agent) is not checked.
-		assert.equal(stop(ARCHIVED, "需要你决定"), "");
+		assert.equal(await stop(ARCHIVED, "需要你决定"), "");
 		// A registered task for the user satisfies the check.
 		openBlocker("human-4455", {
 			agent: "main",
@@ -1537,13 +1575,16 @@ test("a reply that waits for the user needs a registered task for the user", () 
 			dir,
 			now,
 		});
-		assert.equal(stop(IDLE, "等你确认 c7 三步批次。"), "");
+		assert.equal(await stop(IDLE, "等你确认 c7 三步批次。"), "");
 		// An external party's task reaches the user too (the patrol pushes it),
-		// so a reply about it is not a silent wait. These are the replies that
-		// drew the reminder on 2026-12-07 (#4664, #4425).
-		openBlocker("human-4405", {
+		// so the 2026-12-07 replies about them are not silent waits.
+		assert.match(
+			await stop(ACTIVE, REPLY_4664),
+			/没有登记由用户处理的人工事项/,
+		);
+		openBlocker("human-5143-sso-publisher", {
 			agent: "main",
-			issue: 4405,
+			issue: 4664,
 			ask: {
 				who: "共享 SSO 发布方",
 				action: "上线已审合的两条 OIDC 路由",
@@ -1552,32 +1593,35 @@ test("a reply that waits for the user needs a registered task for the user", () 
 			dir,
 			now,
 		});
-		assert.equal(
-			stop(
-				ACTIVE,
-				"当前阻点是共享 SSO 两条 OIDC 路由仍返回 302，需要你联系发布方上线已审合的路由更新。现有入口不覆盖共享 SSO，因此保留外部交付等待。",
-			),
-			"",
-		);
-		assert.equal(
-			stop(
-				ACTIVE,
-				"需要你帮忙取得两项信息或交付：Agents Anywhere 现在怎么发布、由谁发布？请原 ACK 集群安装者完成专用 A/B 验收接收端的安装。",
-			),
-			"",
-		);
+		assert.equal(await stop(ACTIVE, REPLY_4664), "");
+		assert.match(await stop(LOST, REPLY_4425), /没有登记由用户处理的人工事项/);
+		openBlocker("human-5122", {
+			agent: "main",
+			issue: 4425,
+			ask: {
+				who: "ACK 原集群安装者",
+				action: "完成专用 A/B 验收接收端的安装",
+				reason: "external",
+			},
+			dir,
+			now,
+		});
+		assert.equal(await stop(LOST, REPLY_4425), "");
 		// A resolved task no longer covers it.
-		updateBlocker("human-4405", {
+		updateBlocker("human-5143-sso-publisher", {
 			status: "resolved",
 			conclusion: "路由已上线",
 			dir,
 			now,
 		});
-		assert.match(stop(ACTIVE, "需要你决定"), /没有登记由用户处理的人工事项/);
+		assert.match(
+			await stop(ACTIVE, REPLY_4664),
+			/没有登记由用户处理的人工事项/,
+		);
 	}));
 
 test("a question asked through the Codex question tool this turn is not a silent wait", () =>
-	withDir((dir) => {
+	withDirAsync(async (dir) => {
 		writeFileSync(
 			join(dir, "owners.json"),
 			JSON.stringify({ 4539: { session: ACTIVE } }),
@@ -1592,58 +1636,62 @@ test("a question asked through the Codex question tool this turn is not a silent
 			arguments: '{"questions":[{"title":"是否确认退场两个原验证 Pod？"}]}',
 		});
 		const reply = "是否确认按这份计划退场两个 Pod？等你确认后提交。";
-		const stop = (lines, turn = "turn-2") => {
+		const stop = stopHook(dir);
+		const ask = (lines, extra = {}) => {
 			writeFileSync(transcript, `${lines.join("\n")}\n`);
-			return waitingOnUser(
-				{
-					session_id: ACTIVE,
-					turn_id: turn,
-					transcript_path: transcript,
-					last_assistant_message: reply,
-				},
-				{ dir },
-			);
+			return stop(ACTIVE, reply, {
+				turn_id: "turn-2",
+				transcript_path: transcript,
+				...extra,
+			});
 		};
 		// Asked in this turn: the user sees the question in Codex.
-		assert.equal(stop([started("turn-1"), started("turn-2"), asked]), "");
+		assert.equal(await ask([started("turn-1"), started("turn-2"), asked]), "");
 		// Asked only in an earlier turn: this turn's wait is still silent.
 		assert.match(
-			stop([started("turn-1"), asked, started("turn-2")]),
+			await ask([started("turn-1"), asked, started("turn-2")]),
 			/没有登记由用户处理的人工事项/,
 		);
 		// No transcript to read: the reminder stays.
+		assert.match(await stop(ACTIVE, reply), /没有登记由用户处理的人工事项/);
 		assert.match(
-			waitingOnUser(
-				{ session_id: ACTIVE, last_assistant_message: reply },
-				{ dir },
-			),
+			await ask([asked], { transcript_path: join(dir, "missing.jsonl") }),
 			/没有登记由用户处理的人工事项/,
 		);
 	}));
 
 test("a reply that waits on CI or a deploy without a blocker is asked to register one", () =>
-	withDir((dir) => {
+	withDirAsync(async (dir) => {
 		writeFileSync(
 			join(dir, "owners.json"),
 			JSON.stringify({ 5001: { session: ACTIVE }, 4983: { session: ACTIVE } }),
 		);
-		const stop = (text, session = ACTIVE) =>
-			waitingOnRun(
-				{ session_id: session, last_assistant_message: text },
-				{ dir },
-			);
-		// Replies from #5001 on 2026-12-07 that polled main CI turn after turn.
+		const stop = stopHook(dir);
+		const remind = /没有登记卡点/;
+		// Replies from #5001 on 2026-12-07 that polled main CI turn after turn,
+		// and a deploy that has not finished.
 		for (const text of [
 			"当前 CI 仍在排队，原监控继续运行。本次提交尚无测试结果或部署回执；#5001 目标保持进行中。",
 			"主线 CI 正等待前一轮 main CI 结束，我已开始持续跟踪现有运行。",
 			"六组验证仍在实际运行，尚无完整结果。现有监控继续，发布覆盖仍待确认。",
+			"部署还没完成，完成后再核对回执。",
 		])
-			assert.match(stop(text), /没有登记卡点/, text);
-		// Finished runs and other work are not waits.
-		assert.equal(stop("CI 已通过，PR 已按评审通过的提交合入。"), "");
-		assert.equal(stop("已修复首轮评审阻断并推送新提交。"), "");
+			assert.match(await stop(ACTIVE, text), remind, text);
+		// Finished runs, negated waits and other work are not waits.
+		for (const text of [
+			"CI 已通过，PR 已按评审通过的提交合入。",
+			"CI 已通过，无需等待部署，可以继续下一步。",
+			"CI、构建等检查已通过。",
+			"CI 已通过，尚未合入。",
+			"已修复首轮评审阻断并推送新提交。",
+		])
+			assert.equal(await stop(ACTIVE, text), "", text);
+		// A reply that waits on both the user and CI gets both reminders.
+		const both = await stop(ACTIVE, "需要你决定是否继续；CI 仍在排队。");
+		assert.match(both, /没有登记由用户处理的人工事项/);
+		assert.match(both, remind);
 		// A session that owns nothing is not checked.
-		assert.equal(stop("CI 仍在排队。", ARCHIVED), "");
+		assert.equal(await stop(ARCHIVED, "CI 仍在排队。"), "");
 		// Any unresolved blocker on an owned Issue covers the wait.
 		openBlocker("preview-main-ci-4983", {
 			agent: "main",
@@ -1653,7 +1701,7 @@ test("a reply that waits on CI or a deploy without a blocker is asked to registe
 			dir,
 			now,
 		});
-		assert.equal(stop("当前 CI 仍在排队，原监控继续运行。"), "");
+		assert.equal(await stop(ACTIVE, "当前 CI 仍在排队，原监控继续运行。"), "");
 	}));
 
 test("a takeover request that was never opened leaves no history behind", () => {

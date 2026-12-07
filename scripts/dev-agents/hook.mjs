@@ -5,15 +5,7 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-	closeSync,
-	fstatSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	readSync,
-	writeFileSync,
-} from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -30,6 +22,7 @@ import {
 	listBlockers,
 	ownedAsks,
 	ownedBy,
+	readTail,
 	renderNotices,
 	stateDir,
 	takeNotices,
@@ -342,19 +335,6 @@ export function asksUser(text) {
 const QUESTION_TOOL = /^request_user_input/;
 const TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024;
 
-function readTail(path, bytes = TRANSCRIPT_TAIL_BYTES) {
-	const fd = openSync(path, "r");
-	try {
-		const size = fstatSync(fd).size;
-		const length = Math.min(size, bytes);
-		const buffer = Buffer.alloc(length);
-		readSync(fd, buffer, 0, length, size - length);
-		return buffer.toString("utf8");
-	} finally {
-		closeSync(fd);
-	}
-}
-
 // askedInTurn() tells whether the turn that is stopping called the question
 // tool. It reads the transcript backwards to the start of that turn; without a
 // readable transcript it answers no, so the reminder stays.
@@ -363,7 +343,7 @@ export function askedInTurn(payload) {
 	if (typeof path !== "string" || !path.endsWith(".jsonl")) return false;
 	let lines;
 	try {
-		lines = readTail(path).split("\n");
+		lines = readTail(path, TRANSCRIPT_TAIL_BYTES).split("\n");
 	} catch {
 		return false;
 	}
@@ -404,22 +384,37 @@ export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 
 const RUN = "(?:CI|检查|测试|验证|部署|发布|运行|workflow|Actions|Plan|Apply)";
 const PENDING =
-	"(?:排队|进行中|运行中|仍在|还在|正在|等待|未完成|尚无(?:完整)?结果|pending|queued|in_progress)";
+	"(?:排队|进行中|运行中|仍在|还在|正在|等待|未完成|没完成|未结束|没结束|尚未|还没|尚无(?:完整)?结果|pending|queued|in_progress)";
+// One clause only: a comma or full stop ends the subject, so「CI 已通过，尚未
+// 合入」is not a wait. 「等」alone also means "and so on", so only the verbs
+// that mean waiting or watching count.
+const CLAUSE = "[^。，；,;\\n]";
 const RUN_WAIT = new RegExp(
 	[
-		`${RUN}[^。\\n]{0,12}${PENDING}`,
-		`(?:等待|等|跟踪|监控)[^。\\n]{0,8}${RUN}`,
+		`${RUN}${CLAUSE}{0,12}${PENDING}`,
+		`(?:等待|在等|等着|跟踪|监控)${CLAUSE}{0,8}${RUN}`,
 		"监控(?:继续|仍在)",
 	].join("|"),
-	"i",
+	"gi",
 );
+const NEGATED = /(?:不|无|没|无需|无须|不用|不必|不再|没有)$/;
+
+// waitsOnRun() tells whether a reply waits on CI, a deploy or another run,
+// ignoring negations such as「无需等待部署」.
+export function waitsOnRun(text) {
+	const reply = String(text ?? "");
+	for (const match of reply.matchAll(RUN_WAIT)) {
+		const before = reply.slice(Math.max(0, match.index - 2), match.index);
+		if (!NEGATED.test(before)) return true;
+	}
+	return false;
+}
 
 // waitingOnRun() catches a main session that ends its turn waiting on CI, a
 // deploy or another run without a blocker: nothing calls it back when the run
 // ends, so it would poll turn after turn instead.
 export function waitingOnRun(payload, { dir = stateDir() } = {}) {
-	const reply = String(payload?.last_assistant_message ?? "");
-	if (!RUN_WAIT.test(reply)) return "";
+	if (!waitsOnRun(payload?.last_assistant_message)) return "";
 	const owned = ownedBy(payload.session_id, { dir });
 	if (owned.length === 0) return "";
 	const covered = listBlockers({ dir }).some(
@@ -474,9 +469,8 @@ export async function handle(
 		const text = [
 			rules(root),
 			renderNotices(takeNotices(payload.session_id, { dir })),
-			event === "Stop"
-				? waitingOnUser(payload, { dir }) || waitingOnRun(payload, { dir })
-				: "",
+			event === "Stop" ? waitingOnUser(payload, { dir }) : "",
+			event === "Stop" ? waitingOnRun(payload, { dir }) : "",
 		]
 			.filter(Boolean)
 			.join("\n\n");

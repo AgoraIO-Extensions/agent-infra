@@ -78,7 +78,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
 1. PR 合不进去交 reviewer，部署卡点交 releaser，它们按各自的定义登记和排查卡点。
 2. 其他卡点登记时声明一个等待条件（[ADR-0062](../../../docs/adr/0062-blockers-declare-a-wait-condition.md)），巡检按它复查，
-   满足时解除并叫回本会话：
+   满足时解除并叫回本会话；登记后结束本轮，不在回合里轮询 CI、部署或其他运行：
 
    ```bash
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait pr:<PR>        # 本仓库的 PR 合入、关闭或不再受阻
