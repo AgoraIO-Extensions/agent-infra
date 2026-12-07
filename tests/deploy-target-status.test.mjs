@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { errorCodes, targetStatus } from "../deploy/release/queue-status.mjs";
 
 const now = new Date("2026-12-02T06:00:00Z");
@@ -12,6 +17,7 @@ const run = (
 ) => ({
 	id,
 	run_attempt: 1,
+	head_branch: "main",
 	display_title: title,
 	status,
 	conclusion,
@@ -32,6 +38,25 @@ const completedAttempt = (id, command, created, started, finished) => ({
 	updated_at: `2026-12-02T${finished}Z`,
 });
 
+function workflowRuns(path, options, runs) {
+	const query = new URLSearchParams(path.split("?")[1]);
+	const branch = query.get("branch");
+	const matching = branch
+		? runs.filter((run) => run.head_branch === branch)
+		: runs;
+	const available = branch ? matching.slice(0, 1_000) : matching;
+	const perPage = Number(query.get("per_page"));
+	const page = (offset) => ({
+		total_count: matching.length,
+		workflow_runs: available.slice(offset, offset + perPage),
+	});
+	if (!options.includes("--paginate")) return page(0);
+	return Array.from(
+		{ length: Math.max(1, Math.ceil(available.length / perPage)) },
+		(_, index) => page(index * perPage),
+	);
+}
+
 function fakeApi({
 	production = [],
 	preview = [],
@@ -41,11 +66,11 @@ function fakeApi({
 	jobs = [],
 	mirrorJobs = {},
 } = {}) {
-	return (path) => {
+	return (path, options = []) => {
 		if (path.startsWith("actions/workflows/deploy-production.yml/runs"))
-			return { workflow_runs: production };
+			return workflowRuns(path, options, production);
 		if (path.startsWith("actions/workflows/deploy-preview.yml/runs"))
-			return { workflow_runs: preview };
+			return workflowRuns(path, options, preview);
 		if (path.startsWith("actions/workflows/publish-images.yml/runs"))
 			return { workflow_runs: publish };
 		if (path.startsWith("actions/workflows/mirror-images.yml/runs"))
@@ -509,4 +534,272 @@ test("the last successful deploy reports the version and source its receipt reco
 		targetStatus("p1", { api: fakeApi(), receipts: noReceipts, now }).deployed,
 		{ unknown: "没有成功的 deploy 运行" },
 	);
+});
+
+function readOnlyHistory(title) {
+	return Array.from({ length: 100 }, (_, index) =>
+		run(200 - index, title, "completed", "success"),
+	);
+}
+
+test("production finds failed writes and the successful deploy receipt after read-only pages", () => {
+	const failed = {
+		...run(11, "deploy-production | v0.4.2 | deploy", "completed", "failure"),
+		run_attempt: 2,
+	};
+	const deployed = {
+		...run(10, "deploy-production | v0.4.1 | deploy", "completed", "success"),
+		run_attempt: 3,
+	};
+	const api = fakeApi({
+		production: [
+			...readOnlyHistory("deploy-production | status"),
+			failed,
+			deployed,
+		],
+	});
+	const sourceSha = "a".repeat(40);
+	const result = targetStatus("production", {
+		api: (path, options) => {
+			if (path.startsWith("actions/runs/11/attempts/2/jobs?"))
+				return [{ jobs: [{ id: 15, name: "Apply", conclusion: "failure" }] }];
+			return api(path, options);
+		},
+		logs: () => "DEPLOY_STEP_FAILED",
+		receipts: {
+			read: (id, name, member) => {
+				assert.deepEqual(
+					[id, name, member],
+					[10, "deploy-apply-receipt-3", "deploy-receipt.json"],
+				);
+				return JSON.stringify({ passed: true, version: "v0.4.1", sourceSha });
+			},
+		},
+		now,
+	});
+	assert.equal(result.status, "chain-failed");
+	assert.deepEqual(result.lastWrite, { run: 11, conclusion: "failure" });
+	assert.deepEqual(result.failure.codes, ["DEPLOY_STEP_FAILED"]);
+	assert.deepEqual(result.deployed, {
+		run: 10,
+		version: "v0.4.1",
+		sourceSha,
+		receipt: "deploy-apply-receipt-3",
+	});
+});
+
+test("preview finds later queued and running writes for the requested slot", () => {
+	const api = fakeApi({
+		preview: [
+			...readOnlyHistory("deploy-preview | p1 | status"),
+			run(11, "deploy-preview | p2 | deploy", "in_progress", null),
+			run(10, "deploy-preview | p1 | deploy", "queued", null),
+		],
+	});
+	const read = (slot) => targetStatus(slot, { api, receipts: noReceipts, now });
+	const p1 = read("p1");
+	assert.equal(p1.status, "queued");
+	assert.deepEqual(
+		p1.active.map(({ run, state }) => [run, state]),
+		[[10, "queued"]],
+	);
+	const p2 = read("p2");
+	assert.equal(p2.status, "running");
+	assert.deepEqual(
+		p2.active.map(({ run, state }) => [run, state]),
+		[[11, "running"]],
+	);
+});
+
+test("a failed or incomplete later page prevents an idle status", () => {
+	const api = fakeApi({
+		production: [
+			...readOnlyHistory("deploy-production | status"),
+			run(10, "deploy-production | v0.4.1 | deploy", "queued", null),
+		],
+	});
+	const read = (afterFirstPage) =>
+		targetStatus("production", {
+			api: (path, options) => {
+				const pages = api(path, options);
+				if (
+					path.startsWith("actions/workflows/deploy-production.yml/runs") &&
+					Array.isArray(pages) &&
+					pages.length > 1
+				)
+					return afterFirstPage(pages[0]);
+				return pages;
+			},
+			receipts: noReceipts,
+			now,
+		});
+	const pageError = new Error("GitHub workflow runs page 2 failed");
+	assert.throws(
+		() =>
+			read(() => {
+				throw pageError;
+			}),
+		pageError,
+	);
+	assert.throws(
+		() => read((firstPage) => [firstPage]),
+		/Deployment workflow run listing is incomplete/,
+	);
+});
+
+test("production reads beyond 1,000 runs and excludes writes from other branches", () => {
+	const sourceSha = "b".repeat(40);
+	const api = fakeApi({
+		production: [
+			{
+				...run(4_002, "deploy-production | deploy", "in_progress", null),
+				head_branch: "release/test",
+			},
+			{
+				...run(4_001, "deploy-production | deploy", "completed", "success"),
+				head_branch: "release/test",
+			},
+			...Array.from({ length: 1_000 }, (_, index) =>
+				run(
+					3_000 - index,
+					"deploy-production | status",
+					"completed",
+					"success",
+				),
+			),
+			run(11, "deploy-production | deploy", "queued", null),
+			run(10, "deploy-production | deploy", "completed", "success"),
+		],
+	});
+	const result = targetStatus("production", {
+		api,
+		receipts: {
+			read: (id) => {
+				assert.equal(id, 10);
+				return JSON.stringify({ passed: true, version: "v0.4.1", sourceSha });
+			},
+		},
+		now,
+	});
+	assert.equal(result.status, "queued");
+	assert.deepEqual(
+		result.active.map((item) => item.run),
+		[11],
+	);
+	assert.deepEqual(result.lastWrite, { run: 10, conclusion: "success" });
+	assert.equal(result.deployed.sourceSha, sourceSha);
+});
+
+test("queue CLI reads large paginated history without buffering unused run fields", (t) => {
+	const directory = mkdtempSync(join(tmpdir(), "deploy-queue-gh-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const sourceSha = "c".repeat(40);
+	writeFileSync(
+		join(directory, "gh"),
+		`#!${process.execPath}
+const args = process.argv.slice(2);
+const path = args.at(-1);
+const production = path.includes("/actions/workflows/deploy-production.yml/runs?");
+if (production || path.includes("/actions/workflows/deploy-preview.yml/runs?")) {
+	const runs = Array.from({ length: 1_200 }, (_, i) => ({
+		id: 1_200 - i,
+		head_branch: "main",
+		display_title: production ? "deploy-production | status"
+			: i === 0 || i === 1_199 ? "deploy-preview | p1 | deploy" : "deploy-preview | p1 | status",
+		status: !production && i === 0 ? "queued" : "completed",
+		conclusion: !production && i === 0 ? null : "success",
+		created_at: "2026-12-02T05:00:00Z",
+		run_attempt: 2,
+		repository: { description: "x".repeat(14 * 1024) },
+	}));
+	if (production) {
+		Object.assign(runs[99], {
+			display_title: "deploy-production | deploy",
+			created_at: "2026-12-02T04:00:00Z",
+			run_started_at: "2026-12-02T04:00:00Z",
+			updated_at: "2026-12-02T04:10:00Z",
+		});
+		Object.assign(runs.at(-1), {
+			display_title: "deploy-production | rollback",
+			created_at: "2026-12-02T03:00:00Z",
+			run_started_at: "2026-12-02T05:00:00Z",
+			updated_at: "2026-12-02T05:10:00Z",
+		});
+	}
+	const pages = Array.from({ length: 12 }, (_, i) => ({
+		total_count: runs.length,
+		workflow_runs: runs.slice(i * 100, (i + 1) * 100),
+	}));
+	if (!args.includes("--paginate")) {
+		console.log(JSON.stringify(pages[0]));
+	} else if (args.includes("--jq")) {
+		const fields = args[args.indexOf("--jq") + 1].match(/workflow_runs:.*?[{]([^}]+)[}]/)[1]
+			.split(",").map((field) => field.trim());
+		for (const page of pages) {
+			page.workflow_runs = page.workflow_runs.map((run) =>
+				Object.fromEntries(fields.map((field) => [field, run[field]])));
+			console.log(JSON.stringify(page));
+			if (process.env.DEPLOY_QUEUE_TEST_FAIL_PAGE === "1") {
+				console.error("fixture: page 2 failed");
+				process.exit(1);
+			}
+		}
+	} else {
+		console.log(JSON.stringify(pages));
+	}
+} else if (path.includes("/actions/runs/1/attempts/2/jobs?")) {
+	console.log(JSON.stringify([{ jobs: [{ id: 42, name: "write / apply", conclusion: "success" }] }]));
+} else if (path.endsWith("/actions/jobs/42/logs")) {
+	console.log(JSON.stringify({ passed: true, command: "deploy", revision: 7, sourceSha: "${sourceSha}" }));
+} else if (path.includes("/actions/workflows/publish-images.yml/runs?")) {
+	console.log(JSON.stringify({ workflow_runs: [] }));
+} else if (path.includes("/pulls?")) {
+	console.log("[]");
+} else {
+	console.error("unexpected fixture endpoint");
+	process.exit(1);
+}
+`,
+		{ mode: 0o700 },
+	);
+	const script = fileURLToPath(
+		new URL("../deploy/release/queue-status.mjs", import.meta.url),
+	);
+	const read = (failPage, target = "p1") =>
+		spawnSync(process.execPath, [script, "--target", target, "--json"], {
+			encoding: "utf8",
+			env: {
+				...process.env,
+				PATH: `${directory}:${process.env.PATH}`,
+				DEPLOY_QUEUE_TEST_FAIL_PAGE: failPage,
+			},
+		});
+	const result = read("0");
+	assert.equal(result.status, 0, result.stderr?.slice(0, 1_200));
+	const status = JSON.parse(result.stdout);
+	assert.equal(status.status, "queued");
+	assert.deepEqual(
+		status.active.map((item) => item.run),
+		[1_200],
+	);
+	assert.deepEqual(status.deployed, {
+		run: 1,
+		version: null,
+		sourceSha,
+		revision: 7,
+		receipt: "job 42 回读",
+	});
+
+	const production = read("0", "production");
+	assert.equal(production.status, 0, production.stderr?.slice(0, 1_200));
+	const { deployed } = JSON.parse(production.stdout);
+	assert.deepEqual(deployed, {
+		run: 1,
+		unknown: "运行 1 已成功回滚，需通过 status 回读当前版本",
+	});
+
+	const failed = read("1");
+	assert.equal(failed.status, 1);
+	assert.equal(failed.stdout, "");
+	assert.match(failed.stderr, /fixture: page 2 failed/);
 });
