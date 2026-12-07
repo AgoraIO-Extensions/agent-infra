@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { validationPlan, verifyWorktree } from "../scripts/dev-preflight.mjs";
+import {
+	nodeVersionMismatch,
+	validationPlan,
+	verifyWorktree,
+} from "../scripts/dev-preflight.mjs";
 
 const sourceSha = "a".repeat(40);
 
@@ -137,4 +142,33 @@ test("worktree verification rejects a stale HEAD", async () => {
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
+});
+
+test("the plan flags a Node major version other than .node-version", () => {
+	assert.equal(nodeVersionMismatch("24.21.0", "24\n"), null);
+	assert.deepEqual(nodeVersionMismatch("26.12.1", "24\n"), {
+		expected: "24",
+		actual: "26.12.1",
+		fix: "Run local checks on Node 24: put it first on PATH (for example `fnm use` or `nvm use 24`) and rerun; local results from another major version do not count",
+	});
+	// The receipt names the mismatch for the running Node, and only then.
+	const expected = readFileSync(".node-version", "utf8").trim();
+	const plan = JSON.parse(
+		execFileSync(
+			process.execPath,
+			[
+				"scripts/dev-preflight.mjs",
+				"plan",
+				"docs/agents/development-harness.md",
+			],
+			{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+		),
+	);
+	if (process.versions.node.split(".")[0] === expected.split(".")[0])
+		assert.equal(plan.node, undefined);
+	else
+		assert.deepEqual(
+			[plan.node.actual, plan.node.expected],
+			[process.versions.node, expected],
+		);
 });
