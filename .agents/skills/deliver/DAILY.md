@@ -24,8 +24,9 @@
 1. **读状态**：
    - 生产是否忙：按[验收轮第 1 步](#验收轮)的命令核对，任一生产写入（deploy、rollback、accept、retirement-apply）进行中或排队即为忙。
    - 部署链：`node deploy/release/queue-status.mjs --target production` 的状态是否为 `chain-failed`。
-   - 生产版本：在成功的运行中按标题末尾的命令取最近一次 `deploy` 或 `rollback`
-     （`gh run list --workflow deploy-production.yml --status success --limit 200 --json databaseId,attempt,displayTitle,createdAt`）。
+   - 生产版本：逐页读取成功的生产运行，按标题末尾的命令取最近一次 `deploy` 或 `rollback`：
+     `gh api --paginate 'repos/{owner}/{repo}/actions/workflows/deploy-production.yml/runs?status=success&per_page=100' --jq '.workflow_runs[] | select(.display_title | test("\\| (deploy|rollback)$")) | {id, run_attempt, display_title}'`
+     输出的第一条。读取失败或找不到时按 `rollback` 处理，不发版。
      它是 `deploy` 时读该运行的回执：`gh run download <运行编号> -n deploy-apply-receipt-<attempt> -D <临时目录>`，取
      `deploy-receipt.json` 的 `sourceSha`（`passed` 不能为 `false`）。它是 `rollback`，或回执读不到时，改用
      [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)的 `status` 运行读到的版本。
