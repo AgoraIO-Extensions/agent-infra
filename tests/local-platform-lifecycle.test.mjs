@@ -5,6 +5,7 @@ import {
 	chmod,
 	mkdir,
 	mkdtemp,
+	readdir,
 	readFile,
 	rm,
 	writeFile,
@@ -22,6 +23,43 @@ async function executable(directory, name, body) {
 	const path = join(directory, name);
 	await writeFile(path, `#!/usr/bin/env bash\n${body}\n`);
 	await chmod(path, 0o755);
+}
+
+// A free loopback port, or false when `port` is given and taken.
+function listenable(port = 0) {
+	return new Promise((resolve) => {
+		const server = createServer();
+		server.once("error", () => resolve(false));
+		server.listen(port, "0.0.0.0", () => {
+			const { port: bound } = server.address();
+			server.close(() => resolve(bound));
+		});
+	});
+}
+
+// platform.sh forwards the native metadata Worker on the configured port plus
+// one. A fixed pair fails every test while any process still listens on it, so
+// each fixture takes a free pair (#5273).
+async function freePortPair() {
+	for (let attempt = 0; attempt < 20; attempt += 1) {
+		const port = await listenable();
+		if (port && port < 65535 && (await listenable(port + 1)))
+			return [port, port + 1];
+	}
+	throw new Error("native metadata fixture ports unavailable");
+}
+
+// The processes platform.sh started in the background, by their PID files.
+async function startedProcesses(directory) {
+	const files = (await readdir(directory, { recursive: true })).filter((name) =>
+		name.endsWith(".pid"),
+	);
+	const pids = [];
+	for (const name of files) {
+		const pid = Number((await readFile(join(directory, name), "utf8")).trim());
+		if (Number.isSafeInteger(pid) && pid > 1) pids.push(pid);
+	}
+	return pids;
 }
 
 async function fixture() {
@@ -421,13 +459,24 @@ fi`,
 		PLATFORM_LOCAL_WORKER_VALUES: values,
 		PLATFORM_LOCAL_WORKER_CONFIGURATION: workerConfiguration,
 	};
+	const [nativePort, forwardPort] = await freePortPair();
 	return {
 		env,
 		log,
 		nativeBindAddress,
+		nativePort: String(nativePort),
+		forwardPort,
 		nativeMetadataRecord,
 		manifest,
 		async close() {
+			// The forward supervisor and the host proxy outlive their caller by
+			// design (#2741); a test that stops early must end them here.
+			for (const pid of await startedProcesses(directory))
+				try {
+					process.kill(-pid, "SIGTERM");
+				} catch {
+					// Already gone.
+				}
 			await rm(directory, { recursive: true, force: true });
 		},
 	};
@@ -438,7 +487,7 @@ function fileExchangeEnv(f, overrides = {}) {
 	return {
 		...f.env,
 		FAKE_NATIVE_METADATA_ENABLED: "1",
-		PLATFORM_LOCAL_NATIVE_METADATA_WORKER_PORT: "3304",
+		PLATFORM_LOCAL_NATIVE_METADATA_WORKER_PORT: f.nativePort,
 		PLATFORM_LOCAL_NATIVE_METADATA_WORKER_BIND_ADDRESS: f.nativeBindAddress,
 		PLATFORM_LOCAL_FILE_EXCHANGE_ENABLED: "true",
 		...overrides,
@@ -655,7 +704,7 @@ test("local native metadata default reads the Worker token and owns the port-for
 			...f.env,
 			FAKE_NATIVE_METADATA_ENABLED: "1",
 			FAKE_NATIVE_METADATA_TOKEN_KEY: "runtime-token",
-			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_PORT: "3304",
+			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_PORT: f.nativePort,
 			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_BIND_ADDRESS: f.nativeBindAddress,
 		};
 		const started = run("up", env);
@@ -666,7 +715,9 @@ test("local native metadata default reads the Worker token and owns the port-for
 		);
 		assert.match(
 			await readFile(f.log, "utf8"),
-			/kubectl .* port-forward --address 127\.0\.0\.1 service\/fixture-worker-native-metadata 3305:80/,
+			new RegExp(
+				`kubectl .* port-forward --address 127\\.0\\.0\\.1 service/fixture-worker-native-metadata ${f.forwardPort}:80`,
+			),
 		);
 		assert.match(
 			await readFile(f.log, "utf8"),
@@ -692,7 +743,7 @@ test("local native metadata default reads the Worker token and owns the port-for
 		assert.match(manifest, /addresses: \["172\.18\.0\.44"\]/);
 		assert.equal(
 			(await readFile(f.nativeMetadataRecord, "utf8")).trim(),
-			`http://platform-worker-native-metadata:3304|${join(
+			`http://platform-worker-native-metadata:${f.nativePort}|${join(
 				env.PLATFORM_LOCAL_STATE_DIRECTORY,
 				"agent-infra-verify/native-metadata-worker-token",
 			)}`,
@@ -792,7 +843,7 @@ test("local native metadata forward is restarted after kubectl exits (#2726)", a
 			FAKE_NATIVE_METADATA_ENABLED: "1",
 			FAKE_NATIVE_METADATA_TOKEN_KEY: "runtime-token",
 			FAKE_NATIVE_METADATA_FORWARD_EXITS: "1",
-			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_PORT: "3304",
+			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_PORT: f.nativePort,
 			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_BIND_ADDRESS: f.nativeBindAddress,
 		};
 		const started = run("up", env);
@@ -804,7 +855,10 @@ test("local native metadata forward is restarted after kubectl exits (#2726)", a
 		// 每个连接都会让这个 kubectl 退出；之前退出后再也没有转发，API 一直 503。
 		const connect = () =>
 			new Promise((resolve) => {
-				const socket = createConnection({ host: "127.0.0.1", port: 3305 });
+				const socket = createConnection({
+					host: "127.0.0.1",
+					port: f.forwardPort,
+				});
 				socket.once("connect", () => {
 					socket.destroy();
 					resolve(true);
@@ -819,8 +873,11 @@ test("local native metadata forward is restarted after kubectl exits (#2726)", a
 		}
 		assert.equal(reachable, true, await readFile(f.log, "utf8"));
 		assert.ok(
-			((await readFile(f.log, "utf8")).match(/forward-port=3305/g) ?? [])
-				.length >= 2,
+			(
+				(await readFile(f.log, "utf8")).match(
+					new RegExp(`forward-port=${f.forwardPort}`, "g"),
+				) ?? []
+			).length >= 2,
 			await readFile(f.log, "utf8"),
 		);
 		const supervisor = Number(
@@ -862,7 +919,7 @@ test("local native metadata forward and proxy outlive the caller's process group
 			...f.env,
 			FAKE_NATIVE_METADATA_ENABLED: "1",
 			FAKE_NATIVE_METADATA_TOKEN_KEY: "runtime-token",
-			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_PORT: "3304",
+			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_PORT: f.nativePort,
 			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_BIND_ADDRESS: f.nativeBindAddress,
 		};
 		// 在独立进程组里运行 up；返回后整组终止，模拟终端关闭或执行器清理进程树。
@@ -895,12 +952,12 @@ test("local native metadata forward and proxy outlive the caller's process group
 			});
 		// 之前：转发与代理和调用方同属一个进程组，随整组终止一起退出，API 读 native metadata 失败。
 		assert.equal(
-			await connect("127.0.0.1", 3305),
+			await connect("127.0.0.1", f.forwardPort),
 			true,
 			"the forward must outlive the caller",
 		);
 		assert.equal(
-			await connect(f.nativeBindAddress, 3304),
+			await connect(f.nativeBindAddress, Number(f.nativePort)),
 			true,
 			"the proxy must outlive the caller",
 		);
@@ -919,7 +976,7 @@ test("local native metadata forward and proxy outlive the caller's process group
 		assert.equal(stopped.status, 0, stopped.stderr);
 		assert.throws(() => process.kill(proxyPid, 0), { code: "ESRCH" });
 		assert.equal(
-			await connect("127.0.0.1", 3305),
+			await connect("127.0.0.1", f.forwardPort),
 			false,
 			"stop must reclaim the forward",
 		);
@@ -928,7 +985,11 @@ test("local native metadata forward and proxy outlive the caller's process group
 		await new Promise((resolve, reject) => {
 			probe.once("error", reject);
 			probe.listen(
-				{ host: f.nativeBindAddress, port: 3304, exclusive: true },
+				{
+					host: f.nativeBindAddress,
+					port: Number(f.nativePort),
+					exclusive: true,
+				},
 				resolve,
 			);
 		});
@@ -950,7 +1011,7 @@ test("local native metadata proxy failure reclaims the detached forward and toke
 			FAKE_NATIVE_METADATA_ENABLED: "1",
 			FAKE_NATIVE_METADATA_TOKEN_KEY: "runtime-token",
 			FAKE_NATIVE_METADATA_PROXY_EXITS: "1",
-			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_PORT: "3304",
+			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_PORT: f.nativePort,
 			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_BIND_ADDRESS: f.nativeBindAddress,
 		};
 		const started = run("up", env);
@@ -958,7 +1019,10 @@ test("local native metadata proxy failure reclaims the detached forward and toke
 		assert.match(started.stderr, /Local native metadata host proxy exited/);
 		const connect = () =>
 			new Promise((resolve) => {
-				const socket = createConnection({ host: "127.0.0.1", port: 3305 });
+				const socket = createConnection({
+					host: "127.0.0.1",
+					port: f.forwardPort,
+				});
 				socket.once("connect", () => {
 					socket.destroy();
 					resolve(true);
