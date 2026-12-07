@@ -2800,14 +2800,19 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			try {
 				assertCompactCurrent();
 			} catch {
-				await closeBeforeSend();
-				await this.status(file, command.executionId, "failed");
-				return this.resolve(file, command, {
+				const refusal = result(command, ref, {
 					outcome: "rejected",
 					code: "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
 					message: "Native command was not submitted",
 					retryable: false,
 				});
+				try {
+					// Recovery must see the terminal state and its no-send receipt together.
+					await this.status(file, command.executionId, "failed", refusal);
+					return refusal;
+				} finally {
+					await closeBeforeSend();
+				}
 			}
 			native.send(initialMessage);
 		}
@@ -3114,10 +3119,22 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 		file: DurableJsonFile<Session>,
 		executionId: string,
 		status: RuntimeStatusV1,
+		operationRecord?: RuntimeDriverOperationRecord,
 	) {
 		await file.update((state) => {
 			const turn = state.turns.find((turn) => turn.executionId === executionId);
-			if (!turn || terminal(turn.status)) return;
+			if (!turn || terminal(turn.status)) {
+				if (operationRecord) unavailable();
+				return;
+			}
+			if (operationRecord) {
+				const operation = state.operations.find(
+					(entry) => entry.key === turn.operationKey,
+				);
+				if (operation?.record?.operationId !== operationRecord.operationId)
+					unavailable();
+				operation.record = operationRecord;
+			}
 			state.sequence++;
 			turn.events.push(
 				RuntimeEventV1Schema.parse({

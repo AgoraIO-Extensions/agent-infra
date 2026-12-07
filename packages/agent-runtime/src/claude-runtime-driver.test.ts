@@ -34,6 +34,7 @@ import type {
 	RuntimeNativeMetadataReadContextV1,
 	RuntimeNativeSkillCommandV1,
 } from "./driver.js";
+import { DurableJsonFile } from "./durable-json.js";
 import { DynamicConnectionRefusalV1 } from "./dynamic-connection.js";
 import {
 	type RuntimeFileBridgePortV1,
@@ -204,6 +205,7 @@ it.each([
 	"completed",
 	"revoked-before-send",
 	"revoked-after-admission",
+	"interrupted-after-terminal-write",
 ] as const)(
 	"binds Claude Native V2 compact to the original frozen selection and authority (%s)",
 	async (mode) => {
@@ -299,7 +301,10 @@ it.each([
 				expect(fixture.calls).toHaveLength(callsBefore);
 				return;
 			}
-			if (mode === "revoked-after-admission") {
+			if (
+				mode === "revoked-after-admission" ||
+				mode === "interrupted-after-terminal-write"
+			) {
 				let confirmations = 0;
 				let assertionsAfterConfirmation = 0;
 				const afterAdmission = {
@@ -316,16 +321,58 @@ it.each([
 						},
 					},
 				};
-				await expect(
-					fixture.driver.execute(command, afterAdmission),
-				).resolves.toMatchObject({
+				const refusal = {
 					result: {
 						outcome: "rejected",
 						code: "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
 					},
-				});
+				};
+				if (mode === "interrupted-after-terminal-write") {
+					const update = DurableJsonFile.prototype.update;
+					const spy = vi
+						.spyOn(DurableJsonFile.prototype, "update")
+						.mockImplementation(async function (
+							this: DurableJsonFile<unknown>,
+							...args
+						) {
+							const value = await update.call(this, ...args);
+							const journal = this.read() as {
+								turns?: readonly { executionId: string; status: string }[];
+							};
+							if (
+								journal.turns?.some(
+									(turn) =>
+										turn.executionId === command.executionId &&
+										turn.status === "failed",
+								)
+							)
+								throw new Error(
+									"synthetic interruption after durable terminal write",
+								);
+							return value;
+						});
+					try {
+						await expect(
+							fixture.driver.execute(command, afterAdmission),
+						).rejects.toThrow(
+							"synthetic interruption after durable terminal write",
+						);
+					} finally {
+						spy.mockRestore();
+					}
+				} else {
+					await expect(
+						fixture.driver.execute(command, afterAdmission),
+					).resolves.toMatchObject(refusal);
+				}
 				expect(fixture.calls).toHaveLength(callsBefore);
 				await fixture.restart();
+				await expect(
+					fixture.driver.lookupOperation(command),
+				).resolves.toMatchObject({
+					state: "found",
+					record: refusal,
+				});
 				const next = claudeCommand("after-refused-compact");
 				const resumed = await fixture.driver.execute(next);
 				expect(resumed.nativeSessionRef).toBe(nativeSessionRef);
