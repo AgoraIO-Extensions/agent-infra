@@ -20,16 +20,20 @@ import {
 } from "./dev-agents-patrol-harness.mjs";
 
 // How each adapter method fails in practice: most reads throw, the GitHub
-// status read reports a network error, and `codex queue` returns its error.
+// status read reports a network error, `codex queue` returns its error and a
+// thread goal that cannot be read is null.
 const FAILURES = {
 	status: () => ({ error: "network", detail: "injected" }),
 	queue: () => "codex queue 退出码 1：injected",
+	objective: async () => null,
 };
 
 // A world with something for every kind of finding and wake-up: a person's
 // task for the user and one for an external party, a PR with a conflict and a
 // blocker waiting on it, timed and conditioned blockers, a failing deploy chain,
-// an Issue handed over in §5.3 and one whose claim names an archived session.
+// an Issue handed over in §5.3, one whose claim names an archived session, one
+// owned by an archived session (a takeover) and an event due in round 2 (a
+// wake-up).
 function world() {
 	const recent = Date.now() - HOUR;
 	return {
@@ -39,7 +43,7 @@ function world() {
 			[GONE]: { mtimeMs: recent, archived: true },
 		},
 		// #902 was handed over in §5.3; #906 still names an archived session.
-		issues: { 902: issue(GONE, OTHER), 906: issue(GONE) },
+		issues: { 902: issue(GONE, OTHER), 906: issue(GONE), 907: issue(GONE) },
 		closed: [905],
 		pulls: [
 			agentPull(90, 901, {
@@ -76,12 +80,13 @@ function world() {
 	};
 }
 
-function register(run) {
+function register(run, start) {
 	run.state("own", "901", "--session", OWNER);
 	run.state("own", "902", "--session", OWNER);
 	run.state("own", "903", "--session", OTHER);
 	run.state("own", "905", "--session", OTHER);
 	run.state("own", "906", "--session", OTHER);
+	run.state("own", "907", "--session", GONE);
 	run.state(
 		...["blocker", "open", "human-901", "--agent", "main", "--issue", "901"],
 		...["--who", "user", "--action", "确认一次生产回滚演练"],
@@ -117,7 +122,14 @@ function register(run) {
 	wait("draft-91", "pr:91");
 	wait("open-904", "issue:904");
 	wait("p1-92", "deployed:p1:92");
-	wait("sample-901", "event", "--conclusion", "生产出现符合条件的样本");
+	wait(
+		"sample-901",
+		"event",
+		"--conclusion",
+		"生产出现符合条件的样本",
+		"--check-at",
+		new Date(start + 30_000).toISOString(),
+	);
 	run.stateAs(
 		OWNER,
 		"blocker",
@@ -137,13 +149,18 @@ function observe(run) {
 	const folder = join(run.dir, "notices");
 	return {
 		messages: run.messages.length,
-		queued: run.codex.queued.length,
+		queued: run.codex.queued.map((item) => `${item.session} ${item.message}`),
 		sent: read(join(run.dir, "patrol", "sent.json"), {}),
 		notices: existsSync(folder)
 			? Object.fromEntries(
+					// Each run has its own clock, so delivery times are left out.
 					readdirSync(folder).map((name) => [
 						name,
-						read(join(folder, name), []),
+						read(join(folder, name), []).map(({ key, state, text }) => ({
+							key,
+							state,
+							text,
+						})),
 					]),
 				)
 			: {},
@@ -169,83 +186,103 @@ test("the round tests fake every adapter method the patrol has", async () => {
 	assert.deepEqual(fake, real);
 });
 
-test("any single adapter read that fails for a round sends nothing twice and forgets nothing", async () => {
-	const names = {
-		github: Object.keys(fakeGithub({})),
-		codex: Object.keys(fakeDesktop({})).filter((name) => name !== "queued"),
-	};
-	for (const [side, methods] of Object.entries(names))
-		for (const method of methods) {
-			const run = harness(world());
-			try {
-				register(run);
-				const now = Date.now();
-				const first = await run.round(new Date(now));
-				assert.deepEqual(first.errors, [], `${side}.${method}: first round`);
-				const settled = observe(run);
-				// The world reaches the user and the sessions, so a repeat would show.
-				assert.ok(settled.messages > 0, "the user heard nothing");
-				assert.ok(
-					Object.keys(settled.notices).length > 1,
-					"too few sessions heard",
-				);
-				// Fail one method for one round.
-				const adapter = side === "github" ? run.github : run.codex;
-				const original = adapter[method];
-				adapter[method] =
-					FAILURES[method] ??
-					(() => {
-						throw new Error(`${method} injected failure`);
-					});
-				try {
-					await run.round(new Date(now + 60_000));
-				} catch {
-					// A round may stop altogether; it must still leave nothing behind.
-				}
-				adapter[method] = original;
-				const failed = observe(run);
-				assert.equal(
-					failed.messages,
-					settled.messages,
-					`${side}.${method}: user message`,
-				);
-				assert.equal(
-					failed.queued,
-					settled.queued,
-					`${side}.${method}: wake-up`,
-				);
-				assert.deepEqual(
-					failed.notices,
-					settled.notices,
-					`${side}.${method}: notices`,
-				);
-				assert.deepEqual(
-					failed.blockers,
-					settled.blockers,
-					`${side}.${method}: blockers`,
-				);
-				for (const id of Object.keys(settled.sent))
-					assert.ok(id in failed.sent, `${side}.${method}: forgot ${id}`);
-				// The next healthy round finds nothing new either.
-				await run.round(new Date(now + 120_000));
-				const again = observe(run);
-				assert.equal(
-					again.messages,
-					settled.messages,
-					`${side}.${method}: user message after`,
-				);
-				assert.equal(
-					again.queued,
-					settled.queued,
-					`${side}.${method}: wake-up after`,
-				);
-				assert.deepEqual(
-					again.notices,
-					settled.notices,
-					`${side}.${method}: notices after`,
-				);
-			} finally {
-				run.close();
-			}
+// Three rounds over the same world. `fail` names one adapter method to fail
+// in round 2. Every adapter method call is counted per round.
+async function rounds(fail) {
+	const run = harness(world());
+	const calls = [{}, {}, {}];
+	let round = 0;
+	for (const [side, adapter] of [
+		["github", run.github],
+		["codex", run.codex],
+	])
+		for (const method of Object.keys(adapter)) {
+			if (method === "queued") continue;
+			const healthy = adapter[method];
+			const failing =
+				FAILURES[method] ??
+				(() => {
+					throw new Error(`${method} injected failure`);
+				});
+			adapter[method] = (...args) => {
+				calls[round][`${side}.${method}`] =
+					(calls[round][`${side}.${method}`] ?? 0) + 1;
+				return fail === `${side}.${method}` && round === 1
+					? failing(...args)
+					: healthy(...args);
+			};
 		}
+	try {
+		// Rounds run at the start, a minute later and two minutes later.
+		const start = Date.now();
+		register(run, start);
+		const states = [];
+		for (round = 0; round < 3; round += 1) {
+			try {
+				await run.round(new Date(start + round * 60_000));
+			} catch (error) {
+				// A round may stop altogether, but only the failing one.
+				if (round !== 1) throw error;
+			}
+			states.push(observe(run));
+		}
+		return { states, calls };
+	} finally {
+		run.close();
+	}
+}
+
+test("any single adapter method that fails for a round sends nothing twice and forgets nothing", async () => {
+	const control = await rounds(null);
+	const [settled, , last] = control.states;
+	// The world reaches the user and the sessions, and round 2 wakes a session,
+	// so a repeat or a lost delivery would show.
+	assert.ok(settled.messages > 0, "the user heard nothing");
+	assert.ok(Object.keys(settled.notices).length > 1, "too few sessions heard");
+	assert.equal(
+		last.queued.length,
+		settled.queued.length + 1,
+		"round 2 woke nobody",
+	);
+	const methods = Object.keys(control.calls[1]).sort();
+	assert.deepEqual(
+		methods,
+		[
+			...Object.keys(fakeGithub({})).map((name) => `github.${name}`),
+			...Object.keys(fakeDesktop({}))
+				.filter((name) => name !== "queued")
+				.map((name) => `codex.${name}`),
+		].sort(),
+		"round 2 must reach every adapter method",
+	);
+	for (const method of methods) {
+		const { states, calls } = await rounds(method);
+		const [, failed, after] = states;
+		assert.ok(calls[1][method] > 0, `${method}: the failure was not reached`);
+		// The failing round adds nothing and forgets nothing.
+		assert.equal(failed.messages, settled.messages, `${method}: user message`);
+		assert.deepEqual(failed.notices, settled.notices, `${method}: notices`);
+		assert.deepEqual(failed.blockers, settled.blockers, `${method}: blockers`);
+		for (const id of Object.keys(settled.sent))
+			assert.ok(id in failed.sent, `${method}: forgot ${id}`);
+		// The next healthy round catches up to where no failure would have left
+		// things, without sending anything twice.
+		assert.equal(
+			after.messages,
+			last.messages,
+			`${method}: user message after`,
+		);
+		assert.deepEqual(after.notices, last.notices, `${method}: notices after`);
+		assert.deepEqual(after.queued, last.queued, `${method}: wake-ups after`);
+		assert.deepEqual(
+			after.blockers,
+			last.blockers,
+			`${method}: blockers after`,
+		);
+		assert.deepEqual(
+			Object.keys(after.sent).sort(),
+			Object.keys(last.sent).sort(),
+			`${method}: delivery records after`,
+		);
+	}
 });

@@ -107,3 +107,33 @@ test("an external party's task reaches the user as new, then as a reminder after
 		run.close();
 	}
 });
+
+test("an external party's task registered while a round runs reaches the user once", async () => {
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+	});
+	try {
+		// The round started a few seconds before the task was registered.
+		const started = new Date(Date.now() - 5_000);
+		run.state("own", "104", "--session", OWNER);
+		run.state(
+			...["blocker", "open", "human-104", "--agent", "main", "--issue", "104"],
+			...[
+				"--who",
+				"阿里云 ECI 技术支持",
+				"--action",
+				"回复 unshare 被拒的限制来源",
+			],
+			...["--reason", "external"],
+		);
+		await run.round(started);
+		await run.round(new Date(started.getTime() + 15 * 60_000));
+		assert.deepEqual(run.messages.map(items), [
+			[
+				"- 需要外部方 阿里云 ECI 技术支持：回复 unshare 被拒的限制来源（#104；新登记）。",
+			],
+		]);
+	} finally {
+		run.close();
+	}
+});
