@@ -9584,10 +9584,12 @@ function prepareMergeBaseArtifacts() {
 	const objects = [...new Set(listMergeBaseArtifacts(mergeBase).values())];
 	const missing = missingContractBlobs(objects);
 	if (missing.length > 0) {
-		// Fetch only the baseline blobs needed by the same comparison below.
+		// Fetch the exact blob IDs without commit reachability negotiation, as promisor fetch does.
 		execFileSync(
 			"git",
 			[
+				"-c",
+				"fetch.negotiationAlgorithm=noop",
 				"fetch",
 				"--quiet",
 				"--no-tags",
