@@ -137,14 +137,15 @@ export function isSessionSandboxPolicyCurrentV1(input: {
 	);
 }
 
-/** Caller owns the original outbox lease and Conversation lock; this is not an independent reader. */
+/** Uses the caller's transaction. Dispatch callers hold the original outbox lease and Conversation lock. */
 export async function readSessionSandboxRuntimeState(
 	transaction: Transaction,
 	sandbox: SessionSandboxBindingV1,
 	workerPolicy: SessionSandboxWorkerPolicyV1,
 	originalExecutionRecovery = false,
+	run: <T>(statement: Promise<T>) => Promise<T> = (statement) => statement,
 ): Promise<SessionSandboxRuntimeStateV1 | null> {
-	const [row] = await transaction<
+	const [row] = await run(transaction<
 		{
 			resource_fence: string;
 			runtime_revision: number;
@@ -172,7 +173,7 @@ export async function readSessionSandboxRuntimeState(
 		join platform.workload_reconciliations w on w.agent_id = s.agent_id
 		where s.sandbox_id = ${sandbox.sandboxId} and s.conversation_id = ${sandbox.sessionId}
 			and s.session_generation = ${sandbox.generation}
-	`;
+	`);
 	if (!row) return null;
 	const resourceFence = Number(row.resource_fence);
 	const policy = row.resource_policy;
@@ -180,11 +181,11 @@ export async function readSessionSandboxRuntimeState(
 	// Execution may still require its signed stop/status route. Only persisted
 	// preparation facts survive here; current configuration cannot recreate them.
 	if (row.desired_state === "stopped") {
-		const intents = await transaction<
+		const intents = await run(transaction<
 			{ payload: { lifecycle?: SessionSandboxLifecycleV1 } }[]
 		>`
 			select payload from platform.outbox_items where scope_type = 'conversation'
-				and scope_id = ${sandbox.sessionId} and operation = 'conversation.sandbox.reconcile.v1'`;
+				and scope_id = ${sandbox.sessionId} and operation = 'conversation.sandbox.reconcile.v1'`);
 		const lifecycle =
 			intents.length === 1 ? intents[0]?.payload.lifecycle : null;
 		const source = lifecycle?.source;

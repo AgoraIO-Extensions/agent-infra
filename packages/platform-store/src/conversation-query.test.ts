@@ -1787,6 +1787,90 @@ describe("PostgreSQL native metadata current Runtime target scope", () => {
 				where execution_id='execution-conversation-1'`;
 		}
 	});
+
+	it.each([
+		["Sandbox state", "platform.agent_applications"],
+		["Sandbox outbox", "platform.outbox_items"],
+	] as const)(
+		"cancels Native Runtime target reads blocked on %s",
+		async (stage, relation) => {
+			await seedCurrentRuntimeTargetFixture();
+			const controller = new AbortController();
+			let read: Promise<void> | undefined;
+			try {
+				await client`update platform.session_sandbox_allocations
+					set desired_state='stopped', status='stopped'
+					where conversation_id='conversation-1'`;
+				await client.begin(async (holder) => {
+					await holder`lock table platform.outbox_items in access exclusive mode`;
+					if (stage === "Sandbox state")
+						await holder`lock table platform.agent_applications in access exclusive mode`;
+
+					let result: unknown;
+					read = query
+						.readNativeMetadataRuntimeTargetScopeV1({
+							...request,
+							signal: controller.signal,
+						})
+						.then(
+							(value) => {
+								result = value;
+							},
+							(error: unknown) => {
+								result = error;
+							},
+						);
+					let backend: number | undefined;
+					await expect
+						.poll(async () => {
+							const [row] = await client<{ pid: number }[]>`
+							select pid from pg_locks where locktype = 'relation'
+								and relation = ${relation}::regclass and not granted
+						`;
+							backend = row?.pid;
+							return backend;
+						})
+						.toBeDefined();
+
+					controller.abort();
+					await expect
+						.poll(() => result, { timeout: 2_000 })
+						.toBeInstanceOf(ConversationQueryError);
+					// Both locks are still held in the state case, including the
+					// outbox lock that would block a follow-up statement.
+					await expect
+						.poll(
+							async () =>
+								client`select pid from pg_stat_activity where pid = ${backend ?? -1}`,
+						)
+						.toHaveLength(0);
+				});
+
+				await client`update platform.session_sandbox_allocations
+					set desired_state='running', status='ready'
+					where conversation_id='conversation-1'`;
+				await expect(
+					query.readNativeMetadataRuntimeTargetScopeV1(request),
+				).resolves.toMatchObject({
+					sandboxResource: { status: "ready", desiredState: "running" },
+				});
+			} finally {
+				controller.abort();
+				await read;
+				await client`update platform.session_sandbox_allocations
+					set resource_policy=null, resource_observation=null, status='allocated',
+						desired_state='running', resource_fence=0 where conversation_id='conversation-1'`;
+				await client`update platform.conversations set host_session_ref=null
+					where id='conversation-1'`;
+				await client`update platform.conversation_executions
+					set runtime_submit_protocol=null, original_operation_digest=null,
+						execution_source=null, relay_key_purpose=null, relay_key_subject_id=null,
+						relay_key_id=null, relay_key_version=null, original_submit_host_session_ref=null
+					where execution_id='execution-conversation-1'`;
+			}
+		},
+		10_000,
+	);
 });
 
 describe("PostgreSQL current model-directory dispatch scope", () => {
