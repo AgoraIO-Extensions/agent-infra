@@ -165,8 +165,6 @@ export const connectionManualInstallations = platformSchema.table(
 			mode: "number",
 		}).notNull(),
 		connectionAgentId: varchar("connection_agent_id", { length: 80 }).notNull(),
-		/** Store-only pin and historical boundaries captured with a fresh authorization. */
-		reauthorization: jsonb("reauthorization"),
 		/** Original Execution/Sandbox/Pod/Host facts captured with the intent. */
 		preparation: jsonb("preparation").notNull(),
 		template: jsonb("template"),
@@ -193,6 +191,8 @@ export const connectionManualInstallations = platformSchema.table(
 		/** §13.5.6 dynamic descriptor fixed with the configuration; the first begin binds it. */
 		descriptor: jsonb("descriptor"),
 		descriptorDigest: varchar("descriptor_digest", { length: 64 }),
+		/** Store-only pin and historical boundaries captured with a fresh authorization. */
+		reauthorization: jsonb("reauthorization"),
 	},
 	(table) => [
 		foreignKey({

@@ -5581,9 +5581,9 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 				await client`update platform.connection_installation_authorizations set expires_at=clock_timestamp() where id=${id}`;
 			if (mode === "already closed")
 				await client`update platform.connection_installation_authorizations set status='revoked' where id=${id}`;
-			const target = await admin.readRevocationTarget(id);
-			if (!target) throw new Error("missing original registration");
-			expect(target).toMatchObject({
+			const original = await admin.readRevocationTarget(id);
+			if (!original) throw new Error("missing original registration");
+			expect(original).toMatchObject({
 				command: "prepare",
 				commandId: run.prepare.item.commandId,
 				clientId: null,
@@ -5593,7 +5593,19 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 			await admin.requestRelease(record("overdue-fixture", 1));
 			await admin.sweep();
 			expect((await pinOf("alice"))?.released).toBe(false);
+			const target = await admin.readRevocationTarget(id);
+			if (!target)
+				throw new Error("missing original registration after closure");
+			expect(target).toEqual({
+				...original,
+				authorizationRevision:
+					original.authorizationRevision + (mode === "already closed" ? 0 : 1),
+			});
 			const request = await archiveRequest(target);
+			if (mode !== "already closed")
+				expect(
+					await admin.archiveRevocation({ ...request, target: original }),
+				).toEqual({ outcome: "stale" });
 			expect(
 				await admin.archiveRevocation({
 					...request,
