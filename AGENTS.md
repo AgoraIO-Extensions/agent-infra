@@ -53,7 +53,8 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 
 - 现场 AC 不阻塞 Issue 关闭和依赖，由 Daily 验收会话每天集中验证，见[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
 - 派单显式传 `agent_type`，`fork_turns` 用 `none`；消息只写 Issue 或 PR 链接和要执行的 skill，其余由 Agent 自己读取。
-  Daily 验收会话派 verifier 时另写本轮要验的 AC 编号和环境；做生产冒烟时写「生产 accept 冒烟」，不带 Issue。
+  Daily 验收会话派 verifier 时另写本轮要验的 AC 编号和环境；做生产冒烟时写「生产 accept 冒烟」，不带 Issue。派 releaser 时写
+  「Daily 生产发版 <提交>」或「Daily 排查生产部署链」，不带 Issue。
 - 同一个 Issue 同一时间只由一个主会话负责；跨会话的结论写进 Issue 评论、HLD 或 ADR。
 - 要其他会话做事或知道某件事，用 `node scripts/dev-agents/state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue
   的负责会话，不用 Codex 的会话间消息工具，也不等用户授权。

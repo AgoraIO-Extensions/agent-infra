@@ -22,7 +22,8 @@ node scripts/dev-agents/state.mjs blocker list
 - `queued` 或 `running`：不触发、不取消、不重跑。给在等的 Issue 记一条
   `state.mjs log <issue> "等待 <目标> 下一次部署" --agent releaser`，交回主会话。
 - `chain-failed`：执行 `state.mjs blocker open deploy-<目标> --agent releaser --issue <派你来的 Issue>`；部署链失败由巡检通知派你的主会话。返回 `investigate: false` 说明已有人在查，登记后交回；否则进入第 3 步。
-- 派单是「Daily 生产发版 <提交>」：生产为 `idle` 时进入第 4 步，为该提交发版。部署链失败时按 `chain-failed` 处理，登记卡点不带 `--issue`。
+- 派单是「Daily 生产发版 <提交>」：生产为 `idle` 时进入第 4 步，为该提交发版或续做。派单是「Daily 排查生产部署链」：进入第 3 步。
+  Daily 派单没有 Issue，登记 `deploy-production` 卡点时不带 `--issue`。
 - 生产只在收到「Daily 生产发版」或写明原因的紧急修复（生产故障、安全问题、修复阻塞 Daily 发版的部署链）时部署；其他生产部署请求
   给在等的 Issue 记一条 `state.mjs log <issue> "等 Daily 发版" --agent releaser`，交回主会话。
 - 预览 `idle` 且有未部署的已合入 PR，或生产收到上一条允许的派单：进入第 4 步。
@@ -54,10 +55,13 @@ node scripts/dev-agents/state.mjs blocker list
   一次部署覆盖所有在等的已合入 PR。
 
 - **生产**：开发阶段由你确定版本号。
-  1. 已有发布且镜像同步成功的版本（`queue-status` 的 `images.mirror` 为 `succeeded`）：直接部署。Daily 派来的提交已有 `v*` tag
-     （`git tag --points-at <提交> 'v*'`）时部署该版本，不另打 tag。
-  2. 需要新版本：在 main 的提交上打 `vX.Y.Z` 并推送 tag，等 Publish images 与 Mirror images 成功后再部署。Daily 派来的发版用派单给出的
-     提交，紧急修复用包含修复的 main 最新提交。
+  1. Daily 派来的提交：`git fetch --tags` 后用 `git tag --points-at <提交> 'v*'` 找版本。
+     - 没有 tag：确定版本号，在该提交上打 tag 并推送，交回主会话等镜像。
+     - 有 tag：读该 tag 的发布运行 `gh run list --workflow publish-images.yml --branch <tag> --json databaseId,status,conclusion`，
+       以及标题含该运行编号的同步运行 `gh run list --workflow mirror-images.yml --limit 50 --json displayTitle,status,conclusion`。
+       两者都成功时部署该版本；仍在运行时交回主会话；失败时按第 3 步排查。不用 `queue-status` 的 `images`，它只描述最近一次发布。
+  2. 紧急修复：已有发布且镜像同步成功的版本（`queue-status` 的 `images.mirror` 为 `succeeded`）包含修复时直接部署；否则在包含修复的
+     main 最新提交上打 `vX.Y.Z` 并推送 tag，等 Publish images 与 Mirror images 成功后再部署。
 
   ```bash
   gh workflow run deploy-production.yml -f command=deploy -f version=<vX.Y.Z>

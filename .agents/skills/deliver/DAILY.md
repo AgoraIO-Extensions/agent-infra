@@ -21,15 +21,22 @@
 
 `/deliver daily`：每小时被叫醒一次，按当前状态续做，不重复已完成的步骤。
 
-1. **读状态**：`node deploy/release/queue-status.mjs --target production` 给出生产状态和已部署的源提交。
-   `gh run list --workflow daily-gate.yml --branch main --status success --limit 1 --json displayTitle` 的标题末尾是最近一次成功的
-   Daily Gate 的受测提交，下称当日候选。
-2. **发版**：已部署的源提交不包含当日候选（`git merge-base --is-ancestor <当日候选> <源提交>` 不成立）、状态为 `idle`、且本对话
-   还没为这个候选派过发版时，派 releaser，派单写明「Daily 生产发版 <当日候选>」，然后结束本次。同一个候选只派一次。
-   状态为 `chain-failed` 时，派 releaser 按 release skill 排查，再进入第 4 步。
-3. **等待**：状态为 `queued` 或 `running` 时结束本次，下次唤醒再看。
-4. **验收**：本对话今天已在当前的生产版本上完成过验收轮时结束本次；否则执行下面的验收轮。当天发版失败时，在当前版本上照常验收，
-   并在汇总里写明发版结果。
+1. **读状态**：
+   - 生产是否忙：按[验收轮第 1 步](#验收轮)的命令核对，任一生产写入（deploy、rollback、accept、retirement-apply）进行中或排队即为忙。
+   - 已部署的源提交：`node deploy/release/queue-status.mjs --target production` 的「已部署」，`chain-failed` 也从这里读。最近一次成功的
+     生产写入是 `rollback` 时，改用 [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)的 `status` 运行读到的版本。
+   - 当日候选：`gh run list --workflow daily-gate.yml --branch main --status success --limit 1 --json displayTitle` 标题末尾的提交。
+2. **等待**：生产忙时结束本次，下次唤醒再看。
+3. **发版**：已部署的源提交不包含当日候选（`git merge-base --is-ancestor <当日候选> <源提交>` 不成立）时：
+   - 本对话还没为这个候选派过发版：派 releaser，派单写「Daily 生产发版 <当日候选>」，然后结束本次。
+   - 已派过，这次发版还没有终态：再派 releaser 续做同一派单（等镜像或提交部署），然后结束本次。终态是该版本的生产 deploy 运行结束，
+     或 releaser 交回发版失败的结论。
+   - 已有终态：进入第 4 步。
+   - 状态为 `chain-failed` 时，派 releaser 排查，派单写「Daily 排查生产部署链」，同一个失败运行只派一次，然后进入第 4 步。
+4. **验收**：
+   - 本对话今天还没在当前的生产版本上完成验收轮：执行下面的验收轮。当天发版失败时照常验收，并在汇总里写明发版结果。
+   - 已完成：只续验此前记为未部署、只能在 p1 验证的 AC。p1 已包含所需提交时，按验收轮第 3、5–7 步只处理这些 AC，汇总只报这部分；
+     然后结束本次。
 
 ## 验收轮
 
