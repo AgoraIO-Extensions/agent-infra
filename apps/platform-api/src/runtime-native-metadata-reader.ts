@@ -6,7 +6,9 @@ import {
 	type RuntimeNativeMetadataProofV1,
 	RuntimeNativeMetadataProofV1Schema,
 	type RuntimeNativeMetadataReadRequestV1,
-	RuntimeNativeMetadataReadResponseV1OrV2Schema,
+	RuntimeNativeMetadataReadResultV1Schema,
+	type RuntimeNativeMetadataUnavailableReasonV1,
+	runtimeNativeMetadataReadResultBindingV1,
 	runtimeNativeMetadataRequestSigningPayloadV1,
 } from "@agent-infra/contracts/runtime";
 import { logNativeMetadataHop } from "@agent-infra/native-metadata-transport";
@@ -169,6 +171,7 @@ export function createRuntimeNativeMetadataReaderV1(options: {
 			projectionVersion?: 2,
 		): Promise<
 			| NativeMetadataProjectionV1OrV2
+			| RuntimeNativeMetadataUnavailableReasonV1
 			| typeof NativeMetadataResourceUnavailableV1
 			| null
 		> {
@@ -194,7 +197,7 @@ export function createRuntimeNativeMetadataReaderV1(options: {
 					),
 				);
 				await revalidate();
-				const response = RuntimeNativeMetadataReadResponseV1OrV2Schema.parse(
+				const response = RuntimeNativeMetadataReadResultV1Schema.parse(
 					await requestContext.run(() =>
 						options.transport.read(
 							{ ...binding, proof },
@@ -202,19 +205,19 @@ export function createRuntimeNativeMetadataReaderV1(options: {
 						),
 					),
 				);
-				const { projection: _projection, ...responseBindingInput } = response;
 				const responseBinding =
-					RuntimeNativeMetadataBindingResponseV1Schema.parse(
-						responseBindingInput,
-					);
+					runtimeNativeMetadataReadResultBindingV1(response);
 				if (
 					!sameBinding(binding, responseBinding) ||
-					!projectionMatchesVersion(response.projection, projectionVersion)
+					("projection" in response &&
+						!projectionMatchesVersion(response.projection, projectionVersion))
 				)
 					throw new Error("NATIVE_METADATA_REQUEST_UNAVAILABLE");
 				await revalidate();
 				requestContext.beforeDelivery(revalidate);
-				return response.projection;
+				return "projection" in response
+					? response.projection
+					: response.unavailableReason;
 			} catch {
 				requestContext.close();
 				return null;
@@ -248,6 +251,7 @@ export function createRuntimeNativeMetadataWorkerReaderV1(options: {
 			projectionVersion?: 2,
 		): Promise<
 			| NativeMetadataProjectionV1OrV2
+			| RuntimeNativeMetadataUnavailableReasonV1
 			| typeof NativeMetadataResourceUnavailableV1
 			| null
 		> {
@@ -286,22 +290,26 @@ export function createRuntimeNativeMetadataWorkerReaderV1(options: {
 					...(projectionVersion === 2 ? { projectionVersion: 2 as const } : {}),
 				});
 				step = "gateway";
-				const response = RuntimeNativeMetadataReadResponseV1OrV2Schema.parse(
+				const response = RuntimeNativeMetadataReadResultV1Schema.parse(
 					await requestContext.run((signal) =>
 						options.gateway.read(request, signal),
 					),
 				);
-				const { projection: _projection, ...responseBinding } = response;
+				const responseBinding =
+					runtimeNativeMetadataReadResultBindingV1(response);
 				if (
 					runtimeNativeMetadataRequestSigningPayloadV1(responseBinding) !==
 						runtimeNativeMetadataRequestSigningPayloadV1(binding) ||
-					!projectionMatchesVersion(response.projection, projectionVersion)
+					("projection" in response &&
+						!projectionMatchesVersion(response.projection, projectionVersion))
 				)
 					throw new Error("NATIVE_METADATA_REQUEST_UNAVAILABLE");
 				step = "delivery";
 				await revalidate();
 				requestContext.beforeDelivery(revalidate);
-				return response.projection;
+				return "projection" in response
+					? response.projection
+					: response.unavailableReason;
 			} catch {
 				logNativeMetadataHop(
 					"api.read",

@@ -31,7 +31,8 @@ import type {
 	RuntimeNativeCapabilityTransportV5,
 	RuntimeNativeCapabilityTransportV6,
 	RuntimeNativeMetadataReadRequestV1,
-	RuntimeNativeMetadataReadResponseV1OrV2,
+	RuntimeNativeMetadataReadResultV1,
+	RuntimeNativeMetadataUnavailableReasonV1,
 	RuntimeOperationResponseV1,
 	RuntimeOperationResponseV2,
 	RuntimeOriginalAdmissionScopeV1,
@@ -89,7 +90,7 @@ import {
 	RuntimeNativeCapabilityTransportV5Schema,
 	RuntimeNativeCapabilityTransportV6Schema,
 	RuntimeNativeMetadataReadRequestV1Schema,
-	RuntimeNativeMetadataReadResponseV1OrV2Schema,
+	RuntimeNativeMetadataReadResultV1Schema,
 	RuntimeOperationResponseV5Schema,
 	RuntimeOperationResponseV6Schema,
 	RuntimePinnedExecutionKeyScopeV4Schema,
@@ -3435,7 +3436,7 @@ export class RuntimeHost {
 	async readNativeMetadataV1(
 		value: RuntimeNativeMetadataReadRequestV1,
 		context: RuntimeHostNativeMetadataReadContextV1,
-	): Promise<RuntimeNativeMetadataReadResponseV1OrV2> {
+	): Promise<RuntimeNativeMetadataReadResultV1> {
 		this.requireLegacyHost();
 		const parsed = RuntimeNativeMetadataReadRequestV1Schema.safeParse(value);
 		if (!parsed.success) invalidRequest();
@@ -3512,35 +3513,50 @@ export class RuntimeHost {
 			request.projectionVersion === 2 && request.selector === "commands"
 				? this.options.driver.readNativeMetadataV2
 				: undefined;
-		if (request.projectionVersion === 2 && !readerV2) driverInvalid();
 		const reader = this.options.driver.readNativeMetadataV1;
-		if (!reader && !readerV2) driverInvalid();
-		let projection: unknown;
-		try {
-			projection = await callBoundedNativeMetadataDriver({
-				read: context,
-				work: (): Promise<NativeMetadataProjectionV1OrV2> =>
-					readerV2
-						? readerV2.call(this.options.driver, "commands", context)
-						: reader
-							? reader.call(this.options.driver, request.selector, context)
-							: driverInvalid(),
-			});
-		} catch (error) {
-			if (error instanceof RuntimeHostError && error.httpStatus === 403)
-				nativeMetadataReadDenied();
-			throwSessionRecoveryFailure(error);
-			driverInvalid();
+		let unavailableReason: RuntimeNativeMetadataUnavailableReasonV1 | undefined;
+		let projection: NativeMetadataProjectionV1OrV2 | undefined;
+		if (request.projectionVersion === 2 && !readerV2) {
+			unavailableReason = "projection_unsupported";
+		} else {
+			try {
+				projection = await callBoundedNativeMetadataDriver({
+					read: context,
+					work: (): Promise<NativeMetadataProjectionV1OrV2> =>
+						readerV2
+							? readerV2.call(this.options.driver, "commands", context)
+							: reader
+								? reader.call(this.options.driver, request.selector, context)
+								: driverInvalid(),
+				});
+			} catch (error) {
+				if (error instanceof RuntimeHostError && error.httpStatus === 403)
+					nativeMetadataReadDenied();
+				if (
+					request.selector !== "status" &&
+					error instanceof RuntimeHostError
+				) {
+					if (error.code === "RUNTIME_NATIVE_METADATA_UNSUPPORTED")
+						unavailableReason = "projection_unsupported";
+					if (error.code === "RUNTIME_NATIVE_METADATA_SESSION_NOT_LOADED")
+						unavailableReason = "session_not_loaded";
+				}
+				if (!unavailableReason) {
+					throwSessionRecoveryFailure(error);
+					driverInvalid();
+				}
+			}
 		}
 		const parsedProjection =
 			NativeMetadataProjectionV1OrV2Schema.safeParse(projection);
 		if (
-			!parsedProjection.success ||
-			parsedProjection.data.selector !== request.selector ||
-			(request.projectionVersion === 2
-				? !("projectionVersion" in parsedProjection.data) ||
-					parsedProjection.data.projectionVersion !== 2
-				: "projectionVersion" in parsedProjection.data)
+			!unavailableReason &&
+			(!parsedProjection.success ||
+				parsedProjection.data.selector !== request.selector ||
+				(request.projectionVersion === 2
+					? !("projectionVersion" in parsedProjection.data) ||
+						parsedProjection.data.projectionVersion !== 2
+					: "projectionVersion" in parsedProjection.data))
 		)
 			driverInvalid();
 
@@ -3554,9 +3570,11 @@ export class RuntimeHost {
 			apiRequestSourceRef: _source,
 			...identity
 		} = request;
-		const response = RuntimeNativeMetadataReadResponseV1OrV2Schema.safeParse({
+		const response = RuntimeNativeMetadataReadResultV1Schema.safeParse({
 			...identity,
-			projection: parsedProjection.data,
+			...(unavailableReason
+				? { unavailableReason }
+				: { projection: parsedProjection.data }),
 		});
 		if (!response.success) driverInvalid();
 		return response.data;

@@ -7,7 +7,6 @@ import {
 } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { vi } from "vitest";
 import { ClaudeRuntimeDriver } from "./claude-runtime-driver.js";
 
 export const claudeCommand = (id = "one") => ({
@@ -121,8 +120,11 @@ export function completeClaudeToolUses(
 		response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 	response.end();
 }
-export async function claudeNativeFixture(validateModelActions = false) {
-	const path = await mkdtemp(join(tmpdir(), "claude-native-"));
+export async function claudeNativeFixture(
+	validateModelActions = false,
+	fixturePath?: string,
+) {
+	const path = fixturePath ?? (await mkdtemp(join(tmpdir(), "claude-native-")));
 	const calls: {
 		endpoint: number;
 		headers: IncomingHttpHeaders;
@@ -211,13 +213,18 @@ export async function claudeNativeFixture(validateModelActions = false) {
 					);
 		},
 		async settled(ref: string, executionId: string) {
-			await vi.waitFor(
-				async () => {
-					if ((await driver.getStatus(ref, executionId)) !== "completed")
-						throw new Error("Waiting for completion");
-				},
-				{ timeout: 10000 },
+			const events = await driver.subscribeEvents(
+				ref,
+				executionId,
+				undefined,
+				AbortSignal.timeout(10_000),
 			);
+			for await (const event of events) {
+				if (event.type !== "completed") continue;
+				if (event.payload.status === "completed") return;
+				break;
+			}
+			throw new Error("Waiting for completion");
 		},
 		async restart(
 			config: Parameters<typeof ClaudeRuntimeDriver.open>[0] = protectedOptions,

@@ -178,7 +178,10 @@ import {
 } from "./runtime-file-bridge.js";
 import { RuntimeHost } from "./runtime-host.js";
 import { SANDBOX_FILE_INSTRUCTIONS_V1 } from "./sandbox-file-instructions.js";
-import type { RuntimeFilesystemSkillDirectoryV1 } from "./skill-hub-directory.js";
+import {
+	createFilesystemRuntimeSkillDirectoryV1,
+	type RuntimeFilesystemSkillDirectoryV1,
+} from "./skill-hub-directory.js";
 import { standardMcpDigest } from "./standard-mcp-client.js";
 
 type CancelTurnTestHook = (
@@ -18266,9 +18269,9 @@ describe("installed Codex Skill complete discovery (controlled behavior only)", 
 		await writeFile(join(base, "sha256"), "c".repeat(64));
 		executorFilesystem.deploymentRoot = root;
 		try {
-			await expect(
-				f.driver.discoverNativeSkills(f.read),
-			).resolves.toMatchObject({ capabilities: [] });
+			await expect(f.driver.discoverNativeSkills(f.read)).rejects.toMatchObject(
+				{ code: "RUNTIME_SKILL_SOURCE_CONFLICT" },
+			);
 			expect(
 				f.bridge.requests.filter(
 					({ method }) => method === "skills/extraRoots/set",
@@ -18711,6 +18714,109 @@ describe("installed Codex Skill complete discovery (controlled behavior only)", 
 			expect(invoked).toEqual(discovered);
 		},
 	);
+
+	it("rejects Applied Skill body drift even when Codex reports the same metadata", async () => {
+		const directory = await runtimeDirectory();
+		const root = await realpath(directory);
+		const name = "hub-skill";
+		const targetPath = `.agents/skills/${name}`;
+		const parent = join(root, targetPath);
+		const path = join(parent, "SKILL.md");
+		const body = "# Expected Skill\n";
+		const packageDigest = "d".repeat(64);
+		const skillDirectory = createFilesystemRuntimeSkillDirectoryV1({
+			root,
+			agentId: "agent-1",
+			agentVersion: "version-1",
+			generationId: "f".repeat(64),
+			projections: [
+				{
+					schemaVersion: 1,
+					agentId: "agent-1",
+					agentVersion: "version-1",
+					skillVersion: {
+						schemaVersion: 1,
+						skillId: "skill-1",
+						skillVersionId: "skill-version-1",
+						provider: "skillhub",
+						version: "1.0.0",
+						packageObjectVersion: "object-1",
+						packageDigest,
+						manifestDigest: "e".repeat(64),
+						signatureDigest: "a".repeat(64),
+					},
+					manifest: {
+						schemaVersion: 1,
+						name,
+						version: "1.0.0",
+						entryPath: "SKILL.md",
+						files: [
+							{
+								path: "SKILL.md",
+								sizeBytes: Buffer.byteLength(body),
+								sha256: createHash("sha256").update(body).digest("hex"),
+							},
+						],
+						packageDigest,
+					},
+					targetPath,
+					readOnly: true,
+					grant: {
+						schemaVersion: 1,
+						tools: [],
+						connections: [],
+						fileRoots: [],
+						networkOrigins: [],
+						scripts: false,
+					},
+				},
+			],
+		});
+		const f = await skillDiscoveryFixture(undefined, {
+			skillDirectory,
+			installedSkill: undefined,
+		});
+		const folders = [parent, dirname(parent), join(root, ".agents"), root];
+		await mkdir(parent, { recursive: true });
+		await writeFile(path, body, { mode: 0o444 });
+		for (const folder of folders) await chmod(folder, 0o555);
+		f.bridge.result = {
+			data: [
+				{
+					cwd: join(f.directory, "actual-spawn-workspace"),
+					errors: [],
+					skills: [
+						{
+							name,
+							description: "verified hub skill",
+							path: `/opt/agent-infra-skill-hub/${targetPath}/SKILL.md`,
+							scope: "project",
+							enabled: true,
+							pluginId: null,
+						},
+					],
+				},
+			],
+		};
+		try {
+			await expect(
+				f.driver.readNativeMetadataV1("skills", f.read),
+			).resolves.toMatchObject({
+				capabilities: [{ name }],
+			});
+			await chmod(path, 0o644);
+			await writeFile(path, body.replace("Expected", "Tampered"));
+			await chmod(path, 0o444);
+			await expect(
+				f.driver.readNativeMetadataV1("skills", f.read),
+			).rejects.toMatchObject({
+				code: "RUNTIME_SKILL_DIRECTORY_UNAVAILABLE",
+			});
+		} finally {
+			for (const folder of folders) await chmod(folder, 0o755);
+			await chmod(path, 0o644);
+		}
+	});
 
 	it("merges fixed and Hub roots and rejects same-name overlap", async () => {
 		const hubEntry = {

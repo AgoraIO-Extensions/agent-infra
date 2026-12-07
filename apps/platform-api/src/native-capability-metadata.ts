@@ -239,6 +239,8 @@ export function createNativeCapabilityMetadataRevalidationV1(options: {
 				if (
 					!commands ||
 					!skills ||
+					typeof commands === "string" ||
+					typeof skills === "string" ||
 					commands === NativeMetadataResourceUnavailableV1 ||
 					skills === NativeMetadataResourceUnavailableV1
 				)

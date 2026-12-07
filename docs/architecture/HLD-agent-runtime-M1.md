@@ -306,6 +306,12 @@ Codex Driver 把补充指令映射为固定版本 app-server 的 [`turn/steer`](
 
 - 只读能力沿原 Session 的受限查询返回投影，不创建 Session/Turn、不恢复业务、不改变平台任务状态。未装载、不可用或无法核实分别返回，不能把 `notLoaded` 当作原任务已停止；当前读取权限失效时不返回结果。
 
+目录读取的内部拒绝结果只包含原响应绑定与有限原因 `projection_unsupported` 或 `session_not_loaded`。
+Host 先核对证明和原会话绑定。明确缺少所请求的投影 reader 时可返回前者。只有原 Driver
+明确确认该原会话未装载才能返回后者，普通过程错误与无法核实的状态沿用现有不可用。
+原因与成功投影共用 Host 最终复核、Worker 回读绑定和当前确认、API 交付前复核。
+公开响应映射见 [工程 Spec §11.4](SPEC-agent-infra-M1-engineering-architecture.md#114-原生命令与已安装-skill-边界)。
+
 metadata-only concrete context 保留原同步护栏，新增显式异步当前确认：
 
 ```ts
@@ -363,8 +369,21 @@ finalizer 不得返回 Promise/thenable、执行工具/模型/业务或写持久
 | --- | --- | --- |
 | Codex `0.153.0`，官方 commit `41e22fee981a63b3698df7ed36bad393cda24715` | [app-server](https://github.com/openai/codex/blob/41e22fee981a63b3698df7ed36bad393cda24715/codex-rs/app-server/README.md)：`skills/extraRoots/set`、`skills/list`、`skills/changed`；`turn/start` 的结构化 `skill` 输入；`thread/read` 只读查询；`thread/compact/start` 原生压缩 | 优先路径见下文。没有把 CLI 斜杠清单当作通用命令 API。压缩参数只有 threadId，须证明原 Session 模型/Key 与本次冻结选择一致及现有屏障有效；否则拒绝压缩，交公共执行 owner 保留具体缺口 |
 | Claude 官方 `@anthropic-ai/claude-agent-sdk@0.3.246` | [固定发行类型](https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.246/sdk.d.ts) 的 `supportedCommands()`/`SlashCommand`；[官方 SDK 说明](https://code.claude.com/docs/en/agent-sdk/skills) 的命令提示及 `.claude/skills/<name>/SKILL.md` 原生加载 | 当前 Driver 传入 `settingSources: []`，隔离 HOME/config 并显式指定 `additionalDirectories`。项目说明加载存在缺口。正式配置须按 SDK 的项目来源从当前会话的项目目录或该 Agent 已绑定的只读文件加载说明，并验证其他主体的配置与凭据隔离。无 Host 验证的 Applied root 时仍开放固定会话控制类命令（至少 `/compact`），但把其余 `supportedCommands()` 条目按 Skill 处理并不投影为命令；仅在 root 及其只读 Skill 文件通过当前目录校验后，才开放 Applied Skill，且同名条目不重复投影。逐项验证 `/compact`/Skill 与终态，不继承个人配置；`argumentHint` 不是参数 Schema，文档新行为须对照固定 SDK |
-| OpenCode 官方 `1.18.30`，commit `3104c1428ec91f809e5ab86631300de41eb6952e`；ACP SDK `1.4.0` | [固定 ACP service](https://github.com/anomalyco/opencode/blob/3104c1428ec91f809e5ab86631300de41eb6952e/packages/opencode/src/acp/service.ts) 的 `available_commands_update` 合并命令/Skill；`session/prompt` 解析已知名称后调用原生 `session.command`，`compact` 使用原生 summarize | 原生目录含 Skill，但 ACP 展示未必携带完整来源/版本，须由受控装配核对。未知名称必须在平台拒绝；命令、Skill 真实 I/O 仍受 [Spec §10.13](SPEC-agent-infra-M1-engineering-architecture.md#1013-opencode-原生工具回执与来源) 与 [§10.14](SPEC-agent-infra-M1-engineering-architecture.md#1014-标准模板-session-sandbox-原生工具) 约束，目录通知不证明工具事实/执行屏障通过 |
-| Pi 官方 `@earendil-works/pi-coding-agent@0.86.0`，commit `ecac0a9c4edad3dac5d9f8b40e0c7db7a56471fc` | [固定 RPC 文档](https://github.com/earendil-works/pi/blob/ecac0a9c4edad3dac5d9f8b40e0c7db7a56471fc/packages/coding-agent/docs/rpc.md)：`get_commands` 返回来源；`prompt` 展开 `/skill:name`；`compact` 是独立 RPC。TUI-only 命令不在此目录 | 该版本的受控装配传入 `--no-skills`。有已验证 Hub Skill 时按受控绝对路径追加 `--skill <path>`，并把 `enableSkillCommands` 设为 `true`；没有 Skill 时保持单独的 `--no-skills`。后续验证受控 Skill 根及实际展开；不开放任意 extension/包安装，不以 RPC response 或低层 `agent_end` 代替完整终态 |
+| OpenCode 官方 `1.19.6`，commit `f4e363c8295fa90a03dddc451882fffe8fbce357`；ACP SDK `1.4.0` | [固定 ACP service](https://github.com/anomalyco/opencode/blob/f4e363c8295fa90a03dddc451882fffe8fbce357/packages/opencode/src/acp/service.ts) 的 `available_commands_update` 合并命令/Skill；`session/prompt` 解析已知名称后调用原生 `session.command`，`compact` 使用原生 summarize | 原生目录含 Skill，但 ACP 展示未必携带完整来源/版本，须由受控装配核对。未知名称必须在平台拒绝；命令、Skill 真实 I/O 仍受 [Spec §10.13](SPEC-agent-infra-M1-engineering-architecture.md#1013-opencode-原生工具回执与来源) 与 [§10.14](SPEC-agent-infra-M1-engineering-architecture.md#1014-标准模板-session-sandbox-原生工具) 约束，目录通知不证明工具事实/执行屏障通过 |
+| Pi 官方 `@earendil-works/pi-coding-agent@0.99.0`，commit `4b060d3a98618019adb9985d517516c8e99a2bbe` | [固定 RPC 文档](https://cdn.jsdelivr.net/npm/@earendil-works/pi-coding-agent@0.99.0/docs/rpc.md)：`get_commands` 返回来源；`prompt` 展开 `/skill:name`；`compact` 是独立 RPC。TUI-only 命令不在此目录 | 该版本的受控装配传入 `--no-skills`。有已验证 Hub Skill 时按受控绝对路径追加 `--skill <path>`，并把 `enableSkillCommands` 设为 `true`；没有 Skill 时保持单独的 `--no-skills`。后续验证受控 Skill 根及实际展开；不开放任意 extension/包安装，不以 RPC response 或低层 `agent_end` 代替完整终态 |
+
+上表列的是固定发行物的公开能力。未显式选用 Paseo 的原生默认装配，从 Web 的 V2 命令目录读取如下。
+
+| 默认 Driver | Web V2 可调用能力 | 受限原因 |
+| --- | --- | --- |
+| Codex app-server | `thread/read`（查看原生会话状态）、`thread/compact/start`（压缩） | 原线程未装载时，目录说明压缩不可用，保留只读状态查询。已装载时按执行授权与原 Session 的模型配置复核 |
+| Claude Native | `compact`（有状态，无参数） | 只接受原 SDK 发现的条目。复用 V6 冻结的模型选择和 Key，经已授权的原会话 resume 发送 SDK 原生命令。缺少逐次模型授权时显示协议限制 |
+| OpenCode ACP | 无 V2 命令 | ACP 有命令目录通知和原生调用路径，默认 Driver 尚缺 V2 目录及受限操作映射。Paseo 的 `review` 映射独立保留 |
+| Pi RPC | 无 V2 命令 | `get_commands` 发现扩展、模板与 Skill，`compact` 是独立 RPC。默认 Driver 尚缺 V2 目录及有状态准入。Paseo 的仅展示发现独立保留 |
+
+两种尚未接入 V2 的默认协议继续使用相同原会话，Web 显示协议限制。Skill Hub 目录另外读取。
+Worker 冻结装配的 Hub 绑定为空且该原生会话仍可读取时，Hub 投影明确为空。非空绑定仍校验
+Applied 与受控挂载，Agent 自有来源维持 §7.1.1 的独立绑定。
 
 Codex 的首个只读原生命令定义为“查看原生会话状态”：目录显式绑定 `thread/read`，不假称 CLI `/status`。Driver 只用当前 Conversation 已持久绑定的 threadId，禁用历史正文投影，只返回映射后的状态及读取时间；原生未装载不触发 resume。它证明真实原生查询闭环，不代替产生 Turn 的命令验收。
 
@@ -377,6 +396,9 @@ Codex 的首个只读原生命令定义为“查看原生会话状态”：目�
 不发布完成；模型请求和原生内部 retry 的事实、授权与 unknown 处理沿 §8.5.2。
 旧 Host/Driver 只支持状态查询时继续明确表示压缩不可用；上述合同及真实调用未验收前，
 不能仅因官方存在该方法就把压缩列入可用命令目录。
+
+Claude Native V2 `/compact` 在同一已绑定的 SDK Query 中确认手动 `compact_boundary` 和成功终态后记录完成。
+SDK 明确报告历史不足时记录失败；只有通用成功结果时保留 unknown。
 
 有状态命令的公开 Invocation V3、持久计划 V2、Native V6 及 Key restore 版本边界统一见
 [工程 Spec §11.4.1](SPEC-agent-infra-M1-engineering-architecture.md#1141-有状态原生命令)。

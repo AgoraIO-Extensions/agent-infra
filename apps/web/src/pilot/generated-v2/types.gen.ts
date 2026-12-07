@@ -8592,6 +8592,10 @@ export type ReadConversationNativeMetadataV1Errors = {
      */
     404: PilotProtocolErrorV1;
     /**
+     * Original Session or projection is unavailable
+     */
+    409: PilotProtocolErrorV1;
+    /**
      * Native metadata is unavailable
      */
     503: PilotProtocolErrorV1;
