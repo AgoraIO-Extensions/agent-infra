@@ -1,16 +1,23 @@
+// @vitest-environment node
+
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { FileRuntimeStore, RuntimeHost } from "@agent-infra/agent-runtime";
 import { expect, it } from "vitest";
 import {
 	signV3Fixture,
 	submitV3Fixture,
 	verifyRuntimeV2Fixture,
-} from "../../../packages/agent-runtime/src/grant-v2-fixture.test-support.js";
-import { PiRuntimeDriver } from "../../../packages/agent-runtime/src/pi-runtime-driver.js";
-import { readCatalogAnchorFixture } from "./native-catalog-anchor.test-support.js";
+} from "../../../../../packages/agent-runtime/src/grant-v2-fixture.test-support.js";
+import {
+	FileRuntimeStore,
+	RuntimeHost,
+} from "../../../../../packages/agent-runtime/src/index.js";
+import { PiRuntimeDriver } from "../../../../../packages/agent-runtime/src/pi-runtime-driver.js";
+import { readCatalogAnchorFixture } from "../../../../platform-api/src/native-catalog-anchor.test-support.js";
+import { createClient } from "../../pilot/generated-v2/client/index.js";
+import { readConversationNativeMetadataV1 } from "../../pilot/generated-v2/sdk.gen.js";
 
 it("carries the Web command projection to the original default Pi RPC Host and keeps its empty Hub directory", async () => {
 	const path = await mkdtemp(join(tmpdir(), "pi-catalog-anchor-"));
@@ -35,7 +42,7 @@ it("carries the Web command projection to the original default Pi RPC Host and k
 				args: [
 					fileURLToPath(
 						new URL(
-							"../../../packages/agent-runtime/src/pi-peer.test-support.mjs",
+							"../../../../../packages/agent-runtime/src/pi-peer.test-support.mjs",
 							import.meta.url,
 						),
 					),
@@ -88,23 +95,47 @@ it("carries the Web command projection to the original default Pi RPC Host and k
 				}),
 			},
 		};
-		const commands = await readCatalogAnchorFixture({
-			...input,
-			selector: "commands",
-		});
-		expect(commands.response?.status).toBe(409);
-		expect(commands.error).toMatchObject({
+		const readCatalog = (selector: "commands" | "skills") =>
+			readCatalogAnchorFixture({
+				...input,
+				selector,
+				async readFromWeb(fetcher) {
+					let response: Response | undefined;
+					await readConversationNativeMetadataV1({
+						client: createClient({
+							baseUrl: "http://anchor.invalid",
+							fetch: async (request, init) => {
+								const result = await fetcher(request, init);
+								response = result.clone();
+								return result;
+							},
+						}),
+						path: {
+							conversationId: input.conversationId,
+							executionId: input.executionId,
+						},
+						query: {
+							selector,
+							...(selector === "commands"
+								? { projectionVersion: 2, includeDiscoveredCommands: "true" }
+								: {}),
+						},
+					});
+					if (!response) throw new Error("Missing native metadata response");
+					return response;
+				},
+			});
+		const commands = await readCatalog("commands");
+		expect(commands.status).toBe(409);
+		expect(await commands.json()).toMatchObject({
 			code: "ACTION_UNAVAILABLE",
 			message:
 				"The original Session protocol does not support this catalog projection.",
 			retryable: false,
 		});
-		const skills = await readCatalogAnchorFixture({
-			...input,
-			selector: "skills",
-		});
-		expect(skills.response?.status).toBe(200);
-		expect(skills.data).toMatchObject({
+		const skills = await readCatalog("skills");
+		expect(skills.status).toBe(200);
+		expect(await skills.json()).toMatchObject({
 			selector: "skills",
 			capabilities: [],
 		});

@@ -10,8 +10,6 @@ import {
 import { createRuntimeNativeMetadataProofVerifierV1 } from "../../agent-runtime-host/src/native-metadata-proof.js";
 import { createWorkerRuntimeNativeMetadataGatewayV1 } from "../../platform-worker/src/runtime-native-metadata-gateway.js";
 import { createWorkerRuntimeNativeMetadataProofIssuerV1 } from "../../platform-worker/src/runtime-native-metadata-proof.js";
-import { createClient } from "../../web/src/pilot/generated-v2/client/index.js";
-import { readConversationNativeMetadataV1 } from "../../web/src/pilot/generated-v2/sdk.gen.js";
 import { registerNativeMetadataRoutes } from "./http/native-metadata-routes.js";
 import {
 	createRuntimeNativeMetadataCurrentCheckerV1,
@@ -42,6 +40,7 @@ export async function readCatalogAnchorFixture(input: {
 	userId: string;
 	selector: "commands" | "skills";
 	sandboxPolicy: SessionSandboxPolicyV1;
+	readFromWeb?: (fetcher: typeof fetch) => Promise<Response>;
 }) {
 	const registry = createRuntimeNativeMetadataRequestRegistryV1();
 	const identity = {
@@ -157,22 +156,15 @@ export async function readCatalogAnchorFixture(input: {
 		reader,
 	});
 	try {
-		return await readConversationNativeMetadataV1({
-			client: createClient({
-				baseUrl: "http://anchor.invalid",
-				fetch: async (input, init) => app.fetch(new Request(input, init)),
-			}),
-			path: {
-				conversationId: input.conversationId,
-				executionId: input.executionId,
-			},
-			query: {
-				selector: input.selector,
-				...(input.selector === "commands"
-					? { projectionVersion: 2, includeDiscoveredCommands: "true" }
-					: {}),
-			},
-		});
+		if (input.readFromWeb)
+			return await input.readFromWeb(async (request, init) =>
+				app.fetch(new Request(request, init)),
+			);
+		return await app.fetch(
+			new Request(
+				`http://anchor.invalid/api/v2/conversations/${input.conversationId}/executions/${input.executionId}/native-metadata?selector=${input.selector}${input.selector === "commands" ? "&projectionVersion=2" : ""}`,
+			),
+		);
 	} finally {
 		registry.clear();
 	}
