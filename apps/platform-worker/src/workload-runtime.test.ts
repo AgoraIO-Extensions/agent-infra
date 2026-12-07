@@ -8656,6 +8656,7 @@ it.each([
 					: {}),
 				policy: {
 					...workloadTestPolicy,
+					...(!ownerSecrets && { codexContainerBoundaryEnabled: true }),
 					workspaceSnapshotEgress: [
 						{
 							destination: {
@@ -8784,6 +8785,38 @@ it.each([
 		await receive(claim, signal);
 		const pod = await api.client.read<V1Pod>("Pod", sandbox.resourceName);
 		assert(pod?.metadata);
+		if (!ownerSecrets) {
+			const environment = pod.spec?.containers.find(
+				({ name }) => name === "runtime",
+			)?.env;
+			const scope = `${sandbox.agentId}:${sandbox.sessionId}`;
+			expect(environment).toContainEqual({
+				name: "AGENT_INFRA_RUNTIME_ISOLATION_MODE",
+				value: "container-boundary",
+			});
+			expect(environment).toContainEqual({
+				name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE",
+				value: scope,
+			});
+			const reference = environment?.find(
+				({ name }) =>
+					name === "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION",
+			)?.valueFrom?.secretKeyRef;
+			assert(reference?.name === sandbox.resourceName);
+			const secret = await api.client.read<V1Secret>("Secret", reference.name);
+			expect(secret?.data?.[reference.key]).toBe(
+				Buffer.from(
+					containerBoundaryAttestationV1(
+						sessionSandboxServiceTokenV1(
+							serviceToken,
+							policy.namespace,
+							sandbox.sandboxId,
+						),
+						scope,
+					),
+				).toString("base64"),
+			);
+		}
 		pod.status = {
 			phase: "Running",
 			conditions: [{ type: "Ready", status: "True" }],
