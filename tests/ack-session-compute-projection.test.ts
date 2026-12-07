@@ -130,15 +130,20 @@ test("each Ready API is contacted on 8444 with the fixed service certificate", a
 			}
 			const sha = createHash("sha256");
 			for await (const chunk of incoming) sha.update(chunk);
+			// Advance on every read to exercise a millisecond boundary within this response.
+			let time = Date.now();
+			const now = () => time++;
+			const observed = now();
+			const observedAt = new Date(observed).toISOString();
 			outgoing.writeHead(address === "::1" ? status : 200).end(
 				JSON.stringify({
 					schemaVersion: 1,
 					requestSha256: sha.digest("hex"),
 					configurationSha256: "1".repeat(64),
 					observationSha256: "2".repeat(64),
-					observedAt: new Date().toISOString(),
-					writerObservedFrom: new Date(Date.now() - 1).toISOString(),
-					writerObservedThrough: new Date().toISOString(),
+					observedAt,
+					writerObservedFrom: new Date(observed - 1).toISOString(),
+					writerObservedThrough: observedAt,
 					bindings: [
 						{
 							...bindings[0],
