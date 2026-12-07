@@ -272,6 +272,33 @@ test("an Issue claimed in the last 30 minutes is left out of a takeover, and cla
 		racing.close();
 	}
 
+	// A listed request whose thread is not open yet goes back to waiting when
+	// the next round cannot read the Issues, so the heartbeat does not open it
+	// after the user's session has taken the Issue over.
+	const listed = world();
+	const handed = harness(listed);
+	try {
+		handed.state("own", "210", "--session", GONE);
+		await handed.round(minutes(0));
+		await handed.round(minutes(31));
+		assert.deepEqual(Object.keys(handed.takeover()), [GONE]);
+		listed.issues[210] = claimedBy(OWNER, minutes(33));
+		handed.state("own", "210", "--session", OWNER, "--force");
+		const read = handed.github.issues;
+		handed.github.issues = () => {
+			throw new Error("Issue 读取失败：timeout");
+		};
+		await handed.round(minutes(46));
+		assert.deepEqual(handed.takeover(), {});
+		assert.deepEqual(Object.keys(waiting(handed)), [GONE]);
+		handed.github.issues = read;
+		await handed.round(minutes(61));
+		assert.deepEqual(handed.takeover(), {});
+		assert.deepEqual(waiting(handed), {});
+	} finally {
+		handed.close();
+	}
+
 	// Without the second read nothing new is listed this round.
 	const failing = harness(world());
 	try {

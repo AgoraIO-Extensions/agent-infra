@@ -46,6 +46,7 @@ import {
 	codexQueue,
 	codexSessions,
 	LEASE_HOURS,
+	lastTurnAt,
 	listBlockers,
 	markBlocked,
 	readLeases,
@@ -1481,6 +1482,7 @@ export function codexDesktopAdapter() {
 	return {
 		sessions: () => codexSessions(home),
 		blocked: (path) => sessionBlocked(path),
+		turnAt: (path) => lastTurnAt(path),
 		objective: (id) => threadObjective(home, id),
 		cliPath: () => launchdCodexCliPath(),
 		freeBytes: (path) => {
@@ -1628,7 +1630,7 @@ export async function patrol({
 			...Object.values(cache).map((item) => item?.session),
 			...[...(claims?.values() ?? [])].map((item) => item.claim),
 		]);
-		markBlocked(snapshot.sessions, owning, codex.blocked);
+		markBlocked(snapshot.sessions, owning, codex.blocked, codex.turnAt);
 		// With the Issues read, routing uses only open Issues and their §5.3
 		// owners; without them, the cache as it is.
 		const reconciled = claims ? reconcileOwners(cache, claims, status) : null;
@@ -1671,7 +1673,9 @@ export async function patrol({
 		}
 		if (!takeover) {
 			// Keep the requests already in progress so a failed read neither
-			// completes them nor sends their findings to a human.
+			// completes them nor sends their findings to a human. A request whose
+			// thread is not open yet goes back to waiting: without this round's
+			// claims nothing confirms its Issues are still the lost session's.
 			let previous = {};
 			try {
 				previous = readTakeovers();
@@ -1681,6 +1685,11 @@ export async function patrol({
 			snapshot.takingOver = new Set(
 				pendingTakeovers(previous).map((item) => item.session),
 			);
+			if (!dryRun && Object.keys(previous).length > 0) {
+				const { ready, waiting } = splitTakeovers(previous, now, null);
+				writeJson(takeoverPath, ready);
+				writeJson(waitingPath, waiting);
+			}
 		}
 		const outcome = evaluate(snapshot, now);
 		if (reconciled) {

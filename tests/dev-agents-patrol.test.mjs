@@ -950,13 +950,19 @@ test("a session is active while its hooks renew its lease, and idle two hours af
 		const at = (hours) => new Date(now.getTime() + hours * 3_600_000);
 		const rollout = (id) =>
 			join(day, `rollout-2026-12-07T00-00-00-${id}.jsonl`);
-		for (const [id, hours] of [
-			[OLD, -12],
-			[NEW, 0],
-		]) {
-			writeFileSync(rollout(id), "{}\n");
-			utimesSync(rollout(id), at(hours), at(hours));
-		}
+		const turnEvent = (type, when) =>
+			JSON.stringify({
+				timestamp: when.toISOString(),
+				type: "event_msg",
+				payload: { type },
+			});
+		writeFileSync(
+			rollout(OLD),
+			`${turnEvent("task_started", at(-12.5))}\n${turnEvent("task_complete", at(-12))}\n`,
+		);
+		utimesSync(rollout(OLD), at(-12), at(-12));
+		writeFileSync(rollout(NEW), "{}\n");
+		utimesSync(rollout(NEW), at(0), at(0));
 		writeFileSync(
 			join(state, "owners.json"),
 			JSON.stringify({ 4425: { session: OLD }, 4539: { session: NEW } }),
@@ -965,6 +971,10 @@ test("a session is active while its hooks renew its lease, and idle two hours af
 			ownerStatus(issue, { dir: state, home, now: when }).status;
 		// 2026-12-07 00:10Z: the owner of #4425 had not run a turn for 12 hours
 		// but its rollout was under a day old, so a new session deferred to it.
+		assert.equal(status(4425, now), "idle");
+		// Before any lease exists, a queued message that writes its rollout
+		// still leaves it idle: its last turn event is 12 hours old.
+		utimesSync(rollout(OLD), at(0), at(0));
 		assert.equal(status(4425, now), "idle");
 		// Notices do not renew its lease.
 		addNotice(OLD, { key: "n", state: "x", text: "状态" }, { dir: state, now });

@@ -302,9 +302,13 @@ export function sessionStatus(id, sessions, now = new Date()) {
 	// Once any session holds a lease, a Codex thread is judged by its own
 	// lease only (`null`: it has none), so a queued message that writes its
 	// rollout does not make it active. Without any lease yet (hooks not
-	// installed or not run since leases came in), the newest rollout write.
-	if (entry.renewedAt === undefined)
-		return fresh(entry.mtimeMs) ? "active" : "idle";
+	// installed or not run since leases came in), the time of its last turn
+	// event in the rollout, which a queued message does not write; the newest
+	// rollout write only when that could not be read.
+	if (entry.renewedAt === undefined) {
+		const turn = Number.isFinite(entry.turnAt) ? entry.turnAt : entry.mtimeMs;
+		return fresh(turn) ? "active" : "idle";
+	}
 	const renewed = Date.parse(entry.renewedAt ?? "");
 	return !Number.isNaN(renewed) && fresh(renewed) ? "active" : "idle";
 }
@@ -369,7 +373,12 @@ export function readOwners({ dir = stateDir() } = {}) {
 
 // markBlocked() records on each listed session's rollout entry whether the
 // service has blocked it; a rollout that cannot be read counts as not blocked.
-export function markBlocked(sessions, ids, blocked = sessionBlocked) {
+export function markBlocked(
+	sessions,
+	ids,
+	blocked = sessionBlocked,
+	turnAt = lastTurnAt,
+) {
 	for (const id of ids) {
 		const entry = sessions.get(id);
 		if (!entry || entry.archived || entry.blocked !== undefined) continue;
@@ -378,8 +387,33 @@ export function markBlocked(sessions, ids, blocked = sessionBlocked) {
 		} catch {
 			entry.blocked = false;
 		}
+		try {
+			entry.turnAt = turnAt(entry.path);
+		} catch {
+			// Unreadable: the status falls back to the newest rollout write.
+		}
 	}
 	return sessions;
+}
+
+// lastTurnAt() is the time of the last turn event (start, completion or
+// abort) at the end of a rollout, or undefined when the tail has none.
+export function lastTurnAt(path, read = tail) {
+	if (!path?.endsWith(".jsonl")) return undefined;
+	const lines = read(path).split("\n");
+	for (let index = lines.length - 1; index >= 0; index -= 1) {
+		const line = lines[index];
+		if (!/"(task_started|task_complete|turn_aborted)"/.test(line)) continue;
+		try {
+			const record = JSON.parse(line);
+			if (record.type !== "event_msg") continue;
+			const at = Date.parse(record.timestamp ?? "");
+			if (Number.isFinite(at)) return at;
+		} catch {
+			// A line cut at the start of the tail or not an event.
+		}
+	}
+	return undefined;
 }
 
 // ownedBy() lists the Issues the cache records for a session.
