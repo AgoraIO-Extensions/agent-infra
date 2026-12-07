@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, randomInt } from "node:crypto";
 import { once } from "node:events";
 import {
 	existsSync,
@@ -23,7 +23,6 @@ import {
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
 import { readQualificationScope } from "../deploy/ack/isolated-recovery-qualification.ts";
-import { preflightLocalPort } from "../deploy/ack/template-model-preflight.mjs";
 import {
 	fixtureAdmissionDenial,
 	fixtureAdmits,
@@ -1274,10 +1273,20 @@ test("the protected maintenance entry distinguishes a recovery candidate from th
 	assert.deepEqual(fixture.writes, []);
 });
 
-async function availableFixtureForwardPort(preferred = preflightLocalPort()) {
-	for (let offset = 0; offset < 1000; offset++) {
-		const port = 35000 + ((preferred - 35000 + offset) % 1000);
-		const probe = createServer();
+const firstPreflightPort = 35_000;
+const preflightPortCount = 1_000;
+
+async function availableFixtureForwardPort(
+	preferred = randomInt(
+		firstPreflightPort,
+		firstPreflightPort + preflightPortCount,
+	),
+) {
+	for (let offset = 0; offset < preflightPortCount; offset++) {
+		const port =
+			firstPreflightPort +
+			((preferred - firstPreflightPort + offset) % preflightPortCount);
+		const probe = createServer((socket) => socket.destroy());
 		probe.listen(port, "127.0.0.1");
 		try {
 			await once(probe, "listening");
@@ -1292,7 +1301,14 @@ async function availableFixtureForwardPort(preferred = preflightLocalPort()) {
 	throw new Error("FIXTURE_NO_AVAILABLE_FORWARD_PORT");
 }
 
-test("the maintenance fixture skips occupied IPv4 ports and releases its probe", async (t) => {
+test("the maintenance fixture ignores inherited ports, skips occupied IPv4 ports and releases its probe", async (t) => {
+	const inheritedPort = process.env.AGENT_INFRA_PREFLIGHT_PORT;
+	process.env.AGENT_INFRA_PREFLIGHT_PORT = "invalid";
+	t.after(() => {
+		if (inheritedPort === undefined)
+			delete process.env.AGENT_INFRA_PREFLIGHT_PORT;
+		else process.env.AGENT_INFRA_PREFLIGHT_PORT = inheritedPort;
+	});
 	const preferred = await availableFixtureForwardPort();
 	const occupied = createServer();
 	t.after(() => new Promise((resolve) => occupied.close(resolve)));
@@ -1382,7 +1398,6 @@ for (const mode of [
 			t.skip("kubectl is unavailable");
 			return;
 		}
-		const forwardPort = await availableFixtureForwardPort();
 		const owner = "93a7edb2-f14a-488a-a214-a775c5dd2888";
 		const scope = {
 			schemaVersion: 1,
@@ -1496,7 +1511,7 @@ for (const mode of [
 		)
 			t.mock.method(Date, "now", () => clock ?? actualNow());
 		const recoveryWindow = {
-			forwardPort,
+			forwardPort: await availableFixtureForwardPort(),
 			scope,
 			mode,
 			run:
