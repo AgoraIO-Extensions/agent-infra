@@ -74,12 +74,11 @@ const apply: SessionRecoveryRequestV1 = {
 	phase: "apply",
 	finalPlanSha256,
 };
-const future = () => new Date(Date.now() + 60_000).toISOString();
 const historical = () => ({
 	...binding,
 	releaseReceiptSha256: "b".repeat(64),
 	capacityEvidenceSha256: "c".repeat(64),
-	capacityExpiresAt: future(),
+	templateAdoptionSha256: "e".repeat(64),
 });
 const baseReadback = () =>
 	({

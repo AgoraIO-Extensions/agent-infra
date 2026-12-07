@@ -175,7 +175,7 @@ export const SessionRecoveryInstallationV1Schema = z.strictObject({
 			SessionRecoveryBindingV1Schema.extend({
 				releaseReceiptSha256: recoverySha256V1,
 				capacityEvidenceSha256: recoverySha256V1,
-				capacityExpiresAt: instant,
+				templateAdoptionSha256: recoverySha256V1,
 			}),
 		)
 		.max(256),

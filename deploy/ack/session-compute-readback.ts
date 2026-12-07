@@ -105,15 +105,21 @@ export function readSessionRecoveryHistoryV1(input: {
 	values: { deploymentPreflightResults?: string };
 	release: SourceRelease;
 	receipt: SessionRecoveryPlanV1["deployed"];
-	capacityExpiresAt: string;
 	verifyAdoption: VerifySdkSessionRecoveryAdoption;
 }): SessionRecoveryInstallationV1["history"] {
 	assert.equal(input.receipt.sourceSha, input.release.source.sha);
-	const validUntil = Date.parse(input.capacityExpiresAt);
-	assert(Number.isFinite(validUntil) && validUntil > Date.now());
+	let templateAdoptionSha256: string | undefined;
 	const original = storedSdkSessionRecovery(
-		input.manifest, input.values, namespace, input.release, input.verifyAdoption,
+		input.manifest, input.values, namespace, input.release, (source, files, sdkDigest) => {
+			input.verifyAdoption(source, files, sdkDigest);
+			const adoption = files["api/template-validation-codex.json"];
+			assert(adoption);
+			templateAdoptionSha256 = createHash("sha256").update(Buffer.from(adoption, "base64")).digest("hex");
+		},
 	);
+	// Candidate.validUntil only governs first adoption. The verified adopted
+	// record, mounted release and exact capacity remain the authority afterward.
+	assert(templateAdoptionSha256);
 	return (["eci", "acs"] as const).map((compute) => ({
 		compute,
 		sourceSha: original.configuration.source,
@@ -121,7 +127,7 @@ export function readSessionRecoveryHistoryV1(input: {
 		resourceConfigurationHash: original.capacity[compute].resourceConfigurationHash,
 		releaseReceiptSha256: input.receipt.receiptSha256,
 		capacityEvidenceSha256: original.capacity[compute].conformanceEvidenceHash,
-		capacityExpiresAt: input.capacityExpiresAt,
+		templateAdoptionSha256,
 	}));
 }
 

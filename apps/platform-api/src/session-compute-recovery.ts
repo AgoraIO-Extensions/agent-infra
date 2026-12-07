@@ -235,10 +235,8 @@ export function createSessionComputeRecoveryAppV1(
 								.some((prior) =>
 									sameSessionRecoveryBindingV1(prior, binding),
 								) ||
-							!installation.history.some(
-								(historical) =>
-									sameSessionRecoveryBindingV1(historical, binding) &&
-									Date.parse(historical.capacityExpiresAt) > now,
+							!installation.history.some((historical) =>
+								sameSessionRecoveryBindingV1(historical, binding),
 							),
 					)
 				)
