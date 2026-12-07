@@ -197,9 +197,8 @@ tickets；不得把 bridge 当作 Connection 服务端或 Platform API 的第二
   （`standard-mcp-acp-bridge.test.ts`）。
 - 每次 `tools/call` 经 `StandardMcpOperation` 的 `assertCurrent → prepare → started → confirm/block`；
   结果 unknown 时封闭当前原生 Session。
-- Pi 的 bearer 位于原生进程环境，这是既有设计。Pi 工具子进程的环境由白名单构造，不继承它：由
-  `pi-native.test.ts` 的 native-shell 用例覆盖（`tokenKeys` 含 `AGENT_INFRA_PI_CONNECTION_MCP_TOKEN`），该用例
-  只在 Linux 且 `AGENT_INFRA_NATIVE_SHELL_TEST=1` 时运行，本机 macOS 不运行，须在真实镜像验收中补证。
+- Pi 的 bearer 位于原生进程环境。支持的工具子进程使用环境白名单且不得继承 bearer；
+  停用的 shell 在 spawn 前拒绝。对应负例见 Runtime HLD §11.2。
 
 **不在本增补内。** Claude 的进程内 SDK MCP server 与“原生配置保持空”的关系见 Spec §13.5.4；
 真实 ACK 与最终镜像的 Linux 负例按 HLD §11.2 验收。

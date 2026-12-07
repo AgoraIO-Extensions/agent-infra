@@ -18,9 +18,7 @@
 工程 Spec §13.5.4 原先要求可信内核 Yama `ptrace_scope=2` 或 `3`，用来阻止同 UID 工具对
 凭据持有进程的 attach-mode 内存访问及 `pidfd_getfd`。生产 Session 运行在 ACK ECI
 （[ADR-0049](0049-run-agent-workloads-where-networkpolicy-is-enforced.md)），其内核
-`5.10.134-18.0.13.lifsea8` 没有 Yama（`/proc/sys/kernel/yama` 不存在，见 #4199 决定），也不能
-创建 Landlock 规则集（`landlock_create_ruleset` 返回 `Function not implemented`，见
-[#3054 评论 6358405895](https://github.com/AgoraIO-Extensions/agent-infra/issues/3054#issuecomment-6358405895)）。
+`5.10.134-18.0.13.lifsea8` 没有 Yama（`/proc/sys/kernel/yama` 不存在，见 #4199 决定）。
 Host 因此按原规则 fail closed，ECI Session 上的 Connection 安装与调用都不可用。
 
 ## 决策
@@ -84,8 +82,6 @@ attestation，把本决定的第 2 项用到这三个模板。不新增门禁，
 
 - **只认 Yama 2/3。** ECI 上 Connection 一直不可用，要靠阿里云工单或专用节点池取得 Yama，
   时间与费用都不可控。未采用。
-- **换到带 Yama 或 Landlock 的放置。** 同样依赖云厂商或专用节点池，还要重新满足 ADR-0049 的
-  NetworkPolicy 执行要求。这一项作为 executor 路径的选项留在 #4374。
 - **由 Runtime 修改 sysctl 开启 Yama。** 工程 Spec §13.5.4 禁止 Runtime 修改节点 sysctl 或提升
   权限。未采用。
 - **让 non-dumpable 同时覆盖 app-server。** app-server 是 upstream Codex 二进制，由 execve 启动

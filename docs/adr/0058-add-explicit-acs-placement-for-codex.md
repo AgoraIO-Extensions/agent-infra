@@ -7,10 +7,10 @@
 范围和资源约束维护在[工程 Spec §10.1](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)。
 
 算力是可信部署输入，须绑定实际实例、受控 metadata、SDK/companion 容器、资源预算及恢复身份。
-两个后端共享虚拟节点时，节点名或 ECI 回执不能证明 ACS 实例归属。Shell、Landlock 和
+两个后端共享虚拟节点时，节点名或 ECI 回执不能证明 ACS 实例归属。Shell 和
 NetworkPolicy 的探针结果分别记录，只限制依赖该能力的操作，不构成所有 SDK 对话和原生命令的
-共同前置；主体、会话、工作区与凭据隔离仍须验收。旧 Native 的模式检查保留在旧路径内。
+共同前置；主体、会话、工作区与凭据隔离仍须验收。受支持的 Native 按工程 Spec §11.2 独立准入。
 
 采用显式选择而非自动混合调度：创建失败仍沿原后端和既有规则收口，存量不因发布配置而迁移。
 恢复保留原 transport、Sandbox、PVC、allocation 和 fence，未知执行不重放。首版仅开放标准
-Codex CPU general-purpose / amd64 / default QoS 的按需创建，不重启暂缓的 Landlock 节点池工作。
+Codex CPU general-purpose / amd64 / default QoS 的按需创建。
