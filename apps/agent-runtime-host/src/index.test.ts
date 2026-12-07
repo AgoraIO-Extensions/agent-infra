@@ -3363,7 +3363,10 @@ describe("RuntimeHost environment assembly", () => {
 			keyId: "synthetic-key",
 			privateKey,
 		});
-		const submission = (executionId: string) => {
+		const submission = (
+			executionId: string,
+			conversationId = "restart-conversation",
+		) => {
 			const request = RuntimeSubmitTurnRequestV4Schema.parse({
 				schemaVersion: 4,
 				requestId: `${executionId}-request`,
@@ -3372,7 +3375,7 @@ describe("RuntimeHost environment assembly", () => {
 				executionSource: "web",
 				channelId: "web",
 				agentId: "synthetic-agent",
-				conversationId: "restart-conversation",
+				conversationId,
 				executionId,
 				turnId: `${executionId}-turn`,
 				sessionGeneration: 1,
@@ -3454,6 +3457,12 @@ describe("RuntimeHost environment assembly", () => {
 		);
 		const killed = await assembleRuntimeHost(configured(killedDirectory));
 		try {
+			await expect(
+				killed.verifyGrantV4?.(
+					submission("foreign-execution", "foreign-conversation"),
+				),
+			).rejects.toMatchObject({ code: "RUNTIME_GRANT_INVALID" });
+			expect(launches).toBe(0);
 			const pending = killed.host
 				.submitTurnV4(await transport(killed, first))
 				.catch(() => undefined);
