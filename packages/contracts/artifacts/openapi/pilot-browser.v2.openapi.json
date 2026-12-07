@@ -34437,6 +34437,16 @@
             },
             "description": "Resource is unavailable"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Original Session or projection is unavailable"
+          },
           "503": {
             "content": {
               "application/json": {

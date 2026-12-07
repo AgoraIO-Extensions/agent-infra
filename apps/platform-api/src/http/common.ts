@@ -3,7 +3,10 @@ import {
 	IdempotencyKeyV1Schema,
 	OpaqueCursorV1Schema,
 } from "@agent-infra/contracts";
-import type { PilotProtocolErrorV1 } from "@agent-infra/contracts/pilot";
+import {
+	nativeMetadataUnavailableMessagesV1,
+	type PilotProtocolErrorV1,
+} from "@agent-infra/contracts/pilot";
 import { currentRequestMetadata } from "@agent-infra/observability/http";
 
 export type HttpErrorStatus = 400 | 401 | 403 | 404 | 409 | 429 | 500 | 503;
@@ -11,6 +14,18 @@ export type HttpErrorStatus = 400 | 401 | 403 | 404 | 409 | 429 | 500 | 503;
 type ProtocolErrorCode = PilotProtocolErrorV1["code"];
 
 const protocolErrors = {
+	NATIVE_METADATA_PROJECTION_UNSUPPORTED: [
+		409,
+		"ACTION_UNAVAILABLE",
+		nativeMetadataUnavailableMessagesV1.projection_unsupported,
+		false,
+	],
+	NATIVE_METADATA_SESSION_NOT_LOADED: [
+		409,
+		"ACTION_UNAVAILABLE",
+		nativeMetadataUnavailableMessagesV1.session_not_loaded,
+		false,
+	],
 	PERSONAL_RUNTIME_STOP_UNSUPPORTED: [
 		409,
 		"ACTION_UNAVAILABLE",
@@ -193,6 +208,8 @@ const protocolErrors = {
 		| "RELAY_CODEX_CLIENT_REQUIRED"
 		| "CODEX_MODEL_PROFILE_UNSUPPORTED"
 		| "PLATFORM_IDENTITY_ENTRY_UNAVAILABLE"
+		| "NATIVE_METADATA_PROJECTION_UNSUPPORTED"
+		| "NATIVE_METADATA_SESSION_NOT_LOADED"
 		| "PERSONAL_RELAY_KEY_UNAVAILABLE"
 		| "CONNECTION_INSTALLATION_PIN_BLOCKED"
 		| "CONNECTION_INSTALLATION_UNSUPPORTED_SESSION"
