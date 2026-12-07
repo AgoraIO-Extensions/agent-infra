@@ -256,7 +256,8 @@ export const EXTERNAL_REMINDER_HOURS = 72;
 function askFinding(record, ask, now) {
 	const list = issueList(record.waiting ?? []);
 	const since = record.updatedAt ?? record.claimedAt;
-	const hours = Math.floor(hoursSince(since, now));
+	// A task registered while this round runs is newer than the round's start.
+	const hours = Math.max(0, Math.floor(hoursSince(since, now)));
 	const own = ask.who === "user";
 	const reminders = Math.floor(hours / EXTERNAL_REMINDER_HOURS);
 	return {
