@@ -131,7 +131,7 @@ custom ACP 的 Session 输入和 Owner Secret 物化遵循工程 Spec
 [10.1.1](SPEC-agent-infra-M1-engineering-architecture.md#1011-session-owned-sandbox-权威与资源绑定)、
 [10.6](SPEC-agent-infra-M1-engineering-architecture.md#106-环境变量与-secret)。它复用平台的身份、
 会话、事件和控制授权，不建立第二套 Session 权威，不消费标准模板 V4 模型投影或平台 Relay Key。
-Host 的只读 readiness 不调用模型或工具；custom 业务使用工程 Spec
+Host readiness 不调用模型或工具。custom 业务使用工程 Spec
 [10.7](SPEC-agent-infra-M1-engineering-architecture.md#107-标准模板模型配置) 规定的独立版本化契约，
 不得据此给标准模板降级，Store 内部协议标记不等于 HTTP 版本。
 
@@ -172,17 +172,18 @@ Owner 不在产品页面填写协议、端口或探针。创建或升级时，Ru
 
 候选修订、Workload、健康检查、路由切换、失败清理、PVC 和回滚机制只在工程 Spec 的[模板与自定义镜像升级](SPEC-agent-infra-M1-engineering-architecture.md#104-模板与自定义镜像升级)与[自定义 Agent Runtime Manifest](SPEC-agent-infra-M1-engineering-architecture.md#105-自定义-agent-runtime-manifest)中维护。
 
-候选 Runtime 的只读就绪与能力探测遵循工程 Spec 的
-[服务端授权上下文](SPEC-agent-infra-M1-engineering-architecture.md#93-服务端授权上下文)，
-使用独立 Workload Readiness Grant。Host 必须在调用 Driver 的无副作用 capability 读取前
-校验本机 Workload 绑定；此路径不使用业务 Session，也不开放任务提交或事件查询。
+候选 Runtime 的 V1 就绪与能力探测使用独立 Workload Readiness Grant，保留 Host 的 Browser
+装配、发布时钟与执行上下文更新或失效语义。Driver 的 capability 读取无副作用，Host 必须在
+调用它前校验本机 Workload 绑定。候选探测不使用业务 Session，也不开放任务提交或事件查询。
+V1 与控制归档只读 V2 的行为边界见工程 Spec 的
+[服务端授权上下文](SPEC-agent-infra-M1-engineering-architecture.md#93-服务端授权上下文)。
 
 ### 4.1 内部 Runtime Service 映射
 
 Worker 到 RuntimeHost 的原业务、控制和就绪检查沿既有 Workload Service、端口和 Manifest，
 使用 [工程 Spec §8.3](SPEC-agent-infra-M1-engineering-architecture.md#83-内部接口) 的集群内
-HTTP。执行授权由 service token、signed readiness 与业务/控制 Grant 承担，NetworkPolicy
-ingress 只放行 Worker，且只在已证执行 NetworkPolicy 的运行形态上成立（工程 Spec
+HTTP。服务调用校验 service token，签名 readiness 核验可用性，业务与控制操作各自验证对应的
+Grant。NetworkPolicy ingress 只放行 Worker，且只在已证执行 NetworkPolicy 的运行形态上成立（工程 Spec
 [§10.1“运行形态与调度”](SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)）。Connection 安装使用
 [工程 Spec §13.5.6](SPEC-agent-infra-M1-engineering-architecture.md#1356-标准-oauth-安装供应)
 限定的 HTTPS listener 及 Worker TLS 回读。
@@ -677,8 +678,9 @@ execution/turn/digest 不匹配时整次拒绝。映射由部署提供受保护�
   引用尚未持久化时按 [§7.3](#73-重启恢复) 核实原 Execution。RuntimeHost 收到控制请求后，
   按 [§6](#6-数据归属与标识) 在自身边界内核对原生 Session 映射。原执行证据缺失按 §7.3
   处理。探测缺失、失败、超时、不可达或任一绑定变化只结束本次 prepare：按原 lease/CAS 条件进入重试或恢复，保留原 stop intent、stop barrier 和 Session/Execution 占用，运行中停止进入 pending/unknown 并按原执行恢复，未开始停止沿原未投递取消路径收敛；若最终探测后到发送前自然完成、generation tombstone 或 cancellation barrier 变化，保留实际终态/unknown，不以迟到 stop 覆盖；不得发 stopReceipt、释放占用、创建新 Session/Execution 或开始下一任务。续读与 ACK 仍仅按上一条的同认领、同状态和 2 秒实际路由观测边界复用已完成的准备；需要重新完整准备时，必须重新完成控制签名 readiness。并发控制请求各自满足这一门禁，不能合并为一次跨请求许可，也不能读取业务 readiness ledger。
-- [原 Turn 控制归档的显式续接](#821-已终态原-turn-的有界控制归档)沿用上述有界准备，
-  最终探测固定为 [工程 Spec §9.3.3](SPEC-agent-infra-M1-engineering-architecture.md#933-原-turn-控制归档只读-readiness)
+- [原 Turn 控制归档的显式续接](#821-已终态原-turn-的有界控制归档)及该续接轮的每次完整准备
+  沿用上述有界准备，最终探测固定为
+  [工程 Spec §9.3.3](SPEC-agent-infra-M1-engineering-architecture.md#933-原-turn-控制归档只读-readiness)
   的 `POST /internal/runtime/v2/readiness`。Worker 在原 allocation 的精确路由上核对实际
   Pod UID、原 PVC UID 与挂载，或当前 Pod 的合法恢复证据，并读取当前资源 fence。前置观测及
   最终探测都走只读路径，不能写工作区 Secret 或刷新、撤销、清除 Browser 装配、执行上下文、
@@ -769,8 +771,11 @@ ACK 未持久事件、释放未证屏障、开放下一任务、重放模型/工
 
 一次显式续接以独立的持久控制意图及幂等键绑定原归档失败引用/修订；不生成新 Message、Execution、
 Turn 或提交键。原绑定、当前控制来源和新鲜的合法原目标证明全部核实后，Store 在与原归档失败
-互斥的锁/CAS 边界内，把同一原 outbox 重开为独立记录的一轮控制续接，并固定该轮预算；同意图
-重放返回原轮，不延长期限，不并行认领。合法原目标按 [§8.2](#82-事件去重) 核对精确路由及
+互斥的锁/CAS 边界内，把同一原 outbox 重开为独立记录的一轮控制续接，并固定该轮预算和 V2
+要求。同意图重放返回原轮，不延长期限，不并行认领。重启和重新认领从该轮回读 V2 要求，
+续读或 ACK 一旦触发完整重新准备，仍按 V2 核验。未完成轮的轮询、直接认领和到期接管均只对
+支持该协议的兼容 Worker 开放，启用和回退遵循 §8.2 引用的工程合同。
+合法原目标按 [§8.2](#82-事件去重) 核对精确路由及
 签名 V2 readiness，再凭独立的原 control Grant 由 Host 持久映射核实同一操作。存储身份、
 恢复序号、Pod Ready 和签名 readiness 均不能替代原操作、终态或停止证明。Worker 在每次等待后
 重验当前授权、原绑定和 lease/fence，将已核实的 Pod、原存储与当前资源 fence 带入 Store 提交
@@ -807,8 +812,10 @@ Runtime 终态事件时，Execution 的 `finishedAt` 仍为 `null`，不得取�
 或 Grant 不匹配、过期、Pod/PVC 或资源 fence 在探测返回后到 Store 提交前漂移、超时和不可达。
 覆盖无 Browser 装配的 Session，从受信部署输入提供 V2 本机绑定。验证成功和拒绝路径均无资源或
 Secret 写入、Browser 装配和发布状态变化、Session/Turn 创建或业务调用。覆盖新 Worker/旧
-Host 拒绝续接、新 Host/旧 Worker 保有 V1 行为、跨版本 Grant 拒绝及无 V1/缓存回退。上述
-为后续实现测试要求，另按原保护样本现场 AC 取证。
+Host 拒绝续接、新 Host/旧 Worker 保有 V1 行为、跨版本 Grant 拒绝及无 V1/缓存回退。已重开
+原 outbox 后，覆盖 Worker 重启、换认领、续读和 ACK 触发重新准备仍走 V2，并验证混合版本和
+回滚期间旧 Worker 经轮询、直接认领或 lease 到期均无法接管未完成轮。上述为后续实现测试
+要求，另按原保护样本现场 AC 取证。
 
 ### 8.3 SSE 补发
 

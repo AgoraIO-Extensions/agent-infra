@@ -734,9 +734,9 @@ Workload UID/generation/revision/Digest、当前 Pod 和精确路由。Worker �
 UID 与实际挂载；检查点形态核对当前 Pod UID 绑定的本地工作区及该 Pod 初始化时的恢复证据，
 包含适用的空基线。原执行证据缺失时，按 [Runtime HLD §7.3](HLD-agent-runtime-M1.md#73-重启恢复)
 报告并核实原执行状态。最终探测独立生成新的 readiness `requestId`/`grantId`；原 Turn 控制归档
-显式续接使用 [§9.3.3](#933-原-turn-控制归档只读-readiness) 的独立只读合同。其他路径沿用现有
-V1。控制对象绑定继续由 control Grant 与既有 Store/Host 校验完成。最终探测和其后的当前授权、
-租约及 fence 复核均通过后才可发送。任何探测失败、超时、不可达或绑定变化只结束本次 prepare，保留原
+显式续接及该续接轮的每次完整准备使用 [§9.3.3](#933-原-turn-控制归档只读-readiness) 的独立
+只读合同。其他路径沿用现有 V1。控制对象绑定继续由 control Grant 与既有 Store/Host 校验完成。
+最终探测和其后的当前授权、租约及 fence 复核均通过后才可发送。任何探测失败、超时、不可达或绑定变化只结束本次 prepare，保留原
 stop intent、stop barrier 和 Session/Execution 占用，并按原 lease/CAS 条件进入重试或恢复，运行中停止进入 pending/unknown 并
 沿原执行恢复，未开始停止沿原未投递取消路径收敛；最终探测后到发送前若自然完成、generation
 tombstone 或 cancellation barrier 变化，保留实际终态/unknown，不以迟到 stop 覆盖；不能发
@@ -886,8 +886,8 @@ Host 将原请求取消、固定 deadline、本机生命周期及当前确认失
 
 #### 9.3.3 原 Turn 控制归档只读 Readiness
 
-原 Turn 控制归档显式续接的最后一次路由解析使用独立的 Workload Readiness V2，
-`POST /internal/runtime/v2/readiness`。它只核实当前精确路由上的 Host 核心可用性。V2 沿
+重开原 Turn 的控制归档前，以及该续接轮每次完整准备的最后一次路由解析，均使用独立的
+Workload Readiness V2，`POST /internal/runtime/v2/readiness`。它只核实当前精确路由上的 Host 核心可用性。V2 沿
 已验证的原 Workload 路由使用现有内部 Worker 服务认证及部署信任根。成功响应为同一受认证
 请求的 HTTP 200 JSON，禁止跟随重定向。该响应关联请求内的签名 Grant，沿受信原路由返回。
 
@@ -920,10 +920,21 @@ V2 不接收 Browser、用户、Conversation、Execution、Action 或 stop 字�
 
 未知版本、请求与 Grant 或响应不符、签名无效、过期、目标漂移、超时及不可达都结束本次准备，
 保留原控制意图与失败事实。旧 Host 缺少 V2 路径或本机绑定时同样拒绝，不能回退到 V1、业务
-readiness 缓存或其他请求的结果。先部署保留 V1 兼容性的 Host，核对目标具备 V2 路径和本机
-绑定，再启用使用 V2 的 Worker 显式续接。旧 Worker 继续使用既有 V1 路径，不能开启新增续接。
-回滚先停止 Worker 发起 V2 续接，再撤回 Host 的 V2 支持。保留已持久化的原意图、结果与义务，
-未完成的续接不得改用 V1。
+readiness 缓存或其他请求的结果。
+
+V2 要求与原控制意图及归档失败修订在同一续接轮中持久绑定，重开同一原 outbox 时一并提交。
+重启、重新认领、续读或 ACK 触发的完整准备均从该记录选择 V2，独立生成该次探测。兼容的 Store
+认领路径必须在发放 lease 前核对同一续接轮和受信 Worker 支持的版本。完成前，原 outbox 在
+旧版仍保持不可认领，包含轮询、指定 outbox 的直接认领和 lease 到期接管。只由兼容路径依据
+持久续接轮认领同一原 outbox，即使旧版使用旧 Store 也不能接管。续接轮版本缺失或未知，
+或不受该 Worker 支持时，拒绝认领和投递。旧 Worker 仍可处理旧路径的原有记录。
+
+按 [§21.2.1](#2121-正式-lane-发布流程) 先发布能处理已持久化 V2 续接轮、默认关闭新轮写入的
+兼容版本，并确认目标 Host 保留 V1 兼容且具备 V2 路径和本机绑定。核实旧 Worker 无法接管 V2
+轮后，下一次发布才启用新轮写入。回滚先关闭新轮写入，保留能继续处理未完成轮的兼容 Worker、
+Store 和目标 Host，Helm `--atomic` 回退目标也必须能处理已提交的 V2 状态。仍有未完成轮
+或相关租约、fence 尚未收敛时，只能回退到兼容版本。保留原意图、结果及义务，未完成轮不得
+清除版本要求、改投旧 Worker 或降级为 V1。
 
 ## 10. Agent Workload 与调谐
 
