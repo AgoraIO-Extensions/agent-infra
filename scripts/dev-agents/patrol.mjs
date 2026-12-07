@@ -26,7 +26,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	extractAgentSessionId,
 	extractPrimaryIssueNumbers,
-	resolveIssueClaim,
+	resolveIssueClaimDiagnostics,
 } from "../../.github/scripts/pr-gates.mjs";
 import { refreshDetachedCheckout, repositoryRoot } from "./hook.mjs";
 import {
@@ -55,6 +55,7 @@ import {
 	sessionStatus,
 	stateDir,
 	TIMED_WAITS,
+	UUID,
 	updateBlocker,
 	utcNow,
 	validAsk,
@@ -279,12 +280,17 @@ function askFinding(record, ask, now) {
 	};
 }
 
-// The live sessions that own the Issues a blocker waits on.
+// Only a live Codex thread can be woken: `codex queue` has nothing to run for
+// a Kiro session, whatever its lease says.
+const wakeable = (id, sessionStatus) =>
+	UUID.test(String(id ?? "")) && ["active", "idle"].includes(sessionStatus(id));
+
+// The live Codex sessions that own the Issues a blocker waits on.
 function ownerSessions(record, { owners, sessionStatus }) {
 	return new Set(
 		(record.waiting ?? [])
 			.map((issue) => owners[issue]?.session)
-			.filter((id) => ["active", "idle"].includes(sessionStatus(id))),
+			.filter((id) => wakeable(id, sessionStatus)),
 	);
 }
 
@@ -890,7 +896,7 @@ export function wakeups(
 		const issues = new Map();
 		for (const issue of record.waiting ?? []) {
 			const session = owners[issue]?.session;
-			if (!["active", "idle"].includes(sessionStatus(session))) continue;
+			if (!wakeable(session, sessionStatus)) continue;
 			if (lastActive(session) >= at) continue;
 			issues.set(session, [...(issues.get(session) ?? []), issue]);
 		}
@@ -995,12 +1001,26 @@ export function takeoverPrompt({
 // takeover of the same Issue within a day, goes to a human instead.
 export function takeovers(
 	owners,
-	{ sessionStatus, previous = {}, objective = () => null, checkout, now },
+	{
+		sessionStatus,
+		previous = {},
+		objective = () => null,
+		claimedAt = () => Number.NaN,
+		checkout,
+		now,
+	},
 ) {
 	const lost = new Map();
 	for (const [issue, owner] of Object.entries(owners)) {
 		const status = sessionStatus(owner?.session);
 		if (!isLost(status)) continue;
+		// An Issue claimed in the last TAKEOVER_GRACE_MINUTES (often by a session
+		// the user just opened) is left out until the claim is older, unless a
+		// takeover thread is already working on the session's Issues.
+		const opened =
+			previous[owner.session]?.dispatchedAt &&
+			!previous[owner.session]?.completedAt;
+		if (!opened && claimedRecently(claimedAt(Number(issue)), now)) continue;
 		const entry = lost.get(owner.session) ?? { reason: status, issues: [] };
 		entry.issues.push(Number(issue));
 		lost.set(owner.session, entry);
@@ -1115,20 +1135,47 @@ export function blockedFindings(owners, { sessionStatus }) {
 	});
 }
 
-// splitTakeovers() keeps requests listed less than the grace period out of
-// takeover.json, which the heartbeat opens threads for.
-export function splitTakeovers(requests, now) {
+const claimedRecently = (at, now) =>
+	now.getTime() - Number(at) < TAKEOVER_GRACE_MINUTES * 60_000;
+
+// splitTakeovers() decides which requests takeover.json lists, the file the
+// heartbeat opens threads for; the rest wait in takeover-waiting.json. A
+// request whose thread is not open yet waits while it is younger than the
+// grace period, and unless `recheck`, the claims and local ownership read
+// again just before writing, still gives each of its Issues to the lost
+// session with no claim in the last TAKEOVER_GRACE_MINUTES. Without that read
+// (null), nothing new is listed this round.
+export function splitTakeovers(requests, now, recheck = null) {
 	const ready = {};
 	const waiting = {};
+	const confirmed = (session, issues) =>
+		!!recheck &&
+		(issues ?? []).every((issue) => {
+			const local = recheck.owners[issue]?.session;
+			const read = recheck.claims.get(Number(issue));
+			return (
+				(local === undefined || local === session) &&
+				read?.open === true &&
+				(!read.claim || read.claim === session) &&
+				!claimedRecently(Date.parse(read.claimedAt ?? ""), now)
+			);
+		});
 	for (const [session, request] of Object.entries(requests ?? {})) {
-		const fresh =
+		const hold =
 			!request.dispatchedAt &&
 			!request.completedAt &&
-			hoursSince(request.listedAt, now) * 60 < TAKEOVER_GRACE_MINUTES;
-		(fresh ? waiting : ready)[session] = request;
+			(hoursSince(request.listedAt, now) * 60 < TAKEOVER_GRACE_MINUTES ||
+				!confirmed(session, request.issues));
+		(hold ? waiting : ready)[session] = request;
 	}
 	return { ready, waiting };
 }
+
+// The Issues of the requests whose threads are not open yet.
+const unopenedIssues = (requests) =>
+	Object.values(requests ?? {})
+		.filter((request) => !request.dispatchedAt && !request.completedAt)
+		.flatMap((request) => request.issues ?? []);
 
 const pendingTakeovers = (requests) =>
 	Object.entries(requests ?? {})
@@ -1290,6 +1337,7 @@ export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
 				open,
 				issue: {
 					body: item.body ?? "",
+					created_at: item.createdAt,
 					user: { type: item.author?.__typename, id: item.author?.databaseId },
 				},
 				comments: claimComments(item.number, item.comments.totalCount, {
@@ -1309,7 +1357,7 @@ function issueBatch(numbers, run) {
 	const fields = numbers
 		.map(
 			(number) =>
-				`i${number}:issueOrPullRequest(number:${number}){... on Issue{number state body author{__typename ... on User{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
+				`i${number}:issueOrPullRequest(number:${number}){... on Issue{number state body createdAt author{__typename ... on User{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
 		)
 		.join(" ");
 	let output;
@@ -1480,17 +1528,16 @@ function ownershipIssues(cache, snapshot, now) {
 	return [...numbers];
 }
 
-// issueClaims() turns the Issues read from GitHub into whether each is open
-// and its §5.3 claimed session.
-function issueClaims(issues) {
+// issueClaims() turns the Issues read from GitHub into whether each is open,
+// its §5.3 claimed session and when that claim took effect.
+export function issueClaims(issues) {
 	return new Map(
-		[...issues].map(([number, item]) => [
-			number,
-			{
-				open: item.open,
-				claim: item.issue ? resolveIssueClaim(item.issue, item.comments) : null,
-			},
-		]),
+		[...issues].map(([number, item]) => {
+			const { current, claimedAt } = item.issue
+				? resolveIssueClaimDiagnostics(item.issue, item.comments)
+				: { current: null, claimedAt: null };
+			return [number, { open: item.open, claim: current, claimedAt }];
+		}),
 	);
 }
 
@@ -1609,6 +1656,7 @@ export async function patrol({
 					sessionStatus: status,
 					previous: readTakeovers(),
 					objective: (id) => objectives.get(id),
+					claimedAt: (issue) => Date.parse(claims.get(issue)?.claimedAt ?? ""),
 					checkout,
 					now,
 				});
@@ -1652,7 +1700,26 @@ export async function patrol({
 			outcome.findings.push(...takeover.findings);
 			outcome.evaluated.push("takeover");
 			if (!dryRun) {
-				const { ready, waiting } = splitTakeovers(takeover.requests, now);
+				// Claims and handoffs may have landed while the objectives were read:
+				// read them again for the Issues about to be listed.
+				const issues = unopenedIssues(takeover.requests);
+				let recheck = null;
+				if (issues.length > 0)
+					try {
+						recheck = {
+							owners: readOwners({ dir }),
+							claims: issueClaims(github.issues(issues)),
+						};
+					} catch (error) {
+						outcome.errors.push(
+							`takeover: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+						);
+					}
+				const { ready, waiting } = splitTakeovers(
+					takeover.requests,
+					now,
+					recheck,
+				);
 				writeJson(takeoverPath, ready);
 				writeJson(waitingPath, waiting);
 			}
@@ -1678,7 +1745,13 @@ export async function patrol({
 			const options = {
 				owners: snapshot.owners,
 				sessionStatus: status,
-				lastActive: (id) => snapshot.sessions.get(id)?.mtimeMs,
+				// The session's last hook event once leases exist, else its newest
+				// rollout write.
+				lastActive: (id) => {
+					const entry = snapshot.sessions.get(id);
+					if (entry?.renewedAt === undefined) return entry?.mtimeMs;
+					return Date.parse(entry.renewedAt ?? "") || undefined;
+				},
 				woken: readJson(join(dir, "patrol", "woken.json"), {}),
 				now,
 			};

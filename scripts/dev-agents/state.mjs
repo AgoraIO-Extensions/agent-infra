@@ -26,7 +26,8 @@ import { pathToFileURL } from "node:url";
 
 export const FIELDS = ["pr", "worktree", "waiting", "next", "skill"];
 export const BLOCKER_TTL_MINUTES = { pr: 30, deploy: 90, global: 30 };
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const UUID =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // The only reasons a main session may wait for a person (ADR-0062). An
 // external party acts on `external`; the user acts on the others.
@@ -298,51 +299,61 @@ export function sessionStatus(id, sessions, now = new Date()) {
 	}
 	if (!entry || entry.archived) return "gone";
 	if (entry.blocked) return "blocked";
-	// The lease is renewed by every hook event of a turn; a thread that only
-	// receives queued messages does not renew it. Threads from before leases
-	// fall back to their newest rollout write.
+	// Once any session holds a lease, a Codex thread is judged by its own
+	// lease only (`null`: it has none), so a queued message that writes its
+	// rollout does not make it active. Without any lease yet (hooks not
+	// installed or not run since leases came in), the newest rollout write.
+	if (entry.renewedAt === undefined)
+		return fresh(entry.mtimeMs) ? "active" : "idle";
 	const renewed = Date.parse(entry.renewedAt ?? "");
-	return fresh(Number.isNaN(renewed) ? entry.mtimeMs : renewed)
-		? "active"
-		: "idle";
+	return !Number.isNaN(renewed) && fresh(renewed) ? "active" : "idle";
 }
 
-// Leases: each main session renews its lease from its hooks, at most every
-// few minutes. A session whose lease is older than LEASE_HOURS is idle.
-const LEASE_RENEW_MINUTES = 5;
-const LEASE_KEEP_DAYS = 7;
+// Leases: every hook event of a main session renews its lease, so its time is
+// the session's last hook event. Each session has its own file: a renewal
+// neither waits on nor rewrites another session's lease, and an expired lease
+// is kept, so the session reads as idle rather than unknown.
+function leasePath(dir, session) {
+	if (!SESSION_ID.test(String(session ?? "")))
+		throw new Error(`STATE_SESSION_INVALID: ${session}`);
+	return join(dir, "leases", `${session}.json`);
+}
 
 export function readLeases({ dir = stateDir() } = {}) {
-	return readJson(join(dir, "leases.json"), {});
+	const folder = join(dir, "leases");
+	const leases = {};
+	if (!existsSync(folder)) return leases;
+	for (const name of readdirSync(folder)) {
+		if (!name.endsWith(".json")) continue;
+		try {
+			const at = readJson(join(folder, name), null)?.renewedAt;
+			if (typeof at === "string") leases[name.slice(0, -".json".length)] = at;
+		} catch {
+			// A file that is not a lease is skipped.
+		}
+	}
+	return leases;
 }
 
 export function renewLease(
 	session,
 	{ dir = stateDir(), now = new Date() } = {},
 ) {
-	if (!SESSION_ID.test(String(session ?? "")))
-		throw new Error(`STATE_SESSION_INVALID: ${session}`);
-	const last = Date.parse(readLeases({ dir })[session] ?? "");
-	if (now.getTime() - last < LEASE_RENEW_MINUTES * 60_000) return false;
-	ensureDir(dir);
-	return withLock(dir, "leases", () => {
-		const leases = {};
-		for (const [id, at] of Object.entries(readLeases({ dir })))
-			if (now.getTime() - Date.parse(at) < LEASE_KEEP_DAYS * 86_400_000)
-				leases[id] = at;
-		leases[session] = utcNow(now);
-		writeAtomic(
-			join(dir, "leases.json"),
-			`${JSON.stringify(leases, null, 2)}\n`,
-		);
-		return true;
-	});
+	const path = leasePath(dir, session);
+	ensureDir(join(dir, "leases"));
+	writeAtomic(path, `${JSON.stringify({ renewedAt: utcNow(now) })}\n`);
+	return true;
 }
 
-// withLeases() adds each session's lease to a map of Codex sessions; a
+// withLeases() adds each session's lease to a map of Codex sessions: once
+// any lease exists, a Codex session without one gets `renewedAt: null`. A
 // non-Codex session appears with its lease only.
 export function withLeases(sessions, leases) {
 	const merged = new Map(sessions);
+	const leased = Object.keys(leases ?? {}).length > 0;
+	if (leased)
+		for (const [id, entry] of merged)
+			if (UUID.test(id)) merged.set(id, { ...entry, renewedAt: null });
 	for (const [id, renewedAt] of Object.entries(leases ?? {})) {
 		const entry = merged.get(id);
 		if (entry) merged.set(id, { ...entry, renewedAt });

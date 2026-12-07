@@ -40,7 +40,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    - **他人在推进**：§5.3 计算出的当前认领会话不是本会话，并且有在途 PR（`gh pr list --state open --search "<n> in:body"`），
      或 `state.mjs owner <n>` 的 `session` 是另一会话且 `status` 为 `active`（**租约** 2 小时内续过，与巡检的判断一致）。
      用户在本会话直接执行 `/deliver #N`（不是 goal 续跑或巡检唤醒），或明确说明原会话已停止时不算，按第 3 步接手。跳过时报告。
-   - **卡住**：`state.mjs blocker list` 中有在等它的未解决卡点，或它的 PR 检查、部署运行仍在进行。本轮不派单。
+   - **卡住**：`state.mjs blocker list` 中有在等它的未解决卡点，或它的 PR 检查、部署运行仍在进行。本轮不派单；用户在本会话
+     直接执行 `/deliver #N` 点名的 #N 仍按第 3 步接手。
    - **frontier**：其余交付票。
 3. 排序：milestone 在前（`M1 - …` 先于 `Post-M1 (deferred)`，无 milestone 的最后），同一 milestone 内按
    `priority:P0`、`P1`、`P2`。
@@ -56,10 +57,13 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 2. 本批每个子 Issue 在派出 Agent 之前认领：当前认领会话不是本会话时，按 §5.3 发交接评论
    （`Claimed-By-Session` 填本会话 ID，`Handoff-From` 填当前认领会话），然后
    `state.mjs own <n> --session <本会话 ID>`；原负责会话已不在推进（第 2 步“他人在推进”不成立）时加 `--force`。
-3. 用户点名的地图视为授权接手它的全部子项；用户在本会话直接执行 `/deliver #N` 同样视为授权接手 #N，接手后用
-   `state.mjs notify` 告诉原负责会话。
+3. 用户点名的地图视为授权接手它的全部子项；用户在本会话直接执行 `/deliver #N` 同样视为授权接手 #N，#N 不在本批（例如卡住）
+   时也接手，只是本轮不派单。原负责会话是另一会话时，按以下顺序接手，让它收到交接：
+   1. `state.mjs notify <n> "<本会话 ID> 接手 #N，你停止推进它" --from <本会话 ID>`：此时 `state.mjs owner <n>` 仍指向原负责会话；
+   2. 按上一条发交接评论；
+   3. `state.mjs own <n> --session <本会话 ID> --force`。
 
-完成条件：回读确认本批每个子 Issue 的交接评论满足 §5.3 生效条件，`state.mjs owner` 指向本会话。
+完成条件：回读确认本批每个子 Issue 及用户点名的 #N 的交接评论满足 §5.3 生效条件，`state.mjs owner` 指向本会话。
 
 ## 4. 推进
 

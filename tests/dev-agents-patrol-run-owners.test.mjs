@@ -208,3 +208,90 @@ test("a lost owner's Issues are taken over only after a grace period, and not on
 		run.close();
 	}
 });
+
+test("an Issue claimed in the last 30 minutes is left out of a takeover, and claims are read again before one is listed", async () => {
+	const start = Date.now();
+	const minutes = (n) => new Date(start + n * 60_000);
+	// An Issue the given session claimed, by a handoff comment at `at`.
+	const claimedBy = (session, at) => {
+		const item = issue(OTHER, session);
+		item.comments[0].created_at = at.toISOString();
+		item.comments[0].updated_at = at.toISOString();
+		return item;
+	};
+	const world = () => ({
+		sessions: {
+			[GONE]: { mtimeMs: start - HOUR, archived: true },
+			[OWNER]: { mtimeMs: start },
+		},
+		issues: { 210: issue(GONE) },
+	});
+	const waiting = (run) =>
+		JSON.parse(
+			readFileSync(join(run.dir, "patrol", "takeover-waiting.json"), "utf8"),
+		);
+
+	// The lost session claimed #211 at minute 25: the request listed at
+	// minute 0 goes out at minute 31 without it, and takes it 30 minutes after
+	// its claim.
+	const late = world();
+	const run = harness(late);
+	try {
+		run.state("own", "210", "--session", GONE);
+		await run.round(minutes(0));
+		late.issues[211] = claimedBy(GONE, minutes(25));
+		run.state("own", "211", "--session", GONE);
+		await run.round(minutes(31));
+		assert.deepEqual(run.takeover()[GONE].issues, [210]);
+		await run.round(minutes(56));
+		assert.deepEqual(run.takeover()[GONE].issues, [210, 211]);
+	} finally {
+		run.close();
+	}
+
+	// The user's session takes #210 over while the patrol reads the lost
+	// session's objective: the request is not listed.
+	const raced = world();
+	const racing = harness(raced);
+	try {
+		racing.state("own", "210", "--session", GONE);
+		await racing.round(minutes(0));
+		racing.codex.objective = async () => {
+			raced.issues[210] = claimedBy(OWNER, minutes(31));
+			racing.state("own", "210", "--session", OWNER, "--force");
+			return null;
+		};
+		await racing.round(minutes(31));
+		assert.deepEqual(racing.takeover(), {});
+		assert.deepEqual(Object.keys(waiting(racing)), [GONE]);
+		await racing.round(minutes(46));
+		assert.deepEqual(racing.takeover(), {});
+		assert.deepEqual(waiting(racing), {});
+		assert.equal(racing.owners()[210].session, OWNER);
+	} finally {
+		racing.close();
+	}
+
+	// Without the second read nothing new is listed this round.
+	const failing = harness(world());
+	try {
+		failing.state("own", "210", "--session", GONE);
+		await failing.round(minutes(0));
+		const read = failing.github.issues;
+		let reads = 0;
+		failing.github.issues = (numbers) => {
+			reads += 1;
+			if (reads === 2) throw new Error("Issue 读取失败：timeout");
+			return read(numbers);
+		};
+		const report = await failing.round(minutes(31));
+		assert.deepEqual(failing.takeover(), {});
+		assert.deepEqual(Object.keys(waiting(failing)), [GONE]);
+		assert.match(report.errors.join("\n"), /takeover: Issue 读取失败/);
+		failing.github.issues = read;
+		await failing.round(minutes(46));
+		assert.deepEqual(Object.keys(failing.takeover()), [GONE]);
+	} finally {
+		failing.close();
+	}
+});
