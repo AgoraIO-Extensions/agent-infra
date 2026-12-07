@@ -42,7 +42,7 @@ export function readCodexIsolationMode(
 	const value = environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
 	if (value === "session-executor")
 		return {
-			mode: value,
+			mode: "session-executor" as const,
 			sessionExecutorBinding: readCodexSessionExecutorBindingV1(
 				environment,
 				serviceToken,
@@ -57,7 +57,7 @@ export function readCodexIsolationMode(
 		runtimeConfigurationInvalid();
 	try {
 		return {
-			mode: value,
+			mode: "container-boundary" as const,
 			containerBoundary: verifyCodexContainerBoundaryAdmissionV1({
 				agentId: environment.AGENT_INFRA_RUNTIME_AGENT_ID ?? "",
 				scope: environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE ?? "",
