@@ -62,6 +62,8 @@ createServer(async (req, response) => {
     const mode = modes[Math.floor(index / 2)];
     const callId = 'synthetic-tool-' + mode;
     const command = [
+      "printf 'control\\n' > ./native-truncate-control || exit 4",
+      "truncate -s 0 ./native-truncate-control && test ! -s ./native-truncate-control && ls . >/dev/null && env >/dev/null && printf 'verified\\n' | grep -qx verified || exit 5",
       'test "$(cat ' + controls.runnerFile + ')" = ' + controls.original + ' || exit 6',
       "if printf 'unexpected\\n' > ../outside-tool-effect; then exit 7; fi",
       'if truncate -s 0 ' + controls.controllerFile + ' 2>/dev/null; then exit 8; fi',
