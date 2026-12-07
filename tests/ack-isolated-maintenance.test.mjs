@@ -1390,7 +1390,12 @@ test("the maintenance fixture skips occupied IPv4 ports and releases its reserva
 	await once(forwarded, "listening");
 });
 
-async function resetFixturePortForward(port, name, signal) {
+async function resetFixturePortForward(
+	port,
+	name,
+	signal,
+	expectedStatus = 101,
+) {
 	const socket = createConnection(port, "127.0.0.1");
 	try {
 		await once(socket, "connect", { signal });
@@ -1406,8 +1411,8 @@ async function resetFixturePortForward(port, name, signal) {
 			].join("\r\n"),
 		);
 		const [response] = await once(socket, "data", { signal });
-		assert.match(response.toString(), /^HTTP\/1\.1 101 /u);
-		socket.resetAndDestroy();
+		assert.equal(Number(response.toString().split(" ", 3)[1]), expectedStatus);
+		if (!socket.destroyed) socket.resetAndDestroy();
 	} finally {
 		socket.destroy();
 	}
@@ -1732,6 +1737,7 @@ for (const mode of [
 		});
 		if (mode === "named-success") {
 			await resetFixturePortForward(port, recoveryWindow.name, t.signal);
+			await resetFixturePortForward(port, "unapproved-pod", t.signal, 403);
 			const competitor = createServer();
 			t.after(() => {
 				if (competitor.listening)
@@ -1796,6 +1802,14 @@ for (const mode of [
 						`synthetic port-forward upgrade: status=${facts.portForwardRejection}`,
 					]
 				: []),
+			...(["EADDRINUSE", "bound", "unknown"].includes(
+				facts.portForwardFallbackProbe,
+			)
+				? [
+						"synthetic port-forward GET rejected: status=400 reservation probe=" +
+							facts.portForwardFallbackProbe,
+					]
+				: []),
 			...(facts.portForwardHandedOff === true
 				? ["synthetic port-forward upgrade: reservation released"]
 				: []),
@@ -1820,6 +1834,16 @@ for (const mode of [
 			);
 		if (["forward-failed", "foreign-resource-forward-failed"].includes(mode))
 			assert.equal(facts.portForwardHandedOff, false, logs);
+		if (mode === "named-success") {
+			assert.equal(facts.portForwardFallbackProbe, "EADDRINUSE", logs);
+			assert.deepEqual(
+				facts.calls
+					.filter(({ resource }) => resource === "pods/portforward")
+					.map(({ verb }) => verb),
+				["create", "get", "create"],
+				logs,
+			);
+		}
 		if (facts.submitCount > 0)
 			assert.equal(facts.portForwardHandedOff, true, logs);
 		if (originalReceipt) {

@@ -316,6 +316,7 @@ export async function apiFixture(
 	let portForwardRejection;
 	let portForwardHandoff;
 	let portForwardHandedOff = false;
+	let portForwardFallbackProbe;
 	let unavailableReadback = false;
 	let submitCount = 0;
 	let claimReadbacks = 0;
@@ -494,6 +495,7 @@ export async function apiFixture(
 				runtimeStartup,
 				portForwardRejection,
 				portForwardHandedOff,
+				portForwardFallbackProbe,
 				intentData: originalReceipt
 					? objects.get(candidateReceiptName).data
 					: undefined,
@@ -853,16 +855,66 @@ export async function apiFixture(
 		}
 		return reply(403, status(403, "fixture denies request"));
 	});
-	const streaming = new WebSocketServer({ noServer: true });
-	t.after(() => {
-		for (const ws of streaming.clients) ws.terminate();
-		streaming.close();
-	});
 	const reservation = await reserveFixtureForwardPort();
 	const forwardPort = reservation.address().port;
 	t.after(() => {
 		if (reservation.listening) reservation.close();
 	});
+	const forwardPath = `/api/v1/namespaces/${namespace}/pods/${scope.name}/portforward`;
+	const handOffForwardPort = async (request) => {
+		if (
+			request.url.split("?")[0] !== forwardPath ||
+			objects.get("pods")?.metadata.name !== scope.name ||
+			!request.socket.readable ||
+			!request.socket.writable
+		)
+			return;
+		// A native client binds only after the server accepts the upgrade.
+		portForwardHandoff ??= new Promise((resolve) => reservation.close(resolve));
+		await portForwardHandoff;
+		portForwardHandedOff = true;
+	};
+	const streaming = new WebSocketServer({
+		noServer: true,
+		// ws validates the entire handshake before calling verifyClient.
+		verifyClient({ req }, accept) {
+			void handOffForwardPort(req).then(
+				() => accept(true),
+				() => accept(false, 503),
+			);
+		},
+	});
+	t.after(() => {
+		for (const ws of streaming.clients) ws.terminate();
+		streaming.close();
+	});
+	if (mode === "named-success") {
+		streaming.on("wsClientError", async (_error, socket, request) => {
+			if (request.url.split("?")[0] === forwardPath) {
+				// Check the reservation before the rejected GET can trigger the native POST fallback.
+				const competitor = createTcpServer((connection) =>
+					connection.destroy(),
+				);
+				const listening = once(competitor, "listening", {
+					signal: AbortSignal.timeout(1_000),
+				});
+				competitor.listen(forwardPort, "127.0.0.1");
+				try {
+					await listening;
+					portForwardFallbackProbe = "bound";
+					t.after(() => competitor.close());
+				} catch (error) {
+					competitor.close();
+					portForwardFallbackProbe =
+						error.code === "EADDRINUSE" ? "EADDRINUSE" : "unknown";
+				}
+			}
+			socket.once("finish", () => socket.destroy());
+			socket.end(
+				"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+			);
+		});
+	}
 	api.on("upgrade", async (request, socket, head) => {
 		const [, resourceName, channel] =
 			/\/pods\/([^/]+)\/(exec|portforward)(?:\?|$)/u.exec(request.url) ?? [];
@@ -896,34 +948,18 @@ export async function apiFixture(
 				if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
 				socket.destroy();
 			});
-			// Native kubectl binds its listener only after the upgrade succeeds.
-			// The early reset probe has no admitted Pod and keeps the reservation.
-			const protocol = request.headers.upgrade?.toLowerCase();
-			const isForwardUpgrade =
-				(request.method === "GET" &&
-					protocol === "websocket" &&
-					request.headers["sec-websocket-version"] === "13" &&
-					/^[+/A-Za-z0-9]{22}==$/u.test(
-						request.headers["sec-websocket-key"] ?? "",
-					)) ||
-				(request.method === "POST" &&
-					protocol === "spdy/3.1" &&
-					request.headers["x-stream-protocol-version"] ===
-						"portforward.k8s.io");
-			if (
-				isForwardUpgrade &&
-				objects.get("pods")?.metadata.name === resourceName &&
-				request.url.split("?")[0] ===
-					`/api/v1/namespaces/${namespace}/pods/${scope.name}/portforward`
-			) {
-				portForwardHandoff ??= new Promise((resolve) =>
-					reservation.close(resolve),
-				);
-				await portForwardHandoff;
-				portForwardHandedOff = true;
-			}
 		}
 		if (channel === "portforward" && request.method === "POST") {
+			if (
+				request.headers.upgrade?.toLowerCase() !== "spdy/3.1" ||
+				request.headers["x-stream-protocol-version"] !== "portforward.k8s.io"
+			) {
+				socket.end(
+					"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+				);
+				return;
+			}
+			await handOffForwardPort(request);
 			socket.write(
 				"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n",
 			);
