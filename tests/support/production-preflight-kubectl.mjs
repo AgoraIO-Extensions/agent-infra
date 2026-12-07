@@ -62,7 +62,9 @@ if (command === "get" && kind === "namespace") {
 } else if (command === "get" && name === "production-preflight-results") {
 	reply(state.store);
 } else if (command === "patch") {
-	const [uid, version, data] = input();
+	const [uid, version, data] = JSON.parse(
+		readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
+	);
 	assert.equal(uid.value, state.store.metadata.uid);
 	assert.equal(version.value, state.store.metadata.resourceVersion);
 	state.store.data = data.value;
