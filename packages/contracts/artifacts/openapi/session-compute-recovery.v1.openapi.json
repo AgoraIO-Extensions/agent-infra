@@ -184,6 +184,49 @@
                       "writerReadback": {
                         "additionalProperties": false,
                         "properties": {
+                          "adoption": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "capabilityObservedThrough": {
+                                "format": "date-time",
+                                "maxLength": 24,
+                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+                                "type": "string"
+                              },
+                              "replicaSets": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "component": {
+                                      "enum": [
+                                        "platform-api",
+                                        "platform-worker"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "uid": {
+                                      "format": "uuid",
+                                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "component",
+                                    "uid"
+                                  ],
+                                  "type": "object"
+                                },
+                                "maxItems": 24,
+                                "minItems": 2,
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "capabilityObservedThrough",
+                              "replicaSets"
+                            ],
+                            "type": "object"
+                          },
                           "atomicPeer": {
                             "items": {
                               "additionalProperties": false,
@@ -288,6 +331,46 @@
                             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
                             "type": "string"
                           },
+                          "pods": {
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "adoptedReplicaSetUid": {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                                  "type": "string"
+                                },
+                                "complete": {
+                                  "const": false,
+                                  "type": "boolean"
+                                },
+                                "component": {
+                                  "enum": [
+                                    "platform-api",
+                                    "platform-worker"
+                                  ],
+                                  "type": "string"
+                                },
+                                "sha256": {
+                                  "pattern": "^[a-f0-9]{64}$",
+                                  "type": "string"
+                                },
+                                "uid": {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "component",
+                                "sha256",
+                                "uid"
+                              ],
+                              "type": "object"
+                            },
+                            "maxItems": 48,
+                            "type": "array"
+                          },
                           "target": {
                             "items": {
                               "additionalProperties": false,
@@ -346,7 +429,7 @@
                       "finalPlanArchive": {
                         "contentEncoding": "base64",
                         "format": "base64",
-                        "maxLength": 49152,
+                        "maxLength": 71000,
                         "minLength": 1,
                         "pattern": "^$|^(?:[0-9a-zA-Z+/]{4})*(?:(?:[0-9a-zA-Z+/]{2}==)|(?:[0-9a-zA-Z+/]{3}=))?$",
                         "type": "string"
@@ -514,6 +597,49 @@
                       "writerReadback": {
                         "additionalProperties": false,
                         "properties": {
+                          "adoption": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "capabilityObservedThrough": {
+                                "format": "date-time",
+                                "maxLength": 24,
+                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+                                "type": "string"
+                              },
+                              "replicaSets": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "component": {
+                                      "enum": [
+                                        "platform-api",
+                                        "platform-worker"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "uid": {
+                                      "format": "uuid",
+                                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "component",
+                                    "uid"
+                                  ],
+                                  "type": "object"
+                                },
+                                "maxItems": 24,
+                                "minItems": 2,
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "capabilityObservedThrough",
+                              "replicaSets"
+                            ],
+                            "type": "object"
+                          },
                           "atomicPeer": {
                             "items": {
                               "additionalProperties": false,
@@ -617,6 +743,46 @@
                             "maxLength": 24,
                             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
                             "type": "string"
+                          },
+                          "pods": {
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "adoptedReplicaSetUid": {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                                  "type": "string"
+                                },
+                                "complete": {
+                                  "const": false,
+                                  "type": "boolean"
+                                },
+                                "component": {
+                                  "enum": [
+                                    "platform-api",
+                                    "platform-worker"
+                                  ],
+                                  "type": "string"
+                                },
+                                "sha256": {
+                                  "pattern": "^[a-f0-9]{64}$",
+                                  "type": "string"
+                                },
+                                "uid": {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "component",
+                                "sha256",
+                                "uid"
+                              ],
+                              "type": "object"
+                            },
+                            "maxItems": 48,
+                            "type": "array"
                           },
                           "target": {
                             "items": {
@@ -761,6 +927,18 @@
                     "schemaVersion": {
                       "const": 1,
                       "type": "number"
+                    },
+                    "writerObservedFrom": {
+                      "format": "date-time",
+                      "maxLength": 24,
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+                      "type": "string"
+                    },
+                    "writerObservedThrough": {
+                      "format": "date-time",
+                      "maxLength": 24,
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+                      "type": "string"
                     }
                   },
                   "required": [

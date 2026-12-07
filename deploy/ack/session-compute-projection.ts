@@ -56,13 +56,32 @@ export function requireRecoveryProjectionAgreement(
 ) {
 	const [first] = projections;
 	if (!first) throw unavailable();
-	const { observedAt: _, ...expected } = first;
-	if (projections.some(({ observedAt, ...rest }) => {
-		const observation = Date.parse(observedAt);
-		return !Number.isFinite(observation) || observation < now - 15_000 ||
-			observation > now + 1_000 || !isDeepStrictEqual(rest, expected);
+	const { observedAt: _, writerObservedFrom, writerObservedThrough, ...expected } = first;
+	if (projections.some(({ observedAt, writerObservedFrom: from, writerObservedThrough: through, ...rest }) => {
+		const observed = Date.parse(observedAt);
+		if (!Number.isFinite(observed) || observed < now - 15_000 ||
+			observed > now + 1_000 || !isDeepStrictEqual(rest, expected) ||
+			(from === undefined) !== (writerObservedFrom === undefined) ||
+			(through === undefined) !== (from === undefined)) return true;
+		if (from === undefined || through === undefined)
+			return rest.bindings.some(({ writer }) => writer !== "unknown");
+		const lower = Date.parse(from);
+		const upper = Date.parse(through);
+		return !Number.isFinite(lower) || !Number.isFinite(upper) ||
+			lower < now - 6_000 || lower >= upper || upper > observed;
 	})) throw unavailable();
-	return first;
+	if (projections.every((projection) => projection.observedAt === first.observedAt &&
+		projection.writerObservedFrom === writerObservedFrom &&
+		projection.writerObservedThrough === writerObservedThrough)) return first;
+	const byTime = (left: string, right: string) => Date.parse(left) - Date.parse(right);
+	return {
+		...first,
+		observedAt: projections.map(({ observedAt }) => observedAt).sort(byTime).at(-1)!,
+		...(writerObservedFrom && writerObservedThrough && {
+			writerObservedFrom: projections.map(({ writerObservedFrom }) => writerObservedFrom!).sort(byTime)[0]!,
+			writerObservedThrough: projections.map(({ writerObservedThrough }) => writerObservedThrough!).sort(byTime).at(-1)!,
+		}),
+	};
 }
 
 /** Request an audience-bound JWT using the existing protected job OIDC permission. */
@@ -165,6 +184,9 @@ export async function readSessionComputeRecoveryV1(input: {
 				throw unavailable();
 		};
 		const replicas = await ready();
+		if (query.writerReadback?.adoption && replicas.some(({ uid }) =>
+			!query.writerReadback?.pods?.some((pod) => pod.uid === uid && pod.component === "platform-api")))
+			throw unavailable();
 		await confirmWriters();
 		const token = await (input.getOidcToken ?? getSessionRecoveryOidcToken)(
 			sessionComputeRecoveryAudienceV1(hash), signal,

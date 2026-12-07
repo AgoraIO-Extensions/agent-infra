@@ -204,6 +204,11 @@ export type {
 	PendingSecretRecordExpectationV1,
 } from "./secret-record-attachments.js";
 export {
+	sessionRecoveryEffectiveConfigurationSha256V1,
+	sessionRecoveryScopedWriterConfigurationSha256V1,
+	sessionRecoveryWriterPodUidV1,
+} from "./session-recovery-writer-configuration.js";
+export {
 	createSessionSandboxBindingV1,
 	parseSessionSandboxBindingV1,
 	type SessionSandboxBindingV1,
@@ -299,10 +304,13 @@ export {
 	acsPodMetadataV1,
 	type CodexSessionExecutorResourcePolicyV1,
 	matchesComputePodMetadataV1,
+	matchingWorkloadExecutionCapacityV1,
 	observedComputeInstanceIdV1,
 	openCodeCompanionResourceProfileRefV1,
 	piContainerResources,
 	quantityRatioV1,
+	resolveNewSessionCapacityV1,
+	resolveWorkloadCapacityForTemplateV1,
 	sessionSandboxResourceCostsV1,
 	validateCodexSessionExecutorResourcePolicyV1,
 	validateSessionRuntimePlacementV1,

@@ -98,6 +98,7 @@ test("binds terminating Workers, current deployments and atomic targets to named
 		kind: "ReplicaSet",
 		metadata: {
 			...old.deployment.metadata,
+			creationTimestamp: "2026-01-01T00:00:01Z",
 			ownerReferences: [
 				{
 					kind: "Deployment",
@@ -114,6 +115,7 @@ test("binds terminating Workers, current deployments and atomic targets to named
 			...replicaSet.metadata,
 			name: "private-worker-name",
 			uid: randomUUID(),
+			generation: 1,
 			creationTimestamp: "2026-01-01T00:00:02Z",
 			deletionTimestamp: "2026-01-02T00:00:00Z",
 			ownerReferences: [
@@ -124,6 +126,13 @@ test("binds terminating Workers, current deployments and atomic targets to named
 		status: {
 			phase: "Running",
 			conditions: [{ type: "Ready", status: "False" }],
+			containerStatuses: [
+				{
+					name: "platform-worker",
+					containerID: "containerd://old",
+					restartCount: 0,
+				},
+			],
 		},
 	};
 	const rows = [api.deployment, worker.deployment, replicaSet, pod];
@@ -132,16 +141,27 @@ test("binds terminating Workers, current deployments and atomic targets to named
 	const calls: string[][] = [];
 	let inventories = 0;
 	let drift = false;
+	let controlPlane = "v1.36.0";
+	const adoption = {
+		capabilityObservedThrough: "2026-01-01T00:00:00.500Z",
+		replicaSets: [
+			{ uid: randomUUID(), component: "platform-api" as const },
+			{ uid: replicaSet.metadata.uid, component: "platform-worker" as const },
+		],
+	};
 	const read = () =>
 		readSessionRecoveryWriterReadbackV1({
 			plan,
 			planSha256: "9".repeat(64),
 			phase: "plan",
+			adoption,
 			readDeployedRelease: async () => plan.deployed,
 			target,
 			atomicPeer: [api.deployment, old.deployment, ...secrets],
 			kubectl(args) {
 				calls.push(args);
+				if (args[3] === "--raw" && args[4] === "/version")
+					return JSON.stringify({ gitVersion: controlPlane });
 				if (args[3] === "namespace")
 					return JSON.stringify({
 						metadata: {
@@ -172,6 +192,27 @@ test("binds terminating Workers, current deployments and atomic targets to named
 		),
 	);
 	assert.deepEqual(writerReadback.atomicPeer.at(-1), oldConfiguration);
+	assert.deepEqual(writerReadback.pods, [
+		{
+			...oldConfiguration,
+			uid: pod.metadata.uid,
+			adoptedReplicaSetUid: replicaSet.metadata.uid,
+		},
+	]);
+	pod.status.containerStatuses[0]!.containerID = "containerd://another-epoch";
+	assert.equal(
+		(await read()).writerReadback.boundarySha256,
+		writerReadback.boundarySha256,
+	);
+	pod.metadata.generation = 2;
+	assert.equal(
+		(await read()).writerReadback.pods?.[0]?.adoptedReplicaSetUid,
+		undefined,
+	);
+	pod.metadata.generation = 1;
+	controlPlane = "v1.35.1";
+	assert.equal((await read()).writerReadback.adoption, undefined);
+	controlPlane = "v1.36.0";
 	assert(!JSON.stringify(writerReadback).includes(pod.metadata.name));
 	assert(
 		!JSON.stringify(writerReadback).includes(
@@ -319,6 +360,16 @@ test("reads both real chart writers with a mutable bootstrap database Secret", (
 	};
 	const result = renderAckChart({
 		configuration: { enabled: true, api: data, worker: data },
+		automaticTemplatePublication: {
+			enabled: true,
+			origin: "https://agent-infra-template-publication.agent-infra.svc",
+			secretRef: { name: "publication-authorization", key: "bindings" },
+			clusterTLS: {
+				serverSecretName: "fixture-publication-tls",
+				caConfigMapName: "fixture-publication-ca",
+				deployerPort: true,
+			},
+		},
 		chartSecrets: {
 			enabled: true,
 			items: {
@@ -362,11 +413,26 @@ test("reads both real chart writers with a mutable bootstrap database Secret", (
 			spec,
 			(name, kind) => {
 				assert.notEqual(name, databaseName);
+				assert.notEqual(name, "fixture-publication-tls");
+				assert.notEqual(name, "publication-authorization");
+				if (name === "fixture-publication-ca")
+					return {
+						kind: "ConfigMap",
+						metadata: { name, namespace },
+						data: { "ca.crt": "public-test-trust" },
+					};
 				return documents.find(
 					(entry) => entry.kind === kind && entry.metadata.name === name,
 				);
 			},
 		);
-		assert.equal(fingerprint.complete, false);
+		assert.equal(fingerprint.complete, undefined);
+		assert.deepEqual(
+			runtime.env.find(
+				(entry: { name: string }) =>
+					entry.name === "PLATFORM_SESSION_RECOVERY_WRITER_POD_UID",
+			).valueFrom,
+			{ fieldRef: { fieldPath: "metadata.uid" } },
+		);
 	}
 });

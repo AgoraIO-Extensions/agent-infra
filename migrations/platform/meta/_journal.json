@@ -827,6 +827,13 @@
       "when": 1796584412955,
       "tag": "0121_session_workspace_retention_read",
       "breakpoints": true
+    },
+    {
+      "idx": 122,
+      "version": "7",
+      "when": 1796621963749,
+      "tag": "0122_session_recovery_writer_observations",
+      "breakpoints": true
     }
   ]
 }

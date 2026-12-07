@@ -510,20 +510,10 @@ async function lockBudget(
 ) {
 	await lockReserveBudget(tx);
 	if (configured) await applyReserveConfiguration(tx, configured);
-	const rows = await tx<
-		{ configuration: StoredReservePolicy }[]
-	>`select configuration from platform.session_sandbox_budgets for update`;
-	if (!rows.length) return null;
-	if (rows.length !== 1) unavailable();
-	const {
-		policy,
-		effective: config,
-		hasAccounting,
-	} = decodeReservePolicy((rows[0] ?? unavailable()).configuration);
-	// Never-enabled default-off has no accounting policy and must preserve the existing cold path.
-	if (!hasAccounting) return null;
+	const config = await readPreparationBudgetConfiguration(tx, "lock");
+	if (!config) return null;
 	// Disabled mode fences new reserve use but never revalidates or rewrites existing allocation charges.
-	if (!policy.enabled) return { ...config, enabled: false };
+	if (!config.enabled) return config;
 	// Existing allocation charges are retained as facts; missing historical charge
 	// rows are not backfilled or used to reject ordinary cold Sessions.
 	// Only the original Session lifecycle's confirmed stop receipt releases compute. PVC remains charged.
@@ -537,7 +527,23 @@ async function lockBudget(
      and o.payload->'lifecycle'->'stopReceipt'->>'targetResourceFence' = a.resource_fence::text))
    or (a.status = 'unavailable' and a.resource_observation->>'status' = 'stopped' and jsonb_typeof(a.resource_observation->'sourceStop'->'removed') = 'array')
   )`;
-	return { ...config, enabled: policy.enabled };
+	return config;
+}
+
+async function readPreparationBudgetConfiguration(
+	tx: Transaction,
+	mode: "lock" | "snapshot",
+) {
+	const rows = await tx<
+		{ configuration: StoredReservePolicy }[]
+	>`select configuration from platform.session_sandbox_budgets ${mode === "lock" ? tx`for update` : tx``}`;
+	if (!rows.length) return null;
+	if (rows.length !== 1) unavailable();
+	const { policy, effective, hasAccounting } = decodeReservePolicy(
+		(rows[0] ?? unavailable()).configuration,
+	);
+	// Never-enabled default-off preserves the original cold path.
+	return hasAccounting ? { ...effective, enabled: policy.enabled } : null;
 }
 async function usedBudget(
 	tx: Transaction,
@@ -902,8 +908,12 @@ export async function reserveSessionSandboxPreparationBudgetV1(
 	tx: Transaction,
 	sandboxId: string,
 	policy: SessionSandboxVerifiedPolicyV1,
+	mode: "lock" | "snapshot" = "lock",
 ): Promise<void> {
-	const config = await lockBudget(tx);
+	const config =
+		mode === "lock"
+			? await lockBudget(tx)
+			: await readPreparationBudgetConfiguration(tx, mode);
 	if (!config) return;
 	if (policy.namespace !== config.namespace)
 		throw new SessionSandboxPreparationBudgetErrorV1(
@@ -924,6 +934,7 @@ export async function reserveSessionSandboxPreparationBudgetV1(
 			"budget_configuration_unavailable",
 			config.failureBackoffMs,
 		);
+	if (mode === "snapshot") return;
 	const resources = {
 		cpuMillis: Math.max(row.resources.cpuMillis, approved.resources.cpuMillis),
 		memoryBytes: Math.max(

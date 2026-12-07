@@ -13,10 +13,13 @@ import {
 import {
 	parseSessionSandboxReserveConfigurationV1,
 	type SessionSandboxReserveConfigurationV1,
+	sessionSandboxReserveDigestV1,
 } from "../../packages/platform-core/src/session-sandbox-reserves.ts";
+import { sessionRecoveryEffectiveConfigurationSha256V1 } from "../../packages/platform-core/src/session-recovery-writer-configuration.ts";
 import {
 	openCodeCompanionResourceProfileRefV1,
 	parseWorkloadExecutionCapacityV1,
+	resolveNewSessionCapacityV1,
 	workloadResourceConfigurationHashV1,
 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import {
@@ -37,10 +40,42 @@ const loose = (value: unknown): Record<string, any> => {
 
 type Component = typeof components[number];
 type WriterConfiguration = SessionRecoveryWriterReadbackV1["live"][number];
+type WriterAdoption = NonNullable<SessionRecoveryWriterReadbackV1["adoption"]>;
 
+const credentialMounts: Record<string, readonly string[]> = {
+	"proxy-token": ["token"],
+	"encryption-public-key": ["public.pem"],
+	"directory-ca": ["ca.crt", "tls.crt"],
+	"directory-snapshot": ["read-token"],
+	"runtime-auth": ["runtime-grant.pem", "service-token"],
+	"keyring": ["keyring.pem"],
+	"directory": ["read-token"],
+	"template-publication": ["publications.json"],
+};
 
 type ConfigurationKind = "Secret" | "ConfigMap";
 type ReadConfiguration = (name: string, kind: ConfigurationKind) => unknown;
+
+function supportsPodGeneration(kubectl: (args: string[]) => string) {
+	try {
+		const server = loose(JSON.parse(kubectl(["-n", namespace, "get", "--raw", "/version"])));
+		const match = /^v(\d+)\.(\d+)\.\d+(?:[-+][a-z0-9.+-]+)?$/i.exec(server.gitVersion);
+		return !!match && Number(match[1]) === 1 && Number(match[2]) >= 36;
+	} catch {
+		return false;
+	}
+}
+
+/** Capture the upper time bound before adopting a fresh release on the verified conformant control plane. */
+export function readSessionRecoveryPodGenerationCutoffV1(
+	kubectl: (args: string[]) => string,
+	verifiedMaximumClockSkewMs: number,
+) {
+	assert(Number.isSafeInteger(verifiedMaximumClockSkewMs) &&
+		verifiedMaximumClockSkewMs >= 0 && verifiedMaximumClockSkewMs <= 30_000 &&
+		supportsPodGeneration(kubectl), "RECOVERY_POD_GENERATION_UNAVAILABLE");
+	return new Date(Date.now() + verifiedMaximumClockSkewMs).toISOString();
+}
 
 function stable(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(stable);
@@ -69,7 +104,7 @@ export function sessionRecoveryWriterConfigurationV1(
 	const role = component === "platform-api" ? "api" : "worker";
 	const primaryName = configurationMount(spec, role).name;
 	let complete = true;
-	const configuration = (kind: ConfigurationKind, name: string) => {
+	const configuration = (kind: ConfigurationKind, name: string, transportOnly = false) => {
 		assert(typeof name === "string" && /^[a-z0-9][a-z0-9.-]{0,252}$/.test(name));
 		// The mounted, release-bound configuration is already a named deployment
 		// input. A separate database credential, keyring or token is not.
@@ -82,12 +117,12 @@ export function sessionRecoveryWriterConfigurationV1(
 		const source = loose(observed);
 		assert(source.kind === kind && source.metadata?.name === name &&
 			(!source.metadata?.namespace || source.metadata.namespace === namespace));
-		if (source.immutable !== true) complete = false;
+		if (source.immutable !== true && !transportOnly) complete = false;
 		return source;
 	};
 	const primary = configuration("Secret", primaryName);
 	if (typeof primary?.data?.["configuration.mjs"] !== "string") complete = false;
-	const valueFrom = (input: unknown) => {
+	const valueFrom = (input: unknown, environment: string) => {
 		const ref = loose(input);
 		assert.equal(Object.keys(ref).length, 1);
 		if (ref.fieldRef) return { fieldRef: fieldReference(ref.fieldRef) };
@@ -95,12 +130,14 @@ export function sessionRecoveryWriterConfigurationV1(
 			? { kind: "Secret" as const, reference: ref.secretKeyRef }
 			: { kind: "ConfigMap" as const, reference: ref.configMapKeyRef };
 		const { name, key, optional = false } = loose(reference);
-		assert(!optional && typeof key === "string");
+		assert(!optional && typeof name === "string" && /^[a-z0-9][a-z0-9.-]{0,252}$/.test(name) && typeof key === "string");
+		if (kind === "Secret" && name !== primaryName && environment === "PLATFORM_DATABASE_URL" && key === "url")
+			return { kind, name, key };
 		const data = configuration(kind, name)?.data?.[key];
 		if (typeof data !== "string") complete = false;
 		return { kind, name, key, ...(typeof data === "string" && { contentSha256: sha(data) }) };
 	};
-	const mount = (raw: any) => {
+	const mount = (raw: any, tlsProxy: boolean) => {
 		const volume = loose(spec.volumes?.find((item: any) => item.name === raw.name));
 		const { mountPath, readOnly = false, subPath = "", subPathExpr = "", mountPropagation = "None" } = raw;
 		assert(typeof mountPath === "string" && mountPath.startsWith("/") && !subPathExpr && mountPropagation === "None");
@@ -121,7 +158,21 @@ export function sessionRecoveryWriterConfigurationV1(
 		const { secretName, name, items, optional = false, defaultMode = 420, ...other } = sourceRef;
 		assert(!optional && !Object.keys(other).length);
 		const sourceName = kind === "Secret" ? secretName : name;
-		const source = configuration(kind, sourceName);
+		const suffix = mountPath.startsWith("/var/run/agent-infra/") ? mountPath.slice("/var/run/agent-infra/".length) : "";
+		const filenames = tlsProxy && mountPath === "/server" ? ["tls.crt", "tls.key"] : credentialMounts[suffix];
+		if (kind === "Secret" && sourceName !== primaryName && filenames && readOnly && !subPath &&
+			Array.isArray(items) && items.length > 0 &&
+			items.every(({ key, path }: { key: unknown; path: unknown }) =>
+				typeof key === "string" && typeof path === "string" && filenames.includes(path) &&
+				(path === key || suffix === "template-publication"))) {
+			assert(typeof sourceName === "string" && /^[a-z0-9][a-z0-9.-]{0,252}$/.test(sourceName));
+			return { mountPath, readOnly, subPath, kind, sourceName, items, defaultMode };
+		}
+		const publicTransport = kind === "ConfigMap" && readOnly && !subPath &&
+			((mountPath === "/var/run/agent-infra/publication-ca" && Array.isArray(items) &&
+				items.length === 1 && items[0].key === "ca.crt" && items[0].path === "ca.crt") ||
+			(tlsProxy && mountPath === "/config" && sourceName === "agent-infra-publication-proxy"));
+		const source = configuration(kind, sourceName, publicTransport);
 		if (!source) return { mountPath, readOnly, subPath, kind, sourceName, items, defaultMode };
 		const data = { ...source.binaryData, ...source.data };
 		if (kind === "Secret" && sourceName === primaryName) {
@@ -134,32 +185,41 @@ export function sessionRecoveryWriterConfigurationV1(
 		}) : Object.entries(data).map(([path, content]) => ({ path, mode: defaultMode, contentSha256: sha(content) }));
 		return { mountPath, readOnly, subPath, kind, files: files.sort((a: any, b: any) => a.path.localeCompare(b.path)) };
 	};
-	const effective = (container: any) => {
+	const effective = (container: any, tlsProxy = false) => {
 		assert(!container.envFrom?.length);
 		const environment = (container.env ?? []).map((entry: any) => {
 			const { name, value, valueFrom: source, ...other } = loose(entry);
 			assert(typeof name === "string" && !Object.keys(other).length);
 			if (source) {
 				assert(value === undefined);
-				return { name, valueFrom: valueFrom(source) };
+				return { name, valueFrom: valueFrom(source, name) };
 			}
 			assert(value === undefined || typeof value === "string");
 			return { name, value: value ?? "" };
 		});
 		return {
+			name: container.name,
 			image: container.image,
 			command: container.command ?? [],
 			args: container.args ?? [],
 			workingDir: container.workingDir ?? "",
 			env: environment,
-			mounts: (container.volumeMounts ?? []).map(mount).filter(Boolean)
+			mounts: (container.volumeMounts ?? []).map((volume: unknown) => mount(volume, tlsProxy)).filter(Boolean)
 				.sort((a: any, b: any) => a.mountPath.localeCompare(b.mountPath)),
 		};
 	};
 	assert(!spec.serviceAccount || !spec.serviceAccountName || spec.serviceAccountName === spec.serviceAccount);
+	const sidecars = spec.containers.filter((entry: any) => entry !== runtime);
+	if (spec.ephemeralContainers?.length || sidecars.some((entry: any) =>
+		component !== "platform-api" || entry.name !== "publication-tls" ||
+		typeof entry.image !== "string" || !/@sha256:[a-f0-9]{64}$/.test(entry.image) ||
+		entry.env?.length || entry.envFrom?.length ||
+		!isDeepStrictEqual(entry.command, ["nginx", "-c", "/config/nginx.conf", "-g", "daemon off;"])))
+		complete = false;
 	const sha256 = sha(stable({
 		runtime: effective(runtime),
-		init: (spec.initContainers ?? []).map(effective),
+		init: (spec.initContainers ?? []).map((container: unknown) => effective(container)),
+		sidecars: sidecars.map((container: any) => effective(container, container.name === "publication-tls")),
 		serviceAccount: spec.serviceAccountName ?? spec.serviceAccount ?? "default",
 	}));
 	return complete ? { component, sha256 } : { component, sha256, complete: false };
@@ -256,6 +316,23 @@ export function readSessionRecoveryRenderedWritersV1(
 		workloadResourceConfigurationHashV1({ ...base, sessionRuntimePlacement: { compute: "acs", architecture: "amd64" } }),
 	];
 	const capacity = profiles.map(parseWorkloadExecutionCapacityV1);
+	const workerBindings = effectiveWorkerPolicy.templateModelBindings ?? [];
+	const workerCapacity = {
+		policy: { ...declared, agentWorkloadPlacement: { compute: rendered.agent } },
+		executionCapacityProfiles: capacity,
+	};
+	const admitsNew = (binding: SessionRecoveryBindingV1, scoped: boolean) => {
+		const templates = scoped ? workerBindings.map((candidate) => ({
+			...candidate, imageDigest: binding.imageDigest,
+		})) : workerBindings.filter((candidate) => candidate.imageDigest === binding.imageDigest);
+		// A scoped adopted binding inherits the template's driver and transport
+		// and can replace its digest for one Agent. Include every eligible base.
+		return [...templates, undefined].some((template) => {
+			const selected = resolveNewSessionCapacityV1(workerCapacity,
+				binding.imageDigest, template, workerBindings);
+			return selected?.resourceConfigurationHash === binding.resourceConfigurationHash;
+		});
+	};
 	const baseRef = declared.resourceProfileRef;
 	const profileRefs = [baseRef, openCodeCompanionResourceProfileRefV1(baseRef)];
 	const retainedCapacity = bindings.flatMap((binding) => {
@@ -288,18 +365,28 @@ export function readSessionRecoveryRenderedWritersV1(
 		assert(sourceSha === undefined || sourceSha === release.source.sha);
 		const reserves = parseSessionSandboxReserveConfigurationV1(reserveInput as SessionSandboxReserveConfigurationV1);
 		assert.equal(reserves.namespace, namespace);
+		const reserveAdmits = (binding: SessionRecoveryBindingV1) =>
+			reserves.enabled && reserves.profiles.some((profile) =>
+				profile.resourceConfigurationHash === binding.resourceConfigurationHash &&
+				profile.imageDigest === binding.imageDigest);
 		return {
 			...configuration,
+			processConfigurationSha256: sessionRecoveryEffectiveConfigurationSha256V1(role === "api" ? {
+				component: "platform-api",
+				reserveSha256: sessionSandboxReserveDigestV1(reserves),
+			} : {
+				component: "platform-worker",
+				reserveSha256: sessionSandboxReserveDigestV1(reserves),
+				selectedResourceHash: selectedHash,
+				agentCompute: rendered.agent,
+				profiles: capacity,
+				templateBindings: workerBindings,
+			}),
 			...(component === "platform-worker" && { retainedCapacity }),
-			admissions: bindings.filter((binding) =>
-				(component === "platform-worker" &&
-					binding.resourceConfigurationHash === selectedHash &&
-					binding.imageDigest === workload.sdkDigest) ||
-				(reserves.enabled && reserves.profiles.some((profile) =>
-					profile.resourceConfigurationHash === binding.resourceConfigurationHash &&
-					profile.imageDigest === binding.imageDigest,
-				)),
-			),
+			admissions: bindings.filter((binding) => reserveAdmits(binding) ||
+				(component === "platform-worker" && admitsNew(binding, false))),
+			possibleAdmissions: bindings.filter((binding) => reserveAdmits(binding) ||
+				(component === "platform-worker" && admitsNew(binding, true))),
 		};
 	});
 }
@@ -313,6 +400,7 @@ export async function readSessionRecoveryWriterReadbackV1(input: {
 	kubectl: (args: string[]) => string;
 	target: readonly unknown[];
 	atomicPeer: readonly unknown[];
+	adoption?: WriterAdoption;
 }) {
 	const { plan } = input;
 	const read = (args: string[]) => loose(JSON.parse(input.kubectl(["-n", namespace, ...args])));
@@ -330,6 +418,10 @@ export async function readSessionRecoveryWriterReadbackV1(input: {
 	assert.equal(install.clusterUid, plan.clusterUid);
 	assert.equal(install.namespaceUid, plan.namespaceUid);
 	assert.deepEqual(install.deployed, plan.deployed);
+	const adoption = input.adoption && supportsPodGeneration(input.kubectl) ? input.adoption : undefined;
+	const cutoff = Date.parse(adoption?.capabilityObservedThrough ?? "");
+	const afterCapability = (metadata: any) => Date.parse(metadata?.creationTimestamp) > cutoff;
+	const pods: NonNullable<SessionRecoveryWriterReadbackV1["pods"]> = [];
 	const collect = () => {
 		const list = read(["get", "pods,deployments,replicasets", "-l",
 			"app.kubernetes.io/name=agent-infra,app.kubernetes.io/component in (platform-api,platform-worker)", "-o", "json"]);
@@ -366,18 +458,19 @@ export async function readSessionRecoveryWriterReadbackV1(input: {
 		const component = metadata?.labels?.["app.kubernetes.io/component"];
 		assert(components.includes(component) && metadata.namespace === namespace && typeof metadata.uid === "string" && typeof metadata.resourceVersion === "string");
 		const deployment = deployments[components.indexOf(component)];
+		let parent: any;
 		if (kind === "ReplicaSet") {
 			assert(metadata.ownerReferences?.some((owner: any) => owner.controller === true && owner.kind === "Deployment" && owner.uid === deployment.metadata.uid));
 			if (row.spec?.replicas === 0 && !(row.status?.replicas > 0)) continue;
 		} else if (kind === "Pod") {
-			const parent = rows.find((item: any) => item.kind === "ReplicaSet" && metadata.ownerReferences?.some((owner: any) => owner.controller === true && owner.kind === "ReplicaSet" && owner.uid === item.metadata.uid));
+			parent = rows.find((item: any) => item.kind === "ReplicaSet" && metadata.ownerReferences?.some((owner: any) => owner.controller === true && owner.kind === "ReplicaSet" && owner.uid === item.metadata.uid));
 			assert(parent?.metadata.ownerReferences?.some((owner: any) => owner.controller === true && owner.kind === "Deployment" && owner.uid === deployment.metadata.uid));
 			if (["Failed", "Succeeded"].includes(row.status?.phase)) continue;
 		} else {
 			assert(kind === "Deployment" && row === deployment);
 		}
 		const spec = kind === "Pod" ? row.spec : row.spec?.template?.spec;
-		live.push(sessionRecoveryWriterConfigurationV1(component, spec, (name, kind) => {
+		const configuration = sessionRecoveryWriterConfigurationV1(component, spec, (name, kind) => {
 			const observed = readConfiguration(name, kind);
 			if (!observed) return undefined;
 			const source = loose(observed);
@@ -387,13 +480,26 @@ export async function readSessionRecoveryWriterReadbackV1(input: {
 				assert(Number.isFinite(podCreated) && Number.isFinite(sourceCreated) && sourceCreated < podCreated);
 			}
 			return source;
-		}));
+		});
+		live.push(configuration);
+		if (kind === "Pod") {
+			const adopted = metadata.generation === 1 && afterCapability(parent?.metadata) && afterCapability(metadata) &&
+				Date.parse(metadata.creationTimestamp) >= Date.parse(parent.metadata.creationTimestamp) &&
+				adoption?.replicaSets.some((entry) => entry.component === component && entry.uid === parent.metadata.uid);
+			pods.push({ ...configuration, uid: metadata.uid, ...(adopted && { adoptedReplicaSetUid: parent.metadata.uid }) });
+		}
 	}
 	const target = renderWriters(input.target, readConfiguration);
 	const atomicPeer = renderWriters(input.atomicPeer, readConfiguration);
 	for (const { name, kind } of dependencies.values()) readConfiguration(name, kind);
 	assert.deepEqual(await readInstallation(), install);
-	const boundary = (items: any[]) => items.map((row) => [row.metadata.uid, row.metadata.resourceVersion]);
+	if (adoption) assert(supportsPodGeneration(input.kubectl));
+	const boundary = (items: any[]) => items.map(({ kind, metadata, spec, status }) => [
+		kind, metadata.uid, metadata.generation, metadata.creationTimestamp, metadata.deletionTimestamp,
+		metadata.ownerReferences, metadata.labels?.["app.kubernetes.io/component"],
+		kind === "Pod" ? ["Failed", "Succeeded"].includes(status?.phase) : (status?.replicas ?? 0) > 0,
+		sha(stable(spec)),
+	]);
 	assert.deepEqual(boundary(collect()), boundary(rows));
 	const writerReadback = SessionRecoveryWriterReadbackV1Schema.parse({
 		observedAt: new Date().toISOString(),
@@ -401,6 +507,8 @@ export async function readSessionRecoveryWriterReadbackV1(input: {
 			(a.kind + "/" + a.name).localeCompare(b.kind + "/" + b.name))]),
 		...install,
 		live: [...new Map(live.map((row) => [JSON.stringify(row), row])).values()],
+		pods,
+		...(adoption && { adoption }),
 		target,
 		atomicPeer,
 	});

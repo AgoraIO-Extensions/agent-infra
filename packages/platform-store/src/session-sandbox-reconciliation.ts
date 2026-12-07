@@ -722,12 +722,30 @@ async function reconciliationLeaseCurrent(
 	return lease?.current === true;
 }
 
-/** Recheck the same authority and policy used by a running reconciliation claim. */
+function claimPolicyCompatible(
+	context: NonNullable<Awaited<ReturnType<typeof reconciliationContext>>>,
+) {
+	const { allocation } = context;
+	return (
+		!allocation.resource_policy ||
+		reconciliationPolicyMatches(
+			allocation.resource_policy,
+			context.policy,
+			context.purpose,
+		) ||
+		(context.purpose === "prepare" &&
+			!!context.lifecycle?.stopReceipt &&
+			allocation.desired_state === "stopped")
+	);
+}
+
+/** Recheck the real preparation policy for a due delivery or the original live owner. */
 export async function readSessionSandboxPreparationClaimV1(
 	transaction: Transaction,
 	itemId: string,
 	policy: SessionSandboxWorkerPolicyV1,
 	directory: TaskUserDirectoryV1 | undefined,
+	selector: { mode: "due" } | { mode: "owned"; leaseOwner: string },
 ) {
 	const context = await reconciliationContext(
 		transaction,
@@ -741,13 +759,45 @@ export async function readSessionSandboxPreparationClaimV1(
 	const { outbox, allocation, lifecycle, sandbox } = context;
 	const resourceFence = Number(allocation.resource_fence);
 	const deliveryFence = Number(outbox.delivery_fence);
+	if (selector.mode === "due") {
+		const due =
+			(["pending", "retry_scheduled"].includes(outbox.status) &&
+				outbox.available_now) ||
+			(outbox.status === "processing" &&
+				outbox.lease_expires_at &&
+				outbox.lease_expires_at <= outbox.decision_at);
+		if (
+			!due ||
+			!claimPolicyCompatible(context) ||
+			!Number.isSafeInteger(Math.max(1, resourceFence)) ||
+			!Number.isSafeInteger(deliveryFence + 1)
+		)
+			return undefined;
+		try {
+			await reserveSessionSandboxPreparationBudgetV1(
+				transaction,
+				sandbox.sandboxId,
+				context.policy,
+				"snapshot",
+			);
+		} catch (error) {
+			if (error instanceof SessionSandboxPreparationBudgetErrorV1)
+				return undefined;
+			throw error;
+		}
+		return {
+			policy: context.policy,
+			resourceFence: Math.max(1, resourceFence),
+			deliveryFence: deliveryFence + 1,
+		};
+	}
 	const payload = outbox.payload as {
 		deployment?: unknown;
 		modelProjection?: unknown;
 	};
 	if (
 		outbox.status !== "processing" ||
-		!outbox.lease_owner ||
+		outbox.lease_owner !== selector.leaseOwner ||
 		!outbox.lease_expires_at ||
 		outbox.lease_expires_at <= outbox.decision_at ||
 		!Number.isSafeInteger(deliveryFence) ||
@@ -770,7 +820,7 @@ export async function readSessionSandboxPreparationClaimV1(
 	)
 		return undefined;
 	return (await reconciliationLeaseCurrent(transaction, itemId))
-		? context.policy
+		? { policy: context.policy, resourceFence, deliveryFence }
 		: undefined;
 }
 
@@ -832,19 +882,7 @@ export async function claimSandboxReconciliation(
 		wait("lease_ineligible");
 		return null;
 	}
-	if (
-		allocation.resource_policy &&
-		!reconciliationPolicyMatches(
-			allocation.resource_policy,
-			context.policy,
-			context.purpose,
-		) &&
-		!(
-			context.purpose === "prepare" &&
-			context.lifecycle?.stopReceipt &&
-			allocation.desired_state === "stopped"
-		)
-	) {
+	if (!claimPolicyCompatible(context)) {
 		wait("policy_changed");
 		return null;
 	}

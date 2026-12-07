@@ -10,6 +10,8 @@ test("a split Ready API fleet cannot establish a recovery conclusion", () => {
 		configurationSha256: "b".repeat(64),
 		observationSha256: "c".repeat(64),
 		observedAt,
+		writerObservedFrom: new Date(Date.parse(observedAt) - 10).toISOString(),
+		writerObservedThrough: observedAt,
 		bindings: [
 			{
 				resourceConfigurationHash: "d".repeat(64),
@@ -135,6 +137,8 @@ test("each Ready API is contacted on 8444 with the fixed service certificate", a
 					configurationSha256: "1".repeat(64),
 					observationSha256: "2".repeat(64),
 					observedAt: new Date().toISOString(),
+					writerObservedFrom: new Date(Date.now() - 1).toISOString(),
+					writerObservedThrough: new Date().toISOString(),
 					bindings: [
 						{
 							...bindings[0],

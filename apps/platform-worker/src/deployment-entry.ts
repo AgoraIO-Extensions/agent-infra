@@ -17,6 +17,8 @@ import {
 	resolveWorkerEffectiveEgressV1,
 	type SessionSandboxReserveConfigurationV1,
 	type SessionWorkspaceRetentionPolicyV1,
+	sessionRecoveryEffectiveConfigurationSha256V1,
+	sessionRecoveryScopedWriterConfigurationSha256V1,
 	sessionSandboxReserveDigestV1,
 } from "@agent-infra/platform-core";
 import {
@@ -1519,6 +1521,36 @@ async function createPreparedOwning(
 			)?.maximumWaitingTasksPerAgent,
 			workerId: instanceId,
 			signing,
+			sessionRecoveryConfigurationSha256:
+				sessionRecoveryEffectiveConfigurationSha256V1({
+					component: "platform-worker",
+					selectedResourceHash: workloadResourceConfigurationHashV1(
+						workload.policy,
+					),
+					agentCompute:
+						workload.policy.agentWorkloadPlacement?.compute ?? "eci",
+					profiles: workload.executionCapacityProfiles ?? [],
+					templateBindings: workload.templateModelBindings ?? [],
+					reserveSha256: sessionSandboxReserves
+						? sessionSandboxReserveDigestV1(sessionSandboxReserves)
+						: null,
+				}),
+			sessionRecoveryScopedConfigurationSha256:
+				sessionRecoveryScopedWriterConfigurationSha256V1(
+					new Map(
+						[
+							...new Set([
+								...workload.committedTemplateReleases.keys(),
+								...(workload.singleAgentTemplateRelease
+									? [workload.singleAgentTemplateRelease.target.agentId]
+									: []),
+							]),
+						].map((agentId) => [
+							agentId,
+							workerTemplateBindingsForAgentV1(workload, agentId),
+						]),
+					),
+				),
 			directory,
 			...(authorizedInstallation
 				? { connectionInstallation: authorizedInstallation }

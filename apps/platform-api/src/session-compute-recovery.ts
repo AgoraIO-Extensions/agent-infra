@@ -76,7 +76,8 @@ function verifyWriterReadback(
 	expected: SessionRecoveryInstallationV1["scopes"][number]["writers"],
 ) {
 	const observed = query.writerReadback;
-	if (!observed) return { admissions: [], fenced: [] };
+	const unresolved = { pods: [], future: [], fenced: [] };
+	if (!observed) return unresolved;
 	const now = Date.now();
 	const at = Date.parse(observed.observedAt);
 	if (
@@ -87,7 +88,7 @@ function verifyWriterReadback(
 		at < now - 30_000
 	)
 		throw new RecoveryDenied();
-	if (!expected) return { admissions: [], fenced: [] };
+	if (!expected) return unresolved;
 
 	const hasBoth = (values: typeof observed.live) =>
 		new Set(values.map(({ component }) => component)).size === 2;
@@ -112,28 +113,51 @@ function verifyWriterReadback(
 	};
 	const live = observed.live.map(resolve);
 	const future = [...observed.target, ...observed.atomicPeer].map(resolve);
-	const admissions = live.flatMap((entry) => entry?.admissions ?? []);
-	const retainedCapacity = live.flatMap((entry) =>
-		entry?.component === "platform-worker"
-			? (entry.retainedCapacity ?? [])
-			: [],
+	if (!observed.pods || !observed.adoption || !expected.adoption)
+		return unresolved;
+	if (
+		!isDeepStrictEqual(observed.adoption, expected.adoption) ||
+		new Set(observed.pods.map(({ uid }) => uid)).size !== observed.pods.length
+	)
+		throw new RecoveryDenied();
+	const pods = observed.pods.flatMap((pod) => {
+		const entry = resolve(pod);
+		const configurationSha256 = entry?.processConfigurationSha256;
+		if (
+			!entry ||
+			!configurationSha256 ||
+			!pod.adoptedReplicaSetUid ||
+			!expected.adoption?.replicaSets.some(
+				({ component, uid }) =>
+					component === pod.component && uid === pod.adoptedReplicaSetUid,
+			)
+		)
+			return [];
+		return [{ ...entry, podUid: pod.uid, configurationSha256 }];
+	});
+	const fullyAdopted =
+		pods.length === observed.pods.length &&
+		hasBoth(pods) &&
+		[...live, ...future].every(
+			(entry) =>
+				entry?.processConfigurationSha256 !== undefined &&
+				entry.possibleAdmissions !== undefined,
+		);
+	const couldWrite = [...live, ...future].flatMap(
+		(entry) => entry?.possibleAdmissions ?? entry?.admissions ?? [],
 	);
-	if ([...live, ...future].some((entry) => entry === undefined))
-		return { admissions, retainedCapacity, fenced: [] };
-	const couldWrite = [
-		...admissions,
-		...future.flatMap((entry) => entry?.admissions ?? []),
-	];
-	const fenced = query.plan.bindings.filter(
-		(binding) =>
-			!couldWrite.some(
-				(writer) =>
-					writer.resourceConfigurationHash ===
-						binding.resourceConfigurationHash &&
-					writer.imageDigest === binding.imageDigest,
-			),
-	);
-	return { admissions, retainedCapacity, fenced };
+	const fenced = fullyAdopted
+		? query.plan.bindings.filter(
+				(binding) =>
+					!couldWrite.some(
+						(writer) =>
+							writer.resourceConfigurationHash ===
+								binding.resourceConfigurationHash &&
+							writer.imageDigest === binding.imageDigest,
+					),
+			)
+		: [];
+	return { pods, future: [...observed.target, ...observed.atomicPeer], fenced };
 }
 
 export function createSessionComputeRecoveryAppV1(

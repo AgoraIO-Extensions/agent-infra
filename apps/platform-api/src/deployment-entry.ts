@@ -16,6 +16,9 @@ import { readOperationsConfigurationV2 } from "@agent-infra/observability/operat
 import {
 	captureConnectionConsumerRegistrationPolicyV1,
 	parseEvaluationAnalysisPolicyV1,
+	sessionRecoveryEffectiveConfigurationSha256V1,
+	sessionRecoveryWriterPodUidV1,
+	sessionSandboxReserveDigestV1,
 } from "@agent-infra/platform-core";
 import {
 	type ConnectionManualInstallationDeploymentV1,
@@ -24,6 +27,7 @@ import {
 	PostgresOidcIdentityStore,
 	PostgresPlatformUserDisablesV1,
 	readConnectionManualInstallationEnvironmentV1,
+	startSessionRecoveryWriterObservationV1,
 } from "@agent-infra/platform-store";
 import {
 	readConnectionConsumerEnvironmentConfigurationV1,
@@ -286,6 +290,25 @@ const deploymentAgentVersion = resolveDeploymentSkillAgentVersionV1(
 	process.env.AGENT_INFRA_AGENT_VERSION,
 );
 const configuredDatabaseUrl = databaseUrl;
+export function observeSessionRecoveryWriterV1() {
+	const podUid = sessionRecoveryWriterPodUidV1(process.env);
+	if (!podUid) return undefined;
+	const configuration = sessionReserveDeployment.configuration;
+	return startSessionRecoveryWriterObservationV1(
+		configuredDatabaseUrl,
+		{
+			component: "platform-api",
+			podUid,
+			configurationSha256: sessionRecoveryEffectiveConfigurationSha256V1({
+				component: "platform-api",
+				reserveSha256: configuration
+					? sessionSandboxReserveDigestV1(configuration)
+					: null,
+			}),
+		},
+		() => ({ accepting: true, continuing: true }),
+	);
+}
 if (!oidc || !directorySnapshot)
 	throw new Error("OIDC and directory snapshot configuration are required");
 if (typeof directorySearch !== "function")

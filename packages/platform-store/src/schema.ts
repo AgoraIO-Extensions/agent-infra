@@ -372,5 +372,6 @@ export {
 	evaluationVersions,
 	taskFeedback,
 } from "./schema-evaluation.js";
+export { sessionRecoveryWriterObservations } from "./schema-session-recovery-writers.js";
 export * from "./schema-session-sandbox-reserves.js";
 export { sessionSandboxAllocations } from "./schema-session-sandboxes";

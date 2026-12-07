@@ -19,6 +19,7 @@ import {
 	type SessionSandboxObservationV1,
 	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxResourceIdentityV1,
+	sessionRecoveryWriterPodUidV1,
 	sessionSandboxRetryDelayMsV1,
 } from "@agent-infra/platform-core";
 import {
@@ -34,6 +35,7 @@ import {
 	platformQueueResourceSnapshotTimeoutMs,
 	type SessionSandboxClaimWaitReasonV1,
 	type SessionSandboxWorkerPolicyV1,
+	startSessionRecoveryWriterObservationV1,
 } from "@agent-infra/platform-store";
 import {
 	type BrowserHandoffCommandInvocationV1,
@@ -72,6 +74,8 @@ export interface PlatformConversationWorkerOptionsV2
 	readonly databaseUrl: string;
 	readonly externalServiceDecryptor?: import("@agent-infra/platform-core").SecretActivationDecryptorPortV1;
 	readonly maximumWaitingTasksPerAgent?: number;
+	readonly sessionRecoveryConfigurationSha256?: string;
+	readonly sessionRecoveryScopedConfigurationSha256?: string;
 	/** Default off: the acceptance window that enables reading Host safety evidence. */
 	readonly safetyEvidenceWindow?: import("@agent-infra/contracts/runtime").RuntimeSafetyEvidenceWindowV1;
 	/** Closes deployment-owned stores assembled outside the Worker process. */
@@ -1407,6 +1411,7 @@ export function createPlatformConversationWorkerV2(
 				NonNullable<PlatformConversationWorkerOptionsV2["workspaceRetention"]>
 		  >
 		| undefined;
+	let stopWriterObservation: (() => Promise<void>) | undefined;
 	return {
 		tick,
 		async browserHandoff(input: PlatformConversationBrowserHandoffInputV1) {
@@ -1428,6 +1433,24 @@ export function createPlatformConversationWorkerV2(
 			workspaceRetention = options.workspaceRetention?.(signal);
 			started = true;
 			lifecycleStatus = "running";
+			const podUid = sessionRecoveryWriterPodUidV1(process.env);
+			if (podUid && options.sessionRecoveryConfigurationSha256) {
+				stopWriterObservation = startSessionRecoveryWriterObservationV1(
+					options.databaseUrl,
+					{
+						component: "platform-worker",
+						podUid,
+						leaseOwner: options.workerId,
+						configurationSha256: options.sessionRecoveryConfigurationSha256,
+						scopedConfigurationSha256:
+							options.sessionRecoveryScopedConfigurationSha256,
+					},
+					() => ({
+						accepting: !signal.aborted,
+						continuing: !signal.aborted || running.size > 0,
+					}),
+				);
+			}
 			log("CONVERSATION_DISPATCH_STARTED");
 			void poll();
 			sampleResources();
@@ -1458,6 +1481,9 @@ export function createPlatformConversationWorkerV2(
 					...[...running.values()].map((entry) => entry.promise),
 				]);
 				const closeResults = await Promise.allSettled([
+					Promise.resolve()
+						.then(() => stopWriterObservation?.())
+						.catch(() => undefined),
 					Promise.resolve().then(() => wakeups?.close()),
 					Promise.resolve().then(() => transaction.close()),
 					Promise.resolve().then(() => store.close()),

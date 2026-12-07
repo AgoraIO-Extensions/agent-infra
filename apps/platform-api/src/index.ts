@@ -90,6 +90,7 @@ interface DeploymentStartOptions {
 
 interface PlatformApiDeploymentModule {
 	previewFileSdkCredentialsVerified?: boolean;
+	observeSessionRecoveryWriterV1?: () => (() => Promise<void>) | undefined;
 	createPlatformApiAssemblyInput():
 		| PlatformApiAssemblyInput
 		| Promise<PlatformApiAssemblyInput>;
@@ -104,6 +105,7 @@ interface PlatformApiDeploymentModule {
 
 interface LoadedPlatformApiAssembly extends PlatformApiAssembly {
 	previewFileSdkCredentialsVerified?: boolean;
+	observeSessionRecoveryWriterV1(): void;
 	browserAuth?: BrowserAuthHandler;
 	standardTemplateReleaseApp?: StandardTemplateReleaseApp;
 }
@@ -327,6 +329,7 @@ export async function loadPlatformApiAssembly(
 		}
 		throw error;
 	}
+	let stopWriterObservation: (() => Promise<void>) | undefined;
 	return {
 		dependencies: assembly.dependencies,
 		readResourceSnapshot: assembly.readResourceSnapshot,
@@ -334,8 +337,16 @@ export async function loadPlatformApiAssembly(
 		standardTemplateReleaseApp,
 		previewFileSdkCredentialsVerified:
 			deployment.previewFileSdkCredentialsVerified === true,
+		observeSessionRecoveryWriterV1() {
+			try {
+				stopWriterObservation ??= deployment.observeSessionRecoveryWriterV1?.();
+			} catch {
+				// Recovery observation failure has no effect on API startup.
+			}
+		},
 		async close() {
 			try {
+				await stopWriterObservation?.().catch(() => undefined);
 				await assembly.close();
 			} finally {
 				try {
@@ -419,6 +430,7 @@ export async function startPlatformApiFromDeployment(
 			if (server?.listening) onListening();
 		});
 		if (!assembly) throw new Error("Platform API assembly is unavailable");
+		assembly.observeSessionRecoveryWriterV1();
 		if (observability.status().enabled) {
 			resourceSampling = startPlatformResourceSampling(
 				assembly.readResourceSnapshot,

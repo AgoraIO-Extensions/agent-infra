@@ -2,11 +2,11 @@ import { z } from "zod";
 
 export const sessionComputeRecoveryPathV1 =
 	"/internal/ops/session-compute-recovery";
-// The compact v1 Plan contains up to 24 binding pairs, 52 writer rows and 32
-// 128-byte reasons. Leave room for ZIP metadata and an uncompressed member.
-export const sessionRecoveryMaximumPlanBytesV1 = 32 * 1024;
-export const sessionRecoveryMaximumArchiveBytesV1 = 36 * 1024;
-export const sessionRecoveryMaximumRequestBytesV1 = 80 * 1024;
+// Include 24 binding pairs, 52 writer configurations, 48 Pod identities and
+// 32 128-byte reasons. Each enclosing layer also allows an uncompressed member.
+export const sessionRecoveryMaximumPlanBytesV1 = 48 * 1024;
+export const sessionRecoveryMaximumArchiveBytesV1 = 52 * 1024;
+export const sessionRecoveryMaximumRequestBytesV1 = 112 * 1024;
 export const sessionComputeRecoveryAudienceV1 = (hash: string) =>
 	`urn:agent-infra:session-compute-recovery:v1:${hash}`;
 export const recoverySha256V1 = z.string().regex(/^[a-f0-9]{64}$/);
@@ -75,6 +75,10 @@ const writerConfiguration = z.strictObject({
 	// A partial readback is bound for drift, but cannot prove writer admission.
 	complete: z.literal(false).optional(),
 });
+const writerAdoption = z.strictObject({
+	capabilityObservedThrough: instant,
+	replicaSets: z.array(z.strictObject({ component, uid })).min(2).max(24),
+});
 
 export const SessionRecoveryWriterReadbackV1Schema = z.strictObject({
 	observedAt: instant,
@@ -84,6 +88,18 @@ export const SessionRecoveryWriterReadbackV1Schema = z.strictObject({
 	deployed: release,
 	// Each live Deployment, ReplicaSet or Pod that may still execute the writer.
 	live: z.array(writerConfiguration).min(2).max(48),
+	// The native membership can include a Pod for which birth or immutable
+	// inputs could not yet be established. It still prevents full coverage.
+	pods: z
+		.array(
+			writerConfiguration.extend({
+				uid,
+				adoptedReplicaSetUid: uid.optional(),
+			}),
+		)
+		.max(48)
+		.optional(),
+	adoption: writerAdoption.optional(),
 	// Candidate and native fallback must be recognized by the adopted policy.
 	target: z.array(writerConfiguration).length(2),
 	atomicPeer: z.array(writerConfiguration).length(2),
@@ -142,6 +158,8 @@ export const SessionRecoveryProjectionV1Schema = z.strictObject({
 	configurationSha256: recoverySha256V1,
 	observationSha256: recoverySha256V1,
 	observedAt: instant,
+	writerObservedFrom: instant.optional(),
+	writerObservedThrough: instant.optional(),
 	bindings: z
 		.array(
 			SessionRecoveryBindingV1Schema.extend({
@@ -189,6 +207,11 @@ export const SessionRecoveryInstallationV1Schema = z.strictObject({
 							.array(
 								writerConfiguration.extend({
 									admissions: z.array(bindings.element).max(24),
+									possibleAdmissions: z
+										.array(bindings.element)
+										.max(24)
+										.optional(),
+									processConfigurationSha256: recoverySha256V1.optional(),
 									retainedCapacity: z
 										.array(retainedCapacity)
 										.max(48)
@@ -199,6 +222,7 @@ export const SessionRecoveryInstallationV1Schema = z.strictObject({
 							.max(64),
 						target: z.array(writerConfiguration).length(2),
 						atomicPeer: z.array(writerConfiguration).length(2),
+						adoption: writerAdoption.optional(),
 					})
 					.optional(),
 			}),

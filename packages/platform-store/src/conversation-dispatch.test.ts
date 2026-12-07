@@ -72,6 +72,7 @@ import {
 	startPostgresTestDatabase,
 } from "./postgres-test.ts";
 import { createPostgresSessionComputeRecoveryReaderV1 } from "./session-compute-recovery.js";
+import { startSessionRecoveryWriterObservationV1 } from "./session-recovery-writer-observations.js";
 import {
 	markSessionSandboxReadyFixture,
 	seedSessionSandboxFixture,
@@ -3524,7 +3525,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			const request = {
 				schemaVersion: 1 as const,
 				itemId: `conversation:sandbox:${work.conversationId}:1`,
-				workerId: "replacement-worker",
+				workerId: randomUUID(),
 				leaseDurationMs: 30_000,
 			};
 			if (mode === "restart-with-frozen-skill") {
@@ -4315,22 +4316,42 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 						databaseUrl,
 						userDirectory,
 					);
+					const pod = {
+						component: "platform-worker" as const,
+						sha256: "b".repeat(64),
+						podUid: randomUUID(),
+						configurationSha256: "6".repeat(64),
+						admissions: [],
+						retainedCapacity: [
+							{
+								...original,
+								resourceProfileRef: currentCapacity.resourceProfileRef,
+								maximumConcurrentExecutions:
+									currentCapacity.maximumConcurrentExecutions,
+								verifiedResourceHashes: [
+									currentCapacity.resourceConfigurationHash,
+								],
+							},
+						],
+					};
+					const observe = (leaseOwner: string) =>
+						startSessionRecoveryWriterObservationV1(
+							databaseUrl,
+							{
+								component: pod.component,
+								podUid: pod.podUid,
+								configurationSha256: pod.configurationSha256,
+								leaseOwner,
+							},
+							() => ({ accepting: true, continuing: true }),
+						);
+					let closeObservation = observe(request.workerId);
 					const projectWriter = async () =>
 						(
 							await reader.read([original], installation, {
-								admissions: [],
+								pods: [pod],
+								future: [],
 								fenced: [],
-								retainedCapacity: [
-									{
-										...original,
-										resourceProfileRef: currentCapacity.resourceProfileRef,
-										maximumConcurrentExecutions:
-											currentCapacity.maximumConcurrentExecutions,
-										verifiedResourceHashes: [
-											currentCapacity.resourceConfigurationHash,
-										],
-									},
-								],
 							})
 						).bindings[0]?.writer;
 					try {
@@ -4338,13 +4359,22 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 						active = false;
 						expect(await projectWriter()).toBe("unknown");
 						active = true;
-						const [lease] =
-							await client`select lease_expires_at from platform.outbox_items where id = ${request.itemId}`;
-						await client`update platform.outbox_items set lease_expires_at = now() - interval '1 second' where id = ${request.itemId}`;
+						await closeObservation();
+						closeObservation = observe(randomUUID());
 						expect(await projectWriter()).toBe("unknown");
-						await client`update platform.outbox_items set lease_expires_at = ${lease!.lease_expires_at} where id = ${request.itemId}`;
+						const [lease] =
+							await client`select lease_expires_at, available_at from platform.outbox_items where id = ${request.itemId}`;
+						await client`update platform.outbox_items set lease_expires_at = now() - interval '1 second' where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("present");
+						await client`update platform.outbox_items set status = 'pending', available_at = now(), lease_owner = null, lease_expires_at = null where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("present");
+						await client`update platform.outbox_items set status = 'retry_scheduled', available_at = now() + interval '30 seconds', lease_owner = null, lease_expires_at = null where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("unknown");
+						await client`update platform.outbox_items set available_at = now() - interval '1 second' where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("present");
+						await client`update platform.outbox_items set status = 'processing', lease_owner = ${request.workerId}, lease_expires_at = ${lease!.lease_expires_at}, available_at = ${lease!.available_at} where id = ${request.itemId}`;
 					} finally {
-						await reader.close();
+						await Promise.all([reader.close(), closeObservation()]);
 					}
 				}
 				if (mode === "stop-during-prepare") {

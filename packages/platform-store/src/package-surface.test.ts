@@ -173,6 +173,7 @@ describe("platform-store package surface", () => {
 			"resolveTimedOutUnknownStopInTransactionV1",
 			"runStoreQueryOperation",
 			"runtimeSafetyEvidenceDigestV1",
+			"startSessionRecoveryWriterObservationV1",
 			"storeSlowQueryThresholdMs",
 			"validateWecomSetupCredentialRecordV1",
 			"verifiedSessionDeploymentV1",

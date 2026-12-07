@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import {
 	type SessionRecoveryBindingV1,
 	type SessionRecoveryConclusionV1,
@@ -8,6 +9,7 @@ import {
 } from "@agent-infra/contracts/pilot";
 import type { TaskUserDirectoryV1 } from "@agent-infra/platform-core";
 import postgres from "./observed-postgres.js";
+import { readSessionRecoveryWriterObservationsV1 } from "./session-recovery-writer-observations.js";
 import { readSessionSandboxPreparationClaimV1 } from "./session-sandbox-reconciliation.js";
 import {
 	workspaceReclamationCompleted,
@@ -28,9 +30,24 @@ const matchesPolicy = (
 	left.imageDigest === right.imageDigest;
 
 type WriterReadback = {
+	pods: readonly {
+		component: "platform-api" | "platform-worker";
+		sha256: string;
+		podUid: string;
+		configurationSha256: string;
+		admissions: readonly SessionRecoveryBindingV1[];
+		retainedCapacity?: readonly SessionRecoveryRetainedCapacityV1[];
+	}[];
+	future: readonly {
+		component: "platform-api" | "platform-worker";
+		sha256: string;
+	}[];
+	fenced: readonly SessionRecoveryBindingV1[];
+};
+
+type VerifiedWriters = {
 	admissions: readonly SessionRecoveryBindingV1[];
 	fenced: readonly SessionRecoveryBindingV1[];
-	retainedCapacity?: readonly SessionRecoveryRetainedCapacityV1[];
 };
 
 type PolicyFact = {
@@ -43,15 +60,17 @@ type PolicyFact = {
 	allocation: boolean;
 	intent: boolean;
 	claim_item: string | null;
+	claim_state: "due" | "owned" | null;
+	claim_owner: string | null;
 };
 
 function project(
 	binding: SessionRecoveryBindingV1,
 	facts: PolicyFact[],
 	installation: SessionRecoveryInstallationV1,
-	writers: WriterReadback,
+	writers: VerifiedWriters,
 	complete: boolean,
-	confirmedClaims: ReadonlySet<string>,
+	confirmedClaims: ReadonlyMap<string, unknown>,
 ) {
 	const historicalSources = installation.history.filter((entry) =>
 		matchesPolicy(entry, binding),
@@ -70,6 +89,7 @@ function project(
 		)
 			? "present"
 			: complete &&
+					knownSource &&
 					writers.fenced.some((entry) =>
 						sameSessionRecoveryBindingV1(entry, binding),
 					)
@@ -121,14 +141,97 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 			writers: WriterReadback,
 			signal?: AbortSignal,
 		) {
+			const uids = writers.pods.map(({ podUid }) => podUid);
+			const matchWriters = (
+				observations: Awaited<
+					ReturnType<typeof readSessionRecoveryWriterObservationsV1>
+				>,
+			) =>
+				observations.flatMap((observation) => {
+					const config = writers.pods.find(
+						(pod) => pod.podUid === observation.podUid,
+					);
+					return config &&
+						config.component === observation.component &&
+						config.configurationSha256 === observation.configurationSha256
+						? [{ ...observation, config }]
+						: [];
+				});
+			let cutoff: string | undefined;
+			if (uids.length) {
+				const [start] = await client<
+					{ at: string }[]
+				>`select clock_timestamp()::text as at`;
+				cutoff = start?.at;
+				if (cutoff) {
+					const deadline = performance.now() + 3_250;
+					// Publication creates rows after this request. Waiting must happen
+					// outside the final snapshot to observe later commits.
+					for (;;) {
+						signal?.throwIfAborted();
+						const rows = await readSessionRecoveryWriterObservationsV1(
+							client,
+							uids,
+							cutoff,
+						);
+						if (
+							matchWriters(rows).length === uids.length ||
+							performance.now() >= deadline
+						)
+							break;
+						await delay(125, undefined, { signal });
+					}
+				}
+			}
 			return client.begin(
 				"isolation level repeatable read read only",
 				async (tx) => {
 					await tx`set local statement_timeout = '5000ms'`;
 					const [snapshot] = await tx<{ observed_at: Date }[]>`
-					select transaction_timestamp() as observed_at`;
+					select date_trunc('milliseconds', transaction_timestamp()) +
+						(transaction_timestamp() > date_trunc('milliseconds', transaction_timestamp()))::int *
+						interval '1 millisecond' as observed_at`;
+					const active = cutoff
+						? matchWriters(
+								await readSessionRecoveryWriterObservationsV1(tx, uids, cutoff),
+							)
+						: [];
+					const confirmedWriters: VerifiedWriters = {
+						admissions: active.flatMap((observer) =>
+							observer.accepting ? observer.config.admissions : [],
+						),
+						fenced:
+							active.length === uids.length &&
+							active.every(
+								(observer) => observer.accepting || observer.continuing,
+							) &&
+							writers.future.every((expected) =>
+								active.some(
+									({ config }) =>
+										config.component === expected.component &&
+										config.sha256 === expected.sha256,
+								),
+							)
+								? writers.fenced
+								: [],
+					};
 					const facts = await tx<PolicyFact[]>`
-					with permanently_reclaimed as (
+					with new_cold as (
+						select a.conversation_id
+						from platform.session_sandbox_allocations a join platform.outbox_items o
+							on o.scope_type = 'conversation' and o.scope_id = a.conversation_id
+							and o.operation = 'conversation.sandbox.reconcile.v1'
+							and o.id = 'conversation:sandbox:' || a.conversation_id || ':1'
+						where a.session_generation = 1 and a.resource_fence = 0
+							and a.status = 'allocated' and a.desired_state = 'running'
+							and a.resource_policy is null and a.resource_observation is null
+							and a.admission_profile_digest is null
+							and o.status in ('pending','retry_scheduled') and o.delivery_fence = 0 and o.attempt_count = 0
+							and o.payload = jsonb_build_object('schemaVersion', 1, 'conversationId', a.conversation_id, 'sessionGeneration', 1)
+							and not exists(select 1 from platform.outbox_items other
+								where other.scope_type = 'conversation' and other.scope_id = a.conversation_id
+									and other.operation = 'conversation.sandbox.reconcile.v1' and other.id <> o.id)
+					), permanently_reclaimed as (
 						select a.conversation_id
 						from platform.session_sandbox_allocations a
 						join platform.conversations c on c.id = a.conversation_id
@@ -154,8 +257,10 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 								and active.operation = 'conversation.sandbox.reconcile.v1'
 								and active.status in ('pending', 'retry_scheduled', 'processing'))
 					), current_intents as (
-						select o.scope_id, o.id, o.xmin::text as version,
+						select o.scope_id, o.id, concat_ws(':', o.status, o.delivery_fence) as version,
 							o.status, o.lease_owner, o.lease_expires_at, o.delivery_fence,
+							((o.status in ('pending','retry_scheduled') and o.available_at <= transaction_timestamp()) or
+								(o.status = 'processing' and o.lease_expires_at <= transaction_timestamp())) is true as due,
 							o.payload#>'{lifecycle,source,policy}' as saved_policy,
 							o.status in ('pending', 'retry_scheduled', 'processing') and
 								(o.payload#>>'{lifecycle,authority,targetDesiredState}' is distinct from 'stopped'
@@ -167,24 +272,27 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 						from platform.outbox_items o where o.scope_type = 'conversation'
 							and o.operation = 'conversation.sandbox.reconcile.v1'
 							and not exists(select 1 from permanently_reclaimed p where p.conversation_id = o.scope_id)
+							and not exists(select 1 from new_cold n where n.conversation_id = o.scope_id)
 					), policies as (
-						select a.sandbox_id as id, a.xmin::text as version,
+						select a.sandbox_id as id, concat_ws(':', a.status, a.desired_state, a.session_generation, a.resource_fence) as version,
 							a.resource_policy as policy,
 							a.resource_fence > 0 as bound,
-							true as allocation, false as intent, null::text as claim_item
+							true as allocation, false as intent, null::text as claim_item,
+							null::text as claim_state, null::text as claim_owner
 						from platform.session_sandbox_allocations a
 						where not exists(select 1 from permanently_reclaimed p where p.conversation_id = a.conversation_id)
+							and not exists(select 1 from new_cold n where n.conversation_id = a.conversation_id)
 						union all
-						select o.id, o.version || ':' || coalesce(a.xmin::text, ''),
+						select o.id, concat_ws(':', o.version, a.status, a.desired_state, a.session_generation, a.resource_fence),
 							coalesce(o.saved_policy, a.resource_policy) as policy,
 							coalesce(a.resource_fence > 0 and a.session_generation::text = o.generation
 								and (o.saved_policy is null or coalesce(o.saved_fence, o.preparation_fence) = a.resource_fence::text), false),
-							true, o.intent, null
+							true, o.intent, null, null, null
 						from current_intents o
 						left join platform.session_sandbox_allocations a on a.conversation_id = o.scope_id
 						where o.intent or o.saved_policy is not null
 						union all
-						select o.id, o.version || ':' || coalesce(a.xmin::text, ''),
+						select o.id, concat_ws(':', o.version, a.status, a.desired_state, a.session_generation, a.resource_fence),
 							o.isolated_source->'policy',
 							coalesce(
 								o.isolated_source#>>'{sandbox,sandboxId}' = a.sandbox_id and
@@ -194,26 +302,29 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 								(case when o.isolated_source->>'resourceFence' ~ '^[1-9][0-9]{0,15}$'
 									then (o.isolated_source->>'resourceFence')::numeric end) < a.resource_fence, false
 							),
-							true, false, null
+							true, false, null, null, null
 						from current_intents o
 						left join platform.session_sandbox_allocations a
 							on a.conversation_id = o.scope_id
 						where o.isolated_source is not null
 						union all
-						select r.sandbox_id, r.xmin::text, r.profile->'policy',
-							r.delivery_fence > 0, false, true, null
+						select r.sandbox_id, concat_ws(':', r.status, r.delivery_fence), r.profile->'policy',
+							r.delivery_fence > 0, false, true, null, null, null
 						from platform.session_sandbox_reserves r
 						where r.namespace = 'agent-infra' and r.retired_at is null
 							and (r.status <> 'claimed' or not exists(
 								select 1 from platform.session_sandbox_allocations a
 								where a.sandbox_id = r.sandbox_id and a.conversation_id = r.session_id))
 						union all
-						select o.id, o.version || ':' || a.xmin::text, a.resource_policy,
-							a.resource_fence > 0, false, true, o.id
+						select o.id, concat_ws(':', o.version, a.status, a.desired_state, a.session_generation, a.resource_fence),
+							case when a.desired_state = 'stopped' then coalesce(o.saved_policy, a.resource_policy)
+								else a.resource_policy end,
+							a.resource_fence > 0, false, true, o.id, case when o.due then 'due' else 'owned' end,
+							case when not o.due then o.lease_owner end
 						from current_intents o join platform.session_sandbox_allocations a
 							on a.conversation_id = o.scope_id and a.session_generation::text = o.generation
-						where o.status = 'processing' and o.delivery_fence > 0 and o.lease_owner is not null
-							and o.lease_expires_at > transaction_timestamp() and a.desired_state = 'running'
+						where o.due or (o.status = 'processing' and o.delivery_fence > 0 and o.lease_owner is not null
+							and o.lease_expires_at > transaction_timestamp() and a.desired_state = 'running')
 					)
 					select id, version,
 						case when jsonb_typeof(policy->'namespace') = 'string'
@@ -223,7 +334,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 						(bound and jsonb_typeof(policy->'configurationRevision') = 'number'
 							and jsonb_typeof(policy->'workloadRevision') = 'number'
 							and jsonb_typeof(policy->'managementFence') = 'number') is true as bound,
-						allocation, intent, claim_item
+						allocation, intent, claim_item, claim_state, claim_owner
 					from policies
 					where (
 						jsonb_typeof(policy->'namespace') is distinct from 'string'
@@ -236,75 +347,113 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 						(policy->>'imageDigest' ~ '^sha256:[a-f0-9]{64}$') is not true
 						or policy->>'imageDigest' = any(${bindings.map((entry) => entry.imageDigest)}::text[])
 					)
-					order by id, version, intent
+					order by id, version, intent, claim_item, allocation, namespace, resource_hash, image_digest
 					limit 10001`;
 					if (!snapshot) throw new Error("RECOVERY_SNAPSHOT_UNAVAILABLE");
 					const complete = facts.length <= 10000;
-					const confirmedClaims = new Set<string>();
-					const retainedCapacity = (writers.retainedCapacity ?? []).filter(
-						(capacity) =>
-							bindings.some((binding) =>
-								sameSessionRecoveryBindingV1(capacity, binding),
-							),
+					const confirmedClaims = new Map<string, unknown>();
+					const workers = active.filter(
+						({ component, accepting, continuing }) =>
+							component === "platform-worker" && (accepting || continuing),
 					);
 					const candidates = facts.filter(
 						(fact) =>
-							fact.claim_item &&
-							fact.bound &&
-							fact.namespace === "agent-infra" &&
-							retainedCapacity.some(
-								(capacity) =>
-									capacity.resourceConfigurationHash === fact.resource_hash &&
-									capacity.imageDigest === fact.image_digest,
-							),
+							fact.claim_item && fact.bound && fact.namespace === "agent-infra",
 					);
-					for (const {
-						claim_item,
-						resource_hash,
-						image_digest,
-					} of candidates.slice(0, 48)) {
+					for (const fact of candidates.slice(0, 48)) {
 						signal?.throwIfAborted();
-						if (!claim_item || !resource_hash) continue;
-						const current = await readSessionSandboxPreparationClaimV1(
-							tx,
-							claim_item,
-							{
-								namespace: "agent-infra",
-								resourceConfigurationHash: "",
-								retainedCapacityCurrent: (hash, verified) =>
-									retainedCapacity.some(
-										(capacity) =>
-											capacity.resourceConfigurationHash === hash &&
-											hash === resource_hash &&
-											capacity.imageDigest === verified.imageDigest &&
-											image_digest === verified.imageDigest &&
-											capacity.resourceProfileRef ===
-												verified.resourceProfileRef &&
-											capacity.verifiedResourceHashes.includes(
-												verified.resourceConfigurationHash,
-											) &&
-											capacity.maximumConcurrentExecutions >=
-												verified.maximumConcurrentExecutions,
-									),
-							},
-							directory,
-						);
-						if (current) confirmedClaims.add(claim_item);
+						if (!fact.claim_item || !fact.resource_hash) continue;
+						for (const worker of workers) {
+							const selector =
+								fact.claim_state === "due" && worker.accepting
+									? { mode: "due" as const }
+									: fact.claim_state === "owned" &&
+											worker.continuing &&
+											fact.claim_owner &&
+											fact.claim_owner === worker.leaseOwner
+										? { mode: "owned" as const, leaseOwner: fact.claim_owner }
+										: undefined;
+							const retained =
+								worker.config.retainedCapacity?.filter(
+									(capacity) =>
+										capacity.resourceConfigurationHash === fact.resource_hash &&
+										capacity.imageDigest === fact.image_digest,
+								) ?? [];
+							if (!selector || !retained.length) continue;
+							const current = await readSessionSandboxPreparationClaimV1(
+								tx,
+								fact.claim_item,
+								{
+									namespace: "agent-infra",
+									resourceConfigurationHash: "",
+									retainedCapacityCurrent: (hash, verified) =>
+										retained.some(
+											(capacity) =>
+												capacity.resourceConfigurationHash === hash &&
+												capacity.imageDigest === verified.imageDigest &&
+												capacity.resourceProfileRef ===
+													verified.resourceProfileRef &&
+												capacity.verifiedResourceHashes.includes(
+													verified.resourceConfigurationHash,
+												) &&
+												capacity.maximumConcurrentExecutions >=
+													verified.maximumConcurrentExecutions,
+										),
+								},
+								directory,
+								selector,
+							);
+							if (
+								current &&
+								current.policy.resourceConfigurationHash ===
+									fact.resource_hash &&
+								current.policy.imageDigest === fact.image_digest
+							) {
+								confirmedClaims.set(fact.claim_item, [
+									selector.mode,
+									worker.processId,
+									current.resourceFence,
+									current.deliveryFence,
+									current.policy.configurationRevision,
+									current.policy.workloadRevision,
+									current.policy.managementFence,
+								]);
+								break;
+							}
+						}
 					}
 					const projections = bindings.map((binding) =>
 						project(
 							binding,
 							facts,
 							installation,
-							writers,
+							confirmedWriters,
 							complete,
 							confirmedClaims,
 						),
 					);
 					return {
 						observedAt: snapshot.observed_at.toISOString(),
+						...(active.length > 0 && {
+							writerObservedFrom: new Date(
+								Math.min(...active.map(({ p1At }) => p1At.getTime())),
+							).toISOString(),
+							writerObservedThrough: new Date(
+								Math.max(...active.map(({ p2At }) => p2At.getTime())),
+							).toISOString(),
+						}),
 						observationSha256: createHash("sha256")
-							.update(JSON.stringify([complete, projections]))
+							.update(
+								JSON.stringify([
+									complete,
+									projections,
+									[...confirmedClaims],
+									active.map(
+										({ p1At: _p1, p2At: _p2, config: _config, ...stable }) =>
+											stable,
+									),
+								]),
+							)
 							.digest("hex"),
 						bindings: projections.map(({ result }) => result),
 					};
