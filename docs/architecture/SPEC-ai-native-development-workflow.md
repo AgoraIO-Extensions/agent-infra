@@ -237,6 +237,23 @@ GitHub 校验 expected head、required checks 和 required conversation resoluti
 `auto-merge.yml` 在检测到未解决讨论时异步撤销遗留或人工登记。异步撤销只提供补充防护，
 精确 head 的合入保障由上述原生命令提供。
 
+### 9.1 PR #5218 历史合入的单次处置
+
+按 [§6](#6-本地实现与验证)，负责人于 2026-12-07 批准本次处置，见 [#5280](https://github.com/AgoraIO-Extensions/agent-infra/issues/5280)。
+处置仅适用于 [PR #5218](https://github.com/AgoraIO-Extensions/agent-infra/pull/5218)，受评 head 为
+`01cb1a898f12bde042e7f6c82475be0f00b3c363`，合入提交为 `033017939090a1b3ce729306c544be78fb4204f0`。
+原独立只读评审通过后，由 Kiro 协调会话执行合入，属于 §6 和 §9 的执行者角色偏差。保留该历史事实及原验收 FAIL 记录。
+
+本条款生效后，独立验收可沿用 AC-1 至 AC-5 的开发结论，并凭现存证据复核签收
+[#5214 AC-6](https://github.com/AgoraIO-Extensions/agent-infra/issues/5214#issuecomment-7453339518)。
+复核包括[独立评审及讨论处理](https://github.com/AgoraIO-Extensions/agent-infra/pull/5218#issuecomment-7453241722)、
+[同一 head 的 CI](https://github.com/AgoraIO-Extensions/agent-infra/actions/runs/47610336482/attempts/3) 和必需检查，
+以及[原生固定 SHA 合入证据](https://github.com/AgoraIO-Extensions/agent-infra/issues/5214#issuecomment-7455050886)。
+
+后续合入按 §6、§9 的角色、guard 及其他门禁执行。
+[#4520](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520) 的实际资格、采用、恢复、回退与回收按原 AC 取证。
+旧资格和 C1 unknown 只按原操作查询，保留原记录、UID 与绑定。新资格沿用一次新测量的预算。
+
 ## 10. 安全与验证
 
 每份 Release Candidate 记录目标环境或槽位、精确的 App source SHA、镜像 digest、合入 PR 的
