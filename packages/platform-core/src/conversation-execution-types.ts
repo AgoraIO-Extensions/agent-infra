@@ -270,6 +270,28 @@ export interface ConversationMetadataRecoveryQueryV1
 	readonly executionId?: string;
 }
 
+export interface ConversationArchiveRecoveryQueryV1
+	extends ConversationStateQueryV1 {
+	readonly executionId: string;
+	readonly purpose: {
+		readonly schemaVersion: 1;
+		readonly kind: "original-turn-archive";
+		readonly failureRef: string;
+		readonly failureRevision: number;
+		readonly idempotencyKey: string;
+	};
+}
+
+export interface ConversationArchiveRecoveryResultV1 {
+	readonly outcome:
+		| "scheduled"
+		| "coalesced"
+		| "not_applicable"
+		| "denied"
+		| "conflict";
+	readonly recoveryRef?: string;
+}
+
 export interface ConversationMetadataRecoveryResultV1 {
 	readonly outcome: "scheduled" | "coalesced" | "not_applicable" | "denied";
 }
@@ -846,6 +868,10 @@ export interface ConversationExecutionTransactionPortV1 {
 		readonly action: typeof conversationTitleRenamedActionV1;
 		readonly occurredAt: Date;
 	}): Promise<ConversationTitleRenameDecisionV1>;
+	requestArchiveRecovery?(request: {
+		readonly query: ConversationArchiveRecoveryQueryV1;
+		readonly authority: ConversationExecutionAuthorityV1;
+	}): Promise<ConversationArchiveRecoveryResultV1>;
 	requestMetadataRecovery(
 		request: {
 			readonly query: ConversationMetadataRecoveryQueryV1;
@@ -961,8 +987,12 @@ export interface ConversationExecutionUseCaseV1 {
 		command: ConversationTitleRenameCommandV1,
 	): Promise<ConversationTitleRenameDecisionV1>;
 	requestMetadataRecovery(
-		query: ConversationMetadataRecoveryQueryV1,
-	): Promise<ConversationMetadataRecoveryResultV1>;
+		query:
+			| ConversationMetadataRecoveryQueryV1
+			| ConversationArchiveRecoveryQueryV1,
+	): Promise<
+		ConversationMetadataRecoveryResultV1 | ConversationArchiveRecoveryResultV1
+	>;
 	readConversation(
 		query: ConversationStateQueryV1,
 	): Promise<ConversationStateDecisionV1>;

@@ -1,0 +1,555 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import type {
+	AgentManagementStateV1,
+	ConversationArchiveRecoveryQueryV1,
+	ConversationArchiveRecoveryResultV1,
+	ConversationDispatchClaimV1,
+	ConversationExecutionAuthorityV1,
+	TaskPrincipalV1,
+	TaskUserDirectoryV1,
+} from "@agent-infra/platform-core";
+import {
+	isTaskApplicationAuthorizationCurrentV1,
+	isTaskAuthorizationCurrentV1,
+	PersonalApiCredentialErrorV1,
+	parseConversationArchiveStateV1,
+	parseStoredTaskAuthorizationBoundaryV1,
+	parseTaskAuthorizationBoundaryV1,
+	resolveCurrentPersonalApiUserV1,
+} from "@agent-infra/platform-core";
+import { agentManagementStateJsonSql } from "./agent-management-state-sql.js";
+import {
+	readCurrentTaskApiUseGrantV1,
+	readCurrentTaskApplicationV1,
+} from "./application-task-authorization.js";
+import {
+	type DispatchState,
+	executionPrincipalProjection,
+	type OutboxRow,
+	requireSafeCounter,
+	type Transaction,
+} from "./conversation-dispatch-common.js";
+import {
+	bindingMatches,
+	lockConversation,
+	lockExecution,
+	lockOutbox,
+	readGenerationIsolation,
+} from "./conversation-dispatch-sql.js";
+import {
+	exactPayload,
+	isTurn,
+	operation,
+	terminal,
+} from "./conversation-dispatch-validation.js";
+
+export const archiveRecoveryOperation = "conversation.archive.recovery.v1";
+export const archiveRecoveryScope = "conversation_archive_recovery";
+
+export async function readLatestArchive(
+	tx: Transaction,
+	executionId: string,
+	agentId: string,
+) {
+	const prefix = `conversation.archive:${executionId}:`;
+	const [last] = await tx<
+		{
+			details: {
+				binding: unknown;
+				archive: unknown;
+				pendingCursor?: string | null;
+			};
+		}[]
+	>`
+		select details from platform.audit_events
+		where target_type='execution' and target_id=${executionId} and agent_id=${agentId}
+			and action='conversation.archive.observed'
+			and id >= ${prefix} and id < ${prefix + "~"} order by id desc limit 1
+	`;
+	return (
+		last && {
+			...last.details,
+			archive: parseConversationArchiveStateV1(last.details.archive),
+		}
+	);
+}
+
+export async function stageArchiveRecovery(
+	tx: Transaction,
+	query: ConversationArchiveRecoveryQueryV1,
+	authority: ConversationExecutionAuthorityV1,
+): Promise<ConversationArchiveRecoveryResultV1> {
+	if (!authority.taskBoundary) return { outcome: "denied" };
+	const boundary = parseTaskAuthorizationBoundaryV1(authority.taskBoundary);
+	await tx`lock table platform.platform_user_disables in share mode`;
+	const [agent] = await tx<{ authorization_revision: string }[]>`
+		select authorization_revision from platform.agents
+		where id=${authority.agentId} for share
+	`;
+	const conversation = await lockConversation(tx, query.conversationId);
+	if (
+		!agent ||
+		agent.authorization_revision !== authority.authorizationRevision ||
+		!conversation ||
+		conversation.agent_id !== authority.agentId ||
+		conversation.actor_id !== authority.actorId ||
+		conversation.principal_type !== boundary.principal.kind ||
+		boundary.principal.id !== authority.actorId ||
+		conversation.channel_id !== authority.channelId ||
+		boundary.agentId !== authority.agentId ||
+		boundary.channelId !== authority.channelId ||
+		boundary.agentAuthorizationRevision !== authority.authorizationRevision
+	)
+		return { outcome: "denied" };
+	if (boundary.principal.kind === "user") {
+		const [disabled] = await tx`
+			select 1 from platform.platform_user_disables where user_id=${authority.actorId}
+		`;
+		if (disabled) return { outcome: "denied" };
+	}
+	const origins = await tx<{ id: string }[]>`
+		select id from platform.outbox_items
+		where scope_type='conversation' and scope_id=${query.conversationId}
+			and id in (${`conversation:turn:${query.executionId}`},${`conversation:regenerate:${query.executionId}`})
+		order by id
+	`;
+	if (origins.length !== 1) return { outcome: "denied" };
+	const [origin] = origins;
+	if (!origin) return { outcome: "denied" };
+	const original = await lockOutbox(tx, origin.id, conversation.id);
+	const execution = await lockExecution(tx, conversation.id, query.executionId);
+	if (!execution || !original) return { outcome: "denied" };
+	const originalOperation = operation(original.operation);
+	const originalPayload =
+		originalOperation && exactPayload(original.payload, originalOperation);
+	const principal = executionPrincipalProjection(execution);
+	if (
+		!originalOperation ||
+		!isTurn(originalOperation) ||
+		!originalPayload ||
+		originalPayload.metadataRecovery ||
+		!bindingMatches(original, originalPayload, conversation, execution) ||
+		principal.kind !== boundary.principal.kind ||
+		principal.id !== boundary.principal.id
+	)
+		return { outcome: "denied" };
+
+	const { failureRef, failureRevision, idempotencyKey } = query.purpose;
+	const id = `conversation.archive.recovery:${createHash("sha256")
+		.update(
+			JSON.stringify([
+				conversation.id,
+				principal.kind,
+				principal.id,
+				idempotencyKey,
+			]),
+		)
+		.digest("hex")}`;
+	const [prior] = await tx<{ payload: Record<string, unknown> }[]>`
+		select payload from platform.outbox_items
+		where id=${id} and scope_type=${archiveRecoveryScope} and operation=${archiveRecoveryOperation}
+	`;
+	if (prior) {
+		return prior.payload.itemId === original.id &&
+			prior.payload.failureRef === failureRef &&
+			prior.payload.failureRevision === failureRevision
+			? { outcome: "coalesced", recoveryRef: id }
+			: { outcome: "conflict" };
+	}
+
+	const last = await readLatestArchive(
+		tx,
+		execution.execution_id,
+		execution.agent_id,
+	);
+	if (
+		original.status !== "failed" ||
+		!terminal(execution.status) ||
+		!conversation.sandbox ||
+		!conversation.host_session_ref ||
+		execution.accepted_original_host_session_ref !==
+			conversation.host_session_ref ||
+		!execution.original_operation_digest ||
+		!last ||
+		last.archive.status !== "unavailable"
+	)
+		return { outcome: "not_applicable" };
+	if (
+		last.archive.ref !== failureRef ||
+		last.archive.revision !== failureRevision
+	)
+		return { outcome: "conflict" };
+	const [activeIntent] = await tx`
+		select 1 from platform.outbox_items
+		where scope_type=${archiveRecoveryScope} and scope_id=${original.id}
+			and operation=${archiveRecoveryOperation} and status in ('pending','processing')
+		limit 1
+	`;
+	if (activeIntent) return { outcome: "conflict" };
+	const payload = {
+		schemaVersion: 1,
+		itemId: original.id,
+		executionId: execution.execution_id,
+		conversationId: conversation.id,
+		failureRef,
+		failureRevision,
+		failedOutboxFence: requireSafeCounter(original.delivery_fence),
+		boundary: { ...boundary },
+	};
+	await tx`
+		insert into platform.outbox_items (id, scope_type, scope_id, operation, payload, trace_id, request_id)
+		values (${id},${archiveRecoveryScope},${original.id},${archiveRecoveryOperation},${tx.json(payload as unknown as Parameters<typeof tx.json>[0])},${original.trace_id},${original.request_id})
+	`;
+	await tx`
+		insert into platform.audit_events
+			(id, trace_id, actor_type, actor_id, action, target_type, target_id, outcome, request_id, agent_id, details)
+		values (${id},${original.trace_id},${principal.kind},${principal.id},${archiveRecoveryOperation},
+			'execution',${execution.execution_id},'succeeded',${original.request_id},${execution.agent_id},
+			${tx.json({ itemId: original.id, failureRef, failureRevision })})
+	`;
+	return { outcome: "scheduled", recoveryRef: id };
+}
+
+type ArchiveIntent = {
+	id: string;
+	status: string;
+	lease_owner: string | null;
+	fence: string;
+	fresh: boolean;
+	payload: {
+		itemId: string;
+		executionId: string;
+		conversationId: string;
+		failureRef: string;
+		failureRevision: number;
+		failedOutboxFence: number;
+		boundary: unknown;
+	};
+};
+
+async function readIntent(tx: Transaction, itemId: string, intentId?: string) {
+	const [intent] = await tx<ArchiveIntent[]>`
+		select id,status,lease_owner,delivery_fence::text as fence,payload,
+			lease_expires_at > clock_timestamp() as fresh
+		from platform.outbox_items
+		where scope_type=${archiveRecoveryScope} and scope_id=${itemId}
+			and operation=${archiveRecoveryOperation}
+			and (${intentId ?? null}::text is null and status in ('pending','processing') or id=${intentId ?? null})
+		order by id limit 1 for update
+	`;
+	return intent;
+}
+
+export async function hasPendingArchiveRecovery(
+	tx: Transaction,
+	itemId: string,
+) {
+	const [intent] = await tx`
+		select 1 from platform.outbox_items
+		where scope_type=${archiveRecoveryScope} and scope_id=${itemId} and operation=${archiveRecoveryOperation}
+			and status in ('pending','processing') limit 1
+	`;
+	return Boolean(intent);
+}
+
+export async function claimArchivePreflight(
+	tx: Transaction,
+	original: OutboxRow,
+	workerId: string,
+	leaseDurationMs: number,
+) {
+	const intent = await readIntent(tx, original.id);
+	if (!intent || (intent.status === "processing" && intent.fresh))
+		return undefined;
+	const [lease] = await tx<{ fence: string }[]>`
+		update platform.outbox_items
+		set status='processing', lease_owner=${workerId}, attempt_count=attempt_count+1,
+			delivery_fence=delivery_fence+1, updated_at=clock_timestamp(),
+			lease_expires_at=clock_timestamp()+(${leaseDurationMs}::bigint * interval '1 millisecond')
+		where id=${intent.id} and delivery_fence=${intent.fence}
+		returning delivery_fence::text as fence
+	`;
+	return (
+		lease && {
+			intentId: intent.id,
+			preflightFence: requireSafeCounter(lease.fence, 1),
+		}
+	);
+}
+
+export async function lockArchiveRecoveryGovernance(
+	tx: Transaction,
+	intentId: string,
+) {
+	await tx`lock table platform.platform_user_disables in share mode`;
+	await tx`
+		select a.id from platform.platform_applications a
+		join platform.outbox_items i on i.payload->'boundary'->'principal'->>'id'=a.id
+		where i.id=${intentId} and i.payload->'boundary'->'principal'->>'kind'='application' for share of a
+	`;
+	await tx`
+		select g.principal_id from platform.agent_principal_grants g
+		join platform.outbox_items i on i.payload->'boundary'->'principal'->>'id'=g.principal_id
+			and i.payload->'boundary'->'principal'->>'kind'=g.principal_type
+			and i.payload->'boundary'->>'agentId'=g.agent_id
+		where i.id=${intentId} and g.grant_type='use' for share of g
+	`;
+	await tx`
+		select a.id from platform.agents a
+		join platform.outbox_items i on i.payload->'boundary'->>'agentId'=a.id
+		where i.id=${intentId} for share of a
+	`;
+}
+
+/** Hold revocation locks before Conversation and the dispatch lease when persisting an event. */
+export async function lockArchiveEventGovernance(
+	tx: Transaction,
+	itemId: string | undefined,
+) {
+	if (!itemId) return;
+	const [outbox] = await tx<{ intent_id: string | null }[]>`
+		select payload->>'archiveRecoveryIntentId' as intent_id
+		from platform.outbox_items where id=${itemId} and scope_type='conversation'
+	`;
+	if (outbox?.intent_id)
+		await lockArchiveRecoveryGovernance(tx, outbox.intent_id);
+}
+
+export async function stillHasArchiveReadAuthority(
+	tx: Transaction,
+	intentId: string,
+	executionId: string,
+) {
+	const [allowed] = await tx`
+		select 1 from platform.outbox_items i
+		join platform.conversation_executions e on e.execution_id=${executionId}
+			and e.execution_id=i.payload->>'executionId'
+			and e.conversation_id=i.payload->>'conversationId'
+			and e.agent_id=i.payload->'boundary'->>'agentId'
+			and e.channel_id=i.payload->'boundary'->>'channelId'
+			and e.actor_id=i.payload->'boundary'->'principal'->>'id'
+			and e.principal_type=i.payload->'boundary'->'principal'->>'kind'
+		join platform.agents a on a.id=e.agent_id
+			and a.authorization_revision=i.payload->'boundary'->>'agentAuthorizationRevision'
+		where i.id=${intentId} and i.scope_type=${archiveRecoveryScope}
+			and i.operation=${archiveRecoveryOperation} and i.status='succeeded'
+			and case when e.principal_type='user' then not exists (
+				select 1 from platform.platform_user_disables d where d.user_id=e.actor_id
+			) else exists (
+				select 1 from platform.platform_applications app where app.id=e.actor_id and app.status='active'
+					and app.authorization_revision=i.payload->'boundary'->>'identityRevision'
+			) end
+			and (e.channel_id not in ('api:user','api:application','eval') or exists (
+				select 1 from platform.agent_principal_grants g where g.agent_id=e.agent_id
+					and g.principal_id=e.actor_id and g.principal_type=e.principal_type
+					and g.revoked_at is null and g.grant_type='use'
+					and g.authorization_revision=i.payload->'boundary'->'accessSources'->0->>'useGrantRevision'
+			))
+	`;
+	return Boolean(allowed);
+}
+
+export async function archiveIntentAuthorityCurrent(
+	tx: Transaction,
+	storedBoundary: unknown,
+	principal: TaskPrincipalV1,
+	directory: TaskUserDirectoryV1 | undefined,
+) {
+	const boundary = parseStoredTaskAuthorizationBoundaryV1(storedBoundary);
+	const [management] = await tx<
+		{ agent: AgentManagementStateV1; revision: string | null }[]
+	>`
+		select ${tx.unsafe(agentManagementStateJsonSql("a"))} as agent, g.authorization_revision as revision
+		from platform.agent_applications a join platform.agents g on g.id=a.agent_id
+		where a.agent_id=${boundary.agentId}
+	`;
+	if (
+		!management ||
+		management.revision !== boundary.agentAuthorizationRevision
+	)
+		return false;
+	if (principal.kind === "application") {
+		const application = await readCurrentTaskApplicationV1(tx, {
+			applicationId: principal.id,
+			agentId: boundary.agentId,
+		});
+		if (
+			!application ||
+			!isTaskApplicationAuthorizationCurrentV1({
+				boundary,
+				application,
+				agent: management.agent,
+			})
+		)
+			return false;
+	} else {
+		const [disabled] =
+			await tx`select 1 from platform.platform_user_disables where user_id=${principal.id}`;
+		if (disabled) return false;
+		const useGrant = await readCurrentTaskApiUseGrantV1(tx, {
+			principal,
+			agentId: boundary.agentId,
+		});
+		let user: Awaited<ReturnType<typeof resolveCurrentPersonalApiUserV1>>;
+		try {
+			user = await resolveCurrentPersonalApiUserV1(directory, principal.id);
+		} catch (error) {
+			if (
+				error instanceof PersonalApiCredentialErrorV1 &&
+				error.code === "forbidden"
+			)
+				return false;
+			throw error;
+		}
+		if (
+			!isTaskAuthorizationCurrentV1({
+				boundary,
+				user,
+				useGrant,
+				agent: management.agent,
+			})
+		)
+			return false;
+	}
+	return true;
+}
+
+export async function readBoundArchiveRecovery(
+	tx: Transaction,
+	state: DispatchState,
+	claim: ConversationDispatchClaimV1,
+	directory: TaskUserDirectoryV1 | undefined,
+) {
+	const recovery = claim.archiveRecovery;
+	if (!recovery) return undefined;
+	const { execution, conversation, outbox } = state;
+	const intent = await readIntent(tx, claim.itemId, recovery.intentId);
+	if (
+		!intent ||
+		intent.payload.executionId !== claim.executionId ||
+		intent.payload.conversationId !== claim.conversationId ||
+		intent.payload.itemId !== claim.itemId ||
+		!conversation.sandbox ||
+		!isDeepStrictEqual(claim.sandbox, conversation.sandbox) ||
+		!claim.hostSessionRef ||
+		claim.hostSessionRef !== conversation.host_session_ref ||
+		execution.accepted_original_host_session_ref !== claim.hostSessionRef ||
+		execution.runtime_submit_protocol !== "v4" ||
+		!execution.original_operation_digest ||
+		execution.status !== claim.executionStatus ||
+		requireSafeCounter(execution.delivery_fence, 1) !==
+			claim.executionDeliveryFence ||
+		(await readGenerationIsolation(
+			tx,
+			claim.conversationId,
+			claim.sessionGeneration,
+		))
+	)
+		return undefined;
+	const boundary = parseStoredTaskAuthorizationBoundaryV1(
+		intent.payload.boundary,
+	);
+	const principal = executionPrincipalProjection(execution);
+	if (
+		boundary.principal.kind !== principal.kind ||
+		boundary.principal.id !== principal.id ||
+		boundary.agentId !== execution.agent_id ||
+		boundary.channelId !== execution.channel_id
+	)
+		return undefined;
+	if (
+		!(await archiveIntentAuthorityCurrent(
+			tx,
+			intent.payload.boundary,
+			principal,
+			directory,
+		))
+	)
+		return undefined;
+	const last = await readLatestArchive(tx, claim.executionId, claim.agentId);
+	const binding = last?.binding;
+	if (
+		!last ||
+		!binding ||
+		typeof binding !== "object" ||
+		!("itemId" in binding)
+	)
+		return undefined;
+	const [allocation] = await tx<
+		{
+			name: string;
+			namespace: string | null;
+			pvc: unknown;
+			fence: string;
+		}[]
+	>`
+		select resource_name as name, resource_policy->>'namespace' as namespace, resource_fence::text as fence,
+			(select jsonb_build_object('name',r->>'name','namespace',r->>'namespace','uid',r->>'uid')
+			 from jsonb_array_elements(resource_observation->'resources') r where r->>'kind'='PersistentVolumeClaim' limit 1) as pvc
+		from platform.session_sandbox_allocations
+		where sandbox_id=${conversation.sandbox.sandboxId} and conversation_id=${conversation.id}
+			and agent_id=${claim.agentId} and session_generation=${claim.sessionGeneration} for share
+	`;
+	const expected = {
+		itemId: claim.itemId,
+		principal,
+		agentId: claim.agentId,
+		conversationId: claim.conversationId,
+		executionId: claim.executionId,
+		turnId: claim.turnId,
+		channelId: claim.channelId,
+		sandbox: conversation.sandbox,
+		generation: claim.sessionGeneration,
+		executionFence: claim.executionDeliveryFence,
+		hostSessionRef: claim.hostSessionRef,
+		requestDigest: execution.original_operation_digest,
+		businessStatus: execution.status,
+	};
+	const priorBinding = binding as Record<string, unknown>;
+	if (
+		!allocation ||
+		Object.entries(expected).some(
+			([key, value]) => !isDeepStrictEqual(priorBinding[key], value),
+		) ||
+		!isDeepStrictEqual(
+			priorBinding.pvcLocation ??
+				(priorBinding.pvc &&
+				typeof priorBinding.pvc === "object" &&
+				"name" in priorBinding.pvc &&
+				"namespace" in priorBinding.pvc
+					? {
+							name: priorBinding.pvc.name,
+							namespace: priorBinding.pvc.namespace,
+						}
+					: undefined),
+			{
+				name: allocation.name,
+				namespace: allocation.namespace,
+			},
+		) ||
+		!isDeepStrictEqual(priorBinding.pvc, allocation.pvc) ||
+		(claim.sandboxResourceFence !== undefined &&
+			requireSafeCounter(allocation.fence) !== claim.sandboxResourceFence)
+	)
+		return undefined;
+	if (recovery.preflightFence !== undefined && outbox.status === "failed") {
+		if (
+			intent.status !== "processing" ||
+			intent.lease_owner !== claim.leaseOwner ||
+			requireSafeCounter(intent.fence, 1) !== recovery.preflightFence ||
+			intent.payload.failedOutboxFence !==
+				requireSafeCounter(outbox.delivery_fence) ||
+			claim.deliveryFence !== intent.payload.failedOutboxFence + 1 ||
+			last.archive.status !== "unavailable" ||
+			last.archive.ref !== intent.payload.failureRef ||
+			last.archive.revision !== intent.payload.failureRevision
+		)
+			return undefined;
+		const [current] =
+			await tx`select 1 from platform.outbox_items where id=${intent.id} and lease_expires_at>clock_timestamp()`;
+		if (!current) return undefined;
+	} else if (intent.status !== "succeeded" || last.archive.ref !== intent.id)
+		return undefined;
+	return { intent, last, priorBinding };
+}

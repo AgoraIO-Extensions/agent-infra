@@ -207,6 +207,10 @@ export interface ConversationDispatchClaimV1 {
 	/** Durable Execution namespace; absence preserves only historical user claims. */
 	readonly principal?: import("./task-authorization.js").TaskPrincipalV1;
 	readonly metadataRecovery?: ConversationMetadataRecoveryV1;
+	readonly archiveRecovery?: {
+		readonly intentId: string;
+		readonly preflightFence?: number;
+	};
 	readonly generationIsolation?: ConversationGenerationIsolationV1;
 	readonly schemaVersion: 1;
 	readonly taskWaitOrder?: number;
@@ -291,6 +295,13 @@ export interface ConversationDispatchStateTransitionV1 {
 }
 
 export interface ConversationDispatchStorePortV1 {
+	/** Open the original outbox only after the signed original-operation status probe. */
+	settleArchiveRecoveryProof?(input: {
+		readonly claim: ConversationDispatchClaimV1;
+		readonly budgetMs: number;
+		readonly proof: "verified" | "refused";
+	}): Promise<boolean>;
+
 	/** Original terminal Turn archive, including source-unconfirmed control; absent on legacy test adapters. */
 	archiveOriginalTurn?(input: {
 		readonly claim: ConversationDispatchClaimV1;

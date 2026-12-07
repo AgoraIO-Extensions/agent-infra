@@ -17,6 +17,7 @@ import type {
 import {
 	isSessionSandboxReadyV1,
 	isTaskApiChannelV1,
+	parseConversationArchiveStateV1,
 	parseConversationOperationEventV2,
 	parseConversationPersistedEventPayloadV1,
 	parseSessionSandboxBindingV1,
@@ -99,6 +100,10 @@ export interface ConversationQueryMessageV1 {
 
 export interface ConversationQueryExecutionV1 {
 	readonly archive?: ConversationArchiveProjectionV1;
+	readonly archiveFailure?: {
+		readonly failureRef: string;
+		readonly failureRevision: number;
+	};
 	readonly executionId: string;
 	readonly conversationId: string;
 	readonly sourceMessageId: string | null;
@@ -810,9 +815,21 @@ function message(row: MessageRow): ConversationQueryMessageV1 {
 }
 
 function execution(row: ExecutionRow): ConversationQueryExecutionV1 {
-	const archive = projectConversationArchiveV1(row.archive_state);
+	const state =
+		row.archive_state == null
+			? undefined
+			: parseConversationArchiveStateV1(row.archive_state);
+	const archive = projectConversationArchiveV1(state);
 	return {
 		...(archive ? { archive } : {}),
+		...(state?.status === "unavailable"
+			? {
+					archiveFailure: {
+						failureRef: state.ref,
+						failureRevision: state.revision,
+					},
+				}
+			: {}),
 		executionId: text(row.execution_id),
 		conversationId: text(row.conversation_id),
 		sourceMessageId:

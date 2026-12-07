@@ -23,6 +23,10 @@ import {
 	requireConversationOperationSuccessorV2,
 } from "@agent-infra/platform-core";
 import { decodeVersionedAgentConfigurationRecord } from "./agent-configuration-record.js";
+import {
+	lockArchiveEventGovernance,
+	stillHasArchiveReadAuthority,
+} from "./conversation-archive-recovery.js";
 import postgres from "./observed-postgres.js";
 import { readSessionSandboxBinding } from "./session-sandbox.js";
 import {
@@ -93,6 +97,7 @@ interface EventRow {
 }
 
 interface DispatchLeaseRow {
+	readonly archive_recovery_intent: string | null;
 	readonly metadata_recovery: boolean;
 	readonly execution_id: string | null;
 	readonly operation: string;
@@ -860,6 +865,7 @@ async function currentDispatchLease(
 	if (!command.dispatchLease) return !personal;
 	const rows = await transaction<DispatchLeaseRow[]>`
 		select id, scope_type, scope_id, status, lease_owner, operation, payload->>'executionId' as execution_id, payload ? 'metadataRecovery' as metadata_recovery,
+			payload->>'archiveRecoveryIntentId' as archive_recovery_intent,
 			delivery_fence::text,
 			lease_expires_at > clock_timestamp() as lease_active
 		from platform.outbox_items
@@ -877,6 +883,14 @@ async function currentDispatchLease(
 					row.operation === "conversation.turn.regenerate.v1") &&
 				command.deliveryFence === command.dispatchLease.deliveryFence)) &&
 		row.status === "processing" &&
+		(!row.archive_recovery_intent ||
+			(command.transition === undefined &&
+				row.execution_id === command.executionId &&
+				(await stillHasArchiveReadAuthority(
+					transaction,
+					row.archive_recovery_intent,
+					command.executionId,
+				)))) &&
 		(!row.metadata_recovery ||
 			(command.operationMetadataOnly === true &&
 				command.event.type === "execution.operation" &&
@@ -956,6 +970,10 @@ export class PostgresConversationEventTransactionV1
 		const persistedRequest = request(requestInput);
 		if (typeof decide !== "function") unavailable();
 		return this.#transaction(async (transaction) => {
+			await lockArchiveEventGovernance(
+				transaction,
+				persistedRequest.command.dispatchLease?.itemId,
+			);
 			const conversation = await lockConversation(
 				transaction,
 				persistedRequest.command.conversationId,
@@ -1186,6 +1204,10 @@ export class PostgresConversationEventTransactionV1
 			)
 				unavailable();
 		return this.#transaction(async (transaction) => {
+			await lockArchiveEventGovernance(
+				transaction,
+				first.command.dispatchLease?.itemId,
+			);
 			const conversation = await lockConversation(
 				transaction,
 				first.command.conversationId,

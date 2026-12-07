@@ -689,7 +689,8 @@ export function createConversationDispatchUseCaseV1(
 				event,
 				// The transaction checks the original persisted attempt and outcome.
 				...(terminalEventSeen ? { operationMetadataOnly: true as const } : {}),
-				...(transition &&
+				...(!claim.archiveRecovery &&
+				transition &&
 				(!(responseFinalStatus ?? confirmedFinalStatus) ||
 					terminalEventSeen ||
 					eventFinalStatus)
@@ -1006,6 +1007,113 @@ export function createConversationDispatchUseCaseV1(
 			? { schemaVersion: 1, outcome: "accepted" }
 			: { schemaVersion: 1, outcome: "stale" };
 	}
+	async function resumeArchive(
+		claim: ConversationDispatchClaimV1,
+	): Promise<ConversationDispatchDecisionV1> {
+		const preflight = claim.archiveRecovery?.preflightFence !== undefined;
+		const settle = dependencies.store.settleArchiveRecoveryProof?.bind(
+			dependencies.store,
+		);
+		const archive = dependencies.store.archiveOriginalTurn?.bind(
+			dependencies.store,
+		);
+		const recover = dependencies.runtimeHost.recoverOriginalStatus;
+		let authority: ConversationDispatchAuthorityV1 | undefined;
+		let verified = false;
+		try {
+			const decision = await dependencies.authorization.authorize({
+				claim,
+				schemaVersion: 1,
+				operation: claim.operation,
+				agentId: claim.agentId,
+				actorId: claim.actorId,
+				channelId: claim.channelId,
+				conversationId: claim.conversationId,
+				executionId: claim.executionId,
+				turnId: claim.turnId,
+				sessionGeneration: claim.sessionGeneration,
+				authorizationRevision: claim.authorizationRevision,
+				traceId: claim.traceId,
+			});
+			if (decision.outcome === "allowed")
+				authority = parseAuthority(decision.authority, claim);
+			if (
+				preflight &&
+				authority?.controlOnly &&
+				recover &&
+				claim.hostSessionRef
+			) {
+				const response = parseRuntimeStatusResponse(
+					await recover(
+						{
+							schemaVersion: 2,
+							requestId: claim.requestId,
+							traceId: claim.traceId,
+							agentId: claim.agentId,
+							actorId: claim.actorId,
+							channelId: claim.channelId,
+							conversationId: claim.conversationId,
+							executionId: claim.executionId,
+							turnId: claim.turnId,
+							sessionGeneration: claim.sessionGeneration,
+							deliveryFence: claim.executionDeliveryFence,
+							hostSessionRef: claim.hostSessionRef,
+							runtimeGrant: authority.runtimeGrant,
+						},
+						AbortSignal.timeout(leaseDurationMs),
+					),
+					claim,
+				);
+				verified =
+					response.outcome === "found" &&
+					response.operationOutcome !== "busy" &&
+					response.status === claim.executionStatus &&
+					response.hostSessionRef === claim.hostSessionRef;
+			}
+		} catch {
+			// The explicit request did not present a verified current original-operation proof.
+		}
+		if (preflight) {
+			const reopened =
+				settle &&
+				(await settle({
+					claim,
+					budgetMs: recoveryBudgetMs,
+					proof: verified ? "verified" : "refused",
+				}));
+			return reopened
+				? { schemaVersion: 1, outcome: "retry", retryScheduled: true }
+				: { schemaVersion: 1, outcome: "rejected" };
+		}
+		if (
+			authority?.controlOnly &&
+			claim.hostSessionRef &&
+			archive &&
+			(claim.executionStatus === "completed" ||
+				claim.executionStatus === "failed" ||
+				claim.executionStatus === "cancelled")
+		)
+			return persistRuntimeEvents(
+				claim,
+				authority,
+				claim.hostSessionRef,
+				claim.executionStatus,
+			);
+		const current = await archive?.({ claim, budgetMs: recoveryBudgetMs });
+		if (current?.status === "unavailable")
+			return { schemaVersion: 1, outcome: "rejected" };
+		if (current?.status === "complete")
+			return { schemaVersion: 1, outcome: "accepted" };
+		return retry(
+			dependencies.store,
+			claim,
+			retryDelayMs,
+			"AUTHORIZATION_UNAVAILABLE",
+			"retry",
+			{},
+		);
+	}
+
 	return {
 		async dispatch(commandInput) {
 			const command = parseCommand(commandInput);
@@ -1043,6 +1151,8 @@ export function createConversationDispatchUseCaseV1(
 			) {
 				return unavailable();
 			}
+
+			if (claim.archiveRecovery) return resumeArchive(claim);
 
 			if (dependencies.personalRuntime) {
 				const lease = heartbeat(dependencies.store, claim, leaseDurationMs);

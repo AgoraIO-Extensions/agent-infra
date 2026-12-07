@@ -14451,6 +14451,296 @@ describe("terminal original Turn control authority (#4266)", () => {
 		await client`update platform.agent_applications set status='stopped',desired_state='stopped',service_availability=null where agent_id='agent-dispatch'`;
 		return work;
 	}
+	it("requires an explicit same-principal intent and original proof before reopening a failed archive", async () => {
+		const work = await terminalWork();
+		await client`insert into platform.agent_owners (agent_id,owner_id,created_at)
+			values ('agent-dispatch','owner-a',clock_timestamp()) on conflict do nothing`;
+		await client`insert into platform.agent_availability (agent_id,target_type,target_id)
+			values ('agent-dispatch','user','actor-dispatch') on conflict do nothing`;
+		await client`delete from platform.audit_events where target_id=${work.executionId} and action='conversation.runtime.terminal.observed'`;
+		const executionTransaction = new PostgresConversationExecutionTransactionV1(
+			{ databaseUrl },
+		);
+		const eventsTransaction = new PostgresConversationEventTransactionV1({
+			databaseUrl,
+		});
+		let directoryActive = true;
+		const store = new PostgresConversationDispatchStoreV1({
+			databaseUrl,
+			userDirectory: {
+				async resolveUser(userId) {
+					return {
+						schemaVersion: 1,
+						userId,
+						accountStatus: directoryActive ? "active" : "disabled",
+						organizationIds: [],
+						authorizationRevision: "identity-dispatch",
+					};
+				},
+			},
+		});
+		const readAuthority = {
+			schemaVersion: 1 as const,
+			actorId: "actor-dispatch",
+			agentId: "agent-dispatch",
+			channelId: "web",
+			authorizationRevision: "authorization-dispatch",
+			supportsSupplementaryInstruction: false,
+			taskBoundary: {
+				schemaVersion: 1 as const,
+				principal: { kind: "user" as const, id: "actor-dispatch" },
+				agentId: "agent-dispatch",
+				channelId: "web",
+				identityRevision: "identity-dispatch",
+				agentAuthorizationRevision: "authorization-dispatch",
+				accessSources: [{ kind: "user" as const, userId: "actor-dispatch" }],
+			},
+		};
+		let proof = false;
+		let revokeWhileProving = false;
+		let submissions = 0;
+		const acknowledgements: string[] = [];
+		const runtimeHost = isolationHost(work, {
+			async recoverOriginalStatus() {
+				if (revokeWhileProving) directoryActive = false;
+				return proof
+					? {
+							schemaVersion: 2,
+							outcome: "found",
+							status: "completed",
+							executionId: work.executionId,
+							hostSessionRef: "original-host",
+						}
+					: {
+							schemaVersion: 2,
+							outcome: "not_found",
+							executionId: work.executionId,
+							hostSessionRef: "original-host",
+						};
+			},
+			async dispatch() {
+				submissions++;
+				throw new Error("Unexpected business dispatch");
+			},
+			async *events() {
+				yield {
+					schemaVersion: 1,
+					type: "completed",
+					executionId: work.executionId,
+					adapterEventKey: "explicit-recovery-terminal",
+					cursor: "explicit-recovery-cursor",
+					occurredAt: "2026-11-20T10:06:21.000Z",
+					payload: { status: "completed" },
+				};
+			},
+			async acknowledge(request) {
+				acknowledgements.push(request.confirmedCursor);
+			},
+		});
+		const dispatch = createConversationDispatchUseCaseV1(
+			{
+				store,
+				runtimeHost,
+				authorization: {
+					async authorize(input) {
+						const authorization = await isolationAuthorization.authorize(input);
+						return authorization.outcome === "allowed"
+							? {
+									outcome: "allowed",
+									authority: { ...authorization.authority, controlOnly: true },
+								}
+							: authorization;
+					},
+				},
+				events: createConversationEventUseCaseV1({
+					transaction: eventsTransaction,
+				}),
+			},
+			{ recoveryBudgetMs: 10_000, retryDelayMs: 0 },
+		);
+		const run = (workerId: string) =>
+			dispatch.dispatch({ schemaVersion: 1, itemId: work.itemId, workerId });
+		const observe =
+			() => client`select details from platform.audit_events where target_id=${work.executionId}
+			and action='conversation.archive.observed' order by id`;
+		try {
+			const claimed = await store.claim({
+				schemaVersion: 1,
+				itemId: work.itemId,
+				workerId: "old-round",
+				leaseDurationMs: 30_000,
+			});
+			if (claimed.outcome !== "claimed")
+				throw new Error("Expected original lease");
+			const checkpoint = () =>
+				store.archiveOriginalTurn({
+					claim: claimed.claim,
+					budgetMs: 50,
+					targetUnavailable: true,
+				});
+			const initial = await checkpoint();
+			if (initial?.status !== "unavailable") {
+				await client`select pg_sleep(0.075)`;
+				expect(await checkpoint()).toMatchObject({ status: "unavailable" });
+			}
+			const history = await observe();
+			const failed = history.at(-1)?.details.archive;
+			expect(
+				(await store.findDispatchable({ limit: 10 })).some(
+					(item) => item.itemId === work.itemId,
+				),
+			).toBe(false);
+			expect((await run("unrequested-restart")).outcome).toBe("rejected");
+			const request = {
+				schemaVersion: 1 as const,
+				conversationId: work.conversationId,
+				executionId: work.executionId,
+				purpose: {
+					schemaVersion: 1 as const,
+					kind: "original-turn-archive" as const,
+					failureRef: failed.ref,
+					failureRevision: failed.revision,
+					idempotencyKey: "recovery-key-001",
+				},
+			};
+			const stage = (query = request, authority = readAuthority) =>
+				executionTransaction.requestArchiveRecovery({ query, authority });
+			expect(
+				await stage({ ...request, executionId: "wrong-execution" }),
+			).toEqual({ outcome: "denied" });
+			expect(
+				await stage(request, {
+					...readAuthority,
+					actorId: "another-user",
+					taskBoundary: {
+						...readAuthority.taskBoundary,
+						principal: { kind: "user", id: "another-user" },
+						accessSources: [{ kind: "user", userId: "another-user" }],
+					},
+				}),
+			).toEqual({ outcome: "denied" });
+			expect(
+				await stage({
+					...request,
+					purpose: { ...request.purpose, failureRevision: failed.revision + 1 },
+				}),
+			).toEqual({ outcome: "conflict" });
+			expect((await stage()).outcome).toBe("scheduled");
+			expect(await store.findDispatchable({ limit: 10 })).toContainEqual(
+				expect.objectContaining({ itemId: work.itemId }),
+			);
+			expect((await run("missing-proof")).outcome).toBe("rejected");
+			expect(await observe()).toEqual(history);
+			expect((await dispatchState(work))?.status).toBe("failed");
+
+			proof = true;
+			const newRequest = (idempotencyKey: string) => ({
+				...request,
+				purpose: { ...request.purpose, idempotencyKey },
+			});
+			expect((await stage(newRequest("revoked-during-proof"))).outcome).toBe(
+				"scheduled",
+			);
+			revokeWhileProving = true;
+			expect((await run("revoked-after-proof")).outcome).toBe("rejected");
+			expect(await observe()).toEqual(history);
+			expect((await dispatchState(work))?.status).toBe("failed");
+			revokeWhileProving = false;
+			directoryActive = true;
+
+			const second = {
+				...request,
+				purpose: { ...request.purpose, idempotencyKey: "recovery-key-002" },
+			};
+			const scheduled = await Promise.all([stage(second), stage(second)]);
+			expect(scheduled.map((decision) => decision.outcome).sort()).toEqual([
+				"coalesced",
+				"scheduled",
+			]);
+			expect(scheduled[0]?.recoveryRef).toBe(scheduled[1]?.recoveryRef);
+			expect((await dispatchState(work))?.status).toBe("failed");
+			const lease = await store.claim({
+				schemaVersion: 1,
+				itemId: work.itemId,
+				workerId: "before-restart",
+				leaseDurationMs: 30_000,
+			});
+			if (lease.outcome !== "claimed")
+				throw new Error("Expected the explicit proof lease");
+			expect(
+				await store.claim({
+					schemaVersion: 1,
+					itemId: work.itemId,
+					workerId: "competing-worker",
+					leaseDurationMs: 30_000,
+				}),
+			).toMatchObject({ outcome: "failed" });
+			await client`create function platform.block_recovery_audit() returns trigger language plpgsql as $$
+				begin if NEW.action='conversation.archive.observed' then raise exception 'synthetic recovery audit failure'; end if; return NEW; end $$`;
+			await client`create trigger block_recovery_audit before insert on platform.audit_events
+				for each row execute function platform.block_recovery_audit()`;
+			try {
+				await expect(
+					store.settleArchiveRecoveryProof({
+						claim: lease.claim,
+						proof: "verified",
+						budgetMs: 10_000,
+					}),
+				).rejects.toThrow();
+				expect(await observe()).toEqual(history);
+				expect((await dispatchState(work))?.status).toBe("failed");
+			} finally {
+				await client`drop trigger block_recovery_audit on platform.audit_events`;
+				await client`drop function platform.block_recovery_audit()`;
+			}
+			await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second'
+				where id=${scheduled[0]?.recoveryRef ?? ""}`;
+			expect((await run("verify-original")).outcome).toBe("retry");
+			expect(
+				await store.settleArchiveRecoveryProof({
+					claim: lease.claim,
+					proof: "verified",
+					budgetMs: 10_000,
+				}),
+			).toBe(false);
+			const opened = (await observe()).at(-1)?.details.archive;
+			expect(opened).toMatchObject({
+				ref: scheduled[0]?.recoveryRef,
+				status: "pending",
+			});
+			expect((await stage(second)).outcome).toBe("coalesced");
+			expect((await observe()).at(-1)?.details.archive.deadlineAtMs).toBe(
+				opened.deadlineAtMs,
+			);
+			expect((await run("continue-original")).outcome).toBe("accepted");
+			expect(acknowledgements).toEqual(["explicit-recovery-cursor"]);
+			expect(submissions).toBe(0);
+			expect(await dispatchState(work)).toMatchObject({
+				status: "succeeded",
+				execution_status: "completed",
+				execution_fence: 1,
+			});
+			const updated = await observe();
+			expect(updated.slice(0, history.length)).toEqual(history);
+			expect(updated.at(-1)?.details.archive).toMatchObject({
+				status: "complete",
+				deadlineAtMs: opened.deadlineAtMs,
+			});
+			const [terminal] =
+				await client`select occurred_at from platform.conversation_events
+				where execution_id=${work.executionId} and event_type='execution.status'`;
+			expect(terminal?.occurred_at).toEqual(
+				new Date("2026-11-20T10:06:21.000Z"),
+			);
+		} finally {
+			await Promise.all([
+				store.close(),
+				executionTransaction.close(),
+				eventsTransaction.close(),
+			]);
+		}
+	}, 30_000);
+
 	it("Files4266fix2 bounds original terminal recovery when the original Host is absent after Sandbox stop", async () => {
 		const work = await terminalWork();
 		await client`update platform.conversation_executions

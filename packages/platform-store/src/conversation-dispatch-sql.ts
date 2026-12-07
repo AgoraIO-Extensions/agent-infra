@@ -988,7 +988,7 @@ export function bindingMatches(
 	);
 }
 
-function claimMatchesState(
+export function claimMatchesState(
 	claim: ConversationDispatchClaimV1,
 	state: DispatchState,
 ) {
@@ -1013,6 +1013,8 @@ function claimMatchesState(
 			claim.externalServiceBinding,
 			key.externalServiceBinding,
 		) ||
+		(payload.archiveRecoveryIntentId !== claim.archiveRecovery?.intentId &&
+			claim.archiveRecovery?.preflightFence === undefined) ||
 		JSON.stringify(payload.metadataRecovery) !==
 			JSON.stringify(claim.metadataRecovery) ||
 		(claim.metadataRecovery &&
@@ -1096,7 +1098,8 @@ export async function ownedState(
 	if (!conversation || !execution) return undefined;
 	const state = { outbox, conversation, execution };
 	if (!claimMatchesState(claim, state)) return undefined;
-	await observeStopConfirmationTimeout(transaction, state, claim.leaseOwner);
+	if (!claim.archiveRecovery)
+		await observeStopConfirmationTimeout(transaction, state, claim.leaseOwner);
 	const stop = await readStop(transaction, claim.executionId);
 	return allowStopChange ||
 		claim.metadataRecovery !== undefined ||

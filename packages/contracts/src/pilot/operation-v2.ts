@@ -5,6 +5,7 @@ import {
 } from "../browser-request.ts";
 
 import {
+	IdempotencyKeyV1Schema,
 	OpaqueCursorV1Schema,
 	OpaqueIdV1Schema,
 	Rfc3339TimestampV1Schema,
@@ -184,6 +185,19 @@ const conversationEvents = z.array(
 		WorkspaceCheckpointEventV2Schema,
 	]),
 );
+
+export const ConversationArchiveRecoveryRequestV1Schema = z.strictObject({
+	schemaVersion: z.literal(1),
+	kind: z.literal("original-turn-archive"),
+	failureRef: z.string().min(1).max(128),
+	failureRevision: z.int().positive(),
+});
+
+export const ConversationArchiveRecoveryReceiptV1Schema = z.strictObject({
+	schemaVersion: z.literal(1),
+	outcome: z.enum(["scheduled", "coalesced"]),
+	recoveryRef: z.string().min(1).max(128),
+});
 
 export const ConversationArchiveProjectionV1Schema = z.strictObject({
 	schemaVersion: z.literal(1),
@@ -384,6 +398,62 @@ export const pilotOperationOpenApiPathsV2 = {
 			},
 		},
 	},
+	"/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery":
+		{
+			get: {
+				...executionRead,
+				operationId: "readOriginalTurnArchiveFailureV1",
+				responses: {
+					...executionRead.responses,
+					"200": {
+						description:
+							"Current failed archive reference for an authorized original execution",
+						content: {
+							"application/json": {
+								schema: ConversationArchiveRecoveryRequestV1Schema,
+							},
+						},
+					},
+				},
+			},
+			post: {
+				...executionRead,
+				operationId: "requestOriginalTurnArchiveRecoveryV1",
+				requestParams: {
+					...executionRead.requestParams,
+					header: z.object({ "Idempotency-Key": IdempotencyKeyV1Schema }),
+				},
+				requestBody: {
+					required: true,
+					content: {
+						"application/json": {
+							schema: ConversationArchiveRecoveryRequestV1Schema,
+						},
+					},
+				},
+				responses: {
+					"202": {
+						description:
+							"Durable control intent for the original failed archive",
+						content: {
+							"application/json": {
+								schema: ConversationArchiveRecoveryReceiptV1Schema,
+							},
+						},
+					},
+					"400": executionRead.responses["400"],
+					"401": executionRead.responses["401"],
+					"403": executionRead.responses["403"],
+					"404": executionRead.responses["404"],
+					"409": {
+						...executionRead.responses["400"],
+						description:
+							"Failed archive reference changed or a control intent already exists",
+					},
+					"503": executionRead.responses["503"],
+				},
+			},
+		},
 	"/api/v2/conversations/{conversationId}/executions/{executionId}": {
 		get: {
 			...executionRead,

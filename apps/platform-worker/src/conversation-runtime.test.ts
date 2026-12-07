@@ -2322,6 +2322,63 @@ describe("durable generation isolation Worker wiring", () => {
 	});
 });
 
+describe("explicit original Turn archive proof", () => {
+	it.each([false, true])(
+		"rechecks the signed original operation after the Host responds (drift=%s)",
+		async (drift) => {
+			const h = harness();
+			const originalOperationDigest = h.state.originalOperationDigest;
+			Object.assign(h.claim, {
+				archiveRecovery: { intentId: "archive-intent", preflightFence: 1 },
+				executionStatus: "completed",
+				stopPending: true,
+			});
+			Object.assign(h.state, {
+				executionStatus: "completed",
+				stopPending: true,
+			});
+			h.fetcher.mockImplementation(async () => {
+				if (drift)
+					Object.assign(h.state, { originalOperationDigest: "b".repeat(43) });
+				return Response.json({
+					schemaVersion: 3,
+					executionId: "execution",
+					hostSessionRef: "host",
+					outcome: "found",
+					status: "completed",
+				});
+			});
+			try {
+				const grant = await h.authorize();
+				const proof = h.runtime.runtimeHost.recoverOriginalStatus?.({
+					...h.events(grant),
+					schemaVersion: 2,
+				});
+				if (drift) {
+					await expect(proof).rejects.toMatchObject({
+						code: "RUNTIME_ROUTE_STALE",
+					});
+				} else {
+					await expect(proof).resolves.toMatchObject({
+						outcome: "found",
+						status: "completed",
+					});
+				}
+				expect(h.fetcher).toHaveBeenCalledTimes(1);
+				const body = JSON.parse(String(h.fetcher.mock.calls[0]?.[1]?.body));
+				expect(body.originalOperationDigest).toBe(originalOperationDigest);
+				expect(verify(body.grant).claims).toMatchObject({
+					purpose: "control",
+					allowedCommands: ["session.status"],
+				});
+				expect(body).not.toHaveProperty("input");
+			} finally {
+				h.runtime.close();
+			}
+		},
+	);
+});
+
 describe("explicit historical metadata delivery", () => {
 	it.each([false, true])(
 		"signs one marker for query, replay and ACK with archive-only authority (isolation=%s)",

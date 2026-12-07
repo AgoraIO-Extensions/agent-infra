@@ -1752,6 +1752,20 @@ export function createConversationRuntimeV2(
 			{ ...body, grant: signRequest(body, authority, "session.status") },
 			active,
 		);
+		if (context.claim.archiveRecovery?.preflightFence !== undefined) {
+			// Match the original signed route and durable operation again after the remote wait.
+			const afterProof = await prepare(request, "session.status", active);
+			if (
+				!isDeepStrictEqual(afterProof.target, prepared.target) ||
+				!isDeepStrictEqual(afterProof.authority, prepared.authority) ||
+				!isDeepStrictEqual(originalStatusBody(afterProof), body) ||
+				!isDeepStrictEqual(
+					afterProof.state.sandboxResource,
+					state.sandboxResource,
+				)
+			)
+				unavailable("RUNTIME_ROUTE_STALE");
+		}
 		if (response.outcome === "found" && !state.hostSessionRef)
 			return {
 				schemaVersion: 2 as const,
@@ -1808,6 +1822,7 @@ export function createConversationRuntimeV2(
 						runtimeGrant: reference,
 						...(context.kind === "legacy-control" ||
 						claim.metadataRecovery ||
+						claim.archiveRecovery ||
 						controlOnlyStop
 							? { controlOnly: true as const }
 							: {}),

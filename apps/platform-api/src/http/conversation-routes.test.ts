@@ -351,6 +351,54 @@ const commandHeaders = {
 };
 
 describe("Conversation HTTP routes", () => {
+	it("requires an explicit versioned write and rejects caller-supplied identity", async () => {
+		const input = dependencies();
+		const requestMetadataRecovery = vi
+			.fn()
+			.mockResolvedValue({ outcome: "scheduled", recoveryRef: "intent-ref" });
+		const { app } = testApp({
+			...input,
+			commands: (identity) => ({
+				...input.commands(identity),
+				requestMetadataRecovery,
+			}),
+		});
+		const url = `/api/v2/conversations/${conversation.conversationId}/executions/execution-1/archive-recovery`;
+		const selected = {
+			schemaVersion: 1,
+			kind: "original-turn-archive",
+			failureRef: "original-archive",
+			failureRevision: 2,
+		};
+		const post = (body: unknown) =>
+			app.request(url, {
+				method: "POST",
+				headers: commandHeaders,
+				body: JSON.stringify(body),
+			});
+		expect((await app.request(url)).status).toBe(404);
+		expect((await post({ ...selected, actorId: "other-user" })).status).toBe(
+			400,
+		);
+		expect(requestMetadataRecovery).not.toHaveBeenCalled();
+		const response = await post(selected);
+		expect(response.status).toBe(202);
+		expect(await response.json()).toEqual({
+			schemaVersion: 1,
+			outcome: "scheduled",
+			recoveryRef: "intent-ref",
+		});
+		expect(requestMetadataRecovery).toHaveBeenCalledOnce();
+		expect(requestMetadataRecovery.mock.calls[0]?.[0]).toEqual({
+			schemaVersion: 1,
+			conversationId: conversation.conversationId,
+			executionId: "execution-1",
+			purpose: {
+				...selected,
+				idempotencyKey: commandHeaders["Idempotency-Key"],
+			},
+		});
+	});
 	it("reads a stop-timeout fact and the subsequent terminal result from V2 history", async () => {
 		const input = dependencies();
 		const detail = await input.query.get(
