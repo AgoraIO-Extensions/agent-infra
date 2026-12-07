@@ -153,6 +153,7 @@ export async function readLockedManualConsumers(
 	agentId: string,
 	revision: number,
 	authorizationId: string,
+	options: { readonly currentRegistrationsOnly?: boolean } = {},
 ) {
 	const lock = JSON.stringify([
 		"connection-manual-consumer",
@@ -162,6 +163,14 @@ export async function readLockedManualConsumers(
 	await tx.execute(
 		sql`select pg_advisory_xact_lock(hashtextextended(${lock}, 0))`,
 	);
+	const registered = sql`
+		select consumer_id from platform.connection_manual_installations
+		where agent_id=${agentId} and association_revision=${revision}
+			and authorization_id<>${authorizationId} and consumer_id is not null`;
+	if (options.currentRegistrationsOnly) {
+		const rows = await tx.execute(registered);
+		return rows.map(({ consumer_id }) => consumer_id as string);
+	}
 	const locked = await lockHistoricalReceiptSources(
 		tx,
 		sql`
@@ -171,8 +180,7 @@ export async function readLockedManualConsumers(
 		where m.agent_id=${agentId} and m.association_revision=${revision} and m.authorization_id<>${authorizationId}`,
 	);
 	const rows = await tx.execute(sql`
-		select consumer_id from platform.connection_manual_installations
-		where agent_id=${agentId} and association_revision=${revision} and authorization_id<>${authorizationId} and consumer_id is not null
+		${registered}
 		union select case when ${trustedHistoricalReceipt(sql`r.evidence`, locked)}
 			then r.evidence->>'consumerId' end
 		from platform.connection_historical_revocation_receipts r

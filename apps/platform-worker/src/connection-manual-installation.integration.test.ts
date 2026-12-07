@@ -665,8 +665,7 @@ beforeEach(async () => {
 	loseSupply = undefined;
 	supplyCalls = 0;
 	decryptCalls = 0;
-	// Each case starts without the previous case's pending OAuth transaction for the
-	// same user and Agent; the Host serializes one pending installation per pair.
+	// Each case starts without the previous case's pending OAuth markers.
 	const records = join(
 		dataDirectory,
 		"codex-driver.json.native",
@@ -1380,20 +1379,47 @@ describe("first manual Owner EP-1060 install over real TLS, Store and Host (§13
 		confirmTimeout,
 	);
 
-	it(
-		"revokes the original key when the binding readback names no Principal",
-		async () => {
-			const { projection } = await confirmedInstall();
+	it.each(["missing", "different"])(
+		"revokes the original key when the binding readback names a %s Principal",
+		async (scenario) => {
+			if (scenario === "different") {
+				await client`insert into platform.connection_principal_pins
+					(id, issuer, principal_id, user_id, policy_ref, policy_revision, verification_deadline)
+					values ('old-pin', ${system.issuer},'principal-a','alice',
+						${dynamic.principalMapping.policy.ref}, ${dynamic.principalMapping.policy.revision},
+						clock_timestamp()-interval '1 second')`;
+			}
+			const { projection, registrationKey } = await confirmedInstall();
+			if (scenario === "different") {
+				const registration = connection.receipts.get(registrationKey) as Record<
+					string,
+					unknown
+				>;
+				connection.receipts.set(registrationKey, {
+					...registration,
+					principalId: "principal-b",
+				});
+			}
 			expect(await tick()).toBe(1);
 			expect(await confirmState(projection.authorizationId)).toEqual([
 				{
-					pins: 0,
+					pins: scenario === "different" ? 1 : 0,
 					receipts: 0,
 					status: "revoked",
 					commands:
 						"confirm:rejected,confirm_binding_readback:rejected,revoke:pending",
 				},
 			]);
+			const [phase] =
+				await client`select id from platform.connection_installation_commands
+				where authorization_id=${projection.authorizationId} and command='confirm_binding_readback'`;
+			expect(phase).toBeDefined();
+			const candidateRecord = createHash("sha256")
+				.update(phase?.id as string)
+				.digest("hex");
+			expect(await readdir(join(hostOAuthRoot(), "records"))).not.toContain(
+				`install-confirm-candidate-${candidateRecord}.json`,
+			);
 			expect(connection.requests.map(({ method }) => method)).toEqual([
 				"POST",
 				"GET",

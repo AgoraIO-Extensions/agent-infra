@@ -373,7 +373,9 @@ export class PostgresConnectionPrincipalPinAdministrationV1 {
 			if (
 				Number(pin.rule_revision) !== request.expectedRuleRevision ||
 				pin.verification_state === "mismatch" ||
-				(consistent && pin.release_requested_at !== null)
+				(consistent &&
+					pin.release_requested_at !== null &&
+					pin.suspended_at === null)
 			)
 				return { outcome: "stale" };
 
@@ -384,7 +386,7 @@ export class PostgresConnectionPrincipalPinAdministrationV1 {
 						verification_actor_id=${request.administratorId}, verification_reference=${request.reference},
 						suspended_at=null, rule_revision=rule_revision+1
 					where id=${request.pinId} and rule_revision=${request.expectedRuleRevision}
-						and released_at is null and release_requested_at is null
+						and released_at is null and (release_requested_at is null or suspended_at is not null)
 						and (verification_state <> 'pending' or verification_deadline > clock_timestamp())
 					returning rule_revision`)
 				: await tx.execute(sql`

@@ -1818,6 +1818,8 @@ async function assembleConnectionInstallReceiver(
 		if (
 			typeof principalId !== "string" ||
 			!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(principalId) ||
+			(body.descriptor.principalMapping.pinnedPrincipalId !== null &&
+				principalId !== body.descriptor.principalMapping.pinnedPrincipalId) ||
 			registration.registrationKey !== body.registrationKey ||
 			registration.clientId !== body.descriptor.clientId ||
 			registration.instanceId !== body.descriptor.instanceId ||
@@ -1928,6 +1930,9 @@ async function assembleConnectionInstallReceiver(
 			pinned.authorizationId !== body.template.authorizationId ||
 			pinned.descriptorDigest !== descriptorDigest ||
 			pinned.verified.registrationKey !== body.registrationKey ||
+			(body.descriptor.principalMapping.pinnedPrincipalId !== null &&
+				pinned.verified.principalId !==
+					body.descriptor.principalMapping.pinnedPrincipalId) ||
 			!isDeepStrictEqual(pinned.principal, body.template.principal) ||
 			!isDeepStrictEqual(pinned.reference, body.template.reference) ||
 			!isDeepStrictEqual(pinned.target, body.template.target)
