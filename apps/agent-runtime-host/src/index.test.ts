@@ -2045,10 +2045,8 @@ describe("RuntimeHost environment assembly", () => {
 				approval.source.ref,
 				approval.source.revision,
 			]),
-			AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY:
-				"synthetic-model-credential",
 			AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
-				schemaVersion: 2,
+				schemaVersion: 4,
 				configVersion: "fixture-model-config",
 				defaultModelOptionId: "fixture-option",
 				defaultReasoningLevel: "high",
@@ -2058,8 +2056,8 @@ describe("RuntimeHost environment assembly", () => {
 						model: "fixture-model",
 						reasoningLevels: ["high"],
 						endpoint: "https://models.example.test",
-						credentialEnvironmentVariable:
-							"AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY",
+						protocol: "openai-responses-v1",
+						authentication: "bearer",
 					},
 				],
 			}),
@@ -2668,9 +2666,8 @@ describe("RuntimeHost environment assembly", () => {
 						kind: "user",
 						id: "alice",
 					}),
-					AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY: "synthetic-credential",
 					AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
-						schemaVersion: 2,
+						schemaVersion: 4,
 						configVersion: "fixture-model",
 						defaultModelOptionId: "fixture-option",
 						defaultReasoningLevel: "high",
@@ -2680,8 +2677,8 @@ describe("RuntimeHost environment assembly", () => {
 								model: "fixture-model",
 								reasoningLevels: ["high"],
 								endpoint: "https://models.example.test",
-								credentialEnvironmentVariable:
-									"AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY",
+								protocol: "openai-responses-v1",
+								authentication: "bearer",
 							},
 						],
 					}),
