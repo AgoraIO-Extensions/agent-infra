@@ -528,7 +528,7 @@ function assembleStandardTemplateReleaseApp() {
 	};
 }
 
-function assembleDeploymentOperationsApp() {
+function assembleDeploymentOperationsApp(configurationModule: string) {
 	const publication = assembleStandardTemplateReleaseApp();
 	if (sessionComputeRecovery === undefined) return publication;
 	const recovery = createSessionComputeRecoveryAppV1(
@@ -547,7 +547,8 @@ function assembleDeploymentOperationsApp() {
 		},
 	};
 }
-export const standardTemplateReleaseApp = assembleDeploymentOperationsApp();
+export const standardTemplateReleaseApp =
+	assembleDeploymentOperationsApp(configurationModule);
 
 if (
 	connectionRegistrationOwnerRead !== undefined &&
