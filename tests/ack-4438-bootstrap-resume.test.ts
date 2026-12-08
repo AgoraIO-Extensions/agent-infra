@@ -178,6 +178,19 @@ function admissionProbe(missing?: ObjectKind): InstallationAdmission {
 					stderr: "",
 				};
 			}
+			if (manifest.kind === "SelfSubjectAccessReview") {
+				assert.deepEqual(args, ["create", "-f", "-", "-o", "json"]);
+				const { name, resource, verb } = manifest.spec.resourceAttributes;
+				assert.equal(verb, "impersonate");
+				if (resource === "users") assert.equal(name, writer);
+				else
+					assert.ok(["original-group", "system:authenticated"].includes(name));
+				return {
+					status: 0,
+					stdout: JSON.stringify({ status: { allowed: true } }),
+					stderr: "",
+				};
+			}
 			assert.deepEqual(args, [
 				`--as=${writer}`,
 				"--as-group=original-group",
@@ -291,12 +304,29 @@ test("all six current Policy generations gate the Deny bindings, and all six rec
 		const probe = admissionProbe();
 		const request = probe.request;
 		probe.request = (args, manifest) =>
-			manifest ? { ...result, stdout: "" } : request(args);
+			manifest && manifest.kind !== "SelfSubjectAccessReview"
+				? { ...result, stdout: "" }
+				: request(args, manifest);
 		assert.throws(
 			() => planBootstrapResume("rbac", original, desired, snapshot, probe),
 			/Exact Deny probe was not observed/u,
 		);
 	}
+	const unauthorized = admissionProbe();
+	const request = unauthorized.request;
+	unauthorized.request = (args, manifest) =>
+		manifest?.kind === "SelfSubjectAccessReview"
+			? {
+					status: 0,
+					stdout: JSON.stringify({ status: { allowed: false } }),
+					stderr: "",
+				}
+			: request(args, manifest);
+	assert.throws(
+		() =>
+			planBootstrapResume("rbac", original, desired, snapshot, unauthorized),
+		/required existing impersonation/u,
+	);
 	const admitted = planBootstrapResume(
 		"rbac",
 		original,

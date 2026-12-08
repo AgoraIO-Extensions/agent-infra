@@ -427,8 +427,8 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 		callerSha256: createHash("sha256")
 			.update(identity.status.userInfo.username)
 			.digest("hex"),
-		request: (args: string[], manifest?: Declaration) =>
-			kubectl(connection, args, manifest),
+		request: (args: string[], input?: object) =>
+			kubectl(connection, args, input),
 	};
 	const missingBinding = await awaitProbe(() => {
 		try {

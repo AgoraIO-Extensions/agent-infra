@@ -262,8 +262,9 @@ node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
    且 `validationActions` 恰为 `["Deny"]`。
 3. `rbac` 阶段将原回执 `caller.sha256` 的路径追加为助手的最后一个参数，
    继续使用 `ACK_4438_INSTALLER_KUBECONFIG` 指向原安装者的受保护路径。
-   助手回读原安装者指纹、现用组与 namespace UID。它以原安装者的既有组、
-   模拟专用写入用户名，按固定清单对每类资源发一次服务端 dry-run CREATE，
+   助手回读原安装者指纹、现用组与 namespace UID，并用非持久
+   SelfSubjectAccessReview 确认其已有权限模拟固定用户名和这些组。
+   它以原安装者的既有组、模拟专用写入用户名，按固定清单对每类资源发一次服务端 dry-run CREATE，
    每个样本只在原声明中增加一个未声明的合法标签。每次都必须得到 API Server
    返回的对应 Policy、Deny Binding 和固定声明校验消息。未命中、其他拒绝、
    超时或原身份无法执行请求时不会输出 RBAC 计划。需要重试时重新采集本阶段快照。

@@ -135,11 +135,23 @@ function verifyNamespace(ns: ObjectRecord, expectedUid: string) {
 	);
 }
 
+type ImpersonationReview = {
+	apiVersion: "authorization.k8s.io/v1";
+	kind: "SelfSubjectAccessReview";
+	spec: {
+		resourceAttributes: {
+			verb: "impersonate";
+			resource: "users" | "groups";
+			name: string;
+		};
+	};
+};
+
 export type InstallationAdmission = {
 	writer: string;
 	namespaceUid: string;
 	callerSha256: string;
-	request(args: string[], manifest?: Declaration): {
+	request(args: string[], object?: Declaration | ImpersonationReview): {
 		status: number | null;
 		stdout: string;
 		stderr: string;
@@ -160,6 +172,23 @@ export function verifyReceiverDenials({ writer, namespaceUid, callerSha256, requ
 	const target = request(["get", "namespace", namespace, "-o", "json"]);
 	assert.equal(target.status, 0, "Original namespace could not be read");
 	verifyNamespace(JSON.parse(target.stdout), namespaceUid);
+	const subjects = [
+		{ resource: "users" as const, name: writer },
+		...user.groups.map((name: string) => ({ resource: "groups" as const, name })),
+	];
+	for (const subject of subjects) {
+		const result = request(["create", "-f", "-", "-o", "json"], {
+			apiVersion: "authorization.k8s.io/v1",
+			kind: "SelfSubjectAccessReview",
+			spec: { resourceAttributes: { verb: "impersonate", ...subject } },
+		});
+		assert.equal(result.status, 0, "Installer impersonation could not be verified");
+		const status = JSON.parse(result.stdout).status;
+		assert.ok(
+			status?.allowed === true && status.denied !== true && !status.evaluationError,
+			"Installer does not have the required existing impersonation authorization",
+		);
+	}
 	const { objects } = declaredObjects();
 	return (Object.keys(resourceTypes) as ObjectKind[]).map((kind) => {
 		const manifest = objects.find((object) => object.kind === kind);
