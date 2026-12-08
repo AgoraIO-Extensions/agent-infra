@@ -39,6 +39,7 @@ import {
 	commands,
 	deploymentRepositoryLayout,
 	diffChanges,
+	dispatchOnProtectedMain,
 	failClosedReasons,
 	gateSummary,
 	historySummary,
@@ -581,6 +582,7 @@ function harness({
 	publicationForward = false,
 	evaluationStaged = false,
 	retirementSource = executorSha,
+	executorAncestry = "ahead",
 	retirementFixture,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
@@ -1616,7 +1618,7 @@ fi
 *"actions/runs/123/attempts/1/jobs") cat ${JSON.stringify(root)}/closed-sender-jobs.json ;;
 *"actions/runs/123/artifacts?name=deploy-apply-receipt-1"*) cat ${JSON.stringify(root)}/closed-sender-apply-artifact.json ;;
 *"git/commits/${"2".repeat(40)}") cat ${JSON.stringify(root)}/closed-sender-commit.json ;;
-*"actions/runs/41/attempts/1") printf '%s' '{"id":41,"run_attempt":1,"workflow_id":2,"head_sha":"${executorSha}","head_branch":"main","event":"workflow_dispatch"}' ;;
+*"actions/runs/41/attempts/1") printf '%s' '{"id":41,"run_attempt":1,"workflow_id":2,"head_sha":"${executorSha}","head_branch":"main","event":"workflow_dispatch","status":"completed","conclusion":"success"}' ;;
 *"/artifacts"*) if [[ "\${EXECUTION_DURING_METADATA:-}" == 1 ]]; then
     if test -f ${JSON.stringify(join(root, "metadata-read"))}; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
     touch ${JSON.stringify(join(root, "metadata-read"))}
@@ -1625,6 +1627,7 @@ fi
 *"git/commits/${executorSha}") printf '%s' '{"sha":"${executorSha}","tree":{"sha":"${executorTree}"},"verification":{"verified":false}}' ;;
 *"git/commits/${sourceSha}") printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
 *"git/ref/tags/"*) printf '%s' '{"object":{"type":"commit","sha":"${sourceSha}"}}' ;;
+*"compare/${executorSha}...main") printf '%s' '{"status":"${executorAncestry}"}' ;;
 *"compare/"*) printf '%s' '{"status":"ahead"}' ;;
 *"workflows/publish-images.yml/runs"*) printf '%s' '${JSON.stringify([{ workflow_runs: publication ? [publicationRun()] : [] }])}' ;;
 *) exit 1 ;;
@@ -1632,13 +1635,15 @@ esac`,
 	);
 	stub(
 		"git",
-		`case "$1" in
+		`current_main() {
+  if [[ -f ${JSON.stringify(join(root, "main-moved"))} ]]; then echo "${otherSha}"
+  else echo "\${LATEST_ENV_SHA:-${remoteMain}}"; fi
+}
+case "$1" in
   fetch) printf '%s\\n' "\${@: -1}" > ${JSON.stringify(join(root, "checked-out-source"))} ;;
   rev-parse) cat ${JSON.stringify(join(root, "checked-out-source"))} ;;
-  ls-remote)
-    if [[ -f ${JSON.stringify(join(root, "main-moved"))} ]]; then printf '%s\\trefs/heads/main\\n' "${otherSha}"
-    else printf '%s\\trefs/heads/main\\n' "\${LATEST_ENV_SHA:-${remoteMain}}"; fi ;;
-  clone) mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" ;;
+  ls-remote) printf '%s\\trefs/heads/main\\n' "$(current_main)" ;;
+  clone) rm -f ${JSON.stringify(join(root, "helm-head"))}; mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" ;;
   --no-replace-objects) case "$4" in
         rev-parse) echo ${executorTree} ;;
         cat-file) [[ "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]] ;;
@@ -1647,7 +1652,7 @@ esac`,
                 cat ${JSON.stringify(fixture)}/agent-infra/environments/prod/template-preflight-cutover.json; exit $?; fi
               ${
 								retirementFixture
-									? `if [[ "$5" == "${remoteMain}:agent-infra/environments/prod/legacy-preflight-retirement.json" ]]; then
+									? `if [[ "$5" == *":agent-infra/environments/prod/legacy-preflight-retirement.json" ]]; then
                 printf '%s' '${JSON.stringify(retirementFixture.installation)}'; exit 0; fi`
 									: ""
 							}
@@ -1656,8 +1661,20 @@ esac`,
               printf 'export const appPublication = true;\\n' ;;
         *) exit 5 ;;
       esac ;;
-  -C) case "$3" in
-        rev-parse) case "$2" in *source) echo ${sourceSha} ;; *) echo "\${LATEST_ENV_SHA:-${remoteMain}}" ;; esac ;;
+  -C) if [[ "$2" == *"/helm-history-"* ]]; then
+        case "$3" in
+          rev-parse) if [[ "$4" == --is-shallow-repository ]]; then echo false; else current_main; fi ;;
+          rev-list) if [[ "$4" == --objects ]]; then echo "?${"0".repeat(40)}"; else current_main
+              if [[ "\${HELM_OUTSIDE_MAIN:-}" != 1 ]]; then printf '%s\\n' "${helmSha}" "${remoteMain}"; fi; fi ;;
+          diff-tree) for path in \${HELM_CHANGED_PATHS-agent-infra/values-prod.yaml}; do printf '%s\\0' "$path"; done ;;
+          *) exit 0 ;;
+        esac
+        exit $?
+      fi
+      case "$3" in
+        rev-parse) case "$2" in *source) echo ${sourceSha} ;;
+            *) if [[ -f ${JSON.stringify(join(root, "helm-head"))} ]]; then cat ${JSON.stringify(join(root, "helm-head"))}; else current_main; fi ;; esac ;;
+        checkout) printf '%s\\n' "\${@: -1}" > ${JSON.stringify(join(root, "helm-head"))} ;;
         write-tree) echo ${sourceSha} ;;
         restore) test "$6" = "${remoteMain}" || exit 1; cp ${JSON.stringify(join(root, "deployed-lane"))} "$2/agent-infra/environments/prod/lane.json" && cp ${JSON.stringify(join(root, "deployed-settings"))} "$2/agent-infra/environments/prod/template-preflight.json" ;;
         *) exit 0 ;;
@@ -1868,7 +1885,11 @@ const deployApply = {
 };
 
 test("the production CLI refuses retirement before mutation when approval or executor source is missing", (t) => {
-	const h = harness({ logStorage: true, retirementSource: otherSha });
+	const h = harness({
+		logStorage: true,
+		retirementSource: otherSha,
+		executorAncestry: "diverged",
+	});
 	t.after(h.cleanup);
 	const env = {
 		...deployApply,
@@ -1890,7 +1911,7 @@ test("the production CLI refuses retirement before mutation when approval or exe
 	assert.equal(h.logCalls(), "");
 });
 
-test("the production Plan CLI rejects a different running image with the approved image in Pod spec", (t) => {
+function retirementImageHarness(options = {}) {
 	const installation = {
 		clusterUid: "11111111-1111-4111-8111-111111111111",
 		namespaceUid: "22222222-2222-4222-8222-222222222222",
@@ -1907,7 +1928,8 @@ test("the production Plan CLI rejects a different running image with the approve
 			},
 		},
 	});
-	const h = harness({
+	return harness({
+		...options,
 		retirementFixture: {
 			installation,
 			system: namespace("kube-system", installation.clusterUid),
@@ -1949,22 +1971,128 @@ test("the production Plan CLI rejects a different running image with the approve
 			},
 		},
 	});
+}
+
+const retirementDispatch = {
+	GITHUB_REPOSITORY_ID: "1000",
+	GITHUB_REPOSITORY_OWNER_ID: "99",
+	GITHUB_EVENT_NAME: "workflow_dispatch",
+	GITHUB_WORKFLOW_REF:
+		"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+};
+const retirementPlan = {
+	...retirementDispatch,
+	DEPLOY_COMMAND: "retirement-plan",
+	DEPLOY_RETIREMENT_TARGET: "opencode",
+};
+
+test("the production Plan CLI rejects a different running image with the approved image in Pod spec", (t) => {
+	const h = retirementImageHarness();
 	t.after(h.cleanup);
+	assert.equal(h.run("plan", retirementPlan), 1);
+	assert.match(h.receipt().error, /RETIREMENT_IMAGE_UNCONFIRMED/u);
+	assert.doesNotMatch(h.kubeCalls(), / (?:apply|patch|delete|exec) /u);
+	assert.deepEqual(h.calls(), []);
+});
+
+test("retirement Plan continues after public main advanced past a dispatch commit still on main", (t) => {
+	const h = retirementImageHarness({ retirementSource: otherSha });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", retirementPlan), 1);
+	assert.match(h.receipt().error, /RETIREMENT_IMAGE_UNCONFIRMED/u);
+});
+
+test("retirement refuses a dispatch commit outside protected main's history or from another ref", (t) => {
+	const h = retirementImageHarness({ executorAncestry: "diverged" });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", retirementPlan), 1);
+	assert.match(h.receipt().error, /RETIREMENT_EXECUTOR_CHANGED/u);
 	assert.equal(
 		h.run("plan", {
-			DEPLOY_COMMAND: "retirement-plan",
-			DEPLOY_RETIREMENT_TARGET: "opencode",
-			GITHUB_REPOSITORY_ID: "1000",
-			GITHUB_REPOSITORY_OWNER_ID: "99",
-			GITHUB_EVENT_NAME: "workflow_dispatch",
+			...retirementPlan,
 			GITHUB_WORKFLOW_REF:
-				"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+				"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/feature",
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /RETIREMENT_EXECUTOR_UNCONFIRMED/u);
+	assert.deepEqual(h.calls(), []);
+	assert.doesNotMatch(h.kubeCalls(), / (?:apply|patch|delete|exec) /u);
+});
+
+test("retirement Apply uses the confirmed Plan's deployment commit after main moved outside production paths", (t) => {
+	const h = retirementImageHarness();
+	t.after(h.cleanup);
+	const directory = join(h.env().RUNNER_TEMP, "confirmed-retirement-plan");
+	mkdirSync(directory, { recursive: true });
+	const confirmed = join(directory, "deploy-receipt.json");
+	writeFileSync(
+		confirmed,
+		JSON.stringify({
+			schemaVersion: 1,
+			kind: "agent-infra-production-deploy",
+			phase: "plan",
+			command: "retirement-plan",
+			passed: true,
+			run: { id: "41", attempt: "1" },
+			helmCommit: helmSha,
+			retirement: {
+				executorSha,
+				target: "opencode",
+				plan: { fixture: "confirmed" },
+			},
+		}),
+	);
+	const { PLANNED_ARTIFACT_DIGEST } = h.uploadAdministratorPlan(41, confirmed);
+	const env = {
+		...retirementDispatch,
+		DEPLOY_COMMAND: "retirement-apply",
+		DEPLOY_RETIREMENT_PLAN: `41/1/141/${PLANNED_ARTIFACT_DIGEST}`,
+		LATEST_ENV_SHA: otherSha,
+		HELM_CHANGED_PATHS: "agent-infra/values-p2.yaml agent-infra/runners/x.yaml",
+	};
+	assert.equal(h.run("plan", env), 1);
+	assert.match(h.receipt().error, /RETIREMENT_IMAGE_UNCONFIRMED/u);
+	assert.equal(h.receipt().helmCommit, helmSha);
+	assert.equal(
+		h.run("apply", {
+			...env,
+			PLANNED_HELM_COMMIT: helmSha,
+			APPROVAL_RESULT: "success",
 		}),
 		1,
 	);
 	assert.match(h.receipt().error, /RETIREMENT_IMAGE_UNCONFIRMED/u);
+	assert.equal(h.receipt().helmCommit, helmSha);
+	const { HELM_CHANGED_PATHS: _, ...production } = env;
+	assert.equal(h.run("plan", production), 1);
+	assert.match(
+		h.receipt().error,
+		/DEPLOY_HELM_MAIN_MOVED: main changed 1 production path/u,
+	);
 	assert.doesNotMatch(h.kubeCalls(), / (?:apply|patch|delete|exec) /u);
 	assert.deepEqual(h.calls(), []);
+});
+
+test("a dispatch commit is accepted while protected main contains it", () => {
+	const reader = (status) => ({
+		json: (path) => {
+			assert.equal(path, `compare/${executorSha}...main`);
+			return status === undefined ? {} : { status };
+		},
+	});
+	for (const [status, accepted] of [
+		["ahead", true],
+		["identical", true],
+		["behind", false],
+		["diverged", false],
+		[undefined, false],
+	])
+		assert.equal(
+			dispatchOnProtectedMain(reader(status), executorSha),
+			accepted,
+			status,
+		);
 });
 
 test("the real deploy CLI refuses recovery with missing original evidence before any deployment steps", (t) => {
@@ -4839,6 +4967,23 @@ for (const [change, error] of [
 	});
 }
 
+test("#4916 main moving outside production paths after measurement still deploys the planned commit", (t) => {
+	const h = harness({ acceptance: true, preflightReady: false });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			CHANGE_AFTER_MEASUREMENT: "main",
+			HELM_CHANGED_PATHS: "agent-infra/environments/p3/lane.json",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.ok(h.calls().includes("deploy.sh prod preflight"));
+	assert.ok(h.calls().includes("deploy.sh prod deploy"));
+	assert.equal(h.receipt().helmCommit, helmSha);
+});
+
 test("#4916 a stale measurement patch preserves the concurrent result and stops Apply", (t) => {
 	const h = harness({ acceptance: true, preflightReady: false });
 	t.after(h.cleanup);
@@ -6197,11 +6342,34 @@ test("dedicated identity enumerates log Secrets only in its log namespace", (t) 
 	assert.doesNotMatch(h.logCalls(), /-n agent-infra-deployer |delete --raw/u);
 });
 
-test("a helm_commit that is not the current main is refused before deploy.sh runs", (t) => {
-	const h = harness({ main: otherSha });
+test("a helm_commit in main history whose later changes miss production paths is planned and checked out", (t) => {
+	const h = harness();
 	t.after(h.cleanup);
 	assert.equal(
-		h.run("plan", { DEPLOY_COMMAND: "deploy", DEPLOY_HELM_COMMIT: helmSha }),
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_HELM_COMMIT: helmSha,
+			LATEST_ENV_SHA: otherSha,
+			HELM_CHANGED_PATHS:
+				"agent-infra/values-p2.yaml agent-infra/runners/x.yaml",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.match(h.output(), new RegExp(`^helm_commit=${helmSha}$`, "mu"));
+	assert.equal(h.receipt().helmCommit, helmSha);
+});
+
+test("a helm_commit outside main history is refused before deploy.sh runs", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_HELM_COMMIT: helmSha,
+			LATEST_ENV_SHA: otherSha,
+			HELM_OUTSIDE_MAIN: "1",
+		}),
 		1,
 	);
 	assert.deepEqual(h.calls(), []);
@@ -6212,6 +6380,26 @@ test("a helm_commit that is not the current main is refused before deploy.sh run
 		gunzipSync(output).toString("utf8"),
 		/DEPLOY_HELM_COMMIT_NOT_MAIN/u,
 	);
+});
+
+test("a helm_commit whose later main changes production paths is refused", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_HELM_COMMIT: helmSha,
+			LATEST_ENV_SHA: otherSha,
+		}),
+		1,
+	);
+	assert.deepEqual(h.calls(), []);
+	const { error } = h.receipt();
+	assert.match(
+		error,
+		/DEPLOY_HELM_MAIN_MOVED: main changed 1 production path/u,
+	);
+	assert.doesNotMatch(error, /values-prod/u);
 });
 
 test("deploy plan reports approval reasons from the gate", (t) => {
@@ -6260,7 +6448,27 @@ test("apply refuses when main moved after the plan", (t) => {
 		1,
 	);
 	assert.deepEqual(h.calls(), []);
-	assert.match(h.receipt().error, /DEPLOY_HELM_MAIN_MOVED/u);
+	assert.match(
+		h.receipt().error,
+		/DEPLOY_HELM_MAIN_MOVED: main changed 1 production path/u,
+	);
+});
+
+test("apply deploys the planned commit when main moved outside production paths", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			LATEST_ENV_SHA: otherSha,
+			HELM_CHANGED_PATHS:
+				"agent-infra/values-p2.yaml agent-infra/runners/x.yaml",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.ok(h.calls().includes("deploy.sh prod deploy"));
+	assert.equal(h.receipt().helmCommit, helmSha);
 });
 
 test("rollback binds its approved starting revision and target through private Apply", (t) => {
