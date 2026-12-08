@@ -526,6 +526,35 @@ export function lastTurnAt(
 	return null;
 }
 
+// lastTurnCwd() is the working directory of the last turn of a rollout (its
+// last turn_context event), reading back from the end up to TURN_SCAN_BYTES;
+// null when none is found there.
+export function lastTurnCwd(
+	path,
+	read = readTail,
+	size = (file) => statSync(file).size,
+) {
+	if (!path?.endsWith(".jsonl")) return null;
+	const total = size(path);
+	for (const bytes of TURN_SCAN_BYTES) {
+		const lines = read(path, bytes).split("\n");
+		for (let index = lines.length - 1; index >= 0; index -= 1) {
+			const line = lines[index];
+			if (!line.includes('"turn_context"')) continue;
+			try {
+				const record = JSON.parse(line);
+				if (record.type !== "turn_context") continue;
+				const cwd = record.payload?.cwd;
+				if (typeof cwd === "string" && cwd.startsWith("/")) return cwd;
+			} catch {
+				// A line cut at the start of the window.
+			}
+		}
+		if (total <= bytes) break;
+	}
+	return null;
+}
+
 // ownedBy() lists the Issues the cache records for a session.
 export function ownedBy(session, { dir = stateDir() } = {}) {
 	if (!session) return [];

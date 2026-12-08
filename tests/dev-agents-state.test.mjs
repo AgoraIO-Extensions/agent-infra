@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import {
 	appendFileSync,
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -831,6 +832,53 @@ function thread(dir) {
 		},
 	};
 }
+
+// #5454: a session whose working directory was deleted (its worktree cleaned
+// up) while it owns Issues is handled from the hook's own checkout.
+test("a session whose working directory is gone but owns Issues keeps its lease, wake-up mark and notices", () =>
+	isolated(async (dir) => {
+		const gone = mkdtempSync(join(tmpdir(), "dev-agents-gone-"));
+		rmSync(gone, { recursive: true, force: true });
+		const { queue, notify, hook } = thread(dir);
+		const lease = (session) => join(dir, "leases", `${session}.json`);
+		assert.equal(notify("状态 1").woke, true);
+		// The turn the wake-up starts runs in the missing directory: the hook
+		// renews the lease, injects the notice and clears the wake-up mark, so
+		// the next notice wakes the session again.
+		const turn = await hook({
+			hook_event_name: "UserPromptSubmit",
+			prompt: queue.shift(),
+			cwd: gone,
+		});
+		assert.match(turn.hookSpecificOutput.additionalContext, /状态 1/);
+		assert.deepEqual(JSON.parse(readFileSync(lease(TARGET), "utf8")), {
+			renewedAt: "2026-12-07T02:04:00Z",
+		});
+		assert.equal(notify("状态 2").woke, true);
+		// Its Stop injects a notice that arrived during the turn.
+		const stop = await hook({
+			hook_event_name: "Stop",
+			stop_hook_active: false,
+			cwd: gone,
+		});
+		assert.equal(stop?.decision, "block");
+		assert.match(stop.reason, /状态 2/);
+		// A session that owns no Issue is still ignored there.
+		const other = "22222222-2222-4222-8222-222222222222";
+		assert.equal(
+			await handle(
+				{
+					session_id: other,
+					cwd: gone,
+					hook_event_name: "UserPromptSubmit",
+					prompt: "继续",
+				},
+				{ dir, rules: () => "", now: minutes(1), queued: () => false },
+			),
+			null,
+		);
+		assert.equal(existsSync(lease(other)), false);
+	}));
 
 test("the wake-up starting a turn lets the next notice wake the session again", () =>
 	isolated(async (dir) => {

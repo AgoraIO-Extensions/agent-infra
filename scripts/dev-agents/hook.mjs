@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // Codex hook entry for this repository. Register it once in the user-level
 // Codex hooks file (see docs/agents/development-harness.md); it ignores
-// sessions outside agent-infra checkouts and fails open on internal errors.
+// sessions outside agent-infra checkouts, except one whose working directory
+// is gone while it owns Issues, and fails open on internal errors.
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	closeSync,
+	existsSync,
 	fstatSync,
 	mkdirSync,
 	openSync,
@@ -15,7 +17,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	acceptanceCriteriaNotPassed,
 	closesPrimaryIssue,
@@ -31,6 +33,7 @@ import {
 	codexQueued,
 	consumeWake,
 	ownedAsks,
+	ownedBy,
 	renderNotices,
 	renewLease,
 	stateDir,
@@ -497,10 +500,22 @@ export async function handle(
 		rules = (root) => refreshRules(root, { dir }),
 		now = new Date(),
 		queued = codexQueued(),
+		ownRoot = () =>
+			repositoryRoot(fileURLToPath(new URL(".", import.meta.url))),
 	} = {},
 ) {
 	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
-	const root = repositoryRoot(cwd);
+	// A session whose working directory is gone (its worktree was cleaned up)
+	// but that still owns Issues is handled from the checkout this hook runs
+	// from, so it keeps its lease, notices and wake-up mark (#5454). Nothing
+	// runs in the missing directory, and only the turn events are handled.
+	const homeless =
+		!existsSync(cwd) && ownedBy(payload?.session_id, { dir }).length > 0;
+	const root = homeless
+		? ownRoot()
+		: existsSync(cwd)
+			? repositoryRoot(cwd)
+			: null;
 	if (!root) return null;
 	const event = payload?.hook_event_name;
 	// Every hook event renews the session's lease, so the lease is the time of
@@ -510,6 +525,7 @@ export async function handle(
 	} catch {
 		// No usable session ID: nothing to renew.
 	}
+	if (homeless && event !== "UserPromptSubmit" && event !== "Stop") return null;
 	if (event === "PreToolUse") {
 		const reason = await evaluate(payload, {
 			workflowPathOfRun,
