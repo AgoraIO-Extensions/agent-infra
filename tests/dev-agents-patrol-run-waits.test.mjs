@@ -300,6 +300,12 @@ test("a deployed wait condition is met only when the last deploy's receipt conta
 				run: 91,
 				unknown: "运行 91 没有 deploy-apply-receipt-1",
 			}),
+			// Only an accept has succeeded on p2: nothing is deployed.
+			p2: {
+				...deployed(null),
+				target: "p2",
+				lastWrite: { run: 92, command: "accept", conclusion: "success" },
+			},
 		},
 	};
 	const run = harness(world);
@@ -321,18 +327,23 @@ test("a deployed wait condition is met only when the last deploy's receipt conta
 		declare("p1-lacks-58", "deployed:p1:58");
 		declare("p1-unmerged-59", "deployed:p1:59");
 		declare("production-unknown-57", "deployed:production:57");
+		declare("p2-accept-only-57", "deployed:p2:57");
 		const report = await run.round();
 		assert.deepEqual(report.errors, []);
-		assert.deepEqual(report.resolutions, [
-			{
-				key: "p1-has-57",
-				conclusion: `巡检：PR #57 已部署到 p1（运行 90，源提交 ${source.slice(0, 12)}）`,
-			},
-		]);
+		assert.deepEqual(
+			report.resolutions.map(({ key, conclusion }) => ({ key, conclusion })),
+			[
+				{
+					key: "p1-has-57",
+					conclusion: `巡检：PR #57 已部署到 p1（运行 90，源提交 ${source.slice(0, 12)}）`,
+				},
+			],
+		);
 		for (const key of [
 			"p1-lacks-58",
 			"p1-unmerged-59",
 			"production-unknown-57",
+			"p2-accept-only-57",
 		])
 			assert.equal(run.blocker(key).status, "waiting");
 		assert.deepEqual(

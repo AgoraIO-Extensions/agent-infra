@@ -323,9 +323,9 @@ export function checkWakeups(
 	const due = [];
 	for (const record of records) {
 		if (record.status === "resolved") continue;
-		const ask = record.key.startsWith("human-") ? validAsk(record.ask) : null;
-		const kind = ask ? "person" : record.wait?.kind;
-		if (!TIMED_WAITS.has(kind)) continue;
+		const kind = record.wait?.kind;
+		const ask = kind === "person" ? validAsk(record.ask) : null;
+		if (!TIMED_WAITS.has(kind) || (kind === "person" && !ask)) continue;
 		const checkAt =
 			Date.parse(record.checkAt ?? "") ||
 			Date.parse(record.updatedAt ?? record.claimedAt ?? "") +
@@ -496,13 +496,24 @@ function waitResolution(record, context) {
 			? `巡检：PR #${wait.pr} 已部署到 ${wait.target}（运行 ${deployed.run}，源提交 ${deployed.sourceSha.slice(0, 12)}）`
 			: null;
 	}
-	if (wait.kind === "issue")
-		return context.issueOpen(wait.issue) === false
-			? `巡检：Issue #${wait.issue} 已关闭`
-			: null;
+	if (wait.kind === "issue") {
+		// Only an Issue GitHub answered for as closed meets it; a number that
+		// did not resolve, a PR or a failed read is reported and keeps waiting.
+		const read = context.issueRead(wait.issue);
+		if (read?.type === "Issue")
+			return read.open === false ? `巡检：Issue #${wait.issue} 已关闭` : null;
+		throw new Error(
+			read === undefined
+				? `Issue #${wait.issue} 本轮没有读到`
+				: read.type === "PullRequest"
+					? `#${wait.issue} 是 PR，不是 Issue；改用 --wait pr:${wait.issue}`
+					: `Issue #${wait.issue} 不存在`,
+		);
+	}
 	if (wait.kind === "blocker") {
 		const status = context.blockerStatus(wait.key);
-		if (status === undefined) return `巡检：卡点 ${wait.key} 已不存在`;
+		if (status === undefined)
+			throw new Error(`被引用的卡点 ${wait.key} 不存在`);
 		return status === "resolved" ? `巡检：卡点 ${wait.key} 已解除` : null;
 	}
 	return null;
@@ -597,6 +608,7 @@ export function evaluate(snapshot, now = new Date()) {
 				.flatMap((record) => record.waiting ?? []),
 		deployStatus: snapshot.deployStatus,
 		issueOpen: snapshot.issueOpen ?? (() => undefined),
+		issueRead: snapshot.issueRead ?? (() => undefined),
 		blockerStatus: (key) =>
 			(snapshot.blockers ?? []).find((record) => record.key === key)?.status,
 	};
@@ -646,7 +658,11 @@ export function evaluate(snapshot, now = new Date()) {
 					diagnosis = context.pullDiagnosis(pull.number);
 					const resolved = pullResolution(diagnosis);
 					if (resolved) {
-						resolutions.push({ key: blocker.key, conclusion: resolved });
+						resolutions.push({
+							key: blocker.key,
+							conclusion: resolved,
+							updatedAt: blocker.updatedAt,
+						});
 						diagnosis = null;
 					}
 				} catch (error) {
@@ -674,8 +690,11 @@ export function evaluate(snapshot, now = new Date()) {
 			if (record.kind === "deploy") deployBlocked.add(record.key.slice(7));
 			// A person's task goes to the user only when it says who does what and
 			// why; an older one without that goes back to its main session.
+			// A person's task registered before wait conditions has an ask but
+			// no declared wait; it goes back to its owner too (ADR-0062).
 			if (record.key.startsWith("human-")) {
-				const ask = validAsk(record.ask);
+				const ask =
+					record.wait?.kind === "person" ? validAsk(record.ask) : null;
 				if (ask) findings.push(askFinding(record, ask, now));
 				else unclassified.push(record);
 				continue;
@@ -690,12 +709,20 @@ export function evaluate(snapshot, now = new Date()) {
 				if (record.wait) {
 					const resolved = waitResolution(record, context);
 					if (resolved)
-						resolutions.push({ key: record.key, conclusion: resolved });
+						resolutions.push({
+							key: record.key,
+							conclusion: resolved,
+							updatedAt: record.updatedAt,
+						});
 					continue;
 				}
 				const result = blockerFinding(record, context, now);
 				if (result?.resolve)
-					resolutions.push({ key: record.key, conclusion: result.resolve });
+					resolutions.push({
+						key: record.key,
+						conclusion: result.resolve,
+						updatedAt: record.updatedAt,
+					});
 				else if (result) findings.push(result);
 			} catch (error) {
 				complete = false;
@@ -1170,6 +1197,33 @@ export function launchdCodexCliPath(run = spawnSync, os = platform()) {
 	return result.status === 0 ? String(result.stdout ?? "").trim() : undefined;
 }
 
+// roundReads() runs each distinct read once per patrol round, and stops all
+// further reads in the round after one returns 401 or an exhausted quota.
+export function roundReads() {
+	const results = new Map();
+	let stopped = null;
+	return {
+		read(key, fetch) {
+			if (stopped) throw new Error(stopped);
+			if (results.has(key)) return results.get(key);
+			try {
+				const value = fetch();
+				results.set(key, value);
+				return value;
+			} catch (error) {
+				const text = `${error?.stderr ?? ""}${error instanceof Error ? error.message : String(error)}`;
+				if (
+					/HTTP 401|Bad credentials|rate limit|HTTP 403.*(?:quota|limit)|API rate/i.test(
+						text,
+					)
+				)
+					stopped = `GitHub 读取本轮已停止：${text.split("\n").find(Boolean)?.slice(0, 160) ?? ""}`;
+				throw error;
+			}
+		},
+	};
+}
+
 function gh(args, timeout = 60_000) {
 	return execFileSync("gh", args, {
 		encoding: "utf8",
@@ -1253,15 +1307,18 @@ export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
 		// Issue here) has nothing to route to: it counts as not open.
 		const answered = new Set(items.map((item) => item.number));
 		for (const number of batch)
-			if (!answered.has(number)) issues.set(number, { open: false });
+			if (!answered.has(number))
+				issues.set(number, { open: false, type: "missing" });
 		for (const item of items) {
 			const open = item.state === "OPEN";
+			const type = item.__typename ?? "Issue";
 			if (!open || item.comments === undefined) {
-				issues.set(item.number, { open });
+				issues.set(item.number, { open, type });
 				continue;
 			}
 			issues.set(item.number, {
 				open,
+				type,
 				issue: {
 					body: item.body ?? "",
 					user: { type: item.author?.__typename, id: item.author?.databaseId },
@@ -1283,7 +1340,7 @@ function issueBatch(numbers, run) {
 	const fields = numbers
 		.map(
 			(number) =>
-				`i${number}:issueOrPullRequest(number:${number}){... on Issue{number state body author{__typename ... on User{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
+				`i${number}:issueOrPullRequest(number:${number}){__typename ... on Issue{number state body author{__typename ... on User{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
 		)
 		.join(" ");
 	let output;
@@ -1371,6 +1428,7 @@ function acquireLock(dir) {
 // a fake with the same methods.
 export async function githubAdapter({ dir = stateDir() } = {}) {
 	const queue = await import("../../deploy/release/queue-status.mjs");
+	const waitReads = roundReads();
 	return {
 		status: () => githubStatus(),
 		pulls: () => openPulls(),
@@ -1378,23 +1436,28 @@ export async function githubAdapter({ dir = stateDir() } = {}) {
 		pullRequest: (number) => readPullRequest(REPOSITORY, number, { dir }),
 		deployStatus: (target) => queue.targetStatus(target),
 		// The merge commit of a merged PR, or null.
-		mergeCommit: (number) => {
-			const pull = JSON.parse(
-				gh(["api", `repos/${REPOSITORY}/pulls/${number}`]),
-			);
-			return pull.merged ? pull.merge_commit_sha : null;
-		},
+		mergeCommit: (number) =>
+			waitReads.read(`pulls/${number}`, () => {
+				const pull = JSON.parse(
+					gh(["api", "--cache", "5m", `repos/${REPOSITORY}/pulls/${number}`]),
+				);
+				return pull.merged ? pull.merge_commit_sha : null;
+			}),
 		// Whether `source` contains `commit` in its history.
 		includes: (source, commit) =>
-			["ahead", "identical"].includes(
-				JSON.parse(
-					gh([
-						"api",
-						`repos/${REPOSITORY}/compare/${commit}...${source}`,
-						"--jq",
-						"{status}",
-					]),
-				).status,
+			waitReads.read(`compare/${commit}...${source}`, () =>
+				["ahead", "identical"].includes(
+					JSON.parse(
+						gh([
+							"api",
+							"--cache",
+							"5m",
+							`repos/${REPOSITORY}/compare/${commit}...${source}`,
+							"--jq",
+							"{status}",
+						]),
+					).status,
+				),
 			),
 	};
 }
@@ -1462,6 +1525,7 @@ function issueClaims(issues) {
 			number,
 			{
 				open: item.open,
+				type: item.type,
 				claim: item.issue ? resolveIssueClaim(item.issue, item.comments) : null,
 			},
 		]),
@@ -1561,6 +1625,7 @@ export async function patrol({
 		const reconciled = claims ? reconcileOwners(cache, claims, status) : null;
 		if (reconciled) snapshot.owners = reconciled.owners;
 		snapshot.issueOpen = (issue) => claims?.get(Number(issue))?.open;
+		snapshot.issueRead = (issue) => claims?.get(Number(issue));
 		const takeoverPath = join(dir, "patrol", "takeover.json");
 		let takeover = null;
 		let blocked = null;
@@ -1623,10 +1688,13 @@ export async function patrol({
 			if (!dryRun) writeJson(takeoverPath, takeover.requests);
 		}
 		if (!dryRun)
+			// A blocker declared again since it was read keeps its new
+			// condition: this round's result was about the old one.
 			for (const item of outcome.resolutions)
 				updateBlocker(item.key, {
 					status: "resolved",
 					conclusion: item.conclusion,
+					expectUpdatedAt: item.updatedAt ?? null,
 					dir,
 					now,
 				});
