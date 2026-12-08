@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import {
+	cp,
 	mkdir,
 	mkdtemp,
 	readdir,
@@ -18,7 +19,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { parseAllDocuments } from "yaml";
+import { parse, parseAllDocuments } from "yaml";
 import { prepareBootstrapInputs } from "../deploy/ack/bootstrap-inputs.ts";
 import { bootstrapLogin } from "../deploy/ack/bootstrap-login.ts";
 import { configurationMount } from "../deploy/ack/configuration-source-preflight.ts";
@@ -5240,14 +5241,14 @@ async function namedHelmDryRun(
 		}),
 		{ mode: 0o600 },
 	);
-	const run = async (values) => {
+	const run = async (values, upgradeChart = chart) => {
 		// The loopback fixture has Discovery, but does not supply an OpenAPI schema.
 		const proc = spawn(
 			binary,
 			[
 				"upgrade",
 				release,
-				chart,
+				upgradeChart,
 				"--namespace",
 				namespace,
 				"--kubeconfig",
@@ -5474,7 +5475,22 @@ for (const outcome of [
 		const directory = await mkdtemp(join(tmpdir(), "ack-4405-first-adoption-"));
 		t.after(() => rm(directory, { recursive: true, force: true }));
 		const repositoryRoot = join(import.meta.dirname, "..");
-		const chart = join(repositoryRoot, "deploy/ack/chart");
+		const executorChart = join(repositoryRoot, "deploy/ack/chart");
+		const chart = laterIntent ? join(directory, "r30-chart") : executorChart;
+		if (laterIntent) {
+			await cp(executorChart, chart, { recursive: true });
+			for (const component of ["api", "worker"]) {
+				const file = join(chart, "templates", `${component}.yaml`);
+				const current = await readFile(file, "utf8");
+				const original = current.replace(
+					"            - name: PLATFORM_SESSION_RECOVERY_WRITER_POD_UID\n" +
+						"              valueFrom: {fieldRef: {fieldPath: metadata.uid}}\n",
+					"",
+				);
+				assert.notEqual(current, original);
+				await writeFile(file, original);
+			}
+		}
 		const release = "ack4519-d215";
 		const publicationId = "prepared-codex-recovery";
 		const validationKey = "template-validation-codex.json";
@@ -5487,13 +5503,13 @@ for (const outcome of [
 					return item.toJSON();
 				})
 				.filter(Boolean);
-		const helm = (values, upgrade = false) =>
+		const helm = (values, upgrade = false, renderChart = chart) =>
 			execFileSync(
 				"helm",
 				[
 					"template",
 					release,
-					chart,
+					renderChart,
 					"--namespace",
 					namespace,
 					"--kube-version",
@@ -5631,17 +5647,45 @@ export const workloadInput={
 				},
 			},
 		};
+		const chartEntries = async (prefix) =>
+			Promise.all(
+				(
+					await readdir(join(chart, prefix), {
+						recursive: true,
+						withFileTypes: true,
+					})
+				)
+					.filter((entry) => entry.isFile())
+					.map(async (entry) => {
+						const path = join(entry.parentPath, entry.name);
+						return {
+							name: path.slice(chart.length + 1),
+							data: b64(await readFile(path)),
+						};
+					}),
+			);
 		const previous = {
+			secret: { metadata: { uid: "r30-uid", resourceVersion: "30" } },
 			record: {
 				name: release,
 				namespace,
-				chart: { metadata: { name: "agent-infra-ack" } },
+				chart: {
+					metadata: parse(await readFile(join(chart, "Chart.yaml"), "utf8")),
+					values: parse(await readFile(join(chart, "values.yaml"), "utf8")),
+					schema: b64(await readFile(join(chart, "values.schema.json"))),
+					templates: await chartEntries("templates"),
+					files: await chartEntries("files"),
+				},
 				version: 30,
 				info: { status: "deployed" },
 				config: values,
 				manifest: helm(values),
 			},
 		};
+		const releaseDigest = (record) =>
+			"sha256:" +
+			createHash("sha256").update(JSON.stringify(record)).digest("hex");
+		previous.digest = releaseDigest(previous.record);
 		const premature = structuredClone(values);
 		premature.automaticTemplatePublication.publicationIds = {
 			codex: publicationId,
@@ -6116,7 +6160,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					).metadata.resourceVersion = "new-version";
 				assert.equal(successor, undefined);
 			},
-			render: (encoded) =>
+			render: (restoredChart, encoded) =>
 				renderRecoveryPreparation(
 					(args) => {
 						assert.deepEqual(args, ["version", "-o", "json"]);
@@ -6134,6 +6178,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 							stdio: ["pipe", "pipe", "pipe"],
 						});
 					},
+					restoredChart,
 				),
 			preparationRun: { run: "96391", attempt: "1" },
 			reportPreparation: (proof) => {
@@ -6150,18 +6195,18 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				slot.metadata.resourceVersion = `${slot.metadata.resourceVersion}x`;
 				order.push(key === recoveryAdoptionAttemptKey ? "claim" : "freeze");
 			},
-			async helm(dry, encoded) {
+			async helm(dry, restoredChart, encoded) {
 				const config = JSON.parse(encoded);
 				const rendered =
 					nativeHelm && dry
-						? await nativeHelm.run(encoded)
+						? await nativeHelm.run(encoded, restoredChart)
 						: {
 								name: release,
 								namespace,
 								version: 31,
 								info: { status: "deployed" },
 								config,
-								manifest: helm(config),
+								manifest: helm(config, true, restoredChart),
 							};
 				const mountedAdoptions = mounted(rendered.manifest).filter(
 					(item) => item.kind === "Secret" && item.data?.[validationKey],
@@ -6318,15 +6363,52 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		const preparationKey = recoveryAdoptionPreparationKey(
 			request.candidateOperation,
 		);
+		if (nativeHelm) {
+			for (const damage of [
+				(record) => {
+					delete record.chart;
+				},
+				(record) => {
+					record.chart.files[0].name = "files/../../outside";
+				},
+				(record) => {
+					record.chart.templates[0].data = "bad base64";
+				},
+				(record) => {
+					record.chart.templates.push(record.chart.templates[0]);
+				},
+				(record) => {
+					record.chart.metadata.dependencies = [{ name: "other" }];
+				},
+			]) {
+				const invalid = structuredClone(previous);
+				damage(invalid.record);
+				invalid.digest = releaseDigest(invalid.record);
+				const invalidDir = await mkdtemp(join(directory, "invalid-chart-"));
+				await assert.rejects(
+					recoverOriginalCodex({
+						...adoption,
+						operation: "plan",
+						executorSource: planExecutorSource,
+						directory: invalidDir,
+						previous: invalid,
+						render: () => assert.fail("invalid stored Chart reached Helm"),
+					}),
+					/ACK_4405_ADOPTION_STORED_CHART_INVALID/u,
+				);
+				assert(!(await readdir(invalidDir)).includes("r30-chart"));
+			}
+			assert.deepEqual(order, []);
+		}
 		const preparation = await recoverOriginalCodex({
 			...adoption,
 			operation: "plan",
 			executorSource: planExecutorSource,
 			directory: freezeDir,
 			helm: () => assert.fail("freeze attempted server dry-run"),
-			render: (values) => {
+			render: (restoredChart, values) => {
 				frozenValues = values;
-				return adoption.render(values);
+				return adoption.render(restoredChart, values);
 			},
 		});
 		assert.equal(preparation.status, "frozen");
@@ -6348,6 +6430,65 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			preparation.configurationSecrets,
 		);
 		if (nativeHelm) {
+			const env = (manifest, component) =>
+				mounted(manifest)
+					.find(
+						(item) =>
+							item.kind === "Deployment" &&
+							item.metadata.name === `agent-infra-${component}`,
+					)
+					.spec.template.spec.containers.find(
+						(item) => item.name === `platform-${component}`,
+					).env;
+			const originalRender = helm(JSON.parse(frozenValues), true, chart);
+			const executorRender = helm(
+				JSON.parse(frozenValues),
+				true,
+				executorChart,
+			);
+			const writerPodUid = "PLATFORM_SESSION_RECOVERY_WRITER_POD_UID";
+			for (const component of ["api", "worker"]) {
+				assert(
+					env(executorRender, component).some(
+						(item) => item.name === writerPodUid,
+					),
+				);
+				assert(
+					!env(originalRender, component).some(
+						(item) => item.name === writerPodUid,
+					),
+				);
+				assert.equal(
+					preparation.configurationSecrets[component],
+					configurationMount(
+						mounted(originalRender).find(
+							(item) =>
+								item.kind === "Deployment" &&
+								item.metadata.name === `agent-infra-${component}`,
+						).spec.template.spec,
+						component,
+					).name,
+				);
+			}
+			assert.equal(frozenRecord.baselineReleaseSha256, previous.digest);
+			const changed = structuredClone(previous);
+			changed.record.chart.files[0].data = b64(
+				"same version, different file bytes",
+			);
+			changed.digest = releaseDigest(changed.record);
+			await assert.rejects(
+				recoverOriginalCodex({
+					...adoption,
+					operation: "plan",
+					executorSource: planExecutorSource,
+					directory: planDir,
+					previous: changed,
+					render: () => assert.fail("changed r30 Chart reached Helm"),
+				}),
+				/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
+			);
+			assert.equal(initialSlot.data[recoveryAdoptionAttemptKey], undefined);
+			assert.deepEqual(order, []);
 			const adoptionTime = JSON.parse(
 				Buffer.from(frozenRecord.validation, "base64"),
 			).adoption.adoptedAt;
@@ -6507,6 +6648,16 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			directory: planDir,
 		});
 		assert.equal(plan.status, "planned");
+		if (nativeHelm) {
+			for (const field of ["uid", "resourceVersion"]) {
+				const moved = structuredClone(previous);
+				moved.secret.metadata[field] += "-drift";
+				await assert.rejects(
+					recoverOriginalCodex({ ...adoption, previous: moved }),
+					/ACK_4405_ADOPTION_PLAN_DRIFT/u,
+				);
+			}
+		}
 		assert.equal(
 			JSON.parse(
 				Buffer.from(initialSlot.data[recoveryAdoptionAttemptKey], "base64"),
@@ -6549,17 +6700,34 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		);
 		if (nativeHelm) {
 			const frozenBytes = initialSlot.data[preparationKey];
-			delete initialSlot.data[preparationKey];
+			const plannedBytes = initialSlot.data[recoveryAdoptionAttemptKey];
+			const plannedRecord = JSON.parse(Buffer.from(plannedBytes, "base64"));
+			assert.match(plannedRecord.preparationSha256, /^[0-9a-f]{64}$/u);
 			try {
-				await assert.rejects(
-					recoverOriginalCodex({
-						...adoption,
-						helm: () => assert.fail("missing bound freeze reached Helm"),
-					}),
-					/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
-				);
+				for (const { hasFreeze, digest } of [
+					{ hasFreeze: false, digest: undefined },
+					{ hasFreeze: false, digest: plannedRecord.preparationSha256 },
+					{ hasFreeze: true, digest: undefined },
+					{ hasFreeze: true, digest: "0".repeat(64) },
+				]) {
+					if (hasFreeze) initialSlot.data[preparationKey] = frozenBytes;
+					else delete initialSlot.data[preparationKey];
+					initialSlot.data[recoveryAdoptionAttemptKey] = b64(
+						JSON.stringify({ ...plannedRecord, preparationSha256: digest }),
+					);
+					await assert.rejects(
+						recoverOriginalCodex({
+							...adoption,
+							directory: await mkdtemp(join(directory, "invalid-adopt-proof-")),
+							helm: () => assert.fail("invalid preparation reached Helm"),
+							claim: () => assert.fail("invalid preparation reached CAS"),
+						}),
+						/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
+					);
+				}
 			} finally {
 				initialSlot.data[preparationKey] = frozenBytes;
+				initialSlot.data[recoveryAdoptionAttemptKey] = plannedBytes;
 			}
 		}
 		await rm(planDir, { recursive: true });

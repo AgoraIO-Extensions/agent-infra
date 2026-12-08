@@ -85,11 +85,13 @@ type Submission = {
 	ref: string; actual: SubmissionIdentity; accepted?: Acceptance;
 	evidence?: MeasurementEvidence; cleanup?: string; failure?: string; terminal?: FailedSubmission | CompletedSubmission;
 };
-type PreSubmitFailure = { authorityRef: string; evidenceSha256: string };
+export type PreSubmitFailure = { authorityRef: string; evidenceSha256: string };
 type ProbeTerminal = FailedSubmission | Omit<CompletedSubmission, "archiveSha256">;
 type ReceiverProbe = { actual: SubmissionIdentity; denialSha256?: string; accepted?: Acceptance; terminal?: ProbeTerminal };
 export type PreflightAttempt = { reservationRef: string; origin: Origin; receiverProbe?: ReceiverProbe; submission?: Submission; preSubmitFailure?: PreSubmitFailure };
 type Attempt = PreflightAttempt;
+type LedgerIdentity = { uid: string; resourceVersion?: string };
+export type OriginalReservationSnapshot = Required<LedgerIdentity> & { createdAt: number };
 export type LegacyMeasurementEvidence = {
 	run: string; attempt: string; executorSha: string; id: string; digest: string;
 };
@@ -412,10 +414,13 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 
 	async function mutateRecords<T>(update: (records: Ledger, data: SecretData) => {
 		result: T; next?: Ledger; archive?: ArchiveWrite;
-	}, expectedUid?: string): Promise<T> {
+	}, expected?: LedgerIdentity): Promise<T> {
 		let observed = await load();
 		const uid = observed.metadata.uid;
-		assert(!expectedUid || uid === expectedUid, "PREFLIGHT_ATTEMPT_STORE_MOVED");
+		assert(!expected || uid === expected.uid, "PREFLIGHT_ATTEMPT_STORE_MOVED");
+		const expectedResourceVersion = expected?.resourceVersion;
+		assert(!expectedResourceVersion || observed.metadata.resourceVersion === expectedResourceVersion,
+			"PREFLIGHT_ATTEMPT_EVIDENCE_MOVED");
 		for (let remaining = 3; remaining > 0; remaining--) {
 			const { result, next, archive } = update(observed.records, observed.data);
 			if (!next && !archive) return result;
@@ -449,17 +454,18 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 			assert(observed.metadata.uid === uid, "PREFLIGHT_ATTEMPT_STORE_MOVED");
 			if (Object.entries(next ?? {}).every(([key, value]) => isDeepStrictEqual(observed.records[key], value)) &&
 				(!archive || hasArchive(observed.data, archive.snapshot))) return result;
+			if (expectedResourceVersion) break;
 		}
 		throw new Error("PREFLIGHT_ATTEMPT_WRITE_UNCONFIRMED");
 	}
 
 	function mutate<T>(key: string, update: (record: MeasurementRecord | undefined, records: Ledger, data: SecretData) => {
 		result: T; next?: MeasurementRecord;
-	}): Promise<T> {
+	}, cursor?: LedgerIdentity): Promise<T> {
 		return mutateRecords((records, data) => {
 			const { result, next } = update(records[key], records, data);
 			return { result, ...(next && { next: { [key]: next } }) };
-		});
+		}, cursor);
 	}
 
 	async function updateSubmission(
@@ -480,8 +486,29 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 			return lookup((await load()).records, measurementTupleKey(tuple), tuple);
 		},
 		async readBatch(tuples: MeasurementTuple[]) {
-			const { records } = await load();
-			return tuples.map(tuple => ({ tuple, record: lookup(records, measurementTupleKey(tuple), tuple) }));
+			const { metadata, records } = await load();
+			return tuples.map(tuple => ({ tuple, record: lookup(records, measurementTupleKey(tuple), tuple), ledgerUid: metadata.uid as string }));
+		},
+		async readOriginalReservation(tuple: MeasurementTuple, attempt: PreflightAttempt, ledgerUid: string): Promise<OriginalReservationSnapshot | undefined> {
+			const { metadata, records } = await load();
+			const record = records[measurementTupleKey(tuple)];
+			const createdAt = Date.parse(metadata.creationTimestamp);
+			if (Number.isFinite(createdAt) && metadata.uid === ledgerUid && !attempt.receiverProbe && !attempt.submission &&
+				!attempt.preSubmitFailure && isDeepStrictEqual(record?.attempt, attempt) && !hasUnknownRange(records, tuple))
+				return { uid: metadata.uid, resourceVersion: metadata.resourceVersion, createdAt };
+		},
+		async unresolvedRunRefs() {
+			const { data, records } = await load();
+			assert(data[attemptsDataField] !== undefined, "PREFLIGHT_ATTEMPT_STORE_INVALID");
+			return Object.values(records).flatMap<Pick<Origin, "run" | "attempt">>(({ attempt, legacy }) => {
+				if (legacy.outcome === "unknown")
+					return [...(legacy.original ? [legacy.original] : []), ...(legacy.history ?? [])];
+				if (!attempt) return [];
+				const terminal = attempt.submission?.terminal ?? attempt.receiverProbe?.terminal;
+				if (attempt.preSubmitFailure || attempt.submission?.cleanup ||
+					terminal?.outcome === "failed" || terminal?.outcome === "cancelled") return [];
+				return [attempt.origin];
+			});
 		},
 		async archivedMeasurements() { return unpack((await load()).data["results.gz"]); },
 		async legacyRetirementEvidence(podUids: string[]) {
@@ -519,13 +546,13 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 					isDeepStrictEqual(previous.legacy.history, legacy.history)), "PREFLIGHT_LEGACY_EVIDENCE_MOVED");
 				const result = { ...retirement, ...(priorNotSent && { priorNotSent }) };
 				return { result, next: { [key]: { legacy, scope, retirement: result } } };
-			}, expected.uid);
+			}, { uid: expected.uid });
 			// Only the invocation that reserved this attempt can certify it stopped before DELETE.
 			return async () => mutateRecords(records => {
 				const record = records[key];
 				assert(record && isDeepStrictEqual(record.retirement, reservation), "PREFLIGHT_LEGACY_EVIDENCE_MOVED");
 				return { result: undefined, next: { [key]: { ...record, retirement: { ...reservation, notSent: true } } } };
-			}, expected.uid);
+			}, { uid: expected.uid });
 		},
 		async recordLegacyCutover(bindings: { tuple: MeasurementTuple; evidence: LegacyResolution }[],
 			ranges: { scope: UnknownRange; evidence: Pick<LegacyResolution, "boundaryRef" | "evidenceSha256" | "history"> }[]) {
@@ -743,10 +770,13 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 				return { result: undefined, next, archive: { snapshot, active } };
 			});
 		},
-		async recordPreSubmitFailure(tuple: MeasurementTuple, reservationRef: string, failure: PreSubmitFailure) {
+		async recordPreSubmitFailure(tuple: MeasurementTuple, reservationRef: string, failure: PreSubmitFailure,
+			original?: OriginalReservationSnapshot & { attempt: PreflightAttempt }) {
 			validatePreSubmitFailure(failure);
-			await mutate(measurementTupleKey(tuple), record => {
+			await mutate(measurementTupleKey(tuple), (record, records) => {
 				assert(record?.attempt?.reservationRef === reservationRef, "PREFLIGHT_ATTEMPT_ORIGIN_MOVED");
+				if (original) assert(isDeepStrictEqual(record.attempt, original.attempt) && !record.attempt.receiverProbe &&
+					!hasUnknownRange(records, tuple), "PREFLIGHT_ATTEMPT_EVIDENCE_MOVED");
 				assert(!record.attempt.submission && (!record.attempt.receiverProbe || record.attempt.receiverProbe.denialSha256),
 					"PREFLIGHT_ATTEMPT_SEND_UNCONFIRMED");
 				if (record.attempt.preSubmitFailure) {
@@ -754,7 +784,7 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 					return { result: undefined };
 				}
 				return { result: undefined, next: { ...record, attempt: { ...record.attempt, preSubmitFailure: { ...failure } } } };
-			});
+			}, original);
 			preparedHere.delete(reservationRef);
 		},
 	};
