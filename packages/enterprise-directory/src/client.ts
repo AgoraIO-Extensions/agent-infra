@@ -30,13 +30,14 @@ export function createDirectoryClient(config: DirectoryClientConfig) {
 		throw new DirectoryUnavailableError();
 	}
 	const fetcher = config.fetch ?? fetch;
-	async function fetchSnapshot(): Promise<DirectorySnapshot> {
+	async function fetchSnapshot(fresh = false): Promise<DirectorySnapshot> {
 		const signal = AbortSignal.timeout(timeoutMs);
 		try {
 			const response = await fetcher(endpoint, {
 				method: "GET",
 				headers: { Authorization: `Bearer ${config.token}` },
 				redirect: "error",
+				...(fresh ? { cache: "no-store" as const } : {}),
 				signal,
 			});
 			if (!response.ok) throw new DirectoryUnavailableError();
@@ -64,6 +65,11 @@ export function createDirectoryClient(config: DirectoryClientConfig) {
 	 */
 	let inflight: Promise<DirectorySnapshot> | undefined;
 	return {
+		/** Starts a new request even while another consumer is reading an older publication. */
+		async loadFresh(now = Date.now()): Promise<DirectorySnapshot> {
+			return requireCurrentSnapshot(await fetchSnapshot(true), now);
+		},
+
 		async loadCurrent(now = Date.now()): Promise<DirectorySnapshot> {
 			try {
 				if (!inflight) {

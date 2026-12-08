@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { ExecutorInstanceMutationV2 } from "@agent-infra/contracts/runtime";
+import type { ConversationArchiveTargetProofV1 } from "@agent-infra/platform-core";
 import {
 	advanceConversationArchiveV1,
 	type ConversationDispatchClaimDecisionV1,
@@ -28,6 +29,14 @@ import {
 	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
 import {
+	archiveIntentAuthorityCurrent,
+	archiveRecoveryOperation,
+	archiveRecoveryScope,
+	lockArchiveRecoveryGovernance,
+	readArchiveLeaseClock,
+	readBoundArchiveRecovery,
+} from "./conversation-archive-recovery.js";
+import {
 	browserReceiptRequired,
 	canRecoverBrowserReceipt,
 	readBrowserSideEffect,
@@ -49,9 +58,13 @@ import {
 	applyTransition,
 	cancelAcceptedTurn,
 	cancelStoppedTurn,
+	claimMatchesState,
 	closeOutbox,
 	insertPlatformExecutionStatusForFailure,
 	isolationProjection,
+	lockConversation,
+	lockExecution,
+	lockOutbox,
 	lockUnleasedExecutionOutbox,
 	ownedState,
 	queueSupplementMessages,
@@ -126,10 +139,13 @@ import {
 import { retireUnsentWorkspaceCheckpoint } from "./workspace-checkpoint-store.js";
 
 export interface PostgresConversationDispatchOptionsV1 {
+	/** This Worker has the signed V2 transport and can process an already written archive round. */
+	readonly archiveReadinessVersion?: 2;
 	readonly maximumWaitingTasksPerAgent?: number;
 	readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 	readonly sandboxPolicy?: SessionSandboxWorkerPolicyV1;
 	readonly userDirectory?: TaskUserDirectoryV1;
+	readonly archiveUserDirectory?: TaskUserDirectoryV1;
 	readonly databaseUrl: string;
 }
 
@@ -196,14 +212,21 @@ export class PostgresConversationDispatchStoreV1
 	readonly #evaluationPolicy: EvaluationCurrentPolicyReaderV1 | undefined;
 	readonly #client: Client;
 	readonly #userDirectory: TaskUserDirectoryV1 | undefined;
+	readonly #archiveUserDirectory: TaskUserDirectoryV1 | undefined;
 	readonly #sandboxPolicy: SessionSandboxWorkerPolicyV1 | undefined;
 	readonly #maximumWaitingTasksPerAgent: number | undefined;
+	readonly #archiveReadinessVersion: 2 | undefined;
 
 	constructor(options: PostgresConversationDispatchOptionsV1) {
 		if (!options || typeof options !== "object") {
 			throw new TypeError("Conversation dispatch Store options are invalid");
 		}
 		this.#userDirectory = options.userDirectory;
+		this.#archiveUserDirectory = options.archiveUserDirectory;
+		this.#archiveReadinessVersion =
+			typeof this.#archiveUserDirectory?.resolveUser === "function"
+				? options.archiveReadinessVersion
+				: undefined;
 		this.#maximumWaitingTasksPerAgent = options.maximumWaitingTasksPerAgent;
 		this.#evaluationPolicy = options.evaluationPolicy;
 		if (
@@ -504,6 +527,165 @@ export class PostgresConversationDispatchStoreV1
 		);
 	}
 
+	async #archivePreflightState(
+		tx: Transaction,
+		claim: ConversationDispatchClaimV1,
+	) {
+		const conversation = await lockConversation(tx, claim.conversationId);
+		const outbox = await lockOutbox(tx, claim.itemId, claim.conversationId);
+		const execution = await lockExecution(
+			tx,
+			claim.conversationId,
+			claim.executionId,
+		);
+		if (!outbox || !conversation || !execution || outbox.status !== "failed")
+			return undefined;
+		const state = { outbox, conversation, execution };
+		const leaseState = {
+			...state,
+			outbox: {
+				...outbox,
+				status: "processing" as const,
+				lease_owner: claim.leaseOwner,
+				lease_expires_at: new Date(outbox.decision_at.getTime() + 1),
+				delivery_fence: String(claim.deliveryFence),
+			},
+		};
+		return claimMatchesState(claim, leaseState) ? state : undefined;
+	}
+
+	async settleArchiveRecoveryProof(
+		input: Parameters<
+			NonNullable<ConversationDispatchStorePortV1["settleArchiveRecoveryProof"]>
+		>[0],
+	) {
+		const claim = input.claim;
+		const recovery = claim.archiveRecovery;
+		const preflightFence = recovery?.preflightFence;
+		if (
+			!recovery ||
+			!preflightFence ||
+			!Number.isSafeInteger(input.budgetMs) ||
+			input.budgetMs < 1
+		)
+			return false;
+		let reopened = false;
+		const committed = await transactionResult(this.#client, async (tx) => {
+			let archiveDeadline: number | undefined;
+			await lockArchiveRecoveryGovernance(tx, recovery.intentId);
+			const state = await this.#archivePreflightState(tx, claim);
+			const verified =
+				input.proof !== "refused" &&
+				state &&
+				(await readBoundArchiveRecovery(
+					tx,
+					state,
+					claim,
+					this.#archiveUserDirectory,
+					input.proof,
+				));
+			if (verified && state) {
+				const { last, priorBinding } = verified;
+				const terminalSourceRef =
+					priorBinding.terminalSourceRef ??
+					`conversation.runtime.terminal:${claim.executionId}:${claim.executionDeliveryFence}`;
+				if (priorBinding.terminalSourceRef == null) {
+					await tx`
+						insert into platform.audit_events (id,trace_id,actor_type,actor_id,action,
+							target_type,target_id,outcome,request_id,agent_id,details)
+						values (${String(terminalSourceRef)},${claim.traceId},'system',${claim.leaseOwner},
+							'conversation.runtime.terminal.observed','execution',${claim.executionId},'succeeded',
+							${claim.requestId},${claim.agentId},${tx.json({
+								schemaVersion: 1,
+								hostSessionRef: claim.hostSessionRef,
+								status: claim.executionStatus,
+								generation: claim.sessionGeneration,
+								executionFence: claim.executionDeliveryFence,
+								requestDigest: state.execution.original_operation_digest,
+							})})
+					`;
+				}
+				const [clock] = await tx<{ now: number }[]>`
+					select floor(extract(epoch from clock_timestamp())*1000)::float8 as now
+				`;
+				if (!clock) throw new StaleDispatchLease();
+				const archive = {
+					...advanceConversationArchiveV1({
+						ref: recovery.intentId,
+						nowMs: clock.now,
+						budgetMs: input.budgetMs,
+						cursor: state.execution.last_runtime_cursor,
+					}),
+					revision: last.archive.revision + 1,
+				};
+				archiveDeadline = archive.deadlineAtMs;
+				await tx`
+					insert into platform.audit_events (id,trace_id,actor_type,actor_id,action,
+						target_type,target_id,outcome,request_id,agent_id,details)
+					values (${`conversation.archive:${claim.executionId}:${String(archive.revision).padStart(16, "0")}`},
+						${claim.traceId},'system',${claim.leaseOwner},'conversation.archive.observed','execution',
+						${claim.executionId},'succeeded',${claim.requestId},${claim.agentId},
+						${tx.json({
+							binding: { ...priorBinding, terminalSourceRef },
+							archive,
+							pendingCursor: last.pendingCursor ?? null,
+							targetUnavailable: false,
+						} as unknown as Parameters<typeof tx.json>[0])})
+				`;
+				const rows = await tx`
+					update platform.outbox_items set status='pending', available_at=clock_timestamp(),
+						payload=payload || jsonb_build_object('archiveRecoveryIntentId',${recovery.intentId}::text,'archiveReadinessVersion',2),
+						updated_at=clock_timestamp()
+					where id=${claim.itemId} and status='failed'
+						and delivery_fence=${verified.intent.payload.failedOutboxFence}
+					returning id
+				`;
+				if (rows.length !== 1) throw new StaleDispatchLease();
+				reopened = true;
+			} else {
+				await tx`
+					insert into platform.audit_events (id, trace_id, actor_type, actor_id, action,
+						target_type, target_id, outcome, request_id, agent_id, details)
+					values (${recovery.intentId + ":refused"},${claim.traceId},'system',${claim.leaseOwner},
+						'conversation.archive.recovery.refused','execution',${claim.executionId},'failed',
+						${claim.requestId},${claim.agentId},${tx.json({ intentId: recovery.intentId })})
+				`;
+			}
+			const [settled] = await tx`
+				update platform.outbox_items set status=${reopened ? "succeeded" : "failed"},
+					lease_owner=null, lease_expires_at=null, updated_at=clock_timestamp()
+				where id=${recovery.intentId} and scope_type=${archiveRecoveryScope}
+					and operation=${archiveRecoveryOperation} and scope_id=${claim.itemId}
+					and status='processing' and lease_owner=${claim.leaseOwner}
+					and delivery_fence=${preflightFence} and lease_expires_at>clock_timestamp()
+				returning id
+			`;
+			if (!settled) throw new StaleDispatchLease();
+			if (verified && state) {
+				if (
+					!(await archiveIntentAuthorityCurrent(
+						tx,
+						verified.intent.payload.boundary,
+						executionPrincipalProjection(state.execution),
+						this.#archiveUserDirectory,
+					))
+				)
+					throw new StaleDispatchLease();
+				const now = await readArchiveLeaseClock(
+					tx,
+					verified.intent.lease_expires_at,
+				);
+				if (
+					now === undefined ||
+					archiveDeadline === undefined ||
+					now >= archiveDeadline
+				)
+					throw new StaleDispatchLease();
+			}
+		});
+		return committed && reopened;
+	}
+
 	/** Recheck the live lease and derive recovery metadata from the original accepted task. */
 	async readRuntimeState(input: {
 		readonly claim: ConversationDispatchClaimV1;
@@ -513,7 +695,15 @@ export class PostgresConversationDispatchStoreV1
 		return databaseOperation(() =>
 			this.#client.begin(async (transaction) => {
 				await transaction`select set_config('lock_timeout', '5s', true)`;
-				const state = await ownedState(transaction, claim, true);
+				if (claim.archiveRecovery)
+					await lockArchiveRecoveryGovernance(
+						transaction,
+						claim.archiveRecovery.intentId,
+					);
+				const state =
+					claim.archiveRecovery?.preflightFence !== undefined
+						? await this.#archivePreflightState(transaction, claim)
+						: await ownedState(transaction, claim, true);
 				if (!state) return null;
 				const payload = exactPayload(state.outbox.payload, claim.operation);
 				if (!payload) return null;
@@ -569,7 +759,7 @@ export class PostgresConversationDispatchStoreV1
 						claim.executionStatus === "processing" ||
 						claim.executionStatus === "unknown" ||
 						claim.metadataRecovery !== undefined);
-				return {
+				const runtimeState = {
 					...(state.execution.registered_host_pod_uid &&
 					state.execution.registered_session_pod_uid
 						? {
@@ -629,6 +819,18 @@ export class PostgresConversationDispatchStoreV1
 							}
 						: {}),
 				};
+				// Status, event and ACK sends use this final read after route waits.
+				if (
+					claim.archiveRecovery &&
+					!(await readBoundArchiveRecovery(
+						transaction,
+						state,
+						claim,
+						this.#archiveUserDirectory,
+					))
+				)
+					return null;
+				return runtimeState;
 			}),
 		);
 	}
@@ -765,6 +967,9 @@ export class PostgresConversationDispatchStoreV1
 				select id, operation, trace_parent
 				from platform.outbox_items
 				where scope_type = 'conversation'
+					and (not (payload ? 'archiveRecoveryIntentId')
+						or (${this.#archiveReadinessVersion === 2}
+							and payload->'archiveReadinessVersion' = '2'::jsonb))
 					and (operation not in ('conversation.turn.submit.v1', 'conversation.turn.regenerate.v1') or not exists (
 						select 1 from platform.wecom_conversation_predecessors p
 						join platform.conversation_executions e on e.execution_id=p.predecessor_execution_id
@@ -782,6 +987,13 @@ export class PostgresConversationDispatchStoreV1
 					)
 					and (
 						(status in ('pending', 'retry_scheduled') and available_at <= now())
+						or (${this.#archiveReadinessVersion === 2} and status = 'failed' and exists (
+							select 1 from platform.outbox_items i
+							where i.scope_type=${archiveRecoveryScope} and i.scope_id=outbox_items.id
+								and i.operation=${archiveRecoveryOperation}
+								and i.payload->'readinessVersion' = '2'::jsonb
+								and (i.status='pending' or (i.status='processing' and i.lease_expires_at<=now()))
+						))
 						or (status = 'processing' and lease_expires_at <= now())
 						or (status in ('pending', 'retry_scheduled') and exists (
 							select 1 from platform.conversation_executions e
@@ -988,6 +1200,7 @@ export class PostgresConversationDispatchStoreV1
 						input,
 						this.#userDirectory,
 						this.#evaluationPolicy,
+						this.#archiveReadinessVersion,
 					);
 				}),
 			);
@@ -1970,6 +2183,7 @@ export class PostgresConversationDispatchStoreV1
 	async archiveOriginalTurn(input: {
 		claim: ConversationDispatchClaimV1;
 		budgetMs: number;
+		archiveTarget?: ConversationArchiveTargetProofV1;
 		acknowledgedCursor?: string;
 		pendingCursor?: string;
 		targetUnavailable?: boolean;
@@ -1990,6 +2204,11 @@ export class PostgresConversationDispatchStoreV1
 		return databaseOperation(() =>
 			this.#client.begin(async (tx) => {
 				const claim = input.claim;
+				if (claim.archiveRecovery)
+					await lockArchiveRecoveryGovernance(
+						tx,
+						claim.archiveRecovery.intentId,
+					);
 				const state = await ownedState(tx, claim, true);
 				if (!state) return null;
 				if (
@@ -2116,6 +2335,23 @@ export class PostgresConversationDispatchStoreV1
 				const previous = last
 					? parseConversationArchiveStateV1(last.details.archive)
 					: undefined;
+				const hasNewProgress =
+					(input.acknowledgedCursor !== undefined &&
+						input.acknowledgedCursor !== previous?.acknowledgedCursor) ||
+					(input.pendingCursor !== undefined &&
+						input.pendingCursor !== last?.details.pendingCursor);
+				const currentRecovery =
+					claim.archiveRecovery && hasNewProgress && input.archiveTarget
+						? await readBoundArchiveRecovery(
+								tx,
+								state,
+								claim,
+								this.#archiveUserDirectory,
+								input.archiveTarget,
+							)
+						: undefined;
+				if (claim.archiveRecovery && hasNewProgress && !currentRecovery)
+					return null;
 				const currentCursor = state.execution.last_runtime_cursor;
 				if (
 					input.acknowledgedCursor !== undefined &&
@@ -2129,6 +2365,16 @@ export class PostgresConversationDispatchStoreV1
 				>`select exists(select 1 from platform.conversation_events
 				where execution_id=${claim.executionId} and conversation_id=${claim.conversationId} and source='runtime'
 				and event_type='execution.status' and event_payload->>'status'=${state.execution.status}) as found`;
+				// Timestamp new progress only after the first strict directory read.
+				const progressClock = currentRecovery
+					? await readArchiveLeaseClock(tx, state.outbox.lease_expires_at)
+					: clock.now;
+				if (
+					progressClock === undefined ||
+					(currentRecovery &&
+						progressClock >= currentRecovery.last.archive.deadlineAtMs)
+				)
+					return null;
 				const acknowledgedCursor =
 					input.acknowledgedCursor ?? previous?.acknowledgedCursor ?? null;
 				let pendingCursor =
@@ -2155,17 +2401,18 @@ export class PostgresConversationDispatchStoreV1
 					completed &&
 					(committedAckBeforeDeadline ||
 						(input.complete &&
-							(!previous || clock.now < previous.deadlineAtMs)));
+							(!claim.archiveRecovery || currentRecovery !== undefined) &&
+							(!previous || progressClock < previous.deadlineAtMs)));
 				const sourceFacts = {
 					terminalSourceVerified: binding.terminalSourceRef !== null,
 					targetUnavailable,
 				};
-				let decisionAt = clock.now;
+				let decisionAt = progressClock;
 				let archive = advanceConversationArchiveV1({
 					...sourceFacts,
 					...(previous ? { previous } : {}),
 					ref: previous?.ref ?? randomUUID(),
-					nowMs: clock.now,
+					nowMs: progressClock,
 					budgetMs: input.budgetMs,
 					cursor: currentCursor,
 					...(input.acknowledgedCursor
@@ -2214,6 +2461,8 @@ export class PostgresConversationDispatchStoreV1
 				 exists(select 1 from platform.outbox_items where id=${claim.itemId} and status='processing' and lease_owner=${claim.leaseOwner}
 				 and delivery_fence=${claim.deliveryFence} and lease_expires_at>clock_timestamp()) as owned`;
 				if (!finalClock?.owned) throw new StaleDispatchLease();
+				if (currentRecovery && finalClock.now >= archive.deadlineAtMs)
+					throw new StaleDispatchLease();
 				decisionAt = finalClock.now;
 				const settled = advanceConversationArchiveV1({
 					...sourceFacts,
@@ -2237,7 +2486,12 @@ export class PostgresConversationDispatchStoreV1
 				}
 				if (changed && !written) throw new StaleDispatchLease();
 				const status = archive.status;
-				if (status === "unavailable" || status === "complete")
+				if (status === "unavailable" || status === "complete") {
+					if (claim.archiveRecovery)
+						await tx`
+						update platform.outbox_items set payload=payload-'archiveRecoveryIntentId'-'archiveReadinessVersion'
+						where id=${claim.itemId} and delivery_fence=${claim.deliveryFence}
+					`;
 					await closeOutbox(
 						tx,
 						state,
@@ -2247,12 +2501,33 @@ export class PostgresConversationDispatchStoreV1
 							? "RUNTIME_EVENT_ARCHIVE_UNAVAILABLE"
 							: undefined,
 					);
+				}
+				// An ACK already committed in an earlier transaction can settle the
+				// round on restart. Accepting new progress still needs current authority.
+				if (currentRecovery) {
+					if (
+						!(await archiveIntentAuthorityCurrent(
+							tx,
+							currentRecovery.intent.payload.boundary,
+							executionPrincipalProjection(state.execution),
+							this.#archiveUserDirectory,
+						))
+					)
+						throw new StaleDispatchLease();
+					const now = await readArchiveLeaseClock(
+						tx,
+						state.outbox.lease_expires_at,
+					);
+					if (now === undefined || now >= archive.deadlineAtMs)
+						throw new StaleDispatchLease();
+					decisionAt = now;
+				}
 				return {
 					status,
 					terminalSourceVerified: sourceFacts.terminalSourceVerified,
 					remainingMs:
 						status === "pending"
-							? Math.max(0, archive.deadlineAtMs - finalClock.now)
+							? Math.max(0, archive.deadlineAtMs - decisionAt)
 							: 0,
 				};
 			}),
@@ -2267,6 +2542,10 @@ export class PostgresConversationDispatchStoreV1
 	}): Promise<boolean> {
 		requireClaim(input.claim);
 		requireTransition(input.transition);
+		if (input.claim.archiveRecovery)
+			throw new TypeError(
+				"Explicit archive work must settle in its archive transaction",
+			);
 		if (
 			input.claim.metadataRecovery &&
 			Object.keys(input.transition).length !== 0

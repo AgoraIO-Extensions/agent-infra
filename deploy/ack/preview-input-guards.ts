@@ -6,6 +6,12 @@ export const control = "agent-infra-preview-control";
 export const rbac = "rbac.authorization.k8s.io";
 export const admission = "admissionregistration.k8s.io";
 export const marker = "agent-infra.agora.io/preview-input-installation";
+export const inventoryNamespace = "agent-infra.agora.io/preview-inventory-namespace-uid";
+export const recoveryInventoryResources = [
+	["apps", "daemonsets"],
+	["batch", "cronjobs"],
+	["", "replicationcontrollers"],
+] as const;
 const annotation = "agent-infra.agora.io/";
 const subjectPrefix = "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:";
 const privateRepositoryPattern = /^ssh:\/\/git@([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)\/ai\/helm\.git$/u;
@@ -351,7 +357,7 @@ export function bootstrapNamespaceGet(slot: InputSlot) {
 	return permission("", ["namespaces"], ["get"], [namespaceFor(slot)]);
 }
 
-export function installationObjects(profile: GuardProfile, sourceData: Fields): KubeObject[] {
+export function installationObjects(profile: GuardProfile, sourceData: Fields, namespaceUid?: string | null): KubeObject[] {
 	const { slot, installationId } = profile;
 	const namespace = namespaceFor(slot);
 	const source = slot + "-input-source";
@@ -360,6 +366,7 @@ export function installationObjects(profile: GuardProfile, sourceData: Fields): 
 	const log = namespace + "-logs";
 	const bootstrap = namespace + "-bootstrap";
 	const deployer = namespace + "-deployer";
+	const inventory = namespace + "-recovery-inventory";
 	const operations = namespace + "-operations";
 	const meta = (name: string, scope?: string, annotations: Fields = {}) => ({
 		name,
@@ -480,5 +487,9 @@ export function installationObjects(profile: GuardProfile, sourceData: Fields): 
 		binding(backup, control, writer),
 		binding(slot + "-log-writer", log, writer),
 		binding(bootstrap, undefined, writer),
+		...(namespaceUid ? [
+			role(inventory, namespace, recoveryInventoryResources.map(([group, resource]) => permission(group, [resource], ["list"]))),
+			binding(inventory, namespace, writer),
+		].map(object => ({ ...object, metadata: meta(inventory, namespace, { [inventoryNamespace]: namespaceUid }) })) : []),
 	];
 }

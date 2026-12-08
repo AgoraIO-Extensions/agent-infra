@@ -259,6 +259,7 @@ export function createKubernetesRuntimeAdapterV1(options: {
 	/** Server-derived snapshot materialization; absent means no snapshot input. */
 	readonly workspaceSnapshotProjection?: WorkspaceSnapshotPodProjectionV1;
 	readonly onWorkspaceSnapshot?: WorkspaceSnapshotObservationCallbackV1;
+	readonly archiveReadOnly?: true;
 	/** Deployment-owned service token retained in Worker memory for attestation only. */
 	readonly containerBoundaryServiceToken?: string;
 	readonly probe: (input: {
@@ -818,8 +819,18 @@ export function createKubernetesRuntimeAdapterV1(options: {
 				return "drifted";
 		}
 		for (const ref of value.secretRefs) {
-			const secret = await client.read<V1Secret>("Secret", ref.name);
-			if (!secret || !isLiveOwnedImmutableSecret(secret, value, ref))
+			const secret: V1Secret | null = options.archiveReadOnly
+				? ((await client.readMetadata?.("Secret", ref.name)) ?? null)
+				: await client.read<V1Secret>("Secret", ref.name);
+			if (
+				!secret ||
+				(options.archiveReadOnly
+					? !secret.metadata?.resourceVersion ||
+						secret.metadata.namespace !== client.namespace ||
+						secret.metadata.deletionTimestamp ||
+						!isOwnedSecret(secret, value, ref)
+					: !isLiveOwnedImmutableSecret(secret, value, ref))
+			)
 				return "drifted";
 			try {
 				own(secret, value.agentId, value.workloadRevision, value.fence);

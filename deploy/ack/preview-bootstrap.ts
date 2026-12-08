@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { runPreviewCertificate } from "./preview-certificate.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { fencePreviewNamespace } from "./preview-namespace-fence.ts";
+import type { PreviewRecoveryAdmission } from "./preview-recovery.ts";
 import type { PreviewReplacement } from "./preview-replacement.ts";
 import { verifyPreviewPlatformAccess } from "./preview-platform-access.ts";
 import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
@@ -165,7 +166,8 @@ function prepareNamespace(slot: PreviewInstallationSlot, kube: Client, writer: W
 	return { slot: selected, state: replacement ? "replacement-prepared" as const : "namespace-prepared" as const, namespace, namespaceUid: current.uid, sourceSha };
 }
 
-export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot, work: string, env: NodeJS.ProcessEnv, kube: Client) {
+export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot, work: string, env: NodeJS.ProcessEnv, kube: Client,
+	recheckRecovery?: () => PreviewRecoveryAdmission) {
 	const selected = previewSlot(slot.id);
 	const { namespace, release, cluster, productionHosts } = loadPreviewLane(slot);
 	const writer = hostedWriter(env);
@@ -192,6 +194,8 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 
 	const read = () => readNamespaceMetadata(kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]), installed);
 	let metadata = read();
+	const recovery = recheckRecovery?.();
+	assert(!recovery || (metadata?.uid === recovery.namespaceUid && metadata.resourceVersion === recovery.namespaceResourceVersion), invalid);
 	const previousUid = installed.namespaceUid;
 	const target = (uid: string) => ({ slot: selected, namespace, uid, installationId: installed.installationId, previousUid });
 	if (previousUid && previousUid !== metadata?.uid) {
@@ -202,7 +206,7 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 	if (!metadata) metadata = createNamespace(installed, writer, branchHash, kube);
 	assert(metadata?.uid, invalid);
 	const uid = metadata.uid;
-	fencePreviewNamespace("hold", target(uid), env, kube);
+	fencePreviewNamespace("hold", { ...target(uid), resourceVersion: recovery?.namespaceResourceVersion }, env, kube);
 	const current: Installation = JSON.parse(readFileSync(installFile, "utf8"));
 	assert(current.installationId === installed.installationId && current.namespace === namespace && current.environment === selected &&
 		[previousUid, uid].includes(current.namespaceUid), invalid);
@@ -214,6 +218,10 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 	}
 	const markerName = "preview-slot-status";
 	let marker = kube(["get", "secret", markerName, "-n", namespace, "--ignore-not-found", "-o", "json"]);
+	if (recovery) {
+		const metadata = marker && JSON.parse(marker).metadata;
+		assert(metadata?.uid === recovery.markerUid && metadata.resourceVersion === recovery.resourceVersion, "PREVIEW_RECOVERY_TARGET_INVALID");
+	}
 	let fresh: string | undefined;
 	if (!marker) {
 		const live = read();
