@@ -70,10 +70,17 @@ export function validationPlan(files, sourceSha) {
 			file.startsWith(".github/workflows/") ||
 			file.startsWith(".github/scripts/"),
 	);
-	const codeChanged = names.some((file) =>
-		/^(apps|packages|tests)\//.test(file),
+	// Tests of the repository scripts import only `scripts/` and
+	// `.github/scripts/`; `tests/` is no workspace package, so neither an
+	// application build nor an image build reads them.
+	const scriptTest = (file) =>
+		/^tests\/(?:dev-agents-[^/]+|dev-preflight[^/]*)\.m?js$/.test(file);
+	const codeChanged = names.some(
+		(file) => /^(apps|packages|tests)\//.test(file) && !scriptTest(file),
 	);
-	const scriptChanged = names.some((file) => file.startsWith("scripts/"));
+	const scriptChanged = names.some(
+		(file) => file.startsWith("scripts/") || scriptTest(file),
+	);
 	const dependencyChanged = names.some((file) =>
 		/(^|\/)(package\.json|pnpm-lock\.yaml|turbo\.json)$/.test(file),
 	);
@@ -102,11 +109,14 @@ export function validationPlan(files, sourceSha) {
 			required.add("focused tests for changed modules");
 			required.add("pnpm build");
 			required.add("pnpm smoke");
-		} else
-			skipped.push({
-				command: "pnpm check-types",
-				reason: "no application, package, or test files changed",
-			});
+		} else {
+			const reason = scriptChanged
+				? "only repository scripts and their tests changed; no application or package build reads them"
+				: "no application, package, or test files changed";
+			for (const command of ["pnpm check-types", "pnpm build", "pnpm smoke"])
+				skipped.push({ command, reason });
+			if (scriptChanged) required.add("focused tests for changed modules");
+		}
 		if (codeChanged || scriptChanged) required.add("pnpm test:meta");
 		else
 			skipped.push({
@@ -124,7 +134,9 @@ export function validationPlan(files, sourceSha) {
 		else
 			skipped.push({
 				command: "pnpm docker:build",
-				reason: "no deploy, application, package, test, or dependency changes",
+				reason: scriptChanged
+					? "only repository scripts and their tests changed; no image build reads them"
+					: "no deploy, application, package, test, or dependency changes",
 			});
 	}
 	return { sourceSha, files: names, required: [...required], skipped };

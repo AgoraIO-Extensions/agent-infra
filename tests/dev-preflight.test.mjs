@@ -45,6 +45,53 @@ test("validation plan selects code, workflow, and deploy checks", () => {
 	assert.ok(plan.required.includes("pnpm docker:build"));
 });
 
+test("validation plan treats tests of repository scripts as scripts", () => {
+	const skipped = (plan) => plan.skipped.map((entry) => entry.command);
+	const scripts = validationPlan(
+		[
+			"scripts/dev-agents/patrol.mjs",
+			"tests/dev-agents-patrol.test.mjs",
+			"tests/dev-agents-patrol-harness.mjs",
+			"tests/dev-preflight.test.mjs",
+		],
+		sourceSha,
+	);
+	assert.ok(scripts.required.includes("pnpm test:meta"));
+	assert.ok(scripts.required.includes("focused tests for changed modules"));
+	for (const command of [
+		"pnpm check-types",
+		"pnpm build",
+		"pnpm smoke",
+		"pnpm docker:build",
+	]) {
+		assert.ok(!scripts.required.includes(command), command);
+		const entry = scripts.skipped.find((item) => item.command === command);
+		assert.match(entry?.reason ?? "", /repository scripts/, command);
+	}
+	// A test of an application, a package or a deployment keeps the rest.
+	for (const file of [
+		"tests/local-platform-lifecycle.test.mjs",
+		"apps/platform-api/src/app.test.ts",
+		"packages/example/src/index.ts",
+	]) {
+		const plan = validationPlan([file], sourceSha);
+		for (const command of [
+			"pnpm check-types",
+			"pnpm build",
+			"pnpm smoke",
+			"pnpm docker:build",
+		])
+			assert.ok(plan.required.includes(command), `${file}: ${command}`);
+		assert.ok(!skipped(plan).includes("pnpm docker:build"), file);
+	}
+	assert.ok(
+		validationPlan(
+			["deploy/ack/production-deploy.ts"],
+			sourceSha,
+		).required.includes("pnpm docker:build"),
+	);
+});
+
 test("validation plan keeps Markdown checks for mixed changes", () => {
 	const plan = validationPlan(
 		["AGENTS.md", "packages/example/src/index.ts"],
