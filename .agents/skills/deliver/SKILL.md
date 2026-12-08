@@ -30,8 +30,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 ## 2. 计算 frontier
 
 1. 展开地图：逐层读取 sub-issue，子项本身有 sub-issue 时继续展开。入口地图不参与分类，下层地图与其他子 Issue 一样分类。
-   先读每个子 Issue 正文的「已定 / 不做」一节（[ADR-0064](../../../docs/adr/0064-human-asks-are-written-for-the-user.md)）：
-   已定或不做的事不再列为前置、卡点或人工事项。
+   先读每个子 Issue 正文的「已定 / 不做」一节，按 [ADR-0064](../../../docs/adr/0064-human-asks-are-written-for-the-user.md)
+   处理：已答复的决定不再提出；「不做」的方案不再列为前置；用户保留的依赖仍按它的等待条件跟踪。
 2. 给每个子 Issue 分类，按下列顺序取第一个命中的结果：
    - **已关闭**：以 not planned 关闭的单独记下。
    - **等依赖**：`gh api repos/{owner}/{repo}/issues/<n>/dependencies/blocked_by` 中有未关闭项。
