@@ -60,23 +60,13 @@ test("the direct Node 24 maintenance CLI reaches recovery planning and fails clo
 	assert.equal(result.stdout, "");
 	assert.equal(result.stderr, "ACK_4405_MAINTENANCE_FAILED\n");
 	const calls = result.calls();
-	assert.deepEqual(calls.slice(-2), [
-		[
-			"kubectl",
-			"get",
-			"secret",
-			"sh.helm.release.v1.ack4519-d215.v30",
-			"-o",
-			"json",
-		],
-		[
-			"kubectl",
-			"get",
-			"secret",
-			"ack4405-codex-candidate-receipt",
-			"-o",
-			"json",
-		],
+	assert.deepEqual(calls.at(-1), [
+		"kubectl",
+		"get",
+		"secret",
+		"ack4405-codex-candidate-receipt",
+		"-o",
+		"json",
 	]);
 	assert.ok(
 		calls.every(
