@@ -49,6 +49,8 @@ import {
 	lastTurnAt,
 	listBlockers,
 	markBlocked,
+	moveNotices,
+	peekNotices,
 	readLeases,
 	readOwners,
 	reconcileOwners,
@@ -75,6 +77,9 @@ export const TAKEOVER_REPEAT_HOURS = 24;
 // so a user who has just opened a session to take the Issues over is not
 // raced by a second one (ADR-0064).
 export const TAKEOVER_GRACE_MINUTES = 30;
+// A Codex owner whose lease expired is taken over too once a notice has
+// waited this long unread (#5317).
+export const BACKLOG_HOURS = 2;
 export const MIN_FREE_GIB = 50;
 export const DEPLOY_TARGETS = ["production", "p1"];
 const QUEUED_ALERT_MINUTES = 60;
@@ -111,9 +116,24 @@ export function supersededBy(texts) {
 }
 
 // A lost session is gone for good and gets a takeover. A session blocked by
-// the service is only reported to the user, who decides what to do.
+// the service is only reported to the user, who decides what to do. A Codex
+// session whose lease expired with notices unread past BACKLOG_HOURS is not
+// lost, but is taken over for its backlog (reason `backlog`).
 const isLost = (status) => status === "gone";
-const LOST_REASON = { gone: "已归档或找不到" };
+const LOST_REASON = {
+	gone: "已归档或找不到",
+	backlog: `租约已过期（${LEASE_HOURS} 小时以上没有 hook 事件），且有超过 ${BACKLOG_HOURS} 小时未读的通知`,
+};
+// The notices of a Codex session whose lease expired that have waited past
+// BACKLOG_HOURS, oldest first; none for a session that can still work, is
+// lost or is not a Codex thread.
+export function noticeBacklog(session, { status, dir, now }) {
+	if (!UUID.test(String(session ?? "")) || status !== "idle") return [];
+	return peekNotices(session, { dir, now })
+		.filter((item) => hoursSince(item.at, now) > BACKLOG_HOURS)
+		.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+}
+const BACKLOG_LISTED = 10;
 const issueList = (issues) => issues.map((issue) => `#${issue}`).join("、");
 
 const line = (subject, problems, next) =>
@@ -1048,14 +1068,32 @@ export function takeoverPrompt({
 	issues,
 	objective,
 	checkout,
+	backlog = [],
 }) {
 	const skill = `${checkout}/.agents/skills/deliver/SKILL.md`;
 	const list = issueList(issues);
 	const why = LOST_REASON[reason] ?? LOST_REASON.gone;
+	const waiting =
+		backlog.length > 0
+			? [
+					"",
+					`原会话有 ${backlog.length} 条积压的未读通知，本会话接手后由巡检转给本会话：`,
+					...backlog
+						.slice(0, BACKLOG_LISTED)
+						.map(
+							(item) =>
+								`- ${item.at} ${String(item.text).replace(/\s+/g, " ").slice(0, 200)}`,
+						),
+					...(backlog.length > BACKLOG_LISTED
+						? [`- 另有 ${backlog.length - BACKLOG_LISTED} 条`]
+						: []),
+				]
+			: [];
 	return [
 		`[$deliver](${skill}) 接替会话 ${session}。`,
 		"",
 		`原会话${why}，不能再推进。巡检按用户授权开启本会话，接手它负责的未关闭 Issue：${list}。`,
+		...waiting,
 		"",
 		"1. 用 create_goal 设定本会话的 goal，objective 原样使用下面这段：",
 		"",
@@ -1068,9 +1106,10 @@ export function takeoverPrompt({
 	].join("\n");
 }
 
-// takeovers() is pure. A Codex session that can no longer work (archived,
-// gone from disk or blocked by the service) and still owns open Issues gets
-// one request for a replacement thread. The heartbeat opens the thread and
+// takeovers() is pure. A Codex session that can no longer work (archived or
+// gone from disk), or whose lease expired with a notice backlog (`backlog`
+// lists the notices unread past BACKLOG_HOURS), and still owns open Issues
+// gets one request for a replacement thread. The heartbeat opens the thread and
 // records it with --takeover-done; the replacement then claims the Issues,
 // which completes the request. A request not taken up in time, or a second
 // takeover of the same Issue within a day, goes to a human instead.
@@ -1081,6 +1120,7 @@ export function takeovers(
 		previous = {},
 		objective = () => null,
 		claimedAt = () => Number.NaN,
+		backlog = () => [],
 		checkout,
 		now,
 	},
@@ -1088,7 +1128,8 @@ export function takeovers(
 	const lost = new Map();
 	for (const [issue, owner] of Object.entries(owners)) {
 		const status = sessionStatus(owner?.session);
-		if (!isLost(status)) continue;
+		const stalled = !isLost(status) && backlog(owner?.session).length > 0;
+		if (!isLost(status) && !stalled) continue;
 		// An Issue claimed in the last TAKEOVER_GRACE_MINUTES (often by a session
 		// the user just opened) is left out until the claim is older, unless a
 		// takeover thread is already working on the session's Issues.
@@ -1096,7 +1137,10 @@ export function takeovers(
 			previous[owner.session]?.dispatchedAt &&
 			!previous[owner.session]?.completedAt;
 		if (!opened && claimedRecently(claimedAt(Number(issue)), now)) continue;
-		const entry = lost.get(owner.session) ?? { reason: status, issues: [] };
+		const entry = lost.get(owner.session) ?? {
+			reason: stalled ? "backlog" : status,
+			issues: [],
+		};
 		entry.issues.push(Number(issue));
 		lost.set(owner.session, entry);
 	}
@@ -1162,6 +1206,7 @@ export function takeovers(
 			issues,
 			objective: goal,
 			checkout,
+			backlog: backlog(session),
 		});
 		requests[session] = request;
 		const since = request.dispatchedAt ?? request.listedAt;
@@ -1851,21 +1896,35 @@ export async function patrol({
 		});
 		let takeover = null;
 		let blocked = null;
+		let previousTakeovers = {};
 		if (reconciled) {
 			try {
-				const lost = Object.values(snapshot.owners).filter((owner) =>
-					isLost(status(owner?.session)),
+				const backlogs = new Map();
+				const backlog = (id) => {
+					if (!backlogs.has(id))
+						backlogs.set(
+							id,
+							noticeBacklog(id, { status: status(id), dir, now }),
+						);
+					return backlogs.get(id);
+				};
+				const lost = Object.values(snapshot.owners).filter(
+					(owner) =>
+						isLost(status(owner?.session)) ||
+						backlog(owner?.session).length > 0,
 				);
 				blocked = blockedFindings(snapshot.owners, { sessionStatus: status });
 				const objectives = new Map();
 				for (const owner of lost)
 					if (!objectives.has(owner.session))
 						objectives.set(owner.session, await codex.objective(owner.session));
+				previousTakeovers = readTakeovers();
 				takeover = takeovers(snapshot.owners, {
 					sessionStatus: status,
-					previous: readTakeovers(),
+					previous: previousTakeovers,
 					objective: (id) => objectives.get(id),
 					claimedAt: (issue) => Date.parse(claims.get(issue)?.claimedAt ?? ""),
+					backlog,
 					checkout,
 					now,
 				});
@@ -1942,6 +2001,27 @@ export async function patrol({
 				);
 				writeJson(takeoverPath, ready);
 				writeJson(waitingPath, waiting);
+				// A takeover completed this round: the replacement now owns the
+				// Issues, so the old session's unread notices go to it (#5317).
+				for (const [session, request] of Object.entries(takeover.requests)) {
+					if (!request.completedAt || previousTakeovers[session]?.completedAt)
+						continue;
+					const replacements = [
+						...new Set(
+							(request.issues ?? [])
+								.map((issue) => snapshot.owners[issue]?.session)
+								.filter((id) => id && id !== session),
+						),
+					];
+					if (replacements.length === 0) continue;
+					try {
+						moveNotices(session, replacements, { dir, now });
+					} catch (error) {
+						outcome.errors.push(
+							`takeover: ${session} 的通知没有转出：${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+						);
+					}
+				}
 			}
 		}
 		// A blocker declared again since it was read keeps its new condition:
