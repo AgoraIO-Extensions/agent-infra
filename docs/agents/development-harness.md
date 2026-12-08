@@ -159,12 +159,20 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 发现按 Issue 的负责会话写成通知。负责会话以[工作流 Spec §5.3](../architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)
 的认领链为准，本地 `owners.json` 是它的缓存：
 
-- 每轮读取缓存中的 Issue、卡点在等的 Issue 和 open Agent PR 的主 Issue：是否关闭，以及正文与全部认领评论（评论数不变时用缓存）。
+- 每轮读取缓存中的 Issue、卡点在等的 Issue 和 open Agent PR 的主 Issue：是否关闭，以及正文与全部认领评论。认领评论缓存在
+  `cache/claims-<n>.json`，只存 §5.3 判断用的字段（评论数、最新一条评论的 node ID，以及每条认领评论的 node ID、交接块的两个值、
+  作者关联、作者类型与 ID、创建与更新时间），
+  不存评论正文，旧格式的缓存文件在下一轮删除；评论数与最新一条评论不变、且同一次读取回读到每条缓存评论的更新时间都没变时用缓存，
+  有新评论（包括删掉一条再发交接）、评论被编辑或删除时重读。`--dry-run` 不写缓存。
 - 认领链与缓存不一致时按认领链发通知并修正缓存。例外：缓存中的会话比认领链指向的会话更能推进（active 胜过 idle，idle 胜过
   blocked、已归档、找不到或非 Codex 的会话）时，继续按缓存发通知、不发起接替，并提示该会话按 deliver 第 3 步补发交接评论。
-- 已关闭的 Issue 从缓存删除，不参与通知、唤醒、接替和封禁提示；不负责任何未关闭 Issue 的会话不收全局广播。读取失败时本轮按缓存
-  发通知，不做接替、封禁提示和唤醒，记入本轮错误。
+  读到的 Issue 没有有效认领时视为未认领：缓存中的会话仍能推进（active 或 idle）就继续负责，并提示它补发首次交接评论
+  （`Handoff-From: none`）；否则从缓存删除，不发起接替。巡检报告的 `owners.corrected` 只列实际写入的修正。
+- 已关闭的 Issue 从缓存删除，不参与通知、唤醒、接替和封禁提示；不负责任何未关闭 Issue 的会话不收全局广播。只有 GitHub 明确回答
+  已关闭或不存在（`NOT_FOUND`）的 Issue 才算未打开；部分响应中没有读到的 Issue、认领评论读取失败的 Issue 只影响它自己：本轮按缓存
+  发通知，记入本轮错误。整次读取失败时本轮按缓存发通知，不做接替、封禁提示和唤醒，记入本轮错误。
 - 会话状态（active、idle、blocked、gone、unknown、missing）只有一套判断，`state.mjs owner <n>` 输出负责会话与它的状态。
+  缓存里没有该 Issue 时，`state.mjs owner <n>` 与 `state.mjs notify <n>` 先从 GitHub 读取一次它的 §5.3 认领并写入缓存。
   存活按租约判断：hook 在每个事件（SessionStart、PreToolUse、UserPromptSubmit、Stop）为当前会话续约，写
   `leases/<会话 ID>.json`，租约时间即最后一次 hook 事件的时间；2 小时内续过为 active，否则为 idle。排进队列的消息和通知
   不续约。状态目录里还没有任何租约时（hook 未登记），Codex 线程按 rollout 中最后一个回合事件的时间判断（排队不写回合

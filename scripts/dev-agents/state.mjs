@@ -549,18 +549,22 @@ const ABILITY = { active: 2, idle: 1 };
 const ability = (status) => ABILITY[status] ?? 0;
 
 // reconcileOwners() is pure. `issues` maps the Issues GitHub answered for to
-// { open, claim }, claim being the §5.3 claimed session. An open Issue routes
-// to its claimed session, and the cache follows, except while the cached
-// session can work and is more able to than the claimed one (it took the Issue
-// over without posting the handoff comment): the cached session then keeps
-// the Issue and is asked to post the comment, so no second writer is started.
-// Closed Issues leave routing and the cache; Issues GitHub did not answer for
-// keep their cached owner.
+// { open, claim, complete }, claim being the §5.3 claimed session. An open
+// Issue routes to its claimed session, and the cache follows, except while the
+// cached session can work and is more able to than the claimed one (it took
+// the Issue over without posting the handoff comment): the cached session then
+// keeps the Issue and is asked to post the comment, so no second writer is
+// started. An Issue nobody holds under §5.3 stays with a cached session that
+// can work, which is asked for the first handoff comment; any other cached
+// session is released, so it is not taken over. Closed Issues leave routing
+// and the cache; Issues GitHub did not answer for, or answered without the
+// body, author or claim comments the claim needs, keep their cached owner.
 export function reconcileOwners(cache, issues, status) {
 	const owners = {};
 	const corrections = [];
 	const mismatches = [];
 	const closed = [];
+	const released = [];
 	const numbers = new Set([
 		...Object.keys(cache).map(Number),
 		...[...issues.keys()].map(Number),
@@ -577,11 +581,23 @@ export function reconcileOwners(cache, issues, status) {
 			continue;
 		}
 		const claimed = read.claim;
-		if (!claimed || claimed === cached?.session) {
+		if (read.complete === false || (claimed && claimed === cached?.session)) {
 			if (cached) owners[number] = cached;
 			continue;
 		}
 		const kept = ability(status(cached?.session));
+		if (!claimed) {
+			if (!cached) continue;
+			if (kept > 0) {
+				owners[number] = cached;
+				mismatches.push({
+					issue: number,
+					claimed: null,
+					cached: cached.session,
+				});
+			} else released.push({ issue: number, from: cached.session });
+			continue;
+		}
 		if (kept > 0 && kept > ability(status(claimed))) {
 			owners[number] = cached;
 			mismatches.push({
@@ -595,26 +611,37 @@ export function reconcileOwners(cache, issues, status) {
 		owners[number] = { session: claimed };
 		corrections.push({ issue: number, from: cached?.session, to: claimed });
 	}
-	return { owners, corrections, mismatches, closed };
+	return { owners, corrections, mismatches, closed, released };
 }
 
-// applyOwners() writes a reconciliation back to the cache. A correction is
+// applyOwners() writes a reconciliation back to the cache and returns the
+// Issues whose entry it corrected or released. A correction or release is
 // skipped when the entry changed since it was read, for example because a
 // session claimed the Issue in the meantime.
 export function applyOwners(
-	{ corrections, closed },
+	{ corrections, closed, released = [] },
 	{ dir = stateDir(), now = new Date() } = {},
 ) {
-	if (corrections.length === 0 && closed.length === 0) return;
+	if (corrections.length === 0 && closed.length === 0 && released.length === 0)
+		return [];
 	ensureDir(dir);
-	withLock(dir, "owners", () => {
+	return withLock(dir, "owners", () => {
 		const path = join(dir, "owners.json");
 		const owners = readJson(path, {});
+		const applied = [];
 		for (const number of closed) delete owners[number];
+		for (const { issue, from } of released)
+			if (owners[issue]?.session === from) {
+				delete owners[issue];
+				applied.push(issue);
+			}
 		for (const { issue, from, to } of corrections)
-			if (owners[issue]?.session === from)
+			if (owners[issue]?.session === from) {
 				owners[issue] = { session: to, since: utcNow(now) };
+				applied.push(issue);
+			}
 		writeAtomic(path, `${JSON.stringify(owners, null, 2)}\n`);
+		return applied.sort((a, b) => a - b);
 	});
 }
 
@@ -1387,6 +1414,28 @@ function option(args, name) {
 	return value;
 }
 
+// claimUncached() reads the §5.3 claim of an Issue the cache does not know,
+// once, and caches the claimed session, so an Issue handed over only on
+// GitHub has an owner for `owner` and `notify`. The patrol reconciles the
+// entry every round after that.
+export async function claimUncached(
+	value,
+	{ dir = stateDir(), read = readClaim } = {},
+) {
+	const number = issueNumber(value);
+	if (owner(number, { dir })) return null;
+	const claim = await read(number, { dir });
+	if (!claim?.open || claim.complete !== true || !claim.claim) return null;
+	return own(number, claim.claim, { dir }).owner;
+}
+
+async function readClaim(number, { dir }) {
+	const { issueClaims, readIssues } = await import("./patrol.mjs");
+	const read = issueClaims(readIssues([number], { dir })).get(number);
+	if (read?.error) throw new Error(read.error);
+	return read;
+}
+
 const VALUE_OPTIONS = [
 	"--agent",
 	"--session",
@@ -1534,10 +1583,27 @@ if (
 	process.argv[1] &&
 	import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-	try {
-		process.exitCode = main();
-	} catch (error) {
-		console.error(error instanceof Error ? error.message : String(error));
-		process.exitCode = 1;
-	}
+	// `owner <n>` and `notify <n> …` first look up an Issue the cache lacks. The
+	// lookup runs after this module has loaded, since patrol.mjs imports it.
+	const [command, number] = process.argv.slice(2);
+	const lookup =
+		["owner", "notify"].includes(command) && /^#?\d+$/.test(number ?? "")
+			? claimUncached(number).catch((error) =>
+					console.error(
+						`STATE_CLAIM_READ_FAILED: #${number.replace(/^#/, "")} 的 §5.3 认领没有读到：${
+							String(error instanceof Error ? error.message : error).split(
+								"\n",
+							)[0]
+						}`,
+					),
+				)
+			: Promise.resolve();
+	lookup.then(() => {
+		try {
+			process.exitCode = main();
+		} catch (error) {
+			console.error(error instanceof Error ? error.message : String(error));
+			process.exitCode = 1;
+		}
+	});
 }
