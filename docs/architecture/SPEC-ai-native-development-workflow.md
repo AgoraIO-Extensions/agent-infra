@@ -628,12 +628,13 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   前置条件删除具名 Pod。API 响应未知时只回读原 UID，禁止重发。保留其卷、凭据对象、
   ServiceAccount、NetworkPolicy 和已有证据。独立验收核对退场和保留情况，原操作和原读状态仍未决。
 - **具名 Agent 卷回收**复用受保护 `main` 的生产执行器和原 CLI，仅接受已获用户明确批准的
-  批次。Plan 冻结批准清单、执行器来源及生产安装，Apply 回读原生 Plan 并按原批准范围执行。
-  Status 只读对账，公开回执限于阶段、计数和摘要。材料、命令和现场签收见
+  批次。Plan 冻结当前有效生产身份、批准清单和原保留策略的 SHA-256、执行器来源及生产安装。
+  Apply 回读原生 Plan，首写前重读并复核这些绑定，按原批准范围执行。Status 只读对账，回收专用回执
+  限于阶段、计数和摘要。材料、命令和现场签收见
   [Agent 卷回收操作说明](AGENT-volume-reclamation-deployment.md#已获批生产批次)。
 - **并发**：同一时间只允许一次生产写入运行。部署、回滚、验收、具名退场 Apply 和
   Agent 卷回收 Apply 使用同一队列。
-- **回执**：每次运行把 Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
+- **回执**：Agent 卷回收采用上述专用回执。常规部署运行把 Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
   diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。基准同步的公开回执另列变化文件的相对路径、
