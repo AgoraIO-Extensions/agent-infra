@@ -1713,16 +1713,16 @@ describe.sequential("Codex app-server v2 bridge", () => {
 			code: "CODEX_APP_SERVER_TIMEOUT",
 		});
 		await expect(access(isolatedDirectory)).resolves.toBeUndefined();
-		const clean = vi.spyOn(internals, "cleanIsolatedDirectory");
+		const cleanupSpy = vi.spyOn(internals, "cleanIsolatedDirectory");
 		process.emit("close");
 		// The close handler starts the removal; wait for that removal itself.
 		// A fixed polling budget fails when a loaded runner is slower (#5321).
-		expect(clean).toHaveBeenCalledTimes(1);
-		await clean.mock.results[0]?.value;
+		expect(cleanupSpy).toHaveBeenCalledTimes(1);
+		await cleanupSpy.mock.results[0]?.value;
 		await expect(access(isolatedDirectory)).rejects.toMatchObject({
 			code: "ENOENT",
 		});
-		clean.mockRestore();
+		cleanupSpy.mockRestore();
 		directories.splice(directories.indexOf(isolatedDirectory), 1);
 	});
 
