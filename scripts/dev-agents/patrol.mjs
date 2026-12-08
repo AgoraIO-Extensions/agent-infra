@@ -53,6 +53,7 @@ import {
 	codexSessions,
 	LEASE_HOURS,
 	lastTurnAt,
+	lastTurnCwd,
 	listBlockers,
 	markBlocked,
 	moveNotices,
@@ -990,7 +991,9 @@ const scopeOf = (key) =>
 						? "claims"
 						: key.startsWith("blocked-")
 							? "blocked"
-							: key;
+							: key.startsWith("workdir-")
+								? "workdir"
+								: key;
 
 // mergedPullState() is the state a PR's one finding has when it reports what
 // the old PR scan (`scan`) and the old blocker diagnosis (`diagnosis`) had
@@ -1388,6 +1391,34 @@ export function blockedFindings(owners, { sessionStatus }) {
 			human: true,
 		};
 	});
+}
+
+// workdirFindings() is pure: a Codex session that owns open Issues and can
+// still work, but whose last turn ran in a directory that no longer exists
+// (its worktree was cleaned up), is told where to go on, once per directory
+// (#5454). Its hooks run from their own checkout meanwhile.
+export function workdirFindings(owners, { sessionStatus, cwdOf, exists }) {
+	const sessions = new Map();
+	for (const [issue, owner] of Object.entries(owners)) {
+		const session = owner?.session;
+		if (!UUID.test(String(session ?? ""))) continue;
+		if (!["active", "idle"].includes(sessionStatus(session))) continue;
+		sessions.set(session, [...(sessions.get(session) ?? []), Number(issue)]);
+	}
+	const findings = [];
+	for (const [session, issues] of sessions) {
+		const cwd = cwdOf(session);
+		if (typeof cwd !== "string" || exists(cwd)) continue;
+		issues.sort((a, b) => a - b);
+		findings.push({
+			key: `workdir-${session}`,
+			state: cwd,
+			text: `巡检：本会话最近一个回合的工作目录 ${cwd} 已不存在（例如所在的 worktree 已被清理），本会话负责 ${issueList(issues)}。hook 改按它自己所在的 checkout 为本会话续租约、注入通知。下一步：\`cd\` 到仍存在的 worktree 继续，或按开发 Harness 用 \`node scripts/dev-preflight.mjs worktree <目录> <分支>\` 从最新 main 新建一个；不要在已删除的目录里运行命令。`,
+			sessions: [session],
+			human: false,
+		});
+	}
+	return findings;
 }
 
 const claimedRecently = (at, now) =>
@@ -1982,6 +2013,8 @@ export function codexDesktopAdapter() {
 		sessions: () => codexSessions(home),
 		blocked: (path) => sessionBlocked(path),
 		turnAt: (path) => lastTurnAt(path),
+		// The working directory of the rollout's last turn; null when unknown.
+		turnCwd: (path) => lastTurnCwd(path),
 		objective: (id) => threadObjective(home, id),
 		cliPath: () => launchdCodexCliPath(),
 		freeBytes: (path) => {
@@ -2296,6 +2329,29 @@ export async function patrol({
 		if (blocked) {
 			outcome.findings.push(...blocked);
 			outcome.evaluated.push("blocked");
+		}
+		{
+			const cwds = new Map();
+			outcome.findings.push(
+				...workdirFindings(snapshot.owners, {
+					sessionStatus: status,
+					cwdOf: (id) => {
+						if (!cwds.has(id)) {
+							const entry = snapshot.sessions.get(id);
+							let cwd = null;
+							try {
+								cwd = entry?.path ? codex.turnCwd(entry.path) : null;
+							} catch {
+								// An unreadable rollout says nothing about the directory.
+							}
+							cwds.set(id, cwd);
+						}
+						return cwds.get(id);
+					},
+					exists: (path) => existsSync(path),
+				}),
+			);
+			outcome.evaluated.push("workdir");
 		}
 		if (takeover) {
 			outcome.findings.push(...takeover.findings);

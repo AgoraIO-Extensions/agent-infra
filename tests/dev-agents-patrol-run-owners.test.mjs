@@ -7,6 +7,7 @@ import {
 	readFileSync,
 	writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -17,6 +18,7 @@ import {
 	splitTakeovers,
 	TAKEOVER_GRACE_MINUTES,
 } from "../scripts/dev-agents/patrol.mjs";
+import { takeNotices } from "../scripts/dev-agents/state.mjs";
 import {
 	agentPull,
 	BANNED,
@@ -972,6 +974,56 @@ process.stdout.write(JSON.stringify({ data: { repository } }));
 			run.notices(OWNER).map((item) => item.text),
 			[`[来自会话 ${OTHER}，关于 #541] PR #1 已合入`],
 		);
+	} finally {
+		run.close();
+	}
+});
+
+// #5454 AC-2: an owner whose last turn ran in a directory that is gone is
+// told so, once per directory; an owner whose directory exists is not.
+test("an owner whose working directory is gone is told once per directory where to go on", async () => {
+	const start = Date.now();
+	const gone = join(tmpdir(), `dev-agents-gone-${process.pid}-a`);
+	const moved = join(tmpdir(), `dev-agents-gone-${process.pid}-b`);
+	const run = harness({
+		sessions: {
+			[OWNER]: { mtimeMs: start - HOUR },
+			[OTHER]: { mtimeMs: start - HOUR },
+		},
+	});
+	let cwd = gone;
+	run.codex.turnCwd = (path) =>
+		path === `${OWNER}.jsonl`
+			? cwd
+			: path === `${OTHER}.jsonl`
+				? run.dir
+				: null;
+	const told = (session) =>
+		takeNotices(session, { dir: run.dir })
+			.filter((item) => item.key.startsWith("workdir-"))
+			.map((item) => item.text);
+	try {
+		run.state("own", "571", "--session", OWNER);
+		run.state("own", "572", "--session", OWNER);
+		run.state("own", "573", "--session", OTHER);
+		await run.round(new Date(start));
+		const first = told(OWNER);
+		assert.equal(first.length, 1);
+		assert.match(first[0], new RegExp(`工作目录 ${gone} 已不存在`));
+		assert.match(first[0], /本会话负责 #571、#572/);
+		assert.match(
+			first[0],
+			/node scripts\/dev-preflight\.mjs worktree <目录> <分支>/,
+		);
+		assert.deepEqual(told(OTHER), []);
+		await run.round(new Date(start + 15 * 60_000));
+		assert.deepEqual(told(OWNER), []);
+		// Its next turn ran in another directory that is gone too.
+		cwd = moved;
+		await run.round(new Date(start + 30 * 60_000));
+		const second = told(OWNER);
+		assert.equal(second.length, 1);
+		assert.match(second[0], new RegExp(`工作目录 ${moved} 已不存在`));
 	} finally {
 		run.close();
 	}
