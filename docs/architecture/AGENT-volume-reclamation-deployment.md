@@ -46,15 +46,20 @@
 锁定的 App 源码装配原 Worker CLI。执行资格由该入口的源码、有效权限和具名受保护材料
 共同确定。此前独立装配的 CLI 只提供只读预演证据。
 
-执行器沿[生产部署执行器](SPEC-ai-native-development-workflow.md#103-生产部署执行器)
-的当前有效身份访问 Kubernetes。生产部署负责人通过现有受保护 Secret 供应链提供固定
-`agent-volume-reclamation-4985.json` 键。其中 `schemaVersion` 为 1，`namespaceUid`
-绑定原生产安装，`approvedReceipt` 和 `policyJson` 分别保存原预演回执和原保留策略的逐字节文本。
+只有本次获批维护入口可为回收用途读取材料，使用[生产部署执行器](SPEC-ai-native-development-workflow.md#103-生产部署执行器)
+的当前有效身份。生产部署负责人在 `agent-infra-deployer` namespace 的 `production-deployer`
+Secret 供应固定 `agent-volume-reclamation-4985.json` 键。其中 `schemaVersion` 为 1，
+`namespaceUid` 绑定原生产安装，`approvedReceipt` 和 `policyJson` 分别保存原预演回执和
+原保留策略的逐字节文本。
 
-Kubernetes 授权在具名 Secret 对象上授予 `get`，该权限覆盖整个对象。执行器仅投影回收材料键和
-已部署 Worker 配置中指向的具名数据库 Secret 的固定 `url` 键，经具名 PostgreSQL Pod 的回环
-`portforward` 连接现有数据库。权限范围为这些具名对象及固定生产安装，涵盖 CLI 所需的读取和
-精确卷写入。数据库认证留在受保护执行器进程内存中。
+Kubernetes 的具名 Secret `get` 权限覆盖整个对象。执行器仅投影上述固定材料键和生产
+`agent-infra` namespace 内已部署 Worker 配置引用的具名数据库 Secret 的固定 `url` 键。
+数据库认证仅在同一次受保护执行器的进程内存中用于连接现有数据库。隧道仅允许对该生产
+安装的具名 PostgreSQL Pod 执行回环 `portforward`。
+
+缺少所需权限时，由生产部署负责人经正常的受保护配置，按具名对象配置并回读最小权限。
+Secret 读取仅授予上述具名对象的 `get`，不授予通配或跨 namespace 的批量读取。CLI 所需
+的其他读取和精确卷写入按下述边界授权。公共 CI 和 Worker ServiceAccount 的权限保持原样。
 
 Kubernetes 预演和执行读取目标 PVC，并在同 namespace 分页列出 PVC，检查 `dataSource` 和
 `dataSourceRef` 的克隆来源。只要同 namespace PVC 仍保有来源指针，就保留源卷。入口还列出
