@@ -261,6 +261,12 @@ GitHub 校验 expected head、required checks 和 required conversation resoluti
 [隔离安装操作说明](../../deploy/ack/ACK-REDEPLOY-WORKFLOW.md)收口。后续评审、合入角色以及
 隔离安装的身份与权限沿用现行规则。
 
+[#4520 当前授权](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520#issuecomment-7500455894)
+取消后续独立资格的总次数配额。保留先前三次单次授权及对应 claimed/unknown 记录。
+原发布者在前次窗口收口后，沿同一受保护入口和同一具名安装登记全新 run 的 attempt 1 和唯一 scope。
+每条 operation 至多发送一次，失败或未知按[隔离安装操作说明](../../deploy/ack/ACK-REDEPLOY-WORKFLOW.md)
+对账和收口。后续独立意图无需另行确认次数，继续执行原资格窗口、来源与正式采用门禁。
+
 ## 10. 安全与验证
 
 每份 Release Candidate 记录目标环境或槽位、精确的 App source SHA、镜像 digest、合入 PR 的
