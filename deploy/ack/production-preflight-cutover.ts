@@ -8,6 +8,7 @@ import type { previewArtifactReader } from "../release/preview-artifact.ts";
 import { measurementTupleKey, type createPreflightAttemptStore, type MeasurementTuple, type LegacyMeasurementEvidence, type PreflightAttempt } from "./preflight-attempts.ts";
 import { verifyProtocolReceiver } from "./production-template-readback.ts";
 import { productionPreflightProtocolVersion } from "./production-template-measurement.ts";
+import { approvedAgentVolumeBatch, approvedPolicySha256 } from "./production-agent-volume-reclamation.ts";
 import type { Receipt } from "./production-deploy.ts";
 
 type LegacyRange = Parameters<ReturnType<typeof createPreflightAttemptStore>["recordLegacyUnknownRange"]>[0];
@@ -71,10 +72,10 @@ type HistoryJob = {
 	steps?: { name: string; conclusion: string }[];
 };
 
-function readHistoricalReceipt(reader: Reader, run: number, attempt: number, executorSha: string,
+function readHistoricalArtifact(reader: Reader, run: number, attempt: number, executorSha: string,
 	repositoryId: number, phase: "plan" | "apply") {
 	let stored: ReturnType<Reader["readVerified"]>;
-	let receipt: Receipt | undefined;
+	let receipt: unknown;
 	try {
 		stored = reader.readVerified(run, `deploy-${phase}-receipt-${attempt}`, "deploy-receipt.json");
 		receipt = stored && JSON.parse(stored.text);
@@ -83,10 +84,55 @@ function readHistoricalReceipt(reader: Reader, run: number, attempt: number, exe
 	}
 	assert(stored?.run?.id === run && stored.run.head_sha === executorSha && stored.run.head_branch === "main" &&
 		stored.run.repository_id === repositoryId && stored.run.head_repository_id === repositoryId &&
-		Number.isSafeInteger(stored.id) && stored.id > 0 && /^sha256:[a-f0-9]{64}$/u.test(stored.digest) &&
-		receipt?.schemaVersion === 1 && receipt.kind === "agent-infra-production-deploy" && receipt.phase === phase &&
-		receipt.run?.id === String(run) && receipt.run?.attempt === String(attempt), historyUnconfirmed);
+		Number.isSafeInteger(stored.id) && stored.id > 0 && /^sha256:[a-f0-9]{64}$/u.test(stored.digest), historyUnconfirmed);
 	return { receipt, evidence: { run: String(run), attempt: String(attempt), executorSha, id: String(stored.id), digest: stored.digest } };
+}
+
+function readHistoricalReceipt(reader: Reader, run: number, attempt: number, executorSha: string,
+	repositoryId: number, phase: "plan" | "apply") {
+	const artifact = readHistoricalArtifact(reader, run, attempt, executorSha, repositoryId, phase);
+	const receipt = artifact.receipt as Receipt;
+	assert(receipt?.schemaVersion === 1 && receipt.kind === "agent-infra-production-deploy" && receipt.phase === phase &&
+		receipt.run?.id === String(run) && receipt.run?.attempt === String(attempt), historyUnconfirmed);
+	return { ...artifact, receipt };
+}
+
+function verifyHistoricalVolumeApply(reader: Reader, run: number, attempt: number, executorSha: string,
+	repositoryId: number, jobs: HistoryJob[], nativeConclusion: string) {
+	const verifyJob = (name: "Plan" | "Apply", conclusion: string) => {
+		const matching = jobs.filter(job => job.name === name);
+		const [job] = matching;
+		const step = (name: string, result: string) => job.steps?.some(item => item.name === name && item.conclusion === result);
+		assert(matching.length === 1 && job.run_id === run && job.run_attempt === attempt && job.head_sha === executorSha &&
+			job.conclusion === conclusion && step("Download trusted executor code", "success") &&
+			step(name, conclusion) && step(`Upload ${name.toLowerCase()} receipt`, "success"), historyUnconfirmed);
+	};
+	assert(nativeConclusion === "success" || nativeConclusion === "failure", historyUnconfirmed);
+	verifyJob("Plan", "success");
+	verifyJob("Apply", nativeConclusion);
+	const plan = readHistoricalArtifact(reader, run, attempt, executorSha, repositoryId, "plan");
+	const apply = readHistoricalArtifact(reader, run, attempt, executorSha, repositoryId, "apply");
+	const bound = (receipt: unknown, stage: string) => {
+		const value = receipt as { stage: string; approvedSha256: string; policySha256: string; planSha256: string; counts: Record<string, number> };
+		const counts = value?.counts;
+		assert(value?.stage === stage && Object.keys(value).length === 5 &&
+			value.approvedSha256 === approvedAgentVolumeBatch.sha256 && value.policySha256 === approvedPolicySha256 &&
+			typeof value.planSha256 === "string" && /^[a-f0-9]{64}$/u.test(value.planSha256) &&
+			counts && Object.keys(counts).sort().join() === "changed,completed,pending,reconcilable,retained,unknown" &&
+			Object.values(counts).every(count => Number.isSafeInteger(count) && count >= 0) &&
+			Object.values(counts).reduce((sum, count) => sum + count, 0) === approvedAgentVolumeBatch.count, historyUnconfirmed);
+		return value;
+	};
+	const approved = bound(plan.receipt, "apply-preflight-completed");
+	const refused = apply.receipt && typeof apply.receipt === "object" &&
+		Object.keys(apply.receipt).length === 1 && "stage" in apply.receipt && apply.receipt.stage === "apply-refused";
+	if (!refused || nativeConclusion !== "failure") {
+		const successful = nativeConclusion === "success";
+		const result = bound(apply.receipt, successful ? "apply-completed" : "apply-incomplete");
+		assert(result.planSha256 === approved.planSha256 && (result.counts.unknown === 0) === successful, historyUnconfirmed);
+	}
+	assert(plan.evidence.id !== apply.evidence.id, historyUnconfirmed);
+	return [plan.evidence, apply.evidence];
 }
 
 function verifyPreProtectionSource(reader: Reader, executor: string, tree: string) {
@@ -165,6 +211,8 @@ function verifyHistoricalApply(reader: Reader, workflowId: number,
 		repository.id > 0 && native.head_repository?.id === repository.id &&
 		native.head_repository?.full_name === repository.full_name, historyUnconfirmed);
 
+	if (native.display_title === "workflow_dispatch | deploy-production | agent-volume-apply")
+		return { volumeApply: verifyHistoricalVolumeApply(reader, run, attempt, executorSha, repository.id, jobs, native.conclusion) };
 	const apply = readHistoricalReceipt(reader, run, attempt, executorSha, repository.id, "apply");
 	if (apply.receipt.command === "retirement-apply") {
 		assert(apply.receipt.retirement?.executorSha === executorSha, historyUnconfirmed);
@@ -188,6 +236,7 @@ function verifyHistoryCoverage(reader: ReturnType<typeof previewArtifactReader>,
 	const runs = pages.flatMap(page => page.workflow_runs);
 	const declared = new Set(legacy.map(run => `${run.run}/${run.attempt}`));
 	const retirements: LegacyMeasurementEvidence[] = [];
+	const volumeApplies: LegacyMeasurementEvidence[] = [];
 	const preProtectionRejections: LegacyMeasurementEvidence[] = [];
 	assert(runs.length === pages[0].total_count && runs.length <= 1000 &&
 		new Set(runs.map(run => run.id)).size === runs.length, historyUnconfirmed);
@@ -209,12 +258,13 @@ function verifyHistoryCoverage(reader: ReturnType<typeof previewArtifactReader>,
 				apply.head_sha === run.head_sha, historyUnconfirmed);
 			const verified = verifyHistoricalApply(reader, workflowId, run.id, attempt, run.head_sha, jobs.jobs);
 			if (verified.retirement) retirements.push(verified.retirement);
+			if (verified.volumeApply) volumeApplies.push(...verified.volumeApply);
 			if (verified.rejection) preProtectionRejections.push(...verified.rejection);
 		}
 	}
 	const byAttempt = (left: LegacyMeasurementEvidence, right: LegacyMeasurementEvidence) =>
 		left.run.localeCompare(right.run) || left.attempt.localeCompare(right.attempt);
-	return { retirements: retirements.sort(byAttempt), preProtectionRejections: preProtectionRejections.sort(byAttempt) };
+	return { retirements: retirements.sort(byAttempt), volumeApplies: volumeApplies.sort(byAttempt), preProtectionRejections: preProtectionRejections.sort(byAttempt) };
 }
 
 /** The input is supplied by the protected, reviewed private main, after original sender retirement. */
@@ -239,7 +289,7 @@ export async function recordProtectedLegacyCutover(input: unknown, executorSha: 
 		originalBindings?: Awaited<ReturnType<typeof readLegacyOperationBindings>> }[] = [];
 	const workflow = reader.json("actions/workflows/deploy-production.yml");
 	assert(Number.isSafeInteger(workflow.id) && workflow.path === ".github/workflows/deploy-production.yml", "PREFLIGHT_CUTOVER_INVALID");
-	const { retirements, preProtectionRejections } = verifyHistoryCoverage(reader, workflow.id, historyWindow, cutover.legacyRuns, executorSha);
+	const { retirements, volumeApplies, preProtectionRejections } = verifyHistoryCoverage(reader, workflow.id, historyWindow, cutover.legacyRuns, executorSha);
 	for (const legacy of cutover.legacyRuns) {
 		assert(Number.isSafeInteger(legacy.run) && legacy.run > 0 && Number.isSafeInteger(legacy.attempt) && legacy.attempt > 0 &&
 			/^[a-f0-9]{40}$/u.test(legacy.executorSha) && legacy.executorSha !== executorSha, "PREFLIGHT_CUTOVER_INVALID");
@@ -375,6 +425,7 @@ export async function recordProtectedLegacyCutover(input: unknown, executorSha: 
 	const hash = createHash("sha256").update(JSON.stringify({
 		executorSha, publishedAt: historyWindow.sourcePublishedAt, boundary, history, receivers, bindings, ranges,
 		...(retirements.length > 0 && { retirements }),
+		...(volumeApplies.length > 0 && { volumeApplies }),
 		...(preProtectionRejections.length > 0 && { preProtectionRejections }),
 	})).digest("hex");
 	if (check.phase === "apply") {

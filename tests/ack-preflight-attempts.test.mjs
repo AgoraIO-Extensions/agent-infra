@@ -1505,7 +1505,7 @@ test("cutover reconciles a protected deploy refusal before new measurement autho
 		digest: `sha256:${String(id).padStart(64, "0")}`,
 		text: JSON.stringify(receipt),
 		run: {
-			id: Number(receipt.run.id),
+			id: Number(receipt.run?.id ?? attempt.id),
 			head_sha: executor,
 			head_branch: "main",
 			repository_id: repo.id,
@@ -1671,6 +1671,53 @@ test("cutover reconciles a protected deploy refusal before new measurement autho
 			await assert.rejects(verify("plan"), historyUnconfirmed);
 		});
 	}
+
+	await t.test(
+		"counts a bound volume Apply without admitting an anonymous impostor",
+		async () => {
+			const detail = {
+				approvedSha256:
+					"0fcb1ae75d058c1ddede6f601a314eacd0bd5988844535c8673835e6b4764ed9",
+				policySha256:
+					"070abbd967c1805ab5ea31d72cd90422bf186bfdab16060e13ce4af273ab0bf3",
+				planSha256: "a".repeat(64),
+				counts: {
+					pending: 0,
+					retained: 0,
+					changed: 0,
+					unknown: 1,
+					reconcilable: 0,
+					completed: 83,
+				},
+			};
+			const volumePlan = { stage: "apply-preflight-completed", ...detail };
+			const volumeApply = { stage: "apply-incomplete", ...detail };
+			historicalPlan = artifact(21, volumePlan);
+			historicalApply = artifact(22, volumeApply);
+			await assert.rejects(verify("plan"), historyUnconfirmed);
+			attempt.display_title =
+				"workflow_dispatch | deploy-production | agent-volume-apply";
+			try {
+				const binding = await verify("plan");
+				assert.notEqual(binding, originalPlanProof);
+				for (const invalid of [
+					artifact(22, { ...volumeApply, planSha256: "b".repeat(64) }),
+					artifact(22, { ...volumeApply, sourceSha: historyExecutor }),
+					artifact(22, volumeApply, oldExecutor),
+				]) {
+					historicalApply = invalid;
+					await assert.rejects(verify("plan"), historyUnconfirmed);
+				}
+				historicalApply = artifact(22, volumeApply);
+				await assert.rejects(
+					verify("apply", originalPlanProof),
+					/PREFLIGHT_CUTOVER_PLAN_UNCONFIRMED/u,
+				);
+			} finally {
+				delete attempt.display_title;
+			}
+		},
+	);
 
 	historicalApply = originalApply;
 	historicalPlan = artifact(23, plan);
@@ -2055,10 +2102,24 @@ const kubeconfig = process.env.AGENT_INFRA_PREFLIGHT_CAS_KUBECONFIG;
 const context = "kind-agent-infra-5192";
 const recoveryImage = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_IMAGE;
 const fixedRecoveryApp = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_APP;
-for (const dropProbeResponse of [false, true])
-	test(dropProbeResponse
-		? "the protected production CLI retains the original receiver when its probe response is lost"
-		: "the protected production CLI first measures and stores a strict result through the Runtime receiver", {
+for (const [failure, scenario] of [
+	[
+		undefined,
+		"first measures and stores a strict result through the Runtime receiver",
+	],
+	["probe", "retains the original receiver when its probe response is lost"],
+	["kubectl-stderr", "captures private stderr from a failed runner subprocess"],
+	["journal", "identifies model-facts readback failure after event replay"],
+	[
+		"events",
+		"retains the original submission when Runtime event readback fails",
+	],
+	[
+		"cleanup",
+		"reports the cleanup failure that overrides a Pod readback failure",
+	],
+])
+	test(`the protected production CLI ${scenario}`, {
 		skip:
 			!fixedRecoveryApp &&
 			"requires the independently checked-out and built App source",
@@ -2202,7 +2263,7 @@ for (const dropProbeResponse of [false, true])
 				target,
 				job,
 				measured,
-				dropProbeResponse,
+				failure,
 			}),
 		};
 		const kube = (args, input) =>
@@ -2232,8 +2293,57 @@ for (const dropProbeResponse of [false, true])
 				[script, "--production-job", jobFile],
 				{ env, timeout: 65_000 },
 			);
-		if (dropProbeResponse) {
-			await assert.rejects(execute(), { code: 1 });
+		const assertDiagnostic = (code) =>
+			assert.rejects(execute(), (error) => {
+				assert.equal(error.code, 1);
+				assert.equal(error.stderr, `${code}\n`);
+				assert.doesNotMatch(
+					error.stdout,
+					/synthetic private|SYNTHETIC_PRIVATE|"status":"passed"/u,
+				);
+				return true;
+			});
+		if (failure === "cleanup" || failure === "kubectl-stderr") {
+			await assertDiagnostic(
+				failure === "cleanup"
+					? "ACK_TEMPLATE_PREFLIGHT_CLEANUP_ALREADY_EXISTS"
+					: "ACK_TEMPLATE_PREFLIGHT_ACK_POD_IMAGE_SOURCE_CHECK_CHILD_EXIT",
+			);
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.preSubmitFailure);
+			assert.equal(attempt.receiverProbe, undefined);
+			assert.equal(attempt.submission, undefined);
+			return;
+		}
+		if (failure === "events" || failure === "journal") {
+			await assertDiagnostic(
+				failure === "events"
+					? "ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_SYNTAX_ERROR"
+					: "ACK_TEMPLATE_PREFLIGHT_MODEL_FACTS_READBACK_SYNTAX_ERROR",
+			);
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.submission.accepted);
+			assert.equal(attempt.submission.evidence, undefined);
+			assert.equal(attempt.preSubmitFailure, undefined);
+			assert.equal(
+				JSON.parse(
+					kube(["get", "pod", attempt.submission.actual.podName, "-o", "json"]),
+				).metadata.uid,
+				attempt.submission.actual.podUid,
+			);
+			assert.deepEqual(
+				JSON.parse(readFileSync(join(directory, "requests.json"), "utf8")),
+				{
+					accepted: 1,
+					rejected: 1,
+				},
+			);
+			return;
+		}
+		if (failure === "probe") {
+			await assertDiagnostic(
+				"ACK_TEMPLATE_PREFLIGHT_RUNTIME_RECEIVER_PROBE_CONNECTION_ERROR",
+			);
 			const { attempt } = await store.read(measured);
 			const probe = attempt.receiverProbe;
 			assert.match(probe.actual.operationId, /^preflight-foreign-/u);
