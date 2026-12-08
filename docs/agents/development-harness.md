@@ -100,15 +100,23 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   带 `cd` 的命令链遇到 `;`、换行、`&`、`||` 或 `|` 之后，`||`、`|` 之后的 `cd`，`cd -`、`pushd`、`popd`，以及 `( … )`、
   `{ … }`、`!` 和 `if`、`while` 等关键字开始的命令。只检查以 `node` 开头的命令，`$( … )`、`case`、函数和 `eval` 里的调用不检查。
   设置 `DEV_AGENTS_STATE_DIR` 也不例外；试运行分支上的 `state.mjs` 走测试（测试进程自带临时状态目录）。
-- `SessionStart`：输出本会话的任务卡；启动时，干净的 detached checkout 会快进到最新 main。
+- `SessionStart`：输出本会话的任务卡；启动时按下文的刷新规则刷新 checkout。
 - `UserPromptSubmit`、`Stop`：
   - 把巡检写给本会话的未读通知注入上下文，每条只送达一次。
-  - 距上次检查不少于 10 分钟时，把干净的 detached checkout 快进到最新 main。`AGENTS.md`、`.agents/`、`.codex/`、
+  - 距上次检查不少于 10 分钟时按刷新规则刷新 checkout。`AGENTS.md`、`.agents/`、`.codex/`、
     `CODING_STANDARDS.md` 或工作流 Spec 有变化时，注入一句提示、变化的文件和改动它们的提交标题（最多 5 个），请主会话
     重读其中与当前步骤相关的部分。
   - `Stop` 时，本轮最后一条回复像是在等用户，而本会话负责的 Issue 没有未解决的人工事项（用户本人或外部方的，巡检都会推送
     给用户），本轮也没有用 Codex 的提问工具问用户，就提示它登记或自己继续。
   - `Stop` 有上述任一内容时请求再跑一轮；`stop_hook_active` 为真时只在又有未读通知时再请求一轮，只注入这些通知（见下文）。
+
+刷新规则（hooks 与 `patrol.mjs --refresh` 共用）只处理干净的（未追踪文件也算改动）、处于 detached HEAD 或停在本地 `main` 的
+checkout：fetch 只写 `origin/main`，之后重新读取一次，分支、提交或工作区变了就不再改动；HEAD 没有 origin/main 之外的提交时
+切到最新 origin/main 的 detached HEAD。停在其他分支、有未提交改动或 fetch 失败时不改动，本地 `main` 分支本身从不移动。
+Codex Desktop 在 checkout 所在项目新建对话时会把它切到本地 `main`，新会话启动时的刷新会先把它恢复为最新 main 的 detached
+HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至少要包含这条刷新规则：更早的版本在分支上直接返回，
+[Setup](../../.agents/skills/deliver/SETUP.md) 的 A 节会把落后的本地 `main` 更新一次。git 没有带条件的 checkout，刷新最后一刻
+同一 checkout 上并发的 git 操作由 git 自己的 checkout 保护（不丢提交与未提交改动），刷新不撤回它们。
 
 巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
 只写本地状态，`--wake` 时另给会话发唤醒消息；不派单、不触发部署：

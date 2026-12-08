@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import {
 	appendFileSync,
 	chmodSync,
+	cpSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -1690,7 +1691,7 @@ test("a main session's rules follow main at most every ten minutes", () =>
 		assert.equal(refreshed, 7);
 	}));
 
-test("only a clean detached checkout is fast-forwarded to main", () =>
+test("a clean detached checkout, or one on a local main without its own commits, moves to the latest main", () =>
 	withDir((dir) => {
 		const git = (cwd, ...args) =>
 			execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
@@ -1698,9 +1699,196 @@ test("only a clean detached checkout is fast-forwarded to main", () =>
 		const seed = join(dir, "seed");
 		execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
 		execFileSync("git", ["init", "-q", "-b", "main", seed]);
+		const commitIn = (path, message) => {
+			writeFileSync(join(path, "AGENTS.md"), `${message}\n`);
+			git(path, "add", "AGENTS.md");
+			git(
+				path,
+				"-c",
+				"user.name=t",
+				"-c",
+				"user.email=t@t",
+				"commit",
+				"-q",
+				"-m",
+				message,
+			);
+			return git(path, "rev-parse", "HEAD");
+		};
+		const commit = (message) => {
+			const sha = commitIn(seed, message);
+			git(seed, "push", "-q", origin, "main");
+			return sha;
+		};
+		const first = commit("one");
+		const clone = (name, { detach = true } = {}) => {
+			const path = join(dir, name);
+			execFileSync("git", ["clone", "-q", origin, path]);
+			if (detach) git(path, "checkout", "-q", "--detach", first);
+			return path;
+		};
+		const clean = clone("clean");
+		const onMain = clone("on-main", { detach: false });
+		const dirty = clone("dirty");
+		const hidden = clone("hidden");
+		const branch = clone("branch");
+		const offline = clone("offline");
+		const dirtyMain = clone("dirty-main", { detach: false });
+		const aheadMain = clone("ahead-main", { detach: false });
+		const switched = clone("switched", { detach: false });
+		const touched = clone("touched");
+		const parenthesized = clone("parenthesized");
+		const mapped = clone("mapped");
+		const swapped = clone("swapped", { detach: false });
+		const shadowed = clone("shadowed");
+		writeFileSync(join(dirty, "AGENTS.md"), "local edit\n");
+		git(hidden, "config", "status.showUntrackedFiles", "no");
+		writeFileSync(join(hidden, "notes.txt"), "untracked\n");
+		git(branch, "switch", "-q", "-c", "work");
+		git(offline, "remote", "set-url", "origin", join(dir, "missing.git"));
+		writeFileSync(join(dirtyMain, "AGENTS.md"), "local edit\n");
+		const ahead = commitIn(aheadMain, "local");
+		// A branch may be named like the status placeholder for a detached HEAD.
+		git(parenthesized, "switch", "-q", "-c", "(detached)");
+		// A configured fetch mapping onto the local main.
+		git(
+			mapped,
+			"config",
+			"--add",
+			"remote.origin.fetch",
+			"+refs/heads/main:refs/heads/main",
+		);
+		const swappedOwn = commitIn(swapped, "local");
+		// A local branch named origin/main shadows the short name of the
+		// remote-tracking ref.
+		git(shadowed, "branch", "origin/main", first);
+		const second = commit("two");
+		// No time limits: local git calls can take many seconds on a busy machine.
+		const untimed = (command, args) =>
+			execFileSync(command, args, {
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "pipe"],
+			}).trim();
+		const limits = { git: untimed };
+		for (const path of [
+			clean,
+			onMain,
+			dirty,
+			hidden,
+			branch,
+			offline,
+			dirtyMain,
+			aheadMain,
+			parenthesized,
+			mapped,
+			shadowed,
+		])
+			refreshDetachedCheckout(path, limits);
+		// Another writer acts around the first matching git call of a refresh.
+		const during = (path, matches, { before = () => {}, after = () => {} }) => {
+			let acted = false;
+			refreshDetachedCheckout(path, {
+				...limits,
+				git: (command, args) => {
+					const act = !acted && matches(args);
+					if (act) {
+						acted = true;
+						before();
+					}
+					try {
+						return untimed(command, args);
+					} finally {
+						if (act) after();
+					}
+				},
+			});
+		};
+		const fetches = (args) => args.includes("fetch");
+		during(switched, fetches, {
+			after: () => git(switched, "switch", "-q", "-c", "work"),
+		});
+		during(touched, fetches, {
+			after: () => writeFileSync(join(touched, "notes.txt"), "untracked\n"),
+		});
+		// HEAD visits an ancestor only while the ancestry is checked.
+		during(swapped, (args) => args.includes("merge-base"), {
+			before: () => git(swapped, "checkout", "-q", "--detach", first),
+			after: () => git(swapped, "switch", "-q", "main"),
+		});
+		const detachedAt = (path) => {
+			assert.throws(() => git(path, "symbolic-ref", "-q", "HEAD"));
+			return git(path, "rev-parse", "HEAD");
+		};
+		const onBranch = (path, name, sha) => {
+			assert.equal(git(path, "symbolic-ref", "--short", "HEAD"), name);
+			assert.equal(git(path, "rev-parse", "HEAD"), sha);
+		};
+		// Moved: a clean detached checkout and a clean one on a local main
+		// without its own commits.
+		assert.equal(detachedAt(clean), second);
+		assert.equal(detachedAt(onMain), second);
+		assert.equal(detachedAt(shadowed), second);
+		// Kept: local changes (also untracked files hidden from status), another
+		// branch, offline, or a local main with its own commits.
+		assert.equal(detachedAt(dirty), first);
+		assert.equal(git(dirty, "status", "--porcelain"), "M AGENTS.md");
+		assert.equal(detachedAt(hidden), first);
+		onBranch(branch, "work", first);
+		assert.equal(detachedAt(offline), first);
+		onBranch(dirtyMain, "main", first);
+		assert.equal(git(dirtyMain, "status", "--porcelain"), "M AGENTS.md");
+		onBranch(aheadMain, "main", ahead);
+		onBranch(parenthesized, "(detached)", first);
+		onBranch(swapped, "main", swappedOwn);
+		// Kept, without HEAD moving at all: a switch or a new file during the fetch.
+		onBranch(switched, "work", first);
+		assert.equal(
+			git(switched, "reflog", "-1", "--format=%gs", "HEAD"),
+			"checkout: moving from main to work",
+		);
+		assert.equal(detachedAt(touched), first);
+		assert.equal(git(touched, "status", "--porcelain"), "?? notes.txt");
+		// The local main branch is never moved, even by a configured mapping.
+		assert.equal(detachedAt(mapped), second);
+		for (const path of [
+			clean,
+			onMain,
+			dirty,
+			branch,
+			switched,
+			touched,
+			mapped,
+		])
+			assert.equal(git(path, "rev-parse", "refs/heads/main"), first);
+	}));
+
+test("the startup hook of a checkout left on a stale local main restores the latest detached HEAD", () =>
+	withDir((temporary) => {
+		// The hook runs its entry only when started by its real path.
+		const dir = realpathSync(temporary);
+		const git = (cwd, ...args) =>
+			execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+		// The hook only acts in checkouts whose origin is this repository.
+		const origin = join(dir, "AgoraIO-Extensions", "agent-infra.git");
+		const seed = join(dir, "seed");
+		mkdirSync(origin, { recursive: true });
+		execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+		execFileSync("git", ["init", "-q", "-b", "main", seed]);
+		// The local main already holds this refresh, as the registered hook
+		// command loads it from the checkout itself.
+		cpSync(
+			new URL("../scripts/dev-agents", import.meta.url),
+			join(seed, "scripts", "dev-agents"),
+			{ recursive: true },
+		);
+		mkdirSync(join(seed, ".github", "scripts"), { recursive: true });
+		cpSync(
+			new URL("../.github/scripts/pr-gates.mjs", import.meta.url),
+			join(seed, ".github", "scripts", "pr-gates.mjs"),
+		);
 		const commit = (message) => {
 			writeFileSync(join(seed, "AGENTS.md"), `${message}\n`);
-			git(seed, "add", "AGENTS.md");
+			git(seed, "add", "-A");
 			git(
 				seed,
 				"-c",
@@ -1716,31 +1904,29 @@ test("only a clean detached checkout is fast-forwarded to main", () =>
 			return git(seed, "rev-parse", "HEAD");
 		};
 		const first = commit("one");
-		const clone = (name) => {
-			const path = join(dir, name);
-			execFileSync("git", ["clone", "-q", origin, path]);
-			git(path, "checkout", "-q", "--detach", first);
-			return path;
-		};
-		const clean = clone("clean");
-		const dirty = clone("dirty");
-		const branch = clone("branch");
-		const offline = clone("offline");
-		writeFileSync(join(dirty, "AGENTS.md"), "local edit\n");
-		git(branch, "switch", "-q", "-c", "work");
-		git(offline, "remote", "set-url", "origin", join(dir, "missing.git"));
+		const checkout = join(dir, "checkout");
+		execFileSync("git", ["clone", "-q", origin, checkout]);
 		const second = commit("two");
-		for (const path of [clean, dirty, branch, offline])
-			refreshDetachedCheckout(path, {
-				fetchTimeout: 5_000,
-				checkoutTimeout: 5_000,
-			});
-		assert.equal(git(clean, "rev-parse", "HEAD"), second);
-		assert.equal(git(dirty, "rev-parse", "HEAD"), first);
-		assert.equal(git(dirty, "status", "--porcelain"), "M AGENTS.md");
-		assert.equal(git(branch, "rev-parse", "HEAD"), first);
-		assert.equal(git(branch, "symbolic-ref", "--short", "HEAD"), "work");
-		assert.equal(git(offline, "rev-parse", "HEAD"), first);
+		// Desktop left the checkout on its local main, one commit behind.
+		assert.equal(git(checkout, "symbolic-ref", "--short", "HEAD"), "main");
+		execFileSync(
+			process.execPath,
+			[join(checkout, "scripts", "dev-agents", "hook.mjs")],
+			{
+				input: JSON.stringify({
+					hook_event_name: "SessionStart",
+					source: "startup",
+					session_id: ACTIVE,
+					cwd: checkout,
+				}),
+				env: { ...process.env, DEV_AGENTS_STATE_DIR: join(dir, "state") },
+				encoding: "utf8",
+				timeout: 120_000,
+			},
+		);
+		assert.throws(() => git(checkout, "symbolic-ref", "-q", "HEAD"));
+		assert.equal(git(checkout, "rev-parse", "HEAD"), second);
+		assert.equal(git(checkout, "rev-parse", "refs/heads/main"), first);
 	}));
 
 // The Stop hook as Codex calls it: the entry point, its payload, and the

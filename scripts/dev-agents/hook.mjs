@@ -86,7 +86,22 @@ export function fetchMain(
 ) {
 	for (let attempt = 1; attempt <= attempts; attempt += 1) {
 		try {
-			git("git", ["-C", root, "fetch", "-q", "origin", "main"], { timeout });
+			// Write only origin/main: an empty --refmap keeps configured fetch
+			// mappings (one onto the local main, say) from updating other refs.
+			git(
+				"git",
+				[
+					"-C",
+					root,
+					"fetch",
+					"-q",
+					"--no-tags",
+					"--refmap=",
+					"origin",
+					"+refs/heads/main:refs/remotes/origin/main",
+				],
+				{ timeout },
+			);
 			return true;
 		} catch {
 			if (attempt < attempts) sleep(2_000 * attempt);
@@ -177,38 +192,67 @@ function workflowPathOfRun(runId) {
 	return ghJson(["api", `repos/${REPOSITORY}/actions/runs/${runId}`]).path;
 }
 
-// Fast-forward a clean, detached checkout to the latest main; keep it as is when
-// it is on a branch, dirty, diverged or offline.
+// Refresh a clean checkout that is detached or on the local main: move it to
+// the latest main as a detached HEAD unless HEAD has commits of its own. Codex
+// Desktop switches the checkout to the local main when a conversation is
+// created there; the local main branch itself is never moved. Other branches,
+// local changes and fetch failures are kept, also when they appear during the
+// fetch. git has no conditional checkout, so a git command run in the same
+// checkout during the final second is left to git's own checkout safety.
 export function refreshDetachedCheckout(
 	root,
-	{ fetchTimeout = 12_000, checkoutTimeout = 20_000 } = {},
+	{ fetchTimeout = 12_000, checkoutTimeout = 20_000, git = run } = {},
 ) {
-	try {
-		run("git", ["-C", root, "symbolic-ref", "-q", "HEAD"], { timeout: 5_000 });
-		return;
-	} catch {
-		// Detached HEAD: continue.
-	}
-	try {
+	const call = (args, timeout = 5_000) =>
+		git("git", ["--no-optional-locks", "-C", root, ...args], { timeout });
+	const branch = () => {
+		try {
+			return call(["symbolic-ref", "-q", "HEAD"]);
+		} catch (error) {
+			// Exit code 1 means a detached HEAD; anything else is a failure.
+			if (error?.status === 1) return "detached";
+			throw error;
+		}
+	};
+	// The branch is read on both sides of one status call that reads the
+	// commit and the working tree, so a switch in between is seen. Untracked
+	// files count even when the configuration hides them.
+	const snapshot = () => {
+		const head = branch();
+		const lines = call(
+			["status", "--porcelain=v2", "--branch", "--untracked-files=all"],
+			10_000,
+		).split("\n");
+		const oid = lines
+			.find((line) => line.startsWith("# branch.oid "))
+			?.slice("# branch.oid ".length);
+		if (lines.some((line) => line && !line.startsWith("# "))) return undefined;
 		if (
-			run("git", ["-C", root, "status", "--porcelain"], { timeout: 10_000 }) !==
-			""
+			branch() !== head ||
+			(head !== "detached" && head !== "refs/heads/main")
+		)
+			return undefined;
+		return { head, oid, key: `${head} ${oid}` };
+	};
+	try {
+		const before = snapshot();
+		if (!before) return;
+		if (
+			!fetchMain(root, git, undefined, { attempts: 1, timeout: fetchTimeout })
 		)
 			return;
-		if (
-			!fetchMain(root, run, undefined, { attempts: 1, timeout: fetchTimeout })
-		)
-			return;
-		run(
-			"git",
-			["-C", root, "merge-base", "--is-ancestor", "HEAD", "origin/main"],
-			{ timeout: 5_000 },
-		);
-		run("git", ["-C", root, "checkout", "-q", "--detach", "origin/main"], {
-			timeout: checkoutTimeout,
-		});
+		const target = call([
+			"rev-parse",
+			"--verify",
+			"refs/remotes/origin/main^{commit}",
+		]);
+		if (before.head === "detached" && before.oid === target) return;
+		call(["merge-base", "--is-ancestor", before.oid, target]);
+		// Read again: the branch, the commit or the tree may change during the fetch.
+		if (snapshot()?.key !== before.key) return;
+		call(["checkout", "-q", "--detach", target], checkoutTimeout);
 	} catch {
-		// Keep the current checkout when it is dirty, diverged or offline.
+		// Keep the checkout when it is diverged, offline or the checkout fails.
 	}
 }
 
@@ -256,8 +300,8 @@ function rulesNotice(before, after, files, subjects) {
 }
 
 // refreshRules() keeps a long-running main session on the current rules: at
-// most every 10 minutes it fast-forwards a clean detached checkout (with
-// timeouts that fit the hook's 30 seconds) and names the rule files that
+// most every 10 minutes it refreshes the checkout (see refreshDetachedCheckout,
+// with timeouts that fit the hook's 30 seconds) and names the rule files that
 // changed.
 export function refreshRules(
 	root,
