@@ -407,7 +407,7 @@ const TURN_SCAN_BYTES = [1, 4, 16, 64].map((mib) => mib * 1024 * 1024);
 
 export function lastTurnAt(
 	path,
-	read = tail,
+	read = readTail,
 	size = (file) => statSync(file).size,
 ) {
 	if (!path?.endsWith(".jsonl")) return null;
