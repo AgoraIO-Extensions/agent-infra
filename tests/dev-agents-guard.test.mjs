@@ -409,6 +409,64 @@ test("shared state is written only by the state.mjs the hooks run", async () => 
 	}
 });
 
+// #5430: three ways the round-5 review of #5341 still ran an old copy.
+test("an old state.mjs is found behind options with values, cd -P through links and a linked file", async () => {
+	const own = fileURLToPath(
+		new URL("../scripts/dev-agents/state.mjs", import.meta.url),
+	);
+	const root = mkdtempSync(join(tmpdir(), "guard-state-"));
+	try {
+		const scripts = (dir) => join(dir, "scripts", "dev-agents");
+		const stale = join(root, "stale");
+		mkdirSync(scripts(stale), { recursive: true });
+		writeFileSync(join(scripts(stale), "state.mjs"), "// an older copy\n");
+		// root/b/link points to root/a/real: `cd -P link/..` lands in root/a,
+		// which holds an old copy; root/b holds the hook's own.
+		mkdirSync(join(root, "a", "real"), { recursive: true });
+		mkdirSync(scripts(join(root, "a")), { recursive: true });
+		writeFileSync(join(scripts(join(root, "a")), "state.mjs"), "// old\n");
+		mkdirSync(scripts(join(root, "b")), { recursive: true });
+		copyFileSync(own, join(scripts(join(root, "b")), "state.mjs"));
+		symlinkSync(join(root, "a", "real"), join(root, "b", "link"));
+		// root/linked's state.mjs is a link to an old copy with another name
+		// in another directory.
+		mkdirSync(join(root, "elsewhere"));
+		writeFileSync(join(root, "elsewhere", "old-state.mjs"), "// old\n");
+		mkdirSync(scripts(join(root, "linked")), { recursive: true });
+		symlinkSync(
+			join(root, "elsewhere", "old-state.mjs"),
+			join(scripts(join(root, "linked")), "state.mjs"),
+		);
+		const at = (cwd, command) => ({ ...bash(command), cwd });
+		const inbox = "scripts/dev-agents/state.mjs inbox";
+		const stalePath = /不能写共享状态目录/;
+		for (const [cwd, command] of [
+			[stale, `node --report-filename report.json ${inbox}`],
+			[stale, `node --icu-data-dir /tmp ${inbox}`],
+			[stale, `node -r ./preload.cjs --no-warnings ${inbox}`],
+			[join(root, "b"), `cd -P link/.. && node ${inbox}`],
+			[join(root, "b"), `cd link && cd -P .. && node ${inbox}`],
+			[join(root, "linked"), `node ${inbox}`],
+		])
+			assert.match(await evaluate(at(cwd, command)), stalePath, command);
+		// An option Node does not list may take the next word: refused only
+		// when the command could run a state.mjs.
+		assert.match(
+			await evaluate(at(stale, `node --some-v8-flag 1 ${inbox}`)),
+			/无法静态判断/,
+		);
+		for (const [cwd, command] of [
+			[stale, "node --some-v8-flag 1 scripts/check.mjs"],
+			[stale, `node --report-filename report.json ${own} inbox`],
+			[join(root, "b"), `cd link/.. && node ${inbox}`],
+			[stale, `node --no-warnings scripts/check.mjs ${inbox}`],
+		])
+			assert.equal(await evaluate(at(cwd, command)), null, command);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("repository Agents are dispatched with a fresh context", async () => {
 	assert.match(
 		await evaluate(spawn({ agent_type: "implementer", fork_turns: "all" })),

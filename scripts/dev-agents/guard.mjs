@@ -2,6 +2,7 @@
 // The guard prevents accidental violations of the repository rules; it is not
 // a security boundary. evaluate() returns a refusal reason, or null to allow.
 
+import { spawnSync } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
@@ -279,8 +280,8 @@ function codexRule(argv) {
 const STATE_NAME = /(^|\/)state\.mjs$/;
 const UNKNOWN_DIR = Symbol("unknown working directory");
 
-// Node options that take their value as the next word; every other option
-// stands alone, so the first word after the options is the script.
+// V8 and Node options that take their value as the next word and that
+// `node --help` may not list.
 const NODE_VALUE_OPTIONS = new Set([
 	"-r",
 	"--require",
@@ -314,15 +315,59 @@ const NODE_VALUE_OPTIONS = new Set([
 	"--max-old-space-size",
 ]);
 
+const UNKNOWN_ENTRY = Symbol("unknown node entry");
+let nodeOptionKinds;
+
+// nodeOptions() maps each option the running Node lists in `node --help` to
+// "value" when it takes the next word as its value (`--report-filename=...`)
+// and "flag" otherwise (`--no-warnings`, `--inspect[=...]`), plus the V8
+// options above. It is read once per process, and only for a `node` command
+// line with options.
+export function nodeOptions(
+	help = () =>
+		spawnSync(process.execPath, ["--help"], {
+			encoding: "utf8",
+			timeout: 5_000,
+		}),
+) {
+	if (nodeOptionKinds) return nodeOptionKinds;
+	const kinds = new Map();
+	const result = help();
+	if (!result.error && result.status === 0)
+		for (const line of String(result.stdout).split("\n")) {
+			const match = /^ {2}(-\S.*?)(?: {2,}|$)/.exec(line);
+			if (!match) continue;
+			const names = match[1].split(/,\s*/);
+			const value = names.some((name) => /^-{1,2}[\w-]+=/.test(name));
+			for (const name of names) {
+				const option = /^-{1,2}[A-Za-z0-9][\w-]*/.exec(name)?.[0];
+				if (option) kinds.set(option, value ? "value" : "flag");
+			}
+		}
+	for (const option of NODE_VALUE_OPTIONS) kinds.set(option, "value");
+	nodeOptionKinds = kinds;
+	return kinds;
+}
+
 // nodeEntry() is the script `node` runs: the first word after its options
-// (or after `--`), or null for `-e`, `-p` and a bare `node`.
-function nodeEntry(argv) {
+// (or after `--`), null for `-e`, `-p` and a bare `node`, and UNKNOWN_ENTRY
+// after an option Node does not list, whose value may be the next word.
+function nodeEntry(argv, kinds = nodeOptions) {
 	for (let index = 1; index < argv.length; index += 1) {
 		const word = argv[index];
 		if (word === "--") return argv[index + 1] ?? null;
 		if (/^(?:-e|-p|-pe|--eval|--print)(?:=|$)/.test(word)) return null;
 		if (/^-./.test(word)) {
-			if (!word.includes("=") && NODE_VALUE_OPTIONS.has(word)) index += 1;
+			if (word.includes("=")) continue;
+			const options = kinds();
+			const kind =
+				options.get(word) ??
+				(word.startsWith("--no-") &&
+				options.get(`--${word.slice("--no-".length)}`) === "flag"
+					? "flag"
+					: undefined);
+			if (kind === undefined) return UNKNOWN_ENTRY;
+			if (kind === "value") index += 1;
 			continue;
 		}
 		return word;
@@ -333,6 +378,12 @@ function nodeEntry(argv) {
 function stateCopyRule(argv, cwd) {
 	const entry = nodeEntry(argv);
 	if (entry === null) return null;
+	// The entry cannot be told; it matters only when the command could run
+	// a state.mjs.
+	if (entry === UNKNOWN_ENTRY)
+		return argv.some((word) => /state\.mjs|[$`]/.test(word))
+			? unknownStateReason()
+			: null;
 	const word = entry.replace(/[)}]+$/, "");
 	// A variable entry could expand to any copy of state.mjs.
 	if (/[$`]|^~(?!\/|$)/.test(word)) return unknownStateReason();
@@ -342,15 +393,18 @@ function stateCopyRule(argv, cwd) {
 	if (!absolute && cwd === UNKNOWN_DIR) return unknownStateReason();
 	// Let the file system resolve the path the way node will: from the
 	// process's physical working directory, following links before `..`.
+	const named = absolute ? expanded : resolve(physical(cwd), expanded);
 	let real;
 	try {
-		real = realpathSync(absolute ? expanded : `${physical(cwd)}/${expanded}`);
+		real = realpathSync(named);
 	} catch {
 		// No such file (or no such directory): node fails on it without
 		// touching shared state.
 		return null;
 	}
-	if (!STATE_SCRIPT.test(real)) return null;
+	// A state.mjs of the repository's scripts by its path or by where a link
+	// leads, so a link with another name or directory is compared too.
+	if (!STATE_SCRIPT.test(named) && !STATE_SCRIPT.test(real)) return null;
 	if (real === realpathSync(OWN_STATE)) return null;
 	if (readFileSync(real).equals(readFileSync(OWN_STATE))) return null;
 	return `${real} 与 hook 所用的 state.mjs 不同，不能写共享状态目录。把命令里的 state.mjs 换成 ${OWN_STATE}，其余参数不变，重新执行。`;
@@ -383,11 +437,13 @@ function changeDirectory(cwd, argv) {
 	)
 		return UNKNOWN_DIR;
 	const expanded = target.replace(/^~(?=\/|$)/, homedir());
-	// `cd -P` resolves links before `..`; plain `cd` keeps the logical path,
-	// and the process runs in its physical directory (see physical()).
+	// `cd -P` resolves links before `..`, as the system does (the native
+	// realpath; Node's JavaScript one normalizes `..` first); plain `cd`
+	// keeps the logical path, and the process runs in its physical directory
+	// (see physical()).
 	if (argv.slice(1).some((word) => /^-[A-Za-z@]*P/.test(word))) {
 		try {
-			return realpathSync(
+			return realpathSync.native(
 				expanded.startsWith("/") ? expanded : `${physical(cwd)}/${expanded}`,
 			);
 		} catch {
