@@ -19,9 +19,7 @@ import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
 	ASK_REASONS,
-	listBlockers,
 	ownedAsks,
-	ownedBy,
 	readTail,
 	renderNotices,
 	stateDir,
@@ -382,57 +380,6 @@ export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 	].join("\n");
 }
 
-const RUN = "(?:CI|检查|测试|验证|部署|发布|运行|workflow|Actions|Plan|Apply)";
-// A wait word right after a negation, or a negation and「再」「继续」, is not a
-// wait:「无需等待」「不需要等待部署」「不用再等待」「无需继续监控」.
-const NOT =
-	"(?<!(?:不|无|没|别|勿|无需|无须|不用|不必|不需|不需要|不再|没有|不会)(?:再|继续|去)?)";
-const PENDING = `${NOT}(?:排队|进行中|运行中|仍在|还在|正在|等待|未完成|没完成|未结束|没结束|尚未|还没|尚无(?:完整)?结果|pending|queued|in_progress)`;
-// One clause only: a comma or full stop ends the subject, so「CI 已通过，尚未
-// 合入」is not a wait.「等」also means "and so on" (「CI、构建等检查已通过」), so
-// it counts as waiting only where it starts a clause or a list item and the
-// run is what it waits for:「等 CI 通过再合入」. A person after「等」, or a run
-// that comes after「后」「再」「才」, is the next step, not the wait:「等你确认后再
-// 部署」.
-const CLAUSE = "[^。，；,;！？!?\\n]";
-const CLAUSE_START =
-	"(?:^|[。，；,;！？!?\\n])\\s*(?:[-*+>]\\s+|\\d+[.)、]\\s*)?";
-const PERSON = "(?:你|您|用户|对方|他|她|人|大家|评审|reviewer)";
-const RUN_WAIT = new RegExp(
-	[
-		`${RUN}${CLAUSE}{0,12}${PENDING}`,
-		`${NOT}(?:等待|在等|等着|跟踪|监控)${CLAUSE}{0,8}${RUN}`,
-		`${CLAUSE_START}(?:我|先|再|会|还|就|要|需要|继续|仍)*等(?:到)?(?!\\s*${PERSON})[^。，；,;！？!?\\n后再才]{0,8}${RUN}`,
-		`${NOT}监控(?:继续|仍在)`,
-	].join("|"),
-	"i",
-);
-
-// waitsOnRun() tells whether a reply waits on CI, a deploy or another run,
-// ignoring negations such as「无需等待部署」.
-export function waitsOnRun(text) {
-	return RUN_WAIT.test(String(text ?? ""));
-}
-
-// waitingOnRun() catches a main session that ends its turn waiting on CI, a
-// deploy or another run without a blocker: nothing calls it back when the run
-// ends, so it would poll turn after turn instead.
-export function waitingOnRun(payload, { dir = stateDir() } = {}) {
-	if (!waitsOnRun(payload?.last_assistant_message)) return "";
-	const owned = ownedBy(payload.session_id, { dir });
-	if (owned.length === 0) return "";
-	const covered = listBlockers({ dir }).some(
-		(record) =>
-			record.status !== "resolved" &&
-			(record.waiting ?? []).some((number) => owned.includes(number)),
-	);
-	if (covered) return "";
-	return [
-		"你本轮在等 CI、部署或运行结果，但本会话负责的 Issue 没有登记卡点，结果出来时巡检不会叫回你。",
-		'登记一个卡点后结束本轮，不在回合里轮询：等 PR 用 `node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait pr:<PR>`，等部署用 `--wait deployed:<目标>:<PR>`，等其他运行用 `--wait event --conclusion "<在等什么>" --check-at <ISO 时间>`。',
-	].join("\n");
-}
-
 export async function handle(
 	payload,
 	{ dir = stateDir(), rules = (root) => refreshRules(root, { dir }) } = {},
@@ -474,7 +421,6 @@ export async function handle(
 			rules(root),
 			renderNotices(takeNotices(payload.session_id, { dir })),
 			event === "Stop" ? waitingOnUser(payload, { dir }) : "",
-			event === "Stop" ? waitingOnRun(payload, { dir }) : "",
 		]
 			.filter(Boolean)
 			.join("\n\n");

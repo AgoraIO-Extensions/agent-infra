@@ -19,7 +19,6 @@ import {
 	handle,
 	refreshDetachedCheckout,
 	refreshRules,
-	waitingOnRun,
 	waitingOnUser,
 } from "../scripts/dev-agents/hook.mjs";
 import {
@@ -1659,65 +1658,6 @@ test("a question asked through the Codex question tool this turn is not a silent
 			await ask([asked], { transcript_path: join(dir, "missing.jsonl") }),
 			/没有登记由用户处理的人工事项/,
 		);
-	}));
-
-test("a reply that waits on CI or a deploy without a blocker is asked to register one", () =>
-	withDirAsync(async (dir) => {
-		writeFileSync(
-			join(dir, "owners.json"),
-			JSON.stringify({ 5001: { session: ACTIVE }, 4983: { session: ACTIVE } }),
-		);
-		const stop = stopHook(dir);
-		const remind = /没有登记卡点/;
-		// Replies from #5001 on 2026-12-07 that polled main CI turn after turn,
-		// and a deploy that has not finished.
-		for (const text of [
-			"当前 CI 仍在排队，原监控继续运行。本次提交尚无测试结果或部署回执；#5001 目标保持进行中。",
-			"主线 CI 正等待前一轮 main CI 结束，我已开始持续跟踪现有运行。",
-			"六组验证仍在实际运行，尚无完整结果。现有监控继续，发布覆盖仍待确认。",
-			"部署还没完成，完成后再核对回执。",
-			// A clause that starts with「等」waits.
-			"等 CI 通过再合入。",
-			"等部署完成后继续。",
-			"PR 已推送，先等 CI 结束。",
-			"下一步：\n- 等 CI 通过再合入。",
-			"1. 等部署完成后核对回执。",
-		])
-			assert.match(await stop(ACTIVE, text), remind, text);
-		// Finished runs, negated waits and other work are not waits.
-		for (const text of [
-			"CI 已通过，PR 已按评审通过的提交合入。",
-			"CI 已通过，无需等待部署，可以继续下一步。",
-			"CI 无需等待，可以继续合入。",
-			"CI 已通过，不需要等待部署，可以继续下一步。",
-			"部署不用等待，直接核对回执。",
-			"CI 不用再等待，可以合入。",
-			"无需继续监控 CI。",
-			"CI、构建等检查已通过。",
-			"CI 已通过，尚未合入。",
-			"已修复首轮评审阻断并推送新提交。",
-		])
-			assert.equal(await stop(ACTIVE, text), "", text);
-		// Waiting on a person, with a run as the step after it, is not a wait
-		// on the run (a wait on the user gets the other reminder).
-		for (const text of ["等你确认后再部署。", "等评审通过后再部署。"])
-			assert.doesNotMatch(await stop(ACTIVE, text), remind, text);
-		// A reply that waits on both the user and CI gets both reminders.
-		const both = await stop(ACTIVE, "需要你决定是否继续；CI 仍在排队。");
-		assert.match(both, /没有登记由用户处理的人工事项/);
-		assert.match(both, remind);
-		// A session that owns nothing is not checked.
-		assert.equal(await stop(ARCHIVED, "CI 仍在排队。"), "");
-		// Any unresolved blocker on an owned Issue covers the wait.
-		openBlocker("preview-main-ci-4983", {
-			agent: "main",
-			issue: 4983,
-			wait: "event",
-			conclusion: "最新 main 的 CI 通过",
-			dir,
-			now,
-		});
-		assert.equal(await stop(ACTIVE, "当前 CI 仍在排队，原监控继续运行。"), "");
 	}));
 
 test("a takeover request that was never opened leaves no history behind", () => {
