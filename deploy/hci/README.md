@@ -27,18 +27,42 @@
 `published`、`prChecks`、`daily` 绑定对应证据对象的规范 JSON SHA-256。私有仓批准记录同时绑定实际合并
 commit 与回读的私有 main。实际 Portal/Demeter Chart 加载和秘密保护的证据须先由供应方核验。
 
+候选在创建 task 前固定两项规范 JSON SHA-256：
+
+- `taskConfigurationDigest` 对 `{ release, settings }` 求摘要，分别对应 `task_info.release` 和
+  `deployment_dryrun_params`。按固定 Portal 版本，以批准的 release/cluster 登记、制品、Chart 及 Portal
+  release version 生成预期配置。Portal 对同一 release 和 app version 的相同配置复用已登记版本。
+  新配置在该 release 和 app version 没有历史时从 `0.0.1` 开始，有历史时递增最新版本的补丁号。
+  Chart 元数据、集群注入值和所有实际配置字段都参与比较。
+- `allowedChangesDigest` 对获准的 `{ diff, updates, manifests }` 字符串求摘要。发布负责人用已评审的基线和
+  目标渲染对照，按固定 Demeter/Helm 输出格式确定允许的变化。内容包括原生资源保留和允许的 Adapter 变更，
+  并须有上游秘密排除证据。固定 Helm 升级先保存 `manifests`，再为目标资源写入版本注解。
+  `meta.helm.sh/release-version` 取任务 Chart 元数据的 `version`，两个 appVersion 注解都取
+  `appVersion`。审批对照在 `diff` 和 `updates` 中保留这些值。用同一个正式 task 的首次回读来生成候选会破坏批准顺序。
+
+两项摘要按所有 JSON 对象键排序、保留数组顺序编码。候选材料缺少可独立核实的配置或变更内容时停止。
+Portal 返回的 `gitRepositorySpec.gitCredential` 也会拒绝继续，现场接入仍须按工程 Spec 核实上游秘密边界。
+
 持久状态由获准执行设施挂载到 `/var/lib/agent-infra/hci-supplier/journal`。
 该目录跨临时 runner 保留，使用同一支持原子硬链接和目录同步的持久文件系统。每个前序版本只接受一个后继，
 写入者绑定真实 run 和 attempt。供应方接入时验证重启与不同 runner 之间读到同一写入意图。
+记录版本 2 保存创建后已验证的任务绑定和进入 `ready` 时的首次任务详情摘要。旧格式保留原记录，
+执行器报告不兼容，由原窗口对账。
 
 ## 执行与回读
+
+首次生产写入需要经评审绑定的 Chart 0.2.8 发布回执。绑定未就绪时，执行器在预留任务和写请求之前拒绝操作。
+状态查询和已有提交意图的对账仍可读取原记录。
 
 `prepare` 在唯一供应方窗口核对现场及 Portal 权限，再使用固定的 Secret/PVC 工厂；API 只允许具名材料流程所需
 操作。Kubernetes 创建、Helm Secret 列表与 Pod/ReplicaSet 读取分别由原身份和现行准入核验。Helm label selector
 用于定位目标发布记录。授权证据须如实记录 Secret 列表和资源创建的实际 namespace 范围。
 
 `plan` 和 `apply` 沿同一加锁候选和持久 task 运行。写入前重新核对完整授权，绑定已批准的 Kubernetes 和 Adapter HTTPS origin。
-目标集群的任务标识或状态无法确认时停止写入。未知提交沿原 task 与 Helm release 回读，已记提交意图只对账。
+目标集群的任务标识或状态无法确认时停止写入。首次预检在同一 task 回读 Portal 的 `dryrun-successful`，
+并核对 Demeter 等待确认时的 `Running`、目标集群 Helm 步骤 `Succeeded` 和三项获准变更内容。
+首次返回的时间戳只用于实际结果绑定。校验通过后原子保存摘要及 `ready`，apply 重读相同详情才写提交意图。
+未知提交沿原 task 与 Helm release 回读，已记提交意图只对账。
 `verify` 验证真实 Helm revision、Chart 版本、原生配置摘要、目标清单、原生 API Ready、Adapter 的
 Deployment 与实际 Pod 镜像、操作 PVC Bound，以及 Pod 容器使用的具名 Secret 和操作 PVC 挂载。实际 Pod
 须关闭 ServiceAccount Token 自动挂载，两个批准目录下均不得有覆盖文件的额外挂载。
@@ -49,3 +73,20 @@ Deployment 与实际 Pod 镜像、操作 PVC Bound，以及 Pod 容器使用的�
 预检无法确认时结束作业，不进入供应方 runner。发布前须确认 runner 调度及敏感内网隔离、
 机器凭据和供应方证据挂载已经实装。
 当前现场批准和首次发布由供应方 owner 与发布 Agent 核验。
+
+## 首装 Chart 制品
+
+`chart/` 从已核对的 0.2.7 发布包派生，0.2.8 的原生对象沿用 0.2.5 的渲染标签。
+原生 API 继续对渲染后的 ConfigMap 和 Secret 计算 checksum。公开 Chart 只保存无秘密默认值，
+实际环境配置和秘密由现有受保护渠道供给。
+
+通过受保护 main 的 **Publish HCI chart** 工作流发布 0.2.8。工作流从实际触发提交校验渲染及打包边界，
+在具名 OCI 路径用固定 ORAS 将来源注解和 Helm 包层写进同一 manifest，再由 Helm 按 manifest digest
+回读核对包字节。回执包含实际 Git 源、Chart 版本、两个摘要和原发布运行。中断后，在相同受保护源码上
+重试可从原制品补回执，并分别记录原发布和本次恢复运行。已发布版本只读核对，来源或内容不符时拒绝。
+后续 PR 使用回执中可回读的来源绑定执行器和私有候选。Chart 发布本身不执行 HCI 部署。
+
+本地用 Helm 3.18.5 和 `node --test tests/hci-chart.test.mjs` 复现。比较基线由固定 Git
+`a53a0776942cd67303ca0fd48adb62bee6960bec` 的 0.2.5 离线包使用
+`tests/fixtures/hci-chart/native-values.yaml` 渲染，只使用合成凭据。渲染能力设为 Kubernetes 1.16.14
+和 `configuration.konghq.com/v1`。
