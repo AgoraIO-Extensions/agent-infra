@@ -70,6 +70,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 2. Agent 交回后，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态，回到第 2 步重新计算并派出下一批。
    reviewer 第 2 轮后仍不通过时，主会话自己决定：剩余问题在本 Issue 的 AC 内就再派 implementer 修；PR 过大时按第 6 步
    拆出子 Issue，本 PR 缩到已通过的部分。只有需要改 AC 或产品范围时才问用户。
+   在等 CI、部署或其他运行结果时，按第 5 步登记卡点后结束本轮，不在 goal 回合里轮询；条件满足时巡检叫回本会话。
 3. 第 2 步算不出 frontier 时：有待关闭地图或入口地图的子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，
    汇报结果并结束；其余进入第 5 步。
 
@@ -79,7 +80,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
 1. PR 合不进去交 reviewer，部署卡点交 releaser，它们按各自的定义登记和排查卡点。
 2. 其他卡点登记时声明一个等待条件（[ADR-0062](../../../docs/adr/0062-blockers-declare-a-wait-condition.md)），巡检按它复查，
-   满足时解除并叫回本会话：
+   满足时解除并叫回本会话；登记后结束本轮，不在回合里轮询 CI、部署或其他运行：
 
    ```bash
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait pr:<PR>        # 本仓库的 PR 合入、关闭或不再受阻

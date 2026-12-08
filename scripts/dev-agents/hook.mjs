@@ -5,7 +5,7 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -19,11 +19,12 @@ import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
 	ASK_REASONS,
+	ownedAsks,
+	readTail,
 	renderNotices,
 	stateDir,
 	takeNotices,
 	taskCard,
-	userAsks,
 	utcNow,
 } from "./state.mjs";
 
@@ -261,6 +262,32 @@ const rulesChanged = (root, from, to) =>
 	run("git", ["-C", root, "diff", "--name-only", from, to, "--", ...RULE_PATHS])
 		.split("\n")
 		.filter(Boolean);
+const ruleCommits = (root, from, to) =>
+	run("git", [
+		"-C",
+		root,
+		"log",
+		"--format=%s",
+		`${from}..${to}`,
+		"--",
+		...RULE_PATHS,
+	])
+		.split("\n")
+		.filter(Boolean);
+const LISTED_COMMITS = 5;
+
+// The announcement names the files and the commits that changed them, so a
+// session rereads the parts that matter to its current step.
+function rulesNotice(before, after, files, subjects) {
+	const listed = subjects.slice(0, LISTED_COMMITS).join("；");
+	const more =
+		subjects.length > LISTED_COMMITS ? ` 等 ${subjects.length} 个` : "";
+	return [
+		`规则已更新（${before.slice(0, 9)} → ${after.slice(0, 9)}）：${files.join("、")}。`,
+		subjects.length ? `改动的提交：${listed}${more}。` : "",
+		"继续之前重读其中与当前步骤相关的部分，按新规则处理。",
+	].join("");
+}
 
 // refreshRules() keeps a long-running main session on the current rules: at
 // most every 10 minutes it refreshes the checkout (see refreshDetachedCheckout,
@@ -278,6 +305,7 @@ export function refreshRules(
 			}),
 		head = headOf,
 		changed = rulesChanged,
+		commits = ruleCommits,
 	} = {},
 ) {
 	const folder = join(dir, "refresh");
@@ -317,9 +345,14 @@ export function refreshRules(
 		}
 		const files = changed(root, before, after);
 		save({ head: after });
-		return files.length
-			? `规则已更新（${before.slice(0, 9)} → ${after.slice(0, 9)}）：${files.join("、")}。继续之前先重读这些文件，按新规则处理。`
-			: "";
+		if (!files.length) return "";
+		let subjects = [];
+		try {
+			subjects = commits(root, before, after);
+		} catch {
+			subjects = [];
+		}
+		return rulesNotice(before, after, files, subjects);
 	} catch {
 		return "";
 	}
@@ -339,12 +372,68 @@ export function asksUser(text) {
 	return false;
 }
 
+// Codex's question tool shows the question in the thread itself, so a turn
+// that called it is not waiting silently.
+const QUESTION_TOOL = /^request_user_input/;
+const TRANSCRIPT_WINDOWS = [4, 16, 64, 256].map((mib) => mib * 1024 * 1024);
+
+// askedInTurn() tells whether the turn that is stopping called the question
+// tool. It reads the transcript backwards to the start of that turn; without a
+// readable transcript it answers no, so the reminder stays.
+export function askedInTurn(
+	payload,
+	{ size = (file) => statSync(file).size } = {},
+) {
+	const path = payload?.transcript_path;
+	if (typeof path !== "string" || !path.endsWith(".jsonl")) return false;
+	let total;
+	try {
+		total = size(path);
+	} catch {
+		return false;
+	}
+	// Read back from the end in growing windows until this turn's start is in
+	// view, so a turn that wrote a lot after its question is still read whole.
+	for (const bytes of TRANSCRIPT_WINDOWS) {
+		let lines;
+		try {
+			lines = readTail(path, bytes).split("\n");
+		} catch {
+			return false;
+		}
+		const whole = total <= bytes;
+		// The first line of a partial window may be cut; it is skipped.
+		for (let index = lines.length - 1; index >= (whole ? 0 : 1); index -= 1) {
+			if (!lines[index]) continue;
+			let item;
+			try {
+				item = JSON.parse(lines[index]);
+			} catch {
+				continue;
+			}
+			const body = item?.payload ?? {};
+			if (body.type === "function_call" && QUESTION_TOOL.test(body.name ?? ""))
+				return true;
+			if (body.type === "task_started") {
+				if (!payload.turn_id || body.turn_id === payload.turn_id) return false;
+			}
+		}
+		if (whole) return false;
+	}
+	// The turn's start lies beyond the largest window: whether it asked cannot
+	// be told, so no reminder is given.
+	return true;
+}
+
 // waitingOnUser() catches a main session that stops to wait for the user
-// without a registered person's task, so the wait would reach nobody.
+// while nothing reaches the user: no open person's task on its Issues (the
+// patrol pushes those, the user's and external parties' alike) and no
+// question asked through Codex this turn.
 export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 	if (!asksUser(payload?.last_assistant_message)) return "";
-	const { owned, asks } = userAsks(payload.session_id, { dir });
+	const { owned, asks } = ownedAsks(payload.session_id, { dir });
 	if (owned.length === 0 || asks.length > 0) return "";
+	if (askedInTurn(payload)) return "";
 	return [
 		"你本轮在等用户，但本会话负责的 Issue 没有登记由用户处理的人工事项，用户不会收到这件事。",
 		`只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。`,

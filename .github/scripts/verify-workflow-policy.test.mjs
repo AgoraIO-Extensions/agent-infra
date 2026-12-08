@@ -28,6 +28,24 @@ test("accepts the complete trusted workflow set", async () => {
   assert.deepEqual(validateWorkflowDocuments(await actualWorkflows()), []);
 });
 
+test("HCI Chart publication refuses unprotected sources, extra credentials and unverified receipts", async () => {
+  const original = await actualWorkflows();
+  for (const mutate of [
+    (w) => { w.on.push = {}; },
+    (w) => { w.jobs.publish.if = "true"; },
+    (w) => { w.jobs.publish.steps[0].with.ref = "latest"; },
+    (w) => { w.jobs.publish.permissions["id-token"] = "write"; },
+    (w) => { w.jobs.publish.steps[3].run = w.jobs.publish.steps[3].run.replace("290827355", "1"); },
+    (w) => { w.jobs.publish.steps.at(-3).run = "true"; },
+    (w) => { w.jobs.publish.steps.at(-2).env.GHCR_TOKEN = "${{ secrets.RELEASE_TOKEN }}"; },
+    (w) => { w.jobs.publish.steps.at(-1).with.path = "${{ runner.temp }}"; },
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["publish-hci-chart.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("HCI Chart publication")));
+  }
+});
+
 test("HCI deployment refuses extra entry points and unprotected execution", async () => {
   const original = await actualWorkflows();
   for (const mutate of [
@@ -801,6 +819,8 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     ["forward publication with raw target input", (w) => { w.on.workflow_dispatch.inputs.publication_forward.type = "string"; }],
     ["forward publication without plan binding", (w) => { delete w.jobs.plan.outputs.publication_forward; }],
     ["forward publication skips approval", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace("&& !inputs.publication_forward && needs.plan.outputs.approval_required", "&& needs.plan.outputs.approval_required"); }],
+    ["agent volume apply outside the production queue", (w) => { w.concurrency.group = w.concurrency.group.replace(" || inputs.command == 'agent-volume-apply'", ""); }],
+    ["agent volume plan enters the production write queue", (w) => { w.concurrency.group = w.concurrency.group.replace("inputs.command == 'agent-volume-apply'", "inputs.command == 'agent-volume-apply' || inputs.command == 'agent-volume-plan'"); }],
     ["retirement apply outside the production queue", (w) => { w.concurrency.group = w.concurrency.group.replace(" || inputs.command == 'retirement-apply'", ""); }],
     ["retirement plan enters the production write queue", (w) => { w.concurrency.group = w.concurrency.group.replace("inputs.command == 'retirement-apply'", "inputs.command == 'retirement-apply' || inputs.command == 'retirement-plan'"); }],
     ["retirement apply can skip approval", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace(" && inputs.command != 'retirement-apply'", ""); }],
@@ -901,7 +921,7 @@ test("p1 status accepts only trusted protected main and a read-only executor on 
 test("production and preview writes share target queues while reads stay run-scoped", async () => {
   const workflows = await actualWorkflows();
   assert.deepEqual(workflows["deploy-production.yml"].concurrency, {
-    group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept' || inputs.command == 'retirement-apply') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
+    group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept' || inputs.command == 'retirement-apply' || inputs.command == 'agent-volume-apply') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
     "cancel-in-progress": false,
   });
   assert.deepEqual(workflows["deploy-preview.yml"].concurrency, {

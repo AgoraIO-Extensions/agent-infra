@@ -9,7 +9,8 @@ import { directoryTlsWorkflow, validateDirectoryTlsWorkflow } from "./ack-direct
 import { assemblyEnvironment, assemblyWorkflow, validAssemblyWorkflow } from "./ack-publication-assembly-policy.mjs";
 
 const hciWorkflow = "deploy-agents-anywhere-hci.yml";
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", hciWorkflow, "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
+const hciChartWorkflow = "publish-hci-chart.yml";
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", hciWorkflow, "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", hciChartWorkflow, "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -224,7 +225,7 @@ const DEPLOY_RUNNER = "agent-infra-deploy";
 const DEPLOY_JOB_PERMISSIONS = {contents: "read", actions: "read", "id-token": "write"};
 const DEPLOY_ADMISSION = "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'";
 const DEPLOY_CANDIDATE_ADMISSION = "inputs.command == 'deploy' && inputs.resume == '' && !inputs.publication_prepare && !inputs.publication_forward";
-const DEPLOY_PLAN_HANDOFF = `((${DEPLOY_CANDIDATE_ADMISSION} && needs.candidate.result == 'success') || ((inputs.command == 'rollback' || inputs.command == 'retirement-apply' || (inputs.command == 'deploy' && ((inputs.resume != '' && needs.plan.outputs.publication_resume != '') || (inputs.publication_prepare && needs.plan.outputs.publication_prepare != '') || (inputs.publication_forward && needs.plan.outputs.publication_forward != '')))) && needs.candidate.result == 'skipped'))`;
+const DEPLOY_PLAN_HANDOFF = `((${DEPLOY_CANDIDATE_ADMISSION} && needs.candidate.result == 'success') || ((inputs.command == 'rollback' || inputs.command == 'retirement-apply' || inputs.command == 'agent-volume-apply' || (inputs.command == 'deploy' && ((inputs.resume != '' && needs.plan.outputs.publication_resume != '') || (inputs.publication_prepare && needs.plan.outputs.publication_prepare != '') || (inputs.publication_forward && needs.plan.outputs.publication_forward != '')))) && needs.candidate.result == 'skipped'))`;
 const DEPLOY_APPLY_ADMISSION = `!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' && ${DEPLOY_PLAN_HANDOFF} && (needs.approve.result == 'success' || (needs.approve.result == 'skipped' && inputs.command != 'retirement-apply' && !inputs.publication_prepare && !inputs.publication_forward && needs.plan.outputs.approval_required == 'false'))`;
 const DEPLOY_INPUT_ENV = {
   GH_TOKEN: "${{ github.token }}",
@@ -237,6 +238,7 @@ const DEPLOY_INPUT_ENV = {
   DEPLOY_PUBLICATION_FORWARD: "${{ inputs.publication_forward }}",
   DEPLOY_RETIREMENT_PLAN: "${{ inputs.retirement_plan }}",
   DEPLOY_RETIREMENT_TARGET: "${{ inputs.retirement_target }}",
+  DEPLOY_AGENT_VOLUME_REFERENCE: "${{ inputs.agent_volume_reference }}",
   KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
   PRODUCTION_DEPLOY_IDENTITY: "${{ vars.PRODUCTION_DEPLOY_IDENTITY }}",
 };
@@ -467,15 +469,15 @@ function validateDeployProduction(errors, workflows) {
     JSON.stringify(job?.steps ?? []) === JSON.stringify(DEPLOY_STEPS[phase]);
   if (deploy?.name !== "Deploy production" ||
       Object.keys(deploy?.on ?? {}).join() !== "workflow_dispatch" ||
-      Object.keys(inputs).sort().join() !== "command,helm_commit,publication_forward,publication_prepare,resume,retirement_plan,retirement_target,revision,version" ||
-      ![inputs.retirement_plan, inputs.retirement_target].every(input =>
+      Object.keys(inputs).sort().join() !== "agent_volume_reference,command,helm_commit,publication_forward,publication_prepare,resume,retirement_plan,retirement_target,revision,version" ||
+      ![inputs.retirement_plan, inputs.retirement_target, inputs.agent_volume_reference].every(input =>
         input?.type === "string" && input.required === false && input.default === "") ||
       inputs.publication_forward?.type !== "boolean" || inputs.publication_forward?.default !== false ||
       inputs.publication_prepare?.type !== "boolean" || inputs.publication_prepare?.default !== false ||
-      JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply"]) ||
+      JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply", "agent-volume-plan", "agent-volume-apply", "agent-volume-status"]) ||
       !sameObject(deploy?.permissions, {}) ||
       !sameObject(deploy?.concurrency, {
-        group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept' || inputs.command == 'retirement-apply') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
+        group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept' || inputs.command == 'retirement-apply' || inputs.command == 'agent-volume-apply') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
         "cancel-in-progress": false,
       }) ||
       Object.values(jobs).some(job => job.concurrency !== undefined) ||
@@ -511,12 +513,42 @@ function validateDeployProduction(errors, workflows) {
     errors.push("Deploy production must run only trusted main code on the credential-free deploy runner with OIDC and separate approval");
 }
 
+function validateHciChartPublication(errors, workflow) {
+  const job = workflow?.jobs?.publish;
+  const steps = job?.steps ?? [];
+  const checkout = steps[0];
+  const verify = steps.at(-3);
+  const publish = steps.at(-2);
+  const receipt = steps.at(-1);
+  if (!isDeepStrictEqual(workflow?.on, {workflow_dispatch: {}}) ||
+      !sameObject(workflow?.permissions, {contents: "read"}) ||
+      !sameObject(workflow?.concurrency, {group: "publish-hci-chart", "cancel-in-progress": false}) ||
+      !sameObjectKeys(workflow?.jobs, ["publish"]) ||
+      job?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/publish-hci-chart.yml@refs/heads/main'" ||
+      job?.["runs-on"] !== "ubuntu-24.04" || job?.environment !== undefined ||
+      !sameObject(job?.permissions, {contents: "read", packages: "write"}) ||
+      !checkout?.uses?.startsWith("actions/checkout@") ||
+      !sameObject(checkout.with, {ref: "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": false}) ||
+      !steps[3]?.run?.includes("https://api.github.com/repos/oras-project/oras/releases/assets/290827355") ||
+      !steps[3]?.run?.includes("6cdc692f929100feb08aa8de584d02f7bcc30ec7d88bc2adc2054d782db57c64") ||
+      verify?.run !== "node --test tests/hci-chart.test.mjs tests/hci-chart-publication.test.mjs" ||
+      !sameObject(publish?.env, {GHCR_TOKEN: "${{ github.token }}"}) ||
+      !publish?.run?.includes('node deploy/hci/chart-package.mjs "$RUNNER_TEMP/hci-chart" --publish') ||
+      !receipt?.uses?.startsWith("actions/upload-artifact@") ||
+      receipt.with?.path !== "${{ runner.temp }}/hci-chart/release.json" ||
+      receipt.with?.["if-no-files-found"] !== "error" ||
+      /secrets\./.test(JSON.stringify(workflow))) {
+    errors.push("HCI Chart publication must pin protected main, validate the Chart, and publish only the OCI receipt");
+  }
+}
+
 export function validateWorkflowDocuments(workflows) {
   const errors = [];
   if (Object.keys(workflows).sort().join("\0") !== REQUIRED_WORKFLOWS.join("\0")) {
     errors.push(`Expected workflows: ${REQUIRED_WORKFLOWS.join(", ")}`);
   }
   validatePrAgentModelBindings(errors, workflows);
+  validateHciChartPublication(errors, workflows[hciChartWorkflow]);
   const ci = workflows["ci.yml"];
   if (ci?.name !== "CI" || ci.jobs?.ci?.name !== "CI") {
     errors.push("CI workflow and required check must keep the fixed CI name");
