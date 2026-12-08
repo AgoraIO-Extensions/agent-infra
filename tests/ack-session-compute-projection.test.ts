@@ -116,6 +116,7 @@ test("each Ready API is contacted on 8444 with the fixed service certificate", a
 	};
 	let next = "absent";
 	let status = 200;
+	let useIndependentObservationSamples = false;
 	const contacted = new Set<string>();
 	for (const address of ["127.0.0.1", "::1"]) {
 		const server = createServer({ key, cert }, async (incoming, outgoing) => {
@@ -130,15 +131,21 @@ test("each Ready API is contacted on 8444 with the fixed service certificate", a
 			}
 			const sha = createHash("sha256");
 			for await (const chunk of incoming) sha.update(chunk);
+			// Independent reads cross millisecond boundaries without changing the client clock.
+			let time = Date.now();
+			const now = () => time++;
+			const observed = now();
+			const writerFrom = useIndependentObservationSamples ? now() : observed;
+			const writerThrough = useIndependentObservationSamples ? now() : observed;
 			outgoing.writeHead(address === "::1" ? status : 200).end(
 				JSON.stringify({
 					schemaVersion: 1,
 					requestSha256: sha.digest("hex"),
 					configurationSha256: "1".repeat(64),
 					observationSha256: "2".repeat(64),
-					observedAt: new Date().toISOString(),
-					writerObservedFrom: new Date(Date.now() - 1).toISOString(),
-					writerObservedThrough: new Date().toISOString(),
+					observedAt: new Date(observed).toISOString(),
+					writerObservedFrom: new Date(writerFrom - 1).toISOString(),
+					writerObservedThrough: new Date(writerThrough).toISOString(),
 					bindings: [
 						{
 							...bindings[0],
@@ -178,6 +185,15 @@ test("each Ready API is contacted on 8444 with the fixed service certificate", a
 		"absent",
 	);
 	assert.deepEqual(contacted, new Set(["127.0.0.1", "::1"]));
+	contacted.clear();
+	// Three independent reads can end the writer window after observedAt.
+	useIndependentObservationSamples = true;
+	await assert.rejects(
+		readSessionComputeRecoveryV1(input),
+		/RECOVERY_PROJECTION_UNAVAILABLE/,
+	);
+	assert.deepEqual(contacted, new Set(["127.0.0.1", "::1"]));
+	useIndependentObservationSamples = false;
 	next = "present";
 	await assert.rejects(
 		readSessionComputeRecoveryV1(input),
