@@ -126,7 +126,6 @@ export async function openProtectedSupplierRuntime(
 			env,
 		);
 	const binding = await authorize();
-	const candidate = await loadApprovedSupplierCandidate(input);
 	const isReadOnly = command === "status" || command === "verify";
 	let activeReservation: string | undefined;
 
@@ -221,7 +220,7 @@ export async function openProtectedSupplierRuntime(
 				"CANDIDATE_REJECTED",
 			);
 			await authorize();
-			return candidate;
+			return loadApprovedSupplierCandidate(input);
 		},
 		async readSite() {
 			const reservation = await requireWindow();
@@ -270,7 +269,7 @@ export async function openProtectedSupplierRuntime(
 			);
 			return fields as ClosedFailure;
 		},
-		async prepare() {
+		async prepare(candidate) {
 			const reservation = await requireWindow();
 			requireProtected(
 				!(await journal.read(input.candidateDigest)),

@@ -27,9 +27,25 @@
 `published`、`prChecks`、`daily` 绑定对应证据对象的规范 JSON SHA-256。私有仓批准记录同时绑定实际合并
 commit 与回读的私有 main。实际 Portal/Demeter Chart 加载和秘密保护的证据须先由供应方核验。
 
+候选在创建 task 前固定两项规范 JSON SHA-256：
+
+- `taskConfigurationDigest` 对 `{ release, settings }` 求摘要，分别对应 `task_info.release` 和
+  `deployment_dryrun_params`。按固定 Portal 版本，以批准的 release/cluster 登记、制品、Chart 及 Portal
+  release version 生成预期配置。Portal 对没有对应版本历史的 release 和 app version 分配 `0.0.1`，
+  已有版本历史时按原记录核对。
+  Chart 元数据、集群注入值和所有实际配置字段都参与比较。
+- `allowedChangesDigest` 对获准的 `{ diff, updates, manifests }` 字符串求摘要。发布负责人用已评审的基线和
+  目标渲染对照，按固定 Demeter/Helm 输出格式确定允许的变化。内容包括原生资源保留和允许的 Adapter 变更，
+  并须有上游秘密排除证据。用同一个正式 task 的首次回读来生成候选会破坏批准顺序。
+
+两项摘要按所有 JSON 对象键排序、保留数组顺序编码。候选材料缺少可独立核实的配置或变更内容时停止。
+Portal 返回的 `gitRepositorySpec.gitCredential` 也会拒绝继续，现场接入仍须按工程 Spec 核实上游秘密边界。
+
 持久状态由获准执行设施挂载到 `/var/lib/agent-infra/hci-supplier/journal`。
 该目录跨临时 runner 保留，使用同一支持原子硬链接和目录同步的持久文件系统。每个前序版本只接受一个后继，
 写入者绑定真实 run 和 attempt。供应方接入时验证重启与不同 runner 之间读到同一写入意图。
+记录版本 2 保存创建后已验证的任务绑定和进入 `ready` 时的首次任务详情摘要。旧格式保留原记录，
+执行器报告不兼容，由原窗口对账。
 
 ## 执行与回读
 
@@ -38,7 +54,10 @@ commit 与回读的私有 main。实际 Portal/Demeter Chart 加载和秘密保�
 用于定位目标发布记录。授权证据须如实记录 Secret 列表和资源创建的实际 namespace 范围。
 
 `plan` 和 `apply` 沿同一加锁候选和持久 task 运行。写入前重新核对完整授权，绑定已批准的 Kubernetes 和 Adapter HTTPS origin。
-目标集群的任务标识或状态无法确认时停止写入。未知提交沿原 task 与 Helm release 回读，已记提交意图只对账。
+目标集群的任务标识或状态无法确认时停止写入。首次预检在同一 task 回读 Portal 的 `dryrun-successful`，
+并核对 Demeter 等待确认时的 `Running`、目标集群 Helm 步骤 `Succeeded` 和三项获准变更内容。
+首次返回的时间戳只用于实际结果绑定。校验通过后原子保存摘要及 `ready`，apply 重读相同详情才写提交意图。
+未知提交沿原 task 与 Helm release 回读，已记提交意图只对账。
 `verify` 验证真实 Helm revision、Chart 版本、原生配置摘要、目标清单、原生 API Ready、Adapter 的
 Deployment 与实际 Pod 镜像、操作 PVC Bound，以及 Pod 容器使用的具名 Secret 和操作 PVC 挂载。实际 Pod
 须关闭 ServiceAccount Token 自动挂载，两个批准目录下均不得有覆盖文件的额外挂载。

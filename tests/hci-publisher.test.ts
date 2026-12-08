@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { openSupplierJournal } from "../deploy/hci/journal.ts";
 import { createPortalClient, digest, target } from "../deploy/hci/portal.ts";
 import {
 	type Candidate,
@@ -43,6 +47,166 @@ test("the publisher rejects missing protected access before any write", async ()
 	await assert.rejects(publish("plan", dispatch), {
 		message: "SUPPLIER_EXECUTION_UNAVAILABLE",
 	});
+});
+
+test("a first Portal dryrun binds the observed result and commits the same task", async (context) => {
+	const fixture = publicationFixture();
+	const { input, runtime, requests, taskReads } = fixture;
+	const directory = await mkdtemp(join(tmpdir(), "hci-first-dryrun-"));
+	context.after(() => rm(directory, { recursive: true, force: true }));
+	const journal = openSupplierJournal(directory, { run: "11", attempt: "1" });
+	assert.equal(await journal.read(input.candidateDigest), null);
+	assert.equal(
+		(await publish("plan", input, { ...runtime, journal })).phase,
+		"ready",
+	);
+	const planned = await journal.read(input.candidateDigest);
+	assert.match(planned?.plan.dryrunResultDigest ?? "", /^[0-9a-f]{64}$/u);
+	const reopened = openSupplierJournal(directory, { run: "12", attempt: "1" });
+	assert.equal(
+		(await publish("apply", input, { ...runtime, journal: reopened }))
+			.portalStatus,
+		"committing",
+	);
+	assert.deepEqual(
+		requests.map((path) => path.split("/").at(-1)),
+		["task", "dryrun", "commit"],
+	);
+	assert.deepEqual([...new Set(taskReads)], [planned?.plan.taskId]);
+});
+
+test("apply rejects any rewrite of the approved first dryrun", async (context) => {
+	const edits: Record<string, (result: Record<string, unknown>) => void> = {
+		"changed Portal time": (result) => {
+			result.started = 1_800_000_999;
+		},
+		"unknown result field": (result) => {
+			result.injected = true;
+		},
+		"wrong Demeter state": (result) => {
+			result.state = "Failed";
+		},
+		"failed Helm step": (result) => {
+			(result.workflow as Record<string, unknown>[])[0].state = "Failed";
+		},
+		"changed manifests": (result) => {
+			(result.workflow as Record<string, unknown>[])[0].manifests =
+				"unapproved manifest";
+		},
+		"changed updates": (result) => {
+			(result.workflow as Record<string, unknown>[])[0].updates = "[{}]";
+		},
+	};
+	for (const [name, edit] of Object.entries(edits)) {
+		await context.test(name, async () => {
+			const { input, runtime, requests, editTask } = publicationFixture();
+			await publish("plan", input, runtime);
+			editTask((task) => edit(task.dryrun_status as Record<string, unknown>));
+			await assert.rejects(publish("apply", input, runtime), {
+				message: "PORTAL_DRYRUN_DIFF_MISMATCH",
+			});
+			assert.equal(
+				requests.filter((path) => path.endsWith("/commit")).length,
+				0,
+			);
+		});
+	}
+});
+
+test("apply rechecks protected source and does not accept an injected task setting", async () => {
+	const { input, runtime, requests, editTask, replaceCandidate } =
+		publicationFixture();
+	await publish("plan", input, runtime);
+	const initial = await runtime.approvedCandidate(input.privateCommit);
+	let candidateReads = 0;
+	const driftedRuntime = {
+		...runtime,
+		async approvedCandidate() {
+			if (++candidateReads === 2)
+				return replaceCandidate({ prChecks: "e".repeat(64) });
+			return initial;
+		},
+	};
+	await assert.rejects(publish("apply", input, driftedRuntime), {
+		message: "CANDIDATE_REJECTED",
+	});
+	replaceCandidate(initial);
+	editTask((task) => {
+		const params = task.deployment_dryrun_params as {
+			release_settings: {
+				helmChart: { gitRepositorySpec: Record<string, unknown> };
+			};
+		};
+		params.release_settings.helmChart.gitRepositorySpec.gitCredential =
+			"fixture-injected";
+	});
+	await assert.rejects(publish("apply", input, runtime), {
+		message: "PORTAL_TASK_BINDING_MISMATCH",
+	});
+	assert.equal(requests.filter((path) => path.endsWith("/commit")).length, 0);
+});
+
+test("unknown dryrun and interrupted journal write recover on the same task", async () => {
+	const fixture = publicationFixture({ loseDryrunReadback: true });
+	const { input, runtime, requests, taskReads, setTaskUnavailable } = fixture;
+	assert.equal((await publish("plan", input, runtime)).portalStatus, "unknown");
+	const pending = await runtime.journal.read(input.candidateDigest);
+	assert.equal(pending?.plan.phase, "dryrunning");
+	assert.equal(pending?.plan.dryrunResultDigest, undefined);
+	setTaskUnavailable(false);
+	const conflicted = {
+		...runtime,
+		journal: {
+			...runtime.journal,
+			compareAndSet: async () => false,
+		},
+	};
+	await assert.rejects(publish("plan", input, conflicted), {
+		message: "SUPPLIER_JOURNAL_CHANGED",
+	});
+	assert.deepEqual(await runtime.journal.read(input.candidateDigest), pending);
+	await assert.rejects(publish("apply", input, runtime), {
+		message: "PORTAL_DRYRUN_REQUIRED",
+	});
+	assert.equal((await publish("plan", input, runtime)).phase, "ready");
+	assert.equal(
+		(await publish("apply", input, runtime)).portalStatus,
+		"committing",
+	);
+	assert.deepEqual(
+		requests.map((path) => path.split("/").at(-1)),
+		["task", "dryrun", "commit"],
+	);
+	assert.deepEqual([...new Set(taskReads)], [pending?.plan.taskId]);
+});
+
+test("journal entries without first dryrun bindings fail explicitly and remain inspectable", async () => {
+	const { input, runtime, requests } = publicationFixture();
+	await publish("plan", input, runtime);
+	const entry = await runtime.journal.read(input.candidateDigest);
+	assert(entry);
+	const { schemaVersion, dryrunResultDigest, ...legacy } = entry.plan;
+	assert.equal(schemaVersion, 2);
+	assert(dryrunResultDigest);
+	assert(
+		await runtime.journal.compareAndSet(
+			entry.version,
+			legacy as typeof entry.plan,
+		),
+	);
+	for (const command of ["plan", "status", "apply"] as const) {
+		await assert.rejects(publish(command, input, runtime), {
+			message: "SUPPLIER_JOURNAL_INCOMPATIBLE",
+		});
+	}
+	assert.deepEqual(
+		(await runtime.journal.read(input.candidateDigest))?.plan,
+		legacy,
+	);
+	assert.deepEqual(
+		requests.map((path) => path.split("/").at(-1)),
+		["task", "dryrun"],
+	);
 });
 
 test("a locked Portal task accepts the Go empty override and refuses real overrides", async () => {
@@ -400,6 +564,16 @@ test("a refused dryrun or an unexpected diff cannot reach commit", async () => {
 	await assert.rejects(publish("plan", drift.input, drift.runtime), {
 		message: "PORTAL_DRYRUN_DIFF_MISMATCH",
 	});
+	const record = await drift.runtime.journal.read(drift.input.candidateDigest);
+	assert.equal(record?.plan.phase, "dryrunning");
+	assert.equal(record?.plan.dryrunResultDigest, undefined);
+	await assert.rejects(publish("apply", drift.input, drift.runtime), {
+		message: "PORTAL_DRYRUN_REQUIRED",
+	});
+	assert.equal(
+		drift.requests.filter((path) => path.endsWith("/commit")).length,
+		0,
+	);
 });
 
 const dispatch = {
@@ -413,6 +587,7 @@ function publicationFixture(
 		occupied?: boolean;
 		lockedArtifacts?: boolean;
 		loseCommitReadback?: boolean;
+		loseDryrunReadback?: boolean;
 		createUnknown?: boolean;
 		dryrunStatus?: string;
 		diff?: string;
@@ -439,14 +614,84 @@ function publicationFixture(
 		env_id: 22,
 		name: target.release,
 		commit: chartCommit,
+		app_version: "fixture",
+		chart_repo: "ssh://git@example.invalid/supplier/chart.git",
+		branch: "main",
 		chart_path: "agents-anywhere",
 		always_use_default_service_artifacts: options.lockedArtifacts ?? false,
 		disabled_change_default_service_artifacts: options.lockedArtifacts ?? false,
 	};
-	const settings = { release: target.release, settings: { fixture: 1 } };
-	const workflow = [
-		{ name: "fixture", state: "Successful", diff: "Adapter only" },
-	];
+	// Expected task configuration comes from the reviewed registration and the
+	// first release version (0.0.1), before a Portal task or a dryrun exists.
+	const releaseSnapshot = { ...release, release_version: "0.0.1" };
+	// Output review uses the desired Service addition over an empty synthetic baseline.
+	const approvedManifest =
+		"apiVersion: v1\nkind: Service\nmetadata:\n  name: fixture-adapter\n";
+	const approvedDiff =
+		"\nsh3-static-spaces-prod, fixture-adapter, Service (v1) has been added:\n+ apiVersion: v1\n+ kind: Service\n+ metadata:\n+   name: fixture-adapter\n";
+	const approvedUpdates = `{
+   "created": [
+      {
+         "apiVersion": "v1",
+         "kind": "Service",
+         "metadata": {
+            "name": "fixture-adapter"
+         }
+      }
+   ],
+   "deleted": null,
+   "updated": null
+}
+`;
+	const settings = {
+		release: target.release,
+		description: `release: ${target.release}, commit: ${chartCommit}`,
+		virtualClusterIDs: [target.cluster],
+		maintainer: "robot",
+		release_settings: {
+			helmChart: {
+				source: "GitRepository",
+				gitRepositorySpec: {
+					url: "ssh://git@example.invalid/supplier/chart.git",
+					reference: { branch: "main", commit: chartCommit },
+					chartPath: "agents-anywhere",
+				},
+				metadata: { version: "0.0.1", appVersion: "fixture" },
+			},
+			clusters: [
+				{
+					cluster: target.cluster,
+					deliveryTrait: { updateStrategy: {} },
+					values: {
+						global: {
+							portal: {
+								cluster: {
+									name: target.cluster,
+									env: "prod",
+									kind: "fixture",
+									namespacePrefix: "sh3",
+									tags: [],
+								},
+							},
+						},
+					},
+				},
+			],
+			updateStrategy: {},
+			values: {
+				build_version: {},
+				build_image_tag: {},
+				appVersion: "fixture",
+				releaseVersion: "0.0.1",
+				global: {
+					build_version: {},
+					build_image_tag: {},
+					appVersion: "fixture",
+					releaseVersion: "0.0.1",
+				},
+			},
+		},
+	};
 	const identity = {
 		id: 44,
 		email: "fixture-robot",
@@ -484,8 +729,12 @@ function publicationFixture(
 		subject: "fixture-robot",
 		releaseDigest: digest(release),
 		clusterValuesDigest: digest([]),
-		taskSettingsDigest: digest(settings),
-		dryrunDigest: digest({ state: "Successful", workflow }),
+		taskConfigurationDigest: digest({ release: releaseSnapshot, settings }),
+		allowedChangesDigest: digest({
+			diff: approvedDiff,
+			updates: approvedUpdates,
+			manifests: approvedManifest,
+		}),
 	};
 	const ok = (data: unknown) =>
 		Response.json({ code: 200, msg: "Success", data });
@@ -508,6 +757,12 @@ function publicationFixture(
 				}
 				task = {
 					task_id: body.task_id,
+					id: tasks.size + 1,
+					created_at: "2027-01-15T08:00:00Z",
+					updated_at: "2027-01-15T08:00:00Z",
+					deleted_at: "0001-01-01T00:00:00Z",
+					commit_time: "0001-01-01T00:00:00Z",
+					runtimes: null,
 					status: "created",
 					project_id: 11,
 					env_id: 22,
@@ -516,8 +771,11 @@ function publicationFixture(
 					modifier: candidate.subject,
 					clusters: [target.cluster],
 					latest_commit_configuration: body,
-					task_info: { release, created_params: body },
-					deployment_dryrun_params: settings,
+					task_info: {
+						release: structuredClone(releaseSnapshot),
+						created_params: body,
+					},
+					deployment_dryrun_params: structuredClone(settings),
 				};
 				tasks.set(body.task_id, task);
 			} else {
@@ -530,11 +788,47 @@ function publicationFixture(
 					throw new Error("fixture dropped response");
 				}
 				task.status = options.dryrunStatus ?? "dryrun-successful";
-				task.dryrun_status = {
-					started: 123,
-					state: "Successful",
-					workflow: [{ ...workflow[0], diff: options.diff ?? "Adapter only" }],
+				task.updated_at = "2027-01-15T08:00:04Z";
+				// Portal only obtains these values after executing the synthetic render.
+				const rendered = {
+					apiVersion: "v1",
+					kind: "Service",
+					metadata: { name: "fixture-adapter" },
 				};
+				const manifest = `apiVersion: ${rendered.apiVersion}
+kind: ${rendered.kind}
+metadata:
+  name: ${rendered.metadata.name}
+`;
+				const diff = [
+					"",
+					`${target.namespace}, ${rendered.metadata.name}, ${rendered.kind} (${rendered.apiVersion}) has been added:`,
+					...manifest
+						.trimEnd()
+						.split("\n")
+						.map((line) => `+ ${line}`),
+					"",
+				].join("\n");
+				task.dryrun_status = {
+					started: 1_800_000_000 + requests.length,
+					finished: 0,
+					reason: "",
+					state: "Running",
+					workflow: [
+						{
+							name: target.cluster,
+							desc: "",
+							state: "Succeeded",
+							diff: options.diff ?? diff,
+							updates: `${JSON.stringify({ created: [rendered], deleted: null, updated: null }, null, 3)}\n`,
+							manifests: manifest,
+						},
+					],
+				};
+				if (options.loseDryrunReadback) {
+					taskUnavailable = true;
+					throw new Error("fixture dropped dryrun response");
+				}
 			}
 			return ok(task);
 		}
@@ -607,6 +901,10 @@ function publicationFixture(
 		requests,
 		taskReads,
 		releaseReads,
+		editTask: (edit: (current: Record<string, unknown>) => void) => {
+			assert(task);
+			edit(task);
+		},
 		setTaskUnavailable: (unavailable: boolean) => {
 			taskUnavailable = unavailable;
 		},
