@@ -95,10 +95,12 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   - `Stop` 有上述任一内容时请求再跑一轮，`stop_hook_active` 为真时不再请求。
 
 刷新规则（hooks 与 `patrol.mjs --refresh` 共用）只处理干净的（未追踪文件也算改动）、处于 detached HEAD 或停在本地 `main` 的
-checkout：fetch 后重新读取一次，分支、提交或工作区变了就不再改动；HEAD 没有 origin/main 之外的提交时切到最新 origin/main 的
-detached HEAD。停在其他分支、有未提交改动或 fetch 失败时不改动，本地 `main` 分支本身从不移动。Codex Desktop 在 checkout 所在
-项目新建对话时会把它切到本地 `main`，新会话启动时的刷新会先把它恢复为最新 main 的 detached HEAD。git 没有带条件的 checkout，
-刷新最后一刻同一 checkout 上并发的 git 操作由 git 自己的 checkout 保护（不丢提交与未提交改动），刷新不撤回它们。
+checkout：fetch 只写 `origin/main`，之后重新读取一次，分支、提交或工作区变了就不再改动；HEAD 没有 origin/main 之外的提交时
+切到最新 origin/main 的 detached HEAD。停在其他分支、有未提交改动或 fetch 失败时不改动，本地 `main` 分支本身从不移动。
+Codex Desktop 在 checkout 所在项目新建对话时会把它切到本地 `main`，新会话启动时的刷新会先把它恢复为最新 main 的 detached
+HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至少要包含这条刷新规则：更早的版本在分支上直接返回，
+[Setup](../../.agents/skills/deliver/SETUP.md) 的 A 节会把落后的本地 `main` 更新一次。git 没有带条件的 checkout，刷新最后一刻
+同一 checkout 上并发的 git 操作由 git 自己的 checkout 保护（不丢提交与未提交改动），刷新不撤回它们。
 
 巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
 只写本地状态，`--wake` 时另给会话发唤醒消息；不派单、不触发部署：

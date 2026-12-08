@@ -93,7 +93,7 @@ Pod/PVC 调谐、多人运行上下文隔离和真实环境验收仍由对应交
 ### 日常使用
 
 1. 每台机器先在 Codex Desktop 新开一个对话执行 `/deliver setup`，登记 hooks、hooks 指向的 main checkout 和巡检，
-   见 [Setup](.agents/skills/deliver/SETUP.md)。负责人另开一个专用对话执行 `/deliver daily setup`，用于每日发版与现场验收。
+   见 [Setup](.agents/skills/deliver/SETUP.md)。需要每日发版与现场验收时，由负责人另开一个专用对话执行 `/deliver daily setup`。
    这两个对话不要归档，归档会删除挂在上面的定时任务。
 2. 每项新任务在 main checkout 所在的项目里新开对话，交代 `/deliver #N` 或「处理 #N」。不要从停在旧分支的 checkout
    启动：会话从启动目录读取规则和 Agent 定义。主会话认领 Issue 后按 [deliver](.agents/skills/deliver/SKILL.md) 派出

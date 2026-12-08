@@ -12,7 +12,8 @@
 
 - 工具：本对话能否调用 `automation_update`、`list_projects` 和 `create_thread`。不能调用时停下，请用户在 Codex Desktop 新开对话再执行 `/deliver setup`。
 - 本对话 ID：`printenv CODEX_THREAD_ID`。
-- main checkout：已有 hooks 指向的 checkout 位置；它是否干净、是否停在 `origin/main` 的 detached HEAD。
+- main checkout：已有 hooks 指向的 checkout 位置；它是否干净、是否停在 `origin/main` 的 detached HEAD；本地 `main` 分支是否落后
+  `origin/main`（`git merge-base --is-ancestor main origin/main` 成立且两者不同）。
 - hooks：`$CODEX_HOME/hooks.json`（默认 `~/.codex/hooks.json`）里 `SessionStart`、`PreToolUse`、`UserPromptSubmit`、`Stop`
   是否都指向 `<checkout>/scripts/dev-agents/hook.mjs`。
 - 定时任务：`automation_update` 查看是否已有名为 `agent-infra 巡检` 的任务，记下 id、目标对话和状态。
@@ -28,7 +29,9 @@
 按下列顺序逐节问用户，一节得到回答再问下一节。每节先给推荐答案，让用户一个字就能接受；探查结果已经符合推荐的节直接跳过。
 
 - **A. main checkout**：推荐仓库同级目录下的 `agent-infra-main`，干净，停在 `origin/main` 的 detached HEAD。已有 checkout 停在
-  分支上时，推荐 `git switch --detach origin/main`；有未提交改动时只报告，不改动它。
+  分支上时，推荐 `git switch --detach origin/main`；有未提交改动时只报告，不改动它。本地 `main` 落后时，推荐 checkout 已 detached
+  后更新一次本地 `main`：Desktop 新建对话会切到本地 `main`，运行的是其中的 hook，它包含刷新规则才能把 checkout 恢复为最新
+  main。本地 `main` 有 `origin/main` 之外的提交时只报告。
 - **B. hooks**：推荐按开发 Harness 的四个入口登记，合并进已有 `hooks.json`，保留其他条目。
 - **C. 巡检**：推荐 heartbeat，每 15 分钟一次，目标为本对话。
 - **D. 通知**：推荐使用探查到的发送命令；没有就不配，需要人处理的事项只写本地。
@@ -41,7 +44,8 @@
 
 已有的条目原地更新，不重复创建。
 
-1. A：checkout 不存在时从本仓库的 origin `git clone`，再 `git switch --detach origin/main`。
+1. A：checkout 不存在时从本仓库的 origin `git clone`，再 `git switch --detach origin/main`。确认更新本地 `main` 时，在 detached
+   的 checkout 中执行 `git branch -f main origin/main`。
 2. B：合并写入 `hooks.json`，写完回读确认是合法 JSON，原有其他条目仍在。
 3. C：调用 `automation_update`。已有任务用 `mode: "update"` 和原 id，否则用 `mode: "create"`；`kind: "heartbeat"`、
    `destination: "thread"`、`targetThreadId` 为本对话 ID、`name: "agent-infra 巡检"`、`rrule: "FREQ=MINUTELY;INTERVAL=15"`、

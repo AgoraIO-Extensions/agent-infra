@@ -75,7 +75,22 @@ export function fetchMain(
 ) {
 	for (let attempt = 1; attempt <= attempts; attempt += 1) {
 		try {
-			git("git", ["-C", root, "fetch", "-q", "origin", "main"], { timeout });
+			// Write only origin/main: an empty --refmap keeps configured fetch
+			// mappings (one onto the local main, say) from updating other refs.
+			git(
+				"git",
+				[
+					"-C",
+					root,
+					"fetch",
+					"-q",
+					"--no-tags",
+					"--refmap=",
+					"origin",
+					"+refs/heads/main:refs/remotes/origin/main",
+				],
+				{ timeout },
+			);
 			return true;
 		} catch {
 			if (attempt < attempts) sleep(2_000 * attempt);
@@ -179,22 +194,34 @@ export function refreshDetachedCheckout(
 ) {
 	const call = (args, timeout = 5_000) =>
 		git("git", ["--no-optional-locks", "-C", root, ...args], { timeout });
-	// One status call reads the branch, the commit and the working tree
-	// together. Untracked files count even when the configuration hides them.
+	const branch = () => {
+		try {
+			return call(["symbolic-ref", "-q", "HEAD"]);
+		} catch (error) {
+			// Exit code 1 means a detached HEAD; anything else is a failure.
+			if (error?.status === 1) return "detached";
+			throw error;
+		}
+	};
+	// The branch is read on both sides of one status call that reads the
+	// commit and the working tree, so a switch in between is seen. Untracked
+	// files count even when the configuration hides them.
 	const snapshot = () => {
+		const head = branch();
 		const lines = call(
 			["status", "--porcelain=v2", "--branch", "--untracked-files=all"],
 			10_000,
 		).split("\n");
-		const field = (name) =>
-			lines
-				.find((line) => line.startsWith(`# branch.${name} `))
-				?.slice(`# branch.${name} `.length);
-		const head = field("head");
-		if (lines.some((line) => line && !line.startsWith("# "))) return "";
-		return head === "(detached)" || head === "main"
-			? `${head} ${field("oid")}`
-			: "";
+		const oid = lines
+			.find((line) => line.startsWith("# branch.oid "))
+			?.slice("# branch.oid ".length);
+		if (lines.some((line) => line && !line.startsWith("# "))) return undefined;
+		if (
+			branch() !== head ||
+			(head !== "detached" && head !== "refs/heads/main")
+		)
+			return undefined;
+		return { head, oid, key: `${head} ${oid}` };
 	};
 	try {
 		const before = snapshot();
@@ -204,10 +231,10 @@ export function refreshDetachedCheckout(
 		)
 			return;
 		const target = call(["rev-parse", "--verify", "origin/main^{commit}"]);
-		if (before === `(detached) ${target}`) return;
-		call(["merge-base", "--is-ancestor", "HEAD", target]);
+		if (before.head === "detached" && before.oid === target) return;
+		call(["merge-base", "--is-ancestor", before.oid, target]);
 		// Read again: the branch, the commit or the tree may change during the fetch.
-		if (snapshot() !== before) return;
+		if (snapshot()?.key !== before.key) return;
 		call(["checkout", "-q", "--detach", target], checkoutTimeout);
 	} catch {
 		// Keep the checkout when it is diverged, offline or the checkout fails.
