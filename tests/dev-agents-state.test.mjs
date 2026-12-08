@@ -37,6 +37,7 @@ import {
 	taskCard,
 	updateBlocker,
 } from "../scripts/dev-agents/state.mjs";
+import { ASK_FIELDS } from "./dev-agents-patrol-harness.mjs";
 
 function withDir(action) {
 	const dir = mkdtempSync(join(tmpdir(), "dev-agents-state-"));
@@ -353,11 +354,13 @@ test("a person blocker must say who does what and why no Agent can", () =>
 			who: "user",
 			action: "确认 c7 三步批次：提交申请、仅 luxuhui 批准、登记唯一 Consumer",
 			reason: "identity",
+			...ASK_FIELDS,
 		};
 		const first = open(ask);
 		assert.equal(first.investigate, false);
 		assert.equal(first.record.status, "waiting");
-		assert.deepEqual(first.record.ask, ask);
+		// An identity action has no answer deadline (ADR-0064).
+		assert.deepEqual(first.record.ask, { ...ask, deadline: null });
 		assert.equal(first.record.updatedAt, "2026-12-06T05:00:00Z");
 		// Another waiter joins without replacing the task.
 		const joined = openBlocker("human-4455", {
@@ -376,6 +379,7 @@ test("a person blocker must say who does what and why no Agent can", () =>
 					who: "Relay 网关运行方",
 					action: "查 04:02Z 两段请求的上游耗时",
 					reason: "external",
+					...ASK_FIELDS,
 				},
 				dir,
 				now,

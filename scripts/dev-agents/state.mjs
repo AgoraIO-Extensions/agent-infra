@@ -813,15 +813,26 @@ export function openBlocker(
 			`STATE_ISSUE_REQUIRED: ${key} 需要 --issue <n>：巡检按这个 Issue 找到负责会话；只有 pr-<n>、deploy-<目标>、disk、github 可以不带`,
 		);
 	if (issue !== undefined) blockerIssue(issue);
-	// A person's task must say who does what and why no Agent can (ADR-0062);
-	// anything else stays with the main session.
-	const task = key.startsWith("human-") ? validAsk(ask) : null;
+	// A person's task must be written for the user (ADR-0064); anything else
+	// stays with the main session.
+	let task = null;
 	if (key.startsWith("human-")) {
-		if (!task)
+		const problems = askProblems(ask);
+		if (problems.length > 0)
 			throw new Error(
-				`STATE_ASK_INVALID: ${key} 需要 --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}；外部方只配 external，用户本人配其余三种。不属于这四种原因就由主会话自己处理`,
+				`STATE_ASK_INVALID: ${key} 不完整，人工事项按 ADR-0064 写给用户本人：\n- ${problems.join("\n- ")}\n不属于四种可以等人的原因就由主会话自己处理`,
 			);
-		assertRedacted(`${task.who} ${task.action}`);
+		const valid = validAsk(ask);
+		assertRedacted(
+			[
+				valid.who,
+				valid.action,
+				valid.recommend,
+				valid.ifNot,
+				valid.workaround,
+			].join(" "),
+		);
+		task = { ...valid, deadline: askDeadline(valid, now) };
 	}
 	if (conclusion) assertRedacted(conclusion);
 	const condition = blockerCondition(key, {
@@ -992,15 +1003,123 @@ export function codexQueued({ home = codexHome() } = {}) {
 }
 
 // A human-* blocker is a person's task: who does what, and why no Agent can.
+// A person's task is written for the user (ADR-0064): one request in business
+// language of at most ASK_ACTION_MAX characters that is not mostly numbers,
+// hashes or run IDs, the recommended answer, what happens if it is not done,
+// the workarounds considered and why no Agent can take them, whether the
+// recommended step can be undone, and the answer deadline (none when it cannot
+// be undone, or for an identity action or an irreversible operation).
+export const ASK_ACTION_MAX = 80;
+const ASK_TEXT_MAX = 200;
+export const ASK_DEADLINE_HOURS = 24;
+const NO_DEADLINE = new Set(["irreversible", "identity"]);
+
+// How much of a request is numbers, hashes or run IDs: the characters of its
+// words (letters, digits and `#_./:-` runs) that contain a digit or are a
+// hexadecimal run of seven or more.
+function idShare(text) {
+	const visible = text.replace(/\s+/g, "");
+	if (!visible) return 0;
+	let ids = 0;
+	for (const [word] of text.matchAll(/[A-Za-z0-9#_./:-]+/g))
+		if (/\d/.test(word) || /^[0-9a-f]{7,}$/i.test(word)) ids += word.length;
+	return ids / visible.length;
+}
+
+// askProblems() lists what a person's task lacks, in the user's words; an
+// empty list means it is complete. It reads both a command line's values and
+// a stored record (reversible as a boolean, deadline as a time or null).
+export function askProblems(ask) {
+	const text = (name) => String(ask?.[name] ?? "").trim();
+	const problems = [];
+	const reason = text("reason");
+	const who = text("who");
+	const action = text("action");
+	if (!Object.hasOwn(ASK_REASONS, reason))
+		problems.push(`--reason 只能是 ${Object.keys(ASK_REASONS).join("|")}`);
+	if (!who || who.length > 60)
+		problems.push("--who 写 user 或外部方名称（60 字以内）");
+	else if (
+		Object.hasOwn(ASK_REASONS, reason) &&
+		(who === "user") === (reason === "external")
+	)
+		problems.push("外部方只配 --reason external，用户本人配其余三种");
+	if (action.length < 6)
+		problems.push("--action 缺少或太短：写一句给用户的请求");
+	else if ([...action].length > ASK_ACTION_MAX)
+		problems.push(
+			`--action 有 ${[...action].length} 字，超过 ${ASK_ACTION_MAX} 字：改写成一句业务语言，细节写进 Issue 评论`,
+		);
+	else if (idShare(action) >= 0.4)
+		problems.push(
+			"--action 主要由编号、哈希或运行 ID 组成：改写成业务语言，编号写进 Issue 评论",
+		);
+	for (const [name, flag, label] of [
+		["recommend", "--recommend", "推荐答案"],
+		["ifNot", "--if-not", "不做会怎样"],
+		[
+			"workaround",
+			"--workaround",
+			"考虑过的绕过方式，以及为什么 Agent 不能自己绕过",
+		],
+	]) {
+		const value = text(name);
+		if (!value) problems.push(`缺少${label}（${flag}）`);
+		else if ([...value].length > ASK_TEXT_MAX)
+			problems.push(`${flag} 超过 ${ASK_TEXT_MAX} 字`);
+	}
+	const reversible = ask?.reversible;
+	if (![true, false, "yes", "no"].includes(reversible))
+		problems.push("写明推荐的做法是否可回退（--reversible yes|no）");
+	const deadline = ask?.deadline;
+	if (deadline !== undefined && deadline !== null && deadline !== "none") {
+		if (!validCheckAt(deadline))
+			problems.push(
+				`--deadline ${deadline} 不是带时区的 ISO 时间，也不是 none`,
+			);
+		else if (
+			reversible === false ||
+			reversible === "no" ||
+			NO_DEADLINE.has(reason)
+		)
+			problems.push(
+				"不可回退的做法、身份动作和不可逆操作没有答复期限：写 --deadline none 或不写",
+			);
+	}
+	return problems;
+}
+
+// validAsk() is a complete person's task, normalized: reversible as a
+// boolean and deadline as given (`none` is null); null when incomplete.
 export function validAsk(ask) {
-	const who = String(ask?.who ?? "").trim();
-	const action = String(ask?.action ?? "").trim();
-	const reason = String(ask?.reason ?? "").trim();
-	if (!Object.hasOwn(ASK_REASONS, reason)) return null;
-	if (!who || who.length > 60 || action.length < 6 || action.length > 200)
-		return null;
-	if ((who === "user") !== (reason !== "external")) return null;
-	return { who, action, reason };
+	if (askProblems(ask).length > 0) return null;
+	const text = (name) => String(ask[name]).trim();
+	return {
+		who: text("who"),
+		action: text("action"),
+		reason: text("reason"),
+		recommend: text("recommend"),
+		ifNot: text("ifNot"),
+		workaround: text("workaround"),
+		reversible: ask.reversible === true || ask.reversible === "yes",
+		...(ask.deadline === undefined
+			? {}
+			: {
+					deadline:
+						ask.deadline === null || ask.deadline === "none"
+							? null
+							: utcNow(new Date(ask.deadline)),
+				}),
+	};
+}
+
+// The answer deadline a person's task gets when none was given: a day for a
+// step that can be undone, none for the others (ADR-0064).
+function askDeadline(task, now) {
+	if (task.deadline !== undefined) return task.deadline;
+	return task.reversible && !NO_DEADLINE.has(task.reason)
+		? utcNow(new Date(now.getTime() + ASK_DEADLINE_HOURS * 3_600_000))
+		: null;
 }
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
@@ -1416,8 +1535,11 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|deployed:<目标>:<PR>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <带时区的 ISO 时间>]
                                                             其余卡点必须声明一个等待条件；pr 只指本仓库的 PR，其他仓库的 PR 用 event；
                                                             event 要写 --conclusion，到复查时间（缺省 24 小时后）巡检叫回负责会话
-  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<做什么>" --reason <irreversible|identity|scope|external> [--check-at <带时区的 ISO 时间>]
-                                                            登记人工事项；只有这四种原因可以等人，巡检会推送给用户，并在复查时间叫回负责会话
+  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<一句请求，80 字以内>" --reason <irreversible|identity|scope|external>
+            --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>"
+            --reversible yes|no [--deadline <带时区的 ISO 时间>|none] [--check-at <带时区的 ISO 时间>]
+                                                            登记人工事项（ADR-0064）；只有这四种原因可以等人，巡检会推送给用户，并在复查时间叫回负责会话。
+                                                            可回退时答复期限缺省 24 小时；不可回退、身份动作和不可逆操作没有期限
   state.mjs blocker update <key> <located|waiting|resolved> [--conclusion <text>]
   state.mjs blocker list
   state.mjs notify <issue> <text> [--from <本会话 ID>] [--key <话题>] [--ttl <小时>]
@@ -1465,6 +1587,11 @@ const VALUE_OPTIONS = [
 	"--who",
 	"--action",
 	"--reason",
+	"--recommend",
+	"--if-not",
+	"--workaround",
+	"--reversible",
+	"--deadline",
 	"--from",
 	"--wait",
 	"--check-at",
@@ -1519,6 +1646,11 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 		who: option(args, "--who"),
 		action: option(args, "--action"),
 		reason: option(args, "--reason"),
+		recommend: option(args, "--recommend"),
+		ifNot: option(args, "--if-not"),
+		workaround: option(args, "--workaround"),
+		reversible: option(args, "--reversible"),
+		deadline: option(args, "--deadline"),
 	};
 	const from = option(args, "--from");
 	const topic = option(args, "--key");

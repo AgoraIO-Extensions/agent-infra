@@ -26,6 +26,7 @@ import { evaluate } from "./guard.mjs";
 import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
+	ASK_ACTION_MAX,
 	ASK_REASONS,
 	codexQueued,
 	consumeWake,
@@ -484,7 +485,7 @@ export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 	return [
 		"你本轮在等用户，但本会话负责的 Issue 没有登记由用户处理的人工事项，用户不会收到这件事。",
 		`只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。`,
-		`属于其中一种：\`node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> --who user --action "<做什么>" --reason irreversible|identity|scope\`（外部方用 \`--who <外部方> --reason external\`），巡检会推送给用户。`,
+		`属于其中一种：\`node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> --who user --action "<一句请求，${ASK_ACTION_MAX} 字以内>" --reason irreversible|identity|scope --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>" --reversible yes|no\`（外部方先问用户是否保留这个依赖，保留后用 \`--who <外部方> --reason external\`），巡检会推送给用户。`,
 		"不属于：自己继续处理，不要停下来等人；需要其他会话做的，用 `node scripts/dev-agents/state.mjs notify <issue> <内容> --from <本会话 ID>` 交给它。",
 	].join("\n");
 }
