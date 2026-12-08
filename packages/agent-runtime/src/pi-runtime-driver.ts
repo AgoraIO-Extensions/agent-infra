@@ -22,7 +22,6 @@ import {
 	type NativeProcessLaunch,
 	retireNativeProcess,
 } from "./native-process.js";
-import { retirePaseoDaemon } from "./paseo-daemon.js";
 import { paseoModelRequest } from "./paseo-model-request.js";
 import { openPiNativeProject } from "./pi-native-project.js";
 import { paseoBrowserAcceptsAttachments } from "./pi-paseo-browser.js";
@@ -113,7 +112,6 @@ export const PiRuntimeDriver = {
 			paseoCommandDiscovery: options.paseoSdk,
 			nativeCommandSourceVersion: "0.99.0",
 			retireSession: async (directory) => {
-				await retirePaseoDaemon(directory);
 				await retireNativeProcess(directory, "AGENT_INFRA_PI_OWNER");
 			},
 			completionStatus: (reason): RuntimeStatusV1 =>

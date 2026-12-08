@@ -473,7 +473,8 @@ const args = process.argv.slice(2);
 const serving = args[0] === "app-server" && args[1] !== "generate-json-schema";
 const observe = (value) => appendFileSync(${JSON.stringify(observations)}, JSON.stringify(value) + "\\n");
 if (serving) observe({ method: "launch", cwd: process.cwd(), home: process.env.HOME, codexHome: process.env.CODEX_HOME });
-const child = spawn(${JSON.stringify(binary)}, [...args, ...(serving ? ${JSON.stringify(overrides.flatMap((value) => ["--config", value]))} : [])], { stdio: ["pipe", "pipe", "pipe"], env: process.env, cwd: process.cwd() });
+const defaultModel = serving && !args.includes('model_provider="agent_infra"');
+const child = spawn(${JSON.stringify(binary)}, [...args, ...(defaultModel ? ${JSON.stringify(overrides.flatMap((value) => ["--config", value]))} : [])], { stdio: ["pipe", "pipe", "pipe"], env: process.env, cwd: process.cwd() });
 const pending = new Map();
 let input = "", output = "";
 process.stdin.on("data", (chunk) => {

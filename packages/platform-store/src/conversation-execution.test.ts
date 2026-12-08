@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	type ConversationExecutionAuthorityV1,
 	type ConversationExecutionTransactionPortV1,
@@ -44,6 +44,7 @@ import {
 	startPostgresTestDatabase,
 } from "./postgres-test.ts";
 import { PostgresScopedPlatformAuditQueryV1 } from "./scoped-audit-query.ts";
+import { readSessionRecoveryWriterObservationsV1 } from "./session-recovery-writer-observations.js";
 import { markSessionSandboxReadyFixture } from "./session-sandbox.fixture.ts";
 import {
 	insertTaskAuthorization,
@@ -1556,7 +1557,22 @@ describe("PostgreSQL Conversation command transaction", () => {
 					conversation: { sandboxReady: false, sandboxResumable: true },
 				},
 			});
-			const accepted = await useCase.accept({
+			const recovery = transaction.sessionComputeRecovery;
+			if (!recovery) throw new Error("Missing API Store observation");
+			const [clock] = await client<
+				{ cutoff: string }[]
+			>`select clock_timestamp()::text as cutoff`;
+			if (!clock) throw new Error("Missing clock");
+			await client`create function platform.test_hold_resume_commit() returns trigger language plpgsql as
+				'begin perform pg_advisory_xact_lock(10470498); return new; end'`;
+			await client`create constraint trigger test_hold_resume_commit after update on platform.outbox_items
+				deferrable initially deferred for each row
+				when (new.operation = 'conversation.sandbox.reconcile.v1' and new.payload#>>'{lifecycle,resumeRequested}' = 'true')
+				execute function platform.test_hold_resume_commit()`;
+			await client`select pg_advisory_lock(10470498)`;
+			const podUid = randomUUID();
+			const stop = recovery.observe(podUid, () => false);
+			const accepting = useCase.accept({
 				schemaVersion: 1,
 				command: "message",
 				conversationId,
@@ -1565,7 +1581,34 @@ describe("PostgreSQL Conversation command transaction", () => {
 				requestId: "reclaimed-message",
 				traceId: "reclaimed",
 			});
-			expect(accepted).toMatchObject({ outcome: "accepted" });
+			const earlyAdmission = accepting.then((result) => {
+				throw new Error(`Admission completed early: ${result.outcome}`);
+			});
+			try {
+				await Promise.race([
+					vi.waitFor(
+						async () => {
+							const [writer] = await readSessionRecoveryWriterObservationsV1(
+								client,
+								[podUid],
+								clock.cutoff,
+							);
+							expect(writer).toMatchObject({
+								accepting: false,
+								continuing: true,
+							});
+						},
+						{ timeout: 3_500, interval: 100 },
+					),
+					earlyAdmission,
+				]);
+			} finally {
+				await client`select pg_advisory_unlock(10470498)`;
+				await Promise.allSettled([accepting, stop()]);
+				await client`drop trigger test_hold_resume_commit on platform.outbox_items`;
+				await client`drop function platform.test_hold_resume_commit()`;
+			}
+			await expect(accepting).resolves.toMatchObject({ outcome: "accepted" });
 			const [resumed] = await client<
 				{ status: string; resume: string | null }[]
 			>`select status, payload->'lifecycle'->>'resumeRequested' as resume

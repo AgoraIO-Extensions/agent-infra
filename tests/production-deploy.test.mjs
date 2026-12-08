@@ -1290,14 +1290,15 @@ case "$*" in
 				: [...projectionGroups.current, ...projectionGroups.retained]),
 		)}";
     process.stdout.write(JSON.stringify(s))' ${JSON.stringify(join(root, "cache.json"))} ;;
-  *"patch secret production-preflight-results"*"--patch-file=/dev/stdin"*)
-    node -e 'const fs=require("node:fs"),file=process.argv[1];const changes=JSON.parse(fs.readFileSync(0));const current=JSON.parse(fs.readFileSync(file));
+  *"patch secret production-preflight-results"*"--type=json"*)
+    while [[ "$1" != "--patch-file" ]]; do shift; done
+    node -e 'const fs=require("node:fs"),[patch,file]=process.argv.slice(1);const changes=JSON.parse(fs.readFileSync(patch));const current=JSON.parse(fs.readFileSync(file));
       if(changes[0].value!=="fixture-results" || changes[1].value!==current.metadata.resourceVersion)process.exit(1);
       current.metadata.resourceVersion=String(1+Number(current.metadata.resourceVersion));
       if(process.env.RESULT_CAS_CONFLICT==="1") {
         current.metadata.annotations={writer:"concurrent"};delete current.data["measurement-attempts.v1.gz"];fs.writeFileSync(file,JSON.stringify(current));process.exit(1);
       }
-      current.data=changes[2].value;fs.writeFileSync(file,JSON.stringify(current));' ${JSON.stringify(join(root, "cache.json"))} || exit 1
+      current.data=changes[2].value;fs.writeFileSync(file,JSON.stringify(current));' "$2" ${JSON.stringify(join(root, "cache.json"))} || exit 1
     if [[ "\${ORIGINAL_CAS_REPLY_LOST:-}" == 1 ]]; then exit 1; fi
     if [[ "\${EXECUTION_AFTER_RESULTS:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi ;;
   *"patch secret production-preflight-results"*)
@@ -4483,6 +4484,12 @@ test("#5229 a forced retained target with legacy-only unknown fails the cutover 
 		/patch secret production-(?:preflight-results|secret-baseline)/u,
 	);
 	assert.equal(h.resultSecret().data["measurement-attempts.v1.gz"], attempts);
+	assert.equal(
+		existsSync(
+			join(h.env().RUNNER_TEMP, "deploy-executor", "preflight-protection.json"),
+		),
+		false,
+	);
 });
 
 test("full capacity changes remeasure current and retained profiles before final diff and deploy", (t) => {

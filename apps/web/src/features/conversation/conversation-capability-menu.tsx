@@ -34,10 +34,11 @@ export type CapabilityCatalog =
 	| { status: "unsupported" }
 	| { status: "no-execution" }
 	| { status: "loading" }
-	| { status: "error"; retry: () => void }
+	| { status: "error"; retry?: () => void; notices?: readonly string[] }
 	| {
 			status: "ready" | "partial";
 			capabilities: readonly ConversationCapabilityV1[];
+			notices?: readonly string[];
 	  };
 
 const catalogNotices = {
@@ -390,22 +391,26 @@ export function CapabilityMenu({
 							icon={null}
 							className="capability-inline-alert"
 						>
-							目录读取失败
+							{catalog.notices?.length
+								? catalog.notices.join(" ")
+								: "目录读取失败"}
 						</Alert>
 					</div>
-					<Button
-						type="button"
-						variant="ghost"
-						onMouseDown={(event) => event.preventDefault()}
-						onClick={() => {
-							// 重读开始即换成读取行、按钮卸载：焦点先回到输入框（键盘触发时也不落到 body，
-							// #3269 N8-3-02、#3267 N8-1-02）；鼠标按下时本就不离开输入框。
-							textarea.current?.focus();
-							catalog.retry();
-						}}
-					>
-						重试
-					</Button>
+					{catalog.retry && (
+						<Button
+							type="button"
+							variant="ghost"
+							onMouseDown={(event) => event.preventDefault()}
+							onClick={() => {
+								// 重读开始即换成读取行、按钮卸载：焦点先回到输入框（键盘触发时也不落到 body，
+								// #3269 N8-3-02、#3267 N8-1-02）；鼠标按下时本就不离开输入框。
+								textarea.current?.focus();
+								catalog.retry?.();
+							}}
+						>
+							重试
+						</Button>
+					)}
 				</>
 			)}
 			{(catalog.status === "unsupported" ||
@@ -416,7 +421,9 @@ export function CapabilityMenu({
 			)}
 			{catalog.status === "partial" && (
 				<p className="capability-menu-state" role="status">
-					部分命令或 Skill 目录暂不可用，已隐藏对应旧数据。
+					{catalog.notices?.length
+						? catalog.notices.join(" ")
+						: "部分命令或 Skill 目录暂不可用，已隐藏对应旧数据。"}
 				</p>
 			)}
 			{catalogAvailable(catalog) && options.length === 0 && (

@@ -20,8 +20,12 @@ import {
 	releaseWorkspaceArchivePod,
 } from "./workspace-checkpoint-store.js";
 
-const started = "conversation.workspace.reclamation.started";
-const completed = "conversation.workspace.reclamation.completed";
+export const workspaceReclamationStarted =
+	"conversation.workspace.reclamation.started";
+const started = workspaceReclamationStarted;
+export const workspaceReclamationCompleted =
+	"conversation.workspace.reclamation.completed";
+const completed = workspaceReclamationCompleted;
 const retentionPageSize = 50;
 type ArchiveIntent = {
 	readonly target: SessionWorkspaceReclamationTargetV1;

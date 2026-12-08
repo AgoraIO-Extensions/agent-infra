@@ -2,7 +2,7 @@
 // V5 text-input port are controlled; Codex and file IO are real. This is not
 // Platform/LDAP or real-model acceptance evidence.
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
@@ -10,9 +10,11 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 
-const { CodexRuntimeDriver, verifyCodexPilotInstallation } = await import(
-	"/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs"
-);
+const {
+	CodexRuntimeDriver,
+	verifyCodexContainerBoundaryAdmissionV1,
+	verifyCodexPilotInstallation,
+} = await import("/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs");
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 const provenance = await verifyCodexPilotInstallation("workspace-summary-v1");
 const manifestBytes = await readFile(
@@ -157,10 +159,23 @@ const provider = createServer(async (request, response) => {
 	}
 });
 
+const scope = "controlled-agent:controlled-conversation";
+const serviceToken = "synthetic-workspace-read-transport";
+const containerBoundary = verifyCodexContainerBoundaryAdmissionV1({
+	agentId: "controlled-agent",
+	scope,
+	serviceToken,
+	attestation: createHmac("sha256", serviceToken)
+		.update(`agent-infra-container-boundary-v1\0${scope}`)
+		.digest("base64url"),
+});
+
 try {
 	await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
 	driver = await CodexRuntimeDriver.open({
 		path,
+		isolationMode: "container-boundary",
+		containerBoundary,
 		nativeLane: "official-model-only",
 		configVersion: installedSkill.deployment.configVersion,
 		defaultModelOptionId: "controlled",

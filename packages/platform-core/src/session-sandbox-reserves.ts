@@ -4,6 +4,7 @@ import type {
 	SessionSandboxResourceIdentityV1,
 	SessionSandboxVerifiedPolicyV1,
 } from "./session-sandbox-reconciliation.js";
+import { quantityRatioV1 } from "./workload-resource-configuration.ts";
 
 export interface SessionSandboxResourceBudgetV1 {
 	readonly cpuMillis: number;
@@ -252,6 +253,67 @@ export function sessionSandboxInstanceEvidenceShapeV1(
 			sessionSandboxInstanceEvidenceMaxMsV1
 	);
 }
+export type SessionSandboxReserveWorkloadV1 = {
+	readonly namespace: string;
+	readonly resourceConfigurationHash: string;
+	readonly cpuLimit: string;
+	readonly memoryLimit: string;
+	readonly storageSize: string;
+};
+
+/** A reserve must fit the active standard adapter's exact resource policy and costs. */
+export function standardSessionSandboxReserveFitsWorkloadV1(
+	profile: Pick<SessionSandboxReserveProfileV1, "policy" | "resources">,
+	workload: SessionSandboxReserveWorkloadV1,
+): boolean {
+	if (
+		profile.policy.namespace !== workload.namespace ||
+		profile.policy.resourceConfigurationHash !==
+			workload.resourceConfigurationHash
+	)
+		return false;
+	const costs = [
+		[profile.resources.cpuMillis, workload.cpuLimit, 1000n],
+		[profile.resources.memoryBytes, workload.memoryLimit, 1n],
+		[
+			profile.resources.storageBytes,
+			profile.policy.workspaceCheckpoint
+				? String(profile.policy.workspaceCheckpoint.volumeBytes)
+				: workload.storageSize,
+			1n,
+		],
+	] as const;
+	return costs.every(([budget, quantity, scale]) => {
+		const ratio = quantityRatioV1(quantity);
+		return (
+			!!ratio &&
+			Number.isSafeInteger(budget) &&
+			budget > 0 &&
+			BigInt(budget) * ratio[1] >= ratio[0] * scale
+		);
+	});
+}
+
+/** The deployed standard reserve adapter has no independent executor promotion authority. */
+export function standardSessionSandboxReserveSupportsDriverV1(
+	driver: string | undefined,
+	independentCodexExecutor: boolean,
+): boolean {
+	return driver !== "codex" || !independentCodexExecutor;
+}
+
+/** Shared terminal preparation reasons. Neither reason permits another CREATE. */
+export function sessionSandboxReserveExecutorPreparationProblemV1(
+	startup: SessionSandboxReserveExecutorStartupV1 | null | undefined,
+	now: number,
+): "expired" | "projection-rejected" | undefined {
+	if (!startup) return undefined;
+	if (startup.projection?.create.status === "rejected")
+		return "projection-rejected";
+	if (!startup.consumption && startup.deadlineMs <= now) return "expired";
+	return undefined;
+}
+
 /** Every projection write has its original terminal response. */
 export function sessionSandboxReserveExecutorSettledV1(
 	startup: SessionSandboxReserveExecutorStartupV1 | null | undefined,

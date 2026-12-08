@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomInt } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { createConnection } from "node:net";
+import { createConnection, createServer as createTcpServer } from "node:net";
+import { isDeepStrictEqual } from "node:util";
 import { compileFunction } from "node:vm";
 import { createDeflate, constants as zlibConstants } from "node:zlib";
 import { WebSocketServer } from "ws";
@@ -184,6 +186,31 @@ async function listen(t, server) {
 	return server.address().port;
 }
 
+const firstPreflightPort = 35_000;
+const preflightPortCount = 1_000;
+
+export async function reserveFixtureForwardPort(
+	preferred = randomInt(
+		firstPreflightPort,
+		firstPreflightPort + preflightPortCount,
+	),
+) {
+	for (let offset = 0; offset < preflightPortCount; offset++) {
+		const port =
+			firstPreflightPort +
+			((preferred - firstPreflightPort + offset) % preflightPortCount);
+		const reservation = createTcpServer((socket) => socket.destroy());
+		reservation.listen(port, "127.0.0.1");
+		try {
+			await once(reservation, "listening");
+			return reservation;
+		} catch (error) {
+			if (error.code !== "EADDRINUSE") throw error;
+		}
+	}
+	throw new Error("FIXTURE_NO_AVAILABLE_FORWARD_PORT");
+}
+
 async function readJson(request) {
 	let data = "";
 	for await (const chunk of request) data += chunk;
@@ -253,7 +280,18 @@ function kubeSpdyForward(websocket, targetPort) {
 	});
 }
 
-export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
+export async function apiFixture(
+	t,
+	scope,
+	mode,
+	activeImage,
+	originalReceipt,
+	previousIntent,
+) {
+	const qualificationKey = previousIntent
+		? "recovery-follow-up.json"
+		: "recovery-intent.json";
+	const receiptPatches = [];
 	let validateRuntimeStartup;
 	if (mode === "named-success" || mode === "intent-success") {
 		try {
@@ -276,6 +314,9 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 	const writes = [];
 	let runtimeStartup;
 	let portForwardRejection;
+	let portForwardHandoff;
+	let portForwardHandedOff = false;
+	let portForwardFallbackProbe;
 	let unavailableReadback = false;
 	let submitCount = 0;
 	let claimReadbacks = 0;
@@ -453,9 +494,13 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 				submitCount,
 				runtimeStartup,
 				portForwardRejection,
+				portForwardHandedOff,
+				portForwardFallbackProbe,
 				intentData: originalReceipt
 					? objects.get(candidateReceiptName).data
 					: undefined,
+				receiptUid: objects.get(candidateReceiptName).metadata.uid,
+				receiptPatches,
 				receiptVersion:
 					objects.get(candidateReceiptName).metadata.resourceVersion,
 				receiptStatus: objects.get(candidateReceiptName)?.data?.["receipt.json"]
@@ -703,10 +748,30 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 			}
 			const patch = await readJson(request);
 			const write = patch.at(-1);
+			if (previousIntent) {
+				receiptPatches.push(patch);
+				if (
+					!isDeepStrictEqual(patch, [
+						{ op: "test", path: "/metadata/uid", value: receipt.metadata.uid },
+						{
+							op: "test",
+							path: "/metadata/resourceVersion",
+							value: receipt.metadata.resourceVersion,
+						},
+						{ op: "test", path: "/data", value: receipt.data },
+						{
+							op: "add",
+							path: `/data/${qualificationKey}`,
+							value: write?.value,
+						},
+					])
+				)
+					return reply(422, status(422, "unexpected follow-up patch"));
+			}
 			const data =
 				write.path === "/data"
 					? write.value
-					: { ...receipt.data, "recovery-intent.json": write.value };
+					: { ...receipt.data, [qualificationKey]: write.value };
 			if (originalReceipt && mode === "intent-original-drift") {
 				receipt.data["receipt.json"] += "=";
 				receipt.metadata.resourceVersion = String(++version);
@@ -722,7 +787,7 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 					(op) =>
 						op.op === "test" &&
 						op.path === "/data" &&
-						JSON.stringify(op.value) !== JSON.stringify(receipt.data),
+						!isDeepStrictEqual(op.value, receipt.data),
 				)
 			)
 				return reply(409, status(409, "receipt conflict"));
@@ -732,11 +797,13 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 			if (
 				mode === "intent-lost-response" ||
 				(mode === "intent-pass-lost-response" &&
-					JSON.parse(Buffer.from(data["recovery-intent.json"], "base64"))
-						.status === "passed")
+					JSON.parse(Buffer.from(data[qualificationKey], "base64")).status ===
+						"passed")
 			)
 				return request.socket.destroy();
 			if (mode === "intent-unconfirmed") unavailableReadback = true;
+			if (mode === "intent-readback-mismatch")
+				receipt.data[qualificationKey] += "=";
 			return reply(200, receipt);
 		}
 		const stored = objects.get(resource);
@@ -788,14 +855,75 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 		}
 		return reply(403, status(403, "fixture denies request"));
 	});
-	const streaming = new WebSocketServer({ noServer: true });
+	const reservation = await reserveFixtureForwardPort();
+	const forwardPort = reservation.address().port;
+	t.after(() => {
+		if (reservation.listening) reservation.close();
+	});
+	const forwardPath = `/api/v1/namespaces/${namespace}/pods/${scope.name}/portforward`;
+	const handOffForwardPort = async (request) => {
+		if (
+			request.url.split("?")[0] !== forwardPath ||
+			objects.get("pods")?.metadata.name !== scope.name ||
+			!request.socket.readable ||
+			!request.socket.writable
+		)
+			return;
+		// A native client binds only after the server accepts the upgrade.
+		portForwardHandoff ??= new Promise((resolve) => reservation.close(resolve));
+		await portForwardHandoff;
+		portForwardHandedOff = true;
+	};
+	const streaming = new WebSocketServer({
+		noServer: true,
+		// ws validates the entire handshake before calling verifyClient.
+		verifyClient({ req }, accept) {
+			void handOffForwardPort(req).then(
+				() => accept(true),
+				() => accept(false, 503),
+			);
+		},
+	});
 	t.after(() => {
 		for (const ws of streaming.clients) ws.terminate();
 		streaming.close();
 	});
-	api.on("upgrade", (request, socket, head) => {
+	if (mode === "named-success") {
+		streaming.on("wsClientError", async (_error, socket, request) => {
+			if (request.url.split("?")[0] === forwardPath) {
+				// Check the reservation before the rejected GET can trigger the native POST fallback.
+				const competitor = createTcpServer((connection) =>
+					connection.destroy(),
+				);
+				const listening = once(competitor, "listening", {
+					signal: AbortSignal.timeout(1_000),
+				});
+				competitor.listen(forwardPort, "127.0.0.1");
+				try {
+					await listening;
+					portForwardFallbackProbe = "bound";
+					t.after(() => competitor.close());
+				} catch (error) {
+					competitor.close();
+					portForwardFallbackProbe =
+						error.code === "EADDRINUSE" ? "EADDRINUSE" : "unknown";
+				}
+			}
+			socket.once("finish", () => socket.destroy());
+			socket.end(
+				"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+			);
+		});
+	}
+	api.on("upgrade", async (request, socket, head) => {
 		const [, resourceName, channel] =
 			/\/pods\/([^/]+)\/(exec|portforward)(?:\?|$)/u.exec(request.url) ?? [];
+		if (channel === "portforward") {
+			socket.on("error", (error) => {
+				if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
+				socket.destroy();
+			});
+		}
 		const verb = request.method === "GET" ? "get" : "create";
 		if (
 			!authorized({
@@ -822,10 +950,16 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 			return;
 		}
 		if (channel === "portforward" && request.method === "POST") {
-			socket.on("error", (error) => {
-				if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
-				socket.destroy();
-			});
+			if (
+				request.headers.upgrade?.toLowerCase() !== "spdy/3.1" ||
+				request.headers["x-stream-protocol-version"] !== "portforward.k8s.io"
+			) {
+				socket.end(
+					"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+				);
+				return;
+			}
+			await handOffForwardPort(request);
 			socket.write(
 				"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n",
 			);
@@ -870,6 +1004,7 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 		...(originalReceipt && {
 			data: {
 				"receipt.json": originalReceipt,
+				...(previousIntent && { "recovery-intent.json": previousIntent }),
 				...(mode === "intent-adoption-exists" && {
 					"recovery-adoption.json": "fixture-marker",
 				}),
@@ -903,5 +1038,5 @@ export async function apiFixture(t, scope, mode, activeImage, originalReceipt) {
 			},
 		});
 	}
-	return port;
+	return { port, forwardPort };
 }

@@ -119,6 +119,7 @@ import {
 	type CodexModelAccess,
 	codexConversationKey,
 } from "./codex-app-server-bridge.js";
+import { syntheticCodexContainerBoundary } from "./codex-container-boundary.test-support.js";
 import {
 	type CodexArchivedJournalV1,
 	codexJournalArchiveRoot,
@@ -178,7 +179,10 @@ import {
 } from "./runtime-file-bridge.js";
 import { RuntimeHost } from "./runtime-host.js";
 import { SANDBOX_FILE_INSTRUCTIONS_V1 } from "./sandbox-file-instructions.js";
-import type { RuntimeFilesystemSkillDirectoryV1 } from "./skill-hub-directory.js";
+import {
+	createFilesystemRuntimeSkillDirectoryV1,
+	type RuntimeFilesystemSkillDirectoryV1,
+} from "./skill-hub-directory.js";
 import { standardMcpDigest } from "./standard-mcp-client.js";
 
 type CancelTurnTestHook = (
@@ -770,7 +774,6 @@ function driverOptions(
 	installedSkill?: CodexInstalledSkillDescriptorV1,
 ) {
 	return {
-		nativeLane: "private-callback" as const,
 		path,
 		configVersion,
 		defaultModelOptionId: "model-option-primary",
@@ -788,6 +791,23 @@ function driverOptions(
 			},
 		],
 		...(installedSkill ? { installedSkill } : {}),
+	};
+}
+
+function productionDriverOptions(path: string) {
+	const options = driverOptions(path);
+	return {
+		...options,
+		isolationMode: "container-boundary" as const,
+		containerBoundary: syntheticCodexContainerBoundary(
+			"agent-codex",
+			"conversation-codex",
+		),
+		authorizeExternalAction: async () => {},
+		modelOptions: options.modelOptions.map((option) => ({
+			...option,
+			...upstreamModelAccess,
+		})),
 	};
 }
 
@@ -1885,12 +1905,12 @@ afterEach(async () => {
 describe("Codex installed Skill descriptor receipt", () => {
 	it("publishes verified installed Skill metadata in runtime capabilities", async () => {
 		const descriptor = installedSkillDescriptor();
-		const driver = await openDriver(
-			join(await runtimeDirectory(), "driver.json"),
-			new TestCodexBridge(),
-			undefined,
-			descriptor.deployment.configVersion,
-			descriptor,
+		const path = join(await runtimeDirectory(), "driver.json");
+		const driver = await RuntimeBindingDriver.openBound(
+			driverOptions(path, descriptor.deployment.configVersion, descriptor),
+			async () => {
+				throw new Error("Capability reads do not launch Codex");
+			},
 		);
 		drivers.push(driver);
 		expect(await driver.getCapabilities()).toMatchObject({
@@ -1910,8 +1930,25 @@ describe("Codex installed Skill descriptor receipt", () => {
 		async (installed) => {
 			const path = join(await runtimeDirectory(), "driver.json");
 			const descriptor = installedSkillDescriptor();
-			const bridge = new TestCodexBridge();
-			const factory = vi.fn(async () => bridge);
+			const bridge = new SkillDiscoveryBridge();
+			const factory = vi.fn(async (launch: CodexAppServerBridgeOptions) => {
+				if (launch.disableBundledSkills) {
+					bridge.launch = Object.freeze({
+						transport: bridge,
+						processId: "synthetic-skill-process",
+						conversationKey: launch.conversationKey,
+						cwd: join(dirname(path), "workspace"),
+						bundledSkillsDisabled: true,
+					});
+					bridge.setConfigReadResult(
+						configReadResult({
+							config: { skills: { bundled: { enabled: false } } },
+							origins: { "skills.bundled.enabled": sessionFlagOrigin() },
+						}),
+					);
+				}
+				return bridge;
+			});
 			const driver = await RuntimeBindingDriver.openBound(
 				{
 					...driverOptions(path),
@@ -1938,12 +1975,12 @@ describe("Codex installed Skill descriptor receipt", () => {
 					model: "gpt-5.3-codex",
 					reasoningEffort: "high",
 					provenance: CODEX_APP_SERVER_V2_PROVENANCE,
-					nativeBarrierRequired: true,
+					nativeBarrierRequired: false,
 				}),
 			);
 			expect(
 				bridge.requests.some(({ method }) => method.startsWith("skills/")),
-			).toBe(false);
+			).toBe(installed);
 			const state = await readFile(path, "utf8");
 			expect(state).toContain("synthetic-config-1");
 			expect(state).not.toContain("caller-after-receipt");
@@ -3186,11 +3223,12 @@ describe("Codex Runtime Driver", () => {
 		const response = await runtimeHost.submitTurn(request);
 
 		expect(openedWith).toEqual({
-			nativeCallback: expect.any(Function),
+			isolationMode: undefined,
+			officialLane: false,
 			model: "gpt-5.3-codex",
 			reasoningEffort: "high",
 			provenance: CODEX_APP_SERVER_V2_PROVENANCE,
-			nativeBarrierRequired: true,
+			nativeBarrierRequired: false,
 			dataDirectory: `${join(directory, "driver.json")}.native`,
 			// Native storage is selected by the server-resolved binding only.
 			conversationKey: codexConversationKey({
@@ -4739,32 +4777,6 @@ describe("Codex Runtime Driver", () => {
 				["unknown", "recovery_unconfirmed"],
 			]);
 		});
-	});
-
-	it("leaves private-lane native items to the native barrier", async () => {
-		const path = join(await runtimeDirectory(), "driver.json");
-		const bridge = new TestCodexBridge();
-		const driver = await openDriver(path, bridge);
-		drivers.push(driver);
-		const command = submitCommand();
-		const accepted = await driver.execute(command);
-		await bridge.emitNativeItem("item/started", {
-			type: "commandExecution",
-			id: "private-lane-command",
-			command: "ls",
-			commandActions: [],
-			cwd: "/private",
-			status: "inProgress",
-		});
-		await bridge.emitTurnCompleted("completed");
-		expect(
-			(
-				await driver.replayEvents(
-					accepted.nativeSessionRef,
-					command.executionId,
-				)
-			).filter((event) => event.type === "operation"),
-		).toEqual([]);
 	});
 
 	it("journals a Browser tool through the request-local execution port", async () => {
@@ -8307,14 +8319,12 @@ describe("Codex Runtime Driver", () => {
 			firstBridge.nativeTurnId,
 		);
 		let replacementModelAccess: CodexModelAccess | undefined;
-		let replacementNativeCallback: CodexAppServerBridgeOptions["nativeCallback"];
 		const recovered = await openDriverWithModelEndpoint(
 			path,
 			bridge,
 			endpoint,
 			(options) => {
 				replacementModelAccess = options.modelAccess;
-				replacementNativeCallback = options.nativeCallback;
 			},
 			"configuration-b",
 		);
@@ -8370,25 +8380,6 @@ describe("Codex Runtime Driver", () => {
 		await expect(
 			recovered.getStatus(accepted.nativeSessionRef, command.executionId),
 		).resolves.toBe("running");
-		if (!replacementNativeCallback) throw new Error("missing native callback");
-		await expect(
-			replacementNativeCallback(
-				{
-					schemaVersion: 1,
-					requestId: "sealed-tool-intent",
-					phase: "intent",
-					occurredAt: Date.now(),
-					identity: {
-						sessionId: firstBridge.nativeThreadId,
-						turnId: firstBridge.nativeTurnId,
-						callId: "sealed-tool-call",
-						attemptRef: "sealed-tool-attempt",
-						toolName: "exec_command",
-					},
-				},
-				new AbortController().signal,
-			),
-		).rejects.toMatchObject({ code: "RUNTIME_CODEX_UNAVAILABLE" });
 		await expect(recovered.execute(command)).rejects.toMatchObject({
 			code: "RUNTIME_CODEX_UNAVAILABLE",
 		});
@@ -11964,6 +11955,51 @@ describe("Codex Runtime Driver", () => {
 		vi
 			.spyOn(CodexAppServerBridge, "open")
 			.mockRejectedValue(new Error("unexpected native launch"));
+	it("rejects missing and unverified container scope before opening the Native bridge", async () => {
+		const path = join(await runtimeDirectory(), "driver.json");
+		const options = productionDriverOptions(path);
+		const launch = spyNativeLaunch();
+		try {
+			for (const containerBoundary of [
+				undefined,
+				{ agentId: "agent-a", scope: "agent-a:conversation-a" },
+			]) {
+				await expect(
+					CodexRuntimeDriver.open({ ...options, containerBoundary }),
+				).rejects.toThrow();
+			}
+			expect(launch).not.toHaveBeenCalled();
+			await nativeStorageAbsent(path);
+		} finally {
+			launch.mockRestore();
+		}
+	});
+
+	it.each([
+		syntheticCodexContainerBoundary("agent-codex", null),
+		syntheticCodexContainerBoundary("agent-codex", "other-conversation"),
+	])(
+		"rejects a verified incompatible business scope before opening the Bridge",
+		async (containerBoundary) => {
+			const path = join(await runtimeDirectory(), "driver.json");
+			const launch = spyNativeLaunch();
+			const driver = await CodexRuntimeDriver.open({
+				...productionDriverOptions(path),
+				containerBoundary,
+			});
+			try {
+				await expect(driver.execute(submitCommandV2())).rejects.toMatchObject({
+					code: "RUNTIME_CODEX_CONFIGURATION_INVALID",
+				});
+				expect(launch).not.toHaveBeenCalled();
+				await nativeStorageAbsent(path);
+			} finally {
+				await driver.close();
+				launch.mockRestore();
+			}
+		},
+	);
+
 	/**
 	 * 生产 Driver 按需启动原生进程；启动永不完成即模拟 RuntimeHost 在创建 `.native`
 	 * 之前被杀，启动被拒绝即模拟原生启动在创建存储之前失败。返回被杀那一刻 PVC 上
@@ -12046,7 +12082,9 @@ describe("Codex Runtime Driver", () => {
 			await nativeStorageAbsent(path);
 
 			const launch = spyNativeLaunch();
-			const restarted = await CodexRuntimeDriver.open(driverOptions(path));
+			const restarted = await CodexRuntimeDriver.open(
+				productionDriverOptions(path),
+			);
 			drivers.push(restarted);
 			expect(await restarted.lookupOperation(first)).toEqual({
 				state: "unknown",
@@ -12076,7 +12114,9 @@ describe("Codex Runtime Driver", () => {
 			await restarted.close();
 
 			// 带着持久拒绝再次重启，仍经过同一检查。
-			const reopened = await CodexRuntimeDriver.open(driverOptions(path));
+			const reopened = await CodexRuntimeDriver.open(
+				productionDriverOptions(path),
+			);
 			drivers.push(reopened);
 			expect(await reopened.lookupOperation(next)).toEqual({
 				state: "found",
@@ -12194,7 +12234,7 @@ describe("Codex Runtime Driver", () => {
 			const launch = spyNativeLaunch();
 
 			await expect(
-				CodexRuntimeDriver.open(driverOptions(path)),
+				CodexRuntimeDriver.open(productionDriverOptions(path)),
 			).rejects.toMatchObject({
 				code: "RUNTIME_CODEX_UNAVAILABLE",
 				httpStatus: 503,
@@ -12204,7 +12244,9 @@ describe("Codex Runtime Driver", () => {
 			await nativeStorageAbsent(path);
 			// 对照：同一份状态在原生存储存在时可以打开，拒绝只来自原生存储缺失。
 			await mkdir(`${path}.native`, { mode: 0o700 });
-			drivers.push(await CodexRuntimeDriver.open(driverOptions(path)));
+			drivers.push(
+				await CodexRuntimeDriver.open(productionDriverOptions(path)),
+			);
 			expect(launch).not.toHaveBeenCalled();
 		},
 	);
@@ -14328,7 +14370,7 @@ interface StoredRuntimeRequirements {
 	provenance: Record<string, string | number>;
 	artifacts: Record<string, Record<string, string | number>>;
 	lane: string;
-	barrier: Record<string, string | number>;
+	barrier?: Record<string, string | number>;
 	sessionExecutorBindingDigest?: string;
 	sessionExecutorResourceFence?: number;
 }
@@ -14338,9 +14380,16 @@ function expectedRuntimeRequirements(): StoredRuntimeRequirements {
 		schemaVersion: 1,
 		provenance: CODEX_APP_SERVER_V2_PROVENANCE,
 		artifacts: codexRelease.artifacts,
-		lane: "private-callback",
-		barrier: nativeBarrierManifest,
+		lane: "official-model-only",
 	});
+}
+
+function retiredRuntimeRequirements(): StoredRuntimeRequirements {
+	return {
+		...expectedRuntimeRequirements(),
+		lane: "private-callback",
+		barrier: structuredClone(nativeBarrierManifest),
+	};
 }
 
 // Retain production's lazy startup and one process per Conversation; only the
@@ -15827,7 +15876,7 @@ type RuntimeRequirementMutation = [
 const runtimeRequirementMutations: RuntimeRequirementMutation[] = [
 	["missing legacy binding", () => undefined],
 	["schemaVersion", (binding) => ({ ...binding, schemaVersion: 2 })],
-	["lane", (binding) => ({ ...binding, lane: "upstream-only" })],
+	["lane", () => retiredRuntimeRequirements()],
 	...Object.keys(CODEX_APP_SERVER_V2_PROVENANCE).map(
 		(field): RuntimeRequirementMutation => [
 			`provenance.${field}`,
@@ -15867,6 +15916,7 @@ const runtimeRequirementMutations: RuntimeRequirementMutation[] = [
 		(field): RuntimeRequirementMutation => [
 			`barrier.${field}`,
 			(binding) => {
+				if (!binding.barrier) throw new Error("missing historical barrier");
 				binding.barrier[field] =
 					field === "schemaVersion"
 						? 2
@@ -15901,15 +15951,18 @@ describe("durable required runtime binding", () => {
 				});
 			else await first.execute(command);
 			await first.close();
-			const before = await readFile(path, "utf8");
-			const state = JSON.parse(before) as StoredCodexDriverState;
+			const state = JSON.parse(
+				await readFile(path, "utf8"),
+			) as StoredCodexDriverState;
 			const [operation] = Object.values(state.operations);
 			if (!operation?.nativeSessionRef)
 				throw new Error("missing private Session");
 			const ref = operation.nativeSessionRef;
-			expect(state.sessions[ref]?.requiredRuntime).toEqual(
-				expectedRuntimeRequirements(),
-			);
+			const session = state.sessions[ref];
+			if (!session) throw new Error("missing Session");
+			session.requiredRuntime = retiredRuntimeRequirements();
+			const before = `${JSON.stringify(state)}\n`;
+			await writeFile(path, before);
 			const authorize = vi.fn(async () => {});
 			const factory = vi.fn(async () => new TestCodexBridge());
 			const recovered = await RuntimeBindingDriver.openBound(
@@ -16084,7 +16137,7 @@ describe("durable required runtime binding", () => {
 					.map((event) => (event.payload as RuntimeOperationFactV2).phase),
 			).toEqual(phase === "intent" ? ["intent"] : ["intent", "started"]);
 			if (mismatch === "missing") delete session.requiredRuntime;
-			else session.requiredRuntime.lane = "upstream-only";
+			else session.requiredRuntime = retiredRuntimeRequirements();
 			await writeFile(path, `${JSON.stringify(state)}\n`);
 			authorize.mockClear();
 			const noNative = vi.fn(async () => new TestCodexBridge());
@@ -16238,9 +16291,9 @@ describe("durable required runtime binding", () => {
 		expect(opened).toHaveLength(2);
 		for (const options of opened) {
 			expect(options.provenance).toEqual(CODEX_APP_SERVER_V2_PROVENANCE);
-			expect(options.nativeBarrierRequired).toBe(true);
+			expect(options.nativeBarrierRequired).toBe(false);
 		}
-		expect(opened[1]?.nativeCallback).toBeTypeOf("function");
+		expect(opened[1]).not.toHaveProperty("nativeCallback");
 		await driver.close();
 		const before = await readFile(path, "utf8");
 		const recoveredFactory = vi.fn(async () => new TestCodexBridge());
@@ -16267,7 +16320,7 @@ describe("durable required runtime binding", () => {
 		),
 	)(
 		"keeps $phase facts readable but refuses native/model recovery for $field",
-		async ({ phase, mutate }) => {
+		async ({ phase, field, mutate }) => {
 			const path = join(await runtimeDirectory(), "driver.json");
 			let upstreamCalls = 0;
 			const endpoint = await listen(
@@ -16363,7 +16416,11 @@ describe("durable required runtime binding", () => {
 			const ref = operation.nativeSessionRef;
 			const session = state.sessions[ref];
 			if (!session) throw new Error("missing original binding");
-			const changed = mutate(expectedRuntimeRequirements());
+			const changed = mutate(
+				field.startsWith("barrier.")
+					? retiredRuntimeRequirements()
+					: expectedRuntimeRequirements(),
+			);
 			if (changed) session.requiredRuntime = changed;
 			else delete session.requiredRuntime;
 			await writeFile(path, `${JSON.stringify(state)}\n`);
@@ -16487,7 +16544,7 @@ describe("durable required runtime binding", () => {
 		) as StoredCodexDriverState;
 		const session = state.sessions[accepted.nativeSessionRef];
 		if (!session?.requiredRuntime) throw new Error("missing pinned binding");
-		session.requiredRuntime.lane = "upstream-only";
+		session.requiredRuntime = retiredRuntimeRequirements();
 		await writeFile(path, `${JSON.stringify(state)}\n`);
 		const before = await readFile(path, "utf8");
 		const factory = vi.fn(async () => new TestCodexBridge());
@@ -16573,7 +16630,7 @@ describe("durable required runtime binding", () => {
 						];
 						if (!session?.requiredRuntime)
 							throw new Error("missing pinned binding");
-						session.requiredRuntime.lane = "upstream-only";
+						session.requiredRuntime = retiredRuntimeRequirements();
 						return result;
 					});
 				});
@@ -18266,9 +18323,9 @@ describe("installed Codex Skill complete discovery (controlled behavior only)", 
 		await writeFile(join(base, "sha256"), "c".repeat(64));
 		executorFilesystem.deploymentRoot = root;
 		try {
-			await expect(
-				f.driver.discoverNativeSkills(f.read),
-			).resolves.toMatchObject({ capabilities: [] });
+			await expect(f.driver.discoverNativeSkills(f.read)).rejects.toMatchObject(
+				{ code: "RUNTIME_SKILL_SOURCE_CONFLICT" },
+			);
 			expect(
 				f.bridge.requests.filter(
 					({ method }) => method === "skills/extraRoots/set",
@@ -18711,6 +18768,109 @@ describe("installed Codex Skill complete discovery (controlled behavior only)", 
 			expect(invoked).toEqual(discovered);
 		},
 	);
+
+	it("rejects Applied Skill body drift even when Codex reports the same metadata", async () => {
+		const directory = await runtimeDirectory();
+		const root = await realpath(directory);
+		const name = "hub-skill";
+		const targetPath = `.agents/skills/${name}`;
+		const parent = join(root, targetPath);
+		const path = join(parent, "SKILL.md");
+		const body = "# Expected Skill\n";
+		const packageDigest = "d".repeat(64);
+		const skillDirectory = createFilesystemRuntimeSkillDirectoryV1({
+			root,
+			agentId: "agent-1",
+			agentVersion: "version-1",
+			generationId: "f".repeat(64),
+			projections: [
+				{
+					schemaVersion: 1,
+					agentId: "agent-1",
+					agentVersion: "version-1",
+					skillVersion: {
+						schemaVersion: 1,
+						skillId: "skill-1",
+						skillVersionId: "skill-version-1",
+						provider: "skillhub",
+						version: "1.0.0",
+						packageObjectVersion: "object-1",
+						packageDigest,
+						manifestDigest: "e".repeat(64),
+						signatureDigest: "a".repeat(64),
+					},
+					manifest: {
+						schemaVersion: 1,
+						name,
+						version: "1.0.0",
+						entryPath: "SKILL.md",
+						files: [
+							{
+								path: "SKILL.md",
+								sizeBytes: Buffer.byteLength(body),
+								sha256: createHash("sha256").update(body).digest("hex"),
+							},
+						],
+						packageDigest,
+					},
+					targetPath,
+					readOnly: true,
+					grant: {
+						schemaVersion: 1,
+						tools: [],
+						connections: [],
+						fileRoots: [],
+						networkOrigins: [],
+						scripts: false,
+					},
+				},
+			],
+		});
+		const f = await skillDiscoveryFixture(undefined, {
+			skillDirectory,
+			installedSkill: undefined,
+		});
+		const folders = [parent, dirname(parent), join(root, ".agents"), root];
+		await mkdir(parent, { recursive: true });
+		await writeFile(path, body, { mode: 0o444 });
+		for (const folder of folders) await chmod(folder, 0o555);
+		f.bridge.result = {
+			data: [
+				{
+					cwd: join(f.directory, "actual-spawn-workspace"),
+					errors: [],
+					skills: [
+						{
+							name,
+							description: "verified hub skill",
+							path: `/opt/agent-infra-skill-hub/${targetPath}/SKILL.md`,
+							scope: "project",
+							enabled: true,
+							pluginId: null,
+						},
+					],
+				},
+			],
+		};
+		try {
+			await expect(
+				f.driver.readNativeMetadataV1("skills", f.read),
+			).resolves.toMatchObject({
+				capabilities: [{ name }],
+			});
+			await chmod(path, 0o644);
+			await writeFile(path, body.replace("Expected", "Tampered"));
+			await chmod(path, 0o444);
+			await expect(
+				f.driver.readNativeMetadataV1("skills", f.read),
+			).rejects.toMatchObject({
+				code: "RUNTIME_SKILL_DIRECTORY_UNAVAILABLE",
+			});
+		} finally {
+			for (const folder of folders) await chmod(folder, 0o755);
+			await chmod(path, 0o644);
+		}
+	});
 
 	it("merges fixed and Hub roots and rejects same-name overlap", async () => {
 		const hubEntry = {

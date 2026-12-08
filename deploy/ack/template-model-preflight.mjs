@@ -13,6 +13,7 @@ import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { isIP } from "node:net";
 import { isAbsolute, join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CODEX_SESSION_EXECUTOR_ATTESTATION_ENV, CODEX_SESSION_EXECUTOR_BINDING_ENV, codexSessionExecutorAttestationV1, createCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
 import { acsPodMetadataV1, observedComputeInstanceIdV1, validateSessionRuntimePlacementV1, withoutAcsStorageDefaultV1, workloadResourceConfigurationHashV1, validateCodexSessionExecutorResourcePolicyV1, validateWorkloadControlResourcesV1, sessionSandboxResourceCostsV1, resourceQuantityEqualsV1, workloadResourcesEqualV1, workloadControlResourcesEqualV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
@@ -29,6 +30,7 @@ import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-r
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
 
 const runner = join(import.meta.dirname, "template-model-preflight-runner.mts");
+const preflightLoopback = "127.0.0.1";
 export { productionPreflightProtocolVersion } from "./production-template-measurement.ts";
 const templates = new Set(["codex", "claude", "opencode", "pi"]);
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
@@ -215,6 +217,8 @@ export function validateTemplatePreflightJob(value) {
 			value.imageReference.split("@")[0] !== "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex"))
 			throw new Error("EXECUTOR_CAPACITY_IMAGE_INVALID");
 	}
+	if (value.driver === "codex" && value.transport === undefined && value.resourceProfileRef === undefined)
+		throw new Error("CODEX_NATIVE_RESOURCE_PROFILE_REQUIRED");
 	if (value.resourceProfileRef !== undefined) {
 		if (typeof value.resourceProfileRef !== "string" || !value.resourceProfileRef || typeof value.storageSize !== "string" || typeof value.storageClassName !== "string" || !/^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/.test(value.storageClassName)) throw new Error("CAPACITY_INPUT_INVALID");
 		const resources = controlResources(value);
@@ -588,14 +592,16 @@ export function preflightNetworkEgress(job) {
 	}), ...job.dnsEgress.map((destination) => ({ to: [dnsPeer(destination)], ports: [{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }] }))];
 }
 
-async function waitForPort(port, child, failed = () => child.exitCode !== null || child.signalCode !== null) {
+async function waitForPort(port, state) {
 	const deadline = Date.now() + 30_000;
 	while (Date.now() < deadline) {
-		if (failed()) throw new Error("PORT_FORWARD_FAILED");
-		try {
-			const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1_000) });
-			if (response.status === 200) return;
-		} catch {}
+		if (state.failed) throw new Error("PORT_FORWARD_FAILED");
+		if (state.bound) {
+			try {
+				const response = await fetch(`http://${preflightLoopback}:${port}/healthz`, { signal: AbortSignal.timeout(1_000) });
+				if (response.status === 200 && !state.failed) return;
+			} catch {}
+		}
 		await new Promise((resolve) => setTimeout(resolve, 250));
 	}
 	throw new Error("PORT_FORWARD_TIMEOUT");
@@ -622,6 +628,8 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 		assert.equal(owner, qualificationScope.approved.owner, "PREFLIGHT_OWNER_INVALID");
 	}
 	const name = qualificationScope?.name ?? (usesExecutor(job) ? `sandbox-preflight-${owner}` : `ack-preflight-${job.templateId}-${owner.slice(0, 8)}`);
+	const validationAgentId = `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`;
+	const validationScope = `${validationAgentId}:${name}`;
 	const secretName = name;
 	const pod = {
 		apiVersion: "v1",
@@ -651,7 +659,7 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 					{ name: "AGENT_INFRA_RUNTIME_DATA_DIR", value: "/var/lib/agent-runtime" },
 					{ name: "AGENT_INFRA_RUNTIME_DRIVER", value: job.driver },
 					...(job.transport ? [{ name: "AGENT_INFRA_RUNTIME_TRANSPORT", value: job.transport }] : []),
-					{ name: "AGENT_INFRA_RUNTIME_AGENT_ID", value: `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}` },
+					{ name: "AGENT_INFRA_RUNTIME_AGENT_ID", value: validationAgentId },
 					{ name: "AGENT_INFRA_RUNTIME_WORKER_ID", value: "ack-template-validator" },
 					{ name: "AGENT_INFRA_RUNTIME_GRANT_ISSUER", value: "ack-template-validation" },
 					{ name: "AGENT_INFRA_RUNTIME_GRANT_KEY_ID", value: "ack-validation-v1" },
@@ -659,13 +667,18 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 					{ name: "AGENT_INFRA_RUNTIME_MODEL_CONFIG", value: modelConfig },
 					{ name: "AGENT_INFRA_RUNTIME_ISOLATION_MODE", value: "container-boundary" },
 					{ name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED", value: "worker-v1" },
-					{ name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE", value: name },
+					{ name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE", value: validationScope },
 					{ name: "AGENT_INFRA_RUNTIME_SERVICE_TOKEN", valueFrom: { secretKeyRef: { name: secretName, key: "service-token" } } },
 					{ name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION", valueFrom: { secretKeyRef: { name: secretName, key: "attestation" } } },
 				],
 				volumeMounts: [{ name: "data", mountPath: "/var/lib/agent-runtime" }, { name: "tmp", mountPath: "/tmp" }],
 			}],
-			volumes: [{ name: "data", emptyDir: {} }, { name: "tmp", emptyDir: {} }],
+			volumes: [{ name: "data", emptyDir: {} }, {
+				name: "tmp",
+				emptyDir: job.driver === "codex" && job.transport === undefined
+					? { medium: "Memory", sizeLimit: "128Mi" }
+					: {},
+			}],
 		},
 	};
 
@@ -742,7 +755,7 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 		}
 		addPiCompanion(pod.spec,"data",controlResources(job),job.templateId,job.companionCpuLimitPercent);
 	} else if (!binding) {
-		attestation = containerBoundaryAttestationV1(serviceToken, name);
+		attestation = containerBoundaryAttestationV1(serviceToken, validationScope);
 	}
 	if (job.transport && job.placement?.nodeSelector?.type === "virtual-kubelet" && !job.sessionRuntimePlacement) {
 		const imageCacheAnnotations = job.imageCacheId === undefined ? {} : {
@@ -1143,16 +1156,25 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const actualModuleHash = run([...kubeArgs, "exec", name, "-c", "runtime", "--", "node", "-e", "console.log(require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync('/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs')).digest('hex'))"]).trim();
 		const port = preflightLocalPort();
 		const startPortForward = async () => {
-			const next = spawn("kubectl", [...kubeArgs, "port-forward", `pod/${name}`, `${port}:3003`], { stdio: ["ignore", "pipe", "pipe"] });
-			const state = { child: next, failed: false };
+			const next = spawn("kubectl", [...kubeArgs, "port-forward", "--address", preflightLoopback, `pod/${name}`, `${port}:3003`], { stdio: ["ignore", "pipe", "pipe"] });
+			const state = { child: next, bound: false, failed: false };
 			next.once("error", () => { state.failed = true; });
 			next.once("exit", () => { state.failed = true; });
+			next.stderr.resume();
+			// A healthy response before kubectl binds could come from an unrelated listener.
+			const output = createInterface({ input: next.stdout });
+			output.on("line", (line) => {
+				if (line === `Forwarding from ${preflightLoopback}:${port} -> 3003`) state.bound = true;
+			});
 			try {
-				await waitForPort(port, next, () => state.failed);
+				await waitForPort(port, state);
 				return state;
 			} catch (error) {
 				next.kill("SIGTERM");
 				throw error;
+			} finally {
+				output.close();
+				next.stdout.resume();
 			}
 		};
 		if (recoveryActiveImage !== undefined)
@@ -1163,7 +1185,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			templateId: job.templateId, driver: job.driver, protocol: job.protocol,
 			operatorApprovalRef: job.operatorApprovalRef, worktree: job.worktree, sourceCommit: job.sourceCommit,
 			containerName: name, imageReference: job.imageReference, imageDigest: job.imageDigest,
-			runtimeBaseUrl: `http://127.0.0.1:${port}/`, agentId: `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`,
+			runtimeBaseUrl: `http://${preflightLoopback}:${port}/`, agentId: `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`,
 			approvedRelayOrigin: job.approvedRelayOrigin, modelId: job.modelId, modelOptionId: job.modelOptionId,
 			reasoningLevel: job.reasoningLevel, runtimeConfigVersion: job.runtimeConfigVersion,
 			configurationRevision: job.configurationRevision, grantIssuer: "ack-template-validation",
@@ -1204,7 +1226,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				const readReceiver = () => JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 				await runProtectedTemplateRuntime({
 					generatedJob, privateKey, measurement: protectedMeasurement, podUid, podName: name,
-					conversationId: binding?.conversationId ?? (job.transport === "paseo-sdk-pod" ? name : undefined),
+					conversationId: binding?.conversationId ?? (job.transport === "paseo-sdk-pod" || job.driver === "codex" ? name : undefined),
 					authorizationSha256: protectedRuntimeAuthorization({
 						podUid, podName: name, secretUid: owned.get("Secret"), publicKey, configuration: modelConfig,
 						dataDirectory: runnerJob.runtimeDataDirectory ?? "/var/lib/agent-runtime",

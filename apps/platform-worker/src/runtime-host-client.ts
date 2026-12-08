@@ -242,7 +242,6 @@ export interface WorkerExecutionKeyReaderV4 {
 
 export interface WorkerRuntimeHostClientOptionsV4
 	extends WorkerRuntimeHostClientOptionsV1 {
-	readonly assertCoreAdmissionSendMargin?: () => void;
 	readonly verifyGrant: (
 		grant: RuntimeBusinessRequestV4["grant"],
 	) => RuntimeBusinessGrantClaimsV4;
@@ -551,7 +550,6 @@ async function post(
 	traceId: string,
 	body: unknown,
 	signal?: AbortSignal,
-	beforeSend?: () => void,
 ) {
 	const readsOriginalCommand =
 		url.pathname.endsWith("/internal/runtime/v6/native-capability") ||
@@ -564,7 +562,6 @@ async function post(
 				runtimeNativeCommandRefusalHeader.value,
 		};
 	}
-	beforeSend?.();
 	let response: Response;
 	try {
 		response = await fetcher(url, init);
@@ -1747,7 +1744,6 @@ export function createWorkerRuntimeHostClientV4(
 				request.traceId,
 				transport,
 				signal,
-				options.assertCoreAdmissionSendMargin,
 			);
 			try {
 				const result = RuntimeOperationResponseV4Schema.parse(
@@ -1881,7 +1877,6 @@ export function createWorkerRuntimeHostClientV4(
 				request.traceId,
 				transport,
 				signal,
-				options.assertCoreAdmissionSendMargin,
 			);
 			try {
 				const result = RuntimeOperationResponseV5Schema.parse(
@@ -2038,7 +2033,6 @@ export function createWorkerRuntimeHostClientV4(
 					request.traceId,
 					transport,
 					signal,
-					options.assertCoreAdmissionSendMargin,
 				);
 				const result = RuntimeRestoreExecutionKeyResponseV4Schema.parse(
 					JSON.parse(await boundedResponseText(response)),
@@ -2177,7 +2171,6 @@ export function createWorkerRuntimeHostClientV4(
 					request.traceId,
 					transport,
 					signal,
-					options.assertCoreAdmissionSendMargin,
 				);
 				const result = RuntimeRestoreExecutionKeyResponseV5Schema.parse(
 					JSON.parse(await boundedResponseText(response)),
@@ -2205,7 +2198,6 @@ export function createWorkerRuntimeHostClientV4(
 				parsed.data.traceId,
 				parsed.data,
 				signal,
-				options.assertCoreAdmissionSendMargin,
 			);
 			try {
 				const replay = validateRuntimeReplayResponseV4(
@@ -2251,7 +2243,6 @@ export function createWorkerRuntimeHostClientV4(
 				parsed.data.traceId,
 				parsed.data,
 				signal,
-				options.assertCoreAdmissionSendMargin,
 			);
 			try {
 				const ack = RuntimeEventAckResponseV4Schema.parse(

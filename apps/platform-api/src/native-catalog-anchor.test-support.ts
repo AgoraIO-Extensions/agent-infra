@@ -22,8 +22,14 @@ import { createRuntimeNativeMetadataScopeResolverV1 } from "./runtime-native-met
 export async function readCatalogAnchorFixture(input: {
 	query: Pick<
 		PostgresConversationQueryV1,
-		"readNativeMetadataObjectScopeV1" | "readNativeMetadataRuntimeTargetScopeV1"
-	>;
+		"readNativeMetadataObjectScopeV1"
+	> & {
+		readNativeMetadataRuntimeTargetScopeV1(
+			request: Parameters<
+				PostgresConversationQueryV1["readNativeMetadataRuntimeTargetScopeV1"]
+			>[0],
+		): Promise<{ readonly originalHostScopeRef: string } | undefined>;
+	};
 	host: Pick<
 		RuntimeHost,
 		"readNativeMetadataV1" | "resolveNativeMetadataSessionRef"
@@ -151,7 +157,7 @@ export async function readCatalogAnchorFixture(input: {
 	try {
 		return await app.fetch(
 			new Request(
-				`http://anchor.invalid/api/v2/conversations/${input.conversationId}/executions/${input.executionId}/native-metadata?selector=${input.selector}${input.selector === "commands" ? "&projectionVersion=2" : ""}`,
+				`http://anchor.invalid/api/v2/conversations/${input.conversationId}/executions/${input.executionId}/native-metadata?selector=${input.selector}${input.selector === "commands" ? "&projectionVersion=2&includeDiscoveredCommands=true" : ""}`,
 			),
 		);
 	} finally {

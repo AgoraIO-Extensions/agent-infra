@@ -82,6 +82,7 @@ import {
 	readRuntimeModelConfigurationV3,
 } from "../../agent-runtime-host/src/configuration.js";
 import { createRuntimeConnectionConsumerSnapshotV1 } from "./connection-consumer-projection.js";
+import { containerBoundaryAttestationV1 } from "./container-boundary-attestation.js";
 import {
 	createProductionConversationRuntimeResolverV2,
 	createProductionSessionSandboxReceiverV1,
@@ -106,7 +107,9 @@ import {
 import { readInstalledWorkerTemplateReleaseV1 } from "./single-agent-template-binding.js";
 import { runtimeV4Harness } from "./test-support/runtime-v4.js";
 import {
+	sessionSandboxDeploymentTokenFixture,
 	sessionSandboxModelProjectionFixture,
+	sessionSandboxRuntimeAuthFixture,
 	sessionSandboxTemplateBindingFixture,
 } from "./test-support/session-sandbox-v4.js";
 import { WorkloadDeploymentErrorV1 } from "./workload-deployment.js";
@@ -119,6 +122,7 @@ import {
 	drainReadinessMaxAgeMs,
 	isWorkloadExecutionCapacityCurrentV1,
 	resolveWorkloadExecutionCapacityV1,
+	sessionRecoveryConversationAdmissionsV1,
 	type WorkloadRuntimeOptionsV1,
 	workloadResourceConfigurationHashV1,
 } from "./workload-runtime.js";
@@ -813,6 +817,16 @@ function cleanupSecrets(
 	};
 }
 
+// The standard Agent candidate provides signed readiness and lifecycle management.
+const codexAgentReadinessBoundary = {
+	policy: {
+		...workloadTestPolicy,
+		codexContainerBoundaryEnabled: true,
+		runtimeAuth: sessionSandboxRuntimeAuthFixture,
+	},
+	containerBoundaryServiceToken: sessionSandboxDeploymentTokenFixture,
+};
+
 async function readySecretRecoveryFixture(model = false, keyless = false) {
 	const record = pendingSecretRecord(
 		model && !keyless
@@ -844,6 +858,7 @@ async function readySecretRecoveryFixture(model = false, keyless = false) {
 		: undefined;
 	const f = fixture(
 		{
+			...(model ? codexAgentReadinessBoundary : {}),
 			decryptor: { decrypt },
 			...(keyless ? { runtimeModelVersion: 4 as const } : {}),
 			...(model
@@ -919,6 +934,22 @@ it("creates a healthy standard template Agent with no Agent data PVC", async () 
 	expect(
 		await f.client.read("PersistentVolumeClaim", `${name}-data`),
 	).toBeNull();
+	const workload = await f.client.read<V1StatefulSet>("StatefulSet", name);
+	expect(workload?.spec?.template.spec?.containers[0]?.env).toEqual(
+		expect.arrayContaining([
+			{
+				name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE",
+				value: f.management.agentId,
+			},
+			{
+				name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION",
+				value: containerBoundaryAttestationV1(
+					sessionSandboxDeploymentTokenFixture,
+					f.management.agentId,
+				),
+			},
+		]),
+	);
 	expect(f.state?.phase).toBe("ready");
 });
 
@@ -1714,6 +1745,7 @@ describe("assembled Workload Runtime contracts", () => {
 			const validate = vi.fn();
 			const f = fixture(
 				{
+					...codexAgentReadinessBoundary,
 					runtimeModelVersion: 4,
 					modelCatalog: createDeploymentModelCatalogAdapterV1({
 						load: async () => catalog,
@@ -1816,6 +1848,9 @@ describe("assembled Workload Runtime contracts", () => {
 			const secrets = cleanupSecrets(secretCleanupStore(record));
 			const f = fixture(
 				{
+					...(protocol === "openai-responses-v1"
+						? codexAgentReadinessBoundary
+						: {}),
 					templateModelBindings: [
 						{
 							templateId: "template-a",
@@ -1910,6 +1945,7 @@ describe("assembled Workload Runtime contracts", () => {
 			const secrets = cleanupSecrets(secretCleanupStore(record));
 			const f = fixture(
 				{
+					...codexAgentReadinessBoundary,
 					modelCatalog: createFakeModelCatalogAdapterV1(catalogFixture()),
 					modelAccess: createFakeModelAccessValidatorV1([
 						{
@@ -2165,7 +2201,7 @@ describe("assembled Workload Runtime contracts", () => {
 		}
 	});
 	it.each(["codex", "claude", "acp", "pi"] as const)(
-		"projects two options with the same model into isolated endpoint and credential bindings consumed by %s Runtime",
+		"projects two options with the same model into isolated endpoint and credential bindings consumed by the %s configuration reader",
 		async (driver) => {
 			const configuration = standardModelConfiguration();
 			const model = configuration.modelConfiguration;
@@ -2213,6 +2249,7 @@ describe("assembled Workload Runtime contracts", () => {
 			let unavailableOnce = true;
 			const f = fixture(
 				{
+					...(driver === "codex" ? codexAgentReadinessBoundary : {}),
 					templateModelBindings: [
 						{
 							templateId: "template-a",
@@ -2281,6 +2318,21 @@ describe("assembled Workload Runtime contracts", () => {
 				workloadResourceNameV1("agent-a"),
 			);
 			assert(workload?.spec?.template.spec?.containers[0]);
+			if (driver === "codex") {
+				const { name, key } =
+					sessionSandboxRuntimeAuthFixture.serviceTokenSecret;
+				const transportSecret: V1Secret = {
+					apiVersion: "v1",
+					kind: "Secret",
+					metadata: { name, namespace: f.options.policy.namespace },
+					data: {
+						[key]: Buffer.from(sessionSandboxDeploymentTokenFixture).toString(
+							"base64",
+						),
+					},
+				};
+				f.seed(transportSecret);
+			}
 			const environment: NodeJS.ProcessEnv = {};
 			for (const entry of workload.spec.template.spec.containers[0].env ?? []) {
 				const ref = entry.valueFrom?.secretKeyRef;
@@ -5640,7 +5692,8 @@ describe("full-key execution capacity", () => {
 		) => {
 			const worker = fixture(
 				{
-					policy: acsPolicy,
+					...codexAgentReadinessBoundary,
+					policy: { ...codexAgentReadinessBoundary.policy, ...acsPolicy },
 					runtimeModelVersion: 4,
 					templateModelBindings: bindings,
 					modelCatalog: createFakeModelCatalogAdapterV1(catalog),
@@ -5757,6 +5810,19 @@ describe("full-key execution capacity", () => {
 		expect(() =>
 			resolveWorkloadExecutionCapacityV1(f.options, capacity.imageDigest),
 		).toThrow("ambiguous");
+		expect(
+			sessionRecoveryConversationAdmissionsV1({
+				...f.options,
+				templateModelBindings: [
+					{
+						templateId: "codex",
+						imageDigest: capacity.imageDigest,
+						driver: "codex",
+						protocol: "openai-responses-v1",
+					},
+				],
+			}),
+		).toEqual({ defaults: [], scoped: {} });
 		await f.tick(4);
 		expect(f.state?.phase).toBe("failed");
 		expect(f.state?.candidate.executionCapacity).toBeUndefined();
@@ -6736,6 +6802,7 @@ it.each([
 		const f = fixture({
 			policy: {
 				...workloadTestPolicy,
+				codexContainerBoundaryEnabled: true,
 				connectionConsumerSnapshot:
 					change === "unconfigured" ? undefined : snapshot,
 				connectionInstallationRevision:
@@ -6844,6 +6911,32 @@ it.each([
 		await receive(claim, new AbortController().signal);
 		const pod = await f.client.read<V1Pod>("Pod", sandbox.resourceName);
 		if (!pod?.metadata || !pod.spec) throw new Error("Expected Session Pod");
+		const environment = pod.spec.containers.find(
+			({ name }) => name === "runtime",
+		)?.env;
+		const scope = `${sandbox.agentId}:${sandbox.sessionId}`;
+		expect(environment).toContainEqual({
+			name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE",
+			value: scope,
+		});
+		const reference = environment?.find(
+			({ name }) =>
+				name === "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION",
+		)?.valueFrom?.secretKeyRef;
+		assert(reference?.name);
+		const attestation = await f.client.read<V1Secret>("Secret", reference.name);
+		expect(attestation?.data?.[reference.key]).toBe(
+			Buffer.from(
+				containerBoundaryAttestationV1(
+					sessionSandboxServiceTokenV1(
+						"synthetic-transport",
+						policy.namespace,
+						sandbox.sandboxId,
+					),
+					scope,
+				),
+			).toString("base64"),
+		);
 		pod.status = {
 			phase: "Running",
 			conditions: [{ type: "Ready", status: "True" }],

@@ -3,7 +3,6 @@ import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 const defaultBwrap = process.env.BWRAP_BIN ?? "bwrap";
-const defaultSetpriv = process.env.SETPRIV_BIN ?? "setpriv";
 
 const failure = (code, details = {}) => ({
 	status: "failed",
@@ -36,7 +35,6 @@ function run(binary, args, spawn = spawnSync) {
 export function diagnoseNativeSandbox({
 	platform = process.platform,
 	bwrap = defaultBwrap,
-	setpriv = defaultSetpriv,
 	spawn = spawnSync,
 } = {}) {
 	if (platform !== "linux")
@@ -84,24 +82,11 @@ export function diagnoseNativeSandbox({
 		);
 	}
 
-	const landlockProbe = run(
-		setpriv,
-		["--no-new-privs", "--landlock-access", "fs:ioctl-dev", "--", "/bin/true"],
-		spawn,
-	);
-	if (landlockProbe.error?.code === "ENOENT")
-		return failure("NATIVE_SANDBOX_SETPRIV_MISSING", { binary: setpriv });
-	if (landlockProbe.status !== 0)
-		return failure("NATIVE_SANDBOX_LANDLOCK_UNAVAILABLE", {
-			binary: setpriv,
-			exitCode: landlockProbe.status,
-		});
 
 	return {
 		status: "passed",
 		code: "NATIVE_SANDBOX_PREREQUISITES_READY",
 		bwrap,
-		setpriv,
 	};
 }
 
