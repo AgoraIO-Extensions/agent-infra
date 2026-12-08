@@ -28,6 +28,7 @@ const artifactRelativePaths = [
 	"packages/contracts/artifacts/json-schema/runtime.v5.schema.json",
 	"packages/contracts/artifacts/json-schema/runtime.v6.schema.json",
 	"packages/contracts/artifacts/json-schema/runtime-readiness.v1.schema.json",
+	"packages/contracts/artifacts/json-schema/runtime-readiness.v2.schema.json",
 	"packages/contracts/artifacts/openapi/common.v1.openapi.json",
 	"packages/contracts/artifacts/openapi/browser-capability.v1.openapi.json",
 	"packages/contracts/artifacts/openapi/pilot-browser.v1.openapi.json",
@@ -41,8 +42,10 @@ const artifactRelativePaths = [
 	"packages/contracts/artifacts/openapi/runtime-host.v5.openapi.json",
 	"packages/contracts/artifacts/openapi/runtime-host.v6.openapi.json",
 	"packages/contracts/artifacts/openapi/runtime-readiness.v1.openapi.json",
+	"packages/contracts/artifacts/openapi/runtime-readiness.v2.openapi.json",
 	"packages/contracts/artifacts/openapi/standard-template-release.v1.openapi.json",
 	"packages/contracts/artifacts/openapi/standard-template-release.v2.openapi.json",
+	"packages/contracts/artifacts/openapi/session-compute-recovery.v1.openapi.json",
 ];
 const gitArtifactMaxBufferBytes = 16 * 1024 * 1024;
 
@@ -4500,6 +4503,29 @@ function isNativeMetadataAndCapabilityOpenApiAddition(previous, current) {
 	);
 }
 
+// #5329 adds a terminal reason using the existing public protocol error schema.
+function normalizeNativeMetadataRefusalOpenApiAddition(previous, current) {
+	const path =
+		"/api/v2/conversations/{conversationId}/executions/{executionId}/native-metadata";
+	const status = "409";
+	const response = current.paths?.[path]?.get?.responses?.[status];
+	if (
+		previous.paths?.[path]?.get?.responses?.[status] !== undefined ||
+		!sameValue(response, {
+			content: {
+				"application/json": {
+					schema: { $ref: "#/components/schemas/PilotProtocolErrorV1" },
+				},
+			},
+			description: "Original Session or projection is unavailable",
+		})
+	)
+		return current;
+	const normalized = structuredClone(current);
+	delete normalized.paths[path].get.responses[status];
+	return normalized;
+}
+
 // #4517: only clients opting in to the bounded display rows receive them.
 function stripNegotiatedCommandDiscovery(document, previous) {
 	const path =
@@ -6384,28 +6410,28 @@ function isRuntimeSkillReadGrantCommandOpenApiAddition(previous, current) {
 	return sameValue(previous, normalized);
 }
 
-// #4405 adds the isolated Core admission endpoint to the readiness document.
-function isCorePodAdmissionOpenApiAddition(previous, current) {
+// #5290 permits removal of exactly the retired Core Native endpoint and scheme.
+function isRetiredCoreEndpointRemoval(previous, current) {
 	const path = "/internal/runtime/v1/core-pod-admission";
 	const scheme = "CorePodChallengeBearer";
-	const operation = current.paths?.[path];
+	const operation = previous.paths?.[path];
 	if (
-		previous.info?.title !== "Agent Infra Workload Readiness Contract" ||
-		previous.paths?.[path] !== undefined ||
-		previous.components?.securitySchemes?.[scheme] !== undefined ||
+		current.info?.title !== "Agent Infra Workload Readiness Contract" ||
+		current.paths?.[path] !== undefined ||
+		current.components?.securitySchemes?.[scheme] !== undefined ||
 		operation === undefined ||
 		createHash("sha256").update(JSON.stringify(operation)).digest("hex") !==
 			"1cf27d60696ceb7b7a5a70ba4f33cde025dc31bc11ab030c379d035bb63a98f4" ||
-		!sameValue(current.components?.securitySchemes?.[scheme], {
+		!sameValue(previous.components?.securitySchemes?.[scheme], {
 			scheme: "bearer",
 			type: "http",
 		})
 	)
 		return false;
-	const normalized = structuredClone(current);
+	const normalized = structuredClone(previous);
 	delete normalized.paths[path];
 	delete normalized.components.securitySchemes[scheme];
-	return sameValue(previous, normalized);
+	return sameValue(current, normalized);
 }
 
 // #4629 adds the same optional release scope to the readiness request, claims and response.
@@ -8602,6 +8628,23 @@ function normalizeConversationArchive4266(document) {
 	return { document: copy, found, leaves, invalid };
 }
 
+// #5286 adds only the authenticated, versioned archive recovery route.
+function normalizeArchiveRecovery5286(document) {
+	const path =
+		"/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery";
+	const operation = document.paths?.[path];
+	if (operation === undefined) return { document, found: false };
+	const invalid =
+		document.openapi !== "3.1.0" ||
+		document.info?.title !== "Agent Infra Pilot Browser Audit API" ||
+		document.info.version !== "2.0.0" ||
+		createHash("sha256").update(JSON.stringify(operation)).digest("hex") !==
+			"8f7541d1564bd6b3bb646aa53078fa4edf2fb4022a0f28e3c042bcaebbe17d57";
+	const paths = { ...document.paths };
+	delete paths[path];
+	return { document: { ...document, paths }, found: true, invalid };
+}
+
 // #4515/#4518 adds only the authenticated lookup of the original V3 request.
 function normalizeNativeCapabilityLookupAddition(previous, current) {
 	const path =
@@ -8869,6 +8912,16 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 		}
 		if (isDeepStrictEqual(originalPrevious, priorSurface)) return [];
 		return ["changed single-Agent template release OpenAPI contract"];
+	}
+	for (const normalize of [normalizeArchiveRecovery5286]) {
+		const before = normalize(originalPrevious);
+		const after = normalize(originalCurrent);
+		if (before.invalid || after.invalid || (before.found && !after.found))
+			return [
+				"removed or changed published original Turn archive recovery contract",
+			];
+		if (after.found)
+			return findBreakingChanges(before.document, after.document);
 	}
 	const nativeLookup = normalizeNativeCapabilityLookupAddition(
 		originalPrevious,
@@ -9229,6 +9282,7 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 	if (previous.openapi !== undefined) {
 		if (isRuntimeNativeCapabilityV3CommandExtension(previous, current))
 			return [];
+		current = normalizeNativeMetadataRefusalOpenApiAddition(previous, current);
 		if (stripNegotiatedCommandDiscovery(previous) === previous)
 			current = stripNegotiatedCommandDiscovery(current, previous);
 		previous = normalizeRuntimeConnectionAssociationOpenApiAddition(previous);
@@ -9329,7 +9383,7 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 			!isRuntimeSkillCapabilityOpenApiAddition(previous, current) &&
 			!isRuntimeSkillHostReadOpenApiAddition(previous, current) &&
 			!isRuntimeSkillReadGrantCommandOpenApiAddition(previous, current) &&
-			!isCorePodAdmissionOpenApiAddition(previous, current) &&
+			!isRetiredCoreEndpointRemoval(previous, current) &&
 			!isRuntimeBrowserEvidenceOpenApiAddition(previous, current) &&
 			!isBrowserReleaseReadinessAddition(previous, current) &&
 			!isRuntimeBrowserOperationFactOpenApiAddition(previous, current) &&
@@ -9555,10 +9609,12 @@ function prepareMergeBaseArtifacts() {
 	const objects = [...new Set(listMergeBaseArtifacts(mergeBase).values())];
 	const missing = missingContractBlobs(objects);
 	if (missing.length > 0) {
-		// Fetch only the baseline blobs needed by the same comparison below.
+		// Fetch the exact blob IDs without commit reachability negotiation, as promisor fetch does.
 		execFileSync(
 			"git",
 			[
+				"-c",
+				"fetch.negotiationAlgorithm=noop",
 				"fetch",
 				"--quiet",
 				"--no-tags",

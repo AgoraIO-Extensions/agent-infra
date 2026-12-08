@@ -73,6 +73,7 @@ import {
 	pilotTaskSchemasV1,
 	runtimeEvidenceOpenApiPathsV1,
 	runtimeEvidenceSchemasV1,
+	sessionComputeRecoveryOpenApiPathsV1,
 	skillHubAgentBindingOpenApiPathsV1,
 	skillHubAgentBindingSchemasV1,
 	skillHubImportOpenApiPathsV1,
@@ -169,8 +170,12 @@ import {
 	sessionVolumePodUidHeader,
 	sessionVolumeUsagePath,
 	WorkloadReadinessRequestV1Schema,
+	WorkloadReadinessRequestV2Schema,
 	WorkloadReadinessResponseV1Schema,
+	WorkloadReadinessResponseV2Schema,
 	WorkloadReadinessV1SchemaDefinitions,
+	WorkloadReadinessV2SchemaDefinitions,
+	workloadReadinessV2Path,
 } from "./runtime/index.ts";
 import {
 	ConnectionInstallationV1SchemaDefinitions,
@@ -244,6 +249,10 @@ const artifactPaths = {
 		artifactRoot,
 		"openapi/standard-template-release.v1.openapi.json",
 	),
+	sessionComputeRecoveryOpenapiV1: resolve(
+		artifactRoot,
+		"openapi/session-compute-recovery.v1.openapi.json",
+	),
 	templatePublicationOpenapiV1: resolve(
 		artifactRoot,
 		"openapi/template-publication.v1.openapi.json",
@@ -295,6 +304,14 @@ const artifactPaths = {
 	readinessOpenapi: resolve(
 		artifactRoot,
 		"openapi/runtime-readiness.v1.openapi.json",
+	),
+	readinessV2JsonSchema: resolve(
+		artifactRoot,
+		"json-schema/runtime-readiness.v2.schema.json",
+	),
+	readinessV2Openapi: resolve(
+		artifactRoot,
+		"openapi/runtime-readiness.v2.openapi.json",
 	),
 	fileJsonSchema: resolve(artifactRoot, "json-schema/files.v1.schema.json"),
 	fileOpenapi: resolve(artifactRoot, "openapi/files.v1.openapi.json"),
@@ -1251,39 +1268,6 @@ function buildArtifacts() {
 			},
 			security: [{ RuntimeServiceBearer: [] }],
 			paths: {
-				"/internal/runtime/v1/core-pod-admission": {
-					post: {
-						operationId: "attestCorePodLandlockV1",
-						description:
-							"Core pilot only. Authenticates a fresh Worker challenge for the expected Pod UID. The permit requires the live Landlock-confined Codex process initialized for this Conversation.",
-						security: [{ CorePodChallengeBearer: [] }],
-						parameters: [
-							{
-								in: "header",
-								name: "x-core-challenge",
-								required: true,
-								schema: { type: "string", format: "uuid" },
-							},
-						],
-						responses: {
-							204: {
-								description: "Instance admission valid for up to 60 seconds",
-								headers: {
-									"x-core-admission": {
-										required: true,
-										schema: { type: "string" },
-									},
-									"x-core-proof": {
-										required: true,
-										schema: { type: "string" },
-									},
-								},
-							},
-							401: { description: "Invalid instance challenge" },
-							503: { description: "Landlock installation unavailable" },
-						},
-					},
-				},
 				"/internal/runtime/v1/readiness": {
 					post: postOperation(
 						"readWorkloadReadinessV1",
@@ -1295,10 +1279,38 @@ function buildArtifacts() {
 			},
 			components: {
 				securitySchemes: {
-					CorePodChallengeBearer: { type: "http", scheme: "bearer" },
 					RuntimeServiceBearer: { type: "http", scheme: "bearer" },
 				},
 				schemas: WorkloadReadinessV1SchemaDefinitions,
+			},
+		}),
+		readinessV2JsonSchema: jsonSchemaDocument({
+			id: "https://github.com/AgoraIO-Extensions/agent-infra/schemas/runtime-readiness.v2.schema.json",
+			title: "Agent Infra Workload Readiness V2",
+			definitions: WorkloadReadinessV2SchemaDefinitions,
+		}),
+		readinessV2Openapi: createDocument({
+			openapi: "3.1.0",
+			info: {
+				title: "Agent Infra Workload Readiness Contract",
+				version: "2.0.0",
+			},
+			security: [{ RuntimeServiceBearer: [] }],
+			paths: {
+				[workloadReadinessV2Path]: {
+					post: postOperation(
+						"readWorkloadReadinessV2",
+						WorkloadReadinessRequestV2Schema,
+						WorkloadReadinessResponseV2Schema,
+						"application/json",
+					),
+				},
+			},
+			components: {
+				securitySchemes: {
+					RuntimeServiceBearer: { type: "http", scheme: "bearer" },
+				},
+				schemas: WorkloadReadinessV2SchemaDefinitions,
 			},
 		}),
 		fileJsonSchema: jsonSchemaDocument({
@@ -1385,6 +1397,23 @@ function buildArtifacts() {
 			openapi: "3.1.0",
 			info: { title: "Standard template deployment release", version: "1.0.0" },
 			paths: standardTemplateReleaseOpenApiPathsV1,
+		}),
+		sessionComputeRecoveryOpenapiV1: createDocument({
+			openapi: "3.1.0",
+			info: {
+				title: "Production Session compute recovery inventory",
+				version: "1.0.0",
+			},
+			paths: sessionComputeRecoveryOpenApiPathsV1,
+			components: {
+				securitySchemes: {
+					productionDeploymentOidc: {
+						type: "http",
+						scheme: "bearer",
+						bearerFormat: "JWT",
+					},
+				},
+			},
 		}),
 		templatePublicationOpenapiV1: createDocument({
 			openapi: "3.1.0",

@@ -8560,6 +8560,123 @@ export type GetExecutionDetailV2Responses = {
 
 export type GetExecutionDetailV2Response = GetExecutionDetailV2Responses[keyof GetExecutionDetailV2Responses];
 
+export type ReadOriginalTurnArchiveFailureV1Data = {
+    body?: never;
+    path: {
+        conversationId: string;
+        executionId: string;
+    };
+    query?: never;
+    url: '/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery';
+};
+
+export type ReadOriginalTurnArchiveFailureV1Errors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type ReadOriginalTurnArchiveFailureV1Error = ReadOriginalTurnArchiveFailureV1Errors[keyof ReadOriginalTurnArchiveFailureV1Errors];
+
+export type ReadOriginalTurnArchiveFailureV1Responses = {
+    /**
+     * Current failed archive reference for an authorized original execution
+     */
+    200: {
+        failureRef: string;
+        failureRevision: number;
+        kind: 'original-turn-archive';
+        schemaVersion: 1;
+    };
+};
+
+export type ReadOriginalTurnArchiveFailureV1Response = ReadOriginalTurnArchiveFailureV1Responses[keyof ReadOriginalTurnArchiveFailureV1Responses];
+
+export type RequestOriginalTurnArchiveRecoveryV1Data = {
+    body: {
+        failureRef: string;
+        failureRevision: number;
+        kind: 'original-turn-archive';
+        schemaVersion: 1;
+    };
+    headers: {
+        'Idempotency-Key': string;
+    };
+    path: {
+        conversationId: string;
+        executionId: string;
+    };
+    query?: never;
+    url: '/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery';
+};
+
+export type RequestOriginalTurnArchiveRecoveryV1Errors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Failed archive reference changed or a control intent already exists
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type RequestOriginalTurnArchiveRecoveryV1Error = RequestOriginalTurnArchiveRecoveryV1Errors[keyof RequestOriginalTurnArchiveRecoveryV1Errors];
+
+export type RequestOriginalTurnArchiveRecoveryV1Responses = {
+    /**
+     * Durable control intent for the original failed archive
+     */
+    202: {
+        outcome: 'scheduled' | 'coalesced';
+        recoveryRef: string;
+        schemaVersion: 1;
+    };
+};
+
+export type RequestOriginalTurnArchiveRecoveryV1Response = RequestOriginalTurnArchiveRecoveryV1Responses[keyof RequestOriginalTurnArchiveRecoveryV1Responses];
+
 export type ReadConversationNativeMetadataV1Data = {
     body?: never;
     path: {
@@ -8591,6 +8708,10 @@ export type ReadConversationNativeMetadataV1Errors = {
      * Resource is unavailable
      */
     404: PilotProtocolErrorV1;
+    /**
+     * Original Session or projection is unavailable
+     */
+    409: PilotProtocolErrorV1;
     /**
      * Native metadata is unavailable
      */

@@ -25,25 +25,16 @@ import {
 	sep,
 } from "node:path";
 import { env, kill as killProcess, platform } from "node:process";
-import { Duplex } from "node:stream";
 import { isDeepStrictEqual, TextDecoder } from "node:util";
 import nativeBarrier from "../../../deploy/runtime/vendor/codex/native-barrier-v1.json" with {
 	type: "json",
 };
 import {
-	type CodexConnectionProfile,
-	type CodexConnectionRecoveryOriginal,
-	type CodexConnectionServiceAuthority,
-	validateCodexConnectionProfile,
-} from "./codex-connection-client.js";
-import {
-	CODEX_NATIVE_CALLBACK_TIMEOUT_MS,
-	type CodexNativeCallbackHandler,
-	type CodexNativeConnectionBootstrapHandler,
-	type CodexNativeConnectionRecoveryHandler,
-	sameCodexNativeAttemptV1,
-	serveCodexNativeCallbacks,
-} from "./codex-native-callback.js";
+	type CodexContainerBoundaryAdmissionV1,
+	type CodexContainerBoundaryConversationV1,
+	isCodexContainerBoundaryAdmissionV1,
+	matchesCodexContainerBoundaryConversationV1,
+} from "./codex-container-boundary.js";
 import release from "./codex-release.json" with { type: "json" };
 import {
 	codexModelToolConfig,
@@ -60,11 +51,6 @@ import {
 } from "./codex-skill-launch.internal.js";
 
 const defaultTimeoutMs = 5_000;
-const recoveryShutdownTimeoutMs = defaultTimeoutMs;
-const maximumRecoveryExchanges = 16;
-const maximumRecoveryTimeoutMs =
-	(maximumRecoveryExchanges + 1) * CODEX_NATIVE_CALLBACK_TIMEOUT_MS +
-	recoveryShutdownTimeoutMs;
 const maximumTimeoutMs = 30_000;
 const minimumTimeoutMs = 25;
 const maximumFrameBytes = 65_536;
@@ -77,52 +63,6 @@ const sha256Pattern = /^sha256:[a-f0-9]{64}$/;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 const schemaArtifactName = "codex_app_server_protocol.v2.schemas.json";
 const isolatedRuntimeDirectoryPrefix = "agent-runtime-codex-home-";
-
-async function settleWithin(promise: Promise<void>, timeoutMs: number) {
-	let timer: NodeJS.Timeout | undefined;
-	try {
-		await Promise.race([
-			promise,
-			new Promise<void>((resolve) => {
-				timer = setTimeout(resolve, timeoutMs);
-				timer.unref();
-			}),
-		]);
-	} finally {
-		if (timer) clearTimeout(timer);
-	}
-}
-
-async function waitForChildExit(
-	exited: Promise<void>,
-	signal: AbortSignal,
-	timeoutMs: number,
-): Promise<"exited" | "aborted" | "timed_out"> {
-	if (signal.aborted) return "aborted";
-	let timer: NodeJS.Timeout | undefined;
-	let onAbort: (() => void) | undefined;
-	try {
-		return await new Promise((resolve) => {
-			let settled = false;
-			const finish = (result: "exited" | "aborted" | "timed_out") => {
-				if (settled) return;
-				settled = true;
-				resolve(result);
-			};
-			onAbort = () => finish("aborted");
-			signal.addEventListener("abort", onAbort, { once: true });
-			timer = setTimeout(() => finish("timed_out"), timeoutMs);
-			timer.unref();
-			void exited.then(
-				() => finish("exited"),
-				() => finish("exited"),
-			);
-		});
-	} finally {
-		if (timer) clearTimeout(timer);
-		if (onAbort) signal.removeEventListener("abort", onAbort);
-	}
-}
 
 export interface CodexAppServerProvenanceV2 {
 	readonly protocolVersion: 2;
@@ -150,18 +90,6 @@ export const CODEX_NATIVE_BARRIER_REQUIRED =
 	releaseManifest.schemaVersion === 2 &&
 	releaseManifest.distribution?.kind === "derived";
 
-function privateNativeLaneRequired(input: {
-	nativeCallback?: unknown;
-	nativeConnectionBootstrap?: unknown;
-	connectionProfile?: unknown;
-}) {
-	return (
-		input.nativeCallback !== undefined ||
-		input.nativeConnectionBootstrap !== undefined ||
-		input.connectionProfile !== undefined
-	);
-}
-
 export type CodexAppServerFrame = Readonly<Record<string, unknown>>;
 
 export interface CodexModelAccess {
@@ -180,35 +108,6 @@ const loopbackProxyExclusions = "127.0.0.1,::1,localhost";
 // handles the filesystem rights that reach them. ioctl-dev governs character and
 // block devices, which hold no Conversation data, and handling it would only risk
 // breaking native device access without adding isolation.
-const landlockDataRights = [
-	"execute",
-	"write-file",
-	"read-file",
-	"read-dir",
-	"remove-dir",
-	"remove-file",
-	"make-char",
-	"make-dir",
-	"make-reg",
-	"make-sock",
-	"make-fifo",
-	"make-block",
-	"make-sym",
-	"refer",
-	"truncate",
-].join(",");
-const landlockProgramRights = "execute,read-file,read-dir";
-const landlockMetadataRights = "read-file,read-dir";
-const landlockDirectoryRights = "read-dir";
-// Devices only ever need to be opened and written; the native process never
-// creates or removes entries beneath `/dev`.
-const landlockDeviceRights = "read-file,read-dir,write-file";
-// The platform Landlock domain is the whole Conversation boundary on Linux, so
-// pinned Codex must not add its own filesystem sandbox on top of it: the pinned
-// legacy Landlock backend needs `read-dir` on `/`, and Landlock only ever adds
-// access, so granting that would make every sibling Conversation listable again.
-const linuxNativeSandboxMode = "danger-full-access";
-
 /** 随 Runtime 镜像固定的模型目录（#2978），由 install-codex.mjs 生成并按摘要校验。 */
 export const CODEX_MODEL_CATALOG_PATH = "/opt/codex/share/models.json";
 
@@ -237,8 +136,10 @@ export const CODEX_OFFICIAL_LANE_CONFIG = Object.freeze({
 	...codexSessionMemoryConfig,
 	"features.shell_snapshot": false,
 	// 固定 Codex 只用镜像内的上游内置目录，不向模型端点请求 /models；未内置的模型
-	// 使用 Codex 默认回退元数据（ADR-0029）。
-	model_catalog_json: CODEX_MODEL_CATALOG_PATH,
+	// 使用 Codex 默认回退元数据（ADR-0029）。Darwin 本地验收使用固定 CLI 的内置目录。
+	...(platform === "linux"
+		? { model_catalog_json: CODEX_MODEL_CATALOG_PATH }
+		: {}),
 });
 
 /**
@@ -269,12 +170,12 @@ export function codexDeploymentProjectDirectory(conversationKey: string) {
 }
 
 export interface CodexAppServerBridgeOptions {
-	readonly coreAdmission?: true;
 	/** Deployment-owned isolation boundary for the Linux native process. */
-	readonly isolationMode?:
-		| "landlock"
-		| "container-boundary"
-		| "session-executor";
+	readonly isolationMode?: "container-boundary" | "session-executor";
+	readonly containerBoundary?: CodexContainerBoundaryAdmissionV1;
+	readonly containerBoundaryUse?:
+		| "readiness"
+		| CodexContainerBoundaryConversationV1;
 	readonly sessionExecutor?: CodexSessionExecutorAdmissionV1;
 	/** Fixed installed-Skill launch policy, only for a new official-lane process. */
 	readonly disableBundledSkills?: true;
@@ -287,11 +188,6 @@ export interface CodexAppServerBridgeOptions {
 	readonly model: string;
 	readonly reasoningEffort: string;
 	readonly modelAccess?: CodexModelAccess;
-	readonly nativeCallback?: CodexNativeCallbackHandler;
-	readonly nativeConnectionBootstrap?: CodexNativeConnectionBootstrapHandler;
-	readonly connectionProfile?: CodexConnectionProfile;
-	/** Deployment-owned/allowlisted identity; never a wire input. */
-	readonly authorizedConnectionService?: CodexConnectionServiceAuthority;
 	readonly provenance: CodexAppServerProvenanceV2;
 	readonly nativeBarrierRequired?: boolean;
 	readonly startupTimeoutMs?: number;
@@ -308,229 +204,6 @@ type CodexAppServerBridgeErrorCode =
 	| "CODEX_APP_SERVER_FRAME_INVALID"
 	| "CODEX_APP_SERVER_CLOSED";
 
-/** @internal A bounded private process; it never starts an app-server or model transport. */
-export async function runCodexConnectionRecovery(options: {
-	launchPath?: string;
-	dataDirectory: string;
-	conversationKey: string;
-	profile: CodexConnectionProfile;
-	authorizedConnectionService: CodexConnectionServiceAuthority;
-	signal: AbortSignal;
-	recovery: CodexNativeConnectionRecoveryHandler;
-	evidence: CodexNativeCallbackHandler;
-	nativeBarrierRequired?: boolean;
-}) {
-	options.signal.throwIfAborted();
-	if (options.nativeBarrierRequired === false) configurationInvalid();
-	if (platform !== "linux") throw unavailable();
-	const profile = validateCodexConnectionProfile(
-		options.profile,
-		options.authorizedConnectionService,
-	);
-	const launchPath = options.launchPath ?? env.PATH;
-	const executable = await resolveExecutable(launchPath, "codex");
-	const policy = await createIsolatedLaunchPolicy(launchPath);
-	let child: ChildProcess | undefined;
-	let callbacks: ReturnType<typeof serveCodexNativeCallbacks> | undefined;
-	let exited: Promise<void> | undefined;
-	let cleanupPromise: Promise<void> | undefined;
-	const abort = () => {
-		const process = child;
-		const pid = process?.pid;
-		if (
-			process &&
-			pid &&
-			pid > 1 &&
-			process.exitCode === null &&
-			process.signalCode === null
-		) {
-			try {
-				// The recovery helper can exec Codex. Kill its process group so an
-				// orphaned native child cannot outlive the bounded cleanup window.
-				killProcess(-pid, "SIGKILL");
-				return;
-			} catch {
-				// Fall back to the direct child when the group has already exited.
-			}
-		}
-		if (process?.exitCode === null && process.signalCode === null)
-			process.kill("SIGKILL");
-	};
-	const cleanup = () => {
-		if (!cleanupPromise) {
-			cleanupPromise = (async () => {
-				callbacks?.close();
-				abort();
-				if (exited) await settleWithin(exited, recoveryShutdownTimeoutMs);
-				if (callbacks)
-					await settleWithin(callbacks.finished, recoveryShutdownTimeoutMs);
-			})();
-		}
-		return cleanupPromise;
-	};
-	try {
-		await probeVersion(executable, defaultTimeoutMs, policy, options.signal);
-		await verifySchema(executable, defaultTimeoutMs, policy, options.signal);
-		if (options.nativeBarrierRequired ?? true)
-			await verifyNativeBarrier(
-				executable,
-				defaultTimeoutMs,
-				policy,
-				options.signal,
-			);
-		await verifyLinuxSandbox(policy, defaultTimeoutMs, options.signal);
-		const nativePolicy = await persistentLaunchPolicy(
-			options.dataDirectory,
-			options.conversationKey,
-			policy,
-		);
-		const helper = await resolveExecutable(launchPath, "setpriv");
-		const boundary = await conversationLandlockArguments(
-			executable,
-			launchPath,
-			nativePolicy,
-		);
-		options.signal.throwIfAborted();
-		try {
-			child = spawn(
-				helper,
-				[
-					...boundary,
-					"--",
-					executable,
-					"--agent-infra-connection-profile",
-					JSON.stringify(profile),
-					"--agent-infra-connection-recovery",
-				],
-				{
-					stdio: ["ignore", "ignore", "ignore", "pipe"],
-					detached: true,
-					cwd: nativePolicy.directory,
-					env: { ...nativePolicy.environment, ...loopbackProxyEnvironment() },
-				},
-			);
-		} catch {
-			throw unavailable();
-		}
-		const process = child;
-		exited = new Promise<void>((resolve) =>
-			process.once("close", () => resolve()),
-		);
-		let failed = false;
-		let terminal = false;
-		let issued = 0;
-		let recoveryProcessNonce: string | undefined;
-		let previousRecoveryId: string | undefined;
-		let pendingEvidence:
-			| { original: CodexConnectionRecoveryOriginal; acknowledged: boolean }
-			| undefined;
-		// Keep only non-secret original evidence, never the query credential.
-		// Every following pull, including done, requires its durable ACK.
-		const complete = () => terminal;
-		process.on("error", () => {
-			failed = true;
-			abort();
-		});
-		const stream = process.stdio[3];
-		if (!(stream instanceof Duplex)) throw unavailable();
-		callbacks = serveCodexNativeCallbacks(
-			stream,
-			async (request, signal) => {
-				// Recovery can persist query evidence, but cannot dispatch business
-				// operations or create/bind native sources on this private channel.
-				const pending = pendingEvidence;
-				if (
-					terminal ||
-					!pending ||
-					request.schemaVersion !== 2 ||
-					request.phase !== "connection-evidence" ||
-					request.connectionEvidence.verification !== "verified" ||
-					!sameCodexNativeAttemptV1(
-						request.identity,
-						pending.original.identity,
-					) ||
-					request.permitId !== pending.original.permitId ||
-					!isDeepStrictEqual(
-						request.connectionRequest,
-						pending.original.connectionRequest,
-					) ||
-					!isDeepStrictEqual(
-						request.connectionEvidence.originalResponse,
-						pending.original.originalResponse,
-					)
-				)
-					throw unavailable();
-				const expectedAck = structuredClone({
-					schemaVersion: 2,
-					phase: "connection-evidence",
-					requestId: request.requestId,
-					identity: request.identity,
-					connectionRequest: request.connectionRequest,
-					decision: "ack",
-				});
-				const response = await options.evidence(request, signal);
-				signal.throwIfAborted();
-				options.signal.throwIfAborted();
-				// The shared FD server validates again after this handler returns.
-				// Validate the exact ACK here before advancing recovery state.
-				if (!isDeepStrictEqual(response, expectedAck)) throw unavailable();
-				pending.acknowledged = true;
-				return response;
-			},
-			undefined,
-			() => {
-				failed = true;
-				abort();
-			},
-			async (request, signal) => {
-				if (
-					terminal ||
-					(pendingEvidence !== undefined && !pendingEvidence.acknowledged) ||
-					request.profileRef !== profile.profileRef ||
-					request.previousRecoveryId !== previousRecoveryId ||
-					(recoveryProcessNonce !== undefined &&
-						request.processNonce !== recoveryProcessNonce)
-				)
-					throw unavailable();
-				recoveryProcessNonce ??= request.processNonce;
-				const response = await options.recovery(request, signal);
-				if (response.decision === "verify") {
-					if (issued >= maximumRecoveryExchanges) throw unavailable();
-					issued++;
-					previousRecoveryId = response.recoveryId;
-					pendingEvidence = {
-						original: structuredClone(response.original),
-						acknowledged: false,
-					};
-				} else if (response.decision === "done") terminal = true;
-				else failed = true;
-				return response;
-			},
-			complete,
-		);
-		options.signal.addEventListener("abort", abort, { once: true });
-		if (options.signal.aborted) abort();
-		const exitResult = await waitForChildExit(
-			exited,
-			options.signal,
-			maximumRecoveryTimeoutMs,
-		);
-		if (exitResult !== "exited") {
-			failed = true;
-			await cleanup();
-			if (exitResult === "aborted") options.signal.throwIfAborted();
-			throw unavailable();
-		}
-		await cleanup();
-		options.signal.throwIfAborted();
-		if (failed || !complete() || process.exitCode !== 0) throw unavailable();
-	} finally {
-		options.signal.removeEventListener("abort", abort);
-		await cleanup();
-		await removeIsolatedDirectory(policy.directory);
-	}
-}
-
 export class CodexAppServerBridgeError extends Error {
 	readonly retryable: boolean;
 
@@ -546,11 +219,7 @@ export class CodexAppServerBridgeError extends Error {
 }
 
 interface ValidatedOptions {
-	readonly coreAdmission: boolean;
-	readonly isolationMode:
-		| "landlock"
-		| "container-boundary"
-		| "session-executor";
+	readonly readinessOnly: boolean;
 	readonly sessionExecutor?: CodexSessionExecutorAdmissionV1;
 	readonly disableBundledSkills: boolean;
 	officialLane: boolean;
@@ -560,9 +229,6 @@ interface ValidatedOptions {
 	model: string;
 	reasoningEffort: string;
 	modelAccess?: CodexModelAccess;
-	nativeCallback?: CodexNativeCallbackHandler;
-	readonly nativeConnectionBootstrap?: CodexNativeConnectionBootstrapHandler;
-	readonly connectionProfile?: CodexConnectionProfile;
 	nativeBarrierRequired: boolean;
 	startupTimeoutMs: number;
 	shutdownTimeoutMs: number;
@@ -826,8 +492,9 @@ function parseTimeout(value: unknown, fallback: number) {
 function validateOptions(input: unknown): ValidatedOptions {
 	if (!isPlainRecord(input)) configurationInvalid();
 	const allowedKeys = [
-		"coreAdmission",
 		"isolationMode",
+		"containerBoundary",
+		"containerBoundaryUse",
 		"sessionExecutor",
 		"disableBundledSkills",
 		"officialLane",
@@ -837,10 +504,6 @@ function validateOptions(input: unknown): ValidatedOptions {
 		"model",
 		"reasoningEffort",
 		"modelAccess",
-		"nativeCallback",
-		"nativeConnectionBootstrap",
-		"connectionProfile",
-		"authorizedConnectionService",
 		"provenance",
 		"nativeBarrierRequired",
 		"startupTimeoutMs",
@@ -881,20 +544,49 @@ function validateOptions(input: unknown): ValidatedOptions {
 	)
 		configurationInvalid();
 	if (!hasPinnedProvenance(input.provenance)) provenanceMismatch();
-	const isolationMode = input.isolationMode ?? "landlock";
+	const isolationMode = input.isolationMode;
 	if (
-		input.coreAdmission !== undefined &&
-		(input.coreAdmission !== true ||
-			platform !== "linux" ||
-			isolationMode !== "landlock")
+		platform === "linux"
+			? isolationMode !== "container-boundary" &&
+				isolationMode !== "session-executor"
+			: platform !== "darwin" || isolationMode !== undefined
 	)
 		configurationInvalid();
-	if (
-		isolationMode !== "landlock" &&
-		isolationMode !== "container-boundary" &&
-		isolationMode !== "session-executor"
-	)
+	if (isolationMode === "container-boundary") {
+		if (
+			input.officialLane !== true ||
+			!isCodexContainerBoundaryAdmissionV1(input.containerBoundary)
+		)
+			configurationInvalid();
+		const use = input.containerBoundaryUse;
+		if (use !== "readiness") {
+			if (
+				!isPlainRecord(use) ||
+				typeof use.agentId !== "string" ||
+				typeof use.conversationId !== "string" ||
+				typeof use.sessionGeneration !== "number"
+			)
+				configurationInvalid();
+			const binding = {
+				agentId: use.agentId,
+				conversationId: use.conversationId,
+				sessionGeneration: use.sessionGeneration,
+			};
+			if (
+				!matchesCodexContainerBoundaryConversationV1(
+					input.containerBoundary,
+					binding,
+				) ||
+				codexConversationKey(binding) !== input.conversationKey
+			)
+				configurationInvalid();
+		}
+	} else if (
+		input.containerBoundary !== undefined ||
+		input.containerBoundaryUse !== undefined
+	) {
 		configurationInvalid();
+	}
 	const sessionExecutor =
 		isolationMode === "session-executor"
 			? receiveCodexSessionExecutorAdmissionV1(input.sessionExecutor)
@@ -906,11 +598,9 @@ function validateOptions(input: unknown): ValidatedOptions {
 		typeof input.nativeBarrierRequired !== "boolean"
 	)
 		configurationInvalid();
-	const privateLane = privateNativeLaneRequired(input);
 	if (
 		sessionExecutor &&
 		(platform !== "linux" ||
-			privateLane ||
 			input.officialLane !== true ||
 			sessionExecutor.binding.conversationKey !== input.conversationKey ||
 			sessionExecutor.binding.workspaceRoot !==
@@ -923,75 +613,26 @@ function validateOptions(input: unknown): ValidatedOptions {
 	)
 		configurationInvalid();
 	if (
-		isolationMode === "container-boundary" &&
-		(platform !== "linux" || privateLane)
-	)
-		configurationInvalid();
-	if (
 		input.disableBundledSkills !== undefined &&
-		(input.disableBundledSkills !== true ||
-			input.officialLane !== true ||
-			privateLane)
+		(input.disableBundledSkills !== true || input.officialLane !== true)
 	)
 		configurationInvalid();
 	if (
 		(input.officialLane !== undefined &&
 			typeof input.officialLane !== "boolean") ||
 		(input.officialLane === true &&
-			(privateLane ||
-				input.nativeBarrierRequired === true ||
-				!input.modelAccess))
+			(input.nativeBarrierRequired === true || !input.modelAccess))
 	)
 		configurationInvalid();
-	if (
-		input.nativeBarrierRequired === false &&
-		(CODEX_NATIVE_BARRIER_REQUIRED || privateLane)
-	)
-		configurationInvalid();
-	if (
-		input.nativeCallback !== undefined &&
-		typeof input.nativeCallback !== "function"
-	)
-		configurationInvalid();
-	let connectionProfile: CodexConnectionProfile | undefined;
-	if (input.connectionProfile !== undefined) {
-		try {
-			const authorizedService = input.authorizedConnectionService;
-			if (
-				!authorizedService ||
-				typeof authorizedService !== "object" ||
-				Array.isArray(authorizedService)
-			)
-				configurationInvalid();
-			connectionProfile = validateCodexConnectionProfile(
-				input.connectionProfile,
-				authorizedService as CodexConnectionServiceAuthority,
-			);
-		} catch {
-			configurationInvalid();
-		}
-	}
-	if (
-		(connectionProfile === undefined) !==
-			(input.nativeConnectionBootstrap === undefined) ||
-		(input.nativeConnectionBootstrap !== undefined &&
-			typeof input.nativeConnectionBootstrap !== "function") ||
-		(connectionProfile !== undefined && input.nativeCallback === undefined)
-	)
-		configurationInvalid();
-	if (
-		connectionProfile === undefined &&
-		input.authorizedConnectionService !== undefined
-	)
+	if (input.nativeBarrierRequired === false && CODEX_NATIVE_BARRIER_REQUIRED)
 		configurationInvalid();
 	const modelAccess = validateModelAccess(input.modelAccess);
 	if (modelAccess && !namespacedModelPattern.test(input.model)) {
 		configurationInvalid();
 	}
 	return {
-		coreAdmission: input.coreAdmission === true,
-		isolationMode,
 		...(sessionExecutor ? { sessionExecutor } : {}),
+		readinessOnly: input.containerBoundaryUse === "readiness",
 		disableBundledSkills: input.disableBundledSkills === true,
 		...(input.launchPath !== undefined ? { launchPath: input.launchPath } : {}),
 		dataDirectory: input.dataDirectory,
@@ -999,19 +640,8 @@ function validateOptions(input: unknown): ValidatedOptions {
 		model: input.model,
 		reasoningEffort: input.reasoningEffort,
 		...(modelAccess ? { modelAccess } : {}),
-		...(input.nativeCallback
-			? { nativeCallback: input.nativeCallback as CodexNativeCallbackHandler }
-			: {}),
-		...(connectionProfile
-			? {
-					connectionProfile,
-					nativeConnectionBootstrap:
-						input.nativeConnectionBootstrap as CodexNativeConnectionBootstrapHandler,
-				}
-			: {}),
 		nativeBarrierRequired:
-			input.nativeBarrierRequired ??
-			(CODEX_NATIVE_BARRIER_REQUIRED || privateLane),
+			input.nativeBarrierRequired ?? CODEX_NATIVE_BARRIER_REQUIRED,
 		officialLane: input.officialLane === true,
 		startupTimeoutMs: parseTimeout(input.startupTimeoutMs, defaultTimeoutMs),
 		shutdownTimeoutMs: parseTimeout(input.shutdownTimeoutMs, defaultTimeoutMs),
@@ -1316,106 +946,14 @@ function conversationPermissionArguments(policy: ConversationLaunchPolicy) {
 	];
 }
 
-/**
- * A boundary rule may only name a directory whose every component is already
- * canonical. `lstat` alone would accept a symlinked ancestor, and Landlock
- * attaches a rule to the resolved directory, so such an entry could silently
- * widen the boundary to a tree the deployment never intended to allow.
- */
 async function canonicalDirectory(path: string) {
-	// The helper resolves rule paths in the native process working directory, so
-	// a relative entry would either fail the launch or name another directory.
+	// realpath also detects a symlink in any ancestor.
 	if (!isAbsolute(path) || resolve(path) !== path) return undefined;
 	if ((await realpath(path).catch(() => undefined)) !== path) return undefined;
 	const metadata = await lstat(path).catch(() => undefined);
 	return metadata?.isDirectory() === true ? path : undefined;
 }
 
-function withinTree(path: string, tree: string) {
-	return path === tree || path.startsWith(`${tree}${sep}`);
-}
-
-/**
- * Linux keeps the pinned legacy Landlock backend, which refuses a permission
- * profile requiring direct runtime enforcement. The deployment's trusted
- * `setpriv` therefore applies the boundary to the whole native process instead.
- * Landlock rules only ever add access, so an allowlist is the only way to
- * exclude a sibling Conversation; Landlock rulesets stack, so pinned Codex still
- * applies its own policy to tool children beneath this one.
- */
-async function conversationLandlockArguments(
-	executable: string,
-	launchPath: string | undefined,
-	policy: ConversationLaunchPolicy,
-	coreAdmission = false,
-	projectDirectory?: string,
-) {
-	const rules: string[] = [];
-	const rule = (rights: string, path: string) =>
-		`path-beneath:${rights}:${path}`;
-	// Every rule outside this Conversation is an allowlist entry, so it must not
-	// reach the shared boundary in either direction: an entry inside it would
-	// expose a sibling Conversation, and an entry containing it would expose all
-	// of them. A release installed directly in a system root is rejected here
-	// rather than silently granting that root.
-	const allow = async (rights: string, path: string) => {
-		const directory = await canonicalDirectory(path);
-		if (!directory) return;
-		if (
-			withinTree(directory, policy.boundary) ||
-			withinTree(policy.boundary, directory)
-		)
-			return;
-		rules.push("--landlock-rule", rule(rights, directory));
-	};
-	// This Conversation's own directories are required, so a missing or
-	// non-canonical one fails the launch instead of dropping the rule.
-	const allowOwned = async (rights: string, path: string) => {
-		const directory = await canonicalDirectory(path);
-		if (!directory || !withinTree(directory, policy.root)) throw unavailable();
-		rules.push("--landlock-rule", rule(rights, directory));
-	};
-	// The pinned release and its bundled resources stay read-only.
-	await allow(landlockProgramRights, dirname(dirname(executable)));
-	// Worker mounts only the verified immutable generation here. Native Skill
-	// discovery/loading needs reads, never execution or writes to the package.
-	await allow(landlockMetadataRights, "/opt/agent-infra-skill-hub/.agents");
-	if (projectDirectory) await allow(landlockMetadataRights, projectDirectory);
-	for (const entry of (launchPath ?? "").split(delimiter)) {
-		if (entry) await allow(landlockProgramRights, entry);
-	}
-	for (const path of ["/bin", "/sbin", "/usr", "/lib", "/lib64"]) {
-		await allow(landlockProgramRights, path);
-	}
-	for (const path of ["/etc", "/sys"]) {
-		await allow(landlockMetadataRights, path);
-	}
-	// `/proc` is only listed, never read. Landlock already denies reading another
-	// domain's process entries, so this closes the remaining path: a model tool
-	// reading its own native process's `environ` and lifting the model credential.
-	await allow(landlockDirectoryRights, "/proc");
-	await allow(landlockDeviceRights, "/dev");
-	// Only the ephemeral HOME/TMPDIR and this Conversation's own directories; the
-	// Conversation root itself is never writable, only the two it owns.
-	const ephemeral = policy.environment.TMPDIR;
-	if (ephemeral) await allow(landlockDataRights, ephemeral);
-	for (const owned of [policy.home, policy.directory]) {
-		await allowOwned(landlockDataRights, owned);
-	}
-	return [
-		"--no-new-privs",
-		"--landlock-access",
-		`fs:${landlockDataRights}${coreAdmission ? ",ioctl-dev" : ""}`,
-		...rules,
-	];
-}
-
-/**
- * The platform never routes a native process's loopback traffic through a
- * proxy: the active model endpoint is always loopback, and a host proxy
- * configuration must not intercept it. The launch environment carries no proxy
- * variables of its own, so this only refuses an operating-system proxy.
- */
 function loopbackProxyEnvironment() {
 	return {
 		NO_PROXY: loopbackProxyExclusions,
@@ -1599,42 +1137,6 @@ async function verifySchema(
 	if (failure) throw failure;
 }
 
-async function verifyLinuxSandbox(
-	launchPolicy: IsolatedLaunchPolicy,
-	timeoutMs: number,
-	signal?: AbortSignal,
-) {
-	if (platform !== "linux") return;
-	try {
-		const helper = await resolveExecutable(
-			launchPolicy.environment.PATH,
-			"setpriv",
-		);
-		// ABI V5's newest filesystem right must install without BestEffort masking.
-		// setpriv fails if the kernel or container policy cannot enforce the rule.
-		await runProbeCommand(
-			helper,
-			[
-				"--no-new-privs",
-				"--landlock-access",
-				"fs:ioctl-dev",
-				"--",
-				"/bin/true",
-			],
-			timeoutMs,
-			false,
-			launchPolicy,
-			signal,
-		);
-	} catch {
-		signal?.throwIfAborted();
-		throw new CodexAppServerBridgeError(
-			"CODEX_APP_SERVER_SANDBOX_UNAVAILABLE",
-			"Codex requires setpriv and enforceable Landlock ABI V5 filesystem rights",
-		);
-	}
-}
-
 function provenanceMismatchError() {
 	return new CodexAppServerBridgeError(
 		"CODEX_APP_SERVER_PROVENANCE_MISMATCH",
@@ -1648,16 +1150,6 @@ export class CodexAppServerBridge {
 		if (this.#closing || this.#isClosed || this.#failure) throw closed();
 		return this.#skillLaunch;
 	}
-	get liveCoreProcessId(): string | undefined {
-		return this.coreAdmission &&
-			!this.#closing &&
-			!this.#failure &&
-			!this.#isClosed &&
-			this.#process.exitCode === null &&
-			this.#process.signalCode === null
-			? this.#skillLaunch.processId
-			: undefined;
-	}
 	#queue = new FrameQueue();
 	#exit: Promise<void>;
 	#resolveExit!: () => void;
@@ -1669,21 +1161,18 @@ export class CodexAppServerBridge {
 	#cleaning?: Promise<void>;
 	#process: ChildProcessWithoutNullStreams;
 	#shutdownTimeoutMs: number;
-	#callbacks?: ReturnType<typeof serveCodexNativeCallbacks>;
 	#unsubscribeExecutor?: () => void;
 
 	private constructor(
 		process: ChildProcessWithoutNullStreams,
 		shutdownTimeoutMs: number,
 		private readonly isolatedDirectory: string,
-		private readonly coreAdmission: boolean,
 		launch: {
 			cwd: string;
 			conversationKey: string;
 			bundledSkillsDisabled: boolean;
 		},
-		nativeCallback?: CodexNativeCallbackHandler,
-		nativeConnectionBootstrap?: CodexNativeConnectionBootstrapHandler,
+		private readonly readinessOnly: boolean,
 		private readonly sessionExecutor?: CodexSessionExecutorAdmissionV1,
 	) {
 		this.#process = process;
@@ -1706,7 +1195,6 @@ export class CodexAppServerBridge {
 		});
 		process.once("close", () => {
 			this.#unsubscribeExecutor?.();
-			this.#callbacks?.close();
 			this.#isClosed = true;
 			this.#resolveExit();
 			if (this.#closing) this.#queue.finish();
@@ -1716,41 +1204,21 @@ export class CodexAppServerBridge {
 		this.#unsubscribeExecutor = sessionExecutor?.onFailure(() =>
 			this.fail(unavailable()),
 		);
-		const callbackRequired =
-			nativeCallback !== undefined || nativeConnectionBootstrap !== undefined;
-		if (!callbackRequired) return;
-		const callbackStream = process.stdio[3];
-		if (!(callbackStream instanceof Duplex)) {
-			this.fail(unavailable());
-			return;
-		}
-		this.#callbacks = serveCodexNativeCallbacks(
-			callbackStream,
-			nativeCallback ??
-				(async () => {
-					throw unavailable();
-				}),
-			nativeConnectionBootstrap,
-			() => {
-				// A poisoned mandatory channel terminates this owned native process.
-				if (!this.#closing) this.fail(exited());
-			},
-		);
 	}
 
 	static async open(options: CodexAppServerBridgeOptions) {
 		const validated = validateOptions(options);
 		await validated.sessionExecutor?.assertCurrent();
-		const projectDirectory = validated.officialLane
-			? await canonicalDirectory(
-					codexDeploymentProjectDirectory(validated.conversationKey),
-				)
-			: undefined;
+		const projectDirectory =
+			validated.officialLane && !validated.readinessOnly
+				? await canonicalDirectory(
+						codexDeploymentProjectDirectory(validated.conversationKey),
+					)
+				: undefined;
 		const launchPath = validated.launchPath ?? env.PATH;
 		const executable = await resolveExecutable(launchPath, "codex");
 		const launchPolicy = await createIsolatedLaunchPolicy(launchPath);
 		let nativeLaunchPolicy: ConversationLaunchPolicy;
-		let boundary: string[];
 		try {
 			await probeVersion(executable, validated.startupTimeoutMs, launchPolicy);
 			await verifySchema(executable, validated.startupTimeoutMs, launchPolicy);
@@ -1760,10 +1228,10 @@ export class CodexAppServerBridge {
 					validated.startupTimeoutMs,
 					launchPolicy,
 				);
-			if (validated.isolationMode === "landlock")
-				await verifyLinuxSandbox(launchPolicy, validated.startupTimeoutMs);
 			nativeLaunchPolicy = await persistentLaunchPolicy(
-				validated.dataDirectory,
+				validated.readinessOnly
+					? join(launchPolicy.directory, "readiness")
+					: validated.dataDirectory,
 				validated.conversationKey,
 				launchPolicy,
 				validated.sessionExecutor !== undefined,
@@ -1774,56 +1242,16 @@ export class CodexAppServerBridge {
 					nativeLaunchPolicy.directory
 			)
 				configurationInvalid();
-			// A platform without an enforceable Conversation boundary never starts a
-			// native process; there is no unrestricted fallback.
-			if (platform === "linux" && validated.isolationMode === "landlock") {
-				const helper = await resolveExecutable(launchPath, "setpriv");
-				boundary = [
-					helper,
-					...(await conversationLandlockArguments(
-						executable,
-						launchPath,
-						nativeLaunchPolicy,
-						validated.coreAdmission,
-						projectDirectory,
-					)),
-					"--",
-				];
-			} else if (
-				platform === "linux" &&
-				(validated.isolationMode === "container-boundary" ||
-					validated.isolationMode === "session-executor")
-			) {
-				// The dedicated Runtime Pod is the isolation boundary. This
-				// mode is Worker-owned; the default remains Landlock above.
-				boundary = [];
-			} else if (platform === "darwin") {
-				boundary = [];
-			} else {
-				throw new CodexAppServerBridgeError(
-					"CODEX_APP_SERVER_SANDBOX_UNAVAILABLE",
-					"Codex requires an enforceable Conversation filesystem boundary",
-				);
-			}
 		} catch (error) {
 			await removeIsolatedDirectory(launchPolicy.directory);
 			throw error;
 		}
-		const [command = executable, ...boundaryArguments] = boundary;
 		let process: ChildProcessWithoutNullStreams;
 		try {
 			await validated.sessionExecutor?.assertCurrent();
 			process = spawn(
-				command,
+				executable,
 				[
-					...boundaryArguments,
-					...(boundary.length > 0 ? [executable] : []),
-					...(validated.connectionProfile
-						? [
-								"--agent-infra-connection-profile",
-								JSON.stringify(validated.connectionProfile),
-							]
-						: []),
 					"app-server",
 					"--stdio",
 					"--strict-config",
@@ -1833,12 +1261,6 @@ export class CodexAppServerBridge {
 					`model_reasoning_effort=${JSON.stringify(validated.reasoningEffort)}`,
 					"--config",
 					"mcp_servers={}",
-					...(validated.connectionProfile
-						? [
-								"--config",
-								`mcp_servers.connection.url=${JSON.stringify(validated.connectionProfile.resource)}`,
-							]
-						: []),
 					"--config",
 					"features.plugins=false",
 					...(projectDirectory
@@ -1858,32 +1280,13 @@ export class CodexAppServerBridge {
 								],
 							)
 						: []),
-					// In Landlock mode the boundary above is the only filesystem boundary.
-					// In container-boundary mode the dedicated Pod is the boundary and Codex
-					// keeps its own provider-native workspace sandbox enabled.
 					...(platform === "linux"
-						? [
-								"--config",
-								`sandbox_mode=${JSON.stringify(validated.isolationMode === "landlock" ? linuxNativeSandboxMode : "workspace-write")}`,
-								// If a pinned code path still sandboxes a child, keep it on
-								// the backend this deployment can run: the namespace sandbox
-								// needs privileges the runtime never has.
-								...(validated.isolationMode === "landlock"
-									? ["--config", "features.use_legacy_landlock=true"]
-									: []),
-							]
+						? ["--config", 'sandbox_mode="workspace-write"']
 						: conversationPermissionArguments(nativeLaunchPolicy)),
 					...modelAccessArguments(validated.modelAccess),
 				],
 				{
-					stdio: [
-						"pipe",
-						"pipe",
-						"pipe",
-						validated.nativeCallback || validated.nativeConnectionBootstrap
-							? "pipe"
-							: "ignore",
-					],
+					stdio: "pipe",
 					cwd: nativeLaunchPolicy.directory,
 					env: {
 						// Only trusted Session authority can select the fixed remote executor.
@@ -1913,14 +1316,12 @@ export class CodexAppServerBridge {
 			process,
 			validated.shutdownTimeoutMs,
 			launchPolicy.directory,
-			validated.coreAdmission,
 			{
 				cwd: nativeLaunchPolicy.directory,
 				conversationKey: validated.conversationKey,
 				bundledSkillsDisabled: validated.disableBundledSkills,
 			},
-			validated.nativeCallback,
-			validated.nativeConnectionBootstrap,
+			validated.readinessOnly,
 			validated.sessionExecutor,
 		);
 		try {
@@ -1945,6 +1346,16 @@ export class CodexAppServerBridge {
 	async send(frame: CodexAppServerFrame) {
 		if (this.#closing || this.#isClosed || this.#failure) throw closed();
 		if (!isPlainRecord(frame)) throw invalidFrame();
+		if (
+			this.readinessOnly &&
+			frame.method !== "initialize" &&
+			frame.method !== "initialized" &&
+			(frame.method !== "config/read" ||
+				!isPlainRecord(frame.params) ||
+				Object.keys(frame.params).length !== 1 ||
+				frame.params.includeLayers !== false)
+		)
+			throw invalidFrame();
 		if (this.sessionExecutor) {
 			// These standalone app-server APIs are local-only in the pinned release.
 			if (
@@ -2000,8 +1411,6 @@ export class CodexAppServerBridge {
 
 	async close() {
 		this.#unsubscribeExecutor?.();
-		this.#callbacks?.close();
-		await this.#callbacks?.finished;
 		if (this.#isClosed) {
 			await this.cleanIsolatedDirectory();
 			return;
@@ -2113,7 +1522,6 @@ export class CodexAppServerBridge {
 	private fail(error: CodexAppServerBridgeError) {
 		if (this.#failure) return;
 		this.#failure = error;
-		this.#callbacks?.close();
 		this.#queue.fail(error);
 		void this.reapOwnedChild();
 	}

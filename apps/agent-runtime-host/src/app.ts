@@ -1,8 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { statfs } from "node:fs/promises";
 import {
-	type admittedCorePod,
-	corePodAdmissionPath,
 	discoverRuntimeBrowserCapabilityV1,
 	type RuntimeBrowserCapabilityAssemblyV1,
 	type RuntimeHost,
@@ -39,7 +37,7 @@ import {
 	RuntimeNativeCapabilityTransportV5Schema,
 	RuntimeNativeCapabilityTransportV6Schema,
 	RuntimeNativeMetadataReadRequestV1Schema,
-	RuntimeNativeMetadataReadResponseV1OrV2Schema,
+	RuntimeNativeMetadataReadResultV1Schema,
 	RuntimeReplayRequestV1Schema,
 	RuntimeRestoreExecutionKeyTransportV4Schema,
 	RuntimeRestoreExecutionKeyTransportV5Schema,
@@ -67,6 +65,8 @@ import {
 	type VerifiedExecutionGrantV1,
 	type VerifiedRuntimeExecutionGrantV2,
 	WorkloadReadinessRequestV1Schema,
+	WorkloadReadinessRequestV2Schema,
+	workloadReadinessV2Path,
 } from "@agent-infra/contracts/runtime";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -134,6 +134,7 @@ interface RuntimeHostAppOptions {
 	}>;
 	/** The transport token authenticates this deployment-provisioned Worker identity. */
 	readinessWorkerId?: string;
+	readinessWorkerIdV2?: string;
 	host: RuntimeHost;
 	checkpoint?: Awaited<
 		ReturnType<
@@ -146,7 +147,6 @@ interface RuntimeHostAppOptions {
 	 */
 	logDiagnostic?: (entry: Record<string, string>) => void;
 	serviceToken: string;
-	corePod?: ReturnType<typeof admittedCorePod>;
 	registeredPodUid?: string;
 	/**
 	 * Safety evidence log of an enabled acceptance window (Spec §18.5.1); absent by default,
@@ -200,15 +200,8 @@ function authorized(header: string | undefined, expectedToken: string) {
 }
 
 export function runtimeServiceVerifier(
-	options: Pick<
-		RuntimeHostAppOptions,
-		"corePod" | "registeredPodUid" | "serviceToken"
-	>,
+	options: Pick<RuntimeHostAppOptions, "registeredPodUid" | "serviceToken">,
 ) {
-	const core = options.corePod;
-	if (core)
-		return (header: string | undefined) =>
-			core.accepts(header?.match(/^Bearer (.+)$/)?.[1] ?? "");
 	const token =
 		options.registeredPodUid === undefined
 			? options.serviceToken
@@ -284,24 +277,6 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 		context.json({ service: runtimeHostService, status: "ok" }),
 	);
 
-	if (options.corePod) {
-		const core = options.corePod;
-		app.post(corePodAdmissionPath, async (context) => {
-			const nonce = context.req.header("x-core-challenge") ?? "";
-			if (
-				!/^[0-9a-f-]{36}$/.test(nonce) ||
-				!authorized(context.req.header("authorization"), core.probeToken(nonce))
-			)
-				return context.body(null, 401);
-			context.header("cache-control", "no-store");
-			const admission = await core.issue(nonce).catch(() => null);
-			if (!admission) return context.body(null, 503);
-			const { token, proof } = admission;
-			context.header("x-core-admission", token);
-			context.header("x-core-proof", proof);
-			return context.body(null, 204);
-		});
-	}
 	const acceptsServiceCredential = runtimeServiceVerifier(options);
 	app.use("/internal/runtime/*", async (context, next) => {
 		if (!acceptsServiceCredential(context.req.header("authorization"))) {
@@ -527,6 +502,26 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 			),
 		);
 	});
+	app.post(workloadReadinessV2Path, async (context) => {
+		if (!options.readinessWorkerIdV2)
+			throw new RuntimeHostError(
+				"RUNTIME_READINESS_UNAVAILABLE",
+				"Workload readiness is not configured",
+				503,
+				true,
+			);
+		const request = await parseBody(
+			context.req.raw,
+			WorkloadReadinessRequestV2Schema,
+		);
+		return context.json(
+			options.host.readOnlyReadiness(
+				request,
+				options.readinessWorkerIdV2,
+				context.req.raw.signal,
+			),
+		);
+	});
 	app.post("/internal/runtime/v2/turns", async (context) => {
 		const request = await parseBody(
 			context.req.raw,
@@ -649,7 +644,7 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 			context.req.raw,
 			RuntimeNativeMetadataReadRequestV1Schema,
 		);
-		const response = RuntimeNativeMetadataReadResponseV1OrV2Schema.parse(
+		const response = RuntimeNativeMetadataReadResultV1Schema.parse(
 			await options.nativeMetadataRead(request, context.req.raw.signal),
 		);
 		return context.json(response);

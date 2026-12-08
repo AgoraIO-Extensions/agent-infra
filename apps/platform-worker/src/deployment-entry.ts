@@ -17,10 +17,13 @@ import {
 	resolveWorkerEffectiveEgressV1,
 	type SessionSandboxReserveConfigurationV1,
 	type SessionWorkspaceRetentionPolicyV1,
+	sessionRecoveryEffectiveConfigurationSha256V1,
+	sessionRecoveryScopedWriterConfigurationSha256V1,
 	sessionSandboxReserveDigestV1,
 } from "@agent-infra/platform-core";
 import {
 	decideConnectionManualInstallationDeploymentV1,
+	openPostgresConversationDispatchStoreV1,
 	PostgresAgentConfigurationQueryV1,
 	PostgresConnectionManualAssociationReaderV1,
 	PostgresEvaluationTaskAuthorityV1,
@@ -113,6 +116,7 @@ import {
 import {
 	createSessionSandboxWorkerPolicyV1,
 	createWorkloadReadinessLedgerV1,
+	sessionRecoveryConversationAdmissionsV1,
 	workloadResourceConfigurationHashV1,
 } from "./workload-runtime.js";
 
@@ -172,6 +176,7 @@ type DeploymentConfiguration = (
 	};
 	readonly signing: ConversationRuntimeOptionsV2["signing"];
 	readonly directory: ConversationRuntimeOptionsV2["directory"];
+	readonly archiveUserDirectory?: ConversationRuntimeOptionsV2["directory"];
 	readonly wecom: unknown;
 	readonly connectionConsumerProfile?: unknown;
 	readonly connectionConsumerApproval?: unknown;
@@ -369,6 +374,7 @@ const {
 	workloadInput: configuredWorkloadInputFromModule,
 	signing,
 	directory: configuredDirectory,
+	archiveUserDirectory: configuredArchiveUserDirectory,
 	oidcEmployees,
 	wecom,
 	connectionConsumerProfile,
@@ -1519,7 +1525,42 @@ async function createPreparedOwning(
 			)?.maximumWaitingTasksPerAgent,
 			workerId: instanceId,
 			signing,
+			sessionRecoveryConfigurationSha256:
+				sessionRecoveryEffectiveConfigurationSha256V1({
+					component: "platform-worker",
+					selectedResourceHash: workloadResourceConfigurationHashV1(
+						workload.policy,
+					),
+					agentCompute:
+						workload.policy.agentWorkloadPlacement?.compute ?? "eci",
+					profiles: workload.executionCapacityProfiles ?? [],
+					templateBindings: workload.templateModelBindings ?? [],
+					reserveSha256: sessionSandboxReserves
+						? sessionSandboxReserveDigestV1(sessionSandboxReserves)
+						: null,
+				}),
+			sessionRecoveryConversationAdmissions:
+				sessionRecoveryConversationAdmissionsV1(workload),
+			sessionRecoveryScopedConfigurationSha256:
+				sessionRecoveryScopedWriterConfigurationSha256V1(
+					new Map(
+						[
+							...new Set([
+								...workload.committedTemplateReleases.keys(),
+								...(workload.singleAgentTemplateRelease
+									? [workload.singleAgentTemplateRelease.target.agentId]
+									: []),
+							]),
+						].map((agentId) => [
+							agentId,
+							workerTemplateBindingsForAgentV1(workload, agentId),
+						]),
+					),
+				),
 			directory,
+			archiveUserDirectory:
+				employeeAuthority?.archiveUserDirectory ??
+				configuredArchiveUserDirectory,
 			...(authorizedInstallation
 				? { connectionInstallation: authorizedInstallation }
 				: {}),
@@ -1610,10 +1651,32 @@ async function createPreparedOwning(
 	};
 }
 
+let sharedRecoveryDispatchStore:
+	| ReturnType<typeof openPostgresConversationDispatchStoreV1>
+	| undefined;
+let readRecoveryReserveState:
+	| (() => import("@agent-infra/platform-core").SessionRecoveryReserveWriterStateV1)
+	| undefined;
+
 async function createConversationPrepared(signal: AbortSignal) {
 	const deployment = await prepare(signal);
 	signal.throwIfAborted();
-	if (workloadInput.runtimeModelVersion !== 4) return deployment.conversation;
+	const base = deployment.conversation;
+	sharedRecoveryDispatchStore ??= openPostgresConversationDispatchStoreV1({
+		databaseUrl: base.databaseUrl,
+		archiveReadinessVersion: 2,
+		userDirectory: base.directory,
+		archiveUserDirectory: base.archiveUserDirectory,
+		evaluationPolicy: base.evaluationPolicy,
+		sandboxPolicy: base.sandboxPolicy,
+		maximumWaitingTasksPerAgent: base.maximumWaitingTasksPerAgent,
+	});
+	const conversation = {
+		...base,
+		dispatchStore: sharedRecoveryDispatchStore,
+		readSessionRecoveryReserveState: () => readRecoveryReserveState?.(),
+	};
+	if (workloadInput.runtimeModelVersion !== 4) return conversation;
 	let accepted:
 		| InstanceType<
 				typeof import("@agent-infra/platform-store")["PostgresConversationExecutionTransactionV1"]
@@ -1639,7 +1702,7 @@ async function createConversationPrepared(signal: AbortSignal) {
 		const ciphertextStore = ciphertext;
 		let closing: Promise<void> | undefined;
 		return {
-			...deployment.conversation,
+			...conversation,
 			executionKeys: {
 				readAcceptedExecution: (
 					request: Parameters<typeof acceptedStore.readAcceptedExecution>[0],
@@ -1690,7 +1753,10 @@ function prepare(signal: AbortSignal) {
 /** Shared authority remains available until the process has drained every Worker. */
 export async function closePlatformWorkerSharedDeploymentV1() {
 	const deployment = await prepared?.catch(() => undefined);
-	await deployment?.closeSharedDirectory?.();
+	await Promise.all([
+		deployment?.closeSharedDirectory?.(),
+		sharedRecoveryDispatchStore?.close(),
+	]);
 }
 
 /** Production reserve loop uses the same admitted workload inputs and keyless projection contract. */
@@ -1706,7 +1772,19 @@ export async function createPlatformSessionReserveWorkerOptionsV1(
 	signal.throwIfAborted();
 	if (sessionSandboxReserves.namespace !== deployment.workload.policy.namespace)
 		throw new Error("SESSION_RESERVE_DEPLOYMENT_CONFIGURATION_INVALID");
+	const conversation = await createPlatformConversationWorkerOptionsV2(signal);
 	return {
+		workerId: conversation.workerId,
+		connectRecoveryState: (
+			read: () => import("@agent-infra/platform-core").SessionRecoveryReserveWriterStateV1,
+		) => {
+			readRecoveryReserveState = read;
+		},
+		store: conversation.dispatchStore.openSessionReserveStore({
+			databaseUrl: deployment.workload.databaseUrl,
+			configuration: sessionSandboxReserves,
+			workspaceCheckpointProfile,
+		}),
 		databaseUrl: deployment.workload.databaseUrl,
 		configuration: sessionSandboxReserves,
 		workspaceCheckpointProfile,

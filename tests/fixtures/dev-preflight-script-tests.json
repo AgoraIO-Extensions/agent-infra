@@ -1,0 +1,18 @@
+{
+	"sources": {
+		"tests/dev-agents-app.test.mjs": "import \"../scripts/dev-agents/state.mjs\";\nimport { app } from \"../apps/platform-api/src/app.ts\";\n",
+		"tests/dev-agents-package.test.mjs": "import \"../scripts/dev-agents/state.mjs\";\nimport core from \"@agent-infra/platform-core\";\n",
+		"tests/dev-agents-deploy.test.mjs": "export * from \"../.github/scripts/pr-gates.mjs\";\nconst d = await import(\"../deploy/ack/x.ts\");\n",
+		"tests/dev-agents-dynamic.test.mjs": "import \"../scripts/dev-agents/state.mjs\";\nawait import(join(root, \"apps/web/x.mjs\"));\n",
+		"tests/dev-agents-builtins.test.mjs": "import assert from \"node:assert/strict\";\nimport { readFile } from \"fs/promises\";\n",
+		"tests/dev-agents-helper.mjs": "export * from \"../scripts/dev-agents/state.mjs\";\n",
+		"tests/dev-agents-shared.mjs": "export * from \"../scripts/dev-agents/state.mjs\";\n",
+		"tests/dev-agents-via-helper.test.mjs": "import { x } from \"./dev-agents-helper.mjs\";\nimport YAML from \"yaml\";\nimport { y } from \"./support/y.mjs\";\n",
+		"tests/support/y.mjs": "import { readFile } from \"node:fs/promises\";\n",
+		"apps/platform-api/src/shared.test.ts": "import { s } from \"../../../tests/dev-agents-shared.mjs\";\n"
+	},
+	"specifiers": {
+		"nonLiteral": "const m = await import(name);\n",
+		"literal": "import a from \"a\";\nimport \"b\";\nexport { c } from 'c';\nrequire(\"d\");\nawait import(\"e\", { with: {} });\n"
+	}
+}

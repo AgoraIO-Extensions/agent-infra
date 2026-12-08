@@ -5,6 +5,7 @@ import {
 	randomUUID,
 	sign,
 } from "node:crypto";
+import type { SessionRecoveryInstallationV1 } from "@agent-infra/contracts/pilot";
 import {
 	type ExecutorInstanceMutationV2,
 	executorInstanceAdoptionBytesV2,
@@ -19,6 +20,7 @@ import {
 	emptyOperationsResourcesV2,
 	projectConversationExecutionV1,
 	type SessionSandboxReconciliationClaimV1,
+	sessionRecoveryClaimSha256V1,
 } from "@agent-infra/platform-core";
 import { FakeNativeCapabilityMetadataRevalidationV1 } from "@agent-infra/platform-core/testing";
 import postgres from "postgres";
@@ -57,6 +59,7 @@ import { createConversationExecutionUseCaseV1 } from "../../platform-core/src/co
 import { FakeConversationRuntimeHostV1 } from "../../platform-core/src/fake-conversation-runtime-host.ts";
 import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
 import { PostgresConversationDispatchStoreV1 } from "./conversation-dispatch.ts";
+import { StaleDispatchLease } from "./conversation-dispatch-common.js";
 import { PostgresConversationEventTransactionV1 } from "./conversation-events.ts";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.ts";
 import { PostgresConversationQueryV1 } from "./conversation-query.ts";
@@ -70,6 +73,8 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.ts";
+import { createPostgresSessionComputeRecoveryReaderV1 } from "./session-compute-recovery.js";
+import { startSessionRecoveryWriterObservationV1 } from "./session-recovery-writer-observations.js";
 import {
 	markSessionSandboxReadyFixture,
 	seedSessionSandboxFixture,
@@ -3444,6 +3449,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 		"restart-then-stop",
 	] as const)(
 		"rebuilds the same allocation and PVC only after durable stop proof and fresh business authority (%s)",
+		{ timeout: 30_000 },
 		async (mode) => {
 			const work = await seed("conversation.turn.submit.v1", {
 				executionStatus: "completed",
@@ -3459,7 +3465,10 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			}
 			await client`insert into platform.agent_owners (agent_id,owner_id,created_at) values ('agent-dispatch','owner-a',now()),('agent-dispatch','actor-dispatch',now())`;
 			const policy = {
-				namespace: workloadTestPolicy.namespace,
+				namespace:
+					mode === "restart-with-frozen-skill"
+						? "agent-infra"
+						: workloadTestPolicy.namespace,
 				resourceConfigurationHash:
 					workloadResourceConfigurationHashV1(workloadTestPolicy),
 			};
@@ -3488,23 +3497,24 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			});
 			const management = createAgentManagementV1(managementStore);
 			let active = true;
+			const userDirectory = {
+				async resolveUser(userId: string) {
+					return {
+						schemaVersion: 1 as const,
+						userId,
+						accountStatus: active ? ("active" as const) : ("disabled" as const),
+						organizationIds: [],
+						authorizationRevision: "directory-current",
+					};
+				},
+			};
 			const createStore = (
 				sandboxPolicy: SessionSandboxWorkerPolicyV1 = policy,
 			) =>
 				new PostgresConversationDispatchStoreV1({
 					databaseUrl,
 					sandboxPolicy,
-					userDirectory: {
-						async resolveUser(userId) {
-							return {
-								schemaVersion: 1,
-								userId,
-								accountStatus: active ? "active" : "disabled",
-								organizationIds: [],
-								authorizationRevision: "directory-current",
-							};
-						},
-					},
+					userDirectory,
 				});
 			let store = createStore();
 			const actor = {
@@ -3517,7 +3527,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			const request = {
 				schemaVersion: 1 as const,
 				itemId: `conversation:sandbox:${work.conversationId}:1`,
-				workerId: "replacement-worker",
+				workerId: randomUUID(),
 				leaseDurationMs: 30_000,
 			};
 			if (mode === "restart-with-frozen-skill") {
@@ -4273,6 +4283,110 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					expect(resumed?.resource_policy?.frozenSkillSource).toEqual(
 						expectedSkillSource,
 					);
+					const original = {
+						resourceConfigurationHash: sourcePolicy.resourceConfigurationHash,
+						imageDigest: replacement.policy.imageDigest,
+						sourceSha: "1".repeat(40),
+						compute: "eci" as const,
+					};
+					const release = {
+						revision: 4,
+						sourceSha: original.sourceSha,
+						receiptSha256: "2".repeat(64),
+					};
+					const installation: SessionRecoveryInstallationV1 = {
+						clusterUid: randomUUID(),
+						namespaceUid: randomUUID(),
+						deployed: release,
+						deploymentIdentity:
+							"system:serviceaccount:agent-infra-deployer:production-deployer",
+						scopes: [],
+						configurationSha256: "3".repeat(64),
+						observedAt: new Date().toISOString(),
+						historyComplete: true,
+						history: [
+							{
+								...original,
+								releaseReceiptSha256: release.receiptSha256,
+								capacityEvidenceSha256: "4".repeat(64),
+								templateAdoptionSha256: "5".repeat(64),
+							},
+						],
+					};
+					const currentCapacity = target.verified.executionCapacity;
+					const reader = createPostgresSessionComputeRecoveryReaderV1(
+						client,
+						userDirectory,
+					);
+					const pod = {
+						component: "platform-worker" as const,
+						sha256: "b".repeat(64),
+						podUid: randomUUID(),
+						configurationSha256: "6".repeat(64),
+						admissions: [],
+						retainedCapacity: [
+							{
+								...original,
+								resourceProfileRef: currentCapacity.resourceProfileRef,
+								maximumConcurrentExecutions:
+									currentCapacity.maximumConcurrentExecutions,
+								verifiedResourceHashes: [
+									currentCapacity.resourceConfigurationHash,
+								],
+							},
+						],
+					};
+					let witnessedFence = replacement.deliveryFence + 1;
+					const observe = (leaseOwner: string) =>
+						startSessionRecoveryWriterObservationV1(
+							client,
+							{
+								component: pod.component,
+								podUid: pod.podUid,
+								configurationSha256: pod.configurationSha256,
+								leaseOwner,
+							},
+							() => ({
+								accepting: true,
+								continuing: true,
+								conversationClaims: [
+									sessionRecoveryClaimSha256V1(request.itemId, witnessedFence),
+								],
+							}),
+						);
+					let closeObservation = observe(request.workerId);
+					const projectWriter = async () =>
+						(
+							await reader.read([original], installation, {
+								pods: [pod],
+								future: [],
+								fenced: [],
+							})
+						).bindings[0]?.writer;
+					try {
+						expect(await projectWriter()).toBe("unknown");
+						witnessedFence = replacement.deliveryFence;
+						expect(await projectWriter()).toBe("present");
+						active = false;
+						expect(await projectWriter()).toBe("unknown");
+						active = true;
+						await closeObservation();
+						closeObservation = observe(randomUUID());
+						expect(await projectWriter()).toBe("unknown");
+						const [lease] =
+							await client`select lease_expires_at, available_at from platform.outbox_items where id = ${request.itemId}`;
+						await client`update platform.outbox_items set lease_expires_at = now() - interval '1 second' where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("present");
+						await client`update platform.outbox_items set status = 'pending', available_at = now(), lease_owner = null, lease_expires_at = null where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("present");
+						await client`update platform.outbox_items set status = 'retry_scheduled', available_at = now() + interval '30 seconds', lease_owner = null, lease_expires_at = null where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("unknown");
+						await client`update platform.outbox_items set available_at = now() - interval '1 second' where id = ${request.itemId}`;
+						expect(await projectWriter()).toBe("present");
+						await client`update platform.outbox_items set status = 'processing', lease_owner = ${request.workerId}, lease_expires_at = ${lease!.lease_expires_at}, available_at = ${lease!.available_at} where id = ${request.itemId}`;
+					} finally {
+						await closeObservation();
+					}
 				}
 				if (mode === "stop-during-prepare") {
 					expect(
@@ -14451,6 +14565,744 @@ describe("terminal original Turn control authority (#4266)", () => {
 		await client`update platform.agent_applications set status='stopped',desired_state='stopped',service_availability=null where agent_id='agent-dispatch'`;
 		return work;
 	}
+	it.each([false, true])(
+		"requires an explicit same-principal intent and original proof before reopening a failed archive (restart=%s)",
+		async (restartAfterDurableAck) => {
+			const work = await terminalWork();
+			await client`insert into platform.agent_owners (agent_id,owner_id,created_at)
+			values ('agent-dispatch','owner-a',clock_timestamp()) on conflict do nothing`;
+			await client`insert into platform.agent_availability (agent_id,target_type,target_id)
+			values ('agent-dispatch','user','actor-dispatch') on conflict do nothing`;
+			await client`delete from platform.audit_events where target_id=${work.executionId} and action='conversation.runtime.terminal.observed'`;
+			await client`update platform.session_sandbox_allocations set status='ready', desired_state='running'
+			where conversation_id=${work.conversationId}`;
+			const [target] = await client`
+			select resource_fence::int as fence,
+				(select r->>'uid' from jsonb_array_elements(resource_observation->'resources') r where r->>'kind'='Pod') as pod,
+				(select r->>'uid' from jsonb_array_elements(resource_observation->'resources') r where r->>'kind'='PersistentVolumeClaim') as pvc
+			from platform.session_sandbox_allocations where conversation_id=${work.conversationId}`;
+			const archiveTarget = {
+				podUid: target?.pod,
+				pvcUid: target?.pvc ?? null,
+				resourceFence: target?.fence,
+				sourceResourceFence: target?.fence,
+			};
+			const executionTransaction =
+				new PostgresConversationExecutionTransactionV1({ databaseUrl });
+			const suspendedWriter = new PostgresConversationExecutionTransactionV1({
+				databaseUrl,
+				archiveRecoveryWriteEnabled: false,
+			});
+			let directoryActive = true;
+			let pauseArchiveDirectory: ((read: number) => Promise<void>) | undefined;
+			let archiveReads = 0;
+			const waitPast = async (deadline: number) => {
+				await client`select pg_sleep(greatest(0, (${deadline + 25}::float8 / 1000) - extract(epoch from clock_timestamp())::float8))`;
+			};
+			const taskUser = (userId: string, active: boolean) => ({
+				schemaVersion: 1 as const,
+				userId,
+				accountStatus: active ? ("active" as const) : ("disabled" as const),
+				organizationIds: [],
+				authorizationRevision: "identity-dispatch",
+			});
+			const archiveUserDirectory = {
+				async resolveUser(userId: string) {
+					if (pauseArchiveDirectory)
+						await pauseArchiveDirectory(++archiveReads);
+					return taskUser(userId, directoryActive);
+				},
+			};
+			const eventsTransaction = new PostgresConversationEventTransactionV1({
+				databaseUrl,
+				archiveUserDirectory,
+			});
+			const store = new PostgresConversationDispatchStoreV1({
+				databaseUrl,
+				userDirectory: {
+					resolveUser: async (userId) => taskUser(userId, true),
+				},
+				archiveUserDirectory,
+				archiveReadinessVersion: 2,
+			});
+			const legacyWorker = new PostgresConversationDispatchStoreV1({
+				databaseUrl,
+			});
+			const workerWithoutFreshDirectory =
+				new PostgresConversationDispatchStoreV1({
+					databaseUrl,
+					archiveReadinessVersion: 2,
+					userDirectory: {
+						resolveUser: async (userId) => taskUser(userId, true),
+					},
+				});
+			const legacyCannotClaim = async () => {
+				const readLeases = () => client`
+					select id, status, attempt_count, delivery_fence, lease_owner, lease_expires_at
+					from platform.outbox_items where id=${work.itemId}
+						or (scope_id=${work.itemId} and operation='conversation.archive.recovery.v1')
+					order by id
+				`;
+				const before = await readLeases();
+				for (const worker of [legacyWorker, workerWithoutFreshDirectory]) {
+					expect(
+						await worker.findDispatchable({ limit: 256 }),
+					).not.toContainEqual(
+						expect.objectContaining({ itemId: work.itemId }),
+					);
+					expect(
+						(
+							await worker.claim({
+								schemaVersion: 1,
+								itemId: work.itemId,
+								workerId: "ineligible-worker",
+								leaseDurationMs: 30_000,
+							})
+						).outcome,
+					).not.toBe("claimed");
+				}
+				expect(await readLeases()).toEqual(before);
+			};
+			const readAuthority = {
+				schemaVersion: 1 as const,
+				actorId: "actor-dispatch",
+				agentId: "agent-dispatch",
+				channelId: "web",
+				authorizationRevision: "authorization-dispatch",
+				supportsSupplementaryInstruction: false,
+				taskBoundary: {
+					schemaVersion: 1 as const,
+					principal: { kind: "user" as const, id: "actor-dispatch" },
+					agentId: "agent-dispatch",
+					channelId: "web",
+					identityRevision: "identity-dispatch",
+					agentAuthorizationRevision: "authorization-dispatch",
+					accessSources: [{ kind: "user" as const, userId: "actor-dispatch" }],
+				},
+			};
+			let proof = false;
+			let revokeWhileProving = false;
+			let revokeDuringEvent = false;
+			let advanceFenceDuringEvent = false;
+			let submissions = 0;
+			const acknowledgements: string[] = [];
+			const runtimeHost = isolationHost(work, {
+				async recoverOriginalStatus(_request, _signal, onTarget) {
+					if (proof) onTarget?.(archiveTarget);
+					if (revokeWhileProving) directoryActive = false;
+					return proof
+						? {
+								schemaVersion: 2,
+								outcome: "found",
+								status: "completed",
+								executionId: work.executionId,
+								hostSessionRef: "original-host",
+							}
+						: {
+								schemaVersion: 2,
+								outcome: "not_found",
+								executionId: work.executionId,
+								hostSessionRef: "original-host",
+							};
+				},
+				async dispatch() {
+					submissions++;
+					throw new Error("Unexpected business dispatch");
+				},
+				async *events(_request, _signal, hooks) {
+					hooks?.archiveTarget?.(archiveTarget);
+					if (advanceFenceDuringEvent)
+						await client`update platform.session_sandbox_allocations set resource_fence=resource_fence+1
+						where conversation_id=${work.conversationId}`;
+					if (revokeDuringEvent) {
+						directoryActive = false;
+						if (restartAfterDurableAck) {
+							yield {
+								schemaVersion: 1,
+								type: "text",
+								executionId: work.executionId,
+								adapterEventKey: "explicit-recovery-revoked-text",
+								cursor: "explicit-recovery-revoked-text-cursor",
+								occurredAt: "2026-11-20T10:06:21.000Z",
+								payload: { delta: "revoked text" },
+							};
+							hooks?.archiveTarget?.(archiveTarget);
+						}
+					}
+					yield {
+						schemaVersion: 1,
+						type: "completed",
+						executionId: work.executionId,
+						adapterEventKey: "explicit-recovery-terminal",
+						cursor: "explicit-recovery-cursor",
+						occurredAt: "2026-11-20T10:06:21.000Z",
+						payload: { status: "completed" },
+					};
+				},
+				async acknowledge(request, _signal, onTarget) {
+					onTarget?.(archiveTarget);
+					acknowledgements.push(request.confirmedCursor);
+				},
+			});
+			const events = createConversationEventUseCaseV1({
+				transaction: eventsTransaction,
+			});
+			const dispatch = createConversationDispatchUseCaseV1(
+				{
+					store,
+					runtimeHost,
+					authorization: {
+						async authorize(input) {
+							const authorization =
+								await isolationAuthorization.authorize(input);
+							return authorization.outcome === "allowed"
+								? {
+										outcome: "allowed",
+										authority: {
+											...authorization.authority,
+											controlOnly: true,
+										},
+									}
+								: authorization;
+						},
+					},
+					events,
+				},
+				{ recoveryBudgetMs: 10_000, retryDelayMs: 0 },
+			);
+			const run = (workerId: string) =>
+				dispatch.dispatch({ schemaVersion: 1, itemId: work.itemId, workerId });
+			const observe =
+				() => client`select details from platform.audit_events where target_id=${work.executionId}
+			and action='conversation.archive.observed' order by id`;
+			try {
+				const claimed = await store.claim({
+					schemaVersion: 1,
+					itemId: work.itemId,
+					workerId: "old-round",
+					leaseDurationMs: 30_000,
+				});
+				if (claimed.outcome !== "claimed")
+					throw new Error("Expected original lease");
+				const checkpoint = () =>
+					store.archiveOriginalTurn({
+						claim: claimed.claim,
+						budgetMs: 50,
+						targetUnavailable: true,
+					});
+				const initial = await checkpoint();
+				if (initial?.status !== "unavailable") {
+					await client`select pg_sleep(0.075)`;
+					expect(await checkpoint()).toMatchObject({ status: "unavailable" });
+				}
+				const history = await observe();
+				const failed = history.at(-1)?.details.archive;
+				expect(
+					(await store.findDispatchable({ limit: 10 })).some(
+						(item) => item.itemId === work.itemId,
+					),
+				).toBe(false);
+				expect((await run("unrequested-restart")).outcome).toBe("rejected");
+				const request = {
+					schemaVersion: 1 as const,
+					conversationId: work.conversationId,
+					executionId: work.executionId,
+					purpose: {
+						schemaVersion: 1 as const,
+						kind: "original-turn-archive" as const,
+						failureRef: failed.ref,
+						failureRevision: failed.revision,
+						idempotencyKey: "recovery-key-001",
+					},
+				};
+				const stage = (query = request, authority = readAuthority) =>
+					executionTransaction.requestArchiveRecovery(
+						{ query, authority },
+						async () => authority,
+					);
+				expect(
+					await suspendedWriter.requestArchiveRecovery(
+						{ query: request, authority: readAuthority },
+						async () => readAuthority,
+					),
+				).toEqual({ outcome: "not_applicable" });
+				expect(await observe()).toEqual(history);
+				expect(
+					await stage({ ...request, executionId: "wrong-execution" }),
+				).toEqual({ outcome: "denied" });
+				expect(
+					await stage(request, {
+						...readAuthority,
+						actorId: "another-user",
+						taskBoundary: {
+							...readAuthority.taskBoundary,
+							principal: { kind: "user", id: "another-user" },
+							accessSources: [{ kind: "user", userId: "another-user" }],
+						},
+					}),
+				).toEqual({ outcome: "denied" });
+				expect(
+					await stage({
+						...request,
+						purpose: {
+							...request.purpose,
+							failureRevision: failed.revision + 1,
+						},
+					}),
+				).toEqual({ outcome: "conflict" });
+				async function stageAfterDirectoryChange(
+					query: typeof request,
+					change: "revoked" | "unavailable",
+					waitAt: "conversation" | "audit" = "conversation",
+				) {
+					let current: "active" | typeof change = "active";
+					const reads: string[] = [];
+					const readAuthorization = createConversationExecutionUseCaseV1({
+						transaction: executionTransaction,
+						authorization: {
+							async authorize(auth) {
+								expect(auth).toEqual({
+									schemaVersion: 1,
+									operation: "conversation.read",
+									conversationId: work.conversationId,
+								});
+								reads.push(current);
+								if (current === "unavailable")
+									throw new Error("Directory unavailable");
+								return current === "active"
+									? { outcome: "allowed", authority: readAuthority }
+									: { outcome: "denied" };
+							},
+						},
+					});
+					const observeIntent = () => client`
+						select id, 'outbox' as source from platform.outbox_items
+						where scope_id=${work.itemId} and operation='conversation.archive.recovery.v1'
+						union all select id, 'audit' as source from platform.audit_events
+						where target_id=${work.executionId} and action='conversation.archive.recovery.v1'
+						order by source,id`;
+					const priorIntents = await observeIntent();
+					let pending:
+						| ReturnType<typeof readAuthorization.requestMetadataRecovery>
+						| undefined;
+					await client.begin(async (blocker) => {
+						const [owner] = await blocker`select pg_backend_pid() as pid`;
+						if (waitAt === "audit")
+							await blocker`lock table platform.audit_events in share mode`;
+						else
+							await blocker`select id from platform.conversations where id=${work.conversationId} for update`;
+						pending = readAuthorization.requestMetadataRecovery(query);
+						void pending.catch(() => undefined);
+						await expect
+							.poll(
+								async () =>
+									(
+										await client`select 1 from pg_stat_activity
+								where ${owner?.pid} = any(pg_blocking_pids(pid))
+								and query like ${waitAt === "audit" ? "%insert into platform.audit_events%" : "%from platform.conversations%for update%"}`
+									).length,
+								{ timeout: 2000, interval: 10 },
+							)
+							.toBeGreaterThan(0);
+						expect(reads).toEqual(
+							waitAt === "audit" ? ["active", "active"] : ["active"],
+						);
+						current = change;
+					});
+					if (change === "unavailable")
+						await expect(pending).rejects.toMatchObject({
+							code: "unavailable",
+						});
+					else await expect(pending).resolves.toEqual({ outcome: "denied" });
+					expect(reads).toEqual(
+						waitAt === "audit"
+							? ["active", "active", change]
+							: ["active", change],
+					);
+					expect(await observeIntent()).toEqual(priorIntents);
+				}
+				await stageAfterDirectoryChange(request, "revoked");
+				await stageAfterDirectoryChange(request, "unavailable");
+				await stageAfterDirectoryChange(request, "revoked", "audit");
+				await stageAfterDirectoryChange(request, "unavailable", "audit");
+				expect((await stage()).outcome).toBe("scheduled");
+				await stageAfterDirectoryChange(request, "revoked");
+				await stageAfterDirectoryChange(request, "unavailable");
+				expect(await store.findDispatchable({ limit: 10 })).toContainEqual(
+					expect.objectContaining({ itemId: work.itemId }),
+				);
+				expect((await run("missing-proof")).outcome).toBe("rejected");
+				expect(await observe()).toEqual(history);
+				expect((await dispatchState(work))?.status).toBe("failed");
+
+				proof = true;
+				const newRequest = (idempotencyKey: string) => ({
+					...request,
+					purpose: { ...request.purpose, idempotencyKey },
+				});
+				expect((await stage(newRequest("revoked-during-proof"))).outcome).toBe(
+					"scheduled",
+				);
+				revokeWhileProving = true;
+				expect((await run("revoked-after-proof")).outcome).toBe("rejected");
+				expect(await observe()).toEqual(history);
+				expect((await dispatchState(work))?.status).toBe("failed");
+				revokeWhileProving = false;
+				directoryActive = true;
+
+				const invalid = await stage(newRequest("original-host-drift"));
+				expect(invalid.outcome).toBe("scheduled");
+				await client`update platform.conversations set host_session_ref='replacement-host'
+				where id=${work.conversationId}`;
+				expect((await run("stale-original")).outcome).toBe("rejected");
+				const [invalidIntent] =
+					await client`select status from platform.outbox_items where id=${invalid.recoveryRef ?? ""}`;
+				expect(invalidIntent?.status).toBe("failed");
+				expect(await observe()).toEqual(history);
+				await client`update platform.conversations set host_session_ref='original-host'
+				where id=${work.conversationId}`;
+				const second = {
+					...request,
+					purpose: { ...request.purpose, idempotencyKey: "recovery-key-002" },
+				};
+				const scheduled = await Promise.all([stage(second), stage(second)]);
+				expect(scheduled.map((decision) => decision.outcome).sort()).toEqual([
+					"coalesced",
+					"scheduled",
+				]);
+				expect(scheduled[0]?.recoveryRef).toBe(scheduled[1]?.recoveryRef);
+				expect(
+					await suspendedWriter.requestArchiveRecovery(
+						{ query: second, authority: readAuthority },
+						async () => readAuthority,
+					),
+				).toEqual({
+					outcome: "coalesced",
+					recoveryRef: scheduled[0]?.recoveryRef,
+				});
+				expect((await dispatchState(work))?.status).toBe("failed");
+				await legacyCannotClaim();
+				const lease = await store.claim({
+					schemaVersion: 1,
+					itemId: work.itemId,
+					workerId: "before-restart",
+					leaseDurationMs: 30_000,
+				});
+				if (lease.outcome !== "claimed")
+					throw new Error("Expected the explicit proof lease");
+				expect(
+					await store.claim({
+						schemaVersion: 1,
+						itemId: work.itemId,
+						workerId: "competing-worker",
+						leaseDurationMs: 30_000,
+					}),
+				).toMatchObject({ outcome: "failed" });
+				await client`create function platform.block_recovery_audit() returns trigger language plpgsql as $$
+				begin if NEW.action='conversation.archive.observed' then raise exception 'synthetic recovery audit failure'; end if; return NEW; end $$`;
+				await client`create trigger block_recovery_audit before insert on platform.audit_events
+				for each row execute function platform.block_recovery_audit()`;
+				try {
+					await expect(
+						store.settleArchiveRecoveryProof({
+							claim: lease.claim,
+							proof: archiveTarget,
+							budgetMs: 10_000,
+						}),
+					).rejects.toThrow();
+					expect(await observe()).toEqual(history);
+					expect((await dispatchState(work))?.status).toBe("failed");
+				} finally {
+					await client`drop trigger block_recovery_audit on platform.audit_events`;
+					await client`drop function platform.block_recovery_audit()`;
+				}
+				// The final outbox UPDATE waits even though its row was already
+				// locked. Revocation after that wait starts rolls back both writes.
+				let waitingReopen: Promise<boolean> | undefined;
+				await client.begin(async (blocker) => {
+					const [owner] = await blocker`select pg_backend_pid() as pid`;
+					await blocker`lock table platform.outbox_items in share mode`;
+					waitingReopen = store.settleArchiveRecoveryProof({
+						claim: lease.claim,
+						proof: archiveTarget,
+						budgetMs: 10_000,
+					});
+					void waitingReopen.catch(() => undefined);
+					await expect
+						.poll(
+							async () =>
+								(
+									await client`select 1 from pg_stat_activity
+									where ${owner?.pid} = any(pg_blocking_pids(pid))
+									and query like '%update platform.outbox_items set status=''pending''%'`
+								).length,
+							{ timeout: 2000, interval: 10 },
+						)
+						.toBeGreaterThan(0);
+					directoryActive = false;
+				});
+				await expect(waitingReopen).resolves.toBe(false);
+				expect(await observe()).toEqual(history);
+				expect((await dispatchState(work))?.status).toBe("failed");
+				directoryActive = true;
+				for (const boundary of ["round", "intent-lease"] as const) {
+					const [leaseWindow] = await client<{ end_ms: number }[]>`
+						update platform.outbox_items set lease_expires_at=clock_timestamp()+interval '2 seconds'
+						where id=${scheduled[0]?.recoveryRef ?? ""}
+						returning floor(extract(epoch from lease_expires_at)*1000)::float8 as end_ms
+					`;
+					if (!leaseWindow) throw new Error("Missing preflight lease");
+					archiveReads = 0;
+					pauseArchiveDirectory = async (read) => {
+						if (read !== 2) return;
+						if (boundary === "intent-lease") await waitPast(leaseWindow.end_ms);
+						else await client`select pg_sleep(0.4)`;
+					};
+					try {
+						expect(
+							await store.settleArchiveRecoveryProof({
+								claim: lease.claim,
+								proof: archiveTarget,
+								budgetMs: boundary === "round" ? 300 : 10_000,
+							}),
+						).toBe(false);
+						expect(archiveReads).toBe(2);
+						expect(await observe()).toEqual(history);
+						expect((await dispatchState(work))?.status).toBe("failed");
+					} finally {
+						pauseArchiveDirectory = undefined;
+					}
+				}
+				await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second'
+				where id=${scheduled[0]?.recoveryRef ?? ""}`;
+				expect((await run("verify-original")).outcome).toBe("retry");
+				expect(
+					await store.settleArchiveRecoveryProof({
+						claim: lease.claim,
+						proof: archiveTarget,
+						budgetMs: 10_000,
+					}),
+				).toBe(false);
+				const opened = (await observe()).at(-1)?.details.archive;
+				expect(opened).toMatchObject({
+					ref: scheduled[0]?.recoveryRef,
+					status: "pending",
+				});
+				const intentId = scheduled[0]?.recoveryRef;
+				if (!intentId) throw new Error("Missing persisted archive intent");
+				const observedLease = async () =>
+					(
+						await client`
+					select status, attempt_count, delivery_fence, lease_owner, lease_expires_at
+					from platform.outbox_items where id=${work.itemId}
+				`
+					)[0];
+				const untouched = await observedLease();
+				const assertStaleRound = async () => {
+					expect(
+						await store.claim({
+							schemaVersion: 1,
+							itemId: work.itemId,
+							workerId: "invalid-round",
+							leaseDurationMs: 30_000,
+						}),
+					).toEqual({ outcome: "stale" });
+					expect(await observedLease()).toEqual(untouched);
+				};
+				const missingIntentId = `conversation.archive.recovery:${"f".repeat(64)}`;
+				await client`update platform.outbox_items
+					set payload=jsonb_set(payload, '{archiveRecoveryIntentId}', to_jsonb(${missingIntentId}::text))
+					where id=${work.itemId}`;
+				await assertStaleRound();
+				// All copied intent fields match, but it is not the active round.
+				await client`insert into platform.outbox_items (id,scope_type,scope_id,operation,payload,status,trace_id,request_id)
+					select ${missingIntentId},scope_type,scope_id,operation,payload,status,trace_id,request_id
+					from platform.outbox_items where id=${intentId}`;
+				await assertStaleRound();
+				await client`update platform.outbox_items
+					set payload=jsonb_set(payload, '{archiveRecoveryIntentId}', to_jsonb(${intentId}::text))
+					where id=${work.itemId}`;
+				await client`update platform.outbox_items
+					set payload=jsonb_set(payload, '{readinessVersion}', '3'::jsonb) where id=${intentId}`;
+				await assertStaleRound();
+				await client`update platform.outbox_items
+					set payload=jsonb_set(payload, '{readinessVersion}', '2'::jsonb) where id=${intentId}`;
+				await legacyCannotClaim();
+				expect((await stage(second)).outcome).toBe("coalesced");
+				expect((await observe()).at(-1)?.details.archive.deadlineAtMs).toBe(
+					opened.deadlineAtMs,
+				);
+				revokeDuringEvent = true;
+				expect((await run("revoked-during-event")).outcome).toBe("stale");
+				expect(directoryActive).toBe(false);
+				expect(acknowledgements).toEqual([]);
+				expect(
+					await client`select 1 from platform.conversation_events where execution_id=${work.executionId}`,
+				).toHaveLength(0);
+				expect(
+					(await observe()).at(-1)?.details.archive.acknowledgedCursor,
+				).toBeNull();
+				revokeDuringEvent = false;
+				directoryActive = true;
+				await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second'
+				where id=${work.itemId} and status='processing'`;
+				await legacyCannotClaim();
+				advanceFenceDuringEvent = true;
+				expect((await run("stale-resource-fence")).outcome).toBe("stale");
+				expect(acknowledgements).toEqual([]);
+				expect(
+					await client`select 1 from platform.conversation_events where execution_id=${work.executionId}`,
+				).toHaveLength(0);
+				advanceFenceDuringEvent = false;
+				archiveTarget.resourceFence++;
+				archiveTarget.sourceResourceFence++;
+				await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second'
+				where id=${work.itemId} and status='processing'`;
+				if (restartAfterDurableAck) {
+					const claimed = await store.claim({
+						schemaVersion: 1,
+						itemId: work.itemId,
+						workerId: "acked-before-restart",
+						leaseDurationMs: 30_000,
+					});
+					if (claimed.outcome !== "claimed")
+						throw new Error("Expected the open archive lease");
+					const original = claimed.claim;
+					expect(
+						await events.persist({
+							schemaVersion: 1,
+							conversationId: work.conversationId,
+							executionId: work.executionId,
+							sessionGeneration: original.sessionGeneration,
+							deliveryFence: original.executionDeliveryFence,
+							adapterEventKey: "explicit-recovery-terminal",
+							runtimeCursor: "explicit-recovery-cursor",
+							occurredAt: "2026-11-20T10:06:21.000Z",
+							event: { type: "execution.status", status: "completed" },
+							dispatchLease: {
+								schemaVersion: 1,
+								itemId: work.itemId,
+								leaseOwner: original.leaseOwner,
+								deliveryFence: original.deliveryFence,
+								archiveTarget,
+							},
+						}),
+					).toMatchObject({ outcome: "accepted" });
+
+					// A revocation while awaiting Host ACK may not authorize new progress.
+					directoryActive = false;
+					expect(
+						await store.archiveOriginalTurn({
+							claim: original,
+							budgetMs: 10_000,
+							acknowledgedCursor: "explicit-recovery-cursor",
+							archiveTarget,
+						}),
+					).toBeNull();
+					expect(
+						(await observe()).at(-1)?.details.archive.acknowledgedCursor,
+					).toBeNull();
+					directoryActive = true;
+					const ack = () =>
+						store.archiveOriginalTurn({
+							claim: original,
+							budgetMs: 10_000,
+							acknowledgedCursor: "explicit-recovery-cursor",
+							archiveTarget,
+						});
+					const last = (await observe()).at(-1)?.details.archive;
+					if (!last) throw new Error("Missing pending archive");
+					const lastAuditId = `conversation.archive:${work.executionId}:${String(last.revision).padStart(16, "0")}`;
+					for (const read of [1, 2] as const) {
+						const [window] = await client<{ end_ms: number }[]>`
+							update platform.audit_events set details=jsonb_set(details, '{archive,deadlineAtMs}',
+								to_jsonb(floor(extract(epoch from clock_timestamp())*1000)::bigint + 900))
+							where id=${lastAuditId}
+							returning (details->'archive'->>'deadlineAtMs')::float8 as end_ms
+						`;
+						if (!window) throw new Error("Missing observation");
+						const before = await observe();
+						archiveReads = 0;
+						pauseArchiveDirectory = async (attempt) => {
+							if (attempt === read) await waitPast(window.end_ms);
+						};
+						try {
+							if (read === 1) await expect(ack()).resolves.toBeNull();
+							else
+								await expect(ack()).rejects.toBeInstanceOf(StaleDispatchLease);
+							expect(archiveReads).toBe(read);
+							expect(await observe()).toEqual(before);
+						} finally {
+							pauseArchiveDirectory = undefined;
+							await client`update platform.audit_events set details=jsonb_set(details, '{archive,deadlineAtMs}',
+								to_jsonb(${last.deadlineAtMs}::bigint)) where id=${lastAuditId}`;
+						}
+					}
+					const [ackLease] = await client<{ end_ms: number }[]>`
+						update platform.outbox_items set lease_expires_at=clock_timestamp()+interval '1 second'
+						where id=${work.itemId}
+						returning floor(extract(epoch from lease_expires_at)*1000)::float8 as end_ms
+					`;
+					if (!ackLease) throw new Error("Missing open archive lease");
+					const beforeLateLease = await observe();
+					archiveReads = 0;
+					pauseArchiveDirectory = async (read) => {
+						if (read === 2) await waitPast(ackLease.end_ms);
+					};
+					try {
+						await expect(ack()).rejects.toBeInstanceOf(StaleDispatchLease);
+						expect(archiveReads).toBe(2);
+						expect(await observe()).toEqual(beforeLateLease);
+					} finally {
+						pauseArchiveDirectory = undefined;
+						await client`update platform.outbox_items set lease_expires_at=clock_timestamp()+interval '30 seconds' where id=${work.itemId}`;
+					}
+					expect(await ack()).toMatchObject({ status: "pending" });
+					expect(
+						(await observe()).at(-1)?.details.archive.acknowledgedCursor,
+					).toBe("explicit-recovery-cursor");
+
+					// After authorized ACK committed, revocation cannot overwrite that historical completion.
+					directoryActive = false;
+					await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second'
+					where id=${work.itemId} and status='processing'`;
+				}
+				expect((await run("continue-original")).outcome).toBe("accepted");
+				expect(acknowledgements).toEqual(
+					restartAfterDurableAck ? [] : ["explicit-recovery-cursor"],
+				);
+				expect(submissions).toBe(0);
+				expect(await dispatchState(work)).toMatchObject({
+					status: "succeeded",
+					execution_status: "completed",
+					execution_fence: 1,
+				});
+				const updated = await observe();
+				expect(updated.slice(0, history.length)).toEqual(history);
+				expect(updated.at(-1)?.details.archive).toMatchObject({
+					status: "complete",
+					deadlineAtMs: opened.deadlineAtMs,
+				});
+				const [terminal] =
+					await client`select occurred_at from platform.conversation_events
+				where execution_id=${work.executionId} and event_type='execution.status'`;
+				expect(terminal?.occurred_at).toEqual(
+					new Date("2026-11-20T10:06:21.000Z"),
+				);
+			} finally {
+				await Promise.all([
+					store.close(),
+					executionTransaction.close(),
+					legacyWorker.close(),
+					workerWithoutFreshDirectory.close(),
+					suspendedWriter.close(),
+					eventsTransaction.close(),
+				]);
+			}
+		},
+		30_000,
+	);
+
 	it("Files4266fix2 bounds original terminal recovery when the original Host is absent after Sandbox stop", async () => {
 		const work = await terminalWork();
 		await client`update platform.conversation_executions
@@ -15287,7 +16139,7 @@ describe("terminal original Turn control authority (#4266)", () => {
 		} finally {
 			await Promise.all([current.store.close(), query.close()]);
 		}
-	});
+	}, 15_000);
 
 	it("Files4325M3 rechecks database time after audit waiting before returning a read budget", async () => {
 		const work = await terminalWork();

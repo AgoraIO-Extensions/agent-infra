@@ -1778,6 +1778,55 @@ console.log("SYNTH_HISTORY_SCAN_COMPLETE");`;
 // same boundary comes from the runtime image probe instead, so this refuses to run
 // rather than reporting a boundary as a harness failure.
 it.skipIf(!process.env.CODEX_ISOLATION_BINARY || process.platform !== "darwin")(
+	"starts the official pinned Darwin Driver and verifies its permission profile",
+	async () => {
+		const binary = process.env.CODEX_ISOLATION_BINARY;
+		if (!binary) throw new Error("Missing pinned executable");
+		const directory = await mkdtemp(join(tmpdir(), "native-darwin-readiness-"));
+		const model = await isolationModel();
+		let driver: CodexRuntimeDriver | undefined;
+		try {
+			const launcher = await nativeIsolationLauncher(
+				directory,
+				binary,
+				model.url,
+			);
+			driver = await CodexRuntimeDriver.open({
+				path: join(directory, "driver.json"),
+				launchPath: [launcher.bin, "/usr/bin", "/bin"].join(delimiter),
+				configVersion: "darwin-readiness-fixture",
+				defaultModelOptionId: "synthetic",
+				defaultReasoningLevel: "high",
+				authorizeExternalAction: async () => ({ revalidate: () => {} }),
+				modelOptions: [
+					{
+						modelOptionId: "synthetic",
+						model: "gpt-5.3-codex",
+						endpoint: model.url,
+						credential: "synthetic-local-isolation-key",
+						reasoningLevels: ["high"],
+					},
+				],
+			});
+			await expect(
+				driver.probeReadiness(AbortSignal.timeout(15_000)),
+			).resolves.toBeDefined();
+			expect(await launcher.observations()).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({ method: "initialize" }),
+					expect.objectContaining({ method: "config/read" }),
+				]),
+			);
+		} finally {
+			await driver?.close();
+			await model.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	},
+	30_000,
+);
+
+it.skipIf(!process.env.CODEX_ISOLATION_BINARY || process.platform !== "darwin")(
 	"requires real Codex cross-user data isolation with successful owner controls",
 	async () => {
 		const binary = process.env.CODEX_ISOLATION_BINARY;
@@ -1898,15 +1947,19 @@ it.skipIf(!process.env.CODEX_ISOLATION_BINARY || process.platform !== "darwin")(
 			}
 		}
 		async function open() {
+			if (!model) throw new Error("Missing local model fixture");
 			driver = await CodexRuntimeDriver.open({
 				path: join(directory, "driver.json"),
 				configVersion: "synthetic-config-1",
 				defaultModelOptionId: "synthetic",
 				defaultReasoningLevel: "high",
+				authorizeExternalAction: async () => ({ revalidate: () => {} }),
 				modelOptions: [
 					{
 						modelOptionId: "synthetic",
 						model: "gpt-5.3-codex",
+						endpoint: model.url,
+						credential: "synthetic-local-isolation-key",
 						reasoningLevels: ["high"],
 					},
 				],

@@ -646,12 +646,21 @@ if (process.env.RUN_CAPTURE_REGISTERED_POLICY === 'true') {
 return { ...input, client: { namespace: input.policy.namespace } }; };
 `,
 	);
-	await writeFile(
-		join(directory, "workload-runtime.js"),
-		`export const workloadResourceConfigurationHashV1 = () => 'synthetic-hash';
-export const createSessionSandboxWorkerPolicyV1 = () => ({ namespace: 'worker-binding', resourceConfigurationHash: 'synthetic-hash' });
+	// Exercise the real admission projection while isolating unrelated runtime ports.
+	await build({
+		stdin: {
+			contents: `export { sessionRecoveryConversationAdmissionsV1 } from "./workload-runtime.ts";
+export const workloadResourceConfigurationHashV1 = () => ${JSON.stringify(workloadResourceConfigurationHashV1(workloadTestPolicy))};
+export const createSessionSandboxWorkerPolicyV1 = ({ policy }) => ({ namespace: policy.namespace, resourceConfigurationHash: workloadResourceConfigurationHashV1() });
 export const createWorkloadReadinessLedgerV1 = () => ({});`,
-	);
+			resolveDir: new URL(".", import.meta.url).pathname,
+		},
+		bundle: true,
+		packages: "external",
+		platform: "node",
+		format: "esm",
+		outfile: join(directory, "workload-runtime.js"),
+	});
 	await writeFile(
 		join(directory, "conversation-deployment.js"),
 		`
@@ -905,6 +914,24 @@ try {
    process.exit(0);
  }
 	const conversation = await entry.createPlatformConversationWorkerOptionsV2(signal);
+ if (process.env.RUN_ARCHIVE_DISCOVERY === 'true') {
+   try {
+     const due = await conversation.dispatchStore.findDispatchable({limit: 16, signal});
+     console.log(JSON.stringify(due.map(({itemId}) => itemId).sort()));
+   } finally {
+     await conversation.closeDeployment?.();
+     await entry.closePlatformWorkerSharedDeploymentV1();
+   }
+   process.exit(0);
+ }
+	if (process.env.RUN_ARCHIVE_DIRECTORY === 'true') {
+   const userId = 'actor-fixture';
+   const ordinary = await conversation.directory.resolveUser(userId);
+   const archive = await conversation.archiveUserDirectory?.resolveUser(userId);
+   console.log(JSON.stringify({ ordinary, archive: archive ?? null }));
+   await conversation.closeDeployment();
+   process.exit(0);
+ }
 	if (process.env.RUN_MANUAL_ENABLED) {
 	 const bootstrap = globalThis.manualBootstrap;
 	 try {
@@ -1346,6 +1373,97 @@ it("uses the selected deployment database for all Worker consumers and prepares 
 		installationConfigured: false,
 	});
 });
+
+it("wires a replacement identity adapter's independent archive port and never falls back to its ordinary directory", async () => {
+	const path = join(directory, "configuration.mjs");
+	const original = await readFile(path, "utf8");
+	const ordinary = {
+		schemaVersion: 1,
+		userId: "actor-fixture",
+		accountStatus: "active",
+		organizationIds: ["ordinary-team"],
+		authorizationRevision: "ordinary",
+	};
+	const archive = {
+		...ordinary,
+		organizationIds: [],
+		authorizationRevision: "fresh",
+	};
+	const withoutFresh = `${original}\nexport const directory = { resolveUser: async () => (${JSON.stringify(ordinary)}) };\n`;
+	try {
+		await writeFile(path, withoutFresh);
+		const missing = run({ RUN_ARCHIVE_DIRECTORY: "true" });
+		expect(missing.status, missing.stderr || missing.stdout).toBe(0);
+		expect(JSON.parse(missing.stdout)).toEqual({ ordinary, archive: null });
+		await writeFile(
+			path,
+			`${withoutFresh}export const archiveUserDirectory = { resolveUser: async () => (${JSON.stringify(archive)}) };\n`,
+		);
+		const provided = run({ RUN_ARCHIVE_DIRECTORY: "true" });
+		expect(provided.status, provided.stderr || provided.stdout).toBe(0);
+		expect(JSON.parse(provided.stdout)).toEqual({ ordinary, archive });
+	} finally {
+		await writeFile(path, original);
+	}
+});
+
+it("discovers V2 archive work through the deployed shared Store only with an independent directory", async () => {
+	const { migratePlatformDatabase } = await import(
+		"@agent-infra/platform-store"
+	);
+	const path = join(directory, "configuration.mjs");
+	const original = await readFile(path, "utf8");
+	const database = await startPostgresTestDatabase("worker-entry-archive");
+	try {
+		await migratePlatformDatabase({ databaseUrl: database.databaseUrl });
+		const sql = openPostgresTestClient(database, 1);
+		try {
+			// Discovery only. An expired in-flight row exercises the persisted V2
+			// marker independently of the underlying Turn's claim-time proof.
+			await sql`
+				insert into platform.outbox_items
+					(id, scope_type, scope_id, operation, payload, status, attempt_count,
+					 delivery_fence, lease_owner, lease_expires_at, trace_id)
+				values
+					('archive-v2', 'conversation', 'conversation-fixture',
+					 'conversation.turn.submit.v1',
+					 '{"archiveRecoveryIntentId":"original-control-intent","archiveReadinessVersion":2}',
+					 'processing', 1, 5, 'previous-worker', now() - interval '1 minute', 'trace-fixture'),
+					('ordinary-stop', 'conversation', 'conversation-fixture',
+					 'conversation.turn.stop.v1', '{}', 'pending', 0, 0, null, null, 'trace-fixture')
+			`;
+			const readLease = () => sql`
+				select status, attempt_count, delivery_fence, lease_owner, lease_expires_at
+				from platform.outbox_items where id = 'archive-v2'
+			`;
+			const before = await readLease();
+			const env = {
+				RUN_ARCHIVE_DISCOVERY: "true",
+				PLATFORM_DATABASE_URL: database.databaseUrl,
+			};
+			for (const enabled of [false, true]) {
+				await writeFile(
+					path,
+					`${original}
+export const directory = { resolveUser: async () => null };
+${enabled ? "export const archiveUserDirectory = { resolveUser: async () => null };" : ""}
+`,
+				);
+				const result = run(env);
+				expect(result.status, result.stderr || result.stdout).toBe(0);
+				expect(JSON.parse(result.stdout)).toEqual(
+					enabled ? ["archive-v2", "ordinary-stop"] : ["ordinary-stop"],
+				);
+				expect(await readLease()).toEqual(before);
+			}
+		} finally {
+			await sql.end();
+		}
+	} finally {
+		await writeFile(path, original);
+		await database.stop();
+	}
+}, 60_000);
 
 it("wires the Core replacement probe through the Worker assembly", () => {
 	const result = run({ RUN_CORE_PROBE: "true" });

@@ -34,6 +34,7 @@ export function fakeGithub(world) {
 					number,
 					world.issues?.[number] ?? {
 						open: !(world.closed ?? []).includes(number),
+						type: "Issue",
 					},
 				]),
 			),
@@ -64,13 +65,19 @@ export function fakeDesktop(world) {
 				]),
 			),
 		blocked: () => false,
-		objective: async () => null,
+		// No rollout to read: the status falls back to `mtimeMs`.
+		turnAt: () => undefined,
+		// A thread goal, or null when the thread has none or it cannot be read.
+		objective: async (session) => world.objectives?.[session] ?? null,
 		cliPath: () => undefined,
 		freeBytes: () => world.freeBytes ?? 500 * GIB,
 		queue: (session, message) => {
 			queued.push({ session, message });
 			return true;
 		},
+		inQueue: (session) => queued.some((item) => item.session === session),
+		// No rollout to read: no session is running a turn.
+		inTurn: () => false,
 	};
 }
 
@@ -108,7 +115,7 @@ export function harness(world = {}) {
 				codex,
 				checkout: "/checkout",
 				diskPath: dir,
-				targets: [],
+				targets: world.targets ?? [],
 				notify: (message) => {
 					messages.push(message);
 					return true;
@@ -157,6 +164,7 @@ export function issue(session, ...handoffs) {
 	let from = session;
 	return {
 		open: true,
+		type: "Issue",
 		issue: { body: provenance(session), user },
 		comments: handoffs.map((to, index) => {
 			const at = new Date(Date.UTC(2026, 11, 1, index)).toISOString();

@@ -38,6 +38,79 @@ const script = new URL(
 	import.meta.url,
 ).pathname;
 
+test("the production template preflight reports job input syntax failures safely", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "template-preflight-diagnostics-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const job = join(dir, "job.json");
+	await writeFile(job, "synthetic private job payload", { mode: 0o600 });
+	const result = spawnSync(
+		process.execPath,
+		[script, "--production-job", job],
+		{
+			encoding: "utf8",
+			timeout: 10_000,
+		},
+	);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(
+		result.stderr,
+		"ACK_TEMPLATE_PREFLIGHT_JOB_INPUT_SYNTAX_ERROR\n",
+	);
+});
+
+test("the production template preflight preserves fixed codes and falls back for unknown errors", () => {
+	const cases = [
+		[["--production-job"], "JOB_REQUIRED"],
+		[["--production-job", "relative-fixture.json"], "JOB_PATH_INVALID"],
+		[
+			["--production-job", join(tmpdir(), "A".repeat(4096))],
+			"ACK_TEMPLATE_PREFLIGHT_FAILED",
+		],
+		[[join(tmpdir(), "A".repeat(4096))], "ACK_TEMPLATE_PREFLIGHT_FAILED"],
+	];
+	for (const [args, code] of cases) {
+		const result = spawnSync(process.execPath, [script, ...args], {
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		assert.equal(result.status, 1);
+		assert.equal(result.stdout, "");
+		assert.equal(result.stderr, `${code}\n`);
+	}
+});
+
+test("the production preflight falls back for an unknown uppercase error message", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "template-preflight-diagnostics-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const fixture = join(dir, "synthetic-error.mjs");
+	const job = join(dir, "job.json");
+	await writeFile(
+		fixture,
+		`
+		import fs from "node:fs/promises";
+		import { syncBuiltinESMExports } from "node:module";
+		const lstat = fs.lstat;
+		fs.lstat = (path, ...options) => {
+			if (path === ${JSON.stringify(job)}) throw new Error("PREFLIGHT_SYNTHETIC_PRIVATE_MARKER");
+			return lstat(path, ...options);
+		};
+		syncBuiltinESMExports();
+	`,
+	);
+	const result = spawnSync(
+		process.execPath,
+		["--import", fixture, script, "--production-job", job],
+		{
+			encoding: "utf8",
+			timeout: 10_000,
+		},
+	);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(result.stderr, "ACK_TEMPLATE_PREFLIGHT_FAILED\n");
+});
+
 test("template model config binds the relay credential into the V4 option", async () => {
 	const source = await readFile(script, "utf8");
 	assert.match(
@@ -442,6 +515,56 @@ console.log(JSON.stringify({metadata:{uid:"other-cluster"}}));`,
 	}
 });
 
+test("Codex Native preflight requires isolated resources before signing", () => {
+	const job = {
+		...baseJob,
+		templateId: "codex",
+		driver: "codex",
+		protocol: "openai-responses-v1",
+	};
+	const render = (input) =>
+		renderTemplatePreflightPod({
+			job: input,
+			owner: "codex-native-test",
+			publicKey: "public",
+			modelConfig: "{}",
+			serviceToken: "synthetic",
+		});
+	assert.throws(() => render(job), /CODEX_NATIVE_RESOURCE_PROFILE_REQUIRED/);
+	const { pod, serviceAccount, networkPolicy, pvc } = render({
+		...job,
+		resourceProfileRef: "native-fixture",
+		storageClassName: "disk",
+		storageSize: "20Gi",
+		modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
+	});
+	assert.equal(pod.spec.serviceAccountName, serviceAccount.metadata.name);
+	assert.equal(pod.spec.automountServiceAccountToken, false);
+	assert.equal(pod.spec.shareProcessNamespace, false);
+	assert.deepEqual(
+		pod.spec.volumes.find(({ name }) => name === "tmp"),
+		{
+			name: "tmp",
+			emptyDir: { medium: "Memory", sizeLimit: "128Mi" },
+		},
+	);
+	assert.deepEqual(
+		networkPolicy.spec.podSelector.matchLabels,
+		pod.metadata.labels,
+	);
+	assert.equal(
+		pod.spec.volumes[0].persistentVolumeClaim.claimName,
+		pvc.metadata.name,
+	);
+	assert.equal(
+		pod.spec.containers[0].env.find(
+			({ name }) => name === "AGENT_INFRA_RUNTIME_ISOLATION_MODE",
+		).value,
+		"container-boundary",
+	);
+});
+
 test("Codex SDK preflight uses Responses and its private Codex companion", () => {
 	const job = {
 		...baseJob,
@@ -563,9 +686,14 @@ test("OpenCode preflight renders the CPU split selected for that SDK image", () 
 test("Pi SDK preflight selects the same transport as its session Pod and keeps the model key execution scoped", () => {
 	const job = {
 		...baseJob,
+		resourceProfileRef: "pi-test",
+		storageClassName: "disk",
+		storageSize: "1Gi",
+		modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
 		templateId: "pi",
 		driver: "pi",
-		transport: "paseo-sdk",
+		transport: "paseo-sdk-pod",
 	};
 	const { pod } = renderTemplatePreflightPod({
 		job,
@@ -578,7 +706,7 @@ test("Pi SDK preflight selects the same transport as its session Pod and keeps t
 		pod.spec.containers[0].env.filter(
 			(e) => e.name === "AGENT_INFRA_RUNTIME_TRANSPORT",
 		),
-		[{ name: "AGENT_INFRA_RUNTIME_TRANSPORT", value: "paseo-sdk" }],
+		[{ name: "AGENT_INFRA_RUNTIME_TRANSPORT", value: "paseo-sdk-pod" }],
 	);
 	assert.equal(
 		pod.metadata.annotations["k8s.aliyun.com/eci-auto-imc"],
@@ -589,6 +717,10 @@ test("Pi SDK preflight selects the same transport as its session Pod and keeps t
 	);
 	assert.throws(() =>
 		validateTemplatePreflightJob({ ...job, protocol: "openai-responses-v1" }),
+	);
+	assert.throws(
+		() => validateTemplatePreflightJob({ ...job, transport: "paseo-sdk" }),
+		/PREFLIGHT_TRANSPORT_INVALID/u,
 	);
 });
 
@@ -787,6 +919,8 @@ childProcess.execFileSync = (command, args, options) => {
   }
   if (script.includes('createHash')) return job.runtimeModuleSha256;
   const proofArgs = args.slice(scriptIndex + 2);
+  if (proofArgs.at(-1) === 'model-facts' && process.env.ACK_SDK_FIXTURE_OUTCOME === 'journal-readback')
+    return 'synthetic malformed model facts';
   fs.appendFileSync(path.join(directory, 'proof-roots.jsonl'), JSON.stringify(proofArgs[0]) + '\\n');
   proofArgs[0] = path.join(directory, proofArgs[0].replace('/var/lib/agent-runtime/', ''));
   return originalExec(process.execPath, ['-e', script, ...proofArgs], options);
@@ -880,7 +1014,7 @@ globalThis.fetch = async (url, options) => {
         {...base,adapterEventKey:'error',cursor:'c2',type:'error',payload:{code:'RUNTIME_EXECUTION_FAILED',message:'Runtime execution failed',retryable:false}},
         {...base,adapterEventKey:'end',cursor:'c3',type:'completed',payload:{status:'failed'}}]});
     }
-    if (!['completed', 'transient-health', 'transient-clock-budget'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
+    if (!['completed', 'transient-health', 'transient-clock-budget', 'journal-readback'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
       const payload = { kind: 'model', phase: 'unknown', operationRef: 'model-1', attemptRef: 'attempt-1',
         failureCode: 'response_incomplete', durationMs: 37,
         model: { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel } };
@@ -1129,7 +1263,7 @@ globalThis.fetch = async (url, options) => {
 		await assert.rejects(stat(join(foreignOutput, "terminal-failure.json")), {
 			code: "ENOENT",
 		});
-		for (const outcome of ["unknown", "failed"]) {
+		for (const outcome of ["unknown", "failed", "journal-readback"]) {
 			const input = await save(
 				outcome + "-job.json",
 				JSON.stringify({
@@ -1139,6 +1273,12 @@ globalThis.fetch = async (url, options) => {
 			);
 			const rejected = run(input, outcome);
 			assert.equal(rejected.status, 1, rejected.stderr);
+			if (outcome === "journal-readback") {
+				const diagnostic = JSON.parse(rejected.stderr);
+				assert.equal(diagnostic.errorName, "SyntaxError");
+				assert.equal(diagnostic.stage, "actual-runtime-events");
+				continue;
+			}
 			const expected =
 				outcome === "failed"
 					? { completedStatus: "failed" }
@@ -1206,13 +1346,13 @@ test("Pi validation receipt keeps the execution and its verified SDK transport",
 	const measured = {
 		templateId: "pi",
 		executionId: "e",
-		transport: "paseo-sdk",
+		transport: "paseo-sdk-pod",
 		transportEvidence: "original-pi-driver-session",
 	};
 	const receipt = templatePreflightValidationReceipt(measured);
 	assert.equal(receipt.schemaVersion, 3);
 	assert.equal(receipt.executionId, "e");
-	assert.equal(receipt.transport, "paseo-sdk");
+	assert.equal(receipt.transport, "paseo-sdk-pod");
 	assert.equal(receipt.transportEvidence, measured.transportEvidence);
 	assert.throws(() =>
 		templatePreflightValidationReceipt({

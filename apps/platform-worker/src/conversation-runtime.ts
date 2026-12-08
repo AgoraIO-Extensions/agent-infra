@@ -1,7 +1,6 @@
 import type { KeyObject } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
-import { hasCorePodAdmissionSendMargin } from "@agent-infra/agent-runtime";
 import type { ApprovedConnectionConsumerTargetV1 } from "@agent-infra/contracts/connection-consumer-profile";
 import type {
 	RuntimeBrowserHandoffRequestV3,
@@ -31,6 +30,7 @@ import { parseRuntimeOAuthConfigurationsByAgentAndPrincipalV1 } from "@agent-inf
 import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
 import { validateRuntimeModelProjectionV4 } from "@agent-infra/model-catalog";
 import {
+	type ConversationArchiveTargetProofV1,
 	type ConversationDispatchAuthorizationPortV1,
 	type ConversationDispatchClaimV1,
 	type ConversationRuntimeDispatchRequestV1,
@@ -223,9 +223,10 @@ export interface ConversationRuntimeOptionsV2 {
 		readonly skipControlReadiness?: true;
 		/** Require a fresh Session Sandbox resource receipt for a control route. */
 		readonly requireSandboxObservation?: true;
+		readonly archiveRecovery?: true;
 	}) => Promise<{
 		readonly baseUrl: string;
-		readonly corePodAdmission?: true;
+		readonly archiveTarget?: ConversationArchiveTargetProofV1;
 		readonly sessionBrowserFacts?: true;
 		readonly oauthServiceToken?: string;
 		readonly serviceToken: string;
@@ -711,6 +712,12 @@ export function createConversationRuntimeV2(
 				workload: beforeRoute.record.workload,
 				sandboxResource: state.sandboxResource,
 				...executionPodBinding(state, command),
+				...(context.claim.archiveRecovery
+					? {
+							requireSandboxObservation: true as const,
+							archiveRecovery: true as const,
+						}
+					: {}),
 				purpose: authority.purpose,
 				command,
 				// 签名 readiness 只要求在发送前最后一次解析执行（#2134）：通常是 postTarget，
@@ -769,6 +776,12 @@ export function createConversationRuntimeV2(
 				workload: finalRoute.record.workload,
 				sandboxResource: state.sandboxResource,
 				...executionPodBinding(state, command),
+				...(context.claim.archiveRecovery
+					? {
+							requireSandboxObservation: true as const,
+							archiveRecovery: true as const,
+						}
+					: {}),
 				purpose: finalRoute.authority.purpose,
 				command,
 				...(reusableFinalTarget ? {} : { reuseSignedReadiness: true as const }),
@@ -832,6 +845,12 @@ export function createConversationRuntimeV2(
 					workload: postTargetRoute.record.workload,
 					sandboxResource: state.sandboxResource,
 					...executionPodBinding(state, command),
+					...(context.claim.archiveRecovery
+						? {
+								requireSandboxObservation: true as const,
+								archiveRecovery: true as const,
+							}
+						: {}),
 					purpose: postTargetRoute.authority.purpose,
 					command,
 				}),
@@ -840,6 +859,7 @@ export function createConversationRuntimeV2(
 		}
 		if (
 			postTarget.workerId !== options.signing.workerId ||
+			(context.claim.archiveRecovery && !postTarget.archiveTarget) ||
 			!isDeepStrictEqual(postTarget, finalTarget)
 		)
 			unavailable("RUNTIME_ROUTE_STALE");
@@ -967,18 +987,26 @@ export function createConversationRuntimeV2(
 		prepared: Awaited<ReturnType<typeof prepare>>,
 		command: Command,
 		signal: AbortSignal,
+		allowCursorProgress = false,
 	) {
 		return observeDrainStage(
 			prepared.context.claim,
 			"drain.route",
 			signal,
-			() => assertCurrentPreparedCore(prepared, command, signal),
+			() =>
+				assertCurrentPreparedCore(
+					prepared,
+					command,
+					signal,
+					allowCursorProgress,
+				),
 		);
 	}
 	async function assertCurrentPreparedCore(
 		prepared: Awaited<ReturnType<typeof prepare>>,
 		command: Command,
 		signal: AbortSignal,
+		allowCursorProgress = false,
 	) {
 		const state = await stateFor(prepared.context, signal);
 		const decision = await current(prepared.context, state, command, signal);
@@ -995,6 +1023,7 @@ export function createConversationRuntimeV2(
 		// before #1611; expiring during them never aborts the drain.
 		const age = now() - prepared.routeProof.observedAt;
 		const reuseRoute =
+			!prepared.context.claim.archiveRecovery &&
 			eventCommands.includes(command) &&
 			age >= 0 &&
 			age < eventRouteProofMaxAgeMs;
@@ -1014,10 +1043,18 @@ export function createConversationRuntimeV2(
 					workload: decision.record.workload,
 					sandboxResource: state.sandboxResource,
 					...executionPodBinding(state, command),
+					...(prepared.context.claim.archiveRecovery
+						? {
+								requireSandboxObservation: true as const,
+								archiveRecovery: true as const,
+							}
+						: {}),
 					purpose: decision.authority.purpose,
 					command,
 					// 准备阶段最后一次解析已对同一 Pod 完成签名 readiness，发送前复核沿用（#2134）。
-					reuseSignedReadiness: true,
+					...(!prepared.context.claim.archiveRecovery
+						? { reuseSignedReadiness: true as const }
+						: {}),
 				}),
 				signal,
 			);
@@ -1041,7 +1078,9 @@ export function createConversationRuntimeV2(
 		// #3445：补充指令与原 Turn 的事件排空是两个 outbox item，排空提交事件会并发推进 Runtime
 		// 游标；补充指令不读取事件，只忽略游标的变化，其他字段仍逐一复核。
 		const comparable = (value: ConversationRuntimeStateV2) =>
-			command === "turn.supplement" ? { ...value, runtimeCursor: null } : value;
+			command === "turn.supplement" || allowCursorProgress
+				? { ...value, runtimeCursor: null }
+				: value;
 		if (!isDeepStrictEqual(comparable(fenced), comparable(prepared.state)))
 			unavailable("RUNTIME_FENCE_STALE");
 		signal.throwIfAborted();
@@ -1168,18 +1207,6 @@ export function createConversationRuntimeV2(
 		const claim = prepared.context.claim;
 		return createWorkerRuntimeHostClientV4({
 			...prepared.target,
-			...(prepared.target.corePodAdmission
-				? {
-						assertCoreAdmissionSendMargin: () => {
-							if (!hasCorePodAdmissionSendMargin(prepared.target.serviceToken))
-								throw new ConversationRuntimeHostError(
-									"RUNTIME_UNAVAILABLE",
-									true,
-									{ notSent: true },
-								);
-						},
-					}
-				: {}),
 			nativeToolTemplate: prepared.nativeToolTemplate,
 			fetch: options.fetch,
 			verifyGrant: signV4.verify,
@@ -1587,6 +1614,7 @@ export function createConversationRuntimeV2(
 	async function recover(
 		request: OriginalStatusRequest | ConversationRuntimeStatusRequestV2,
 		signal?: AbortSignal,
+		archiveTarget?: (proof: ConversationArchiveTargetProofV1) => void,
 	) {
 		const active = combined(signal);
 		const prepared = await prepare(request, "session.status", active);
@@ -1752,6 +1780,27 @@ export function createConversationRuntimeV2(
 			{ ...body, grant: signRequest(body, authority, "session.status") },
 			active,
 		);
+		if (context.claim.archiveRecovery?.preflightFence !== undefined) {
+			// Match the original signed route and durable operation again after the remote wait.
+			const afterProof = await prepare(request, "session.status", active);
+			if (
+				!isDeepStrictEqual(afterProof.target, prepared.target) ||
+				!isDeepStrictEqual(afterProof.authority, prepared.authority) ||
+				!isDeepStrictEqual(originalStatusBody(afterProof), body) ||
+				!isDeepStrictEqual(
+					afterProof.state.sandboxResource,
+					state.sandboxResource,
+				)
+			)
+				unavailable("RUNTIME_ROUTE_STALE");
+		}
+
+		if (
+			archiveTarget &&
+			response.outcome === "found" &&
+			prepared.target.archiveTarget
+		)
+			archiveTarget(prepared.target.archiveTarget);
 		if (response.outcome === "found" && !state.hostSessionRef)
 			return {
 				schemaVersion: 2 as const,
@@ -1808,6 +1857,7 @@ export function createConversationRuntimeV2(
 						runtimeGrant: reference,
 						...(context.kind === "legacy-control" ||
 						claim.metadataRecovery ||
+						claim.archiveRecovery ||
 						controlOnlyStop
 							? { controlOnly: true as const }
 							: {}),
@@ -2126,7 +2176,7 @@ export function createConversationRuntimeV2(
 				active,
 			);
 		},
-		async acknowledge(request, signal) {
+		async acknowledge(request, signal, archiveTarget) {
 			const active = combined(signal);
 			const proven = drains.get(contextFor(request));
 			if (proven) {
@@ -2154,12 +2204,17 @@ export function createConversationRuntimeV2(
 							),
 					);
 					drains.set(prepared.context, prepared);
+					if (prepared.context.claim.archiveRecovery)
+						await assertCurrentPrepared(prepared, "events.ack", active);
+					if (prepared.target.archiveTarget)
+						archiveTarget?.(prepared.target.archiveTarget);
 					continueSafetyEvidence(prepared);
 					return;
 				} catch (error) {
 					// Nothing was sent. A changed authority, such as a revocation or a
 					// stop since the last read, is signed by a full preparation below.
 					if (
+						prepared.context.claim.archiveRecovery ||
 						active.aborted ||
 						(!reuseRejected && !(await stopInvalidated(error, request, active)))
 					)
@@ -2171,12 +2226,17 @@ export function createConversationRuntimeV2(
 				drains.set(prepared.context, prepared);
 				try {
 					await acknowledgePrepared(prepared, request.confirmedCursor, active);
+					if (prepared.context.claim.archiveRecovery)
+						await assertCurrentPrepared(prepared, "events.ack", active);
+					if (prepared.target.archiveTarget)
+						archiveTarget?.(prepared.target.archiveTarget);
 					continueSafetyEvidence(prepared);
 					return;
 				} catch (error) {
 					// The pre-send check failed, so nothing was sent; a stop that landed
 					// after this preparation is signed by the next one (#2712).
 					if (
+						prepared.context.claim.archiveRecovery ||
 						attempt >= eventPreparationAttempts ||
 						!(await stopInvalidated(error, request, active))
 					)
@@ -2226,6 +2286,15 @@ export function createConversationRuntimeV2(
 					let streamFailure: ConversationRuntimeHostError | undefined;
 					try {
 						for await (const event of readPreparedEvents(prepared, active)) {
+							if (prepared.context.claim.archiveRecovery)
+								await assertCurrentPrepared(
+									prepared,
+									"events.persist",
+									active,
+									true,
+								);
+							if (prepared.target.archiveTarget)
+								hooks?.archiveTarget?.(prepared.target.archiveTarget);
 							delivered++;
 							yield event;
 							if (event.type === "completed") terminal = true;

@@ -78,6 +78,7 @@ import {
 	projectDiscoveredPaseoCommands,
 	projectNativeMetadataCommandsV1,
 	projectNativeMetadataSkillsV1,
+	uninstalledSkillHubGenerationV1,
 } from "./native-metadata-projection.js";
 import { PiCompanionNotReady } from "./paseo-pod.js";
 import { isPaseoSubmissionConflict } from "./paseo-transport-error.js";
@@ -505,6 +506,13 @@ function unavailable(): never {
 		"unavailable",
 	);
 }
+function nativeMetadataSessionNotLoaded(): never {
+	throw new RuntimeHostError(
+		"RUNTIME_NATIVE_METADATA_SESSION_NOT_LOADED",
+		"Original native Session is not loaded",
+		409,
+	);
+}
 function nativeMetadataUnsupported(): never {
 	throw new RuntimeHostError(
 		"RUNTIME_NATIVE_METADATA_UNSUPPORTED",
@@ -626,7 +634,8 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		if (options.paseoCommandDiscovery)
 			this.readNativeMetadataV2 = async (_selector, read) => {
 				const native = this.handles.get(read.nativeSessionRef)?.native;
-				if (!native?.nativeId.startsWith("paseo:")) unavailable();
+				if (!native) nativeMetadataSessionNotLoaded();
+				if (!native.nativeId.startsWith("paseo:")) nativeMetadataUnsupported();
 				const directory = await this.discoverNativeCommands({
 					...read,
 					revalidate: async () => {
@@ -3640,6 +3649,12 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		read: RuntimeNativeMetadataReadContextV1,
 	): Promise<NativeMetadataProjectionV1> {
 		read.assertCurrent();
+		if (
+			selector !== "status" &&
+			!this.closed &&
+			!this.handles.has(read.nativeSessionRef)
+		)
+			nativeMetadataSessionNotLoaded();
 		const nativeRead: SessionNativeCommandReadContext = {
 			nativeSessionRef: read.nativeSessionRef,
 			signal: read.signal,
@@ -3834,9 +3849,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	async discoverNativeSkills(read: SessionNativeCommandReadContext) {
 		const handle = this.handles.get(read.nativeSessionRef);
 		const directory = this.options.skillDirectory;
-		if (!handle || !directory) throw new RuntimeSkillDirectoryErrorV1();
-		const generationId = directory.generationId;
-		const projectionSnapshot = JSON.stringify(directory.findSkills());
+		if (!handle) throw new RuntimeSkillDirectoryErrorV1();
+		const generationId = directory?.generationId;
+		const projectionSnapshot = JSON.stringify(directory?.findSkills());
 		const assertCurrent = () => {
 			if (
 				read.signal.aborted ||
@@ -3846,8 +3861,8 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			)
 				throw new RuntimeSkillDirectoryErrorV1();
 			if (
-				directory.generationId !== generationId ||
-				JSON.stringify(directory.findSkills()) !== projectionSnapshot
+				directory?.generationId !== generationId ||
+				JSON.stringify(directory?.findSkills()) !== projectionSnapshot
 			)
 				throw new RuntimeSkillDirectoryErrorV1();
 			read.assertCurrent();
@@ -3866,10 +3881,15 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			assertCurrent();
 		};
 		await revalidate();
+		directory?.nativeSkillPaths?.();
 		handle.native.assertUnambiguousSkill?.();
-		const entries = directory.findSkills().map((entry) => ({ ...entry }));
+		const entries =
+			directory?.findSkills().map((entry) => ({ ...entry })) ?? [];
 		await revalidate();
-		return { generationId, entries };
+		return {
+			generationId: generationId ?? uninstalledSkillHubGenerationV1,
+			entries,
+		};
 	}
 
 	/** Read one deployment-owned Hub resource without creating a native Turn. */

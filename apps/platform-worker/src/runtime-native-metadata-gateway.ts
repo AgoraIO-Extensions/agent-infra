@@ -12,7 +12,8 @@ import {
 	RuntimeNativeMetadataBindingResponseV1Schema,
 	type RuntimeNativeMetadataProofV1,
 	type RuntimeNativeMetadataReadRequestV1,
-	RuntimeNativeMetadataReadResponseV1OrV2Schema,
+	RuntimeNativeMetadataReadResultV1Schema,
+	runtimeNativeMetadataReadResultBindingV1,
 	runtimeNativeMetadataRequestSigningPayloadV1,
 } from "@agent-infra/contracts/runtime";
 import { logNativeMetadataHop } from "@agent-infra/native-metadata-transport";
@@ -222,7 +223,7 @@ export function createWorkerRuntimeNativeMetadataGatewayV1(options: {
 			value: PlatformNativeMetadataReadRequestV1,
 			signal: AbortSignal,
 		): Promise<
-			import("@agent-infra/contracts/runtime").RuntimeNativeMetadataReadResponseV1OrV2
+			import("@agent-infra/contracts/runtime").RuntimeNativeMetadataReadResultV1
 		> {
 			if (signal.aborted) unavailable();
 			const request = PlatformNativeMetadataReadRequestV1Schema.parse(value);
@@ -301,10 +302,10 @@ export function createWorkerRuntimeNativeMetadataGatewayV1(options: {
 					signal: deliverySignal,
 				});
 				deliverySignal.addEventListener("abort", release, { once: true });
-				let response: import("@agent-infra/contracts/runtime").RuntimeNativeMetadataReadResponseV1OrV2;
+				let response: import("@agent-infra/contracts/runtime").RuntimeNativeMetadataReadResultV1;
 				try {
 					deliverySignal.throwIfAborted();
-					response = RuntimeNativeMetadataReadResponseV1OrV2Schema.parse(
+					response = RuntimeNativeMetadataReadResultV1Schema.parse(
 						await transport.read(
 							{
 								...parsedBinding,
@@ -319,11 +320,13 @@ export function createWorkerRuntimeNativeMetadataGatewayV1(options: {
 					// The abort handler removes this entry and cancels any outstanding callback.
 					delivery.abort();
 				}
-				const { projection: _projection, ...responseBinding } = response;
+				const responseBinding =
+					runtimeNativeMetadataReadResultBindingV1(response);
 				if (
 					runtimeNativeMetadataRequestSigningPayloadV1(responseBinding) !==
 						runtimeNativeMetadataRequestSigningPayloadV1(parsedBinding) ||
-					response.projection.selector !== parsedBinding.selector
+					("projection" in response &&
+						response.projection.selector !== parsedBinding.selector)
 				)
 					unavailable();
 				advance("current-after");

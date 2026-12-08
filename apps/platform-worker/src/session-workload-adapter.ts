@@ -13,7 +13,6 @@ import {
 	piPodPaths,
 	providerEvidenceEnv,
 	providerImageEnv,
-	requestCorePodAdmission,
 	resolveProviderRegistration,
 	supportsPaseoSessionBrowser,
 	verifyCodexSessionExecutorBindingV1,
@@ -52,6 +51,7 @@ import type {
 	V1PersistentVolumeClaim,
 	V1Pod,
 	V1PodSecurityContext,
+	V1PodSpec,
 	V1Secret,
 	V1Service,
 	V1ServiceAccount,
@@ -154,6 +154,7 @@ import { writeWorkspaceSnapshotSecretV1 } from "./workspace-snapshot-secret.js";
  */
 export interface SessionSandboxRuntimeInputV1 {
 	readonly browserWorkloadRevision?: number;
+	readonly archiveReadinessWorkloadRevision?: number;
 	readonly textOnly?: true;
 	readonly transport?: "paseo-sdk" | "paseo-sdk-pod";
 	readonly companionCpuLimitPercent?: 80;
@@ -191,6 +192,25 @@ export interface SessionSandboxRuntimeInputV1 {
 	readonly custom?: {
 		readonly secretRefs: readonly AgentWorkloadDesiredV1["secretRefs"][number][];
 	};
+}
+
+/** Apply only to new/running resources. Historical render and cleanup still use the original inputs. */
+export function assertSessionSandboxRuntimeForCreateV1(
+	allocation: SessionSandboxResourceInputV1,
+) {
+	if (allocation.desiredState !== "running") return;
+	const runtime = allocation.runtime;
+	if (!runtime || runtime.transport === "paseo-sdk")
+		throw new WorkloadKubernetesError("policy");
+	if (
+		runtime.driver === "codex" &&
+		!runtime.transport &&
+		!runtime.sessionExecutor &&
+		(runtime.codexContainerBoundaryEnabled !== true ||
+			allocation.oauthProvisioning ||
+			allocation.connectionInstallBootstrap)
+	)
+		throw new WorkloadKubernetesError("policy");
 }
 
 export interface SessionSandboxCustomSecretMaterializationV1 {
@@ -912,6 +932,7 @@ const requiredRuntimeInputKeys = [
 ];
 const optionalRuntimeInputKeys = [
 	"browserWorkloadRevision",
+	"archiveReadinessWorkloadRevision",
 	"textOnly",
 	"transport",
 	"companionCpuLimitPercent",
@@ -938,6 +959,9 @@ function validateRuntimeInput(runtime: SessionSandboxRuntimeInputV1) {
 					!optionalRuntimeInputKeys.includes(key),
 			) ||
 			!["codex", "claude", "acp", "pi"].includes(runtime.driver) ||
+			(runtime.archiveReadinessWorkloadRevision !== undefined &&
+				(!Number.isSafeInteger(runtime.archiveReadinessWorkloadRevision) ||
+					runtime.archiveReadinessWorkloadRevision < 1)) ||
 			(runtime.browserWorkloadRevision !== undefined &&
 				(!Number.isSafeInteger(runtime.browserWorkloadRevision) ||
 					runtime.browserWorkloadRevision < 1 ||
@@ -1131,9 +1155,12 @@ function validateNativeMetadataWorkerEgressV1(
 }
 
 /** Runtime Host inputs; both credentials are references into this Sandbox's Secret. */
+const archiveReadinessBindingEnvironment =
+	"AGENT_INFRA_RUNTIME_ARCHIVE_READINESS_BINDING";
+
 function runtimeEnvironment(
 	allocation: SessionSandboxResourceInputV1,
-	custom?: SessionSandboxCustomSecretMaterializationV1,
+	ownerEnvironmentNames?: readonly string[],
 ): V1EnvVar[] {
 	// 排空（drain-only）allocation 的 runtime 为 null：stopped 状态不创建资源，无需环境变量。
 	if (!allocation.runtime) return [];
@@ -1142,6 +1169,20 @@ function runtimeEnvironment(
 		secretKeyRef: { name: allocation.secretName, key, optional: false },
 	});
 	const platform = [
+		...(runtime.archiveReadinessWorkloadRevision
+			? [
+					{
+						name: archiveReadinessBindingEnvironment,
+						value: JSON.stringify({
+							workerId: runtime.workerId,
+							agentId: allocation.agentId,
+							workloadRevision: runtime.archiveReadinessWorkloadRevision,
+							fence: allocation.resourceFence,
+							imageDigest: allocation.imageDigest.split("@")[1],
+						}),
+					},
+				]
+			: []),
 		...(runtime.browserWorkloadRevision
 			? [
 					{
@@ -1222,7 +1263,7 @@ function runtimeEnvironment(
 							valueFrom: secretRef("token"),
 						},
 					]),
-			...(custom?.environmentNames ?? []).map((name) => ({
+			...(ownerEnvironmentNames ?? []).map((name) => ({
 				name,
 				valueFrom: secretRef(name),
 			})),
@@ -1316,6 +1357,7 @@ const registeredPodUidEnvironment = "AGENT_INFRA_REGISTERED_SESSION_POD_UID";
 
 function renderSessionSandboxResourcesV1(
 	allocation: SessionSandboxResourceInputV1,
+	archiveOwnerEnvironmentNames?: readonly string[],
 ): SessionSandboxResourceSetV1 {
 	const skillMount =
 		allocation.skillHub && !allocation.skillDeliveryImage
@@ -1323,11 +1365,15 @@ function renderSessionSandboxResourcesV1(
 					skillGenerationId: allocation.skillHub.generationId,
 				})
 			: null;
-	const custom = customSecretMaterializations.get(allocation);
+	const custom =
+		archiveOwnerEnvironmentNames === undefined
+			? customSecretMaterializations.get(allocation)
+			: undefined;
 	if (
 		allocation.desiredState === "running" &&
 		allocation.runtime?.custom &&
-		!custom
+		!custom &&
+		archiveOwnerEnvironmentNames === undefined
 	)
 		throw new WorkloadKubernetesError("policy");
 	if (
@@ -1350,7 +1396,10 @@ function renderSessionSandboxResourcesV1(
 			new Set(custom.environmentNames).size !== custom.environmentNames.length)
 	)
 		throw new WorkloadKubernetesError("policy");
-	const runtimeEnv = runtimeEnvironment(allocation, custom);
+	const runtimeEnv = runtimeEnvironment(
+		allocation,
+		archiveOwnerEnvironmentNames ?? custom?.environmentNames,
+	);
 	if (
 		allocation.desiredState === "running" &&
 		(allocation.connectionConsumerSnapshot === null ||
@@ -1533,23 +1582,6 @@ function renderSessionSandboxResourcesV1(
 		},
 	};
 	if (allocation.podController && pod.spec) {
-		if (allocation.runtime?.transport === undefined)
-			pod.spec.containers[0]?.env?.push(
-				{
-					name: "AGENT_INFRA_CORE_POD_UID",
-					valueFrom: {
-						fieldRef: { apiVersion: "v1", fieldPath: "metadata.uid" },
-					},
-				},
-				{
-					name: "AGENT_INFRA_CORE_CONVERSATION_KEY",
-					value: codexConversationKey({
-						agentId: allocation.agentId,
-						conversationId: allocation.sessionId,
-						sessionGeneration: allocation.generation,
-					}),
-				},
-			);
 		if (!allocation.corePlacement) throw new WorkloadKubernetesError("policy");
 		Object.assign(
 			pod.spec,
@@ -1889,7 +1921,7 @@ function renderSessionSandboxResourcesV1(
 		// runtime 为 null 只出现在排空 #1481（按 Sandbox 投影 Runtime 输入）之前准备的来源：
 		// 当时不创建 Runtime Secret。这里的无数据 Secret 只保持资源集合的形状，不会被创建；
 		// observe（control）与 cleanup 对这类来源允许 Secret 不存在（#2885）。
-		...(allocation.runtime
+		...(allocation.runtime && archiveOwnerEnvironmentNames === undefined
 			? {
 					data: {
 						token: Buffer.from(allocation.runtime.serviceToken).toString(
@@ -2326,6 +2358,38 @@ function volumeSourcePodMatches(current: V1Pod, expected: V1Pod) {
 	return podSpecMatches(current, expected);
 }
 
+function compatibleArchiveReadinessPodSpec(
+	current: V1PodSpec | undefined,
+	expected: V1PodSpec | undefined,
+) {
+	const liveHost = current?.containers.find(
+		({ name }) => name === sessionSandboxRuntimeContainerName,
+	);
+	if (
+		!expected ||
+		!liveHost ||
+		liveHost.env?.some(
+			({ name }) => name === archiveReadinessBindingEnvironment,
+		)
+	)
+		return expected;
+	// A retained pre-V2 Pod remains usable by existing operations. This
+	// allowance cannot produce a V2 proof because that needs the Host binding.
+	return {
+		...expected,
+		containers: expected.containers.map((container) =>
+			container.name === sessionSandboxRuntimeContainerName
+				? {
+						...container,
+						env: container.env?.filter(
+							({ name }) => name !== archiveReadinessBindingEnvironment,
+						),
+					}
+				: container,
+		),
+	};
+}
+
 function podSpecMatches(current: KubernetesObject, expected: V1Pod) {
 	const acs = expected.metadata?.labels?.["alibabacloud.com/acs"] === "true";
 	const annotations = current.metadata?.annotations;
@@ -2409,7 +2473,10 @@ function podSpecMatches(current: KubernetesObject, expected: V1Pod) {
 						: {}),
 				}
 			: originalSpec;
-	const expectedSpec = expected.spec;
+	const expectedSpec = compatibleArchiveReadinessPodSpec(
+		currentSpec,
+		expected.spec,
+	);
 	const restore = expectedSpec?.initContainers?.find(
 		({ name }) => name === checkpointRestoreContainerV1,
 	);
@@ -3132,6 +3199,49 @@ export class SessionExecutorStartupExpiredV1 extends WorkloadKubernetesError {
 	}
 }
 
+/** Observe the Owner references on the original immutable Pod without opening its Secret. */
+function requireArchiveOwnerEnvironmentNames(
+	allocation: SessionSandboxAllocationV1,
+	pod: V1Pod | null,
+	previous: readonly SessionSandboxResourceIdentityV1[],
+	expected: readonly string[] | undefined,
+) {
+	const prior = previous.filter((resource) => resource.kind === "Pod");
+	if (
+		prior.length !== 1 ||
+		prior[0]?.namespace !== allocation.namespace ||
+		prior[0].name !== allocation.podName ||
+		!prior[0].uid ||
+		!pod?.metadata?.resourceVersion ||
+		pod.metadata.uid !== prior[0].uid ||
+		pod.metadata.namespace !== allocation.namespace ||
+		pod.metadata.name !== allocation.podName ||
+		pod.metadata.deletionTimestamp ||
+		!hasSessionSandboxIdentityV1(pod, allocation)
+	)
+		throw new WorkloadKubernetesError("conflict");
+	const names =
+		pod.spec?.containers
+			.find((entry) => entry.name === sessionSandboxRuntimeContainerName)
+			?.env?.flatMap((entry) => {
+				const ref = entry.valueFrom?.secretKeyRef;
+				return /^[A-Za-z_][A-Za-z0-9_]*$/.test(entry.name) &&
+					!entry.name.startsWith("AGENT_INFRA_") &&
+					ref?.name === allocation.secretName &&
+					ref.key === entry.name &&
+					ref.optional === false
+					? [entry.name]
+					: [];
+			}) ?? [];
+	if (
+		!expected ||
+		expected.length !== allocation.runtime?.custom?.secretRefs.length ||
+		!isDeepStrictEqual(names.toSorted(), expected)
+	)
+		throw new WorkloadKubernetesError("conflict");
+	return expected;
+}
+
 export function createSessionSandboxWorkloadAdapterV1(options: {
 	readonly fetch?: typeof fetch;
 	readonly client: WorkerKubernetesClientV1;
@@ -3332,7 +3442,13 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			current.spec.operatingMode !== "Running" ||
 			current.spec.volumeClaimTemplates?.length ||
 			stableJson(current.spec.podTemplate) !==
-				stableJson(expected.spec.podTemplate)
+				stableJson({
+					...expected.spec.podTemplate,
+					spec: compatibleArchiveReadinessPodSpec(
+						current.spec.podTemplate.spec,
+						expected.spec.podTemplate.spec,
+					),
+				})
 		)
 			throw new WorkloadKubernetesError("conflict");
 		return {
@@ -3658,15 +3774,13 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 		) {
 			if (options.client.namespace !== allocation.namespace)
 				throw new WorkloadKubernetesError("policy");
-			// 只有排空（stopped）允许 runtime 为 null；运行中的 allocation 缺 runtime 会建出
-			// 缺 Secret / env 的 Pod，必须在任何写入之前拒绝（#2885）。
-			if (allocation.desiredState === "running" && allocation.runtime === null)
-				throw new WorkloadKubernetesError("policy");
+			assertSessionSandboxRuntimeForCreateV1(allocation);
 			if (
 				allocation.podController &&
 				(allocation.namespace !== "ack-community-m1-4405" ||
 					allocation.desiredState !== "running" ||
 					allocation.runtime?.driver !== "codex" ||
+					allocation.runtime.transport !== "paseo-sdk-pod" ||
 					allocation.runtime.custom ||
 					allocation.runtime.codexContainerBoundaryEnabled ||
 					allocation.codexSessionExecutor ||
@@ -4002,14 +4116,23 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 		async observe(
 			allocation: SessionSandboxAllocationV1,
 			previous: readonly SessionSandboxResourceIdentityV1[] = [],
-			operation: "business" | "control" | "recover-original" = "business",
+			operation:
+				| "business"
+				| "control"
+				| "recover-original"
+				| "archive-original" = "business",
 			confirmRestore?: (
 				evidence: NonNullable<
 					SessionSandboxObservationV1["workspaceCheckpointRestore"]
 				>,
 			) => Promise<boolean>,
+			archiveOwnerEnvironmentNames?: readonly string[],
 		): Promise<SessionSandboxObservationV1> {
-			const purpose = operation === "recover-original" ? "business" : operation;
+			const archiveReadOnly = operation === "archive-original";
+			const purpose =
+				operation === "recover-original" || archiveReadOnly
+					? "business"
+					: operation;
 			if (options.client.namespace !== allocation.namespace)
 				throw new WorkloadKubernetesError("policy");
 			validateAllocation(
@@ -4026,11 +4149,26 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			let runtimeStarting = false;
 			let workspaceSnapshot: SessionSandboxObservationV1["workspaceSnapshot"];
 			let restoreEvidence: SessionSandboxObservationV1["workspaceCheckpointRestore"];
-			const expectedResources = sessionSandboxResourcesV1(
-				purpose === "control"
-					? { ...allocation, desiredState: "stopped" }
-					: allocation,
-			);
+			const observeOwnerMetadata =
+				archiveReadOnly && allocation.runtime?.custom !== undefined;
+			const originalPod = observeOwnerMetadata
+				? await options.client.read<V1Pod>("Pod", allocation.podName)
+				: null;
+			const expectedResources = observeOwnerMetadata
+				? renderSessionSandboxResourcesV1(
+						allocation,
+						requireArchiveOwnerEnvironmentNames(
+							allocation,
+							originalPod,
+							previous,
+							archiveOwnerEnvironmentNames,
+						),
+					)
+				: sessionSandboxResourcesV1(
+						purpose === "control"
+							? { ...allocation, desiredState: "stopped" }
+							: allocation,
+					);
 			// #1481（按 Sandbox 投影 Runtime 输入）之前准备的来源没有模型投影，排空 allocation 的
 			// runtime 为 null：当时不创建 Runtime Secret，资源规格也由当时的模板渲染，今天的模板
 			// 复现不了。这类来源的 control 观测只按归属标记与 UID 识别（#2885）。
@@ -4041,7 +4179,12 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					const kind =
 						expected.kind as SessionSandboxResourceIdentityV1["kind"];
 					const name = expected.metadata?.name ?? "";
-					const current = await options.client.read(kind, name);
+					const current =
+						observeOwnerMetadata && kind === "Secret"
+							? ((await options.client.readMetadata?.("Secret", name)) ?? null)
+							: kind === "Pod" && originalPod
+								? originalPod
+								: await options.client.read(kind, name);
 					return { expected, kind, name, current };
 				}),
 			);
@@ -4051,7 +4194,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					expectedResources,
 					observed.find(({ kind }) => kind === "Pod")?.current,
 				);
-			if (operation === "recover-original") {
+			if (operation === "recover-original" || archiveReadOnly) {
 				// Reconstruct the original Pod spec only when the recorded Pod still exists.
 				// Core Sandbox podTemplate and every other field retain their strict checks.
 				const live = observed.find(({ kind }) => kind === "Pod")
@@ -4160,29 +4303,34 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				)
 					status = "unknown";
 				const matches =
-					preparedBeforeRuntimeInputs ||
-					(purpose === "control" && kind === "Pod"
-						? podSpecMatches(
-								runtimeConnectionConsumerControlPodV1(
-									withoutOAuthProvisioning(current as V1Pod, allocation),
-								),
-								runtimeConnectionConsumerControlPodV1(
-									withoutOAuthProvisioning(expected as V1Pod, allocation),
-								),
+					observeOwnerMetadata && kind === "Secret"
+						? Boolean(
+								prior?.uid &&
+									previous.filter((ref) => ref.kind === "Secret").length === 1,
 							)
-						: resourceSpecMatches(
-								purpose === "control"
-									? withoutOAuthProvisioning(current, allocation)
-									: current,
-								purpose === "control"
-									? withoutOAuthProvisioning(expected, allocation)
-									: withLivePublicationContract(
-											current,
-											expected,
-											allocation,
-											options.connectionPublicationProofKey,
+						: preparedBeforeRuntimeInputs ||
+							(purpose === "control" && kind === "Pod"
+								? podSpecMatches(
+										runtimeConnectionConsumerControlPodV1(
+											withoutOAuthProvisioning(current as V1Pod, allocation),
 										),
-							));
+										runtimeConnectionConsumerControlPodV1(
+											withoutOAuthProvisioning(expected as V1Pod, allocation),
+										),
+									)
+								: resourceSpecMatches(
+										purpose === "control"
+											? withoutOAuthProvisioning(current, allocation)
+											: current,
+										purpose === "control"
+											? withoutOAuthProvisioning(expected, allocation)
+											: withLivePublicationContract(
+													current,
+													expected,
+													allocation,
+													options.connectionPublicationProofKey,
+												),
+									));
 				if (!matches) status = "unknown";
 				if (kind === "Pod") {
 					const pod = current as V1Pod;
@@ -4264,6 +4412,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				}
 			}
 			if (
+				!archiveReadOnly &&
 				status === "observed" &&
 				purpose === "business" &&
 				allocation.workspaceSnapshotProjection
@@ -4287,26 +4436,12 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			)
 				status = "observed";
 			if (
+				!archiveReadOnly &&
 				core &&
 				status === "ready" &&
-				purpose === "business" &&
-				allocation.runtime?.transport === undefined
-			) {
-				const pod = resources.find((resource) => resource.kind === "Pod");
-				if (!pod || !allocation.runtime) status = "unknown";
-				else {
-					try {
-						await requestCorePodAdmission(
-							`http://${allocation.serviceName}.${allocation.namespace}.svc:${allocation.containerPort}`,
-							allocation.runtime.serviceToken,
-							pod.uid,
-							options.fetch ?? fetch,
-						);
-					} catch {
-						status = "unknown";
-					}
-				}
-			}
+				allocation.runtime?.transport !== "paseo-sdk-pod"
+			)
+				status = "unknown";
 			if (
 				status === "ready" &&
 				purpose === "business" &&

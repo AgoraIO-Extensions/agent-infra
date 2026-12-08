@@ -1,9 +1,12 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { lstat } from "node:fs/promises";
+import { join } from "node:path";
 import {
 	CODEX_SESSION_EXECUTOR_ATTESTATION_ENV,
 	CODEX_SESSION_EXECUTOR_BINDING_ENV,
 	type CodexRuntimeModelOption,
 	validateCodexModelAccess,
+	verifyCodexContainerBoundaryAdmissionV1,
 	verifyCodexSessionExecutorBindingV1,
 } from "@agent-infra/agent-runtime";
 import {
@@ -16,8 +19,13 @@ import { isRuntimeFileExchangeOriginV1 } from "./runtime-file-exchange.js";
 
 export { readCodexInstalledSkillDeployment } from "./installed-skill.js";
 
-export function readWorkloadReadinessBindingV1(environment: NodeJS.ProcessEnv) {
-	const raw = environment.AGENT_INFRA_RUNTIME_READINESS_BINDING;
+function readWorkloadBinding(
+	environment: NodeJS.ProcessEnv,
+	key:
+		| "AGENT_INFRA_RUNTIME_READINESS_BINDING"
+		| "AGENT_INFRA_RUNTIME_ARCHIVE_READINESS_BINDING",
+) {
+	const raw = environment[key];
 	if (raw === undefined) return undefined;
 	try {
 		const binding = WorkloadReadinessBindingV1Schema.parse(JSON.parse(raw));
@@ -29,53 +37,111 @@ export function readWorkloadReadinessBindingV1(environment: NodeJS.ProcessEnv) {
 	}
 }
 
+export function readWorkloadReadinessBindingV1(environment: NodeJS.ProcessEnv) {
+	return readWorkloadBinding(
+		environment,
+		"AGENT_INFRA_RUNTIME_READINESS_BINDING",
+	);
+}
+
+export function readWorkloadReadinessBindingV2(environment: NodeJS.ProcessEnv) {
+	return readWorkloadBinding(
+		environment,
+		"AGENT_INFRA_RUNTIME_ARCHIVE_READINESS_BINDING",
+	);
+}
+
 export const CODEX_PILOT_CONFIGURATION_VERSION = 2;
 
-/** Worker-owned native isolation boundary. The secure default is Landlock. */
+/** Worker-owned native isolation boundary. Linux Codex requires an explicit mode. */
 export function readCodexIsolationMode(
 	environment: NodeJS.ProcessEnv,
 	serviceToken?: string,
 ) {
-	const value = environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE ?? "landlock";
-	if (
-		value !== "landlock" &&
-		value !== "container-boundary" &&
-		value !== "session-executor"
-	)
-		runtimeConfigurationInvalid();
+	const value = environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
 	if (value === "session-executor")
-		readCodexSessionExecutorBindingV1(environment, serviceToken);
-	else if (
-		environment[CODEX_SESSION_EXECUTOR_BINDING_ENV] !== undefined ||
-		environment[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV] !== undefined
-	)
-		runtimeConfigurationInvalid();
+		return {
+			mode: "session-executor" as const,
+			sessionExecutorBinding: readCodexSessionExecutorBindingV1(
+				environment,
+				serviceToken,
+			),
+		};
 	if (
-		value === "container-boundary" &&
-		(environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED !==
-			"worker-v1" ||
-			!serviceToken ||
-			!environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE ||
-			!environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION)
+		value !== "container-boundary" ||
+		environment[CODEX_SESSION_EXECUTOR_BINDING_ENV] !== undefined ||
+		environment[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV] !== undefined ||
+		environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED !== "worker-v1"
 	)
 		runtimeConfigurationInvalid();
-	if (value === "container-boundary") {
-		const scope =
-			environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE as string;
-		if (!/^[\x21-\x7e]{1,256}(?:\0[\x21-\x7e]{1,256})?$/.test(scope))
-			runtimeConfigurationInvalid();
-		const expected = createHmac("sha256", serviceToken as string)
-			.update(`agent-infra-container-boundary-v1\0${scope}`)
-			.digest("base64url");
-		const actual =
-			environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION as string;
-		if (
-			!/^[A-Za-z0-9_-]{43}$/.test(actual) ||
-			!timingSafeEqual(Buffer.from(expected), Buffer.from(actual))
-		)
-			runtimeConfigurationInvalid();
+	try {
+		return {
+			mode: "container-boundary" as const,
+			containerBoundary: verifyCodexContainerBoundaryAdmissionV1({
+				agentId: environment.AGENT_INFRA_RUNTIME_AGENT_ID ?? "",
+				scope: environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE ?? "",
+				attestation:
+					environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION ?? "",
+				serviceToken: serviceToken ?? "",
+			}),
+		};
+	} catch {
+		runtimeConfigurationInvalid();
 	}
-	return value;
+}
+
+/**
+ * Provider workspace-write does not protect same-UID Host credential files.
+ * Existing material stays on its original volume, and no native process starts
+ * while that volume or mounted Connection secrets would be visible to tools.
+ */
+export async function assertCodexContainerBoundaryCredentialFilesAbsent(
+	dataDirectory: string,
+	environment: NodeJS.ProcessEnv,
+) {
+	if (
+		Object.entries(environment).some(
+			([key, value]) =>
+				value !== undefined &&
+				(key.startsWith("AGENT_INFRA_RUNTIME_CONNECTION_INSTALL_") ||
+					(key.startsWith("AGENT_INFRA_RUNTIME_CONNECTION_OAUTH_") &&
+						key !== "AGENT_INFRA_RUNTIME_CONNECTION_OAUTH_PUBLICATION") ||
+					key === "AGENT_INFRA_RUNTIME_CONNECTION_PAT_BINDING_SECRET_FILE"),
+		)
+	)
+		runtimeConfigurationInvalid();
+	const retiredInput = await lstat(
+		join(dataDirectory, "independent-client-input"),
+	).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return undefined;
+		return runtimeConfigurationInvalid();
+	});
+	if (retiredInput) runtimeConfigurationInvalid();
+	const stateRoot = join(dataDirectory, "codex-driver.json.native");
+	const conversations = join(stateRoot, "conversations");
+	for (const directory of [dataDirectory, stateRoot, conversations]) {
+		const entry = await lstat(directory).catch(
+			(error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT") return undefined;
+				return runtimeConfigurationInvalid();
+			},
+		);
+		if (!entry) return;
+		if (!entry.isDirectory()) runtimeConfigurationInvalid();
+	}
+	for (const name of [
+		"standard-mcp-input",
+		"standard-mcp-oauth",
+		"standard-mcp-export",
+	]) {
+		const entry = await lstat(join(conversations, name)).catch(
+			(error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT") return undefined;
+				return runtimeConfigurationInvalid();
+			},
+		);
+		if (entry) runtimeConfigurationInvalid();
+	}
 }
 
 /**

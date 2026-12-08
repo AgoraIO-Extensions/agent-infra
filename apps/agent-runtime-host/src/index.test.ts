@@ -1,4 +1,10 @@
-import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import {
+	createHash,
+	createHmac,
+	generateKeyPairSync,
+	randomUUID,
+	sign,
+} from "node:crypto";
 import { once } from "node:events";
 import {
 	cp,
@@ -167,7 +173,14 @@ class PendingNativeLaunchCodexDriver extends actualMessageRuntimes.CodexRuntimeD
 		options: CodexRuntimeDriverOptions,
 		launch: () => Promise<never>,
 	) {
-		return PendingNativeLaunchCodexDriver.openWithBridge(options, launch);
+		return PendingNativeLaunchCodexDriver.openWithBridge(
+			{
+				...options,
+				isolationMode:
+					process.platform === "darwin" ? undefined : options.isolationMode,
+			},
+			launch,
+		);
 	}
 }
 
@@ -198,7 +211,58 @@ async function environment() {
 			.export({ type: "spki", format: "pem" })
 			.toString(),
 		AGENT_INFRA_RUNTIME_GRANT_ISSUER: "synthetic-platform",
-		AGENT_INFRA_RUNTIME_SERVICE_TOKEN: "synthetic-token",
+		AGENT_INFRA_RUNTIME_SERVICE_TOKEN: "synthetic-runtime-token",
+	};
+}
+
+function fixtureContainerBoundary(scope: string, serviceToken: string) {
+	return {
+		AGENT_INFRA_RUNTIME_ISOLATION_MODE: "container-boundary",
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED: "worker-v1",
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE: scope,
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION: createHmac(
+			"sha256",
+			serviceToken,
+		)
+			.update(`agent-infra-container-boundary-v1\0${scope}`)
+			.digest("base64url"),
+	};
+}
+
+function withProtectedExecutor(values: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const binding = createCodexSessionExecutorBindingV1({
+		namespace: values.AGENT_INFRA_RUNTIME_NAMESPACE ?? "runtime-test",
+		podName:
+			values.AGENT_INFRA_RUNTIME_POD_NAME ?? "sandbox-protected-connection",
+		agentId: values.AGENT_INFRA_RUNTIME_AGENT_ID as string,
+		conversationId: "connection-fixture",
+		sessionGeneration: 1,
+		sandboxId: "protected-connection",
+		resourceFence: 1,
+		imageDigest: "registry.example.test/runtime@sha256:" + "a".repeat(64),
+	});
+	runtimeAssemblyMocks.openCodexSessionExecutorAdmission.mockResolvedValue({
+		binding,
+		epoch: "11111111-1111-4111-8111-111111111111",
+		assertCurrent: async () => {},
+		onFailure: () => () => {},
+		close: async () => {},
+	} satisfies CodexSessionExecutorAdmissionV1);
+	return {
+		...values,
+		AGENT_INFRA_RUNTIME_ISOLATION_MODE: "session-executor",
+		AGENT_INFRA_RUNTIME_NAMESPACE: binding.namespace,
+		AGENT_INFRA_RUNTIME_POD_NAME: binding.podName,
+		AGENT_INFRA_RUNTIME_POD_UID:
+			values.AGENT_INFRA_RUNTIME_POD_UID ?? "synthetic-pod",
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED: undefined,
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE: undefined,
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION: undefined,
+		[CODEX_SESSION_EXECUTOR_BINDING_ENV]: JSON.stringify(binding),
+		[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV]: codexSessionExecutorAttestationV1(
+			binding,
+			values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN as string,
+		),
 	};
 }
 
@@ -838,6 +902,83 @@ describe("RuntimeHost environment assembly", () => {
 		expect(otlp).not.toContain(canary);
 	});
 
+	it.skipIf(process.platform !== "darwin")(
+		"assembles the Darwin native profile through the pinned Driver",
+		async () => {
+			const { values } = await sessionExecutorFixture();
+			delete values[CODEX_SESSION_EXECUTOR_BINDING_ENV];
+			delete values[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV];
+			delete values.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
+			const runtime = await assembleRuntimeHost(values);
+			try {
+				expect(
+					runtimeAssemblyMocks.openCodexRuntimeDriver,
+				).toHaveBeenCalledWith(
+					expect.objectContaining({ isolationMode: undefined }),
+				);
+				expect(
+					runtimeAssemblyMocks.openCodexRuntimeDriver.mock.calls.at(-1)?.[0],
+				).not.toHaveProperty("containerBoundary");
+				expect(
+					runtimeAssemblyMocks.verifyCodexPilotInstallation,
+				).not.toHaveBeenCalled();
+			} finally {
+				await runtime.close();
+			}
+		},
+	);
+
+	it.each(["mount", "retained volume", "retired independent input"] as const)(
+		"rejects Codex container-boundary with protected Connection files from %s before Driver activation",
+		async (source) => {
+			const { values } = await sessionExecutorFixture();
+			delete values[CODEX_SESSION_EXECUTOR_BINDING_ENV];
+			delete values[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV];
+			Object.assign(
+				values,
+				fixtureContainerBoundary(
+					"agent-a:conversation-a",
+					values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN as string,
+				),
+			);
+			let retainedPath: string | undefined;
+			if (source === "mount")
+				values.AGENT_INFRA_RUNTIME_CONNECTION_OAUTH_FILE =
+					"/var/run/agent-infra/oauth/config.json";
+			else if (source === "retired independent input") {
+				const retainedRoot = join(
+					values.AGENT_INFRA_RUNTIME_DATA_DIR as string,
+					"independent-client-input",
+				);
+				await mkdir(retainedRoot, { recursive: true });
+				retainedPath = join(retainedRoot, "synthetic.json");
+				await writeFile(retainedPath, "synthetic-retained-credential");
+			} else
+				await mkdir(
+					join(
+						values.AGENT_INFRA_RUNTIME_DATA_DIR as string,
+						"codex-driver.json.native",
+						"conversations",
+						"standard-mcp-oauth",
+					),
+					{ recursive: true },
+				);
+			await expect(assembleRuntimeHost(values)).rejects.toThrow(
+				/^RUNTIME_CONFIGURATION_INVALID$/,
+			);
+			if (retainedPath)
+				expect(await readFile(retainedPath, "utf8")).toBe(
+					"synthetic-retained-credential",
+				);
+			expect(
+				runtimeAssemblyMocks.openCodexRuntimeDriver,
+			).not.toHaveBeenCalled();
+			expect(
+				runtimeAssemblyMocks.verifyCodexPilotInstallation,
+			).not.toHaveBeenCalled();
+		},
+	);
+
 	it("waits for Session executor admission before opening a native Driver", async () => {
 		const fixture = await sessionExecutorFixture();
 		const startup = Promise.withResolvers<CodexSessionExecutorAdmissionV1>();
@@ -1395,7 +1536,7 @@ describe("RuntimeHost environment assembly", () => {
 					method: "POST",
 					body,
 					headers: {
-						authorization: "Bearer synthetic-token",
+						authorization: "Bearer synthetic-runtime-token",
 						"content-type": "application/json",
 						"x-agent-infra-connection-consumer": JSON.stringify(profile),
 					},
@@ -1927,6 +2068,10 @@ describe("RuntimeHost environment assembly", () => {
 			...values,
 			AGENT_INFRA_RUNTIME_DRIVER: "codex",
 			AGENT_INFRA_RUNTIME_AGENT_ID: "agent-fixture",
+			...fixtureContainerBoundary(
+				"agent-fixture",
+				values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN,
+			),
 			AGENT_INFRA_RUNTIME_GRANT_KEY_ID: "fixture",
 			AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY: runtimeV2Keys.publicKey
 				.export({ type: "spki", format: "pem" })
@@ -1939,10 +2084,8 @@ describe("RuntimeHost environment assembly", () => {
 				approval.source.ref,
 				approval.source.revision,
 			]),
-			AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY:
-				"synthetic-model-credential",
 			AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
-				schemaVersion: 2,
+				schemaVersion: 4,
 				configVersion: "fixture-model-config",
 				defaultModelOptionId: "fixture-option",
 				defaultReasoningLevel: "high",
@@ -1952,8 +2095,8 @@ describe("RuntimeHost environment assembly", () => {
 						model: "fixture-model",
 						reasoningLevels: ["high"],
 						endpoint: "https://models.example.test",
-						credentialEnvironmentVariable:
-							"AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY",
+						protocol: "openai-responses-v1",
+						authentication: "bearer",
 					},
 				],
 			}),
@@ -1983,7 +2126,7 @@ describe("RuntimeHost environment assembly", () => {
 		const submitted = signV3Fixture(unsigned, "turn.submit", {
 			now: Date.now(),
 		});
-		const before = await assembleRuntimeHost(configured);
+		const before = await assembleRuntimeHost(withProtectedExecutor(configured));
 		if (!before.verifyGrantV2) throw new Error("Missing fixture verifier");
 		const accepted = await before.host.submitTurnV3(
 			submitted,
@@ -2002,15 +2145,17 @@ describe("RuntimeHost environment assembly", () => {
 			),
 			{ recursive: true, mode: 0o755 },
 		);
-		const restored = await assembleRuntimeHost({
-			...configured,
-			...(failure === "missing export"
-				? {
-						AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION:
-							JSON.stringify(["fixture-protected-supply", "r1"]),
-					}
-				: {}),
-		});
+		const restored = await assembleRuntimeHost(
+			withProtectedExecutor({
+				...configured,
+				...(failure === "missing export"
+					? {
+							AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION:
+								JSON.stringify(["fixture-protected-supply", "r1"]),
+						}
+					: {}),
+			}),
+		);
 		try {
 			expect(selected?.standardConnectionClient).toBeDefined();
 			await expect(
@@ -2145,35 +2290,41 @@ describe("RuntimeHost environment assembly", () => {
 				);
 			},
 		);
-		const runtime = await assembleRuntimeHost({
-			...values,
-			AGENT_INFRA_RUNTIME_DRIVER: "codex",
-			AGENT_INFRA_RUNTIME_AGENT_ID: reference.agentId,
-			AGENT_INFRA_RUNTIME_WORKER_ID: "fixture-worker",
-			AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE: file,
-			AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION: JSON.stringify([
-				approval.configFingerprint,
-				approval.source.ref,
-				approval.source.revision,
-			]),
-			AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION: source.revision,
-			AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
-				schemaVersion: 4,
-				configVersion: "fixture-v4",
-				defaultModelOptionId: "primary",
-				defaultReasoningLevel: "high",
-				modelOptions: [
-					{
-						modelOptionId: "primary",
-						protocol: "openai-responses-v1",
-						authentication: "bearer",
-						endpoint: "https://models.example.test/v1",
-						model: "fixture-model",
-						reasoningLevels: ["high"],
-					},
-				],
+		const runtime = await assembleRuntimeHost(
+			withProtectedExecutor({
+				...values,
+				AGENT_INFRA_RUNTIME_DRIVER: "codex",
+				AGENT_INFRA_RUNTIME_AGENT_ID: reference.agentId,
+				...fixtureContainerBoundary(
+					reference.agentId,
+					values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN,
+				),
+				AGENT_INFRA_RUNTIME_WORKER_ID: "fixture-worker",
+				AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE: file,
+				AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION: JSON.stringify([
+					approval.configFingerprint,
+					approval.source.ref,
+					approval.source.revision,
+				]),
+				AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION: source.revision,
+				AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
+					schemaVersion: 4,
+					configVersion: "fixture-v4",
+					defaultModelOptionId: "primary",
+					defaultReasoningLevel: "high",
+					modelOptions: [
+						{
+							modelOptionId: "primary",
+							protocol: "openai-responses-v1",
+							authentication: "bearer",
+							endpoint: "https://models.example.test/v1",
+							model: "fixture-model",
+							reasoningLevels: ["high"],
+						},
+					],
+				}),
 			}),
-		});
+		);
 		try {
 			expect(selected?.standardConnectionClient?.target).toEqual(
 				fixture.target,
@@ -2529,44 +2680,49 @@ describe("RuntimeHost environment assembly", () => {
 						: callbackToken,
 					{ mode: 0o400 },
 				);
-			const runtime = await assembleRuntimeHost({
-				...values,
-				AGENT_INFRA_RUNTIME_DRIVER: "codex",
-				AGENT_INFRA_RUNTIME_AGENT_ID: "synthetic-agent",
-				AGENT_INFRA_RUNTIME_WORKER_ID: "synthetic-worker",
-				AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE: consumerFile,
-				AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION: JSON.stringify([
-					approval.configFingerprint,
-					approval.source.ref,
-					approval.source.revision,
-				]),
-				AGENT_INFRA_RUNTIME_CONNECTION_OAUTH_FILE: oauthFile,
-				AGENT_INFRA_RUNTIME_CONNECTION_INSTALL_RECEIVER: "v1",
-				AGENT_INFRA_RUNTIME_SANDBOX_ID: "synthetic-sandbox",
-				AGENT_INFRA_RUNTIME_POD_UID: "synthetic-pod",
-				AGENT_INFRA_RUNTIME_SESSION_GENERATION: "1",
-				AGENT_INFRA_RUNTIME_PRINCIPAL: JSON.stringify({
-					kind: "user",
-					id: "alice",
+			const runtime = await assembleRuntimeHost(
+				withProtectedExecutor({
+					...values,
+					AGENT_INFRA_RUNTIME_DRIVER: "codex",
+					AGENT_INFRA_RUNTIME_AGENT_ID: "synthetic-agent",
+					...fixtureContainerBoundary(
+						"synthetic-agent",
+						values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN,
+					),
+					AGENT_INFRA_RUNTIME_WORKER_ID: "synthetic-worker",
+					AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE: consumerFile,
+					AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION: JSON.stringify([
+						approval.configFingerprint,
+						approval.source.ref,
+						approval.source.revision,
+					]),
+					AGENT_INFRA_RUNTIME_CONNECTION_OAUTH_FILE: oauthFile,
+					AGENT_INFRA_RUNTIME_CONNECTION_INSTALL_RECEIVER: "v1",
+					AGENT_INFRA_RUNTIME_SANDBOX_ID: "synthetic-sandbox",
+					AGENT_INFRA_RUNTIME_POD_UID: "synthetic-pod",
+					AGENT_INFRA_RUNTIME_SESSION_GENERATION: "1",
+					AGENT_INFRA_RUNTIME_PRINCIPAL: JSON.stringify({
+						kind: "user",
+						id: "alice",
+					}),
+					AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
+						schemaVersion: 4,
+						configVersion: "fixture-model",
+						defaultModelOptionId: "fixture-option",
+						defaultReasoningLevel: "high",
+						modelOptions: [
+							{
+								modelOptionId: "fixture-option",
+								model: "fixture-model",
+								reasoningLevels: ["high"],
+								endpoint: "https://models.example.test",
+								protocol: "openai-responses-v1",
+								authentication: "bearer",
+							},
+						],
+					}),
 				}),
-				AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY: "synthetic-credential",
-				AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
-					schemaVersion: 2,
-					configVersion: "fixture-model",
-					defaultModelOptionId: "fixture-option",
-					defaultReasoningLevel: "high",
-					modelOptions: [
-						{
-							modelOptionId: "fixture-option",
-							model: "fixture-model",
-							reasoningLevels: ["high"],
-							endpoint: "https://models.example.test",
-							credentialEnvironmentVariable:
-								"AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY",
-						},
-					],
-				}),
-			});
+			);
 			const getOAuth = (path: string, token: string) =>
 				new Promise<number>((resolve, reject) => {
 					const request = httpsRequest(
@@ -2684,7 +2840,7 @@ describe("RuntimeHost environment assembly", () => {
 		const post = (
 			workerId: string,
 			now = Date.now(),
-			token = "synthetic-token",
+			token = "synthetic-runtime-token",
 		) =>
 			fetch(`http://127.0.0.1:${address.port}/internal/runtime/v3/turns`, {
 				method: "POST",
@@ -2761,6 +2917,10 @@ describe("RuntimeHost environment assembly", () => {
 					AGENT_INFRA_RUNTIME_DRIVER: "codex",
 					AGENT_INFRA_RUNTIME_WORKER_ID: "synthetic-worker",
 					AGENT_INFRA_RUNTIME_AGENT_ID: "synthetic-agent",
+					...fixtureContainerBoundary(
+						"synthetic-agent",
+						values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN,
+					),
 					AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY: "synthetic-credential",
 					AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
 						schemaVersion: 2,
@@ -2859,34 +3019,40 @@ describe("RuntimeHost environment assembly", () => {
 					);
 				},
 			);
-			const runtime = await assembleRuntimeHost({
-				...values,
-				AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE: file,
-				AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION: JSON.stringify([
-					approval.configFingerprint,
-					approval.source.ref,
-					approval.source.revision,
-				]),
-				AGENT_INFRA_RUNTIME_DRIVER: "codex",
-				AGENT_INFRA_RUNTIME_WORKER_ID: "synthetic-worker",
-				AGENT_INFRA_RUNTIME_AGENT_ID: "synthetic-agent",
-				AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
-					schemaVersion: 4,
-					configVersion: "configuration-4-fingerprint",
-					defaultModelOptionId: "model-option-primary",
-					defaultReasoningLevel: "high",
-					modelOptions: [
-						{
-							modelOptionId: "model-option-primary",
-							protocol: "openai-responses-v1",
-							authentication: "bearer",
-							endpoint: "https://models.example.test/v1",
-							model: "gpt-5.3-codex",
-							reasoningLevels: ["high"],
-						},
-					],
+			const runtime = await assembleRuntimeHost(
+				withProtectedExecutor({
+					...values,
+					AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE: file,
+					AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION: JSON.stringify([
+						approval.configFingerprint,
+						approval.source.ref,
+						approval.source.revision,
+					]),
+					AGENT_INFRA_RUNTIME_DRIVER: "codex",
+					AGENT_INFRA_RUNTIME_WORKER_ID: "synthetic-worker",
+					AGENT_INFRA_RUNTIME_AGENT_ID: "synthetic-agent",
+					...fixtureContainerBoundary(
+						"synthetic-agent",
+						values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN,
+					),
+					AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
+						schemaVersion: 4,
+						configVersion: "configuration-4-fingerprint",
+						defaultModelOptionId: "model-option-primary",
+						defaultReasoningLevel: "high",
+						modelOptions: [
+							{
+								modelOptionId: "model-option-primary",
+								protocol: "openai-responses-v1",
+								authentication: "bearer",
+								endpoint: "https://models.example.test/v1",
+								model: "gpt-5.3-codex",
+								reasoningLevels: ["high"],
+							},
+						],
+					}),
 				}),
-			});
+			);
 			try {
 				expect(runtime.verifyGrantV4).toBeTypeOf("function");
 				expect(runtime.connectionConsumer).toMatchObject({
@@ -3199,6 +3365,10 @@ describe("RuntimeHost environment assembly", () => {
 			AGENT_INFRA_RUNTIME_DRIVER: "codex",
 			AGENT_INFRA_RUNTIME_WORKER_ID: "synthetic-worker",
 			AGENT_INFRA_RUNTIME_AGENT_ID: "synthetic-agent",
+			...fixtureContainerBoundary(
+				"synthetic-agent:restart-conversation",
+				values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN,
+			),
 			AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
 				schemaVersion: 4,
 				configVersion: "configuration-4-fingerprint",
@@ -3229,7 +3399,10 @@ describe("RuntimeHost environment assembly", () => {
 			keyId: "synthetic-key",
 			privateKey,
 		});
-		const submission = (executionId: string) => {
+		const submission = (
+			executionId: string,
+			conversationId = "restart-conversation",
+		) => {
 			const request = RuntimeSubmitTurnRequestV4Schema.parse({
 				schemaVersion: 4,
 				requestId: `${executionId}-request`,
@@ -3238,7 +3411,7 @@ describe("RuntimeHost environment assembly", () => {
 				executionSource: "web",
 				channelId: "web",
 				agentId: "synthetic-agent",
-				conversationId: "restart-conversation",
+				conversationId,
 				executionId,
 				turnId: `${executionId}-turn`,
 				sessionGeneration: 1,
@@ -3320,6 +3493,12 @@ describe("RuntimeHost environment assembly", () => {
 		);
 		const killed = await assembleRuntimeHost(configured(killedDirectory));
 		try {
+			await expect(
+				killed.verifyGrantV4?.(
+					submission("foreign-execution", "foreign-conversation"),
+				),
+			).rejects.toMatchObject({ code: "RUNTIME_GRANT_INVALID" });
+			expect(launches).toBe(0);
 			const pending = killed.host
 				.submitTurnV4(await transport(killed, first))
 				.catch(() => undefined);
@@ -3356,7 +3535,15 @@ describe("RuntimeHost environment assembly", () => {
 
 		runtimeAssemblyMocks.openCodexRuntimeDriver.mockImplementation(
 			(options: CodexRuntimeDriverOptions) =>
-				actualMessageRuntimes.CodexRuntimeDriver.open(options),
+				actualMessageRuntimes.CodexRuntimeDriver.open({
+					...options,
+					isolationMode:
+						process.platform === "darwin" ? undefined : options.isolationMode,
+					containerBoundary:
+						process.platform === "darwin"
+							? undefined
+							: options.containerBoundary,
+				}),
 		);
 		const restarted = await assembleRuntimeHost(configured(restartedDirectory));
 		try {
@@ -3441,6 +3628,10 @@ describe("RuntimeHost environment assembly", () => {
 				AGENT_INFRA_RUNTIME_INSTALLED_SKILL: "workspace-summary-v1",
 				AGENT_INFRA_RUNTIME_WORKER_ID: "fixture-worker",
 				AGENT_INFRA_RUNTIME_AGENT_ID: "fixture-agent",
+				...fixtureContainerBoundary(
+					"fixture-agent",
+					values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN,
+				),
 				AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY: "fixture-credential",
 				AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
 					schemaVersion: 2,
@@ -3502,7 +3693,7 @@ describe("RuntimeHost environment assembly", () => {
 		},
 	);
 
-	it("wires the private Connection client only into Codex", async () => {
+	it("rejects the retired private Connection transport before opening a Driver", async () => {
 		const values = await environment();
 		const dataDirectory = values.AGENT_INFRA_RUNTIME_DATA_DIR;
 		let openedWith: CodexRuntimeDriverOptions | undefined;
@@ -3527,45 +3718,37 @@ describe("RuntimeHost environment assembly", () => {
 			issuer: "https://connection.example.test",
 			resource: "https://connection.example.test/mcp",
 		};
-		const runtime = await assembleRuntimeHost({
-			...values,
-			AGENT_INFRA_RUNTIME_DRIVER: "codex",
-			AGENT_INFRA_RUNTIME_WORKER_ID: "synthetic-worker",
-			AGENT_INFRA_RUNTIME_AGENT_ID: "synthetic-agent",
-			AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY: "synthetic-credential",
-			AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
-				schemaVersion: 2,
-				configVersion: "active-revision-17",
-				defaultModelOptionId: "model-option-primary",
-				defaultReasoningLevel: "high",
-				modelOptions: [
-					{
-						modelOptionId: "model-option-primary",
-						endpoint: "https://models.example.test/v1",
-						model: "gpt-5.3-codex",
-						reasoningLevels: ["high"],
-						credentialEnvironmentVariable:
-							"AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY",
-					},
-				],
+		await expect(
+			assembleRuntimeHost({
+				...values,
+				AGENT_INFRA_RUNTIME_DRIVER: "codex",
+				AGENT_INFRA_RUNTIME_WORKER_ID: "synthetic-worker",
+				AGENT_INFRA_RUNTIME_AGENT_ID: "synthetic-agent",
+				...fixtureContainerBoundary(
+					"synthetic-agent",
+					values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN,
+				),
+				AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY: "synthetic-credential",
+				AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
+					schemaVersion: 2,
+					configVersion: "active-revision-17",
+					defaultModelOptionId: "model-option-primary",
+					defaultReasoningLevel: "high",
+					modelOptions: [
+						{
+							modelOptionId: "model-option-primary",
+							endpoint: "https://models.example.test/v1",
+							model: "gpt-5.3-codex",
+							reasoningLevels: ["high"],
+							credentialEnvironmentVariable:
+								"AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY",
+						},
+					],
+				}),
+				AGENT_INFRA_RUNTIME_CONNECTION_PROFILE: JSON.stringify(profile),
 			}),
-			AGENT_INFRA_RUNTIME_CONNECTION_PROFILE: JSON.stringify(profile),
-		});
-		try {
-			expect(runtime.verifyGrantV4).toBeUndefined();
-			expect(openedWith?.connectionClient).toMatchObject({
-				profile,
-				authorizedService: {
-					serviceRef: profile.serviceRef,
-					issuer: profile.issuer,
-					resource: profile.resource,
-				},
-				resolveOriginalClient: expect.any(Function),
-				resolveReadOnlyClient: expect.any(Function),
-			});
-		} finally {
-			await runtime.close();
-		}
+		).rejects.toThrow(/^RUNTIME_CONFIGURATION_INVALID$/);
+		expect(openedWith).toBeUndefined();
 		await expect(
 			assembleRuntimeHost({
 				...(await environment()),

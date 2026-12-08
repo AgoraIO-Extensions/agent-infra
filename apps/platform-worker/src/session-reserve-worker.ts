@@ -3,12 +3,15 @@ import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/fil
 import type { ExecutorInstanceMutationV2 } from "@agent-infra/contracts/runtime";
 import {
 	parseSessionSandboxReserveConfigurationV1,
+	type SessionRecoveryReserveWriterStateV1,
 	type SessionSandboxInstanceEvidenceV1,
 	type SessionSandboxReserveConfigurationV1,
 	type SessionSandboxReserveOperationInputV1,
 	type SessionSandboxReserveOperationV1,
 	type SessionSandboxReserveResourceKindV1,
 	type SessionSandboxResourceIdentityV1,
+	sessionRecoveryClaimSha256V1,
+	sessionSandboxReserveExecutorPreparationProblemV1,
 	sessionSandboxReserveExecutorSettledV1,
 	sessionSandboxReserveResourceKindsV1,
 } from "@agent-infra/platform-core";
@@ -90,6 +93,11 @@ export interface SessionReserveExecutorAdapterV1 {
 }
 /** The adapter verifies current resource ownership/spec and never retries mutations. */
 export interface SessionReserveAdapterV1 {
+	readonly recoveryTemplateBindings?: (agentIds: readonly string[]) => string[];
+	readonly recoveryPolicy?: Pick<
+		SessionRecoveryReserveWriterStateV1,
+		"independentCodexExecutor" | "workload"
+	>;
 	/** Preparation seam only; the production adapter's Codex admission guard stays closed. */
 	readonly executor?: SessionReserveExecutorAdapterV1;
 	render(claim: Claim): Promise<readonly KubernetesObject[]>;
@@ -102,6 +110,7 @@ export interface SessionReserveAdapterV1 {
 		claim: Claim,
 		resource: KubernetesObject,
 		signal?: AbortSignal,
+		onDispatch?: () => void,
 	): Promise<KubernetesObject>;
 	remove(
 		claim: Claim,
@@ -212,6 +221,9 @@ export function createPlatformSessionReserveWorkerV1(options: {
 	readonly now?: () => number;
 	readonly signal?: AbortSignal;
 	readonly log?: (code: "SESSION_RESERVE_RECONCILE_UNAVAILABLE") => void;
+	readonly connectRecoveryState?: (
+		read: () => SessionRecoveryReserveWriterStateV1,
+	) => void;
 }) {
 	const configuration = parseSessionSandboxReserveConfigurationV1(
 		options.configuration,
@@ -264,6 +276,8 @@ export function createPlatformSessionReserveWorkerV1(options: {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let profileCursor = 0;
 	let configurationApplied = false;
+	let heldClaimSha256: string | undefined;
+	let createAttemptSha256: string | undefined;
 	const backoff = new Map<string, number>();
 	const report = () => {
 		try {
@@ -424,7 +438,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 			await port.readProjection(claim, abortController.signal);
 			return null;
 		}
-		if (projection.create.status === "rejected") {
+		if (sessionSandboxReserveExecutorPreparationProblemV1(startup, now())) {
 			await retire(claim);
 			return null;
 		}
@@ -615,9 +629,10 @@ export function createPlatformSessionReserveWorkerV1(options: {
 		for (const kind of kinds) {
 			await guard();
 			if (
-				claim.executorStartup &&
-				!claim.executorStartup.consumption &&
-				now() >= claim.executorStartup.deadlineMs
+				sessionSandboxReserveExecutorPreparationProblemV1(
+					claim.executorStartup,
+					now(),
+				)
 			) {
 				await retire(claim);
 				return;
@@ -685,39 +700,53 @@ export function createPlatformSessionReserveWorkerV1(options: {
 				const desired = rendered.find((resource) => resource.kind === kind);
 				if (!desired) throw new WorkloadKubernetesError("policy");
 				try {
-					object = await adapter.create(claim, desired, abortController.signal);
-				} catch (error) {
-					if (definiteCreateRejection(error)) {
-						await store.recordCreateResponse(claim, {
+					try {
+						object = await adapter.create(
+							claim,
+							desired,
+							abortController.signal,
+							() => {
+								createAttemptSha256 = sessionRecoveryClaimSha256V1(
+									operation.attemptId,
+									claim.deliveryFence,
+								);
+							},
+						);
+					} catch (error) {
+						if (definiteCreateRejection(error)) {
+							await store.recordCreateResponse(claim, {
+								attemptId: operation.attemptId,
+								response: "rejected",
+								resource: null,
+							});
+							await retire(claim);
+						} else
+							await store.recordResult(claim, {
+								...operation,
+								status: "unknown",
+							});
+						throw error;
+					}
+					const resource = identity(claim, object);
+					// Late original responses close only this write.
+					if (
+						!(await store.recordCreateResponse(claim, {
 							attemptId: operation.attemptId,
-							response: "rejected",
-							resource: null,
-						});
-						await retire(claim);
-					} else
-						await store.recordResult(claim, {
-							...operation,
-							status: "unknown",
-						});
-					throw error;
-				}
-				const resource = identity(claim, object);
-				// Late original responses close only that write; they never authorize more resource writes.
-				if (
-					!(await store.recordCreateResponse(claim, {
-						attemptId: operation.attemptId,
-						response: "created",
+							response: "created",
+							resource,
+						}))
+					)
+						throw new LeaseLost();
+					operations.push({
+						...operation,
+						status: "confirmed",
 						resource,
-					}))
-				)
-					throw new LeaseLost();
-				operations.push({
-					...operation,
-					status: "confirmed",
-					resource,
-					writeCompletion: "response",
-					writer: { owner: claim.leaseOwner, fence: claim.deliveryFence },
-				});
+						writeCompletion: "response",
+						writer: { owner: claim.leaseOwner, fence: claim.deliveryFence },
+					});
+				} finally {
+					createAttemptSha256 = undefined;
+				}
 			}
 			observed.push(object);
 		}
@@ -763,7 +792,16 @@ export function createPlatformSessionReserveWorkerV1(options: {
 			return;
 		}
 		// markReady itself checks the lease, so the source check stays the last await before it.
-		if (await store.markReady(claim, evidence)) result.ready++;
+		if (stopped) return;
+		heldClaimSha256 = sessionRecoveryClaimSha256V1(
+			claim.sandboxId,
+			claim.deliveryFence,
+		);
+		try {
+			if (await store.markReady(claim, evidence)) result.ready++;
+		} finally {
+			heldClaimSha256 = undefined;
+		}
 	}
 	async function observeUnknown(claim: Claim, guard: () => Promise<void>) {
 		// Inspect every original attempt, not just the first successful resource preceding the unknown call.
@@ -1133,6 +1171,19 @@ export function createPlatformSessionReserveWorkerV1(options: {
 	function start() {
 		if (stopped || started) return;
 		started = true;
+		const bindings = options.connectRecoveryState
+			? adapter.recoveryTemplateBindings?.(
+					configuration.profiles.map(({ agentId }) => agentId),
+				)
+			: undefined;
+		options.connectRecoveryState?.(() => ({
+			templateBindingSha256s:
+				bindings && bindings.length <= 512 ? bindings : undefined,
+			accepting: !stopped && configurationApplied && configuration.enabled,
+			heldClaimSha256,
+			createAttemptSha256,
+			...adapter.recoveryPolicy,
+		}));
 		const tick = async () => {
 			await reconcile();
 			if (!stopped) {

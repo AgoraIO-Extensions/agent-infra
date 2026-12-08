@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { previewBrowserBinding } from "../release/standard-browser.mjs";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
+import { previewRecoveryTarget } from "./preview-recovery-input.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -75,6 +76,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = (
 	if (head.status !== 0 || head.stdout.trim() !== mainSha) throw new Error("PREVIEW_EXECUTOR_UNTRUSTED");
 
 	const inputs = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
+	if (env.GITHUB_WORKFLOW_REF === parentWorkflow && inputs) previewRecoveryTarget(inputs);
 	const slot = previewSlot(inputs?.slot);
 	const browserDeclarationSha256 = previewBrowserBinding(inputs.browser_declaration, slot);
 	const branch: unknown = inputs?.branch;

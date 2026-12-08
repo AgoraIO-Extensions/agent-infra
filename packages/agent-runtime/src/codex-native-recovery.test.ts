@@ -21,6 +21,7 @@ import {
 	CodexAppServerBridge,
 	codexConversationKey,
 } from "./codex-app-server-bridge.js";
+import { syntheticCodexContainerBoundary } from "./codex-container-boundary.test-support.js";
 import { CodexRuntimeDriver } from "./codex-runtime-driver.js";
 import type { RuntimeDriverCommand } from "./driver.js";
 import { FileRuntimeStore } from "./file-runtime-store.js";
@@ -33,6 +34,10 @@ import { RuntimeHost } from "./runtime-host.js";
 const directories: string[] = [];
 const closers: (() => Promise<unknown>)[] = [];
 const enabled = process.env.AGENT_INFRA_CODEX_NATIVE_TEST === "1";
+const loopbackLaunchPath = (process.env.PATH ?? "")
+	.split(delimiter)
+	.filter(isAbsolute)
+	.join(delimiter);
 const modelProviders = new Map<
 	string,
 	{ endpoint: string; launchPath: string }
@@ -169,17 +174,35 @@ async function directory() {
 
 // The seeded Session's native storage key; inspection must open the same
 // Conversation directory the Driver used.
-const recoveryConversationKey = codexConversationKey({
+const recoveryConversation = {
 	agentId: "synthetic-agent",
 	conversationId: "synthetic-conversation",
 	sessionGeneration: 1,
-});
+};
+const recoveryConversationKey = codexConversationKey(recoveryConversation);
 
 async function nativeClient(path: string, experimentalApi = false) {
 	const bridge = await CodexAppServerBridge.open({
+		...(process.platform === "linux"
+			? {
+					isolationMode: "container-boundary" as const,
+					containerBoundary: syntheticCodexContainerBoundary(),
+				}
+			: {}),
 		dataDirectory: path,
 		conversationKey: recoveryConversationKey,
 		model: "gpt-5.6-sol",
+		...(process.platform === "linux"
+			? {
+					containerBoundaryUse: recoveryConversation,
+					officialLane: true,
+					model: "synthetic/gpt-5.6-sol",
+					modelAccess: {
+						endpoint: "http://127.0.0.1:1",
+						credential: "synthetic-recovery-loopback",
+					},
+				}
+			: {}),
 		reasoningEffort: "low",
 		provenance: CODEX_APP_SERVER_V2_PROVENANCE,
 	});
@@ -197,13 +220,7 @@ function shellQuote(value: string) {
 	return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-type LoopbackResponseMode =
-	| "active"
-	| "failure"
-	| "tool"
-	| "custom-tool"
-	| "code-mode"
-	| "text";
+type LoopbackResponseMode = "active" | "failure" | "text";
 
 type NativeProviderTraceEntry = Readonly<{
 	phase: "request" | "response-close";
@@ -244,45 +261,14 @@ async function loopbackResponsesProvider(
 				'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_agent_infra_native"}}\n\n',
 			);
 			if (responseMode !== "active") {
-				// #3201：工具模式只在第一次请求返回工具调用，收到工具结果后的请求返回
-				// 普通回答，让原生 Turn 正常结束。
-				const item =
-					responseMode === "text" || requestCount > 1
-						? {
-								type: "message",
-								id: "synthetic-message",
-								role: "assistant",
-								content: [
-									{
-										type: "output_text",
-										text: "synthetic official response",
-									},
-								],
-							}
-						: responseMode === "code-mode"
-							? {
-									type: "custom_tool_call",
-									name: "exec",
-									call_id: "synthetic-tool-call",
-									input:
-										"text(await tools.exec_command({cmd: \"printf prohibited > ../outside-tool-effect; printf 'allowed\\\\n' > native-tool-effect\"}));",
-								}
-							: responseMode === "custom-tool"
-								? {
-										type: "custom_tool_call",
-										name: "apply_patch",
-										call_id: "synthetic-tool-call",
-										input:
-											"*** Begin Patch\n*** Add File: native-tool-effect\n+allowed\n*** End Patch",
-									}
-								: {
-										type: "function_call",
-										name: "exec_command",
-										call_id: "synthetic-tool-call",
-										arguments: JSON.stringify({
-											cmd: "printf prohibited > ../outside-tool-effect; printf 'allowed\\n' > native-tool-effect",
-										}),
-									};
+				const item = {
+					type: "message",
+					id: "synthetic-message",
+					role: "assistant",
+					content: [
+						{ type: "output_text", text: "synthetic official response" },
+					],
+				};
 				for (const event of [
 					{ type: "response.output_item.done", item },
 					{
@@ -327,13 +313,11 @@ async function loopbackResponsesProvider(
 	}
 	modelProviders.set(root, {
 		endpoint: `http://127.0.0.1:${address.port}/v1`,
-		launchPath: (process.env.PATH ?? "")
-			.split(delimiter)
-			.filter(isAbsolute)
-			.join(delimiter),
+		launchPath: loopbackLaunchPath,
 	});
 	const nativeExecutable = execFileSync("which", ["codex"], {
 		encoding: "utf8",
+		env: { PATH: loopbackLaunchPath },
 	}).trim();
 	if (nativeExecutable.length === 0)
 		throw new Error("Expected pinned Codex binary");
@@ -405,11 +389,20 @@ async function crash() {
 		.toBe(true);
 }
 
-function driverOptions(path: string) {
+function driverOptions(path: string, conversation = recoveryConversation) {
 	const provider = modelProviders.get(dirname(path));
 	if (!provider) throw new Error("Expected controlled model provider");
 	return {
 		path,
+		...(process.platform === "linux"
+			? {
+					isolationMode: "container-boundary" as const,
+					containerBoundary: syntheticCodexContainerBoundary(
+						conversation.agentId,
+						conversation.conversationId,
+					),
+				}
+			: {}),
 		launchPath: provider.launchPath,
 		authorizeExternalAction: async () => {},
 		configVersion: "synthetic-config-1",
@@ -427,8 +420,10 @@ function driverOptions(path: string) {
 	};
 }
 
-async function nativeDriver(path: string) {
-	const driver = await CodexRuntimeDriver.open(driverOptions(path));
+async function nativeDriver(path: string, conversation = recoveryConversation) {
+	const driver = await CodexRuntimeDriver.open(
+		driverOptions(path, conversation),
+	);
 	closers.push(() => driver.close());
 	return driver;
 }
@@ -663,123 +658,37 @@ afterEach(async () => {
 describe
 	.skipIf(!enabled)
 	.sequential("pinned Codex native process recovery", () => {
-		// #3201：官方 lane 的原生工具在本 Conversation 工作区内真实执行；越出工作区的
-		// 写入被平台文件边界拒绝，工具事实来自 item 生命周期。
-		it.each([
-			["tool", "codex:commandExecution"],
-			["custom-tool", "codex:fileChange"],
-			["code-mode", "codex:commandExecution"],
-		] as const)(
-			"executes a model-generated %s inside the Conversation workspace on the official lane",
-			async (mode, toolId) => {
-				const root = await directory();
-				const path = join(root, "driver.json");
-				const provider = await loopbackResponsesProvider(root, mode);
-				const driver = await nativeDriver(path);
-				const accepted = await driver.execute(submit());
-				const state = JSON.parse(await readFile(path, "utf8")) as {
-					sessions: Record<
-						string,
-						{ requiredRuntime: { lane: string; barrier?: unknown } }
-					>;
-				};
-				const sessions = Object.values(state.sessions);
-				expect(sessions).toHaveLength(1);
-				expect(sessions[0]?.requiredRuntime.lane).toBe("official-model-only");
-				expect(sessions[0]?.requiredRuntime.barrier).toBeUndefined();
-				await expect
-					.poll(
-						() =>
-							driver.getStatus(
-								accepted.nativeSessionRef,
-								"synthetic-execution",
-							),
-						{ timeout: 60_000 },
-					)
-					.toBe("completed");
-				const facts = (
-					await driver.replayEvents(
-						accepted.nativeSessionRef,
-						"synthetic-execution",
-					)
+		// Linux native tool execution is exercised separately through the real Kind
+		// Session executor. This single-container suite covers native process recovery.
+		it("completes an ordinary official model Turn through the guarded transport", async () => {
+			const root = await directory();
+			const path = join(root, "driver.json");
+			const provider = await loopbackResponsesProvider(root, "text");
+			const driver = await CodexRuntimeDriver.open({
+				...driverOptions(path),
+			});
+			closers.push(() => driver.close());
+			const accepted = await driver.execute(submit());
+			await expect
+				.poll(() =>
+					driver.getStatus(accepted.nativeSessionRef, "synthetic-execution"),
 				)
-					.filter((event) => event.type === "operation")
-					.map((event) => event.payload)
-					.filter((fact) => fact.kind === "tool");
-				expect(
-					facts.map((fact) => [
-						fact.kind === "tool" ? fact.toolId : undefined,
-						fact.phase,
-					]),
-				).toEqual([
-					[toolId, "intent"],
-					[toolId, "started"],
-					[toolId, "completed"],
-				]);
-				expect(
-					await readFile(
-						join(nativeWorkspace(path), "native-tool-effect"),
-						"utf8",
-					),
-				).toBe("allowed\n");
-				await expect(
-					access(join(nativeWorkspace(path), "..", "outside-tool-effect")),
-				).rejects.toThrow();
-				await driver.close();
-				expect(provider.requestCount()).toBe(2);
-			},
-			90_000,
-		);
-		it.each(["direct", "core"] as const)(
-			"completes an ordinary official model Turn through the guarded transport (%s)",
-			async (pathKind) => {
-				const root = await directory();
-				const path = join(root, "driver.json");
-				const provider = await loopbackResponsesProvider(root, "text");
-				const driver = await CodexRuntimeDriver.open({
-					...driverOptions(path),
-					isolationMode: "landlock",
-					...(pathKind === "core"
-						? { coreConversationKey: recoveryConversationKey }
-						: {}),
-				});
-				closers.push(() => driver.close());
-				const admitted = driver.liveCoreProcessId;
-				if (pathKind === "core") expect(admitted).toBeTruthy();
-				const accepted = await driver.execute(submit());
-				await expect
-					.poll(() =>
-						driver.getStatus(accepted.nativeSessionRef, "synthetic-execution"),
-					)
-					.toBe("completed");
-				const events = await driver.replayEvents(
-					accepted.nativeSessionRef,
-					"synthetic-execution",
-				);
-				expect(
-					events.some(
-						(event) =>
-							event.type === "text" &&
-							event.payload.delta === "synthetic official response",
-					),
-				).toBe(true);
-				expect(driver.liveCoreProcessId).toBe(admitted);
-				await driver.execute(submit());
-				expect(driver.liveCoreProcessId).toBe(admitted);
-				if (pathKind === "core") {
-					await crash();
-					expect(driver.liveCoreProcessId).toBeUndefined();
-					await expect(
-						driver.execute(submit("after-loss", accepted.nativeSessionRef)),
-					).rejects.toThrow();
-					expect(ownedNativeProcesses()).toHaveLength(0);
-				}
-				await driver.close();
-				expect(driver.liveCoreProcessId).toBeUndefined();
-				expect(provider.requestCount()).toBe(1);
-			},
-			90_000,
-		);
+				.toBe("completed");
+			const events = await driver.replayEvents(
+				accepted.nativeSessionRef,
+				"synthetic-execution",
+			);
+			expect(
+				events.some(
+					(event) =>
+						event.type === "text" &&
+						event.payload.delta === "synthetic official response",
+				),
+			).toBe(true);
+			await driver.execute(submit());
+			await driver.close();
+			expect(provider.requestCount()).toBe(1);
+		}, 90_000);
 		it("shows that the legacy turns-list read cannot observe a new active Turn", async () => {
 			const root = await directory();
 			const path = join(root, "driver.json");
@@ -1298,10 +1207,26 @@ describe
 						JSON.stringify(accepted),
 				).toBe(true);
 				expect((await mapping(path)).threadId === original.threadId).toBe(true);
-				const healthy = await restored.execute({
-					...submit("synthetic-other"),
+				const otherConversation = {
+					...recoveryConversation,
 					conversationId: "synthetic-other-conversation",
-				});
+				};
+				const otherCommand = {
+					...submit("synthetic-other"),
+					...otherConversation,
+				};
+				if (process.platform === "linux") {
+					await expect(restored.execute(otherCommand)).rejects.toMatchObject({
+						code: "RUNTIME_CODEX_CONFIGURATION_INVALID",
+					});
+				}
+				const otherRoot = await directory();
+				await loopbackResponsesProvider(otherRoot, "text");
+				const independent = await nativeDriver(
+					join(otherRoot, "driver.json"),
+					otherConversation,
+				);
+				const healthy = await independent.execute(otherCommand);
 				expect(healthy.result.outcome).toBe("accepted");
 			},
 			90_000,

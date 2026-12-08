@@ -2,7 +2,15 @@
 // The guard prevents accidental violations of the repository rules; it is not
 // a security boundary. evaluate() returns a refusal reason, or null to allow.
 
-import { hasFlag, optionValues, simpleCommands } from "./shell.mjs";
+import { spawnSync } from "node:child_process";
+import { readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { hasFlag, optionValues, shellCommands } from "./shell.mjs";
+
+const STATE_SCRIPT = /\/scripts\/dev-agents\/state\.mjs$/;
+const OWN_STATE = fileURLToPath(new URL("./state.mjs", import.meta.url));
 
 export const AGENTS = new Set([
 	"implementer",
@@ -260,6 +268,217 @@ function codexRule(argv) {
 		: null;
 }
 
+// A main session runs state.mjs from its own checkout, which can be behind
+// main for hours; the shared state directory is written only by the copy the
+// hooks run, so a fix there applies to every session as soon as it lands.
+// The rule reads node's entry script statically: an entry it cannot pin down
+// (a variable, or a relative path after a directory change that may not have
+// taken effect) is refused rather than guessed, and the hook's own absolute
+// path is always accepted.
+const STATE_NAME = /(^|\/)state\.mjs$/;
+const UNKNOWN_DIR = Symbol("unknown working directory");
+
+// V8 and Node options that take their value as the next word and that
+// `node --help` may not list.
+const NODE_VALUE_OPTIONS = new Set([
+	"-r",
+	"--require",
+	"--import",
+	"--loader",
+	"--experimental-loader",
+	"-C",
+	"--conditions",
+	"--input-type",
+	"--env-file",
+	"--env-file-if-exists",
+	"--title",
+	"--disable-warning",
+	"--redirect-warnings",
+	"--test-name-pattern",
+	"--test-skip-pattern",
+	"--test-reporter",
+	"--test-reporter-destination",
+	"--test-concurrency",
+	"--test-timeout",
+	"--watch-path",
+	"--inspect-port",
+	"--diagnostic-dir",
+	"--report-dir",
+	"--cpu-prof-dir",
+	"--heap-prof-dir",
+	"--dns-result-order",
+	"--unhandled-rejections",
+	"--experimental-default-type",
+	"--stack-size",
+	"--max-old-space-size",
+]);
+
+const UNKNOWN_ENTRY = Symbol("unknown node entry");
+let nodeOptionKinds;
+
+// nodeOptions() maps each option the running Node lists in `node --help` to
+// "value" when it takes the next word as its value (`--report-filename=...`)
+// and "flag" otherwise (`--no-warnings`, `--inspect[=...]`), plus the V8
+// options above. It is read once per process, and only for a `node` command
+// line with options.
+export function nodeOptions(
+	help = () =>
+		spawnSync(process.execPath, ["--help"], {
+			encoding: "utf8",
+			timeout: 5_000,
+		}),
+) {
+	if (nodeOptionKinds) return nodeOptionKinds;
+	const kinds = new Map();
+	const result = help();
+	if (!result.error && result.status === 0)
+		for (const line of String(result.stdout).split("\n")) {
+			const match = /^ {2}(-\S.*?)(?: {2,}|$)/.exec(line);
+			if (!match) continue;
+			const names = match[1].split(/,\s*/);
+			const value = names.some((name) => /^-{1,2}[\w-]+=/.test(name));
+			for (const name of names) {
+				const option = /^-{1,2}[A-Za-z0-9][\w-]*/.exec(name)?.[0];
+				if (option) kinds.set(option, value ? "value" : "flag");
+			}
+		}
+	for (const option of NODE_VALUE_OPTIONS) kinds.set(option, "value");
+	nodeOptionKinds = kinds;
+	return kinds;
+}
+
+// nodeEntry() is the script `node` runs: the first word after its options
+// (or after `--`), null for `-e`, `-p` and a bare `node`, and UNKNOWN_ENTRY
+// after an option Node does not list, whose value may be the next word.
+function nodeEntry(argv, kinds = nodeOptions) {
+	for (let index = 1; index < argv.length; index += 1) {
+		const word = argv[index];
+		if (word === "--") return argv[index + 1] ?? null;
+		if (/^(?:-e|-p|-pe|--eval|--print)(?:=|$)/.test(word)) return null;
+		if (/^-./.test(word)) {
+			if (word.includes("=")) continue;
+			const options = kinds();
+			const kind =
+				options.get(word) ??
+				(word.startsWith("--no-") &&
+				options.get(`--${word.slice("--no-".length)}`) === "flag"
+					? "flag"
+					: undefined);
+			if (kind === undefined) return UNKNOWN_ENTRY;
+			if (kind === "value") index += 1;
+			continue;
+		}
+		return word;
+	}
+	return null;
+}
+
+function stateCopyRule(argv, cwd) {
+	const entry = nodeEntry(argv);
+	if (entry === null) return null;
+	// The entry cannot be told; it matters only when the command could run
+	// a state.mjs.
+	if (entry === UNKNOWN_ENTRY)
+		return argv.some((word) => /state\.mjs|[$`]/.test(word))
+			? unknownStateReason()
+			: null;
+	const word = entry.replace(/[)}]+$/, "");
+	// A variable entry could expand to any copy of state.mjs.
+	if (/[$`]|^~(?!\/|$)/.test(word)) return unknownStateReason();
+	if (!STATE_NAME.test(word)) return null;
+	const expanded = word.replace(/^~(?=\/|$)/, homedir());
+	const absolute = expanded.startsWith("/");
+	if (!absolute && cwd === UNKNOWN_DIR) return unknownStateReason();
+	// Let the file system resolve the path the way node will: from the
+	// process's physical working directory, following links before `..`.
+	const named = absolute ? expanded : resolve(physical(cwd), expanded);
+	let real;
+	try {
+		real = realpathSync(named);
+	} catch {
+		// No such file (or no such directory): node fails on it without
+		// touching shared state.
+		return null;
+	}
+	// A state.mjs of the repository's scripts by its path or by where a link
+	// leads, so a link with another name or directory is compared too.
+	if (!STATE_SCRIPT.test(named) && !STATE_SCRIPT.test(real)) return null;
+	if (real === realpathSync(OWN_STATE)) return null;
+	if (readFileSync(real).equals(readFileSync(OWN_STATE))) return null;
+	return `${real} 与 hook 所用的 state.mjs 不同，不能写共享状态目录。把命令里的 state.mjs 换成 ${OWN_STATE}，其余参数不变，重新执行。`;
+}
+
+// The physical directory a process started in `cwd` runs in.
+function physical(cwd) {
+	try {
+		return realpathSync(cwd);
+	} catch {
+		return cwd;
+	}
+}
+
+const unknownStateReason = () =>
+	`hook 无法静态判断 node 运行的是哪份 state.mjs（入口含变量，或相对路径之前的目录切换不一定生效）。运行 state.mjs 时改用 ${OWN_STATE} 的绝对路径；运行其他脚本时写出不含变量的入口路径。`;
+
+// The working directory after a `cd`: unknown when the command itself does
+// not say. The options -L, -P, -e and -@ (zsh: -q, -s) keep the target.
+function changeDirectory(cwd, argv) {
+	const args = argv.slice(1);
+	while (/^-[LPe@qs]+$/.test(args[0] ?? "")) args.shift();
+	if (args[0] === "--") args.shift();
+	const [target] = args;
+	if (target === undefined) return homedir();
+	if (
+		cwd === UNKNOWN_DIR ||
+		args.length > 1 ||
+		/^[-+]|[$`]|^~(?!\/|$)/.test(target)
+	)
+		return UNKNOWN_DIR;
+	const expanded = target.replace(/^~(?=\/|$)/, homedir());
+	// `cd -P` resolves links before `..`, as the system does (the native
+	// realpath; Node's JavaScript one normalizes `..` first); plain `cd`
+	// keeps the logical path, and the process runs in its physical directory
+	// (see physical()).
+	if (argv.slice(1).some((word) => /^-[A-Za-z@]*P/.test(word))) {
+		try {
+			return realpathSync.native(
+				expanded.startsWith("/") ? expanded : `${physical(cwd)}/${expanded}`,
+			);
+		} catch {
+			return UNKNOWN_DIR;
+		}
+	}
+	return resolve(cwd, expanded);
+}
+
+// Each simple command with the working directory it starts in. A `cd` moves
+// only the commands after it on the same `&&` chain. The directory is unknown
+// for the rest of that shell once a chain with a `cd` ends or branches (`;`,
+// newline, `&`, `||`, `|`), and after a `cd` that follows `||` or `|`,
+// `pushd`, `popd` or the start of a compound command. A nested `sh -c`
+// starts in its caller's directory and its own `cd` stays inside it.
+function* located(commands, start) {
+	let cwd = start;
+	let chain = true; // every operator since this list began is `&&`
+	let moved = false; // the directory changed on that chain
+	for (const { argv, op, compound, script } of commands) {
+		if (op !== "" && op !== "&&") {
+			if (moved) cwd = UNKNOWN_DIR;
+			chain = op !== "||" && op !== "|";
+			moved = false;
+		}
+		if (compound) cwd = UNKNOWN_DIR;
+		if (script) yield* located(script, cwd);
+		else if (argv.length > 0) yield { argv, cwd };
+		const program = argv[0]?.split("/").at(-1);
+		if (["cd", "pushd", "popd"].includes(program)) {
+			cwd =
+				chain && program === "cd" ? changeDirectory(cwd, argv) : UNKNOWN_DIR;
+			moved = true;
+		}
+	}
+}
+
 export function spawnRule(input) {
 	const agentType = input?.agent_type;
 	if (!AGENTS.has(agentType)) return null;
@@ -279,10 +498,12 @@ export async function evaluate(payload, context = {}) {
 		typeof payload?.agent_type === "string" ? payload.agent_type : "";
 	if (/spawn_agent$/.test(tool)) return spawnRule(input);
 	if (tool !== "Bash" || typeof input.command !== "string") return null;
-	for (const argv of simpleCommands(input.command)) {
+	const start = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
+	for (const { argv, cwd } of located(shellCommands(input.command), start)) {
 		const program = argv[0].split("/").at(-1);
 		let reason = null;
-		if (program === "git") reason = gitRule(argv);
+		if (program === "node") reason = stateCopyRule(argv, cwd);
+		else if (program === "git") reason = gitRule(argv);
 		else if (program === "gh") reason = await ghRule(argv, actor, context);
 		else if (program === "helm") reason = helmRule(argv, actor);
 		else if (program === "codex") reason = codexRule(argv);

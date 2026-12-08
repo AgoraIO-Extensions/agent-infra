@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -8,10 +9,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
-import { createPreflightAttemptStore, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple, type PreflightAttempt } from "./preflight-attempts.ts";
-import { observeOriginalCleanup, observeOriginalMeasurement, reconcileProductionPreflightBatch } from "./production-template-readback.ts";
+import { createPreflightAttemptStore, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple, type OriginalReservationSnapshot, type PreflightAttempt } from "./preflight-attempts.ts";
+import { observeClosedOriginalSender, observeOriginalCleanup, observeOriginalMeasurement, reconcileProductionPreflightBatch } from "./production-template-readback.ts";
 import { recordProtectedLegacyCutover } from "./production-preflight-cutover.ts";
 import { applyLegacyRetirement, readLegacyRetirementPlan, type LegacyRetirementPlan } from "./production-preflight-retirement.ts";
+import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentVolumeWorkflowPath, applyApprovedAgentVolumes,
+	approvedAgentVolumeBatch, inspectApprovedAgentVolumes, readAgentVolumeInstallation, readAgentVolumeMaterial,
+	requireAgentVolumeExecutor, requireAgentVolumeOutcome, requireAgentVolumePlan, type AgentVolumeCli } from "./production-agent-volume-reclamation.ts";
+import { openDatabasePortForward } from "./database-port-forward.ts";
 import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
 import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
@@ -34,11 +39,11 @@ import type { AdministratorPublicationState } from "./production-publication-adm
 //
 //   node deploy/ack/production-deploy.ts <plan|apply>
 
-export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply"] as const;
+export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply", "agent-volume-plan", "agent-volume-apply", "agent-volume-status"] as const;
 export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
 type RetirementReference = { run: number; attempt: number; artifact: number; digest: string };
-export type Inputs = { retirementPlan?: RetirementReference; retirementTarget?: "opencode" | "pi"; command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number }; publicationPrepare?: true; publicationForward?: true };
+export type Inputs = { agentVolumePlan?: RetirementReference; retirementPlan?: RetirementReference; retirementTarget?: "opencode" | "pi"; command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number }; publicationPrepare?: true; publicationForward?: true };
 export type Step = { name: string; exitCode: number; seconds: number };
 export type MigrationState = { pending: number; databaseAhead: boolean } | { unreadable: true };
 export type ImageCheck = {
@@ -92,6 +97,12 @@ export type Receipt = {
 	preflightRecheckOriginal?: true;
 	preflightTool?: PreflightToolSource;
 	preflightCutoverSha256?: string;
+	agentVolumeReclamation?: {
+		approvedSha256: string;
+		policySha256: string;
+		planSha256: string;
+		counts: Awaited<ReturnType<typeof inspectApprovedAgentVolumes>>;
+	};
 	retirement?: {
 		executorSha: string;
 		plan: LegacyRetirementPlan;
@@ -179,6 +190,14 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	const recovery = env.DEPLOY_RESUME ?? "";
 	const publicationPrepare = env.DEPLOY_PUBLICATION_PREPARE ?? "";
 	const publicationForward = env.DEPLOY_PUBLICATION_FORWARD ?? "";
+	const agentVolumeReference = env.DEPLOY_AGENT_VOLUME_REFERENCE ?? "";
+	const agentVolumePlan = /^4985\/([1-9]\d{0,14})\/([1-9]\d{0,5})\/([1-9]\d{0,14})\/([a-f0-9]{64})$/u.exec(agentVolumeReference);
+	const agentVolumeCommand = command.startsWith("agent-volume-");
+	if (agentVolumeCommand ? (
+		helmCommit || revision || version || recovery || publicationPrepare === "true" || publicationForward === "true" ||
+		(command === "agent-volume-apply" ? !agentVolumePlan : agentVolumeReference !== `${approvedAgentVolumeBatch.reference}/${approvedAgentVolumeBatch.sha256}`)
+	) : agentVolumeReference !== "")
+		throw new DeployError("DEPLOY_INPUT_INVALID", "agent volume operations accept only the named approved batch or its verified Plan reference");
 	if ((publicationForward && !["true", "false"].includes(publicationForward)) ||
 		(publicationForward === "true" && (command !== "deploy" || helmCommit || version || revision || recovery || publicationPrepare === "true")))
 		throw new DeployError("DEPLOY_INPUT_INVALID", "publication_forward requires deploy with no target overrides or other deploy purpose");
@@ -195,6 +214,7 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	if (command !== "rollback" && revision !== "") throw new DeployError("DEPLOY_INPUT_INVALID", "revision is only for rollback");
 	return {
 		command: command as Command,
+		...(agentVolumePlan ? { agentVolumePlan: { run: Number(agentVolumePlan[1]), attempt: Number(agentVolumePlan[2]), artifact: Number(agentVolumePlan[3]), digest: `sha256:${agentVolumePlan[4]}` } } : {}),
 		...(reference ? { retirementPlan: { run: Number(reference[1]), attempt: Number(reference[2]), artifact: Number(reference[3]), digest: `sha256:${reference[4]}` } } : {}),
 		...(retirementTarget === "opencode" || retirementTarget === "pi" ? { retirementTarget } : {}),
 		...(helmCommit ? { helmCommit } : {}),
@@ -207,7 +227,10 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 }
 
 /** Commands that write the cluster run again in the apply job, after the approval decision. */
-export const writes = (command: Command) => command === "deploy" || command === "rollback" || command === "retirement-apply";
+export const writes = (command: Command) => command === "deploy" || command === "rollback" || command === "retirement-apply" || command === "agent-volume-apply";
+// Matches the exclusive deploy-production group in deploy-production.yml.
+export const usesProductionWriteQueue = (command: Command, ref: string | undefined) =>
+	ref === "refs/heads/main" && (writes(command) || command === "accept");
 
 /** Selected App source supplies migration journals and release verification packages. */
 export function sourceNeeds(command: Command): { checkout: boolean; build: boolean } {
@@ -416,6 +439,7 @@ export function summaryMarkdown(receipt: Receipt): string {
 		`| App source SHA | ${receipt.sourceSha ?? "unknown"} |`,
 		`| Helm revision | ${receipt.revisionBefore ?? "unknown"}${receipt.revisionAfter !== undefined ? ` → ${receipt.revisionAfter}` : ""} |`,
 	];
+
 	if (receipt.deploymentRepositoryLayout) {
 		const outside = receipt.deploymentRepositoryLayout.map((path) => `<code>${markdownPath(path)}</code>`);
 		lines.push(`| Deployment repository layout | ${outside.length ? `${outside.length} outside agent-infra/ prod and preview slots (not blocking)<br>${outside.join("<br>")}` : "ok"} |`);
@@ -522,6 +546,7 @@ type Context = {
 	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
+	originalPreflightLogs?: Set<string>;
 	lane?: ProductionLane;
 	helmRepository?: string;
 	evaluationInput?: ReturnType<typeof readProductionEvaluationInput>;
@@ -1155,7 +1180,7 @@ function connect(context: Context): void {
 	writeFileSync(kubeconfigFile, config, { mode: 0o600 });
 	context.env.KUBECONFIG = kubeconfigFile;
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
-	if (!retirementCommand(context.inputs.command)) context.initialLogNamespace = resolveLogNamespace(context);
+	if (!retirementCommand(context.inputs.command) && !agentVolumeCommand(context.inputs.command)) context.initialLogNamespace = resolveLogNamespace(context);
 
 	const ordinaryDeploy = context.inputs.command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward;
 	const readsNetworkEvidence = ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "rollback";
@@ -1194,7 +1219,7 @@ function connect(context: Context): void {
 	if (readsNetworkEvidence)
 		context.networkEvidence = Object.fromEntries(Object.values(networkEvidenceFiles).map(key => [key, value(key)]));
 	if (ordinaryDeploy || context.inputs.command === "rollback") prepareNetworkPolicyVerifier(context);
-	if (writes(context.inputs.command) && !retirementCommand(context.inputs.command)) buildExecutorVerifierDependencies(context);
+	if (writes(context.inputs.command) && !retirementCommand(context.inputs.command) && !agentVolumeCommand(context.inputs.command)) buildExecutorVerifierDependencies(context);
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
@@ -1235,7 +1260,7 @@ function connect(context: Context): void {
 	capture(context, "git", ["clone", "--quiet", "--depth", "1", "--branch", "main", helmRepository, context.helm]);
 	if (capture(context, "git", ["-C", context.helm, "rev-parse", "HEAD"]).trim() !== main)
 		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "main moved while cloning; start a new run");
-	context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
+	if (!agentVolumeCommand(context.inputs.command)) context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
 	if (!existsSync(join(context.helm,"agent-infra","scripts","deployment-release.mjs")))
 		throw new DeployError("DEPLOY_ENVIRONMENT_CONTRACT_REQUIRED", "private main must support runtime release inputs and the generic chart before dispatch");
 	context.receipt.helmCommit = main;
@@ -1248,9 +1273,9 @@ function connect(context: Context): void {
 		throw new DeployError("DEPLOY_LANE_INVALID", "unsupported production Helm history namespace");
 	context.lane = { release: productionNamespace, namespace: productionNamespace, helmHistoryNamespace };
 	context.env.AGENT_INFRA_HELM_HISTORY_NAMESPACE = helmHistoryNamespace;
-	if (retirementCommand(context.inputs.command)) {
+	if (retirementCommand(context.inputs.command) || agentVolumeCommand(context.inputs.command)) {
 		if (lane.release !== productionNamespace || lane.namespace !== productionNamespace)
-			throw new DeployError("DEPLOY_LANE_INVALID", "retirement must target the production namespace");
+			throw new DeployError("DEPLOY_LANE_INVALID", "the named operation must target the production installation");
 		return;
 	}
 	prepareRelease(context, context.lane);
@@ -1298,16 +1323,41 @@ function connect(context: Context): void {
 }
 
 const resultSecret = "production-preflight-results";
+const agentVolumeCommand = (command: string) => command === "agent-volume-plan" || command === "agent-volume-status" || command === "agent-volume-apply";
 const retirementCommand = (command: Command) => command === "retirement-plan" || command === "retirement-apply";
 
 const baselineKubectl = (context: Context) => (args: string[], input?: string) =>
 	capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true });
 
+function originalProductionAuthorization(context: Context) {
+	const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
+	if (context.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc" || typeof identity?.username !== "string" || !identity.username)
+		throw new Error("PREFLIGHT_ORIGINAL_MEASUREMENT_AUTHORIZATION_DRIFT");
+	return createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex");
+}
+
+function readOriginalPreflightLog(context: Context, namespace: string, name: string) {
+	return capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace,
+		"get", "secret", name, "-o", "json", "--show-managed-fields"], { secret: true, maxBuffer: 4 * 1024 * 1024 });
+}
+
+function readClosedOriginalProductionSender(context: Context, tuple: MeasurementTuple, attempt: PreflightAttempt, ledger: OriginalReservationSnapshot) {
+	try {
+		const revision = originalProductionAuthorization(context);
+		const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
+		const { failure, log } = observeClosedOriginalSender(reader,
+			(namespace, name) => readOriginalPreflightLog(context, namespace, name), tuple, attempt, revision, ledger);
+		(context.originalPreflightLogs ??= new Set()).add(`${log.namespace}/${log.name}/${log.uid}`);
+		return failure;
+	} catch {
+		// The original sender stays unknown when any of its evidence is unavailable or inconsistent.
+		return undefined;
+	}
+}
+
 function readOriginalProductionMeasurement(context: Context, tuple: MeasurementTuple, attempt: PreflightAttempt, retire = false) {
 	try {
-		const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
-		if (context.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc" || !identity?.username ||
-			createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex") !== attempt.origin.authorizationRevision)
+		if (originalProductionAuthorization(context) !== attempt.origin.authorizationRevision)
 			throw new Error("PREFLIGHT_ORIGINAL_MEASUREMENT_AUTHORIZATION_DRIFT");
 		const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
 		const kube = (args: string[], input?: string) =>
@@ -1383,6 +1433,8 @@ async function verifyProductionPreflightCutover(context: Context, tuples: Measur
 				readLegacyLog: (namespace, name) => capture(context, "kubectl", [
 					"--request-timeout=30s", "-n", namespace, "get", "secret", name, "-o", "json",
 				], { secret: true, maxBuffer: 4 * 1024 * 1024 }),
+				retainLegacyLog: (namespace, name, uid) =>
+					(context.originalPreflightLogs ??= new Set()).add(`${namespace}/${name}/${uid}`),
 			});
 		context.receipt.preflightCutoverSha256 = proof;
 		return true;
@@ -1419,6 +1471,7 @@ async function recoverProductionMeasurements(context: Context, tuples: Measureme
 	const result = await reconcileProductionPreflightBatch({
 		appDirectory: context.source, phase: context.phase, reconcileOnly: plan?.preflightReconcileOnly, tuples, store,
 		read: (tuple, attempt, retire) => readOriginalProductionMeasurement(context, tuple, attempt, retire),
+		readClosedSender: (tuple, attempt, ledger) => readClosedOriginalProductionSender(context, tuple, attempt, ledger),
 		checkCutover: unverified => verifyProductionPreflightCutover(context, unverified, tuples, store, context.phase, plan?.preflightCutoverSha256),
 	});
 	if (result === "reconcile-only") {
@@ -2324,12 +2377,12 @@ async function preparePublicationAdministrator(context: Context) {
 	administratorAssertion(approved && context.env.PLANNED_REASONS === reason && context.env.PLANNED_PUBLICATION_PREPARE === planSha256,
 		"the approved administrator preparation plan differs from the live plan");
 	stage.planArtifact = readProtectedPublicationPlanArtifact(context, reader, planSha256, "administratorPreparation");
-	const announce = (message: string) => {
+	const announce = async (message: string) => {
 		appendFileSync(context.log, `\n${message}\n`);
-		storeLog(context, false);
+		await storeLog(context, false);
 		console.log(message);
 	};
-	announce("Approved administrator plan is verified. Waiting for the reviewed authority append before opening the route.");
+	await announce("Approved administrator plan is verified. Waiting for the reviewed authority append before opening the route.");
 	let authority = readback.authoritySha256;
 	const authorityDeadline = Date.now() + 25 * 60_000;
 	while (!authority) {
@@ -2389,7 +2442,7 @@ async function preparePublicationAdministrator(context: Context) {
 	administratorAssertion(!installedReadback.candidateExists && installedReadback.authoritySha256 === authority,
 		"the reviewed binding changed or the publication was prepared before the route was confirmed");
 	stage.routes = "installed";
-	announce("Approved administrator route and authority are verified. The original administrator may now prepare the new publication.");
+	await announce("Approved administrator route and authority are verified. The original administrator may now prepare the new publication.");
 	const deadline = Date.now() + 25 * 60_000;
 	while (!stage.newPublication) {
 		const current = readApi(readback);
@@ -2862,7 +2915,7 @@ async function forwardProductionPublication(context: Context) {
 		stage.revocation = "awaiting-administrator";
 		const message = "The new Codex catalog is verified. The original administrator may now revoke the displaced Codex ID through its retained Exact route.";
 		appendFileSync(context.log, `\n${message}\n`);
-		storeLog(context, false);
+		await storeLog(context, false);
 		console.log(message);
 		const deadline = Date.now() + 25 * 60_000;
 		for (;;) {
@@ -2879,6 +2932,109 @@ async function forwardProductionPublication(context: Context) {
 	forwardCheck(final.originals[1]?.status === "revoked" && stage.completion === "complete",
 		"the final verify did not read back the completed operations and administrator revocation");
 	stage.verify = "passed";
+}
+
+async function reclaimAgentVolumes(context: Context) {
+	const { executorSha, run, repositoryId, ownerId } = requireAgentVolumeExecutor(context.env);
+	const reference = context.inputs.agentVolumePlan;
+	if (context.phase === "apply" && (!reference || context.inputs.command !== "agent-volume-apply"))
+		throw new Error("AGENT_VOLUME_PLAN_UNVERIFIED");
+	const kube = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", ...args], { secret: true });
+	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
+	const workflow = reader.json("actions/workflows/deploy-production.yml");
+	const helmCommit = context.receipt.helmCommit;
+	if (!helmCommit || !Number.isSafeInteger(workflow?.id) || workflow.path !== agentVolumeWorkflowPath)
+		throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
+	const identity = context.env.AGENT_INFRA_PRODUCTION_IDENTITY;
+	const expectedActor = identity === "service-account"
+		? "system:serviceaccount:agent-infra-deployer:production-deployer"
+		: `github:repo:AgoraIO-Extensions@${ownerId}/agent-infra@${repositoryId}:environment:production`;
+	const readVerifiedActor = () => {
+		const actor: unknown = JSON.parse(kube(["auth", "whoami", "-o", "json"])).status?.userInfo?.username;
+		if (actor !== expectedActor || reader.json("git/ref/heads/main")?.object?.sha !== executorSha ||
+			capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] !== helmCommit)
+			throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
+		return actor;
+	};
+	const readMaterial = () => Buffer.from(kube(["-n", secretNamespace, "get", "secret", secretName, "-o",
+		`jsonpath={.data.${agentVolumeMaterialKey.replaceAll(".", "\\.")}}`,
+	]), "base64").toString("utf8");
+	const actor = readVerifiedActor();
+	const material = readAgentVolumeMaterial(readMaterial());
+	const { approvedSha256, policySha256 } = material;
+	const installed = readAgentVolumeInstallation(kube, material.namespaceUid);
+	const planSha256 = agentVolumeDigest(JSON.stringify([
+		executorSha, repositoryId, workflow.id, helmCommit, actor, agentVolumeCliSource, approvedSha256, policySha256, installed.binding,
+	]));
+	if (reference) {
+		if (reference.run === Number(run)) throw new Error("AGENT_VOLUME_PLAN_UNVERIFIED");
+		requireAgentVolumePlan(reference,
+			reader.json(`actions/runs/${reference.run}/attempts/${reference.attempt}`),
+			reader.readVerified(reference.run, `deploy-plan-receipt-${reference.attempt}`, "deploy-receipt.json"),
+			{ workflowId: workflow.id, repositoryId, executorSha, policySha256, planSha256 });
+	}
+
+	// Build the pinned Worker CLI in the existing runner with its frozen dependencies.
+	const buildEnv = { PATH: context.env.PATH, HOME: context.env.HOME, pnpm_config_registry: "https://registry.npmmirror.com" };
+	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), agentVolumeCliSource, context.source],
+		{ env: { ...buildEnv, GH_TOKEN: context.env.GH_TOKEN }, secret: true });
+	const executor = context.env.GITHUB_WORKSPACE!;
+	for (const [cwd, filter] of [
+		[context.source, "@agent-infra/platform-worker..."],
+		// The protected executor supplies the original store adapter with explicit transport and silent notices.
+		[executor, "@agent-infra/platform-store..."],
+	]) for (const args of [
+		["install", "--frozen-lockfile", "--ignore-scripts", "--filter", filter],
+		["--filter", filter, "build"],
+	]) capture(context, "pnpm", args, { cwd, env: buildEnv, secret: true, timeout: 10 * 60 * 1000 });
+	const app = join(context.source, "apps", "platform-worker");
+	const workerRequire = createRequire(join(app, "package.json"));
+	const { KubeConfig } = await import(pathToFileURL(workerRequire.resolve("@kubernetes/client-node")).href);
+	const { PostgresAgentVolumeReclamationStoreV1 } = await import(pathToFileURL(join(executor, "packages", "platform-store", "dist", "index.mjs")).href);
+	const { runAgentVolumeReclamationV1 } = await import(pathToFileURL(join(app, "dist", "agentVolumeReclamation.mjs")).href);
+	const config = new KubeConfig();
+	config.loadFromFile(context.env.KUBECONFIG!);
+	const { tunnel, port, closed } = openDatabasePortForward(
+		context.env.KUBECONFIG!, productionNamespace, installed.postgresPod,
+		{ PATH: context.env.PATH, HOME: context.env.HOME, ACTIONS_ID_TOKEN_REQUEST_TOKEN: context.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+			ACTIONS_ID_TOKEN_REQUEST_URL: context.env.ACTIONS_ID_TOKEN_REQUEST_URL },
+		"AGENT_VOLUME_DATABASE_TUNNEL_UNAVAILABLE",
+	);
+	try {
+		const database = new URL(installed.databaseUrl);
+		database.hostname = "127.0.0.1";
+		database.port = String(await port);
+		database.search = "";
+		const store = new PostgresAgentVolumeReclamationStoreV1(database.href, material.policy.namespaceRef,
+			"production-agent-volume-reclamation", installed.ssl);
+		try {
+			const apply = context.phase === "apply";
+			const checkBeforeWrite = () => {
+				const currentActor = readVerifiedActor();
+				const currentMaterial = readAgentVolumeMaterial(readMaterial());
+				if (currentActor !== actor || currentMaterial.approvedSha256 !== approvedSha256 ||
+					currentMaterial.policySha256 !== policySha256 ||
+					!isDeepStrictEqual(readAgentVolumeInstallation(kube, currentMaterial.namespaceUid).binding, installed.binding))
+					throw new Error("AGENT_VOLUME_INSTALLATION_CHANGED");
+			};
+			const cli: AgentVolumeCli = (mode, input) => runAgentVolumeReclamationV1(mode, material.policy, input, config, store);
+			const counts = apply
+				? await applyApprovedAgentVolumes(material.targets, cli, checkBeforeWrite)
+				: await inspectApprovedAgentVolumes(material.targets, cli);
+			context.receipt.agentVolumeReclamation = { approvedSha256, policySha256, planSha256, counts };
+			requireAgentVolumeOutcome(context.inputs.command, context.phase, counts);
+		} finally {
+			await store.close();
+		}
+	} finally {
+		tunnel.kill();
+		await closed;
+	}
+	if (context.phase === "plan") {
+		output(context, "helm_commit", helmCommit);
+		output(context, "apply", String(context.inputs.command === "agent-volume-apply"));
+		output(context, "approval_required", "false");
+	}
 }
 
 async function legacyReceiverRetirement(context: Context) {
@@ -3210,7 +3366,7 @@ function output(context: Context, name: string, value: string): void {
 }
 
 /** Keeps the command output in the cluster, readable with the operator kubeconfig; prunes old logs. */
-function storeLog(context: Context, prune = true): void {
+async function storeLog(context: Context, prune = true): Promise<void> {
 	const run = context.receipt.run;
 	if (!run || !context.initialLogNamespace) return;
 	const name = `deploy-log-${run.id}-${run.attempt}-${context.phase}`;
@@ -3231,7 +3387,7 @@ function storeLog(context: Context, prune = true): void {
 		capture(context, "kubectl", ["--request-timeout=30s", "apply", "--server-side", "--field-manager=deploy-executor", "-f", "-"], { input: JSON.stringify(manifest) });
 		context.receipt.log = name;
 		context.receipt.logNamespace = target;
-		if (!prune) return;
+		if (!prune || !usesProductionWriteQueue(context.inputs.command, context.env.GITHUB_REF)) return;
 		const locations = target === logNamespace && !dedicatedIdentity ? [target, secretNamespace] : [target];
 		const logs = locations.flatMap(namespace => {
 			const output = capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, "get", "secrets", "-l", "agent-infra.agora.io/deploy-log=true",
@@ -3241,9 +3397,17 @@ function storeLog(context: Context, prune = true): void {
 				return /^deploy-log-\d+-\d+-(?:plan|apply)$/u.test(log) && uid && resourceVersion ? [{ created, log, namespace, uid, resourceVersion }] : [];
 			});
 		});
+		if (logs.length <= keptLogs) return;
+		// The shared write queue serializes deletion with cutover recording a first reference.
+		// An unavailable ledger leaves every candidate intact.
+		const pending = await createPreflightAttemptStore(baselineKubectl(context)).unresolvedRunRefs();
+		const protectedLogs = new Set(pending.map(({ run, attempt }) => `deploy-log-${run}-${attempt}-apply`));
 		logs.sort((a, b) => b.created.localeCompare(a.created) || b.log.localeCompare(a.log));
+		const ordinary = logs.filter(old => (old.namespace !== target || old.log !== name) &&
+			!protectedLogs.has(old.log) && !context.originalPreflightLogs?.has(`${old.namespace}/${old.log}/${old.uid}`));
+		const ordinaryLimit = Math.max(0, keptLogs - (logs.length - ordinary.length));
 		let incomplete = false;
-		for (const old of logs.slice(keptLogs)) {
+		for (const old of ordinary.slice(ordinaryLimit)) {
 			const path = `/api/v1/namespaces/${old.namespace}/secrets/${old.log}`;
 			const preconditions = { uid: old.uid, resourceVersion: old.resourceVersion };
 			try {
@@ -3266,8 +3430,27 @@ function storeLog(context: Context, prune = true): void {
 	}
 }
 
+function agentVolumePublicReceipt(command: string, receipt: Receipt) {
+	const phase = receipt.phase === "apply" ? "apply" :
+		command === "agent-volume-status" ? "status" : command === "agent-volume-apply" ? "apply-preflight" : "plan";
+	const result = receipt.passed ? "completed" : receipt.agentVolumeReclamation ? "incomplete" : "refused";
+	return { stage: `${phase}-${result}`, ...receipt.agentVolumeReclamation };
+}
+
+function agentVolumeSummary(receipt: ReturnType<typeof agentVolumePublicReceipt>) {
+	const lines = [`## Agent volume reclamation: ${receipt.stage}`];
+	if (receipt.counts) lines.push("",
+		`- Approved list SHA-256: ${receipt.approvedSha256}`,
+		`- Retention policy SHA-256: ${receipt.policySha256}`,
+		`- Plan SHA-256: ${receipt.planSha256}`,
+		`- Counts: ${Object.entries(receipt.counts).map(([outcome, count]) => `${outcome}: ${count}`).join(", ")}`);
+	return lines.join("\n") + "\n";
+}
+
 export async function main(phase: string, env: NodeJS.ProcessEnv = process.env): Promise<number> {
 	const temp = env.RUNNER_TEMP ?? "";
+	const command = env.DEPLOY_COMMAND ?? "";
+	const volumeRun = agentVolumeCommand(command);
 	if (phase !== "plan" && phase !== "apply") throw new Error("usage: production-deploy.ts <plan|apply>");
 	if (!temp.startsWith("/")) throw new Error("RUNNER_TEMP must be an absolute path");
 	const work = resolve(temp, "deploy-executor");
@@ -3303,8 +3486,10 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 	try {
 		context.inputs = parseInputs(env);
 		receipt.command = context.inputs.command;
+		if (agentVolumeCommand(context.inputs.command)) requireAgentVolumeExecutor(context.env);
 		connect(context);
-		if (retirementCommand(context.inputs.command)) await legacyReceiverRetirement(context);
+		if (agentVolumeCommand(context.inputs.command)) await reclaimAgentVolumes(context);
+		else if (retirementCommand(context.inputs.command)) await legacyReceiverRetirement(context);
 		else if (phase === "plan") await plan(context);
 		else await apply(context);
 		receipt.passed = true;
@@ -3312,14 +3497,19 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 		receipt.passed = false;
 		const safeRefusal = error instanceof Error && (error.message.startsWith("PRODUCTION_PUBLICATION_FORWARD_REFUSED: ") ||
 			(retirementCommand(context.inputs.command) && /^(RETIREMENT_|PREFLIGHT_)[A-Z_]+$/u.test(error.message)));
-		receipt.error = (error instanceof DeployError || safeRefusal ? error.message : (retirementCommand(context.inputs.command) ? "RETIREMENT_EVIDENCE_UNAVAILABLE: protected input or readback failed" : "DEPLOY_FAILED: unexpected error; see the command output Secret")).slice(0, 500);
-		appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+		receipt.error = volumeRun
+			? (error instanceof Error && /^AGENT_VOLUME_[A-Z_]+$/u.test(error.message) ? error.message : "AGENT_VOLUME_OPERATION_FAILED")
+			: (error instanceof DeployError || safeRefusal ? error.message : (retirementCommand(context.inputs.command) ? "RETIREMENT_EVIDENCE_UNAVAILABLE: protected input or readback failed" : "DEPLOY_FAILED: unexpected error; see the command output Secret")).slice(0, 500);
+		if (!volumeRun) appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
 		console.error(receipt.error);
 	} finally {
 		for (const file of Object.values(networkEvidenceFiles)) rmSync(join(work, file), { force: true });
-		storeLog(context);
-		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
-		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summaryMarkdown(receipt));
+		if (!volumeRun) await storeLog(context);
+		const publicReceipt = volumeRun ? agentVolumePublicReceipt(command, receipt) : receipt;
+		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(publicReceipt, null, 2)}\n`, { mode: 0o600 });
+		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, volumeRun
+			? agentVolumeSummary(agentVolumePublicReceipt(command, receipt))
+			: summaryMarkdown(receipt));
 	}
 	return receipt.passed ? 0 : 1;
 }

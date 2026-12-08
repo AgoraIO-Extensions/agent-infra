@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+	appendFileSync,
 	chmodSync,
+	cpSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -23,14 +25,18 @@ import {
 } from "../scripts/dev-agents/hook.mjs";
 import {
 	blockedFindings,
+	checkWakeups,
 	codexQueue,
 	deliver,
 	evaluate,
 	githubStatus,
 	launchdCodexCliPath,
 	markTakeover,
+	openPulls,
 	readIssues,
+	roundReads,
 	supersededBy,
+	TAKEOVER_GRACE_MINUTES,
 	TAKEOVER_TIMEOUT_MINUTES,
 	takeoverPrompt,
 	takeovers,
@@ -43,13 +49,20 @@ import {
 import {
 	addNotice,
 	codexSessions,
+	LEASE_HOURS,
 	listBlockers,
+	notifyOwner,
 	openBlocker,
+	own,
+	ownerStatus,
+	readLeases,
+	renewLease,
 	sessionBlocked,
 	sessionStatus,
 	takeNotices,
 	updateBlocker,
 	utcNow,
+	withLeases,
 } from "../scripts/dev-agents/state.mjs";
 
 const now = new Date("2026-12-02T12:00:00Z");
@@ -63,6 +76,16 @@ function withDir(action) {
 	const dir = mkdtempSync(join(tmpdir(), "dev-agents-patrol-"));
 	try {
 		return action(dir);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+// withDir() for an async action: the directory lives until it settles.
+async function withDirAsync(action) {
+	const dir = mkdtempSync(join(tmpdir(), "dev-agents-patrol-"));
+	try {
+		return await action(dir);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -252,7 +275,10 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 	assert.equal(byKey["pr-3"].state, "base");
 	assert.deepEqual(byKey["pr-3"].sessions, [IDLE]);
 	assert.equal(byKey["pr-3"].human, false);
-	assert.match(byKey["pr-3"].text, /落后 main 25 个提交.*24 小时以上没有活动/);
+	assert.match(
+		byKey["pr-3"].text,
+		/落后 main 25 个提交.*2 小时以上没有回合（租约过期）/,
+	);
 	assert.equal(byKey["pr-4"].state, "superseded");
 	assert.match(byKey["pr-4"].text, /已被 #9 替代/);
 	assert.equal(byKey["pr-7"].state, "owner-gone");
@@ -273,14 +299,17 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 	assert.equal(byKey.disk.human, true);
 	assert.deepEqual(byKey.disk.sessions, [ACTIVE]);
 	assert.match(byKey.disk.text, /剩余 31 GiB，低于 50 GiB/);
-	assert.deepEqual(resolutions, [
-		{ key: "pr-51", conclusion: "巡检：PR 已 MERGED" },
-		{
-			key: "deploy-p3",
-			conclusion: "巡检：p3 最近一次写入成功，没有进行中的写入",
-		},
-		{ key: "github", conclusion: "巡检：条件已恢复" },
-	]);
+	assert.deepEqual(
+		resolutions.map(({ key, conclusion }) => ({ key, conclusion })),
+		[
+			{ key: "pr-51", conclusion: "巡检：PR 已 MERGED" },
+			{
+				key: "deploy-p3",
+				conclusion: "巡检：p3 最近一次写入成功，没有进行中的写入",
+			},
+			{ key: "github", conclusion: "巡检：条件已恢复" },
+		],
+	);
 	assert.deepEqual(evaluated.sort(), [
 		"asks",
 		"blockers",
@@ -451,6 +480,82 @@ test("a PR whose mergeability is still being computed is not sent again", () =>
 		assert.equal(messages.length, 0);
 	}));
 
+test("only Codex threads are woken, whatever a Kiro session's lease says", () => {
+	const kiro = "sess_kiro-1";
+	const options = {
+		owners: { 105: { session: kiro } },
+		sessionStatus: () => "active",
+		now,
+	};
+	const resolved = {
+		key: "pr-60",
+		status: "resolved",
+		waiting: [105],
+		updatedAt: utcNow(now),
+		conclusion: "PR #60 已合入",
+	};
+	assert.deepEqual(wakeups([resolved], options), []);
+	assert.deepEqual(
+		unclassifiedWakeups([{ key: "human-105", waiting: [105] }], options),
+		[],
+	);
+	const due = {
+		key: "human-105",
+		status: "open",
+		waiting: [105],
+		wait: { kind: "person" },
+		ask: { who: "user", action: "确认是否删除 PVC", reason: "irreversible" },
+		checkAt: utcNow(now),
+	};
+	assert.deepEqual(checkWakeups([due], options), []);
+	const codex = { ...options, owners: { 105: { session: ACTIVE } } };
+	assert.equal(wakeups([resolved], codex).length, 1);
+	assert.equal(checkWakeups([due], codex).length, 1);
+});
+
+test("a session taking an Issue over tells its owner before claiming it", () =>
+	withDir((dir) => {
+		const outer = process.env.CODEX_THREAD_ID;
+		delete process.env.CODEX_THREAD_ID;
+		try {
+			writeFileSync(
+				join(dir, "owners.json"),
+				JSON.stringify({ 4666: { session: IDLE } }),
+			);
+			const queued = [];
+			const send = (session, message) => queued.push([session, message]) > 0;
+			// deliver step 3: notify while the owner is still the original one,
+			// then claim; the other order would notify itself. The notice goes
+			// to the original owner's inbox.
+			assert.equal(
+				notifyOwner(4666, "接手 #4666", {
+					from: ACTIVE,
+					dir,
+					send,
+					status: () => "idle",
+				}).session,
+				IDLE,
+			);
+			assert.deepEqual(
+				takeNotices(IDLE, { dir }).map((item) => item.text),
+				[`[来自会话 ${ACTIVE}，关于 #4666] 接手 #4666`],
+			);
+			assert.equal(own(4666, ACTIVE, { dir, force: true }).ok, true);
+			assert.throws(
+				() =>
+					notifyOwner(4666, "接手 #4666", {
+						from: ACTIVE,
+						dir,
+						send,
+						status: () => "idle",
+					}),
+				/STATE_NOTIFY_SELF/,
+			);
+		} finally {
+			if (outer !== undefined) process.env.CODEX_THREAD_ID = outer;
+		}
+	}));
+
 test("a resolved blocker wakes the sessions that waited on it once", () =>
 	withDir((dir) => {
 		const at = (hours) => new Date(now.getTime() - hours * 3_600_000);
@@ -604,15 +709,18 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 		const answer = JSON.stringify({
 			data: {
 				repository: {
-					i4423: { number: 4423, state: "CLOSED" },
+					i4423: { __typename: "Issue", number: 4423, state: "CLOSED" },
 					i4666: {
+						__typename: "Issue",
 						number: 4666,
 						state: "OPEN",
 						body: "body",
+						createdAt: "2026-11-30T00:00:00Z",
 						author: { __typename: "User", databaseId: 7 },
 						comments: { totalCount: 2 },
 					},
-					i5254: { number: 5254, state: "OPEN" },
+					i5254: { __typename: "PullRequest", number: 5254, state: "OPEN" },
+					i5255: { __typename: "PullRequest", number: 5255, state: "MERGED" },
 					i9999999: null,
 				},
 			},
@@ -626,11 +734,15 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			}
 			return JSON.stringify([[claim, { ...claim, body: "plain comment" }]]);
 		};
-		const read = readIssues([4666, 4423, "4666", 5254, 9999999, "x"], {
+		const read = readIssues([4666, 4423, "4666", 5254, 5255, 9999999, "x"], {
 			run,
 			dir,
 		});
-		assert.match(calls[0][3], /i4666:issueOrPullRequest\(number:4666\)/);
+		assert.match(
+			calls[0][3],
+			/i4666:issueOrPullRequest\(number:4666\)\{__typename /,
+		);
+		assert.match(calls[0][3], /number state body createdAt author/);
 		assert.doesNotMatch(calls[0][3], /number:x|i4666.*i4666/);
 		assert.deepEqual(calls[1], [
 			"api",
@@ -639,13 +751,24 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			"repos/AgoraIO-Extensions/agent-infra/issues/4666/comments?per_page=100",
 		]);
 		// 9999999 did not resolve, so it counts as not open.
-		assert.deepEqual([...read.keys()].sort(), [4423, 4666, 5254, 9999999]);
-		assert.deepEqual(read.get(9999999), { open: false });
-		assert.deepEqual(read.get(4423), { open: false });
-		assert.deepEqual(read.get(5254), { open: true });
+		assert.deepEqual(
+			[...read.keys()].sort(),
+			[4423, 4666, 5254, 5255, 9999999],
+		);
+		// Each answer says whether it is an Issue, a PR or missing, so a wait
+		// on an Issue is met only by a closed Issue.
+		assert.deepEqual(read.get(9999999), { open: false, type: "missing" });
+		assert.deepEqual(read.get(4423), { open: false, type: "Issue" });
+		assert.deepEqual(read.get(5254), { open: true, type: "PullRequest" });
+		assert.deepEqual(read.get(5255), { open: false, type: "PullRequest" });
 		assert.deepEqual(read.get(4666), {
 			open: true,
-			issue: { body: "body", user: { type: "User", id: 7 } },
+			type: "Issue",
+			issue: {
+				body: "body",
+				created_at: "2026-11-30T00:00:00Z",
+				user: { type: "User", id: 7 },
+			},
 			comments: [
 				{
 					body: claim.body,
@@ -656,9 +779,12 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 				},
 			],
 		});
-		// The same comment count reuses the cached claim comments.
+		// The same comment count reuses the cached claim comments, except in a
+		// fresh read (a deleted comment and a new handoff keep the count).
 		readIssues([4666], { run, dir });
 		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 1);
+		readIssues([4666], { run, dir, fresh: true });
+		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 2);
 		assert.deepEqual(
 			[...readIssues([], { run: () => assert.fail("no call"), dir })],
 			[],
@@ -766,16 +892,29 @@ test("prompt submit and stop hooks inject unread notices once", async () =>
 			{ key: "disk", state: "low", text: "磁盘：剩余 31 GiB。" },
 			{ dir, now },
 		);
+		// A repeated Stop does not ask again for its own checks, but injects a
+		// notice that arrived during the extra round.
+		const again = await hook({
+			hook_event_name: "Stop",
+			stop_hook_active: true,
+		});
+		assert.equal(again.decision, "block");
+		assert.match(again.reason, /磁盘：剩余 31 GiB/);
 		assert.equal(
 			await hook({ hook_event_name: "Stop", stop_hook_active: true }),
 			null,
+		);
+		addNotice(
+			ACTIVE,
+			{ key: "disk", state: "low", text: "磁盘：剩余 30 GiB。" },
+			{ dir, now },
 		);
 		const stop = await hook({
 			hook_event_name: "Stop",
 			stop_hook_active: false,
 		});
 		assert.equal(stop.decision, "block");
-		assert.match(stop.reason, /磁盘：剩余 31 GiB/);
+		assert.match(stop.reason, /磁盘：剩余 30 GiB/);
 		assert.equal(
 			await hook({ hook_event_name: "Stop", stop_hook_active: false }),
 			null,
@@ -858,6 +997,113 @@ test("Codex sessions are found by rollout file, and idle or archived ones are to
 		assert.equal(sessionStatus("sess_kiro-1", sessions, now), "unknown");
 		assert.equal(sessionStatus(null, sessions, now), "missing");
 	}));
+
+test("a session is active while its hooks renew its lease, and idle two hours after its last hook", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "dev-agents-lease-"));
+	try {
+		const home = join(dir, "codex");
+		const state = join(dir, "state");
+		const day = join(home, "sessions", "2026", "12", "07");
+		mkdirSync(day, { recursive: true });
+		mkdirSync(state);
+		const OLD = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+		const NEW = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+		const at = (hours) => new Date(now.getTime() + hours * 3_600_000);
+		const rollout = (id) =>
+			join(day, `rollout-2026-12-07T00-00-00-${id}.jsonl`);
+		const turnEvent = (type, when) =>
+			JSON.stringify({
+				timestamp: when.toISOString(),
+				type: "event_msg",
+				payload: { type },
+			});
+		writeFileSync(
+			rollout(OLD),
+			`${turnEvent("task_started", at(-12.5))}\n${turnEvent("task_complete", at(-12))}\n`,
+		);
+		utimesSync(rollout(OLD), at(-12), at(-12));
+		writeFileSync(rollout(NEW), "{}\n");
+		utimesSync(rollout(NEW), at(0), at(0));
+		writeFileSync(
+			join(state, "owners.json"),
+			JSON.stringify({ 4425: { session: OLD }, 4539: { session: NEW } }),
+		);
+		const status = (issue, when) =>
+			ownerStatus(issue, { dir: state, home, now: when }).status;
+		// 2026-12-07 00:10Z: the owner of #4425 had not run a turn for 12 hours
+		// but its rollout was under a day old, so a new session deferred to it.
+		assert.equal(status(4425, now), "idle");
+		// Before any lease exists, a queued message that writes its rollout
+		// still leaves it idle: its last turn event is 12 hours old, even when
+		// more than 1 MiB of queued records follow it.
+		const queued = JSON.stringify({
+			type: "response_item",
+			payload: { type: "message", text: "q".repeat(1000) },
+		});
+		appendFileSync(
+			rollout(OLD),
+			`${Array.from({ length: 1500 }, () => queued).join("\n")}\n`,
+		);
+		utimesSync(rollout(OLD), at(0), at(0));
+		assert.equal(status(4425, now), "idle");
+		// A rollout without any turn event gives no reliable time: idle.
+		writeFileSync(rollout(OLD), `${queued}\n`);
+		utimesSync(rollout(OLD), at(0), at(0));
+		assert.equal(status(4425, now), "idle");
+		// Notices do not renew its lease.
+		addNotice(OLD, { key: "n", state: "x", text: "状态" }, { dir: state, now });
+		assert.equal(status(4425, now), "idle");
+		// Every hook event renews the lease; its time is the last hook's.
+		const hook = (event, when) =>
+			handle(
+				{ hook_event_name: event, session_id: NEW, cwd: process.cwd() },
+				{ dir: state, rules: () => "", now: when },
+			);
+		await hook("UserPromptSubmit", at(0));
+		await hook("PreToolUse", at(0.02));
+		await hook("Stop", at(0.04));
+		assert.equal(readLeases({ dir: state })[NEW], utcNow(at(0.04)));
+		const minutes = (value) => at(0.04 + value / 60);
+		assert.equal(status(4539, minutes(117)), "active");
+		assert.equal(status(4539, minutes(LEASE_HOURS * 60)), "active");
+		assert.equal(status(4539, minutes(LEASE_HOURS * 60 + 1)), "idle");
+		// Once leases exist, a queued message that writes the old thread's
+		// rollout leaves it idle: only its own hooks renew it.
+		utimesSync(rollout(OLD), at(0.05), at(0.05));
+		assert.equal(status(4425, at(0.05)), "idle");
+		// A Kiro session renews its own lease from the command line.
+		const kiro = "sess_kiro-1";
+		const cli = (...args) =>
+			execFileSync(
+				process.execPath,
+				["scripts/dev-agents/state.mjs", ...args],
+				{
+					encoding: "utf8",
+					env: {
+						...process.env,
+						DEV_AGENTS_STATE_DIR: state,
+						CODEX_HOME: home,
+					},
+				},
+			);
+		const sessions = () => withLeases(new Map(), readLeases({ dir: state }));
+		assert.equal(sessionStatus(kiro, sessions(), now), "unknown");
+		assert.match(cli("renew", "--session", kiro), /"renewed":true/);
+		const renewed = Date.parse(readLeases({ dir: state })[kiro]);
+		const later = (hours) => new Date(renewed + hours * 3_600_000);
+		assert.equal(sessionStatus(kiro, sessions(), later(0)), "active");
+		assert.equal(
+			sessionStatus(kiro, sessions(), later(LEASE_HOURS + 0.1)),
+			"idle",
+		);
+		// On day 8 another session renews; the Kiro session still owning an
+		// Issue keeps its expired lease and reads idle, not unknown.
+		renewLease(NEW, { dir: state, now: later(24 * 8) });
+		assert.equal(sessionStatus(kiro, sessions(), later(24 * 8)), "idle");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 
 test("GitHub status separates bad credentials, empty quota and network errors", () => {
 	const fail = (message) => () => {
@@ -1036,7 +1282,17 @@ test("a takeover not taken up in time, or repeated within a day, goes to a human
 		mkdirSync(join(dir, "patrol"), { recursive: true });
 		const path = join(dir, "patrol", "takeover.json");
 		writeFileSync(path, JSON.stringify(listed.requests));
-		const late = new Date(now.getTime() + TAKEOVER_TIMEOUT_MINUTES * 60_000);
+		// The heartbeat gets the timeout after the grace period to open it.
+		const early = new Date(now.getTime() + TAKEOVER_TIMEOUT_MINUTES * 60_000);
+		assert.deepEqual(
+			takeovers(owners, { ...options, previous: listed.requests, now: early })
+				.findings,
+			[],
+		);
+		const late = new Date(
+			now.getTime() +
+				(TAKEOVER_GRACE_MINUTES + TAKEOVER_TIMEOUT_MINUTES) * 60_000,
+		);
 		const unopened = takeovers(owners, {
 			...options,
 			previous: listed.requests,
@@ -1253,6 +1509,180 @@ test("a completed takeover is not reopened within a day, even for the same sessi
 	assert.equal(after.requests[LOST].dispatchedAt, undefined);
 });
 
+test("an Issue or blocker wait is met only when GitHub or the state confirms it", () => {
+	const quiet = { ...snapshot(), pulls: [], deployTargets: [] };
+	const waitFor = (key, wait) => ({
+		key,
+		kind: "global",
+		status: "waiting",
+		claimedAt: hoursAgo(1),
+		updatedAt: hoursAgo(1),
+		waiting: [101],
+		wait,
+	});
+	const blockers = [
+		waitFor("closed", { kind: "issue", issue: 11 }),
+		waitFor("missing", { kind: "issue", issue: 12 }),
+		waitFor("pull", { kind: "issue", issue: 13 }),
+		waitFor("unread", { kind: "issue", issue: 14 }),
+		waitFor("open", { kind: "issue", issue: 15 }),
+		waitFor("after-done", { kind: "blocker", key: "done" }),
+		waitFor("after-gone", { kind: "blocker", key: "gone" }),
+		{ ...waitFor("done", { kind: "event" }), status: "resolved" },
+	];
+	const reads = new Map([
+		[11, { open: false, type: "Issue" }],
+		[12, { open: false, type: "missing" }],
+		[13, { open: false, type: "PullRequest" }],
+		[15, { open: true, type: "Issue" }],
+	]);
+	const { resolutions, errors } = evaluate(
+		{ ...quiet, blockers, issueRead: (issue) => reads.get(issue) },
+		now,
+	);
+	assert.deepEqual(
+		resolutions.map((item) => item.key),
+		["closed", "after-done"],
+	);
+	for (const [key, reason] of [
+		["missing", /#12 不存在/],
+		["pull", /#13 是 PR/],
+		["unread", /#14 本轮没有读到/],
+		["after-gone", /卡点 gone 不存在/],
+	])
+		assert.ok(
+			errors.some(
+				(error) => error.startsWith(`${key}: `) && reason.test(error),
+			),
+			`${key}: ${errors.join(" | ")}`,
+		);
+	// Each resolution names the registration it was about.
+	assert.equal(resolutions[0].updatedAt, hoursAgo(1));
+	assert.deepEqual(resolutions[0].wait, { kind: "issue", issue: 11 });
+});
+
+test("a blocker declared again after the patrol read it keeps its new condition", () =>
+	withDir((dir) => {
+		// Both registrations fall within one second, which updatedAt cannot
+		// tell apart.
+		const second = new Date(Math.floor(now.getTime() / 1000) * 1000);
+		openBlocker("wait-a", {
+			agent: "main",
+			issue: 101,
+			wait: "issue:11",
+			dir,
+			now: new Date(second.getTime() + 100),
+		});
+		const [read] = listBlockers({ dir });
+		// The session declares a new condition before the patrol writes.
+		openBlocker("wait-a", {
+			agent: "main",
+			issue: 101,
+			wait: "issue:12",
+			dir,
+			now: new Date(second.getTime() + 900),
+		});
+		const [kept] = listBlockers({ dir });
+		assert.equal(kept.updatedAt, read.updatedAt);
+		assert.equal(
+			updateBlocker("wait-a", {
+				status: "resolved",
+				conclusion: "巡检：Issue #11 已关闭",
+				expect: { updatedAt: read.updatedAt, wait: read.wait },
+				dir,
+				now,
+			}),
+			null,
+		);
+		assert.equal(listBlockers({ dir })[0].status, "waiting");
+		assert.deepEqual(listBlockers({ dir })[0].wait, {
+			kind: "issue",
+			issue: 12,
+		});
+		// Declared again a minute later with the same condition, it is a new
+		// registration as well.
+		openBlocker("wait-a", {
+			agent: "main",
+			issue: 101,
+			wait: "issue:12",
+			dir,
+			now: new Date(second.getTime() + 60_000),
+		});
+		assert.equal(
+			updateBlocker("wait-a", {
+				status: "resolved",
+				conclusion: "巡检：Issue #12 已关闭",
+				expect: { updatedAt: kept.updatedAt, wait: kept.wait },
+				dir,
+				now,
+			}),
+			null,
+		);
+		// Unchanged since the read, the result is written.
+		const [latest] = listBlockers({ dir });
+		assert.equal(
+			updateBlocker("wait-a", {
+				status: "resolved",
+				conclusion: "巡检：Issue #12 已关闭",
+				expect: { updatedAt: latest.updatedAt, wait: latest.wait },
+				dir,
+				now,
+			}).status,
+			"resolved",
+		);
+	}));
+
+test("wait reads run once per round, a failed one too, and stop after a 401 or an exhausted quota", () => {
+	const reads = roundReads();
+	let calls = 0;
+	const fetch = () => {
+		calls += 1;
+		return "sha";
+	};
+	assert.equal(reads.read("pulls/57", fetch), "sha");
+	assert.equal(reads.read("pulls/57", fetch), "sha");
+	assert.equal(calls, 1);
+	// A failed read is not sent again in the round.
+	const missing = () => {
+		calls += 1;
+		throw new Error("HTTP 404: Not Found");
+	};
+	assert.throws(() => reads.read("compare/a...b", missing), /404/);
+	assert.throws(() => reads.read("compare/a...b", missing), /404/);
+	assert.equal(calls, 2);
+	const unauthorized = () => {
+		calls += 1;
+		throw Object.assign(new Error("Command failed: gh api"), {
+			stderr: "HTTP 401: Bad credentials",
+		});
+	};
+	assert.throws(() => reads.read("pulls/58", unauthorized), /Command failed/);
+	assert.throws(() => reads.read("pulls/59", fetch), /GitHub 读取本轮已停止/);
+	assert.equal(calls, 3);
+	// Any other error does not stop a round.
+	const other = roundReads();
+	assert.throws(
+		() =>
+			other.read("compare/a...b", () => {
+				throw new Error("HTTP 404: Not Found");
+			}),
+		/404/,
+	);
+	assert.equal(
+		other.read("pulls/60", () => "ok"),
+		"ok",
+	);
+	const quota = roundReads();
+	assert.throws(() =>
+		quota.read("pulls/61", () => {
+			throw Object.assign(new Error("Command failed"), {
+				stderr: "API rate limit exceeded for user",
+			});
+		}),
+	);
+	assert.throws(() => quota.read("pulls/62", () => "x"), /本轮已停止/);
+});
+
 test("only a person's task goes to the user, and an older one goes back to its owner", () => {
 	const quiet = { ...snapshot(), pulls: [], deployTargets: [] };
 	const user = {
@@ -1262,6 +1692,7 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		claimedAt: hoursAgo(1),
 		updatedAt: hoursAgo(1),
 		waiting: [101],
+		wait: { kind: "person" },
 		ask: { who: "user", action: "确认 c7 三步批次", reason: "identity" },
 	};
 	const external = {
@@ -1290,8 +1721,19 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		claimedAt: hoursAgo(3),
 		waiting: [104],
 	};
+	// A person's task registered before wait conditions: an ask, no wait.
+	const legacy = {
+		...user,
+		key: "human-4900",
+		waiting: [102],
+		wait: undefined,
+		ask: { who: "user", action: "确认旧批次可以删除", reason: "irreversible" },
+	};
 	const run = (at) =>
-		evaluate({ ...quiet, blockers: [user, external, older, custom] }, at);
+		evaluate(
+			{ ...quiet, blockers: [user, external, older, custom, legacy] },
+			at,
+		);
 	const first = run(now);
 	const human = first.findings.filter(
 		(item) => item.human && item.key !== "disk",
@@ -1311,9 +1753,15 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		human[1].text,
 		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；新登记）。$/,
 	);
+	// Both the older free-text record and the legacy ask without a wait go
+	// back to their owners; neither reaches the user.
 	assert.deepEqual(
 		first.unclassified.map((item) => item.key),
-		["human-4988", "acs-4539-environment"],
+		["human-4988", "acs-4539-environment", "human-4900"],
+	);
+	assert.equal(
+		first.findings.some((item) => item.key === "ask-human-4900"),
+		false,
 	);
 	// A blocker without a wait condition does not reach the user.
 	assert.equal(
@@ -1390,6 +1838,7 @@ test("a main session's rules follow main at most every ten minutes", () =>
 		let head = "a".repeat(40);
 		let refreshed = 0;
 		let files = ["AGENTS.md", ".codex/agents/reviewer.toml"];
+		let subjects = ["docs(workflow): Daily releases the candidate"];
 		let broken = false;
 		const run = (at, root = "/checkout") =>
 			refreshRules(root, {
@@ -1403,6 +1852,7 @@ test("a main session's rules follow main at most every ten minutes", () =>
 					if (broken) throw new Error("git diff failed");
 					return from === to ? [] : files;
 				},
+				commits: () => subjects,
 			});
 		const minutes = (n) => new Date(now.getTime() + n * 60_000);
 		// First check: nothing moved.
@@ -1412,10 +1862,11 @@ test("a main session's rules follow main at most every ten minutes", () =>
 		head = "b".repeat(40);
 		assert.equal(run(minutes(9)), "");
 		assert.equal(refreshed, 1);
-		// Later the move is announced with the rule files that changed.
+		// Later the move is announced with the rule files and the commits
+		// that changed them, so the session rereads only what matters.
 		assert.equal(
 			run(minutes(11)),
-			"规则已更新（aaaaaaaaa → bbbbbbbbb）：AGENTS.md、.codex/agents/reviewer.toml。继续之前先重读这些文件，按新规则处理。",
+			"规则已更新（aaaaaaaaa → bbbbbbbbb）：AGENTS.md、.codex/agents/reviewer.toml。改动的提交：docs(workflow): Daily releases the candidate。继续之前重读其中与当前步骤相关的部分，按新规则处理。",
 		);
 		// A move outside the rules says nothing.
 		head = "c".repeat(40);
@@ -1427,16 +1878,30 @@ test("a main session's rules follow main at most every ten minutes", () =>
 		broken = true;
 		assert.equal(run(minutes(33)), "");
 		broken = false;
+		subjects = ["one", "two", "three", "four", "five", "six"];
+		const announced = run(minutes(44));
 		assert.match(
-			run(minutes(44)),
+			announced,
 			/^规则已更新（ccccccccc → ddddddddd）：AGENTS\.md。/,
 		);
+		// At most five commits are listed, newest first as git gives them.
+		assert.match(
+			announced,
+			/改动的提交：one；two；three；four；five 等 6 个。/,
+		);
+		// Without commit subjects the files alone are named.
+		head = "e".repeat(40);
+		subjects = [];
+		assert.match(
+			run(minutes(55)),
+			/：AGENTS\.md。继续之前重读其中与当前步骤相关的部分/,
+		);
 		// Each checkout keeps its own schedule.
-		assert.equal(run(minutes(45), "/other"), "");
-		assert.equal(refreshed, 6);
+		assert.equal(run(minutes(56), "/other"), "");
+		assert.equal(refreshed, 7);
 	}));
 
-test("only a clean detached checkout is fast-forwarded to main", () =>
+test("a clean detached checkout, or one on a local main without its own commits, moves to the latest main", () =>
 	withDir((dir) => {
 		const git = (cwd, ...args) =>
 			execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
@@ -1444,9 +1909,196 @@ test("only a clean detached checkout is fast-forwarded to main", () =>
 		const seed = join(dir, "seed");
 		execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
 		execFileSync("git", ["init", "-q", "-b", "main", seed]);
+		const commitIn = (path, message) => {
+			writeFileSync(join(path, "AGENTS.md"), `${message}\n`);
+			git(path, "add", "AGENTS.md");
+			git(
+				path,
+				"-c",
+				"user.name=t",
+				"-c",
+				"user.email=t@t",
+				"commit",
+				"-q",
+				"-m",
+				message,
+			);
+			return git(path, "rev-parse", "HEAD");
+		};
+		const commit = (message) => {
+			const sha = commitIn(seed, message);
+			git(seed, "push", "-q", origin, "main");
+			return sha;
+		};
+		const first = commit("one");
+		const clone = (name, { detach = true } = {}) => {
+			const path = join(dir, name);
+			execFileSync("git", ["clone", "-q", origin, path]);
+			if (detach) git(path, "checkout", "-q", "--detach", first);
+			return path;
+		};
+		const clean = clone("clean");
+		const onMain = clone("on-main", { detach: false });
+		const dirty = clone("dirty");
+		const hidden = clone("hidden");
+		const branch = clone("branch");
+		const offline = clone("offline");
+		const dirtyMain = clone("dirty-main", { detach: false });
+		const aheadMain = clone("ahead-main", { detach: false });
+		const switched = clone("switched", { detach: false });
+		const touched = clone("touched");
+		const parenthesized = clone("parenthesized");
+		const mapped = clone("mapped");
+		const swapped = clone("swapped", { detach: false });
+		const shadowed = clone("shadowed");
+		writeFileSync(join(dirty, "AGENTS.md"), "local edit\n");
+		git(hidden, "config", "status.showUntrackedFiles", "no");
+		writeFileSync(join(hidden, "notes.txt"), "untracked\n");
+		git(branch, "switch", "-q", "-c", "work");
+		git(offline, "remote", "set-url", "origin", join(dir, "missing.git"));
+		writeFileSync(join(dirtyMain, "AGENTS.md"), "local edit\n");
+		const ahead = commitIn(aheadMain, "local");
+		// A branch may be named like the status placeholder for a detached HEAD.
+		git(parenthesized, "switch", "-q", "-c", "(detached)");
+		// A configured fetch mapping onto the local main.
+		git(
+			mapped,
+			"config",
+			"--add",
+			"remote.origin.fetch",
+			"+refs/heads/main:refs/heads/main",
+		);
+		const swappedOwn = commitIn(swapped, "local");
+		// A local branch named origin/main shadows the short name of the
+		// remote-tracking ref.
+		git(shadowed, "branch", "origin/main", first);
+		const second = commit("two");
+		// No time limits: local git calls can take many seconds on a busy machine.
+		const untimed = (command, args) =>
+			execFileSync(command, args, {
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "pipe"],
+			}).trim();
+		const limits = { git: untimed };
+		for (const path of [
+			clean,
+			onMain,
+			dirty,
+			hidden,
+			branch,
+			offline,
+			dirtyMain,
+			aheadMain,
+			parenthesized,
+			mapped,
+			shadowed,
+		])
+			refreshDetachedCheckout(path, limits);
+		// Another writer acts around the first matching git call of a refresh.
+		const during = (path, matches, { before = () => {}, after = () => {} }) => {
+			let acted = false;
+			refreshDetachedCheckout(path, {
+				...limits,
+				git: (command, args) => {
+					const act = !acted && matches(args);
+					if (act) {
+						acted = true;
+						before();
+					}
+					try {
+						return untimed(command, args);
+					} finally {
+						if (act) after();
+					}
+				},
+			});
+		};
+		const fetches = (args) => args.includes("fetch");
+		during(switched, fetches, {
+			after: () => git(switched, "switch", "-q", "-c", "work"),
+		});
+		during(touched, fetches, {
+			after: () => writeFileSync(join(touched, "notes.txt"), "untracked\n"),
+		});
+		// HEAD visits an ancestor only while the ancestry is checked.
+		during(swapped, (args) => args.includes("merge-base"), {
+			before: () => git(swapped, "checkout", "-q", "--detach", first),
+			after: () => git(swapped, "switch", "-q", "main"),
+		});
+		const detachedAt = (path) => {
+			assert.throws(() => git(path, "symbolic-ref", "-q", "HEAD"));
+			return git(path, "rev-parse", "HEAD");
+		};
+		const onBranch = (path, name, sha) => {
+			assert.equal(git(path, "symbolic-ref", "--short", "HEAD"), name);
+			assert.equal(git(path, "rev-parse", "HEAD"), sha);
+		};
+		// Moved: a clean detached checkout and a clean one on a local main
+		// without its own commits.
+		assert.equal(detachedAt(clean), second);
+		assert.equal(detachedAt(onMain), second);
+		assert.equal(detachedAt(shadowed), second);
+		// Kept: local changes (also untracked files hidden from status), another
+		// branch, offline, or a local main with its own commits.
+		assert.equal(detachedAt(dirty), first);
+		assert.equal(git(dirty, "status", "--porcelain"), "M AGENTS.md");
+		assert.equal(detachedAt(hidden), first);
+		onBranch(branch, "work", first);
+		assert.equal(detachedAt(offline), first);
+		onBranch(dirtyMain, "main", first);
+		assert.equal(git(dirtyMain, "status", "--porcelain"), "M AGENTS.md");
+		onBranch(aheadMain, "main", ahead);
+		onBranch(parenthesized, "(detached)", first);
+		onBranch(swapped, "main", swappedOwn);
+		// Kept, without HEAD moving at all: a switch or a new file during the fetch.
+		onBranch(switched, "work", first);
+		assert.equal(
+			git(switched, "reflog", "-1", "--format=%gs", "HEAD"),
+			"checkout: moving from main to work",
+		);
+		assert.equal(detachedAt(touched), first);
+		assert.equal(git(touched, "status", "--porcelain"), "?? notes.txt");
+		// The local main branch is never moved, even by a configured mapping.
+		assert.equal(detachedAt(mapped), second);
+		for (const path of [
+			clean,
+			onMain,
+			dirty,
+			branch,
+			switched,
+			touched,
+			mapped,
+		])
+			assert.equal(git(path, "rev-parse", "refs/heads/main"), first);
+	}));
+
+test("the startup hook of a checkout left on a stale local main restores the latest detached HEAD", () =>
+	withDir((temporary) => {
+		// The hook runs its entry only when started by its real path.
+		const dir = realpathSync(temporary);
+		const git = (cwd, ...args) =>
+			execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+		// The hook only acts in checkouts whose origin is this repository.
+		const origin = join(dir, "AgoraIO-Extensions", "agent-infra.git");
+		const seed = join(dir, "seed");
+		mkdirSync(origin, { recursive: true });
+		execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+		execFileSync("git", ["init", "-q", "-b", "main", seed]);
+		// The local main already holds this refresh, as the registered hook
+		// command loads it from the checkout itself.
+		cpSync(
+			new URL("../scripts/dev-agents", import.meta.url),
+			join(seed, "scripts", "dev-agents"),
+			{ recursive: true },
+		);
+		mkdirSync(join(seed, ".github", "scripts"), { recursive: true });
+		cpSync(
+			new URL("../.github/scripts/pr-gates.mjs", import.meta.url),
+			join(seed, ".github", "scripts", "pr-gates.mjs"),
+		);
 		const commit = (message) => {
 			writeFileSync(join(seed, "AGENTS.md"), `${message}\n`);
-			git(seed, "add", "AGENTS.md");
+			git(seed, "add", "-A");
 			git(
 				seed,
 				"-c",
@@ -1462,35 +2114,62 @@ test("only a clean detached checkout is fast-forwarded to main", () =>
 			return git(seed, "rev-parse", "HEAD");
 		};
 		const first = commit("one");
-		const clone = (name) => {
-			const path = join(dir, name);
-			execFileSync("git", ["clone", "-q", origin, path]);
-			git(path, "checkout", "-q", "--detach", first);
-			return path;
-		};
-		const clean = clone("clean");
-		const dirty = clone("dirty");
-		const branch = clone("branch");
-		const offline = clone("offline");
-		writeFileSync(join(dirty, "AGENTS.md"), "local edit\n");
-		git(branch, "switch", "-q", "-c", "work");
-		git(offline, "remote", "set-url", "origin", join(dir, "missing.git"));
+		const checkout = join(dir, "checkout");
+		execFileSync("git", ["clone", "-q", origin, checkout]);
 		const second = commit("two");
-		for (const path of [clean, dirty, branch, offline])
-			refreshDetachedCheckout(path, {
-				fetchTimeout: 5_000,
-				checkoutTimeout: 5_000,
-			});
-		assert.equal(git(clean, "rev-parse", "HEAD"), second);
-		assert.equal(git(dirty, "rev-parse", "HEAD"), first);
-		assert.equal(git(dirty, "status", "--porcelain"), "M AGENTS.md");
-		assert.equal(git(branch, "rev-parse", "HEAD"), first);
-		assert.equal(git(branch, "symbolic-ref", "--short", "HEAD"), "work");
-		assert.equal(git(offline, "rev-parse", "HEAD"), first);
+		// Desktop left the checkout on its local main, one commit behind.
+		assert.equal(git(checkout, "symbolic-ref", "--short", "HEAD"), "main");
+		execFileSync(
+			process.execPath,
+			[join(checkout, "scripts", "dev-agents", "hook.mjs")],
+			{
+				input: JSON.stringify({
+					hook_event_name: "SessionStart",
+					source: "startup",
+					session_id: ACTIVE,
+					cwd: checkout,
+				}),
+				env: { ...process.env, DEV_AGENTS_STATE_DIR: join(dir, "state") },
+				encoding: "utf8",
+				timeout: 120_000,
+			},
+		);
+		assert.throws(() => git(checkout, "symbolic-ref", "-q", "HEAD"));
+		assert.equal(git(checkout, "rev-parse", "HEAD"), second);
+		assert.equal(git(checkout, "rev-parse", "refs/heads/main"), first);
 	}));
 
+// The Stop hook as Codex calls it: the entry point, its payload, and the
+// reminder text it returns (empty when it lets the turn end).
+const stopHook =
+	(dir) =>
+	async (session, text, extra = {}) =>
+		(
+			await handle(
+				{
+					hook_event_name: "Stop",
+					stop_hook_active: false,
+					session_id: session,
+					cwd: process.cwd(),
+					last_assistant_message: text,
+					...extra,
+				},
+				{ dir, rules: () => "" },
+			)
+		)?.reason ?? "";
+
+// Replies that drew the reminder on 2026-12-07 although an external party's
+// task was registered for the Issue: the reply text with the local checkout
+// path removed, and no session ID or time.
+// #4664.
+const REPLY_4664 =
+	"已接手 #4664，当前 **17/18 子项完成**，剩余 #5143 的 p2 实际部署。\n\nCI、镜像和 Daily 已通过。当前阻点是共享 SSO 两条 OIDC 路由仍返回 302，需要你联系发布方上线[已审合的路由更新 !23](https://bitbucket.agoralab.co/projects/AI/repos/static-spaces/pull-requests/23)。[最新回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/5143#issuecomment-7467769299)已记录恢复步骤。\n\n[release skill](<checkout>/.agents/skills/release/SKILL.md)规定“只通过本仓库的 GitHub Actions 部署 workflow 写环境”；现有入口不覆盖共享 SSO，因此保留外部交付等待。";
+// #4425.
+const REPLY_4425 =
+	"需要你帮忙取得两项信息或交付：\n\n1. **Agents Anywhere 现在怎么发布、由谁发布？**  \n   如果已有发布流水线，给我链接或操作文档；否则请现有发布负责人提供获准的发布入口和配置位置。对应 #5110。\n\n2. **请原 ACK 集群安装者完成专用 A/B 验收接收端的安装。**  \n   已审方案在 [#5122](https://github.com/AgoraIO-Extensions/agent-infra/issues/5122)，请对方按方案装配权限、认证和网络，并给安装完成回执，我再继续恢复验证。\n\n**不用发密码、Token 或 Key 明文。** 给现有入口、受保护配置的位置或完成回执即可。\n\n#5161 是取消逻辑修复和执行侧限制，**目前没有需要你补交的材料**。刚才把它和前两项一起列出，容易让你误以为三项都需要你处理。";
+
 test("a reply that waits for the user needs a registered task for the user", () =>
-	withDir((dir) => {
+	withDirAsync(async (dir) => {
 		assert.equal(asksUser("是否继续最小修复？需要你决定。"), true);
 		assert.equal(asksUser("发送授权仍待回复"), true);
 		assert.equal(asksUser("当前不重复重跑，无需你操作。"), false);
@@ -1498,19 +2177,19 @@ test("a reply that waits for the user needs a registered task for the user", () 
 		assert.equal(asksUser("不过需要你确认删除 PVC。"), true);
 		writeFileSync(
 			join(dir, "owners.json"),
-			JSON.stringify({ 4405: { session: ACTIVE }, 4455: { session: IDLE } }),
+			JSON.stringify({
+				4664: { session: ACTIVE },
+				4425: { session: LOST },
+				4455: { session: IDLE },
+			}),
 		);
-		const stop = (session, text) =>
-			waitingOnUser(
-				{ session_id: session, last_assistant_message: text },
-				{ dir },
-			);
-		const reminder = stop(ACTIVE, "待你决定是否允许同 PR 最小修复。");
+		const stop = stopHook(dir);
+		const reminder = await stop(ACTIVE, "待你决定是否允许同 PR 最小修复。");
 		assert.match(reminder, /没有登记由用户处理的人工事项/);
 		assert.match(reminder, /--reason irreversible\|identity\|scope/);
 		assert.match(reminder, /state\.mjs notify <issue>/);
 		// A session that owns nothing (for example a sub-agent) is not checked.
-		assert.equal(stop(ARCHIVED, "需要你决定"), "");
+		assert.equal(await stop(ARCHIVED, "需要你决定"), "");
 		// A registered task for the user satisfies the check.
 		openBlocker("human-4455", {
 			agent: "main",
@@ -1519,20 +2198,105 @@ test("a reply that waits for the user needs a registered task for the user", () 
 			dir,
 			now,
 		});
-		assert.equal(stop(IDLE, "等你确认 c7 三步批次。"), "");
-		// An external party's task does not cover a wait for the user.
-		openBlocker("human-4405", {
+		assert.equal(await stop(IDLE, "等你确认 c7 三步批次。"), "");
+		// An external party's task reaches the user too (the patrol pushes it),
+		// so the 2026-12-07 replies about them are not silent waits.
+		assert.match(
+			await stop(ACTIVE, REPLY_4664),
+			/没有登记由用户处理的人工事项/,
+		);
+		openBlocker("human-5143-sso-publisher", {
 			agent: "main",
-			issue: 4405,
+			issue: 4664,
 			ask: {
-				who: "Relay 网关运行方",
-				action: "查两段请求的上游耗时",
+				who: "共享 SSO 发布方",
+				action: "上线已审合的两条 OIDC 路由",
 				reason: "external",
 			},
 			dir,
 			now,
 		});
-		assert.match(stop(ACTIVE, "需要你决定"), /没有登记由用户处理的人工事项/);
+		assert.equal(await stop(ACTIVE, REPLY_4664), "");
+		assert.match(await stop(LOST, REPLY_4425), /没有登记由用户处理的人工事项/);
+		openBlocker("human-5122", {
+			agent: "main",
+			issue: 4425,
+			ask: {
+				who: "ACK 原集群安装者",
+				action: "完成专用 A/B 验收接收端的安装",
+				reason: "external",
+			},
+			dir,
+			now,
+		});
+		assert.equal(await stop(LOST, REPLY_4425), "");
+		// A resolved task no longer covers it.
+		updateBlocker("human-5143-sso-publisher", {
+			status: "resolved",
+			conclusion: "路由已上线",
+			dir,
+			now,
+		});
+		assert.match(
+			await stop(ACTIVE, REPLY_4664),
+			/没有登记由用户处理的人工事项/,
+		);
+	}));
+
+test("a question asked through the Codex question tool this turn is not a silent wait", () =>
+	withDirAsync(async (dir) => {
+		writeFileSync(
+			join(dir, "owners.json"),
+			JSON.stringify({ 4539: { session: ACTIVE } }),
+		);
+		const transcript = join(dir, "rollout.jsonl");
+		const line = (type, payload) => JSON.stringify({ type, payload });
+		const started = (turn) =>
+			line("event_msg", { type: "task_started", turn_id: turn });
+		const asked = line("response_item", {
+			type: "function_call",
+			name: "request_user_input_async",
+			arguments: '{"questions":[{"title":"是否确认退场两个原验证 Pod？"}]}',
+		});
+		const reply = "是否确认按这份计划退场两个 Pod？等你确认后提交。";
+		const stop = stopHook(dir);
+		const ask = (lines, extra = {}) => {
+			writeFileSync(transcript, `${lines.join("\n")}\n`);
+			return stop(ACTIVE, reply, {
+				turn_id: "turn-2",
+				transcript_path: transcript,
+				...extra,
+			});
+		};
+		// Asked in this turn: the user sees the question in Codex.
+		assert.equal(await ask([started("turn-1"), started("turn-2"), asked]), "");
+		// Asked in this turn, then more than 4 MiB written after the question.
+		const output = line("response_item", {
+			type: "function_call_output",
+			output: "o".repeat(1000),
+		});
+		const long = Array.from({ length: 5000 }, () => output);
+		assert.equal(
+			await ask([started("turn-1"), started("turn-2"), asked, ...long]),
+			"",
+		);
+		// Asked only in an earlier turn, with the same amount after this
+		// turn's start: still a silent wait.
+		assert.match(
+			await ask([started("turn-1"), asked, started("turn-2"), ...long]),
+			/没有登记由用户处理的人工事项/,
+		);
+		// Asked only in an earlier turn: this turn's wait is still silent.
+		assert.match(
+			await ask([started("turn-1"), asked, started("turn-2")]),
+			/没有登记由用户处理的人工事项/,
+		);
+		// No transcript to read: the reminder stays.
+		assert.match(await stop(ACTIVE, reply), /没有登记由用户处理的人工事项/);
+		assert.match(
+			await ask([asked], { transcript_path: join(dir, "missing.jsonl") }),
+			/没有登记由用户处理的人工事项/,
+		);
 	}));
 
 test("a takeover request that was never opened leaves no history behind", () => {
@@ -1562,4 +2326,119 @@ test("a takeover request that was never opened leaves no history behind", () => 
 	});
 	assert.deepEqual(again.findings, []);
 	assert.ok(again.requests[LOST].listedAt);
+});
+
+// #5376 AC-4: the open PR list reads, in its one request, whether the head's
+// required checks passed and whether the head has a review conclusion.
+test("the open PR list reads the head's required checks and review conclusion", () => {
+	const head = "c".repeat(40);
+	const check = (name, conclusion) => ({
+		__typename: "CheckRun",
+		name,
+		status: "COMPLETED",
+		conclusion,
+		startedAt: "2026-12-08T10:00:00Z",
+		checkSuite: {
+			workflowRun: {
+				databaseId: 1,
+				createdAt: "2026-12-08T10:00:00Z",
+				workflow: { id: "W" },
+			},
+		},
+	});
+	const node = (number, fields = {}) => ({
+		number,
+		title: `PR ${number}`,
+		url: `https://example.test/${number}`,
+		isDraft: false,
+		updatedAt: "2026-12-08T10:00:00Z",
+		mergeable: "MERGEABLE",
+		mergeStateStatus: "CLEAN",
+		baseRefName: "main",
+		body: "",
+		headRefOid: head,
+		isCrossRepository: false,
+		labels: { nodes: [] },
+		headRef: { compare: { aheadBy: 0 } },
+		comments: { nodes: [] },
+		reviews: { nodes: [] },
+		commits: {
+			nodes: [
+				{
+					commit: {
+						statusCheckRollup: {
+							contexts: {
+								nodes: [check("PR Gate", "SUCCESS"), check("Extra", "FAILURE")],
+							},
+						},
+					},
+				},
+			],
+		},
+		...fields,
+	});
+	const rollup = (nodes) => ({
+		nodes: [{ commit: { statusCheckRollup: { contexts: { nodes } } } }],
+	});
+	const answer = {
+		data: {
+			repository: {
+				branchProtectionRules: {
+					nodes: [
+						{ pattern: "main", requiredStatusCheckContexts: ["PR Gate"] },
+					],
+				},
+				pullRequests: {
+					nodes: [
+						node(1),
+						node(2, { commits: rollup([check("PR Gate", "FAILURE")]) }),
+						node(3, { commits: rollup([]) }),
+						node(4, {
+							reviews: {
+								nodes: [
+									{
+										author: { login: "github-actions" },
+										commit: { oid: head },
+									},
+								],
+							},
+							comments: {
+								nodes: [{ author: { login: "github-actions" }, body: head }],
+							},
+						}),
+						node(5, {
+							reviews: {
+								nodes: [
+									{ author: { login: "reviewer" }, commit: { oid: head } },
+								],
+							},
+						}),
+						node(6, {
+							comments: {
+								nodes: [
+									{ author: { login: "reviewer" }, body: `受评提交 ${head}` },
+								],
+							},
+						}),
+					],
+				},
+			},
+		},
+	};
+	const { pulls } = openPulls(() => JSON.stringify(answer));
+	assert.deepEqual(
+		pulls.map((pull) => [pull.number, pull.requiredChecks, pull.headReviewed]),
+		[
+			// A failing check that is not required does not count.
+			[1, "passed", false],
+			[2, "failed", false],
+			[3, "pending", false],
+			// PR-Agent's review and comments are not the independent review.
+			[4, "passed", false],
+			[5, "passed", true],
+			[6, "passed", true],
+		],
+	);
+	assert.equal(pulls[0].headSha, head);
+	assert.equal(pulls[0].crossRepository, false);
 });

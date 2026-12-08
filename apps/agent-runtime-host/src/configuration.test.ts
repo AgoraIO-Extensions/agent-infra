@@ -86,7 +86,7 @@ function sessionExecutorEnvironment() {
 describe("Runtime deployment configuration", () => {
 	it("accepts a keyless Session executor only with its own signed Pod binding", () => {
 		const { values, binding, serviceToken } = sessionExecutorEnvironment();
-		expect(readCodexIsolationMode(values, serviceToken)).toBe(
+		expect(readCodexIsolationMode(values, serviceToken).mode).toBe(
 			"session-executor",
 		);
 		expect(readCodexSessionExecutorBindingV1(values, serviceToken)).toEqual(
@@ -140,7 +140,7 @@ describe("Runtime deployment configuration", () => {
 		).toThrow(/^RUNTIME_CONFIGURATION_INVALID$/);
 		expect(() =>
 			readCodexIsolationMode(
-				{ ...values, AGENT_INFRA_RUNTIME_ISOLATION_MODE: "landlock" },
+				{ ...values, AGENT_INFRA_RUNTIME_ISOLATION_MODE: "retired-mode" },
 				serviceToken,
 			),
 		).toThrow(/^RUNTIME_CONFIGURATION_INVALID$/);
@@ -165,8 +165,10 @@ describe("Runtime deployment configuration", () => {
 		},
 	);
 
-	it("defaults Codex isolation to Landlock and accepts the Worker-owned container mode", () => {
-		expect(readCodexIsolationMode({})).toBe("landlock");
+	it("rejects missing Codex isolation and accepts the Worker-owned container mode", () => {
+		expect(() => readCodexIsolationMode({})).toThrow(
+			/^RUNTIME_CONFIGURATION_INVALID$/,
+		);
 		const serviceToken = "synthetic-service-token";
 		const scope = "agent-a";
 		const attestation = createHmac("sha256", serviceToken)
@@ -175,6 +177,19 @@ describe("Runtime deployment configuration", () => {
 		expect(
 			readCodexIsolationMode(
 				{
+					AGENT_INFRA_RUNTIME_AGENT_ID: scope,
+					AGENT_INFRA_RUNTIME_ISOLATION_MODE: "container-boundary",
+					AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED: "worker-v1",
+					AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE: scope,
+					AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION: attestation,
+				},
+				serviceToken,
+			).mode,
+		).toBe("container-boundary");
+		expect(() =>
+			readCodexIsolationMode(
+				{
+					AGENT_INFRA_RUNTIME_AGENT_ID: "foreign-agent",
 					AGENT_INFRA_RUNTIME_ISOLATION_MODE: "container-boundary",
 					AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED: "worker-v1",
 					AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE: scope,
@@ -182,7 +197,7 @@ describe("Runtime deployment configuration", () => {
 				},
 				serviceToken,
 			),
-		).toBe("container-boundary");
+		).toThrow(/^RUNTIME_CONFIGURATION_INVALID$/);
 		expect(() =>
 			readCodexIsolationMode(
 				{

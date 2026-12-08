@@ -32,24 +32,30 @@ import {
 	protectedRuntimeAuthorization,
 } from "../deploy/ack/production-template-measurement.ts";
 import {
+	observeClosedOriginalSender,
 	observeOriginalMeasurement,
 	reconcileOriginalMeasurement,
 	reconcileProductionPreflightBatch,
 } from "../deploy/ack/production-template-readback.ts";
 import {
 	measurementTupleForPreflightJob,
+	prepareDeployedTemplatePreflightJob,
+	renderTemplatePreflightPod,
 	validateTemplatePreflightJob,
 } from "../deploy/ack/template-model-preflight.mjs";
 import { readCapacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
+import { runProtectedDeployedTemplate } from "../deploy/ack/template-preflight-production.ts";
 import {
 	createProtectedPreflightSubmit,
 	requireForeignRuntimeGrantDenied,
 	requireProtectedRuntimeV4,
 } from "../deploy/ack/template-preflight-submit.ts";
+import { closedSenderFixture } from "./support/closed-preflight-sender.mjs";
 import {
 	measurementAppSource,
 	measurementBatch,
 } from "./support/preflight-measurement-batch.mjs";
+import { createProtectedPreflightApp } from "./support/protected-preflight-app.mjs";
 
 const tuple = {
 	schemaVersion: 1,
@@ -396,15 +402,22 @@ test("the fixed Pod projects an original cancelled operation without its submit 
 function secret() {
 	const name = "production-preflight-results";
 	const object = {
-		metadata: { name, uid: "secret-1", resourceVersion: "13" },
+		metadata: {
+			name,
+			uid: "secret-1",
+			resourceVersion: "13",
+			creationTimestamp: "2025-12-01T00:00:00Z",
+		},
 		data: {},
 	};
 	let conflictNextPatch = false;
+	let patchCount = 0;
 	let dropNextPatchResponse = false;
 	const request = async (args) => {
 		assert.equal(args[2], name);
 		if (args[0] === "get") return JSON.stringify(object);
 		assert.equal(args[0], "patch");
+		patchCount++;
 		await new Promise((resolve) => setImmediate(resolve));
 		const patch = JSON.parse(
 			readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
@@ -435,6 +448,10 @@ function secret() {
 	};
 	return {
 		request,
+		patchCount: () => patchCount,
+		replaceLedger: () => {
+			object.metadata.uid = "new-ledger-uid";
+		},
 		archive() {
 			return unpack(object.data["results.gz"]);
 		},
@@ -446,6 +463,352 @@ function secret() {
 		},
 	};
 }
+
+async function closureCase(scenario) {
+	const evidence = closedSenderFixture({
+		...tuple,
+		templateId: "claude",
+		driver: "claude",
+	});
+	const { target, original, reader, readLog } = evidence;
+	const ledger = secret();
+	const old = createPreflightAttemptStore(ledger.request);
+	await old.recordLegacyResolution(target, {
+		...cutover,
+		outcome: "no-prior-attempt",
+	});
+	const { attempt } = await old.prepare(target, original);
+	let hook;
+	const store = createPreflightAttemptStore(async (args) => {
+		if (args[0] === "patch" && hook) {
+			const beforePatch = hook;
+			hook = undefined;
+			await beforePatch();
+		}
+		return ledger.request(args);
+	});
+	const probe = {
+		podName: "fixture-pod",
+		podUid: "fixture-pod-uid",
+		validationSessionId: "fixture-session",
+		operationId: "fixture-op",
+		requestDigest: "4".repeat(64),
+		recovery: {
+			runtimeOperationDigest: "a".repeat(43),
+			authorizationSha256: "5".repeat(64),
+			principalId: "principal",
+			agentId: "agent",
+			turnId: "turn",
+			authorizationRecordId: "authority",
+			generation: 1,
+		},
+	};
+	const read = (
+		phase,
+		{ reconcileOnly, authorization = evidence.authority } = {},
+	) =>
+		reconcileProductionPreflightBatch({
+			phase,
+			reconcileOnly,
+			appDirectory: "unused",
+			tuples: [target],
+			store,
+			read: () => ({}),
+			readClosedSender: (tuple, saved, snapshot) => {
+				try {
+					const { failure } = observeClosedOriginalSender(
+						reader,
+						readLog,
+						tuple,
+						saved,
+						authorization,
+						snapshot,
+					);
+					if (scenario === "replaced ledger" && phase === "apply")
+						ledger.replaceLedger();
+					return failure;
+				} catch {
+					return undefined;
+				}
+			},
+			checkCutover: () =>
+				assert.fail("an existing attempt does not use legacy cutover"),
+		});
+	return {
+		evidence,
+		target,
+		original,
+		ledger,
+		old,
+		store,
+		attempt,
+		probe,
+		read,
+		beforeNextPatch: (next) => {
+			hook = next;
+		},
+	};
+}
+
+test("a reservation-only measurement with a proven original sender closure rechecks without Plan writes", async () => {
+	const { ledger, store, attempt, target, read, original, old } =
+		await closureCase();
+	const patches = ledger.patchCount();
+	assert.equal(await read("plan"), "recheck-original");
+	assert.equal(ledger.patchCount(), patches);
+	assert.deepEqual((await store.read(target)).attempt, attempt);
+
+	ledger.loseNextPatchResponse();
+	assert.equal(await read("apply"), "ready");
+	assert.equal(ledger.patchCount(), patches + 1);
+	const settled = (await store.read(target)).attempt;
+	assert.deepEqual(
+		{ ...settled, preSubmitFailure: undefined },
+		{ ...attempt, preSubmitFailure: undefined },
+	);
+	assert.equal(
+		settled.preSubmitFailure.authorityRef,
+		"protected-sender-closed",
+	);
+	assert.match(settled.preSubmitFailure.evidenceSha256, /^[a-f0-9]{64}$/u);
+	assert.equal(await read("apply"), "ready");
+	assert.equal(ledger.patchCount(), patches + 1);
+
+	const retry = await store.prepare(target, {
+		...original,
+		run: "456",
+		validationId: "retry-validation",
+	});
+	assert.equal(retry.status, "prepared");
+	assert.deepEqual(retry.priorAttempt, settled);
+	await store.recordPreSubmitFailure(
+		target,
+		retry.attempt.reservationRef,
+		settled.preSubmitFailure,
+	);
+	assert.equal(
+		(
+			await old.prepare(target, {
+				...original,
+				run: "789",
+				validationId: "second-retry",
+			})
+		).status,
+		"existing",
+	);
+	assert.deepEqual((await old.read(target)).priorAttempt, settled);
+});
+
+for (const [name, breakProof] of [
+	[
+		"active workflow",
+		({ native }) => {
+			native.status = "in_progress";
+		},
+	],
+	[
+		"active sender",
+		({ job }) => {
+			job.steps[1].status = "in_progress";
+		},
+	],
+	[
+		"another job attempt",
+		({ job }) => {
+			job.run_attempt = 2;
+		},
+	],
+	[
+		"wrong commit tree",
+		({ commit }) => {
+			commit.tree.sha = "a".repeat(40);
+		},
+	],
+	[
+		"unknown wrapper",
+		({ plan }) => {
+			plan.helmCommit = "1".repeat(40);
+		},
+	],
+	[
+		"missing native approval",
+		({ approvalJob }) => {
+			approvalJob.conclusion = "skipped";
+		},
+	],
+	[
+		"different original Plan digest",
+		({ planArtifact }) => {
+			planArtifact.digest = `sha256:${"3".repeat(64)}`;
+		},
+	],
+	[
+		"wrong canonical key",
+		({ plan }) => {
+			plan.preflightMeasurementKeys = ["f".repeat(64)];
+		},
+	],
+	[
+		"different Apply keys",
+		({ apply }) => {
+			apply.preflightMeasurementKeys = ["f".repeat(64)];
+		},
+	],
+	[
+		"foreign Apply artifact",
+		({ applyArtifact }) => {
+			applyArtifact.run.repository_id = 2;
+		},
+	],
+	[
+		"missing protected output",
+		({ log }) => {
+			delete log.data["output.log.gz"];
+		},
+	],
+	[
+		"later replacement output",
+		({ log }) => {
+			log.metadata.managedFields[0].time = "2026-01-01T10:01:00Z";
+		},
+	],
+	[
+		"only workflow termination",
+		({ log }) => {
+			log.data["output.log.gz"] = gzipSync(
+				"\n$ deploy.sh prod preflight\n",
+			).toString("base64");
+		},
+	],
+	[
+		"wrapper fallback",
+		({ log }) => {
+			log.data["output.log.gz"] = gzipSync(
+				"\n$ deploy.sh prod preflight\nclaude bbbbbbbbbbbb attempt 1: failed (RETAINED_CAPACITY_PREFLIGHT_FAILED) in 1s\ntemplate-preflight: claude preflight failed; see /fixture\n",
+			).toString("base64");
+		},
+	],
+]) {
+	test(`closed original sender remains unknown with ${name}`, async () => {
+		const { ledger, store, attempt, target, evidence, read } =
+			await closureCase();
+		const patches = ledger.patchCount();
+		breakProof(evidence);
+		assert.equal(await read("plan"), "original-unknown");
+		assert.equal(await read("apply"), "original-unknown");
+		assert.equal(ledger.patchCount(), patches);
+		assert.deepEqual((await store.read(target)).attempt, attempt);
+	});
+}
+
+test("Apply rechecks original authorization and never writes after ledger UID or resourceVersion drift", async () => {
+	for (const scenario of [
+		"authorization",
+		"replaced ledger",
+		"resourceVersion",
+	]) {
+		const { ledger, store, attempt, target, read } =
+			await closureCase(scenario);
+		const patches = ledger.patchCount();
+		assert.equal(await read("plan"), "recheck-original");
+		if (scenario === "resourceVersion") ledger.conflictOnNextPatch();
+		assert.equal(
+			await read(
+				"apply",
+				scenario === "authorization" ? { authorization: "f".repeat(64) } : {},
+			),
+			"original-unknown",
+		);
+		assert.equal(
+			ledger.patchCount(),
+			patches + Number(scenario === "resourceVersion"),
+		);
+		assert.deepEqual((await store.read(target)).attempt, attempt);
+	}
+});
+
+test("closed sender proof cannot supersede a receiver, accepted submission, terminal failure or scoped unknown", async () => {
+	for (const scenario of [
+		"receiver",
+		"accepted",
+		"failed",
+		"legacy",
+		"receiver raced",
+	]) {
+		const {
+			ledger,
+			store,
+			old,
+			attempt,
+			target,
+			probe,
+			read,
+			beforeNextPatch,
+		} = await closureCase();
+		if (scenario === "legacy") {
+			await old.recordLegacyUnknownRange(
+				{
+					clusterUid: target.clusterUid,
+					namespaceUid: target.namespaceUid,
+					installationId: target.installationId,
+				},
+				cutover,
+			);
+		} else if (scenario === "receiver raced") {
+			beforeNextPatch(() =>
+				old.registerReceiverProbe(target, attempt.reservationRef, probe),
+			);
+		} else if (scenario === "receiver") {
+			await old.registerReceiverProbe(target, attempt.reservationRef, probe);
+		} else {
+			const { submission } = await old.registerSubmission(
+				target,
+				attempt.reservationRef,
+				probe,
+			);
+			await old.recordAcceptance(target, submission.ref, {
+				hostSessionRef: "fixture-host",
+				evidenceSha256: "7".repeat(64),
+			});
+			if (scenario === "failed")
+				await old.recordFailureEvidence(
+					target,
+					submission.ref,
+					Buffer.from("fixture failure").toString("base64"),
+					"failed",
+				);
+		}
+		const patches = ledger.patchCount();
+		const outcome =
+			scenario === "failed" ? "original-failed" : "original-unknown";
+		assert.equal(
+			await read("plan"),
+			scenario === "receiver raced" ? "recheck-original" : outcome,
+		);
+		assert.equal(await read("apply"), outcome);
+		assert.equal(
+			ledger.patchCount(),
+			patches + (scenario === "receiver raced" ? 2 : 0),
+		);
+		const saved = (await store.read(target)).attempt;
+		assert.equal(saved.reservationRef, attempt.reservationRef);
+		assert.equal(saved.preSubmitFailure, undefined);
+		if (scenario === "receiver raced")
+			assert.deepEqual(saved.receiverProbe.actual, probe);
+	}
+});
+
+test("a recovery-only Plan may settle a proven closure but cannot approve new measurements", async () => {
+	const { read, store, target } = await closureCase();
+	assert.equal(
+		await read("apply", { reconcileOnly: true }),
+		"legacy-unconfirmed",
+	);
+	assert.equal(
+		(await store.read(target)).attempt.preSubmitFailure.authorityRef,
+		"protected-sender-closed",
+	);
+});
 
 test("Linux kubectl locally consumes the complete preflight CAS patch", {
 	skip: process.platform !== "linux" && "requires Linux kubectl",
@@ -828,6 +1191,556 @@ for (const outcome of ["failed", "cancelled", "completed"])
 		);
 	});
 
+test("cutover verifies an older retirement Apply without declaring it as a legacy sender", async (t) => {
+	const executorSha = "8".repeat(40);
+	const retirementSha = "7".repeat(40);
+	const legacySha = "6".repeat(40);
+	const repository = { id: 1000, full_name: "AgoraIO-Extensions/agent-infra" };
+	const workflowPath = ".github/workflows/deploy-production.yml";
+	const nativeRun = {
+		id: 121,
+		workflow_id: 10,
+		path: workflowPath,
+		repository,
+		head_repository: repository,
+		head_branch: "main",
+		head_sha: retirementSha,
+		event: "workflow_dispatch",
+		run_attempt: 1,
+		status: "completed",
+		conclusion: "success",
+		display_title: "deploy-production | retirement-apply",
+	};
+	const retirementReceipt = {
+		schemaVersion: 1,
+		kind: "agent-infra-production-deploy",
+		phase: "apply",
+		command: "retirement-apply",
+		passed: true,
+		run: { id: "121", attempt: "1" },
+		retirement: { executorSha: retirementSha },
+	};
+	const artifact = {
+		id: 21,
+		digest: `sha256:${"b".repeat(64)}`,
+		run: {
+			id: 121,
+			head_sha: retirementSha,
+			head_branch: "main",
+			repository_id: repository.id,
+			head_repository_id: repository.id,
+		},
+		text: JSON.stringify(retirementReceipt),
+	};
+	const scope = {
+		clusterUid: tuple.clusterUid,
+		namespaceUid: tuple.namespaceUid,
+		installationId: tuple.installationId,
+	};
+	const unknownRanges = ["1", "2"].map((source) => ({
+		...scope,
+		appSource: source.repeat(40),
+		templateId: "codex",
+	}));
+	const declared = {
+		schemaVersion: 1,
+		kind: "agent-infra-production-preflight-cutover",
+		executorSha,
+		...cutover,
+		legacyRuns: [
+			{
+				run: 120,
+				attempt: 1,
+				executorSha: legacySha,
+				receipt: { phase: "plan", id: 12, digest: `sha256:${"a".repeat(64)}` },
+			},
+		],
+		measurements: { [measurementTupleKey(tuple)]: "no-prior-attempt" },
+		unknownRanges,
+	};
+	const nativeLegacy = { ...nativeRun, id: 120, head_sha: legacySha };
+	let retiredAttempt = nativeRun;
+	let readRetirement = () => artifact;
+	const reader = {
+		json(path, paginate) {
+			if (path === "actions/workflows/deploy-production.yml")
+				return { id: 10, path: workflowPath };
+			if (path.startsWith("actions/workflows/10/runs?")) {
+				assert.equal(paginate, true);
+				return [
+					{ total_count: 2, workflow_runs: [nativeRun] },
+					{ total_count: 2, workflow_runs: [nativeLegacy] },
+				];
+			}
+			if (path === "actions/runs/121/attempts/1/jobs?per_page=100")
+				return {
+					total_count: 1,
+					jobs: [
+						{
+							name: "Apply",
+							status: "completed",
+							conclusion: "success",
+							run_id: 121,
+							run_attempt: 1,
+							head_sha: retirementSha,
+						},
+					],
+				};
+			if (path === "actions/runs/120/attempts/1/jobs")
+				return {
+					total_count: 1,
+					jobs: [{ status: "completed", name: "Plan" }],
+				};
+			if (path === "actions/runs/120/attempts/1") return nativeLegacy;
+			assert.equal(path, "actions/runs/121/attempts/1");
+			return retiredAttempt;
+		},
+		readVerified(run, name, member) {
+			assert.equal(member, "deploy-receipt.json");
+			if (run === 120) {
+				assert.equal(name, "deploy-plan-receipt-1");
+				return {
+					id: 12,
+					digest: declared.legacyRuns[0].receipt.digest,
+					run: { id: 120, head_sha: legacySha, head_branch: "main" },
+					text: JSON.stringify({
+						...retirementReceipt,
+						phase: "plan",
+						command: "deploy",
+						run: { id: "120", attempt: "1" },
+					}),
+				};
+			}
+			assert.deepEqual([run, name], [121, "deploy-apply-receipt-1"]);
+			return readRetirement();
+		},
+	};
+	const store = createPreflightAttemptStore(secret().request);
+	const verify = (check) =>
+		recordProtectedLegacyCutover(
+			declared,
+			executorSha,
+			[tuple],
+			reader,
+			store,
+			() => JSON.stringify({ kind: "List", items: [] }),
+			(sha) => sha === legacySha,
+			{ sourcePublishedAt: "2026-12-01T00:00:00Z", currentRun: 200 },
+			{ ...check, readReceiver: () => assert.fail("unexpected receiver") },
+		);
+	const originalPlanProof = await verify({ phase: "plan" });
+	assert.equal((await store.read(tuple)).status, "legacy-unverified");
+
+	const rejectHistory = () =>
+		assert.rejects(
+			verify({ phase: "plan" }),
+			/PREFLIGHT_CUTOVER_HISTORY_UNCONFIRMED/u,
+		);
+	for (const [name, overrides] of [
+		["wrong schema", { schemaVersion: 2 }],
+		["wrong kind", { kind: "other" }],
+		["wrong phase", { phase: "plan" }],
+		["wrong receipt run", { run: { id: "122", attempt: "1" } }],
+		["wrong receipt attempt", { run: { id: "121", attempt: "2" } }],
+		["wrong receipt executor", { retirement: { executorSha: legacySha } }],
+		["measurement Apply despite retirement title", { command: "deploy" }],
+	]) {
+		await t.test(name, () => {
+			readRetirement = () => ({
+				...artifact,
+				text: JSON.stringify({ ...retirementReceipt, ...overrides }),
+			});
+			return rejectHistory();
+		});
+	}
+	await t.test("cannot establish the verified artifact", async () => {
+		readRetirement = () => undefined;
+		await rejectHistory();
+		readRetirement = () => {
+			throw new Error("PREVIEW_ARTIFACT_DIGEST_INVALID");
+		};
+		await rejectHistory();
+		readRetirement = () => ({ ...artifact, text: "{" });
+		await rejectHistory();
+		readRetirement = () => ({
+			...artifact,
+			run: { ...artifact.run, head_sha: legacySha },
+		});
+		await rejectHistory();
+		readRetirement = () => ({
+			...artifact,
+			run: { ...artifact.run, head_repository_id: 2 },
+		});
+		await rejectHistory();
+	});
+	readRetirement = () => artifact;
+	for (const overrides of [
+		{ run_attempt: 2 },
+		{ workflow_id: 11 },
+		{ event: "push" },
+		{ head_branch: "other" },
+	]) {
+		retiredAttempt = { ...nativeRun, ...overrides };
+		await rejectHistory();
+	}
+	retiredAttempt = nativeRun;
+	readRetirement = () => ({
+		...artifact,
+		id: 22,
+		digest: `sha256:${"c".repeat(64)}`,
+	});
+	await assert.rejects(
+		verify({ phase: "apply", originalPlanProof }),
+		/PREFLIGHT_CUTOVER_PLAN_UNCONFIRMED/u,
+	);
+	readRetirement = () => artifact;
+	assert.equal((await store.read(tuple)).status, "legacy-unverified");
+	await verify({ phase: "apply", originalPlanProof });
+	assert.equal((await store.read(tuple)).status, "available");
+	for (const range of unknownRanges) {
+		assert.equal(
+			(await store.read({ ...tuple, appSource: range.appSource })).status,
+			"legacy-unknown",
+		);
+	}
+});
+
+test("cutover reconciles a protected deploy refusal before new measurement authorization", async (t) => {
+	const historyExecutor = "7".repeat(40);
+	const currentExecutor = "8".repeat(40);
+	const oldExecutor = "6".repeat(40);
+	const tree = "9".repeat(40);
+	const repo = { id: 1000, full_name: "AgoraIO-Extensions/agent-infra" };
+	const workflow = { id: 10, path: ".github/workflows/deploy-production.yml" };
+	const attempt = {
+		id: 121,
+		workflow_id: workflow.id,
+		path: workflow.path,
+		head_branch: "main",
+		event: "workflow_dispatch",
+		run_attempt: 1,
+		status: "completed",
+		conclusion: "failure",
+		head_sha: historyExecutor,
+		repository: repo,
+		head_repository: repo,
+	};
+	const legacy = { ...attempt, id: 120, head_sha: oldExecutor };
+	const protectedJob = {
+		run_id: attempt.id,
+		run_attempt: 1,
+		head_sha: historyExecutor,
+		status: "completed",
+	};
+	const gate = { name: "gate", exitCode: 0 };
+	const common = {
+		schemaVersion: 1,
+		kind: "agent-infra-production-deploy",
+		command: "deploy",
+		run: { id: "121", attempt: "1" },
+		version: "v0.1.24",
+		publication: { runId: 140, attempt: 1 },
+		helmCommit: "4".repeat(40),
+		sourceSha: tuple.appSource,
+		revisionBefore: 170,
+		preflight: "required",
+		preflightTool: {
+			sourceSha: historyExecutor,
+			treeSha: tree,
+			protocolVersion: 1,
+		},
+		preflightMeasurementKeys: Array.from({ length: 6 }, (_, i) =>
+			String(i + 1).repeat(64),
+		),
+	};
+	const plan = {
+		...common,
+		phase: "plan",
+		passed: true,
+		approval: { required: true, reasons: ["capacity"] },
+	};
+	const apply = {
+		...common,
+		phase: "apply",
+		passed: false,
+		revisionAfter: 170,
+		steps: [gate],
+		approval: { ...plan.approval, approved: true },
+		error:
+			"DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED: legacy measurement eligibility is unknown for the planned target",
+	};
+	const step = (name, conclusion = "success") => ({ name, conclusion });
+	const jobs = [
+		{
+			...protectedJob,
+			name: "Plan",
+			conclusion: "success",
+			steps: [
+				step("Download trusted executor code"),
+				step("Plan"),
+				step("Upload plan receipt"),
+			],
+		},
+		{
+			...protectedJob,
+			name: "candidate / candidate",
+			conclusion: "success",
+			steps: [],
+		},
+		{
+			...protectedJob,
+			name: "Approve",
+			conclusion: "success",
+			steps: [step("Record approval")],
+		},
+		{
+			...protectedJob,
+			name: "Apply",
+			conclusion: "failure",
+			steps: [
+				step("Download trusted executor code"),
+				step("Apply", "failure"),
+				step("Upload apply receipt"),
+			],
+		},
+	];
+	const artifact = (id, receipt, executor = historyExecutor) => ({
+		id,
+		digest: `sha256:${String(id).padStart(64, "0")}`,
+		text: JSON.stringify(receipt),
+		run: {
+			id: Number(receipt.run?.id ?? attempt.id),
+			head_sha: executor,
+			head_branch: "main",
+			repository_id: repo.id,
+			head_repository_id: repo.id,
+		},
+	});
+	const originalPlan = artifact(21, plan);
+	const originalApply = artifact(22, apply);
+	const legacyArtifact = artifact(
+		12,
+		{ ...plan, run: { id: "120", attempt: "1" } },
+		oldExecutor,
+	);
+	const records = {
+		"actions/workflows/deploy-production.yml": workflow,
+		"actions/runs/120/attempts/1": legacy,
+		"actions/runs/120/attempts/1/jobs": {
+			total_count: 1,
+			jobs: [{ name: "Plan", status: "completed" }],
+		},
+		"actions/runs/121/attempts/1": attempt,
+		"actions/runs/121/attempts/1/jobs?per_page=100": {
+			total_count: jobs.length,
+			jobs,
+		},
+		[`git/commits/${historyExecutor}`]: {
+			sha: historyExecutor,
+			tree: { sha: tree },
+		},
+	};
+	let historicalPlan = originalPlan;
+	let historicalApply = originalApply;
+	let codeSourceUnchanged = true;
+	const reader = {
+		json(path) {
+			if (path.startsWith("actions/workflows/10/runs?"))
+				return [{ total_count: 2, workflow_runs: [attempt, legacy] }];
+			if (path.startsWith("contents/")) {
+				const [file, ref] = path.slice("contents/".length).split("?ref=");
+				assert.equal(ref, historyExecutor);
+				const bytes = readFileSync(new URL(`../${file}`, import.meta.url));
+				const sha = createHash("sha1")
+					.update(`blob ${bytes.length}\0`)
+					.update(bytes)
+					.digest("hex");
+				return {
+					type: "file",
+					path: file,
+					sha: codeSourceUnchanged ? sha : oldExecutor,
+				};
+			}
+			assert(Object.hasOwn(records, path), path);
+			return records[path];
+		},
+		readVerified(run, name, member) {
+			assert.equal(member, "deploy-receipt.json");
+			if (run === 120 && name === "deploy-plan-receipt-1")
+				return legacyArtifact;
+			assert.equal(run, 121);
+			if (name === "deploy-plan-receipt-1") return historicalPlan;
+			assert.equal(name, "deploy-apply-receipt-1");
+			return historicalApply;
+		},
+	};
+	const { clusterUid, namespaceUid, installationId } = tuple;
+	const unknownRanges = ["1", "2"].map((source) => ({
+		clusterUid,
+		namespaceUid,
+		installationId,
+		appSource: source.repeat(40),
+		templateId: tuple.templateId,
+	}));
+	const store = createPreflightAttemptStore(secret().request);
+	const input = {
+		...cutover,
+		schemaVersion: 1,
+		kind: "agent-infra-production-preflight-cutover",
+		executorSha: currentExecutor,
+		legacyRuns: [
+			{
+				run: 120,
+				attempt: 1,
+				executorSha: oldExecutor,
+				receipt: {
+					phase: "plan",
+					id: legacyArtifact.id,
+					digest: legacyArtifact.digest,
+				},
+			},
+		],
+		measurements: { [measurementTupleKey(tuple)]: "no-prior-attempt" },
+		unknownRanges,
+	};
+	const verify = (phase, originalPlanProof) =>
+		recordProtectedLegacyCutover(
+			input,
+			currentExecutor,
+			[tuple],
+			reader,
+			store,
+			() => JSON.stringify({ kind: "List", items: [] }),
+			(source) => source === oldExecutor,
+			{ sourcePublishedAt: "2026-12-01T00:00:00Z", currentRun: 200 },
+			{
+				phase,
+				originalPlanProof,
+				readReceiver: () => assert.fail("unexpected receiver"),
+			},
+		);
+	const originalPlanProof = await verify("plan");
+	assert.equal((await store.read(tuple)).status, "legacy-unverified");
+
+	const historyUnconfirmed = /PREFLIGHT_CUTOVER_HISTORY_UNCONFIRMED/u;
+	await t.test(
+		"rejects the wrong source or missing native evidence",
+		async () => {
+			historicalPlan = undefined;
+			await assert.rejects(verify("plan"), historyUnconfirmed);
+			historicalPlan = {
+				...originalPlan,
+				run: { ...originalPlan.run, head_sha: common.sourceSha },
+			};
+			await assert.rejects(verify("plan"), historyUnconfirmed);
+			historicalPlan = originalPlan;
+			codeSourceUnchanged = false;
+			await assert.rejects(verify("plan"), historyUnconfirmed);
+			codeSourceUnchanged = true;
+		},
+	);
+	for (const [name, overrides] of [
+		["different published App", { sourceSha: historyExecutor }],
+		["different environment", { helmCommit: "5".repeat(40) }],
+		["different version", { version: "v0.1.25" }],
+		["wrong phase", { phase: "plan" }],
+		[
+			"wrong tool",
+			{
+				preflightTool: { ...common.preflightTool, sourceSha: common.sourceSha },
+			},
+		],
+		[
+			"wrong tool tree",
+			{ preflightTool: { ...common.preflightTool, treeSha: common.sourceSha } },
+		],
+		[
+			"wrong protocol",
+			{ preflightTool: { ...common.preflightTool, protocolVersion: 2 } },
+		],
+		[
+			"different measurement keys",
+			{ preflightMeasurementKeys: [measurementTupleKey(tuple)] },
+		],
+		["different rejection", { error: "DEPLOY_FAILED" }],
+		["a forward publication phase", { forwardPublication: {} }],
+		["a possible earlier reservation", { preflightRecheckOriginal: true }],
+		[
+			"a possible send step",
+			{ steps: [gate, { name: "template preflight", exitCode: 0 }] },
+		],
+	]) {
+		await t.test(name, async () => {
+			historicalApply = artifact(22, { ...apply, ...overrides });
+			await assert.rejects(verify("plan"), historyUnconfirmed);
+		});
+	}
+
+	await t.test(
+		"counts a bound volume Apply without admitting an anonymous impostor",
+		async () => {
+			const detail = {
+				approvedSha256:
+					"0fcb1ae75d058c1ddede6f601a314eacd0bd5988844535c8673835e6b4764ed9",
+				policySha256:
+					"070abbd967c1805ab5ea31d72cd90422bf186bfdab16060e13ce4af273ab0bf3",
+				planSha256: "a".repeat(64),
+				counts: {
+					pending: 0,
+					retained: 0,
+					changed: 0,
+					unknown: 1,
+					reconcilable: 0,
+					completed: 83,
+				},
+			};
+			const volumePlan = { stage: "apply-preflight-completed", ...detail };
+			const volumeApply = { stage: "apply-incomplete", ...detail };
+			historicalPlan = artifact(21, volumePlan);
+			historicalApply = artifact(22, volumeApply);
+			await assert.rejects(verify("plan"), historyUnconfirmed);
+			attempt.display_title =
+				"workflow_dispatch | deploy-production | agent-volume-apply";
+			try {
+				const binding = await verify("plan");
+				assert.notEqual(binding, originalPlanProof);
+				for (const invalid of [
+					artifact(22, { ...volumeApply, planSha256: "b".repeat(64) }),
+					artifact(22, { ...volumeApply, sourceSha: historyExecutor }),
+					artifact(22, volumeApply, oldExecutor),
+				]) {
+					historicalApply = invalid;
+					await assert.rejects(verify("plan"), historyUnconfirmed);
+				}
+				historicalApply = artifact(22, volumeApply);
+				await assert.rejects(
+					verify("apply", originalPlanProof),
+					/PREFLIGHT_CUTOVER_PLAN_UNCONFIRMED/u,
+				);
+			} finally {
+				delete attempt.display_title;
+			}
+		},
+	);
+
+	historicalApply = originalApply;
+	historicalPlan = artifact(23, plan);
+	await assert.rejects(
+		verify("apply", originalPlanProof),
+		/PREFLIGHT_CUTOVER_PLAN_UNCONFIRMED/u,
+	);
+	assert.equal((await store.read(tuple)).status, "legacy-unverified");
+	historicalPlan = originalPlan;
+	await verify("apply", originalPlanProof);
+	assert.equal((await store.read(tuple)).status, "available");
+	for (const range of unknownRanges) {
+		assert.equal(
+			(await store.read({ ...tuple, appSource: range.appSource })).status,
+			"legacy-unknown",
+		);
+	}
+});
+
 test("cutover requires native history and waits for the original sender Pod to retire", async () => {
 	const { request } = secret();
 	const store = createPreflightAttemptStore(request);
@@ -1189,15 +2102,221 @@ test("cutover requires native history and waits for the original sender Pod to r
 	assert.equal((await withRetained.read(tuple)).status, "legacy-unknown");
 });
 
+test("protected rendering verifies the selected native App contract and keeps SDK rendering exact", async (t) => {
+	const tool = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
+	const git = (...args) =>
+		execFileSync("git", args, { cwd: tool, encoding: "utf8" }).trim();
+	const toolSource = {
+		sourceSha: git("rev-parse", "HEAD"),
+		treeSha: git("write-tree"),
+		protocolVersion: 1,
+	};
+	for (const contract of ["legacy", "modern", "sdk", "unsupported"]) {
+		await t.test(contract, async (scenario) => {
+			const directory = realpathSync(
+				mkdtempSync(join(tmpdir(), "protected-app-render-")),
+			);
+			scenario.after(() => rmSync(directory, { recursive: true, force: true }));
+			const worktree = join(directory, "source");
+			const sourceCommit = createProtectedPreflightApp(
+				worktree,
+				tool,
+				contract === "sdk" ? "modern" : contract,
+			);
+			const proof = join(directory, "proof.json");
+			const job = {
+				schemaVersion: 1,
+				scope: "isolated-template-real-model",
+				templateId: "claude",
+				driver: "claude",
+				protocol: "anthropic-messages-v1",
+				imageReference: "registry.example.test/runtime@" + tuple.imageDigest,
+				imageDigest: tuple.imageDigest,
+				modelId: "fixture-model",
+				modelOptionId: "fixture:model",
+				reasoningLevel: "high",
+				configurationRevision: "fixture-revision",
+				runtimeConfigVersion: "fixture-v1",
+				operatorApprovalRef: "synthetic",
+				approvedRelayOrigin: "https://relay.example.test",
+				expectedResourceLimits: { cpu: "1", memory: "2Gi" },
+				placement: {
+					nodeSelector: {
+						type: "virtual-kubelet",
+						"kubernetes.io/arch": "amd64",
+					},
+				},
+				outputDirectory: directory,
+				grantPrivateKeyFile: join(directory, "no-grant"),
+				runtimeServiceTokenFile: join(directory, "no-token"),
+				namespace: "agent-infra",
+				sourceCommit,
+				worktree,
+				kubeconfig: join(directory, "no-cluster"),
+				relayKeyFile: join(directory, "no-relay"),
+				...(contract === "sdk" && {
+					templateId: "codex",
+					driver: "codex",
+					protocol: "openai-responses-v1",
+					transport: "paseo-sdk-pod",
+					resourceProfileRef: "codex-fixture",
+					storageSize: "1Gi",
+					storageClassName: "disk",
+					modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+					dnsEgress: [{ ip: "192.0.2.2" }],
+					validationContext: {
+						namespace: "agent-infra",
+						sourceCommit,
+						clusterUid: "cluster",
+						namespaceUid: "namespace",
+						installationId: "installation",
+					},
+				}),
+			};
+			const env = {
+				AGENT_INFRA_PRODUCTION_PHASE: "apply",
+				AGENT_INFRA_PRODUCTION_IDENTITY: "direct-oidc",
+				AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: proof,
+				AGENT_INFRA_SOURCE_WORKTREE: worktree,
+				AGENT_INFRA_RELAY_KEY_FILE: job.relayKeyFile,
+				KUBECONFIG: job.kubeconfig,
+				GITHUB_WORKSPACE: tool,
+				GITHUB_SHA: toolSource.sourceSha,
+				GITHUB_RUN_ID: "17",
+				GITHUB_RUN_ATTEMPT: "1",
+				AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: toolSource.treeSha,
+				PROTECTED_PREFLIGHT_APP_DRIFT: "",
+			};
+			const before = Object.fromEntries(
+				Object.keys(env).map((key) => [key, process.env[key]]),
+			);
+			Object.assign(process.env, env);
+			scenario.after(() => {
+				for (const [key, value] of Object.entries(before)) {
+					if (value === undefined) delete process.env[key];
+					else process.env[key] = value;
+				}
+			});
+			const writeProof = (source = sourceCommit, tool = toolSource) =>
+				writeFileSync(
+					proof,
+					JSON.stringify({
+						schemaVersion: 2,
+						sourceCommit: source,
+						tool,
+						run: "17",
+						attempt: "1",
+						measurementKeys: [],
+					}),
+					{ mode: 0o600 },
+				);
+			writeProof();
+			const render = (requestedJob = job) =>
+				runProtectedDeployedTemplate(
+					{ job: requestedJob },
+					{
+						validate: validateTemplatePreflightJob,
+						prepare: prepareDeployedTemplatePreflightJob,
+						render: renderTemplatePreflightPod,
+						async execute(planned, _compute, app) {
+							assert.equal(planned.sourceCommit, requestedJob.sourceCommit);
+							assert.equal(planned.imageDigest, requestedJob.imageDigest);
+							assert.equal(planned.protocol, requestedJob.protocol);
+							return app.render({
+								job: planned,
+								owner: "source-fixture",
+								publicKey: "synthetic-key",
+								modelConfig: "{}",
+								serviceToken: "synthetic-token",
+							});
+						},
+					},
+				);
+			if (contract === "unsupported") {
+				await assert.rejects(render(), {
+					message: "PREFLIGHT_PROTECTED_APP_UNSUPPORTED",
+				});
+				return;
+			}
+			const output = await render();
+			const envName =
+				contract === "sdk" ? "SESSION_SCOPE" : "CONTAINER_BOUNDARY_SCOPE";
+			const scope = output.pod.spec.containers[0].env.find(
+				({ name }) => name === "AGENT_INFRA_RUNTIME_" + envName,
+			).value;
+			assert.equal(
+				scope,
+				contract === "legacy"
+					? "ack-preflight-claude-source-f"
+					: contract === "sdk"
+						? "template-validation-agent-codex-source-f:ack-preflight-codex-source-f"
+						: "template-validation-agent-claude-source-f:ack-preflight-claude-source-f",
+			);
+			for (const field of contract === "sdk"
+				? ["attestation", "resources"]
+				: [
+						"name",
+						"agent",
+						"owner",
+						"scope",
+						"other-contract",
+						"attestation",
+						"key",
+						"source",
+						"config",
+						"image",
+						"resources",
+					]) {
+				process.env.PROTECTED_PREFLIGHT_APP_DRIFT = field;
+				await assert.rejects(
+					render(),
+					{ message: "PREFLIGHT_PROTECTED_APP_DRIFT" },
+					field,
+				);
+			}
+			if (contract === "modern") {
+				process.env.PROTECTED_PREFLIGHT_APP_DRIFT = "";
+				const wrongSource = "e".repeat(40);
+				writeProof(wrongSource);
+				await assert.rejects(render({ ...job, sourceCommit: wrongSource }), {
+					message: "PREFLIGHT_PROTECTED_APP_DRIFT",
+				});
+				const wrongTree = "e".repeat(40);
+				writeProof(sourceCommit, { ...toolSource, treeSha: wrongTree });
+				process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = wrongTree;
+				await assert.rejects(render(), {
+					message: "PREFLIGHT_PROTECTED_TOOL_DRIFT",
+				});
+			}
+		});
+	}
+});
+
 const kubeconfig = process.env.AGENT_INFRA_PREFLIGHT_CAS_KUBECONFIG;
 const context = "kind-agent-infra-5192";
 const recoveryImage = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_IMAGE;
 const fixedRecoveryApp = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_APP;
-for (const dropProbeResponse of [false, true])
-	test(dropProbeResponse
-		? "the protected production CLI retains the original receiver when its probe response is lost"
-		: "the protected production CLI first measures and stores a strict result through the Runtime receiver", {
+for (const [failure, scenario] of [
+	[
+		undefined,
+		"first measures and stores a strict result through the Runtime receiver",
+	],
+	["probe", "retains the original receiver when its probe response is lost"],
+	["kubectl-stderr", "captures private stderr from a failed runner subprocess"],
+	["journal", "identifies model-facts readback failure after event replay"],
+	["render", "reports only the fixed code when the selected App render drifts"],
+	[
+		"events",
+		"retains the original submission when Runtime event readback fails",
+	],
+	[
+		"cleanup",
+		"reports the cleanup failure that overrides a Pod readback failure",
+	],
+])
+	test(`the protected production CLI ${scenario}`, {
 		skip:
+			failure !== "render" &&
 			!fixedRecoveryApp &&
 			"requires the independently checked-out and built App source",
 		timeout: 90_000,
@@ -1211,14 +2330,23 @@ for (const dropProbeResponse of [false, true])
 			execFileSync("git", ["--no-replace-objects", "-C", source, ...args], {
 				encoding: "utf8",
 			}).trim();
-		const sourceCommit = git(fixedRecoveryApp, "rev-parse", "HEAD");
 		const tool = {
 			sourceSha: git(toolDirectory, "rev-parse", "HEAD"),
 			treeSha: git(toolDirectory, "write-tree"),
 			protocolVersion: 1,
 		};
 		const appDirectory = join(directory, "source");
-		symlinkSync(fixedRecoveryApp, appDirectory);
+		let sourceCommit;
+		if (failure === "render")
+			sourceCommit = createProtectedPreflightApp(
+				appDirectory,
+				toolDirectory,
+				"modern",
+			);
+		else {
+			sourceCommit = git(fixedRecoveryApp, "rev-parse", "HEAD");
+			symlinkSync(fixedRecoveryApp, appDirectory);
+		}
 		const bin = join(directory, "bin");
 		mkdirSync(bin);
 		const kubeFixture = fileURLToPath(
@@ -1335,12 +2463,13 @@ for (const dropProbeResponse of [false, true])
 			AGENT_INFRA_SOURCE_WORKTREE: appDirectory,
 			AGENT_INFRA_RELAY_KEY_FILE: relayKeyFile,
 			AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: protection,
+			PROTECTED_PREFLIGHT_APP_DRIFT: failure === "render" ? "attestation" : "",
 			PROTECTED_PREFLIGHT_FIXTURE: JSON.stringify({
 				directory,
 				target,
 				job,
 				measured,
-				dropProbeResponse,
+				failure,
 			}),
 		};
 		const kube = (args, input) =>
@@ -1370,8 +2499,67 @@ for (const dropProbeResponse of [false, true])
 				[script, "--production-job", jobFile],
 				{ env, timeout: 65_000 },
 			);
-		if (dropProbeResponse) {
-			await assert.rejects(execute(), { code: 1 });
+		const assertDiagnostic = (code) =>
+			assert.rejects(execute(), (error) => {
+				assert.equal(error.code, 1);
+				assert.equal(error.stderr, `${code}\n`);
+				assert.doesNotMatch(
+					error.stdout,
+					/synthetic private|SYNTHETIC_PRIVATE|"status":"passed"/u,
+				);
+				return true;
+			});
+		if (failure === "render") {
+			await assertDiagnostic("PREFLIGHT_PROTECTED_APP_DRIFT");
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.reservationRef);
+			assert.equal(attempt.receiverProbe, undefined);
+			assert.equal(attempt.submission, undefined);
+			assert.deepEqual(JSON.parse(readFileSync(state, "utf8")).resources, {});
+			assert.equal(existsSync(join(directory, "requests.json")), false);
+			return;
+		}
+		if (failure === "cleanup" || failure === "kubectl-stderr") {
+			await assertDiagnostic(
+				failure === "cleanup"
+					? "ACK_TEMPLATE_PREFLIGHT_CLEANUP_ALREADY_EXISTS"
+					: "ACK_TEMPLATE_PREFLIGHT_ACK_POD_IMAGE_SOURCE_CHECK_CHILD_EXIT",
+			);
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.preSubmitFailure);
+			assert.equal(attempt.receiverProbe, undefined);
+			assert.equal(attempt.submission, undefined);
+			return;
+		}
+		if (failure === "events" || failure === "journal") {
+			await assertDiagnostic(
+				failure === "events"
+					? "ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_SYNTAX_ERROR"
+					: "ACK_TEMPLATE_PREFLIGHT_MODEL_FACTS_READBACK_SYNTAX_ERROR",
+			);
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.submission.accepted);
+			assert.equal(attempt.submission.evidence, undefined);
+			assert.equal(attempt.preSubmitFailure, undefined);
+			assert.equal(
+				JSON.parse(
+					kube(["get", "pod", attempt.submission.actual.podName, "-o", "json"]),
+				).metadata.uid,
+				attempt.submission.actual.podUid,
+			);
+			assert.deepEqual(
+				JSON.parse(readFileSync(join(directory, "requests.json"), "utf8")),
+				{
+					accepted: 1,
+					rejected: 1,
+				},
+			);
+			return;
+		}
+		if (failure === "probe") {
+			await assertDiagnostic(
+				"ACK_TEMPLATE_PREFLIGHT_RUNTIME_RECEIVER_PROBE_CONNECTION_ERROR",
+			);
 			const { attempt } = await store.read(measured);
 			const probe = attempt.receiverProbe;
 			assert.match(probe.actual.operationId, /^preflight-foreign-/u);

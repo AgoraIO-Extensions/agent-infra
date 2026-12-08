@@ -21,7 +21,12 @@ import { join } from "node:path";
 import { type TLSSocket, connect as tlsConnect } from "node:tls";
 import { isDeepStrictEqual } from "node:util";
 import {
+	CODEX_SESSION_EXECUTOR_ATTESTATION_ENV,
+	CODEX_SESSION_EXECUTOR_BINDING_ENV,
+	type CodexSessionExecutorAdmissionV1,
 	type ConnectionInstallTlsExporterV1,
+	codexSessionExecutorAttestationV1,
+	createCodexSessionExecutorBindingV1,
 	createRuntimeExecutionGrantVerifierV2,
 	createRuntimeExecutionGrantVerifierV4,
 	encodeConnectionHostSupplyAadV1,
@@ -105,7 +110,11 @@ const decryption = vi.hoisted(() => ({
 	capture: undefined as Buffer[] | undefined,
 }));
 // Production Host entry tests open the Codex binding over a fake native driver.
-const codex = vi.hoisted(() => ({ open: vi.fn(), verify: vi.fn() }));
+const codex = vi.hoisted(() => ({
+	open: vi.fn(),
+	openExecutor: vi.fn(),
+	verify: vi.fn(),
+}));
 vi.mock("@agent-infra/agent-runtime", async (importOriginal) => {
 	const actual =
 		await importOriginal<typeof import("@agent-infra/agent-runtime")>();
@@ -114,6 +123,7 @@ vi.mock("@agent-infra/agent-runtime", async (importOriginal) => {
 	return {
 		...actual,
 		CodexRuntimeDriver,
+		openCodexSessionExecutorAdmissionV1: codex.openExecutor,
 		verifyCodexPilotInstallation: codex.verify,
 		openConnectionHostSupplyV1: (
 			...args: Parameters<typeof actual.openConnectionHostSupplyV1>
@@ -2230,11 +2240,35 @@ describe("Connection install listener wiring", () => {
 		directory: string,
 		receiverEnvironment: NodeJS.ProcessEnv,
 	): NodeJS.ProcessEnv {
+		const binding = createCodexSessionExecutorBindingV1({
+			namespace,
+			podName: `sandbox-${sandboxId}`,
+			agentId: reference.agentId,
+			conversationId: reference.conversationId,
+			sessionGeneration,
+			sandboxId,
+			resourceFence,
+			imageDigest: "registry.example.test/runtime@sha256:" + "a".repeat(64),
+		});
+		codex.openExecutor.mockResolvedValue({
+			binding,
+			epoch: "11111111-1111-4111-8111-111111111111",
+			assertCurrent: async () => {},
+			onFailure: () => () => {},
+			close: async () => {},
+		} satisfies CodexSessionExecutorAdmissionV1);
 		return {
 			...receiverEnvironment,
 			AGENT_INFRA_RUNTIME_DRIVER: "codex",
 			AGENT_INFRA_RUNTIME_DATA_DIR: directory,
-			AGENT_INFRA_RUNTIME_AGENT_ID: "agent-a",
+			AGENT_INFRA_RUNTIME_AGENT_ID: binding.agentId,
+			AGENT_INFRA_RUNTIME_ISOLATION_MODE: "session-executor",
+			AGENT_INFRA_RUNTIME_NAMESPACE: binding.namespace,
+			AGENT_INFRA_RUNTIME_POD_NAME: binding.podName,
+			AGENT_INFRA_RUNTIME_POD_UID: podUid,
+			[CODEX_SESSION_EXECUTOR_BINDING_ENV]: JSON.stringify(binding),
+			[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV]:
+				codexSessionExecutorAttestationV1(binding, serviceToken),
 			AGENT_INFRA_RUNTIME_WORKER_ID: "worker-a",
 			AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY: publicKey
 				.export({ type: "spki", format: "pem" })
@@ -2242,10 +2276,8 @@ describe("Connection install listener wiring", () => {
 			AGENT_INFRA_RUNTIME_GRANT_KEY_ID: "worker-key",
 			AGENT_INFRA_RUNTIME_GRANT_ISSUER: "platform",
 			AGENT_INFRA_RUNTIME_SERVICE_TOKEN: serviceToken,
-			AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY:
-				"synthetic-model-credential",
 			AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
-				schemaVersion: 2,
+				schemaVersion: 4,
 				configVersion: "install-wiring",
 				defaultModelOptionId: "primary",
 				defaultReasoningLevel: "high",
@@ -2255,8 +2287,8 @@ describe("Connection install listener wiring", () => {
 						model: "synthetic-model",
 						reasoningLevels: ["high"],
 						endpoint: "https://models.example.test",
-						credentialEnvironmentVariable:
-							"AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_PRIMARY",
+						protocol: "openai-responses-v1",
+						authentication: "bearer",
 					},
 				],
 			}),

@@ -191,6 +191,36 @@ test("the probe assembles the Worker's Session and Agent FileBridge inputs", () 
 		workload.environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE,
 		"container-boundary",
 	);
+	const boundary = (conversationId) =>
+		fileBridgeProbeEnvironment({
+			assembly: "session-sandbox",
+			driver: "codex",
+			namespace,
+			deploymentServiceToken,
+			grantPublicKey,
+			modelConfiguration: fileBridgeProbeModelConfiguration(
+				"codex",
+				"http://127.0.0.1:1",
+			),
+			dataDirectory: "/var/lib/agent-runtime/runtime",
+			containerBoundaryConversationId: conversationId,
+		});
+	const exact = boundary("synthetic-file-conversation");
+	const other = boundary("different-synthetic-conversation");
+	assert.equal(
+		workload.environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE,
+		"synthetic-file-agent",
+	);
+	assert.equal(
+		exact.environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE,
+		"synthetic-file-agent:synthetic-file-conversation",
+	);
+	assert.equal(
+		exact.environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE,
+		"container-boundary",
+	);
+	assert.notEqual(exact.transportToken, other.transportToken);
+	assert.notEqual(exact.fileExchangeToken, other.fileExchangeToken);
 	assert.deepEqual(fileBridgeProbeIsolation("codex"), {
 		sessionSandbox: "session-executor",
 		agentWorkload: "container-boundary",

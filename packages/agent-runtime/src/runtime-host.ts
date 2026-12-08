@@ -31,7 +31,8 @@ import type {
 	RuntimeNativeCapabilityTransportV5,
 	RuntimeNativeCapabilityTransportV6,
 	RuntimeNativeMetadataReadRequestV1,
-	RuntimeNativeMetadataReadResponseV1OrV2,
+	RuntimeNativeMetadataReadResultV1,
+	RuntimeNativeMetadataUnavailableReasonV1,
 	RuntimeOperationResponseV1,
 	RuntimeOperationResponseV2,
 	RuntimeOriginalAdmissionScopeV1,
@@ -63,7 +64,9 @@ import type {
 	RuntimeSupplementRequestV3,
 	RuntimeSupplementTransportV4,
 	WorkloadReadinessRequestV1,
+	WorkloadReadinessRequestV2,
 	WorkloadReadinessResponseV1,
+	WorkloadReadinessResponseV2,
 } from "@agent-infra/contracts/runtime";
 import {
 	maximumRuntimeEventReplayPageBytesV4,
@@ -89,7 +92,7 @@ import {
 	RuntimeNativeCapabilityTransportV5Schema,
 	RuntimeNativeCapabilityTransportV6Schema,
 	RuntimeNativeMetadataReadRequestV1Schema,
-	RuntimeNativeMetadataReadResponseV1OrV2Schema,
+	RuntimeNativeMetadataReadResultV1Schema,
 	RuntimeOperationResponseV5Schema,
 	RuntimeOperationResponseV6Schema,
 	RuntimePinnedExecutionKeyScopeV4Schema,
@@ -119,6 +122,7 @@ import {
 	validateRuntimeRestoreExecutionKeyBindingV5,
 	validateRuntimeRestoreExecutionKeyPrivateFieldV5,
 	WorkloadReadinessRequestV1Schema,
+	WorkloadReadinessRequestV2Schema,
 	WorkloadReadinessResponseV1Schema,
 } from "@agent-infra/contracts/runtime";
 import {
@@ -163,7 +167,10 @@ import {
 	type RuntimeDriverBinding,
 	supportsPaseoSessionBrowser,
 } from "./provider-registry.js";
-import type { createWorkloadReadinessVerifierV1 } from "./readiness.js";
+import type {
+	createWorkloadReadinessVerifierV1,
+	createWorkloadReadinessVerifierV2,
+} from "./readiness.js";
 import {
 	applyRuntimeAuthority,
 	isRuntimeAuthorizationDenial,
@@ -251,6 +258,7 @@ export interface RuntimeHostOptions {
 		readonly claims: RuntimeRestoreExecutionKeyGrantClaimsV5;
 	}>;
 	readinessVerifier?: ReturnType<typeof createWorkloadReadinessVerifierV1>;
+	readinessVerifierV2?: ReturnType<typeof createWorkloadReadinessVerifierV2>;
 	/** Deployment-owned local Browser readiness probe; caller-supplied inputs are already signed. */
 	probeBrowserCapability?: (input: {
 		readonly declaration: BrowserCapabilityDeclarationV1;
@@ -3325,6 +3333,35 @@ export class RuntimeHost {
 		}
 	}
 
+	readOnlyReadiness(
+		value: WorkloadReadinessRequestV2,
+		authenticatedWorkerId: string,
+		signal: AbortSignal,
+	): WorkloadReadinessResponseV2 {
+		const parsed = WorkloadReadinessRequestV2Schema.safeParse(value);
+		if (!parsed.success) invalidRequest();
+		const verify = this.options.readinessVerifierV2;
+		if (!verify)
+			throw new RuntimeHostError(
+				"RUNTIME_READINESS_UNAVAILABLE",
+				"Workload readiness is not configured",
+				503,
+				true,
+			);
+		const { grant: _proof, ...binding } = parsed.data;
+		const { grantId } = verify(parsed.data, authenticatedWorkerId);
+		// Host opening initializes its store and Driver. Only observe the
+		// running core here since a native probe can create a Session.
+		if (this.closed || this.lifetime.signal.aborted || signal.aborted)
+			throw new RuntimeHostError(
+				"RUNTIME_READINESS_UNAVAILABLE",
+				"Workload readiness is unavailable",
+				503,
+				true,
+			);
+		return { ...binding, grantId, core: "passed" };
+	}
+
 	async capabilities(
 		value: RuntimeCapabilitiesRequestV1,
 		verification: unknown,
@@ -3435,7 +3472,7 @@ export class RuntimeHost {
 	async readNativeMetadataV1(
 		value: RuntimeNativeMetadataReadRequestV1,
 		context: RuntimeHostNativeMetadataReadContextV1,
-	): Promise<RuntimeNativeMetadataReadResponseV1OrV2> {
+	): Promise<RuntimeNativeMetadataReadResultV1> {
 		this.requireLegacyHost();
 		const parsed = RuntimeNativeMetadataReadRequestV1Schema.safeParse(value);
 		if (!parsed.success) invalidRequest();
@@ -3512,35 +3549,50 @@ export class RuntimeHost {
 			request.projectionVersion === 2 && request.selector === "commands"
 				? this.options.driver.readNativeMetadataV2
 				: undefined;
-		if (request.projectionVersion === 2 && !readerV2) driverInvalid();
 		const reader = this.options.driver.readNativeMetadataV1;
-		if (!reader && !readerV2) driverInvalid();
-		let projection: unknown;
-		try {
-			projection = await callBoundedNativeMetadataDriver({
-				read: context,
-				work: (): Promise<NativeMetadataProjectionV1OrV2> =>
-					readerV2
-						? readerV2.call(this.options.driver, "commands", context)
-						: reader
-							? reader.call(this.options.driver, request.selector, context)
-							: driverInvalid(),
-			});
-		} catch (error) {
-			if (error instanceof RuntimeHostError && error.httpStatus === 403)
-				nativeMetadataReadDenied();
-			throwSessionRecoveryFailure(error);
-			driverInvalid();
+		let unavailableReason: RuntimeNativeMetadataUnavailableReasonV1 | undefined;
+		let projection: NativeMetadataProjectionV1OrV2 | undefined;
+		if (request.projectionVersion === 2 && !readerV2) {
+			unavailableReason = "projection_unsupported";
+		} else {
+			try {
+				projection = await callBoundedNativeMetadataDriver({
+					read: context,
+					work: (): Promise<NativeMetadataProjectionV1OrV2> =>
+						readerV2
+							? readerV2.call(this.options.driver, "commands", context)
+							: reader
+								? reader.call(this.options.driver, request.selector, context)
+								: driverInvalid(),
+				});
+			} catch (error) {
+				if (error instanceof RuntimeHostError && error.httpStatus === 403)
+					nativeMetadataReadDenied();
+				if (
+					request.selector !== "status" &&
+					error instanceof RuntimeHostError
+				) {
+					if (error.code === "RUNTIME_NATIVE_METADATA_UNSUPPORTED")
+						unavailableReason = "projection_unsupported";
+					if (error.code === "RUNTIME_NATIVE_METADATA_SESSION_NOT_LOADED")
+						unavailableReason = "session_not_loaded";
+				}
+				if (!unavailableReason) {
+					throwSessionRecoveryFailure(error);
+					driverInvalid();
+				}
+			}
 		}
 		const parsedProjection =
 			NativeMetadataProjectionV1OrV2Schema.safeParse(projection);
 		if (
-			!parsedProjection.success ||
-			parsedProjection.data.selector !== request.selector ||
-			(request.projectionVersion === 2
-				? !("projectionVersion" in parsedProjection.data) ||
-					parsedProjection.data.projectionVersion !== 2
-				: "projectionVersion" in parsedProjection.data)
+			!unavailableReason &&
+			(!parsedProjection.success ||
+				parsedProjection.data.selector !== request.selector ||
+				(request.projectionVersion === 2
+					? !("projectionVersion" in parsedProjection.data) ||
+						parsedProjection.data.projectionVersion !== 2
+					: "projectionVersion" in parsedProjection.data))
 		)
 			driverInvalid();
 
@@ -3554,9 +3606,11 @@ export class RuntimeHost {
 			apiRequestSourceRef: _source,
 			...identity
 		} = request;
-		const response = RuntimeNativeMetadataReadResponseV1OrV2Schema.safeParse({
+		const response = RuntimeNativeMetadataReadResultV1Schema.safeParse({
 			...identity,
-			projection: parsedProjection.data,
+			...(unavailableReason
+				? { unavailableReason }
+				: { projection: parsedProjection.data }),
 		});
 		if (!response.success) driverInvalid();
 		return response.data;

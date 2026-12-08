@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import {
 	access,
 	chmod,
@@ -13,7 +13,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import nativeBarrier from "../../../deploy/runtime/vendor/codex/native-barrier-v1.json" with {
@@ -21,6 +21,7 @@ import nativeBarrier from "../../../deploy/runtime/vendor/codex/native-barrier-v
 };
 
 const hubFilesystem = vi.hoisted(() => ({
+	nativePlatform: "linux" as "linux" | "darwin",
 	state: "missing" as "missing" | "mounted" | "symlink",
 	projectDirectory: undefined as string | undefined,
 	sessionRoot: undefined as string | undefined,
@@ -97,13 +98,15 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 // Exercise Linux admission on every test host; the helper itself is synthetic.
 vi.mock("node:process", async (importOriginal) => ({
 	...(await importOriginal<typeof import("node:process")>()),
-	platform: "linux",
+	get platform() {
+		return hubFilesystem.nativePlatform;
+	},
 }));
 
 vi.mock("node:crypto", async (importOriginal) => {
 	const original = await importOriginal<typeof import("node:crypto")>();
 	return {
-		randomUUID: original.randomUUID,
+		...original,
 		createHash: () => {
 			let value = "";
 			return {
@@ -121,19 +124,14 @@ vi.mock("node:crypto", async (importOriginal) => {
 	};
 });
 
-import { readCallbackCorpusBytes } from "../../../deploy/runtime/vendor/codex/callback-corpus.mjs";
 import {
 	CODEX_APP_SERVER_V2_PROVENANCE,
 	CODEX_OFFICIAL_LANE_CONFIG,
 	CodexAppServerBridge,
-	runCodexConnectionRecovery,
+	codexConversationKey,
 	validateModelAccess,
 } from "./codex-app-server-bridge.js";
-import type {
-	CodexConnectionEvidenceUpdateRequest,
-	CodexConnectionRecoveryResponse,
-} from "./codex-connection-client.js";
-import type { CodexNativeCallbackHandler } from "./codex-native-callback.js";
+import { syntheticCodexContainerBoundary } from "./codex-container-boundary.test-support.js";
 import {
 	type CodexSessionExecutorAdmissionV1,
 	createCodexSessionExecutorBindingV1,
@@ -155,10 +153,7 @@ const isolatedEnvironmentKeys = [
 	...(process.platform === "darwin" ? ["__CF_USER_TEXT_ENCODING"] : []),
 ].sort();
 
-async function installFakeCodex(mode: string, recoveryFrame?: unknown) {
-	const evidenceFrame =
-		recoveryFrame ??
-		(mode.startsWith("recovery-") ? recoveryEvidenceFrame() : null);
+async function installFakeCodex(mode: string) {
 	const directory = await mkdtemp(
 		join(tmpdir(), "agent-runtime-codex-bridge-"),
 	);
@@ -219,44 +214,6 @@ if (args[0] === "--agent-infra-native-barrier-info") {
   process.stdout.write(JSON.stringify(info) + "\\n");
   process.exit(0);
 }
-if (args.includes("--agent-infra-connection-recovery")) {
- const { Socket } = require("node:net");
- const { randomUUID } = require("node:crypto");
- const socket = new Socket({ fd: 3 });
- let count = 0;
- const profile = JSON.parse(args[args.indexOf("--agent-infra-connection-profile") + 1]);
- const processNonce = randomUUID();
- const frame = ${JSON.stringify(evidenceFrame)};
- let lastRecoveryId;
- let firstRecoveryId;
- let repeatedEvidence = false;
- const pull = (previousRecoveryId) => socket.write(JSON.stringify({schemaVersion:2,phase:"connection-recovery",requestId:randomUUID(),profileRef:profile.profileRef,processNonce,...(previousRecoveryId ? {previousRecoveryId} : {})}) + "\\n");
- socket.on("data", (chunk) => {
-  const response = JSON.parse(chunk.toString());
-  if (response.decision === "done") socket.end(() => process.exit(0));
-  else if (response.phase === "connection-evidence") {
-   if (mode === "recovery-duplicate-evidence" && !repeatedEvidence) {
-    repeatedEvidence = true;
-    socket.write(JSON.stringify(frame) + "\\n");
-   }
-   else if (mode === "recovery-premature" && count === 16) socket.end(() => process.exit(0));
-   else if (mode === "recovery-previous-missing") pull();
-   else if (mode === "recovery-previous-foreign") pull(randomUUID());
-   else if (mode === "recovery-previous-stale") pull(firstRecoveryId);
-   else pull(lastRecoveryId);
-  }
-  else {
-   count++;
-   lastRecoveryId = response.recoveryId;
-   firstRecoveryId ??= response.recoveryId;
-   if (mode === "recovery-skip-evidence" || (mode === "recovery-skip-final-evidence" && count === 16)) pull(lastRecoveryId);
-   else socket.write(JSON.stringify(frame) + "\\n");
-  }
- });
- if (mode === "recovery-frame") socket.write(JSON.stringify(frame) + "\\n");
- else pull(mode === "recovery-previous-initial" ? randomUUID() : undefined);
- return;
-}
 if (mode === "startup-exit") process.exit(9);
 if (mode === "malformed-frame") process.stdout.write("not-json\\n");
 if (mode === "oversized-frame") process.stdout.write("x".repeat(65_537) + "\\n");
@@ -283,57 +240,53 @@ if (["shutdown-hangs", "schema-hangs", "version-hangs", "stdin-closed"].includes
 `,
 	);
 	await chmod(executable, 0o755);
-	const sandboxCapturePath = join(directory, "sandbox-admission.json");
-	const boundaryCapturePath = join(directory, "sandbox-boundary.json");
-	const helper = join(directory, "setpriv");
-	await writeFile(
-		helper,
-		`#!/usr/bin/env node
-const { writeFileSync } = require("node:fs");
-const args = process.argv.slice(2);
-const separator = args.indexOf("--");
-const command = separator < 0 ? [] : args.slice(separator + 1);
-const admission = command[0] === "/bin/true";
-writeFileSync(admission ? ${JSON.stringify(sandboxCapturePath)} : ${JSON.stringify(boundaryCapturePath)}, JSON.stringify({
-  args,
-  pid: process.pid,
-  cwd: process.cwd(),
-  environmentKeys: Object.keys(process.env).sort(),
-}));
-if (!admission) {
-  // The real helper execs its command, so the launch must stay one process.
-  process.argv = [process.argv[0], command[0], ...command.slice(1)];
-  require(command[0]);
-} else if (${JSON.stringify(mode)} === "sandbox-hangs") {
-  process.on("SIGTERM", () => {});
-  setInterval(() => {}, 1_000);
-} else process.exit(${JSON.stringify(mode)} === "sandbox-unsupported" ? 127 : 0);
-`,
-	);
-	await chmod(helper, 0o755);
 	process.env.PATH = `${directory}${process.platform === "win32" ? ";" : ":"}${originalPath ?? ""}`;
-	return { capturePath, sandboxCapturePath, boundaryCapturePath };
+	return { capturePath };
 }
+
+const fixtureConversation = {
+	agentId: "synthetic-agent",
+	conversationId: "synthetic-conversation",
+	sessionGeneration: 1,
+};
+const testConversationKey = codexConversationKey(fixtureConversation);
 
 function options(overrides: Record<string, unknown> = {}) {
 	const directory = mkdtempSync(join(tmpdir(), "agent-runtime-codex-pvc-"));
 	directories.push(directory);
+	const linux =
+		Object.hasOwn(overrides, "isolationMode") ||
+		overrides.officialLane === true;
+	hubFilesystem.nativePlatform = linux ? "linux" : "darwin";
+	const containerBoundary =
+		linux &&
+		(overrides.isolationMode === undefined ||
+			overrides.isolationMode === "container-boundary");
 	return {
 		dataDirectory: join(directory, "native"),
 		conversationKey: testConversationKey,
-		model: "gpt-5.3-codex",
+		...(containerBoundary
+			? {
+					isolationMode: "container-boundary" as const,
+					containerBoundary: syntheticCodexContainerBoundary(),
+					containerBoundaryUse: fixtureConversation,
+					officialLane: true,
+					modelAccess: {
+						endpoint: "http://127.0.0.1:8080",
+						credential: "synthetic-loopback-token",
+					},
+				}
+			: {}),
+		model: containerBoundary ? "synthetic/gpt-5.3-codex" : "gpt-5.3-codex",
 		reasoningEffort: "high",
 		provenance: CODEX_APP_SERVER_V2_PROVENANCE,
 		startupTimeoutMs: 5_000,
 		shutdownTimeoutMs: 1_000,
-		// Exercise the optional barrier hook explicitly; production defaults to
-		// the current release manifest and does not require Wave 3 artifacts.
-		nativeBarrierRequired: true,
+		// The explicitly simulated local profile also exercises the optional barrier.
+		nativeBarrierRequired: !linux,
 		...overrides,
 	};
 }
-
-const testConversationKey = `${"9".repeat(63)}a`;
 
 // Native storage is one directory per Conversation beneath a shared boundary.
 function conversationRoot(dataDirectory: string) {
@@ -351,32 +304,6 @@ async function conversationRootPath(
 		"conversations",
 		conversationKey,
 	);
-}
-
-const landlockDataRights = [
-	"execute",
-	"write-file",
-	"read-file",
-	"read-dir",
-	"remove-dir",
-	"remove-file",
-	"make-char",
-	"make-dir",
-	"make-reg",
-	"make-sock",
-	"make-fifo",
-	"make-block",
-	"make-sym",
-	"refer",
-	"truncate",
-].join(",");
-
-async function boundaryCapture(path: string) {
-	return JSON.parse(await readFile(path, "utf8")) as {
-		args: string[];
-		cwd: string;
-		environmentKeys: string[];
-	};
 }
 
 function createStalledBridge(isolatedDirectory: string) {
@@ -567,7 +494,7 @@ describe.sequential("Codex app-server v2 bridge", () => {
 	}
 
 	it("pins the verified Session executor and closes the native stream on epoch failure", async () => {
-		const { capturePath, sandboxCapturePath } = await installFakeCodex("echo");
+		const { capturePath } = await installFakeCodex("echo");
 		const fixture = await sessionExecutorFixture();
 		const previous = process.env.CODEX_EXEC_SERVER_URL;
 		process.env.CODEX_EXEC_SERVER_URL = "ws://127.0.0.1:9999";
@@ -580,9 +507,6 @@ describe.sequential("Codex app-server v2 bridge", () => {
 			});
 			expect(server?.args).toContain('sandbox_mode="workspace-write"');
 			expect(server?.args).not.toContain('sandbox_mode="externalSandbox"');
-			await expect(readFile(sandboxCapturePath)).rejects.toMatchObject({
-				code: "ENOENT",
-			});
 			for (const method of [
 				"command/exec",
 				"command/exec/write",
@@ -634,6 +558,110 @@ describe.sequential("Codex app-server v2 bridge", () => {
 		},
 	);
 
+	it.each([
+		undefined,
+		{
+			agentId: "synthetic-agent",
+			scope: "synthetic-agent:synthetic-conversation",
+		},
+	])(
+		"rejects an absent or unverified container binding before spawn",
+		async (containerBoundary) => {
+			const { capturePath } = await installFakeCodex("echo");
+			await expect(
+				CodexAppServerBridge.open(
+					options({ isolationMode: "container-boundary", containerBoundary }),
+				),
+			).rejects.toMatchObject({
+				code: "CODEX_APP_SERVER_CONFIGURATION_INVALID",
+			});
+			await expect(readFile(capturePath)).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+		},
+	);
+
+	it.each([
+		[
+			"a different Conversation scope",
+			() => ({
+				containerBoundary: syntheticCodexContainerBoundary(
+					"synthetic-agent",
+					"other-conversation",
+				),
+			}),
+		],
+		[
+			"an Agent-only scope",
+			() => ({
+				containerBoundary: syntheticCodexContainerBoundary(
+					"synthetic-agent",
+					null,
+				),
+			}),
+		],
+		[
+			"a different Conversation key",
+			() => ({ conversationKey: "1".repeat(64) }),
+		],
+		["a non-official lane", () => ({ officialLane: false })],
+	] as const)(
+		"refuses %s before the Native process starts",
+		async (_name, overrides) => {
+			const { capturePath } = await installFakeCodex("echo");
+			await expect(
+				CodexAppServerBridge.open(
+					options({
+						isolationMode: "container-boundary",
+						...overrides(),
+					}),
+				),
+			).rejects.toMatchObject({
+				code: "CODEX_APP_SERVER_CONFIGURATION_INVALID",
+			});
+			await expect(readFile(capturePath)).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+		},
+	);
+
+	it("keeps an admitted Agent readiness bridge read-only", async () => {
+		await installFakeCodex("echo");
+		const configuration = options({
+			isolationMode: "container-boundary",
+			containerBoundary: syntheticCodexContainerBoundary(
+				"synthetic-agent",
+				null,
+			),
+			containerBoundaryUse: "readiness",
+		});
+		const bridge = await CodexAppServerBridge.open(configuration);
+		try {
+			await expect(lstat(configuration.dataDirectory)).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+			for (const frame of [
+				{ id: 1, method: "turn/start", params: {} },
+				{ id: 2, method: "config/read", params: { includeLayers: true } },
+			]) {
+				await expect(bridge.send(frame)).rejects.toMatchObject({
+					code: "CODEX_APP_SERVER_FRAME_INVALID",
+				});
+			}
+			const frame = {
+				id: 3,
+				method: "config/read",
+				params: { includeLayers: false },
+			};
+			await bridge.send(frame);
+			expect(
+				(await bridge.frames()[Symbol.asyncIterator]().next()).value,
+			).toEqual(frame);
+		} finally {
+			await bridge.close();
+		}
+	});
+
 	it("rejects persisted environment selection before a Session executor starts", async () => {
 		const { capturePath } = await installFakeCodex("echo");
 		const fixture = await sessionExecutorFixture();
@@ -660,32 +688,23 @@ describe.sequential("Codex app-server v2 bridge", () => {
 		).toHaveLength(1);
 	});
 
-	it("admits Linux sandbox capabilities before sharing model credentials", async () => {
-		const { sandboxCapturePath } = await installFakeCodex("echo");
-		const bridge = await CodexAppServerBridge.open(
-			options({
-				model: "option_a/synthetic-model",
-				modelAccess: {
-					endpoint: "http://127.0.0.1:12345",
-					credential: "synthetic-loopback-token",
-				},
-			}),
-		);
-		await bridge.close();
-		const capture = JSON.parse(await readFile(sandboxCapturePath, "utf8"));
-		expect(capture.args).toEqual([
-			"--no-new-privs",
-			"--landlock-access",
-			"fs:ioctl-dev",
-			"--",
-			"/bin/true",
-		]);
-		expect(capture.environmentKeys).toEqual(isolatedEnvironmentKeys);
-		await expectPathRemoved(capture.cwd);
-	});
+	it.each([undefined, "retired-mode"])(
+		"rejects %s boundary before any native process",
+		async (isolationMode) => {
+			const { capturePath } = await installFakeCodex("echo");
+			await expect(
+				CodexAppServerBridge.open(options({ isolationMode })),
+			).rejects.toMatchObject({
+				code: "CODEX_APP_SERVER_CONFIGURATION_INVALID",
+			});
+			await expect(readFile(capturePath, "utf8")).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+		},
+	);
 
 	it("uses the Session Sandbox as the Linux boundary when explicitly enabled", async () => {
-		const { capturePath, sandboxCapturePath } = await installFakeCodex("echo");
+		const { capturePath } = await installFakeCodex("echo");
 		const bridge = await CodexAppServerBridge.open(
 			options({
 				isolationMode: "container-boundary",
@@ -703,17 +722,12 @@ describe.sequential("Codex app-server v2 bridge", () => {
 		const server = captures[2];
 		expect(server?.args[0]).toBe("app-server");
 		expect(server?.args).toContain('sandbox_mode="workspace-write"');
-		expect(server?.args).not.toContain("features.use_legacy_landlock=true");
-		await expect(readFile(sandboxCapturePath, "utf8")).rejects.toMatchObject({
-			code: "ENOENT",
-		});
 	});
 
 	it.each([true, false])(
 		"loads only the published AGENTS.md for this Conversation (matching mount=%s)",
 		async (matching) => {
-			const { capturePath, boundaryCapturePath } =
-				await installFakeCodex("echo");
+			const { capturePath } = await installFakeCodex("echo");
 			const mounted = `/opt/agent/deployment-view/${matching ? testConversationKey : "1".repeat(64)}`;
 			hubFilesystem.projectDirectory = mounted;
 			const bridge = await CodexAppServerBridge.open(
@@ -737,16 +751,6 @@ describe.sequential("Codex app-server v2 bridge", () => {
 					matching
 						? [`project_doc_fallback_filenames=["${mounted}/AGENTS.md"]`]
 						: [],
-				);
-				const boundary = await boundaryCapture(boundaryCapturePath);
-				expect(
-					boundary.args.filter(
-						(arg) =>
-							arg.startsWith("path-beneath:") &&
-							arg.includes("/opt/agent/deployment-view"),
-					),
-				).toEqual(
-					matching ? [`path-beneath:read-file,read-dir:${mounted}`] : [],
 				);
 			} finally {
 				await bridge.close();
@@ -875,27 +879,16 @@ describe.sequential("Codex app-server v2 bridge", () => {
 		await bridge.close();
 	});
 
-	it("requires the native barrier whenever a private callback lane is configured", async () => {
-		const { capturePath } = await installFakeCodex("barrier-missing");
-		const callback = vi.fn();
-		const configuration = options({
-			nativeBarrierRequired: undefined,
-			nativeCallback: callback,
-		});
+	it("rejects a retired private callback before any native process", async () => {
+		const { capturePath } = await installFakeCodex("echo");
 		await expect(
-			CodexAppServerBridge.open(configuration),
+			CodexAppServerBridge.open(options({ nativeCallback: vi.fn() })),
 		).rejects.toMatchObject({
-			code: "CODEX_APP_SERVER_UNAVAILABLE",
+			code: "CODEX_APP_SERVER_CONFIGURATION_INVALID",
 		});
-		const captures = await readCaptures(capturePath, 3);
-		expect(captures.map((capture) => capture.args[0])).toEqual([
-			"--version",
-			"app-server",
-			"--agent-infra-native-barrier-info",
-		]);
-		expect(captures.some((capture) => capture.args.includes("--stdio"))).toBe(
-			false,
-		);
+		await expect(readFile(capturePath, "utf8")).rejects.toMatchObject({
+			code: "ENOENT",
+		});
 	});
 
 	it("rejects an explicit barrier bypass for a private callback lane", async () => {
@@ -911,55 +904,6 @@ describe.sequential("Codex app-server v2 bridge", () => {
 			code: "CODEX_APP_SERVER_CONFIGURATION_INVALID",
 		});
 	});
-
-	it.each(["sandbox-unsupported", "sandbox-hangs", "sandbox-missing"])(
-		"rejects %s before starting app-server or creating persistent storage",
-		async (mode) => {
-			const { capturePath, sandboxCapturePath } = await installFakeCodex(mode);
-			if (mode === "sandbox-missing")
-				await rm(join(dirname(capturePath), "setpriv"));
-			const configuration = options({
-				launchPath: `${dirname(capturePath)}:${dirname(process.execPath)}`,
-				// Only the hanging helper needs a short deadline; the other two reject
-				// deterministically, so a short one only makes them flaky under load.
-				startupTimeoutMs: mode === "sandbox-hangs" ? 2_000 : 20_000,
-				model: "option_a/synthetic-model",
-				modelAccess: {
-					endpoint: "http://127.0.0.1:12345",
-					credential: "synthetic-loopback-token",
-				},
-			});
-			await expect(
-				CodexAppServerBridge.open(configuration).then(async (bridge) => {
-					await bridge.close();
-					return bridge;
-				}),
-			).rejects.toMatchObject({
-				code: "CODEX_APP_SERVER_SANDBOX_UNAVAILABLE",
-				retryable: false,
-			});
-			const captures = await readCaptures(capturePath, 3);
-			expect(captures).toHaveLength(3);
-			expect(captures.map((capture) => capture.args[0])).toEqual([
-				"--version",
-				"app-server",
-				"--agent-infra-native-barrier-info",
-			]);
-			expect(captures[1]?.args[1]).toBe("generate-json-schema");
-			for (const capture of captures)
-				expect(capture.environmentKeys).toEqual(isolatedEnvironmentKeys);
-			await expect(access(configuration.dataDirectory)).rejects.toMatchObject({
-				code: "ENOENT",
-			});
-			if (mode !== "sandbox-missing") {
-				const capture = JSON.parse(await readFile(sandboxCapturePath, "utf8"));
-				expect(capture.environmentKeys).toEqual(isolatedEnvironmentKeys);
-				await expectPathRemoved(capture.cwd);
-				expect(() => process.kill(capture.pid, 0)).toThrow();
-			}
-		},
-		15_000,
-	);
 
 	it("isolates concurrent explicit launch paths from the parent PATH", async () => {
 		const first = await installFakeCodex("echo");
@@ -1066,28 +1010,6 @@ describe.sequential("Codex app-server v2 bridge", () => {
 		},
 	);
 
-	it("never turns a relative launch PATH entry into a boundary rule", async () => {
-		const { capturePath, boundaryCapturePath } = await installFakeCodex("echo");
-		// A tool runner can inject a relative entry, and the helper would resolve
-		// it in the native working directory instead of this process directory.
-		process.env.PATH = `./node_modules/.bin${delimiter}${process.env.PATH ?? ""}`;
-		const configuration = options();
-		const bridge = await CodexAppServerBridge.open(configuration);
-		await bridge.close();
-		await readCaptures(capturePath, 4);
-		const boundary = await boundaryCapture(boundaryCapturePath);
-		expect(
-			boundary.args.some((argument) => argument.includes("./node_modules")),
-		).toBe(false);
-		expect(
-			boundary.args.every(
-				(argument) =>
-					!argument.startsWith("path-beneath:") ||
-					isAbsolute(argument.slice(argument.lastIndexOf(":") + 1)),
-			),
-		).toBe(true);
-	});
-
 	it.each([
 		"",
 		"..",
@@ -1109,25 +1031,8 @@ describe.sequential("Codex app-server v2 bridge", () => {
 		},
 	);
 
-	it.each([false, true])(
-		"allows only read access to a canonical mounted Hub root (symlink=%s)",
-		async (symlinked) => {
-			const { boundaryCapturePath } = await installFakeCodex("echo");
-			const mountedRoot = "/opt/agent-infra-skill-hub/.agents";
-			hubFilesystem.state = symlinked ? "symlink" : "mounted";
-			const bridge = await CodexAppServerBridge.open(options());
-			await bridge.close();
-			const rules = (await boundaryCapture(boundaryCapturePath)).args.filter(
-				(arg) => arg.endsWith(`:${mountedRoot}`),
-			);
-			expect(rules).toEqual(
-				symlinked ? [] : [`path-beneath:read-file,read-dir:${mountedRoot}`],
-			);
-		},
-	);
-
 	it("separates native storage and the enforced boundary per Conversation", async () => {
-		const { capturePath, boundaryCapturePath } = await installFakeCodex("echo");
+		const { capturePath } = await installFakeCodex("echo");
 		const directory = mkdtempSync(join(tmpdir(), "agent-runtime-codex-pvc-"));
 		directories.push(directory);
 		const dataDirectory = join(directory, "native");
@@ -1149,7 +1054,6 @@ describe.sequential("Codex app-server v2 bridge", () => {
 		const launches: {
 			cwd: string;
 			codexHome: string;
-			boundary: string[];
 		}[] = [];
 		for (const conversationKey of keys) {
 			const bridge = await CodexAppServerBridge.open(
@@ -1163,7 +1067,6 @@ describe.sequential("Codex app-server v2 bridge", () => {
 			launches.push({
 				cwd: server.cwd,
 				codexHome: server.environment.codexHome,
-				boundary: (await boundaryCapture(boundaryCapturePath)).args,
 			});
 			await rm(capturePath, { force: true });
 		}
@@ -1178,50 +1081,6 @@ describe.sequential("Codex app-server v2 bridge", () => {
 			const conversation = await conversationRootPath(dataDirectory, key);
 			expect(launch.cwd).toBe(join(conversation, "workspace"));
 			expect(launch.codexHome).toBe(join(conversation, "home"));
-			// Landlock rules only add access, so the allowlist names this
-			// Conversation and never the shared boundary or a sibling.
-			expect(launch.boundary).toEqual(
-				expect.arrayContaining([
-					"--no-new-privs",
-					"--landlock-access",
-					`fs:${landlockDataRights}`,
-					"--landlock-rule",
-					`path-beneath:${landlockDataRights}:${join(conversation, "home")}`,
-					"--landlock-rule",
-					`path-beneath:${landlockDataRights}:${join(conversation, "workspace")}`,
-				]),
-			);
-			// Neither the Conversation root nor the shared boundary is writable.
-			for (const path of [conversation, dirname(conversation)]) {
-				expect(launch.boundary).not.toContain(
-					`path-beneath:${landlockDataRights}:${path}`,
-				);
-			}
-			// Adding protected Host material or its ancestor to the trusted PATH
-			// must not produce an additive Landlock read grant.
-			for (const path of [canonicalMaterial, dirname(canonicalMaterial)])
-				expect(
-					launch.boundary.some(
-						(argument) =>
-							argument.startsWith("path-beneath:") &&
-							argument.endsWith(`:${path}`),
-					),
-				).toBe(false);
-			// `/proc` is only ever listed, never readable: a sibling native
-			// process's environment would otherwise expose its model credential.
-			// The directory only exists on Linux hosts, so this asserts the rights
-			// of whichever `/proc` rule the platform produced.
-			expect(
-				launch.boundary.filter(
-					(argument) =>
-						argument.startsWith("path-beneath:") && argument.endsWith(":/proc"),
-				),
-			).toEqual(existsSync("/proc") ? ["path-beneath:read-dir:/proc"] : []);
-			const other = keys[index === 0 ? 1 : 0];
-			if (!other) throw new Error("Missing synthetic key");
-			expect(launch.boundary.some((argument) => argument.includes(other))).toBe(
-				false,
-			);
 		}
 	});
 
@@ -1447,9 +1306,9 @@ describe.sequential("Codex app-server v2 bridge", () => {
 				"--config",
 				"features.plugins=false",
 				"--config",
-				'sandbox_mode="danger-full-access"',
+				expect.stringMatching(/^permissions=/),
 				"--config",
-				"features.use_legacy_landlock=true",
+				expect.stringMatching(/^default_permissions=/),
 			]);
 		} finally {
 			await bridge.close();
@@ -1458,58 +1317,6 @@ describe.sequential("Codex app-server v2 bridge", () => {
 			if (capture.args.includes("--stdio"))
 				await expect(access(capture.cwd)).resolves.toBeUndefined();
 			else await expect(access(capture.cwd)).rejects.toThrow();
-		}
-	});
-
-	it("passes only the fixed nonsecret Connection profile and dedicated MCP target to native", async () => {
-		const { capturePath } = await installFakeCodex("echo");
-		const profile = {
-			profileRef: "connection-fixture-v1",
-			serviceRef: "connection-fixture",
-			issuer: "https://connection.example.test",
-			resource: "https://connection.example.test/mcp",
-		};
-		const bootstrap = vi.fn();
-		const bridge = await CodexAppServerBridge.open(
-			options({
-				connectionProfile: profile,
-				authorizedConnectionService: {
-					serviceRef: profile.serviceRef,
-					issuer: profile.issuer,
-					resource: profile.resource,
-				},
-				nativeConnectionBootstrap: bootstrap,
-				nativeCallback: vi.fn(),
-			}),
-		);
-		try {
-			const captures = await readCaptures(capturePath, 4);
-			const native = captures.find((capture) =>
-				capture.args.includes("--stdio"),
-			);
-			expect(native?.args.slice(0, 3)).toEqual([
-				"--agent-infra-connection-profile",
-				JSON.stringify(profile),
-				"app-server",
-			]);
-			expect(native?.args).toContain(
-				`mcp_servers.connection.url=${JSON.stringify(profile.resource)}`,
-			);
-			expect(native?.args.indexOf("mcp_servers={}")).toBeLessThan(
-				native?.args.indexOf(
-					`mcp_servers.connection.url=${JSON.stringify(profile.resource)}`,
-				) ?? -1,
-			);
-			expect(native?.environment.hasConnectionCredential).toBe(false);
-			// #2978：私有 lane 沿用固定 Codex 的内置模型列表，不加载模型目录。
-			expect(
-				native?.args.some((argument) =>
-					argument.startsWith("model_catalog_json="),
-				),
-			).toBe(false);
-			expect(bootstrap).not.toHaveBeenCalled();
-		} finally {
-			await bridge.close();
 		}
 	});
 
@@ -1587,9 +1394,9 @@ describe.sequential("Codex app-server v2 bridge", () => {
 			"--config",
 			"features.plugins=false",
 			"--config",
-			'sandbox_mode="danger-full-access"',
+			expect.stringMatching(/^permissions=/),
 			"--config",
-			"features.use_legacy_landlock=true",
+			expect.stringMatching(/^default_permissions=/),
 		]);
 		expect(captured.args).not.toContain("--session-source");
 		expect(bridge.provenance()).toEqual(CODEX_APP_SERVER_V2_PROVENANCE);
@@ -1899,12 +1706,23 @@ describe.sequential("Codex app-server v2 bridge", () => {
 		);
 		directories.push(isolatedDirectory);
 		const { bridge, process } = createStalledBridge(isolatedDirectory);
+		const internals = bridge as unknown as {
+			cleanIsolatedDirectory(): Promise<void>;
+		};
 		await expect(bridge.close()).rejects.toMatchObject({
 			code: "CODEX_APP_SERVER_TIMEOUT",
 		});
 		await expect(access(isolatedDirectory)).resolves.toBeUndefined();
+		const cleanupSpy = vi.spyOn(internals, "cleanIsolatedDirectory");
 		process.emit("close");
-		await expectPathRemoved(isolatedDirectory);
+		// The close handler starts the removal; wait for that removal itself.
+		// A fixed polling budget fails when a loaded runner is slower (#5321).
+		expect(cleanupSpy).toHaveBeenCalledTimes(1);
+		await cleanupSpy.mock.results[0]?.value;
+		await expect(access(isolatedDirectory)).rejects.toMatchObject({
+			code: "ENOENT",
+		});
+		cleanupSpy.mockRestore();
 		directories.splice(directories.indexOf(isolatedDirectory), 1);
 	});
 
@@ -2009,254 +1827,6 @@ describe("model access admission", () => {
 			})?.endpoint,
 		).toBe(endpoint);
 	});
-});
-
-function recoveryEvidenceFrame() {
-	const corpus = JSON.parse(readCallbackCorpusBytes().toString("utf8"));
-	return corpus.cases.find(
-		(entry: { id: string }) => entry.id === "v2-connection-evidence-update",
-	).frame as CodexConnectionEvidenceUpdateRequest;
-}
-
-function recoveryTestOptions(maximumVerifications = 1) {
-	const corpus = JSON.parse(readCallbackCorpusBytes().toString("utf8"));
-	const fixture = corpus.cases.find(
-		(entry: { id: string }) => entry.id === "recovery-verify-valid",
-	).frame as Extract<CodexConnectionRecoveryResponse, { decision: "verify" }>;
-	const recovery = vi.fn(async (request: typeof fixture.request) => {
-		const base = {
-			schemaVersion: 2 as const,
-			phase: "connection-recovery" as const,
-			requestId: request.requestId,
-			request,
-		};
-		if (recovery.mock.calls.length > maximumVerifications)
-			return { ...base, decision: "done" as const };
-		return {
-			...structuredClone(fixture),
-			...base,
-			recoveryId: `00000000-0000-4000-8000-${String(recovery.mock.calls.length).padStart(12, "0")}`,
-			expiresAt: Date.now() + 20_000,
-			currentClient: {
-				...fixture.currentClient,
-				credential: {
-					...fixture.currentClient.credential,
-					expiresAt: Date.now() + 30_000,
-				},
-			},
-		};
-	});
-	const evidence = vi.fn<CodexNativeCallbackHandler>(async (request) => {
-		if (request.schemaVersion !== 2 || request.phase !== "connection-evidence")
-			throw new Error("unexpected recovery evidence");
-		return {
-			schemaVersion: 2,
-			phase: "connection-evidence",
-			requestId: request.requestId,
-			identity: request.identity,
-			connectionRequest: request.connectionRequest,
-			decision: "ack",
-		};
-	});
-	return {
-		...options(),
-		profile: {
-			serviceRef: "connection",
-			profileRef: fixture.request.profileRef,
-			issuer: "https://connection.example.test",
-			resource: "https://connection.example.test/mcp",
-		},
-		authorizedConnectionService: {
-			serviceRef: "connection",
-			issuer: "https://connection.example.test",
-			resource: "https://connection.example.test/mcp",
-		},
-		signal: new AbortController().signal,
-		recovery,
-		evidence,
-	};
-}
-
-it.each([
-	"v1-operation-intent",
-	"v1-source-reserve-request",
-	"v1-source-bind-started",
-	"v2-connection-intent",
-])(
-	"rejects %s on the recovery channel before the evidence handler",
-	async (id) => {
-		const corpus = JSON.parse(readCallbackCorpusBytes().toString("utf8"));
-		const frame = corpus.cases.find(
-			(entry: { id: string }) => entry.id === id,
-		).frame;
-		await installFakeCodex("recovery-frame", frame);
-		const configuration = recoveryTestOptions();
-		await expect(runCodexConnectionRecovery(configuration)).rejects.toThrow();
-		expect(configuration.evidence).not.toHaveBeenCalled();
-		expect(configuration.recovery).not.toHaveBeenCalled();
-	},
-);
-
-it("allows recovery evidence to be acknowledged before the final pull", async () => {
-	const frame = recoveryEvidenceFrame();
-	await installFakeCodex("recovery-evidence", frame);
-	const configuration = recoveryTestOptions();
-	await expect(
-		runCodexConnectionRecovery(configuration),
-	).resolves.toBeUndefined();
-	expect(configuration.evidence).toHaveBeenCalledExactlyOnceWith(
-		frame,
-		expect.any(AbortSignal),
-	);
-	expect(configuration.recovery).toHaveBeenCalledTimes(2);
-	expect(configuration.recovery.mock.calls[1]?.[0].previousRecoveryId).toBe(
-		"00000000-0000-4000-8000-000000000001",
-	);
-});
-
-it("rejects recovery evidence before a verification has been issued", async () => {
-	await installFakeCodex("recovery-frame", recoveryEvidenceFrame());
-	const configuration = recoveryTestOptions();
-	await expect(runCodexConnectionRecovery(configuration)).rejects.toThrow();
-	expect(configuration.evidence).not.toHaveBeenCalled();
-	expect(configuration.recovery).not.toHaveBeenCalled();
-});
-
-it.each([
-	["initial", 0],
-	["missing", 1],
-	["foreign", 1],
-	["stale", 2],
-] as const)(
-	"rejects %s previousRecoveryId before the recovery handler",
-	async (kind, calls) => {
-		await installFakeCodex(`recovery-previous-${kind}`);
-		const configuration = recoveryTestOptions(2);
-		await expect(runCodexConnectionRecovery(configuration)).rejects.toThrow();
-		expect(configuration.recovery).toHaveBeenCalledTimes(calls);
-		expect(configuration.evidence).toHaveBeenCalledTimes(calls);
-	},
-);
-
-it.each(["recovery-premature", "recovery-done"])(
-	"requires terminal done after recovery budget: %s",
-	async (mode) => {
-		await installFakeCodex(mode);
-		const configuration = recoveryTestOptions(16);
-		const launch = runCodexConnectionRecovery(configuration);
-		if (mode === "recovery-premature") await expect(launch).rejects.toThrow();
-		else await expect(launch).resolves.toBeUndefined();
-		expect(configuration.recovery).toHaveBeenCalledTimes(
-			mode === "recovery-premature" ? 16 : 17,
-		);
-		expect(configuration.evidence).toHaveBeenCalledTimes(16);
-	},
-);
-
-it.each([
-	["recovery-skip-evidence", 1, 0],
-	["recovery-skip-final-evidence", 16, 15],
-] as const)(
-	"rejects %s before the next pull handler",
-	async (mode, pulls, acknowledgements) => {
-		await installFakeCodex(mode);
-		const configuration = recoveryTestOptions(
-			mode === "recovery-skip-evidence" ? 1 : 16,
-		);
-		await expect(runCodexConnectionRecovery(configuration)).rejects.toThrow();
-		expect(configuration.recovery).toHaveBeenCalledTimes(pulls);
-		expect(configuration.evidence).toHaveBeenCalledTimes(acknowledgements);
-	},
-);
-
-it.each([
-	"sessionId",
-	"turnId",
-	"callId",
-	"attemptRef",
-	"toolName",
-	"parentAttemptRef",
-	"permitId",
-	"connectionRequest",
-	"originalResponse",
-	"unverified",
-] as const)(
-	"rejects recovery evidence with foreign %s before its handler",
-	async (field) => {
-		const frame = recoveryEvidenceFrame();
-		if (field === "permitId")
-			frame.permitId = "00000000-0000-4000-8000-999999999999";
-		else if (field === "connectionRequest")
-			frame.connectionRequest.rpcRequestId = 99;
-		else if (field === "originalResponse") {
-			if (!frame.connectionEvidence.originalResponse)
-				throw new Error("fixture");
-			frame.connectionEvidence.originalResponse.receivedAt++;
-		} else if (field === "unverified") {
-			frame.connectionEvidence = {
-				verification: "unverified",
-				reason: "record_unavailable",
-			};
-		} else
-			frame.identity[field] =
-				field === "attemptRef" || field === "parentAttemptRef"
-					? "00000000-0000-4000-8000-999999999999"
-					: "foreign-source";
-		await installFakeCodex("recovery-evidence", frame);
-		const configuration = recoveryTestOptions();
-		await expect(runCodexConnectionRecovery(configuration)).rejects.toThrow();
-		expect(configuration.evidence).not.toHaveBeenCalled();
-		expect(configuration.recovery).toHaveBeenCalledTimes(1);
-	},
-);
-
-it.each([
-	"schemaVersion",
-	"phase",
-	"requestId",
-	"identity",
-	"connectionRequest",
-	"decision",
-	"extra",
-	"throws",
-	"abort",
-] as const)(
-	"rejects recovery evidence ACK %s without permitting the next pull",
-	async (failure) => {
-		await installFakeCodex("recovery-evidence");
-		const configuration = recoveryTestOptions();
-		const controller = new AbortController();
-		configuration.signal = controller.signal;
-		const acknowledge = configuration.evidence.getMockImplementation();
-		if (!acknowledge) throw new Error("fixture");
-		configuration.evidence.mockImplementation(async (request, signal) => {
-			const response = await acknowledge(request, signal);
-			if (failure === "throws")
-				throw new Error("synthetic persistence failure");
-			if (failure === "abort") controller.abort();
-			else
-				Object.assign(response, {
-					[failure]: failure === "schemaVersion" ? 1 : "invalid-ack",
-				});
-			return response;
-		});
-		await expect(runCodexConnectionRecovery(configuration)).rejects.toThrow();
-		expect(configuration.evidence).toHaveBeenCalledTimes(1);
-		expect(configuration.recovery).toHaveBeenCalledTimes(1);
-	},
-);
-
-it("allows identical recovery evidence retries after ACK without advancing the item", async () => {
-	await installFakeCodex("recovery-duplicate-evidence");
-	const configuration = recoveryTestOptions();
-	await expect(
-		runCodexConnectionRecovery(configuration),
-	).resolves.toBeUndefined();
-	expect(configuration.evidence).toHaveBeenCalledTimes(2);
-	expect(configuration.evidence.mock.calls[0]?.[0]).toEqual(
-		configuration.evidence.mock.calls[1]?.[0],
-	);
-	expect(configuration.recovery).toHaveBeenCalledTimes(2);
 });
 
 it.each([false, true])(

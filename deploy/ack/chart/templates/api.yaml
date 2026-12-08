@@ -203,7 +203,12 @@ spec:
             {{- end }}
             - {name: PLATFORM_API_DEPLOYMENT_MODULE, value: {{ ternary "file:///app/deployment/bootstrap-deployment.mjs" "file:///app/dist/deployment.mjs" (and .Values.automaticTemplatePublication.enabled (not (empty .Values.automaticTemplatePublication.bootstrapPrepareIds))) | quote }} }
             - {name: PLATFORM_API_CONFIGURATION_MODULE, value: file:///app/deployment/configuration.mjs}
+            - name: PLATFORM_SESSION_RECOVERY_WRITER_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
             - {name: PLATFORM_API_PROXY_TOKEN_FILE, value: /var/run/agent-infra/proxy-token/token}
+            {{- if .Values.platformApi.originalTurnArchiveRecoveryWrite }}
+            - {name: PLATFORM_ORIGINAL_TURN_ARCHIVE_RECOVERY_WRITE, value: "true"}
+            {{- end }}
             {{- if hasKey (default dict .Values.oidc) "administratorUserIds" }}
             - name: PLATFORM_OIDC_ADMINISTRATOR_USER_IDS
               value: {{ .Values.oidc.administratorUserIds | toJson | quote }}

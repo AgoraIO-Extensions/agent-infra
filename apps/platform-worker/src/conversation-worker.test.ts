@@ -1,6 +1,9 @@
 import { generateKeyPairSync } from "node:crypto";
 import type { ObservabilitySpan } from "@agent-infra/observability";
-import type { ConnectionInstallationCommandDrainStoreV1 } from "@agent-infra/platform-core";
+import {
+	type ConnectionInstallationCommandDrainStoreV1,
+	sessionRecoveryClaimSha256V1,
+} from "@agent-infra/platform-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -9,6 +12,16 @@ const mocks = vi.hoisted(() => ({
 	probeReadyCoreSandboxPod: vi.fn(),
 	prepareSandbox: vi.fn(),
 	recordSandbox: vi.fn(),
+	observeRecovery: vi.fn<
+		(
+			writer: unknown,
+			read: () => {
+				accepting: boolean;
+				continuing: boolean;
+				conversationClaims?: string[];
+			},
+		) => () => Promise<void>
+	>(() => async () => {}),
 	dispatch: vi.fn(),
 	storeClose: vi.fn(async () => {}),
 	eventsClose: vi.fn(async () => {}),
@@ -45,6 +58,7 @@ vi.mock("@agent-infra/platform-store", () => ({
 		probeReadyCoreSandboxPod: mocks.probeReadyCoreSandboxPod,
 		prepareSandboxReconciliation: mocks.prepareSandbox,
 		recordSandboxObservation: mocks.recordSandbox,
+		observeSessionComputeRecovery: mocks.observeRecovery,
 		close: mocks.storeClose,
 	}),
 	PostgresConversationEventTransactionV1: class {
@@ -605,6 +619,53 @@ describe("Conversation Worker discovery and shutdown", () => {
 		await worker.stop();
 		expect(mocks.dispatch).not.toHaveBeenCalled();
 	});
+	it("publishes the original Sandbox delivery while a started Store commit drains", async () => {
+		const itemId = "conversation:sandbox:observed-drain:1";
+		const deliveryFence = 4;
+		const commit = Promise.withResolvers<void>();
+		mocks.observeRecovery.mockClear();
+		mocks.find.mockResolvedValue([
+			{ itemId, operation: "conversation.sandbox.reconcile.v1" },
+		]);
+		mocks.claimSandbox.mockResolvedValue({ schemaVersion: 1, deliveryFence });
+		mocks.recordSandbox.mockImplementation(() => commit.promise);
+		vi.stubEnv(
+			"PLATFORM_SESSION_RECOVERY_WRITER_POD_UID",
+			"00000000-0000-4000-8000-000000000001",
+		);
+		const worker = createPlatformConversationWorkerV2({
+			...options,
+			sessionRecoveryConfigurationSha256: "1".repeat(64),
+		});
+		try {
+			worker.start();
+			await vi.waitFor(() =>
+				expect(mocks.recordSandbox).toHaveBeenCalledOnce(),
+			);
+			const read = mocks.observeRecovery.mock.calls[0]?.[1];
+			if (!read) throw new Error("Missing Worker observation");
+			const stopping = worker.stop();
+			expect(read()).toMatchObject({
+				accepting: false,
+				continuing: true,
+				conversationClaims: [
+					sessionRecoveryClaimSha256V1(itemId, deliveryFence),
+				],
+			});
+			commit.resolve();
+			await stopping;
+			expect(read()).toMatchObject({
+				accepting: false,
+				continuing: false,
+				conversationClaims: [],
+			});
+		} finally {
+			commit.resolve();
+			await worker.stop();
+			vi.unstubAllEnvs();
+		}
+	});
+
 	it("passes the worker cancellation signal to discovery", async () => {
 		mocks.find.mockImplementation(async (input: { signal?: AbortSignal }) => {
 			expect(input.signal).toBe(mocks.signal);

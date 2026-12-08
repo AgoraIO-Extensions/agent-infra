@@ -3,8 +3,6 @@ self-hosted-runner:
   labels:
     - agent-infra-deploy
     - agent-infra-mirror
-    # Dedicated supplier executor (workflow Spec §10.5).
-    - agents-anywhere-hci-publish
 paths:
   # actionlint v1.7.12 predates GitHub's concurrency.queue. The workflow policy checks its value.
   '.github/workflows/{deploy-preview,mirror-images,prepare-preview-images,preview-writer}.yml':

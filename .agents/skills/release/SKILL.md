@@ -1,12 +1,14 @@
 ---
 name: release
-description: 把 agent-infra 发布到预览槽位或生产。用于判断是否部署、执行部署、排查部署卡点，以及记录一次部署覆盖了哪些 Issue。发布 Agent 收到「等待部署」的 Issue 或 PR、「Daily 生产发版 <提交>」或紧急修复的派单时使用。
+description: 发布 agent-infra 到预览或生产，排查部署卡点，记录版本覆盖的 Issue。发布 Agent 收到部署派单或私有 helm 仓库改动时使用。
 ---
 
 # 发布
 
-只通过本仓库的 GitHub Actions 部署 workflow 写环境；规则见[工作流 Spec §10](../../../docs/architecture/SPEC-ai-native-development-workflow.md#10-安全与验证)。
-每个步骤做完再进入下一步；不在会话里轮询运行结果，需要等待时记录后交回主会话。
+agent-infra 自身部署按第 1–5 步执行，环境写入使用本仓库的 GitHub Actions 部署 workflow。
+规则见[工作流 Spec §10](../../../docs/architecture/SPEC-ai-native-development-workflow.md#10-安全与验证)。
+需要等待运行结果时，记录后交回主会话。
+私有 helm 仓库改动从[私有 helm 仓库](#私有-helm-仓库)一节开始。
 
 ## 1. 读目标状态
 
@@ -87,8 +89,9 @@ node scripts/dev-agents/state.mjs blocker list
 3. 生产部署或回滚后，用共享信息里的企业微信命令通知用户：版本号、运行编号、覆盖的 Issue。
 4. 交回主会话：列出第 1 条记下的 Issue，由主会话派验收 Agent。
 
-## helm 部署仓库
+## 私有 helm 仓库
 
-- helm 仓库的 PR 由发布 Agent 负责；评审 Agent PASS 后才合入。
-- 改动范围与冻结规则见[工作流 Spec §10.3](../../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)「部署仓库内容」。
-- Draft 用标题前缀 `[DRAFT]` 表示。
+- 私有 helm 仓库的 PR 由发布 Agent 负责，评审 Agent PASS 后才合入。Draft 用标题前缀 `[DRAFT]` 表示。
+- `agent-infra/` 目录遵循[工作流 Spec §10.3](../../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)「部署仓库内容」的范围和冻结规则。
+- Agents Anywhere 的 HCI 部署走私有 helm 仓库的入口和验证流程，职责见
+  [工程 Spec §21.2.2](../../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。

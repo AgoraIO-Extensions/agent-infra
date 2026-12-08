@@ -952,6 +952,7 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
 - 新建标准模板 Agent 的 Agent 级 Workload 在 `/workspace` 使用 `emptyDir`，不创建 `<agent>-data` PVC。Desired 与 Applied 以 `persistentVolume: null` 记录该形态。候选健康与 signed readiness 维持原契约。custom 单镜像、`self-managed` 与多服务形态继续沿用各自的持久卷。
 - 现存标准模板 Agent 保持已冻结的工作区形态。只有逐 Agent 正式 `restart_agent` 的管理 CAS 推进 lifecycle 修订时，才在原闭路、排空、Workload UID 及 fence 核对后采用 `emptyDir`。日常配置调谐、同一命令重试、漂移修复与历史恢复继续使用冻结形态。采用临时工作区只解除 Agent 级控制器对旧卷的挂载，不删除旧卷，也不重写已冻结的 Session Skill 来源。
 - Agent 卷回收仅由部署负责人通过[回收入口](AGENT-volume-reclamation-deployment.md)操作。先按显式 Agent ID 预演，依据平台停止或停用状态、已收敛的 lifecycle、已验证的标准模板 PVC 归属、保留名单和会话恢复引用列出候选。零副本的同归属 Agent 控制器声明可随该停止态保留，其他控制器声明、所有实际 Pod 引用及同命名空间 PVC 的克隆来源引用均阻断回收。可恢复的旧 Skill 代次、未收口的运行或结果不明的引用也阻断。执行逐项接受用户确认的 Agent ID 和 PVC UID/resourceVersion，锁定同一 Agent 的管理状态，重查资格后按两项 Kubernetes 前置条件删除；回执在 Platform DB 持久化，只有读回原对象和同名对象均不存在才记完成。删除结果不明时沿原身份查询，保留仍在场的对象；同名新 UID 绝不能按旧授权操作。
+  已获批的生产批次通过[受保护工作流](SPEC-ai-native-development-workflow.md#103-生产部署执行器)调用同一个回收入口。
 - `self-managed` 自有服务不承载 Platform Session；保留其既有部署与唯一用户路由，不自动转换为平台会话或按外部会话创建 Sandbox。
 - ServiceAccount 默认没有 Kubernetes API 权限。
 - Agent Service 只提供集群内部地址，Pod 或 Service 地址不作为用户入口。Pod、可选 StatefulSet、Service、ServiceAccount、PVC、部署访问路由和 NetworkPolicy 只由 `platform-worker` 通过 KubernetesRuntimeAdapter 调谐，Agent 与 Owner 都不能直接创建或修改这些资源。
@@ -1385,8 +1386,8 @@ PostgreSQL。应覆盖有权写入和可证空存量、同名异库、分立 Sec
   生成相同的非机密投影。冷分配由接单实例根据当前 profile 决定存储形态，预留准备与回读使用 Worker 的
   投影，领取时 API 只接受与自身计算结果完全匹配的预留。进程启动不发布跨版本的审批状态；发布回退
   恢复前一配置，恢复后的实例按该配置接单。省略 profile 时，新分配使用原存储路径。
-  已有分配沿用已持久化的存储形态和 profile。配置入口见
-  [Files 部署](FILE-storage-deployment.md#会话工作区检查点)。
+  已有分配沿用已持久化的存储形态和 profile。正式试点的云端后端须通过
+  [文件存储部署合同](FILE-storage-deployment.md#会话工作区检查点)的资格验证。
 
 - **平台确认。** Platform DB 保存每会话的已确认检查点序号及当前、上一个检查点的固定对象版本、
   摘要和增量依赖，绑定原 allocation 和产生该版本的代次、`resourceFence`。首次投递前平台
@@ -2800,6 +2801,13 @@ Web 显式请求 `includeDiscoveredCommands=true` 时，Pi 的 Paseo SDK 在原�
 - 原生 CLI 支持不等于 SDK/API 支持。公开接口缺少所需绑定、事实或恢复接缝时，按具体能力拒绝并记录差额；不能用普通提示、模型自报、私有协议或修改上游产物补齐。尤其不能以 Skill 作为绕过 §10.8–10.14 或文件、隔离、授权门禁的入口。
 - 新契约采用显式版本协商；旧 Driver/Host 缺少命令或 Skill 语义时返回不支持，不把新输入降级为旧文本 submit。旧消息、控制、任务与恢复语义保持；新增能力不能迫使旧任务重建或重放。
 - 目录只在已有原 Execution 时读取（[§9.3.1](#931-原生元数据读取授权)、[Runtime HLD §5.1](HLD-agent-runtime-M1.md#51-命令与-skill-目录及调用)）。尚无原 Execution 的会话，包括首条消息前的新会话，不读取原生目录，也不为读取目录创建 Runtime Session 或 Execution（[Runtime HLD §7.1](HLD-agent-runtime-M1.md#71-session-生命周期)）；Web 在输入框说明发送首条消息后才能使用命令与 Skill。这是 M1 的确定行为，不属于能力缺口。
+
+目录读取保留请求指定的投影版本。原会话绑定已确认且 Driver 明确判定投影协议不支持或原生会话未装载时，
+沿现有原生元数据读取返回带原请求绑定的有限拒绝结果。Worker 和 API 与成功投影一样校验原绑定、期限和当前授权。
+公开 API 复用 HTTP 409 `ACTION_UNAVAILABLE`（`retryable: false`），由固定脱敏消息区分两种原因。
+Web 显示对应原因，可继续使用另一项成功返回的目录。缺少绑定、无法证明具体状态、应用挂载损坏、
+当前拒权或请求超时仍沿用既有拒绝与失败语义。旧组件不理解新拒绝结果时保留通用不可用，
+不降级投影版本、不新建或恢复会话。读取授权遵循 [§9.3.1](#931-原生元数据读取授权)。
 
 显式 Skill 调用按来源冻结选中的内容与资源标识，恢复时沿用原调用的绑定。
 
@@ -5988,44 +5996,10 @@ rollback 当作旧 lane 数据恢复。当前 lane 的 A1 数据不进入新 rel
 
 #### 21.2.2 Agents Anywhere 供应方部署
 
-Agents Anywhere 外接 Runtime 沿[外部服务接入契约](#923-外部服务接入契约)登记与派发。供应方在现有 HCI
-release 并列部署独立 Adapter，保留原生 API、OIDC、PostgreSQL、Redis、卷和现有配置。供应方发布的固定目标、
-触发审批、Portal 接口和恢复流程由[工作流 Spec §10.5](SPEC-ai-native-development-workflow.md#105-agents-anywhere-hci-供应方发布)定义。
-
-- **制品来源。** Portal 将 Chart 描述为 Git repo、branch、commit、chart path 和 values files 交给 Demeter。
-  首次候选固定使用供应方已发布 Chart 0.2.7 对应的 Git commit `5c3f22d1d4b7d264290a6a1a6105544b08bfbb61`
-  及 `agents-anywhere` Chart 路径。对照发布回执的 OCI manifest
-  `sha256:04c050c521d660eba172c74f73a2a06d7e4684368d672172e98b5b62e715c80c` 和 Chart 包
-  `sha256:64efb5ab420beed10ff2f1f1f337e02745f1f4ba5efba3b23b9e7221366f3dc8` 核对实际加载的完整 Chart
-  文件清单和内容。比较 `Chart.yaml` 的解析值，其余文件逐字节比较。已比对的 16 个文件只覆盖发布包文件。
-  该 Git Chart 目录包含受保护材料目录，且没有 `.helmignore`。启用前由供应方验证实际 Portal/Demeter 加载
-  边界，确认完整清单与发布包一致，且材料未进入加载、归档或渲染。无法证明排除材料时暂停 Portal 候选。
-  Portal 实际采用 Git Chart，发布包只作来源证明。私有仓只保存环境配置和受保护材料引用。
-- **镜像。** 使用已发布的 Adapter，source `17da63a6f600c844d5365290c1e754ae2554a6b2`。固定引用如下，发布时核对实际 Pod 的镜像 digest。
-
-  ```text
-  ghcr.io/agoraio-extensions/agent-infra/agents-anywhere-adapter@sha256:c5df85a90ba4e84110e7e444c127126e9807cd30a459ad0cefd2d8091dada6ab
-  ```
-
-- **材料与原生资源。** Adapter 模板挂载 `agents-anywhere-adapter-accounts` 的 `accounts.json`、`employee-grant.json`、
-  `worker-token` 和独立操作 PVC `agents-anywhere-adapter-operations`，两者由受保护材料入口预先供应。
-  Secret 只读挂载到 `/run/agents-anywhere`，PVC 挂载到 `/var/lib/agents-anywhere-adapter`。
-  Adapter 使用单副本 Recreate 并禁用 ServiceAccount Token 自动挂载。员工与设备、Runtime、项目的映射
-  及认证复用原获准材料。原生 Chart 把服务器、数据库与 Redis 等凭据渲染为 Secret 的 `stringData`，
-  Portal 的 Git values file 标记为非秘密。优先复用原受保护渲染，核对现有 Secret 语义和生效值。
-  在启用 Portal 前，供应方须证明秘密沿获准私有渠道供给，明文不会进入 Portal 请求载荷、Git values、
-  release/cluster custom values、task override 或 Portal/Demeter 服务端日志、错误和审计记录。
-  Portal 会保存 Demeter 返回的 Diff、Manifests 和 Updates，并可经任务详情查询。须验证预检和提交产物在
-  进入 Portal 持久化、日志和详情响应之前已移除凭据，包含 Secret 与 diff 中的历史值。CI 侧脱敏不能替代
-  上游保护。任何一段缺少获准路径的证据即暂停 Portal 候选。
-- **兼容与写入范围。** 对 Kubernetes 1.16.14 检查渲染清单及实际 discovery/准入，包括旧版 Ingress、
-  PodDisruptionBudget 与现有 Kong CRD。预检核对原生对象、服务配置和已有卷的保留，确认候选差异仅包含
-  获准的 Adapter Workload、Service、路由及具名材料。共享 namespace 中，顶层 create 不能由
-  `resourceNames` 限名，Helm Secret history 涉及按标签查询及创建动态 revision Secret，能写 Pod 模板的
-  身份可以间接接触同 namespace 可挂载的 Secret、PVC 和 ServiceAccount。实际权限须基于所选执行身份和
-  准入规则验证，不能用标签、名称限制或 Adapter 禁用 Token 自动挂载来证明 release 隔离。
-  [Kubernetes RBAC](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)、
-  [工作负载权限边界](https://kubernetes.io/docs/concepts/security/rbac-good-practices/#workload-creation)。
+Agents Anywhere 的 HCI 部署由供应方在私有 helm 仓库独立维护，范围包括 Helm chart、部署脚本、校验、环境配置、秘密和发布操作。
+供应方发布独立于本仓库的 GitHub Actions、Environment、runner、候选提交、PR 评审、Chart OCI 发布回执及跨仓 Gate。
+供应方就绪后，平台通过[外部服务接入契约](#923-外部服务接入契约)登记、发现和派发。
+接入继续遵守当前主体授权、供应方实例与资源绑定、个人会话隔离及凭据边界。
 
 ### 21.3 本地开发
 

@@ -16,7 +16,10 @@ export function queueState(run, reasons = []) {
 }
 
 function usesQueue(target, command) {
-	return ["deploy", "rollback", "accept", target === "production" ? "retirement-apply" : "destroy"].includes(command);
+	const commands = target === "production"
+		? ["deploy", "rollback", "accept", "retirement-apply", "agent-volume-apply"]
+		: ["deploy", "rollback", "accept", "destroy"];
+	return commands.includes(command);
 }
 
 export function readQueue(id, api = github, reader = defaultReader()) {
@@ -89,7 +92,10 @@ function targetRuns(target, api) {
 	return runs
 		.filter((run) => run.head_branch === "main")
 		.filter((run) => target === "production" || run.display_title?.startsWith(`deploy-preview | ${target} |`))
-		.filter((run) => usesQueue(target, run.display_title?.split(" | ").at(-1)));
+		.filter((run) => {
+			const command = run.display_title?.split(" | ").at(-1);
+			return usesQueue(target, command) && (command !== "agent-volume-apply" || run.status !== "completed");
+		});
 }
 
 function failureDetail(run, api, logs) {
@@ -269,7 +275,7 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 			"chain-failed",
 			`最近一次写入 ${last.id} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}。`,
 			"releaser",
-			`登记 \`state.mjs blocker open deploy-${target}\`，按错误码修复部署链后再部署；不要反复重跑。`,
+			`登记 \`state.mjs blocker open deploy-${target} --agent releaser --issue <派单 Issue>\`，按错误码修复部署链后再部署；不要反复重跑。`,
 		);
 	} else if (last && last.conclusion === "cancelled" && active.length === 0) {
 		add("cancelled", `最近一次写入 ${last.id} 被取消，当前没有排队的写入。`, "releaser", "确认取消原因后重新提交一次部署。");

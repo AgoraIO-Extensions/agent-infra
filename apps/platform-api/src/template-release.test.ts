@@ -2061,7 +2061,12 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				.toString(),
 			serviceTokenSecret: { name: "publisher-transport", key: "token" },
 		};
-		const basePolicy = { ...workloadTestPolicy, runtimeAuth };
+		const serviceToken = "synthetic-transport-token";
+		const basePolicy = {
+			...workloadTestPolicy,
+			runtimeAuth,
+			codexContainerBoundaryEnabled: true,
+		};
 		const targetPolicy = {
 			...basePolicy,
 			resources: {
@@ -2092,6 +2097,7 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			workerId: signing.workerId,
 			client: kubernetes.client,
 			policy: targetPolicy,
+			containerBoundaryServiceToken: serviceToken,
 			executionCapacityProfiles: [targetCapacity],
 			runtimeModelVersion: 4,
 			modelCatalog: createFakeModelCatalogAdapterV1(catalog),
@@ -2151,7 +2157,7 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 		const resolveBusiness = createProductionConversationRuntimeResolverV2({
 			workload: workerOptions,
 			signing,
-			serviceToken: "synthetic-transport-token",
+			serviceToken,
 		});
 		const submitTarget = (workload: WorkloadReconciliationStateV1) =>
 			resolveBusiness({

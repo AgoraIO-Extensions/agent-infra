@@ -41,12 +41,16 @@ import {
 	immutableSecretNameV1,
 	inheritWorkloadSecretRecoveriesV1,
 	isRejectedWorkloadRouteClosedForCertificateV1,
+	matchingWorkloadExecutionCapacityV1,
 	openCodeCompanionResourceProfileRefV1,
-	parseWorkloadExecutionCapacityV1,
 	parseWorkloadSecretRecoveriesV1,
 	planMissingWorkloadSecretRecoveryV1,
+	resolveNewSessionCapacityV1,
+	resolveWorkloadCapacityForTemplateV1,
 	type SecretActivationDecryptorPortV1,
 	type SecretActivationReferenceV1,
+	type SessionRecoveryConversationAdmissionsV1,
+	sessionSandboxReserveDigestV1,
 	workloadResourceConfigurationHashV1 as sharedWorkloadResourceConfigurationHashV1,
 	validateWorkloadSecretRecoverySourcesV1,
 	type WorkloadCapabilitiesV1,
@@ -85,7 +89,6 @@ import {
 	isMultiService,
 	type MultiServiceDesired,
 } from "./multi-service-runtime.js";
-import { isOpenCodePaseoPodBinding } from "./pi-pod.js";
 import { runtimeFetch } from "./runtime-transport.js";
 import { matchesSigCoreSdkTrialBinding } from "./sig-core-sdk-trial.js";
 import {
@@ -136,6 +139,18 @@ export type WorkloadBrowserBindingResolverV1 = (input: {
  * §10.1.1, #3938). It returns encrypted records only; the Worker decrypts.
  */
 export interface SessionOwnerSecretSourceV1 {
+	archiveConfigurationSecrets?(input: {
+		readonly agentId: string;
+		readonly configurationRevision: number;
+	}): Promise<
+		readonly {
+			readonly name: string;
+			readonly secretId: string;
+			readonly version: number;
+			readonly isSet: boolean;
+		}[]
+	>;
+
 	resolve(input: {
 		readonly agentId: string;
 		readonly references: readonly AgentWorkloadDesiredV1["secretRefs"][number][];
@@ -233,6 +248,11 @@ export interface WorkloadRuntimeOptionsV1 {
 		/** Store-owned Sandbox identifier supplied only after live Service identity verification. */
 		readonly sessionSandboxId?: string;
 		readonly registeredSessionPodUid?: string;
+		/** Original Session target and its live transport authentication, supplied by the archive resolver. */
+		readonly archiveSession?: {
+			readonly sandboxId: string;
+			readonly serviceToken: string;
+		};
 		readonly browserBinding?: {
 			readonly agentId: string;
 			readonly sessionId: string;
@@ -380,41 +400,18 @@ export function resolveWorkloadExecutionCapacityV1(
 	imageDigest: string,
 	templateBinding?: StandardTemplateModelBindingV1,
 ): WorkloadExecutionCapacityV1 | undefined {
-	const baseRef = options.policy.resourceProfileRef;
-	const companionRef =
-		isOpenCodePaseoPodBinding(templateBinding) &&
-		templateBinding?.imageDigest === imageDigest
-			? openCodeCompanionResourceProfileRefV1(baseRef)
-			: undefined;
-	return matchingCapacity(options, imageDigest, [baseRef, companionRef]);
+	workloadResourceConfigurationHashV1(options.policy);
+	return resolveWorkloadCapacityForTemplateV1(
+		options,
+		imageDigest,
+		templateBinding,
+	);
 }
 
 type WorkerCapacityPolicy = Pick<
 	WorkloadRuntimeOptionsV1,
 	"policy" | "executionCapacityProfiles"
 >;
-
-function matchingCapacity(
-	options: WorkerCapacityPolicy,
-	imageDigest: string,
-	profileRefs: readonly (string | undefined)[],
-): WorkloadExecutionCapacityV1 | undefined {
-	const profiles = options.executionCapacityProfiles ?? [];
-	if (!Array.isArray(profiles))
-		throw new TypeError("Workload execution capacity is invalid");
-	const resourcesHash = workloadResourceConfigurationHashV1(options.policy);
-	const matches = profiles
-		.map(parseWorkloadExecutionCapacityV1)
-		.filter(
-			(profile) =>
-				profile.imageDigest === imageDigest &&
-				profileRefs.includes(profile.resourceProfileRef) &&
-				profile.resourceConfigurationHash === resourcesHash,
-		);
-	if (matches.length > 1)
-		throw new TypeError("Workload execution capacity is ambiguous");
-	return matches[0];
-}
 
 export function isRetainedSessionCapacityCurrentV1(
 	workload: WorkerCapacityPolicy,
@@ -439,7 +436,7 @@ export function isRetainedSessionCapacityCurrentV1(
 		return false;
 	// The verified Agent already binds the measured profile (including its
 	// companion class). Only the retained Session's resource hash can differ.
-	const approval = matchingCapacity(
+	const approval = matchingWorkloadExecutionCapacityV1(
 		{ ...workload, policy },
 		verified.imageDigest,
 		[verified.resourceProfileRef],
@@ -447,43 +444,6 @@ export function isRetainedSessionCapacityCurrentV1(
 	return (
 		!!approval &&
 		approval.maximumConcurrentExecutions >= verified.maximumConcurrentExecutions
-	);
-}
-
-function supportsAcsSession(binding: StandardTemplateModelBindingV1): boolean {
-	return (
-		binding.templateId === "codex" &&
-		binding.driver === "codex" &&
-		binding.transport === "paseo-sdk-pod"
-	);
-}
-
-function resolveNewSessionCapacity(
-	options: WorkerCapacityPolicy,
-	imageDigest: string,
-	binding: StandardTemplateModelBindingV1 | undefined,
-	deployedBindings: readonly StandardTemplateModelBindingV1[],
-): WorkloadExecutionCapacityV1 | undefined {
-	const { sessionRuntimePlacement, ...eciPolicy } = options.policy;
-	if (!sessionRuntimePlacement)
-		return resolveWorkloadExecutionCapacityV1(options, imageDigest, binding);
-	if (!binding || binding.imageDigest !== imageDigest) return undefined;
-	if (supportsAcsSession(binding))
-		return options.policy.codexSessionExecutor === undefined
-			? resolveWorkloadExecutionCapacityV1(options, imageDigest, binding)
-			: undefined;
-	if (
-		options.policy.agentWorkloadPlacement?.compute === "acs" ||
-		(binding.templateId === "codex" &&
-			!deployedBindings.some(supportsAcsSession))
-	)
-		return undefined;
-	// Select the ECI tuple before looking for capacity. An absent ACS approval
-	// for SDK never makes an ECI profile eligible.
-	return resolveWorkloadExecutionCapacityV1(
-		{ ...options, policy: eciPolicy },
-		imageDigest,
-		binding,
 	);
 }
 
@@ -517,7 +477,7 @@ export function createSessionSandboxWorkerPolicyV1(
 				return false;
 			return isDeepStrictEqual(
 				capacity,
-				resolveNewSessionCapacity(
+				resolveNewSessionCapacityV1(
 					workload,
 					capacity.imageDigest,
 					binding,
@@ -528,6 +488,58 @@ export function createSessionSandboxWorkerPolicyV1(
 		retainedCapacityCurrent: (hash, verified) =>
 			isRetainedSessionCapacityCurrentV1(workload, hash, verified),
 	};
+}
+
+/** Only record exact capacity and template pairs accepted by the selected-capacity policy. */
+export function sessionRecoveryConversationAdmissionsV1(
+	workload: WorkerCapacityPolicy & WorkerTemplateBindingSourceV1,
+): SessionRecoveryConversationAdmissionsV1 | undefined {
+	const admissions = (bindings: readonly StandardTemplateModelBindingV1[]) => {
+		const selected = new Set<string>();
+		const results: string[] = [];
+		for (const binding of bindings) {
+			const key = JSON.stringify([binding.templateId, binding.imageDigest]);
+			if (selected.has(key)) continue;
+			selected.add(key);
+			try {
+				const capacity = resolveNewSessionCapacityV1(
+					workload,
+					binding.imageDigest,
+					binding,
+					bindings,
+				);
+				if (capacity)
+					results.push(sessionSandboxReserveDigestV1([capacity, binding]));
+			} catch {
+				// Invalid or ambiguous capacity provides no observation evidence.
+			}
+		}
+		return results.sort();
+	};
+	const agentIds = new Set(workload.committedTemplateReleases?.keys());
+	if (workload.singleAgentTemplateRelease)
+		agentIds.add(workload.singleAgentTemplateRelease.target.agentId);
+	const defaults = admissions(workload.templateModelBindings ?? []);
+	const scoped = Object.fromEntries(
+		[...agentIds]
+			.sort()
+			.map((agentId) => [
+				sessionSandboxReserveDigestV1(agentId),
+				admissions(workerTemplateBindingsForAgentV1(workload, agentId)),
+			]),
+	);
+	// Unbounded or unavailable proof cannot establish a current writer.
+	const counts = Object.values(scoped);
+	if (
+		counts.length +
+			counts.reduce(
+				(total, entries) => total + entries.length,
+				defaults.length,
+			) >
+		512
+	)
+		return undefined;
+	return { defaults, scoped };
 }
 
 function verifiedCapacityTemplateBinding(
@@ -927,6 +939,9 @@ export function createWorkloadRuntimeV1(
 	observeVerifiedControlRoute(
 		state: WorkloadReconciliationStateV1,
 	): ReturnType<WorkloadRuntimePortV1["observe"]>;
+	observeVerifiedArchiveRoute(
+		state: WorkloadReconciliationStateV1,
+	): ReturnType<WorkloadRuntimePortV1["observe"]>;
 	observeSession(
 		state: WorkloadReconciliationStateV1,
 		browserBinding: SessionBrowserScope,
@@ -1130,6 +1145,7 @@ export function createWorkloadRuntimeV1(
 		readiness?: {
 			/** A control preparation's preflight has no signed readiness result. */
 			readonly defer?: true;
+			readonly archiveReadOnly?: true;
 			readonly reuse?: (podUid: string, podResourceVersion?: string) => boolean;
 			readonly passed?: (podUid: string, podResourceVersion?: string) => void;
 		},
@@ -1185,12 +1201,17 @@ export function createWorkloadRuntimeV1(
 				? { connectionManualCurrent: options.connectionManualCurrent }
 				: {}),
 			onHealthDiagnostic: options.onHealthDiagnostic,
-			onWorkspaceSnapshot: options.onWorkspaceSnapshot,
+			archiveReadOnly: readiness?.archiveReadOnly,
+			onWorkspaceSnapshot: readiness?.archiveReadOnly
+				? undefined
+				: options.onWorkspaceSnapshot,
 			modelProjection,
 			standardTemplateBinding,
 			workspaceSnapshotProjection:
 				(state && snapshotProjections.get(state)) ??
-				options.workspaceSnapshotProjection,
+				(readiness?.archiveReadOnly
+					? undefined
+					: options.workspaceSnapshotProjection),
 			containerBoundaryServiceToken: options.containerBoundaryServiceToken,
 			async probe({ desired, serviceOrigin, podUid, podResourceVersion }) {
 				let probeStartedAt = performance.now();
@@ -2045,7 +2066,7 @@ export function createWorkloadRuntimeV1(
 	}
 	async function observeVerifiedControl(
 		state: WorkloadReconciliationStateV1,
-		signedReadiness: boolean,
+		mode: "signed" | "route" | "archive",
 	) {
 		if (!state.identity || !state.verified || state.verifiedRevision === null)
 			return "pending" as const;
@@ -2060,14 +2081,47 @@ export function createWorkloadRuntimeV1(
 		)
 			return "drifted" as const;
 		const verifiedState = { ...state, candidate: state.verified };
-		await restoreSnapshotProjection(verifiedState);
+		const archiveReadOnly = mode === "archive";
+		if (archiveReadOnly) {
+			const source = verifiedState.candidate.configuration.source;
+			const bindings =
+				source.kind === "custom" ? (source.workspaceSnapshots ?? []) : [];
+			const snapshots = deployment.workspaceSnapshots ?? [];
+			const key = ({
+				snapshotId,
+				name,
+			}: {
+				snapshotId: string;
+				name: string;
+			}) => JSON.stringify([snapshotId, name]);
+			if (
+				!isDeepStrictEqual(bindings.map(key).sort(), snapshots.map(key).sort())
+			)
+				return "drifted" as const;
+			if (snapshots.length) {
+				const shape = options.workspaceSnapshotResolver?.project?.(snapshots, {
+					agentId: deployment.agentId,
+					configurationRevision: deployment.configRevision,
+				});
+				if (!shape || shape.manifest !== "")
+					throw new WorkloadPreflightRejectedErrorV1(
+						"snapshot-materialization",
+					);
+				snapshotProjections.set(verifiedState, shape);
+			}
+		} else await restoreSnapshotProjection(verifiedState);
 		const observation = createAdapter(
 			undefined,
 			verifiedState,
 			"authorize",
 			true,
 			undefined,
-			signedReadiness ? undefined : { defer: true },
+			mode === "signed"
+				? undefined
+				: {
+						defer: true,
+						...(archiveReadOnly ? { archiveReadOnly: true as const } : {}),
+					},
 		);
 		const original = validateAgentWorkloadDesiredV1({
 			...deployment,
@@ -2080,16 +2134,31 @@ export function createWorkloadRuntimeV1(
 		});
 		// Before route closure, controls use the verified business route directly.
 		if (state.phase === "ready" || state.phase === "preflight")
-			return observation.observe(original, state.identity, "open", "required");
+			return observation.observe(
+				original,
+				state.identity,
+				"open",
+				"required",
+				undefined,
+				!archiveReadOnly,
+			);
 		const health = await observation.observe(
 			original,
 			state.identity,
 			"closed",
 			"required",
 			{ workloadRevision: state.revision, fence: state.fence },
+			!archiveReadOnly,
 		);
 		return state.phase === "closing" && health === "drifted"
-			? observation.observe(original, state.identity, "open", "required")
+			? observation.observe(
+					original,
+					state.identity,
+					"open",
+					"required",
+					undefined,
+					!archiveReadOnly,
+				)
 			: health;
 	}
 	return {
@@ -2533,7 +2602,7 @@ export function createWorkloadRuntimeV1(
 			)
 				throw new WorkloadPreflightRejectedErrorV1("desired-workload");
 			try {
-				const executionCapacity = resolveNewSessionCapacity(
+				const executionCapacity = resolveNewSessionCapacityV1(
 					options,
 					configuration.source.imageDigest,
 					templateBinding,
@@ -2912,10 +2981,13 @@ export function createWorkloadRuntimeV1(
 			return identity;
 		},
 		async observeVerifiedControl(state) {
-			return observeVerifiedControl(state, true);
+			return observeVerifiedControl(state, "signed");
 		},
 		async observeVerifiedControlRoute(state) {
-			return observeVerifiedControl(state, false);
+			return observeVerifiedControl(state, "route");
+		},
+		async observeVerifiedArchiveRoute(state) {
+			return observeVerifiedControl(state, "archive");
 		},
 		async observeSession(state, browserBinding, expectedPodUid) {
 			// A newly started Runtime Host can miss the first bounded /healthz

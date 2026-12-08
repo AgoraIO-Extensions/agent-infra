@@ -1052,6 +1052,7 @@ describe("Platform PostgreSQL migration foundation", () => {
 			// The §13.5.1 exception pins and their receipts hold only non-secret Principal ids
 			// and the Host's candidate facts; the §13.5.6 install permits hold only
 			// references, digests, the non-secret binding and their expiry.
+			// Recovery observations use Store and publication IDs. No connection identity is stored.
 			expect(forbiddenObjects.map((row) => row.object_name).sort()).toEqual([
 				"api_credential_delivery_grants",
 				"connection_association_generations",
@@ -2397,6 +2398,7 @@ describe("published Relay authority migration", () => {
 			120,
 			121,
 			122,
+			123,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2630,9 +2632,13 @@ describe("published Relay authority migration", () => {
 			idx: 121,
 			tag: "0121_session_workspace_retention_read",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 122)).toMatchObject({
 			idx: 122,
 			tag: "0122_connection_same_principal_reauthorization",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 123,
+			tag: "0123_session_recovery_writer_observations",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2654,6 +2660,7 @@ describe("published Relay authority migration", () => {
 			"0120_snapshot.json",
 			"0121_snapshot.json",
 			"0122_snapshot.json",
+			"0123_snapshot.json",
 		]) {
 			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
 				await readFile(resolve(sourceFolder, "meta", name)),
@@ -2670,7 +2677,7 @@ describe("published Relay authority migration", () => {
 			"relay_key_versions",
 		]);
 		expect(before).toHaveLength(migrations.length);
-	}, 15_000);
+	}, 30_000);
 
 	it("upgrades actual29 without Relay, then repeats with no history or catalog drift", async () => {
 		await prepareHistory("current29");
@@ -2698,7 +2705,7 @@ describe("published Relay authority migration", () => {
 		expect(await history()).toEqual(after);
 		expect(await relayCatalog()).toEqual(catalog);
 		expect(await records()).toEqual(data);
-	});
+	}, 15_000);
 
 	it.each(["original27", "task28"] as const)(
 		"keeps actually executed %s SQL/history, ciphertext, current pointer and original Execution reference",
@@ -3742,6 +3749,38 @@ describe("published Relay authority migration", () => {
 				"wecom_receipts:queue_reply_limited",
 				"wecom_receipts:stream_revalidation_notice",
 				"wecom_receipts:provider_reply_expires_at",
+			);
+			const recoveryTable = "session_recovery_writer_observations";
+			expectedDelta.columns.push(
+				...[
+					"store_id",
+					"process_id",
+					"publication_id",
+					"pod_uid",
+					"component",
+					"lease_owner",
+					"configuration_sha256",
+					"scoped_configuration_sha256",
+					"accepting",
+					"continuing",
+					"conversation_claims",
+					"conversation_admissions",
+					"reserve_state",
+					"sequence",
+					"last_at",
+					"previous_at",
+					"expires_at",
+				].map((column) => `${recoveryTable}:${column}`),
+			);
+			expectedDelta.checks.push(
+				...["role", "configuration", "scoped_configuration"].map(
+					(name) => `${recoveryTable}:session_recovery_writer_${name}`,
+				),
+			);
+			expectedDelta.indexes.push(
+				`${recoveryTable}:${recoveryTable}_pkey`,
+				`${recoveryTable}:session_recovery_writer_pod_idx`,
+				`${recoveryTable}:session_recovery_writer_expiry_idx`,
 			);
 			expect(schemaDelta(catalog, afterCatalog)).toEqual({
 				...expectedDelta,

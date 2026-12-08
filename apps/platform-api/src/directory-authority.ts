@@ -29,10 +29,11 @@ export function createDirectoryOrganizationIdsResolverV1(
 /** Full sidecar for consumers that can carry snapshot binding metadata. */
 export function createDirectoryOrganizationAuthorityResolverV1(
 	input: DirectorySnapshotDeploymentInputV1,
+	fresh?: true,
 ): (account: EmployeeAccount) => Promise<DirectoryOrganizationAuthorityV1> {
 	const client = createDirectoryClient(input);
 	const resolver = createDirectoryOrganizationResolverV1({
-		snapshot: client,
+		snapshot: fresh ? { loadCurrent: client.loadFresh } : client,
 		organizationIdForDepartment: input.organizationIdForDepartment,
 	});
 	return async (account) => resolver.resolve({ email: account.email });

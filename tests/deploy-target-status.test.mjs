@@ -88,6 +88,56 @@ const noReceipts = { read: () => undefined };
 const kinds = (result) =>
 	result.findings.map((item) => `${item.kind}:${item.owner}`);
 
+test("production sees an active volume Apply without changing deployment history", () => {
+	const sourceSha = "a".repeat(40);
+	const reads = [];
+	const result = targetStatus("production", {
+		api: fakeApi({
+			production: [
+				run(
+					14,
+					"workflow_dispatch | deploy-production | agent-volume-status",
+					"in_progress",
+					null,
+				),
+				run(
+					13,
+					"workflow_dispatch | deploy-production | agent-volume-apply",
+					"queued",
+					null,
+				),
+				run(
+					12,
+					"workflow_dispatch | deploy-production | agent-volume-apply",
+					"completed",
+					"failure",
+				),
+				run(
+					11,
+					"workflow_dispatch | deploy-production | deploy",
+					"completed",
+					"success",
+				),
+			],
+		}),
+		receipts: {
+			read: (id) => {
+				reads.push(id);
+				return JSON.stringify({ passed: true, sourceSha, version: "v0.1.23" });
+			},
+		},
+		now,
+	});
+	assert.equal(result.status, "queued");
+	assert.deepEqual(
+		result.active.map(({ run }) => run),
+		[13],
+	);
+	assert.deepEqual(result.lastWrite, { run: 11, conclusion: "success" });
+	assert.equal(result.deployed.sourceSha, sourceSha);
+	assert.deepEqual(reads, [11]);
+});
+
 test("error codes skip echoed scripts and env listings", () => {
 	const log = [
 		'2026-12-02T05:00:00.1Z \u001b[36;1mthrow new Error("EXECUTOR_SOURCE_COMMIT_MISMATCH")\u001b[0m',
@@ -127,6 +177,11 @@ test("a failed write names its job, step and error code for the releaser", () =>
 	});
 	assert.equal(result.status, "chain-failed");
 	assert.deepEqual(kinds(result), ["chain-failed:releaser"]);
+	// The registration it asks for names the Issue the releaser was sent for.
+	assert.match(
+		result.findings[0].next,
+		/`state\.mjs blocker open deploy-p1 --agent releaser --issue <派单 Issue>`/,
+	);
 	assert.match(
 		result.findings[0].detail,
 		/write \/ apply \/ Apply p1 command」，错误码 PREVIEW_CHILD_TIMEOUT/,
