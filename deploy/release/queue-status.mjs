@@ -31,7 +31,7 @@ export function readQueue(id, api = github, reader = defaultReader()) {
 		}
 	}
 	const result = { run: run.id, attempt: run.run_attempt, target, command: run.display_title.split(" | ").at(-1), status: queueState(run, reasons) };
-	if (result.status === "running" && ["deploy", "rollback", "accept", "destroy"].includes(result.command)) {
+	if (result.status === "running" && ["deploy", "rollback", "accept", "destroy", "agent-volume-apply"].includes(result.command)) {
 		const pages = api(`actions/runs/${id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
 		const jobs = pages.flatMap(page => page.jobs);
 		const writes = jobs.filter(job => target === "production"
@@ -52,6 +52,7 @@ export function readQueue(id, api = github, reader = defaultReader()) {
 }
 
 const WRITE_COMMAND = /\| (deploy|rollback|accept|destroy)$/;
+const AGENT_VOLUME_WRITE = /\| agent-volume-apply$/;
 const ERROR_CODE = /\b(?:DEPLOY|PREVIEW|ACK|MIRROR|RELEASE|EXECUTOR|CACHE)_[A-Z0-9_]{3,}\b/g;
 
 function ghText(path) {
@@ -86,7 +87,8 @@ function targetRuns(target, api) {
 	return runs
 		.filter((run) => run.head_branch === "main")
 		.filter((run) => target === "production" || run.display_title?.startsWith(`deploy-preview | ${target} |`))
-		.filter((run) => WRITE_COMMAND.test(run.display_title ?? ""));
+		.filter((run) => WRITE_COMMAND.test(run.display_title ?? "") ||
+			(target === "production" && run.status !== "completed" && AGENT_VOLUME_WRITE.test(run.display_title ?? "")));
 }
 
 function failureDetail(run, api, logs) {

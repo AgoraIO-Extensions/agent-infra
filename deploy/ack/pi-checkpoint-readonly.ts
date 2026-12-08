@@ -1,9 +1,9 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { X509Certificate } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { openDatabasePortForward } from "./database-port-forward.ts";
 
 export const piCheckpointSqlKey = "pi-checkpoint-readonly.json";
 export const piCheckpointSqlPath = ".secrets/p1/material/" + piCheckpointSqlKey;
@@ -149,45 +149,6 @@ type ReadSql = (
 	values: Record<string, string | number>,
 ) => string;
 
-function openDatabaseTunnel(kubeconfig: string, env: NodeJS.ProcessEnv) {
-	const tunnel = spawn(
-		"kubectl",
-		[
-			"--kubeconfig",
-			kubeconfig,
-			"-n",
-			namespace,
-			"port-forward",
-			"--address=127.0.0.1",
-			"pod/" + podName,
-			":5432",
-		],
-		{ env, stdio: ["ignore", "pipe", "ignore"] },
-	);
-	const lines = createInterface({ input: tunnel.stdout });
-	const closed = new Promise<void>((resolve) =>
-		tunnel.once("close", () => resolve()),
-	);
-	let limit: NodeJS.Timeout;
-	const port = new Promise<number>((resolve, reject) => {
-		const fail = () =>
-			reject(new Error("PI_CHECKPOINT_POD_LOSS_DATABASE_TUNNEL_UNAVAILABLE"));
-		limit = setTimeout(fail, 8000);
-		tunnel.once("error", fail);
-		tunnel.once("close", fail);
-		lines.on("line", (line) => {
-			const match =
-				/^Forwarding from 127\.0\.0\.1:([1-9]\d{0,4}) -> 5432$/u.exec(line);
-			if (match && Number(match[1]) <= 65535) resolve(Number(match[1]));
-		});
-	}).finally(() => {
-		clearTimeout(limit);
-		lines.close();
-		tunnel.stdout.resume();
-	});
-	return { tunnel, port, closed };
-}
-
 export async function previewPiCheckpointSqlReader<T>(
 	kube: Kube,
 	bytes: Buffer,
@@ -264,7 +225,9 @@ export async function previewPiCheckpointSqlReader<T>(
 		};
 	}
 	const original = observe();
-	const { tunnel, port, closed } = openDatabaseTunnel(kubeconfig, env);
+	const { tunnel, port, closed } = openDatabasePortForward(
+		kubeconfig, namespace, podName, env, "PI_CHECKPOINT_POD_LOSS_DATABASE_TUNNEL_UNAVAILABLE",
+	);
 	const verifyTarget = () => {
 		const current = observe();
 		requireDatabaseTarget(
