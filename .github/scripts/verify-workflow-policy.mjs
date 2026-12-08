@@ -8,9 +8,7 @@ import { directoryTlsWorkflow, validateDirectoryTlsWorkflow } from "./ack-direct
 
 import { assemblyEnvironment, assemblyWorkflow, validAssemblyWorkflow } from "./ack-publication-assembly-policy.mjs";
 
-const hciWorkflow = "deploy-agents-anywhere-hci.yml";
-const hciChartWorkflow = "publish-hci-chart.yml";
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", hciWorkflow, "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", hciChartWorkflow, "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -512,42 +510,12 @@ function validateDeployProduction(errors, workflows) {
     errors.push("Deploy production must run only trusted main code on the credential-free deploy runner with OIDC and separate approval");
 }
 
-function validateHciChartPublication(errors, workflow) {
-  const job = workflow?.jobs?.publish;
-  const steps = job?.steps ?? [];
-  const checkout = steps[0];
-  const verify = steps.at(-3);
-  const publish = steps.at(-2);
-  const receipt = steps.at(-1);
-  if (!isDeepStrictEqual(workflow?.on, {workflow_dispatch: {}}) ||
-      !sameObject(workflow?.permissions, {contents: "read"}) ||
-      !sameObject(workflow?.concurrency, {group: "publish-hci-chart", "cancel-in-progress": false}) ||
-      !sameObjectKeys(workflow?.jobs, ["publish"]) ||
-      job?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/publish-hci-chart.yml@refs/heads/main'" ||
-      job?.["runs-on"] !== "ubuntu-24.04" || job?.environment !== undefined ||
-      !sameObject(job?.permissions, {contents: "read", packages: "write"}) ||
-      !checkout?.uses?.startsWith("actions/checkout@") ||
-      !sameObject(checkout.with, {ref: "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": false}) ||
-      !steps[3]?.run?.includes("https://api.github.com/repos/oras-project/oras/releases/assets/290827355") ||
-      !steps[3]?.run?.includes("6cdc692f929100feb08aa8de584d02f7bcc30ec7d88bc2adc2054d782db57c64") ||
-      verify?.run !== "node --test tests/hci-chart.test.mjs tests/hci-chart-publication.test.mjs" ||
-      !sameObject(publish?.env, {GHCR_TOKEN: "${{ github.token }}"}) ||
-      !publish?.run?.includes('node deploy/hci/chart-package.mjs "$RUNNER_TEMP/hci-chart" --publish') ||
-      !receipt?.uses?.startsWith("actions/upload-artifact@") ||
-      receipt.with?.path !== "${{ runner.temp }}/hci-chart/release.json" ||
-      receipt.with?.["if-no-files-found"] !== "error" ||
-      /secrets\./.test(JSON.stringify(workflow))) {
-    errors.push("HCI Chart publication must pin protected main, validate the Chart, and publish only the OCI receipt");
-  }
-}
-
 export function validateWorkflowDocuments(workflows) {
   const errors = [];
   if (Object.keys(workflows).sort().join("\0") !== REQUIRED_WORKFLOWS.join("\0")) {
     errors.push(`Expected workflows: ${REQUIRED_WORKFLOWS.join(", ")}`);
   }
   validatePrAgentModelBindings(errors, workflows);
-  validateHciChartPublication(errors, workflows[hciChartWorkflow]);
   const ci = workflows["ci.yml"];
   if (ci?.name !== "CI" || ci.jobs?.ci?.name !== "CI") {
     errors.push("CI workflow and required check must keep the fixed CI name");
@@ -654,59 +622,6 @@ export function validateWorkflowDocuments(workflows) {
       }
     }
   }
-  const hci = workflows[hciWorkflow];
-  const supplier = hci?.jobs?.supplier;
-  const hciMain = "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected";
-  if (hci?.name !== "Deploy Agents Anywhere HCI" ||
-      hci?.["run-name"] !== "workflow_dispatch | deploy-agents-anywhere-hci | ${{ inputs.command }}" ||
-      !sameObject(hci?.on, {workflow_dispatch: {inputs: {
-        command: {description: "Fixed supplier operation", required: true, type: "choice", options: ["status", "prepare", "plan", "apply", "verify"], default: "status"},
-        candidate: {description: "Reviewed private configuration commit SHA", required: true, type: "string"},
-        candidate_digest: {description: "Approved candidate SHA-256", required: true, type: "string"},
-      }}}) ||
-      !sameObject(hci?.permissions, {}) || hci?.env !== undefined ||
-      !sameObject(hci?.concurrency, {
-        group: "${{ (inputs.command == 'prepare' || inputs.command == 'plan' || inputs.command == 'apply') && 'agents-anywhere-hci-publish' || format('agents-anywhere-hci-read-{0}', github.run_id) }}",
-        "cancel-in-progress": false,
-      }) ||
-      !sameObject(Object.keys(hci?.jobs ?? {}), ["preflight", "supplier"]) ||
-      !sameObject(hci?.jobs?.preflight, {
-        if: hciMain,
-        "runs-on": "ubuntu-24.04",
-        "timeout-minutes": 2,
-        permissions: {actions: "read", contents: "read"},
-        steps: [
-          {name: "Check out the protected preflight", uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-            with: {ref: "${{ github.sha }}", "persist-credentials": false}},
-          {name: "Set up Node", uses: "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
-            with: {"node-version": "24", "package-manager-cache": false}},
-          {name: "Verify the supplier Environment and main-only policy",
-            env: {GITHUB_TOKEN: "${{ github.token }}", HCI_CANDIDATE: "${{ inputs.candidate }}",
-              HCI_CANDIDATE_DIGEST: "${{ inputs.candidate_digest }}"},
-            run: "node deploy/hci/preflight.ts"},
-        ],
-      }) ||
-      !sameObject(supplier, {
-        needs: "preflight",
-        if: hciMain,
-        "runs-on": "agents-anywhere-hci-publish",
-        environment: "agents-anywhere-hci-production",
-        "timeout-minutes": 15,
-        permissions: {contents: "read"},
-        steps: [
-          {name: "Check out the protected executor", uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-            with: {ref: "${{ github.sha }}", "persist-credentials": false}},
-          {name: "Set up Node", uses: "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
-            with: {"node-version": "24", "package-manager-cache": false}},
-          {name: "Run supplier operation",
-            env: {HCI_COMMAND: "${{ inputs.command }}", HCI_CANDIDATE: "${{ inputs.candidate }}",
-              HCI_CANDIDATE_DIGEST: "${{ inputs.candidate_digest }}"},
-            run: 'set -euo pipefail\ntest "$(git rev-parse HEAD)" = "$GITHUB_SHA"\ntest "$(git write-tree)" = "$(git rev-parse \'HEAD^{tree}\')"\ngit diff --quiet HEAD --\nexec node deploy/hci/workflow.ts\n'},
-        ],
-      })) {
-    errors.push("HCI supplier deployment must use the fixed dispatch, write queue, protected main executor and minimum permissions");
-  }
-
   const gates = workflows["pr-gates.yml"];
   const issue = gates?.jobs?.issue;
   if (Object.keys(gates?.jobs ?? {}).join() !== "issue" ||

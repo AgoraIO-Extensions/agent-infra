@@ -28,46 +28,6 @@ test("accepts the complete trusted workflow set", async () => {
   assert.deepEqual(validateWorkflowDocuments(await actualWorkflows()), []);
 });
 
-test("HCI Chart publication refuses unprotected sources, extra credentials and unverified receipts", async () => {
-  const original = await actualWorkflows();
-  for (const mutate of [
-    (w) => { w.on.push = {}; },
-    (w) => { w.jobs.publish.if = "true"; },
-    (w) => { w.jobs.publish.steps[0].with.ref = "latest"; },
-    (w) => { w.jobs.publish.permissions["id-token"] = "write"; },
-    (w) => { w.jobs.publish.steps[3].run = w.jobs.publish.steps[3].run.replace("290827355", "1"); },
-    (w) => { w.jobs.publish.steps.at(-3).run = "true"; },
-    (w) => { w.jobs.publish.steps.at(-2).env.GHCR_TOKEN = "${{ secrets.RELEASE_TOKEN }}"; },
-    (w) => { w.jobs.publish.steps.at(-1).with.path = "${{ runner.temp }}"; },
-  ]) {
-    const workflows = structuredClone(original);
-    mutate(workflows["publish-hci-chart.yml"]);
-    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("HCI Chart publication")));
-  }
-});
-
-test("HCI deployment refuses extra entry points and unprotected execution", async () => {
-  const original = await actualWorkflows();
-  for (const mutate of [
-    (w) => { w.on.push = {}; },
-    (w) => { w.on.workflow_dispatch.inputs.values = {type: "string"}; },
-    (w) => { w.concurrency["cancel-in-progress"] = true; },
-    (w) => { w.jobs.supplier.if = "true"; },
-    (w) => { delete w.jobs.supplier.needs; },
-    (w) => { w.jobs.preflight.steps.at(-1).run = "true"; },
-    (w) => { w.jobs.preflight.steps.at(-1).env.GITHUB_TOKEN = "${{ secrets.ADMIN_TOKEN }}"; },
-    (w) => { w.jobs.preflight.permissions.actions = "write"; },
-    (w) => { w.jobs.supplier.environment = "production"; },
-    (w) => { w.jobs.supplier.permissions["id-token"] = "write"; },
-    (w) => { w.jobs.supplier.steps[0].with.ref = "${{ inputs.candidate }}"; },
-    (w) => { w.jobs.supplier.steps.at(-1).env.SERVICE_AUTH = "${{ secrets.HCI_SERVICE_AUTH }}"; },
-  ]) {
-    const workflows = structuredClone(original);
-    mutate(workflows["deploy-agents-anywhere-hci.yml"]);
-    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("HCI supplier deployment")));
-  }
-});
-
 test("preview builds require main admission, verified SHA, and isolated permissions", async () => {
   const original = await actualWorkflows();
   for (const mutate of [
