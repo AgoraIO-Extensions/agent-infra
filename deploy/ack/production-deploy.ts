@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
-import { createPreflightAttemptStore, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple, type PreflightAttempt } from "./preflight-attempts.ts";
+import { createPreflightAttemptStore, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple, type OriginalReservationSnapshot, type PreflightAttempt } from "./preflight-attempts.ts";
 import { observeClosedOriginalSender, observeOriginalCleanup, observeOriginalMeasurement, reconcileProductionPreflightBatch } from "./production-template-readback.ts";
 import { recordProtectedLegacyCutover } from "./production-preflight-cutover.ts";
 import { applyLegacyRetirement, readLegacyRetirementPlan, type LegacyRetirementPlan } from "./production-preflight-retirement.ts";
@@ -522,6 +522,7 @@ type Context = {
 	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
+	originalPreflightLogs?: Set<string>;
 	lane?: ProductionLane;
 	helmRepository?: string;
 	evaluationInput?: ReturnType<typeof readProductionEvaluationInput>;
@@ -1315,11 +1316,14 @@ function readOriginalPreflightLog(context: Context, namespace: string, name: str
 		"get", "secret", name, "-o", "json", "--show-managed-fields"], { secret: true, maxBuffer: 4 * 1024 * 1024 });
 }
 
-function readClosedOriginalProductionSender(context: Context, tuple: MeasurementTuple, attempt: PreflightAttempt) {
+function readClosedOriginalProductionSender(context: Context, tuple: MeasurementTuple, attempt: PreflightAttempt, ledger: OriginalReservationSnapshot) {
 	try {
 		const revision = originalProductionAuthorization(context);
 		const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
-		return observeClosedOriginalSender(reader, (namespace, name) => readOriginalPreflightLog(context, namespace, name), tuple, attempt, revision);
+		const { failure, log } = observeClosedOriginalSender(reader,
+			(namespace, name) => readOriginalPreflightLog(context, namespace, name), tuple, attempt, revision, ledger);
+		(context.originalPreflightLogs ??= new Set()).add(`${log.namespace}/${log.name}/${log.uid}`);
+		return failure;
 	} catch {
 		// The original sender stays unknown when any of its evidence is unavailable or inconsistent.
 		return undefined;
@@ -1440,7 +1444,7 @@ async function recoverProductionMeasurements(context: Context, tuples: Measureme
 	const result = await reconcileProductionPreflightBatch({
 		appDirectory: context.source, phase: context.phase, reconcileOnly: plan?.preflightReconcileOnly, tuples, store,
 		read: (tuple, attempt, retire) => readOriginalProductionMeasurement(context, tuple, attempt, retire),
-		readClosedSender: (tuple, attempt) => readClosedOriginalProductionSender(context, tuple, attempt),
+		readClosedSender: (tuple, attempt, ledger) => readClosedOriginalProductionSender(context, tuple, attempt, ledger),
 		checkCutover: unverified => verifyProductionPreflightCutover(context, unverified, tuples, store, context.phase, plan?.preflightCutoverSha256),
 	});
 	if (result === "reconcile-only") {
@@ -3264,8 +3268,11 @@ function storeLog(context: Context, prune = true): void {
 			});
 		});
 		logs.sort((a, b) => b.created.localeCompare(a.created) || b.log.localeCompare(a.log));
+		// The paired Apply must be able to recheck the same original protected log.
+		const ordinary = logs.filter(old => !context.originalPreflightLogs?.has(`${old.namespace}/${old.log}/${old.uid}`));
+		const ordinaryLimit = Math.max(0, keptLogs - (logs.length - ordinary.length));
 		let incomplete = false;
-		for (const old of logs.slice(keptLogs)) {
+		for (const old of ordinary.slice(ordinaryLimit)) {
 			const path = `/api/v1/namespaces/${old.namespace}/secrets/${old.log}`;
 			const preconditions = { uid: old.uid, resourceVersion: old.resourceVersion };
 			try {

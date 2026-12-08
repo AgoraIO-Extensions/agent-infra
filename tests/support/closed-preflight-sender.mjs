@@ -66,6 +66,17 @@ export function closedSenderFixture(target, authority = "d".repeat(64)) {
 			},
 		],
 	};
+	const planJob = {
+		id: 40,
+		name: "Plan",
+		status: "completed",
+		conclusion: "success",
+		run_id: native.id,
+		run_attempt: native.run_attempt,
+		head_sha: native.head_sha,
+		started_at: "2026-01-01T09:55:00Z",
+		completed_at: "2026-01-01T09:59:00Z",
+	};
 	const approvalJob = {
 		name: "Approve",
 		status: "completed",
@@ -159,7 +170,7 @@ export function closedSenderFixture(target, authority = "d".repeat(64)) {
 				return { id: 2, path: ".github/workflows/deploy-production.yml" };
 			if (path === "actions/runs/123/attempts/1") return native;
 			if (path === "actions/runs/123/attempts/1/jobs")
-				return { jobs: [approvalJob, job] };
+				return { jobs: [planJob, approvalJob, job] };
 			assert.equal(path, `git/commits/${tool.sourceSha}`);
 			return commit;
 		},
@@ -187,6 +198,7 @@ export function closedSenderFixture(target, authority = "d".repeat(64)) {
 		apply,
 		native,
 		job,
+		planJob,
 		approvalJob,
 		log,
 		commit,

@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { gunzipSync } from "node:zlib";
 import { paseoTemplateBinding, paseoTemplateEvidence } from "./paseo-template.mjs";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
-import type { createPreflightAttemptStore, MeasurementTuple, PreflightAttempt, PreSubmitFailure, SubmissionIdentity } from "./preflight-attempts.ts";
+import type { createPreflightAttemptStore, MeasurementTuple, OriginalReservationSnapshot, PreflightAttempt, PreSubmitFailure, SubmissionIdentity } from "./preflight-attempts.ts";
 import { measurementTupleKey } from "./preflight-attempts.ts";
 import { preflightRuntimePodHash, protectedRuntimeAuthorization, templatePreflightExpectedReply } from "./production-template-measurement.ts";
 import { assertTemplateCapacityComputeInstance } from "./template-capacity-policy.ts";
@@ -62,12 +62,17 @@ const fixedSenderFailure = "ACK_TEMPLATE_PREFLIGHT_FAILED";
 
 function originalApplyStep(jobs: unknown, run: number, attempt: number, source: string) {
 	assert(Array.isArray(jobs), unknown);
-	const apply = jobs.filter(job => job.name === "Apply");
-	assert(apply.length === 1, unknown);
-	const [job] = apply;
-	assert(Number.isSafeInteger(job.id) && job.id > 0 && job.run_id === run && job.run_attempt === attempt &&
-		job.head_sha === source && job.status === "completed" && job.conclusion === "failure" &&
-		Array.isArray(job.steps) && job.steps.every(step => step.status === "completed"), unknown);
+	const jobResult = (name: string, conclusion: string) => {
+		const matches = jobs.filter(job => job.name === name);
+		assert(matches.length === 1, unknown);
+		const [job] = matches;
+		assert(Number.isSafeInteger(job.id) && job.id > 0 && job.run_id === run && job.run_attempt === attempt &&
+			job.head_sha === source && job.status === "completed" && job.conclusion === conclusion, unknown);
+		return job;
+	};
+	const plan = jobResult("Plan", "success");
+	const job = jobResult("Apply", "failure");
+	assert(Array.isArray(job.steps) && job.steps.every(step => step.status === "completed"), unknown);
 	const step = (name: string, conclusion: string) => {
 		const matches = job.steps.filter(item => item.name === name);
 		assert(matches.length === 1 && matches[0].conclusion === conclusion, unknown);
@@ -76,17 +81,19 @@ function originalApplyStep(jobs: unknown, run: number, attempt: number, source: 
 	const download = step("Download trusted executor code", "success");
 	const sending = step("Apply", "failure");
 	const upload = step("Upload apply receipt", "success");
+	const planStarted = Date.parse(plan.started_at);
 	const started = Date.parse(sending.started_at);
 	const ended = Date.parse(sending.completed_at);
-	assert(Date.parse(job.started_at) <= Date.parse(download.completed_at) && Date.parse(download.completed_at) <= started &&
+	assert(planStarted < Date.parse(plan.completed_at) && Date.parse(plan.completed_at) <= Date.parse(job.started_at) &&
+		Date.parse(job.started_at) <= Date.parse(download.completed_at) && Date.parse(download.completed_at) <= started &&
 		started < ended && ended <= Date.parse(upload.started_at) && Date.parse(upload.started_at) <= Date.parse(upload.completed_at) &&
 		Date.parse(upload.completed_at) <= Date.parse(job.completed_at), unknown);
-	return { id: job.id, started, ended };
+	return { id: job.id, planStarted, started, ended };
 }
 
 /** Read only the original protected sender; never use the absence of a receiver as termination evidence. */
 export function observeClosedOriginalSender(reader: ArtifactReader, readLog: ReadProtectedLog, tuple: MeasurementTuple,
-	attempt: PreflightAttempt, authorizationRevision: string): PreSubmitFailure {
+	attempt: PreflightAttempt, authorizationRevision: string, ledger: OriginalReservationSnapshot) {
 	const { origin } = attempt;
 	assert(!attempt.receiverProbe && !attempt.submission && !attempt.preSubmitFailure &&
 		origin.principalRef === "production-direct-oidc" && origin.authorizationRevision === authorizationRevision &&
@@ -104,6 +111,9 @@ export function observeClosedOriginalSender(reader: ArtifactReader, readLog: Rea
 	assert(commit?.sha === origin.tool.sourceSha && commit.tree?.sha === origin.tool.treeSha, unknown);
 	const step = originalApplyStep(jobs ?? reader.json(`actions/runs/${id}/attempts/${runAttempt}/jobs`).jobs,
 		id, runAttempt, origin.tool.sourceSha);
+	// The protected Plan reads this installation's ledger. A replayed snapshot cannot
+	// supply the server-assigned creation time of the Secret that existed at that Plan.
+	assert(ledger.createdAt < step.planStarted, unknown);
 	const applyArtifact = reader.readVerified(id, `deploy-apply-receipt-${origin.attempt}`, "deploy-receipt.json");
 	assert(applyArtifact?.run?.id === id && applyArtifact.run.head_sha === origin.tool.sourceSha &&
 		applyArtifact.run.head_branch === "main" && applyArtifact.run.repository_id === originalPlan.run.repository_id &&
@@ -158,10 +168,14 @@ export function observeClosedOriginalSender(reader: ArtifactReader, readLog: Rea
 	assert(results.length === 1 && closed?.[1] === fixedSenderFailure &&
 		lines.slice(lines.indexOf(result!) + 1).some(line => line.startsWith(`template-preflight: ${tuple.templateId} preflight failed; see `)), unknown);
 	return {
-		authorityRef: "protected-sender-closed",
-		evidenceSha256: createHash("sha256").update(JSON.stringify([measurementTupleKey(tuple), attempt.reservationRef,
-			origin, originalPlan.id, originalPlan.digest, applyArtifact.id, applyArtifact.digest, step.id, metadata.uid,
-			createHash("sha256").update(bytes).digest("hex")])).digest("hex"),
+		failure: {
+			authorityRef: "protected-sender-closed",
+			evidenceSha256: createHash("sha256").update(JSON.stringify([measurementTupleKey(tuple), attempt.reservationRef,
+				ledger.uid, ledger.createdAt, origin, originalPlan.id, originalPlan.digest,
+				applyArtifact.id, applyArtifact.digest, step.id, metadata.uid,
+				createHash("sha256").update(bytes).digest("hex")])).digest("hex"),
+		},
+		log: { namespace, name, uid: metadata.uid as string },
 	};
 
 }
@@ -408,7 +422,7 @@ export async function reconcileProductionPreflightBatch(input: {
 	phase: "plan" | "apply"; reconcileOnly?: boolean; appDirectory: string; tuples: MeasurementTuple[];
 	store: ReturnType<typeof createPreflightAttemptStore>;
 	read: (tuple: MeasurementTuple, attempt: PreflightAttempt, retire: boolean) => Readback;
-	readClosedSender?: (tuple: MeasurementTuple, attempt: PreflightAttempt) => PreSubmitFailure | undefined;
+	readClosedSender?: (tuple: MeasurementTuple, attempt: PreflightAttempt, ledger: OriginalReservationSnapshot) => PreSubmitFailure | undefined;
 	checkCutover: (unverified: MeasurementTuple[]) => Promise<boolean>;
 }): Promise<BatchResult> {
 	const { phase, tuples, store } = input;
@@ -423,7 +437,7 @@ export async function reconcileProductionPreflightBatch(input: {
 		const { attempt } = record;
 		if (input.readClosedSender && !attempt.submission && !attempt.receiverProbe && !attempt.preSubmitFailure) {
 			const cursor = await store.readOriginalReservation(tuple, attempt, ledgerUid);
-			const failure = cursor && input.readClosedSender(tuple, attempt);
+			const failure = cursor && input.readClosedSender(tuple, attempt, cursor);
 			if (!cursor || !failure) {
 				unresolved ??= "original-unknown";
 			} else if (phase === "plan") {

@@ -1285,7 +1285,7 @@ case "$*" in
   *"get secret deploy-log-123-1-apply -o json --show-managed-fields") cat ${JSON.stringify(root)}/closed-sender-log.json ;;
   *"get secret production-preflight-results"*) node -e 'const fs=require("node:fs"),file=process.argv[1];
     const s=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):{metadata:{resourceVersion:"1"}};
-    s.metadata.name="production-preflight-results";s.metadata.uid="fixture-results";s.data??={};
+    s.metadata.name="production-preflight-results";s.metadata.uid??="fixture-results";s.data??={};
     if(process.env.RESULT_CAS_CONFLICT!=="1" || !s.metadata.annotations?.writer)s.data["measurement-attempts.v1.gz"]??="${fixtureLegacyEligibility(
 			...(projectionRetainedMisses === undefined
 				? [freshMeasurement]
@@ -1295,7 +1295,7 @@ case "$*" in
   *"patch secret production-preflight-results"*"--type=json"*)
     while [[ "$1" != "--patch-file" ]]; do shift; done
     node -e 'const fs=require("node:fs"),[patch,file]=process.argv.slice(1);const changes=JSON.parse(fs.readFileSync(patch));const current=JSON.parse(fs.readFileSync(file));
-      if(changes[0].value!=="fixture-results" || changes[1].value!==current.metadata.resourceVersion)process.exit(1);
+      if(changes[0].value!==(current.metadata.uid??"fixture-results") || changes[1].value!==current.metadata.resourceVersion)process.exit(1);
       current.metadata.resourceVersion=String(1+Number(current.metadata.resourceVersion));
       if(process.env.RESULT_CAS_CONFLICT==="1") {
         current.metadata.annotations={writer:"concurrent"};delete current.data["measurement-attempts.v1.gz"];fs.writeFileSync(file,JSON.stringify(current));process.exit(1);
@@ -1350,11 +1350,32 @@ case "$*" in
     esac ;;
   *"auth can-i list secrets -n agent-infra-deploy-logs"*) [[ "$LOG_LIST_ALLOWED" == yes || "$(cat ${JSON.stringify(logState)})" == ready ]] && echo yes || exit 1 ;;
   *"get secrets -l"*) echo "$*" >> ${JSON.stringify(logCalls)}
+    list=${JSON.stringify(join(root, "closed-sender-log-list"))}
+    if [[ -f "$list" ]]; then
+      if [[ "$*" == *"-n agent-infra-deploy-logs "* ]]; then
+        cat "$list"
+        node -e 'const log=require(process.argv[1]); console.log("2026-01-04T00:00:00Z",log.metadata.name,"current-log-uid",1)' ${JSON.stringify(join(root, "log-secret.json"))}
+        if [[ -f ${JSON.stringify(join(root, "closed-sender-log.json"))} ]]; then
+          printf '%s\n' '2026-01-01T10:00:13Z deploy-log-123-1-apply fixture-log-uid 1'
+        fi
+      fi
+      exit 0
+    fi
     case "$*" in
     *"-n agent-infra-deploy-logs "*) printf '%s' '${Array.from({ length: 30 }, (_, i) => `2026-11-02T00:00:00Z deploy-log-${i + 1}-1-plan test-uid 1`).join("\n")}' ;;
     *"-n agent-infra-deployer "*) printf '%s\n' '2026-11-01T00:00:00Z deploy-log-42-2-plan test-uid-42 77' '2026-11-01T00:00:00Z unrelated test-uid-x 88' ${racedLog ? "'2026-10-01T00:00:00Z deploy-log-41-2-plan test-uid-41 3'" : ""} ;;
     esac ;;
-  *"delete --raw"*) echo "$*" >> ${JSON.stringify(logCalls)}; cat >> ${JSON.stringify(logCalls)}; ${racedLog ? '[[ "$*" != *"/deploy-log-42-2-plan "* ]]' : "true"} ;;
+  *"delete --raw"*) echo "$*" >> ${JSON.stringify(logCalls)}; cat >> ${JSON.stringify(logCalls)}
+    list=${JSON.stringify(join(root, "closed-sender-log-list"))}
+    if [[ -f "$list" ]]; then
+      if [[ "$4" == */deploy-log-123-1-apply ]]; then
+        rm ${JSON.stringify(join(root, "closed-sender-log.json"))}
+      else
+        node -e 'const fs=require("node:fs"),[list,name]=process.argv.slice(1);const rows=fs.readFileSync(list,"utf8").split("\\n");fs.writeFileSync(list,rows.filter(row=>row.split(" ")[1]!==name).join("\\n"))' "$list" "\${4##*/}"
+      fi
+      exit $?
+    fi
+    ${racedLog ? '[[ "$*" != *"/deploy-log-42-2-plan "* ]]' : "true"} ;;
   *"get imagecaches"*) printf '%s' '{"items":[{"status":{"phase":"Ready"}},{"status":{"phase":"Creating"}},{}]}' ;;
   *apply*) [[ "$FAIL_LOG_SAVE" != yes ]] || exit 1; cat > ${JSON.stringify(join(root, "log-secret.json"))} ;;
 esac`,
@@ -3949,12 +3970,13 @@ test("a native recovery-only Plan cannot deploy if preflight cache becomes ready
 	);
 });
 
-test("production CLI settles the original reservation in the same approved Apply before continuing to preflight", (t) => {
+function closedSenderRecoveryFixture(t, options = {}) {
 	const h = harness({
 		acceptance: true,
 		preflightReady: false,
 		measurementFails: true,
 		gateReasons: ["migrations-pending"],
+		...options,
 	});
 	t.after(h.cleanup);
 	const tuple = fixtureMeasurementTuple;
@@ -3997,7 +4019,7 @@ test("production CLI settles the original reservation in the same approved Apply
 	}
 	for (const [name, document] of Object.entries({
 		run: evidence.native,
-		jobs: { jobs: [evidence.approvalJob, evidence.job] },
+		jobs: { jobs: [evidence.planJob, evidence.approvalJob, evidence.job] },
 		log: evidence.log,
 		commit: evidence.commit,
 	}))
@@ -4018,10 +4040,18 @@ test("production CLI settles the original reservation in the same approved Apply
 	writeFileSync(
 		join(h.root, "cache.json"),
 		JSON.stringify({
-			metadata: { resourceVersion: "1" },
+			metadata: {
+				resourceVersion: "1",
+				uid: "fixture-results",
+				creationTimestamp: "2025-12-01T00:00:00Z",
+			},
 			data: { [field]: gzipSync(JSON.stringify(state)).toString("base64") },
 		}),
 	);
+	return { h, field, key, attempt };
+}
+
+function planClosedSenderRecovery(h) {
 	assert.equal(
 		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
 		0,
@@ -4030,11 +4060,16 @@ test("production CLI settles the original reservation in the same approved Apply
 	assert.equal(h.receipt().preflightRecheckOriginal, true);
 	assert.equal(h.receipt().preflightReconcileOnly, undefined);
 	const planned = h.uploadAdministratorPlan();
-	const approvals = {
+	return {
 		...deployApply,
 		...planned,
 		PLANNED_REASONS: "migrations-pending",
 	};
+}
+
+test("production CLI settles the original reservation in the same approved Apply before continuing to preflight", (t) => {
+	const { h, field, key, attempt } = closedSenderRecoveryFixture(t);
+	const approvals = planClosedSenderRecovery(h);
 	assert.equal(h.run("apply", approvals), 1, h.receipt().error);
 	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
 	assert.doesNotMatch(
@@ -4065,6 +4100,55 @@ test("production CLI settles the original reservation in the same approved Apply
 		attempt,
 	);
 	assert.equal(result.preSubmitFailure.authorityRef, "protected-sender-closed");
+});
+
+test("production CLI rejects a recreated measurement ledger carrying the same reservation", (t) => {
+	const { h, field } = closedSenderRecoveryFixture(t);
+	const approvals = planClosedSenderRecovery(h);
+	const path = join(h.root, "cache.json");
+	const replacement = h.resultSecret();
+	replacement.metadata.uid = "recreated-ledger";
+	replacement.metadata.creationTimestamp = "2026-01-04T00:00:00Z";
+	writeFileSync(path, JSON.stringify(replacement));
+
+	assert.equal(h.run("apply", { ...approvals, APPROVAL_RESULT: "success" }), 1);
+	assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED/u);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+	assert.ok(!h.calls().includes("deploy.sh prod preflight"));
+	assert.equal(h.resultSecret().data[field], replacement.data[field]);
+});
+
+test("production CLI preserves the original protected log when Plan crosses the 30-log retention boundary", (t) => {
+	const { h } = closedSenderRecoveryFixture(t, { logStorage: true });
+	const list = join(h.root, "closed-sender-log-list");
+	writeFileSync(
+		list,
+		Array.from(
+			{ length: 29 },
+			(_, i) =>
+				`2026-01-02T00:00:00Z deploy-log-${500 + i}-1-plan ordinary-${i} 1\n`,
+		).join(""),
+	);
+	const approvals = planClosedSenderRecovery(h);
+	assert.doesNotMatch(
+		h.logCalls(),
+		/delete --raw [^\n]*deploy-log-123-1-apply/u,
+	);
+	assert.equal(readFileSync(list, "utf8").trim().split("\n").length, 28);
+	assert.ok(existsSync(join(h.root, "closed-sender-log.json")));
+	assert.equal(h.run("apply", { ...approvals, APPROVAL_RESULT: "success" }), 1);
+	assert.match(
+		h.receipt().error,
+		/DEPLOY_STEP_FAILED: template preflight failed/u,
+	);
+	assert.ok(h.calls().includes("deploy.sh prod preflight"));
+	assert.equal(
+		h.kubeCalls().match(/patch secret production-preflight-results/g)?.length,
+		1,
+	);
 });
 
 test("Apply rejects a different executor tree in the verified native Plan before preflight", (t) => {

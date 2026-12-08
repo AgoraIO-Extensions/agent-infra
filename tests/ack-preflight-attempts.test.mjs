@@ -398,7 +398,12 @@ test("the fixed Pod projects an original cancelled operation without its submit 
 function secret() {
 	const name = "production-preflight-results";
 	const object = {
-		metadata: { name, uid: "secret-1", resourceVersion: "13" },
+		metadata: {
+			name,
+			uid: "secret-1",
+			resourceVersion: "13",
+			creationTimestamp: "2025-12-01T00:00:00Z",
+		},
 		data: {},
 	};
 	let conflictNextPatch = false;
@@ -505,18 +510,19 @@ async function closureCase(scenario) {
 			tuples: [target],
 			store,
 			read: () => ({}),
-			readClosedSender: (tuple, saved) => {
+			readClosedSender: (tuple, saved, snapshot) => {
 				try {
-					const proof = observeClosedOriginalSender(
+					const { failure } = observeClosedOriginalSender(
 						reader,
 						readLog,
 						tuple,
 						saved,
 						authorization,
+						snapshot,
 					);
 					if (scenario === "replaced ledger" && phase === "apply")
 						ledger.replaceLedger();
-					return proof;
+					return failure;
 				} catch {
 					return undefined;
 				}
