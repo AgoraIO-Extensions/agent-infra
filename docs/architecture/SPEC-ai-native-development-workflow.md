@@ -879,7 +879,9 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
    版本引用绑定。记录任务的创建者、目标和有效候选摘要，状态推进与配置漂移分别校验。
 3. 创建后回读 `created` 状态下的任务绑定与有效配置，再发送 dryrun。预检会产生状态 `dryrun-running`
    和供应方预检记录。Portal 的 commit 遇到 `dryrun-successful` 会复用已有预检。客户端必须先读到该状态，
-   核实预检结果及差异符合计划，再提交。apply 在同一排他窗口重验身份、目标、Portal 登记、私有候选、
+   核实预检结果及差异符合计划，再提交。按[工程 Spec §21.2.2](SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)
+   从原 task 快照及已批准的 Chart 来源核验各阶段元数据，并与预检结果一同持久绑定。
+   apply 在同一排他窗口重验身份、目标、Portal 登记、私有候选、
    原生配置、Helm revision、Chart/镜像、同源发布回执、材料及任务和预检结果。任务变为 `modified`、
    作者/配置/目标变动、候选漂移、预检失败，或无法取得相同证据时拒绝提交。
 4. 提交前持久记录对原 task 的提交意图。响应断开、超时、runner 重启或结果不明时，查询原 task 和现场

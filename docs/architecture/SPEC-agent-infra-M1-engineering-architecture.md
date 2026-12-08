@@ -6031,14 +6031,31 @@ release 并列部署独立 Adapter，保留原生 API、OIDC、PostgreSQL、Redi
   进入 Portal 持久化、日志和详情响应之前已移除凭据，包含 Secret 与 diff 中的历史值。CI 侧脱敏不能替代
   上游保护。任何一段缺少获准路径的证据即暂停 Portal 候选。
 - **兼容与写入范围。** 对 Kubernetes 1.16.14 检查渲染清单及实际 discovery/准入，包括旧版 Ingress、
-  PodDisruptionBudget 与现有 Kong CRD。首次计划将完整候选清单与当前原生 release 对照。只允许新增
-  已批准的 Adapter Workload、Service 和具名材料，以及在原免 OIDC 验证的 Ingress 追加获准的 Adapter 路由。
-  原路由、其余原生对象、已有卷及原生 API、PostgreSQL、Redis 的完整 Pod 模板须保持一致。
+  PodDisruptionBudget 与现有 Kong CRD。首次计划将完整候选清单与当前原生 release 对照。业务差异仅限
+  新增已批准的 Adapter Workload、Service 和具名材料，以及在原免 OIDC 验证的 Ingress 追加获准的
+  Adapter 路由。原路由、原生对象的业务字段、已有卷及原生 API、PostgreSQL、Redis 的完整 Pod 模板
+  须保持一致。
   以原生基线 Chart 0.2.5 / revision 23 确认原生对象标签和 API checksum 的渲染兼容性，预检仍以实际
-  release 为准。原生 API 的 checksum 继续随实际 ConfigMap 和 Secret 渲染内容计算，Chart 发布版本变化
-  不得改变原生渲染。以无凭据 fixture 验证开关 Adapter 时两个 checksum 均保持稳定，原生配置或秘密变化时
-  对应 checksum 随之变化。
-  完整差异检查不得忽略原生对象字段，不接受固定 checksum、覆盖内置 checksum 的重复 YAML 键或原生滚动例外。
+  release 为准。原生 API 的 checksum 继续随实际 ConfigMap 和 Secret 渲染内容计算。Chart 制品版本、
+  Demeter 在渲染前覆盖的 Helm Chart version 和 appVersion 均不得改变原生渲染。
+  以无凭据 fixture 验证开关 Adapter 时两个 checksum 均保持稳定，原生配置或秘密变化时对应 checksum
+  随之变化。固定 checksum、重复 YAML 键或原生 Pod 滚动均拒绝。
+- **升级溯源元数据。** 按 DevPlat `v2.7.15`（`0aa97388c4c50cce61bbc947a0974d1e6a7c8473`）
+  的固定路径升级现有 release。核对经过 Demeter 后渲染和容量保留的 `manifests`，以及再经 Helm visitor
+  处理的目标对象和对应 `diff`、`updates`。原生对象只允许以下顶层 `metadata.annotations`
+  随批准的发布阶段补入或更新。历史侧仍与回读的 Helm 基线完整核对。
+  - `app.agoralab.co/appsuite` 和 `app.agoralab.co/cluster` 必须等于原任务绑定的 Demeter AppSuite
+    和目标集群。两项由 Demeter 后渲染器写入。
+  - `meta.helm.sh/release-name` 和 `meta.helm.sh/release-namespace` 必须等于固定 Helm release
+    和 namespace。保留现有 Helm 归属。两项由 Helm 归属 visitor 写入。
+  - `meta.helm.sh/release-version` 必须等于有效 Helm Chart version。
+    `meta.helm.sh/release-appversion` 和 `meta.helm.sh/release-appVersion` 必须同时等于有效 appVersion。
+    三项由 Helm 版本 visitor 写入。有效版本采用原 Portal task 快照非空的 `release_version`、
+    `app_version`，空字段沿用已核验包中的 Chart 元数据。Helm release 保存覆盖后的 Chart 元数据，
+    预检和提交回读按原 task 导出的有效版本校验。另行校验制品包版本 0.2.8、不可变来源及 Helm revision。
+  完整比较其余字段。以实际原生副本数核对容量保留结果。标准 Helm visitor 写入的
+  `app.kubernetes.io/managed-by` 须保持现有 `Helm` 值。后渲染器设置或删除 Pod placement 后，
+  Pod 模板仍须完全一致。额外登记注解、归属漂移或未知字段若引入其他差异，均拒绝候选。
   共享 namespace 中，顶层 create 不能由 `resourceNames` 限名。Helm Secret history 涉及按标签查询及创建动态
   revision Secret，能写 Pod 模板的
   身份可以间接接触同 namespace 可挂载的 Secret、PVC 和 ServiceAccount。实际权限须基于所选执行身份和
