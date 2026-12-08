@@ -746,12 +746,8 @@ test("wake-ups are queued through codex on the Desktop control socket", () =>
 test("prompt submit and stop hooks inject unread notices once", async () =>
 	withDir(async (dir) => {
 		const cwd = process.cwd();
-		const woken = [];
 		const hook = (payload) =>
-			handle(
-				{ session_id: ACTIVE, cwd, ...payload },
-				{ dir, rules: () => "", wake: (...args) => woken.push(args) > 0 },
-			);
+			handle({ session_id: ACTIVE, cwd, ...payload }, { dir, rules: () => "" });
 		addNotice(
 			ACTIVE,
 			{
@@ -770,21 +766,29 @@ test("prompt submit and stop hooks inject unread notices once", async () =>
 			{ key: "disk", state: "low", text: "磁盘：剩余 31 GiB。" },
 			{ dir, now },
 		);
-		// A repeated Stop does not ask again; it queues one wake-up instead.
+		// A repeated Stop does not ask again for its own checks, but injects a
+		// notice that arrived during the extra round.
+		const again = await hook({
+			hook_event_name: "Stop",
+			stop_hook_active: true,
+		});
+		assert.equal(again.decision, "block");
+		assert.match(again.reason, /磁盘：剩余 31 GiB/);
 		assert.equal(
 			await hook({ hook_event_name: "Stop", stop_hook_active: true }),
 			null,
 		);
-		assert.deepEqual(
-			woken.map(([session]) => session),
-			[ACTIVE],
+		addNotice(
+			ACTIVE,
+			{ key: "disk", state: "low", text: "磁盘：剩余 30 GiB。" },
+			{ dir, now },
 		);
 		const stop = await hook({
 			hook_event_name: "Stop",
 			stop_hook_active: false,
 		});
 		assert.equal(stop.decision, "block");
-		assert.match(stop.reason, /磁盘：剩余 31 GiB/);
+		assert.match(stop.reason, /磁盘：剩余 30 GiB/);
 		assert.equal(
 			await hook({ hook_event_name: "Stop", stop_hook_active: false }),
 			null,

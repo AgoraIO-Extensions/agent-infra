@@ -698,6 +698,35 @@ export function codexQueue({
 	};
 }
 
+// codexQueued() reads the Codex Desktop queue read-only and tells whether a
+// notice wake-up still waits in a thread: true or false, or null when the
+// queue cannot be read (no database, a Node without node:sqlite, a changed
+// schema). The CLI can only add to the queue, so this is the one place that
+// sees what is still in it; nothing here writes it.
+export function codexQueued({ home = codexHome() } = {}) {
+	const path = join(home, "queue_1.sqlite");
+	return (session) => {
+		const sqlite = process.getBuiltinModule?.("node:sqlite");
+		if (!sqlite || !existsSync(path)) return null;
+		let db;
+		try {
+			db = new sqlite.DatabaseSync(path, { readOnly: true, timeout: 1_000 });
+			return db
+				.prepare("SELECT payload_json FROM queued_items WHERE thread_id = ?")
+				.all(session)
+				.some((row) =>
+					String(
+						JSON.parse(row.payload_json)?.UserInput?.content?.[0]?.text ?? "",
+					).startsWith(NOTICE_WAKE_PREFIX),
+				);
+		} catch {
+			return null;
+		} finally {
+			db?.close();
+		}
+	};
+}
+
 // A human-* blocker is a person's task: who does what, and why no Agent can.
 export function validAsk(ask) {
 	const who = String(ask?.who ?? "").trim();
@@ -758,18 +787,34 @@ export function peekNotices(
 
 // takeNotices() hands a session its unread notices once. It leaves a queued
 // wake-up marked: the wake-up is still in the Codex queue until consumeWake()
-// sees it start a turn.
+// sees it start a turn. A Stop hook that lets the turn end passes `ending`:
+// with nothing left to inject, the session is marked stopped under the same
+// lock that notices are written under, so a notice written after it wakes the
+// session instead of waiting for a Stop that will not come. Any other call
+// is made in a running turn and clears that mark.
 export function takeNotices(
 	session,
-	{ dir = stateDir(), now = new Date() } = {},
+	{ dir = stateDir(), now = new Date(), ending = false } = {},
 ) {
 	const path = noticePath(dir, session);
-	if (!existsSync(path)) return [];
+	const stopped = stopPath(dir, session);
+	ensureDir(dir);
 	return withLock(dir, `notices-${session}`, () => {
 		const notices = readJson(path, []);
 		if (notices.length > 0) writeAtomic(path, "[]\n");
-		return notices.filter(current(now));
+		const unread = notices.filter(current(now));
+		if (ending && unread.length === 0) {
+			ensureDir(join(dir, "notice-stops"));
+			writeAtomic(stopped, `${JSON.stringify({ at: utcNow(now) })}\n`);
+		} else rmSync(stopped, { force: true });
+		return unread;
 	});
+}
+
+// The stopped mark of a session whose last Stop hook let its turn end.
+function stopPath(dir, session) {
+	noticePath(dir, session);
+	return join(dir, "notice-stops", `${session}.json`);
 }
 
 // Wake-up markers live apart from notice files, so no session ID can name
@@ -779,10 +824,13 @@ function wakePath(dir, session) {
 	return join(dir, "notice-wakes", `${session}.json`);
 }
 
-// A wake-up stays marked "queued" until it starts a turn, however long that
-// takes, so a thread never holds two. Only a "sending" marker older than
-// this (the process died while `codex queue` ran, which times out sooner)
-// counts as lost.
+// A wake-up stays marked until it starts a turn, so a thread never holds two.
+// Codex's queue says whether a marked wake-up still waits: one that left it
+// unconsumed (the user removed it in Codex Desktop) frees the thread for the
+// next, and a send that exited after `codex queue` added its wake-up counts
+// as queued. A "sending" marker younger than this belongs to a send that may
+// still run (`codex queue` times out sooner). When the queue cannot be read,
+// no marker is replaced.
 const WAKE_SEND_STALE_MINUTES = 5;
 
 // The wake-up carries no notice text: the hook injects the notices current at
@@ -808,17 +856,40 @@ export function consumeWake(session, { dir = stateDir() } = {}) {
 // marker that a consumed wake-up removed or a later send replaced stays.
 export function queueWake(
 	session,
-	{ dir = stateDir(), now = new Date(), send = codexQueue(), unread = 1 } = {},
+	{
+		dir = stateDir(),
+		now = new Date(),
+		send = codexQueue(),
+		queued = codexQueued(),
+		unread = 1,
+	} = {},
 ) {
 	const path = wakePath(dir, session);
 	const token = randomUUID();
 	const pending = withLock(dir, `notices-${session}`, () => {
 		const marker = readJson(path, null);
-		const lost =
-			marker?.state === "sending" &&
-			now.getTime() - Date.parse(marker.at ?? "") >=
-				WAKE_SEND_STALE_MINUTES * 60_000;
-		if (marker && !lost) return marker.state;
+		if (marker) {
+			const sending = marker.state === "sending";
+			if (
+				sending &&
+				now.getTime() - Date.parse(marker.at ?? "") <
+					WAKE_SEND_STALE_MINUTES * 60_000
+			)
+				return "另一条通知正在排唤醒";
+			const waiting = queued(session);
+			if (waiting === true) {
+				if (sending)
+					writeAtomic(
+						path,
+						`${JSON.stringify({ ...marker, state: "queued" })}\n`,
+					);
+				return "已排过唤醒，等它开始一个回合";
+			}
+			if (waiting !== false)
+				return sending
+					? "读不到 Codex 队列，无法确认上一次排唤醒的结果，不再排第二条"
+					: "已排过唤醒，等它开始一个回合";
+		}
 		ensureDir(join(dir, "notice-wakes"));
 		writeAtomic(
 			path,
@@ -826,14 +897,7 @@ export function queueWake(
 		);
 		return null;
 	});
-	if (pending)
-		return {
-			woke: false,
-			reason:
-				pending === "queued"
-					? "已排过唤醒，等它开始一个回合"
-					: "另一条通知正在排唤醒",
-		};
+	if (pending) return { woke: false, reason: pending };
 	const outcome = send(session, noticeWake(unread));
 	withLock(dir, `notices-${session}`, () => {
 		const marker = readJson(path, null);
@@ -848,17 +912,22 @@ export function queueWake(
 }
 
 // wakeForNotices() wakes a stopped owner for a new notice. A session running
-// a turn gets none: its Stop hook injects the notice. Archived or missing
-// threads and non-Codex sessions get none either: nothing would run them, and
-// the notice waits for their next owner.
-function wakeForNotices(session, { dir, now, send, status, inTurn, unread }) {
+// a turn gets none: its Stop hook injects the notice. A session whose last
+// Stop hook let the turn end is stopped, even while its rollout has not yet
+// recorded the turn's end. Archived or missing threads and non-Codex sessions
+// get none either: nothing would run them, and the notice waits for their
+// next owner.
+function wakeForNotices(
+	session,
+	{ dir, now, send, queued, status, inTurn, unread },
+) {
 	if (!UUID.test(session)) return { woke: false, reason: "不是 Codex 会话" };
 	const state = status(session);
 	if (!["active", "idle"].includes(state))
 		return { woke: false, reason: `会话已归档或找不到（${state}）` };
-	if (inTurn(session))
+	if (!existsSync(stopPath(dir, session)) && inTurn(session))
 		return { woke: false, reason: "会话正在跑回合，回合结束时由 hook 注入" };
-	return queueWake(session, { dir, now, send, unread });
+	return queueWake(session, { dir, now, send, queued, unread });
 }
 
 // userAsks() lists the open person's tasks for the user that wait on Issues
@@ -892,6 +961,7 @@ export function notifyOwner(
 		dir = stateDir(),
 		now = new Date(),
 		send = codexQueue(),
+		queued = codexQueued(),
 		status = (id) =>
 			sessionStatus(id, markBlocked(codexSessions(codexHome()), [id]), now),
 		inTurn = (id) => {
@@ -945,7 +1015,15 @@ export function notifyOwner(
 	return {
 		delivered: "notice",
 		session: target,
-		...wakeForNotices(target, { dir, now, send, status, inTurn, unread }),
+		...wakeForNotices(target, {
+			dir,
+			now,
+			send,
+			queued,
+			status,
+			inTurn,
+			unread,
+		}),
 	};
 }
 
