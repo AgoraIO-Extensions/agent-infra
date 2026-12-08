@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	checkTakeover,
+	readIssues,
 	splitTakeovers,
 	TAKEOVER_GRACE_MINUTES,
 } from "../scripts/dev-agents/patrol.mjs";
@@ -19,7 +22,12 @@ import {
 	KEEPER,
 	OTHER,
 	OWNER,
+	provenance,
 } from "./dev-agents-patrol-harness.mjs";
+
+const PATROL = fileURLToPath(
+	new URL("../scripts/dev-agents/patrol.mjs", import.meta.url),
+);
 
 test("an Issue routes to its §5.3 claimed session, while a session that still works keeps an Issue claimed by a lost one", async () => {
 	const recent = Date.now() - HOUR;
@@ -410,4 +418,179 @@ test("the heartbeat opens a listed takeover only after a fresh check, and a clai
 		claims: new Map([[210, { open: true, claim: GONE, complete: true }]]),
 	});
 	assert.deepEqual(Object.keys(whole.ready), [GONE]);
+});
+
+test("a takeover keeps waiting when GitHub answers without the Issue author's identity", async () => {
+	const run = harness();
+	const at = "2026-11-30T00:00:00Z";
+	const now = new Date("2026-12-01T00:00:00Z");
+	// GONE's Issue #210 was handed to OWNER by its author, from an account the
+	// token sees as NONE: only the author's id authorizes the handoff.
+	const handoff = {
+		body: `<!-- agent-claim:start -->\nClaimed-By-Session: ${OWNER}\nHandoff-From: ${GONE}\n<!-- agent-claim:end -->`,
+		author_association: "NONE",
+		user: { type: "User", id: 7 },
+		created_at: at,
+		updated_at: at,
+	};
+	const answer = (author) => ({
+		data: {
+			repository: {
+				i210: {
+					number: 210,
+					state: "OPEN",
+					body: provenance(GONE),
+					createdAt: at,
+					author,
+					comments: { totalCount: 1 },
+				},
+			},
+		},
+	});
+	let graphql = answer({ __typename: "User", databaseId: 7 });
+	const github = {
+		issues: (numbers, options) =>
+			readIssues(numbers, {
+				run: (args) => {
+					if (args[1] !== "graphql") return JSON.stringify([[handoff]]);
+					if (!graphql.errors) return JSON.stringify(graphql);
+					// gh exits non-zero on a GraphQL error and still prints the answer.
+					const error = new Error("gh: Something went wrong");
+					error.stdout = Buffer.from(JSON.stringify(graphql));
+					throw error;
+				},
+				dir: run.dir,
+				...options,
+			}),
+	};
+	const path = join(run.dir, "patrol", "takeover.json");
+	const list = () => {
+		mkdirSync(join(run.dir, "patrol"), { recursive: true });
+		writeFileSync(
+			path,
+			JSON.stringify({
+				[GONE]: {
+					listedAt: at,
+					reason: "archived",
+					issues: [210],
+					prompt: "接替",
+				},
+			}),
+		);
+	};
+	try {
+		// The whole answer: the handoff counts, so the request is refused.
+		list();
+		assert.equal(
+			(await checkTakeover(GONE, { dir: run.dir, github, now })).ok,
+			false,
+		);
+		// The author field failed: the handoff cannot be authorized, so the
+		// read is not complete and the request goes back to waiting instead of
+		// passing on GONE's older claim.
+		list();
+		graphql = {
+			...answer(null),
+			errors: [
+				{
+					path: ["repository", "i210", "author"],
+					message: "Something went wrong",
+				},
+			],
+		};
+		const partial = await checkTakeover(GONE, { dir: run.dir, github, now });
+		assert.equal(partial.ok, false);
+		assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), {});
+		assert.deepEqual(
+			Object.keys(
+				JSON.parse(
+					readFileSync(
+						join(run.dir, "patrol", "takeover-waiting.json"),
+						"utf8",
+					),
+				),
+			),
+			[GONE],
+		);
+	} finally {
+		run.close();
+	}
+});
+
+test("--takeover-check prints the request it confirmed, so the heartbeat opens that one and not the one it read before", async () => {
+	const start = Date.now() - 2 * HOUR;
+	const minutes = (n) => new Date(start + n * 60_000);
+	const world = {
+		sessions: {
+			[GONE]: { mtimeMs: start - HOUR, archived: true },
+			[OWNER]: { mtimeMs: Date.now() },
+		},
+		issues: { 210: issue(GONE), 211: issue(GONE) },
+	};
+	const run = harness(world);
+	try {
+		run.state("own", "210", "--session", GONE);
+		run.state("own", "211", "--session", GONE);
+		await run.round(minutes(0));
+		await run.round(minutes(31));
+		// The heartbeat reads this request from takeover.json.
+		const read = run.takeover()[GONE];
+		assert.deepEqual(read.issues, [210, 211]);
+		assert.match(read.prompt, /#211/);
+		// The user's session then takes #211 over, and another round updates
+		// the request under the same key.
+		world.issues[211] = issue(GONE, OWNER);
+		run.state("own", "211", "--session", OWNER, "--force");
+		await run.round(minutes(46));
+		const current = run.takeover()[GONE];
+		assert.deepEqual(current.issues, [210]);
+		assert.doesNotMatch(current.prompt, /#211/);
+		// The check reads #210 through gh (a fake that answers it as GONE's)
+		// and prints the request it confirmed as one JSON line.
+		const bin = join(run.dir, "bin");
+		const answer = join(run.dir, "graphql.json");
+		mkdirSync(bin);
+		writeFileSync(
+			answer,
+			JSON.stringify({
+				data: {
+					repository: {
+						i210: {
+							number: 210,
+							state: "OPEN",
+							body: provenance(GONE),
+							createdAt: "2026-01-01T00:00:00Z",
+							author: { __typename: "User", databaseId: 7 },
+							comments: { totalCount: 0 },
+						},
+					},
+				},
+			}),
+		);
+		writeFileSync(
+			join(bin, "gh"),
+			`#!/bin/sh\nif [ "$2" = graphql ]; then cat '${answer}'; else echo '[[]]'; fi\n`,
+		);
+		chmodSync(join(bin, "gh"), 0o755);
+		const output = execFileSync(
+			process.execPath,
+			[PATROL, "--takeover-check", GONE],
+			{
+				encoding: "utf8",
+				env: {
+					...process.env,
+					PATH: `${bin}:${process.env.PATH}`,
+					DEV_AGENTS_STATE_DIR: run.dir,
+				},
+			},
+		);
+		const lines = output.trim().split("\n");
+		assert.equal(lines.length, 1);
+		assert.deepEqual(JSON.parse(lines[0]), {
+			prompt: current.prompt,
+			issues: [210],
+		});
+	} finally {
+		run.close();
+	}
 });

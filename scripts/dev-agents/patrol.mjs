@@ -1211,8 +1211,10 @@ export function markTakeover(
 // listed request: it reads the claims (without the comment cache) and the
 // local ownership of the request's Issues again. Only a request that still
 // gives every Issue to the lost session, with no claim in the last
-// TAKEOVER_GRACE_MINUTES, may be opened; otherwise, or when the read fails,
-// it goes back to takeover-waiting.json for the next patrol round.
+// TAKEOVER_GRACE_MINUTES, may be opened, with the prompt returned here (the
+// request may have changed since the heartbeat read takeover.json); otherwise,
+// or when the read fails, it goes back to takeover-waiting.json for the next
+// patrol round.
 export async function checkTakeover(
 	session,
 	{ dir = stateDir(), github = null, now = new Date() } = {},
@@ -1242,7 +1244,8 @@ export async function checkTakeover(
 			now,
 			recheck,
 		);
-		if (ready[session]) return { ok: true, issues: request.issues };
+		if (ready[session])
+			return { ok: true, issues: request.issues, prompt: request.prompt };
 		delete requests[session];
 		writeJson(path, requests);
 		writeJson(waitingPath, {
@@ -1394,7 +1397,7 @@ export function readIssues(
 			issues.set(item.number, {
 				open,
 				issue: {
-					body: item.body ?? "",
+					body: item.body,
 					created_at: item.createdAt,
 					user: { type: item.author?.__typename, id: item.author?.databaseId },
 				},
@@ -1416,7 +1419,7 @@ function issueBatch(numbers, run) {
 	const fields = numbers
 		.map(
 			(number) =>
-				`i${number}:issueOrPullRequest(number:${number}){... on Issue{number state body createdAt author{__typename ... on User{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
+				`i${number}:issueOrPullRequest(number:${number}){... on Issue{number state body createdAt author{__typename ... on User{databaseId} ... on Bot{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
 		)
 		.join(" ");
 	let output;
@@ -1598,9 +1601,17 @@ export function issueClaims(issues) {
 			const { current, claimedAt } = item.issue
 				? resolveIssueClaimDiagnostics(item.issue, item.comments)
 				: { current: null, claimedAt: null };
-			// Only a read with the Issue body and its claim comments settles the
-			// claim; an open state alone does not.
-			const complete = !!item.issue && Array.isArray(item.comments);
+			// Only a read with the Issue body, its author's type and id, and its
+			// claim comments settles the claim; an open state alone does not.
+			// Without the author's id a handoff the author posted is not
+			// authorized, so an older claim would look current.
+			const author = item.issue?.user;
+			const complete =
+				typeof item.issue?.body === "string" &&
+				typeof author?.type === "string" &&
+				Number.isSafeInteger(author.id) &&
+				author.id > 0 &&
+				Array.isArray(item.comments);
 			return [number, { open: item.open, claim: current, claimedAt, complete }];
 		}),
 	);
@@ -1934,7 +1945,7 @@ const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] 
   --wake     卡点解除后用 \`codex queue --resume\` 唤醒在等它的负责会话，每次解除只唤醒一次；\`CODEX_BIN\` 可指定 codex 路径。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
   --dry-run  只输出发现和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求。
-  --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 才开，否则请求退回等待。
+  --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 时输出一行 JSON（prompt、issues），只用其中的 prompt 开对话，否则请求退回等待。
   --takeover-done  记录已为 patrol/takeover.json 中的失效会话开出接替对话。`;
 
 export async function main(argv = process.argv.slice(2), out = console.log) {
@@ -1949,9 +1960,11 @@ export async function main(argv = process.argv.slice(2), out = console.log) {
 	const check = argv.indexOf("--takeover-check");
 	if (check >= 0) {
 		const result = await checkTakeover(argv[check + 1]);
+		// The heartbeat opens the thread with this prompt, the one just
+		// confirmed, never with one it read from takeover.json earlier.
 		out(
 			result.ok
-				? `可以开出：会话 ${argv[check + 1]} 的接替请求（${issueList(result.issues)}）`
+				? JSON.stringify({ prompt: result.prompt, issues: result.issues })
 				: `不开出：${result.reason}`,
 		);
 		return result.ok ? 0 : 1;
