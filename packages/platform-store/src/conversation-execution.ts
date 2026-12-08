@@ -67,6 +67,7 @@ import {
 	type WecomAuthorityV1,
 } from "@agent-infra/platform-core";
 import { readCurrentTaskApiUseGrantV1 } from "./application-task-authorization.js";
+import { stageArchiveRecovery } from "./conversation-archive-recovery.js";
 import {
 	lockConversation as lockDispatchConversation,
 	lockExecution as lockDispatchExecution,
@@ -368,6 +369,7 @@ function validateNativeAdmissionPlan(
 import type { RelayDirectoryReader } from "./personal-relay-selection.js";
 
 export interface PostgresConversationExecutionOptionsV1 {
+	readonly archiveRecoveryWriteEnabled?: boolean;
 	readonly relayDirectory?: RelayDirectoryReader;
 	readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
@@ -394,6 +396,7 @@ export class PostgresConversationExecutionTransactionV1
 		| SessionSandboxReserveConfigurationV1
 		| undefined;
 	readonly #evaluationPolicy: EvaluationCurrentPolicyReaderV1 | undefined;
+	readonly #archiveRecoveryWriteEnabled: boolean;
 	readonly #client: ReturnType<typeof postgres> | undefined;
 	#activeSessionRecoveryWrites = 0;
 	readonly #existingTransaction: Transaction | undefined;
@@ -423,6 +426,9 @@ export class PostgresConversationExecutionTransactionV1
 					readonly signal?: AbortSignal;
 			  },
 	) {
+		this.#archiveRecoveryWriteEnabled =
+			!("transaction" in options) &&
+			options.archiveRecoveryWriteEnabled !== false;
 		this.#relayDirectory = options.relayDirectory;
 		this.#confirmSavedPersonalRelayKey = options.confirmSavedPersonalRelayKey;
 		this.#workspaceCheckpointProfile = options.workspaceCheckpointProfile;
@@ -1220,6 +1226,32 @@ export class PostgresConversationExecutionTransactionV1
 		}
 	}
 
+	async requestArchiveRecovery(
+		request: Parameters<
+			NonNullable<
+				ConversationExecutionTransactionPortV1["requestArchiveRecovery"]
+			>
+		>[0],
+		revalidateRead: Parameters<
+			NonNullable<
+				ConversationExecutionTransactionPortV1["requestArchiveRecovery"]
+			>
+		>[1],
+	) {
+		return this.#transaction((transaction) =>
+			stageArchiveRecovery(
+				transaction,
+				request.query,
+				parseAuthority(request.authority),
+				this.#archiveRecoveryWriteEnabled,
+				async () => {
+					const current = await revalidateRead();
+					return current && parseAuthority(current);
+				},
+			),
+		);
+	}
+
 	async requestMetadataRecovery(
 		request: Parameters<
 			ConversationExecutionTransactionPortV1["requestMetadataRecovery"]
@@ -1258,6 +1290,12 @@ export class PostgresConversationExecutionTransactionV1
 					and o.payload->>'sessionGeneration' = ${String(conversation.sessionGeneration)}
 					and o.payload->>'turnId' = e.turn_id and e.delivery_fence > 0 and e.last_runtime_cursor is not null
 					and e.status in ('completed', 'failed', 'cancelled')
+					and exists (
+						select 1 from platform.conversation_events terminal
+						where terminal.execution_id=e.execution_id and terminal.conversation_id=e.conversation_id
+							and terminal.source='runtime' and terminal.event_type='execution.status'
+							and terminal.event_payload->>'status'=e.status::text and terminal.runtime_cursor is not null
+					)
 					and (o.status in ('succeeded', 'failed') or o.payload ? 'metadataRecovery')
 					and not coalesce((select ar.details->'archive'->>'status' from platform.audit_events ar
 					 where ar.target_type='execution' and ar.target_id=e.execution_id and ar.action='conversation.archive.observed' and ar.id >= ('conversation.archive:' || e.execution_id || ':') and ar.id < ('conversation.archive:' || e.execution_id || ':~')

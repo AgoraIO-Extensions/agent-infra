@@ -1,6 +1,7 @@
 import {
 	createDirectoryOrganizationResolverV1,
 	type DirectoryOrganizationResolverOptionsV1,
+	type DirectorySnapshot,
 	requireCurrentSnapshot,
 	resolveActiveMemberByEmail,
 } from "@agent-infra/enterprise-directory";
@@ -16,6 +17,9 @@ import { resolveEmployeePrincipal } from "./ldap-principal.js";
 
 export interface WecomEmployeeConfiguration
 	extends DirectoryOrganizationResolverOptionsV1 {
+	readonly snapshot: DirectoryOrganizationResolverOptionsV1["snapshot"] & {
+		loadFresh?(now?: number): Promise<DirectorySnapshot>;
+	};
 	/** Deployment authenticates the scoped WeCom sender and converts it to a member of this source. */
 	verifiedWecomMember(
 		scope: WecomScopeV1,
@@ -44,14 +48,19 @@ export function createWecomEmployeeIdentity(
 	const now = config.now ?? Date.now;
 	const snapshot = async () =>
 		requireCurrentSnapshot(await config.snapshot.loadCurrent(now()), now());
+	const loadFresh = config.snapshot.loadFresh?.bind(config.snapshot);
 	// Resolve the directory member and their organizations from the same publication.
 	async function resolveUser(
 		userId: string,
-		current?: Awaited<ReturnType<typeof snapshot>>,
+		current?: DirectorySnapshot,
+		freshSnapshot?: () => Promise<DirectorySnapshot>,
 	) {
 		const record = await store.findByUserId(userId);
 		if (!record) return null;
-		const publication = current ?? (await snapshot());
+		const platformDisabled = freshSnapshot
+			? await isPlatformDisabled(userId)
+			: undefined;
+		const publication = current ?? (await (freshSnapshot ?? snapshot)());
 		const account = resolveDirectoryEmployeeAccount({
 			userId,
 			uid: userId,
@@ -65,7 +74,10 @@ export function createWecomEmployeeIdentity(
 			snapshot: { loadCurrent: async () => publication },
 		});
 		const principal = await resolveEmployeePrincipal(account, {
-			isPlatformDisabled,
+			isPlatformDisabled:
+				platformDisabled === undefined
+					? isPlatformDisabled
+					: async () => platformDisabled,
 			organizationAuthority: () => organizations.resolve(account),
 			organizationIds: async () =>
 				(await organizations.resolve(account)).organizationIds,
@@ -112,5 +124,13 @@ export function createWecomEmployeeIdentity(
 	return {
 		identity,
 		directory: { resolveUser: (id: string) => resolveUser(id) },
+		...(loadFresh && {
+			archiveUserDirectory: {
+				resolveUser: (id: string) =>
+					resolveUser(id, undefined, async () =>
+						requireCurrentSnapshot(await loadFresh(now()), now()),
+					),
+			},
+		}),
 	};
 }

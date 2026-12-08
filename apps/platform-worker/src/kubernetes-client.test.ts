@@ -217,6 +217,8 @@ it("fetches Secret metadata with strict content negotiation and no full-object f
 								? {
 										labels: {
 											"agent-infra.agora.io/sandbox-id": "reserve-sandbox",
+											"agent-infra.agora.io/agent": "owner-workload",
+											"agent-infra.agora.io/revision": "9",
 											"agent-infra.agora.io/workspace-archive":
 												"archive-operation",
 											"unrelated-label": "not-returned",
@@ -227,6 +229,9 @@ it("fetches Secret metadata with strict content negotiation and no full-object f
 								...(returnReserveFacts
 									? {
 											"agent-infra.agora.io/agent-id": "reserve-agent",
+											"agent-infra.agora.io/secret-id": "synthetic-owner-ref",
+											"agent-infra.agora.io/secret-version": "2",
+											"agent-infra.agora.io/config-revision": "4",
 											"agent-infra.agora.io/executor-host-key-id":
 												"public-key-id",
 											"agent-infra.agora.io/executor-instance-digest":
@@ -286,10 +291,15 @@ it("fetches Secret metadata with strict content negotiation and no full-object f
 		expect(reserve?.metadata).toMatchObject({
 			labels: {
 				"agent-infra.agora.io/sandbox-id": "reserve-sandbox",
+				"agent-infra.agora.io/agent": "owner-workload",
+				"agent-infra.agora.io/revision": "9",
 				"agent-infra.agora.io/workspace-archive": "archive-operation",
 			},
 			annotations: {
 				"agent-infra.agora.io/agent-id": "reserve-agent",
+				"agent-infra.agora.io/secret-id": "synthetic-owner-ref",
+				"agent-infra.agora.io/secret-version": "2",
+				"agent-infra.agora.io/config-revision": "4",
 				"agent-infra.agora.io/executor-host-key-id": "public-key-id",
 				"agent-infra.agora.io/executor-instance-digest": "d".repeat(64),
 			},

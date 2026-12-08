@@ -3,6 +3,8 @@ import {
 	BrowserCommandAcceptedProjectionV1Schema,
 	BrowserCommandRequestV1Schema,
 	CommandAcceptedProjectionV1Schema,
+	ConversationArchiveRecoveryReceiptV1Schema,
+	ConversationArchiveRecoveryRequestV1Schema,
 	ConversationDetailProjectionV1Schema,
 	ConversationDetailProjectionV2Schema,
 	ConversationModelSelectionProjectionV1Schema,
@@ -193,7 +195,12 @@ export interface ConversationRoutesDependencies {
 		| "selectModel"
 		| "stop"
 	> &
-		Partial<Pick<ConversationExecutionUseCaseV1, "withdraw" | "renameTitle">>;
+		Partial<
+			Pick<
+				ConversationExecutionUseCaseV1,
+				"withdraw" | "renameTitle" | "requestMetadataRecovery"
+			>
+		>;
 	/** Deployment-owned Browser command bridge; the API remains the identity authority. */
 	readonly browserCommands?: ConversationBrowserCommandPortV1;
 	readonly query: ConversationQuery;
@@ -1939,6 +1946,93 @@ export function registerConversationRoutes(
 				}
 				if (!stillReadable) return await reject();
 				return context.json(projection);
+			}),
+	);
+
+	app.get(
+		"/api/v2/conversations/:conversationId/executions/:executionId/archive-recovery",
+		(context) =>
+			boundary(context, async (metadata) => {
+				const identity = await resolveIdentity(
+					dependencies.identity,
+					context.req.raw,
+					metadata.traceId,
+				);
+				const conversationId = context.req.param("conversationId");
+				const useCase = dependencies.commands(identity);
+				await effectiveConversation(useCase, conversationId, metadata.traceId);
+				const result = await query(
+					() =>
+						dependencies.query.getExecution(
+							scope(identity),
+							conversationId,
+							context.req.param("executionId"),
+						),
+					metadata.traceId,
+				);
+				await effectiveConversation(useCase, conversationId, metadata.traceId);
+				if (!result?.execution.archiveFailure)
+					return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
+				return context.json(
+					ConversationArchiveRecoveryRequestV1Schema.parse({
+						schemaVersion: 1,
+						kind: "original-turn-archive",
+						...result.execution.archiveFailure,
+					}),
+				);
+			}),
+	);
+
+	app.post(
+		"/api/v2/conversations/:conversationId/executions/:executionId/archive-recovery",
+		(context) =>
+			boundary(context, async (metadata) => {
+				const identity = await resolveIdentity(
+					dependencies.identity,
+					context.req.raw,
+					metadata.traceId,
+				);
+				const useCase = dependencies.commands(identity);
+				if (!useCase.requestMetadataRecovery)
+					return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
+				const { value: body } = await parseJson(
+					context.req.raw,
+					ConversationArchiveRecoveryRequestV1Schema,
+					metadata.traceId,
+				);
+				const decision = await useCase.requestMetadataRecovery({
+					schemaVersion: 1,
+					conversationId: context.req.param("conversationId"),
+					executionId: context.req.param("executionId"),
+					purpose: {
+						schemaVersion: 1,
+						kind: "original-turn-archive",
+						failureRef: body.failureRef,
+						failureRevision: body.failureRevision,
+						idempotencyKey: parseIdempotencyKey(
+							context.req.raw,
+							metadata.traceId,
+						),
+					},
+				});
+				if (decision.outcome === "denied")
+					return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
+				if (
+					decision.outcome === "conflict" ||
+					decision.outcome === "not_applicable"
+				)
+					return fail("CONFLICT", metadata.traceId);
+				return context.json(
+					project(
+						() =>
+							ConversationArchiveRecoveryReceiptV1Schema.parse({
+								schemaVersion: 1,
+								...decision,
+							}),
+						metadata.traceId,
+					),
+					202,
+				);
 			}),
 	);
 
