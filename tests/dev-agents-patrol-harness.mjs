@@ -74,6 +74,9 @@ export function fakeDesktop(world) {
 			queued.push({ session, message });
 			return true;
 		},
+		inQueue: (session) => queued.some((item) => item.session === session),
+		// No rollout to read: no session is running a turn.
+		inTurn: () => false,
 	};
 }
 

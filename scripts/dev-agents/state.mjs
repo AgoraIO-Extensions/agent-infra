@@ -1104,7 +1104,7 @@ function rolloutStartedSince(id, since) {
 // recorded the turn's end. Archived or missing threads and non-Codex sessions
 // get none either: nothing would run them, and the notice waits for their
 // next owner.
-function wakeForNotices(
+export function wakeForNotices(
 	session,
 	{ dir, now, send, queued, startedSince, status, inTurn, unread },
 ) {

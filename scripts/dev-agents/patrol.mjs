@@ -33,7 +33,9 @@ import {
 	BRANCH_KINDS,
 	branchBlockers,
 	diagnose,
+	PR_AGENT_LOGINS,
 	readPullRequest,
+	requiredCheckState,
 } from "./pr-blockers.mjs";
 import {
 	ASK_REASONS,
@@ -44,6 +46,7 @@ import {
 	CHECK_HOURS,
 	codexHome,
 	codexQueue,
+	codexQueued,
 	codexSessions,
 	LEASE_HOURS,
 	lastTurnAt,
@@ -53,14 +56,17 @@ import {
 	readOwners,
 	reconcileOwners,
 	sessionBlocked,
+	sessionInTurn,
 	sessionStatus,
 	stateDir,
 	TIMED_WAITS,
+	turnStartedSince,
 	UUID,
 	updateBlocker,
 	utcNow,
 	validAsk,
 	WAIT_CONDITIONS,
+	wakeForNotices,
 	withLeases,
 } from "./state.mjs";
 
@@ -83,11 +89,18 @@ const LOCK_STALE_MINUTES = 30;
 const GIB = 1024 ** 3;
 
 const PULLS_QUERY = `query($owner:String!,$name:String!){
-repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
+repository(owner:$owner,name:$name){
+branchProtectionRules(first:20){nodes{pattern requiredStatusCheckContexts}}
+pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
 number title url isDraft updatedAt mergeable mergeStateStatus baseRefName body
+headRefOid isCrossRepository
 labels(first:20){nodes{name}}
 headRef{compare(headRef:"main"){aheadBy}}
-comments(last:30){nodes{body}}}}}}`;
+comments(last:30){nodes{body author{login}}}
+reviews(last:30){nodes{author{login} commit{oid}}}
+commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename
+... on CheckRun{name status conclusion startedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id}}}}
+... on StatusContext{context state targetUrl createdAt}}}}}}}}}}}`;
 
 function hoursSince(iso, now) {
 	const time = Date.parse(iso ?? "");
@@ -187,6 +200,23 @@ function pullFinding(pull, context, now, { blocker, detail } = {}) {
 			`正文或评论写明已被 #${replacement} 替代，但仍未关闭`,
 			"确认替代关系后关闭本 PR",
 		);
+	// A PR whose current head passed its required checks with no review
+	// conclusion for that head waits for its owner to dispatch the independent
+	// review (workflow Spec §9). Its state names the head, so each head is
+	// told once; the patrol does not dispatch the review itself.
+	const reviewDue =
+		!pull.isDraft &&
+		pull.baseRefName === "main" &&
+		!pull.crossRepository &&
+		pull.requiredChecks === "passed" &&
+		!!pull.headSha &&
+		!pull.headReviewed;
+	if (reviewDue)
+		add(
+			`review:${pull.headSha}`,
+			`当前 head \`${pull.headSha}\` 的必需检查已通过，还没有这个 head 的独立评审结论`,
+			"按工作流 Spec §9 派独立评审（巡检不派评审）",
+		);
 	const session =
 		(issue && context.owners[issue]?.session) ||
 		extractAgentSessionId(pull.body) ||
@@ -228,6 +258,8 @@ function pullFinding(pull, context, now, { blocker, detail } = {}) {
 			problems.map((item) => item.next),
 		),
 		sessions: ["active", "idle"].includes(status) ? [session] : [],
+		// A stopped owner is woken for a review that is due.
+		wake: reviewDue,
 		human: false,
 	};
 }
@@ -876,6 +908,7 @@ export function deliver(
 	};
 	if (dryRun) return result;
 	result.errors = [];
+	result.written = [];
 	for (const item of notices) {
 		try {
 			addNotice(
@@ -888,6 +921,11 @@ export function deliver(
 				{ dir, now },
 			);
 			sent[item.id] = item.finding.state;
+			result.written.push({
+				session: item.session,
+				key: item.finding.key,
+				wake: item.finding.wake === true,
+			});
 		} catch (error) {
 			result.errors.push(
 				`${item.finding.key}: ${error instanceof Error ? error.message : String(error)}`,
@@ -1389,6 +1427,9 @@ export function openPulls(run = gh) {
 			`name=${name}`,
 		]),
 	).data;
+	const rules = data.repository.branchProtectionRules?.nodes ?? [];
+	// Reviews and comments by PR-Agent are not the independent review.
+	const human = (item) => !PR_AGENT_LOGINS.has(item.author?.login);
 	return {
 		pulls: data.repository.pullRequests.nodes.map((pull) => ({
 			number: pull.number,
@@ -1404,6 +1445,26 @@ export function openPulls(run = gh) {
 			behindBy:
 				pull.baseRefName === "main" ? (pull.headRef?.compare?.aheadBy ?? 0) : 0,
 			comments: pull.comments.nodes.map((comment) => comment.body ?? ""),
+			headSha: pull.headRefOid ?? null,
+			crossRepository: pull.isCrossRepository === true,
+			requiredChecks: requiredCheckState(
+				rules,
+				pull.baseRefName,
+				pull.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ??
+					[],
+			),
+			// The current head has a review conclusion: a review of that commit,
+			// or a comment naming its full SHA.
+			headReviewed:
+				!!pull.headRefOid &&
+				((pull.reviews?.nodes ?? []).some(
+					(review) => human(review) && review.commit?.oid === pull.headRefOid,
+				) ||
+					pull.comments.nodes.some(
+						(comment) =>
+							human(comment) &&
+							String(comment.body ?? "").includes(pull.headRefOid),
+					)),
 		})),
 	};
 }
@@ -1593,6 +1654,10 @@ export function codexDesktopAdapter() {
 			return free.bavail * free.bsize;
 		},
 		queue: codexQueue({ home }),
+		// Whether Codex's queue holds a wake-up for the thread; null when the
+		// queue cannot be read.
+		inQueue: codexQueued({ home }),
+		inTurn: (path) => sessionInTurn(path),
 	};
 }
 
@@ -1889,6 +1954,36 @@ export async function patrol({
 					{ dir, now, dryRun, run: codex.queue },
 				),
 			);
+			// A notice that asks its owner to act now (a review that is due)
+			// gets a stopped owner one content-free wake-up, as notify does.
+			const path = (id) => snapshot.sessions.get(id)?.path;
+			for (const item of delivery.written ?? []) {
+				if (!item.wake) continue;
+				const outcome = wakeForNotices(item.session, {
+					dir,
+					now,
+					send: codex.queue,
+					queued: codex.inQueue,
+					startedSince: (id, since) => {
+						try {
+							return turnStartedSince(path(id), since);
+						} catch {
+							return true;
+						}
+					},
+					status,
+					inTurn: (id) => {
+						try {
+							return codex.inTurn(path(id));
+						} catch {
+							return false;
+						}
+					},
+					unread: 1,
+				});
+				if (outcome.woke)
+					wakes.woken.push({ session: item.session, key: item.key });
+			}
 		}
 		const report = {
 			at: utcNow(now),
