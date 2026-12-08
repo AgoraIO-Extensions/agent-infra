@@ -2429,7 +2429,7 @@ test("a cross-repository mount answers the registry's own Bearer challenge and c
 // #5073 round 1: mounting only saves source reads, so a slow or failing
 // registry must leave the copies the time they had before.
 // A mount that takes `ms`, cut off at its deadline like mountBlob's request.
-function took(clock, limit, ms, answer) {
+function simulateMountDelay(clock, limit, ms, answer) {
 	if (clock.at + ms > limit) {
 		clock.at = limit;
 		throw new Error("MIRROR_TARGET_TIMEOUT");
@@ -2451,9 +2451,15 @@ test("a slow or failing mount stops early and leaves the copies their time", asy
 			},
 		],
 		// Every mount is declined after 30 seconds.
-		["declines slowly", (clock, limit) => took(clock, limit, 30_000, false)],
+		[
+			"declines slowly",
+			(clock, limit) => simulateMountDelay(clock, limit, 30_000, false),
+		],
 		// Every mount succeeds, but takes 50 seconds.
-		["mounts slowly", (clock, limit) => took(clock, limit, 50_000, true)],
+		[
+			"mounts slowly",
+			(clock, limit) => simulateMountDelay(clock, limit, 50_000, true),
+		],
 	]) {
 		const world = blobRegistry({ shared: 36 });
 		const clock = { at: 0 };
@@ -2495,6 +2501,53 @@ test("a slow or failing mount stops early and leaves the copies their time", asy
 	};
 	await mirrorImages(failing.plan, failing.prefix, failing.registry);
 	assert.equal(calls, 1);
+});
+
+// #5073 round 2: a mount and the copies run on one clock. Time a mount spends
+// must not come out of the copies' budget, so a declined or failed mount
+// leaves each image the result and error code it had without mounting.
+test("a slow mount that is declined or fails leaves the copy its whole budget, with the result and error code it had without mounting", async () => {
+	const run = async (mount, second) => {
+		const world = blobRegistry({ mount: "none" });
+		const clock = { at: 0 };
+		// The first copy leaves 60 seconds of the budget; the second needs
+		// `second` milliseconds and cannot run past its deadline.
+		const costs = [mirrorBudgetMs - 60_000, second];
+		const copy = world.registry.copy;
+		world.registry.copy = (source, tag, pinned, deadline) => {
+			const cost = costs.shift();
+			if (clock.at + cost > deadline) {
+				clock.at = deadline;
+				throw new Error("MIRROR_TOTAL_TIMEOUT");
+			}
+			clock.at += cost;
+			return copy(source, tag, pinned);
+		};
+		// Each mount takes 29 seconds and then is declined (202) or fails.
+		if (mount !== "none")
+			world.registry.mount = (_repository, _digest, _from, limit) => {
+				const answer = simulateMountDelay(clock, limit, 29_000, false);
+				if (mount === "fails") throw new Error("MIRROR_TARGET_TIMEOUT");
+				return answer;
+			};
+		return receiptRows(
+			await mirrorImages(
+				world.plan,
+				world.prefix,
+				world.registry,
+				() => clock.at,
+			),
+		);
+	};
+	for (const second of [40_000, 70_000]) {
+		const before = await run("none", second);
+		assert.equal(
+			before.images[1].status,
+			second < 60_000 ? "copied" : "failed",
+		);
+		for (const mount of ["declines", "fails"])
+			assert.deepEqual(await run(mount, second), before, `${mount} ${second}`);
+	}
 });
 
 test("only the target repository's own upload session is closed", async () => {

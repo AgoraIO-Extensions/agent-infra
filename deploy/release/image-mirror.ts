@@ -65,7 +65,11 @@ export const mirrorSourceReadTimeoutMs = 60_000;
 export const mirrorSourceReadAttempts = 2;
 const mirrorAuthTimeoutMs = 5 * 60_000;
 export const mirrorBudgetMs = 75 * 60_000;
-/** Cross-repository mounts take at most this much of a run, so a slow or failing registry leaves the copies their time. */
+/**
+ * Cross-repository mounts take at most this much time in a run, on top of mirrorBudgetMs: the copies' deadline moves
+ * by the time mounts spend, so a slow or failing registry leaves the copies their time. A run then takes at most
+ * mirrorBudgetMs + mirrorMountBudgetMs (77 minutes), within the mirror job's 90-minute timeout.
+ */
 export const mirrorMountBudgetMs = 2 * 60_000;
 /** Mounting stops for the run after this many declined mounts in a row. */
 export const mirrorMountDeclines = 3;
@@ -308,10 +312,12 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 		for (const digest of manifestBlobs(manifest)) if (!held.has(digest)) held.set(digest, repository);
 	};
 	// Shared blobs come from a sibling repository instead of the source; whatever is not mounted the copy reads as before.
-	// Mounting only saves source reads, so it gets a small share of the run: at most mirrorMountBudgetMs in total, and it
-	// stops for the rest of the run at the first error (a registry that times out or refuses mounts) or after
-	// mirrorMountDeclines declines in a row, leaving the copies the time they had before.
+	// Mounting only saves source reads, so it gets at most mirrorMountBudgetMs of the run in total, and it stops for the
+	// rest of the run at the first error (a registry that times out or refuses mounts) or after mirrorMountDeclines
+	// declines in a row. The time it spends moves the copies' deadline, so a mount that fails or is declined leaves every
+	// copy the whole budget it had before, and the same result and error code (#5073 AC-2).
 	let mountSpent = 0;
+	const copyDeadline = () => deadline + mountSpent;
 	let declined = 0;
 	let mounting = Boolean(registry.mount);
 	async function mountShared(blobs: string[] | undefined, repository: string) {
@@ -320,7 +326,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 			const from = held.get(digest);
 			if (!from || from === repository) continue;
 			const begin = now();
-			const limit = Math.min(deadline, begin + mirrorMountBudgetMs - mountSpent);
+			const limit = begin + mirrorMountBudgetMs - mountSpent;
 			if (limit <= begin) { mounting = false; return; }
 			try {
 				const mounted = await registry.mount(repository, digest, from, limit);
@@ -338,11 +344,11 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 		const begin = now();
 		const result = (status: MirrorResult["status"], reason?: string): MirrorResult =>
 			({ name: image.name, digest: image.digest, status, ...(reason ? { reason } : {}), durationSeconds: (now() - begin) / 1000 });
-		if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+		if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		const target = targetReference(destination, image);
 		const repository = target.pinned.slice(0, target.pinned.lastIndexOf("@"));
 		const existing = registry.manifest(target.pinned);
-		if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+		if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		if (existing !== undefined) {
 			if (sha256(existing) !== image.digest) return result("failed", "MIRROR_DIGEST_MISMATCH");
 			hold(existing, repository);
@@ -350,7 +356,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 		}
 		let reason = "MIRROR_SOURCE_UNREADABLE";
 		for (const source of sources) {
-			if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+			if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 			const reference = `${source}/${image.name}@${image.digest}`;
 			let platform;
 			let sourceReadError: unknown;
@@ -361,7 +367,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 					break;
 				} catch (error) {
 					sourceReadError = error;
-					if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+					if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				}
 			}
 			if (sourceReadError !== undefined || platform === undefined) {
@@ -375,12 +381,12 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 			if (!imageManifestTypes.has(platform.mediaType ?? "") || platform.os !== "linux" || platform.architecture !== "amd64") return result("failed", "MIRROR_PLATFORM_INVALID");
 			await mountShared(platform.blobs, repository);
 			for (let attempt = 0; attempt < 3; attempt++) {
-				if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				try {
-					await registry.copy(reference, target.tag, target.pinned, deadline);
+					await registry.copy(reference, target.tag, target.pinned, copyDeadline());
 				} catch (error) {
 					if ((error instanceof Error && error.message === "MIRROR_TOTAL_TIMEOUT") ||
-						now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+						now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 					const message = error instanceof Error
 						? [error.message, (error as NodeJS.ErrnoException).code].filter(Boolean).join(" ")
 						: "";
@@ -388,9 +394,9 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 					if (reason === "MIRROR_COPY_FAILED" || /^MIRROR_(?:SOURCE|TARGET|REGISTRY)_TIMEOUT$/u.test(reason)) continue;
 					break;
 				}
-				if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				const copied = registry.manifest(target.pinned);
-				if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				if (copied === undefined || sha256(copied) !== image.digest) return result("failed", "MIRROR_DIGEST_MISMATCH");
 				hold(copied, repository);
 				return result("copied");
