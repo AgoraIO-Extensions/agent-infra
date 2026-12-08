@@ -117,7 +117,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    缺项或原因不符时登记被拒，这件事由本会话自己处理。巡检把登记的事项推送给用户，不需要本会话另行汇报；到复查时间
    （可用 `--check-at` 指定）叫回本会话核对。处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
    已关闭 Issue 上现场 AC 的人工步骤不登记，由 Daily 验收会话汇总给用户。
-4. 需要其他会话做的事，用 `state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue 的负责会话。
+4. 需要其他会话做的事，用 `state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue 的负责会话；内容写当前完整状态，
+   规则见 AGENTS.md「Codex Agents」。
 5. 仍有未关闭子项却没有 frontier 时，用 `state.mjs log <N> "卡点：<清单>" --agent main` 记下每个卡点和处理后从哪一步继续，
    然后结束本轮。卡点标为 resolved 后，巡检的 `--wake` 会把本会话叫回来。
 

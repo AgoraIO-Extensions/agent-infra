@@ -94,21 +94,30 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   （实现在 `.github/scripts/pr-gates.mjs`），不经过这个 hook 的会话同样受约束。
   用 `node` 运行 `scripts/dev-agents/state.mjs` 时，若这份文件与 hook 所用的 `state.mjs` 内容不同，会被拒绝并给出 hook 所用
   文件的绝对路径：共享状态目录只由 hook 所用的版本写入，main 上的修复在 hook 所用的 checkout 更新后就对所有会话生效，不必等
-  各会话自己的 checkout 更新。规则只读 node 的入口脚本，不读脚本参数：入口是 Node 选项之后的第一个词，`--require`、
-  `--import`、`-r` 等要单独取值的选项会跳过它的取值，`--no-warnings` 这类开关不取值。相对路径按 hook 的工作目录解析，并像
-  node 进程那样从物理目录、先跟随链接再处理 `..`；`cd`（可带 `--`、`-P` 等选项）只作用于同一条 `&&` 链上它之后的命令；`sh -c` 从外层的目录开始，里面的 `cd` 不影响外层。入口含变量，或相对路径之前的目录切换不一定生效时同样拒绝：
+  各会话自己的 checkout 更新。规则只读 node 的入口脚本，不读脚本参数：入口是 Node 选项之后的第一个词；选项是否单独取值按
+  当前 Node 的 `node --help` 判断（`--require`、`--report-filename` 等跳过它的取值，`--no-warnings` 这类开关不取值），`node --help`
+  没有列出的选项之后、命令又可能运行 state.mjs 时拒绝。相对路径按 hook 的工作目录解析，并像
+  node 进程那样从物理目录、先跟随链接再处理 `..`；入口本身是链接时也比较链接指向的文件；`cd -P` 按系统的 realpath 解析；`cd`（可带 `--`、`-P` 等选项）只作用于同一条 `&&` 链上它之后的命令；`sh -c` 从外层的目录开始，里面的 `cd` 不影响外层。入口含变量，或相对路径之前的目录切换不一定生效时同样拒绝：
   带 `cd` 的命令链遇到 `;`、换行、`&`、`||` 或 `|` 之后，`||`、`|` 之后的 `cd`，`cd -`、`pushd`、`popd`，以及 `( … )`、
   `{ … }`、`!` 和 `if`、`while` 等关键字开始的命令。只检查以 `node` 开头的命令，`$( … )`、`case`、函数和 `eval` 里的调用不检查。
   设置 `DEV_AGENTS_STATE_DIR` 也不例外；试运行分支上的 `state.mjs` 走测试（测试进程自带临时状态目录）。
-- `SessionStart`：输出本会话的任务卡；启动时，干净的 detached checkout 会快进到最新 main。
+- `SessionStart`：输出本会话的任务卡；启动时按下文的刷新规则刷新 checkout。
 - `UserPromptSubmit`、`Stop`：
   - 把巡检写给本会话的未读通知注入上下文，每条只送达一次。
-  - 距上次检查不少于 10 分钟时，把干净的 detached checkout 快进到最新 main。`AGENTS.md`、`.agents/`、`.codex/`、
+  - 距上次检查不少于 10 分钟时按刷新规则刷新 checkout。`AGENTS.md`、`.agents/`、`.codex/`、
     `CODING_STANDARDS.md` 或工作流 Spec 有变化时，注入一句提示、变化的文件和改动它们的提交标题（最多 5 个），请主会话
     重读其中与当前步骤相关的部分。
   - `Stop` 时，本轮最后一条回复像是在等用户，而本会话负责的 Issue 没有未解决的人工事项（用户本人或外部方的，巡检都会推送
     给用户），本轮也没有用 Codex 的提问工具问用户，就提示它登记或自己继续。
-  - `Stop` 有上述任一内容时请求再跑一轮，`stop_hook_active` 为真时不再请求。
+  - `Stop` 有上述任一内容时请求再跑一轮；`stop_hook_active` 为真时只在又有未读通知时再请求一轮，只注入这些通知（见下文）。
+
+刷新规则（hooks 与 `patrol.mjs --refresh` 共用）只处理干净的（未追踪文件也算改动）、处于 detached HEAD 或停在本地 `main` 的
+checkout：fetch 只写 `origin/main`，之后重新读取一次，分支、提交或工作区变了就不再改动；HEAD 没有 origin/main 之外的提交时
+切到最新 origin/main 的 detached HEAD。停在其他分支、有未提交改动或 fetch 失败时不改动，本地 `main` 分支本身从不移动。
+Codex Desktop 在 checkout 所在项目新建对话时会把它切到本地 `main`，新会话启动时的刷新会先把它恢复为最新 main 的 detached
+HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至少要包含这条刷新规则：更早的版本在分支上直接返回，
+[Setup](../../.agents/skills/deliver/SETUP.md) 的 A 节会把落后的本地 `main` 更新一次。git 没有带条件的 checkout，刷新最后一刻
+同一 checkout 上并发的 git 操作由 git 自己的 checkout 保护（不丢提交与未提交改动），刷新不撤回它们。
 
 巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
 只写本地状态，`--wake` 时另给会话发唤醒消息；不派单、不触发部署：
@@ -127,13 +136,16 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
     其他等待方只在卡点解除时被叫回。
   - 其他卡点按登记时声明的等待条件（`--wait`）复查：`pr:<n>`（只指本仓库的 PR，其他仓库的 PR 用 `event`）与 `pr-<n>` 同样判断，
     `deployed:<目标>:<PR>` 在目标最近一次成功 deploy 的 Release Receipt 源提交包含该 PR 的合入提交时（accept、回执未知或 PR 未合入都不算），
-    `issue:<n>` 在 Issue 关闭时、`blocker:<key>` 在另一个卡点解除时标为 resolved。等部署的 Issue 用 `deployed:`，不挂在 `deploy-<目标>` 上。人工事项与 `event` 到复查时间（`--check-at`，
+    `issue:<n>` 在 GitHub 明确返回该 Issue 已关闭时、`blocker:<key>` 在被引用的卡点存在且已解除时标为 resolved；编号不存在、是 PR、
+    本轮没读到或被引用的卡点不存在时保持等待，并记入本轮错误。写入解除结果时，若卡点在巡检读取后被重新登记（`updatedAt` 或等待条件
+    变了），保留新的登记，巡检报告也不列为已解决。巡检每轮的 GitHub 读取对同一请求只发一次，失败的也不重发（PR 合入提交与 compare 另走
+    `gh api --cache 5m`）；任一读取遇到 401 或配额耗尽后，本轮不再发出读取，未读的卡点记入本轮错误。等部署的 Issue 用 `deployed:`，不挂在 `deploy-<目标>` 上。人工事项与 `event` 到复查时间（`--check-at`，
     缺省登记后 24 小时）叫回负责会话核对，直到解除或重新登记；距上次叫回不足 24 小时不再叫。
   - 没有等待条件的卡点不推送给用户，每天唤醒一次它的负责会话补登记。
 - 人工事项（`human-*` 卡点，见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
   - 用户本人的，推送一次。
   - 外部方的，首次推送一次，之后每 72 小时没有更新再推送一次。
-  - 缺少谁、做什么、原因的旧 `human-*` 卡点不推送，每天唤醒一次它的负责会话补登记。
+  - 缺少谁、做什么、原因，或有这三项但没有声明等待条件的旧 `human-*` 卡点不推送，每天唤醒一次它的负责会话补登记。
 - 负责会话被服务端封禁（最新 rollout 的最后一次 turn 以封禁错误结束）：给人一条提示，写明会话和它负责的 Issue，
   Issue 集合变化时再发；不做其他处理，它负责的 PR 与卡点发现也不逐条转给人。
 - 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。
@@ -167,6 +179,22 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 消息只写卡点、解除结论和在等的 Issue，不指定要做的工作。只处理 24 小时内解除的卡点，每个会话每次解除只发一次；跳过已关闭的
 Issue，解除后已有活动的会话（它已经知道，常常就是它自己解除的），以及已归档、找不到或不是 Codex 线程 ID 的会话；发送失败时记入本轮错误，
 下一轮重试。
+
+主会话之间用 `state.mjs notify` 传话，消息也写成负责会话的本地通知，不直接排进 Codex 线程：key 由发送方、Issue 和可选的
+`--key <话题>` 组成，同 key 的未读通知被新的替换，缺省 24 小时（`--ttl <小时>`，最长 168）后过期丢弃，因此内容按
+[AGENTS.md「Codex Agents」](../../AGENTS.md#codex-agents)写当前完整状态，不写增量。话题与内容一样经凭证检查才写入本地状态。
+负责会话停着时，用 `codex queue --resume` 排一条不带通知内容的唤醒，写明入队时有几条未读通知，并带本次唤醒标记的 token。
+标记只由该唤醒开始的回合清除（`UserPromptSubmit` 的 prompt 带同一 token），旧唤醒的回合不清除新标记。唤醒仍在
+Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不再排第二条，不论等多久。`codex queue` 失败、超时或被杀时
+唤醒可能已经入队，标记保留为待核实；发送中途进程退出、超过 5 分钟的发送标记同样处理。唤醒不在队列里时，rollout 记录了
+标记之后开始的回合就等该回合的 hook，不重排；没有记录（被用户在 Codex Desktop 移除，或没有入队）才由下一条通知重排一条。
+用户自己输入开始的回合在唤醒已不在队列时也清除标记。读不到队列时不重排。负责会话正在跑回合（rollout 末尾最多读 64 MiB，
+最后的回合事件是开始；更长的回合按仍在运行处理）时
+不排唤醒，由 `Stop` 注入：`Stop` 已请求过再跑一轮（`stop_hook_active`）时，只在又有未读通知时再请求一轮注入它们；
+`Stop` 不再请求时记下会话已停，之后到达的通知不等 rollout 写入回合结束就排唤醒。内容在回合里由 hook 注入，
+因此排队期间状态变了也不会送达旧内容。负责会话已归档、找不到或不是 Codex 会话时不排唤醒，通知留在本地。
+`state.mjs inbox [--session <id>]` 列出某会话未读、未过期的通知，在 Codex 会话里省略时取本会话。已经排进 Codex 队列的旧消息
+由用户在 Codex Desktop 处理。
 
 负责会话失效（已归档或找不到）且仍负责未关闭 Issue 时，巡检先把接替请求写进 `patrol/takeover-waiting.json` 等 30 分钟：
 其间有会话按 §5.3 认领了这些 Issue（例如用户刚开的会话执行了 `/deliver #N`），原会话不再算失效，请求随之取消。30 分钟内
