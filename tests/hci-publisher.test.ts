@@ -6,6 +6,7 @@ import test from "node:test";
 import { parse as parseYaml } from "yaml";
 import { openSupplierJournal } from "../deploy/hci/journal.ts";
 import { createPortalClient, digest, target } from "../deploy/hci/portal.ts";
+import { requireSupplierWriteChartBinding } from "../deploy/hci/protected-runtime.ts";
 import {
 	type Candidate,
 	type ClosedFailure,
@@ -17,10 +18,18 @@ import {
 	verifySupplierVacancy,
 } from "../deploy/hci/publisher.ts";
 import { runWorkflow } from "../deploy/hci/workflow.ts";
-// Produced with Portal's b0941bb Release DTO, DevPlat v2.7.15 DiffUpdateResult,
-// helm-diff v3.4.2, and Hydra v1.3.22 JsonnetEval on synthetic manifests.
+// Produced by DevPlat v2.7.15 CMDUpgrade and its HelmPostRenderer on a
+// synthetic revision-23 release, using Portal's b0941bb Release DTO and
+// Hydra v1.3.22 JsonnetEval for the Portal response.
 import firstDryrunResponse from "./fixtures/hci-first-dryrun.json" with {
 	type: "json",
+};
+
+const chartMetadata = { version: "0.0.1", appVersion: "fixture" };
+const helmVersionAnnotations = {
+	"meta.helm.sh/release-appVersion": chartMetadata.appVersion,
+	"meta.helm.sh/release-appversion": chartMetadata.appVersion,
+	"meta.helm.sh/release-version": chartMetadata.version,
 };
 
 test("Portal task creation uses the fixed release and rejects an error envelope", async () => {
@@ -54,7 +63,67 @@ test("the publisher rejects missing protected access before any write", async ()
 	});
 });
 
+test("unbound production Chart prevents Portal writes and permits read-only reconciliation", async () => {
+	const { input, runtime, requests } = publicationFixture();
+	const unbound: PublisherRuntime = {
+		...runtime,
+		async readSite(candidate) {
+			requireSupplierWriteChartBinding();
+			return runtime.readSite(candidate);
+		},
+	};
+	await assert.rejects(publish("plan", input, unbound), {
+		message: "SUPPLIER_CHART_SOURCE_NOT_BOUND",
+	});
+	assert.equal(requests.length, 0);
+	assert.equal(await runtime.journal.read(input.candidateDigest), null);
+
+	await publish("plan", input, runtime);
+	await assert.rejects(publish("apply", input, unbound), {
+		message: "SUPPLIER_CHART_SOURCE_NOT_BOUND",
+	});
+	assert.equal(
+		(await publish("status", input, unbound)).portalStatus,
+		"dryrun-successful",
+	);
+	assert.equal(requests.filter((path) => path.endsWith("/commit")).length, 0);
+
+	await publish("apply", input, runtime);
+	assert.equal(
+		(await publish("apply", input, unbound)).portalStatus,
+		"committing",
+	);
+	assert.equal(requests.filter((path) => path.endsWith("/commit")).length, 1);
+});
+
 test("a first Portal dryrun binds the observed result and commits the same task", async (context) => {
+	const { manifests, diff, updates } = firstDryrunResponse.changes;
+	const objects = JSON.parse(updates);
+	assert.match(manifests, /app\.agoralab\.co\/appsuite: fixture-appsuite/u);
+	assert.match(manifests, /app\.agoralab\.co\/cluster: shanghai3s-bgp/u);
+	assert.doesNotMatch(
+		manifests,
+		/meta\.helm\.sh\/release-|app\.kubernetes\.io\/managed-by/u,
+	);
+	assert.equal(
+		objects.created[0].metadata.labels["app.kubernetes.io/managed-by"],
+		"Helm",
+	);
+	for (const [annotation, value] of Object.entries(helmVersionAnnotations)) {
+		assert(!manifests.includes(annotation));
+		assert(diff.includes(`${annotation}: ${value}`));
+		assert.equal(objects.created[0].metadata.annotations[annotation], value);
+		assert(
+			!Object.hasOwn(
+				JSON.parse(objects.updated[0].from).metadata.annotations ?? {},
+				annotation,
+			),
+		);
+		assert.equal(
+			JSON.parse(objects.updated[0].to).metadata.annotations[annotation],
+			value,
+		);
+	}
 	const fixture = publicationFixture();
 	const { input, runtime, requests, taskReads } = fixture;
 	const directory = await mkdtemp(join(tmpdir(), "hci-first-dryrun-"));
@@ -114,6 +183,40 @@ test("apply rejects any rewrite of the approved first dryrun", async (context) =
 			assert.equal(
 				requests.filter((path) => path.endsWith("/commit")).length,
 				0,
+			);
+		});
+	}
+});
+
+test("first Portal dryrun rejects each changed Helm version annotation", async (context) => {
+	for (const annotation of Object.keys(helmVersionAnnotations)) {
+		await context.test(annotation, async () => {
+			const { input, runtime, requests, editTask, setTaskUnavailable } =
+				publicationFixture({ loseDryrunReadback: true });
+			assert.equal((await publish("plan", input, runtime)).phase, "dryrunning");
+			setTaskUnavailable(false);
+			editTask((task) => {
+				const workflow = (
+					task.dryrun_status as { workflow: { updates: string }[] }
+				).workflow;
+				const updates = JSON.parse(workflow[0].updates);
+				const annotations = updates.created[0].metadata.annotations;
+				assert(Object.hasOwn(annotations, annotation));
+				annotations[annotation] = "drift";
+				workflow[0].updates = `${JSON.stringify(updates, null, 3)}\n`;
+			});
+			await assert.rejects(publish("plan", input, runtime), {
+				message: "PORTAL_DRYRUN_DIFF_MISMATCH",
+			});
+			const recorded = await runtime.journal.read(input.candidateDigest);
+			assert.equal(recorded?.plan.phase, "dryrunning");
+			assert.equal(recorded?.plan.dryrunResultDigest, undefined);
+			await assert.rejects(publish("apply", input, runtime), {
+				message: "PORTAL_DRYRUN_REQUIRED",
+			});
+			assert.deepEqual(
+				requests.map((path) => path.split("/").at(-1)),
+				["task", "dryrun"],
 			);
 		});
 	}
@@ -588,58 +691,93 @@ const dispatch = {
 	executor: "c".repeat(40),
 };
 
-// Review starts from an unchanged native object and a proposed Adapter Service.
+// Approve the template output, the two Demeter annotations and the exact
+// Helm metadata derived from the task. The revision-23 manifest has only
+// the chart's instance label; the first Portal run post-renders both objects.
 function reviewedDryrunChanges() {
-	const metadata = `metadata:
-  annotations:
-    app.agoralab.co/appsuite: fixture-appsuite
-    app.agoralab.co/cluster: shanghai3s-bgp
-    meta.helm.sh/release-name: agents-anywhere-prod
-    meta.helm.sh/release-namespace: sh3-static-spaces-prod
-  labels:
-    app.kubernetes.io/instance: agents-anywhere-prod
-    app.kubernetes.io/managed-by: Helm`;
-	const installed = `apiVersion: v1
-data:
-  mode: existing
-kind: ConfigMap
-${metadata}
-  name: fixture-native
-  namespace: sh3-static-spaces-prod
-`;
-	const added = `apiVersion: v1
-kind: Service
-${metadata}
-  name: fixture-adapter
-  namespace: sh3-static-spaces-prod
-spec:
-  ports:
-  - port: 80
-  selector:
-    app: fixture-adapter
-`;
-	const installedObject = `${JSON.stringify(parseYaml(installed))}\n`;
+	const instanceLabel = "    app.kubernetes.io/instance: agents-anywhere-prod";
+	const chartLabels = ["  labels:", instanceLabel];
+	const demeterAnnotations = [
+		"  annotations:",
+		"    app.agoralab.co/appsuite: fixture-appsuite",
+		"    app.agoralab.co/cluster: shanghai3s-bgp",
+	];
+	const versionLine = (key: keyof typeof helmVersionAnnotations) =>
+		`    ${key}: ${helmVersionAnnotations[key]}`;
+	const targetAnnotations = [
+		...demeterAnnotations,
+		versionLine("meta.helm.sh/release-appVersion"),
+		versionLine("meta.helm.sh/release-appversion"),
+		"    meta.helm.sh/release-name: agents-anywhere-prod",
+		"    meta.helm.sh/release-namespace: sh3-static-spaces-prod",
+		versionLine("meta.helm.sh/release-version"),
+	];
+	const managedBy = "    app.kubernetes.io/managed-by: Helm";
+	const renderedMetadata = [...demeterAnnotations, ...chartLabels];
+	const targetMetadata = [...targetAnnotations, ...chartLabels, managedBy];
+	const nativeHeader = [
+		"apiVersion: v1",
+		"data:",
+		"  mode: existing",
+		"kind: ConfigMap",
+		"metadata:",
+	];
+	const nativeIdentity = [
+		"  name: fixture-native",
+		"  namespace: sh3-static-spaces-prod",
+	];
+	const installed = [...nativeHeader, ...chartLabels, ...nativeIdentity];
+	const renderedNative = [
+		...nativeHeader,
+		...renderedMetadata,
+		...nativeIdentity,
+	];
+	const targetNative = [...nativeHeader, ...targetMetadata, ...nativeIdentity];
+	const service = (metadata: string[]) => [
+		"apiVersion: v1",
+		"kind: Service",
+		"metadata:",
+		...metadata,
+		"  name: fixture-adapter",
+		"  namespace: sh3-static-spaces-prod",
+		"spec:",
+		"  ports:",
+		"  - port: 80",
+		"  selector:",
+		"    app: fixture-adapter",
+	];
+	const yamlDocument = (lines: string[]) => `${lines.join("\n")}\n`;
+	const resourceJSON = (lines: string[]) =>
+		`${JSON.stringify(parseYaml(yamlDocument(lines)))}\n`;
+	const addition = (line: string) => `\u001b[0;32m+ ${line}\u001b[0m`;
+	const context = (line: string) => `  ${line}`;
 	return {
 		diff: [
 			"",
+			"\u001b[0;33mConfigMap/fixture-native has changed:\u001b[0m",
+			...nativeHeader.map(context),
+			...targetAnnotations.map(addition),
+			...chartLabels.map(context),
+			addition(managedBy),
+			...nativeIdentity.map(context),
+			"",
 			"\u001b[0;33mService/fixture-adapter has been added:\u001b[0m",
-			...added
-				.trimEnd()
-				.split("\n")
-				.map((line) => `\u001b[0;32m+ ${line}\u001b[0m`),
+			...service(targetMetadata).map(addition),
 			"",
 			"",
 		].join("\n"),
 		updates: `${JSON.stringify(
 			{
-				created: [parseYaml(added)],
+				created: [parseYaml(yamlDocument(service(targetMetadata)))],
 				deleted: null,
-				updated: [{ from: installedObject, to: installedObject }],
+				updated: [
+					{ from: resourceJSON(installed), to: resourceJSON(targetNative) },
+				],
 			},
 			null,
 			3,
 		)}\n`,
-		manifests: `---\n${installed}\n---\n${added}`,
+		manifests: `---\n${yamlDocument(renderedNative)}\n---\n${yamlDocument(service(renderedMetadata))}`,
 	};
 }
 
@@ -675,7 +813,7 @@ function publicationFixture(
 		env_id: 22,
 		name: target.release,
 		commit: chartCommit,
-		app_version: "fixture",
+		app_version: chartMetadata.appVersion,
 		chart_repo: "ssh://git@git.agoralab.co/fixture/synthetic-hci-chart.git",
 		branch: "main",
 		chart_path: "agents-anywhere",
@@ -691,7 +829,10 @@ function publicationFixture(
 	};
 	// Expected task configuration comes from the reviewed registration and the
 	// first release version (0.0.1), before a Portal task or a dryrun exists.
-	const releaseSnapshot = { ...release, release_version: "0.0.1" };
+	const releaseSnapshot = {
+		...release,
+		release_version: chartMetadata.version,
+	};
 	const artifactFlags = options.lockedArtifacts
 		? {
 				always_use_default_service_artifacts: true,
@@ -711,7 +852,7 @@ function publicationFixture(
 					reference: { branch: "main", commit: chartCommit },
 					chartPath: "agents-anywhere",
 				},
-				metadata: { version: "0.0.1", appVersion: "fixture" },
+				metadata: chartMetadata,
 			},
 			clusters: [
 				{
@@ -736,13 +877,13 @@ function publicationFixture(
 			values: {
 				build_version: {},
 				build_image_tag: {},
-				appVersion: "fixture",
-				releaseVersion: "0.0.1",
+				appVersion: chartMetadata.appVersion,
+				releaseVersion: chartMetadata.version,
 				global: {
 					build_version: {},
 					build_image_tag: {},
-					appVersion: "fixture",
-					releaseVersion: "0.0.1",
+					appVersion: chartMetadata.appVersion,
+					releaseVersion: chartMetadata.version,
 				},
 			},
 		},

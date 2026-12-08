@@ -36,7 +36,9 @@ commit 与回读的私有 main。实际 Portal/Demeter Chart 加载和秘密保�
   Chart 元数据、集群注入值和所有实际配置字段都参与比较。
 - `allowedChangesDigest` 对获准的 `{ diff, updates, manifests }` 字符串求摘要。发布负责人用已评审的基线和
   目标渲染对照，按固定 Demeter/Helm 输出格式确定允许的变化。内容包括原生资源保留和允许的 Adapter 变更，
-  并须有上游秘密排除证据。用同一个正式 task 的首次回读来生成候选会破坏批准顺序。
+  并须有上游秘密排除证据。固定 Helm 升级先保存 `manifests`，再为目标资源写入版本注解。
+  `meta.helm.sh/release-version` 取任务 Chart 元数据的 `version`，两个 appVersion 注解都取
+  `appVersion`。审批对照在 `diff` 和 `updates` 中保留这些值。用同一个正式 task 的首次回读来生成候选会破坏批准顺序。
 
 两项摘要按所有 JSON 对象键排序、保留数组顺序编码。候选材料缺少可独立核实的配置或变更内容时停止。
 Portal 返回的 `gitRepositorySpec.gitCredential` 也会拒绝继续，现场接入仍须按工程 Spec 核实上游秘密边界。
@@ -48,6 +50,9 @@ Portal 返回的 `gitRepositorySpec.gitCredential` 也会拒绝继续，现场�
 执行器报告不兼容，由原窗口对账。
 
 ## 执行与回读
+
+首次生产写入需要经评审绑定的 Chart 0.2.8 发布回执。绑定未就绪时，执行器在预留任务和写请求之前拒绝操作。
+状态查询和已有提交意图的对账仍可读取原记录。
 
 `prepare` 在唯一供应方窗口核对现场及 Portal 权限，再使用固定的 Secret/PVC 工厂；API 只允许具名材料流程所需
 操作。Kubernetes 创建、Helm Secret 列表与 Pod/ReplicaSet 读取分别由原身份和现行准入核验。Helm label selector

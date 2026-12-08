@@ -112,6 +112,11 @@ async function fileObject(name: string) {
 	);
 }
 
+export function requireSupplierWriteChartBinding(): void {
+	// The first production write needs the reviewed 0.2.8 release receipt and exact source binding.
+	throw new Error("SUPPLIER_CHART_SOURCE_NOT_BOUND");
+}
+
 export async function openProtectedSupplierRuntime(
 	input: Dispatch,
 	command: Operation,
@@ -131,6 +136,7 @@ export async function openProtectedSupplierRuntime(
 
 	async function requireWindow() {
 		requireProtected(!isReadOnly, "SUPPLIER_WRITE_NOT_AUTHORIZED");
+		requireSupplierWriteChartBinding();
 		const current = await authorize();
 		verifySupplierAuthorizationUnchanged(binding, current);
 		const reservation = await readSupplierWindow(
