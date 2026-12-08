@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import {
 	createPreflightAttemptStore,
 	measurementTupleKey,
@@ -464,12 +464,17 @@ function secret() {
 	};
 }
 
-async function closureCase(scenario) {
-	const evidence = closedSenderFixture({
-		...tuple,
-		templateId: "claude",
-		driver: "claude",
-	});
+async function closureCase(scenario, sender, configureEvidence = () => {}) {
+	const evidence = closedSenderFixture(
+		{
+			...tuple,
+			templateId: "claude",
+			driver: "claude",
+		},
+		undefined,
+		sender,
+	);
+	configureEvidence(evidence);
 	const { target, original, reader, readLog } = evidence;
 	const ledger = secret();
 	const old = createPreflightAttemptStore(ledger.request);
@@ -581,11 +586,6 @@ test("a reservation-only measurement with a proven original sender closure reche
 	});
 	assert.equal(retry.status, "prepared");
 	assert.deepEqual(retry.priorAttempt, settled);
-	await store.recordPreSubmitFailure(
-		target,
-		retry.attempt.reservationRef,
-		settled.preSubmitFailure,
-	);
 	assert.equal(
 		(
 			await old.prepare(target, {
@@ -625,15 +625,60 @@ for (const [name, breakProof] of [
 		},
 	],
 	[
+		"unreviewed commit claiming the reviewed tree",
+		({
+			original,
+			native,
+			commit,
+			planJob,
+			approvalJob,
+			job,
+			planArtifact,
+			applyArtifact,
+		}) => {
+			const sourceSha = "7".repeat(40);
+			original.tool.sourceSha = sourceSha;
+			commit.sha = sourceSha;
+			for (const row of [
+				native,
+				planJob,
+				approvalJob,
+				job,
+				planArtifact.run,
+				applyArtifact.run,
+			])
+				row.head_sha = sourceSha;
+		},
+	],
+	[
 		"unknown wrapper",
 		({ plan }) => {
 			plan.helmCommit = "1".repeat(40);
 		},
 	],
 	[
+		"retrofit of the other sender's private source",
+		({ plan, apply }) => {
+			plan.helmCommit = apply.helmCommit =
+				"308f5da104f4240bc0bcedad3ee5a579f18175e0";
+		},
+	],
+	[
 		"missing native approval",
 		({ approvalJob }) => {
 			approvalJob.conclusion = "skipped";
+		},
+	],
+	[
+		"foreign native approval attempt",
+		({ approvalJob }) => {
+			approvalJob.run_attempt = 2;
+		},
+	],
+	[
+		"approval completed after Apply started",
+		({ approvalJob }) => {
+			approvalJob.completed_at = "2026-01-01T10:00:01Z";
 		},
 	],
 	[
@@ -667,6 +712,18 @@ for (const [name, breakProof] of [
 		},
 	],
 	[
+		"missing log resource version",
+		({ log }) => {
+			delete log.metadata.resourceVersion;
+		},
+	],
+	[
+		"noncanonical protected output bytes",
+		({ log }) => {
+			log.data["output.log.gz"] += "\n";
+		},
+	],
+	[
 		"later replacement output",
 		({ log }) => {
 			log.metadata.managedFields[0].time = "2026-01-01T10:01:00Z";
@@ -690,10 +747,12 @@ for (const [name, breakProof] of [
 	],
 ]) {
 	test(`closed original sender remains unknown with ${name}`, async () => {
-		const { ledger, store, attempt, target, evidence, read } =
-			await closureCase();
+		const { ledger, store, attempt, target, read } = await closureCase(
+			undefined,
+			"current",
+			breakProof,
+		);
 		const patches = ledger.patchCount();
-		breakProof(evidence);
 		assert.equal(await read("plan"), "original-unknown");
 		assert.equal(await read("apply"), "original-unknown");
 		assert.equal(ledger.patchCount(), patches);
@@ -2306,6 +2365,10 @@ for (const [failure, scenario] of [
 	["journal", "identifies model-facts readback failure after event replay"],
 	["render", "reports only the fixed code when the selected App render drifts"],
 	[
+		"retry-budget",
+		"allocates the last authorized retry through protected preparation and refuses a fourth",
+	],
+	[
 		"events",
 		"retains the original submission when Runtime event readback fails",
 	],
@@ -2317,6 +2380,7 @@ for (const [failure, scenario] of [
 	test(`the protected production CLI ${scenario}`, {
 		skip:
 			failure !== "render" &&
+			failure !== "retry-budget" &&
 			!fixedRecoveryApp &&
 			"requires the independently checked-out and built App source",
 		timeout: 90_000,
@@ -2336,8 +2400,9 @@ for (const [failure, scenario] of [
 			protocolVersion: 1,
 		};
 		const appDirectory = join(directory, "source");
+		const stopsAtRender = failure === "render" || failure === "retry-budget";
 		let sourceCommit;
-		if (failure === "render")
+		if (stopsAtRender)
 			sourceCommit = createProtectedPreflightApp(
 				appDirectory,
 				toolDirectory,
@@ -2463,7 +2528,7 @@ for (const [failure, scenario] of [
 			AGENT_INFRA_SOURCE_WORKTREE: appDirectory,
 			AGENT_INFRA_RELAY_KEY_FILE: relayKeyFile,
 			AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: protection,
-			PROTECTED_PREFLIGHT_APP_DRIFT: failure === "render" ? "attestation" : "",
+			PROTECTED_PREFLIGHT_APP_DRIFT: stopsAtRender ? "attestation" : "",
 			PROTECTED_PREFLIGHT_FIXTURE: JSON.stringify({
 				directory,
 				target,
@@ -2509,6 +2574,49 @@ for (const [failure, scenario] of [
 				);
 				return true;
 			});
+		if (failure === "retry-budget") {
+			const settled = {
+				authorityRef: "protected-sender-closed",
+				evidenceSha256: "c".repeat(64),
+			};
+			for (const [run, validationId] of [
+				["91", "initial-validation"],
+				["92", "retry-one-validation"],
+			]) {
+				const prepared = await store.prepare(measured, {
+					...origin,
+					run,
+					validationId,
+					principalRef: "production-direct-oidc",
+				});
+				assert.equal(prepared.status, "prepared");
+				await store.recordPreSubmitFailure(
+					measured,
+					prepared.attempt.reservationRef,
+					settled,
+				);
+			}
+			const before = await store.read(measured);
+			assert.equal(before.priorRetryAttempt, undefined);
+			await assertDiagnostic("PREFLIGHT_PROTECTED_APP_DRIFT");
+			const third = await store.read(measured);
+			assert.equal(third.attempt.origin.run, origin.run);
+			assert.deepEqual(third.priorAttempt, before.priorAttempt);
+			assert.deepEqual(third.priorRetryAttempt, before.attempt);
+			assert.equal(third.attempt.receiverProbe, undefined);
+			assert.equal(third.attempt.submission, undefined);
+			await store.recordPreSubmitFailure(
+				measured,
+				third.attempt.reservationRef,
+				settled,
+			);
+			const closed = await store.read(measured);
+			await assertDiagnostic("PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
+			assert.deepEqual(await store.read(measured), closed);
+			assert.deepEqual(JSON.parse(readFileSync(state, "utf8")).resources, {});
+			assert.equal(existsSync(join(directory, "requests.json")), false);
+			return;
+		}
 		if (failure === "render") {
 			await assertDiagnostic("PREFLIGHT_PROTECTED_APP_DRIFT");
 			const { attempt } = await store.read(measured);
@@ -3432,8 +3540,8 @@ test("independent workflows contend on one persisted Kubernetes Secret", {
 	assert.equal(stored.data["results.gz"], archive);
 });
 
-test("a verified failure before sending allows one new attempt and preserves the original", async () => {
-	const { request } = secret();
+test("verified failures allow two retries and preserve the entire legacy and new history", async () => {
+	const { request, loseNextPatchResponse, patchCount } = secret();
 	const first = createPreflightAttemptStore(request);
 	await first.recordLegacyResolution(tuple, {
 		...cutover,
@@ -3469,14 +3577,53 @@ test("a verified failure before sending allows one new attempt and preserves the
 		second.attempt.reservationRef,
 		failure,
 	);
+	const previous = await next.read(tuple);
+	const count = patchCount();
 	assert.equal(
-		(await first.prepare(tuple, { ...origin, run: "125" })).status,
+		(
+			await first.prepare(tuple, {
+				...origin,
+				run: "125",
+				validationId: "other-authorization",
+				authorizationRevision: "changed",
+			})
+		).status,
 		"existing",
 	);
-	assert.equal(
-		(await next.read(tuple)).attempt.reservationRef,
-		second.attempt.reservationRef,
+	assert.equal(patchCount(), count);
+	const retryOrigin = { ...origin, run: "125", validationId: "validation-3" };
+	loseNextPatchResponse();
+	const race = await Promise.all([
+		first.prepare(tuple, retryOrigin),
+		next.prepare(tuple, {
+			...retryOrigin,
+			run: "126",
+			validationId: "competing-validation",
+		}),
+	]);
+	assert.deepEqual(race.map((result) => result.status).sort(), [
+		"existing",
+		"prepared",
+	]);
+	const third = await next.read(tuple);
+	assert.deepEqual(third.priorAttempt, previous.priorAttempt);
+	assert.deepEqual(third.priorRetryAttempt, previous.attempt);
+	assert.equal(race[0].attempt.reservationRef, race[1].attempt.reservationRef);
+	await next.recordPreSubmitFailure(
+		tuple,
+		third.attempt.reservationRef,
+		failure,
 	);
+	const after = await next.read(tuple);
+	assert.deepEqual(
+		await first.prepare(tuple, {
+			...origin,
+			run: "127",
+			validationId: "out-of-budget",
+		}),
+		after,
+	);
+	assert.equal(after.attempt.reservationRef, third.attempt.reservationRef);
 });
 
 test("the semantic key is canonical and distinguishes an ECI measurement from ACS", () => {
@@ -3567,7 +3714,19 @@ test("an expired verified measurement can renew even when adoption was interrupt
 		...cutover,
 		outcome: "no-prior-attempt",
 	});
+	for (const [run, validationId] of [
+		["120", "expired-initial"],
+		["121", "expired-first-retry"],
+	]) {
+		const prior = await writer.prepare(tuple, { ...origin, run, validationId });
+		assert.equal(prior.status, "prepared");
+		await writer.recordPreSubmitFailure(tuple, prior.attempt.reservationRef, {
+			authorityRef: "protected-sender-closed",
+			evidenceSha256: "c".repeat(64),
+		});
+	}
 	const { attempt } = await writer.prepare(tuple, origin);
+	const history = await writer.read(tuple);
 	const { submission } = await writer.registerSubmission(
 		tuple,
 		attempt.reservationRef,
@@ -3608,6 +3767,19 @@ test("an expired verified measurement can renew even when adoption was interrupt
 		"prepared",
 	);
 	assert.deepEqual(fixture.archive(), []);
+	const stored = JSON.parse(
+		await fixture.request(["get", "secret", preflightResultSecret]),
+	);
+	const ledger = JSON.parse(
+		gunzipSync(
+			Buffer.from(stored.data["measurement-attempts.v1.gz"], "base64"),
+		),
+	);
+	const [completed] =
+		ledger.records[measurementTupleKey(tuple)].priorCompletions;
+	assert.deepEqual(completed.priorAttempt, history.priorAttempt);
+	assert.deepEqual(completed.priorRetryAttempt, history.priorRetryAttempt);
+	assert.equal(completed.reservationRef, attempt.reservationRef);
 });
 
 test("protected archive admission reads the original record for supported batch sizes", async (t) => {

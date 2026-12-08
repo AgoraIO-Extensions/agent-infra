@@ -54,13 +54,19 @@ export function requireOriginalPlan(reader: ReturnType<typeof previewArtifactRea
 type ArtifactReader = ReturnType<typeof previewArtifactReader>;
 type ReadProtectedLog = (namespace: string, name: string) => string;
 
-// Only these frozen implementations establish the meaning of the historical progress line.
-// The private wrapper's fallback differs from the Node child's fixed code and production never retries the child.
-const closedSenderToolTree = "aeebd6d2b9dc2b91984434df1511e923c120bca9";
-const closedSenderHelmCommit = "308f5da104f4240bc0bcedad3ee5a579f18175e0";
+// Both frozen source pairs require CAS before the first receiver request. Their wrapper scripts
+// are byte-identical and emit the terminal progress line after the protected child closes.
+const closedSenderSources = {
+	"972bc5640af6a7f5f5dd1601a58df91ff7bd853e": {
+		tree: "aeebd6d2b9dc2b91984434df1511e923c120bca9", helm: "308f5da104f4240bc0bcedad3ee5a579f18175e0",
+	},
+	"6d14854d0622132a307b8f4cb24b1acfa851d164": {
+		tree: "58fa46c134169b0da7703a2a5f1e23a26a17d02f", helm: "906274f7c80c56c5d2b61a2107c47e3a5623ba58",
+	},
+} as const;
 const fixedSenderFailure = "ACK_TEMPLATE_PREFLIGHT_FAILED";
 
-function originalApplyStep(jobs: unknown, run: number, attempt: number, source: string) {
+function originalApplyStep(jobs: unknown, run: number, attempt: number, source: string, requiresApproval: boolean) {
 	assert(Array.isArray(jobs), unknown);
 	const jobResult = (name: string, conclusion: string) => {
 		const matches = jobs.filter(job => job.name === name);
@@ -72,6 +78,12 @@ function originalApplyStep(jobs: unknown, run: number, attempt: number, source: 
 	};
 	const plan = jobResult("Plan", "success");
 	const job = jobResult("Apply", "failure");
+	if (requiresApproval) {
+		const review = jobResult("Approve", "success");
+		assert(Date.parse(plan.completed_at) <= Date.parse(review.started_at) &&
+			Date.parse(review.started_at) <= Date.parse(review.completed_at) &&
+			Date.parse(review.completed_at) <= Date.parse(job.started_at), unknown);
+	}
 	assert(Array.isArray(job.steps) && job.steps.every(step => step.status === "completed"), unknown);
 	const step = (name: string, conclusion: string) => {
 		const matches = job.steps.filter(item => item.name === name);
@@ -95,10 +107,13 @@ function originalApplyStep(jobs: unknown, run: number, attempt: number, source: 
 export function observeClosedOriginalSender(reader: ArtifactReader, readLog: ReadProtectedLog, tuple: MeasurementTuple,
 	attempt: PreflightAttempt, authorizationRevision: string, ledger: OriginalReservationSnapshot) {
 	const { origin } = attempt;
+	const tool = origin.tool;
 	assert(!attempt.receiverProbe && !attempt.submission && !attempt.preSubmitFailure &&
 		origin.principalRef === "production-direct-oidc" && origin.authorizationRevision === authorizationRevision &&
 		tuple.purpose === "capacity-and-model" && ["codex", "claude", "opencode", "pi"].includes(tuple.templateId) &&
-		origin.tool?.treeSha === closedSenderToolTree, unknown);
+		tool && tool.protocolVersion === 1 && Object.hasOwn(closedSenderSources, tool.sourceSha), unknown);
+	const source = closedSenderSources[tool.sourceSha as keyof typeof closedSenderSources];
+	assert(tool.treeSha === source.tree, unknown);
 
 	const { artifact: originalPlan, native, plan, jobs } = requireOriginalPlan(reader, tuple, attempt);
 	const id = Number(origin.run);
@@ -107,21 +122,21 @@ export function observeClosedOriginalSender(reader: ArtifactReader, readLog: Rea
 		native.path?.split("@")[0] === ".github/workflows/deploy-production.yml" &&
 		native.repository?.id === originalPlan.run.repository_id && native.head_repository?.id === native.repository.id &&
 		native.repository.full_name === "AgoraIO-Extensions/agent-infra" && native.head_repository.full_name === native.repository.full_name, unknown);
-	const commit = reader.json(`git/commits/${origin.tool.sourceSha}`);
-	assert(commit?.sha === origin.tool.sourceSha && commit.tree?.sha === origin.tool.treeSha, unknown);
+	const commit = reader.json(`git/commits/${tool.sourceSha}`);
+	assert(commit?.sha === tool.sourceSha && commit.tree?.sha === source.tree, unknown);
 	const step = originalApplyStep(jobs ?? reader.json(`actions/runs/${id}/attempts/${runAttempt}/jobs`).jobs,
-		id, runAttempt, origin.tool.sourceSha);
+		id, runAttempt, tool.sourceSha, plan.approval.required);
 	// The protected Plan reads this installation's ledger. A replayed snapshot cannot
 	// supply the server-assigned creation time of the Secret that existed at that Plan.
 	assert(ledger.createdAt < step.planStarted, unknown);
 	const applyArtifact = reader.readVerified(id, `deploy-apply-receipt-${origin.attempt}`, "deploy-receipt.json");
-	assert(applyArtifact?.run?.id === id && applyArtifact.run.head_sha === origin.tool.sourceSha &&
+	assert(applyArtifact?.run?.id === id && applyArtifact.run.head_sha === tool.sourceSha &&
 		applyArtifact.run.head_branch === "main" && applyArtifact.run.repository_id === originalPlan.run.repository_id &&
 		applyArtifact.run.head_repository_id === originalPlan.run.repository_id && applyArtifact.id !== originalPlan.id, unknown);
 
 	const apply = JSON.parse(applyArtifact.text);
 	const keys = plan.preflightMeasurementKeys;
-	assert(plan.helmCommit === closedSenderHelmCommit && plan.preflight === "required" &&
+	assert(plan.helmCommit === source.helm && plan.preflight === "required" &&
 		!plan.preflightReconcileOnly && /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(plan.version) &&
 		Number.isSafeInteger(plan.publication?.runId) && plan.publication.runId > 0 &&
 		Number.isSafeInteger(plan.publication?.attempt) && plan.publication.attempt > 0 && Array.isArray(keys) && new Set(keys).size === keys.length &&
@@ -149,6 +164,7 @@ export function observeClosedOriginalSender(reader: ArtifactReader, readLog: Rea
 	const fields = metadata?.managedFields;
 	assert(log.kind === "Secret" && log.type === "Opaque" && metadata?.name === name && metadata.namespace === namespace &&
 		typeof metadata.uid === "string" && identifier.test(metadata.uid) && metadata.labels?.["agent-infra.agora.io/deploy-log"] === "true" &&
+		typeof metadata.resourceVersion === "string" && identifier.test(metadata.resourceVersion) &&
 		created >= step.started && created <= step.ended && Array.isArray(fields) &&
 		typeof log.data?.["output.log.gz"] === "string", unknown);
 	// The exact native attempt and its receipt identify the producer. Field ownership can exclude
@@ -156,7 +172,9 @@ export function observeClosedOriginalSender(reader: ArtifactReader, readLog: Rea
 	const writers = fields.filter(field => Object.hasOwn(field.fieldsV1?.["f:data"] ?? {}, "f:output.log.gz"));
 	assert(writers.length === 1 && writers[0].manager === "deploy-executor" && writers[0].operation === "Apply" &&
 		writers[0].fieldsType === "FieldsV1" && Date.parse(writers[0].time) >= created && Date.parse(writers[0].time) <= step.ended, unknown);
-	const bytes = gunzipSync(Buffer.from(log.data["output.log.gz"], "base64"), { maxOutputLength: 64 * 1024 * 1024 });
+	const compressed = Buffer.from(log.data["output.log.gz"], "base64");
+	assert(compressed.toString("base64") === log.data["output.log.gz"], unknown);
+	const bytes = gunzipSync(compressed, { maxOutputLength: 64 * 1024 * 1024 });
 	const sections = bytes.toString("utf8").split("\n$ deploy.sh prod preflight\n");
 	assert(sections.length === 2, unknown);
 	const output = sections[1]!;
@@ -171,8 +189,9 @@ export function observeClosedOriginalSender(reader: ArtifactReader, readLog: Rea
 		failure: {
 			authorityRef: "protected-sender-closed",
 			evidenceSha256: createHash("sha256").update(JSON.stringify([measurementTupleKey(tuple), attempt.reservationRef,
-				ledger.uid, ledger.createdAt, origin, originalPlan.id, originalPlan.digest,
-				applyArtifact.id, applyArtifact.digest, step.id, metadata.uid,
+				ledger.uid, ledger.resourceVersion, ledger.createdAt, origin, originalPlan.id, originalPlan.digest,
+				applyArtifact.id, applyArtifact.digest, step.id, metadata.uid, metadata.resourceVersion,
+				createHash("sha256").update(compressed).digest("hex"),
 				createHash("sha256").update(bytes).digest("hex")])).digest("hex"),
 		},
 		log: { namespace, name, uid: metadata.uid as string },
