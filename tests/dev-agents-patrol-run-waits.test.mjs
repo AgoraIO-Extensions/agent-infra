@@ -208,6 +208,44 @@ test("a person's task or an event wakes its owner at the check time, at most onc
 	}
 });
 
+// #5445: deliver re-declares a timed blocker with a later check time after
+// each check; the owner is woken again at that time, not a day later.
+test("a timed blocker declared again with a later check time wakes its owner again at that time", async () => {
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+	});
+	try {
+		const now = new Date();
+		const at = (minutes) => new Date(now.getTime() + minutes * 60_000);
+		run.state("own", "5423", "--session", OWNER);
+		const declare = (minutes) =>
+			run.state(
+				...["blocker", "open", "ci-5426", "--agent", "main", "--issue", "5423"],
+				...["--wait", "event", "--conclusion", "CI 跑完"],
+				...["--check-at", at(minutes).toISOString()],
+			);
+		declare(20);
+		const woken = [];
+		const round = async (minutes) => {
+			await run.round(at(minutes));
+			woken.push(
+				run.codex.queued
+					.splice(0)
+					.filter((item) => item.message.includes("卡点 ci-5426 到了复查时间"))
+					.length,
+			);
+		};
+		await round(25); // due at +20: woken
+		declare(45); // the owner checked and asks again for +45
+		await round(30); // not due yet
+		await round(50); // due at +45: woken again
+		await round(65); // same check time, already woken
+		assert.deepEqual(woken, [1, 0, 1, 0]);
+	} finally {
+		run.close();
+	}
+});
+
 test("a blocker without a wait condition goes back to its owner once a day, never to the user", async () => {
 	const run = harness({
 		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },

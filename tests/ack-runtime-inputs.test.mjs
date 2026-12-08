@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import {
 	cp,
 	mkdir,
@@ -38,6 +38,7 @@ import {
 	recoveryAdoptionPreparationKey,
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
+import { planOriginalRecoveryUpgrade } from "../deploy/ack/isolated-recovery-helm-plan.ts";
 import { publishRuntimeInputs } from "../deploy/ack/runtime-inputs.ts";
 import { prepareReserveInput } from "../deploy/ack/session-reserve-inputs.ts";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
@@ -50,6 +51,8 @@ import {
 	sessionSandboxResourceCostsV1,
 	workloadResourceConfigurationHashV1,
 } from "../packages/platform-core/src/workload-resource-configuration.ts";
+
+import { runRecoveryPlanCli } from "./support/ack-recovery-plan-cli.mjs";
 
 const source = "a".repeat(40);
 const codexRepository =
@@ -5128,6 +5131,8 @@ async function namedHelmDryRun(
 		apiVersion: "v1",
 		type: "helm.sh/release.v1",
 		metadata: {
+			uid: "original-release-uid",
+			resourceVersion: "30",
 			name: historyName,
 			namespace,
 			labels: {
@@ -5165,6 +5170,40 @@ async function namedHelmDryRun(
 			return { name, versions: [entry], preferredVersion: entry };
 		});
 	const api = new Map([
+		[
+			"/openapi/v3",
+			{
+				paths: Object.fromEntries(
+					[...resources.keys()].map((version) => [
+						groupPath(version).slice(1),
+						{
+							serverRelativeURL: `/openapi/v3${groupPath(version)}?hash=ABC123`,
+						},
+					]),
+				),
+			},
+		],
+		...[...resources].map(([apiVersion, list]) => [
+			`/openapi/v3${groupPath(apiVersion)}`,
+			{
+				openapi: "3.0.0",
+				paths: Object.fromEntries(
+					[...list.values()].map(({ kind, name }) => {
+						const [group, version] =
+							apiVersion === "v1" ? ["", "v1"] : apiVersion.split("/");
+						return [
+							`${groupPath(apiVersion)}/namespaces/{namespace}/${name}/{name}`,
+							{
+								patch: {
+									"x-kubernetes-group-version-kind": { group, version, kind },
+									parameters: [{ name: "fieldValidation", in: "query" }],
+								},
+							},
+						];
+					}),
+				),
+			},
+		]),
 		["/version", { gitVersion: "v1.36.1", major: "1", minor: "36" }],
 		["/api", { apiVersion: "v1", kind: "APIVersions", versions: ["v1"] }],
 		[
@@ -5181,6 +5220,8 @@ async function namedHelmDryRun(
 			},
 		]),
 	]);
+	let allowHistoryCollection = false;
+	const namedResponses = new Map();
 	const server = createServer((request, response) => {
 		const { pathname, searchParams } = new URL(request.url, "http://127.0.0.1");
 		const selector = searchParams.get("labelSelector");
@@ -5188,8 +5229,7 @@ async function namedHelmDryRun(
 		let result = api.get(pathname) ?? current.get(pathname);
 		if (request.method !== "GET") code = 403;
 		else if (pathname === secretPath) {
-			const labels = new Set(selector?.split(","));
-			if (labels.has("owner=helm") && labels.has(`name=${release}`))
+			if (allowHistoryCollection && selector === `name=${release},owner=helm`)
 				result = { apiVersion: "v1", kind: "SecretList", items: [history] };
 			else code = 403;
 		} else if (
@@ -5197,7 +5237,27 @@ async function namedHelmDryRun(
 			!allowed.has(pathname.split("/").at(-1))
 		)
 			code = 403;
-		if (code === 200 && !result) code = 404;
+		if (code === 200 && !result) {
+			const forced = namedResponses.get(pathname);
+			if (forced) {
+				requests.push({
+					method: request.method,
+					pathname,
+					selector,
+					code: forced.code,
+				});
+				response.writeHead(forced.code, {
+					"content-type": forced.contentType ?? "application/json",
+				});
+				response.end(
+					typeof forced.body === "string"
+						? forced.body
+						: JSON.stringify(forced.body),
+				);
+				return;
+			}
+			code = 404;
+		}
 		requests.push({ method: request.method, pathname, selector, code });
 		response.writeHead(code, { "content-type": "application/json" });
 		response.end(
@@ -5210,6 +5270,13 @@ async function namedHelmDryRun(
 							status: "Failure",
 							reason: code === 403 ? "Forbidden" : "NotFound",
 							message: `${code === 403 ? "Secret GET forbidden" : "not found"}: ${pathname}`,
+							...(code === 404 &&
+								pathname.startsWith(`${secretPath}/`) && {
+									details: {
+										kind: "secrets",
+										name: pathname.split("/").at(-1),
+									},
+								}),
 							code,
 						},
 			),
@@ -5241,8 +5308,8 @@ async function namedHelmDryRun(
 		}),
 		{ mode: 0o600 },
 	);
-	const run = async (values, upgradeChart = chart) => {
-		// The loopback fixture has Discovery, but does not supply an OpenAPI schema.
+	const run = async (values, useCollection = false, upgradeChart = chart) => {
+		allowHistoryCollection = useCollection;
 		const proc = spawn(
 			binary,
 			[
@@ -5262,7 +5329,6 @@ async function namedHelmDryRun(
 				"-o",
 				"json",
 				"--dry-run=server",
-				"--disable-openapi-validation",
 			],
 			{ env: { ...process.env, HELM_DRIVER: "secret" } },
 		);
@@ -5277,10 +5343,33 @@ async function namedHelmDryRun(
 		proc.stdin.on("error", () => {});
 		proc.stdin.end(values);
 		const [status] = await once(proc, "close");
-		assert.equal(status, 0, stderr);
+		if (status !== 0)
+			throw Object.assign(new Error(stderr), { exitCode: status });
 		return JSON.parse(stdout);
 	};
-	return { allowed, binary, requests, run, secretPath };
+	const plan = async (values, configurationSecrets, upgradeChart = chart) =>
+		planOriginalRecoveryUpgrade({
+			directory: await mkdtemp(join(directory, "helm-plan-")),
+			helm: binary,
+			chart: upgradeChart,
+			release,
+			namespace,
+			values,
+			history,
+			configurationSecrets,
+			target: { server: new URL(`http://127.0.0.1:${server.address().port}`) },
+		});
+	return {
+		namedResponses,
+		allowed,
+		binary,
+		history,
+		plan,
+		requests,
+		run,
+		secretPath,
+		api: `http://127.0.0.1:${server.address().port}`,
+	};
 }
 
 for (const outcome of [
@@ -5569,7 +5658,10 @@ validationContext,loadValidation:async()=>json("${validationKey}")}]});
 			storageSize: f.capacity.storageSize,
 			storageClassName: f.capacity.storageClassName,
 		};
+		const runtimeHostDigest = `sha256:${"9".repeat(64)}`;
 		const workerModule = `${preface}
+const runtimeDigest = "${runtimeHostDigest}";
+if(runtimeDigest!=="${runtimeHostDigest}") throw Error("runtime image drift");
 import {createRequire} from "node:module";
 import {join} from "node:path";
 const require=createRequire(import.meta.url);
@@ -5597,6 +5689,7 @@ export const workloadInput={
 			images: {
 				api: `registry.example/platform-api@sha256:${"a".repeat(64)}`,
 				worker: `registry.example/platform-worker@sha256:${"b".repeat(64)}`,
+				runtimeHost: { digest: runtimeHostDigest },
 			},
 			sigCorePilot: "new",
 			sigCoreSdkTrialImage: activeImage,
@@ -6020,17 +6113,18 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			},
 			pvc: { name: "c1-original", uid: "original-pvc" },
 		};
+		const protectedEnvironment = (sha, command) => ({
+			GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+			GITHUB_EVENT_NAME: "workflow_dispatch",
+			GITHUB_REF: "refs/heads/main",
+			GITHUB_REF_PROTECTED: "true",
+			GITHUB_WORKFLOW_REF:
+				"AgoraIO-Extensions/agent-infra/.github/workflows/maintain-ack-4405.yml@refs/heads/main",
+			GITHUB_SHA: sha,
+			ACK_4405_COMMAND: command,
+		});
 		const protectedExecution = (sha, command) => {
-			const env = {
-				GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
-				GITHUB_EVENT_NAME: "workflow_dispatch",
-				GITHUB_REF: "refs/heads/main",
-				GITHUB_REF_PROTECTED: "true",
-				GITHUB_WORKFLOW_REF:
-					"AgoraIO-Extensions/agent-infra/.github/workflows/maintain-ack-4405.yml@refs/heads/main",
-				GITHUB_SHA: sha,
-				ACK_4405_COMMAND: command,
-			};
+			const env = protectedEnvironment(sha, command);
 			assertMaintenanceSource(env);
 			return env.GITHUB_SHA;
 		};
@@ -6069,8 +6163,12 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				directory,
 				mounted,
 			}));
+		if (nativeHelm) {
+			previous.secret = nativeHelm.history;
+			previous.digest = `sha256:${createHash("sha256").update(previous.secret.data.release).digest("hex")}`;
+		}
 		let preparationProof;
-		const verifyPreparation = (proof) => {
+		const preparationReply = (request, mode) => {
 			const originalRun = 96391;
 			const jobId = 96392;
 			const repo = {
@@ -6121,22 +6219,25 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					],
 				},
 			};
-			return verifyRecoveryPreparationRun(
-				proof,
-				{
-					GITHUB_RUN_ID: "96394",
-					GITHUB_REPOSITORY_ID: "10",
-					GITHUB_REPOSITORY_OWNER_ID: "20",
-				},
-				async (request, mode) => {
-					if (request === `actions/jobs/${jobId}/logs`) {
-						assert.equal(mode, "log");
-						return `2026-12-08T02:00:00.000Z ${JSON.stringify(preparationProof)}\n`;
-					}
-					return JSON.stringify(replies[request]);
-				},
-			);
+			if (request === `actions/jobs/${jobId}/logs`) {
+				assert.equal(mode, "log");
+				return `2026-12-08T02:00:00.000Z ${JSON.stringify(preparationProof)}\n`;
+			}
+			return JSON.stringify(replies[request]);
 		};
+		const githubEnvironment = {
+			GITHUB_RUN_ID: "96394",
+			GITHUB_RUN_ATTEMPT: "1",
+			GITHUB_REPOSITORY_ID: "10",
+			GITHUB_REPOSITORY_OWNER_ID: "20",
+		};
+		const verifyPreparation = (proof) =>
+			verifyRecoveryPreparationRun(
+				proof,
+				githubEnvironment,
+				async (request, mode) => preparationReply(request, mode),
+			);
+
 		const adoption = {
 			operation: "adopt",
 			executorSource: adoptionExecutorSource,
@@ -6195,11 +6296,23 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				slot.metadata.resourceVersion = `${slot.metadata.resourceVersion}x`;
 				order.push(key === recoveryAdoptionAttemptKey ? "claim" : "freeze");
 			},
-			async helm(dry, restoredChart, encoded) {
+			async helm(
+				dry,
+				restoredChart,
+				encoded,
+				_expectedHash,
+				configurationSecrets,
+			) {
 				const config = JSON.parse(encoded);
 				const rendered =
 					nativeHelm && dry
-						? await nativeHelm.run(encoded, restoredChart)
+						? configurationSecrets
+							? await nativeHelm.plan(
+									encoded,
+									configurationSecrets,
+									restoredChart,
+								)
+							: await nativeHelm.run(encoded, true, restoredChart)
 						: {
 								name: release,
 								namespace,
@@ -6208,6 +6321,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 								config,
 								manifest: helm(config, true, restoredChart),
 							};
+				assert.deepEqual(rendered.config, config);
 				const mountedAdoptions = mounted(rendered.manifest).filter(
 					(item) => item.kind === "Secret" && item.data?.[validationKey],
 				);
@@ -6470,6 +6584,9 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					).name,
 				);
 			}
+			t.diagnostic(
+				"First freeze used the installed r30 Chart despite the same-version executor Chart adding an API/Worker environment entry",
+			);
 			assert.equal(frozenRecord.baselineReleaseSha256, previous.digest);
 			const changed = structuredClone(previous);
 			changed.record.chart.files[0].data = b64(
@@ -6610,6 +6727,22 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				);
 			}
 			initialSlot.data[preparationKey] = originalEncodedPreparation;
+			await assert.rejects(nativeHelm.run(frozenValues), {
+				exitCode: 1,
+				message: /UPGRADE FAILED: query: failed to query with labels/u,
+			});
+			assert.deepEqual(
+				nativeHelm.requests
+					.splice(0)
+					.map(({ method, pathname, code }) => [method, pathname, code]),
+				[
+					["GET", "/version", 200],
+					["GET", nativeHelm.secretPath, 403],
+				],
+			);
+			t.diagnostic(
+				"Helm v3.18.5 direct exit 1 after GET /version 200 and Secret collection GET 403",
+			);
 			const deniedDir = join(directory, "freeze-without-named-get");
 			await mkdir(deniedDir, { mode: 0o700 });
 			await assert.rejects(
@@ -6619,7 +6752,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					executorSource: planExecutorSource,
 					directory: deniedDir,
 				}),
-				/Secret GET forbidden/u,
+				/ACK_4405_ADOPTION_HELM_PLAN_FAILED/u,
 			);
 			assert.equal(initialSlot.data[recoveryAdoptionAttemptKey], undefined);
 			assert(
@@ -6634,19 +6767,358 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			for (const name of Object.values(preparation.configurationSecrets))
 				nativeHelm.allowed.add(name);
 			await assert.rejects(
-				nativeHelm.run(JSON.stringify(withNewTimestamp)),
-				/Secret GET forbidden/u,
+				nativeHelm.plan(
+					JSON.stringify(withNewTimestamp),
+					preparation.configurationSecrets,
+				),
+				/ACK_4405_ADOPTION_HELM_PLAN_FAILED/u,
 			);
+			assert(
+				nativeHelm.requests.every(
+					({ pathname }) =>
+						!changedConfigurationNames.some(
+							(name) => pathname === `${nativeHelm.secretPath}/${name}`,
+						),
+				),
+			);
+			const apiName = preparation.configurationSecrets.api;
+			const apiPath = `${nativeHelm.secretPath}/${apiName}`;
+			const notFound = {
+				apiVersion: "v1",
+				kind: "Status",
+				status: "Failure",
+				reason: "NotFound",
+				code: 404,
+				details: { kind: "secrets", name: apiName },
+			};
+			const exactSecret = {
+				apiVersion: "v1",
+				kind: "Secret",
+				type: "Opaque",
+				metadata: {
+					name: apiName,
+					namespace,
+					uid: "configuration-uid",
+					resourceVersion: "30",
+					labels: { "app.kubernetes.io/managed-by": "Helm" },
+					annotations: helmAnnotations,
+				},
+			};
+			const malformedReads = [
+				[
+					"unstructured-404",
+					{
+						code: 404,
+						contentType: "text/plain",
+						body: "fixture intermediary returned 404",
+					},
+				],
+				[
+					"wrong-name-404",
+					{
+						code: 404,
+						body: {
+							...notFound,
+							details: { kind: "secrets", name: "other-secret" },
+						},
+					},
+				],
+				["status-200", { code: 200, body: notFound }],
+				[
+					"wrong-name-200",
+					{
+						code: 200,
+						body: {
+							...exactSecret,
+							metadata: { ...exactSecret.metadata, name: "other-secret" },
+						},
+					},
+				],
+				[
+					"wrong-namespace-200",
+					{
+						code: 200,
+						body: {
+							...exactSecret,
+							metadata: {
+								...exactSecret.metadata,
+								namespace: "other-namespace",
+							},
+						},
+					},
+				],
+				[
+					"wrong-kind-200",
+					{ code: 200, body: { ...exactSecret, kind: "ConfigMap" } },
+				],
+			];
+			for (const [label, response] of malformedReads) {
+				nativeHelm.namedResponses.set(apiPath, response);
+				const abnormalDir = await mkdtemp(
+					join(directory, "abnormal-named-get-"),
+				);
+				await assert.rejects(
+					recoverOriginalCodex({
+						...adoption,
+						operation: "plan",
+						executorSource: planExecutorSource,
+						directory: abnormalDir,
+					}),
+					/ACK_4405_ADOPTION_HELM_PLAN_FAILED/u,
+					label,
+				);
+				assert.equal(
+					initialSlot.data[recoveryAdoptionAttemptKey],
+					undefined,
+					label,
+				);
+			}
+			nativeHelm.namedResponses.set(apiPath, { code: 200, body: exactSecret });
+			assert.equal(
+				(await nativeHelm.plan(frozenValues, preparation.configurationSecrets))
+					.version,
+				31,
+			);
+			t.diagnostic(
+				"Helm rejected abnormal 200 and 404 named responses without recording planned, and accepted an exact v1 Secret",
+			);
+			nativeHelm.namedResponses.delete(apiPath);
+			nativeHelm.requests.length = 0;
 			const originalClock = Date.now;
 			t.mock.method(Date, "now", () => originalClock() + 2_000);
 		}
 
-		const plan = await recoverOriginalCodex({
-			...adoption,
-			operation: "plan",
-			executorSource: planExecutorSource,
-			directory: planDir,
-		});
+		const planInCommand = async () => {
+			const deploymentImages = [
+				["web", "web", "web"],
+				["api", "platform-api", "platform-api"],
+				["worker", "platform-worker", "platform-worker"],
+				["directory", "enterprise-directory-sync", "directory"],
+			].map(([deployment, name, container]) => {
+				const image = get(
+					"deployment",
+					`agent-infra-${deployment}`,
+				).spec.template.spec.containers.find(
+					(item) => item.name === container,
+				).image;
+				return { name, source: image, digest: image.split("@")[1] };
+			});
+			const runtimeImage = get(
+				"deployment",
+				"agent-infra-worker",
+			).spec.template.spec.containers.find(
+				(item) => item.name === "platform-worker",
+			);
+			const runtimeRepository = runtimeImage.env.find(
+				(item) => item.name === "AGENT_INFRA_RUNTIME_IMAGE_REPOSITORY",
+			).value;
+			const workerConfiguration = configurationMount(
+				get("deployment", "agent-infra-worker").spec.template.spec,
+				"worker",
+			).name;
+			const history = nativeHelm.history;
+			const digest = (value) =>
+				`sha256:${createHash("sha256").update(value).digest("hex")}`;
+			const app = { run: "96390", attempt: "1", source: previousSource };
+			const runnerSecret = "ack4405-maintenance";
+			f.cluster.set(`secret/${runnerSecret}`, {
+				metadata: {
+					name: runnerSecret,
+					namespace,
+					uid: "supply-uid",
+					resourceVersion: "2",
+				},
+				data: {
+					"maintenance.json": b64(
+						JSON.stringify({
+							schemaVersion: 1,
+							release,
+							target: trusted,
+							app,
+							codex: app,
+							workerConfiguration: {
+								name: workerConfiguration,
+								sha256: digest(
+									Buffer.from(
+										get("secret", workerConfiguration).data[
+											"configuration.mjs"
+										],
+										"base64",
+									),
+								),
+							},
+							repair: {
+								revision: 30,
+								helmHistoryRetained: true,
+								releaseSha256: digest(history.data.release),
+								previousDigest: `sha256:${"0".repeat(64)}`,
+								runtimeHostDigest,
+							},
+							recoveryQualificationIntent: approvedIntent,
+						}),
+					),
+					"codex-recovery-adoption.json": b64(JSON.stringify(request)),
+				},
+			});
+			f.cluster.set("namespace/kube-system", {
+				metadata: { uid: trusted.clusterUid, resourceVersion: "1" },
+			});
+			f.cluster.set(`namespace/${namespace}`, {
+				metadata: {
+					name: namespace,
+					uid: trusted.namespaceUid,
+					resourceVersion: "1",
+					labels: {
+						"agent-infra.agora.io/bootstrap-id": trusted.installationId,
+					},
+				},
+			});
+			f.cluster.set(`secret/${history.metadata.name}`, history);
+			const calls = [];
+			const result = await runRecoveryPlanCli({
+				directory,
+				repositoryRoot,
+				helm: nativeHelm.binary,
+				api: nativeHelm.api,
+				env: {
+					...protectedEnvironment(planExecutorSource, "plan-codex-recovery"),
+					...githubEnvironment,
+				},
+				dispatch({ file, args, input, path }) {
+					if (file === "github") {
+						const prefix = "/repos/AgoraIO-Extensions/agent-infra/";
+						assert(path.startsWith(prefix));
+						return preparationReply(
+							path.slice(prefix.length),
+							path.endsWith("/logs") ? "log" : "json",
+						);
+					}
+					if (file === "gh") {
+						const candidate = args
+							.at(-1)
+							.includes(`/runs/${recoveryPublication.run}/`);
+						return JSON.stringify(
+							candidate
+								? {
+										status: "planned",
+										sourceSha: recoveryPublication.source,
+										images: [
+											{
+												name: "agent-runtime-codex",
+												source: `${codexRepository}@${entry.imageDigest}`,
+												digest: entry.imageDigest,
+											},
+										],
+									}
+								: {
+										status: "planned",
+										sourceSha: previousSource,
+										images: [
+											...deploymentImages,
+											{
+												name: "agent-runtime-codex",
+												source: activeImage,
+												digest: previousDigest,
+											},
+											{
+												name: "agent-runtime-host",
+												source: `${runtimeRepository}@${runtimeHostDigest}`,
+												digest: runtimeHostDigest,
+											},
+										],
+									},
+						);
+					}
+					assert.deepEqual(args.slice(0, 1), ["--kubeconfig"]);
+					let command = args.slice(2);
+					if (command[0] === "--namespace") command = command.slice(3);
+					calls.push(command);
+					if (command[0] === "version")
+						return JSON.stringify({ serverVersion: { gitVersion: "v1.36.1" } });
+					if (
+						command[0] === "get" &&
+						command[1] === "secret" &&
+						command[2] === history.metadata.name.replace(/30$/u, "31")
+					) {
+						throw Object.assign(new Error("successor absent"), {
+							status: 1,
+							stderr: `Error from server (NotFound): secrets "${command[2]}" not found\n`,
+						});
+					}
+					if (command[0] === "patch") {
+						assert.deepEqual(command.slice(0, 4), [
+							"patch",
+							"secret",
+							candidateReceiptName,
+							"--type=json",
+						]);
+						const patch = JSON.parse(readFileSync(command[5], "utf8"));
+						const current = get("secret", candidateReceiptName);
+						assert.deepEqual(patch.slice(0, 3), [
+							{
+								op: "test",
+								path: "/metadata/uid",
+								value: current.metadata.uid,
+							},
+							{
+								op: "test",
+								path: "/metadata/resourceVersion",
+								value: current.metadata.resourceVersion,
+							},
+							{ op: "test", path: "/data", value: current.data },
+						]);
+						assert.equal(patch[3].path, `/data/${recoveryAdoptionAttemptKey}`);
+						adoption.claim(current, patch[3].value, recoveryAdoptionAttemptKey);
+						return `secret/${candidateReceiptName}`;
+					}
+					return kubectl(command, input);
+				},
+			});
+			assert.deepEqual(result.diagnostics, []);
+			assert.equal(result.code, 0, result.stderr);
+			assert.equal(result.stderr, "");
+			assert.equal(calls.filter((command) => command[0] === "patch").length, 1);
+			assert(
+				calls.every(
+					(command) =>
+						["get", "version", "patch"].includes(command[0]) ||
+						(command[0] === "-n" &&
+							(command[2] === "get" ||
+								(command[2] === "exec" &&
+									command.at(-2) === "candidate-reference"))),
+				),
+			);
+			const namedHistoryReads = calls.filter(
+				([verb, kind, name]) =>
+					verb === "get" &&
+					kind === "secret" &&
+					name.startsWith("sh.helm.release"),
+			);
+			assert(
+				namedHistoryReads.filter(
+					(command) => command[2].endsWith("v30") && command.at(-1) === "json",
+				).length >= 3,
+			);
+			assert(
+				namedHistoryReads.filter(
+					(command) => command[2].endsWith("v31") && command.at(-1) === "name",
+				).length >= 3,
+			);
+			assert(
+				calls
+					.filter(([verb, kind]) => verb === "get" && kind === "secret")
+					.every((command) => command[2] && command[2] !== "-o"),
+			);
+			return JSON.parse(result.stdout);
+		};
+		const plan = nativeHelm
+			? await planInCommand()
+			: await recoverOriginalCodex({
+					...adoption,
+					operation: "plan",
+					executorSource: planExecutorSource,
+					directory: planDir,
+				});
 		assert.equal(plan.status, "planned");
 		if (nativeHelm) {
 			for (const field of ["uid", "resourceVersion"]) {
@@ -6669,25 +7141,41 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			preparation.configurationSecrets,
 		);
 		if (nativeHelm) {
-			for (const name of Object.values(preparation.configurationSecrets))
-				assert(
-					nativeHelm.requests.some(
-						({ pathname, code }) =>
-							code === 404 && pathname === `${nativeHelm.secretPath}/${name}`,
-					),
-				);
+			const secretRequests = nativeHelm.requests.filter(({ pathname }) =>
+				pathname.startsWith(`${nativeHelm.secretPath}/`),
+			);
+			assert.deepEqual(
+				secretRequests
+					.map(({ pathname, code }) => `${pathname} ${code}`)
+					.sort(),
+				Object.values(preparation.configurationSecrets)
+					.map((name) => `${nativeHelm.secretPath}/${name} 404`)
+					.sort(),
+			);
+			assert(
+				nativeHelm.requests.some(
+					({ pathname, code }) =>
+						pathname === "/openapi/v3/api/v1" && code === 200,
+				),
+			);
 			assert(
 				nativeHelm.requests.every(
-					({ method, pathname, selector }) =>
+					({ method, pathname }) =>
 						method === "GET" &&
-						(pathname !== nativeHelm.secretPath ||
-							(selector.includes("owner=helm") &&
-								selector.includes(`name=${release}`))),
+						pathname !== nativeHelm.secretPath &&
+						(!pathname.startsWith(`${nativeHelm.secretPath}/`) ||
+							Object.values(preparation.configurationSecrets).some(
+								(name) => pathname === `${nativeHelm.secretPath}/${name}`,
+							)),
 				),
+			);
+			t.diagnostic(
+				"Formal maintenance CLI exit 0 with Helm v3.18.5, target OpenAPI, two frozen Secret GETs, and one plan CAS",
 			);
 		}
 		assert.equal(plan.planExecutorSource, planExecutorSource);
 		assert.match(plan.validationRef, /^template-[a-f0-9]{64}$/u);
+		assert.equal(plan.validationRef, frozenRecord.validationRef);
 		assert.deepEqual(order.splice(0), ["claim"]);
 		await assert.rejects(
 			recoverOriginalCodex({
