@@ -16,7 +16,7 @@ import { createConnection, createServer } from "node:net";
 import { constants as osConstants, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
@@ -1515,42 +1515,95 @@ const preflightFailures = {
 		expected: "ACK_TEMPLATE_PREFLIGHT_FAILED",
 	},
 };
-for (const mode of [
-	...Object.keys(preflightFailures),
-	"named-success",
-	"foreign-resource",
-	"foreign-resource-forward-failed",
-	"forward-failed",
-	"claim-changed",
-	"occupied",
-	"name-collision",
-	"wrong-guard-owner",
-	"terminating-namespace",
-	"target-drift",
-	...extraQualificationPermissions,
-	"dry-run-pod-drift",
-	"dry-run-pod-denied",
-	"expired-claim",
-	"expired-publication",
-	"intent-success",
-	...Object.keys(intentFailures).filter(
-		(mode) =>
-			!["intent-readback-mismatch", "intent-predecessor-mismatch"].includes(
-				mode,
-			),
-	),
-	...[
+describe("protected recovery qualification", () => {
+	for (const mode of [
+		...Object.keys(preflightFailures),
+		"named-success",
+		"foreign-resource",
+		"foreign-resource-forward-failed",
+		"forward-failed",
+		"claim-changed",
+		"occupied",
+		"name-collision",
+		"wrong-guard-owner",
+		"terminating-namespace",
+		"target-drift",
+		...extraQualificationPermissions,
+		"dry-run-pod-drift",
+		"dry-run-pod-denied",
+		"expired-claim",
+		"expired-publication",
 		"intent-success",
-		"intent-cas-conflict",
-		"intent-lost-response",
-		"intent-pass-lost-response",
-		"intent-readback-mismatch",
-		"intent-predecessor-mismatch",
-	].map((mode) => `follow-up:${mode}`),
-]) {
-	test(`protected maintenance uses one scoped recovery claim with native clients: ${mode}`, {
+		...Object.keys(intentFailures).filter(
+			(mode) =>
+				!["intent-readback-mismatch", "intent-predecessor-mismatch"].includes(
+					mode,
+				),
+		),
+		...[
+			"intent-success",
+			"intent-cas-conflict",
+			"intent-lost-response",
+			"intent-pass-lost-response",
+			"intent-readback-mismatch",
+			"intent-predecessor-mismatch",
+		].map((mode) => `follow-up:${mode}`),
+	]) {
+		test(
+			`protected maintenance uses one scoped recovery claim with native clients: ${mode}`,
+			{
+				timeout: 60_000,
+			},
+			(t) => exerciseRecoveryQualification(t, mode),
+		);
+	}
+
+	test("protected maintenance advances from a failed fourth qualification to the approved fifth", {
 		timeout: 60_000,
 	}, async (t) => {
+		let fourth;
+		await t.test(
+			"the fourth claim stays unknown after preflight fails",
+			async (t) => {
+				fourth = await exerciseRecoveryQualification(
+					t,
+					"follow-up:intent-preflight-fallback",
+					{ later: true },
+				);
+			},
+		);
+		if (fourth === undefined) return;
+		await t.test(
+			"the fifth claim passes and leaves all four earlier records intact",
+			(t) =>
+				exerciseRecoveryQualification(t, "follow-up:intent-success", {
+					later: true,
+					fourth,
+				}),
+		);
+	});
+
+	for (const mode of [
+		"intent-cas-conflict",
+		"intent-lost-response",
+		"intent-readback-mismatch",
+		"intent-predecessor-mismatch",
+	]) {
+		test(
+			`protected maintenance checks the fourth claim before handing off credentials: ${mode}`,
+			{
+				timeout: 60_000,
+			},
+			(t) =>
+				exerciseRecoveryQualification(t, `follow-up:${mode}`, { later: true }),
+		);
+	}
+
+	async function exerciseRecoveryQualification(
+		t,
+		mode,
+		{ later = false, fourth } = {},
+	) {
 		if (
 			spawnSync("kubectl", ["version", "--client"], { stdio: "ignore" })
 				.status !== 0
@@ -1558,7 +1611,10 @@ for (const mode of [
 			t.skip("kubectl is unavailable");
 			return;
 		}
-		const owner = "93a7edb2-f14a-488a-a214-a775c5dd2888";
+		const owner = fourth
+			? "61a78c1d-5200-456f-9fc4-27f5bf815a8c"
+			: "93a7edb2-f14a-488a-a214-a775c5dd2888";
+		const run = fourth ? "10102" : "10101";
 		const scope = {
 			schemaVersion: 1,
 			owner,
@@ -1631,6 +1687,40 @@ for (const mode of [
 					);
 				})()
 			: undefined;
+		const third = later
+			? (() => {
+					const previous = JSON.parse(Buffer.from(previousIntent, "base64"));
+					previous.binding.operation = { run: "10003", attempt: "1" };
+					const scopeOwner = "c0d91f83-9f27-4a19-8191-ae73c60ddba0";
+					const scopeSha256 = "9".repeat(64);
+					previous.binding.qualificationScope = {
+						owner: scopeOwner,
+						sha256: scopeSha256,
+					};
+					previous.binding.intent = {
+						...previous.binding.intent,
+						schemaVersion: 2,
+						scopeOwner,
+						scopeSha256,
+						previousIntentOperation: "10002/1",
+						previousIntentSha256: hashEncoded(previousIntent),
+					};
+					return Buffer.from(JSON.stringify(previous) + "\n").toString(
+						"base64",
+					);
+				})()
+			: undefined;
+		const additionalHistory = {
+			...(third && { "recovery-follow-up.json": third }),
+			...(fourth && { "recovery-intent.4.json": fourth }),
+		};
+		const predecessor = fourth ?? third ?? previousIntent;
+		const predecessorOperation = fourth
+			? "10101/1"
+			: later
+				? "10003/1"
+				: "10002/1";
+
 		const child = spawn(
 			process.execPath,
 			[
@@ -1641,7 +1731,7 @@ for (const mode of [
 			import { apiFixture } from "./tests/support/ack-recovery-qualification-api.mjs";
 			const cleanup = [];
 			try {
-				const ports = await apiFixture({ after(close) { cleanup.unshift(close); } }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4], process.argv[5]);
+				const ports = await apiFixture({ after(close) { cleanup.unshift(close); } }, readQualificationScope(JSON.parse(process.argv[1])), process.argv[3], process.argv[2], process.argv[4], process.argv[5], JSON.parse(process.argv[6] ?? "{}"));
 				console.log(JSON.stringify(ports));
 			} catch (error) {
 				const code = error?.message === "FIXTURE_FROZEN_RUNTIME_SOURCE_UNAVAILABLE"
@@ -1655,7 +1745,9 @@ for (const mode of [
 				codex.get("agent-runtime-codex").source,
 				apiMode,
 				...(originalReceipt ? [originalReceipt] : []),
-				...(previousIntent ? [previousIntent] : []),
+				...(previousIntent
+					? [previousIntent, JSON.stringify(additionalHistory)]
+					: []),
 			],
 			{ stdio: ["ignore", "pipe", "pipe"] },
 		);
@@ -1708,10 +1800,7 @@ for (const mode of [
 			scope,
 			mode,
 			preflightFailure,
-			run:
-				mode === "intent-old-run" || mode === "intent-rerun"
-					? "10001"
-					: undefined,
+			run: mode === "intent-old-run" || mode === "intent-rerun" ? "10001" : run,
 			attempt: mode === "intent-rerun" ? "2" : undefined,
 			intent:
 				originalReceipt && mode !== "intent-missing"
@@ -1728,11 +1817,11 @@ for (const mode of [
 									? "0".repeat(64)
 									: readQualificationScope(scope).binding.sha256,
 							...(followUp && {
-								previousIntentOperation: "10002/1",
+								previousIntentOperation: predecessorOperation,
 								previousIntentSha256: hashEncoded(
 									apiMode === "intent-predecessor-mismatch"
-										? previousIntent + "="
-										: previousIntent,
+										? predecessor + "="
+										: predecessor,
 								),
 							}),
 						}
@@ -1745,7 +1834,7 @@ for (const mode of [
 				)
 					clock = scope.expiresAt;
 			},
-			name: "ack-preflight-codex-93a7edb2",
+			name: `ack-preflight-codex-${owner.slice(0, 8)}`,
 			url: `http://127.0.0.1:${port}`,
 		};
 		const fixture = maintenanceFixture(t, {
@@ -1882,7 +1971,11 @@ for (const mode of [
 				originalReceipt + (mode === "intent-original-drift" ? "=" : ""),
 			);
 			assert.equal(facts.submitCount, measured ? 1 : 0, logs);
-			const key = followUp ? "recovery-follow-up.json" : "recovery-intent.json";
+			const key = later
+				? `recovery-intent.${fourth ? 5 : 4}.json`
+				: followUp
+					? "recovery-follow-up.json"
+					: "recovery-intent.json";
 			const persisted = facts.intentData[key];
 			const credentialSequence =
 				measured || preflightFailure
@@ -1899,6 +1992,8 @@ for (const mode of [
 				assert.deepEqual(fixture.credentialEvents, credentialSequence);
 				assert.equal(facts.receiptUid, scope.receiptUid);
 				assert.equal(facts.intentData["recovery-intent.json"], previousIntent);
+				for (const [key, encoded] of Object.entries(additionalHistory))
+					assert.equal(facts.intentData[key], encoded);
 				assert.equal(
 					facts.receiptPatches.length,
 					measured ? 2 : apiMode === "intent-predecessor-mismatch" ? 0 : 1,
@@ -1908,6 +2003,7 @@ for (const mode of [
 					const oldData = {
 						"receipt.json": originalReceipt,
 						"recovery-intent.json": previousIntent,
+						...additionalHistory,
 					};
 					assert.deepEqual(claimPatch.slice(0, 3), [
 						{ op: "test", path: "/metadata/uid", value: scope.receiptUid },
@@ -1947,6 +2043,8 @@ for (const mode of [
 				if (!success) {
 					assert.match(logs, /ACK_4405_CANDIDATE_DELIVERY_UNCONFIRMED/u);
 					assert.deepEqual(fixture.stdout, []);
+				}
+				if (!success || later) {
 					const readStatus = async (candidateOperation) => {
 						recoveryWindow.statusOperation = candidateOperation;
 						try {
@@ -1963,18 +2061,35 @@ for (const mode of [
 					assert.equal((await readStatus("10001/1")).submission, "unknown");
 					if (followUp)
 						assert.equal((await readStatus("10002/1")).submission, "unknown");
-					const confirmed = await readStatus("10101/1");
+					if (later)
+						assert.equal((await readStatus("10003/1")).submission, "unknown");
+					if (fourth)
+						assert.equal((await readStatus("10101/1")).submission, "unknown");
+					const confirmed = await readStatus(`${run}/1`);
 					assert.equal(confirmed.candidateStatus, "passed");
 					assert.equal(
 						confirmed.receiptSha256,
 						createHash("sha256").update(persisted).digest("hex"),
 					);
+					if (fourth) {
+						const approved = recoveryWindow.intent.scopeSha256;
+						recoveryWindow.intent.scopeSha256 = "0".repeat(64);
+						recoveryWindow.statusOperation = `${run}/1`;
+						try {
+							const priorReports = fixture.stdout.length;
+							assert.equal(await fixture.start("codex-recovery-status"), 1);
+							assert.equal(fixture.stdout.length, priorReports);
+						} finally {
+							delete recoveryWindow.statusOperation;
+							recoveryWindow.intent.scopeSha256 = approved;
+						}
+					}
 				}
 			} else if (preflightFailure) {
 				assert.ok(persisted);
 				assert.deepEqual(
 					JSON.parse(Buffer.from(persisted, "base64")).binding.operation,
-					{ run: "10101", attempt: "1" },
+					{ run, attempt: "1" },
 				);
 				assert.deepEqual(fixture.writes, []);
 				assert.deepEqual(fixture.patches, []);
@@ -2011,7 +2126,7 @@ for (const mode of [
 			}
 			if (followUp)
 				assert.deepEqual(fixture.credentialEvents, credentialSequence);
-			return;
+			return persisted;
 		}
 		assert.equal(result, expectedResult, logs);
 		assert.equal(
@@ -2163,5 +2278,5 @@ for (const mode of [
 			fixture.stderr.join("\n"),
 		);
 		assert.deepEqual((await snapshot()).writes, facts.writes);
-	});
-}
+	}
+});

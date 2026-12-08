@@ -1422,8 +1422,8 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
    确认这些授权已撤回，再撤下资格 Deny binding、policy、仅用于核验该策略的授权和供给中的
    scope。保留原安装及具名回执。只有确认成功回执和资格窗口已收口后，才进入 r31 采用。
 
-原操作以 `claimed` 结束且模型提交 unknown 时，继续按该 operation 对账。经明确授权开启一次
-独立新资格前，原发布者复用步骤 1 的安装检查，确认旧窗口已收口，并核对原回执原值与槽
+原操作以 `claimed` 结束且模型提交 unknown 时，继续按该 operation 对账。历史上首次追加一条
+独立资格时，原发布者复用步骤 1 的安装检查，确认旧窗口已收口，并核对原回执原值与槽
 UID。原私有供给保留该槽与旧登记，生成新的完整 UUID owner 后从步骤 2 接续开窗。
 通过原私有渠道在 `maintenance.json` 设置 `recoveryQualificationIntent`，字段为
 `schemaVersion: 1`、`originalOperation`（旧 `run/attempt`）、`originalReceiptSha256`
@@ -1433,7 +1433,7 @@ UID。原私有供给保留该槽与旧登记，生成新的完整 UUID owner �
 官方 amd64 候选和具名槽保持绑定。只有不同于旧 run 的新 workflow 首次 attempt 可登记。
 
 新登记写同一 Secret 的固定键 `recovery-intent.json`，CAS 同时核对槽 UID、资源版本和原始
-data。原 `receipt.json` 始终保留原值。新键占用后停止再次派发，包含登记或交付响应不明的
+data。原 `receipt.json` 保留原值。该历史授权只允许一次追加，包含登记或交付响应不明的
 情形。登记写和回读确认后才能交付用途材料。测量通过并确认本次资源已清理后才写成功证据。
 交付响应不明时，在原受保护 `codex-recovery-adoption.json` 中按下述要求设置
 `candidateOperation` 为待查的新 `run/attempt`，然后派发 `codex-recovery-status`。该查询
@@ -1455,10 +1455,22 @@ unknown 证据对账。
 使用与前两次均不同的完整 UUID owner 和新的 scope 摘要。安装、namespace UID、候选及活动镜像
 必须和两条旧记录相同。派发全新的 workflow run，仅允许 attempt 1。
 
-登记和交付只写固定键 `recovery-follow-up.json`，每次 CAS 核对槽 UID、资源版本和完整 data，
-写后回读核实。该键存在即停止派发。写响应不明、写后失配或执行失败时，仍按原步骤收口和对账。
-保留三条记录与当前批准描述，按各自 operation 查询。两条旧 operation 仍返回各自的
-claimed/unknown。只有本次 operation 返回绑定一致、证据齐全且有效的 passed 才可进入采用。
+该次登记和交付写入 `recovery-follow-up.json`。此前三次单次授权形成的三条记录保留原
+Base64 值、槽 UID 与各自的 operation 和 scope 绑定，均按各自 operation 查询 claimed/unknown。
+
+[#4520 当前授权](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520#issuecomment-7500455894)
+取消后续独立资格的总次数配额。原发布者确认上一次窗口已收口后，沿用步骤 1 至 6。
+每次继续使用 `schemaVersion: 2`，在 `previousIntentOperation` 和 `previousIntentSha256` 中
+绑定最后一条已登记的 claimed 记录及其原 Base64 值的 SHA-256。`originalOperation`、
+`originalReceiptSha256` 和 `receiptUid` 继续绑定最初记录及具名槽。每次使用全新的 run 的
+attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、namespace UID 与活动镜像
+沿用旧绑定。活动采用标记或 passed 记录占用该槽时，维护入口拒绝新登记。
+
+从第四条起，每次按顺序写入 `recovery-intent.<序号>.json` 的一个新键。登记及交付均用 CAS
+核对槽 UID、资源版本和全部已有数据，写后回读确认。确认登记后才交付用途材料，发送前复核
+原 claim 与当前窗口。每条 operation 至多发送一次，失败或未知仍按步骤 5、6 对账和收口。
+后续独立意图无需另行确认次数。查询使用待查的 operation，当前登记的查询与采用继续核对
+该条批准描述。只有绑定一致、证据齐全且有效的 passed 才可进入采用。
 
 在原安装的 [r30 首次装配](./ISOLATED-PUBLICATION-ASSEMBLY.md)完成后，发布者通过原私有
 供给在 `ack4405-maintenance` 加入具名
