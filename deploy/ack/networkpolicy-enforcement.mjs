@@ -2104,7 +2104,7 @@ function publishedWorkerCompanion(image) {
 	return publishedWorkerRelease(image)?.publication;
 }
 
-export function readProductionProbeWorkerSourceV1(namespace, rendered, atomicPeer) {
+export function readProductionProbeWorkerSourceV1(namespace, rendered, atomicPeer, command) {
 	if (namespace !== "agent-infra") return undefined;
 	const candidate = rendered.worker.spec.template.spec.containers.find(container => container.name === "platform-worker");
 	const peer = atomicPeer?.worker?.spec.template.spec.containers.find(container => container.name === "platform-worker");
@@ -2114,7 +2114,7 @@ export function readProductionProbeWorkerSourceV1(namespace, rendered, atomicPee
 		process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE,
 		process.env.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS,
 	].some(Boolean);
-	if (!hasPublicationInputs && (!peer || peer.image === candidate.image)) return undefined;
+	if (command === "render" && !hasPublicationInputs && (!peer || peer.image === candidate.image)) return undefined;
 	const release = protectedOrdinaryRelease();
 	if (!releaseWorkerSource(release, candidate.image)) workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "selected-app");
 	return {

@@ -908,7 +908,7 @@ function option(argv, name) {
 	return index === -1 ? undefined : argv[index + 1];
 }
 
-async function inputs(namespace, kubectl) {
+async function inputs(namespace, kubectl, command) {
 	const rendered = process.env.ACK_RENDERED_MANIFEST_FILE;
 	if (!rendered) fail("RENDERED_MANIFEST_REQUIRED");
 	let renderedManifest;
@@ -923,7 +923,7 @@ async function inputs(namespace, kubectl) {
 	const platformSessionAdmission = readPlatformSessionAdmissionV1(renderedManifest, namespace, kubectl);
 	const target = renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission);
 	const atomicPeer = atomicRolloutPeerV1(peerManifest, namespace);
-	const workerSource = readProductionProbeWorkerSourceV1(namespace, target, atomicPeer);
+	const workerSource = readProductionProbeWorkerSourceV1(namespace, target, atomicPeer, command);
 	const derived = await deriveNetworkPolicyDeploymentConfigV1({
 		bootstrapInputsFile: process.env.ACK_BOOTSTRAP_INPUTS_FILE,
 		renderedManifest,
@@ -947,7 +947,7 @@ export async function main(argv) {
 	if (command === "render") {
 		if (existsSync(join(dir, "run.json"))) fail("RUN_EXISTS");
 		const { config, workerConfigurationSha256, renderedManifest, platformSessionAdmission, atomicPeer } =
-			await inputs(namespace, kubectl);
+			await inputs(namespace, kubectl, command);
 		const observed = collectNetworkPolicyObservedV1(namespace, kubectl, renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission), false, atomicPeer);
 		const nodes = observed.nodes;
 		const plan = probePlanV1({
@@ -1008,7 +1008,7 @@ export async function main(argv) {
 		};
 	}
 	if (command === "assemble") {
-		const prepared = await inputs(namespace, kubectl);
+		const prepared = await inputs(namespace, kubectl, command);
 		const { evidence, summary } = collectValidatedEvidence({
 			dir,
 			kubectl,

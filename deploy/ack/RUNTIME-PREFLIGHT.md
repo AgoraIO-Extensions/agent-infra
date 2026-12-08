@@ -351,6 +351,7 @@ ACS 的配置和采用顺序见 [部署说明](ACK-E2E-DEPLOYMENT.md#codex-的-a
 `GITHUB_WORKSPACE`、`AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE`、`AGENT_INFRA_SOURCE_WORKTREE`、
 `AGENT_INFRA_RELEASE_FILE` 和 `AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS`。组装在写证据前，
 按同一发布来源核对所选 App、运行中 Worker 与恢复清单的 Worker 和挂载的 publication companion。
+生产 `assemble` 缺少所需来源证明会停止。恢复清单只有数据库或使用同一 Worker 镜像时也适用。
 `networkpolicy-probe.mjs` 从渲染的 Worker env 与 Session admission 读取两个算力选择，在每个
 候选虚拟节点为实际需要的 ECI / ACS 分别生成探针。ACS 标签调度可能忽略虚拟节点 hostname
 selector，因此只有临时 ACS 探针显式绑定 `nodeName`；ECI 探针保持 hostname selector。两者
