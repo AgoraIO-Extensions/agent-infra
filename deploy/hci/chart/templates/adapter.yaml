@@ -1,0 +1,89 @@
+{{- if .Values.adapter.enabled }}
+{{- $component := dict "root" . "component" "adapter" }}
+{{- $image := required "adapter.image is required" .Values.adapter.image }}
+{{- if not (regexMatch "^([^/@[:space:]]+/)*[^:/@[:space:]]+@sha256:[0-9a-f]{64}$" $image) }}
+{{- fail "adapter.image must use repository@sha256:digest" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agents-anywhere.componentName" $component }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agents-anywhere.adapterLabels" $component | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "agents-anywhere.selectorLabels" $component | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agents-anywhere.selectorLabels" $component | nindent 8 }}
+    spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.global.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: adapter
+          image: {{ $image | quote }}
+          args: ["/run/agents-anywhere/accounts.json"]
+          env:
+            - name: BIND_HOST
+              value: "0.0.0.0"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: http
+          resources:
+            requests: {cpu: 200m, memory: 256Mi, ephemeral-storage: 100Mi}
+            limits: {cpu: 200m, memory: 256Mi, ephemeral-storage: 100Mi}
+          volumeMounts:
+            - name: accounts
+              mountPath: /run/agents-anywhere
+              readOnly: true
+            - name: operations
+              mountPath: /var/lib/agents-anywhere-adapter
+      volumes:
+        - name: accounts
+          secret:
+            secretName: {{ required "adapter.accountsSecret is required" .Values.adapter.accountsSecret | quote }}
+            defaultMode: 0440
+        - name: operations
+          persistentVolumeClaim:
+            claimName: {{ required "adapter.operationClaim is required" .Values.adapter.operationClaim | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agents-anywhere.componentName" $component }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agents-anywhere.adapterLabels" $component | nindent 4 }}
+  {{- if .Values.kongIngress.enabled }}
+  annotations:
+    konghq.com/override: {{ include "agents-anywhere.componentName" (dict "root" . "component" "kong") }}
+  {{- end }}
+spec:
+  selector:
+    {{- include "agents-anywhere.selectorLabels" $component | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+{{- end }}
