@@ -230,7 +230,11 @@ export function refreshDetachedCheckout(
 			!fetchMain(root, git, undefined, { attempts: 1, timeout: fetchTimeout })
 		)
 			return;
-		const target = call(["rev-parse", "--verify", "origin/main^{commit}"]);
+		const target = call([
+			"rev-parse",
+			"--verify",
+			"refs/remotes/origin/main^{commit}",
+		]);
 		if (before.head === "detached" && before.oid === target) return;
 		call(["merge-base", "--is-ancestor", before.oid, target]);
 		// Read again: the branch, the commit or the tree may change during the fetch.

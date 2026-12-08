@@ -45,7 +45,8 @@
 已有的条目原地更新，不重复创建。
 
 1. A：checkout 不存在时从本仓库的 origin `git clone`，再 `git switch --detach origin/main`。确认更新本地 `main` 时，在 detached
-   的 checkout 中执行 `git branch -f main origin/main`。
+   的 checkout 中执行 `git fetch -q --show-forced-updates --no-write-fetch-head . refs/remotes/origin/main:refs/heads/main`：
+   git 只接受快进，本地 `main` 在确认期间有了新的独有提交，或被其他 worktree 检出时会拒绝，此时只报告。
 2. B：合并写入 `hooks.json`，写完回读确认是合法 JSON，原有其他条目仍在。
 3. C：调用 `automation_update`。已有任务用 `mode: "update"` 和原 id，否则用 `mode: "create"`；`kind: "heartbeat"`、
    `destination: "thread"`、`targetThreadId` 为本对话 ID、`name: "agent-infra 巡检"`、`rrule: "FREQ=MINUTELY;INTERVAL=15"`、

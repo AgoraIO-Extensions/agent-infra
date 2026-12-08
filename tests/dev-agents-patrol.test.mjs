@@ -1486,6 +1486,7 @@ test("a clean detached checkout, or one on a local main without its own commits,
 		const parenthesized = clone("parenthesized");
 		const mapped = clone("mapped");
 		const swapped = clone("swapped", { detach: false });
+		const shadowed = clone("shadowed");
 		writeFileSync(join(dirty, "AGENTS.md"), "local edit\n");
 		git(hidden, "config", "status.showUntrackedFiles", "no");
 		writeFileSync(join(hidden, "notes.txt"), "untracked\n");
@@ -1504,6 +1505,9 @@ test("a clean detached checkout, or one on a local main without its own commits,
 			"+refs/heads/main:refs/heads/main",
 		);
 		const swappedOwn = commitIn(swapped, "local");
+		// A local branch named origin/main shadows the short name of the
+		// remote-tracking ref.
+		git(shadowed, "branch", "origin/main", first);
 		const second = commit("two");
 		// No time limits: local git calls can take many seconds on a busy machine.
 		const untimed = (command, args) =>
@@ -1523,6 +1527,7 @@ test("a clean detached checkout, or one on a local main without its own commits,
 			aheadMain,
 			parenthesized,
 			mapped,
+			shadowed,
 		])
 			refreshDetachedCheckout(path, limits);
 		// Another writer acts around the first matching git call of a refresh.
@@ -1568,6 +1573,7 @@ test("a clean detached checkout, or one on a local main without its own commits,
 		// without its own commits.
 		assert.equal(detachedAt(clean), second);
 		assert.equal(detachedAt(onMain), second);
+		assert.equal(detachedAt(shadowed), second);
 		// Kept: local changes (also untracked files hidden from status), another
 		// branch, offline, or a local main with its own commits.
 		assert.equal(detachedAt(dirty), first);
