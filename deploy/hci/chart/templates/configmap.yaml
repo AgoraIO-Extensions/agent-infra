@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "agents-anywhere.configName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agents-anywhere.labels" . | nindent 4 }}
+data:
+  # Entry point, origin and process shape.
+  AGENT_SERVER_HOST: "0.0.0.0"
+  AGENT_SERVER_PORT: {{ .Values.server.port | quote }}
+  AGENT_SERVER_PUBLIC_ORIGIN: {{ include "agents-anywhere.publicUrl" . | quote }}
+  AGENT_SERVER_WORKERS: {{ .Values.server.workers | quote }}
+  AGENT_SERVER_EVENT_WORKERS: {{ .Values.server.eventWorkers | quote }}
+  AGENT_SERVER_TIMELINE_SINGLE_INSTANCE: "false"
+  # Starlette spools multipart parts >1 MiB to TMPDIR. Keep that on the data
+  # PVC: the namespace caps ephemeral-storage at 500Mi and attachment uploads
+  # can be ~130 MiB per request.
+  TMPDIR: "/data/tmp"
+  # uvicorn trusts X-Forwarded-* only from allowed peers; Kong is not on the
+  # pod network, so trust the forwarded headers unconditionally.
+  FORWARDED_ALLOW_IPS: "*"
+  # File store.
+  AGENT_SERVER_FILES_BACKEND: {{ .Values.server.filesBackend | quote }}
+  AGENT_SERVER_FILES_LOCAL_ROOT: {{ .Values.server.filesLocalRoot | quote }}
+  {{- if eq .Values.server.filesBackend "s3" }}
+  AGENT_SERVER_FILES_S3_ENDPOINT_URL: {{ .Values.server.s3.endpoint | quote }}
+  AGENT_SERVER_FILES_S3_BUCKET: {{ .Values.server.s3.bucket | quote }}
+  AGENT_SERVER_FILES_S3_REGION: {{ .Values.server.s3.region | quote }}
+  AGENT_SERVER_FILES_S3_PREFIX: {{ .Values.server.s3.prefix | quote }}
+  AGENT_SERVER_FILES_S3_VIRTUAL_HOST_STYLE: {{ .Values.server.s3.virtualHostStyle | quote }}
+  {{- end }}
+  # Database pool budget: replicas x workers x (pool + overflow).
+  AGENT_SERVER_DB_POOL_SIZE: {{ .Values.server.dbPoolSize | quote }}
+  AGENT_SERVER_DB_MAX_OVERFLOW: {{ .Values.server.dbMaxOverflow | quote }}
+  AGENT_SERVER_DB_POOL_TIMEOUT: {{ .Values.server.dbPoolTimeout | quote }}
+  AGENT_SERVER_DB_POOL_RECYCLE: {{ .Values.server.dbPoolRecycle | quote }}
+  # Redis coordination.
+  AGENT_SERVER_REDIS_CONNECT_TIMEOUT: {{ .Values.server.redisConnectTimeout | quote }}
+  AGENT_SERVER_TIMELINE_REVISION_LEASE_SIZE: {{ .Values.server.timelineRevisionLeaseSize | quote }}
+  # First-admin bootstrap window; the token is printed to the pod log.
+  AGENT_SERVER_SETUP_TOKEN_TTL: {{ .Values.server.setupTokenTtl | quote }}
+  AGENT_SERVER_MIGRATION_LOCK_TIMEOUT: {{ .Values.server.migrationLockTimeout | quote }}
+  # 2.1.0 usage statistics retention (ignored by 2.0.x servers).
+  AGENT_SERVER_USAGE_RETENTION_DAYS: {{ .Values.server.usageRetentionDays | quote }}
