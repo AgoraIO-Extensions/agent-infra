@@ -8,6 +8,7 @@ import {
 	TaskProjectionV1Schema,
 } from "@agent-infra/contracts/pilot";
 import {
+	createConversationEventUseCaseV1,
 	createConversationExecutionUseCaseV1,
 	type TaskUserDirectoryV1,
 } from "@agent-infra/platform-core";
@@ -15,6 +16,7 @@ import {
 	ExternalServiceStore,
 	migratePlatformDatabase,
 	PostgresConversationDispatchStoreV1,
+	PostgresConversationEventTransactionV1,
 	PostgresConversationExecutionTransactionV1,
 	PostgresConversationQueryV1,
 	PostgresRelayKeyVersionStoreV1,
@@ -1027,27 +1029,116 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 		"keeps %s terminal/replayed stop compatible with the original metadata recovery lock order",
 		async (kind) => {
 			const task = await submit(kind);
-			expect((await cancel(task, kind)).status).toBe(202);
-			// Only the historical recovery fixture is synthetic; Task admission/cancel above are real.
-			await sql`update platform.conversation_executions set delivery_fence=1,last_runtime_cursor='historical-runtime' where execution_id=${task.executionId}`;
-			await sql`update platform.conversations set host_session_ref='historical-session' where id=${task.conversationId}`;
-			const event = {
-				schemaVersion: 2,
-				type: "execution.operation",
-				fact: {
+			await sql`insert into platform.agent_owners (agent_id,owner_id,created_at) values (${configuration.agentId},'owner',now())`;
+			await markSessionSandboxReadyFixture(sql, task.conversationId);
+			const dispatch = new PostgresConversationDispatchStoreV1({
+				databaseUrl: database.databaseUrl,
+				userDirectory: directory,
+			});
+			const eventTransaction = new PostgresConversationEventTransactionV1({
+				databaseUrl: database.databaseUrl,
+			});
+			const terminalKey = "historical-runtime-terminal";
+			try {
+				const original = await dispatch.claim({
+					schemaVersion: 1,
+					itemId: `conversation:turn:${task.executionId}`,
+					workerId: "historical-worker",
+					leaseDurationMs: 30_000,
+				});
+				if (original.outcome !== "claimed")
+					throw new Error("Missing original lease");
+				const { claim } = original;
+				const originalState = await dispatch.readRuntimeState({ claim });
+				if (!originalState?.originalOperationDigest)
+					throw new Error("Missing original Turn digest");
+				// Substitute the send write-ahead for this controlled Host fixture.
+				// The real Store binds Host acceptance to the original claim.
+				await sql`
+					update platform.conversation_executions
+					set status='unknown',runtime_submit_protocol=${claim.executionSource ? "v4" : "v2"},
+						original_operation_digest=${originalState.originalOperationDigest}
+					where execution_id=${task.executionId}
+				`;
+				expect(
+					await dispatch.recordRuntimeResponse({
+						claim,
+						hostSessionRef: "historical-session",
+						originalOperationAccepted: true,
+						transition: {
+							executionStatus: "processing",
+							conversationStatus: "active",
+						},
+					}),
+				).toBe(true);
+				expect((await cancel(task, kind)).status).toBe(202);
+				const events = createConversationEventUseCaseV1({
+					transaction: eventTransaction,
+				});
+				const delivery = {
+					schemaVersion: 1 as const,
+					conversationId: claim.conversationId,
+					executionId: claim.executionId,
+					sessionGeneration: claim.sessionGeneration,
+					deliveryFence: claim.executionDeliveryFence,
+					dispatchLease: {
+						schemaVersion: 1 as const,
+						itemId: claim.itemId,
+						leaseOwner: claim.leaseOwner,
+						deliveryFence: claim.deliveryFence,
+					},
+				};
+				const tool = {
 					kind: "tool",
 					toolId: "synthetic.tool",
 					operationRef: "historical-tool",
 					attemptRef: "historical-attempt",
-					phase: "unknown",
 					connection: {
 						serviceRef: "synthetic-connection",
 						verification: "unverified",
 						reason: "receipt_missing",
 					},
-				},
-			};
-			await sql`insert into platform.conversation_events(event_id,conversation_id,execution_id,adapter_event_key,sequence,conversation_cursor,event_type,event_payload,event_digest,source,runtime_cursor,occurred_at) select 'historical-event',${task.conversationId},${task.executionId},'historical-event',e.last_event_sequence+1,c.last_conversation_cursor+1,'execution.operation',${sql.json(event)},${createHash("sha256").update(JSON.stringify(event)).digest("hex")},'runtime','historical-runtime',clock_timestamp() from platform.conversation_executions e join platform.conversations c on c.id=e.conversation_id where e.execution_id=${task.executionId}`;
+				} as const;
+				const startedAt = new Date().toISOString();
+				for (const phase of ["intent", "started", "unknown"] as const) {
+					const eventKey = `historical-tool-${phase}`;
+					expect(
+						await events.persist({
+							...delivery,
+							adapterEventKey: eventKey,
+							runtimeCursor: eventKey,
+							occurredAt: new Date().toISOString(),
+							event: {
+								schemaVersion: 2,
+								type: "execution.operation",
+								fact: {
+									...tool,
+									phase,
+									...(phase === "intent" ? {} : { startedAt }),
+								},
+							},
+						}),
+					).toMatchObject({ outcome: "accepted" });
+				}
+				expect(
+					await events.persist({
+						...delivery,
+						adapterEventKey: terminalKey,
+						runtimeCursor: terminalKey,
+						occurredAt: new Date().toISOString(),
+						event: { type: "execution.status", status: "cancelled" },
+						transition: {
+							executionStatus: "cancelled",
+							conversationStatus: "ready",
+						},
+					}),
+				).toMatchObject({ outcome: "accepted" });
+				expect(
+					await dispatch.finish({ claim, status: "succeeded", transition: {} }),
+				).toBe(true);
+			} finally {
+				await Promise.all([dispatch.close(), eventTransaction.close()]);
+			}
 			const authority = await transaction.authorizeTaskApi({
 				material: material[kind],
 				operation: "agent:use",
@@ -1060,8 +1151,45 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 				policy: { maximumWaitingTasksPerAgent: 8, waitingTimeoutMs: 30_000 },
 			}).commands(authority);
 			const recoveryConnection = postgres(database.databaseUrl, { max: 1 });
+			const requestMetadataRecovery = (locked: postgres.TransactionSql) =>
+				createConversationExecutionUseCaseV1({
+					transaction: new PostgresConversationExecutionTransactionV1({
+						confirmSavedPersonalRelayKey,
+						transaction: locked,
+						userDirectory: directory,
+					}),
+					authorization: {
+						async authorize() {
+							return { outcome: "allowed", authority };
+						},
+					},
+				}).requestMetadataRecovery({
+					schemaVersion: 1,
+					conversationId: task.conversationId,
+					executionId: task.executionId,
+				});
 			let stopping: ReturnType<typeof commands.stop> | undefined;
 			try {
+				await recoveryConnection.begin(async (locked) => {
+					// Hide the terminal event within a savepoint to exercise missing
+					// evidence without changing the committed Runtime history.
+					const restore = new Error("Restore terminal fixture");
+					await expect(
+						locked.savepoint(async (fixture) => {
+							const removed = await fixture`
+							delete from platform.conversation_events
+							where conversation_id=${task.conversationId} and execution_id=${task.executionId}
+								and adapter_event_key=${terminalKey} and source='runtime'
+							returning event_id
+						`;
+							expect(removed).toHaveLength(1);
+							expect(await requestMetadataRecovery(fixture)).toEqual({
+								outcome: "not_applicable",
+							});
+							throw restore;
+						}),
+					).rejects.toBe(restore);
+				});
 				for (const key of ["cancel", "terminal-again"]) {
 					await recoveryConnection.begin(async (locked) => {
 						await locked`select set_config('lock_timeout','1s',true)`;
@@ -1091,25 +1219,7 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 								{ timeout: 2_000 },
 							)
 							.toBe(true);
-						const recovery = createConversationExecutionUseCaseV1({
-							transaction: new PostgresConversationExecutionTransactionV1({
-								confirmSavedPersonalRelayKey,
-								transaction: locked,
-								userDirectory: directory,
-							}),
-							authorization: {
-								async authorize() {
-									return { outcome: "allowed", authority };
-								},
-							},
-						});
-						expect(
-							await recovery.requestMetadataRecovery({
-								schemaVersion: 1,
-								conversationId: task.conversationId,
-								executionId: task.executionId,
-							}),
-						).toMatchObject({
+						expect(await requestMetadataRecovery(locked)).toMatchObject({
 							outcome:
 								kind === "application"
 									? "not_applicable"

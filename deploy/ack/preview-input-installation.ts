@@ -19,9 +19,11 @@ import {
 	deployMatch,
 	deployValidations,
 	installationObjects,
+	inventoryNamespace,
 	namespaceFor,
 	parsePreviewInputDescriptor,
 	publisher,
+	recoveryInventoryResources,
 	writer,
 	type GuardProfile,
 	type InputSlot,
@@ -65,6 +67,8 @@ type ObjectReference = {
 	namespace?: string;
 	name: string;
 	uid: string | null;
+	resourceVersion?: string | null;
+	contentSha256?: string;
 };
 type LegacyPredicates = { route: string; expressions: string[] };
 type LegacyBaseline = LegacyPredicates & { resourceVersion: string };
@@ -110,6 +114,8 @@ function inputSlot(value: unknown): InputSlot {
 	return value;
 }
 
+const inventoryObject = (object: KubeObject) => Boolean(object.metadata.annotations?.[inventoryNamespace]);
+
 function reference(object: KubeObject, existing?: KubeObject): ObjectReference {
 	const { name, namespace } = object.metadata;
 	return {
@@ -117,7 +123,21 @@ function reference(object: KubeObject, existing?: KubeObject): ObjectReference {
 		...(namespace ? { namespace } : {}),
 		name,
 		uid: existing?.metadata.uid ?? null,
+		...(inventoryObject(object) ? {
+			resourceVersion: existing?.metadata.resourceVersion ?? null,
+			contentSha256: createHash("sha256").update(JSON.stringify(object)).digest("hex"),
+		} : {}),
 	};
+}
+
+function matchesReference(approved: ObjectReference | undefined, current: ObjectReference) {
+	if (!approved) return false;
+	return isDeepStrictEqual(
+		{ ...approved, uid: null, resourceVersion: undefined },
+		{ ...current, uid: null, resourceVersion: undefined },
+	) && (approved.uid === null
+		? approved.resourceVersion === (current.contentSha256 ? null : undefined)
+		: approved.uid === current.uid && approved.resourceVersion === current.resourceVersion);
 }
 function apiResource(object: KubeObject) {
 	const [group, version] = object.apiVersion.split("/");
@@ -155,7 +175,8 @@ function readObject(raw: string, expected: KubeObject): KubeObject {
 			object.metadata?.namespace === expected.metadata.namespace &&
 			object.metadata.uid &&
 			uid.test(object.metadata.uid) &&
-			object.metadata.resourceVersion &&
+			typeof object.metadata.resourceVersion === "string" &&
+			object.metadata.resourceVersion.length > 0 &&
 			!object.metadata.deletionTimestamp &&
 			!object.metadata.ownerReferences?.length,
 		codes.drift,
@@ -330,7 +351,7 @@ function review(
 	requireValue(answer.status.allowed === allow, codes.denied);
 }
 
-function verifyGrant(kube: Kube, slot: InputSlot) {
+function verifyGrant(kube: Kube, slot: InputSlot, namespaceUid: string | null) {
 	const checkSecret = (user: string, verb: string, namespace: string, allow: boolean, name?: string) =>
 		review(
 			kube,
@@ -369,6 +390,10 @@ function verifyGrant(kube: Kube, slot: InputSlot) {
 	checkNamespace("patch", false, "agent-infra");
 	checkNamespace("list", false);
 	checkNamespace("watch", false);
+	if (namespaceUid) {
+		for (const [group, resource] of recoveryInventoryResources)
+			review(kube, writer, { group, resource, verb: "list", namespace: namespaceFor(slot) }, true);
+	}
 }
 function resourceAccess(kube: Kube, object: KubeObject, verb: "create" | "patch") {
 	const { group, resource } = apiResource(object);
@@ -474,7 +499,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		return live?.metadata.uid ?? null;
 	}
 	const namespaceUid = fence();
-	const desired = installationObjects(profile, target.sourceData);
+	const desired = installationObjects(profile, target.sourceData, namespaceUid);
 	const browserSites = new Map<PreviewSlot, GuardProfile | undefined>();
 	const verifySite: VerifiedBrowserSiteProfile = (siteSlot) => {
 		if (browserSites.has(siteSlot)) return browserSites.get(siteSlot);
@@ -572,14 +597,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 			) &&
 			Array.isArray(approved.objects) &&
 			approved.objects.length === receipts.length &&
-			receipts.every((entry, index) => {
-				const before = approved.objects[index]!;
-				return (
-					before &&
-					isDeepStrictEqual({ ...before, uid: null }, { ...entry, uid: null }) &&
-					(before.uid === null || before.uid === entry.uid)
-				);
-			}),
+			receipts.every((entry, index) => matchesReference(approved.objects[index], entry)),
 		codes.drift,
 	);
 
@@ -608,16 +626,19 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 				isDeepStrictEqual(approved.proposed, share.proposed)),
 		codes.drift,
 	);
-	const verifyOwnedUids = (guardsOnly = false) => {
+	const verifyOwnedReferences = (include = (_object: KubeObject) => true) => {
 		for (const [index, object] of desired.entries()) {
-			if (!guardsOnly || object.apiVersion === `${admission}/v1`)
-				requireValue(readOwned(object)?.metadata.uid === receipts[index]!.uid, codes.drift);
+			if (include(object)) requireValue(isDeepStrictEqual(reference(object, readOwned(object)), receipts[index]), codes.drift);
 		}
 	};
 
 	if (operation === "apply" && !alreadyInstalled) {
 		for (const [index, object] of desired.entries()) if (!receipts[index]!.uid) resourceAccess(kube, object, "create");
 		if (!share.active) resourceAccess(kube, share.current, "patch");
+	}
+	if (operation === "apply" && (!alreadyInstalled || bootstrapMigration) && namespaceUid) {
+		requireValue(fence() === namespaceUid, codes.drift);
+		verifyOwnedReferences(inventoryObject);
 	}
 	if (operation === "apply" && bootstrapMigration) {
 		resourceAccess(kube, bootstrap, "patch");
@@ -629,6 +650,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 			codes.drift,
 		);
 		verifyBootstrap(before, previousBootstrap);
+		verifyOwnedReferences(inventoryObject);
 		let failure: unknown;
 		try {
 			patchBootstrap(kube, before, bootstrapMigration);
@@ -647,11 +669,14 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 			requireValue(fence() === namespaceUid, codes.drift);
 			const before = readOwned(object);
 			const entry = receipts[index]!;
-			requireValue(!entry.uid || before?.metadata.uid === entry.uid, codes.drift);
+			const observed = reference(object, before);
+			const inventory = inventoryObject(object);
+			requireValue(inventory ? isDeepStrictEqual(entry, observed) : matchesReference(entry, observed), codes.drift);
 			if (before) {
-				entry.uid = before.metadata.uid!;
+				receipts[index] = observed;
 				continue;
 			}
+			verifyOwnedReferences(inventoryObject);
 			let failure: unknown;
 			let written: KubeObject | undefined;
 			try {
@@ -664,8 +689,9 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 			if (failure instanceof InstallationError && failure.message === codes.denied) throw failure;
 			if (!saved && failure) throw failure;
 			requireValue(saved, codes.unknown);
-			requireValue(!written || saved.metadata.uid === written.metadata.uid, codes.drift);
-			entry.uid = saved.metadata.uid!;
+			const savedReference = reference(object, saved);
+			requireValue(!written || isDeepStrictEqual(savedReference, reference(object, written)), codes.drift);
+			receipts[index] = savedReference;
 		}
 		requireValue(fence() === namespaceUid, codes.drift);
 		browserSites.clear();
@@ -677,7 +703,8 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 			codes.drift,
 		);
 		if (!current.active) {
-			verifyOwnedUids(true);
+			verifyOwnedReferences(object => object.apiVersion === `${admission}/v1`);
+			verifyOwnedReferences(inventoryObject);
 			let failure: unknown;
 			try {
 				patchLegacy(kube, current.current, approved.legacyBaseline, approved.proposed);
@@ -698,9 +725,9 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	requireValue(applied.bindingUid === share.bindingUid, codes.drift);
 	requireValue(applied.active && receipts.every((entry) => entry.uid), codes.incomplete);
 	requireValue(isDeepStrictEqual(approved.proposed, predicates(applied.current, applied.baseline.route)), codes.drift);
-	verifyGrant(kube, slot);
+	verifyGrant(kube, slot, namespaceUid);
 	requireValue(fence() === namespaceUid, codes.drift);
-	verifyOwnedUids();
+	verifyOwnedReferences();
 	return {
 		...header,
 		state: "installed",
@@ -972,11 +999,12 @@ async function main(args: string[]) {
 			state === "installed" &&
 				isDeepStrictEqual(scope, plannedScope) &&
 				Array.isArray(objects) &&
+				objects.length === plannedObjects.length &&
 				objects.every(
 					(entry, index) =>
 						entry.uid &&
 						uid.test(entry.uid) &&
-						(!plannedObjects[index]?.uid || plannedObjects[index]!.uid === entry.uid),
+						matchesReference(plannedObjects[index], entry),
 				),
 			codes.drift,
 		);

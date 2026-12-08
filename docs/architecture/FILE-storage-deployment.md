@@ -100,12 +100,15 @@ Agent 与 Channel 声明通过 `/api/v2/agents/{agentId}/file-limits`、`/api/v2
 ### 会话工作区检查点
 
 正式 Pi 试点由 Platform API 文件数据面通过现有 S3 Adapter 接入部署指定的 S3 兼容云端后端，
-本次采用 AWS S3。部署指定专用 bucket 和独占前缀，并在启用前核实版本控制、条件创建、
-固定版本读取、分页版本列举、精确版本删除、重放幂等与并发冲突。
+本次采用 AWS S3，部署可复用已获授权的现有 bucket。版本控制作用于整个 bucket，检查点数据和
+资格探测对象限于部署指定的独占前缀。启用前须核实桶级版本控制、条件创建、固定版本读取、
+分页版本列举、精确版本删除、重放幂等与并发冲突。
 [后端资格验证](https://github.com/AgoraIO-Extensions/agent-infra/issues/4988)记录差异与证据。
-不满足现有 Adapter 合同的部署不可启用。配置并验证非当前版本生命周期规则，保留所有
-当前和上一个检查点恢复链仍引用的版本。应用对账负责按引用清理过期链，生命周期规则清理
-不再需要的非当前版本，两者的效果都纳入试点存储费用验证。
+不满足现有 Adapter 合同的部署不可启用。
+
+检查点的非当前版本生命周期规则只作用于检查点独占前缀，保留同桶其他业务前缀的对象及既有
+生命周期规则。配置和验证规则时须保留当前和上一个检查点恢复链仍引用的所有版本。应用对账
+负责按引用清理过期链，生命周期规则清理不再需要的非当前版本，两者的效果都纳入试点存储费用验证。
 
 [#4992 的隔离 ACK 功能验证](https://github.com/AgoraIO-Extensions/agent-infra/issues/4992)
 可使用部署方指定的独占、启用版本控制的 MinIO 测试存储。启用前须实测通过上述 S3 Adapter 契约，
@@ -140,8 +143,8 @@ Worker 只接收这份非机密投影。对象存储配置和凭据保留在 API
 相应 Sandbox 服务认证。其用途以 [Runtime HLD §7.3.1](HLD-agent-runtime-M1.md#731-pi-检查点恢复与生命周期接口)
 为准。
 
-Platform API 的文件部署配置可添加 `checkpoints`，指定独占的 `region`、`bucket` 和
-`prefix`，以及 `maxPartBytes`、`maxDeltas`、`maxDeltaBytes`、`timeoutMs` 和
+Platform API 的文件部署配置可添加 `checkpoints`，指定 `region`、已获授权的 `bucket` 和
+检查点独占的 `prefix`，以及 `maxPartBytes`、`maxDeltas`、`maxDeltaBytes`、`timeoutMs` 和
 `maxConcurrentTransfers`。自定义后端可同时指定 `endpoint`、`credentialsFile`。
 `maxPartBytes` 允许 128 MiB 至 1 GiB，一个归档至多 128 段。该配置只限制新意图。
 已有意图仍可按原分段清单完成上传和确认，已确认分段仍按固定版本读取。协议见

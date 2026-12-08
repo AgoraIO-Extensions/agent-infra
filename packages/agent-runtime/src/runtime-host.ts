@@ -64,7 +64,9 @@ import type {
 	RuntimeSupplementRequestV3,
 	RuntimeSupplementTransportV4,
 	WorkloadReadinessRequestV1,
+	WorkloadReadinessRequestV2,
 	WorkloadReadinessResponseV1,
+	WorkloadReadinessResponseV2,
 } from "@agent-infra/contracts/runtime";
 import {
 	maximumRuntimeEventReplayPageBytesV4,
@@ -120,6 +122,7 @@ import {
 	validateRuntimeRestoreExecutionKeyBindingV5,
 	validateRuntimeRestoreExecutionKeyPrivateFieldV5,
 	WorkloadReadinessRequestV1Schema,
+	WorkloadReadinessRequestV2Schema,
 	WorkloadReadinessResponseV1Schema,
 } from "@agent-infra/contracts/runtime";
 import {
@@ -164,7 +167,10 @@ import {
 	type RuntimeDriverBinding,
 	supportsPaseoSessionBrowser,
 } from "./provider-registry.js";
-import type { createWorkloadReadinessVerifierV1 } from "./readiness.js";
+import type {
+	createWorkloadReadinessVerifierV1,
+	createWorkloadReadinessVerifierV2,
+} from "./readiness.js";
 import {
 	applyRuntimeAuthority,
 	isRuntimeAuthorizationDenial,
@@ -252,6 +258,7 @@ export interface RuntimeHostOptions {
 		readonly claims: RuntimeRestoreExecutionKeyGrantClaimsV5;
 	}>;
 	readinessVerifier?: ReturnType<typeof createWorkloadReadinessVerifierV1>;
+	readinessVerifierV2?: ReturnType<typeof createWorkloadReadinessVerifierV2>;
 	/** Deployment-owned local Browser readiness probe; caller-supplied inputs are already signed. */
 	probeBrowserCapability?: (input: {
 		readonly declaration: BrowserCapabilityDeclarationV1;
@@ -3324,6 +3331,35 @@ export class RuntimeHost {
 		} finally {
 			bounded.removeEventListener("abort", abort);
 		}
+	}
+
+	readOnlyReadiness(
+		value: WorkloadReadinessRequestV2,
+		authenticatedWorkerId: string,
+		signal: AbortSignal,
+	): WorkloadReadinessResponseV2 {
+		const parsed = WorkloadReadinessRequestV2Schema.safeParse(value);
+		if (!parsed.success) invalidRequest();
+		const verify = this.options.readinessVerifierV2;
+		if (!verify)
+			throw new RuntimeHostError(
+				"RUNTIME_READINESS_UNAVAILABLE",
+				"Workload readiness is not configured",
+				503,
+				true,
+			);
+		const { grant: _proof, ...binding } = parsed.data;
+		const { grantId } = verify(parsed.data, authenticatedWorkerId);
+		// Host opening initializes its store and Driver. Only observe the
+		// running core here since a native probe can create a Session.
+		if (this.closed || this.lifetime.signal.aborted || signal.aborted)
+			throw new RuntimeHostError(
+				"RUNTIME_READINESS_UNAVAILABLE",
+				"Workload readiness is unavailable",
+				503,
+				true,
+			);
+		return { ...binding, grantId, core: "passed" };
 	}
 
 	async capabilities(

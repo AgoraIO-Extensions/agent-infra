@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ import {
 	publishRecoveryCandidate,
 	readRecoveryCandidate,
 	readRecoveryCandidateEvidence,
+	recoveryAdoptionAttemptKey,
 	recoveryNamespace,
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
@@ -155,7 +156,7 @@ function slotFixture({ conflict = false, lostResponse = false } = {}) {
 				assert.equal(write.op, "add");
 				assert.match(
 					write.path,
-					/^\/data\/recovery-(?:intent|follow-up)\.json$/u,
+					/^\/data\/recovery-(?:intent(?:\.[1-9][0-9]*)?|follow-up)\.json$/u,
 				);
 				secret.data[write.path.slice("/data/".length)] = write.value;
 			}
@@ -270,6 +271,137 @@ test("the follow-up claims only its fixed key and keeps both earlier operations 
 		() => claimRecoveryCandidate({ ...slot, ...followUp }),
 		/CANDIDATE_OPERATION_EXISTS/u,
 	);
+});
+
+function nextQualification(binding, run, predecessor) {
+	const qualificationScope = { owner: randomUUID(), sha256: hashEncoded(run) };
+	return {
+		...binding,
+		operation: { run, attempt: "1" },
+		qualificationScope,
+		intent: {
+			...binding.intent,
+			scopeOwner: qualificationScope.owner,
+			scopeSha256: qualificationScope.sha256,
+			previousIntentOperation: `${binding.operation.run}/1`,
+			previousIntentSha256: hashEncoded(predecessor),
+		},
+	};
+}
+
+test("the original three claimed operations retain their exact bytes as new independent qualifications append", () => {
+	const { slot, followUp } = followUpFixture();
+	claimRecoveryCandidate({ ...slot, ...followUp });
+	const original = structuredClone(slot.secret);
+	const recorded = [
+		["11/1", original.data["receipt.json"]],
+		["12/1", original.data["recovery-intent.json"]],
+		["13/1", original.data[followUpKey]],
+	];
+	let binding = followUp;
+	for (const run of ["21", "18", "34", "55"]) {
+		binding = nextQualification(binding, run, recorded.at(-1)[1]);
+		const claim = claimRecoveryCandidate({ ...slot, ...binding });
+		assertRecoveryCandidateClaim(slot.read, claim);
+		recorded.push([`${run}/1`, claim.claimed]);
+	}
+	assert.equal(slot.secret.metadata.uid, original.metadata.uid);
+	for (const [operation, encoded] of recorded) {
+		const evidence = readRecoveryCandidateEvidence(
+			slot.read,
+			target,
+			operation,
+		);
+		assert.equal(evidence.value.status, "claimed");
+		assert.equal(evidence.encoded, encoded);
+		assert.equal(evidence.originalOnly, operation !== "55/1");
+	}
+});
+
+test("new qualifications reject reused history and leave a passed or adopted slot intact", () => {
+	const { slot, followUp } = followUpFixture();
+	const third = claimRecoveryCandidate({ ...slot, ...followUp });
+	const fourth = nextQualification(followUp, "14", third.claimed);
+	const fourthClaim = claimRecoveryCandidate({ ...slot, ...fourth });
+	const fifth = nextQualification(fourth, "15", fourthClaim.claimed);
+	const cases = [
+		[
+			"historical run",
+			slot,
+			{ ...fifth, operation: { run: "11", attempt: "1" } },
+		],
+		[
+			"historical scope",
+			slot,
+			{
+				...fifth,
+				qualificationScope: fourth.qualificationScope,
+				intent: {
+					...fifth.intent,
+					scopeOwner: fourth.intent.scopeOwner,
+					scopeSha256: fourth.intent.scopeSha256,
+				},
+			},
+		],
+		[
+			"historical scope digest",
+			slot,
+			{
+				...fifth,
+				qualificationScope: {
+					...fifth.qualificationScope,
+					sha256: fourth.intent.scopeSha256,
+				},
+				intent: { ...fifth.intent, scopeSha256: fourth.intent.scopeSha256 },
+			},
+		],
+		["historical intent", slot, { ...fifth, intent: fourth.intent }],
+	];
+	const withData = (data) => ({
+		...slot,
+		read: () => ({ ...slot.secret, data }),
+	});
+	const adopted = withData({
+		...slot.secret.data,
+		[recoveryAdoptionAttemptKey]: "marker",
+	});
+	cases.push(["active adoption", adopted, fifth]);
+	const passed = Buffer.from(
+		JSON.stringify({
+			...JSON.parse(Buffer.from(fourthClaim.claimed, "base64")),
+			status: "passed",
+			architecture: "linux/amd64",
+			validUntil: Date.now() + 60_000,
+		}),
+	).toString("base64");
+	cases.push([
+		"valid passed record",
+		withData({ ...slot.secret.data, "recovery-intent.4.json": passed }),
+		{
+			...fifth,
+			intent: { ...fifth.intent, previousIntentSha256: hashEncoded(passed) },
+		},
+	]);
+	cases.push([
+		"third record tampered",
+		withData({
+			...slot.secret.data,
+			[followUpKey]: third.claimed + "=",
+		}),
+		fifth,
+	]);
+	for (const [name, fixture, binding] of cases) {
+		assert.throws(
+			() =>
+				claimRecoveryCandidate({
+					...fixture,
+					...binding,
+					patch: () => assert.fail("invalid claim reached CAS"),
+				}),
+			/CANDIDATE_(?:INTENT_INVALID|OPERATION_EXISTS)/u,
+			name,
+		);
+	}
 });
 
 test("the follow-up rejects changed predecessors, slot, scope, target or operation before any write", () => {

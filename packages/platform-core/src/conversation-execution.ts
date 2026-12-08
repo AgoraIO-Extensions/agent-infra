@@ -71,6 +71,8 @@ export {
 	requestedModelDisplayNameV1,
 } from "./conversation-execution-state.js";
 export {
+	type ConversationArchiveRecoveryQueryV1,
+	type ConversationArchiveRecoveryResultV1,
 	type ConversationCommandDecisionV1,
 	type ConversationCommandResultV1,
 	type ConversationCreatedResultV1,
@@ -283,7 +285,7 @@ export function createConversationExecutionUseCaseV1(
 			const input = snapshotObject(
 				queryInput,
 				["schemaVersion", "conversationId"],
-				["executionId"],
+				["executionId", "purpose"],
 			);
 			const query = {
 				...parseConversationStateQuery({
@@ -298,13 +300,60 @@ export function createConversationExecutionUseCaseV1(
 						}
 					: {}),
 			};
-			const authority = await authorize(dependencies.authorization, {
-				schemaVersion: 1,
-				operation: "conversation.read",
+			let archiveQuery:
+				| import("./conversation-execution-types.js").ConversationArchiveRecoveryQueryV1
+				| undefined;
+			if (input.purpose !== undefined) {
+				const purpose = snapshotObject(input.purpose, [
+					"schemaVersion",
+					"kind",
+					"failureRef",
+					"failureRevision",
+					"idempotencyKey",
+				]);
+				if (
+					query.executionId === undefined ||
+					purpose.schemaVersion !== 1 ||
+					purpose.kind !== "original-turn-archive" ||
+					!isText(purpose.failureRef, 128) ||
+					typeof purpose.failureRevision !== "number" ||
+					!Number.isSafeInteger(purpose.failureRevision) ||
+					purpose.failureRevision < 1 ||
+					typeof purpose.idempotencyKey !== "string" ||
+					!idempotencyKeyPattern.test(purpose.idempotencyKey)
+				)
+					invalidInput();
+				archiveQuery = {
+					...query,
+					executionId: query.executionId,
+					purpose: {
+						schemaVersion: 1,
+						kind: "original-turn-archive",
+						failureRef: purpose.failureRef,
+						failureRevision: purpose.failureRevision,
+						idempotencyKey: purpose.idempotencyKey,
+					},
+				};
+			}
+			const read = {
+				schemaVersion: 1 as const,
+				operation: "conversation.read" as const,
 				conversationId: query.conversationId,
-			});
+			};
+			const authority = await authorize(dependencies.authorization, read);
 			if (!authority) return { outcome: "denied" };
 			try {
+				if (archiveQuery) {
+					if (!dependencies.transaction.requestArchiveRecovery)
+						return unavailable();
+					return await dependencies.transaction.requestArchiveRecovery(
+						{ query: archiveQuery, authority },
+						() =>
+							authorize(dependencies.authorization, read, {
+								revalidateOriginalTurnArchive: true,
+							}),
+					);
+				}
 				return await dependencies.transaction.requestMetadataRecovery(
 					{ query, authority },
 					(state) =>

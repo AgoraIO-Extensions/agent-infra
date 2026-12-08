@@ -444,6 +444,11 @@ export const workloadInput = {
 
 - `directory.resolveUser(userId)` 必须查询部署的当前身份事实；依赖失败应抛错，不能返回一个
   假造的 active 用户，也不能把临时故障当作账号删除。账号确认不存在时才返回 `null`。
+- 使用替换 IdentityAdapter 的部署如需处理显式原 Turn 归档续接，应另导出
+  `archiveUserDirectory`，其 `resolveUser(userId)` 使用与普通目录相同的权威身份来源和结果形状。
+  每次调用必须发起独立读取，不能复用等待前的在途请求或缓存。内置 OIDC 员工适配器优先使用
+  `oidcEmployees.snapshot.loadFresh`。缺少新鲜读取能力时，Worker 不认领显式续接；
+  普通任务仍使用 `directory`。
 - 示例中的 `environment.mjs` 必须是同一个受审阅代码 Secret 的键；不用它时把真实
   `directory`、`registry`、`modelCatalog`、`policy` 和 keyring 加载逻辑写入
   `configuration.mjs` 本身。私钥、数据库 URL 与 token 不得放进代码 Secret；本地固定 E2E 的对象存储凭证
