@@ -36,8 +36,10 @@ import {
 	maxEvidenceAgeMs,
 	placementSelectorSha256V1,
 	readPlatformSessionAdmissionV1,
+	readProductionProbeWorkerSourceV1,
 	renderedWorkloadPlacementV1,
 	validateNetworkPolicyEnforcementV1,
+	verifyRolloutWorkerRenderersV1,
 } from "./networkpolicy-enforcement.mjs";
 
 export class NetworkPolicyProbeError extends Error {
@@ -919,14 +921,19 @@ async function inputs(namespace, kubectl) {
 		fail("RENDERED_MANIFEST_REQUIRED");
 	}
 	const platformSessionAdmission = readPlatformSessionAdmissionV1(renderedManifest, namespace, kubectl);
-	const { config, workerConfigurationSha256 } =
-		await deriveNetworkPolicyDeploymentConfigV1({
-			bootstrapInputsFile: process.env.ACK_BOOTSTRAP_INPUTS_FILE,
-			renderedManifest,
-			namespace,
-			platformSessionAdmission,
-		});
-	return { config, workerConfigurationSha256, renderedManifest, platformSessionAdmission, atomicPeer: atomicRolloutPeerV1(peerManifest, namespace) };
+	const target = renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission);
+	const atomicPeer = atomicRolloutPeerV1(peerManifest, namespace);
+	const workerSource = readProductionProbeWorkerSourceV1(namespace, target, atomicPeer);
+	const derived = await deriveNetworkPolicyDeploymentConfigV1({
+		bootstrapInputsFile: process.env.ACK_BOOTSTRAP_INPUTS_FILE,
+		renderedManifest,
+		namespace,
+		platformSessionAdmission,
+		publicationCompanionForImage: workerSource?.publicationCompanionForImage,
+	});
+	return {
+		...derived, renderedManifest, platformSessionAdmission, workerSource, peerManifest, atomicPeer,
+	};
 }
 
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -1000,17 +1007,32 @@ export async function main(argv) {
 			samples: result.samples.length,
 		};
 	}
-	if (command === "assemble")
-		return assembleEvidenceV1({
+	if (command === "assemble") {
+		const prepared = await inputs(namespace, kubectl);
+		const { evidence, summary } = collectValidatedEvidence({
 			dir,
 			kubectl,
 			namespace,
-			inputs: await inputs(namespace, kubectl),
+			inputs: prepared,
 			clusterId: process.env.ACK_CLUSTER_ID,
 			validForMs: option(argv, "valid-hours")
 				? Number(option(argv, "valid-hours")) * 3_600_000
 				: undefined,
 		});
+		if (prepared.workerSource) {
+			await verifyRolloutWorkerRenderersV1({
+				target: renderedWorkloadPlacementV1(prepared.renderedManifest, namespace, prepared.platformSessionAdmission),
+				projected: prepared.projected,
+				environment: prepared.environment,
+				namespace,
+				atomicPeer: prepared.atomicPeer,
+				peerManifest: prepared.peerManifest,
+				targetMatchesSource: prepared.workerSource.targetMatchesSource,
+				networkPolicyTemplates: summary.networkPolicyTemplates,
+			});
+		}
+		return writeAssembledEvidence(dir, evidence, summary);
+	}
 	if (command === "cleanup") return cleanup({ dir, kubectl, namespace });
 	return fail("COMMAND_UNKNOWN");
 }
@@ -1020,11 +1042,16 @@ export async function main(argv) {
  * gate's own pure function judge it before anything is cleaned up. Writes
  * `evidence.json` only when the gate passes.
  */
-export function assembleEvidenceV1({
+export function assembleEvidenceV1(args) {
+	const { evidence, summary } = collectValidatedEvidence(args);
+	return writeAssembledEvidence(args.dir, evidence, summary);
+}
+
+function collectValidatedEvidence({
 	dir,
 	kubectl,
 	namespace,
-	inputs: { config, workerConfigurationSha256, renderedManifest, platformSessionAdmission, atomicPeer },
+	inputs: { config, workerConfigurationSha256, renderedManifest, platformSessionAdmission, atomicPeer, workerSource },
 	clusterId,
 	validForMs,
 	now = Date.now(),
@@ -1037,7 +1064,8 @@ export function assembleEvidenceV1({
 		atomicPeer?.renderedManifestSha256 !== run.atomicPeerManifestSha256
 	)
 		fail("INPUTS_CHANGED_SINCE_RENDER");
-	const observed = collectNetworkPolicyObservedV1(namespace, kubectl, renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission), true, atomicPeer);
+	const target = renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission);
+	const observed = collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer);
 	const nodes = eciCandidateNodesV1(observed.nodes, run.placement.architecture);
 	if (
 		!same(
@@ -1085,7 +1113,13 @@ export function assembleEvidenceV1({
 		observed,
 		atomicPeer,
 		now,
+		targetMatchesSource: workerSource?.targetMatchesSource,
+		publicationCompanionForImage: workerSource?.publicationCompanionForImage,
 	});
+	return { evidence, summary };
+}
+
+function writeAssembledEvidence(dir, evidence, summary) {
 	const file = join(dir, "evidence.json");
 	const bytes = `${JSON.stringify(evidence, null, 2)}\n`;
 	writeFileSync(file, bytes, { mode: 0o600 });

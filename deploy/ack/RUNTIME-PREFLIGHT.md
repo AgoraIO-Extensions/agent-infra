@@ -347,6 +347,10 @@ Worker 创建 Session Pod/PVC、实际回复和 SSE 回读。组件 readiness �
 
 ACS 的配置和采用顺序见 [部署说明](ACK-E2E-DEPLOYMENT.md#codex-的-acs-算力配置)。
 为 `--atomic` 升级取证时，`render` 和 `assemble` 均通过 `ACK_ATOMIC_PEER_MANIFEST_FILE` 读取同一份恢复清单。探针计划涵盖恢复版本可能使用的算力，组装回执时再次核对清单摘要。
+生产冻结 App 的探针应在同一受保护执行器检出中运行 `render` 与 `assemble`，沿用正式预检的
+`GITHUB_WORKSPACE`、`AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE`、`AGENT_INFRA_SOURCE_WORKTREE`、
+`AGENT_INFRA_RELEASE_FILE` 和 `AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS`。组装在写证据前，
+按同一发布来源核对所选 App、运行中 Worker 与恢复清单的 Worker 和挂载的 publication companion。
 `networkpolicy-probe.mjs` 从渲染的 Worker env 与 Session admission 读取两个算力选择，在每个
 候选虚拟节点为实际需要的 ECI / ACS 分别生成探针。ACS 标签调度可能忽略虚拟节点 hostname
 selector，因此只有临时 ACS 探针显式绑定 `nodeName`；ECI 探针保持 hostname selector。两者
