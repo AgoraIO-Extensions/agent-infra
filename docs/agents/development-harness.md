@@ -212,13 +212,13 @@ Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不
 `state.mjs inbox [--session <id>]` 列出某会话未读、未过期的通知，在 Codex 会话里省略时取本会话。已经排进 Codex 队列的旧消息
 由用户在 Codex Desktop 处理。
 
-负责会话失效（已归档或找不到）且仍负责未关闭 Issue 时，巡检先把接替请求写进 `patrol/takeover-waiting.json` 等 30 分钟：
+负责会话失效（已归档或找不到），或 Codex 负责会话租约已过期（idle）且有超过 2 小时未读的通知（原因写「租约过期且有积压通知」），且仍负责未关闭 Issue 时，巡检先把接替请求写进 `patrol/takeover-waiting.json` 等 30 分钟：
 其间有会话按 §5.3 认领了这些 Issue（例如用户刚开的会话执行了 `/deliver #N`），原会话不再算失效，请求随之取消。30 分钟内
 有过 §5.3 认领（交接评论或 Issue 创建）的 Issue 不进请求，认领满 30 分钟后再纳入。写入前巡检重新读取这些 Issue 的认领（不用评论缓存）与本地
 负责关系，只有读到 Issue 正文、Issue 作者的类型与 ID 和认领评论才算读到：仍全部归原会话、30 分钟内没有新认领时，才把请求移进 `patrol/takeover.json`，否则本轮继续等待；重新读取失败时
-本轮不移；某一轮读不到 Issue 时，已移进 `takeover.json` 但还没开出对话的请求退回 `takeover-waiting.json`。移进的请求包括：原会话、原因、Issue 列表，以及给新会话的完整 prompt（沿用原会话的 goal，接手方式按
+本轮不移；某一轮读不到 Issue 时，已移进 `takeover.json` 但还没开出对话的请求退回 `takeover-waiting.json`。移进的请求包括：原会话、原因、Issue 列表，以及给新会话的完整 prompt（沿用原会话的 goal，列出原会话积压的未读通知摘要，最多 10 条，接手方式按
 [deliver](../../.agents/skills/deliver/SKILL.md#3-接手)）。heartbeat 开对话前先执行 `patrol.mjs --takeover-check <原会话>` 再核对一次，退出码为 0 时它输出一行 JSON，heartbeat 只用其中的 prompt 以 `create_thread` 新开对话，再执行
-`patrol.mjs --takeover-done <原会话> <新对话>` 记下；新会话认领这些 Issue 后请求完成。请求处理期间，这个会话的 PR 与卡点
+`patrol.mjs --takeover-done <原会话> <新对话>` 记下；新会话认领这些 Issue 后请求完成，原会话未读的通知在完成的那一轮转给接手这些 Issue 的会话。请求处理期间，这个会话的 PR 与卡点
 发现不转给人。请求移进 `takeover.json` 或对话开出 60 分钟后仍未被接手，或同一 Issue 24 小时内第二次需要接替，转给人一项。
 
 巡检由 Codex Desktop 的 heartbeat 定时任务每 15 分钟运行一次。每人在 Codex Desktop 新开一个专用对话执行 `/deliver setup`，

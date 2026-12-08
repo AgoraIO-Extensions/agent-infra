@@ -1049,6 +1049,26 @@ export function peekNotices(
 	return readJson(noticePath(dir, session), []).filter(current(now));
 }
 
+// moveNotices() hands a session's unread notices to the sessions that took
+// its Issues over: each gets them as new notices (same key, state and text,
+// replacing an unread one with the same key), and the old session keeps none.
+export function moveNotices(
+	from,
+	to,
+	{ dir = stateDir(), now = new Date() } = {},
+) {
+	const path = noticePath(dir, from);
+	if (!existsSync(path)) return 0;
+	return withLock(dir, `notices-${from}`, () => {
+		const unread = readJson(path, []).filter(current(now));
+		for (const session of to)
+			for (const { key, state, text, expiresAt } of unread)
+				addNotice(session, { key, state, text, expiresAt }, { dir, now });
+		writeAtomic(path, "[]\n");
+		return unread.length;
+	});
+}
+
 // takeNotices() hands a session its unread notices once. It leaves a queued
 // wake-up marked: the wake-up is still in the Codex queue until consumeWake()
 // sees it start a turn. A Stop hook that lets the turn end passes `ending`:
