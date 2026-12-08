@@ -1749,7 +1749,7 @@ export function formatReport(report) {
 
 const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] [--notify '<shell 命令>'] [--targets production,p1] [--dry-run] [--json]
        node scripts/dev-agents/patrol.mjs --takeover-done <原会话 ID> <接替对话 ID>
-  --refresh  先按开发 Harness 的刷新规则刷新脚本所在的 checkout（干净且停在 detached HEAD 或本地 main 时切到最新 main，并快进未被检出的本地 main），供下一轮使用。
+  --refresh  先按开发 Harness 的刷新规则刷新脚本所在的 checkout（干净且停在 detached HEAD 或本地 main 时切到最新 main 的 detached HEAD），供下一轮使用。
   --wake     卡点解除后用 \`codex queue --resume\` 唤醒在等它的负责会话，每次解除只唤醒一次；\`CODEX_BIN\` 可指定 codex 路径。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
   --dry-run  只输出发现和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求。

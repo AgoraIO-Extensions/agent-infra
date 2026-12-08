@@ -167,21 +167,20 @@ function workflowPathOfRun(runId) {
 }
 
 // Refresh a clean checkout that is detached or on the local main: move it to
-// the latest main as a detached HEAD unless HEAD has commits of its own, then
-// fast-forward the local main when no worktree has it checked out. Codex
+// the latest main as a detached HEAD unless HEAD has commits of its own. Codex
 // Desktop switches the checkout to the local main when a conversation is
-// created there. Other branches, local changes and fetch failures are kept,
-// including a switch or an edit made while the refresh runs.
+// created there; the local main branch itself is never moved. Other branches,
+// local changes and fetch failures are kept, also when they appear during the
+// fetch. git has no conditional checkout, so a git command run in the same
+// checkout during the final second is left to git's own checkout safety.
 export function refreshDetachedCheckout(
 	root,
 	{ fetchTimeout = 12_000, checkoutTimeout = 20_000, git = run } = {},
 ) {
 	const call = (args, timeout = 5_000) =>
 		git("git", ["--no-optional-locks", "-C", root, ...args], { timeout });
-	const commit = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u;
-	// One status call reads the branch and the working tree together, so a
-	// switch between two reads cannot pair an old branch with a new tree.
-	// Untracked files count even when the status configuration hides them.
+	// One status call reads the branch, the commit and the working tree
+	// together. Untracked files count even when the configuration hides them.
 	const snapshot = () => {
 		const lines = call(
 			["status", "--porcelain=v2", "--branch", "--untracked-files=all"],
@@ -191,96 +190,27 @@ export function refreshDetachedCheckout(
 			lines
 				.find((line) => line.startsWith(`# branch.${name} `))
 				?.slice(`# branch.${name} `.length);
-		const oid = field("oid");
 		const head = field("head");
-		if (lines.some((line) => line && !line.startsWith("# "))) return undefined;
-		if (!commit.test(oid ?? "") || (head !== "(detached)" && head !== "main"))
-			return undefined;
-		return { from: head === "main" ? "main" : oid, oid };
+		if (lines.some((line) => line && !line.startsWith("# "))) return "";
+		return head === "(detached)" || head === "main"
+			? `${head} ${field("oid")}`
+			: "";
 	};
-	const same = (a, b) => a?.from === b?.from && a?.oid === b?.oid;
-	const reflog = () => {
-		try {
-			return call(["reflog", "show", "--format=%H %gs", "HEAD"])
-				.split("\n")
-				.filter(Boolean);
-		} catch {
-			return [];
-		}
-	};
-	let before;
-	let target;
 	try {
-		before = snapshot();
+		const before = snapshot();
 		if (!before) return;
 		if (
 			!fetchMain(root, git, undefined, { attempts: 1, timeout: fetchTimeout })
 		)
 			return;
-		target = call(["rev-parse", "--verify", "origin/main^{commit}"]);
+		const target = call(["rev-parse", "--verify", "origin/main^{commit}"]);
+		if (before === `(detached) ${target}`) return;
+		call(["merge-base", "--is-ancestor", "HEAD", target]);
+		// Read again: the branch, the commit or the tree may change during the fetch.
+		if (snapshot() !== before) return;
+		call(["checkout", "-q", "--detach", target], checkoutTimeout);
 	} catch {
-		return;
-	}
-	if (before.from === "main" || before.oid !== target) {
-		try {
-			call(["merge-base", "--is-ancestor", before.oid, target]);
-		} catch {
-			// HEAD has commits of its own: keep it, but still update the local main.
-			target = undefined;
-		}
-		if (target) {
-			try {
-				const entries = reflog();
-				if (!same(snapshot(), before)) return;
-				call(["checkout", "-q", "--detach", target], checkoutTimeout);
-				// git has no conditional checkout. The checkout's own reflog entry
-				// names the state it left; when that is not the checked state, or the
-				// tree changed meanwhile, put HEAD back where it was.
-				const after = reflog();
-				const ours =
-					after.length > entries.length
-						? /^(\S+) checkout: moving from (.+) to (\S+)$/u.exec(after[0])
-						: null;
-				if (!ours || ours[1] !== target || ours[3] !== target) return;
-				if (
-					ours[2] !== before.from ||
-					!same(snapshot(), { from: target, oid: target })
-				) {
-					call(
-						[
-							"checkout",
-							"-q",
-							...(commit.test(ours[2]) ? ["--detach"] : []),
-							ours[2],
-						],
-						checkoutTimeout,
-					);
-					return;
-				}
-			} catch {
-				return;
-			}
-		}
-	}
-	try {
-		if (snapshot()?.from === "main") return;
-		call(["rev-parse", "-q", "--verify", "refs/heads/main"]);
-		// A local fetch updates the branch only as a fast-forward of the value
-		// it locks, and refuses a branch that any worktree has checked out.
-		// --show-forced-updates keeps the fast-forward check when
-		// fetch.showForcedUpdates=false would skip it.
-		call([
-			"fetch",
-			"-q",
-			"--show-forced-updates",
-			"--no-prune",
-			"--no-tags",
-			"--no-write-fetch-head",
-			".",
-			"refs/remotes/origin/main:refs/heads/main",
-		]);
-	} catch {
-		// Keep the local main when it is missing, has its own commits or is in use.
+		// Keep the checkout when it is diverged, offline or the checkout fails.
 	}
 }
 

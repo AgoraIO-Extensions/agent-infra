@@ -1473,165 +1473,87 @@ test("a clean detached checkout, or one on a local main without its own commits,
 			return path;
 		};
 		const clean = clone("clean");
+		const onMain = clone("on-main", { detach: false });
 		const dirty = clone("dirty");
+		const hidden = clone("hidden");
 		const branch = clone("branch");
 		const offline = clone("offline");
-		const held = clone("held");
-		const onMain = clone("on-main", { detach: false });
 		const dirtyMain = clone("dirty-main", { detach: false });
 		const aheadMain = clone("ahead-main", { detach: false });
-		writeFileSync(join(dirty, "AGENTS.md"), "local edit\n");
-		writeFileSync(join(dirtyMain, "AGENTS.md"), "local edit\n");
-		const ahead = commitIn(aheadMain, "local");
-		git(branch, "switch", "-q", "-c", "work");
-		git(offline, "remote", "set-url", "origin", join(dir, "missing.git"));
-		git(held, "worktree", "add", "-q", join(dir, "held-main"), "main");
-		const hidden = clone("hidden");
-		git(hidden, "config", "status.showUntrackedFiles", "no");
-		writeFileSync(join(hidden, "notes.txt"), "untracked\n");
-		const mainAhead = clone("main-ahead");
-		git(mainAhead, "switch", "-q", "main");
-		const mainOwn = commitIn(mainAhead, "local main");
-		git(mainAhead, "checkout", "-q", "--detach", first);
-		// This setting makes a plain fetch skip its fast-forward check.
-		git(mainAhead, "config", "fetch.showForcedUpdates", "false");
 		const switched = clone("switched", { detach: false });
 		const touched = clone("touched");
-		const lateSwitch = clone("late-switch", { detach: false });
-		const lateTouch = clone("late-touch");
-		const raced = clone("raced");
-		git(raced, "config", "fetch.showForcedUpdates", "false");
+		writeFileSync(join(dirty, "AGENTS.md"), "local edit\n");
+		git(hidden, "config", "status.showUntrackedFiles", "no");
+		writeFileSync(join(hidden, "notes.txt"), "untracked\n");
+		git(branch, "switch", "-q", "-c", "work");
+		git(offline, "remote", "set-url", "origin", join(dir, "missing.git"));
+		writeFileSync(join(dirtyMain, "AGENTS.md"), "local edit\n");
+		const ahead = commitIn(aheadMain, "local");
 		const second = commit("two");
+		// Generous limits: local git calls can take seconds on a busy machine.
+		const limits = { fetchTimeout: 30_000, checkoutTimeout: 30_000 };
 		for (const path of [
 			clean,
+			onMain,
 			dirty,
+			hidden,
 			branch,
 			offline,
-			held,
-			onMain,
 			dirtyMain,
 			aheadMain,
-			hidden,
-			mainAhead,
 		])
+			refreshDetachedCheckout(path, limits);
+		// Another writer acts right after the fetch.
+		const afterFetch = (path, act) =>
 			refreshDetachedCheckout(path, {
-				// Generous limits: local git calls can take seconds on a busy machine.
-				fetchTimeout: 30_000,
-				checkoutTimeout: 30_000,
-			});
-		// Another writer acts between two of the refresh's git calls.
-		const interleaved = (path, matches, act) =>
-			refreshDetachedCheckout(path, {
-				fetchTimeout: 30_000,
-				checkoutTimeout: 30_000,
+				...limits,
 				git: (command, args, options = {}) => {
-					const call = () =>
-						execFileSync(command, args, {
-							encoding: "utf8",
-							stdio: ["ignore", "pipe", "pipe"],
-							timeout: options.timeout,
-						}).trim();
-					if (acted || !matches(args)) return call();
-					acted = true;
-					if (act.before) act.before();
-					const output = call();
-					if (act.after) act.after();
+					const output = execFileSync(command, args, {
+						encoding: "utf8",
+						stdio: ["ignore", "pipe", "pipe"],
+						timeout: options.timeout,
+					}).trim();
+					if (args.includes("fetch")) act();
 					return output;
 				},
 			});
-		let acted;
-		const fetchesOrigin = (args) =>
-			args.includes("fetch") && args.includes("origin");
-		const fetchesMain = (args) => args.includes("fetch") && args.includes(".");
-		const checksOut = (args) => args.includes("checkout");
-		const switchToWork = (path) => () =>
-			git(path, "switch", "-q", "-c", "work");
-		const addNotes = (path) => () =>
-			writeFileSync(join(path, "notes.txt"), "untracked\n");
-		// During the fetch, and between the last check and the checkout.
-		acted = false;
-		interleaved(switched, fetchesOrigin, { after: switchToWork(switched) });
-		acted = false;
-		interleaved(touched, fetchesOrigin, { after: addNotes(touched) });
-		acted = false;
-		interleaved(lateSwitch, checksOut, { before: switchToWork(lateSwitch) });
-		acted = false;
-		interleaved(lateTouch, checksOut, { before: addNotes(lateTouch) });
-		acted = false;
-		let racedCommit;
-		interleaved(raced, fetchesMain, {
-			before: () => {
-				racedCommit = git(
-					raced,
-					"-c",
-					"user.name=t",
-					"-c",
-					"user.email=t@t",
-					"commit-tree",
-					"-p",
-					first,
-					"-m",
-					"race",
-					`${first}^{tree}`,
-				);
-				git(raced, "update-ref", "refs/heads/main", racedCommit, first);
-			},
-		});
+		afterFetch(switched, () => git(switched, "switch", "-q", "-c", "work"));
+		afterFetch(touched, () =>
+			writeFileSync(join(touched, "notes.txt"), "untracked\n"),
+		);
 		const detachedAt = (path) => {
 			assert.throws(() => git(path, "symbolic-ref", "-q", "HEAD"));
 			return git(path, "rev-parse", "HEAD");
 		};
-		const localMain = (path) => git(path, "rev-parse", "refs/heads/main");
+		const onBranch = (path, name, sha) => {
+			assert.equal(git(path, "symbolic-ref", "--short", "HEAD"), name);
+			assert.equal(git(path, "rev-parse", "HEAD"), sha);
+		};
 		// Moved: a clean detached checkout and a clean one on a local main
-		// without its own commits; the local main follows when no worktree
-		// has it checked out.
+		// without its own commits.
 		assert.equal(detachedAt(clean), second);
-		assert.equal(localMain(clean), second);
 		assert.equal(detachedAt(onMain), second);
-		assert.equal(localMain(onMain), second);
-		assert.equal(detachedAt(held), second);
-		assert.equal(localMain(held), first);
-		assert.equal(git(join(dir, "held-main"), "rev-parse", "HEAD"), first);
-		// A local main with its own commits, including ones written just
-		// before the fast-forward, is never moved.
-		assert.equal(detachedAt(mainAhead), second);
-		assert.equal(localMain(mainAhead), mainOwn);
-		assert.equal(detachedAt(raced), second);
-		assert.equal(localMain(raced), racedCommit);
-		// Kept: dirty (also with untracked files hidden from status), on
-		// another branch, offline, or a local main with its own commits; a
-		// switch or a new file during the fetch or just before the checkout
-		// leaves HEAD and the local main where they were.
+		// Kept: local changes (also untracked files hidden from status), another
+		// branch, offline, or a local main with its own commits.
 		assert.equal(detachedAt(dirty), first);
 		assert.equal(git(dirty, "status", "--porcelain"), "M AGENTS.md");
-		assert.equal(localMain(dirty), first);
 		assert.equal(detachedAt(hidden), first);
-		assert.equal(localMain(hidden), first);
-		// A change seen during the fetch stops the refresh before HEAD moves.
-		const lastMove = (path) =>
-			git(path, "reflog", "-1", "--format=%gs", "HEAD");
-		assert.equal(lastMove(switched), "checkout: moving from main to work");
-		assert.equal(lastMove(touched), `checkout: moving from main to ${first}`);
-		for (const path of [switched, lateSwitch]) {
-			assert.equal(git(path, "symbolic-ref", "--short", "HEAD"), "work");
-			assert.equal(git(path, "rev-parse", "HEAD"), first);
-			assert.equal(localMain(path), first);
-		}
-		for (const path of [touched, lateTouch]) {
-			assert.equal(detachedAt(path), first);
-			assert.equal(git(path, "status", "--porcelain"), "?? notes.txt");
-			assert.equal(localMain(path), first);
-		}
-		assert.equal(git(branch, "rev-parse", "HEAD"), first);
-		assert.equal(git(branch, "symbolic-ref", "--short", "HEAD"), "work");
-		assert.equal(localMain(branch), first);
+		onBranch(branch, "work", first);
 		assert.equal(detachedAt(offline), first);
-		assert.equal(localMain(offline), first);
-		assert.equal(git(dirtyMain, "symbolic-ref", "--short", "HEAD"), "main");
-		assert.equal(git(dirtyMain, "rev-parse", "HEAD"), first);
+		onBranch(dirtyMain, "main", first);
 		assert.equal(git(dirtyMain, "status", "--porcelain"), "M AGENTS.md");
-		assert.equal(git(aheadMain, "symbolic-ref", "--short", "HEAD"), "main");
-		assert.equal(git(aheadMain, "rev-parse", "HEAD"), ahead);
+		onBranch(aheadMain, "main", ahead);
+		// Kept, without HEAD moving at all: a switch or a new file during the fetch.
+		onBranch(switched, "work", first);
+		assert.equal(
+			git(switched, "reflog", "-1", "--format=%gs", "HEAD"),
+			"checkout: moving from main to work",
+		);
+		assert.equal(detachedAt(touched), first);
+		assert.equal(git(touched, "status", "--porcelain"), "?? notes.txt");
+		// The local main branch is never moved.
+		for (const path of [clean, onMain, dirty, branch, switched, touched])
+			assert.equal(git(path, "rev-parse", "refs/heads/main"), first);
 	}));
 
 test("a reply that waits for the user needs a registered task for the user", () =>
