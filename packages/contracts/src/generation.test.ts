@@ -371,6 +371,7 @@ describe("standard contract artifacts", () => {
 			"/api/v2/conversations/{conversationId}",
 			"/api/v2/conversations/{conversationId}/events",
 			"/api/v2/conversations/{conversationId}/executions/{executionId}",
+			"/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery",
 			"/api/v2/conversations/{conversationId}/executions/{executionId}/native-metadata",
 			"/api/v2/conversations/{conversationId}/executions/{executionId}/runtime-evidence/{evidenceRef}",
 			"/api/v2/conversations/{conversationId}/native-capability/invoke",

@@ -65,6 +65,8 @@ import {
 	type VerifiedExecutionGrantV1,
 	type VerifiedRuntimeExecutionGrantV2,
 	WorkloadReadinessRequestV1Schema,
+	WorkloadReadinessRequestV2Schema,
+	workloadReadinessV2Path,
 } from "@agent-infra/contracts/runtime";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -132,6 +134,7 @@ interface RuntimeHostAppOptions {
 	}>;
 	/** The transport token authenticates this deployment-provisioned Worker identity. */
 	readinessWorkerId?: string;
+	readinessWorkerIdV2?: string;
 	host: RuntimeHost;
 	checkpoint?: Awaited<
 		ReturnType<
@@ -495,6 +498,26 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 			await options.host.readiness(
 				request,
 				options.readinessWorkerId,
+				context.req.raw.signal,
+			),
+		);
+	});
+	app.post(workloadReadinessV2Path, async (context) => {
+		if (!options.readinessWorkerIdV2)
+			throw new RuntimeHostError(
+				"RUNTIME_READINESS_UNAVAILABLE",
+				"Workload readiness is not configured",
+				503,
+				true,
+			);
+		const request = await parseBody(
+			context.req.raw,
+			WorkloadReadinessRequestV2Schema,
+		);
+		return context.json(
+			options.host.readOnlyReadiness(
+				request,
+				options.readinessWorkerIdV2,
 				context.req.raw.signal,
 			),
 		);

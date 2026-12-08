@@ -376,6 +376,13 @@ it("converges metadata recovery with a late accepted-key read without a lock inv
 			},
 		},
 	)},${"a".repeat(64)},'terminal-cursor',clock_timestamp(),'runtime')`;
+	await client`insert into platform.conversation_events
+		(event_id,conversation_id,execution_id,adapter_event_key,sequence,conversation_cursor,event_type,event_payload,event_digest,runtime_cursor,occurred_at,source)
+		values ('runtime-terminal',${request.conversationId},${request.executionId},'runtime-terminal',2,2,
+			'execution.status',${client.json({ type: "execution.status", status: "completed" })},
+			${"b".repeat(64)},'runtime-terminal-cursor',clock_timestamp(),'runtime')`;
+	await client`update platform.conversation_executions set last_runtime_cursor='runtime-terminal-cursor'
+		where execution_id=${request.executionId}`;
 	const blocker = postgres(database.databaseUrl, { max: 1 });
 	let recovery: Promise<unknown> | undefined;
 	let reader: Promise<unknown> | undefined;

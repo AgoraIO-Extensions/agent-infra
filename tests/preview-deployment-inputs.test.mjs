@@ -388,6 +388,45 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 	assert.deepEqual(readFileSync(secretFile), saved);
 });
 
+test("publisher and consumer bind recovery to its exact dispatch, target and public source", (t) => {
+	const { dir, commit, env, event } = publisher(t, "p2", "deploy");
+	const privateSha = commit();
+	const executor = { ...env, GITHUB_SHA: "a".repeat(40) };
+	const inputs = {
+		command: "deploy",
+		slot: "p2",
+		branch: "topic/recovery",
+		source_sha: "b".repeat(40),
+		recovery_target: `${fixtureNamespaceUid}/${fixtureClusterUid}/1234`,
+	};
+	const dispatch = (values) =>
+		writeFileSync(event, JSON.stringify({ inputs: values }));
+	dispatch(inputs);
+	assert.equal(publishInputs(executor).commit, privateSha);
+	const unpack = () =>
+		readInputs(
+			mkdtempSync(join(dir, "consumer-")),
+			"fake",
+			privateSha,
+			executor,
+			"p2",
+		);
+	assert.doesNotThrow(unpack);
+	for (const change of [
+		{ recovery_target: undefined },
+		{ recovery_target: `${fixtureNamespaceUid}/${fixtureClusterUid}/1235` },
+		{ branch: "topic/other" },
+		{ source_sha: "c".repeat(40) },
+	]) {
+		dispatch({ ...inputs, ...change });
+		assert.throws(unpack, /PREVIEW_DEPLOY_INPUT_INVALID/u);
+		assert.throws(
+			() => publishInputs(executor),
+			/PREVIEW_DEPLOY_INPUT_INVALID/u,
+		);
+	}
+});
+
 test("the protected Prepare resolver hashes the selected lane and rejects a foreign prefix", (t) => {
 	const { env, event, secretFile, commit, file, requests } = publisher(
 		t,

@@ -357,6 +357,7 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 			"generationIsolation",
 			"runtimeTerminalEventSeen",
 			"metadataRecovery",
+			"archiveRecovery",
 			"executorDrainPending",
 			"attemptCount",
 			"recoveryElapsedMs",
@@ -515,6 +516,23 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 			!input.runtimeCursor)
 	)
 		unavailable();
+	const archiveRecovery =
+		input.archiveRecovery === undefined
+			? undefined
+			: exactObject(input.archiveRecovery, ["intentId"], ["preflightFence"]);
+	if (
+		archiveRecovery &&
+		(metadataRecovery ||
+			!isTurnOperation(parsedOperation) ||
+			!sandbox ||
+			!input.hostSessionRef ||
+			nonNegativeInteger(input.executionDeliveryFence) < 1 ||
+			!["completed", "failed", "cancelled"].includes(
+				String(input.executionStatus),
+			))
+	)
+		return unavailable();
+
 	const messageId = nullableText(input.messageId);
 	const stopRequestId = nullableText(input.stopRequestId);
 	const modelConfigurationRevision =
@@ -624,6 +642,21 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 	}
 	return {
 		schemaVersion: 1,
+		...(archiveRecovery
+			? {
+					archiveRecovery: {
+						intentId: text(archiveRecovery.intentId),
+						...(archiveRecovery.preflightFence === undefined
+							? {}
+							: {
+									preflightFence: positiveInteger(
+										archiveRecovery.preflightFence,
+									),
+								}),
+					},
+				}
+			: {}),
+
 		...(input.principal !== undefined ? { principal: parsedPrincipal } : {}),
 		...(sandbox ? { sandbox } : {}),
 		...(input.sandboxResourceFence === undefined

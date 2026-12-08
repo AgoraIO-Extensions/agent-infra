@@ -2543,7 +2543,9 @@ describe("contract compatibility command", () => {
 				"--prepare-merge-base",
 			]);
 			expect(unavailablePreparation.status).toBe(1);
-			expect(unavailablePreparation.stderr).toContain("git fetch");
+			expect(unavailablePreparation.stderr).toContain(
+				"Command failed: git -c fetch.negotiationAlgorithm=noop fetch",
+			);
 
 			git(checkout, "remote", "set-url", "origin", pathToFileURL(server).href);
 			const prepared = run(checkout, process.execPath, [
