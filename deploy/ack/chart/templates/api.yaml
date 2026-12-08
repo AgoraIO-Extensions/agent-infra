@@ -206,6 +206,9 @@ spec:
             - name: PLATFORM_SESSION_RECOVERY_WRITER_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
             - {name: PLATFORM_API_PROXY_TOKEN_FILE, value: /var/run/agent-infra/proxy-token/token}
+            {{- if .Values.platformApi.originalTurnArchiveRecoveryWrite }}
+            - {name: PLATFORM_ORIGINAL_TURN_ARCHIVE_RECOVERY_WRITE, value: "true"}
+            {{- end }}
             {{- if hasKey (default dict .Values.oidc) "administratorUserIds" }}
             - name: PLATFORM_OIDC_ADMINISTRATOR_USER_IDS
               value: {{ .Values.oidc.administratorUserIds | toJson | quote }}

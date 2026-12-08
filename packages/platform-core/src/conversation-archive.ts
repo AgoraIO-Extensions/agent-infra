@@ -1,3 +1,42 @@
+import {
+	invalidInput,
+	isText,
+	snapshotObject,
+} from "./conversation-execution-values.js";
+
+export interface ConversationArchiveTargetProofV1 {
+	readonly podUid: string;
+	readonly pvcUid: string | null;
+	readonly resourceFence: number;
+	readonly sourceResourceFence: number;
+}
+
+/** Resource identity verified by the Worker, carried across the Store transaction boundary. */
+export function parseConversationArchiveTargetProofV1(
+	value: unknown,
+): ConversationArchiveTargetProofV1 {
+	const fields = snapshotObject(value, [
+		"podUid",
+		"pvcUid",
+		"resourceFence",
+		"sourceResourceFence",
+	]);
+	const { podUid, pvcUid, resourceFence, sourceResourceFence } = fields;
+	if (
+		!isText(podUid, 128) ||
+		(pvcUid !== null && !isText(pvcUid, 128)) ||
+		typeof resourceFence !== "number" ||
+		!Number.isSafeInteger(resourceFence) ||
+		resourceFence < 1 ||
+		typeof sourceResourceFence !== "number" ||
+		!Number.isSafeInteger(sourceResourceFence) ||
+		sourceResourceFence < 1 ||
+		sourceResourceFence > resourceFence
+	)
+		invalidInput();
+	return { podUid, pvcUid, resourceFence, sourceResourceFence };
+}
+
 /** HLD §8.2.1: archive work never changes the persisted business result. */
 export interface ConversationArchiveStateV1 {
 	readonly schemaVersion: 1;

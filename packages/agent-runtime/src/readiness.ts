@@ -4,8 +4,11 @@ import {
 	type WorkloadReadinessBindingV1,
 	WorkloadReadinessBindingV1Schema,
 	WorkloadReadinessGrantClaimsV1Schema,
+	WorkloadReadinessGrantClaimsV2Schema,
 	type WorkloadReadinessRequestV1,
 	WorkloadReadinessRequestV1Schema,
+	type WorkloadReadinessRequestV2,
+	WorkloadReadinessRequestV2Schema,
 } from "@agent-infra/contracts/runtime";
 import { RuntimeHostError } from "./errors.js";
 
@@ -29,20 +32,36 @@ function decode(value: string) {
 	return bytes;
 }
 
-/** Deployment binding and authenticated Worker identity are never taken from the request. */
-export function createWorkloadReadinessVerifierV1(options: {
+type ReadinessVerifierOptions = {
 	readonly publicKeys: ReadonlyMap<string, KeyObject>;
 	readonly expectedIssuer: string;
 	readonly binding: WorkloadReadinessBindingV1;
 	readonly now?: () => number;
-}) {
+};
+
+/** Deployment binding and authenticated Worker identity are never taken from the request. */
+function createReadinessVerifier<
+	Request extends WorkloadReadinessRequestV1 | WorkloadReadinessRequestV2,
+	Claims extends WorkloadReadinessBindingV1 & {
+		issuer: string;
+		issuedAt: number;
+		expiresAt: number;
+		requestId: string;
+		traceId: string;
+	},
+>(
+	options: ReadinessVerifierOptions,
+	requestSchema: { parse(input: unknown): Request },
+	claimsSchema: { parse(input: unknown): Claims },
+	extensionMatches?: (request: Request, claims: Claims) => boolean,
+) {
 	const binding = WorkloadReadinessBindingV1Schema.parse(options.binding);
 	const publicKeys = new Map(options.publicKeys);
 	const issuer = options.expectedIssuer;
-	return (value: WorkloadReadinessRequestV1, authenticatedWorkerId: string) => {
+	return (value: Request, authenticatedWorkerId: string) => {
 		let reason: ReadinessGrantDenial = "signature";
 		try {
-			const request = WorkloadReadinessRequestV1Schema.parse(value);
+			const request = requestSchema.parse(value);
 			const parts = request.grant.token.split(".");
 			if (parts.length !== 3) denied();
 			const [headerPart, payloadPart, signaturePart] = parts;
@@ -71,7 +90,7 @@ export function createWorkloadReadinessVerifierV1(options: {
 			)
 				denied();
 			reason = "grant";
-			const claims = WorkloadReadinessGrantClaimsV1Schema.parse(
+			const claims = claimsSchema.parse(
 				JSON.parse(utf8.decode(decode(payloadPart))),
 			);
 			const now = (options.now ?? Date.now)();
@@ -102,12 +121,7 @@ export function createWorkloadReadinessVerifierV1(options: {
 			if (
 				claims.requestId !== request.requestId ||
 				claims.traceId !== request.traceId ||
-				!isDeepStrictEqual(
-					claims.browserDeclaration,
-					request.browserDeclaration,
-				) ||
-				!isDeepStrictEqual(claims.browserBinding, request.browserBinding) ||
-				!isDeepStrictEqual(claims.browserRelease, request.browserRelease)
+				(extensionMatches && !extensionMatches(request, claims))
 			)
 				denied();
 			return claims;
@@ -115,4 +129,31 @@ export function createWorkloadReadinessVerifierV1(options: {
 			denied(reason);
 		}
 	};
+}
+
+export function createWorkloadReadinessVerifierV1(
+	options: ReadinessVerifierOptions,
+) {
+	return createReadinessVerifier(
+		options,
+		WorkloadReadinessRequestV1Schema,
+		WorkloadReadinessGrantClaimsV1Schema,
+		(request, claims) =>
+			isDeepStrictEqual(
+				claims.browserDeclaration,
+				request.browserDeclaration,
+			) &&
+			isDeepStrictEqual(claims.browserBinding, request.browserBinding) &&
+			isDeepStrictEqual(claims.browserRelease, request.browserRelease),
+	);
+}
+
+export function createWorkloadReadinessVerifierV2(
+	options: ReadinessVerifierOptions,
+) {
+	return createReadinessVerifier(
+		options,
+		WorkloadReadinessRequestV2Schema,
+		WorkloadReadinessGrantClaimsV2Schema,
+	);
 }

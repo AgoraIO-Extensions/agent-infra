@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { resolveApprovedConnectionSystemAccessV1 } from "@agent-infra/contracts/connection-consumer-profile";
 import {
 	type WorkspaceCheckpointPodProfileV1,
@@ -803,6 +804,8 @@ export function assemblePlatformApi(
 		};
 	const conversationTransaction =
 		new PostgresConversationExecutionTransactionV1({
+			archiveRecoveryWriteEnabled:
+				process.env.PLATFORM_ORIGINAL_TURN_ARCHIVE_RECOVERY_WRITE === "true",
 			relayDirectory: externalStore,
 			confirmSavedPersonalRelayKey:
 				savedKeyCandidatesTransport?.confirmSavedPersonalRelayKey,
@@ -1100,9 +1103,14 @@ export function assemblePlatformApi(
 		presentAgent,
 		nativeMetadataAvailable: assembledNativeMetadata !== undefined,
 	});
-	const conversationAuthorization: ConversationAuthorization = {
+	const conversationAuthorization = {
 		// 浏览器与 API 只走 Web 渠道；执行期文件访问传入该执行已验签、已持久核对的渠道（#3432）。
-		async authorize(identity, request, channelId = "web") {
+		async authorize(
+			identity,
+			request,
+			channelId = "web",
+			revalidateOriginalTurnArchive?: true,
+		) {
 			const currentUser = await resolveCurrentTaskUser(
 				input.identity,
 				identity.userId,
@@ -1187,6 +1195,35 @@ export function assemblePlatformApi(
 				channelId,
 			});
 			if (!taskBoundary) return { outcome: "denied" };
+			if (
+				request.operation === "conversation.read" &&
+				revalidateOriginalTurnArchive
+			) {
+				// The SQL reads above may wait in independent pools. Only use the
+				// authorization they derived if its directory facts are still current.
+				const latestUser = await resolveCurrentTaskUser(
+					input.identity,
+					identity.userId,
+					randomUUID(),
+					true,
+				);
+				if (!latestUser) return { outcome: "unavailable" };
+				if (latestUser.accountStatus !== "active")
+					return { outcome: "revoked" };
+				if (
+					!isDeepStrictEqual(
+						{
+							...latestUser,
+							organizationIds: latestUser.organizationIds.toSorted(),
+						},
+						{
+							...currentUser,
+							organizationIds: currentUser.organizationIds.toSorted(),
+						},
+					)
+				)
+					return { outcome: "denied" };
+			}
 			return {
 				outcome: "allowed",
 				authority: {
@@ -1200,7 +1237,7 @@ export function assemblePlatformApi(
 				},
 			};
 		},
-	};
+	} satisfies ConversationAuthorization;
 	const assembledNativeMetadataCurrent =
 		input.nativeMetadataCurrent ??
 		(nativeMetadataRequestRegistry && input.nativeMetadataWorker
@@ -2000,10 +2037,12 @@ export function assemblePlatformApi(
 					{
 						transaction: conversationTransaction,
 						authorization: {
-							async authorize(request) {
+							async authorize(request, options) {
 								const decision = await conversationAuthorization.authorize(
 									identity,
 									request,
+									"web",
+									options?.revalidateOriginalTurnArchive,
 								);
 								return decision.outcome === "unavailable" ||
 									decision.outcome === "revoked"

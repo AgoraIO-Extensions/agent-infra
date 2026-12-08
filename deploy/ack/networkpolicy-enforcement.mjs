@@ -2100,6 +2100,54 @@ function protectedOrdinaryRelease() {
 	}
 }
 
+function publishedWorkerCompanion(image) {
+	return publishedWorkerRelease(image)?.publication;
+}
+
+export function readProductionProbeWorkerSourceV1(namespace, rendered, atomicPeer, command) {
+	if (namespace !== "agent-infra") return undefined;
+	const candidate = rendered.worker.spec.template.spec.containers.find(container => container.name === "platform-worker");
+	const peer = atomicPeer?.worker?.spec.template.spec.containers.find(container => container.name === "platform-worker");
+	const hasPublicationInputs = [
+		process.env.AGENT_INFRA_RELEASE_FILE,
+		process.env.AGENT_INFRA_SOURCE_WORKTREE,
+		process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE,
+		process.env.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS,
+	].some(Boolean);
+	if (command === "render" && !hasPublicationInputs && (!peer || peer.image === candidate.image)) return undefined;
+	const release = protectedOrdinaryRelease();
+	if (!releaseWorkerSource(release, candidate.image)) workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "selected-app");
+	return {
+		targetMatchesSource: targetWorkerReleaseMatches(candidate.image),
+		publicationCompanionForImage: publishedWorkerCompanion,
+	};
+}
+
+export async function verifyRolloutWorkerRenderersV1({
+	target, targetMatchesSource, projected, environment, namespace,
+	atomicPeer, peerManifest, networkPolicyTemplates,
+}) {
+	const candidate = target.worker.spec.template.spec.containers.find(container => container.name === "platform-worker");
+	workerNetworkSource(target.worker.spec.template.spec, candidate);
+	if (!targetMatchesSource &&
+		!same(imageNetworkTemplates(candidate.image, projected, environment, candidate.image), networkPolicyTemplates))
+		fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
+	if (atomicPeer?.worker && peerManifest && liveRolloutWorkerSpecs([atomicPeer.worker]).length) {
+		const { worker } = workerNetworkSource(atomicPeer.worker.spec.template.spec, candidate);
+		// A recovery revision must carry its own mounted source. The forward
+		// release's external bootstrap inputs cannot attest a historical one.
+		const peerConfig = await deriveNetworkPolicyDeploymentConfigV1({
+			renderedManifest: peerManifest, namespace, publicationCompanionForImage: publishedWorkerCompanion,
+		});
+		const sameRenderer = worker.image === candidate.image && targetMatchesSource;
+		const templates = sameRenderer || targetWorkerReleaseMatches(worker.image)
+			? networkPolicyTemplateDigestsV1(peerConfig.config)
+			: imageNetworkTemplates(worker.image, peerConfig.projected, peerConfig.environment,
+				targetMatchesSource ? undefined : candidate.image);
+		if (!same(templates, networkPolicyTemplates)) fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
+	}
+}
+
 async function runGate() {
 	const namespace = process.env.ACK_NAMESPACE ?? "agent-infra";
 	const evidenceFile = process.env.ACK_NETWORKPOLICY_EVIDENCE_FILE;
@@ -2195,7 +2243,7 @@ async function runGate() {
 		throw new NetworkPolicyEnforcementError("EVIDENCE_REQUIRED", facts);
 	}
 	if (!renderedManifest) fail("RENDERED_MANIFEST_REQUIRED");
-	const publicationCompanionForImage = proveWorkerSources ? image => publishedWorkerRelease(image)?.publication : undefined;
+	const publicationCompanionForImage = proveWorkerSources ? publishedWorkerCompanion : undefined;
 	const { config: deploymentConfig, workerConfigurationSha256, projected, environment } =
 		await deriveNetworkPolicyDeploymentConfigV1({
 			bootstrapInputsFile: workloadManifest === renderedManifest ? process.env.ACK_BOOTSTRAP_INPUTS_FILE : undefined,
@@ -2234,23 +2282,12 @@ async function runGate() {
 		publicationCompanionForImage,
 	});
 	if (proveWorkerSources) {
-		workerNetworkSource(target.worker.spec.template.spec, candidate);
 		if (rollout && !summary.requiredComputes.includes("acs")) fail("ACS_WORKER_PLACEMENT_UNPROVEN");
-		if (!targetMatchesSource &&
-			!same(imageNetworkTemplates(candidate.image, projected, environment, candidate.image), summary.networkPolicyTemplates))
-			fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
-		if (atomicPeer?.worker && peerManifest !== renderedManifest && liveRolloutWorkerSpecs([atomicPeer.worker]).length) {
-			const { worker } = workerNetworkSource(atomicPeer.worker.spec.template.spec, candidate);
-			// A recovery revision must carry its own mounted source. The forward
-			// release's external bootstrap inputs cannot attest a historical one.
-			const peerConfig = await deriveNetworkPolicyDeploymentConfigV1({ renderedManifest: peerManifest, namespace, publicationCompanionForImage });
-			const sameRenderer = worker.image === candidate.image && targetMatchesSource;
-			const templates = sameRenderer || targetWorkerReleaseMatches(worker.image)
-				? networkPolicyTemplateDigestsV1(peerConfig.config)
-				: imageNetworkTemplates(worker.image, peerConfig.projected, peerConfig.environment,
-					targetMatchesSource ? undefined : candidate.image);
-			if (!same(templates, summary.networkPolicyTemplates)) fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
-		}
+		await verifyRolloutWorkerRenderersV1({
+			target, targetMatchesSource, projected, environment, namespace, atomicPeer,
+			peerManifest: peerManifest === renderedManifest ? undefined : peerManifest,
+			networkPolicyTemplates: summary.networkPolicyTemplates,
+		});
 	}
 	process.stdout.write(
 		`${JSON.stringify({ ...summary, workerConfigurationSha256, ...peerReceipt })}\n`,

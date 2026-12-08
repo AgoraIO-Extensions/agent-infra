@@ -225,6 +225,7 @@ export interface DispatchState {
 
 export interface ConversationPayload {
 	metadataRecovery?: ConversationMetadataRecoveryV1;
+	archiveRecoveryIntentId?: string;
 	schemaVersion: 1;
 	conversationId: string;
 	agentId?: string;

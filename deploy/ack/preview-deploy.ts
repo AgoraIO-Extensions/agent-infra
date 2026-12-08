@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
 import { assertSourceOnMain } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
@@ -17,6 +18,8 @@ import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
 import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, restorePreviewMaterial } from "./preview-installation.ts";
 import { previewReplacementRecord, type PreviewReplacement } from "./preview-replacement.ts";
+import { previewRecoveryTarget, type PreviewRecoveryTarget } from "./preview-recovery-input.ts";
+import { admitPreviewRecovery } from "./preview-recovery.ts";
 import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
 import { acceptPreviewPiCheckpointIfSelected } from "./preview-pi-checkpoint-accept.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
@@ -27,7 +30,7 @@ import { checkoutSource } from "./source-checkout.ts";
 const repository = "AgoraIO-Extensions/agent-infra";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
-type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept"; checkpoint?: string });
+type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean; recovery?: PreviewRecoveryTarget } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept"; checkpoint?: string });
 
 type NetworkPolicyEnvironment = {
 	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: string;
@@ -73,6 +76,7 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 		"PREVIEW_EXECUTOR_UNTRUSTED");
 	previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
 	const inputs = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
+	const recovery = inputs && previewRecoveryTarget(inputs);
 	const slot = previewSlot(inputs?.slot);
 	const checkpoint = previewPiCheckpointSelection(inputs, env.GITHUB_RUN_ATTEMPT);
 	if (inputs?.command === "accept") return { slot, command: "accept", ...(checkpoint === undefined ? {} : { checkpoint }) };
@@ -86,7 +90,8 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	}
 	assert(inputs?.command === "deploy", "PREVIEW_COMMAND_INVALID");
 	assert([undefined, false, true, "false", "true"].includes(inputs.replace), "PREVIEW_REPLACE_INPUT_INVALID");
-	return { slot, command: "deploy", ...previewSource(inputs.branch, inputs.source_sha), replace: inputs.replace === true || inputs.replace === "true" };
+	return { slot, command: "deploy", ...previewSource(inputs.branch, inputs.source_sha), replace: inputs.replace === true || inputs.replace === "true",
+		...(recovery ? { recovery } : {}) };
 }
 
 export function writeRelease(path: string, encoded: string, branch: string, sourceSha: string, images: { pullPrefix?: string; releasePullPrefix?: string } | undefined, selected: PreviewSlot = "p1") {
@@ -195,6 +200,11 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 	const fd = openPreviewLog(log);
 	let config: string | undefined;
 	let logsReady = false;
+	const recovery = inputs.command === "deploy" && inputs.recovery ? {
+		kind: "preview-recovery-admission", outcome: "not-admitted" as "not-admitted" | "admitted", slot: inputs.slot,
+		...previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), executor: original.GITHUB_SHA, privateSha: original.PREVIEW_PRIVATE_SHA,
+		sourceSha: inputs.sourceSha, branchSha256: branchHash(inputs.branch), namespace, ...inputs.recovery,
+	} : undefined;
 	const result: { slot: PreviewSlot; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string } = {
 		slot: inputs.slot, command: inputs.command, passed: false,
 	};
@@ -210,7 +220,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 			return;
 		}
 		assert(kube(["auth", "can-i", "create", "secrets", "-n", logNamespace]) === "yes", "PREVIEW_LOG_STORAGE_UNAVAILABLE");
-		logsReady = true;
+		logsReady = !recovery;
 		appendFileSync(fd, inputs.command + " " + inputs.slot + "\n");
 		const laneRoot = readInputs(work, config, original.PREVIEW_PRIVATE_SHA!, original, inputs.slot);
 		const slot = { id: inputs.slot, laneRoot, kubeconfig: config };
@@ -354,6 +364,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 					input, env, encoding: "utf8", timeout: 55 * 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 				});
 				const assertMaterialsCurrent = await projectPreviewDeployMaterials(slot, original, kube);
+				const admitted = recovery && admitPreviewRecovery(slot, original, kube);
 				const liveUid = () => kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]) || undefined;
 				const browserSite = await readPreviewBrowserSite(slot, liveUid);
 				const fixtureUid = browserSite && precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube);
@@ -394,7 +405,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 					replacement = record.reserve({ slot: inputs.slot, namespace, oldUid: uid, installationId: installed.installationId,
 						branchSha256: branchHash(inputs.branch), sourceSha: inputs.sourceSha, ...writer });
 					destroy(uid);
-				}, (runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot), fixtureUid);
+				}, (runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot), fixtureUid, admitted);
 				if (replacement) {
 					prepareReplacement(replacement);
 					return;
@@ -406,11 +417,18 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				const prepared = restorePreviewMaterial(slot, expectedUid);
 				appendFileSync(fd, "bootstrap\n");
 				assertMaterialsCurrent?.();
-				const uid = await bootstrapPreviewInstallation(slot, work, env, kube);
+				const recheckRecovery = recovery && admitted ? () => {
+					assertMaterialsCurrent?.();
+					assert(isDeepStrictEqual(admitted, admitPreviewRecovery(slot, original, kube)), "PREVIEW_RECOVERY_TARGET_INVALID");
+					Object.assign(recovery, admitted, { outcome: "admitted" });
+					return admitted;
+				} : undefined;
+				const uid = await bootstrapPreviewInstallation(slot, work, env, kube, recheckRecovery);
+				logsReady = true;
 				assert(fixtureUid === undefined || fixtureUid === uid, "PREVIEW_BROWSER_SITE_INVALID");
 				assertEvidenceCurrent();
 				persistPreviewMaterial(slot, prepared);
-				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent });
+				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent, recovery: inputs.recovery });
 				const after = previewStatus("status", env);
 				assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
 					after.branchSha256 === branchHash(inputs.branch) && after.revision === rollout.revision && after.sourceRun ===
@@ -431,6 +449,10 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 			throw new Error("PREVIEW_LOG_WRITE_FAILED");
 		} finally {
 			rmSync(work, { recursive: true, force: true });
+			if (recovery) {
+				console.log(JSON.stringify(recovery));
+				if (original.GITHUB_STEP_SUMMARY) appendFileSync(original.GITHUB_STEP_SUMMARY, JSON.stringify(recovery) + "\n");
+			}
 			console.log(JSON.stringify(result));
 			if (original.GITHUB_STEP_SUMMARY) appendFileSync(original.GITHUB_STEP_SUMMARY, JSON.stringify(result) + "\n");
 		}

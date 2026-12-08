@@ -287,10 +287,18 @@ export async function apiFixture(
 	activeImage,
 	originalReceipt,
 	previousIntent,
+	additionalHistory = {},
 ) {
-	const qualificationKey = previousIntent
-		? "recovery-follow-up.json"
-		: "recovery-intent.json";
+	const qualificationKey = Object.hasOwn(
+		additionalHistory,
+		"recovery-intent.4.json",
+	)
+		? "recovery-intent.5.json"
+		: Object.hasOwn(additionalHistory, "recovery-follow-up.json")
+			? "recovery-intent.4.json"
+			: previousIntent
+				? "recovery-follow-up.json"
+				: "recovery-intent.json";
 	const receiptPatches = [];
 	let validateRuntimeStartup;
 	if (mode === "named-success" || mode === "intent-success") {
@@ -1005,6 +1013,7 @@ export async function apiFixture(
 			data: {
 				"receipt.json": originalReceipt,
 				...(previousIntent && { "recovery-intent.json": previousIntent }),
+				...additionalHistory,
 				...(mode === "intent-adoption-exists" && {
 					"recovery-adoption.json": "fixture-marker",
 				}),
