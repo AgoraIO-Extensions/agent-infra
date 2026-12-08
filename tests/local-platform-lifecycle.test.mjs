@@ -54,13 +54,185 @@ async function startedProcesses(directory) {
 	const files = (await readdir(directory, { recursive: true })).filter((name) =>
 		name.endsWith(".pid"),
 	);
-	const pids = [];
+	const started = [];
 	for (const name of files) {
-		const pid = Number((await readFile(join(directory, name), "utf8")).trim());
-		if (Number.isSafeInteger(pid) && pid > 1) pids.push(pid);
+		const file = join(directory, name);
+		const pid = Number((await readFile(file, "utf8")).trim());
+		if (Number.isSafeInteger(pid) && pid > 1) started.push({ pid, file });
 	}
-	return pids;
+	return started;
 }
+
+// The background processes platform.sh starts for a fixture: a process group
+// leader whose command line names the forward supervisor or the host proxy
+// and carries this fixture's forward port. A PID file that names anything
+// else (a reused PID, an edited file) is not this fixture's to signal.
+const FIXTURE_COMMANDS = [
+	"native-metadata-port-forward-supervisor",
+	"native-metadata-proxy.mjs",
+];
+
+function fixtureProcess(pid, forwardPort, read = processInfo) {
+	const info = read(pid);
+	if (!info) return { alive: false, own: false };
+	const own =
+		info.pgid === pid &&
+		FIXTURE_COMMANDS.some((marker) => info.command.includes(marker)) &&
+		new RegExp(`(^|[^0-9])${forwardPort}([^0-9]|$)`).test(info.command);
+	return { alive: true, own, command: info.command };
+}
+
+function processInfo(pid) {
+	const result = spawnSync(
+		"ps",
+		["-p", String(pid), "-o", "pgid=", "-o", "command="],
+		{
+			encoding: "utf8",
+		},
+	);
+	const match = /^\s*(\d+)\s+(.*)$/s.exec(result.stdout ?? "");
+	if (result.status !== 0 || !match) return null;
+	return { pgid: Number(match[1]), command: match[2].trim() };
+}
+
+const groupAlive = (pid, kill) => {
+	try {
+		kill(-pid, 0);
+		return true;
+	} catch (error) {
+		return error?.code !== "ESRCH";
+	}
+};
+
+// stopFixtureProcesses() ends this fixture's background process groups and
+// waits until they are gone before their PID files are removed. A PID file
+// for a process that is not this fixture's, or a signal that fails, is
+// reported and its file kept.
+async function stopFixtureProcesses(
+	directory,
+	forwardPort,
+	{ kill = process.kill, read = processInfo, timeoutMs = 5_000 } = {},
+) {
+	const problems = [];
+	for (const { pid, file } of await startedProcesses(directory)) {
+		const { alive, own, command } = fixtureProcess(pid, forwardPort, read);
+		if (!alive) {
+			await rm(file, { force: true });
+			continue;
+		}
+		if (!own) {
+			problems.push(
+				`${file}: PID ${pid} 不是本 fixture 启动的进程（${command}），未发信号`,
+			);
+			continue;
+		}
+		try {
+			kill(-pid, "SIGTERM");
+		} catch (error) {
+			if (error?.code !== "ESRCH") {
+				problems.push(
+					`${file}: 向进程组 ${pid} 发 SIGTERM 失败：${error?.code ?? error}`,
+				);
+				continue;
+			}
+		}
+		const deadline = Date.now() + timeoutMs;
+		while (groupAlive(pid, kill) && Date.now() < deadline)
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		if (groupAlive(pid, kill)) {
+			problems.push(`${file}: 进程组 ${pid} 在 ${timeoutMs} ms 内没有退出`);
+			continue;
+		}
+		await rm(file, { force: true });
+	}
+	if (problems.length > 0)
+		throw new Error(`fixture 清理不一致：\n${problems.join("\n")}`);
+}
+
+test("fixture cleanup signals only its own process groups and waits for them to exit", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "lifecycle-cleanup-"));
+	const forwardPort = 29_000 + Math.floor(Math.random() * 1_000);
+	// A detached group leader that takes a moment to exit on SIGTERM.
+	const start = (...args) => {
+		const child = spawn(
+			process.execPath,
+			[
+				"-e",
+				"process.on('SIGTERM',()=>setTimeout(()=>process.exit(0),300));setInterval(()=>{},1000)",
+				...args,
+			],
+			{ detached: true, stdio: "ignore" },
+		);
+		child.unref();
+		return child.pid;
+	};
+	const alive = (pid) => {
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	const pidFile = async (name, pid) => {
+		const file = join(directory, "state", name);
+		await mkdir(join(directory, "state"), { recursive: true });
+		await writeFile(file, String(pid));
+		return file;
+	};
+	const started = [];
+	try {
+		const own = start("native-metadata-proxy.mjs", String(forwardPort));
+		started.push(own);
+		const ownFile = await pidFile("native-metadata-worker-proxy.pid", own);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		await stopFixtureProcesses(directory, forwardPort);
+		assert.equal(alive(own), false);
+		await assert.rejects(readFile(ownFile), { code: "ENOENT" });
+
+		// A PID file that names another process (a reused PID) is reported,
+		// and that process is left alone.
+		const other = start("unrelated-worker");
+		started.push(other);
+		const otherFile = await pidFile(
+			"native-metadata-worker-port-forward.pid",
+			other,
+		);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		await assert.rejects(
+			stopFixtureProcesses(directory, forwardPort),
+			/不是本 fixture 启动的进程/,
+		);
+		assert.equal(alive(other), true);
+		assert.equal(Number(await readFile(otherFile, "utf8")), other);
+		await rm(otherFile);
+
+		// A signal that fails is reported and the PID file kept.
+		const stuck = start("native-metadata-proxy.mjs", String(forwardPort));
+		started.push(stuck);
+		const stuckFile = await pidFile("native-metadata-worker-proxy.pid", stuck);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		const kill = (pid, signal) => {
+			if (signal === "SIGTERM")
+				throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+			return process.kill(pid, signal);
+		};
+		await assert.rejects(
+			stopFixtureProcesses(directory, forwardPort, { kill }),
+			/发 SIGTERM 失败：EPERM/,
+		);
+		assert.equal(alive(stuck), true);
+		assert.equal(Number(await readFile(stuckFile, "utf8")), stuck);
+	} finally {
+		for (const pid of started)
+			try {
+				process.kill(-pid, "SIGKILL");
+			} catch {
+				// Already gone.
+			}
+		await rm(directory, { recursive: true, force: true });
+	}
+});
 
 async function fixture() {
 	const nativeBindAddress = Object.values(networkInterfaces())
@@ -468,15 +640,12 @@ fi`,
 		forwardPort,
 		nativeMetadataRecord,
 		manifest,
-		async close() {
+		async close(options = {}) {
 			// The forward supervisor and the host proxy outlive their caller by
-			// design (#2741); a test that stops early must end them here.
-			for (const pid of await startedProcesses(directory))
-				try {
-					process.kill(-pid, "SIGTERM");
-				} catch {
-					// Already gone.
-				}
+			// design (#2741); a test that stops early must end them here. Only
+			// this fixture's own processes are signalled, and the directory goes
+			// once they have exited.
+			await stopFixtureProcesses(directory, forwardPort, options);
 			await rm(directory, { recursive: true, force: true });
 		},
 	};
