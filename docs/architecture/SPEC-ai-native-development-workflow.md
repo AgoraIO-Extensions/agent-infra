@@ -569,9 +569,16 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   创建正式 tag 即批准日常版本发布，符合下方审批条件的变更另经审批 Environment。空版本从生产已部署 revision 的
   `deploymentRelease` 读回版本与镜像；旧 release 首次迁移须逐镜像核对现场与迁移回执一致，
   不从 `lane.json` 推断版本。较新的 failed/pending revision 须先由部署 owner 处置。
-  计划绑定生产 revision 与发布回执，Apply 重新解析且必须一致。
+  计划绑定生产 revision、发布回执与生成的镜像绑定，Apply 重新解析且必须一致。
   环境输入依次为 `values-prod.yaml`、`values-generic-chart-prod.yaml` 与渲染输出。渲染输出在迁移到本仓库之前
-  仍由部署仓库 `scripts/render-values.mjs` 生成；域名授权与公共仓库变量由环境目录提供。Operations 配置继续使用内容哈希不可变 Secret，
+  仍由部署仓库 `scripts/render-values.mjs` 生成；域名授权与公共仓库变量由环境目录提供。
+  所选 App source 在部署仓库没有 `.secrets/prod/release-config/<App source SHA>/image-bindings.json` 时，
+  `diff` 与 `deploy` 在渲染前由执行器生成该文件：底稿取已部署 revision 所采用密钥基准中该 revision App source 的同名文件，
+  `digests` 换成发布回执中四个模板、RuntimeHost 与 Worker 的 digest，其余字段不变；API 与 Worker 绑定保留底稿各行，
+  并为 digest 等于底稿当前值的每一行追加一行只换 digest 的副本，已有相同行时不重复。
+  底稿不可读或格式不符、回执缺少镜像、渲染的 digest 不在内部 Registry 或缓存组超出上限时以固定原因失败，
+  不改用其他版本或基础目录的绑定文件。生成的文件随 Apply 进入密钥基准；部署仓库已提交的文件照常使用。
+  Operations 配置继续使用内容哈希不可变 Secret，
   全新安装先以 `bootstrap.databaseOnly=true` 创建数据库与 bootstrap Secrets，再完整 upgrade 执行
   migration Hooks。部署计划读取该环境在集群中保存的模板验证与容量结果，核对发布来源、目标环境、
   模板及保留镜像的 digest、完整容量配置和证据内容。已有生产结果须与当前 revision 的实装配置匹配方可导入。
@@ -640,7 +647,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
   diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。基准同步的公开回执另列变化文件的相对路径、
-  SHA-256 与字节回读结论。日志 Secret 位于执行器专用的日志 namespace，部署凭据保存在独立 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
+  SHA-256 与字节回读结论；执行器生成镜像绑定时另记底稿 revision、其 App source 与文件 SHA-256。日志 Secret 位于执行器专用的日志 namespace，部署凭据保存在独立 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
   `status`、`diff`、`verify` 继续只读。
 
 预热沿用 [§10.1](#101-ack-镜像缓存部署) 的规则；未启用严格缓存准入时，执行器创建缓存但不等待
