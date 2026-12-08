@@ -1501,8 +1501,9 @@ attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、n
    r31 GET 明确返回 NotFound。固定 Helm v3.18.5 运行 `helm upgrade --dry-run=server`，
    仍用 Secret driver。从经核对的 r30 原始 Secret 在执行器内应答该 release 的历史查询，
    不向 Kubernetes API 发送 Secret LIST 或 WATCH。Helm 对目标 API 的版本、发现、
-   OpenAPI 和两个确切新配置的 GET 使用同一维护 OIDC 身份。新配置不存在时，仅接受指向
-   同一个具名 Secret 的 Kubernetes NotFound 回执。读取遭拒、响应异常或对象漂移时停止。
+   OpenAPI 和两个确切新配置的 GET 使用同一维护 OIDC 身份。具名 GET 只接受名称和
+   namespace 匹配的核心 v1 Secret，或指向同一名称和资源类型的 Kubernetes NotFound。
+   读取遭拒、响应异常或对象漂移时停止。
    Dry-run 成功后核对计划字节和渲染名称，再按原 CAS 记录 `planned`、`validationRef`
    和 r31 渲染指纹。准备阶段的本地渲染只用于派生和核对名称。
 3. 私有供给维护者把计划的 `validationRef` 写入同一 `publicationId` 的原授权供给。原管理员

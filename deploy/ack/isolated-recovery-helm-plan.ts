@@ -9,21 +9,28 @@ import { MaintenanceError } from "./isolated-maintenance-target.ts";
 
 const discovery = /^\/(?:version|openapi\/v2|openapi\/v3(?:\/(?:api|apis\/[a-z\d.-]+)\/v[\da-z]+)?|api(?:\/v[\da-z]+)?|apis(?:\/[a-z\d.-]+\/v[\da-z]+)?)$/u;
 
-async function exactSecretNotFound(response: IncomingMessage, name: string) {
-	const invalid = new Error("Expected a Kubernetes Status for the named configuration Secret");
+async function exactNamedSecret(response: IncomingMessage, code: 200 | 404, name: string, namespace: string) {
+	const invalid = new Error("Unexpected Kubernetes response for the named configuration Secret");
 	if (response.headers["content-type"]?.split(";")[0] !== "application/json") throw invalid;
+	const limit = code === 200 ? 4 * 1024 * 1024 : 64 * 1024;
 	const chunks: Buffer[] = [];
 	let size = 0;
 	for await (const chunk of response) {
 		size += chunk.length;
-		if (size > 64 * 1024) throw invalid;
+		if (size > limit) throw invalid;
 		chunks.push(chunk);
 	}
 	const body = Buffer.concat(chunks);
-	const status = JSON.parse(body.toString("utf8"));
-	if (status?.apiVersion !== "v1" || status.kind !== "Status" || status.status !== "Failure" ||
-		status.reason !== "NotFound" || status.code !== 404 || status.details?.kind !== "secrets" ||
-		status.details.name !== name || (status.details.group !== undefined && status.details.group !== "")) throw invalid;
+	const object = JSON.parse(body.toString("utf8"));
+	if (object?.apiVersion !== "v1") throw invalid;
+	if (code === 200) {
+		const metadata = object.metadata;
+		if (object.kind !== "Secret" || metadata?.name !== name || metadata.namespace !== namespace ||
+			typeof metadata.uid !== "string" || !metadata.uid ||
+			typeof metadata.resourceVersion !== "string" || !metadata.resourceVersion) throw invalid;
+	} else if (object.kind !== "Status" || object.status !== "Failure" ||
+		object.reason !== "NotFound" || object.code !== 404 || object.details?.kind !== "secrets" ||
+		object.details.name !== name || (object.details.group !== undefined && object.details.group !== "")) throw invalid;
 	return body;
 }
 
@@ -43,7 +50,7 @@ export async function planOriginalRecoveryUpgrade({
 }) {
 	const failed = new MaintenanceError("ACK_4405_ADOPTION_HELM_PLAN_FAILED");
 	const collection = `/api/v1/namespaces/${namespace}/secrets`;
-	const configurationPaths = new Set(Object.values(configurationSecrets).map(name => `${collection}/${name}`));
+	const configurationPaths = new Map(Object.values(configurationSecrets).map(name => [`${collection}/${name}`, name]));
 	const checkedConfigurations = new Set<string>();
 	const selector = new URLSearchParams({ labelSelector: `name=${release},owner=helm` }).toString();
 	const historyResponse = JSON.stringify({ apiVersion: "v1", kind: "SecretList", metadata: {}, items: [history] });
@@ -80,7 +87,7 @@ export async function planOriginalRecoveryUpgrade({
 			outgoing.end(historyResponse);
 			return;
 		}
-		const configuration = configurationPaths.has(path);
+		const configuration = configurationPaths.get(path);
 		const allowedDiscoveryQuery = !query || /^timeout=\d+s$/u.test(query) ||
 			(path.startsWith("/openapi/v3/") && /^hash=[0-9A-Fa-f]+(?:&timeout=\d+s)?$/u.test(query));
 		const discoveryRequest = discovery.test(path) && allowedDiscoveryQuery;
@@ -99,15 +106,15 @@ export async function planOriginalRecoveryUpgrade({
 			signal: AbortSignal.timeout(30_000),
 		}, response => {
 			const status = response.statusCode ?? 502;
-			if (configuration && status === 404) {
-				// Helm's client also treats unstructured HTTP 404 responses as NotFound.
-				void exactSecretNotFound(response, path.slice(collection.length + 1)).then(body => {
+			if (configuration && (status === 200 || status === 404)) {
+				// Client-go also decodes failure Status bodies on HTTP 200 and infers NotFound from HTTP 404.
+				void exactNamedSecret(response, status, configuration, namespace).then(body => {
 					if (outgoing.destroyed || outgoing.headersSent) {
 						rejected = true;
 						return;
 					}
 					checkedConfigurations.add(path);
-					outgoing.writeHead(404, { "content-type": "application/json" });
+					outgoing.writeHead(status, { "content-type": "application/json" });
 					outgoing.end(body);
 				}, () => {
 					rejected = true;
@@ -116,7 +123,6 @@ export async function planOriginalRecoveryUpgrade({
 				return;
 			}
 			if (status !== 200) rejected = true;
-			else if (configuration) checkedConfigurations.add(path);
 			response.on("error", () => {
 				rejected = true;
 				outgoing.destroy();

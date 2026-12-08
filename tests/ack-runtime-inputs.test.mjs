@@ -5220,7 +5220,7 @@ async function namedHelmDryRun(
 		]),
 	]);
 	let allowHistoryCollection = false;
-	const abnormalNotFound = new Map();
+	const namedResponses = new Map();
 	const server = createServer((request, response) => {
 		const { pathname, searchParams } = new URL(request.url, "http://127.0.0.1");
 		const selector = searchParams.get("labelSelector");
@@ -5236,13 +5236,28 @@ async function namedHelmDryRun(
 			!allowed.has(pathname.split("/").at(-1))
 		)
 			code = 403;
-		if (code === 200 && !result) code = 404;
-		requests.push({ method: request.method, pathname, selector, code });
-		if (abnormalNotFound.get(pathname) === "unstructured") {
-			response.writeHead(404, { "content-type": "text/plain" });
-			response.end("fixture intermediary returned 404");
-			return;
+		if (code === 200 && !result) {
+			const forced = namedResponses.get(pathname);
+			if (forced) {
+				requests.push({
+					method: request.method,
+					pathname,
+					selector,
+					code: forced.code,
+				});
+				response.writeHead(forced.code, {
+					"content-type": forced.contentType ?? "application/json",
+				});
+				response.end(
+					typeof forced.body === "string"
+						? forced.body
+						: JSON.stringify(forced.body),
+				);
+				return;
+			}
+			code = 404;
 		}
+		requests.push({ method: request.method, pathname, selector, code });
 		response.writeHead(code, { "content-type": "application/json" });
 		response.end(
 			JSON.stringify(
@@ -5258,10 +5273,7 @@ async function namedHelmDryRun(
 								pathname.startsWith(`${secretPath}/`) && {
 									details: {
 										kind: "secrets",
-										name:
-											abnormalNotFound.get(pathname) === "wrong-name"
-												? "other-secret"
-												: pathname.split("/").at(-1),
+										name: pathname.split("/").at(-1),
 									},
 								}),
 							code,
@@ -5347,7 +5359,7 @@ async function namedHelmDryRun(
 			target: { server: new URL(`http://127.0.0.1:${server.address().port}`) },
 		});
 	return {
-		abnormalNotFound,
+		namedResponses,
 		allowed,
 		binary,
 		history,
@@ -6611,11 +6623,81 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 						),
 				),
 			);
-			const apiPath = `${nativeHelm.secretPath}/${preparation.configurationSecrets.api}`;
-			for (const malformed of ["unstructured", "wrong-name"]) {
-				nativeHelm.abnormalNotFound.set(apiPath, malformed);
+			const apiName = preparation.configurationSecrets.api;
+			const apiPath = `${nativeHelm.secretPath}/${apiName}`;
+			const notFound = {
+				apiVersion: "v1",
+				kind: "Status",
+				status: "Failure",
+				reason: "NotFound",
+				code: 404,
+				details: { kind: "secrets", name: apiName },
+			};
+			const exactSecret = {
+				apiVersion: "v1",
+				kind: "Secret",
+				type: "Opaque",
+				metadata: {
+					name: apiName,
+					namespace,
+					uid: "configuration-uid",
+					resourceVersion: "30",
+					labels: { "app.kubernetes.io/managed-by": "Helm" },
+					annotations: helmAnnotations,
+				},
+			};
+			const malformedReads = [
+				[
+					"unstructured-404",
+					{
+						code: 404,
+						contentType: "text/plain",
+						body: "fixture intermediary returned 404",
+					},
+				],
+				[
+					"wrong-name-404",
+					{
+						code: 404,
+						body: {
+							...notFound,
+							details: { kind: "secrets", name: "other-secret" },
+						},
+					},
+				],
+				["status-200", { code: 200, body: notFound }],
+				[
+					"wrong-name-200",
+					{
+						code: 200,
+						body: {
+							...exactSecret,
+							metadata: { ...exactSecret.metadata, name: "other-secret" },
+						},
+					},
+				],
+				[
+					"wrong-namespace-200",
+					{
+						code: 200,
+						body: {
+							...exactSecret,
+							metadata: {
+								...exactSecret.metadata,
+								namespace: "other-namespace",
+							},
+						},
+					},
+				],
+				[
+					"wrong-kind-200",
+					{ code: 200, body: { ...exactSecret, kind: "ConfigMap" } },
+				],
+			];
+			for (const [label, response] of malformedReads) {
+				nativeHelm.namedResponses.set(apiPath, response);
 				const abnormalDir = await mkdtemp(
-					join(directory, "abnormal-not-found-"),
+					join(directory, "abnormal-named-get-"),
 				);
 				await assert.rejects(
 					recoverOriginalCodex({
@@ -6625,14 +6707,24 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 						directory: abnormalDir,
 					}),
 					/ACK_4405_ADOPTION_HELM_PLAN_FAILED/u,
+					label,
 				);
-				assert.equal(initialSlot.data[recoveryAdoptionAttemptKey], undefined);
+				assert.equal(
+					initialSlot.data[recoveryAdoptionAttemptKey],
+					undefined,
+					label,
+				);
 			}
-			t.diagnostic(
-				"Helm recovery plan rejected unstructured and wrong-name 404 responses without recording planned",
+			nativeHelm.namedResponses.set(apiPath, { code: 200, body: exactSecret });
+			assert.equal(
+				(await nativeHelm.plan(frozenValues, preparation.configurationSecrets))
+					.version,
+				31,
 			);
-
-			nativeHelm.abnormalNotFound.delete(apiPath);
+			t.diagnostic(
+				"Helm rejected abnormal 200 and 404 named responses without recording planned, and accepted an exact v1 Secret",
+			);
+			nativeHelm.namedResponses.delete(apiPath);
 			nativeHelm.requests.length = 0;
 			const originalClock = Date.now;
 			t.mock.method(Date, "now", () => originalClock() + 2_000);
