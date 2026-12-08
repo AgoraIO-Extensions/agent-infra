@@ -21,7 +21,7 @@ const QUEUE_ALERT_MINUTES = 15;
 
 const QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){
 branchProtectionRules(first:20){nodes{pattern requiresApprovingReviews requiredApprovingReviewCount requiresConversationResolution requiresStrictStatusChecks requiredStatusCheckContexts}}
-pullRequest(number:$number){number state isDraft mergeable mergeStateStatus reviewDecision headRefOid headRefName baseRefName
+pullRequest(number:$number){number state isDraft mergeable mergeStateStatus reviewDecision headRefOid headRefName baseRefName body
 autoMergeRequest{enabledAt mergeMethod}
 commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename
 ... on CheckRun{name status conclusion startedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id name}}}}
@@ -171,6 +171,7 @@ export function diagnose(
 			number: pr.number,
 			state: pr.state,
 			mergeState: pr.mergeStateStatus,
+			body: pr.body ?? "",
 			blockers,
 			summary: `PR 已是 ${pr.state}，无需处理。`,
 		};
@@ -289,6 +290,8 @@ export function diagnose(
 					.join("\n");
 	return {
 		number: pr.number,
+		// The PR body names its primary Issue, which routes the diagnosis.
+		body: pr.body ?? "",
 		head: commit?.oid ?? pr.headRefOid,
 		mergeState: pr.mergeStateStatus,
 		autoMerge: Boolean(pr.autoMergeRequest),

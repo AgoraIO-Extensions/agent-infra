@@ -9,6 +9,7 @@ import {
 	OTHER,
 	OWNER,
 	openPull,
+	provenance,
 } from "./dev-agents-patrol-harness.mjs";
 
 test("an open PR has one finding that joins the scan and its blocker's diagnosis, sent to its owner only", async () => {
@@ -207,6 +208,129 @@ test("without the open PR list a PR blocker is only resolved, and an older block
 		const again = await run.round(new Date(now.getTime() + 120_000));
 		assert.deepEqual(again.delivery.notices, []);
 		assert.deepEqual(run.notices(OWNER), []);
+	} finally {
+		run.close();
+	}
+});
+
+// #5346: what the PR scan and the old blocker diagnosis each delivered counts
+// for the PR's one finding, so the upgrade sends nothing already delivered.
+test("after the upgrade, a PR problem the old scan and blocker notices delivered is not sent again", async () => {
+	const fields = { mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" };
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		pulls: [agentPull(80, 601, fields)],
+		prs: { 80: openPull(80, { ...fields, threads: ["someone"] }) },
+	});
+	try {
+		run.state("own", "601", "--session", OWNER);
+		run.state("blocker", "open", "pr-80", "--agent", "reviewer");
+		mkdirSync(join(run.dir, "patrol"), { recursive: true });
+		writeFileSync(
+			join(run.dir, "patrol", "sent.json"),
+			JSON.stringify({
+				[`${OWNER}|pr-80`]: "base",
+				[`${OWNER}|blocker-pr-80`]: "conflict,threads",
+			}),
+		);
+		const report = await run.round();
+		assert.deepEqual(
+			report.findings.find((item) => item.key === "pr-80")?.state,
+			"base,threads",
+		);
+		assert.deepEqual(report.delivery.notices, []);
+		assert.deepEqual(run.notices(OWNER), []);
+		assert.deepEqual(
+			JSON.parse(readFileSync(join(run.dir, "patrol", "sent.json"), "utf8")),
+			{ [`${OWNER}|pr-80`]: "base,threads" },
+		);
+	} finally {
+		run.close();
+	}
+});
+
+// #5346: the list snapshot only finds the PR; the detailed diagnosis says how
+// it stands against its base.
+test("a PR's finding reports the conflict, Draft, threads and behind its base that the detailed diagnosis reads", async () => {
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		// The list says both PRs merge cleanly and counts no commits behind a
+		// base other than main.
+		pulls: [
+			agentPull(81, 611),
+			agentPull(82, 612, { baseRefName: "release/1.2" }),
+		],
+		prs: {
+			81: openPull(81, {
+				mergeable: "CONFLICTING",
+				mergeStateStatus: "DIRTY",
+				isDraft: true,
+				threads: ["someone"],
+			}),
+			82: { ...openPull(82, { baseRefName: "release/1.2" }), behindBy: 25 },
+		},
+	});
+	try {
+		run.state("own", "611", "--session", OWNER);
+		run.state("own", "612", "--session", OWNER);
+		run.state("blocker", "open", "pr-81", "--agent", "reviewer");
+		run.state("blocker", "open", "pr-82", "--agent", "reviewer");
+		await run.round();
+		const notices = Object.fromEntries(
+			run.notices(OWNER).map((item) => [item.key, item]),
+		);
+		assert.equal(notices["pr-81"]?.state, "base,draft,threads");
+		assert.match(notices["pr-81"].text, /与 main 有冲突/);
+		assert.match(notices["pr-81"].text, /PR 仍是 Draft/);
+		assert.match(notices["pr-82"]?.text ?? "", /落后 release\/1\.2 25 个提交/);
+	} finally {
+		run.close();
+	}
+});
+
+// #5346: a PR outside the open PR list goes to its primary Issue's owner, and
+// a PR whose primary Issue is closed goes to nobody.
+test("a PR outside the list reaches its primary Issue's owner, and none reaches anyone once that Issue is closed", async () => {
+	const recent = Date.now() - HOUR;
+	const conflict = { mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" };
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: recent }, [OTHER]: { mtimeMs: recent } },
+		closed: [653, 655],
+		pulls: [
+			// In the list, its primary Issue closed, created by OWNER.
+			agentPull(88, 655, {
+				...conflict,
+				body: `Closes #655\n\n${provenance(OWNER)}`,
+			}),
+		],
+		prs: {
+			// Outside the list: primary Issue #651 is OWNER's.
+			86: openPull(86, { threads: ["someone"], body: "Closes #651" }),
+			// Outside the list: primary Issue #653 is closed.
+			87: openPull(87, { threads: ["someone"], body: "Closes #653" }),
+			88: openPull(88, { ...conflict, body: "Closes #655" }),
+		},
+	});
+	try {
+		run.state("own", "651", "--session", OWNER);
+		run.state("own", "653", "--session", OWNER);
+		run.state("own", "652", "--session", OTHER);
+		for (const key of ["pr-86", "pr-87", "pr-88"])
+			run.state(
+				"blocker",
+				"open",
+				key,
+				"--agent",
+				"reviewer",
+				"--issue",
+				"652",
+			);
+		await run.round();
+		assert.deepEqual(
+			run.notices(OWNER).map((item) => item.key),
+			["pr-86"],
+		);
+		assert.deepEqual(run.notices(OTHER), []);
 	} finally {
 		run.close();
 	}
