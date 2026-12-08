@@ -333,7 +333,7 @@ Issue（例如运维清理、部署配置）在操作完成并取证后关闭，
 
 Daily 验收会话是负责人开启、专门执行现场验收的主会话，由该对话上的 Codex Desktop 定时任务在北京时间 10:00–22:00
 每小时叫醒一次，每次按当前状态判断，设置见 [deliver](../../.agents/skills/deliver/DAILY.md)。当日候选是当天第一次唤醒时最近一次
-成功的定时 Daily Gate 的受测提交，当天不再更换。任一生产写入（deploy、rollback、accept、retirement-apply）进行中或排队时本次结束。生产版本按最近一次成功的
+成功的定时 Daily Gate 的受测提交，当天不再更换。任一生产写入（deploy、rollback、accept、retirement-apply、agent-volume-apply）进行中或排队时本次结束。生产版本按最近一次成功的
 deploy 或 rollback 判断；不包含当日候选时，它派发布 Agent 为该提交发版，之后的唤醒中重复派单，由发布 Agent 续做，已有版本 tag 时
 不另打 tag。部署链失败或该版本发布、同步失败时派发布 Agent 排查，本次发版记为失败；最近一次版本变更是 rollback 时不发版，等出现新的
 成功 deploy。发版完成、失败、暂停，或到北京时间 18:00 仍未完成时，在当前生产版本上执行验收轮，同一生产版本每天一次；只能在预览
@@ -607,7 +607,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   逐文件核对集群回读与基准字节一致后，正式渲染读取回读副本。独立验证按 Helm revision 记录的基准摘要与目录布局读取集群副本，同时恢复该次部署来源的环境配置。专用 Secret 保存当前及可回滚 revision 的基准。
   预检证据、已采纳的模板验证与实测容量结果独立保存。同步回执只列变化的相对路径和 SHA-256，
   删除项记录原内容摘要。
-- **命令**：开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟、`rollback` 及以下具名预检退场入口。
+- **命令**：开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟、`rollback` 及以下具名运维入口。
   `deploy` 的管理员准备和前进发布适用 [§10.3.3](#1033-标准模板发布的管理员准备与前进发布)。
   `destroy` 继续由部署负责人人工执行。其余运维命令（`publication-status`、`publication-resume`、
   `reconcile-status`、`scanner`、`warm-nodes`、`cache-plan`、`test`）同样由部署负责人人工执行，
@@ -627,8 +627,14 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   私有环境提交、原生产身份和权限。在原预检结果库保留未决范围及证据指针后，使用 UID 和资源版本
   前置条件删除具名 Pod。API 响应未知时只回读原 UID，禁止重发。保留其卷、凭据对象、
   ServiceAccount、NetworkPolicy 和已有证据。独立验收核对退场和保留情况，原操作和原读状态仍未决。
-- **并发**：同一时间只允许一次生产写入运行。部署、回滚、验收和具名退场 Apply 使用同一队列。
-- **回执**：每次运行把 Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
+- **具名 Agent 卷回收**复用受保护 `main` 的生产执行器和原 CLI，仅接受已获用户明确批准的
+  批次。Plan 冻结当前有效生产身份、批准清单和原保留策略的 SHA-256、执行器来源及生产安装。
+  Apply 回读原生 Plan，首写前重读并复核这些绑定，按原批准范围执行。Status 只读对账，回收专用回执
+  限于阶段、计数和摘要。材料、命令和现场签收见
+  [Agent 卷回收操作说明](AGENT-volume-reclamation-deployment.md#已获批生产批次)。
+- **并发**：同一时间只允许一次生产写入运行。部署、回滚、验收、具名退场 Apply 和
+  Agent 卷回收 Apply 使用同一队列。
+- **回执**：Agent 卷回收采用上述专用回执。常规部署运行把 Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
   diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。基准同步的公开回执另列变化文件的相对路径、
