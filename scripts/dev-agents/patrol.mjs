@@ -26,7 +26,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	extractAgentSessionId,
 	extractPrimaryIssueNumbers,
-	resolveIssueClaim,
+	resolveIssueClaimDiagnostics,
 } from "../../.github/scripts/pr-gates.mjs";
 import { refreshDetachedCheckout, repositoryRoot } from "./hook.mjs";
 import {
@@ -45,19 +45,23 @@ import {
 	codexHome,
 	codexQueue,
 	codexSessions,
-	IDLE_SESSION_HOURS,
+	LEASE_HOURS,
+	lastTurnAt,
 	listBlockers,
 	markBlocked,
+	readLeases,
 	readOwners,
 	reconcileOwners,
 	sessionBlocked,
 	sessionStatus,
 	stateDir,
 	TIMED_WAITS,
+	UUID,
 	updateBlocker,
 	utcNow,
 	validAsk,
 	WAIT_CONDITIONS,
+	withLeases,
 } from "./state.mjs";
 
 export { codexHome, codexQueue };
@@ -67,6 +71,10 @@ export const STALE_DRAFT_HOURS = 12;
 export const WAKE_WINDOW_HOURS = 24;
 export const TAKEOVER_TIMEOUT_MINUTES = 60;
 export const TAKEOVER_REPEAT_HOURS = 24;
+// A session must stay lost this long before its replacement thread is opened,
+// so a user who has just opened a session to take the Issues over is not
+// raced by a second one (ADR-0064).
+export const TAKEOVER_GRACE_MINUTES = 30;
 export const MIN_FREE_GIB = 50;
 export const DEPLOY_TARGETS = ["production", "p1"];
 const QUEUED_ALERT_MINUTES = 60;
@@ -205,7 +213,9 @@ function pullFinding(pull, context, now, { blocker, diagnosis } = {}) {
 			[
 				...problems.map((item) => item.text),
 				...(status === "idle"
-					? [`负责会话 ${session} 已 ${IDLE_SESSION_HOURS} 小时以上没有活动`]
+					? [
+							`负责会话 ${session} 已 ${LEASE_HOURS} 小时以上没有回合（租约过期）`,
+						]
 					: []),
 			],
 			problems.map((item) => item.next),
@@ -271,12 +281,17 @@ function askFinding(record, ask, now) {
 	};
 }
 
-// The live sessions that own the Issues a blocker waits on.
+// Only a live Codex thread can be woken: `codex queue` has nothing to run for
+// a Kiro session, whatever its lease says.
+const wakeable = (id, sessionStatus) =>
+	UUID.test(String(id ?? "")) && ["active", "idle"].includes(sessionStatus(id));
+
+// The live Codex sessions that own the Issues a blocker waits on.
 function ownerSessions(record, { owners, sessionStatus }) {
 	return new Set(
 		(record.waiting ?? [])
 			.map((issue) => owners[issue]?.session)
-			.filter((id) => ["active", "idle"].includes(sessionStatus(id))),
+			.filter((id) => wakeable(id, sessionStatus)),
 	);
 }
 
@@ -882,7 +897,7 @@ export function wakeups(
 		const issues = new Map();
 		for (const issue of record.waiting ?? []) {
 			const session = owners[issue]?.session;
-			if (!["active", "idle"].includes(sessionStatus(session))) continue;
+			if (!wakeable(session, sessionStatus)) continue;
 			if (lastActive(session) >= at) continue;
 			issues.set(session, [...(issues.get(session) ?? []), issue]);
 		}
@@ -987,12 +1002,26 @@ export function takeoverPrompt({
 // takeover of the same Issue within a day, goes to a human instead.
 export function takeovers(
 	owners,
-	{ sessionStatus, previous = {}, objective = () => null, checkout, now },
+	{
+		sessionStatus,
+		previous = {},
+		objective = () => null,
+		claimedAt = () => Number.NaN,
+		checkout,
+		now,
+	},
 ) {
 	const lost = new Map();
 	for (const [issue, owner] of Object.entries(owners)) {
 		const status = sessionStatus(owner?.session);
 		if (!isLost(status)) continue;
+		// An Issue claimed in the last TAKEOVER_GRACE_MINUTES (often by a session
+		// the user just opened) is left out until the claim is older, unless a
+		// takeover thread is already working on the session's Issues.
+		const opened =
+			previous[owner.session]?.dispatchedAt &&
+			!previous[owner.session]?.completedAt;
+		if (!opened && claimedRecently(claimedAt(Number(issue)), now)) continue;
 		const entry = lost.get(owner.session) ?? { reason: status, issues: [] };
 		entry.issues.push(Number(issue));
 		lost.set(owner.session, entry);
@@ -1057,7 +1086,10 @@ export function takeovers(
 		});
 		requests[session] = request;
 		const since = request.dispatchedAt ?? request.listedAt;
-		if (hoursSince(since, now) * 60 < TAKEOVER_TIMEOUT_MINUTES) continue;
+		const allowed =
+			TAKEOVER_TIMEOUT_MINUTES +
+			(request.dispatchedAt ? 0 : TAKEOVER_GRACE_MINUTES);
+		if (hoursSince(since, now) * 60 < allowed) continue;
 		findings.push({
 			key: `takeover-${session}`,
 			state: request.dispatchedAt ? `stalled:${request.thread}` : "unopened",
@@ -1066,7 +1098,7 @@ export function takeovers(
 				[
 					request.dispatchedAt
 						? `已失效，接替对话 ${request.thread} 开出 ${TAKEOVER_TIMEOUT_MINUTES} 分钟后仍未接手 ${list}`
-						: `已失效，接替请求列出 ${TAKEOVER_TIMEOUT_MINUTES} 分钟后仍没有开出对话（${list}）`,
+						: `已失效，接替请求列出 ${TAKEOVER_GRACE_MINUTES + TAKEOVER_TIMEOUT_MINUTES} 分钟后仍没有开出对话（${list}）`,
 				],
 				[
 					request.dispatchedAt
@@ -1104,6 +1136,49 @@ export function blockedFindings(owners, { sessionStatus }) {
 	});
 }
 
+const claimedRecently = (at, now) =>
+	now.getTime() - Number(at) < TAKEOVER_GRACE_MINUTES * 60_000;
+
+// splitTakeovers() decides which requests takeover.json lists, the file the
+// heartbeat opens threads for; the rest wait in takeover-waiting.json. A
+// request whose thread is not open yet waits while it is younger than the
+// grace period, and unless `recheck`, the claims and local ownership read
+// again just before writing, still gives each of its Issues to the lost
+// session with no claim in the last TAKEOVER_GRACE_MINUTES. Without that read
+// (null), nothing new is listed this round.
+export function splitTakeovers(requests, now, recheck = null) {
+	const ready = {};
+	const waiting = {};
+	const confirmed = (session, issues) =>
+		!!recheck &&
+		(issues ?? []).every((issue) => {
+			const local = recheck.owners[issue]?.session;
+			const read = recheck.claims.get(Number(issue));
+			return (
+				(local === undefined || local === session) &&
+				read?.open === true &&
+				read.complete === true &&
+				(!read.claim || read.claim === session) &&
+				!claimedRecently(Date.parse(read.claimedAt ?? ""), now)
+			);
+		});
+	for (const [session, request] of Object.entries(requests ?? {})) {
+		const hold =
+			!request.dispatchedAt &&
+			!request.completedAt &&
+			(hoursSince(request.listedAt, now) * 60 < TAKEOVER_GRACE_MINUTES ||
+				!confirmed(session, request.issues));
+		(hold ? waiting : ready)[session] = request;
+	}
+	return { ready, waiting };
+}
+
+// The Issues of the requests whose threads are not open yet.
+const unopenedIssues = (requests) =>
+	Object.values(requests ?? {})
+		.filter((request) => !request.dispatchedAt && !request.completedAt)
+		.flatMap((request) => request.issues ?? []);
+
 const pendingTakeovers = (requests) =>
 	Object.entries(requests ?? {})
 		.filter(([, request]) => !request.completedAt)
@@ -1127,6 +1202,62 @@ export function markTakeover(
 		requests[session] = { ...request, dispatchedAt: utcNow(now), thread };
 		writeJson(path, requests);
 		return requests[session];
+	} finally {
+		release();
+	}
+}
+
+// checkTakeover() runs right before the heartbeat opens a thread for a
+// listed request: it reads the claims (without the comment cache) and the
+// local ownership of the request's Issues again. Only a request that still
+// gives every Issue to the lost session, with no claim in the last
+// TAKEOVER_GRACE_MINUTES, may be opened, with the prompt returned here (the
+// request may have changed since the heartbeat read takeover.json); otherwise,
+// or when the read fails, it goes back to takeover-waiting.json for the next
+// patrol round.
+export async function checkTakeover(
+	session,
+	{ dir = stateDir(), github = null, now = new Date() } = {},
+) {
+	const release = acquireLock(dir);
+	if (!release) return { ok: false, reason: "巡检正在运行，稍后重试" };
+	try {
+		const path = join(dir, "patrol", "takeover.json");
+		const waitingPath = join(dir, "patrol", "takeover-waiting.json");
+		const requests = readJson(path, {});
+		const request = requests[session];
+		if (!request || request.completedAt || request.dispatchedAt)
+			return { ok: false, reason: `没有会话 ${session} 待开出的接替请求` };
+		let recheck = null;
+		let reason = "";
+		try {
+			github ??= await githubAdapter({ dir });
+			recheck = {
+				owners: readOwners({ dir }),
+				claims: issueClaims(github.issues(request.issues, { fresh: true })),
+			};
+		} catch (error) {
+			reason = `读取失败：${error instanceof Error ? error.message.split("\n")[0] : String(error)}`;
+		}
+		const { ready } = splitTakeovers(
+			{ [session]: { ...request, listedAt: utcNow(new Date(0)) } },
+			now,
+			recheck,
+		);
+		if (ready[session])
+			return { ok: true, issues: request.issues, prompt: request.prompt };
+		delete requests[session];
+		writeJson(path, requests);
+		writeJson(waitingPath, {
+			...readJson(waitingPath, {}),
+			[session]: request,
+		});
+		return {
+			ok: false,
+			reason:
+				reason ||
+				`${issueList(request.issues)} 已有新认领或负责关系变化，请求退回等待`,
+		};
 	} finally {
 		release();
 	}
@@ -1241,7 +1372,10 @@ export function openPulls(run = gh) {
 // whether each is open and, for an open Issue, its body, its author and its
 // §5.3 claim comments. gh exits non-zero when one number does not resolve but
 // still prints the rest, so that partial answer is used.
-export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
+export function readIssues(
+	numbers,
+	{ run = gh, dir = stateDir(), fresh = false } = {},
+) {
 	const valid = [...new Set(numbers.map(Number))].filter(
 		(number) => Number.isInteger(number) && number > 0,
 	);
@@ -1263,12 +1397,14 @@ export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
 			issues.set(item.number, {
 				open,
 				issue: {
-					body: item.body ?? "",
+					body: item.body,
+					created_at: item.createdAt,
 					user: { type: item.author?.__typename, id: item.author?.databaseId },
 				},
 				comments: claimComments(item.number, item.comments.totalCount, {
 					run,
 					dir,
+					fresh,
 				}),
 			});
 		}
@@ -1283,7 +1419,7 @@ function issueBatch(numbers, run) {
 	const fields = numbers
 		.map(
 			(number) =>
-				`i${number}:issueOrPullRequest(number:${number}){... on Issue{number state body author{__typename ... on User{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
+				`i${number}:issueOrPullRequest(number:${number}){... on Issue{number state body createdAt author{__typename ... on User{databaseId} ... on Bot{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
 		)
 		.join(" ");
 	let output;
@@ -1324,9 +1460,11 @@ function issueBatch(numbers, run) {
 // and cached in the state directory. An edit that keeps the count is not seen
 // until the count changes; §5.3 ignores edited claims, and the Issue Gate
 // still checks them on every PR.
-function claimComments(number, count, { run, dir }) {
+// A fresh read (before a takeover is listed or opened) skips the cache: a
+// deleted comment and a new handoff keep the count unchanged.
+function claimComments(number, count, { run, dir, fresh = false }) {
 	const path = join(dir, "cache", `claims-${number}.json`);
-	const cached = readJson(path, null);
+	const cached = fresh ? null : readJson(path, null);
 	if (cached?.count === count) return cached.comments;
 	const pages = JSON.parse(
 		run([
@@ -1374,7 +1512,7 @@ export async function githubAdapter({ dir = stateDir() } = {}) {
 	return {
 		status: () => githubStatus(),
 		pulls: () => openPulls(),
-		issues: (numbers) => readIssues(numbers, { dir }),
+		issues: (numbers, options = {}) => readIssues(numbers, { dir, ...options }),
 		pullRequest: (number) => readPullRequest(REPOSITORY, number, { dir }),
 		deployStatus: (target) => queue.targetStatus(target),
 		// The merge commit of a merged PR, or null.
@@ -1407,6 +1545,7 @@ export function codexDesktopAdapter() {
 	return {
 		sessions: () => codexSessions(home),
 		blocked: (path) => sessionBlocked(path),
+		turnAt: (path) => lastTurnAt(path),
 		objective: (id) => threadObjective(home, id),
 		cliPath: () => launchdCodexCliPath(),
 		freeBytes: (path) => {
@@ -1454,17 +1593,27 @@ function ownershipIssues(cache, snapshot, now) {
 	return [...numbers];
 }
 
-// issueClaims() turns the Issues read from GitHub into whether each is open
-// and its §5.3 claimed session.
-function issueClaims(issues) {
+// issueClaims() turns the Issues read from GitHub into whether each is open,
+// its §5.3 claimed session and when that claim took effect.
+export function issueClaims(issues) {
 	return new Map(
-		[...issues].map(([number, item]) => [
-			number,
-			{
-				open: item.open,
-				claim: item.issue ? resolveIssueClaim(item.issue, item.comments) : null,
-			},
-		]),
+		[...issues].map(([number, item]) => {
+			const { current, claimedAt } = item.issue
+				? resolveIssueClaimDiagnostics(item.issue, item.comments)
+				: { current: null, claimedAt: null };
+			// Only a read with the Issue body, its author's type and id, and its
+			// claim comments settles the claim; an open state alone does not.
+			// Without the author's id a handoff the author posted is not
+			// authorized, so an older claim would look current.
+			const author = item.issue?.user;
+			const complete =
+				typeof item.issue?.body === "string" &&
+				typeof author?.type === "string" &&
+				Number.isSafeInteger(author.id) &&
+				author.id > 0 &&
+				Array.isArray(item.comments);
+			return [number, { open: item.open, claim: current, claimedAt, complete }];
+		}),
 	);
 }
 
@@ -1509,7 +1658,7 @@ export async function patrol({
 		const cache = readOwners({ dir });
 		const snapshot = {
 			owners: cache,
-			sessions: codex.sessions(),
+			sessions: withLeases(codex.sessions(), readLeases({ dir })),
 			deployTargets: [],
 			codexCliPath: codex.cliPath(),
 			errors,
@@ -1555,13 +1704,18 @@ export async function patrol({
 			...Object.values(cache).map((item) => item?.session),
 			...[...(claims?.values() ?? [])].map((item) => item.claim),
 		]);
-		markBlocked(snapshot.sessions, owning, codex.blocked);
+		markBlocked(snapshot.sessions, owning, codex.blocked, codex.turnAt);
 		// With the Issues read, routing uses only open Issues and their §5.3
 		// owners; without them, the cache as it is.
 		const reconciled = claims ? reconcileOwners(cache, claims, status) : null;
 		if (reconciled) snapshot.owners = reconciled.owners;
 		snapshot.issueOpen = (issue) => claims?.get(Number(issue))?.open;
 		const takeoverPath = join(dir, "patrol", "takeover.json");
+		const waitingPath = join(dir, "patrol", "takeover-waiting.json");
+		const readTakeovers = () => ({
+			...readJson(waitingPath, {}),
+			...readJson(takeoverPath, {}),
+		});
 		let takeover = null;
 		let blocked = null;
 		if (reconciled) {
@@ -1576,8 +1730,9 @@ export async function patrol({
 						objectives.set(owner.session, await codex.objective(owner.session));
 				takeover = takeovers(snapshot.owners, {
 					sessionStatus: status,
-					previous: readJson(takeoverPath, {}),
+					previous: readTakeovers(),
 					objective: (id) => objectives.get(id),
+					claimedAt: (issue) => Date.parse(claims.get(issue)?.claimedAt ?? ""),
 					checkout,
 					now,
 				});
@@ -1592,16 +1747,23 @@ export async function patrol({
 		}
 		if (!takeover) {
 			// Keep the requests already in progress so a failed read neither
-			// completes them nor sends their findings to a human.
+			// completes them nor sends their findings to a human. A request whose
+			// thread is not open yet goes back to waiting: without this round's
+			// claims nothing confirms its Issues are still the lost session's.
 			let previous = {};
 			try {
-				previous = readJson(takeoverPath, {});
+				previous = readTakeovers();
 			} catch {
 				// A corrupt file leaves nothing in progress.
 			}
 			snapshot.takingOver = new Set(
 				pendingTakeovers(previous).map((item) => item.session),
 			);
+			if (!dryRun && Object.keys(previous).length > 0) {
+				const { ready, waiting } = splitTakeovers(previous, now, null);
+				writeJson(takeoverPath, ready);
+				writeJson(waitingPath, waiting);
+			}
 		}
 		const outcome = evaluate(snapshot, now);
 		if (reconciled) {
@@ -1620,7 +1782,30 @@ export async function patrol({
 		if (takeover) {
 			outcome.findings.push(...takeover.findings);
 			outcome.evaluated.push("takeover");
-			if (!dryRun) writeJson(takeoverPath, takeover.requests);
+			if (!dryRun) {
+				// Claims and handoffs may have landed while the objectives were read:
+				// read them again for the Issues about to be listed.
+				const issues = unopenedIssues(takeover.requests);
+				let recheck = null;
+				if (issues.length > 0)
+					try {
+						recheck = {
+							owners: readOwners({ dir }),
+							claims: issueClaims(github.issues(issues, { fresh: true })),
+						};
+					} catch (error) {
+						outcome.errors.push(
+							`takeover: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+						);
+					}
+				const { ready, waiting } = splitTakeovers(
+					takeover.requests,
+					now,
+					recheck,
+				);
+				writeJson(takeoverPath, ready);
+				writeJson(waitingPath, waiting);
+			}
 		}
 		if (!dryRun)
 			for (const item of outcome.resolutions)
@@ -1643,7 +1828,13 @@ export async function patrol({
 			const options = {
 				owners: snapshot.owners,
 				sessionStatus: status,
-				lastActive: (id) => snapshot.sessions.get(id)?.mtimeMs,
+				// The session's last hook event once leases exist, else its newest
+				// rollout write.
+				lastActive: (id) => {
+					const entry = snapshot.sessions.get(id);
+					if (entry?.renewedAt === undefined) return entry?.mtimeMs;
+					return Date.parse(entry.renewedAt ?? "") || undefined;
+				},
 				woken: readJson(join(dir, "patrol", "woken.json"), {}),
 				now,
 			};
@@ -1748,11 +1939,13 @@ export function formatReport(report) {
 }
 
 const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] [--notify '<shell 命令>'] [--targets production,p1] [--dry-run] [--json]
+       node scripts/dev-agents/patrol.mjs --takeover-check <原会话 ID>
        node scripts/dev-agents/patrol.mjs --takeover-done <原会话 ID> <接替对话 ID>
   --refresh  先把脚本所在的 checkout 快进到最新 main（仅当它干净且停在 detached HEAD），供下一轮使用。
   --wake     卡点解除后用 \`codex queue --resume\` 唤醒在等它的负责会话，每次解除只唤醒一次；\`CODEX_BIN\` 可指定 codex 路径。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
   --dry-run  只输出发现和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求。
+  --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 时输出一行 JSON（prompt、issues），只用其中的 prompt 开对话，否则请求退回等待。
   --takeover-done  记录已为 patrol/takeover.json 中的失效会话开出接替对话。`;
 
 export async function main(argv = process.argv.slice(2), out = console.log) {
@@ -1764,6 +1957,18 @@ export async function main(argv = process.argv.slice(2), out = console.log) {
 		const index = argv.indexOf(name);
 		return index >= 0 ? argv[index + 1] : undefined;
 	};
+	const check = argv.indexOf("--takeover-check");
+	if (check >= 0) {
+		const result = await checkTakeover(argv[check + 1]);
+		// The heartbeat opens the thread with this prompt, the one just
+		// confirmed, never with one it read from takeover.json earlier.
+		out(
+			result.ok
+				? JSON.stringify({ prompt: result.prompt, issues: result.issues })
+				: `不开出：${result.reason}`,
+		);
+		return result.ok ? 0 : 1;
+	}
 	const done = argv.indexOf("--takeover-done");
 	if (done >= 0) {
 		const request = markTakeover(argv[done + 1], argv[done + 2]);

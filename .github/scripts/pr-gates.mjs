@@ -61,6 +61,9 @@ function parseClaimComment(comment, issue) {
 
 export function resolveIssueClaimDiagnostics(issue, comments = []) {
   let current = extractAgentSessionId(issue?.body);
+  // When the current claim took effect: the Issue's creation for its
+  // provenance, or the handoff comment that made it.
+  let claimedAt = current ? issue?.created_at ?? null : null;
   const ignored = {};
   const count = (reason) => { ignored[reason] = (ignored[reason] ?? 0) + 1; };
   const ordered = [...comments].sort((a, b) => Date.parse(a.created_at ?? "") - Date.parse(b.created_at ?? ""));
@@ -77,8 +80,9 @@ export function resolveIssueClaimDiagnostics(issue, comments = []) {
     if (!claim) { count("format"); continue; }
     if (claim.from !== (current ?? "none")) { count("handoff_from"); continue; }
     current = claim.claimed;
+    claimedAt = comment.created_at ?? null;
   }
-  return { current, ignored };
+  return { current, claimedAt, ignored };
 }
 
 export function resolveIssueClaim(issue, comments = []) {
