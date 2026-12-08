@@ -30,6 +30,12 @@ node scripts/dev-preflight.mjs plan
 
 输出包含 `sourceSha`、`required` 和 `skipped`。`skipped` 每项必须带 reason；跳过不是通过，
 receipt 只表示选择结果。命令复用仓库已有检查，不删除安全、类型、测试、构建或部署门禁。
+只改仓库脚本（`scripts/`）及其测试时，要求 `pnpm check`、针对性测试与 `pnpm test:meta`，`pnpm check-types`、`pnpm build`
+与 `pnpm smoke` 写进 `skipped`；`pnpm docker:build` 在任何改动下都写进 `skipped`，部署镜像以 CI 构建为准（见 AGENTS.md）。脚本测试按实际加载的模块判断，与文件名无关：`tests/` 下的 JavaScript
+模块加载了 `scripts/` 或 `.github/scripts/`，其余只加载 Node 内置模块、第三方包和同类测试模块，并且只被同类测试或脚本加载。
+加载工作区包、`apps/`、`packages/` 或 `deploy/` 的模块，或被应用测试加载的模块，按应用测试处理。跳过的依据是最终产物的
+依赖关系：工作区构建、类型检查和 smoke 入口都不加载这些文件；镜像的 builder 阶段随整个检出复制它们，但没有构建步骤运行
+它们，最终镜像阶段也不复制它们。
 
 本机 Node 主版本与 `.node-version` 不一致时，receipt 多一个 `node` 字段（期望与实际版本、切换方式），stderr 同时提示。
 CI 用 `.node-version` 的版本；带 `node` 字段时的本机检查结果不能记为通过，按 `node.fix` 切换版本再重跑，例如用 nvm 时：
@@ -86,12 +92,22 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文，写 `Closes` 时的条件见
   [工作流 Spec §7.2](../architecture/SPEC-ai-native-development-workflow.md#72-基础-gate)。CI 的 Issue Gate 执行同一条检查
   （实现在 `.github/scripts/pr-gates.mjs`），不经过这个 hook 的会话同样受约束。
+  用 `node` 运行 `scripts/dev-agents/state.mjs` 时，若这份文件与 hook 所用的 `state.mjs` 内容不同，会被拒绝并给出 hook 所用
+  文件的绝对路径：共享状态目录只由 hook 所用的版本写入，main 上的修复在 hook 所用的 checkout 更新后就对所有会话生效，不必等
+  各会话自己的 checkout 更新。规则只读 node 的入口脚本，不读脚本参数：入口是 Node 选项之后的第一个词，`--require`、
+  `--import`、`-r` 等要单独取值的选项会跳过它的取值，`--no-warnings` 这类开关不取值。相对路径按 hook 的工作目录解析，并像
+  node 进程那样从物理目录、先跟随链接再处理 `..`；`cd`（可带 `--`、`-P` 等选项）只作用于同一条 `&&` 链上它之后的命令；`sh -c` 从外层的目录开始，里面的 `cd` 不影响外层。入口含变量，或相对路径之前的目录切换不一定生效时同样拒绝：
+  带 `cd` 的命令链遇到 `;`、换行、`&`、`||` 或 `|` 之后，`||`、`|` 之后的 `cd`，`cd -`、`pushd`、`popd`，以及 `( … )`、
+  `{ … }`、`!` 和 `if`、`while` 等关键字开始的命令。只检查以 `node` 开头的命令，`$( … )`、`case`、函数和 `eval` 里的调用不检查。
+  设置 `DEV_AGENTS_STATE_DIR` 也不例外；试运行分支上的 `state.mjs` 走测试（测试进程自带临时状态目录）。
 - `SessionStart`：输出本会话的任务卡；启动时，干净的 detached checkout 会快进到最新 main。
 - `UserPromptSubmit`、`Stop`：
   - 把巡检写给本会话的未读通知注入上下文，每条只送达一次。
   - 距上次检查不少于 10 分钟时，把干净的 detached checkout 快进到最新 main。`AGENTS.md`、`.agents/`、`.codex/`、
-    `CODING_STANDARDS.md` 或工作流 Spec 有变化时，注入一句提示和变化的文件，请主会话重读。
-  - `Stop` 时，本轮最后一条回复像是在等用户，而本会话负责的 Issue 没有登记由用户处理的人工事项，就提示它登记或自己继续。
+    `CODING_STANDARDS.md` 或工作流 Spec 有变化时，注入一句提示、变化的文件和改动它们的提交标题（最多 5 个），请主会话
+    重读其中与当前步骤相关的部分。
+  - `Stop` 时，本轮最后一条回复像是在等用户，而本会话负责的 Issue 没有未解决的人工事项（用户本人或外部方的，巡检都会推送
+    给用户），本轮也没有用 Codex 的提问工具问用户，就提示它登记或自己继续。
   - `Stop` 有上述任一内容时请求再跑一轮，`stop_hook_active` 为真时不再请求。
 
 巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
@@ -133,6 +149,11 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 - 已关闭的 Issue 从缓存删除，不参与通知、唤醒、接替和封禁提示；不负责任何未关闭 Issue 的会话不收全局广播。读取失败时本轮按缓存
   发通知，不做接替、封禁提示和唤醒，记入本轮错误。
 - 会话状态（active、idle、blocked、gone、unknown、missing）只有一套判断，`state.mjs owner <n>` 输出负责会话与它的状态。
+  存活按租约判断：hook 在每个事件（SessionStart、PreToolUse、UserPromptSubmit、Stop）为当前会话续约，写
+  `leases/<会话 ID>.json`，租约时间即最后一次 hook 事件的时间；2 小时内续过为 active，否则为 idle。排进队列的消息和通知
+  不续约。状态目录里还没有任何租约时（hook 未登记），Codex 线程按 rollout 中最后一个回合事件的时间判断（排队不写回合
+  事件，末尾最多读 64 MiB），找不到回合事件或读不了 rollout 时为 idle；有了租约后，没有租约的线程为 idle。过期的租约不删除，仍负责 Issue 的会话显示 idle 而不是 unknown。Kiro 等非 Codex 会话用
+  `state.mjs renew --session <id>` 续约，从未续约时为 unknown；巡检只唤醒 Codex 线程。
 
 只有以下几类合成一条消息，经 `--notify` 命令发给人，消息从 stdin 传入：
 
@@ -147,11 +168,14 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 Issue，解除后已有活动的会话（它已经知道，常常就是它自己解除的），以及已归档、找不到或不是 Codex 线程 ID 的会话；发送失败时记入本轮错误，
 下一轮重试。
 
-负责会话失效（已归档或找不到）且仍负责未关闭 Issue 时，巡检把
-接替请求写进 `patrol/takeover.json`：原会话、原因、Issue 列表，以及给新会话的完整 prompt（沿用原会话的 goal，接手方式按
-[deliver](../../.agents/skills/deliver/SKILL.md#3-接手)）。heartbeat 按请求用 `create_thread` 新开对话，再执行
+负责会话失效（已归档或找不到）且仍负责未关闭 Issue 时，巡检先把接替请求写进 `patrol/takeover-waiting.json` 等 30 分钟：
+其间有会话按 §5.3 认领了这些 Issue（例如用户刚开的会话执行了 `/deliver #N`），原会话不再算失效，请求随之取消。30 分钟内
+有过 §5.3 认领（交接评论或 Issue 创建）的 Issue 不进请求，认领满 30 分钟后再纳入。写入前巡检重新读取这些 Issue 的认领（不用评论缓存）与本地
+负责关系，只有读到 Issue 正文、Issue 作者的类型与 ID 和认领评论才算读到：仍全部归原会话、30 分钟内没有新认领时，才把请求移进 `patrol/takeover.json`，否则本轮继续等待；重新读取失败时
+本轮不移；某一轮读不到 Issue 时，已移进 `takeover.json` 但还没开出对话的请求退回 `takeover-waiting.json`。移进的请求包括：原会话、原因、Issue 列表，以及给新会话的完整 prompt（沿用原会话的 goal，接手方式按
+[deliver](../../.agents/skills/deliver/SKILL.md#3-接手)）。heartbeat 开对话前先执行 `patrol.mjs --takeover-check <原会话>` 再核对一次，退出码为 0 时它输出一行 JSON，heartbeat 只用其中的 prompt 以 `create_thread` 新开对话，再执行
 `patrol.mjs --takeover-done <原会话> <新对话>` 记下；新会话认领这些 Issue 后请求完成。请求处理期间，这个会话的 PR 与卡点
-发现不转给人。请求列出或对话开出 60 分钟后仍未被接手，或同一 Issue 24 小时内第二次需要接替，转给人一项。
+发现不转给人。请求移进 `takeover.json` 或对话开出 60 分钟后仍未被接手，或同一 Issue 24 小时内第二次需要接替，转给人一项。
 
 巡检由 Codex Desktop 的 heartbeat 定时任务每 15 分钟运行一次。每人在 Codex Desktop 新开一个专用对话执行 `/deliver setup`，
 按 [Setup](../../.agents/skills/deliver/SETUP.md) 登记 hooks、巡检用的 main checkout 和定时任务。heartbeat 每次是一轮

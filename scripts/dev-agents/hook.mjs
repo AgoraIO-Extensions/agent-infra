@@ -5,7 +5,15 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	fstatSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	readSync,
+	writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -19,11 +27,12 @@ import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
 	ASK_REASONS,
+	ownedAsks,
 	renderNotices,
+	renewLease,
 	stateDir,
 	takeNotices,
 	taskCard,
-	userAsks,
 	utcNow,
 } from "./state.mjs";
 
@@ -217,6 +226,32 @@ const rulesChanged = (root, from, to) =>
 	run("git", ["-C", root, "diff", "--name-only", from, to, "--", ...RULE_PATHS])
 		.split("\n")
 		.filter(Boolean);
+const ruleCommits = (root, from, to) =>
+	run("git", [
+		"-C",
+		root,
+		"log",
+		"--format=%s",
+		`${from}..${to}`,
+		"--",
+		...RULE_PATHS,
+	])
+		.split("\n")
+		.filter(Boolean);
+const LISTED_COMMITS = 5;
+
+// The announcement names the files and the commits that changed them, so a
+// session rereads the parts that matter to its current step.
+function rulesNotice(before, after, files, subjects) {
+	const listed = subjects.slice(0, LISTED_COMMITS).join("；");
+	const more =
+		subjects.length > LISTED_COMMITS ? ` 等 ${subjects.length} 个` : "";
+	return [
+		`规则已更新（${before.slice(0, 9)} → ${after.slice(0, 9)}）：${files.join("、")}。`,
+		subjects.length ? `改动的提交：${listed}${more}。` : "",
+		"继续之前重读其中与当前步骤相关的部分，按新规则处理。",
+	].join("");
+}
 
 // refreshRules() keeps a long-running main session on the current rules: at
 // most every 10 minutes it fast-forwards a clean detached checkout (with
@@ -234,6 +269,7 @@ export function refreshRules(
 			}),
 		head = headOf,
 		changed = rulesChanged,
+		commits = ruleCommits,
 	} = {},
 ) {
 	const folder = join(dir, "refresh");
@@ -273,9 +309,14 @@ export function refreshRules(
 		}
 		const files = changed(root, before, after);
 		save({ head: after });
-		return files.length
-			? `规则已更新（${before.slice(0, 9)} → ${after.slice(0, 9)}）：${files.join("、")}。继续之前先重读这些文件，按新规则处理。`
-			: "";
+		if (!files.length) return "";
+		let subjects = [];
+		try {
+			subjects = commits(root, before, after);
+		} catch {
+			subjects = [];
+		}
+		return rulesNotice(before, after, files, subjects);
 	} catch {
 		return "";
 	}
@@ -295,12 +336,105 @@ export function asksUser(text) {
 	return false;
 }
 
+// Codex's question tool shows the question in the thread itself, so a turn
+// that called it is not waiting silently.
+const QUESTION_TOOL = /^request_user_input/;
+const SCAN_CHUNK_BYTES = 1024 * 1024;
+// Turn starts and question calls are short lines; a longer line (a large tool
+// output) is skipped unread, so the scan holds at most this much of a line.
+const SCAN_LINE_BYTES = 4 * 1024 * 1024;
+
+// linesBackward() yields the lines of a file from its end to its start,
+// reading fixed-size chunks, so memory stays bounded however large the file
+// is. A line longer than `maxLine` comes back as null.
+export function* linesBackward(
+	path,
+	{ chunk = SCAN_CHUNK_BYTES, maxLine = SCAN_LINE_BYTES } = {},
+) {
+	const fd = openSync(path, "r");
+	try {
+		const size = fstatSync(fd).size;
+		let position = size;
+		// The end of a line whose start lies in an earlier chunk.
+		let carry = Buffer.alloc(0);
+		let oversize = false;
+		while (position > 0) {
+			const length = Math.min(chunk, position);
+			position -= length;
+			const buffer = Buffer.alloc(length);
+			readSync(fd, buffer, 0, length, position);
+			let end = length;
+			while (end > 0) {
+				const index = buffer.lastIndexOf(0x0a, end - 1);
+				if (index === -1) break;
+				const piece = buffer.subarray(index + 1, end);
+				yield oversize || carry.length + piece.length > maxLine
+					? null
+					: Buffer.concat([piece, carry]).toString("utf8");
+				carry = Buffer.alloc(0);
+				oversize = false;
+				end = index;
+			}
+			if (oversize) continue;
+			carry = Buffer.concat([buffer.subarray(0, end), carry]);
+			if (carry.length > maxLine) {
+				oversize = true;
+				carry = Buffer.alloc(0);
+			}
+		}
+		if (size > 0) yield oversize ? null : carry.toString("utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+// askedInTurn() tells whether the turn that is stopping called the question
+// tool. It reads the transcript backwards to the start of that turn, however
+// far back that is; without a readable transcript, or when the file starts
+// before any start of this turn is found, it answers no, so the reminder
+// stays.
+export function askedInTurn(payload, { lines = linesBackward } = {}) {
+	const path = payload?.transcript_path;
+	if (typeof path !== "string" || !path.endsWith(".jsonl")) return false;
+	try {
+		for (const line of lines(path)) {
+			// Only these two kinds of line matter; inside a JSON string a quote
+			// is escaped, so tool output cannot match.
+			if (
+				!line ||
+				!(line.includes('"task_started"') || line.includes('"function_call"'))
+			)
+				continue;
+			let item;
+			try {
+				item = JSON.parse(line);
+			} catch {
+				continue;
+			}
+			const body = item?.payload ?? {};
+			if (body.type === "function_call" && QUESTION_TOOL.test(body.name ?? ""))
+				return true;
+			if (
+				body.type === "task_started" &&
+				(!payload.turn_id || body.turn_id === payload.turn_id)
+			)
+				return false;
+		}
+	} catch {
+		return false;
+	}
+	return false;
+}
+
 // waitingOnUser() catches a main session that stops to wait for the user
-// without a registered person's task, so the wait would reach nobody.
+// while nothing reaches the user: no open person's task on its Issues (the
+// patrol pushes those, the user's and external parties' alike) and no
+// question asked through Codex this turn.
 export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 	if (!asksUser(payload?.last_assistant_message)) return "";
-	const { owned, asks } = userAsks(payload.session_id, { dir });
+	const { owned, asks } = ownedAsks(payload.session_id, { dir });
 	if (owned.length === 0 || asks.length > 0) return "";
+	if (askedInTurn(payload)) return "";
 	return [
 		"你本轮在等用户，但本会话负责的 Issue 没有登记由用户处理的人工事项，用户不会收到这件事。",
 		`只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。`,
@@ -311,12 +445,23 @@ export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 
 export async function handle(
 	payload,
-	{ dir = stateDir(), rules = (root) => refreshRules(root, { dir }) } = {},
+	{
+		dir = stateDir(),
+		rules = (root) => refreshRules(root, { dir }),
+		now = new Date(),
+	} = {},
 ) {
 	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
 	const root = repositoryRoot(cwd);
 	if (!root) return null;
 	const event = payload?.hook_event_name;
+	// Every hook event renews the session's lease, so the lease is the time of
+	// its last hook event and a session that is working is never judged idle.
+	try {
+		renewLease(payload?.session_id, { dir, now });
+	} catch {
+		// No usable session ID: nothing to renew.
+	}
 	if (event === "PreToolUse") {
 		const reason = await evaluate(payload, {
 			workflowPathOfRun,
