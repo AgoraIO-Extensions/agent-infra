@@ -1522,13 +1522,14 @@ export function readIssues(
 			try {
 				if (!Number.isSafeInteger(item.comments?.totalCount))
 					throw new Error("评论数没有读到");
-				entry.comments = claimComments(item.number, item.comments.totalCount, {
-					run,
-					dir,
-					cached: cached.get(item.number),
-					updated,
-					dryRun,
-				});
+				entry.comments = claimComments(
+					item.number,
+					{
+						count: item.comments.totalCount,
+						latest: item.comments.nodes?.[0]?.id ?? null,
+					},
+					{ run, dir, cached: cached.get(item.number), updated, dryRun },
+				);
 			} catch (error) {
 				entry.error = `Issue #${item.number} 的认领评论读取失败：${
 					String(error instanceof Error ? error.message : error)
@@ -1557,7 +1558,7 @@ function issueBatch(numbers, ids, run) {
 	const fields = numbers
 		.map(
 			(number) =>
-				`i${number}:issueOrPullRequest(number:${number}){__typename ... on Issue{number state body createdAt author{__typename ... on User{databaseId} ... on Bot{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
+				`i${number}:issueOrPullRequest(number:${number}){__typename ... on Issue{number state body createdAt author{__typename ... on User{databaseId} ... on Bot{databaseId}} comments(last:1){totalCount nodes{id}}} ... on PullRequest{number state}}`,
 		)
 		.join(" ");
 	const nodes =
@@ -1618,10 +1619,11 @@ function issueBatch(numbers, ids, run) {
 	};
 }
 
-// The claim cache holds only what §5.3 decides with: each claim comment's
-// node ID, the two values of its claim block (null when malformed), its
-// author's association, type and ID, and when it was created and last
-// updated. Comment text is never written.
+// The claim cache holds only what §5.3 decides with, and what tells it is
+// current: the Issue's comment count and newest comment's node ID, and per
+// claim comment its node ID, the two values of its claim block (null when
+// malformed), its author's association, type and ID, and when it was created
+// and last updated. Comment text is never written.
 const CLAIM_CACHE_VERSION = 2;
 
 function cachedClaims(dir, number) {
@@ -1658,13 +1660,19 @@ const asClaimComment = ({ claim, id, ...comment }) => ({
 });
 
 // claimComments() returns an Issue's §5.3 claim comments. The cached ones are
-// used while the comment count is the same and the batch read found every
-// cached comment with the update time it had: an edit (which voids a claim)
-// or a deletion reads them again through REST. A fresh read (before a
+// used while the Issue's comment count and newest comment are the same and the
+// batch read found every cached comment with the update time it had: a new
+// comment (also one posted after another was deleted), an edit (which voids a
+// claim) or a deletion reads them again through REST. A fresh read (before a
 // takeover is listed or opened) passes no cache.
-function claimComments(number, count, { run, dir, cached, updated, dryRun }) {
+function claimComments(
+	number,
+	{ count, latest },
+	{ run, dir, cached, updated, dryRun },
+) {
 	if (
 		cached?.count === count &&
+		cached.latest === latest &&
 		cached.comments.every(
 			(comment) =>
 				typeof comment.updated_at === "string" &&
@@ -1696,6 +1704,7 @@ function claimComments(number, count, { run, dir, cached, updated, dryRun }) {
 		writeJson(join(dir, "cache", `claims-${number}.json`), {
 			version: CLAIM_CACHE_VERSION,
 			count,
+			latest,
 			comments,
 		});
 	}

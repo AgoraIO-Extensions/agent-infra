@@ -647,7 +647,12 @@ function ghModel(model) {
 				body: item.body,
 				createdAt: CREATED,
 				author: { __typename: "User", databaseId: 7 },
-				comments: { totalCount: item.comments?.length ?? 0 },
+				comments: {
+					totalCount: item.comments?.length ?? 0,
+					nodes: (item.comments ?? []).slice(-1).map((comment) => ({
+						id: comment.node_id,
+					})),
+				},
 			};
 		}
 		const ids = (/claims:nodes\(ids:\[([^\]]*)\]\)/.exec(query)?.[1] ?? "")
@@ -701,13 +706,14 @@ const takeoverRequests = (dir) =>
 			: [];
 	});
 
-test("the claim cache holds no comment text, a dry run writes none, and an edited handoff stops counting the next round", async () => {
+test("the claim cache holds no comment text, a dry run writes none, and an edited handoff or one posted after a deletion is seen the next round", async () => {
 	const recent = Date.now() - HOUR;
 	const model = {
 		issues: {
 			500: {
 				body: provenance(OWNER),
 				comments: [
+					{ ...handoff("IC_500o", OTHER, OWNER), body: "普通评论" },
 					handoff("IC_500a", OTHER, OWNER, "交接说明：PR #1 在途"),
 					{
 						...handoff("IC_500b", OTHER, OWNER),
@@ -719,7 +725,11 @@ test("the claim cache holds no comment text, a dry run writes none, and an edite
 	};
 	const run = modelHarness(
 		{
-			sessions: { [OWNER]: { mtimeMs: recent }, [OTHER]: { mtimeMs: recent } },
+			sessions: {
+				[OWNER]: { mtimeMs: recent },
+				[OTHER]: { mtimeMs: recent },
+				[KEEPER]: { mtimeMs: recent },
+			},
 		},
 		model,
 	);
@@ -754,10 +764,11 @@ test("the claim cache holds no comment text, a dry run writes none, and an edite
 		assert.equal(run.owners()[500].session, OTHER);
 		assert.equal(existsSync(legacy), false);
 		const text = readFileSync(cache, "utf8");
-		assert.doesNotMatch(text, /交接说明|无效认领|someone|agent-claim/);
+		assert.doesNotMatch(text, /交接说明|无效认领|普通评论|someone|agent-claim/);
 		assert.deepEqual(JSON.parse(text), {
 			version: 2,
-			count: 2,
+			count: 3,
+			latest: "IC_500b",
 			comments: [
 				{
 					id: "IC_500a",
@@ -779,11 +790,23 @@ test("the claim cache holds no comment text, a dry run writes none, and an edite
 		});
 		// The handoff is edited: the count stays, and §5.3 no longer counts it,
 		// so the Issue goes back to the session its provenance names.
-		model.issues[500].comments[0].updated_at = "2026-12-02T00:00:00Z";
+		model.issues[500].comments[1].updated_at = "2026-12-02T00:00:00Z";
 		const second = await run.round();
 		assert.deepEqual(second.errors, []);
 		assert.equal(run.owners()[500].session, OWNER);
 		assert.deepEqual(second.owners.corrected, [500]);
+		// The ordinary comment is deleted and a new handoff posted: the count
+		// and every cached claim stay the same, the newest comment does not.
+		const at = "2026-12-03T00:00:00Z";
+		model.issues[500].comments.shift();
+		model.issues[500].comments.push({
+			...handoff("IC_500c", KEEPER, OWNER),
+			created_at: at,
+			updated_at: at,
+		});
+		const third = await run.round();
+		assert.deepEqual(third.errors, []);
+		assert.equal(run.owners()[500].session, KEEPER);
 	} finally {
 		run.close();
 	}
