@@ -68,10 +68,30 @@ export function assertRedacted(text) {
 	}
 }
 
+// A decimal positive integer no larger than Number.MAX_SAFE_INTEGER, or null.
+export function positiveNumber(text) {
+	if (!/^[1-9]\d*$/.test(String(text ?? ""))) return null;
+	const number = Number(text);
+	return Number.isSafeInteger(number) ? number : null;
+}
+
+const NUMBER_HELP = `十进制正整数，不带前导零，最大 ${Number.MAX_SAFE_INTEGER}`;
+
 function issueNumber(value) {
 	const number = Number(String(value).replace(/^#/, ""));
 	if (!Number.isSafeInteger(number) || number < 1)
 		throw new Error(`STATE_ISSUE_INVALID: ${value}`);
+	return number;
+}
+
+// The Issue a blocker registration names: only a decimal positive safe
+// integer, so `1e3` or a number past 2^53 is not stored as another Issue.
+function blockerIssue(value) {
+	const number = positiveNumber(String(value).replace(/^#/, ""));
+	if (number === null)
+		throw new Error(
+			`STATE_ISSUE_INVALID: ${value} 不是 Issue 编号（${NUMBER_HELP}）`,
+		);
 	return number;
 }
 
@@ -621,7 +641,7 @@ export function blockerExpired(record, now = new Date()) {
 // one wait condition (ADR-0062).
 export function builtinBlocker(key) {
 	return (
-		/^pr-\d+$/.test(key) ||
+		(/^pr-\d+$/.test(key) && positiveNumber(key.slice(3)) !== null) ||
 		/^deploy-(?:production|p[1-5])$/.test(key) ||
 		key === "disk" ||
 		key === "github"
@@ -640,17 +660,53 @@ export const TIMED_WAITS = new Set(["person", "event"]);
 // A person's task or an event is first checked this long after it was
 // registered, unless --check-at says otherwise.
 export const CHECK_HOURS = 24;
-const WAIT_HELP = `--wait ${WAIT_CONDITIONS.join("|")}（pr 只指本仓库的 PR，其他仓库的 PR 用 event；event 用 --conclusion 写明在等什么，可加 --check-at <ISO 时间>）`;
+// --check-at takes an ISO 8601 date and time with its zone, so the time
+// does not depend on the machine's time zone.
+const ISO_WITH_ZONE =
+	/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+// validCheckAt() accepts only a real calendar date and time with its zone:
+// Date.parse() would move 2027-02-29 to March 1st.
+export function validCheckAt(text) {
+	const match = ISO_WITH_ZONE.exec(String(text ?? ""));
+	if (!match) return false;
+	const [year, month, day, hour, minute, second] = match
+		.slice(1, 7)
+		.map((part) => Number(part ?? 0));
+	const date = new Date(Date.UTC(year, month - 1, day));
+	const zone =
+		match[7] === "Z" ? [0, 0] : match[7].slice(1).split(":").map(Number);
+	return (
+		date.getUTCFullYear() === year &&
+		date.getUTCMonth() === month - 1 &&
+		date.getUTCDate() === day &&
+		hour <= 23 &&
+		minute <= 59 &&
+		second <= 59 &&
+		zone[0] <= 14 &&
+		zone[1] <= 59 &&
+		Number.isFinite(Date.parse(text))
+	);
+}
+
+const CHECK_AT_HELP =
+	"带时区的 ISO 8601 时间，例如 2026-12-09T02:00:00Z 或 2026-12-09T10:00:00+08:00";
+const WAIT_HELP = `--wait ${WAIT_CONDITIONS.join("|")}（pr 只指本仓库的 PR，其他仓库的 PR 用 event；event 用 --conclusion 写明在等什么，可加 --check-at <带时区的 ISO 时间>）`;
 
 // parseWait() reads one --wait value, or returns null when it is none.
 export function parseWait(text) {
 	const value = String(text ?? "").trim();
-	const numbered = /^(pr|issue):#?([1-9]\d*)$/.exec(value);
-	if (numbered)
-		return { kind: numbered[1], [numbered[1]]: Number(numbered[2]) };
-	const deployed = /^deployed:(production|p[1-5]):#?([1-9]\d*)$/.exec(value);
-	if (deployed)
-		return { kind: "deployed", target: deployed[1], pr: Number(deployed[2]) };
+	const numbered = /^(pr|issue):#?(\d+)$/.exec(value);
+	if (numbered) {
+		const number = positiveNumber(numbered[2]);
+		return number === null
+			? null
+			: { kind: numbered[1], [numbered[1]]: number };
+	}
+	const deployed = /^deployed:(production|p[1-5]):#?(\d+)$/.exec(value);
+	if (deployed) {
+		const pr = positiveNumber(deployed[2]);
+		return pr === null ? null : { kind: "deployed", target: deployed[1], pr };
+	}
 	const blocker = /^blocker:([a-z0-9][a-z0-9._-]{0,80})$/.exec(value);
 	if (blocker) return { kind: "blocker", key: blocker[1] };
 	return value === "event" ? { kind: "event" } : null;
@@ -678,11 +734,11 @@ function blockerCondition(key, { task, wait, conclusion, checkAt, dir }) {
 		if (!condition)
 			reject(
 				"STATE_WAIT_INVALID",
-				`${key} 需要 ${WAIT_HELP}；只有 pr-<n>、deploy-<目标>、disk、github 不带 --wait`,
+				`${key} 需要 ${WAIT_HELP}；编号写${NUMBER_HELP}；只有 pr-<n>、deploy-<目标>、disk、github 不带 --wait`,
 			);
 		if (condition.kind === "blocker") {
 			if (condition.key === key)
-				reject("STATE_WAIT_INVALID", `${key} 不能等它自己`);
+				reject("STATE_WAIT_INVALID", `${key} 不能等它自己；可选 ${WAIT_HELP}`);
 			if (!existsSync(blockerPath(dir, condition.key)))
 				reject(
 					"STATE_WAIT_BLOCKER_MISSING",
@@ -690,13 +746,16 @@ function blockerCondition(key, { task, wait, conclusion, checkAt, dir }) {
 				);
 		}
 		if (condition.kind === "event" && !String(conclusion ?? "").trim())
-			reject("STATE_WAIT_INVALID", 'event 需要 --conclusion "<在等什么>"');
+			reject(
+				"STATE_WAIT_INVALID",
+				`event 需要 --conclusion "<在等什么>"；可选 ${WAIT_HELP}`,
+			);
 	}
 	if (checkAt === undefined) return condition;
 	if (!TIMED_WAITS.has(condition?.kind))
 		reject("STATE_CHECK_AT_UNUSED", "只有人工事项和 event 带 --check-at");
-	if (!Number.isFinite(Date.parse(checkAt)))
-		reject("STATE_CHECK_AT_INVALID", `${checkAt} 不是 ISO 时间`);
+	if (!validCheckAt(checkAt))
+		reject("STATE_CHECK_AT_INVALID", `${checkAt} 不是${CHECK_AT_HELP}`);
 	return condition;
 }
 
@@ -716,6 +775,17 @@ export function openBlocker(
 ) {
 	ensureDir(join(dir, "blockers"));
 	const path = blockerPath(dir, key);
+	if (/^pr-\d+$/.test(key) && !builtinBlocker(key))
+		throw new Error(
+			`STATE_BLOCKER_KEY_INVALID: ${key} 不是规范的 PR key；写 pr-<编号>，编号为${NUMBER_HELP}`,
+		);
+	// Only the global and per-PR or per-target built-in blockers route without
+	// an Issue; everything else reaches its owner through the Issue it waits on.
+	if (!builtinBlocker(key) && (issue === undefined || issue === ""))
+		throw new Error(
+			`STATE_ISSUE_REQUIRED: ${key} 需要 --issue <n>：巡检按这个 Issue 找到负责会话；只有 pr-<n>、deploy-<目标>、disk、github 可以不带`,
+		);
+	if (issue !== undefined) blockerIssue(issue);
 	// A person's task must say who does what and why no Agent can (ADR-0062);
 	// anything else stays with the main session.
 	const task = key.startsWith("human-") ? validAsk(ask) : null;
@@ -756,7 +826,7 @@ export function openBlocker(
 		: {};
 	return withLock(dir, `blocker-${key}`, () => {
 		const record = readJson(path, null);
-		const waiter = issue ? issueNumber(issue) : null;
+		const waiter = issue ? blockerIssue(issue) : null;
 		if (
 			record &&
 			record.status !== "resolved" &&
@@ -1296,10 +1366,10 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs card [--session <id>] [--cwd <dir>]             输出任务卡
   state.mjs blocker open <pr-<n>|deploy-<目标>|disk|github> --agent <name> [--issue <n>]
                                                             开始排查或登记在等内置卡点，等待条件由 key 决定
-  state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|deployed:<目标>:<PR>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <ISO 时间>]
+  state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|deployed:<目标>:<PR>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <带时区的 ISO 时间>]
                                                             其余卡点必须声明一个等待条件；pr 只指本仓库的 PR，其他仓库的 PR 用 event；
                                                             event 要写 --conclusion，到复查时间（缺省 24 小时后）巡检叫回负责会话
-  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<做什么>" --reason <irreversible|identity|scope|external> [--check-at <ISO 时间>]
+  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<做什么>" --reason <irreversible|identity|scope|external> [--check-at <带时区的 ISO 时间>]
                                                             登记人工事项；只有这四种原因可以等人，巡检会推送给用户，并在复查时间叫回负责会话
   state.mjs blocker update <key> <located|waiting|resolved> [--conclusion <text>]
   state.mjs blocker list
@@ -1317,8 +1387,60 @@ function option(args, name) {
 	return value;
 }
 
+const VALUE_OPTIONS = [
+	"--agent",
+	"--session",
+	"--cwd",
+	"--issue",
+	"--conclusion",
+	"--who",
+	"--action",
+	"--reason",
+	"--from",
+	"--wait",
+	"--check-at",
+];
+
+// checkBlockerOpenOptions() reads a `blocker open` command line in its own
+// order (#5344): an option given twice, or followed by nothing or by another
+// option, is refused, since the first one would otherwise win silently or a
+// later word would be taken as the value. Other commands keep their parsing.
+function checkBlockerOpenOptions(argv) {
+	const seen = new Set();
+	for (let index = 0; index < argv.length; index += 1) {
+		const name = argv[index];
+		if (!VALUE_OPTIONS.includes(name)) continue;
+		if (seen.has(name))
+			throw new Error(
+				name === "--wait"
+					? `STATE_OPTION_REPEATED: --wait 只能写一次，每次登记只声明一个等待条件：${WAIT_HELP}`
+					: `STATE_OPTION_REPEATED: ${name} 只能写一次`,
+			);
+		seen.add(name);
+		const value = argv[index + 1];
+		if (
+			value === undefined ||
+			VALUE_OPTIONS.includes(value) ||
+			value === "--force"
+		)
+			throw new Error(
+				name === "--check-at"
+					? `STATE_OPTION_VALUE_MISSING: --check-at 缺少值，写${CHECK_AT_HELP}`
+					: `STATE_OPTION_VALUE_MISSING: ${name} 缺少值`,
+			);
+		index += 1;
+	}
+}
+
 export function main(argv = process.argv.slice(2), out = console.log) {
 	const args = [...argv];
+	const positional = argv.filter(
+		(value, index) =>
+			!VALUE_OPTIONS.includes(value) &&
+			!VALUE_OPTIONS.includes(argv[index - 1]),
+	);
+	if (positional[0] === "blocker" && positional[1] === "open")
+		checkBlockerOpenOptions(argv);
 	const agent = option(args, "--agent");
 	const session = option(args, "--session");
 	const cwd = option(args, "--cwd");
