@@ -668,12 +668,14 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 			requireValue(fence() === namespaceUid, codes.drift);
 			const before = readOwned(object);
 			const entry = receipts[index]!;
-			requireValue(matchesReference(entry, reference(object, before)), codes.drift);
+			const observed = reference(object, before);
+			const inventory = inventoryObject(object);
+			requireValue(inventory ? isDeepStrictEqual(entry, observed) : matchesReference(entry, observed), codes.drift);
 			if (before) {
-				receipts[index] = reference(object, before);
+				receipts[index] = observed;
 				continue;
 			}
-			if (inventoryObject(object)) verifyOwnedReferences(inventoryObject);
+			if (inventory) verifyOwnedReferences(inventoryObject);
 			let failure: unknown;
 			let written: KubeObject | undefined;
 			try {

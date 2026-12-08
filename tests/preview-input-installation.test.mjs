@@ -277,6 +277,26 @@ test("inventory identity, permissions and provenance drift each refuse writes", 
 		() => installPreviewInputs("apply", target, duringReview, partial),
 		/OWNERSHIP_CHANGED/u,
 	);
+	objects.set(roleId, role);
+	let bindingReads = 0;
+	const duringReads = {
+		...io,
+		kube(args, input) {
+			const result = io.kube(args, input);
+			if (
+				args[0] === "get" &&
+				args[1] === `rolebindings.${rbac}` &&
+				args[2] === name &&
+				++bindingReads === 2
+			)
+				objects.set(bindingId, binding);
+			return result;
+		},
+	};
+	assert.throws(
+		() => installPreviewInputs("apply", target, duringReads, partial),
+		/OWNERSHIP_CHANGED/u,
+	);
 	assert.equal(writes.length, start);
 });
 
