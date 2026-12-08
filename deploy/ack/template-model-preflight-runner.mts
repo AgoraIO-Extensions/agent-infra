@@ -32,11 +32,17 @@ async function privateFile(path: string) {
 }
 type ProtectedRun = {
 	signingKey: KeyObject;
+	setStage?(stage: string): void;
 	startForward(podUid: string): Promise<void>;
 	submit(request: contracts.RuntimeSubmitTurnRequestV4): Promise<unknown>;
 };
 
 export async function runTemplatePreflightRuntime(jobPath: string, managedForward: boolean, protection?: ProtectedRun) {
+	const setStage = (value: string) => {
+		stage = value;
+		protection?.setStage?.(value);
+	};
+	setStage("configuration");
 	const jobBytes = await privateFile(jobPath);
 	const c = JSON.parse(jobBytes);
 	const protectedSubmit = c.namespace === "agent-infra";
@@ -62,7 +68,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		relay.username || relay.password || relay.search || relay.hash ||
 		["localhost", "127.0.0.1", "::1"].includes(relay.hostname) ||
 		relay.hostname.endsWith(".invalid")) fail();
-	stage = "ack-pod-image-source-check";
+	setStage("ack-pod-image-source-check");
  const kube=(...args: string[])=>execFileSync("kubectl",["--kubeconfig",c.kubeconfig,"-n",c.namespace,...(args[0] === "exec" ? [args[0], args[1], "-c", "runtime", ...args.slice(2)] : args)],{encoding:"utf8"}).trim();
  const pod=JSON.parse(kube("get","pod",c.containerName,"-o","json"));
 	if (c.computeInstanceId !== undefined && observedPreflightComputeInstance(c, pod) !== c.computeInstanceId) fail();
@@ -130,7 +136,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		!sdkBinding || c.driver !== sdkBinding.driver || c.protocol !== sdkBinding.protocol ||
 		transports.length !== 1 || transports[0].value !== c.transport || transports[0].valueFrom !== undefined
 	)) fail();
-	stage = "runtime-configuration-check";
+	setStage("runtime-configuration-check");
 	const actualConfiguration = contracts.RuntimeModelConfigurationV4Schema.parse(JSON.parse(
 		nonSecretEnvironment("AGENT_INFRA_RUNTIME_MODEL_CONFIG")));
 	const selected = actualConfiguration.modelOptions.find((option: any) => option.modelOptionId === c.modelOptionId);
@@ -143,8 +149,10 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		const actualBinding = pod.spec.containers[0].env.find((entry:any)=>entry.name === CODEX_SESSION_EXECUTOR_BINDING_ENV)?.value;
 		if (actualBinding !== JSON.stringify(executorBinding) || pod.spec.containers[0].env.find((entry:any)=>entry.name === "AGENT_INFRA_RUNTIME_ISOLATION_MODE")?.value !== "session-executor") fail();
 	} else if (c.runtimeDataDirectory !== undefined || c.containerName.startsWith("sandbox-")) fail();
-	if (protection) await protection.startForward(pod.metadata.uid);
-	else if (managedForward) {
+	if (protection) {
+		setStage("runtime-receiver");
+		await protection.startForward(pod.metadata.uid);
+	} else if (managedForward) {
 		// The preview parent owns the tunnel. A kubectl exec hash check can interrupt an already-open forward.
 		await new Promise<void>((resolve, reject) => {
 			process.once("disconnect", () => reject(new Error("PORT_FORWARD_DISCONNECTED")));
@@ -154,14 +162,14 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		});
 		process.disconnect();
 	}
-	stage = "signer-load";
+	setStage("signer-load");
 
 	const signing = {
 		issuer: c.grantIssuer, workerId: c.workerId, keyId: c.grantKeyId,
 		privateKey: protection?.signingKey ?? createPrivateKey(await privateFile(c.grantPrivateKeyFile)),
 	};
 	const signer = createWorkerRuntimeGrantSignerV4(signing);
-	stage = "private-inputs-check";
+	setStage("private-inputs-check");
 	const serviceToken = await readTemplateServiceToken(c);
 	const relayKey = protectedSubmit ? undefined : (await privateFile(c.relayKeyFile)).trim();
 	let resume: any;
@@ -188,18 +196,18 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			ciphertextRef: `validation-key-${randomUUID()}`, version: 1 },
 	};
 	if (executorBinding && (frozen.agentId !== executorBinding.agentId || frozen.conversationId !== executorBinding.conversationId || frozen.sessionGeneration !== executorBinding.sessionGeneration)) fail();
-	stage = "turn-request-schema";
+	setStage("turn-request-schema");
 	const unsigned = contracts.RuntimeSubmitTurnRequestV4Schema.parse({
 		schemaVersion: 4, ...frozen,
 		input: { text: `Reply with the single word ${templatePreflightExpectedReply}. Do not use tools.`, attachments: [] },
 		selection: { schemaVersion: 1, modelOptionId: c.modelOptionId, reasoningLevel: c.reasoningLevel },
 		grant: { schemaVersion: 4, format: "runtime-execution-jws", token: "unsigned.unsigned.unsigned" },
 	});
-	stage = "sign-and-verify";
+	setStage("sign-and-verify");
 	const grant = signer.sign(unsigned, authorizationRecordId);
 	const claims = signer.verify(grant);
 	const businessRequest = { ...unsigned, grant };
-	stage = "private-key-context-schema";
+	setStage("private-key-context-schema");
 	const privateKeyField = protectedSubmit ? undefined : contracts.RuntimePrivateRelayKeyFieldV1Schema.parse({
 		schemaVersion: 1,
 		context: { ...frozen, grantId: claims.grantId, requestDigest: claims.requestDigest },
@@ -222,7 +230,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		return JSON.parse(text);
 	}
 	try {
-		stage = "actual-runtime-submit";
+		setStage("actual-runtime-submit");
 		// The probe signer runs on macOS while Host runs in the owned VM. Wait
         // until the already-signed grant is valid there; do not backdate claims
         // or change any Runtime authorization gate/product deadline.
@@ -241,7 +249,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 					flag: "wx", mode: 0o600, flush: true,
 				});
 			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "EEXIST") stage = "original-runtime-submit-unconfirmed";
+				if ((error as NodeJS.ErrnoException).code === "EEXIST") setStage("original-runtime-submit-unconfirmed");
 				throw error;
 			}
 			const directory = await open(c.outputDirectory, "r");
@@ -287,7 +295,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		}
 		if (accepted.result.status === "cancelled") await rejectTerminal("cancelled");
 		if (accepted.result.status === "failed") {
-			stage = "accepted-failed";
+			setStage("accepted-failed");
 			let replayRead = false, journalRead = false;
 			let runtimeErrorCode: string | undefined, modelFailureCode: string | undefined;
 			let nativeStopReason: string | undefined, modelFactPhases: string[] | undefined;
@@ -353,7 +361,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				now: () => Date.now(),
 			}, signal: controller.signal, waitForHostGrant, post,
 		});
-		stage = "actual-runtime-events";
+		setStage("actual-runtime-events");
 		while (!completed) {
 			await renew();
 			const replay = await readEvents(cursor);
@@ -418,13 +426,13 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		}
 		if (modelFacts.length < 1) fail();
 		if (sdkBinding) {
-			stage = "sdk-session-readback";
+			setStage("sdk-session-readback");
 			// Read the driver-owned state for this operation. Only the match count leaves the Pod.
 			const inspect = await readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8");
 			if (kube("exec", c.containerName, "--", "node", "-e", inspect, join("/var/lib/agent-runtime", sdkBinding.journalDirectory),
 				c.agentId, frozen.conversationId, String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion) !== "1") fail();
 		}
-		stage = "evidence-write";
+		setStage("evidence-write");
 		await mkdir(c.outputDirectory, { recursive: true, mode: 0o700 });
 		const validatedAt = Date.now();
 		const validation = { schemaVersion: 1, templateId: c.templateId, sourceCommit: c.sourceCommit, imageDigest: c.imageDigest,

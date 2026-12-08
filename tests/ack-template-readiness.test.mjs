@@ -38,6 +38,47 @@ const script = new URL(
 	import.meta.url,
 ).pathname;
 
+test("the production template preflight reports job input syntax failures safely", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "template-preflight-diagnostics-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const job = join(dir, "job.json");
+	await writeFile(job, "synthetic private job payload", { mode: 0o600 });
+	const result = spawnSync(
+		process.execPath,
+		[script, "--production-job", job],
+		{
+			encoding: "utf8",
+			timeout: 10_000,
+		},
+	);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(
+		result.stderr,
+		"ACK_TEMPLATE_PREFLIGHT_JOB_INPUT_SYNTAX_ERROR\n",
+	);
+});
+
+test("the production template preflight preserves fixed codes and falls back for unknown errors", () => {
+	const cases = [
+		[["--production-job"], "JOB_REQUIRED"],
+		[
+			["--production-job", join(tmpdir(), "A".repeat(4096))],
+			"ACK_TEMPLATE_PREFLIGHT_FAILED",
+		],
+		[[join(tmpdir(), "A".repeat(4096))], "ACK_TEMPLATE_PREFLIGHT_FAILED"],
+	];
+	for (const [args, code] of cases) {
+		const result = spawnSync(process.execPath, [script, ...args], {
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		assert.equal(result.status, 1);
+		assert.equal(result.stdout, "");
+		assert.equal(result.stderr, `${code}\n`);
+	}
+});
+
 test("template model config binds the relay credential into the V4 option", async () => {
 	const source = await readFile(script, "utf8");
 	assert.match(

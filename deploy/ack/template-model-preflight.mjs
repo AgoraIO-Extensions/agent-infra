@@ -976,8 +976,9 @@ export function measurementTupleForPreflightJob(job, target, agentCompute) {
 }
 
 async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, {
-	recoveryActiveImage, qualification, agentCompute, productionApp,
+	recoveryActiveImage, qualification, agentCompute, productionApp, setProductionStage,
 } = {}) {
+	setProductionStage?.("runtime-inputs");
 	assert(job.namespace !== "agent-infra" || productionApp, "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
 	const trialImage = activeCodexTrialImage(job.namespace, job.kubeconfig);
 	if (trialRequested) assert(trialImage, "PREFLIGHT_TRIAL_WORKER_INVALID");
@@ -1020,11 +1021,13 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		assertQualificationFresh(scope);
 	}
 	const forName = (resource) => scope ? [resource, "--field-selector", `metadata.name=${name}`] : [`${resource}/${name}`];
+	setProductionStage?.("measurement-reservation");
 	const protectedMeasurement = await prepareProtectedMeasurement(job, validationTarget, templatePreflightJobCapacityPolicy(job),
 		agentCompute, name, (args, input) => run([
 			"--kubeconfig", job.kubeconfig, "-n", "agent-infra-deployer", "--request-timeout=30s", ...args,
 		], input));
 	if (protectedMeasurement?.restored) return;
+	setProductionStage?.("pod-prepare");
 	const sessionCompute = singleAgent ? readSingleAgentSessionCompute(job.kubeconfig, job.namespace) : undefined;
 	if (singleAgent) {
 		if (sessionCompute) assertAcsTemplatePreflightJob(job, sessionCompute);
@@ -1068,6 +1071,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	if (trackOwnedResources) await writeFile(identityFile, "{}\n", { mode: 0o600, flag: "wx" });
 	const privateDirectory = await mkdtemp(join(tmpdir(), "ack-template-private-"));
 	try {
+		setProductionStage?.("pod-startup");
 		const serviceTokenFile = join(privateDirectory, "service-token");
 		const attestationFile = join(privateDirectory, "attestation");
 		const modelCredentialFile = join(privateDirectory, "model-credential");
@@ -1138,6 +1142,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			}) + "\n", { mode: 0o600, flag: "wx" });
 			throw new Error("TEMPLATE_POD_READINESS_FAILED");
 		}
+		setProductionStage?.("pod-readback");
 		const measurementPod = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 		readValidationTarget();
 		const computeInstance = observedPreflightComputeInstance(job, measurementPod);
@@ -1224,7 +1229,9 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			if (protectedMeasurement) {
 				const podUid = measurementPod.metadata.uid;
 				const readReceiver = () => JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
+				setProductionStage?.("runtime-runner");
 				await runProtectedTemplateRuntime({
+					setStage: setProductionStage,
 					generatedJob, privateKey, measurement: protectedMeasurement, podUid, podName: name,
 					conversationId: binding?.conversationId ?? (job.transport === "paseo-sdk-pod" || job.driver === "codex" ? name : undefined),
 					authorizationSha256: protectedRuntimeAuthorization({
@@ -1259,6 +1266,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			canRetry: () => portForward !== undefined && (portForward.failed === true || portForward.child.exitCode !== null || portForward.child.signalCode !== null),
 			hasSubmitted: async () => lifecycle?.preserveOriginal || await hasSubmitted(),
 		});
+		setProductionStage?.("terminal-evidence");
 		const measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
 		const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 		readValidationTarget();
@@ -1296,6 +1304,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		await lifecycle?.storeFailure();
 		throw error;
 	} finally {
+		// A successful cleanup leaves the original failure stage intact.
+		const previousStage = setProductionStage?.("cleanup");
 		portForward?.child.kill("SIGTERM");
 		const privateCleanup = rm(privateDirectory, { recursive: true, force: true }).then(() => true, () => false);
 		if (!lifecycle?.preserveOriginal && trackOwnedResources) {
@@ -1332,20 +1342,63 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		}
 		if (!await privateCleanup) throw new Error("PREFLIGHT_PRIVATE_CLEANUP_FAILED");
 		await lifecycle?.storeCleanup();
+		if (previousStage !== undefined) setProductionStage(previousStage);
 	}
 	return sessionCompute;
 }
 
-async function runCli() {
+const productionFailureStages = new Set([
+	"job-input", "protected-bindings", "runtime-inputs", "measurement-reservation",
+	"pod-prepare", "pod-startup", "pod-readback", "runtime-runner", "configuration",
+	"ack-pod-image-source-check", "runtime-configuration-check", "runtime-receiver",
+	"signer-load", "private-inputs-check", "turn-request-schema", "sign-and-verify",
+	"private-key-context-schema", "actual-runtime-submit", "original-runtime-submit-unconfirmed",
+	"runtime-receiver-probe", "runtime-submit", "accepted-failed", "actual-runtime-events",
+	"sdk-session-readback", "evidence-write", "terminal-evidence", "cleanup",
+]);
+const nativeFailureCategories = new Map([
+	["ENOENT", "NOT_FOUND"], ["EACCES", "PERMISSION_DENIED"], ["EPERM", "PERMISSION_DENIED"],
+	["EEXIST", "ALREADY_EXISTS"], ["ENOSPC", "NO_SPACE"], ["ETIMEDOUT", "TIMEOUT"],
+	["ECONNRESET", "CONNECTION_ERROR"], ["ECONNREFUSED", "CONNECTION_ERROR"],
+	["UND_ERR_SOCKET", "CONNECTION_ERROR"], ["UND_ERR_CONNECT_TIMEOUT", "TIMEOUT"],
+]);
+
+function nativeFailureCategory(error) {
+	if (error instanceof DOMException) {
+		if (error.name === "TimeoutError") return "TIMEOUT";
+		if (error.name === "AbortError") return "ABORTED";
+		return;
+	}
+	if (!(error instanceof Error)) return;
+	const systemCategory = nativeFailureCategories.get(error.code);
+	if (systemCategory) return systemCategory;
+	if (error instanceof SyntaxError) return "SYNTAX_ERROR";
+	if (error instanceof TypeError) return nativeFailureCategories.get(error.cause?.code) ?? "TYPE_ERROR";
+	if (Number.isInteger(error.status) && error.status !== 0) return "CHILD_EXIT";
+}
+
+function templatePreflightFailureCode(error, productionStage) {
+	const message = error instanceof Error ? error.message : undefined;
+	if (typeof message === "string" && /^[A-Z0-9_]+$/u.test(message)) return message;
+	if (productionFailureStages.has(productionStage)) {
+		const category = nativeFailureCategory(error);
+		if (category) return `ACK_TEMPLATE_PREFLIGHT_${productionStage.toUpperCase().replaceAll("-", "_")}_${category}`;
+	}
+	return "ACK_TEMPLATE_PREFLIGHT_FAILED";
+}
+
+async function runCli(setProductionStage) {
 	const path = process.argv[2];
 	if (path === "--production-job") {
+		setProductionStage("job-input");
 		assert(process.argv.length === 4, "JOB_REQUIRED");
 		const input = JSON.parse(await privateFile(process.argv[3], "JOB"));
+		setProductionStage("protected-bindings");
 		const result = await runProtectedDeployedTemplate(input, {
 			validate: validateTemplatePreflightJob, prepare: prepareDeployedTemplatePreflightJob,
 			render: renderTemplatePreflightPod,
 			async execute(job, agentCompute, app) {
-				await runTemplatePreflight(job, false, false, undefined, { agentCompute, productionApp: app });
+				await runTemplatePreflight(job, false, false, undefined, { agentCompute, productionApp: app, setProductionStage });
 				return templatePreflightPassed(job);
 			},
 		});
@@ -1388,7 +1441,14 @@ async function runCli() {
 	}
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) runCli().catch(error => {
-	process.stderr.write(`${error instanceof Error && /^[A-Z0-9_]+$/u.test(error.message) ? error.message : "ACK_TEMPLATE_PREFLIGHT_FAILED"}\n`);
-	process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	let productionStage;
+	runCli(stage => {
+		const previous = productionStage;
+		productionStage = stage;
+		return previous;
+	}).catch(error => {
+		process.stderr.write(`${templatePreflightFailureCode(error, productionStage)}\n`);
+		process.exitCode = 1;
+	});
+}

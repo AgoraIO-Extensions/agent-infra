@@ -1696,10 +1696,22 @@ const kubeconfig = process.env.AGENT_INFRA_PREFLIGHT_CAS_KUBECONFIG;
 const context = "kind-agent-infra-5192";
 const recoveryImage = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_IMAGE;
 const fixedRecoveryApp = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_APP;
-for (const dropProbeResponse of [false, true])
-	test(dropProbeResponse
-		? "the protected production CLI retains the original receiver when its probe response is lost"
-		: "the protected production CLI first measures and stores a strict result through the Runtime receiver", {
+for (const [failure, scenario] of [
+	[
+		undefined,
+		"first measures and stores a strict result through the Runtime receiver",
+	],
+	["probe", "retains the original receiver when its probe response is lost"],
+	[
+		"events",
+		"retains the original submission when Runtime event readback fails",
+	],
+	[
+		"cleanup",
+		"reports the cleanup failure that overrides a Pod readback failure",
+	],
+])
+	test(`the protected production CLI ${scenario}`, {
 		skip:
 			!fixedRecoveryApp &&
 			"requires the independently checked-out and built App source",
@@ -1843,7 +1855,7 @@ for (const dropProbeResponse of [false, true])
 				target,
 				job,
 				measured,
-				dropProbeResponse,
+				failure,
 			}),
 		};
 		const kube = (args, input) =>
@@ -1873,8 +1885,51 @@ for (const dropProbeResponse of [false, true])
 				[script, "--production-job", jobFile],
 				{ env, timeout: 65_000 },
 			);
-		if (dropProbeResponse) {
-			await assert.rejects(execute(), { code: 1 });
+		const assertDiagnostic = (code) =>
+			assert.rejects(execute(), (error) => {
+				assert.equal(error.code, 1);
+				assert.equal(error.stderr, `${code}\n`);
+				assert.doesNotMatch(
+					error.stdout,
+					/synthetic private|"status":"passed"/u,
+				);
+				return true;
+			});
+		if (failure === "cleanup") {
+			await assertDiagnostic("ACK_TEMPLATE_PREFLIGHT_CLEANUP_ALREADY_EXISTS");
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.preSubmitFailure);
+			assert.equal(attempt.receiverProbe, undefined);
+			assert.equal(attempt.submission, undefined);
+			return;
+		}
+		if (failure === "events") {
+			await assertDiagnostic(
+				"ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_SYNTAX_ERROR",
+			);
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.submission.accepted);
+			assert.equal(attempt.submission.evidence, undefined);
+			assert.equal(attempt.preSubmitFailure, undefined);
+			assert.equal(
+				JSON.parse(
+					kube(["get", "pod", attempt.submission.actual.podName, "-o", "json"]),
+				).metadata.uid,
+				attempt.submission.actual.podUid,
+			);
+			assert.deepEqual(
+				JSON.parse(readFileSync(join(directory, "requests.json"), "utf8")),
+				{
+					accepted: 1,
+					rejected: 1,
+				},
+			);
+			return;
+		}
+		if (failure === "probe") {
+			await assertDiagnostic(
+				"ACK_TEMPLATE_PREFLIGHT_RUNTIME_RECEIVER_PROBE_CONNECTION_ERROR",
+			);
 			const { attempt } = await store.read(measured);
 			const probe = attempt.receiverProbe;
 			assert.match(probe.actual.operationId, /^preflight-foreign-/u);
