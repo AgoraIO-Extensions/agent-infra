@@ -472,6 +472,16 @@ test("a person's task is refused until it is written for the user, replaying the
 		);
 		const day = Date.parse(record.ask.deadline) - Date.parse(record.updatedAt);
 		assert.equal(day, 24 * 3_600_000);
+		// A product name with a short number, a version and an amount with its
+		// unit read as business language.
+		for (const [key, action] of [
+			["human-5318-a", "是否允许升级到 PostgreSQL16"],
+			["human-5318-b", "确认先发布 v0.1.18 再合入 PR #5218"],
+			["human-5318-c", "批准删除 84 个生产 PVC（1680GiB）"],
+		]) {
+			run.state(...open(key, "user", "scope", action, complete));
+			assert.equal(run.blocker(key).ask.action, action);
+		}
 	} finally {
 		run.close();
 	}

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	ASK_ARGS,
 	ASK_FIELDS,
@@ -11,6 +13,10 @@ import {
 	OTHER,
 	OWNER,
 } from "./dev-agents-patrol-harness.mjs";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+// A workaround with quotes, a semicolon and a command substitution.
+const TRICKY = `已查过 "现有授权" 与 'x'；$(touch "$PWNED") 不能替代`;
 
 test("a person's task registered before wait conditions goes back to its owner once a day, never to the user", async () => {
 	const run = harness({
@@ -36,6 +42,7 @@ test("a person's task registered before wait conditions goes back to its owner o
 					action: "确认旧批次可以删除",
 					reason: "irreversible",
 					...ASK_FIELDS,
+					workaround: TRICKY,
 				},
 			}),
 		);
@@ -52,16 +59,21 @@ test("a person's task registered before wait conditions goes back to its owner o
 		for (const { message } of run.codex.queued)
 			assert.match(
 				message,
-				/^巡检：卡点 human-551 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。.*`node scripts\/dev-agents\/state\.mjs blocker open human-551 --agent main --issue 551 --who "user" --action "确认旧批次可以删除" --reason irreversible --recommend "同意" --if-not "这一步一直停着" --workaround "已查过仓库与已有授权，没有可替代的做法" --reversible no`/,
+				/^巡检：卡点 human-551 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。.*`node scripts\/dev-agents\/state\.mjs blocker open human-551 --agent main --issue 551 --who 'user' --action '确认旧批次可以删除' --reason irreversible --recommend '同意' --if-not '这一步一直停着' --workaround '.*' --reversible no`/,
 			);
 		assert.equal(run.blocker("human-551").status, "waiting");
-		// Declared again as the reminder says, it reaches the user once.
-		run.state(
-			...["blocker", "open", "human-551", "--agent", "main", "--issue", "551"],
-			...["--who", "user", "--action", "确认旧批次可以删除"],
-			...["--reason", "irreversible"],
-			...ASK_ARGS,
-		);
+		// Declared again by running the reminder's command as it is: quotes and
+		// `$(` in a value stay literal.
+		const command = /`(node scripts\/dev-agents\/state\.mjs [^`]*)`/.exec(
+			run.codex.queued[0].message,
+		)[1];
+		execFileSync("bash", ["-c", command], {
+			cwd: ROOT,
+			env: { ...run.env, PWNED: join(run.dir, "pwned") },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		assert.equal(run.blocker("human-551").ask.workaround, TRICKY);
+		assert.equal(existsSync(join(run.dir, "pwned")), false);
 		await run.round(new Date(day.getTime() + 25 * HOUR));
 		await run.round(new Date(day.getTime() + 26 * HOUR));
 		assert.deepEqual(run.messages.map(items), [

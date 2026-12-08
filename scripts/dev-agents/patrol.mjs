@@ -412,6 +412,9 @@ function ownerSessions(record, { owners, sessionStatus }) {
 // safe integers (#5344). It cannot be registered again under that key, so its
 // owner resolves it and, still waiting on the PR, registers the canonical key.
 const legacyPullKey = (key) => /^pr-\d+$/.test(key) && !builtinBlocker(key);
+// A value as one shell word: the registration commands the patrol prints are
+// run as they are, so text with quotes, backticks or `$(` stays a literal.
+const shellWord = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
 // The options of a person's task written for the user (ADR-0064).
 const ASK_USAGE = `--who user|<外部方> --action "<一句请求，${ASK_ACTION_MAX} 字以内>" --reason ${Object.keys(ASK_REASONS).join("|")} --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>" --reversible yes|no`;
 
@@ -456,7 +459,7 @@ export function unclassifiedWakeups(
 				text: legacyPullKey(record.key)
 					? legacyPullText(record, issue, resolve)
 					: ask
-						? `巡检：卡点 ${record.key} 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。仍需要人做，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who "${ask.who}" --action "${ask.action}" --reason ${ask.reason} --recommend "${ask.recommend}" --if-not "${ask.ifNot}" --workaround "${ask.workaround}" --reversible ${ask.reversible ? "yes" : "no"}\` 重新登记；已不需要就${resolve}。`
+						? `巡检：卡点 ${record.key} 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。仍需要人做，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who ${shellWord(ask.who)} --action ${shellWord(ask.action)} --reason ${ask.reason} --recommend ${shellWord(ask.recommend)} --if-not ${shellWord(ask.ifNot)} --workaround ${shellWord(ask.workaround)} --reversible ${ask.reversible ? "yes" : "no"}\` 重新登记；已不需要就${resolve}。`
 						: human
 							? `巡检：卡点 ${record.key} 没有按 ADR-0064 写给用户本人（${missing.join("；")}），巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} ${ASK_USAGE}\` 重新登记，编号和细节写进 Issue 评论；不属于就自己处理，${resolve}。`
 							: `巡检：卡点 ${record.key} 没有等待条件，巡检判断不了它何时解除，也不会推送给用户。用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --wait ${WAIT_CONDITIONS.join("|")}\` 补登记（event 加 \`--conclusion "<在等什么>"\`，可加 \`--check-at <带时区的 ISO 时间>\`）；已不需要就${resolve}。`,

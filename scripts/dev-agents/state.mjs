@@ -1015,14 +1015,22 @@ export const ASK_DEADLINE_HOURS = 24;
 const NO_DEADLINE = new Set(["irreversible", "identity"]);
 
 // How much of a request is numbers, hashes or run IDs: the characters of its
-// words (letters, digits and `#_./:-` runs) that contain a digit or are a
-// hexadecimal run of seven or more.
+// words (letters, digits and `#_./:-` runs) that hold a digit, except a
+// version (v0.1.18), an amount with its unit (1680GiB, 30%) and a name with a
+// number of one or two digits (PostgreSQL16, Node24, AC6), which read as
+// business language.
+const ID_EXCEPTIONS = [
+	/^v?\d+(\.\d+)+$/i,
+	/^\d+(\.\d+)?(%|[KMGT]i?B|ms|s|min|h)$/i,
+	/^[A-Za-z]+[-.]?\d{1,2}$/,
+];
 function idShare(text) {
 	const visible = text.replace(/\s+/g, "");
 	if (!visible) return 0;
 	let ids = 0;
 	for (const [word] of text.matchAll(/[A-Za-z0-9#_./:-]+/g))
-		if (/\d/.test(word) || /^[0-9a-f]{7,}$/i.test(word)) ids += word.length;
+		if (/\d/.test(word) && !ID_EXCEPTIONS.some((pattern) => pattern.test(word)))
+			ids += word.length;
 	return ids / visible.length;
 }
 
