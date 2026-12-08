@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   evaluateIssueGate,
   extractPrimaryIssueNumbers,
+  resolveIssueClaimDiagnostics,
   runGate,
 } from "./pr-gates.mjs";
 
@@ -243,6 +244,27 @@ test("valid handoffs replace the claim and stale or malformed handoffs do not", 
   assert.equal((await runGate({ ...fixture, mode: "issue" })).ok, true);
   fixture.pr.body = fixture.pr.body.replace("session-beta", "session-gamma");
   assert.equal((await runGate({ ...fixture, mode: "issue" })).ok, false);
+  // The claim took effect with the handoff that made it; ignored comments do
+  // not move that time.
+  const { current, claimedAt } = resolveIssueClaimDiagnostics(
+    fixture.issue,
+    fixture.comments,
+  );
+  assert.equal(current, "session-beta");
+  assert.equal(claimedAt, "2026-10-03T00:00:00Z");
+  // A provenance claim took effect when the Issue was created.
+  assert.deepEqual(
+    resolveIssueClaimDiagnostics(
+      { ...fixture.issue, created_at: "2026-10-01T00:00:00Z" },
+      [],
+    ).claimedAt,
+    "2026-10-01T00:00:00Z",
+  );
+  assert.equal(
+    resolveIssueClaimDiagnostics({ body: "", created_at: "2026-10-01T00:00:00Z" }, [])
+      .claimedAt,
+    null,
+  );
 });
 
 test("claim comments require valid association and paginate", async () => {
