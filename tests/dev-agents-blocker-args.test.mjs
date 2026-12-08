@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import {
@@ -49,6 +49,28 @@ test("blocker open refuses what it cannot use and writes no blocker", () => {
 				["time-2", "--agent", "main", ...event, "--check-at"],
 				["--issue", "1"],
 				/STATE_OPTION_VALUE_MISSING: --check-at/,
+			],
+			// Read in its own order: a later word is not the missing value.
+			[
+				["time-5", "--agent", "main", ...event, "--check-at"],
+				["--issue", "1", "2026-12-09T10:00:00Z"],
+				/STATE_OPTION_VALUE_MISSING: --check-at/,
+			],
+			// Days and times that do not exist are not moved to others.
+			[
+				["time-6", "--agent", "main", "--issue", "1", ...event],
+				["--check-at", "2027-02-29T10:00:00+08:00"],
+				/STATE_CHECK_AT_INVALID: 2027-02-29T10:00:00\+08:00/,
+			],
+			[
+				["time-7", "--agent", "main", "--issue", "1", ...event],
+				["--check-at", "2026-12-09T24:00:00Z"],
+				/STATE_CHECK_AT_INVALID/,
+			],
+			[
+				["time-8", "--agent", "main", "--issue", "1", ...event],
+				["--check-at", "2026-04-31T10:00:00Z"],
+				/STATE_CHECK_AT_INVALID/,
 			],
 			// A time without its zone would follow the machine's time zone.
 			[
@@ -139,12 +161,18 @@ test("blocker open refuses what it cannot use and writes no blocker", () => {
 		);
 		run.state("blocker", "open", "pr-80", "--agent", "reviewer");
 		run.state("blocker", "open", "disk", "--agent", "main");
+		run.state(
+			...["blocker", "open", "leap-ok", "--agent", "main", "--issue", "1"],
+			...event,
+			...["--check-at", "2028-02-29T10:00:00Z"],
+		);
 		assert.deepEqual(
 			files(run),
 			[
 				...before,
 				"disk.json",
 				"event-ok.json",
+				"leap-ok.json",
 				"p1-ok.json",
 				"pr-80.json",
 			].sort(),
@@ -203,6 +231,86 @@ test("the registration commands the patrol prints name the Issue", async () => {
 			finding?.text ?? "",
 			/`state\.mjs blocker open deploy-production --agent releaser --issue <派单 Issue>`/,
 		);
+	} finally {
+		run.close();
+	}
+});
+
+// #5344 is about `blocker open`; the other commands keep their parsing.
+test("the stricter parsing applies to blocker open only", () => {
+	const run = harness();
+	try {
+		run.state("set", "80", "pr=#81");
+		assert.equal(JSON.parse(run.state("show", "080")).state.pr, "#81");
+		run.state("blocker", "open", "disk", "--agent", "main");
+		run.state(
+			"blocker",
+			"update",
+			"disk",
+			"located",
+			"--conclusion",
+			"-- urgent",
+		);
+		assert.equal(run.blocker("disk").conclusion, "-- urgent");
+		// A value starting with dashes is still a value in blocker open.
+		run.state(
+			...["blocker", "open", "dash-ok", "--agent", "main", "--issue", "1"],
+			...["--wait", "event", "--conclusion", "-- 生产样本"],
+		);
+		assert.equal(run.blocker("dash-ok").conclusion, "-- 生产样本");
+	} finally {
+		run.close();
+	}
+});
+
+// An older state.mjs stored `pr-080`; the owner is told a command that works.
+test("an old non-canonical PR blocker gets a migration its owner can run", async () => {
+	const run = harness({ sessions: { [OWNER]: { mtimeMs: Date.now() } } });
+	try {
+		run.state("own", "801", "--session", OWNER);
+		const now = new Date();
+		mkdirSync(join(run.dir, "blockers"), { recursive: true });
+		writeFileSync(
+			join(run.dir, "blockers", "pr-080.json"),
+			JSON.stringify({
+				key: "pr-080",
+				kind: "pr",
+				status: "investigating",
+				investigator: "reviewer",
+				claimedAt: now.toISOString(),
+				updatedAt: now.toISOString(),
+				waiting: [801],
+			}),
+		);
+		await run.round(now);
+		const text = run.codex.queued.find((item) =>
+			item.message.includes("pr-080"),
+		)?.message;
+		assert.match(text ?? "", /旧版登记的非规范 PR key/);
+		const commands = [
+			...(text ?? "").matchAll(
+				/`node scripts\/dev-agents\/state\.mjs ([^`]+)`|`state\.mjs ([^`]+)`/g,
+			),
+		].map((match) => match[1] ?? match[2]);
+		const update = commands.find((item) =>
+			item.startsWith("blocker update pr-080 resolved"),
+		);
+		const open = commands.find((item) =>
+			item.startsWith("blocker open pr-80 "),
+		);
+		assert.ok(update && open, text);
+		// Both commands run as printed, with the placeholders filled in.
+		run.state(
+			...update
+				.replace('"<结果>"', "已改登记 pr-80")
+				.replace(/ --conclusion .*$/, "")
+				.split(" "),
+			"--conclusion",
+			"已改登记 pr-80",
+		);
+		assert.equal(run.blocker("pr-080").status, "resolved");
+		run.state(...open.replace("<name>", "reviewer").split(" "));
+		assert.deepEqual(run.blocker("pr-80").waiting, [801]);
 	} finally {
 		run.close();
 	}

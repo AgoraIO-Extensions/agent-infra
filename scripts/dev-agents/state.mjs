@@ -77,6 +77,15 @@ export function positiveNumber(text) {
 const NUMBER_HELP = `十进制正整数，不带前导零，最大 ${Number.MAX_SAFE_INTEGER}`;
 
 function issueNumber(value) {
+	const number = Number(String(value).replace(/^#/, ""));
+	if (!Number.isSafeInteger(number) || number < 1)
+		throw new Error(`STATE_ISSUE_INVALID: ${value}`);
+	return number;
+}
+
+// The Issue a blocker registration names: only a decimal positive safe
+// integer, so `1e3` or a number past 2^53 is not stored as another Issue.
+function blockerIssue(value) {
 	const number = positiveNumber(String(value).replace(/^#/, ""));
 	if (number === null)
 		throw new Error(
@@ -467,7 +476,31 @@ export const CHECK_HOURS = 24;
 // --check-at takes an ISO 8601 date and time with its zone, so the time
 // does not depend on the machine's time zone.
 const ISO_WITH_ZONE =
-	/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+	/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+// validCheckAt() accepts only a real calendar date and time with its zone:
+// Date.parse() would move 2027-02-29 to March 1st.
+export function validCheckAt(text) {
+	const match = ISO_WITH_ZONE.exec(String(text ?? ""));
+	if (!match) return false;
+	const [year, month, day, hour, minute, second] = match
+		.slice(1, 7)
+		.map((part) => Number(part ?? 0));
+	const date = new Date(Date.UTC(year, month - 1, day));
+	const zone =
+		match[7] === "Z" ? [0, 0] : match[7].slice(1).split(":").map(Number);
+	return (
+		date.getUTCFullYear() === year &&
+		date.getUTCMonth() === month - 1 &&
+		date.getUTCDate() === day &&
+		hour <= 23 &&
+		minute <= 59 &&
+		second <= 59 &&
+		zone[0] <= 14 &&
+		zone[1] <= 59 &&
+		Number.isFinite(Date.parse(text))
+	);
+}
+
 const CHECK_AT_HELP =
 	"带时区的 ISO 8601 时间，例如 2026-12-09T02:00:00Z 或 2026-12-09T10:00:00+08:00";
 const WAIT_HELP = `--wait ${WAIT_CONDITIONS.join("|")}（pr 只指本仓库的 PR，其他仓库的 PR 用 event；event 用 --conclusion 写明在等什么，可加 --check-at <带时区的 ISO 时间>）`;
@@ -534,7 +567,7 @@ function blockerCondition(key, { task, wait, conclusion, checkAt, dir }) {
 	if (checkAt === undefined) return condition;
 	if (!TIMED_WAITS.has(condition?.kind))
 		reject("STATE_CHECK_AT_UNUSED", "只有人工事项和 event 带 --check-at");
-	if (!ISO_WITH_ZONE.test(checkAt) || !Number.isFinite(Date.parse(checkAt)))
+	if (!validCheckAt(checkAt))
 		reject("STATE_CHECK_AT_INVALID", `${checkAt} 不是${CHECK_AT_HELP}`);
 	return condition;
 }
@@ -565,7 +598,7 @@ export function openBlocker(
 		throw new Error(
 			`STATE_ISSUE_REQUIRED: ${key} 需要 --issue <n>：巡检按这个 Issue 找到负责会话；只有 pr-<n>、deploy-<目标>、disk、github 可以不带`,
 		);
-	if (issue !== undefined) issueNumber(issue);
+	if (issue !== undefined) blockerIssue(issue);
 	// A person's task must say who does what and why no Agent can (ADR-0062);
 	// anything else stays with the main session.
 	const task = key.startsWith("human-") ? validAsk(ask) : null;
@@ -606,7 +639,7 @@ export function openBlocker(
 		: {};
 	return withLock(dir, `blocker-${key}`, () => {
 		const record = readJson(path, null);
-		const waiter = issue ? issueNumber(issue) : null;
+		const waiter = issue ? blockerIssue(issue) : null;
 		if (
 			record &&
 			record.status !== "resolved" &&
@@ -879,31 +912,68 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs blocker list
   state.mjs notify <issue> <text> [--from <本会话 ID>]        把消息交给该 Issue 的负责会话（代替会话间消息工具；默认取 CODEX_THREAD_ID）`;
 
-// option() takes the value of `--name`. An option given twice or without a
-// value is refused: the first one would otherwise win silently, or the next
-// option would be taken as the value.
 function option(args, name) {
 	const index = args.indexOf(name);
 	if (index === -1) return undefined;
-	if (args.indexOf(name, index + 1) !== -1)
-		throw new Error(
-			name === "--wait"
-				? `STATE_OPTION_REPEATED: --wait 只能写一次，每次登记只声明一个等待条件：${WAIT_HELP}`
-				: `STATE_OPTION_REPEATED: ${name} 只能写一次`,
-		);
 	const value = args[index + 1];
-	if (value === undefined || value.startsWith("--"))
-		throw new Error(
-			name === "--check-at"
-				? `STATE_OPTION_VALUE_MISSING: --check-at 缺少值，写${CHECK_AT_HELP}`
-				: `STATE_OPTION_VALUE_MISSING: ${name} 缺少值`,
-		);
 	args.splice(index, 2);
 	return value;
 }
 
+const VALUE_OPTIONS = [
+	"--agent",
+	"--session",
+	"--cwd",
+	"--issue",
+	"--conclusion",
+	"--who",
+	"--action",
+	"--reason",
+	"--from",
+	"--wait",
+	"--check-at",
+];
+
+// checkBlockerOpenOptions() reads a `blocker open` command line in its own
+// order (#5344): an option given twice, or followed by nothing or by another
+// option, is refused, since the first one would otherwise win silently or a
+// later word would be taken as the value. Other commands keep their parsing.
+function checkBlockerOpenOptions(argv) {
+	const seen = new Set();
+	for (let index = 0; index < argv.length; index += 1) {
+		const name = argv[index];
+		if (!VALUE_OPTIONS.includes(name)) continue;
+		if (seen.has(name))
+			throw new Error(
+				name === "--wait"
+					? `STATE_OPTION_REPEATED: --wait 只能写一次，每次登记只声明一个等待条件：${WAIT_HELP}`
+					: `STATE_OPTION_REPEATED: ${name} 只能写一次`,
+			);
+		seen.add(name);
+		const value = argv[index + 1];
+		if (
+			value === undefined ||
+			VALUE_OPTIONS.includes(value) ||
+			value === "--force"
+		)
+			throw new Error(
+				name === "--check-at"
+					? `STATE_OPTION_VALUE_MISSING: --check-at 缺少值，写${CHECK_AT_HELP}`
+					: `STATE_OPTION_VALUE_MISSING: ${name} 缺少值`,
+			);
+		index += 1;
+	}
+}
+
 export function main(argv = process.argv.slice(2), out = console.log) {
 	const args = [...argv];
+	const positional = argv.filter(
+		(value, index) =>
+			!VALUE_OPTIONS.includes(value) &&
+			!VALUE_OPTIONS.includes(argv[index - 1]),
+	);
+	if (positional[0] === "blocker" && positional[1] === "open")
+		checkBlockerOpenOptions(argv);
 	const agent = option(args, "--agent");
 	const session = option(args, "--session");
 	const cwd = option(args, "--cwd");

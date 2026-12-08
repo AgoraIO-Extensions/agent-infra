@@ -48,6 +48,7 @@ import {
 	IDLE_SESSION_HOURS,
 	listBlockers,
 	markBlocked,
+	positiveNumber,
 	readOwners,
 	reconcileOwners,
 	sessionBlocked,
@@ -283,6 +284,21 @@ function ownerSessions(record, { owners, sessionStatus }) {
 // unclassifiedWakeups() asks, once a day, the owner of each blocker the patrol
 // cannot check to declare it again: an older person's task without who, what
 // and why, or a blocker without a wait condition.
+// A `pr-<n>` key an older state.mjs accepted with a leading zero or past the
+// safe integers (#5344). It cannot be registered again under that key, so its
+// owner resolves it and, still waiting on the PR, registers the canonical key.
+const legacyPullKey = (key) => /^pr-\d+$/.test(key) && !builtinBlocker(key);
+
+function legacyPullText(record, issue, resolve) {
+	const number = positiveNumber(record.key.slice(3).replace(/^0+(?=\d)/, ""));
+	const canonical = number === null ? null : `pr-${number}`;
+	return `巡检：卡点 ${record.key} 是旧版登记的非规范 PR key，现在不能再按这个 key 登记，巡检也不按它判断。${resolve}；${
+		canonical
+			? `仍在等 PR #${number}，就改登记规范 key：\`node scripts/dev-agents/state.mjs blocker open ${canonical} --agent <name> --issue ${issue}\``
+			: "编号超出安全整数，不是本仓库的 PR；仍在等其他仓库的 PR 时登记 `--wait event`"
+	}。`;
+}
+
 export function unclassifiedWakeups(
 	records,
 	{ owners, sessionStatus, woken = {}, now },
@@ -300,9 +316,11 @@ export function unclassifiedWakeups(
 				session,
 				key: record.key,
 				issues: record.waiting ?? [],
-				text: record.key.startsWith("human-")
-					? `巡检：卡点 ${record.key} 没有写明谁、做什么、为什么只能由人做，巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}\` 重新登记；不属于就自己处理，${resolve}。`
-					: `巡检：卡点 ${record.key} 没有等待条件，巡检判断不了它何时解除，也不会推送给用户。用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --wait ${WAIT_CONDITIONS.join("|")}\` 补登记（event 加 \`--conclusion "<在等什么>"\`，可加 \`--check-at <带时区的 ISO 时间>\`）；已不需要就${resolve}。`,
+				text: legacyPullKey(record.key)
+					? legacyPullText(record, issue, resolve)
+					: record.key.startsWith("human-")
+						? `巡检：卡点 ${record.key} 没有写明谁、做什么、为什么只能由人做，巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}\` 重新登记；不属于就自己处理，${resolve}。`
+						: `巡检：卡点 ${record.key} 没有等待条件，巡检判断不了它何时解除，也不会推送给用户。用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --wait ${WAIT_CONDITIONS.join("|")}\` 补登记（event 加 \`--conclusion "<在等什么>"\`，可加 \`--check-at <带时区的 ISO 时间>\`）；已不需要就${resolve}。`,
 			});
 		}
 	}
