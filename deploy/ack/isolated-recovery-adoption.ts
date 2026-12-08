@@ -172,7 +172,7 @@ export async function recoverOriginalCodex({
 	previous: Inventory;
 	get: Get;
 	kubectl: Parameters<typeof publishRuntimeInputs>[3];
-	helm: (dryRun: boolean, values: string, expectedHash?: string) => Resource | Promise<Resource>;
+	helm: (dryRun: boolean, values: string, expectedHash?: string, frozenConfiguration?: Record<Component, string>) => Resource | Promise<Resource>;
 	render: (values: string) => string;
 	preparationRun: PreparationRun;
 	reportPreparation: (proof: RecoveryPreparationProof) => void;
@@ -416,7 +416,7 @@ export async function recoverOriginalCodex({
 		publicationFile, targetFile: baseFiles.trustedTrialTarget, templateImages: baseFiles.templateImages,
 		assertExecutor: approved => assert.equal(approved, executorSource), readCandidate,
 	});
-	const prepared = await helm(true, encoded);
+	const prepared = await helm(true, encoded, undefined, operation === "plan" ? frozen?.configurationSecrets : undefined);
 	assert(prepared.name === release && prepared.namespace === recoveryNamespace && prepared.version === baselineRevision + 1);
 	const proposed = checkManifest(prepared.manifest);
 	if (frozen) assert.deepEqual(configurationNames(proposed), frozen.configurationSecrets, "ACK_4405_ADOPTION_PREPARATION_DRIFT");

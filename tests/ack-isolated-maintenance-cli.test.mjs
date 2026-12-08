@@ -87,6 +87,38 @@ test("the direct Node 24 maintenance CLI reaches recovery planning and fails clo
 	);
 });
 
+test("the recovery plan requires named history GET and an absent immediate successor", (t) => {
+	for (const [history, revision, error] of [
+		["denied", 30, "MAINTENANCE_FAILED"],
+		["successor-denied", 31, "HELM_SUCCESSOR_UNAVAILABLE"],
+		["successor-present", 31, "HELM_SUCCESSOR_PRESENT"],
+	]) {
+		const result = runCli(t, "isolated-maintenance.ts", [], {
+			ACK_4405_COMMAND: "plan-codex-recovery",
+			FIXTURE_HISTORY: history,
+		});
+		assert.equal(result.status, 1);
+		assert.equal(result.stdout, "");
+		assert.equal(result.stderr, `ACK_4405_${error}\n`);
+		const calls = result.calls();
+		assert.deepEqual(calls.at(-1), [
+			"kubectl",
+			"get",
+			"secret",
+			`sh.helm.release.v1.ack4519-d215.v${revision}`,
+			"-o",
+			revision === 30 ? "json" : "name",
+		]);
+		assert.ok(
+			calls.every(([command, verb]) =>
+				command === "kubectl"
+					? verb === "get"
+					: command === "gh" && verb === "api",
+			),
+		);
+	}
+});
+
 test("the direct Node 24 maintenance CLI reaches core-drain and rejects malformed supply", (t) => {
 	const result = runCli(t, "isolated-maintenance.ts", [], {
 		ACK_4405_COMMAND: "plan-core-drain",
