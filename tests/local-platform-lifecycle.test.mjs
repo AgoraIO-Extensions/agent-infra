@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import {
 	chmod,
 	mkdir,
@@ -90,14 +90,20 @@ const FIXTURE_COMMANDS = [
 	"native-metadata-port-forward-supervisor",
 	"native-metadata-proxy.mjs",
 ];
+// The only platform.sh command that starts them. Groups are recorded only
+// after it, so a PID file changed while a read-only command such as `status`
+// runs is never taken for a launch (#5458).
+const LAUNCH_COMMAND = "up";
 
 // Every process with its group, start time and command line, or null when
 // `ps` cannot be run or fails, so a failed query never reads as "exited".
+// Start times are read in UTC: `lstart` carries no zone, so a local time in
+// the hour repeated when daylight saving time ends would be ambiguous (#5458).
 function processTable() {
 	const result = spawnSync(
 		"ps",
 		["-A", "-o", "pid=", "-o", "pgid=", "-o", "lstart=", "-o", "command="],
-		{ encoding: "utf8", env: { ...process.env, LC_ALL: "C" } },
+		{ encoding: "utf8", env: { ...process.env, LC_ALL: "C", TZ: "UTC" } },
 	);
 	if (result.error || result.status !== 0) return null;
 	const rows = [];
@@ -117,15 +123,14 @@ function processTable() {
 	return rows.length > 0 ? rows : null;
 }
 
-// recordStarted() adds to `records` each process group a platform.sh command
+// recordStarted() adds to `records` each process group a platform.sh `up`
 // started: a PID file the command wrote (absent from, or changed since,
 // `before`, the PID files read just before the command began at
 // `before.since`) that names a group leader running one of the fixture's
 // commands and started no earlier than the command (ps start times have whole
-// seconds). A PID file changed before the command, as before a read-only
-// `status`, is not a launch. A group is known by its leader's PID and start
-// time, and by the members seen while that leader ran, so a reused PID is
-// never taken for it.
+// seconds and are read in UTC). A PID file changed before the command is not
+// a launch. A group is known by its leader's PID and start time, and by the
+// members seen while that leader ran, so a reused PID is never taken for it.
 function recordStarted(directory, records, before, table = processTable) {
 	const rows = table() ?? table();
 	if (!rows) throw new Error("fixture 记录后台进程失败：进程查询失败");
@@ -141,7 +146,7 @@ function recordStarted(directory, records, before, table = processTable) {
 		const leader = rows.find((row) => row.pid === pid);
 		if (
 			leader?.pgid === pid &&
-			Date.parse(leader.started) >= second &&
+			Date.parse(`${leader.started} UTC`) >= second &&
 			FIXTURE_COMMANDS.some((marker) => leader.command.includes(marker))
 		)
 			records.push({ pgid: pid, started: leader.started, members: [] });
@@ -177,8 +182,10 @@ function groupState(rows, record) {
 }
 
 // stopFixtureProcesses() ends the process groups this fixture recorded and
-// waits until they are gone, then removes the PID files that named them and
-// forgets them, so a retry does not signal a group ID that may be reused. A
+// waits until they are gone, then removes the PID files that named them (a
+// file whose group ended but whose ID names a live process again is reported
+// and kept) and forgets them, so a retry does not signal a group ID that may
+// be reused. A
 // group whose ID now names another group, a PID file naming a live process the
 // fixture did not start, a signal that fails or a process query that fails is
 // reported, nothing is signalled for it, and its PID file is kept.
@@ -237,13 +244,18 @@ async function stopFixtureProcesses(
 	}
 	const rows = table();
 	for (const { file, pid } of pidFiles(directory)) {
-		if (pid !== null && ended.has(pid)) {
-			await rm(file, { force: true });
+		// A group still recorded and not ended was reported above; its file is
+		// kept for a retry.
+		if (
+			pid !== null &&
+			!ended.has(pid) &&
+			records.some((record) => record.pgid === pid)
+		)
 			continue;
-		}
-		if (pid !== null && records.some((record) => record.pgid === pid)) continue;
-		// Not a group this fixture started. Another process's command line may
-		// carry credentials: only the file and the PID are reported.
+		// Not a group this fixture started, or one that ended and whose ID may
+		// have been handed out again while another group was cleaned (#5458).
+		// Another process's command line may carry credentials: only the file
+		// and the PID are reported.
 		if (!rows) problems.push(`${file}: 进程查询失败，PID 文件保留`);
 		else if (
 			pid !== null &&
@@ -276,21 +288,21 @@ function nativeMetadataEnv(f) {
 
 // A detached process outside the fixture whose command line looks like the
 // fixture's proxy for the same port, and which records each signal it gets.
+const impostorArgs = (f, signals) => [
+	"-e",
+	`const fs=require('node:fs');for(const s of ['SIGTERM','SIGINT','SIGHUP'])process.on(s,()=>fs.appendFileSync(${JSON.stringify(signals)},s+'\\n'));setInterval(()=>{},1000)`,
+	"native-metadata-proxy.mjs",
+	String(f.forwardPort),
+	"--token=secret-value",
+];
+
 async function impostor(f) {
 	const signals = join(f.directory, "impostor-signals");
 	await writeFile(signals, "");
-	const script = `const fs=require('node:fs');for(const s of ['SIGTERM','SIGINT','SIGHUP'])process.on(s,()=>fs.appendFileSync(${JSON.stringify(signals)},s+'\\n'));setInterval(()=>{},1000)`;
-	const child = spawn(
-		process.execPath,
-		[
-			"-e",
-			script,
-			"native-metadata-proxy.mjs",
-			String(f.forwardPort),
-			"--token=secret-value",
-		],
-		{ detached: true, stdio: "ignore" },
-	);
+	const child = spawn(process.execPath, impostorArgs(f, signals), {
+		detached: true,
+		stdio: "ignore",
+	});
 	child.unref();
 	await new Promise((resolve) => setTimeout(resolve, 300));
 	return {
@@ -303,6 +315,43 @@ async function impostor(f) {
 			const exited = once(child, "exit");
 			child.kill("SIGKILL");
 			await exited;
+		},
+	};
+}
+
+// The same impostor, started by `helm status` while platform.sh `status` runs
+// (FAKE_HELM_STATUS_HOOK), which also points `pidFile` at it: a PID file
+// changed during a read-only command by a group that started in that window.
+async function impostorDuringStatus(f, pidFile) {
+	const signals = join(f.directory, "status-impostor-signals");
+	const hook = join(f.directory, "status-impostor.cjs");
+	await writeFile(signals, "");
+	await writeFile(
+		hook,
+		`const { spawn } = require("node:child_process");
+const child = spawn(process.execPath, ${JSON.stringify(impostorArgs(f, signals))}, { detached: true, stdio: "ignore" });
+child.unref();
+require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+`,
+	);
+	const pid = async () => Number(await readFile(pidFile, "utf8"));
+	return {
+		env: { FAKE_HELM_STATUS_HOOK: hook },
+		pid,
+		signals: () => readFile(signals, "utf8"),
+		// Its PID is only signalled while the process table shows this
+		// impostor's own command line under it.
+		end: async () => {
+			const target = await pid().catch(() => null);
+			const ours = (rows) =>
+				rows?.some(
+					(row) => row.pid === target && row.command.includes(signals),
+				);
+			if (!target || !ours(processTable())) return;
+			process.kill(target, "SIGKILL");
+			for (let tries = 0; tries < 100 && ours(processTable()); tries += 1)
+				await new Promise((resolve) => setTimeout(resolve, 50));
 		},
 	};
 }
@@ -383,6 +432,59 @@ test("fixture cleanup ends the groups it started and signals nothing else", asyn
 	}
 });
 
+test("fixture cleanup takes no group from a PID file changed while a read-only command runs", async () => {
+	const f = await fixture();
+	const env = nativeMetadataEnv(f);
+	const state = join(env.PLATFORM_LOCAL_STATE_DIRECTORY, "agent-infra-verify");
+	const proxyFile = join(state, "native-metadata-worker-proxy.pid");
+	const other = await impostorDuringStatus(f, proxyFile);
+	try {
+		const up = run("up", env);
+		assert.equal(
+			up.status,
+			0,
+			`${up.stderr}\n${await readFile(f.log, "utf8")}`,
+		);
+		const started = f.started().map((record) => record.pgid);
+		assert.equal(started.length, 2);
+		// While `status` runs, a group outside the fixture starts and the
+		// proxy's PID file is pointed at it.
+		const status = run("status", { ...env, ...other.env });
+		const foreign = await other.pid();
+		assert.ok(
+			!started.includes(foreign),
+			`status did not start the impostor: ${status.stderr}`,
+		);
+		assert.deepEqual(
+			f
+				.started()
+				.map((record) => record.pgid)
+				.sort(),
+			[...started].sort(),
+			"status records nothing",
+		);
+		const sent = [];
+		await assert.rejects(
+			f.close({
+				kill: (pid, signal) => {
+					sent.push(pid);
+					return process.kill(pid, signal);
+				},
+			}),
+			new RegExp(`进程 ${foreign} 不是本 fixture 启动的，未发信号`),
+		);
+		assert.deepEqual([...sent].sort(), started.map((pgid) => -pgid).sort());
+		for (const pgid of started)
+			assert.equal(groupGone(pgid), true, `group ${pgid}`);
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		assert.equal(await other.signals(), "");
+		assert.equal(await other.pid(), foreign);
+	} finally {
+		await other.end();
+		await f.close();
+	}
+});
+
 test("fixture cleanup keeps PID files when it cannot confirm a group has exited", async () => {
 	const f = await fixture();
 	const env = nativeMetadataEnv(f);
@@ -454,12 +556,16 @@ test("fixture cleanup signals no group whose ID may now name another group", asy
 			.map((record) => record.pgid)
 			.find((pgid) => pgid !== proxy);
 		const sent = [];
-		const record = (refuse) => (pid, signal) => {
-			sent.push(pid);
-			if (pid === refuse)
-				throw Object.assign(new Error("not permitted"), { code: "EPERM" });
-			return process.kill(pid, signal);
-		};
+		// A target this step must not signal is only recorded, so a cleanup
+		// that regressed cannot reach an unrelated group before the assertion.
+		const record =
+			({ refuse = null, real = [] }) =>
+			(pid, signal) => {
+				sent.push(pid);
+				if (pid === refuse)
+					throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+				return real.includes(pid) ? process.kill(pid, signal) : true;
+			};
 		// The proxy's leader is missing from the process list and its group has
 		// a member never seen in it: it is not taken for the fixture's group.
 		const stranger = (rows) => [
@@ -472,7 +578,7 @@ test("fixture cleanup signals no group whose ID may now name another group", asy
 					const rows = processTable();
 					return rows && stranger(rows);
 				},
-				kill: record(-forward),
+				kill: record({ refuse: -forward }),
 			}),
 			new RegExp(`进程组 ${proxy} 已不是本 fixture 启动的进程组，未发信号`),
 		);
@@ -480,7 +586,10 @@ test("fixture cleanup signals no group whose ID may now name another group", asy
 		assert.equal(groupGone(proxy), false);
 		// The proxy's group ends; the forward's signal fails, so close() fails.
 		sent.length = 0;
-		await assert.rejects(f.close({ kill: record(-forward) }), /EPERM/);
+		await assert.rejects(
+			f.close({ kill: record({ refuse: -forward, real: [-proxy] }) }),
+			/EPERM/,
+		);
 		assert.deepEqual([...sent].sort(), [-proxy, -forward].sort());
 		assert.equal(groupGone(proxy), true);
 		await assert.rejects(readFile(proxyFile), { code: "ENOENT" });
@@ -492,12 +601,124 @@ test("fixture cleanup signals no group whose ID may now name another group", asy
 				const rows = processTable();
 				return rows && stranger(rows);
 			},
-			kill: record(null),
+			kill: record({ real: [-forward] }),
 		});
 		assert.deepEqual(sent, [-forward]);
 		assert.equal(groupGone(forward), true);
 	} finally {
 		await f.close();
+	}
+});
+
+test("fixture cleanup keeps the PID file of an ended group whose ID names a process again", async () => {
+	const f = await fixture();
+	const env = nativeMetadataEnv(f);
+	const state = join(env.PLATFORM_LOCAL_STATE_DIRECTORY, "agent-infra-verify");
+	const proxyFile = join(state, "native-metadata-worker-proxy.pid");
+	const forwardFile = join(state, "native-metadata-worker-port-forward.pid");
+	try {
+		const up = run("up", env);
+		assert.equal(
+			up.status,
+			0,
+			`${up.stderr}\n${await readFile(f.log, "utf8")}`,
+		);
+		const proxy = Number(await readFile(proxyFile, "utf8"));
+		const started = f.started().map((record) => record.pgid);
+		// Once the proxy's group is seen gone, every later process query shows
+		// its ID taken by an unrelated process.
+		let signalled = false;
+		let reused = false;
+		const table = () => {
+			const rows = processTable();
+			if (!rows) return rows;
+			if (reused)
+				return [
+					...rows,
+					{
+						pid: proxy,
+						pgid: proxy,
+						started: "Thu Jan 1 00:00:00 2026",
+						command: "unrelated",
+					},
+				];
+			if (signalled && !rows.some((row) => row.pgid === proxy)) reused = true;
+			return rows;
+		};
+		const sent = [];
+		await assert.rejects(
+			f.close({
+				table,
+				// Each group the fixture started gets one real signal; anything
+				// else, and the proxy's ID once it may name another process, is
+				// only recorded.
+				kill: (pid, signal) => {
+					sent.push(pid);
+					const real =
+						started.includes(-pid) &&
+						sent.filter((target) => target === pid).length === 1 &&
+						!(pid === -proxy && reused);
+					if (pid === -proxy) signalled = true;
+					return real ? process.kill(pid, signal) : true;
+				},
+			}),
+			new RegExp(`进程 ${proxy} 不是本 fixture 启动的，未发信号`),
+		);
+		assert.ok(reused, "the proxy's group was seen gone");
+		assert.deepEqual([...sent].sort(), started.map((pgid) => -pgid).sort());
+		for (const pgid of started) assert.equal(groupGone(pgid), true);
+		// The ended proxy group's file is kept; the forward's is gone.
+		assert.equal(Number(await readFile(proxyFile, "utf8")), proxy);
+		await assert.rejects(readFile(forwardFile), { code: "ENOENT" });
+	} finally {
+		await f.close();
+	}
+});
+
+test("fixture cleanup records and ends a group started in the hour repeated when daylight saving time ends", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "lifecycle-dst-"));
+	const bin = join(directory, "bin");
+	const exited = join(directory, "exited");
+	const pidFile = join(directory, "native-metadata-worker-proxy.pid");
+	const pid = 2 ** 22 + 11;
+	// A ps that prints its start time in the zone it is given: 06:30:01 UTC on
+	// 2026-11-01 is 01:30:01 EST, the second 01:30 in America/New_York that day.
+	await mkdir(bin);
+	await executable(
+		bin,
+		"ps",
+		`
+if [[ "\${TZ:-}" == UTC ]]; then at="Sun Nov  1 06:30:01 2026"; else at="Sun Nov  1 01:30:01 2026"; fi
+printf '1 1 %s init\\n' "$at"
+[[ -e ${JSON.stringify(exited)} ]] || printf '%s %s %s %s\\n' ${pid} ${pid} "$at" "node deploy/local/native-metadata-proxy.mjs"`,
+	);
+	const saved = { PATH: process.env.PATH, TZ: process.env.TZ };
+	try {
+		process.env.PATH = `${bin}:${process.env.PATH}`;
+		process.env.TZ = "America/New_York";
+		const before = { since: Date.UTC(2026, 10, 1, 6, 30, 0), files: [] };
+		await writeFile(pidFile, String(pid));
+		const records = [];
+		recordStarted(directory, records, before);
+		assert.deepEqual(
+			records.map((record) => record.pgid),
+			[pid],
+		);
+		const sent = [];
+		await stopFixtureProcesses(directory, records, {
+			kill: (target) => {
+				sent.push(target);
+				return writeFileSync(exited, "");
+			},
+		});
+		assert.deepEqual(sent, [-pid]);
+		assert.deepEqual(records, []);
+		await assert.rejects(readFile(pidFile), { code: "ENOENT" });
+	} finally {
+		for (const [name, value] of Object.entries(saved))
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		await rm(directory, { recursive: true, force: true });
 	}
 });
 
@@ -678,6 +899,9 @@ fi`,
 		"helm",
 		`
 printf 'helm %s\\n' "$*" >> "$COMMAND_LOG"
+if [[ "$*" == *" status "* && -n "\${FAKE_HELM_STATUS_HOOK:-}" ]]; then
+  "$REAL_NODE" "$FAKE_HELM_STATUS_HOOK"
+fi
 if [[ "$*" == *" template "* ]]; then
   cat <<YAML
 apiVersion: apps/v1
@@ -909,9 +1133,8 @@ fi`,
 		nativeMetadataRecord,
 		manifest,
 		directory,
-		// The PID files before a platform.sh command, and when it began; run()
-		// passes them to record() after the command, which records the groups
-		// the command started.
+		// The PID files before `up`, and when it began; run() passes them to
+		// record() after `up`, which records the groups it started.
 		snapshot: () => ({ since: Date.now(), files: pidFiles(localState) }),
 		record: (before) => recordStarted(localState, records, before),
 		started: () => records.map((record) => ({ ...record })),
@@ -942,7 +1165,10 @@ function fileExchangeEnv(f, overrides = {}) {
 }
 
 function run(command, env, args = []) {
-	const f = fixtures.get(env?.PLATFORM_LOCAL_STATE_DIRECTORY);
+	const f =
+		command === LAUNCH_COMMAND
+			? fixtures.get(env?.PLATFORM_LOCAL_STATE_DIRECTORY)
+			: undefined;
 	const before = f?.snapshot();
 	const result = spawnSync("bash", [script, command, ...args], {
 		cwd: process.cwd(),
