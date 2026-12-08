@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agents-anywhere.componentName" (dict "root" . "component" "api") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agents-anywhere.componentLabels" (dict "root" . "component" "api") | nindent 4 }}
+  annotations:
+    {{- with .Values.service.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- if .Values.kongIngress.enabled }}
+    # Legacy KongIngress binding: on this KIC generation proxy timeouts are
+    # only honoured through the override, not through Service annotations.
+    konghq.com/override: {{ include "agents-anywhere.componentName" (dict "root" . "component" "kong") }}
+    {{- end }}
+    # Modern KIC equivalents; inert on the legacy controller.
+    konghq.com/connect-timeout: {{ .Values.kongIngress.connectTimeout | quote }}
+    konghq.com/read-timeout: {{ .Values.kongIngress.readTimeout | quote }}
+    konghq.com/write-timeout: {{ .Values.kongIngress.writeTimeout | quote }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "agents-anywhere.selectorLabels" (dict "root" . "component" "api") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP

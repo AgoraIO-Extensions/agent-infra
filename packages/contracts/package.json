@@ -53,6 +53,7 @@
 		"./openapi/runtime-host.v5": "./artifacts/openapi/runtime-host.v5.openapi.json",
 		"./json-schema/runtime.v2": "./artifacts/json-schema/runtime.v2.schema.json",
 		"./json-schema/runtime-readiness.v1": "./artifacts/json-schema/runtime-readiness.v1.schema.json",
+		"./json-schema/runtime-readiness.v2": "./artifacts/json-schema/runtime-readiness.v2.schema.json",
 		"./json-schema/runtime-configuration.v3": "./artifacts/json-schema/runtime-configuration.v3.schema.json",
 		"./json-schema/runtime.v4": "./artifacts/json-schema/runtime.v4.schema.json",
 		"./json-schema/runtime.v5": "./artifacts/json-schema/runtime.v5.schema.json",
@@ -70,6 +71,7 @@
 		"./openapi/runtime-host.v1": "./artifacts/openapi/runtime-host.v1.openapi.json",
 		"./openapi/runtime-host.v2": "./artifacts/openapi/runtime-host.v2.openapi.json",
 		"./openapi/runtime-readiness.v1": "./artifacts/openapi/runtime-readiness.v1.openapi.json",
+		"./openapi/runtime-readiness.v2": "./artifacts/openapi/runtime-readiness.v2.openapi.json",
 		"./workload": {
 			"types": "./dist/workload/index.d.mts",
 			"import": "./dist/workload/index.mjs"

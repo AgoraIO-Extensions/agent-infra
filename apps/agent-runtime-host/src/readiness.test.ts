@@ -10,6 +10,7 @@ import type {
 import {
 	createExecutionGrantVerifier,
 	createWorkloadReadinessVerifierV1,
+	createWorkloadReadinessVerifierV2,
 	FakeRuntimeDriver,
 	FileRuntimeStore,
 	RuntimeHost,
@@ -92,6 +93,38 @@ function request(
 		},
 	};
 }
+function requestV2(overrideClaims: Record<string, unknown> = {}) {
+	const fields = {
+		schemaVersion: 2,
+		...binding,
+		requestId: "request-v2",
+		traceId: "trace-v2",
+	};
+	const issuedAt = Date.now();
+	const prefix = [
+		{ alg: "EdDSA", kid: "key-a", typ: "workload-readiness+jws" },
+		{
+			...fields,
+			issuer: "platform",
+			audience: "runtime_host_readiness_v2",
+			purpose: "readiness.read",
+			grantId: "grant-v2",
+			issuedAt,
+			expiresAt: issuedAt + 30_000,
+			...overrideClaims,
+		},
+	]
+		.map((value) => Buffer.from(JSON.stringify(value)).toString("base64url"))
+		.join(".");
+	return {
+		...fields,
+		grant: {
+			schemaVersion: 2,
+			format: "workload-readiness-jws",
+			token: `${prefix}.${sign(null, Buffer.from(prefix), keys.privateKey).toString("base64url")}`,
+		},
+	};
+}
 async function harness(
 	probe?: (signal: AbortSignal) => ReturnType<RuntimeDriver["getCapabilities"]>,
 	now?: () => number,
@@ -118,6 +151,12 @@ async function harness(
 			publicKeys: new Map([["key-a", keys.publicKey]]),
 			...(now ? { now } : {}),
 		}),
+		readinessVerifierV2: createWorkloadReadinessVerifierV2({
+			binding,
+			expectedIssuer: "platform",
+			publicKeys: new Map([["key-a", keys.publicKey]]),
+			...(now ? { now } : {}),
+		}),
 		onBrowserCapabilityAssembly: (input) => {
 			browserCapabilityAssembly = input;
 		},
@@ -128,6 +167,7 @@ async function harness(
 		browserCapability: () => browserCapabilityAssembly,
 		serviceToken: "transport-a",
 		readinessWorkerId: "worker-a",
+		readinessWorkerIdV2: "worker-a",
 		verifyGrant: createExecutionGrantVerifier(
 			new Map([["key-a", keys.publicKey]]),
 		),
@@ -201,6 +241,62 @@ const post = (body: unknown, token = "transport-a") => ({
 });
 
 describe("HTTP Workload readiness", () => {
+	it("keeps the existing Browser assembly while a signed original Session observation checks readiness", async () => {
+		const probe = vi.fn(async () => ({ ...caps, browser: browserProbe }));
+		const h = await harness(probe);
+		const path = "/internal/runtime/v1/readiness";
+		const browser = () =>
+			h.app.request("/internal/runtime/v1/browser-capability?schemaVersion=1", {
+				headers: { authorization: "Bearer transport-a" },
+			});
+		expect(
+			(
+				await h.app.request(
+					path,
+					post(request(browserDeclaration, browserBinding, customRelease)),
+				)
+			).status,
+		).toBe(200);
+		expect(
+			BrowserCapabilityProjectionV1Schema.parse(await (await browser()).json())
+				.status,
+		).toBe("available");
+		const persisted = await h.snapshot();
+		const v2 = "/internal/runtime/v2/readiness";
+		const observation = await h.app.request(v2, post(requestV2()));
+		expect(observation.status).toBe(200);
+		expect(await observation.json()).toMatchObject({
+			core: "passed",
+			grantId: "grant-v2",
+		});
+		expect(
+			BrowserCapabilityProjectionV1Schema.parse(await (await browser()).json())
+				.status,
+		).toBe("available");
+		expect(
+			(await h.app.request(v2, post(requestV2({ requestId: "wrong" })))).status,
+		).toBe(403);
+		expect(
+			(
+				await h.app.request(
+					v2,
+					post(requestV2({ audience: "runtime_host_readiness" })),
+				)
+			).status,
+		).toBe(403);
+		expect(
+			(await h.app.request(v2, post(requestV2({ issuedAt: 1, expiresAt: 2 }))))
+				.status,
+		).toBe(403);
+		expect((await h.app.request(v2, post(request()))).status).toBe(400);
+		expect((await h.app.request(path, post(requestV2()))).status).toBe(400);
+		expect(probe).toHaveBeenCalledTimes(1);
+		expect(await h.snapshot()).toEqual(persisted);
+		expect(
+			BrowserCapabilityProjectionV1Schema.parse(await (await browser()).json())
+				.status,
+		).toBe("available");
+	});
 	it("assembles Browser availability only from signed declaration and local probe evidence", async () => {
 		const probe = vi.fn(async () => ({ ...caps, browser: browserProbe }));
 		const h = await harness(probe);

@@ -1804,6 +1804,70 @@ describe("Conversation execution use case", () => {
 	});
 });
 
+describe("Original Turn archive recovery", () => {
+	const query = {
+		schemaVersion: 1 as const,
+		conversationId: "conversation_01",
+		executionId: "execution_01",
+		purpose: {
+			schemaVersion: 1 as const,
+			kind: "original-turn-archive" as const,
+			failureRef: "archive_01",
+			failureRevision: 3,
+			idempotencyKey: "archive-recovery-key-01",
+		},
+	};
+	const unused = async (): Promise<never> => {
+		throw new Error("Unexpected transaction operation");
+	};
+
+	it("uses the archive intent transaction only after current conversation read authorization", async () => {
+		const calls: unknown[] = [];
+		const useCase = createConversationExecutionUseCaseV1({
+			authorization: {
+				async authorize(request, options) {
+					calls.push(options ? { request, options } : request);
+					return { outcome: "allowed", authority };
+				},
+			},
+			transaction: {
+				requestMetadataRecovery: unused,
+				async requestArchiveRecovery(request, revalidateRead) {
+					calls.push(request);
+					expect(await revalidateRead()).toEqual(authority);
+					return { outcome: "scheduled", recoveryRef: "intent_01" };
+				},
+				readConversation: unused,
+				createConversation: unused,
+				executeMessage: unused,
+				executeRegeneration: unused,
+				executeStop: unused,
+				executeModelSelection: unused,
+			},
+		});
+		await expect(useCase.requestMetadataRecovery(query)).resolves.toEqual({
+			outcome: "scheduled",
+			recoveryRef: "intent_01",
+		});
+		expect(calls).toEqual([
+			{
+				schemaVersion: 1,
+				operation: "conversation.read",
+				conversationId: query.conversationId,
+			},
+			{ query, authority },
+			{
+				request: {
+					schemaVersion: 1,
+					operation: "conversation.read",
+					conversationId: query.conversationId,
+				},
+				options: { revalidateOriginalTurnArchive: true },
+			},
+		]);
+	});
+});
+
 describe("Conversation metadata recovery planning", () => {
 	const taskBoundary = {
 		schemaVersion: 1 as const,

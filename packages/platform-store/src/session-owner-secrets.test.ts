@@ -161,7 +161,7 @@ beforeAll(async () => {
 	// The Store needs only these reads and the value-free audit insert.
 	await client`create role session_owner_secret_runtime login password 'controlled_session_owner_secret_test'`;
 	await client`grant usage on schema platform to session_owner_secret_runtime`;
-	await client`grant select on platform.secret_records, platform.agent_owners, platform.retired_secret_wrapping_keys to session_owner_secret_runtime`;
+	await client`grant select on platform.secret_records, platform.agent_owners, platform.retired_secret_wrapping_keys, platform.agent_configuration_revisions to session_owner_secret_runtime`;
 	await client`grant insert on platform.audit_events to session_owner_secret_runtime`;
 	const runtimeUrl = new URL(database.databaseUrl);
 	runtimeUrl.username = "session_owner_secret_runtime";
@@ -219,6 +219,47 @@ describe("PostgreSQL Session Owner Secret Store (#3938)", () => {
 				references: [reference(origin), reference(current)],
 			}),
 		).resolves.toEqual([origin, current]);
+	});
+
+	it("projects metadata for the exact original configuration without resolving current custody", async () => {
+		const historical = {
+			name: "HISTORICAL_KEY",
+			secretId: retired.secretId,
+			version: retired.secretVersion,
+			isSet: true,
+		};
+		const replacement = {
+			...historical,
+			name: "CURRENT_KEY",
+			version: historical.version + 1,
+		};
+		for (const [agentId, revision, secret] of [
+			["agent_01", 6, historical],
+			["agent_01", 7, replacement],
+			["agent_02", 6, { ...historical, name: "OTHER_AGENT_KEY" }],
+		] as const) {
+			await client`update platform.agent_configuration_revisions
+				set configuration=${client.json({ schemaVersion: 2, agentId, revision, secrets: [secret], extra: "not-returned" })}
+				where agent_id=${agentId} and revision=${revision}`;
+		}
+		await expect(
+			store.archiveConfigurationSecrets({
+				agentId: "agent_01",
+				configurationRevision: 6,
+			}),
+		).resolves.toEqual([historical]);
+		await expect(
+			store.archiveConfigurationSecrets({
+				agentId: "agent_01",
+				configurationRevision: 7,
+			}),
+		).resolves.toEqual([replacement]);
+		await expect(
+			store.archiveConfigurationSecrets({
+				agentId: "agent_01",
+				configurationRevision: 8,
+			}),
+		).resolves.toEqual([]);
 	});
 
 	it.each([
