@@ -64,6 +64,7 @@ import {
 	workloadResourceConfigurationHashV1,
 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 
+import { closedSenderFixture } from "./support/closed-preflight-sender.mjs";
 import {
 	createRecoveryFixture,
 	recoveryReference,
@@ -1281,6 +1282,7 @@ case "$*" in
     printf '%s\\n' "\${@: -1}" >> ${JSON.stringify(join(root, "original-queries"))}
     if [[ "\${ORIGINAL_READBACK_UNAVAILABLE:-}" == 1 ]]; then exit 1; fi
     cat ${JSON.stringify(root)}/original-readback.json ;;
+  *"get secret deploy-log-123-1-apply -o json --show-managed-fields") cat ${JSON.stringify(root)}/closed-sender-log.json ;;
   *"get secret production-preflight-results"*) node -e 'const fs=require("node:fs"),file=process.argv[1];
     const s=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):{metadata:{resourceVersion:"1"}};
     s.metadata.name="production-preflight-results";s.metadata.uid="fixture-results";s.data??={};
@@ -1532,6 +1534,10 @@ fi
 *"run download"*) dest="\${@: -1}"; if [[ "\${EXECUTION_DURING_DOWNLOAD:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi; while [[ "$1" != --name ]]; do shift; done; stem="\${2%-${sourceSha}-1}"; mkdir -p "$dest"; test ! -e "$dest/$stem.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/"$stem.jsonl" "$dest/" ;;
 *"git/ref/heads/main") printf '%s' '{"object":{"type":"commit","sha":"${retirementSource}"}}' ;;
 *"actions/workflows/deploy-production.yml") printf '%s' '{"id":2,"path":".github/workflows/deploy-production.yml"}' ;;
+*"actions/runs/123/attempts/1") cat ${JSON.stringify(root)}/closed-sender-run.json ;;
+*"actions/runs/123/attempts/1/jobs") cat ${JSON.stringify(root)}/closed-sender-jobs.json ;;
+*"actions/runs/123/artifacts?name=deploy-apply-receipt-1"*) cat ${JSON.stringify(root)}/closed-sender-apply-artifact.json ;;
+*"git/commits/${"2".repeat(40)}") cat ${JSON.stringify(root)}/closed-sender-commit.json ;;
 *"actions/runs/41/attempts/1") printf '%s' '{"id":41,"run_attempt":1,"workflow_id":2,"head_sha":"${executorSha}","head_branch":"main","event":"workflow_dispatch"}' ;;
 *"/artifacts"*) if [[ "\${EXECUTION_DURING_METADATA:-}" == 1 ]]; then
     if test -f ${JSON.stringify(join(root, "metadata-read"))}; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
@@ -3941,6 +3947,124 @@ test("a native recovery-only Plan cannot deploy if preflight cache becomes ready
 		h.kubeCalls(),
 		/patch secret production-(?:preflight-results|secret-baseline)/u,
 	);
+});
+
+test("production CLI settles the original reservation in the same approved Apply before continuing to preflight", (t) => {
+	const h = harness({
+		acceptance: true,
+		preflightReady: false,
+		measurementFails: true,
+		gateReasons: ["migrations-pending"],
+	});
+	t.after(h.cleanup);
+	const tuple = fixtureMeasurementTuple;
+	const authorization = createHash("sha256")
+		.update(JSON.stringify(["fixture-deployer", ["fixture-deploy"]]))
+		.digest("hex");
+	const evidence = closedSenderFixture(tuple, authorization);
+	for (const [kind, receipt, artifact] of [
+		["plan", evidence.plan, evidence.planArtifact],
+		["apply", evidence.apply, evidence.applyArtifact],
+	]) {
+		const directory = join(h.root, "original-" + kind);
+		mkdirSync(directory);
+		const path = join(directory, "deploy-receipt.json");
+		const zip = join(h.root, artifact.id + ".zip");
+		writeFileSync(path, JSON.stringify(receipt));
+		execFileSync("zip", ["-q", "-j", zip, path]);
+		const bytes = readFileSync(zip);
+		const digest = createHash("sha256").update(bytes).digest("hex");
+		const metadata = {
+			id: artifact.id,
+			name: `deploy-${kind}-receipt-1`,
+			expired: false,
+			size_in_bytes: bytes.length,
+			digest: `sha256:${digest}`,
+			workflow_run: artifact.run,
+		};
+		if (kind === "plan") {
+			evidence.original.planSha256 = digest;
+			writeFileSync(
+				join(h.root, "plan-artifact-123.json"),
+				JSON.stringify(metadata),
+			);
+		} else {
+			writeFileSync(
+				join(h.root, "closed-sender-apply-artifact.json"),
+				JSON.stringify({ artifacts: [metadata] }),
+			);
+		}
+	}
+	for (const [name, document] of Object.entries({
+		run: evidence.native,
+		jobs: { jobs: [evidence.approvalJob, evidence.job] },
+		log: evidence.log,
+		commit: evidence.commit,
+	}))
+		writeFileSync(
+			join(h.root, `closed-sender-${name}.json`),
+			JSON.stringify(document),
+		);
+	const field = "measurement-attempts.v1.gz";
+	const key = measurementTupleKey(tuple);
+	const state = JSON.parse(
+		gunzipSync(Buffer.from(fixtureLegacyEligibility(tuple), "base64")),
+	);
+	const attempt = {
+		reservationRef: "original-sender-reservation",
+		origin: evidence.original,
+	};
+	state.records[key].attempt = attempt;
+	writeFileSync(
+		join(h.root, "cache.json"),
+		JSON.stringify({
+			metadata: { resourceVersion: "1" },
+			data: { [field]: gzipSync(JSON.stringify(state)).toString("base64") },
+		}),
+	);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().preflightRecheckOriginal, true);
+	assert.equal(h.receipt().preflightReconcileOnly, undefined);
+	const planned = h.uploadAdministratorPlan();
+	const approvals = {
+		...deployApply,
+		...planned,
+		PLANNED_REASONS: "migrations-pending",
+	};
+	assert.equal(h.run("apply", approvals), 1, h.receipt().error);
+	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+	assert.ok(!h.calls().includes("deploy.sh prod preflight"));
+
+	assert.equal(h.run("apply", { ...approvals, APPROVAL_RESULT: "success" }), 1);
+	assert.match(
+		h.receipt().error,
+		/DEPLOY_STEP_FAILED: template preflight failed/u,
+	);
+	assert.ok(h.calls().includes("deploy.sh prod preflight"));
+	assert.equal(
+		h.kubeCalls().match(/patch secret production-preflight-results/g)?.length,
+		1,
+	);
+	assert.equal(
+		h.kubeCalls().match(/get secret deploy-log-123-1-apply/g)?.length,
+		2,
+	);
+	const result = JSON.parse(
+		gunzipSync(Buffer.from(h.resultSecret().data[field], "base64")),
+	).records[key].attempt;
+	assert.deepEqual(
+		{ reservationRef: result.reservationRef, origin: result.origin },
+		attempt,
+	);
+	assert.equal(result.preSubmitFailure.authorityRef, "protected-sender-closed");
 });
 
 test("Apply rejects a different executor tree in the verified native Plan before preflight", (t) => {

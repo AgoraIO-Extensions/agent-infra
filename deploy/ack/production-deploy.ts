@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple, type PreflightAttempt } from "./preflight-attempts.ts";
-import { observeOriginalCleanup, observeOriginalMeasurement, reconcileProductionPreflightBatch } from "./production-template-readback.ts";
+import { observeClosedOriginalSender, observeOriginalCleanup, observeOriginalMeasurement, reconcileProductionPreflightBatch } from "./production-template-readback.ts";
 import { recordProtectedLegacyCutover } from "./production-preflight-cutover.ts";
 import { applyLegacyRetirement, readLegacyRetirementPlan, type LegacyRetirementPlan } from "./production-preflight-retirement.ts";
 import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
@@ -1303,11 +1303,32 @@ const retirementCommand = (command: Command) => command === "retirement-plan" ||
 const baselineKubectl = (context: Context) => (args: string[], input?: string) =>
 	capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true });
 
+function originalProductionAuthorization(context: Context) {
+	const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
+	if (context.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc" || typeof identity?.username !== "string" || !identity.username)
+		throw new Error("PREFLIGHT_ORIGINAL_MEASUREMENT_AUTHORIZATION_DRIFT");
+	return createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex");
+}
+
+function readOriginalPreflightLog(context: Context, namespace: string, name: string) {
+	return capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace,
+		"get", "secret", name, "-o", "json", "--show-managed-fields"], { secret: true, maxBuffer: 4 * 1024 * 1024 });
+}
+
+function readClosedOriginalProductionSender(context: Context, tuple: MeasurementTuple, attempt: PreflightAttempt) {
+	try {
+		const revision = originalProductionAuthorization(context);
+		const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
+		return observeClosedOriginalSender(reader, (namespace, name) => readOriginalPreflightLog(context, namespace, name), tuple, attempt, revision);
+	} catch {
+		// The original sender stays unknown when any of its evidence is unavailable or inconsistent.
+		return undefined;
+	}
+}
+
 function readOriginalProductionMeasurement(context: Context, tuple: MeasurementTuple, attempt: PreflightAttempt, retire = false) {
 	try {
-		const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
-		if (context.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc" || !identity?.username ||
-			createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex") !== attempt.origin.authorizationRevision)
+		if (originalProductionAuthorization(context) !== attempt.origin.authorizationRevision)
 			throw new Error("PREFLIGHT_ORIGINAL_MEASUREMENT_AUTHORIZATION_DRIFT");
 		const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
 		const kube = (args: string[], input?: string) =>
@@ -1419,6 +1440,7 @@ async function recoverProductionMeasurements(context: Context, tuples: Measureme
 	const result = await reconcileProductionPreflightBatch({
 		appDirectory: context.source, phase: context.phase, reconcileOnly: plan?.preflightReconcileOnly, tuples, store,
 		read: (tuple, attempt, retire) => readOriginalProductionMeasurement(context, tuple, attempt, retire),
+		readClosedSender: (tuple, attempt) => readClosedOriginalProductionSender(context, tuple, attempt),
 		checkCutover: unverified => verifyProductionPreflightCutover(context, unverified, tuples, store, context.phase, plan?.preflightCutoverSha256),
 	});
 	if (result === "reconcile-only") {
