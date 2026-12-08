@@ -810,7 +810,14 @@ it("reads a discovery-only directory on the original handle before projecting ca
 		runtime = await open();
 		await expect(
 			runtime.readNativeMetadataV1("commands", read),
-		).rejects.toMatchObject({ code: "RUNTIME_NATIVE_SESSION_UNAVAILABLE" });
+		).rejects.toMatchObject({
+			code: "RUNTIME_NATIVE_METADATA_SESSION_NOT_LOADED",
+		});
+		await expect(
+			runtime.readNativeMetadataV2?.("commands", read),
+		).rejects.toMatchObject({
+			code: "RUNTIME_NATIVE_METADATA_SESSION_NOT_LOADED",
+		});
 		expect(discoverCommands).toHaveBeenCalledTimes(3);
 	} finally {
 		await runtime.close();

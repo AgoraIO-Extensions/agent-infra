@@ -9,8 +9,6 @@ test("only the bound Pi harness receives its scoped environment", () => {
 		passwordHash: "hashed",
 		provider: "pi",
 		command: [
-			"/usr/bin/setpriv",
-			"--",
 			"/usr/local/bin/node",
 			"/app/node_modules/pi/cli.js",
 		],

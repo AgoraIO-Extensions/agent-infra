@@ -15,6 +15,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
+import { validateRuntimeProbe } from "../deploy/release/runtime-probe.mjs";
 import { writeOciArchive } from "./support/oci-archive.mjs";
 
 const repositoryRoot = resolve(import.meta.dirname, "..");
@@ -122,6 +123,12 @@ if (args[0] === "manifest" && args[1] === "inspect") {
   console.log(JSON.stringify({ Descriptor: { digest } }));
   process.exit(0);
 }
+if (args[0] === "exec" && args[1] === "d".repeat(64)) {
+  if (!["--peer-workspace", "--verify-peer-workspace"].includes(args.at(-1))) process.exit(1);
+  console.log(JSON.stringify({status:"passed",check:"peer-workspace"}));
+  process.exit(0);
+}
+if (args[0] === "rm" && args[1] === "--force" && args[2] === "d".repeat(64)) process.exit(0);
 if (args[0] === "run") {
   const web = args.findIndex((arg) => arg.includes("/web:"));
   if (web >= 0 && !args.includes("--entrypoint")) {
@@ -135,6 +142,7 @@ if (args[0] === "run") {
     process.exit(result.status ?? 1);
   }
   if (args.includes("/probe/runtime-image-probe.mjs")) {
+    if (args.includes("--peer-hold")) { console.log("d".repeat(64)); process.exit(0); }
     if (process.env.FAKE_RUNTIME_PROBE_FAIL) { console.error(process.env.FAKE_RUNTIME_PROBE_STDERR ?? "synthetic-credential-do-not-log"); process.exit(42); }
     const context = args.find((arg) => arg.endsWith("dst=/probe/runtime-image-probe.mjs,readonly")).split("src=")[1].split(",dst=")[0].slice(0, -"tests/runtime-image-probe.mjs".length);
     if (args.includes("--file-bridge-origin")) {
@@ -147,7 +155,13 @@ if (args[0] === "run") {
       const release = JSON.parse(bytes);
       const architecture = process.env.PLATFORM.split("/")[1];
       const artifact = release.artifacts[architecture];
-      console.log(JSON.stringify({ schemaVersion: 1, status: "passed", capability: "official-model-only", codexVersion: release.provenance.codexVersion, installation: { platform: "linux", architecture, releaseSha256: "sha256:" + createHash("sha256").update(bytes).digest("hex"), archiveSha256: artifact.archiveSha256, executableSha256: artifact.executableSha256 }, configurationSchemaVersion: 2, configVersion: "synthetic-active-v2", checks: ["configuration-fail-closed", "native-active-default-model", "native-execution-selection", "submit-idempotency", "selection-conflict", "grant-and-agent-binding", "persistent-runtime-restart", "http-failures-redacted", "stream-failures-redacted", "cancellation-aborts-upstream", "native-shell-sandboxed-within-conversation", "native-code-mode-sandboxed-within-conversation", "native-apply-patch-no-outside-effects", "recursive-native-storage-redacted", "personal-configuration-isolated"] }));
+      const evidence = { schemaVersion: 2, status: "passed", capability: "official-model-only", containerBoundaryTools: {environment:"docker", mode:"container-boundary", policy:"workspace-write", status:"passed"}, codexVersion: release.provenance.codexVersion, installation: { platform: "linux", architecture, releaseSha256: "sha256:" + createHash("sha256").update(bytes).digest("hex"), archiveSha256: artifact.archiveSha256, executableSha256: artifact.executableSha256 }, configurationSchemaVersion: 2, configVersion: "synthetic-active-v2", processAccess: Object.fromEntries(["shell", "code-mode"].map((kind) => [kind, { hostCredentialAccess: "denied", syntheticEnvironmentCanaryMatched: true, syntheticPipeCanaryMatched: true, modelLoopbackEnvironmentPermission: "permitted", driverPipeLinkAccess: "permitted" }])), checks: ["configuration-fail-closed", "native-active-default-model", "native-execution-selection", "submit-idempotency", "selection-conflict", "grant-and-agent-binding", "persistent-runtime-restart", "http-failures-redacted", "stream-failures-redacted", "cancellation-aborts-upstream", "host-protected-open-denied", "native-shell-sandboxed-within-conversation", "native-code-mode-sandboxed-within-conversation", "native-apply-patch-no-outside-effects", "recursive-native-storage-redacted", "personal-configuration-isolated"] };
+      if (process.env.FAKE_RUNTIME_TOOL_NAMESPACE_UNAVAILABLE === "1") {
+        evidence.containerBoundaryTools = { environment: "docker", mode: "container-boundary", policy: "workspace-write", status: "unavailable", reason: "namespace-denied" };
+        evidence.processAccess = null;
+        evidence.checks = evidence.checks.filter((name) => !name.startsWith("native-shell-") && !name.startsWith("native-code-mode-") && !name.startsWith("native-apply-patch-"));
+      }
+      console.log(JSON.stringify(evidence));
     }
     process.exit(0);
   }
@@ -330,9 +344,12 @@ test("image build validates reproducibility and read-only non-root execution", a
 			(args) =>
 				args[0] === "run" && args.includes("/probe/runtime-image-probe.mjs"),
 		);
-		// The shared RuntimeHost image is probed once for Codex, once for
-		// provenance rejection, then once per Driver for FileBridge origin.
-		assert.equal(nativeProbes.length, 6);
+		// The shared image also provisions an independent peer for the Codex probe.
+		assert.equal(nativeProbes.length, 7);
+		assert.equal(
+			nativeProbes.filter((args) => args.includes("--peer-hold")).length,
+			1,
+		);
 		assert.deepEqual(
 			nativeProbes
 				.filter((args) => args.includes("--file-bridge-origin"))
@@ -776,7 +793,7 @@ test("standard template publication uses stable architecture tags and preserves 
 		const result = build(
 			manifestPath,
 			directory,
-			{ IMAGE_TAG: "main" },
+			{ IMAGE_TAG: "main", FAKE_RUNTIME_TOOL_NAMESPACE_UNAVAILABLE: "1" },
 			"registry.example/agent-infra",
 			["--images=codex,claude,opencode,pi"],
 		);
@@ -824,10 +841,36 @@ test("standard template publication uses stable architecture tags and preserves 
 				.fileBridgeOrigin.role,
 			"codex",
 		);
-		assert.equal(
-			JSON.parse(await readFile(`${manifestPath}.runtime-probe.json`, "utf8"))
-				.probe.status,
-			"passed",
+		const { probe } = JSON.parse(
+			await readFile(`${manifestPath}.runtime-probe.json`, "utf8"),
+		);
+		assert.equal(probe.status, "passed");
+		assert.deepEqual(probe.containerBoundaryTools, {
+			environment: "docker",
+			mode: "container-boundary",
+			policy: "workspace-write",
+			status: "unavailable",
+			reason: "namespace-denied",
+		});
+		assert.equal(probe.processAccess, null);
+		assert.ok(probe.checks.includes("host-protected-open-denied"));
+		const release = await readFile(
+			join(repositoryRoot, "packages/agent-runtime/src/codex-release.json"),
+		);
+		assert.throws(
+			() =>
+				validateRuntimeProbe(
+					{
+						...probe,
+						checks: [
+							...probe.checks,
+							"native-shell-sandboxed-within-conversation",
+						],
+					},
+					release,
+					"amd64",
+				),
+			/image probe evidence is invalid/,
 		);
 		assert.ok(
 			!calls.some((args) => args[0] === "push" && args[1].includes(commitSha)),

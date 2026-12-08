@@ -49,12 +49,55 @@ export function sessionSandboxModelProjectionFixture(input: {
 	readonly driver?: StandardTemplateModelBindingV1["driver"];
 	readonly templateId?: string;
 	readonly transport?: "paseo-sdk" | "paseo-sdk-pod";
+	readonly codexToolProbeOrigin?: string;
 }): RuntimeModelProjectionV4 {
 	const binding = {
 		...sessionSandboxTemplateBindingFixture(input.imageDigest, input.driver),
 		...(input.templateId ? { templateId: input.templateId } : {}),
 		...(input.transport ? { transport: input.transport } : {}),
 	};
+	const defaultOption = {
+		optionId: "default",
+		endpoint: {
+			endpointId: "relay",
+			baseUrl: `${input.codexToolProbeOrigin ?? "https://relay.example.test"}/v1`,
+			origin: input.codexToolProbeOrigin ?? "https://relay.example.test",
+			protocol: binding.protocol,
+			...(binding.driver === "codex"
+				? {}
+				: { authentication: "api-key" as const }),
+			security: {
+				tls: input.codexToolProbeOrigin
+					? ("loopback-http" as const)
+					: ("verify-peer" as const),
+				redirects: "reject" as const,
+			},
+			capabilities: {
+				streaming: true as const,
+				tools: true as const,
+				reasoningLevels: ["medium"],
+			},
+			allowedModels: null,
+			available: true,
+		},
+		modelId: input.codexToolProbeOrigin ? "synthetic-relay-model" : "gpt-test",
+		reasoningLevels: ["medium"],
+	};
+	const options = [defaultOption];
+	if (input.codexToolProbeOrigin) {
+		options.push(
+			{
+				...defaultOption,
+				optionId: "patch",
+				modelId: "gpt-5.4",
+			},
+			{
+				...defaultOption,
+				optionId: "code-mode",
+				modelId: "gpt-5.6-sol",
+			},
+		);
+	}
 	const content = {
 		schemaVersion: 4 as const,
 		agentId: input.agentId,
@@ -66,33 +109,7 @@ export function sessionSandboxModelProjectionFixture(input: {
 			...binding,
 			...(input.transport && { transport: input.transport }),
 		},
-		options: [
-			{
-				optionId: "default",
-				endpoint: {
-					endpointId: "relay",
-					baseUrl: "https://relay.example.test/v1",
-					origin: "https://relay.example.test",
-					protocol: binding.protocol,
-					...(binding.driver === "codex"
-						? {}
-						: { authentication: "api-key" as const }),
-					security: {
-						tls: "verify-peer" as const,
-						redirects: "reject" as const,
-					},
-					capabilities: {
-						streaming: true as const,
-						tools: true as const,
-						reasoningLevels: ["medium"],
-					},
-					allowedModels: null,
-					available: true,
-				},
-				modelId: "gpt-test",
-				reasoningLevels: ["medium"],
-			},
-		],
+		options,
 	};
 	return validateRuntimeModelProjectionV4({
 		...content,

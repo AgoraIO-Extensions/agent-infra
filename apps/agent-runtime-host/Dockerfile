@@ -1,9 +1,5 @@
 FROM ghcr.io/getpaseo/paseo:0.17.4@sha256:b39a2edc3eac6f1777617535fe6f685be7326f9a24b370da6db24b35c57462cb AS paseo
 
-# Preserve the proven Landlock helper; Bookworm's setpriv lacks required rights.
-FROM node:24-alpine@sha256:50c8e8ca1d27439048670df5883f32d57cf81cff6233222c893fd0d9884cbd81 AS isolation-tools
-RUN apk add --no-cache 'setpriv=2.42.3-r1'
-
 FROM node:24-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS builder
 ARG TARGETARCH
 # #3217：ripgrep 供 OpenCode 与 Pi 的原生搜索工具在本地使用，不在运行时下载。
@@ -12,9 +8,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 	&& npm install --global npm@11.19.1 \
 	&& npm install --global pnpm@11.20.0
 WORKDIR /app
-COPY --from=isolation-tools /bin/setpriv /usr/bin/setpriv
-COPY --from=isolation-tools /lib/ld-musl-*.so.1 /usr/lib/
-COPY --from=isolation-tools /usr/lib/libcap-ng.so.0* /usr/lib/libeconf.so.0* /usr/lib/
 
 COPY deploy/runtime/install-codex.mjs ./deploy/runtime/install-codex.mjs
 COPY packages/agent-runtime/src/codex-release.json ./packages/agent-runtime/src/codex-release.json
@@ -33,9 +26,6 @@ RUN pnpm --fetch-timeout=300000 install --frozen-lockfile --store-dir /pnpm-stor
 
 ENV NODE_ENV=production
 RUN pnpm --filter @agent-infra/agent-runtime-host... build
-RUN pnpm exec esbuild packages/agent-runtime/src/native-shell.ts --bundle --platform=node --format=esm --outfile=/tmp/native-shell.mjs \
-    && install -D -m 0555 /tmp/native-shell.mjs /opt/agent-infra/native-shell.mjs \
-    && ln /opt/agent-infra/native-shell.mjs /opt/agent-infra/native-bash.mjs
 RUN pnpm --config.store-dir=/pnpm-store --config.inject-workspace-packages=true --filter @agent-infra/agent-runtime-host deploy --prod /prod/agent-runtime-host
 RUN rm /prod/agent-runtime-host/pnpm-lock.yaml \
     /prod/agent-runtime-host/pnpm-workspace.yaml \
@@ -86,8 +76,6 @@ RUN --mount=type=tmpfs,target=/tmp --mount=type=bind,source=deploy/runtime/paseo
     /opt/paseo/bin/node /paseo-smoke.mjs /opt/paseo/daemon.mjs
 COPY --from=builder /opt/codex/ /opt/codex/
 COPY --from=builder /opt/opencode/ /opt/opencode/
-COPY --from=builder /opt/agent-infra/native-shell.mjs /opt/agent-infra/native-shell.mjs
-COPY --from=builder /opt/agent-infra/native-bash.mjs /opt/agent-infra/native-bash.mjs
 COPY --from=builder /opt/agent-infra/browser/ /opt/agent-infra/browser/
 COPY --from=builder --chown=0:0 /app/deploy/runtime/skills/workspace-summary/ /opt/codex/agent-infra-skills/workspace-summary/
 COPY --from=builder --chown=0:0 /app/deploy/runtime/skills/workspace-summary.manifest.json /opt/codex/agent-infra-skills/workspace-summary.manifest.json
@@ -119,13 +107,7 @@ RUN printf 'Acquire::Retries "3";\n' > /tmp/chromium-apt.conf \
     && APT_CONFIG=/tmp/chromium-apt.conf node --input-type=module -e 'import {createRequire} from "node:module"; import {dirname,join} from "node:path"; import {execFileSync} from "node:child_process"; const runtimeRequire=createRequire(import.meta.resolve("@agent-infra/agent-runtime")); const cli=join(dirname(runtimeRequire.resolve("playwright-core/package.json")),"cli.js"); execFileSync(process.execPath,[cli,"install-deps","chromium"],{stdio:"inherit"});' \
     && rm -rf /tmp/chromium-apt.conf /var/lib/apt/lists/* /var/log/* \
        /var/cache/ldconfig/aux-cache /var/cache/fontconfig/*.cache-*
-COPY --from=isolation-tools /bin/setpriv /usr/bin/setpriv
-COPY --from=isolation-tools /lib/ld-musl-*.so.1 /usr/lib/
-COPY --from=isolation-tools /usr/lib/libcap-ng.so.0* /usr/lib/libeconf.so.0* /usr/lib/
-RUN command -v bwrap \
-    && bwrap --version \
-    && setpriv --version | grep -Fx 'setpriv from util-linux 2.42.3' \
-    && setpriv --help | grep -q -- '--landlock-access'
+RUN command -v bwrap && bwrap --version
 COPY --from=builder /app/deploy/runtime/browser-launch-probe.mjs ./browser-launch-probe.mjs
 COPY apps/agent-runtime-host/maintenance-tmux.conf /app/maintenance-tmux.conf
 COPY --from=builder --chown=node:node /app/apps/agent-runtime-host/start-runtime-host.sh ./start-runtime-host.sh

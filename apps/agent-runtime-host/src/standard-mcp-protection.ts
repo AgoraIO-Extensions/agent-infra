@@ -76,8 +76,7 @@ function assertProtection(): "yama" | "non-dumpable" {
 		if (!/^NoNewPrivs:\s+1$/m.test(status)) unavailable();
 		for (const name of ["CapInh", "CapPrm", "CapEff", "CapAmb"])
 			if (!new RegExp(`^${name}:\\s+0+$`, "m").test(status)) unavailable();
-		// Yama limits ATTACH mode only. The native launch's real Landlock domain
-		// separately excludes Host material and proc FD paths.
+		// Memory attachment is only one part of the verified Session boundary.
 		if (yamaProtects()) return "yama";
 		if (nonDumpableProtects(status)) return "non-dumpable";
 	} catch {

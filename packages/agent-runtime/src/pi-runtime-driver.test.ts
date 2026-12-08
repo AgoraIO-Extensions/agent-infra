@@ -901,6 +901,43 @@ it("reads the bounded Pi get_commands projection from a live native handle", asy
 	}
 });
 
+it("returns an empty Hub directory for a live default Pi Session without installed Hub Skills", async () => {
+	const f = await fixture();
+	try {
+		const accepted = await f.driver.execute(command);
+		const authority = {
+			principal: { kind: "user" as const, id: "reader" },
+			scope: {
+				agentId: command.agentId,
+				conversationId: command.conversationId,
+				executionId: command.executionId,
+				sessionGeneration: command.sessionGeneration,
+			},
+		};
+		const read = {
+			nativeSessionRef: accepted.nativeSessionRef,
+			signal: new AbortController().signal,
+			expiresAt: Date.now() + 10_000,
+			assertCurrent: () => authority,
+			revalidate: async () => authority,
+		};
+		await expect(
+			f.driver.readNativeMetadataV1("skills", read),
+		).resolves.toMatchObject({
+			selector: "skills",
+			capabilities: [],
+		});
+		await f.restart();
+		await expect(
+			f.driver.readNativeMetadataV1("skills", read),
+		).rejects.toMatchObject({
+			code: "RUNTIME_NATIVE_METADATA_SESSION_NOT_LOADED",
+		});
+	} finally {
+		await f.close();
+	}
+});
+
 it("fails closed for missing, revoked, cancelled and expired Pi command reads", async () => {
 	const f = await fixture();
 	try {

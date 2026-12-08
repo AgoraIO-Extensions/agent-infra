@@ -25,11 +25,23 @@ function agentId(value: string) {
 		throw new TaskCurrentAuthorityUnavailableErrorV1();
 }
 
-async function requireReadCommitted(transaction: postgres.TransactionSql) {
+async function requireAuthorityTransaction(
+	transaction: postgres.TransactionSql,
+	mode: "lock" | "snapshot",
+) {
+	if (mode === "lock") {
+		const [row] = await transaction<
+			{ transaction_isolation: string }[]
+		>`show transaction_isolation`;
+		if (row?.transaction_isolation !== "read committed")
+			throw new TaskCurrentAuthorityUnavailableErrorV1();
+		return;
+	}
 	const [row] = await transaction<
-		{ transaction_isolation: string }[]
-	>`show transaction_isolation`;
-	if (row?.transaction_isolation !== "read committed")
+		{ isolation: string; read_only: string }[]
+	>`select current_setting('transaction_isolation') as isolation,
+		current_setting('transaction_read_only') as read_only`;
+	if (row?.isolation !== "repeatable read" || row.read_only !== "on")
 		throw new TaskCurrentAuthorityUnavailableErrorV1();
 }
 
@@ -37,6 +49,7 @@ async function requireReadCommitted(transaction: postgres.TransactionSql) {
 export async function readCurrentTaskApplicationV1(
 	transaction: postgres.TransactionSql,
 	input: { readonly applicationId: string; readonly agentId: string },
+	mode: "lock" | "snapshot" = "lock",
 ): Promise<CurrentTaskApplicationV1 | null> {
 	try {
 		const principal = parseTaskPrincipalV1({
@@ -44,7 +57,7 @@ export async function readCurrentTaskApplicationV1(
 			id: input.applicationId,
 		});
 		agentId(input.agentId);
-		await requireReadCommitted(transaction);
+		await requireAuthorityTransaction(transaction, mode);
 		const [row] = await transaction<{ application: unknown }[]>`
 			select jsonb_build_object(
 				'schemaVersion', 1, 'applicationId', application.id,
@@ -76,11 +89,12 @@ export async function readCurrentTaskApplicationV1(
 export async function readCurrentTaskApiUseGrantV1(
 	transaction: postgres.TransactionSql,
 	input: { readonly principal: TaskPrincipalV1; readonly agentId: string },
+	mode: "lock" | "snapshot" = "lock",
 ): Promise<CurrentTaskApiUseGrantV1 | null> {
 	try {
 		const principal = parseTaskPrincipalV1(input.principal);
 		agentId(input.agentId);
-		await requireReadCommitted(transaction);
+		await requireAuthorityTransaction(transaction, mode);
 		const [row] = await transaction<{ use_grant: unknown }[]>`
 			select jsonb_build_object(
 				'principal', jsonb_build_object('kind', principal_type, 'id', principal_id),

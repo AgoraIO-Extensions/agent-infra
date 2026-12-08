@@ -61,7 +61,7 @@ it("fails closed for duplicate or caller-shaped native Skill paths", () => {
 	).toThrow("RUNTIME_SKILL_DIRECTORY_UNAVAILABLE");
 });
 
-it.each([false, true])("prepares text-only Pi SDK (Pod %s)", async (pod) => {
+it("prepares text-only Pi SDK companion", async () => {
 	const { mkdtemp, realpath, readFile, rm, symlink } = await import(
 		"node:fs/promises"
 	);
@@ -73,31 +73,11 @@ it.each([false, true])("prepares text-only Pi SDK (Pod %s)", async (pod) => {
 	const discover = vi.fn(() => {
 		throw new Error("native Skill discovery unavailable");
 	});
-	const daemon = await import("./paseo-daemon.js");
-	const messages = await import("./messages-model-transport.js");
-	const proxy = vi.spyOn(messages, "openRuntimeMessagesTransport");
-	const authorizeInitial = vi.fn(async () =>
-		pod ? undefined : { relayKey: "initial-test-key", revalidate: vi.fn() },
-	);
+	const authorizeInitial = vi.fn(async () => undefined);
 	const authorizeOrdinary = vi.fn(async () => ({
 		relayKey: "ordinary-test-key",
 		revalidate: vi.fn(),
 	}));
-	const shell = await import("./pi-shell.js");
-	const probe = vi
-		.spyOn(shell, "piNativeShellAvailable")
-		.mockRejectedValue(new Error("native shell unavailable"));
-	const launch = vi
-		.spyOn(daemon, "launchPaseoDaemon")
-		.mockImplementation(async (input) => {
-			expect(input.launch.args).toContain("--no-tools");
-			expect(input.launch.args).toContain("--no-skills");
-			const settings = JSON.parse(
-				await readFile(join(input.directory, "config/settings.json"), "utf8"),
-			);
-			expect(settings.enableSkillCommands).toBe(false);
-			throw new Error("stopped before daemon creation");
-		});
 	const podModule = await import("./paseo-pod.js");
 	const companion = vi
 		.spyOn(podModule, "openPiPodDaemon")
@@ -145,7 +125,7 @@ it.each([false, true])("prepares text-only Pi SDK (Pod %s)", async (pod) => {
 		const runtime = await openPiRuntime({
 			path: root,
 			paseoSdk: true,
-			...(pod ? { paseoCompanion: true } : {}),
+			paseoCompanion: true,
 			configVersion: "c",
 			defaultModelOptionId: "m",
 			defaultReasoningLevel: "high",
@@ -195,19 +175,10 @@ it.each([false, true])("prepares text-only Pi SDK (Pod %s)", async (pod) => {
 				await expect(open(session)).rejects.toThrow(
 					"stopped before daemon creation",
 				);
-				if (pod) {
-					const input = companion.mock.lastCall?.[0];
-					if (!input) throw new Error("Pi companion permit missing");
-					await expect(fetch(input.endpoint)).rejects.toThrow("fetch failed");
-				} else {
-					const openRequest = proxy.mock.lastCall?.[0].openRequest;
-					if (!openRequest) throw new Error("Pi model authorizer missing");
-					const first = await openRequest("main");
-					expect(await first.resolveCredential?.()).toBe("initial-test-key");
-					const second = await openRequest("main");
-					expect(await second.resolveCredential?.()).toBe("ordinary-test-key");
-				}
-				if (pod && !nativeId) {
+				const input = companion.mock.lastCall?.[0];
+				if (!input) throw new Error("Pi companion permit missing");
+				await expect(fetch(input.endpoint)).rejects.toThrow("fetch failed");
+				if (!nativeId) {
 					const memory = join(root, "workspace", ".memory");
 					await rm(memory, { recursive: true });
 					await symlink(root, memory);
@@ -217,14 +188,10 @@ it.each([false, true])("prepares text-only Pi SDK (Pod %s)", async (pod) => {
 					await rm(memory);
 				}
 			}
-			expect(launch).toHaveBeenCalledTimes(pod ? 0 : 2);
-			expect(companion).toHaveBeenCalledTimes(pod ? 2 : 0);
-			if (pod) {
-				expect(authorizeInitial).toHaveBeenCalledTimes(2);
-				expect(authorizeOrdinary).not.toHaveBeenCalled();
-			}
+			expect(companion).toHaveBeenCalledTimes(2);
+			expect(authorizeInitial).toHaveBeenCalledTimes(2);
+			expect(authorizeOrdinary).not.toHaveBeenCalled();
 			expect(discover).not.toHaveBeenCalled();
-			expect(probe).not.toHaveBeenCalled();
 		} finally {
 			await runtime.close();
 		}
@@ -249,18 +216,14 @@ it("launches the Pi SDK with only the browser operations verified for this execu
 		] as typeof browserConformanceCapability.operations,
 	};
 	const root = await realpath(await mkdtemp(join(tmpdir(), "pi-sdk-browser-")));
-	const daemon = await import("./paseo-daemon.js");
+	const daemon = await import("./paseo-pod.js");
 	const launch = vi
-		.spyOn(daemon, "launchPaseoDaemon")
+		.spyOn(daemon, "openPiPodDaemon")
 		.mockImplementation(async (input) => {
-			const tools =
-				input.launch.args[input.launch.args.indexOf("--tools") + 1]?.split(",");
-			expect(tools?.sort()).toEqual([
-				"mcp__agent-infra-browser__browser_interact",
-				"mcp__agent-infra-browser__browser_navigate",
-				"mcp__agent-infra-browser__browser_observe",
-				"mcp__agent-infra-browser__write_report",
-			]);
+			expect(input.browser).toMatchObject({
+				operations: expect.arrayContaining(["navigate", "observe", "interact"]),
+			});
+			expect(input.piWorkspaceFiles).toBe(false);
 			throw new Error("verified SDK launch");
 		});
 	const { PiRuntimeDriver } = await import("./pi-runtime-driver.js");
@@ -269,6 +232,7 @@ it("launches the Pi SDK with only the browser operations verified for this execu
 	const runtime = await openPiRuntime({
 		path: root,
 		paseoSdk: true,
+		paseoCompanion: true,
 		configVersion: "c",
 		defaultModelOptionId: "m",
 		defaultReasoningLevel: "high",

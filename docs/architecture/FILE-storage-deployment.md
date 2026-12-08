@@ -99,10 +99,11 @@ Agent 与 Channel 声明通过 `/api/v2/agents/{agentId}/file-limits`、`/api/v2
 
 ### 会话工作区检查点
 
-正式 Pi 试点给 Platform API 文件数据面增加工作区检查点用途，沿用 S3 Adapter 边界接入阿里云 OSS。
-由部署指定 bucket 和独占前缀，并在启用前核实 versioning、条件创建、按固定版本读取及 Adapter
-所需的版本列举和删除。差异与证据由 [OSS 后端验证](https://github.com/AgoraIO-Extensions/agent-infra/issues/4988)
-记录；不满足现有 Adapter 合同的部署不可启用。配置并验证非当前版本生命周期规则，保留所有
+正式 Pi 试点由 Platform API 文件数据面通过现有 S3 Adapter 接入部署指定的 S3 兼容云端后端，
+本次采用 AWS S3。部署指定专用 bucket 和独占前缀，并在启用前核实版本控制、条件创建、
+固定版本读取、分页版本列举、精确版本删除、重放幂等与并发冲突。
+[后端资格验证](https://github.com/AgoraIO-Extensions/agent-infra/issues/4988)记录差异与证据。
+不满足现有 Adapter 合同的部署不可启用。配置并验证非当前版本生命周期规则，保留所有
 当前和上一个检查点恢复链仍引用的版本。应用对账负责按引用清理过期链，生命周期规则清理
 不再需要的非当前版本，两者的效果都纳入试点存储费用验证。
 
@@ -115,9 +116,10 @@ Agent 与 Channel 声明通过 `/api/v2/agents/{agentId}/file-limits`、`/api/v2
 确认与恢复序号、原轮次终态或证据缺失，以及未重投且无重复副作用的证据。
 ACK 回执只采信现场运行，内存 Adapter 或本机 fixture 不计入。
 
-该回执仅用于 #4992 的功能验收。正式 Pi 试点按 [#4981](https://github.com/AgoraIO-Extensions/agent-infra/issues/4981)
-使用 OSS，并按 #4988 完成后端契约、生命周期和清理验证。
-[#4993 的试点门槛](https://github.com/AgoraIO-Extensions/agent-infra/issues/4993)及存储费用继续按其原依赖和范围单独取证。
+该回执仅用于 #4992 的功能验收。正式 Pi 试点须完成上述 AWS S3 后端契约、生命周期和清理验证，
+并按 [#4993 的试点门槛](https://github.com/AgoraIO-Extensions/agent-infra/issues/4993)单独取证。
+推广仍须同时满足冷续接准备耗时、轮末检查点额外耗时、两个 Pod 丢失时点的恢复且无重复副作用、
+以及计入非当前版本的存储费用门槛。
 
 配置文件数据面的精确 origin 和出站规则后才可启用试点。签名地址和对象存储凭据留在平台
 Adapter，RuntimeHost 与恢复 init 只能经 Platform API 传输。检查点操作使用会话专属
@@ -157,12 +159,17 @@ PUT 在清理后重建对象。已确认归档退出两条恢复链后，只删�
 恢复失败的会话状态。旧 V2 客户端和任务读取沿用
 `execution.detail` 事件形状。
 
-### OSS 契约探测
+### S3 契约探测
 
 由部署提供独占且为空的测试前缀、endpoint、region、bucket 和该前缀的最小权限凭据。把
-`endpoint`、`region`、`bucket`、`testPrefix`、`credentialsFile` 写入仓库外的私有配置文件；
-`credentialsFile` 引用部署供应的独立凭据文件，格式与生产装配一致。测试前缀使用 Adapter
-支持的单段形式并以 `/` 结尾。使用与实际部署相同的 S3 地址和凭据供应方式。
+`endpoint`、`region`、`bucket`、`testPrefix`、`credentialsFile` 写入仓库外的私有配置文件。
+测试前缀使用 Adapter 支持的单段形式并以 `/` 结尾。使用与实际部署相同的 S3 地址和凭据供应方式。
+
+`credentialsFile` 直接引用既有的受保护 JSON 文件。探测默认从文件顶层读取
+`accessKeyId`、`secretAccessKey` 和可选 `sessionToken`。凭据位于 `s3` 对象时，在探测配置中显式设置
+`"credentialsObject": "s3"`，沿原文件引用读取这三个字段。endpoint、region、bucket 和测试前缀始终取自
+探测配置。选择、文件或字段无效时，探测在发起请求前报告 `configuration_invalid`，不回退到默认云身份。
+回执仅包含脱敏状态和原因码。
 
 先在当前源码执行仓库构建，再设置 `PLATFORM_CHECKPOINT_S3_CONTRACT_FILE` 指向该私有配置
 文件并执行：
@@ -180,15 +187,12 @@ SDK 直连和 Adapter 预签名上传的并发结果分别记录。Adapter 探�
 `cleanupConfirmation` 保持 `not_run`。部署负责人须确认所有在途写入已结束，再清理并回读
 该独占测试前缀，记录脱敏结论。确认之前保留该前缀供本次核查使用。
 
-现有 Adapter 固定使用路径式寻址。阿里云的 OSS S3 兼容文档仅支持虚拟主机式寻址，
-`GetBucketVersioning` 和 `ListObjectVersions` 未列入 S3 兼容操作。OSS 原生
-`x-oss-forbid-overwrite` 在启用版本控制后无效。部署需以原样运行的契约探测作为启用证据。
-[OSS S3 兼容性](https://www.alibabacloud.com/help/en/oss/developer-reference/compatibility-with-amazon-s3) ·
-[OSS PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/putobject)
+现有 Adapter 固定使用路径式寻址，部署需以原样运行的契约探测作为启用证据。本地 fixture
+只验证开发行为，真实 AWS S3 后端资格由部署指定的目标取证。
 
-OSS 的 `NoncurrentDays` 按对象变为非当前版本的时间计算。配置前须证明规则只覆盖已退出
-当前和上一个检查点恢复链的版本，再回读生效范围与保留期限。
-[OSS 生命周期配置](https://www.alibabacloud.com/help/en/oss/developer-reference/putbucketlifecycle)
+AWS S3 的 `NoncurrentVersionExpiration` 按对象变为非当前版本的时间及所配规则筛选。
+启用前须证明规则只覆盖已退出当前和上一个检查点恢复链的版本，再回读生效范围与保留期限。
+[AWS S3 生命周期规则](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html)
 
 ### 停止会话的工作区保留
 

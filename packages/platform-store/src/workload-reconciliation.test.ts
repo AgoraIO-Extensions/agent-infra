@@ -45,6 +45,10 @@ import {
 } from "../../../apps/platform-worker/src/kubernetes.fixture.js";
 import { WorkloadKubernetesError } from "../../../apps/platform-worker/src/kubernetes-client.js";
 import { createKubernetesRuntimeAdapterV1 } from "../../../apps/platform-worker/src/kubernetes-runtime-adapter.js";
+import {
+	sessionSandboxDeploymentTokenFixture,
+	sessionSandboxRuntimeAuthFixture,
+} from "../../../apps/platform-worker/src/test-support/session-sandbox-v4.js";
 import { createWorkloadRuntimeV1 } from "../../../apps/platform-worker/src/workload-runtime.js";
 import { catalogFixture } from "../../model-catalog/src/catalog.fixture.js";
 import { agentConfigurationConformanceRecordV1 } from "../../platform-core/src/agent-configuration.conformance.ts";
@@ -2821,7 +2825,12 @@ describe("PostgreSQL Workload steps", () => {
 				runtimeModelVersion: 4 as const,
 				workerId: "worker-a",
 				client: api.client,
-				policy: workloadTestPolicy,
+				policy: {
+					...workloadTestPolicy,
+					codexContainerBoundaryEnabled: true,
+					runtimeAuth: sessionSandboxRuntimeAuthFixture,
+				},
+				containerBoundaryServiceToken: sessionSandboxDeploymentTokenFixture,
 				registry: workloadRegistryFixture({
 					schemaVersion: 1,
 					interactionMode: "platform-adapter",
@@ -2988,7 +2997,13 @@ describe("PostgreSQL Workload steps", () => {
 							...(runtimeModelVersion ? { runtimeModelVersion } : {}),
 							workerId: "worker-a",
 							client: api.client,
-							policy: workloadTestPolicy,
+							policy: {
+								...workloadTestPolicy,
+								codexContainerBoundaryEnabled: true,
+								runtimeAuth: sessionSandboxRuntimeAuthFixture,
+							},
+							containerBoundaryServiceToken:
+								sessionSandboxDeploymentTokenFixture,
 							registry: workloadRegistryFixture({
 								schemaVersion: 1,
 								interactionMode: "platform-adapter",
@@ -3114,8 +3129,11 @@ describe("PostgreSQL Workload steps", () => {
 		const options = {
 			workerId: "worker-a",
 			client: api.client,
+			containerBoundaryServiceToken: sessionSandboxDeploymentTokenFixture,
 			policy: {
 				...workloadTestPolicy,
+				codexContainerBoundaryEnabled: true,
+				runtimeAuth: sessionSandboxRuntimeAuthFixture,
 			},
 			registry: workloadRegistryFixture({
 				schemaVersion: 1,

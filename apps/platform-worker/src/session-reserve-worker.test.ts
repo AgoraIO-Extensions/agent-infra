@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import type {
-	SessionSandboxReserveConfigurationV1,
-	SessionSandboxReserveOperationV1,
-	SessionSandboxResourceIdentityV1,
+import {
+	type SessionRecoveryReserveWriterStateV1,
+	type SessionSandboxReserveConfigurationV1,
+	type SessionSandboxReserveOperationV1,
+	type SessionSandboxResourceIdentityV1,
+	sessionRecoveryClaimSha256V1,
 } from "@agent-infra/platform-core";
 import type { SessionSandboxReserveWorkerClaimV1 } from "@agent-infra/platform-store";
 import type { KubernetesObject } from "@kubernetes/client-node";
@@ -236,7 +238,8 @@ function fixture(
 		read: vi.fn(async (_claim, kind) =>
 			structuredClone(objects.get(kind) ?? null),
 		),
-		create: vi.fn(async (_claim, object) => {
+		create: vi.fn(async (_claim, object, _signal, onDispatch) => {
+			onDispatch?.();
 			calls.push(`create:${object.kind}`);
 			const created = {
 				...object,
@@ -259,6 +262,9 @@ function fixture(
 			businessStateAbsent: true,
 		})),
 	};
+	let readRecoveryState:
+		| (() => SessionRecoveryReserveWriterStateV1)
+		| undefined;
 	const worker = createPlatformSessionReserveWorkerV1({
 		databaseUrl: "postgres://unused",
 		configuration: options.configuration ?? configuration,
@@ -269,10 +275,14 @@ function fixture(
 		leaseDurationMs: 3000,
 		now: () => now,
 		log: options.log,
+		connectRecoveryState: (read) => {
+			readRecoveryState = read;
+		},
 	});
 	running.push(worker);
 	return {
 		worker,
+		recoveryState: () => readRecoveryState?.(),
 		store,
 		adapter,
 		claim,
@@ -589,11 +599,35 @@ describe("Session reserve Worker", () => {
 	it("coalesces overlapping reconciles and waits for its create response on shutdown", async () => {
 		const f = fixture();
 		const pending = Promise.withResolvers<KubernetesObject>();
-		f.adapter.create.mockImplementationOnce(() => pending.promise);
+		f.adapter.create.mockImplementationOnce(
+			(_claim, _object, _signal, dispatched) => {
+				dispatched?.();
+				return pending.promise;
+			},
+		);
+		f.worker.start();
 		const first = f.worker.reconcile();
 		await vi.waitFor(() => expect(f.adapter.create).toHaveBeenCalledOnce());
+		const attempt = f.claim.operations.find(
+			(operation) => operation.operation === "create",
+		);
+		if (!attempt) throw new Error("Expected durable CREATE attempt");
+		const createAttemptSha256 = sessionRecoveryClaimSha256V1(
+			attempt.attemptId,
+			f.claim.deliveryFence,
+		);
+		expect(f.recoveryState()).toEqual({
+			accepting: true,
+			heldClaimSha256: undefined,
+			createAttemptSha256,
+		});
 		const second = f.worker.reconcile();
 		const stopping = f.worker.stop();
+		expect(f.recoveryState()).toEqual({
+			accepting: false,
+			heldClaimSha256: undefined,
+			createAttemptSha256,
+		});
 		expect(f.store.close).not.toHaveBeenCalled();
 		pending.resolve({
 			...f.desired[0],
@@ -604,10 +638,36 @@ describe("Session reserve Worker", () => {
 			},
 		});
 		await Promise.all([first, second, stopping]);
+		expect(f.recoveryState()).toEqual({
+			accepting: false,
+			heldClaimSha256: undefined,
+			createAttemptSha256: undefined,
+		});
 		expect(f.adapter.create).toHaveBeenCalledOnce();
 		expect(f.store.recordCreateResponse).toHaveBeenCalledOnce();
 		expect(f.store.close).toHaveBeenCalledOnce();
 		expect(f.store.markReady).not.toHaveBeenCalled();
+	});
+
+	it("does not report a reserve write when stopping during read-only render", async () => {
+		const f = fixture();
+		const render = Promise.withResolvers<typeof f.desired>();
+		f.adapter.render.mockImplementationOnce(() => render.promise);
+		f.worker.start();
+		const reconciliation = f.worker.reconcile();
+		await vi.waitFor(() => expect(f.adapter.render).toHaveBeenCalledOnce());
+		const stopped = f.worker.stop();
+		try {
+			expect(f.recoveryState()).toMatchObject({
+				accepting: false,
+				heldClaimSha256: undefined,
+				createAttemptSha256: undefined,
+			});
+		} finally {
+			render.resolve(f.desired);
+			await Promise.all([reconciliation, stopped]);
+		}
+		expect(f.adapter.create).not.toHaveBeenCalled();
 	});
 
 	it("does not delete a different current UID while retiring", async () => {
