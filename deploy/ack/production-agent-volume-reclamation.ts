@@ -64,17 +64,22 @@ async function read(cli: AgentVolumeCli, target: Target) {
 	return undefined;
 }
 
-async function targetOutcome(target: Target, cli: AgentVolumeCli): Promise<Outcome> {
-	const state = await read(cli, target);
+function inspectedOutcome(target: Target, state: Inspection | undefined): Outcome | undefined {
 	if (!state) return "unknown";
 	if (state.pvc && !isDeepStrictEqual(state.pvc, target)) return "changed";
 	if (state.journal === "completed") return state.pvc ? "unknown" : "completed";
 	if (state.journal === "started") return state.pvc ? "unknown" : "reconcilable";
-	if (!state.pvc) return "changed";
+	return state.pvc ? undefined : "changed";
+}
+
+async function targetOutcome(target: Target, cli: AgentVolumeCli): Promise<Outcome> {
+	const observed = inspectedOutcome(target, await read(cli, target));
+	if (observed) return observed;
 	try {
 		const candidates = await cli("dry-run", [target.agentId]);
 		if (!Array.isArray(candidates)) return "unknown";
-		if (candidates.length === 0) return "retained";
+		if (candidates.length === 0)
+			return inspectedOutcome(target, await read(cli, target)) ?? "retained";
 		if (candidates.length !== 1 || !isTarget(candidates[0]) || candidates[0].agentId !== target.agentId)
 			return "unknown";
 		return isDeepStrictEqual(candidates[0], target) ? "pending" : "changed";
@@ -88,11 +93,13 @@ async function executeTarget(target: Target, cli: AgentVolumeCli): Promise<Outco
 	try {
 		await cli("execute", target);
 	} catch (error) {
-		refusal = error instanceof Error ? error.message : undefined;
+		// The pinned core throws these refusal codes as bare Errors before calling remove.
+		if (error instanceof Error && Object.getPrototypeOf(error) === Error.prototype) refusal = error.message;
 	}
 	const result = await read(cli, target);
 	if (result?.journal === "completed" && result.pvc === null) return "completed";
-	if (result?.journal === null && (refusal === "AGENT_VOLUME_NOT_ELIGIBLE" || refusal === "AGENT_VOLUME_IDENTITY_CONFLICT")) {
+	if ((result?.journal === null || result?.journal === "started") &&
+		(refusal === "AGENT_VOLUME_NOT_ELIGIBLE" || refusal === "AGENT_VOLUME_IDENTITY_CONFLICT")) {
 		if (!isDeepStrictEqual(result.pvc, target)) return "changed";
 		if (refusal === "AGENT_VOLUME_NOT_ELIGIBLE") return "retained";
 	}

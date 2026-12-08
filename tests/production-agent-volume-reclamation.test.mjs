@@ -61,9 +61,36 @@ test("Plan and status report only anonymous counts, and Apply leaves drift and p
 		assert.deepEqual(
 			commands,
 			outcome === "retained"
-				? ["inspect", "dry-run", "inspect", "dry-run"]
+				? ["inspect", "dry-run", "inspect", "inspect", "dry-run", "inspect"]
 				: ["inspect", "inspect"],
 		);
+	}
+});
+
+test("an empty dry-run rechecks the exact PVC before reporting retention", async (t) => {
+	for (const [name, second, expected] of [
+		["the original disappears", null, "changed"],
+		[
+			"a same-name replacement appears",
+			{ ...target, uid: "replacement" },
+			"changed",
+		],
+		["the fresh read fails", undefined, "unknown"],
+	]) {
+		await t.test(name, async () => {
+			const calls = [];
+			const cli = (mode) => {
+				calls.push(mode);
+				if (mode === "dry-run") return [];
+				if (calls.length === 1) return { journal: null, pvc: target };
+				if (second === undefined) throw new Error("fixture read failure");
+				return { journal: null, pvc: second };
+			};
+			const counts = await inspectApprovedAgentVolumes([target], cli);
+			assert.equal(counts[expected], 1);
+			assert.equal(counts.retained, 0);
+			assert.deepEqual(calls, ["inspect", "dry-run", "inspect"]);
+		});
 	}
 });
 
@@ -173,7 +200,6 @@ test("Apply reports proven pre-write protection and drift while keeping uncertai
 			null,
 			"changed",
 		],
-		["AGENT_VOLUME_NOT_ELIGIBLE", target, "started", "unknown"],
 		["unexpected transport error", target, null, "unknown"],
 	]) {
 		let executed = false;
@@ -190,6 +216,66 @@ test("Apply reports proven pre-write protection and drift while keeping uncertai
 			(await applyApprovedAgentVolumes([target], cli, () => {}))[expected],
 			1,
 		);
+	}
+});
+
+test("Apply classifies second-lock refusals and Status keeps the original started audit", async (t) => {
+	class FixtureDriverError extends Error {}
+	for (const [name, error, pvc, outcome, status] of [
+		[
+			"a new reference",
+			new Error("AGENT_VOLUME_NOT_ELIGIBLE"),
+			target,
+			"retained",
+			"unknown",
+		],
+		[
+			"a resourceVersion change",
+			new Error("AGENT_VOLUME_IDENTITY_CONFLICT"),
+			{ ...target, resourceVersion: "456" },
+			"changed",
+			"changed",
+		],
+		[
+			"a lost response",
+			new Error("fixture transport failure"),
+			target,
+			"unknown",
+			"unknown",
+		],
+		[
+			"a driver error resembles a core refusal",
+			new FixtureDriverError("AGENT_VOLUME_NOT_ELIGIBLE"),
+			target,
+			"unknown",
+			"unknown",
+		],
+	]) {
+		await t.test(name, async () => {
+			let executions = 0;
+			const cli = (mode) => {
+				if (mode === "dry-run") return [target];
+				if (mode === "inspect")
+					return executions
+						? { journal: "started", pvc }
+						: { journal: null, pvc: target };
+				executions++;
+				throw error;
+			};
+			assert.equal(
+				(await applyApprovedAgentVolumes([target], cli, () => {}))[outcome],
+				1,
+			);
+			assert.equal(
+				(await inspectApprovedAgentVolumes([target], cli))[status],
+				1,
+			);
+			assert.equal(
+				(await applyApprovedAgentVolumes([target], cli, () => {}))[status],
+				1,
+			);
+			assert.equal(executions, 1);
+		});
 	}
 });
 
