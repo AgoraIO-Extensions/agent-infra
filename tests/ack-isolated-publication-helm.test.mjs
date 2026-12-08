@@ -126,7 +126,7 @@ function cliSources(directory, baselineReleaseHash, env) {
 		"configuration-source-preflight.ts",
 		"copy-helm-history.ts",
 		"github-oidc-credential.ts",
-		"isolated-maintenance.ts",
+		"isolated-maintenance-target.ts",
 		"isolated-publication-admission.ts",
 		"isolated-publication-drift.ts",
 		"isolated-publication-plan.ts",
