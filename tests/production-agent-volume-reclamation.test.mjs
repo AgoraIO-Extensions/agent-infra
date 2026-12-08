@@ -58,7 +58,12 @@ test("Plan and status report only anonymous counts, and Apply leaves drift and p
 			(await applyApprovedAgentVolumes([target], cli, () => {}))[outcome],
 			1,
 		);
-		assert.deepEqual(commands, ["dry-run", "inspect", "dry-run", "inspect"]);
+		assert.deepEqual(
+			commands,
+			outcome === "retained"
+				? ["inspect", "dry-run", "inspect", "dry-run"]
+				: ["inspect", "inspect"],
+		);
 	}
 });
 
@@ -82,7 +87,7 @@ test("Apply reads back an uncertain response without replaying its deletion", as
 		(await applyApprovedAgentVolumes([target], cli, () => {})).unknown,
 		1,
 	);
-	assert.deepEqual(commands, ["dry-run", "inspect", "execute", "inspect"]);
+	assert.deepEqual(commands, ["inspect", "dry-run", "execute", "inspect"]);
 	assert.equal(
 		(await applyApprovedAgentVolumes([target], cli, () => {})).unknown,
 		1,
@@ -98,6 +103,94 @@ test("Apply reads back an uncertain response without replaying its deletion", as
 		1,
 	);
 	assert.equal(commands.filter((mode) => mode === "execute").length, 2);
+});
+
+test("an unreadable target does not hide independent audit states or prevent safe reconciliation", async () => {
+	const targets = ["unreadable", "in-progress", "vanished", "eligible"].map(
+		(agentId, index) => ({
+			...target,
+			agentId,
+			uid: agentId,
+			name: `agent-${String(index + 1).padStart(32, "0")}-data`,
+		}),
+	);
+	const [unreadable, inProgress, vanished, eligible] = targets;
+	const touched = [];
+	let settled = false;
+	const cli = (mode, input) => {
+		if (mode === "dry-run") {
+			if (input.includes(unreadable.agentId))
+				throw new Error("fixture discovery failed");
+			return [eligible];
+		}
+		if (mode === "execute") {
+			touched.push(input.agentId);
+			if (input === vanished) settled = true;
+			return;
+		}
+		if (input === vanished)
+			return { journal: settled ? "completed" : "started", pvc: null };
+		if (input === inProgress) return { journal: "started", pvc: inProgress };
+		if (input === eligible && touched.includes(eligible.agentId))
+			return { journal: "completed", pvc: null };
+		return { journal: null, pvc: input };
+	};
+	const before = await inspectApprovedAgentVolumes(targets, cli);
+	assert.equal(before.unknown, 2);
+	assert.equal(before.reconcilable, 1);
+	assert.equal(before.pending, 1);
+	assert.deepEqual(touched, []);
+	const { requireAgentVolumeOutcome } = await import(
+		"../deploy/ack/production-agent-volume-reclamation.ts"
+	);
+	assert.throws(
+		() => requireAgentVolumeOutcome("agent-volume-plan", "plan", before),
+		/AGENT_VOLUME_OUTCOME_UNKNOWN/u,
+	);
+	assert.throws(
+		() => requireAgentVolumeOutcome("agent-volume-status", "plan", before),
+		/AGENT_VOLUME_OUTCOME_UNKNOWN/u,
+	);
+	assert.doesNotThrow(() =>
+		requireAgentVolumeOutcome("agent-volume-apply", "plan", before),
+	);
+	const after = await applyApprovedAgentVolumes(targets, cli, () => {});
+	assert.equal(after.unknown, 2);
+	assert.equal(after.completed, 2);
+	assert.deepEqual(touched, [vanished.agentId, eligible.agentId]);
+	assert.throws(
+		() => requireAgentVolumeOutcome("agent-volume-apply", "apply", after),
+		/AGENT_VOLUME_OUTCOME_UNKNOWN/u,
+	);
+});
+
+test("Apply reports proven pre-write protection and drift while keeping uncertain responses unknown", async () => {
+	for (const [code, afterPvc, afterJournal, expected] of [
+		["AGENT_VOLUME_NOT_ELIGIBLE", target, null, "retained"],
+		[
+			"AGENT_VOLUME_IDENTITY_CONFLICT",
+			{ ...target, resourceVersion: "456" },
+			null,
+			"changed",
+		],
+		["AGENT_VOLUME_NOT_ELIGIBLE", target, "started", "unknown"],
+		["unexpected transport error", target, null, "unknown"],
+	]) {
+		let executed = false;
+		const cli = (mode) => {
+			if (mode === "dry-run") return [target];
+			if (mode === "inspect")
+				return executed
+					? { journal: afterJournal, pvc: afterPvc }
+					: { journal: null, pvc: target };
+			executed = true;
+			throw new Error(code);
+		};
+		assert.equal(
+			(await applyApprovedAgentVolumes([target], cli, () => {}))[expected],
+			1,
+		);
+	}
 });
 
 test("named production commands only take the approved manifest or native Plan reference", async () => {
@@ -311,7 +404,7 @@ test("the tunnel is bound to production and resolves only the installed Worker's
 	);
 	const nsUid = "00000000-1111-2222-3333-444444444444";
 	const metadata = { namespace: "agent-infra", uid: nsUid };
-	const databaseUrl =
+	let databaseUrl =
 		"postgresql://fixture-user:fixture-password@agent-infra-postgres:5432/agent_infra_platform";
 	const records = {
 		namespace: { metadata },
@@ -373,6 +466,27 @@ test("the tunnel is bound to production and resolves only the installed Worker's
 		() => readAgentVolumeInstallation(kube, "foreign-namespace"),
 		/^Error: AGENT_VOLUME_INSTALLATION_UNVERIFIED$/u,
 	);
+	const originalUrl = databaseUrl;
+	for (const query of [
+		"?user=other",
+		"?database=other",
+		"?options=-c%20role%3Dother",
+		"?sslmode=require&sslmode=disable",
+		"?sslmode=prefer",
+		"?sslmode=require&sslrootcert=system",
+	]) {
+		databaseUrl = originalUrl + query;
+		assert.throws(
+			() => readAgentVolumeInstallation(kube, nsUid),
+			/AGENT_VOLUME_INSTALLATION_UNVERIFIED/u,
+		);
+	}
+	databaseUrl = `${originalUrl}?sslmode=verify-full`;
+	assert.deepEqual(readAgentVolumeInstallation(kube, nsUid).ssl, {
+		servername: "agent-infra-postgres",
+		rejectUnauthorized: true,
+	});
+	databaseUrl = originalUrl;
 	records.pod.metadata.ownerReferences[0].uid = "different-controller";
 	assert.throws(
 		() => readAgentVolumeInstallation(kube, nsUid),

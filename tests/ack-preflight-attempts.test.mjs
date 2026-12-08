@@ -1146,7 +1146,7 @@ test("cutover reconciles a protected deploy refusal before new measurement autho
 		digest: `sha256:${String(id).padStart(64, "0")}`,
 		text: JSON.stringify(receipt),
 		run: {
-			id: Number(receipt.run.id),
+			id: Number(receipt.run?.id ?? attempt.id),
 			head_sha: executor,
 			head_branch: "main",
 			repository_id: repo.id,
@@ -1312,6 +1312,53 @@ test("cutover reconciles a protected deploy refusal before new measurement autho
 			await assert.rejects(verify("plan"), historyUnconfirmed);
 		});
 	}
+
+	await t.test(
+		"counts a bound volume Apply without admitting an anonymous impostor",
+		async () => {
+			const detail = {
+				approvedSha256:
+					"0fcb1ae75d058c1ddede6f601a314eacd0bd5988844535c8673835e6b4764ed9",
+				policySha256:
+					"070abbd967c1805ab5ea31d72cd90422bf186bfdab16060e13ce4af273ab0bf3",
+				planSha256: "a".repeat(64),
+				counts: {
+					pending: 0,
+					retained: 0,
+					changed: 0,
+					unknown: 1,
+					reconcilable: 0,
+					completed: 83,
+				},
+			};
+			const volumePlan = { stage: "apply-preflight-completed", ...detail };
+			const volumeApply = { stage: "apply-incomplete", ...detail };
+			historicalPlan = artifact(21, volumePlan);
+			historicalApply = artifact(22, volumeApply);
+			await assert.rejects(verify("plan"), historyUnconfirmed);
+			attempt.display_title =
+				"workflow_dispatch | deploy-production | agent-volume-apply";
+			try {
+				const binding = await verify("plan");
+				assert.notEqual(binding, originalPlanProof);
+				for (const invalid of [
+					artifact(22, { ...volumeApply, planSha256: "b".repeat(64) }),
+					artifact(22, { ...volumeApply, sourceSha: historyExecutor }),
+					artifact(22, volumeApply, oldExecutor),
+				]) {
+					historicalApply = invalid;
+					await assert.rejects(verify("plan"), historyUnconfirmed);
+				}
+				historicalApply = artifact(22, volumeApply);
+				await assert.rejects(
+					verify("apply", originalPlanProof),
+					/PREFLIGHT_CUTOVER_PLAN_UNCONFIRMED/u,
+				);
+			} finally {
+				delete attempt.display_title;
+			}
+		},
+	);
 
 	historicalApply = originalApply;
 	historicalPlan = artifact(23, plan);

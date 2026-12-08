@@ -15,7 +15,7 @@ import { recordProtectedLegacyCutover } from "./production-preflight-cutover.ts"
 import { applyLegacyRetirement, readLegacyRetirementPlan, type LegacyRetirementPlan } from "./production-preflight-retirement.ts";
 import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentVolumeWorkflowPath, applyApprovedAgentVolumes,
 	approvedAgentVolumeBatch, inspectApprovedAgentVolumes, readAgentVolumeInstallation, readAgentVolumeMaterial,
-	requireAgentVolumeExecutor, requireAgentVolumePlan, type AgentVolumeCli } from "./production-agent-volume-reclamation.ts";
+	requireAgentVolumeExecutor, requireAgentVolumeOutcome, requireAgentVolumePlan, type AgentVolumeCli } from "./production-agent-volume-reclamation.ts";
 import { openDatabasePortForward } from "./database-port-forward.ts";
 import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
 import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
@@ -2947,14 +2947,19 @@ async function reclaimAgentVolumes(context: Context) {
 	const buildEnv = { PATH: context.env.PATH, HOME: context.env.HOME, pnpm_config_registry: "https://registry.npmmirror.com" };
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), agentVolumeCliSource, context.source],
 		{ env: { ...buildEnv, GH_TOKEN: context.env.GH_TOKEN }, secret: true });
-	for (const args of [
-		["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "@agent-infra/platform-worker..."],
-		["--filter", "@agent-infra/platform-worker...", "build"],
-	]) capture(context, "pnpm", args, { cwd: context.source, env: buildEnv, secret: true, timeout: 10 * 60 * 1000 });
+	const executor = context.env.GITHUB_WORKSPACE!;
+	for (const [cwd, filter] of [
+		[context.source, "@agent-infra/platform-worker..."],
+		// The protected executor supplies the original store adapter with explicit transport and silent notices.
+		[executor, "@agent-infra/platform-store..."],
+	]) for (const args of [
+		["install", "--frozen-lockfile", "--ignore-scripts", "--filter", filter],
+		["--filter", filter, "build"],
+	]) capture(context, "pnpm", args, { cwd, env: buildEnv, secret: true, timeout: 10 * 60 * 1000 });
 	const app = join(context.source, "apps", "platform-worker");
 	const workerRequire = createRequire(join(app, "package.json"));
 	const { KubeConfig } = await import(pathToFileURL(workerRequire.resolve("@kubernetes/client-node")).href);
-	const { PostgresAgentVolumeReclamationStoreV1 } = await import(pathToFileURL(join(context.source, "packages", "platform-store", "dist", "index.mjs")).href);
+	const { PostgresAgentVolumeReclamationStoreV1 } = await import(pathToFileURL(join(executor, "packages", "platform-store", "dist", "index.mjs")).href);
 	const { runAgentVolumeReclamationV1 } = await import(pathToFileURL(join(app, "dist", "agentVolumeReclamation.mjs")).href);
 	const config = new KubeConfig();
 	config.loadFromFile(context.env.KUBECONFIG!);
@@ -2968,7 +2973,9 @@ async function reclaimAgentVolumes(context: Context) {
 		const database = new URL(installed.databaseUrl);
 		database.hostname = "127.0.0.1";
 		database.port = String(await port);
-		const store = new PostgresAgentVolumeReclamationStoreV1(database.href, material.policy.namespaceRef, "production-agent-volume-reclamation");
+		database.search = "";
+		const store = new PostgresAgentVolumeReclamationStoreV1(database.href, material.policy.namespaceRef,
+			"production-agent-volume-reclamation", installed.ssl);
 		try {
 			const apply = context.phase === "apply";
 			const checkBeforeWrite = () => {
@@ -2984,9 +2991,7 @@ async function reclaimAgentVolumes(context: Context) {
 				? await applyApprovedAgentVolumes(material.targets, cli, checkBeforeWrite)
 				: await inspectApprovedAgentVolumes(material.targets, cli);
 			context.receipt.agentVolumeReclamation = { approvedSha256, policySha256, planSha256, counts };
-			if (counts.unknown > 0) throw new Error("AGENT_VOLUME_OUTCOME_UNKNOWN");
-			if (context.inputs.command === "agent-volume-plan" && counts.changed + counts.retained > 0)
-				throw new Error("AGENT_VOLUME_APPROVED_TARGET_CHANGED");
+			requireAgentVolumeOutcome(context.inputs.command, context.phase, counts);
 		} finally {
 			await store.close();
 		}

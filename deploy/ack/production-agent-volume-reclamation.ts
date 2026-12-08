@@ -64,40 +64,65 @@ async function read(cli: AgentVolumeCli, target: Target) {
 	return undefined;
 }
 
+async function targetOutcome(target: Target, cli: AgentVolumeCli): Promise<Outcome> {
+	const state = await read(cli, target);
+	if (!state) return "unknown";
+	if (state.pvc && !isDeepStrictEqual(state.pvc, target)) return "changed";
+	if (state.journal === "completed") return state.pvc ? "unknown" : "completed";
+	if (state.journal === "started") return state.pvc ? "unknown" : "reconcilable";
+	if (!state.pvc) return "changed";
+	try {
+		const candidates = await cli("dry-run", [target.agentId]);
+		if (!Array.isArray(candidates)) return "unknown";
+		if (candidates.length === 0) return "retained";
+		if (candidates.length !== 1 || !isTarget(candidates[0]) || candidates[0].agentId !== target.agentId)
+			return "unknown";
+		return isDeepStrictEqual(candidates[0], target) ? "pending" : "changed";
+	} catch {
+		return "unknown";
+	}
+}
+
+async function executeTarget(target: Target, cli: AgentVolumeCli): Promise<Outcome> {
+	let refusal: string | undefined;
+	try {
+		await cli("execute", target);
+	} catch (error) {
+		refusal = error instanceof Error ? error.message : undefined;
+	}
+	const result = await read(cli, target);
+	if (result?.journal === "completed" && result.pvc === null) return "completed";
+	if (result?.journal === null && (refusal === "AGENT_VOLUME_NOT_ELIGIBLE" || refusal === "AGENT_VOLUME_IDENTITY_CONFLICT")) {
+		if (!isDeepStrictEqual(result.pvc, target)) return "changed";
+		if (refusal === "AGENT_VOLUME_NOT_ELIGIBLE") return "retained";
+	}
+	// A request may have reached the provider. Only inspect the original operation.
+	return "unknown";
+}
+
 async function checkBatch(targets: Target[], cli: AgentVolumeCli, beforeWrite?: () => void) {
-	const candidates = await cli("dry-run", targets.map(({ agentId }) => agentId));
-	if (!Array.isArray(candidates) || !candidates.every(isTarget))
-		throw new Error("AGENT_VOLUME_READBACK_INVALID");
-	const byAgent = new Map(candidates.map((target) => [target.agentId, target]));
 	const counts = Object.fromEntries(outcomes.map((outcome) => [outcome, 0])) as Record<Outcome, number>;
 	let checkedWrite = false;
 	for (const target of targets) {
-		const state = await read(cli, target);
-		let outcome: Outcome;
-		if (!state) outcome = "unknown";
-		else if (state.pvc && !isDeepStrictEqual(state.pvc, target)) outcome = "changed";
-		else if (state.journal === "completed") outcome = state.pvc ? "unknown" : "completed";
-		else if (state.journal === "started") outcome = state.pvc ? "unknown" : "reconcilable";
-		else if (!state.pvc) outcome = "changed";
-		else if (!byAgent.has(target.agentId)) outcome = "retained";
-		else outcome = isDeepStrictEqual(byAgent.get(target.agentId), target) ? "pending" : "changed";
-
+		let outcome = await targetOutcome(target, cli);
 		if (beforeWrite && (outcome === "pending" || outcome === "reconcilable")) {
 			if (!checkedWrite) {
 				beforeWrite();
 				checkedWrite = true;
 			}
-			try {
-				await cli("execute", target);
-			} catch {
-				// A request may have reached the provider. Only inspect the original operation.
-			}
-			const result = await read(cli, target);
-			outcome = result?.journal === "completed" && result.pvc === null ? "completed" : "unknown";
+			outcome = await executeTarget(target, cli);
 		}
 		counts[outcome]++;
 	}
 	return counts;
+}
+
+export function requireAgentVolumeOutcome(command: string, phase: "plan" | "apply", counts: Record<Outcome, number>) {
+	// Apply preflight has already bound the original approved Plan. The writer can still reconcile independent targets.
+	if (counts.unknown > 0 && !(command === "agent-volume-apply" && phase === "plan"))
+		throw new Error("AGENT_VOLUME_OUTCOME_UNKNOWN");
+	if (command === "agent-volume-plan" && counts.changed + counts.retained > 0)
+		throw new Error("AGENT_VOLUME_APPROVED_TARGET_CHANGED");
 }
 
 export function inspectApprovedAgentVolumes(targets: Target[], cli: AgentVolumeCli) {
@@ -164,7 +189,7 @@ export function requireAgentVolumePlan(
 
 export const agentVolumeMaterialKey = "agent-volume-reclamation-4985.json";
 export const agentVolumeCliSource = "08624aa2e72ccf71ddad75860a00ca1e6361a46a";
-const approvedPolicySha256 = "070abbd967c1805ab5ea31d72cd90422bf186bfdab16060e13ce4af273ab0bf3";
+export const approvedPolicySha256 = "070abbd967c1805ab5ea31d72cd90422bf186bfdab16060e13ce4af273ab0bf3";
 const namespace = "agent-infra";
 const postgresHost = "agent-infra-postgres";
 const postgresPod = postgresHost + "-0";
@@ -221,15 +246,23 @@ export function readAgentVolumeInstallation(kube: (args: string[]) => string, na
 			throw new Error();
 		const databaseUrl = Buffer.from(encoded, "base64").toString("utf8");
 		const connection = new URL(databaseUrl);
+		const transport = [...connection.searchParams];
+		const sslMode = connection.searchParams.get("sslmode");
+		if (transport.length > 1 || (transport.length === 1 && !["disable", "require", "verify-full"].includes(sslMode ?? "")))
+			throw new Error();
 		if (
 			!["postgres:", "postgresql:"].includes(connection.protocol) ||
 			![postgresHost, `${postgresHost}.${namespace}`, `${postgresHost}.${namespace}.svc`, `${postgresHost}.${namespace}.svc.cluster.local`].includes(connection.hostname) ||
 			!["", "5432"].includes(connection.port) || connection.pathname !== "/agent_infra_platform" ||
-			!connection.username || !connection.password || connection.hash
+			!/^[a-zA-Z_][a-zA-Z0-9_.-]{0,62}$/u.test(decodeURIComponent(connection.username)) ||
+			!connection.password || decodeURIComponent(connection.password).includes("\0") || connection.hash
 		) throw new Error();
 		return {
 			binding: [namespaceUid, pg.metadata.uid, pod.metadata.uid, worker.metadata.uid, secretUid, resourceVersion],
 			databaseUrl,
+			ssl: sslMode === "verify-full"
+				? { servername: connection.hostname, rejectUnauthorized: true }
+				: sslMode === "require" ? "require" as const : false,
 			postgresPod,
 		};
 	} catch {
