@@ -531,6 +531,61 @@ const manifestReceipt = {
 };
 const encodedManifest = Buffer.from(materialManifest).toString("base64");
 
+const bindingTemplates = ["claude", "codex", "opencode", "pi"];
+const bindingDigest = (char) => `sha256:${char.repeat(64)}`;
+// Names in the order the executor writes them; one character per digest.
+const bindingDigests = (chars) =>
+	Object.fromEntries(
+		["CLAUDE", "CODEX", "OPENCODE", "PI", "RUNTIME_HOST", "WORKER"].map(
+			(name, index) => [name, bindingDigest(chars[index])],
+		),
+	);
+// The harness release: codex 6, claude 7, opencode 8, pi 9, RuntimeHost 5, Worker 3.
+const releaseBindingDigests = bindingDigests("768953");
+function syntheticImageBindings(currentDigests, retainedChar = "e") {
+	const row = (role, id, imageDigest) => ({
+		templateId: id,
+		imageDigest,
+		...(role === "worker"
+			? { imageRepository: `bindings-marker.invalid/agent-runtime-${id}` }
+			: {}),
+		driver: `${id}-driver`,
+		protocol: "fixture-protocol",
+		...(role === "api" ? { reasoningLevels: [] } : {}),
+		...(id === "codex" ? { transport: "paseo-sdk-pod" } : {}),
+	});
+	const rows = (role) =>
+		bindingTemplates.flatMap((id) => [
+			row(role, id, bindingDigest(retainedChar)),
+			row(role, id, currentDigests[id.toUpperCase()]),
+		]);
+	return Buffer.from(
+		`${JSON.stringify(
+			{
+				registry: {
+					endpoint: "https://bindings-marker.invalid",
+					imageReferencePrefix: "bindings-marker.invalid",
+				},
+				digests: currentDigests,
+				bindings: { api: rows("api"), worker: rows("worker") },
+			},
+			null,
+			2,
+		)}\n`,
+	);
+}
+const bindingsPath = `release-config/${sourceSha}/image-bindings.json`;
+// The harness checkout's bindings file, as an unchanged cluster baseline stores it.
+const unchangedBindings = syntheticImageBindings(
+	releaseBindingDigests,
+).toString("base64");
+const bindingsReceipt = {
+	path: bindingsPath,
+	sha256: createHash("sha256")
+		.update(syntheticImageBindings(releaseBindingDigests))
+		.digest("hex"),
+};
+
 function harness({
 	main: remoteMain = helmSha,
 	gateReasons = [],
@@ -582,6 +637,8 @@ function harness({
 	evaluationStaged = false,
 	retirementSource = executorSha,
 	retirementFixture,
+	imageBindings = true,
+	omitPublishedImage,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -646,6 +703,13 @@ function harness({
 		"synthetic preflight",
 	);
 	const releaseConfig = join(baseline, "release-config", sourceSha);
+	if (imageBindings) {
+		mkdirSync(releaseConfig, { recursive: true });
+		writeFileSync(
+			join(releaseConfig, "image-bindings.json"),
+			syntheticImageBindings(releaseBindingDigests),
+		);
+	}
 	for (const result of [
 		"evidence/run",
 		"worker/execution-capacity-profiles.json",
@@ -1571,7 +1635,13 @@ if [[ -n "$PNPM_REGISTRY_PROBE_PATH" ]]; then
 fi
 `,
 	);
-	const rows = Object.values(manifests).flatMap((m) => Object.values(m.images));
+	const rows = Object.values(manifests)
+		.flatMap((m) => Object.values(m.images))
+		.filter(
+			(image) =>
+				image.repository !==
+				`ghcr.io/agoraio-extensions/agent-infra/${omitPublishedImage}`,
+		);
 	rows.push({
 		repository: "ghcr.io/agoraio-extensions/agent-infra/custom-agent-base",
 		digest: `sha256:${"0".repeat(64)}`,
@@ -1758,6 +1828,7 @@ esac`,
 		root,
 		recovery,
 		baseline,
+		currentRelease: current,
 		clusterBaseline,
 		evaluationInputFile,
 		historyConfigMap,
@@ -7947,6 +8018,7 @@ test("#4562 apply verifies exact cluster bytes and publishes only changed paths 
 		updated: [
 			{ path: "config/api/key", sha256: digest },
 			{ path: "material/key", sha256: digest },
+			bindingsReceipt,
 			manifestReceipt,
 		],
 		removed: [],
@@ -7958,6 +8030,7 @@ test("#4562 apply verifies exact cluster bytes and publishes only changed paths 
 	assert.deepEqual(files, {
 		"config/api/key": syntheticSecret.toString("base64"),
 		"material/key": syntheticSecret.toString("base64"),
+		[bindingsPath]: unchangedBindings,
 		"secrets.json": encodedManifest,
 	});
 	assert.match(h.summary(), new RegExp(digest));
@@ -8000,6 +8073,7 @@ test("#4562 a changed or removed file is reported once and unchanged files survi
 				path: "material/key",
 				sha256: createHash("sha256").update(syntheticSecret).digest("hex"),
 			},
+			bindingsReceipt,
 		],
 		removed: [
 			{
@@ -8057,9 +8131,9 @@ for (const option of [
 		assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
 		if (option === "FAIL_BASELINE_WRITE") {
 			assert.equal(h.receipt().secretBaseline.writeOutcome, "unknown");
-			assert.equal(h.receipt().secretBaseline.updated.length, 3);
+			assert.equal(h.receipt().secretBaseline.updated.length, 4);
 		} else {
-			assert.equal(h.receipt().secretBaseline.updated.length, 3);
+			assert.equal(h.receipt().secretBaseline.updated.length, 4);
 			assert.equal(
 				h.receipt().secretBaseline.readbackVerified,
 				option === "FAIL_MATERIALIZE",
@@ -8113,7 +8187,7 @@ test("#4562 the restricted deploy identity initializes the precreated Secret wit
 		PATCH_ONLY: "1",
 	};
 	assert.equal(h.run("apply", apply), 0);
-	assert.equal(h.receipt().secretBaseline.updated.length, 3);
+	assert.equal(h.receipt().secretBaseline.updated.length, 4);
 	assert.equal(
 		JSON.parse(readFileSync(h.clusterBaseline)).metadata.resourceVersion,
 		"2",
@@ -8138,6 +8212,7 @@ test("#4562 a successful patch keeps its file digests when readback fails and a 
 		updated: [
 			{ path: "config/api/key", sha256: digest },
 			{ path: "material/key", sha256: digest },
+			bindingsReceipt,
 			manifestReceipt,
 		],
 		removed: [],
@@ -8193,6 +8268,7 @@ test("#4562 an initially unchanged baseline removed after its first read stops A
 	const files = {
 		"config/api/key": key,
 		"material/key": key,
+		[bindingsPath]: unchangedBindings,
 		"secrets.json": encodedManifest,
 	};
 	writeFileSync(
@@ -8282,6 +8358,7 @@ test("#4562 a missing digest prevents first-time result import even with an unch
 					JSON.stringify({
 						"config/api/key": key,
 						"material/key": key,
+						[bindingsPath]: unchangedBindings,
 						"secrets.json": encodedManifest,
 					}),
 				).toString("base64"),
@@ -8375,6 +8452,7 @@ test("#4562 an unchanged baseline disappearing during the final gate stops resul
 					JSON.stringify({
 						"config/api/key": key,
 						"material/key": key,
+						[bindingsPath]: unchangedBindings,
 						"secrets.json": encodedManifest,
 					}),
 				).toString("base64"),
@@ -9122,4 +9200,234 @@ test("#4562 a late server commit preserves attempted digests across the retry", 
 		assert.deepEqual(receipt.updated, []);
 		assert.equal(writes, 1);
 	}
+});
+
+// #5045: the deployed revision adopted these bindings; private main no longer has them.
+const previousBindingDigests = bindingDigests("abcdff");
+function seedDeployedBindings(h, bytes, releaseHash) {
+	const files = { [bindingsPath]: Buffer.from(bytes).toString("base64") };
+	const hash = createHash("sha256")
+		.update(
+			JSON.stringify(
+				Object.keys(files)
+					.sort()
+					.map((path) => [path, files[path]]),
+			),
+		)
+		.digest("hex");
+	writeFileSync(
+		h.clusterBaseline,
+		JSON.stringify({
+			type: "Opaque",
+			metadata: { resourceVersion: "1" },
+			data: { "files.gz": gzipSync(JSON.stringify(files)).toString("base64") },
+		}),
+	);
+	h.selectDeployedRelease(
+		JSON.stringify({
+			...h.currentRelease,
+			secretBaselineSha256: releaseHash ?? hash,
+			secretBaselineReleaseScoped: true,
+			environmentCommit: helmSha,
+		}),
+	);
+}
+const checkoutBindings = (h) =>
+	join(
+		h.env().RUNNER_TEMP,
+		"deploy-executor/helm/agent-infra/.secrets/prod",
+		bindingsPath,
+	);
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const archivedLog = (h) =>
+	gunzipSync(
+		Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+	).toString("utf8");
+const tagDiff = { DEPLOY_COMMAND: "diff", DEPLOY_VERSION: "v1.2.3" };
+
+test("#5045 image bindings: diff derives a missing release file from the deployed revision", (t) => {
+	const h = harness({ imageBindings: false });
+	t.after(h.cleanup);
+	seedDeployedBindings(h, syntheticImageBindings(previousBindingDigests));
+	assert.equal(h.run("plan", tagDiff), 0, h.receipt().error);
+	const bytes = readFileSync(checkoutBindings(h));
+	const derived = JSON.parse(bytes);
+	const base = JSON.parse(syntheticImageBindings(previousBindingDigests));
+	assert.deepEqual(derived.digests, releaseBindingDigests);
+	assert.deepEqual(derived.registry, base.registry);
+	for (const role of ["api", "worker"]) {
+		const rows = derived.bindings[role];
+		assert.equal(rows.length, 12);
+		assert.deepEqual(rows.slice(0, 8), base.bindings[role]);
+		assert.deepEqual(
+			rows.slice(8),
+			base.bindings[role]
+				.filter((row) => row.imageDigest !== bindingDigest("e"))
+				.map((row) => ({
+					...row,
+					imageDigest: releaseBindingDigests[row.templateId.toUpperCase()],
+				})),
+		);
+	}
+	assert.deepEqual(h.receipt().imageBindings, {
+		baseRevision: 112,
+		baseSourceSha: sourceSha,
+		sha256: sha256(bytes),
+		rows: { api: 12, worker: 12 },
+	});
+	assert.match(h.summary(), /Image bindings \| derived from revision 112/u);
+	for (const output of [
+		h.summary(),
+		JSON.stringify(h.receipt()),
+		h.output(),
+		archivedLog(h),
+	])
+		assert.equal(output.includes("bindings-marker.invalid"), false);
+	assert.match(archivedLog(h), /image bindings derived from revision 112/u);
+});
+
+test("#5045 image bindings: Apply derives the planned bytes and adopts them for verify", (t) => {
+	const h = harness({ imageBindings: false, acceptance: true });
+	t.after(h.cleanup);
+	seedDeployedBindings(h, syntheticImageBindings(previousBindingDigests));
+	const executor = join(h.env().RUNNER_TEMP, "deploy-executor");
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.match(h.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+	assert.deepEqual(h.calls(), []);
+	rmSync(executor, { recursive: true });
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	const planned = h.receipt().imageBindings;
+	assert.equal(planned.rows.api, 12);
+	const identity = [
+		...h.output().matchAll(/^release_identity=([a-f0-9]{64})$/gmu),
+	].at(-1)[1];
+	rmSync(executor, { recursive: true });
+	assert.equal(
+		h.run("apply", { ...deployApply, PLANNED_RELEASE: identity }),
+		0,
+		h.receipt().error,
+	);
+	assert.deepEqual(h.receipt().imageBindings, planned);
+	assert.deepEqual(
+		h
+			.receipt()
+			.secretBaseline.updated.find((entry) => entry.path === bindingsPath),
+		{ path: bindingsPath, sha256: planned.sha256 },
+	);
+	assert.equal(JSON.parse(h.deployedRelease()).secretBaselineSha256.length, 64);
+	rmSync(executor, { recursive: true });
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().imageBindings, undefined);
+	assert.equal(sha256(readFileSync(checkoutBindings(h))), planned.sha256);
+});
+
+test("#5045 image bindings: a redeploy of the deployed images reproduces the adopted file", (t) => {
+	const h = harness({ imageBindings: false });
+	t.after(h.cleanup);
+	const adopted = syntheticImageBindings(releaseBindingDigests);
+	seedDeployedBindings(h, adopted);
+	assert.equal(h.run("plan", tagDiff), 0, h.receipt().error);
+	assert.equal(h.receipt().imageBindings.sha256, sha256(adopted));
+	assert.deepEqual(h.receipt().imageBindings.rows, { api: 8, worker: 8 });
+});
+
+test("#5045 image bindings: a reviewed release file is used unchanged", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	seedDeployedBindings(h, syntheticImageBindings(previousBindingDigests));
+	assert.equal(h.run("plan", tagDiff), 0, h.receipt().error);
+	assert.equal(h.receipt().imageBindings, undefined);
+	assert.equal(
+		sha256(readFileSync(checkoutBindings(h))),
+		bindingsReceipt.sha256,
+	);
+	assert.doesNotMatch(h.summary(), /Image bindings/u);
+});
+
+test("#5045 image bindings: an unavailable deployed base stops before any deployment entry", (t) => {
+	for (const seed of [
+		undefined,
+		(h) =>
+			seedDeployedBindings(
+				h,
+				syntheticImageBindings(previousBindingDigests),
+				"f".repeat(64),
+			),
+	]) {
+		const h = harness({ imageBindings: false });
+		t.after(h.cleanup);
+		seed?.(h);
+		assert.equal(h.run("plan", tagDiff), 1);
+		assert.match(h.receipt().error, /DEPLOY_IMAGE_BINDINGS_BASE_UNAVAILABLE/u);
+		assert.deepEqual(h.calls(), []);
+		assert.equal(existsSync(checkoutBindings(h)), false);
+		assert.equal(h.receipt().imageBindings, undefined);
+	}
+});
+
+test("#5045 image bindings: an invalid deployed base stops before any deployment entry", (t) => {
+	const h = harness({ imageBindings: false });
+	t.after(h.cleanup);
+	seedDeployedBindings(h, Buffer.from("not json"));
+	assert.equal(h.run("plan", tagDiff), 1);
+	assert.match(h.receipt().error, /DEPLOY_IMAGE_BINDINGS_BASE_INVALID/u);
+	assert.deepEqual(h.calls(), []);
+	assert.equal(existsSync(checkoutBindings(h)), false);
+});
+
+test("#5045 image bindings: a publication without one of the images is unpublished", (t) => {
+	const h = harness({
+		imageBindings: false,
+		omitPublishedImage: "platform-worker",
+	});
+	t.after(h.cleanup);
+	seedDeployedBindings(h, syntheticImageBindings(previousBindingDigests));
+	assert.equal(h.run("plan", tagDiff), 1);
+	assert.match(h.receipt().error, /DEPLOY_VERSION_UNPUBLISHED/u);
+	assert.deepEqual(h.calls(), []);
+	assert.equal(existsSync(checkoutBindings(h)), false);
+});
+
+test("#5045 image bindings: a derived digest missing from the internal registry fails diff", (t) => {
+	const h = harness({ imageBindings: false, missingImage: true });
+	t.after(h.cleanup);
+	seedDeployedBindings(h, syntheticImageBindings(previousBindingDigests));
+	assert.equal(h.run("plan", tagDiff), 1);
+	assert.match(h.receipt().error, /DEPLOY_STEP_FAILED/u);
+	assert.equal(h.receipt().images.passed, false);
+	assert.match(h.summary(), /missing agent-runtime-codex@/u);
+	assert.equal(h.receipt().imageBindings.rows.api, 12);
+});
+
+test("#5045 image bindings: a cache group overflow reports only the two counts", (t) => {
+	const h = harness({ imageBindings: false });
+	t.after(h.cleanup);
+	seedDeployedBindings(h, syntheticImageBindings(previousBindingDigests));
+	const marker = "synthetic-render-marker";
+	assert.equal(
+		h.run("plan", {
+			...tagDiff,
+			MANIFEST_DIAGNOSTIC: `Error: CACHE_GROUP_LIMIT_EXCEEDED: 106 > 102\n    at ${marker}`,
+		}),
+		1,
+	);
+	assert.match(
+		h.receipt().error,
+		/^DEPLOY_CACHE_GROUP_LIMIT_EXCEEDED: .*106.*102/u,
+	);
+	assert.deepEqual(h.calls(), []);
+	for (const output of [
+		h.summary(),
+		JSON.stringify(h.receipt()),
+		archivedLog(h),
+	])
+		assert.equal(output.includes(marker), false);
 });

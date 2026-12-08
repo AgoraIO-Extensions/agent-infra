@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,7 +18,8 @@ import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentV
 	requireAgentVolumeExecutor, requireAgentVolumeOutcome, requireAgentVolumePlan, type AgentVolumeCli } from "./production-agent-volume-reclamation.ts";
 import { openDatabasePortForward } from "./database-port-forward.ts";
 import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
-import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
+import { type BaselineReceipt, baselineFiles, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
+import { cacheGroupOverflow, deriveImageBindings, releaseImageDigests } from "./release-image-bindings.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
@@ -79,6 +80,8 @@ export type Receipt = {
 	history?: Array<{ revision: number; status: string; updated: string }>;
 	changes?: string[];
 	secretBaseline?: BaselineReceipt;
+	// Present only when this run derived the release's image bindings (workflow Spec §10.3).
+	imageBindings?: { baseRevision: number; baseSourceSha: string; sha256: string; rows: { api: number; worker: number } };
 	evaluationStorageInput?: ProductionEvaluationReceipt;
 	sessionRecovery?: {
 		revision: number;
@@ -463,6 +466,10 @@ export function summaryMarkdown(receipt: Receipt): string {
 			}
 		}
 	}
+	if (receipt.imageBindings) {
+		const { baseRevision, baseSourceSha, sha256, rows } = receipt.imageBindings;
+		lines.push(`| Image bindings | derived from revision ${baseRevision} (${baseSourceSha}); \`${sha256}\`; ${rows.api} API and ${rows.worker} Worker rows |`);
+	}
 	if (receipt.images) {
 		const counts = Object.entries(receipt.images.counts).map(([status, count]) => `${count} ${status}`).join(", ");
 		const failed = receipt.images.images.filter((image) => image.status !== "present").map((image) => `${image.status} ${image.name}@${image.digest}`);
@@ -541,6 +548,8 @@ type Context = {
 	liveBaselineScoped?: boolean;
 	liveEnvironmentCommit?: string;
 	tagPublication?: { proof: string; release: DeploymentRelease };
+	// null: the deployment repository supplies this release's bindings.
+	imageBindings?: NonNullable<Receipt["imageBindings"]> | null;
 	livePreflight?: Record<string, string>;
 	liveValues?: any;
 	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
@@ -553,14 +562,15 @@ type Context = {
 };
 
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
-function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string; secret?: boolean; maxBuffer?: number; timeout?: number } = {}): string {
+function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string; secret?: boolean; maxBuffer?: number; timeout?: number; failure?: (stderr: string) => DeployError | undefined } = {}): string {
 	appendFileSync(context.log, `\n$ ${command} ${args[0] ?? ""}\n`);
 	const result = spawnSync(command, args, {
 		env: options.env ?? context.env, cwd: options.cwd, input: options.input, encoding: "utf8", timeout: options.timeout, maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
 		stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 	});
 	if (!options.secret) appendFileSync(context.log, result.stderr ?? "");
-	if (result.status !== 0) throw new DeployError("DEPLOY_COMMAND_FAILED", `${command} ${args[0] ?? ""} exited ${result.status ?? result.signal}`);
+	if (result.status !== 0)
+		throw options.failure?.(result.stderr ?? "") ?? new DeployError("DEPLOY_COMMAND_FAILED", `${command} ${args[0] ?? ""} exited ${result.status ?? result.signal}`);
 	return result.stdout;
 }
 
@@ -719,7 +729,15 @@ function tagRelease(context: Context, version: string): DeploymentRelease {
 			if (row.sourceTag ? row.sourceTag !== version : !String(row.reference).endsWith(`:${version}`)) throw new DeployError("DEPLOY_VERSION_INVALID", "artifact tag does not match version");
 		return text;
 	};
-	const plan = planFromPublication(download("published-indexes"), download("published-platform-indexes"), sourceSha);
+	const templates = download("published-indexes");
+	const platform = download("published-platform-indexes");
+	let plan: ReturnType<typeof planFromPublication>;
+	try {
+		plan = planFromPublication(templates, platform, sourceSha);
+	} catch (error) {
+		if (error instanceof Error && error.message === "MIRROR_RELEASE_INCOMPLETE") throw new DeployError("DEPLOY_VERSION_UNPUBLISHED", "publication is incomplete");
+		throw error;
+	}
 	if (plan.status !== "planned") throw new DeployError("DEPLOY_VERSION_UNPUBLISHED", "publication is not a full release");
 	const manifests = Object.fromEntries(Object.entries(manifestKeys).map(([name, keys]) => [name, {
 		schemaVersion: 1 as const, commitSha: sourceSha, platform: "linux/amd64",
@@ -734,7 +752,7 @@ function tagRelease(context: Context, version: string): DeploymentRelease {
 	return release;
 }
 
-function bindReleasePlan(context: Context, revision: number, release: DeploymentRelease | { rollbackTo: number }): void {
+function bindReleasePlan(context: Context, revision: number, release: (DeploymentRelease & { imageBindingsSha256?: string }) | { rollbackTo: number }): void {
 	const identity = createHash("sha256").update(JSON.stringify({ revision, release })).digest("hex");
 	if (context.phase === "apply" && context.env.PLANNED_RELEASE !== identity)
 		throw new DeployError("DEPLOY_RELEASE_MOVED", "production revision or selected publication changed after plan; start a new run");
@@ -990,6 +1008,54 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string) 
 	};
 }
 
+function imageBindingsFailure(error: unknown): never {
+	const code = error instanceof Error && /^DEPLOY_(?:IMAGE_BINDINGS_[A-Z_]+|RELEASE_INVALID)$/u.test(error.message)
+		? error.message : "DEPLOY_IMAGE_BINDINGS_BASE_INVALID";
+	throw new DeployError(code, "cannot derive this release's image bindings from the deployed revision");
+}
+
+/**
+ * Derives the selected release's image bindings when the deployment repository has none
+ * (workflow Spec §10.3 「部署输入」). The base is the file adopted by the deployed revision, so
+ * Plan and Apply produce the same bytes. Returns the derived file's SHA-256.
+ */
+function prepareImageBindings(context: Context, revision: number, live: any, release: DeploymentRelease): string | undefined {
+	if (context.imageBindings !== undefined) return context.imageBindings?.sha256;
+	const root = join(context.helm, "agent-infra", ".secrets", "prod");
+	const relative = (source: string) => join("release-config", source, "image-bindings.json");
+	const file = join(root, relative(release.source.sha));
+	if (lstatSync(file, { throwIfNoEntry: false })) {
+		context.imageBindings = null;
+		return undefined;
+	}
+	const baseSource = live.deploymentRelease?.source?.sha;
+	const baseHash = live.deploymentRelease?.secretBaselineSha256;
+	let base: Buffer | undefined;
+	if (revision > 0 && typeof baseSource === "string" && sha40.test(baseSource) && typeof baseHash === "string" && /^[a-f0-9]{64}$/u.test(baseHash)) {
+		try {
+			base = readBaselineFile(baseHash, relative(baseSource), baselineKubectl(context));
+		} catch { /* An unreadable store has no usable base. */ }
+	}
+	if (!base) throw new DeployError("DEPLOY_IMAGE_BINDINGS_BASE_UNAVAILABLE",
+		"the deployed revision's adopted image bindings are unavailable; commit this release's bindings to the deployment repository");
+	let derived: ReturnType<typeof deriveImageBindings>;
+	try {
+		derived = deriveImageBindings(base, releaseImageDigests(release.manifests));
+	} catch (error) {
+		imageBindingsFailure(error);
+	}
+	for (const directory of [dirname(dirname(file)), dirname(file)]) {
+		const entry = lstatSync(directory, { throwIfNoEntry: false });
+		if (!entry) mkdirSync(directory, { mode: 0o700 });
+		else if (!entry.isDirectory()) throw new Error("image bindings directory is not a directory");
+	}
+	writeFileSync(file, derived.bytes, { mode: 0o600, flag: "wx" });
+	const record = { baseRevision: revision, baseSourceSha: baseSource as string, sha256: createHash("sha256").update(derived.bytes).digest("hex"), rows: derived.rows };
+	appendFileSync(context.log, `\nimage bindings derived from revision ${revision} (${record.baseSourceSha}): ${record.sha256}\n`);
+	context.imageBindings = context.receipt.imageBindings = record;
+	return record.sha256;
+}
+
 function prepareRelease(context: Context, lane: ProductionLane): void {
 	const command = context.inputs.command;
 
@@ -1092,8 +1158,11 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		}
 	}
 	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _env, ...publication } = release;
-	bindReleasePlan(context, active.revision, publication);
-	if (context.phase === "plan" && command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward) {
+	const ordinaryDeploy = command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward;
+	const imageBindingsSha256 = command === "diff" || ordinaryDeploy ? prepareImageBindings(context, active.revision, live, release) : undefined;
+	// Apply derives again in its own checkout; a different base or receipt changes this identity.
+	bindReleasePlan(context, active.revision, imageBindingsSha256 ? { ...publication, imageBindingsSha256 } : publication);
+	if (context.phase === "plan" && ordinaryDeploy) {
 		// Only the public source and digests of the selected workload roles leave the runner.
 		const manifests = Object.fromEntries(Object.entries(manifestKeys).map(([name, roles]) => [name, {
 			commitSha: release.source.sha,
@@ -1601,6 +1670,13 @@ function redactEvaluationOutput(context: Context, content: string) {
 	return content;
 }
 
+// The render's diagnostics stay private; only the renderer's two cache group counts leave the runner.
+function renderFailure(stderr: string): DeployError | undefined {
+	const overflow = cacheGroupOverflow(stderr);
+	return overflow && new DeployError("DEPLOY_CACHE_GROUP_LIMIT_EXCEEDED",
+		`the rendered template bindings need ${overflow.groups} ImageCache groups; the limit is ${overflow.limit}`);
+}
+
 function preparation(context: Context) {
 	const laneRoot = join(context.helm, "agent-infra");
 	const root = join(laneRoot, ".secrets", "prod");
@@ -1623,7 +1699,7 @@ function preparation(context: Context) {
 	} else if (context.evaluationInput) {
 		// Use a real POSIX pipe so the private entry can redirect to /dev/stdout.
 		const output = capture(context, "/bin/bash", ["-o", "pipefail", "-c", '"$1" prod preflight-manifest /dev/stdout | cat',
-			"preflight-manifest", join(laneRoot, "deploy.sh")], { secret: true, input: context.evaluationInput.runtime });
+			"preflight-manifest", join(laneRoot, "deploy.sh")], { secret: true, input: context.evaluationInput.runtime, failure: renderFailure });
 		try {
 			// The private registry gate can emit its own status before Helm's YAML.
 			const start = output.search(/^---$/mu);
@@ -1635,7 +1711,7 @@ function preparation(context: Context) {
 			evaluationFailure(error);
 		}
 	} else {
-		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true });
+		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true, failure: renderFailure });
 	}
 	// Select the dependency from the chart's actual rendered CREATE validation,
 	// including when diff is proposing a dual-compute candidate over a single-compute
