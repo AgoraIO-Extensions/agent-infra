@@ -1,6 +1,7 @@
 // Minimal shell reading for hook guards: split a command line into simple
 // commands and tokenize each one. It recognises quotes, backslash escapes,
-// command separators and `sh -c '<inner>'` wrappers; it is not a full parser.
+// command separators, words that open a compound command and
+// `sh -c '<inner>'` wrappers; it is not a full parser.
 
 const separators = new Set(["&&", "||", ";", "|", "&", "\n"]);
 
@@ -69,53 +70,89 @@ const wrappers = new Set([
 	"/bin/zsh",
 ]);
 const prefixes = new Set(["env", "command", "exec", "nohup", "time", "sudo"]);
+// Words that open a compound command; a leading `(` may also be glued to
+// the first word, as in `(cd a && b)`.
+const openers = new Set([
+	"!",
+	"{",
+	"if",
+	"then",
+	"else",
+	"elif",
+	"while",
+	"until",
+	"do",
+]);
 
 function stripPrefixes(words) {
-	let rest = [...words];
-	while (rest.length > 0) {
-		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rest[0])) rest = rest.slice(1);
-		else if (prefixes.has(rest[0])) rest = rest.slice(1);
+	const argv = [...words];
+	let compound = false;
+	while (argv.length > 0) {
+		if (openers.has(argv[0]) || argv[0].startsWith("(")) {
+			compound = true;
+			argv[0] = openers.has(argv[0]) ? "" : argv[0].replace(/^\(+/, "");
+		}
+		if (
+			argv[0] === "" ||
+			/^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[0]) ||
+			prefixes.has(argv[0])
+		)
+			argv.shift();
 		else break;
 	}
-	return rest;
+	return { argv, compound };
 }
 
-// shellCommands() lists the simple commands of a command line in order. A
-// script run through `sh -c` is unwrapped; its commands carry a `scope` with
-// one entry per enclosing `sh -c`, so a caller can keep, for example, a `cd`
-// inside that shell from applying to the commands after it.
-export function shellCommands(text, scope = [], counter = { next: 1 }) {
+// shellCommands() lists the simple commands of a command line in order, each
+// with the operator before it (`op`, "" at the start). Words that open a
+// compound command are dropped and the command is marked `compound`. A
+// script run through `sh -c` stays one entry whose `script` lists its own
+// commands, so a caller can keep, for example, a `cd` inside that shell from
+// applying to the commands after it.
+export function shellCommands(text) {
+	return readCommands(text, 0);
+}
+
+function readCommands(text, depth) {
 	const commands = [];
 	let words = [];
+	// A newline right after `&&`, `||` or `|` continues the command, so the
+	// first operator since the last command is the one that counts.
+	let op = "";
 	const flush = () => {
-		const argv = stripPrefixes(words);
+		const { argv, compound } = stripPrefixes(words);
 		words = [];
-		if (argv.length === 0) return;
-		const shell = argv[0].split("/").at(-1);
+		if (argv.length === 0 && !compound) return;
+		const command = { argv, op, ...(compound ? { compound } : {}) };
+		op = null;
+		const shell = argv[0]?.split("/").at(-1);
 		const flag = argv.findIndex((word) => /^-[a-z]*c[a-z]*$/.test(word));
 		if (
 			(wrappers.has(argv[0]) || wrappers.has(shell)) &&
 			flag > 0 &&
 			argv[flag + 1] !== undefined &&
-			scope.length < 3
-		) {
-			const nested = [...scope, counter.next];
-			counter.next += 1;
-			commands.push(...shellCommands(argv[flag + 1], nested, counter));
-			return;
-		}
-		commands.push({ argv, scope });
+			depth < 3
+		)
+			command.script = readCommands(argv[flag + 1], depth + 1);
+		commands.push(command);
 	};
 	for (const token of lex(text)) {
-		if (token.op) flush();
-		else words.push(token.word);
+		if (token.op) {
+			flush();
+			op ??= token.op;
+		} else words.push(token.word);
 	}
 	flush();
 	return commands;
 }
 
 export function simpleCommands(text) {
-	return shellCommands(text).map((command) => command.argv);
+	const flatten = (commands) =>
+		commands.flatMap(({ argv, script }) => {
+			if (script) return flatten(script);
+			return argv.length > 0 ? [argv] : [];
+		});
+	return flatten(shellCommands(text));
 }
 
 export function optionValues(argv, names) {

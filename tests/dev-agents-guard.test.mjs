@@ -38,17 +38,36 @@ test("shell reading splits chains and unwraps sh -c", () => {
 	assert.deepEqual(simpleCommands(`git commit -m 'docs: a && b'`), [
 		["git", "commit", "-m", "docs: a && b"],
 	]);
-	// Each unwrapped `sh -c` script gets its own scope.
+	// Each `sh -c` script stays one entry with its own commands.
 	assert.deepEqual(
 		shellCommands(`cd a && bash -c "cd b && node x"; sh -c 'node y' && node z`),
 		[
-			{ argv: ["cd", "a"], scope: [] },
-			{ argv: ["cd", "b"], scope: [1] },
-			{ argv: ["node", "x"], scope: [1] },
-			{ argv: ["node", "y"], scope: [2] },
-			{ argv: ["node", "z"], scope: [] },
+			{ argv: ["cd", "a"], op: "" },
+			{
+				argv: ["bash", "-c", "cd b && node x"],
+				op: "&&",
+				script: [
+					{ argv: ["cd", "b"], op: "" },
+					{ argv: ["node", "x"], op: "&&" },
+				],
+			},
+			{
+				argv: ["sh", "-c", "node y"],
+				op: ";",
+				script: [{ argv: ["node", "y"], op: "" }],
+			},
+			{ argv: ["node", "z"], op: "&&" },
 		],
 	);
+	// A newline after `&&` continues the chain; `(` and keywords that open a
+	// compound command are dropped and flagged.
+	assert.deepEqual(shellCommands("cd a &&\n( node x )\nif git y; then :; fi"), [
+		{ argv: ["cd", "a"], op: "" },
+		{ argv: ["node", "x", ")"], op: "&&", compound: true },
+		{ argv: ["git", "y"], op: "\n", compound: true },
+		{ argv: [":"], op: ";", compound: true },
+		{ argv: ["fi"], op: ";" },
+	]);
 });
 
 test("worktrees come from dev-preflight", async () => {
@@ -309,17 +328,25 @@ test("shared state is written only by the state.mjs the hooks run", async () => 
 		assert.match(reason, stalePath);
 		assert.ok(reason.includes(staleScript), reason);
 		assert.ok(reason.includes(own), reason);
+		const inbox = "node scripts/dev-agents/state.mjs inbox";
 		for (const [cwd, command] of [
 			[root, `node ${staleScript} inbox --session x`],
 			[root, `cd stale && ${notify}`],
 			// From inside the scripts folder the file name alone is the same copy.
 			[join(stale, "scripts", "dev-agents"), "node state.mjs inbox"],
 			[root, "cd stale/scripts/dev-agents && node ./state.mjs inbox"],
+			// cd options are not the directory.
+			[root, `cd -- stale && ${notify}`],
+			[root, `cd -P stale && ${notify}`],
 			// A Node option with its own value is not the script.
 			[stale, `node --require ./preload.cjs ${notify.slice(5)}`],
 			// A nested shell's cd does not move the commands after it.
 			[stale, `bash -c 'cd ${root}' && ${notify}`],
 			[stale, `sh -c "cd ${same}"; ${notify}`],
+			// A shell inside a shell starts where its caller is.
+			[stale, `bash -c 'sh -c "${inbox}"'`],
+			// A subshell runs its first command where it starts.
+			[stale, `( node ${staleScript} inbox )`],
 			// A state directory set for the call does not exempt an old copy.
 			[stale, `DEV_AGENTS_STATE_DIR=${root}/s ${notify}`],
 			[stale, `export DEV_AGENTS_STATE_DIR=${root}/s && ${notify}`],
@@ -328,9 +355,17 @@ test("shared state is written only by the state.mjs the hooks run", async () => 
 		// Where the path cannot be read from the command, it is refused.
 		for (const [cwd, command] of [
 			[stale, "node $REPO/scripts/dev-agents/state.mjs inbox"],
+			[stale, `node "$S" notify 4666 x`],
+			[stale, "node --require ./preload.cjs $S inbox"],
 			[root, `(cd stale && ${notify})`],
+			[stale, `( ${notify} )`],
+			[stale, `if ${notify}; then :; fi`],
 			[root, `cd - && ${notify}`],
 			[root, `pushd stale && ${notify}`],
+			// A cd that may not have run leaves the directory unknown.
+			[stale, `false && cd ${same}; ${notify}`],
+			[stale, `true || cd ${same} && ${notify}`],
+			[stale, `cd ${same} || ${notify}`],
 		])
 			assert.match(await evaluate(at(cwd, command)), unknown, command);
 
@@ -338,9 +373,13 @@ test("shared state is written only by the state.mjs the hooks run", async () => 
 			[same, notify],
 			[stale, `cd ${same} && ${notify}`],
 			[stale, `bash -c "cd ${same} && ${notify}"`],
+			[stale, `bash -c 'sh -c "cd ${same} && ${inbox}"'`],
 			[stale, `node ${own} renew`],
 			[stale, `(cd ${root} && node ${own} inbox)`],
 			[stale, `node --require ./preload.cjs ${own} inbox`],
+			// Only node's entry script is checked, not the script's arguments.
+			[stale, `node ${own} notify 4666 ${staleScript} --from x`],
+			[stale, `node scripts/check.mjs ${staleScript}`],
 			[root, notify],
 			[stale, "node --test tests/dev-agents-state.test.mjs"],
 		])

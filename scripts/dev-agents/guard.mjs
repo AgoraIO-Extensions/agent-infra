@@ -270,18 +270,40 @@ function codexRule(argv) {
 // A main session runs state.mjs from its own checkout, which can be behind
 // main for hours; the shared state directory is written only by the copy the
 // hooks run, so a fix there applies to every session as soon as it lands.
-// The rule reads the command statically: a state.mjs path it cannot pin down
-// (a variable, or a working directory after a `( … )` subshell, `pushd` or
-// `cd -`) is refused rather than guessed, and the hook's own absolute path is
-// always accepted.
+// The rule reads node's entry script statically: an entry it cannot pin down
+// (a variable, or a relative path after a directory change that may not have
+// taken effect) is refused rather than guessed, and the hook's own absolute
+// path is always accepted.
 const STATE_NAME = /(^|\/)state\.mjs$/;
 const UNKNOWN_DIR = Symbol("unknown working directory");
 
+// The words node may run as its entry script. Options start with `-`; the
+// first other word is the entry, but when it follows an option without `=`
+// it may be that option's value, so the next one may be the entry too. The
+// words after the entry are the script's own arguments.
+function nodeEntries(argv) {
+	const entries = [];
+	let afterOption = false;
+	for (let index = 1; index < argv.length; index += 1) {
+		const word = argv[index];
+		if (word === "--") return [...entries, ...argv.slice(index + 1, index + 2)];
+		if (/^(?:-e|-p|-pe|--eval|--print)(?:=|$)/.test(word)) return entries;
+		if (/^-./.test(word)) {
+			afterOption = !word.includes("=");
+			continue;
+		}
+		entries.push(word);
+		if (!afterOption) return entries;
+		afterOption = false;
+	}
+	return entries;
+}
+
 function stateCopyRule(argv, cwd) {
-	for (const raw of argv.slice(1)) {
-		const word = raw.replace(/^[({]+|[)};]+$/g, "");
+	for (const entry of nodeEntries(argv)) {
+		const word = entry.replace(/[)}]+$/, "");
+		if (/[$`]|^~(?!\/|$)/.test(word)) return unknownStateReason();
 		if (!STATE_NAME.test(word)) continue;
-		if (/[$`]/.test(word)) return unknownStateReason();
 		const expanded = word.replace(/^~(?=\/|$)/, homedir());
 		const absolute = expanded.startsWith("/");
 		if (!absolute && cwd === UNKNOWN_DIR) return unknownStateReason();
@@ -300,16 +322,51 @@ function stateCopyRule(argv, cwd) {
 }
 
 const unknownStateReason = () =>
-	`命令里 state.mjs 的位置取决于 hook 无法静态判断的 shell 写法（变量、\`( … )\` 子 shell、pushd 或 cd -），不能确认用的是哪份副本。改用 ${OWN_STATE} 的绝对路径重新执行。`;
+	`hook 无法静态判断 node 运行的是哪份 state.mjs（入口含变量，或相对路径之前的目录切换不一定生效）。运行 state.mjs 时改用 ${OWN_STATE} 的绝对路径；运行其他脚本时写出不含变量的入口路径。`;
 
-// The working directory after a `cd`: unknown when it cannot be read from
-// the command itself.
+// The working directory after a `cd`: unknown when the command itself does
+// not say. The options -L, -P, -e and -@ (zsh: -q, -s) keep the target.
 function changeDirectory(cwd, argv) {
-	const target = argv[1];
+	const args = argv.slice(1);
+	while (/^-[LPe@qs]+$/.test(args[0] ?? "")) args.shift();
+	if (args[0] === "--") args.shift();
+	const [target] = args;
 	if (target === undefined) return homedir();
-	if (cwd === UNKNOWN_DIR || target === "-" || /[$`]/.test(target))
+	if (
+		cwd === UNKNOWN_DIR ||
+		args.length > 1 ||
+		/^[-+]|[$`]|^~(?!\/|$)/.test(target)
+	)
 		return UNKNOWN_DIR;
 	return resolve(cwd, target.replace(/^~(?=\/|$)/, homedir()));
+}
+
+// Each simple command with the working directory it starts in. A `cd` moves
+// only the commands after it on the same `&&` chain. The directory is unknown
+// for the rest of that shell once a chain with a `cd` ends or branches (`;`,
+// newline, `&`, `||`, `|`), and after a `cd` that follows `||` or `|`,
+// `pushd`, `popd` or the start of a compound command. A nested `sh -c`
+// starts in its caller's directory and its own `cd` stays inside it.
+function* located(commands, start) {
+	let cwd = start;
+	let chain = true; // every operator since this list began is `&&`
+	let moved = false; // the directory changed on that chain
+	for (const { argv, op, compound, script } of commands) {
+		if (op !== "" && op !== "&&") {
+			if (moved) cwd = UNKNOWN_DIR;
+			chain = op !== "||" && op !== "|";
+			moved = false;
+		}
+		if (compound) cwd = UNKNOWN_DIR;
+		if (script) yield* located(script, cwd);
+		else if (argv.length > 0) yield { argv, cwd };
+		const program = argv[0]?.split("/").at(-1);
+		if (["cd", "pushd", "popd"].includes(program)) {
+			cwd =
+				chain && program === "cd" ? changeDirectory(cwd, argv) : UNKNOWN_DIR;
+			moved = true;
+		}
+	}
 }
 
 export function spawnRule(input) {
@@ -331,21 +388,11 @@ export async function evaluate(payload, context = {}) {
 		typeof payload?.agent_type === "string" ? payload.agent_type : "";
 	if (/spawn_agent$/.test(tool)) return spawnRule(input);
 	if (tool !== "Bash" || typeof input.command !== "string") return null;
-	// Each nested `sh -c` starts in its parent's working directory, and its
-	// `cd` stays inside it.
-	const cwds = new Map([
-		["", typeof payload?.cwd === "string" ? payload.cwd : process.cwd()],
-	]);
-	for (const { argv, scope } of shellCommands(input.command)) {
-		const key = scope.join("/");
-		if (!cwds.has(key)) cwds.set(key, cwds.get(scope.slice(0, -1).join("/")));
+	const start = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
+	for (const { argv, cwd } of located(shellCommands(input.command), start)) {
 		const program = argv[0].split("/").at(-1);
 		let reason = null;
-		if (/^[({]/.test(argv[0]) || ["pushd", "popd"].includes(program))
-			cwds.set(key, UNKNOWN_DIR);
-		if (program === "cd") cwds.set(key, changeDirectory(cwds.get(key), argv));
-		else if (program === "node" || program === "(node")
-			reason = stateCopyRule(argv, cwds.get(key));
+		if (program === "node") reason = stateCopyRule(argv, cwd);
 		else if (program === "git") reason = gitRule(argv);
 		else if (program === "gh") reason = await ghRule(argv, actor, context);
 		else if (program === "helm") reason = helmRule(argv, actor);
