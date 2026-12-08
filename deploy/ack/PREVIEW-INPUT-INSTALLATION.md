@@ -74,7 +74,8 @@ readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 
 DaemonSet、CronJob 和 ReplicationController 的 `list`。已预装的 deployer、bootstrap 权限及绑定继续沿各自的原校验。
 
 计划记录实际 namespace UID、两件对象的定义摘要，以及已存在对象的 UID 与 resourceVersion。
-已安装回执保留读回的对象引用。如果创建响应未知，先用原计划运行 `readback` 复核原具名对象。
+执行器在每次实际创建或 patch 前复核两件对象的引用，已安装回执保留读回的引用。
+如果创建响应未知，先用原计划运行 `readback` 复核原具名对象。
 无法确认已创建时保持未完成，由原发布负责人核对现场后再续做。
 
 失败首装恢复在这些库存读取不可用时仍会拒绝。现场安装后使用原 `preview` 身份核验三个 LIST，

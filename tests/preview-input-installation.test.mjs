@@ -2090,6 +2090,74 @@ switch (basename(process.argv[1])) {
 	}
 });
 
+test("inventory drift during target readback fences every installer write", async (t) => {
+	const { installPreviewInputs } = await import(entry);
+	const namespace = "agent-infra-preview-p2";
+	const bootstrapName = `${namespace}-bootstrap`;
+	const roleId = `role/${namespace}/${namespace}-recovery-inventory`;
+	const sharedId = `validatingadmissionpolicy//${legacyName}`;
+	for (const [boundary, resource, readName] of [
+		["bootstrap PATCH", `clusterroles.${rbac}`, bootstrapName],
+		["ordinary CREATE", "secrets", "p2-input-source"],
+		[
+			"shared Policy PATCH",
+			`validatingadmissionpolicies.${admission}`,
+			legacyName,
+		],
+	]) {
+		await t.test(boundary, async () => {
+			const { target, io, objects, save, writes } = await fixture("p2");
+			const inactive = objects.get(sharedId);
+			save(
+				selectedNamespace(namespace, target.profile.installationId),
+				uid(12),
+			);
+			const initial = installPreviewInputs("plan", target, io);
+			installPreviewInputs("apply", target, io, initial);
+			if (readName === bootstrapName) {
+				const bootstrap = objects.get(`clusterrole//${bootstrapName}`);
+				save(
+					{ ...bootstrap, rules: bootstrap.rules.slice(0, -1) },
+					bootstrap.metadata.uid,
+				);
+			} else if (readName === legacyName) {
+				save(inactive, inactive.metadata.uid);
+			} else {
+				objects.delete(`secret/${control}/${readName}`);
+			}
+			const plan = installPreviewInputs("plan", target, io);
+			const start = writes.length;
+			let reads = 0;
+			const kube = io.kube;
+			io.kube = (args, input) => {
+				const result = kube(args, input);
+				if (
+					args[0] === "get" &&
+					args[1] === resource &&
+					args[2] === readName &&
+					++reads === 2
+				) {
+					const role = objects.get(roleId);
+					save(role, role.metadata.uid);
+				}
+				return result;
+			};
+			let failure;
+			try {
+				installPreviewInputs("apply", target, io, plan);
+			} catch (error) {
+				failure = error;
+			}
+			assert(reads >= 2);
+			assert.deepEqual(
+				writes.slice(start).map(({ operation }) => operation),
+				[],
+			);
+			assert.match(failure?.message ?? "", /OWNERSHIP_CHANGED/u);
+		});
+	}
+});
+
 test("the original shared Policy resourceVersion fences all writes", async () => {
 	const { installPreviewInputs } = await import(entry);
 	const { target, io, objects, save, writes } = await fixture("p2");

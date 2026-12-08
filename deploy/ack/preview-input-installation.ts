@@ -650,6 +650,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 			codes.drift,
 		);
 		verifyBootstrap(before, previousBootstrap);
+		verifyOwnedReferences(inventoryObject);
 		let failure: unknown;
 		try {
 			patchBootstrap(kube, before, bootstrapMigration);
@@ -675,7 +676,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 				receipts[index] = observed;
 				continue;
 			}
-			if (inventory) verifyOwnedReferences(inventoryObject);
+			verifyOwnedReferences(inventoryObject);
 			let failure: unknown;
 			let written: KubeObject | undefined;
 			try {
@@ -703,6 +704,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		);
 		if (!current.active) {
 			verifyOwnedReferences(object => object.apiVersion === `${admission}/v1`);
+			verifyOwnedReferences(inventoryObject);
 			let failure: unknown;
 			try {
 				patchLegacy(kube, current.current, approved.legacyBaseline, approved.proposed);
