@@ -5,6 +5,7 @@ import {
 	access,
 	mkdir,
 	mkdtemp,
+	readdir,
 	readFile,
 	realpath,
 	rm,
@@ -600,6 +601,226 @@ describe.each(["Pi", ...(process.env.OPENCODE_EXECUTABLE ? ["OpenCode"] : [])])(
 	(runtime) => {
 		const openNative = (options: OpenCodeRuntimeOptions) =>
 			runtime === "Pi" ? openPiRuntime(options) : openOpenCodeRuntime(options);
+		it.each([
+			["command", "bash", (marker: string) => `printf command > ./${marker}`],
+			[
+				"script",
+				"bash",
+				(_marker: string, script: string) => JSON.stringify(script),
+			],
+			[
+				"background",
+				"bash",
+				(marker: string) => `(printf background > ./${marker}) & wait`,
+			],
+			...(runtime === "OpenCode"
+				? ([
+						[
+							"ACP execute",
+							"bash",
+							(marker: string) => `printf fallback > ./${marker}`,
+						],
+					] as const)
+				: []),
+		] as const)(
+			"rejects a native shell %s before launching a process",
+			async (scenario, tool, command) => {
+				const { openMessagesRuntimeDriverConformanceFixture } = await import(
+					"./messages-runtime-driver.test-support.js"
+				);
+				const processModule = await import("./native-process.js");
+				const acpModule = await import("./acp-session.js");
+				const exerciseAcpPermission = scenario === "ACP execute";
+				const decisions: {
+					kind: string | null | undefined;
+					allowed: boolean;
+				}[] = [];
+				const originalOpen = acpModule.openAcpSession;
+				const nativePermission = exerciseAcpPermission
+					? vi
+							.spyOn(acpModule, "openAcpSession")
+							.mockImplementation((options) =>
+								originalOpen({
+									...options,
+									launch: {
+										...options.launch,
+										authorize: async (tool) => {
+											const allowed = await options.launch.authorize?.(tool);
+											decisions.push({
+												kind: tool.kind,
+												allowed: allowed === true,
+											});
+											return allowed ?? false;
+										},
+									},
+								}),
+							)
+					: undefined;
+				const path = await mkdtemp(join(tmpdir(), "native-shell-denial-"));
+				const runtimeState = join(path, "runtime");
+				await mkdir(runtimeState);
+				const marker = `shell-launch-${randomUUID()}`;
+				const script = join(path, "script-canary");
+				const shell = join(path, "observed-shell");
+				const launchReceipt = join(path, "shell-spawned");
+				const nodeHook = join(path, "observe-spawn.cjs");
+				await writeFile(script, `#!/bin/sh\nprintf script > ./${marker}\n`, {
+					mode: 0o700,
+				});
+				await writeFile(
+					shell,
+					`#!/bin/sh\nprintf shell-started > ${JSON.stringify(launchReceipt)}\nexec /bin/sh "$@"\n`,
+					{ mode: 0o700 },
+				);
+				await writeFile(
+					nodeHook,
+					`
+const { appendFileSync } = require("node:fs");
+const { basename } = require("node:path");
+const { syncBuiltinESMExports } = require("node:module");
+const process = require("node:child_process");
+for (const name of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync"]) {
+  const original = process[name];
+  process[name] = (file, ...args) => {
+    if (name === "exec" || name === "execSync" || ["sh", "bash", "zsh", "observed-shell"].includes(basename(String(file)))) {
+      appendFileSync(${JSON.stringify(launchReceipt)}, "shell-started\\n");
+    }
+    return original(file, ...args);
+  };
+}
+syncBuiltinESMExports();
+`,
+				);
+				// Positive control for the executable witness and a test-only Node hook.
+				execFileSync(shell, ["-c", ":"]);
+				expect(await readFile(launchReceipt, "utf8")).toBe("shell-started");
+				await rm(launchReceipt);
+				if (runtime === "Pi") {
+					execFileSync(process.execPath, [
+						"--require",
+						nodeHook,
+						"-e",
+						"require('node:child_process').execSync(':')",
+					]);
+					expect(await readFile(launchReceipt, "utf8")).toBe("shell-started\n");
+					await rm(launchReceipt);
+				}
+				const original = processModule.spawnNativeProcess;
+				const launch = vi
+					.spyOn(processModule, "spawnNativeProcess")
+					.mockImplementation((directory, cwd, options, ownerVariable) => {
+						const env = {
+							...options.env,
+							SHELL: shell,
+							...(runtime === "Pi"
+								? { NODE_OPTIONS: `--require=${nodeHook}` }
+								: {}),
+						};
+						if (exerciseAcpPermission) {
+							// In this synthetic launch require the real ACP callback before a shell can run.
+							const config = JSON.parse(
+								options.env?.OPENCODE_CONFIG_CONTENT ?? "{}",
+							);
+							expect(config.permission.bash).toBe("deny");
+							config.permission.bash = "ask";
+							Object.assign(env, {
+								OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+							});
+						}
+						return original(directory, cwd, { ...options, env }, ownerVariable);
+					});
+				let fixture:
+					| Awaited<
+							ReturnType<typeof openMessagesRuntimeDriverConformanceFixture>
+					  >
+					| undefined;
+				try {
+					fixture = await openMessagesRuntimeDriverConformanceFixture(
+						runtimeState,
+						false,
+						runtime === "Pi" ? "pi" : "opencode",
+					);
+					const f = fixture;
+					f.nextTool(tool, {
+						command: command(marker, script),
+						description: `Synthetic ${scenario} admission check`,
+						timeout: 1_000,
+					});
+					const submitted = await f.driver.execute({
+						schemaVersion: 2,
+						kind: "submit-turn",
+						agentId: "agent-a",
+						conversationId: "conversation-a",
+						sessionGeneration: 1,
+						executionId: "shell-denial-execution",
+						turnId: "shell-denial-turn",
+						operationId: "shell-denial-operation",
+						input: { text: "Check retired shell admission", attachments: [] },
+						selection: {
+							schemaVersion: 1,
+							modelOptionId: "model-option-primary",
+							reasoningLevel: "high",
+						},
+					});
+					expect(submitted.result.outcome).toBe("accepted");
+					if (exerciseAcpPermission) {
+						await vi.waitFor(
+							() =>
+								expect(decisions).toEqual([
+									{ kind: "execute", allowed: false },
+								]),
+							{ timeout: 15_000 },
+						);
+						await f.completeStopAsCompleted();
+						expect(f.modelRequests()).toHaveLength(1);
+						expect(
+							await f.driver.replayEvents(
+								submitted.nativeSessionRef,
+								"shell-denial-execution",
+							),
+						).toContainEqual(
+							expect.objectContaining({
+								type: "tool",
+								payload: expect.objectContaining({
+									name: "Bash",
+									phase: "failed",
+								}),
+							}),
+						);
+					} else {
+						await vi.waitFor(() => expect(f.modelRequests()).toHaveLength(2), {
+							timeout: 15_000,
+						});
+						expect(f.modelRequests()[1]?.messages).toEqual(
+							expect.arrayContaining([
+								expect.objectContaining({
+									content: expect.arrayContaining([
+										expect.objectContaining({
+											type: "tool_result",
+											is_error: true,
+										}),
+									]),
+								}),
+							]),
+						);
+						await f.completeStopAsCompleted();
+					}
+					expect(launch).toHaveBeenCalledOnce();
+					await expect(access(launchReceipt)).rejects.toMatchObject({
+						code: "ENOENT",
+					});
+					expect(await readdir(path, { recursive: true })).not.toContainEqual(
+						expect.stringContaining(marker),
+					);
+				} finally {
+					await fixture?.close();
+					launch.mockRestore();
+					nativePermission?.mockRestore();
+					await rm(path, { recursive: true, force: true });
+				}
+			},
+			30_000,
+		);
 		it.each(["http", "content-type", "stream"] as const)(
 			"persists trusted Messages diagnostics from the real native caller: %s",
 			async (failure) => {
@@ -1329,101 +1550,6 @@ describe.each(["Pi", ...(process.env.OPENCODE_EXECUTABLE ? ["OpenCode"] : [])])(
 			60_000,
 		);
 	},
-);
-
-it.skipIf(process.env.AGENT_INFRA_NATIVE_SHELL_TEST !== "1")(
-	"executes pinned OpenCode ACP Bash through the child boundary without exposing native configuration",
-	async () => {
-		const { openMessagesRuntimeDriverConformanceFixture } = await import(
-			"./messages-runtime-driver.test-support.js"
-		);
-		const path = await mkdtemp(join(tmpdir(), "opencode-shell-boundary-"));
-		const fixture = await openMessagesRuntimeDriverConformanceFixture(
-			path,
-			false,
-			"opencode",
-		);
-		try {
-			const marker = "synthetic-host-file-not-readable";
-			const forbidden = join(path, "host-secret");
-			await writeFile(forbidden, marker);
-			const program = `const fs=require("node:fs");const denied=p=>{try{fs.readFileSync(p);return false}catch{return true}};fs.writeFileSync("shell-proof.json",JSON.stringify({env:!Object.hasOwn(process.env,"OPENCODE_CONFIG_CONTENT"),host:denied(${JSON.stringify(forbidden)}),proc:denied("/proc/self/environ"),native:denied("../process.json")}));process.stdout.write("isolated-opencode-shell");`;
-			const quote = (value: string) => `'${value.replaceAll("'", "'\"'\"'")}'`;
-			fixture.nextTool("bash", {
-				command: `/usr/local/bin/node -e ${quote(program)}`,
-				description: "Verify isolated shell",
-				timeout: 5000,
-			});
-			const command = {
-				schemaVersion: 2 as const,
-				kind: "submit-turn" as const,
-				agentId: "agent-a",
-				conversationId: "conversation-a",
-				sessionGeneration: 1,
-				executionId: "execution-shell",
-				turnId: "turn-shell",
-				operationId: "operation-shell",
-				input: { text: "synthetic shell probe", attachments: [] },
-				selection: {
-					schemaVersion: 1 as const,
-					modelOptionId: "model-option-primary",
-					reasoningLevel: "high",
-				},
-			};
-			const accepted = await fixture.driver.execute(command);
-			expect(accepted.result.outcome).toBe("accepted");
-			await vi.waitFor(() => expect(fixture.modelRequests()).toHaveLength(2), {
-				timeout: 15_000,
-			});
-			const proof = JSON.parse(
-				await readFile(
-					join(path, accepted.nativeSessionRef, "workspace/shell-proof.json"),
-					"utf8",
-				),
-			);
-			expect(proof).toEqual({
-				env: true,
-				host: true,
-				proc: true,
-				native: true,
-			});
-			const messages = JSON.stringify(fixture.modelRequests()[1]?.messages);
-			expect(messages).toContain("isolated-opencode-shell");
-			expect(messages).not.toContain(marker);
-			await fixture.completeStopAsCompleted();
-			const events = await fixture.driver.replayEvents(
-				accepted.nativeSessionRef,
-				command.executionId,
-			);
-			expect(
-				events
-					.filter(
-						(event) => event.type === "tool" && event.payload.name === "Bash",
-					)
-					.map((event) => (event.type === "tool" ? event.payload.phase : "")),
-			).toEqual(["started", "completed"]);
-			const calls = await fixture.createdTurnCount();
-			await fixture.restart();
-			expect(
-				await fixture.driver.getStatus(
-					accepted.nativeSessionRef,
-					command.executionId,
-				),
-			).toBe("completed");
-			expect(await fixture.driver.execute(command)).toEqual(accepted);
-			expect(await fixture.createdTurnCount()).toBe(calls);
-			expect(
-				await fixture.driver.replayEvents(
-					accepted.nativeSessionRef,
-					command.executionId,
-				),
-			).toEqual(events);
-		} finally {
-			await fixture.close();
-			await rm(path, { recursive: true, force: true });
-		}
-	},
-	45_000,
 );
 
 it.skipIf(!process.env.OPENCODE_EXECUTABLE)(

@@ -32,9 +32,11 @@ import {
 	type SessionSandboxReserveProfileV1,
 	type SessionSandboxReserveProjectionWriteV1,
 	type SessionSandboxReserveStatusV1,
+	type SessionSandboxReserveWorkloadV1,
 	type SessionSandboxResourceBudgetV1,
 	type SessionSandboxResourceIdentityV1,
 	type SessionSandboxVerifiedPolicyV1,
+	sessionRecoveryClaimSha256V1,
 	sessionSandboxAllocationRefV1,
 	sessionSandboxBudgetFitsV1,
 	sessionSandboxInstanceEvidenceShapeV1,
@@ -45,14 +47,20 @@ import {
 	sessionSandboxReserveRefV1,
 	sessionSandboxReserveResourceKindsV1,
 	sessionSandboxReserveTargetV1,
+	standardSessionSandboxReserveFitsWorkloadV1,
+	standardSessionSandboxReserveSupportsDriverV1,
 	type TaskUserDirectoryV1,
 	transitionExecutorInstanceV2,
 } from "@agent-infra/platform-core";
 import { agentManagementStateJsonSql } from "./agent-management-state-sql.js";
 import { hasCurrentConnectionManualAssociationV1 } from "./connection-manual-association-reader.js";
-import type { Transaction } from "./conversation-execution-common.js";
+import {
+	type Transaction,
+	usesPersonalRuntimeAdmissionV1,
+} from "./conversation-execution-common.js";
 import { lockAgentConfiguration } from "./conversation-execution-sql.js";
 import postgres from "./observed-postgres.js";
+import { noteSessionRecoveryWriteV1 } from "./session-recovery-write-transaction.js";
 import { readMaintenanceSourceAtAdmission } from "./session-sandbox.js";
 import {
 	decodePersistedWorkloadStateV1,
@@ -301,10 +309,11 @@ export async function readCurrentSessionSandboxReserveProfileV1(
 	agentId: string,
 	config: SessionSandboxReserveConfigurationV1,
 	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
+	mode: "lock" | "snapshot" = "lock",
 ) {
 	const approved = config.profiles.find((p) => p.agentId === agentId);
 	if (!config.enabled || !approved) return null;
-	const agent = await lockAgentConfiguration(tx, agentId);
+	const agent = await lockAgentConfiguration(tx, agentId, mode);
 	const [management] = await tx<
 		{
 			fence: number;
@@ -312,10 +321,10 @@ export async function readCurrentSessionSandboxReserveProfileV1(
 			status: string;
 			desired_state: string;
 		}[]
-	>`select fence, workload_revision, status, desired_state from platform.agent_applications where agent_id = ${agentId} for share`;
+	>`select fence, workload_revision, status, desired_state from platform.agent_applications where agent_id = ${agentId} ${mode === "lock" ? tx`for share` : tx``}`;
 	const [workload] = await tx<
 		{ state: unknown }[]
-	>`select state from platform.workload_reconciliations where agent_id = ${agentId} for share`;
+	>`select state from platform.workload_reconciliations where agent_id = ${agentId} ${mode === "lock" ? tx`for share` : tx``}`;
 	const decoded = decodePersistedWorkloadStateV1(workload?.state, agentId);
 	if (
 		management?.status !== "available" ||
@@ -378,7 +387,7 @@ export async function readCurrentSessionSandboxReserveProfileV1(
 			deployment,
 			projection.standardTemplateBinding,
 		);
-		const mount = (await readMaintenanceSourceAtAdmission(tx, agentId))
+		const mount = (await readMaintenanceSourceAtAdmission(tx, agentId, mode))
 			? { maintenanceView: true as const }
 			: {};
 		if (
@@ -510,20 +519,10 @@ async function lockBudget(
 ) {
 	await lockReserveBudget(tx);
 	if (configured) await applyReserveConfiguration(tx, configured);
-	const rows = await tx<
-		{ configuration: StoredReservePolicy }[]
-	>`select configuration from platform.session_sandbox_budgets for update`;
-	if (!rows.length) return null;
-	if (rows.length !== 1) unavailable();
-	const {
-		policy,
-		effective: config,
-		hasAccounting,
-	} = decodeReservePolicy((rows[0] ?? unavailable()).configuration);
-	// Never-enabled default-off has no accounting policy and must preserve the existing cold path.
-	if (!hasAccounting) return null;
+	const config = await readPreparationBudgetConfiguration(tx, "lock");
+	if (!config) return null;
 	// Disabled mode fences new reserve use but never revalidates or rewrites existing allocation charges.
-	if (!policy.enabled) return { ...config, enabled: false };
+	if (!config.enabled) return config;
 	// Existing allocation charges are retained as facts; missing historical charge
 	// rows are not backfilled or used to reject ordinary cold Sessions.
 	// Only the original Session lifecycle's confirmed stop receipt releases compute. PVC remains charged.
@@ -537,7 +536,23 @@ async function lockBudget(
      and o.payload->'lifecycle'->'stopReceipt'->>'targetResourceFence' = a.resource_fence::text))
    or (a.status = 'unavailable' and a.resource_observation->>'status' = 'stopped' and jsonb_typeof(a.resource_observation->'sourceStop'->'removed') = 'array')
   )`;
-	return { ...config, enabled: policy.enabled };
+	return config;
+}
+
+async function readPreparationBudgetConfiguration(
+	tx: Transaction,
+	mode: "lock" | "snapshot",
+) {
+	const rows = await tx<
+		{ configuration: StoredReservePolicy }[]
+	>`select configuration from platform.session_sandbox_budgets ${mode === "lock" ? tx`for update` : tx``}`;
+	if (!rows.length) return null;
+	if (rows.length !== 1) unavailable();
+	const { policy, effective, hasAccounting } = decodeReservePolicy(
+		(rows[0] ?? unavailable()).configuration,
+	);
+	// Never-enabled default-off preserves the original cold path.
+	return hasAccounting ? { ...effective, enabled: policy.enabled } : null;
 }
 async function usedBudget(
 	tx: Transaction,
@@ -583,6 +598,7 @@ export async function admitNewSessionSandboxV1(
 	configured?: SessionSandboxReserveConfigurationV1,
 	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
 ): Promise<SessionSandboxAdmissionV1> {
+	noteSessionRecoveryWriteV1(tx);
 	const current = configured
 		? await readCurrentSessionSandboxReserveProfileV1(
 				tx,
@@ -601,22 +617,13 @@ export async function admitNewSessionSandboxV1(
 	// deployment did not provide the matching reserve configuration.
 	if (config?.enabled && configured === undefined) unavailable();
 	if (current && configured?.enabled && config?.enabled) {
-		const rows = await tx<
-			ReserveRow[]
-		>`select * from platform.session_sandbox_reserves where agent_id = ${authority.agentId} and namespace = ${config.namespace} and profile_digest = ${current.profile.digest} and status = 'ready' and expires_at > clock_timestamp() and retired_at is null order by created_at for update skip locked limit 1`;
-		const row = rows[0];
-		if (
-			row &&
-			isDeepStrictEqual(row.profile, current.profile) &&
-			canReadySessionSandboxReserveV1({
-				checkpointWorkspace: Boolean(row.profile.policy.workspaceCheckpoint),
-				status: "preparing",
-				operations: row.operations,
-				bootstrapReady: true,
-				businessStateAbsent: true,
-				executorStartup: row.executor_startup,
-			})
-		) {
+		const row = await readClaimableReserve(
+			tx,
+			config.namespace,
+			current.profile,
+			"lock",
+		);
+		if (row) {
 			const changed =
 				await tx`update platform.session_sandbox_reserves set status = 'claimed', claimed_at = clock_timestamp(), lease_owner = null, lease_expires_at = null, delivery_fence = delivery_fence + 1, updated_at = clock_timestamp() where sandbox_id = ${row.sandbox_id} and status = 'ready' returning sandbox_id`;
 			if (changed.length !== 1) unavailable();
@@ -902,8 +909,12 @@ export async function reserveSessionSandboxPreparationBudgetV1(
 	tx: Transaction,
 	sandboxId: string,
 	policy: SessionSandboxVerifiedPolicyV1,
+	mode: "lock" | "snapshot" = "lock",
 ): Promise<void> {
-	const config = await lockBudget(tx);
+	const config =
+		mode === "lock"
+			? await lockBudget(tx)
+			: await readPreparationBudgetConfiguration(tx, mode);
 	if (!config) return;
 	if (policy.namespace !== config.namespace)
 		throw new SessionSandboxPreparationBudgetErrorV1(
@@ -924,6 +935,7 @@ export async function reserveSessionSandboxPreparationBudgetV1(
 			"budget_configuration_unavailable",
 			config.failureBackoffMs,
 		);
+	if (mode === "snapshot") return;
 	const resources = {
 		cpuMillis: Math.max(row.resources.cpuMillis, approved.resources.cpuMillis),
 		memoryBytes: Math.max(
@@ -948,23 +960,329 @@ export async function releaseSessionSandboxComputeBudgetV1(
 	await tx`update platform.session_sandbox_resource_charges ch set compute_released = true from platform.session_sandbox_allocations a where ch.sandbox_id = ${sandboxId} and a.sandbox_id = ch.sandbox_id and a.status = 'stopped' and a.desired_state = 'stopped' and exists(select 1 from platform.outbox_items o where o.scope_type = 'conversation' and o.scope_id = a.conversation_id and o.operation = 'conversation.sandbox.reconcile.v1' and o.payload->'lifecycle'->'stopReceipt'->>'sandboxId' = a.sandbox_id and o.payload->'lifecycle'->'stopReceipt'->>'sessionId' = a.conversation_id and o.payload->'lifecycle'->'stopReceipt'->>'targetGeneration' = a.session_generation::text and o.payload->'lifecycle'->'stopReceipt'->>'targetResourceFence' = a.resource_fence::text)`;
 }
 
+async function reservePreparationAvailable(
+	tx: Transaction,
+	config: SessionSandboxReserveConfigurationV1,
+	profile: SessionSandboxReserveProfileV1,
+) {
+	const approved =
+		config.profiles.find((p) => p.agentId === profile.agentId) ?? unavailable();
+	const [count] = await tx<
+		{ total: string; profile: string; preparing: string }[]
+	>`select count(*)::text as total, count(*) filter(where profile_digest = ${profile.digest})::text as profile, count(*) filter(where status in ('preparing','unknown') or (status = 'retiring' and (exists(select 1 from jsonb_array_elements(operations) o where o->>'operation' = 'create' and o->>'writeCompletion' <> 'response') or executor_startup->'projection'->'create'->>'writeCompletion' = 'pending')))::text as preparing from platform.session_sandbox_reserves where status <> 'claimed' and retired_at is null`;
+	if (
+		!count ||
+		Number(count.total) >= config.maximumReserves ||
+		Number(count.profile) >= approved.maximum ||
+		Number(count.preparing) >= config.maximumConcurrentCreates
+	)
+		return false;
+	return true;
+}
+
+async function readReserveRefillDecision(
+	tx: Transaction,
+	config: SessionSandboxReserveConfigurationV1,
+	profile: SessionSandboxReserveProfileV1,
+	mode: "lock" | "snapshot",
+) {
+	const agentId = profile.agentId;
+	const approved =
+		config.profiles.find((p) => p.agentId === agentId) ?? unavailable();
+	const statistics = await readReserveStatistics(tx, 60_000, agentId);
+	const sample = statistics.profiles.find(
+		(row) => row.profileDigest === profile.digest,
+	);
+	const active = await tx<
+		{ sandbox_id: string }[]
+	>`select sandbox_id from platform.session_sandbox_reserves where agent_id = ${agentId} and namespace = ${config.namespace} and profile_digest = ${profile.digest} and status in ('ready','preparing') and retired_at is null order by created_at desc, sandbox_id ${mode === "lock" ? tx`for update` : tx``}`;
+	const [total] = await tx<
+		{ count: string }[]
+	>`select count(*)::text as count from platform.session_sandbox_reserves where status <> 'claimed' and retired_at is null`;
+	const used = await usedBudget(tx, config.namespace);
+	const capacity = Math.max(
+		0,
+		Math.min(
+			config.maximumReserves - Number(total?.count ?? 0) + active.length,
+			...(["cpuMillis", "memoryBytes", "storageBytes"] as const).map(
+				(key) =>
+					active.length +
+					Math.floor(
+						(config.totalBudget[key] - used[key]) / profile.resources[key],
+					),
+			),
+		),
+	);
+	const target = Math.min(
+		capacity,
+		sessionSandboxReserveTargetV1({
+			minimum: approved.minimum,
+			maximum: approved.maximum,
+			windowMs: statistics.windowMs,
+			newSessionCount: sample?.newSessionCount ?? 0,
+			replenishmentUpperBoundMs: sample?.replenishmentUpperBoundMs ?? null,
+		}),
+	);
+	return { active, target, statistics };
+}
+
+async function readClaimableReserve(
+	tx: Transaction,
+	namespace: string,
+	profile: SessionSandboxReserveProfileV1,
+	mode: "snapshot" | "lock",
+) {
+	const rows = await tx<
+		ReserveRow[]
+	>`select * from platform.session_sandbox_reserves where agent_id = ${profile.agentId} and namespace = ${namespace} and profile_digest = ${profile.digest} and status = 'ready' and expires_at > clock_timestamp() and retired_at is null order by created_at ${mode === "lock" ? tx`for update skip locked` : tx``} limit 1`;
+	const row = rows[0];
+	if (
+		row &&
+		isDeepStrictEqual(row.profile, profile) &&
+		canReadySessionSandboxReserveV1({
+			checkpointWorkspace: Boolean(row.profile.policy.workspaceCheckpoint),
+			status: "preparing",
+			operations: row.operations,
+			bootstrapReady: true,
+			businessStateAbsent: true,
+			executorStartup: row.executor_startup,
+		})
+	)
+		return row;
+	return undefined;
+}
+
+async function hasCurrentReserveOwnerAuthorityV1(
+	tx: Transaction,
+	agentId: string,
+	directory: TaskUserDirectoryV1,
+) {
+	const [row] = await tx<
+		{ management: AgentManagementStateV1; authorization_revision: string }[]
+	>`
+		select ${tx.unsafe(agentManagementStateJsonSql("a"))} as management, agent.authorization_revision
+		from platform.agent_applications a join platform.agents agent on agent.id = a.agent_id where a.agent_id = ${agentId}`;
+	if (!row) return false;
+	const owners = await tx<{ owner_id: string }[]>`
+		select owner_id from platform.agent_owners owners where owners.agent_id = ${agentId}
+		and not exists(select 1 from platform.platform_user_disables disabled where disabled.user_id = owners.owner_id)
+		order by owner_id limit 8`;
+	for (const { owner_id } of owners) {
+		const user = await resolveCurrentPersonalApiUserV1(
+			directory,
+			owner_id,
+		).catch(() => null);
+		if (
+			user?.accountStatus === "active" &&
+			captureTaskAuthorizationBoundaryV1({
+				principal: { kind: "user", id: owner_id },
+				channelId: "web",
+				agent: row.management,
+				agentAuthorizationRevision: row.authorization_revision,
+				user,
+			})
+		)
+			return true;
+	}
+	return false;
+}
+/** Evaluate the actual refill and due/owned reserve writers without claiming or charging anything. */
+export async function readRecoveryReserveWriterV1(
+	tx: Transaction,
+	input: {
+		namespace: string;
+		configurationSha256: string;
+		resourceHash: string;
+		imageDigest: string;
+		accepting: boolean;
+		heldClaimSha256?: string;
+		createAttemptSha256?: string;
+		independentCodexExecutor?: boolean;
+		workload?: SessionSandboxReserveWorkloadV1;
+		templateBindingSha256s?: readonly string[];
+		leaseOwner: string | null;
+		workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
+		directory?: TaskUserDirectoryV1;
+	},
+) {
+	if (input.leaseOwner && input.createAttemptSha256) {
+		// A late response is authorized by its durable original attempt, including after takeover or retirement.
+		const attempts = await tx<
+			{ profile_digest: string; attempt_id: string; fence: string }[]
+		>`
+			select r.profile_digest, op->>'attemptId' as attempt_id, op#>>'{writer,fence}' as fence
+			from platform.session_sandbox_reserves r cross join lateral jsonb_array_elements(r.operations) op
+			where r.namespace = ${input.namespace} and r.retired_at is null
+			and r.status in ('preparing','unknown','retiring')
+			and r.profile#>>'{policy,resourceConfigurationHash}' = ${input.resourceHash}
+			and r.profile#>>'{policy,imageDigest}' = ${input.imageDigest}
+			and op->>'operation' = 'create' and op->>'writeCompletion' = 'pending'
+			and op->>'status' in ('pending','unknown') and op#>>'{writer,owner}' = ${input.leaseOwner}
+			order by r.updated_at desc, r.sandbox_id, op->>'attemptId' limit 64`;
+		const original = attempts.find(
+			({ attempt_id, fence }) =>
+				sessionRecoveryClaimSha256V1(attempt_id, fence) ===
+				input.createAttemptSha256,
+		);
+		if (original)
+			return {
+				kind: "reserve-create",
+				profileDigest: original.profile_digest,
+				attemptSha256: input.createAttemptSha256,
+			};
+	}
+	const [row] = await tx<{ configuration: StoredReservePolicy }[]>`
+		select configuration from platform.session_sandbox_budgets where namespace = ${input.namespace}`;
+	if (!row) return undefined;
+	const { policy, effective } = decodeReservePolicy(row.configuration);
+	if (
+		!policy.enabled ||
+		sessionSandboxReserveDigestV1(policy) !== input.configurationSha256
+	)
+		return undefined;
+	for (const profile of policy.profiles.filter(
+		(profile) =>
+			profile.resourceConfigurationHash === input.resourceHash &&
+			profile.imageDigest === input.imageDigest,
+	)) {
+		const current = await readCurrentSessionSandboxReserveProfileV1(
+			tx,
+			profile.agentId,
+			policy,
+			input.workspaceCheckpointProfile,
+			"snapshot",
+		);
+		if (!current) continue;
+		if (!input.leaseOwner) {
+			if (
+				input.accepting &&
+				input.directory &&
+				!(await usesPersonalRuntimeAdmissionV1(tx, profile.agentId)) &&
+				(await readClaimableReserve(
+					tx,
+					policy.namespace,
+					current.profile,
+					"snapshot",
+				)) &&
+				(await hasCurrentReserveOwnerAuthorityV1(
+					tx,
+					profile.agentId,
+					input.directory,
+				))
+			)
+				return { kind: "api-ready", profileDigest: current.profile.digest };
+			continue;
+		}
+		if (
+			!input.workload ||
+			!input.templateBindingSha256s?.includes(
+				sessionSandboxReserveDigestV1([
+					profile.agentId,
+					current.modelProjection.standardTemplateBinding,
+				]),
+			) ||
+			!standardSessionSandboxReserveFitsWorkloadV1(
+				current.profile,
+				input.workload,
+			) ||
+			input.independentCodexExecutor === undefined ||
+			!standardSessionSandboxReserveSupportsDriverV1(
+				current.modelProjection.standardTemplateBinding?.driver,
+				input.independentCodexExecutor,
+			)
+		)
+			continue;
+		// The standard adapter never continues an independent executor startup.
+		const leases = await tx<
+			{
+				sandbox_id: string;
+				delivery_fence: string;
+				lease_owner: string | null;
+				due: boolean;
+			}[]
+		>`
+			select sandbox_id, delivery_fence::text, lease_owner,
+				(lease_expires_at is null or lease_expires_at <= transaction_timestamp()) as due
+			from platform.session_sandbox_reserves where
+			agent_id = ${profile.agentId} and profile_digest = ${current.profile.digest} and namespace = ${policy.namespace}
+			and retired_at is null and status = 'preparing' and expires_at > transaction_timestamp()
+			and executor_startup is null
+			and not exists (select 1 from jsonb_array_elements(operations) op where
+				op->>'operation' = 'create' and (op->>'writeCompletion' is distinct from 'response' or op->>'status' is distinct from 'confirmed'))
+			and ((${input.accepting} and (lease_expires_at is null or lease_expires_at <= transaction_timestamp()))
+				or (${Boolean(input.heldClaimSha256)} and lease_owner = ${input.leaseOwner} and delivery_fence > 0
+					and lease_expires_at > transaction_timestamp() and
+					jsonb_array_length(operations) = ${sessionSandboxReserveResourceKindsV1.length}::integer -
+					(case when jsonb_typeof(profile#>'{policy,workspaceCheckpoint}') = 'object' then 1 else 0 end)))
+			order by sandbox_id limit 64`;
+		const lease = leases.find(
+			(candidate) =>
+				candidate.due ||
+				sessionRecoveryClaimSha256V1(
+					candidate.sandbox_id,
+					candidate.delivery_fence,
+				) === input.heldClaimSha256,
+		);
+		if (lease)
+			return {
+				kind: "reserve-lease",
+				profileDigest: current.profile.digest,
+				lease: {
+					sandbox_id: lease.sandbox_id,
+					delivery_fence: lease.delivery_fence,
+					lease_owner: lease.lease_owner,
+					due: lease.due,
+				},
+			};
+		if (input.accepting) {
+			const { target, active } = await readReserveRefillDecision(
+				tx,
+				effective,
+				current.profile,
+				"snapshot",
+			);
+			if (
+				active.length < target &&
+				(await reservePreparationAvailable(tx, effective, current.profile)) &&
+				sessionSandboxBudgetFitsV1(
+					effective.totalBudget,
+					await usedBudget(tx, effective.namespace),
+					current.profile.resources,
+				)
+			)
+				return {
+					kind: "refill",
+					profileDigest: current.profile.digest,
+					target,
+					current: active.length,
+				};
+		}
+	}
+	return undefined;
+}
+
 /** Worker #3778 consumes this independent conditional store; it never receives business principals or credentials. */
 export class PostgresSessionSandboxReserveStoreV1 {
 	readonly #client: ReturnType<typeof postgres>;
+	readonly #ownsClient: boolean;
 	readonly #configuration: SessionSandboxReserveConfigurationV1;
 	readonly #workspaceCheckpointProfile:
 		| WorkspaceCheckpointPodProfileV1
 		| undefined;
-	constructor(options: {
-		databaseUrl: string;
-		configuration: SessionSandboxReserveConfigurationV1;
-		workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
-	}) {
+	constructor(
+		options: {
+			databaseUrl: string;
+			configuration: SessionSandboxReserveConfigurationV1;
+			workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
+		},
+		borrowedClient?: ReturnType<typeof postgres>,
+	) {
 		this.#workspaceCheckpointProfile = options.workspaceCheckpointProfile;
 		this.#configuration = parseSessionSandboxReserveConfigurationV1(
 			options.configuration,
 		);
-		this.#client = postgres(options.databaseUrl, { max: 5 });
+		this.#ownsClient = !borrowedClient;
+		this.#client = borrowedClient ?? postgres(options.databaseUrl, { max: 5 });
 	}
 	async applyConfiguration(): Promise<void> {
 		await this.#client.begin(async (tx) => {
@@ -981,7 +1299,7 @@ export class PostgresSessionSandboxReserveStoreV1 {
 	}
 
 	async close() {
-		await this.#client.end();
+		if (this.#ownsClient) await this.#client.end();
 	}
 	async list(): Promise<
 		readonly {
@@ -1248,19 +1566,7 @@ export class PostgresSessionSandboxReserveStoreV1 {
 		config: SessionSandboxReserveConfigurationV1,
 		profile: SessionSandboxReserveProfileV1,
 	): Promise<string | null> {
-		const approved =
-			config.profiles.find((p) => p.agentId === profile.agentId) ??
-			unavailable();
-		const [count] = await tx<
-			{ total: string; profile: string; preparing: string }[]
-		>`select count(*)::text as total, count(*) filter(where profile_digest = ${profile.digest})::text as profile, count(*) filter(where status in ('preparing','unknown') or (status = 'retiring' and (exists(select 1 from jsonb_array_elements(operations) o where o->>'operation' = 'create' and o->>'writeCompletion' <> 'response') or executor_startup->'projection'->'create'->>'writeCompletion' = 'pending')))::text as preparing from platform.session_sandbox_reserves where status <> 'claimed' and retired_at is null`;
-		if (
-			!count ||
-			Number(count.total) >= config.maximumReserves ||
-			Number(count.profile) >= approved.maximum ||
-			Number(count.preparing) >= config.maximumConcurrentCreates
-		)
-			return null;
+		if (!(await reservePreparationAvailable(tx, config, profile))) return null;
 		const sandboxId = randomUUID();
 		const sessionId = randomUUID();
 		await charge(tx, config, sandboxId, profile.resources);
@@ -1281,42 +1587,11 @@ export class PostgresSessionSandboxReserveStoreV1 {
 			const config = await lockBudget(tx, this.#configuration);
 			if (!current || !config?.enabled)
 				return { target: 0, prepared: 0, retired: 0 };
-			const approved =
-				config.profiles.find((p) => p.agentId === agentId) ?? unavailable();
-			const statistics = await readReserveStatistics(tx, 60_000, agentId);
-			const sample = statistics.profiles.find(
-				(row) => row.profileDigest === current.profile.digest,
-			);
-			const active = await tx<
-				{ sandbox_id: string }[]
-			>`select sandbox_id from platform.session_sandbox_reserves where agent_id = ${agentId} and namespace = ${config.namespace} and profile_digest = ${current.profile.digest} and status in ('ready','preparing') and retired_at is null order by created_at desc, sandbox_id for update`;
-			const [total] = await tx<
-				{ count: string }[]
-			>`select count(*)::text as count from platform.session_sandbox_reserves where status <> 'claimed' and retired_at is null`;
-			const used = await usedBudget(tx, config.namespace);
-			const capacity = Math.max(
-				0,
-				Math.min(
-					config.maximumReserves - Number(total?.count ?? 0) + active.length,
-					...(["cpuMillis", "memoryBytes", "storageBytes"] as const).map(
-						(key) =>
-							active.length +
-							Math.floor(
-								(config.totalBudget[key] - used[key]) /
-									current.profile.resources[key],
-							),
-					),
-				),
-			);
-			const target = Math.min(
-				capacity,
-				sessionSandboxReserveTargetV1({
-					minimum: approved.minimum,
-					maximum: approved.maximum,
-					windowMs: statistics.windowMs,
-					newSessionCount: sample?.newSessionCount ?? 0,
-					replenishmentUpperBoundMs: sample?.replenishmentUpperBoundMs ?? null,
-				}),
+			const { active, target, statistics } = await readReserveRefillDecision(
+				tx,
+				config,
+				current.profile,
+				"lock",
 			);
 			const [budget] = await tx<
 				{ reserve_sizing: Record<string, ReserveSizing> }[]

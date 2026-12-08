@@ -234,3 +234,14 @@ export async function personalRuntimeAdmissionAllowed(
 			${authority.channelId},${conversationId ?? null},${newExecution}) as allowed`;
 	return row?.allowed === true;
 }
+
+/** A configured personal lane does not consume a cluster Session reserve. */
+export async function usesPersonalRuntimeAdmissionV1(
+	tx: Transaction,
+	agentId: string,
+) {
+	const [row] = await tx<
+		{ personal: boolean }[]
+	>`select platform.current_personal_runtime(${agentId}) is not null as personal`;
+	return row?.personal === true;
+}

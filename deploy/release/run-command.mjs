@@ -13,19 +13,21 @@ export function runCommand(command, args, options) {
 		.filter(Boolean)
 		.join(" ");
 	if (result.error?.code === "ETIMEDOUT") {
-		options.onFailure?.("ETIMEDOUT");
+		options.onFailure?.("ETIMEDOUT", { outcome: "timeout", stderr: result.stderr });
 		throw new Error(`${options.name} timed out`);
 	}
 	if (result.error) {
-		options.onFailure?.(failureDetail);
+		options.onFailure?.(failureDetail, { outcome: "startup", stderr: result.stderr });
 		throw new Error(`${options.name} could not start`);
 	}
 	if (result.signal) {
-		options.onFailure?.(failureDetail);
+		options.onFailure?.(failureDetail, { outcome: "signal", stderr: result.stderr });
 		throw new Error(`${options.name} terminated by ${result.signal}`);
 	}
 	if (result.status !== 0) {
-		options.onFailure?.(failureDetail);
+		options.onFailure?.(failureDetail, {
+			outcome: "exit", stderr: result.stderr, exitStatus: result.status,
+		});
 		throw new Error(`${options.name} failed with exit status ${result.status}`);
 	}
 	return options.trimOutput === false ? result.stdout : result.stdout.trim();

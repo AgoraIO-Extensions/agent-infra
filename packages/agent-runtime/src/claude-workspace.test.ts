@@ -345,14 +345,13 @@ describe("Claude workspace list and search tools", () => {
 		return { root, workspace, memory, skillRoot, outside, tools, decide };
 	}
 
-	it("declares the full native preset and keeps special boundaries", async () => {
+	it("declares the supported native preset and keeps special boundaries", async () => {
 		const f = await fixture();
 		try {
 			expect(f.tools.tools).toEqual(
 				expect.arrayContaining([
 					"Glob",
 					"Grep",
-					"Bash",
 					"WebFetch",
 					"WebSearch",
 					"Agent",
@@ -413,23 +412,15 @@ describe("Claude workspace list and search tools", () => {
 	});
 });
 
-it("revalidates the fixed shell boundary for every Bash permission and preserves file policy", async () => {
-	const authorizeShell = vi
-		.fn()
-		.mockResolvedValueOnce(true)
-		.mockResolvedValue(false);
-	const tools = claudeWorkspaceTools("/private/workspace", "/private/memory", {
-		authorizeShell,
-	});
+it("rejects Bash and preserves file policy", async () => {
+	const tools = claudeWorkspaceTools("/private/workspace", "/private/memory");
 	const options = {
 		signal: new AbortController().signal,
 		toolUseID: "shell",
 		requestId: "request",
 	};
-	expect(tools.tools).toEqual(expect.arrayContaining(["Bash", "WebFetch"]));
-	expect(
-		await tools.canUseTool?.("Bash", { command: "true" }, options),
-	).toMatchObject({ behavior: "allow" });
+	expect(tools.tools).toContain("WebFetch");
+	expect(tools.tools).not.toContain("Bash");
 	expect(
 		await tools.canUseTool?.("Bash", { command: "true" }, options),
 	).toMatchObject({ behavior: "deny" });
@@ -440,15 +431,13 @@ it("revalidates the fixed shell boundary for every Bash permission and preserves
 			options,
 		),
 	).toMatchObject({ behavior: "deny" });
-	expect(authorizeShell).toHaveBeenCalledTimes(2);
 });
 
-it("does not let an obsolete throwing intent callback become a Bash execution barrier", async () => {
+it("blocks Bash in PreToolUse before recording intent", async () => {
 	const onIntent = vi.fn(async () => {
 		throw new Error("SYNTHETIC_INTENT_WRITE_FAILED");
 	});
 	const callbacks = {
-		authorizeShell: async () => true,
 		authorize: async () => true,
 		onIntent,
 	};
@@ -471,7 +460,7 @@ it("does not let an obsolete throwing intent callback become a Bash execution ba
 			{ signal: new AbortController().signal },
 		),
 	).resolves.toMatchObject({
-		hookSpecificOutput: { permissionDecision: "allow" },
+		hookSpecificOutput: { permissionDecision: "deny" },
 	});
 	expect(onIntent).not.toHaveBeenCalled();
 });

@@ -56,7 +56,8 @@ vi.mock("@agent-infra/platform-store", () => ({
 		close = mocks.legacyClose;
 	},
 }));
-vi.mock("@agent-infra/platform-core", () => ({
+vi.mock("@agent-infra/platform-core", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@agent-infra/platform-core")>()),
 	createConversationDispatchUseCaseV1: (input: { store: unknown }) => {
 		if (mocks.assemblyFails) throw new Error("controlled assembly failure");
 		mocks.dispatchStore = input.store;

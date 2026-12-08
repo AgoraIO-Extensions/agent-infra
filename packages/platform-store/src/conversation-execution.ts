@@ -57,6 +57,8 @@ import {
 	parseTaskPrincipalV1,
 	planTaskSystemControlV1,
 	type SessionSandboxReserveConfigurationV1,
+	sessionRecoveryEffectiveConfigurationSha256V1,
+	sessionSandboxReserveDigestV1,
 	type TaskApiAuditPlanV1,
 	type TaskApiChannelV1,
 	type TaskUserDirectoryV1,
@@ -102,6 +104,7 @@ import {
 	type Transaction,
 	text,
 	unavailable,
+	usesPersonalRuntimeAdmissionV1,
 	type WithdrawDecide,
 	type WithdrawRequest,
 } from "./conversation-execution-common.js";
@@ -168,6 +171,12 @@ import {
 	type RelayKeyVersionCiphertextV1,
 	readRelayKeyVersionInTransaction,
 } from "./relay-key-versions.js";
+import { createPostgresSessionComputeRecoveryReaderV1 } from "./session-compute-recovery.js";
+import { observeSessionRecoveryTransactionV1 } from "./session-recovery-write-transaction.js";
+import {
+	type SessionRecoveryWriterStateV1,
+	startSessionRecoveryWriterObservationV1,
+} from "./session-recovery-writer-observations.js";
 import {
 	insertSessionSandboxBinding,
 	requestSessionSandboxResume,
@@ -386,6 +395,7 @@ export class PostgresConversationExecutionTransactionV1
 		| undefined;
 	readonly #evaluationPolicy: EvaluationCurrentPolicyReaderV1 | undefined;
 	readonly #client: ReturnType<typeof postgres> | undefined;
+	#activeSessionRecoveryWrites = 0;
 	readonly #existingTransaction: Transaction | undefined;
 	readonly #wecomBatchAuthority?: WecomAuthorityV1;
 	readonly #wecomReceivedText?: string;
@@ -441,6 +451,38 @@ export class PostgresConversationExecutionTransactionV1
 		} catch {
 			unavailable();
 		}
+	}
+
+	/** Share the exact pool used by the API's admission transaction. */
+	get sessionComputeRecovery() {
+		const client = this.#client;
+		if (!client) return undefined;
+		const configuration = this.#sessionSandboxReserves;
+		return {
+			...createPostgresSessionComputeRecoveryReaderV1(
+				client,
+				this.#userDirectory,
+				this.#workspaceCheckpointProfile,
+			),
+			observe: (podUid: string, isAccepting: () => boolean) =>
+				startSessionRecoveryWriterObservationV1(
+					client,
+					{
+						component: "platform-api",
+						podUid,
+						configurationSha256: sessionRecoveryEffectiveConfigurationSha256V1({
+							component: "platform-api",
+							reserveSha256: configuration
+								? sessionSandboxReserveDigestV1(configuration)
+								: null,
+						}),
+					},
+					(): SessionRecoveryWriterStateV1 => ({
+						accepting: isAccepting(),
+						continuing: this.#activeSessionRecoveryWrites > 0,
+					}),
+				),
+		};
 	}
 
 	async admitNativeCapability(
@@ -1387,9 +1429,10 @@ export class PostgresConversationExecutionTransactionV1
 				))
 			)
 				return { outcome: "denied" };
-			const [placement] = await transaction<
-				{ personal: boolean }[]
-			>`select platform.current_personal_runtime(${authority.agentId}) is not null as personal`;
+			const personalRuntime = await usesPersonalRuntimeAdmissionV1(
+				transaction,
+				authority.agentId,
+			);
 			let plan = validateCreatePlan(decide(), request);
 			const occurredAt = plan.conversation.createdAt;
 			const reservationId = await reserveIdempotency(transaction, {
@@ -1408,7 +1451,7 @@ export class PostgresConversationExecutionTransactionV1
 				await requireCreateReplay(transaction, result, authority);
 				return { outcome: "replayed", result };
 			}
-			const admission = placement?.personal
+			const admission = personalRuntime
 				? null
 				: await admitNewSessionSandboxV1(
 						transaction,
@@ -2803,7 +2846,9 @@ export class PostgresConversationExecutionTransactionV1
 		// Caller abort does not settle SQL reads; join them before closing their pool.
 		await Promise.allSettled([...this.#acceptedKeyReads]);
 		try {
-			await this.#client?.end();
+			// The API drains its listener before closing the Store. Bound native pool
+			// teardown even if the server never returns an observation COMMIT response.
+			await this.#client?.end({ timeout: 5 });
 		} catch {
 			unavailable();
 		}
@@ -2870,11 +2915,18 @@ export class PostgresConversationExecutionTransactionV1
 	async #transaction<T>(
 		work: (transaction: Transaction) => Promise<T>,
 	): Promise<T> {
+		let marked = false;
+		let stopObserving: (() => void) | undefined;
 		try {
 			if (this.#existingTransaction)
 				return await work(this.#existingTransaction);
 			if (!this.#client) return unavailable();
 			return (await this.#client.begin(async (transaction) => {
+				stopObserving = observeSessionRecoveryTransactionV1(transaction, () => {
+					if (marked) return;
+					marked = true;
+					this.#activeSessionRecoveryWrites++;
+				});
 				await transaction`select set_config('lock_timeout', '5s', true)`;
 				return work(transaction);
 			})) as T;
@@ -2887,6 +2939,9 @@ export class PostgresConversationExecutionTransactionV1
 			if (error instanceof postgres.PostgresError && error.code === "55P03")
 				throw new ConversationExecutionError("unavailable", "55P03");
 			return unavailable();
+		} finally {
+			stopObserving?.();
+			if (marked) this.#activeSessionRecoveryWrites--;
 		}
 	}
 }

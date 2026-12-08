@@ -210,6 +210,11 @@ export function projectNativeMetadataCommandsV1(input: {
 	return projection;
 }
 
+// Worker emits no mounted binding for a frozen workload with zero Hub Skills.
+export const uninstalledSkillHubGenerationV1 = createHash("sha256")
+	.update("no-skill-hub-binding")
+	.digest("hex");
+
 function skillDirectory(value: unknown) {
 	const directory = record(value);
 	exactKeys(directory, ["generationId", "entries"]);
