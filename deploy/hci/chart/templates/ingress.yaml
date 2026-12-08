@@ -1,0 +1,145 @@
+{{- $kubeVersion := .Capabilities.KubeVersion.GitVersion | default .Capabilities.KubeVersion.Version -}}
+{{- $isV1 := or (.Capabilities.APIVersions.Has "networking.k8s.io/v1/Ingress") (semverCompare ">=1.19-0" $kubeVersion) -}}
+{{- $isV1beta1 := and (not $isV1) (or (.Capabilities.APIVersions.Has "networking.k8s.io/v1beta1/Ingress") (semverCompare ">=1.14-0" $kubeVersion)) -}}
+{{- if .Values.ingress.enabled }}
+{{- $hciEnabled := .Values.hciAuth.enabled -}}
+{{- $hciPluginName := include "agents-anywhere.hciAuthPluginName" . -}}
+{{- $apiServiceName := include "agents-anywhere.componentName" (dict "root" . "component" "api") -}}
+{{- $ingressHost := include "agents-anywhere.ingressHost" . -}}
+{{- $tlsSecretName := include "agents-anywhere.tlsSecretName" . -}}
+{{- if $isV1 }}
+apiVersion: networking.k8s.io/v1
+{{- else if $isV1beta1 }}
+apiVersion: networking.k8s.io/v1beta1
+{{- else }}
+apiVersion: extensions/v1beta1
+{{- end }}
+kind: Ingress
+metadata:
+  name: {{ include "agents-anywhere.componentName" (dict "root" . "component" "ingress") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agents-anywhere.componentLabels" (dict "root" . "component" "ingress") | nindent 4 }}
+  annotations:
+    {{- with .Values.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- if and .Values.ingress.className (not (hasKey (.Values.ingress.annotations | default dict) "kubernetes.io/ingress.class")) }}
+    kubernetes.io/ingress.class: {{ .Values.ingress.className | quote }}
+    {{- end }}
+    {{- if .Values.ingress.clusterIssuer }}
+    cert-manager.io/cluster-issuer: {{ .Values.ingress.clusterIssuer | quote }}
+    {{- end }}
+    {{- if $hciEnabled }}
+    konghq.com/plugins: {{ $hciPluginName | quote }}
+    {{- end }}
+spec:
+  {{- if and $isV1 .Values.ingress.className }}
+  ingressClassName: {{ .Values.ingress.className | quote }}
+  {{- end }}
+  tls:
+    - secretName: {{ $tlsSecretName | quote }}
+      hosts:
+        - {{ $ingressHost | quote }}
+  rules:
+    - host: {{ $ingressHost | quote }}
+      http:
+        paths:
+          # The Web console, the /api/v2 API and the WebSocket endpoints share
+          # one origin and one upstream; never split or rewrite them.
+          - path: /
+            {{- if $isV1 }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $apiServiceName }}
+                port:
+                  number: {{ .Values.service.port }}
+            {{- else }}
+            backend:
+              serviceName: {{ $apiServiceName }}
+              servicePort: {{ .Values.service.port }}
+            {{- end }}
+{{- if or (and $hciEnabled .Values.hciAuth.exemptPaths) .Values.adapter.enabled }}
+{{- $exemptPaths := list -}}
+{{- if $hciEnabled }}
+{{- range .Values.hciAuth.exemptPaths }}
+{{- $exemptPaths = append $exemptPaths . -}}
+{{- if hasSuffix "/" . }}
+{{- $exemptPaths = append $exemptPaths (trimSuffix "/" .) }}
+{{- end }}
+{{- end }}
+{{- end }}
+---
+{{- if $isV1 }}
+apiVersion: networking.k8s.io/v1
+{{- else if $isV1beta1 }}
+apiVersion: networking.k8s.io/v1beta1
+{{- else }}
+apiVersion: extensions/v1beta1
+{{- end }}
+kind: Ingress
+metadata:
+  name: {{ include "agents-anywhere.componentName" (dict "root" . "component" "hci-exempt") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agents-anywhere.componentLabels" (dict "root" . "component" "hci-exempt") | nindent 4 }}
+  annotations:
+    {{- with .Values.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- if and .Values.ingress.className (not (hasKey (.Values.ingress.annotations | default dict) "kubernetes.io/ingress.class")) }}
+    kubernetes.io/ingress.class: {{ .Values.ingress.className | quote }}
+    {{- end }}
+    # Machine clients (desktop, mobile, Connector, CLI/SDK, OIDC callback and
+    # terminal WebSockets) keep native Agents Anywhere auth: this Ingress has
+    # no HCI plugin, so it never receives an interactive login redirect. It
+    # also does not request a certificate; the main Ingress owns the TLS cert.
+    konghq.com/strip-path: "false"
+spec:
+  {{- if and $isV1 .Values.ingress.className }}
+  ingressClassName: {{ .Values.ingress.className | quote }}
+  {{- end }}
+  tls:
+    - secretName: {{ $tlsSecretName | quote }}
+      hosts:
+        - {{ $ingressHost | quote }}
+  rules:
+    - host: {{ $ingressHost | quote }}
+      http:
+        paths:
+          {{- range (uniq $exemptPaths) }}
+          - path: {{ . | quote }}
+            {{- if $isV1 }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $apiServiceName }}
+                port:
+                  number: {{ $.Values.service.port }}
+            {{- else }}
+            backend:
+              serviceName: {{ $apiServiceName }}
+              servicePort: {{ $.Values.service.port }}
+            {{- end }}
+          {{- end }}
+          {{- if .Values.adapter.enabled }}
+          {{- $adapter := include "agents-anywhere.componentName" (dict "root" . "component" "adapter") }}
+          {{- range list "/.well-known/agent-infra-adapter" "/v1/resources/query" "/v1/executions" "/v1/executions/result" }}
+          - path: {{ . | quote }}
+            {{- if $isV1 }}
+            pathType: Exact
+            backend:
+              service:
+                name: {{ $adapter }}
+                port:
+                  number: 8080
+            {{- else }}
+            backend:
+              serviceName: {{ $adapter }}
+              servicePort: 8080
+            {{- end }}
+          {{- end }}
+          {{- end }}
+{{- end }}
+{{- end }}

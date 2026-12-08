@@ -9,7 +9,7 @@ import { parseAllDocuments } from "yaml";
 import { configurationMount } from "./configuration-source-preflight.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
-import { assertTarget } from "./isolated-maintenance.ts";
+import { assertTarget, isolatedMaintenanceNamespace as namespace } from "./isolated-maintenance-target.ts";
 import { assemblyCreateGuard, assemblyCreateGuardName, assemblyWriter, assertAssemblyCreateGuard } from "./isolated-publication-admission.ts";
 import { matchesManagedResource, verifyManagedReleaseObjects } from "./isolated-publication-drift.ts";
 import { assemblyExecutor, AssemblyPlanError, assemblyPlanReference, assemblyWorkflow, executorReceipt, githubAssemblyEvidence,
@@ -17,7 +17,6 @@ import { assemblyExecutor, AssemblyPlanError, assemblyPlanReference, assemblyWor
 import { renderedPolicy } from "./template-publication-deploy.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
-const namespace = "ack-community-m1-4405";
 const release = "ack4519-d215";
 const revision = 29;
 const originalReleaseHash = "7baaeb3d67845414f5da57b38500a8cddda18855d9fec51eb6b131cf56ddcd6f";
