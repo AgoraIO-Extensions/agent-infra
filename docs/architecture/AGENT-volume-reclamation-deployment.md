@@ -18,6 +18,32 @@
    `agent.volume.reclamation.started` 与 `agent.volume.reclamation.completed` 事件中。
    如果结果不明，沿原目标查询并保留仍在场的卷。重复执行已完成的原目标只回读回执。
 
+## 已获批生产批次
+
+发布负责人从受保护 `main` 运行 [Deploy production](../../.github/workflows/deploy-production.yml)。
+生产工作流目前只接受 #4985 原批次，清单为 84 项，批准 SHA-256 为
+`0fcb1ae75d058c1ddede6f601a314eacd0bd5988844535c8673835e6b4764ed9`。
+
+- `agent-volume-plan` 使用 `agent_volume_reference=4985/<批准清单 SHA-256>`。先核对生产安装、
+  固定 Worker CLI 源码和原始清单字节，再逐项预演和读取审计。出现漂移、保护项或未知时
+  Plan 失败并保留计数。保留成功 Plan 的原生 run、attempt、制品 ID 和 ZIP SHA-256。
+- `agent-volume-apply` 使用 `agent_volume_reference=4985/<run>/<attempt>/<制品 ID>/<ZIP SHA-256>`。
+  使用上述成功的 Plan，并在当前受保护来源和生产安装都匹配时，沿唯一生产写入队列执行。
+  首写前回读来源、受保护材料和目标安装。原 CLI 再逐项复核资格、引用、UID 与 `resourceVersion`。
+  已提交审计但响应未知的项先读原目标，仍在场时保留，原目标与同名对象均不存在时可补记完成。
+  同名新 UID、仍有引用或保留规则命中的对象保持原状。
+- `agent-volume-status` 使用与 Plan 相同的清单引用，只读回原 PVC 状态和原操作审计。
+  公开回执只含阶段、计数和摘要。检查 `completed` 计数；`retained`、`changed` 和
+  `unknown` 仍须逐项核实。原清单与审计用于 #4985 的独立现场验收。
+
+由生产部署负责人沿现有受保护 Secret 供应链提供 `agent-volume-reclamation-4985.json` 键。
+其中 `schemaVersion` 为 1，`namespaceUid` 绑定原生产安装，`approvedReceipt` 和 `policyJson`
+分别保存原预演回执和原保留策略的逐字节文本。供应时沿原数据引用核对两份摘要。
+执行器使用原生产 OIDC 身份，通过具名 PostgreSQL Pod 的回环隧道复用现有 Worker 数据库
+连接。权限沿既有身份提供，包括读取上述具名 Secret、当前 Worker 数据库连接键、固定生产安装，
+以及对该 PostgreSQL Pod 发起 `portforward`。集群读取和精确卷写入按下述 CLI 边界授权。
+仅该受保护运行可取得所需材料，公开回执和进程参数均不包含数据库认证。
+
 Kubernetes 预演和执行读取目标 PVC，并在同 namespace 分页列出 PVC，检查 `dataSource` 和
 `dataSourceRef` 的克隆来源。只要同 namespace PVC 仍保有来源指针，就保留源卷。入口还列出
 Pod、StatefulSet、Deployment、ReplicaSet、DaemonSet、Job 和 CronJob。若 API discovery
