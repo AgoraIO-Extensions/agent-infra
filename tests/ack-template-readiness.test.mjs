@@ -919,6 +919,8 @@ childProcess.execFileSync = (command, args, options) => {
   }
   if (script.includes('createHash')) return job.runtimeModuleSha256;
   const proofArgs = args.slice(scriptIndex + 2);
+  if (proofArgs.at(-1) === 'model-facts' && process.env.ACK_SDK_FIXTURE_OUTCOME === 'journal-readback')
+    return 'synthetic malformed model facts';
   fs.appendFileSync(path.join(directory, 'proof-roots.jsonl'), JSON.stringify(proofArgs[0]) + '\\n');
   proofArgs[0] = path.join(directory, proofArgs[0].replace('/var/lib/agent-runtime/', ''));
   return originalExec(process.execPath, ['-e', script, ...proofArgs], options);
@@ -1012,7 +1014,7 @@ globalThis.fetch = async (url, options) => {
         {...base,adapterEventKey:'error',cursor:'c2',type:'error',payload:{code:'RUNTIME_EXECUTION_FAILED',message:'Runtime execution failed',retryable:false}},
         {...base,adapterEventKey:'end',cursor:'c3',type:'completed',payload:{status:'failed'}}]});
     }
-    if (!['completed', 'transient-health', 'transient-clock-budget'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
+    if (!['completed', 'transient-health', 'transient-clock-budget', 'journal-readback'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
       const payload = { kind: 'model', phase: 'unknown', operationRef: 'model-1', attemptRef: 'attempt-1',
         failureCode: 'response_incomplete', durationMs: 37,
         model: { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel } };
@@ -1261,7 +1263,7 @@ globalThis.fetch = async (url, options) => {
 		await assert.rejects(stat(join(foreignOutput, "terminal-failure.json")), {
 			code: "ENOENT",
 		});
-		for (const outcome of ["unknown", "failed"]) {
+		for (const outcome of ["unknown", "failed", "journal-readback"]) {
 			const input = await save(
 				outcome + "-job.json",
 				JSON.stringify({
@@ -1271,6 +1273,12 @@ globalThis.fetch = async (url, options) => {
 			);
 			const rejected = run(input, outcome);
 			assert.equal(rejected.status, 1, rejected.stderr);
+			if (outcome === "journal-readback") {
+				const diagnostic = JSON.parse(rejected.stderr);
+				assert.equal(diagnostic.errorName, "SyntaxError");
+				assert.equal(diagnostic.stage, "actual-runtime-events");
+				continue;
+			}
 			const expected =
 				outcome === "failed"
 					? { completedStatus: "failed" }

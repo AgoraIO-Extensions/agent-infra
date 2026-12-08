@@ -410,7 +410,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
         console.log(JSON.stringify({stage:"reply-check",replyLength:reply.trim().length,replyHash:hash(reply.trim())}));
         if(!completed || !cursor || reply.trim()!==templatePreflightExpectedReply) fail();
 		if (modelFacts.length < 1 && (c.driver !== "codex" || sdkBinding)) {
-			setStage("model-facts-readback");
+			protection?.setStage?.("model-facts-readback");
 			const factReader = sdkBinding
 				? await readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8")
 				: `const fs=require('node:fs');const found=[];function walk(p,d=0){if(d>7)return;for(const e of fs.readdirSync(p,{withFileTypes:true})){const f=p+'/'+e.name;if(e.isDirectory())walk(f,d+1);else if(e.name.endsWith('.json')&&fs.statSync(f).size<10000000){let x;try{x=JSON.parse(fs.readFileSync(f,'utf8'))}catch{continue}if(x.binding?.agentId===process.argv[2]&&Array.isArray(x.turns))for(const t of x.turns)if(t.executionId===process.argv[1])found.push({status:t.status,facts:(t.operationFacts??[]).filter(f=>f.kind==='model')});}}}walk('/var/lib/agent-runtime');if(found.length!==1||found[0].status!=='completed')process.exit(1);console.log(JSON.stringify(found[0].facts));`;
