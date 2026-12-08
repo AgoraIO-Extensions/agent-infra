@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { stringify } from "yaml";
+import { parseAllDocuments, stringify } from "yaml";
 import {
 	nativeWorkloads,
 	verifyNativePreservation,
@@ -48,12 +48,65 @@ function fixture() {
 		},
 		spec: { replicas: 1, template: structuredClone(template) },
 	}));
+	const nativeIngress = {
+		apiVersion: "networking.k8s.io/v1beta1",
+		kind: "Ingress",
+		metadata: {
+			name: `${target.release}-hci-exempt`,
+			namespace: target.namespace,
+		},
+		spec: {
+			tls: [{ hosts: ["fixture.invalid"], secretName: "fixture-tls" }],
+			rules: [
+				{
+					host: "fixture.invalid",
+					http: {
+						paths: [
+							{
+								path: "/api/v2",
+								backend: {
+									serviceName: `${target.release}-api`,
+									servicePort: 8000,
+								},
+							},
+						],
+					},
+				},
+			],
+		},
+	};
+	const routed = structuredClone(nativeIngress);
+	routed.spec.rules[0].http.paths.push(
+		...[
+			"/.well-known/agent-infra-adapter",
+			"/v1/resources/query",
+			"/v1/executions",
+			"/v1/executions/result",
+		].map((path) => ({
+			path,
+			backend: { serviceName: `${target.release}-adapter`, servicePort: 8080 },
+		})),
+	);
+	const nativeConfig = {
+		apiVersion: "v1",
+		kind: "ConfigMap",
+		metadata: { name: `${target.release}-config`, namespace: target.namespace },
+		data: { fake: "fixture-config" },
+	};
 	const nativeSecret = {
 		apiVersion: "v1",
 		kind: "Secret",
 		metadata: { name: `${target.release}-env`, namespace: target.namespace },
 		stringData: { fake: "fixture-secret" },
 	};
+	const remaining = [nativeIngress, nativeConfig, nativeSecret];
+	const remainingTargets = [routed, nativeConfig, nativeSecret];
+	const renderOnly = {
+		"app.agoralab.co/appsuite": appSuite,
+		"app.agoralab.co/cluster": target.cluster,
+	};
+	const { "example.invalid/existing": _existing, ...visitorOnly } =
+		upgradeAnnotations;
 	const targets = historical.map((value) => ({
 		...structuredClone(value),
 		spec: { replicas: 3, template: structuredClone(value.spec.template) },
@@ -72,6 +125,7 @@ function fixture() {
 			...value.metadata,
 			uid: `native-${index}`,
 			resourceVersion: "100",
+			generation: 4,
 		},
 		spec: {
 			...value.spec,
@@ -90,38 +144,60 @@ function fixture() {
 		metadata: {
 			name: `${target.release}-adapter`,
 			namespace: target.namespace,
+			annotations: renderOnly,
+			labels: { "app.kubernetes.io/managed-by": "Helm" },
 		},
 	}));
 	const changes = {
-		created: added,
+		created: added.map((value) => ({
+			...value,
+			metadata: { ...value.metadata, annotations: visitorOnly },
+		})),
 		deleted: null,
 		updated: [
 			...historical.map((value, index) => ({
 				from: JSON.stringify(value),
 				to: JSON.stringify(upgraded[index]),
 			})),
-			{ from: JSON.stringify(nativeSecret), to: JSON.stringify(nativeSecret) },
+			...remaining.map((value, index) => ({
+				from: JSON.stringify(value),
+				to: JSON.stringify({
+					...remainingTargets[index],
+					metadata: { ...value.metadata, annotations: visitorOnly },
+				}),
+			})),
 		],
 	};
 	const requestDigest = digest({ task: "fixture-task", revision: 23 });
 	const input = {
 		requestDigest,
-		historicalManifest: manifest([...historical, nativeSecret]),
+		historicalManifest: manifest([...historical, ...remaining]),
 		live,
 		projection: {
 			requestDigest,
-			manifests: manifest([...rendered, nativeSecret, ...added]),
+			manifests: manifest([
+				...rendered,
+				...remainingTargets.map((value) => ({
+					...value,
+					metadata: { ...value.metadata, annotations: renderOnly },
+				})),
+				...added,
+			]),
 			updates: JSON.stringify(changes),
 			proposed: live.map((value) => ({
 				...structuredClone(value),
-				metadata: { ...value.metadata, annotations: { ...upgradeAnnotations } },
+				metadata: {
+					...value.metadata,
+					generation: value.kind === "Deployment" ? 5 : 4,
+					annotations: { ...upgradeAnnotations },
+				},
 			})),
 			appSuite,
 			version,
 			appVersion,
 		},
 	};
-	return { input, changes, upgraded };
+	return { input, changes, upgraded, routed, nativeSecret, nativeConfig };
 }
 
 test("native preservation validates history, live workload defaults and the admitted complete result", async () => {
@@ -148,6 +224,92 @@ test("the history comparison includes non-workload objects and all Secret fields
 				}),
 			{ message: "HCI_NATIVE_HISTORY_MISMATCH" },
 		);
+	}
+});
+
+test("private target changes cannot hide behind an unchanged approved request", async () => {
+	for (const [kind, mutate] of [
+		[
+			"Secret",
+			(entry: ReturnType<typeof fixture>["nativeSecret"]) => {
+				entry.stringData.fake = "changed-private-value";
+			},
+		],
+		[
+			"ConfigMap",
+			(entry: ReturnType<typeof fixture>["nativeConfig"]) => {
+				entry.data.fake = "changed-private-config";
+			},
+		],
+		[
+			"Ingress",
+			(entry: ReturnType<typeof fixture>["routed"]) => {
+				entry.spec.rules[0].http.paths[0].path = "/changed-native-route";
+			},
+		],
+		[
+			"Ingress",
+			(entry: ReturnType<typeof fixture>["routed"]) => {
+				entry.spec.rules[0].http.paths[1].backend.servicePort = 8000;
+			},
+		],
+		[
+			"Ingress",
+			(entry: ReturnType<typeof fixture>["routed"]) => {
+				entry.spec.rules[0].http.paths.pop();
+			},
+		],
+		[
+			"Ingress",
+			(entry: ReturnType<typeof fixture>["routed"]) => {
+				entry.spec.tls[0].secretName = "different-fixture-tls";
+			},
+		],
+	] as const) {
+		for (const stage of ["rendered", "visitor"] as const) {
+			const { input, changes } = fixture();
+			if (stage === "rendered") {
+				const objects = parseAllDocuments(input.projection.manifests).map(
+					(document) => document.toJS(),
+				);
+				mutate(objects.find((entry) => entry.kind === kind));
+				input.projection.manifests = manifest(objects);
+			} else {
+				const change = changes.updated.find(
+					({ to }) => JSON.parse(to).kind === kind,
+				);
+				assert(change);
+				const entry = JSON.parse(change.to);
+				mutate(entry);
+				change.to = JSON.stringify(entry);
+				input.projection.updates = JSON.stringify(changes);
+			}
+			await assert.rejects(() => verifyNativePreservation(input), {
+				message: "HCI_NATIVE_TARGET_DRIFT",
+			});
+		}
+	}
+});
+
+test("admitted generation follows the Kubernetes v1.16.14 kind strategy", async () => {
+	const { input } = fixture();
+	await verifyNativePreservation(input);
+	// Reapplying identical Deployment annotations keeps generation unchanged.
+	input.live[0].metadata.annotations = {
+		...input.projection.proposed[0].metadata.annotations,
+	};
+	input.projection.proposed[0].metadata.generation = 4;
+	await verifyNativePreservation(input);
+	for (const [index, generation] of [
+		[0, 4],
+		[0, 6],
+		[1, 5],
+	]) {
+		const { input } = fixture();
+		input.projection.proposed[index].metadata.generation = generation;
+		await assert.rejects(() => verifyNativePreservation(input), {
+			message: "HCI_NATIVE_PROPOSED_WRITE_DRIFT",
+		});
 	}
 });
 
@@ -217,6 +379,28 @@ test("the admitted result must retain the whole template, metadata and capacity"
 			message: "HCI_NATIVE_PROPOSED_WRITE_DRIFT",
 		});
 	}
+});
+
+test("the private historical and target inventories must include each live native workload", async () => {
+	const { input, changes } = fixture();
+	const containsRedis = (value: { kind: string; metadata: { name: string } }) =>
+		value.kind === "StatefulSet" &&
+		value.metadata.name === `${target.release}-redis`;
+	const withoutRedis = (text: string) =>
+		manifest(
+			parseAllDocuments(text)
+				.map((document) => document.toJS())
+				.filter((value) => !containsRedis(value)),
+		);
+	input.historicalManifest = withoutRedis(input.historicalManifest);
+	input.projection.manifests = withoutRedis(input.projection.manifests);
+	changes.updated = changes.updated.filter(
+		({ from }) => !containsRedis(JSON.parse(from)),
+	);
+	input.projection.updates = JSON.stringify(changes);
+	await assert.rejects(() => verifyNativePreservation(input), {
+		message: "HCI_NATIVE_WORKLOAD_MISSING",
+	});
 });
 
 test("the protected preview target must retain live capacity even when history has fewer replicas", async () => {

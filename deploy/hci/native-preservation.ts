@@ -16,6 +16,19 @@ function resourceKey(apiVersion: string, kind: string, name: string) {
 	return `${apiVersion}/${kind}/${name}`;
 }
 
+const adapterName = `${target.release}-adapter`;
+const exemptIngress = resourceKey(
+	"networking.k8s.io/v1beta1",
+	"Ingress",
+	`${target.release}-hci-exempt`,
+);
+const adapterPaths = [
+	"/.well-known/agent-infra-adapter",
+	"/v1/resources/query",
+	"/v1/executions",
+	"/v1/executions/result",
+];
+
 function identity(resource: Record<string, unknown>) {
 	const { apiVersion, kind } = resource;
 	const { namespace, name } = object(resource.metadata);
@@ -61,7 +74,7 @@ function updateObject(text: unknown, parseDocument: Yaml["parseDocument"]) {
 	return object(document.toJS({ maxAliasCount: 0 }));
 }
 
-function workload(objectMap: ReturnType<typeof resources>, key: string) {
+function observedWorkload(objectMap: ReturnType<typeof resources>, key: string) {
 	const entry = objectMap.get(key);
 	requireEvidence(entry, "HCI_NATIVE_WORKLOAD_MISSING");
 	const spec = object(entry.spec);
@@ -73,19 +86,16 @@ function workload(objectMap: ReturnType<typeof resources>, key: string) {
 		Array.isArray(containers) && containers.length > 0,
 		"HCI_NATIVE_WORKLOAD_SPEC_INVALID",
 	);
-	return { entry, spec, replicas };
-}
-
-function observedWorkload(objectMap: ReturnType<typeof resources>, key: string) {
-	const { entry, replicas } = workload(objectMap, key);
-	const { uid, resourceVersion, deletionTimestamp } = object(entry.metadata);
+	const metadata = object(entry.metadata);
+	const { uid, resourceVersion, deletionTimestamp, generation } = metadata;
 	requireEvidence(
 		typeof uid === "string" && uid.length > 0 &&
 		typeof resourceVersion === "string" && resourceVersion.length > 0 &&
-		deletionTimestamp == null,
+		deletionTimestamp == null &&
+		typeof generation === "number" && Number.isSafeInteger(generation) && generation > 0,
 		"HCI_NATIVE_WORKLOAD_IDENTITY_INVALID",
 	);
-	return { key, entry, replicas };
+	return { entry, metadata, generation, replicas };
 }
 
 function withAnnotations(
@@ -99,6 +109,30 @@ function withAnnotations(
 			...metadata,
 			annotations: { ...object(metadata.annotations ?? {}), ...annotations },
 		},
+	};
+}
+
+function withAdapterRoutes(entry: Record<string, unknown>) {
+	const spec = object(entry.spec);
+	const { rules } = spec;
+	requireEvidence(Array.isArray(rules) && rules.length === 1, "HCI_NATIVE_TARGET_DRIFT");
+	const rule = object(rules[0]);
+	const http = object(rule.http);
+	const { paths } = http;
+	requireEvidence(
+		Array.isArray(paths) && paths.every((value) => {
+			const { path } = object(value);
+			return typeof path === "string" && !adapterPaths.includes(path);
+		}),
+		"HCI_NATIVE_TARGET_DRIFT",
+	);
+	const added = adapterPaths.map((path) => ({
+		path,
+		backend: { serviceName: adapterName, servicePort: 8080 },
+	}));
+	return {
+		...entry,
+		spec: { ...spec, rules: [{ ...rule, http: { ...http, paths: [...paths, ...added] } }] },
 	};
 }
 
@@ -161,12 +195,14 @@ export async function verifyNativePreservation(input: {
 	const views = resources(updates.map((update) => update.to));
 	const additions = resources(created);
 	const approvedAdditions = [
-		resourceKey("apps/v1", "Deployment", `${target.release}-adapter`),
-		resourceKey("v1", "Service", `${target.release}-adapter`),
+		resourceKey("apps/v1", "Deployment", adapterName),
+		resourceKey("v1", "Service", adapterName),
 	];
 	requireEvidence(
+		historical.has(exemptIngress) &&
 		views.size === historical.size && [...historical.keys()].every((key) => views.has(key)) &&
-		additions.size === approvedAdditions.length && approvedAdditions.every((key) => additions.has(key)) &&
+		additions.size === approvedAdditions.length &&
+		approvedAdditions.every((key) => additions.has(key) && !historical.has(key)) &&
 		rendered.size === views.size + additions.size &&
 		[...views.keys(), ...additions.keys()].every((key) => rendered.has(key)),
 		"HCI_NATIVE_TARGET_MISMATCH",
@@ -196,11 +232,36 @@ export async function verifyNativePreservation(input: {
 		live.size === nativeWorkloads.length && proposed.size === nativeWorkloads.length,
 		"HCI_NATIVE_WORKLOAD_IDENTITY_INVALID",
 	);
-	const comparisons = nativeWorkloads.map(({ kind, name }) => {
+	const observed = new Map(nativeWorkloads.map(({ kind, name }) => {
 		const key = resourceKey("apps/v1", kind, name);
-		const previous = workload(historical, key);
-		const observed = observedWorkload(live, key);
-		const metadata = object(observed.entry.metadata);
+		requireEvidence(historical.has(key), "HCI_NATIVE_WORKLOAD_MISSING");
+		return [key, observedWorkload(live, key)] as const;
+	}));
+	for (const [key, previous] of historical) {
+		const workload = observed.get(key);
+		let expected = previous;
+		if (workload) {
+			expected = { ...previous, spec: { ...object(previous.spec), replicas: workload.replicas } };
+		} else if (key === exemptIngress) {
+			expected = withAdapterRoutes(previous);
+		}
+		requireEvidence(
+			digest(rendered.get(key)) === digest(withAnnotations(expected, renderAnnotations)) &&
+			digest(views.get(key)) === digest(withAnnotations(expected, applyAnnotations)),
+			"HCI_NATIVE_TARGET_DRIFT",
+		);
+	}
+	for (const [key, added] of additions) {
+		const manifest = object(rendered.get(key));
+		requireEvidence(
+			object(object(manifest.metadata).labels ?? {})["app.kubernetes.io/managed-by"] === "Helm" &&
+			digest(manifest) === digest(withAnnotations(manifest, renderAnnotations)) &&
+			digest(added) === digest(withAnnotations(manifest, applyAnnotations)),
+			"HCI_NATIVE_TARGET_DRIFT",
+		);
+	}
+	const comparisons = [...observed].map(([key, snapshot]) => {
+		const { entry, metadata, generation } = snapshot;
 		const ownership = object(metadata.annotations ?? {});
 		requireEvidence(
 			object(metadata.labels ?? {})["app.kubernetes.io/managed-by"] === "Helm" &&
@@ -210,21 +271,20 @@ export async function verifyNativePreservation(input: {
 				ownership["meta.helm.sh/release-namespace"] === target.namespace),
 			"HCI_NATIVE_WORKLOAD_IDENTITY_INVALID",
 		);
-		const capacityAdjustedHistory = {
-			...previous.entry,
-			spec: { ...previous.spec, replicas: observed.replicas },
-		};
+		const expected = withAnnotations(entry, applyAnnotations);
+		// In Kubernetes v1.16.14, a Deployment's annotation change bumps
+		// generation. A StatefulSet bumps generation only for spec changes.
+		const annotationUpdate = digest(ownership) !== digest(expected.metadata.annotations);
+		const expectedGeneration = generation + Number(entry.kind === "Deployment" && annotationUpdate);
+		const admitted = observedWorkload(proposed, key).entry;
 		requireEvidence(
-			digest(workload(rendered, key).entry) === digest(withAnnotations(capacityAdjustedHistory, renderAnnotations)) &&
-			digest(workload(views, key).entry) === digest(withAnnotations(capacityAdjustedHistory, applyAnnotations)),
-			"HCI_NATIVE_TARGET_DRIFT",
-		);
-		const admitted = observedWorkload(proposed, key);
-		requireEvidence(
-			digest(admitted.entry) === digest(withAnnotations(observed.entry, applyAnnotations)),
+			digest(admitted) === digest({
+				...expected,
+				metadata: { ...expected.metadata, generation: expectedGeneration },
+			}),
 			"HCI_NATIVE_PROPOSED_WRITE_DRIFT",
 		);
-		return { key, observed: observed.entry, admitted: admitted.entry };
+		return { key, observed: entry, admitted };
 	});
 	return digest({
 		requestDigest: input.requestDigest,

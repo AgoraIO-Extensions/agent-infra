@@ -79,11 +79,16 @@ Deployment 与实际 Pod 镜像、操作 PVC Bound，以及 Pod 容器使用的�
 进入 `ready` 前，执行器从当前 Helm release 读取历史清单，并直接 GET 固定
 namespace 中的原生 API Deployment、PostgreSQL StatefulSet 和 Redis StatefulSet。
 Portal 的脱敏 `diff`、`updates` 和 `manifests` 继续按批准摘要校验，执行器以任务预检摘要绑定这份批准。
-完整历史侧和实际 Helm 清单只在原获准受保护路径逐对象、逐字段核对，包含 Secret。
+完整历史侧和实际 Helm 清单只在原获准受保护路径逐对象、逐字段核对。预检目标保留原生 Secret、
+ConfigMap、Kong 和其余原生资源业务字段；现有免 OIDC Ingress 只追加获准的四条 Adapter 路由。
 私有预检清单、目标和准入后的拟写对象必须来自同一原 task、候选、排他窗口和 Helm revision，
 并与已批准预检绑定。现场原生工作负载是副本数和完整拟写对象的比较基线。七项允许的顶层
 发布注解分别按原任务解析出的 AppSuite、固定集群与 Helm 归属、任务有效 Helm 版本核对，
-其余字段保持一致，含 UID、resourceVersion、完整 spec、归属和未知元数据字段。
+其余字段按现场对象完整核对，含 UID、resourceVersion、完整 spec、归属和未知元数据字段。
+拟写结果的 generation 按 Kubernetes v1.16.14 的准入策略精确校验。顶层注解改变时 Deployment
+为现场 generation 加一，StatefulSet 因 spec 保持一致而沿用现场 generation。
+[Deployment 策略](https://github.com/kubernetes/kubernetes/blob/v1.16.14/pkg/registry/apps/deployment/strategy.go#L89-L101) ·
+[StatefulSet 策略](https://github.com/kubernetes/kubernetes/blob/v1.16.14/pkg/registry/apps/statefulset/strategy.go#L72-L87)
 持久记录只保存摘要。apply 在写提交意图前重读并核对同一证据。
 没有原生证据的旧 `ready` 记录不可推进提交，已有提交意图仍沿原任务对账。
 
