@@ -27,6 +27,8 @@ import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
 	ASK_REASONS,
+	codexQueued,
+	consumeWake,
 	ownedAsks,
 	renderNotices,
 	renewLease,
@@ -449,6 +451,7 @@ export async function handle(
 		dir = stateDir(),
 		rules = (root) => refreshRules(root, { dir }),
 		now = new Date(),
+		queued = codexQueued(),
 	} = {},
 ) {
 	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
@@ -490,14 +493,26 @@ export async function handle(
 			: null;
 	}
 	if (event === "UserPromptSubmit" || event === "Stop") {
-		if (event === "Stop" && payload.stop_hook_active) return null;
-		const text = [
-			rules(root),
-			renderNotices(takeNotices(payload.session_id, { dir })),
-			event === "Stop" ? waitingOnUser(payload, { dir }) : "",
-		]
-			.filter(Boolean)
-			.join("\n\n");
+		// A turn has started: consumeWake() decides whether it releases the
+		// session's queued wake-up.
+		if (event === "UserPromptSubmit")
+			consumeWake(payload.session_id, payload.prompt, { dir, now, queued });
+		// A Stop hook asks for another round for its own checks once per turn
+		// (`stop_hook_active` is set in that round), but injects notices that
+		// arrived during the round at every Stop. A Stop with nothing to say
+		// lets the turn end, and takeNotices() marks the session stopped.
+		const repeated = event === "Stop" && payload.stop_hook_active;
+		const rule = repeated ? "" : rules(root);
+		const waiting =
+			event === "Stop" && !repeated ? waitingOnUser(payload, { dir }) : "";
+		const notices = renderNotices(
+			takeNotices(payload.session_id, {
+				dir,
+				now,
+				ending: event === "Stop" && !rule && !waiting,
+			}),
+		);
+		const text = [rule, notices, waiting].filter(Boolean).join("\n\n");
 		if (!text) return null;
 		return event === "Stop"
 			? { decision: "block", reason: text }

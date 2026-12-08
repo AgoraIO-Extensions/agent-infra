@@ -518,15 +518,30 @@ test("a session taking an Issue over tells its owner before claiming it", () =>
 			const queued = [];
 			const send = (session, message) => queued.push([session, message]) > 0;
 			// deliver step 3: notify while the owner is still the original one,
-			// then claim; the other order would notify itself.
+			// then claim; the other order would notify itself. The notice goes
+			// to the original owner's inbox.
 			assert.equal(
-				notifyOwner(4666, "接手 #4666", { from: ACTIVE, dir, send }).session,
+				notifyOwner(4666, "接手 #4666", {
+					from: ACTIVE,
+					dir,
+					send,
+					status: () => "idle",
+				}).session,
 				IDLE,
 			);
-			assert.equal(queued[0][0], IDLE);
+			assert.deepEqual(
+				takeNotices(IDLE, { dir }).map((item) => item.text),
+				[`[来自会话 ${ACTIVE}，关于 #4666] 接手 #4666`],
+			);
 			assert.equal(own(4666, ACTIVE, { dir, force: true }).ok, true);
 			assert.throws(
-				() => notifyOwner(4666, "接手 #4666", { from: ACTIVE, dir, send }),
+				() =>
+					notifyOwner(4666, "接手 #4666", {
+						from: ACTIVE,
+						dir,
+						send,
+						status: () => "idle",
+					}),
 				/STATE_NOTIFY_SELF/,
 			);
 		} finally {
@@ -858,16 +873,29 @@ test("prompt submit and stop hooks inject unread notices once", async () =>
 			{ key: "disk", state: "low", text: "磁盘：剩余 31 GiB。" },
 			{ dir, now },
 		);
+		// A repeated Stop does not ask again for its own checks, but injects a
+		// notice that arrived during the extra round.
+		const again = await hook({
+			hook_event_name: "Stop",
+			stop_hook_active: true,
+		});
+		assert.equal(again.decision, "block");
+		assert.match(again.reason, /磁盘：剩余 31 GiB/);
 		assert.equal(
 			await hook({ hook_event_name: "Stop", stop_hook_active: true }),
 			null,
+		);
+		addNotice(
+			ACTIVE,
+			{ key: "disk", state: "low", text: "磁盘：剩余 30 GiB。" },
+			{ dir, now },
 		);
 		const stop = await hook({
 			hook_event_name: "Stop",
 			stop_hook_active: false,
 		});
 		assert.equal(stop.decision, "block");
-		assert.match(stop.reason, /磁盘：剩余 31 GiB/);
+		assert.match(stop.reason, /磁盘：剩余 30 GiB/);
 		assert.equal(
 			await hook({ hook_event_name: "Stop", stop_hook_active: false }),
 			null,
