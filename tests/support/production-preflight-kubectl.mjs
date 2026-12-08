@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 
-const { directory, target, job, measured, dropProbeResponse } = JSON.parse(
+const { directory, target, job, measured, failure } = JSON.parse(
 	process.env.PROTECTED_PREFLIGHT_FIXTURE,
 );
 const args = process.argv.slice(2);
@@ -115,6 +121,14 @@ if (command === "get" && kind === "namespace") {
 	save(state);
 	reply(object);
 } else if (command === "get") {
+	if (
+		state.failPodReadback &&
+		kind === "pod" &&
+		!args.includes("--ignore-not-found")
+	) {
+		reply("synthetic private Pod payload");
+		process.exit(0);
+	}
 	if (kind === "networkpolicy" || kind === "networkpolicies") {
 		state.networkPolicyReads = (state.networkPolicyReads ?? 0) + 1;
 		save(state);
@@ -134,11 +148,33 @@ if (command === "get" && kind === "namespace") {
 	save(state);
 } else if (command === "wait") {
 	// The in-process registry reports ready immediately.
+	if (failure === "cleanup" && kind === "--for=condition=Ready") {
+		const path = join(job.outputDirectory, "owned-resource-identities.json");
+		unlinkSync(path);
+		mkdirSync(path);
+		state.failPodReadback = true;
+		save(state);
+	}
 } else if (command === "exec") {
 	const script = args[args.indexOf("-e") + 1];
-	if (script.includes("createHash"))
-		reply(createHash("sha256").update("isolated-runtime-module").digest("hex"));
-	else if (script.includes("Date.now()")) reply(String(Date.now()));
+	if (script.includes("createHash")) {
+		// The parent reads the hash before the runner independently rechecks it.
+		if (failure === "kubectl-stderr") {
+			if (state.moduleHashRead) {
+				process.stderr.write("SYNTHETIC_PRIVATE_CHILD_STDERR\n");
+				process.exitCode = 7;
+			} else {
+				state.moduleHashRead = true;
+				save(state);
+			}
+		}
+		if (process.exitCode !== 7)
+			reply(
+				createHash("sha256").update("isolated-runtime-module").digest("hex"),
+			);
+	} else if (script.includes("Date.now()")) reply(String(Date.now()));
+	else if (failure === "journal" && args.at(-1) === "model-facts")
+		reply("synthetic private model facts payload");
 	else {
 		const parts = args.slice(args.indexOf("-e") + 2);
 		parts[0] = join(directory, parts[0].split("/").at(-1));
@@ -209,7 +245,7 @@ if (command === "get" && kind === "namespace") {
 				assert.equal(get().networkPolicyReads, 1);
 				counters.rejected++;
 				writeFileSync(witness, JSON.stringify(counters));
-				if (dropProbeResponse) {
+				if (failure === "probe") {
 					response.destroy();
 					return;
 				}
@@ -269,6 +305,11 @@ if (command === "get" && kind === "namespace") {
 		assert(
 			request.url === "/internal/runtime/v4/events/read" && existsSync(witness),
 		);
+		if (failure === "events") {
+			return response
+				.writeHead(200, { "content-type": "application/json" })
+				.end("synthetic private Runtime event payload");
+		}
 		const event = {
 			schemaVersion: 1,
 			executionId: body.executionId,

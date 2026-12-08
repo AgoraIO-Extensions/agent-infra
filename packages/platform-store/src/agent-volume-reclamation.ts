@@ -19,11 +19,14 @@ export class PostgresAgentVolumeReclamationStoreV1
 		databaseUrl: string,
 		private readonly namespaceRef: string,
 		private readonly owner: string,
+		ssl?: false | "require" | { servername: string; rejectUnauthorized: true },
 	) {
 		if (!namespaceRef.trim() || !owner.trim())
 			throw new Error("AGENT_VOLUME_OPERATOR_CONTEXT_REQUIRED");
 		this.sql = postgres(databaseUrl, {
 			max: 1,
+			...(ssl !== undefined && { ssl }),
+			onnotice: () => undefined,
 			connect_timeout: 5,
 			connection: { statement_timeout: 15000, lock_timeout: 5000 },
 		});

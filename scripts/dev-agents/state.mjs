@@ -253,7 +253,9 @@ export function codexSessions(codexHome) {
 const SESSION_BLOCKED = /会话已被网络安全策略屏蔽|session is blocked by cyber/i;
 const TAIL_BYTES = 1024 * 1024;
 
-function tail(path, bytes = TAIL_BYTES) {
+// readTail() reads at most the last `bytes` of a file, so rollouts and
+// transcripts of any size are read in bounded time.
+export function readTail(path, bytes = TAIL_BYTES) {
 	const fd = openSync(path, "r");
 	try {
 		const size = fstatSync(fd).size;
@@ -268,7 +270,7 @@ function tail(path, bytes = TAIL_BYTES) {
 
 // sessionBlocked() reads the end of a rollout: the session is blocked when its
 // last finished turn ended with the service's block error.
-export function sessionBlocked(path, read = tail) {
+export function sessionBlocked(path, read = readTail) {
 	if (!path?.endsWith(".jsonl")) return false;
 	const lines = read(path).split("\n");
 	for (let index = lines.length - 1; index >= 0; index -= 1) {
@@ -293,7 +295,7 @@ const TURN_SCAN_BYTES = [1, 4, 16, 64].map((mib) => mib * 1024 * 1024);
 
 export function sessionInTurn(
 	path,
-	read = tail,
+	read = readTail,
 	size = (file) => statSync(file).size,
 ) {
 	if (!path?.endsWith(".jsonl")) return false;
@@ -324,7 +326,7 @@ export function sessionInTurn(
 export function turnStartedSince(
 	path,
 	since,
-	read = tail,
+	read = readTail,
 	size = (file) => statSync(file).size,
 ) {
 	if (!path?.endsWith(".jsonl")) return true;
@@ -1000,14 +1002,14 @@ function wakeForNotices(
 	return queueWake(session, { dir, now, send, queued, startedSince, unread });
 }
 
-// userAsks() lists the open person's tasks for the user that wait on Issues
-// the session owns.
-export function userAsks(session, { dir = stateDir() } = {}) {
+// ownedAsks() lists the open person's tasks (for the user or an external
+// party, both pushed to the user) that wait on Issues the session owns.
+export function ownedAsks(session, { dir = stateDir() } = {}) {
 	const owned = ownedBy(session, { dir });
 	const asks = listBlockers({ dir }).filter(
 		(record) =>
 			record.status !== "resolved" &&
-			validAsk(record.ask)?.who === "user" &&
+			validAsk(record.ask) &&
 			(record.waiting ?? []).some((number) => owned.includes(number)),
 	);
 	return { owned, asks };
