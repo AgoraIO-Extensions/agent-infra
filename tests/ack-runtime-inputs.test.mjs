@@ -22,7 +22,11 @@ import { parseAllDocuments } from "yaml";
 import { prepareBootstrapInputs } from "../deploy/ack/bootstrap-inputs.ts";
 import { bootstrapLogin } from "../deploy/ack/bootstrap-login.ts";
 import { configurationMount } from "../deploy/ack/configuration-source-preflight.ts";
-import { assertMaintenanceSource } from "../deploy/ack/isolated-maintenance.ts";
+import {
+	assertMaintenanceSource,
+	renderRecoveryPreparation,
+	verifyRecoveryPreparationRun,
+} from "../deploy/ack/isolated-maintenance.ts";
 import {
 	originalCodexRecoveryStatus,
 	recoverOriginalCodex,
@@ -5275,7 +5279,7 @@ async function namedHelmDryRun(
 		assert.equal(status, 0, stderr);
 		return JSON.parse(stdout);
 	};
-	return { allowed, requests, run, secretPath };
+	return { allowed, binary, requests, run, secretPath };
 }
 
 for (const outcome of [
@@ -6021,6 +6025,74 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				directory,
 				mounted,
 			}));
+		let preparationProof;
+		const verifyPreparation = (proof) => {
+			const originalRun = 96391;
+			const jobId = 96392;
+			const repo = {
+				full_name: "AgoraIO-Extensions/agent-infra",
+				id: 10,
+				owner: { id: 20 },
+			};
+			const path = `actions/runs/${originalRun}/attempts/1`;
+			const replies = {
+				[path]: {
+					id: originalRun,
+					run_attempt: 1,
+					path: ".github/workflows/maintain-ack-4405.yml",
+					event: "workflow_dispatch",
+					head_branch: "main",
+					head_sha: planExecutorSource,
+					display_title:
+						"workflow_dispatch | maintain-ack-4405 | plan-codex-recovery",
+					repository: repo,
+					head_repository: repo,
+					status: "completed",
+					conclusion: "failure",
+				},
+				[path + "/jobs"]: {
+					total_count: 1,
+					jobs: [
+						{
+							id: jobId,
+							name: "maintain",
+							run_id: originalRun,
+							run_attempt: 1,
+							head_sha: planExecutorSource,
+							status: "completed",
+							conclusion: "failure",
+							steps: [
+								{
+									name: "Download trusted executor code",
+									status: "completed",
+									conclusion: "success",
+								},
+								{
+									name: "Maintain original ACK installation",
+									status: "completed",
+									conclusion: "failure",
+								},
+							],
+						},
+					],
+				},
+			};
+			return verifyRecoveryPreparationRun(
+				proof,
+				{
+					GITHUB_RUN_ID: "96394",
+					GITHUB_REPOSITORY_ID: "10",
+					GITHUB_REPOSITORY_OWNER_ID: "20",
+				},
+				async (request, mode) => {
+					if (request === `actions/jobs/${jobId}/logs`) {
+						assert.equal(mode, "log");
+						return `2026-12-08T02:00:00.000Z ${JSON.stringify(preparationProof)}\n`;
+					}
+					return JSON.stringify(replies[request]);
+				},
+			);
+		};
 		const adoption = {
 			operation: "adopt",
 			executorSource: adoptionExecutorSource,
@@ -6044,7 +6116,30 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					).metadata.resourceVersion = "new-version";
 				assert.equal(successor, undefined);
 			},
-			render: (encoded) => helm(JSON.parse(encoded), true),
+			render: (encoded) =>
+				renderRecoveryPreparation(
+					(args) => {
+						assert.deepEqual(args, ["version", "-o", "json"]);
+						return JSON.stringify({
+							clientVersion: { gitVersion: "v1.31.0" },
+							serverVersion: { gitVersion: "v1.36.1" },
+						});
+					},
+					encoded,
+					(file, args, { input }) => {
+						assert.equal(file, "helm");
+						return execFileSync(nativeHelm ? nativeHelm.binary : file, args, {
+							encoding: "utf8",
+							input,
+							stdio: ["pipe", "pipe", "pipe"],
+						});
+					},
+				),
+			preparationRun: { run: "96391", attempt: "1" },
+			reportPreparation: (proof) => {
+				preparationProof = proof;
+			},
+			verifyPreparation,
 			claim(current, bytes, key) {
 				const slot = f.cluster.get(`secret/${candidateReceiptName}`);
 				assert.equal(
@@ -6235,6 +6330,14 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			},
 		});
 		assert.equal(preparation.status, "frozen");
+		assert.equal(preparation.validationRef, undefined);
+		assert.equal(preparationProof.validation, undefined);
+		assert.equal(
+			preparationProof.preparationSha256,
+			createHash("sha256")
+				.update(initialSlot.data[preparationKey])
+				.digest("hex"),
+		);
 		assert.deepEqual(order.splice(0), ["freeze"]);
 		const frozenRecord = JSON.parse(
 			Buffer.from(initialSlot.data[preparationKey], "base64"),
@@ -6252,6 +6355,32 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			assert.equal(
 				preparation.valuesSha256,
 				createHash("sha256").update(frozenValues).digest("hex"),
+			);
+			assert.throws(
+				() =>
+					execFileSync(
+						nativeHelm.binary,
+						[
+							"template",
+							release,
+							chart,
+							"--namespace",
+							namespace,
+							"--is-upgrade",
+							"--no-hooks",
+							"-f",
+							"-",
+						],
+						{
+							encoding: "utf8",
+							input: frozenValues,
+							stdio: ["pipe", "pipe", "pipe"],
+						},
+					),
+				(error) =>
+					/sessionRuntimeScheduling requires Kubernetes 1.36 or later/u.test(
+						error.stderr,
+					),
 			);
 			const withNewTimestamp = JSON.parse(frozenValues);
 			for (const component of ["api", "worker"]) {
@@ -6280,6 +6409,10 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			for (const fields of [
 				{ executorSource: "c".repeat(40) },
 				{ valuesSha256: "0".repeat(64) },
+				{
+					configurationSecrets: { api: "forged-api", worker: "forged-worker" },
+				},
+				{ preparationRun: "96395" },
 			]) {
 				const invalidDir = await mkdtemp(
 					join(directory, "invalid-preparation-"),
@@ -6295,12 +6428,12 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 						directory: invalidDir,
 						helm: () => assert.fail("invalid freeze reached Helm"),
 					}),
-					/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
+					/ACK_4405_ADOPTION_PREPARATION_(?:DRIFT|UNVERIFIED)/u,
 				);
 			}
 			initialSlot.data[preparationKey] = originalEncodedPreparation;
 			const statusDir = await mkdtemp(join(directory, "frozen-status-"));
-			const status = await originalCodexRecoveryStatus({
+			const statusInput = {
 				request,
 				executorSource: statusExecutorSource,
 				target: trusted,
@@ -6309,12 +6442,33 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				kubectl,
 				directory: statusDir,
 				officialCandidateDigest: async () => entry.imageDigest,
+				verifyPreparation,
 				observeSuccessor: () => assert.fail("preparation read successor"),
-			});
+			};
+			const status = await originalCodexRecoveryStatus(statusInput);
 			assert.deepEqual(
 				status.preparation.configurationSecrets,
 				preparation.configurationSecrets,
 			);
+			for (const changes of [
+				{
+					configurationSecrets: { api: "forged-api", worker: "forged-worker" },
+				},
+				{ valuesSha256: "0".repeat(64) },
+				{ preparationRun: "96395" },
+			]) {
+				initialSlot.data[preparationKey] = b64(
+					JSON.stringify({ ...frozenRecord, ...changes }),
+				);
+				await assert.rejects(
+					originalCodexRecoveryStatus({
+						...statusInput,
+						directory: await mkdtemp(join(directory, "invalid-frozen-status-")),
+					}),
+					/ACK_4405_ADOPTION_PREPARATION_UNVERIFIED/u,
+				);
+			}
+			initialSlot.data[preparationKey] = originalEncodedPreparation;
 			const deniedDir = join(directory, "freeze-without-named-get");
 			await mkdir(deniedDir, { mode: 0o700 });
 			await assert.rejects(

@@ -51,6 +51,27 @@ const readDocument = (inventory: Resource[], kind: string, name: string) => {
 const configName = (inventory: Resource[], component: Component) =>
 	configurationMount(readDocument(inventory, "Deployment", `agent-infra-${component}`).spec.template.spec, component).name;
 
+const runIdPattern = /^[1-9][0-9]*$/u;
+type PreparationRun = { run: string; attempt: string };
+export type RecoveryPreparationProof = PreparationRun & {
+	schemaVersion: 1;
+	kind: "ack-4405-recovery-adoption-preparation-proof";
+	executorSource: string;
+	candidateOperation: string;
+	preparationSha256: string;
+	valuesSha256: string;
+	configurationSecrets: Record<Component, string>;
+};
+
+function preparationProof(record: Resource, encoded: string): RecoveryPreparationProof {
+	const { preparationRun: run, preparationAttempt: attempt, executorSource, operation: candidateOperation,
+		valuesSha256, configurationSecrets } = record;
+	assert(typeof run === "string" && typeof attempt === "string" && runIdPattern.test(run) && runIdPattern.test(attempt),
+		"ACK_4405_ADOPTION_PREPARATION_UNVERIFIED");
+	return { schemaVersion: 1, kind: "ack-4405-recovery-adoption-preparation-proof",
+		run, attempt, executorSource, candidateOperation, preparationSha256: digest(encoded), valuesSha256, configurationSecrets };
+}
+
 function readPreparation(slot: Resource, operation: string) {
 	const raw = slot.data?.[recoveryAdoptionPreparationKey(operation)];
 	if (raw === undefined) return undefined;
@@ -138,7 +159,7 @@ export function assertRecoverySuccessorManifest(previous: string, next: string, 
 }
 
 export async function recoverOriginalCodex({
-	operation, executorSource, request, directory, target, imageDigest, approvedIntent, activeImage, previous, get, kubectl, helm, render, verifyTransition, beforeWrite, readRelease, claim, afterWrite,
+	operation, executorSource, request, directory, target, imageDigest, approvedIntent, activeImage, previous, get, kubectl, helm, render, preparationRun, reportPreparation, verifyPreparation, verifyTransition, beforeWrite, readRelease, claim, afterWrite,
 }: {
 	operation: "plan" | "adopt";
 	executorSource: string;
@@ -153,6 +174,9 @@ export async function recoverOriginalCodex({
 	kubectl: Parameters<typeof publishRuntimeInputs>[3];
 	helm: (dryRun: boolean, values: string, expectedHash?: string) => Resource | Promise<Resource>;
 	render: (values: string) => string;
+	preparationRun: PreparationRun;
+	reportPreparation: (proof: RecoveryPreparationProof) => void;
+	verifyPreparation: (proof: RecoveryPreparationProof) => Promise<void>;
 	verifyTransition: (manifest: string, candidateImage: string) => void;
 	beforeWrite: () => void;
 	readRelease: (revision: number) => Inventory;
@@ -200,6 +224,7 @@ export async function recoverOriginalCodex({
 	const pinned = planned ?? frozen;
 	if (frozen) {
 		assertPreparationIdentity(frozen, { ...approvalIdentity, validUntil: evidence.value.validUntil });
+		await verifyPreparation(preparationProof(frozen, initialSlot.data[preparationKey]));
 		if (planned) assert.equal(frozen.validation, planned.validation, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
 	}
 	const old = objects(previous.record.manifest);
@@ -322,7 +347,6 @@ export async function recoverOriginalCodex({
 			const base = Buffer.from(values.configuration[component]["configuration.mjs"], "base64").toString("utf8");
 			assert(effective.startsWith(base + "\n"));
 		}
-		verifyTransition(manifest, candidateImage);
 		return proposed;
 	};
 	const configurationNames = (proposed: typeof baseline) => ({
@@ -348,6 +372,7 @@ export async function recoverOriginalCodex({
 		assertValidity();
 		const encoded = Buffer.from(JSON.stringify(record)).toString("base64");
 		const data = { ...latest.data, [key]: encoded };
+		if (key === preparationKey) reportPreparation(preparationProof(record, encoded));
 		afterWrite("claim");
 		claim(latest, encoded, key);
 		const confirmed = getSlot();
@@ -371,13 +396,19 @@ export async function recoverOriginalCodex({
 		return pvc;
 	};
 	assertValidity();
-	if (freezing) {
-		const configurationSecrets = configurationNames(checkManifest(render(encoded)));
-		readBoundPvc();
-		persist({ ...approvalIdentity, validation, validationRef, valuesSha256, validUntil, configurationSecrets }, preparationKey);
-		return { kind: "ack-4405-recovery-adoption-preparation", status: "frozen",
-			publicationId: request.publicationId, candidateOperation: request.candidateOperation, configurationSecrets,
-			valuesSha256, validUntil, planExecutorSource: request.executorSource, businessVerified: false };
+	if (freezing || (operation === "plan" && frozen)) {
+		const manifest = render(encoded);
+		const configurationSecrets = configurationNames(checkManifest(manifest));
+		if (frozen) assert.deepEqual(configurationSecrets, frozen.configurationSecrets, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
+		else {
+			verifyTransition(manifest, candidateImage);
+			readBoundPvc();
+			persist({ ...approvalIdentity, validation, validationRef, valuesSha256, validUntil, configurationSecrets,
+				preparationRun: preparationRun.run, preparationAttempt: preparationRun.attempt }, preparationKey);
+			return { kind: "ack-4405-recovery-adoption-preparation", status: "frozen",
+				publicationId: request.publicationId, candidateOperation: request.candidateOperation, configurationSecrets,
+				valuesSha256, validUntil, planExecutorSource: request.executorSource, businessVerified: false };
+		}
 	}
 	const publicationFile = await json("adoption-catalog.json", { ...catalogApproval, validationRef });
 	const catalog = (phase: "check" | "activate", manifest: string, readCandidate?: typeof getSlot) => runRecoveryCatalogPhase({
@@ -389,6 +420,7 @@ export async function recoverOriginalCodex({
 	assert(prepared.name === release && prepared.namespace === recoveryNamespace && prepared.version === baselineRevision + 1);
 	const proposed = checkManifest(prepared.manifest);
 	if (frozen) assert.deepEqual(configurationNames(proposed), frozen.configurationSecrets, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
+	verifyTransition(prepared.manifest, candidateImage);
 	const manifestSha256 = renderedHash(prepared.manifest);
 	if (planned) {
 		assert.equal(manifestSha256, planned.manifestSha256, "ACK_4405_ADOPTION_PLAN_DRIFT");
@@ -447,7 +479,7 @@ export async function recoverOriginalCodex({
 }
 
 export async function originalCodexRecoveryStatus({
-	request, executorSource, target, directory, approvedIntent, officialCandidateDigest, observeSuccessor, get, kubectl,
+	request, executorSource, target, directory, approvedIntent, officialCandidateDigest, verifyPreparation, observeSuccessor, get, kubectl,
 }: {
 	request: AdoptionRequest;
 	executorSource: string;
@@ -455,6 +487,7 @@ export async function originalCodexRecoveryStatus({
 	directory: string;
 	approvedIntent?: RecoveryQualificationIntent;
 	officialCandidateDigest?: () => Promise<string>;
+	verifyPreparation?: (proof: RecoveryPreparationProof) => Promise<void>;
 	observeSuccessor: () => SuccessorObservation;
 	get: Get;
 	kubectl: Parameters<typeof publishRuntimeInputs>[3];
@@ -486,11 +519,16 @@ export async function originalCodexRecoveryStatus({
 				target, request.candidateOperation, approvedDigest, candidateDirectory);
 			assert.equal(candidate.receiptSha256, evidence.receiptSha256, "ACK_4405_CANDIDATE_SLOT_CHANGED");
 			candidate.assertCurrent();
-			if (frozen) assertPreparationIdentity(frozen, {
-				executorSource: request.executorSource, receiptUid: slot.metadata.uid, receiptSha256: evidence.receiptSha256,
-				requestSha256: digest(JSON.stringify(request)), publicationId: request.publicationId,
-				imageDigest: approvedDigest, target, validUntil,
-			});
+			if (frozen) {
+				assertPreparationIdentity(frozen, {
+					executorSource: request.executorSource, receiptUid: slot.metadata.uid, receiptSha256: evidence.receiptSha256,
+					requestSha256: digest(JSON.stringify(request)), publicationId: request.publicationId,
+					imageDigest: approvedDigest, target, validUntil,
+				});
+				assert(verifyPreparation, "ACK_4405_ADOPTION_PREPARATION_UNVERIFIED");
+				await verifyPreparation(preparationProof(frozen, slot.data[recoveryAdoptionPreparationKey(request.candidateOperation)]));
+				candidate.assertCurrent();
+			}
 			return { ...identity, status: "not-attempted", candidateStatus: "passed", validUntil, receiptSha256: evidence.receiptSha256,
 				...(frozen && { preparation: { configurationSecrets: frozen.configurationSecrets,
 					valuesSha256: frozen.valuesSha256, planExecutorSource: frozen.executorSource } }) };

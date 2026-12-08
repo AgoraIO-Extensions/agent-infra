@@ -1487,14 +1487,18 @@ attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、n
 1. 在为两份新配置 Secret 授予精确 GET 前，从受保护 main 派发
    `maintain-ack-4405.yml` 的 `plan-codex-recovery`。首次运行按原 r30、r31 缺失、
    PVC 与候选绑定核验，`runtime-inputs` 用真实时钟生成拟采用的 schema v2 字节和容量。
-   原 API 镜像用实际 model binding 计算 readiness 引用。用原 Chart 本地渲染得到 API、Worker
-   两个新 Secret 名，按原具名槽 UID、资源版本和完整 data 做 CAS 并回读，将采用字节、
-   values 摘要和确切名称绑定到该 operation 的准备记录。输出 `frozen` 和
-   `configurationSecrets`。准备响应不明时，从 `codex-recovery-status` 回读本次准备。
+   原 API 镜像用实际 model binding 计算 readiness 引用。读取目标 Kubernetes Server 版本，
+   用原 Chart 本地渲染得到 API、Worker 两个新 Secret 名。准备运行先在原生步骤日志记录
+   关联运行、源码、名称和摘要，再按原具名槽 UID、资源版本和完整 data 做 CAS 并回读，
+   将采用字节、values 摘要和确切名称绑定到该 operation 的准备记录。
+   使用已确认的 `frozen` 输出中的 `configurationSecrets`。准备响应不明时从
+   `codex-recovery-status` 回读，执行器按原生运行、受保护源码和日志摘要核对实际已登记的
+   准备字节后才输出名称。只有日志或无法核验来源时停止。
 2. 沿原短时权限窗口，仅把 `configurationSecrets` 的两个确切名称加到原维护身份的
    Secret GET `resourceNames`。保留原 Helm 历史读取与其他原权限。再次从冻结所绑定的
-   受保护 main 提交派发同一命令，核对原候选、来源、容量、配置字节、UID 和有效期，
-   复用已冻结的采用字节。通过 Helm server dry-run 核对确切名称及计划字节，随后 CAS
+   受保护 main 提交派发同一命令，核对原候选、准备运行和日志、容量、配置字节、UID 和有效期，
+   复用已冻结的采用字节并以目标版本重渲染名称。通过 Helm server dry-run 核对确切名称
+   及计划字节，随后 CAS
    记录 `planned`、`validationRef` 和 r31 渲染指纹。准备阶段的本地渲染只用于派生和核对名称。
 3. 私有供给维护者把计划的 `validationRef` 写入同一 `publicationId` 的原授权供给。原管理员
    从原同源入口确认该候选仍获批准后，创建 prepared 记录。所有后续操作沿用该计划。
