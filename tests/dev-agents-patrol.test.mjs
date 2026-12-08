@@ -694,10 +694,11 @@ test("wake-ups skip sessions active since the resolution", () =>
 		]);
 	}));
 
-test("Issues are read in one request, keeping a partial answer, and claim comments only when their count changes", () =>
+test("Issues are read in one request, keeping a partial answer, and claim comments only when their count or update times change", () =>
 	withDir((dir) => {
 		const calls = [];
 		const claim = {
+			node_id: "IC_kwDOclaim1",
 			body: "<!-- agent-claim:start -->\nClaimed-By-Session: b\nHandoff-From: a\n<!-- agent-claim:end -->",
 			author_association: "MEMBER",
 			user: { type: "User", id: 7, login: "x" },
@@ -722,7 +723,15 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 					i5255: { __typename: "PullRequest", number: 5255, state: "MERGED" },
 					i9999999: null,
 				},
+				claims: [{ id: claim.node_id, updatedAt: claim.updated_at }],
 			},
+			errors: [
+				{
+					type: "NOT_FOUND",
+					path: ["repository", "i9999999"],
+					message: "Could not resolve to an issue or pull request",
+				},
+			],
 		});
 		const run = (args) => {
 			calls.push(args);
@@ -749,7 +758,7 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			"--slurp",
 			"repos/AgoraIO-Extensions/agent-infra/issues/4666/comments?per_page=100",
 		]);
-		// 9999999 did not resolve, so it counts as not open.
+		// 9999999 GitHub said does not resolve, so it counts as not open.
 		assert.deepEqual(
 			[...read.keys()].sort(),
 			[4423, 4666, 5254, 5255, 9999999],
@@ -778,10 +787,15 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 				},
 			],
 		});
-		// The same comment count reuses the cached claim comments, except in a
-		// fresh read (a deleted comment and a new handoff keep the count).
+		// The same comment count and update times reuse the cached claim
+		// comments, which the next batch read checks by node ID; a fresh read
+		// does not (a deleted comment and a new handoff keep the count).
 		readIssues([4666], { run, dir });
 		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 1);
+		assert.match(
+			calls.at(-1)[3],
+			/\}\} claims:nodes\(ids:\["IC_kwDOclaim1"\]\)\{\.\.\. on IssueComment\{id updatedAt\}\}\}$/,
+		);
 		readIssues([4666], { run, dir, fresh: true });
 		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 2);
 		assert.deepEqual(

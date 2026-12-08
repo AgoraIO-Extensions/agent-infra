@@ -26,6 +26,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	extractAgentSessionId,
 	extractPrimaryIssueNumbers,
+	parseClaimBlock,
 	resolveIssueClaimDiagnostics,
 } from "../../.github/scripts/pr-gates.mjs";
 import { refreshDetachedCheckout, repositoryRoot } from "./hook.mjs";
@@ -1470,10 +1471,14 @@ export function openPulls(run = gh) {
 // readIssues() reads the given Issues for ownership, 50 to a GraphQL request:
 // whether each is open and, for an open Issue, its body, its author and its
 // §5.3 claim comments. gh exits non-zero when one number does not resolve but
-// still prints the rest, so that partial answer is used.
+// still prints the rest, so that partial answer is used. A number GitHub did
+// not answer for without saying it does not exist is left out (not read this
+// round), and an Issue whose claim comments could not be read carries the
+// error instead of them, so one failure does not hide what else was read.
+// A dry run writes no cache.
 export function readIssues(
 	numbers,
-	{ run = gh, dir = stateDir(), fresh = false } = {},
+	{ run = gh, dir = stateDir(), fresh = false, dryRun = false } = {},
 ) {
 	const valid = [...new Set(numbers.map(Number))].filter(
 		(number) => Number.isInteger(number) && number > 0,
@@ -1481,13 +1486,18 @@ export function readIssues(
 	const issues = new Map();
 	for (let start = 0; start < valid.length; start += ISSUES_PER_READ) {
 		const batch = valid.slice(start, start + ISSUES_PER_READ);
-		const items = issueBatch(batch, run);
-		// A number GitHub did not resolve (deleted, transferred, or never an
-		// Issue here) has nothing to route to: it counts as not open.
-		const answered = new Set(items.map((item) => item.number));
-		for (const number of batch)
-			if (!answered.has(number))
-				issues.set(number, { open: false, type: "missing" });
+		const cached = new Map(
+			batch.map((number) => [number, fresh ? null : cachedClaims(dir, number)]),
+		);
+		const ids = [...cached.values()]
+			.flatMap((entry) => entry?.comments.map((comment) => comment.id) ?? [])
+			.filter((id) => NODE_ID.test(String(id)))
+			.slice(0, NODES_PER_READ);
+		const { items, missing, updated } = issueBatch(batch, ids, run);
+		// A number GitHub said it cannot resolve (deleted, transferred, or never
+		// an Issue here) has nothing to route to: it counts as not open.
+		for (const number of missing)
+			issues.set(number, { open: false, type: "missing" });
 		for (const item of items) {
 			const open = item.state === "OPEN";
 			const type = item.__typename ?? "Issue";
@@ -1495,7 +1505,7 @@ export function readIssues(
 				issues.set(item.number, { open, type });
 				continue;
 			}
-			issues.set(item.number, {
+			const entry = {
 				open,
 				type,
 				issue: {
@@ -1503,20 +1513,41 @@ export function readIssues(
 					created_at: item.createdAt,
 					user: { type: item.author?.__typename, id: item.author?.databaseId },
 				},
-				comments: claimComments(item.number, item.comments.totalCount, {
+			};
+			try {
+				if (!Number.isSafeInteger(item.comments?.totalCount))
+					throw new Error("评论数没有读到");
+				entry.comments = claimComments(item.number, item.comments.totalCount, {
 					run,
 					dir,
-					fresh,
-				}),
-			});
+					cached: cached.get(item.number),
+					updated,
+					dryRun,
+				});
+			} catch (error) {
+				entry.error = `Issue #${item.number} 的认领评论读取失败：${
+					String(error instanceof Error ? error.message : error)
+						.split("\n")
+						.find(Boolean)
+						?.slice(0, 200) ?? ""
+				}`;
+			}
+			issues.set(item.number, entry);
 		}
 	}
 	return issues;
 }
 
 const ISSUES_PER_READ = 50;
+// GitHub answers at most 100 node IDs in one `nodes` field.
+const NODES_PER_READ = 100;
+// A GraphQL node ID as GitHub writes it; anything else is not put in a query.
+const NODE_ID = /^[A-Za-z0-9_=+/-]{1,100}$/;
 
-function issueBatch(numbers, run) {
+// issueBatch() reads one batch of Issues, and when given the node IDs of
+// cached claim comments, when each was last updated (`updated`; a deleted
+// comment is absent). `missing` holds the numbers GitHub said do not resolve.
+function issueBatch(numbers, ids, run) {
 	const [owner, name] = REPOSITORY.split("/");
 	const fields = numbers
 		.map(
@@ -1524,13 +1555,17 @@ function issueBatch(numbers, run) {
 				`i${number}:issueOrPullRequest(number:${number}){__typename ... on Issue{number state body createdAt author{__typename ... on User{databaseId} ... on Bot{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
 		)
 		.join(" ");
+	const nodes =
+		ids.length > 0
+			? ` claims:nodes(ids:[${ids.map((id) => `"${id}"`).join(",")}]){... on IssueComment{id updatedAt}}`
+			: "";
 	let output;
 	try {
 		output = run([
 			"api",
 			"graphql",
 			"-f",
-			`query=query{repository(owner:"${owner}",name:"${name}"){${fields}}}`,
+			`query=query{repository(owner:"${owner}",name:"${name}"){${fields}}${nodes}}`,
 		]);
 	} catch (error) {
 		output = error?.stdout?.toString?.() ?? "";
@@ -1547,27 +1582,79 @@ function issueBatch(numbers, run) {
 	}
 	// An error body (5xx, secondary rate limit) has no repository; treating it
 	// as "nothing is open" would drop every owner, takeover and wake-up.
-	const repository = JSON.parse(output).data?.repository;
+	const answer = JSON.parse(output);
+	const repository = answer.data?.repository;
 	if (!repository || typeof repository !== "object")
 		throw new Error(
 			`Issue 状态读取失败：${String(output).split("\n")[0].slice(0, 200)}`,
 		);
-	return Object.values(repository).filter((item) =>
-		Number.isInteger(item?.number),
+	const missing = new Set(
+		(Array.isArray(answer.errors) ? answer.errors : [])
+			.filter(
+				(error) =>
+					error?.type === "NOT_FOUND" &&
+					error.path?.length === 2 &&
+					error.path[0] === "repository",
+			)
+			.map((error) => Number(String(error.path[1]).slice(1)))
+			.filter((number) => numbers.includes(number)),
 	);
+	const updated = new Map(
+		(Array.isArray(answer.data?.claims) ? answer.data.claims : [])
+			.filter((node) => typeof node?.id === "string")
+			.map((node) => [node.id, node.updatedAt]),
+	);
+	return {
+		items: Object.values(repository).filter((item) =>
+			Number.isInteger(item?.number),
+		),
+		missing,
+		updated,
+	};
 }
 
-// claimComments() returns an Issue's §5.3 claim comments. They are read in
-// full through REST only when the comment count changed since the last read,
-// and cached in the state directory. An edit that keeps the count is not seen
-// until the count changes; §5.3 ignores edited claims, and the Issue Gate
-// still checks them on every PR.
-// A fresh read (before a takeover is listed or opened) skips the cache: a
-// deleted comment and a new handoff keep the count unchanged.
-function claimComments(number, count, { run, dir, fresh = false }) {
-	const path = join(dir, "cache", `claims-${number}.json`);
-	const cached = fresh ? null : readJson(path, null);
-	if (cached?.count === count) return cached.comments;
+// The claim cache holds only what §5.3 decides with: each claim comment's
+// node ID, the two values of its claim block (null when malformed), its
+// author's association, type and ID, and when it was created and last
+// updated. Comment text is never written.
+const CLAIM_CACHE_VERSION = 2;
+
+function cachedClaims(dir, number) {
+	try {
+		const cached = readJson(join(dir, "cache", `claims-${number}.json`), null);
+		return cached?.version === CLAIM_CACHE_VERSION &&
+			Array.isArray(cached.comments)
+			? cached
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+// A cached claim comment as §5.3 reads it: its body rebuilt from the two
+// values, and a malformed block left malformed.
+const asClaimComment = ({ claim, id, ...comment }) => ({
+	body: claim
+		? `<!-- agent-claim:start -->\nClaimed-By-Session: ${claim.claimed}\nHandoff-From: ${claim.from}\n<!-- agent-claim:end -->`
+		: "agent-claim:",
+	...comment,
+});
+
+// claimComments() returns an Issue's §5.3 claim comments. The cached ones are
+// used while the comment count is the same and the batch read found every
+// cached comment with the update time it had: an edit (which voids a claim)
+// or a deletion reads them again through REST. A fresh read (before a
+// takeover is listed or opened) passes no cache.
+function claimComments(number, count, { run, dir, cached, updated, dryRun }) {
+	if (
+		cached?.count === count &&
+		cached.comments.every(
+			(comment) =>
+				typeof comment.updated_at === "string" &&
+				updated.get(comment.id) === comment.updated_at,
+		)
+	)
+		return cached.comments.map(asClaimComment);
 	const pages = JSON.parse(
 		run([
 			"api",
@@ -1580,15 +1667,22 @@ function claimComments(number, count, { run, dir, fresh = false }) {
 		.flat()
 		.filter((comment) => String(comment?.body ?? "").includes("agent-claim:"))
 		.map((comment) => ({
-			body: comment.body,
+			id: comment.node_id,
+			claim: parseClaimBlock(comment.body),
 			author_association: comment.author_association,
 			user: { type: comment.user?.type, id: comment.user?.id },
 			created_at: comment.created_at,
 			updated_at: comment.updated_at,
 		}));
-	mkdirSync(join(dir, "cache"), { recursive: true, mode: 0o700 });
-	writeJson(path, { count, comments });
-	return comments;
+	if (!dryRun) {
+		mkdirSync(join(dir, "cache"), { recursive: true, mode: 0o700 });
+		writeJson(join(dir, "cache", `claims-${number}.json`), {
+			version: CLAIM_CACHE_VERSION,
+			count,
+			comments,
+		});
+	}
+	return comments.map(asClaimComment);
 }
 
 function acquireLock(dir) {
@@ -1724,6 +1818,7 @@ export function issueClaims(issues) {
 					claim: current,
 					claimedAt,
 					complete,
+					...(item.error ? { error: item.error } : {}),
 				},
 			];
 		}),
@@ -1731,18 +1826,21 @@ export function issueClaims(issues) {
 }
 
 // claimFindings() asks the session that keeps an Issue against its §5.3
-// claim to post the handoff comment.
+// claim, or that keeps an Issue nobody holds under §5.3, to post the handoff
+// comment.
 function claimFindings(mismatches) {
 	return mismatches.map(({ issue, claimed, status, cached }) => ({
 		key: `claim-${issue}`,
-		state: `${claimed}:${status}`,
+		state: `${claimed ?? "none"}:${status ?? ""}`,
 		text: line(
 			`Issue #${issue}`,
 			[
-				`§5.3 认领的会话是 ${claimed}（${status}），本地记录的负责会话是本会话。巡检暂按本地记录发通知，不发起接替`,
+				claimed
+					? `§5.3 认领的会话是 ${claimed}（${status}），本地记录的负责会话是本会话。巡检暂按本地记录发通知，不发起接替`
+					: "§5.3 下没有有效认领，本地记录的负责会话是本会话。巡检暂按本地记录发通知，不发起接替",
 			],
 			[
-				`仍由本会话推进就按 deliver 第 3 步发交接评论（\`Handoff-From: ${claimed}\`，\`Claimed-By-Session\` 填本会话 ID）；已交给对方就忽略本条`,
+				`仍由本会话推进就按 deliver 第 3 步发交接评论（\`Handoff-From: ${claimed ?? "none"}\`，\`Claimed-By-Session\` 填本会话 ID）；已交给对方就忽略本条`,
 			],
 		),
 		sessions: [cached],
@@ -1811,8 +1909,15 @@ export async function patrol({
 			try {
 				const numbers = ownershipIssues(cache, snapshot, now);
 				claims = issueClaims(
-					reads.read("issues", () => github.issues(numbers)),
+					reads.read("issues", () => github.issues(numbers, { dryRun })),
 				);
+				// An Issue not read, or read without its claim comments, keeps its
+				// cached owner this round.
+				for (const number of numbers) {
+					const read = claims.get(number);
+					if (!read) errors.push(`owners: Issue #${number} 本轮没有读到`);
+					else if (read.error) errors.push(`owners: ${read.error}`);
+				}
 			} catch (error) {
 				errors.push(
 					`owners: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
@@ -1888,11 +1993,19 @@ export async function patrol({
 			}
 		}
 		const outcome = evaluate(snapshot, now);
+		// The report counts only the corrections written: a session's own `own`
+		// since the read keeps its entry.
+		let corrected = reconciled
+			? [
+					...reconciled.corrections.map((item) => item.issue),
+					...reconciled.released.map((item) => item.issue),
+				].sort((a, b) => a - b)
+			: [];
 		if (reconciled) {
 			outcome.findings.push(...claimFindings(reconciled.mismatches));
 			outcome.evaluated.push("claims");
 			if (!dryRun) {
-				applyOwners(reconciled, { dir, now });
+				corrected = applyOwners(reconciled, { dir, now });
 				for (const issue of reconciled.closed)
 					rmSync(join(dir, "cache", `claims-${issue}.json`), { force: true });
 			}
@@ -2008,7 +2121,7 @@ export async function patrol({
 			),
 			owners: reconciled
 				? {
-						corrected: reconciled.corrections.map((item) => item.issue),
+						corrected,
 						mismatched: reconciled.mismatches.map((item) => item.issue),
 						closed: reconciled.closed,
 					}
