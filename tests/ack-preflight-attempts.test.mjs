@@ -39,9 +39,12 @@ import {
 } from "../deploy/ack/production-template-readback.ts";
 import {
 	measurementTupleForPreflightJob,
+	prepareDeployedTemplatePreflightJob,
+	renderTemplatePreflightPod,
 	validateTemplatePreflightJob,
 } from "../deploy/ack/template-model-preflight.mjs";
 import { readCapacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
+import { runProtectedDeployedTemplate } from "../deploy/ack/template-preflight-production.ts";
 import {
 	createProtectedPreflightSubmit,
 	requireForeignRuntimeGrantDenied,
@@ -52,6 +55,7 @@ import {
 	measurementAppSource,
 	measurementBatch,
 } from "./support/preflight-measurement-batch.mjs";
+import { createProtectedPreflightApp } from "./support/protected-preflight-app.mjs";
 
 const tuple = {
 	schemaVersion: 1,
@@ -2098,6 +2102,196 @@ test("cutover requires native history and waits for the original sender Pod to r
 	assert.equal((await withRetained.read(tuple)).status, "legacy-unknown");
 });
 
+test("protected rendering verifies the selected native App contract and keeps SDK rendering exact", async (t) => {
+	const tool = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
+	const git = (...args) =>
+		execFileSync("git", args, { cwd: tool, encoding: "utf8" }).trim();
+	const toolSource = {
+		sourceSha: git("rev-parse", "HEAD"),
+		treeSha: git("write-tree"),
+		protocolVersion: 1,
+	};
+	for (const contract of ["legacy", "modern", "sdk", "unsupported"]) {
+		await t.test(contract, async (scenario) => {
+			const directory = realpathSync(
+				mkdtempSync(join(tmpdir(), "protected-app-render-")),
+			);
+			scenario.after(() => rmSync(directory, { recursive: true, force: true }));
+			const worktree = join(directory, "source");
+			const sourceCommit = createProtectedPreflightApp(
+				worktree,
+				tool,
+				contract === "sdk" ? "modern" : contract,
+			);
+			const proof = join(directory, "proof.json");
+			const job = {
+				schemaVersion: 1,
+				scope: "isolated-template-real-model",
+				templateId: "claude",
+				driver: "claude",
+				protocol: "anthropic-messages-v1",
+				imageReference: "registry.example.test/runtime@" + tuple.imageDigest,
+				imageDigest: tuple.imageDigest,
+				modelId: "fixture-model",
+				modelOptionId: "fixture:model",
+				reasoningLevel: "high",
+				configurationRevision: "fixture-revision",
+				runtimeConfigVersion: "fixture-v1",
+				operatorApprovalRef: "synthetic",
+				approvedRelayOrigin: "https://relay.example.test",
+				expectedResourceLimits: { cpu: "1", memory: "2Gi" },
+				placement: {
+					nodeSelector: {
+						type: "virtual-kubelet",
+						"kubernetes.io/arch": "amd64",
+					},
+				},
+				outputDirectory: directory,
+				grantPrivateKeyFile: join(directory, "no-grant"),
+				runtimeServiceTokenFile: join(directory, "no-token"),
+				namespace: "agent-infra",
+				sourceCommit,
+				worktree,
+				kubeconfig: join(directory, "no-cluster"),
+				relayKeyFile: join(directory, "no-relay"),
+				...(contract === "sdk" && {
+					templateId: "codex",
+					driver: "codex",
+					protocol: "openai-responses-v1",
+					transport: "paseo-sdk-pod",
+					resourceProfileRef: "codex-fixture",
+					storageSize: "1Gi",
+					storageClassName: "disk",
+					modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+					dnsEgress: [{ ip: "192.0.2.2" }],
+					validationContext: {
+						namespace: "agent-infra",
+						sourceCommit,
+						clusterUid: "cluster",
+						namespaceUid: "namespace",
+						installationId: "installation",
+					},
+				}),
+			};
+			const env = {
+				AGENT_INFRA_PRODUCTION_PHASE: "apply",
+				AGENT_INFRA_PRODUCTION_IDENTITY: "direct-oidc",
+				AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: proof,
+				AGENT_INFRA_SOURCE_WORKTREE: worktree,
+				AGENT_INFRA_RELAY_KEY_FILE: job.relayKeyFile,
+				KUBECONFIG: job.kubeconfig,
+				GITHUB_WORKSPACE: tool,
+				GITHUB_SHA: toolSource.sourceSha,
+				GITHUB_RUN_ID: "17",
+				GITHUB_RUN_ATTEMPT: "1",
+				AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: toolSource.treeSha,
+				PROTECTED_PREFLIGHT_APP_DRIFT: "",
+			};
+			const before = Object.fromEntries(
+				Object.keys(env).map((key) => [key, process.env[key]]),
+			);
+			Object.assign(process.env, env);
+			scenario.after(() => {
+				for (const [key, value] of Object.entries(before)) {
+					if (value === undefined) delete process.env[key];
+					else process.env[key] = value;
+				}
+			});
+			const writeProof = (source = sourceCommit, tool = toolSource) =>
+				writeFileSync(
+					proof,
+					JSON.stringify({
+						schemaVersion: 2,
+						sourceCommit: source,
+						tool,
+						run: "17",
+						attempt: "1",
+						measurementKeys: [],
+					}),
+					{ mode: 0o600 },
+				);
+			writeProof();
+			const render = (requestedJob = job) =>
+				runProtectedDeployedTemplate(
+					{ job: requestedJob },
+					{
+						validate: validateTemplatePreflightJob,
+						prepare: prepareDeployedTemplatePreflightJob,
+						render: renderTemplatePreflightPod,
+						async execute(planned, _compute, app) {
+							assert.equal(planned.sourceCommit, requestedJob.sourceCommit);
+							assert.equal(planned.imageDigest, requestedJob.imageDigest);
+							assert.equal(planned.protocol, requestedJob.protocol);
+							return app.render({
+								job: planned,
+								owner: "source-fixture",
+								publicKey: "synthetic-key",
+								modelConfig: "{}",
+								serviceToken: "synthetic-token",
+							});
+						},
+					},
+				);
+			if (contract === "unsupported") {
+				await assert.rejects(render(), {
+					message: "PREFLIGHT_PROTECTED_APP_UNSUPPORTED",
+				});
+				return;
+			}
+			const output = await render();
+			const envName =
+				contract === "sdk" ? "SESSION_SCOPE" : "CONTAINER_BOUNDARY_SCOPE";
+			const scope = output.pod.spec.containers[0].env.find(
+				({ name }) => name === "AGENT_INFRA_RUNTIME_" + envName,
+			).value;
+			assert.equal(
+				scope,
+				contract === "legacy"
+					? "ack-preflight-claude-source-f"
+					: contract === "sdk"
+						? "template-validation-agent-codex-source-f:ack-preflight-codex-source-f"
+						: "template-validation-agent-claude-source-f:ack-preflight-claude-source-f",
+			);
+			for (const field of contract === "sdk"
+				? ["attestation", "resources"]
+				: [
+						"name",
+						"agent",
+						"owner",
+						"scope",
+						"other-contract",
+						"attestation",
+						"key",
+						"source",
+						"config",
+						"image",
+						"resources",
+					]) {
+				process.env.PROTECTED_PREFLIGHT_APP_DRIFT = field;
+				await assert.rejects(
+					render(),
+					{ message: "PREFLIGHT_PROTECTED_APP_DRIFT" },
+					field,
+				);
+			}
+			if (contract === "modern") {
+				process.env.PROTECTED_PREFLIGHT_APP_DRIFT = "";
+				const wrongSource = "e".repeat(40);
+				writeProof(wrongSource);
+				await assert.rejects(render({ ...job, sourceCommit: wrongSource }), {
+					message: "PREFLIGHT_PROTECTED_APP_DRIFT",
+				});
+				const wrongTree = "e".repeat(40);
+				writeProof(sourceCommit, { ...toolSource, treeSha: wrongTree });
+				process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = wrongTree;
+				await assert.rejects(render(), {
+					message: "PREFLIGHT_PROTECTED_TOOL_DRIFT",
+				});
+			}
+		});
+	}
+});
+
 const kubeconfig = process.env.AGENT_INFRA_PREFLIGHT_CAS_KUBECONFIG;
 const context = "kind-agent-infra-5192";
 const recoveryImage = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_IMAGE;
@@ -2110,6 +2304,7 @@ for (const [failure, scenario] of [
 	["probe", "retains the original receiver when its probe response is lost"],
 	["kubectl-stderr", "captures private stderr from a failed runner subprocess"],
 	["journal", "identifies model-facts readback failure after event replay"],
+	["render", "reports only the fixed code when the selected App render drifts"],
 	[
 		"events",
 		"retains the original submission when Runtime event readback fails",
@@ -2121,6 +2316,7 @@ for (const [failure, scenario] of [
 ])
 	test(`the protected production CLI ${scenario}`, {
 		skip:
+			failure !== "render" &&
 			!fixedRecoveryApp &&
 			"requires the independently checked-out and built App source",
 		timeout: 90_000,
@@ -2134,14 +2330,23 @@ for (const [failure, scenario] of [
 			execFileSync("git", ["--no-replace-objects", "-C", source, ...args], {
 				encoding: "utf8",
 			}).trim();
-		const sourceCommit = git(fixedRecoveryApp, "rev-parse", "HEAD");
 		const tool = {
 			sourceSha: git(toolDirectory, "rev-parse", "HEAD"),
 			treeSha: git(toolDirectory, "write-tree"),
 			protocolVersion: 1,
 		};
 		const appDirectory = join(directory, "source");
-		symlinkSync(fixedRecoveryApp, appDirectory);
+		let sourceCommit;
+		if (failure === "render")
+			sourceCommit = createProtectedPreflightApp(
+				appDirectory,
+				toolDirectory,
+				"modern",
+			);
+		else {
+			sourceCommit = git(fixedRecoveryApp, "rev-parse", "HEAD");
+			symlinkSync(fixedRecoveryApp, appDirectory);
+		}
 		const bin = join(directory, "bin");
 		mkdirSync(bin);
 		const kubeFixture = fileURLToPath(
@@ -2258,6 +2463,7 @@ for (const [failure, scenario] of [
 			AGENT_INFRA_SOURCE_WORKTREE: appDirectory,
 			AGENT_INFRA_RELAY_KEY_FILE: relayKeyFile,
 			AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: protection,
+			PROTECTED_PREFLIGHT_APP_DRIFT: failure === "render" ? "attestation" : "",
 			PROTECTED_PREFLIGHT_FIXTURE: JSON.stringify({
 				directory,
 				target,
@@ -2303,6 +2509,16 @@ for (const [failure, scenario] of [
 				);
 				return true;
 			});
+		if (failure === "render") {
+			await assertDiagnostic("PREFLIGHT_PROTECTED_APP_DRIFT");
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.reservationRef);
+			assert.equal(attempt.receiverProbe, undefined);
+			assert.equal(attempt.submission, undefined);
+			assert.deepEqual(JSON.parse(readFileSync(state, "utf8")).resources, {});
+			assert.equal(existsSync(join(directory, "requests.json")), false);
+			return;
+		}
 		if (failure === "cleanup" || failure === "kubectl-stderr") {
 			await assertDiagnostic(
 				failure === "cleanup"

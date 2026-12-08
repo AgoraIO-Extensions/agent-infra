@@ -409,14 +409,9 @@ test("any single adapter method that fails for a round sends nothing twice and f
 			for (const [id, value] of Object.entries(failed[record]))
 				assert.equal(later[id], value, `${method}: ${record} ${id} extra`);
 		}
-		// A goal that cannot be read leaves the takeover without it for that
-		// round only (#5415); anything else keeps the request as it was.
-		if (method !== "codex.objective")
-			assert.deepEqual(
-				failed.takeover,
-				settled.takeover,
-				`${method}: takeover`,
-			);
+		// The failing round keeps the takeover request as it was, including a
+		// thread goal it cannot read (#5415).
+		assert.deepEqual(failed.takeover, settled.takeover, `${method}: takeover`);
 		// The next healthy round catches up to where no failure would have left
 		// things, without sending anything twice.
 		assert.equal(
