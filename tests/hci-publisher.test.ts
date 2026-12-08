@@ -1055,6 +1055,7 @@ function publicationFixture(
 		portal,
 		approvedCandidate: async () => candidate,
 		readSite: async () => site,
+		verifyNativeWrite: async () => "e".repeat(64),
 		readRelease: async () => {
 			releaseReads.push(site.revision);
 			return { namespaceUid: site.namespaceUid, revision: site.revision };
@@ -1172,4 +1173,78 @@ test("Portal identity, unapproved image, and missing site evidence cannot create
 		{ message: "CANDIDATE_REJECTED" },
 	);
 	assert.deepEqual(requests, []);
+});
+
+test("a successful Portal dryrun cannot become ready without native write evidence", async () => {
+	const { input, runtime, requests } = publicationFixture();
+	const withoutPreview = {
+		...runtime,
+		async verifyNativeWrite() {
+			throw new Error("HCI_NATIVE_PROPOSED_WRITE_UNAVAILABLE");
+		},
+	};
+	await assert.rejects(publish("plan", input, withoutPreview), {
+		message: "HCI_NATIVE_PROPOSED_WRITE_UNAVAILABLE",
+	});
+	assert.equal(
+		(await runtime.journal.read(input.candidateDigest))?.plan.phase,
+		"dryrunning",
+	);
+	assert(!requests.some((path) => path.endsWith("/commit")));
+});
+
+test("native write proof drift blocks commit without recording a write intent", async () => {
+	const { input, runtime, requests } = publicationFixture();
+	let observed = "e".repeat(64);
+	const reads: Array<{
+		taskId: string;
+		revision: number;
+		reservation: string;
+	}> = [];
+	const verified = {
+		...runtime,
+		async verifyNativeWrite(binding: {
+			taskId: string;
+			site: { revision: number; reservation: string };
+		}) {
+			reads.push({
+				taskId: binding.taskId,
+				revision: binding.site.revision,
+				reservation: binding.site.reservation,
+			});
+			return observed;
+		},
+	};
+	await publish("plan", input, verified);
+	const original = await runtime.journal.read(input.candidateDigest);
+	assert(original);
+	observed = "f".repeat(64);
+	await assert.rejects(publish("apply", input, verified), {
+		message: "HCI_NATIVE_WRITE_EVIDENCE_DRIFT",
+	});
+	const site = await runtime.readSite(
+		await runtime.approvedCandidate(input.privateCommit),
+	);
+	const request = {
+		taskId: original.plan.taskId,
+		revision: 23,
+		reservation: site.reservation,
+	};
+	assert.deepEqual(reads, [request, request]);
+	assert.deepEqual(await runtime.journal.read(input.candidateDigest), original);
+	assert(!requests.some((path) => path.endsWith("/commit")));
+});
+
+test("a legacy ready plan is visible through status but cannot send commit without the new evidence", async () => {
+	const { input, runtime, requests } = publicationFixture();
+	await publish("plan", input, runtime);
+	const entry = await runtime.journal.read(input.candidateDigest);
+	assert(entry?.plan.nativeWriteDigest);
+	const { nativeWriteDigest: _nativeWriteDigest, ...legacy } = entry.plan;
+	assert(await runtime.journal.compareAndSet(entry.version, legacy));
+	assert.equal((await publish("status", input, runtime)).phase, "ready");
+	await assert.rejects(publish("apply", input, runtime), {
+		message: "HCI_NATIVE_WRITE_EVIDENCE_MISSING",
+	});
+	assert(!requests.some((path) => path.endsWith("/commit")));
 });

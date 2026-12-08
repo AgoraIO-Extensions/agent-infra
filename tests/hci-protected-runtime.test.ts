@@ -14,9 +14,11 @@ import {
 	supplierWorkflow,
 	verifySupplierAuthorizationUnchanged,
 } from "../deploy/hci/protected-inputs.ts";
+import { verifyProtectedNativeWrite } from "../deploy/hci/protected-runtime.ts";
 import type { PlanRecord } from "../deploy/hci/publisher.ts";
 import {
 	readInstalledRelease,
+	readNativeWorkloads,
 	verifySupplierWorkloads,
 } from "../deploy/hci/site.ts";
 
@@ -69,35 +71,36 @@ test("the protected journal permits one writer per version and reopens the same 
 	}
 });
 
-test("Helm readback binds the highest release revision and refuses a pending upgrade", async () => {
-	function secret(revision: number, status: string) {
-		const record = {
-			name: "agents-anywhere-prod",
-			namespace: "sh3-static-spaces-prod",
-			version: revision,
-			info: { status },
-			chart: { metadata: { name: "agents-anywhere", version: "0.2.5" } },
-			config: { native: "fixture" },
-			manifest: "fixture",
-		};
-		const release = Buffer.from(
-			gzipSync(JSON.stringify(record)).toString("base64"),
-		).toString("base64");
-		return {
-			type: "helm.sh/release.v1",
-			metadata: {
-				name: `sh.helm.release.v1.agents-anywhere-prod.v${revision}`,
-				namespace: record.namespace,
-				labels: {
-					owner: "helm",
-					name: record.name,
-					version: String(revision),
-					status,
-				},
+function releaseSecret(revision: number, status: string) {
+	const record = {
+		name: "agents-anywhere-prod",
+		namespace: "sh3-static-spaces-prod",
+		version: revision,
+		info: { status },
+		chart: { metadata: { name: "agents-anywhere", version: "0.2.5" } },
+		config: { native: "fixture" },
+		manifest: "fixture",
+	};
+	const release = Buffer.from(
+		gzipSync(JSON.stringify(record)).toString("base64"),
+	).toString("base64");
+	return {
+		type: "helm.sh/release.v1",
+		metadata: {
+			name: `sh.helm.release.v1.agents-anywhere-prod.v${revision}`,
+			namespace: record.namespace,
+			labels: {
+				owner: "helm",
+				name: record.name,
+				version: String(revision),
+				status,
 			},
-			data: { release },
-		};
-	}
+		},
+		data: { release },
+	};
+}
+
+test("Helm readback binds the highest release revision and refuses a pending upgrade", async () => {
 	async function readWith(items: unknown[]) {
 		return readInstalledRelease(async (path, request) => {
 			assert.equal(request.method, "GET");
@@ -106,12 +109,19 @@ test("Helm readback binds the highest release revision and refuses a pending upg
 		});
 	}
 	assert.equal(
-		(await readWith([secret(23, "deployed"), secret(22, "superseded")]))
-			.revision,
+		(
+			await readWith([
+				releaseSecret(23, "deployed"),
+				releaseSecret(22, "superseded"),
+			])
+		).revision,
 		23,
 	);
 	await assert.rejects(
-		readWith([secret(23, "deployed"), secret(24, "pending-upgrade")]),
+		readWith([
+			releaseSecret(23, "deployed"),
+			releaseSecret(24, "pending-upgrade"),
+		]),
 		{ message: "HCI_RELEASE_UNCONFIRMED" },
 	);
 });
@@ -553,4 +563,76 @@ test("release verification also requires mounts in the approved Deployment templ
 		verifyAdapterReadback(adapterSpec(), releasedImageId, template),
 		/HCI_ADAPTER_MISMATCH/,
 	);
+});
+
+test("native workload evidence requests only the fixed workloads with GET", async () => {
+	const reads: string[] = [];
+	const observed = await readNativeWorkloads(async (path, request) => {
+		assert.equal(request.method, "GET");
+		reads.push(path);
+		return Response.json({ path });
+	});
+	const namespace = `/apis/apps/v1/namespaces/${target.namespace}`;
+	assert.deepEqual(reads, [
+		`${namespace}/deployments/${target.release}-api`,
+		`${namespace}/statefulsets/${target.release}-postgresql`,
+		`${namespace}/statefulsets/${target.release}-redis`,
+	]);
+	assert.equal(observed.length, 3);
+});
+
+test("the protected runtime refuses a Portal preview even with verified live and Helm readbacks", async () => {
+	const namespaceUid = "native-fixture-namespace";
+	const reservation = "native-fixture-window";
+	const namespace = `/api/v1/namespaces/${target.namespace}`;
+	const reads: string[] = [];
+	let windows = 0;
+	await assert.rejects(
+		verifyProtectedNativeWrite(
+			async (path, request) => {
+				assert.equal(request.method, "GET");
+				reads.push(path);
+				if (path === "/version")
+					return Response.json({ gitVersion: "v1.16.14" });
+				if (path === namespace)
+					return Response.json({
+						kind: "Namespace",
+						metadata: { name: target.namespace, uid: namespaceUid },
+					});
+				if (path.startsWith(`${namespace}/secrets?`))
+					return Response.json({
+						kind: "SecretList",
+						metadata: {},
+						items: [releaseSecret(23, "deployed")],
+					});
+				assert.match(
+					path,
+					new RegExp(`^/apis/apps/v1/namespaces/${target.namespace}/`),
+				);
+				return Response.json({ fixtureWorkload: path });
+			},
+			{
+				candidate: "a".repeat(64),
+				taskId: "ae3deed6-adba-4ad7-a992-b4828e807aa2",
+				site: {
+					namespaceUid,
+					reservation,
+					revision: 23,
+					nativeConfig: digest({ native: "fixture" }),
+					materials: "b".repeat(64),
+				},
+				changes: {
+					manifests: "preview fixture",
+					updates: "historic-to-target fixture",
+				},
+			},
+			async () => {
+				windows++;
+				return reservation;
+			},
+		),
+		{ message: "HCI_NATIVE_PROPOSED_WRITE_UNAVAILABLE" },
+	);
+	assert.equal(windows, 2);
+	assert.equal(reads.length, 6);
 });

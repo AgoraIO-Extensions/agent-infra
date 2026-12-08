@@ -1,5 +1,6 @@
 import { posix } from "node:path";
 import { gunzipSync } from "node:zlib";
+import { nativeWorkloads } from "./native-preservation.ts";
 import { digest, object, type PortalTransport, target } from "./portal.ts";
 
 const namespacePath = `/api/v1/namespaces/${target.namespace}`;
@@ -34,7 +35,7 @@ export async function readKubernetes(transport: PortalTransport, path: string) {
 	}
 }
 
-export async function readInstalledRelease(transport: PortalTransport) {
+export async function readInstalledRelease(transport: PortalTransport, includeManifest = false) {
 	const list = await readKubernetes(transport, releases);
 	requireSite(
 		list.kind === "SecretList" &&
@@ -98,6 +99,7 @@ export async function readInstalledRelease(transport: PortalTransport) {
 			chartVersion: chart.version,
 			nativeConfig: digest(native),
 			manifestDigest: digest(record.manifest),
+			...(includeManifest ? { manifest: record.manifest } : {}),
 			adapter,
 		};
 	} catch {
@@ -125,7 +127,14 @@ export async function readNamespaceUid(
 	return expected;
 }
 
-const deployments = `/apis/apps/v1/namespaces/${target.namespace}/deployments`;
+const apps = `/apis/apps/v1/namespaces/${target.namespace}`;
+const deployments = `${apps}/deployments`;
+
+export function readNativeWorkloads(transport: PortalTransport) {
+	return Promise.all(nativeWorkloads.map(({ resource, name }) =>
+		readKubernetes(transport, `${apps}/${resource}/${name}`),
+	));
+}
 
 async function readyDeployment(
 	transport: PortalTransport,

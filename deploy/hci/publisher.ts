@@ -66,6 +66,13 @@ export type Site = Readonly<{
 	materials: string;
 }>;
 
+export type NativeWriteRequest = Readonly<{
+	taskId: string;
+	candidate: string;
+	site: Site;
+	changes: Readonly<{ manifests: string; updates: string }>;
+}>;
+
 type Phase =
 	| "reserved"
 	| "creating"
@@ -90,6 +97,7 @@ export type PlanRecord = Readonly<{
 	dryrunStatus?: ObservedStatus;
 	taskBindingDigest?: string;
 	dryrunResultDigest?: string;
+	nativeWriteDigest?: string;
 	commitResult?: CommitResult;
 }>;
 export type JournalRecord = Readonly<{ version: string; plan: PlanRecord }>;
@@ -113,6 +121,8 @@ export type PublisherRuntime = Readonly<{
 	approvedCandidate(privateCommit: string): Promise<Candidate>;
 	// Confirms this candidate owns the sole supplier write window and reads its live HCI inputs.
 	readSite(candidate: Candidate): Promise<Site>;
+	// Binds validated release history, live workloads and an authoritative proposed write.
+	verifyNativeWrite(request: NativeWriteRequest): Promise<string>;
 	// Reads the actual Helm release in the fixed namespace even after the original write window ends.
 	readRelease(
 		candidate: Candidate,
@@ -310,7 +320,7 @@ function validatedDryrunResult(
 			digest({ diff, updates, manifests }) === candidate.allowedChangesDigest,
 		"PORTAL_DRYRUN_DIFF_MISMATCH",
 	);
-	return digest(task);
+	return { taskDigest: digest(task), changes: { manifests, updates } };
 }
 
 export async function verifySupplierVacancy(
@@ -577,7 +587,7 @@ export async function publish(
 		rejectUnless(digest(site) === plan.siteDigest, "SITE_DRIFT");
 		const lockedArtifacts = await verifyPortalRegistration(portal, candidate);
 		await verifySupplierVacancy(supplier, candidate, plan.taskId, site);
-		return lockedArtifacts;
+		return { lockedArtifacts, site };
 	}
 	function receipt(
 		status: ObservedStatus,
@@ -637,11 +647,29 @@ export async function publish(
 			observed?.status === "dryrun-successful",
 			"PORTAL_DRYRUN_REQUIRED",
 		);
+		const dryrun = validatedDryrunResult(observed.task, candidate);
 		rejectUnless(
-			validatedDryrunResult(observed.task, candidate) ===
-				plan.dryrunResultDigest,
+			dryrun.taskDigest === plan.dryrunResultDigest,
 			"PORTAL_DRYRUN_DIFF_MISMATCH",
 		);
+		return dryrun;
+	}
+	async function checkNativeWrite(site: Site, dryrun: ReturnType<typeof validatedDryrunResult>) {
+		const evidence = await supplier.verifyNativeWrite({
+			taskId: plan.taskId,
+			candidate: plan.candidate,
+			site,
+			changes: dryrun.changes,
+		});
+		rejectUnless(typeof evidence === "string" && sha256.test(evidence), "HCI_NATIVE_WRITE_EVIDENCE_INVALID");
+		return digest({
+			candidate: plan.candidate,
+			executor: plan.executor,
+			taskId: plan.taskId,
+			site,
+			dryrunResultDigest: dryrun.taskDigest,
+			evidence,
+		});
 	}
 	if (command === "status") {
 		if (plan.phase === "ready" && task?.status === "dryrun-successful")
@@ -653,11 +681,12 @@ export async function publish(
 	if (command === "plan") {
 		if (plan.phase === "ready") {
 			checkReadyResult(task);
+			rejectUnless(sha256.test(plan.nativeWriteDigest ?? ""), "HCI_NATIVE_WRITE_EVIDENCE_MISSING");
 			return receipt(task?.status ?? "unknown");
 		}
 		if (plan.phase === "reserved") {
 			rejectUnless(task === null, "PORTAL_TASK_ALREADY_EXISTS");
-			const lockedArtifacts = await checkSite();
+			const { lockedArtifacts } = await checkSite();
 			await update({ phase: "creating", creationStatus: "unknown" });
 			await portal.create(plan.taskId, lockedArtifacts).catch(() => {});
 			task = await inspect(true);
@@ -686,16 +715,19 @@ export async function publish(
 		}
 		if (plan.phase === "dryrunning") {
 			if (task?.status === "dryrun-successful") {
-				await checkSite();
+				const { site } = await checkSite();
 				task = await inspect();
 				rejectUnless(
 					task?.status === "dryrun-successful",
 					"PORTAL_DRYRUN_REQUIRED",
 				);
+				const dryrun = validatedDryrunResult(task.task, candidate);
+				const nativeWriteDigest = await checkNativeWrite(site, dryrun);
 				await update({
 					phase: "ready",
 					dryrunStatus: task.status,
-					dryrunResultDigest: validatedDryrunResult(task.task, candidate),
+					dryrunResultDigest: dryrun.taskDigest,
+					nativeWriteDigest,
 				});
 			} else {
 				await update({
@@ -710,9 +742,14 @@ export async function publish(
 		plan.phase === "ready" && task?.status === "dryrun-successful",
 		"PORTAL_DRYRUN_REQUIRED",
 	);
-	await checkSite();
+	const { site } = await checkSite();
 	task = await inspect();
-	checkReadyResult(task);
+	const dryrun = checkReadyResult(task);
+	rejectUnless(sha256.test(plan.nativeWriteDigest ?? ""), "HCI_NATIVE_WRITE_EVIDENCE_MISSING");
+	rejectUnless(
+		(await checkNativeWrite(site, dryrun)) === plan.nativeWriteDigest,
+		"HCI_NATIVE_WRITE_EVIDENCE_DRIFT",
+	);
 	await update({
 		phase: "committing",
 		commitResult: { portalStatus: "unknown" },

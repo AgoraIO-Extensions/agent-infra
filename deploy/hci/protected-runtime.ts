@@ -1,5 +1,6 @@
 import { request, type RequestOptions } from "node:https";
 import { openSupplierJournal } from "./journal.ts";
+import { verifyNativePreservation } from "./native-preservation.ts";
 import {
 	type MaterialData,
 	prepareMaterials,
@@ -26,12 +27,14 @@ import {
 	type Candidate,
 	type ClosedFailure,
 	type Dispatch,
+	type NativeWriteRequest,
 	type PublisherRuntime,
 	verifyPortalRegistration,
 	verifySupplierVacancy,
 } from "./publisher.ts";
 import {
 	readInstalledRelease,
+	readNativeWorkloads,
 	readNamespaceUid,
 	verifySupplierWorkloads,
 } from "./site.ts";
@@ -115,6 +118,34 @@ async function fileObject(name: string) {
 export function requireSupplierWriteChartBinding(): void {
 	// The first production write needs the reviewed 0.2.8 release receipt and exact source binding.
 	throw new Error("SUPPLIER_CHART_SOURCE_NOT_BOUND");
+}
+
+export async function verifyProtectedNativeWrite(
+	kube: PortalTransport,
+	{ site, changes }: NativeWriteRequest,
+	readWindow: () => Promise<string>,
+) {
+	const reservation = await readWindow();
+	requireProtected(reservation === site.reservation, "HCI_NATIVE_WRITE_SCOPE_MISMATCH");
+	const [namespaceUid, release, live] = await Promise.all([
+		readNamespaceUid(kube, site.namespaceUid),
+		readInstalledRelease(kube, true),
+		readNativeWorkloads(kube),
+	]);
+	requireProtected(
+		namespaceUid === site.namespaceUid && release.revision === site.revision &&
+		release.nativeConfig === site.nativeConfig && typeof release.manifest === "string" &&
+		(await readWindow()) === reservation,
+		"HCI_NATIVE_WRITE_SCOPE_MISMATCH",
+	);
+	// Portal exposes Helm history/target differences and a separate admission status.
+	// Neither is the admitted result of the actual Helm three-way patch.
+	return verifyNativePreservation({
+		historicalManifest: release.manifest,
+		...changes,
+		live,
+		proposed: null,
+	});
 }
 
 export async function openProtectedSupplierRuntime(
@@ -244,6 +275,14 @@ export async function openProtectedSupplierRuntime(
 				reservation,
 				materials: digest(material),
 			};
+		},
+		async verifyNativeWrite(request) {
+			requireProtected(
+				request.candidate === input.candidateDigest &&
+				request.site.namespaceUid === binding.material.namespaceUid,
+				"HCI_NATIVE_WRITE_SCOPE_MISMATCH",
+			);
+			return verifyProtectedNativeWrite(kube, request, requireWindow);
 		},
 		async readRelease() {
 			const { namespaceUid, revision } = await readRelease();

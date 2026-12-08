@@ -73,3 +73,24 @@ Deployment 与实际 Pod 镜像、操作 PVC Bound，以及 Pod 容器使用的�
 预检无法确认时结束作业，不进入供应方 runner。发布前须确认 runner 调度及敏感内网隔离、
 机器凭据和供应方证据挂载已经实装。
 当前现场批准和首次发布由供应方 owner 与发布 Agent 核验。
+
+### 原生工作负载保留证据
+
+进入 `ready` 前，执行器从当前 Helm release 读取历史清单，并直接 GET 固定
+namespace 中的原生 API Deployment、PostgreSQL StatefulSet 和 Redis StatefulSet。
+比较 Portal `updates` 的完整历史侧和实际 Helm 清单，保留对全部 Portal 变更的批准摘要校验。
+核对历史与目标的原生 Pod 模板，并用现场副本数校验目标容量。拟写入结果还需保留
+现场对象的 UID、resourceVersion、完整 spec 和副本数。持久记录只保存绑定摘要，不保存对象或 Secret 原文。
+摘要绑定原任务、候选、执行器、预检结果、排他窗口和 Helm revision。apply 在写提交意图前重读并核对相同证据。
+没有原生证据的旧 `ready` 记录不可推进提交，已有提交意图仍沿原任务对账。
+
+固定 DevPlat `v2.7.15` 的 Portal 响应只返回历史清单与目标清单的差异。它另外用 visitor 前的清单执行
+`kubectl apply --dry-run=server`，回读只保留成功状态。真正提交另读现场对象并生成 Helm 三方补丁，
+所返回的 Portal 字段没有包含这次补丁经准入后的完整拟写入对象。现有受保护执行入口因此返回
+`HCI_NATIVE_PROPOSED_WRITE_UNAVAILABLE`，直至原获准供应方通道提供可核实的拟写入证据。
+任务返回值、候选文件和 Helm 配置摘要均不能充当这份现场证据。
+现有 runner 继续仅依赖 Node 执行状态查询、对账及缺证拒绝。接入完整证据时，受保护 runner 需从仓库锁定依赖
+装配 `yaml` 解析器。比较入口在证据齐备时才加载它。
+[固定预检与提交](https://bitbucket.agoralab.co/projects/IPT/repos/devplat/browse/3rd/helm/pkg/action/upgrade.go?at=0aa97388c4c50cce61bbc947a0974d1e6a7c8473#357) ·
+[固定准入检查](https://bitbucket.agoralab.co/projects/IPT/repos/devplat/browse/src/demeter/apiserver/apiset/appsuite/v2/release/apply.go?at=0aa97388c4c50cce61bbc947a0974d1e6a7c8473#769) ·
+[固定三方补丁](https://bitbucket.agoralab.co/projects/IPT/repos/devplat/browse/3rd/helm/pkg/kube/client.go?at=0aa97388c4c50cce61bbc947a0974d1e6a7c8473#525)
