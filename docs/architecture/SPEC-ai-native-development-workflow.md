@@ -261,6 +261,12 @@ GitHub 校验 expected head、required checks 和 required conversation resoluti
 [隔离安装操作说明](../../deploy/ack/ACK-REDEPLOY-WORKFLOW.md)收口。后续评审、合入角色以及
 隔离安装的身份与权限沿用现行规则。
 
+[#4520 当前授权](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520#issuecomment-7500455894)
+取消后续独立资格的总次数配额。保留先前三次单次授权及对应 claimed/unknown 记录。
+原发布者在前次窗口收口后，沿同一受保护入口和同一具名安装登记全新 run 的 attempt 1 和唯一 scope。
+每条 operation 至多发送一次，失败或未知按[隔离安装操作说明](../../deploy/ack/ACK-REDEPLOY-WORKFLOW.md)
+对账和收口。后续独立意图无需另行确认次数，继续执行原资格窗口、来源与正式采用门禁。
+
 ## 10. 安全与验证
 
 每份 Release Candidate 记录目标环境或槽位、精确的 App source SHA、镜像 digest、合入 PR 的
@@ -365,7 +371,17 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 随后由部署负责人按现有网络探针流程采集该 UID 的新鲜证据，提供给正常 `deploy`。
 部署重新校验集群、namespace UID、证据有效期及适用的网络行为。证据缺失、过期或绑定不符时停止业务写入。
 
-配置包绑定运行编号和 attempt。部署失败或已记录销毁目标后失败，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。若首次尝试在保存 `preview-destroy-target` 之前失败，重新发起一次显式销毁以确认当前目标。
+已完成引导的槽位遇到失败首装并且 Helm 历史已为空时，维护者可在同一受保护 `deploy` 填写 `recovery_target`。
+该输入固定 namespace UID、原状态 Secret UID 和 resourceVersion，且不能与 `replace` 同用。
+执行器用原 `preview` 身份只读核对同一安装、原失败 Apply、历史来源和槽位内完整的业务与 PVC 清单。
+派发前确认最新 main 提交的 CI 已通过，并将该完整 SHA 作为本次候选，由原流程验证。
+输入投递和镜像准备沿原权限与来源门禁。
+正常部署的首笔槽位写入前重新核对历史与本次来源、槽位业务清单及允许保留对象的存在状态和版本，任何漂移或必查项不可读均拒绝。
+准入保持 `freshDestroy=false`，回执单独记录历史及本次来源、目标和 attempt。操作和拒绝条件见[预览输入与准入](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#空历史失败首装恢复)。
+
+配置包绑定运行编号和 attempt。普通部署失败或已记录销毁目标后失败，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。
+显式恢复出现部分写入或响应未知时，先回读原运行和同一目标，再决定是否重新派发。
+若首次尝试在保存 `preview-destroy-target` 之前失败，重新发起一次显式销毁以确认当前目标。
 运行摘要记录 source SHA、Helm revision 和日志分片数，完整命令输出保存在槽位专用的集群日志 Secret。
 新槽位的[非 Git 部署材料](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md)由获准的预览输入装配身份
 投递到具名控制 Secret。部署 writer 在核实本次归档后读取原值，只投影该槽位批准的文件和版本。

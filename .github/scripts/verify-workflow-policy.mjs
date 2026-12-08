@@ -296,6 +296,7 @@ function validatePreviewDeployment(errors, preview, writer) {
     branch: {description: "Repository branch for deploy or namespace preparation", type: "string"},
     source_sha: {description: "Exact commit for deploy or namespace preparation", type: "string"},
     confirm_slot: {description: "Type the selected slot to confirm destruction", type: "string"},
+    recovery_target: {description: "Empty first install recovery for deploy only (namespace UID/marker UID/resourceVersion)", type: "string"},
     replace: {description: "Clear the selected slot's data before deploying a different branch", type: "boolean", default: false},
     check_access: {description: "Check the preview identity's slot and isolation permissions", type: "boolean", default: false},
   };

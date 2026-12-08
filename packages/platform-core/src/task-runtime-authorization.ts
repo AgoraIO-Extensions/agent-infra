@@ -341,7 +341,9 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 				claim.operation === "conversation.turn.regenerate.v1") &&
 			["completed", "failed", "cancelled"].includes(state.executionStatus) &&
 			state.hostSessionRef !== null &&
-			(!state.stopPending || claim.metadataRecovery !== undefined) &&
+			(!state.stopPending ||
+				claim.metadataRecovery !== undefined ||
+				claim.archiveRecovery !== undefined) &&
 			!state.generationIsolation
 		);
 	}

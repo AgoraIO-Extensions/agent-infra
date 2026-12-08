@@ -1,4 +1,5 @@
 import type { BrowserHandoffCommandV1 } from "./browser-handoff-admission.js";
+import type { ConversationArchiveTargetProofV1 } from "./conversation-archive.js";
 import type {
 	ConversationBrowserHandoffEventV1,
 	ConversationBrowserSideEffectEventV1,
@@ -207,6 +208,10 @@ export interface ConversationDispatchClaimV1 {
 	/** Durable Execution namespace; absence preserves only historical user claims. */
 	readonly principal?: import("./task-authorization.js").TaskPrincipalV1;
 	readonly metadataRecovery?: ConversationMetadataRecoveryV1;
+	readonly archiveRecovery?: {
+		readonly intentId: string;
+		readonly preflightFence?: number;
+	};
 	readonly generationIsolation?: ConversationGenerationIsolationV1;
 	readonly schemaVersion: 1;
 	readonly taskWaitOrder?: number;
@@ -291,10 +296,18 @@ export interface ConversationDispatchStateTransitionV1 {
 }
 
 export interface ConversationDispatchStorePortV1 {
+	/** Open the original outbox only after the signed original-operation status probe. */
+	settleArchiveRecoveryProof?(input: {
+		readonly claim: ConversationDispatchClaimV1;
+		readonly budgetMs: number;
+		readonly proof: ConversationArchiveTargetProofV1 | "refused";
+	}): Promise<boolean>;
+
 	/** Original terminal Turn archive, including source-unconfirmed control; absent on legacy test adapters. */
 	archiveOriginalTurn?(input: {
 		readonly claim: ConversationDispatchClaimV1;
 		readonly budgetMs: number;
+		readonly archiveTarget?: ConversationArchiveTargetProofV1;
 		readonly acknowledgedCursor?: string;
 		/** Known delivered event that must persist and be cumulatively acknowledged. */
 		readonly pendingCursor?: string;
@@ -617,6 +630,7 @@ export interface ConversationRuntimeHostPortV1 {
 			"hostSessionRef" | "recovery"
 		> & { readonly hostSessionRef: string | null },
 		signal?: AbortSignal,
+		archiveTarget?: (proof: ConversationArchiveTargetProofV1) => void,
 	): Promise<ConversationRuntimeStatusResponseV2>;
 	/** Confirm only after the Platform event and necessary audit transaction commits. */
 	acknowledge?(
@@ -624,6 +638,7 @@ export interface ConversationRuntimeHostPortV1 {
 			readonly confirmedCursor: string;
 		},
 		signal?: AbortSignal,
+		archiveTarget?: (proof: ConversationArchiveTargetProofV1) => void,
 	): Promise<void>;
 	/** Renew business authority from current user facts, never from an old Grant. */
 	renewAuthorization?(
@@ -646,7 +661,12 @@ export interface ConversationRuntimeHostPortV1 {
 		 * 起点与发送前复核的 fenced state 因此都是已提交的游标。回调失败时不发起这次读取，把错误交给
 		 * 消费方。
 		 */
-		hooks?: { readonly beforeRead?: () => Promise<void> },
+		hooks?: {
+			readonly beforeRead?: () => Promise<void>;
+			readonly archiveTarget?: (
+				proof: ConversationArchiveTargetProofV1,
+			) => void;
+		},
 	): AsyncIterable<ConversationRuntimeEvent>;
 }
 
