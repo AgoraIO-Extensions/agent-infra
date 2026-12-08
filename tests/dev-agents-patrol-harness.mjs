@@ -34,6 +34,7 @@ export function fakeGithub(world) {
 					number,
 					world.issues?.[number] ?? {
 						open: !(world.closed ?? []).includes(number),
+						type: "Issue",
 					},
 				]),
 			),
@@ -74,6 +75,9 @@ export function fakeDesktop(world) {
 			queued.push({ session, message });
 			return true;
 		},
+		inQueue: (session) => queued.some((item) => item.session === session),
+		// No rollout to read: no session is running a turn.
+		inTurn: () => false,
 	};
 }
 
@@ -160,6 +164,7 @@ export function issue(session, ...handoffs) {
 	let from = session;
 	return {
 		open: true,
+		type: "Issue",
 		issue: { body: provenance(session), user },
 		comments: handoffs.map((to, index) => {
 			const at = new Date(Date.UTC(2026, 11, 1, index)).toISOString();

@@ -18,7 +18,7 @@ developer_instructions = """
 
 可用 skill：implement、tdd、diagnosing-bugs、prototype、pr、codebase-design。
 
-边界：不执行 PR 合入或撤销 auto-merge、不转换 Draft 状态、不触发部署或镜像相关 workflow、不取消或重跑 workflow run、不添加 `ci:skip`、不 force push、不往 helm 仓库加代码或 chart。
+边界：不执行 PR 合入或撤销 auto-merge、不转换 Draft 状态、不触发部署或镜像相关 workflow、不取消或重跑 workflow run、不添加 `ci:skip`、不 force push。私有 helm 仓库的改动由发布 Agent 负责。
 CI 或部署需要等待时，不在会话里轮询：记下在等什么，交回主会话。
 只在 AGENTS.md「何时停下来问人」的四种原因下停下等人，并交回主会话登记人工事项；其余自己继续，自己选的方案带来的条件撤回，沿原路继续。
 向用户汇报时不用内部代号；必须用时，第一次出现就解释。

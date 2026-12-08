@@ -4,7 +4,9 @@ import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash, generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { requestDigest } from "../../packages/agent-runtime/dist/index.mjs";
+import { containerBoundaryAttestationV1 } from "../../apps/platform-worker/src/container-boundary-attestation.ts";
 import { createWorkerRuntimeGrantSignerV4 } from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
 import {
 	RuntimeOperationResponseV4Schema,
@@ -281,12 +283,14 @@ export async function runProtectedTemplateRuntime(input: {
 	});
 }
 
+type TemplateRenderer = typeof import("./template-model-preflight.mjs").renderTemplatePreflightPod;
+
 export async function runProtectedDeployedTemplate(input: { job: Record<string, unknown>; compute?: { agent: "eci" | "acs" } }, local: {
 	validate(job: unknown): unknown;
 	prepare(input: unknown): { job: unknown };
-	render(input: unknown): unknown;
+	render: TemplateRenderer;
 	execute(job: unknown, agentCompute: "eci" | "acs" | undefined, app: {
-		render(input: unknown): unknown;
+		render: TemplateRenderer;
 		validationReceipt(input: unknown): unknown;
 	}): Promise<unknown>;
 }) {
@@ -314,15 +318,30 @@ export async function runProtectedDeployedTemplate(input: { job: Record<string, 
 	assert([app.validateTemplatePreflightJob, app.prepareDeployedTemplatePreflightJob,
 		app.renderTemplatePreflightPod, validation.templatePreflightValidationReceipt].every(fn => typeof fn === "function"),
 		"PREFLIGHT_PROTECTED_APP_UNSUPPORTED");
+	// The agent-bound verifier shipped with the scope change. Read the selected App's tracked source,
+	// so an ignored build artifact cannot select a different contract for the immutable App.
+	const boundaryAdmission = "packages/agent-runtime/src/codex-container-boundary.ts";
+	const agentBoundScope = git(appDirectory, ["ls-tree", "--name-only", proof.sourceCommit, "--", boundaryAdmission]) === boundaryAdmission;
+	if (agentBoundScope) {
+		const runtime = await import(pathToFileURL(join(appDirectory, boundaryAdmission)).href);
+		assert(typeof runtime.verifyCodexContainerBoundaryAdmissionV1 === "function", "PREFLIGHT_PROTECTED_APP_UNSUPPORTED");
+	}
 	const planned = candidate.compute === undefined ? { job: app.validateTemplatePreflightJob(requestedJob) } :
 		app.prepareDeployedTemplatePreflightJob({ job: requestedJob, ...candidate });
 	const checked = candidate.compute === undefined ? { job: local.validate(requestedJob) } :
 		local.prepare({ job: requestedJob, ...candidate });
-	assert.deepEqual(planned, checked, "PREFLIGHT_PROTECTED_APP_DRIFT");
+	assert(isDeepStrictEqual(planned, checked), "PREFLIGHT_PROTECTED_APP_DRIFT");
 	return local.execute(planned.job, candidate.compute?.agent, {
 		render(inputs) {
+			const expected = local.render(inputs);
+			const scope = expected.pod.spec.containers[0].env.find((entry: { name: string }) =>
+				entry.name === "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE");
+			if (scope && !agentBoundScope) {
+				scope.value = expected.pod.metadata.name;
+				expected.attestation = containerBoundaryAttestationV1(inputs.serviceToken, scope.value);
+			}
 			const rendered = app.renderTemplatePreflightPod(inputs);
-			assert.deepEqual(rendered, local.render(inputs), "PREFLIGHT_PROTECTED_APP_DRIFT");
+			assert(isDeepStrictEqual(rendered, expected), "PREFLIGHT_PROTECTED_APP_DRIFT");
 			return rendered;
 		},
 		validationReceipt: validation.templatePreflightValidationReceipt,

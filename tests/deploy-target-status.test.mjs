@@ -160,6 +160,11 @@ test("a failed write names its job, step and error code for the releaser", () =>
 	});
 	assert.equal(result.status, "chain-failed");
 	assert.deepEqual(kinds(result), ["chain-failed:releaser"]);
+	// The registration it asks for names the Issue the releaser was sent for.
+	assert.match(
+		result.findings[0].next,
+		/`state\.mjs blocker open deploy-p1 --agent releaser --issue <派单 Issue>`/,
+	);
 	assert.match(
 		result.findings[0].detail,
 		/write \/ apply \/ Apply p1 command」，错误码 PREVIEW_CHILD_TIMEOUT。$/,

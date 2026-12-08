@@ -94,9 +94,10 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   （实现在 `.github/scripts/pr-gates.mjs`），不经过这个 hook 的会话同样受约束。
   用 `node` 运行 `scripts/dev-agents/state.mjs` 时，若这份文件与 hook 所用的 `state.mjs` 内容不同，会被拒绝并给出 hook 所用
   文件的绝对路径：共享状态目录只由 hook 所用的版本写入，main 上的修复在 hook 所用的 checkout 更新后就对所有会话生效，不必等
-  各会话自己的 checkout 更新。规则只读 node 的入口脚本，不读脚本参数：入口是 Node 选项之后的第一个词，`--require`、
-  `--import`、`-r` 等要单独取值的选项会跳过它的取值，`--no-warnings` 这类开关不取值。相对路径按 hook 的工作目录解析，并像
-  node 进程那样从物理目录、先跟随链接再处理 `..`；`cd`（可带 `--`、`-P` 等选项）只作用于同一条 `&&` 链上它之后的命令；`sh -c` 从外层的目录开始，里面的 `cd` 不影响外层。入口含变量，或相对路径之前的目录切换不一定生效时同样拒绝：
+  各会话自己的 checkout 更新。规则只读 node 的入口脚本，不读脚本参数：入口是 Node 选项之后的第一个词；选项是否单独取值按
+  当前 Node 的 `node --help` 判断（`--require`、`--report-filename` 等跳过它的取值，`--no-warnings` 这类开关不取值），`node --help`
+  没有列出的选项之后、命令又可能运行 state.mjs 时拒绝。相对路径按 hook 的工作目录解析，并像
+  node 进程那样从物理目录、先跟随链接再处理 `..`；入口本身是链接时也比较链接指向的文件；`cd -P` 按系统的 realpath 解析；`cd`（可带 `--`、`-P` 等选项）只作用于同一条 `&&` 链上它之后的命令；`sh -c` 从外层的目录开始，里面的 `cd` 不影响外层。入口含变量，或相对路径之前的目录切换不一定生效时同样拒绝：
   带 `cd` 的命令链遇到 `;`、换行、`&`、`||` 或 `|` 之后，`||`、`|` 之后的 `cd`，`cd -`、`pushd`、`popd`，以及 `( … )`、
   `{ … }`、`!` 和 `if`、`while` 等关键字开始的命令。只检查以 `node` 开头的命令，`$( … )`、`case`、函数和 `eval` 里的调用不检查。
   设置 `DEV_AGENTS_STATE_DIR` 也不例外；试运行分支上的 `state.mjs` 走测试（测试进程自带临时状态目录）。
@@ -125,6 +126,10 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
   （要求分支最新时落后 1 个提交即是）或落后超过 20 个提交（规则与 `pr-blockers.mjs` 共用）、正文或评论写明已被替代却未关闭、负责会话已归档或找不到；有 `pr-<n>` 卡点在等它时并入诊断结果。
   由 implementer、reviewer、releaser 或 user 处理的项发给 PR 主 Issue 的负责会话（user 项由它决定是否登记人工事项），由 GitHub
   处理的项（检查仍在运行、仍在计算可合并状态）不发；PR 发现不推送给人。
+  - 目标为 main、不是 Draft、不来自 fork 的 PR，当前 head 的必需检查（按 main 的分支保护）全部通过，而这个 head 还没有独立评审结论
+    （commit 为该 head 的 review，或写明完整 head SHA 的评论；PR-Agent 的不算）时，发现写明 PR 与 head，请负责会话按
+    [工作流 Spec §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并) 派独立评审；巡检不派评审。同一 head 只发一次，推送新 head
+    后按新 head 再发。检查与评审随 PR 列表的同一次读取取回。带 `--wake` 时，负责会话没在跑回合就按 `state.mjs notify` 的规则排一条不带内容的唤醒。
 - 本地状态中未解决的卡点（见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
   - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 按 `queue-status.mjs --target` 重新读取，`disk`、`github`
     按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入（accept 不算）成功且没有进行中的写入时标为 resolved。排查超时的提醒
@@ -135,13 +140,16 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
     其他等待方只在卡点解除时被叫回。
   - 其他卡点按登记时声明的等待条件（`--wait`）复查：`pr:<n>`（只指本仓库的 PR，其他仓库的 PR 用 `event`）与 `pr-<n>` 同样判断，
     `deployed:<目标>:<PR>` 在目标最近一次成功 deploy 的 Release Receipt 源提交包含该 PR 的合入提交时（accept、回执未知或 PR 未合入都不算），
-    `issue:<n>` 在 Issue 关闭时、`blocker:<key>` 在另一个卡点解除时标为 resolved。等部署的 Issue 用 `deployed:`，不挂在 `deploy-<目标>` 上。人工事项与 `event` 到复查时间（`--check-at`，
+    `issue:<n>` 在 GitHub 明确返回该 Issue 已关闭时、`blocker:<key>` 在被引用的卡点存在且已解除时标为 resolved；编号不存在、是 PR、
+    本轮没读到或被引用的卡点不存在时保持等待，并记入本轮错误。写入解除结果时，若卡点在巡检读取后被重新登记（`updatedAt` 或等待条件
+    变了），保留新的登记，巡检报告也不列为已解决。巡检每轮的 GitHub 读取对同一请求只发一次，失败的也不重发（PR 合入提交与 compare 另走
+    `gh api --cache 5m`）；任一读取遇到 401 或配额耗尽后，本轮不再发出读取，未读的卡点记入本轮错误。等部署的 Issue 用 `deployed:`，不挂在 `deploy-<目标>` 上。人工事项与 `event` 到复查时间（`--check-at`，
     缺省登记后 24 小时）叫回负责会话核对，直到解除或重新登记；距上次叫回不足 24 小时不再叫。
   - 没有等待条件的卡点不推送给用户，每天唤醒一次它的负责会话补登记。
 - 人工事项（`human-*` 卡点，见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
   - 用户本人的，推送一次。
   - 外部方的，首次推送一次，之后每 72 小时没有更新再推送一次。
-  - 缺少谁、做什么、原因的旧 `human-*` 卡点不推送，每天唤醒一次它的负责会话补登记。
+  - 缺少谁、做什么、原因，或有这三项但没有声明等待条件的旧 `human-*` 卡点不推送，每天唤醒一次它的负责会话补登记。
 - 负责会话被服务端封禁（最新 rollout 的最后一次 turn 以封禁错误结束）：给人一条提示，写明会话和它负责的 Issue，
   Issue 集合变化时再发；不做其他处理，它负责的 PR 与卡点发现也不逐条转给人。
 - 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。

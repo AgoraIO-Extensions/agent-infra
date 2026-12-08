@@ -226,7 +226,7 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 			"chain-failed",
 			`最近一次写入 ${last.id} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}${failure.stepCodes ? `，步骤错误码 ${failure.stepCodes.join("、") || "none"}` : ""}。`,
 			"releaser",
-			`登记 \`state.mjs blocker open deploy-${target}\`，按错误码修复部署链后再部署；不要反复重跑。`,
+			`登记 \`state.mjs blocker open deploy-${target} --agent releaser --issue <派单 Issue>\`，按错误码修复部署链后再部署；不要反复重跑。`,
 		);
 	} else if (last && last.conclusion === "cancelled" && active.length === 0) {
 		add("cancelled", `最近一次写入 ${last.id} 被取消，当前没有排队的写入。`, "releaser", "确认取消原因后重新提交一次部署。");

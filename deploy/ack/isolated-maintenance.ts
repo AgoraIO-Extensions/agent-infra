@@ -14,7 +14,7 @@ import { parseAllDocuments } from "yaml";
 import { planFromRun, targetReference, validatePublicationRun } from "../release/image-mirror.ts";
 import { isolatedAckMirrorPrefix } from "./active-codex-trial.ts";
 import { configurationMount, workerNetworkFiles } from "./configuration-source-preflight.ts";
-import { oidcKubeconfig } from "./github-oidc-credential.ts";
+import { inClusterKubernetesServer, kubernetesOidcToken, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { assertTarget, isolatedMaintenanceNamespace as namespace, MaintenanceError, type Target } from "./isolated-maintenance-target.ts";
 import { githubAssemblyEvidence } from "./isolated-publication-plan.ts";
 import type { RecoveryPreparationProof } from "./isolated-recovery-adoption.ts";
@@ -618,21 +618,38 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			const readRelease = (revision: number) => readStoredRevision(get, revision);
 			let phase: "preflight" | "claim" | "helm" | "consumer-readback" | "activate" = "preflight";
 			try {
+				const previous = initial.stored;
 				const result = await recoverOriginalCodex({
 					operation: selected === "plan-codex-recovery" ? "plan" : "adopt",
 					executorSource: env.GITHUB_SHA!, request, target, directory, imageDigest: candidate.digest, activeImage: initial.codexImage.source,
 					approvedIntent: inputs.recoveryQualificationIntent,
-					previous: initial.stored, get, readRelease,
+					previous, get, readRelease,
 					kubectl: (args, input) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], { input, timeout: 330_000 }),
-					helm: (dryRun, chart, values, expectedHash) => JSON.parse(run("helm", [
-						"upgrade", release, chart, "--namespace", namespace, "--kubeconfig", kubeconfig,
-						"--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json",
-						...(dryRun ? ["--dry-run=server"] : [
-							"--wait", "--timeout", "10m", "--post-renderer", process.execPath,
-							"--post-renderer-args", fileURLToPath(new URL("./isolated-publication-assembly.ts", import.meta.url)),
-							"--post-renderer-args", "assert-rendered", "--post-renderer-args", expectedHash!,
-						]),
-					], { input: values, timeout: dryRun ? 90_000 : 630_000 })),
+					helm: async (dryRun, chart, values, expectedHash, frozenConfiguration) => {
+						if (selected === "plan-codex-recovery") {
+							requireValue(dryRun && frozenConfiguration, "ADOPTION_PREPARATION_DRIFT");
+							const current = assertCurrent(initial);
+							assertSuccessorNotFound(current);
+							requireValue(previous.digest === current.stored.digest &&
+								isDeepStrictEqual(resourceStamp(previous.secret), resourceStamp(current.stored.secret)), "RESOURCE_CHANGED");
+							const { planOriginalRecoveryUpgrade } = await import("./isolated-recovery-helm-plan.ts");
+							return planOriginalRecoveryUpgrade({
+								directory, helm: "helm", chart, release, namespace, values,
+								history: current.stored.secret, configurationSecrets: frozenConfiguration,
+								target: { server: new URL(inClusterKubernetesServer), ca: readFileSync(ca),
+									token: await kubernetesOidcToken(env.KUBERNETES_OIDC_AUDIENCE!) },
+							});
+						}
+						return JSON.parse(run("helm", [
+							"upgrade", release, chart, "--namespace", namespace, "--kubeconfig", kubeconfig,
+							"--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json",
+							...(dryRun ? ["--dry-run=server"] : [
+								"--wait", "--timeout", "10m", "--post-renderer", process.execPath,
+								"--post-renderer-args", fileURLToPath(new URL("./isolated-publication-assembly.ts", import.meta.url)),
+								"--post-renderer-args", "assert-rendered", "--post-renderer-args", expectedHash!,
+							]),
+						], { input: values, timeout: dryRun ? 90_000 : 630_000 }));
+					},
 					render: (chart, values) => renderRecoveryPreparation(kube, values, run, chart),
 					preparationRun: operation,
 					reportPreparation: proof => report.stdout(JSON.stringify(proof)),
