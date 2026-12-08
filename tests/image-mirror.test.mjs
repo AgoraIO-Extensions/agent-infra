@@ -22,6 +22,7 @@ import {
 	mirrorImages,
 	mirrorSourceReadAttempts,
 	mirrorSourceReadTimeoutMs,
+	mountBlob,
 	parseMirrorReferences,
 	parseSourcePrefixes,
 	planForMirrorPublication,
@@ -2130,4 +2131,287 @@ test("attributes a failure to a configured source mirror host", () => {
 		),
 		"MIRROR_SOURCE_TIMEOUT",
 	);
+});
+
+// #5073: a registry double that keeps blobs per repository. A copy reads from
+// the source only the blobs its target repository does not hold yet, as crane
+// does; a mount puts a blob a sibling repository holds into the target.
+function blobRegistry({ mount = "mount", present = [] } = {}) {
+	const digest = (text) =>
+		`sha256:${createHash("sha256").update(text).digest("hex")}`;
+	const blob = (name) => digest(`blob ${name}`);
+	const layers = {
+		"agent-runtime-claude": ["shared-1", "shared-2", "claude"],
+		"agent-runtime-codex": ["shared-1", "shared-2", "codex"],
+	};
+	const manifests = Object.fromEntries(
+		Object.entries(layers).map(([name, parts]) => [
+			name,
+			JSON.stringify({
+				schemaVersion: 2,
+				mediaType: "application/vnd.oci.image.manifest.v1+json",
+				config: { digest: blob(`${name} config`) },
+				layers: parts.map((part) => ({ digest: blob(part) })),
+			}),
+		]),
+	);
+	const images = Object.entries(manifests).map(([name, text]) => ({
+		name,
+		digest: digest(text),
+		source: `ghcr.io/agoraio-extensions/agent-infra/${name}@${digest(text)}`,
+	}));
+	const prefix = "registry.example/project/agent";
+	const repositories = new Map();
+	const stored = new Map();
+	const holds = (repository) => {
+		if (!repositories.has(repository)) repositories.set(repository, new Set());
+		return repositories.get(repository);
+	};
+	const nameOf = (reference) => reference.split("@")[0].split("/").at(-1);
+	const blobsOf = (name) => JSON.parse(manifests[name]);
+	const allBlobs = (name) => [
+		blobsOf(name).config.digest,
+		...blobsOf(name).layers.map((layer) => layer.digest),
+	];
+	for (const name of present) {
+		const image = images.find((item) => item.name === name);
+		stored.set(`${prefix}/${name}@${image.digest}`, manifests[name]);
+		for (const item of allBlobs(name)) holds(`${prefix}/${name}`).add(item);
+	}
+	const reads = [];
+	const mounts = [];
+	const registry = {
+		manifest: (reference) => stored.get(reference),
+		platform: (reference) => ({
+			mediaType: "application/vnd.oci.image.manifest.v1+json",
+			os: "linux",
+			architecture: "amd64",
+			blobs: allBlobs(nameOf(reference)),
+		}),
+		copy(source, _tag, pinned) {
+			const name = nameOf(source);
+			const repository = pinned.split("@")[0];
+			for (const item of allBlobs(name))
+				if (!holds(repository).has(item)) {
+					reads.push(`${name} ${item}`);
+					holds(repository).add(item);
+				}
+			stored.set(pinned, manifests[name]);
+		},
+	};
+	if (mount !== "none")
+		registry.mount = (repository, item, from) => {
+			if (mount === "throws") throw new Error("connection reset");
+			if (mount === "declines" || !holds(from).has(item)) return false;
+			mounts.push(
+				`${from.split("/").at(-1)} -> ${repository.split("/").at(-1)} ${item}`,
+			);
+			holds(repository).add(item);
+			return true;
+		};
+	const plan = {
+		schemaVersion: 1,
+		status: "planned",
+		sourceSha: "a".repeat(40),
+		images,
+	};
+	return { registry, plan, prefix, reads, mounts, blob, stored, images };
+}
+
+const receiptRows = (receipt) => ({
+	status: receipt.status,
+	images: receipt.images.map(({ name, digest, status, reason }) => ({
+		name,
+		digest,
+		status,
+		reason,
+	})),
+});
+
+test("layers a sibling repository already holds are mounted, not read from the source again", async () => {
+	for (const present of [[], ["agent-runtime-claude"]]) {
+		const world = blobRegistry({ present });
+		const receipt = await mirrorImages(
+			world.plan,
+			world.prefix,
+			world.registry,
+		);
+		assert.equal(receipt.status, "passed", String(present));
+		const shared = ["shared-1", "shared-2"].map(world.blob);
+		assert.deepEqual(
+			world.mounts,
+			shared.map(
+				(item) => `agent-runtime-claude -> agent-runtime-codex ${item}`,
+			),
+			String(present),
+		);
+		// The codex copy reads only its own config and layer from the source.
+		assert.deepEqual(
+			world.reads.filter((line) => line.startsWith("agent-runtime-codex ")),
+			["agent-runtime-codex config", "codex"].map(
+				(part) => `agent-runtime-codex ${world.blob(part)}`,
+			),
+			String(present),
+		);
+		// The target ends with the same digests.
+		for (const image of world.images)
+			assert.equal(
+				createHash("sha256")
+					.update(
+						world.stored.get(`${world.prefix}/${image.name}@${image.digest}`),
+					)
+					.digest("hex"),
+				image.digest.slice(7),
+			);
+	}
+});
+
+test("a mount that fails or is declined leaves the copy to read the layer from the source as before", async () => {
+	const before = blobRegistry({ mount: "none" });
+	const expected = receiptRows(
+		await mirrorImages(before.plan, before.prefix, before.registry),
+	);
+	for (const mount of ["declines", "throws"]) {
+		const world = blobRegistry({ mount });
+		const receipt = await mirrorImages(
+			world.plan,
+			world.prefix,
+			world.registry,
+		);
+		assert.deepEqual(receiptRows(receipt), expected, mount);
+		assert.deepEqual(world.reads, before.reads, mount);
+		assert.deepEqual(world.mounts, [], mount);
+	}
+	// A failing copy keeps its error code with or without mounts.
+	for (const mount of ["none", "declines", "mount"]) {
+		const world = blobRegistry({ mount });
+		world.registry.copy = () => {
+			throw new Error("MIRROR_TARGET_DENIED");
+		};
+		const receipt = await mirrorImages(
+			world.plan,
+			world.prefix,
+			world.registry,
+		);
+		assert.deepEqual(
+			receipt.images.map((image) => image.reason),
+			["MIRROR_TARGET_DENIED", "MIRROR_TARGET_DENIED"],
+			mount,
+		);
+	}
+});
+
+test("a cross-repository mount answers the registry's own Bearer challenge and cancels an upload it did not ask for", async () => {
+	const digest = `sha256:${"b".repeat(64)}`;
+	const credentials = { username: "robot", password: "secret-password" };
+	const repository = "registry.example/project/agent/agent-runtime-codex";
+	const from = "registry.example/project/agent/agent-runtime-claude";
+	const fake = (answer) => {
+		const calls = [];
+		const request = async (url, options) => {
+			const target = new URL(url);
+			calls.push({
+				method: options.method ?? "GET",
+				url: target,
+				authorization: options.headers.authorization,
+			});
+			if (target.pathname === "/service/token")
+				return new Response(JSON.stringify({ token: "scoped-token" }), {
+					status: 200,
+				});
+			if (options.method === "DELETE")
+				return new Response(null, { status: 204 });
+			if (options.headers.authorization.startsWith("Basic"))
+				return new Response(null, {
+					status: 401,
+					headers: {
+						"www-authenticate": `Bearer realm="${answer.realm}",service="harbor-registry"`,
+					},
+				});
+			return new Response(null, {
+				status: answer.status,
+				headers: {
+					location: "/v2/project/agent/agent-runtime-codex/blobs/uploads/123",
+				},
+			});
+		};
+		return { calls, request };
+	};
+	const realm = "https://registry.example/service/token";
+	const mounted = fake({ realm, status: 201 });
+	assert.equal(
+		await mountBlob(
+			repository,
+			digest,
+			from,
+			credentials,
+			Number.MAX_SAFE_INTEGER,
+			() => 0,
+			mounted.request,
+		),
+		true,
+	);
+	const [, token, post] = mounted.calls;
+	assert.deepEqual(token.url.searchParams.getAll("scope"), [
+		"repository:project/agent/agent-runtime-codex:pull,push",
+		"repository:project/agent/agent-runtime-claude:pull",
+	]);
+	assert.equal(post.authorization, "Bearer scoped-token");
+	assert.equal(post.url.searchParams.get("mount"), digest);
+	assert.equal(
+		post.url.searchParams.get("from"),
+		"project/agent/agent-runtime-claude",
+	);
+	// 202 opens an upload instead: it is closed and the blob is left to the copy.
+	const declined = fake({ realm, status: 202 });
+	assert.equal(
+		await mountBlob(
+			repository,
+			digest,
+			from,
+			credentials,
+			Number.MAX_SAFE_INTEGER,
+			() => 0,
+			declined.request,
+		),
+		false,
+	);
+	assert.equal(declined.calls.at(-1).method, "DELETE");
+	assert.equal(declined.calls.at(-1).url.host, "registry.example");
+	// A token service on another host never gets the credentials.
+	const elsewhere = fake({
+		realm: "https://tokens.example/token",
+		status: 201,
+	});
+	assert.equal(
+		await mountBlob(
+			repository,
+			digest,
+			from,
+			credentials,
+			Number.MAX_SAFE_INTEGER,
+			() => 0,
+			elsewhere.request,
+		),
+		false,
+	);
+	assert.deepEqual(
+		elsewhere.calls.map((call) => call.url.host),
+		["registry.example"],
+	);
+	// Repositories on different hosts are not mounted.
+	const other = fake({ realm, status: 201 });
+	assert.equal(
+		await mountBlob(
+			repository,
+			digest,
+			"ghcr.io/agoraio-extensions/agent-infra/x",
+			credentials,
+			Number.MAX_SAFE_INTEGER,
+			() => 0,
+			other.request,
+		),
+		false,
+	);
+	assert.deepEqual(other.calls, []);
 });
