@@ -58,7 +58,9 @@
    若 <状态目录>/patrol/retire-launchd.txt 存在且本次巡检退出码为 0，对其中每行的 label 执行
    launchctl bootout gui/$(id -u)/<label> 和 launchctl disable gui/$(id -u)/<label>，再删除该文件。
    读 <状态目录>/patrol/takeover.json，对其中没有 dispatchedAt 和 completedAt 的每一项（键是失效的会话 ID）：
-   用 list_projects 找到 <checkout> 所在的项目，用 create_thread 在该项目新建 worktree 对话，prompt 原样使用该项的 prompt；
+   先运行 node <checkout>/scripts/dev-agents/patrol.mjs --takeover-check <该项的键>，退出码不为 0 就跳过这一项；
+   为 0 时它输出一行 JSON，用 list_projects 找到 <checkout> 所在的项目，用 create_thread 在该项目新建 worktree 对话，
+   prompt 原样使用这行 JSON 的 prompt，不用先前从 takeover.json 读到的 prompt；
    开出后运行 node <checkout>/scripts/dev-agents/patrol.mjs --takeover-done <该项的键> <返回的 threadId 或 clientThreadId>。
    然后结束本轮；输出里的发现已按负责关系通知到各会话，不在本对话处理。
    ```

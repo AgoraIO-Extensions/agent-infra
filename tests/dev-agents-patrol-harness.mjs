@@ -64,6 +64,8 @@ export function fakeDesktop(world) {
 				]),
 			),
 		blocked: () => false,
+		// No rollout to read: the status falls back to `mtimeMs`.
+		turnAt: () => undefined,
 		objective: async () => null,
 		cliPath: () => undefined,
 		freeBytes: () => world.freeBytes ?? 500 * GIB,
