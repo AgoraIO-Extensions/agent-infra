@@ -1488,7 +1488,9 @@ attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、n
    `maintain-ack-4405.yml` 的 `plan-codex-recovery`。首次运行按原 r30、r31 缺失、
    PVC 与候选绑定核验，`runtime-inputs` 用真实时钟生成拟采用的 schema v2 字节和容量。
    原 API 镜像用实际 model binding 计算 readiness 引用。读取目标 Kubernetes Server 版本，
-   用原 Chart 本地渲染得到 API、Worker 两个新 Secret 名。准备运行先在原生步骤日志记录
+   从指纹已核验的 r30 Helm 历史读取 Chart，在私有临时目录还原后本地渲染，
+   得到 API、Worker 两个新 Secret 名。准备记录与正式计划同时绑定该 r30 历史的 UID、
+   资源版本和完整字节摘要。准备运行先在原生步骤日志记录
    关联运行、源码、名称和摘要，再按原具名槽 UID、资源版本和完整 data 做 CAS 并回读，
    将采用字节、values 摘要和确切名称绑定到该 operation 的准备记录。
    使用已确认的 `frozen` 输出中的 `configurationSecrets`。准备响应不明时从
@@ -1497,7 +1499,8 @@ attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、n
 2. 沿原短时权限窗口，仅把 `configurationSecrets` 的两个确切名称加到原维护身份的
    Secret GET `resourceNames`。保留原 Helm 历史读取与其他原权限。再次从冻结所绑定的
    受保护 main 提交派发同一命令，核对原候选、准备运行和日志、容量、配置字节、UID 和有效期，
-   复用已冻结的采用字节并以目标版本重渲染名称。通过 Helm server dry-run 核对确切名称
+   从同一 r30 历史还原 Chart，复用已冻结的采用字节并以目标版本重渲染名称。
+   用还原后的 Chart 执行 Helm server dry-run，核对确切名称
    及计划字节，随后 CAS
    记录 `planned`、`validationRef` 和 r31 渲染指纹。准备阶段的本地渲染只用于派生和核对名称。
 3. 私有供给维护者把计划的 `validationRef` 写入同一 `publicationId` 的原授权供给。原管理员
@@ -1506,7 +1509,8 @@ attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、n
    `executorSource` 和批准引用。采用和状态查询各自核验本次受保护 main 提交，并记录完整 SHA。
 4. 在同一队列派发 `adopt-codex-recovery`。执行器从具名目标恢复计划中的验证字节，
    核对原批准引用、prepared 记录和剩余有效期。复读 r30 清单中的全部现场对象和 r31
-   缺失状态，按原资源版本 CAS 标记采用尝试，并再次复读现场与 prepared。Helm 应用前核对
+   缺失状态，按原资源版本 CAS 标记采用尝试，并再次复读现场与 prepared。
+   采用的 Helm dry-run 和实际 upgrade 使用同一份还原的 r30 Chart。Helm 应用前核对
    渲染指纹，保持迁移和其他 hooks 关闭并保留 release 历史。
 5. r31 回读应匹配计划。逐个 Ready API/Worker Pod 回读模板绑定、采用字节和容量，
    并核对 API readiness 引用。原 PVC UID 一致且回读通过后，沿同一 prepared 记录激活目录。
