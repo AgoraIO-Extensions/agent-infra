@@ -27,6 +27,8 @@ import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
 	ASK_REASONS,
+	codexQueued,
+	consumeWake,
 	ownedAsks,
 	renderNotices,
 	renewLease,
@@ -84,7 +86,22 @@ export function fetchMain(
 ) {
 	for (let attempt = 1; attempt <= attempts; attempt += 1) {
 		try {
-			git("git", ["-C", root, "fetch", "-q", "origin", "main"], { timeout });
+			// Write only origin/main: an empty --refmap keeps configured fetch
+			// mappings (one onto the local main, say) from updating other refs.
+			git(
+				"git",
+				[
+					"-C",
+					root,
+					"fetch",
+					"-q",
+					"--no-tags",
+					"--refmap=",
+					"origin",
+					"+refs/heads/main:refs/remotes/origin/main",
+				],
+				{ timeout },
+			);
 			return true;
 		} catch {
 			if (attempt < attempts) sleep(2_000 * attempt);
@@ -175,38 +192,67 @@ function workflowPathOfRun(runId) {
 	return ghJson(["api", `repos/${REPOSITORY}/actions/runs/${runId}`]).path;
 }
 
-// Fast-forward a clean, detached checkout to the latest main; keep it as is when
-// it is on a branch, dirty, diverged or offline.
+// Refresh a clean checkout that is detached or on the local main: move it to
+// the latest main as a detached HEAD unless HEAD has commits of its own. Codex
+// Desktop switches the checkout to the local main when a conversation is
+// created there; the local main branch itself is never moved. Other branches,
+// local changes and fetch failures are kept, also when they appear during the
+// fetch. git has no conditional checkout, so a git command run in the same
+// checkout during the final second is left to git's own checkout safety.
 export function refreshDetachedCheckout(
 	root,
-	{ fetchTimeout = 12_000, checkoutTimeout = 20_000 } = {},
+	{ fetchTimeout = 12_000, checkoutTimeout = 20_000, git = run } = {},
 ) {
-	try {
-		run("git", ["-C", root, "symbolic-ref", "-q", "HEAD"], { timeout: 5_000 });
-		return;
-	} catch {
-		// Detached HEAD: continue.
-	}
-	try {
+	const call = (args, timeout = 5_000) =>
+		git("git", ["--no-optional-locks", "-C", root, ...args], { timeout });
+	const branch = () => {
+		try {
+			return call(["symbolic-ref", "-q", "HEAD"]);
+		} catch (error) {
+			// Exit code 1 means a detached HEAD; anything else is a failure.
+			if (error?.status === 1) return "detached";
+			throw error;
+		}
+	};
+	// The branch is read on both sides of one status call that reads the
+	// commit and the working tree, so a switch in between is seen. Untracked
+	// files count even when the configuration hides them.
+	const snapshot = () => {
+		const head = branch();
+		const lines = call(
+			["status", "--porcelain=v2", "--branch", "--untracked-files=all"],
+			10_000,
+		).split("\n");
+		const oid = lines
+			.find((line) => line.startsWith("# branch.oid "))
+			?.slice("# branch.oid ".length);
+		if (lines.some((line) => line && !line.startsWith("# "))) return undefined;
 		if (
-			run("git", ["-C", root, "status", "--porcelain"], { timeout: 10_000 }) !==
-			""
+			branch() !== head ||
+			(head !== "detached" && head !== "refs/heads/main")
+		)
+			return undefined;
+		return { head, oid, key: `${head} ${oid}` };
+	};
+	try {
+		const before = snapshot();
+		if (!before) return;
+		if (
+			!fetchMain(root, git, undefined, { attempts: 1, timeout: fetchTimeout })
 		)
 			return;
-		if (
-			!fetchMain(root, run, undefined, { attempts: 1, timeout: fetchTimeout })
-		)
-			return;
-		run(
-			"git",
-			["-C", root, "merge-base", "--is-ancestor", "HEAD", "origin/main"],
-			{ timeout: 5_000 },
-		);
-		run("git", ["-C", root, "checkout", "-q", "--detach", "origin/main"], {
-			timeout: checkoutTimeout,
-		});
+		const target = call([
+			"rev-parse",
+			"--verify",
+			"refs/remotes/origin/main^{commit}",
+		]);
+		if (before.head === "detached" && before.oid === target) return;
+		call(["merge-base", "--is-ancestor", before.oid, target]);
+		// Read again: the branch, the commit or the tree may change during the fetch.
+		if (snapshot()?.key !== before.key) return;
+		call(["checkout", "-q", "--detach", target], checkoutTimeout);
 	} catch {
-		// Keep the current checkout when it is dirty, diverged or offline.
+		// Keep the checkout when it is diverged, offline or the checkout fails.
 	}
 }
 
@@ -254,8 +300,8 @@ function rulesNotice(before, after, files, subjects) {
 }
 
 // refreshRules() keeps a long-running main session on the current rules: at
-// most every 10 minutes it fast-forwards a clean detached checkout (with
-// timeouts that fit the hook's 30 seconds) and names the rule files that
+// most every 10 minutes it refreshes the checkout (see refreshDetachedCheckout,
+// with timeouts that fit the hook's 30 seconds) and names the rule files that
 // changed.
 export function refreshRules(
 	root,
@@ -449,6 +495,7 @@ export async function handle(
 		dir = stateDir(),
 		rules = (root) => refreshRules(root, { dir }),
 		now = new Date(),
+		queued = codexQueued(),
 	} = {},
 ) {
 	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
@@ -490,14 +537,26 @@ export async function handle(
 			: null;
 	}
 	if (event === "UserPromptSubmit" || event === "Stop") {
-		if (event === "Stop" && payload.stop_hook_active) return null;
-		const text = [
-			rules(root),
-			renderNotices(takeNotices(payload.session_id, { dir })),
-			event === "Stop" ? waitingOnUser(payload, { dir }) : "",
-		]
-			.filter(Boolean)
-			.join("\n\n");
+		// A turn has started: consumeWake() decides whether it releases the
+		// session's queued wake-up.
+		if (event === "UserPromptSubmit")
+			consumeWake(payload.session_id, payload.prompt, { dir, now, queued });
+		// A Stop hook asks for another round for its own checks once per turn
+		// (`stop_hook_active` is set in that round), but injects notices that
+		// arrived during the round at every Stop. A Stop with nothing to say
+		// lets the turn end, and takeNotices() marks the session stopped.
+		const repeated = event === "Stop" && payload.stop_hook_active;
+		const rule = repeated ? "" : rules(root);
+		const waiting =
+			event === "Stop" && !repeated ? waitingOnUser(payload, { dir }) : "";
+		const notices = renderNotices(
+			takeNotices(payload.session_id, {
+				dir,
+				now,
+				ending: event === "Stop" && !rule && !waiting,
+			}),
+		);
+		const text = [rule, notices, waiting].filter(Boolean).join("\n\n");
 		if (!text) return null;
 		return event === "Stop"
 			? { decision: "block", reason: text }
