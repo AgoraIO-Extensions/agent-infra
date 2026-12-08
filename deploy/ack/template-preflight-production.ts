@@ -183,6 +183,7 @@ export async function runProtectedTemplateRuntime(input: {
 	job: RuntimeBinding;
 	serviceToken: string;
 	relayCredential: string;
+	setStage?(stage: string): void;
 	startForward(): Promise<void>;
 	preserveOriginalReceiver(): void;
 	checkReceiver(): void;
@@ -212,6 +213,7 @@ export async function runProtectedTemplateRuntime(input: {
 	const { runTemplatePreflightRuntime } = await import("./template-model-preflight-runner.mts");
 	await runTemplatePreflightRuntime(generatedJob, false, {
 		signingKey: privateKey,
+		setStage: input.setStage,
 		async startForward(uid) {
 			assert(uid === podUid, "PREFLIGHT_POD_IDENTITY_DRIFT");
 			await input.startForward();
@@ -247,6 +249,7 @@ export async function runProtectedTemplateRuntime(input: {
 						grantId: deniedClaims.grantId, requestDigest: deniedClaims.requestDigest },
 					keyDelivery: { relayKey: `isolated-denial-test-${randomUUID()}` },
 				}) };
+			input.setStage?.("runtime-receiver-probe");
 			input.checkReceiver();
 			input.preserveOriginalReceiver();
 			const { store, tuple, reservationRef } = measurement;
@@ -261,6 +264,7 @@ export async function runProtectedTemplateRuntime(input: {
 			const denialSha256 = await requireForeignRuntimeGrantDenied(job.runtimeBaseUrl, serviceToken, deniedBody);
 			input.checkReceiver();
 			await store.recordReceiverDenial(tuple, reservationRef, deniedId, denialSha256);
+			input.setStage?.("runtime-submit");
 			return submit({
 				operationId: request.executionId, requestDigest: claims.requestDigest, validationSessionId: request.conversationId,
 				probeOperationId: deniedId,
