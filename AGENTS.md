@@ -48,9 +48,11 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 | --- | --- |
 | `implementer` | 主 Issue 正文已有可验证的 `AC-N`，需要写代码并开 PR |
 | `reviewer` | PR 已开出，需要独立评审、处理 PR-Agent 讨论并按[工作流 Spec §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入 |
-| `releaser` | 预览槽位部署；Daily 验收会话的每日生产发版，或写明原因的紧急修复生产发版。部署写操作只由它执行 |
+| `releaser` | agent-infra 预览部署、Daily 生产发版或紧急修复发版；负责私有 helm 仓库 PR |
 | `verifier` | 需要在真实环境按现场 AC 取证：Daily 验收会话的每日一轮，或未关闭的现场 Issue（交付物是现场操作，或为下游取证而保持开放） |
 
+- agent-infra 部署写操作只由发布 Agent 执行。Agents Anywhere 的 HCI 部署职责见
+  [工程 Spec §21.2.2](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
 - 现场 AC 不阻塞 Issue 关闭和依赖，由 Daily 验收会话每天集中验证，见[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
 - 派单显式传 `agent_type`，`fork_turns` 用 `none`；消息只写 Issue 或 PR 链接和要执行的 skill，其余由 Agent 自己读取。
   Daily 验收会话派 verifier 时另写本轮要验的 AC 编号和环境；做生产冒烟时写「生产 accept 冒烟」，不带 Issue。它派 releaser 做生产发版时

@@ -144,6 +144,8 @@ Host readiness 不调用模型或工具。custom 业务使用工程 Spec
 固定 Driver Registry 决定 RuntimeHost 内可运行的 Driver。可被 Worker 派发的执行目标按
 [工程 Spec §9.2.3](SPEC-agent-infra-M1-engineering-architecture.md#923-外部服务接入契约)登记；
 托管实例通过就绪验证后发布当前绑定，外接实例通过声明能力的 Adapter 接入。
+平台通过该接口消费外接能力，供应方负责实例部署。Agents Anywhere 的 HCI 部署职责见
+[工程 Spec §21.2.2](SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
 Worker 认领同一 Execution 的 outbox，在投递前重验目标、实例版本和使用者。RuntimeHost 接入继续验签 Execution Grant；
 经外部服务 API 接入时，由受信 Adapter 在平台执行边界核验绑定并以当前授权主体调用供应方，供应方独立校验设备及 Runtime 归属。
 外部会话与任务引用按供应方实例隔离，同名设备或重连的旧进程不能替换已有绑定。
