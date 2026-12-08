@@ -637,7 +637,9 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
 - **回执**：Agent 卷回收采用上述专用回执。常规部署运行把 Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
-  diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。基准同步的公开回执另列变化文件的相对路径、
+  diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。步骤失败时，回执的该步骤记录、Summary 与 run
+  日志另列该步骤输出中的错误码：只取形如 `ABC_DEF` 的大写 token，不取其后文本，按出现顺序最多 3 个，没有时为
+  `none`；预览写入的结果行沿用同一规则。基准同步的公开回执另列变化文件的相对路径、
   SHA-256 与字节回读结论。日志 Secret 位于执行器专用的日志 namespace，部署凭据保存在独立 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
   `status`、`diff`、`verify` 继续只读。
 

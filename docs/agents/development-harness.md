@@ -216,5 +216,5 @@ namespace 与 PVC 只列出，删除需要人确认，生产与预览 namespace 
 
 PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试时，在对应提交使用
 `PROPERTY_SEED=<seed> node scripts/gate-properties.mjs full`。也可以用 `node tests/properties/run.mjs <样本文件>` 回放失败输入。
-用 `node deploy/release/queue-status.mjs <Actions运行编号>` 回读目标队列和候选；用 `--target <production|p1>` 查看目标为何没有推进：在跑与排队的写入、最近一次写入（accept 只核对已部署的版本，不算写入）、最近一次失败的 job、步骤和错误码、最近一次成功 deploy 的 Release Receipt 记下的版本与源提交（生产读 apply 回执 artifact，预览槽位读写入 job 日志末尾的回读结果；读不到时写明原因）、镜像同步状态，以及上次成功部署后合入的 PR。发布门禁见
+用 `node deploy/release/queue-status.mjs <Actions运行编号>` 回读目标队列和候选；用 `--target <production|p1>` 查看目标为何没有推进：在跑与排队的写入、最近一次写入（accept 只核对已部署的版本，不算写入）、最近一次失败的 job、步骤和错误码（含该步骤输出中的错误码）、最近一次成功 deploy 的 Release Receipt 记下的版本与源提交（生产读 apply 回执 artifact，预览槽位读写入 job 日志末尾的回读结果；读不到时写明原因）、镜像同步状态，以及上次成功部署后合入的 PR。发布门禁见
 [工作流 Spec §10](../architecture/SPEC-ai-native-development-workflow.md)。

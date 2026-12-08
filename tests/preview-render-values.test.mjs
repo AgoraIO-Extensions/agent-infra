@@ -263,6 +263,44 @@ test("render keeps an unscoped p1 installation on the original shared pull prefi
 	);
 });
 
+test("the cache group limit follows the lane's retained template releases", async (t) => {
+	const f = fixture(t, "p1");
+	delete f.release.source.previewSlot;
+	const worker = join(f.root, ".secrets/p1/config/worker/configuration.mjs");
+	writeFileSync(
+		worker,
+		readFileSync(worker, "utf8").replace(
+			/^const templateModelBindings=(\[.*\]);$/mu,
+			(_, bindings) =>
+				"const templateModelBindings=" +
+				JSON.stringify([
+					...JSON.parse(bindings),
+					...templateIds.map((templateId) => ({
+						templateId,
+						imageRepository:
+							f.lane.images.pullPrefix + "/agent-runtime-" + templateId,
+						imageDigest: "sha256:" + "c".repeat(64),
+					})),
+				]) +
+				";",
+		),
+	);
+	await assert.rejects(renderPreviewValues(f.slot, f.release, chart), {
+		message: "PREVIEW_RENDER_CACHE_LIMIT: 8 groups exceed the limit 4",
+	});
+	f.setLane({
+		...f.lane,
+		images: {
+			...f.lane.images,
+			retainedTemplateReleases: [
+				"releases/templates/" + "c".repeat(40) + ".json",
+			],
+		},
+	});
+	const result = await renderPreviewValues(f.slot, f.release, chart);
+	assert.equal(result.values.imageCaches.groups.length, 8);
+});
+
 test("ordinary Web rendering does not require a private Skill delivery image literal", async (t) => {
 	const f = fixture(t, "p2");
 	const worker = join(f.root, ".secrets/p2/config/worker/configuration.mjs");

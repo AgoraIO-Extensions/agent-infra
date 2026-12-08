@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parseAllDocuments } from "yaml";
+import { previewStepErrorCodes } from "../deploy/ack/preview-deploy.ts";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
 import { runPreviewNetworkPolicy } from "../deploy/ack/preview-networkpolicy.ts";
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
@@ -921,3 +922,42 @@ for (const firstExit of [0, 1]) {
 		);
 	});
 }
+
+test("a failed model preflight keeps only its output error codes for the public result", (t) => {
+	const work = mkdtempSync(join(tmpdir(), "preview-template-codes-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	mkdirSync(join(work, "deploy/ack"), { recursive: true });
+	writeFileSync(
+		join(work, "deploy/ack/template-model-preflight.mjs"),
+		[
+			'process.stderr.write("TEMPLATE_PREFLIGHT_MODEL_TIMEOUT model.internal.example:443 token=sk-FAKE\\n");',
+			"process.exitCode = 1;",
+		].join("\n"),
+	);
+	const file = join(work, "codex.json");
+	writeFileSync(
+		file,
+		JSON.stringify({
+			templateId: "codex",
+			outputDirectory: join(work, "codex"),
+		}),
+	);
+	assert.throws(
+		() =>
+			measurePreparedPreviewJobs({
+				prepared: [file],
+				stage: work,
+				workspace: work,
+				env: process.env,
+				attempts: 1,
+				check() {},
+			}),
+		(error) => {
+			assert.equal(error.message, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
+			assert.deepEqual(previewStepErrorCodes(error), [
+				"TEMPLATE_PREFLIGHT_MODEL_TIMEOUT",
+			]);
+			return true;
+		},
+	);
+});

@@ -983,6 +983,13 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
   身份、容器与安全字段仍精确校验。既有 Pod 不受创建
   策略影响。缓存准备不赋予产品 Worker 集群级权限，不改变会话、持久卷、凭据或 reserve 归属。
   发布计划及部署运维身份边界见[开发工作流 §10.1](SPEC-ai-native-development-workflow.md#101-ack-镜像缓存部署)。
+- Helm 渲染为每个获准的标准模板 digest 建一组 Session 组合缓存（`imageCaches.groups`），与 Worker 镜像配对。
+  组数上限来自该环境 lane 的模板保留声明 `images.retainedTemplateReleases`：四个标准模板乘以当前发布与所列保留
+  发布的个数之和。保留发布每追加或移出一个，上限随之增减四组，chart schema 不为组数设常量。该上限本身不限制组数
+  增长，组数及缓存成本由保留发布的退休规则控制。生产与预览的渲染入口在 Helm 渲染前核对组数，超出时报错并给出
+  当前组数与上限，不截断或丢弃保留消费者。Worker 绑定须属于当前或保留发布，仍由部署前的标准模板 Registry 准入
+  逐项核对（[§6.3.1](#631-私有标准模板镜像准入)）；`retainedGroups`、`extraImages` 的条目上限与运维预热每份计划
+  48 组的对象预算各自独立，不受此上限影响。
 - 平台会话的工作区独立归属于会话，存储形态见 [§10.1.1](#1011-session-owned-sandbox-权威与资源绑定)。Runtime 内的文件与进程防护继续有效，不能以 Pod 分离代替必要负向验证。
 
 Owner 不能修改 CPU、内存、副本数和存储规格。资源规格由平台按 Agent 类型选择预设 Profile，Web 审批页展示该配置；API 创建复用相同规格选择，不增加审批。

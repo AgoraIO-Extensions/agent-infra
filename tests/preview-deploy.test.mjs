@@ -20,6 +20,8 @@ import {
 	networkPolicyEnvironment,
 	openPreviewLog,
 	previewCommand,
+	previewFailureCode,
+	previewStepErrorCodes,
 	savePreviewLog,
 	writeRelease,
 } from "../deploy/ack/preview-deploy.ts";
@@ -45,6 +47,52 @@ function fixture(t) {
 	};
 	return { dir, repository, env, event };
 }
+
+test("a preview failure prints only its code and its child-process output error codes", () => {
+	const failed = Object.assign(
+		new Error(
+			"Command failed: helm --kubeconfig /tmp/k upgrade --install agent-infra /chart",
+		),
+		{
+			status: 1,
+			stdout: "",
+			stderr:
+				"Error: UPGRADE FAILED: PREVIEW_CHART_HOST_INVALID on preview.internal.example 10.1.2.3 password=SECRET_X",
+		},
+	);
+	assert.equal(previewFailureCode(failed), "PREVIEW_DEPLOYMENT_FAILED");
+	assert.deepEqual(previewStepErrorCodes(failed), [
+		"PREVIEW_CHART_HOST_INVALID",
+	]);
+	assert.deepEqual(
+		previewStepErrorCodes(
+			Object.assign(new Error("Command failed"), {
+				status: 1,
+				stdout: null,
+				stderr: null,
+			}),
+		),
+		[],
+	);
+	assert.equal(
+		previewStepErrorCodes(new Error("PREVIEW_HELM_TARGET_CHANGED")),
+		undefined,
+	);
+	assert.equal(
+		previewFailureCode(
+			new Error("PREVIEW_RENDER_CACHE_LIMIT: 9 groups exceed the limit 8"),
+		),
+		"PREVIEW_RENDER_CACHE_LIMIT",
+	);
+	assert.equal(
+		previewFailureCode(new Error("PREVIEW_HELM_TARGET_CHANGED")),
+		"PREVIEW_HELM_TARGET_CHANGED",
+	);
+	assert.equal(
+		previewFailureCode(new Error("PREVIEW_X detail")),
+		"PREVIEW_DEPLOYMENT_FAILED",
+	);
+});
 
 test("only the protected workflow and exact slot confirmation can select destroy", (t) => {
 	const { env, event } = fixture(t);

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { completeListing, github } from "./pr-gate-receipt.mjs";
 import { previewArtifactReader } from "./preview-artifact.ts";
+import { loggedStepErrorCodes } from "../ack/step-error-codes.ts";
 
 export function queueState(run, reasons = []) {
 	if (["queued", "pending", "requested"].includes(run.status)) return "queued";
@@ -70,7 +71,7 @@ export function errorCodes(text = "") {
 	for (const raw of String(text).split("\n")) {
 		if (raw.includes("\u001b[36;1m")) continue;
 		const line = raw.replace(/^\S+Z\s/, "");
-		if (/^\s+[A-Z][A-Z0-9_]*:\s/.test(line) || /throw new Error|\$\{|\[\[|=~/.test(line)) continue;
+		if (/^\s+[A-Z][A-Z0-9_]*:\s/.test(line) || /throw new Error|\$\{|\[\[|=~|\berror codes: /.test(line)) continue;
 		codes.push(...(line.match(ERROR_CODE) ?? []));
 	}
 	return [...new Set(codes)];
@@ -95,15 +96,19 @@ function failureDetail(run, api, logs) {
 	const pages = api(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
 	const jobs = pages.flatMap((page) => page.jobs);
 	const job = jobs.find((item) => item.conclusion === "failure");
-	if (!job) return { job: null, step: null, codes: [] };
+	if (!job) return { job: null, step: null, codes: [], stepCodes: null };
 	const step = job.steps?.find((item) => item.conclusion === "failure")?.name ?? null;
 	let codes = [];
+	let stepCodes = null;
 	try {
-		codes = errorCodes(logs(job.id));
+		const log = logs(job.id);
+		codes = errorCodes(log);
+		stepCodes = loggedStepErrorCodes(String(log ?? "")) ?? null;
 	} catch {
 		codes = [];
+		stepCodes = null;
 	}
-	return { job: job.name, step, codes, url: job.html_url };
+	return { job: job.name, step, codes, stepCodes, url: job.html_url };
 }
 
 function publication(api) {
@@ -219,7 +224,7 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 		failure = { run: last.id, ...failureDetail(last, api, logs) };
 		add(
 			"chain-failed",
-			`最近一次写入 ${last.id} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}。`,
+			`最近一次写入 ${last.id} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}${failure.stepCodes ? `，步骤错误码 ${failure.stepCodes.join("、") || "none"}` : ""}。`,
 			"releaser",
 			`登记 \`state.mjs blocker open deploy-${target}\`，按错误码修复部署链后再部署；不要反复重跑。`,
 		);

@@ -19,6 +19,7 @@ import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentV
 import { openDatabasePortForward } from "./database-port-forward.ts";
 import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
 import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
+import { stepErrorCodes, stepErrorCodesText } from "./step-error-codes.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
@@ -44,7 +45,7 @@ export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
 type RetirementReference = { run: number; attempt: number; artifact: number; digest: string };
 export type Inputs = { agentVolumePlan?: RetirementReference; retirementPlan?: RetirementReference; retirementTarget?: "opencode" | "pi"; command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number }; publicationPrepare?: true; publicationForward?: true };
-export type Step = { name: string; exitCode: number; seconds: number };
+export type Step = { name: string; exitCode: number; seconds: number; errorCodes?: string[] };
 export type MigrationState = { pending: number; databaseAhead: boolean } | { unreadable: true };
 export type ImageCheck = {
 	passed: boolean;
@@ -495,7 +496,8 @@ export function summaryMarkdown(receipt: Receipt): string {
 			lines.push(`| Session recovery readback | ${restored === undefined ? "unconfirmed" : restored ? "restored" : "different revision"} |`);
 	}
 	for (const entry of receipt.history ?? []) lines.push(`| Revision ${entry.revision} | ${entry.status} ${entry.updated} |`);
-	for (const step of receipt.steps) lines.push(`| Step ${step.name} | exit ${step.exitCode}, ${step.seconds}s |`);
+	for (const step of receipt.steps)
+		lines.push(`| Step ${step.name} | exit ${step.exitCode}, ${step.seconds}s${step.exitCode !== 0 && step.errorCodes ? `; ${stepErrorCodesText(step.errorCodes)}` : ""} |`);
 	if (receipt.command === "rollback" && receipt.phase === "apply" && receipt.passed)
 		lines.push(`| Next | revert the deployment repository commits made after revision ${receipt.revisionAfter ?? "unknown"}, then run diff |`);
 	if (receipt.recovery) {
@@ -582,8 +584,9 @@ function openStep(context: Context, name: string, args: string[]) {
 			rmSync(imageCheck);
 		}
 		const seconds = Math.round((Date.now() - started) / 1000);
-		context.receipt.steps.push({ name, exitCode, seconds });
-		console.log(`${name}: exit ${exitCode} after ${seconds}s`);
+		const errorCodes = exitCode === 0 ? [] : stepErrorCodes(output);
+		context.receipt.steps.push({ name, exitCode, seconds, errorCodes });
+		console.log(`${name}: exit ${exitCode} after ${seconds}s${exitCode === 0 ? "" : `; ${stepErrorCodesText(errorCodes)}`}`);
 		return { exitCode, output, images };
 	};
 	const input = ["gate", "diff", "deploy", "preflight", "preflight-retained"].includes(args[0]!) ?
