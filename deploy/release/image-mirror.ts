@@ -65,6 +65,10 @@ export const mirrorSourceReadTimeoutMs = 60_000;
 export const mirrorSourceReadAttempts = 2;
 const mirrorAuthTimeoutMs = 5 * 60_000;
 export const mirrorBudgetMs = 75 * 60_000;
+/** Cross-repository mounts take at most this much of a run, so a slow or failing registry leaves the copies their time. */
+export const mirrorMountBudgetMs = 2 * 60_000;
+/** Mounting stops for the run after this many declined mounts in a row. */
+export const mirrorMountDeclines = 3;
 
 function validateCompletedRun(run: any, id: string, attempt: string) {
 	assert(/^\d+$/u.test(id) && /^\d+$/u.test(attempt), "MIRROR_RUN_INVALID");
@@ -304,16 +308,30 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 		for (const digest of manifestBlobs(manifest)) if (!held.has(digest)) held.set(digest, repository);
 	};
 	// Shared blobs come from a sibling repository instead of the source; whatever is not mounted the copy reads as before.
+	// Mounting only saves source reads, so it gets a small share of the run: at most mirrorMountBudgetMs in total, and it
+	// stops for the rest of the run at the first error (a registry that times out or refuses mounts) or after
+	// mirrorMountDeclines declines in a row, leaving the copies the time they had before.
+	let mountSpent = 0;
+	let declined = 0;
+	let mounting = Boolean(registry.mount);
 	async function mountShared(blobs: string[] | undefined, repository: string) {
-		if (!registry.mount) return;
 		for (const digest of blobs ?? []) {
+			if (!mounting || !registry.mount) return;
 			const from = held.get(digest);
-			if (!from || from === repository || now() >= deadline) continue;
+			if (!from || from === repository) continue;
+			const begin = now();
+			const limit = Math.min(deadline, begin + mirrorMountBudgetMs - mountSpent);
+			if (limit <= begin) { mounting = false; return; }
 			try {
-				await registry.mount(repository, digest, from, deadline);
+				const mounted = await registry.mount(repository, digest, from, limit);
+				declined = mounted ? 0 : declined + 1;
+				if (declined >= mirrorMountDeclines) mounting = false;
 			} catch {
-				// The copy reads this blob from the source.
+				mounting = false;
+			} finally {
+				mountSpent += now() - begin;
 			}
+			if (mountSpent >= mirrorMountBudgetMs || now() >= limit) mounting = false;
 		}
 	}
 	async function mirrorImage(image: MirrorImage): Promise<MirrorResult> {
@@ -529,7 +547,9 @@ export async function mountBlob(repository: string, digest: string, from: string
 		// The registry opened an upload instead of mounting; close it so it does not linger.
 		const location = response.headers.get("location");
 		const upload = location ? new URL(location, `https://${host}`) : undefined;
-		if (upload?.protocol === "https:" && upload.host === host)
+		// Only this repository's own upload session is closed.
+		if (upload?.protocol === "https:" && upload.host === host && upload.pathname.startsWith(`/v2/${name}/blobs/uploads/`) &&
+			!upload.pathname.slice(`/v2/${name}/blobs/uploads/`.length).includes("/"))
 			await request(upload, { method: "DELETE", headers: { authorization }, redirect: "error", signal: signal() }).catch(() => undefined);
 		return false;
 	}
