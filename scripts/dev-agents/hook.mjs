@@ -5,7 +5,15 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	fstatSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	readSync,
+	writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -22,7 +30,6 @@ import {
 	codexQueued,
 	consumeWake,
 	ownedAsks,
-	readTail,
 	renderNotices,
 	stateDir,
 	takeNotices,
@@ -333,54 +340,91 @@ export function asksUser(text) {
 // Codex's question tool shows the question in the thread itself, so a turn
 // that called it is not waiting silently.
 const QUESTION_TOOL = /^request_user_input/;
-const TRANSCRIPT_WINDOWS = [4, 16, 64, 256].map((mib) => mib * 1024 * 1024);
+const SCAN_CHUNK_BYTES = 1024 * 1024;
+// Turn starts and question calls are short lines; a longer line (a large tool
+// output) is skipped unread, so the scan holds at most this much of a line.
+const SCAN_LINE_BYTES = 4 * 1024 * 1024;
+
+// linesBackward() yields the lines of a file from its end to its start,
+// reading fixed-size chunks, so memory stays bounded however large the file
+// is. A line longer than `maxLine` comes back as null.
+export function* linesBackward(
+	path,
+	{ chunk = SCAN_CHUNK_BYTES, maxLine = SCAN_LINE_BYTES } = {},
+) {
+	const fd = openSync(path, "r");
+	try {
+		const size = fstatSync(fd).size;
+		let position = size;
+		// The end of a line whose start lies in an earlier chunk.
+		let carry = Buffer.alloc(0);
+		let oversize = false;
+		while (position > 0) {
+			const length = Math.min(chunk, position);
+			position -= length;
+			const buffer = Buffer.alloc(length);
+			readSync(fd, buffer, 0, length, position);
+			let end = length;
+			while (end > 0) {
+				const index = buffer.lastIndexOf(0x0a, end - 1);
+				if (index === -1) break;
+				const piece = buffer.subarray(index + 1, end);
+				yield oversize || carry.length + piece.length > maxLine
+					? null
+					: Buffer.concat([piece, carry]).toString("utf8");
+				carry = Buffer.alloc(0);
+				oversize = false;
+				end = index;
+			}
+			if (oversize) continue;
+			carry = Buffer.concat([buffer.subarray(0, end), carry]);
+			if (carry.length > maxLine) {
+				oversize = true;
+				carry = Buffer.alloc(0);
+			}
+		}
+		if (size > 0) yield oversize ? null : carry.toString("utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
 
 // askedInTurn() tells whether the turn that is stopping called the question
-// tool. It reads the transcript backwards to the start of that turn; without a
-// readable transcript it answers no, so the reminder stays.
-export function askedInTurn(
-	payload,
-	{ size = (file) => statSync(file).size } = {},
-) {
+// tool. It reads the transcript backwards to the start of that turn, however
+// far back that is; without a readable transcript, or when the file starts
+// before any start of this turn is found, it answers no, so the reminder
+// stays.
+export function askedInTurn(payload, { lines = linesBackward } = {}) {
 	const path = payload?.transcript_path;
 	if (typeof path !== "string" || !path.endsWith(".jsonl")) return false;
-	let total;
 	try {
-		total = size(path);
-	} catch {
-		return false;
-	}
-	// Read back from the end in growing windows until this turn's start is in
-	// view, so a turn that wrote a lot after its question is still read whole.
-	for (const bytes of TRANSCRIPT_WINDOWS) {
-		let lines;
-		try {
-			lines = readTail(path, bytes).split("\n");
-		} catch {
-			return false;
-		}
-		const whole = total <= bytes;
-		// The first line of a partial window may be cut; it is skipped.
-		for (let index = lines.length - 1; index >= (whole ? 0 : 1); index -= 1) {
-			if (!lines[index]) continue;
+		for (const line of lines(path)) {
+			// Only these two kinds of line matter; inside a JSON string a quote
+			// is escaped, so tool output cannot match.
+			if (
+				!line ||
+				!(line.includes('"task_started"') || line.includes('"function_call"'))
+			)
+				continue;
 			let item;
 			try {
-				item = JSON.parse(lines[index]);
+				item = JSON.parse(line);
 			} catch {
 				continue;
 			}
 			const body = item?.payload ?? {};
 			if (body.type === "function_call" && QUESTION_TOOL.test(body.name ?? ""))
 				return true;
-			if (body.type === "task_started") {
-				if (!payload.turn_id || body.turn_id === payload.turn_id) return false;
-			}
+			if (
+				body.type === "task_started" &&
+				(!payload.turn_id || body.turn_id === payload.turn_id)
+			)
+				return false;
 		}
-		if (whole) return false;
+	} catch {
+		return false;
 	}
-	// The turn's start lies beyond the largest window: whether it asked cannot
-	// be told, so no reminder is given.
-	return true;
+	return false;
 }
 
 // waitingOnUser() catches a main session that stops to wait for the user
