@@ -125,15 +125,24 @@ const clause = (text) => String(text).replace(/。$/, "");
 
 // pullFinding() is the one finding for an open Agent PR: how it stands against
 // its base, whether it is superseded or its owner is lost, and, while a
-// `pr-<n>` blocker waits on it, what its diagnosis says. Every item goes to the
-// owning session of the PR's primary Issue and none to the user (ADR-0062);
-// items GitHub still has to settle go nowhere.
-function pullFinding(pull, context, now, { blocker, diagnosis } = {}) {
+// `pr-<n>` blocker waits on it, what its diagnosis says. How it stands against
+// its base comes from the detailed diagnosis when one was read; the list
+// snapshot only finds the candidates. Every item goes to the owning session of
+// the PR's primary Issue and none to the user (ADR-0062); items GitHub still
+// has to settle go nowhere. A PR whose primary Issue is closed gets no notice:
+// closed Issues take part in no notice.
+function pullFinding(pull, context, now, { blocker, detail } = {}) {
 	if (!agentPull(pull)) return null;
+	const numbers = extractPrimaryIssueNumbers(pull.body);
+	const issue = numbers.length === 1 ? numbers[0] : null;
+	if (issue && context.issueOpen(issue) === false) return null;
 	const problems = [];
 	const add = (kind, text, next) => problems.push({ kind, text, next });
 	const idle = Math.floor(hoursSince(pull.updatedAt, now));
-	for (const item of branchBlockers(pull, pull.behindBy)) {
+	const branch = detail
+		? detail.blockers.filter((item) => BRANCH_KINDS.has(item.kind))
+		: branchBlockers(pull, pull.behindBy);
+	for (const item of branch) {
 		if (item.owner === "github") continue;
 		if (item.kind === "draft") {
 			if (idle >= STALE_DRAFT_HOURS)
@@ -149,7 +158,7 @@ function pullFinding(pull, context, now, { blocker, diagnosis } = {}) {
 		// lazily, so a PR can flip between them without anything changing.
 		add("base", clause(item.detail), `实现 Agent ${clause(item.next)}`);
 	}
-	for (const item of diagnosis?.blockers ?? []) {
+	for (const item of blocker ? (detail?.blockers ?? []) : []) {
 		if (BRANCH_KINDS.has(item.kind) || item.owner === "github") continue;
 		add(
 			item.kind,
@@ -170,8 +179,6 @@ function pullFinding(pull, context, now, { blocker, diagnosis } = {}) {
 			`正文或评论写明已被 #${replacement} 替代，但仍未关闭`,
 			"确认替代关系后关闭本 PR",
 		);
-	const numbers = extractPrimaryIssueNumbers(pull.body);
-	const issue = numbers.length === 1 ? numbers[0] : null;
 	const session =
 		(issue && context.owners[issue]?.session) ||
 		extractAgentSessionId(pull.body) ||
@@ -417,8 +424,17 @@ function blockerFinding(record, context, now) {
 			(item) => item.owner !== "github",
 		);
 		if (actionable.length === 0) return null;
-		// Not in the open PR list (for example more than 100 open PRs), so the
-		// diagnosis alone goes to the waiting sessions under the PR's key.
+		// Not in the open PR list (for example more than 100 open PRs) or no
+		// Agent PR, so the diagnosis alone goes under the PR's key: to the
+		// owner of its primary Issue, to nobody when that Issue is closed, and
+		// to the waiting sessions when it names no primary Issue or its owner
+		// cannot be reached.
+		const primary = extractPrimaryIssueNumbers(result.body ?? "");
+		const issue = primary.length === 1 ? primary[0] : null;
+		if (issue && context.issueOpen(issue) === false) return null;
+		const owner = issue ? context.owners[issue]?.session : null;
+		const reachable =
+			owner && ["active", "idle"].includes(context.sessionStatus(owner));
 		return {
 			key,
 			state: withExpiry(actionable.map((item) => item.kind)),
@@ -432,7 +448,7 @@ function blockerFinding(record, context, now) {
 				],
 				actionable.map((item) => clause(item.next)),
 			),
-			sessions,
+			sessions: reachable ? [owner] : sessions,
 			// Only a registered person's task goes to the user (ADR-0062); the
 			// waiting session registers one when a step needs the user.
 			human: false,
@@ -640,14 +656,18 @@ export function evaluate(snapshot, now = new Date()) {
 				unsettled.push(`pr-${pull.number}`);
 				continue;
 			}
-			let diagnosis = null;
+			// A PR a `pr-<n>` blocker waits on is read in detail, and the detailed
+			// diagnosis is what its finding says; the list snapshot is only how
+			// the PR was found.
+			let detail = null;
+			let waiting = blocker;
 			if (blocker)
 				try {
-					diagnosis = context.pullDiagnosis(pull.number);
-					const resolved = pullResolution(diagnosis);
+					detail = context.pullDiagnosis(pull.number);
+					const resolved = pullResolution(detail);
 					if (resolved) {
 						resolutions.push({ key: blocker.key, conclusion: resolved });
-						diagnosis = null;
+						waiting = undefined;
 					}
 				} catch (error) {
 					// Without the diagnosis the finding is incomplete; skip it this
@@ -659,9 +679,15 @@ export function evaluate(snapshot, now = new Date()) {
 					);
 					continue;
 				}
+			if (
+				detail?.blockers.some((item) => item.kind === "mergeability-unknown")
+			) {
+				unsettled.push(`pr-${pull.number}`);
+				continue;
+			}
 			const finding = pullFinding(pull, context, now, {
-				blocker: diagnosis ? blocker : undefined,
-				diagnosis,
+				blocker: waiting,
+				detail,
 			});
 			if (finding) findings.push(finding);
 		}
@@ -773,6 +799,19 @@ const scopeOf = (key) =>
 							? "blocked"
 							: key;
 
+// mergedPullState() is the state a PR's one finding has when it reports what
+// the old PR scan (`scan`) and the old blocker diagnosis (`diagnosis`) had
+// each delivered.
+export function mergedPullState(scan, diagnosis) {
+	const kinds = new Set();
+	for (const state of [scan, diagnosis])
+		for (const kind of String(state ?? "")
+			.split(",")
+			.filter(Boolean))
+			kinds.add(kind === "conflict" || kind === "behind" ? "base" : kind);
+	return [...kinds].sort().join(",");
+}
+
 // deliver() sends each (channel, key, state) once. Sessions get a notice in
 // local state; human items are batched into one message through `notify`.
 // Entries for findings that disappeared are forgotten, but only for scopes
@@ -786,12 +825,13 @@ export function deliver(
 	const sentPath = join(folder, "sent.json");
 	const sent = readJson(sentPath, {});
 	// A PR blocker used to have its own finding; what was delivered under it
-	// counts for the PR's one finding.
+	// and under the PR scan counts for the PR's one finding, in its terms: the
+	// diagnosis' conflict and behind are the finding's `base`.
 	for (const id of Object.keys(sent)) {
 		const match = /^(.*)\|blocker-(pr-\d+)$/.exec(id);
 		if (!match) continue;
 		const merged = `${match[1]}|${match[2]}`;
-		if (!(merged in sent)) sent[merged] = sent[id];
+		sent[merged] = mergedPullState(sent[merged], sent[id]);
 		delete sent[id];
 	}
 	const seen = new Set();
