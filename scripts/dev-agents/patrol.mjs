@@ -375,7 +375,8 @@ function askFinding(record, ask, now) {
 	const reminders = Math.floor(hours / EXTERNAL_REMINDER_HOURS);
 	// The request with its Issues and why only a person can act, then the
 	// recommended answer and what happens if it is not done, then the key the
-	// task is registered under (ADR-0064).
+	// task is registered under and how to answer it from any session
+	// (ADR-0064).
 	const context = own
 		? ASK_REASONS[ask.reason]
 		: reminders === 0
@@ -385,7 +386,7 @@ function askFinding(record, ask, now) {
 	return {
 		key: `ask-${record.key}`,
 		state: own ? "user" : `external:${reminders}`,
-		text: `${own ? "需要你" : `需要外部方 ${ask.who}`}：${ask.action}（${list}；${context}）。推荐：${clause(ask.recommend)}。不做会怎样：${clause(ask.ifNot)}。可回退：${ask.reversible ? "是" : "否"}；${deadline}。key：${record.key}。`,
+		text: `${own ? "需要你" : `需要外部方 ${ask.who}`}：${ask.action}（${list}；${context}）。推荐：${clause(ask.recommend)}。不做会怎样：${clause(ask.ifNot)}。可回退：${ask.reversible ? "是" : "否"}；${deadline}。key：${record.key}。答复方式：在任意会话说出答复，由该会话执行 \`node scripts/dev-agents/state.mjs answer ${record.key} "<答复>" --from user\`。`,
 		sessions: [],
 		human: true,
 	};
