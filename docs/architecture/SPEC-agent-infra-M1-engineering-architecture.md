@@ -952,6 +952,7 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
 - 新建标准模板 Agent 的 Agent 级 Workload 在 `/workspace` 使用 `emptyDir`，不创建 `<agent>-data` PVC。Desired 与 Applied 以 `persistentVolume: null` 记录该形态。候选健康与 signed readiness 维持原契约。custom 单镜像、`self-managed` 与多服务形态继续沿用各自的持久卷。
 - 现存标准模板 Agent 保持已冻结的工作区形态。只有逐 Agent 正式 `restart_agent` 的管理 CAS 推进 lifecycle 修订时，才在原闭路、排空、Workload UID 及 fence 核对后采用 `emptyDir`。日常配置调谐、同一命令重试、漂移修复与历史恢复继续使用冻结形态。采用临时工作区只解除 Agent 级控制器对旧卷的挂载，不删除旧卷，也不重写已冻结的 Session Skill 来源。
 - Agent 卷回收仅由部署负责人通过[回收入口](AGENT-volume-reclamation-deployment.md)操作。先按显式 Agent ID 预演，依据平台停止或停用状态、已收敛的 lifecycle、已验证的标准模板 PVC 归属、保留名单和会话恢复引用列出候选。零副本的同归属 Agent 控制器声明可随该停止态保留，其他控制器声明、所有实际 Pod 引用及同命名空间 PVC 的克隆来源引用均阻断回收。可恢复的旧 Skill 代次、未收口的运行或结果不明的引用也阻断。执行逐项接受用户确认的 Agent ID 和 PVC UID/resourceVersion，锁定同一 Agent 的管理状态，重查资格后按两项 Kubernetes 前置条件删除；回执在 Platform DB 持久化，只有读回原对象和同名对象均不存在才记完成。删除结果不明时沿原身份查询，保留仍在场的对象；同名新 UID 绝不能按旧授权操作。
+  已获批的生产批次通过[受保护工作流](SPEC-ai-native-development-workflow.md#103-生产部署执行器)调用同一个回收入口。
 - `self-managed` 自有服务不承载 Platform Session；保留其既有部署与唯一用户路由，不自动转换为平台会话或按外部会话创建 Sandbox。
 - ServiceAccount 默认没有 Kubernetes API 权限。
 - Agent Service 只提供集群内部地址，Pod 或 Service 地址不作为用户入口。Pod、可选 StatefulSet、Service、ServiceAccount、PVC、部署访问路由和 NetworkPolicy 只由 `platform-worker` 通过 KubernetesRuntimeAdapter 调谐，Agent 与 Owner 都不能直接创建或修改这些资源。
@@ -6031,15 +6032,41 @@ release 并列部署独立 Adapter，保留原生 API、OIDC、PostgreSQL、Redi
   进入 Portal 持久化、日志和详情响应之前已移除凭据，包含 Secret 与 diff 中的历史值。CI 侧脱敏不能替代
   上游保护。任何一段缺少获准路径的证据即暂停 Portal 候选。
 - **兼容与写入范围。** 对 Kubernetes 1.16.14 检查渲染清单及实际 discovery/准入，包括旧版 Ingress、
-  PodDisruptionBudget 与现有 Kong CRD。首次计划将完整候选清单与当前原生 release 对照。只允许新增
-  已批准的 Adapter Workload、Service 和具名材料，以及在原免 OIDC 验证的 Ingress 追加获准的 Adapter 路由。
-  原路由、其余原生对象、已有卷及原生 API、PostgreSQL、Redis 的完整 Pod 模板须保持一致。
+  PodDisruptionBudget 与现有 Kong CRD。首次计划将完整候选清单与当前原生 release 对照。业务差异仅限
+  新增已批准的 Adapter Workload、Service 和具名材料，以及在原免 OIDC 验证的 Ingress 追加获准的
+  Adapter 路由。原路由、原生对象的业务字段、已有卷及原生 API、PostgreSQL、Redis 的完整 Pod 模板
+  须保持一致。
   以原生基线 Chart 0.2.5 / revision 23 确认原生对象标签和 API checksum 的渲染兼容性，预检仍以实际
-  release 为准。原生 API 的 checksum 继续随实际 ConfigMap 和 Secret 渲染内容计算，Chart 发布版本变化
-  不得改变原生渲染。以无凭据 fixture 验证开关 Adapter 时两个 checksum 均保持稳定，原生配置或秘密变化时
-  对应 checksum 随之变化。
-  完整差异检查不得忽略原生对象字段，不接受固定 checksum、覆盖内置 checksum 的重复 YAML 键或原生滚动例外。
-  共享 namespace 中，顶层 create 不能由 `resourceNames` 限名。Helm Secret history 涉及按标签查询及创建动态
+  release 为准。原生 API 的 checksum 继续随实际 ConfigMap 和 Secret 渲染内容计算。Chart 制品版本、
+  Demeter 在渲染前覆盖的 Helm Chart version 和 appVersion 均不得改变原生渲染。
+  以无凭据 fixture 验证开关 Adapter 时两个 checksum 均保持稳定，原生配置或秘密变化时对应 checksum
+  随之变化。固定 checksum、重复 YAML 键或原生 Pod 滚动均拒绝。
+- **升级溯源元数据。** 按 DevPlat `v2.7.15`（`0aa97388c4c50cce61bbc947a0974d1e6a7c8473`）
+  的固定路径升级现有 release。核对经过 Demeter 后渲染和容量保留的 `manifests`，以及再经 Helm visitor
+  处理的目标对象和对应 `diff`、`updates`。原生对象只允许以下顶层 `metadata.annotations`
+  随批准的发布阶段补入或更新。历史侧仍与回读的 Helm 基线完整核对。
+  - `app.agoralab.co/appsuite` 和 `app.agoralab.co/cluster` 必须等于原任务绑定的 Demeter AppSuite
+    和目标集群。两项由 Demeter 后渲染器写入。
+  - `meta.helm.sh/release-name` 和 `meta.helm.sh/release-namespace` 必须等于固定 Helm release
+    和 namespace。保留现有 Helm 归属。两项由 Helm 归属 visitor 写入。
+  - `meta.helm.sh/release-version` 必须等于有效 Helm Chart version。
+    `meta.helm.sh/release-appversion` 和 `meta.helm.sh/release-appVersion` 必须同时等于有效 appVersion。
+    三项由 Helm 版本 visitor 写入。有效版本采用原 Portal task 快照非空的 `release_version`、
+    `app_version`，空字段沿用已核验包中的 Chart 元数据。按固定 Helm 规则将 appVersion 的 Unicode
+    空白替换为空格并移除不可打印字符。Helm release 保存覆盖后的 Chart 元数据，预检和提交回读按原 task
+    导出的有效版本校验。另行校验制品包版本 0.2.8、不可变来源及 Helm revision。
+
+  完整比较其余字段。标准 Helm visitor 写入的 `app.kubernetes.io/managed-by` 须保持现有 `Helm` 值。
+  后渲染器设置或删除 Pod placement 后，Pod 模板仍须完全一致。额外登记注解、归属漂移或未知字段若引入
+  其他差异，均拒绝候选。
+- **现场模板保留。** 在同一排他窗口内分别完整核对 Helm 历史清单、预检目标和由提交路径产生的拟写入对象。
+  预检历史侧仍须与当次回读的 Helm 清单逐对象逐字段相符。升级预检按历史清单生成差异，实际提交会读取现场对象，
+  用历史、候选和现场对象计算三方补丁。以现场原生 workload 的 UID、resourceVersion、完整 Pod 模板和
+  `.spec.replicas` 为基准，核对按固定提交流程及实际准入计算的拟写入结果。容量保留使用现场副本数。
+  即使历史副本数不同，目标和拟写入结果也须等于现场值，历史侧仍按原值核对。原生拟写入 Pod 模板须与
+  现场模板完全相同。将证据与原 task、候选和 Helm revision 绑定，提交前重读现场对象、复核拟写入结果。
+  证据缺失、对象身份或版本漂移、模板不符时拒绝提交。Helm 配置摘要只绑定 release 配置。
+- **授权边界。** 共享 namespace 中，顶层 create 不能由 `resourceNames` 限名。Helm Secret history 涉及按标签查询及创建动态
   revision Secret，能写 Pod 模板的
   身份可以间接接触同 namespace 可挂载的 Secret、PVC 和 ServiceAccount。实际权限须基于所选执行身份和
   准入规则验证，不能用标签、名称限制或 Adapter 禁用 Token 自动挂载来证明 release 隔离。

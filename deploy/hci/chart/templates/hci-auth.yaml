@@ -1,0 +1,16 @@
+{{- if .Values.hciAuth.enabled }}
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: {{ include "agents-anywhere.hciAuthPluginName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agents-anywhere.componentLabels" (dict "root" . "component" "hci-auth") | nindent 4 }}
+plugin: key-auth
+config:
+  # The company gateway resolves this anonymous consumer through its HCI auth
+  # chain; anonymous browser requests are redirected to the company OAuth login.
+  anonymous: {{ .Values.hciAuth.hciAnonymousConsumer | quote }}
+  key_names:
+    - apiKey
+{{- end }}
