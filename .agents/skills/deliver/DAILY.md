@@ -22,7 +22,7 @@
 `/deliver daily`：每小时被叫醒一次，每次都按当前状态判断。发版可以重复派单，由发布 Agent 按 release skill 续做。
 
 1. **读状态**：
-   - 生产是否忙：按[验收轮第 1 步](#验收轮)的命令核对，任一生产写入（deploy、rollback、accept、retirement-apply）进行中或排队即为忙。
+   - 生产是否忙：按[验收轮第 1 步](#验收轮)的命令核对，任一生产写入（deploy、rollback、accept、retirement-apply、agent-volume-apply）进行中或排队即为忙。
    - 部署链：`node deploy/release/queue-status.mjs --target production` 的状态是否为 `chain-failed`。
    - 生产版本：逐页读取全部生产运行（不带 `status` 筛选，带筛选的查询最多返回 1000 条），取最近一次成功的 `deploy` 或 `rollback`：
      `gh api --paginate 'repos/{owner}/{repo}/actions/workflows/deploy-production.yml/runs?per_page=100' --jq '.workflow_runs[] | select(.conclusion == "success" and (.display_title | test("\\| (deploy|rollback)$"))) | {id, run_attempt, display_title}'`
@@ -47,7 +47,7 @@
 ## 验收轮
 
 1. **冒烟**：对 `queued`、`in_progress`、`waiting`、`pending`、`requested` 逐个运行
-   `gh run list --workflow deploy-production.yml --status <状态> --json displayTitle -q '[.[] | select(.displayTitle | test("\\| (deploy|rollback|accept|retirement-apply)$"))] | length'`。
+   `gh run list --workflow deploy-production.yml --status <状态> --json displayTitle -q '[.[] | select(.displayTitle | test("\\| (deploy|rollback|accept|retirement-apply|agent-volume-apply)$"))] | length'`。
    全部为 0 时，派 verifier 执行一次生产 `accept` 冒烟（派单写明「生产 accept 冒烟」）；否则本轮跳过冒烟，避免替换排队中的写入，
    并在汇总里写明。
 2. **待验 AC**：读取全部分页结果

@@ -137,9 +137,9 @@ export function requireAgentVolumePlan(
 		run?: Record<string, unknown>;
 		text: string;
 	} | undefined,
-	expected: { workflowId: number; repositoryId: number; executorSha: string; helmCommit: string; planSha256: string },
+	expected: { workflowId: number; repositoryId: number; executorSha: string; policySha256: string; planSha256: string },
 ) {
-	const { workflowId, repositoryId, executorSha, helmCommit, planSha256 } = expected;
+	const { workflowId, repositoryId, executorSha, policySha256, planSha256 } = expected;
 	try {
 		if (
 			reference.attempt !== 1 ||
@@ -154,12 +154,8 @@ export function requireAgentVolumePlan(
 		) throw new Error();
 		const receipt = JSON.parse(artifact.text);
 		if (
-			receipt.schemaVersion !== 1 || receipt.kind !== "agent-infra-production-deploy" ||
-			receipt.phase !== "plan" || receipt.command !== "agent-volume-plan" || receipt.passed !== true ||
-			receipt.run?.id !== String(reference.run) || receipt.run.attempt !== String(reference.attempt) ||
-			receipt.helmCommit !== helmCommit ||
-			receipt.agentVolumeReclamation?.approvedSha256 !== approvedAgentVolumeBatch.sha256 ||
-			receipt.agentVolumeReclamation.planSha256 !== planSha256
+			receipt.stage !== "plan-completed" || receipt.approvedSha256 !== approvedAgentVolumeBatch.sha256 ||
+			receipt.policySha256 !== policySha256 || receipt.planSha256 !== planSha256
 		) throw new Error();
 	} catch {
 		throw new Error("AGENT_VOLUME_PLAN_UNVERIFIED");
@@ -180,13 +176,15 @@ export function readAgentVolumeMaterial(raw: string | undefined) {
 		const { schemaVersion, namespaceUid, approvedReceipt, policyJson } = JSON.parse(raw);
 		if (
 			schemaVersion !== 1 || typeof namespaceUid !== "string" || !uid.test(namespaceUid) ||
-			typeof approvedReceipt !== "string" || typeof policyJson !== "string" ||
-			agentVolumeDigest(policyJson) !== approvedPolicySha256
+			typeof approvedReceipt !== "string" || typeof policyJson !== "string"
 		) throw new Error();
+		const policySha256 = agentVolumeDigest(policyJson);
+		if (policySha256 !== approvedPolicySha256) throw new Error();
 		const policy = JSON.parse(policyJson);
 		if (policy.namespace !== namespace || typeof policy.namespaceRef !== "string" || !policy.namespaceRef ||
 			!Array.isArray(policy.retainedAgentIds)) throw new Error();
-		return { namespaceUid, policy, targets: readApprovedAgentVolumes(approvedReceipt, approvedAgentVolumeBatch) };
+		const targets = readApprovedAgentVolumes(approvedReceipt, approvedAgentVolumeBatch);
+		return { namespaceUid, policy, targets, approvedSha256: approvedAgentVolumeBatch.sha256, policySha256 };
 	} catch {
 		throw new Error("AGENT_VOLUME_MATERIAL_INVALID");
 	}

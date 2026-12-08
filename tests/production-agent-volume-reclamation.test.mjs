@@ -190,7 +190,7 @@ test("Apply rejects a foreign, edited or mismatched native Plan", async () => {
 		digest: `sha256:${"a".repeat(64)}`,
 	};
 	const executorSha = "c".repeat(40);
-	const helmCommit = "d".repeat(40);
+	const policySha256 = "d".repeat(64);
 	const planSha256 = "e".repeat(64);
 	const native = {
 		id: 12,
@@ -203,17 +203,11 @@ test("Apply rejects a foreign, edited or mismatched native Plan", async () => {
 		head_sha: executorSha,
 	};
 	const receipt = {
-		schemaVersion: 1,
-		kind: "agent-infra-production-deploy",
-		phase: "plan",
-		command: "agent-volume-plan",
-		passed: true,
-		helmCommit,
-		run: { id: "12", attempt: "1" },
-		agentVolumeReclamation: {
-			planSha256,
-			approvedSha256: approvedAgentVolumeBatch.sha256,
-		},
+		stage: "plan-completed",
+		planSha256,
+		approvedSha256: approvedAgentVolumeBatch.sha256,
+		policySha256,
+		counts: { pending: 84 },
 	};
 	const artifact = {
 		id: 77,
@@ -231,7 +225,7 @@ test("Apply rejects a foreign, edited or mismatched native Plan", async () => {
 		workflowId: 33,
 		repositoryId: 55,
 		executorSha,
-		helmCommit,
+		policySha256,
 		planSha256,
 	};
 	requireAgentVolumePlan(reference, native, artifact, expected);
@@ -239,14 +233,10 @@ test("Apply rejects a foreign, edited or mismatched native Plan", async () => {
 		{ id: 78 },
 		{ digest: `sha256:${"b".repeat(64)}` },
 		{ run: { ...artifact.run, head_repository_id: 56 } },
+		{ text: JSON.stringify({ ...receipt, planSha256: "f".repeat(64) }) },
+		{ text: JSON.stringify({ ...receipt, policySha256: "f".repeat(64) }) },
 		{
-			text: JSON.stringify({
-				...receipt,
-				agentVolumeReclamation: {
-					...receipt.agentVolumeReclamation,
-					planSha256: "f".repeat(64),
-				},
-			}),
+			text: JSON.stringify({ ...receipt, stage: "apply-preflight-completed" }),
 		},
 	])
 		assert.throws(
@@ -299,6 +289,7 @@ test("a foreign dispatch fails before opening any production connection and reda
 		await main("plan", {
 			RUNNER_TEMP: temp,
 			GITHUB_REPOSITORY: "synthetic-fork",
+			GITHUB_STEP_SUMMARY: join(temp, "summary.md"),
 			DEPLOY_COMMAND: "agent-volume-plan",
 			DEPLOY_AGENT_VOLUME_REFERENCE: `4985/${approvedAgentVolumeBatch.sha256}`,
 		}),
@@ -307,9 +298,11 @@ test("a foreign dispatch fails before opening any production connection and reda
 	const receipt = JSON.parse(
 		await readFile(join(temp, "deploy-receipt.json"), "utf8"),
 	);
-	assert.equal(receipt.error, "AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
-	assert.deepEqual(receipt.steps, []);
-	assert.equal(JSON.stringify(receipt).includes("synthetic-fork"), false);
+	assert.deepEqual(receipt, { stage: "plan-refused" });
+	assert.equal(
+		await readFile(join(temp, "summary.md"), "utf8"),
+		"## Agent volume reclamation: plan-refused\n",
+	);
 });
 
 test("the tunnel is bound to production and resolves only the installed Worker's database key", async () => {

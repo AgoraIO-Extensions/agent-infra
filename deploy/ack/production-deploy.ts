@@ -99,6 +99,7 @@ export type Receipt = {
 	preflightCutoverSha256?: string;
 	agentVolumeReclamation?: {
 		approvedSha256: string;
+		policySha256: string;
 		planSha256: string;
 		counts: Awaited<ReturnType<typeof inspectApprovedAgentVolumes>>;
 	};
@@ -435,12 +436,7 @@ export function summaryMarkdown(receipt: Receipt): string {
 		`| App source SHA | ${receipt.sourceSha ?? "unknown"} |`,
 		`| Helm revision | ${receipt.revisionBefore ?? "unknown"}${receipt.revisionAfter !== undefined ? ` → ${receipt.revisionAfter}` : ""} |`,
 	];
-	if (receipt.agentVolumeReclamation) {
-		const { approvedSha256, planSha256, counts } = receipt.agentVolumeReclamation;
-		lines.push(`| Agent volume approval | ${approvedSha256} |`,
-			`| Agent volume Plan | ${planSha256} |`,
-			`| Agent volume outcomes | ${Object.entries(counts).map(([outcome, count]) => `${outcome}: ${count}`).join(", ")} |`);
-	}
+
 	if (receipt.deploymentRepositoryLayout) {
 		const outside = receipt.deploymentRepositoryLayout.map((path) => `<code>${markdownPath(path)}</code>`);
 		lines.push(`| Deployment repository layout | ${outside.length ? `${outside.length} outside agent-infra/ prod and preview slots (not blocking)<br>${outside.join("<br>")}` : "ok"} |`);
@@ -1323,7 +1319,7 @@ function connect(context: Context): void {
 }
 
 const resultSecret = "production-preflight-results";
-const agentVolumeCommand = (command: Command) => command === "agent-volume-plan" || command === "agent-volume-status" || command === "agent-volume-apply";
+const agentVolumeCommand = (command: string) => command === "agent-volume-plan" || command === "agent-volume-status" || command === "agent-volume-apply";
 const retirementCommand = (command: Command) => command === "retirement-plan" || command === "retirement-apply";
 
 const baselineKubectl = (context: Context) => (args: string[], input?: string) =>
@@ -2922,29 +2918,29 @@ async function reclaimAgentVolumes(context: Context) {
 	const expectedActor = identity === "service-account"
 		? "system:serviceaccount:agent-infra-deployer:production-deployer"
 		: `github:repo:AgoraIO-Extensions@${ownerId}/agent-infra@${repositoryId}:environment:production`;
-	const checkSource = () => {
-		if (reader.json("git/ref/heads/main")?.object?.sha !== executorSha ||
-			capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] !== helmCommit ||
-			JSON.parse(kube(["auth", "whoami", "-o", "json"])).status?.userInfo?.username !== expectedActor)
+	const readVerifiedActor = () => {
+		const actor: unknown = JSON.parse(kube(["auth", "whoami", "-o", "json"])).status?.userInfo?.username;
+		if (actor !== expectedActor || reader.json("git/ref/heads/main")?.object?.sha !== executorSha ||
+			capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] !== helmCommit)
 			throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
+		return actor;
 	};
 	const readMaterial = () => Buffer.from(kube(["-n", secretNamespace, "get", "secret", secretName, "-o",
 		`jsonpath={.data.${agentVolumeMaterialKey.replaceAll(".", "\\.")}}`,
 	]), "base64").toString("utf8");
-	checkSource();
-	const rawMaterial = readMaterial();
-	const material = readAgentVolumeMaterial(rawMaterial);
-	const materialSha256 = agentVolumeDigest(rawMaterial);
+	const actor = readVerifiedActor();
+	const material = readAgentVolumeMaterial(readMaterial());
+	const { approvedSha256, policySha256 } = material;
 	const installed = readAgentVolumeInstallation(kube, material.namespaceUid);
 	const planSha256 = agentVolumeDigest(JSON.stringify([
-		executorSha, repositoryId, workflow.id, helmCommit, expectedActor, agentVolumeCliSource, materialSha256, installed.binding,
+		executorSha, repositoryId, workflow.id, helmCommit, actor, agentVolumeCliSource, approvedSha256, policySha256, installed.binding,
 	]));
 	if (reference) {
 		if (reference.run === Number(run)) throw new Error("AGENT_VOLUME_PLAN_UNVERIFIED");
 		requireAgentVolumePlan(reference,
 			reader.json(`actions/runs/${reference.run}/attempts/${reference.attempt}`),
 			reader.readVerified(reference.run, `deploy-plan-receipt-${reference.attempt}`, "deploy-receipt.json"),
-			{ workflowId: workflow.id, repositoryId, executorSha, helmCommit, planSha256 });
+			{ workflowId: workflow.id, repositoryId, executorSha, policySha256, planSha256 });
 	}
 
 	// Build the pinned Worker CLI in the existing runner with its frozen dependencies.
@@ -2976,17 +2972,18 @@ async function reclaimAgentVolumes(context: Context) {
 		try {
 			const apply = context.phase === "apply";
 			const checkBeforeWrite = () => {
-				checkSource();
-				if (agentVolumeDigest(readMaterial()) !== materialSha256 ||
-					!isDeepStrictEqual(readAgentVolumeInstallation(kube, material.namespaceUid).binding, installed.binding))
+				const currentActor = readVerifiedActor();
+				const currentMaterial = readAgentVolumeMaterial(readMaterial());
+				if (currentActor !== actor || currentMaterial.approvedSha256 !== approvedSha256 ||
+					currentMaterial.policySha256 !== policySha256 ||
+					!isDeepStrictEqual(readAgentVolumeInstallation(kube, currentMaterial.namespaceUid).binding, installed.binding))
 					throw new Error("AGENT_VOLUME_INSTALLATION_CHANGED");
 			};
 			const cli: AgentVolumeCli = (mode, input) => runAgentVolumeReclamationV1(mode, material.policy, input, config, store);
 			const counts = apply
 				? await applyApprovedAgentVolumes(material.targets, cli, checkBeforeWrite)
 				: await inspectApprovedAgentVolumes(material.targets, cli);
-			context.receipt.sourceSha = agentVolumeCliSource;
-			context.receipt.agentVolumeReclamation = { approvedSha256: approvedAgentVolumeBatch.sha256, planSha256, counts };
+			context.receipt.agentVolumeReclamation = { approvedSha256, policySha256, planSha256, counts };
 			if (counts.unknown > 0) throw new Error("AGENT_VOLUME_OUTCOME_UNKNOWN");
 			if (context.inputs.command === "agent-volume-plan" && counts.changed + counts.retained > 0)
 				throw new Error("AGENT_VOLUME_APPROVED_TARGET_CHANGED");
@@ -3389,8 +3386,27 @@ function storeLog(context: Context, prune = true): void {
 	}
 }
 
+function agentVolumePublicReceipt(command: string, receipt: Receipt) {
+	const phase = receipt.phase === "apply" ? "apply" :
+		command === "agent-volume-status" ? "status" : command === "agent-volume-apply" ? "apply-preflight" : "plan";
+	const result = receipt.passed ? "completed" : receipt.agentVolumeReclamation ? "incomplete" : "refused";
+	return { stage: `${phase}-${result}`, ...receipt.agentVolumeReclamation };
+}
+
+function agentVolumeSummary(receipt: ReturnType<typeof agentVolumePublicReceipt>) {
+	const lines = [`## Agent volume reclamation: ${receipt.stage}`];
+	if (receipt.counts) lines.push("",
+		`- Approved list SHA-256: ${receipt.approvedSha256}`,
+		`- Retention policy SHA-256: ${receipt.policySha256}`,
+		`- Plan SHA-256: ${receipt.planSha256}`,
+		`- Counts: ${Object.entries(receipt.counts).map(([outcome, count]) => `${outcome}: ${count}`).join(", ")}`);
+	return lines.join("\n") + "\n";
+}
+
 export async function main(phase: string, env: NodeJS.ProcessEnv = process.env): Promise<number> {
 	const temp = env.RUNNER_TEMP ?? "";
+	const command = env.DEPLOY_COMMAND ?? "";
+	const volumeRun = agentVolumeCommand(command);
 	if (phase !== "plan" && phase !== "apply") throw new Error("usage: production-deploy.ts <plan|apply>");
 	if (!temp.startsWith("/")) throw new Error("RUNNER_TEMP must be an absolute path");
 	const work = resolve(temp, "deploy-executor");
@@ -3437,16 +3453,19 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 		receipt.passed = false;
 		const safeRefusal = error instanceof Error && (error.message.startsWith("PRODUCTION_PUBLICATION_FORWARD_REFUSED: ") ||
 			(retirementCommand(context.inputs.command) && /^(RETIREMENT_|PREFLIGHT_)[A-Z_]+$/u.test(error.message)));
-		receipt.error = agentVolumeCommand(context.inputs.command)
+		receipt.error = volumeRun
 			? (error instanceof Error && /^AGENT_VOLUME_[A-Z_]+$/u.test(error.message) ? error.message : "AGENT_VOLUME_OPERATION_FAILED")
 			: (error instanceof DeployError || safeRefusal ? error.message : (retirementCommand(context.inputs.command) ? "RETIREMENT_EVIDENCE_UNAVAILABLE: protected input or readback failed" : "DEPLOY_FAILED: unexpected error; see the command output Secret")).slice(0, 500);
-		if (!agentVolumeCommand(context.inputs.command)) appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+		if (!volumeRun) appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
 		console.error(receipt.error);
 	} finally {
 		for (const file of Object.values(networkEvidenceFiles)) rmSync(join(work, file), { force: true });
-		if (!agentVolumeCommand(context.inputs.command)) storeLog(context);
-		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
-		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summaryMarkdown(receipt));
+		if (!volumeRun) storeLog(context);
+		const publicReceipt = volumeRun ? agentVolumePublicReceipt(command, receipt) : receipt;
+		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(publicReceipt, null, 2)}\n`, { mode: 0o600 });
+		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, volumeRun
+			? agentVolumeSummary(agentVolumePublicReceipt(command, receipt))
+			: summaryMarkdown(receipt));
 	}
 	return receipt.passed ? 0 : 1;
 }
