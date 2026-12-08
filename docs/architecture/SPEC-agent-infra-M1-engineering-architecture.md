@@ -952,6 +952,7 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
 - 新建标准模板 Agent 的 Agent 级 Workload 在 `/workspace` 使用 `emptyDir`，不创建 `<agent>-data` PVC。Desired 与 Applied 以 `persistentVolume: null` 记录该形态。候选健康与 signed readiness 维持原契约。custom 单镜像、`self-managed` 与多服务形态继续沿用各自的持久卷。
 - 现存标准模板 Agent 保持已冻结的工作区形态。只有逐 Agent 正式 `restart_agent` 的管理 CAS 推进 lifecycle 修订时，才在原闭路、排空、Workload UID 及 fence 核对后采用 `emptyDir`。日常配置调谐、同一命令重试、漂移修复与历史恢复继续使用冻结形态。采用临时工作区只解除 Agent 级控制器对旧卷的挂载，不删除旧卷，也不重写已冻结的 Session Skill 来源。
 - Agent 卷回收仅由部署负责人通过[回收入口](AGENT-volume-reclamation-deployment.md)操作。先按显式 Agent ID 预演，依据平台停止或停用状态、已收敛的 lifecycle、已验证的标准模板 PVC 归属、保留名单和会话恢复引用列出候选。零副本的同归属 Agent 控制器声明可随该停止态保留，其他控制器声明、所有实际 Pod 引用及同命名空间 PVC 的克隆来源引用均阻断回收。可恢复的旧 Skill 代次、未收口的运行或结果不明的引用也阻断。执行逐项接受用户确认的 Agent ID 和 PVC UID/resourceVersion，锁定同一 Agent 的管理状态，重查资格后按两项 Kubernetes 前置条件删除；回执在 Platform DB 持久化，只有读回原对象和同名对象均不存在才记完成。删除结果不明时沿原身份查询，保留仍在场的对象；同名新 UID 绝不能按旧授权操作。
+  已获批的生产批次通过[受保护工作流](SPEC-ai-native-development-workflow.md#103-生产部署执行器)调用同一个回收入口。
 - `self-managed` 自有服务不承载 Platform Session；保留其既有部署与唯一用户路由，不自动转换为平台会话或按外部会话创建 Sandbox。
 - ServiceAccount 默认没有 Kubernetes API 权限。
 - Agent Service 只提供集群内部地址，Pod 或 Service 地址不作为用户入口。Pod、可选 StatefulSet、Service、ServiceAccount、PVC、部署访问路由和 NetworkPolicy 只由 `platform-worker` 通过 KubernetesRuntimeAdapter 调谐，Agent 与 Owner 都不能直接创建或修改这些资源。
