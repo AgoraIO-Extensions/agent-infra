@@ -130,6 +130,10 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
     （commit 为该 head 的 review，或写明完整 head SHA 的评论；PR-Agent 的不算）时，发现写明 PR 与 head，请负责会话按
     [工作流 Spec §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并) 派独立评审；巡检不派评审。同一 head 只发一次，推送新 head
     后按新 head 再发。检查与评审随 PR 列表的同一次读取取回。带 `--wake` 时，负责会话没在跑回合就按 `state.mjs notify` 的规则排一条不带内容的唤醒。
+  - 当前 head 的必需检查在负责会话最后一次 hook 事件（租约时间；没有租约时为 rollout 的最新写入）之后结束时，发现写明 PR、head、
+    决定结果的检查与结论（通过或未通过），会话不需要为此登记卡点。同一 head 同一结论只发一次；带 `--wake` 时同样为没在跑回合的负责会话
+    排一条唤醒。需要派评审时只发上一条；有 `pr-<n>` 卡点（包括本轮解除的）或等待条件为 `pr:<n>` 的卡点在等这个 PR 时不发，由卡点解除唤醒。
+    检查的结束时间随 PR 列表的同一次读取取回。部署运行只有经卡点（`deployed:` 或 `deploy-<目标>`）才和 Issue 关联，仍按卡点解除唤醒。
 - 本地状态中未解决的卡点（见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
   - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 按 `queue-status.mjs --target` 重新读取，`disk`、`github`
     按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入（accept 不算）成功且没有进行中的写入时标为 resolved。排查超时的提醒
@@ -159,12 +163,20 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 发现按 Issue 的负责会话写成通知。负责会话以[工作流 Spec §5.3](../architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)
 的认领链为准，本地 `owners.json` 是它的缓存：
 
-- 每轮读取缓存中的 Issue、卡点在等的 Issue 和 open Agent PR 的主 Issue：是否关闭，以及正文与全部认领评论（评论数不变时用缓存）。
+- 每轮读取缓存中的 Issue、卡点在等的 Issue 和 open Agent PR 的主 Issue：是否关闭，以及正文与全部认领评论。认领评论缓存在
+  `cache/claims-<n>.json`，只存 §5.3 判断用的字段（评论数、最新一条评论的 node ID，以及每条认领评论的 node ID、交接块的两个值、
+  作者关联、作者类型与 ID、创建与更新时间），
+  不存评论正文，旧格式的缓存文件在下一轮删除；评论数与最新一条评论不变、且同一次读取回读到每条缓存评论的更新时间都没变时用缓存，
+  有新评论（包括删掉一条再发交接）、评论被编辑或删除时重读。`--dry-run` 不写缓存。
 - 认领链与缓存不一致时按认领链发通知并修正缓存。例外：缓存中的会话比认领链指向的会话更能推进（active 胜过 idle，idle 胜过
   blocked、已归档、找不到或非 Codex 的会话）时，继续按缓存发通知、不发起接替，并提示该会话按 deliver 第 3 步补发交接评论。
-- 已关闭的 Issue 从缓存删除，不参与通知、唤醒、接替和封禁提示；不负责任何未关闭 Issue 的会话不收全局广播。读取失败时本轮按缓存
-  发通知，不做接替、封禁提示和唤醒，记入本轮错误。
+  读到的 Issue 没有有效认领时视为未认领：缓存中的会话仍能推进（active 或 idle）就继续负责，并提示它补发首次交接评论
+  （`Handoff-From: none`）；否则从缓存删除，不发起接替。巡检报告的 `owners.corrected` 只列实际写入的修正。
+- 已关闭的 Issue 从缓存删除，不参与通知、唤醒、接替和封禁提示；不负责任何未关闭 Issue 的会话不收全局广播。只有 GitHub 明确回答
+  已关闭或不存在（`NOT_FOUND`）的 Issue 才算未打开；部分响应中没有读到的 Issue、认领评论读取失败的 Issue 只影响它自己：本轮按缓存
+  发通知，记入本轮错误。整次读取失败时本轮按缓存发通知，不做接替、封禁提示和唤醒，记入本轮错误。
 - 会话状态（active、idle、blocked、gone、unknown、missing）只有一套判断，`state.mjs owner <n>` 输出负责会话与它的状态。
+  缓存里没有该 Issue 时，`state.mjs owner <n>` 与 `state.mjs notify <n>` 先从 GitHub 读取一次它的 §5.3 认领并写入缓存。
   存活按租约判断：hook 在每个事件（SessionStart、PreToolUse、UserPromptSubmit、Stop）为当前会话续约，写
   `leases/<会话 ID>.json`，租约时间即最后一次 hook 事件的时间；2 小时内续过为 active，否则为 idle。排进队列的消息和通知
   不续约。状态目录里还没有任何租约时（hook 未登记），Codex 线程按 rollout 中最后一个回合事件的时间判断（排队不写回合
@@ -200,13 +212,13 @@ Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不
 `state.mjs inbox [--session <id>]` 列出某会话未读、未过期的通知，在 Codex 会话里省略时取本会话。已经排进 Codex 队列的旧消息
 由用户在 Codex Desktop 处理。
 
-负责会话失效（已归档或找不到）且仍负责未关闭 Issue 时，巡检先把接替请求写进 `patrol/takeover-waiting.json` 等 30 分钟：
+负责会话失效（已归档或找不到），或 Codex 负责会话租约已过期（idle）且有超过 2 小时未读的通知（原因写「租约过期且有积压通知」），且仍负责未关闭 Issue 时，巡检先把接替请求写进 `patrol/takeover-waiting.json` 等 30 分钟：
 其间有会话按 §5.3 认领了这些 Issue（例如用户刚开的会话执行了 `/deliver #N`），原会话不再算失效，请求随之取消。30 分钟内
 有过 §5.3 认领（交接评论或 Issue 创建）的 Issue 不进请求，认领满 30 分钟后再纳入。写入前巡检重新读取这些 Issue 的认领（不用评论缓存）与本地
 负责关系，只有读到 Issue 正文、Issue 作者的类型与 ID 和认领评论才算读到：仍全部归原会话、30 分钟内没有新认领时，才把请求移进 `patrol/takeover.json`，否则本轮继续等待；重新读取失败时
-本轮不移；某一轮读不到 Issue 时，已移进 `takeover.json` 但还没开出对话的请求退回 `takeover-waiting.json`。移进的请求包括：原会话、原因、Issue 列表，以及给新会话的完整 prompt（沿用原会话的 goal，接手方式按
+本轮不移；某一轮读不到 Issue 时，已移进 `takeover.json` 但还没开出对话的请求退回 `takeover-waiting.json`。移进的请求包括：原会话、原因、Issue 列表，以及给新会话的完整 prompt（沿用原会话的 goal，列出原会话积压的未读通知摘要，最多 10 条，接手方式按
 [deliver](../../.agents/skills/deliver/SKILL.md#3-接手)）。heartbeat 开对话前先执行 `patrol.mjs --takeover-check <原会话>` 再核对一次，退出码为 0 时它输出一行 JSON，heartbeat 只用其中的 prompt 以 `create_thread` 新开对话，再执行
-`patrol.mjs --takeover-done <原会话> <新对话>` 记下；新会话认领这些 Issue 后请求完成。请求处理期间，这个会话的 PR 与卡点
+`patrol.mjs --takeover-done <原会话> <新对话>` 记下；新会话认领这些 Issue 后请求完成，原会话未读的通知在完成的那一轮转给接手这些 Issue 的会话。请求处理期间，这个会话的 PR 与卡点
 发现不转给人。请求移进 `takeover.json` 或对话开出 60 分钟后仍未被接手，或同一 Issue 24 小时内第二次需要接替，转给人一项。
 
 巡检由 Codex Desktop 的 heartbeat 定时任务每 15 分钟运行一次。每人在 Codex Desktop 新开一个专用对话执行 `/deliver setup`，

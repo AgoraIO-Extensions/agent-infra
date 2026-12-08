@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -86,14 +94,22 @@ export function harness(world = {}) {
 	const github = fakeGithub(world);
 	const codex = fakeDesktop(world);
 	const messages = [];
+	// state.mjs reads GitHub for an Issue its cache lacks; this gh fails, so no
+	// command reaches GitHub.
+	const bin = join(dir, "bin");
+	mkdirSync(bin);
+	writeFileSync(join(bin, "gh"), "#!/bin/sh\necho 'gh: offline' >&2\nexit 1\n");
+	chmodSync(join(bin, "gh"), 0o755);
 	const env = {
 		...process.env,
+		PATH: `${bin}:${process.env.PATH}`,
 		DEV_AGENTS_STATE_DIR: dir,
 		CODEX_HOME: join(dir, "codex-home"),
 		CODEX_THREAD_ID: "",
 	};
 	return {
 		dir,
+		env,
 		github,
 		codex,
 		messages,
@@ -101,6 +117,7 @@ export function harness(world = {}) {
 			execFileSync(process.execPath, [STATE, ...args], {
 				encoding: "utf8",
 				env,
+				stdio: ["ignore", "pipe", "pipe"],
 			}),
 		// A state.mjs command run from inside a Codex session.
 		stateAs: (session, ...args) =>

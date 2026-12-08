@@ -69,6 +69,13 @@ function checkView(check) {
 		workflow: workflowRun?.workflow?.id ?? null,
 		runId: workflowRun?.databaseId ?? null,
 		completed: run ? check.status === "COMPLETED" : check.state !== "PENDING",
+		// When the result came in: a check run's completion, or the creation of
+		// a status that is no longer pending.
+		finishedAt: run
+			? (check.completedAt ?? "")
+			: check.state !== "PENDING"
+				? (check.createdAt ?? "")
+				: "",
 	};
 }
 
@@ -112,21 +119,40 @@ export const MAX_BEHIND = 20;
 // result, "failed" when one has failed, "pending" while one is running or has
 // not reported, and "none" when the base requires no check.
 export function requiredCheckState(rules, base, contexts) {
+	return requiredCheckResult(rules, base, contexts).state;
+}
+
+// requiredCheckResult() is requiredCheckState() with the required checks that
+// decided it (all of them when passed, the failed ones when failed) and when
+// the last of those results came in (null when unknown or still pending).
+export function requiredCheckResult(rules, base, contexts) {
 	const required = [
 		...new Set(protectionFor(rules, base)?.requiredStatusCheckContexts ?? []),
 	];
-	if (required.length === 0) return "none";
+	if (required.length === 0)
+		return { state: "none", names: [], finishedAt: null };
 	const checks = new Map(
 		latestChecks(contexts).map((check) => [check.name, check]),
 	);
 	const results = required.map((name) => checks.get(name));
-	if (results.some((check) => check?.completed && FAILED.has(check.conclusion)))
-		return "failed";
+	const decided = (list) => {
+		const times = list.map((check) => Date.parse(check.finishedAt));
+		return {
+			names: list.map((check) => check.name),
+			finishedAt: times.every(Number.isFinite)
+				? new Date(Math.max(...times)).toISOString()
+				: null,
+		};
+	};
+	const failed = results.filter(
+		(check) => check?.completed && FAILED.has(check.conclusion),
+	);
+	if (failed.length > 0) return { state: "failed", ...decided(failed) };
 	return results.every(
 		(check) => check?.completed && PASSED.has(check.conclusion),
 	)
-		? "passed"
-		: "pending";
+		? { state: "passed", ...decided(results) }
+		: { state: "pending", names: [], finishedAt: null };
 }
 
 // The kinds branchBlockers() reports.
