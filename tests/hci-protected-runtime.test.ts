@@ -26,6 +26,7 @@ test("the protected journal permits one writer per version and reopens the same 
 		const one = openSupplierJournal(directory, { run: "12", attempt: "1" });
 		const another = openSupplierJournal(directory, { run: "13", attempt: "1" });
 		const plan: PlanRecord = {
+			schemaVersion: 2,
 			candidate: "a".repeat(64),
 			executor: "b".repeat(40),
 			taskId: "ae3deed6-adba-4ad7-a992-b4828e807aa2",

@@ -16,6 +16,19 @@ import {
 
 const sourceSha = "a".repeat(40);
 
+// Deployment images are built by CI heavy validation on the PR head, not by a
+// local `pnpm docker:build` (#5411).
+function assertImagesBuiltInCi(plan) {
+	assert.equal(plan.required.includes("pnpm docker:build"), false);
+	const entry = plan.skipped.find(
+		(item) => item.command === "pnpm docker:build",
+	);
+	assert.match(
+		entry?.reason ?? "",
+		/CI heavy validation builds the affected deployment images on the PR head/,
+	);
+}
+
 test("validation plan keeps documentation changes narrow", () => {
 	const plan = validationPlan(
 		["docs/agents/development-harness.md", "AGENTS.md"],
@@ -44,17 +57,13 @@ test("validation plan selects code, workflow, and deploy checks", () => {
 	assert.ok(plan.required.includes("pnpm build"));
 	assert.ok(plan.required.includes("pnpm smoke"));
 	assert.ok(plan.required.includes("workflow policy and actionlint"));
-	assert.ok(plan.required.includes("pnpm docker:build"));
+	assertImagesBuiltInCi(plan);
 });
 
 test("validation plan treats tests of repository scripts as scripts", () => {
 	const skipped = (plan) => plan.skipped.map((entry) => entry.command);
-	const fourChecks = [
-		"pnpm check-types",
-		"pnpm build",
-		"pnpm smoke",
-		"pnpm docker:build",
-	];
+	// Deployment images are built in CI either way (#5411).
+	const localChecks = ["pnpm check-types", "pnpm build", "pnpm smoke"];
 	// Classified by what they load in this checkout, whatever their names.
 	const scripts = validationPlan(
 		[
@@ -71,7 +80,7 @@ test("validation plan treats tests of repository scripts as scripts", () => {
 	assert.ok(scripts.required.includes("pnpm check"));
 	assert.ok(scripts.required.includes("pnpm test:meta"));
 	assert.ok(scripts.required.includes("focused tests for changed modules"));
-	for (const command of fourChecks) {
+	for (const command of [...localChecks, "pnpm docker:build"]) {
 		assert.ok(!scripts.required.includes(command), command);
 		const entry = scripts.skipped.find((item) => item.command === command);
 		assert.match(entry?.reason ?? "", /repository scripts/, command);
@@ -88,15 +97,13 @@ test("validation plan treats tests of repository scripts as scripts", () => {
 		"packages/example/src/index.ts",
 	]) {
 		const plan = validationPlan([file], sourceSha);
-		for (const command of fourChecks)
+		for (const command of localChecks)
 			assert.ok(plan.required.includes(command), `${file}: ${command}`);
-		assert.ok(!skipped(plan).includes("pnpm docker:build"), file);
+		assert.ok(!skipped(plan).includes("pnpm check-types"), file);
+		assertImagesBuiltInCi(plan);
 	}
-	assert.ok(
-		validationPlan(
-			["deploy/ack/production-deploy.ts"],
-			sourceSha,
-		).required.includes("pnpm docker:build"),
+	assertImagesBuiltInCi(
+		validationPlan(["deploy/ack/production-deploy.ts"], sourceSha),
 	);
 });
 
@@ -125,7 +132,8 @@ test("a test that loads anything besides scripts is not a test of the scripts", 
 		"tests/dev-agents-removed.test.mjs",
 	]) {
 		assert.equal(scriptTest(file), false, file);
-		assert.ok(plan(file).required.includes("pnpm docker:build"), file);
+		assert.ok(plan(file).required.includes("pnpm build"), file);
+		assertImagesBuiltInCi(plan(file));
 	}
 	// Through a helper, a third-party package and a built-in-only support
 	// module, it still reaches only the scripts.
@@ -134,7 +142,7 @@ test("a test that loads anything besides scripts is not a test of the scripts", 
 		"tests/dev-agents-helper.mjs",
 	]) {
 		assert.equal(scriptTest(file), true, file);
-		assert.ok(!plan(file).required.includes("pnpm docker:build"), file);
+		assert.ok(!plan(file).required.includes("pnpm build"), file);
 	}
 	assert.equal(importSpecifiers(specifiers.nonLiteral), null);
 	assert.deepEqual(importSpecifiers(specifiers.literal), [
@@ -192,14 +200,14 @@ for (const file of [
 	"apps/web/src/main.tsx",
 	"pnpm-lock.yaml",
 ]) {
-	test(`deployment Markdown preserves required build gates for ${file}`, () => {
+	test(`deployment Markdown keeps the CI image build for ${file}`, () => {
 		const plan = validationPlan(
 			["deploy/local/E2E-HARNESS.md", file],
 			sourceSha,
 		);
 		assert.ok(plan.required.includes("markdownlint"));
 		assert.ok(plan.required.includes("markdown-link-check"));
-		assert.ok(plan.required.includes("pnpm docker:build"));
+		assertImagesBuiltInCi(plan);
 	});
 }
 

@@ -134,6 +134,54 @@ test("namespace preparation uses the protected selected-slot writer and rejects 
 	}
 });
 
+test("empty first-install recovery requires a protected dispatch with a pinned target", (t) => {
+	const { env, event } = fixture(t);
+	const namespaceUid = "9fc8decb-2c40-45b7-9cf0-4150ca102907";
+	const markerUid = "6fc8decb-2c40-45b7-9cf0-4150ca102907";
+	const request = {
+		command: "deploy",
+		slot: "p2",
+		branch: "work/preview",
+		source_sha: env.GITHUB_SHA,
+		recovery_target: `${namespaceUid}/${markerUid}/1234`,
+	};
+	const select = (inputs, executor = env) => {
+		writeFileSync(event, JSON.stringify({ inputs }));
+		return previewCommand(executor);
+	};
+	assert.deepEqual(select(request), {
+		command: request.command,
+		slot: "p2",
+		branch: request.branch,
+		sourceSha: request.source_sha,
+		replace: false,
+		recovery: { namespaceUid, markerUid, resourceVersion: "1234" },
+	});
+	for (const overrides of [
+		{ slot: "prod" },
+		{ slot: "" },
+		{ replace: "true" },
+		{ confirm_slot: "p2" },
+		{ command: "destroy" },
+		{ command: "accept" },
+		{ command: "prepare-namespace" },
+		{ recovery_target: `${namespaceUid}/${markerUid}` },
+		{ source_sha: "main" },
+	])
+		assert.throws(() => select({ ...request, ...overrides }), /PREVIEW_/u);
+	for (const overrides of [
+		{ GITHUB_EVENT_NAME: "pull_request" },
+		{ GITHUB_REF: "refs/heads/feature" },
+		{ GITHUB_REF_PROTECTED: "false" },
+		{ GITHUB_REPOSITORY: "fork/agent-infra" },
+		{ GITHUB_WORKFLOW_REF: "another-workflow" },
+	])
+		assert.throws(
+			() => select(request, { ...env, ...overrides }),
+			/PREVIEW_EXECUTOR_UNTRUSTED/u,
+		);
+});
+
 test("the private release reconstructs the event branch after checking the approved source and branch hash", (t) => {
 	const { dir, repository, env, event } = fixture(t);
 	const branch = "work/preview";
