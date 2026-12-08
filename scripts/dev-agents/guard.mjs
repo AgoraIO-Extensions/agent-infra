@@ -277,48 +277,90 @@ function codexRule(argv) {
 const STATE_NAME = /(^|\/)state\.mjs$/;
 const UNKNOWN_DIR = Symbol("unknown working directory");
 
-// The words node may run as its entry script. Options start with `-`; the
-// first other word is the entry, but when it follows an option without `=`
-// it may be that option's value, so the next one may be the entry too. The
-// words after the entry are the script's own arguments.
-function nodeEntries(argv) {
-	const entries = [];
-	let afterOption = false;
+// Node options that take their value as the next word; every other option
+// stands alone, so the first word after the options is the script.
+const NODE_VALUE_OPTIONS = new Set([
+	"-r",
+	"--require",
+	"--import",
+	"--loader",
+	"--experimental-loader",
+	"-C",
+	"--conditions",
+	"--input-type",
+	"--env-file",
+	"--env-file-if-exists",
+	"--title",
+	"--disable-warning",
+	"--redirect-warnings",
+	"--test-name-pattern",
+	"--test-skip-pattern",
+	"--test-reporter",
+	"--test-reporter-destination",
+	"--test-concurrency",
+	"--test-timeout",
+	"--watch-path",
+	"--inspect-port",
+	"--diagnostic-dir",
+	"--report-dir",
+	"--cpu-prof-dir",
+	"--heap-prof-dir",
+	"--dns-result-order",
+	"--unhandled-rejections",
+	"--experimental-default-type",
+	"--stack-size",
+	"--max-old-space-size",
+]);
+
+// nodeEntry() is the script `node` runs: the first word after its options
+// (or after `--`), or null for `-e`, `-p` and a bare `node`.
+function nodeEntry(argv) {
 	for (let index = 1; index < argv.length; index += 1) {
 		const word = argv[index];
-		if (word === "--") return [...entries, ...argv.slice(index + 1, index + 2)];
-		if (/^(?:-e|-p|-pe|--eval|--print)(?:=|$)/.test(word)) return entries;
+		if (word === "--") return argv[index + 1] ?? null;
+		if (/^(?:-e|-p|-pe|--eval|--print)(?:=|$)/.test(word)) return null;
 		if (/^-./.test(word)) {
-			afterOption = !word.includes("=");
+			if (!word.includes("=") && NODE_VALUE_OPTIONS.has(word)) index += 1;
 			continue;
 		}
-		entries.push(word);
-		if (!afterOption) return entries;
-		afterOption = false;
+		return word;
 	}
-	return entries;
+	return null;
 }
 
 function stateCopyRule(argv, cwd) {
-	for (const entry of nodeEntries(argv)) {
-		const word = entry.replace(/[)}]+$/, "");
-		if (/[$`]|^~(?!\/|$)/.test(word)) return unknownStateReason();
-		if (!STATE_NAME.test(word)) continue;
-		const expanded = word.replace(/^~(?=\/|$)/, homedir());
-		const absolute = expanded.startsWith("/");
-		if (!absolute && cwd === UNKNOWN_DIR) return unknownStateReason();
-		const path = absolute ? expanded : resolve(cwd, expanded);
-		if (!STATE_SCRIPT.test(path)) continue;
-		try {
-			if (realpathSync(path) === realpathSync(OWN_STATE)) continue;
-			if (readFileSync(path).equals(readFileSync(OWN_STATE))) continue;
-		} catch {
-			// No such file: node fails on it without touching shared state.
-			continue;
-		}
-		return `${path} 与 hook 所用的 state.mjs 不同，不能写共享状态目录。把命令里的 state.mjs 换成 ${OWN_STATE}，其余参数不变，重新执行。`;
+	const entry = nodeEntry(argv);
+	if (entry === null) return null;
+	const word = entry.replace(/[)}]+$/, "");
+	// A variable entry could expand to any copy of state.mjs.
+	if (/[$`]|^~(?!\/|$)/.test(word)) return unknownStateReason();
+	if (!STATE_NAME.test(word)) return null;
+	const expanded = word.replace(/^~(?=\/|$)/, homedir());
+	const absolute = expanded.startsWith("/");
+	if (!absolute && cwd === UNKNOWN_DIR) return unknownStateReason();
+	// Let the file system resolve the path the way node will: from the
+	// process's physical working directory, following links before `..`.
+	let real;
+	try {
+		real = realpathSync(absolute ? expanded : `${physical(cwd)}/${expanded}`);
+	} catch {
+		// No such file (or no such directory): node fails on it without
+		// touching shared state.
+		return null;
 	}
-	return null;
+	if (!STATE_SCRIPT.test(real)) return null;
+	if (real === realpathSync(OWN_STATE)) return null;
+	if (readFileSync(real).equals(readFileSync(OWN_STATE))) return null;
+	return `${real} 与 hook 所用的 state.mjs 不同，不能写共享状态目录。把命令里的 state.mjs 换成 ${OWN_STATE}，其余参数不变，重新执行。`;
+}
+
+// The physical directory a process started in `cwd` runs in.
+function physical(cwd) {
+	try {
+		return realpathSync(cwd);
+	} catch {
+		return cwd;
+	}
 }
 
 const unknownStateReason = () =>
@@ -338,7 +380,19 @@ function changeDirectory(cwd, argv) {
 		/^[-+]|[$`]|^~(?!\/|$)/.test(target)
 	)
 		return UNKNOWN_DIR;
-	return resolve(cwd, target.replace(/^~(?=\/|$)/, homedir()));
+	const expanded = target.replace(/^~(?=\/|$)/, homedir());
+	// `cd -P` resolves links before `..`; plain `cd` keeps the logical path,
+	// and the process runs in its physical directory (see physical()).
+	if (argv.slice(1).some((word) => /^-[A-Za-z@]*P/.test(word))) {
+		try {
+			return realpathSync(
+				expanded.startsWith("/") ? expanded : `${physical(cwd)}/${expanded}`,
+			);
+		} catch {
+			return UNKNOWN_DIR;
+		}
+	}
+	return resolve(cwd, expanded);
 }
 
 // Each simple command with the working directory it starts in. A `cd` moves

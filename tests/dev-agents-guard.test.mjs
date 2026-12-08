@@ -4,6 +4,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -317,6 +318,17 @@ test("shared state is written only by the state.mjs the hooks run", async () => 
 			mkdirSync(join(dir, "scripts", "dev-agents"), { recursive: true });
 		const staleScript = join(stale, "scripts", "dev-agents", "state.mjs");
 		writeFileSync(staleScript, "// an older copy\n");
+		// root/link points to root/deep/inner, so from inside it `..` is
+		// root/deep, where another stale copy sits; root/behind does not exist.
+		mkdirSync(join(root, "deep", "inner"), { recursive: true });
+		mkdirSync(join(root, "deep", "behind", "scripts", "dev-agents"), {
+			recursive: true,
+		});
+		writeFileSync(
+			join(root, "deep", "behind", "scripts", "dev-agents", "state.mjs"),
+			"// an older copy behind a link\n",
+		);
+		symlinkSync(join(root, "deep", "inner"), join(root, "link"));
 		copyFileSync(own, join(same, "scripts", "dev-agents", "state.mjs"));
 		const at = (cwd, command) => ({ ...bash(command), cwd });
 		const notify =
@@ -347,6 +359,12 @@ test("shared state is written only by the state.mjs the hooks run", async () => 
 			[stale, `bash -c 'sh -c "${inbox}"'`],
 			// A subshell runs its first command where it starts.
 			[stale, `( node ${staleScript} inbox )`],
+			// A boolean Node option before the script.
+			[stale, `node --no-warnings ${notify.slice(5)}`],
+			// Through a linked directory, `..` is resolved from where the link
+			// points, as the node process sees it.
+			[join(root, "link"), "node ../behind/scripts/dev-agents/state.mjs inbox"],
+			[root, "cd link && node ../behind/scripts/dev-agents/state.mjs inbox"],
 			// A state directory set for the call does not exempt an old copy.
 			[stale, `DEV_AGENTS_STATE_DIR=${root}/s ${notify}`],
 			[stale, `export DEV_AGENTS_STATE_DIR=${root}/s && ${notify}`],
@@ -380,6 +398,8 @@ test("shared state is written only by the state.mjs the hooks run", async () => 
 			// Only node's entry script is checked, not the script's arguments.
 			[stale, `node ${own} notify 4666 ${staleScript} --from x`],
 			[stale, `node scripts/check.mjs ${staleScript}`],
+			[stale, `node --no-warnings scripts/check.mjs ${staleScript}`],
+			[stale, `node ${own} notify 4666 "$TEXT" --from x`],
 			[root, notify],
 			[stale, "node --test tests/dev-agents-state.test.mjs"],
 		])
