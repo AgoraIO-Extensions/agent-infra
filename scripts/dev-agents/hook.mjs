@@ -5,7 +5,7 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -331,36 +331,54 @@ export function asksUser(text) {
 // Codex's question tool shows the question in the thread itself, so a turn
 // that called it is not waiting silently.
 const QUESTION_TOOL = /^request_user_input/;
-const TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024;
+const TRANSCRIPT_WINDOWS = [4, 16, 64, 256].map((mib) => mib * 1024 * 1024);
 
 // askedInTurn() tells whether the turn that is stopping called the question
 // tool. It reads the transcript backwards to the start of that turn; without a
 // readable transcript it answers no, so the reminder stays.
-export function askedInTurn(payload) {
+export function askedInTurn(
+	payload,
+	{ size = (file) => statSync(file).size } = {},
+) {
 	const path = payload?.transcript_path;
 	if (typeof path !== "string" || !path.endsWith(".jsonl")) return false;
-	let lines;
+	let total;
 	try {
-		lines = readTail(path, TRANSCRIPT_TAIL_BYTES).split("\n");
+		total = size(path);
 	} catch {
 		return false;
 	}
-	for (let index = lines.length - 1; index >= 0; index -= 1) {
-		if (!lines[index]) continue;
-		let item;
+	// Read back from the end in growing windows until this turn's start is in
+	// view, so a turn that wrote a lot after its question is still read whole.
+	for (const bytes of TRANSCRIPT_WINDOWS) {
+		let lines;
 		try {
-			item = JSON.parse(lines[index]);
+			lines = readTail(path, bytes).split("\n");
 		} catch {
-			continue;
+			return false;
 		}
-		const body = item?.payload ?? {};
-		if (body.type === "function_call" && QUESTION_TOOL.test(body.name ?? ""))
-			return true;
-		if (body.type === "task_started") {
-			if (!payload.turn_id || body.turn_id === payload.turn_id) return false;
+		const whole = total <= bytes;
+		// The first line of a partial window may be cut; it is skipped.
+		for (let index = lines.length - 1; index >= (whole ? 0 : 1); index -= 1) {
+			if (!lines[index]) continue;
+			let item;
+			try {
+				item = JSON.parse(lines[index]);
+			} catch {
+				continue;
+			}
+			const body = item?.payload ?? {};
+			if (body.type === "function_call" && QUESTION_TOOL.test(body.name ?? ""))
+				return true;
+			if (body.type === "task_started") {
+				if (!payload.turn_id || body.turn_id === payload.turn_id) return false;
+			}
 		}
+		if (whole) return false;
 	}
-	return false;
+	// The turn's start lies beyond the largest window: whether it asked cannot
+	// be told, so no reminder is given.
+	return true;
 }
 
 // waitingOnUser() catches a main session that stops to wait for the user

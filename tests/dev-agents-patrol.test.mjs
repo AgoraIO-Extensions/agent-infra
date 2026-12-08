@@ -1647,6 +1647,22 @@ test("a question asked through the Codex question tool this turn is not a silent
 		};
 		// Asked in this turn: the user sees the question in Codex.
 		assert.equal(await ask([started("turn-1"), started("turn-2"), asked]), "");
+		// Asked in this turn, then more than 4 MiB written after the question.
+		const output = line("response_item", {
+			type: "function_call_output",
+			output: "o".repeat(1000),
+		});
+		const long = Array.from({ length: 5000 }, () => output);
+		assert.equal(
+			await ask([started("turn-1"), started("turn-2"), asked, ...long]),
+			"",
+		);
+		// Asked only in an earlier turn, with the same amount after this
+		// turn's start: still a silent wait.
+		assert.match(
+			await ask([started("turn-1"), asked, started("turn-2"), ...long]),
+			/没有登记由用户处理的人工事项/,
+		);
 		// Asked only in an earlier turn: this turn's wait is still silent.
 		assert.match(
 			await ask([started("turn-1"), asked, started("turn-2")]),
