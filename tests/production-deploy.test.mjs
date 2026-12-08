@@ -4128,14 +4128,14 @@ test("production CLI rejects a recreated measurement ledger carrying the same re
 	assert.equal(h.resultSecret().data[field], replacement.data[field]);
 });
 
-function seedClosedSenderLogList(h) {
+function seedClosedSenderLogList(h, phase = "plan") {
 	const list = join(h.root, "closed-sender-log-list");
 	writeFileSync(
 		list,
 		Array.from(
 			{ length: 29 },
 			(_, i) =>
-				`2026-01-02T00:00:00Z deploy-log-${500 + i}-1-plan ordinary-${i} 1\n`,
+				`2026-01-02T00:00:00Z deploy-log-${500 + i}-1-${phase} ordinary-${i} 1\n`,
 		).join(""),
 	);
 	return list;
@@ -4254,6 +4254,44 @@ test("log storage retains existing legacy unknown references until their outcome
 			);
 		});
 	}
+});
+
+test("log storage retains current output when pending references fill the retention budget", (t) => {
+	const { h, field, key, attempt } = closedSenderRecoveryFixture(t, {
+		logStorage: true,
+	});
+	const list = seedClosedSenderLogList(h, "apply");
+	const ledger = h.resultSecret();
+	const data = JSON.parse(
+		gunzipSync(Buffer.from(ledger.data[field], "base64")),
+	);
+	const runs = [
+		attempt.origin.run,
+		...Array.from({ length: 29 }, (_, i) => String(500 + i)),
+	];
+	data.records[key] = {
+		legacy: {
+			...data.records[key].legacy,
+			outcome: "unknown",
+			history: runs.map((run, index) => ({
+				run,
+				attempt: "1",
+				executorSha: attempt.origin.tool.sourceSha,
+				id: String(1000 + index),
+				digest: `sha256:${"8".repeat(64)}`,
+			})),
+		},
+	};
+	ledger.data[field] = gzipSync(JSON.stringify(data)).toString("base64");
+	writeFileSync(join(h.root, "cache.json"), JSON.stringify(ledger));
+
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "status" }),
+		0,
+		h.receipt().error,
+	);
+	assert.match(readFileSync(list, "utf8"), /deploy-log-42-1-plan/u);
+	assert.doesNotMatch(h.logCalls(), /delete --raw/u);
 });
 
 test("Apply rejects a different executor tree in the verified native Plan before preflight", (t) => {

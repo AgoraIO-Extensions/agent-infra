@@ -210,9 +210,10 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
   -o jsonpath='{.data.output\.log\.gz}' | base64 -d | gunzip
 ```
 
-执行器通常保留 30 份输出，优先保留受保护预检账本中未结清原预约引用的 Apply 日志。账本无法读取时，
-本次仍保存新日志并暂缓裁剪。部署日志专用命名空间为 `agent-infra-deploy-logs`，旧回执使用
-`agent-infra-deployer`。过渡期两个位置共用保留数量。专用命名空间已创建但日志安装未就绪时，执行与原运行重查暂停。
+执行器通常保留 30 份输出，优先保留本次回执的日志和受保护预检账本中未结清尝试引用的 Apply 日志。
+这些日志占满保留量时可超出 30 份，仍受现有 Secret 大小和命名空间配额约束。账本无法读取时，本次仍保存新日志并暂缓裁剪。
+部署日志专用命名空间为 `agent-infra-deploy-logs`，旧回执使用 `agent-infra-deployer`。过渡期两个位置共用
+保留数量。专用命名空间已创建但日志安装未就绪时，执行与原运行重查暂停。
 执行器未确认本次专用日志保存成功时，回执标记失败。已完成的业务步骤请按原 run 和 attempt 核对。
 部署负责人恢复日志安装后，可按原 run 和 attempt 重查保留的输出。
 

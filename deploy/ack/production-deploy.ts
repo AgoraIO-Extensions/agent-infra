@@ -3273,8 +3273,8 @@ async function storeLog(context: Context, prune = true): Promise<void> {
 		const pending = await createPreflightAttemptStore(baselineKubectl(context)).unresolvedRunRefs();
 		const protectedLogs = new Set(pending.map(({ run, attempt }) => `deploy-log-${run}-${attempt}-apply`));
 		logs.sort((a, b) => b.created.localeCompare(a.created) || b.log.localeCompare(a.log));
-		const ordinary = logs.filter(old => !protectedLogs.has(old.log) &&
-			!context.originalPreflightLogs?.has(`${old.namespace}/${old.log}/${old.uid}`));
+		const ordinary = logs.filter(old => (old.namespace !== target || old.log !== name) &&
+			!protectedLogs.has(old.log) && !context.originalPreflightLogs?.has(`${old.namespace}/${old.log}/${old.uid}`));
 		const ordinaryLimit = Math.max(0, keptLogs - (logs.length - ordinary.length));
 		let incomplete = false;
 		for (const old of ordinary.slice(ordinaryLimit)) {
