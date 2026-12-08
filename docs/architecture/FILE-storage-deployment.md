@@ -143,8 +143,8 @@ Worker 只接收这份非机密投影。对象存储配置和凭据保留在 API
 相应 Sandbox 服务认证。其用途以 [Runtime HLD §7.3.1](HLD-agent-runtime-M1.md#731-pi-检查点恢复与生命周期接口)
 为准。
 
-Platform API 的文件部署配置可添加 `checkpoints`，指定独占的 `region`、`bucket` 和
-`prefix`，以及 `maxPartBytes`、`maxDeltas`、`maxDeltaBytes`、`timeoutMs` 和
+Platform API 的文件部署配置可添加 `checkpoints`，指定 `region`、已获授权的 `bucket` 和
+检查点独占的 `prefix`，以及 `maxPartBytes`、`maxDeltas`、`maxDeltaBytes`、`timeoutMs` 和
 `maxConcurrentTransfers`。自定义后端可同时指定 `endpoint`、`credentialsFile`。
 `maxPartBytes` 允许 128 MiB 至 1 GiB，一个归档至多 128 段。该配置只限制新意图。
 已有意图仍可按原分段清单完成上传和确认，已确认分段仍按固定版本读取。协议见
