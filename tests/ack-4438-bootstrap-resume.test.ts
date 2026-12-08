@@ -9,13 +9,14 @@ import {
 } from "../deploy/ack/external-service-acceptance/bootstrap.ts";
 import {
 	type InstallationAdmission,
+	type ProbeJournal,
 	planBootstrapResume,
+	probeJournalSource,
 	type Snapshot,
 } from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
 import {
+	type Declaration,
 	namespace,
-	type ObjectKind,
-	resourceTypes,
 } from "../deploy/ack/external-service-acceptance/objects.ts";
 
 const namespaceUid = "7c10ed82-51c9-4258-a346-0afd6e938246";
@@ -148,76 +149,10 @@ test("unknown origin, drift and unexpected authorization stop the first write", 
 const installer = "original-installer";
 const callerSha256 = createHash("sha256").update(installer).digest("hex");
 
-function admissionProbe(missing?: ObjectKind): InstallationAdmission {
-	const writer = writerIdentity("10", "20");
-	return {
-		writer,
-		namespaceUid,
-		callerSha256,
-		request(args, manifest) {
-			if (args[0] === "get") {
-				assert.deepEqual(args, ["get", "namespace", namespace, "-o", "json"]);
-				return {
-					status: 0,
-					stdout: JSON.stringify(fixture().snapshot.namespace),
-					stderr: "",
-				};
-			}
-			if (!manifest) {
-				assert.deepEqual(args, ["auth", "whoami", "-o", "json"]);
-				return {
-					status: 0,
-					stdout: JSON.stringify({
-						status: {
-							userInfo: {
-								username: installer,
-								groups: ["original-group", "system:authenticated"],
-							},
-						},
-					}),
-					stderr: "",
-				};
-			}
-			if (manifest.kind === "SelfSubjectAccessReview") {
-				assert.deepEqual(args, ["create", "-f", "-", "-o", "json"]);
-				const { name, resource, verb } = manifest.spec.resourceAttributes;
-				assert.equal(verb, "impersonate");
-				if (resource === "users") assert.equal(name, writer);
-				else
-					assert.ok(["original-group", "system:authenticated"].includes(name));
-				return {
-					status: 0,
-					stdout: JSON.stringify({ status: { allowed: true } }),
-					stderr: "",
-				};
-			}
-			assert.deepEqual(args, [
-				`--as=${writer}`,
-				"--as-group=original-group",
-				"--as-group=system:authenticated",
-				"create",
-				"--dry-run=server",
-				"-f",
-				"-",
-				"-o",
-				"json",
-			]);
-			assert.equal(manifest.metadata.namespace, namespace);
-			const name = policyName(manifest.kind);
-			return manifest.kind === missing
-				? { status: 0, stdout: "dry-run accepted", stderr: "" }
-				: {
-						status: 1,
-						stdout: "",
-						stderr: `Error from server (Forbidden): ValidatingAdmissionPolicy '${name}' with binding '${name}' denied request: Receiver object differs from the reviewed declaration`,
-					};
-		},
-	};
-}
-
-test("all six current Policy generations gate the Deny bindings, and all six recorded bindings gate RBAC", () => {
+function installedAdmissions() {
 	const { original, snapshot, observed } = fixture();
-	const store = (index: number, generation?: number) => {
+	for (let index = 0; index < 12; index++) {
+		if (index === 0 || index === 2) continue;
 		const object = desired[index];
 		const metadata = {
 			...object.metadata,
@@ -226,7 +161,7 @@ test("all six current Policy generations gate the Deny bindings, and all six rec
 					? snapshot.created[2].metadata.uid
 					: `00000000-0000-0000-0000-${String(index).padStart(12, "0")}`,
 			resourceVersion: String(74052340 + index),
-			generation,
+			generation: index === 4 ? 2 : 1,
 		};
 		snapshot.writes[index] = {
 			apiVersion: object.apiVersion,
@@ -236,103 +171,243 @@ test("all six current Policy generations gate the Deny bindings, and all six rec
 		snapshot.live[index] = {
 			...object,
 			metadata,
-			...(object.kind === "ValidatingAdmissionPolicy" && generation
-				? { status: observed(generation) }
+			...(object.kind === "ValidatingAdmissionPolicy"
+				? { status: observed(metadata.generation) }
 				: {}),
 		};
-	};
-	for (const index of [4, 6, 8, 10]) store(index, index === 4 ? 2 : 1);
-	stored(snapshot, 4).status = observed(1);
-	assert.throws(() =>
-		planBootstrapResume("bindings", original, desired, snapshot),
-	);
-	stored(snapshot, 4).status = { observedGeneration: 2 };
-	assert.throws(() =>
-		planBootstrapResume("bindings", original, desired, snapshot),
-	);
-	stored(snapshot, 4).status = {
-		observedGeneration: 2,
-		typeChecking: { expressionWarnings: [{}] },
-	};
-	assert.throws(() =>
-		planBootstrapResume("bindings", original, desired, snapshot),
-	);
-	stored(snapshot, 4).status = observed(2);
-	assert.equal(
-		planBootstrapResume("bindings", original, desired, snapshot).create.length,
-		6,
-	);
-	for (const index of [1, 3, 5, 7, 9, 11]) store(index, 1);
-	stored(snapshot, 11).spec = { validationActions: ["Warn"] };
-	assert.throws(() => planBootstrapResume("rbac", original, desired, snapshot));
-	store(11, 1);
-	assert.throws(
-		() => planBootstrapResume("rbac", original, desired, snapshot),
-		/admission probes required/u,
-	);
-	for (const kind of Object.keys(resourceTypes) as ObjectKind[]) {
-		assert.throws(
-			() =>
-				planBootstrapResume(
-					"rbac",
-					original,
-					desired,
-					snapshot,
-					admissionProbe(kind),
-				),
-			new RegExp(policyName(kind), "u"),
-		);
 	}
-	const configmap = policyName("ConfigMap");
-	const expected = `Error from server (Forbidden): ValidatingAdmissionPolicy '${configmap}' with binding '${configmap}' denied request: Receiver object differs from the reviewed declaration`;
-	const unproven = [
-		{
-			status: 1,
-			stderr: "Error from server (Forbidden): User cannot create configmaps",
+	return { original, snapshot };
+}
+
+function simulatedInstaller(snapshot: Snapshot) {
+	const state = structuredClone(snapshot);
+	const writes: string[] = [];
+	const journal: ProbeJournal = {
+		source: probeJournalSource(desired, callerSha256),
+		trials: [],
+	};
+	let saved: ProbeJournal | undefined;
+	const response = (object: unknown) => ({
+		status: 0,
+		stdout: JSON.stringify(object),
+		stderr: "",
+	});
+	const io: InstallationAdmission = {
+		writer: writerIdentity("10", "20"),
+		namespaceUid,
+		callerSha256,
+		journal,
+		save() {
+			saved = structuredClone(journal);
 		},
-		{
-			status: 1,
-			stderr: expected.replace(
-				"Receiver object differs from the reviewed declaration",
-				"expression evaluation failed",
+		request(args, input) {
+			if (args[0] === "auth") {
+				assert.deepEqual(args, ["auth", "whoami", "-o", "json"]);
+				return response({
+					status: {
+						userInfo: { username: installer, groups: ["system:authenticated"] },
+					},
+				});
+			}
+			if (args[0] === "get" && args[1] === "namespace")
+				return response(state.namespace);
+			if (args[0] === "get" && args.includes("--ignore-not-found"))
+				return { status: 0, stdout: "", stderr: "" };
+			if (args[0] === "create") {
+				assert.deepEqual(args, [
+					"create",
+					"--dry-run=server",
+					"-f",
+					"-",
+					"-o",
+					"json",
+				]);
+				const manifest = input as Declaration;
+				assert.equal(manifest.metadata.namespace, namespace);
+				const name = policyName(manifest.kind);
+				const entry = journal.trials.at(-1);
+				assert.ok(entry?.opened && !entry.closed && entry.name === name);
+				if (
+					!manifest.metadata.labels[
+						"agent-infra.agora.io/ack-4438-admission-probe"
+					]
+				)
+					return response(manifest);
+				return {
+					status: 1,
+					stdout: "",
+					stderr: `Error from server (Forbidden): ValidatingAdmissionPolicy '${name}' with binding '${name}' denied request: Receiver object differs from the reviewed declaration`,
+				};
+			}
+			const object = state.live.find(
+				(item) =>
+					item &&
+					item.metadata.name === args[2] &&
+					item.kind.toLowerCase() === args[1],
+			);
+			if (args[0] === "wait") return response(null);
+			assert.ok(object);
+			if (args[0] === "get") return response(object);
+			assert.equal(args[0], "patch");
+			assert.deepEqual(args.slice(3), [
+				"--type=json",
+				"--patch-file=/dev/stdin",
+				"-o",
+				"json",
+			]);
+			const spec = object.spec as { matchConditions: { expression: string }[] };
+			const [uid, version, definition, patch] = input as {
+				op: string;
+				path: string;
+				value: unknown;
+			}[];
+			assert.deepEqual(uid, {
+				op: "test",
+				path: "/metadata/uid",
+				value: object.metadata.uid,
+			});
+			assert.deepEqual(version, {
+				op: "test",
+				path: "/metadata/resourceVersion",
+				value: object.metadata.resourceVersion,
+			});
+			assert.deepEqual(definition, { op: "test", path: "/spec", value: spec });
+			assert.deepEqual(patch, {
+				op: "replace",
+				path: "/spec/matchConditions/0/expression",
+				value: patch.value,
+			});
+			const entry = saved?.trials.at(-1);
+			assert.equal(
+				entry?.name,
+				args[2],
+				"intent must be persisted before PATCH",
+			);
+			assert.equal(typeof patch.value, "string");
+			spec.matchConditions[0].expression = String(patch.value);
+			if (!entry?.opened) {
+				assert.match(
+					spec.matchConditions[0].expression,
+					/request.dryRun == true && request.operation == "CREATE"/u,
+				);
+				assert.match(
+					spec.matchConditions[0].expression,
+					/request.userInfo.username == "original-installer"/u,
+				);
+			}
+			object.metadata.resourceVersion = String(
+				Number(object.metadata.resourceVersion) + 1,
+			);
+			const generation = Number(object.metadata.generation) + 1;
+			object.metadata.generation = generation;
+			object.status = { observedGeneration: generation, typeChecking: {} };
+			writes.push(args[2]);
+			return response(object);
+		},
+	};
+	return { io, state, writes };
+}
+
+test("current zero warning and the six original Deny receipts precede any probe writes", () => {
+	const { original, snapshot } = installedAdmissions();
+	const { io, writes } = simulatedInstaller(snapshot);
+	const binding = stored(snapshot, 11);
+	const before = binding.spec;
+	binding.spec = { validationActions: ["Warn"] };
+	assert.throws(() =>
+		planBootstrapResume("probe-and-plan-rbac", original, desired, snapshot, io),
+	);
+	binding.spec = before;
+	const object = stored(snapshot, 4);
+	const status = object.status;
+	for (const invalid of [
+		{ observedGeneration: 1, typeChecking: {} },
+		{ observedGeneration: 2 },
+		{ observedGeneration: 2, typeChecking: { expressionWarnings: [{}] } },
+	]) {
+		object.status = invalid;
+		assert.throws(() =>
+			planBootstrapResume(
+				"probe-and-plan-rbac",
+				original,
+				desired,
+				snapshot,
+				io,
 			),
-		},
-		{ status: null, stderr: expected },
-		{ status: 0, stderr: expected },
-	];
-	for (const result of unproven) {
-		const probe = admissionProbe();
-		const request = probe.request;
-		probe.request = (args, manifest) =>
-			manifest && manifest.kind !== "SelfSubjectAccessReview"
-				? { ...result, stdout: "" }
-				: request(args, manifest);
-		assert.throws(
-			() => planBootstrapResume("rbac", original, desired, snapshot, probe),
-			/Exact Deny probe was not observed/u,
 		);
 	}
-	const unauthorized = admissionProbe();
-	const request = unauthorized.request;
-	unauthorized.request = (args, manifest) =>
-		manifest?.kind === "SelfSubjectAccessReview"
-			? {
-					status: 0,
-					stdout: JSON.stringify({ status: { allowed: false } }),
-					stderr: "",
-				}
-			: request(args, manifest);
+	object.status = status;
+	assert.deepEqual(writes, []);
 	assert.throws(
 		() =>
-			planBootstrapResume("rbac", original, desired, snapshot, unauthorized),
-		/required existing impersonation/u,
+			planBootstrapResume("probe-and-plan-rbac", original, desired, snapshot),
+		/journal and original caller/u,
 	);
+});
+
+test("a stale snapshot, foreign journal or unexpected live RBAC prevent the first PATCH", () => {
+	const { original, snapshot } = installedAdmissions();
+	const { io, state, writes } = simulatedInstaller(snapshot);
+	const storedPolicy = stored(state, 0);
+	const initialVersion = storedPolicy.metadata.resourceVersion;
+	storedPolicy.metadata.resourceVersion = "90000000";
+	assert.throws(
+		() =>
+			planBootstrapResume(
+				"probe-and-plan-rbac",
+				original,
+				desired,
+				snapshot,
+				io,
+			),
+		/Policy revision drift/u,
+	);
+	storedPolicy.metadata.resourceVersion = initialVersion;
+	io.journal.source = "foreign";
+	assert.throws(
+		() =>
+			planBootstrapResume(
+				"probe-and-plan-rbac",
+				original,
+				desired,
+				snapshot,
+				io,
+			),
+		/journal source/u,
+	);
+	io.journal.source = probeJournalSource(desired, callerSha256);
+	const request = io.request;
+	io.request = (args, input) =>
+		args.includes("--ignore-not-found")
+			? {
+					status: 0,
+					stdout: "role.rbac.authorization.k8s.io/already-present",
+					stderr: "",
+				}
+			: request(args, input);
+	assert.throws(
+		() =>
+			planBootstrapResume(
+				"probe-and-plan-rbac",
+				original,
+				desired,
+				snapshot,
+				io,
+			),
+		/Unexpected existing or unreadable installer RBAC/u,
+	);
+	assert.deepEqual(writes, []);
+});
+
+test("the original caller verifies all six before any RBAC plan and retracts each original UID", () => {
+	const { original, snapshot } = installedAdmissions();
+	const { io, state, writes } = simulatedInstaller(snapshot);
 	const admitted = planBootstrapResume(
-		"rbac",
+		"probe-and-plan-rbac",
 		original,
 		desired,
 		snapshot,
-		admissionProbe(),
+		io,
 	);
 	assert.equal(admitted.denials?.length, 6);
 	assert.deepEqual(
@@ -346,9 +421,118 @@ test("all six current Policy generations gate the Deny bindings, and all six rec
 			"ClusterRoleBinding",
 		],
 	);
-	for (const index of [12, 13, 14, 15, 16, 17]) store(index);
+	assert.equal(writes.length, 12);
+	for (const trial of io.journal.trials) {
+		assert.ok(trial.opened && trial.closed);
+		assert.equal(trial.closed.uid, trial.before.uid);
+		assert.equal(trial.closed.generation, trial.before.generation + 2);
+		assert.equal(trial.closed.sha256, trial.before.sha256);
+	}
 	assert.deepEqual(
-		planBootstrapResume("finish", original, desired, snapshot).create,
-		[],
+		state.live.slice(0, 12).map((object) => object?.spec),
+		snapshot.live.slice(0, 12).map((object) => object?.spec),
 	);
+});
+
+test("a generic authorization refusal stops RBAC and retracts only the acknowledged probe", () => {
+	const { original, snapshot } = installedAdmissions();
+	const { io, state, writes } = simulatedInstaller(snapshot);
+	const request = io.request;
+	io.request = (args, input) =>
+		args[0] === "create"
+			? {
+					status: 1,
+					stdout: "",
+					stderr:
+						'Error from server (Forbidden): synthetic User cannot create resource "configmaps"',
+				}
+			: request(args, input);
+	assert.throws(
+		() =>
+			planBootstrapResume(
+				"probe-and-plan-rbac",
+				original,
+				desired,
+				snapshot,
+				io,
+			),
+		/Negative dry-run ack-4438-receivers-configmap: authorization denied \(exit 1\)/u,
+	);
+	assert.equal(writes.length, 2);
+	assert.deepEqual(stored(state, 0).spec, stored(snapshot, 0).spec);
+	assert.ok(io.journal.trials[0].closed);
+});
+
+test("a missing response stops before any attempted retraction or later policy", () => {
+	const { original, snapshot } = installedAdmissions();
+	const { io, writes, state } = simulatedInstaller(snapshot);
+	const request = io.request;
+	io.request = (args, input) => {
+		const result = request(args, input);
+		return args[0] === "patch"
+			? { status: null, stdout: "", stderr: "" }
+			: result;
+	};
+	assert.throws(
+		() =>
+			planBootstrapResume(
+				"probe-and-plan-rbac",
+				original,
+				desired,
+				snapshot,
+				io,
+			),
+		/PATCH failed/u,
+	);
+	assert.equal(writes.length, 1);
+	assert.equal(io.journal.trials[0].opened, undefined);
+	assert.throws(
+		() =>
+			planBootstrapResume("probe-and-plan-rbac", original, desired, state, io),
+		/pending Policy trial/u,
+	);
+	assert.throws(
+		() => planBootstrapResume("retract-probe", original, desired, state, io),
+		/Missing temporary Policy write receipt/u,
+	);
+	assert.equal(writes.length, 1);
+});
+
+test("only explicit retraction resolves an acknowledged temporary state", () => {
+	const { original, snapshot } = installedAdmissions();
+	const { io, writes, state } = simulatedInstaller(snapshot);
+	const request = io.request;
+	io.request = (args, input) =>
+		args[0] === "patch" && writes.length === 1
+			? { status: 1, stdout: "", stderr: "conflict" }
+			: request(args, input);
+	assert.throws(
+		() =>
+			planBootstrapResume(
+				"probe-and-plan-rbac",
+				original,
+				desired,
+				snapshot,
+				io,
+			),
+		/PATCH failed/u,
+	);
+	assert.ok(io.journal.trials[0].opened);
+	assert.equal(io.journal.trials[0].closed, undefined);
+	assert.throws(
+		() =>
+			planBootstrapResume("probe-and-plan-rbac", original, desired, state, io),
+		/pending Policy trial/u,
+	);
+	io.request = request;
+	const result = planBootstrapResume(
+		"retract-probe",
+		original,
+		desired,
+		state,
+		io,
+	);
+	assert.deepEqual(result.create, []);
+	assert.deepEqual(stored(state, 0).spec, stored(snapshot, 0).spec);
+	assert.ok(io.journal.trials[0].closed);
 });

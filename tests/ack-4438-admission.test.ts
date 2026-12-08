@@ -13,12 +13,15 @@ import {
 } from "../deploy/ack/external-service-acceptance/bootstrap.ts";
 import {
 	deploymentPolicyPatch,
+	type ProbeJournal,
+	probeJournalSource,
 	verifyReceiverDenials,
 } from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
 import {
 	type Declaration,
 	declaredObjects,
 	namespace,
+	resourceTypes,
 } from "../deploy/ack/external-service-acceptance/objects.ts";
 
 // The isolated API Server fixture installs generated admission and RBAC
@@ -181,7 +184,14 @@ async function checkDeploymentVariants(
 }
 
 type StoredPolicy = {
-	metadata: { uid: string; resourceVersion: string; generation: number };
+	apiVersion: string;
+	kind: string;
+	metadata: {
+		name: string;
+		uid: string;
+		resourceVersion: string;
+		generation: number;
+	};
 	spec: unknown;
 	status?: {
 		observedGeneration?: number;
@@ -263,7 +273,7 @@ async function observedPolicy(connection: string[], written: StoredPolicy) {
 			kubectl(connection, [
 				"get",
 				"validatingadmissionpolicy",
-				policyName("Deployment"),
+				written.metadata.name,
 				"-o",
 				"json",
 			]),
@@ -478,7 +488,50 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 							properties: {
 								spec: {
 									type: "object",
-									"x-kubernetes-preserve-unknown-fields": true,
+									properties: {
+										secretName: { type: "string" },
+										dnsNames: { type: "array", items: { type: "string" } },
+										issuerRef: {
+											type: "object",
+											properties: {
+												name: { type: "string" },
+												kind: { type: "string" },
+												group: { type: "string" },
+											},
+										},
+										privateKey: {
+											type: "object",
+											properties: { rotationPolicy: { type: "string" } },
+										},
+										isCA: { type: "boolean" },
+										commonName: { type: "string" },
+										literalSubject: { type: "string" },
+										subject: {
+											type: "object",
+											"x-kubernetes-preserve-unknown-fields": true,
+										},
+										...Object.fromEntries(
+											["uris", "ipAddresses", "emailAddresses"].map((key) => [
+												key,
+												{ type: "array", items: { type: "string" } },
+											]),
+										),
+										otherNames: {
+											type: "array",
+											items: {
+												type: "object",
+												"x-kubernetes-preserve-unknown-fields": true,
+											},
+										},
+										keystores: {
+											type: "object",
+											"x-kubernetes-preserve-unknown-fields": true,
+										},
+										secretTemplate: {
+											type: "object",
+											"x-kubernetes-preserve-unknown-fields": true,
+										},
+									},
 								},
 							},
 						},
@@ -490,6 +543,7 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 	const crd = kubectl(connection, [
 		"wait",
 		"--for=condition=Established",
+		"--timeout=15s",
 		"crd/certificates.cert-manager.io",
 	]);
 	assert.equal(crd.status, 0, crd.stderr);
@@ -512,51 +566,232 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 		assert.deepEqual(binding.spec.validationActions, ["Deny"]);
 		create(binding);
 	}
-	const notYetAuthorized = kubectl(connection, [
-		`--as=${writer}`,
-		"auth",
-		"can-i",
-		"create",
-		"deployments",
-		"-n",
-		namespace,
-	]);
-	assert.equal(notYetAuthorized.status, 1, notYetAuthorized.stderr);
-	assert.equal(notYetAuthorized.stdout.trim(), "no");
-
-	const identity = resultJson<{ status: { userInfo: { username: string } } }>(
-		kubectl(connection, ["auth", "whoami", "-o", "json"]),
-	);
-	const admission = {
-		writer,
-		namespaceUid,
-		callerSha256: createHash("sha256")
-			.update(identity.status.userInfo.username)
-			.digest("hex"),
-		request: (args: string[], input?: object) =>
-			kubectl(connection, args, input),
-	};
-	const missingBinding = await awaitProbe(() => {
-		try {
-			verifyReceiverDenials(admission);
-		} catch (error) {
-			assert.match(
-				String(error),
-				/Exact Deny probe was not observed: ack-4438-receivers-ingress/u,
-			);
-			return true;
-		}
-		assert.fail("RBAC probe gate passed with the Ingress binding absent");
+	const manifests = declaredObjects().objects;
+	const runtimeProbes = Object.keys(resourceTypes).map((kind) => {
+		const manifest = manifests.find((item) => item.kind === kind);
+		assert.ok(manifest);
+		return manifest;
 	});
-	assert.ok(missingBinding);
-	create(lastBinding);
-	const denials = await awaitProbe(() => verifyReceiverDenials(admission));
-	assert.deepEqual(
-		denials.map(({ policy }) => policy),
-		bindings.map(({ metadata }) => metadata.name),
+	const invalid = (manifest: Declaration) => ({
+		...manifest,
+		metadata: {
+			...manifest.metadata,
+			labels: {
+				...manifest.metadata.labels,
+				"agent-infra.agora.io/ack-4438-admission-probe": "true",
+			},
+		},
+	});
+	const probeArgs = ["create", "--dry-run=server", "-f", "-", "-o", "json"];
+	const kindDenial = (
+		result: ReturnType<typeof kubectl>,
+		manifest: Declaration,
+	) => {
+		const policy = policyName(manifest.kind);
+		assert.equal(result.status, 1, result.stderr);
+		assert.ok(
+			result.stderr.includes(
+				`ValidatingAdmissionPolicy '${policy}' with binding '${policy}' denied request: Receiver object differs from the reviewed declaration`,
+			),
+			result.stderr,
+		);
+	};
+
+	await t.test(
+		"privileged fixture separates a missing binding from an active Deny",
+		async () => {
+			const installer = resultJson<{
+				status: { userInfo: { groups: string[] } };
+			}>(kubectl(connection, ["auth", "whoami", "-o", "json"])).status.userInfo;
+			assert.ok(installer.groups.includes("system:masters"));
+			const privileged = [
+				...connection,
+				`--as=${writer}`,
+				...installer.groups.map((group) => `--as-group=${group}`),
+			];
+			await awaitProbe(() => {
+				for (const manifest of runtimeProbes.slice(0, -1)) {
+					kindDenial(
+						kubectl(privileged, probeArgs, invalid(manifest)),
+						manifest,
+					);
+				}
+			});
+			const manifest = runtimeProbes.at(-1);
+			assert.ok(manifest);
+			assert.equal(kubectl(privileged, probeArgs, invalid(manifest)).status, 0);
+			create(lastBinding);
+			await awaitProbe(() => {
+				kindDenial(kubectl(privileged, probeArgs, invalid(manifest)), manifest);
+			});
+		},
 	);
-	console.log(
-		"All six fixed Deny bindings rejected server dry-runs before the dedicated RBAC was installed",
+
+	await t.test(
+		"installer authorized by User reaches all six policies without inheriting group permissions",
+		async () => {
+			const fixtureInstaller = "ack-4438-test-original-installer";
+			const identity = {
+				apiGroup: "rbac.authorization.k8s.io",
+				kind: "User",
+				name: fixtureInstaller,
+			};
+			const rbac = "rbac.authorization.k8s.io/v1";
+			const role = "ack-4438-test-probe-installer";
+			const clusterRules = [
+				{
+					apiGroups: [""],
+					resources: ["namespaces"],
+					resourceNames: [namespace],
+					verbs: ["get"],
+				},
+				{
+					apiGroups: ["admissionregistration.k8s.io"],
+					resources: ["validatingadmissionpolicies"],
+					verbs: ["get", "list", "watch", "patch"],
+				},
+				{
+					apiGroups: ["admissionregistration.k8s.io"],
+					resources: ["validatingadmissionpolicybindings"],
+					verbs: ["get"],
+				},
+			];
+			create({
+				apiVersion: rbac,
+				kind: "ClusterRole",
+				metadata: { name: role },
+				rules: clusterRules,
+			});
+			create({
+				apiVersion: rbac,
+				kind: "ClusterRoleBinding",
+				metadata: { name: role },
+				roleRef: {
+					apiGroup: "rbac.authorization.k8s.io",
+					kind: "ClusterRole",
+					name: role,
+				},
+				subjects: [identity],
+			});
+			create({
+				apiVersion: rbac,
+				kind: "Role",
+				metadata: { name: role, namespace },
+				rules: Object.values(resourceTypes).map(({ group, plural }) => ({
+					apiGroups: [group],
+					resources: [plural],
+					verbs: ["create"],
+				})),
+			});
+			create({
+				apiVersion: rbac,
+				kind: "RoleBinding",
+				metadata: { name: role, namespace },
+				roleRef: {
+					apiGroup: "rbac.authorization.k8s.io",
+					kind: "Role",
+					name: role,
+				},
+				subjects: [identity],
+			});
+
+			const user = [
+				...connection,
+				`--as=${fixtureInstaller}`,
+				"--as-group=system:authenticated",
+			];
+			const caller = resultJson<{
+				status: { userInfo: { username: string; groups: string[] } };
+			}>(kubectl(user, ["auth", "whoami", "-o", "json"])).status.userInfo;
+			assert.equal(caller.username, fixtureInstaller);
+			assert.deepEqual(caller.groups, ["system:authenticated"]);
+			const legacyShape = [
+				...connection,
+				`--as=${writer}`,
+				...caller.groups.map((group) => `--as-group=${group}`),
+			];
+			for (const manifest of runtimeProbes) {
+				const { group, plural } = resourceTypes[manifest.kind];
+				const allowed = kubectl(user, [
+					"auth",
+					"can-i",
+					"create",
+					group ? `${plural}.${group}` : plural,
+					"-n",
+					namespace,
+				]);
+				assert.equal(allowed.status, 0, allowed.stderr);
+				assert.equal(allowed.stdout.trim(), "yes");
+				const red = kubectl(legacyShape, probeArgs, invalid(manifest));
+				assert.equal(red.status, 1, red.stderr);
+				assert.match(red.stderr, /Forbidden.*cannot create resource/u);
+				assert.doesNotMatch(red.stderr, /ValidatingAdmissionPolicy/u);
+				console.log(
+					`${manifest.kind}: original installer CREATE allowed; copied groups did not authorize the writer`,
+				);
+			}
+
+			const pairs = await Promise.all(
+				bindings.map(async (binding) => {
+					const declaration = items.find(
+						(item) =>
+							item.kind === "ValidatingAdmissionPolicy" &&
+							item.metadata.name === binding.metadata.name,
+					);
+					assert.ok(declaration);
+					const read = (resource: string) =>
+						resultJson<StoredPolicy>(
+							kubectl(user, [
+								"get",
+								resource,
+								binding.metadata.name,
+								"-o",
+								"json",
+							]),
+						);
+					return {
+						declaration,
+						live: await observedPolicy(user, read("validatingadmissionpolicy")),
+						binding: read("validatingadmissionpolicybinding"),
+					};
+				}),
+			);
+			const callerSha256 = createHash("sha256")
+				.update(caller.username)
+				.digest("hex");
+			const journal: ProbeJournal = {
+				source: probeJournalSource(items, callerSha256),
+				trials: [],
+			};
+			const denials = verifyReceiverDenials(
+				{
+					writer,
+					namespaceUid,
+					callerSha256,
+					journal,
+					save() {},
+					request: (args, input) => kubectl(user, args, input),
+				},
+				pairs,
+			);
+			assert.deepEqual(
+				denials.map(({ kind, denied, allowed }) => [kind, denied, allowed]),
+				runtimeProbes.map(({ kind }) => [kind, true, true]),
+			);
+			for (const [index, pair] of pairs.entries()) {
+				const saved = journal.trials[index];
+				assert.ok(saved.opened && saved.closed);
+				assert.equal(saved.before.uid, pair.live.metadata.uid);
+				assert.equal(saved.closed.uid, pair.live.metadata.uid);
+				assert.equal(
+					saved.closed.generation,
+					pair.live.metadata.generation + 2,
+				);
+				console.log(
+					`${denials[index].kind}: exact Policy/Binding denial, legal dry-run allowed, original Policy restored at observed generation ${saved.closed.generation}`,
+				);
+			}
+		},
 	);
 	for (const manifest of declaredObjects().objects) {
 		const live = kubectl(

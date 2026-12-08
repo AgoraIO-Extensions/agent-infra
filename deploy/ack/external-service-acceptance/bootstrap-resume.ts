@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import {
+	closeSync,
+	fsyncSync,
+	lstatSync,
+	openSync,
+	readFileSync,
+	renameSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -15,10 +25,10 @@ import {
 import {
 	type Declaration,
 	declaredObjects,
+	digest,
 	namespace,
-	type ObjectKind,
 	ordered,
-	resourceTypes,
+	sha256,
 } from "./objects.ts";
 
 // Only the interrupted installation identified in the original #5122 receipt.
@@ -65,7 +75,7 @@ export type Snapshot = {
 	live: (ObjectRecord | null)[];
 	writes: (ObjectRecord | null)[];
 };
-type Stage = "repair" | "bindings" | "rbac" | "finish";
+type Stage = "repair" | "bindings" | "probe-and-plan-rbac" | "retract-probe" | "finish";
 
 function same(left: unknown, right: unknown) {
 	return isDeepStrictEqual(ordered(left), ordered(right));
@@ -77,7 +87,17 @@ function identity({ apiVersion, kind, metadata }: ObjectRecord) {
 
 function definition({ metadata, status: _status, ...fields }: ObjectRecord) {
 	const { name, namespace, labels, annotations, ownerReferences, finalizers } = metadata;
-	return { ...fields, metadata: { name, namespace: namespace ?? null, labels, annotations, ownerReferences, finalizers } };
+	return {
+		...fields,
+		metadata: {
+			name,
+			namespace: namespace ?? null,
+			labels,
+			annotations,
+			ownerReferences,
+			finalizers,
+		},
+	};
 }
 
 export function deploymentPolicyPatch(uid: string, resourceVersion: string, spec: unknown) {
@@ -103,15 +123,25 @@ function verifyObserved(object: ObjectRecord) {
 	const check = object.status?.typeChecking;
 	assert.ok(
 		object.status?.observedGeneration === object.metadata.generation &&
-			check && typeof check === "object" && !Array.isArray(check) &&
+			check &&
+			typeof check === "object" &&
+			!Array.isArray(check) &&
 			(check.expressionWarnings === undefined ||
 				(Array.isArray(check.expressionWarnings) && check.expressionWarnings.length === 0)),
 		`Current generation is not verified: ${object.metadata.name}`,
 	);
 }
 
-function verifyLive(object: ObjectRecord | null, desired: ObjectRecord, receipt: ObjectRecord, generation?: number): asserts object is ObjectRecord {
-	assert.ok(object && same(identity(receipt), identity(desired)), `Missing object or receipt: ${desired.metadata.name}`);
+function verifyLive(
+	object: ObjectRecord | null,
+	desired: ObjectRecord,
+	receipt: ObjectRecord,
+	generation?: number,
+): asserts object is ObjectRecord {
+	assert.ok(
+		object && same(identity(receipt), identity(desired)),
+		`Missing object or receipt: ${desired.metadata.name}`,
+	);
 	assert.ok(
 		same(definition(object), definition(desired)) &&
 			!object.metadata.deletionTimestamp &&
@@ -120,7 +150,8 @@ function verifyLive(object: ObjectRecord | null, desired: ObjectRecord, receipt:
 			positiveInteger.test(receipt.metadata.resourceVersion ?? "") &&
 			positiveInteger.test(object.metadata.resourceVersion ?? "") &&
 			BigInt(object.metadata.resourceVersion!) >= BigInt(receipt.metadata.resourceVersion!) &&
-			object.metadata.generation === generation && receipt.metadata.generation === generation,
+			object.metadata.generation === generation &&
+			receipt.metadata.generation === generation,
 		`Object drift: ${desired.kind}/${desired.metadata.name}`,
 	);
 }
@@ -128,193 +159,714 @@ function verifyLive(object: ObjectRecord | null, desired: ObjectRecord, receipt:
 function verifyNamespace(ns: ObjectRecord, expectedUid: string) {
 	assert.ok(
 		same(identity(ns), ["v1", "Namespace", namespace, null]) &&
-			ns.metadata.uid === expectedUid && ns.metadata.labels?.[namespaceBindingLabel] === expectedUid &&
+			ns.metadata.uid === expectedUid &&
+			ns.metadata.labels?.[namespaceBindingLabel] === expectedUid &&
 			positiveInteger.test(ns.metadata.resourceVersion ?? "") &&
-			ns.status?.phase === "Active" && !ns.metadata.deletionTimestamp,
+			ns.status?.phase === "Active" &&
+			!ns.metadata.deletionTimestamp,
 		"Original namespace UID or binding drifted",
 	);
 }
 
-type ImpersonationReview = {
-	apiVersion: "authorization.k8s.io/v1";
-	kind: "SelfSubjectAccessReview";
-	spec: {
-		resourceAttributes: {
-			verb: "impersonate";
-			resource: "users" | "groups";
-			name: string;
-		};
-	};
-};
-
+type Revision = { uid: string; resourceVersion: string; generation: number; sha256: string };
+type Trial = { name: string; before: Revision; opened?: Revision; closed?: Revision };
+export type ProbeJournal = { source: string; trials: Trial[] };
 export type InstallationAdmission = {
 	writer: string;
 	namespaceUid: string;
 	callerSha256: string;
-	request(args: string[], object?: Declaration | ImpersonationReview): {
+	journal: ProbeJournal;
+	save(): void;
+	request(
+		args: string[],
+		input?: unknown,
+	): {
 		status: number | null;
 		stdout: string;
 		stderr: string;
 	};
 };
+type PolicyPair = { declaration: ObjectRecord; live: ObjectRecord; binding: ObjectRecord };
 
-export function verifyReceiverDenials({ writer, namespaceUid, callerSha256, request }: InstallationAdmission) {
-	const identity = request(["auth", "whoami", "-o", "json"]);
-	assert.equal(identity.status, 0, "Original installer identity could not be verified");
-	const user = JSON.parse(identity.stdout).status?.userInfo;
-	assert.ok(
-		typeof user?.username === "string" &&
-			createHash("sha256").update(user.username).digest("hex") === callerSha256 &&
-			Array.isArray(user.groups) && user.groups.length > 0 &&
-			user.groups.every((group: unknown) => typeof group === "string" && group.length > 0),
-		"Original installer identity or groups could not be verified",
-	);
-	const target = request(["get", "namespace", namespace, "-o", "json"]);
-	assert.equal(target.status, 0, "Original namespace could not be read");
-	verifyNamespace(JSON.parse(target.stdout), namespaceUid);
-	const subjects = [
-		{ resource: "users" as const, name: writer },
-		...user.groups.map((name: string) => ({ resource: "groups" as const, name })),
-	];
-	for (const subject of subjects) {
-		const result = request(["create", "-f", "-", "-o", "json"], {
-			apiVersion: "authorization.k8s.io/v1",
-			kind: "SelfSubjectAccessReview",
-			spec: { resourceAttributes: { verb: "impersonate", ...subject } },
-		});
-		assert.equal(result.status, 0, "Installer impersonation could not be verified");
-		const status = JSON.parse(result.stdout).status;
-		assert.ok(
-			status?.allowed === true && status.denied !== true && !status.evaluationError,
-			"Installer does not have the required existing impersonation authorization",
-		);
-	}
-	const { objects } = declaredObjects();
-	return (Object.keys(resourceTypes) as ObjectKind[]).map((kind) => {
-		const manifest = objects.find((object) => object.kind === kind);
-		assert.ok(manifest);
-		const name = policyName(kind);
-		const result = request([
-			`--as=${writer}`,
-			...user.groups.map((group: string) => `--as-group=${group}`),
-			"create", "--dry-run=server", "-f", "-", "-o", "json",
-		], {
-			...manifest,
-			metadata: {
-				...manifest.metadata,
-				labels: {
-					...manifest.metadata.labels,
-					"agent-infra.agora.io/ack-4438-admission-probe": "true",
-				},
-			},
-		});
-		const expected = `ValidatingAdmissionPolicy '${name}' with binding '${name}' denied request: Receiver object differs from the reviewed declaration`;
-		assert.ok(
-			result.status === 1 && result.stderr.trimEnd().split("\n").some(
-				(line) => line.startsWith("Error from server (Forbidden):") && line.endsWith(expected),
-			),
-			`Exact Deny probe was not observed: ${name}`,
-		);
-		return { kind, target: manifest.metadata.name, policy: name, binding: name };
-	});
+export function probeJournalSource(desired: ObjectRecord[], callerSha256: string) {
+	return digest({ desired, callerSha256 });
 }
 
-export function planBootstrapResume(stage: Stage, original: ObjectRecord[], desired: ObjectRecord[], snapshot: Snapshot, admission?: InstallationAdmission) {
+function decode<T>(text: string, message: string): T {
+	try {
+		return JSON.parse(text);
+	} catch {
+		throw new Error(message);
+	}
+}
+
+function apiObject<T>(
+	io: InstallationAdmission,
+	label: string,
+	args: string[],
+	input?: unknown,
+): T {
+	const result = io.request(args, input);
+	assert.equal(result.status, 0, label);
+	return decode<T>(result.stdout, label);
+}
+
+function originalCaller(io: InstallationAdmission) {
+	const record = apiObject<{ status?: { userInfo?: { username?: string } } }>(
+		io,
+		"Original installer identity could not be verified",
+		["auth", "whoami", "-o", "json"],
+	);
+	const caller = record.status?.userInfo?.username;
+	assert.ok(
+		typeof caller === "string" &&
+			caller &&
+			caller !== io.writer &&
+			sha256(caller) === io.callerSha256,
+		"Original installer fingerprint does not match",
+	);
+	verifyNamespace(
+		apiObject(io, "Original namespace could not be read", [
+			"get",
+			"namespace",
+			namespace,
+			"-o",
+			"json",
+		]),
+		io.namespaceUid,
+	);
+	return caller;
+}
+
+const matchPath = "/spec/matchConditions/0/expression";
+const probeLabel = "agent-infra.agora.io/ack-4438-admission-probe";
+
+function temporaryPolicy(declared: ObjectRecord, caller: string, manifest: Declaration) {
+	const temporary = structuredClone(declared);
+	const spec = temporary.spec as { matchConditions: { name: string; expression: string }[] };
+	assert.ok(
+		spec.matchConditions.length === 1 && spec.matchConditions[0].name === "dedicated-oidc",
+		"Unexpected approved match condition",
+	);
+	const match = spec.matchConditions[0];
+	const q = JSON.stringify;
+	match.expression = `(${match.expression}) || (request.userInfo.username == ${q(caller)} && request.dryRun == true && request.operation == "CREATE" && request.namespace == ${q(namespace)} && object.metadata.name == ${q(manifest.metadata.name)})`;
+	return temporary;
+}
+
+function expression(object: ObjectRecord) {
+	return (object.spec as { matchConditions: { expression: string }[] }).matchConditions[0]
+		.expression;
+}
+
+function revision(object: ObjectRecord): Revision {
+	const { uid, resourceVersion, generation } = object.metadata;
+	assert.ok(
+		uid &&
+			namespaceUidPattern.test(uid) &&
+			resourceVersion &&
+			positiveInteger.test(resourceVersion) &&
+			typeof generation === "number" &&
+			Number.isSafeInteger(generation) &&
+			generation > 0,
+		"Invalid Policy revision",
+	);
+	return { uid, resourceVersion, generation, sha256: digest(object.spec) };
+}
+
+function verifyRevision(actual: Revision, expected: Revision, name: string, exactVersion = false) {
+	assert.ok(
+		actual.uid === expected.uid &&
+			actual.generation === expected.generation &&
+			actual.sha256 === expected.sha256 &&
+			(exactVersion
+				? actual.resourceVersion === expected.resourceVersion
+				: BigInt(actual.resourceVersion) >= BigInt(expected.resourceVersion)),
+		`Policy revision drift: ${name}`,
+	);
+}
+
+function verifyTransition(next: Revision, previous: Revision, desired: ObjectRecord) {
+	assert.ok(
+		next.uid === previous.uid &&
+			next.generation === previous.generation + 1 &&
+			positiveInteger.test(next.resourceVersion) &&
+			BigInt(next.resourceVersion) > BigInt(previous.resourceVersion) &&
+			next.sha256 === digest(desired.spec),
+		`Invalid Policy write receipt: ${desired.metadata.name}`,
+	);
+}
+
+function probeManifest(name: string) {
+	const manifest = declaredObjects().objects.find((object) => policyName(object.kind) === name);
+	assert.ok(manifest, "Unknown receiver Policy");
+	return manifest;
+}
+
+function policyHistory(
+	declaration: ObjectRecord,
+	receipt: ObjectRecord,
+	journal: ProbeJournal,
+	caller: string,
+	recover: boolean,
+) {
+	const name = declaration.metadata.name;
+	const temporary = temporaryPolicy(declaration, caller, probeManifest(name));
+	let expected = revision({ ...declaration, metadata: receipt.metadata });
+	let pending: Trial | undefined;
+	for (const trial of journal.trials.filter((item) => item.name === name)) {
+		assert.ok(
+			!pending && positiveInteger.test(trial.before?.resourceVersion ?? ""),
+			`Unfinished or invalid Policy trial: ${name}`,
+		);
+		verifyRevision(trial.before, expected, name);
+		assert.ok(trial.opened, `Missing temporary Policy write receipt: ${name}`);
+		verifyTransition(trial.opened, trial.before, temporary);
+		if (!trial.closed) {
+			assert.ok(recover, `Temporary Policy requires explicit retraction: ${name}`);
+			pending = trial;
+			expected = trial.opened;
+		} else {
+			verifyTransition(trial.closed, trial.opened, declaration);
+			expected = trial.closed;
+		}
+	}
+	return { expected, pending, declaration: pending ? temporary : declaration };
+}
+
+function livePolicy(io: InstallationAdmission, name: string) {
+	return apiObject<ObjectRecord>(io, `Policy read failed: ${name}`, [
+		"get",
+		"validatingadmissionpolicy",
+		name,
+		"-o",
+		"json",
+	]);
+}
+
+function liveBinding(io: InstallationAdmission, expected: ObjectRecord) {
+	const name = expected.metadata.name;
+	const read = apiObject<ObjectRecord>(io, `Binding read failed: ${name}`, [
+		"get",
+		"validatingadmissionpolicybinding",
+		name,
+		"-o",
+		"json",
+	]);
+	assert.ok(
+		same(definition(read), definition(expected)) &&
+			same(read.metadata.uid, expected.metadata.uid) &&
+			read.metadata.resourceVersion === expected.metadata.resourceVersion &&
+			read.metadata.generation === expected.metadata.generation &&
+			!read.metadata.deletionTimestamp,
+		`Binding drift: ${name}`,
+	);
+}
+
+function checkPolicy(object: ObjectRecord, expected: ObjectRecord) {
+	assert.ok(
+		same(definition(object), definition(expected)) && !object.metadata.deletionTimestamp,
+		`Policy declaration drift: ${expected.metadata.name}`,
+	);
+}
+
+function waitForGeneration(io: InstallationAdmission, expected: ObjectRecord, written: Revision) {
+	const name = expected.metadata.name;
+	const observed = io.request([
+		"wait",
+		`validatingadmissionpolicy/${name}`,
+		`--for=jsonpath={.status.observedGeneration}=${written.generation}`,
+		"--timeout=20s",
+	]);
+	assert.equal(observed.status, 0, `Policy type check did not complete: ${name}`);
+	const live = livePolicy(io, name);
+	checkPolicy(live, expected);
+	verifyRevision(revision(live), written, name);
+	verifyObserved(live);
+	return live;
+}
+
+function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: ObjectRecord) {
+	const before = revision(live);
+	const name = desired.metadata.name;
+	const written = apiObject<ObjectRecord>(
+		io,
+		`Policy match PATCH failed: ${name}`,
+		[
+			"patch",
+			"validatingadmissionpolicy",
+			name,
+			"--type=json",
+			"--patch-file=/dev/stdin",
+			"-o",
+			"json",
+		],
+		[
+			{ op: "test", path: "/metadata/uid", value: before.uid },
+			{ op: "test", path: "/metadata/resourceVersion", value: before.resourceVersion },
+			{ op: "test", path: "/spec", value: live.spec },
+			{ op: "replace", path: matchPath, value: expression(desired) },
+		],
+	);
+	checkPolicy(written, desired);
+	const after = revision(written);
+	verifyTransition(after, before, desired);
+	return after;
+}
+
+function retract(
+	io: InstallationAdmission,
+	declaration: ObjectRecord,
+	temporary: ObjectRecord,
+	trial: Trial,
+) {
+	assert.ok(
+		trial.opened && !trial.closed,
+		"Temporary Policy write receipt is missing or already closed",
+	);
+	const live = livePolicy(io, trial.name);
+	checkPolicy(live, temporary);
+	verifyRevision(revision(live), trial.opened, trial.name);
+	trial.closed = changeMatch(io, live, declaration);
+	io.save();
+	waitForGeneration(io, declaration, trial.closed);
+}
+
+function observeDenial(io: InstallationAdmission, name: string, manifest: Declaration) {
+	const args = ["create", "--dry-run=server", "-f", "-", "-o", "json"];
+	const expected = `ValidatingAdmissionPolicy '${name}' with binding '${name}' denied request: Receiver object differs from the reviewed declaration`;
+	const negative = {
+		...manifest,
+		metadata: {
+			...manifest.metadata,
+			labels: { ...manifest.metadata.labels, [probeLabel]: "true" },
+		},
+	};
+	const deadline = Date.now() + 12_000;
+	const diagnose = (result: ReturnType<InstallationAdmission["request"]>) => {
+		if (result.status === 0) return "allowed";
+		const forbidden = result.stderr
+			.split("\n")
+			.find((line) => line.startsWith("Error from server (Forbidden):"));
+		if (result.status === 1 && forbidden?.trimEnd().endsWith(expected))
+			return "exact admission denial";
+		if (result.status === 1 && forbidden?.includes("cannot create resource"))
+			return "authorization denied";
+		return "other API or transport failure";
+	};
+	while (true) {
+		const result = io.request(args, negative);
+		const decision = diagnose(result);
+		if (decision === "exact admission denial") break;
+		if (result.status === 0 && Date.now() < deadline) {
+			// The policy informer refreshes asynchronously. Only repeat a non-persistent probe.
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+			continue;
+		}
+		const reason = decision === "allowed" ? "expected admission denial absent" : decision;
+		throw new Error(`Negative dry-run ${name}: ${reason} (exit ${result.status ?? "unknown"})`);
+	}
+	const positive = io.request(args, manifest);
+	assert.ok(
+		positive.status === 0,
+		`Legal dry-run ${name}: ${diagnose(positive)} (exit ${positive.status ?? "unknown"})`,
+	);
+	const allowed = decode<Declaration>(positive.stdout, `Invalid legal dry-run response: ${name}`);
+	assert.ok(same(identity(allowed), identity(manifest)), `Wrong legal dry-run target: ${name}`);
+	return {
+		kind: manifest.kind,
+		target: manifest.metadata.name,
+		policy: name,
+		binding: name,
+		denied: true,
+		allowed: true,
+	};
+}
+
+export function verifyReceiverDenials(
+	io: InstallationAdmission,
+	pairs: PolicyPair[],
+	caller = originalCaller(io),
+) {
+	assert.equal(pairs.length, 6, "All six fixed Deny bindings are required");
+	assert.ok(
+		io.journal.trials.every((trial) => trial.closed),
+		"Unfinished Policy trial",
+	);
+	for (const { live, declaration, binding } of pairs) {
+		const current = livePolicy(io, declaration.metadata.name);
+		checkPolicy(current, declaration);
+		verifyRevision(revision(current), revision(live), declaration.metadata.name, true);
+		verifyObserved(current);
+		liveBinding(io, binding);
+	}
+	const denials = pairs.map(({ declaration, live, binding }) => {
+		const name = declaration.metadata.name;
+		const manifest = probeManifest(name);
+		const temporary = temporaryPolicy(declaration, caller, manifest);
+		liveBinding(io, binding);
+		const trial: Trial = { name, before: revision(live) };
+		io.journal.trials.push(trial);
+		io.save();
+		trial.opened = changeMatch(io, live, temporary);
+		io.save();
+		let failure: unknown;
+		try {
+			waitForGeneration(io, temporary, trial.opened);
+			return observeDenial(io, name, manifest);
+		} catch (error) {
+			failure = error;
+			throw error;
+		} finally {
+			try {
+				retract(io, declaration, temporary, trial);
+			} catch (error) {
+				if (!failure) throw error;
+				throw new Error(`${safeError(failure)}; retraction stopped: ${safeError(error)}`);
+			}
+		}
+	});
+	for (const { declaration, binding } of pairs) {
+		const name = declaration.metadata.name;
+		const current = livePolicy(io, name);
+		checkPolicy(current, declaration);
+		const last = io.journal.trials.findLast((trial) => trial.name === name)?.closed;
+		assert.ok(last, `Missing retraction receipt: ${name}`);
+		verifyRevision(revision(current), last, name);
+		verifyObserved(current);
+		liveBinding(io, binding);
+	}
+	verifyNamespace(
+		apiObject(io, "Original namespace could not be read", [
+			"get",
+			"namespace",
+			namespace,
+			"-o",
+			"json",
+		]),
+		io.namespaceUid,
+	);
+	return denials;
+}
+
+export function planBootstrapResume(
+	stage: Stage,
+	original: ObjectRecord[],
+	desired: ObjectRecord[],
+	snapshot: Snapshot,
+	admission?: InstallationAdmission,
+) {
 	const { live, writes, created } = snapshot;
-	assert.ok(original.length === 18 && desired.length === 18 && live.length === 18 && writes.length === 18 && created.length === 3);
+	assert.ok(
+		original.length === 18 &&
+			desired.length === 18 &&
+			live.length === 18 &&
+			writes.length === 18 &&
+			created.length === 3,
+	);
 	verifyNamespace(snapshot.namespace, namespaceUid);
 	assert.ok(
-		snapshot.installationPresent === false &&
-			snapshot.unexpectedAccess === false,
+		snapshot.installationPresent === false && snapshot.unexpectedAccess === false,
 		"Unexpected installation binding or writer authorization",
 	);
 	for (const [position, { index, uid, rv }] of originalWrites.entries()) {
 		const receipt = created[position];
 		assert.ok(
 			same(identity(receipt), identity(original[index])) &&
-				receipt.metadata.uid === uid && receipt.metadata.resourceVersion === rv && receipt.metadata.generation === 1,
+				receipt.metadata.uid === uid &&
+				receipt.metadata.resourceVersion === rv &&
+				receipt.metadata.generation === 1,
 			"Original Policy create receipt does not match",
 		);
 	}
 
+	const probeStage = stage === "probe-and-plan-rbac";
+	const recovering = stage === "retract-probe";
+	const useJournal = probeStage || recovering || stage === "finish";
+	let caller: string | undefined;
+	if (useJournal) {
+		assert.ok(
+			admission && admission.namespaceUid === namespaceUid,
+			"Installation probe journal and original caller required",
+		);
+		const { journal } = admission;
+		assert.ok(
+			journal.source === probeJournalSource(desired, admission.callerSha256) &&
+				Array.isArray(journal.trials),
+			"Probe journal source does not match",
+		);
+		const names = new Set(
+			desired.filter((item) => item.kind === policy).map((item) => item.metadata.name),
+		);
+		assert.ok(
+			journal.trials.every((trial) => names.has(trial.name)),
+			"Unknown Policy in probe journal",
+		);
+		assert.ok(
+			journal.trials.filter((trial) => !trial.closed).length === (recovering ? 1 : 0) &&
+				(!recovering || !journal.trials.at(-1)?.closed),
+			"Unexpected pending Policy trial; inspect protected receipts",
+		);
+		caller = originalCaller(admission);
+	}
+
 	const create: ObjectRecord[] = [];
+	const pairs: PolicyPair[] = [];
+	let retraction: { declaration: ObjectRecord; temporary: ObjectRecord; trial: Trial } | undefined;
 	for (const [index, item] of desired.entries()) {
 		const priorIndex = originalWrites.findIndex((entry) => entry.index === index);
 		const before = original[index];
-		assert.ok(index === deploymentPolicyIndex ? same(withoutChangedExpressions(before), withoutChangedExpressions(item)) : same(before, item),
-			`Unexpected source change: ${item.kind}/${item.metadata.name}`);
-		if (priorIndex >= 0 && (index !== deploymentPolicyIndex || stage === "repair")) {
-			const existing = live[index];
-			verifyLive(existing, before, created[priorIndex], 1);
-			assert.equal(writes[index], null);
-			if (index !== deploymentPolicyIndex) verifyObserved(existing);
+		assert.ok(
+			index === deploymentPolicyIndex
+				? same(withoutChangedExpressions(before), withoutChangedExpressions(item))
+				: same(before, item),
+			`Unexpected source change: ${item.kind}/${item.metadata.name}`,
+		);
+		const retained = priorIndex >= 0 && (index !== deploymentPolicyIndex || stage === "repair");
+		if (retained) assert.equal(writes[index], null);
+		const mustExist =
+			retained ||
+			stage === "finish" ||
+			(stage !== "repair" && item.kind === policy) ||
+			((probeStage || recovering) && item.kind === binding);
+		if (!mustExist) {
+			assert.ok(
+				live[index] === null && writes[index] === null,
+				`Unexpected existing object: ${item.kind}/${item.metadata.name}`,
+			);
+			if (
+				(stage === "repair" && item.kind === policy) ||
+				(stage === "bindings" && item.kind === binding) ||
+				probeStage
+			)
+				create.push(item);
 			continue;
 		}
 
-		const required = stage === "finish" ||
-			(stage !== "repair" && item.kind === policy) ||
-			(stage === "rbac" && item.kind === binding);
-		if (required) {
-			const receipt = writes[index];
-			assert.ok(receipt, `Missing write receipt: ${item.kind}/${item.metadata.name}`);
-			if (index === deploymentPolicyIndex) assert.equal(receipt.metadata.uid, created[deploymentReceiptIndex].metadata.uid);
-			const existing = live[index];
-			verifyLive(existing, item, receipt, index === deploymentPolicyIndex ? 2 : (item.kind === policy || item.kind === binding ? 1 : undefined));
-			if (item.kind === policy) verifyObserved(existing);
-			continue;
+		const receipt = retained ? created[priorIndex] : writes[index];
+		assert.ok(
+			receipt && same(identity(receipt), identity(item)),
+			`Missing or incorrect write receipt: ${item.kind}/${item.metadata.name}`,
+		);
+		if (index === deploymentPolicyIndex)
+			assert.equal(receipt.metadata.uid, created[deploymentReceiptIndex].metadata.uid);
+		const generation =
+			item.kind === policy
+				? index === deploymentPolicyIndex && !retained
+					? 2
+					: 1
+				: item.kind === binding
+					? 1
+					: undefined;
+		assert.equal(
+			receipt.metadata.generation,
+			generation,
+			`Original write generation mismatch: ${item.metadata.name}`,
+		);
+		const existing = live[index];
+		if (item.kind === policy && admission && caller && useJournal) {
+			assert.ok(existing, `Missing original Policy: ${item.metadata.name}`);
+			const history = policyHistory(item, receipt, admission.journal, caller, recovering);
+			checkPolicy(existing, history.declaration);
+			verifyRevision(revision(existing), history.expected, item.metadata.name);
+			if (history.pending) {
+				retraction = { declaration: item, temporary: history.declaration, trial: history.pending };
+			} else {
+				verifyObserved(existing);
+			}
+			const liveDeny = live[index + 1];
+			assert.ok(
+				liveDeny && liveDeny.kind === binding && liveDeny.metadata.name === item.metadata.name,
+				"Missing fixed Deny Binding",
+			);
+			pairs.push({ declaration: item, live: existing, binding: liveDeny });
+		} else {
+			verifyLive(existing, retained ? before : item, receipt, generation);
+			if (item.kind === policy && !(index === deploymentPolicyIndex && stage === "repair"))
+				verifyObserved(existing);
 		}
-		assert.ok(live[index] === null && writes[index] === null, `Unexpected existing object: ${item.kind}/${item.metadata.name}`);
-		if ((stage === "repair" && item.kind === policy) ||
-			(stage === "bindings" && item.kind === binding) || stage === "rbac") create.push(item);
 	}
 
 	let patch: ReturnType<typeof deploymentPolicyPatch> | undefined;
 	if (stage === "repair") {
 		const existing = live[deploymentPolicyIndex];
 		assert.ok(existing?.metadata.uid && existing.metadata.resourceVersion);
-		patch = deploymentPolicyPatch(existing.metadata.uid, existing.metadata.resourceVersion, desired[deploymentPolicyIndex].spec);
+		patch = deploymentPolicyPatch(
+			existing.metadata.uid,
+			existing.metadata.resourceVersion,
+			desired[deploymentPolicyIndex].spec,
+		);
 	}
 	let denials: ReturnType<typeof verifyReceiverDenials> | undefined;
-	if (stage === "rbac") {
-		assert.ok(admission, "Live admission probes required before planning RBAC");
-		denials = verifyReceiverDenials(admission);
+	if (probeStage && admission && caller) {
+		verifyAbsentRBAC(admission, create);
+		denials = verifyReceiverDenials(admission, pairs, caller);
+		verifyAbsentRBAC(admission, create);
+	} else if (recovering && admission) {
+		verifyAbsentRBAC(admission, desired.slice(12));
+		assert.ok(retraction, "No temporary Policy retraction was verified");
+		for (const pair of pairs) {
+			const name = pair.declaration.metadata.name;
+			const current = livePolicy(admission, name);
+			checkPolicy(
+				current,
+				name === retraction.trial.name ? retraction.temporary : pair.declaration,
+			);
+			verifyRevision(revision(current), revision(pair.live), name, true);
+			liveBinding(admission, pair.binding);
+		}
+		retract(admission, retraction.declaration, retraction.temporary, retraction.trial);
 	}
 	return {
 		patch,
 		denials,
-		create: stage === "rbac" ? rbacOrder.flatMap((kind) => create.filter((item) => item.kind === kind)) : create,
+		create: probeStage
+			? rbacOrder.flatMap((kind) => create.filter((item) => item.kind === kind))
+			: create,
 	};
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	const [stage, originalPath, snapshotPath, ownerId, repositoryId, originalCallerPath] = process.argv.slice(2);
+function safeError(error: unknown) {
+	if (!(error instanceof Error)) return "invalid evidence";
+	if ("errno" in error && "code" in error)
+		return `installer file or lock error (${String(error.code)})`;
+	return error.message;
+}
+
+function verifyAbsentRBAC(admission: InstallationAdmission, rbac: ObjectRecord[]) {
+	for (const item of rbac) {
+		const response = admission.request(
+			["get", "--ignore-not-found", "-f", "-", "-o", "name"],
+			item,
+		);
+		assert.ok(
+			response.status === 0 && response.stdout.trim() === "",
+			`Unexpected existing or unreadable installer RBAC: ${item.kind}/${item.metadata.name}`,
+		);
+	}
+}
+
+function protectedJournal(path: string, source: string, allowNew: boolean) {
+	const parent = lstatSync(dirname(path));
+	assert.ok(
+		isAbsolute(path) &&
+			parent.isDirectory() &&
+			parent.uid === process.getuid?.() &&
+			(parent.mode & 0o077) === 0,
+		"Probe journal directory must be private and owned by the installer",
+	);
+	const lockPath = `${path}.lock`;
+	const lock = openSync(lockPath, "wx", 0o600);
+	const release = () => {
+		closeSync(lock);
+		unlinkSync(lockPath);
+	};
 	try {
-		assert.ok(stage === "repair" || stage === "bindings" || stage === "rbac" || stage === "finish");
+		writeFileSync(lock, `${process.pid}\n`);
+		let journal: ProbeJournal;
+		const file = lstatSync(path, { throwIfNoEntry: false });
+		if (file) {
+			assert.ok(
+				file.isFile() && file.uid === parent.uid && (file.mode & 0o077) === 0,
+				"Invalid protected journal file",
+			);
+			journal = decode(readFileSync(path, "utf8"), "Probe journal is unreadable");
+		} else {
+			assert.ok(allowNew, "Original probe journal is missing");
+			journal = { source, trials: [] };
+		}
+		const save = () => {
+			const temporary = `${path}.tmp-${process.pid}`;
+			const fd = openSync(temporary, "wx", 0o600);
+			try {
+				writeFileSync(fd, JSON.stringify(journal) + "\n");
+				fsyncSync(fd);
+			} finally {
+				closeSync(fd);
+			}
+			renameSync(temporary, path);
+		};
+		return { journal, save, release };
+	} catch (error) {
+		release();
+		throw error;
+	}
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	const [
+		stage,
+		originalPath,
+		snapshotPath,
+		ownerId,
+		repositoryId,
+		originalCallerPath,
+		journalPath,
+	] = process.argv.slice(2);
+	let release: (() => void) | undefined;
+	try {
+		assert.ok(
+			stage === "repair" ||
+				stage === "bindings" ||
+				stage === "probe-and-plan-rbac" ||
+				stage === "retract-probe" ||
+				stage === "finish",
+			"Use the explicit probe-and-plan-rbac stage for the original twelve-object resumption",
+		);
 		const bytes = readFileSync(originalPath);
-		assert.equal(createHash("sha256").update(bytes).digest("hex"), originalPackage, "Unexpected original bootstrap package");
-		const original = JSON.parse(bytes.toString("utf8"));
+		assert.equal(
+			createHash("sha256").update(bytes).digest("hex"),
+			originalPackage,
+			"Unexpected original bootstrap package",
+		);
+		const original = decode<{ apiVersion: string; kind: string; items: ObjectRecord[] }>(
+			bytes.toString("utf8"),
+			"Original installation package is invalid",
+		);
 		assert.ok(original.apiVersion === "v1" && original.kind === "List");
-		const snapshot = JSON.parse(readFileSync(snapshotPath, "utf8"));
+		const snapshot = decode<Snapshot>(
+			readFileSync(snapshotPath, "utf8"),
+			"Installation snapshot is invalid",
+		);
 		const writer = writerIdentity(ownerId, repositoryId);
 		const desired = bootstrapObjects(namespaceUid, writer);
 		let admission: InstallationAdmission | undefined;
-		if (stage === "rbac") {
+		if (stage === "probe-and-plan-rbac" || stage === "retract-probe" || stage === "finish") {
 			const kubeconfig = process.env.ACK_4438_INSTALLER_KUBECONFIG;
-			assert.ok(kubeconfig && originalCallerPath, "Original installer kubeconfig and caller receipt required");
+			assert.ok(
+				kubeconfig && originalCallerPath && journalPath,
+				"Original installer kubeconfig, caller receipt and journal are required",
+			);
+			const callerSha256 = readFileSync(originalCallerPath, "utf8").trim();
+			assert.ok(/^[a-f0-9]{64}$/u.test(callerSha256), "Invalid installer fingerprint receipt");
+			const file = protectedJournal(
+				journalPath,
+				probeJournalSource(desired, callerSha256),
+				stage === "probe-and-plan-rbac",
+			);
+			release = file.release;
 			admission = {
 				writer,
 				namespaceUid,
-				callerSha256: readFileSync(originalCallerPath, "utf8").trim(),
-				request: (args, manifest) => spawnSync(
-					"kubectl",
-					["--kubeconfig", kubeconfig, "--request-timeout=15s", ...args],
-					{ encoding: "utf8", input: manifest && JSON.stringify(manifest), timeout: 20_000 },
-				),
+				callerSha256,
+				journal: file.journal,
+				save: file.save,
+				request: (args, manifest) =>
+					spawnSync("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=25s", ...args], {
+						encoding: "utf8",
+						input: manifest === undefined ? undefined : JSON.stringify(manifest),
+						timeout: 30_000,
+					}),
 			};
 		}
-		console.log(JSON.stringify(planBootstrapResume(stage, original.items, desired, snapshot, admission)));
+		const plan = planBootstrapResume(stage, original.items, desired, snapshot, admission);
+		release?.();
+		release = undefined;
+		console.log(JSON.stringify(plan));
 	} catch (error) {
-		console.error(`Bootstrap resume stopped: ${error instanceof Error ? error.message : "invalid evidence"}`);
+		console.error(`Bootstrap resume stopped: ${safeError(error)}`);
 		process.exitCode = 1;
+	} finally {
+		release?.();
 	}
 }

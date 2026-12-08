@@ -187,7 +187,7 @@ aa4439、生产 Sub2API 或其他 Agent 的资源。
    `accessReceiptSha256`、`networkReceiptSha256`、`materialReceiptSha256`。
    权限、数据面和材料回执由安装者保留，工作流只取脱敏摘要。
 
-### 接续原三条 Policy 的安装
+### 原安装中断与十二项续点
 
 仅用于[首次引导回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/5122#issuecomment-7512582342)
 记录的这一次中断。由原安装者进入单一写入窗口，沿原安装流程核对集群
@@ -211,16 +211,18 @@ namespace 的 Role 和 RoleBinding。另回读原 namespace 的完整 JSON，
 namespace。未知、失败、`evaluationError` 或任何意外允许均停止。
 已有专用授权时保留现场并回查原审计和执行窗口。
 
-续做助手输出计划。`rbac` 阶段同时向 API Server 提交准入探针。每阶段将本次回读写成 JSON，包含以下字段。
+续做助手使用本次原写入回执和实时读取。当前现场从十二项继续，六条 Policy
+和六条 Deny Binding 已有原生写入响应。仅回读了三条 Policy 的更早续点保留
+在下方历史步骤，当前执行时从第三步开始。每阶段将本次回读写成 JSON。
 
 | 字段 | 内容 |
 | --- | --- |
 | `namespace` | namespace GET 的完整响应 |
-| `installationPresent` | 对受保护 Environment 的实际核对结果，进入四个阶段时均为 `false` |
-| `unexpectedAccess` | 前三阶段的实际权限核对结果，均为 `false`。`finish` 时核对专用授权只来自本次计划 |
+| `installationPresent` | 对受保护 Environment 的实际核对结果，进入各阶段时均为 `false` |
+| `unexpectedAccess` | 授权前各阶段的实际权限核对结果，均为 `false`。`finish` 时核对专用授权只来自本次计划 |
 | `created` | 原回执 `item-0.observed.json`、`item-2.observed.json`、`item-4.observed.json`，按该顺序 |
 | `live` | 按原清单下标排列的 18 项 GET 响应，缺失填 `null` |
-| `writes` | 按原清单下标排列的 18 项新写入响应，未写入填 `null` |
+| `writes` | 按原清单下标排列的 18 项原生创建或原 Deployment 修正响应，未写入填 `null`。临时探针的响应摘要单独留在探针日志 |
 
 助手校验原文件 SHA-256 和三条原生创建回执，核对 live 的 UID、版本和声明。
 运行助手前启用 `set -euo pipefail`。每次使用本阶段刚采集的快照，
@@ -233,7 +235,7 @@ node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
   > "$protected_stage_plan"
 ```
 
-1. `repair` 阶段只允许更正原 Deployment Policy。提取 `.patch` 后先做
+1. 历史 `repair` 阶段只允许更正原 Deployment Policy。提取 `.patch` 后先做
    服务端 dry-run，随后用原 patch 正文执行真实写入。两个 JSON Patch
    `test` 分别固定原 UID 与此次读回的 `resourceVersion`，任何失败均停止。
    在新回执保存 patch 写入响应，确认 UID 保持且 generation 从 1 到 2。
@@ -256,25 +258,51 @@ node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
    `kubectl wait --for=jsonpath='{.status.observedGeneration}'=<generation>`。
    再回读同一 UID、generation、spec、`status.typeChecking` 和 warning。
    警告、超时或缺少类型检查结果即停止。原 ConfigMap 和 NetworkPolicy 只回读。
-2. `bindings` 阶段的快照包括六条 Policy 的当前代零 warning 结果。
+2. 历史 `bindings` 阶段的快照包括六条 Policy 的当前代零 warning 结果。
    按 `.create` 的顺序逐项执行 dry-run、`create` 与读回，保存六条绑定的
    写入响应。逐条回读确认每个 `policyName` 对应实际 Policy，
    且 `validationActions` 恰为 `["Deny"]`。
-3. `rbac` 阶段将原回执 `caller.sha256` 的路径追加为助手的最后一个参数，
-   继续使用 `ACK_4438_INSTALLER_KUBECONFIG` 指向原安装者的受保护路径。
-   助手回读原安装者指纹、现用组与 namespace UID，并用非持久
-   SelfSubjectAccessReview 确认其已有权限模拟固定用户名和这些组。
-   它以原安装者的既有组、模拟专用写入用户名，按固定清单对每类资源发一次服务端 dry-run CREATE，
-   每个样本只在原声明中增加一个未声明的合法标签。每次都必须得到 API Server
-   返回的对应 Policy、Deny Binding 和固定声明校验消息。未命中、其他拒绝、
-   超时或原身份无法执行请求时不会输出 RBAC 计划。需要重试时重新采集本阶段快照。
+3. 当前十二项的续做入口为 `probe-and-plan-rbac`。执行前再次核对
+   受保护 main 的完整 SHA 等于干净检出的 HEAD，使用原安装身份、原回执
+   `caller.sha256` 和 `ACK_4438_INSTALLER_KUBECONFIG`。为这一安装在
+   原安装者的 0700 目录选用唯一的探针日志路径，所有重试和撤回沿用同一文件。
+   计划和诊断另存为本次受保护回执。
 
-   保存本轮计划的 `.denials` 回执，在同一写入窗口内按原 Role、ClusterRole、
-   RoleBinding、ClusterRoleBinding 顺序补齐六项 RBAC。逐项 dry-run、
-   `create`、即时回读并保存 UID 和版本。窗口中断时重新验证六条准入，
-   从受保护回执对账。探针结果只证明准入活性。真实专用 OIDC 及 Secret
-   拒绝仍按原安装流程签收。
-4. `finish` 阶段保存 18 项验收快照。回读专用主体的实际授权并对照原授权表。
+   **这一阶段实际 PATCH 已安装的 Policy。** 助手先核对十二项的原写入凭证和
+   实时 UID、版本、generation、spec。随后每次仅在一条原 Policy 的匹配表达式中
+   附加一个分支，限原安装者用户名、`request.dryRun == true`、CREATE、原 namespace
+   和该条具名对象。保留专用 writer 分支和全部原验证。原安装者使用自己的 CREATE
+   权限发起固定负样本和合法样本的两次服务端 dry-run。负样本只增加一个合法但未声明
+   的标签，要求对应 Policy、Deny Binding 与原声明验证消息同时命中。合法样本须获准。
+   诊断区分授权拒绝、对应准入拒绝和其他 API 或传输失败。授权层普通 Forbidden、求值
+   失败、未命中或超时均阻止生成 RBAC。
+
+   每次 PATCH 都绑定原 UID、即时 RV 和精确现有 spec，写入时只改匹配表达式。
+   助手分别等临时和撤回后的 generation 被观测且零 warning。日志记录每条的写前意图
+   和两次原生响应的 UID、版本、generation、spec 摘要。日志无需记录完整的临时 spec
+   或原安装身份。停在临时态时，包含身份的原生 GET 仅保存于安装者的受保护快照。
+   六类均通过准入正反例、六条 Policy 均恢复正式声明并重新读回原 Deny 后，才输出 RBAC。
+
+   ```bash
+   node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
+     probe-and-plan-rbac "$protected_original_plan" "$fresh_snapshot" "$owner_id" "$repository_id" \
+     "$original_caller_receipt" "$protected_probe_journal" \
+     > "$protected_stage_plan" 2> "$protected_probe_diagnostics"
+   ```
+
+   任一失败都停止授权。若已确认临时写入，助手会尝试按同 UID、即时 RV 和精确临时
+   spec 原位撤回。进程中断留下临时状态时，先核对原进程的终态和同安装日志，确认
+   无并发执行后再处理遗留的日志锁。补采十二项的实时快照，改用 `retract-probe`
+   并传入同一个日志及其他原参数。该阶段只撤回有完整原生临时响应且仍精确匹配的
+   原 Policy。若写入前意图在日志中而原生响应缺失，或现场 UID、版本、generation
+   或 spec 漂移，保留现场与日志，从原安装审计对账。撤回后重新采集快照再做就绪验证。
+
+   保存成功计划的 `.denials`，在原单一写入窗口内按原 Role、ClusterRole、
+   RoleBinding、ClusterRoleBinding 顺序补齐六项 RBAC。逐项 dry-run、`create`、
+   即时回读并保存 UID 和版本。该准入证明与真实专用 OIDC 的授权及 Secret 读取
+   隔离是独立回执，后者、网络、材料与恢复仍按原安装流程签收。
+
+4. `finish` 阶段传同一探针日志和原 caller 回执，保存 18 项验收快照。回读专用主体的实际授权并对照原授权表。
    使用原 `materials.ts quota-plan` 和版本前置条件执行原配额步骤。
    按原步骤只创建初始 `ACK_4438_INSTALLATION` 绑定并读回，恢复和清理
    仍沿 [安装者](#安装者) 的权限、网络和材料验证。原安装者将新回执关联到
