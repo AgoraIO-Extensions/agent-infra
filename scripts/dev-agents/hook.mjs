@@ -29,6 +29,7 @@ import {
 	ASK_REASONS,
 	ownedAsks,
 	renderNotices,
+	renewLease,
 	stateDir,
 	takeNotices,
 	taskCard,
@@ -444,12 +445,23 @@ export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 
 export async function handle(
 	payload,
-	{ dir = stateDir(), rules = (root) => refreshRules(root, { dir }) } = {},
+	{
+		dir = stateDir(),
+		rules = (root) => refreshRules(root, { dir }),
+		now = new Date(),
+	} = {},
 ) {
 	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
 	const root = repositoryRoot(cwd);
 	if (!root) return null;
 	const event = payload?.hook_event_name;
+	// Every hook event renews the session's lease, so the lease is the time of
+	// its last hook event and a session that is working is never judged idle.
+	try {
+		renewLease(payload?.session_id, { dir, now });
+	} catch {
+		// No usable session ID: nothing to renew.
+	}
 	if (event === "PreToolUse") {
 		const reason = await evaluate(payload, {
 			workflowPathOfRun,
