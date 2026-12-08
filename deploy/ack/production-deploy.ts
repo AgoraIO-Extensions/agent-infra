@@ -2350,12 +2350,12 @@ async function preparePublicationAdministrator(context: Context) {
 	administratorAssertion(approved && context.env.PLANNED_REASONS === reason && context.env.PLANNED_PUBLICATION_PREPARE === planSha256,
 		"the approved administrator preparation plan differs from the live plan");
 	stage.planArtifact = readProtectedPublicationPlanArtifact(context, reader, planSha256, "administratorPreparation");
-	const announce = (message: string) => {
+	const announce = async (message: string) => {
 		appendFileSync(context.log, `\n${message}\n`);
-		storeLog(context, false);
+		await storeLog(context, false);
 		console.log(message);
 	};
-	announce("Approved administrator plan is verified. Waiting for the reviewed authority append before opening the route.");
+	await announce("Approved administrator plan is verified. Waiting for the reviewed authority append before opening the route.");
 	let authority = readback.authoritySha256;
 	const authorityDeadline = Date.now() + 25 * 60_000;
 	while (!authority) {
@@ -2415,7 +2415,7 @@ async function preparePublicationAdministrator(context: Context) {
 	administratorAssertion(!installedReadback.candidateExists && installedReadback.authoritySha256 === authority,
 		"the reviewed binding changed or the publication was prepared before the route was confirmed");
 	stage.routes = "installed";
-	announce("Approved administrator route and authority are verified. The original administrator may now prepare the new publication.");
+	await announce("Approved administrator route and authority are verified. The original administrator may now prepare the new publication.");
 	const deadline = Date.now() + 25 * 60_000;
 	while (!stage.newPublication) {
 		const current = readApi(readback);
@@ -2888,7 +2888,7 @@ async function forwardProductionPublication(context: Context) {
 		stage.revocation = "awaiting-administrator";
 		const message = "The new Codex catalog is verified. The original administrator may now revoke the displaced Codex ID through its retained Exact route.";
 		appendFileSync(context.log, `\n${message}\n`);
-		storeLog(context, false);
+		await storeLog(context, false);
 		console.log(message);
 		const deadline = Date.now() + 25 * 60_000;
 		for (;;) {
@@ -3236,7 +3236,7 @@ function output(context: Context, name: string, value: string): void {
 }
 
 /** Keeps the command output in the cluster, readable with the operator kubeconfig; prunes old logs. */
-function storeLog(context: Context, prune = true): void {
+async function storeLog(context: Context, prune = true): Promise<void> {
 	const run = context.receipt.run;
 	if (!run || !context.initialLogNamespace) return;
 	const name = `deploy-log-${run.id}-${run.attempt}-${context.phase}`;
@@ -3267,9 +3267,14 @@ function storeLog(context: Context, prune = true): void {
 				return /^deploy-log-\d+-\d+-(?:plan|apply)$/u.test(log) && uid && resourceVersion ? [{ created, log, namespace, uid, resourceVersion }] : [];
 			});
 		});
+		if (logs.length <= keptLogs) return;
+		// List first: any sender of an existing log already reserved. Read the shared ledger
+		// even for independent status runs. An unavailable ledger leaves every candidate intact.
+		const pending = await createPreflightAttemptStore(baselineKubectl(context)).unresolvedRunRefs();
+		const protectedLogs = new Set(pending.map(({ run, attempt }) => `deploy-log-${run}-${attempt}-apply`));
 		logs.sort((a, b) => b.created.localeCompare(a.created) || b.log.localeCompare(a.log));
-		// The paired Apply must be able to recheck the same original protected log.
-		const ordinary = logs.filter(old => !context.originalPreflightLogs?.has(`${old.namespace}/${old.log}/${old.uid}`));
+		const ordinary = logs.filter(old => !protectedLogs.has(old.log) &&
+			!context.originalPreflightLogs?.has(`${old.namespace}/${old.log}/${old.uid}`));
 		const ordinaryLimit = Math.max(0, keptLogs - (logs.length - ordinary.length));
 		let incomplete = false;
 		for (const old of ordinary.slice(ordinaryLimit)) {
@@ -3346,7 +3351,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 		console.error(receipt.error);
 	} finally {
 		for (const file of Object.values(networkEvidenceFiles)) rmSync(join(work, file), { force: true });
-		storeLog(context);
+		await storeLog(context);
 		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
 		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summaryMarkdown(receipt));
 	}

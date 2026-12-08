@@ -497,6 +497,19 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 				!attempt.preSubmitFailure && isDeepStrictEqual(record?.attempt, attempt) && !hasUnknownRange(records, tuple))
 				return { uid: metadata.uid, resourceVersion: metadata.resourceVersion, createdAt };
 		},
+		async unresolvedRunRefs() {
+			const { data, records } = await load();
+			assert(data[attemptsDataField] !== undefined, "PREFLIGHT_ATTEMPT_STORE_INVALID");
+			return Object.values(records).flatMap<Pick<Origin, "run" | "attempt">>(({ attempt, legacy }) => {
+				if (legacy.outcome === "unknown")
+					return [...(legacy.original ? [legacy.original] : []), ...(legacy.history ?? [])];
+				if (!attempt) return [];
+				const terminal = attempt.submission?.terminal ?? attempt.receiverProbe?.terminal;
+				if (attempt.preSubmitFailure || attempt.submission?.cleanup ||
+					terminal?.outcome === "failed" || terminal?.outcome === "cancelled") return [];
+				return [attempt.origin];
+			});
+		},
 		async archivedMeasurements() { return unpack((await load()).data["results.gz"]); },
 		async legacyRetirementEvidence(podUids: string[]) {
 			const { metadata, data, records } = await load();

@@ -1283,7 +1283,8 @@ case "$*" in
     if [[ "\${ORIGINAL_READBACK_UNAVAILABLE:-}" == 1 ]]; then exit 1; fi
     cat ${JSON.stringify(root)}/original-readback.json ;;
   *"get secret deploy-log-123-1-apply -o json --show-managed-fields") cat ${JSON.stringify(root)}/closed-sender-log.json ;;
-  *"get secret production-preflight-results"*) node -e 'const fs=require("node:fs"),file=process.argv[1];
+  *"get secret production-preflight-results"*) if [[ "$TEST_LOG_LEDGER_UNREADABLE" == 1 ]]; then exit 1; fi
+    node -e 'const fs=require("node:fs"),file=process.argv[1];
     const s=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):{metadata:{resourceVersion:"1"}};
     s.metadata.name="production-preflight-results";s.metadata.uid??="fixture-results";s.data??={};
     if(process.env.RESULT_CAS_CONFLICT!=="1" || !s.metadata.annotations?.writer)s.data["measurement-attempts.v1.gz"]??="${fixtureLegacyEligibility(
@@ -1354,7 +1355,6 @@ case "$*" in
     if [[ -f "$list" ]]; then
       if [[ "$*" == *"-n agent-infra-deploy-logs "* ]]; then
         cat "$list"
-        node -e 'const log=require(process.argv[1]); console.log("2026-01-04T00:00:00Z",log.metadata.name,"current-log-uid",1)' ${JSON.stringify(join(root, "log-secret.json"))}
         if [[ -f ${JSON.stringify(join(root, "closed-sender-log.json"))} ]]; then
           printf '%s\n' '2026-01-01T10:00:13Z deploy-log-123-1-apply fixture-log-uid 1'
         fi
@@ -1377,7 +1377,14 @@ case "$*" in
     fi
     ${racedLog ? '[[ "$*" != *"/deploy-log-42-2-plan "* ]]' : "true"} ;;
   *"get imagecaches"*) printf '%s' '{"items":[{"status":{"phase":"Ready"}},{"status":{"phase":"Creating"}},{}]}' ;;
-  *apply*) [[ "$FAIL_LOG_SAVE" != yes ]] || exit 1; cat > ${JSON.stringify(join(root, "log-secret.json"))} ;;
+  *apply*) [[ "$FAIL_LOG_SAVE" != yes ]] || exit 1; cat > ${JSON.stringify(join(root, "log-secret.json"))}
+    list=${JSON.stringify(join(root, "closed-sender-log-list"))}
+    if [[ -f "$list" ]]; then
+      node -e 'const fs=require("node:fs"),[list,path]=process.argv.slice(1),{name}=require(path).metadata;
+        const lines=fs.readFileSync(list,"utf8").trim().split("\\n");
+        if(!lines.some(line=>line.split(" ")[1]===name))
+          fs.appendFileSync(list,"2026-01-04T00:00:00Z "+name+" "+name+"-uid 1\\n");' "$list" ${JSON.stringify(join(root, "log-secret.json"))}
+    fi ;;
 esac`,
 	);
 	writeFileSync(
@@ -4121,8 +4128,7 @@ test("production CLI rejects a recreated measurement ledger carrying the same re
 	assert.equal(h.resultSecret().data[field], replacement.data[field]);
 });
 
-test("production CLI preserves the original protected log when Plan crosses the 30-log retention boundary", (t) => {
-	const { h } = closedSenderRecoveryFixture(t, { logStorage: true });
+function seedClosedSenderLogList(h) {
 	const list = join(h.root, "closed-sender-log-list");
 	writeFileSync(
 		list,
@@ -4132,13 +4138,33 @@ test("production CLI preserves the original protected log when Plan crosses the 
 				`2026-01-02T00:00:00Z deploy-log-${500 + i}-1-plan ordinary-${i} 1\n`,
 		).join(""),
 	);
+	return list;
+}
+
+test("production CLI preserves the original protected log across Plan, independent status and approved Apply", (t) => {
+	const { h } = closedSenderRecoveryFixture(t, { logStorage: true });
+	const list = seedClosedSenderLogList(h);
 	const approvals = planClosedSenderRecovery(h);
 	assert.doesNotMatch(
 		h.logCalls(),
 		/delete --raw [^\n]*deploy-log-123-1-apply/u,
 	);
-	assert.equal(readFileSync(list, "utf8").trim().split("\n").length, 28);
+	assert.equal(readFileSync(list, "utf8").trim().split("\n").length, 29);
 	assert.ok(existsSync(join(h.root, "closed-sender-log.json")));
+
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "status", GITHUB_RUN_ID: "43" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().log, "deploy-log-43-1-plan");
+	assert.doesNotMatch(
+		h.logCalls(),
+		/delete --raw [^\n]*deploy-log-123-1-apply/u,
+	);
+	assert.equal(readFileSync(list, "utf8").trim().split("\n").length, 29);
+	assert.ok(existsSync(join(h.root, "closed-sender-log.json")));
+
 	assert.equal(h.run("apply", { ...approvals, APPROVAL_RESULT: "success" }), 1);
 	assert.match(
 		h.receipt().error,
@@ -4149,6 +4175,85 @@ test("production CLI preserves the original protected log when Plan crosses the 
 		h.kubeCalls().match(/patch secret production-preflight-results/g)?.length,
 		1,
 	);
+	assert.ok(existsSync(join(h.root, "closed-sender-log.json")));
+
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "status", GITHUB_RUN_ID: "44" }),
+		0,
+		h.receipt().error,
+	);
+	assert.ok(!existsSync(join(h.root, "closed-sender-log.json")));
+});
+
+test("log storage retains a pending original log with unfamiliar sender provenance", (t) => {
+	const { h, field, key } = closedSenderRecoveryFixture(t, {
+		logStorage: true,
+	});
+	const list = seedClosedSenderLogList(h);
+	const ledger = h.resultSecret();
+	const data = JSON.parse(
+		gunzipSync(Buffer.from(ledger.data[field], "base64")),
+	);
+	const origin = data.records[key].attempt.origin;
+	delete origin.tool;
+	origin.principalRef = "fixture-original-identity";
+	ledger.data[field] = gzipSync(JSON.stringify(data)).toString("base64");
+	writeFileSync(join(h.root, "cache.json"), JSON.stringify(ledger));
+
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "status" }),
+		0,
+		h.receipt().error,
+	);
+	assert.ok(existsSync(join(h.root, "closed-sender-log.json")));
+	assert.equal(readFileSync(list, "utf8").trim().split("\n").length, 29);
+	assert.doesNotMatch(
+		h.logCalls(),
+		/delete --raw [^\n]*deploy-log-123-1-apply/u,
+	);
+});
+
+test("log storage retains existing legacy unknown references until their outcome is known", async (t) => {
+	for (const kind of ["original", "history", "settled"]) {
+		await t.test(kind, (t) => {
+			const { h, field, key, attempt } = closedSenderRecoveryFixture(t, {
+				logStorage: true,
+			});
+			seedClosedSenderLogList(h);
+			const ledger = h.resultSecret();
+			const data = JSON.parse(
+				gunzipSync(Buffer.from(ledger.data[field], "base64")),
+			);
+			const legacy = data.records[key].legacy;
+			delete data.records[key].attempt;
+			legacy.outcome = kind === "settled" ? "no-prior-attempt" : "unknown";
+			if (kind === "original") {
+				legacy.original = attempt.origin;
+			} else {
+				legacy.history = [
+					{
+						run: attempt.origin.run,
+						attempt: attempt.origin.attempt,
+						executorSha: attempt.origin.tool.sourceSha,
+						id: "21",
+						digest: `sha256:${"8".repeat(64)}`,
+					},
+				];
+			}
+			ledger.data[field] = gzipSync(JSON.stringify(data)).toString("base64");
+			writeFileSync(join(h.root, "cache.json"), JSON.stringify(ledger));
+
+			assert.equal(
+				h.run("plan", { DEPLOY_COMMAND: "status" }),
+				0,
+				h.receipt().error,
+			);
+			assert.equal(
+				existsSync(join(h.root, "closed-sender-log.json")),
+				kind !== "settled",
+			);
+		});
+	}
 });
 
 test("Apply rejects a different executor tree in the verified native Plan before preflight", (t) => {
@@ -5629,6 +5734,23 @@ test("separate log storage retains 30 across locations during the transition", (
 	assert.deepEqual(deletes, [
 		"--request-timeout=30s delete --raw /api/v1/namespaces/agent-infra-deployer/secrets/deploy-log-42-2-plan -f -",
 	]);
+});
+
+test("log storage retains existing evidence when the protected ledger cannot be read", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "status",
+			TEST_LOG_LEDGER_UNREADABLE: "1",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().log, "deploy-log-42-1-plan");
+	assert.match(h.kubeCalls(), /get secret production-preflight-results/u);
+	assert.doesNotMatch(h.logCalls(), /delete --raw/u);
+	assert.match(h.stdout(), /command output stored; log retention incomplete/u);
 });
 
 test("a raced log deletion keeps its preconditions and continues pruning older logs", (t) => {
