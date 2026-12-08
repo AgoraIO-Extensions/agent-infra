@@ -18,7 +18,7 @@ import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
 
 import {
-	candidateReceiptName, recoveryAdoptionAttemptKey, assertRecoveryCandidateVacant, claimRecoveryCandidate, publishRecoveryCandidate, RecoveryCandidateError, recoveryPublication,
+	candidateReceiptName, assertRecoveryCandidateVacant, claimRecoveryCandidate, publishRecoveryCandidate, RecoveryCandidateError, recoveryPublication,
 	type RecoveryQualificationIntent,
 } from "./isolated-recovery-candidate.ts";
 
@@ -591,6 +591,10 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 							"--post-renderer-args", "assert-rendered", "--post-renderer-args", expectedHash!,
 						]),
 					], { input: values, timeout: dryRun ? 90_000 : 630_000 })),
+					render: values => run("helm", [
+						"template", release, join(root, "deploy/ack/chart"), "--namespace", namespace,
+						"--is-upgrade", "--no-hooks", "-f", "-",
+					], { input: values, timeout: 90_000 }),
 					verifyTransition: (renderedManifest, image) => {
 						assertCodexTrialNetworkScope({
 							namespace, source: target.sourceCommit, target, bootstrap: target, image, liveTrialImage: initial.codexImage.source,
@@ -599,12 +603,12 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 						});
 					},
 					beforeWrite: () => void assertSuccessorNotFound(assertCurrent(initial)),
-					claim: (current, bytes) => {
+					claim: (current, bytes, key) => {
 						const patch = privateFile("adoption-claim.json", JSON.stringify([
 							{ op: "test", path: "/metadata/uid", value: current.metadata.uid },
 							{ op: "test", path: "/metadata/resourceVersion", value: current.metadata.resourceVersion },
 							{ op: "test", path: "/data", value: current.data },
-							{ op: "add", path: `/data/${recoveryAdoptionAttemptKey}`, value: bytes },
+							{ op: "add", path: `/data/${key}`, value: bytes },
 						]));
 						kube(["patch", "secret", candidateReceiptName, "--type=json", "--patch-file", patch, "-o", "name"]);
 					},

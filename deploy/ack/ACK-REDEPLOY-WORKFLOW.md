@@ -1461,10 +1461,12 @@ Base64 值、槽 UID 与各自的 operation 和 scope 绑定，均按各自 oper
 [#4520 当前授权](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520#issuecomment-7500455894)
 取消后续独立资格的总次数配额。原发布者确认上一次窗口已收口后，沿用步骤 1 至 6。
 每次继续使用 `schemaVersion: 2`，在 `previousIntentOperation` 和 `previousIntentSha256` 中
-绑定最后一条已登记的 claimed 记录及其原 Base64 值的 SHA-256。`originalOperation`、
+绑定最后一条已登记的 claimed 或已过期 passed 记录及其原 Base64 值的 SHA-256。`originalOperation`、
 `originalReceiptSha256` 和 `receiptUid` 继续绑定最初记录及具名槽。每次使用全新的 run 的
 attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、namespace UID 与活动镜像
-沿用旧绑定。活动采用标记或 passed 记录占用该槽时，维护入口拒绝新登记。
+沿用旧绑定。已有正式计划或采用登记，以及仍有效的 passed，均阻止新登记。
+只有 passed 已过期、无正式计划或采用登记且前次窗口已收口时，才可开启新独立资格。
+旧 passed 的操作、证据、UID、时限和准备记录均保留。旧操作查询为 expired，继续使用其原回执对账。
 
 从第四条起，每次按顺序写入 `recovery-intent.<序号>.json` 的一个新键。登记及交付均用 CAS
 核对槽 UID、资源版本和全部已有数据，写后回读确认。确认登记后才交付用途材料，发送前复核
@@ -1482,31 +1484,33 @@ attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、n
 `sessionRuntimePlacement`。App、RuntimeHost 和活动 Codex 继续核对 `maintenance.json`。
 发布者确认原 C1 停止，原 PVC 绑定仍一致，开窗期间协调其他原目标写入者。
 
-1. 在受保护 main 派发 `maintain-ack-4405.yml` 的 `plan-codex-recovery`。执行器确认
-   r30 仍为部署基线，r31 明确缺失，现场对象与 r30 清单一致。按 `candidateOperation`
-   选择成功的资格记录并复核该记录原字节。
-   `runtime-inputs` 用真实时钟生成拟采用的 schema v2 记录和候选容量。原 API 镜像使用实际
-   model binding 计算候选 readiness 引用。计划通过候选 Secret 的 CAS 锁定同一候选、
-   采用字节、`validationRef` 和 r31 渲染指纹，回执状态为 `planned`。
-2. 私有供给维护者把计划的 `validationRef` 写入同一 `publicationId` 的原授权供给。原管理员
-   从原同源入口确认该候选仍获批准后，创建 prepared 记录。所有后续操作沿用该计划；
-   已有计划或计划过期、漂移时停止并回读原操作。main 正常推进时保留原供给的
-   `executorSource` 和原批准引用。采用和状态查询各自核验本次受保护 main 的执行提交，
-   并独立记录计划、采用或查询的完整 SHA。
-3. 在同一队列派发 `adopt-codex-recovery`。执行器从具名目标恢复计划中的验证字节，
-   核对原批准引用、prepared 记录和剩余有效期。写前复读 r30 清单中的全部现场对象，拒绝
-   范围外漂移。按原资源版本 CAS 标记采用尝试，再复读 r30/r31、现场对象和 prepared。
-   Helm 应用前将实际渲染与获准指纹核对，保持迁移和其他 hooks 关闭并保留 release 历史。
-4. r31 回读应匹配计划。逐个 Ready API/Worker Pod 回读实际生效的模板绑定、原始采用
-   字节和容量，并核对 API readiness 引用。回读通过且原 PVC UID 一致后，沿同一 prepared
-   记录激活目录。已停止的原 C1 继续通过原授权入口恢复。
-5. 响应不明时派发同一 workflow 的 `codex-recovery-status`，查询原计划或采用登记、
-   r31 和原发布记录。已有采用尝试会拒绝再次写入。按回读状态安排恢复，保留原 Helm
-   历史和 PVC。
+1. 在为两份新配置 Secret 授予精确 GET 前，从受保护 main 派发
+   `maintain-ack-4405.yml` 的 `plan-codex-recovery`。首次运行按原 r30、r31 缺失、
+   PVC 与候选绑定核验，`runtime-inputs` 用真实时钟生成拟采用的 schema v2 字节和容量。
+   原 API 镜像用实际 model binding 计算 readiness 引用。用原 Chart 本地渲染得到 API、Worker
+   两个新 Secret 名，按原具名槽 UID、资源版本和完整 data 做 CAS 并回读，将采用字节、
+   values 摘要和确切名称绑定到该 operation 的准备记录。输出 `frozen` 和
+   `configurationSecrets`。准备响应不明时，从 `codex-recovery-status` 回读本次准备。
+2. 沿原短时权限窗口，仅把 `configurationSecrets` 的两个确切名称加到原维护身份的
+   Secret GET `resourceNames`。保留原 Helm 历史读取与其他原权限。再次从冻结所绑定的
+   受保护 main 提交派发同一命令，核对原候选、来源、容量、配置字节、UID 和有效期，
+   复用已冻结的采用字节。通过 Helm server dry-run 核对确切名称及计划字节，随后 CAS
+   记录 `planned`、`validationRef` 和 r31 渲染指纹。准备阶段的本地渲染只用于派生和核对名称。
+3. 私有供给维护者把计划的 `validationRef` 写入同一 `publicationId` 的原授权供给。原管理员
+   从原同源入口确认该候选仍获批准后，创建 prepared 记录。所有后续操作沿用该计划。
+   已有计划过期或漂移时停止并回读原操作。main 正常推进时保留原供给的
+   `executorSource` 和批准引用。采用和状态查询各自核验本次受保护 main 提交，并记录完整 SHA。
+4. 在同一队列派发 `adopt-codex-recovery`。执行器从具名目标恢复计划中的验证字节，
+   核对原批准引用、prepared 记录和剩余有效期。复读 r30 清单中的全部现场对象和 r31
+   缺失状态，按原资源版本 CAS 标记采用尝试，并再次复读现场与 prepared。Helm 应用前核对
+   渲染指纹，保持迁移和其他 hooks 关闭并保留 release 历史。
+5. r31 回读应匹配计划。逐个 Ready API/Worker Pod 回读模板绑定、采用字节和容量，
+   并核对 API readiness 引用。原 PVC UID 一致且回读通过后，沿同一 prepared 记录激活目录。
+   已停止的原 C1 继续通过原授权入口恢复。响应不明时派发 `codex-recovery-status` 查询原计划
+   或采用登记、r31 和原发布记录。已有采用尝试会拒绝再次写入。
 
-采用窗口内给原维护身份补齐原 namespace 的 Helm 后继升级权限、具名 C1 PVC 只读权限，
-以及 API/Worker Ready Pod 读回与具名发布通道所需的 `pods/exec`。复用首次装配的
-Helm 权限约束和保留历史规则。窗口结束撤回新增的短时写入权限。
+准备记录按原 operation 绑定在具名槽，尚未形成正式计划时，过期后保留记录并按上文开启独立资格。
+计划和采用仍使用原 Helm 权限约束、具名 PVC 读取和 API/Worker 读回授权。窗口结束时撤回新增权限。
 
 #### 候选回执交付合同
 

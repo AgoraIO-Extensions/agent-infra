@@ -12,6 +12,7 @@ import {
 	readRecoveryCandidate,
 	readRecoveryCandidateEvidence,
 	recoveryAdoptionAttemptKey,
+	recoveryAdoptionPreparationKey,
 	recoveryNamespace,
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
@@ -402,6 +403,69 @@ test("new qualifications reject reused history and leave a passed or adopted slo
 			name,
 		);
 	}
+});
+
+test("an expired unplanned pass can be followed without rewriting its known result", () => {
+	const { slot, followUp } = followUpFixture();
+	const third = claimRecoveryCandidate({ ...slot, ...followUp });
+	const fourth = nextQualification(followUp, "14", third.claimed);
+	const fourthClaim = claimRecoveryCandidate({ ...slot, ...fourth });
+	const validUntil = Date.now() - 1_000;
+	const expired = Buffer.from(
+		JSON.stringify({
+			...JSON.parse(Buffer.from(fourthClaim.claimed, "base64")),
+			status: "passed",
+			architecture: "linux/amd64",
+			validUntil,
+			files: [
+				JSON.stringify({
+					validUntil,
+					imageDigest,
+					sourceCommit: target.sourceCommit,
+				}),
+				"preflight",
+				"capacity",
+			].map((bytes) => ({
+				bytes: Buffer.from(bytes).toString("base64"),
+				sha256: hashEncoded(bytes),
+			})),
+		}),
+	).toString("base64");
+	slot.secret.data["recovery-intent.4.json"] = expired;
+	slot.secret.data[recoveryAdoptionPreparationKey("14/1")] = Buffer.from(
+		JSON.stringify({ operation: "14/1", validUntil }),
+	).toString("base64");
+	const earlier = structuredClone(slot.secret.data);
+	const fifth = nextQualification(fourth, "15", expired);
+	slot.secret.data[recoveryAdoptionAttemptKey] = "previous-plan";
+	assert.throws(
+		() => claimRecoveryCandidate({ ...slot, ...fifth }),
+		/CANDIDATE_OPERATION_EXISTS/u,
+	);
+	delete slot.secret.data[recoveryAdoptionAttemptKey];
+	slot.secret.data["recovery-intent.4.json"] += "=";
+	assert.throws(
+		() => claimRecoveryCandidate({ ...slot, ...fifth }),
+		/CANDIDATE_INTENT_INVALID/u,
+	);
+	slot.secret.data["recovery-intent.4.json"] = expired;
+	const claim = claimRecoveryCandidate({ ...slot, ...fifth });
+	assertRecoveryCandidateClaim(slot.read, claim);
+	for (const [key, bytes] of Object.entries(earlier)) {
+		assert.equal(slot.secret.data[key], bytes);
+	}
+	const historical = readRecoveryCandidateEvidence(slot.read, target, "14/1", {
+		intent: fifth.intent,
+	});
+	assert.equal(historical.value.status, "passed");
+	assert.equal(historical.encoded, expired);
+	assert.equal(historical.originalOnly, true);
+	slot.secret.data["recovery-intent.5.json"] = "unreadable successor";
+	assert.equal(
+		readRecoveryCandidateEvidence(slot.read, target, "14/1").encoded,
+		expired,
+	);
+	assert.throws(() => assertRecoveryCandidateClaim(slot.read, claim));
 });
 
 test("the follow-up rejects changed predecessors, slot, scope, target or operation before any write", () => {
