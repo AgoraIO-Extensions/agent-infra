@@ -40,9 +40,10 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    - **决策票**：正文没有 `AC-N`。只报告，留给 wayfinder。
    - **需先处理**：带 `needs-triage`（契约未补齐）或 `session-owned`（由原会话持有）标签。只报告。
    - **他人在推进**：§5.3 计算出的当前认领会话不是本会话，并且有在途 PR（`gh pr list --state open --search "<n> in:body"`），
-     或 `state.mjs owner <n>` 的 `session` 是另一会话且 `status` 为 `active`（与巡检的判断一致）。
-     用户明确说明原会话已停止时不算。跳过并报告。
-   - **卡住**：`state.mjs blocker list` 中有在等它的未解决卡点，或它的 PR 检查、部署运行仍在进行。本轮不派单。
+     或 `state.mjs owner <n>` 的 `session` 是另一会话且 `status` 为 `active`（**租约** 2 小时内续过，与巡检的判断一致）。
+     用户在本会话直接执行 `/deliver #N`（不是 goal 续跑或巡检唤醒），或明确说明原会话已停止时不算，按第 3 步接手。跳过时报告。
+   - **卡住**：`state.mjs blocker list` 中有在等它的未解决卡点，或它的 PR 检查、部署运行仍在进行。本轮不派单；用户在本会话
+     直接执行 `/deliver #N` 点名的 #N 仍按第 3 步接手。
    - **frontier**：其余交付票。
 3. 排序：milestone 在前（`M1 - …` 先于 `Post-M1 (deferred)`，无 milestone 的最后），同一 milestone 内按
    `priority:P0`、`P1`、`P2`。
@@ -55,12 +56,17 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
 1. 地图：第一次推进时认领地图本身，规则同下一条；缺 `wayfinder:map` 标签时补上。正文有「Lane 分工」一节时，整节替换为一行
    `负责会话：<本会话 ID>`；编辑前重新读取正文，只替换这一节，改完回读。
-2. 本批每个子 Issue 在派出 Agent 之前认领：当前认领会话不是本会话时，按 §5.3 发交接评论
-   （`Claimed-By-Session` 填本会话 ID，`Handoff-From` 填当前认领会话），然后
-   `state.mjs own <n> --session <本会话 ID>`；原负责会话已不在推进（第 2 步“他人在推进”不成立）时加 `--force`。
-3. 用户点名的地图视为授权接手它的全部子项。
+2. 要接手的 Issue：本批每个子 Issue，以及用户授权接手的 Issue。用户点名的地图授权接手它的全部子项，用户在本会话直接执行
+   `/deliver #N` 授权接手 #N；授权接手的 Issue 不在本批（例如卡住）时也在本步接手，只是本轮不派单，派单仍按第 2 步的分类。
+3. 每个要接手的 Issue 在派出 Agent 之前认领，按以下顺序：
+   1. 原负责会话是另一会话时先通知它。`state.mjs owner <n>` 指向它时直接
+      `state.mjs notify <n> "<本会话 ID> 接手 #<n>，你停止推进它" --from <本会话 ID>`；本地没有记录而 §5.3 当前认领是另一会话时，
+      先 `state.mjs own <n> --session <该会话>` 补上缓存（与巡检对账写入的相同），再通知。原负责会话就是本会话、已不存在，
+      或 Issue 没有任何认领时跳过；
+   2. §5.3 当前认领不是本会话时发交接评论：`Claimed-By-Session` 填本会话 ID，`Handoff-From` 填当前认领会话，没有认领时填 `none`；
+   3. `state.mjs own <n> --session <本会话 ID>`；原负责会话已不在推进（第 2 步“他人在推进”不成立）或用户授权接手时加 `--force`。
 
-完成条件：回读确认本批每个子 Issue 的交接评论满足 §5.3 生效条件，`state.mjs owner` 指向本会话。
+完成条件：回读确认每个要接手的 Issue 的交接评论满足 §5.3 生效条件，`state.mjs owner` 指向本会话。
 
 ## 4. 推进
 
@@ -70,6 +76,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 2. Agent 交回后，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态，回到第 2 步重新计算并派出下一批。
    reviewer 第 2 轮后仍不通过时，主会话自己决定：剩余问题在本 Issue 的 AC 内就再派 implementer 修；PR 过大时按第 6 步
    拆出子 Issue，本 PR 缩到已通过的部分。只有需要改 AC 或产品范围时才问用户。
+   在等 CI、部署或其他运行结果时，按第 5 步登记卡点后结束本轮，不在 goal 回合里轮询；条件满足时巡检叫回本会话。
 3. 第 2 步算不出 frontier 时：有待关闭地图或入口地图的子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，
    汇报结果并结束；其余进入第 5 步。
 
@@ -79,7 +86,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
 1. PR 合不进去交 reviewer，部署卡点交 releaser，它们按各自的定义登记和排查卡点。
 2. 其他卡点登记时声明一个等待条件（[ADR-0062](../../../docs/adr/0062-blockers-declare-a-wait-condition.md)），巡检按它复查，
-   满足时解除并叫回本会话：
+   满足时解除并叫回本会话；登记后结束本轮，不在回合里轮询 CI、部署或其他运行：
 
    ```bash
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait pr:<PR>        # 本仓库的 PR 合入、关闭或不再受阻
