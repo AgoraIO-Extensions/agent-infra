@@ -649,10 +649,17 @@ test("fixture cleanup keeps the PID file of an ended group whose ID names a proc
 		await assert.rejects(
 			f.close({
 				table,
+				// Each group the fixture started gets one real signal; anything
+				// else, and the proxy's ID once it may name another process, is
+				// only recorded.
 				kill: (pid, signal) => {
 					sent.push(pid);
+					const real =
+						started.includes(-pid) &&
+						sent.filter((target) => target === pid).length === 1 &&
+						!(pid === -proxy && reused);
 					if (pid === -proxy) signalled = true;
-					return process.kill(pid, signal);
+					return real ? process.kill(pid, signal) : true;
 				},
 			}),
 			new RegExp(`进程 ${proxy} 不是本 fixture 启动的，未发信号`),
