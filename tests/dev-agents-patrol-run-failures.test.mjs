@@ -9,6 +9,7 @@ import {
 } from "../scripts/dev-agents/patrol.mjs";
 import { renewLease, takeNotices } from "../scripts/dev-agents/state.mjs";
 import {
+	ASK_ARGS,
 	agentPull,
 	fakeDesktop,
 	fakeGithub,
@@ -122,11 +123,13 @@ function register(run, start) {
 		...["blocker", "open", "human-901", "--agent", "main", "--issue", "901"],
 		...["--who", "user", "--action", "确认一次生产回滚演练"],
 		...["--reason", "irreversible"],
+		...ASK_ARGS,
 	);
 	run.state(
 		...["blocker", "open", "human-903", "--agent", "main", "--issue", "903"],
 		...["--who", "外部网关运行方", "--action", "回复两段请求的上游耗时"],
 		...["--reason", "external"],
+		...ASK_ARGS,
 	);
 	run.state(
 		"blocker",

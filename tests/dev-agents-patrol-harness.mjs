@@ -269,3 +269,22 @@ export function openPull(
 		},
 	};
 }
+
+// The rest of a complete person's task (ADR-0064) after --who, --action and
+// --reason, as command line words and as record fields.
+export const ASK_ARGS = [
+	"--recommend",
+	"同意",
+	"--if-not",
+	"这一步一直停着",
+	"--workaround",
+	"已查过仓库与已有授权，没有可替代的做法",
+	"--reversible",
+	"no",
+];
+export const ASK_FIELDS = {
+	recommend: "同意",
+	ifNot: "这一步一直停着",
+	workaround: "已查过仓库与已有授权，没有可替代的做法",
+	reversible: false,
+};

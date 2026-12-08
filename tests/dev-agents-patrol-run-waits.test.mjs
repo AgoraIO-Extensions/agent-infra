@@ -3,7 +3,12 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { openBlocker } from "../scripts/dev-agents/state.mjs";
-import { HOUR, harness, OWNER } from "./dev-agents-patrol-harness.mjs";
+import {
+	ASK_ARGS,
+	HOUR,
+	harness,
+	OWNER,
+} from "./dev-agents-patrol-harness.mjs";
 
 test("a blocker other than a built-in one must declare one wait condition", () => {
 	const run = harness();
@@ -181,6 +186,7 @@ test("a person's task or an event wakes its owner at the check time, at most onc
 			...["blocker", "open", "human-532", "--agent", "main", "--issue", "532"],
 			...["--who", "user", "--action", "在 Chrome 里点一次轮换并接收"],
 			...["--reason", "identity", "--check-at", at(2).toISOString()],
+			...ASK_ARGS,
 		);
 		const checked = [];
 		for (const hours of [1, 3, 4, 25, 26.5, 27.5]) {
