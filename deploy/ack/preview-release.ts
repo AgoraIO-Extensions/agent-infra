@@ -407,19 +407,52 @@ function installedPrepareAttempt(run: Run, definition: Workflow, actions: Action
 	throw new Error("PREVIEW_INSTALLED_PRODUCER_INVALID");
 }
 
-// The first Helm revision may be missing when Apply failed. Prepare already uploaded the bound branch.
-export function bootstrapBranchHash(runId: string, attempt: string, env: NodeJS.ProcessEnv, actions = github(env), slot: PreviewSlot = "p1"): string {
-	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | " + previewSlot(slot) + " | deploy");
-	const run: Run = actions.api(`actions/runs/${runId}/attempts/${attempt}`);
-	assert(trusted(run, definition) && String(run.id) === runId && String(run.run_attempt) === attempt &&
-		run.status === "completed", "PREVIEW_BOOTSTRAP_PRODUCER_INVALID");
+function bootstrapSource(run: Run, definition: Workflow, env: NodeJS.ProcessEnv, actions: Actions, slot: PreviewSlot) {
 	if (run.head_sha !== env.GITHUB_SHA) assertSourceOnMain(actions.api(`compare/${run.head_sha}...${env.GITHUB_SHA}`));
 	const producer = installedPrepareAttempt(run, definition, actions);
 	const source = jsonObject(readReceipt(actions, run, artifacts(actions, run), `preview-parent-source-${producer}`, parentFile),
 		"PREVIEW_PARENT_SOURCE_INVALID");
 	assert(source.slot === slot && matchesInstalledPreviewSlot(source.previewSlot, slot) && source.parentRunId === run.id && source.parentAttempt === producer && source.mainSha === run.head_sha &&
 		typeof source.branchSha256 === "string" && /^[0-9a-f]{64}$/u.test(source.branchSha256), "PREVIEW_PARENT_SOURCE_INVALID");
-	return source.branchSha256;
+	return { branchSha256: source.branchSha256, sourceSha: source.sourceSha };
+}
+
+// The first Helm revision may be missing when Apply failed. Prepare already uploaded the bound branch.
+export function bootstrapBranchHash(runId: string, attempt: string, env: NodeJS.ProcessEnv, actions = github(env), slot: PreviewSlot = "p1"): string {
+	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | " + previewSlot(slot) + " | deploy");
+	const run: Run = actions.api(`actions/runs/${runId}/attempts/${attempt}`);
+	assert(trusted(run, definition) && String(run.id) === runId && String(run.run_attempt) === attempt &&
+		run.status === "completed", "PREVIEW_BOOTSTRAP_PRODUCER_INVALID");
+	return bootstrapSource(run, definition, env, actions, slot).branchSha256;
+}
+
+export function verifyFailedPreviewInstallSource(
+	failed: { runId: string; attempt: string },
+	slot: PreviewSlot,
+	source: { branchSha256: string; sourceSha: string },
+	env: NodeJS.ProcessEnv,
+	actions = github(env),
+) {
+	const invalid = "PREVIEW_RECOVERY_FAILED_WRITER_INVALID";
+	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", `deploy-preview | ${slot} | deploy`);
+	const path = `actions/runs/${failed.runId}`;
+	const run: Run = actions.api(`${path}/attempts/${failed.attempt}`);
+	assert(trusted(run, definition) && String(run.id) === failed.runId && String(run.run_attempt) === failed.attempt &&
+		run.status === "completed" && run.conclusion === "failure", invalid);
+	const apply = previewAttemptJobs(run.id, run.run_attempt, actions.api).filter(job => job.name === "write / apply");
+	const [job] = apply;
+	assert(apply.length === 1 && job && job.head_sha === run.head_sha && job.status === "completed" && job.conclusion === "failure" &&
+		Date.parse(job.started_at) >= Date.parse(run.run_started_at) && Date.parse(job.completed_at ?? "") >= Date.parse(job.started_at) &&
+		job.steps?.some(step => step.name === "Apply preview command" && step.status === "completed" && step.conclusion === "failure"), invalid);
+	// A rerun retains the original dispatch inputs and executor. GitHub may retain only its latest Prepare artifact.
+	const latest: Run = actions.api(path);
+	assert(trusted(latest, definition) && latest.id === run.id && latest.head_sha === run.head_sha && latest.run_attempt >= run.run_attempt &&
+		latest.status === "completed" && latest.conclusion === "failure", invalid);
+	const producingAttempt: Run = latest.run_attempt === run.run_attempt ? run : actions.api(`${path}/attempts/${latest.run_attempt}`);
+	assert(trusted(producingAttempt, definition) && producingAttempt.id === latest.id && producingAttempt.head_sha === latest.head_sha &&
+		producingAttempt.run_attempt === latest.run_attempt && producingAttempt.status === "completed" && producingAttempt.conclusion === "failure", invalid);
+	const recorded = bootstrapSource(producingAttempt, definition, env, actions, slot);
+	assert(recorded.branchSha256 === source.branchSha256 && recorded.sourceSha === source.sourceSha, invalid);
 }
 
 export function readDestroyTarget(env: NodeJS.ProcessEnv, actions = github(env), slot: PreviewSlot = "p1") {

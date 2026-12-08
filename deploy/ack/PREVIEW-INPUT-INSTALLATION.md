@@ -82,3 +82,22 @@ readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 
 依旧按 `PREVIEW-DEPLOY-MATERIALS.md` 中的非 Git 材料入口供应。实际发布方接着用受保护
 `Deploy preview` 的 `prepare-namespace` 读取真实工作负载 namespace UID，再按候选计划供应
 Session ECI、网络证据和业务材料。现场安装证据与候选部署回执关联到实际发布 Issue。
+
+## 空历史失败首装恢复
+
+原槽位已 `ready`，唯一失败首装的 Helm 历史已按获准流程处置，状态 Secret 仍为 `changing` 且 `freshDestroy=false` 时，
+发布方可从受保护 `main` 的 `Deploy preview` 选择 `deploy`。填写明确的槽位、失败派发的同一分支和完整 source SHA，
+并将 `recovery_target` 填为 `<namespace UID>/<preview-slot-status UID>/<resourceVersion>`。保持 `replace` 为 false。
+输入包使用私有 main 的准确提交，并绑定本次派发的槽位、目标、来源和 attempt。仍需通过正常的镜像、材料和网络证据门禁。
+
+`preview` 身份回读同一集群、namespace、安装身份、状态 Secret 和材料 Secret。执行器验证状态 Secret 指向的精确失败
+Apply attempt；如果重跑替换了制品，同一派发最新已完成失败 attempt 的原生来源制品证明固定输入。
+已有 Helm 记录、已部署 revision、销毁或替换意图、活跃 writer、业务对象、PVC、计划中的集群对象占用、绑定漂移，
+以及必查项不可读或列表不完整均使准入失败。检查范围为所选槽位及计划中的具名集群对象，全局 PV 不在读取权限内。
+
+准入只读，保持原状态 Secret 和 `freshDestroy=false`。在正常部署首次写入原槽位前重核完整证据，并用原 namespace
+UID 和 resourceVersion 限定首笔正常写入。已有 namespace、卷、Helm 历史及材料不会因恢复被删除、接管或重建。
+如写入响应未知，先查证同一目标和原运行，待结果清楚后再决定下一步。
+
+摘要中的 `preview-recovery-admission` 回执记录 `admitted` 或 `not-admitted`，同时列出实际 run、attempt、公私来源和目标。
+`admitted` 只表示本次 deploy 通过恢复准入。正式部署结果仍以独立部署回执和 Helm revision 为准，后续现场验收沿原流程取证。

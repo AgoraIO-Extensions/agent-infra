@@ -365,6 +365,12 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 随后由部署负责人按现有网络探针流程采集该 UID 的新鲜证据，提供给正常 `deploy`。
 部署重新校验集群、namespace UID、证据有效期及适用的网络行为。证据缺失、过期或绑定不符时停止业务写入。
 
+已完成引导的槽位遇到失败首装并且 Helm 历史已为空时，维护者可在同一受保护 `deploy` 填写 `recovery_target`。
+该输入固定 namespace UID、原状态 Secret UID 和 resourceVersion，且不能与 `replace` 同用。
+执行器用原 `preview` 身份只读证明同一安装、原失败 Apply、准确来源和槽位内完整的业务与 PVC 清单。
+正常部署的首笔槽位写入前重新核对，任何漂移或必查项不可读均拒绝。准入保持 `freshDestroy=false`，仅供本次正常部署使用。
+准入回执单独记录来源、目标和 attempt，现场部署与验收仍分别取证。操作和拒绝条件见[预览输入与准入](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#空历史失败首装恢复)。
+
 配置包绑定运行编号和 attempt。部署失败或已记录销毁目标后失败，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。若首次尝试在保存 `preview-destroy-target` 之前失败，重新发起一次显式销毁以确认当前目标。
 运行摘要记录 source SHA、Helm revision 和日志分片数，完整命令输出保存在槽位专用的集群日志 Secret。
 新槽位的[非 Git 部署材料](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md)由获准的预览输入装配身份

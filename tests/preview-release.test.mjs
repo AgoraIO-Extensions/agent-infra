@@ -18,6 +18,7 @@ import {
 	preparePreviewRelease,
 	previewRelease,
 	readDestroyTarget,
+	verifyFailedPreviewInstallSource,
 } from "../deploy/ack/preview-release.ts";
 
 const digestOf = (value) =>
@@ -1826,6 +1827,86 @@ test("unfinished bootstrap resolves its branch from the original protected Prepa
 		object[key] = invalid;
 		assert.throws(recover);
 		object[key] = saved;
+	}
+});
+
+test("a disposable Prepare artifact may be replaced by a later failed attempt of the same dispatch", (t) => {
+	const f = fixture(t);
+	const definition = {
+		id: 99,
+		name: "Deploy preview",
+		path: ".github/workflows/deploy-preview.yml",
+	};
+	const failed = f.run(
+		87,
+		definition,
+		"workflow_dispatch",
+		"deploy-preview | p2 | deploy",
+		11,
+	);
+	failed.conclusion = "failure";
+	const latest = { ...failed, run_attempt: 2, run_started_at: at(15) };
+	const path = "actions/runs/87";
+	const apply = f.job(failed, "write / apply", 31, 11, [
+		{
+			name: "Apply preview command",
+			status: "completed",
+			conclusion: "failure",
+		},
+	]);
+	apply.conclusion = "failure";
+	const prepare = f.job(latest, "prepare", 32, 15, [
+		{
+			name: "Upload resolved preview release",
+			status: "completed",
+			conclusion: "success",
+		},
+	]);
+	const source = { branchSha256: "a".repeat(64), sourceSha: sha };
+	f.replies.set("actions/workflows/deploy-preview.yml", definition);
+	f.replies.set(path, latest);
+	f.replies.set(path + "/attempts/1", failed);
+	f.replies.set(path + "/attempts/2", latest);
+	f.replies.set(path + "/attempts/1/jobs?per_page=100", f.jobs([apply]));
+	f.replies.set(path + "/attempts/2/jobs?per_page=100", f.jobs([prepare]));
+	f.artifacts(latest, [
+		[
+			"preview-parent-source-2",
+			"preview-parent-source.json",
+			{
+				...source,
+				slot: "p2",
+				previewSlot: "p2",
+				mainSha: main,
+				parentRunId: 87,
+				parentAttempt: 2,
+			},
+		],
+	]);
+	const verify = (selected = source) =>
+		verifyFailedPreviewInstallSource(
+			{ runId: "87", attempt: "1" },
+			"p2",
+			selected,
+			f.env,
+			f.actions,
+		);
+	assert.doesNotThrow(() => verify());
+	assert.throws(
+		() => verify({ ...source, sourceSha: main }),
+		/PREVIEW_RECOVERY_FAILED_WRITER_INVALID/u,
+	);
+	for (const [object, field, invalid] of [
+		[failed, "conclusion", "success"],
+		[latest, "status", "in_progress"],
+		[latest, "head_sha", sha],
+		[apply, "name", "prepare"],
+		[apply, "started_at", at(10)],
+	]) {
+		const saved = object[field];
+		object[field] = invalid;
+		assert.throws(() => verify(), /PREVIEW_RECOVERY_FAILED_WRITER_INVALID/u);
+		object[field] = saved;
 	}
 });
 
