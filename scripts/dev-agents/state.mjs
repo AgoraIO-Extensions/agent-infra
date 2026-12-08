@@ -318,6 +318,44 @@ export function sessionInTurn(
 	return true;
 }
 
+// turnStartedSince() tells whether a rollout records a turn starting after
+// `since`, reading back from the end until a record from before it. When the
+// rollout cannot tell, a turn counts as started.
+export function turnStartedSince(
+	path,
+	since,
+	read = tail,
+	size = (file) => statSync(file).size,
+) {
+	if (!path?.endsWith(".jsonl")) return true;
+	const after = Date.parse(since);
+	const total = size(path);
+	for (const bytes of TURN_SCAN_BYTES) {
+		const lines = read(path, bytes).split("\n");
+		for (let index = lines.length - 1; index >= 0; index -= 1) {
+			const line = lines[index];
+			const time = Date.parse(
+				/"timestamp":"([^"]+)"/.exec(line.slice(0, 200))?.[1] ?? "",
+			);
+			if (!Number.isFinite(time)) continue;
+			if (time <= after) return false;
+			if (!line.includes('"task_started"')) continue;
+			try {
+				const record = JSON.parse(line);
+				if (
+					record.type === "event_msg" &&
+					record.payload?.type === "task_started"
+				)
+					return true;
+			} catch {
+				// A line cut at the start of the window.
+			}
+		}
+		if (total <= bytes) return false;
+	}
+	return true;
+}
+
 export function sessionStatus(id, sessions, now = new Date()) {
 	if (!id) return "missing";
 	if (!UUID.test(id)) return "unknown";
@@ -824,36 +862,64 @@ function wakePath(dir, session) {
 	return join(dir, "notice-wakes", `${session}.json`);
 }
 
-// A wake-up stays marked until it starts a turn, so a thread never holds two.
-// Codex's queue says whether a marked wake-up still waits: one that left it
-// unconsumed (the user removed it in Codex Desktop) frees the thread for the
-// next, and a send that exited after `codex queue` added its wake-up counts
-// as queued. A "sending" marker younger than this belongs to a send that may
-// still run (`codex queue` times out sooner). When the queue cannot be read,
-// no marker is replaced.
+// A wake-up stays marked until the turn it starts runs its hook, so a thread
+// never holds two. The marker is "sending" while `codex queue` runs, "queued"
+// once it reported success, and "unconfirmed" when it failed, timed out or was
+// killed, since the wake-up may have reached the queue anyway. A "sending"
+// marker older than this belongs to a send that died (`codex queue` times out
+// sooner) and counts as unconfirmed.
 const WAKE_SEND_STALE_MINUTES = 5;
+
+const sendingNow = (marker, now) =>
+	marker.state === "sending" &&
+	now.getTime() - Date.parse(marker.at ?? "") <
+		WAKE_SEND_STALE_MINUTES * 60_000;
 
 // The wake-up carries no notice text: the hook injects the notices current at
 // the turn, so a wake-up that waited in the queue cannot deliver a stale state.
-export const NOTICE_WAKE_PREFIX = "[agent-infra] 通知唤醒：";
-export const noticeWake = (unread) =>
-	`${NOTICE_WAKE_PREFIX}入队时有 ${unread} 条未读通知，由 hook 在本回合注入；本回合没有注入通知，说明已在上一回合送达，忽略本条。`;
+// It carries its marker's token, so the hook of its turn clears that marker
+// and no other.
+export const NOTICE_WAKE_PREFIX = "[agent-infra] 通知唤醒";
+export const noticeWake = (token, unread) =>
+	`${NOTICE_WAKE_PREFIX} ${token}：入队时有 ${unread} 条未读通知，由 hook 在本回合注入；本回合没有注入通知，说明已在上一回合送达，忽略本条。`;
+const WAKE_TOKEN = /^\[agent-infra\] 通知唤醒 ([0-9a-f-]{36})：/;
 
-// consumeWake() runs when a queued wake-up starts a turn: from then on the
-// next notice may queue a wake-up again.
-export function consumeWake(session, { dir = stateDir() } = {}) {
+// consumeWake() runs in the UserPromptSubmit hook. A wake-up's own turn clears
+// its marker; a wake-up with another token is an older one, and its turn
+// leaves a newer marker alone. A turn started by any other prompt clears a
+// marker whose wake-up is confirmed gone from the queue: turns run one at a
+// time, so a wake-up that had started a turn was cleared by that turn's hook,
+// and this one was removed in Codex Desktop or never queued.
+export function consumeWake(
+	session,
+	prompt,
+	{ dir = stateDir(), now = new Date(), queued = codexQueued() } = {},
+) {
 	const path = wakePath(dir, session);
 	if (!existsSync(path)) return false;
+	const text = String(prompt ?? "");
+	const wake = text.startsWith(NOTICE_WAKE_PREFIX);
 	return withLock(dir, `notices-${session}`, () => {
+		const marker = readJson(path, null);
+		if (!marker) return false;
+		if (wake) {
+			if (marker.token !== WAKE_TOKEN.exec(text)?.[1]) return false;
+		} else if (sendingNow(marker, now) || queued(session) !== false)
+			return false;
 		rmSync(path, { force: true });
 		return true;
 	});
 }
 
 // queueWake() queues one wake-up for a session unless one is already queued
-// or being sent. The marker is written before sending so the lock is not held
-// while codex runs; afterwards only this send's own marker is updated, so a
-// marker that a consumed wake-up removed or a later send replaced stays.
+// or being sent. A marked wake-up that is not in Codex's queue either started
+// a turn, whose hook clears the marker, or is lost (removed in Codex Desktop,
+// or never queued); it is lost only when the session's rollout records no
+// turn starting since the marker was written. When the queue cannot be read,
+// no marker is replaced. The marker is written before sending so the lock is
+// not held while codex runs; afterwards only this send's own marker is
+// updated, so a marker that a consumed wake-up removed or a later send
+// replaced stays.
 export function queueWake(
 	session,
 	{
@@ -861,6 +927,7 @@ export function queueWake(
 		now = new Date(),
 		send = codexQueue(),
 		queued = codexQueued(),
+		startedSince = rolloutStartedSince,
 		unread = 1,
 	} = {},
 ) {
@@ -869,16 +936,10 @@ export function queueWake(
 	const pending = withLock(dir, `notices-${session}`, () => {
 		const marker = readJson(path, null);
 		if (marker) {
-			const sending = marker.state === "sending";
-			if (
-				sending &&
-				now.getTime() - Date.parse(marker.at ?? "") <
-					WAKE_SEND_STALE_MINUTES * 60_000
-			)
-				return "另一条通知正在排唤醒";
+			if (sendingNow(marker, now)) return "另一条通知正在排唤醒";
 			const waiting = queued(session);
 			if (waiting === true) {
-				if (sending)
+				if (marker.state !== "queued")
 					writeAtomic(
 						path,
 						`${JSON.stringify({ ...marker, state: "queued" })}\n`,
@@ -886,29 +947,38 @@ export function queueWake(
 				return "已排过唤醒，等它开始一个回合";
 			}
 			if (waiting !== false)
-				return sending
-					? "读不到 Codex 队列，无法确认上一次排唤醒的结果，不再排第二条"
-					: "已排过唤醒，等它开始一个回合";
+				return marker.state === "queued"
+					? "已排过唤醒，等它开始一个回合"
+					: "读不到 Codex 队列，无法确认上一次排唤醒的结果，不再排第二条";
+			if (startedSince(session, marker.at))
+				return "唤醒已开始一个回合，等该回合的 hook";
 		}
 		ensureDir(join(dir, "notice-wakes"));
 		writeAtomic(
 			path,
-			`${JSON.stringify({ token, state: "sending", at: utcNow(now) })}\n`,
+			`${JSON.stringify({ token, state: "sending", at: now.toISOString() })}\n`,
 		);
 		return null;
 	});
 	if (pending) return { woke: false, reason: pending };
-	const outcome = send(session, noticeWake(unread));
+	const outcome = send(session, noticeWake(token, unread));
 	withLock(dir, `notices-${session}`, () => {
 		const marker = readJson(path, null);
 		if (marker?.token !== token) return;
-		if (outcome === true)
-			writeAtomic(path, `${JSON.stringify({ ...marker, state: "queued" })}\n`);
-		else rmSync(path, { force: true });
+		const state = outcome === true ? "queued" : "unconfirmed";
+		writeAtomic(path, `${JSON.stringify({ ...marker, state })}\n`);
 	});
 	return outcome === true
 		? { woke: true }
 		: { woke: false, reason: String(outcome) };
+}
+
+function rolloutStartedSince(id, since) {
+	try {
+		return turnStartedSince(codexSessions(codexHome()).get(id)?.path, since);
+	} catch {
+		return true;
+	}
 }
 
 // wakeForNotices() wakes a stopped owner for a new notice. A session running
@@ -919,7 +989,7 @@ export function queueWake(
 // next owner.
 function wakeForNotices(
 	session,
-	{ dir, now, send, queued, status, inTurn, unread },
+	{ dir, now, send, queued, startedSince, status, inTurn, unread },
 ) {
 	if (!UUID.test(session)) return { woke: false, reason: "不是 Codex 会话" };
 	const state = status(session);
@@ -927,7 +997,7 @@ function wakeForNotices(
 		return { woke: false, reason: `会话已归档或找不到（${state}）` };
 	if (!existsSync(stopPath(dir, session)) && inTurn(session))
 		return { woke: false, reason: "会话正在跑回合，回合结束时由 hook 注入" };
-	return queueWake(session, { dir, now, send, queued, unread });
+	return queueWake(session, { dir, now, send, queued, startedSince, unread });
 }
 
 // userAsks() lists the open person's tasks for the user that wait on Issues
@@ -962,6 +1032,7 @@ export function notifyOwner(
 		now = new Date(),
 		send = codexQueue(),
 		queued = codexQueued(),
+		startedSince = rolloutStartedSince,
 		status = (id) =>
 			sessionStatus(id, markBlocked(codexSessions(codexHome()), [id]), now),
 		inTurn = (id) => {
@@ -1020,6 +1091,7 @@ export function notifyOwner(
 			now,
 			send,
 			queued,
+			startedSince,
 			status,
 			inTurn,
 			unread,

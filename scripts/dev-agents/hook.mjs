@@ -19,8 +19,8 @@ import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
 	ASK_REASONS,
+	codexQueued,
 	consumeWake,
-	NOTICE_WAKE_PREFIX,
 	renderNotices,
 	stateDir,
 	takeNotices,
@@ -313,7 +313,12 @@ export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 
 export async function handle(
 	payload,
-	{ dir = stateDir(), rules = (root) => refreshRules(root, { dir }) } = {},
+	{
+		dir = stateDir(),
+		rules = (root) => refreshRules(root, { dir }),
+		now = new Date(),
+		queued = codexQueued(),
+	} = {},
 ) {
 	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
 	const root = repositoryRoot(cwd);
@@ -347,12 +352,10 @@ export async function handle(
 			: null;
 	}
 	if (event === "UserPromptSubmit" || event === "Stop") {
-		// A queued wake-up that starts this turn has left the Codex queue.
-		if (
-			event === "UserPromptSubmit" &&
-			String(payload.prompt ?? "").startsWith(NOTICE_WAKE_PREFIX)
-		)
-			consumeWake(payload.session_id, { dir });
+		// A turn has started: consumeWake() decides whether it releases the
+		// session's queued wake-up.
+		if (event === "UserPromptSubmit")
+			consumeWake(payload.session_id, payload.prompt, { dir, now, queued });
 		// A Stop hook asks for another round for its own checks once per turn
 		// (`stop_hook_active` is set in that round), but injects notices that
 		// arrived during the round at every Stop. A Stop with nothing to say
@@ -364,6 +367,7 @@ export async function handle(
 		const notices = renderNotices(
 			takeNotices(payload.session_id, {
 				dir,
+				now,
 				ending: event === "Stop" && !rule && !waiting,
 			}),
 		);

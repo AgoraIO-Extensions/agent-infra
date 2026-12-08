@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+	appendFileSync,
 	chmodSync,
 	mkdirSync,
 	mkdtempSync,
@@ -20,6 +21,7 @@ import {
 } from "../scripts/dev-agents/hook.mjs";
 import {
 	addNotice,
+	codexQueued,
 	consumeWake,
 	logIssue,
 	NOTICE_WAKE_PREFIX,
@@ -426,9 +428,10 @@ function notifyCases(dir) {
 			waiting += 1;
 			return true;
 		};
+		// The latest wake-up starts a turn, and that turn's hook runs.
 		const started = () => {
 			waiting = 0;
-			return consumeWake(target, { dir });
+			return consumeWake(target, sent.at(-1)[1], { dir });
 		};
 		const status = (id) => (id === archived ? "gone" : "active");
 		const notify = (issue, text, options = {}) =>
@@ -437,6 +440,7 @@ function notifyCases(dir) {
 				dir,
 				send,
 				queued: () => waiting > 0,
+				startedSince: () => false,
 				status,
 				inTurn: () => false,
 				...options,
@@ -538,7 +542,8 @@ function notifyCases(dir) {
 			false,
 		);
 
-		// A wake that fails is retried with the next notice.
+		// A wake that fails is kept unconfirmed, and the next notice queues
+		// one when the wake-up is not in the queue and no turn started since.
 		const failed = notify(4666, "第一次", {
 			now: at(200),
 			send: () => "codex queue 退出码 1",
@@ -553,16 +558,17 @@ function notifyCases(dir) {
 		// queued leaves the newer marker alone, so the next notice queues none.
 		const late = notify(4666, "慢的一次", {
 			now: at(210),
-			send: () => {
+			send: (session, message) => {
+				send(session, message);
 				started();
 				notify(4666, "插队的一次", { from: other, now: at(211) });
 				return "codex queue 退出码 1";
 			},
 		});
 		assert.equal(late.woke, false);
-		assert.equal(sent.length, 5);
+		assert.equal(sent.length, 6);
 		assert.equal(notify(4666, "之后的一次", { now: at(212) }).woke, false);
-		assert.equal(sent.length, 5);
+		assert.equal(sent.length, 6);
 		started();
 
 		// A notice while another send is in flight does not send a second one.
@@ -575,7 +581,7 @@ function notifyCases(dir) {
 			},
 		});
 		assert.match(nested[0].reason, /正在排唤醒/);
-		assert.equal(sent.length, 6);
+		assert.equal(sent.length, 7);
 		started();
 
 		// Sender IDs may contain ":", so (sender, Issue, topic) combinations
@@ -630,6 +636,7 @@ function notifyCases(dir) {
 					dir,
 					send,
 					queued: () => waiting > 0,
+					startedSince: () => false,
 					status,
 					inTurn: () => false,
 				}).session,
@@ -774,35 +781,55 @@ async function isolated(action) {
 const TARGET = "11111111-1111-4111-8111-111111111111";
 const minutes = (count) =>
 	new Date(Date.parse("2026-12-07T02:04:00Z") + count * 60_000);
+const tokenOf = (wake) =>
+	/^\[agent-infra\] 通知唤醒 ([0-9a-f-]{36})：/.exec(wake)?.[1];
 
-// notifier() sends notices about #4666 to TARGET through a stand-in Codex
-// queue: `queue` holds the wake-ups still waiting in the thread.
-function notifier(dir, queue) {
+// thread() stands in for TARGET's Codex thread, which owns #4666: `queue`
+// holds the wake-ups still waiting in it, and `turns` the times its rollout
+// records a turn starting; a prompt's turn is recorded before its hook runs.
+// Notices and hooks read one test clock, set with `at(<minutes>)`.
+function thread(dir) {
 	writeFileSync(
 		join(dir, "owners.json"),
 		JSON.stringify({ 4666: { session: TARGET } }),
 	);
-	return (text, options = {}) =>
-		notifyOwner(4666, text, {
-			from: "sess_kiro-notify",
-			dir,
-			send: (_session, message) => queue.push(message) > 0,
-			queued: () => queue.length > 0,
-			status: () => "idle",
-			inTurn: () => false,
-			...options,
-		});
+	const queue = [];
+	const turns = [];
+	let now = minutes(0);
+	const queued = () => queue.length > 0;
+	return {
+		queue,
+		turns,
+		at: (count) => {
+			now = minutes(count);
+		},
+		notify: (text, options = {}) =>
+			notifyOwner(4666, text, {
+				from: "sess_kiro-notify",
+				dir,
+				now,
+				send: (_session, message) => queue.push(message) > 0,
+				queued,
+				startedSince: (_session, since) =>
+					turns.some((time) => time > Date.parse(since)),
+				status: () => "idle",
+				inTurn: () => false,
+				...options,
+			}),
+		hook: (payload) => {
+			if (payload.hook_event_name === "UserPromptSubmit")
+				turns.push(now.getTime());
+			return handle(
+				{ session_id: TARGET, cwd: process.cwd(), ...payload },
+				{ dir, rules: () => "", now, queued },
+			);
+		},
+	};
 }
 
 test("the wake-up starting a turn lets the next notice wake the session again", () =>
 	isolated(async (dir) => {
-		const queue = [];
-		const notify = notifier(dir, queue);
-		const hook = (payload) =>
-			handle(
-				{ session_id: TARGET, cwd: process.cwd(), ...payload },
-				{ dir, rules: () => "" },
-			);
+		const { queue, notify, hook } = thread(dir);
 		notify("状态 1");
 		// A prompt the user types, or the Stop hook, leaves the queued
 		// wake-up in place.
@@ -821,17 +848,10 @@ test("the wake-up starting a turn lets the next notice wake the session again", 
 
 test("a notice during the Stop hook's extra round is injected by the next Stop", () =>
 	isolated(async (dir) => {
-		const queue = [];
+		const session = thread(dir);
+		const { queue, hook } = session;
 		const notify = (text) =>
-			notifier(dir, queue)(text, {
-				status: () => "active",
-				inTurn: () => true,
-			});
-		const hook = (payload) =>
-			handle(
-				{ session_id: TARGET, cwd: process.cwd(), ...payload },
-				{ dir, rules: () => "" },
-			);
+			session.notify(text, { status: () => "active", inTurn: () => true });
 		await hook({ hook_event_name: "UserPromptSubmit", prompt: "继续" });
 		notify("状态 1");
 		const first = await hook({
@@ -858,19 +878,12 @@ test("a notice during the Stop hook's extra round is injected by the next Stop",
 
 test("a notice written after the last Stop of a turn wakes the session", () =>
 	isolated(async (dir) => {
-		const queue = [];
+		const session = thread(dir);
+		const { queue, hook } = session;
 		// The rollout shows the turn running until the turn's end is written,
 		// which comes after the last Stop hook.
 		const notify = (text) =>
-			notifier(dir, queue)(text, {
-				status: () => "active",
-				inTurn: () => true,
-			});
-		const hook = (payload) =>
-			handle(
-				{ session_id: TARGET, cwd: process.cwd(), ...payload },
-				{ dir, rules: () => "" },
-			);
+			session.notify(text, { status: () => "active", inTurn: () => true });
 		await hook({ hook_event_name: "UserPromptSubmit", prompt: "继续" });
 		assert.match(notify("状态 1").reason, /正在跑回合/);
 		const stop = await hook({
@@ -908,53 +921,43 @@ test("a notice written after the last Stop of a turn wakes the session", () =>
 	}));
 
 test("an interrupted send whose wake-up reached the Codex queue is not repeated", () =>
-	isolated((dir) => {
-		const queue = [];
-		const notify = notifier(dir, queue);
+	isolated(async (dir) => {
+		const { queue, at, notify, hook } = thread(dir);
 		const interrupted = (_session, message) => {
 			queue.push(message);
 			throw new Error("进程退出");
 		};
 		// `codex queue` adds the wake-up, and the sending process exits before
 		// it records that.
-		assert.throws(
-			() => notify("状态 1", { now: minutes(0), send: interrupted }),
-			/进程退出/,
-		);
+		assert.throws(() => notify("状态 1", { send: interrupted }), /进程退出/);
 		// Six minutes later the wake-up is still queued: no second one, then
 		// or a day later.
-		assert.equal(notify("状态 2", { now: minutes(6) }).woke, false);
-		assert.equal(notify("状态 3", { now: minutes(60 * 24) }).woke, false);
+		at(6);
+		assert.equal(notify("状态 2").woke, false);
+		at(60 * 24);
+		assert.equal(notify("状态 3").woke, false);
 		assert.equal(queue.length, 1);
-		// When the queue cannot be read, the outcome of an interrupted send is
-		// unknown, so it is not repeated either.
-		queue.length = 0;
-		consumeWake(TARGET, { dir });
-		assert.throws(
-			() => notify("状态 4", { now: minutes(2000), send: interrupted }),
-			/进程退出/,
-		);
-		const unknown = notify("状态 5", {
-			now: minutes(2010),
-			queued: () => null,
-		});
+		// The wake-up starts a turn, whose hook clears its marker. When the
+		// queue cannot be read, the outcome of an interrupted send is unknown,
+		// so it is not repeated either.
+		at(2000);
+		await hook({ hook_event_name: "UserPromptSubmit", prompt: queue.shift() });
+		await hook({ hook_event_name: "Stop", stop_hook_active: false });
+		assert.throws(() => notify("状态 4", { send: interrupted }), /进程退出/);
+		at(2010);
+		const unknown = notify("状态 5", { queued: () => null });
 		assert.equal(unknown.woke, false);
 		assert.equal(queue.length, 1);
 	}));
 
 test("a wake-up removed from the Codex queue does not block later ones", () =>
 	isolated(async (dir) => {
-		const queue = [];
-		const notify = notifier(dir, queue);
-		const hook = (payload) =>
-			handle(
-				{ session_id: TARGET, cwd: process.cwd(), ...payload },
-				{ dir, rules: () => "" },
-			);
-		assert.equal(notify("状态 1", { now: minutes(0) }).woke, true);
+		const { queue, at, notify, hook } = thread(dir);
+		assert.equal(notify("状态 1").woke, true);
 		// The user removes the wake-up in Codex Desktop and runs a turn by
 		// hand, which gets the notice.
 		queue.length = 0;
+		at(1);
 		const turn = await hook({
 			hook_event_name: "UserPromptSubmit",
 			prompt: "继续",
@@ -963,61 +966,141 @@ test("a wake-up removed from the Codex queue does not block later ones", () =>
 		await hook({ hook_event_name: "Stop", stop_hook_active: false });
 		// 72 hours later a notice wakes the idle session again, and while that
 		// wake-up waits the next notice queues none.
-		assert.equal(notify("状态 2", { now: minutes(72 * 60) }).woke, true);
-		assert.equal(notify("状态 3", { now: minutes(72 * 60 + 1) }).woke, false);
+		at(72 * 60);
+		assert.equal(notify("状态 2").woke, true);
+		at(72 * 60 + 1);
+		assert.equal(notify("状态 3").woke, false);
 		assert.equal(queue.length, 1);
 		// When the queue cannot be read, the marker keeps the thread at one.
 		queue.length = 0;
-		assert.equal(
-			notify("状态 4", { now: minutes(72 * 60 + 2), queued: () => null }).woke,
-			false,
-		);
+		at(72 * 60 + 2);
+		assert.equal(notify("状态 4", { queued: () => null }).woke, false);
 	}));
 
-test("state.mjs notify reads the Codex queue to keep one wake-up per thread", () =>
-	withDir((dir) => {
-		const from = "sess_kiro-notify";
-		const state = join(dir, "state");
-		const home = join(dir, "codex");
-		const day = join(home, "sessions", "2026", "12", "07");
-		mkdirSync(state);
-		mkdirSync(day, { recursive: true });
-		writeFileSync(join(day, `rollout-2026-12-07T08-00-00-${TARGET}.jsonl`), "");
-		writeFileSync(
-			join(state, "owners.json"),
-			JSON.stringify({ 4666: { session: TARGET } }),
-		);
-		// A stand-in for the Codex Desktop queue database.
-		const db = new DatabaseSync(join(home, "queue_1.sqlite"));
-		db.exec(
-			"CREATE TABLE queued_items (id TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL, payload_json TEXT NOT NULL, queue_order INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)",
-		);
-		const rows = () =>
+test("a wake-up that left the queue to start a turn is not replaced before that turn's hook", () =>
+	isolated(async (dir) => {
+		const { queue, turns, at, notify, hook } = thread(dir);
+		assert.equal(notify("状态 1").woke, true);
+		// Codex takes the wake-up off the queue and its turn starts; the next
+		// notice comes before that turn's hook runs.
+		const wake = queue.shift();
+		turns.push(minutes(1).getTime());
+		at(2);
+		assert.equal(notify("状态 2").woke, false);
+		assert.equal(queue.length, 0);
+		// The hook clears the marker and injects the notice; after the turn the
+		// next notice wakes the session.
+		const turn = await hook({
+			hook_event_name: "UserPromptSubmit",
+			prompt: wake,
+		});
+		assert.match(turn.hookSpecificOutput.additionalContext, /状态 2/);
+		await hook({ hook_event_name: "Stop", stop_hook_active: false });
+		at(3);
+		assert.equal(notify("状态 3").woke, true);
+		assert.equal(queue.length, 1);
+	}));
+
+test("an older wake-up's turn leaves a newer wake-up's marker alone", () =>
+	isolated(async (dir) => {
+		const { queue, at, notify, hook } = thread(dir);
+		assert.equal(notify("状态 1").woke, true);
+		// The wake-up leaves the queue to start a turn, and a notice comes
+		// before the rollout records that turn: the wake-up looks lost and is
+		// replaced.
+		const old = queue.shift();
+		at(1);
+		assert.equal(notify("状态 2").woke, true);
+		// The old wake-up's turn runs its hook while the new one still waits:
+		// the new marker stays, so no second wake-up joins it.
+		at(2);
+		await hook({ hook_event_name: "UserPromptSubmit", prompt: old });
+		await hook({ hook_event_name: "Stop", stop_hook_active: false });
+		at(3);
+		assert.equal(notify("状态 3").woke, false);
+		assert.equal(queue.length, 1);
+		// The new wake-up's own turn clears it.
+		at(4);
+		const turn = await hook({
+			hook_event_name: "UserPromptSubmit",
+			prompt: queue.shift(),
+		});
+		assert.match(turn.hookSpecificOutput.additionalContext, /状态 3/);
+		await hook({ hook_event_name: "Stop", stop_hook_active: false });
+		at(5);
+		assert.equal(notify("状态 4").woke, true);
+		assert.equal(queue.length, 1);
+	}));
+
+test("a wake-up removed in Codex Desktop before any turn is replaced once", () =>
+	isolated((dir) => {
+		const { queue, at, notify } = thread(dir);
+		assert.equal(notify("状态 1").woke, true);
+		const removed = queue.shift();
+		// No turn has started since, so the wake-up is lost: the next notice
+		// queues one with a new token, and only one.
+		at(60);
+		assert.equal(notify("状态 2").woke, true);
+		at(61);
+		assert.equal(notify("状态 3").woke, false);
+		assert.equal(queue.length, 1);
+		assert.ok(tokenOf(removed), removed);
+		assert.ok(tokenOf(queue[0]), queue[0]);
+		assert.notEqual(tokenOf(queue[0]), tokenOf(removed));
+	}));
+
+// codexThread() stands in for Codex around TARGET, which owns #4666: its
+// rollout, the Codex Desktop queue database, and `codex queue`, which adds
+// the message to that database. FAKE_CODEX makes it exit 1 after queueing
+// (`exit`), kill itself after queueing as a timeout does (`kill`), or exit 1
+// without queueing (`fail`); EXIT_SENDER ends the process that called it, as
+// if that process died before recording the outcome.
+function codexThread(dir) {
+	const state = join(dir, "state");
+	const home = join(dir, "codex");
+	const day = join(home, "sessions", "2026", "12", "07");
+	mkdirSync(state);
+	mkdirSync(day, { recursive: true });
+	const rollout = join(day, `rollout-2026-12-07T08-00-00-${TARGET}.jsonl`);
+	writeFileSync(rollout, "");
+	writeFileSync(
+		join(state, "owners.json"),
+		JSON.stringify({ 4666: { session: TARGET } }),
+	);
+	const db = new DatabaseSync(join(home, "queue_1.sqlite"));
+	db.exec(
+		"CREATE TABLE queued_items (id TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL, payload_json TEXT NOT NULL, queue_order INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)",
+	);
+	const bin = join(dir, "fake-codex");
+	writeFileSync(
+		bin,
+		`#!${process.execPath}
+const { DatabaseSync } = require("node:sqlite");
+const value = (name) => process.argv[process.argv.indexOf(name) + 1];
+if (process.env.FAKE_CODEX === "fail") process.exit(1);
+const db = new DatabaseSync(process.env.CODEX_HOME + "/queue_1.sqlite");
+const payload = JSON.stringify({ UserInput: { content: [{ type: "text", text: value("--message") }] } });
+db.prepare("INSERT INTO queued_items VALUES (?, ?, ?, (SELECT COUNT(*) + 1 FROM queued_items), ?, ?)").run(String(Math.random()), value("--thread"), payload, Date.now(), Date.now());
+db.close();
+if (process.env.EXIT_SENDER) process.kill(process.ppid, "SIGKILL");
+if (process.env.FAKE_CODEX === "exit") process.exit(1);
+if (process.env.FAKE_CODEX === "kill") process.kill(process.pid, "SIGKILL");
+`,
+	);
+	chmodSync(bin, 0o755);
+	const marker = join(state, "notice-wakes", `${TARGET}.json`);
+	return {
+		db,
+		marker,
+		rows: () =>
 			db
 				.prepare("SELECT thread_id, payload_json FROM queued_items")
 				.all()
 				.map((row) => [
 					row.thread_id,
 					JSON.parse(row.payload_json).UserInput.content[0].text,
-				]);
-		// A stand-in for `codex queue`: it adds the message to that database,
-		// and with EXIT_SENDER it ends the process that called it, as if that
-		// process died before recording the outcome.
-		const bin = join(dir, "fake-codex");
-		writeFileSync(
-			bin,
-			`#!${process.execPath}
-const { DatabaseSync } = require("node:sqlite");
-const value = (name) => process.argv[process.argv.indexOf(name) + 1];
-const db = new DatabaseSync(process.env.CODEX_HOME + "/queue_1.sqlite");
-const payload = JSON.stringify({ UserInput: { content: [{ type: "text", text: value("--message") }] } });
-db.prepare("INSERT INTO queued_items VALUES (?, ?, ?, (SELECT COUNT(*) + 1 FROM queued_items), ?, ?)").run(String(Math.random()), value("--thread"), payload, Date.now(), Date.now());
-db.close();
-if (process.env.EXIT_SENDER) process.kill(process.ppid, "SIGKILL");
-`,
-		);
-		chmodSync(bin, 0o755);
-		const cli = (extra, ...args) => {
+				]),
+		notify: (text, extra = {}) => {
 			const env = {
 				...process.env,
 				DEV_AGENTS_STATE_DIR: state,
@@ -1026,19 +1109,43 @@ if (process.env.EXIT_SENDER) process.kill(process.ppid, "SIGKILL");
 				...extra,
 			};
 			delete env.CODEX_THREAD_ID;
-			return execFileSync(
-				process.execPath,
-				["scripts/dev-agents/state.mjs", ...args],
-				{ encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"] },
-			).trim();
-		};
-		const notify = (text, extra = {}) =>
-			JSON.parse(cli(extra, "notify", "4666", text, "--from", from));
+			return JSON.parse(
+				execFileSync(
+					process.execPath,
+					[
+						"scripts/dev-agents/state.mjs",
+						"notify",
+						"4666",
+						text,
+						"--from",
+						"sess_kiro-notify",
+					],
+					{ encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"] },
+				).trim(),
+			);
+		},
+		// The session's hooks, reading the same queue.
+		hook: (payload) =>
+			handle(
+				{ session_id: TARGET, cwd: process.cwd(), ...payload },
+				{ dir: state, rules: () => "", queued: codexQueued({ home }) },
+			),
+		// A turn event the rollout records now.
+		event: (type) =>
+			appendFileSync(
+				rollout,
+				`${JSON.stringify({ timestamp: new Date().toISOString(), type: "event_msg", payload: { type } })}\n`,
+			),
+	};
+}
+
+test("state.mjs notify reads the Codex queue to keep one wake-up per thread", () =>
+	isolated((dir) => {
+		const { db, marker, rows, notify } = codexThread(dir);
 		try {
 			assert.throws(() => notify("状态 1", { EXIT_SENDER: "1" }));
 			assert.equal(rows().length, 1);
 			// Six minutes later the interrupted send's wake-up is still queued.
-			const marker = join(state, "notice-wakes", `${TARGET}.json`);
 			const record = JSON.parse(readFileSync(marker, "utf8"));
 			assert.equal(record.state, "sending");
 			writeFileSync(
@@ -1050,8 +1157,8 @@ if (process.env.EXIT_SENDER) process.kill(process.ppid, "SIGKILL");
 			);
 			assert.equal(notify("状态 2").woke, false);
 			assert.equal(rows().length, 1);
-			// Codex Desktop removes it: the next notice queues one again, and
-			// only one.
+			// Codex Desktop removes it before any turn: the next notice queues
+			// one again, and only one.
 			db.exec("DELETE FROM queued_items");
 			assert.equal(notify("状态 3").woke, true);
 			assert.equal(notify("状态 4").woke, false);
@@ -1059,6 +1166,72 @@ if (process.env.EXIT_SENDER) process.kill(process.ppid, "SIGKILL");
 			assert.equal(queued.length, 1);
 			assert.equal(queued[0][0], TARGET);
 			assert.ok(queued[0][1].startsWith(NOTICE_WAKE_PREFIX), queued[0][1]);
+		} finally {
+			db.close();
+		}
+	}));
+
+test("state.mjs notify keeps a wake-up whose codex queue failed after queueing it", () =>
+	isolated(async (dir) => {
+		const { db, marker, rows, notify, hook, event } = codexThread(dir);
+		const state = () => JSON.parse(readFileSync(marker, "utf8")).state;
+		try {
+			// `codex queue` adds the wake-up, then exits 1 or is killed as on a
+			// timeout: the outcome is unclear, and the next notice finds the
+			// wake-up in the queue and queues none.
+			for (const [mode, n] of [
+				["exit", 1],
+				["kill", 3],
+			]) {
+				assert.equal(notify(`状态 ${n}`, { FAKE_CODEX: mode }).woke, false);
+				assert.equal(notify(`状态 ${n + 1}`).woke, false);
+				assert.equal(rows().length, 1, mode);
+				assert.equal(state(), "queued");
+				// The wake-up starts a turn, whose hook clears its marker.
+				const [[, wake]] = rows();
+				db.exec("DELETE FROM queued_items");
+				event("task_started");
+				await hook({ hook_event_name: "UserPromptSubmit", prompt: wake });
+				event("task_complete");
+				await hook({ hook_event_name: "Stop", stop_hook_active: false });
+			}
+			// `codex queue` exits 1 without queueing: the next notice finds no
+			// wake-up and no turn since, and queues one.
+			assert.equal(notify("状态 5", { FAKE_CODEX: "fail" }).woke, false);
+			assert.equal(state(), "unconfirmed");
+			assert.equal(rows().length, 0);
+			assert.equal(notify("状态 6").woke, true);
+			assert.equal(rows().length, 1);
+		} finally {
+			db.close();
+		}
+	}));
+
+test("state.mjs notify waits for the hook of the turn a wake-up started", () =>
+	isolated(async (dir) => {
+		const { db, rows, notify, hook, event } = codexThread(dir);
+		try {
+			// The session's last turn has ended, and a notice wakes it.
+			await hook({ hook_event_name: "Stop", stop_hook_active: false });
+			assert.equal(notify("状态 1").woke, true);
+			// Codex takes the wake-up off the queue and its turn starts; the
+			// next notice comes before that turn's hook runs.
+			const [[, wake]] = rows();
+			db.exec("DELETE FROM queued_items");
+			event("task_started");
+			assert.equal(notify("状态 2").woke, false);
+			assert.equal(rows().length, 0);
+			// The hook clears the marker and injects the notice; after the turn
+			// the next notice queues one wake-up.
+			const turn = await hook({
+				hook_event_name: "UserPromptSubmit",
+				prompt: wake,
+			});
+			assert.match(turn.hookSpecificOutput.additionalContext, /状态 2/);
+			event("task_complete");
+			await hook({ hook_event_name: "Stop", stop_hook_active: false });
+			assert.equal(notify("状态 3").woke, true);
+			assert.equal(rows().length, 1);
 		} finally {
 			db.close();
 		}
