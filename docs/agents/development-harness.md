@@ -86,6 +86,14 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文，写 `Closes` 时的条件见
   [工作流 Spec §7.2](../architecture/SPEC-ai-native-development-workflow.md#72-基础-gate)。CI 的 Issue Gate 执行同一条检查
   （实现在 `.github/scripts/pr-gates.mjs`），不经过这个 hook 的会话同样受约束。
+  用 `node` 运行 `scripts/dev-agents/state.mjs` 时，若这份文件与 hook 所用的 `state.mjs` 内容不同，会被拒绝并给出 hook 所用
+  文件的绝对路径：共享状态目录只由 hook 所用的版本写入，main 上的修复在 hook 所用的 checkout 更新后就对所有会话生效，不必等
+  各会话自己的 checkout 更新。规则只读 node 的入口脚本，不读脚本参数：入口是 Node 选项之后的第一个词，`--require`、
+  `--import`、`-r` 等要单独取值的选项会跳过它的取值，`--no-warnings` 这类开关不取值。相对路径按 hook 的工作目录解析，并像
+  node 进程那样从物理目录、先跟随链接再处理 `..`；`cd`（可带 `--`、`-P` 等选项）只作用于同一条 `&&` 链上它之后的命令；`sh -c` 从外层的目录开始，里面的 `cd` 不影响外层。入口含变量，或相对路径之前的目录切换不一定生效时同样拒绝：
+  带 `cd` 的命令链遇到 `;`、换行、`&`、`||` 或 `|` 之后，`||`、`|` 之后的 `cd`，`cd -`、`pushd`、`popd`，以及 `( … )`、
+  `{ … }`、`!` 和 `if`、`while` 等关键字开始的命令。只检查以 `node` 开头的命令，`$( … )`、`case`、函数和 `eval` 里的调用不检查。
+  设置 `DEV_AGENTS_STATE_DIR` 也不例外；试运行分支上的 `state.mjs` 走测试（测试进程自带临时状态目录）。
 - `SessionStart`：输出本会话的任务卡；启动时，干净的 detached checkout 会快进到最新 main。
 - `UserPromptSubmit`、`Stop`：
   - 把巡检写给本会话的未读通知注入上下文，每条只送达一次。
