@@ -2,6 +2,9 @@
 
 状态：工作流 Spec §10.3 随本变更评审；迁移见 [#5072](https://github.com/AgoraIO-Extensions/agent-infra/issues/5072)。
 本 ADR 取代 [ADR-0055](0055-deploy-production-from-an-in-cluster-runner.md#按-tag-部署与-chart-分工)「按 tag 部署与 chart 分工」一节中的部署仓库分工。
+「执行提交」（执行器运行所在受保护 main 提交的部署逻辑，部署仓库 main 只作数据输入）已被
+[ADR-0065](0065-deploy-pins-the-app-executor-and-plan-inputs.md) 部分取代：`deploy`、`diff`、`verify`、`accept`
+改用要部署的 App 源提交中的执行器，部署仓库输入固定到 Plan 记录的提交；部署仓库只作数据输入不变。
 
 ADR-0055 规定部署仓库只提供环境配置、私有渲染入口与密钥，但没有检查来维持这条边界。2026-11-18，部署仓库 PR #169
 把旧 lane 约 1.77 万行的发布脚本收为 221 行的 `deploy.sh`。执行器与 chart 迁入本仓库后，执行器仍调用部署仓库的
