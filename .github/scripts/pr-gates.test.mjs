@@ -405,4 +405,51 @@ test("Closes needs every non-field AC of the primary Issue to pass in the PR or 
     (await gate("Closes #42\n\n```\n| AC-2 | pass |\n| AC-3 | pass |\n```\n<!-- | AC-2 | pass | -->")).ok,
     false,
   );
+  // Nor a table row's text outside a table, or an example in a ~~~ block.
+  assert.equal((await gate("Closes #42\n\n| AC-2 | pass |\n| AC-3 | pass |")).ok, false);
+  assert.equal(
+    (await gate(`Closes #42\n\n~~~markdown\n${table(["| AC-2 | pass | x |", "| AC-3 | pass | x |"])}\n~~~`)).ok,
+    false,
+  );
+  // A table needs an AC and a Status column.
+  assert.equal(
+    (await gate("Closes #42\n\n| Item | Note |\n| --- | --- |\n| AC-2 | pass |\n| AC-3 | pass |")).ok,
+    false,
+  );
+  // A valid GFM table without the outer pipes is read.
+  assert.equal(
+    (await gate("Closes #42\n\nAC | Status | Evidence\n--- | --- | ---\nAC-2 | pass | test\nAC-3 | **pass** | run")).ok,
+    true,
+  );
+});
+
+test("Closes reads an Issue's AC items with or without bold ids", async () => {
+  const fixture = gateFixture();
+  const issue = {
+    number: 42,
+    state: "open",
+    labels: [],
+    created_at: "2026-10-01T00:00:00Z",
+    body: [
+      "- [ ] AC-1：未加粗、未勾选",
+      "- [x] AC-2: 未加粗、已勾选",
+      "- [ ] **AC-3**：（现场）加粗在冒号前的现场 AC",
+      "- [ ] AC-4：（现场）未加粗的现场 AC",
+    ].join("\n"),
+  };
+  const request = fixture.request;
+  fixture.request = async (apiPath, options) =>
+    apiPath === "/repos/example/repo/issues/42" ? structuredClone(issue) : request(apiPath, options);
+  const gate = async (body) => {
+    fixture.pr.body = body;
+    return runGate({ ...fixture, mode: "issue" });
+  };
+  const missing = await gate("Closes #42");
+  assert.equal(missing.ok, false);
+  assert.match(missing.description, /AC-1 is not pass/);
+  assert.doesNotMatch(missing.description, /AC-2|AC-3|AC-4/);
+  assert.equal(
+    (await gate("Closes #42\n\n| AC | Status | Evidence |\n| --- | --- | --- |\n| AC-1 | pass | test |")).ok,
+    true,
+  );
 });

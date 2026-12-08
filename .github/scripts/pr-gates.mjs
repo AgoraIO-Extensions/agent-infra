@@ -101,28 +101,72 @@ function withoutFencesAndComments(text) {
     .replace(/<!--[\s\S]*?-->/g, "");
 }
 
+// The lines of a Markdown text outside fenced code blocks (``` or ~~~, of any
+// length) and HTML comments.
+function proseLines(text) {
+  const lines = [];
+  let fence = null;
+  for (const line of String(text ?? "").replace(/<!--[\s\S]*?-->/g, "").split("\n")) {
+    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length &&
+        line.trim() === marker[1]) fence = null;
+      continue;
+    }
+    if (marker) {
+      fence = marker[1];
+      continue;
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
+// The cells of a GFM table row, with or without the outer pipes.
+function tableCells(line) {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
+  return trimmed.split(/(?<!\\)\|/).map((cell) => cell.trim());
+}
+
+const DELIMITER_ROW = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const plain = (cell) => cell.replace(/[`*]/g, "").trim().toLowerCase();
+
+// pullRequestAcceptanceStatus() reads AC statuses only from GFM tables whose
+// header has an AC column and a Status column; a table row's text elsewhere,
+// or an example inside a code block, is not evidence.
 function pullRequestAcceptanceStatus(pullRequestBody) {
   const status = new Map();
-  for (const line of withoutFencesAndComments(pullRequestBody).split("\n")) {
-    const cells = /^\s*\|([^|]*)\|([^|]*)\|/.exec(line);
-    if (!cells) continue;
-    const value = cells[2].replace(/[`*]/g, "").trim().toLowerCase();
-    for (const [, id] of cells[1].matchAll(/\bAC-(\d+)\b/g)) status.set(Number(id), value);
+  const lines = proseLines(pullRequestBody);
+  for (let index = 0; index + 1 < lines.length; index += 1) {
+    if (!lines[index].includes("|") || !lines[index + 1].includes("|")) continue;
+    if (!DELIMITER_ROW.test(lines[index + 1]) || !/-/.test(lines[index + 1])) continue;
+    const header = tableCells(lines[index]).map(plain);
+    const acColumn = header.findIndex((cell) => cell === "ac");
+    const statusColumn = header.findIndex((cell) => cell === "status" || cell === "状态");
+    let row = index + 2;
+    for (; row < lines.length && lines[row].includes("|") && lines[row].trim() !== ""; row += 1) {
+      if (acColumn < 0 || statusColumn < 0) continue;
+      const cells = tableCells(lines[row]);
+      const value = plain(cells[statusColumn] ?? "");
+      for (const [, id] of String(cells[acColumn] ?? "").matchAll(/\bAC-(\d+)\b/g))
+        status.set(Number(id), value);
+    }
+    index = row - 1;
   }
   return status;
 }
 
-// Closes is allowed when every AC in the Issue body is either marked `pass` in
-// the PR body's acceptance table or, without a row there, already ticked in the
-// Issue by an earlier delivery. Field ACs (`**AC-N:** （现场）…`) are verified
-// after the Issue closes, so they do not hold Closes back.
+// An Issue's AC item, with the id bold (`**AC-1:**`) or not (`AC-1：`).
+const ISSUE_AC = /^\s*[-*+] \[([ xX])\] (?:\*\*)?AC-(\d+)\b/;
+const FIELD_AC = /^\s*[-*+] \[[ xX]\] (?:\*\*)?AC-\d+(?:\*\*)?\s*[:：]?\s*(?:\*\*)?\s*（现场）/;
+
 export function acceptanceCriteriaNotPassed(issueBody = "", pullRequestBody = "") {
   const status = pullRequestAcceptanceStatus(pullRequestBody);
   const missing = [];
   for (const line of String(issueBody ?? "").split("\n")) {
-    const match = /^\s*- \[([ xX])\] \*\*AC-(\d+)/.exec(line);
+    const match = ISSUE_AC.exec(line);
     if (!match) continue;
-    if (/^\s*- \[[ xX]\] \*\*AC-\d+:\*\*\s*（现场）/.test(line)) continue;
+    if (FIELD_AC.test(line)) continue;
     const id = Number(match[2]);
     const passed = status.has(id) ? status.get(id) === "pass" : match[1] !== " ";
     if (!passed) missing.push(`AC-${id}`);
