@@ -46,7 +46,7 @@ node deploy/ack/preview-input-installation.ts apply "$slot" "$helm_root" "$publi
 node deploy/ack/preview-input-installation.ts readback "$slot" "$helm_root" "$public_sha" "$descriptor" "$plan" "$receipt"
 ```
 
-stdout 只列来源、目标、对象 UID 与状态。命令将原共享策略 UID、resourceVersion、完整受影响表达式及
+stdout 列出来源、目标、对象引用与状态。命令将原共享策略 UID、resourceVersion、完整受影响表达式及
 拟议表达式保存在 inbox 的 0600 计划文件中。计划同样保存获准仓库、公钥指纹和 `known_hosts` 的
 合并摘要。任一材料变化后先重新核对来源，再创建新计划。执行前复核原计划及安装者权限，在同槽位
 独立准入和 binding 已完整回读后，用具名 JSON Patch 测试原 UID、resourceVersion 和表达式再更新共享策略。
@@ -65,6 +65,22 @@ apply 在写前重新核对旧角色，并在一个 JSON Patch 中测试原 UID�
 readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 apply。
 已迁移的角色会在原计划的 apply 或 readback 中通过回读。遇到原角色归属、UID、resourceVersion、规则或标签漂移，
 停下本次计划并核对实际对象。原有输入归档与业务材料可继续使用。
+
+### 失败首装恢复的库存权限
+
+原发布负责人沿上述受保护入口安装 `<namespace>-recovery-inventory` Role 和 RoleBinding。
+只有读到匹配安装标识的实际 namespace UID 时，计划才包含这两件对象。空槽按原流程预装，
+`prepare-namespace` 后重新取计划补齐。Role 只在所选 namespace 授予原 `preview` 主体
+DaemonSet、CronJob 和 ReplicationController 的 `list`。已预装的 deployer、bootstrap 权限及绑定继续沿各自的原校验。
+
+计划记录实际 namespace UID、两件对象的定义摘要，以及已存在对象的 UID 与 resourceVersion。
+已安装回执保留读回的对象引用。如果创建响应未知，先用原计划运行 `readback` 复核原具名对象。
+无法确认已创建时保持未完成，由原发布负责人核对现场后再续做。
+
+失败首装恢复在这些库存读取不可用时仍会拒绝。现场安装后使用原 `preview` 身份核验三个 LIST，
+再以该身份取真实库存。代码合入与本地验证记录只涵盖安装器行为。
+
+### 浏览器验收与后续安装
 
 已登记的[浏览器验收站点](PREVIEW-BROWSER-ACCEPTANCE.md)可以与预装和回读共存。
 预装器沿已登记的私有 main 主线提交和原预装描述文件核验过的 StorageClass 回读同槽位准入。

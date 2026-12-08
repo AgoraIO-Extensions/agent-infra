@@ -55,6 +55,231 @@ test("the plan reads object ownership and records the selected guards without wr
 	assert.equal(JSON.stringify(plan).includes("fake-private-key"), false);
 });
 
+function selectedNamespace(namespace, installationId) {
+	return {
+		apiVersion: "v1",
+		kind: "Namespace",
+		metadata: {
+			name: namespace,
+			labels: {
+				"agent-infra.agora.io/environment": "p2",
+				"agent-infra.agora.io/bootstrap-id": installationId,
+			},
+		},
+	};
+}
+
+test("an existing preview namespace gets only a scoped controller inventory Role and binding", async () => {
+	const { installPreviewInputs } = await import(entry);
+	const { target, io, writes, save, allowed } = await fixture("p2");
+	const old = installPreviewInputs("plan", target, io);
+	assert.equal(old.namespaceUid, null);
+	assert.equal(
+		installPreviewInputs("apply", target, io, old).state,
+		"installed",
+	);
+	const namespace = old.namespace;
+	const name = `${namespace}-recovery-inventory`;
+	save(selectedNamespace(namespace, target.profile.installationId), uid(12));
+	const plan = installPreviewInputs("plan", target, io);
+	assert.equal(plan.namespaceUid, uid(12));
+	assert.equal(plan.objects.length, old.objects.length + 2);
+	for (const kind of ["Role", "RoleBinding"]) {
+		const planned = plan.objects.find(
+			(item) => item.name === name && item.kind === kind,
+		);
+		assert.equal(planned.namespace, namespace);
+		assert.equal(planned.uid, null);
+		assert.equal(planned.resourceVersion, null);
+		assert.match(planned.contentSha256, /^[a-f0-9]{64}$/u);
+	}
+	const start = writes.length;
+	const receipt = installPreviewInputs("apply", target, io, plan);
+	assert.equal(receipt.state, "installed");
+	const added = writes.slice(start);
+	assert.deepEqual(
+		added.map((write) => write.operation),
+		["create", "create"],
+	);
+	const [role, bind] = added.map((write) => write.body);
+	assert.deepEqual(role.rules, [
+		{ apiGroups: ["apps"], resources: ["daemonsets"], verbs: ["list"] },
+		{ apiGroups: ["batch"], resources: ["cronjobs"], verbs: ["list"] },
+		{ apiGroups: [""], resources: ["replicationcontrollers"], verbs: ["list"] },
+	]);
+	assert.deepEqual(bind.roleRef, { apiGroup: rbac, kind: "Role", name });
+	assert.deepEqual(bind.subjects, [
+		{ apiGroup: rbac, kind: "User", name: deployed },
+	]);
+	for (const {
+		apiGroups: [group],
+		resources: [resource],
+	} of role.rules) {
+		const scope = { group, resource, namespace };
+		assert(allowed(deployed, { ...scope, verb: "list" }));
+		for (const verb of ["get", "watch", "create", "patch", "update", "delete"])
+			assert(!allowed(deployed, { ...scope, verb }));
+		assert(
+			!allowed(deployed, {
+				...scope,
+				namespace: "agent-infra-preview-p5",
+				verb: "list",
+			}),
+		);
+		assert(
+			!allowed(deployed, { ...scope, namespace: "agent-infra", verb: "list" }),
+		);
+		assert(!allowed(published, { ...scope, verb: "list" }));
+	}
+	for (const resource of ["secrets", "persistentvolumes"])
+		assert(
+			!allowed(deployed, { group: "", resource, namespace, verb: "list" }),
+		);
+	assert.deepEqual(
+		installPreviewInputs("readback", target, io, receipt),
+		receipt,
+	);
+	assert.equal(writes.length, start + 2);
+});
+
+test("inventory identity, permissions and provenance drift each refuse writes", async () => {
+	const { installPreviewInputs } = await import(entry);
+	const { target, io, writes, save, objects } = await fixture("p2");
+	const old = installPreviewInputs("plan", target, io);
+	installPreviewInputs("apply", target, io, old);
+	const { namespace } = old;
+	const name = `${namespace}-recovery-inventory`;
+	const roleId = `role/${namespace}/${name}`;
+	const bindingId = `rolebinding/${namespace}/${name}`;
+	save(selectedNamespace(namespace, target.profile.installationId), uid(12));
+	const fresh = installPreviewInputs("plan", target, io);
+	assert.throws(
+		() => installPreviewInputs("apply", target, io, old),
+		/OWNERSHIP_CHANGED/u,
+	);
+	const installed = installPreviewInputs("apply", target, io, fresh);
+	const settled = installPreviewInputs("plan", target, io);
+	const [role, binding] = [objects.get(roleId), objects.get(bindingId)];
+	for (const [kind, object] of [
+		["Role", role],
+		["RoleBinding", binding],
+	]) {
+		const record = installed.objects.find(
+			(item) => item.name === name && item.kind === kind,
+		);
+		assert.equal(record.uid, object.metadata.uid);
+		assert.equal(record.resourceVersion, object.metadata.resourceVersion);
+		assert.equal(
+			record.contentSha256,
+			fresh.objects.find((item) => item.name === name && item.kind === kind)
+				.contentSha256,
+		);
+	}
+	const start = writes.length;
+	for (const [label, id, value] of [
+		[
+			"resourceVersion",
+			roleId,
+			{ ...role, metadata: { ...role.metadata, resourceVersion: "999" } },
+		],
+		[
+			"UID",
+			bindingId,
+			{ ...binding, metadata: { ...binding.metadata, uid: uid(200) } },
+		],
+		[
+			"namespace UID",
+			roleId,
+			{
+				...role,
+				metadata: {
+					...role.metadata,
+					annotations: {
+						...role.metadata.annotations,
+						"agent-infra.agora.io/preview-inventory-namespace-uid": uid(200),
+					},
+				},
+			},
+		],
+		[
+			"scope",
+			bindingId,
+			{
+				...binding,
+				metadata: { ...binding.metadata, namespace: "agent-infra-preview-p5" },
+			},
+		],
+		["missing role", roleId, undefined],
+		[
+			"write privilege",
+			roleId,
+			{
+				...role,
+				rules: [
+					...role.rules,
+					{ apiGroups: ["apps"], resources: ["daemonsets"], verbs: ["patch"] },
+				],
+			},
+		],
+		[
+			"publisher privilege",
+			bindingId,
+			{ ...binding, subjects: [{ ...binding.subjects[0], name: published }] },
+		],
+	]) {
+		if (value) objects.set(id, value);
+		else objects.delete(id);
+		assert.throws(
+			() => installPreviewInputs("apply", target, io, settled),
+			/OWNERSHIP_CHANGED/u,
+			label,
+		);
+		objects.set(roleId, role);
+		objects.set(bindingId, binding);
+	}
+	for (const key of ["privateSource", "publicSource"]) {
+		assert.throws(
+			() =>
+				installPreviewInputs("apply", target, io, {
+					...settled,
+					[key]: "2".repeat(40),
+				}),
+			/OWNERSHIP_CHANGED/u,
+			key,
+		);
+	}
+	const altered = structuredClone(settled);
+	altered.objects.find((item) => item.name === name).contentSha256 = "0".repeat(
+		64,
+	);
+	assert.throws(
+		() => installPreviewInputs("apply", target, io, altered),
+		/OWNERSHIP_CHANGED/u,
+	);
+	objects.delete(bindingId);
+	const partial = installPreviewInputs("plan", target, io);
+	const duringReview = {
+		...io,
+		kube(args, input) {
+			const result = io.kube(args, input);
+			if (args[0] === "create" && args[1] === "--raw") {
+				const { resource, verb } = JSON.parse(input).spec.resourceAttributes;
+				if (resource === "rolebindings" && verb === "create")
+					objects.set(roleId, {
+						...role,
+						metadata: { ...role.metadata, resourceVersion: "999" },
+					});
+			}
+			return result;
+		},
+	};
+	assert.throws(
+		() => installPreviewInputs("apply", target, duringReview, partial),
+		/OWNERSHIP_CHANGED/u,
+	);
+	assert.equal(writes.length, start);
+});
+
 const uid = (n) =>
 	`${n.toString(16).padStart(8, "0")}-aaaa-aaaa-aaaa-aaaaaaaaaaaa`;
 const deployed =
@@ -1016,7 +1241,7 @@ test("the cold CLI binds the protected key and exact public/private source witho
 		};
 		const fixtureScript = `#!${process.execPath}
 const { basename } = require("node:path");
-const { readFileSync, writeFileSync } = require("node:fs");
+const { appendFileSync, readFileSync, writeFileSync } = require("node:fs");
 const { spawnSync } = require("node:child_process");
 const { root, target, legacy, key, slots, credentials, failure, repository, store, browser, useProxy } = JSON.parse(readFileSync(${JSON.stringify(join(root, "fixture.json"))}));
 const proxy = ${JSON.stringify(proxy)};
@@ -1123,6 +1348,9 @@ switch (basename(process.argv[1])) {
 		const applyRecordedPatch = ${applyRecordedPatch.toString()};
 		const state = JSON.parse(readFileSync(store));
 		const id = (kind, name, namespace = "") => [(resourceKinds[kind.split(".")[0]] ?? kind).toLowerCase(), namespace, name].join("/");
+		const recordInventory = (operation, objectId) => {
+			if (objectId.endsWith("-recovery-inventory")) appendFileSync(store + ".inventory", operation + " " + objectId + "\\n");
+		};
 		const save = (object, uid) => {
 			state.revision++;
 			const { metadata } = object;
@@ -1158,10 +1386,13 @@ switch (basename(process.argv[1])) {
 			print({ kind: "SelfSubjectReview", status: { userInfo: { username: "authorized-installer", groups: ["system:authenticated"] } } });
 		} else if (args.includes("get")) {
 			const [kind, name] = args.slice(find("get") + 1);
-			const object = state.objects[id(kind, name, args.includes("-n") ? args[find("-n") + 1] : undefined)];
+			const objectId = id(kind, name, args.includes("-n") ? args[find("-n") + 1] : undefined);
+			const object = state.objects[objectId];
+			recordInventory("get", objectId);
 			const user = args.find(arg => arg.startsWith("--as="))?.slice(5);
-			if (mode === "bootstrap-readback-lost" && name === "agent-infra-preview-p2-bootstrap" &&
-				object?.rules?.at(-1)?.resources.includes("namespaces")) {
+			if ((mode === "inventory-role-readback-lost" && name.endsWith("-recovery-inventory") && object?.kind === "Role") ||
+				(mode === "bootstrap-readback-lost" && name === "agent-infra-preview-p2-bootstrap" &&
+				object?.rules?.at(-1)?.resources.includes("namespaces"))) {
 				process.exitCode = 1;
 			} else if ((user && !allowed(user, { group: "", resource: kind, verb: "get", name })) ||
 				(mode === "forbidden" && kind === "secrets")) {
@@ -1216,12 +1447,18 @@ switch (basename(process.argv[1])) {
 			print(name);
 		} else if (args.includes("create")) {
 			const body = request();
+			const objectId = id(body.kind, body.metadata.name, body.metadata.namespace);
+			recordInventory("create", objectId);
 			assert.equal(Object.values(resourceKinds).includes(body.kind.toLowerCase()), true);
-			assert.equal(state.objects[id(body.kind, body.metadata.name, body.metadata.namespace)], undefined);
+			assert.equal(state.objects[objectId], undefined);
 			if (args.at(-1) === "name") {
 				assert.match(body.metadata.name, /^(?:agent-infra-preview-p2-browser-acceptance(?:-|$)|browser-acceptance-[a-f0-9]{40}$)/u);
 			}
-			print(save(body));
+			const saved = save(body);
+			if (objectId.endsWith("-recovery-inventory") &&
+				((body.kind === "Role" && mode === "inventory-role-readback-lost") ||
+				(body.kind === "RoleBinding" && mode === "inventory-binding-reply-lost"))) process.exitCode = 1;
+			else print(saved);
 		} else throw new Error("unknown fixture command");
 		break;
 	}
@@ -1278,6 +1515,7 @@ switch (basename(process.argv[1])) {
 					target.publicSource,
 					descriptorFile,
 					planFile,
+					...(source.receipt ? [source.receipt] : []),
 				],
 				{
 					encoding: "utf8",
@@ -1562,6 +1800,86 @@ switch (basename(process.argv[1])) {
 		const repeated = launch("p2", "", "apply");
 		assert.equal(repeated.status, 0, repeated.stderr);
 		assert.deepEqual(readFileSync(store), upgraded);
+
+		const namespace = "agent-infra-preview-p2";
+		const active = JSON.parse(upgraded);
+		const preparedNamespace = selectedNamespace(
+			namespace,
+			target.profile.installationId,
+		);
+		active.objects[`namespace//${namespace}`] = {
+			...preparedNamespace,
+			metadata: {
+				...preparedNamespace.metadata,
+				uid: uid(12),
+				resourceVersion: String(++active.revision),
+			},
+		};
+		writeFileSync(store, JSON.stringify(active));
+		rmSync(planFile);
+		const inventoryPlan = launch("p2", "", "plan");
+		assert.equal(inventoryPlan.status, 0, inventoryPlan.stderr);
+		const approved = JSON.parse(readFileSync(planFile));
+		assert.equal(approved.namespaceUid, uid(12));
+		const inventoryName = `${namespace}-recovery-inventory`;
+		const roleId = `role/${namespace}/${inventoryName}`;
+		const bindingId = `rolebinding/${namespace}/${inventoryName}`;
+		assert.deepEqual(
+			approved.objects
+				.filter((item) => item.name === inventoryName)
+				.map((item) => [item.kind, item.uid, item.resourceVersion]),
+			[
+				["Role", null, null],
+				["RoleBinding", null, null],
+			],
+		);
+		assert.equal(readFileSync(store, "utf8"), JSON.stringify(active));
+		const inventoryCommands = () =>
+			readFileSync(`${store}.inventory`, "utf8").trim().split("\n");
+		assertRefused(
+			launch("p2", "inventory-role-readback-lost", "apply"),
+			"READBACK_UNKNOWN",
+		);
+		assert.deepEqual(inventoryCommands().slice(-2), [
+			`create ${roleId}`,
+			`get ${roleId}`,
+		]);
+		const partial = readFileSync(store, "utf8");
+		assert.ok(JSON.parse(partial).objects[roleId]);
+		assert.equal(JSON.parse(partial).objects[bindingId], undefined);
+		assertRefused(launch("p2", "", "readback"), "INCOMPLETE");
+		assert.equal(readFileSync(store, "utf8"), partial);
+		const inventoryApply = launch(
+			"p2",
+			"inventory-binding-reply-lost",
+			"apply",
+		);
+		assert.equal(inventoryApply.status, 0, inventoryApply.stderr);
+		const receipt = join(inbox, "inventory-receipt");
+		writeFileSync(receipt, inventoryApply.stdout, { mode: 0o600 });
+		const verified = launch("p2", "", "readback", { receipt });
+		assert.equal(verified.status, 0, verified.stderr);
+		assert.deepEqual(
+			JSON.parse(verified.stdout),
+			JSON.parse(inventoryApply.stdout),
+		);
+		const granted = JSON.parse(readFileSync(store));
+		assert.deepEqual(
+			inventoryCommands().filter((command) => command.startsWith("create ")),
+			[`create ${roleId}`, `create ${bindingId}`],
+		);
+		assert.ok(granted.objects[roleId]);
+		assert.ok(granted.objects[bindingId]);
+		assert.deepEqual(
+			Object.fromEntries(
+				Object.entries(granted.objects).filter(
+					([id]) => id !== roleId && id !== bindingId,
+				),
+			),
+			active.objects,
+		);
+		assert.equal(granted.revision, active.revision + 2);
+
 		writeFileSync(store, afterP5);
 		const beforeFailures = readFileSync(store);
 		rmSync(planFile);
