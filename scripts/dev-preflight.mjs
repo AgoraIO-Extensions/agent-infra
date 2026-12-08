@@ -119,13 +119,17 @@ export function validationPlan(files, sourceSha) {
 				command: "workflow policy and actionlint",
 				reason: "no workflow or GitHub script changed",
 			});
-		if (deployChanged || codeChanged || dependencyChanged)
-			required.add("pnpm docker:build");
-		else
-			skipped.push({
-				command: "pnpm docker:build",
-				reason: "no deploy, application, package, test, or dependency changes",
-			});
+		// Deployment images are built in CI: CI heavy validation builds the
+		// images a change affects on the PR head ("Build deployment images",
+		// deploy/release/ci-image-build.mjs), and PR Gate requires it (#5411).
+		// The local command only helps to debug an image.
+		skipped.push({
+			command: "pnpm docker:build",
+			reason:
+				deployChanged || codeChanged || dependencyChanged
+					? "CI heavy validation builds the affected deployment images on the PR head, required through PR Gate; run it locally only to debug an image"
+					: "no deploy, application, package, test, or dependency changes",
+		});
 	}
 	return { sourceSha, files: names, required: [...required], skipped };
 }
