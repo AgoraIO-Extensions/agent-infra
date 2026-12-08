@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -7,10 +8,18 @@ import {
 	bootstrapObjects,
 	namespaceBindingLabel,
 	namespaceUidPattern,
+	policyName,
 	positiveInteger,
 	writerIdentity,
 } from "./bootstrap.ts";
-import { namespace, ordered } from "./objects.ts";
+import {
+	type Declaration,
+	declaredObjects,
+	namespace,
+	type ObjectKind,
+	ordered,
+	resourceTypes,
+} from "./objects.ts";
 
 // Only the interrupted installation identified in the original #5122 receipt.
 const namespaceUid = "7c10ed82-51c9-4258-a346-0afd6e938246";
@@ -20,7 +29,8 @@ const originalWrites = [
 	{ index: 2, uid: "41f81b9f-ccc3-4832-8d1d-dc4f5bc49066", rv: "74052260" },
 	{ index: 4, uid: "e3f8319a-b5a2-49a9-a281-b01569401e27", rv: "74052318" },
 ];
-const deployment = 4;
+const deploymentPolicyIndex = 4;
+const deploymentReceiptIndex = 2;
 const policy = "ValidatingAdmissionPolicy";
 const binding = "ValidatingAdmissionPolicyBinding";
 const rbacOrder = ["Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding"];
@@ -115,17 +125,75 @@ function verifyLive(object: ObjectRecord | null, desired: ObjectRecord, receipt:
 	);
 }
 
-export function planBootstrapResume(stage: Stage, original: ObjectRecord[], desired: ObjectRecord[], snapshot: Snapshot) {
-	const { live, writes, created } = snapshot;
-	assert.ok(original.length === 18 && desired.length === 18 && live.length === 18 && writes.length === 18 && created.length === 3);
-	const ns = snapshot.namespace;
+function verifyNamespace(ns: ObjectRecord, expectedUid: string) {
 	assert.ok(
 		same(identity(ns), ["v1", "Namespace", namespace, null]) &&
-			ns.metadata.uid === namespaceUid && ns.metadata.labels?.[namespaceBindingLabel] === namespaceUid &&
+			ns.metadata.uid === expectedUid && ns.metadata.labels?.[namespaceBindingLabel] === expectedUid &&
 			positiveInteger.test(ns.metadata.resourceVersion ?? "") &&
 			ns.status?.phase === "Active" && !ns.metadata.deletionTimestamp,
 		"Original namespace UID or binding drifted",
 	);
+}
+
+export type InstallationAdmission = {
+	writer: string;
+	namespaceUid: string;
+	callerSha256: string;
+	request(args: string[], manifest?: Declaration): {
+		status: number | null;
+		stdout: string;
+		stderr: string;
+	};
+};
+
+export function verifyReceiverDenials({ writer, namespaceUid, callerSha256, request }: InstallationAdmission) {
+	const identity = request(["auth", "whoami", "-o", "json"]);
+	assert.equal(identity.status, 0, "Original installer identity could not be verified");
+	const user = JSON.parse(identity.stdout).status?.userInfo;
+	assert.ok(
+		typeof user?.username === "string" &&
+			createHash("sha256").update(user.username).digest("hex") === callerSha256 &&
+			Array.isArray(user.groups) && user.groups.length > 0 &&
+			user.groups.every((group: unknown) => typeof group === "string" && group.length > 0),
+		"Original installer identity or groups could not be verified",
+	);
+	const target = request(["get", "namespace", namespace, "-o", "json"]);
+	assert.equal(target.status, 0, "Original namespace could not be read");
+	verifyNamespace(JSON.parse(target.stdout), namespaceUid);
+	const { objects } = declaredObjects();
+	return (Object.keys(resourceTypes) as ObjectKind[]).map((kind) => {
+		const manifest = objects.find((object) => object.kind === kind);
+		assert.ok(manifest);
+		const name = policyName(kind);
+		const result = request([
+			`--as=${writer}`,
+			...user.groups.map((group: string) => `--as-group=${group}`),
+			"create", "--dry-run=server", "-f", "-", "-o", "json",
+		], {
+			...manifest,
+			metadata: {
+				...manifest.metadata,
+				labels: {
+					...manifest.metadata.labels,
+					"agent-infra.agora.io/ack-4438-admission-probe": "true",
+				},
+			},
+		});
+		const expected = `ValidatingAdmissionPolicy '${name}' with binding '${name}' denied request: Receiver object differs from the reviewed declaration`;
+		assert.ok(
+			result.status === 1 && result.stderr.trimEnd().split("\n").some(
+				(line) => line.startsWith("Error from server (Forbidden):") && line.endsWith(expected),
+			),
+			`Exact Deny probe was not observed: ${name}`,
+		);
+		return { kind, target: manifest.metadata.name, policy: name, binding: name };
+	});
+}
+
+export function planBootstrapResume(stage: Stage, original: ObjectRecord[], desired: ObjectRecord[], snapshot: Snapshot, admission?: InstallationAdmission) {
+	const { live, writes, created } = snapshot;
+	assert.ok(original.length === 18 && desired.length === 18 && live.length === 18 && writes.length === 18 && created.length === 3);
+	verifyNamespace(snapshot.namespace, namespaceUid);
 	assert.ok(
 		snapshot.installationPresent === false &&
 			snapshot.unexpectedAccess === false,
@@ -144,13 +212,13 @@ export function planBootstrapResume(stage: Stage, original: ObjectRecord[], desi
 	for (const [index, item] of desired.entries()) {
 		const priorIndex = originalWrites.findIndex((entry) => entry.index === index);
 		const before = original[index];
-		assert.ok(index === deployment ? same(withoutChangedExpressions(before), withoutChangedExpressions(item)) : same(before, item),
+		assert.ok(index === deploymentPolicyIndex ? same(withoutChangedExpressions(before), withoutChangedExpressions(item)) : same(before, item),
 			`Unexpected source change: ${item.kind}/${item.metadata.name}`);
-		if (priorIndex >= 0 && (index !== deployment || stage === "repair")) {
+		if (priorIndex >= 0 && (index !== deploymentPolicyIndex || stage === "repair")) {
 			const existing = live[index];
 			verifyLive(existing, before, created[priorIndex], 1);
 			assert.equal(writes[index], null);
-			if (index !== deployment) verifyObserved(existing);
+			if (index !== deploymentPolicyIndex) verifyObserved(existing);
 			continue;
 		}
 
@@ -160,9 +228,9 @@ export function planBootstrapResume(stage: Stage, original: ObjectRecord[], desi
 		if (required) {
 			const receipt = writes[index];
 			assert.ok(receipt, `Missing write receipt: ${item.kind}/${item.metadata.name}`);
-			if (index === deployment) assert.equal(receipt.metadata.uid, created[2].metadata.uid);
+			if (index === deploymentPolicyIndex) assert.equal(receipt.metadata.uid, created[deploymentReceiptIndex].metadata.uid);
 			const existing = live[index];
-			verifyLive(existing, item, receipt, index === deployment ? 2 : (item.kind === policy || item.kind === binding ? 1 : undefined));
+			verifyLive(existing, item, receipt, index === deploymentPolicyIndex ? 2 : (item.kind === policy || item.kind === binding ? 1 : undefined));
 			if (item.kind === policy) verifyObserved(existing);
 			continue;
 		}
@@ -173,18 +241,24 @@ export function planBootstrapResume(stage: Stage, original: ObjectRecord[], desi
 
 	let patch: ReturnType<typeof deploymentPolicyPatch> | undefined;
 	if (stage === "repair") {
-		const existing = live[deployment];
+		const existing = live[deploymentPolicyIndex];
 		assert.ok(existing?.metadata.uid && existing.metadata.resourceVersion);
-		patch = deploymentPolicyPatch(existing.metadata.uid, existing.metadata.resourceVersion, desired[deployment].spec);
+		patch = deploymentPolicyPatch(existing.metadata.uid, existing.metadata.resourceVersion, desired[deploymentPolicyIndex].spec);
+	}
+	let denials: ReturnType<typeof verifyReceiverDenials> | undefined;
+	if (stage === "rbac") {
+		assert.ok(admission, "Live admission probes required before planning RBAC");
+		denials = verifyReceiverDenials(admission);
 	}
 	return {
 		patch,
+		denials,
 		create: stage === "rbac" ? rbacOrder.flatMap((kind) => create.filter((item) => item.kind === kind)) : create,
 	};
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	const [stage, originalPath, snapshotPath, ownerId, repositoryId] = process.argv.slice(2);
+	const [stage, originalPath, snapshotPath, ownerId, repositoryId, originalCallerPath] = process.argv.slice(2);
 	try {
 		assert.ok(stage === "repair" || stage === "bindings" || stage === "rbac" || stage === "finish");
 		const bytes = readFileSync(originalPath);
@@ -192,8 +266,24 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const original = JSON.parse(bytes.toString("utf8"));
 		assert.ok(original.apiVersion === "v1" && original.kind === "List");
 		const snapshot = JSON.parse(readFileSync(snapshotPath, "utf8"));
-		const desired = bootstrapObjects(namespaceUid, writerIdentity(ownerId, repositoryId));
-		console.log(JSON.stringify(planBootstrapResume(stage, original.items, desired, snapshot)));
+		const writer = writerIdentity(ownerId, repositoryId);
+		const desired = bootstrapObjects(namespaceUid, writer);
+		let admission: InstallationAdmission | undefined;
+		if (stage === "rbac") {
+			const kubeconfig = process.env.ACK_4438_INSTALLER_KUBECONFIG;
+			assert.ok(kubeconfig && originalCallerPath, "Original installer kubeconfig and caller receipt required");
+			admission = {
+				writer,
+				namespaceUid,
+				callerSha256: readFileSync(originalCallerPath, "utf8").trim(),
+				request: (args, manifest) => spawnSync(
+					"kubectl",
+					["--kubeconfig", kubeconfig, "--request-timeout=15s", ...args],
+					{ encoding: "utf8", input: manifest && JSON.stringify(manifest), timeout: 20_000 },
+				),
+			};
+		}
+		console.log(JSON.stringify(planBootstrapResume(stage, original.items, desired, snapshot, admission)));
 	} catch (error) {
 		console.error(`Bootstrap resume stopped: ${error instanceof Error ? error.message : "invalid evidence"}`);
 		process.exitCode = 1;

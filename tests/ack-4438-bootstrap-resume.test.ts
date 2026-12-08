@@ -1,15 +1,22 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import {
 	bootstrapObjects,
 	namespaceBindingLabel,
+	policyName,
 	writerIdentity,
 } from "../deploy/ack/external-service-acceptance/bootstrap.ts";
 import {
+	type InstallationAdmission,
 	planBootstrapResume,
 	type Snapshot,
 } from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
-import { namespace } from "../deploy/ack/external-service-acceptance/objects.ts";
+import {
+	namespace,
+	type ObjectKind,
+	resourceTypes,
+} from "../deploy/ack/external-service-acceptance/objects.ts";
 
 const namespaceUid = "7c10ed82-51c9-4258-a346-0afd6e938246";
 const desired = bootstrapObjects(namespaceUid, writerIdentity("10", "20"));
@@ -138,6 +145,63 @@ test("unknown origin, drift and unexpected authorization stop the first write", 
 	}
 });
 
+const installer = "original-installer";
+const callerSha256 = createHash("sha256").update(installer).digest("hex");
+
+function admissionProbe(missing?: ObjectKind): InstallationAdmission {
+	const writer = writerIdentity("10", "20");
+	return {
+		writer,
+		namespaceUid,
+		callerSha256,
+		request(args, manifest) {
+			if (args[0] === "get") {
+				assert.deepEqual(args, ["get", "namespace", namespace, "-o", "json"]);
+				return {
+					status: 0,
+					stdout: JSON.stringify(fixture().snapshot.namespace),
+					stderr: "",
+				};
+			}
+			if (!manifest) {
+				assert.deepEqual(args, ["auth", "whoami", "-o", "json"]);
+				return {
+					status: 0,
+					stdout: JSON.stringify({
+						status: {
+							userInfo: {
+								username: installer,
+								groups: ["original-group", "system:authenticated"],
+							},
+						},
+					}),
+					stderr: "",
+				};
+			}
+			assert.deepEqual(args, [
+				`--as=${writer}`,
+				"--as-group=original-group",
+				"--as-group=system:authenticated",
+				"create",
+				"--dry-run=server",
+				"-f",
+				"-",
+				"-o",
+				"json",
+			]);
+			assert.equal(manifest.metadata.namespace, namespace);
+			const name = policyName(manifest.kind);
+			return manifest.kind === missing
+				? { status: 0, stdout: "dry-run accepted", stderr: "" }
+				: {
+						status: 1,
+						stdout: "",
+						stderr: `Error from server (Forbidden): ValidatingAdmissionPolicy '${name}' with binding '${name}' denied request: Receiver object differs from the reviewed declaration`,
+					};
+		},
+	};
+}
+
 test("all six current Policy generations gate the Deny bindings, and all six recorded bindings gate RBAC", () => {
 	const { original, snapshot, observed } = fixture();
 	const store = (index: number, generation?: number) => {
@@ -189,10 +253,60 @@ test("all six current Policy generations gate the Deny bindings, and all six rec
 	stored(snapshot, 11).spec = { validationActions: ["Warn"] };
 	assert.throws(() => planBootstrapResume("rbac", original, desired, snapshot));
 	store(11, 1);
+	assert.throws(
+		() => planBootstrapResume("rbac", original, desired, snapshot),
+		/admission probes required/u,
+	);
+	for (const kind of Object.keys(resourceTypes) as ObjectKind[]) {
+		assert.throws(
+			() =>
+				planBootstrapResume(
+					"rbac",
+					original,
+					desired,
+					snapshot,
+					admissionProbe(kind),
+				),
+			new RegExp(policyName(kind), "u"),
+		);
+	}
+	const configmap = policyName("ConfigMap");
+	const expected = `Error from server (Forbidden): ValidatingAdmissionPolicy '${configmap}' with binding '${configmap}' denied request: Receiver object differs from the reviewed declaration`;
+	const unproven = [
+		{
+			status: 1,
+			stderr: "Error from server (Forbidden): User cannot create configmaps",
+		},
+		{
+			status: 1,
+			stderr: expected.replace(
+				"Receiver object differs from the reviewed declaration",
+				"expression evaluation failed",
+			),
+		},
+		{ status: null, stderr: expected },
+		{ status: 0, stderr: expected },
+	];
+	for (const result of unproven) {
+		const probe = admissionProbe();
+		const request = probe.request;
+		probe.request = (args, manifest) =>
+			manifest ? { ...result, stdout: "" } : request(args);
+		assert.throws(
+			() => planBootstrapResume("rbac", original, desired, snapshot, probe),
+			/Exact Deny probe was not observed/u,
+		);
+	}
+	const admitted = planBootstrapResume(
+		"rbac",
+		original,
+		desired,
+		snapshot,
+		admissionProbe(),
+	);
+	assert.equal(admitted.denials?.length, 6);
 	assert.deepEqual(
-		planBootstrapResume("rbac", original, desired, snapshot).create.map(
-			(object) => object.kind,
-		),
+		admitted.create.map((object) => object.kind),
 		[
 			"Role",
 			"Role",

@@ -211,7 +211,7 @@ namespace 的 Role 和 RoleBinding。另回读原 namespace 的完整 JSON，
 namespace。未知、失败、`evaluationError` 或任何意外允许均停止。
 已有专用授权时保留现场并回查原审计和执行窗口。
 
-续做助手只读文件并输出计划。每阶段将本次回读写成 JSON，包含以下字段。
+续做助手输出计划。`rbac` 阶段同时向 API Server 提交准入探针。每阶段将本次回读写成 JSON，包含以下字段。
 
 | 字段 | 内容 |
 | --- | --- |
@@ -260,9 +260,19 @@ node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
    按 `.create` 的顺序逐项执行 dry-run、`create` 与读回，保存六条绑定的
    写入响应。逐条回读确认每个 `policyName` 对应实际 Policy，
    且 `validationActions` 恰为 `["Deny"]`。
-3. `rbac` 阶段重新验证六条 Deny 和六条 Policy 后，按原
-   Role、ClusterRole、RoleBinding、ClusterRoleBinding 顺序补齐六项 RBAC。
-   逐项 dry-run、`create`、即时回读并保存 UID 和版本。
+3. `rbac` 阶段将原回执 `caller.sha256` 的路径追加为助手的最后一个参数，
+   继续使用 `ACK_4438_INSTALLER_KUBECONFIG` 指向原安装者的受保护路径。
+   助手回读原安装者指纹、现用组与 namespace UID。它以原安装者的既有组、
+   模拟专用写入用户名，按固定清单对每类资源发一次服务端 dry-run CREATE，
+   每个样本只在原声明中增加一个未声明的合法标签。每次都必须得到 API Server
+   返回的对应 Policy、Deny Binding 和固定声明校验消息。未命中、其他拒绝、
+   超时或原身份无法执行请求时不会输出 RBAC 计划。需要重试时重新采集本阶段快照。
+
+   保存本轮计划的 `.denials` 回执，在同一写入窗口内按原 Role、ClusterRole、
+   RoleBinding、ClusterRoleBinding 顺序补齐六项 RBAC。逐项 dry-run、
+   `create`、即时回读并保存 UID 和版本。窗口中断时重新验证六条准入，
+   从受保护回执对账。探针结果只证明准入活性。真实专用 OIDC 及 Secret
+   拒绝仍按原安装流程签收。
 4. `finish` 阶段保存 18 项验收快照。回读专用主体的实际授权并对照原授权表。
    使用原 `materials.ts quota-plan` 和版本前置条件执行原配额步骤。
    按原步骤只创建初始 `ACK_4438_INSTALLATION` 绑定并读回，恢复和清理

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import {
@@ -8,7 +9,10 @@ import {
 	policyName,
 	writerIdentity,
 } from "../deploy/ack/external-service-acceptance/bootstrap.ts";
-import { deploymentPolicyPatch } from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
+import {
+	deploymentPolicyPatch,
+	verifyReceiverDenials,
+} from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
 import {
 	type Declaration,
 	declaredObjects,
@@ -212,6 +216,18 @@ async function observedPolicy(connection: string[], written: StoredPolicy) {
 	);
 }
 
+async function awaitProbe<T>(read: () => T): Promise<T> {
+	const deadline = Date.now() + 30_000;
+	while (true) {
+		try {
+			return read();
+		} catch (error) {
+			if (Date.now() >= deadline) throw error;
+			await setTimeout(250);
+		}
+	}
+}
+
 test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enforces the fixed A/B declarations", {
 	skip: kubeconfig ? false : "requires the hosted isolated Kubernetes fixture",
 }, async (t) => {
@@ -331,14 +347,121 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 		"Repaired observed generation 2 has zero Deployment CEL warnings",
 	);
 
-	const binding = items.find(
-		(object) =>
-			object.kind === "ValidatingAdmissionPolicyBinding" &&
-			object.metadata.name === name,
+	// Register Certificate in the isolated cluster for the real admission path.
+	// The fixture needs discovery and structural storage, not a cert-manager controller.
+	create({
+		apiVersion: "apiextensions.k8s.io/v1",
+		kind: "CustomResourceDefinition",
+		metadata: { name: "certificates.cert-manager.io" },
+		spec: {
+			group: "cert-manager.io",
+			scope: "Namespaced",
+			names: {
+				plural: "certificates",
+				singular: "certificate",
+				kind: "Certificate",
+			},
+			versions: [
+				{
+					name: "v1",
+					served: true,
+					storage: true,
+					schema: {
+						openAPIV3Schema: {
+							type: "object",
+							properties: {
+								spec: {
+									type: "object",
+									"x-kubernetes-preserve-unknown-fields": true,
+								},
+							},
+						},
+					},
+				},
+			],
+		},
+	});
+	const crd = kubectl(connection, [
+		"wait",
+		"--for=condition=Established",
+		"crd/certificates.cert-manager.io",
+	]);
+	assert.equal(crd.status, 0, crd.stderr);
+	for (const item of items) {
+		if (
+			item.kind === "ValidatingAdmissionPolicy" &&
+			item.metadata.name !== name
+		)
+			create(item);
+	}
+	const bindings = items.filter(
+		(item) => item.kind === "ValidatingAdmissionPolicyBinding",
 	);
-	assert.ok(binding && "spec" in binding);
-	assert.deepEqual(binding.spec.validationActions, ["Deny"]);
-	create(binding);
+	assert.equal(bindings.length, 6);
+	const lastBinding = bindings.at(-1);
+	assert.ok(lastBinding);
+	assert.equal(lastBinding.metadata.name, policyName("Ingress"));
+	for (const binding of bindings.slice(0, -1)) {
+		assert.ok("spec" in binding);
+		assert.deepEqual(binding.spec.validationActions, ["Deny"]);
+		create(binding);
+	}
+	const notYetAuthorized = kubectl(connection, [
+		`--as=${writer}`,
+		"auth",
+		"can-i",
+		"create",
+		"deployments",
+		"-n",
+		namespace,
+	]);
+	assert.equal(notYetAuthorized.status, 1, notYetAuthorized.stderr);
+	assert.equal(notYetAuthorized.stdout.trim(), "no");
+
+	const identity = resultJson<{ status: { userInfo: { username: string } } }>(
+		kubectl(connection, ["auth", "whoami", "-o", "json"]),
+	);
+	const admission = {
+		writer,
+		namespaceUid,
+		callerSha256: createHash("sha256")
+			.update(identity.status.userInfo.username)
+			.digest("hex"),
+		request: (args: string[], manifest?: Declaration) =>
+			kubectl(connection, args, manifest),
+	};
+	const missingBinding = await awaitProbe(() => {
+		try {
+			verifyReceiverDenials(admission);
+		} catch (error) {
+			assert.match(
+				String(error),
+				/Exact Deny probe was not observed: ack-4438-receivers-ingress/u,
+			);
+			return true;
+		}
+		assert.fail("RBAC probe gate passed with the Ingress binding absent");
+	});
+	assert.ok(missingBinding);
+	create(lastBinding);
+	const denials = await awaitProbe(() => verifyReceiverDenials(admission));
+	assert.deepEqual(
+		denials.map(({ policy }) => policy),
+		bindings.map(({ metadata }) => metadata.name),
+	);
+	console.log(
+		"All six fixed Deny bindings rejected server dry-runs before the dedicated RBAC was installed",
+	);
+	for (const manifest of declaredObjects().objects) {
+		const live = kubectl(
+			connection,
+			["get", "--ignore-not-found", "-f", "-", "-o", "name"],
+			manifest,
+		);
+		assert.equal(live.status, 0, live.stderr);
+		assert.equal(live.stdout.trim(), "");
+	}
+
 	for (const object of items.filter(
 		(object) => object.kind === "Role" || object.kind === "RoleBinding",
 	)) {
@@ -383,10 +506,12 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 		"--overwrite",
 	]);
 	assert.equal(namespaceRelabel.status, 0, namespaceRelabel.stderr);
-	const refused = dryRun(connection, deployments[0]);
-	assert.equal(refused.status, 1, refused.stderr);
-	assert.match(
-		refused.stderr,
-		/Receiver namespace UID does not match the installation/u,
-	);
+	await awaitProbe(() => {
+		const refused = dryRun(connection, deployments[0]);
+		assert.equal(refused.status, 1, refused.stderr);
+		assert.match(
+			refused.stderr,
+			/Receiver namespace UID does not match the installation/u,
+		);
+	});
 });
