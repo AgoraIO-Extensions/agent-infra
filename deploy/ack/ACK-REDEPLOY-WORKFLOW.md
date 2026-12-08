@@ -1500,13 +1500,16 @@ attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、n
    新开一次同名运行，沿用原请求文件和冻结准备记录。执行器核验本次 `GITHUB_SHA`，并独立核对
    原准备 run/attempt、原执行 SHA 和原生日志的准备摘要，再核对原候选、容量、配置字节、UID
    和有效期。复用已冻结的采用字节，以目标 Server 版本重新渲染并核对两个确切名称，通过
-   Helm server dry-run 后 CAS 记录 `planned`、`validationRef`、r31 渲染指纹和本次实际
-   `planExecutorSource`。原准备来源随计划一起保留。
+   Helm server dry-run 后在本次原生日志记录正式计划 run/attempt、实际 `planExecutorSource`
+   和计划摘要，并 CAS 记录 `planned`、`validationRef`、r31 渲染指纹及正式计划来源。
+   原准备记录和来源继续保留。旧准备记录只有规范化 JSON 的请求摘要，继续按该摘要和
+   原生日志校验。请求原始字节从拥有该摘要的首次冻结或正式计划开始校验。
 3. 私有供给维护者把计划的 `validationRef` 写入同一 `publicationId` 的原授权供给。原管理员
    从原同源入口确认该候选仍获批准后，创建 prepared 记录。所有后续操作沿用该计划。
    已有计划过期或漂移时停止并回读原操作。main 正常推进时保留原供给的
    `executorSource` 和批准引用。采用和状态查询各自核验本次受保护 main 提交，并在回执中
-   区分首次冻结、正式计划和本次执行的完整 SHA。
+   区分首次冻结、正式计划和本次执行的完整 SHA。采用与状态查询从原生正式计划运行复核
+   执行来源和已持久计划摘要。新格式的证明无法核验时停止，旧格式仍按原记录回读。
 4. 在同一队列派发 `adopt-codex-recovery`。执行器从具名目标恢复计划中的验证字节，
    核对原批准引用、prepared 记录和剩余有效期。复读 r30 清单中的全部现场对象和 r31
    缺失状态，按原资源版本 CAS 标记采用尝试，并再次复读现场与 prepared。Helm 应用前核对

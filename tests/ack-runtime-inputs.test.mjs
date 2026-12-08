@@ -25,7 +25,7 @@ import { configurationMount } from "../deploy/ack/configuration-source-preflight
 import {
 	assertMaintenanceSource,
 	renderRecoveryPreparation,
-	verifyRecoveryPreparationRun,
+	verifyRecoveryAdoptionRun,
 } from "../deploy/ack/isolated-maintenance.ts";
 import {
 	originalCodexRecoveryStatus,
@@ -6034,12 +6034,20 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				mounted,
 			}));
 		let preparationProof;
-		const verifyPreparationFromRun = (
-			proof,
-			{ run = "96394", logProof = preparationProof } = {},
-		) => {
-			const originalRun = 96391;
-			const jobId = 96392;
+		let formalPlanProof;
+		const verifyProofFromRun = (proof, { run = "96396", logProof } = {}) => {
+			const isPlan = proof.kind === "ack-4405-recovery-adoption-plan-proof";
+			const originalRun = isPlan ? 96394 : 96391;
+			const jobId = isPlan ? 96395 : 96392;
+			const proofSource = isPlan
+				? planExecutorSource
+				: preparationExecutorSource;
+			const logged =
+				logProof === undefined
+					? isPlan
+						? formalPlanProof
+						: preparationProof
+					: logProof;
 			const repo = {
 				full_name: "AgoraIO-Extensions/agent-infra",
 				id: 10,
@@ -6053,7 +6061,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					path: ".github/workflows/maintain-ack-4405.yml",
 					event: "workflow_dispatch",
 					head_branch: "main",
-					head_sha: preparationExecutorSource,
+					head_sha: proofSource,
 					display_title:
 						"workflow_dispatch | maintain-ack-4405 | plan-codex-recovery",
 					repository: repo,
@@ -6069,7 +6077,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 							name: "maintain",
 							run_id: originalRun,
 							run_attempt: 1,
-							head_sha: preparationExecutorSource,
+							head_sha: proofSource,
 							status: "completed",
 							conclusion: "failure",
 							steps: [
@@ -6088,7 +6096,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					],
 				},
 			};
-			return verifyRecoveryPreparationRun(
+			return verifyRecoveryAdoptionRun(
 				proof,
 				{
 					GITHUB_RUN_ID: run,
@@ -6098,13 +6106,13 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				async (request, mode) => {
 					if (request === `actions/jobs/${jobId}/logs`) {
 						assert.equal(mode, "log");
-						return `2026-12-08T02:00:00.000Z ${logProof ? JSON.stringify(logProof) : ""}\n`;
+						return `2026-12-08T02:00:00.000Z ${logged ? JSON.stringify(logged) : ""}\n`;
 					}
 					return JSON.stringify(replies[request]);
 				},
 			);
 		};
-		const verifyPreparation = (proof) => verifyPreparationFromRun(proof);
+		const verifyProof = (proof) => verifyProofFromRun(proof);
 		const adoption = {
 			operation: "adopt",
 			executorSource: adoptionExecutorSource,
@@ -6147,11 +6155,13 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 						});
 					},
 				),
-			preparationRun: { run: "96391", attempt: "1" },
-			reportPreparation: (proof) => {
-				preparationProof = proof;
+			workflowRun: { run: "96394", attempt: "1" },
+			reportProof: (proof) => {
+				if (proof.kind === "ack-4405-recovery-adoption-plan-proof")
+					formalPlanProof = proof;
+				else preparationProof = proof;
 			},
-			verifyPreparation,
+			verifyProof,
 			claim(current, bytes, key) {
 				const slot = f.cluster.get(`secret/${candidateReceiptName}`);
 				assert.equal(
@@ -6335,6 +6345,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			operation: "plan",
 			executorSource: preparationExecutorSource,
 			directory: freezeDir,
+			workflowRun: { run: "96391", attempt: "1" },
 			helm: () => assert.fail("freeze attempted server dry-run"),
 			render: (values) => {
 				frozenValues = values;
@@ -6477,8 +6488,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			]) {
 				await rejectPlan(
 					{
-						verifyPreparation: (proof) =>
-							verifyPreparationFromRun(proof, proofOptions),
+						verifyProof: (proof) => verifyProofFromRun(proof, proofOptions),
 					},
 					/ACK_4405_ADOPTION_PREPARATION_UNVERIFIED/u,
 				);
@@ -6535,7 +6545,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				kubectl,
 				directory: statusDir,
 				officialCandidateDigest: async () => entry.imageDigest,
-				verifyPreparation,
+				verifyProof,
 				observeSuccessor: () => assert.fail("preparation read successor"),
 			};
 			const status = await originalCodexRecoveryStatus(statusInput);
@@ -6676,7 +6686,116 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			}),
 			/ACK_4405_ADOPTION_ALREADY_PLANNED/u,
 		);
+		if (outcome === "adopted-old") {
+			// A completed legacy plan used the preparation commit and had no raw request or formal run fields.
+			const {
+				candidateOperation: operation,
+				planExecutorSource: _source,
+				planRun: _run,
+				planAttempt: _attempt,
+				requestBytesSha256: _bytes,
+				...legacy
+			} = plannedRecord;
+			const legacySlot = structuredClone(initialSlot);
+			for (const state of ["planned", "attempted"]) {
+				legacySlot.data[recoveryAdoptionAttemptKey] = b64(
+					JSON.stringify({ ...legacy, schemaVersion: 1, operation, state }),
+				);
+				const oldStatus = await originalCodexRecoveryStatus({
+					request: requestInput(),
+					executorSource: statusExecutorSource,
+					target: trusted,
+					directory,
+					get: () => legacySlot,
+					kubectl,
+					observeSuccessor: () => ({ successorState: "not-found" }),
+				});
+				assert.equal(
+					oldStatus.status,
+					state === "planned" ? "planned" : "helm-unconfirmed",
+				);
+				assert.equal(oldStatus.planExecutorSource, preparationExecutorSource);
+				assert.equal(oldStatus.businessVerified, false);
+			}
+		}
+
 		if (nativeHelm) {
+			const plannedBytes = initialSlot.data[recoveryAdoptionAttemptKey];
+			const planStatusInput = {
+				request: requestInput(),
+				executorSource: statusExecutorSource,
+				target: trusted,
+				approvedIntent,
+				directory,
+				get,
+				kubectl,
+				officialCandidateDigest: async () => entry.imageDigest,
+				observeSuccessor: () => ({ successorState: "not-found" }),
+				verifyProof,
+			};
+			const observedPlan = await originalCodexRecoveryStatus(planStatusInput);
+			assert.equal(observedPlan.status, "planned");
+			assert.equal(observedPlan.planExecutorSource, planExecutorSource);
+			const denyWrite = () =>
+				assert.fail("unverified plan reached Helm or CAS");
+			const assertPlanRejected = async (verify, error) => {
+				await assert.rejects(
+					originalCodexRecoveryStatus({
+						...planStatusInput,
+						verifyProof: verify,
+					}),
+					error,
+				);
+				await assert.rejects(
+					recoverOriginalCodex({
+						...adoption,
+						verifyProof: verify,
+						helm: denyWrite,
+						claim: denyWrite,
+					}),
+					error,
+				);
+				assert.deepEqual(order, []);
+			};
+			try {
+				for (const change of [
+					{ planExecutorSource: "f".repeat(40) },
+					{ planExecutorSource: undefined },
+					{ planRun: undefined },
+					{ planAttempt: "2" },
+					{ schemaVersion: undefined },
+					{ schemaVersion: 1 },
+					{
+						schemaVersion: 1,
+						candidateOperation: undefined,
+						planExecutorSource: undefined,
+						planRun: undefined,
+						planAttempt: undefined,
+						requestBytesSha256: undefined,
+					},
+					{ manifestSha256: "0".repeat(64) },
+				]) {
+					initialSlot.data[recoveryAdoptionAttemptKey] = b64(
+						JSON.stringify({ ...plannedRecord, ...change }),
+					);
+					await assertPlanRejected(
+						verifyProof,
+						/ACK_4405_ADOPTION_PLAN_(?:DRIFT|UNVERIFIED)/u,
+					);
+				}
+				initialSlot.data[recoveryAdoptionAttemptKey] = plannedBytes;
+				await assertPlanRejected(
+					undefined,
+					/ACK_4405_ADOPTION_PLAN_UNVERIFIED/u,
+				);
+				await assertPlanRejected(
+					(proof) => verifyProofFromRun(proof, { logProof: null }),
+					/ACK_4405_ADOPTION_PLAN_UNVERIFIED/u,
+				);
+			} finally {
+				initialSlot.data[recoveryAdoptionAttemptKey] = plannedBytes;
+			}
+
 			const frozenBytes = initialSlot.data[preparationKey];
 			delete initialSlot.data[preparationKey];
 			try {
@@ -6754,11 +6873,16 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		if (database) {
 			const legacySlot = structuredClone(slot);
 			const {
+				candidateOperation: operation,
 				planExecutorSource: _plan,
+				planRun: _run,
+				planAttempt: _attempt,
 				requestBytesSha256: _bytes,
 				...legacy
 			} = frozen;
-			legacySlot.data[recoveryAdoptionAttemptKey] = b64(JSON.stringify(legacy));
+			legacySlot.data[recoveryAdoptionAttemptKey] = b64(
+				JSON.stringify({ ...legacy, schemaVersion: 1, operation }),
+			);
 			const snapshot = await f.save(join(directory, "named-slot.json"), {
 				slot: legacySlot,
 				request: requestInput(),
@@ -6903,7 +7027,7 @@ process.stdout.write(JSON.stringify(result));
 			directory,
 			approvedIntent,
 			officialCandidateDigest: async () => entry.imageDigest,
-			verifyPreparation,
+			verifyProof,
 			observeSuccessor: () => ({
 				successorState: successor ? "present" : "not-found",
 				installed: successor,

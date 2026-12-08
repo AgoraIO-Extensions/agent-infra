@@ -16,7 +16,7 @@ import { isolatedAckMirrorPrefix } from "./active-codex-trial.ts";
 import { configurationMount, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { githubAssemblyEvidence } from "./isolated-publication-plan.ts";
-import type { RecoveryPreparationProof } from "./isolated-recovery-adoption.ts";
+import type { RecoveryPlanProof, RecoveryPreparationProof } from "./isolated-recovery-adoption.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
 
 import {
@@ -125,14 +125,16 @@ export function renderRecoveryPreparation(kube: (args: string[]) => string, valu
 	], { input: values, timeout: 90_000 });
 }
 
-export async function verifyRecoveryPreparationRun(proof: RecoveryPreparationProof, env: NodeJS.ProcessEnv,
+export async function verifyRecoveryAdoptionRun(proof: RecoveryPreparationProof | RecoveryPlanProof, env: NodeJS.ProcessEnv,
 	read = githubAssemblyEvidence(env.GH_TOKEN)) {
+	const code = proof.kind === "ack-4405-recovery-adoption-plan-proof"
+		? "ADOPTION_PLAN_UNVERIFIED" : "ADOPTION_PREPARATION_UNVERIFIED";
 	try {
 		const id = Number(proof.run);
 		const attempt = Number(proof.attempt);
 		requireValue(Number.isSafeInteger(id) && id > 0 && Number.isSafeInteger(attempt) && attempt > 0 &&
 			numberPattern.test(proof.run) && numberPattern.test(proof.attempt) && proof.run !== env.GITHUB_RUN_ID,
-			"ADOPTION_PREPARATION_UNVERIFIED");
+			code);
 		const path = `actions/runs/${id}/attempts/${attempt}`;
 		const run = JSON.parse(await read(path));
 		const sameRepo = (repo: RecordValue) => repo?.full_name === repository &&
@@ -143,15 +145,15 @@ export async function verifyRecoveryPreparationRun(proof: RecoveryPreparationPro
 		requireValue(run.id === id && run.run_attempt === attempt && run.path === ".github/workflows/maintain-ack-4405.yml" &&
 			run.event === "workflow_dispatch" && run.head_branch === "main" && run.head_sha === proof.executorSource &&
 			run.display_title === "workflow_dispatch | maintain-ack-4405 | plan-codex-recovery" &&
-			sameRepo(run.repository) && sameRepo(run.head_repository) && completed(run), "ADOPTION_PREPARATION_UNVERIFIED");
+			sameRepo(run.repository) && sameRepo(run.head_repository) && completed(run), code);
 		const jobs = JSON.parse(await read(path + "/jobs"));
-		requireValue(jobs.total_count === 1 && jobs.jobs?.length === 1, "ADOPTION_PREPARATION_UNVERIFIED");
+		requireValue(jobs.total_count === 1 && jobs.jobs?.length === 1, code);
 		const [job] = jobs.jobs;
 		requireValue(Number.isSafeInteger(job.id) && job.id > 0 && job.name === "maintain" && job.run_id === id &&
 			job.run_attempt === attempt && job.head_sha === run.head_sha && completed(job) &&
 			job.steps?.filter((step: RecordValue) => step.name === "Download trusted executor code" && step.conclusion === "success").length === 1 &&
 			job.steps?.filter((step: RecordValue) => step.name === "Maintain original ACK installation" && completed(step)).length === 1,
-			"ADOPTION_PREPARATION_UNVERIFIED");
+			code);
 		const log = await read(`actions/jobs/${job.id}/logs`, "log");
 		const receipts = log.split(/\r?\n/u).flatMap(line => {
 			const match = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z (\{.*\})$/u.exec(line);
@@ -159,9 +161,9 @@ export async function verifyRecoveryPreparationRun(proof: RecoveryPreparationPro
 			const record = JSON.parse(match[1]);
 			return record.kind === proof.kind ? [record] : [];
 		});
-		requireValue(receipts.length === 1 && isDeepStrictEqual(receipts[0], proof), "ADOPTION_PREPARATION_UNVERIFIED");
+		requireValue(receipts.length === 1 && isDeepStrictEqual(receipts[0], proof), code);
 	} catch {
-		throw new MaintenanceError("ACK_4405_ADOPTION_PREPARATION_UNVERIFIED");
+		throw new MaintenanceError("ACK_4405_" + code);
 	}
 }
 
@@ -485,6 +487,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 					const adopted = await originalCodexRecoveryStatus({
 						request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
 						approvedIntent: inputs.recoveryQualificationIntent, officialCandidateDigest,
+						verifyProof: proof => verifyRecoveryAdoptionRun(proof, env),
 						observeSuccessor: () => ({ successorState: "present", installed: baseline }),
 						get: (...args) => args[0] === "secret" && args[1] === candidateReceiptName ? receipt : get(...args),
 						kubectl: coreDrainCatalogReader(secretBytes(secret, "core-drain-catalog-pod.json"), get, scope),
@@ -516,7 +519,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			report.stdout(JSON.stringify(await originalCodexRecoveryStatus({
 				request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
 				approvedIntent: inputs.recoveryQualificationIntent, officialCandidateDigest,
-				verifyPreparation: proof => verifyRecoveryPreparationRun(proof, env),
+				verifyProof: proof => verifyRecoveryAdoptionRun(proof, env),
 				observeSuccessor: () => {
 					const successorState = readHelmSuccessor(kube, 30);
 					return { successorState, installed: successorState === "present" ? readStoredRevision(get, 31) : undefined };
@@ -645,9 +648,9 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 						]),
 					], { input: values, timeout: dryRun ? 90_000 : 630_000 })),
 					render: values => renderRecoveryPreparation(kube, values, run),
-					preparationRun: operation,
-					reportPreparation: proof => report.stdout(JSON.stringify(proof)),
-					verifyPreparation: proof => verifyRecoveryPreparationRun(proof, env),
+					workflowRun: operation,
+					reportProof: proof => report.stdout(JSON.stringify(proof)),
+					verifyProof: proof => verifyRecoveryAdoptionRun(proof, env),
 					verifyTransition: (renderedManifest, image) => {
 						assertCodexTrialNetworkScope({
 							namespace, source: target.sourceCommit, target, bootstrap: target, image, liveTrialImage: initial.codexImage.source,
