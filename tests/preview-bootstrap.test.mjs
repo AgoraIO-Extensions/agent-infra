@@ -18,12 +18,6 @@ import {
 	bootstrapPreviewInstallation,
 	prepareReplacementNamespace,
 } from "../deploy/ack/preview-bootstrap.ts";
-import { previewCommand } from "../deploy/ack/preview-deploy.ts";
-import {
-	preparePreviewDeployment,
-	restorePreviewMaterial,
-} from "../deploy/ack/preview-installation.ts";
-import { admitPreviewRecovery } from "../deploy/ack/preview-recovery.ts";
 import { previewReplacementRecord } from "../deploy/ack/preview-replacement.ts";
 
 test("the protected preview CLI reaches its command guard from a cold source archive", (t) => {
@@ -109,7 +103,6 @@ function fixture(t, id, { agentAdmission = false } = {}) {
 		release: "agent-infra",
 		cluster: { kubeSystemUid: "cluster-uid" },
 		productionHosts: ["production.example.test"],
-		images: { pullSecret: id + "-pull" },
 	});
 	const accessFile = config(
 		`environments/${id}/deploy-access.yaml`,
@@ -194,9 +187,6 @@ function fixture(t, id, { agentAdmission = false } = {}) {
 			.map((object) => JSON.stringify(object))
 			.join("\n---\n"),
 	);
-	const namespaceSnapshot = join(work, "namespace-snapshot.json");
-	const markerSnapshot = join(work, "marker-snapshot.json");
-	const materialSnapshot = join(work, "material-snapshot.json");
 
 	const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
 	const agentValues = config(`values-${id}.yaml`, {
@@ -245,11 +235,6 @@ function fixture(t, id, { agentAdmission = false } = {}) {
 		"kubectl",
 		`#!/bin/sh
 case "$*" in
-  *"get namespace kube-system "*) printf '%s' '{"metadata":{"uid":"cluster-uid"}}' ;;
-  *"get namespace ${namespace} "*) cat '${namespaceSnapshot}' ;;
-  *"get secret preview-slot-status "*) cat '${markerSnapshot}' ;;
-  *"get secret preview-installation-material "*) cat '${materialSnapshot}' ;;
-  *"get secrets "*) exit 0 ;;
   *"get secret ${id}-certificate-backup "*) printf '%s' '${JSON.stringify({
 		kind: "Secret",
 		type: "Opaque",
@@ -269,10 +254,7 @@ esac
 	chmodSync(kubectl, 0o700);
 	if (!agentAdmission)
 		chmodSync(
-			config(
-				"helm",
-				'#!/bin/sh\ncase "$*" in *" list "*) echo "[]";; *) cat "$PREVIEW_TEST_RENDERED";; esac\n',
-			),
+			config("helm", '#!/bin/sh\ncat "$PREVIEW_TEST_RENDERED"\n'),
 			0o700,
 		);
 	const calls = [];
@@ -342,11 +324,7 @@ esac
 					change.value;
 			else live.metadata[part] = change.value;
 		}
-		calls.push(
-			patch.some((operation) => operation.path.startsWith("/metadata/labels/"))
-				? "ready namespace"
-				: "hold namespace",
-		);
+		calls.push("ready namespace");
 		return "";
 	}
 	const env = {
@@ -377,13 +355,6 @@ esac
 		uid,
 		env,
 		kube,
-		setRecoveryState(namespace, marker, material) {
-			live = namespace;
-			status = marker;
-			writeFileSync(namespaceSnapshot, JSON.stringify(namespace));
-			writeFileSync(markerSnapshot, JSON.stringify(marker));
-			writeFileSync(materialSnapshot, JSON.stringify(material));
-		},
 		slot: { laneRoot: work, kubeconfig: kubecfg, id },
 		main: () =>
 			bootstrapPreviewInstallation(
@@ -409,186 +380,6 @@ for (const slot of ["p2", "p5"]) {
 		assert.equal(JSON.parse(readFileSync(f.installFile)).namespaceUid, f.uid);
 	});
 }
-
-test("a protected recovery dispatch passes the real installation selection and reaches the original bootstrap fence", async (t) => {
-	const f = fixture(t, "p2");
-	const app = "agent-infra.agora.io/";
-	const markerUid = "b7afeada-cdc9-4dc1-b0d3-f00455e10dd8";
-	const install = JSON.parse(readFileSync(f.installFile, "utf8"));
-	const { inputs } = JSON.parse(readFileSync(f.env.GITHUB_EVENT_PATH, "utf8"));
-	inputs.recovery_target = `${f.uid}/${markerUid}/31`;
-	writeFileSync(f.env.GITHUB_EVENT_PATH, JSON.stringify({ inputs }));
-	Object.assign(f.env, {
-		GITHUB_SHA: "b".repeat(40),
-		PREVIEW_PRIVATE_SHA: "c".repeat(40),
-		RUNNER_TEMP: f.slot.laneRoot,
-	});
-	const previousPath = process.env.PATH;
-	process.env.PATH = f.env.PATH;
-	t.after(() => {
-		process.env.PATH = previousPath;
-	});
-	const branchHash = createHash("sha256").update("main").digest("hex");
-	const namespace = {
-		kind: "Namespace",
-		metadata: {
-			name: f.namespace,
-			uid: f.uid,
-			resourceVersion: "35",
-			creationTimestamp: "2026-01-01T00:00:00Z",
-			labels: {
-				[app + "environment"]: "p2",
-				[app + "bootstrap-id"]: install.installationId,
-				[app + "preview-status"]: "ready",
-			},
-			annotations: {
-				[app + "p2-created-attempt"]: "10/1",
-				[app + "p2-created-branch-sha256"]: branchHash,
-			},
-		},
-	};
-	const owners = [
-		{ apiVersion: "v1", kind: "Namespace", name: f.namespace, uid: f.uid },
-	];
-	const marker = {
-		kind: "Secret",
-		type: "Opaque",
-		metadata: {
-			name: "preview-slot-status",
-			namespace: f.namespace,
-			uid: markerUid,
-			resourceVersion: "31",
-			ownerReferences: owners,
-		},
-		data: Object.fromEntries(
-			Object.entries({
-				state: "changing",
-				freshDestroy: "false",
-				inventoryComplete: "true",
-				plannedObjects: "",
-				runId: "18",
-				attempt: "3",
-				slot: "p2",
-				namespaceUid: f.uid,
-			}).map(([key, value]) => [key, Buffer.from(value).toString("base64")]),
-		),
-	};
-	const materials = {
-		kind: "Secret",
-		type: "Opaque",
-		immutable: true,
-		metadata: {
-			name: "preview-installation-material",
-			namespace: f.namespace,
-			uid: "retained-material",
-			resourceVersion: "30",
-			ownerReferences: owners,
-			annotations: {
-				[app + "namespace-uid"]: f.uid,
-				[app + "bootstrap-id"]: install.installationId,
-			},
-		},
-		data: {},
-	};
-	f.setRecoveryState(namespace, marker, materials);
-	const originalMarker = structuredClone(marker);
-	const names = {
-		pods: "Pod",
-		services: "Service",
-		persistentvolumeclaims: "PersistentVolumeClaim",
-		resourcequotas: "ResourceQuota",
-		deployments: "Deployment",
-		statefulsets: "StatefulSet",
-		replicasets: "ReplicaSet",
-		jobs: "Job",
-		ingresses: "Ingress",
-		networkpolicies: "NetworkPolicy",
-		certificates: "Certificate",
-		configmaps: "ConfigMap",
-		serviceaccounts: "ServiceAccount",
-		secrets: "Secret",
-	};
-	const read = (args) => {
-		if (args[0] === "auth")
-			return JSON.stringify({
-				status: {
-					userInfo: {
-						username:
-							"github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview",
-					},
-				},
-			});
-		assert.deepEqual(args.slice(0, 2), ["get", "--raw"]);
-		const path = args[2];
-		if (path.endsWith("/kube-system"))
-			return JSON.stringify({
-				kind: "Namespace",
-				metadata: { name: "kube-system", uid: "cluster-uid" },
-			});
-		if (path.endsWith(`/${f.namespace}`)) return JSON.stringify(namespace);
-		if (path.endsWith("/preview-slot-status")) return JSON.stringify(marker);
-		assert(path.includes(`/namespaces/${f.namespace}/`));
-		const kind = names[path.split("/").at(-1)];
-		assert(kind);
-		return JSON.stringify({
-			kind: kind + "List",
-			metadata: { resourceVersion: "36" },
-			items: kind === "Secret" ? [marker, materials] : [],
-		});
-	};
-	const dispatch = previewCommand(f.env);
-	assert(dispatch.recovery);
-	const verify = () =>
-		admitPreviewRecovery(f.slot, f.env, read, (prior, slot, source) => {
-			assert.deepEqual(prior, { runId: "18", attempt: "3" });
-			assert.equal(slot, dispatch.slot);
-			assert.equal(source.sourceSha, dispatch.sourceSha);
-		});
-	const localWriter = {
-		runId: f.env.GITHUB_RUN_ID,
-		attempt: f.env.GITHUB_RUN_ATTEMPT,
-	};
-	const select = (admission) =>
-		preparePreviewDeployment(
-			f.slot,
-			dispatch.branch,
-			{ state: "incomplete" },
-			false,
-			localWriter,
-			() => assert.fail("replace"),
-			() => assert.fail("owner lookup"),
-			undefined,
-			admission,
-		);
-	assert.throws(() => select(), /PREVIEW_SLOT_HISTORY_INVALID/u);
-	const admission = verify();
-	assert.deepEqual(f.calls, []);
-	const uid = select(admission);
-	assert.equal(uid, f.uid);
-	restorePreviewMaterial(f.slot, uid);
-	const recheck = () => {
-		assert.deepEqual(f.calls, []);
-		assert.deepEqual(verify(), admission);
-		return admission;
-	};
-	assert.equal(
-		await bootstrapPreviewInstallation(
-			f.slot,
-			f.slot.laneRoot,
-			f.env,
-			f.kube,
-			recheck,
-		),
-		uid,
-	);
-	assert.deepEqual(f.calls, [
-		"hold namespace",
-		"deploy access",
-		"status access",
-		"ready namespace",
-	]);
-	assert.deepEqual(marker, originalMarker);
-});
 
 test("p1 Bootstrap accepts the platform Agent ECI pair before any writes", async (t) => {
 	const f = fixture(t, "p1", { agentAdmission: true });

@@ -1883,19 +1883,27 @@ test("a disposable Prepare artifact may be replaced by a later failed attempt of
 			},
 		],
 	]);
-	const verify = (selected = source) =>
+	f.replies.set(`compare/${sha}...${main}`, { status: "ahead" });
+	const verify = (branchSha256 = source.branchSha256) =>
 		verifyFailedPreviewInstallSource(
 			{ runId: "87", attempt: "1" },
 			"p2",
-			selected,
+			branchSha256,
 			f.env,
 			f.actions,
 		);
-	assert.doesNotThrow(() => verify());
+	assert.deepEqual(verify(), {
+		sourceSha: sha,
+		mainSha: main,
+		sourceArtifactAttempt: "2",
+	});
 	assert.throws(
-		() => verify({ ...source, sourceSha: main }),
+		() => verify("b".repeat(64)),
 		/PREVIEW_RECOVERY_FAILED_WRITER_INVALID/u,
 	);
+	f.replies.set(`compare/${sha}...${main}`, { status: "diverged" });
+	assert.throws(() => verify(), /MIRROR_RUN_SOURCE_NOT_ON_MAIN/u);
+	f.replies.set(`compare/${sha}...${main}`, { status: "ahead" });
 	for (const [object, field, invalid] of [
 		[failed, "conclusion", "success"],
 		[latest, "status", "in_progress"],
@@ -1908,6 +1916,17 @@ test("a disposable Prepare artifact may be replaced by a later failed attempt of
 		assert.throws(() => verify(), /PREVIEW_RECOVERY_FAILED_WRITER_INVALID/u);
 		object[field] = saved;
 	}
+
+	const partial = { ...latest, run_attempt: 3, run_started_at: at(19) };
+	f.replies.set(path, partial);
+	f.replies.set(path + "/attempts/3", partial);
+	f.replies.set(
+		path + "/attempts/3/jobs?per_page=100",
+		f.jobs([{ ...prepare, run_attempt: 3 }]),
+	);
+	assert.equal(verify().sourceArtifactAttempt, "2");
+	latest.conclusion = "success";
+	assert.throws(() => verify(), /PREVIEW_RECOVERY_FAILED_WRITER_INVALID/u);
 });
 
 test("installed p1 release restores only the selected successful deploy attempt and its ten digests", async (t) => {

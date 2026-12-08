@@ -90,7 +90,7 @@ export function admitPreviewRecovery(
 	const creator = /^([1-9]\d{0,15})\/([1-9]\d{0,8})$/u.exec(meta.annotations[annotation("created-attempt")] ?? "");
 	assert(creator && (BigInt(creator[1]!) < BigInt(failed.runId) ||
 		(creator[1] === failed.runId && BigInt(creator[2]!) <= BigInt(failed.attempt))) && BigInt(failed.runId) < BigInt(writer.runId), invalid);
-	verifyFailedSource(failed, selected, { branchSha256, sourceSha: source.sourceSha }, env);
+	const failedSource = verifyFailedSource(failed, selected, branchSha256, env);
 
 	const list = (path: string, kind: string) => {
 		const value = read(path);
@@ -102,10 +102,15 @@ export function admitPreviewRecovery(
 	};
 	const plan = field("plannedObjects");
 	for (const entry of plan ? plan.split("\n") : []) {
-		const [resource, name, extra] = entry.split(" ");
-		assert(resource && name && !extra, invalid);
+		const [resource, name, ...extra] = entry.split(" ");
+		assert(resource && name && !extra.length, invalid);
 		previewClusterObject(resource, name, namespace, "agent-infra");
 		assert(kube(["get", resource, name, "--ignore-not-found", "-o", "name"]).trim() === "", occupied);
+	}
+	for (const kind of ["role", "rolebinding"]) {
+		for (const name of ["agent-infra-worker", "agent-infra-operations"]) {
+			assert(kube(["get", kind, name, "-n", namespace, "--ignore-not-found", "-o", "name"]).trim() === "", occupied);
+		}
 	}
 	for (const [api, group] of [
 		["/api/v1", { pods: "Pod", services: "Service", persistentvolumeclaims: "PersistentVolumeClaim", resourcequotas: "ResourceQuota" }],
@@ -139,7 +144,7 @@ export function admitPreviewRecovery(
 		...writer, slot: selected, executor: env.GITHUB_SHA, privateSha: env.PREVIEW_PRIVATE_SHA,
 		sourceSha: source.sourceSha, branchSha256, namespace, ...target,
 		namespaceResourceVersion: meta.resourceVersion as string, clusterUid: system.metadata.uid as string,
-		installationId: installation.installationId as string, materialSha256, failedWriter: failed,
+		installationId: installation.installationId as string, materialSha256, failedWriter: { ...failed, ...failedSource },
 		materialSecretUid: install.metadata.uid as string, materialSecretResourceVersion: install.metadata.resourceVersion as string,
 	};
 }

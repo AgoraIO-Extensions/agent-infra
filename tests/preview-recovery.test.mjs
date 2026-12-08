@@ -1,11 +1,22 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { fencePreviewNamespace } from "../deploy/ack/preview-namespace-fence.ts";
 import { admitPreviewRecovery } from "../deploy/ack/preview-recovery.ts";
 import { previewRecoveryBinding } from "../deploy/ack/preview-recovery-input.ts";
+import { writeNetworkPolicyEvidence } from "./support/networkpolicy-evidence.mjs";
 
 const encode = (value) => Buffer.from(value).toString("base64");
 const namespace = "agent-infra-preview-p2";
@@ -153,6 +164,7 @@ function fixture(t) {
 		],
 	]);
 	const listKinds = {
+		secrets: "Secret",
 		pods: "Pod",
 		services: "Service",
 		persistentvolumeclaims: "PersistentVolumeClaim",
@@ -188,12 +200,19 @@ function fixture(t) {
 					items: [],
 				});
 		}
+		const named = replies.get(`${args[1]}/${args[2]}`);
+		if (named instanceof Error) throw named;
+		if (named) return named;
 		if (args.includes("--ignore-not-found")) return "";
 		throw new Error("Unexpected read");
 	};
 	const run = (verify = () => {}) =>
 		admitPreviewRecovery({ id: "p2", laneRoot }, env, kube, verify);
 	return {
+		laneRoot,
+		inputs,
+		currentNamespace,
+		listKinds,
 		calls,
 		run,
 		replies,
@@ -209,14 +228,23 @@ function fixture(t) {
 test("recovery admits the original failed first install using read-only scope and the protected source", (t) => {
 	const f = fixture(t);
 	const original = structuredClone(f.marker);
-	const receipt = f.run((writer, slot, source) => {
+	const historical = {
+		sourceSha: "d".repeat(40),
+		mainSha: "f".repeat(40),
+		sourceArtifactAttempt: "4",
+	};
+	const receipt = f.run((writer, slot, branchSha256) => {
 		assert.deepEqual(writer, { runId: "981", attempt: "3" });
 		assert.equal(slot, "p2");
-		assert.deepEqual(source, {
-			branchSha256: f.binding.branchSha256,
-			sourceSha: "a".repeat(40),
-		});
+		assert.equal(branchSha256, f.binding.branchSha256);
+		return historical;
 	});
+	assert.deepEqual(receipt.failedWriter, {
+		runId: "981",
+		attempt: "3",
+		...historical,
+	});
+	assert.equal(receipt.sourceSha, "a".repeat(40));
 	assert.equal(receipt.executor, f.env.GITHUB_SHA);
 	assert.equal(receipt.privateSha, f.env.PREVIEW_PRIVATE_SHA);
 	assert.equal(receipt.namespaceUid, namespaceUid);
@@ -232,6 +260,30 @@ test("recovery admits the original failed first install using read-only scope an
 		),
 	);
 	assert.deepEqual(f.marker, original);
+});
+
+test("recovery rejects malformed planned lines and occupied or unreadable named workload RBAC", (t) => {
+	const badPlan = fixture(t);
+	badPlan.marker.data.plannedObjects = encode(
+		`${plan}  unexpected-extra-field`,
+	);
+	assert.throws(() => badPlan.run(), /PREVIEW_RECOVERY_TARGET_INVALID/u);
+	for (const kind of ["role", "rolebinding"]) {
+		for (const name of ["agent-infra-worker", "agent-infra-operations"]) {
+			for (const reply of [`${kind}/${name}`, new Error("forbidden")]) {
+				const f = fixture(t);
+				f.replies.set(`${kind}/${name}`, reply);
+				assert.throws(() => f.run(), /PREVIEW_RECOVERY_OCCUPIED|forbidden/u);
+				assert(
+					f.calls.some(
+						(args) =>
+							args.slice(0, 5).join(" ") ===
+							`get ${kind} ${name} -n ${namespace}`,
+					),
+				);
+			}
+		}
+	}
 });
 
 test("recovery recheck refuses a proven target after marker or occupancy drift", (t) => {
@@ -402,4 +454,333 @@ test("recovery refuses an occupied slot, stale target, foreign bindings and unre
 		/PREVIEW_/u,
 	);
 	assert(active.calls.every(([name]) => ["get", "auth"].includes(name)));
+});
+
+test("the real preview CLI rechecks recovery before the original first write and reports both outcomes", async (t) => {
+	const f = fixture(t);
+	const writerPath = fileURLToPath(
+		new URL("../deploy/ack/preview-deploy.ts", import.meta.url),
+	);
+	const support = new URL("./support/preview-recovery-cli.mjs", import.meta.url)
+		.href;
+	const { env, inputs, laneRoot, marker, currentNamespace, listKinds } = f;
+	currentNamespace.metadata.creationTimestamp = "2026-01-01T00:00:00Z";
+	const prefix = "registry.example/project/preview-source";
+	const lane = JSON.parse(
+		readFileSync(join(laneRoot, "environments/p2/lane.json")),
+	);
+	lane.productionHosts = [];
+	Object.assign(lane.images, {
+		pullPrefix: prefix,
+		releasePullPrefix: prefix + "/preview/p2",
+	});
+	const rbac = "rbac.authorization.k8s.io/v1";
+	const deployer = {
+		apiVersion: rbac,
+		kind: "RoleBinding",
+		metadata: { namespace, name: namespace + "-deployer" },
+		roleRef: {
+			apiGroup: "rbac.authorization.k8s.io",
+			kind: "ClusterRole",
+			name: namespace + "-deployer",
+		},
+		subjects: [
+			{ apiGroup: "rbac.authorization.k8s.io", kind: "User", name: principal },
+		],
+	};
+	const statusAccess = [
+		{ apiVersion: rbac, kind: "Role", metadata: { namespace, name: mark } },
+		{
+			...deployer,
+			metadata: { namespace, name: mark },
+			roleRef: { ...deployer.roleRef, kind: "Role", name: mark },
+		},
+	]
+		.map((row) => JSON.stringify(row))
+		.join("\n---\n");
+	const {
+		env: { ACK_NETWORKPOLICY_EVIDENCE_FILE: evidence },
+	} = await writeNetworkPolicyEvidence(laneRoot, {
+		namespace,
+		namespaceUid,
+		kubeSystemNamespaceUid: clusterUid,
+	});
+	const enc = (value) =>
+		Buffer.from(
+			typeof value === "string" ? value : JSON.stringify(value),
+		).toString("base64");
+	const contents = gzipSync(
+		JSON.stringify(
+			Object.fromEntries(
+				Object.entries({
+					"values-p2.yaml": "{}",
+					"values-generic-chart-p2.yaml": "{}",
+					"environments/p2/lane.json": lane,
+					"environments/p2/certificate.json": {
+						publicOrigin: "https://p2.example.test",
+						ingress: { host: "p2.example.test" },
+					},
+					"environments/p2/deploy-access.yaml": deployer,
+					"environments/p2/status-access.yaml": statusAccess,
+					".secrets/p2/secrets.json": {},
+					".secrets/p2/material/installation.json": f.material,
+					".secrets/p2/evidence.json": readFileSync(evidence, "utf8"),
+				}).map(([key, value]) => [key, enc(value)]),
+			),
+		),
+	);
+	const digest = (value) => createHash("sha256").update(value).digest("hex");
+	const historicMain = "f".repeat(40);
+	const historicSource = "d".repeat(40);
+	const workflow = ".github/workflows/deploy-preview.yml";
+	const run = {
+		id: 981,
+		run_attempt: 3,
+		workflow_id: 123,
+		path: workflow,
+		head_sha: historicMain,
+		head_branch: "main",
+		event: "workflow_dispatch",
+		display_title: "deploy-preview | p2 | deploy",
+		repository: { full_name: repository },
+		head_repository: { full_name: repository },
+		status: "completed",
+		conclusion: "failure",
+		run_started_at: "2026-01-01T00:00:00Z",
+	};
+	const job = (name, step, conclusion, id) => ({
+		id,
+		run_id: 981,
+		run_attempt: 3,
+		head_sha: historicMain,
+		name,
+		status: "completed",
+		conclusion,
+		started_at: "2026-01-01T00:01:00Z",
+		completed_at: "2026-01-01T00:02:00Z",
+		steps: [{ name: step, status: "completed", conclusion }],
+	});
+	writeFileSync(
+		join(laneRoot, "preview-parent-source.json"),
+		JSON.stringify({
+			mainSha: historicMain,
+			sourceSha: historicSource,
+			branchSha256: f.binding.branchSha256,
+			slot: "p2",
+			previewSlot: "p2",
+			parentRunId: 981,
+			parentAttempt: 3,
+		}),
+	);
+	execFileSync("zip", ["-q", "receipt.zip", "preview-parent-source.json"], {
+		cwd: laneRoot,
+	});
+	const zip = readFileSync(join(laneRoot, "receipt.zip"));
+	const github = {
+		"actions/workflows/deploy-preview.yml": {
+			id: 123,
+			name: "Deploy preview",
+			path: workflow,
+		},
+		"actions/runs/981": run,
+		"actions/runs/981/attempts/3": run,
+		"actions/runs/981/attempts/3/jobs?per_page=100": [
+			{
+				total_count: 2,
+				jobs: [
+					job("prepare", "Upload resolved preview release", "success", 1),
+					job("write / apply", "Apply preview command", "failure", 2),
+				],
+			},
+		],
+		"actions/runs/981/artifacts?per_page=100": [
+			{
+				total_count: 1,
+				artifacts: [
+					{
+						id: 321,
+						name: "preview-parent-source-3",
+						expired: false,
+						size_in_bytes: zip.length,
+						digest: "sha256:" + digest(zip),
+					},
+				],
+			},
+		],
+		"actions/artifacts/321/zip": zip.toString("base64"),
+		[`compare/${historicMain}...${env.GITHUB_SHA}`]: { status: "ahead" },
+		[`compare/${historicSource}...${historicMain}`]: { status: "ahead" },
+	};
+	for (const [mode, error, reads] of [
+		["ordinary", "PREVIEW_SLOT_HISTORY_INVALID", 0],
+		["occupied", "PREVIEW_RECOVERY_OCCUPIED", 1],
+		["late-marker", "PREVIEW_RECOVERY_TARGET_INVALID", 1],
+		["late-pvc", "PREVIEW_RECOVERY_OCCUPIED", 2],
+		["normal", "", 2],
+		["lost-committed", "", 2],
+		["lost-unreadable", "PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN", 2],
+		["lost-mismatch", "PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN", 2],
+	]) {
+		const params = { ...inputs };
+		if (mode === "ordinary") delete params.recovery_target;
+		writeFileSync(env.GITHUB_EVENT_PATH, JSON.stringify({ inputs: params }));
+		const control = "agent-infra-preview-control";
+		const input = {
+			type: "Opaque",
+			metadata: {
+				namespace: control,
+				name: "p2-deploy-input",
+				resourceVersion: "1",
+			},
+			data: {
+				"inputs.gz": contents.toString("base64"),
+				"binding.json": enc({
+					slot: "p2",
+					run: env.GITHUB_RUN_ID,
+					attempt: env.GITHUB_RUN_ATTEMPT,
+					commit: env.PREVIEW_PRIVATE_SHA,
+					sha256: digest(contents),
+					recovery: previewRecoveryBinding(params, env.GITHUB_SHA),
+				}),
+			},
+		};
+		const file = join(laneRoot, mode + ".json");
+		writeFileSync(
+			file,
+			JSON.stringify({
+				live: currentNamespace,
+				marker,
+				installation: f.replies.get(`/api/v1/namespaces/${namespace}/secrets`)
+					.items[1],
+				input,
+				github,
+				mode,
+				listKinds,
+				clusterUid,
+				principal,
+				branch: inputs.branch,
+				candidate: inputs.source_sha,
+			}),
+		);
+		const hook = join(laneRoot, mode + ".mjs");
+		writeFileSync(
+			hook,
+			`import { installPreviewRecoveryFixture } from ${JSON.stringify(support)}; installPreviewRecoveryFixture(${JSON.stringify(file)});`,
+		);
+		const run = spawnSync(process.execPath, ["--import", hook, writerPath], {
+			encoding: "utf8",
+			env: {
+				...process.env,
+				...env,
+				RUNNER_TEMP: laneRoot,
+				KUBERNETES_OIDC_AUDIENCE: "fixture",
+				GITHUB_STEP_SUMMARY: file + ".summary",
+				PREVIEW_RELEASE: enc({
+					source: {
+						repository,
+						sha: inputs.source_sha,
+						branchSha256: f.binding.branchSha256,
+						previewSlot: "p2",
+					},
+				}),
+			},
+		});
+		const trace = readFileSync(file + ".trace", "utf8")
+			.trim()
+			.split("\n")
+			.map((row) => JSON.parse(row));
+		assert.ifError(run.error);
+		assert.equal(
+			run.stderr.trim(),
+			error,
+			mode + " " + JSON.stringify(trace.slice(-7)),
+		);
+		assert.equal(run.status, error ? 1 : 0, mode);
+		assert.equal(
+			trace.filter((row) => row.github?.endsWith("/zip")).length,
+			reads,
+			mode,
+		);
+		const writes = trace.filter(
+			(row) =>
+				["apply", "patch"].includes(row.operation) ||
+				(row.operation === "create" && row.kind !== "--dry-run=client"),
+		);
+		const hold = trace.findIndex((row) => row.fence === "hold");
+		const receipts = run.stdout
+			.trim()
+			.split("\n")
+			.map((row) => JSON.parse(row));
+		assert.equal(receipts.at(-1).passed, !error, mode);
+		assert.deepEqual(
+			readFileSync(file + ".summary", "utf8")
+				.trim()
+				.split("\n")
+				.map((row) => JSON.parse(row)),
+			receipts,
+		);
+		if (mode === "ordinary" || reads < 2 || mode === "late-pvc") {
+			assert.deepEqual(
+				writes,
+				mode === "ordinary"
+					? [{ operation: "create", kind: "-n", name: namespace + "-logs" }]
+					: [],
+				mode,
+			);
+			assert.equal(hold, -1, mode);
+			if (mode !== "ordinary")
+				assert.equal(receipts[0].outcome, "not-admitted", mode);
+			continue;
+		}
+		assert.equal(receipts[0].kind, "preview-recovery-admission", mode);
+		assert.equal(receipts[0].outcome, "admitted", mode);
+		assert.equal(receipts[0].sourceSha, inputs.source_sha, mode);
+		assert.deepEqual(
+			receipts[0].failedWriter,
+			{
+				runId: "981",
+				attempt: "3",
+				sourceSha: historicSource,
+				mainSha: historicMain,
+				sourceArtifactAttempt: "3",
+			},
+			mode,
+		);
+		assert.deepEqual(
+			trace[hold],
+			{ fence: "hold", uid: namespaceUid, version: "999" },
+			mode,
+		);
+		assert.equal(trace.filter((row) => row.fence === "hold").length, 1, mode);
+		if (mode.startsWith("lost-")) {
+			assert.deepEqual(
+				trace[hold + 1],
+				{ operation: "get", kind: "namespace", name: namespace },
+				mode,
+			);
+		}
+		if (error) {
+			assert.deepEqual(
+				writes,
+				[{ operation: "patch", kind: "namespace", name: namespace }],
+				mode,
+			);
+			assert.equal(trace.length, hold + 2, mode);
+		} else {
+			assert.deepEqual(
+				writes.map((row) => row.operation),
+				["patch", "apply", "apply", "patch", "create"],
+				mode,
+			);
+			const helm = trace.find((row) => row.helm);
+			assert.deepEqual(
+				helm.helm,
+				{ namespaceUid, markerUid, resourceVersion: "123" },
+				mode,
+			);
+			assert.deepEqual(helm.marker, marker.data, mode);
+			assert.equal(receipts.at(-1).sourceSha, inputs.source_sha, mode);
+			assert.equal(receipts.at(-1).revision, 1, mode);
+		}
+	}
 });

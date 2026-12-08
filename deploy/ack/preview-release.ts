@@ -414,7 +414,7 @@ function bootstrapSource(run: Run, definition: Workflow, env: NodeJS.ProcessEnv,
 		"PREVIEW_PARENT_SOURCE_INVALID");
 	assert(source.slot === slot && matchesInstalledPreviewSlot(source.previewSlot, slot) && source.parentRunId === run.id && source.parentAttempt === producer && source.mainSha === run.head_sha &&
 		typeof source.branchSha256 === "string" && /^[0-9a-f]{64}$/u.test(source.branchSha256), "PREVIEW_PARENT_SOURCE_INVALID");
-	return { branchSha256: source.branchSha256, sourceSha: source.sourceSha };
+	return { branchSha256: source.branchSha256, sourceSha: source.sourceSha, producer };
 }
 
 // The first Helm revision may be missing when Apply failed. Prepare already uploaded the bound branch.
@@ -429,7 +429,7 @@ export function bootstrapBranchHash(runId: string, attempt: string, env: NodeJS.
 export function verifyFailedPreviewInstallSource(
 	failed: { runId: string; attempt: string },
 	slot: PreviewSlot,
-	source: { branchSha256: string; sourceSha: string },
+	branchSha256: string,
 	env: NodeJS.ProcessEnv,
 	actions = github(env),
 ) {
@@ -452,7 +452,14 @@ export function verifyFailedPreviewInstallSource(
 	assert(trusted(producingAttempt, definition) && producingAttempt.id === latest.id && producingAttempt.head_sha === latest.head_sha &&
 		producingAttempt.run_attempt === latest.run_attempt && producingAttempt.status === "completed" && producingAttempt.conclusion === "failure", invalid);
 	const recorded = bootstrapSource(producingAttempt, definition, env, actions, slot);
-	assert(recorded.branchSha256 === source.branchSha256 && recorded.sourceSha === source.sourceSha, invalid);
+	assert(recorded.branchSha256 === branchSha256 && typeof recorded.sourceSha === "string" && sha40.test(recorded.sourceSha), invalid);
+	if (recorded.producer !== producingAttempt.run_attempt) {
+		const producer: Run = actions.api(`${path}/attempts/${recorded.producer}`);
+		assert(trusted(producer, definition) && producer.id === run.id && producer.head_sha === run.head_sha &&
+			producer.run_attempt === recorded.producer && producer.status === "completed" && producer.conclusion === "failure", invalid);
+	}
+	if (recorded.sourceSha !== run.head_sha) assertSourceOnMain(actions.api(`compare/${recorded.sourceSha}...${run.head_sha}`));
+	return { sourceSha: recorded.sourceSha, mainSha: run.head_sha, sourceArtifactAttempt: String(recorded.producer) };
 }
 
 export function readDestroyTarget(env: NodeJS.ProcessEnv, actions = github(env), slot: PreviewSlot = "p1") {
