@@ -15,10 +15,12 @@ import { planFromRun, targetReference, validatePublicationRun } from "../release
 import { isolatedAckMirrorPrefix } from "./active-codex-trial.ts";
 import { configurationMount, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
+import { githubAssemblyEvidence } from "./isolated-publication-plan.ts";
+import type { RecoveryPreparationProof } from "./isolated-recovery-adoption.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
 
 import {
-	candidateReceiptName, recoveryAdoptionAttemptKey, assertRecoveryCandidateVacant, claimRecoveryCandidate, publishRecoveryCandidate, RecoveryCandidateError, recoveryPublication,
+	candidateReceiptName, assertRecoveryCandidateVacant, claimRecoveryCandidate, publishRecoveryCandidate, RecoveryCandidateError, recoveryPublication,
 	type RecoveryQualificationIntent,
 } from "./isolated-recovery-candidate.ts";
 
@@ -111,6 +113,56 @@ function command(file: string, args: string[], options: {
 		encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 32 * 1024 * 1024,
 		...options, timeout: options.timeout ?? 90_000,
 	});
+}
+
+export function renderRecoveryPreparation(kube: (args: string[]) => string, values: string, run: typeof command = command) {
+	const kubeVersion = JSON.parse(kube(["version", "-o", "json"])).serverVersion?.gitVersion;
+	requireValue(typeof kubeVersion === "string" && /^v\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(kubeVersion),
+		"ADOPTION_SERVER_VERSION_INVALID");
+	return run("helm", [
+		"template", release, join(root, "deploy/ack/chart"), "--namespace", namespace,
+		"--kube-version", kubeVersion, "--is-upgrade", "--no-hooks", "-f", "-",
+	], { input: values, timeout: 90_000 });
+}
+
+export async function verifyRecoveryPreparationRun(proof: RecoveryPreparationProof, env: NodeJS.ProcessEnv,
+	read = githubAssemblyEvidence(env.GH_TOKEN)) {
+	try {
+		const id = Number(proof.run);
+		const attempt = Number(proof.attempt);
+		requireValue(Number.isSafeInteger(id) && id > 0 && Number.isSafeInteger(attempt) && attempt > 0 &&
+			numberPattern.test(proof.run) && numberPattern.test(proof.attempt) && proof.run !== env.GITHUB_RUN_ID,
+			"ADOPTION_PREPARATION_UNVERIFIED");
+		const path = `actions/runs/${id}/attempts/${attempt}`;
+		const run = JSON.parse(await read(path));
+		const sameRepo = (repo: RecordValue) => repo?.full_name === repository &&
+			Number.isSafeInteger(repo.id) && String(repo.id) === env.GITHUB_REPOSITORY_ID &&
+			Number.isSafeInteger(repo.owner?.id) && String(repo.owner.id) === env.GITHUB_REPOSITORY_OWNER_ID;
+		const completed = (record: RecordValue) => record?.status === "completed" &&
+			["success", "failure", "cancelled", "timed_out"].includes(record.conclusion);
+		requireValue(run.id === id && run.run_attempt === attempt && run.path === ".github/workflows/maintain-ack-4405.yml" &&
+			run.event === "workflow_dispatch" && run.head_branch === "main" && run.head_sha === proof.executorSource &&
+			run.display_title === "workflow_dispatch | maintain-ack-4405 | plan-codex-recovery" &&
+			sameRepo(run.repository) && sameRepo(run.head_repository) && completed(run), "ADOPTION_PREPARATION_UNVERIFIED");
+		const jobs = JSON.parse(await read(path + "/jobs"));
+		requireValue(jobs.total_count === 1 && jobs.jobs?.length === 1, "ADOPTION_PREPARATION_UNVERIFIED");
+		const [job] = jobs.jobs;
+		requireValue(Number.isSafeInteger(job.id) && job.id > 0 && job.name === "maintain" && job.run_id === id &&
+			job.run_attempt === attempt && job.head_sha === run.head_sha && completed(job) &&
+			job.steps?.filter((step: RecordValue) => step.name === "Download trusted executor code" && step.conclusion === "success").length === 1 &&
+			job.steps?.filter((step: RecordValue) => step.name === "Maintain original ACK installation" && completed(step)).length === 1,
+			"ADOPTION_PREPARATION_UNVERIFIED");
+		const log = await read(`actions/jobs/${job.id}/logs`, "log");
+		const receipts = log.split(/\r?\n/u).flatMap(line => {
+			const match = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z (\{.*\})$/u.exec(line);
+			if (!match?.[1]?.includes(proof.kind)) return [];
+			const record = JSON.parse(match[1]);
+			return record.kind === proof.kind ? [record] : [];
+		});
+		requireValue(receipts.length === 1 && isDeepStrictEqual(receipts[0], proof), "ADOPTION_PREPARATION_UNVERIFIED");
+	} catch {
+		throw new MaintenanceError("ACK_4405_ADOPTION_PREPARATION_UNVERIFIED");
+	}
 }
 
 function documents(manifest: string): RecordValue[] {
@@ -464,6 +516,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			report.stdout(JSON.stringify(await originalCodexRecoveryStatus({
 				request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
 				approvedIntent: inputs.recoveryQualificationIntent, officialCandidateDigest,
+				verifyPreparation: proof => verifyRecoveryPreparationRun(proof, env),
 				observeSuccessor: () => {
 					const successorState = readHelmSuccessor(kube, 30);
 					return { successorState, installed: successorState === "present" ? readStoredRevision(get, 31) : undefined };
@@ -591,6 +644,10 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 							"--post-renderer-args", "assert-rendered", "--post-renderer-args", expectedHash!,
 						]),
 					], { input: values, timeout: dryRun ? 90_000 : 630_000 })),
+					render: values => renderRecoveryPreparation(kube, values, run),
+					preparationRun: operation,
+					reportPreparation: proof => report.stdout(JSON.stringify(proof)),
+					verifyPreparation: proof => verifyRecoveryPreparationRun(proof, env),
 					verifyTransition: (renderedManifest, image) => {
 						assertCodexTrialNetworkScope({
 							namespace, source: target.sourceCommit, target, bootstrap: target, image, liveTrialImage: initial.codexImage.source,
@@ -599,12 +656,12 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 						});
 					},
 					beforeWrite: () => void assertSuccessorNotFound(assertCurrent(initial)),
-					claim: (current, bytes) => {
+					claim: (current, bytes, key) => {
 						const patch = privateFile("adoption-claim.json", JSON.stringify([
 							{ op: "test", path: "/metadata/uid", value: current.metadata.uid },
 							{ op: "test", path: "/metadata/resourceVersion", value: current.metadata.resourceVersion },
 							{ op: "test", path: "/data", value: current.data },
-							{ op: "add", path: `/data/${recoveryAdoptionAttemptKey}`, value: bytes },
+							{ op: "add", path: `/data/${key}`, value: bytes },
 						]));
 						kube(["patch", "secret", candidateReceiptName, "--type=json", "--patch-file", patch, "-o", "name"]);
 					},
