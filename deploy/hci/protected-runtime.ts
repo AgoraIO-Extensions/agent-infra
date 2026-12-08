@@ -112,6 +112,11 @@ async function fileObject(name: string) {
 	);
 }
 
+export function requireSupplierWriteChartBinding(): void {
+	// The first production write needs the reviewed 0.2.8 release receipt and exact source binding.
+	throw new Error("SUPPLIER_CHART_SOURCE_NOT_BOUND");
+}
+
 export async function openProtectedSupplierRuntime(
 	input: Dispatch,
 	command: Operation,
@@ -126,12 +131,12 @@ export async function openProtectedSupplierRuntime(
 			env,
 		);
 	const binding = await authorize();
-	const candidate = await loadApprovedSupplierCandidate(input);
 	const isReadOnly = command === "status" || command === "verify";
 	let activeReservation: string | undefined;
 
 	async function requireWindow() {
 		requireProtected(!isReadOnly, "SUPPLIER_WRITE_NOT_AUTHORIZED");
+		requireSupplierWriteChartBinding();
 		const current = await authorize();
 		verifySupplierAuthorizationUnchanged(binding, current);
 		const reservation = await readSupplierWindow(
@@ -221,7 +226,7 @@ export async function openProtectedSupplierRuntime(
 				"CANDIDATE_REJECTED",
 			);
 			await authorize();
-			return candidate;
+			return loadApprovedSupplierCandidate(input);
 		},
 		async readSite() {
 			const reservation = await requireWindow();
@@ -270,7 +275,7 @@ export async function openProtectedSupplierRuntime(
 			);
 			return fields as ClosedFailure;
 		},
-		async prepare() {
+		async prepare(candidate) {
 			const reservation = await requireWindow();
 			requireProtected(
 				!(await journal.read(input.candidateDigest)),

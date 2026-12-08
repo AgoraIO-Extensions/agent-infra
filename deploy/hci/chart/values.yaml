@@ -1,0 +1,247 @@
+nameOverride: ""
+fullnameOverride: ""
+
+global:
+  publicScheme: https
+  domainSuffix: sh3.agoralab.co
+  # hub.agoralab.co/server/eep/* images pull without a secret in the
+  # sh3-static-spaces-prod namespace on shanghai3s-bgp. Keep this knob for
+  # namespaces that still need one.
+  imagePullSecrets: []
+  # Optional. The precedent releases in sh3-static-spaces-prod schedule without
+  # a node selector; set e.g.
+  #   topology.agoralab.co/cluster: shanghai3s-bgp
+  # only after confirming the label exists in a provisioned namespace.
+  nodeSelector: {}
+
+appImage:
+  repository: hub.agoralab.co/server/eep/agents-anywhere
+  tag: "2.2.0-aa12e7a"
+  pullPolicy: IfNotPresent
+
+# Two replicas behind one Service: RollingUpdate replaces one pod at a time
+# and never drops below one Ready pod, so upgrades and node drains do not
+# interrupt the API. The migration initContainer is idempotent and serialized
+# by the PostgreSQL advisory lock, so it is safe for same-schema releases. A
+# release that bumps the schema revision must still stop every old writer
+# before migrating: render that upgrade with `--set updateStrategy=Recreate`
+# (see docs/deploy.md "Zero-downtime upgrades").
+replicaCount: 2
+updateStrategy: RollingUpdate
+rollingUpdate:
+  maxSurge: 1
+  maxUnavailable: 0
+
+adapter:
+  enabled: false
+  # Use the reviewed provider image (repository@sha256:digest).
+  image: ""
+  # Contains accounts.json and all referenced grant and Worker token files.
+  accountsSecret: ""
+  # Dedicated persistent claim for the single SQLite writer.
+  operationClaim: ""
+
+server:
+  port: 8000
+  workers: 1
+  eventWorkers: 2
+  # Empty derives https://<ingress host>.
+  publicOrigin: ""
+  filesBackend: local
+  filesLocalRoot: /data/agent-server.files
+  # Bounds the time the migration initContainer waits for the PostgreSQL
+  # advisory lock (0x414147454E545332).
+  migrationLockTimeout: 120
+  dbPoolSize: 10
+  dbMaxOverflow: 20
+  dbPoolTimeout: 30
+  dbPoolRecycle: 1800
+  redisConnectTimeout: 5
+  timelineRevisionLeaseSize: 4096
+  # 900 s matches the upstream default. Shorten to reduce the window in which
+  # a pod log reader can claim the first admin account.
+  setupTokenTtl: 900
+  # 2.1.0 keeps admin usage statistics in `usage_events`; 400 days matches the
+  # upstream default. Set 0 to keep events forever. Ignored by 2.0.x.
+  usageRetentionDays: 400
+  s3:
+    endpoint: ""
+    bucket: ""
+    region: ""
+    prefix: ""
+    virtualHostStyle: true
+  extraEnv: []
+
+secrets:
+  # Required. HMAC key for access tokens, connector tokens and WS tickets.
+  # Must stay stable across restarts; rotating it invalidates all sessions.
+  serverSecret: ""
+  # Required. Used for the in-cluster PostgreSQL bootstrap and the Server DSN.
+  postgresPassword: ""
+  # Required. Used for the in-cluster Redis AUTH and the Server URL.
+  redisPassword: ""
+  s3AccessKey: ""
+  s3SecretKey: ""
+
+ingress:
+  enabled: true
+  className: kong
+  annotations:
+    # Web console + API + WebSockets share one origin: never buffer responses
+    # or requests on the streaming/ingest paths.
+    konghq.com/response-buffering: "false"
+    konghq.com/request-buffering: "false"
+    # Modern Kong Ingress Controller path (inert on older controllers).
+    konghq.com/connect-timeout: "60000"
+    konghq.com/read-timeout: "600000"
+    konghq.com/write-timeout: "60000"
+  # Empty defaults to agents-anywhere.<global.domainSuffix>.
+  host: ""
+  tlsSecretName: ""
+  clusterIssuer: letsencrypt-prod
+
+hciAuth:
+  # Company OAuth (HCI) gate for the Web console entry. When enabled, the main
+  # Ingress carries the HCI key-auth plugin so anonymous browser requests are
+  # redirected to company SSO. Machine clients must not be redirected, so the
+  # API/WebSocket path prefixes below are served by a plugin-free Ingress with
+  # native Agents Anywhere auth.
+  enabled: false
+  # KongPlugin name; empty means <fullname>-hci-auth.
+  pluginName: ""
+  # HCI anonymous consumer configured by the company gateway.
+  hciAnonymousConsumer: agora-hciauth-v1
+  # Path prefixes that keep native auth (desktop/mobile/Connector/CLI/WS).
+  exemptPaths:
+    - /api/v2/
+
+# Legacy KongIngress override. The shanghai3s-bgp Kong Ingress Controller is
+# the legacy generation where Service-level timeouts are only honoured through
+# a KongIngress + konghq.com/override; keeping both paths is harmless.
+kongIngress:
+  enabled: true
+  connectTimeout: 60000
+  readTimeout: 600000
+  writeTimeout: 60000
+
+service:
+  type: ClusterIP
+  port: 8000
+  annotations: {}
+
+persistence:
+  data:
+    size: 20Gi
+    # ReadWriteMany (CephFS): every API replica mounts the same attachments
+    # volume. RBD is ReadWriteOnce and would wedge a multi-node rollout.
+    storageClass: rook-ceph-fs
+    accessModes:
+      - ReadWriteMany
+    # Set to reuse a pre-created claim (for example a migrated volume) and
+    # skip the chart-managed PVC.
+    existingClaim: ""
+
+postgresql:
+  enabled: true
+  image:
+    repository: hub.agoralab.co/server/eep/agents-anywhere-postgres
+    tag: "17-alpine"
+    pullPolicy: IfNotPresent
+  database: agents_anywhere
+  username: agents_anywhere
+  persistence:
+    size: 20Gi
+    storageClass: ""
+  # The database grew past 12GB and the 2.1.0 usage/dashboard queries plus the
+  # session inventory need more than the old 1Gi limit: backends were killed by
+  # signal 9 and every crash triggered a full recovery, which surfaced as 500s in
+  # the web console. The 4Gi cgroup then sat at 99.98% of its limit for weeks
+  # (RSS ~150MiB, the rest reclaimable page cache), so the production override
+  # runs 6Gi / 2 CPU since 2026-11-27. That is the most the namespace quota
+  # allows without blocking the api surge pod: memory requests are what the
+  # quota counts, and 8Gi lands the namespace at 29568Mi of 32Gi.
+  resources:
+    requests:
+      cpu: "2"
+      memory: 4Gi
+      ephemeral-storage: 500Mi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+      ephemeral-storage: 500Mi
+
+redis:
+  enabled: true
+  image:
+    repository: hub.agoralab.co/server/eep/agents-anywhere-redis
+    tag: "8-alpine"
+    pullPolicy: IfNotPresent
+  # The timeline write buffer lives in Redis: one oversized session buffer
+  # (HGETALL of a multi-hundred-MB hash) pushed the 512Mi container over its
+  # cgroup limit on 2026-11-04 and Redis was OOMKilled, which drops connector
+  # presence for up to the presence TTL and surfaces connector RPC routing
+  # failures. 2Gi limit + 512mb maxmemory leaves room for the output buffer and
+  # fragmentation while keeping the dataset capped.
+  maxmemory: 512mb
+  persistence:
+    size: 2Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 250m
+      memory: 2Gi
+      ephemeral-storage: 500Mi
+    limits:
+      cpu: 250m
+      memory: 2Gi
+      ephemeral-storage: 500Mi
+
+# requests == limits: the namespace LimitRange caps limit/request at 1.2 for
+# cpu and memory and at 500Mi for ephemeral-storage on shanghai3s-bgp.
+# The Server was OOMKilled at a 1536Mi limit under normal console traffic
+# (steady-state RSS ~900Mi, request bursts above the limit) and throttled
+# ~8% of CPU periods at a 1 CPU limit. 2 CPU / 2Gi per replica leaves
+# headroom; two replicas still fit the namespace quota.
+resources:
+  requests:
+    cpu: "2"
+    memory: 2Gi
+    ephemeral-storage: 500Mi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+    ephemeral-storage: 500Mi
+
+# Keep the API serving during voluntary disruptions (node drain, cluster
+# maintenance). Requires replicaCount > 1 to be meaningful.
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+lifecycle:
+  # Sleep in preStop so Kong removes the endpoint and in-flight WebSocket
+  # frames drain before the process exits.
+  preStopSleepSeconds: 10
+
+probes:
+  startup:
+    path: /api/v2/health/ready
+    periodSeconds: 5
+    timeoutSeconds: 10
+    failureThreshold: 60
+  readiness:
+    path: /api/v2/health/ready
+    # 5 s so Kong drops a terminating pod's endpoint quickly.
+    periodSeconds: 5
+    timeoutSeconds: 10
+    failureThreshold: 6
+  liveness:
+    path: /api/v2/health/live
+    periodSeconds: 15
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+terminationGracePeriodSeconds: 60
+podLabels: {}
+podAnnotations: {}
+securityContext: {}
