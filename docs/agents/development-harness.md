@@ -130,6 +130,10 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
     （commit 为该 head 的 review，或写明完整 head SHA 的评论；PR-Agent 的不算）时，发现写明 PR 与 head，请负责会话按
     [工作流 Spec §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并) 派独立评审；巡检不派评审。同一 head 只发一次，推送新 head
     后按新 head 再发。检查与评审随 PR 列表的同一次读取取回。带 `--wake` 时，负责会话没在跑回合就按 `state.mjs notify` 的规则排一条不带内容的唤醒。
+  - 当前 head 的必需检查在负责会话最后一次 hook 事件（租约时间；没有租约时为 rollout 的最新写入）之后结束时，发现写明 PR、head、
+    决定结果的检查与结论（通过或未通过），会话不需要为此登记卡点。同一 head 同一结论只发一次；带 `--wake` 时同样为没在跑回合的负责会话
+    排一条唤醒。需要派评审时只发上一条；有 `pr-<n>` 卡点（包括本轮解除的）或等待条件为 `pr:<n>` 的卡点在等这个 PR 时不发，由卡点解除唤醒。
+    检查的结束时间随 PR 列表的同一次读取取回。部署运行只有经卡点（`deployed:` 或 `deploy-<目标>`）才和 Issue 关联，仍按卡点解除唤醒。
 - 本地状态中未解决的卡点（见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
   - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 按 `queue-status.mjs --target` 重新读取，`disk`、`github`
     按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入（accept 不算）成功且没有进行中的写入时标为 resolved。排查超时的提醒
