@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+	appendFileSync,
 	chmodSync,
 	mkdirSync,
 	mkdtempSync,
@@ -23,6 +24,7 @@ import {
 } from "../scripts/dev-agents/hook.mjs";
 import {
 	blockedFindings,
+	checkWakeups,
 	codexQueue,
 	deliver,
 	evaluate,
@@ -31,6 +33,7 @@ import {
 	markTakeover,
 	readIssues,
 	supersededBy,
+	TAKEOVER_GRACE_MINUTES,
 	TAKEOVER_TIMEOUT_MINUTES,
 	takeoverPrompt,
 	takeovers,
@@ -43,13 +46,20 @@ import {
 import {
 	addNotice,
 	codexSessions,
+	LEASE_HOURS,
 	listBlockers,
+	notifyOwner,
 	openBlocker,
+	own,
+	ownerStatus,
+	readLeases,
+	renewLease,
 	sessionBlocked,
 	sessionStatus,
 	takeNotices,
 	updateBlocker,
 	utcNow,
+	withLeases,
 } from "../scripts/dev-agents/state.mjs";
 
 const now = new Date("2026-12-02T12:00:00Z");
@@ -262,7 +272,10 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 	assert.equal(byKey["pr-3"].state, "base");
 	assert.deepEqual(byKey["pr-3"].sessions, [IDLE]);
 	assert.equal(byKey["pr-3"].human, false);
-	assert.match(byKey["pr-3"].text, /落后 main 25 个提交.*24 小时以上没有活动/);
+	assert.match(
+		byKey["pr-3"].text,
+		/落后 main 25 个提交.*2 小时以上没有回合（租约过期）/,
+	);
 	assert.equal(byKey["pr-4"].state, "superseded");
 	assert.match(byKey["pr-4"].text, /已被 #9 替代/);
 	assert.equal(byKey["pr-7"].state, "owner-gone");
@@ -461,6 +474,81 @@ test("a PR whose mergeability is still being computed is not sent again", () =>
 		assert.equal(messages.length, 0);
 	}));
 
+test("only Codex threads are woken, whatever a Kiro session's lease says", () => {
+	const kiro = "sess_kiro-1";
+	const options = {
+		owners: { 105: { session: kiro } },
+		sessionStatus: () => "active",
+		now,
+	};
+	const resolved = {
+		key: "pr-60",
+		status: "resolved",
+		waiting: [105],
+		updatedAt: utcNow(now),
+		conclusion: "PR #60 已合入",
+	};
+	assert.deepEqual(wakeups([resolved], options), []);
+	assert.deepEqual(
+		unclassifiedWakeups([{ key: "human-105", waiting: [105] }], options),
+		[],
+	);
+	const due = {
+		key: "human-105",
+		status: "open",
+		waiting: [105],
+		ask: { who: "user", action: "确认是否删除 PVC", reason: "irreversible" },
+		checkAt: utcNow(now),
+	};
+	assert.deepEqual(checkWakeups([due], options), []);
+	const codex = { ...options, owners: { 105: { session: ACTIVE } } };
+	assert.equal(wakeups([resolved], codex).length, 1);
+	assert.equal(checkWakeups([due], codex).length, 1);
+});
+
+test("a session taking an Issue over tells its owner before claiming it", () =>
+	withDir((dir) => {
+		const outer = process.env.CODEX_THREAD_ID;
+		delete process.env.CODEX_THREAD_ID;
+		try {
+			writeFileSync(
+				join(dir, "owners.json"),
+				JSON.stringify({ 4666: { session: IDLE } }),
+			);
+			const queued = [];
+			const send = (session, message) => queued.push([session, message]) > 0;
+			// deliver step 3: notify while the owner is still the original one,
+			// then claim; the other order would notify itself. The notice goes
+			// to the original owner's inbox.
+			assert.equal(
+				notifyOwner(4666, "接手 #4666", {
+					from: ACTIVE,
+					dir,
+					send,
+					status: () => "idle",
+				}).session,
+				IDLE,
+			);
+			assert.deepEqual(
+				takeNotices(IDLE, { dir }).map((item) => item.text),
+				[`[来自会话 ${ACTIVE}，关于 #4666] 接手 #4666`],
+			);
+			assert.equal(own(4666, ACTIVE, { dir, force: true }).ok, true);
+			assert.throws(
+				() =>
+					notifyOwner(4666, "接手 #4666", {
+						from: ACTIVE,
+						dir,
+						send,
+						status: () => "idle",
+					}),
+				/STATE_NOTIFY_SELF/,
+			);
+		} finally {
+			if (outer !== undefined) process.env.CODEX_THREAD_ID = outer;
+		}
+	}));
+
 test("a resolved blocker wakes the sessions that waited on it once", () =>
 	withDir((dir) => {
 		const at = (hours) => new Date(now.getTime() - hours * 3_600_000);
@@ -619,6 +707,7 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 						number: 4666,
 						state: "OPEN",
 						body: "body",
+						createdAt: "2026-11-30T00:00:00Z",
 						author: { __typename: "User", databaseId: 7 },
 						comments: { totalCount: 2 },
 					},
@@ -641,6 +730,7 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			dir,
 		});
 		assert.match(calls[0][3], /i4666:issueOrPullRequest\(number:4666\)/);
+		assert.match(calls[0][3], /number state body createdAt author/);
 		assert.doesNotMatch(calls[0][3], /number:x|i4666.*i4666/);
 		assert.deepEqual(calls[1], [
 			"api",
@@ -655,7 +745,11 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 		assert.deepEqual(read.get(5254), { open: true });
 		assert.deepEqual(read.get(4666), {
 			open: true,
-			issue: { body: "body", user: { type: "User", id: 7 } },
+			issue: {
+				body: "body",
+				created_at: "2026-11-30T00:00:00Z",
+				user: { type: "User", id: 7 },
+			},
 			comments: [
 				{
 					body: claim.body,
@@ -666,9 +760,12 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 				},
 			],
 		});
-		// The same comment count reuses the cached claim comments.
+		// The same comment count reuses the cached claim comments, except in a
+		// fresh read (a deleted comment and a new handoff keep the count).
 		readIssues([4666], { run, dir });
 		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 1);
+		readIssues([4666], { run, dir, fresh: true });
+		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 2);
 		assert.deepEqual(
 			[...readIssues([], { run: () => assert.fail("no call"), dir })],
 			[],
@@ -882,6 +979,113 @@ test("Codex sessions are found by rollout file, and idle or archived ones are to
 		assert.equal(sessionStatus(null, sessions, now), "missing");
 	}));
 
+test("a session is active while its hooks renew its lease, and idle two hours after its last hook", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "dev-agents-lease-"));
+	try {
+		const home = join(dir, "codex");
+		const state = join(dir, "state");
+		const day = join(home, "sessions", "2026", "12", "07");
+		mkdirSync(day, { recursive: true });
+		mkdirSync(state);
+		const OLD = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+		const NEW = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+		const at = (hours) => new Date(now.getTime() + hours * 3_600_000);
+		const rollout = (id) =>
+			join(day, `rollout-2026-12-07T00-00-00-${id}.jsonl`);
+		const turnEvent = (type, when) =>
+			JSON.stringify({
+				timestamp: when.toISOString(),
+				type: "event_msg",
+				payload: { type },
+			});
+		writeFileSync(
+			rollout(OLD),
+			`${turnEvent("task_started", at(-12.5))}\n${turnEvent("task_complete", at(-12))}\n`,
+		);
+		utimesSync(rollout(OLD), at(-12), at(-12));
+		writeFileSync(rollout(NEW), "{}\n");
+		utimesSync(rollout(NEW), at(0), at(0));
+		writeFileSync(
+			join(state, "owners.json"),
+			JSON.stringify({ 4425: { session: OLD }, 4539: { session: NEW } }),
+		);
+		const status = (issue, when) =>
+			ownerStatus(issue, { dir: state, home, now: when }).status;
+		// 2026-12-07 00:10Z: the owner of #4425 had not run a turn for 12 hours
+		// but its rollout was under a day old, so a new session deferred to it.
+		assert.equal(status(4425, now), "idle");
+		// Before any lease exists, a queued message that writes its rollout
+		// still leaves it idle: its last turn event is 12 hours old, even when
+		// more than 1 MiB of queued records follow it.
+		const queued = JSON.stringify({
+			type: "response_item",
+			payload: { type: "message", text: "q".repeat(1000) },
+		});
+		appendFileSync(
+			rollout(OLD),
+			`${Array.from({ length: 1500 }, () => queued).join("\n")}\n`,
+		);
+		utimesSync(rollout(OLD), at(0), at(0));
+		assert.equal(status(4425, now), "idle");
+		// A rollout without any turn event gives no reliable time: idle.
+		writeFileSync(rollout(OLD), `${queued}\n`);
+		utimesSync(rollout(OLD), at(0), at(0));
+		assert.equal(status(4425, now), "idle");
+		// Notices do not renew its lease.
+		addNotice(OLD, { key: "n", state: "x", text: "状态" }, { dir: state, now });
+		assert.equal(status(4425, now), "idle");
+		// Every hook event renews the lease; its time is the last hook's.
+		const hook = (event, when) =>
+			handle(
+				{ hook_event_name: event, session_id: NEW, cwd: process.cwd() },
+				{ dir: state, rules: () => "", now: when },
+			);
+		await hook("UserPromptSubmit", at(0));
+		await hook("PreToolUse", at(0.02));
+		await hook("Stop", at(0.04));
+		assert.equal(readLeases({ dir: state })[NEW], utcNow(at(0.04)));
+		const minutes = (value) => at(0.04 + value / 60);
+		assert.equal(status(4539, minutes(117)), "active");
+		assert.equal(status(4539, minutes(LEASE_HOURS * 60)), "active");
+		assert.equal(status(4539, minutes(LEASE_HOURS * 60 + 1)), "idle");
+		// Once leases exist, a queued message that writes the old thread's
+		// rollout leaves it idle: only its own hooks renew it.
+		utimesSync(rollout(OLD), at(0.05), at(0.05));
+		assert.equal(status(4425, at(0.05)), "idle");
+		// A Kiro session renews its own lease from the command line.
+		const kiro = "sess_kiro-1";
+		const cli = (...args) =>
+			execFileSync(
+				process.execPath,
+				["scripts/dev-agents/state.mjs", ...args],
+				{
+					encoding: "utf8",
+					env: {
+						...process.env,
+						DEV_AGENTS_STATE_DIR: state,
+						CODEX_HOME: home,
+					},
+				},
+			);
+		const sessions = () => withLeases(new Map(), readLeases({ dir: state }));
+		assert.equal(sessionStatus(kiro, sessions(), now), "unknown");
+		assert.match(cli("renew", "--session", kiro), /"renewed":true/);
+		const renewed = Date.parse(readLeases({ dir: state })[kiro]);
+		const later = (hours) => new Date(renewed + hours * 3_600_000);
+		assert.equal(sessionStatus(kiro, sessions(), later(0)), "active");
+		assert.equal(
+			sessionStatus(kiro, sessions(), later(LEASE_HOURS + 0.1)),
+			"idle",
+		);
+		// On day 8 another session renews; the Kiro session still owning an
+		// Issue keeps its expired lease and reads idle, not unknown.
+		renewLease(NEW, { dir: state, now: later(24 * 8) });
+		assert.equal(sessionStatus(kiro, sessions(), later(24 * 8)), "idle");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("GitHub status separates bad credentials, empty quota and network errors", () => {
 	const fail = (message) => () => {
 		const error = new Error("Command failed: gh api rate_limit");
@@ -1059,7 +1263,17 @@ test("a takeover not taken up in time, or repeated within a day, goes to a human
 		mkdirSync(join(dir, "patrol"), { recursive: true });
 		const path = join(dir, "patrol", "takeover.json");
 		writeFileSync(path, JSON.stringify(listed.requests));
-		const late = new Date(now.getTime() + TAKEOVER_TIMEOUT_MINUTES * 60_000);
+		// The heartbeat gets the timeout after the grace period to open it.
+		const early = new Date(now.getTime() + TAKEOVER_TIMEOUT_MINUTES * 60_000);
+		assert.deepEqual(
+			takeovers(owners, { ...options, previous: listed.requests, now: early })
+				.findings,
+			[],
+		);
+		const late = new Date(
+			now.getTime() +
+				(TAKEOVER_GRACE_MINUTES + TAKEOVER_TIMEOUT_MINUTES) * 60_000,
+		);
 		const unopened = takeovers(owners, {
 			...options,
 			previous: listed.requests,
