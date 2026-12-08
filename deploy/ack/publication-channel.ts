@@ -10,7 +10,9 @@ export const deployerOrigin = deployedOrigin + ":4443";
 const sidecarName = "publication-tls";
 const sidecarPort = { name: "pub-deploy", containerPort: 8444 };
 const servicePort = { name: "deploy-https", port: 4443, targetPort: sidecarPort.name };
-const listener = readFileSync(new URL("./chart/files/publication-deployer.conf", import.meta.url), "utf8").trimEnd()
+// Recovery of a pre-TLS revision restores only the original publication routes.
+const listener = (readFileSync(new URL("./chart/files/publication-deployer.conf", import.meta.url), "utf8")
+	.split("\n  location = /internal/ops/session-compute-recovery {")[0] + "\n}")
 	.split("\n").map((line) => "  " + line).join("\n") + "\n";
 const targets = [
 	["ConfigMap", "agent-infra-publication-proxy"],

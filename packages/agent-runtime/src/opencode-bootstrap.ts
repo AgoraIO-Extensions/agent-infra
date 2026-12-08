@@ -23,10 +23,7 @@ import type {
 } from "./driver.js";
 import type { DynamicConnectionClientV1 } from "./dynamic-connection.js";
 import { openRuntimeMessagesTransport } from "./messages-model-transport.js";
-import {
-	nativeShellAvailable,
-	nativeShellLauncher,
-} from "./native-shell-admission.js";
+
 import {
 	openCodeDeploymentReadActions,
 	openCodeDeploymentReadPath,
@@ -379,11 +376,7 @@ export async function openOpenCodeRuntime(options: OpenCodeRuntimeOptions) {
 					: undefined;
 				const snapshotRoots = await workspaceSnapshotReadRoots();
 				const nativeModel = `anthropic/${option.model}`;
-				const shellAvailable = await nativeShellAvailable(
-					join(directory, "workspace"),
-				);
 				const config = {
-					...(shellAvailable ? { shell: nativeShellLauncher } : {}),
 					model: nativeModel,
 					small_model: nativeModel,
 					enabled_providers: ["anthropic"],
@@ -436,7 +429,7 @@ export async function openOpenCodeRuntime(options: OpenCodeRuntimeOptions) {
 						webfetch: "ask",
 						websearch: "ask",
 						todowrite: "ask",
-						...(shellAvailable ? { bash: "ask" } : { bash: "deny" }),
+						bash: "deny",
 					},
 					autoupdate: false,
 					share: "disabled",
@@ -456,14 +449,6 @@ export async function openOpenCodeRuntime(options: OpenCodeRuntimeOptions) {
 						XDG_CACHE_HOME: join(directory, "cache"),
 						XDG_STATE_HOME: join(directory, "state"),
 						TMPDIR: join(directory, "tmp"),
-						...(shellAvailable
-							? {
-									AGENT_INFRA_NATIVE_SHELL_WORKSPACE: join(
-										directory,
-										"workspace",
-									),
-								}
-							: {}),
 						OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
 						OPENCODE_DISABLE_PROJECT_CONFIG: "true",
 						OPENCODE_ENABLE_EXA: "true",
@@ -565,16 +550,7 @@ export async function openOpenCodeRuntime(options: OpenCodeRuntimeOptions) {
 									tool.rawInput.patchText,
 								))
 							);
-						if (tool.kind === "execute") {
-							return (
-								shellAvailable &&
-								(await nativeShellAvailable(join(directory, "workspace"))) &&
-								!!tool.rawInput &&
-								typeof tool.rawInput === "object" &&
-								"command" in tool.rawInput &&
-								typeof tool.rawInput.command === "string"
-							);
-						}
+						if (tool.kind === "execute") return false;
 						if (tool.kind === "search")
 							return openCodeSearchAllowed(
 								join(directory, "workspace"),

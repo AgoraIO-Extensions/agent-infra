@@ -1,4 +1,7 @@
-import type { NativeMetadataProjectionV1OrV2 } from "@agent-infra/contracts/runtime";
+import type {
+	NativeMetadataProjectionV1OrV2,
+	RuntimeNativeMetadataUnavailableReasonV1,
+} from "@agent-infra/contracts/runtime";
 import { logNativeMetadataHop } from "@agent-infra/native-metadata-transport";
 import type { Hono } from "hono";
 import {
@@ -28,6 +31,7 @@ export interface RuntimeNativeMetadataPublicReaderV1 {
 		projectionVersion?: 2,
 	): Promise<
 		| NativeMetadataProjectionV1OrV2
+		| RuntimeNativeMetadataUnavailableReasonV1
 		| typeof NativeMetadataResourceUnavailableV1
 		| null
 	>;
@@ -121,6 +125,15 @@ export function registerNativeMetadataRoutes(
 					);
 				try {
 					await requestContext.verifyDelivery(identity);
+					if (typeof projection === "string") {
+						const error = new HttpProtocolError(
+							projection === "projection_unsupported"
+								? "NATIVE_METADATA_PROJECTION_UNSUPPORTED"
+								: "NATIVE_METADATA_SESSION_NOT_LOADED",
+							metadata.traceId,
+						);
+						return context.json(error.body, error.status);
+					}
 					const { discoveredCommands, ...legacy } =
 						"discoveredCommands" in projection
 							? projection

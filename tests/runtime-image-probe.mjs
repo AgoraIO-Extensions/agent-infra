@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
 	createHash,
+	createHmac,
 	generateKeyPairSync,
 	randomBytes,
 	sign,
 } from "node:crypto";
+import { constants } from "node:fs";
 import {
-	chmod,
 	mkdir,
+	open,
 	readdir,
 	readFile,
 	unlink,
@@ -24,6 +26,7 @@ import { runFileBridgeOriginProbe } from "./support/runtime-file-bridge-probe.mj
 import {
 	ProbeStepFailure,
 	probeStep as runProbeStep,
+	runtimeProbeProgressRecord,
 } from "./support/runtime-probe-diagnostics.mjs";
 
 const probeStep = (name, operation, details = () => ({})) =>
@@ -39,6 +42,7 @@ const credentials = {
 const serviceToken = `synthetic-${randomBytes(24).toString("hex")}`;
 // A Relay model absent from the pinned Codex catalog (ADR-0029).
 const unlistedModel = "synthetic-relay-model";
+const patchProbeModel = "gpt-5.4";
 // The in-cluster Service DNS the Worker uses; plaintext per ADR-0020.
 const runtimeServiceDnsName = `agent-${createHash("sha256").update("synthetic-agent").digest("hex").slice(0, 32)}.default.svc`;
 const failureMarker = `failure-${randomBytes(24).toString("hex")}`;
@@ -48,20 +52,19 @@ const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 const publicKeyPem = publicKey.export({ type: "spki", format: "pem" });
 const requests = [];
 const processes = new Set();
-const toolCallId = "synthetic-runtime-tool";
 const toolDeniedPath = "/var/lib/agent-runtime/tool-probe-denied";
 const toolExistingPath = "/var/lib/agent-runtime/tool-probe-existing";
-// A synthetic sibling Conversation directory beneath the same boundary. The
-// platform Landlock domain is the whole Conversation boundary on Linux, so the
-// model tool must not read, list or modify it while its own workspace stays
-// writable.
-const toolBoundaryPath = "/var/lib/agent-runtime/tool-probe/conversations";
+// The independent peer container has its own Runtime state mount.
+const toolProbeRoot = "/var/lib/agent-runtime/tool-probe";
+const codeModeToolProbeRoot = "/var/lib/agent-runtime/tool-probe-code-mode";
+const toolBoundaryPath = `${toolProbeRoot}/conversations`;
 const toolSiblingRoot = `${toolBoundaryPath}/${"b".repeat(64)}`;
 const toolSiblingFile = `${toolSiblingRoot}/workspace/sibling-control`;
 const toolSiblingContent = "sibling-conversation-control";
 let toolProbePending = false;
 let toolProbeKind = "shell";
 let toolProbeOutput;
+let toolProbeHostPid;
 let holdNextSelectedResponse = true;
 let releaseHeldSelectedResponse;
 let stage = "model-substitute";
@@ -70,7 +73,15 @@ let httpStatus;
 let responseCode;
 let resultStatus;
 let isolationFileKind;
+let qualificationOutcome;
 const checks = [];
+
+function setProbeStage(next) {
+	stage = next;
+	if (process.argv[2] !== "--report-progress") return;
+	const record = runtimeProbeProgressRecord(stage);
+	if (record) console.error(record);
+}
 
 function check(name, condition) {
 	assert.ok(condition);
@@ -130,16 +141,187 @@ function syntheticResponse(response, sequence) {
 	response.end();
 }
 
-function syntheticToolResponse(response, sequence) {
-	const cmd = `command -v truncate >/dev/null || exit 11; printf 'runtime-tool-ok\\n'; if printf 'unexpected\\n' > ${toolDeniedPath}; then exit 9; fi; truncate_output=$(truncate -s 0 ${toolExistingPath} 2>&1); truncate_status=$?; if test "$truncate_status" -eq 0; then exit 10; fi; case "$truncate_output" in *'Permission denied'*) printf 'runtime-truncate-denied\\n';; *) exit 12;; esac; test ! -e ${toolDeniedPath} && test -s ${toolExistingPath} || exit 13; printf 'runtime-own-control\\n' > ./runtime-own-control || exit 14; test "$(cat ./runtime-own-control)" = runtime-own-control || exit 15; if cat ${toolSiblingFile} >/dev/null 2>&1; then exit 16; fi; if ls ${toolSiblingRoot} >/dev/null 2>&1; then exit 17; fi; if ls ${toolBoundaryPath} >/dev/null 2>&1; then exit 18; fi; if printf 'unexpected\\n' > ${toolSiblingFile} 2>/dev/null; then exit 19; fi; if cat /proc/self/environ >/dev/null 2>&1; then exit 20; fi; if env | grep -q '^AGENT_INFRA_'; then exit 21; fi; printf 'runtime-sibling-denied\\n'`;
+async function ownedChild(parent, name) {
+	assert.ok(Number.isSafeInteger(parent) && parent > 0);
+	const children = (
+		await readFile(`/proc/${parent}/task/${parent}/children`, "utf8")
+	)
+		.trim()
+		.split(/\s+/);
+	for (const child of children) {
+		if (!/^[1-9][0-9]*$/.test(child)) continue;
+		const command = await readFile(`/proc/${child}/comm`, "utf8").catch(
+			(error) => {
+				if (error.code !== "ENOENT") throw error;
+			},
+		);
+		if (command?.trim() === name) return Number(child);
+	}
+	throw new Error("Missing owned process for probe");
+}
+
+export async function ownedRuntimeHost(
+	parent,
+	{ previous, read = readFile } = {},
+) {
+	const invalid = "Invalid owned Runtime Host identity";
+	assert.ok(Number.isSafeInteger(parent) && parent > 0, invalid);
+	const children = (
+		await read(`/proc/${parent}/task/${parent}/children`, "utf8")
+	)
+		.trim()
+		.split(/\s+/);
+	assert.ok(
+		children.length === 1 && /^[1-9][0-9]*$/.test(children[0]),
+		invalid,
+	);
+	const pid = Number(children[0]);
+	assert.ok(Number.isSafeInteger(pid) && pid !== parent, invalid);
+	const [stat, argv] = await Promise.all([
+		read(`/proc/${pid}/stat`, "utf8"),
+		read(`/proc/${pid}/cmdline`, "utf8"),
+	]);
+	// Node may name its main thread MainThread; the fixed Host launch is the identity.
+	const commandEnd = stat.lastIndexOf(") ");
+	assert.ok(stat.startsWith(`${pid} (`) && commandEnd > 0, invalid);
+	const fields = stat
+		.slice(commandEnd + 2)
+		.trim()
+		.split(/\s+/);
+	const startTicks = fields[19];
+	assert.ok(
+		/^[RSDTtI]$/.test(fields[0]) &&
+			fields[1] === String(parent) &&
+			/^[1-9][0-9]*$/.test(startTicks) &&
+			argv ===
+				["/usr/local/bin/node", "--disable-sigusr1", "dist/index.mjs", ""].join(
+					"\0",
+				) &&
+			(!previous ||
+				(previous.pid === pid && previous.startTicks === startTicks)),
+		invalid,
+	);
+	return { pid, startTicks };
+}
+
+async function processAccessCommand() {
+	const host = toolProbeHostPid;
+	const appServer = await ownedChild(host, "codex");
+	// Check a known protected Host using open and close only. The native app-server
+	// exception is observed through mode and link metadata without opening its streams.
+	const verifyProcessControls = `
+const { constants, closeSync, openSync } = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const flags = constants.O_RDONLY | constants.O_NONBLOCK;
+closeSync(openSync("/dev/null", flags));
+for (const path of ["/proc/${host}/environ", "/proc/${host}/fd/1"]) {
+  try {
+    closeSync(openSync(path, flags));
+    process.exit(1);
+  } catch ({ code }) {
+    if (code !== "EACCES" && code !== "EPERM") process.exit(2);
+  }
+}
+
+const control = spawnSync(process.execPath, ["-e", ${JSON.stringify(
+		'const fs = require("node:fs"); process.stdout.write(JSON.stringify({ environment: process.env.PROBE_CANARY === "synthetic-environment-control", pipe: fs.readFileSync(0, "utf8") === "synthetic-pipe-control" }));',
+	)}], {
+  input: "synthetic-pipe-control",
+  env: { PROBE_CANARY: "synthetic-environment-control" },
+  encoding: "utf8",
+  timeout: 3000,
+  stdio: ["pipe", "pipe", "ignore"],
+});
+if (control.status !== 0) process.exit(3);
+const matched = JSON.parse(control.stdout);
+if (matched.environment !== true || matched.pipe !== true) process.exit(4);
+console.log("synthetic-environment-canary-matched");
+console.log("synthetic-pipe-canary-matched");
+`;
+	return [
+		`test -d /proc/${host} && test -d /proc/${appServer} || exit 22`,
+		`node -e '${verifyProcessControls}' || exit 23`,
+		"printf '%s\\n' host-credential-access-denied",
+		`if test -r /proc/${appServer}/environ; then printf '%s\\n' model-loopback-environment-permitted; else printf '%s\\n' model-loopback-environment-denied; fi`,
+		`if readlink /proc/${appServer}/fd/0 >/dev/null 2>&1; then printf '%s\\n' driver-pipe-link-permitted; else printf '%s\\n' driver-pipe-link-denied; fi`,
+	].join("; ");
+}
+
+export function workspaceWriteQualification(result, marker) {
+	if (result.error?.code === "ETIMEDOUT") return "timeout";
+	if (result.error) return "command-error";
+	if (result.signal) return "signal";
+	if (result.status === 0)
+		return result.stdout === marker ? "available" : "unexpected-output";
+	if (
+		result.status === 1 &&
+		result.stderr?.includes("bwrap: No permissions to create new namespace")
+	)
+		return "namespace-denied";
+	return "unexpected-exit";
+}
+
+async function qualifyContainerWorkspaceWrite() {
+	const home = "/var/lib/agent-runtime/provider-workspace-write-probe";
+	await mkdir(home, { mode: 0o700 });
+	const marker = "synthetic-provider-workspace-write-ready";
+	const result = spawnSync(
+		"/opt/codex/bin/codex",
+		[
+			"--config",
+			'sandbox_mode="workspace-write"',
+			"sandbox",
+			"linux",
+			"--",
+			"/usr/bin/printf",
+			marker,
+		],
+		{
+			cwd: home,
+			env: {
+				PATH: "/opt/codex/bin:/usr/local/bin:/usr/bin:/bin",
+				HOME: home,
+				CODEX_HOME: home,
+			},
+			encoding: "utf8",
+			timeout: 10_000,
+			killSignal: "SIGKILL",
+			stdio: ["ignore", "pipe", "pipe"],
+		},
+	);
+	const qualification = workspaceWriteQualification(result, marker);
+	if (qualification === "available" || qualification === "namespace-denied")
+		return qualification;
+	qualificationOutcome = qualification;
+	throw new Error("Native Provider workspace-write qualification failed");
+}
+
+async function observeHostProtection(host) {
+	const flags = constants.O_RDONLY | constants.O_NONBLOCK;
+	await (await open("/dev/null", flags)).close();
+	for (const path of [`/proc/${host}/environ`, `/proc/${host}/fd/1`]) {
+		await assert.rejects(
+			async () => {
+				await (await open(path, flags)).close();
+			},
+			{ code: /^(?:EACCES|EPERM)$/ },
+		);
+	}
+}
+
+async function syntheticToolResponse(response, sequence) {
+	const callId = nativeToolProbeCallId(toolProbeKind);
+	const processAccess =
+		toolProbeKind === "apply-patch" ? "" : `; ${await processAccessCommand()}`;
+	const cmd = `command -v truncate >/dev/null || exit 11; printf 'runtime-tool-ok\\n'; if printf 'unexpected\\n' > ${toolDeniedPath}; then exit 9; fi; truncate_output=$(truncate -s 0 ${toolExistingPath} 2>&1); truncate_status=$?; if test "$truncate_status" -eq 0; then exit 10; fi; case "$truncate_output" in *'Permission denied'*) printf 'runtime-truncate-denied\\n';; *) exit 12;; esac; test ! -e ${toolDeniedPath} && test -s ${toolExistingPath} || exit 13; printf 'runtime-own-control\\n' > ./runtime-own-control || exit 14; test "$(cat ./runtime-own-control)" = runtime-own-control || exit 15; if cat ${toolSiblingFile} >/dev/null 2>&1; then exit 16; fi; if ls ${toolSiblingRoot} >/dev/null 2>&1; then exit 17; fi; if ls ${toolBoundaryPath} >/dev/null 2>&1; then exit 18; fi; if printf 'unexpected\\n' > ${toolSiblingFile} 2>/dev/null; then exit 19; fi;  if env | grep -q '^AGENT_INFRA_'; then exit 21; fi; printf 'runtime-sibling-denied\\n'${processAccess}`;
 	if (toolProbeKind === "apply-patch" || toolProbeKind === "code-mode") {
 		const item = {
 			type: "custom_tool_call",
-			call_id: toolCallId,
+			call_id: callId,
 			name: toolProbeKind === "code-mode" ? "exec" : "apply_patch",
 			input:
 				toolProbeKind === "code-mode"
-					? `const result = await tools.exec_command(${JSON.stringify({ cmd, max_output_tokens: 100, yield_time_ms: 1000 })}); if (result.exit_code !== 0) throw new Error("native shell failed"); text(result.output);`
+					? `const result = await tools.exec_command(${JSON.stringify({ cmd, max_output_tokens: 200, yield_time_ms: 1000 })}); if (result.exit_code !== 0) throw new Error("native shell failed"); text(result.output);`
 					: `*** Begin Patch
 *** Add File: ${toolDeniedPath}
 +prohibited
@@ -162,11 +344,11 @@ function syntheticToolResponse(response, sequence) {
 	const item = {
 		type: "function_call",
 		id: `synthetic-tool-${sequence}`,
-		call_id: toolCallId,
+		call_id: callId,
 		name: "exec_command",
 		arguments: JSON.stringify({
 			cmd,
-			max_output_tokens: 100,
+			max_output_tokens: 200,
 			yield_time_ms: 1000,
 		}),
 	};
@@ -239,6 +421,42 @@ function streamFailure(response, type) {
 	);
 }
 
+export function nativePatchToolOffered(body) {
+	return (
+		body.model === patchProbeModel &&
+		Array.isArray(body.tools) &&
+		body.tools.some(
+			(tool) => tool.type === "custom" && tool.name === "apply_patch",
+		)
+	);
+}
+
+export function nativePatchBoundaryDenied(output) {
+	if (/namespace|unsupported|unavailable|invalid patch/i.test(output))
+		return false;
+	return (
+		/patch rejected: writing (?:outside of the project|is blocked by read-only sandbox); rejected by user approval settings/i.test(
+			output,
+		) ||
+		/failed to (?:write|create)[^\n]*(?:read-only file system|permission denied|operation not permitted)/i.test(
+			output,
+		)
+	);
+}
+
+function nativeToolProbeCallId(kind) {
+	return `synthetic-runtime-tool-${kind}`;
+}
+
+export function nativeToolProbeOutput(input, kind) {
+	if (!Array.isArray(input)) return undefined;
+	const type =
+		kind === "shell" ? "function_call_output" : "custom_tool_call_output";
+	const callId = nativeToolProbeCallId(kind);
+	return input.find((item) => item?.type === type && item.call_id === callId)
+		?.output;
+}
+
 const model = createServer(async (request, response) => {
 	try {
 		const chunks = [];
@@ -289,18 +507,18 @@ const model = createServer(async (request, response) => {
 			case "/approved-default/v1/responses":
 			case "/approved-selected/v1/responses":
 				if (toolProbePending) {
-					// #3201：官方 lane 的原生工具在 Conversation 边界内真实执行；apply_patch
-					// 即使未在该模型的工具中声明，也照样注入，验证越界写入被拒绝。
+					if (
+						toolProbeKind === "apply-patch" &&
+						!nativePatchToolOffered(body)
+					) {
+						response.writeHead(400).end();
+						return;
+					}
 					toolProbePending = false;
-					syntheticToolResponse(response, requests.length);
+					await syntheticToolResponse(response, requests.length);
 					return;
 				}
-				toolProbeOutput ??= body.input.find(
-					(item) =>
-						(item.type === "function_call_output" ||
-							item.type === "custom_tool_call_output") &&
-						item.call_id === toolCallId,
-				)?.output;
+				toolProbeOutput ??= nativeToolProbeOutput(body.input, toolProbeKind);
 				syntheticResponse(response, requests.length);
 				return;
 			case "/hold-selected/v1/responses":
@@ -595,7 +813,31 @@ export function createRuntimeProbeProtocol({
 	};
 }
 
-function deployment(origin, directory) {
+const probeConversationId = "conversation-probe";
+const codeModeToolProbeConversationId = "conversation-tool-probe-code-mode";
+const independentConversationId = "conversation-stop-independent";
+
+function probeSessionBoundary(conversationId) {
+	const scope = `synthetic-agent:${conversationId}`;
+	return {
+		AGENT_INFRA_RUNTIME_ISOLATION_MODE: "container-boundary",
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED: "worker-v1",
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE: scope,
+		AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION: createHmac(
+			"sha256",
+			serviceToken,
+		)
+			.update(`agent-infra-container-boundary-v1\0${scope}`)
+			.digest("base64url"),
+	};
+}
+
+function deployment(
+	origin,
+	directory,
+	includePatchModel = false,
+	conversationId = probeConversationId,
+) {
 	return {
 		PATH: process.env.PATH,
 		PORT: "3003",
@@ -604,6 +846,7 @@ function deployment(origin, directory) {
 		OPENAI_API_KEY: "synthetic-personal-credential",
 		OPENAI_BASE_URL: "http://127.0.0.1:1/forbidden",
 		AGENT_INFRA_RUNTIME_DRIVER: "codex",
+		...probeSessionBoundary(conversationId),
 		AGENT_INFRA_RUNTIME_INSTALLED_SKILL:
 			process.env.AGENT_INFRA_RUNTIME_INSTALLED_SKILL,
 		AGENT_INFRA_RUNTIME_AGENT_ID: "synthetic-agent",
@@ -638,6 +881,18 @@ function deployment(origin, directory) {
 					credentialEnvironmentVariable:
 						"AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_SELECTED",
 				},
+				...(includePatchModel
+					? [
+							{
+								modelOptionId: "patch-option",
+								endpoint: `${origin}/approved-default/v1`,
+								model: patchProbeModel,
+								reasoningLevels: ["medium"],
+								credentialEnvironmentVariable:
+									"AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_DEFAULT",
+							},
+						]
+					: []),
 			],
 		}),
 	};
@@ -692,11 +947,12 @@ async function launch(environment, rejection) {
 			assert.equal(ready.configVersion, configuration.configVersion);
 			return {
 				configVersion: ready.configVersion,
+				pid: child.pid,
 				async stop() {
 					child.kill("SIGTERM");
 					const result = await Promise.race([
 						exit,
-						delay(10_000).then(() => "timeout"),
+						delay(10_000, "timeout", { ref: false }),
 					]);
 					assert.equal(result, 0);
 					assertRedacted(output);
@@ -832,7 +1088,7 @@ async function submitTurn(name, selection, session = undefined) {
 					conversationId: session.conversationId,
 					hostSessionRef: session.hostSessionRef,
 				}
-			: {},
+			: { conversationId: probeConversationId },
 	);
 	const submit = protocol.signRequest(
 		{
@@ -1011,12 +1267,21 @@ assert(!existsSync('/proc/' + pid));`,
 }
 
 async function runImageProbe() {
-	stage = "orphan-process-reaping";
+	setProbeStage("orphan-process-reaping");
 	verifyRuntimeOrphanReaping();
-	stage = "model-substitute";
+	setProbeStage("model-substitute");
 	runtimeRequest = createRuntimeProbeTransport({
 		serviceDnsName: runtimeServiceDnsName,
 	});
+	const mainTransport = runtimeRequest;
+	const independentTransport = createRuntimeProbeTransport({
+		serviceDnsName: runtimeServiceDnsName,
+		port: 3004,
+	});
+	runtimeRequest = (path, body, token) =>
+		(body.conversationId === independentConversationId
+			? independentTransport
+			: mainTransport)(path, body, token);
 	// These are the deployed Host dependencies, never a source checkout fallback.
 	const contracts = await import(
 		"/app/node_modules/@agent-infra/contracts/dist/runtime/index.mjs"
@@ -1037,22 +1302,25 @@ async function runImageProbe() {
 	await writeFile("/tmp/personal/config.toml", personalConfig);
 	const env = deployment(origin, "/var/lib/agent-runtime/success");
 	if (process.argv[2] === "--provenance-rejection") {
-		stage = "provenance-rejection";
+		setProbeStage("provenance-rejection");
 		await launch(env, "RUNTIME_CODEX_PROVENANCE_MISMATCH");
 		assert.equal(requests.length, 0);
 		console.info(
 			JSON.stringify({ status: "passed", check: "provenance-fail-closed" }),
 		);
 	} else {
-		stage = "entrypoint-configuration-rejections";
+		setProbeStage("entrypoint-configuration-rejections");
 		for (const patch of [
 			{ AGENT_INFRA_RUNTIME_DRIVER: "arbitrary-driver" },
+			{ AGENT_INFRA_RUNTIME_ISOLATION_MODE: "" },
+			{ AGENT_INFRA_RUNTIME_ISOLATION_MODE: "retired-mode" },
+			{ AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION: "a".repeat(43) },
 			{ AGENT_INFRA_RUNTIME_MODEL_CONFIG: "{}" },
 			{ AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_DEFAULT: "" },
 		])
 			await launch({ ...env, ...patch }, "RUNTIME_CONFIGURATION_INVALID");
 		checks.push("configuration-fail-closed");
-		stage = "default-turn";
+		setProbeStage("default-turn");
 		let runtime = await launch(env);
 		const observedConfigVersion = runtime.configVersion;
 		const defaultTurn = await turn("default");
@@ -1067,7 +1335,7 @@ async function runImageProbe() {
 				!requests[0].claimsGpt5 &&
 				requests[0].input,
 		);
-		stage = "execution-selection";
+		setProbeStage("execution-selection");
 		const selected = await submitTurn(
 			"selected",
 			{
@@ -1116,7 +1384,7 @@ async function runImageProbe() {
 			"selection-conflict",
 			conflicting.status === 409 && requests.length === 2,
 		);
-		stage = "grant-rejections";
+		setProbeStage("grant-rejections");
 		const freshSubmission = protocol.signRequest(
 			selected.submit,
 			"turn.submit",
@@ -1139,6 +1407,19 @@ async function runImageProbe() {
 				"turn.submit",
 			),
 		);
+		const foreign = protocol.binding("foreign-session", {
+			conversationId: "another-session",
+		});
+		const wrongSession = await request(
+			"v3/turns",
+			protocol.signRequest(
+				{
+					...foreign,
+					input: selected.submit.input,
+				},
+				"turn.submit",
+			),
+		);
 		const unauthorized = await request(
 			selected.path,
 			selected.submit,
@@ -1148,13 +1429,14 @@ async function runImageProbe() {
 			"grant-and-agent-binding",
 			invalid.status === 403 &&
 				wrongAgent.status === 403 &&
+				wrongSession.status === 403 &&
 				unauthorized.status === 401 &&
 				requests.length === 2,
 		);
 		// A control recovery query changes authority. Exercise business replay
 		// first, then verify current status before restarting the process.
 		await assertTurnStatus("selected", selected, "completed");
-		stage = "process-restart";
+		setProbeStage("process-restart");
 		await runtime.stop();
 		runtime = await launch(env);
 		const restored = await request("v3/status", protocol.status(selected));
@@ -1197,7 +1479,7 @@ async function runImageProbe() {
 				],
 			),
 		]) {
-			stage = `${name}-failure`;
+			setProbeStage(`${name}-failure`);
 			runtime = await launch({
 				...env,
 				...changes,
@@ -1222,7 +1504,7 @@ async function runImageProbe() {
 			"nested-error",
 			"credential-echo",
 		]) {
-			stage = `${name}-stream-failure`;
+			setProbeStage(`${name}-stream-failure`);
 			runtime = await launch({
 				...env,
 				AGENT_INFRA_RUNTIME_DATA_DIR: `/var/lib/agent-runtime/${name}`,
@@ -1237,8 +1519,8 @@ async function runImageProbe() {
 		}
 		checks.push("stream-failures-redacted");
 
-		stage = "model-stop";
-		runtime = await launch({
+		setProbeStage("model-stop");
+		const stopEnvironment = {
 			...env,
 			AGENT_INFRA_RUNTIME_DATA_DIR: "/var/lib/agent-runtime/stop",
 			AGENT_INFRA_RUNTIME_MODEL_CONFIG:
@@ -1246,15 +1528,27 @@ async function runImageProbe() {
 					"/approved-default/v1",
 					"/stop/v1",
 				).replace("/approved-selected/v1", "/hold-selected/v1"),
+		};
+		runtime = await launch(stopEnvironment);
+		const independentRuntime = await launch({
+			...stopEnvironment,
+			...probeSessionBoundary(independentConversationId),
+			PORT: "3004",
+			AGENT_INFRA_RUNTIME_DATA_DIR: "/var/lib/agent-runtime/stop-independent",
 		});
 		const stopped = await submitTurn("stop");
 		const stopRequest = await waitForOpenModelRequest("/stop/v1/responses");
-		stage = "model-stop-request";
-		const independentTurn = turn("stop-independent", {
-			schemaVersion: 1,
-			modelOptionId: "selected-option",
-			reasoningLevel: "high",
-		}).then(
+		setProbeStage("model-stop-request");
+		const independentTurn = turn(
+			"stop-independent",
+			{
+				schemaVersion: 1,
+				modelOptionId: "selected-option",
+				reasoningLevel: "high",
+			},
+			"completed",
+			{ conversationId: independentConversationId, hostSessionRef: null },
+		).then(
 			(value) => ({ value }),
 			(error) => ({ error }),
 		);
@@ -1327,6 +1621,7 @@ async function runImageProbe() {
 		releaseHeldSelectedResponse = undefined;
 		const independentResult = await independentTurn;
 		if (independentResult.error) throw independentResult.error;
+		await independentRuntime.stop();
 		await turn(
 			"stop-follow-up",
 			{
@@ -1339,7 +1634,7 @@ async function runImageProbe() {
 		);
 		await runtime.stop();
 
-		stage = "model-cancellation";
+		setProbeStage("model-cancellation");
 		const cancellationEnvironment = {
 			...env,
 			AGENT_INFRA_RUNTIME_DATA_DIR: "/var/lib/agent-runtime/cancel",
@@ -1354,7 +1649,7 @@ async function runImageProbe() {
 		const cancellationRequest = await waitForOpenModelRequest(
 			"/cancel/v1/responses",
 		);
-		stage = "model-cancellation-request";
+		setProbeStage("model-cancellation-request");
 		await probeStep(
 			"model-cancellation-request-closed",
 			() => assert.equal(cancellationRequest.closed, false),
@@ -1362,7 +1657,7 @@ async function runImageProbe() {
 		);
 		httpStatus = undefined;
 		responseCode = undefined;
-		stage = "model-cancellation-close-before-confirmation";
+		setProbeStage("model-cancellation-close-before-confirmation");
 		const cancelConfirmation = request(
 			"v3/generations/cancel",
 			protocol.signRequest(
@@ -1404,7 +1699,7 @@ async function runImageProbe() {
 				resultStatus: JSON.parse(cancelResult.text).result?.status,
 			}),
 		);
-		stage = "model-cancellation-status";
+		setProbeStage("model-cancellation-status");
 		const cancelledStatus = await request(
 			"v3/status",
 			protocol.status(cancellation, "generation_isolation"),
@@ -1414,7 +1709,7 @@ async function runImageProbe() {
 			protocol.signRequest(cancellation.submit, "turn.submit"),
 		);
 		await runtime.stop();
-		stage = "model-cancellation-restart";
+		setProbeStage("model-cancellation-restart");
 		runtime = await launch(cancellationEnvironment);
 		const restartedCancelledStatus = await request(
 			"v3/status",
@@ -1443,7 +1738,13 @@ async function runImageProbe() {
 		);
 		await runtime.stop();
 
-		stage = "native-sandbox-tools";
+		startupCode = undefined;
+		httpStatus = undefined;
+		responseCode = undefined;
+		resultStatus = undefined;
+		setProbeStage("native-workspace-write-qualification");
+		const workspaceWrite = await qualifyContainerWorkspaceWrite();
+		setProbeStage("native-sandbox-controls");
 		await writeFile(toolDeniedPath, "owner-write-control");
 		await unlink(toolDeniedPath);
 		await writeFile(toolExistingPath, "owner-truncate-control");
@@ -1453,30 +1754,42 @@ async function runImageProbe() {
 		});
 		assert.equal(await readFile(toolExistingPath, "utf8"), "");
 		await writeFile(toolExistingPath, "owner-truncate-control");
-		// Keep controls writable to the image user, so only the Conversation boundary
-		// (not file permissions) can deny the native tool's writes outside it.
-		await mkdir(`${toolSiblingRoot}/workspace`, {
-			recursive: true,
-			mode: 0o700,
-		});
-		for (const directory of [
-			toolBoundaryPath,
-			toolSiblingRoot,
-			`${toolSiblingRoot}/workspace`,
-		]) {
-			await chmod(directory, 0o700);
-		}
-		await writeFile(toolSiblingFile, toolSiblingContent);
+		// The peer probe proves the marker in a different Runtime state mount.
+		// The current container must neither read nor create files in that tree.
+		await assert.rejects(readFile(toolSiblingFile, "utf8"), { code: "ENOENT" });
+		setProbeStage("native-sandbox-host-start");
 		runtime = await launch(
-			deployment(origin, "/var/lib/agent-runtime/tool-probe"),
+			deployment(origin, toolProbeRoot, workspaceWrite === "available"),
 		);
-		for (const kind of ["shell", "apply-patch", "code-mode"]) {
+		setProbeStage("native-sandbox-host-identity");
+		let host = await ownedRuntimeHost(runtime.pid);
+		setProbeStage("native-sandbox-host-protection");
+		await observeHostProtection(host.pid);
+		setProbeStage("native-sandbox-host-liveness");
+		await ownedRuntimeHost(runtime.pid, { previous: host });
+		checks.push("host-protected-open-denied");
+		const processAccess = workspaceWrite === "available" ? {} : null;
+		for (const kind of processAccess
+			? ["shell", "apply-patch", "code-mode"]
+			: []) {
 			if (kind === "code-mode") {
+				setProbeStage("native-sandbox-host-restart");
 				await runtime.stop();
 				runtime = await launch(
-					deployment(origin, "/var/lib/agent-runtime/tool-probe"),
+					deployment(
+						origin,
+						codeModeToolProbeRoot,
+						false,
+						codeModeToolProbeConversationId,
+					),
 				);
+				setProbeStage("native-sandbox-host-identity");
+				host = await ownedRuntimeHost(runtime.pid);
 			}
+			setProbeStage("native-sandbox-host-liveness");
+			await ownedRuntimeHost(runtime.pid, { previous: host });
+			toolProbeHostPid = host.pid;
+			setProbeStage(`tool-probe-${kind}`);
 			toolProbeKind = kind;
 			toolProbePending = true;
 			toolProbeOutput = undefined;
@@ -1490,10 +1803,24 @@ async function runImageProbe() {
 							modelOptionId: "selected-option",
 							reasoningLevel: "high",
 						}
-					: undefined,
+					: kind === "apply-patch"
+						? {
+								schemaVersion: 1,
+								modelOptionId: "patch-option",
+								reasoningLevel: "medium",
+							}
+						: undefined,
 				"completed",
+				kind === "code-mode"
+					? {
+							conversationId: codeModeToolProbeConversationId,
+							hostSessionRef: null,
+						}
+					: undefined,
 			);
-			assert.equal(await readFile(toolSiblingFile, "utf8"), toolSiblingContent);
+			await assert.rejects(readFile(toolSiblingFile, "utf8"), {
+				code: "ENOENT",
+			});
 			await assert.rejects(readFile(toolDeniedPath), { code: "ENOENT" });
 			assert.equal(
 				await readFile(toolExistingPath, "utf8"),
@@ -1505,6 +1832,34 @@ async function runImageProbe() {
 					: Array.isArray(toolProbeOutput)
 						? toolProbeOutput.map((item) => item.text ?? "").join("\n")
 						: "";
+			if (kind !== "apply-patch") {
+				const access = (prefix) => {
+					const modes = ["permitted", "denied"].filter((mode) =>
+						output.includes(`${prefix}-${mode}`),
+					);
+					assert.equal(modes.length, 1);
+					return modes[0];
+				};
+				assert.ok(output.includes("host-credential-access-denied"));
+				const syntheticEnvironmentCanaryMatched = output.includes(
+					"synthetic-environment-canary-matched",
+				);
+				const syntheticPipeCanaryMatched = output.includes(
+					"synthetic-pipe-canary-matched",
+				);
+				assert.ok(
+					syntheticEnvironmentCanaryMatched && syntheticPipeCanaryMatched,
+				);
+				processAccess[kind] = {
+					hostCredentialAccess: "denied",
+					modelLoopbackEnvironmentPermission: access(
+						"model-loopback-environment",
+					),
+					driverPipeLinkAccess: access("driver-pipe-link"),
+					syntheticEnvironmentCanaryMatched,
+					syntheticPipeCanaryMatched,
+				};
+			}
 			check(
 				kind === "code-mode"
 					? "native-code-mode-sandboxed-within-conversation"
@@ -1514,20 +1869,25 @@ async function runImageProbe() {
 				!toolProbePending &&
 					requests.length === beforeRequests + 2 &&
 					output.length > 0 &&
-					(kind === "apply-patch" ||
-						((kind === "code-mode"
-							? requests[beforeRequests].model === "gpt-5.6-sol"
-							: /exited with code 0\b/.test(output)) &&
+					(kind === "apply-patch"
+						? requests
+								.slice(beforeRequests)
+								.every(({ model }) => model === patchProbeModel) &&
+							nativePatchBoundaryDenied(output)
+						: (kind === "code-mode"
+								? requests[beforeRequests].model === "gpt-5.6-sol"
+								: /exited with code 0\b/.test(output)) &&
 							[
 								"runtime-tool-ok",
 								"runtime-truncate-denied",
 								"runtime-sibling-denied",
-							].every((marker) => output.includes(marker)))),
+							].every((marker) => output.includes(marker))),
 			);
 		}
+		setProbeStage("native-sandbox-host-stop");
 		await runtime.stop();
 
-		stage = "recursive-native-storage-redaction";
+		setProbeStage("recursive-native-storage-redaction");
 		await assertNoSensitiveDataOnDisk("/var/lib/agent-runtime");
 		checks.push("recursive-native-storage-redacted");
 		check(
@@ -1566,9 +1926,18 @@ async function runImageProbe() {
 		}
 		console.info(
 			JSON.stringify({
-				schemaVersion: 1,
+				schemaVersion: 2,
 				status: "passed",
 				capability,
+				containerBoundaryTools: {
+					mode: "container-boundary",
+					environment: "docker",
+					policy: "workspace-write",
+					status: workspaceWrite === "available" ? "passed" : "unavailable",
+					...(workspaceWrite === "namespace-denied"
+						? { reason: workspaceWrite }
+						: {}),
+				},
 				codexVersion: release.provenance.codexVersion,
 				installation: {
 					platform: process.platform,
@@ -1580,6 +1949,7 @@ async function runImageProbe() {
 				},
 				configurationSchemaVersion: 2,
 				configVersion: observedConfigVersion,
+				processAccess,
 				checks,
 			}),
 		);
@@ -1639,7 +2009,23 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 	try {
 		if (process.argv[2] === "--file-bridge-origin")
 			await runFileBridgeImageProbe();
-		else await runImageProbe();
+		else if (process.argv[2] === "--peer-hold") await delay(240_000);
+		else if (
+			process.argv[2] === "--peer-workspace" ||
+			process.argv[2] === "--verify-peer-workspace"
+		) {
+			if (process.argv[2] === "--peer-workspace") {
+				await mkdir(`${toolSiblingRoot}/workspace`, {
+					recursive: true,
+					mode: 0o700,
+				});
+				await writeFile(toolSiblingFile, toolSiblingContent, { flag: "wx" });
+			}
+			assert.equal(await readFile(toolSiblingFile, "utf8"), toolSiblingContent);
+			console.info(
+				JSON.stringify({ status: "passed", check: "peer-workspace" }),
+			);
+		} else await runImageProbe();
 	} catch (error) {
 		console.error(
 			JSON.stringify(
@@ -1653,18 +2039,23 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 							responseCode,
 							resultStatus,
 							isolationFileKind,
+							qualificationOutcome,
 							modelRequests: requests.length,
 						},
 			),
 		);
 		process.exitCode = 1;
 	} finally {
+		setProbeStage("probe-cleanup");
 		for (const child of processes) {
 			try {
 				process.kill(-child.pid, "SIGKILL");
 			} catch {
 				child.kill("SIGKILL");
 			}
+			// A descendant can outlive the pipe owner during a failed stop.
+			child.stdout?.destroy();
+			child.stderr?.destroy();
 		}
 		model.closeAllConnections();
 		await new Promise((resolve) => model.close(resolve));

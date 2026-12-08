@@ -15,6 +15,7 @@ import {
 	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
 import type { Transaction } from "./conversation-execution-common.js";
+import { noteSessionRecoveryWriteV1 } from "./session-recovery-write-transaction.js";
 import { reserveSessionSandboxResumeBudgetV1 } from "./session-sandbox-reserves.js";
 import {
 	decodePersistedWorkloadStateV1,
@@ -375,6 +376,7 @@ export async function requestSessionSandboxResume(
 		row.status === "succeeded" || row.status === "retry_scheduled";
 	if (!reopened && !["pending", "processing"].includes(row.status))
 		return false;
+	noteSessionRecoveryWriteV1(transaction);
 	// Older idle-reclaim receipts may only carry the generation. Use the bound allocation.
 	const [allocation] = await transaction<
 		{ sandbox_id: string; archive_pending: boolean }[]
@@ -550,6 +552,7 @@ export async function readSessionSandboxBinding(
 export async function readMaintenanceSourceAtAdmission(
 	transaction: Transaction,
 	agentId: string,
+	mode: "lock" | "snapshot" = "lock",
 ) {
 	const image = process.env.PLATFORM_MAINTENANCE_CONSUMER_IMAGE;
 	if (!image) return null;
@@ -557,7 +560,7 @@ export async function readMaintenanceSourceAtAdmission(
 		{ directory: string; active: boolean; state: unknown }[]
 	>`select a.maintenance_directory_id as directory, a.maintenance_activated_at is not null as active, w.state
 		from platform.agents a join platform.workload_reconciliations w on w.agent_id=a.id
-		where a.id=${agentId} for share of a,w`;
+		where a.id=${agentId} ${mode === "lock" ? transaction`for share of a,w` : transaction``}`;
 	if (!source || !supportsMaintenanceConsumerV1(source.state, agentId, image))
 		return null;
 	return { directory: source.directory, active: source.active };
@@ -576,6 +579,7 @@ export async function insertSessionSandboxBinding(
 	},
 ): Promise<void> {
 	const binding = parseSessionSandboxBindingV1(input);
+	noteSessionRecoveryWriteV1(transaction);
 	const maintenance = await readMaintenanceSourceAtAdmission(
 		transaction,
 		binding.agentId,

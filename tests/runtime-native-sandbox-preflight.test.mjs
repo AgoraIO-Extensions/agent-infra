@@ -25,21 +25,21 @@ test("native sandbox validator classifies bwrap namespace permission failures", 
 	});
 });
 
-test("native sandbox validator requires both bwrap and Landlock probes", () => {
-	const spawn = fake({
-		"bwrap --version": { status: 0, stdout: "bubblewrap 0.9.0" },
-		"bwrap --unshare-user --unshare-pid --unshare-net --die-with-parent --ro-bind / / --proc /proc --dev /dev /bin/true":
-			{ status: 0 },
-		"setpriv --no-new-privs --landlock-access fs:ioctl-dev -- /bin/true": {
-			status: 1,
-		},
-	});
+test("native sandbox validator records a successful namespace probe", () => {
+	const commands = [];
+	const spawn = (binary, args) => {
+		commands.push([binary, ...args]);
+		return { status: 0 };
+	};
 	assert.deepEqual(diagnoseNativeSandbox({ platform: "linux", spawn }), {
-		status: "failed",
-		code: "NATIVE_SANDBOX_LANDLOCK_UNAVAILABLE",
-		binary: "setpriv",
-		exitCode: 1,
+		status: "passed",
+		code: "NATIVE_SANDBOX_PREREQUISITES_READY",
+		bwrap: "bwrap",
 	});
+	assert.equal(commands.length, 2);
+	assert.deepEqual(commands[0], ["bwrap", "--version"]);
+	assert.equal(commands[1][0], "bwrap");
+	assert.ok(commands[1].includes("--unshare-user"));
 });
 
 test("non-Linux hosts are reported as unavailable instead of passed", () => {

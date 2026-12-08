@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, it, vi } from "vitest";
 import {
 	claudeNativeSkillCatalogV1,
@@ -18,7 +19,9 @@ import {
 	readClaudeNativeSkillFileV1,
 } from "./claude-runtime-driver.js";
 import { piNativeSkillArguments } from "./pi-bootstrap.js";
+import { PiRuntimeDriver } from "./pi-runtime-driver.js";
 import {
+	createAppliedRuntimeSkillDirectoryV1,
 	createFilesystemRuntimeSkillDirectoryV1,
 	RuntimeSkillDirectoryErrorV1,
 } from "./skill-hub-directory.js";
@@ -125,6 +128,131 @@ async function removeFixture(root: string) {
 	await chmod(root, 0o755).catch(() => {});
 	await rm(root, { recursive: true, force: true });
 }
+
+it("lists the Applied Skill for default Pi and refuses a changed mount", async () => {
+	const f = await fixture(true);
+	const state = await mkdtemp(join(tmpdir(), "pi-applied-metadata-"));
+	const generationId = "e".repeat(64);
+	const configurationRevision = 4;
+	const syncRevision = 2;
+	const { agentId, agentVersion, skillVersion, grant, targetPath } = f.input;
+	const binding = {
+		schemaVersion: 1 as const,
+		agentId,
+		agentVersion,
+		skillName: f.input.manifest.name,
+		configurationRevision,
+		syncRevision,
+	};
+	const skillDirectory = createAppliedRuntimeSkillDirectoryV1({
+		root: f.root,
+		agentId,
+		agentVersion,
+		configurationRevision,
+		generationId,
+		projections: [f.input],
+		appliedBindings: [
+			{
+				...binding,
+				skillVersion,
+				grant,
+				state: "synced",
+				failureReason: null,
+				appliedReceipt: {
+					...binding,
+					skillVersionId: skillVersion.skillVersionId,
+					packageDigest: skillVersion.packageDigest,
+					manifestDigest: skillVersion.manifestDigest,
+					generationId,
+					targetPath,
+					readOnly: true,
+				},
+			},
+		],
+	});
+	const driver = await PiRuntimeDriver.open({
+		path: state,
+		configVersion: "configuration-a",
+		defaultModelOptionId: "primary",
+		defaultReasoningLevel: "high",
+		modelOptions: [
+			{
+				modelOptionId: "primary",
+				nativeModelId: "configured/model",
+				reasoningLevels: ["high"],
+			},
+		],
+		skillDirectory,
+		launch: async () => ({
+			command: process.execPath,
+			args: [
+				fileURLToPath(new URL("./pi-peer.test-support.mjs", import.meta.url)),
+			],
+			env: {},
+		}),
+	});
+	const scope = {
+		agentId,
+		conversationId: "conversation-a",
+		executionId: "execution-a",
+		sessionGeneration: 1,
+	};
+	const selection = {
+		schemaVersion: 1 as const,
+		modelOptionId: "primary",
+		reasoningLevel: "high",
+	};
+	try {
+		const accepted = await driver.execute({
+			schemaVersion: 2,
+			kind: "submit-turn",
+			...scope,
+			turnId: "turn-a",
+			operationId: "operation-a",
+			input: { text: "synthetic input", attachments: [] },
+			selection,
+		});
+		const authority = {
+			principal: { kind: "user" as const, id: "reader" },
+			scope,
+		};
+		const read = {
+			nativeSessionRef: accepted.nativeSessionRef,
+			signal: new AbortController().signal,
+			expiresAt: Date.now() + 10_000,
+			assertCurrent: () => authority,
+			revalidate: async () => authority,
+		};
+		await expect(
+			driver.readNativeMetadataV1("skills", read),
+		).resolves.toMatchObject({
+			selector: "skills",
+			capabilities: [
+				{ name: "workspace-summary", source: { version: "1.0.0" } },
+			],
+		});
+		await expect(
+			driver.readNativeSkill(
+				{ ...read, revalidate: async () => {} },
+				"workspace-summary",
+				"references/expected.txt",
+			),
+		).resolves.toEqual(new TextEncoder().encode(reference));
+		const entry = join(f.root, targetPath, "SKILL.md");
+		await chmod(entry, 0o644);
+		await writeFile(entry, content.toLowerCase());
+		await chmod(entry, 0o444);
+		await expect(
+			driver.readNativeMetadataV1("skills", read),
+		).rejects.toMatchObject({
+			code: "RUNTIME_SKILL_DIRECTORY_UNAVAILABLE",
+		});
+	} finally {
+		await driver.close();
+		await rm(state, { recursive: true, force: true });
+		await removeFixture(f.root);
+	}
+});
 
 it.each(["SKILL.md", "references/expected.txt"])(
 	"reads canonical mounted Skill path through Claude bridge: %s",

@@ -80,6 +80,52 @@ describe("Platform API Worker native metadata reader", () => {
 		).toBeUndefined();
 	});
 
+	it.each(["current", "foreign", "revoked", "expired"] as const)(
+		"delivers a refusal only with its original current binding (%s)",
+		async (mode) => {
+			let current = true;
+			let now = binding.readStartedAt;
+			const requestContext = nativeMetadataTestContext(
+				identity,
+				binding,
+				() => now,
+			);
+			const reader = createRuntimeNativeMetadataWorkerReaderV1({
+				requestRegistry: createRuntimeNativeMetadataRequestRegistryV1({
+					now: () => now,
+				}),
+				resolveRequest: async () => (current ? binding : null),
+				gateway: {
+					read: async () => ({
+						...binding,
+						originalHostScopeRef:
+							mode === "foreign"
+								? "foreign-host"
+								: binding.originalHostScopeRef,
+						unavailableReason: "session_not_loaded",
+					}),
+				},
+			});
+			const refusal = await reader.read(
+				identity,
+				binding.scope.conversationId,
+				binding.scope.executionId,
+				"skills",
+				requestContext,
+			);
+			if (mode === "foreign") {
+				expect(refusal).toBeNull();
+				return;
+			}
+			expect(refusal).toBe("session_not_loaded");
+			if (mode === "revoked") current = false;
+			if (mode === "expired") now = binding.expiresAt;
+			const delivery = requestContext.verifyDelivery(identity);
+			if (mode === "current") await expect(delivery).resolves.toBeUndefined();
+			else await expect(delivery).rejects.toThrow();
+		},
+	);
+
 	it("fails closed when Worker response crosses the binding", async () => {
 		const reader = createRuntimeNativeMetadataWorkerReaderV1({
 			requestRegistry: createRuntimeNativeMetadataRequestRegistryV1({
