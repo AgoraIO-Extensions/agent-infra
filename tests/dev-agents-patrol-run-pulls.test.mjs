@@ -335,3 +335,75 @@ test("a PR outside the list reaches its primary Issue's owner, and none reaches 
 		run.close();
 	}
 });
+
+// #5376 AC-4: an Agent PR whose current head passed its required checks with
+// no review conclusion for that head tells its owner, once per head, to
+// dispatch the independent review; a stopped owner gets one wake-up.
+test("a PR whose head passed its checks without a review of that head tells its owner once per head", async () => {
+	const head = "a".repeat(40);
+	const due = (number, issue, fields = {}) =>
+		agentPull(number, issue, {
+			mergeStateStatus: "CLEAN",
+			requiredChecks: "passed",
+			headSha: head,
+			headReviewed: false,
+			...fields,
+		});
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		closed: [706],
+		pulls: [
+			due(700, 701),
+			// None of these is due: a review of the head, a Draft, checks still
+			// running or failed, a closed Issue, a PR from a fork.
+			due(702, 702, { headReviewed: true }),
+			due(703, 703, { isDraft: true }),
+			due(704, 704, { requiredChecks: "pending", mergeStateStatus: "BLOCKED" }),
+			due(705, 705, { requiredChecks: "failed", mergeStateStatus: "BLOCKED" }),
+			due(706, 706),
+			due(707, 707, { crossRepository: true }),
+		],
+	};
+	const run = harness(world);
+	try {
+		for (const issue of ["701", "702", "703", "704", "705", "706", "707"])
+			run.state("own", issue, "--session", OWNER);
+		await run.round();
+		const notices = run.notices(OWNER);
+		assert.deepEqual(
+			notices.map((item) => item.key),
+			["pr-700"],
+		);
+		assert.equal(notices[0].state, `review:${head}`);
+		assert.match(notices[0].text, /PR #700/);
+		assert.match(notices[0].text, new RegExp(`当前 head \`${head}\``));
+		assert.match(notices[0].text, /派独立评审/);
+		const wakes = () =>
+			run.codex.queued.filter((item) => item.session === OWNER);
+		assert.equal(wakes().length, 1);
+		// The same head is not told again, and no second wake-up is queued.
+		await run.round();
+		assert.equal(run.notices(OWNER).length, 1);
+		assert.equal(wakes().length, 1);
+		// A new head is told again; the wake-up still in the queue is not
+		// queued a second time.
+		const next = "b".repeat(40);
+		world.pulls[0].headSha = next;
+		await run.round();
+		const renewed = run.notices(OWNER).filter((item) => item.key === "pr-700");
+		assert.deepEqual(
+			renewed.map((item) => item.state),
+			[`review:${next}`],
+		);
+		assert.equal(wakes().length, 1);
+		// A review of the new head ends it: the notice is not sent again.
+		world.pulls[0].headReviewed = true;
+		const report = await run.round();
+		assert.equal(
+			report.findings.some((item) => item.key === "pr-700"),
+			false,
+		);
+	} finally {
+		run.close();
+	}
+});
