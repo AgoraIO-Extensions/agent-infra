@@ -4,7 +4,7 @@
 // directory is outside the repository and holds redacted text only.
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
@@ -1529,6 +1529,12 @@ export function answerAsk(
 	});
 	const notified = [];
 	const errors = [];
+	// One notice topic per task, so answers to two tasks of the same Issue do
+	// not replace each other; a key too long for a topic is hashed.
+	const topic =
+		`answer-${key}`.length <= 40
+			? `answer-${key}`
+			: `answer-${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
 	for (const issue of record.waiting ?? []) {
 		const target = owner(issue, { dir })?.session;
 		// The owner answering its own task needs no notice.
@@ -1537,7 +1543,7 @@ export function answerAsk(
 			notify(
 				issue,
 				`人工事项 ${key} 已由${from === "user" ? "用户" : `会话 ${from} `}答复：${answer}。下一步：按 ADR-0064 当轮把答复写进 #${issue} 正文的「已定 / 不做」一节，再按答复继续推进。`,
-				{ from: sender, key: "answer", dir, now },
+				{ from: sender, key: topic, dir, now },
 			);
 			notified.push({ issue, session: target });
 		} catch (error) {

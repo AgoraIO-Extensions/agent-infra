@@ -327,6 +327,20 @@ test("a person's task answered from any session is resolved with the answer and 
 		run.state("own", "592", "--session", OWNER);
 		register(591);
 		register(592);
+		// A second task on #592 with a key too long for a notice topic.
+		const long = "human-592-model-account-maintainer-confirmation";
+		run.state(
+			...["blocker", "open", long, "--agent", "main", "--issue", "592"],
+			...[
+				"--who",
+				"user",
+				"--action",
+				"是否同意改用已有测试账户",
+				"--reason",
+				"scope",
+			],
+			...ASK_ARGS,
+		);
 		// Another main session relays the answer: the source is that session.
 		const answered = JSON.parse(
 			run.stateAs(OTHER, "answer", "human-591", "保留，我来联系维护方"),
@@ -339,11 +353,17 @@ test("a person's task answered from any session is resolved with the answer and 
 			from: OTHER,
 			at: record.updatedAt,
 		});
-		// Outside a Codex session the answer is the user's.
+		// Outside a Codex session the answer is the user's. Two tasks of one
+		// Issue answered by the same source both reach the owner.
 		run.state("answer", "human-592", "不保留，改用已有测试账户");
+		run.state("answer", long, "同意");
 		assert.equal(run.blocker("human-592").answer.from, "user");
 		const notices = told();
-		assert.equal(notices.length, 2);
+		assert.equal(notices.length, 3);
+		assert.match(
+			notices.join("\n"),
+			new RegExp(`人工事项 ${long} 已由用户答复：同意。`),
+		);
 		assert.match(
 			notices.join("\n"),
 			new RegExp(
