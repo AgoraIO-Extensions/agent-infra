@@ -35,7 +35,7 @@ import {
 	diagnose,
 	PR_AGENT_LOGINS,
 	readPullRequest,
-	requiredCheckState,
+	requiredCheckResult,
 } from "./pr-blockers.mjs";
 import {
 	ASK_REASONS,
@@ -100,7 +100,7 @@ headRef{compare(headRef:"main"){aheadBy}}
 comments(last:30){nodes{body author{login}}}
 reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){nodes{author{login} commit{oid}}}
 commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename
-... on CheckRun{name status conclusion startedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id}}}}
+... on CheckRun{name status conclusion startedAt completedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id}}}}
 ... on StatusContext{context state targetUrl createdAt}}}}}}}}}}}`;
 
 function hoursSince(iso, now) {
@@ -153,7 +153,12 @@ const clause = (text) => String(text).replace(/。$/, "");
 // the PR's primary Issue and none to the user (ADR-0062); items GitHub still
 // has to settle go nowhere. A PR whose primary Issue is closed gets no notice:
 // closed Issues take part in no notice.
-function pullFinding(pull, context, now, { blocker, detail } = {}) {
+function pullFinding(
+	pull,
+	context,
+	now,
+	{ blocker, detail, covered = !!blocker } = {},
+) {
 	if (!agentPull(pull)) return null;
 	const numbers = extractPrimaryIssueNumbers(pull.body);
 	const issue = numbers.length === 1 ? numbers[0] : null;
@@ -223,6 +228,32 @@ function pullFinding(pull, context, now, { blocker, detail } = {}) {
 		extractAgentSessionId(pull.body) ||
 		null;
 	const status = context.sessionStatus(session);
+	// The current head's required checks ended after the owner's last hook
+	// event, so the owner has not seen the result, and no blocker waits on this
+	// PR, not even one this round resolved (#5376): tell it the result. A review that is due already says the
+	// checks passed. Its state names the head and the result, so each is told
+	// once; the owner need not declare a blocker to hear it.
+	const finished = Date.parse(pull.checksFinishedAt ?? "");
+	const checksDone =
+		!reviewDue &&
+		!covered &&
+		!context.pullWaited?.(pull.number) &&
+		["passed", "failed"].includes(pull.requiredChecks) &&
+		!!pull.headSha &&
+		Number.isFinite(finished) &&
+		finished > (context.lastActive?.(session) ?? 0);
+	if (checksDone) {
+		const names = (pull.checkNames ?? []).join("、") || "必需检查";
+		add(
+			`checks:${pull.headSha}:${pull.requiredChecks}`,
+			pull.requiredChecks === "passed"
+				? `当前 head \`${pull.headSha}\` 的必需检查（${names}）在 ${utcNow(new Date(finished))} 通过`
+				: `当前 head \`${pull.headSha}\` 的必需检查 ${names} 在 ${utcNow(new Date(finished))} 未通过`,
+			pull.requiredChecks === "passed"
+				? "按本会话当前 goal 继续推进这个 PR"
+				: "读失败 job 的日志并修复；全部为 CANCELLED 且没有新提交时，重跑一次即可",
+		);
+	}
 	if (context.takingOver?.(session))
 		add(
 			"owner-replacing",
@@ -259,8 +290,9 @@ function pullFinding(pull, context, now, { blocker, detail } = {}) {
 			problems.map((item) => item.next),
 		),
 		sessions: ["active", "idle"].includes(status) ? [session] : [],
-		// A stopped owner is woken for a review that is due.
-		wake: reviewDue,
+		// A stopped owner is woken for a review that is due and for a check
+		// result it has not seen.
+		wake: reviewDue || checksDone,
 		human: false,
 	};
 }
@@ -702,6 +734,17 @@ export function evaluate(snapshot, now = new Date()) {
 		deployStatus: snapshot.deployStatus,
 		issueOpen: snapshot.issueOpen ?? (() => undefined),
 		issueRead: snapshot.issueRead ?? (() => undefined),
+		// When a session last ran a hook event (its lease), or its newest
+		// rollout write without leases; undefined when unknown.
+		lastActive: snapshot.lastActive ?? (() => undefined),
+		// Whether an unresolved blocker waits on PR `number` (`pr:<n>`).
+		pullWaited: (number) =>
+			(snapshot.blockers ?? []).some(
+				(record) =>
+					record.status !== "resolved" &&
+					record.wait?.kind === "pr" &&
+					record.wait.pr === number,
+			),
 		blockerStatus: (key) =>
 			(snapshot.blockers ?? []).find((record) => record.key === key)?.status,
 	};
@@ -786,6 +829,7 @@ export function evaluate(snapshot, now = new Date()) {
 			const finding = pullFinding(pull, context, now, {
 				blocker: waiting,
 				detail,
+				covered: !!blocker,
 			});
 			if (finding) findings.push(finding);
 		}
@@ -1519,41 +1563,50 @@ export function openPulls(run = gh) {
 	// Reviews and comments by PR-Agent are not the independent review.
 	const human = (item) => !PR_AGENT_LOGINS.has(item.author?.login);
 	return {
-		pulls: data.repository.pullRequests.nodes.map((pull) => ({
-			number: pull.number,
-			title: pull.title,
-			url: pull.url,
-			isDraft: pull.isDraft,
-			updatedAt: pull.updatedAt,
-			mergeable: pull.mergeable,
-			mergeStateStatus: pull.mergeStateStatus,
-			baseRefName: pull.baseRefName,
-			body: pull.body ?? "",
-			labels: pull.labels.nodes.map((label) => label.name),
-			behindBy:
-				pull.baseRefName === "main" ? (pull.headRef?.compare?.aheadBy ?? 0) : 0,
-			comments: pull.comments.nodes.map((comment) => comment.body ?? ""),
-			headSha: pull.headRefOid ?? null,
-			crossRepository: pull.isCrossRepository === true,
-			requiredChecks: requiredCheckState(
+		pulls: data.repository.pullRequests.nodes.map((pull) => {
+			const checks = requiredCheckResult(
 				rules,
 				pull.baseRefName,
 				pull.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ??
 					[],
-			),
-			// The current head has a review conclusion: a review of that commit,
-			// or a comment naming its full SHA.
-			headReviewed:
-				!!pull.headRefOid &&
-				((pull.reviews?.nodes ?? []).some(
-					(review) => human(review) && review.commit?.oid === pull.headRefOid,
-				) ||
-					pull.comments.nodes.some(
-						(comment) =>
-							human(comment) &&
-							String(comment.body ?? "").includes(pull.headRefOid),
-					)),
-		})),
+			);
+			return {
+				number: pull.number,
+				title: pull.title,
+				url: pull.url,
+				isDraft: pull.isDraft,
+				updatedAt: pull.updatedAt,
+				mergeable: pull.mergeable,
+				mergeStateStatus: pull.mergeStateStatus,
+				baseRefName: pull.baseRefName,
+				body: pull.body ?? "",
+				labels: pull.labels.nodes.map((label) => label.name),
+				behindBy:
+					pull.baseRefName === "main"
+						? (pull.headRef?.compare?.aheadBy ?? 0)
+						: 0,
+				comments: pull.comments.nodes.map((comment) => comment.body ?? ""),
+				headSha: pull.headRefOid ?? null,
+				crossRepository: pull.isCrossRepository === true,
+				requiredChecks: checks.state,
+				// The required checks that decided the state, and when the last of
+				// their results came in.
+				checkNames: checks.names,
+				checksFinishedAt: checks.finishedAt,
+				// The current head has a review conclusion: a review of that commit,
+				// or a comment naming its full SHA.
+				headReviewed:
+					!!pull.headRefOid &&
+					((pull.reviews?.nodes ?? []).some(
+						(review) => human(review) && review.commit?.oid === pull.headRefOid,
+					) ||
+						pull.comments.nodes.some(
+							(comment) =>
+								human(comment) &&
+								String(comment.body ?? "").includes(pull.headRefOid),
+						)),
+			};
+		}),
 	};
 }
 
@@ -1871,6 +1924,13 @@ export async function patrol({
 			errors,
 		};
 		const status = (id) => sessionStatus(id, snapshot.sessions, now);
+		// The session's last hook event once leases exist, else its newest
+		// rollout write.
+		snapshot.lastActive = (id) => {
+			const entry = snapshot.sessions.get(id);
+			if (entry?.renewedAt === undefined) return entry?.mtimeMs;
+			return Date.parse(entry.renewedAt ?? "") || undefined;
+		};
 		snapshot.disk = { freeBytes: codex.freeBytes(diskPath) };
 		snapshot.github = github.status();
 		if (snapshot.github.error === "network")
@@ -2055,13 +2115,7 @@ export async function patrol({
 			const options = {
 				owners: snapshot.owners,
 				sessionStatus: status,
-				// The session's last hook event once leases exist, else its newest
-				// rollout write.
-				lastActive: (id) => {
-					const entry = snapshot.sessions.get(id);
-					if (entry?.renewedAt === undefined) return entry?.mtimeMs;
-					return Date.parse(entry.renewedAt ?? "") || undefined;
-				},
+				lastActive: snapshot.lastActive,
 				woken: readJson(join(dir, "patrol", "woken.json"), {}),
 				now,
 			};

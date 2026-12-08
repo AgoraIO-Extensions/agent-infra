@@ -2441,4 +2441,58 @@ test("the open PR list reads the head's required checks and review conclusion", 
 	);
 	assert.equal(pulls[0].headSha, head);
 	assert.equal(pulls[0].crossRepository, false);
+	// When the result came in (#5376): the required check runs' completion, or
+	// a finished status's creation; unknown while pending or without a time.
+	const finished = openPulls(() =>
+		JSON.stringify({
+			data: {
+				repository: {
+					...answer.data.repository,
+					pullRequests: {
+						nodes: [
+							node(7, {
+								commits: rollup([
+									{
+										...check("PR Gate", "SUCCESS"),
+										completedAt: "2026-12-08T10:20:00Z",
+									},
+									{
+										...check("Extra", "FAILURE"),
+										completedAt: "2026-12-08T11:00:00Z",
+									},
+								]),
+							}),
+							node(8, {
+								commits: rollup([
+									{
+										__typename: "StatusContext",
+										context: "PR Gate",
+										state: "FAILURE",
+										createdAt: "2026-12-08T10:30:00Z",
+									},
+								]),
+							}),
+							node(9, { commits: rollup([]) }),
+							node(10),
+						],
+					},
+				},
+			},
+		}),
+	).pulls;
+	assert.deepEqual(
+		finished.map((pull) => [
+			pull.number,
+			pull.requiredChecks,
+			pull.checkNames,
+			pull.checksFinishedAt,
+		]),
+		[
+			[7, "passed", ["PR Gate"], "2026-12-08T10:20:00.000Z"],
+			[8, "failed", ["PR Gate"], "2026-12-08T10:30:00.000Z"],
+			[9, "pending", [], null],
+			// A check run read without its completion time.
+			[10, "passed", ["PR Gate"], null],
+		],
+	);
 });
