@@ -28,6 +28,23 @@ test("accepts the complete trusted workflow set", async () => {
   assert.deepEqual(validateWorkflowDocuments(await actualWorkflows()), []);
 });
 
+test("HCI Chart publication refuses unprotected sources, extra credentials and unverified receipts", async () => {
+  const original = await actualWorkflows();
+  for (const mutate of [
+    (w) => { w.on.push = {}; },
+    (w) => { w.jobs.publish.if = "true"; },
+    (w) => { w.jobs.publish.steps[0].with.ref = "latest"; },
+    (w) => { w.jobs.publish.permissions["id-token"] = "write"; },
+    (w) => { w.jobs.publish.steps.at(-3).run = "true"; },
+    (w) => { w.jobs.publish.steps.at(-2).env.GHCR_TOKEN = "${{ secrets.RELEASE_TOKEN }}"; },
+    (w) => { w.jobs.publish.steps.at(-1).with.path = "${{ runner.temp }}"; },
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["publish-hci-chart.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("HCI Chart publication")));
+  }
+});
+
 test("HCI deployment refuses extra entry points and unprotected execution", async () => {
   const original = await actualWorkflows();
   for (const mutate of [

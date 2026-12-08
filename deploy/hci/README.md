@@ -49,3 +49,18 @@ Deployment 与实际 Pod 镜像、操作 PVC Bound，以及 Pod 容器使用的�
 预检无法确认时结束作业，不进入供应方 runner。发布前须确认 runner 调度及敏感内网隔离、
 机器凭据和供应方证据挂载已经实装。
 当前现场批准和首次发布由供应方 owner 与发布 Agent 核验。
+
+## 首装 Chart 制品
+
+`chart/` 从已核对的 0.2.7 发布包派生，0.2.8 的原生对象沿用 0.2.5 的渲染标签。
+原生 API 继续对渲染后的 ConfigMap 和 Secret 计算 checksum。公开 Chart 只保存无秘密默认值，
+实际环境配置和秘密由现有受保护渠道供给。
+
+通过受保护 main 的 **Publish HCI chart** 工作流发布 0.2.8。工作流从实际触发提交校验渲染及打包边界，
+在具名 OCI 路径发布，并按 manifest digest 回读核对包字节。回执包含实际 Git 源、Chart 版本及两个摘要。
+后续 PR 使用回执中可回读的来源绑定执行器和私有候选。Chart 发布本身不执行 HCI 部署。
+
+本地用 Helm 3.18.5 和 `node --test tests/hci-chart.test.mjs` 复现。比较基线由固定 Git
+`a53a0776942cd67303ca0fd48adb62bee6960bec` 的 0.2.5 离线包使用
+`tests/fixtures/hci-chart/native-values.yaml` 渲染，只使用合成凭据。渲染能力设为 Kubernetes 1.16.14
+和 `configuration.konghq.com/v1`。
