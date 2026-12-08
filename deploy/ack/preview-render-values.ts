@@ -113,7 +113,7 @@ export async function previewImagePullContext(slot: PreviewInstallationSlot, rel
 	return { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference };
 }
 
-export async function renderPreviewValues(slot: PreviewInstallationSlot, release: Release, chart: string, options: RenderOptions = {}) {
+export async function renderPreviewValues(slot: PreviewInstallationSlot, release: Release, options: RenderOptions = {}) {
 	const { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference } =
 		await previewImagePullContext(slot, release);
 	const secrets = join(root, ".secrets", selected);

@@ -640,8 +640,10 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
   diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。步骤失败时，回执的该步骤记录、Summary 与 run
-  日志另列该步骤输出中的错误码：只取形如 `ABC_DEF` 的大写 token，不取其后文本，按出现顺序最多 3 个，没有时为
-  `none`；预览写入的结果行沿用同一规则。基准同步的公开回执另列变化文件的相对路径、
+  日志另列该步骤输出中的错误码：只取位于输出行首（可带 `Error:`、`deploy.sh:` 等错误前缀）、其后为冒号或行尾的
+  `ABC_DEF` 形大写 token，每行最多一个，不取其后文本，也不取赋值、引号或结构化字段中的值；按出现顺序最多 3 个，
+  没有时为 `none`。输出由执行器直接捕获的 `preflight-manifest` 失败时同样记为失败步骤，其原始输出仍不进入任何日志；预览
+  写入的结果行沿用同一规则。基准同步的公开回执另列变化文件的相对路径、
   SHA-256 与字节回读结论。日志 Secret 位于执行器专用的日志 namespace，部署凭据保存在独立 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
   `status`、`diff`、`verify` 继续只读。
 

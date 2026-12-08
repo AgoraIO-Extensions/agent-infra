@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ExecFileSyncOptions } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -155,6 +155,21 @@ export function previewStepErrorCodes(error: unknown): string[] | undefined {
 		level = (level as { cause?: unknown }).cause;
 	}
 	return step ? stepErrorCodes(parts.join("\n")) : undefined;
+}
+
+// A child writing to the private log fails with the output it wrote there, so the result
+// still lists that step's error codes while the text stays in the log.
+export function loggedChild(file: string, fd: number, command: string, args: string[], options: Omit<ExecFileSyncOptions, "stdio">) {
+	const start = fstatSync(fd).size;
+	try {
+		execFileSync(command, args, { ...options, stdio: ["ignore", fd, fd] });
+	} catch (error) {
+		let stdout = "";
+		try {
+			stdout = readFileSync(file).subarray(start).toString("utf8");
+		} catch {}
+		throw Object.assign(error as Error, { stdout });
+	}
 }
 
 type DestroyObservation = ReturnType<typeof observeDestroyTarget>;
@@ -402,7 +417,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				await verifyPreviewPullImages(slot, target, { postgresImage: approved.postgresImage });
 				const filters = ["--filter", "@agent-infra/platform-core...", "--filter", "@agent-infra/agent-runtime...",
 					"--filter", "@agent-infra/model-catalog...", "--filter", "@agent-infra/image-registry..."];
-				const dependency = (args: string[]) => execFileSync("pnpm", args, { env, cwd: checkout, timeout: 15 * 60_000, stdio: ["ignore", fd, fd] });
+				const dependency = (args: string[]) => loggedChild(log, fd, "pnpm", args, { env, cwd: checkout, timeout: 15 * 60_000 });
 				dependency(["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters]);
 				dependency([...filters, "run", "build"]);
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);

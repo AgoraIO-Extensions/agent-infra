@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
 import {
+	loggedChild,
 	networkPolicyEnvironment,
 	openPreviewLog,
 	previewCommand,
@@ -57,7 +58,7 @@ test("a preview failure prints only its code and its child-process output error 
 			status: 1,
 			stdout: "",
 			stderr:
-				"Error: UPGRADE FAILED: PREVIEW_CHART_HOST_INVALID on preview.internal.example 10.1.2.3 password=SECRET_X",
+				"Error: UPGRADE FAILED: PREVIEW_CHART_HOST_INVALID: preview.internal.example 10.1.2.3 password=SECRET_X",
 		},
 	);
 	assert.equal(previewFailureCode(failed), "PREVIEW_DEPLOYMENT_FAILED");
@@ -92,6 +93,34 @@ test("a preview failure prints only its code and its child-process output error 
 		previewFailureCode(new Error("PREVIEW_X detail")),
 		"PREVIEW_DEPLOYMENT_FAILED",
 	);
+});
+
+test("a dependency step writing to the private log keeps its own error codes for the result", (t) => {
+	const { dir } = fixture(t);
+	const log = join(dir, "command.log");
+	const fd = openPreviewLog(log);
+	t.after(() => closeSync(fd));
+	appendFileSync(fd, "Error: EARLIER_STEP_FAILED\n");
+	const failure =
+		"Error: PNPM_BUILD_FAILED: preview.internal.example password=SECRET_X";
+	assert.throws(
+		() =>
+			loggedChild(
+				log,
+				fd,
+				process.execPath,
+				[
+					"-e",
+					`console.log("building"); console.error(${JSON.stringify(failure)}); process.exit(1);`,
+				],
+				{},
+			),
+		(error) => {
+			assert.deepEqual(previewStepErrorCodes(error), ["PNPM_BUILD_FAILED"]);
+			return true;
+		},
+	);
+	assert.ok(readFileSync(log, "utf8").includes(failure));
 });
 
 test("only the protected workflow and exact slot confirmation can select destroy", (t) => {

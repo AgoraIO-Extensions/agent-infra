@@ -930,7 +930,7 @@ test("a failed model preflight keeps only its output error codes for the public 
 	writeFileSync(
 		join(work, "deploy/ack/template-model-preflight.mjs"),
 		[
-			'process.stderr.write("TEMPLATE_PREFLIGHT_MODEL_TIMEOUT model.internal.example:443 token=sk-FAKE\\n");',
+			'process.stderr.write("Error: TEMPLATE_PREFLIGHT_MODEL_TIMEOUT: model.internal.example:443 token=sk-FAKE\\n");',
 			"process.exitCode = 1;",
 		].join("\n"),
 	);

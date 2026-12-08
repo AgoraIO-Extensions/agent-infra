@@ -4,6 +4,7 @@ import {
 	mkdirSync,
 	readFileSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -214,8 +215,21 @@ export function servePreviewRecovery(path) {
 			value = route.endsWith("/zip")
 				? Buffer.from(github[route], "base64")
 				: github[route];
-		} else if (tool === "pnpm") value = "";
-		else {
+		} else if (tool === "pnpm") {
+			// The real step writes to the private log descriptor and fails without captured output.
+			if (mode === "dependency-failed" && args.includes("build")) {
+				writeSync(
+					options.stdio[1],
+					"Error: PREVIEW_FIXTURE_BUILD_FAILED: preview.internal.example password=SECRET_X\n",
+				);
+				throw Object.assign(new Error("Command failed: pnpm run build"), {
+					status: 1,
+					stdout: null,
+					stderr: null,
+				});
+			}
+			value = "";
+		} else {
 			assert(
 				tool === "unzip" || (tool === "git" && args[0] === "check-ref-format"),
 				tool + " " + args.join(" "),

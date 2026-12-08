@@ -172,7 +172,7 @@ function fixture(t, id) {
 test("render keeps the selected preview's images, validation and installation material together for every slot", async (t) => {
 	for (const id of ["p1", "p2", "p3", "p4", "p5"]) {
 		const f = fixture(t, id);
-		const result = await renderPreviewValues(f.slot, f.release, chart);
+		const result = await renderPreviewValues(f.slot, f.release);
 		assert.equal(result.prefix, f.target);
 		assert.equal(result.values.images.web, f.target + "/web@" + digest);
 		assert.equal(
@@ -206,11 +206,10 @@ test("render keeps the selected preview's images, validation and installation ma
 test("render refuses other slots' release, UID material, Registry path and manifest file", async (t) => {
 	const f = fixture(t, "p2");
 	await assert.rejects(
-		renderPreviewValues(
-			f.slot,
-			{ ...f.release, source: { ...f.release.source, previewSlot: "p3" } },
-			chart,
-		),
+		renderPreviewValues(f.slot, {
+			...f.release,
+			source: { ...f.release.source, previewSlot: "p3" },
+		}),
 		/PREVIEW_RENDER_SOURCE_INVALID/,
 	);
 	f.setLane({
@@ -221,7 +220,7 @@ test("render refuses other slots' release, UID material, Registry path and manif
 		},
 	});
 	await assert.rejects(
-		renderPreviewValues(f.slot, f.release, chart),
+		renderPreviewValues(f.slot, f.release),
 		/PREVIEW_RENDER_REGISTRY_INVALID/,
 	);
 	f.setLane(f.lane);
@@ -230,7 +229,7 @@ test("render refuses other slots' release, UID material, Registry path and manif
 		namespace: "agent-infra",
 	});
 	await assert.rejects(
-		renderPreviewValues(f.slot, f.release, chart),
+		renderPreviewValues(f.slot, f.release),
 		/PREVIEW_RENDER_INSTALLATION_INVALID/,
 	);
 	f.material("material/installation.json", f.installation);
@@ -240,7 +239,7 @@ test("render refuses other slots' release, UID material, Registry path and manif
 	const foreign = f.config(".secrets/p3/material/marker", "do not import");
 	symlinkSync(foreign, join(f.root, ".secrets/p2/material/foreign"));
 	await assert.rejects(
-		renderPreviewValues(f.slot, f.release, chart),
+		renderPreviewValues(f.slot, f.release),
 		/PREVIEW_RENDER_PATH_INVALID/,
 	);
 });
@@ -248,7 +247,7 @@ test("render refuses other slots' release, UID material, Registry path and manif
 test("render keeps an unscoped p1 installation on the original shared pull prefix", async (t) => {
 	const f = fixture(t, "p1");
 	delete f.release.source.previewSlot;
-	const result = await renderPreviewValues(f.slot, f.release, chart, {
+	const result = await renderPreviewValues(f.slot, f.release, {
 		expectedUid: uid,
 	});
 	assert.equal(result.prefix, f.lane.images.pullPrefix);
@@ -256,7 +255,7 @@ test("render keeps an unscoped p1 installation on the original shared pull prefi
 		result.releaseReferences.every((ref) => !ref.includes("/preview/p1/")),
 	);
 	await assert.rejects(
-		renderPreviewValues(f.slot, f.release, chart, {
+		renderPreviewValues(f.slot, f.release, {
 			expectedUid: installationId,
 		}),
 		/PREVIEW_RENDER_INSTALLATION_INVALID/,
@@ -285,7 +284,7 @@ test("the cache group limit follows the lane's retained template releases", asyn
 				";",
 		),
 	);
-	await assert.rejects(renderPreviewValues(f.slot, f.release, chart), {
+	await assert.rejects(renderPreviewValues(f.slot, f.release), {
 		message: "PREVIEW_RENDER_CACHE_LIMIT: 8 groups exceed the limit 4",
 	});
 	f.setLane({
@@ -297,7 +296,7 @@ test("the cache group limit follows the lane's retained template releases", asyn
 			],
 		},
 	});
-	const result = await renderPreviewValues(f.slot, f.release, chart);
+	const result = await renderPreviewValues(f.slot, f.release);
 	assert.equal(result.values.imageCaches.groups.length, 8);
 });
 
@@ -308,7 +307,7 @@ test("ordinary Web rendering does not require a private Skill delivery image lit
 		worker,
 		readFileSync(worker, "utf8").replace(/^const worker = .*;\n/mu, ""),
 	);
-	const result = await renderPreviewValues(f.slot, f.release, chart);
+	const result = await renderPreviewValues(f.slot, f.release);
 	assert.equal(
 		result.values.images.worker,
 		f.target + "/platform-worker@" + digest,
@@ -422,6 +421,24 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 			args.includes('automaticTemplatePublication={"enabled":false}'),
 		),
 	);
+	// The certificate overlay outranks the generated values and cannot replace the checked cache groups.
+	const certificate = readFileSync(overlay, "utf8");
+	writeFileSync(
+		overlay,
+		JSON.stringify({
+			...JSON.parse(certificate),
+			imageCaches: {
+				groups: [1, 2, 3, 4, 5].map((index) => [
+					"registry.example/extra@sha256:" + String(index).repeat(64),
+					f.target + "/platform-worker@" + digest,
+				]),
+			},
+		}),
+	);
+	const calls = helmCalls.length;
+	await assert.rejects(render(), /PREVIEW_CHART_INPUT_INVALID/);
+	assert.equal(helmCalls.length, calls);
+	writeFileSync(overlay, certificate);
 	ingress.spec.ingressClassName = "wrong-nginx";
 	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
 	ingress.spec.ingressClassName = ingressClassName;

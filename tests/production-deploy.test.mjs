@@ -4834,11 +4834,17 @@ test("#5178 a failed step lists its first three output error codes and nothing e
 	assert.ok(h.receipt().steps.every((step) => step.exitCode === 0));
 	assert.ok(h.receipt().steps.every((step) => step.errorCodes.length === 0));
 	const output = [
-		"Error: CACHE_GROUP_LIMIT_EXCEEDED: 106 > 102 while rendering for api.internal.example:6443",
+		"file:///runner/_work/helm/agent-infra/scripts/render-values.mjs:185",
+		"if (groups > limit) throw new Error(`CACHE_GROUP_LIMIT_EXCEEDED: ${groups} > ${limit}`);",
+		"",
+		"Error: CACHE_GROUP_LIMIT_EXCEEDED: 106 > 102 while rendering RENDER_DETAIL_TOKEN for api.internal.example:6443",
 		"password=SECRET_VALUE_1 token=ghp_FAKETOKEN user:PASS_WORD@db.internal.example",
+		'password="SECRET_VALUE_2" token= SECRET_VALUE_3',
+		'{"apiKey": "SECRET_VALUE_4", "credentials": {"token": "SECRET_VALUE_5"}}',
+		"token: SECRET_VALUE_6",
 		"AGENT_INFRA_CHART_DIR=/tmp/chart CACHE_GROUP_LIMIT_EXCEEDED 10.0.0.12",
-		'throw new Error("P1_RETAINED_BINDING_UNEXPECTED")',
-		"WORKER_NETWORK_CAPACITY_INVALID at file:///runner/_work/render-values.mjs",
+		"deploy.sh: P1_RETAINED_BINDING_UNEXPECTED: binding RETAINED_DETAIL_TOKEN on 10.0.0.13",
+		"AssertionError [ERR_ASSERTION]: WORKER_NETWORK_CAPACITY_INVALID",
 		"FOURTH_CODE_IS_DROPPED",
 	].join("\n");
 	assert.equal(
@@ -4881,14 +4887,59 @@ test("#5178 a failed step lists its first three output error codes and nothing e
 		for (const fragment of [
 			"106 > 102",
 			"api.internal",
-			"SECRET_VALUE_1",
+			"RENDER_DETAIL_TOKEN",
+			"RETAINED_DETAIL_TOKEN",
+			"SECRET_VALUE",
 			"ghp_",
 			"PASS_WORD",
 			"db.internal",
-			"10.0.0.12",
+			"10.0.0.1",
 			"AGENT_INFRA_CHART_DIR",
+			"ERR_ASSERTION",
 			"FOURTH",
 		])
+			assert.ok(!text.includes(fragment), fragment);
+});
+
+test("#5178 a failed preflight-manifest lists its error codes and keeps its diagnostic out of every log", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const diagnostic = [
+		"Error: CACHE_GROUP_LIMIT_EXCEEDED: 106 > 102 for api.internal.example",
+		'password="SECRET_VALUE_1"',
+	].join("\n");
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			MANIFEST_DIAGNOSTIC: diagnostic,
+		}),
+		1,
+	);
+	const receipt = h.receipt();
+	assert.match(receipt.error, /^DEPLOY_COMMAND_FAILED: /u);
+	const failed = receipt.steps.at(-1);
+	assert.equal(failed.name, "preflight-manifest");
+	assert.equal(failed.exitCode, 8);
+	assert.deepEqual(failed.errorCodes, ["CACHE_GROUP_LIMIT_EXCEEDED"]);
+	assert.match(
+		h.stdout(),
+		/preflight-manifest: exit 8 after \d+s; error codes: CACHE_GROUP_LIMIT_EXCEEDED\n/u,
+	);
+	assert.match(
+		h.summary(),
+		/\| Step preflight-manifest \| exit 8, \d+s; error codes: CACHE_GROUP_LIMIT_EXCEEDED \|/u,
+	);
+	const log = gunzipSync(
+		Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+	).toString("utf8");
+	for (const text of [
+		h.stdout(),
+		h.stderr(),
+		JSON.stringify(receipt),
+		h.summary(),
+		log,
+	])
+		for (const fragment of ["106 > 102", "api.internal", "SECRET_VALUE_1"])
 			assert.ok(!text.includes(fragment), fragment);
 });
 
