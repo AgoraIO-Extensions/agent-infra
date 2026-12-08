@@ -423,6 +423,106 @@ test("Closes needs every non-field AC of the primary Issue to pass in the PR or 
   );
 });
 
+test("Closes reads acceptance rows only from tables GitHub renders", async () => {
+  const fixture = gateFixture();
+  const issue = {
+    number: 42,
+    state: "open",
+    labels: [],
+    created_at: "2026-10-01T00:00:00Z",
+    body: "- [ ] **AC-2:** code\n- [ ] **AC-3:** receipt",
+  };
+  const request = fixture.request;
+  fixture.request = async (apiPath, options) =>
+    apiPath === "/repos/example/repo/issues/42" ? structuredClone(issue) : request(apiPath, options);
+  const gate = async (body) => {
+    fixture.pr.body = `Closes #42\n\n${body}`;
+    return (await runGate({ ...fixture, mode: "issue" })).ok;
+  };
+  const rows = "| AC-2 | pass | x |\n| AC-3 | pass | x |";
+
+  // The delimiter row must have as many cells as the header.
+  assert.equal(await gate(`| AC | Status | Evidence |\n| --- | --- |\n${rows}`), false);
+  assert.equal(await gate(`| AC | Status |\n| --- | --- | --- |\n${rows}`), false);
+  // A fence ends the paragraph or table before it: a header and a delimiter on
+  // either side of it are not a table, nor are rows after it part of the table.
+  assert.equal(await gate(`| AC | Status | Evidence |\n\`\`\`\nx\n\`\`\`\n| --- | --- | --- |\n${rows}`), false);
+  assert.equal(
+    await gate("| AC | Status | Evidence |\n| --- | --- | --- |\n| AC-2 | pass | x |\n~~~\nx\n~~~\n| AC-3 | pass | x |"),
+    false,
+  );
+  // Indented code is not a table, and an indented line ends one.
+  assert.equal(await gate(`Evidence:\n\n    | AC | Status | Evidence |\n    | --- | --- | --- |\n    ${rows.replace("\n", "\n    ")}`), false);
+  assert.equal(
+    await gate("| AC | Status | Evidence |\n| --- | --- | --- |\n| AC-2 | pass | x |\n    | AC-3 | pass | x |"),
+    false,
+  );
+  // Lines continuing a list item or a block quote lazily are not a table.
+  assert.equal(await gate(`- Evidence\n| AC | Status | Evidence |\n| --- | --- | --- |\n${rows}`), false);
+  assert.equal(await gate(`> Evidence\n| AC | Status | Evidence |\n| --- | --- | --- |\n${rows}`), false);
+
+  // Every row of a valid table is read, a line without pipes included.
+  assert.equal(
+    await gate("| AC | Status | Evidence |\n| --- | --- | --- |\n| AC-2 | pass | x |\nfollow-up note\n| AC-3 | pass | x |"),
+    true,
+  );
+  // A table inside a list item is measured from the item's content column.
+  assert.equal(await gate(`1. Evidence\n\n    | AC | Status | Evidence |\n    | --- | --- | --- |\n    ${rows.replace("\n", "\n    ")}`), true);
+  // A backtick line whose info string has a backtick does not open a fence.
+  assert.equal(await gate(`\`\`\`not\`a fence\n| AC | Status | Evidence |\n| --- | --- | --- |\n${rows}`), true);
+});
+
+test("Closes ignores AC items an Issue shows only inside code", async () => {
+  const fixture = gateFixture();
+  const issue = {
+    number: 42,
+    state: "open",
+    labels: [],
+    created_at: "2026-10-01T00:00:00Z",
+    body: [
+      "- [ ] AC-1：real",
+      "",
+      "```markdown",
+      "- [ ] AC-7：example in a backtick fence",
+      "```",
+      "",
+      "~~~",
+      "- [ ] **AC-8:** example in a tilde fence",
+      "```",
+      "- [ ] AC-9: a backtick line does not close a tilde fence",
+      "~~~",
+      "",
+      "  ````",
+      "  - [ ] AC-10: a shorter line does not close a longer fence",
+      "   ```",
+      "   ````",
+      "",
+      "Example:",
+      "",
+      "    - [ ] AC-11: indented code",
+      "",
+      "- [ ] AC-2: real, with a fence in the item",
+      "  ```",
+      "  - [ ] AC-12: fenced inside the item",
+      "  ```",
+    ].join("\n"),
+  };
+  const request = fixture.request;
+  fixture.request = async (apiPath, options) =>
+    apiPath === "/repos/example/repo/issues/42" ? structuredClone(issue) : request(apiPath, options);
+  const gate = async (body) => {
+    fixture.pr.body = body;
+    return runGate({ ...fixture, mode: "issue" });
+  };
+  const missing = await gate("Closes #42");
+  assert.equal(missing.ok, false);
+  assert.match(missing.description, /to pass: AC-1, AC-2 are not pass/);
+  assert.equal(
+    (await gate("Closes #42\n\n| AC | Status | Evidence |\n| --- | --- | --- |\n| AC-1 | pass | x |\n| AC-2 | pass | x |")).ok,
+    true,
+  );
+});
+
 test("Closes reads an Issue's AC items with or without bold ids", async () => {
   const fixture = gateFixture();
   const issue = {

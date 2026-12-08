@@ -101,25 +101,21 @@ function withoutFencesAndComments(text) {
     .replace(/<!--[\s\S]*?-->/g, "");
 }
 
-// The lines of a Markdown text outside fenced code blocks (``` or ~~~, of any
-// length) and HTML comments.
-function proseLines(text) {
-  const lines = [];
-  let fence = null;
-  for (const line of String(text ?? "").replace(/<!--[\s\S]*?-->/g, "").split("\n")) {
-    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
-    if (fence) {
-      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length &&
-        line.trim() === marker[1]) fence = null;
-      continue;
-    }
-    if (marker) {
-      fence = marker[1];
-      continue;
-    }
-    lines.push(line);
-  }
-  return lines;
+const FENCE_OPENING = /^(`{3,}|~{3,})(.*)$/;
+const LIST_MARKER = /^(?:[-+*]|\d{1,9}[.)])(?= |$)/;
+// A block quote, ATX heading or thematic break.
+const OTHER_BLOCK = /^(?:>|#{1,6}(?: |$)|([-*_])(?: *\1){2,} *$)/;
+
+function expandTabs(line) {
+  let expanded = "";
+  for (const char of line) expanded += char === "\t" ? " ".repeat(4 - (expanded.length % 4)) : char;
+  return expanded;
+}
+
+function fenceOpening(content) {
+  const match = FENCE_OPENING.exec(content);
+  if (!match || (match[1][0] === "`" && match[2].includes("`"))) return null;
+  return { char: match[1][0], length: match[1].length };
 }
 
 // The cells of a GFM table row, with or without the outer pipes.
@@ -128,30 +124,138 @@ function tableCells(line) {
   return trimmed.split(/(?<!\\)\|/).map((cell) => cell.trim());
 }
 
-const DELIMITER_ROW = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
-const plain = (cell) => cell.replace(/[`*]/g, "").trim().toLowerCase();
+// markdownBlocks() follows the CommonMark/GFM block structure of an Issue or PR
+// body far enough to return the first line of each list item and each GFM
+// table as GitHub renders them. Fenced and indented code, HTML comment blocks
+// and lazy continuation lines hold neither and end any table before them; a
+// table needs a delimiter row with as many cells as its header and keeps every
+// following line as a row until a blank line or another block. List items are
+// followed only to measure indentation from their content column; block quotes
+// are not followed into.
+function markdownBlocks(text) {
+  const items = [];
+  const tables = [];
+  const containers = []; // content column of each open list item
+  let fence = null;
+  let comment = false;
+  let paragraph = null; // { header }: the line a delimiter row would make a table header, or null
+  let quoted = false; // the open paragraph is in a block quote, so unquoted lines continue it lazily
+  let table = null;
+  for (const raw of String(text ?? "").split(/\r?\n/)) {
+    const line = expandTabs(raw);
+    const content = line.trimStart();
+    const indent = line.length - content.length;
+    if (comment) {
+      comment = !line.includes("-->");
+      continue;
+    }
+    if (fence) {
+      if (content === "" || indent >= fence.base) {
+        const closing = /^(`+|~+) *$/.exec(content);
+        if (indent - fence.base <= 3 && closing && closing[1][0] === fence.char &&
+          closing[1].length >= fence.length) fence = null;
+        continue;
+      }
+      fence = null; // the list item holding the fence ends here
+    }
+    if (content === "") {
+      paragraph = table = null;
+      quoted = false;
+      continue;
+    }
+    let open = containers.length;
+    while (open > 0 && indent < containers[open - 1]) open -= 1;
+    const base = open > 0 ? containers[open - 1] : 0;
+    const relative = indent - base;
+    const startsBlock = relative < 4 && (content.startsWith("<!--") || fenceOpening(content) !== null ||
+      LIST_MARKER.test(content) || OTHER_BLOCK.test(content));
+    if (open < containers.length) {
+      if (paragraph && !startsBlock) {
+        paragraph.header = null;
+        continue;
+      }
+      containers.length = open;
+      paragraph = table = null;
+      quoted = false;
+    }
+    if (relative >= 4) {
+      if (paragraph && !quoted) paragraph.header = content;
+      else if (!paragraph) table = null; // indented code
+      continue;
+    }
+    if (content.startsWith("<!--")) {
+      comment = !content.includes("-->");
+      paragraph = table = null;
+      quoted = false;
+      continue;
+    }
+    const opening = fenceOpening(content);
+    if (opening) {
+      fence = { ...opening, base };
+      paragraph = table = null;
+      quoted = false;
+      continue;
+    }
+    if (OTHER_BLOCK.test(content)) {
+      quoted = content.startsWith(">") && content.slice(1).trim() !== "";
+      paragraph = quoted ? { header: null } : null;
+      table = null;
+      continue;
+    }
+    const marker = LIST_MARKER.exec(content);
+    if (marker) {
+      items.push(raw);
+      const after = content.slice(marker[0].length);
+      const inner = after.trimStart();
+      const spaces = after.length - inner.length;
+      containers.push(indent + marker[0].length + (inner === "" || spaces > 4 ? 1 : spaces));
+      const nested = spaces <= 4 ? fenceOpening(inner) : null;
+      if (nested) fence = { ...nested, base: containers.at(-1) };
+      paragraph = !nested && inner !== "" && spaces <= 4 ? { header: inner } : null;
+      table = null;
+      quoted = false;
+      continue;
+    }
+    if (table) {
+      table.rows.push(tableCells(content));
+      continue;
+    }
+    if (quoted) continue;
+    if (paragraph && /^(?:=+|-+) *$/.test(content)) {
+      paragraph = null; // a setext heading underline
+      continue;
+    }
+    if (paragraph?.header != null) {
+      const header = tableCells(paragraph.header);
+      const delimiter = tableCells(content);
+      if (delimiter.length === header.length && delimiter.every((cell) => /^:?-+:?$/.test(cell))) {
+        table = { header, rows: [] };
+        tables.push(table);
+        paragraph = null;
+        continue;
+      }
+    }
+    paragraph = { header: content };
+  }
+  return { items, tables };
+}
+
+const plain = (cell) => cell.replace(/<!--[\s\S]*?-->/g, "").replace(/[`*]/g, "").trim().toLowerCase();
 
 // pullRequestAcceptanceStatus() reads AC statuses only from GFM tables whose
 // header has an AC column and a Status column; a table row's text elsewhere,
 // or an example inside a code block, is not evidence.
 function pullRequestAcceptanceStatus(pullRequestBody) {
   const status = new Map();
-  const lines = proseLines(pullRequestBody);
-  for (let index = 0; index + 1 < lines.length; index += 1) {
-    if (!lines[index].includes("|") || !lines[index + 1].includes("|")) continue;
-    if (!DELIMITER_ROW.test(lines[index + 1]) || !/-/.test(lines[index + 1])) continue;
-    const header = tableCells(lines[index]).map(plain);
-    const acColumn = header.findIndex((cell) => cell === "ac");
-    const statusColumn = header.findIndex((cell) => cell === "status" || cell === "状态");
-    let row = index + 2;
-    for (; row < lines.length && lines[row].includes("|") && lines[row].trim() !== ""; row += 1) {
-      if (acColumn < 0 || statusColumn < 0) continue;
-      const cells = tableCells(lines[row]);
+  for (const { header, rows } of markdownBlocks(pullRequestBody).tables) {
+    const columns = header.map(plain);
+    const acColumn = columns.indexOf("ac");
+    const statusColumn = columns.findIndex((cell) => cell === "status" || cell === "状态");
+    if (acColumn < 0 || statusColumn < 0) continue;
+    for (const cells of rows) {
       const value = plain(cells[statusColumn] ?? "");
-      for (const [, id] of String(cells[acColumn] ?? "").matchAll(/\bAC-(\d+)\b/g))
-        status.set(Number(id), value);
+      for (const [, id] of plain(cells[acColumn] ?? "").matchAll(/\bac-(\d+)\b/g)) status.set(Number(id), value);
     }
-    index = row - 1;
   }
   return status;
 }
@@ -160,10 +264,14 @@ function pullRequestAcceptanceStatus(pullRequestBody) {
 const ISSUE_AC = /^\s*[-*+] \[([ xX])\] (?:\*\*)?AC-(\d+)\b/;
 const FIELD_AC = /^\s*[-*+] \[[ xX]\] (?:\*\*)?AC-\d+(?:\*\*)?\s*[:：]?\s*(?:\*\*)?\s*（现场）/;
 
+// Closes is allowed when every AC item the Issue body renders is either marked
+// `pass` in the PR body's acceptance table or, without a row there, already
+// ticked in the Issue by an earlier delivery. Field ACs (`**AC-N:** （现场）…`)
+// are verified after the Issue closes, so they do not hold Closes back.
 export function acceptanceCriteriaNotPassed(issueBody = "", pullRequestBody = "") {
   const status = pullRequestAcceptanceStatus(pullRequestBody);
   const missing = [];
-  for (const line of String(issueBody ?? "").split("\n")) {
+  for (const line of markdownBlocks(issueBody).items) {
     const match = ISSUE_AC.exec(line);
     if (!match) continue;
     if (FIELD_AC.test(line)) continue;
