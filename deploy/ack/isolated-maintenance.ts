@@ -15,6 +15,7 @@ import { planFromRun, targetReference, validatePublicationRun } from "../release
 import { isolatedAckMirrorPrefix } from "./active-codex-trial.ts";
 import { configurationMount, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
+import { assertTarget, isolatedMaintenanceNamespace as namespace, MaintenanceError, type Target } from "./isolated-maintenance-target.ts";
 import { githubAssemblyEvidence } from "./isolated-publication-plan.ts";
 import type { RecoveryPreparationProof } from "./isolated-recovery-adoption.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
@@ -26,8 +27,9 @@ import {
 
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, readQualificationScope, verifyQualificationWindow } from "./isolated-recovery-qualification.ts";
 
+export { assertTarget } from "./isolated-maintenance-target.ts";
+
 const repository = "AgoraIO-Extensions/agent-infra";
-const namespace = "ack-community-m1-4405";
 const release = "ack4519-d215";
 const inputSecret = "ack4405-maintenance";
 const workerName = "agent-infra-worker";
@@ -65,7 +67,6 @@ const deployments = {
 } as const;
 
 type Publication = { run: string; attempt: string; source: string };
-type Target = { namespace: string; namespaceUid: string; clusterUid: string; installationId: string };
 type Inputs = {
 	schemaVersion: 1;
 	release: string;
@@ -87,7 +88,6 @@ type Image = { name: string; digest: string; source: string };
 type RecordValue = Record<string, any>;
 type ReadKubernetes = (...args: string[]) => RecordValue;
 
-class MaintenanceError extends Error {}
 function requireValue(value: unknown, code: string): asserts value {
 	if (!value) throw new MaintenanceError("ACK_4405_" + code);
 }
@@ -290,17 +290,6 @@ function resourceStamp(resource: RecordValue) {
 	const meta = resource.metadata;
 	requireValue(meta?.uid && meta.resourceVersion && !meta.deletionTimestamp, "RESOURCE_IDENTITY");
 	return [meta.uid, meta.resourceVersion];
-}
-
-export function assertTarget(target: Target, sourceCommit: string, cluster: RecordValue, installed: RecordValue) {
-	const labels = installed.metadata?.labels;
-	requireValue(target.namespace === namespace && installed.metadata?.name === namespace &&
-		typeof target.namespaceUid === "string" && target.namespaceUid !== "" && target.namespaceUid === installed.metadata.uid &&
-		typeof target.clusterUid === "string" && target.clusterUid !== "" && target.clusterUid === cluster.metadata?.uid &&
-		typeof target.installationId === "string" && target.installationId !== "" &&
-		target.installationId === labels?.["agent-infra.agora.io/bootstrap-id"] &&
-		!cluster.metadata.deletionTimestamp && !installed.metadata.deletionTimestamp, "TARGET_MISMATCH");
-	return { namespace, namespaceUid: target.namespaceUid, clusterUid: target.clusterUid, installationId: target.installationId, sourceCommit };
 }
 
 const historyName = (revision: number) => `sh.helm.release.v1.${release}.v${revision}`;
