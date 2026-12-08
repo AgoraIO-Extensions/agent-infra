@@ -387,6 +387,75 @@ test("an unsuccessful rollback rerun can hide an earlier successful rollback", (
 	);
 });
 
+test("a first rollback that fails after Helm writes needs readback until a later deploy", () => {
+	const oldDeploy = completedAttempt(
+		70,
+		"deploy",
+		"04:00:00",
+		"04:00:00",
+		"04:10:00",
+	);
+	const rollback = {
+		...completedAttempt(71, "rollback", "05:00:00", "05:00:00", "05:10:00"),
+		conclusion: "failure",
+	};
+	const nextDeploy = completedAttempt(
+		72,
+		"deploy",
+		"05:30:00",
+		"05:30:00",
+		"05:40:00",
+	);
+	const readRuns = [];
+	const read = (production) =>
+		targetStatus("production", {
+			api: fakeApi({
+				production,
+				jobs: [{ id: 712, name: "Apply", conclusion: "failure" }],
+			}),
+			logs: () => "DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN",
+			receipts: {
+				read: (id) => {
+					readRuns.push(id);
+					const version = id === 70 ? "v0.4.2" : "v0.4.3";
+					return JSON.stringify({
+						version,
+						sourceSha: "a".repeat(40),
+						passed: true,
+					});
+				},
+			},
+			now,
+		});
+	const result = read([rollback, oldDeploy]);
+	assert.deepEqual(result.lastWrite, { run: 71, conclusion: "failure" });
+	assert.deepEqual(result.failure.codes, [
+		"DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN",
+	]);
+	assert.equal(result.deployed.run, 71);
+	assert.match(result.deployed.unknown, /status/);
+	assert.equal(result.deployed.sourceSha, undefined);
+	assert.deepEqual(readRuns, []);
+	assert.ok(kinds(result).includes("status-readback:releaser"));
+	const running = read([
+		{ ...rollback, status: "in_progress", conclusion: null },
+		oldDeploy,
+	]);
+	assert.equal(running.deployed.run, 71);
+	assert.match(running.deployed.unknown, /status/);
+	assert.deepEqual(readRuns, []);
+
+	const queued = read([
+		{ ...rollback, status: "queued", conclusion: null },
+		oldDeploy,
+	]);
+	assert.equal(queued.deployed.version, "v0.4.2");
+
+	const recovered = read([nextDeploy, rollback, oldDeploy]);
+	assert.equal(recovered.deployed.version, "v0.4.3");
+	assert.deepEqual(readRuns, [70, 72]);
+});
+
 test("only a mirror bound to the selected publication attempt verifies a rerun", () => {
 	const automaticTitle = "workflow_run | mirror-images | main | 100";
 	const manualTitle = "workflow_dispatch | mirror-images | main | 100 |";

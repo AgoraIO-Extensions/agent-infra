@@ -229,13 +229,13 @@ function productionVersionReadback(runs, latest, hasSuccessfulWrite) {
 	const started = Date.parse(latest?.run_started_at);
 	const updated = Date.parse(latest?.updated_at);
 	const rollback = runs.find((run) => {
-		if (run.run_attempt === 1 || !run.display_title.endsWith(" | rollback")) return false;
-		if (run.status !== "completed") return true;
+		if (!run.display_title.endsWith(" | rollback")) return false;
+		if (run.status !== "completed") return run.run_attempt !== 1 || queueState(run) === "running";
 		if (run.conclusion === "success") return false;
-		// The list omits older attempts. A later deploy must follow the entire rollback run.
-		const retryStarted = Date.parse(run.run_started_at);
-		const retryUpdated = Date.parse(run.updated_at);
-		return !(retryStarted <= retryUpdated && retryUpdated < started && started <= updated);
+		// A rollback may fail after writing, and the run list omits older attempts.
+		const rollbackStarted = Date.parse(run.run_started_at);
+		const rollbackUpdated = Date.parse(run.updated_at);
+		return !(rollbackStarted <= rollbackUpdated && rollbackUpdated < started && started <= updated);
 	});
 	if (rollback) {
 		return { run: rollback.id, unknown: `运行 ${rollback.id} 的回滚历史无法确认，需通过 status 回读当前版本` };
