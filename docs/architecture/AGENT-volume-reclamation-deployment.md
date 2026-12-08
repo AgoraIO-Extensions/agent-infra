@@ -21,8 +21,8 @@
 ## 已获批生产批次
 
 具名入口在工作流接线合入且受保护材料供应完成后启用。发布负责人从受保护 `main`
-运行 [Deploy production](../../.github/workflows/deploy-production.yml)。本入口只接受
-#4985 原批次，清单为 84 项，批准 SHA-256 为
+运行 [Deploy production](../../.github/workflows/deploy-production.yml)。本入口只接受 #4985 原批次，清单为 84 项，
+批准 SHA-256 为
 `0fcb1ae75d058c1ddede6f601a314eacd0bd5988844535c8673835e6b4764ed9`。
 
 - `agent-volume-plan` 使用 `agent_volume_reference=4985/<批准清单 SHA-256>`。先核对生产安装、
