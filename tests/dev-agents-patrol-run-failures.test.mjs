@@ -7,7 +7,7 @@ import {
 	githubAdapter,
 	MIN_FREE_GIB,
 } from "../scripts/dev-agents/patrol.mjs";
-import { takeNotices } from "../scripts/dev-agents/state.mjs";
+import { renewLease, takeNotices } from "../scripts/dev-agents/state.mjs";
 import {
 	agentPull,
 	fakeDesktop,
@@ -99,6 +99,10 @@ function world() {
 }
 
 function register(run, start) {
+	// The live sessions' hooks renew their leases, as installed hooks do; the
+	// archived session's lease no longer matters.
+	for (const session of [OWNER, OTHER])
+		renewLease(session, { dir: run.dir, now: new Date(start) });
 	run.state("own", "901", "--session", OWNER);
 	run.state("own", "902", "--session", OWNER);
 	run.state("own", "903", "--session", OTHER);
@@ -198,7 +202,13 @@ function observe(run, start, delivered) {
 		delivered: [...delivered],
 		sent: read(join(patrol, "sent.json"), {}),
 		woken: relative(read(join(patrol, "woken.json"), {})),
-		takeover: relative(read(join(patrol, "takeover.json"), {})),
+		// A takeover request waits out the grace period in
+		// takeover-waiting.json before takeover.json lists it; the three rounds
+		// span two minutes, so it is read from either file.
+		takeover: relative({
+			...read(join(patrol, "takeover-waiting.json"), {}),
+			...read(join(patrol, "takeover.json"), {}),
+		}),
 		blockers: Object.fromEntries(
 			readdirSync(join(run.dir, "blockers")).map((name) => [
 				name,

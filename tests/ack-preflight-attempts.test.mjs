@@ -32,6 +32,7 @@ import {
 	protectedRuntimeAuthorization,
 } from "../deploy/ack/production-template-measurement.ts";
 import {
+	observeClosedOriginalSender,
 	observeOriginalMeasurement,
 	reconcileOriginalMeasurement,
 	reconcileProductionPreflightBatch,
@@ -46,6 +47,7 @@ import {
 	requireForeignRuntimeGrantDenied,
 	requireProtectedRuntimeV4,
 } from "../deploy/ack/template-preflight-submit.ts";
+import { closedSenderFixture } from "./support/closed-preflight-sender.mjs";
 import {
 	measurementAppSource,
 	measurementBatch,
@@ -396,15 +398,22 @@ test("the fixed Pod projects an original cancelled operation without its submit 
 function secret() {
 	const name = "production-preflight-results";
 	const object = {
-		metadata: { name, uid: "secret-1", resourceVersion: "13" },
+		metadata: {
+			name,
+			uid: "secret-1",
+			resourceVersion: "13",
+			creationTimestamp: "2025-12-01T00:00:00Z",
+		},
 		data: {},
 	};
 	let conflictNextPatch = false;
+	let patchCount = 0;
 	let dropNextPatchResponse = false;
 	const request = async (args) => {
 		assert.equal(args[2], name);
 		if (args[0] === "get") return JSON.stringify(object);
 		assert.equal(args[0], "patch");
+		patchCount++;
 		await new Promise((resolve) => setImmediate(resolve));
 		const patch = JSON.parse(
 			readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
@@ -435,6 +444,10 @@ function secret() {
 	};
 	return {
 		request,
+		patchCount: () => patchCount,
+		replaceLedger: () => {
+			object.metadata.uid = "new-ledger-uid";
+		},
 		archive() {
 			return unpack(object.data["results.gz"]);
 		},
@@ -446,6 +459,352 @@ function secret() {
 		},
 	};
 }
+
+async function closureCase(scenario) {
+	const evidence = closedSenderFixture({
+		...tuple,
+		templateId: "claude",
+		driver: "claude",
+	});
+	const { target, original, reader, readLog } = evidence;
+	const ledger = secret();
+	const old = createPreflightAttemptStore(ledger.request);
+	await old.recordLegacyResolution(target, {
+		...cutover,
+		outcome: "no-prior-attempt",
+	});
+	const { attempt } = await old.prepare(target, original);
+	let hook;
+	const store = createPreflightAttemptStore(async (args) => {
+		if (args[0] === "patch" && hook) {
+			const beforePatch = hook;
+			hook = undefined;
+			await beforePatch();
+		}
+		return ledger.request(args);
+	});
+	const probe = {
+		podName: "fixture-pod",
+		podUid: "fixture-pod-uid",
+		validationSessionId: "fixture-session",
+		operationId: "fixture-op",
+		requestDigest: "4".repeat(64),
+		recovery: {
+			runtimeOperationDigest: "a".repeat(43),
+			authorizationSha256: "5".repeat(64),
+			principalId: "principal",
+			agentId: "agent",
+			turnId: "turn",
+			authorizationRecordId: "authority",
+			generation: 1,
+		},
+	};
+	const read = (
+		phase,
+		{ reconcileOnly, authorization = evidence.authority } = {},
+	) =>
+		reconcileProductionPreflightBatch({
+			phase,
+			reconcileOnly,
+			appDirectory: "unused",
+			tuples: [target],
+			store,
+			read: () => ({}),
+			readClosedSender: (tuple, saved, snapshot) => {
+				try {
+					const { failure } = observeClosedOriginalSender(
+						reader,
+						readLog,
+						tuple,
+						saved,
+						authorization,
+						snapshot,
+					);
+					if (scenario === "replaced ledger" && phase === "apply")
+						ledger.replaceLedger();
+					return failure;
+				} catch {
+					return undefined;
+				}
+			},
+			checkCutover: () =>
+				assert.fail("an existing attempt does not use legacy cutover"),
+		});
+	return {
+		evidence,
+		target,
+		original,
+		ledger,
+		old,
+		store,
+		attempt,
+		probe,
+		read,
+		beforeNextPatch: (next) => {
+			hook = next;
+		},
+	};
+}
+
+test("a reservation-only measurement with a proven original sender closure rechecks without Plan writes", async () => {
+	const { ledger, store, attempt, target, read, original, old } =
+		await closureCase();
+	const patches = ledger.patchCount();
+	assert.equal(await read("plan"), "recheck-original");
+	assert.equal(ledger.patchCount(), patches);
+	assert.deepEqual((await store.read(target)).attempt, attempt);
+
+	ledger.loseNextPatchResponse();
+	assert.equal(await read("apply"), "ready");
+	assert.equal(ledger.patchCount(), patches + 1);
+	const settled = (await store.read(target)).attempt;
+	assert.deepEqual(
+		{ ...settled, preSubmitFailure: undefined },
+		{ ...attempt, preSubmitFailure: undefined },
+	);
+	assert.equal(
+		settled.preSubmitFailure.authorityRef,
+		"protected-sender-closed",
+	);
+	assert.match(settled.preSubmitFailure.evidenceSha256, /^[a-f0-9]{64}$/u);
+	assert.equal(await read("apply"), "ready");
+	assert.equal(ledger.patchCount(), patches + 1);
+
+	const retry = await store.prepare(target, {
+		...original,
+		run: "456",
+		validationId: "retry-validation",
+	});
+	assert.equal(retry.status, "prepared");
+	assert.deepEqual(retry.priorAttempt, settled);
+	await store.recordPreSubmitFailure(
+		target,
+		retry.attempt.reservationRef,
+		settled.preSubmitFailure,
+	);
+	assert.equal(
+		(
+			await old.prepare(target, {
+				...original,
+				run: "789",
+				validationId: "second-retry",
+			})
+		).status,
+		"existing",
+	);
+	assert.deepEqual((await old.read(target)).priorAttempt, settled);
+});
+
+for (const [name, breakProof] of [
+	[
+		"active workflow",
+		({ native }) => {
+			native.status = "in_progress";
+		},
+	],
+	[
+		"active sender",
+		({ job }) => {
+			job.steps[1].status = "in_progress";
+		},
+	],
+	[
+		"another job attempt",
+		({ job }) => {
+			job.run_attempt = 2;
+		},
+	],
+	[
+		"wrong commit tree",
+		({ commit }) => {
+			commit.tree.sha = "a".repeat(40);
+		},
+	],
+	[
+		"unknown wrapper",
+		({ plan }) => {
+			plan.helmCommit = "1".repeat(40);
+		},
+	],
+	[
+		"missing native approval",
+		({ approvalJob }) => {
+			approvalJob.conclusion = "skipped";
+		},
+	],
+	[
+		"different original Plan digest",
+		({ planArtifact }) => {
+			planArtifact.digest = `sha256:${"3".repeat(64)}`;
+		},
+	],
+	[
+		"wrong canonical key",
+		({ plan }) => {
+			plan.preflightMeasurementKeys = ["f".repeat(64)];
+		},
+	],
+	[
+		"different Apply keys",
+		({ apply }) => {
+			apply.preflightMeasurementKeys = ["f".repeat(64)];
+		},
+	],
+	[
+		"foreign Apply artifact",
+		({ applyArtifact }) => {
+			applyArtifact.run.repository_id = 2;
+		},
+	],
+	[
+		"missing protected output",
+		({ log }) => {
+			delete log.data["output.log.gz"];
+		},
+	],
+	[
+		"later replacement output",
+		({ log }) => {
+			log.metadata.managedFields[0].time = "2026-01-01T10:01:00Z";
+		},
+	],
+	[
+		"only workflow termination",
+		({ log }) => {
+			log.data["output.log.gz"] = gzipSync(
+				"\n$ deploy.sh prod preflight\n",
+			).toString("base64");
+		},
+	],
+	[
+		"wrapper fallback",
+		({ log }) => {
+			log.data["output.log.gz"] = gzipSync(
+				"\n$ deploy.sh prod preflight\nclaude bbbbbbbbbbbb attempt 1: failed (RETAINED_CAPACITY_PREFLIGHT_FAILED) in 1s\ntemplate-preflight: claude preflight failed; see /fixture\n",
+			).toString("base64");
+		},
+	],
+]) {
+	test(`closed original sender remains unknown with ${name}`, async () => {
+		const { ledger, store, attempt, target, evidence, read } =
+			await closureCase();
+		const patches = ledger.patchCount();
+		breakProof(evidence);
+		assert.equal(await read("plan"), "original-unknown");
+		assert.equal(await read("apply"), "original-unknown");
+		assert.equal(ledger.patchCount(), patches);
+		assert.deepEqual((await store.read(target)).attempt, attempt);
+	});
+}
+
+test("Apply rechecks original authorization and never writes after ledger UID or resourceVersion drift", async () => {
+	for (const scenario of [
+		"authorization",
+		"replaced ledger",
+		"resourceVersion",
+	]) {
+		const { ledger, store, attempt, target, read } =
+			await closureCase(scenario);
+		const patches = ledger.patchCount();
+		assert.equal(await read("plan"), "recheck-original");
+		if (scenario === "resourceVersion") ledger.conflictOnNextPatch();
+		assert.equal(
+			await read(
+				"apply",
+				scenario === "authorization" ? { authorization: "f".repeat(64) } : {},
+			),
+			"original-unknown",
+		);
+		assert.equal(
+			ledger.patchCount(),
+			patches + Number(scenario === "resourceVersion"),
+		);
+		assert.deepEqual((await store.read(target)).attempt, attempt);
+	}
+});
+
+test("closed sender proof cannot supersede a receiver, accepted submission, terminal failure or scoped unknown", async () => {
+	for (const scenario of [
+		"receiver",
+		"accepted",
+		"failed",
+		"legacy",
+		"receiver raced",
+	]) {
+		const {
+			ledger,
+			store,
+			old,
+			attempt,
+			target,
+			probe,
+			read,
+			beforeNextPatch,
+		} = await closureCase();
+		if (scenario === "legacy") {
+			await old.recordLegacyUnknownRange(
+				{
+					clusterUid: target.clusterUid,
+					namespaceUid: target.namespaceUid,
+					installationId: target.installationId,
+				},
+				cutover,
+			);
+		} else if (scenario === "receiver raced") {
+			beforeNextPatch(() =>
+				old.registerReceiverProbe(target, attempt.reservationRef, probe),
+			);
+		} else if (scenario === "receiver") {
+			await old.registerReceiverProbe(target, attempt.reservationRef, probe);
+		} else {
+			const { submission } = await old.registerSubmission(
+				target,
+				attempt.reservationRef,
+				probe,
+			);
+			await old.recordAcceptance(target, submission.ref, {
+				hostSessionRef: "fixture-host",
+				evidenceSha256: "7".repeat(64),
+			});
+			if (scenario === "failed")
+				await old.recordFailureEvidence(
+					target,
+					submission.ref,
+					Buffer.from("fixture failure").toString("base64"),
+					"failed",
+				);
+		}
+		const patches = ledger.patchCount();
+		const outcome =
+			scenario === "failed" ? "original-failed" : "original-unknown";
+		assert.equal(
+			await read("plan"),
+			scenario === "receiver raced" ? "recheck-original" : outcome,
+		);
+		assert.equal(await read("apply"), outcome);
+		assert.equal(
+			ledger.patchCount(),
+			patches + (scenario === "receiver raced" ? 2 : 0),
+		);
+		const saved = (await store.read(target)).attempt;
+		assert.equal(saved.reservationRef, attempt.reservationRef);
+		assert.equal(saved.preSubmitFailure, undefined);
+		if (scenario === "receiver raced")
+			assert.deepEqual(saved.receiverProbe.actual, probe);
+	}
+});
+
+test("a recovery-only Plan may settle a proven closure but cannot approve new measurements", async () => {
+	const { read, store, target } = await closureCase();
+	assert.equal(
+		await read("apply", { reconcileOnly: true }),
+		"legacy-unconfirmed",
+	);
+	assert.equal(
+		(await store.read(target)).attempt.preSubmitFailure.authorityRef,
+		"protected-sender-closed",
+	);
+});
 
 test("Linux kubectl locally consumes the complete preflight CAS patch", {
 	skip: process.platform !== "linux" && "requires Linux kubectl",
@@ -1146,7 +1505,7 @@ test("cutover reconciles a protected deploy refusal before new measurement autho
 		digest: `sha256:${String(id).padStart(64, "0")}`,
 		text: JSON.stringify(receipt),
 		run: {
-			id: Number(receipt.run.id),
+			id: Number(receipt.run?.id ?? attempt.id),
 			head_sha: executor,
 			head_branch: "main",
 			repository_id: repo.id,
@@ -1312,6 +1671,53 @@ test("cutover reconciles a protected deploy refusal before new measurement autho
 			await assert.rejects(verify("plan"), historyUnconfirmed);
 		});
 	}
+
+	await t.test(
+		"counts a bound volume Apply without admitting an anonymous impostor",
+		async () => {
+			const detail = {
+				approvedSha256:
+					"0fcb1ae75d058c1ddede6f601a314eacd0bd5988844535c8673835e6b4764ed9",
+				policySha256:
+					"070abbd967c1805ab5ea31d72cd90422bf186bfdab16060e13ce4af273ab0bf3",
+				planSha256: "a".repeat(64),
+				counts: {
+					pending: 0,
+					retained: 0,
+					changed: 0,
+					unknown: 1,
+					reconcilable: 0,
+					completed: 83,
+				},
+			};
+			const volumePlan = { stage: "apply-preflight-completed", ...detail };
+			const volumeApply = { stage: "apply-incomplete", ...detail };
+			historicalPlan = artifact(21, volumePlan);
+			historicalApply = artifact(22, volumeApply);
+			await assert.rejects(verify("plan"), historyUnconfirmed);
+			attempt.display_title =
+				"workflow_dispatch | deploy-production | agent-volume-apply";
+			try {
+				const binding = await verify("plan");
+				assert.notEqual(binding, originalPlanProof);
+				for (const invalid of [
+					artifact(22, { ...volumeApply, planSha256: "b".repeat(64) }),
+					artifact(22, { ...volumeApply, sourceSha: historyExecutor }),
+					artifact(22, volumeApply, oldExecutor),
+				]) {
+					historicalApply = invalid;
+					await assert.rejects(verify("plan"), historyUnconfirmed);
+				}
+				historicalApply = artifact(22, volumeApply);
+				await assert.rejects(
+					verify("apply", originalPlanProof),
+					/PREFLIGHT_CUTOVER_PLAN_UNCONFIRMED/u,
+				);
+			} finally {
+				delete attempt.display_title;
+			}
+		},
+	);
 
 	historicalApply = originalApply;
 	historicalPlan = artifact(23, plan);
@@ -1696,10 +2102,24 @@ const kubeconfig = process.env.AGENT_INFRA_PREFLIGHT_CAS_KUBECONFIG;
 const context = "kind-agent-infra-5192";
 const recoveryImage = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_IMAGE;
 const fixedRecoveryApp = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_APP;
-for (const dropProbeResponse of [false, true])
-	test(dropProbeResponse
-		? "the protected production CLI retains the original receiver when its probe response is lost"
-		: "the protected production CLI first measures and stores a strict result through the Runtime receiver", {
+for (const [failure, scenario] of [
+	[
+		undefined,
+		"first measures and stores a strict result through the Runtime receiver",
+	],
+	["probe", "retains the original receiver when its probe response is lost"],
+	["kubectl-stderr", "captures private stderr from a failed runner subprocess"],
+	["journal", "identifies model-facts readback failure after event replay"],
+	[
+		"events",
+		"retains the original submission when Runtime event readback fails",
+	],
+	[
+		"cleanup",
+		"reports the cleanup failure that overrides a Pod readback failure",
+	],
+])
+	test(`the protected production CLI ${scenario}`, {
 		skip:
 			!fixedRecoveryApp &&
 			"requires the independently checked-out and built App source",
@@ -1843,7 +2263,7 @@ for (const dropProbeResponse of [false, true])
 				target,
 				job,
 				measured,
-				dropProbeResponse,
+				failure,
 			}),
 		};
 		const kube = (args, input) =>
@@ -1873,8 +2293,57 @@ for (const dropProbeResponse of [false, true])
 				[script, "--production-job", jobFile],
 				{ env, timeout: 65_000 },
 			);
-		if (dropProbeResponse) {
-			await assert.rejects(execute(), { code: 1 });
+		const assertDiagnostic = (code) =>
+			assert.rejects(execute(), (error) => {
+				assert.equal(error.code, 1);
+				assert.equal(error.stderr, `${code}\n`);
+				assert.doesNotMatch(
+					error.stdout,
+					/synthetic private|SYNTHETIC_PRIVATE|"status":"passed"/u,
+				);
+				return true;
+			});
+		if (failure === "cleanup" || failure === "kubectl-stderr") {
+			await assertDiagnostic(
+				failure === "cleanup"
+					? "ACK_TEMPLATE_PREFLIGHT_CLEANUP_ALREADY_EXISTS"
+					: "ACK_TEMPLATE_PREFLIGHT_ACK_POD_IMAGE_SOURCE_CHECK_CHILD_EXIT",
+			);
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.preSubmitFailure);
+			assert.equal(attempt.receiverProbe, undefined);
+			assert.equal(attempt.submission, undefined);
+			return;
+		}
+		if (failure === "events" || failure === "journal") {
+			await assertDiagnostic(
+				failure === "events"
+					? "ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_SYNTAX_ERROR"
+					: "ACK_TEMPLATE_PREFLIGHT_MODEL_FACTS_READBACK_SYNTAX_ERROR",
+			);
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.submission.accepted);
+			assert.equal(attempt.submission.evidence, undefined);
+			assert.equal(attempt.preSubmitFailure, undefined);
+			assert.equal(
+				JSON.parse(
+					kube(["get", "pod", attempt.submission.actual.podName, "-o", "json"]),
+				).metadata.uid,
+				attempt.submission.actual.podUid,
+			);
+			assert.deepEqual(
+				JSON.parse(readFileSync(join(directory, "requests.json"), "utf8")),
+				{
+					accepted: 1,
+					rejected: 1,
+				},
+			);
+			return;
+		}
+		if (failure === "probe") {
+			await assertDiagnostic(
+				"ACK_TEMPLATE_PREFLIGHT_RUNTIME_RECEIVER_PROBE_CONNECTION_ERROR",
+			);
 			const { attempt } = await store.read(measured);
 			const probe = attempt.receiverProbe;
 			assert.match(probe.actual.operationId, /^preflight-foreign-/u);

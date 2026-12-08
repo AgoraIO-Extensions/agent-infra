@@ -37,7 +37,8 @@
   SHA-256，与原 Plan 的绑定逐项比对。任一摘要或绑定漂移即拒绝。原 CLI 再逐项复核
   资格、引用、UID 与 `resourceVersion`。
   已提交审计但响应未知的项先读原目标，仍在场时保留，原目标与同名对象均不存在时可补记完成。
-  同名新 UID、仍有引用或保留规则命中的对象保持原状。
+  同名新 UID、仍有引用或保留规则命中的对象保持原状。单项目标未知时仍对账其他可确认项，
+  Apply 结束时按实际结果报告未知计数。
 - `agent-volume-status` 使用与 Plan 相同的清单引用，只读回原 PVC 状态和原操作审计。
   公开回执只含阶段、计数和摘要。检查 `completed` 计数；`retained`、`changed` 和
   `unknown` 仍须逐项核实。原清单与审计用于 #4985 的独立现场验收。
@@ -55,7 +56,9 @@ Secret 供应固定 `agent-volume-reclamation-4985.json` 键。其中 `schemaVer
 Kubernetes 的具名 Secret `get` 权限覆盖整个对象。执行器仅投影上述固定材料键和生产
 `agent-infra` namespace 内已部署 Worker 配置引用的具名数据库 Secret 的固定 `url` 键。
 数据库认证仅在同一次受保护执行器的进程内存中用于连接现有数据库。隧道仅允许对该生产
-安装的具名 PostgreSQL Pod 执行回环 `portforward`。
+安装的具名 PostgreSQL Pod 执行回环 `portforward`。连接只沿用 Worker URL 中的身份、数据库和既有
+传输模式（未指定、`disable`、`require` 或 `verify-full`）。`verify-full` 按原数据库主机名校验证书。
+数据库驱动原始通知不写入工作流输出。
 
 缺少所需权限时，由生产部署负责人经正常的受保护配置，按具名对象配置并回读最小权限。
 Secret 读取仅授予上述具名对象的 `get`，不授予通配或跨 namespace 的批量读取。CLI 所需

@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parse, parseAllDocuments } from "yaml";
 import { requiredInputs } from "./bootstrap-inputs.ts";
 import { configurationMount } from "./configuration-source-preflight.ts";
+import { restoreInstalledChart } from "./installed-ack-chart.ts";
 import { renderedHash } from "./isolated-publication-assembly.ts";
 import { verifyManagedReleaseObjects } from "./isolated-publication-drift.ts";
 import { candidateReceiptName, recoveryAdoptionAttemptKey } from "./isolated-recovery-candidate.ts";
@@ -161,32 +162,6 @@ export function validateCoreDrainManifest(previous: string, desired: string, sdk
 	for (const key of admissionObjects) observed.delete(key);
 	assert(isDeepStrictEqual(observed, expected), "ACK_4405_DRAIN_MANIFEST_DRIFT");
 	return admissionObjects;
-}
-
-// The release may contain a chart overlay distinct from the application source.
-// Use the exact stored template/file bytes and typed stored chart defaults.
-function restoreInstalledChart(chart: Resource, directory: string) {
-	requireDrain(chart?.metadata?.name === "agent-infra-ack" && !chart.metadata.dependencies?.length &&
-		!chart.dependencies?.length && chart.values && Array.isArray(chart.templates) && Array.isArray(chart.files) &&
-		typeof chart.schema === "string", "STORED_CHART_INVALID");
-	const files = new Map<string, string | Buffer>([
-		["Chart.yaml", JSON.stringify(chart.metadata)],
-		["values.yaml", JSON.stringify(chart.values)],
-		["values.schema.json", Buffer.from(chart.schema, "base64")],
-	]);
-	for (const entry of [...chart.templates, ...chart.files]) {
-		requireDrain(typeof entry.name === "string" && /^(?:templates\/(?:tests\/)?|files\/)[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/u.test(entry.name) &&
-			!files.has(entry.name) && typeof entry.data === "string", "STORED_CHART_INVALID");
-		const bytes = Buffer.from(entry.data, "base64");
-		requireDrain(bytes.toString("base64") === entry.data, "STORED_CHART_INVALID");
-		files.set(entry.name, bytes);
-	}
-	mkdirSync(directory, { mode: 0o700 });
-	for (const [name, bytes] of files) {
-		const path = join(directory, name);
-		mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-		writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
-	}
 }
 
 function chartDigest(chart: Resource) {
@@ -614,7 +589,7 @@ export async function runCoreDrain({
 	const desired = { ...initial.record.config, sigCorePilot: "drain" };
 	const values = JSON.stringify(desired);
 	const chart = join(directory, "installed-chart");
-	restoreInstalledChart(initial.record.chart, chart);
+	restoreInstalledChart(initial.record.chart, chart, "ACK_4405_DRAIN_STORED_CHART_INVALID");
 	const helmArgs = ["upgrade", release, chart, "--namespace", namespace, "--kubeconfig", kubeconfig,
 		"--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json"];
 	const prepared = JSON.parse(run("helm", [...helmArgs, "--dry-run=server"], { input: values }));

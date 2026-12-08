@@ -26,7 +26,8 @@ import { pathToFileURL } from "node:url";
 
 export const FIELDS = ["pr", "worktree", "waiting", "next", "skill"];
 export const BLOCKER_TTL_MINUTES = { pr: 30, deploy: 90, global: 30 };
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const UUID =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // The only reasons a main session may wait for a person (ADR-0062). An
 // external party acts on `external`; the user acts on the others.
@@ -216,7 +217,9 @@ export function own(
 // still work. The §5.3 claim chain on GitHub decides the owner; owners.json
 // caches it, and the patrol reconciles the cache every round.
 
-export const IDLE_SESSION_HOURS = 24;
+// A session whose lease (renewed by its hooks every turn) is older than this is
+// idle: another session may take over its Issues (ADR-0064).
+export const LEASE_HOURS = 2;
 
 const ROLLOUT =
 	/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jsonl(?:\.zst)?$/i;
@@ -253,7 +256,9 @@ export function codexSessions(codexHome) {
 const SESSION_BLOCKED = /会话已被网络安全策略屏蔽|session is blocked by cyber/i;
 const TAIL_BYTES = 1024 * 1024;
 
-function tail(path, bytes = TAIL_BYTES) {
+// readTail() reads at most the last `bytes` of a file, so rollouts and
+// transcripts of any size are read in bounded time.
+export function readTail(path, bytes = TAIL_BYTES) {
 	const fd = openSync(path, "r");
 	try {
 		const size = fstatSync(fd).size;
@@ -268,7 +273,7 @@ function tail(path, bytes = TAIL_BYTES) {
 
 // sessionBlocked() reads the end of a rollout: the session is blocked when its
 // last finished turn ended with the service's block error.
-export function sessionBlocked(path, read = tail) {
+export function sessionBlocked(path, read = readTail) {
 	if (!path?.endsWith(".jsonl")) return false;
 	const lines = read(path).split("\n");
 	for (let index = lines.length - 1; index >= 0; index -= 1) {
@@ -286,13 +291,83 @@ export function sessionBlocked(path, read = tail) {
 
 export function sessionStatus(id, sessions, now = new Date()) {
 	if (!id) return "missing";
-	if (!UUID.test(id)) return "unknown";
 	const entry = sessions.get(id);
+	const fresh = (at) => now.getTime() - at <= LEASE_HOURS * 3_600_000;
+	// A non-Codex session (Kiro) is judged only by the lease it renews.
+	if (!UUID.test(id)) {
+		const renewed = Date.parse(entry?.renewedAt ?? "");
+		if (Number.isNaN(renewed)) return "unknown";
+		return fresh(renewed) ? "active" : "idle";
+	}
 	if (!entry || entry.archived) return "gone";
 	if (entry.blocked) return "blocked";
-	return now.getTime() - entry.mtimeMs > IDLE_SESSION_HOURS * 3_600_000
-		? "idle"
-		: "active";
+	// Once any session holds a lease, a Codex thread is judged by its own
+	// lease only (`null`: it has none), so a queued message that writes its
+	// rollout does not make it active. Without any lease yet (hooks not
+	// installed or not run since leases came in), the time of its last turn
+	// event, which a queued message does not write; a rollout read without a
+	// reliable turn time (`null`) is idle. The newest rollout write is used
+	// only where the rollout was not read at all (`undefined`).
+	if (entry.renewedAt === undefined) {
+		if (entry.turnAt === null) return "idle";
+		const turn = Number.isFinite(entry.turnAt) ? entry.turnAt : entry.mtimeMs;
+		return fresh(turn) ? "active" : "idle";
+	}
+	const renewed = Date.parse(entry.renewedAt ?? "");
+	return !Number.isNaN(renewed) && fresh(renewed) ? "active" : "idle";
+}
+
+// Leases: every hook event of a main session renews its lease, so its time is
+// the session's last hook event. Each session has its own file: a renewal
+// neither waits on nor rewrites another session's lease, and an expired lease
+// is kept, so the session reads as idle rather than unknown.
+function leasePath(dir, session) {
+	if (!SESSION_ID.test(String(session ?? "")))
+		throw new Error(`STATE_SESSION_INVALID: ${session}`);
+	return join(dir, "leases", `${session}.json`);
+}
+
+export function readLeases({ dir = stateDir() } = {}) {
+	const folder = join(dir, "leases");
+	const leases = {};
+	if (!existsSync(folder)) return leases;
+	for (const name of readdirSync(folder)) {
+		if (!name.endsWith(".json")) continue;
+		try {
+			const at = readJson(join(folder, name), null)?.renewedAt;
+			if (typeof at === "string") leases[name.slice(0, -".json".length)] = at;
+		} catch {
+			// A file that is not a lease is skipped.
+		}
+	}
+	return leases;
+}
+
+export function renewLease(
+	session,
+	{ dir = stateDir(), now = new Date() } = {},
+) {
+	const path = leasePath(dir, session);
+	ensureDir(join(dir, "leases"));
+	writeAtomic(path, `${JSON.stringify({ renewedAt: utcNow(now) })}\n`);
+	return true;
+}
+
+// withLeases() adds each session's lease to a map of Codex sessions: once
+// any lease exists, a Codex session without one gets `renewedAt: null`. A
+// non-Codex session appears with its lease only.
+export function withLeases(sessions, leases) {
+	const merged = new Map(sessions);
+	const leased = Object.keys(leases ?? {}).length > 0;
+	if (leased)
+		for (const [id, entry] of merged)
+			if (UUID.test(id)) merged.set(id, { ...entry, renewedAt: null });
+	for (const [id, renewedAt] of Object.entries(leases ?? {})) {
+		const entry = merged.get(id);
+		if (entry) merged.set(id, { ...entry, renewedAt });
+		else if (!UUID.test(id)) merged.set(id, { renewedAt });
+	}
+	return merged;
 }
 
 // readOwners() is the cached owner of each Issue.
@@ -302,7 +377,12 @@ export function readOwners({ dir = stateDir() } = {}) {
 
 // markBlocked() records on each listed session's rollout entry whether the
 // service has blocked it; a rollout that cannot be read counts as not blocked.
-export function markBlocked(sessions, ids, blocked = sessionBlocked) {
+export function markBlocked(
+	sessions,
+	ids,
+	blocked = sessionBlocked,
+	turnAt = lastTurnAt,
+) {
 	for (const id of ids) {
 		const entry = sessions.get(id);
 		if (!entry || entry.archived || entry.blocked !== undefined) continue;
@@ -311,8 +391,44 @@ export function markBlocked(sessions, ids, blocked = sessionBlocked) {
 		} catch {
 			entry.blocked = false;
 		}
+		try {
+			entry.turnAt = turnAt(entry.path);
+		} catch {
+			entry.turnAt = null;
+		}
 	}
 	return sessions;
+}
+
+// lastTurnAt() is the time of the last turn event (start, completion or
+// abort) of a rollout, reading back from the end up to TURN_SCAN_BYTES; null
+// when none is found there, so no reliable turn time exists.
+const TURN_SCAN_BYTES = [1, 4, 16, 64].map((mib) => mib * 1024 * 1024);
+
+export function lastTurnAt(
+	path,
+	read = readTail,
+	size = (file) => statSync(file).size,
+) {
+	if (!path?.endsWith(".jsonl")) return null;
+	const total = size(path);
+	for (const bytes of TURN_SCAN_BYTES) {
+		const lines = read(path, bytes).split("\n");
+		for (let index = lines.length - 1; index >= 0; index -= 1) {
+			const line = lines[index];
+			if (!/"(task_started|task_complete|turn_aborted)"/.test(line)) continue;
+			try {
+				const record = JSON.parse(line);
+				if (record.type !== "event_msg") continue;
+				const at = Date.parse(record.timestamp ?? "");
+				if (Number.isFinite(at)) return at;
+			} catch {
+				// A line cut at the start of the window or not an event.
+			}
+		}
+		if (total <= bytes) break;
+	}
+	return null;
 }
 
 // ownedBy() lists the Issues the cache records for a session.
@@ -330,7 +446,10 @@ export function ownerStatus(
 ) {
 	const record = owner(value, { dir });
 	if (!record) return null;
-	const sessions = markBlocked(codexSessions(home), [record.session]);
+	const sessions = withLeases(
+		markBlocked(codexSessions(home), [record.session]),
+		readLeases({ dir }),
+	);
 	return { ...record, status: sessionStatus(record.session, sessions, now) };
 }
 
@@ -711,14 +830,14 @@ export function takeNotices(session, { dir = stateDir() } = {}) {
 	});
 }
 
-// userAsks() lists the open person's tasks for the user that wait on Issues
-// the session owns.
-export function userAsks(session, { dir = stateDir() } = {}) {
+// ownedAsks() lists the open person's tasks (for the user or an external
+// party, both pushed to the user) that wait on Issues the session owns.
+export function ownedAsks(session, { dir = stateDir() } = {}) {
 	const owned = ownedBy(session, { dir });
 	const asks = listBlockers({ dir }).filter(
 		(record) =>
 			record.status !== "resolved" &&
-			validAsk(record.ask)?.who === "user" &&
+			validAsk(record.ask) &&
 			(record.waiting ?? []).some((number) => owned.includes(number)),
 	);
 	return { owned, asks };
@@ -828,6 +947,7 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs show <issue>                                    查看当前状态与日志
   state.mjs own <issue> --session <id> [--force]            登记负责的主会话
   state.mjs owner <issue>                                   查看负责的主会话及其状态（active、idle、blocked、gone、unknown）
+  state.mjs renew --session <id>                            为非 Codex 主会话（例如 Kiro）续约；Codex 会话由 hook 续约
   state.mjs card [--session <id>] [--cwd <dir>]             输出任务卡
   state.mjs blocker open <pr-<n>|deploy-<目标>|disk|github> --agent <name> [--issue <n>]
                                                             开始排查或登记在等内置卡点，等待条件由 key 决定
@@ -886,6 +1006,8 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 	else if (command === "own")
 		out(JSON.stringify(own(params[0], session, { force })));
 	else if (command === "owner") out(JSON.stringify(ownerStatus(params[0])));
+	else if (command === "renew")
+		out(JSON.stringify({ renewed: renewLease(session), session }));
 	else if (command === "card")
 		out(taskCard({ session, cwd: cwd ?? process.cwd() }) || "（无任务卡）");
 	else if (command === "blocker" && params[0] === "open")

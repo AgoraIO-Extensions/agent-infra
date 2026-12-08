@@ -64,6 +64,8 @@ export function fakeDesktop(world) {
 				]),
 			),
 		blocked: () => false,
+		// No rollout to read: the status falls back to `mtimeMs`.
+		turnAt: () => undefined,
 		// A thread goal, or null when the thread has none or it cannot be read.
 		objective: async (session) => world.objectives?.[session] ?? null,
 		cliPath: () => undefined,
