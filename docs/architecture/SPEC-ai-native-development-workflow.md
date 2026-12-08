@@ -365,10 +365,12 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 
 维护者从受保护的 `main` 手动运行 `Deploy preview`。`deploy` 接受本仓具名分支中已合入 main 的 exact SHA，
 在 GitHub 托管 runner 上准备并验证镜像。受保护的 `preview-inputs` 身份投递私有 main 中所选槽位的配置与部署材料，
-`preview` 身份读取本次运行的配置包，用 main 上同一公有执行器完成 bootstrap、模板预检、部署和回读。
-公有执行器取[派单提交](#103-生产部署执行器)，只须在受保护 main 的历史中，不随 App 源提交切换。输入投递记录所读
-私有 main 的提交，本次运行的后续步骤都使用这一提交。之后私有 main 的改动不涉及该槽位的对应路径时继续，涉及时拒绝，
-须重新派发。对应路径按 [§10.3](#103-生产部署执行器)「部署输入」的生产路径清单换成该槽位的文件与目录。
+`preview` 身份读取本次运行的配置包，用按下述规则选定的公有执行器完成 bootstrap、模板预检、部署和回读。
+`deploy` 与 `accept` 按 [§10.3](#103-生产部署执行器)「源码传输」的同一规则使用 App 源提交中的执行器：`deploy` 取本次
+所选的 exact SHA，`accept` 取槽位已部署 Helm revision 的 source SHA；源提交不含该规则的实现时沿用派单提交的执行器。
+`prepare-namespace`、`destroy` 与 `status` 使用[派单提交](#103-生产部署执行器)的执行器。派单提交只须在受保护 main 的历史中。
+输入投递记录所读私有 main 的提交，本次运行的后续步骤都使用这一提交。之后私有 main 的改动不涉及该槽位的
+对应路径时继续，涉及时拒绝，须重新派发。对应路径按 [§10.3](#103-生产部署执行器)「部署输入」的生产路径清单换成该槽位的文件与目录。
 空槽可先选择 `prepare-namespace`，填写同样的分支和 exact SHA。来源通过只读验证后，既有输入 publisher
 只投递所选槽位的 lane 和安装身份。执行器持同槽位写锁，只创建具名 namespace 或回读同一安装，
 并用真实 namespace UID 写入准备回执。此阶段不触发镜像构建、替换或销毁，不部署业务、数据库或 PVC。
@@ -560,6 +562,8 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   同样取已部署 revision 的源提交。App 源提交必须在受保护 main 的历史中，按下述 App source 校验通过后才运行其中的执行器。
   源提交早于本规则的实现时，即第一个源提交包含该实现的 tag 之前的版本，沿用派单提交的执行器。
   `status`、`rollback`、具名退场、Agent 卷运维等不渲染 App 的命令始终使用派单提交的执行器。
+  Plan 与 Apply 分两次派发的具名退场与具名 Agent 卷回收，Apply 的派单提交还须等于所确认 Plan 记录的执行器提交，
+  见下文各自条目；对 main 最新提交的上述放宽不替代这一绑定。
   App 源提交中的执行器遇到不支持的派发输入时拒绝运行。不同版本的执行器先后读写同一份集群内状态，
   例如预检结果库、密钥基准与部署日志；改变这些格式时，须让较旧的执行器拒绝新格式。
   App source 的已验证签名提交从 GitHub API 取得原始签名 payload，重建 commit object 后必须匹配
@@ -581,10 +585,11 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   从所用提交到当前 `main` 的改动不涉及生产路径时继续，涉及时拒绝，须重新派发生成新 Plan；Plan 核对一次，
   Apply 在写入前再核对一次。分支和不在 `main` 历史中的提交一律拒绝。生产路径为 `agent-infra/values-prod.yaml`、
   `agent-infra/values-generic-chart-prod.yaml`、`agent-infra/environments/prod/`、`agent-infra/.secrets/prod/`、
-  `agent-infra/releases/`，以及迁移完成前仍由部署仓库提供的 `agent-infra/deploy.sh` 与 `agent-infra/scripts/`；
-  目录包含其下全部文件，后两项迁入本仓库并删除后移出清单。预览槽位按同一规则核对，清单中带 `prod` 的四项换成
+  `agent-infra/releases/`，以及迁移完成前仍由部署仓库提供的 `agent-infra/values.schema.json`（渲染入口读取的 values
+  约束）、`agent-infra/deploy.sh` 与 `agent-infra/scripts/`；目录包含其下全部文件。这三项在迁移完成、部署仓库不再提供后
+  移出清单，此后 schema 只来自「源码传输」选定的本仓库 chart。预览槽位按同一规则核对，清单中带 `prod` 的四项换成
   该槽位的 `values-<slot>.yaml`、`values-generic-chart-<slot>.yaml`、`environments/<slot>/` 与 `.secrets/<slot>/`，
-  其余各项不变。部署仓库变更合入 `main` 前按该仓库规则完成独立评审，
+  其余各项作为共享路径不变。部署仓库变更合入 `main` 前按该仓库规则完成独立评审，
   合入即批准日常配置部署。本仓库的 `version` 只接受 `vX.Y.Z`：tag source 必须在 main，
   且成功的同 attempt `Publish images` 回执完整、可读，所有渲染镜像均已同步到内部 Registry。
   创建正式 tag 即批准日常版本发布，符合下方审批条件的变更另经审批 Environment。空版本从生产已部署 revision 的
@@ -647,7 +652,9 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
 - **具名旧预检接收者退场**仅覆盖 #5209 固定的两项 Pod UID。独立 `retirement-plan` 只读验证现行安装、
   目标、保留依赖和原证据，通过原生制品呈现未决状态。发布负责人取得用户对该具体制品的明确确认后，
   单独触发 `retirement-apply` 并经过 `production-approval`。Apply 同时回读已确认制品、派单提交、
-  私有环境提交、原生产身份和权限；派单提交只须在受保护 main 的历史中，私有环境提交使用 Plan 绑定的提交，
+  私有环境提交、原生产身份和权限。Apply 的派单提交必须等于已确认 Plan 记录的执行器提交，不一致时拒绝，
+  须重新 Plan 并取得用户对新制品的确认；「源码传输」对 main 最新提交的放宽不替代这一绑定。Plan 与 Apply
+  各自运行时，派单提交只须在受保护 main 的历史中，运行期间 main 前进不使其失败。私有环境提交使用 Plan 绑定的提交，
   之后 main 的改动按「部署输入」的生产路径规则处理。在原预检结果库保留未决范围及证据指针后，使用 UID 和资源版本
   前置条件删除具名 Pod。API 响应未知时只回读原 UID，禁止重发。保留其卷、凭据对象、
   ServiceAccount、NetworkPolicy 和已有证据。独立验收核对退场和保留情况，原操作和原读状态仍未决。
@@ -754,28 +761,37 @@ Codex SDK 的绑定含实际 transport。原始配置 AST 的五字段计算不�
 
 #### 10.3.4 Plan 与 Apply 的分工
 
-生产 `deploy` 不写集群的检查都在 Plan 完成，问题在审批前报出；`diff` 运行同一组检查。之后新增的不写集群检查同样放在
-Plan。决定见 [ADR-0065](../adr/0065-deploy-pins-the-app-executor-and-plan-inputs.md)。Plan 完成以下检查：
+生产 `deploy` 中只依赖 Plan 固定输入的离线检查都在 Plan 完成，问题在审批前报出；`diff` 运行同一组检查。固定输入指
+Plan 绑定的执行器提交、App 源提交、发布回执、部署仓库提交与生产 revision。之后新增的同类检查同样放在 Plan。
+决定见 [ADR-0065](../adr/0065-deploy-pins-the-app-executor-and-plan-inputs.md)。Plan 完成以下检查：
 
 1. 按 [§10.3](#103-生产部署执行器)「源码传输」选定执行器，解析版本、发布回执与生产已部署 revision；
 2. 按「部署输入」固定部署仓库提交，完成「部署仓库目录」检查；
-3. 生成环境输入与渲染输出，渲染 chart；
+3. 生成环境输入与渲染输出，渲染 chart；需要补测时，这份渲染只用于预检和本节的离线检查，不是正式发布清单；
 4. 模板预检中不写集群的部分：预检 Pod 的渲染，以及它与受保护装配的比对；
 5. 镜像绑定：渲染中各模板与组件引用的镜像与发布回执一致；
 6. 本次部署所需的镜像缓存组数量不超过上限；
 7. 按 [§10.4](#104-标准镜像同步) 核对渲染引用的每个 digest 都已存在于内部 Registry；
 8. 读取集群中保存的模板验证与容量结果，核对可导入的已有结果，标出需要补测的项；
-9. 生成完整 diff，按「审批模式」判断是否需要批准。
+9. 测量齐备时生成正式完整 diff；需要补测时不生成正式完整 diff，只报告预检状态、需要补测的项与镜像核对结果；
+10. 按「审批模式」判断是否需要批准。
 
-Apply 不重做上述检查，按顺序执行：
+依赖集群现场状态或正式发布清单的门禁不是上述离线检查，不前移。Plan 照常执行其中能执行的部分，但它的结论不能代替
+Apply 写入前的检查：「审批模式」的批准后只读复检，「Session 算力恢复存量」在首次相关写入前按原 Plan 重查，
+生产 revision 与发布回执的写前回读，以及针对正式发布清单的门禁与依赖检查，例如
+[历史撤销回执 bundle](../../deploy/ack/PRODUCTION-DEPLOY.md#历史撤销回执-bundle) 的完整依赖复核。现场事实或正式清单
+与 Plan 不一致时，按各自规则在写入前停止。
+
+Apply 不重做第 3–7 项，按顺序执行：
 
 1. 核对执行器提交、App 源提交、发布回执、部署仓库提交、生产 revision 与部署身份仍是 Plan 绑定的那一份，部署仓库
    `main` 之后的改动按「部署输入」处理；任一不一致时拒绝写入，须重新派发；
-2. 按「审批模式」做批准后、写入前的只读复检；
+2. 按「审批模式」做批准后、写入前的只读复检，并按上段重查依赖现场状态的门禁；
 3. 按「密钥基准」同步并回读集群副本；
 4. 导入 Plan 核对通过的已有结果；Plan 标出需要补测时，用 Plan 渲染并比对过的预检 Pod，按「部署输入」引用的测量合同
    真实补测，并重新核对测量门禁；
-5. 用同一输入和补测结果渲染、执行完整 diff，写入 Helm，执行 `verify` 并回读已部署的 Helm revision。
+5. 用同一输入和测量结果生成正式发布清单，执行正式完整 diff 与上段针对正式清单的门禁和依赖检查，然后写入 Helm，
+   执行 `verify` 并回读已部署的 Helm revision。
 
 `deploy` 的续做、管理员准备与前进发布另有「部署后发布续做」与 [§10.3.3](#1033-标准模板发布的管理员准备与前进发布)
 的规则，与本节不同之处以它们为准。

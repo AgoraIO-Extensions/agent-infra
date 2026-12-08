@@ -22,7 +22,7 @@ runner 与监控的通用安装逻辑一并迁入，并删除部署仓库 `agent
 这两类代码对接公司内部系统和账号，本身就是环境
 配置。迁入的代码不写环境取值，一律从部署仓库读取，预览槽位 p1–p5 都能配置；执行器自身的凭据位置、身份与
 生产目标校验仍固定在受保护代码中。执行器运行所在受保护 main 提交的
-部署逻辑，部署仓库 main 只作数据输入。分批、冻结、兼容与直接删除的规则见
+部署逻辑（所用提交的选择已由 ADR-0065 部分取代，见状态说明），部署仓库 main 只作数据输入。分批、冻结、兼容与直接删除的规则见
 [工作流 Spec §10.3](../architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)。
 
 ## Considered Options
@@ -35,7 +35,10 @@ runner 与监控的通用安装逻辑一并迁入，并删除部署仓库 `agent
 ## Consequences
 
 部署逻辑的修改走本仓库 PR。按[工作流 Spec §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)，
-由独立评审 Agent 完成评审并合入，不需要人工评审；合入后的下一次部署就会带着生产凭据运行这些代码，与现有执行器相同。
+由独立评审 Agent 完成评审并合入，不需要人工评审。合入后这些代码何时带着生产凭据运行，按
+[ADR-0065](0065-deploy-pins-the-app-executor-and-plan-inputs.md) 的生效规则：`deploy`、`diff`、`verify`、`accept`
+运行要部署的 App 源提交中的代码，修复随包含它的新 tag 生效，重试原 tag 或留空 `version` 不会采用；早于 ADR-0065
+实现的 tag 仍运行派单提交中的代码。其他命令自合入后的下一次派发起运行新代码。
 本仓库的代码与 Actions 日志公开，所以环境取值、内部域名与员工目录源都不进入本仓库，部署入口的原始输出继续只写入
 集群内日志。生产与 p1 只渲染本仓库的 chart，回滚使用 Helm 存储的 manifest，删除部署仓库自带的 chart 不影响二者。
 
