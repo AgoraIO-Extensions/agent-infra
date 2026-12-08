@@ -365,10 +365,16 @@ export function checkWakeups(
 				: `自然触发：${String(record.conclusion ?? "").slice(0, 200)}`;
 		for (const session of ownerSessions(record, { owners, sessionStatus })) {
 			const prefix = `${session}|check-${record.key}|`;
-			const recent = Object.entries(woken).some(
-				([id, at]) =>
-					id.startsWith(prefix) && now.getTime() - Date.parse(at) < repeat,
-			);
+			// Woken for this check time already, within the day: a blocker
+			// declared again with a later check time is woken again at that time.
+			const recent = Object.entries(woken).some(([id, at]) => {
+				const woke = Date.parse(at);
+				return (
+					id.startsWith(prefix) &&
+					woke >= checkAt &&
+					now.getTime() - woke < repeat
+				);
+			});
 			if (recent) continue;
 			due.push({
 				id: `${prefix}${utcNow(now)}`,
