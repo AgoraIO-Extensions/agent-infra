@@ -30,9 +30,12 @@ node scripts/dev-preflight.mjs plan
 
 输出包含 `sourceSha`、`required` 和 `skipped`。`skipped` 每项必须带 reason；跳过不是通过，
 receipt 只表示选择结果。命令复用仓库已有检查，不删除安全、类型、测试、构建或部署门禁。
-只改仓库脚本（`scripts/`）及其测试（`tests/dev-agents-*`、`tests/dev-preflight*`，只导入 `scripts/` 与 `.github/scripts/`）时，
-要求针对性测试与 `pnpm test:meta`；`pnpm check-types`、`pnpm build`、`pnpm smoke` 与 `pnpm docker:build` 写进 `skipped`：
-`tests/` 不是工作区包，应用构建和镜像构建都不读这些文件。
+只改仓库脚本（`scripts/`）及其测试时，要求 `pnpm check`、针对性测试与 `pnpm test:meta`，`pnpm check-types`、`pnpm build`、
+`pnpm smoke` 与 `pnpm docker:build` 写进 `skipped`。脚本测试按实际加载的模块判断，与文件名无关：`tests/` 下的 JavaScript
+模块加载了 `scripts/` 或 `.github/scripts/`，其余只加载 Node 内置模块、第三方包和同类测试模块，并且只被同类测试或脚本加载。
+加载工作区包、`apps/`、`packages/` 或 `deploy/` 的模块，或被应用测试加载的模块，按应用测试处理。跳过的依据是最终产物的
+依赖关系：工作区构建、类型检查和 smoke 入口都不加载这些文件；镜像的 builder 阶段随整个检出复制它们，但没有构建步骤运行
+它们，最终镜像阶段也不复制它们。
 
 本机 Node 主版本与 `.node-version` 不一致时，receipt 多一个 `node` 字段（期望与实际版本、切换方式），stderr 同时提示。
 CI 用 `.node-version` 的版本；带 `node` 字段时的本机检查结果不能记为通过，先切换版本再重跑。
