@@ -62,6 +62,7 @@ test("the production template preflight reports job input syntax failures safely
 test("the production template preflight preserves fixed codes and falls back for unknown errors", () => {
 	const cases = [
 		[["--production-job"], "JOB_REQUIRED"],
+		[["--production-job", "relative-fixture.json"], "JOB_PATH_INVALID"],
 		[
 			["--production-job", join(tmpdir(), "A".repeat(4096))],
 			"ACK_TEMPLATE_PREFLIGHT_FAILED",
@@ -77,6 +78,37 @@ test("the production template preflight preserves fixed codes and falls back for
 		assert.equal(result.stdout, "");
 		assert.equal(result.stderr, `${code}\n`);
 	}
+});
+
+test("the production preflight falls back for an unknown uppercase error message", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "template-preflight-diagnostics-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const fixture = join(dir, "synthetic-error.mjs");
+	const job = join(dir, "job.json");
+	await writeFile(
+		fixture,
+		`
+		import fs from "node:fs/promises";
+		import { syncBuiltinESMExports } from "node:module";
+		const lstat = fs.lstat;
+		fs.lstat = (path, ...options) => {
+			if (path === ${JSON.stringify(job)}) throw new Error("PREFLIGHT_SYNTHETIC_PRIVATE_MARKER");
+			return lstat(path, ...options);
+		};
+		syncBuiltinESMExports();
+	`,
+	);
+	const result = spawnSync(
+		process.execPath,
+		["--import", fixture, script, "--production-job", job],
+		{
+			encoding: "utf8",
+			timeout: 10_000,
+		},
+	);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(result.stderr, "ACK_TEMPLATE_PREFLIGHT_FAILED\n");
 });
 
 test("template model config binds the relay credential into the V4 option", async () => {

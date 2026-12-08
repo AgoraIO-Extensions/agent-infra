@@ -1702,6 +1702,8 @@ for (const [failure, scenario] of [
 		"first measures and stores a strict result through the Runtime receiver",
 	],
 	["probe", "retains the original receiver when its probe response is lost"],
+	["kubectl-stderr", "captures private stderr from a failed runner subprocess"],
+	["journal", "identifies model-facts readback failure after event replay"],
 	[
 		"events",
 		"retains the original submission when Runtime event readback fails",
@@ -1891,21 +1893,27 @@ for (const [failure, scenario] of [
 				assert.equal(error.stderr, `${code}\n`);
 				assert.doesNotMatch(
 					error.stdout,
-					/synthetic private|"status":"passed"/u,
+					/synthetic private|SYNTHETIC_PRIVATE|"status":"passed"/u,
 				);
 				return true;
 			});
-		if (failure === "cleanup") {
-			await assertDiagnostic("ACK_TEMPLATE_PREFLIGHT_CLEANUP_ALREADY_EXISTS");
+		if (failure === "cleanup" || failure === "kubectl-stderr") {
+			await assertDiagnostic(
+				failure === "cleanup"
+					? "ACK_TEMPLATE_PREFLIGHT_CLEANUP_ALREADY_EXISTS"
+					: "ACK_TEMPLATE_PREFLIGHT_ACK_POD_IMAGE_SOURCE_CHECK_CHILD_EXIT",
+			);
 			const { attempt } = await store.read(measured);
 			assert.ok(attempt.preSubmitFailure);
 			assert.equal(attempt.receiverProbe, undefined);
 			assert.equal(attempt.submission, undefined);
 			return;
 		}
-		if (failure === "events") {
+		if (failure === "events" || failure === "journal") {
 			await assertDiagnostic(
-				"ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_SYNTAX_ERROR",
+				failure === "events"
+					? "ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_SYNTAX_ERROR"
+					: "ACK_TEMPLATE_PREFLIGHT_MODEL_FACTS_READBACK_SYNTAX_ERROR",
 			);
 			const { attempt } = await store.read(measured);
 			assert.ok(attempt.submission.accepted);

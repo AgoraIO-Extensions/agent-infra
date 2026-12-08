@@ -25,6 +25,7 @@ import { containerBoundaryAttestationV1, sessionScopeAttestationV1 } from "../..
 import { effectiveTemplatePreflightRuntimeInputs, prepareProtectedMeasurement, projectProductionMeasurement, protectedRuntimeAuthorization } from "./production-template-measurement.ts";
 import { createProductionPreflightSigningKey, prepareProtectedSuccessWitness, protectedTemplateLifecycle, runProtectedDeployedTemplate, runProtectedTemplateRuntime } from "./template-preflight-production.ts";
 import { capacityLayoutSha256, projectTemplateCapacity, readCapacityResources } from "./template-preflight-capacity.ts";
+import { productionTemplatePreflightFailureCodes } from "./template-preflight-failure-codes.mjs";
 
 import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-recovery-candidate.ts";
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
@@ -1354,7 +1355,7 @@ const productionFailureStages = new Set([
 	"signer-load", "private-inputs-check", "turn-request-schema", "sign-and-verify",
 	"private-key-context-schema", "actual-runtime-submit", "original-runtime-submit-unconfirmed",
 	"runtime-receiver-probe", "runtime-submit", "accepted-failed", "actual-runtime-events",
-	"sdk-session-readback", "evidence-write", "terminal-evidence", "cleanup",
+	"model-facts-readback", "sdk-session-readback", "evidence-write", "terminal-evidence", "cleanup",
 ]);
 const nativeFailureCategories = new Map([
 	["ENOENT", "NOT_FOUND"], ["EACCES", "PERMISSION_DENIED"], ["EPERM", "PERMISSION_DENIED"],
@@ -1379,7 +1380,9 @@ function nativeFailureCategory(error) {
 
 function templatePreflightFailureCode(error, productionStage) {
 	const message = error instanceof Error ? error.message : undefined;
-	if (typeof message === "string" && /^[A-Z0-9_]+$/u.test(message)) return message;
+	if (productionStage === undefined)
+		return typeof message === "string" && /^[A-Z0-9_]+$/u.test(message) ? message : "ACK_TEMPLATE_PREFLIGHT_FAILED";
+	if (productionTemplatePreflightFailureCodes.has(message)) return message;
 	if (productionFailureStages.has(productionStage)) {
 		const category = nativeFailureCategory(error);
 		if (category) return `ACK_TEMPLATE_PREFLIGHT_${productionStage.toUpperCase().replaceAll("-", "_")}_${category}`;

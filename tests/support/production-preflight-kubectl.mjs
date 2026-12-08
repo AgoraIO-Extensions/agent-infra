@@ -157,9 +157,24 @@ if (command === "get" && kind === "namespace") {
 	}
 } else if (command === "exec") {
 	const script = args[args.indexOf("-e") + 1];
-	if (script.includes("createHash"))
-		reply(createHash("sha256").update("isolated-runtime-module").digest("hex"));
-	else if (script.includes("Date.now()")) reply(String(Date.now()));
+	if (script.includes("createHash")) {
+		// The parent reads the hash before the runner independently rechecks it.
+		if (failure === "kubectl-stderr") {
+			if (state.moduleHashRead) {
+				process.stderr.write("SYNTHETIC_PRIVATE_CHILD_STDERR\n");
+				process.exitCode = 7;
+			} else {
+				state.moduleHashRead = true;
+				save(state);
+			}
+		}
+		if (process.exitCode !== 7)
+			reply(
+				createHash("sha256").update("isolated-runtime-module").digest("hex"),
+			);
+	} else if (script.includes("Date.now()")) reply(String(Date.now()));
+	else if (failure === "journal" && args.at(-1) === "model-facts")
+		reply("synthetic private model facts payload");
 	else {
 		const parts = args.slice(args.indexOf("-e") + 2);
 		parts[0] = join(directory, parts[0].split("/").at(-1));
