@@ -1500,9 +1500,15 @@ attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、n
    Secret GET `resourceNames`。保留原 Helm 历史读取与其他原权限。再次从冻结所绑定的
    受保护 main 提交派发同一命令，核对原候选、准备运行和日志、容量、配置字节、UID 和有效期，
    从同一 r30 历史还原 Chart，复用已冻结的采用字节并以目标版本重渲染名称。
-   用还原后的 Chart 执行 Helm server dry-run，核对确切名称
-   及计划字节，随后 CAS
-   记录 `planned`、`validationRef` 和 r31 渲染指纹。准备阶段的本地渲染只用于派生和核对名称。
+   执行器再次具名 GET 原 r30，并要求具名 r31 GET 明确返回 NotFound。
+   固定 Helm v3.18.5 使用还原后的 Chart 运行 `helm upgrade --dry-run=server`，
+   仍用 Secret driver。从经核对的 r30 原始 Secret 在执行器内应答该 release 的历史查询，
+   不向 Kubernetes API 发送 Secret LIST 或 WATCH。Helm 对目标 API 的版本、发现、
+   OpenAPI 和两个确切新配置的 GET 使用同一维护 OIDC 身份。具名 GET 只接受名称和
+   namespace 匹配的核心 v1 Secret，或指向同一名称和资源类型的 Kubernetes NotFound。
+   读取遭拒、响应异常或对象漂移时停止。
+   Dry-run 成功后核对计划字节和渲染名称，再按原 CAS 记录 `planned`、`validationRef`
+   和 r31 渲染指纹。准备阶段的本地渲染只用于派生和核对名称。
 3. 私有供给维护者把计划的 `validationRef` 写入同一 `publicationId` 的原授权供给。原管理员
    从原同源入口确认该候选仍获批准后，创建 prepared 记录。所有后续操作沿用该计划。
    已有计划过期或漂移时停止并回读原操作。main 正常推进时保留原供给的

@@ -6,11 +6,13 @@
 //   node deploy/ack/github-oidc-credential.ts <audience>
 import { pathToFileURL } from "node:url";
 
+export const inClusterKubernetesServer = "https://kubernetes.default.svc";
+
 export function oidcKubeconfig(audience: string, credentialScript: string, ca: string, node = process.execPath, impersonate?: string): string {
 	return JSON.stringify({
 		apiVersion: "v1",
 		kind: "Config",
-		clusters: [{ name: "ack", cluster: { server: "https://kubernetes.default.svc", "certificate-authority": ca } }],
+		clusters: [{ name: "ack", cluster: { server: inClusterKubernetesServer, "certificate-authority": ca } }],
 		users: [{
 			name: "github-actions-oidc",
 			user: {
@@ -37,8 +39,7 @@ export function execCredential(token: string, now: number): string {
 	});
 }
 
-async function main(): Promise<void> {
-	const audience = process.argv[2] ?? "";
+export async function kubernetesOidcToken(audience: string) {
 	const url = process.env.ACTIONS_ID_TOKEN_REQUEST_URL ?? "";
 	const requestToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ?? "";
 	if (!/^[\w.:-]{1,128}$/u.test(audience)) throw new Error("usage: github-oidc-credential.ts <audience>");
@@ -52,11 +53,13 @@ async function main(): Promise<void> {
 	if (!response.ok) throw new Error(`OIDC token request failed with HTTP ${response.status}`);
 	const { value } = (await response.json()) as { value?: unknown };
 	if (typeof value !== "string") throw new Error("OIDC token response has no value");
-	process.stdout.write(`${execCredential(value, Date.now())}\n`);
+	return value;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	main().catch((error: unknown) => {
+	kubernetesOidcToken(process.argv[2] ?? "").then(token => {
+		process.stdout.write(`${execCredential(token, Date.now())}\n`);
+	}).catch((error: unknown) => {
 		console.error(`github-oidc-credential: ${error instanceof Error ? error.message : String(error)}`);
 		process.exit(1);
 	});
