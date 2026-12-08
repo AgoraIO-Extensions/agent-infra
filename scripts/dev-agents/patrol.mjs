@@ -1112,16 +1112,21 @@ export function takeovers(
 			});
 			continue;
 		}
+		// A goal that cannot be read this round (null) keeps the one an earlier
+		// round wrote into the request; only a new request falls back to the
+		// default goal.
+		const goal = objective(session) ?? old?.objective ?? null;
 		const request = {
 			...(old ?? { listedAt: utcNow(now) }),
 			reason,
 			issues,
+			...(goal ? { objective: goal } : {}),
 		};
 		request.prompt = takeoverPrompt({
 			session,
 			reason,
 			issues,
-			objective: objective(session),
+			objective: goal,
 			checkout,
 		});
 		requests[session] = request;
