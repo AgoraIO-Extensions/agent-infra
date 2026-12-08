@@ -54,6 +54,23 @@ export function exactPayload(
 			return undefined;
 		}
 	}
+	const archiveRecoveryIntentId = input.archiveRecoveryIntentId;
+	if (
+		(archiveRecoveryIntentId !== undefined) !==
+		(input.archiveReadinessVersion === 2)
+	)
+		return undefined;
+	if (
+		archiveRecoveryIntentId !== undefined &&
+		(!isTurn(operation) ||
+			metadataRecovery ||
+			!validText(archiveRecoveryIntentId) ||
+			!/^conversation[.]archive[.]recovery:[a-f0-9]{64}$/.test(
+				archiveRecoveryIntentId,
+			))
+	)
+		return undefined;
+
 	const expected = new Set(
 		isBrowserHandoff
 			? [
@@ -85,6 +102,9 @@ export function exactPayload(
 						"sessionGeneration",
 						...(hasSelection ? selectionKeys : []),
 						...(metadataRecovery ? ["metadataRecovery"] : []),
+						...(archiveRecoveryIntentId
+							? ["archiveRecoveryIntentId", "archiveReadinessVersion"]
+							: []),
 					],
 	);
 	if (isBrowserHandoff) {
@@ -319,6 +339,7 @@ export function exactPayload(
 		modelOptionId: modelOptionId as string | null,
 		reasoningLevel: reasoningLevel as string | null,
 		...(metadataRecovery ? { metadataRecovery } : {}),
+		...(archiveRecoveryIntentId ? { archiveRecoveryIntentId } : {}),
 	};
 }
 

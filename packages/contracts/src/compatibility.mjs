@@ -28,6 +28,7 @@ const artifactRelativePaths = [
 	"packages/contracts/artifacts/json-schema/runtime.v5.schema.json",
 	"packages/contracts/artifacts/json-schema/runtime.v6.schema.json",
 	"packages/contracts/artifacts/json-schema/runtime-readiness.v1.schema.json",
+	"packages/contracts/artifacts/json-schema/runtime-readiness.v2.schema.json",
 	"packages/contracts/artifacts/openapi/common.v1.openapi.json",
 	"packages/contracts/artifacts/openapi/browser-capability.v1.openapi.json",
 	"packages/contracts/artifacts/openapi/pilot-browser.v1.openapi.json",
@@ -41,6 +42,7 @@ const artifactRelativePaths = [
 	"packages/contracts/artifacts/openapi/runtime-host.v5.openapi.json",
 	"packages/contracts/artifacts/openapi/runtime-host.v6.openapi.json",
 	"packages/contracts/artifacts/openapi/runtime-readiness.v1.openapi.json",
+	"packages/contracts/artifacts/openapi/runtime-readiness.v2.openapi.json",
 	"packages/contracts/artifacts/openapi/standard-template-release.v1.openapi.json",
 	"packages/contracts/artifacts/openapi/standard-template-release.v2.openapi.json",
 	"packages/contracts/artifacts/openapi/session-compute-recovery.v1.openapi.json",
@@ -8626,6 +8628,23 @@ function normalizeConversationArchive4266(document) {
 	return { document: copy, found, leaves, invalid };
 }
 
+// #5286 adds only the authenticated, versioned archive recovery route.
+function normalizeArchiveRecovery5286(document) {
+	const path =
+		"/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery";
+	const operation = document.paths?.[path];
+	if (operation === undefined) return { document, found: false };
+	const invalid =
+		document.openapi !== "3.1.0" ||
+		document.info?.title !== "Agent Infra Pilot Browser Audit API" ||
+		document.info.version !== "2.0.0" ||
+		createHash("sha256").update(JSON.stringify(operation)).digest("hex") !==
+			"8f7541d1564bd6b3bb646aa53078fa4edf2fb4022a0f28e3c042bcaebbe17d57";
+	const paths = { ...document.paths };
+	delete paths[path];
+	return { document: { ...document, paths }, found: true, invalid };
+}
+
 // #4515/#4518 adds only the authenticated lookup of the original V3 request.
 function normalizeNativeCapabilityLookupAddition(previous, current) {
 	const path =
@@ -8893,6 +8912,16 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 		}
 		if (isDeepStrictEqual(originalPrevious, priorSurface)) return [];
 		return ["changed single-Agent template release OpenAPI contract"];
+	}
+	for (const normalize of [normalizeArchiveRecovery5286]) {
+		const before = normalize(originalPrevious);
+		const after = normalize(originalCurrent);
+		if (before.invalid || after.invalid || (before.found && !after.found))
+			return [
+				"removed or changed published original Turn archive recovery contract",
+			];
+		if (after.found)
+			return findBreakingChanges(before.document, after.document);
 	}
 	const nativeLookup = normalizeNativeCapabilityLookupAddition(
 		originalPrevious,
@@ -9580,10 +9609,12 @@ function prepareMergeBaseArtifacts() {
 	const objects = [...new Set(listMergeBaseArtifacts(mergeBase).values())];
 	const missing = missingContractBlobs(objects);
 	if (missing.length > 0) {
-		// Fetch only the baseline blobs needed by the same comparison below.
+		// Fetch the exact blob IDs without commit reachability negotiation, as promisor fetch does.
 		execFileSync(
 			"git",
 			[
+				"-c",
+				"fetch.negotiationAlgorithm=noop",
 				"fetch",
 				"--quiet",
 				"--no-tags",

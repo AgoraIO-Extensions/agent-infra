@@ -220,6 +220,8 @@ export function createWorkerKubernetesClientV1(
 							object.metadata.labels,
 							[
 								"managed",
+								"agent",
+								"revision",
 								"agent-ref",
 								"session-ref",
 								"sandbox-id",
@@ -231,6 +233,9 @@ export function createWorkerKubernetesClientV1(
 							object.metadata.annotations,
 							[
 								"agent-id",
+								"secret-id",
+								"secret-version",
+								"config-revision",
 								"session-id",
 								"managed",
 								"fence",

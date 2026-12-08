@@ -2,6 +2,10 @@ import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
 import {
+	type ConversationArchiveTargetProofV1,
+	parseConversationArchiveTargetProofV1,
+} from "./conversation-archive.js";
+import {
 	type ConversationOperationEventV2,
 	type ConversationOperationFactV2,
 	parseConversationOperationEventV2,
@@ -262,6 +266,7 @@ export interface ConversationEventCommandV1 {
 		readonly itemId: string;
 		readonly leaseOwner: string;
 		readonly deliveryFence: number;
+		readonly archiveTarget?: ConversationArchiveTargetProofV1;
 	};
 }
 
@@ -1069,12 +1074,11 @@ function parseCommand(input: unknown): ConversationEventCommandV1 {
 			? {}
 			: {
 					dispatchLease: (() => {
-						const lease = snapshotObject(values.dispatchLease, [
-							"schemaVersion",
-							"itemId",
-							"leaseOwner",
-							"deliveryFence",
-						]);
+						const lease = snapshotObject(
+							values.dispatchLease,
+							["schemaVersion", "itemId", "leaseOwner", "deliveryFence"],
+							["archiveTarget"],
+						);
 						if (
 							lease.schemaVersion !== 1 ||
 							!isText(lease.itemId) ||
@@ -1088,6 +1092,13 @@ function parseCommand(input: unknown): ConversationEventCommandV1 {
 							itemId: lease.itemId,
 							leaseOwner: lease.leaseOwner,
 							deliveryFence: lease.deliveryFence,
+							...(lease.archiveTarget === undefined
+								? {}
+								: {
+										archiveTarget: parseConversationArchiveTargetProofV1(
+											lease.archiveTarget,
+										),
+									}),
 						};
 					})(),
 				}),

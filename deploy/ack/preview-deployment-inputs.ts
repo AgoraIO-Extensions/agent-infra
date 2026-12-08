@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createRequire } from "node:module";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { parseNetworkPolicyDeploymentConfigV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { prefixPattern } from "../release/image-mirror.ts";
@@ -12,6 +13,7 @@ import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./n
 import { previewPiCheckpointSample, previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { piCheckpointSqlKey, piCheckpointSqlPath } from "./pi-checkpoint-readonly.ts";
 import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-acceptance-site.ts";
+import { previewRecoveryBinding } from "./preview-recovery-input.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -467,6 +469,7 @@ function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
 export function publishInputs(env: NodeJS.ProcessEnv) {
 	const id = runIdentity(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
+	const recovery = inputs && previewRecoveryBinding(inputs, env.GITHUB_SHA);
 	const slot = previewSlot(inputs?.slot);
 	const checkpoint = previewPiCheckpointSelection(inputs, id.attempt);
 	const name = slot + "-deploy-input";
@@ -494,6 +497,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		check(remoteHead() === commit);
 		const bind = {
 			...id, slot, commit, sha256: sha(bytes),
+			...(recovery ? { recovery } : {}),
 			...(checkpoint === undefined ? {} : { piCheckpointSampleSha256: checkpoint }),
 		};
 		if (target.data?.["binding.json"] !== undefined) {
@@ -503,7 +507,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			check(BigInt(last.run) < BigInt(id.run) || (last.run === id.run &&
 				(BigInt(last.attempt) < BigInt(id.attempt) || (last.attempt === id.attempt &&
 					last.commit === commit && last.sha256 === bind.sha256 &&
-					last.piCheckpointSampleSha256 === checkpoint))));
+					last.piCheckpointSampleSha256 === checkpoint && isDeepStrictEqual(last.recovery, recovery)))));
 		}
 		const patch = join(work, "patch.json");
 		writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:target.metadata.resourceVersion},data:{
@@ -524,11 +528,13 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	check(inputs && typeof inputs === "object");
 	const slot = previewSlot(inputs.slot);
 	const checkpoint = previewPiCheckpointSelection(inputs, id.attempt);
+	const recovery = previewRecoveryBinding(inputs, env.GITHUB_SHA);
 	check(slot === expectedSlot);
 	const paths = slotPaths(slot);
 	const data = getSecret(config, slot + "-deploy-input", env).data;
 	const bind = JSON.parse(decode(data?.["binding.json"]).toString("utf8"));
-	check(previewSlot(bind.slot) === slot && bind.piCheckpointSampleSha256 === checkpoint);
+	check(previewSlot(bind.slot) === slot && bind.piCheckpointSampleSha256 === checkpoint &&
+		isDeepStrictEqual(bind.recovery, recovery));
 	check(/^[a-f0-9]{40}$/u.test(expectedCommit) && bind.commit === expectedCommit && bind.run === id.run && bind.attempt === id.attempt);
 	const packed = decode(data?.["inputs.gz"]);
 	check(sha(packed) === bind.sha256);

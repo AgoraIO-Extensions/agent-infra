@@ -46,7 +46,7 @@ node deploy/ack/preview-input-installation.ts apply "$slot" "$helm_root" "$publi
 node deploy/ack/preview-input-installation.ts readback "$slot" "$helm_root" "$public_sha" "$descriptor" "$plan" "$receipt"
 ```
 
-stdout 只列来源、目标、对象 UID 与状态。命令将原共享策略 UID、resourceVersion、完整受影响表达式及
+stdout 列出来源、目标、对象引用与状态。命令将原共享策略 UID、resourceVersion、完整受影响表达式及
 拟议表达式保存在 inbox 的 0600 计划文件中。计划同样保存获准仓库、公钥指纹和 `known_hosts` 的
 合并摘要。任一材料变化后先重新核对来源，再创建新计划。执行前复核原计划及安装者权限，在同槽位
 独立准入和 binding 已完整回读后，用具名 JSON Patch 测试原 UID、resourceVersion 和表达式再更新共享策略。
@@ -66,6 +66,23 @@ readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 
 已迁移的角色会在原计划的 apply 或 readback 中通过回读。遇到原角色归属、UID、resourceVersion、规则或标签漂移，
 停下本次计划并核对实际对象。原有输入归档与业务材料可继续使用。
 
+### 失败首装恢复的库存权限
+
+原发布负责人沿上述受保护入口安装 `<namespace>-recovery-inventory` Role 和 RoleBinding。
+只有读到匹配安装标识的实际 namespace UID 时，计划才包含这两件对象。空槽按原流程预装，
+`prepare-namespace` 后重新取计划补齐。Role 只在所选 namespace 授予原 `preview` 主体
+DaemonSet、CronJob 和 ReplicationController 的 `list`。已预装的 deployer、bootstrap 权限及绑定继续沿各自的原校验。
+
+计划记录实际 namespace UID、两件对象的定义摘要，以及已存在对象的 UID 与 resourceVersion。
+执行器在每次实际创建或 patch 前复核两件对象的引用，已安装回执保留读回的引用。
+如果创建响应未知，先用原计划运行 `readback` 复核原具名对象。
+无法确认已创建时保持未完成，由原发布负责人核对现场后再续做。
+
+失败首装恢复在这些库存读取不可用时仍会拒绝。现场安装后使用原 `preview` 身份核验三个 LIST，
+再以该身份取真实库存。代码合入与本地验证记录只涵盖安装器行为。
+
+### 浏览器验收与后续安装
+
 已登记的[浏览器验收站点](PREVIEW-BROWSER-ACCEPTANCE.md)可以与预装和回读共存。
 预装器沿已登记的私有 main 主线提交和原预装描述文件核验过的 StorageClass 回读同槽位准入。
 它核对实际 namespace UID、不可变登记 UID 和具名准入，并原样保留已验证的范围例外和权限。共享策略中的未登记、未完整落地或变宽的扩展视为漂移。
@@ -82,3 +99,27 @@ readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 
 依旧按 `PREVIEW-DEPLOY-MATERIALS.md` 中的非 Git 材料入口供应。实际发布方接着用受保护
 `Deploy preview` 的 `prepare-namespace` 读取真实工作负载 namespace UID，再按候选计划供应
 Session ECI、网络证据和业务材料。现场安装证据与候选部署回执关联到实际发布 Issue。
+
+## 空历史失败首装恢复
+
+原槽位已 `ready`，唯一失败首装的 Helm 历史已按获准流程处置，状态 Secret 仍为 `changing` 且 `freshDestroy=false` 时，
+发布方先确认最新 main 提交的 CI 已通过，再从受保护 `main` 的 `Deploy preview` 选择 `deploy`。
+填写明确的槽位、失败派发的同一分支及最新 main 的完整 SHA，并将 `recovery_target` 填为
+`<namespace UID>/<preview-slot-status UID>/<resourceVersion>`。保持 `replace` 为 false。
+输入包使用私有 main 的准确提交，并绑定本次派发的槽位、目标、来源和 attempt。仍需通过正常的镜像、材料和网络证据门禁。
+
+`preview` 身份回读同一集群、namespace、安装身份、状态 Secret 和材料 Secret。执行器验证状态 Secret 指向的精确失败
+Apply attempt。如果重跑替换或沿用了制品，以同一派发的原生 Prepare 制品证明历史 App SHA，并核对它属于当时的 main、
+实际制品生产 attempt 已终态失败。本次候选 SHA 由原部署流程独立验证。
+已有 Helm 记录、已部署 revision、销毁或替换意图、活跃 writer、业务对象、具名业务 Role 或 RoleBinding、PVC、计划中的集群对象占用、绑定漂移，
+以及必查项不可读或列表不完整均使准入失败。检查范围为所选槽位及计划中的具名集群对象，全局 PV 不在读取权限内。
+预览身份须能列出该槽位的 DaemonSet、CronJob 和 ReplicationController。即使这些控制器没有 Pod 或 Job，也算槽位被占用。
+
+准入只读，保持原状态 Secret 和 `freshDestroy=false`。在正常部署首次写入原槽位前重核完整证据，并用原 namespace
+UID 和 resourceVersion 限定首笔正常写入。保留的 CA ConfigMap、默认 ServiceAccount 和镜像拉取 Secret 也须匹配首次读取的存在状态、UID 和 resourceVersion。
+回执只记录这些对象的身份和版本。已有 namespace、卷、Helm 历史及材料不会因恢复被删除、接管或重建。
+如写入响应未知或已发生部分写入，先查证同一目标和原运行，待结果清楚后再决定是否重新派发。
+
+摘要中的 `preview-recovery-admission` 回执记录 `admitted` 或 `not-admitted`，同时列出本次 run、attempt、公私来源和目标。
+准入成功时还记录原失败 run、attempt、历史 App SHA、当时 main SHA 及实际来源制品 attempt。
+`admitted` 只表示本次 deploy 通过恢复准入。正式部署结果仍以独立部署回执和 Helm revision 为准，后续现场验收沿原流程取证。

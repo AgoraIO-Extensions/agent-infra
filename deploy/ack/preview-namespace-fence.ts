@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { completedAttempt, hostedWriter } from "./preview-slot-writer.ts";
 
 type Action = "recover" | "hold" | "ready" | "closing" | "release";
-type Target = { slot: PreviewSlot; namespace: string; uid: string; installationId: string; previousUid?: string };
+type Target = { slot: PreviewSlot; namespace: string; uid: string; installationId: string; previousUid?: string; resourceVersion?: string };
 
 export function fencePreviewNamespace(
 	action: Action,
@@ -31,6 +32,7 @@ export function fencePreviewNamespace(
 	assert(metadata?.name === namespace && metadata.uid === uid && metadata.resourceVersion &&
 		metadata.labels?.[key + "environment"] === slot && metadata.labels[key + "bootstrap-id"] === installationId &&
 		(action === "release" || !metadata.deletionTimestamp), invalid);
+	assert(!target.resourceVersion || (action === "hold" && metadata.resourceVersion === target.resourceVersion), invalid);
 
 	const closing = metadata.annotations?.[destroying];
 	assert((action !== "hold" && action !== "ready") || !closing, invalid);
@@ -70,5 +72,20 @@ export function fencePreviewNamespace(
 		patch.push({ op: "add", path: "/metadata/annotations", value: annotations });
 	}
 	if (action === "ready") patch.push({ op: "add", path: "/metadata/labels/agent-infra.agora.io~1preview-status", value: "ready" });
-	if (patch.length > 2) kube(["patch", "namespace", namespace, "--type=json", "-p", JSON.stringify(patch), "-o", "name"]);
+	if (patch.length <= 2) return;
+	try {
+		kube(["patch", "namespace", namespace, "--type=json", "-p", JSON.stringify(patch), "-o", "name"]);
+	} catch (error) {
+		if (!target.resourceVersion) throw error;
+		// Follow up on the original namespace only after the protected recovery's first normal write.
+		try {
+			const live = JSON.parse(kube(["get", "namespace", namespace, "-o", "json"])).metadata;
+			if (live?.name === namespace && live.uid === uid && live.resourceVersion && live.resourceVersion !== target.resourceVersion &&
+				!live.deletionTimestamp && isDeepStrictEqual(live.labels, metadata.labels) &&
+				isDeepStrictEqual(live.annotations, annotations) && isDeepStrictEqual(live.finalizers, after)) return;
+		} catch {
+			// Preserve uncertainty when the original namespace cannot be read back.
+		}
+		throw new Error("PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN");
+	}
 }

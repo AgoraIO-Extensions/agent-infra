@@ -1,0 +1,821 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
+import { fencePreviewNamespace } from "../deploy/ack/preview-namespace-fence.ts";
+import { admitPreviewRecovery } from "../deploy/ack/preview-recovery.ts";
+import { previewRecoveryBinding } from "../deploy/ack/preview-recovery-input.ts";
+import { writeNetworkPolicyEvidence } from "./support/networkpolicy-evidence.mjs";
+
+const encode = (value) => Buffer.from(value).toString("base64");
+const namespace = "agent-infra-preview-p2";
+const namespaceUid = "946c00ab-58c0-4dd0-aeb9-7b39b38f07e2";
+const markerUid = "9da900ab-c990-4d33-8ff1-5e831ccff832";
+const clusterUid = "93daf088-10ec-4c2c-a88a-f8a9722514cb";
+const installationId = "d1270b0d-70d8-4db2-a855-a10a281a18a5";
+const repository = "AgoraIO-Extensions/agent-infra";
+const principal =
+	"github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview";
+const plan = `ValidatingAdmissionPolicy.admissionregistration.k8s.io ${namespace}-agent-workload-eci`;
+const mark = "preview-slot-status";
+const metadata = {
+	name: namespace,
+	uid: namespaceUid,
+	resourceVersion: "999",
+	labels: {
+		"agent-infra.agora.io/environment": "p2",
+		"agent-infra.agora.io/bootstrap-id": installationId,
+		"agent-infra.agora.io/preview-status": "ready",
+	},
+};
+const markerPath = `/api/v1/namespaces/${namespace}/secrets/${mark}`;
+
+function fixture(t) {
+	const inputs = {
+		command: "deploy",
+		slot: "p2",
+		branch: "main",
+		source_sha: "a".repeat(40),
+		recovery_target: `${namespaceUid}/${markerUid}/123`,
+	};
+	const laneRoot = mkdtempSync(join(tmpdir(), "preview-recovery-"));
+	t.after(() => rmSync(laneRoot, { recursive: true, force: true }));
+	const laneDir = join(laneRoot, "environments/p2");
+	const materials = join(laneRoot, ".secrets/p2/material");
+	mkdirSync(laneDir, { recursive: true });
+	mkdirSync(materials, { recursive: true });
+	writeFileSync(
+		join(laneDir, "lane.json"),
+		JSON.stringify({
+			namespace,
+			environment: "p2",
+			release: "agent-infra",
+			cluster: { kubeSystemUid: clusterUid },
+			images: { pullSecret: "harbor-pull" },
+		}),
+	);
+	const material = {
+		schemaVersion: 1,
+		namespace,
+		environment: "p2",
+		installationId,
+	};
+	const installationFile = join(materials, "installation.json");
+	writeFileSync(installationFile, JSON.stringify(material));
+	const event = join(laneRoot, "event.json");
+	writeFileSync(event, JSON.stringify({ inputs }));
+	const env = {
+		GITHUB_REPOSITORY: repository,
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/deploy-preview.yml@refs/heads/main`,
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_SHA: "e".repeat(40),
+		GITHUB_RUN_ID: "996",
+		GITHUB_RUN_ATTEMPT: "1",
+		PREVIEW_PRIVATE_SHA: "b".repeat(40),
+		GITHUB_EVENT_PATH: event,
+	};
+	const binding = previewRecoveryBinding(inputs, env.GITHUB_SHA);
+	const currentNamespace = {
+		apiVersion: "v1",
+		kind: "Namespace",
+		metadata: {
+			...structuredClone(metadata),
+			annotations: {
+				"agent-infra.agora.io/p2-created-attempt": "900/1",
+				"agent-infra.agora.io/p2-created-branch-sha256": binding.branchSha256,
+			},
+		},
+	};
+	const owners = [
+		{ apiVersion: "v1", kind: "Namespace", name: namespace, uid: namespaceUid },
+	];
+	const marker = {
+		apiVersion: "v1",
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			name: mark,
+			uid: markerUid,
+			namespace,
+			resourceVersion: "123",
+			ownerReferences: owners,
+		},
+		data: Object.fromEntries(
+			Object.entries({
+				state: "changing",
+				freshDestroy: "false",
+				inventoryComplete: "true",
+				slot: "p2",
+				namespaceUid,
+				runId: "981",
+				attempt: "3",
+				plannedObjects: plan,
+			}).map(([key, value]) => [key, encode(value)]),
+		),
+	};
+	const replies = new Map([
+		[
+			"/api/v1/namespaces/kube-system",
+			{
+				apiVersion: "v1",
+				kind: "Namespace",
+				metadata: { name: "kube-system", uid: clusterUid },
+			},
+		],
+		[`/api/v1/namespaces/${namespace}`, currentNamespace],
+		[markerPath, marker],
+		[
+			`/api/v1/namespaces/${namespace}/secrets`,
+			{
+				kind: "SecretList",
+				metadata: { resourceVersion: "1000" },
+				items: [
+					marker,
+					{
+						type: "Opaque",
+						immutable: true,
+						metadata: {
+							name: "preview-installation-material",
+							namespace,
+							uid: "4a9f5420-51ac-452f-99b8-f2e5d8450d4d",
+							resourceVersion: "998",
+							ownerReferences: owners,
+							annotations: {
+								"agent-infra.agora.io/namespace-uid": namespaceUid,
+								"agent-infra.agora.io/bootstrap-id": installationId,
+							},
+						},
+					},
+				],
+			},
+		],
+	]);
+	const listKinds = {
+		secrets: "Secret",
+		pods: "Pod",
+		services: "Service",
+		persistentvolumeclaims: "PersistentVolumeClaim",
+		configmaps: "ConfigMap",
+		serviceaccounts: "ServiceAccount",
+		resourcequotas: "ResourceQuota",
+		deployments: "Deployment",
+		statefulsets: "StatefulSet",
+		replicasets: "ReplicaSet",
+		daemonsets: "DaemonSet",
+		cronjobs: "CronJob",
+		replicationcontrollers: "ReplicationController",
+		jobs: "Job",
+		ingresses: "Ingress",
+		networkpolicies: "NetworkPolicy",
+		certificates: "Certificate",
+	};
+	const calls = [];
+	const state = { username: principal };
+	const kube = (args) => {
+		calls.push(args);
+		if (args[0] === "auth")
+			return JSON.stringify({
+				status: { userInfo: { username: state.username } },
+			});
+		if (args[1] === "--raw") {
+			const path = args[2];
+			const reply = replies.get(path);
+			if (reply instanceof Error) throw reply;
+			if (replies.has(path)) return JSON.stringify(reply);
+			const kind = listKinds[path.split("/").at(-1)];
+			if (kind)
+				return JSON.stringify({
+					kind: `${kind}List`,
+					metadata: { resourceVersion: "1001" },
+					items: [],
+				});
+		}
+		const named = replies.get(`${args[1]}/${args[2]}`);
+		if (named instanceof Error) throw named;
+		if (named) return named;
+		if (args.includes("--ignore-not-found")) return "";
+		throw new Error("Unexpected read");
+	};
+	const run = (verify = () => {}) =>
+		admitPreviewRecovery({ id: "p2", laneRoot }, env, kube, verify);
+	return {
+		laneRoot,
+		inputs,
+		currentNamespace,
+		listKinds,
+		calls,
+		run,
+		replies,
+		marker,
+		env,
+		binding,
+		state,
+		installationFile,
+		material,
+	};
+}
+
+test("recovery admits the original failed first install using read-only scope and the protected source", (t) => {
+	const f = fixture(t);
+	const original = structuredClone(f.marker);
+	const historical = {
+		sourceSha: "d".repeat(40),
+		mainSha: "f".repeat(40),
+		sourceArtifactAttempt: "4",
+	};
+	const receipt = f.run((writer, slot, branchSha256) => {
+		assert.deepEqual(writer, { runId: "981", attempt: "3" });
+		assert.equal(slot, "p2");
+		assert.equal(branchSha256, f.binding.branchSha256);
+		return historical;
+	});
+	assert.deepEqual(receipt.failedWriter, {
+		runId: "981",
+		attempt: "3",
+		...historical,
+	});
+	assert.equal(receipt.sourceSha, "a".repeat(40));
+	assert.equal(receipt.executor, f.env.GITHUB_SHA);
+	assert.equal(receipt.privateSha, f.env.PREVIEW_PRIVATE_SHA);
+	assert.equal(receipt.namespaceUid, namespaceUid);
+	assert.equal(receipt.markerUid, markerUid);
+	assert.equal(receipt.resourceVersion, "123");
+	assert.equal(receipt.runId, f.env.GITHUB_RUN_ID);
+	assert.equal(receipt.attempt, f.env.GITHUB_RUN_ATTEMPT);
+	assert.equal(receipt.installationId, installationId);
+	assert.deepEqual(receipt.retainedObjects, {
+		configMap: null,
+		serviceAccount: null,
+		pullSecret: null,
+	});
+	assert(f.calls.every(([name]) => ["get", "auth"].includes(name)));
+	assert(
+		!f.calls.some((args) =>
+			args.some((arg) => arg === "/api/v1/persistentvolumes"),
+		),
+	);
+	assert.deepEqual(f.marker, original);
+});
+
+test("recovery rejects malformed planned lines and occupied or unreadable named workload RBAC", (t) => {
+	const badPlan = fixture(t);
+	badPlan.marker.data.plannedObjects = encode(
+		`${plan}  unexpected-extra-field`,
+	);
+	assert.throws(() => badPlan.run(), /PREVIEW_RECOVERY_TARGET_INVALID/u);
+	for (const kind of ["role", "rolebinding"]) {
+		for (const name of ["agent-infra-worker", "agent-infra-operations"]) {
+			for (const reply of [`${kind}/${name}`, new Error("forbidden")]) {
+				const f = fixture(t);
+				f.replies.set(`${kind}/${name}`, reply);
+				assert.throws(() => f.run(), /PREVIEW_RECOVERY_OCCUPIED|forbidden/u);
+				assert(
+					f.calls.some(
+						(args) =>
+							args.slice(0, 5).join(" ") ===
+							`get ${kind} ${name} -n ${namespace}`,
+					),
+				);
+			}
+		}
+	}
+});
+
+test("recovery recheck refuses a proven target after marker or occupancy drift", (t) => {
+	const claims = `/api/v1/namespaces/${namespace}/persistentvolumeclaims`;
+	for (const advance of [
+		(f) => {
+			f.marker.metadata.resourceVersion = "124";
+		},
+		(f) => {
+			f.replies.set(claims, {
+				kind: "PersistentVolumeClaimList",
+				metadata: { resourceVersion: "33" },
+				items: [{ metadata: { namespace, name: "pgdata" } }],
+			});
+		},
+	]) {
+		const f = fixture(t);
+		assert.equal(f.run().markerUid, markerUid);
+		advance(f);
+		assert.throws(() => f.run(), /PREVIEW_RECOVERY_/u);
+		assert(f.calls.every(([name]) => ["get", "auth"].includes(name)));
+	}
+});
+
+test("the first normal fence writes once and reads back only the same namespace after a lost response", (t) => {
+	for (const status of ["committed", "unknown", "conflict", "stale"]) {
+		const f = fixture(t);
+		const proof = f.run();
+		const live = f.replies.get(`/api/v1/namespaces/${namespace}`);
+		const calls = [];
+		if (status === "stale") live.metadata.resourceVersion = "1000";
+		const kube = (args) => {
+			calls.push(args);
+			assert.equal(args[2], namespace);
+			if (args[0] === "get") return JSON.stringify(live);
+			assert.equal(args[0], "patch");
+			const operations = JSON.parse(args[5]);
+			assert.deepEqual(operations.slice(0, 2), [
+				{ op: "test", path: "/metadata/uid", value: namespaceUid },
+				{
+					op: "test",
+					path: "/metadata/resourceVersion",
+					value: proof.namespaceResourceVersion,
+				},
+			]);
+			if (status === "committed") {
+				live.metadata.resourceVersion = "1000";
+				for (const { path, value } of operations.slice(2))
+					live.metadata[path.split("/").at(-1)] = value;
+			} else if (status === "conflict") {
+				live.metadata.resourceVersion = "1001";
+				live.metadata.annotations["agent-infra.agora.io/p2-bootstrap-attempt"] =
+					"998/1";
+			}
+			throw new Error("Unknown response");
+		};
+		const hold = () =>
+			fencePreviewNamespace(
+				"hold",
+				{
+					slot: "p2",
+					namespace,
+					uid: namespaceUid,
+					installationId,
+					resourceVersion: proof.namespaceResourceVersion,
+				},
+				f.env,
+				kube,
+			);
+		if (status === "committed") assert.doesNotThrow(hold);
+		else if (status === "stale")
+			assert.throws(hold, /PREVIEW_NAMESPACE_FENCE_FAILED/u);
+		else assert.throws(hold, /PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN/u);
+		assert.deepEqual(
+			calls.map((args) => args[0]),
+			status === "stale" ? ["get"] : ["get", "patch", "get"],
+		);
+	}
+});
+
+test("recovery refuses an occupied slot, stale target, foreign bindings and unreadable facts during read-only admission", (t) => {
+	const secrets = `/api/v1/namespaces/${namespace}/secrets`;
+	const claims = `/api/v1/namespaces/${namespace}/persistentvolumeclaims`;
+	for (const alter of [
+		(f) => {
+			f.env.GITHUB_EVENT_NAME = "pull_request";
+		},
+		(f) => {
+			f.env.PREVIEW_PRIVATE_SHA = "bad";
+		},
+		(f) => {
+			f.state.username = "github:environment:production";
+		},
+		(f) => {
+			writeFileSync(
+				f.installationFile,
+				JSON.stringify({ ...f.material, namespaceUid: clusterUid }),
+			);
+		},
+		(f) => {
+			f.marker.metadata.uid = clusterUid;
+		},
+		(f) => {
+			f.marker.metadata.resourceVersion = "124";
+		},
+		(f) => {
+			f.marker.data.previousDeployment = encode("{}");
+		},
+		(f) => {
+			f.marker.data.revision = encode("1");
+		},
+		(f) => {
+			f.marker.data.intent = encode("destroy");
+		},
+		(f) => {
+			f.marker.data.runId = encode(f.env.GITHUB_RUN_ID);
+		},
+		(f) => {
+			f.replies.get(`/api/v1/namespaces/${namespace}`).metadata.uid =
+				clusterUid;
+		},
+		(f) => {
+			f.replies.get(`/api/v1/namespaces/${namespace}`).metadata.annotations[
+				"agent-infra.agora.io/p2-created-branch-sha256"
+			] = "9".repeat(64);
+		},
+		(f) => {
+			f.replies.get(secrets).items.push({
+				type: "helm.sh/release.v1",
+				metadata: { namespace, name: "sh.helm.release.v1.agent-infra.v1" },
+			});
+		},
+		(f) => {
+			f.replies.set(claims, new Error("forbidden"));
+		},
+		(f) => {
+			f.replies.set(claims, {
+				kind: "PersistentVolumeClaimList",
+				metadata: { resourceVersion: "33" },
+			});
+		},
+		(f) => {
+			f.replies.set(claims, {
+				kind: "PersistentVolumeClaimList",
+				metadata: { resourceVersion: "33", continue: "next" },
+				items: [],
+			});
+		},
+		(f) => {
+			f.replies.set(claims, {
+				kind: "PersistentVolumeClaimList",
+				metadata: { resourceVersion: "33" },
+				items: [{ metadata: { namespace, name: "pgdata" } }],
+			});
+		},
+	]) {
+		const f = fixture(t);
+		alter(f);
+		assert.throws(() => f.run(), /PREVIEW_|forbidden/u);
+		assert(f.calls.every(([name]) => ["get", "auth"].includes(name)));
+	}
+	const active = fixture(t);
+	assert.throws(
+		() =>
+			active.run(() => {
+				throw new Error("PREVIEW_RECOVERY_FAILED_WRITER_INVALID");
+			}),
+		/PREVIEW_/u,
+	);
+	assert(active.calls.every(([name]) => ["get", "auth"].includes(name)));
+});
+
+test("the real preview CLI rechecks recovery before the original first write and reports both outcomes", async (t) => {
+	const f = fixture(t);
+	const writerPath = fileURLToPath(
+		new URL("../deploy/ack/preview-deploy.ts", import.meta.url),
+	);
+	const support = new URL("./support/preview-recovery-cli.mjs", import.meta.url)
+		.href;
+	const { env, inputs, laneRoot, marker, currentNamespace, listKinds } = f;
+	currentNamespace.metadata.creationTimestamp = "2026-01-01T00:00:00Z";
+	const prefix = "registry.example/project/preview-source";
+	const lane = JSON.parse(
+		readFileSync(join(laneRoot, "environments/p2/lane.json")),
+	);
+	lane.productionHosts = [];
+	Object.assign(lane.images, {
+		pullPrefix: prefix,
+		releasePullPrefix: prefix + "/preview/p2",
+	});
+	const rbac = "rbac.authorization.k8s.io/v1";
+	const deployer = {
+		apiVersion: rbac,
+		kind: "RoleBinding",
+		metadata: { namespace, name: namespace + "-deployer" },
+		roleRef: {
+			apiGroup: "rbac.authorization.k8s.io",
+			kind: "ClusterRole",
+			name: namespace + "-deployer",
+		},
+		subjects: [
+			{ apiGroup: "rbac.authorization.k8s.io", kind: "User", name: principal },
+		],
+	};
+	const statusAccess = [
+		{ apiVersion: rbac, kind: "Role", metadata: { namespace, name: mark } },
+		{
+			...deployer,
+			metadata: { namespace, name: mark },
+			roleRef: { ...deployer.roleRef, kind: "Role", name: mark },
+		},
+	]
+		.map((row) => JSON.stringify(row))
+		.join("\n---\n");
+	const {
+		env: { ACK_NETWORKPOLICY_EVIDENCE_FILE: evidence },
+	} = await writeNetworkPolicyEvidence(laneRoot, {
+		namespace,
+		namespaceUid,
+		kubeSystemNamespaceUid: clusterUid,
+	});
+	const enc = (value) =>
+		Buffer.from(
+			typeof value === "string" ? value : JSON.stringify(value),
+		).toString("base64");
+	const contents = gzipSync(
+		JSON.stringify(
+			Object.fromEntries(
+				Object.entries({
+					"values-p2.yaml": "{}",
+					"values-generic-chart-p2.yaml": "{}",
+					"environments/p2/lane.json": lane,
+					"environments/p2/certificate.json": {
+						publicOrigin: "https://p2.example.test",
+						ingress: { host: "p2.example.test" },
+					},
+					"environments/p2/deploy-access.yaml": deployer,
+					"environments/p2/status-access.yaml": statusAccess,
+					".secrets/p2/secrets.json": {},
+					".secrets/p2/material/installation.json": f.material,
+					".secrets/p2/evidence.json": readFileSync(evidence, "utf8"),
+				}).map(([key, value]) => [key, enc(value)]),
+			),
+		),
+	);
+	const digest = (value) => createHash("sha256").update(value).digest("hex");
+	const historicMain = "f".repeat(40);
+	const historicSource = "d".repeat(40);
+	const workflow = ".github/workflows/deploy-preview.yml";
+	const run = {
+		id: 981,
+		run_attempt: 3,
+		workflow_id: 123,
+		path: workflow,
+		head_sha: historicMain,
+		head_branch: "main",
+		event: "workflow_dispatch",
+		display_title: "deploy-preview | p2 | deploy",
+		repository: { full_name: repository },
+		head_repository: { full_name: repository },
+		status: "completed",
+		conclusion: "failure",
+		run_started_at: "2026-01-01T00:00:00Z",
+	};
+	const job = (name, step, conclusion, id) => ({
+		id,
+		run_id: 981,
+		run_attempt: 3,
+		head_sha: historicMain,
+		name,
+		status: "completed",
+		conclusion,
+		started_at: "2026-01-01T00:01:00Z",
+		completed_at: "2026-01-01T00:02:00Z",
+		steps: [{ name: step, status: "completed", conclusion }],
+	});
+	writeFileSync(
+		join(laneRoot, "preview-parent-source.json"),
+		JSON.stringify({
+			mainSha: historicMain,
+			sourceSha: historicSource,
+			branchSha256: f.binding.branchSha256,
+			slot: "p2",
+			previewSlot: "p2",
+			parentRunId: 981,
+			parentAttempt: 3,
+		}),
+	);
+	execFileSync("zip", ["-q", "receipt.zip", "preview-parent-source.json"], {
+		cwd: laneRoot,
+	});
+	const zip = readFileSync(join(laneRoot, "receipt.zip"));
+	const github = {
+		"actions/workflows/deploy-preview.yml": {
+			id: 123,
+			name: "Deploy preview",
+			path: workflow,
+		},
+		"actions/runs/981": run,
+		"actions/runs/981/attempts/3": run,
+		"actions/runs/981/attempts/3/jobs?per_page=100": [
+			{
+				total_count: 2,
+				jobs: [
+					job("prepare", "Upload resolved preview release", "success", 1),
+					job("write / apply", "Apply preview command", "failure", 2),
+				],
+			},
+		],
+		"actions/runs/981/artifacts?per_page=100": [
+			{
+				total_count: 1,
+				artifacts: [
+					{
+						id: 321,
+						name: "preview-parent-source-3",
+						expired: false,
+						size_in_bytes: zip.length,
+						digest: "sha256:" + digest(zip),
+					},
+				],
+			},
+		],
+		"actions/artifacts/321/zip": zip.toString("base64"),
+		[`compare/${historicMain}...${env.GITHUB_SHA}`]: { status: "ahead" },
+		[`compare/${historicSource}...${historicMain}`]: { status: "ahead" },
+	};
+	for (const [mode, error, reads] of [
+		["ordinary", "PREVIEW_SLOT_HISTORY_INVALID", 0],
+		["occupied", "PREVIEW_RECOVERY_OCCUPIED", 1],
+		...["daemonsets", "cronjobs", "replicationcontrollers"].flatMap(
+			(resource) => [
+				["occupied-" + resource, "PREVIEW_RECOVERY_OCCUPIED", 1],
+				["forbidden-" + resource, "PREVIEW_RECOVERY_INVENTORY_UNREADABLE", 1],
+			],
+		),
+		["late-marker", "PREVIEW_RECOVERY_TARGET_INVALID", 1],
+		["late-pvc", "PREVIEW_RECOVERY_OCCUPIED", 2],
+		...[
+			"pull-deleted",
+			"pull-replaced",
+			"pull-updated",
+			"configmap",
+			"serviceaccount",
+		].map((object) => ["late-" + object, "PREVIEW_RECOVERY_TARGET_INVALID", 2]),
+		["normal", "", 2],
+		["lost-committed", "", 2],
+		["lost-unreadable", "PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN", 2],
+		["lost-mismatch", "PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN", 2],
+	]) {
+		const params = { ...inputs };
+		if (mode === "ordinary") delete params.recovery_target;
+		writeFileSync(env.GITHUB_EVENT_PATH, JSON.stringify({ inputs: params }));
+		const control = "agent-infra-preview-control";
+		const input = {
+			type: "Opaque",
+			metadata: {
+				namespace: control,
+				name: "p2-deploy-input",
+				resourceVersion: "1",
+			},
+			data: {
+				"inputs.gz": contents.toString("base64"),
+				"binding.json": enc({
+					slot: "p2",
+					run: env.GITHUB_RUN_ID,
+					attempt: env.GITHUB_RUN_ATTEMPT,
+					commit: env.PREVIEW_PRIVATE_SHA,
+					sha256: digest(contents),
+					recovery: previewRecoveryBinding(params, env.GITHUB_SHA),
+				}),
+			},
+		};
+		const file = join(laneRoot, mode + ".json");
+		writeFileSync(
+			file,
+			JSON.stringify({
+				live: currentNamespace,
+				marker,
+				installation: f.replies.get(`/api/v1/namespaces/${namespace}/secrets`)
+					.items[1],
+				input,
+				github,
+				mode,
+				listKinds,
+				clusterUid,
+				principal,
+				branch: inputs.branch,
+				candidate: inputs.source_sha,
+			}),
+		);
+		const hook = join(laneRoot, mode + ".mjs");
+		writeFileSync(
+			hook,
+			`import { installPreviewRecoveryFixture } from ${JSON.stringify(support)}; installPreviewRecoveryFixture(${JSON.stringify(file)});`,
+		);
+		const run = spawnSync(process.execPath, ["--import", hook, writerPath], {
+			encoding: "utf8",
+			env: {
+				...process.env,
+				...env,
+				RUNNER_TEMP: laneRoot,
+				KUBERNETES_OIDC_AUDIENCE: "fixture",
+				GITHUB_STEP_SUMMARY: file + ".summary",
+				PREVIEW_RELEASE: enc({
+					source: {
+						repository,
+						sha: inputs.source_sha,
+						branchSha256: f.binding.branchSha256,
+						previewSlot: "p2",
+					},
+				}),
+			},
+		});
+		const trace = readFileSync(file + ".trace", "utf8")
+			.trim()
+			.split("\n")
+			.map((row) => JSON.parse(row));
+		assert.ifError(run.error);
+		assert.equal(
+			run.stderr.trim(),
+			error,
+			mode + " " + JSON.stringify(trace.slice(-7)),
+		);
+		assert.equal(run.status, error ? 1 : 0, mode);
+		assert.equal(
+			trace.filter((row) => row.github?.endsWith("/zip")).length,
+			reads,
+			mode,
+		);
+		const writes = trace.filter(
+			(row) =>
+				["apply", "patch"].includes(row.operation) ||
+				(row.operation === "create" && row.kind !== "--dry-run=client"),
+		);
+		const hold = trace.findIndex((row) => row.fence === "hold");
+		const receipts = run.stdout
+			.trim()
+			.split("\n")
+			.map((row) => JSON.parse(row));
+		assert(
+			!run.stdout.includes("fixture-pull-credential") &&
+				!run.stdout.includes(encode("fixture-pull-credential")),
+			mode,
+		);
+		assert.equal(receipts.at(-1).passed, !error, mode);
+		assert.deepEqual(
+			readFileSync(file + ".summary", "utf8")
+				.trim()
+				.split("\n")
+				.map((row) => JSON.parse(row)),
+			receipts,
+		);
+		if (error && error !== "PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN") {
+			assert.deepEqual(
+				writes,
+				mode === "ordinary"
+					? [{ operation: "create", kind: "-n", name: namespace + "-logs" }]
+					: [],
+				mode,
+			);
+			assert.equal(hold, -1, mode);
+			if (mode !== "ordinary")
+				assert.equal(receipts[0].outcome, "not-admitted", mode);
+			continue;
+		}
+		assert.equal(receipts[0].kind, "preview-recovery-admission", mode);
+		assert.equal(receipts[0].outcome, "admitted", mode);
+		assert.equal(receipts[0].sourceSha, inputs.source_sha, mode);
+		assert.deepEqual(
+			receipts[0].retainedObjects.pullSecret,
+			{
+				name: "harbor-pull",
+				uid: "2529fa67-d25d-46dd-ad90-15ebbc0041ee",
+				resourceVersion: "10",
+			},
+			mode,
+		);
+		assert.deepEqual(
+			receipts[0].failedWriter,
+			{
+				runId: "981",
+				attempt: "3",
+				sourceSha: historicSource,
+				mainSha: historicMain,
+				sourceArtifactAttempt: "3",
+			},
+			mode,
+		);
+		assert.deepEqual(
+			trace[hold],
+			{ fence: "hold", uid: namespaceUid, version: "999" },
+			mode,
+		);
+		assert.equal(trace.filter((row) => row.fence === "hold").length, 1, mode);
+		if (mode.startsWith("lost-")) {
+			assert.deepEqual(
+				trace[hold + 1],
+				{ operation: "get", kind: "namespace", name: namespace },
+				mode,
+			);
+		}
+		if (error) {
+			assert.deepEqual(
+				writes,
+				[{ operation: "patch", kind: "namespace", name: namespace }],
+				mode,
+			);
+			assert.equal(trace.length, hold + 2, mode);
+		} else {
+			assert.deepEqual(
+				writes.map((row) => row.operation),
+				["patch", "apply", "apply", "patch", "create"],
+				mode,
+			);
+			const helm = trace.find((row) => row.helm);
+			assert.deepEqual(
+				helm.helm,
+				{ namespaceUid, markerUid, resourceVersion: "123" },
+				mode,
+			);
+			assert.deepEqual(helm.marker, marker.data, mode);
+			assert.equal(receipts.at(-1).sourceSha, inputs.source_sha, mode);
+			assert.equal(receipts.at(-1).revision, 1, mode);
+		}
+	}
+});

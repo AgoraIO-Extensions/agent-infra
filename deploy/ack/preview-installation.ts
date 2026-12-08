@@ -29,6 +29,7 @@ import {
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { prefixPattern } from "../release/image-mirror.ts";
+import type { PreviewRecoveryAdmission } from "./preview-recovery.ts";
 import { installedManifestImages } from "./preview-release.ts";
 import { matchesInstalledPreviewSlot, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
@@ -845,17 +846,30 @@ export function preparePreviewDeployment(
 	destroy: (uid: string) => void,
 	creatorBranchHash: (runId: string, attempt: string) => string,
 	requiredUid?: string,
+	recovery?: PreviewRecoveryAdmission,
 ): string | null {
 	const { namespace } = loadPreviewLane(slot);
 	const selected = selection(slot);
 	const meta = liveNamespace(slot);
 	check(!requiredUid || meta?.uid === requiredUid, "PREVIEW_INSTALLATION_ID_MISMATCH");
+	check(!recovery || meta, "PREVIEW_RECOVERY_TARGET_INVALID");
 	if (!meta) {
 		check(status.state === "empty", "PREVIEW_SLOT_HISTORY_CHANGED");
 		return null;
 	}
 	const id = namespaceIdentity(slot, meta);
 	check(id && validWriter(writer.runId, writer.attempt), "PREVIEW_REPLACE_TARGET_INVALID");
+	if (recovery) {
+		// The ordinary empty-history gate treats freshDestroy as destructive authority. Only this deploy may use read-only admission.
+		const mark = readStatusMarker(slot);
+		const branchSha256 = createHash("sha256").update(branch).digest("hex");
+		check(!replace && status.state === "incomplete" && !meta.deletionTimestamp && recovery.slot === selected &&
+			recovery.namespace === namespace && recovery.namespaceUid === id.uid && recovery.installationId === id.installationId &&
+			recovery.namespaceResourceVersion === meta.resourceVersion && recovery.branchSha256 === branchSha256 &&
+			recovery.runId === writer.runId && recovery.attempt === writer.attempt && mark?.metadata?.uid === recovery.markerUid &&
+			mark.metadata.resourceVersion === recovery.resourceVersion, "PREVIEW_RECOVERY_TARGET_INVALID");
+		return id.uid;
+	}
 	const reserved = meta.annotations?.[replaceRun] === writer.runId + "/" + id.uid;
 	check(!requiredUid || !reserved, "PREVIEW_INSTALLATION_ID_MISMATCH");
 	const file = materialFile(materialDir(slot), marker);

@@ -16,13 +16,19 @@ import {
 	isConfirmedResultFileV1,
 	isWorkspaceReferenceV1,
 	type PersistedRuntimeConversationEventV1,
+	parseConversationArchiveTargetProofV1,
 	parseConversationOperationEventV2,
 	parseConversationOperationFactV2,
 	parseConversationPersistedEventPayloadV1,
 	parseStoredTaskAuthorizationBoundaryV1,
 	requireConversationOperationSuccessorV2,
+	type TaskUserDirectoryV1,
 } from "@agent-infra/platform-core";
 import { decodeVersionedAgentConfigurationRecord } from "./agent-configuration-record.js";
+import {
+	lockArchiveEventGovernance,
+	revalidateArchiveEvent,
+} from "./conversation-archive-recovery.js";
 import postgres from "./observed-postgres.js";
 import { readSessionSandboxBinding } from "./session-sandbox.js";
 import {
@@ -93,6 +99,8 @@ interface EventRow {
 }
 
 interface DispatchLeaseRow {
+	readonly archive_recovery_intent: string | null;
+	readonly archive_readiness_v2: boolean | null;
 	readonly metadata_recovery: boolean;
 	readonly execution_id: string | null;
 	readonly operation: string;
@@ -107,6 +115,7 @@ interface DispatchLeaseRow {
 
 export interface PostgresConversationEventOptionsV1 {
 	readonly databaseUrl: string;
+	readonly archiveUserDirectory?: TaskUserDirectoryV1;
 }
 
 function unavailable(): never {
@@ -384,18 +393,24 @@ function command(value: unknown): ConversationEventCommandV1 {
 			: eventTransition(input.transition, event);
 	const dispatchLease = (() => {
 		if (input.dispatchLease === undefined) return undefined;
-		const lease = exactRecord(input.dispatchLease, [
-			"schemaVersion",
-			"itemId",
-			"leaseOwner",
-			"deliveryFence",
-		]);
+		const lease = exactRecord(
+			input.dispatchLease,
+			["schemaVersion", "itemId", "leaseOwner", "deliveryFence"],
+			["archiveTarget"],
+		);
 		if (lease.schemaVersion !== 1) return unavailable();
 		return {
 			schemaVersion: 1 as const,
 			itemId: text(lease.itemId),
 			leaseOwner: text(lease.leaseOwner),
 			deliveryFence: safeInteger(lease.deliveryFence, 1),
+			...(lease.archiveTarget !== undefined
+				? {
+						archiveTarget: parseConversationArchiveTargetProofV1(
+							lease.archiveTarget,
+						),
+					}
+				: {}),
 		};
 	})();
 	return {
@@ -619,6 +634,16 @@ function validateDecision(
 		return unavailable();
 	}
 	return { outcome: "replayed", event };
+}
+
+function refuseEventWithoutCurrentLease(decide: PersistDecide) {
+	// The Core must confirm the decision, with no access to an earlier event.
+	const state = {
+		conversation: undefined,
+		execution: undefined,
+		existingEvent: undefined,
+	};
+	return validateDecision(decide(state), state);
 }
 
 async function lockConversation(
@@ -856,10 +881,14 @@ async function currentDispatchLease(
 	transaction: Transaction,
 	command: ConversationEventCommandV1,
 	personal: boolean,
+	lockedArchiveIntent: string | undefined,
+	directory: TaskUserDirectoryV1 | undefined,
 ): Promise<boolean> {
 	if (!command.dispatchLease) return !personal;
 	const rows = await transaction<DispatchLeaseRow[]>`
 		select id, scope_type, scope_id, status, lease_owner, operation, payload->>'executionId' as execution_id, payload ? 'metadataRecovery' as metadata_recovery,
+			payload->>'archiveRecoveryIntentId' as archive_recovery_intent,
+			payload->'archiveReadinessVersion' = '2'::jsonb as archive_readiness_v2,
 			delivery_fence::text,
 			lease_expires_at > clock_timestamp() as lease_active
 		from platform.outbox_items
@@ -884,7 +913,26 @@ async function currentDispatchLease(
 		row.lease_owner === command.dispatchLease.leaseOwner &&
 		safeInteger(row.delivery_fence, 1) ===
 			command.dispatchLease.deliveryFence &&
-		row.lease_active === true
+		row.lease_active === true &&
+		row.archive_recovery_intent === (lockedArchiveIntent ?? null) &&
+		(!lockedArchiveIntent ||
+			(command.transition === undefined &&
+				row.archive_readiness_v2 === true &&
+				row.execution_id === command.executionId &&
+				command.dispatchLease.archiveTarget !== undefined &&
+				(await revalidateArchiveEvent(
+					transaction,
+					{
+						itemId: row.id,
+						conversationId: command.conversationId,
+						executionId: command.executionId,
+						sessionGeneration: command.sessionGeneration,
+						deliveryFence: command.deliveryFence,
+						intentId: lockedArchiveIntent,
+						archiveTarget: command.dispatchLease.archiveTarget,
+					},
+					directory,
+				))))
 	);
 }
 
@@ -944,9 +992,11 @@ export class PostgresConversationEventTransactionV1
 	implements ConversationEventTransactionPortV1
 {
 	readonly #client: ReturnType<typeof postgres>;
+	readonly #archiveUserDirectory: TaskUserDirectoryV1 | undefined;
 
 	constructor(options: PostgresConversationEventOptionsV1) {
 		this.#client = postgres(options.databaseUrl, { max: 10 });
+		this.#archiveUserDirectory = options.archiveUserDirectory;
 	}
 
 	async persistEvent(
@@ -956,6 +1006,10 @@ export class PostgresConversationEventTransactionV1
 		const persistedRequest = request(requestInput);
 		if (typeof decide !== "function") unavailable();
 		return this.#transaction(async (transaction) => {
+			const lockedArchiveIntent = await lockArchiveEventGovernance(
+				transaction,
+				persistedRequest.command.dispatchLease?.itemId,
+			);
 			const conversation = await lockConversation(
 				transaction,
 				persistedRequest.command.conversationId,
@@ -964,7 +1018,11 @@ export class PostgresConversationEventTransactionV1
 				transaction,
 				persistedRequest.command,
 				conversation?.personal === true,
+				lockedArchiveIntent,
+				this.#archiveUserDirectory,
 			);
+			if (lockedArchiveIntent && !leaseCurrent)
+				return refuseEventWithoutCurrentLease(decide);
 			const existing = await readExistingEvent(
 				transaction,
 				persistedRequest.command.executionId,
@@ -1148,6 +1206,17 @@ export class PostgresConversationEventTransactionV1
 					`;
 				}
 			}
+			if (
+				lockedArchiveIntent &&
+				!(await currentDispatchLease(
+					transaction,
+					persistedRequest.command,
+					false,
+					lockedArchiveIntent,
+					this.#archiveUserDirectory,
+				))
+			)
+				unavailable();
 			return { outcome: "accepted", event: plan.event };
 		});
 	}
@@ -1186,6 +1255,10 @@ export class PostgresConversationEventTransactionV1
 			)
 				unavailable();
 		return this.#transaction(async (transaction) => {
+			const lockedArchiveIntent = await lockArchiveEventGovernance(
+				transaction,
+				first.command.dispatchLease?.itemId,
+			);
 			const conversation = await lockConversation(
 				transaction,
 				first.command.conversationId,
@@ -1205,7 +1278,13 @@ export class PostgresConversationEventTransactionV1
 				transaction,
 				first.command,
 				false,
+				lockedArchiveIntent,
+				this.#archiveUserDirectory,
 			);
+			if (lockedArchiveIntent && !leaseCurrent)
+				return requests.map((_item, index) =>
+					refuseEventWithoutCurrentLease((state) => decide(index, state)),
+				);
 			const execution = conversation
 				? await readExecution(
 						transaction,
@@ -1291,6 +1370,18 @@ export class PostgresConversationEventTransactionV1
 				`;
 				if (updatedConversation.length !== 1) unavailable();
 			}
+			if (
+				lockedArchiveIntent &&
+				last &&
+				!(await currentDispatchLease(
+					transaction,
+					first.command,
+					false,
+					lockedArchiveIntent,
+					this.#archiveUserDirectory,
+				))
+			)
+				unavailable();
 			return decisions;
 		});
 	}
