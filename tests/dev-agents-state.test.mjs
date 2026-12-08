@@ -371,6 +371,7 @@ test("a person blocker must say who does what and why no Agent can", () =>
 		assert.equal(
 			openBlocker("human-x", {
 				agent: "main",
+				issue: 4455,
 				ask: {
 					who: "Relay 网关运行方",
 					action: "查 04:02Z 两段请求的上游耗时",

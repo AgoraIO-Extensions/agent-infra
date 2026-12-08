@@ -1292,6 +1292,32 @@ jobs:
           fi
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
           pnpm install --frozen-lockfile
+      - name: Verify receiver CEL against Kubernetes 1.36.1
+        env:
+          RECEIVER_TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RECEIVER_TEST_SHA"
+          echo "Receiver CEL test source: $RECEIVER_TEST_SHA"
+          baseline=fd8b5d10ad42695b8f15ab8608967e0826b97a4c
+          git fetch --no-tags --depth=1 origin "$baseline"
+          state_dir=$(mktemp -d "$RUNNER_TEMP/receiver-admission.XXXXXX")
+          cleanup() {
+            if [[ -x "$state_dir/kind" ]]; then
+              "$state_dir/kind" delete cluster --name ack-4438-admission
+            fi
+            rm -rf "$state_dir"
+          }
+          trap cleanup EXIT
+          git archive "$baseline" deploy/ack/external-service-acceptance | tar -x -C "$state_dir"
+          GOBIN="$state_dir" go install sigs.k8s.io/kind@v0.32.0
+          "$state_dir/kind" create cluster --name ack-4438-admission --wait 90s \
+            --image kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5 \
+            --kubeconfig "$state_dir/kubeconfig"
+          ACK_4438_TEST_KUBECONFIG="$state_dir/kubeconfig" \
+            ACK_4438_TEST_ORIGINAL_BOOTSTRAP="$state_dir/deploy/ack/external-service-acceptance/bootstrap.ts" \
+            node --test tests/ack-4438-admission.test.ts
       - name: Build Workload dependencies
         run: pnpm exec turbo run build --filter=@agent-infra/platform-worker
       - name: Verify Kubernetes lifecycle and isolation
