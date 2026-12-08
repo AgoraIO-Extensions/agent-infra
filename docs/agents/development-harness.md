@@ -86,7 +86,7 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 }
 ```
 
-登记后在 Codex 中用 `/hooks` 确认一次。入口只处理 origin 为本仓库的 checkout，内部出错时放行：
+登记后在 Codex 中用 `/hooks` 确认一次。入口只处理 origin 为本仓库的 checkout，内部出错时放行。例外：会话的工作目录已不存在（例如所在的 worktree 已被清理）而它在 `owners.json` 中仍负责 Issue 时，入口按 hook 自己所在的 checkout 处理它的事件：每个事件续租约，`UserPromptSubmit` 与 `Stop` 照常注入通知、清除唤醒标记和执行 Stop 提醒，其余事件不做其他处理，也不在已删除的目录里运行任何命令：
 
 - `PreToolUse`：执行 [`guard.mjs`](../../scripts/dev-agents/guard.mjs) 的规则。`gh pr create` 前会 fetch main，
   检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文，写 `Closes` 时的条件见
@@ -152,13 +152,16 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
   - 没有等待条件的卡点不推送给用户，每天唤醒一次它的负责会话补登记。
 - 人工事项（`human-*` 卡点，见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md) 与
   [ADR-0064](../adr/0064-human-asks-are-written-for-the-user.md)）：推送内容依次为请求（带 Issue 与原因）、推荐答案、不做会怎样、
-  是否可回退与答复期限，最后是 key。
+  是否可回退与答复期限、key 和答复方式（在任意会话执行 `state.mjs answer <key> "<答复>"`：记下答复原文与来源，标为 resolved，
+  并通知等它的 Issue 的负责会话；不存在、已解决或不是 `human-*` 的 key 被拒）。
   - 用户本人的，推送一次。
   - 外部方的，首次推送一次，之后每 72 小时没有更新再推送一次。
   - 没有按 ADR-0064 写全（缺推荐答案、不做会怎样、考虑过的绕过方式或是否可回退，请求超过 80 字或主要由编号、哈希、运行 ID 组成），
     或没有声明等待条件的 `human-*` 卡点不推送，每天唤醒一次它的负责会话补登记，唤醒内容写明缺了什么。
 - 负责会话被服务端封禁（最新 rollout 的最后一次 turn 以封禁错误结束）：给人一条提示，写明会话和它负责的 Issue，
   Issue 集合变化时再发；不做其他处理，它负责的 PR 与卡点发现也不逐条转给人。
+- 负责会话的工作目录已不存在（rollout 最后一个回合的工作目录被删除，例如所在的 worktree 已被清理）：给该会话一条通知，写明目录、
+  它负责的 Issue 和处理方式（`cd` 到仍存在的 worktree，或从最新 main 新建一个），同一目录只发一次。
 - 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。
 - 全局：GitHub 凭证失效或配额用尽，磁盘剩余不足 50 GiB，macOS 的 launchd 环境设置了 `CODEX_CLI_PATH`
   （第三方 bridge 借它接管 Desktop 的 app-server，`codex_app` 工具和 Chrome 扩展会失效）。

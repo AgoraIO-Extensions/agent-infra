@@ -1778,11 +1778,11 @@ test("only a person's task goes to the user, and an older one goes back to its o
 	);
 	assert.match(
 		human[0].text,
-		/^需要你：确认 c7 三步批次（#101；只有用户本人能做的身份动作）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-4455。$/,
+		/^需要你：确认 c7 三步批次（#101；只有用户本人能做的身份动作）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-4455。答复方式：在任意会话说出答复，由该会话执行 `node scripts\/dev-agents\/state\.mjs answer human-4455 "<答复>" --from user`。$/,
 	);
 	assert.match(
 		human[1].text,
-		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；新登记）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-4564。$/,
+		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；新登记）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-4564。答复方式：在任意会话说出答复，由该会话执行 `node scripts\/dev-agents\/state\.mjs answer human-4564 "<答复>" --from user`。$/,
 	);
 	// Both the older free-text record and the legacy ask without a wait go
 	// back to their owners; neither reaches the user.
