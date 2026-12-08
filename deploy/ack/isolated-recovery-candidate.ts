@@ -18,6 +18,12 @@ const intentKey = "recovery-intent.json";
 const followUpKey = "recovery-follow-up.json";
 export const recoveryAdoptionAttemptKey = "recovery-adoption.json";
 const operationPattern = /^[1-9][0-9]*\/[1-9][0-9]*$/u;
+const preparationKeyPattern = /^recovery-adoption-preparation\.[1-9][0-9]*\.[1-9][0-9]*\.json$/u;
+
+export function recoveryAdoptionPreparationKey(operation: string): `recovery-adoption-preparation.${string}.json` {
+	assert(operationPattern.test(operation), "ACK_4405_CANDIDATE_OPERATION_INVALID");
+	return `recovery-adoption-preparation.${operation.replace("/", ".")}.json`;
+}
 const filenames = [
 	"template-validation-codex.candidate.json",
 	"template-model-validation.receipt.json",
@@ -45,7 +51,7 @@ function candidateKey(index: number): CandidateKey {
 }
 
 function qualificationKeys(slot: Secret) {
-	return Object.keys(slot.data ?? {}).filter(key => key !== recoveryAdoptionAttemptKey);
+	return Object.keys(slot.data ?? {}).filter(key => key !== recoveryAdoptionAttemptKey && !preparationKeyPattern.test(key));
 }
 type Binding = {
 	target: Target;
@@ -83,7 +89,7 @@ function readSlot(read: Slot["read"], target: Target) {
 		metadata.uid && metadata.resourceVersion && !metadata.deletionTimestamp &&
 		metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === target.installationId &&
 		Object.keys(data).every(key => key === receiptKey || typeof data[receiptKey] === "string" &&
-			(key === intentKey || key === recoveryAdoptionAttemptKey ||
+			(key === intentKey || key === recoveryAdoptionAttemptKey || preparationKeyPattern.test(key) ||
 				(key === followUpKey || additionalIntentKey.test(key)) && typeof data[intentKey] === "string")),
 		"ACK_4405_CANDIDATE_SLOT_INVALID");
 	return secret;
@@ -110,6 +116,24 @@ function operationId({ run, attempt }: Binding["operation"]) {
 
 type Receipt = ReturnType<typeof readReceipt>;
 
+function passedFileBytes(value: { files?: unknown }) {
+	assert(Array.isArray(value.files) && value.files.length === filenames.length, "ACK_4405_CANDIDATE_FILES_CHANGED");
+	return value.files.map((file: { bytes: string; sha256: string }) => {
+		const decoded = Buffer.from(file.bytes, "base64");
+		assert(sha256(decoded) === file.sha256, "ACK_4405_CANDIDATE_FILES_CHANGED");
+		return decoded;
+	});
+}
+
+function expiredPass({ value, binding }: Receipt) {
+	if (value.status !== "passed" || value.validUntil > Date.now()) return false;
+	const [candidate] = passedFileBytes(value);
+	const measured = JSON.parse(candidate!.toString("utf8"));
+	assert(measured.validUntil === value.validUntil && measured.imageDigest === binding.imageDigest &&
+		measured.sourceCommit === binding.target.sourceCommit, "ACK_4405_CANDIDATE_BINDING_INVALID");
+	return true;
+}
+
 function assertIndependentIntent(
 	slot: Secret, binding: Binding, original: Receipt, predecessor: Receipt,
 ) {
@@ -124,7 +148,7 @@ function assertIndependentIntent(
 	assert(Object.keys(intent).sort().join(",") === fields &&
 		qualificationScope && intent.scopeOwner === qualificationScope.owner && intent.scopeSha256 === qualificationScope.sha256 &&
 		intent.receiptUid === slot.metadata.uid && operation.attempt === "1" &&
-		root.qualificationScope && predecessor.value.status === "claimed" &&
+		root.qualificationScope && (predecessor.value.status === "claimed" || expiredPass(predecessor)) &&
 		intent.originalOperation === operationId(root.operation) && intent.originalReceiptSha256 === sha256(original.encoded) &&
 		isDeepStrictEqual(root.target, target) && root.imageDigest === imageDigest && root.imageReference === imageReference &&
 		root.activeImage === activeImage, error);
@@ -284,11 +308,12 @@ export function readRecoveryCandidateEvidence(
 		approved.receiptUid === secret.metadata.uid && approved.previousIntentOperation === operation &&
 		approved.previousIntentSha256 === receiptSha256;
 	// A retained operation can still be queried when a later entry is unreadable.
-	const originalOnly = receipts.length < count || Boolean(approvedAsPredecessor);
-	if (originalOnly) assert(evidence.value.status === "claimed", "ACK_4405_CANDIDATE_INTENT_INVALID");
+	const historical = receipts.length < count;
+	const originalOnly = historical || Boolean(approvedAsPredecessor);
+	if (originalOnly) assert(evidence.value.status === "claimed" || expiredPass(evidence), "ACK_4405_CANDIDATE_INTENT_INVALID");
 	if (approval && evidence.binding.intent && !originalOnly)
 		assert(isDeepStrictEqual(approved, evidence.binding.intent), "ACK_4405_CANDIDATE_INTENT_INVALID");
-	return { ...evidence, secret, originalOnly, receiptSha256 };
+	return { ...evidence, secret, originalOnly, historical, receiptSha256 };
 }
 
 /** Materialize the selected original bytes into the publisher's private directory. */
@@ -299,12 +324,7 @@ export async function readRecoveryCandidate(
 	assert(evidence?.value.status === "passed", "ACK_4405_CANDIDATE_UNAVAILABLE");
 	const { value, binding, secret, receiptSha256 } = evidence;
 	assert(binding.imageDigest === imageDigest && value.validUntil > Date.now(), "ACK_4405_CANDIDATE_BINDING_INVALID");
-	assert(Array.isArray(value.files) && value.files.length === filenames.length, "ACK_4405_CANDIDATE_FILES_CHANGED");
-	const bytes = value.files.map((file: { bytes: string; sha256: string }) => {
-		const decoded = Buffer.from(file.bytes, "base64");
-		assert(sha256(decoded) === file.sha256, "ACK_4405_CANDIDATE_FILES_CHANGED");
-		return decoded;
-	});
+	const bytes = passedFileBytes(value);
 	for (const [index, name] of filenames.entries())
 		await writeFile(join(directory, name), bytes[index], { mode: 0o600, flag: "wx" });
 	const expected = expectation(binding, { ...value, outputDirectory: directory });

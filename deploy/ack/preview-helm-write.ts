@@ -14,6 +14,7 @@ import { runPreviewNetworkPolicy } from "./preview-networkpolicy.ts";
 import { verifyPreviewPlatformAccess } from "./preview-platform-access.ts";
 import { bootstrapPreviewRegistryPull, verifyRenderedPreviewRegistry } from "./preview-registry-bootstrap.ts";
 import { verifyPreviewPullImages } from "./preview-registry-pull.ts";
+import type { PreviewRecoveryTarget } from "./preview-recovery-input.ts";
 import { previewSingleAgentRelease } from "./preview-single-agent.ts";
 import { previewSlot } from "./preview-slot.ts";
 import { updateSlot } from "./preview-slot-writer.ts";
@@ -33,6 +34,7 @@ type Input = {
 	log: number;
 	browserSite?: PreviewBrowserSite;
 	assertMaterialsCurrent?: () => void;
+	recovery?: PreviewRecoveryTarget;
 };
 
 const services = {
@@ -42,7 +44,7 @@ const services = {
 	verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
 };
 
-export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent }: Input, io = services) {
+export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, recovery }: Input, io = services) {
 	const {
 		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 		previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
@@ -110,6 +112,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	await gate(final);
 	const installed = helm(["list", "--all", ...namespaceArgs, "--filter", "^" + release + "$", "--short"]).trim();
 	assert(installed === "" || installed === release, invalid);
+	assert(!recovery || !installed, "PREVIEW_RECOVERY_OCCUPIED");
 	const current = installed ? JSON.parse(helm(["get", "values", release, ...namespaceArgs, "-o", "json"])) : null;
 	const plan = publicationPlanForRender(current, final.values.values as HelmValues, final.manifest);
 	const publicationPhase = (phase: "check" | "activate", args: string[] = []) => {

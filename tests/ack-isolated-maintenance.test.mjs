@@ -22,6 +22,7 @@ import { gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
 import {
 	candidateReceiptName,
+	recoveryAdoptionPreparationKey,
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
 import { readQualificationScope } from "../deploy/ack/isolated-recovery-qualification.ts";
@@ -1583,6 +1584,16 @@ describe("protected recovery qualification", () => {
 		);
 	});
 
+	test(
+		"protected maintenance retains an expired fourth pass and completes a new qualification",
+		{ timeout: 60_000 },
+		(t) =>
+			exerciseRecoveryQualification(t, "follow-up:intent-success", {
+				later: true,
+				expiredFourth: true,
+			}),
+	);
+
 	for (const mode of [
 		"intent-cas-conflict",
 		"intent-lost-response",
@@ -1602,7 +1613,7 @@ describe("protected recovery qualification", () => {
 	async function exerciseRecoveryQualification(
 		t,
 		mode,
-		{ later = false, fourth } = {},
+		{ later = false, fourth, expiredFourth = false } = {},
 	) {
 		if (
 			spawnSync("kubectl", ["version", "--client"], { stdio: "ignore" })
@@ -1611,10 +1622,11 @@ describe("protected recovery qualification", () => {
 			t.skip("kubectl is unavailable");
 			return;
 		}
-		const owner = fourth
-			? "61a78c1d-5200-456f-9fc4-27f5bf815a8c"
-			: "93a7edb2-f14a-488a-a214-a775c5dd2888";
-		const run = fourth ? "10102" : "10101";
+		const owner =
+			fourth || expiredFourth
+				? "61a78c1d-5200-456f-9fc4-27f5bf815a8c"
+				: "93a7edb2-f14a-488a-a214-a775c5dd2888";
+		const run = fourth || expiredFourth ? "10102" : "10101";
 		const scope = {
 			schemaVersion: 1,
 			owner,
@@ -1710,9 +1722,65 @@ describe("protected recovery qualification", () => {
 					);
 				})()
 			: undefined;
+		const historicalValidUntil = Date.now() - 60_000;
+		if (expiredFourth) {
+			const receipt = JSON.parse(Buffer.from(third, "base64"));
+			const scopeOwner = "b654013c-495a-4598-a671-2d6b18f6f3af";
+			const scopeSha256 = "5".repeat(64);
+			receipt.binding = {
+				...receipt.binding,
+				operation: { run: "10101", attempt: "1" },
+				qualificationScope: { owner: scopeOwner, sha256: scopeSha256 },
+				intent: {
+					...receipt.binding.intent,
+					scopeOwner,
+					scopeSha256,
+					previousIntentOperation: "10003/1",
+					previousIntentSha256: hashEncoded(third),
+				},
+			};
+			fourth = Buffer.from(
+				JSON.stringify({
+					...receipt,
+					status: "passed",
+					architecture: "linux/amd64",
+					validUntil: historicalValidUntil,
+					files: [
+						JSON.stringify({
+							validUntil: historicalValidUntil,
+							imageDigest: scope.imageDigest,
+							sourceCommit: scope.target.sourceCommit,
+						}),
+						"historical-preflight",
+						"historical-capacity",
+					].map((bytes) => ({
+						bytes: Buffer.from(bytes).toString("base64"),
+						sha256: hashEncoded(bytes),
+					})),
+				}),
+			).toString("base64");
+		}
 		const additionalHistory = {
 			...(third && { "recovery-follow-up.json": third }),
 			...(fourth && { "recovery-intent.4.json": fourth }),
+			...(expiredFourth && {
+				[recoveryAdoptionPreparationKey("10101/1")]: Buffer.from(
+					JSON.stringify({
+						schemaVersion: 1,
+						operation: "10101/1",
+						validUntil: historicalValidUntil,
+						receiptUid: scope.receiptUid,
+						receiptSha256: hashEncoded(fourth),
+						validation: "YWJj",
+						validationRef: `template-${"a".repeat(64)}`,
+						valuesSha256: "b".repeat(64),
+						configurationSecrets: {
+							api: "fixture-api-config",
+							worker: "fixture-worker-config",
+						},
+					}),
+				).toString("base64"),
+			}),
 		};
 		const predecessor = fourth ?? third ?? previousIntent;
 		const predecessorOperation = fourth
@@ -2063,8 +2131,15 @@ describe("protected recovery qualification", () => {
 						assert.equal((await readStatus("10002/1")).submission, "unknown");
 					if (later)
 						assert.equal((await readStatus("10003/1")).submission, "unknown");
-					if (fourth)
-						assert.equal((await readStatus("10101/1")).submission, "unknown");
+					if (fourth) {
+						const previous = await readStatus("10101/1");
+						if (expiredFourth) {
+							assert.equal(previous.candidateStatus, "expired");
+							assert.equal(previous.validUntil, historicalValidUntil);
+							assert.equal(previous.receiptSha256, hashEncoded(fourth));
+							assert.equal(previous.submission, undefined);
+						} else assert.equal(previous.submission, "unknown");
+					}
 					const confirmed = await readStatus(`${run}/1`);
 					assert.equal(confirmed.candidateStatus, "passed");
 					assert.equal(
