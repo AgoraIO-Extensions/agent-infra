@@ -8,6 +8,13 @@ import {
 	isConversationTerminalControlDrainV1,
 } from "@agent-infra/platform-core";
 import {
+	archiveTurnCanBeResumed,
+	claimArchivePreflight,
+	hasPendingArchiveRecovery,
+	openArchiveRoundCanBeClaimed,
+	refuseInvalidArchiveIntents,
+} from "./conversation-archive-recovery.js";
+import {
 	browserReceiptRequired,
 	canRecoverBrowserReceipt,
 	readBrowserSideEffect,
@@ -111,6 +118,11 @@ async function retireInvalidNativeCapability(
 	return true;
 }
 
+function payloadCanResume(outbox: OutboxRow) {
+	const original = operation(outbox.operation);
+	return original !== undefined && isTurn(original);
+}
+
 export async function claimWork(
 	transaction: Transaction,
 	input: {
@@ -121,6 +133,7 @@ export async function claimWork(
 	},
 	userDirectory?: TaskUserDirectoryV1,
 	evaluationPolicy?: EvaluationCurrentPolicyReaderV1,
+	archiveReadinessVersion?: 2,
 ): Promise<ConversationDispatchClaimDecisionV1> {
 	// Application/use governance precedes the original Agent -> Conversation -> Outbox locks.
 	await lockWaitingTaskAuthority(transaction, input.itemId);
@@ -146,22 +159,47 @@ export async function claimWork(
 	const isolationWork = isolation?.item_id === input.itemId;
 	if (!isolationWork && outbox.status === "succeeded")
 		return { outcome: "succeeded" };
-	if (!isolationWork && outbox.status === "failed")
+	const preflight =
+		archiveReadinessVersion === 2 &&
+		outbox.status === "failed" &&
+		payloadCanResume(outbox) &&
+		(await hasPendingArchiveRecovery(transaction, outbox.id));
+	if (preflight && isolation)
+		await refuseInvalidArchiveIntents(transaction, outbox, input.workerId);
+	if (!isolationWork && outbox.status === "failed" && (!preflight || isolation))
 		return { outcome: "failed" };
+	const archivePreflight = preflight && !isolation;
 	const decisionAt = outbox.decision_at.getTime();
 	const selectedOperation = operation(outbox.operation);
 	if (!selectedOperation) return { outcome: "stale" };
 	const payload = exactPayload(outbox.payload, selectedOperation);
 	if (!payload) {
+		if (archivePreflight) {
+			await refuseInvalidArchiveIntents(transaction, outbox, input.workerId);
+			return { outcome: "failed" };
+		}
 		if (await retireInvalidNativeCapability(transaction, outbox))
 			return { outcome: "failed" };
 		return { outcome: "stale" };
 	}
+	if (payload.archiveRecoveryIntentId && archiveReadinessVersion !== 2)
+		return { outcome: "stale" };
 	const execution = await lockExecution(
 		transaction,
 		payload.conversationId,
 		payload.executionId,
 	);
+	if (
+		payload.archiveRecoveryIntentId &&
+		(!execution ||
+			isolation ||
+			!(await openArchiveRoundCanBeClaimed(
+				transaction,
+				{ outbox, conversation, execution },
+				payload.archiveRecoveryIntentId,
+			)))
+	)
+		return { outcome: "stale" };
 	const stop = execution
 		? await readStop(transaction, payload.executionId)
 		: undefined;
@@ -207,6 +245,15 @@ export async function claimWork(
 		)
 	)
 		return { outcome: "busy" };
+	if (
+		archivePreflight &&
+		(!execution ||
+			payload.metadataRecovery ||
+			!archiveTurnCanBeResumed(conversation, execution))
+	) {
+		await refuseInvalidArchiveIntents(transaction, outbox, input.workerId);
+		return { outcome: "failed" };
+	}
 	const state = execution ? { outbox, conversation, execution } : undefined;
 	const browserReceipt =
 		state &&
@@ -236,6 +283,10 @@ export async function claimWork(
 			Boolean(browserReceipt),
 		)
 	) {
+		if (archivePreflight) {
+			await refuseInvalidArchiveIntents(transaction, outbox, input.workerId);
+			return { outcome: "failed" };
+		}
 		return { outcome: "stale" };
 	}
 	if (
@@ -449,11 +500,14 @@ export async function claimWork(
 		);
 		return { outcome: "succeeded" };
 	}
-	const stopConfirmationTimedOut = await observeStopConfirmationTimeout(
-		transaction,
-		{ outbox, conversation, execution },
-		input.workerId,
-	);
+	const stopConfirmationTimedOut =
+		!archivePreflight &&
+		!payload.archiveRecoveryIntentId &&
+		(await observeStopConfirmationTimeout(
+			transaction,
+			{ outbox, conversation, execution },
+			input.workerId,
+		));
 	const previousAttempt = requireSafeCounter(outbox.attempt_count);
 	const previousFence = safeCounter(outbox.delivery_fence);
 	const executionFence = safeCounter(execution.delivery_fence);
@@ -472,7 +526,18 @@ export async function claimWork(
 		return { outcome: "stale" };
 	}
 	const nextFence = previousFence + 1;
-	const claimedRows = await transaction<{ id: string }[]>`
+	const resume = archivePreflight
+		? await claimArchivePreflight(
+				transaction,
+				outbox,
+				input.workerId,
+				input.leaseDurationMs,
+			)
+		: undefined;
+	if (archivePreflight && !resume) return { outcome: "failed" };
+	const claimedRows = archivePreflight
+		? [{ id: outbox.id }]
+		: await transaction<{ id: string }[]>`
 		update platform.outbox_items
 		set status = 'processing', attempt_count = attempt_count + 1,
 			lease_owner = ${input.workerId},
@@ -553,6 +618,13 @@ export async function claimWork(
 			: [];
 	const claim: ConversationDispatchClaimV1 = {
 		schemaVersion: 1,
+		...(resume
+			? { archiveRecovery: resume }
+			: payload.archiveRecoveryIntentId
+				? {
+						archiveRecovery: { intentId: payload.archiveRecoveryIntentId },
+					}
+				: {}),
 		sandbox: conversation.sandbox,
 		sandboxResourceFence: conversation.sandboxResourceFence,
 		principal: executionPrincipalProjection(execution),
@@ -648,7 +720,11 @@ export async function claimWork(
 			? { generationIsolation: isolationProjection(isolation) }
 			: {}),
 	};
-	if (terminalControlDrain && !conversation.sandbox_ready) {
+	if (
+		terminalControlDrain &&
+		!conversation.sandbox_ready &&
+		!archivePreflight
+	) {
 		const original = await originalOperationBinding(
 			transaction,
 			{ outbox, conversation, execution },

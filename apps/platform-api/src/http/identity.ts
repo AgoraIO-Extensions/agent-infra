@@ -41,6 +41,8 @@ export interface IdentityAdapter {
 	describeOwners?: (userIds: readonly string[]) => Promise<unknown>;
 	/** Current task facts must come from the directory, never a saved browser Request. */
 	resolveUser?: TaskUserDirectoryV1["resolveUser"];
+	/** A new directory request for an archive recheck after a Core/Store wait. */
+	resolveFreshUser?: TaskUserDirectoryV1["resolveUser"];
 	/** Current first-party employee facts for sensitive material-grant governance. */
 	resolveMaterialGrantActor?: (
 		userId: string,
@@ -51,9 +53,12 @@ export async function resolveCurrentTaskUser(
 	adapter: IdentityAdapter | undefined,
 	userId: string,
 	traceId: string,
+	fresh?: true,
 ): Promise<CurrentTaskUserV1 | null> {
 	try {
-		const resolveUser = adapter?.resolveUser;
+		const resolveUser = fresh
+			? adapter?.resolveFreshUser
+			: adapter?.resolveUser;
 		return await resolveCurrentTaskUserV1(
 			resolveUser
 				? { resolveUser: (id) => resolveUser.call(adapter, id) }

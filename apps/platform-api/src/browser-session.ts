@@ -52,6 +52,14 @@ export interface BrowserSessionInput {
 		readonly organizationIds: readonly string[];
 		readonly binding: DirectorySnapshotBindingV1;
 	}>;
+	/** Both queries must sample a new directory response for an archive recheck. */
+	readonly freshTaskAuthority?: {
+		readonly currentByUserId: EmployeeIdentityDirectory["currentByUserId"];
+		readonly organizationAuthority: NonNullable<
+			BrowserSessionInput["organizationAuthority"]
+		>;
+	};
+
 	readonly now?: () => number;
 }
 
@@ -119,6 +127,17 @@ export function createBrowserSessionAdapter(input: BrowserSessionInput) {
 		return current(account);
 	};
 
+	const taskUserFacts = (identity: Awaited<ReturnType<typeof current>>) => ({
+		schemaVersion: 1 as const,
+		userId: identity.userId,
+		accountStatus: identity.accountStatus,
+		organizationIds: identity.organizationIds,
+		authorizationRevision: identity.authorizationRevision,
+		...(identity.directorySnapshotBinding
+			? { directorySnapshotBinding: identity.directorySnapshotBinding }
+			: {}),
+	});
+	const freshTaskAuthority = input.freshTaskAuthority;
 	const identityAdapter = {
 		async resolve(request: Request) {
 			const token = cookie(request);
@@ -264,17 +283,22 @@ export function createBrowserSessionAdapter(input: BrowserSessionInput) {
 			const account = await input.directory.currentByUserId(id);
 			if (!account) return null;
 			const identity = await current(account);
-			return {
-				schemaVersion: 1 as const,
-				userId: identity.userId,
-				accountStatus: identity.accountStatus,
-				organizationIds: identity.organizationIds,
-				authorizationRevision: identity.authorizationRevision,
-				...(identity.directorySnapshotBinding
-					? { directorySnapshotBinding: identity.directorySnapshotBinding }
-					: {}),
-			};
+			return taskUserFacts(identity);
 		},
+		...(freshTaskAuthority && {
+			async resolveFreshUser(id: string) {
+				const disabled = await input.isPlatformDisabled(id);
+				const account = await freshTaskAuthority.currentByUserId(id);
+				if (!account || account.userId !== id) return null;
+				return taskUserFacts(
+					await resolveEmployeePrincipal(account, {
+						isPlatformDisabled: async () => disabled,
+						organizationIds: input.organizationIds,
+						organizationAuthority: freshTaskAuthority.organizationAuthority,
+					}),
+				);
+			},
+		}),
 	};
 
 	async function issueSession(account: EmployeeAccount) {

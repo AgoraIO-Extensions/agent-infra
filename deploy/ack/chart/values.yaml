@@ -65,6 +65,8 @@ automaticTemplatePublication:
 personalRelayKeyMetadataSecretRef: null
 connectionHistoricalRevocationReceiptBundle: null
 platformApi:
+  # Enable new archive rounds only after compatible Workers and target Hosts are verified.
+  originalTurnArchiveRecoveryWrite: false
   # Approved console path; the origin remains in the Consumer profile.
   connectionWebPath: ""
   # Existing API-only Secret for the production OIDC relying party.

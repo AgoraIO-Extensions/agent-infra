@@ -5026,6 +5026,28 @@ async function signedSnapshotAllocation() {
 	};
 }
 
+it("does not create or replace workspace snapshot material while observing an archive target", async () => {
+	const selected = await signedSnapshotAllocation();
+	const client = api();
+	const writes = [
+		vi.spyOn(client, "create"),
+		vi.spyOn(client, "replace"),
+		vi.spyOn(client, "delete"),
+	];
+	const adapter = createSessionSandboxWorkloadAdapterV1({ client });
+	await adapter.apply(selected);
+	const name = sessionSnapshotSecretNameV1(selected);
+	const before = structuredClone(await client.read("Secret", name));
+	for (const write of writes) write.mockClear();
+	const observed = await adapter.observe(selected, [], "archive-original");
+	expect(observed.status).toBe("observed");
+	for (const write of writes) expect(write).not.toHaveBeenCalled();
+	expect(await client.read("Secret", name)).toEqual(before);
+	// This same setup requires a Secret write on the existing business preparation route.
+	await adapter.observe(selected);
+	expect(writes.some((write) => write.mock.calls.length > 0)).toBe(true);
+});
+
 it.each([
 	"bound",
 	"wrong-uid",

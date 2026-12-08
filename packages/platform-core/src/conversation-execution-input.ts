@@ -406,9 +406,14 @@ export function parseAuthority(
 export async function authorize(
 	port: ConversationExecutionAuthorizationPortV1,
 	input: Parameters<ConversationExecutionAuthorizationPortV1["authorize"]>[0],
+	options?: Parameters<
+		ConversationExecutionAuthorizationPortV1["authorize"]
+	>[1],
 ): Promise<ConversationExecutionAuthorityV1 | undefined> {
 	try {
-		const decision = await port.authorize(input);
+		const decision = options
+			? await port.authorize(input, options)
+			: await port.authorize(input);
 		const values = snapshotObject(decision, [
 			"outcome",
 			...(decision &&

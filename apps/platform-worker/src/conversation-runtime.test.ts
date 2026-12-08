@@ -2322,6 +2322,135 @@ describe("durable generation isolation Worker wiring", () => {
 	});
 });
 
+describe("explicit original Turn archive proof", () => {
+	it.each(["none", "digest", "pod", "pvc"] as const)(
+		"rechecks the signed original operation after the Host responds (drift=%s)",
+		async (drift) => {
+			const h = harness();
+			const originalOperationDigest = h.state.originalOperationDigest;
+			Object.assign(h.claim, {
+				archiveRecovery: { intentId: "archive-intent", preflightFence: 1 },
+				executionStatus: "completed",
+				stopPending: true,
+			});
+			Object.assign(h.state, {
+				executionStatus: "completed",
+				stopPending: true,
+			});
+			let podUid = "original-pod";
+			let pvcUid = "original-pvc";
+			h.resolver.mockImplementation(async () => ({
+				baseUrl: "http://runtime.test",
+				serviceToken: "synthetic-transport-proof",
+				workerId: "transport",
+				archiveTarget: {
+					podUid,
+					pvcUid,
+					resourceFence: 1,
+					sourceResourceFence: 1,
+				},
+			}));
+			h.fetcher.mockImplementation(async () => {
+				if (drift === "digest")
+					Object.assign(h.state, { originalOperationDigest: "b".repeat(43) });
+				if (drift === "pod") podUid = "replacement-pod";
+				if (drift === "pvc") pvcUid = "replacement-pvc";
+				return Response.json({
+					schemaVersion: 3,
+					executionId: "execution",
+					hostSessionRef: "host",
+					outcome: "found",
+					status: "completed",
+				});
+			});
+			try {
+				const grant = await h.authorize();
+				const proof = h.runtime.runtimeHost.recoverOriginalStatus?.({
+					...h.events(grant),
+					schemaVersion: 2,
+				});
+				if (drift !== "none") {
+					await expect(proof).rejects.toMatchObject({
+						code: "RUNTIME_ROUTE_STALE",
+					});
+				} else {
+					await expect(proof).resolves.toMatchObject({
+						outcome: "found",
+						status: "completed",
+					});
+				}
+				expect(
+					h.resolver.mock.calls.every(
+						([route]) =>
+							route.purpose === "control" &&
+							route.requireSandboxObservation === true,
+					),
+				).toBe(true);
+				expect(
+					h.resolver.mock.calls.some(
+						([route]) =>
+							route.skipControlReadiness !== true &&
+							route.reuseSignedReadiness !== true,
+					),
+				).toBe(true);
+				expect(h.fetcher).toHaveBeenCalledTimes(1);
+				const body = JSON.parse(String(h.fetcher.mock.calls[0]?.[1]?.body));
+				expect(body.originalOperationDigest).toBe(originalOperationDigest);
+				expect(verify(body.grant).claims).toMatchObject({
+					purpose: "control",
+					allowedCommands: ["session.status"],
+				});
+				expect(body).not.toHaveProperty("input");
+			} finally {
+				h.runtime.close();
+			}
+		},
+	);
+});
+
+it("checks the archive authority again after the Runtime acknowledges a committed cursor", async () => {
+	const h = harness();
+	Object.assign(h.claim, {
+		archiveRecovery: { intentId: "archive-intent" },
+		executionStatus: "completed",
+	});
+	Object.assign(h.state, {
+		executionStatus: "completed",
+		runtimeCursor: "committed",
+	});
+	h.resolver.mockResolvedValue({
+		baseUrl: "http://runtime.test",
+		serviceToken: "synthetic-transport-proof",
+		workerId: "transport",
+		archiveTarget: {
+			podUid: "original-pod",
+			pvcUid: "original-pvc",
+			resourceFence: 1,
+			sourceResourceFence: 1,
+		},
+	});
+	h.fetcher.mockImplementation(async () => {
+		h.store.readRuntimeState.mockResolvedValue(null);
+		return Response.json({
+			schemaVersion: 3,
+			executionId: "execution",
+			confirmedCursor: "committed",
+		});
+	});
+	try {
+		const grant = await h.authorize();
+		await expect(
+			h.runtime.runtimeHost.acknowledge?.({
+				...h.events(grant),
+				confirmedCursor: "committed",
+			}),
+		).rejects.toMatchObject({ code: "RUNTIME_FENCE_STALE" });
+		expect(h.fetcher).toHaveBeenCalledTimes(1);
+	} finally {
+		h.runtime.close();
+	}
+});
+
 describe("explicit historical metadata delivery", () => {
 	it.each([false, true])(
 		"signs one marker for query, replay and ACK with archive-only authority (isolation=%s)",

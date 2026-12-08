@@ -3395,7 +3395,12 @@ else process.exit(1);`,
 		],
 		[
 			join(verifier, "apps/platform-worker/src/workload-runtime.ts"),
-			"(state && snapshotProjections.get(state)) ??\n\t\t\t\toptions.workspaceSnapshotProjection,",
+			[
+				"(state && snapshotProjections.get(state)) ??",
+				"\t\t\t\t(readiness?.archiveReadOnly",
+				"\t\t\t\t\t? undefined",
+				"\t\t\t\t\t: options.workspaceSnapshotProjection),",
+			].join("\n"),
 			"undefined,",
 		],
 		[
@@ -3424,8 +3429,12 @@ else process.exit(1);`,
 			'outDir: "./other-dist"',
 		],
 	]) {
+		const sourcePath = path.slice(verifier.length + 1);
 		const source = await readFile(path, "utf8");
-		assert.ok(source.includes(before));
+		assert.ok(
+			source.includes(before),
+			`Missing mutation target in ${sourcePath}`,
+		);
 		await writeFile(path, source.replace(before, after));
 		commit();
 		const mappingRenderLog = join(
@@ -3437,7 +3446,7 @@ else process.exit(1);`,
 			TEST_DOCKER_LOG: mappingRenderLog,
 		});
 		changedMappings.push({
-			source: path.slice(verifier.length + 1),
+			source: sourcePath,
 			status: changedCall.status,
 			stage:
 				changedCall.status === 2

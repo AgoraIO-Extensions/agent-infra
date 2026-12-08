@@ -139,6 +139,18 @@ export type WorkloadBrowserBindingResolverV1 = (input: {
  * §10.1.1, #3938). It returns encrypted records only; the Worker decrypts.
  */
 export interface SessionOwnerSecretSourceV1 {
+	archiveConfigurationSecrets?(input: {
+		readonly agentId: string;
+		readonly configurationRevision: number;
+	}): Promise<
+		readonly {
+			readonly name: string;
+			readonly secretId: string;
+			readonly version: number;
+			readonly isSet: boolean;
+		}[]
+	>;
+
 	resolve(input: {
 		readonly agentId: string;
 		readonly references: readonly AgentWorkloadDesiredV1["secretRefs"][number][];
@@ -236,6 +248,11 @@ export interface WorkloadRuntimeOptionsV1 {
 		/** Store-owned Sandbox identifier supplied only after live Service identity verification. */
 		readonly sessionSandboxId?: string;
 		readonly registeredSessionPodUid?: string;
+		/** Original Session target and its live transport authentication, supplied by the archive resolver. */
+		readonly archiveSession?: {
+			readonly sandboxId: string;
+			readonly serviceToken: string;
+		};
 		readonly browserBinding?: {
 			readonly agentId: string;
 			readonly sessionId: string;
@@ -922,6 +939,9 @@ export function createWorkloadRuntimeV1(
 	observeVerifiedControlRoute(
 		state: WorkloadReconciliationStateV1,
 	): ReturnType<WorkloadRuntimePortV1["observe"]>;
+	observeVerifiedArchiveRoute(
+		state: WorkloadReconciliationStateV1,
+	): ReturnType<WorkloadRuntimePortV1["observe"]>;
 	observeSession(
 		state: WorkloadReconciliationStateV1,
 		browserBinding: SessionBrowserScope,
@@ -1125,6 +1145,7 @@ export function createWorkloadRuntimeV1(
 		readiness?: {
 			/** A control preparation's preflight has no signed readiness result. */
 			readonly defer?: true;
+			readonly archiveReadOnly?: true;
 			readonly reuse?: (podUid: string, podResourceVersion?: string) => boolean;
 			readonly passed?: (podUid: string, podResourceVersion?: string) => void;
 		},
@@ -1180,12 +1201,17 @@ export function createWorkloadRuntimeV1(
 				? { connectionManualCurrent: options.connectionManualCurrent }
 				: {}),
 			onHealthDiagnostic: options.onHealthDiagnostic,
-			onWorkspaceSnapshot: options.onWorkspaceSnapshot,
+			archiveReadOnly: readiness?.archiveReadOnly,
+			onWorkspaceSnapshot: readiness?.archiveReadOnly
+				? undefined
+				: options.onWorkspaceSnapshot,
 			modelProjection,
 			standardTemplateBinding,
 			workspaceSnapshotProjection:
 				(state && snapshotProjections.get(state)) ??
-				options.workspaceSnapshotProjection,
+				(readiness?.archiveReadOnly
+					? undefined
+					: options.workspaceSnapshotProjection),
 			containerBoundaryServiceToken: options.containerBoundaryServiceToken,
 			async probe({ desired, serviceOrigin, podUid, podResourceVersion }) {
 				let probeStartedAt = performance.now();
@@ -2040,7 +2066,7 @@ export function createWorkloadRuntimeV1(
 	}
 	async function observeVerifiedControl(
 		state: WorkloadReconciliationStateV1,
-		signedReadiness: boolean,
+		mode: "signed" | "route" | "archive",
 	) {
 		if (!state.identity || !state.verified || state.verifiedRevision === null)
 			return "pending" as const;
@@ -2055,14 +2081,47 @@ export function createWorkloadRuntimeV1(
 		)
 			return "drifted" as const;
 		const verifiedState = { ...state, candidate: state.verified };
-		await restoreSnapshotProjection(verifiedState);
+		const archiveReadOnly = mode === "archive";
+		if (archiveReadOnly) {
+			const source = verifiedState.candidate.configuration.source;
+			const bindings =
+				source.kind === "custom" ? (source.workspaceSnapshots ?? []) : [];
+			const snapshots = deployment.workspaceSnapshots ?? [];
+			const key = ({
+				snapshotId,
+				name,
+			}: {
+				snapshotId: string;
+				name: string;
+			}) => JSON.stringify([snapshotId, name]);
+			if (
+				!isDeepStrictEqual(bindings.map(key).sort(), snapshots.map(key).sort())
+			)
+				return "drifted" as const;
+			if (snapshots.length) {
+				const shape = options.workspaceSnapshotResolver?.project?.(snapshots, {
+					agentId: deployment.agentId,
+					configurationRevision: deployment.configRevision,
+				});
+				if (!shape || shape.manifest !== "")
+					throw new WorkloadPreflightRejectedErrorV1(
+						"snapshot-materialization",
+					);
+				snapshotProjections.set(verifiedState, shape);
+			}
+		} else await restoreSnapshotProjection(verifiedState);
 		const observation = createAdapter(
 			undefined,
 			verifiedState,
 			"authorize",
 			true,
 			undefined,
-			signedReadiness ? undefined : { defer: true },
+			mode === "signed"
+				? undefined
+				: {
+						defer: true,
+						...(archiveReadOnly ? { archiveReadOnly: true as const } : {}),
+					},
 		);
 		const original = validateAgentWorkloadDesiredV1({
 			...deployment,
@@ -2075,16 +2134,31 @@ export function createWorkloadRuntimeV1(
 		});
 		// Before route closure, controls use the verified business route directly.
 		if (state.phase === "ready" || state.phase === "preflight")
-			return observation.observe(original, state.identity, "open", "required");
+			return observation.observe(
+				original,
+				state.identity,
+				"open",
+				"required",
+				undefined,
+				!archiveReadOnly,
+			);
 		const health = await observation.observe(
 			original,
 			state.identity,
 			"closed",
 			"required",
 			{ workloadRevision: state.revision, fence: state.fence },
+			!archiveReadOnly,
 		);
 		return state.phase === "closing" && health === "drifted"
-			? observation.observe(original, state.identity, "open", "required")
+			? observation.observe(
+					original,
+					state.identity,
+					"open",
+					"required",
+					undefined,
+					!archiveReadOnly,
+				)
 			: health;
 	}
 	return {
@@ -2907,10 +2981,13 @@ export function createWorkloadRuntimeV1(
 			return identity;
 		},
 		async observeVerifiedControl(state) {
-			return observeVerifiedControl(state, true);
+			return observeVerifiedControl(state, "signed");
 		},
 		async observeVerifiedControlRoute(state) {
-			return observeVerifiedControl(state, false);
+			return observeVerifiedControl(state, "route");
+		},
+		async observeVerifiedArchiveRoute(state) {
+			return observeVerifiedControl(state, "archive");
 		},
 		async observeSession(state, browserBinding, expectedPodUid) {
 			// A newly started Runtime Host can miss the first bounded /healthz

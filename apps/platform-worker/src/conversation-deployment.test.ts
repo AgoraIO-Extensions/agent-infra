@@ -126,6 +126,184 @@ const fileExchangeEgressFixture = [
 	},
 ];
 
+it.each([
+	"original",
+	"replacement-pod",
+	"replacement-pvc",
+	"readiness",
+	"old-host",
+	"wrong-grant",
+] as const)(
+	"checks the live retained archive target and session readiness (%s)",
+	async (change) => {
+		const f = fixture();
+		const signal = new AbortController().signal;
+		const key = generateKeyPairSync("ed25519");
+		const signing = {
+			workerId: "worker-a",
+			issuer: "platform",
+			keyId: "archive-fixture",
+			privateKey: key.privateKey,
+		};
+		const fetchReadiness = vi.fn<typeof fetch>(async (url, init) => {
+			const { grant, ...binding } = JSON.parse(String(init?.body));
+			expect(String(url)).toMatch(/\/internal\/runtime\/v2\/readiness$/);
+			expect(grant.token).toMatch(/^[^.]+[.][^.]+[.][^.]+$/);
+			expect(binding).not.toHaveProperty("browserBinding");
+			const verify = runtimeIdentity.createWorkloadReadinessVerifierV2({
+				binding: {
+					workerId: binding.workerId,
+					agentId: binding.agentId,
+					workloadRevision: binding.workloadRevision,
+					fence: binding.fence,
+					imageDigest: binding.imageDigest,
+				},
+				expectedIssuer: signing.issuer,
+				publicKeys: new Map([[signing.keyId, key.publicKey]]),
+			});
+			const { grantId } = verify({ ...binding, grant }, signing.workerId);
+			return Response.json({
+				...binding,
+				grantId: change === "wrong-grant" ? "another-grant" : grantId,
+				core: "passed",
+			});
+		});
+		const probeRuntime = vi.fn(
+			createWorkloadRuntimeProbeV1({
+				namespace: f.options.policy.namespace,
+				workerId: signing.workerId,
+				authorization: createWorkloadReadinessAuthorizationV1({
+					...signing,
+					serviceToken: sessionSandboxDeploymentTokenFixture,
+				}),
+				fetch: fetchReadiness,
+			}),
+		);
+		const workload = {
+			...f.options,
+			probeRuntime,
+			policy: {
+				...f.options.policy,
+				runtimeAuth: {
+					...sessionSandboxRuntimeAuthFixture,
+					workerId: signing.workerId,
+					grantIssuer: signing.issuer,
+					grantKeyId: signing.keyId,
+					grantPublicKey: key.publicKey
+						.export({ type: "spki", format: "pem" })
+						.toString(),
+				},
+			},
+		};
+		const receive = createProductionSessionSandboxReceiverV1(
+			{ ...workload, probeRuntime: f.options.probeRuntime },
+			{
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			},
+		);
+		await receive(f.claim, signal);
+		const pod = await f.client.read<V1Pod>("Pod", f.claim.sandbox.resourceName);
+		if (!pod?.metadata) throw new Error("Expected prepared Pod");
+		const bindingVariable = pod.spec?.containers[0]?.env?.find(
+			(variable) =>
+				variable.name === "AGENT_INFRA_RUNTIME_ARCHIVE_READINESS_BINDING",
+		);
+		expect(JSON.parse(bindingVariable?.value ?? "{}")).toMatchObject({
+			agentId: f.claim.sandbox.agentId,
+			workerId: signing.workerId,
+			fence: f.claim.resourceFence,
+		});
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		await f.client.replace(pod);
+		const observation = await receive(f.claim, signal);
+		expect(observation.status).toBe("ready");
+		probeRuntime.mockClear();
+		const resolver = createProductionConversationRuntimeResolverV2({
+			workload,
+			signing,
+			serviceToken: sessionSandboxDeploymentTokenFixture,
+		});
+		const resourceKind =
+			change === "replacement-pod"
+				? "Pod"
+				: change === "replacement-pvc"
+					? "PersistentVolumeClaim"
+					: undefined;
+		if (resourceKind) {
+			const resource = f.resources.get(
+				`${resourceKind}/${f.claim.sandbox.resourceName}`,
+			);
+			if (!resource?.metadata?.uid)
+				throw new Error("Expected original observed resource");
+			resource.metadata.uid = "same-name-replacement";
+		}
+		if (change === "readiness")
+			fetchReadiness.mockResolvedValue(new Response(null, { status: 403 }));
+		if (change === "old-host")
+			fetchReadiness.mockResolvedValue(new Response(null, { status: 404 }));
+		const target = resolver({
+			signal,
+			purpose: "control",
+			command: "session.status",
+			requireSandboxObservation: true,
+			archiveRecovery: true,
+			agentId: f.claim.sandbox.agentId,
+			conversationId: f.claim.sandbox.sessionId,
+			principal: f.claim.sandbox.principal,
+			sessionGeneration: f.claim.sandbox.generation,
+			workload: null,
+			sandboxResource: {
+				sandbox: f.claim.sandbox,
+				policy: f.claim.policy,
+				observation,
+				resourceFence: f.claim.resourceFence + 1,
+				desiredState: "stopped",
+				status: "observed",
+				controlSource: {
+					sandbox: f.claim.sandbox,
+					policy: f.claim.policy,
+					observation,
+					resourceFence: f.claim.resourceFence,
+					deployment: f.claim.deployment,
+					modelProjection: f.claim.modelProjection,
+				},
+			},
+		});
+		if (change === "original") {
+			const verified = await target;
+			expect(fetchReadiness.mock.calls[0]?.[0]).toBe(
+				`${verified.baseUrl}/internal/runtime/v2/readiness`,
+			);
+			expect(verified.archiveTarget).toMatchObject({
+				resourceFence: f.claim.resourceFence + 1,
+				sourceResourceFence: f.claim.resourceFence,
+				podUid: expect.any(String),
+				pvcUid: expect.any(String),
+			});
+			expect(probeRuntime).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					archiveSession: expect.objectContaining({
+						sandboxId: f.claim.sandbox.sandboxId,
+					}),
+				}),
+			);
+		} else {
+			await expect(target).rejects.toMatchObject({
+				code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+			});
+			expect(probeRuntime).toHaveBeenCalledTimes(resourceKind ? 0 : 1);
+			expect(fetchReadiness).toHaveBeenCalledTimes(resourceKind ? 0 : 1);
+			if (!resourceKind)
+				expect(String(fetchReadiness.mock.calls[0]?.[0])).toMatch(
+					/\/internal\/runtime\/v2\/readiness$/,
+				);
+		}
+	},
+);
+
 function fixture(driver: "codex" | "claude" = "codex") {
 	const api = fakeKubernetesApi();
 	let podReads = 0;
