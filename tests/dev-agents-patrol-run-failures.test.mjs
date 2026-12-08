@@ -450,3 +450,46 @@ test("any single adapter method that fails for a round sends nothing twice and f
 		);
 	}
 });
+
+// #5435: without any lease, a Codex thread is judged by its last turn time.
+// A round that cannot read it keeps the time read the round before, so the
+// session stays active, its delivery records stay and nothing is sent twice.
+test("without leases, a turn time that cannot be read keeps the session's status, so a global finding is neither forgotten nor sent twice", async () => {
+	const start = Date.now();
+	const run = harness({
+		// The rollout was last written long ago; its last turn is recent.
+		sessions: { [OWNER]: { mtimeMs: start - 30 * HOUR } },
+		freeBytes: (MIN_FREE_GIB - 10) * GIB,
+	});
+	let failing = false;
+	run.codex.turnAt = () => {
+		if (failing) throw new Error("EIO: rollout unreadable");
+		return start - 10 * 60_000;
+	};
+	const sent = () =>
+		JSON.parse(readFileSync(join(run.dir, "patrol", "sent.json"), "utf8"));
+	try {
+		run.state("own", "901", "--session", OWNER);
+		const delivered = [];
+		const read = () =>
+			delivered.push(
+				...takeNotices(OWNER, { dir: run.dir }).map((item) => item.key),
+			);
+		await run.round(new Date(start));
+		read();
+		assert.deepEqual(delivered, ["disk"]);
+		const before = sent();
+		failing = true;
+		const second = await run.round(new Date(start + 60_000));
+		read();
+		assert.deepEqual(second.errors, []);
+		assert.deepEqual(sent(), before);
+		failing = false;
+		await run.round(new Date(start + 120_000));
+		read();
+		assert.deepEqual(delivered, ["disk"]);
+		assert.deepEqual(sent(), before);
+	} finally {
+		run.close();
+	}
+});
