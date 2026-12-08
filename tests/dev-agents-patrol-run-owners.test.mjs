@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { TAKEOVER_GRACE_MINUTES } from "../scripts/dev-agents/patrol.mjs";
+import {
+	checkTakeover,
+	splitTakeovers,
+	TAKEOVER_GRACE_MINUTES,
+} from "../scripts/dev-agents/patrol.mjs";
 import {
 	agentPull,
 	BANNED,
@@ -148,9 +152,10 @@ test("the owner of an Issue is shown with the state of its session", () => {
 			"06",
 		);
 		mkdirSync(sessions, { recursive: true });
+		// A thread that just ran a turn.
 		writeFileSync(
 			join(sessions, `rollout-2026-12-06T00-00-00-${OWNER}.jsonl`),
-			"{}\n",
+			`${JSON.stringify({ timestamp: new Date().toISOString(), type: "event_msg", payload: { type: "task_complete" } })}\n`,
 		);
 		run.state("own", "401", "--session", OWNER);
 		run.state("own", "402", "--session", GONE);
@@ -321,4 +326,88 @@ test("an Issue claimed in the last 30 minutes is left out of a takeover, and cla
 	} finally {
 		failing.close();
 	}
+});
+
+test("the heartbeat opens a listed takeover only after a fresh check, and a claim read without its comments confirms nothing", async () => {
+	const start = Date.now();
+	const minutes = (n) => new Date(start + n * 60_000);
+	const world = {
+		sessions: {
+			[GONE]: { mtimeMs: start - HOUR, archived: true },
+			[OWNER]: { mtimeMs: start },
+		},
+		issues: { 210: issue(GONE) },
+	};
+	const run = harness(world);
+	const waiting = () =>
+		JSON.parse(
+			readFileSync(join(run.dir, "patrol", "takeover-waiting.json"), "utf8"),
+		);
+	try {
+		run.state("own", "210", "--session", GONE);
+		await run.round(minutes(0));
+		await run.round(minutes(31));
+		assert.deepEqual(Object.keys(run.takeover()), [GONE]);
+		// Nothing changed: the heartbeat may open it, and the check reads
+		// the claim comments fresh.
+		const reads = [];
+		const read = run.github.issues;
+		run.github.issues = (numbers, options) => {
+			reads.push(options);
+			return read(numbers);
+		};
+		const open = await checkTakeover(GONE, {
+			dir: run.dir,
+			github: run.github,
+			now: minutes(32),
+		});
+		assert.equal(open.ok, true);
+		assert.deepEqual(reads, [{ fresh: true }]);
+		// The user's session takes #210 over after the request was listed:
+		// the check refuses it and sends it back to waiting.
+		const handoff = issue(GONE, OWNER);
+		handoff.comments[0].created_at = minutes(33).toISOString();
+		handoff.comments[0].updated_at = minutes(33).toISOString();
+		world.issues[210] = handoff;
+		const refused = await checkTakeover(GONE, {
+			dir: run.dir,
+			github: run.github,
+			now: minutes(34),
+		});
+		assert.equal(refused.ok, false);
+		assert.deepEqual(run.takeover(), {});
+		assert.deepEqual(Object.keys(waiting()), [GONE]);
+		// A failed read refuses too.
+		world.issues[210] = issue(GONE);
+		await run.round(minutes(70));
+		assert.deepEqual(Object.keys(run.takeover()), [GONE]);
+		run.github.issues = () => {
+			throw new Error("Issue 读取失败：timeout");
+		};
+		const failed = await checkTakeover(GONE, {
+			dir: run.dir,
+			github: run.github,
+			now: minutes(71),
+		});
+		assert.equal(failed.ok, false);
+		assert.match(failed.reason, /读取失败/);
+		assert.deepEqual(run.takeover(), {});
+	} finally {
+		run.close();
+	}
+	// An open state alone, without the Issue body and claim comments, does
+	// not confirm a request.
+	const listed = {
+		[GONE]: { listedAt: minutes(0).toISOString(), issues: [210] },
+	};
+	const partial = splitTakeovers(listed, minutes(40), {
+		owners: {},
+		claims: new Map([[210, { open: true, claim: null, complete: false }]]),
+	});
+	assert.deepEqual(Object.keys(partial.waiting), [GONE]);
+	const whole = splitTakeovers(listed, minutes(40), {
+		owners: {},
+		claims: new Map([[210, { open: true, claim: GONE, complete: true }]]),
+	});
+	assert.deepEqual(Object.keys(whole.ready), [GONE]);
 });

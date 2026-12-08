@@ -1157,6 +1157,7 @@ export function splitTakeovers(requests, now, recheck = null) {
 			return (
 				(local === undefined || local === session) &&
 				read?.open === true &&
+				read.complete === true &&
 				(!read.claim || read.claim === session) &&
 				!claimedRecently(Date.parse(read.claimedAt ?? ""), now)
 			);
@@ -1201,6 +1202,59 @@ export function markTakeover(
 		requests[session] = { ...request, dispatchedAt: utcNow(now), thread };
 		writeJson(path, requests);
 		return requests[session];
+	} finally {
+		release();
+	}
+}
+
+// checkTakeover() runs right before the heartbeat opens a thread for a
+// listed request: it reads the claims (without the comment cache) and the
+// local ownership of the request's Issues again. Only a request that still
+// gives every Issue to the lost session, with no claim in the last
+// TAKEOVER_GRACE_MINUTES, may be opened; otherwise, or when the read fails,
+// it goes back to takeover-waiting.json for the next patrol round.
+export async function checkTakeover(
+	session,
+	{ dir = stateDir(), github = null, now = new Date() } = {},
+) {
+	const release = acquireLock(dir);
+	if (!release) return { ok: false, reason: "巡检正在运行，稍后重试" };
+	try {
+		const path = join(dir, "patrol", "takeover.json");
+		const waitingPath = join(dir, "patrol", "takeover-waiting.json");
+		const requests = readJson(path, {});
+		const request = requests[session];
+		if (!request || request.completedAt || request.dispatchedAt)
+			return { ok: false, reason: `没有会话 ${session} 待开出的接替请求` };
+		let recheck = null;
+		let reason = "";
+		try {
+			github ??= await githubAdapter({ dir });
+			recheck = {
+				owners: readOwners({ dir }),
+				claims: issueClaims(github.issues(request.issues, { fresh: true })),
+			};
+		} catch (error) {
+			reason = `读取失败：${error instanceof Error ? error.message.split("\n")[0] : String(error)}`;
+		}
+		const { ready } = splitTakeovers(
+			{ [session]: { ...request, listedAt: utcNow(new Date(0)) } },
+			now,
+			recheck,
+		);
+		if (ready[session]) return { ok: true, issues: request.issues };
+		delete requests[session];
+		writeJson(path, requests);
+		writeJson(waitingPath, {
+			...readJson(waitingPath, {}),
+			[session]: request,
+		});
+		return {
+			ok: false,
+			reason:
+				reason ||
+				`${issueList(request.issues)} 已有新认领或负责关系变化，请求退回等待`,
+		};
 	} finally {
 		release();
 	}
@@ -1315,7 +1369,10 @@ export function openPulls(run = gh) {
 // whether each is open and, for an open Issue, its body, its author and its
 // §5.3 claim comments. gh exits non-zero when one number does not resolve but
 // still prints the rest, so that partial answer is used.
-export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
+export function readIssues(
+	numbers,
+	{ run = gh, dir = stateDir(), fresh = false } = {},
+) {
 	const valid = [...new Set(numbers.map(Number))].filter(
 		(number) => Number.isInteger(number) && number > 0,
 	);
@@ -1344,6 +1401,7 @@ export function readIssues(numbers, { run = gh, dir = stateDir() } = {}) {
 				comments: claimComments(item.number, item.comments.totalCount, {
 					run,
 					dir,
+					fresh,
 				}),
 			});
 		}
@@ -1399,9 +1457,11 @@ function issueBatch(numbers, run) {
 // and cached in the state directory. An edit that keeps the count is not seen
 // until the count changes; §5.3 ignores edited claims, and the Issue Gate
 // still checks them on every PR.
-function claimComments(number, count, { run, dir }) {
+// A fresh read (before a takeover is listed or opened) skips the cache: a
+// deleted comment and a new handoff keep the count unchanged.
+function claimComments(number, count, { run, dir, fresh = false }) {
 	const path = join(dir, "cache", `claims-${number}.json`);
-	const cached = readJson(path, null);
+	const cached = fresh ? null : readJson(path, null);
 	if (cached?.count === count) return cached.comments;
 	const pages = JSON.parse(
 		run([
@@ -1449,7 +1509,7 @@ export async function githubAdapter({ dir = stateDir() } = {}) {
 	return {
 		status: () => githubStatus(),
 		pulls: () => openPulls(),
-		issues: (numbers) => readIssues(numbers, { dir }),
+		issues: (numbers, options = {}) => readIssues(numbers, { dir, ...options }),
 		pullRequest: (number) => readPullRequest(REPOSITORY, number, { dir }),
 		deployStatus: (target) => queue.targetStatus(target),
 		// The merge commit of a merged PR, or null.
@@ -1538,7 +1598,10 @@ export function issueClaims(issues) {
 			const { current, claimedAt } = item.issue
 				? resolveIssueClaimDiagnostics(item.issue, item.comments)
 				: { current: null, claimedAt: null };
-			return [number, { open: item.open, claim: current, claimedAt }];
+			// Only a read with the Issue body and its claim comments settles the
+			// claim; an open state alone does not.
+			const complete = !!item.issue && Array.isArray(item.comments);
+			return [number, { open: item.open, claim: current, claimedAt, complete }];
 		}),
 	);
 }
@@ -1717,7 +1780,7 @@ export async function patrol({
 					try {
 						recheck = {
 							owners: readOwners({ dir }),
-							claims: issueClaims(github.issues(issues)),
+							claims: issueClaims(github.issues(issues, { fresh: true })),
 						};
 					} catch (error) {
 						outcome.errors.push(
@@ -1865,11 +1928,13 @@ export function formatReport(report) {
 }
 
 const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] [--notify '<shell 命令>'] [--targets production,p1] [--dry-run] [--json]
+       node scripts/dev-agents/patrol.mjs --takeover-check <原会话 ID>
        node scripts/dev-agents/patrol.mjs --takeover-done <原会话 ID> <接替对话 ID>
   --refresh  先把脚本所在的 checkout 快进到最新 main（仅当它干净且停在 detached HEAD），供下一轮使用。
   --wake     卡点解除后用 \`codex queue --resume\` 唤醒在等它的负责会话，每次解除只唤醒一次；\`CODEX_BIN\` 可指定 codex 路径。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
   --dry-run  只输出发现和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求。
+  --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 才开，否则请求退回等待。
   --takeover-done  记录已为 patrol/takeover.json 中的失效会话开出接替对话。`;
 
 export async function main(argv = process.argv.slice(2), out = console.log) {
@@ -1881,6 +1946,16 @@ export async function main(argv = process.argv.slice(2), out = console.log) {
 		const index = argv.indexOf(name);
 		return index >= 0 ? argv[index + 1] : undefined;
 	};
+	const check = argv.indexOf("--takeover-check");
+	if (check >= 0) {
+		const result = await checkTakeover(argv[check + 1]);
+		out(
+			result.ok
+				? `可以开出：会话 ${argv[check + 1]} 的接替请求（${issueList(result.issues)}）`
+				: `不开出：${result.reason}`,
+		);
+		return result.ok ? 0 : 1;
+	}
 	const done = argv.indexOf("--takeover-done");
 	if (done >= 0) {
 		const request = markTakeover(argv[done + 1], argv[done + 2]);

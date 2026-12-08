@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+	appendFileSync,
 	chmodSync,
 	mkdirSync,
 	mkdtempSync,
@@ -734,9 +735,12 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 				},
 			],
 		});
-		// The same comment count reuses the cached claim comments.
+		// The same comment count reuses the cached claim comments, except in a
+		// fresh read (a deleted comment and a new handoff keep the count).
 		readIssues([4666], { run, dir });
 		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 1);
+		readIssues([4666], { run, dir, fresh: true });
+		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 2);
 		assert.deepEqual(
 			[...readIssues([], { run: () => assert.fail("no call"), dir })],
 			[],
@@ -973,7 +977,20 @@ test("a session is active while its hooks renew its lease, and idle two hours af
 		// but its rollout was under a day old, so a new session deferred to it.
 		assert.equal(status(4425, now), "idle");
 		// Before any lease exists, a queued message that writes its rollout
-		// still leaves it idle: its last turn event is 12 hours old.
+		// still leaves it idle: its last turn event is 12 hours old, even when
+		// more than 1 MiB of queued records follow it.
+		const queued = JSON.stringify({
+			type: "response_item",
+			payload: { type: "message", text: "q".repeat(1000) },
+		});
+		appendFileSync(
+			rollout(OLD),
+			`${Array.from({ length: 1500 }, () => queued).join("\n")}\n`,
+		);
+		utimesSync(rollout(OLD), at(0), at(0));
+		assert.equal(status(4425, now), "idle");
+		// A rollout without any turn event gives no reliable time: idle.
+		writeFileSync(rollout(OLD), `${queued}\n`);
 		utimesSync(rollout(OLD), at(0), at(0));
 		assert.equal(status(4425, now), "idle");
 		// Notices do not renew its lease.

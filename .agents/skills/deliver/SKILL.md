@@ -56,10 +56,12 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    `负责会话：<本会话 ID>`；编辑前重新读取正文，只替换这一节，改完回读。
 2. 要接手的 Issue：本批每个子 Issue，以及用户授权接手的 Issue。用户点名的地图授权接手它的全部子项，用户在本会话直接执行
    `/deliver #N` 授权接手 #N；授权接手的 Issue 不在本批（例如卡住）时也在本步接手，只是本轮不派单，派单仍按第 2 步的分类。
-3. 每个要接手的 Issue 在派出 Agent 之前认领。当前认领会话或 `state.mjs owner <n>` 是另一会话时，按以下顺序：
-   1. `state.mjs notify <n> "<本会话 ID> 接手 #<n>，你停止推进它" --from <本会话 ID>`：此时 `state.mjs owner <n>` 仍指向原负责会话，
-      它能收到；原负责会话就是本会话或已不存在时跳过；
-   2. 按 §5.3 发交接评论（`Claimed-By-Session` 填本会话 ID，`Handoff-From` 填当前认领会话）；
+3. 每个要接手的 Issue 在派出 Agent 之前认领，按以下顺序：
+   1. 原负责会话是另一会话时先通知它。`state.mjs owner <n>` 指向它时直接
+      `state.mjs notify <n> "<本会话 ID> 接手 #<n>，你停止推进它" --from <本会话 ID>`；本地没有记录而 §5.3 当前认领是另一会话时，
+      先 `state.mjs own <n> --session <该会话>` 补上缓存（与巡检对账写入的相同），再通知。原负责会话就是本会话、已不存在，
+      或 Issue 没有任何认领时跳过；
+   2. §5.3 当前认领不是本会话时发交接评论：`Claimed-By-Session` 填本会话 ID，`Handoff-From` 填当前认领会话，没有认领时填 `none`；
    3. `state.mjs own <n> --session <本会话 ID>`；原负责会话已不在推进（第 2 步“他人在推进”不成立）或用户授权接手时加 `--force`。
 
 完成条件：回读确认每个要接手的 Issue 的交接评论满足 §5.3 生效条件，`state.mjs owner` 指向本会话。
