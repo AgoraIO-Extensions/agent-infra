@@ -10,6 +10,7 @@ import {
 	candidateReceiptName, readRecoveryCandidate, readRecoveryCandidateEvidence, recoveryAdoptionAttemptKey, recoveryAdoptionPreparationKey, recoveryNamespace, recoveryPublication,
 	type RecoveryQualificationIntent,
 } from "./isolated-recovery-candidate.ts";
+import { restoreInstalledChart } from "./installed-ack-chart.ts";
 import { verifyManagedReleaseObjects } from "./isolated-publication-drift.ts";
 import { renderedHash } from "./isolated-publication-assembly.ts";
 import { runRecoveryCatalogPhase } from "./isolated-recovery-release.ts";
@@ -169,11 +170,11 @@ export async function recoverOriginalCodex({
 	imageDigest: string;
 	approvedIntent?: RecoveryQualificationIntent;
 	activeImage: string;
-	previous: Inventory;
+	previous: Inventory & { digest: string };
 	get: Get;
 	kubectl: Parameters<typeof publishRuntimeInputs>[3];
-	helm: (dryRun: boolean, values: string, expectedHash?: string) => Resource | Promise<Resource>;
-	render: (values: string) => string;
+	helm: (dryRun: boolean, chart: string, values: string, expectedHash?: string) => Resource | Promise<Resource>;
+	render: (chart: string, values: string) => string;
 	preparationRun: PreparationRun;
 	reportPreparation: (proof: RecoveryPreparationProof) => void;
 	verifyPreparation: (proof: RecoveryPreparationProof) => Promise<void>;
@@ -200,10 +201,14 @@ export async function recoverOriginalCodex({
 		assert(planned?.state !== "attempted", "ACK_4405_ADOPTION_ALREADY_ATTEMPTED");
 		assert(planned?.state === "planned", "ACK_4405_ADOPTION_PLAN_REQUIRED");
 	}
+	const baselineReleaseStamp = stamp(previous.secret);
+	assert(/^sha256:[a-f0-9]{64}$/u.test(previous.digest) &&
+		baselineReleaseStamp.every(value => typeof value === "string" && value.length > 0), "ACK_4405_ADOPTION_BASELINE_INVALID");
 	const approvalContext = {
 		schemaVersion: 1, operation: request.candidateOperation, executorSource: request.executorSource,
 		baselineRevision, publicationId: request.publicationId, imageDigest, target,
-		baselineSha256: digest(previous.record.manifest), requestSha256: digest(JSON.stringify(request)),
+		baselineSha256: digest(previous.record.manifest), baselineReleaseSha256: previous.digest, baselineReleaseStamp,
+		requestSha256: digest(JSON.stringify(request)),
 		receiptUid: initialSlot.metadata.uid,
 	};
 	if (planned) {
@@ -218,8 +223,8 @@ export async function recoverOriginalCodex({
 	const frozen = readPreparation(initialSlot, request.candidateOperation);
 	const preparationKey = recoveryAdoptionPreparationKey(request.candidateOperation);
 	const preparationSha256 = frozen && digest(initialSlot.data[preparationKey]);
-	if (planned?.preparationSha256 !== undefined)
-		assert.equal(preparationSha256, planned.preparationSha256, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
+	if (planned)
+		assert(preparationSha256 && preparationSha256 === planned.preparationSha256, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
 	const freezing = operation === "plan" && !frozen;
 	const pinned = planned ?? frozen;
 	if (frozen) {
@@ -396,8 +401,10 @@ export async function recoverOriginalCodex({
 		return pvc;
 	};
 	assertValidity();
+	const chart = join(directory, "r30-chart");
+	restoreInstalledChart(previous.record.chart, chart, "ACK_4405_ADOPTION_STORED_CHART_INVALID");
 	if (freezing || (operation === "plan" && frozen)) {
-		const manifest = render(encoded);
+		const manifest = render(chart, encoded);
 		const configurationSecrets = configurationNames(checkManifest(manifest));
 		if (frozen) assert.deepEqual(configurationSecrets, frozen.configurationSecrets, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
 		else {
@@ -416,7 +423,7 @@ export async function recoverOriginalCodex({
 		publicationFile, targetFile: baseFiles.trustedTrialTarget, templateImages: baseFiles.templateImages,
 		assertExecutor: approved => assert.equal(approved, executorSource), readCandidate,
 	});
-	const prepared = await helm(true, encoded);
+	const prepared = await helm(true, chart, encoded);
 	assert(prepared.name === release && prepared.namespace === recoveryNamespace && prepared.version === baselineRevision + 1);
 	const proposed = checkManifest(prepared.manifest);
 	if (frozen) assert.deepEqual(configurationNames(proposed), frozen.configurationSecrets, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
@@ -452,7 +459,7 @@ export async function recoverOriginalCodex({
 	assertPredecessors();
 	readAdoptionCandidate();
 	afterWrite("helm");
-	await helm(false, encoded, manifestSha256);
+	await helm(false, chart, encoded, manifestSha256);
 	const installed = readRelease(baselineRevision + 1).record;
 	assert(installed.version === baselineRevision + 1 && installed.info.status === "deployed" &&
 		isDeepStrictEqual(installed.config, values) && renderedHash(installed.manifest) === manifestSha256);

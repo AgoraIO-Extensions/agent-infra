@@ -3,9 +3,11 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { gunzipSync } from "node:zlib";
 import { paseoTemplateBinding, paseoTemplateEvidence } from "./paseo-template.mjs";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
-import type { createPreflightAttemptStore, MeasurementTuple, PreflightAttempt, SubmissionIdentity } from "./preflight-attempts.ts";
+import type { createPreflightAttemptStore, MeasurementTuple, OriginalReservationSnapshot, PreflightAttempt, PreSubmitFailure, SubmissionIdentity } from "./preflight-attempts.ts";
 import { measurementTupleKey } from "./preflight-attempts.ts";
 import { preflightRuntimePodHash, protectedRuntimeAuthorization, templatePreflightExpectedReply } from "./production-template-measurement.ts";
 import { assertTemplateCapacityComputeInstance } from "./template-capacity-policy.ts";
@@ -40,12 +42,142 @@ export function requireOriginalPlan(reader: ReturnType<typeof previewArtifactRea
 		plan.preflightTool?.sourceSha === origin.tool.sourceSha && plan.preflightTool.treeSha === origin.tool.treeSha &&
 		plan.preflightTool.protocolVersion === origin.tool.protocolVersion &&
 		plan.preflightMeasurementKeys?.includes(measurementTupleKey(tuple)) && typeof plan.approval?.required === "boolean", unknown);
+	const jobs = plan.approval.required ? reader.json(`actions/runs/${id}/attempts/${origin.attempt}/jobs`).jobs : undefined;
 	if (plan.approval.required) {
 		assert(origin.approvalRef === `approval-${origin.run}-${origin.attempt}`, unknown);
-		const { jobs } = reader.json(`actions/runs/${id}/attempts/${origin.attempt}/jobs`);
 		assert(Array.isArray(jobs) && jobs.filter(job => job.name === "Approve").length === 1 &&
 			jobs.some(job => job.name === "Approve" && job.status === "completed" && job.conclusion === "success"), unknown);
 	} else assert(origin.approvalRef === null, unknown);
+	return { artifact, native, plan, jobs };
+}
+
+type ArtifactReader = ReturnType<typeof previewArtifactReader>;
+type ReadProtectedLog = (namespace: string, name: string) => string;
+
+// Only these frozen implementations establish the meaning of the historical progress line.
+// The private wrapper's fallback differs from the Node child's fixed code and production never retries the child.
+const closedSenderToolTree = "aeebd6d2b9dc2b91984434df1511e923c120bca9";
+const closedSenderHelmCommit = "308f5da104f4240bc0bcedad3ee5a579f18175e0";
+const fixedSenderFailure = "ACK_TEMPLATE_PREFLIGHT_FAILED";
+
+function originalApplyStep(jobs: unknown, run: number, attempt: number, source: string) {
+	assert(Array.isArray(jobs), unknown);
+	const jobResult = (name: string, conclusion: string) => {
+		const matches = jobs.filter(job => job.name === name);
+		assert(matches.length === 1, unknown);
+		const [job] = matches;
+		assert(Number.isSafeInteger(job.id) && job.id > 0 && job.run_id === run && job.run_attempt === attempt &&
+			job.head_sha === source && job.status === "completed" && job.conclusion === conclusion, unknown);
+		return job;
+	};
+	const plan = jobResult("Plan", "success");
+	const job = jobResult("Apply", "failure");
+	assert(Array.isArray(job.steps) && job.steps.every(step => step.status === "completed"), unknown);
+	const step = (name: string, conclusion: string) => {
+		const matches = job.steps.filter(item => item.name === name);
+		assert(matches.length === 1 && matches[0].conclusion === conclusion, unknown);
+		return matches[0];
+	};
+	const download = step("Download trusted executor code", "success");
+	const sending = step("Apply", "failure");
+	const upload = step("Upload apply receipt", "success");
+	const planStarted = Date.parse(plan.started_at);
+	const started = Date.parse(sending.started_at);
+	const ended = Date.parse(sending.completed_at);
+	assert(planStarted < Date.parse(plan.completed_at) && Date.parse(plan.completed_at) <= Date.parse(job.started_at) &&
+		Date.parse(job.started_at) <= Date.parse(download.completed_at) && Date.parse(download.completed_at) <= started &&
+		started < ended && ended <= Date.parse(upload.started_at) && Date.parse(upload.started_at) <= Date.parse(upload.completed_at) &&
+		Date.parse(upload.completed_at) <= Date.parse(job.completed_at), unknown);
+	return { id: job.id, planStarted, started, ended };
+}
+
+/** Read only the original protected sender; never use the absence of a receiver as termination evidence. */
+export function observeClosedOriginalSender(reader: ArtifactReader, readLog: ReadProtectedLog, tuple: MeasurementTuple,
+	attempt: PreflightAttempt, authorizationRevision: string, ledger: OriginalReservationSnapshot) {
+	const { origin } = attempt;
+	assert(!attempt.receiverProbe && !attempt.submission && !attempt.preSubmitFailure &&
+		origin.principalRef === "production-direct-oidc" && origin.authorizationRevision === authorizationRevision &&
+		tuple.purpose === "capacity-and-model" && ["codex", "claude", "opencode", "pi"].includes(tuple.templateId) &&
+		origin.tool?.treeSha === closedSenderToolTree, unknown);
+
+	const { artifact: originalPlan, native, plan, jobs } = requireOriginalPlan(reader, tuple, attempt);
+	const id = Number(origin.run);
+	const runAttempt = Number(origin.attempt);
+	assert(native.status === "completed" && native.conclusion === "failure" &&
+		native.path?.split("@")[0] === ".github/workflows/deploy-production.yml" &&
+		native.repository?.id === originalPlan.run.repository_id && native.head_repository?.id === native.repository.id &&
+		native.repository.full_name === "AgoraIO-Extensions/agent-infra" && native.head_repository.full_name === native.repository.full_name, unknown);
+	const commit = reader.json(`git/commits/${origin.tool.sourceSha}`);
+	assert(commit?.sha === origin.tool.sourceSha && commit.tree?.sha === origin.tool.treeSha, unknown);
+	const step = originalApplyStep(jobs ?? reader.json(`actions/runs/${id}/attempts/${runAttempt}/jobs`).jobs,
+		id, runAttempt, origin.tool.sourceSha);
+	// The protected Plan reads this installation's ledger. A replayed snapshot cannot
+	// supply the server-assigned creation time of the Secret that existed at that Plan.
+	assert(ledger.createdAt < step.planStarted, unknown);
+	const applyArtifact = reader.readVerified(id, `deploy-apply-receipt-${origin.attempt}`, "deploy-receipt.json");
+	assert(applyArtifact?.run?.id === id && applyArtifact.run.head_sha === origin.tool.sourceSha &&
+		applyArtifact.run.head_branch === "main" && applyArtifact.run.repository_id === originalPlan.run.repository_id &&
+		applyArtifact.run.head_repository_id === originalPlan.run.repository_id && applyArtifact.id !== originalPlan.id, unknown);
+
+	const apply = JSON.parse(applyArtifact.text);
+	const keys = plan.preflightMeasurementKeys;
+	assert(plan.helmCommit === closedSenderHelmCommit && plan.preflight === "required" &&
+		!plan.preflightReconcileOnly && /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(plan.version) &&
+		Number.isSafeInteger(plan.publication?.runId) && plan.publication.runId > 0 &&
+		Number.isSafeInteger(plan.publication?.attempt) && plan.publication.attempt > 0 && Array.isArray(keys) && new Set(keys).size === keys.length &&
+		keys.every(key => typeof key === "string" && /^[a-f0-9]{64}$/u.test(key)) &&
+		apply.schemaVersion === 1 && apply.kind === "agent-infra-production-deploy" && apply.phase === "apply" &&
+		apply.command === "deploy" && apply.passed === false && apply.preflight === "required" &&
+		apply.error === "DEPLOY_STEP_FAILED: template preflight failed; see the command output Secret" &&
+		Number.isSafeInteger(plan.revisionBefore) && plan.revisionBefore >= 0 && apply.revisionAfter === plan.revisionBefore &&
+		(["version", "run", "helmCommit", "sourceSha", "publication", "revisionBefore", "preflightTool", "preflightMeasurementKeys"] as const)
+			.every(key => isDeepStrictEqual(plan[key], apply[key])), unknown);
+	assert(Array.isArray(plan.approval.reasons) && plan.approval.required === (plan.approval.reasons.length > 0) &&
+		apply.approval?.approved === plan.approval.required && Array.isArray(apply.approval.reasons) &&
+		apply.approval.required === (apply.approval.reasons.length > 0) &&
+		apply.approval.reasons.every(reason => plan.approval.reasons.includes(reason)), unknown);
+	assert(Array.isArray(apply.steps) && apply.steps.length >= 2 &&
+		apply.steps.slice(0, -1).every(item => item.name === "gate" && item.exitCode === 0) &&
+		apply.steps.at(-1).name === "template preflight" && apply.steps.at(-1).exitCode === 2, unknown);
+
+	const name = `deploy-log-${origin.run}-${origin.attempt}-apply`;
+	const namespace = apply.logNamespace;
+	assert(apply.log === name && ["agent-infra-deploy-logs", "agent-infra-deployer"].includes(namespace), unknown);
+	const log = JSON.parse(readLog(namespace, name));
+	const metadata = log.metadata;
+	const created = Date.parse(metadata?.creationTimestamp);
+	const fields = metadata?.managedFields;
+	assert(log.kind === "Secret" && log.type === "Opaque" && metadata?.name === name && metadata.namespace === namespace &&
+		typeof metadata.uid === "string" && identifier.test(metadata.uid) && metadata.labels?.["agent-infra.agora.io/deploy-log"] === "true" &&
+		created >= step.started && created <= step.ended && Array.isArray(fields) &&
+		typeof log.data?.["output.log.gz"] === "string", unknown);
+	// The exact native attempt and its receipt identify the producer. Field ownership can exclude
+	// an output replacement recorded after that attempt but does not identify an actor on its own.
+	const writers = fields.filter(field => Object.hasOwn(field.fieldsV1?.["f:data"] ?? {}, "f:output.log.gz"));
+	assert(writers.length === 1 && writers[0].manager === "deploy-executor" && writers[0].operation === "Apply" &&
+		writers[0].fieldsType === "FieldsV1" && Date.parse(writers[0].time) >= created && Date.parse(writers[0].time) <= step.ended, unknown);
+	const bytes = gunzipSync(Buffer.from(log.data["output.log.gz"], "base64"), { maxOutputLength: 64 * 1024 * 1024 });
+	const sections = bytes.toString("utf8").split("\n$ deploy.sh prod preflight\n");
+	assert(sections.length === 2, unknown);
+	const output = sections[1]!;
+	const prefix = tuple.imageDigest.slice(7, 19);
+	const lines = output.split("\n");
+	const results = lines.filter(line => line.startsWith(`${tuple.templateId} ${prefix} attempt `));
+	const [result] = results;
+	const closed = result?.match(/^[a-z]+ [a-f0-9]{12} attempt 1: failed \(([A-Z0-9_]+)\) in [0-9]+s$/u);
+	assert(results.length === 1 && closed?.[1] === fixedSenderFailure &&
+		lines.slice(lines.indexOf(result!) + 1).some(line => line.startsWith(`template-preflight: ${tuple.templateId} preflight failed; see `)), unknown);
+	return {
+		failure: {
+			authorityRef: "protected-sender-closed",
+			evidenceSha256: createHash("sha256").update(JSON.stringify([measurementTupleKey(tuple), attempt.reservationRef,
+				ledger.uid, ledger.createdAt, origin, originalPlan.id, originalPlan.digest,
+				applyArtifact.id, applyArtifact.digest, step.id, metadata.uid,
+				createHash("sha256").update(bytes).digest("hex")])).digest("hex"),
+		},
+		log: { namespace, name, uid: metadata.uid as string },
+	};
+
 }
 
 type Run = (args: string[], input?: string) => string;
@@ -290,6 +422,7 @@ export async function reconcileProductionPreflightBatch(input: {
 	phase: "plan" | "apply"; reconcileOnly?: boolean; appDirectory: string; tuples: MeasurementTuple[];
 	store: ReturnType<typeof createPreflightAttemptStore>;
 	read: (tuple: MeasurementTuple, attempt: PreflightAttempt, retire: boolean) => Readback;
+	readClosedSender?: (tuple: MeasurementTuple, attempt: PreflightAttempt, ledger: OriginalReservationSnapshot) => PreSubmitFailure | undefined;
 	checkCutover: (unverified: MeasurementTuple[]) => Promise<boolean>;
 }): Promise<BatchResult> {
 	const { phase, tuples, store } = input;
@@ -297,11 +430,28 @@ export async function reconcileProductionPreflightBatch(input: {
 	let unresolved: BatchResult | undefined;
 	let canRecover = false;
 	// Decode and validate the whole protected snapshot before reading any original Runtime.
-	for (const { tuple, record } of await store.readBatch(tuples)) {
+	for (const { tuple, record, ledgerUid } of await store.readBatch(tuples)) {
 		if (record.status === "legacy-unverified") unverified.push(tuple);
 		if (record.status === "legacy-unknown") unresolved ??= phase === "plan" ? "original-unknown" : "legacy-unconfirmed";
 		if (record.status !== "existing") continue;
 		const { attempt } = record;
+		if (input.readClosedSender && !attempt.submission && !attempt.receiverProbe && !attempt.preSubmitFailure) {
+			const cursor = await store.readOriginalReservation(tuple, attempt, ledgerUid);
+			const failure = cursor && input.readClosedSender(tuple, attempt, cursor);
+			if (!cursor || !failure) {
+				unresolved ??= "original-unknown";
+			} else if (phase === "plan") {
+				canRecover = true;
+			} else {
+				try {
+					await store.recordPreSubmitFailure(tuple, attempt.reservationRef, failure, { ...cursor, attempt });
+				} catch {
+					// The CAS already read back the result. Drift or an unreadable record cannot grant a retry.
+					unresolved ??= "original-unknown";
+				}
+			}
+			continue;
+		}
 		const read = (original: PreflightAttempt, retire: boolean) => input.read(tuple, original, retire);
 		if (phase === "plan") {
 			const action = originalAction(attempt, read, phase);
