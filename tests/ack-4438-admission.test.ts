@@ -1,49 +1,69 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import test from "node:test";
-import { writerIdentity } from "../deploy/ack/external-service-acceptance/bootstrap.ts";
+import test, { type TestContext } from "node:test";
+import { setTimeout } from "node:timers/promises";
+import {
+	bootstrapObjects,
+	namespaceBindingLabel,
+	policyName,
+	writerIdentity,
+} from "../deploy/ack/external-service-acceptance/bootstrap.ts";
+import { deploymentPolicyPatch } from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
 import {
 	type Declaration,
 	declaredObjects,
+	namespace,
 } from "../deploy/ack/external-service-acceptance/objects.ts";
 
 // The isolated API Server fixture installs generated admission and RBAC
 // under this synthetic identity. All requests against it are server dry-runs.
 // biome-ignore lint/suspicious/noUndeclaredEnvVars: Standalone Node test, outside Turborepo tasks.
 const apiServer = process.env.ACK_4438_TEST_APISERVER;
+// biome-ignore lint/suspicious/noUndeclaredEnvVars: Standalone Node test, outside Turborepo tasks.
+const kubeconfig = process.env.ACK_4438_TEST_KUBECONFIG;
+// biome-ignore lint/suspicious/noUndeclaredEnvVars: Standalone Node test, outside Turborepo tasks.
+const originalBootstrap = process.env.ACK_4438_TEST_ORIGINAL_BOOTSTRAP;
+const writer = writerIdentity("10", "20");
 
 type PodSpec = {
 	readinessGates?: { conditionType: string }[];
 	containers: [
 		{
+			resources?: {
+				limits?: Record<string, string>;
+				requests?: Record<string, string>;
+			};
 			securityContext: { appArmorProfile?: { type: string } };
 		},
 	];
 	volumes: [{ configMap: { items: [{ mode?: number }] } }];
 };
 
-function dryRun(manifest: Declaration) {
-	assert.match(apiServer ?? "", /^https:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/u);
+function kubectl(connection: string[], args: string[], input?: unknown) {
 	const result = spawnSync(
 		"kubectl",
-		[
-			"--kubeconfig=/dev/null",
-			`--server=${apiServer}`,
-			"--insecure-skip-tls-verify",
-			"--token=offline-fixture-auth",
-			`--as=${writerIdentity("10", "20")}`,
-			"--request-timeout=10s",
-			"create",
-			"--dry-run=server",
-			"-f",
-			"-",
-			"-o",
-			"json",
-		],
-		{ encoding: "utf8", input: JSON.stringify(manifest), timeout: 15_000 },
+		[...connection, "--request-timeout=10s", ...args],
+		{
+			encoding: "utf8",
+			input: input === undefined ? undefined : JSON.stringify(input),
+			timeout: 15_000,
+		},
 	);
 	assert.ifError(result.error);
 	return result;
+}
+
+function dryRun(connection: string[], manifest: Declaration) {
+	return kubectl(
+		connection,
+		[`--as=${writer}`, "create", "--dry-run=server", "-f", "-", "-o", "json"],
+		manifest,
+	);
+}
+
+function resultJson<T>(result: ReturnType<typeof kubectl>): T {
+	assert.equal(result.status, 0, result.stderr);
+	return JSON.parse(result.stdout);
 }
 
 test("the receiver API admits the reviewed declarations and rejects extra execution fields", {
@@ -51,10 +71,17 @@ test("the receiver API admits the reviewed declarations and rejects extra execut
 		? false
 		: "requires the isolated Kubernetes API Server fixture",
 }, async (t) => {
+	assert.match(apiServer ?? "", /^https:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/u);
+	const connection = [
+		"--kubeconfig=/dev/null",
+		`--server=${apiServer}`,
+		"--insecure-skip-tls-verify",
+		"--token=offline-fixture-auth",
+	];
 	const { objects } = declaredObjects();
 	assert.equal(objects.length, 9);
 	for (const object of objects) {
-		const reviewed = dryRun(object);
+		const reviewed = dryRun(connection, object);
 		assert.equal(
 			reviewed.status,
 			0,
@@ -62,7 +89,17 @@ test("the receiver API admits the reviewed declarations and rejects extra execut
 		);
 	}
 
-	const deployments = objects.filter((object) => object.kind === "Deployment");
+	await checkDeploymentVariants(t, connection, false);
+});
+
+async function checkDeploymentVariants(
+	t: TestContext,
+	connection: string[],
+	checkResources: boolean,
+) {
+	const deployments = declaredObjects().objects.filter(
+		(object) => object.kind === "Deployment",
+	);
 	assert.equal(deployments.length, 2);
 	const variants: Record<string, (pod: PodSpec) => void> = {
 		"explicit default container AppArmor": (pod) => {
@@ -77,13 +114,56 @@ test("the receiver API admits the reviewed declarations and rejects extra execut
 			pod.volumes[0].configMap.items[0].mode = 0o644;
 		},
 	};
+	if (checkResources) {
+		Object.assign(variants, {
+			"missing resources": (pod: PodSpec) => {
+				delete pod.containers[0].resources;
+			},
+			"missing limits": (pod: PodSpec) => {
+				delete pod.containers[0].resources?.limits;
+			},
+			"missing requests": (pod: PodSpec) => {
+				delete pod.containers[0].resources?.requests;
+			},
+			"incorrect CPU limit": (pod: PodSpec) => {
+				const values = pod.containers[0].resources?.limits;
+				assert.ok(values);
+				values.cpu = "300m";
+			},
+			"incorrect memory limit": (pod: PodSpec) => {
+				const values = pod.containers[0].resources?.limits;
+				assert.ok(values);
+				values.memory = "256Mi";
+			},
+			"incorrect CPU request": (pod: PodSpec) => {
+				const values = pod.containers[0].resources?.requests;
+				assert.ok(values);
+				values.cpu = "110m";
+			},
+			"incorrect memory request": (pod: PodSpec) => {
+				const values = pod.containers[0].resources?.requests;
+				assert.ok(values);
+				values.memory = "65Mi";
+			},
+			"additional requested resource": (pod: PodSpec) => {
+				const values = pod.containers[0].resources?.requests;
+				assert.ok(values);
+				values["ephemeral-storage"] = "10Mi";
+			},
+			"additional resource limit": (pod: PodSpec) => {
+				const values = pod.containers[0].resources?.limits;
+				assert.ok(values);
+				values["ephemeral-storage"] = "10Mi";
+			},
+		});
+	}
 	for (const deployment of deployments) {
 		for (const [name, mutate] of Object.entries(variants)) {
 			await t.test(`${deployment.metadata.name} rejects ${name}`, () => {
 				const variant = structuredClone(deployment);
 				const { template } = variant.spec as { template: { spec: PodSpec } };
 				mutate(template.spec);
-				const refused = dryRun(variant);
+				const refused = dryRun(connection, variant);
 				assert.equal(refused.status, 1, refused.stderr);
 				assert.match(
 					refused.stderr,
@@ -92,4 +172,221 @@ test("the receiver API admits the reviewed declarations and rejects extra execut
 			});
 		}
 	}
+}
+
+type StoredPolicy = {
+	metadata: { uid: string; resourceVersion: string; generation: number };
+	spec: unknown;
+	status?: {
+		observedGeneration?: number;
+		typeChecking?: {
+			expressionWarnings?: { fieldRef: string; warning: string }[];
+		};
+	};
+};
+
+async function observedPolicy(connection: string[], written: StoredPolicy) {
+	const end = Date.now() + 60_000;
+	do {
+		const live = resultJson<StoredPolicy>(
+			kubectl(connection, [
+				"get",
+				"validatingadmissionpolicy",
+				policyName("Deployment"),
+				"-o",
+				"json",
+			]),
+		);
+		assert.equal(live.metadata.uid, written.metadata.uid);
+		assert.equal(live.metadata.generation, written.metadata.generation);
+		if (
+			live.status?.observedGeneration === written.metadata.generation &&
+			live.status.typeChecking
+		) {
+			return live;
+		}
+		await setTimeout(250);
+	} while (Date.now() < end);
+	assert.fail(
+		`Policy generation ${written.metadata.generation} was not type-checked`,
+	);
+}
+
+test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enforces the fixed A/B declarations", {
+	skip: kubeconfig ? false : "requires the hosted isolated Kubernetes fixture",
+}, async (t) => {
+	assert.ok(kubeconfig && originalBootstrap);
+	const connection = [
+		`--kubeconfig=${kubeconfig}`,
+		"--context=kind-ack-4438-admission",
+	];
+	const server = kubectl(connection, [
+		"config",
+		"view",
+		"--minify",
+		"-o",
+		"jsonpath={.clusters[0].cluster.server}",
+	]);
+	assert.equal(server.status, 0, server.stderr);
+	assert.match(server.stdout, /^https:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/u);
+	const version = resultJson<{ serverVersion: { gitVersion: string } }>(
+		kubectl(connection, ["version", "-o", "json"]),
+	);
+	assert.equal(version.serverVersion.gitVersion, "v1.36.1");
+
+	const createdNamespace = resultJson<{
+		metadata: { uid: string; resourceVersion: string };
+	}>(kubectl(connection, ["create", "namespace", namespace, "-o", "json"]));
+	const namespaceUid = createdNamespace.metadata.uid;
+	assert.equal(
+		kubectl(connection, [
+			"label",
+			"namespace",
+			namespace,
+			`${namespaceBindingLabel}=${namespaceUid}`,
+			`--resource-version=${createdNamespace.metadata.resourceVersion}`,
+		]).status,
+		0,
+	);
+
+	const legacy = spawnSync(
+		process.execPath,
+		[originalBootstrap, namespaceUid, "10", "20"],
+		{ encoding: "utf8" },
+	);
+	assert.ifError(legacy.error);
+	const original = resultJson<{ items: ReturnType<typeof bootstrapObjects> }>(
+		legacy,
+	);
+	const name = policyName("Deployment");
+	const create = (manifest: object) =>
+		resultJson<StoredPolicy>(
+			kubectl(connection, ["create", "-f", "-", "-o", "json"], manifest),
+		);
+	const originalPolicy = original.items.find(
+		(object) =>
+			object.kind === "ValidatingAdmissionPolicy" &&
+			object.metadata.name === name,
+	);
+	assert.ok(originalPolicy);
+	const legacyWrite = create(originalPolicy);
+	assert.equal(legacyWrite.metadata.generation, 1);
+	assert.notEqual(
+		legacyWrite.status?.observedGeneration,
+		legacyWrite.metadata.generation,
+	);
+	const old = await observedPolicy(connection, legacyWrite);
+	const warnings = old.status?.typeChecking?.expressionWarnings ?? [];
+	assert.deepEqual(
+		warnings.map(({ fieldRef }) => fieldRef),
+		["spec.validations[3].expression", "spec.validations[4].expression"],
+	);
+	for (const { warning } of warnings) {
+		assert.match(warning, /apps\/v1, Kind=Deployment/u);
+		assert.match(warning, /undefined field 'requests'/u);
+		assert.match(warning, /undefined field 'limits'/u);
+	}
+	console.log(
+		"Original observed generation 1 reproduced the two Deployment CEL warnings",
+	);
+
+	const items = bootstrapObjects(namespaceUid, writer);
+	const desired = items.find(
+		(object) =>
+			object.kind === "ValidatingAdmissionPolicy" &&
+			object.metadata.name === name,
+	);
+	assert.ok(desired && "spec" in desired);
+	assert.equal(desired.spec.failurePolicy, "Fail");
+	const patch = (uid: string, rv: string) =>
+		kubectl(connection, [
+			"patch",
+			"validatingadmissionpolicy",
+			name,
+			"--type=json",
+			`--patch=${JSON.stringify(deploymentPolicyPatch(uid, rv, desired.spec))}`,
+			"-o",
+			"json",
+		]);
+	const stale = patch(old.metadata.uid, legacyWrite.metadata.resourceVersion);
+	assert.equal(stale.status, 1, stale.stderr);
+	assert.match(
+		stale.stderr,
+		/testing value \/metadata\/resourceVersion failed/u,
+	);
+	const wrongUid = patch(
+		"00000000-0000-0000-0000-000000000001",
+		old.metadata.resourceVersion,
+	);
+	assert.equal(wrongUid.status, 1, wrongUid.stderr);
+	assert.match(wrongUid.stderr, /testing value \/metadata\/uid failed/u);
+	const replaced = resultJson<StoredPolicy>(
+		patch(old.metadata.uid, old.metadata.resourceVersion),
+	);
+	assert.equal(replaced.metadata.uid, old.metadata.uid);
+	assert.equal(replaced.metadata.generation, old.metadata.generation + 1);
+	const checked = await observedPolicy(connection, replaced);
+	assert.deepEqual(checked.status?.typeChecking?.expressionWarnings ?? [], []);
+	console.log(
+		"Repaired observed generation 2 has zero Deployment CEL warnings",
+	);
+
+	const binding = items.find(
+		(object) =>
+			object.kind === "ValidatingAdmissionPolicyBinding" &&
+			object.metadata.name === name,
+	);
+	assert.ok(binding && "spec" in binding);
+	assert.deepEqual(binding.spec.validationActions, ["Deny"]);
+	create(binding);
+	for (const object of items.filter(
+		(object) => object.kind === "Role" || object.kind === "RoleBinding",
+	)) {
+		if (
+			"namespace" in object.metadata &&
+			object.metadata.namespace === namespace
+		)
+			create(object);
+	}
+	const deployments = declaredObjects().objects.filter(
+		(object) => object.kind === "Deployment",
+	);
+	// The binding informer is asynchronous. Observe its exact denial before the A/B probes.
+	const wrongName = structuredClone(deployments[0]);
+	wrongName.metadata.name = "unknown-receiver";
+	const end = Date.now() + 30_000;
+	while (true) {
+		const refused = dryRun(connection, wrongName);
+		if (
+			refused.status === 1 &&
+			/Receiver name is outside the fixed installation/u.test(refused.stderr)
+		)
+			break;
+		assert.ok(Date.now() < end, refused.stderr);
+		await setTimeout(250);
+	}
+	for (const manifest of deployments) {
+		const reviewed = dryRun(connection, manifest);
+		assert.equal(
+			reviewed.status,
+			0,
+			`${manifest.metadata.name}: ${reviewed.stderr}`,
+		);
+	}
+	await checkDeploymentVariants(t, connection, true);
+
+	const namespaceRelabel = kubectl(connection, [
+		"label",
+		"namespace",
+		namespace,
+		`${namespaceBindingLabel}=wrong-uid`,
+		"--overwrite",
+	]);
+	assert.equal(namespaceRelabel.status, 0, namespaceRelabel.stderr);
+	const refused = dryRun(connection, deployments[0]);
+	assert.equal(refused.status, 1, refused.stderr);
+	assert.match(
+		refused.stderr,
+		/Receiver namespace UID does not match the installation/u,
+	);
 });
