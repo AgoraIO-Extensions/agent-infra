@@ -2,12 +2,30 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";
-import { createServer, request as httpRequest } from "node:http";
+import { createServer, type IncomingMessage, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { join } from "node:path";
 import { MaintenanceError } from "./isolated-maintenance-target.ts";
 
 const discovery = /^\/(?:version|openapi\/v2|openapi\/v3(?:\/(?:api|apis\/[a-z\d.-]+)\/v[\da-z]+)?|api(?:\/v[\da-z]+)?|apis(?:\/[a-z\d.-]+\/v[\da-z]+)?)$/u;
+
+async function exactSecretNotFound(response: IncomingMessage, name: string) {
+	const invalid = new Error("Expected a Kubernetes Status for the named configuration Secret");
+	if (response.headers["content-type"]?.split(";")[0] !== "application/json") throw invalid;
+	const chunks: Buffer[] = [];
+	let size = 0;
+	for await (const chunk of response) {
+		size += chunk.length;
+		if (size > 64 * 1024) throw invalid;
+		chunks.push(chunk);
+	}
+	const body = Buffer.concat(chunks);
+	const status = JSON.parse(body.toString("utf8"));
+	if (status?.apiVersion !== "v1" || status.kind !== "Status" || status.status !== "Failure" ||
+		status.reason !== "NotFound" || status.code !== 404 || status.details?.kind !== "secrets" ||
+		status.details.name !== name || (status.details.group !== undefined && status.details.group !== "")) throw invalid;
+	return body;
+}
 
 /** Run Helm's Secret driver against the checked r30 snapshot and live, bounded API reads. */
 export async function planOriginalRecoveryUpgrade({
@@ -36,6 +54,10 @@ export async function planOriginalRecoveryUpgrade({
 	let rejected = false;
 	const server = createServer((incoming, outgoing) => {
 		const deny = (code: number) => {
+			if (outgoing.destroyed || outgoing.headersSent) {
+				outgoing.destroy();
+				return;
+			}
 			outgoing.writeHead(code, { "content-type": "application/json" });
 			outgoing.end(JSON.stringify({ apiVersion: "v1", kind: "Status", status: "Failure", reason: "Forbidden", code }));
 		};
@@ -77,8 +99,23 @@ export async function planOriginalRecoveryUpgrade({
 			signal: AbortSignal.timeout(30_000),
 		}, response => {
 			const status = response.statusCode ?? 502;
-			const accepted = status === 200 || (configuration && status === 404);
-			if (!accepted) rejected = true;
+			if (configuration && status === 404) {
+				// Helm's client also treats unstructured HTTP 404 responses as NotFound.
+				void exactSecretNotFound(response, path.slice(collection.length + 1)).then(body => {
+					if (outgoing.destroyed || outgoing.headersSent) {
+						rejected = true;
+						return;
+					}
+					checkedConfigurations.add(path);
+					outgoing.writeHead(404, { "content-type": "application/json" });
+					outgoing.end(body);
+				}, () => {
+					rejected = true;
+					deny(502);
+				});
+				return;
+			}
+			if (status !== 200) rejected = true;
 			else if (configuration) checkedConfigurations.add(path);
 			response.on("error", () => {
 				rejected = true;
@@ -112,7 +149,8 @@ export async function planOriginalRecoveryUpgrade({
 			const child = execFile(helm, [
 				"upgrade", release, chart, "--namespace", namespace, "--kubeconfig", kubeconfig,
 				"--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json", "--dry-run=server",
-			], { env: { ...env, HELM_DRIVER: "secret" }, timeout: 90_000, maxBuffer: 32 * 1024 * 1024 }, (error, result) => {
+			], { env: { ...env, HELM_DRIVER: "secret", KUBECACHEDIR: join(directory, "helm-discovery") },
+				timeout: 90_000, maxBuffer: 32 * 1024 * 1024 }, (error, result) => {
 				if (error) reject(failed);
 				else resolve(result);
 			});
