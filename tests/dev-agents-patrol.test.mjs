@@ -32,6 +32,7 @@ import {
 	githubStatus,
 	launchdCodexCliPath,
 	markTakeover,
+	openPulls,
 	readIssues,
 	roundReads,
 	supersededBy,
@@ -2339,4 +2340,119 @@ test("a takeover request that was never opened leaves no history behind", () => 
 	});
 	assert.deepEqual(again.findings, []);
 	assert.ok(again.requests[LOST].listedAt);
+});
+
+// #5376 AC-4: the open PR list reads, in its one request, whether the head's
+// required checks passed and whether the head has a review conclusion.
+test("the open PR list reads the head's required checks and review conclusion", () => {
+	const head = "c".repeat(40);
+	const check = (name, conclusion) => ({
+		__typename: "CheckRun",
+		name,
+		status: "COMPLETED",
+		conclusion,
+		startedAt: "2026-12-08T10:00:00Z",
+		checkSuite: {
+			workflowRun: {
+				databaseId: 1,
+				createdAt: "2026-12-08T10:00:00Z",
+				workflow: { id: "W" },
+			},
+		},
+	});
+	const node = (number, fields = {}) => ({
+		number,
+		title: `PR ${number}`,
+		url: `https://example.test/${number}`,
+		isDraft: false,
+		updatedAt: "2026-12-08T10:00:00Z",
+		mergeable: "MERGEABLE",
+		mergeStateStatus: "CLEAN",
+		baseRefName: "main",
+		body: "",
+		headRefOid: head,
+		isCrossRepository: false,
+		labels: { nodes: [] },
+		headRef: { compare: { aheadBy: 0 } },
+		comments: { nodes: [] },
+		reviews: { nodes: [] },
+		commits: {
+			nodes: [
+				{
+					commit: {
+						statusCheckRollup: {
+							contexts: {
+								nodes: [check("PR Gate", "SUCCESS"), check("Extra", "FAILURE")],
+							},
+						},
+					},
+				},
+			],
+		},
+		...fields,
+	});
+	const rollup = (nodes) => ({
+		nodes: [{ commit: { statusCheckRollup: { contexts: { nodes } } } }],
+	});
+	const answer = {
+		data: {
+			repository: {
+				branchProtectionRules: {
+					nodes: [
+						{ pattern: "main", requiredStatusCheckContexts: ["PR Gate"] },
+					],
+				},
+				pullRequests: {
+					nodes: [
+						node(1),
+						node(2, { commits: rollup([check("PR Gate", "FAILURE")]) }),
+						node(3, { commits: rollup([]) }),
+						node(4, {
+							reviews: {
+								nodes: [
+									{
+										author: { login: "github-actions" },
+										commit: { oid: head },
+									},
+								],
+							},
+							comments: {
+								nodes: [{ author: { login: "github-actions" }, body: head }],
+							},
+						}),
+						node(5, {
+							reviews: {
+								nodes: [
+									{ author: { login: "reviewer" }, commit: { oid: head } },
+								],
+							},
+						}),
+						node(6, {
+							comments: {
+								nodes: [
+									{ author: { login: "reviewer" }, body: `受评提交 ${head}` },
+								],
+							},
+						}),
+					],
+				},
+			},
+		},
+	};
+	const { pulls } = openPulls(() => JSON.stringify(answer));
+	assert.deepEqual(
+		pulls.map((pull) => [pull.number, pull.requiredChecks, pull.headReviewed]),
+		[
+			// A failing check that is not required does not count.
+			[1, "passed", false],
+			[2, "failed", false],
+			[3, "pending", false],
+			// PR-Agent's review and comments are not the independent review.
+			[4, "passed", false],
+			[5, "passed", true],
+			[6, "passed", true],
+		],
+	);
+	assert.equal(pulls[0].headSha, head);
+	assert.equal(pulls[0].crossRepository, false);
 });

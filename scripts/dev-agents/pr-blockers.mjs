@@ -107,6 +107,28 @@ export function latestChecks(contexts) {
 // A PR may fall this many commits behind its base before it has to merge it.
 export const MAX_BEHIND = 20;
 
+// requiredCheckState() is how the required checks of a PR's head commit stand
+// under the branch protection of its base: "passed" when each has a passing
+// result, "failed" when one has failed, "pending" while one is running or has
+// not reported, and "none" when the base requires no check.
+export function requiredCheckState(rules, base, contexts) {
+	const required = [
+		...new Set(protectionFor(rules, base)?.requiredStatusCheckContexts ?? []),
+	];
+	if (required.length === 0) return "none";
+	const checks = new Map(
+		latestChecks(contexts).map((check) => [check.name, check]),
+	);
+	const results = required.map((name) => checks.get(name));
+	if (results.some((check) => check?.completed && FAILED.has(check.conclusion)))
+		return "failed";
+	return results.every(
+		(check) => check?.completed && PASSED.has(check.conclusion),
+	)
+		? "passed"
+		: "pending";
+}
+
 // The kinds branchBlockers() reports.
 export const BRANCH_KINDS = new Set([
 	"draft",

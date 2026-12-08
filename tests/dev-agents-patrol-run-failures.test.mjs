@@ -29,6 +29,7 @@ const FAILURES = {
 	status: () => ({ error: "network", detail: "injected" }),
 	queue: () => "codex queue 退出码 1：injected",
 	objective: async () => null,
+	inQueue: () => null,
 };
 
 // A world with something for every kind of finding and wake-up: a person's
@@ -59,6 +60,14 @@ function world() {
 			agentPull(90, 901, {
 				mergeable: "CONFLICTING",
 				mergeStateStatus: "DIRTY",
+			}),
+			// Checks passed with no review of the head: its owner is told and
+			// woken; round 2 pushes a new head, which is told again.
+			agentPull(93, 901, {
+				mergeStateStatus: "CLEAN",
+				requiredChecks: "passed",
+				headSha: "c".repeat(40),
+				headReviewed: false,
 			}),
 		],
 		prs: {
@@ -198,7 +207,11 @@ function observe(run, start, delivered) {
 	const patrol = join(run.dir, "patrol");
 	return {
 		messages: run.messages.length,
-		queued: run.codex.queued.map((item) => `${item.session} ${item.message}`),
+		// A notice wake-up carries a random token; runs compare without it.
+		queued: run.codex.queued.map(
+			(item) =>
+				`${item.session} ${item.message.replace(/(通知唤醒 )[0-9a-f-]{36}/, "$1<token>")}`,
+		),
 		delivered: [...delivered],
 		sent: read(join(patrol, "sent.json"), {}),
 		woken: relative(read(join(patrol, "woken.json"), {})),
@@ -234,7 +247,8 @@ test("the round tests fake every adapter method the patrol has", async () => {
 // Three rounds over the same world. `fail` names one adapter method to fail
 // in round 2. Every adapter method call is counted per round.
 async function rounds(fail) {
-	const run = harness(world());
+	const state = world();
+	const run = harness(state);
 	const calls = [{}, {}, {}];
 	let round = 0;
 	for (const [side, adapter] of [
@@ -264,6 +278,7 @@ async function rounds(fail) {
 		const states = [];
 		const delivered = [];
 		for (round = 0; round < 3; round += 1) {
+			if (round === 1) state.pulls[1].headSha = "d".repeat(40);
 			try {
 				await run.round(new Date(start + round * 60_000));
 			} catch (error) {
@@ -404,10 +419,18 @@ test("any single adapter method that fails for a round sends nothing twice and f
 			["sent", settled.sent, middle.sent],
 			["woken", settled.woken, middle.woken],
 		]) {
+			// A record keeps its round 1 value or has the one the healthy round 2
+			// gives it (PR 93's new head), and has no value neither round has.
 			for (const [id, value] of Object.entries(earlier))
-				assert.equal(failed[record][id], value, `${method}: ${record} ${id}`);
+				assert.ok(
+					failed[record][id] === value || failed[record][id] === later[id],
+					`${method}: ${record} ${id}`,
+				);
 			for (const [id, value] of Object.entries(failed[record]))
-				assert.equal(later[id], value, `${method}: ${record} ${id} extra`);
+				assert.ok(
+					value === earlier[id] || value === later[id],
+					`${method}: ${record} ${id} extra`,
+				);
 		}
 		// The failing round keeps the takeover request as it was, including a
 		// thread goal it cannot read (#5415).
