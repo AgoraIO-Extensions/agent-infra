@@ -115,12 +115,12 @@ function command(file: string, args: string[], options: {
 	});
 }
 
-export function renderRecoveryPreparation(kube: (args: string[]) => string, values: string, run: typeof command = command) {
+export function renderRecoveryPreparation(kube: (args: string[]) => string, values: string, run: typeof command, chart: string) {
 	const kubeVersion = JSON.parse(kube(["version", "-o", "json"])).serverVersion?.gitVersion;
 	requireValue(typeof kubeVersion === "string" && /^v\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(kubeVersion),
 		"ADOPTION_SERVER_VERSION_INVALID");
 	return run("helm", [
-		"template", release, join(root, "deploy/ack/chart"), "--namespace", namespace,
+		"template", release, chart, "--namespace", namespace,
 		"--kube-version", kubeVersion, "--is-upgrade", "--no-hooks", "-f", "-",
 	], { input: values, timeout: 90_000 });
 }
@@ -355,7 +355,7 @@ function readInstallation(inputs: Inputs, get: ReadKubernetes, app: Map<string, 
 	requireValue(sha256(configuration) === inputs.workerConfiguration.sha256 &&
 		configuration.includes(`runtimeDigest!=="${inputs.repair.runtimeHostDigest}"`), "CONFIGURATION_BINDING");
 	return {
-		target, stored, boundRevision: revision, boundReleaseStatus: stored.status, releaseSha256: stored.digest, manifest,
+		target, boundRevision: revision, boundReleaseStatus: stored.status, releaseSha256: stored.digest, manifest, stored,
 		liveApi: deployment(live, "agent-infra-api"), liveWorker: worker, workerConfiguration: secret, ...binding,
 		stamp: JSON.stringify([revision, stored.status, stored.digest,
 			...[cluster, installed, stored.secret, ...live.filter((item) => item !== worker), secret].map(resourceStamp)]),
@@ -618,14 +618,14 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			const readRelease = (revision: number) => readStoredRevision(get, revision);
 			let phase: "preflight" | "claim" | "helm" | "consumer-readback" | "activate" = "preflight";
 			try {
-				const previous = readRelease(30);
+				const previous = initial.stored;
 				const result = await recoverOriginalCodex({
 					operation: selected === "plan-codex-recovery" ? "plan" : "adopt",
 					executorSource: env.GITHUB_SHA!, request, target, directory, imageDigest: candidate.digest, activeImage: initial.codexImage.source,
 					approvedIntent: inputs.recoveryQualificationIntent,
 					previous, get, readRelease,
 					kubectl: (args, input) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], { input, timeout: 330_000 }),
-					helm: async (dryRun, values, expectedHash, frozenConfiguration) => {
+					helm: async (dryRun, chart, values, expectedHash, frozenConfiguration) => {
 						if (selected === "plan-codex-recovery") {
 							requireValue(dryRun && frozenConfiguration, "ADOPTION_PREPARATION_DRIFT");
 							const current = assertCurrent(initial);
@@ -634,14 +634,14 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 								isDeepStrictEqual(resourceStamp(previous.secret), resourceStamp(current.stored.secret)), "RESOURCE_CHANGED");
 							const { planOriginalRecoveryUpgrade } = await import("./isolated-recovery-helm-plan.ts");
 							return planOriginalRecoveryUpgrade({
-								directory, helm: "helm", chart: join(root, "deploy/ack/chart"), release, namespace, values,
+								directory, helm: "helm", chart, release, namespace, values,
 								history: current.stored.secret, configurationSecrets: frozenConfiguration,
 								target: { server: new URL(inClusterKubernetesServer), ca: readFileSync(ca),
 									token: await kubernetesOidcToken(env.KUBERNETES_OIDC_AUDIENCE!) },
 							});
 						}
 						return JSON.parse(run("helm", [
-							"upgrade", release, join(root, "deploy/ack/chart"), "--namespace", namespace, "--kubeconfig", kubeconfig,
+							"upgrade", release, chart, "--namespace", namespace, "--kubeconfig", kubeconfig,
 							"--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json",
 							...(dryRun ? ["--dry-run=server"] : [
 								"--wait", "--timeout", "10m", "--post-renderer", process.execPath,
@@ -650,7 +650,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 							]),
 						], { input: values, timeout: dryRun ? 90_000 : 630_000 }));
 					},
-					render: values => renderRecoveryPreparation(kube, values, run),
+					render: (chart, values) => renderRecoveryPreparation(kube, values, run, chart),
 					preparationRun: operation,
 					reportPreparation: proof => report.stdout(JSON.stringify(proof)),
 					verifyPreparation: proof => verifyRecoveryPreparationRun(proof, env),
