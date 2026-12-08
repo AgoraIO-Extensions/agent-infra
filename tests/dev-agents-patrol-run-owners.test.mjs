@@ -724,7 +724,18 @@ test("the claim cache holds no comment text, a dry run writes none, and an edite
 		model,
 	);
 	const cache = join(run.dir, "cache", "claims-500.json");
+	// A cache from before #5349 held comment text, here for an Issue no longer
+	// read.
+	const legacy = join(run.dir, "cache", "claims-499.json");
 	try {
+		mkdirSync(join(run.dir, "cache"), { recursive: true });
+		writeFileSync(
+			legacy,
+			JSON.stringify({
+				count: 1,
+				comments: [{ body: "旧缓存正文 agent-claim:" }],
+			}),
+		);
 		run.state("own", "500", "--session", OWNER);
 		const dry = await patrol({
 			dir: run.dir,
@@ -737,9 +748,11 @@ test("the claim cache holds no comment text, a dry run writes none, and an edite
 		});
 		assert.deepEqual(dry.errors, []);
 		assert.equal(existsSync(cache), false);
+		assert.equal(existsSync(legacy), true);
 		const first = await run.round();
 		assert.deepEqual(first.errors, []);
 		assert.equal(run.owners()[500].session, OTHER);
+		assert.equal(existsSync(legacy), false);
 		const text = readFileSync(cache, "utf8");
 		assert.doesNotMatch(text, /交接说明|无效认领|someone|agent-claim/);
 		assert.deepEqual(JSON.parse(text), {

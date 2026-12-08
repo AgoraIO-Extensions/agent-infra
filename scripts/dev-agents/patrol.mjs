@@ -1631,6 +1631,18 @@ function cachedClaims(dir, number) {
 	}
 }
 
+// dropOldClaimCaches() deletes claim caches written before this format, which
+// held comment text, including those of Issues no longer read.
+function dropOldClaimCaches(dir) {
+	const folder = join(dir, "cache");
+	if (!existsSync(folder)) return;
+	for (const name of readdirSync(folder)) {
+		const number = /^claims-(\d+)\.json$/.exec(name)?.[1];
+		if (number && !cachedClaims(dir, number))
+			rmSync(join(folder, name), { force: true });
+	}
+}
+
 // A cached claim comment as §5.3 reads it: its body rebuilt from the two
 // values, and a malformed block left malformed.
 const asClaimComment = ({ claim, id, ...comment }) => ({
@@ -2008,6 +2020,7 @@ export async function patrol({
 				corrected = applyOwners(reconciled, { dir, now });
 				for (const issue of reconciled.closed)
 					rmSync(join(dir, "cache", `claims-${issue}.json`), { force: true });
+				dropOldClaimCaches(dir);
 			}
 		}
 		if (blocked) {
