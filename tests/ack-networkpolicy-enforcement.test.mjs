@@ -3134,8 +3134,8 @@ fs.writeFileSync(dir+"/"+s+".jsonl",(s===stem[0]?names:platform).map(n=>JSON.str
 else process.exit(1);`,
 	);
 	const dockerLog = join(directory, "docker.log");
-	const verify = (i, paired, extra = {}) =>
-		spawnSync(process.execPath, [join(verifier, gate), "--acs-rollout"], {
+	const verify = (i, paired, extra = {}, mode = "--acs-rollout") =>
+		spawnSync(process.execPath, [join(verifier, gate), mode], {
 			encoding: "utf8",
 			env: {
 				...process.env,
@@ -3227,10 +3227,64 @@ else process.exit(1);`,
 		TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
 	});
 	assert.equal(withActive.status, 0, withActive.stderr);
-	// Selecting an immutable image whose caller is unknown cannot let it
-	// attest itself after the executor's Worker source drifts.
 	const selectedApp = join(directory, "selected-app");
 	git("worktree", "add", "--quiet", "--detach", selectedApp, current);
+	// Even with two ECI manifests, the ordinary production gate must prove the
+	// selected App and recovery Worker independently, using the executor code.
+	await writeFile(join(verifier, "README.md"), "protected executor");
+	commit();
+	const ordinaryTarget = join(directory, "eci-target.yaml");
+	await writeFile(ordinaryTarget, manifest(current, rendered));
+	const ordinary = (extra = {}) =>
+		verify(
+			1,
+			true,
+			{
+				AGENT_INFRA_SOURCE_WORKTREE: selectedApp,
+				AGENT_INFRA_RELEASE_FILE: currentReleaseFile,
+				ACK_RENDERED_MANIFEST_FILE: ordinaryTarget,
+				ACK_NETWORKPOLICY_EVIDENCE_FILE: env.ACK_NETWORKPOLICY_EVIDENCE_FILE,
+				TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
+				...extra,
+			},
+			"--production-ordinary",
+		);
+	const ordinaryPassed = ordinary();
+	assert.equal(ordinaryPassed.status, 0, ordinaryPassed.stderr);
+	assert.equal(JSON.parse(ordinaryPassed.stdout).status, "passed");
+	assert.equal(
+		JSON.parse(ordinaryPassed.stdout).atomicPeerManifestSha256,
+		createHash("sha256")
+			.update(await readFile(paths[0].chart))
+			.digest("hex"),
+	);
+	for (const tree of ["", "0".repeat(40)]) {
+		assert.equal(
+			JSON.parse(
+				ordinary({ AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: tree }).stderr,
+			).code,
+			"DEPLOY_EXECUTOR_SOURCE_INVALID",
+		);
+	}
+	for (const app of ["", verifier]) {
+		assert.equal(
+			JSON.parse(ordinary({ AGENT_INFRA_SOURCE_WORKTREE: app }).stderr).stage,
+			"selected-app",
+		);
+	}
+	assert.equal(
+		JSON.parse(ordinary({ TEST_HISTORY_UNKNOWN: "1" }).stderr).stage,
+		"publication-source",
+	);
+	await writeFile(paths[0].chart, manifest(old, rendered, published));
+	assert.equal(JSON.parse(ordinary().stderr).stage, "publication-companion");
+	await writeFile(paths[0].chart, manifest(old, rendered));
+	assert.equal(
+		JSON.parse(ordinary({ TEST_WRONG_DIGEST: "1" }).stderr).stage,
+		"publication-source",
+	);
+	// Selecting an immutable image whose caller is unknown cannot let it
+	// attest itself after the executor's Worker source drifts.
 	const executorPolicy = join(
 		verifier,
 		"apps/platform-worker/src/kubernetes-runtime-policy.ts",
