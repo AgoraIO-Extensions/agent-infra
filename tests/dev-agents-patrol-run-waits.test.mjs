@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { openBlocker } from "../scripts/dev-agents/state.mjs";
 import { HOUR, harness, OWNER } from "./dev-agents-patrol-harness.mjs";
 
 test("a blocker other than a built-in one must declare one wait condition", () => {
@@ -355,5 +356,228 @@ test("a deployed wait condition is met only when the last deploy's receipt conta
 		assert.deepEqual(run.messages, []);
 	} finally {
 		run.close();
+	}
+});
+
+test("a blocker declared again within the second the patrol read it keeps its new condition", async () => {
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		closed: [611],
+	});
+	try {
+		run.state("own", "610", "--session", OWNER);
+		// Both registrations fall within one second, so they share updatedAt.
+		// state.mjs reads the clock itself; openBlocker takes it as an argument.
+		const second = Math.floor(Date.now() / 1000) * 1000;
+		const declare = (issue, ms) =>
+			openBlocker("relay-610", {
+				agent: "main",
+				issue: 610,
+				wait: `issue:${issue}`,
+				dir: run.dir,
+				now: new Date(second + ms),
+			});
+		declare(611, 100);
+		// The round reads the blocker waiting on the closed #611; the session
+		// then declares it again on the open #612 before the round writes.
+		const issues = run.github.issues;
+		run.github.issues = (numbers) => {
+			declare(612, 900);
+			return issues(numbers);
+		};
+		const report = await run.round(new Date(second + 950));
+		run.github.issues = issues;
+		assert.deepEqual(report.errors, []);
+		assert.deepEqual(report.resolutions, []);
+		assert.equal(run.blocker("relay-610").status, "waiting");
+		assert.deepEqual(run.blocker("relay-610").wait, {
+			kind: "issue",
+			issue: 612,
+		});
+		assert.deepEqual(run.codex.queued, []);
+		// The next round checks #612, which is still open.
+		await run.round(new Date(second + 60_000));
+		assert.equal(run.blocker("relay-610").status, "waiting");
+		assert.deepEqual(run.codex.queued, []);
+		assert.deepEqual(run.messages, []);
+	} finally {
+		run.close();
+	}
+});
+
+// Every GitHub read of a round in call order, with what it was called with.
+function countReads(run) {
+	const calls = [];
+	for (const method of Object.keys(run.github)) {
+		const read = run.github[method];
+		run.github[method] = (...args) => {
+			calls.push(`${method}(${args.join(",")})`);
+			return read(...args);
+		};
+	}
+	return calls;
+}
+
+test("a wait read is sent once per round, even when it fails", async () => {
+	const source = "5".repeat(40);
+	const draft = {
+		repository: {},
+		pullRequest: {
+			number: 622,
+			state: "OPEN",
+			isDraft: true,
+			baseRefName: "main",
+			mergeable: "MERGEABLE",
+			mergeStateStatus: "BLOCKED",
+			commits: { nodes: [] },
+			reviewThreads: { nodes: [] },
+		},
+	};
+	const deployed = (target) => ({
+		target,
+		status: "idle",
+		active: [],
+		lastWrite: { run: 90, conclusion: "success" },
+		findings: [],
+		deployed: { run: 90, version: null, sourceSha: source, receipt: "r" },
+	});
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		prs: { 622: draft },
+		deploy: { p1: deployed("p1"), p2: deployed("p2") },
+	});
+	const missing = () => {
+		throw Object.assign(new Error("Command failed: gh api"), {
+			stderr: "HTTP 404: Not Found",
+		});
+	};
+	const pullRequest = run.github.pullRequest;
+	run.github.pullRequest = (number) =>
+		number === 620 ? missing() : pullRequest(number);
+	run.github.mergeCommit = missing;
+	const calls = countReads(run);
+	const declare = (key, wait) =>
+		run.state(
+			...["blocker", "open", key, "--agent", "main", "--issue", "620"],
+			...["--wait", wait],
+		);
+	try {
+		run.state("own", "620", "--session", OWNER);
+		declare("relay-a-620", "pr:620");
+		declare("relay-b-620", "pr:620");
+		declare("draft-a-622", "pr:622");
+		declare("draft-b-622", "pr:622");
+		declare("p1-621", "deployed:p1:621");
+		declare("p2-621", "deployed:p2:621");
+		const report = await run.round();
+		const reads = calls.filter(
+			(call) => !/^(status|pulls|issues)\(/.test(call),
+		);
+		assert.deepEqual(
+			reads.filter((call) => call.startsWith("pullRequest")).sort(),
+			["pullRequest(620)", "pullRequest(622)"],
+		);
+		assert.deepEqual(
+			reads.filter((call) => call.startsWith("mergeCommit")),
+			["mergeCommit(621)"],
+		);
+		// Each blocker whose read failed reports it and keeps waiting.
+		assert.deepEqual(report.errors.map((error) => error.split(":")[0]).sort(), [
+			"p1-621",
+			"p2-621",
+			"relay-a-620",
+			"relay-b-620",
+		]);
+		for (const error of report.errors) assert.match(error, /Command failed/);
+		assert.deepEqual(report.resolutions, []);
+		for (const key of [
+			"relay-a-620",
+			"relay-b-620",
+			"draft-a-622",
+			"draft-b-622",
+			"p1-621",
+			"p2-621",
+		])
+			assert.equal(run.blocker(key).status, "waiting");
+	} finally {
+		run.close();
+	}
+});
+
+test("after a GitHub read returns 401 or an exhausted quota, the round sends no further read", async () => {
+	const source = "5".repeat(40);
+	for (const stderr of [
+		"HTTP 401: Bad credentials (https://api.github.com/graphql)",
+		"HTTP 403: API rate limit exceeded for user ID 1.",
+	]) {
+		const run = harness({
+			sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+			prs: {
+				57: { repository: {}, pullRequest: { number: 57, state: "MERGED" } },
+				58: { repository: {}, pullRequest: { number: 58, state: "MERGED" } },
+			},
+			merges: { 59: "a".repeat(40) },
+			histories: { [source]: ["a".repeat(40)] },
+			deploy: {
+				p1: {
+					target: "p1",
+					status: "idle",
+					active: [],
+					lastWrite: { run: 90, conclusion: "success" },
+					findings: [],
+					deployed: { run: 90, version: null, sourceSha: source, receipt: "r" },
+				},
+			},
+		});
+		// Whichever wait read comes first in the round fails.
+		let failed = null;
+		for (const method of [
+			"pullRequest",
+			"deployStatus",
+			"mergeCommit",
+			"includes",
+		]) {
+			const read = run.github[method];
+			run.github[method] = (...args) => {
+				if (failed) return read(...args);
+				failed = `${method}(${args.join(",")})`;
+				throw Object.assign(new Error("Command failed: gh api"), { stderr });
+			};
+		}
+		const calls = countReads(run);
+		const declare = (key, wait) =>
+			run.state(
+				...["blocker", "open", key, "--agent", "main", "--issue", "630"],
+				...["--wait", wait],
+			);
+		try {
+			run.state("own", "630", "--session", OWNER);
+			declare("relay-57", "pr:57");
+			declare("relay-58", "pr:58");
+			declare("p1-59", "deployed:p1:59");
+			const report = await run.round();
+			assert.equal(calls.at(-1), failed, `${stderr}: ${calls.join(" ")}`);
+			assert.deepEqual(report.resolutions, []);
+			for (const key of ["relay-57", "relay-58", "p1-59"])
+				assert.equal(run.blocker(key).status, "waiting");
+			// The failed read and each read the round did not send are reported.
+			assert.equal(report.errors.length, 3);
+			assert.equal(
+				report.errors.filter((error) =>
+					error.includes(`GitHub 读取本轮已停止：${stderr}`),
+				).length,
+				2,
+			);
+			// The stop holds for one round only.
+			const next = await run.round(new Date(Date.now() + 60_000));
+			assert.deepEqual(next.errors, []);
+			assert.deepEqual(next.resolutions.map((item) => item.key).sort(), [
+				"p1-59",
+				"relay-57",
+				"relay-58",
+			]);
+		} finally {
+			run.close();
+		}
 	}
 });

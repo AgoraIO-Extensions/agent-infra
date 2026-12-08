@@ -1318,16 +1318,20 @@ test("an Issue or blocker wait is met only when GitHub or the state confirms it"
 		);
 	// Each resolution names the registration it was about.
 	assert.equal(resolutions[0].updatedAt, hoursAgo(1));
+	assert.deepEqual(resolutions[0].wait, { kind: "issue", issue: 11 });
 });
 
 test("a blocker declared again after the patrol read it keeps its new condition", () =>
 	withDir((dir) => {
+		// Both registrations fall within one second, which updatedAt cannot
+		// tell apart.
+		const second = new Date(Math.floor(now.getTime() / 1000) * 1000);
 		openBlocker("wait-a", {
 			agent: "main",
 			issue: 101,
 			wait: "issue:11",
 			dir,
-			now: new Date(now.getTime() - 60_000),
+			now: new Date(second.getTime() + 100),
 		});
 		const [read] = listBlockers({ dir });
 		// The session declares a new condition before the patrol writes.
@@ -1336,27 +1340,51 @@ test("a blocker declared again after the patrol read it keeps its new condition"
 			issue: 101,
 			wait: "issue:12",
 			dir,
-			now,
+			now: new Date(second.getTime() + 900),
 		});
+		const [kept] = listBlockers({ dir });
+		assert.equal(kept.updatedAt, read.updatedAt);
 		assert.equal(
 			updateBlocker("wait-a", {
 				status: "resolved",
 				conclusion: "巡检：Issue #11 已关闭",
-				expectUpdatedAt: read.updatedAt,
+				expect: { updatedAt: read.updatedAt, wait: read.wait },
 				dir,
 				now,
 			}),
 			null,
 		);
-		const [kept] = listBlockers({ dir });
-		assert.equal(kept.status, "waiting");
-		assert.deepEqual(kept.wait, { kind: "issue", issue: 12 });
-		// Unchanged since the read, the result is written.
+		assert.equal(listBlockers({ dir })[0].status, "waiting");
+		assert.deepEqual(listBlockers({ dir })[0].wait, {
+			kind: "issue",
+			issue: 12,
+		});
+		// Declared again a minute later with the same condition, it is a new
+		// registration as well.
+		openBlocker("wait-a", {
+			agent: "main",
+			issue: 101,
+			wait: "issue:12",
+			dir,
+			now: new Date(second.getTime() + 60_000),
+		});
 		assert.equal(
 			updateBlocker("wait-a", {
 				status: "resolved",
 				conclusion: "巡检：Issue #12 已关闭",
-				expectUpdatedAt: kept.updatedAt,
+				expect: { updatedAt: kept.updatedAt, wait: kept.wait },
+				dir,
+				now,
+			}),
+			null,
+		);
+		// Unchanged since the read, the result is written.
+		const [latest] = listBlockers({ dir });
+		assert.equal(
+			updateBlocker("wait-a", {
+				status: "resolved",
+				conclusion: "巡检：Issue #12 已关闭",
+				expect: { updatedAt: latest.updatedAt, wait: latest.wait },
 				dir,
 				now,
 			}).status,
@@ -1364,7 +1392,7 @@ test("a blocker declared again after the patrol read it keeps its new condition"
 		);
 	}));
 
-test("wait reads run once per round and stop after a 401 or an exhausted quota", () => {
+test("wait reads run once per round, a failed one too, and stop after a 401 or an exhausted quota", () => {
 	const reads = roundReads();
 	let calls = 0;
 	const fetch = () => {
@@ -1374,6 +1402,14 @@ test("wait reads run once per round and stop after a 401 or an exhausted quota",
 	assert.equal(reads.read("pulls/57", fetch), "sha");
 	assert.equal(reads.read("pulls/57", fetch), "sha");
 	assert.equal(calls, 1);
+	// A failed read is not sent again in the round.
+	const missing = () => {
+		calls += 1;
+		throw new Error("HTTP 404: Not Found");
+	};
+	assert.throws(() => reads.read("compare/a...b", missing), /404/);
+	assert.throws(() => reads.read("compare/a...b", missing), /404/);
+	assert.equal(calls, 2);
 	const unauthorized = () => {
 		calls += 1;
 		throw Object.assign(new Error("Command failed: gh api"), {
@@ -1382,8 +1418,8 @@ test("wait reads run once per round and stop after a 401 or an exhausted quota",
 	};
 	assert.throws(() => reads.read("pulls/58", unauthorized), /Command failed/);
 	assert.throws(() => reads.read("pulls/59", fetch), /GitHub 读取本轮已停止/);
-	assert.equal(calls, 2);
-	// A quota error stops a round as well; any other error does not.
+	assert.equal(calls, 3);
+	// Any other error does not stop a round.
 	const other = roundReads();
 	assert.throws(
 		() =>

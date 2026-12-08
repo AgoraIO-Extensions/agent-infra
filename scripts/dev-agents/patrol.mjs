@@ -282,7 +282,7 @@ function ownerSessions(record, { owners, sessionStatus }) {
 
 // unclassifiedWakeups() asks, once a day, the owner of each blocker the patrol
 // cannot check to declare it again: an older person's task without who, what
-// and why, or a blocker without a wait condition.
+// and why or without a wait condition, or a blocker without a wait condition.
 export function unclassifiedWakeups(
 	records,
 	{ owners, sessionStatus, woken = {}, now },
@@ -290,6 +290,10 @@ export function unclassifiedWakeups(
 	const day = `${utcNow(now).slice(0, 10)}T00:00:00Z`;
 	const due = [];
 	for (const record of records) {
+		const human = record.key.startsWith("human-");
+		// One registered before wait conditions already says who does what and
+		// why; declaring it again as it is adds the condition.
+		const ask = human ? validAsk(record.ask) : null;
 		for (const session of ownerSessions(record, { owners, sessionStatus })) {
 			const id = `${session}|unclassified-${record.key}|${day}`;
 			if (woken[id]) continue;
@@ -300,9 +304,11 @@ export function unclassifiedWakeups(
 				session,
 				key: record.key,
 				issues: record.waiting ?? [],
-				text: record.key.startsWith("human-")
-					? `巡检：卡点 ${record.key} 没有写明谁、做什么、为什么只能由人做，巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}\` 重新登记；不属于就自己处理，${resolve}。`
-					: `巡检：卡点 ${record.key} 没有等待条件，巡检判断不了它何时解除，也不会推送给用户。用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --wait ${WAIT_CONDITIONS.join("|")}\` 补登记（event 加 \`--conclusion "<在等什么>"\`，可加 \`--check-at <ISO 时间>\`）；已不需要就${resolve}。`,
+				text: ask
+					? `巡检：卡点 ${record.key} 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。仍需要人做，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who "${ask.who}" --action "${ask.action}" --reason ${ask.reason}\` 重新登记；已不需要就${resolve}。`
+					: human
+						? `巡检：卡点 ${record.key} 没有写明谁、做什么、为什么只能由人做，巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}\` 重新登记；不属于就自己处理，${resolve}。`
+						: `巡检：卡点 ${record.key} 没有等待条件，巡检判断不了它何时解除，也不会推送给用户。用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --wait ${WAIT_CONDITIONS.join("|")}\` 补登记（event 加 \`--conclusion "<在等什么>"\`，可加 \`--check-at <ISO 时间>\`）；已不需要就${resolve}。`,
 			});
 		}
 	}
@@ -629,6 +635,15 @@ export function evaluate(snapshot, now = new Date()) {
 	if (snapshot.github && snapshot.github.error !== "network")
 		evaluated.add("github");
 	const resolutions = [];
+	// Each resolution names the registration it was about, so one declared
+	// again before it is written keeps its new condition (updateBlocker).
+	const resolve = (record, conclusion) =>
+		resolutions.push({
+			key: record.key,
+			conclusion,
+			updatedAt: record.updatedAt,
+			wait: record.wait,
+		});
 	// A `pr-<n>` blocker on an open Agent PR joins that PR's one finding.
 	const pullBlockers = new Map(
 		(snapshot.blockers ?? [])
@@ -658,11 +673,7 @@ export function evaluate(snapshot, now = new Date()) {
 					diagnosis = context.pullDiagnosis(pull.number);
 					const resolved = pullResolution(diagnosis);
 					if (resolved) {
-						resolutions.push({
-							key: blocker.key,
-							conclusion: resolved,
-							updatedAt: blocker.updatedAt,
-						});
+						resolve(blocker, resolved);
 						diagnosis = null;
 					}
 				} catch (error) {
@@ -708,21 +719,11 @@ export function evaluate(snapshot, now = new Date()) {
 			try {
 				if (record.wait) {
 					const resolved = waitResolution(record, context);
-					if (resolved)
-						resolutions.push({
-							key: record.key,
-							conclusion: resolved,
-							updatedAt: record.updatedAt,
-						});
+					if (resolved) resolve(record, resolved);
 					continue;
 				}
 				const result = blockerFinding(record, context, now);
-				if (result?.resolve)
-					resolutions.push({
-						key: record.key,
-						conclusion: result.resolve,
-						updatedAt: record.updatedAt,
-					});
+				if (result?.resolve) resolve(record, result.resolve);
 				else if (result) findings.push(result);
 			} catch (error) {
 				complete = false;
@@ -1197,20 +1198,24 @@ export function launchdCodexCliPath(run = spawnSync, os = platform()) {
 	return result.status === 0 ? String(result.stdout ?? "").trim() : undefined;
 }
 
-// roundReads() runs each distinct read once per patrol round, and stops all
-// further reads in the round after one returns 401 or an exhausted quota.
+// roundReads() runs each distinct read once per patrol round: a repeat gets
+// the first answer or the first failure again. After a read returns 401 or an
+// exhausted quota, no further read runs in the round.
 export function roundReads() {
 	const results = new Map();
+	const failures = new Map();
 	let stopped = null;
 	return {
 		read(key, fetch) {
-			if (stopped) throw new Error(stopped);
 			if (results.has(key)) return results.get(key);
+			if (failures.has(key)) throw failures.get(key);
+			if (stopped) throw new Error(stopped);
 			try {
 				const value = fetch();
 				results.set(key, value);
 				return value;
 			} catch (error) {
+				failures.set(key, error);
 				const text = `${error?.stderr ?? ""}${error instanceof Error ? error.message : String(error)}`;
 				if (
 					/HTTP 401|Bad credentials|rate limit|HTTP 403.*(?:quota|limit)|API rate/i.test(
@@ -1428,7 +1433,6 @@ function acquireLock(dir) {
 // a fake with the same methods.
 export async function githubAdapter({ dir = stateDir() } = {}) {
 	const queue = await import("../../deploy/release/queue-status.mjs");
-	const waitReads = roundReads();
 	return {
 		status: () => githubStatus(),
 		pulls: () => openPulls(),
@@ -1436,28 +1440,25 @@ export async function githubAdapter({ dir = stateDir() } = {}) {
 		pullRequest: (number) => readPullRequest(REPOSITORY, number, { dir }),
 		deployStatus: (target) => queue.targetStatus(target),
 		// The merge commit of a merged PR, or null.
-		mergeCommit: (number) =>
-			waitReads.read(`pulls/${number}`, () => {
-				const pull = JSON.parse(
-					gh(["api", "--cache", "5m", `repos/${REPOSITORY}/pulls/${number}`]),
-				);
-				return pull.merged ? pull.merge_commit_sha : null;
-			}),
+		mergeCommit: (number) => {
+			const pull = JSON.parse(
+				gh(["api", "--cache", "5m", `repos/${REPOSITORY}/pulls/${number}`]),
+			);
+			return pull.merged ? pull.merge_commit_sha : null;
+		},
 		// Whether `source` contains `commit` in its history.
 		includes: (source, commit) =>
-			waitReads.read(`compare/${commit}...${source}`, () =>
-				["ahead", "identical"].includes(
-					JSON.parse(
-						gh([
-							"api",
-							"--cache",
-							"5m",
-							`repos/${REPOSITORY}/compare/${commit}...${source}`,
-							"--jq",
-							"{status}",
-						]),
-					).status,
-				),
+			["ahead", "identical"].includes(
+				JSON.parse(
+					gh([
+						"api",
+						"--cache",
+						"5m",
+						`repos/${REPOSITORY}/compare/${commit}...${source}`,
+						"--jq",
+						"{status}",
+					]),
+				).status,
 			),
 	};
 }
@@ -1585,27 +1586,35 @@ export async function patrol({
 			errors.push(`github: ${snapshot.github.detail}`);
 		let claims = null;
 		if (!snapshot.github.error) {
+			// Each distinct GitHub read runs once this round, and none runs after
+			// one returns 401 or an exhausted quota (roundReads).
+			const reads = roundReads();
 			try {
-				Object.assign(snapshot, github.pulls());
+				Object.assign(
+					snapshot,
+					reads.read("pulls", () => github.pulls()),
+				);
 			} catch (error) {
 				errors.push(
 					`pulls: ${error instanceof Error ? error.message : String(error)}`,
 				);
 			}
-			const deploys = new Map();
-			snapshot.deployStatus = (target) => {
-				if (!deploys.has(target))
-					deploys.set(target, github.deployStatus(target));
-				return deploys.get(target);
-			};
-			snapshot.pullDiagnosis = (number) => diagnose(github.pullRequest(number));
-			snapshot.mergeCommit = github.mergeCommit;
-			snapshot.includes = github.includes;
+			snapshot.deployStatus = (target) =>
+				reads.read(`deploy/${target}`, () => github.deployStatus(target));
+			snapshot.pullDiagnosis = (number) =>
+				diagnose(reads.read(`pr/${number}`, () => github.pullRequest(number)));
+			snapshot.mergeCommit = (number) =>
+				reads.read(`merge/${number}`, () => github.mergeCommit(number));
+			snapshot.includes = (source, commit) =>
+				reads.read(`compare/${commit}...${source}`, () =>
+					github.includes(source, commit),
+				);
 			snapshot.blockers = listBlockers({ dir });
 			snapshot.deployTargets = targets;
 			try {
+				const numbers = ownershipIssues(cache, snapshot, now);
 				claims = issueClaims(
-					github.issues(ownershipIssues(cache, snapshot, now)),
+					reads.read("issues", () => github.issues(numbers)),
 				);
 			} catch (error) {
 				errors.push(
@@ -1687,17 +1696,21 @@ export async function patrol({
 			outcome.evaluated.push("takeover");
 			if (!dryRun) writeJson(takeoverPath, takeover.requests);
 		}
-		if (!dryRun)
-			// A blocker declared again since it was read keeps its new
-			// condition: this round's result was about the old one.
-			for (const item of outcome.resolutions)
-				updateBlocker(item.key, {
-					status: "resolved",
-					conclusion: item.conclusion,
-					expectUpdatedAt: item.updatedAt ?? null,
-					dir,
-					now,
-				});
+		// A blocker declared again since it was read keeps its new condition:
+		// this round's result was about the old one. The report lists only the
+		// resolutions written.
+		const resolutions = dryRun
+			? outcome.resolutions
+			: outcome.resolutions.filter(
+					(item) =>
+						updateBlocker(item.key, {
+							status: "resolved",
+							conclusion: item.conclusion,
+							expect: { updatedAt: item.updatedAt, wait: item.wait },
+							dir,
+							now,
+						}) !== null,
+				);
 		const delivery = deliver(outcome, { dir, now, notify, dryRun });
 		// Blockers are re-read so resolutions made in this round, and those a
 		// session recorded since the last round, both wake their waiters. A dry
@@ -1739,7 +1752,7 @@ export async function patrol({
 					human,
 				}),
 			),
-			resolutions: outcome.resolutions,
+			resolutions,
 			delivery,
 			wakes: wakes.woken,
 			takeover: pendingTakeovers(takeover?.requests).map(
