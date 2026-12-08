@@ -253,7 +253,7 @@ test("pull request creation is checked against main and the Issue Gate rules", a
 	assert.deepEqual(
 		acceptanceCriteriaNotPassed(
 			"- [ ] **AC-1:** a\n- [ ] **AC-2:** （现场）生产回读\n- [ ] **AC-3:** b（现场）\n- [ ] **AC-4:** （现场）p1\n- [ ] **AC-5: CI 单测** （现场）另做回读",
-			"| AC-1 | pass | test |\n| AC-2 | pending | later |\n| AC-3 | pending | later |",
+			"| AC | Status | Evidence |\n| --- | --- | --- |\n| AC-1 | pass | test |\n| AC-2 | pending | later |\n| AC-3 | pending | later |",
 		),
 		["AC-3", "AC-5"],
 	);
