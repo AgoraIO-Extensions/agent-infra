@@ -148,7 +148,6 @@ pnpm check-types
 pnpm test
 pnpm build
 pnpm smoke
-pnpm docker:build
 npx --yes markdownlint-cli2@0.23.2 README.md AGENTS.md ".github/**/*.md" "docs/**/*.md"
 npx --yes --package=markdown-link-check@3.15.0 -c \
   "node .github/scripts/check-markdown-links.mjs \"\$(command -v markdown-link-check)\""
@@ -156,6 +155,9 @@ node .github/scripts/verify-workflow-policy.mjs
 .github/scripts/run-actionlint.sh
 git diff --check
 ```
+
+部署镜像以 CI 构建为准：CI heavy validation 在 PR head 上构建受影响的部署镜像（「Build deployment images」），
+PR Gate 要求它通过。本地 `pnpm docker:build` 只用于排查镜像问题，不是提交前的必跑项。
 
 ## Local E2E Harness
 
