@@ -31,8 +31,8 @@ commit 与回读的私有 main。实际 Portal/Demeter Chart 加载和秘密保�
 
 - `taskConfigurationDigest` 对 `{ release, settings }` 求摘要，分别对应 `task_info.release` 和
   `deployment_dryrun_params`。按固定 Portal 版本，以批准的 release/cluster 登记、制品、Chart 及 Portal
-  release version 生成预期配置。Portal 对没有对应版本历史的 release 和 app version 分配 `0.0.1`，
-  已有版本历史时按原记录核对。
+  release version 生成预期配置。Portal 对同一 release 和 app version 的相同配置复用已登记版本。
+  新配置在该 release 和 app version 没有历史时从 `0.0.1` 开始，有历史时递增最新版本的补丁号。
   Chart 元数据、集群注入值和所有实际配置字段都参与比较。
 - `allowedChangesDigest` 对获准的 `{ diff, updates, manifests }` 字符串求摘要。发布负责人用已评审的基线和
   目标渲染对照，按固定 Demeter/Helm 输出格式确定允许的变化。内容包括原生资源保留和允许的 Adapter 变更，

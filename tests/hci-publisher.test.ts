@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { parse as parseYaml } from "yaml";
 import { openSupplierJournal } from "../deploy/hci/journal.ts";
 import { createPortalClient, digest, target } from "../deploy/hci/portal.ts";
 import {
@@ -15,8 +16,12 @@ import {
 	type Site,
 	verifySupplierVacancy,
 } from "../deploy/hci/publisher.ts";
-
 import { runWorkflow } from "../deploy/hci/workflow.ts";
+// Produced with Portal's b0941bb Release DTO, DevPlat v2.7.15 DiffUpdateResult,
+// helm-diff v3.4.2, and Hydra v1.3.22 JsonnetEval on synthetic manifests.
+import firstDryrunResponse from "./fixtures/hci-first-dryrun.json" with {
+	type: "json",
+};
 
 test("Portal task creation uses the fixed release and rejects an error envelope", async () => {
 	const taskId = "00000000-0000-4000-8000-000000000001";
@@ -61,6 +66,7 @@ test("a first Portal dryrun binds the observed result and commits the same task"
 		"ready",
 	);
 	const planned = await journal.read(input.candidateDigest);
+	assert.equal(planned?.plan.baseRevision, 23);
 	assert.match(planned?.plan.dryrunResultDigest ?? "", /^[0-9a-f]{64}$/u);
 	const reopened = openSupplierJournal(directory, { run: "12", attempt: "1" });
 	assert.equal(
@@ -582,6 +588,61 @@ const dispatch = {
 	executor: "c".repeat(40),
 };
 
+// Review starts from an unchanged native object and a proposed Adapter Service.
+function reviewedDryrunChanges() {
+	const metadata = `metadata:
+  annotations:
+    app.agoralab.co/appsuite: fixture-appsuite
+    app.agoralab.co/cluster: shanghai3s-bgp
+    meta.helm.sh/release-name: agents-anywhere-prod
+    meta.helm.sh/release-namespace: sh3-static-spaces-prod
+  labels:
+    app.kubernetes.io/instance: agents-anywhere-prod
+    app.kubernetes.io/managed-by: Helm`;
+	const installed = `apiVersion: v1
+data:
+  mode: existing
+kind: ConfigMap
+${metadata}
+  name: fixture-native
+  namespace: sh3-static-spaces-prod
+`;
+	const added = `apiVersion: v1
+kind: Service
+${metadata}
+  name: fixture-adapter
+  namespace: sh3-static-spaces-prod
+spec:
+  ports:
+  - port: 80
+  selector:
+    app: fixture-adapter
+`;
+	const installedObject = `${JSON.stringify(parseYaml(installed))}\n`;
+	return {
+		diff: [
+			"",
+			"\u001b[0;33mService/fixture-adapter has been added:\u001b[0m",
+			...added
+				.trimEnd()
+				.split("\n")
+				.map((line) => `\u001b[0;32m+ ${line}\u001b[0m`),
+			"",
+			"",
+		].join("\n"),
+		updates: `${JSON.stringify(
+			{
+				created: [parseYaml(added)],
+				deleted: null,
+				updated: [{ from: installedObject, to: installedObject }],
+			},
+			null,
+			3,
+		)}\n`,
+		manifests: `---\n${installed}\n---\n${added}`,
+	};
+}
+
 function publicationFixture(
 	options: {
 		occupied?: boolean;
@@ -615,34 +676,28 @@ function publicationFixture(
 		name: target.release,
 		commit: chartCommit,
 		app_version: "fixture",
-		chart_repo: "ssh://git@example.invalid/supplier/chart.git",
+		chart_repo: "ssh://git@git.agoralab.co/fixture/synthetic-hci-chart.git",
 		branch: "main",
 		chart_path: "agents-anywhere",
-		always_use_default_service_artifacts: options.lockedArtifacts ?? false,
+		created_at: "2027-01-15T07:30:00Z",
+		updated_at: "2027-01-15T07:30:00Z",
+		deleted_at: "0001-01-01T00:00:00Z",
+		remark: "",
+		archive: false,
+		...(options.lockedArtifacts
+			? { always_use_default_service_artifacts: true }
+			: {}),
 		disabled_change_default_service_artifacts: options.lockedArtifacts ?? false,
 	};
 	// Expected task configuration comes from the reviewed registration and the
 	// first release version (0.0.1), before a Portal task or a dryrun exists.
 	const releaseSnapshot = { ...release, release_version: "0.0.1" };
-	// Output review uses the desired Service addition over an empty synthetic baseline.
-	const approvedManifest =
-		"apiVersion: v1\nkind: Service\nmetadata:\n  name: fixture-adapter\n";
-	const approvedDiff =
-		"\nsh3-static-spaces-prod, fixture-adapter, Service (v1) has been added:\n+ apiVersion: v1\n+ kind: Service\n+ metadata:\n+   name: fixture-adapter\n";
-	const approvedUpdates = `{
-   "created": [
-      {
-         "apiVersion": "v1",
-         "kind": "Service",
-         "metadata": {
-            "name": "fixture-adapter"
-         }
-      }
-   ],
-   "deleted": null,
-   "updated": null
-}
-`;
+	const artifactFlags = options.lockedArtifacts
+		? {
+				always_use_default_service_artifacts: true,
+				disabled_change_default_service_artifacts: true,
+			}
+		: {};
 	const settings = {
 		release: target.release,
 		description: `release: ${target.release}, commit: ${chartCommit}`,
@@ -652,7 +707,7 @@ function publicationFixture(
 			helmChart: {
 				source: "GitRepository",
 				gitRepositorySpec: {
-					url: "ssh://git@example.invalid/supplier/chart.git",
+					url: "ssh://git@git.agoralab.co/fixture/synthetic-hci-chart.git",
 					reference: { branch: "main", commit: chartCommit },
 					chartPath: "agents-anywhere",
 				},
@@ -730,11 +785,7 @@ function publicationFixture(
 		releaseDigest: digest(release),
 		clusterValuesDigest: digest([]),
 		taskConfigurationDigest: digest({ release: releaseSnapshot, settings }),
-		allowedChangesDigest: digest({
-			diff: approvedDiff,
-			updates: approvedUpdates,
-			manifests: approvedManifest,
-		}),
+		allowedChangesDigest: digest(reviewedDryrunChanges()),
 	};
 	const ok = (data: unknown) =>
 		Response.json({ code: 200, msg: "Success", data });
@@ -755,6 +806,8 @@ function publicationFixture(
 						archive: false,
 					};
 				}
+				// DeployTaskParams.SkipDryRun is false and omitted by Go JSON encoding.
+				delete body.skip_dry_run;
 				task = {
 					task_id: body.task_id,
 					id: tasks.size + 1,
@@ -772,10 +825,12 @@ function publicationFixture(
 					clusters: [target.cluster],
 					latest_commit_configuration: body,
 					task_info: {
-						release: structuredClone(releaseSnapshot),
+						release: { ...firstDryrunResponse.taskRelease, ...artifactFlags },
 						created_params: body,
 					},
-					deployment_dryrun_params: structuredClone(settings),
+					deployment_dryrun_params: structuredClone(
+						firstDryrunResponse.settings,
+					),
 				};
 				tasks.set(body.task_id, task);
 			} else {
@@ -789,26 +844,6 @@ function publicationFixture(
 				}
 				task.status = options.dryrunStatus ?? "dryrun-successful";
 				task.updated_at = "2027-01-15T08:00:04Z";
-				// Portal only obtains these values after executing the synthetic render.
-				const rendered = {
-					apiVersion: "v1",
-					kind: "Service",
-					metadata: { name: "fixture-adapter" },
-				};
-				const manifest = `apiVersion: ${rendered.apiVersion}
-kind: ${rendered.kind}
-metadata:
-  name: ${rendered.metadata.name}
-`;
-				const diff = [
-					"",
-					`${target.namespace}, ${rendered.metadata.name}, ${rendered.kind} (${rendered.apiVersion}) has been added:`,
-					...manifest
-						.trimEnd()
-						.split("\n")
-						.map((line) => `+ ${line}`),
-					"",
-				].join("\n");
 				task.dryrun_status = {
 					started: 1_800_000_000 + requests.length,
 					finished: 0,
@@ -819,9 +854,8 @@ metadata:
 							name: target.cluster,
 							desc: "",
 							state: "Succeeded",
-							diff: options.diff ?? diff,
-							updates: `${JSON.stringify({ created: [rendered], deleted: null, updated: null }, null, 3)}\n`,
-							manifests: manifest,
+							...firstDryrunResponse.changes,
+							diff: options.diff ?? firstDryrunResponse.changes.diff,
 						},
 					],
 				};
@@ -836,7 +870,8 @@ metadata:
 		if (path.endsWith("/clusters"))
 			return ok([{ cluster: target.cluster, env_id: 22 }]);
 		if (path.endsWith("/custom_values")) return ok([]);
-		if (path.includes("/releases/")) return ok(release);
+		if (path.includes("/releases/"))
+			return ok({ ...firstDryrunResponse.release, ...artifactFlags });
 		if (path.includes("/task?")) {
 			const page = Number(
 				new URLSearchParams(path.split("?")[1]).get("page_number"),
