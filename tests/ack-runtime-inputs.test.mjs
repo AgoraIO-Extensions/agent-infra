@@ -6700,17 +6700,34 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		);
 		if (nativeHelm) {
 			const frozenBytes = initialSlot.data[preparationKey];
-			delete initialSlot.data[preparationKey];
+			const plannedBytes = initialSlot.data[recoveryAdoptionAttemptKey];
+			const plannedRecord = JSON.parse(Buffer.from(plannedBytes, "base64"));
+			assert.match(plannedRecord.preparationSha256, /^[0-9a-f]{64}$/u);
 			try {
-				await assert.rejects(
-					recoverOriginalCodex({
-						...adoption,
-						helm: () => assert.fail("missing bound freeze reached Helm"),
-					}),
-					/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
-				);
+				for (const { hasFreeze, digest } of [
+					{ hasFreeze: false, digest: undefined },
+					{ hasFreeze: false, digest: plannedRecord.preparationSha256 },
+					{ hasFreeze: true, digest: undefined },
+					{ hasFreeze: true, digest: "0".repeat(64) },
+				]) {
+					if (hasFreeze) initialSlot.data[preparationKey] = frozenBytes;
+					else delete initialSlot.data[preparationKey];
+					initialSlot.data[recoveryAdoptionAttemptKey] = b64(
+						JSON.stringify({ ...plannedRecord, preparationSha256: digest }),
+					);
+					await assert.rejects(
+						recoverOriginalCodex({
+							...adoption,
+							directory: await mkdtemp(join(directory, "invalid-adopt-proof-")),
+							helm: () => assert.fail("invalid preparation reached Helm"),
+							claim: () => assert.fail("invalid preparation reached CAS"),
+						}),
+						/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
+					);
+				}
 			} finally {
 				initialSlot.data[preparationKey] = frozenBytes;
+				initialSlot.data[recoveryAdoptionAttemptKey] = plannedBytes;
 			}
 		}
 		await rm(planDir, { recursive: true });

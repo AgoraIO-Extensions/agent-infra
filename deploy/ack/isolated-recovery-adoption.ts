@@ -223,8 +223,8 @@ export async function recoverOriginalCodex({
 	const frozen = readPreparation(initialSlot, request.candidateOperation);
 	const preparationKey = recoveryAdoptionPreparationKey(request.candidateOperation);
 	const preparationSha256 = frozen && digest(initialSlot.data[preparationKey]);
-	if (planned?.preparationSha256 !== undefined)
-		assert.equal(preparationSha256, planned.preparationSha256, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
+	if (planned)
+		assert(preparationSha256 && preparationSha256 === planned.preparationSha256, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
 	const freezing = operation === "plan" && !frozen;
 	const pinned = planned ?? frozen;
 	if (frozen) {
